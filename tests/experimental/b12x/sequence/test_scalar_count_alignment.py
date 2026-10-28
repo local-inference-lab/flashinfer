@@ -52,7 +52,9 @@ def _convolution(tensors=None):
     )
     return (
         tensors,
-        conv.PreparedShortConv(query, torch.device("cpu"), ()),
+        conv.PreparedShortConv(
+            query, conv.TUNING.default_config(query, None), torch.device("cpu"), ()
+        ),
         CONV_OPERANDS,
     )
 
