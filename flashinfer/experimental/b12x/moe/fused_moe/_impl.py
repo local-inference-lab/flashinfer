@@ -2047,12 +2047,12 @@ def _nvfp4_uses_separate_w13_halves(
     csf_inline_scales: bool = False,
 ) -> bool:
     """Whether dynamic NVFP4 uses independently aligned w13 gate/up halves."""
+    del csf_inline_scales
     quant_mode = _normalize_quant_mode(quant_mode)
     return bool(
         quant_mode == "nvfp4"
         and _get_activation_kernel_spec(activation, quant_mode=quant_mode).is_gated
-        and int(n) % 128 != 0
-        and (not csf_inline_scales or int(n) % 32 == 16)
+        and int(n) % 32 == 16
     )
 
 
@@ -7131,7 +7131,10 @@ def _ensure_dynamic_nvfp4_tail_views(
     activation_spec: _ActivationKernelSpec,
     immutable_scales: bool,
 ) -> None:
-    if n % 128 == 0 or (not immutable_scales and n % 32 != 16):
+    del immutable_scales
+    # 32-aligned widths run the swapped FC1, which reads the gate half from the
+    # joint scale plane; only 16-mod-32 widths need independently aligned halves.
+    if n % 32 != 16:
         return
     needs_split = activation_spec.is_gated and views.w13_up_sf is None
     needs_pad = n % 32 == 16 and views.dynamic_down_fp4 is None
