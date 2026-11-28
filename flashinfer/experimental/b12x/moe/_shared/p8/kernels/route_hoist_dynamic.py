@@ -52,6 +52,7 @@ from b12x._lib.intrinsics.memory import (
     ld_shared_v4_u32,
     shared_ptr_to_u32,
     st_global_f32,
+    st_global_u32,
     st_global_u64,
 )
 from b12x._lib.intrinsics.quantization import quantize_block_fp8_mx
@@ -1280,6 +1281,427 @@ class P8GroupedM16PrologueKernel:
         cute.arch.griddepcontrol_launch_dependents()
 
 
+@dsl_user_op
+def _p8_atomic_add_global_u32(ptr: Int64, val: Uint32, *, loc=None, ip=None) -> Uint32:
+    res = llvm.inline_asm(
+        T.i32(),
+        [Int64(ptr).ir_value(loc=loc, ip=ip), Uint32(val).ir_value(loc=loc, ip=ip)],
+        "atom.global.gpu.add.u32 $0, [$1], $2;",
+        "=r,l,r",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return Uint32(res)
+
+
+class P8GroupedM64PrologueKernel:
+    """Non-cooperative full-grid H512->H128->MXFP8 input + multi-CTA M64 routing prologue.
+
+    Phase 1 runs the exact 4-warp H512 -> signed ``suh`` -> H128 -> P8-permuted
+    E4M3/UE8M0 input boundary across all SMs while block 0 zeroes ``row_counts``,
+    ``expert_write_rows``, and the work-stealing counters at the tail of
+    ``task_expert``. Phase 2 histograms ``topk_ids`` across 64 CTAs via SMEM
+    reduction + per-expert global atomicAdd. Phase 3 runs the 1-warp M64 prefix
+    scan in SMEM and scatters ``token_map`` across 64 CTAs using per-CTA block
+    reservation (at most one global atomic per active expert per CTA).
+    """
+
+    route_ctas = 64
+
+    @cute.jit
+    def __call__(
+        self,
+        a_input: cute.Tensor,
+        topk_ids: cute.Tensor,
+        packed_a_storage: cute.Tensor,
+        scale_storage: cute.Tensor,
+        trellis_rotations: cute.Tensor,
+        row_counts: cute.Tensor,
+        expert_write_rows: cute.Tensor,
+        token_map: cute.Tensor,
+        task_expert: cute.Tensor,
+        task_valid_rows: cute.Tensor,
+        expert_tile_base: cute.Tensor,
+        gate_tile_cnt: Int32,
+        stream: cuda.CUstream,
+    ):
+        num_tokens = Int32(a_input.shape[0])
+        h512_per_row = Int32(a_input.shape[1]) >> Int32(9)
+        total_units = num_tokens * h512_per_row
+        grid_x = (total_units + Int32(7)) >> Int32(3)
+        if grid_x > Int32(1128):
+            grid_x = Int32(1128)
+        if grid_x < Int32(1):
+            grid_x = Int32(1)
+        self.kernel_input_and_zero(
+            a_input,
+            cute.recast_tensor(packed_a_storage, cutlass.Uint32),
+            cute.recast_tensor(scale_storage, cutlass.Uint32),
+            trellis_rotations,
+            row_counts,
+            expert_write_rows,
+            task_expert,
+            expert_tile_base,
+        ).launch(
+            grid=(grid_x, 1, 1),
+            block=[256, 1, 1],
+            cluster=[1, 1, 1],
+            stream=stream,
+        )
+        self.kernel_hist(
+            topk_ids,
+            row_counts,
+            expert_tile_base,
+        ).launch(
+            grid=(self.route_ctas, 1, 1),
+            block=[256, 1, 1],
+            cluster=[1, 1, 1],
+            stream=stream,
+        )
+        self.kernel_scan_scatter(
+            topk_ids,
+            row_counts,
+            expert_write_rows,
+            token_map,
+            task_valid_rows,
+            expert_tile_base,
+            gate_tile_cnt,
+        ).launch(
+            grid=(self.route_ctas, 1, 1),
+            block=[256, 1, 1],
+            cluster=[1, 1, 1],
+            stream=stream,
+        )
+
+    @cute.kernel
+    def kernel_input_and_zero(
+        self,
+        a_input: cute.Tensor,
+        packed_a_u32: cute.Tensor,
+        scale_u32: cute.Tensor,
+        trellis_rotations: cute.Tensor,
+        row_counts: cute.Tensor,
+        expert_write_rows: cute.Tensor,
+        task_expert: cute.Tensor,
+        expert_tile_base: cute.Tensor,
+    ):
+        tidx, _, _ = cute.arch.thread_idx()
+        bidx, _, _ = cute.arch.block_idx()
+        gdimx, _, _ = cute.arch.grid_dim()
+        tid = Int32(tidx)
+        bid = Int32(bidx)
+        warp_idx = tid >> Int32(5)
+        lane = tid & Int32(31)
+
+        if bid == Int32(0):
+            num_experts = Int32(expert_tile_base.shape[0]) - Int32(1)
+            te_len = Int32(task_expert.shape[0])
+            if tid < Int32(16) and tid < te_len:
+                task_expert[te_len - Int32(1) - tid] = Int32(0)
+            e_idx = tid
+            while e_idx < num_experts:
+                row_counts[e_idx] = Int32(0)
+                expert_write_rows[e_idx] = Int32(0)
+                e_idx += Int32(256)
+
+        num_tokens = Int32(a_input.shape[0])
+        hidden_cols = Int32(a_input.shape[1])
+        h512_per_row = hidden_cols >> Int32(9)
+        total_units = num_tokens * h512_per_row
+        mx_blocks_per_row = hidden_cols >> Int32(5)
+        words_per_row = hidden_cols >> Int32(2)
+        scale_words_per_row = mx_blocks_per_row >> Int32(2)
+
+        block = lane >> Int32(3)
+        word = lane & Int32(7)
+        src_lo = (
+            (block << Int32(3))
+            | (word & Int32(4))
+            | ((word & Int32(1)) ^ ((word >> Int32(2)) & Int32(1)))
+        )
+        src_hi = src_lo | Int32(2)
+
+        total_warps = Int32(gdimx) << Int32(3)
+        unit = (bid << Int32(3)) + warp_idx
+        while unit < total_units:
+            tok = Int32(0)
+            h512 = Int32(0)
+            if h512_per_row == Int32(8):
+                tok = unit >> Int32(3)
+                h512 = unit & Int32(7)
+            else:
+                tok = unit // h512_per_row
+                h512 = unit - tok * h512_per_row
+            row_elem_base = Int64(tok) * Int64(hidden_cols)
+            quarters = tuple(
+                cute.make_rmem_tensor((4,), cutlass.Float32) for _q in range(4)
+            )
+            for quarter in cutlass.range_constexpr(4):
+                col = h512 * Int32(512) + Int32(quarter * 128) + (lane << Int32(2))
+                if cutlass.const_expr(a_input.element_type == cutlass.BFloat16):
+                    x0, x1, x2, x3 = _p8_ld_global_nc_bf16x4_to_f16_f32x4(
+                        get_ptr_as_int64(a_input, row_elem_base + Int64(col))
+                    )
+                else:
+                    x0, x1, x2, x3 = _p8_ld_global_nc_f16x4_to_f32x4(
+                        get_ptr_as_int64(a_input, row_elem_base + Int64(col))
+                    )
+                q0, q1, q2, q3 = _p8_had128_quad_unnormalized(x0, x1, x2, x3, lane)
+                quarters[quarter][0] = q0
+                quarters[quarter][1] = q1
+                quarters[quarter][2] = q2
+                quarters[quarter][3] = q3
+            for component in cutlass.range_constexpr(4):
+                y0, y1, y2, y3 = _p8_h512_mix_reference_order(
+                    quarters[0][component],
+                    quarters[1][component],
+                    quarters[2][component],
+                    quarters[3][component],
+                )
+                quarters[0][component] = y0
+                quarters[1][component] = y1
+                quarters[2][component] = y2
+                quarters[3][component] = y3
+            for quarter in cutlass.range_constexpr(4):
+                col = h512 * Int32(512) + Int32(quarter * 128) + (lane << Int32(2))
+                su0, su1, su2, su3 = _p8_ld_global_nc_f16x4_to_f32x4(
+                    get_ptr_as_int64(trellis_rotations, Int64(col))
+                )
+                h0 = _p8_mul_rn_f32(quarters[quarter][0], su0)
+                h1 = _p8_mul_rn_f32(quarters[quarter][1], su1)
+                h2 = _p8_mul_rn_f32(quarters[quarter][2], su2)
+                h3 = _p8_mul_rn_f32(quarters[quarter][3], su3)
+                h0, h1, h2, h3 = _p8_had128_quad_reference_order(
+                    h0, h1, h2, h3, lane
+                )
+                u0 = cute.arch.shuffle_sync(h0, src_lo)
+                u1 = cute.arch.shuffle_sync(h1, src_lo)
+                u2 = cute.arch.shuffle_sync(h2, src_lo)
+                u3 = cute.arch.shuffle_sync(h3, src_lo)
+                v0 = cute.arch.shuffle_sync(h0, src_hi)
+                v1 = cute.arch.shuffle_sync(h1, src_hi)
+                v2 = cute.arch.shuffle_sync(h2, src_hi)
+                v3 = cute.arch.shuffle_sync(h3, src_hi)
+                p0, p1, p2, p3 = u0, u1, v0, v1
+                if (word & Int32(2)) != Int32(0):
+                    p0, p1, p2, p3 = u2, u3, v2, v3
+                block_max = fmax_f32(
+                    fmax_f32(fabs_f32(p0), fabs_f32(p1)),
+                    fmax_f32(fabs_f32(p2), fabs_f32(p3)),
+                )
+                for offset in cutlass.range_constexpr(3):
+                    other = cute.arch.shuffle_sync_bfly(
+                        block_max, offset=1 << offset
+                    )
+                    block_max = fmax_f32(block_max, other)
+                _, hi_byte = pow2_ceil_ue8m0(
+                    block_max * cutlass.Float32(1.0 / 448.0)
+                )
+                hi_inv = ue8m0_to_output_scale(hi_byte)
+                hi_u32 = cvt_f32x4_to_e4m3x4(
+                    p0 * hi_inv,
+                    p1 * hi_inv,
+                    p2 * hi_inv,
+                    p3 * hi_inv,
+                )
+                col_word = h512 * Int32(128) + Int32(quarter * 32) + lane
+                packed_a_u32[tok * words_per_row + col_word] = hi_u32
+                hi_sb0 = cute.arch.shuffle_sync(hi_byte, Int32(0)) & Uint32(0xFF)
+                hi_sb1 = cute.arch.shuffle_sync(hi_byte, Int32(8)) & Uint32(0xFF)
+                hi_sb2 = cute.arch.shuffle_sync(hi_byte, Int32(16)) & Uint32(0xFF)
+                hi_sb3 = cute.arch.shuffle_sync(hi_byte, Int32(24)) & Uint32(0xFF)
+                if lane == Int32(0):
+                    scale_col_word = h512 * Int32(4) + Int32(quarter)
+                    scale_u32[
+                        tok * scale_words_per_row + scale_col_word
+                    ] = (
+                        hi_sb0
+                        | (hi_sb1 << Uint32(8))
+                        | (hi_sb2 << Uint32(16))
+                        | (hi_sb3 << Uint32(24))
+                    )
+            unit += total_warps
+
+    @cute.kernel
+    def kernel_hist(
+        self,
+        topk_ids: cute.Tensor,
+        row_counts: cute.Tensor,
+        expert_tile_base: cute.Tensor,
+    ):
+        tidx, _, _ = cute.arch.thread_idx()
+        bidx, _, _ = cute.arch.block_idx()
+        tid = Int32(tidx)
+        bid = Int32(bidx)
+        num_routes = Int32(topk_ids.shape[0])
+        num_experts = Int32(expert_tile_base.shape[0]) - Int32(1)
+
+        smem = cutlass.utils.SmemAllocator()
+
+        @cute.struct
+        class Storage:
+            words: cute.struct.Align[
+                cute.struct.MemRange[cutlass.Uint32, 320], 16
+            ]
+
+        storage = smem.allocate(Storage)
+        s_cnt = shared_ptr_to_u32(storage.words.data_ptr())
+
+        e_init = tid
+        while e_init < num_experts:
+            st_shared_u32(s_cnt + (e_init << Int32(2)), Uint32(0))
+            e_init += Int32(256)
+        cute.arch.sync_threads()
+
+        chunk = (num_routes + Int32(self.route_ctas - 1)) // Int32(self.route_ctas)
+        r_begin = bid * chunk
+        r_end = r_begin + chunk
+        if r_end > num_routes:
+            r_end = num_routes
+        r_idx = r_begin + tid
+        while r_idx < r_end:
+            exp_v = topk_ids[r_idx].to(Int32)
+            if exp_v >= Int32(0) and exp_v < num_experts:
+                _ = _p8_atomic_add_shared_u32(
+                    s_cnt + (exp_v << Int32(2)), Uint32(1)
+                )
+            r_idx += Int32(256)
+        cute.arch.sync_threads()
+
+        e_out = tid
+        while e_out < num_experts:
+            c = ld_shared_u32(s_cnt + (e_out << Int32(2)))
+            if c != Uint32(0):
+                _ = _p8_atomic_add_global_u32(
+                    get_ptr_as_int64(row_counts, Int64(e_out)), c
+                )
+            e_out += Int32(256)
+
+    @cute.kernel
+    def kernel_scan_scatter(
+        self,
+        topk_ids: cute.Tensor,
+        row_counts: cute.Tensor,
+        expert_write_rows: cute.Tensor,
+        token_map: cute.Tensor,
+        task_valid_rows: cute.Tensor,
+        expert_tile_base: cute.Tensor,
+        gate_tile_cnt: Int32,
+    ):
+        tidx, _, _ = cute.arch.thread_idx()
+        bidx, _, _ = cute.arch.block_idx()
+        tid = Int32(tidx)
+        bid = Int32(bidx)
+        warp_idx = tid >> Int32(5)
+        lane = tid & Int32(31)
+        num_routes = Int32(topk_ids.shape[0])
+        num_experts = Int32(expert_tile_base.shape[0]) - Int32(1)
+
+        smem = cutlass.utils.SmemAllocator()
+
+        @cute.struct
+        class Storage:
+            words: cute.struct.Align[
+                cute.struct.MemRange[cutlass.Uint32, 1280], 16
+            ]
+
+        storage = smem.allocate(Storage)
+        s_rc = shared_ptr_to_u32(storage.words.data_ptr())
+        s_tile_base = s_rc + Int32(1280)
+        s_local_cnt = s_tile_base + Int32(1280)
+        s_local_cur = s_local_cnt + Int32(1280)
+
+        e_init = tid
+        while e_init < num_experts:
+            st_shared_u32(s_rc + (e_init << Int32(2)), Uint32(row_counts[e_init].to(Int32)))
+            st_shared_u32(s_local_cnt + (e_init << Int32(2)), Uint32(0))
+            e_init += Int32(256)
+        cute.arch.sync_threads()
+
+        if warp_idx == Int32(0):
+            run_acc = Int32(0)
+            base = Int32(0)
+            while base < num_experts:
+                idx = base + lane
+                tiles_e = Int32(0)
+                if idx < num_experts:
+                    cnt = Int32(ld_shared_u32(s_rc + (idx << Int32(2))))
+                    tiles_e = (cnt + Int32(63)) >> Int32(6)
+                excl, sum_w = _p8_warp_excl_scan_and_sum_i32(tiles_e)
+                if idx < num_experts:
+                    t_start = run_acc + excl
+                    st_shared_u32(
+                        s_tile_base + (idx << Int32(2)), Uint32(t_start)
+                    )
+                    if bid == Int32(0):
+                        expert_tile_base[idx] = t_start
+                run_acc += sum_w
+                base += Int32(32)
+            if bid == Int32(0) and lane == Int32(0):
+                expert_tile_base[num_experts] = run_acc
+        cute.arch.sync_threads()
+
+        if bid == Int32(0):
+            e_idx = tid
+            while e_idx < num_experts:
+                cnt = Int32(ld_shared_u32(s_rc + (e_idx << Int32(2))))
+                if cnt > Int32(0):
+                    t_base = Int32(ld_shared_u32(s_tile_base + (e_idx << Int32(2))))
+                    rem = cnt
+                    t_off = Int32(0)
+                    while rem > Int32(0):
+                        vr = rem
+                        if vr > Int32(64):
+                            vr = Int32(64)
+                        task_valid_rows[(t_base + t_off) * gate_tile_cnt] = vr
+                        rem -= Int32(64)
+                        t_off += Int32(1)
+                e_idx += Int32(256)
+
+        chunk = (num_routes + Int32(self.route_ctas - 1)) // Int32(self.route_ctas)
+        r_begin = bid * chunk
+        r_end = r_begin + chunk
+        if r_end > num_routes:
+            r_end = num_routes
+
+        r_idx = r_begin + tid
+        while r_idx < r_end:
+            exp_v = topk_ids[r_idx].to(Int32)
+            if exp_v >= Int32(0) and exp_v < num_experts:
+                _ = _p8_atomic_add_shared_u32(
+                    s_local_cnt + (exp_v << Int32(2)), Uint32(1)
+                )
+            r_idx += Int32(256)
+        cute.arch.sync_threads()
+
+        e_res = tid
+        while e_res < num_experts:
+            lc = ld_shared_u32(s_local_cnt + (e_res << Int32(2)))
+            if lc != Uint32(0):
+                g_off = _p8_atomic_add_global_u32(
+                    get_ptr_as_int64(expert_write_rows, Int64(e_res)), lc
+                )
+                st_shared_u32(s_local_cur + (e_res << Int32(2)), g_off)
+            e_res += Int32(256)
+        cute.arch.sync_threads()
+
+        r_out = r_begin + tid
+        while r_out < r_end:
+            exp_v = topk_ids[r_out].to(Int32)
+            if exp_v >= Int32(0) and exp_v < num_experts:
+                pos = Int32(
+                    _p8_atomic_add_shared_u32(
+                        s_local_cur + (exp_v << Int32(2)), Uint32(1)
+                    )
+                )
+                t_base = Int32(ld_shared_u32(s_tile_base + (exp_v << Int32(2))))
+                token_map[(t_base << Int32(6)) + pos] = r_out
+            r_out += Int32(256)
+
+
 class P8DynamicKernelBackend(MoEDynamicKernelBackend):
     """The shared dynamic kernel with the P8 input boundary and phase owners.
 
@@ -1317,6 +1739,7 @@ class P8DynamicKernelBackend(MoEDynamicKernelBackend):
             self.trellis_layout_rate = layout_bits
         self.p8_decode_prologue_kernel = P8DecodePrologueRP2Kernel()
         self.p8_grouped_m16_prologue_kernel = P8GroupedM16PrologueKernel()
+        self.p8_grouped_m64_prologue_kernel = P8GroupedM64PrologueKernel()
         self.p8_m16_phase1_kernel = None
         self.p8_m16_phase2_kernel = None
         super().__init__(*args, trellis_bits=layout_bits, **kwargs)
@@ -1353,6 +1776,29 @@ class P8DynamicKernelBackend(MoEDynamicKernelBackend):
             and self.p8_m16_phase1_kernel is not None
             and self.p8_m16_phase2_kernel is not None
             and int(getattr(self.materialized_phase1_kernel, "p8_intermediate", 0)) >= 256
+            and not getattr(
+                self.materialized_phase1_kernel, "p8_down_remainder", False
+            )
+            and not getattr(
+                self.materialized_phase2_kernel, "p8_down_remainder", False
+            )
+            and not getattr(
+                self.materialized_phase1_kernel, "diagnostic_raw_fc1", False
+            )
+        )
+
+    def _use_grouped_m64_prefill(self) -> bool:
+        return bool(
+            self.p8_full_coupled
+            and self.w4a8_m64_materialized
+            and not self.p8_small_m
+            and not self.p8_grouped_m32
+            and self.deterministic_output
+            and self.external_materialized_fc1
+            and self.external_materialized_fc2
+            and not self.nvfp4_split_materialized
+            and not getattr(self, "p8_down_remainder", False)
+            and not getattr(self, "p8_input_prequant_diagnostic", False)
             and not getattr(
                 self.materialized_phase1_kernel, "p8_down_remainder", False
             )
@@ -1570,6 +2016,79 @@ class P8DynamicKernelBackend(MoEDynamicKernelBackend):
                 stream,
             )
             self.p8_m16_phase2_kernel(
+                intermediate_u32,
+                down_rp,
+                down_sfb_rp,
+                scatter_output,
+                token_map,
+                token_weights,
+                task_expert,
+                task_valid_rows,
+                expert_tile_base,
+                down_alpha,
+                global_scale,
+                trellis_lut,
+                expert_rate,
+                w2_expert_base,
+                trellis_rotations,
+                gate_tile_cnt,
+                Int32(b_down.shape[0]) // Int32(256),
+                max_active_clusters,
+                stream,
+            )
+        elif cutlass.const_expr(self._use_grouped_m64_prefill()):
+            assert trellis_rotations is not None
+            assert (
+                w13_rp is not None
+                and w13_sfb_rp is not None
+                and down_rp is not None
+                and down_sfb_rp is not None
+            )
+            if cutlass.const_expr(trellis_lut is None):
+                trellis_lut = row_counts
+            n_int = Int32(b_w13.shape[0]) // Int32(2)
+            gate_tile_cnt = (
+                n_int + Int32(self.tile_shape_mnk[1]) - Int32(1)
+            ) // Int32(self.tile_shape_mnk[1])
+            self.p8_grouped_m64_prologue_kernel(
+                a_input,
+                topk_ids,
+                packed_a_storage,
+                scale_storage,
+                trellis_rotations,
+                row_counts,
+                expert_write_rows,
+                token_map,
+                task_expert,
+                task_valid_rows,
+                expert_tile_base,
+                gate_tile_cnt,
+                stream,
+            )
+            self.materialized_phase1_kernel(
+                packed_a_storage,
+                scale_storage,
+                w13_rp,
+                w13_sfb_rp,
+                intermediate_u32,
+                token_map,
+                token_weights,
+                task_expert,
+                task_valid_rows,
+                expert_tile_base,
+                alpha,
+                input_global_scale,
+                trellis_lut,
+                expert_rate,
+                w13_expert_base,
+                trellis_rotations,
+                Int32(a_input.shape[1]) // Int32(128),
+                gate_tile_cnt,
+                Int32(b_w13.shape[0]) // Int32(256),
+                max_active_clusters,
+                stream,
+            )
+            self.materialized_phase2_kernel(
                 intermediate_u32,
                 down_rp,
                 down_sfb_rp,
@@ -1957,7 +2476,18 @@ class P8DynamicKernelBackend(MoEDynamicKernelBackend):
         """
 
         # A scalar CuTe coordinate on rank-2 input is colexicographic, not
-        # a row-major storage offset. Use explicit token/channel coordinates.
+        # a row-major storage offset. Use explicit row-major element offsets.
+        hidden_cols = Int32(a_input.shape[1])
+        row_elem_base = Int64(token_idx) * Int64(hidden_cols)
+        sf_row_base = Int64(token_idx) * Int64(mx_blocks_per_row)
+        block_in_q = lane >> Int32(3)
+        word = lane & Int32(7)
+        src_lo = (
+            (block_in_q << Int32(3))
+            | (word & Int32(4))
+            | ((word & Int32(1)) ^ ((word >> Int32(2)) & Int32(1)))
+        )
+        src_hi = src_lo | Int32(2)
         h512 = warp_partition
         while h512 < mx_blocks_per_row // Int32(16):
             quarters = tuple(
@@ -1965,24 +2495,29 @@ class P8DynamicKernelBackend(MoEDynamicKernelBackend):
             )
             for quarter in cutlass.range_constexpr(4):
                 col = h512 * Int32(512) + Int32(quarter * 128) + lane * Int32(4)
-                quarters[quarter][0] = cutlass.Float16(
-                    a_input[token_idx, col].to(cutlass.Float32)
-                ).to(cutlass.Float32)
-                quarters[quarter][1] = cutlass.Float16(
-                    a_input[token_idx, col + Int32(1)].to(cutlass.Float32)
-                ).to(cutlass.Float32)
-                quarters[quarter][2] = cutlass.Float16(
-                    a_input[token_idx, col + Int32(2)].to(cutlass.Float32)
-                ).to(cutlass.Float32)
-                quarters[quarter][3] = cutlass.Float16(
-                    a_input[token_idx, col + Int32(3)].to(cutlass.Float32)
-                ).to(cutlass.Float32)
+                if cutlass.const_expr(a_input.element_type == cutlass.BFloat16):
+                    x0, x1, x2, x3 = _p8_ld_global_nc_bf16x4_to_f16_f32x4(
+                        get_ptr_as_int64(a_input, row_elem_base + Int64(col))
+                    )
+                elif cutlass.const_expr(a_input.element_type == cutlass.Float16):
+                    x0, x1, x2, x3 = _p8_ld_global_nc_f16x4_to_f32x4(
+                        get_ptr_as_int64(a_input, row_elem_base + Int64(col))
+                    )
+                else:
+                    x0 = cutlass.Float16(
+                        a_input[token_idx, col].to(cutlass.Float32)
+                    ).to(cutlass.Float32)
+                    x1 = cutlass.Float16(
+                        a_input[token_idx, col + Int32(1)].to(cutlass.Float32)
+                    ).to(cutlass.Float32)
+                    x2 = cutlass.Float16(
+                        a_input[token_idx, col + Int32(2)].to(cutlass.Float32)
+                    ).to(cutlass.Float32)
+                    x3 = cutlass.Float16(
+                        a_input[token_idx, col + Int32(3)].to(cutlass.Float32)
+                    ).to(cutlass.Float32)
                 q0, q1, q2, q3 = _p8_had128_quad_unnormalized(
-                    quarters[quarter][0],
-                    quarters[quarter][1],
-                    quarters[quarter][2],
-                    quarters[quarter][3],
-                    lane,
+                    x0, x1, x2, x3, lane
                 )
                 quarters[quarter][0] = q0
                 quarters[quarter][1] = q1
@@ -2000,59 +2535,72 @@ class P8DynamicKernelBackend(MoEDynamicKernelBackend):
                 quarters[3][component] = y3
             for quarter in cutlass.range_constexpr(4):
                 output_col = h512 * Int32(512) + Int32(quarter * 128) + lane * Int32(4)
-                h0 = _p8_mul_rn_f32(
-                    quarters[quarter][0],
-                    scale_component[output_col].to(cutlass.Float32),
-                )
-                h1 = _p8_mul_rn_f32(
-                    quarters[quarter][1],
-                    scale_component[output_col + Int32(1)].to(cutlass.Float32),
-                )
-                h2 = _p8_mul_rn_f32(
-                    quarters[quarter][2],
-                    scale_component[output_col + Int32(2)].to(cutlass.Float32),
-                )
-                h3 = _p8_mul_rn_f32(
-                    quarters[quarter][3],
-                    scale_component[output_col + Int32(3)].to(cutlass.Float32),
-                )
+                if cutlass.const_expr(scale_component.element_type == cutlass.Float16):
+                    su0, su1, su2, su3 = _p8_ld_global_nc_f16x4_to_f32x4(
+                        get_ptr_as_int64(scale_component, Int64(output_col))
+                    )
+                else:
+                    su0 = scale_component[output_col].to(cutlass.Float32)
+                    su1 = scale_component[output_col + Int32(1)].to(cutlass.Float32)
+                    su2 = scale_component[output_col + Int32(2)].to(cutlass.Float32)
+                    su3 = scale_component[output_col + Int32(3)].to(cutlass.Float32)
+                h0 = _p8_mul_rn_f32(quarters[quarter][0], su0)
+                h1 = _p8_mul_rn_f32(quarters[quarter][1], su1)
+                h2 = _p8_mul_rn_f32(quarters[quarter][2], su2)
+                h3 = _p8_mul_rn_f32(quarters[quarter][3], su3)
                 h0, h1, h2, h3 = _p8_had128_quad_reference_order(h0, h1, h2, h3, lane)
-                group = lane >> Int32(3)
-                values = cute.make_rmem_tensor((32,), cutlass.Float32)
-                block_max = cutlass.Float32(0.0)
-                for elem in cutlass.range_constexpr(32):
-                    component = elem & Int32(3)
-                    owned = h0
-                    if component == Int32(1):
-                        owned = h1
-                    elif component == Int32(2):
-                        owned = h2
-                    elif component == Int32(3):
-                        owned = h3
-                    source_lane = group * Int32(8) + elem // Int32(4)
-                    value = cute.arch.shuffle_sync(owned, source_lane)
-                    values[elem] = value
-                    block_max = fmax_f32(block_max, fabs_f32(value))
-                payload, scale_byte = quantize_block_fp8_mx(
-                    _w4a8_trellis_permute_k32(values), block_max
+
+                # Warp-parallel exact P8 K32 permute + MXFP8 quantization (1 coalesced 128B store/warp)
+                u0 = cute.arch.shuffle_sync(h0, src_lo)
+                u1 = cute.arch.shuffle_sync(h1, src_lo)
+                u2 = cute.arch.shuffle_sync(h2, src_lo)
+                u3 = cute.arch.shuffle_sync(h3, src_lo)
+                v0 = cute.arch.shuffle_sync(h0, src_hi)
+                v1 = cute.arch.shuffle_sync(h1, src_hi)
+                v2 = cute.arch.shuffle_sync(h2, src_hi)
+                v3 = cute.arch.shuffle_sync(h3, src_hi)
+                p0, p1, p2, p3 = u0, u1, v0, v1
+                if (word & Int32(2)) != Int32(0):
+                    p0, p1, p2, p3 = u2, u3, v2, v3
+                block_max = fmax_f32(
+                    fmax_f32(fabs_f32(p0), fabs_f32(p1)),
+                    fmax_f32(fabs_f32(p2), fabs_f32(p3)),
                 )
-                if (lane & Int32(7)) == Int32(0):
-                    block = h512 * Int32(16) + Int32(quarter * 4) + group
-                    block_start = block * Int32(32)
-                    payload_row = token_idx * Int32(a_input.shape[1])
-                    for pair in cutlass.range_constexpr(4):
-                        packed64 = (
-                            Uint64(payload[pair * 2 + 1]) << Uint64(32)
-                        ) | Uint64(payload[pair * 2])
-                        st_global_u64(
-                            get_ptr_as_int64(
-                                packed_a_storage,
-                                payload_row + block_start + Int32(pair * 8),
-                            ),
-                            packed64,
-                        )
-                    scale_storage[token_idx * mx_blocks_per_row + block] = Uint8(
-                        scale_byte & Uint32(0xFF)
+                for offset in cutlass.range_constexpr(3):
+                    other = cute.arch.shuffle_sync_bfly(block_max, offset=1 << offset)
+                    block_max = fmax_f32(block_max, other)
+                _, scale_byte = pow2_ceil_ue8m0(
+                    block_max * cutlass.Float32(1.0 / 448.0)
+                )
+                inv_scale = ue8m0_to_output_scale(scale_byte)
+                payload_u32 = cvt_f32x4_to_e4m3x4(
+                    p0 * inv_scale,
+                    p1 * inv_scale,
+                    p2 * inv_scale,
+                    p3 * inv_scale,
+                )
+                q_block_base = h512 * Int32(16) + Int32(quarter * 4)
+                st_global_u32(
+                    get_ptr_as_int64(
+                        packed_a_storage,
+                        row_elem_base
+                        + Int64((q_block_base + block_in_q) * Int32(32) + (word << Int32(2))),
+                    ),
+                    payload_u32,
+                )
+                sb0 = cute.arch.shuffle_sync(scale_byte, Int32(0)) & Uint32(0xFF)
+                sb1 = cute.arch.shuffle_sync(scale_byte, Int32(8)) & Uint32(0xFF)
+                sb2 = cute.arch.shuffle_sync(scale_byte, Int32(16)) & Uint32(0xFF)
+                sb3 = cute.arch.shuffle_sync(scale_byte, Int32(24)) & Uint32(0xFF)
+                if lane == Int32(0):
+                    st_global_u32(
+                        get_ptr_as_int64(
+                            scale_storage, sf_row_base + Int64(q_block_base)
+                        ),
+                        sb0
+                        | (sb1 << Uint32(8))
+                        | (sb2 << Uint32(16))
+                        | (sb3 << Uint32(24)),
                     )
             h512 += Int32(self.input_warps_per_token)
 

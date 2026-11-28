@@ -1446,13 +1446,28 @@ class P8NativeTPMoE:
         # plus any alignment padding after it (none at the serving geometry);
         # that padding lies outside every region and no kernel addresses it.
         skip_all_clear = bool(
-            self.rp2_skip_input_clear
-            and small_m
-            and self.full_coupled
-            and self.p8_input_rowpack
-            and self.fc1_broadcast_a
-            and self.per_expert_rates
-            and tile_m == 16
+            (
+                self.rp2_skip_input_clear
+                and small_m
+                and self.full_coupled
+                and self.p8_input_rowpack
+                and self.fc1_broadcast_a
+                and self.per_expert_rates
+                and tile_m == 16
+            )
+            or (
+                not small_m
+                and materialized
+                and self.full_coupled
+                and self.per_expert_rates
+                and self.deterministic_output
+                and not self.p8_down_remainder
+                and not self.debug_capture
+                and (
+                    (tile_m == 32 and self.intermediate >= 256)
+                    or (tile_m == 64 and self.compact_input_storage)
+                )
+            )
         )
         if not skip_all_clear:
             if (

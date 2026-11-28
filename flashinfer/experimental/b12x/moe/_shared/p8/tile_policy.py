@@ -15,7 +15,7 @@ def select_tile(expected_m):
 
     if type(expected_m) is not int or expected_m < 1:
         raise ValueError("expected_m must be a positive integer")
-    return (16 if expected_m <= 1 else 32 if expected_m <= 512 else 64, 128)
+    return (16 if expected_m <= 1 else 32 if expected_m <= 256 else 64, 128)
 
 
 def row_tiles(valid_rows, tile_m):

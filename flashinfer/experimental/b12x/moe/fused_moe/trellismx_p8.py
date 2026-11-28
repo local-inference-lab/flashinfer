@@ -1405,7 +1405,7 @@ def _p8_parameter_space(query: TrellisMxP8Query, device) -> ParameterSpace:
     """
 
     direct = 0 < int(query.num_tokens) <= int(query.direct_tokens)
-    grouped_tile = 32 if int(query.num_tokens) > 128 else 64
+    grouped_tile = 32 if int(query.num_tokens) > 256 else 64
     macs = (
         (0,)
         if int(query.mac_pin)

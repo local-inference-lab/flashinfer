@@ -232,6 +232,7 @@ class P8H128NarrowFC1Kernel(P8W4A8MaterializedPhase1Kernel):
     p8_broadcast_a = False
     p8_grouped_rp2 = False
     p8_grouped_1plane = False
+    p8_cold_m16_from_m64 = False
     p8_use_pdl = False
     # Set by the owning runtime before compilation. TP4 remains the default.
     p8_intermediate = 512
@@ -1810,7 +1811,7 @@ class P8H128NarrowFC1Kernel(P8W4A8MaterializedPhase1Kernel):
             )
         grouped_a_token = Int32(-1)
         if cutlass.const_expr(getattr(self, "p8_grouped_1plane", False)):
-            tile_base = source_m_tile * Int32(16)
+            tile_base = source_m_tile * Int32(self.source_tile_m)
             if tid < Int32(64):
                 r_idx = tid >> Int32(2)
                 if r_idx < valid_rows:
@@ -3593,9 +3594,13 @@ class P8H128NarrowFC1Kernel(P8W4A8MaterializedPhase1Kernel):
         if cutlass.const_expr(getattr(self, "p8_use_pdl", False)):
             cute.arch.griddepcontrol_wait()
         if cutlass.const_expr(getattr(self, "p8_grouped_1plane", False)):
-            num_tiles = expert_tile_base[
-                Int32(expert_tile_base.shape[0]) - Int32(1)
-            ].to(Int32)
+            max_tasks = Int32(task_valid_rows.shape[0])
+            if cutlass.const_expr(getattr(self, "p8_cold_m16_from_m64", False)):
+                num_tiles = task_valid_rows[max_tasks - Int32(1)].to(Int32)
+            else:
+                num_tiles = expert_tile_base[
+                    Int32(expert_tile_base.shape[0]) - Int32(1)
+                ].to(Int32)
             total_tasks = num_tiles * intermediate_tiles
             tiles_pow2 = (intermediate_tiles & (intermediate_tiles - Int32(1))) == Int32(0)
             tiles_mask = intermediate_tiles - Int32(1)
@@ -3621,8 +3626,15 @@ class P8H128NarrowFC1Kernel(P8W4A8MaterializedPhase1Kernel):
                 else:
                     route = task // intermediate_tiles
                     output_tile = task - route * intermediate_tiles
-                expert = task_expert[route].to(Int32)
-                vrows = task_valid_rows[route].to(Int32)
+                if cutlass.const_expr(getattr(self, "p8_cold_m16_from_m64", False)):
+                    meta_base = route * intermediate_tiles
+                    source_tile = task_expert[meta_base + Int32(1)].to(Int32)
+                    expert = task_expert[meta_base + Int32(2)].to(Int32)
+                    vrows = task_valid_rows[meta_base + Int32(1)].to(Int32)
+                else:
+                    source_tile = route
+                    expert = task_expert[route].to(Int32)
+                    vrows = task_valid_rows[route].to(Int32)
                 if expert >= Int32(0) and expert < experts_count:
                     self._run_task(
                         packed_a_u32,
@@ -3638,7 +3650,7 @@ class P8H128NarrowFC1Kernel(P8W4A8MaterializedPhase1Kernel):
                         smem_base,
                         tid,
                         warp_idx,
-                        route,
+                        source_tile,
                         Int32(0),
                         expert,
                         output_tile,
@@ -3660,10 +3672,20 @@ class P8H128NarrowFC1Kernel(P8W4A8MaterializedPhase1Kernel):
                         pdl_signaled = Int32(1)
                 if Int32(gdimz) < total_tasks:
                     if tid == Int32(0):
-                        next_t = Int32(gdimz) + atomic_add_global_i32(
-                            get_ptr_as_int64(expert_tile_base, Int32(0)),
-                            Int32(1),
-                        )
+                        if cutlass.const_expr(
+                            getattr(self, "p8_cold_m16_from_m64", False)
+                        ):
+                            next_t = Int32(gdimz) + atomic_add_global_i32(
+                                get_ptr_as_int64(
+                                    task_valid_rows, max_tasks - Int32(2)
+                                ),
+                                Int32(1),
+                            )
+                        else:
+                            next_t = Int32(gdimz) + atomic_add_global_i32(
+                                get_ptr_as_int64(expert_tile_base, Int32(0)),
+                                Int32(1),
+                            )
                         st_shared_u32(smem_base, Uint32(next_t))
                     cute.arch.sync_threads()
                     task = Int32(ld_shared_u32(smem_base))

@@ -567,6 +567,234 @@ def _p8_fclamp_10(x: cutlass.Float32, *, loc=None, ip=None):
     return cutlass.Float32(res)
 
 
+@dsl_user_op
+def _p8_ballot_eq_i32_pf(lhs: Int32, rhs: Int32, *, loc=None, ip=None) -> Uint32:
+    return Uint32(
+        llvm.inline_asm(
+            T.i32(),
+            [Int32(lhs).ir_value(loc=loc, ip=ip), Int32(rhs).ir_value(loc=loc, ip=ip)],
+            "{ .reg .pred p; setp.eq.s32 p, $1, $2; vote.sync.ballot.b32 $0, p, 0xffffffff; }",
+            "=r,r,r",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def _p8_popc_u32_pf(mask: Uint32, *, loc=None, ip=None) -> Int32:
+    return Int32(
+        llvm.inline_asm(
+            T.i32(),
+            [Uint32(mask).ir_value(loc=loc, ip=ip)],
+            "popc.b32 $0, $1;",
+            "=r,r",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+class P8MixedPartitionKernel:
+    """Single-CTA device-side partitioner offloading <=16-row single/tail M64 tiles to M16.
+
+    Scans ``expert_tile_base[0..E]`` in shared memory. Any expert with an odd number
+    of M64 tiles whose final tile has ``1 <= valid_rows <= 16`` is a cold-M16 candidate.
+    When at least ``cold_threshold`` candidates exist, packs them in LPT rate order
+    (``k4 -> k3 -> p25 -> k2``) into unused ``+1/+2`` metadata slots of ``task_expert``
+    and ``task_valid_rows``, zeroes their M64 ``task_valid_rows[t * inter_tiles]`` marker
+    so the M64/M128 FC1/FC2 kernels skip them, and initializes the M16 work-stealing
+    counters in ``task_valid_rows[max_tasks - 3 : max_tasks]``. Otherwise publishes
+    ``cold_count = 0`` so M16 FC1/FC2 exit immediately with zero host sync.
+    """
+
+    threads_per_cta = 128
+    shared_words = 1536
+    cold_threshold = 40
+
+    @cute.jit
+    def __call__(
+        self,
+        expert_tile_base: cute.Tensor,
+        expert_rate: cute.Tensor,
+        task_expert: cute.Tensor,
+        task_valid_rows: cute.Tensor,
+        intermediate_tiles: cutlass.Int32,
+        stream: cuda.CUstream,
+    ):
+        self.kernel(
+            expert_tile_base,
+            expert_rate,
+            task_expert,
+            task_valid_rows,
+            intermediate_tiles,
+        ).launch(
+            grid=(1, 1, 1),
+            block=[self.threads_per_cta, 1, 1],
+            stream=stream,
+        )
+
+    @cute.kernel
+    def kernel(
+        self,
+        expert_tile_base: cute.Tensor,
+        expert_rate: cute.Tensor,
+        task_expert: cute.Tensor,
+        task_valid_rows: cute.Tensor,
+        intermediate_tiles: cutlass.Int32,
+    ):
+        tidx, _, _ = cute.arch.thread_idx()
+        tid = Int32(tidx)
+        warp_idx = cute.arch.make_warp_uniform(cute.arch.warp_idx())
+        lane = tid & Int32(31)
+        smem = cutlass.utils.SmemAllocator()
+
+        @cute.struct
+        class Storage:
+            words: cute.struct.Align[
+                cute.struct.MemRange[cutlass.Uint32, self.shared_words], 128
+            ]
+
+        storage = smem.allocate(Storage)
+        smem_base = shared_ptr_to_u32(storage.words.data_ptr())
+        max_tasks = Int32(task_valid_rows.shape[0])
+        num_experts = Int32(expert_tile_base.shape[0] - 1)
+        if intermediate_tiles < Int32(6):
+            if tid == Int32(0):
+                task_valid_rows[max_tasks - Int32(1)] = Int32(0)
+        else:
+            s_etb = smem_base
+            s_bkt = smem_base + Int32(1216)
+            s_tlast = smem_base + Int32(2432)
+            s_vr = smem_base + Int32(3648)
+            s_pos = smem_base + Int32(4864)
+            s_total = smem_base + Int32(6080)
+
+            i = tid
+            while i <= num_experts:
+                st_shared_u32(
+                    s_etb + (i << Int32(2)),
+                    Uint32(expert_tile_base[i].to(Int32)),
+                )
+                i += Int32(128)
+            cute.arch.sync_threads()
+
+            e = tid
+            while e < num_experts:
+                b0 = Int32(ld_shared_u32(s_etb + (e << Int32(2))))
+                b1 = Int32(ld_shared_u32(s_etb + ((e + Int32(1)) << Int32(2))))
+                nt = b1 - b0
+                bkt = Int32(4)
+                t_last = Int32(0)
+                vr = Int32(0)
+                if (nt & Int32(1)) != Int32(0):
+                    t_last = b1 - Int32(1)
+                    vr = task_valid_rows[t_last * intermediate_tiles].to(Int32)
+                    if vr > Int32(0) and vr <= Int32(16):
+                        rc = Int32(3) - expert_rate[e].to(Int32)
+                        if rc < Int32(0):
+                            rc = Int32(0)
+                        if rc > Int32(3):
+                            rc = Int32(3)
+                        bkt = rc
+                st_shared_u32(s_bkt + (e << Int32(2)), Uint32(bkt))
+                st_shared_u32(s_tlast + (e << Int32(2)), Uint32(t_last))
+                st_shared_u32(s_vr + (e << Int32(2)), Uint32(vr))
+                e += Int32(128)
+            cute.arch.sync_threads()
+
+            if warp_idx == Int32(0):
+                c0 = Int32(0)
+                c1 = Int32(0)
+                c2 = Int32(0)
+                c3 = Int32(0)
+                base = Int32(0)
+                while base < num_experts:
+                    idx = base + lane
+                    bval = Int32(4)
+                    if idx < num_experts:
+                        bval = Int32(ld_shared_u32(s_bkt + (idx << Int32(2))))
+                    c0 += _p8_popc_u32_pf(_p8_ballot_eq_i32_pf(bval, Int32(0)))
+                    c1 += _p8_popc_u32_pf(_p8_ballot_eq_i32_pf(bval, Int32(1)))
+                    c2 += _p8_popc_u32_pf(_p8_ballot_eq_i32_pf(bval, Int32(2)))
+                    c3 += _p8_popc_u32_pf(_p8_ballot_eq_i32_pf(bval, Int32(3)))
+                    base += Int32(32)
+                total_cold = c0 + c1 + c2 + c3
+                if total_cold >= Int32(self.cold_threshold):
+                    off0 = Int32(0)
+                    off1 = c0
+                    off2 = off1 + c1
+                    off3 = off2 + c2
+                    lane_mask = (Uint32(1) << Uint32(lane)) - Uint32(1)
+                    base = Int32(0)
+                    while base < num_experts:
+                        idx = base + lane
+                        bval = Int32(4)
+                        if idx < num_experts:
+                            bval = Int32(ld_shared_u32(s_bkt + (idx << Int32(2))))
+                        m0 = _p8_ballot_eq_i32_pf(bval, Int32(0))
+                        m1 = _p8_ballot_eq_i32_pf(bval, Int32(1))
+                        m2 = _p8_ballot_eq_i32_pf(bval, Int32(2))
+                        m3 = _p8_ballot_eq_i32_pf(bval, Int32(3))
+                        if bval == Int32(0):
+                            st_shared_u32(
+                                s_pos + (idx << Int32(2)),
+                                Uint32(off0 + _p8_popc_u32_pf(m0 & lane_mask)),
+                            )
+                        elif bval == Int32(1):
+                            st_shared_u32(
+                                s_pos + (idx << Int32(2)),
+                                Uint32(off1 + _p8_popc_u32_pf(m1 & lane_mask)),
+                            )
+                        elif bval == Int32(2):
+                            st_shared_u32(
+                                s_pos + (idx << Int32(2)),
+                                Uint32(off2 + _p8_popc_u32_pf(m2 & lane_mask)),
+                            )
+                        elif bval == Int32(3):
+                            st_shared_u32(
+                                s_pos + (idx << Int32(2)),
+                                Uint32(off3 + _p8_popc_u32_pf(m3 & lane_mask)),
+                            )
+                        off0 += _p8_popc_u32_pf(m0)
+                        off1 += _p8_popc_u32_pf(m1)
+                        off2 += _p8_popc_u32_pf(m2)
+                        off3 += _p8_popc_u32_pf(m3)
+                        base += Int32(32)
+                    if lane == Int32(0):
+                        st_shared_u32(s_total, Uint32(total_cold))
+                        task_valid_rows[max_tasks - Int32(1)] = total_cold
+                        task_valid_rows[max_tasks - Int32(2)] = Int32(0)
+                        task_valid_rows[max_tasks - Int32(3)] = Int32(0)
+                else:
+                    if lane == Int32(0):
+                        st_shared_u32(s_total, Uint32(0))
+                        task_valid_rows[max_tasks - Int32(1)] = Int32(0)
+            cute.arch.sync_threads()
+
+            active_cold = Int32(ld_shared_u32(s_total))
+            if active_cold > Int32(0):
+                e = tid
+                while e < num_experts:
+                    bval = Int32(ld_shared_u32(s_bkt + (e << Int32(2))))
+                    if bval < Int32(4):
+                        pos = Int32(ld_shared_u32(s_pos + (e << Int32(2))))
+                        t_last = Int32(ld_shared_u32(s_tlast + (e << Int32(2))))
+                        vr = Int32(ld_shared_u32(s_vr + (e << Int32(2))))
+                        slot_base = pos * intermediate_tiles
+                        task_expert[slot_base + Int32(1)] = t_last
+                        task_expert[slot_base + Int32(2)] = e
+                        task_valid_rows[slot_base + Int32(1)] = vr
+                        task_valid_rows[t_last * intermediate_tiles] = Int32(0)
+                    e += Int32(128)
+
+
 class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
     """12-warp warp-specialized (8 QMMA + 4 NPK) M128/N128 FC1 owner (`<=47.5 KiB` SMEM)."""
 
@@ -577,7 +805,7 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
     owned_row_groups = 16
 
     coop_threads = 384
-    tasks_per_cta = 3
+    tasks_per_cta = 0
 
     def __init__(
         self,
@@ -601,35 +829,37 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
         self.dx2_shared_bytes = max(2 * self.stage_bytes, self.tile_m * 128 * 4)
         self.dx2_shared_words = (self.dx2_shared_bytes + 3) // 4
 
-        # SMEM header [0..2560) (`46,592 B` = `45.50 KiB` at K4, `48,640 B` at K5 <= 48 KiB):
-        #   [0..1216):    smem_etb (up to 304 uint32s)
-        #   [1216..2432): smem_super_base (up to 304 uint32s, M128 super-tile prefix sums)
-        #   [2464..2560): smem_task_meta (tile0, tile1, expert_idx, output_tile,
-        #                 valid0, valid1, m_mask, task_slot, task_tail)
-        # 2-stage M128xK64 A+SFA+SFB [2560..22016):
-        #   A[8192] + SFA[512] + gate_SFB[512] + up_SFB[512] = 9,728 B/stage -> 19,456 B
-        # 2-stage K=32 raw_B [22016..30208 at K4, 32256 at K5]:
-        #   gate_B[64*tile_u32] + up_B[64*tile_u32] = 4,096 B/stage (K4) -> 8,192 B
-        # 2-slot K=32 decoded E4M3 B ring [dec_b_start..+16384]:
-        #   2 * (4,096 B gate + 4,096 B up) = 16,384 B
-        # Epilogue stages one M64 sub-tile at a time inside [2560..39424):
+        # SMEM header [0..3584) (`47,616 B` = `46.50 KiB` at K4 <= 48 KiB default SMEM):
+        #   [0..1168):    smem_etb (up to 292 uint32s)
+        #   [1168..2336): smem_super_base (up to 292 uint32s, M128 super-tile prefix sums)
+        #   [2336..3504): smem_eorder (up to 292 uint32s, rate-bucketed LPT expert order)
+        #   [3504..3584): smem_task_meta (tile0, tile1, expert_idx, output_tile,
+        #                 valid0, valid1, m_mask, task_slot, task_tail, gdimz,
+        #                 c_ptr_lo/hi, alpha_val, rows_capacity, intermediate_tiles, n_active)
+        # 2-stage M128xK64 A [3584..19968): 2 * 8,192 B = 16,384 B (indexed by k64 & 1)
+        # 2-stage K128 SFA+SFB [19968..23040): 2 * (512 SFA + 512 gate_SFB + 512 up_SFB)
+        #   = 3,072 B (indexed by (k64 >> 1) & 1, staged only on even k64 slices)
+        # 2-stage K=32 raw_B [23040..31232 at K4]: 2 * 4,096 B = 8,192 B
+        # 2-slot K=32 decoded E4M3 B ring [31232..47616 at K4]: 2 * 8,192 B = 16,384 B
+        # Epilogue stages one M64 sub-tile at a time inside [3584..40448):
         #   gate FP16 [16,384 B] + up FP16 [16,384 B] + warp_q [8 * 512 = 4,096 B]
         self.coop_etb_offset = 0
-        self.coop_super_offset = 1216
-        self.coop_task_meta_offset = 2464
-        self.coop_epi_offset = 2560
-        self.coop_stage_start = 2560
+        self.coop_super_offset = 1168
+        self.coop_eorder_offset = 2336
+        self.coop_task_meta_offset = 3504
+        self.coop_epi_offset = 3584
+        self.coop_stage_start = 3584
 
         self.coop_stages = 2
-        self.coop_a_bytes = 128 * 64
-        self.coop_sfa_offset = self.coop_a_bytes
-        self.coop_sfa_bytes = 128 * 4
-        self.coop_gate_sfb_offset = self.coop_sfa_offset + self.coop_sfa_bytes
-        self.coop_up_sfb_offset = self.coop_gate_sfb_offset + 512
-        self.coop_asfa_bytes = self.coop_up_sfb_offset + 512  # 9,728 B
+        self.coop_a_bytes = 128 * 64  # 8,192 B
+        self.coop_sf_start = self.coop_stage_start + self.coop_stages * self.coop_a_bytes
+        self.coop_sfa_bytes = 128 * 4  # 512 B
+        self.coop_gate_sfb_offset = self.coop_sfa_bytes  # 512 B
+        self.coop_up_sfb_offset = self.coop_gate_sfb_offset + 512  # 1,024 B
+        self.coop_sf_bytes = self.coop_up_sfb_offset + 512  # 1,536 B
 
         self.coop_raw_b_start = (
-            self.coop_stage_start + self.coop_stages * self.coop_asfa_bytes
+            self.coop_sf_start + self.coop_stages * self.coop_sf_bytes
         )
         self.coop_b_proj_bytes = 64 * rate.tile_u32  # 2,048 B at K4 (`K=32` = 2 K16 rows)
         self.coop_b_stage_bytes = 2 * self.coop_b_proj_bytes  # 4,096 B (gate + up)
@@ -643,6 +873,24 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
         self.shared_bytes = self.coop_shared_bytes
         self.shared_words = (self.shared_bytes + 3) // 4
         self.trellis_lut_offset = self.shared_bytes
+        self.mixed_partition_kernel = None
+        self.cold_m16_kernel = None
+        if self.per_expert_rates and not getattr(self, "p8_down_remainder", False):
+            from b12x.moe._shared.p8.kernels.policy_m32_fc1 import (
+                P8GroupedM16CoupledFC1Kernel,
+            )
+
+            class _P8ColdM16FromM64FC1Kernel(P8GroupedM16CoupledFC1Kernel):
+                source_tile_m = 64
+                p8_cold_m16_from_m64 = True
+                p8_use_pdl = False
+
+            self.mixed_partition_kernel = P8MixedPartitionKernel()
+            self.cold_m16_kernel = _P8ColdM16FromM64FC1Kernel(
+                full_coupled=True,
+                trellis_bits=rate,
+                per_expert_rates=True,
+            )
 
     @cute.jit
     def _stage_asfa_slice(
@@ -667,16 +915,13 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
         k64_slice: Int32,
         stage: Int32,
     ):
-        stage_base = (
+        a_stage_base = (
             smem_base
             + Int32(self.coop_stage_start)
-            + stage * Int32(self.coop_asfa_bytes)
+            + (stage << Int32(13))
         )
         if my_valid_rows > Int32(0):
-            my_a_base = stage_base + (p_half << Int32(12))
-            my_sfa_base = (
-                stage_base + Int32(self.coop_sfa_offset) + (p_half << Int32(8))
-            )
+            my_a_base = a_stage_base + (p_half << Int32(12))
             k_word_off = k64_slice << Int32(4)
             is_v0 = tok_w0 & Int32(1)
             src0 = (tok_w0 >> Int32(1)) + k_word_off
@@ -685,13 +930,14 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
                 get_ptr_as_int64(packed_a_u32, src0),
                 is_v0,
             )
-            is_v1 = tok_w1 & Int32(1)
-            src1 = (tok_w1 >> Int32(1)) + k_word_off
-            cp_async4_shared_global_zfill(
-                my_a_base + a_smem1,
-                get_ptr_as_int64(packed_a_u32, src1),
-                is_v1,
-            )
+            if my_valid_rows > Int32(16):
+                is_v1 = tok_w1 & Int32(1)
+                src1 = (tok_w1 >> Int32(1)) + k_word_off
+                cp_async4_shared_global_zfill(
+                    my_a_base + a_smem1,
+                    get_ptr_as_int64(packed_a_u32, src1),
+                    is_v1,
+                )
             if my_valid_rows > Int32(32):
                 is_v2 = tok_w2 & Int32(1)
                 src2 = (tok_w2 >> Int32(1)) + k_word_off
@@ -700,6 +946,7 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
                     get_ptr_as_int64(packed_a_u32, src2),
                     is_v2,
                 )
+            if my_valid_rows > Int32(48):
                 is_v3 = tok_w3 & Int32(1)
                 src3 = (tok_w3 >> Int32(1)) + k_word_off
                 cp_async4_shared_global_zfill(
@@ -707,26 +954,35 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
                     get_ptr_as_int64(packed_a_u32, src3),
                     is_v3,
                 )
-            is_vsf = tok_sf & Int32(1)
-            sf_off = (tok_sf >> Int32(1)) + ((k64_slice >> Int32(1)) << Int32(2))
-            cp_async_u32_shared_global_zfill(
-                my_sfa_base + (h_tid << Int32(2)),
-                get_ptr_as_int64(scale_storage, sf_off),
-                is_vsf,
-            )
 
-        if h_tid < Int32(32):
-            sfb_k_off = Int64((k64_slice >> Int32(1)) << Int32(8))
-            sfb_dst = (
-                stage_base
-                + Int32(self.coop_gate_sfb_offset)
-                + (p_half << Int32(9))
-                + (h_tid << Int32(4))
+        if (k64_slice & Int32(1)) == Int32(0):
+            k128_idx = k64_slice >> Int32(1)
+            sf_base = (
+                smem_base
+                + Int32(self.coop_sf_start)
+                + (k128_idx & Int32(1)) * Int32(self.coop_sf_bytes)
             )
-            cp_async4_shared_global(
-                sfb_dst,
-                get_ptr_as_int64(w13_sfb_rp, my_sfb_word_base + sfb_k_off),
-            )
+            if my_valid_rows > Int32(0):
+                my_sfa_base = sf_base + (p_half << Int32(8))
+                is_vsf = tok_sf & Int32(1)
+                sf_off = (tok_sf >> Int32(1)) + (k128_idx << Int32(2))
+                cp_async_u32_shared_global_zfill(
+                    my_sfa_base + (h_tid << Int32(2)),
+                    get_ptr_as_int64(scale_storage, sf_off),
+                    is_vsf,
+                )
+            if h_tid < Int32(32):
+                sfb_k_off = Int64(k128_idx << Int32(8))
+                sfb_dst = (
+                    sf_base
+                    + Int32(self.coop_gate_sfb_offset)
+                    + (p_half << Int32(9))
+                    + (h_tid << Int32(4))
+                )
+                cp_async4_shared_global(
+                    sfb_dst,
+                    get_ptr_as_int64(w13_sfb_rp, my_sfb_word_base + sfb_k_off),
+                )
 
     @cute.jit
     def _producer_kloop_fixed_rate(
@@ -1300,63 +1556,72 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
         k64_slice: Int32,
         stage: Int32,
     ):
-        stage_base = (
+        a_stage_base = (
             smem_base
             + Int32(self.coop_stage_start)
-            + stage * Int32(self.coop_asfa_bytes)
+            + (stage << Int32(13))
         )
         if ptid < Int32(64) and valid0 > Int32(0):
-            my_sfa_base = stage_base + Int32(self.coop_sfa_offset)
             k_word_off = k64_slice << Int32(4)
             is_v0 = tok_w0 & Int32(1)
             src0 = (tok_w0 >> Int32(1)) + k_word_off
             cp_async4_shared_global_zfill(
-                stage_base + a_smem0,
+                a_stage_base + a_smem0,
                 get_ptr_as_int64(packed_a_u32, src0),
                 is_v0,
             )
-            is_v1 = tok_w1 & Int32(1)
-            src1 = (tok_w1 >> Int32(1)) + k_word_off
-            cp_async4_shared_global_zfill(
-                stage_base + a_smem1,
-                get_ptr_as_int64(packed_a_u32, src1),
-                is_v1,
-            )
+            if valid0 > Int32(16):
+                is_v1 = tok_w1 & Int32(1)
+                src1 = (tok_w1 >> Int32(1)) + k_word_off
+                cp_async4_shared_global_zfill(
+                    a_stage_base + a_smem1,
+                    get_ptr_as_int64(packed_a_u32, src1),
+                    is_v1,
+                )
             if valid0 > Int32(32):
                 is_v2 = tok_w2 & Int32(1)
                 src2 = (tok_w2 >> Int32(1)) + k_word_off
                 cp_async4_shared_global_zfill(
-                    stage_base + a_smem2,
+                    a_stage_base + a_smem2,
                     get_ptr_as_int64(packed_a_u32, src2),
                     is_v2,
                 )
+            if valid0 > Int32(48):
                 is_v3 = tok_w3 & Int32(1)
                 src3 = (tok_w3 >> Int32(1)) + k_word_off
                 cp_async4_shared_global_zfill(
-                    stage_base + a_smem3,
+                    a_stage_base + a_smem3,
                     get_ptr_as_int64(packed_a_u32, src3),
                     is_v3,
                 )
-            is_vsf = tok_sf & Int32(1)
-            sf_off = (tok_sf >> Int32(1)) + ((k64_slice >> Int32(1)) << Int32(2))
-            cp_async_u32_shared_global_zfill(
-                my_sfa_base + (ptid << Int32(2)),
-                get_ptr_as_int64(scale_storage, sf_off),
-                is_vsf,
-            )
 
-        if proj_tid < Int32(32):
-            sfb_k_off = Int64((k64_slice >> Int32(1)) << Int32(8))
-            sfb_dst = (
-                stage_base
-                + Int32(self.coop_gate_sfb_offset)
-                + (p_proj << Int32(9))
-                + (proj_tid << Int32(4))
+        if (k64_slice & Int32(1)) == Int32(0):
+            k128_idx = k64_slice >> Int32(1)
+            sf_base = (
+                smem_base
+                + Int32(self.coop_sf_start)
+                + (k128_idx & Int32(1)) * Int32(self.coop_sf_bytes)
             )
-            cp_async4_shared_global(
-                sfb_dst,
-                get_ptr_as_int64(w13_sfb_rp, my_sfb_word_base + sfb_k_off),
-            )
+            if ptid < Int32(64) and valid0 > Int32(0):
+                is_vsf = tok_sf & Int32(1)
+                sf_off = (tok_sf >> Int32(1)) + (k128_idx << Int32(2))
+                cp_async_u32_shared_global_zfill(
+                    sf_base + (ptid << Int32(2)),
+                    get_ptr_as_int64(scale_storage, sf_off),
+                    is_vsf,
+                )
+            if proj_tid < Int32(32):
+                sfb_k_off = Int64(k128_idx << Int32(8))
+                sfb_dst = (
+                    sf_base
+                    + Int32(self.coop_gate_sfb_offset)
+                    + (p_proj << Int32(9))
+                    + (proj_tid << Int32(4))
+                )
+                cp_async4_shared_global(
+                    sfb_dst,
+                    get_ptr_as_int64(w13_sfb_rp, my_sfb_word_base + sfb_k_off),
+                )
 
     @cute.jit
     def _producer_kloop_m64_fixed_rate(
@@ -1856,7 +2121,7 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
         _p8_bar_arrive(6, 384)
 
     @cute.jit
-    def _mma_m32_pair_nt(
+    def _mma_m16_nt(
         self,
         gate_acc,
         up_acc,
@@ -1875,49 +2140,96 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
         gsfb1: Uint32,
         usfb0: Uint32,
         usfb1: Uint32,
-        blk_base_const: cutlass.Constexpr[int],
+        blk_const: cutlass.Constexpr[int],
         nt_base_const: cutlass.Constexpr[int],
         kb_const: cutlass.Constexpr[int],
     ):
         nt0 = int(nt_base_const)
         nt1 = int(nt_base_const) + 1
-        for local_blk in cutlass.range_constexpr(2):
-            blk = int(blk_base_const) + local_blk
-            asc = (
-                ld_shared_u32(sfa_lane_ptr + Int32(blk * 64))
-                >> scale_shift
-            )
-            a_lo = a_lane_ptr + Int32(blk * 1024)
-            a0, a2 = ld_shared_v2_u32(a_lo)
-            a1, a3 = ld_shared_v2_u32(a_lo + Int32(512))
+        blk = int(blk_const)
+        asc = (
+            ld_shared_u32(sfa_lane_ptr + Int32(blk * 64))
+            >> scale_shift
+        )
+        a_lo = a_lane_ptr + Int32(blk * 1024)
+        a0, a2 = ld_shared_v2_u32(a_lo)
+        a1, a3 = ld_shared_v2_u32(a_lo + Int32(512))
 
-            gf0 = gate_acc[blk][nt0]
-            r0, r1, r2, r3 = mxfp8_mma_m16n8k32_f32_e4m3(
-                gf0[0], gf0[1], gf0[2], gf0[3],
-                a0, a1, a2, a3, g_lo0, g_lo1, asc, gsfb0, bid_a=kb_const, bid_b=kb_const,
-            )
-            gf0[0], gf0[1], gf0[2], gf0[3] = r0, r1, r2, r3
+        gf0 = gate_acc[blk][nt0]
+        r0, r1, r2, r3 = mxfp8_mma_m16n8k32_f32_e4m3(
+            gf0[0], gf0[1], gf0[2], gf0[3],
+            a0, a1, a2, a3, g_lo0, g_lo1, asc, gsfb0, bid_a=kb_const, bid_b=kb_const,
+        )
+        gf0[0], gf0[1], gf0[2], gf0[3] = r0, r1, r2, r3
 
-            gf1 = gate_acc[blk][nt1]
-            r0, r1, r2, r3 = mxfp8_mma_m16n8k32_f32_e4m3(
-                gf1[0], gf1[1], gf1[2], gf1[3],
-                a0, a1, a2, a3, g_hi0, g_hi1, asc, gsfb1, bid_a=kb_const, bid_b=kb_const,
-            )
-            gf1[0], gf1[1], gf1[2], gf1[3] = r0, r1, r2, r3
+        gf1 = gate_acc[blk][nt1]
+        r0, r1, r2, r3 = mxfp8_mma_m16n8k32_f32_e4m3(
+            gf1[0], gf1[1], gf1[2], gf1[3],
+            a0, a1, a2, a3, g_hi0, g_hi1, asc, gsfb1, bid_a=kb_const, bid_b=kb_const,
+        )
+        gf1[0], gf1[1], gf1[2], gf1[3] = r0, r1, r2, r3
 
-            uf0 = up_acc[blk][nt0]
-            r0, r1, r2, r3 = mxfp8_mma_m16n8k32_f32_e4m3(
-                uf0[0], uf0[1], uf0[2], uf0[3],
-                a0, a1, a2, a3, u_lo0, u_lo1, asc, usfb0, bid_a=kb_const, bid_b=kb_const,
-            )
-            uf0[0], uf0[1], uf0[2], uf0[3] = r0, r1, r2, r3
+        uf0 = up_acc[blk][nt0]
+        r0, r1, r2, r3 = mxfp8_mma_m16n8k32_f32_e4m3(
+            uf0[0], uf0[1], uf0[2], uf0[3],
+            a0, a1, a2, a3, u_lo0, u_lo1, asc, usfb0, bid_a=kb_const, bid_b=kb_const,
+        )
+        uf0[0], uf0[1], uf0[2], uf0[3] = r0, r1, r2, r3
 
-            uf1 = up_acc[blk][nt1]
-            r0, r1, r2, r3 = mxfp8_mma_m16n8k32_f32_e4m3(
-                uf1[0], uf1[1], uf1[2], uf1[3],
-                a0, a1, a2, a3, u_hi0, u_hi1, asc, usfb1, bid_a=kb_const, bid_b=kb_const,
+        uf1 = up_acc[blk][nt1]
+        r0, r1, r2, r3 = mxfp8_mma_m16n8k32_f32_e4m3(
+            uf1[0], uf1[1], uf1[2], uf1[3],
+            a0, a1, a2, a3, u_hi0, u_hi1, asc, usfb1, bid_a=kb_const, bid_b=kb_const,
+        )
+        uf1[0], uf1[1], uf1[2], uf1[3] = r0, r1, r2, r3
+
+    @cute.jit
+    def _mma_m64_masked_nt(
+        self,
+        gate_acc,
+        up_acc,
+        a_lane_ptr: Int32,
+        sfa_lane_ptr: Int32,
+        scale_shift: Uint32,
+        g_lo0: Uint32,
+        g_lo1: Uint32,
+        g_hi0: Uint32,
+        g_hi1: Uint32,
+        u_lo0: Uint32,
+        u_lo1: Uint32,
+        u_hi0: Uint32,
+        u_hi1: Uint32,
+        gsfb0: Uint32,
+        gsfb1: Uint32,
+        usfb0: Uint32,
+        usfb1: Uint32,
+        m_mask: Int32,
+        nt_base_const: cutlass.Constexpr[int],
+        kb_const: cutlass.Constexpr[int],
+    ):
+        self._mma_m16_nt(
+            gate_acc, up_acc, a_lane_ptr, sfa_lane_ptr, scale_shift,
+            g_lo0, g_lo1, g_hi0, g_hi1, u_lo0, u_lo1, u_hi0, u_hi1,
+            gsfb0, gsfb1, usfb0, usfb1, 0, nt_base_const, kb_const,
+        )
+        if (m_mask & Int32(1)) != Int32(0):
+            self._mma_m16_nt(
+                gate_acc, up_acc, a_lane_ptr, sfa_lane_ptr, scale_shift,
+                g_lo0, g_lo1, g_hi0, g_hi1, u_lo0, u_lo1, u_hi0, u_hi1,
+                gsfb0, gsfb1, usfb0, usfb1, 1, nt_base_const, kb_const,
             )
-            uf1[0], uf1[1], uf1[2], uf1[3] = r0, r1, r2, r3
+        if (m_mask & Int32(2)) != Int32(0):
+            self._mma_m16_nt(
+                gate_acc, up_acc, a_lane_ptr, sfa_lane_ptr, scale_shift,
+                g_lo0, g_lo1, g_hi0, g_hi1, u_lo0, u_lo1, u_hi0, u_hi1,
+                gsfb0, gsfb1, usfb0, usfb1, 2, nt_base_const, kb_const,
+            )
+        if (m_mask & Int32(4)) != Int32(0):
+            self._mma_m16_nt(
+                gate_acc, up_acc, a_lane_ptr, sfa_lane_ptr, scale_shift,
+                g_lo0, g_lo1, g_hi0, g_hi1, u_lo0, u_lo1, u_hi0, u_hi1,
+                gsfb0, gsfb1, usfb0, usfb1, 3, nt_base_const, kb_const,
+            )
 
     @cute.jit
     def _consumer_run_fc1_m64(
@@ -1941,9 +2253,8 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
 
         smem_u = cute.arch.make_warp_uniform(smem_base)
         warp_u = cute.arch.make_warp_uniform(warp_idx)
-        m_gt32 = cute.arch.make_warp_uniform(
+        m_mask = cute.arch.make_warp_uniform(
             Int32(ld_shared_u32(smem_u + Int32(self.coop_task_meta_offset + 24)))
-            & Int32(1)
         )
         dec_b0_u = cute.arch.make_warp_uniform(
             smem_u + Int32(self.coop_dec_b_start) + (warp_u << Int32(10))
@@ -1958,13 +2269,16 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
             stage_base = cute.arch.make_warp_uniform(
                 smem_u
                 + Int32(self.coop_stage_start)
-                + (k64_slice & Int32(1)) * Int32(self.coop_asfa_bytes)
+                + ((k64_slice & Int32(1)) << Int32(13))
             )
-            sfa_base_u = cute.arch.make_warp_uniform(
-                stage_base + Int32(self.coop_sfa_offset)
+            sf_base = cute.arch.make_warp_uniform(
+                smem_u
+                + Int32(self.coop_sf_start)
+                + ((k64_slice >> Int32(1)) & Int32(1)) * Int32(self.coop_sf_bytes)
             )
+            sfa_base_u = sf_base
             sfb_base_u = cute.arch.make_warp_uniform(
-                stage_base + Int32(self.coop_gate_sfb_offset) + (warp_u << Int32(7))
+                sf_base + Int32(self.coop_gate_sfb_offset) + (warp_u << Int32(7))
             )
             scale_shift = cute.arch.make_warp_uniform(
                 Uint32(k64_slice & Int32(1)) * Uint32(16)
@@ -1988,17 +2302,11 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
                 + ((ln & Int32(1)) << Int32(3))
                 + (u_phys0 << Int32(4))
             )
-            self._mma_m32_pair_nt(
+            self._mma_m64_masked_nt(
                 gate_acc, up_acc, a_ptr0, sfa_ptr0, scale_shift,
                 g0_0, g0_1, g1_0, g1_1, u0_0, u0_1, u1_0, u1_1,
-                gsfb0, gsfb1, usfb0, usfb1, 0, 0, 0,
+                gsfb0, gsfb1, usfb0, usfb1, m_mask, 0, 0,
             )
-            if m_gt32 != Int32(0):
-                self._mma_m32_pair_nt(
-                    gate_acc, up_acc, a_ptr0, sfa_ptr0, scale_shift,
-                    g0_0, g0_1, g1_0, g1_1, u0_0, u0_1, u1_0, u1_1,
-                    gsfb0, gsfb1, usfb0, usfb1, 2, 0, 0,
-                )
 
             ln = _p8_laneid()
             sfb_ptr0 = sfb_base_u + (ln & Int32(28))
@@ -2017,17 +2325,11 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
                 + ((ln & Int32(1)) << Int32(3))
                 + (u_phys0 << Int32(4))
             )
-            self._mma_m32_pair_nt(
+            self._mma_m64_masked_nt(
                 gate_acc, up_acc, a_ptr0, sfa_ptr0, scale_shift,
                 g2_0, g2_1, g3_0, g3_1, u2_0, u2_1, u3_0, u3_1,
-                gsfb2, gsfb3, usfb2, usfb3, 0, 2, 0,
+                gsfb2, gsfb3, usfb2, usfb3, m_mask, 2, 0,
             )
-            if m_gt32 != Int32(0):
-                self._mma_m32_pair_nt(
-                    gate_acc, up_acc, a_ptr0, sfa_ptr0, scale_shift,
-                    g2_0, g2_1, g3_0, g3_1, u2_0, u2_1, u3_0, u3_1,
-                    gsfb2, gsfb3, usfb2, usfb3, 2, 2, 0,
-                )
             _p8_bar_arrive(3, 384)
 
             _p8_bar_sync(2, 384)
@@ -2050,17 +2352,11 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
                 + ((ln & Int32(1)) << Int32(3))
                 + (u_phys1 << Int32(4))
             )
-            self._mma_m32_pair_nt(
+            self._mma_m64_masked_nt(
                 gate_acc, up_acc, a_ptr1, sfa_ptr1, scale_shift,
                 g0_0, g0_1, g1_0, g1_1, u0_0, u0_1, u1_0, u1_1,
-                gsfb0, gsfb1, usfb0, usfb1, 0, 0, 1,
+                gsfb0, gsfb1, usfb0, usfb1, m_mask, 0, 1,
             )
-            if m_gt32 != Int32(0):
-                self._mma_m32_pair_nt(
-                    gate_acc, up_acc, a_ptr1, sfa_ptr1, scale_shift,
-                    g0_0, g0_1, g1_0, g1_1, u0_0, u0_1, u1_0, u1_1,
-                    gsfb0, gsfb1, usfb0, usfb1, 2, 0, 1,
-                )
 
             ln = _p8_laneid()
             sfb_ptr1 = sfb_base_u + (ln & Int32(28))
@@ -2081,17 +2377,11 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
                 + ((ln & Int32(1)) << Int32(3))
                 + (u_phys1 << Int32(4))
             )
-            self._mma_m32_pair_nt(
+            self._mma_m64_masked_nt(
                 gate_acc, up_acc, a_ptr1, sfa_ptr1, scale_shift,
                 g2_0, g2_1, g3_0, g3_1, u2_0, u2_1, u3_0, u3_1,
-                gsfb2, gsfb3, usfb2, usfb3, 0, 2, 1,
+                gsfb2, gsfb3, usfb2, usfb3, m_mask, 2, 1,
             )
-            if m_gt32 != Int32(0):
-                self._mma_m32_pair_nt(
-                    gate_acc, up_acc, a_ptr1, sfa_ptr1, scale_shift,
-                    g2_0, g2_1, g3_0, g3_1, u2_0, u2_1, u3_0, u3_1,
-                    gsfb2, gsfb3, usfb2, usfb3, 2, 2, 1,
-                )
             _p8_bar_arrive(4, 384)
 
             k64_slice = cute.arch.make_warp_uniform(k64_slice + Int32(1))
@@ -2111,50 +2401,14 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
         q_epi = ln_epi >> Int32(2)
         col_base = warp_u * Int32(32) + ((ln_epi & Int32(3)) << Int32(1))
 
-        for nt in cutlass.range_constexpr(4):
-            col = col_base + Int32(nt * 8)
-            for lb in cutlass.range_constexpr(2):
-                local_lo = Int32(lb * 16) + q_epi
-                local_hi = local_lo + Int32(8)
-                gf = gate_acc[lb][nt]
-                uf = up_acc[lb][nt]
-                if local_lo < valid0:
-                    off_lo = ((local_lo << Int32(7)) + col) << Int32(1)
-                    st_shared_u32(
-                        epilogue_base + off_lo,
-                        _p8_pack_f32x2_to_half2(
-                            alpha_value * gf[0], alpha_value * gf[1]
-                        ),
-                    )
-                    st_shared_u32(
-                        up_epilogue_base + off_lo,
-                        _p8_pack_f32x2_to_half2(
-                            alpha_value * uf[0], alpha_value * uf[1]
-                        ),
-                    )
-                if local_hi < valid0:
-                    off_hi = ((local_hi << Int32(7)) + col) << Int32(1)
-                    st_shared_u32(
-                        epilogue_base + off_hi,
-                        _p8_pack_f32x2_to_half2(
-                            alpha_value * gf[2], alpha_value * gf[3]
-                        ),
-                    )
-                    st_shared_u32(
-                        up_epilogue_base + off_hi,
-                        _p8_pack_f32x2_to_half2(
-                            alpha_value * uf[2], alpha_value * uf[3]
-                        ),
-                    )
-        if valid0 > Int32(32):
-            for nt in cutlass.range_constexpr(4):
-                col = col_base + Int32(nt * 8)
-                for lb in cutlass.range_constexpr(2):
-                    blk = 2 + lb
-                    local_lo = Int32(32 + lb * 16) + q_epi
+        for blk in cutlass.range_constexpr(4):
+            if cutlass.const_expr(blk == 0):
+                for nt in cutlass.range_constexpr(4):
+                    col = col_base + Int32(nt * 8)
+                    local_lo = q_epi
                     local_hi = local_lo + Int32(8)
-                    gf = gate_acc[blk][nt]
-                    uf = up_acc[blk][nt]
+                    gf = gate_acc[0][nt]
+                    uf = up_acc[0][nt]
                     if local_lo < valid0:
                         off_lo = ((local_lo << Int32(7)) + col) << Int32(1)
                         st_shared_u32(
@@ -2183,6 +2437,110 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
                                 alpha_value * uf[2], alpha_value * uf[3]
                             ),
                         )
+            else:
+                if valid0 > Int32(blk * 16):
+                    for nt in cutlass.range_constexpr(4):
+                        col = col_base + Int32(nt * 8)
+                        local_lo = Int32(blk * 16) + q_epi
+                        local_hi = local_lo + Int32(8)
+                        gf = gate_acc[blk][nt]
+                        uf = up_acc[blk][nt]
+                        if local_lo < valid0:
+                            off_lo = ((local_lo << Int32(7)) + col) << Int32(1)
+                            st_shared_u32(
+                                epilogue_base + off_lo,
+                                _p8_pack_f32x2_to_half2(
+                                    alpha_value * gf[0], alpha_value * gf[1]
+                                ),
+                            )
+                            st_shared_u32(
+                                up_epilogue_base + off_lo,
+                                _p8_pack_f32x2_to_half2(
+                                    alpha_value * uf[0], alpha_value * uf[1]
+                                ),
+                            )
+                        if local_hi < valid0:
+                            off_hi = ((local_hi << Int32(7)) + col) << Int32(1)
+                            st_shared_u32(
+                                epilogue_base + off_hi,
+                                _p8_pack_f32x2_to_half2(
+                                    alpha_value * gf[2], alpha_value * gf[3]
+                                ),
+                            )
+                            st_shared_u32(
+                                up_epilogue_base + off_hi,
+                                _p8_pack_f32x2_to_half2(
+                                    alpha_value * uf[2], alpha_value * uf[3]
+                                ),
+                            )
+
+    @cute.jit
+    def _mma_m16(
+        self,
+        gate_acc,
+        up_acc,
+        a_lane_ptr: Int32,
+        sfa_lane_ptr: Int32,
+        scale_shift: Uint32,
+        g_lo0: Uint32,
+        g_lo1: Uint32,
+        g_hi0: Uint32,
+        g_hi1: Uint32,
+        u_lo0: Uint32,
+        u_lo1: Uint32,
+        u_hi0: Uint32,
+        u_hi1: Uint32,
+        gsfb0: Uint32,
+        gsfb1: Uint32,
+        usfb0: Uint32,
+        usfb1: Uint32,
+        blk_const: cutlass.Constexpr[int],
+        kb_const: cutlass.Constexpr[int],
+    ):
+        blk = int(blk_const)
+        asc = (
+            ld_shared_u32(sfa_lane_ptr + Int32(blk * 64))
+            >> scale_shift
+        )
+        a_lo = a_lane_ptr + Int32(blk * 1024)
+        a0, a2 = ld_shared_v2_u32(a_lo)
+        a1, a3 = ld_shared_v2_u32(a_lo + Int32(512))
+
+        gf0 = gate_acc[blk][0]
+        g0, g1, g2, g3 = mxfp8_mma_m16n8k32_f32_e4m3(
+            gf0[0], gf0[1], gf0[2], gf0[3],
+            a0, a1, a2, a3,
+            g_lo0, g_lo1, asc, gsfb0,
+            bid_a=kb_const, bid_b=kb_const,
+        )
+        gf0[0], gf0[1], gf0[2], gf0[3] = g0, g1, g2, g3
+
+        gf1 = gate_acc[blk][1]
+        g0, g1, g2, g3 = mxfp8_mma_m16n8k32_f32_e4m3(
+            gf1[0], gf1[1], gf1[2], gf1[3],
+            a0, a1, a2, a3,
+            g_hi0, g_hi1, asc, gsfb1,
+            bid_a=kb_const, bid_b=kb_const,
+        )
+        gf1[0], gf1[1], gf1[2], gf1[3] = g0, g1, g2, g3
+
+        uf0 = up_acc[blk][0]
+        u0, u1, u2, u3 = mxfp8_mma_m16n8k32_f32_e4m3(
+            uf0[0], uf0[1], uf0[2], uf0[3],
+            a0, a1, a2, a3,
+            u_lo0, u_lo1, asc, usfb0,
+            bid_a=kb_const, bid_b=kb_const,
+        )
+        uf0[0], uf0[1], uf0[2], uf0[3] = u0, u1, u2, u3
+
+        uf1 = up_acc[blk][1]
+        u0, u1, u2, u3 = mxfp8_mma_m16n8k32_f32_e4m3(
+            uf1[0], uf1[1], uf1[2], uf1[3],
+            a0, a1, a2, a3,
+            u_hi0, u_hi1, asc, usfb1,
+            bid_a=kb_const, bid_b=kb_const,
+        )
+        uf1[0], uf1[1], uf1[2], uf1[3] = u0, u1, u2, u3
 
     @cute.jit
     def _mma_m32_pair(
@@ -2208,50 +2566,62 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
         kb_const: cutlass.Constexpr[int],
     ):
         for local_blk in cutlass.range_constexpr(2):
-            blk = int(blk_base_const) + local_blk
-            asc = (
-                ld_shared_u32(sfa_lane_ptr + Int32(blk * 64))
-                >> scale_shift
+            self._mma_m16(
+                gate_acc, up_acc, a_lane_ptr, sfa_lane_ptr, scale_shift,
+                g_lo0, g_lo1, g_hi0, g_hi1, u_lo0, u_lo1, u_hi0, u_hi1,
+                gsfb0, gsfb1, usfb0, usfb1,
+                int(blk_base_const) + local_blk, kb_const,
             )
-            a_lo = a_lane_ptr + Int32(blk * 1024)
-            a0, a2 = ld_shared_v2_u32(a_lo)
-            a1, a3 = ld_shared_v2_u32(a_lo + Int32(512))
 
-            gf0 = gate_acc[blk][0]
-            g0, g1, g2, g3 = mxfp8_mma_m16n8k32_f32_e4m3(
-                gf0[0], gf0[1], gf0[2], gf0[3],
-                a0, a1, a2, a3,
-                g_lo0, g_lo1, asc, gsfb0,
-                bid_a=kb_const, bid_b=kb_const,
-            )
-            gf0[0], gf0[1], gf0[2], gf0[3] = g0, g1, g2, g3
-
-            gf1 = gate_acc[blk][1]
-            g0, g1, g2, g3 = mxfp8_mma_m16n8k32_f32_e4m3(
-                gf1[0], gf1[1], gf1[2], gf1[3],
-                a0, a1, a2, a3,
-                g_hi0, g_hi1, asc, gsfb1,
-                bid_a=kb_const, bid_b=kb_const,
-            )
-            gf1[0], gf1[1], gf1[2], gf1[3] = g0, g1, g2, g3
-
-            uf0 = up_acc[blk][0]
-            u0, u1, u2, u3 = mxfp8_mma_m16n8k32_f32_e4m3(
-                uf0[0], uf0[1], uf0[2], uf0[3],
-                a0, a1, a2, a3,
-                u_lo0, u_lo1, asc, usfb0,
-                bid_a=kb_const, bid_b=kb_const,
-            )
-            uf0[0], uf0[1], uf0[2], uf0[3] = u0, u1, u2, u3
-
-            uf1 = up_acc[blk][1]
-            u0, u1, u2, u3 = mxfp8_mma_m16n8k32_f32_e4m3(
-                uf1[0], uf1[1], uf1[2], uf1[3],
-                a0, a1, a2, a3,
-                u_hi0, u_hi1, asc, usfb1,
-                bid_a=kb_const, bid_b=kb_const,
-            )
-            uf1[0], uf1[1], uf1[2], uf1[3] = u0, u1, u2, u3
+    @cute.jit
+    def _store_epilogue_m16(
+        self,
+        gate_acc,
+        up_acc,
+        epilogue_base: Int32,
+        up_epilogue_base: Int32,
+        col_base: Int32,
+        q: Int32,
+        alpha_value: cutlass.Float32,
+        row_limit: Int32,
+        blk_const: cutlass.Constexpr[int],
+        local_row_off_const: cutlass.Constexpr[int],
+    ):
+        blk = int(blk_const)
+        for nt in cutlass.range_constexpr(2):
+            col = col_base + Int32(nt * 8)
+            local_lo = Int32(int(local_row_off_const)) + q
+            local_hi = local_lo + Int32(8)
+            gf = gate_acc[blk][nt]
+            uf = up_acc[blk][nt]
+            if local_lo < row_limit:
+                off_lo = ((local_lo << Int32(7)) + col) << Int32(1)
+                st_shared_u32(
+                    epilogue_base + off_lo,
+                    _p8_pack_f32x2_to_half2(
+                        alpha_value * gf[0], alpha_value * gf[1]
+                    ),
+                )
+                st_shared_u32(
+                    up_epilogue_base + off_lo,
+                    _p8_pack_f32x2_to_half2(
+                        alpha_value * uf[0], alpha_value * uf[1]
+                    ),
+                )
+            if local_hi < row_limit:
+                off_hi = ((local_hi << Int32(7)) + col) << Int32(1)
+                st_shared_u32(
+                    epilogue_base + off_hi,
+                    _p8_pack_f32x2_to_half2(
+                        alpha_value * gf[2], alpha_value * gf[3]
+                    ),
+                )
+                st_shared_u32(
+                    up_epilogue_base + off_hi,
+                    _p8_pack_f32x2_to_half2(
+                        alpha_value * uf[2], alpha_value * uf[3]
+                    ),
+                )
 
     @cute.jit
     def _store_epilogue_m32_pair(
@@ -2267,42 +2637,12 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
         blk_base_const: cutlass.Constexpr[int],
         local_row_off_const: cutlass.Constexpr[int],
     ):
-        for nt in cutlass.range_constexpr(2):
-            col = col_base + Int32(nt * 8)
-            for lb in cutlass.range_constexpr(2):
-                blk = int(blk_base_const) + lb
-                local_lo = Int32(int(local_row_off_const) + lb * 16) + q
-                local_hi = local_lo + Int32(8)
-                gf = gate_acc[blk][nt]
-                uf = up_acc[blk][nt]
-                if local_lo < row_limit:
-                    off_lo = ((local_lo << Int32(7)) + col) << Int32(1)
-                    st_shared_u32(
-                        epilogue_base + off_lo,
-                        _p8_pack_f32x2_to_half2(
-                            alpha_value * gf[0], alpha_value * gf[1]
-                        ),
-                    )
-                    st_shared_u32(
-                        up_epilogue_base + off_lo,
-                        _p8_pack_f32x2_to_half2(
-                            alpha_value * uf[0], alpha_value * uf[1]
-                        ),
-                    )
-                if local_hi < row_limit:
-                    off_hi = ((local_hi << Int32(7)) + col) << Int32(1)
-                    st_shared_u32(
-                        epilogue_base + off_hi,
-                        _p8_pack_f32x2_to_half2(
-                            alpha_value * gf[2], alpha_value * gf[3]
-                        ),
-                    )
-                    st_shared_u32(
-                        up_epilogue_base + off_hi,
-                        _p8_pack_f32x2_to_half2(
-                            alpha_value * uf[2], alpha_value * uf[3]
-                        ),
-                    )
+        for lb in cutlass.range_constexpr(2):
+            self._store_epilogue_m16(
+                gate_acc, up_acc, epilogue_base, up_epilogue_base,
+                col_base, q, alpha_value, row_limit,
+                int(blk_base_const) + lb, int(local_row_off_const) + lb * 16,
+            )
 
     @cute.jit
     def _coupled_act_fast(self, gate: cutlass.Float32, up: cutlass.Float32):
@@ -2538,9 +2878,8 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
 
         smem_u = cute.arch.make_warp_uniform(smem_base)
         warp_u = cute.arch.make_warp_uniform(warp_idx)
-        m_gt96 = cute.arch.make_warp_uniform(
+        m_mask = cute.arch.make_warp_uniform(
             Int32(ld_shared_u32(smem_u + Int32(self.coop_task_meta_offset + 24)))
-            & Int32(4)
         )
         dec_b0_u = cute.arch.make_warp_uniform(
             smem_u + Int32(self.coop_dec_b_start) + (warp_u << Int32(9))
@@ -2555,19 +2894,22 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
             stage_base = cute.arch.make_warp_uniform(
                 smem_u
                 + Int32(self.coop_stage_start)
-                + (k64_slice & Int32(1)) * Int32(self.coop_asfa_bytes)
+                + ((k64_slice & Int32(1)) << Int32(13))
             )
-            sfa_base_u = cute.arch.make_warp_uniform(
-                stage_base + Int32(self.coop_sfa_offset)
+            sf_base = cute.arch.make_warp_uniform(
+                smem_u
+                + Int32(self.coop_sf_start)
+                + ((k64_slice >> Int32(1)) & Int32(1)) * Int32(self.coop_sf_bytes)
             )
+            sfa_base_u = sf_base
             sfb_base_u = cute.arch.make_warp_uniform(
-                stage_base + Int32(self.coop_gate_sfb_offset) + (warp_u << Int32(6))
+                sf_base + Int32(self.coop_gate_sfb_offset) + (warp_u << Int32(6))
             )
             scale_shift = cute.arch.make_warp_uniform(
                 Uint32(k64_slice & Int32(1)) * Uint32(16)
             )
 
-            # kb = 0 (`valid1 > 0` guarantees `valid0 == 64`, so `blk 0..5` are unconditional)
+            # kb = 0 (`valid1 > 0` guarantees `valid0 == 64`, so `blk 0..4` are unconditional)
             _p8_bar_sync(1, 384)
             ln = _p8_laneid()
             sfb_ptr0 = sfb_base_u + (ln & Int32(28))
@@ -2598,62 +2940,72 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
                 g_lo0, g_lo1, g_hi0, g_hi1, u_lo0, u_lo1, u_hi0, u_hi1,
                 gsfb0, gsfb1, usfb0, usfb1, 2, 0,
             )
-            self._mma_m32_pair(
+            self._mma_m16(
                 gate_acc, up_acc, a_lane_ptr0, sfa_ptr0, scale_shift,
                 g_lo0, g_lo1, g_hi0, g_hi1, u_lo0, u_lo1, u_hi0, u_hi1,
                 gsfb0, gsfb1, usfb0, usfb1, 4, 0,
             )
-            if m_gt96 != Int32(0):
-                self._mma_m32_pair(
+            if (m_mask & Int32(16)) != Int32(0):
+                self._mma_m16(
+                    gate_acc, up_acc, a_lane_ptr0, sfa_ptr0, scale_shift,
+                    g_lo0, g_lo1, g_hi0, g_hi1, u_lo0, u_lo1, u_hi0, u_hi1,
+                    gsfb0, gsfb1, usfb0, usfb1, 5, 0,
+                )
+            if (m_mask & Int32(32)) != Int32(0):
+                self._mma_m16(
                     gate_acc, up_acc, a_lane_ptr0, sfa_ptr0, scale_shift,
                     g_lo0, g_lo1, g_hi0, g_hi1, u_lo0, u_lo1, u_hi0, u_hi1,
                     gsfb0, gsfb1, usfb0, usfb1, 6, 0,
                 )
+            if (m_mask & Int32(64)) != Int32(0):
+                self._mma_m16(
+                    gate_acc, up_acc, a_lane_ptr0, sfa_ptr0, scale_shift,
+                    g_lo0, g_lo1, g_hi0, g_hi1, u_lo0, u_lo1, u_hi0, u_hi1,
+                    gsfb0, gsfb1, usfb0, usfb1, 7, 0,
+                )
             _p8_bar_arrive(3, 384)
 
-            # kb = 1
+            # kb = 1 (reuses gsfb0..usfb1, sfa_ptr0, and a_lane_ptr0 ^ 32)
             _p8_bar_sync(2, 384)
-            ln = _p8_laneid()
-            sfb_ptr1 = sfb_base_u + (ln & Int32(28))
-            dec_ptr1 = dec_b1_u + (ln << Int32(4))
-            gsfb0 = ld_shared_u32(sfb_ptr1) >> scale_shift
-            gsfb1 = ld_shared_u32(sfb_ptr1 + Int32(32)) >> scale_shift
-            usfb0 = ld_shared_u32(sfb_ptr1 + Int32(512)) >> scale_shift
-            usfb1 = ld_shared_u32(sfb_ptr1 + Int32(544)) >> scale_shift
+            ln1 = _p8_laneid()
+            dec_ptr1 = dec_b1_u + (ln1 << Int32(4))
             g_lo0, g_lo1, g_hi0, g_hi1 = _p8_ld_shared_v4_u32(dec_ptr1)
             u_lo0, u_lo1, u_hi0, u_hi1 = _p8_ld_shared_v4_u32(
                 dec_ptr1 + Int32(4096)
             )
-            sfa_ptr1 = sfa_base_u + (ln & Int32(28)) + ((ln & Int32(1)) << Int32(5))
-            u_phys1 = (Int32(2) + ((ln >> Int32(1)) & Int32(1))) ^ (
-                (ln >> Int32(2)) & Int32(3)
-            )
-            a_lane_ptr1 = (
-                stage_base
-                + ((ln & Int32(28)) << Int32(4))
-                + ((ln & Int32(1)) << Int32(3))
-                + (u_phys1 << Int32(4))
-            )
+            a_lane_ptr1 = a_lane_ptr0 ^ Int32(32)
             self._mma_m32_pair(
-                gate_acc, up_acc, a_lane_ptr1, sfa_ptr1, scale_shift,
+                gate_acc, up_acc, a_lane_ptr1, sfa_ptr0, scale_shift,
                 g_lo0, g_lo1, g_hi0, g_hi1, u_lo0, u_lo1, u_hi0, u_hi1,
                 gsfb0, gsfb1, usfb0, usfb1, 0, 1,
             )
             self._mma_m32_pair(
-                gate_acc, up_acc, a_lane_ptr1, sfa_ptr1, scale_shift,
+                gate_acc, up_acc, a_lane_ptr1, sfa_ptr0, scale_shift,
                 g_lo0, g_lo1, g_hi0, g_hi1, u_lo0, u_lo1, u_hi0, u_hi1,
                 gsfb0, gsfb1, usfb0, usfb1, 2, 1,
             )
-            self._mma_m32_pair(
-                gate_acc, up_acc, a_lane_ptr1, sfa_ptr1, scale_shift,
+            self._mma_m16(
+                gate_acc, up_acc, a_lane_ptr1, sfa_ptr0, scale_shift,
                 g_lo0, g_lo1, g_hi0, g_hi1, u_lo0, u_lo1, u_hi0, u_hi1,
                 gsfb0, gsfb1, usfb0, usfb1, 4, 1,
             )
-            if m_gt96 != Int32(0):
-                self._mma_m32_pair(
-                    gate_acc, up_acc, a_lane_ptr1, sfa_ptr1, scale_shift,
+            if (m_mask & Int32(16)) != Int32(0):
+                self._mma_m16(
+                    gate_acc, up_acc, a_lane_ptr1, sfa_ptr0, scale_shift,
+                    g_lo0, g_lo1, g_hi0, g_hi1, u_lo0, u_lo1, u_hi0, u_hi1,
+                    gsfb0, gsfb1, usfb0, usfb1, 5, 1,
+                )
+            if (m_mask & Int32(32)) != Int32(0):
+                self._mma_m16(
+                    gate_acc, up_acc, a_lane_ptr1, sfa_ptr0, scale_shift,
                     g_lo0, g_lo1, g_hi0, g_hi1, u_lo0, u_lo1, u_hi0, u_hi1,
                     gsfb0, gsfb1, usfb0, usfb1, 6, 1,
+                )
+            if (m_mask & Int32(64)) != Int32(0):
+                self._mma_m16(
+                    gate_acc, up_acc, a_lane_ptr1, sfa_ptr0, scale_shift,
+                    g_lo0, g_lo1, g_hi0, g_hi1, u_lo0, u_lo1, u_hi0, u_hi1,
+                    gsfb0, gsfb1, usfb0, usfb1, 7, 1,
                 )
             _p8_bar_arrive(4, 384)
 
@@ -2712,14 +3064,24 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
             ln_epi1 = _p8_laneid()
             q_epi1 = ln_epi1 >> Int32(2)
             col_base1 = warp_u * Int32(16) + ((ln_epi1 & Int32(3)) << Int32(1))
-            self._store_epilogue_m32_pair(
+            self._store_epilogue_m16(
                 gate_acc, up_acc, epilogue_base, up_epilogue_base,
                 col_base1, q_epi1, alpha_val1, valid1, 4, 0,
             )
+            if valid1 > Int32(16):
+                self._store_epilogue_m16(
+                    gate_acc, up_acc, epilogue_base, up_epilogue_base,
+                    col_base1, q_epi1, alpha_val1, valid1, 5, 16,
+                )
             if valid1 > Int32(32):
-                self._store_epilogue_m32_pair(
+                self._store_epilogue_m16(
                     gate_acc, up_acc, epilogue_base, up_epilogue_base,
                     col_base1, q_epi1, alpha_val1, valid1, 6, 32,
+                )
+            if valid1 > Int32(48):
+                self._store_epilogue_m16(
+                    gate_acc, up_acc, epilogue_base, up_epilogue_base,
+                    col_base1, q_epi1, alpha_val1, valid1, 7, 48,
                 )
             _p8_bar_sync(7, 256)
             self._epilogue_h128_quant_single_tile_8warp(
@@ -2772,32 +3134,100 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
         else:
             grid_z = Int32(188)
 
-        self.kernel(
-            cute.recast_tensor(packed_a_storage, cutlass.Uint32),
-            scale_storage,
-            w13_rp,
-            w13_sfb_rp,
-            intermediate_u32,
-            token_map,
-            token_weights,
-            task_expert,
-            task_valid_rows,
-            expert_tile_base,
-            alpha,
-            input_global_scale,
-            trellis_lut,
-            expert_rate,
-            expert_base,
-            scale_component,
-            input_k128_tiles,
-            intermediate_tiles,
-            packed_w13_tiles,
-        ).launch(
-            grid=(1, 1, grid_z),
-            block=[self.coop_threads, 1, 1],
-            min_blocks_per_mp=1,
-            stream=stream,
-        )
+        if cutlass.const_expr(
+            self.mixed_partition_kernel is not None
+            and self.cold_m16_kernel is not None
+        ):
+            self.mixed_partition_kernel(
+                expert_tile_base,
+                expert_rate,
+                task_expert,
+                task_valid_rows,
+                intermediate_tiles,
+                stream,
+            )
+
+        if cutlass.const_expr(self.shared_bytes > 49152):
+            self.kernel(
+                cute.recast_tensor(packed_a_storage, cutlass.Uint32),
+                scale_storage,
+                w13_rp,
+                w13_sfb_rp,
+                intermediate_u32,
+                token_map,
+                token_weights,
+                task_expert,
+                task_valid_rows,
+                expert_tile_base,
+                alpha,
+                input_global_scale,
+                trellis_lut,
+                expert_rate,
+                expert_base,
+                scale_component,
+                input_k128_tiles,
+                intermediate_tiles,
+                packed_w13_tiles,
+            ).launch(
+                grid=(1, 1, grid_z),
+                block=[self.coop_threads, 1, 1],
+                min_blocks_per_mp=1,
+                preferred_smem_carveout=100,
+                stream=stream,
+            )
+        else:
+            self.kernel(
+                cute.recast_tensor(packed_a_storage, cutlass.Uint32),
+                scale_storage,
+                w13_rp,
+                w13_sfb_rp,
+                intermediate_u32,
+                token_map,
+                token_weights,
+                task_expert,
+                task_valid_rows,
+                expert_tile_base,
+                alpha,
+                input_global_scale,
+                trellis_lut,
+                expert_rate,
+                expert_base,
+                scale_component,
+                input_k128_tiles,
+                intermediate_tiles,
+                packed_w13_tiles,
+            ).launch(
+                grid=(1, 1, grid_z),
+                block=[self.coop_threads, 1, 1],
+                min_blocks_per_mp=1,
+                stream=stream,
+            )
+
+        if cutlass.const_expr(self.cold_m16_kernel is not None):
+            self.cold_m16_kernel.p8_intermediate = int(self.p8_intermediate)
+            self.cold_m16_kernel(
+                packed_a_storage,
+                scale_storage,
+                w13_rp,
+                w13_sfb_rp,
+                intermediate_u32,
+                token_map,
+                token_weights,
+                task_expert,
+                task_valid_rows,
+                expert_tile_base,
+                alpha,
+                input_global_scale,
+                trellis_lut,
+                expert_rate,
+                expert_base,
+                scale_component,
+                input_k128_tiles,
+                intermediate_tiles,
+                packed_w13_tiles,
+                max_active_clusters,
+                stream,
+            )
 
     @cute.kernel
     def kernel(
@@ -2844,6 +3274,8 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
 
         smem_etb_base = smem_base + Int32(self.coop_etb_offset)
         smem_super_base = smem_base + Int32(self.coop_super_offset)
+        smem_eorder_base = smem_base + Int32(self.coop_eorder_offset)
+        smem_eff_base = smem_base + Int32(self.coop_stage_start)
         e_load = tid
         while e_load <= num_experts:
             st_shared_u32(
@@ -2853,20 +3285,76 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
             e_load += Int32(384)
         cute.arch.sync_threads()
 
-        # Fast 1-warp parallel prefix scan over 288 experts (`9` warp steps)
+        # Parallel effective M64 tile count per expert (excludes offloaded cold-M16 odd tails)
+        e_eff = tid
+        while e_eff < num_experts:
+            b0 = Int32(ld_shared_u32(smem_etb_base + (e_eff << Int32(2))))
+            b1 = Int32(
+                ld_shared_u32(smem_etb_base + ((e_eff + Int32(1)) << Int32(2)))
+            )
+            nt = b1 - b0
+            if cutlass.const_expr(self.cold_m16_kernel is not None):
+                if (nt & Int32(1)) != Int32(0):
+                    if (
+                        task_valid_rows[
+                            (b1 - Int32(1)) * intermediate_tiles
+                        ].to(Int32)
+                        == Int32(0)
+                    ):
+                        nt = nt - Int32(1)
+            st_shared_u32(smem_eff_base + (e_eff << Int32(2)), Uint32(nt))
+            e_eff += Int32(384)
+        cute.arch.sync_threads()
+
+        # 1-warp rate-bucketed LPT expert ordering + M128 super-tile prefix scan
         if warp_idx == Int32(0):
             lane = tid & Int32(31)
+            out_pos = Int32(0)
+            for target_bkt in cutlass.range_constexpr(5):
+                e_base = Int32(0)
+                while e_base < num_experts:
+                    e_idx = e_base + lane
+                    match = Int32(0)
+                    if e_idx < num_experts:
+                        n_m64 = Int32(
+                            ld_shared_u32(smem_eff_base + (e_idx << Int32(2)))
+                        )
+                        bkt = Int32(-1)
+                        if n_m64 >= Int32(2):
+                            if cutlass.const_expr(self.per_expert_rates):
+                                rc = expert_rate[e_idx].to(Int32)
+                                bkt = Int32(3) - rc
+                            else:
+                                bkt = Int32(0)
+                        elif n_m64 == Int32(1):
+                            bkt = Int32(4)
+                        if bkt == Int32(target_bkt):
+                            match = Int32(1)
+                    incl = match
+                    for sh in cutlass.range_constexpr(5):
+                        off = 1 << sh
+                        prev = cute.arch.shuffle_sync_up(incl, offset=off, mask_and_clamp=0)
+                        if lane >= Int32(off):
+                            incl = incl + prev
+                    excl = incl - match
+                    if match != Int32(0):
+                        st_shared_u32(
+                            smem_eorder_base + ((out_pos + excl) << Int32(2)),
+                            Uint32(e_idx),
+                        )
+                    out_pos = out_pos + cute.arch.shuffle_sync(incl, Int32(31))
+                    e_base += Int32(32)
+
+            n_active = out_pos
             run_acc = Int32(0)
-            e_base = Int32(0)
-            while e_base < num_experts:
-                e_idx = e_base + lane
+            p_base = Int32(0)
+            while p_base < n_active:
+                pos = p_base + lane
                 c_super = Int32(0)
-                if e_idx < num_experts:
-                    b0 = Int32(ld_shared_u32(smem_etb_base + (e_idx << Int32(2))))
-                    b1 = Int32(
-                        ld_shared_u32(smem_etb_base + ((e_idx + Int32(1)) << Int32(2)))
-                    )
-                    c_super = (b1 - b0 + Int32(1)) >> Int32(1)
+                if pos < n_active:
+                    e_ord = Int32(ld_shared_u32(smem_eorder_base + (pos << Int32(2))))
+                    nt = Int32(ld_shared_u32(smem_eff_base + (e_ord << Int32(2))))
+                    c_super = (nt + Int32(1)) >> Int32(1)
                 incl = c_super
                 for sh in cutlass.range_constexpr(5):
                     off = 1 << sh
@@ -2874,16 +3362,16 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
                     if lane >= Int32(off):
                         incl = incl + prev
                 excl = incl - c_super
-                if e_idx < num_experts:
+                if pos < n_active:
                     st_shared_u32(
-                        smem_super_base + (e_idx << Int32(2)),
+                        smem_super_base + (pos << Int32(2)),
                         Uint32(run_acc + excl),
                     )
                 run_acc = run_acc + cute.arch.shuffle_sync(incl, Int32(31))
-                e_base += Int32(32)
+                p_base += Int32(32)
             if lane == Int32(0):
                 st_shared_u32(
-                    smem_super_base + (num_experts << Int32(2)),
+                    smem_super_base + (n_active << Int32(2)),
                     Uint32(run_acc),
                 )
                 meta_init = smem_base + Int32(self.coop_task_meta_offset)
@@ -2912,6 +3400,10 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
                     meta_init + Int32(56),
                     Uint32(intermediate_tiles),
                 )
+                st_shared_u32(
+                    meta_init + Int32(60),
+                    Uint32(n_active),
+                )
         cute.arch.sync_threads()
 
         input_k128_u = cute.arch.make_warp_uniform(input_k128_tiles)
@@ -2931,9 +3423,10 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
                 output_tile = task_slot % inter_tiles_u
                 super_m_tile = task_slot // inter_tiles_u
                 lo_e = Int32(0)
-                hi_e = Int32(expert_tile_base.shape[0] - 1) + z0
+                hi_e = Int32(ld_shared_u32(meta_ptr + Int32(60))) + z0
                 sb_super = smem_base + Int32(self.coop_super_offset)
                 sb_etb = smem_base + Int32(self.coop_etb_offset)
+                sb_eorder = smem_base + Int32(self.coop_eorder_offset)
                 for _bs in cutlass.range_constexpr(10):
                     mid_e = (lo_e + hi_e) >> Int32(1)
                     mid_val = Int32(ld_shared_u32(sb_super + (mid_e << Int32(2))))
@@ -2941,8 +3434,8 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
                         lo_e = mid_e
                     else:
                         hi_e = mid_e
-                expert_idx = lo_e
-                super_start = Int32(ld_shared_u32(sb_super + (expert_idx << Int32(2))))
+                expert_idx = Int32(ld_shared_u32(sb_eorder + (lo_e << Int32(2))))
+                super_start = Int32(ld_shared_u32(sb_super + (lo_e << Int32(2))))
                 local_super = super_m_tile - super_start
                 etb_start = Int32(ld_shared_u32(sb_etb + (expert_idx << Int32(2))))
                 etb_end = Int32(
@@ -2961,12 +3454,20 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
                 else:
                     tile1 = tile0
                 m_mask = Int32(0)
-                if valid0 > Int32(32):
+                if valid0 > Int32(16):
                     m_mask = m_mask | Int32(1)
-                if valid1 > Int32(0):
+                if valid0 > Int32(32):
                     m_mask = m_mask | Int32(2)
-                if valid1 > Int32(32):
+                if valid0 > Int32(48):
                     m_mask = m_mask | Int32(4)
+                if valid1 > Int32(0):
+                    m_mask = m_mask | Int32(8)
+                if valid1 > Int32(16):
+                    m_mask = m_mask | Int32(16)
+                if valid1 > Int32(32):
+                    m_mask = m_mask | Int32(32)
+                if valid1 > Int32(48):
+                    m_mask = m_mask | Int32(64)
                 st_shared_u32(meta_ptr, Uint32(tile0))
                 st_shared_u32(meta_ptr + Int32(4), Uint32(tile1))
                 st_shared_u32(meta_ptr + Int32(8), Uint32(expert_idx))

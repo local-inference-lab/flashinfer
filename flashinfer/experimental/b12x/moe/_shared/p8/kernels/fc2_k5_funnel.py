@@ -25,6 +25,7 @@ from b12x._lib.intrinsics.memory import (
     cp_async_u32_shared_global,
     get_ptr_as_int64,
     ld_shared_v2_u32,
+    ld_shared_v4_u32,
     shared_ptr_to_u32,
 )
 from b12x._lib.intrinsics.mma import mxfp8_mma_m16n8k32_f32_e4m3
@@ -114,12 +115,37 @@ def _p8_ld_shared_f16_to_f32(addr, *, loc=None, ip=None):
     )
 
 
+@dsl_user_op
+def _p8_st_global_v4_u32(addr, v0, v1, v2, v3, *, loc=None, ip=None):
+    """128-bit coalesced global store of four u32 (eight FP16) route output elements."""
+
+    llvm.inline_asm(
+        None,
+        [
+            Int64(addr).ir_value(loc=loc, ip=ip),
+            Uint32(v0).ir_value(loc=loc, ip=ip),
+            Uint32(v1).ir_value(loc=loc, ip=ip),
+            Uint32(v2).ir_value(loc=loc, ip=ip),
+            Uint32(v3).ir_value(loc=loc, ip=ip),
+        ],
+        "st.global.v4.u32 [$0], {$1, $2, $3, $4};",
+        "l,r,r,r,r",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
 class P8SmallMPhase2Kernel(P8W4A8MaterializedPhase2Kernel):
     """M16 arithmetic inherited from P8, with one real row per route."""
 
     p8_tile_major = False
     p8_grouped_rp2 = False
     p8_grouped_1plane = False
+    p8_cold_m16_from_m64 = False
+    fp16_route_output = False
     p8_use_pdl = False
     tile_m = 16
     p8_intermediate = 512
@@ -1367,74 +1393,99 @@ class P8SmallMPhase2Kernel(P8W4A8MaterializedPhase2Kernel):
                                 ),
                             )
             cute.arch.sync_threads()
-            epi_groups = (
-                self.owned_row_groups
-                if getattr(self, "p8_grouped_1plane", False)
-                else (
-                    2
-                    if getattr(self, "p8_grouped_rp2", False) and self.num_warps == 4
-                    else self.owned_row_groups
+            if cutlass.const_expr(
+                self.full_coupled and getattr(self, "fp16_route_output", False)
+            ):
+                scatter_u32 = cute.recast_tensor(scatter_output, cutlass.Uint32)
+                scatter_stride = packed_output_tiles * Int32(128)
+                half_lane = lane & Int32(15)
+                row_sel = lane >> Int32(4)
+                col_u32 = output_tile * Int32(64) + (half_lane << Int32(2))
+                smem_col_bytes = half_lane << Int32(4)
+                base_row = warp_idx
+                while base_row < valid_rows:
+                    cur_row = base_row + row_sel * Int32(self.num_warps)
+                    if cur_row < valid_rows:
+                        u0, u1, u2, u3 = ld_shared_v4_u32(
+                            physical_base + (cur_row << Int32(8)) + smem_col_bytes
+                        )
+                        output_row = token_map[physical_row_base + cur_row].to(Int32)
+                        dst_ptr = get_ptr_as_int64(
+                            scatter_u32,
+                            Int64(output_row) * Int64(scatter_stride) + Int64(col_u32),
+                        )
+                        _p8_st_global_v4_u32(dst_ptr, u0, u1, u2, u3)
+                    base_row += Int32(self.num_warps * 2)
+                cute.arch.sync_threads()
+            else:
+                epi_groups = (
+                    self.owned_row_groups
+                    if getattr(self, "p8_grouped_1plane", False)
+                    else (
+                        2
+                        if getattr(self, "p8_grouped_rp2", False) and self.num_warps == 4
+                        else self.owned_row_groups
+                    )
                 )
-            )
-            for row_group in cutlass.range_constexpr(epi_groups):
-                hrow = warp_idx + Int32(row_group * self.num_warps)
-                if hrow < valid_rows:
-                    hcol = lane * Int32(4)
-                    addr = physical_base + (hrow * Int32(self.tile_n) + hcol) * Int32(2)
-                    h0 = _p8_ld_shared_f16_to_f32(addr)
-                    h1 = _p8_ld_shared_f16_to_f32(addr + Int32(2))
-                    h2 = _p8_ld_shared_f16_to_f32(addr + Int32(4))
-                    h3 = _p8_ld_shared_f16_to_f32(addr + Int32(6))
-                    h0, h1, h2, h3 = _w4a8_had128_quad(h0, h1, h2, h3, lane)
-                    output_col = output_tile * Int32(128) + hcol
-                    h0 = self._scale_down_after_h128(h0, scale_component, output_col)
-                    h1 = self._scale_down_after_h128(
-                        h1, scale_component, output_col + Int32(1)
-                    )
-                    h2 = self._scale_down_after_h128(
-                        h2, scale_component, output_col + Int32(2)
-                    )
-                    h3 = self._scale_down_after_h128(
-                        h3, scale_component, output_col + Int32(3)
-                    )
-                    output_row = source_m_tile
-                    if cutlass.const_expr(
-                        self.prefill_grouped
-                        or getattr(self, "p8_grouped_rp2", False)
-                        or getattr(self, "p8_grouped_1plane", False)
-                    ):
-                        physical_row = physical_row_base + hrow
-                        output_row = token_map[physical_row].to(Int32)
-                    if cutlass.const_expr(self.full_coupled):
-                        _p8_st_global_v4_f32(
-                            get_ptr_as_int64(
-                                scatter_output,
-                                Int64(output_row)
-                                * Int64(Int32(scatter_output.shape[1]))
-                                + Int64(output_col),
-                            ),
-                            h0,
-                            h1,
-                            h2,
-                            h3,
+                for row_group in cutlass.range_constexpr(epi_groups):
+                    hrow = warp_idx + Int32(row_group * self.num_warps)
+                    if hrow < valid_rows:
+                        hcol = lane * Int32(4)
+                        addr = physical_base + (hrow * Int32(self.tile_n) + hcol) * Int32(2)
+                        h0 = _p8_ld_shared_f16_to_f32(addr)
+                        h1 = _p8_ld_shared_f16_to_f32(addr + Int32(2))
+                        h2 = _p8_ld_shared_f16_to_f32(addr + Int32(4))
+                        h3 = _p8_ld_shared_f16_to_f32(addr + Int32(6))
+                        h0, h1, h2, h3 = _w4a8_had128_quad(h0, h1, h2, h3, lane)
+                        output_col = output_tile * Int32(128) + hcol
+                        h0 = self._scale_down_after_h128(h0, scale_component, output_col)
+                        h1 = self._scale_down_after_h128(
+                            h1, scale_component, output_col + Int32(1)
                         )
-                    else:
-                        weight = token_weights[source_m_tile * Int32(16)].to(
-                            cutlass.Float32
+                        h2 = self._scale_down_after_h128(
+                            h2, scale_component, output_col + Int32(2)
                         )
-                        scatter_output[output_row, output_col] = cutlass.BFloat16(
-                            weight * h0
+                        h3 = self._scale_down_after_h128(
+                            h3, scale_component, output_col + Int32(3)
                         )
-                        scatter_output[output_row, output_col + Int32(1)] = (
-                            cutlass.BFloat16(weight * h1)
-                        )
-                        scatter_output[output_row, output_col + Int32(2)] = (
-                            cutlass.BFloat16(weight * h2)
-                        )
-                        scatter_output[output_row, output_col + Int32(3)] = (
-                            cutlass.BFloat16(weight * h3)
-                        )
-            cute.arch.sync_threads()
+                        output_row = source_m_tile
+                        if cutlass.const_expr(
+                            self.prefill_grouped
+                            or getattr(self, "p8_grouped_rp2", False)
+                            or getattr(self, "p8_grouped_1plane", False)
+                        ):
+                            physical_row = physical_row_base + hrow
+                            output_row = token_map[physical_row].to(Int32)
+                        if cutlass.const_expr(self.full_coupled):
+                            _p8_st_global_v4_f32(
+                                get_ptr_as_int64(
+                                    scatter_output,
+                                    Int64(output_row)
+                                    * Int64(Int32(scatter_output.shape[1]))
+                                    + Int64(output_col),
+                                ),
+                                h0,
+                                h1,
+                                h2,
+                                h3,
+                            )
+                        else:
+                            weight = token_weights[source_m_tile * Int32(16)].to(
+                                cutlass.Float32
+                            )
+                            scatter_output[output_row, output_col] = cutlass.BFloat16(
+                                weight * h0
+                            )
+                            scatter_output[output_row, output_col + Int32(1)] = (
+                                cutlass.BFloat16(weight * h1)
+                            )
+                            scatter_output[output_row, output_col + Int32(2)] = (
+                                cutlass.BFloat16(weight * h2)
+                            )
+                            scatter_output[output_row, output_col + Int32(3)] = (
+                                cutlass.BFloat16(weight * h3)
+                            )
+                cute.arch.sync_threads()
 
     @cute.kernel
     def kernel(
@@ -1483,9 +1534,13 @@ class P8SmallMPhase2Kernel(P8W4A8MaterializedPhase2Kernel):
             pdl_waited = Int32(0)
             if cutlass.const_expr(not getattr(self, "p8_use_pdl", False)):
                 pdl_waited = Int32(1)
-            num_tiles = expert_tile_base[
-                Int32(expert_tile_base.shape[0]) - Int32(1)
-            ].to(Int32)
+            max_tasks = Int32(task_valid_rows.shape[0])
+            if cutlass.const_expr(getattr(self, "p8_cold_m16_from_m64", False)):
+                num_tiles = task_valid_rows[max_tasks - Int32(1)].to(Int32)
+            else:
+                num_tiles = expert_tile_base[
+                    Int32(expert_tile_base.shape[0]) - Int32(1)
+                ].to(Int32)
             total_tasks = num_tiles * output_tiles
             out_pow2_32 = output_tiles == Int32(32)
             task_slot = Int32(bidz)
@@ -1498,11 +1553,18 @@ class P8SmallMPhase2Kernel(P8W4A8MaterializedPhase2Kernel):
                 else:
                     tile_idx = task_slot // output_tiles
                     output_tile = task_slot - tile_idx * output_tiles
-                expert = task_expert[tile_idx].to(Int32)
-                if cutlass.const_expr(getattr(self, "p8_grouped_1plane", False)):
-                    vrows = task_valid_rows[tile_idx].to(Int32)
+                if cutlass.const_expr(getattr(self, "p8_cold_m16_from_m64", False)):
+                    meta_base = tile_idx * intermediate_tiles
+                    source_tile = task_expert[meta_base + Int32(1)].to(Int32)
+                    expert = task_expert[meta_base + Int32(2)].to(Int32)
+                    vrows = task_valid_rows[meta_base + Int32(1)].to(Int32)
                 else:
-                    vrows = token_map[tile_idx * Int32(16) + Int32(8)].to(Int32)
+                    source_tile = tile_idx
+                    expert = task_expert[tile_idx].to(Int32)
+                    if cutlass.const_expr(getattr(self, "p8_grouped_1plane", False)):
+                        vrows = task_valid_rows[tile_idx].to(Int32)
+                    else:
+                        vrows = token_map[tile_idx * Int32(16) + Int32(8)].to(Int32)
                 if expert >= Int32(0) and expert < experts:
                     pre_wait = Int32(1) - pdl_waited
                     self._run_task(
@@ -1519,7 +1581,7 @@ class P8SmallMPhase2Kernel(P8W4A8MaterializedPhase2Kernel):
                         smem_base,
                         tid,
                         warp_idx,
-                        tile_idx,
+                        source_tile,
                         Int32(0),
                         expert,
                         output_tile,
@@ -1537,20 +1599,47 @@ class P8SmallMPhase2Kernel(P8W4A8MaterializedPhase2Kernel):
                         if pdl_waited == Int32(0):
                             cute.arch.griddepcontrol_wait()
                             pdl_waited = Int32(1)
-                    r_idx = Int32(0)
-                    while r_idx < vrows:
-                        out_row = token_map[tile_idx * Int32(16) + r_idx].to(Int32)
-                        scatter_output[out_row, output_tile * Int32(128) + tid] = (
-                            cutlass.Float32(0.0)
-                        )
-                        r_idx += Int32(1)
+                    if cutlass.const_expr(
+                        self.full_coupled and getattr(self, "fp16_route_output", False)
+                    ):
+                        scatter_u32 = cute.recast_tensor(scatter_output, cutlass.Uint32)
+                        if tid < Int32(64):
+                            r_idx = Int32(0)
+                            while r_idx < vrows:
+                                out_row = token_map[
+                                    source_tile * Int32(self.source_tile_m) + r_idx
+                                ].to(Int32)
+                                scatter_u32[
+                                    out_row, output_tile * Int32(64) + tid
+                                ] = Uint32(0)
+                                r_idx += Int32(1)
+                    else:
+                        r_idx = Int32(0)
+                        while r_idx < vrows:
+                            out_row = token_map[
+                                source_tile * Int32(self.source_tile_m) + r_idx
+                            ].to(Int32)
+                            scatter_output[out_row, output_tile * Int32(128) + tid] = (
+                                cutlass.Float32(0.0)
+                            )
+                            r_idx += Int32(1)
                     cute.arch.sync_threads()
                 if Int32(gdimz) < total_tasks:
                     if tid == Int32(0):
-                        next_t = Int32(gdimz) + atomic_add_global_i32(
-                            get_ptr_as_int64(expert_tile_base, Int32(1)),
-                            Int32(1),
-                        )
+                        if cutlass.const_expr(
+                            getattr(self, "p8_cold_m16_from_m64", False)
+                        ):
+                            next_t = Int32(gdimz) + atomic_add_global_i32(
+                                get_ptr_as_int64(
+                                    task_valid_rows, max_tasks - Int32(3)
+                                ),
+                                Int32(1),
+                            )
+                        else:
+                            next_t = Int32(gdimz) + atomic_add_global_i32(
+                                get_ptr_as_int64(expert_tile_base, Int32(1)),
+                                Int32(1),
+                            )
                         st_shared_u32(smem_base, Uint32(next_t))
                     cute.arch.sync_threads()
                     task_slot = Int32(ld_shared_u32(smem_base))

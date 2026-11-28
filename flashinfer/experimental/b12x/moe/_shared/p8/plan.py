@@ -289,15 +289,24 @@ def use_strip_reduce(
 def use_fp16_route_output(
     spec: P8ProgramSpec, materialized: bool, small_m: bool, tile_m: int
 ) -> bool:
-    """Whether grouped M64/M128 FC2 writes compact pre-H128 FP16 ``route_output``."""
+    """Whether grouped FC2 writes compact pre-H128 FP16 ``route_output``."""
 
     return bool(
         spec.full_coupled
         and spec.deterministic_output
         and materialized
         and not small_m
-        and tile_m == 64
         and not spec.p8_down_remainder
+        and (
+            tile_m == 64
+            or (
+                tile_m == 32
+                and len(spec.rate_set) > 1
+                and spec.intermediate >= 256
+                and spec.topk == 8
+                and spec.hidden == 4096
+            )
+        )
     )
 
 
