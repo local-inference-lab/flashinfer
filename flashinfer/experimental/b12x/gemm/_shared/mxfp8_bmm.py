@@ -1352,7 +1352,7 @@ _LAUNCH_CACHE: dict[tuple[object, ...], _Mxfp8Launch] = {}
 _MLA_QUERY_LAUNCH_CACHE: dict[tuple[object, ...], _Mxfp8Launch] = {}
 register_program_cache(_LAUNCH_CACHE)
 register_program_cache(_MLA_QUERY_LAUNCH_CACHE)
-_QUALIFIED_BATCHES = frozenset((8, 16, 32))
+_QUALIFIED_BATCHES = frozenset((8, 16, 32, 64))
 _QUALIFIED_GEOMETRIES = {
     _BMajor.N: frozenset(((192, 512), (256, 512))),
     _BMajor.K: frozenset(((512, 256),)),
