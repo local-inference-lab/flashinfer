@@ -163,7 +163,11 @@ def _weight_bytes(query) -> int:
 
 def default_config(query, device):
     sm_count = _device_sm_count(device)
-    if _tc_eligible(query) and query.max_rows <= 16 and query.out_features <= 4096:
+    if (
+        _tc_eligible(query)
+        and query.max_rows <= 16
+        and _weight_bytes(query) <= (128 << 20)
+    ):
         n_blocks = (query.out_features + 15) // 16
         tc_splits = _tc_split_k_candidates(query, device)
         if (
@@ -188,12 +192,12 @@ def default_config(query, device):
             return GemvConfig(backend="tc", split_k=best_sk)
         if query.max_rows > 8:
             # efficiency_predicates prunes backend="torch" whenever _tc_eligible,
-            # max_rows <= 16, and out_features <= 4096 regardless of sm_count.
-            # _tc_split_k_candidates returns a non-empty ascending tuple with 1
-            # first whenever present (out_features >= 497 / n_blocks >= 32 or no
-            # legal split_k > 1), so tc_splits[0] yields split_k=1 when legal and
-            # otherwise the smallest legal split_k > 1 (e.g., out_features <= 496
-            # on <96-SM / device=None).
+            # max_rows <= 16, and _weight_bytes(query) <= 128 MiB regardless of
+            # sm_count. _tc_split_k_candidates returns a non-empty ascending
+            # tuple with 1 first whenever present (out_features >= 497 /
+            # n_blocks >= 32 or no legal split_k > 1), so tc_splits[0] yields
+            # split_k=1 when legal and otherwise the smallest legal split_k > 1
+            # (e.g., out_features <= 496 on <96-SM / device=None).
             return GemvConfig(backend="tc", split_k=tc_splits[0])
     if _torch_eligible(query) and query.max_rows > 8:
         return GemvConfig(backend="torch")
@@ -391,9 +395,12 @@ def _parameters(query, device):
         # Large-N prefill projections (M >= 24, N >= 8192, K >= 1024) expose
         # compact tk=128 TMA configs alongside torch; smaller shapes prune the
         # legacy tk=64 prefill kernel outside audit. Likewise, for
-        # small-M decode shapes (M <= 16, N <= 4096) where single-launch
-        # TC-GEMV is eligible, hot-L2 benchmarking over-favors cuBLASLt
-        # two-kernel split-K which is slower in cold DRAM across 93 layers.
+        # small-M decode shapes (M <= 16, weight_bytes <= 128 MiB L2) where
+        # single-launch TC-GEMV is eligible, hot-L2 benchmarking over-favors
+        # cuBLASLt two-kernel split-K which is slower in cold DRAM across
+        # model layers (e.g., N=8192/12288/12448 projections fit in L2 when
+        # raced in isolation but stream from DRAM in live decode). Weights
+        # exceeding L2 (>128 MiB, e.g., lm_head) already race cold-DRAM.
         # At M >= 17 cuBLASLt TMA beats TC-GEMV even in cold DRAM.
         # Similarly, on >=96-SM GPUs (e.g. RTX PRO 5000 110 SMs, RTX PRO 6000
         # 188 SMs), DRAM-bound weights (>=1 MiB) need at least 96 CTAs when
@@ -423,7 +430,7 @@ def _parameters(query, device):
                     choice["backend"] == "torch"
                     and _tc_eligible(query)
                     and query.max_rows <= 16
-                    and query.out_features <= 4096
+                    and weight_bytes <= (128 << 20)
                 )
                 and not (
                     choice["backend"] == "tc"
@@ -472,7 +479,7 @@ TUNING = TuningContract(
             when=FrozenMapping({"backend": "prefill"}),
         ),
     ),
-    candidate_contract_version=22,
+    candidate_contract_version=23,
     parameters=_parameters,
     materialize=lambda query, device, choice: GemvConfig(**dict(choice)),
 )

@@ -472,7 +472,11 @@ def test_dram_split_k_floor_exempts_split_k_1_and_preserves_simt():
 
 
 def test_low_sm_and_none_default_membership_across_tc_pruned_regime():
-    from b12x.gemm.bf16_gemv._tuning import _tc_eligible, _torch_eligible
+    from b12x.gemm.bf16_gemv._tuning import (
+        _tc_eligible,
+        _torch_eligible,
+        _weight_bytes,
+    )
 
     gb10 = DeviceIdentity("nvidia", (12, 1), 48, "NVIDIA GB10")
     rtx5080 = DeviceIdentity("nvidia", (12, 0), 84, "RTX 5080")
@@ -502,9 +506,11 @@ def test_low_sm_and_none_default_membership_across_tc_pruned_regime():
         (512, 2560),
         (1024, 512),
         (4096, 2560),
-        # N > 4096 (outside torch-pruned band)
+        # N > 4096 with weights <= 128 MiB (inside torch-pruned band)
         (4097, 2560),
         (8192, 5120),
+        # Weight > 128 MiB (outside torch-pruned band)
+        (77440, 4096),
     )
 
     for device in devices:
@@ -538,7 +544,11 @@ def test_low_sm_and_none_default_membership_across_tc_pruned_regime():
                 assert off_selected == {default}
                 assert selected <= audit_selected
 
-                torch_pruned = _tc_eligible(q) and rows <= 16 and n <= 4096
+                torch_pruned = (
+                    _tc_eligible(q)
+                    and rows <= 16
+                    and _weight_bytes(q) <= (128 << 20)
+                )
                 if torch_pruned:
                     assert GemvConfig(backend="torch") not in selected
                     if _torch_eligible(q):
@@ -695,3 +705,82 @@ def test_hyperconnection_gate_non_sm12x_default_stays_in_space():
                     assert default.implementation == "tc"
                     assert default in selected
                     assert all(c.implementation != "torch" for c in selected)
+
+
+@pytest.mark.parametrize(
+    "k,n", [(1536, 8192), (4096, 12288), (4096, 12448)]
+)
+@pytest.mark.parametrize("rows", [4, 5, 8, 16])
+def test_small_m_l2_resident_projections_exclude_hot_l2_torch(k, n, rows):
+    q = replace(query(), max_rows=rows, in_features=k, out_features=n)
+    default_choices = choices(q)
+    assert GemvConfig(backend="torch") not in default_choices
+    assert GemvConfig(backend="tc", split_k=1) in default_choices
+    assert GemvConfig(backend="torch") in choices(replace(q, autotune_effort="audit"))
+
+
+def test_vocab_and_large_m_keep_torch_eligible():
+    vocab_q = replace(query(), max_rows=8, in_features=4096, out_features=77440)
+    assert GemvConfig(backend="torch") in choices(vocab_q)
+    large_m_q = replace(query(), max_rows=20, in_features=4096, out_features=12448)
+    assert GemvConfig(backend="torch") in choices(large_m_q)
+
+
+@pytest.mark.parametrize(
+    "device",
+    [
+        DeviceIdentity("nvidia", (12, 0), 188, "RTX PRO 6000"),
+        DeviceIdentity("nvidia", (12, 0), 200, "Synthetic 200-SM"),
+        DeviceIdentity("nvidia", (12, 1), 48, "NVIDIA GB10"),
+        None,
+    ],
+)
+@pytest.mark.parametrize(
+    "k,n",
+    [
+        (1536, 8192),
+        (4096, 12288),
+        (4096, 12448),
+        (4096, 1536),
+        (4096, 4096),
+        (4096, 77440),
+        (320, 640),
+    ],
+)
+@pytest.mark.parametrize("rows", [4, 5, 8, 9, 12, 16])
+def test_multi_device_default_membership_across_l2_and_n_blocks_guards(device, k, n, rows):
+    from b12x.gemm.bf16_gemv._tuning import _tc_eligible, _torch_eligible, _weight_bytes
+
+    q = replace(
+        query(),
+        max_rows=rows,
+        in_features=k,
+        out_features=n,
+        autotune_effort="default",
+    )
+    default = TUNING.default_config(q, device)
+    TUNING.validate_config(q, default, device)
+    space = TUNING.parameter_space(q, device)
+    space.validate(TUNING.config_payload(default))
+    selected = {c for _, c in TUNING.choices(q, device)}
+    off_selected = {
+        c for _, c in TUNING.choices(replace(q, autotune_effort="off"), device)
+    }
+    audit_selected = {
+        c for _, c in TUNING.choices(replace(q, autotune_effort="audit"), device)
+    }
+    assert default in selected
+    assert off_selected == {default}
+    assert selected <= audit_selected
+
+    n_blocks = (n + 15) // 16
+    if n_blocks >= 96:
+        assert all(
+            c.split_k == 1 for c in selected if c.backend == "tc"
+        )
+    if _tc_eligible(q) and _weight_bytes(q) <= (128 << 20):
+        assert GemvConfig(backend="torch") not in selected
+        if _torch_eligible(q):
+            assert GemvConfig(backend="torch") in audit_selected
+    elif _torch_eligible(q):
+        assert GemvConfig(backend="torch") in selected
