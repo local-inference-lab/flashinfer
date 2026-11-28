@@ -53,7 +53,8 @@ __b12x_source_dependencies__ = (
     "b12x.sequence._shared.delta_prefill._cute_kernels",
 )
 
-_SEGMENT_V_SPLIT_CHOICES = (16, 32, 64)
+_SEGMENT_V_SPLIT_CHOICES = (16, 32, 64, 128)
+_SEGMENT_WINDOW_CANDIDATES = (32, 40, 64)
 _PARAMETER_FIELDS = frozenset(("a_log_dtype", "dt_bias_dtype", "state_indices_dtype"))
 
 _SEGMENT_INPUTS = (
@@ -72,14 +73,20 @@ _SEGMENT_INPUTS = (
 )
 
 
+def _default_segment_window(query: KdaPrefillQuery) -> int:
+    total = tiles_capacity(query.max_tokens, query.max_seqs)
+    target = max(int(query.max_seqs), 32)
+    return min(total, target)
+
+
 def _segment_default_config(query: KdaPrefillQuery, device) -> KdaPrefillConfig:
     del device
     return KdaPrefillConfig(
         backend=BACKEND,
-        v_split=16,
+        v_split=64,
         k_split=1,
-        stages=4,
-        window_tiles=tiles_capacity(query.max_tokens, query.max_seqs),
+        stages=2,
+        window_tiles=_default_segment_window(query),
     )
 
 
@@ -110,17 +117,22 @@ def _segment_validate_config(
         raise ValueError("KDA segment prefill requires k_split == 1")
     if config.stages not in STAGE_CHOICES:
         raise ValueError(f"unsupported KDA segment stages {config.stages!r}")
-    expected_window = tiles_capacity(query.max_tokens, query.max_seqs)
-    if config.window_tiles != expected_window:
+    full_window = tiles_capacity(query.max_tokens, query.max_seqs)
+    if (
+        isinstance(config.window_tiles, bool)
+        or int(config.window_tiles) < int(query.max_seqs)
+        or int(config.window_tiles) > full_window
+    ):
         raise ValueError(
-            f"KDA segment prefill requires single-window window_tiles == {expected_window}, got {config.window_tiles}"
+            f"KDA segment prefill requires window_tiles in {query.max_seqs}..{full_window}, "
+            f"got {config.window_tiles}"
         )
     max_seq_tiles = -(-query.max_tokens // CHUNK_TOKENS)
     validate_shared_memory(
         config.v_split,
         config.k_split,
         config.stages,
-        config.window_tiles,
+        full_window,
         max_sequence_tiles=max_seq_tiles,
         summary_mode=5,
         reuse_value_buffer=False,
@@ -129,10 +141,17 @@ def _segment_validate_config(
 
 def _segment_tuning_parameters(query: KdaPrefillQuery, device):
     del device
-    window = tiles_capacity(query.max_tokens, query.max_seqs)
+    full_window = tiles_capacity(query.max_tokens, query.max_seqs)
+    min_window = int(query.max_seqs)
+    windows = tuple(
+        dict.fromkeys(
+            [w for w in _SEGMENT_WINDOW_CANDIDATES if min_window <= w <= full_window]
+            + [full_window]
+        )
+    )
     return ParameterSpace.create(
         SEGMENT_TUNING.knobs,
-        values={"window_tiles": (window,)},
+        values={"window_tiles": windows},
         autotune_effort=query.autotune_effort,
     )
 
@@ -163,13 +182,12 @@ SEGMENT_TUNING = TuningContract(
         Knob(name="stages", values=STAGE_CHOICES, binding=ParameterBinding.COMPILE),
         Knob(name="window_tiles", values=None, binding=ParameterBinding.COMPILE),
     ),
-    candidate_contract_version=1,
+    candidate_contract_version=2,
     parameters=_segment_tuning_parameters,
 )
 
 
 def _materialize_segment_layout(caps: _impl.Caps, config: KdaPrefillConfig) -> _impl._Layout:
-    window = tiles_capacity(caps.max_tokens, caps.max_seqs)
     max_seq_tiles = -(-caps.max_tokens // CHUNK_TOKENS)
     return materialize_layout(
         caps,
@@ -177,10 +195,18 @@ def _materialize_segment_layout(caps: _impl.Caps, config: KdaPrefillConfig) -> _
         v_split=config.v_split,
         k_split=1,
         stages=config.stages,
-        window_tiles=window,
+        window_tiles=int(config.window_tiles),
         workspace_windows=1,
         max_sequence_tiles=max_seq_tiles,
+        linear_workspace=True,
     )
+
+
+def _full_segment_layout(layout: _impl._Layout) -> _impl._Layout:
+    """View the same linear scratch offsets as a single full-segment window."""
+    if layout.max_windows == 1:
+        return layout
+    return replace(layout, window_tiles=layout.caps.tiles_capacity, max_windows=1)
 
 
 @program_cache(scope="preparation")
@@ -213,13 +239,15 @@ def compile_segment(
         chunk_tokens=CHUNK_TOKENS,
     )
     layout = _materialize_segment_layout(caps, config)
+    full_layout = _full_segment_layout(layout)
     meta = _metadata_binding(layout, query)
+    meta_full = _metadata_binding(full_layout, query)
     return (
         _compile_prologue(meta)[1],
         _compile_prepare(meta)[1],
-        _compile_recurrence(meta, 2)[1],
+        _compile_recurrence(meta_full, 2)[1],
         _compile_recurrence(meta, 4)[1],
-        _compile_recurrence(meta, 5)[1],
+        _compile_recurrence(meta_full, 5)[1],
     )
 
 
@@ -227,7 +255,9 @@ def compile_segment(
 class _SegmentState:
     query: KdaPrefillQuery
     layout: _impl._Layout
+    full_layout: _impl._Layout
     programs: tuple
+    resources: object
     parameter_dtypes: tuple
     zero_indices: torch.Tensor
     identity_indices: torch.Tensor
@@ -240,6 +270,7 @@ class _SegmentState:
     def _make_binding(
         self,
         *,
+        layout,
         plan,
         scratch,
         pool,
@@ -251,7 +282,7 @@ class _SegmentState:
         **inputs,
     ):
         binding = _impl._bind(
-            self.layout,
+            layout,
             _plan=plan,
             scratch=scratch,
             recurrent_state=pool,
@@ -289,6 +320,7 @@ class _SegmentState:
         ckpt_off = inputs["checkpoint_offsets"]
         base = {k: v for k, v in inputs.items() if k not in ("checkpoint_state_indices", "checkpoint_offsets")}
         transfer_binding = self._make_binding(
+            layout=self.full_layout,
             plan=plan,
             scratch=scratch,
             pool=pool,
@@ -300,6 +332,7 @@ class _SegmentState:
             **base,
         )
         local_binding = self._make_binding(
+            layout=self.layout,
             plan=plan,
             scratch=scratch,
             pool=pool,
@@ -310,10 +343,34 @@ class _SegmentState:
             checkpoint_offsets=ckpt_off,
             **base,
         )
-        prologue(local_binding)
-        prepare(local_binding, scale_v, lower_bound_v * _LOG2E, eps_v, 0)
-        transfer_prog(transfer_binding, 0)
-        local_prog(local_binding, 0)
+        gate_scale = lower_bound_v * _LOG2E
+        launched = self.layout.max_windows
+        if launched == 1:
+            prologue(local_binding)
+            prepare(local_binding, scale_v, gate_scale, eps_v, 0)
+            transfer_prog(transfer_binding, 0)
+            local_prog(local_binding, 0)
+            return
+        device = output.device
+        with torch.cuda.device(device):
+            main = torch.cuda.current_stream(device)
+            side = self.resources.stream
+            events = self.resources.events
+            fork = events[2 * launched]
+            prologue(local_binding)
+            fork.record(main)
+            side.wait_event(fork)
+            for window in range(launched):
+                with torch.cuda.stream(side):
+                    if window >= 2:
+                        side.wait_event(events[launched + window - 2])
+                    prepare(local_binding, scale_v, gate_scale, eps_v, window)
+                    events[window].record(side)
+                main.wait_event(events[window])
+                local_prog(local_binding, window)
+                events[launched + window].record(main)
+            main.wait_event(events[launched - 1])
+            transfer_prog(transfer_binding, 0)
 
     def finalize(
         self,
@@ -329,6 +386,7 @@ class _SegmentState:
         ckpt_off = inputs["checkpoint_offsets"]
         base = {k: v for k, v in inputs.items() if k not in ("checkpoint_state_indices", "checkpoint_offsets")}
         output_binding = self._make_binding(
+            layout=self.full_layout,
             plan=plan,
             scratch=scratch,
             pool=pool,
@@ -378,7 +436,10 @@ def segment_plan(
         return MemoryRequirements(scratch=layout.scratch_specs(), persistent=())
 
     def materialize(selection, device):
+        from .._shared.delta_prefill._cute_kernels import _side_resources
+
         layout = _materialize_segment_layout(caps, selection.config)
+        full_layout = _full_segment_layout(layout)
         programs = compile_segment(
             FrozenMapping(replace(query, autotune_effort="default").to_dict()),
             FrozenMapping(SEGMENT_TUNING.encode_config(selection.config)),
@@ -388,10 +449,14 @@ def segment_plan(
         dev = caps.device
         m = caps.max_seqs
         arange = torch.arange(m, dtype=idx_dtype, device=dev)
+        with torch.cuda.device(dev):
+            resources = _side_resources(dev, layout.max_windows)
         return _SegmentState(
             query=query,
             layout=layout,
+            full_layout=full_layout,
             programs=programs,
+            resources=resources,
             parameter_dtypes=(
                 getattr(torch, query.a_log_dtype),
                 getattr(torch, query.dt_bias_dtype),
