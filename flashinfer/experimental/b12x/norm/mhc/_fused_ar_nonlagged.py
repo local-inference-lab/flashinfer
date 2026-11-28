@@ -66,6 +66,7 @@ from b12x.comm.pcie._cute_intrinsics import (
     pack_f32x2_to_bf16x2,
     plain_graph_epoch_arrive,
     st_relaxed_sys_global_v4_u32,
+    sync_threads_after_u32,
     unpack_bf16x2,
 )
 from b12x.comm.pcie._oneshot_cute import (
@@ -324,6 +325,7 @@ class AllReduceMhcNonLaggedPartialKernel:
 
         slot_table = peer_ptrs
         self_signal = Int64(0)
+        generation = Uint32(0)
         if const_expr(self.device_slot_selection):
             self_signal = Int64(signal_ptrs[self.rank])
             generation = ld_relaxed_gpu_u32(
@@ -671,21 +673,22 @@ class AllReduceMhcNonLaggedPartialKernel:
                     gram_acc[gp] += _warp_quad_allreduce_sum(lg[gp])
 
             cute.arch.cp_async_wait_group(0)
-            cute.arch.sync_threads()
-
-            # Hide device_slot_selection epoch atomic on idle warp 7 during MMA
-            # (all CTAs have already read generation before reaching this sync).
             if const_expr(
                 self.device_slot_selection
                 and self.num_warps == 8
                 and step == 0
             ):
+                # Enforce hardware scoreboard wait on every thread's [epoch] load
+                # before CTA arrival so the final CTA cannot advance [epoch] early.
+                generation = sync_threads_after_u32(generation)
                 if warp == Int32(7) and lane == Int32(0):
                     plain_graph_epoch_arrive(
                         self_signal + Int64(_PLAIN_GRAPH_EPOCH_OFFSET),
                         self_signal + Int64(_PLAIN_GRAPH_ARRIVED_OFFSET),
                         Uint32(gdim_x) * Uint32(gdim_y),
                     )
+            else:
+                cute.arch.sync_threads()
 
             if const_expr(self.k_split_mma):
                 if warp < Int32(6):
@@ -854,7 +857,7 @@ class AllReduceMhcNonLaggedPartialKernel:
                     ] = gram_acc[gp]
 
         if const_expr(self.device_slot_selection and self.num_warps != 8):
-            cute.arch.sync_threads()
+            generation = sync_threads_after_u32(generation)
             if tid == Int32(0):
                 plain_graph_epoch_arrive(
                     self_signal + Int64(_PLAIN_GRAPH_EPOCH_OFFSET),
@@ -1289,7 +1292,7 @@ def compile_nonlagged_allreduce_mhc(
             Int32(1),
             current_cuda_stream(),
             compile_spec=KernelCompileSpec.from_key(
-                "norm.mhc.nonlagged_ar_partial", 2, partial_key
+                "norm.mhc.nonlagged_ar_partial", 3, partial_key
             ),
         )
 
