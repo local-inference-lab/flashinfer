@@ -981,10 +981,11 @@ def validate_trellismx_tensors(
                 f"TrellisMX expert_slot_u16 must be int16 or uint16 {(experts,)}, "
                 f"got {getattr(slots, 'dtype', type(slots).__name__)} {getattr(slots, 'shape', None)}"
             )
+        rates_cpu = rates.detach().cpu().tolist()
         slots_i32 = slots.detach().cpu().to(torch.int32)
         for index, rate in enumerate(PER_EXPERT_RATES):
             count = meta.per_expert_counts[index]
-            if int((rates == index).sum()) != count:
+            if sum(1 for c in rates_cpu if c == index) != count:
                 raise ValueError(
                     f"per-expert TrellisMX {rate} tensor count does not match metadata"
                 )
@@ -1009,7 +1010,7 @@ def validate_trellismx_tensors(
                     )
         seen_slots = [0] * len(PER_EXPERT_RATES)
         for expert in range(experts):
-            code = int(rates[expert])
+            code = int(rates_cpu[expert])
             if code not in range(len(PER_EXPERT_RATES)):
                 raise ValueError(f"invalid per-expert TrellisMX rate code {code}")
             if int(slots_i32[expert]) != seen_slots[code]:
