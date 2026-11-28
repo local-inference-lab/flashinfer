@@ -569,6 +569,7 @@ class DSATiledTopkKernel:
         extent_splits: int = 1,
         smem_candidate_capacity: int = _DEFAULT_SMEM_CANDIDATES,
         write_values: bool = True,
+        in_place_carry: bool = False,
     ):
         self.extent_splits = int(extent_splits)
         self.is_tiled = is_tiled
@@ -585,6 +586,7 @@ class DSATiledTopkKernel:
         self.output_physical_slots = bool(output_physical_slots)
         self.smem_candidate_capacity = int(smem_candidate_capacity)
         self.write_values = bool(write_values)
+        self.in_place_carry = bool(in_place_carry)
         if self.smem_candidate_capacity < self.topk:
             raise ValueError(
                 "shared candidate capacity must cover top-k output capacity, got "
@@ -791,13 +793,21 @@ class DSATiledTopkKernel:
 
         # Virtual candidate range: local logits in [0, length) plus, for fold chunks
         # (not is_first), the topk carried running-topk slots in [length, length+topk).
+        skip_empty_inplace = cutlass.Boolean(False)
+        if cutlass.const_expr(
+            self.in_place_carry
+            and not self.is_first
+            and not self.output_physical_slots
+        ):
+            skip_empty_inplace = length == Int32(0)
+
         total_len = length
         if not cutlass.const_expr(self.is_first):
             total_len = length + topk_static
 
         need_radix = total_len > topk_static
 
-        if not need_radix:
+        if (not skip_empty_inplace) and (not need_radix):
             i = Int32(tx)
             while i < topk_static:
                 is_valid = i < total_len
@@ -839,7 +849,7 @@ class DSATiledTopkKernel:
                 )
                 i = i + Int32(_THREADS_PER_CTA)
 
-        if need_radix:
+        if (not skip_empty_inplace) and need_radix:
             topk = topk_static
 
             s_hist0[tx] = Int32(0)
@@ -1238,10 +1248,15 @@ class DSATiledTopkKernel:
 
             cute.arch.sync_threads()
             idx0 = Int32(tx)
+            idx1 = idx0 + Int32(_THREADS_PER_CTA)
+            val0 = Float32(0.0)
+            gidx0 = Int32(0)
+            val1 = Float32(0.0)
+            gidx1 = Int32(0)
             if idx0 < topk_static:
                 selected0 = Int32(s_out[idx0])
                 if cutlass.const_expr(self.write_values):
-                    values[out_base + idx0] = _load_value_virtual(
+                    val0 = _load_value_virtual(
                         input_tensor,
                         carry_values,
                         row_base,
@@ -1254,7 +1269,7 @@ class DSATiledTopkKernel:
                         self.is_tiled,
                         self.is_first,
                     )
-                indices[out_base + idx0] = _emit_global_index_virtual(
+                gidx0 = _emit_global_index_virtual(
                     carry_indices,
                     output_page_table,
                     output_page_table_row_stride,
@@ -1268,11 +1283,10 @@ class DSATiledTopkKernel:
                     self.is_first,
                     self.output_physical_slots,
                 )
-            idx1 = idx0 + Int32(_THREADS_PER_CTA)
             if idx1 < topk_static:
                 selected1 = Int32(s_out[idx1])
                 if cutlass.const_expr(self.write_values):
-                    values[out_base + idx1] = _load_value_virtual(
+                    val1 = _load_value_virtual(
                         input_tensor,
                         carry_values,
                         row_base,
@@ -1285,7 +1299,7 @@ class DSATiledTopkKernel:
                         self.is_tiled,
                         self.is_first,
                     )
-                indices[out_base + idx1] = _emit_global_index_virtual(
+                gidx1 = _emit_global_index_virtual(
                     carry_indices,
                     output_page_table,
                     output_page_table_row_stride,
@@ -1299,6 +1313,16 @@ class DSATiledTopkKernel:
                     self.is_first,
                     self.output_physical_slots,
                 )
+            if cutlass.const_expr(self.in_place_carry):
+                cute.arch.sync_threads()
+            if idx0 < topk_static:
+                if cutlass.const_expr(self.write_values):
+                    values[out_base + idx0] = val0
+                indices[out_base + idx0] = gidx0
+            if idx1 < topk_static:
+                if cutlass.const_expr(self.write_values):
+                    values[out_base + idx1] = val1
+                indices[out_base + idx1] = gidx1
 
 
 @lru_cache(maxsize=64)
@@ -1312,6 +1336,7 @@ def _build_tiled_topk_kernel(
     extent_splits: int = 1,
     smem_candidate_capacity: int = _DEFAULT_SMEM_CANDIDATES,
     write_values: bool = True,
+    in_place_carry: bool = False,
 ):
     return DSATiledTopkKernel(
         is_tiled=True,
@@ -1324,6 +1349,7 @@ def _build_tiled_topk_kernel(
         extent_splits=extent_splits,
         smem_candidate_capacity=smem_candidate_capacity,
         write_values=write_values,
+        in_place_carry=in_place_carry,
     )
 
 
@@ -1401,6 +1427,7 @@ def run_tiled_topk(
     output_row_stride: int | None = None,
     output_row_base: int = 0,
     write_values: bool = True,
+    in_place_carry: bool = False,
     launcher=None,
     launcher_sink: dict[tuple[object, ...], object] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -1567,13 +1594,21 @@ def run_tiled_topk(
         ):
             raise ValueError("carry buffers must be on the tile_logits device")
         # carry-IN is read throughout selection; the output (carry-OUT for non-final
-        # chunks) is written. They must be physically distinct to avoid an
-        # intra-launch read/write race — the orchestrator ping-pongs two buffers.
-        if _same_data_address(carry_values, topk_values):
-            raise ValueError("carry_values must not alias the output values buffer")
-        if _same_data_address(carry_indices, topk_indices):
-            raise ValueError("carry_indices must not alias the output indices buffer")
+        # chunks) is written. Unless in_place_carry is explicitly requested (which
+        # stages the final writeback through registers + barrier), they must be
+        # physically distinct.
+        if in_place_carry:
+            if output_physical_slots:
+                raise ValueError(
+                    "in_place_carry cannot be combined with output_physical_slots"
+                )
+        else:
+            if _same_data_address(carry_values, topk_values):
+                raise ValueError("carry_values must not alias the output values buffer")
+            if _same_data_address(carry_indices, topk_indices):
+                raise ValueError("carry_indices must not alias the output indices buffer")
     else:
+        in_place_carry = False
         # is_first: carry is never read (the read path is constexpr-elided). Reuse the
         # output buffers as the throwaway carry tensors so the hot single-chunk /
         # first-chunk path allocates nothing (safe under CUDA-graph capture). The
@@ -1602,6 +1637,7 @@ def run_tiled_topk(
         extent_splits,
         smem_candidate_capacity,
         bool(write_values),
+        bool(in_place_carry),
     )
     input_key_tensor = tile_logits
     lengths_key_tensor = lengths
@@ -1655,7 +1691,7 @@ def run_tiled_topk(
             "output_page_table", output_page_table_key_tensor, dynamic=True
         ),
         (
-            "tiled_topk_v30_initialized_overflow_output",
+            "tiled_topk_v31_inplace_empty_skip",
             topk,
             block_q,
             block_k,
@@ -1665,11 +1701,12 @@ def run_tiled_topk(
             extent_splits,
             smem_candidate_capacity,
             bool(write_values),
+            bool(in_place_carry),
         ),
     )
     compile_spec = KernelCompileSpec.from_key(
         "attention.indexer.tiled_topk",
-        4,
+        5,
         cache_key,
         labels=(
             "input",
@@ -1689,6 +1726,7 @@ def run_tiled_topk(
         bool(output_physical_slots),
         int(extent_splits),
         bool(write_values),
+        bool(in_place_carry),
     )
     if isinstance(launcher, Mapping):
         launcher = launcher[launcher_key]

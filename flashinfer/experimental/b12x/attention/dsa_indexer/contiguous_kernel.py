@@ -2229,48 +2229,71 @@ class DSAContiguousLogitsPrefill512Kernel:
         s_tile_live = storage.tile_live.get_tensor(cute.make_layout((1,), stride=(1,)))
         s_tile_full = storage.tile_full.get_tensor(cute.make_layout((1,), stride=(1,)))
 
-        if tx == 0:
-            cute.arch.mbarrier_init(mbar_ptr_k, Int32(1))
-        row_linear = tx
-        while row_linear < Int32(_PREFILL512_BLOCK_Q):
-            q_row = q_tile_base + row_linear
-            s_k_start[row_linear] = (
-                Int32(k_start[q_row]) if q_row < valid_q_rows else Int32(0)
-            )
-            s_k_end[row_linear] = (
-                Int32(k_end[q_row]) if q_row < valid_q_rows else Int32(0)
-            )
-            row_linear += Int32(_PREFILL512_THREADS_PER_CTA)
-        cute.arch.sync_threads()
-
-        if warp_idx == Int32(0):
+        if cutlass.const_expr(TILED_OUTPUT):
             tile_k_end = k_tile_base + Int32(_PREFILL512_BLOCK_K)
             if tile_k_end > k_total_rows:
                 tile_k_end = k_total_rows
-            row_start = Int32(s_k_start[tx])
-            row_end = Int32(s_k_end[tx])
-            physical_tile_full = tile_k_end == k_tile_base + Int32(_PREFILL512_BLOCK_K)
-            row_live = (
-                (row_end > k_tile_base)
-                & (row_start < tile_k_end)
+            q_row_lane = q_tile_base + lane
+            row_start_l = (
+                Int32(k_start[q_row_lane]) if q_row_lane < valid_q_rows else Int32(0)
+            )
+            row_end_l = (
+                Int32(k_end[q_row_lane]) if q_row_lane < valid_q_rows else Int32(0)
+            )
+            row_live_l = (
+                (row_end_l > k_tile_base)
+                & (row_start_l < tile_k_end)
                 & (k_tile_base < tile_k_end)
             )
-            row_full = (
-                (q_tile_base + tx < valid_q_rows)
-                & physical_tile_full
-                & (row_start <= k_tile_base)
-                & (row_end >= tile_k_end)
-            )
-            ballot = cute.arch.vote_ballot_sync(Boolean(row_live))
-            full_ballot = cute.arch.vote_ballot_sync(Boolean(row_full))
-            if tx == Int32(0):
-                s_tile_live[Int32(0)] = ballot
-                s_tile_full[Int32(0)] = (
-                    Int32(1) if full_ballot == Int32(-1) else Int32(0)
+            tile_live_mask = cute.arch.vote_ballot_sync(Boolean(row_live_l))
+            if tile_live_mask != Int32(0):
+                if tx == 0:
+                    cute.arch.mbarrier_init(mbar_ptr_k, Int32(1))
+                cute.arch.sync_threads()
+        else:
+            if tx == 0:
+                cute.arch.mbarrier_init(mbar_ptr_k, Int32(1))
+            row_linear = tx
+            while row_linear < Int32(_PREFILL512_BLOCK_Q):
+                q_row = q_tile_base + row_linear
+                s_k_start[row_linear] = (
+                    Int32(k_start[q_row]) if q_row < valid_q_rows else Int32(0)
                 )
-        cute.arch.sync_threads()
+                s_k_end[row_linear] = (
+                    Int32(k_end[q_row]) if q_row < valid_q_rows else Int32(0)
+                )
+                row_linear += Int32(_PREFILL512_THREADS_PER_CTA)
+            cute.arch.sync_threads()
 
-        if s_tile_live[Int32(0)] != Int32(0):
+            if warp_idx == Int32(0):
+                tile_k_end = k_tile_base + Int32(_PREFILL512_BLOCK_K)
+                if tile_k_end > k_total_rows:
+                    tile_k_end = k_total_rows
+                row_start = Int32(s_k_start[tx])
+                row_end = Int32(s_k_end[tx])
+                physical_tile_full = tile_k_end == k_tile_base + Int32(_PREFILL512_BLOCK_K)
+                row_live = (
+                    (row_end > k_tile_base)
+                    & (row_start < tile_k_end)
+                    & (k_tile_base < tile_k_end)
+                )
+                row_full = (
+                    (q_tile_base + tx < valid_q_rows)
+                    & physical_tile_full
+                    & (row_start <= k_tile_base)
+                    & (row_end >= tile_k_end)
+                )
+                ballot = cute.arch.vote_ballot_sync(Boolean(row_live))
+                full_ballot = cute.arch.vote_ballot_sync(Boolean(row_full))
+                if tx == Int32(0):
+                    s_tile_live[Int32(0)] = ballot
+                    s_tile_full[Int32(0)] = (
+                        Int32(1) if full_ballot == Int32(-1) else Int32(0)
+                    )
+            cute.arch.sync_threads()
+            tile_live_mask = s_tile_live[Int32(0)]
+
+        if tile_live_mask != Int32(0):
             q_smem_base = k_perm_base_addr + Int32(
                 _PREFILL512_BLOCK_K * _INDEX_HEAD_DIM
             )
@@ -3180,7 +3203,7 @@ def run_contiguous_logits_kernel(
         )
     compile_spec = KernelCompileSpec.from_facts(
         "attention.indexer.contiguous_logits",
-        3,
+        4,
         *facts,
     )
     if launcher is not None:
