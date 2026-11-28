@@ -495,14 +495,46 @@ class P8CoupledTopKSumKernel:
         a1 = cutlass.Float32(0.0)
         a2 = cutlass.Float32(0.0)
         a3 = cutlass.Float32(0.0)
-        a0 += w0 * r0_0; a1 += w0 * r0_1; a2 += w0 * r0_2; a3 += w0 * r0_3
-        a0 += w1 * r1_0; a1 += w1 * r1_1; a2 += w1 * r1_2; a3 += w1 * r1_3
-        a0 += w2 * r2_0; a1 += w2 * r2_1; a2 += w2 * r2_2; a3 += w2 * r2_3
-        a0 += w3 * r3_0; a1 += w3 * r3_1; a2 += w3 * r3_2; a3 += w3 * r3_3
-        a0 += w4 * r4_0; a1 += w4 * r4_1; a2 += w4 * r4_2; a3 += w4 * r4_3
-        a0 += w5 * r5_0; a1 += w5 * r5_1; a2 += w5 * r5_2; a3 += w5 * r5_3
-        a0 += w6 * r6_0; a1 += w6 * r6_1; a2 += w6 * r6_2; a3 += w6 * r6_3
-        a0 += w7 * r7_0; a1 += w7 * r7_1; a2 += w7 * r7_2; a3 += w7 * r7_3
+        if w0 != cutlass.Float32(0.0):
+            a0 += w0 * r0_0
+            a1 += w0 * r0_1
+            a2 += w0 * r0_2
+            a3 += w0 * r0_3
+        if w1 != cutlass.Float32(0.0):
+            a0 += w1 * r1_0
+            a1 += w1 * r1_1
+            a2 += w1 * r1_2
+            a3 += w1 * r1_3
+        if w2 != cutlass.Float32(0.0):
+            a0 += w2 * r2_0
+            a1 += w2 * r2_1
+            a2 += w2 * r2_2
+            a3 += w2 * r2_3
+        if w3 != cutlass.Float32(0.0):
+            a0 += w3 * r3_0
+            a1 += w3 * r3_1
+            a2 += w3 * r3_2
+            a3 += w3 * r3_3
+        if w4 != cutlass.Float32(0.0):
+            a0 += w4 * r4_0
+            a1 += w4 * r4_1
+            a2 += w4 * r4_2
+            a3 += w4 * r4_3
+        if w5 != cutlass.Float32(0.0):
+            a0 += w5 * r5_0
+            a1 += w5 * r5_1
+            a2 += w5 * r5_2
+            a3 += w5 * r5_3
+        if w6 != cutlass.Float32(0.0):
+            a0 += w6 * r6_0
+            a1 += w6 * r6_1
+            a2 += w6 * r6_2
+            a3 += w6 * r6_3
+        if w7 != cutlass.Float32(0.0):
+            a0 += w7 * r7_0
+            a1 += w7 * r7_1
+            a2 += w7 * r7_2
+            a3 += w7 * r7_3
 
         self._finish_h512_and_store(
             output, smem_base, token, warp, lane, out_block_col, a0, a1, a2, a3
@@ -524,16 +556,17 @@ class P8CoupledTopKSumKernel:
         svh2: cutlass.Float32,
         svh3: cutlass.Float32,
     ):
-        h0, h1, h2, h3 = _p8_unpack_f16x4_to_f32x4(p0, p1)
-        h0, h1, h2, h3 = _w4a8_had128_quad(h0, h1, h2, h3, lane)
-        r0 = _p8_mul_rn_f32(h0, svh0)
-        r1 = _p8_mul_rn_f32(h1, svh1)
-        r2 = _p8_mul_rn_f32(h2, svh2)
-        r3 = _p8_mul_rn_f32(h3, svh3)
-        a0 += wk * r0
-        a1 += wk * r1
-        a2 += wk * r2
-        a3 += wk * r3
+        if wk != cutlass.Float32(0.0):
+            h0, h1, h2, h3 = _p8_unpack_f16x4_to_f32x4(p0, p1)
+            h0, h1, h2, h3 = _w4a8_had128_quad(h0, h1, h2, h3, lane)
+            r0 = _p8_mul_rn_f32(h0, svh0)
+            r1 = _p8_mul_rn_f32(h1, svh1)
+            r2 = _p8_mul_rn_f32(h2, svh2)
+            r3 = _p8_mul_rn_f32(h3, svh3)
+            a0 += wk * r0
+            a1 += wk * r1
+            a2 += wk * r2
+            a3 += wk * r3
         return a0, a1, a2, a3
 
     @cute.jit
