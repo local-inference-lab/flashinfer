@@ -2485,7 +2485,7 @@ _MICRO_DYNAMIC_CUTOVER_PAIRS_DEFAULT = 64
 # ceiling. Micro is correct for any 1<=m<=8 (not just powers of two).
 _MICRO_MAX_TOKENS = 8
 _COMPACT_W4A8_MAX_TOKENS = 64
-_COMPACT_W4A8_MAX_TOKENS_SM121 = 4
+_COMPACT_W4A8_MAX_TOKENS_SM121 = 16
 # Prepared MXFP4 decode keeps the shared-input producer through M=8, while
 # pair-direct routing wins through M=4 for the common top-k=8 regime.
 _W4A8_DECODE_MAX_ROUTED_ROWS = 64
@@ -2902,9 +2902,9 @@ def _w4a8_mx_micro_preferred(
             query.num_tokens > compact_max_tokens
             or query.routed_rows > _COALESCED_MAX_PAIRS
         ):
-            # No-tune heuristic: compact decode stays on the micro kernel through
-            # 64 tokens (at most 1024 routed pairs) on SM120 (coalesced) and 4
-            # tokens on SM121.
+            # No-tune heuristic: coalesced compact decode stays on the micro
+            # kernel through 64 tokens (at most 1024 routed pairs) on SM120 and
+            # 16 tokens on SM121.
             return False
     return not (
         capability == (12, 1)

@@ -479,7 +479,7 @@ def test_compact_w4a8_defaults_enable_inline_csf_and_bound_micro_tokens():
     from tests.experimental.b12x.moe.test_compact_w4a8_backend_race import _query
 
     assert 8 <= _COMPACT_W4A8_MAX_TOKENS <= 64
-    assert _COMPACT_W4A8_MAX_TOKENS_SM121 == 4
+    assert _COMPACT_W4A8_MAX_TOKENS_SM121 == 16
 
     # SM120: micro through _COMPACT_W4A8_MAX_TOKENS, dynamic M16 above the
     # threshold; inline CSF enabled by default.
@@ -510,9 +510,9 @@ def test_compact_w4a8_defaults_enable_inline_csf_and_bound_micro_tokens():
     assert cfg_prefill.backend == "dynamic"
     assert cfg_prefill.csf_inline_scales is False
 
-    # SM121 (GB10 Spark): micro through _COMPACT_W4A8_MAX_TOKENS_SM121,
+    # SM121 (GB10 Spark): coalesced micro through _COMPACT_W4A8_MAX_TOKENS_SM121,
     # dynamic M16 above the threshold.
-    for tokens in (4, 7, 8, 16):
+    for tokens in (4, 7, 8, 16, 17):
         cfg = MOE_TUNING.default_config(_query(tokens), GB10)
         expected = "micro" if tokens <= _COMPACT_W4A8_MAX_TOKENS_SM121 else "dynamic"
         assert cfg.backend == expected

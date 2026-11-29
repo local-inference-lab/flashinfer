@@ -867,9 +867,9 @@ def test_coupled_prequant_m_le_128_gpu_parity(num_tokens: int):
 
 
 def test_compact_w4a8_max_tokens_sm121_vs_sm120():
-    """Verify compact W4A8 micro stays capped at 4 tokens on SM121 vs 64 on SM120."""
+    """Verify coalesced compact W4A8 micro stays capped at 16 tokens on SM121 vs 64 on SM120."""
     assert _COMPACT_W4A8_MAX_TOKENS == 64
-    assert _COMPACT_W4A8_MAX_TOKENS_SM121 == 4
+    assert _COMPACT_W4A8_MAX_TOKENS_SM121 == 16
     sm120 = DeviceIdentity("nvidia", (12, 0), 188, "RTX PRO 6000 Blackwell")
     sm121 = DeviceIdentity("nvidia", (12, 1), 48, "NVIDIA GB10")
     base = dict(
@@ -908,11 +908,11 @@ def test_compact_w4a8_max_tokens_sm121_vs_sm120():
     assert _w4a8_mx_micro_preferred(q65, sm120) is False
     assert _heuristic_moe_decode_config(q65, sm120).backend == "dynamic"
 
-    for t in (1, 4):
+    for t in (1, 4, 8, 12, 16):
         q = MoeDecodeQuery(**base, num_tokens=t, routed_rows=t * 6)
         assert _w4a8_mx_micro_preferred(q, sm121) is True
         assert _heuristic_moe_decode_config(q, sm121).backend == "micro"
-    for t in (5, 8, 12, 16, 64):
+    for t in (17, 32, 64):
         q = MoeDecodeQuery(**base, num_tokens=t, routed_rows=t * 6)
         assert _w4a8_mx_micro_preferred(q, sm121) is False
         assert _heuristic_moe_decode_config(q, sm121).backend == "dynamic"
