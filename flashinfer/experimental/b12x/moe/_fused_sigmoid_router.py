@@ -622,7 +622,7 @@ def compile_fused_sigmoid_router(
         - Supports SM12x CUDA devices only, BF16 `source`/`weight`, FP32
           `logits`/`scratch`/`correction_bias`/`selected`/`weights`, and
           `uint32` `flags`.
-        - Requires `1 <= max_rows <= 64`, `hidden` divisible by 128, `experts`
+        - Requires `1 <= max_rows <= 32`, `hidden` divisible by 32, `experts`
           a multiple of 32 up to 1024, `1 <= top_k <= min(32, experts)`, and
           `1 <= split_k <= 65535` dividing `hidden // tc_chunk_k(hidden)`.
     """

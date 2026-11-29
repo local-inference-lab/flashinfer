@@ -40,7 +40,7 @@ ALL_TO_ALL_DTYPES = frozenset((*SUPPORTED_DTYPES, torch.float8_e4m3fn, torch.uin
 ALL_TO_ALL_WORLD_SIZES = (2, 3, 4, 6, 8, 10)
 SUPPORTED_WORLD_SIZES = (2, 3, 4, 6, 8, 10, 16)
 FLAG_STRIDE = 128
-FLAG_SLOTS = 256
+FLAG_SLOTS = 272
 _CROSS_FLAG_BASE = 64
 _DONE_INTRA_SLOT = FLAG_SLOTS - 4
 _DONE_CROSS_SLOT = FLAG_SLOTS - 3
@@ -48,12 +48,14 @@ MAX_PIECES = 8
 SCRATCH_ALIGN = 256
 FP8_QUANT_BLOCK = 128
 # Flag slots [0 .. 2 * (max_world - 1) * MAX_PIECES - 1] (= 0..143 for TP10)
-# belong to ring/FP8 data steps, and slots 254..255 belong to ring done and
-# priming. Reserve disjoint ranges in 144..253 for all_to_all data and shared
-# all-peer entry/exit barriers (used by both all_to_all and _all_reduce_fp8).
+# belong to ring/FP8 data steps. Slots 144..255 hold all_to_all data and
+# shared all-peer entry/exit barriers (used by both all_to_all and
+# _all_reduce_fp8); slots 256..267 hold disjoint TP4 memop completion slots;
+# slots 268..271 hold intra/cross done, ring done, and priming.
 _A2A_DATA_FLAG_BASE = 144
 _A2A_READY_FLAG_BASE = 224
 _A2A_DONE_FLAG_BASE = 240
+_MEMOP_DONE_TP4_FLAG_BASE = 256
 
 
 def _create_high_priority_stream(device: torch.device) -> torch.cuda.ExternalStream:
@@ -447,7 +449,7 @@ class PCIeDmaAllReduce:
 
     @staticmethod
     def _done_slot_tp4(dst: int, src: int) -> int:
-        return 240 + dst * 3 + (src - int(src > dst))
+        return _MEMOP_DONE_TP4_FLAG_BASE + dst * 3 + (src - int(src > dst))
 
     def _wait_flags(self, slots: Sequence[int], use_memop: bool) -> None:
         if use_memop:

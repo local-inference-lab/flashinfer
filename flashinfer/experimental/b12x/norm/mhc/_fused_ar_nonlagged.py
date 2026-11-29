@@ -1160,8 +1160,9 @@ class NonLaggedGramFinalizeKernel:
                     term = Float32(2.0) * pr2 * pr3 * g_v
                 sy2 = _warp_allreduce_sum(term)
                 if lane == Int32(0):
+                    sy2_clamped = sy2 if sy2 > Float32(0.0) else Float32(0.0)
                     s_pre[4] = cute.math.rsqrt(
-                        sy2 / Float32(self.hidden) + Float32(self.norm_eps),
+                        sy2_clamped / Float32(self.hidden) + Float32(self.norm_eps),
                         fastmath=True,
                     )
             cute.arch.sync_threads()
@@ -1327,7 +1328,7 @@ def compile_nonlagged_allreduce_mhc(
             Int32(1),
             current_cuda_stream(),
             compile_spec=KernelCompileSpec.from_key(
-                "norm.mhc.nonlagged_gram_finalize", 1, finalize_key
+                "norm.mhc.nonlagged_gram_finalize", 2, finalize_key
             ),
         )
 
@@ -1374,6 +1375,19 @@ def compile_nonlagged_allreduce_mhc(
                 f"shard_packs ({shard_packs}) must cover payload packs ({tokens * (hidden // 8)})"
             )
         add_t = input_addend if has_addend else x
+        for name, tensor in (
+            ("x", x),
+            ("input_addend", add_t),
+            ("residual", residual),
+            ("partials", partials),
+            ("out", out),
+            ("y", y),
+        ):
+            if tensor.data_ptr() % 16 != 0:
+                raise ValueError(
+                    f"compile_nonlagged_allreduce_mhc requires 16-byte aligned {name} pointer "
+                    f"(got 0x{tensor.data_ptr():x})"
+                )
         peer_addr = int(peer_table_address) if has_allreduce else int(x.data_ptr())
         sig_addr = (
             int(signal_table_address) if device_slot_selection else peer_addr

@@ -1160,7 +1160,7 @@ class _TwoShotPullAllReduceLaunch(_TwoShotBf16Launch):
 
 
 @program_cache
-def get_twoshot_bf16_allreduce_launcher(
+def _get_twoshot_bf16_allreduce_launcher_cached(
     world_size: int,
     rank: int,
     device_slot_selection: bool,
@@ -1168,12 +1168,14 @@ def get_twoshot_bf16_allreduce_launcher(
     threads: int,
     row_elems: int,
     device_index: int,
-    has_addend: bool = False,
-    skip_rank: int = -1,
+    has_addend: bool,
+    skip_rank: int,
+    use_pdl: bool,
 ) -> Callable[..., None]:
     """Compile the single-launch pull-based bf16 all-reduce specialization."""
     has_addend = bool(has_addend)
     skip_rank = int(skip_rank)
+    use_pdl = bool(use_pdl)
     process_key = _bf16_process_key(
         "all_reduce_pull",
         world_size,
@@ -1210,6 +1212,7 @@ def get_twoshot_bf16_allreduce_launcher(
         row_elems,
         has_addend=has_addend,
         skip_rank=skip_rank,
+        use_pdl=use_pdl,
     )
     cache_key = (
         "bf16",
@@ -1340,6 +1343,32 @@ def get_twoshot_bf16_allreduce_launcher(
         raw(*raw_args)
 
     return attach_programs(run, raw)
+
+
+def get_twoshot_bf16_allreduce_launcher(
+    world_size: int,
+    rank: int,
+    device_slot_selection: bool,
+    slot_bias: int,
+    threads: int,
+    row_elems: int,
+    device_index: int,
+    has_addend: bool = False,
+    skip_rank: int = -1,
+) -> Callable[..., None]:
+    """Compile the single-launch pull-based bf16 all-reduce specialization."""
+    return _get_twoshot_bf16_allreduce_launcher_cached(
+        world_size,
+        rank,
+        device_slot_selection,
+        slot_bias,
+        threads,
+        row_elems,
+        device_index,
+        bool(has_addend),
+        int(skip_rank),
+        _twoshot_pdl_enabled(),
+    )
 
 
 __all__ = ["get_twoshot_bf16_launcher", "get_twoshot_bf16_allreduce_launcher"]

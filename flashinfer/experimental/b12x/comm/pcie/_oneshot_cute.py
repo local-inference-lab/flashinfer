@@ -327,6 +327,7 @@ class _OneshotLaunch(_PackedMath):
         threads: int,
         has_addend: bool = False,
         x8_rank: int = -1,
+        use_pdl: bool | None = None,
     ) -> None:
         super().__init__(dtype_name)
         if transport not in (
@@ -404,7 +405,8 @@ class _OneshotLaunch(_PackedMath):
             if resolved_x8_rank >= 0
             else ()
         )
-        self._pdl = _oneshot_pdl_enabled() and transport in (
+        pdl_requested = _oneshot_pdl_enabled() if use_pdl is None else bool(use_pdl)
+        self._pdl = pdl_requested and transport in (
             "pull",
             "remote_push_full",
             "remote_push_rsag",
@@ -2529,7 +2531,17 @@ def _oneshot_process_key(
     device_index: int,
     has_addend: bool = False,
     x8_rank: int = -1,
+    use_pdl: bool | None = None,
 ) -> tuple[object, ...]:
+    resolved_pdl = (
+        (_oneshot_pdl_enabled() if use_pdl is None else bool(use_pdl))
+        and transport in (
+            "pull",
+            "remote_push_full",
+            "remote_push_rsag",
+            "remote_push_rsag_x8",
+        )
+    )
     base = (
         str(dtype_name),
         int(world_size),
@@ -2541,6 +2553,7 @@ def _oneshot_process_key(
         int(threads),
         int(device_index),
         bool(has_addend),
+        bool(resolved_pdl),
     )
     if transport == "remote_push_rsag_x8":
         resolved = int(x8_rank) if int(x8_rank) >= 0 else _env_x8_rank(int(world_size))
@@ -2594,6 +2607,7 @@ def _get_oneshot_launcher_cached(
     device_index: int,
     has_addend: bool,
     resolved_x8_rank: int,
+    use_pdl: bool,
 ) -> Callable[..., None]:
     process_key = _oneshot_process_key(
         dtype_name,
@@ -2607,6 +2621,7 @@ def _get_oneshot_launcher_cached(
         device_index,
         has_addend=has_addend,
         x8_rank=resolved_x8_rank,
+        use_pdl=use_pdl,
     )
     del device_index  # Retained in the launcher and preparation keys.
     slot_bias = int(slot_bias) & 1 if device_slot_selection else 0
@@ -2621,6 +2636,7 @@ def _get_oneshot_launcher_cached(
         threads,
         has_addend=has_addend,
         x8_rank=resolved_x8_rank,
+        use_pdl=use_pdl,
     )
     cache_key: tuple[object, ...] = (
         dtype_name,
@@ -2756,6 +2772,12 @@ def get_oneshot_launcher(
         if transport == "remote_push_rsag_x8"
         else -1
     )
+    use_pdl = _oneshot_pdl_enabled() and transport in (
+        "pull",
+        "remote_push_full",
+        "remote_push_rsag",
+        "remote_push_rsag_x8",
+    )
     return _get_oneshot_launcher_cached(
         dtype_name,
         world_size,
@@ -2768,6 +2790,7 @@ def get_oneshot_launcher(
         device_index,
         has_addend,
         resolved_x8_rank,
+        use_pdl,
     )
 
 
