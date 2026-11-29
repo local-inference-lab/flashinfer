@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import logging
 import os
+from collections.abc import Sequence
 from contextlib import contextmanager, suppress
 from typing import Optional
 from weakref import finalize
@@ -24,7 +25,7 @@ from torch.distributed import ProcessGroup
 
 from b12x.preparation.types import Plan, require_prepared
 
-from ._dma_kernels import DmaKernels
+from ._dma_kernels import DmaKernels, supports_stream_mem_ops
 from ._cuda_ipc import CudaRTLibrary
 from .pcie_oneshot import PCIeOneshotAllReduce, _normalize_device
 
@@ -213,6 +214,16 @@ def _align_up(value: int, alignment: int) -> int:
     return (value + alignment - 1) // alignment * alignment
 
 
+def _env_memop_sync(device_ordinal: int) -> bool:
+    """Return True when zero-SM ``cuStreamBatchMemOp`` flag sync is enabled and supported."""
+    raw = os.getenv("B12X_PCIE_DMA_MEMOP_SYNC", "1").strip().lower()
+    if raw in ("0", "false", "off", "no"):
+        return False
+    if raw not in ("1", "true", "on", "yes"):
+        raise ValueError(f"unrecognized B12X_PCIE_DMA_MEMOP_SYNC value: {raw!r}")
+    return supports_stream_mem_ops(device_ordinal)
+
+
 class PCIeDmaAllReduce:
     """Single-channel ring allreduce over IPC scratch buffers.
 
@@ -309,6 +320,8 @@ class PCIeDmaAllReduce:
             self._send_counters_base = self._slab.local_ptr + flags_bytes
             self._wait_counters_base = self._send_counters_base + FLAG_SLOTS * 4
             self._wait_done_base = self._wait_counters_base + FLAG_SLOTS * 4
+            self._const_one = None
+            self._use_memop_sync = False
             # Local-only ping-pong accumulators for RS (never IPC-exported).
             self._local_accum = torch.empty(
                 8 * self.shard_capacity, dtype=torch.uint8, device=self.device
@@ -351,6 +364,11 @@ class PCIeDmaAllReduce:
             self._send_counters_base = self._send_counters.data_ptr()
             self._wait_counters_base = self._wait_counters.data_ptr()
             self._wait_done_base = self._wait_done.data_ptr()
+            # Persistent 4-byte device constant copied via CE to peer flag slots in
+            # zero-SM stream-memop mode; kept outside zero-initialized peer storage
+            # so exported checkpoints retain the constant value 1 across reload.
+            self._const_one = torch.ones(1, dtype=torch.int32, device=self.device)
+            self._use_memop_sync = _env_memop_sync(self.device.index or 0)
             self._copy_stream = _create_high_priority_stream(self.device)
             self._flag_stream = _create_high_priority_stream(self.device)
             # Separate CE/flag streams for the a2a broadcast phase (so allgather
@@ -424,6 +442,68 @@ class PCIeDmaAllReduce:
 
     def _scratch_ptr(self, rank: int, step: int) -> int:
         return self._scratch_base[rank] + step * self.shard_capacity
+
+    @staticmethod
+    def _done_slot_tp4(dst: int, src: int) -> int:
+        return 240 + dst * 3 + (src - int(src > dst))
+
+    def _wait_flags(self, slots: Sequence[int], use_memop: bool) -> None:
+        if use_memop:
+            self._kernels.dma_memop_wait_reset(
+                [self._flag_ptr(self.rank, slot) for slot in slots]
+            )
+            return
+        for slot in slots:
+            self._kernels.dma_wait_flag(
+                self._flag_ptr(self.rank, slot),
+                self._counter_ptr(self._wait_counters, slot),
+            )
+
+    def _finish_done_barrier(
+        self,
+        main: torch.cuda.Stream,
+        *,
+        use_memop: bool,
+        extra_streams: Sequence[torch.cuda.Stream] = (),
+    ) -> None:
+        """Drain auxiliary streams and complete the end-of-collective credit handshake."""
+        main.wait_stream(self._copy_stream)
+        for stream in extra_streams:
+            main.wait_stream(stream)
+        if use_memop:
+            # Flush all local scratch reads and 1 -> 0 flag resets at system
+            # scope on `main` before signaling peers that scratch is reusable.
+            self._kernels.dma_memop_barrier_sys()
+            const_one = self._const_one.data_ptr()
+            if self.world_size == 4:
+                peers = tuple(p for p in range(4) if p != self.rank)
+                for peer in peers:
+                    self._kernels.dma_copy(
+                        self._flag_ptr(peer, self._done_slot_tp4(peer, self.rank)),
+                        const_one,
+                        4,
+                    )
+                self._kernels.dma_memop_wait_reset(
+                    [
+                        self._flag_ptr(self.rank, self._done_slot_tp4(self.rank, peer))
+                        for peer in peers
+                    ]
+                )
+            else:
+                done = FLAG_SLOTS - 2
+                prv = (self.rank - 1) % self.world_size
+                self._kernels.dma_copy(self._flag_ptr(prv, done), const_one, 4)
+                self._kernels.dma_memop_wait_reset([self._flag_ptr(self.rank, done)])
+            return
+        main.wait_stream(self._flag_stream)
+        done = FLAG_SLOTS - 2
+        prv = (self.rank - 1) % self.world_size
+        self._kernels.dma_set_flag(
+            self._flag_ptr(prv, done), self._counter_ptr(self._send_counters, done)
+        )
+        self._kernels.dma_wait_flag(
+            self._flag_ptr(self.rank, done), self._counter_ptr(self._wait_counters, done)
+        )
 
     def _pick_pieces(self, shard_elems: int, shard_bytes: int) -> int:
         override = self._pieces_override
@@ -864,15 +944,17 @@ class PCIeDmaAllReduce:
             return step * pieces + piece
 
         # Events gating each step's send on the previous step's reduce of
-        # the same payload piece (persistent; re-recorded per step). Flag
-        # kernels run on their own stream, gated per copy by copied[] events,
-        # so the copy stream is pure back-to-back CE work: an SM kernel
-        # between CE ops stalls the engine for the launch round trip, which
-        # is what made deeper sub-chunking regress.
+        # the same payload piece (persistent; re-recorded per step). In
+        # stream-memop mode, a 4-byte CE copy on copy_stream publishes each flag
+        # immediately after its payload copy with zero SM launches; otherwise
+        # flag kernels run on their own stream, gated per copy by copied[] events.
         add_done = self._piece_events
         flag_stream = self._flag_stream
         copied = self._copied_events
-        flag_stream.wait_event(self._input_ready)
+        use_memop = getattr(self, "_use_memop_sync", False)
+        const_one = self._const_one.data_ptr() if use_memop else 0
+        if not use_memop:
+            flag_stream.wait_event(self._input_ready)
 
         def fp8_scratch_piece(owner: int, step: int, piece: int) -> int:
             return self._scratch_ptr(owner, step) + piece * piece_slice_bytes
@@ -962,22 +1044,20 @@ class PCIeDmaAllReduce:
                     elif k > 0:
                         copy_stream.wait_event(add_done[p])
                     kernels.dma_copy(send_dst, send_src, send_bytes)
-                    copied[slot(k, p)].record(copy_stream)
-                with torch.cuda.stream(flag_stream):
-                    flag_stream.wait_event(copied[slot(k, p)])
-                    kernels.dma_set_flag(
-                        self._flag_ptr(nxt, slot(k, p)),
-                        self._counter_ptr(self._send_counters, slot(k, p)),
-                    )
-                wait = (
-                    self._flag_ptr(rank, slot(k, p)),
-                    self._counter_ptr(self._wait_counters, slot(k, p)),
-                    self._counter_ptr(self._wait_done, slot(k, p)),
-                )
-                # Always wait in a 1-CTA flag kernel before launching the multi-CTA
-                # reduction kernel so overlapping compute on another stream is not
-                # starved by 64 spin-waiting CTAs.
-                kernels.dma_wait_flag(*wait[:2])
+                    if use_memop:
+                        kernels.dma_copy(
+                            self._flag_ptr(nxt, slot(k, p)), const_one, 4
+                        )
+                    else:
+                        copied[slot(k, p)].record(copy_stream)
+                if not use_memop:
+                    with torch.cuda.stream(flag_stream):
+                        flag_stream.wait_event(copied[slot(k, p)])
+                        kernels.dma_set_flag(
+                            self._flag_ptr(nxt, slot(k, p)),
+                            self._counter_ptr(self._send_counters, slot(k, p)),
+                        )
+                self._wait_flags((slot(k, p),), use_memop)
                 if reduce_phase:
                     if compressed_reduce:
                         payload = fp8_scratch_piece(rank, k, p)
@@ -1028,15 +1108,7 @@ class PCIeDmaAllReduce:
         # must also drain the copy and flag streams before the op is done.
         # Use a fixed slot below FLAG_SLOTS - 1 (reserved for priming) so
         # calls with different piece counts never alias done with data slots.
-        main.wait_stream(copy_stream)
-        main.wait_stream(flag_stream)
-        done = FLAG_SLOTS - 2
-        kernels.dma_set_flag(
-            self._flag_ptr(prv, done), self._counter_ptr(self._send_counters, done)
-        )
-        kernels.dma_wait_flag(
-            self._flag_ptr(rank, done), self._counter_ptr(self._wait_counters, done)
-        )
+        self._finish_done_barrier(main, use_memop=use_memop)
         return out
 
     def _run_prepared_all_gather(
@@ -1104,9 +1176,12 @@ class PCIeDmaAllReduce:
         def slot(step: int, piece: int) -> int:
             return step * pieces + piece
 
+        use_memop = getattr(self, "_use_memop_sync", False)
+        const_one = self._const_one.data_ptr() if use_memop else 0
         self._input_ready.record(main)
         copy_stream.wait_event(self._input_ready)
-        flag_stream.wait_event(self._input_ready)
+        if not use_memop:
+            flag_stream.wait_event(self._input_ready)
         local_stream.wait_event(self._input_ready)
         # Copy local shard into output[rank] on local_stream while hop 0 P2P runs on CE.
         with torch.cuda.stream(local_stream):
@@ -1121,17 +1196,20 @@ class PCIeDmaAllReduce:
                     if k > 0:
                         copy_stream.wait_event(add_done[p])
                     kernels.dma_copy(send_dst, send_src, piece_bytes)
-                    copied[slot(k, p)].record(copy_stream)
-                with torch.cuda.stream(flag_stream):
-                    flag_stream.wait_event(copied[slot(k, p)])
-                    kernels.dma_set_flag(
-                        self._flag_ptr(nxt, slot(k, p)),
-                        self._counter_ptr(self._send_counters, slot(k, p)),
-                    )
-                kernels.dma_wait_flag(
-                    self._flag_ptr(rank, slot(k, p)),
-                    self._counter_ptr(self._wait_counters, slot(k, p)),
-                )
+                    if use_memop:
+                        kernels.dma_copy(
+                            self._flag_ptr(nxt, slot(k, p)), const_one, 4
+                        )
+                    else:
+                        copied[slot(k, p)].record(copy_stream)
+                if not use_memop:
+                    with torch.cuda.stream(flag_stream):
+                        flag_stream.wait_event(copied[slot(k, p)])
+                        kernels.dma_set_flag(
+                            self._flag_ptr(nxt, slot(k, p)),
+                            self._counter_ptr(self._send_counters, slot(k, p)),
+                        )
+                self._wait_flags((slot(k, p),), use_memop)
                 # Forwarding reads the received scratch piece verbatim, so hop k + 1
                 # depends only on the receive flag, not on local D2D output placement.
                 add_done[p].record(main)
@@ -1143,15 +1221,8 @@ class PCIeDmaAllReduce:
                         piece_bytes,
                     )
 
-        main.wait_stream(copy_stream)
-        main.wait_stream(flag_stream)
-        main.wait_stream(local_stream)
-        done = FLAG_SLOTS - 2
-        kernels.dma_set_flag(
-            self._flag_ptr(prv, done), self._counter_ptr(self._send_counters, done)
-        )
-        kernels.dma_wait_flag(
-            self._flag_ptr(rank, done), self._counter_ptr(self._wait_counters, done)
+        self._finish_done_barrier(
+            main, use_memop=use_memop, extra_streams=(local_stream,)
         )
         return out
 
@@ -1225,9 +1296,12 @@ class PCIeDmaAllReduce:
         def slot(step: int, piece: int) -> int:
             return step * pieces + piece
 
+        use_memop = getattr(self, "_use_memop_sync", False)
+        const_one = self._const_one.data_ptr() if use_memop else 0
         self._input_ready.record(main)
         copy_stream.wait_event(self._input_ready)
-        flag_stream.wait_event(self._input_ready)
+        if not use_memop:
+            flag_stream.wait_event(self._input_ready)
 
         for k in range(steps):
             # Offset starting chunk by -1 so the final hop (k = world - 2) reduces chunk rank.
@@ -1245,17 +1319,20 @@ class PCIeDmaAllReduce:
                     if k > 0:
                         copy_stream.wait_event(add_done[p])
                     kernels.dma_copy(send_dst, send_src, piece_bytes)
-                    copied[slot(k, p)].record(copy_stream)
-                with torch.cuda.stream(flag_stream):
-                    flag_stream.wait_event(copied[slot(k, p)])
-                    kernels.dma_set_flag(
-                        self._flag_ptr(nxt, slot(k, p)),
-                        self._counter_ptr(self._send_counters, slot(k, p)),
-                    )
-                kernels.dma_wait_flag(
-                    self._flag_ptr(rank, slot(k, p)),
-                    self._counter_ptr(self._wait_counters, slot(k, p)),
-                )
+                    if use_memop:
+                        kernels.dma_copy(
+                            self._flag_ptr(nxt, slot(k, p)), const_one, 4
+                        )
+                    else:
+                        copied[slot(k, p)].record(copy_stream)
+                if not use_memop:
+                    with torch.cuda.stream(flag_stream):
+                        flag_stream.wait_event(copied[slot(k, p)])
+                        kernels.dma_set_flag(
+                            self._flag_ptr(nxt, slot(k, p)),
+                            self._counter_ptr(self._send_counters, slot(k, p)),
+                        )
+                self._wait_flags((slot(k, p),), use_memop)
                 dst_ptr = (
                     out_piece_ptr(p) if final_step else accum_scratch_piece(rank, k, p)
                 )
@@ -1268,15 +1345,7 @@ class PCIeDmaAllReduce:
                 )
                 add_done[p].record(main)
 
-        main.wait_stream(copy_stream)
-        main.wait_stream(flag_stream)
-        done = FLAG_SLOTS - 2
-        kernels.dma_set_flag(
-            self._flag_ptr(prv, done), self._counter_ptr(self._send_counters, done)
-        )
-        kernels.dma_wait_flag(
-            self._flag_ptr(rank, done), self._counter_ptr(self._wait_counters, done)
-        )
+        self._finish_done_barrier(main, use_memop=use_memop)
         return out
 
     def _run_prepared_all_to_all(
@@ -1764,6 +1833,13 @@ class PCIeDmaAllReduce:
             slot = FLAG_SLOTS - 1
             flag = self._flag_ptr(self.rank, slot)
             self._kernels.dma_set_flag(flag, self._send_counter_ptr(slot))
+            use_memop = getattr(self, "_use_memop_sync", False)
+            if use_memop:
+                # Probe the 1 -> 0 stream-memop path while the priming slot is
+                # set to 1, then restore it to 1 for the SM wait_flag probe.
+                self._kernels.dma_memop_wait_reset((flag,))
+                self._kernels.dma_memop_barrier_sys()
+                self._kernels.dma_copy(flag, self._const_one.data_ptr(), 4)
             self._kernels.dma_wait_flag(flag, self._wait_counter_ptr(slot))
             scratch = flag + 16
             self._kernels.dma_copy(scratch, scratch, 16)

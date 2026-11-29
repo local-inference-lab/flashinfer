@@ -15,6 +15,7 @@ deterministic across runs.
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
+import os
 
 import cuda.bindings.driver as cuda
 import cutlass
@@ -773,19 +774,29 @@ def get_twoshot_bf16_launcher(
     return attach_programs(run, raw)
 
 
+def _twoshot_pdl_enabled() -> bool:
+    """Return whether programmatic dependent launch release is enabled."""
+    return os.getenv("B12X_PCIE_ONESHOT_PDL", "0") != "0"
+
+
 class _TwoShotPullAllReduceLaunch(_TwoShotBf16Launch):
     """Single-launch BF16 all-reduce with one rounding, using remote reads.
 
     The kernel copies the shards its peers reduce from this rank's payload into
     its own IPC slab (a local copy; the local shard is reduced straight from
-    the payload). After the first barrier, every rank pulls its shard (P/world
-    for a per-rank payload of P bytes) from every peer's staging, accumulates
-    in fp32 (rank order: self, then ``(rank + i) % world``), rounds once to
-    bf16 and writes the reduced shard both to the output and to its slab's
-    reduced region. After the second barrier, every rank pulls the other
-    ranks' reduced shards into the output. PCIe read volume per rank is
-    2P*(world - 1)/world, which is 1.5P for world size 4; synchronization uses
-    two barriers.
+    the payload). After the first barrier, every active reducer rank pulls its
+    shard from every peer's staging, accumulates in fp32 (rank order: self,
+    then ``(rank + i) % world``), rounds once to bf16 and writes the reduced
+    shard both to the output and to its slab's reduced region. After the second
+    barrier, every rank pulls the other active ranks' reduced shards into the
+    output.
+
+    When ``skip_rank >= 0`` (requires ``world_size >= 3``), ``skip_rank`` owns
+    zero reduction packs and the remaining ``world_size - 1`` ranks divide the
+    payload evenly. On TP4 with one half-width PCIe rank, that drops the narrow
+    rank's traffic from 1.5P TX / 1.5P RX to 1.0P TX (phase 2) and 1.0P RX
+    (phase 3) with zero simultaneous bidirectional traffic on that link while
+    keeping every rank's output bit-identical.
 
     The barriers pair block ``b`` only with block ``b`` of each peer, so every
     phase walks the same shard-local pack indices: shard-local pack ``i`` of
@@ -802,6 +813,8 @@ class _TwoShotPullAllReduceLaunch(_TwoShotBf16Launch):
         threads: int,
         row_elems: int,
         has_addend: bool = False,
+        skip_rank: int = -1,
+        use_pdl: bool | None = None,
     ) -> None:
         super().__init__(
             "reduce_scatter",  # barrier addressing uses the dynamic-rank path
@@ -813,6 +826,13 @@ class _TwoShotPullAllReduceLaunch(_TwoShotBf16Launch):
             row_elems,
             has_addend=has_addend,
         )
+        skip_rank = int(skip_rank)
+        if skip_rank != -1 and (world_size < 3 or not 0 <= skip_rank < world_size):
+            raise ValueError(
+                f"invalid two-shot pull skip_rank {skip_rank} for world size {world_size}"
+            )
+        self._skip_rank = skip_rank
+        self._pdl = _twoshot_pdl_enabled() if use_pdl is None else bool(use_pdl)
 
     @cute.jit
     def __call__(
@@ -908,6 +928,7 @@ class _TwoShotPullAllReduceLaunch(_TwoShotBf16Launch):
             min_blocks_per_mp=1,
             cluster=(1, 1, 1),
             stream=stream,
+            use_pdl=self._pdl,
         )
 
     @cute.jit
@@ -1026,90 +1047,114 @@ class _TwoShotPullAllReduceLaunch(_TwoShotBf16Launch):
                 )
         self_base = self._select_address(staging, local_rank) + staging_slot_offset
 
-        # Stage the peers' shards. Pack ``index`` of each shard must come from
-        # the block that reduces ``index`` on the peer: the barrier waits only
-        # for the same block index on every peer, so a full-payload grid
-        # stride would leave remote reads unordered against their staging.
-        # The last shard may end early (packed tail): packs at or past
-        # ``total_packs`` are neither staged, reduced nor copied.
+        # Stage the peers' shards. Pack ``index`` of each active shard must come
+        # from the block that reduces ``index`` on the owning peer: the barrier
+        # waits only for the same block index on every peer, so a full-payload
+        # grid stride would leave remote reads unordered against their staging.
+        # When ``skip_rank >= 0``, ``skip_rank`` owns zero reduction packs and
+        # stages all ``world_size - 1`` active shards.
         index = flat
         while index < shard_packs:
             for peer_index in cutlass.range_constexpr(1, self._world_size):
-                shard_rank = (local_rank + Int32(peer_index)) % Int32(self._world_size)
-                pack = Int64(shard_rank) * shard_packs + index
-                if pack < total_packs:
-                    words = self._load_payload_pack(
-                        payload_address, addend_address, pack * Int64(16)
+                shard_rank = (self._rank + peer_index) % self._world_size
+                if cutlass.const_expr(shard_rank != self._skip_rank):
+                    shard_slot = (
+                        shard_rank
+                        if self._skip_rank < 0 or shard_rank < self._skip_rank
+                        else shard_rank - 1
                     )
-                    st_global_v4_u32(
-                        self_base + pack * Int64(16),
-                        words[0],
-                        words[1],
-                        words[2],
-                        words[3],
-                    )
+                    pack = Int64(shard_slot) * shard_packs + index
+                    if pack < total_packs:
+                        words = self._load_payload_pack(
+                            payload_address, addend_address, pack * Int64(16)
+                        )
+                        st_global_v4_u32(
+                            self_base + pack * Int64(16),
+                            words[0],
+                            words[1],
+                            words[2],
+                            words[3],
+                        )
             index += grid_threads
 
         self._barrier(signals, local_rank)
 
         # Pull and reduce this rank's shard from every peer's staging.
-        shard_base = Int64(local_rank) * shard_packs
-        index = flat
-        while index < shard_packs:
-            if shard_base + index < total_packs:
-                accumulator = cute.make_rmem_tensor((_PACK_ELEMS,), cutlass.Float32)
-                for lane in cutlass.range_constexpr(_PACK_ELEMS):
-                    accumulator[lane] = Float32(0.0)
-                # Issue the local and all remote pack loads back-to-back (the peer
-                # loop is unrolled at compile time), then accumulate in fixed
-                # rank order: self, then (rank + i) % world for i = 1..world-1.
-                pack_offset = (shard_base + index) * Int64(16)
-                local_words = self._load_payload_pack(
-                    payload_address, addend_address, pack_offset
-                )
-                peer_words = []
-                for peer_index in cutlass.range_constexpr(1, self._world_size):
-                    source_rank = (local_rank + Int32(peer_index)) % Int32(
-                        self._world_size
-                    )
-                    peer_base = (
-                        self._select_address(staging, source_rank) + staging_slot_offset
-                    )
-                    peer_words.append(ld_global_v4_u32(peer_base + pack_offset))
-                self._accumulate_words(accumulator, local_words)
-                for peer_index in cutlass.range_constexpr(self._world_size - 1):
-                    self._accumulate_words(accumulator, peer_words[peer_index])
-                self._store_pack(
-                    output_address + (shard_base + index) * Int64(16), accumulator
-                )
-                self._store_pack(
-                    self_base + reduced_offset + index * Int64(16), accumulator
-                )
-            index += grid_threads
-
-        self._barrier(signals, local_rank)
-
-        # Copy the other ranks' published reduced shards into the output.
-        for peer_index in cutlass.range_constexpr(1, self._world_size):
-            source_rank = (local_rank + Int32(peer_index)) % Int32(self._world_size)
-            peer_reduced = (
-                self._select_address(staging, source_rank)
-                + staging_slot_offset
-                + reduced_offset
+        # When ``skip_rank == self._rank``, this rank performs zero phase-2
+        # pulls so its narrow PCIe link serves phase-2 TX only.
+        if cutlass.const_expr(self._rank != self._skip_rank):
+            own_slot = (
+                self._rank
+                if self._skip_rank < 0 or self._rank < self._skip_rank
+                else self._rank - 1
             )
-            destination = output_address + Int64(source_rank) * shard_packs * Int64(16)
+            shard_base = Int64(own_slot) * shard_packs
             index = flat
             while index < shard_packs:
-                if Int64(source_rank) * shard_packs + index < total_packs:
-                    words = ld_global_v4_u32(peer_reduced + index * Int64(16))
-                    st_global_v4_u32(
-                        destination + index * Int64(16),
-                        words[0],
-                        words[1],
-                        words[2],
-                        words[3],
+                if shard_base + index < total_packs:
+                    accumulator = cute.make_rmem_tensor((_PACK_ELEMS,), cutlass.Float32)
+                    for lane in cutlass.range_constexpr(_PACK_ELEMS):
+                        accumulator[lane] = Float32(0.0)
+                    # Issue the local and all remote pack loads back-to-back
+                    # (the peer loop is unrolled at compile time), then
+                    # accumulate in fixed rank order: self, then
+                    # (rank + i) % world for i = 1..world-1.
+                    pack_offset = (shard_base + index) * Int64(16)
+                    local_words = self._load_payload_pack(
+                        payload_address, addend_address, pack_offset
+                    )
+                    peer_words = []
+                    for peer_index in cutlass.range_constexpr(1, self._world_size):
+                        source_rank = (self._rank + peer_index) % self._world_size
+                        peer_base = (
+                            self._select_address(staging, Int32(source_rank))
+                            + staging_slot_offset
+                        )
+                        peer_words.append(ld_global_v4_u32(peer_base + pack_offset))
+                    self._accumulate_words(accumulator, local_words)
+                    for peer_index in cutlass.range_constexpr(self._world_size - 1):
+                        self._accumulate_words(accumulator, peer_words[peer_index])
+                    self._store_pack(
+                        output_address + (shard_base + index) * Int64(16), accumulator
+                    )
+                    self._store_pack(
+                        self_base + reduced_offset + index * Int64(16), accumulator
                     )
                 index += grid_threads
+
+        self._barrier(signals, local_rank)
+        if cutlass.const_expr(self._pdl):
+            cute.arch.griddepcontrol_launch_dependents()
+
+        # Copy the other active ranks' published reduced shards into the output.
+        for peer_index in cutlass.range_constexpr(1, self._world_size):
+            source_rank = (self._rank + peer_index) % self._world_size
+            if cutlass.const_expr(source_rank != self._skip_rank):
+                source_slot = (
+                    source_rank
+                    if self._skip_rank < 0 or source_rank < self._skip_rank
+                    else source_rank - 1
+                )
+                peer_reduced = (
+                    self._select_address(staging, Int32(source_rank))
+                    + staging_slot_offset
+                    + reduced_offset
+                )
+                destination = (
+                    output_address + Int64(source_slot) * shard_packs * Int64(16)
+                )
+                index = flat
+                while index < shard_packs:
+                    if Int64(source_slot) * shard_packs + index < total_packs:
+                        words = ld_global_v4_u32(peer_reduced + index * Int64(16))
+                        st_global_v4_u32(
+                            destination + index * Int64(16),
+                            words[0],
+                            words[1],
+                            words[2],
+                            words[3],
+                        )
+                    index += grid_threads
 
 
 @program_cache
@@ -1122,9 +1167,11 @@ def get_twoshot_bf16_allreduce_launcher(
     row_elems: int,
     device_index: int,
     has_addend: bool = False,
+    skip_rank: int = -1,
 ) -> Callable[..., None]:
     """Compile the single-launch pull-based bf16 all-reduce specialization."""
     has_addend = bool(has_addend)
+    skip_rank = int(skip_rank)
     process_key = _bf16_process_key(
         "all_reduce_pull",
         world_size,
@@ -1143,6 +1190,10 @@ def get_twoshot_bf16_allreduce_launcher(
         )
     if rank < 0 or rank >= world_size:
         raise ValueError(f"rank {rank} is outside world size {world_size}")
+    if skip_rank != -1 and (world_size < 3 or not 0 <= skip_rank < world_size):
+        raise ValueError(
+            f"invalid two-shot pull skip_rank {skip_rank} for world size {world_size}"
+        )
     if threads <= 0 or threads > 512 or threads % 32 != 0:
         raise ValueError("threads must be a warp-aligned value in [32, 512]")
     if row_elems <= 0 or row_elems % _PACK_ELEMS != 0:
@@ -1156,6 +1207,7 @@ def get_twoshot_bf16_allreduce_launcher(
         threads,
         row_elems,
         has_addend=has_addend,
+        skip_rank=skip_rank,
     )
     cache_key = (
         "bf16",
@@ -1167,6 +1219,8 @@ def get_twoshot_bf16_allreduce_launcher(
         int(threads),
         int(row_elems),
         has_addend,
+        ("pdl", bool(launch._pdl)),
+        ("skip_rank", skip_rank),
     )
     raise_if_kernel_resolution_frozen(
         "cute.compile", target=launch, cache_key=cache_key
@@ -1203,7 +1257,7 @@ def get_twoshot_bf16_allreduce_launcher(
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
             "comm.pcie.twoshot_bf16.all_reduce_pull",
-            6,
+            8,
             cache_key,
         ),
     )

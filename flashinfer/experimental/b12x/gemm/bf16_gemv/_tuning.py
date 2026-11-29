@@ -402,6 +402,9 @@ def _parameters(query, device):
         # 48 CTAs for N=384). Single-launch `split_k == 1` is exempt because
         # it avoids split-K partial-reduction overhead (and `cuMemsetD32Async` +
         # gmem partials when DSMEM is not used).
+        # Conversely, when n_blocks >= 96 (N >= 1536), split_k=1 already fills
+        # DRAM bandwidth in a single kernel launch without atomic partial
+        # reduction traffic, which hot-L2 tuning can otherwise lose to split_k>1.
         efficiency_predicates=(
             lambda choice: (
                 (choice["backend"] != "mma" or _mma_preferred(query))
@@ -421,6 +424,11 @@ def _parameters(query, device):
                     and _tc_eligible(query)
                     and query.max_rows <= 16
                     and query.out_features <= 4096
+                )
+                and not (
+                    choice["backend"] == "tc"
+                    and n_blocks >= 96
+                    and choice["split_k"] > 1
                 )
                 and not (
                     choice["backend"] == "tc"

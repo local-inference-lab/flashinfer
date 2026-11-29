@@ -158,6 +158,7 @@ class _PackedMath:
         index: Int64,
         self_words,
         accumulator: cute.Tensor,
+        canonical_order: cutlass.Constexpr[bool] = False,
     ) -> None:
         incoming = cute.make_rmem_tensor((self._world_size, 4), Uint32)
         waiting = cutlass.Boolean(True)
@@ -182,24 +183,45 @@ class _PackedMath:
                 | (Uint32((value & Uint32(0xFFFF)) == Uint32(0)) << Uint32(15))
                 | (Uint32((value & Uint32(0xFFFF0000)) == Uint32(0)) << Uint32(31))
             )
-        self._accumulate_words(
-            accumulator,
-            encoded_self[0],
-            encoded_self[1],
-            encoded_self[2],
-            encoded_self[3],
-            True,
-        )
-        for peer_index in cutlass.range_constexpr(1, self._world_size):
-            peer = (self._rank + peer_index) % self._world_size
+        if cutlass.const_expr(canonical_order):
+            for peer in cutlass.range_constexpr(self._world_size):
+                if cutlass.const_expr(peer == self._rank):
+                    self._accumulate_words(
+                        accumulator,
+                        encoded_self[0],
+                        encoded_self[1],
+                        encoded_self[2],
+                        encoded_self[3],
+                        peer == 0,
+                    )
+                else:
+                    self._accumulate_words(
+                        accumulator,
+                        incoming[peer, 0],
+                        incoming[peer, 1],
+                        incoming[peer, 2],
+                        incoming[peer, 3],
+                        peer == 0,
+                    )
+        else:
             self._accumulate_words(
                 accumulator,
-                incoming[peer, 0],
-                incoming[peer, 1],
-                incoming[peer, 2],
-                incoming[peer, 3],
-                False,
+                encoded_self[0],
+                encoded_self[1],
+                encoded_self[2],
+                encoded_self[3],
+                True,
             )
+            for peer_index in cutlass.range_constexpr(1, self._world_size):
+                peer = (self._rank + peer_index) % self._world_size
+                self._accumulate_words(
+                    accumulator,
+                    incoming[peer, 0],
+                    incoming[peer, 1],
+                    incoming[peer, 2],
+                    incoming[peer, 3],
+                    False,
+                )
         for peer_index in cutlass.range_constexpr(1, self._world_size):
             peer = (self._rank + peer_index) % self._world_size
             address = local_base + (Int64(peer) * shard_packs + index) * Int64(16)
@@ -304,6 +326,7 @@ class _OneshotLaunch(_PackedMath):
         transport: str,
         threads: int,
         has_addend: bool = False,
+        x8_rank: int = -1,
     ) -> None:
         super().__init__(dtype_name)
         if transport not in (
@@ -315,6 +338,7 @@ class _OneshotLaunch(_PackedMath):
             "remote_push_simple",
             "remote_push_full",
             "remote_push_rsag",
+            "remote_push_rsag_x8",
         ):
             raise ValueError(f"invalid plain oneshot transport {transport!r}")
         if has_addend and (not stage_input or dtype_name != "bfloat16"):
@@ -350,6 +374,22 @@ class _OneshotLaunch(_PackedMath):
             raise ValueError(
                 "Payload-ready push requires staged BF16 input on a supported rank group"
             )
+        resolved_x8_rank = -1
+        if transport == "remote_push_rsag_x8":
+            resolved_x8_rank = (
+                int(x8_rank) if int(x8_rank) >= 0 else _env_x8_rank(int(world_size))
+            )
+            if (
+                int(world_size) != 4
+                or not stage_input
+                or not device_slot_selection
+                or dtype_name != "bfloat16"
+                or not 0 <= resolved_x8_rank < 4
+            ):
+                raise ValueError(
+                    "Asymmetric payload-ready RSAG requires TP4 staged BF16 input "
+                    "and a valid x8_rank in 0..3"
+                )
         self._world_size = int(world_size)
         self._rank = int(rank)
         self._stage_input = bool(stage_input)
@@ -358,7 +398,18 @@ class _OneshotLaunch(_PackedMath):
         self._transport = transport
         self._threads = int(threads)
         self._has_addend = bool(has_addend)
-        self._pdl = _ONESHOT_PDL and transport == "pull"
+        self._x8_rank = resolved_x8_rank
+        self._x8_owners = (
+            tuple(r for r in range(4) if r != resolved_x8_rank)
+            if resolved_x8_rank >= 0
+            else ()
+        )
+        self._pdl = _oneshot_pdl_enabled() and transport in (
+            "pull",
+            "remote_push_full",
+            "remote_push_rsag",
+            "remote_push_rsag_x8",
+        )
 
     @cute.jit
     def _load_pack(self, input_base: Int64, addend_base: Int64, offset: Int64):
@@ -420,10 +471,22 @@ class _OneshotLaunch(_PackedMath):
             block=[self._threads, 1, 1],
             cluster=(1, 1, 1),
             stream=stream,
+            use_pdl=self._pdl,
         )
 
     @cute.jit
     def _pack_owner(self, index: Int32, size_packs: Int32) -> Int32:
+        if cutlass.const_expr(self._transport == "remote_push_rsag_x8"):
+            # Asymmetric 0/33/33/33 reduce-scatter ownership: keep the narrower x8 rank
+            # at 0% ownership (1.0xS TX / 1.0xS RX minimum) across the three x16 peers.
+            part = size_packs // Int32(3)
+            o0, o1, o2 = self._x8_owners
+            owner = Int32(o0)
+            if index >= part:
+                owner = Int32(o1)
+            if index >= part * Int32(2):
+                owner = Int32(o2)
+            return owner
         part = size_packs // Int32(self._world_size)
         if cutlass.const_expr(self._world_size <= 4):
             owner = Int32(0)
@@ -556,6 +619,10 @@ class _OneshotLaunch(_PackedMath):
         output_base = Int64(output_ptr.toint())
         generation = Uint32(0)
         slot = Uint32(0)
+        if cutlass.const_expr(self._pdl):
+            # Must wait before reading/advancing device graph epoch slots so back-to-back
+            # PDL-launched collectives never race on slot selection or incoming buffer clears.
+            cute.arch.griddepcontrol_wait()
         if cutlass.const_expr(self._device_slot_selection):
             self_signal = Int64(signal_ptrs[self._rank])
             if cutlass.const_expr(self._transport == "pull"):
@@ -615,17 +682,37 @@ class _OneshotLaunch(_PackedMath):
                 accumulator = cute.make_rmem_tensor(
                     (self._pack_elems,), cutlass.Float32
                 )
-                for peer_index in cutlass.range_constexpr(self._world_size):
+                offset = Int64(index) * Int64(16)
+                # Issue all remote peer loads back-to-back before unpacking so
+                # PCIe peer read latencies overlap in flight, then accumulate in
+                # fixed rank order: self, then (rank + i) % world.
+                remote_words = []
+                for peer_index in cutlass.range_constexpr(1, self._world_size):
                     peer_rank = (self._rank + peer_index) % self._world_size
                     peer_base = Int64(peer_ptrs[peer_rank])
-                    self._load_accumulate(
-                        accumulator,
-                        peer_base + Int64(index) * Int64(16),
-                        peer_index == 0,
-                    )
-                self._store_accumulator(
-                    output_base + Int64(index) * Int64(16), accumulator
+                    remote_words.append(ld_global_v4_u32(peer_base + offset))
+                local_words = ld_global_v4_u32(
+                    Int64(peer_ptrs[self._rank]) + offset
                 )
+                self._accumulate_words(
+                    accumulator,
+                    local_words[0],
+                    local_words[1],
+                    local_words[2],
+                    local_words[3],
+                    True,
+                )
+                for peer_index in cutlass.range_constexpr(self._world_size - 1):
+                    words = remote_words[peer_index]
+                    self._accumulate_words(
+                        accumulator,
+                        words[0],
+                        words[1],
+                        words[2],
+                        words[3],
+                        False,
+                    )
+                self._store_accumulator(output_base + offset, accumulator)
                 index += stride
 
             if cutlass.const_expr(self._device_slot_selection):
@@ -637,7 +724,8 @@ class _OneshotLaunch(_PackedMath):
                         Uint32(gdim),
                     )
         elif cutlass.const_expr(
-            self._transport in ("remote_push_full", "remote_push_rsag")
+            self._transport
+            in ("remote_push_full", "remote_push_rsag", "remote_push_rsag_x8")
         ):
             slot_table = peer_ptrs + Int64(slot) * Int64(_MAX_RANKS)
             local_base = Int64(slot_table[self._rank]) + plain_region_packs * Int64(16)
@@ -689,13 +777,25 @@ class _OneshotLaunch(_PackedMath):
                         result[3],
                     )
                     reduce_index += stride
+                if cutlass.const_expr(self._pdl):
+                    cute.arch.griddepcontrol_launch_dependents()
             else:
                 # Rotated reduce-scatter + all-gather without self-staging:
-                # `slot_pack = (index + rank * part) % size_packs` keeps all CTAs active
+                # `slot_pack = (index + rot) % size_packs` keeps all CTAs active
                 # across all remote shards without 3-to-1 PCIe RX incast, and preserves
                 # identical per-thread pack ownership between publish and gather for aliases.
-                part = size_packs // Int32(self._world_size)
-                rot = Int64(self._rank) * Int64(part)
+                if cutlass.const_expr(self._transport == "remote_push_rsag_x8"):
+                    part = size_packs // Int32(3)
+                    o0, o1, o2 = self._x8_owners
+                    if cutlass.const_expr(self._rank == o0):
+                        rot = Int64(part)
+                    elif cutlass.const_expr(self._rank == o1):
+                        rot = Int64(part) * Int64(2)
+                    else:
+                        rot = Int64(0)
+                else:
+                    part = size_packs // Int32(self._world_size)
+                    rot = Int64(self._rank) * Int64(part)
                 size64 = Int64(size_packs)
                 publish_index = index
                 while publish_index < size_packs:
@@ -716,46 +816,52 @@ class _OneshotLaunch(_PackedMath):
                         self._publish_bf16_words(address, words)
                     publish_index += stride
 
-                reduce_index = index
-                while reduce_index < size_packs:
-                    owner = self._pack_owner(reduce_index, size_packs)
-                    if owner == Int32(self._rank):
-                        self_words = self._load_pack(
-                            input_base, addend_base, Int64(reduce_index) * Int64(16)
-                        )
-                        accumulator = cute.make_rmem_tensor((8,), Float32)
-                        self._receive_bf16_remote_sum(
-                            local_base,
-                            plain_capacity_packs,
-                            Int64(reduce_index),
-                            self_words,
-                            accumulator,
-                        )
-                        result = cute.make_rmem_tensor((4,), Uint32)
-                        for word in cutlass.range_constexpr(4):
-                            result[word] = pack_f32x2_to_bf16x2(
-                                accumulator[word * 2], accumulator[word * 2 + 1]
+                if cutlass.const_expr(self._rank != self._x8_rank):
+                    reduce_index = index
+                    while reduce_index < size_packs:
+                        owner = self._pack_owner(reduce_index, size_packs)
+                        if owner == Int32(self._rank):
+                            self_words = self._load_pack(
+                                input_base, addend_base, Int64(reduce_index) * Int64(16)
                             )
-                        st_global_v4_u32(
-                            output_base + Int64(reduce_index) * Int64(16),
-                            result[0],
-                            result[1],
-                            result[2],
-                            result[3],
-                        )
-                        for peer_index in cutlass.range_constexpr(1, self._world_size):
-                            target = (self._rank + peer_index) % self._world_size
-                            destination = (
-                                Int64(slot_table[target])
-                                + plain_region_packs * Int64(16)
-                                + (
-                                    Int64(self._rank) * plain_capacity_packs
-                                    + Int64(reduce_index)
+                            accumulator = cute.make_rmem_tensor((8,), Float32)
+                            self._receive_bf16_remote_sum(
+                                local_base,
+                                plain_capacity_packs,
+                                Int64(reduce_index),
+                                self_words,
+                                accumulator,
+                                canonical_order=(
+                                    self._transport == "remote_push_rsag_x8"
+                                ),
+                            )
+                            result = cute.make_rmem_tensor((4,), Uint32)
+                            for word in cutlass.range_constexpr(4):
+                                result[word] = pack_f32x2_to_bf16x2(
+                                    accumulator[word * 2], accumulator[word * 2 + 1]
                                 )
-                                * Int64(16)
+                            st_global_v4_u32(
+                                output_base + Int64(reduce_index) * Int64(16),
+                                result[0],
+                                result[1],
+                                result[2],
+                                result[3],
                             )
-                            self._publish_bf16_words(destination, result)
-                    reduce_index += stride
+                            for peer_index in cutlass.range_constexpr(
+                                1, self._world_size
+                            ):
+                                target = (self._rank + peer_index) % self._world_size
+                                destination = (
+                                    Int64(slot_table[target])
+                                    + plain_region_packs * Int64(16)
+                                    + (
+                                        Int64(self._rank) * plain_capacity_packs
+                                        + Int64(reduce_index)
+                                    )
+                                    * Int64(16)
+                                )
+                                self._publish_bf16_words(destination, result)
+                        reduce_index += stride
 
                 # Input publication and gather use the same rotated pack mapping for aliases.
                 while index < size_packs:
@@ -790,6 +896,8 @@ class _OneshotLaunch(_PackedMath):
                             address, Uint32(0), Uint32(0), Uint32(0), Uint32(0)
                         )
                     index += stride
+                if cutlass.const_expr(self._pdl):
+                    cute.arch.griddepcontrol_launch_dependents()
         elif cutlass.const_expr(
             self._transport in ("remote_push_ll", "remote_push_simple")
         ):
@@ -2377,11 +2485,32 @@ class _FusedOneshotLaunch(_PackedMath):
                 )
 
 
-# Release the dependent launch once this rank's input is published and every
-# peer has arrived. The dependent kernel (the mHC partial) waits in-kernel for
-# this grid to complete before reading its output, so the release only hides
-# the dependent's launch latency and can never expose a partial result.
-_ONESHOT_PDL = os.getenv("B12X_PCIE_ONESHOT_PDL", "0") != "0"
+# Release the dependent launch once this rank's outputs are written (or peer
+# arrival completes on pull). Downstream PDL kernels wait in-kernel before
+# reading outputs, hiding grid launch latency without exposing partial results.
+def _oneshot_pdl_enabled() -> bool:
+    return os.getenv("B12X_PCIE_ONESHOT_PDL", "0") != "0"
+
+
+def _env_x8_rank(world_size: int) -> int:
+    """Return the configured TP4 narrow-PCIe x8 rank from ``B12X_PCIE_X8_RANK``."""
+    if int(world_size) != 4:
+        return -1
+    raw = os.getenv("B12X_PCIE_X8_RANK")
+    if raw is None or not raw.strip():
+        return -1
+    token = raw.strip().lower()
+    if token in ("none", "off", "false", "-1"):
+        return -1
+    rank = int(token)
+    if not 0 <= rank < 4:
+        raise ValueError(
+            f"B12X_PCIE_X8_RANK={raw!r} requires a valid TP4 rank in 0..3"
+        )
+    return rank
+
+
+_ONESHOT_PDL = _oneshot_pdl_enabled()
 
 
 def _dummy(dtype, alignment: int):
@@ -2399,8 +2528,9 @@ def _oneshot_process_key(
     threads: int,
     device_index: int,
     has_addend: bool = False,
+    x8_rank: int = -1,
 ) -> tuple[object, ...]:
-    return (
+    base = (
         str(dtype_name),
         int(world_size),
         int(rank),
@@ -2412,6 +2542,10 @@ def _oneshot_process_key(
         int(device_index),
         bool(has_addend),
     )
+    if transport == "remote_push_rsag_x8":
+        resolved = int(x8_rank) if int(x8_rank) >= 0 else _env_x8_rank(int(world_size))
+        return (*base, ("x8_rank", resolved))
+    return base
 
 
 def is_oneshot_launcher_prepared(
@@ -2425,6 +2559,7 @@ def is_oneshot_launcher_prepared(
     threads: int,
     device_index: int,
     has_addend: bool = False,
+    x8_rank: int = -1,
 ) -> bool:
     """Return whether this exact process-local launcher is already loaded."""
 
@@ -2440,6 +2575,7 @@ def is_oneshot_launcher_prepared(
             threads,
             device_index,
             has_addend=has_addend,
+            x8_rank=x8_rank,
         )
         in _PREPARED_ONESHOT_LAUNCHERS
     )
@@ -2457,8 +2593,14 @@ def get_oneshot_launcher(
     threads: int,
     device_index: int,
     has_addend: bool = False,
+    x8_rank: int = -1,
 ) -> Callable[..., None]:
     has_addend = bool(has_addend)
+    resolved_x8_rank = (
+        (int(x8_rank) if int(x8_rank) >= 0 else _env_x8_rank(int(world_size)))
+        if transport == "remote_push_rsag_x8"
+        else -1
+    )
     process_key = _oneshot_process_key(
         dtype_name,
         world_size,
@@ -2470,6 +2612,7 @@ def get_oneshot_launcher(
         threads,
         device_index,
         has_addend=has_addend,
+        x8_rank=resolved_x8_rank,
     )
     del device_index  # Retained in the launcher and preparation keys.
     slot_bias = int(slot_bias) & 1 if device_slot_selection else 0
@@ -2483,8 +2626,9 @@ def get_oneshot_launcher(
         transport,
         threads,
         has_addend=has_addend,
+        x8_rank=resolved_x8_rank,
     )
-    cache_key = (
+    cache_key: tuple[object, ...] = (
         dtype_name,
         int(world_size),
         int(rank),
@@ -2493,9 +2637,11 @@ def get_oneshot_launcher(
         slot_bias,
         str(transport),
         int(threads),
-        ("pdl", bool(launch._pdl)),
+        ("pdl", "wait_launch_v3") if launch._pdl else ("pdl", False),
         ("has_addend", has_addend),
     )
+    if resolved_x8_rank >= 0:
+        cache_key = (*cache_key, ("x8_rank", resolved_x8_rank))
     raise_if_kernel_resolution_frozen(
         "cute.compile", target=launch, cache_key=cache_key
     )

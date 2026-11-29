@@ -293,7 +293,7 @@ class _MhcState:
     @property
     def partial_shape(self):
         if self.config.backend == "tf32_fused":
-            return (self.caps.hidden_size // 32, 26)
+            return (int(self.config.projection_k_splits), 26)
         return (self.caps.split_k, MHC_PARTIALS)
 
     def scratch_specs(self) -> tuple[ScratchBufferSpec, ...]:
@@ -377,6 +377,15 @@ class _MhcState:
             pre_out=pre_out,
             expected_m=expected_m,
         )
+
+
+def _fused_l2_chunk_tokens(hidden_size: int) -> int:
+    """Token chunk size keeping per-chunk residual_out (~46 MiB) L2-resident
+    between _FusedPartial and _FusedFinalize on 128 MiB L2 GPUs."""
+    if hidden_size == 4096:
+        return 1408
+    raw = (46 * 1024 * 1024) // (MHC_MULT * hidden_size * 2)
+    return max(64, (raw // 64) * 64)
 
 
 def _validate_optional_view(
@@ -517,7 +526,7 @@ def _layout_mhc_scratch(caps: B12XMHCScratchCaps, config=None) -> _MHCScratchLay
         return offset, cursor
 
     partials_offset_bytes, _ = reserve(
-        (int(caps.max_tokens), caps.hidden_size // 32, 26)
+        (int(caps.max_tokens), int(config.projection_k_splits), 26)
         if config is not None and config.backend == "tf32_fused"
         else (int(caps.max_tokens), int(caps.split_k), MHC_PARTIALS),
         torch.float32,
@@ -818,10 +827,10 @@ def _b12x_mhc_pre_impl(
             "MHC lagged coefficient presence differs from prepared invocation"
         )
 
-    split_k, partial_columns = _state.partial_shape
+    partial_splits, partial_columns = _state.partial_shape
     if partials is None:
         partials = torch.empty(
-            (tokens, split_k, partial_columns),
+            (tokens, partial_splits, partial_columns),
             dtype=torch.float32,
             device=residual.device,
         )
@@ -830,7 +839,7 @@ def _b12x_mhc_pre_impl(
         partials = _slice_capacity_view(
             partials,
             tokens=tokens,
-            tail_shape=(split_k, partial_columns),
+            tail_shape=(partial_splits, partial_columns),
             dtype=torch.float32,
             device=residual.device,
             name="mHC partials",
@@ -977,22 +986,48 @@ def _b12x_mhc_pre_impl(
         and float(hc_eps) == 1.0e-6
         and sinkhorn_iters == 20
     ):
-        _state.launchers["partial"](
-            residual=residual,
-            fn=fn,
-            partials=partials,
-            out=residual_out,
+        chunk_m = (
+            _fused_l2_chunk_tokens(hidden_size)
+            if _state.config.backend == "tf32_fused"
+            else tokens
         )
-        _state.launchers["finalize"](
-            residual=residual_out,
-            partials=partials,
-            scale=hc_scale,
-            bias=hc_base,
-            y=y_out,
-            post=post_out,
-            comb=comb_out,
-            norm_weight=norm_weight,
-        )
+        if tokens > chunk_m:
+            for st in range(0, tokens, chunk_m):
+                en = min(st + chunk_m, tokens)
+                chunk_partials = partials[: en - st]
+                _state.launchers["partial"](
+                    residual=residual[st:en],
+                    fn=fn,
+                    partials=chunk_partials,
+                    out=residual_out[st:en],
+                )
+                _state.launchers["finalize"](
+                    residual=residual_out[st:en],
+                    partials=chunk_partials,
+                    scale=hc_scale,
+                    bias=hc_base,
+                    y=y_out[st:en],
+                    post=post_out[st:en],
+                    comb=comb_out[st:en],
+                    norm_weight=norm_weight,
+                )
+        else:
+            _state.launchers["partial"](
+                residual=residual,
+                fn=fn,
+                partials=partials,
+                out=residual_out,
+            )
+            _state.launchers["finalize"](
+                residual=residual_out,
+                partials=partials,
+                scale=hc_scale,
+                bias=hc_base,
+                y=y_out,
+                post=post_out,
+                comb=comb_out,
+                norm_weight=norm_weight,
+            )
         return residual_out, post_out, comb_out, y_out
 
     raise ValueError(
@@ -1147,12 +1182,12 @@ def _b12x_mhc_post_pre_impl(
     if block_h <= 0:
         raise ValueError(f"block_h must be positive, got {block_h}")
 
-    split_k, partial_columns = _state.partial_shape
+    partial_splits, partial_columns = _state.partial_shape
     if partials is None:
         # The Gram post_pre needs a partials scratch buffer (the launch boundary
         # between the partial pass and the multi-CTA finalize).
         partials = torch.empty(
-            (tokens, split_k, partial_columns),
+            (tokens, partial_splits, partial_columns),
             dtype=torch.float32,
             device=residual.device,
         )
@@ -1162,7 +1197,7 @@ def _b12x_mhc_post_pre_impl(
         partials = _slice_capacity_view(
             partials,
             tokens=tokens,
-            tail_shape=(split_k, partial_columns),
+            tail_shape=(partial_splits, partial_columns),
             dtype=torch.float32,
             device=residual.device,
             name="mHC partials",
@@ -1292,6 +1327,7 @@ def _b12x_mhc_post_pre_impl(
             out=residual_out,
             pre_mix=pre_mix,
             y=y_out,
+            norm_weight=norm_weight,
         )
         if _state.config.backend == "tf32_tma":
             partial_kwargs["norm_weight"] = norm_weight
@@ -1321,26 +1357,56 @@ def _b12x_mhc_post_pre_impl(
         and float(hc_eps) == 1.0e-6
         and sinkhorn_iters == 20
     ):
-        _state.launchers["partial"](
-            x=x,
-            residual=residual,
-            prev_post=prev_post,
-            prev_comb=prev_comb,
-            fn=fn,
-            fn_bf16=fn_bf16,
-            partials=partials,
-            out=residual_out,
+        chunk_m = (
+            _fused_l2_chunk_tokens(hidden_size)
+            if _state.config.backend == "tf32_fused"
+            else tokens
         )
-        _state.launchers["finalize"](
-            residual=residual_out,
-            partials=partials,
-            scale=hc_scale,
-            bias=hc_base,
-            y=y_out,
-            post=post_out,
-            comb=comb_out,
-            norm_weight=norm_weight,
-        )
+        if tokens > chunk_m:
+            for st in range(0, tokens, chunk_m):
+                en = min(st + chunk_m, tokens)
+                chunk_partials = partials[: en - st]
+                _state.launchers["partial"](
+                    x=x[st:en],
+                    residual=residual[st:en],
+                    prev_post=prev_post[st:en],
+                    prev_comb=prev_comb[st:en],
+                    fn=fn,
+                    fn_bf16=fn_bf16,
+                    partials=chunk_partials,
+                    out=residual_out[st:en],
+                )
+                _state.launchers["finalize"](
+                    residual=residual_out[st:en],
+                    partials=chunk_partials,
+                    scale=hc_scale,
+                    bias=hc_base,
+                    y=y_out[st:en],
+                    post=post_out[st:en],
+                    comb=comb_out[st:en],
+                    norm_weight=norm_weight,
+                )
+        else:
+            _state.launchers["partial"](
+                x=x,
+                residual=residual,
+                prev_post=prev_post,
+                prev_comb=prev_comb,
+                fn=fn,
+                fn_bf16=fn_bf16,
+                partials=partials,
+                out=residual_out,
+            )
+            _state.launchers["finalize"](
+                residual=residual_out,
+                partials=partials,
+                scale=hc_scale,
+                bias=hc_base,
+                y=y_out,
+                post=post_out,
+                comb=comb_out,
+                norm_weight=norm_weight,
+            )
         return residual_out, post_out, comb_out, y_out
 
     raise ValueError(
