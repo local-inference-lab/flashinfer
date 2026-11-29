@@ -19,6 +19,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
+import threading
 
 import torch
 
@@ -257,7 +258,8 @@ class _SegmentState:
     layout: _impl._Layout
     full_layout: _impl._Layout
     programs: tuple
-    resources: object
+    resources: object | None
+    submit_lock: threading.Lock
     parameter_dtypes: tuple
     zero_indices: torch.Tensor
     identity_indices: torch.Tensor
@@ -352,7 +354,8 @@ class _SegmentState:
             local_prog(local_binding, 0)
             return
         device = output.device
-        with torch.cuda.device(device):
+        assert self.resources is not None
+        with self.submit_lock, torch.cuda.device(device):
             main = torch.cuda.current_stream(device)
             side = self.resources.stream
             events = self.resources.events
@@ -436,7 +439,7 @@ def segment_plan(
         return MemoryRequirements(scratch=layout.scratch_specs(), persistent=())
 
     def materialize(selection, device):
-        from .._shared.delta_prefill._cute_kernels import _side_resources
+        from .._shared.delta_prefill._cute_kernels import _SideResources
 
         layout = _materialize_segment_layout(caps, selection.config)
         full_layout = _full_segment_layout(layout)
@@ -449,14 +452,28 @@ def segment_plan(
         dev = caps.device
         m = caps.max_seqs
         arange = torch.arange(m, dtype=idx_dtype, device=dev)
-        with torch.cuda.device(dev):
-            resources = _side_resources(dev, layout.max_windows)
+        if layout.max_windows > 1:
+            with torch.cuda.device(dev):
+                needed = 2 * int(layout.max_windows) + 1
+                current = torch.cuda.current_stream(dev)
+                events = []
+                for _ in range(needed):
+                    event = torch.cuda.Event()
+                    event.record(current)
+                    events.append(event)
+                resources = _SideResources(
+                    stream=torch.cuda.Stream(device=dev),
+                    events=events,
+                )
+        else:
+            resources = None
         return _SegmentState(
             query=query,
             layout=layout,
             full_layout=full_layout,
             programs=programs,
             resources=resources,
+            submit_lock=threading.Lock(),
             parameter_dtypes=(
                 getattr(torch, query.a_log_dtype),
                 getattr(torch, query.dt_bias_dtype),

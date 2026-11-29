@@ -187,8 +187,10 @@ class FusedTensorCoreSigmoidRouterKernel:
 
         self.chunk_k = tc_chunk_k(hidden)
         chunks = int(hidden) // self.chunk_k
-        if split_k <= 0 or chunks % int(split_k):
-            raise ValueError(f"split_k={split_k} must divide hidden/{self.chunk_k}={chunks}")
+        if split_k <= 0 or int(split_k) > 65535 or chunks % int(split_k):
+            raise ValueError(
+                f"split_k={split_k} must be in 1..65535 and divide hidden/{self.chunk_k}={chunks}"
+            )
 
         self.n = int(experts)
         self.k = int(hidden)
@@ -598,7 +600,32 @@ def compile_fused_sigmoid_router(
     renormalize: bool = True,
     routed_scaling_factor: float = 2.5,
 ):
-    """Compile a single-launch Tensor-Core BF16 projection + FP32 sigmoid top-k router."""
+    """Compile a single-launch Tensor-Core BF16 projection + FP32 sigmoid top-k router.
+
+    Status:
+        Experimental SM120/SM121 (`b12x`) kernel. Callers opt in explicitly by
+        invoking `compile_fused_sigmoid_router(...)` and passing caller-owned
+        workspace buffers (`logits`, `scratch`, `flags`) allocated with
+        `fused_router_scratch_shape`.
+
+    Preconditions and Workspace Lifecycle:
+        - `flags` counters must be zero-initialized before first use.
+        - `scratch` and `flags` must remain exclusive to a single in-flight
+          invocation; concurrent launches on separate streams must use distinct
+          workspace buffers.
+        - The kernel resets its own completion counters before exit, so ordered
+          replays (including repeated CUDA graph replays on the same stream)
+          may reuse the same `scratch` and `flags` buffers without host-side
+          re-zeroing.
+
+    Limitations:
+        - Supports SM12x CUDA devices only, BF16 `source`/`weight`, FP32
+          `logits`/`scratch`/`correction_bias`/`selected`/`weights`, and
+          `uint32` `flags`.
+        - Requires `1 <= max_rows <= 64`, `hidden` divisible by 128, `experts`
+          a multiple of 32 up to 1024, `1 <= top_k <= min(32, experts)`, and
+          `1 <= split_k <= 65535` dividing `hidden // tc_chunk_k(hidden)`.
+    """
     if any(
         type(v) is not int for v in (hidden, experts, top_k, max_rows, split_k)
     ):
@@ -677,6 +704,10 @@ def compile_fused_sigmoid_router(
         ids: torch.Tensor,
         weights: torch.Tensor,
     ) -> None:
+        if source.ndim != 2:
+            raise ValueError(
+                f"source must be a 2D tensor [rows, {hidden}], got ndim={source.ndim}"
+            )
         rows = source.shape[0]
         if rows == 0:
             return
@@ -685,8 +716,7 @@ def compile_fused_sigmoid_router(
                 f"rows={rows} exceeds prepared max_rows={rounded_max_rows}"
             )
         if (
-            source.ndim != 2
-            or source.shape[1] != hidden
+            source.shape[1] != hidden
             or source.stride(1) != 1
             or source.stride(0) % 8 != 0
             or source.dtype != torch.bfloat16

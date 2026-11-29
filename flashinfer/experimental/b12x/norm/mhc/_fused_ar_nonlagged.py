@@ -326,6 +326,8 @@ class AllReduceMhcNonLaggedPartialKernel:
         slot_table = peer_ptrs
         self_signal = Int64(0)
         generation = Uint32(0)
+        if const_expr(self.use_pdl):
+            cute.arch.griddepcontrol_wait()
         if const_expr(self.device_slot_selection):
             self_signal = Int64(signal_ptrs[self.rank])
             generation = ld_relaxed_gpu_u32(

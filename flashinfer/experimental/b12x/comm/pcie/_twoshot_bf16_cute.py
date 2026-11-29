@@ -1033,6 +1033,8 @@ class _TwoShotPullAllReduceLaunch(_TwoShotBf16Launch):
         output_address = Int64(output.toint())
         staging_slot_offset = Int64(0)
         self_signal = self._select_address(signals, local_rank)
+        if cutlass.const_expr(self._pdl):
+            cute.arch.griddepcontrol_wait()
         if cutlass.const_expr(self._device_slot_selection):
             generation = ld_relaxed_gpu_u32(self_signal + Int64(_GRAPH_EPOCH_OFFSET))
             generation = sync_threads_after_u32(generation)
@@ -1284,6 +1286,12 @@ def get_twoshot_bf16_allreduce_launcher(
             raise ValueError("two-shot pull launcher does not accept an addend address")
         if len(staging_addresses) != 16 or len(signal_addresses) != 16:
             raise ValueError("two-shot scalar pointer ABI requires sixteen peers")
+        if skip_rank >= 0 and shard_packs * (world_size - 1) < total_packs:
+            raise ValueError(
+                f"two-shot pull skip_rank={skip_rank} requires "
+                f"shard_packs * (world_size - 1) >= total_packs "
+                f"(got {shard_packs} * {world_size - 1} < {total_packs})"
+            )
         raw_args = (
             make_ptr(
                 cutlass.Uint32,

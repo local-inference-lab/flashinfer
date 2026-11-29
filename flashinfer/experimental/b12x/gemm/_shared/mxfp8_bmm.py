@@ -2674,8 +2674,9 @@ def _validate_launch(
     if any(tensor.device != a.device for tensor in tensors[1:]):
         raise ValueError("BMM operands must be on the same CUDA device")
     if not _geometry_is_qualified(b_major=major, groups=groups, m=m, n=n, k=k):
+        qualified_batches = ",".join(str(b) for b in sorted(_QUALIFIED_BATCHES))
         raise NotImplementedError(
-            "the BMM MXFP8 specialization requires B in {8,16,32}, "
+            f"the BMM MXFP8 specialization requires B in {{{qualified_batches}}}, "
             "b_major='n' [K,N]=[192,512] or [256,512], or b_major='k' "
             "[N,K]=[256,512], with 1<=M<=4096; "
             f"got b_major={major.name.lower()!r}, B={groups}, M={m}, "

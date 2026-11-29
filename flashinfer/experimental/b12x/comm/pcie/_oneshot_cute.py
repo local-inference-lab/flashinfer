@@ -2582,7 +2582,7 @@ def is_oneshot_launcher_prepared(
 
 
 @program_cache
-def get_oneshot_launcher(
+def _get_oneshot_launcher_cached(
     dtype_name: str,
     world_size: int,
     rank: int,
@@ -2592,15 +2592,9 @@ def get_oneshot_launcher(
     transport: str,
     threads: int,
     device_index: int,
-    has_addend: bool = False,
-    x8_rank: int = -1,
+    has_addend: bool,
+    resolved_x8_rank: int,
 ) -> Callable[..., None]:
-    has_addend = bool(has_addend)
-    resolved_x8_rank = (
-        (int(x8_rank) if int(x8_rank) >= 0 else _env_x8_rank(int(world_size)))
-        if transport == "remote_push_rsag_x8"
-        else -1
-    )
     process_key = _oneshot_process_key(
         dtype_name,
         world_size,
@@ -2741,6 +2735,40 @@ def get_oneshot_launcher(
 
     _PREPARED_ONESHOT_LAUNCHERS.add(process_key)
     return attach_programs(run, raw)
+
+
+def get_oneshot_launcher(
+    dtype_name: str,
+    world_size: int,
+    rank: int,
+    stage_input: bool,
+    device_slot_selection: bool,
+    slot_bias: int,
+    transport: str,
+    threads: int,
+    device_index: int,
+    has_addend: bool = False,
+    x8_rank: int = -1,
+) -> Callable[..., None]:
+    has_addend = bool(has_addend)
+    resolved_x8_rank = (
+        (int(x8_rank) if int(x8_rank) >= 0 else _env_x8_rank(int(world_size)))
+        if transport == "remote_push_rsag_x8"
+        else -1
+    )
+    return _get_oneshot_launcher_cached(
+        dtype_name,
+        world_size,
+        rank,
+        stage_input,
+        device_slot_selection,
+        slot_bias,
+        transport,
+        threads,
+        device_index,
+        has_addend,
+        resolved_x8_rank,
+    )
 
 
 def _fused_oneshot_process_key(

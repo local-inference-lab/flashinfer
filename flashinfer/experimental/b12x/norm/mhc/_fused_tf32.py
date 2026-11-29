@@ -23,7 +23,6 @@ from b12x._lib.intrinsics.memory import (
     get_ptr_as_int64,
     ld_global_v4_u32,
     shared_ptr_to_u32,
-    st_global_v4_u32,
     st_shared_v4_u32,
     u32_as_f32,
 )
@@ -34,6 +33,8 @@ from ._kernels import (
     _MHC_PDL,
     _compile_mhc_entry,
     _contract_four,
+    _load_mhc_pack as _ld_global_v4_u32_safe,
+    _store_mhc_pack as _st_global_v4_u32_safe,
     _tf32_residual_bits,
     _warp_allreduce_sum,
     _warp_quad_allreduce_max,
@@ -52,12 +53,44 @@ _FUSED_PDL = os.getenv("B12X_MHC_FUSED_PDL", "1").strip().lower() not in (
 
 @dsl_user_op
 def _ld_global_cs_v4_u32(addr: Int64, *, loc=None, ip=None):
-    """Streaming (.cs / evict-first) 128-bit global load."""
+    """Streaming (.cs / evict-first) 128-bit global load with 4B/2B fallbacks."""
     res = llvm.inline_asm(
         llvm.StructType.get_literal([T.i32(), T.i32(), T.i32(), T.i32()]),
         [Int64(addr).ir_value(loc=loc, ip=ip)],
-        "ld.global.cs.v4.u32 {$0, $1, $2, $3}, [$4];",
-        "=r,=r,=r,=r,l",
+        """
+        {
+            .reg .pred p16, p4;
+            .reg .u64 rem;
+            .reg .u32 h0, h1;
+            and.b64 rem, $4, 15;
+            setp.eq.u64 p16, rem, 0;
+            @p16 ld.global.cs.v4.u32 {$0, $1, $2, $3}, [$4];
+            @p16 bra ld_done;
+            and.b64 rem, $4, 3;
+            setp.eq.u64 p4, rem, 0;
+            @!p4 bra ld_b16;
+            ld.global.cs.u32 $0, [$4];
+            ld.global.cs.u32 $1, [$4+4];
+            ld.global.cs.u32 $2, [$4+8];
+            ld.global.cs.u32 $3, [$4+12];
+            bra ld_done;
+        ld_b16:
+            ld.global.cs.u16 h0, [$4];
+            ld.global.cs.u16 h1, [$4+2];
+            bfi.b32 $0, h1, h0, 16, 16;
+            ld.global.cs.u16 h0, [$4+4];
+            ld.global.cs.u16 h1, [$4+6];
+            bfi.b32 $1, h1, h0, 16, 16;
+            ld.global.cs.u16 h0, [$4+8];
+            ld.global.cs.u16 h1, [$4+10];
+            bfi.b32 $2, h1, h0, 16, 16;
+            ld.global.cs.u16 h0, [$4+12];
+            ld.global.cs.u16 h1, [$4+14];
+            bfi.b32 $3, h1, h0, 16, 16;
+        ld_done:
+        }
+        """,
+        "=&r,=&r,=&r,=&r,l",
         has_side_effects=False,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
@@ -83,7 +116,7 @@ def _st_global_wb_v4_u32(
     loc=None,
     ip=None,
 ) -> None:
-    """Write-back (.wb) 128-bit global store to keep data hot in L2."""
+    """Write-back (.wb) 128-bit global store with 4B/2B fallbacks."""
     llvm.inline_asm(
         None,
         [
@@ -93,7 +126,39 @@ def _st_global_wb_v4_u32(
             Uint32(v2).ir_value(loc=loc, ip=ip),
             Uint32(v3).ir_value(loc=loc, ip=ip),
         ],
-        "st.global.wb.v4.u32 [$0], {$1, $2, $3, $4};",
+        """
+        {
+            .reg .pred p16, p4;
+            .reg .u64 rem;
+            .reg .u32 hi;
+            and.b64 rem, $0, 15;
+            setp.eq.u64 p16, rem, 0;
+            @p16 st.global.wb.v4.u32 [$0], {$1, $2, $3, $4};
+            @p16 bra st_done;
+            and.b64 rem, $0, 3;
+            setp.eq.u64 p4, rem, 0;
+            @!p4 bra st_b16;
+            st.global.wb.u32 [$0], $1;
+            st.global.wb.u32 [$0+4], $2;
+            st.global.wb.u32 [$0+8], $3;
+            st.global.wb.u32 [$0+12], $4;
+            bra st_done;
+        st_b16:
+            st.global.wb.u16 [$0], $1;
+            shr.u32 hi, $1, 16;
+            st.global.wb.u16 [$0+2], hi;
+            st.global.wb.u16 [$0+4], $2;
+            shr.u32 hi, $2, 16;
+            st.global.wb.u16 [$0+6], hi;
+            st.global.wb.u16 [$0+8], $3;
+            shr.u32 hi, $3, 16;
+            st.global.wb.u16 [$0+10], hi;
+            st.global.wb.u16 [$0+12], $4;
+            shr.u32 hi, $4, 16;
+            st.global.wb.u16 [$0+14], hi;
+        st_done:
+        }
+        """,
         "l,r,r,r,r",
         has_side_effects=True,
         is_align_stack=False,
@@ -114,7 +179,7 @@ def _st_global_cs_v4_u32(
     loc=None,
     ip=None,
 ) -> None:
-    """Streaming (.cs / evict-first) 128-bit global store."""
+    """Streaming (.cs / evict-first) 128-bit global store with 4B/2B fallbacks."""
     llvm.inline_asm(
         None,
         [
@@ -124,7 +189,39 @@ def _st_global_cs_v4_u32(
             Uint32(v2).ir_value(loc=loc, ip=ip),
             Uint32(v3).ir_value(loc=loc, ip=ip),
         ],
-        "st.global.cs.v4.u32 [$0], {$1, $2, $3, $4};",
+        """
+        {
+            .reg .pred p16, p4;
+            .reg .u64 rem;
+            .reg .u32 hi;
+            and.b64 rem, $0, 15;
+            setp.eq.u64 p16, rem, 0;
+            @p16 st.global.cs.v4.u32 [$0], {$1, $2, $3, $4};
+            @p16 bra st_done;
+            and.b64 rem, $0, 3;
+            setp.eq.u64 p4, rem, 0;
+            @!p4 bra st_b16;
+            st.global.cs.u32 [$0], $1;
+            st.global.cs.u32 [$0+4], $2;
+            st.global.cs.u32 [$0+8], $3;
+            st.global.cs.u32 [$0+12], $4;
+            bra st_done;
+        st_b16:
+            st.global.cs.u16 [$0], $1;
+            shr.u32 hi, $1, 16;
+            st.global.cs.u16 [$0+2], hi;
+            st.global.cs.u16 [$0+4], $2;
+            shr.u32 hi, $2, 16;
+            st.global.cs.u16 [$0+6], hi;
+            st.global.cs.u16 [$0+8], $3;
+            shr.u32 hi, $3, 16;
+            st.global.cs.u16 [$0+10], hi;
+            st.global.cs.u16 [$0+12], $4;
+            shr.u32 hi, $4, 16;
+            st.global.cs.u16 [$0+14], hi;
+        st_done:
+        }
+        """,
         "l,r,r,r,r",
         has_side_effects=True,
         is_align_stack=False,
@@ -429,7 +526,7 @@ class _FusedPartial:
                     else:
                         local_sq_r += e_lo + e_hi
                 if const_expr(self.lagged):
-                    st_global_v4_u32(y_base + row_y_off, yw[0], yw[1], yw[2], yw[3])
+                    _st_global_v4_u32_safe(y_base + row_y_off, yw[0], yw[1], yw[2], yw[3])
             else:
                 for wd in cutlass.range_constexpr(4):
                     o0w[wd] = Uint32(0)
@@ -1192,7 +1289,7 @@ class _FusedFinalize:
                 if pack < total_packs:
                     byte_off = Int64(pack) * Int64(16)
                     yaddr = y_row_base + byte_off
-                    yw = ld_global_v4_u32(yaddr)
+                    yw = _ld_global_v4_u32_safe(yaddr)
                     outw = cute.make_rmem_tensor((4,), Uint32)
                     if norm_aligned:
                         if const_expr(norm.element_type == cutlass.BFloat16):
@@ -1239,7 +1336,7 @@ class _FusedFinalize:
                                 v0 * inv * w0,
                                 v1 * inv * w1,
                             )
-                    st_global_v4_u32(yaddr, outw[0], outw[1], outw[2], outw[3])
+                    _st_global_v4_u32_safe(yaddr, outw[0], outw[1], outw[2], outw[3])
 
         if const_expr(not self.lagged):
             cute.arch.sync_threads()
@@ -1282,9 +1379,12 @@ class _FusedFinalize:
                             r3_hi = u32_as_f32(pre_r3[wd] & Uint32(0xFFFF0000))
                             y_lo = _contract_four(p0, p1, p2, p3, r0_lo, r1_lo, r2_lo, r3_lo)
                             y_hi = _contract_four(p0, p1, p2, p3, r0_hi, r1_hi, r2_hi, r3_hi)
-                            yw_buf[chunk, wd] = _pack_bf16_pair(y_lo, y_hi)
+                            packed = _pack_bf16_pair(y_lo, y_hi)
+                            yw_buf[chunk, wd] = packed
                             if const_expr(self.fuse_norm):
-                                local_sq_y += y_lo * y_lo + y_hi * y_hi
+                                yb_lo = u32_as_f32(packed << Uint32(16))
+                                yb_hi = u32_as_f32(packed & Uint32(0xFFFF0000))
+                                local_sq_y += yb_lo * yb_lo + yb_hi * yb_hi
                     else:
                         r0w = _ld_global_cs_v4_u32(raddr)
                         r1w = _ld_global_cs_v4_u32(raddr + h_bytes)
@@ -1301,9 +1401,12 @@ class _FusedFinalize:
                             r3_hi = u32_as_f32(r3w[wd] & Uint32(0xFFFF0000))
                             y_lo = _contract_four(p0, p1, p2, p3, r0_lo, r1_lo, r2_lo, r3_lo)
                             y_hi = _contract_four(p0, p1, p2, p3, r0_hi, r1_hi, r2_hi, r3_hi)
-                            yw_buf[chunk, wd] = _pack_bf16_pair(y_lo, y_hi)
+                            packed = _pack_bf16_pair(y_lo, y_hi)
+                            yw_buf[chunk, wd] = packed
                             if const_expr(self.fuse_norm):
-                                local_sq_y += y_lo * y_lo + y_hi * y_hi
+                                yb_lo = u32_as_f32(packed << Uint32(16))
+                                yb_hi = u32_as_f32(packed & Uint32(0xFFFF0000))
+                                local_sq_y += yb_lo * yb_lo + yb_hi * yb_hi
                     if const_expr(not self.fuse_norm):
                         _st_global_cs_v4_u32(
                             y_row_base + byte_off,

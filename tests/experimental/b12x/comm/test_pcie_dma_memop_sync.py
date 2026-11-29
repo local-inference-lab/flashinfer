@@ -262,7 +262,8 @@ def test_dma_memop_wait_reset_100_graph_replays_varying_payload() -> None:
     from b12x.comm.pcie._cuda_ipc import CudaRTLibrary
 
     device = torch.device("cuda:0")
-    assert _dma_kernels.supports_stream_mem_ops(0)
+    if not _dma_kernels.supports_stream_mem_ops(0):
+        pytest.skip("stream memory ops unsupported on device 0")
     ipc = CudaRTLibrary()
     ipc.cudaSetDevice(0)
     launchers = _dma_kernels.compile_launchers(world_size=4, wire_mode="")
@@ -306,6 +307,7 @@ def test_dma_memop_wait_reset_100_graph_replays_varying_payload() -> None:
         kernels.dma_memop_barrier_sys()
 
     # Warmup then capture graph
+    main_stream.wait_stream(torch.cuda.current_stream(device))
     with torch.cuda.stream(main_stream):
         body()
     torch.cuda.synchronize(device)

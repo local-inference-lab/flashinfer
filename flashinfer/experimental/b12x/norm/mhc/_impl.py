@@ -730,6 +730,31 @@ def _validate_lagged_y_output(y, tensors):
         )
 
 
+def _has_cross_chunk_overlap(
+    outputs: tuple[torch.Tensor, ...],
+    token_inputs: tuple[torch.Tensor, ...],
+    shared_inputs: tuple[torch.Tensor | None, ...],
+) -> bool:
+    """Return True if chunking along tokens could clobber unread inputs or prior chunk outputs."""
+    for idx, out_buf in enumerate(outputs):
+        for other_out in outputs[idx + 1 :]:
+            if overlaps(out_buf, other_out):
+                return True
+        for shared_in in shared_inputs:
+            if shared_in is not None and overlaps(out_buf, shared_in):
+                return True
+        for tok_in in token_inputs:
+            if overlaps(out_buf, tok_in):
+                same_row_inplace = (
+                    out_buf.data_ptr() == tok_in.data_ptr()
+                    and out_buf.shape == tok_in.shape
+                    and out_buf.element_size() == tok_in.element_size()
+                )
+                if not same_row_inplace:
+                    return True
+    return False
+
+
 def _b12x_mhc_pre_impl(
     residual: torch.Tensor,
     fn: torch.Tensor,
@@ -989,6 +1014,11 @@ def _b12x_mhc_pre_impl(
         chunk_m = (
             _fused_l2_chunk_tokens(hidden_size)
             if _state.config.backend == "tf32_fused"
+            and not _has_cross_chunk_overlap(
+                (residual_out, y_out, post_out, comb_out),
+                (residual,),
+                (fn, hc_scale, hc_base, norm_weight, partials),
+            )
             else tokens
         )
         if tokens > chunk_m:
@@ -1360,6 +1390,11 @@ def _b12x_mhc_post_pre_impl(
         chunk_m = (
             _fused_l2_chunk_tokens(hidden_size)
             if _state.config.backend == "tf32_fused"
+            and not _has_cross_chunk_overlap(
+                (residual_out, y_out, post_out, comb_out),
+                (x, residual, prev_post, prev_comb),
+                (fn, fn_bf16, hc_scale, hc_base, norm_weight, partials),
+            )
             else tokens
         )
         if tokens > chunk_m:

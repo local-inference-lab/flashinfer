@@ -6,6 +6,7 @@ import torch
 from b12x.preparation import PreparationSession
 from b12x.preparation.types import PreparedCall
 from b12x.sequence import kda_prefill
+from ..conftest import require_b12x
 
 
 def _affine_scan_4(init_state, A_list, B_list, *, bf16_transfer=False):
@@ -32,6 +33,7 @@ def _affine_scan_4(init_state, A_list, B_list, *, bf16_transfer=False):
     (0, False, False),
 ])
 def test_kda_segment_parallel_matches_sequential(live_tokens, fresh, bf16_transfer):
+    require_b12x()
     device = torch.device("cuda:0")
     torch.manual_seed(42 + live_tokens)
     total_tokens = 4096
@@ -157,6 +159,7 @@ def test_kda_segment_parallel_matches_sequential(live_tokens, fresh, bf16_transf
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 def test_kda_segment_parallel_nonconvergent_multiwindow_and_dropped_qk():
     """Multi-window linear workspace keeps all prepared tiles intact past window 0."""
+    require_b12x()
     from b12x.sequence.kda_prefill._tuning import KdaPrefillConfig
 
     device = torch.device("cuda:0")
@@ -280,6 +283,7 @@ def test_kda_segment_parallel_nonconvergent_multiwindow_and_dropped_qk():
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 def test_kda_segment_parallel_cuda_graph_replay():
     """Windowed 2-stream segment_summarize + segment_finalize captures and replays cleanly."""
+    require_b12x()
     from b12x.sequence.kda_prefill._tuning import KdaPrefillConfig
 
     device = torch.device("cuda:0")

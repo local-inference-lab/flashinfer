@@ -39,17 +39,19 @@ from b12x.norm.mhc._fused_ar_nonlagged import (
 )
 
 
-def _sm120_required():
+def _sm120_required(device: torch.device | None = None):
     if not torch.cuda.is_available():
         pytest.skip("CUDA required")
-    major, _ = torch.cuda.get_device_capability()
-    if major < 12:
-        pytest.skip("SM120+ required for fused non-lagged AllReduce + mHC")
+    from flashinfer.utils import is_sm12x_supported
+
+    target = torch.device("cuda:0") if device is None else device
+    if not is_sm12x_supported(target):
+        pytest.skip(f"SM12x required for fused non-lagged AllReduce + mHC on {target}")
 
 
 def _encode_lamport_bf16(tensor: torch.Tensor) -> torch.Tensor:
-    u16 = tensor.contiguous().view(torch.uint16)
-    encoded = torch.where(u16 == 0, torch.full_like(u16, 0x8000), u16)
+    i16 = tensor.contiguous().view(torch.int16)
+    encoded = torch.where(i16 == 0, torch.full_like(i16, -32768), i16)
     return encoded.view(torch.uint8).reshape(-1)
 
 
@@ -259,6 +261,7 @@ def test_nonlagged_allreduce_mhc_simulated_tp2(tokens: int, has_addend: bool):
         y.float().flatten(), ref_y.float().flatten(), dim=0
     ).item()
     assert y_cos > 0.9999
+    torch.testing.assert_close(y.float(), ref_y.float(), rtol=2e-2, atol=2e-2)
 
 
 @pytest.mark.parametrize("hidden", [4096, 5120, 7168])
@@ -377,6 +380,7 @@ def test_nonlagged_allreduce_mhc_geometries_and_unaligned_weights(
         y.float().flatten(), ref_y.float().flatten(), dim=0
     ).item()
     assert y_cos > 0.9999
+    torch.testing.assert_close(y.float(), ref_y.float(), rtol=2e-2, atol=2e-2)
 
 
 def test_nonlagged_allreduce_mhc_cuda_graph_replay():
@@ -592,11 +596,17 @@ def _live_tp_worker(rank: int, world_size: int, port: int):
             ).item()
             > 0.9999
         )
+        torch.testing.assert_close(
+            y_plain.float(), ref_p[3].float(), rtol=2e-2, atol=2e-2
+        )
         assert (
             torch.nn.functional.cosine_similarity(
                 y_add.float().flatten(), ref_a[3].float().flatten(), dim=0
             ).item()
             > 0.9999
+        )
+        torch.testing.assert_close(
+            y_add.float(), ref_a[3].float(), rtol=2e-2, atol=2e-2
         )
 
         # CUDA graph capture + 20 replays across alternating Lamport slots
@@ -614,11 +624,17 @@ def _live_tp_worker(rank: int, world_size: int, port: int):
         torch.cuda.synchronize()
         torch.testing.assert_close(out_plain, ref_p[0], rtol=1e-2, atol=8e-3)
         torch.testing.assert_close(out_add, ref_a[0], rtol=1e-2, atol=8e-3)
+        torch.testing.assert_close(
+            y_plain.float(), ref_p[3].float(), rtol=2e-2, atol=2e-2
+        )
         assert (
             torch.nn.functional.cosine_similarity(
                 y_add.float().flatten(), ref_a[3].float().flatten(), dim=0
             ).item()
             > 0.9999
+        )
+        torch.testing.assert_close(
+            y_add.float(), ref_a[3].float(), rtol=2e-2, atol=2e-2
         )
     finally:
         if rt is not None:
@@ -631,8 +647,9 @@ def _live_tp_worker(rank: int, world_size: int, port: int):
     reason="Set B12X_RUN_PCIE_ONESHOT_TEST=1 on a multi-GPU SM120 host to run live TP test",
 )
 def test_nonlagged_allreduce_mhc_live_pcie_tp2():
-    _sm120_required()
+    _sm120_required(torch.device("cuda:0"))
     if torch.cuda.device_count() < 2:
         pytest.skip("At least 2 CUDA GPUs required")
+    _sm120_required(torch.device("cuda:1"))
     port = _find_free_port()
     mp.spawn(_live_tp_worker, args=(2, port), nprocs=2, join=True)

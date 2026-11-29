@@ -6,11 +6,11 @@ from b12x.moe._fused_sigmoid_router import (
     fused_router_scratch_shape,
 )
 from b12x.moe._shared.routing import route_topk
+from ..conftest import require_b12x
 
 
 def _require_cuda():
-    if not torch.cuda.is_available():
-        pytest.skip("CUDA required")
+    require_b12x()
 
 
 @pytest.mark.parametrize("rows", [1, 2, 4, 5, 8, 16])

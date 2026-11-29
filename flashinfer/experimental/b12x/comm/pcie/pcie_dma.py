@@ -368,7 +368,9 @@ class PCIeDmaAllReduce:
             # zero-SM stream-memop mode; kept outside zero-initialized peer storage
             # so exported checkpoints retain the constant value 1 across reload.
             self._const_one = torch.ones(1, dtype=torch.int32, device=self.device)
-            self._use_memop_sync = _env_memop_sync(self.device.index or 0)
+            self._use_memop_sync = _env_memop_sync(
+                self.device.index or 0
+            ) and self._fp8 not in ("a2a", "i8_a2a", "mx_a2a")
             self._copy_stream = _create_high_priority_stream(self.device)
             self._flag_stream = _create_high_priority_stream(self.device)
             # Separate CE/flag streams for the a2a broadcast phase (so allgather
@@ -1835,11 +1837,13 @@ class PCIeDmaAllReduce:
             self._kernels.dma_set_flag(flag, self._send_counter_ptr(slot))
             use_memop = getattr(self, "_use_memop_sync", False)
             if use_memop:
-                # Probe the 1 -> 0 stream-memop path while the priming slot is
-                # set to 1, then restore it to 1 for the SM wait_flag probe.
-                self._kernels.dma_memop_wait_reset((flag,))
+                # Probe the 1 -> 0 stream-memop path on a dedicated word inside
+                # the priming slot so repeat priming stays idempotent and does
+                # not interfere with the monotonic SM counter at flag + 0.
+                memop_flag = flag + 8
+                self._kernels.dma_copy(memop_flag, self._const_one.data_ptr(), 4)
+                self._kernels.dma_memop_wait_reset((memop_flag,))
                 self._kernels.dma_memop_barrier_sys()
-                self._kernels.dma_copy(flag, self._const_one.data_ptr(), 4)
             self._kernels.dma_wait_flag(flag, self._wait_counter_ptr(slot))
             scratch = flag + 16
             self._kernels.dma_copy(scratch, scratch, 16)
