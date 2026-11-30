@@ -31,7 +31,13 @@ def _dtypes(query: RoceQuery) -> tuple[torch.dtype, ...]:
 @program_cache(scope="preparation")
 def compile_roce(payload, ordinal: int):
     """Resolve exactly the all-reduce/all-gather launchers in a declaration."""
-    from . import _allgather_cute, _scatter_gather_cute, _twoshot_cute, _varlen_cute
+    from . import (
+        _allgather_cute,
+        _ring2_cute,
+        _scatter_gather_cute,
+        _twoshot_cute,
+        _varlen_cute,
+    )
     from ._oneshot_cute import get_launcher
     from .roce_oneshot import _DTYPE_NAMES
 
@@ -51,6 +57,12 @@ def compile_roce(payload, ordinal: int):
             dtype: get_launcher(_DTYPE_NAMES[dtype], *common)
             for dtype in _dtypes(query)
         }
+        if bool(setup.get("ring2", False)) and query.world_size == 4:
+            for dtype in _dtypes(query):
+                if dtype == torch.bfloat16:
+                    programs[("ring2", dtype)] = _ring2_cute.get_launcher(
+                        _DTYPE_NAMES[dtype], *common
+                    )
         programs["gather"] = _allgather_cute.get_launcher(*common)
         max_chunks = int(setup.get("pipe_chunks", 0))
         if max_chunks:
@@ -102,9 +114,19 @@ class _PreparedRoce:
     scatter_gather_launchers: dict[tuple[str, torch.dtype], object] = field(
         default_factory=dict
     )
+    # dtype -> launcher of the 4-rank closed-ring two-step split-buffer all-reduce.
+    ring2_launchers: dict[torch.dtype, object] = field(default_factory=dict)
 
-    def all_reduce(self, inp: torch.Tensor, *, out: torch.Tensor | None = None):
-        return self.runtime._run_prepared_all_reduce(inp, prepared=self, out=out)
+    def all_reduce(
+        self,
+        inp: torch.Tensor,
+        *,
+        out: torch.Tensor | None = None,
+        addend: torch.Tensor | None = None,
+    ):
+        return self.runtime._run_prepared_all_reduce(
+            inp, prepared=self, out=out, addend=addend
+        )
 
     def reduce_scatter(self, inp: torch.Tensor, *, out: torch.Tensor | None = None):
         return self.runtime._run_prepared_reduce_scatter(inp, prepared=self, out=out)
@@ -112,8 +134,16 @@ class _PreparedRoce:
     def gather_shards(self, inp: torch.Tensor, *, out: torch.Tensor | None = None):
         return self.runtime._run_prepared_gather_shards(inp, prepared=self, out=out)
 
-    def all_gather(self, inp: torch.Tensor, *, out: torch.Tensor | None = None):
-        return self.runtime._run_prepared_all_gather(inp, prepared=self, dim=0, out=out)
+    def all_gather(
+        self,
+        inp: torch.Tensor,
+        *,
+        out: torch.Tensor | None = None,
+        gate: torch.Tensor | None = None,
+    ):
+        return self.runtime._run_prepared_all_gather(
+            inp, prepared=self, dim=0, out=out, gate=gate
+        )
 
     def all_gather_varlen(
         self,
@@ -237,6 +267,11 @@ def plan(
                 for key, value in programs.items()
                 if isinstance(key, tuple) and key[0] in _scatter_gather_operations()
             },
+            {
+                key[1]: value
+                for key, value in programs.items()
+                if isinstance(key, tuple) and key[0] == "ring2"
+            },
         )
 
     return Plan(
@@ -281,6 +316,10 @@ def query_from_runtime(
                 "varlen_chunks": runtime._layout.varlen_max_chunks
                 if runtime.max_varlen_bytes
                 else 0,
+                # 4-rank closed-ring two-step split-buffer all-reduce support.
+                "ring2": bool(
+                    runtime.world_size == 4 and runtime.ring and not runtime.ring_open
+                ),
             }
         ),
     )

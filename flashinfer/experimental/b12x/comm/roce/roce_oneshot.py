@@ -40,7 +40,13 @@ import torch
 import torch.distributed as dist
 from torch.distributed import ProcessGroup
 
-from . import _allgather_cute, _scatter_gather_cute, _twoshot_cute, _varlen_cute
+from . import (
+    _allgather_cute,
+    _ring2_cute,
+    _scatter_gather_cute,
+    _twoshot_cute,
+    _varlen_cute,
+)
 from ._oneshot_cute import PACK_BYTES, get_launcher
 from ._proxy import MAX_LANES, Layout, Proxy, load as _load_proxy_library
 from ._routes import MAX_RAILS, local_endpoints, plan_routes, relay_plan
@@ -419,14 +425,18 @@ class RoceOneshotAllReduce:
             # counters use the launch grid as their modulus.
             # The two-shot path appends a staged and a reduced counter per chunk
             # and its own tail counter for its fixed grid; the variable-length
-            # all-gather then a staged counter per chunk and a tail counter.
+            # all-gather then a staged counter per chunk and a tail counter;
+            # the 4-rank two-step ring appends step1_ready, step2_ready, and a
+            # step-2 staging counter per power-of-two grid size.
             self._counters = torch.zeros(
                 2
                 + 2 * self._counter_classes
                 + 2 * self._layout.max_chunks
                 + 1
                 + self._layout.varlen_max_chunks
-                + 1,
+                + 1
+                + 2
+                + self._counter_classes,
                 dtype=torch.int32,
                 device=self.device,
             )
@@ -458,6 +468,11 @@ class RoceOneshotAllReduce:
         self._varlen_counter_address = self._pipe_counter_address + 4 * (
             2 * self._layout.max_chunks + 1
         )
+        self._ring2_step1_ready_address = self._varlen_counter_address + 4 * (
+            self._layout.varlen_max_chunks + 1
+        )
+        self._ring2_step2_ready_address = self._ring2_step1_ready_address + 4
+        self._ring2_stage2_counter_base = self._ring2_step2_ready_address + 4
 
         error: Optional[str] = None
         try:
@@ -668,6 +683,20 @@ class RoceOneshotAllReduce:
             and nbytes <= self.pipe_bytes
         )
 
+    def _supports_ring2(self) -> bool:
+        """True when this runtime is a 4-rank closed ring supporting 2-step all-reduce."""
+        return self.world_size == 4 and self.ring and not self.ring_open
+
+    def _uses_ring2(self, dtype: torch.dtype, nbytes: int) -> bool:
+        """True when an all-reduce of ``dtype`` and ``nbytes`` takes the 2-step ring path."""
+        return (
+            self._supports_ring2()
+            and dtype == torch.bfloat16
+            and not self._uses_pipe(nbytes)
+            and 0 < nbytes <= self._slot_bytes
+            and nbytes % (2 * PACK_BYTES) == 0
+        )
+
     def _pipe_geometry(self, nbytes: int) -> tuple[int, int]:
         """(chunk_packs, chunks) splitting each shard of an ``nbytes`` message."""
         shard = -(-(nbytes // PACK_BYTES) // self.world_size)
@@ -743,6 +772,11 @@ class RoceOneshotAllReduce:
         tail = self._epoch_address + 4 * (1 + self._counter_classes + counter_class)
         return stage, tail
 
+    def _ring2_stage2_counter_address(self, blocks: int) -> int:
+        """Step-2 staging counter address for one power-of-two grid size."""
+        counter_class = int(blocks).bit_length() - 1
+        return self._ring2_stage2_counter_base + 4 * counter_class
+
     def _prepare_resources(
         self,
         dtypes: Sequence[torch.dtype] = (torch.bfloat16,),
@@ -761,6 +795,8 @@ class RoceOneshotAllReduce:
         with torch.cuda.device(self.device):
             for dtype in dtypes:
                 get_launcher(*self._launcher_key(dtype))
+                if self._supports_ring2() and dtype == torch.bfloat16:
+                    _ring2_cute.get_launcher(*self._launcher_key(dtype))
                 if self.pipe_bytes:
                     _twoshot_cute.get_launcher(*self._twoshot_launcher_key(dtype))
                     for operation in _scatter_gather_cute.OPERATIONS:
@@ -781,6 +817,7 @@ class RoceOneshotAllReduce:
         inp: torch.Tensor,
         *,
         out: Optional[torch.Tensor] = None,
+        addend: Optional[torch.Tensor] = None,
         stream: object = None,
         channel_id: Optional[str] = None,
         peer_input_ptrs: Optional[Sequence[int]] = None,
@@ -794,7 +831,7 @@ class RoceOneshotAllReduce:
         if prepared.runtime is not self:
             raise ValueError("RoCE plan belongs to another runtime")
         return self._run_prepared_all_reduce(
-            inp, prepared=prepared, out=out, stream=stream
+            inp, prepared=prepared, out=out, addend=addend, stream=stream
         )
 
     def _run_prepared_all_reduce(
@@ -803,6 +840,7 @@ class RoceOneshotAllReduce:
         *,
         prepared: object,
         out: Optional[torch.Tensor] = None,
+        addend: Optional[torch.Tensor] = None,
         stream: object = None,
     ) -> torch.Tensor:
         """Run a materialized launcher during priming or once the plan is published."""
@@ -820,6 +858,15 @@ class RoceOneshotAllReduce:
             ):
                 raise ValueError(
                     "out must be a contiguous tensor on the input's device matching the input"
+                )
+            if addend is not None and (
+                addend.shape != inp.shape
+                or addend.dtype != inp.dtype
+                or addend.device != inp.device
+                or not addend.is_contiguous()
+            ):
+                raise ValueError(
+                    "addend must be a contiguous tensor on the input's device matching the input"
                 )
             self._launcher_key(inp.dtype)
             nbytes = inp.numel() * inp.element_size()
@@ -841,14 +888,65 @@ class RoceOneshotAllReduce:
                     ) from exc
                 if out is None:
                     out = torch.empty_like(inp)
+                ring2_launcher = getattr(prepared, "ring2_launchers", {}).get(inp.dtype)
                 if self._uses_pipe(nbytes):
-                    self._launch_twoshot(inp, out, nbytes, prepared, capturing)
-                else:
+                    src = inp if addend is None else inp + addend
+                    self._launch_twoshot(src, out, nbytes, prepared, capturing)
+                elif self._uses_ring2(inp.dtype, nbytes) and ring2_launcher is not None:
                     self._order_stream(capturing)
                     src = inp
                     if inp.data_ptr() % PACK_BYTES != 0:
                         src = self._aligned_scratch(0, inp)
                         src.copy_(inp)
+                    dst = (
+                        out
+                        if out.data_ptr() % PACK_BYTES == 0
+                        else self._aligned_scratch(1, out)
+                    )
+                    if addend is None:
+                        addend_ptr = src.data_ptr()
+                        has_addend = 0
+                    elif addend.data_ptr() % PACK_BYTES == 0:
+                        addend_ptr = addend.data_ptr()
+                        has_addend = 1
+                    else:
+                        src = inp + addend
+                        addend_ptr = src.data_ptr()
+                        has_addend = 0
+                    grid_blocks = 1 if nbytes <= 16384 else min(4, self._blocks)
+                    stage1_counter, tail_counter = self._counter_addresses(grid_blocks)
+                    stage2_counter = self._ring2_stage2_counter_address(grid_blocks)
+                    ring2_launcher(
+                        src.data_ptr(),
+                        addend_ptr,
+                        dst.data_ptr(),
+                        has_addend,
+                        nbytes // PACK_BYTES,
+                        nbytes,
+                        self._recv_base,
+                        self._flag_base,
+                        self._send_base,
+                        self._ctrl_base,
+                        self._slot_bytes,
+                        self._epoch_address,
+                        stage1_counter,
+                        stage2_counter,
+                        tail_counter,
+                        self._ring2_step1_ready_address,
+                        self._ring2_step2_ready_address,
+                        self._poison_address,
+                        self.spin_limit,
+                        grid_blocks,
+                    )
+                    if dst is not out:
+                        out.copy_(dst)
+                else:
+                    self._order_stream(capturing)
+                    src = inp if addend is None else inp + addend
+                    if src.data_ptr() % PACK_BYTES != 0:
+                        aligned = self._aligned_scratch(0, src)
+                        aligned.copy_(src)
+                        src = aligned
                     dst = (
                         out
                         if out.data_ptr() % PACK_BYTES == 0
@@ -1328,6 +1426,7 @@ class RoceOneshotAllReduce:
         *,
         dim: int = -1,
         out: Optional[torch.Tensor] = None,
+        gate: Optional[torch.Tensor] = None,
         stream: object = None,
         plan,
     ) -> torch.Tensor:
@@ -1338,7 +1437,7 @@ class RoceOneshotAllReduce:
         if prepared.runtime is not self:
             raise ValueError("RoCE plan belongs to another runtime")
         return self._run_prepared_all_gather(
-            inp, prepared=prepared, dim=dim, out=out, stream=stream
+            inp, prepared=prepared, dim=dim, out=out, gate=gate, stream=stream
         )
 
     def _run_prepared_all_gather(
@@ -1348,6 +1447,7 @@ class RoceOneshotAllReduce:
         prepared: object,
         dim: int = -1,
         out: Optional[torch.Tensor] = None,
+        gate: Optional[torch.Tensor] = None,
         stream: object = None,
     ) -> torch.Tensor:
         """Run a materialized gather launcher during priming or once the plan is published."""
@@ -1367,6 +1467,16 @@ class RoceOneshotAllReduce:
                 raise ValueError(
                     "out must be a contiguous tensor on the input's device of the gathered shape"
                 )
+            if gate is not None and (
+                gate.device != self.device
+                or gate.dtype != torch.int32
+                or gate.numel() != 1
+                or not gate.is_contiguous()
+            ):
+                raise ValueError(
+                    "gate must be a contiguous single-element int32 tensor on the runtime's device"
+                )
+            gate_address = 0 if gate is None else gate.data_ptr()
             context = (
                 torch.cuda.stream(stream) if stream is not None else _nullcontext()
             )
@@ -1393,6 +1503,7 @@ class RoceOneshotAllReduce:
                         out.data_ptr(),
                         nbytes,
                         row_packs,
+                        gate_address=gate_address,
                     )
                     self._mark_stream(capturing)
                     return out
@@ -1410,6 +1521,7 @@ class RoceOneshotAllReduce:
                     gathered.data_ptr(),
                     padded,
                     padded // PACK_BYTES,
+                    gate_address=gate_address,
                 )
                 stacked = (
                     gathered.view(self.world_size, padded)[:, :nbytes]
@@ -1456,6 +1568,8 @@ class RoceOneshotAllReduce:
         output_address: int,
         nbytes: int,
         row_packs: int,
+        *,
+        gate_address: int = 0,
     ) -> None:
         """Launch an already prepared all-gather kernel."""
         # Same size-aware geometry as the all-reduce: a small shard (top-k
@@ -1481,6 +1595,7 @@ class RoceOneshotAllReduce:
             self._poison_address,
             self.spin_limit,
             grid_blocks,
+            gate_address,
         )
         if not torch.cuda.is_current_stream_capturing():
             self.check_health()
