@@ -149,6 +149,11 @@ class P8SmallMPhase2Kernel(P8W4A8MaterializedPhase2Kernel):
     p8_use_pdl = False
     tile_m = 16
     p8_intermediate = 512
+    p8_hidden = 4096
+    p8_experts = 288
+    trellis_alphabet = "e4m3"
+    csf_inline = False
+    csf_reader = None
     source_tile_m = 16
     mma_m_blocks = 1
     owned_row_groups = 4
@@ -322,7 +327,7 @@ class P8SmallMPhase2Kernel(P8W4A8MaterializedPhase2Kernel):
     ) -> cutlass.Float32:
         """Apply shared down svh after output H128 and before route sum."""
 
-        down_svh_base = Int32(4096 + 288 * 3 * self.p8_intermediate)
+        down_svh_base = Int32(self.p8_hidden + self.p8_experts * 3 * self.p8_intermediate)
         return value * scale_component[down_svh_base + output_col].to(cutlass.Float32)
 
     @cute.jit
@@ -523,20 +528,40 @@ class P8SmallMPhase2Kernel(P8W4A8MaterializedPhase2Kernel):
                 8,
             )
             if cutlass.const_expr(self.trellis_scaled):
-                packed_tile = output_tile >> Int32(1)
-                packed_half = output_tile & Int32(1)
-                b_tile = (
-                    expert_idx * packed_output_tiles + packed_tile
-                ) * intermediate_tiles + intermediate_slice
-                sfb_word_base = Int64(b_tile) << Int64(8)
-                if tid < Int32(32):
-                    src_word = sfb_word_base + Int64(
-                        (packed_half << Int32(7)) + (tid << Int32(2))
-                    )
-                    cp_async4_shared_global(
-                        sfb_base + (tid << Int32(4)),
-                        get_ptr_as_int64(down_sfb_rp, src_word),
-                    )
+                if cutlass.const_expr(self.csf_inline):
+                    if tid < Int32(32):
+                        down_grp = (
+                            output_tile
+                            * Int32(self.csf_reader.plane.storage.column_groups)
+                            + intermediate_slice
+                        )
+                        self.csf_reader.stage_compressed(
+                            down_sfb_rp.iterator,
+                            expert_idx,
+                            down_grp,
+                            cute.make_ptr(
+                                cutlass.Uint8,
+                                sfb_base,
+                                cute.AddressSpace.smem,
+                                assumed_align=16,
+                            ),
+                            tid,
+                        )
+                else:
+                    packed_tile = output_tile >> Int32(1)
+                    packed_half = output_tile & Int32(1)
+                    b_tile = (
+                        expert_idx * packed_output_tiles + packed_tile
+                    ) * intermediate_tiles + intermediate_slice
+                    sfb_word_base = Int64(b_tile) << Int64(8)
+                    if tid < Int32(32):
+                        src_word = sfb_word_base + Int64(
+                            (packed_half << Int32(7)) + (tid << Int32(2))
+                        )
+                        cp_async4_shared_global(
+                            sfb_base + (tid << Int32(4)),
+                            get_ptr_as_int64(down_sfb_rp, src_word),
+                        )
 
     @cute.jit
     def _run_k_loop_fc2_fixed_rate(
@@ -779,6 +804,25 @@ class P8SmallMPhase2Kernel(P8W4A8MaterializedPhase2Kernel):
                 cute.arch.cp_async_wait_group(1)
                 cute.arch.fence_proxy("async.shared", space="cta")
                 cute.arch.sync_threads()
+            if cutlass.const_expr(self.csf_inline):
+                if warp_idx == Int32(0):
+                    down_grp = (
+                        output_tile
+                        * Int32(self.csf_reader.plane.storage.column_groups)
+                        + intermediate_slice
+                    )
+                    self.csf_reader.expand_compressed(
+                        down_sfb_rp.iterator,
+                        down_grp,
+                        cute.make_ptr(
+                            cutlass.Uint8,
+                            sfb_base,
+                            cute.AddressSpace.smem,
+                            assumed_align=16,
+                        ),
+                        lane,
+                    )
+                cute.arch.sync_threads()
             sf_row = (lane & Int32(1)) << Int32(3)
             if cutlass.const_expr(grouped_compact):
                 sf_row = q + ((lane & Int32(1)) << Int32(3))
@@ -850,6 +894,7 @@ class P8SmallMPhase2Kernel(P8W4A8MaterializedPhase2Kernel):
                     tr_s2_b,
                     tr_from_hi,
                     rate_code_const,
+                    alphabet=self.trellis_alphabet,
                 )
                 f00 = facc[0][0]
                 d0, d1, d2, d3 = mxfp8_mma_m16n8k32_f32_e4m3(
@@ -905,6 +950,7 @@ class P8SmallMPhase2Kernel(P8W4A8MaterializedPhase2Kernel):
                         tr_s2_b,
                         tr_from_hi,
                         rate_code_const,
+                        alphabet=self.trellis_alphabet,
                     )
                 )
                 f10 = facc[0][2]
@@ -1280,6 +1326,7 @@ class P8SmallMPhase2Kernel(P8W4A8MaterializedPhase2Kernel):
                                     tr_s2,
                                     rate_code,
                                     self.trellis_tile_u32 >= 32,
+                                    alphabet=self.trellis_alphabet,
                                 )
                             else:
                                 tr_b0 = (Int32(kb * 16) + tr_n16) * staged_tile_u32
@@ -1294,6 +1341,7 @@ class P8SmallMPhase2Kernel(P8W4A8MaterializedPhase2Kernel):
                                         tr_s2,
                                         self.trellis_symbol_bits,
                                         self.trellis_operands_per_symbol,
+                                        alphabet=self.trellis_alphabet,
                                     )
                                 )
                             b0_arr[th * 2] = d_lo0

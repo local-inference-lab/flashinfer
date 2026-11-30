@@ -461,7 +461,7 @@ class P8DecodePrologueRP2Kernel:
     """
 
     threads_per_cta = 128
-    shared_words = 1024
+    shared_words = 1536
     rp2_stride = 192
 
     @cute.jit
@@ -955,7 +955,7 @@ class P8GroupedM16PrologueKernel:
     """
 
     threads_per_cta = 128
-    shared_words = 1024
+    shared_words = 1536
 
     @cute.jit
     def __call__(
@@ -1140,8 +1140,8 @@ class P8GroupedM16PrologueKernel:
             num_routes = Int32(topk_ids.shape[0])
             num_experts = Int32(expert_tile_base.shape[0]) - Int32(1)
             s_count_base = smem_base
-            s_tile_base = smem_base + Int32(1280)
-            s_cursor_base = smem_base + Int32(2560)
+            s_tile_base = smem_base + Int32(2048)
+            s_cursor_base = smem_base + Int32(4096)
             i_init = tid
             while i_init <= num_experts:
                 st_shared_u32(s_count_base + (i_init << Int32(2)), Uint32(0))
@@ -1580,7 +1580,7 @@ class P8GroupedM64PrologueKernel:
         @cute.struct
         class Storage:
             words: cute.struct.Align[
-                cute.struct.MemRange[cutlass.Uint32, 320], 16
+                cute.struct.MemRange[cutlass.Uint32, 512], 16
             ]
 
         storage = smem.allocate(Storage)
@@ -1641,14 +1641,14 @@ class P8GroupedM64PrologueKernel:
         @cute.struct
         class Storage:
             words: cute.struct.Align[
-                cute.struct.MemRange[cutlass.Uint32, 1280], 16
+                cute.struct.MemRange[cutlass.Uint32, 2048], 16
             ]
 
         storage = smem.allocate(Storage)
         s_rc = shared_ptr_to_u32(storage.words.data_ptr())
-        s_tile_base = s_rc + Int32(1280)
-        s_local_cnt = s_tile_base + Int32(1280)
-        s_local_cur = s_local_cnt + Int32(1280)
+        s_tile_base = s_rc + Int32(2048)
+        s_local_cnt = s_tile_base + Int32(2048)
+        s_local_cur = s_local_cnt + Int32(2048)
 
         e_init = tid
         while e_init < num_experts:
@@ -2004,8 +2004,26 @@ class P8DynamicKernelBackend(MoEDynamicKernelBackend):
             self.p8_m16_phase1_kernel.p8_intermediate = int(
                 self.materialized_phase1_kernel.p8_intermediate
             )
+            self.p8_m16_phase1_kernel.p8_hidden = int(
+                getattr(self.materialized_phase1_kernel, "p8_hidden", 4096)
+            )
+            self.p8_m16_phase1_kernel.p8_experts = int(
+                getattr(self.materialized_phase1_kernel, "p8_experts", 288)
+            )
+            self.p8_m16_phase1_kernel.trellis_alphabet = str(
+                getattr(self.materialized_phase1_kernel, "trellis_alphabet", "e4m3")
+            )
             self.p8_m16_phase2_kernel.p8_intermediate = int(
                 self.materialized_phase2_kernel.p8_intermediate
+            )
+            self.p8_m16_phase2_kernel.p8_hidden = int(
+                getattr(self.materialized_phase2_kernel, "p8_hidden", 4096)
+            )
+            self.p8_m16_phase2_kernel.p8_experts = int(
+                getattr(self.materialized_phase2_kernel, "p8_experts", 288)
+            )
+            self.p8_m16_phase2_kernel.trellis_alphabet = str(
+                getattr(self.materialized_phase2_kernel, "trellis_alphabet", "e4m3")
             )
             self.p8_m16_phase2_kernel.strip_reduce = bool(
                 getattr(self.materialized_phase2_kernel, "strip_reduce", False)
@@ -2754,6 +2772,14 @@ class P8DynamicKernelBackend(MoEDynamicKernelBackend):
             self.materialized_phase1_kernel = P8NarrowFC1Kernel(
                 self.p8_fc1_tile_n, trellis_bits=self.trellis_layout_rate
             )
+        for _sub in (
+            self.materialized_phase1_kernel,
+            self.materialized_phase2_kernel,
+            getattr(self, "p8_m16_phase1_kernel", None),
+            getattr(self, "p8_m16_phase2_kernel", None),
+        ):
+            if _sub is not None:
+                _sub.num_topk = self.num_topk
         if self.p8_small_m and self.p8_scale_sandwich:
             # Constructor invariant for the exact M1 boundary.  Keep this
             # fail-closed because falling back to the monolithic FC1 changes

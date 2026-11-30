@@ -404,6 +404,7 @@ class TrellisMxP8Contract:
     swiglu_limit: float = _SWIGLU_LIMIT
     swiglu_clamp_after_silu: bool = False
     codebook: str = "procedural_npk"
+    alphabet: str = "e4m3"
     scale_format: str = "e8m0_k32"
 
     def computation(self) -> dict[str, object]:
@@ -421,6 +422,7 @@ class TrellisMxP8Contract:
             "swiglu_limit": float(self.swiglu_limit),
             "swiglu_clamp_after_silu": bool(self.swiglu_clamp_after_silu),
             "codebook": self.codebook,
+            "alphabet": self.alphabet,
             "scale_format": self.scale_format,
         }
 
@@ -512,11 +514,13 @@ _RUNTIME_SETTINGS = (
     "topk",
     "trellis_bits",
     "rate_set",
+    "alphabet",
     "swiglu_limit",
     "full_coupled",
     "deterministic_output",
     "debug_capture",
     "compact_scale_storage",
+    "csf_inline_scales",
 )
 _MISSING = object()
 
@@ -941,13 +945,47 @@ def _verify_contents(
 
     tensors = {name: _launch_tensor(runtime, name, device) for name in _RUNTIME_TENSORS}
     compact_scales = bool(getattr(runtime, "compact_scale_storage", False))
+    csf_inline = bool(getattr(runtime, "csf_inline_scales", False))
     if bool(getattr(runtime, "per_expert_rates", False)):
         _same_bytes("w13_stream", tensors["w13_stream"], record.w13)
         _same_bytes("w2_stream", tensors["w2_stream"], record.w2)
     else:
         _same_extent("w13_stream", tensors["w13_stream"], record.w13)
         _same_extent("w2_stream", tensors["w2_stream"], record.w2)
-    if compact_scales:
+    if csf_inline:
+        _require(
+            _TensorIdentity.of(tensors["w13_scale_mx"]).extent()
+            == _TensorIdentity.of(tensors["w13_sfb"]).extent()
+            and _TensorIdentity.of(tensors["w2_scale_mx"]).extent()
+            == _TensorIdentity.of(tensors["w2_sfb"]).extent(),
+            "the P8 runtime's csf_inline_scales requires w13_scale_mx and "
+            "w2_scale_mx to alias w13_sfb and w2_sfb",
+        )
+        for p_attr, t_name in (
+            ("w13_csf_payload", "w13_sfb"),
+            ("w2_csf_payload", "w2_sfb"),
+        ):
+            payload = getattr(runtime, p_attr, None)
+            _require(
+                payload is not None and hasattr(payload, "storage"),
+                f"csf_inline_scales requires runtime.{p_attr}",
+            )
+            _same_bytes(t_name, tensors[t_name], payload.storage)
+        if repack:
+            _same_bytes("w13_sfb", tensors["w13_sfb"], record.w13_sfb)
+            _same_bytes("w2_sfb", tensors["w2_sfb"], record.w2_sfb)
+            _same_bytes(
+                "scale_component_packed",
+                tensors["scale_component_packed"],
+                record.intermediate_rotations,
+            )
+        else:
+            _same_bytes(
+                "scale_component_packed",
+                tensors["scale_component_packed"],
+                _packed_boundary(record),
+            )
+    elif compact_scales:
         _require(
             _TensorIdentity.of(tensors["w13_scale_mx"]).extent()
             == _TensorIdentity.of(tensors["w13_sfb"]).extent()
@@ -1073,6 +1111,7 @@ def attach_trellismx_p8_runtime(
         if hasattr(runtime, "rate_set")
         else (f"k{int(record.trellis_bits)}",)
     )
+    runtime_alphabet = str(getattr(runtime, "alphabet", "e4m3"))
     contract = TrellisMxP8Contract(
         device=device,
         num_experts=impl.num_experts,
@@ -1081,6 +1120,7 @@ def attach_trellismx_p8_runtime(
         top_k=int(_attribute(runtime, "topk")),
         bits=int(record.trellis_bits),
         rate_set=runtime_rate_set,
+        alphabet=runtime_alphabet,
     )
     _require(
         torch.device(_attribute(runtime, "device")) == device,
@@ -1131,24 +1171,37 @@ def attach_trellismx_p8_runtime(
     # full-coupled runtime, the unreferenced logical UE8M0 planes and unpacked
     # rotation matrix also alias the runtime's repacked SFB and packed boundary
     # storage so no duplicate device allocations remain resident.
-    adopted = {
-        name: _adopt(name, tensors[name], getattr(record, name))
-        for name in ("w13_sfb", "w2_sfb")
-    }
-    if bool(getattr(runtime, "per_expert_rates", False)):
-        adopted["w13"] = _adopt("w13_stream", tensors["w13_stream"], record.w13)
-        adopted["w2"] = _adopt("w2_stream", tensors["w2_stream"], record.w2)
-        if not compact_scales:
-            adopted["w13_scale"] = _adopt(
-                "w13_scale_mx", tensors["w13_scale_mx"], record.w13_scale
-            )
-            adopted["w2_scale"] = _adopt(
-                "w2_scale_mx", tensors["w2_scale_mx"], record.w2_scale
-            )
-    if compact_scales:
-        adopted["w13_scale"] = _adopt("w13_sfb", tensors["w13_sfb"], record.w13_scale)
-        adopted["w2_scale"] = _adopt("w2_sfb", tensors["w2_sfb"], record.w2_scale)
-        adopted["intermediate_rotations"] = tensors["scale_component_packed"]
+    csf_inline = bool(getattr(runtime, "csf_inline_scales", False))
+    if csf_inline:
+        adopted = {
+            "w13_sfb": tensors["w13_sfb"],
+            "w2_sfb": tensors["w2_sfb"],
+            "w13_scale": tensors["w13_sfb"],
+            "w2_scale": tensors["w2_sfb"],
+            "intermediate_rotations": tensors["scale_component_packed"],
+        }
+        if bool(getattr(runtime, "per_expert_rates", False)):
+            adopted["w13"] = _adopt("w13_stream", tensors["w13_stream"], record.w13)
+            adopted["w2"] = _adopt("w2_stream", tensors["w2_stream"], record.w2)
+    else:
+        adopted = {
+            name: _adopt(name, tensors[name], getattr(record, name))
+            for name in ("w13_sfb", "w2_sfb")
+        }
+        if bool(getattr(runtime, "per_expert_rates", False)):
+            adopted["w13"] = _adopt("w13_stream", tensors["w13_stream"], record.w13)
+            adopted["w2"] = _adopt("w2_stream", tensors["w2_stream"], record.w2)
+            if not compact_scales:
+                adopted["w13_scale"] = _adopt(
+                    "w13_scale_mx", tensors["w13_scale_mx"], record.w13_scale
+                )
+                adopted["w2_scale"] = _adopt(
+                    "w2_scale_mx", tensors["w2_scale_mx"], record.w2_scale
+                )
+        if compact_scales:
+            adopted["w13_scale"] = _adopt("w13_sfb", tensors["w13_sfb"], record.w13_scale)
+            adopted["w2_scale"] = _adopt("w2_sfb", tensors["w2_sfb"], record.w2_scale)
+            adopted["intermediate_rotations"] = tensors["scale_component_packed"]
     record = replace(record, p8=None, **adopted)
     shared = {
         _TensorIdentity.of(getattr(record, name)).storage for name in _RECORD_TENSORS
@@ -1173,7 +1226,8 @@ def attach_trellismx_p8_runtime(
         _settings=tuple(
             (name, _attribute(runtime, name))
             for name in _RUNTIME_SETTINGS
-            if name != "rate_set" or hasattr(runtime, "rate_set")
+            if name not in ("rate_set", "alphabet", "csf_inline_scales")
+            or hasattr(runtime, name)
         )
         + resolved.values,
         resident_nbytes=sum(private.values()),

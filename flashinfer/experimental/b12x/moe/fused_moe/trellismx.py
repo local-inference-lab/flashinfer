@@ -66,6 +66,8 @@ LAW_PROCEDURAL_NPK = "procedural-npk"
 LAW_ALIASES = frozenset({LAW_PROCEDURAL_NPK, "procedural-mcg-alpha2"})
 COMPANDER_SCALE = 2.0
 ALPHABET = "e4m3"
+SUPPORTED_ALPHABETS = frozenset({"e4m3", "e2m1"})
+COMPANDER_SCALE_BY_ALPHABET = {"e4m3": 2.0, "e2m1": 1.4}
 SCALE_GRID = "ue8m0-k32"
 BOUNDARY = "coupled-h512-h128-suh-svh-v1"
 ACTIVATION = "silu-cap10"
@@ -219,28 +221,27 @@ class TrellisMxMetadata:
                 "older label 'procedural-mcg-alpha2'); refusing to interpret "
                 "another codec"
             )
-        # GLM-5.3 sidecars carry the older ``procedural-mcg-alpha2`` label and
-        # no compander field: that label *is* the alpha-2 compander, so 2.0 is
-        # implied. The canonical ``procedural-npk`` id must state it, and a
-        # present value other than 2.0 is always rejected.
+        alphabet = _text_field(metadata, "alphabet")
+        if alphabet not in SUPPORTED_ALPHABETS:
+            raise ValueError(
+                f"TrellisMX alphabet must be one of {sorted(SUPPORTED_ALPHABETS)!r}; "
+                f"got {alphabet!r}"
+            )
+        expected_compander = COMPANDER_SCALE_BY_ALPHABET[alphabet]
         if "compander_scale" in metadata:
             compander = _float_field(metadata, "compander_scale")
-            if compander != COMPANDER_SCALE:
+            if compander != expected_compander:
                 raise ValueError(
-                    "TrellisMX compander_scale must be 2.0; got "
-                    f"{compander!r} (a different compander is a different law)"
+                    f"TrellisMX compander_scale must be {expected_compander} for "
+                    f"alphabet {alphabet!r}; got {compander!r} (a different compander "
+                    "is a different law)"
                 )
-        elif law == "procedural-mcg-alpha2":
+        elif law == "procedural-mcg-alpha2" and alphabet == "e4m3":
             compander = COMPANDER_SCALE
         else:
             raise ValueError(
                 "TrellisMX metadata is missing required field 'compander_scale'; "
-                f"law {law!r} does not imply it"
-            )
-        alphabet = _text_field(metadata, "alphabet")
-        if alphabet != ALPHABET:
-            raise ValueError(
-                f"TrellisMX alphabet must be {ALPHABET!r}; got {alphabet!r}"
+                f"law {law!r} with alphabet {alphabet!r} does not imply it"
             )
         scale = _text_field(metadata, "scale")
         if scale != SCALE_GRID:

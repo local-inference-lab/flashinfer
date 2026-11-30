@@ -142,7 +142,61 @@ def _half_from_bits(bits: torch.Tensor) -> torch.Tensor:
     return signed.to(torch.int16).view(torch.float16)
 
 
-def npk_decode_states_reference(states: torch.Tensor) -> torch.Tensor:
+_E2M1_PREGAIN_F32_HEX = "0F3fb33332"  # nextafter(1.4f, 0.0f); breaks exact midpoints toward smaller magnitude
+_E2M1_PREGAIN = 1.4
+_E2M1_POS_GRID = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
+SUPPORTED_NPK_ALPHABETS = ("e4m3", "e2m1")
+
+
+def _npk_projection_tail_ptx(alphabet: str = "e4m3") -> str:
+    """Return PTX converting f16x2 pairs h01..h67 into E4M3x2 pairs e01..e67."""
+
+    if alphabet == "e4m3":
+        return (
+            "add.rn.f16x2 h01, h01, h01;\n"
+            "            add.rn.f16x2 h23, h23, h23;\n"
+            "            add.rn.f16x2 h45, h45, h45;\n"
+            "            add.rn.f16x2 h67, h67, h67;\n"
+            "            cvt.rn.satfinite.e4m3x2.f16x2 e01, h01;\n"
+            "            cvt.rn.satfinite.e4m3x2.f16x2 e23, h23;\n"
+            "            cvt.rn.satfinite.e4m3x2.f16x2 e45, h45;\n"
+            "            cvt.rn.satfinite.e4m3x2.f16x2 e67, h67;"
+        )
+    if alphabet == "e2m1":
+        return (
+            "{\n"
+            "                .reg .b16 _s0, _s1;\n"
+            "                .reg .f32 _f0, _f1, _pg;\n"
+            "                .reg .b8 _q;\n"
+            f"                mov.f32 _pg, {_E2M1_PREGAIN_F32_HEX};\n"
+            "                mov.b32 {_s0, _s1}, h01; cvt.f32.f16 _f0, _s0; cvt.f32.f16 _f1, _s1;\n"
+            "                mul.rn.f32 _f0, _f0, _pg; mul.rn.f32 _f1, _f1, _pg;\n"
+            "                cvt.rn.satfinite.e2m1x2.f32 _q, _f1, _f0;\n"
+            "                cvt.rn.f16x2.e2m1x2 h01, _q;\n"
+            "                cvt.rn.satfinite.e4m3x2.f16x2 e01, h01;\n"
+            "                mov.b32 {_s0, _s1}, h23; cvt.f32.f16 _f0, _s0; cvt.f32.f16 _f1, _s1;\n"
+            "                mul.rn.f32 _f0, _f0, _pg; mul.rn.f32 _f1, _f1, _pg;\n"
+            "                cvt.rn.satfinite.e2m1x2.f32 _q, _f1, _f0;\n"
+            "                cvt.rn.f16x2.e2m1x2 h23, _q;\n"
+            "                cvt.rn.satfinite.e4m3x2.f16x2 e23, h23;\n"
+            "                mov.b32 {_s0, _s1}, h45; cvt.f32.f16 _f0, _s0; cvt.f32.f16 _f1, _s1;\n"
+            "                mul.rn.f32 _f0, _f0, _pg; mul.rn.f32 _f1, _f1, _pg;\n"
+            "                cvt.rn.satfinite.e2m1x2.f32 _q, _f1, _f0;\n"
+            "                cvt.rn.f16x2.e2m1x2 h45, _q;\n"
+            "                cvt.rn.satfinite.e4m3x2.f16x2 e45, h45;\n"
+            "                mov.b32 {_s0, _s1}, h67; cvt.f32.f16 _f0, _s0; cvt.f32.f16 _f1, _s1;\n"
+            "                mul.rn.f32 _f0, _f0, _pg; mul.rn.f32 _f1, _f1, _pg;\n"
+            "                cvt.rn.satfinite.e2m1x2.f32 _q, _f1, _f0;\n"
+            "                cvt.rn.f16x2.e2m1x2 h67, _q;\n"
+            "                cvt.rn.satfinite.e4m3x2.f16x2 e67, h67;\n"
+            "            }"
+        )
+    raise ValueError(f"unsupported procedural_npk alphabet {alphabet!r}")
+
+
+def npk_decode_states_reference(
+    states: torch.Tensor, *, alphabet: str = "e4m3"
+) -> torch.Tensor:
     """Decode 16-bit trellis states to E4M3FN bytes (CPU, pure torch).
 
     ``states`` is any integer tensor whose low 16 bits are the decode window
@@ -155,8 +209,17 @@ def npk_decode_states_reference(states: torch.Tensor) -> torch.Tensor:
     low = _half_from_bits(word & 0xFFFF)
     high = _half_from_bits((word >> 16) & 0xFFFF)
     combined = low + high
-    combined = combined + combined
-    return _e4m3_rne_satfinite(combined.float())
+    if alphabet == "e4m3":
+        combined = combined + combined
+        return _e4m3_rne_satfinite(combined.float())
+    if alphabet == "e2m1":
+        values = combined.float() * _E2M1_PREGAIN
+        grid = torch.tensor(_E2M1_POS_GRID, dtype=torch.float32, device=values.device)
+        idx = (values.abs().unsqueeze(-1) - grid).abs().argmin(dim=-1)
+        out = torch.copysign(grid[idx], values)
+        out = torch.where(out == 0.0, torch.zeros_like(out), out)
+        return _e4m3_rne_satfinite(out)
+    raise ValueError(f"unsupported procedural_npk alphabet {alphabet!r}")
 
 
 # ---------------------------------------------------------------------------
@@ -165,7 +228,9 @@ def npk_decode_states_reference(states: torch.Tensor) -> torch.Tensor:
 
 
 @dsl_user_op
-def packed_decode_npk_to_e4m3x8(win_a, win_b, bits: int, *, loc=None, ip=None):
+def packed_decode_npk_to_e4m3x8(
+    win_a, win_b, bits: int, alphabet: str = "e4m3", *, loc=None, ip=None
+):
     """Decode eight sliding-window states to two packed E4M3x4 words.
 
     ``win_a``/``win_b`` are the two 32-bit funnel windows of one lane's
@@ -190,6 +255,7 @@ def packed_decode_npk_to_e4m3x8(win_a, win_b, bits: int, *, loc=None, ip=None):
     multiplier = f"{_TRELLIS_MCG:#010x}"
     mask = f"{_TRELLIS_MASK:#010x}"
     or_operand = f"{_TRELLIS_OR:#010x}"
+    tail_ptx = _npk_projection_tail_ptx(str(alphabet))
     asm = f"""
         {{
             .reg .b32 w0,w1,w2,w3,w4,w5,w6,w7, lo, hi, M;
@@ -216,14 +282,7 @@ def packed_decode_npk_to_e4m3x8(win_a, win_b, bits: int, *, loc=None, ip=None):
             prmt.b32 lo, w2, w3, 0x5410; prmt.b32 hi, w2, w3, 0x7632; add.rn.f16x2 h23, lo, hi;
             prmt.b32 lo, w4, w5, 0x5410; prmt.b32 hi, w4, w5, 0x7632; add.rn.f16x2 h45, lo, hi;
             prmt.b32 lo, w6, w7, 0x5410; prmt.b32 hi, w6, w7, 0x7632; add.rn.f16x2 h67, lo, hi;
-            add.rn.f16x2 h01, h01, h01;
-            add.rn.f16x2 h23, h23, h23;
-            add.rn.f16x2 h45, h45, h45;
-            add.rn.f16x2 h67, h67, h67;
-            cvt.rn.satfinite.e4m3x2.f16x2 e01, h01;
-            cvt.rn.satfinite.e4m3x2.f16x2 e23, h23;
-            cvt.rn.satfinite.e4m3x2.f16x2 e45, h45;
-            cvt.rn.satfinite.e4m3x2.f16x2 e67, h67;
+            {tail_ptx}
             mov.b32 $0, {{e01, e23}};
             mov.b32 $1, {{e45, e67}};
         }}
@@ -254,7 +313,9 @@ def packed_decode_npk_to_e4m3x8(win_a, win_b, bits: int, *, loc=None, ip=None):
 
 
 @dsl_user_op
-def packed_decode_npk_pair_to_e4m3x8(win, *, loc=None, ip=None):
+def packed_decode_npk_pair_to_e4m3x8(
+    win, alphabet: str = "e4m3", *, loc=None, ip=None
+):
     """Decode one 31-bit pair-rate window to two packed E4M3x4 words.
 
     ``win`` ends at the lane's final state. Its four states are five bits
@@ -265,6 +326,7 @@ def packed_decode_npk_pair_to_e4m3x8(win, *, loc=None, ip=None):
     multiplier = f"{_TRELLIS_MCG:#010x}"
     mask = f"{_TRELLIS_MASK:#010x}"
     or_operand = f"{_TRELLIS_OR:#010x}"
+    tail_ptx = _npk_projection_tail_ptx(str(alphabet))
     asm = f"""
         {{
             .reg .b32 w0,w1,w2,w3,w4,w5,w6,w7, lo, hi, M, A, C;
@@ -298,14 +360,7 @@ def packed_decode_npk_pair_to_e4m3x8(win, *, loc=None, ip=None):
             prmt.b32 lo, w2, w3, 0x5410; prmt.b32 hi, w2, w3, 0x7632; add.rn.f16x2 h23, lo, hi;
             prmt.b32 lo, w4, w5, 0x5410; prmt.b32 hi, w4, w5, 0x7632; add.rn.f16x2 h45, lo, hi;
             prmt.b32 lo, w6, w7, 0x5410; prmt.b32 hi, w6, w7, 0x7632; add.rn.f16x2 h67, lo, hi;
-            add.rn.f16x2 h01, h01, h01;
-            add.rn.f16x2 h23, h23, h23;
-            add.rn.f16x2 h45, h45, h45;
-            add.rn.f16x2 h67, h67, h67;
-            cvt.rn.satfinite.e4m3x2.f16x2 e01, h01;
-            cvt.rn.satfinite.e4m3x2.f16x2 e23, h23;
-            cvt.rn.satfinite.e4m3x2.f16x2 e45, h45;
-            cvt.rn.satfinite.e4m3x2.f16x2 e67, h67;
+            {tail_ptx}
             mov.b32 $0, {{e01, e23}};
             mov.b32 $1, {{e45, e67}};
         }}
@@ -399,11 +454,12 @@ def npk_decode_ring3(
     ib: Int32,
     s2: Int32,
     bits: cutlass.Constexpr,
+    alphabet: cutlass.Constexpr[str] = "e4m3",
 ):
     """One K16 window's E4M3x4 words for both n8 halves, ring extraction."""
 
     win_a, win_b = npk_ring3_windows(smem_base, base_u32, ia, ib, s2, bits)
-    return packed_decode_npk_to_e4m3x8(win_a, win_b, int(bits))
+    return packed_decode_npk_to_e4m3x8(win_a, win_b, int(bits), str(alphabet))
 
 
 @cute.jit
@@ -417,7 +473,7 @@ def _canonicalize_negative_zero_bytes(word: Uint32) -> Uint32:
 
 @dsl_user_op
 def packed_decode_npk_4rate_to_e4m3x8(
-    a, b, s2, rate_code, *, loc=None, ip=None
+    a, b, s2, rate_code, alphabet: str = "e4m3", *, loc=None, ip=None
 ):
     """Unified 4-rate ({k2=0, p25=1, k3=2, k4=3}) procedural-NPK decode to E4M3x8.
 
@@ -429,6 +485,7 @@ def packed_decode_npk_4rate_to_e4m3x8(
     multiplier = f"{_TRELLIS_MCG:#010x}"
     mask = f"{_TRELLIS_MASK:#010x}"
     or_operand = f"{_TRELLIS_OR:#010x}"
+    tail_ptx = _npk_projection_tail_ptx(str(alphabet))
     asm = f"""
         {{
             .reg .pred p_p25, p_k2;
@@ -484,14 +541,7 @@ def packed_decode_npk_4rate_to_e4m3x8(
             prmt.b32 lo, w2, w3, 0x5410; prmt.b32 hi, w2, w3, 0x7632; add.rn.f16x2 h23, lo, hi;
             prmt.b32 lo, w4, w5, 0x5410; prmt.b32 hi, w4, w5, 0x7632; add.rn.f16x2 h45, lo, hi;
             prmt.b32 lo, w6, w7, 0x5410; prmt.b32 hi, w6, w7, 0x7632; add.rn.f16x2 h67, lo, hi;
-            add.rn.f16x2 h01, h01, h01;
-            add.rn.f16x2 h23, h23, h23;
-            add.rn.f16x2 h45, h45, h45;
-            add.rn.f16x2 h67, h67, h67;
-            cvt.rn.satfinite.e4m3x2.f16x2 e01, h01;
-            cvt.rn.satfinite.e4m3x2.f16x2 e23, h23;
-            cvt.rn.satfinite.e4m3x2.f16x2 e45, h45;
-            cvt.rn.satfinite.e4m3x2.f16x2 e67, h67;
+            {tail_ptx}
             mov.b32 r0, {{e01, e23}};
             mov.b32 r1, {{e45, e67}};
             and.b32 lo, r0, 0x7f7f7f7f; add.u32 hi, lo, 0x7f7f7f7f; lop3.b32 $0, r0, hi, 0x7f7f7f7f, 0xe0;
@@ -530,15 +580,16 @@ def npk_pair_words_both_4rate(
     ib: Int32,
     s2: Int32,
     rate_code: Int32,
+    alphabet: cutlass.Constexpr[str] = "e4m3",
 ):
     """Unified 4-rate QMMA B-pair decode with shared smem loads and butterfly."""
 
     a0 = Uint32(ld_shared_u32(smem_base + ((base0_u32 + ia) << Int32(2))))
     b0 = Uint32(ld_shared_u32(smem_base + ((base0_u32 + ib) << Int32(2))))
-    e0_lo, e0_hi = packed_decode_npk_4rate_to_e4m3x8(a0, b0, s2, rate_code)
+    e0_lo, e0_hi = packed_decode_npk_4rate_to_e4m3x8(a0, b0, s2, rate_code, str(alphabet))
     a1 = Uint32(ld_shared_u32(smem_base + ((base1_u32 + ia) << Int32(2))))
     b1 = Uint32(ld_shared_u32(smem_base + ((base1_u32 + ib) << Int32(2))))
-    e1_lo, e1_hi = packed_decode_npk_4rate_to_e4m3x8(a1, b1, s2, rate_code)
+    e1_lo, e1_hi = packed_decode_npk_4rate_to_e4m3x8(a1, b1, s2, rate_code, str(alphabet))
     c = lane & Int32(3)
     own_lo, own_hi, send_lo, send_hi = e0_lo, e0_hi, e1_lo, e1_hi
     if c >= Int32(2):
@@ -555,6 +606,7 @@ def npk_decode_pair(
     ia: Int32,
     ib: Int32,
     s2: Int32,
+    alphabet: cutlass.Constexpr[str] = "e4m3",
 ):
     """One lane's eight ``p25`` operands from a two-word ring window."""
 
@@ -562,7 +614,7 @@ def npk_decode_pair(
     b = Uint32(ld_shared_u32(smem_base + ((base_u32 + ib) << Int32(2))))
     merged = (Int64(a) << Int64(32)) | Int64(b)
     win = Uint32(merged >> Int64(s2))
-    low, high = packed_decode_npk_pair_to_e4m3x8(win)
+    low, high = packed_decode_npk_pair_to_e4m3x8(win, str(alphabet))
     return (
         _canonicalize_negative_zero_bytes(low),
         _canonicalize_negative_zero_bytes(high),
@@ -579,6 +631,7 @@ def npk_pair_words_both(
     ib: Int32,
     s2: Int32,
     bits: cutlass.Constexpr,
+    alphabet: cutlass.Constexpr[str] = "e4m3",
 ):
     """(b0, b1) QMMA words for both n8 halves of one N16 tile and one K32.
 
@@ -587,8 +640,8 @@ def npk_pair_words_both(
     the lane quad, pinned by tests/moe/test_w4a8_fragment_probe.py.
     """
 
-    e0_lo, e0_hi = npk_decode_ring3(smem_base, base0_u32, ia, ib, s2, bits)
-    e1_lo, e1_hi = npk_decode_ring3(smem_base, base1_u32, ia, ib, s2, bits)
+    e0_lo, e0_hi = npk_decode_ring3(smem_base, base0_u32, ia, ib, s2, bits, alphabet)
+    e1_lo, e1_hi = npk_decode_ring3(smem_base, base1_u32, ia, ib, s2, bits, alphabet)
     c = lane & Int32(3)
     own_lo, own_hi, send_lo, send_hi = e0_lo, e0_hi, e1_lo, e1_hi
     if c >= Int32(2):
@@ -607,11 +660,12 @@ def npk_pair_words_both_p25(
     ia: Int32,
     ib: Int32,
     s2: Int32,
+    alphabet: cutlass.Constexpr[str] = "e4m3",
 ):
     """Pair-rate twin of ``npk_pair_words_both`` with the same butterfly."""
 
-    e0_lo, e0_hi = npk_decode_pair(smem_base, base0_u32, ia, ib, s2)
-    e1_lo, e1_hi = npk_decode_pair(smem_base, base1_u32, ia, ib, s2)
+    e0_lo, e0_hi = npk_decode_pair(smem_base, base0_u32, ia, ib, s2, alphabet)
+    e1_lo, e1_hi = npk_decode_pair(smem_base, base1_u32, ia, ib, s2, alphabet)
     c = lane & Int32(3)
     own_lo, own_hi, send_lo, send_hi = e0_lo, e0_hi, e1_lo, e1_hi
     if c >= Int32(2):
@@ -624,6 +678,8 @@ def npk_pair_words_both_p25(
 __all__ = [
     "E4M3_MAX",
     "NPK_RATES",
+    "SUPPORTED_NPK_ALPHABETS",
+    "_npk_projection_tail_ptx",
     "npk_decode_pair",
     "npk_decode_ring3",
     "npk_decode_states_reference",

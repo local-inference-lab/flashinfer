@@ -983,17 +983,40 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
                     is_vsf,
                 )
             if h_tid < Int32(32):
-                sfb_k_off = Int64(k128_idx << Int32(8))
-                sfb_dst = (
-                    sf_base
-                    + Int32(self.coop_gate_sfb_offset)
-                    + (p_half << Int32(9))
-                    + (h_tid << Int32(4))
-                )
-                cp_async4_shared_global(
-                    sfb_dst,
-                    get_ptr_as_int64(w13_sfb_rp, my_sfb_word_base + sfb_k_off),
-                )
+                if cutlass.const_expr(self.csf_inline):
+                    sfb_dst = (
+                        sf_base
+                        + Int32(self.coop_gate_sfb_offset)
+                        + (p_half << Int32(9))
+                    )
+                    csf_expert = (my_sfb_word_base >> Int64(32)).to(Int32)
+                    csf_group = (
+                        (my_sfb_word_base & Int64(0xFFFFFFFF)).to(Int32) + k128_idx
+                    )
+                    self.csf_reader.stage_compressed(
+                        w13_sfb_rp.iterator,
+                        csf_expert,
+                        csf_group,
+                        cute.make_ptr(
+                            cutlass.Uint8,
+                            sfb_dst,
+                            cute.AddressSpace.smem,
+                            assumed_align=16,
+                        ),
+                        h_tid,
+                    )
+                else:
+                    sfb_k_off = Int64(k128_idx << Int32(8))
+                    sfb_dst = (
+                        sf_base
+                        + Int32(self.coop_gate_sfb_offset)
+                        + (p_half << Int32(9))
+                        + (h_tid << Int32(4))
+                    )
+                    cp_async4_shared_global(
+                        sfb_dst,
+                        get_ptr_as_int64(w13_sfb_rp, my_sfb_word_base + sfb_k_off),
+                    )
 
     @cute.jit
     def _producer_kloop_fixed_rate(
@@ -1086,6 +1109,30 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
             cute.arch.cp_async_wait_group(1)
             cute.arch.fence_proxy("async.shared", space="cta")
             _p8_bar_sync(5, 128)
+            if cutlass.const_expr(self.csf_inline):
+                if (k64_slice & Int32(1)) == Int32(0) and h_tid < Int32(32):
+                    k128_cur = k64_slice >> Int32(1)
+                    sfb_dst = (
+                        smem_base
+                        + Int32(self.coop_sf_start)
+                        + (k128_cur & Int32(1)) * Int32(self.coop_sf_bytes)
+                        + Int32(self.coop_gate_sfb_offset)
+                        + (p_half << Int32(9))
+                    )
+                    csf_group = (
+                        (my_sfb_word_base & Int64(0xFFFFFFFF)).to(Int32) + k128_cur
+                    )
+                    self.csf_reader.expand_compressed(
+                        w13_sfb_rp.iterator,
+                        csf_group,
+                        cute.make_ptr(
+                            cutlass.Uint8,
+                            sfb_dst,
+                            cute.AddressSpace.smem,
+                            assumed_align=16,
+                        ),
+                        h_tid,
+                    )
 
             if k64_slice >= Int32(1):
                 _p8_bar_sync(3, 384)
@@ -1106,19 +1153,19 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
             dec0 = smem_base + Int32(self.coop_dec_b_start)
             g0_0, g0_1, g0_2, g0_3 = w4a8_trellis_decode_prefetched_fixed_rate(
                 ga0, gb0, gc0, gd0, lane, s2, s2_b, from_hi, rate_code_const
-            )
+            , alphabet=self.trellis_alphabet)
             _p8_st_shared_v4_u32(dec0 + dec_p0, g0_0, g0_1, g0_2, g0_3)
             g1_0, g1_1, g1_2, g1_3 = w4a8_trellis_decode_prefetched_fixed_rate(
                 ga1, gb1, gc1, gd1, lane, s2, s2_b, from_hi, rate_code_const
-            )
+            , alphabet=self.trellis_alphabet)
             _p8_st_shared_v4_u32(dec0 + dec_p1, g1_0, g1_1, g1_2, g1_3)
             u0_0, u0_1, u0_2, u0_3 = w4a8_trellis_decode_prefetched_fixed_rate(
                 ua0, ub0, uc0, ud0, lane, s2, s2_b, from_hi, rate_code_const
-            )
+            , alphabet=self.trellis_alphabet)
             _p8_st_shared_v4_u32(dec0 + Int32(4096) + dec_p0, u0_0, u0_1, u0_2, u0_3)
             u1_0, u1_1, u1_2, u1_3 = w4a8_trellis_decode_prefetched_fixed_rate(
                 ua1, ub1, uc1, ud1, lane, s2, s2_b, from_hi, rate_code_const
-            )
+            , alphabet=self.trellis_alphabet)
             _p8_st_shared_v4_u32(dec0 + Int32(4096) + dec_p1, u1_0, u1_1, u1_2, u1_3)
             _p8_bar_arrive(1, 384)
 
@@ -1164,19 +1211,19 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
             dec1 = smem_base + Int32(self.coop_dec_b_start + self.coop_dec_b_slot_bytes)
             g0_0, g0_1, g0_2, g0_3 = w4a8_trellis_decode_prefetched_fixed_rate(
                 ga0, gb0, gc0, gd0, lane, s2, s2_b, from_hi, rate_code_const
-            )
+            , alphabet=self.trellis_alphabet)
             _p8_st_shared_v4_u32(dec1 + dec_p0, g0_0, g0_1, g0_2, g0_3)
             g1_0, g1_1, g1_2, g1_3 = w4a8_trellis_decode_prefetched_fixed_rate(
                 ga1, gb1, gc1, gd1, lane, s2, s2_b, from_hi, rate_code_const
-            )
+            , alphabet=self.trellis_alphabet)
             _p8_st_shared_v4_u32(dec1 + dec_p1, g1_0, g1_1, g1_2, g1_3)
             u0_0, u0_1, u0_2, u0_3 = w4a8_trellis_decode_prefetched_fixed_rate(
                 ua0, ub0, uc0, ud0, lane, s2, s2_b, from_hi, rate_code_const
-            )
+            , alphabet=self.trellis_alphabet)
             _p8_st_shared_v4_u32(dec1 + Int32(4096) + dec_p0, u0_0, u0_1, u0_2, u0_3)
             u1_0, u1_1, u1_2, u1_3 = w4a8_trellis_decode_prefetched_fixed_rate(
                 ua1, ub1, uc1, ud1, lane, s2, s2_b, from_hi, rate_code_const
-            )
+            , alphabet=self.trellis_alphabet)
             _p8_st_shared_v4_u32(dec1 + Int32(4096) + dec_p1, u1_0, u1_1, u1_2, u1_3)
             _p8_bar_arrive(2, 384)
 
@@ -1269,6 +1316,30 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
             cute.arch.cp_async_wait_group(1)
             cute.arch.fence_proxy("async.shared", space="cta")
             _p8_bar_sync(5, 128)
+            if cutlass.const_expr(self.csf_inline):
+                if (k64_slice & Int32(1)) == Int32(0) and h_tid < Int32(32):
+                    k128_cur = k64_slice >> Int32(1)
+                    sfb_dst = (
+                        smem_base
+                        + Int32(self.coop_sf_start)
+                        + (k128_cur & Int32(1)) * Int32(self.coop_sf_bytes)
+                        + Int32(self.coop_gate_sfb_offset)
+                        + (p_half << Int32(9))
+                    )
+                    csf_group = (
+                        (my_sfb_word_base & Int64(0xFFFFFFFF)).to(Int32) + k128_cur
+                    )
+                    self.csf_reader.expand_compressed(
+                        w13_sfb_rp.iterator,
+                        csf_group,
+                        cute.make_ptr(
+                            cutlass.Uint8,
+                            sfb_dst,
+                            cute.AddressSpace.smem,
+                            assumed_align=16,
+                        ),
+                        h_tid,
+                    )
             if k64_slice >= Int32(1):
                 _p8_bar_sync(3, 384)
 
@@ -1276,21 +1347,25 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
             g0_0, g0_1, g0_2, g0_3 = w4a8_trellis_pair_words_rate_dispatch(
                 raw_b0_base, lane, b0, b0 + Int32(8 * tile_u32),
                 ia, ib, s2, self.trellis_symbol_bits, self.trellis_operands_per_symbol,
+                alphabet=self.trellis_alphabet,
             )
             _p8_st_shared_v4_u32(dec0 + dec_p0, g0_0, g0_1, g0_2, g0_3)
             g1_0, g1_1, g1_2, g1_3 = w4a8_trellis_pair_words_rate_dispatch(
                 raw_b0_base, lane, b1, b1 + Int32(8 * tile_u32),
                 ia, ib, s2, self.trellis_symbol_bits, self.trellis_operands_per_symbol,
+                alphabet=self.trellis_alphabet,
             )
             _p8_st_shared_v4_u32(dec0 + dec_p1, g1_0, g1_1, g1_2, g1_3)
             u0_0, u0_1, u0_2, u0_3 = w4a8_trellis_pair_words_rate_dispatch(
                 raw_b0_base + Int32(self.coop_b_proj_bytes), lane, b0, b0 + Int32(8 * tile_u32),
                 ia, ib, s2, self.trellis_symbol_bits, self.trellis_operands_per_symbol,
+                alphabet=self.trellis_alphabet,
             )
             _p8_st_shared_v4_u32(dec0 + Int32(4096) + dec_p0, u0_0, u0_1, u0_2, u0_3)
             u1_0, u1_1, u1_2, u1_3 = w4a8_trellis_pair_words_rate_dispatch(
                 raw_b0_base + Int32(self.coop_b_proj_bytes), lane, b1, b1 + Int32(8 * tile_u32),
                 ia, ib, s2, self.trellis_symbol_bits, self.trellis_operands_per_symbol,
+                alphabet=self.trellis_alphabet,
             )
             _p8_st_shared_v4_u32(dec0 + Int32(4096) + dec_p1, u1_0, u1_1, u1_2, u1_3)
             _p8_bar_arrive(1, 384)
@@ -1323,21 +1398,25 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
             g0_0, g0_1, g0_2, g0_3 = w4a8_trellis_pair_words_rate_dispatch(
                 raw_b1_base, lane, b0, b0 + Int32(8 * tile_u32),
                 ia, ib, s2, self.trellis_symbol_bits, self.trellis_operands_per_symbol,
+                alphabet=self.trellis_alphabet,
             )
             _p8_st_shared_v4_u32(dec1 + dec_p0, g0_0, g0_1, g0_2, g0_3)
             g1_0, g1_1, g1_2, g1_3 = w4a8_trellis_pair_words_rate_dispatch(
                 raw_b1_base, lane, b1, b1 + Int32(8 * tile_u32),
                 ia, ib, s2, self.trellis_symbol_bits, self.trellis_operands_per_symbol,
+                alphabet=self.trellis_alphabet,
             )
             _p8_st_shared_v4_u32(dec1 + dec_p1, g1_0, g1_1, g1_2, g1_3)
             u0_0, u0_1, u0_2, u0_3 = w4a8_trellis_pair_words_rate_dispatch(
                 raw_b1_base + Int32(self.coop_b_proj_bytes), lane, b0, b0 + Int32(8 * tile_u32),
                 ia, ib, s2, self.trellis_symbol_bits, self.trellis_operands_per_symbol,
+                alphabet=self.trellis_alphabet,
             )
             _p8_st_shared_v4_u32(dec1 + Int32(4096) + dec_p0, u0_0, u0_1, u0_2, u0_3)
             u1_0, u1_1, u1_2, u1_3 = w4a8_trellis_pair_words_rate_dispatch(
                 raw_b1_base + Int32(self.coop_b_proj_bytes), lane, b1, b1 + Int32(8 * tile_u32),
                 ia, ib, s2, self.trellis_symbol_bits, self.trellis_operands_per_symbol,
+                alphabet=self.trellis_alphabet,
             )
             _p8_st_shared_v4_u32(dec1 + Int32(4096) + dec_p1, u1_0, u1_1, u1_2, u1_3)
             _p8_bar_arrive(2, 384)
@@ -1438,16 +1517,24 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
 
         my_sfb_word_base = Int64(0)
         if h_tid < Int32(32):
-            sfb_tile = output_tile + intermediate_tiles
-            if p_half != Int32(0):
-                sfb_tile = output_tile
-            my_sfb_word_base = Int64(
-                (expert_idx * packed_w13_tiles + (sfb_tile >> Int32(1)))
-                * input_k128_tiles
-                * Int32(256)
-                + (sfb_tile & Int32(1)) * Int32(128)
-                + (h_tid << Int32(2))
-            )
+            if cutlass.const_expr(self.csf_inline):
+                sec_id = Int32(1) - p_half
+                base_grp = (
+                    sec_id * Int32(self.csf_reader.plane.storage.groups)
+                    + output_tile * Int32(self.csf_reader.plane.storage.column_groups)
+                )
+                my_sfb_word_base = (Int64(expert_idx) << Int64(32)) | Int64(base_grp)
+            else:
+                sfb_tile = output_tile + intermediate_tiles
+                if p_half != Int32(0):
+                    sfb_tile = output_tile
+                my_sfb_word_base = Int64(
+                    (expert_idx * packed_w13_tiles + (sfb_tile >> Int32(1)))
+                    * input_k128_tiles
+                    * Int32(256)
+                    + (sfb_tile & Int32(1)) * Int32(128)
+                    + (h_tid << Int32(2))
+                )
 
         # Dispatch rate_code ONCE outside the 64-slice K-loop
         if cutlass.const_expr(self.per_expert_rates):
@@ -1629,17 +1716,40 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
                     is_vsf,
                 )
             if proj_tid < Int32(32):
-                sfb_k_off = Int64(k128_idx << Int32(8))
-                sfb_dst = (
-                    sf_base
-                    + Int32(self.coop_gate_sfb_offset)
-                    + (p_proj << Int32(9))
-                    + (proj_tid << Int32(4))
-                )
-                cp_async4_shared_global(
-                    sfb_dst,
-                    get_ptr_as_int64(w13_sfb_rp, my_sfb_word_base + sfb_k_off),
-                )
+                if cutlass.const_expr(self.csf_inline):
+                    sfb_dst = (
+                        sf_base
+                        + Int32(self.coop_gate_sfb_offset)
+                        + (p_proj << Int32(9))
+                    )
+                    csf_expert = (my_sfb_word_base >> Int64(32)).to(Int32)
+                    csf_group = (
+                        (my_sfb_word_base & Int64(0xFFFFFFFF)).to(Int32) + k128_idx
+                    )
+                    self.csf_reader.stage_compressed(
+                        w13_sfb_rp.iterator,
+                        csf_expert,
+                        csf_group,
+                        cute.make_ptr(
+                            cutlass.Uint8,
+                            sfb_dst,
+                            cute.AddressSpace.smem,
+                            assumed_align=16,
+                        ),
+                        proj_tid,
+                    )
+                else:
+                    sfb_k_off = Int64(k128_idx << Int32(8))
+                    sfb_dst = (
+                        sf_base
+                        + Int32(self.coop_gate_sfb_offset)
+                        + (p_proj << Int32(9))
+                        + (proj_tid << Int32(4))
+                    )
+                    cp_async4_shared_global(
+                        sfb_dst,
+                        get_ptr_as_int64(w13_sfb_rp, my_sfb_word_base + sfb_k_off),
+                    )
 
     @cute.jit
     def _producer_kloop_m64_fixed_rate(
@@ -1730,6 +1840,30 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
             cute.arch.cp_async_wait_group(1)
             cute.arch.fence_proxy("async.shared", space="cta")
             _p8_bar_sync(5, 256)
+            if cutlass.const_expr(self.csf_inline):
+                if (k64_slice & Int32(1)) == Int32(0) and proj_tid < Int32(32):
+                    k128_cur = k64_slice >> Int32(1)
+                    sfb_dst = (
+                        smem_base
+                        + Int32(self.coop_sf_start)
+                        + (k128_cur & Int32(1)) * Int32(self.coop_sf_bytes)
+                        + Int32(self.coop_gate_sfb_offset)
+                        + (p_proj << Int32(9))
+                    )
+                    csf_group = (
+                        (my_sfb_word_base & Int64(0xFFFFFFFF)).to(Int32) + k128_cur
+                    )
+                    self.csf_reader.expand_compressed(
+                        w13_sfb_rp.iterator,
+                        csf_group,
+                        cute.make_ptr(
+                            cutlass.Uint8,
+                            sfb_dst,
+                            cute.AddressSpace.smem,
+                            assumed_align=16,
+                        ),
+                        proj_tid,
+                    )
 
             if k64_slice >= Int32(1):
                 _p8_bar_sync(3, 384)
@@ -1743,11 +1877,11 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
             dec0 = smem_base + Int32(self.coop_dec_b_start)
             d0_0, d0_1, d0_2, d0_3 = w4a8_trellis_decode_prefetched_fixed_rate(
                 pa0, pb0, pc0, pd0, lane, s2, s2_b, from_hi, rate_code_const
-            )
+            , alphabet=self.trellis_alphabet)
             _p8_st_shared_v4_u32(dec0 + dec_p0, d0_0, d0_1, d0_2, d0_3)
             d1_0, d1_1, d1_2, d1_3 = w4a8_trellis_decode_prefetched_fixed_rate(
                 pa1, pb1, pc1, pd1, lane, s2, s2_b, from_hi, rate_code_const
-            )
+            , alphabet=self.trellis_alphabet)
             _p8_st_shared_v4_u32(dec0 + dec_p1, d1_0, d1_1, d1_2, d1_3)
             _p8_bar_arrive(1, 384)
 
@@ -1785,11 +1919,11 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
             dec1 = smem_base + Int32(self.coop_dec_b_start + self.coop_dec_b_slot_bytes)
             d0_0, d0_1, d0_2, d0_3 = w4a8_trellis_decode_prefetched_fixed_rate(
                 pa0, pb0, pc0, pd0, lane, s2, s2_b, from_hi, rate_code_const
-            )
+            , alphabet=self.trellis_alphabet)
             _p8_st_shared_v4_u32(dec1 + dec_p0, d0_0, d0_1, d0_2, d0_3)
             d1_0, d1_1, d1_2, d1_3 = w4a8_trellis_decode_prefetched_fixed_rate(
                 pa1, pb1, pc1, pd1, lane, s2, s2_b, from_hi, rate_code_const
-            )
+            , alphabet=self.trellis_alphabet)
             _p8_st_shared_v4_u32(dec1 + dec_p1, d1_0, d1_1, d1_2, d1_3)
             _p8_bar_arrive(2, 384)
 
@@ -1886,6 +2020,30 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
             cute.arch.cp_async_wait_group(1)
             cute.arch.fence_proxy("async.shared", space="cta")
             _p8_bar_sync(5, 256)
+            if cutlass.const_expr(self.csf_inline):
+                if (k64_slice & Int32(1)) == Int32(0) and proj_tid < Int32(32):
+                    k128_cur = k64_slice >> Int32(1)
+                    sfb_dst = (
+                        smem_base
+                        + Int32(self.coop_sf_start)
+                        + (k128_cur & Int32(1)) * Int32(self.coop_sf_bytes)
+                        + Int32(self.coop_gate_sfb_offset)
+                        + (p_proj << Int32(9))
+                    )
+                    csf_group = (
+                        (my_sfb_word_base & Int64(0xFFFFFFFF)).to(Int32) + k128_cur
+                    )
+                    self.csf_reader.expand_compressed(
+                        w13_sfb_rp.iterator,
+                        csf_group,
+                        cute.make_ptr(
+                            cutlass.Uint8,
+                            sfb_dst,
+                            cute.AddressSpace.smem,
+                            assumed_align=16,
+                        ),
+                        proj_tid,
+                    )
             if k64_slice >= Int32(1):
                 _p8_bar_sync(3, 384)
 
@@ -1893,11 +2051,13 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
             d0_0, d0_1, d0_2, d0_3 = w4a8_trellis_pair_words_rate_dispatch(
                 my_raw_b0, lane, b0, b0 + Int32(8 * tile_u32),
                 ia, ib, s2, self.trellis_symbol_bits, self.trellis_operands_per_symbol,
+                alphabet=self.trellis_alphabet,
             )
             _p8_st_shared_v4_u32(dec0 + dec_p0, d0_0, d0_1, d0_2, d0_3)
             d1_0, d1_1, d1_2, d1_3 = w4a8_trellis_pair_words_rate_dispatch(
                 my_raw_b0, lane, b1, b1 + Int32(8 * tile_u32),
                 ia, ib, s2, self.trellis_symbol_bits, self.trellis_operands_per_symbol,
+                alphabet=self.trellis_alphabet,
             )
             _p8_st_shared_v4_u32(dec0 + dec_p1, d1_0, d1_1, d1_2, d1_3)
             _p8_bar_arrive(1, 384)
@@ -1931,11 +2091,13 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
             d0_0, d0_1, d0_2, d0_3 = w4a8_trellis_pair_words_rate_dispatch(
                 my_raw_b1, lane, b0, b0 + Int32(8 * tile_u32),
                 ia, ib, s2, self.trellis_symbol_bits, self.trellis_operands_per_symbol,
+                alphabet=self.trellis_alphabet,
             )
             _p8_st_shared_v4_u32(dec1 + dec_p0, d0_0, d0_1, d0_2, d0_3)
             d1_0, d1_1, d1_2, d1_3 = w4a8_trellis_pair_words_rate_dispatch(
                 my_raw_b1, lane, b1, b1 + Int32(8 * tile_u32),
                 ia, ib, s2, self.trellis_symbol_bits, self.trellis_operands_per_symbol,
+                alphabet=self.trellis_alphabet,
             )
             _p8_st_shared_v4_u32(dec1 + dec_p1, d1_0, d1_1, d1_2, d1_3)
             _p8_bar_arrive(2, 384)
@@ -2034,16 +2196,24 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
 
         my_sfb_word_base = Int64(0)
         if proj_tid < Int32(32):
-            sfb_tile = output_tile + intermediate_tiles
-            if p_proj != Int32(0):
-                sfb_tile = output_tile
-            my_sfb_word_base = Int64(
-                (expert_idx * packed_w13_tiles + (sfb_tile >> Int32(1)))
-                * input_k128_tiles
-                * Int32(256)
-                + (sfb_tile & Int32(1)) * Int32(128)
-                + (proj_tid << Int32(2))
-            )
+            if cutlass.const_expr(self.csf_inline):
+                sec_id = Int32(1) - p_proj
+                base_grp = (
+                    sec_id * Int32(self.csf_reader.plane.storage.groups)
+                    + output_tile * Int32(self.csf_reader.plane.storage.column_groups)
+                )
+                my_sfb_word_base = (Int64(expert_idx) << Int64(32)) | Int64(base_grp)
+            else:
+                sfb_tile = output_tile + intermediate_tiles
+                if p_proj != Int32(0):
+                    sfb_tile = output_tile
+                my_sfb_word_base = Int64(
+                    (expert_idx * packed_w13_tiles + (sfb_tile >> Int32(1)))
+                    * input_k128_tiles
+                    * Int32(256)
+                    + (sfb_tile & Int32(1)) * Int32(128)
+                    + (proj_tid << Int32(2))
+                )
 
         if cutlass.const_expr(self.per_expert_rates):
             if cutlass.const_expr(
@@ -2723,7 +2893,7 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
         proj_base = epilogue_base + (proj_slot << Int32(14))
 
         sc_svh_base = (
-            Int32(4096)
+            Int32(self.p8_hidden)
             + expert_idx * Int32(3 * self.p8_intermediate)
             + proj_slot * Int32(self.p8_intermediate)
             + output_tile * Int32(128)
@@ -2736,7 +2906,7 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
             get_ptr_as_int64(scale_component, Int64(sc_svh_base + Int32(64)))
         )
 
-        sign_base = Int32(4096 + 288 * 3 * self.p8_intermediate + 4096)
+        sign_base = Int32(self.p8_hidden + self.p8_experts * 3 * self.p8_intermediate + self.p8_hidden)
         pre0_elem = sign_base + output_tile * Int32(256) + raw_idx
         sn_pre0_u0, sn_pre0_u1 = _p8_ld_global_nc_v2_u32(
             get_ptr_as_int64(scale_component, Int64(pre0_elem))
@@ -2758,7 +2928,7 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
         sn_post1_1 = self._coupled_sign(scale_component, post1 + Int32(1))
 
         suh_idx = (
-            Int32(4096 + 2 * self.p8_intermediate)
+            Int32(self.p8_hidden + 2 * self.p8_intermediate)
             + expert_idx * Int32(3 * self.p8_intermediate)
             + output_tile * Int32(128)
             + raw_idx
@@ -3230,6 +3400,14 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
 
         if cutlass.const_expr(self.cold_m16_kernel is not None):
             self.cold_m16_kernel.p8_intermediate = int(self.p8_intermediate)
+            self.cold_m16_kernel.p8_hidden = int(getattr(self, "p8_hidden", 4096))
+            self.cold_m16_kernel.p8_experts = int(getattr(self, "p8_experts", 288))
+            self.cold_m16_kernel.num_topk = int(getattr(self, "num_topk", 8))
+            self.cold_m16_kernel.csf_inline = bool(getattr(self, "csf_inline", False))
+            self.cold_m16_kernel.csf_reader = getattr(self, "csf_reader", None)
+            self.cold_m16_kernel.trellis_alphabet = str(
+                getattr(self, "trellis_alphabet", "e4m3")
+            )
             self.cold_m16_kernel(
                 packed_a_storage,
                 scale_storage,
