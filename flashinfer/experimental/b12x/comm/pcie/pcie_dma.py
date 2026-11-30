@@ -217,8 +217,15 @@ def _align_up(value: int, alignment: int) -> int:
 
 
 def _env_memop_sync(device_ordinal: int) -> bool:
-    """Return True when zero-SM ``cuStreamBatchMemOp`` flag sync is enabled and supported."""
-    raw = os.getenv("B12X_PCIE_DMA_MEMOP_SYNC", "1").strip().lower()
+    """Return True when zero-SM ``cuStreamBatchMemOp`` flag sync is enabled and supported.
+
+    Defaults to off because system-scope stream-memop barriers and per-hop 4-byte CE
+    flag copies regress TP4 ring ``all_reduce`` / ``reduce_scatter`` and large-chunk
+    ``all_gather`` compared with the dedicated ``flag_stream`` SM counter path. Opt in
+    with ``B12X_PCIE_DMA_MEMOP_SYNC=1`` for zero-SM overlapped small/medium ``all_gather``
+    or asymmetric ``x8_rank`` bypass paths.
+    """
+    raw = os.getenv("B12X_PCIE_DMA_MEMOP_SYNC", "0").strip().lower()
     if raw in ("0", "false", "off", "no"):
         return False
     if raw not in ("1", "true", "on", "yes"):
