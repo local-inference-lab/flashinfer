@@ -867,9 +867,9 @@ def test_coupled_prequant_m_le_128_gpu_parity(num_tokens: int):
 
 
 def test_compact_w4a8_max_tokens_sm121_vs_sm120():
-    """Verify coalesced compact W4A8 micro stays capped at 16 tokens on SM121 vs 64 on SM120."""
+    """Verify coalesced compact W4A8 micro matches SM120 at 64 tokens on SM121 (bounded by _COALESCED_MAX_PAIRS)."""
     assert _COMPACT_W4A8_MAX_TOKENS == 64
-    assert _COMPACT_W4A8_MAX_TOKENS_SM121 == 16
+    assert _COMPACT_W4A8_MAX_TOKENS_SM121 == 64
     sm120 = DeviceIdentity("nvidia", (12, 0), 188, "RTX PRO 6000 Blackwell")
     sm121 = DeviceIdentity("nvidia", (12, 1), 48, "NVIDIA GB10")
     base = dict(
@@ -908,11 +908,11 @@ def test_compact_w4a8_max_tokens_sm121_vs_sm120():
     assert _w4a8_mx_micro_preferred(q65, sm120) is False
     assert _heuristic_moe_decode_config(q65, sm120).backend == "dynamic"
 
-    for t in (1, 4, 8, 12, 16):
+    for t in (1, 4, 8, 12, 16, 24, 32, 64):
         q = MoeDecodeQuery(**base, num_tokens=t, routed_rows=t * 6)
         assert _w4a8_mx_micro_preferred(q, sm121) is True
         assert _heuristic_moe_decode_config(q, sm121).backend == "micro"
-    for t in (17, 32, 64):
+    for t in (65, 96):
         q = MoeDecodeQuery(**base, num_tokens=t, routed_rows=t * 6)
         assert _w4a8_mx_micro_preferred(q, sm121) is False
         assert _heuristic_moe_decode_config(q, sm121).backend == "dynamic"
@@ -921,9 +921,15 @@ def test_compact_w4a8_max_tokens_sm121_vs_sm120():
     # while M=64 with top_k=20 (1280 pairs) falls back to dynamic instead of
     # uncoalesced micro.
     q_k16 = MoeDecodeQuery(**{**base, "top_k": 16}, num_tokens=64, routed_rows=64 * 16)
-    assert _w4a8_mx_micro_preferred(q_k16, sm120) is True
-    assert _heuristic_moe_decode_config(q_k16, sm120).backend == "micro"
-
     q_k20 = MoeDecodeQuery(**{**base, "top_k": 20}, num_tokens=64, routed_rows=64 * 20)
-    assert _w4a8_mx_micro_preferred(q_k20, sm120) is False
-    assert _heuristic_moe_decode_config(q_k20, sm120).backend == "dynamic"
+    q_preq64 = MoeDecodeQuery(**{**base, "prequantized_input": True}, num_tokens=64, routed_rows=64 * 6)
+    q_preq65 = MoeDecodeQuery(**{**base, "prequantized_input": True}, num_tokens=65, routed_rows=65 * 6)
+    for dev in (sm120, sm121):
+        assert _w4a8_mx_micro_preferred(q_k16, dev) is True
+        assert _heuristic_moe_decode_config(q_k16, dev).backend == "micro"
+        assert _w4a8_mx_micro_preferred(q_k20, dev) is False
+        assert _heuristic_moe_decode_config(q_k20, dev).backend == "dynamic"
+        assert _w4a8_mx_micro_preferred(q_preq64, dev) is True
+        assert _heuristic_moe_decode_config(q_preq64, dev).backend == "micro"
+        assert _w4a8_mx_micro_preferred(q_preq65, dev) is False
+        assert _heuristic_moe_decode_config(q_preq65, dev).backend == "dynamic"
