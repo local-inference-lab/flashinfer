@@ -67,6 +67,9 @@ def release_weight_views(experts):
     """Evict declaration views borrowing the prepared expert weight destinations."""
     from . import _impl
 
+    cache = getattr(experts, "_weight_views_cache", None)
+    if cache is not None:
+        cache.clear()
     pointers = experts.w1_fp4.data_ptr(), experts.w2_fp4.data_ptr()
     for key in tuple(_impl._WEIGHT_CACHE):
         if len(key) >= 4 and (key[0], key[2]) == pointers:
@@ -74,6 +77,23 @@ def release_weight_views(experts):
     key = _impl._LAST_WEIGHTS[0]
     if key is not None and len(key) >= 4 and (key[0], key[2]) == pointers:
         _impl._LAST_WEIGHTS = (None, None)
+
+
+def _weight_views_cache(state, scale_buffers):
+    """Return a per-experts view cache for immutable scales, or an ephemeral dict."""
+    if scale_buffers:
+        return {}
+    if hasattr(state, "variants"):
+        experts = next(iter(state.variants.values())).experts._impl
+    elif hasattr(state, "experts"):
+        experts = state.experts._impl
+    else:
+        return {}
+    cache = getattr(experts, "_weight_views_cache", None)
+    if cache is None:
+        cache = {}
+        object.__setattr__(experts, "_weight_views_cache", cache)
+    return cache
 
 
 def materialize_scale_templates(experts):
@@ -284,6 +304,7 @@ def prepared_moe_out(
     a4_prefill: bool | None,
 ) -> None:
     state = require_prepared(plan_from_handle(plan_handle), "moe.decode", a.device)
+    scale_buffers = scale_storage or scale_inputs
     binding = state.bind(
         a=a,
         topk_weights=topk_weights,
@@ -298,10 +319,10 @@ def prepared_moe_out(
         output_expert_map=output_expert_map,
         scales_expanded=scales_expanded,
         a4_prefill=a4_prefill,
-        _scale_buffers=scale_storage or scale_inputs,
-        _weight_views_cache={},
+        _scale_buffers=scale_buffers,
+        _weight_views_cache=_weight_views_cache(state, scale_buffers),
     )
-    state.run(_bind_scale_buffers(binding, scale_storage or scale_inputs))
+    state.run(_bind_scale_buffers(binding, scale_buffers))
 
 
 @prepared_moe_out.register_fake
@@ -388,6 +409,7 @@ def prepared_moe_prequant_out(
             prequant_a_values=prequant_a_values,
             prequant_a_scales=prequant_a_scales,
         )
+    scale_buffers = scale_storage or scale_inputs
     binding = state.bind(
         **bind_kwargs,
         topk_weights=topk_weights,
@@ -402,10 +424,10 @@ def prepared_moe_prequant_out(
         output_expert_map=output_expert_map,
         scales_expanded=scales_expanded,
         a4_prefill=a4_prefill,
-        _scale_buffers=scale_storage or scale_inputs,
-        _weight_views_cache={},
+        _scale_buffers=scale_buffers,
+        _weight_views_cache=_weight_views_cache(state, scale_buffers),
     )
-    state.run(_bind_scale_buffers(binding, scale_storage or scale_inputs))
+    state.run(_bind_scale_buffers(binding, scale_buffers))
 
 
 @prepared_moe_prequant_out.register_fake
@@ -461,6 +483,7 @@ def prepared_routed_moe_out(
     scales_expanded: bool,
 ) -> None:
     state = require_prepared(plan_from_handle(plan_handle), "moe.decode", a.device)
+    scale_buffers = scale_storage or scale_inputs
     binding = state.bind(
         a=a,
         router_logits=router_logits,
@@ -474,10 +497,10 @@ def prepared_routed_moe_out(
         image_mask=image_mask,
         num_valid_tokens=num_valid_tokens,
         scales_expanded=scales_expanded,
-        _scale_buffers=scale_storage or scale_inputs,
-        _weight_views_cache={},
+        _scale_buffers=scale_buffers,
+        _weight_views_cache=_weight_views_cache(state, scale_buffers),
     )
-    state.run(_bind_scale_buffers(binding, scale_storage or scale_inputs))
+    state.run(_bind_scale_buffers(binding, scale_buffers))
 
 
 @prepared_routed_moe_out.register_fake
@@ -525,6 +548,7 @@ def prepared_moe_mxfp8_out(
     a4_prefill: bool | None,
 ) -> None:
     state = require_prepared(plan_from_handle(plan_handle), "moe.decode", a.device)
+    scale_buffers = scale_storage or scale_inputs
     binding = state.bind(
         a=a,
         a_scales=a_scales,
@@ -540,10 +564,10 @@ def prepared_moe_mxfp8_out(
         output_expert_map=output_expert_map,
         scales_expanded=scales_expanded,
         a4_prefill=a4_prefill,
-        _scale_buffers=scale_storage or scale_inputs,
-        _weight_views_cache={},
+        _scale_buffers=scale_buffers,
+        _weight_views_cache=_weight_views_cache(state, scale_buffers),
     )
-    state.run(_bind_scale_buffers(binding, scale_storage or scale_inputs))
+    state.run(_bind_scale_buffers(binding, scale_buffers))
 
 
 @prepared_moe_mxfp8_out.register_fake

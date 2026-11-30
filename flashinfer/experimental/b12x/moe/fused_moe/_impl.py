@@ -6815,13 +6815,19 @@ def _ensure_dynamic_nvfp4_tail_views(
 ) -> None:
     if n % 128 == 0 or (not immutable_scales and n % 32 != 16):
         return
-    if activation_spec.is_gated and views.w13_up_sf is None:
+    needs_split = activation_spec.is_gated and views.w13_up_sf is None
+    needs_pad = n % 32 == 16 and views.dynamic_down_fp4 is None
+    if (needs_split or needs_pad) and torch.cuda.is_current_stream_capturing():
+        raise RuntimeError(
+            "dynamic NVFP4 tail weight views must be materialized before CUDA graph capture"
+        )
+    if needs_split:
         views.w13_up_sf, views.w13_gate_sf = _split_gated_nvfp4_scale_views(
             views.w1_scale_storage,
             n,
             k,
         )
-    if n % 32 == 16 and views.dynamic_down_fp4 is None:
+    if needs_pad:
         views.dynamic_down_fp4, views.dynamic_down_sf = _pad_nvfp4_down_for_tma(
             views.w2_storage,
             views.w2_scale_storage,
