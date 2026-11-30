@@ -20,6 +20,10 @@ from b12x.moe._shared.p8.kernels.npk_decode import (
 class P8W4A8MaterializedPhase2Kernel(_SharedPhase2Kernel):
     """The shared phase-2 kernel with the P8 arms' trellis decode law."""
 
+    p8_hidden = 4096
+    p8_experts = 288
+    trellis_alphabet = "e4m3"
+
     @cute.jit
     def _trellis_pair_words(self, smem_base, lane, base0, base1, ia, ib, s2, lut_addr):
         return w4a8_trellis_pair_words_rate_dispatch(
@@ -32,4 +36,5 @@ class P8W4A8MaterializedPhase2Kernel(_SharedPhase2Kernel):
             s2,
             self.trellis_symbol_bits,
             self.trellis_operands_per_symbol,
+            alphabet=self.trellis_alphabet,
         )

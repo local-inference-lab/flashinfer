@@ -25,6 +25,7 @@ from b12x._lib.intrinsics.memory import cp_async4_shared_global, get_ptr_as_int6
 from b12x.moe._shared.kernels.npk_state_law import (
     _PAIR_MIX_MULTIPLIER,
     _PAIR_MIX_OFFSET,
+    _npk_projection_tail_ptx,
     npk_decode_ring3,
     npk_pair_words_both,
     npk_pair_words_both_4rate,
@@ -39,24 +40,30 @@ from b12x.moe._shared.kernels.trellis_ring import trellis128_pair_lane_geom
 
 
 @cute.jit
-def _npk_decode_both(smem_base, base, ia, ib, s2, bits):
+def _npk_decode_both(
+    smem_base, base, ia, ib, s2, bits, alphabet: cutlass.Constexpr[str] = "e4m3"
+):
     """Decode one K16 window's E4M3x4 words for both n8 halves.
 
     The ring law reads the third ring word at K5 and reproduces the two-word
     funnel at K3 and K4; see ``npk_state_law.npk_ring3_windows``.
     """
 
-    return npk_decode_ring3(smem_base, base, ia, ib, s2, bits)
+    return npk_decode_ring3(smem_base, base, ia, ib, s2, bits, alphabet)
 
 
 @cute.jit
-def _npk_pair_words_both(smem_base, lane, base0, base1, ia, ib, s2, bits):
-    return npk_pair_words_both(smem_base, lane, base0, base1, ia, ib, s2, bits)
+def _npk_pair_words_both(
+    smem_base, lane, base0, base1, ia, ib, s2, bits, alphabet: cutlass.Constexpr[str] = "e4m3"
+):
+    return npk_pair_words_both(smem_base, lane, base0, base1, ia, ib, s2, bits, alphabet)
 
 
 @cute.jit
-def _npk_pair_words_both_p25(smem_base, lane, base0, base1, ia, ib, s2):
-    return npk_pair_words_both_p25(smem_base, lane, base0, base1, ia, ib, s2)
+def _npk_pair_words_both_p25(
+    smem_base, lane, base0, base1, ia, ib, s2, alphabet: cutlass.Constexpr[str] = "e4m3"
+):
+    return npk_pair_words_both_p25(smem_base, lane, base0, base1, ia, ib, s2, alphabet)
 
 
 @cute.jit
@@ -72,11 +79,12 @@ def w4a8_trellis_pair_words_dispatch(
     lut_addr,
     lut_in_smem=True,
     direct_lut=False,
+    alphabet: cutlass.Constexpr[str] = "e4m3",
 ):
     """Dispatch SQG or table-free NPK using compile-time LUT mode flags."""
 
     if cutlass.const_expr(not lut_in_smem and not direct_lut):
-        return _npk_pair_words_both(smem_base, lane, base0, base1, ia, ib, s2, bits)
+        return _npk_pair_words_both(smem_base, lane, base0, base1, ia, ib, s2, bits, alphabet)
     return _sqg_pair_words_both(
         smem_base,
         lane,
@@ -103,12 +111,13 @@ def w4a8_trellis_pair_words_rate_dispatch(
     s2,
     symbol_bits,
     operands_per_symbol,
+    alphabet: cutlass.Constexpr[str] = "e4m3",
 ):
     """Dispatch the table-free decoder for scalar and pair rate descriptors."""
 
     if cutlass.const_expr(int(operands_per_symbol) == 2):
-        return _npk_pair_words_both_p25(smem_base, lane, base0, base1, ia, ib, s2)
-    return npk_pair_words_both(smem_base, lane, base0, base1, ia, ib, s2, symbol_bits)
+        return _npk_pair_words_both_p25(smem_base, lane, base0, base1, ia, ib, s2, alphabet)
+    return npk_pair_words_both(smem_base, lane, base0, base1, ia, ib, s2, symbol_bits, alphabet)
 
 
 @cute.jit
@@ -148,12 +157,15 @@ def w4a8_trellis_task_tile_u32(rate_code):
 
 
 @dsl_user_op
-def packed_decode_npk_k2_fast_to_e4m3x8(a, b, s2, *, loc=None, ip=None):
+def packed_decode_npk_k2_fast_to_e4m3x8(
+    a, b, s2, alphabet: str = "e4m3", *, loc=None, ip=None
+):
     """Single-word K2 procedural-NPK decode to E4M3x8 (30-bit span fits in win_a)."""
 
     multiplier = f"{_TRELLIS_MCG:#010x}"
     mask = f"{_TRELLIS_MASK:#010x}"
     or_operand = f"{_TRELLIS_OR:#010x}"
+    tail_ptx = _npk_projection_tail_ptx(str(alphabet))
     asm = f"""
         {{
             .reg .b32 win_a, w0,w1,w2,w3,w4,w5,w6,w7, lo, hi, M;
@@ -181,14 +193,7 @@ def packed_decode_npk_k2_fast_to_e4m3x8(a, b, s2, *, loc=None, ip=None):
             prmt.b32 lo, w2, w3, 0x5410; prmt.b32 hi, w2, w3, 0x7632; add.rn.f16x2 h23, lo, hi;
             prmt.b32 lo, w4, w5, 0x5410; prmt.b32 hi, w4, w5, 0x7632; add.rn.f16x2 h45, lo, hi;
             prmt.b32 lo, w6, w7, 0x5410; prmt.b32 hi, w6, w7, 0x7632; add.rn.f16x2 h67, lo, hi;
-            add.rn.f16x2 h01, h01, h01;
-            add.rn.f16x2 h23, h23, h23;
-            add.rn.f16x2 h45, h45, h45;
-            add.rn.f16x2 h67, h67, h67;
-            cvt.rn.satfinite.e4m3x2.f16x2 e01, h01;
-            cvt.rn.satfinite.e4m3x2.f16x2 e23, h23;
-            cvt.rn.satfinite.e4m3x2.f16x2 e45, h45;
-            cvt.rn.satfinite.e4m3x2.f16x2 e67, h67;
+            {tail_ptx}
             mov.b32 $0, {{e01, e23}};
             mov.b32 $1, {{e45, e67}};
         }}
@@ -215,12 +220,15 @@ def packed_decode_npk_k2_fast_to_e4m3x8(a, b, s2, *, loc=None, ip=None):
 
 
 @dsl_user_op
-def packed_decode_npk_p25_fast_to_e4m3x8(a, b, s2, *, loc=None, ip=None):
+def packed_decode_npk_p25_fast_to_e4m3x8(
+    a, b, s2, alphabet: str = "e4m3", *, loc=None, ip=None
+):
     """Single-word P25 pair-rate procedural-NPK decode to E4M3x8."""
 
     multiplier = f"{_TRELLIS_MCG:#010x}"
     mask = f"{_TRELLIS_MASK:#010x}"
     or_operand = f"{_TRELLIS_OR:#010x}"
+    tail_ptx = _npk_projection_tail_ptx(str(alphabet))
     asm = f"""
         {{
             .reg .b32 win_a, w0,w1,w2,w3,w4,w5,w6,w7, lo, hi, M, A, C;
@@ -250,14 +258,7 @@ def packed_decode_npk_p25_fast_to_e4m3x8(a, b, s2, *, loc=None, ip=None):
             prmt.b32 lo, w2, w3, 0x5410; prmt.b32 hi, w2, w3, 0x7632; add.rn.f16x2 h23, lo, hi;
             prmt.b32 lo, w4, w5, 0x5410; prmt.b32 hi, w4, w5, 0x7632; add.rn.f16x2 h45, lo, hi;
             prmt.b32 lo, w6, w7, 0x5410; prmt.b32 hi, w6, w7, 0x7632; add.rn.f16x2 h67, lo, hi;
-            add.rn.f16x2 h01, h01, h01;
-            add.rn.f16x2 h23, h23, h23;
-            add.rn.f16x2 h45, h45, h45;
-            add.rn.f16x2 h67, h67, h67;
-            cvt.rn.satfinite.e4m3x2.f16x2 e01, h01;
-            cvt.rn.satfinite.e4m3x2.f16x2 e23, h23;
-            cvt.rn.satfinite.e4m3x2.f16x2 e45, h45;
-            cvt.rn.satfinite.e4m3x2.f16x2 e67, h67;
+            {tail_ptx}
             mov.b32 $0, {{e01, e23}};
             mov.b32 $1, {{e45, e67}};
         }}
@@ -285,7 +286,7 @@ def packed_decode_npk_p25_fast_to_e4m3x8(a, b, s2, *, loc=None, ip=None):
 
 @dsl_user_op
 def packed_decode_npk_scalar_fast_to_e4m3x8(
-    a, b, s2, bits: int, *, loc=None, ip=None
+    a, b, s2, bits: int, alphabet: str = "e4m3", *, loc=None, ip=None
 ):
     """Constant-rate K3/K4 procedural-NPK decode to E4M3x8 with shf.r.wrap."""
 
@@ -297,6 +298,7 @@ def packed_decode_npk_scalar_fast_to_e4m3x8(
     multiplier = f"{_TRELLIS_MCG:#010x}"
     mask = f"{_TRELLIS_MASK:#010x}"
     or_operand = f"{_TRELLIS_OR:#010x}"
+    tail_ptx = _npk_projection_tail_ptx(str(alphabet))
     asm = f"""
         {{
             .reg .b32 win_a, win_b, t, _unused;
@@ -330,14 +332,7 @@ def packed_decode_npk_scalar_fast_to_e4m3x8(
             prmt.b32 lo, w2, w3, 0x5410; prmt.b32 hi, w2, w3, 0x7632; add.rn.f16x2 h23, lo, hi;
             prmt.b32 lo, w4, w5, 0x5410; prmt.b32 hi, w4, w5, 0x7632; add.rn.f16x2 h45, lo, hi;
             prmt.b32 lo, w6, w7, 0x5410; prmt.b32 hi, w6, w7, 0x7632; add.rn.f16x2 h67, lo, hi;
-            add.rn.f16x2 h01, h01, h01;
-            add.rn.f16x2 h23, h23, h23;
-            add.rn.f16x2 h45, h45, h45;
-            add.rn.f16x2 h67, h67, h67;
-            cvt.rn.satfinite.e4m3x2.f16x2 e01, h01;
-            cvt.rn.satfinite.e4m3x2.f16x2 e23, h23;
-            cvt.rn.satfinite.e4m3x2.f16x2 e45, h45;
-            cvt.rn.satfinite.e4m3x2.f16x2 e67, h67;
+            {tail_ptx}
             mov.b32 $0, {{e01, e23}};
             mov.b32 $1, {{e45, e67}};
         }}
@@ -365,7 +360,7 @@ def packed_decode_npk_scalar_fast_to_e4m3x8(
 
 @dsl_user_op
 def packed_decode_npk_scalar32_fast_to_e4m3x8(
-    a, b, s2, s2_b, from_hi, bits: int, *, loc=None, ip=None
+    a, b, s2, s2_b, from_hi, bits: int, alphabet: str = "e4m3", *, loc=None, ip=None
 ):
     """32-bit-only constant-rate K3/K4 procedural-NPK decode to E4M3x8 (no 64-bit shr.u64)."""
 
@@ -377,6 +372,7 @@ def packed_decode_npk_scalar32_fast_to_e4m3x8(
     multiplier = f"{_TRELLIS_MCG:#010x}"
     mask = f"{_TRELLIS_MASK:#010x}"
     or_operand = f"{_TRELLIS_OR:#010x}"
+    tail_ptx = _npk_projection_tail_ptx(str(alphabet))
     w5_extract = (
         "prmt.b32 w5, win_a, 0, 0x4421;"
         if bits == 4
@@ -420,14 +416,7 @@ def packed_decode_npk_scalar32_fast_to_e4m3x8(
             prmt.b32 lo, w2, w3, 0x5410; prmt.b32 hi, w2, w3, 0x7632; add.rn.f16x2 h23, lo, hi;
             prmt.b32 lo, w4, w5, 0x5410; prmt.b32 hi, w4, w5, 0x7632; add.rn.f16x2 h45, lo, hi;
             prmt.b32 lo, w6, w7, 0x5410; prmt.b32 hi, w6, w7, 0x7632; add.rn.f16x2 h67, lo, hi;
-            add.rn.f16x2 h01, h01, h01;
-            add.rn.f16x2 h23, h23, h23;
-            add.rn.f16x2 h45, h45, h45;
-            add.rn.f16x2 h67, h67, h67;
-            cvt.rn.satfinite.e4m3x2.f16x2 e01, h01;
-            cvt.rn.satfinite.e4m3x2.f16x2 e23, h23;
-            cvt.rn.satfinite.e4m3x2.f16x2 e45, h45;
-            cvt.rn.satfinite.e4m3x2.f16x2 e67, h67;
+            {tail_ptx}
             mov.b32 $0, {{e01, e23}};
             mov.b32 $1, {{e45, e67}};
         }}
@@ -515,28 +504,29 @@ def w4a8_trellis_decode_prefetched_fixed_rate(
     s2_b,
     from_hi,
     rate_code_const: cutlass.Constexpr[int],
+    alphabet: cutlass.Constexpr[str] = "e4m3",
 ):
     """Decode prefetched shared-memory trellis words into QMMA B-register pairs."""
 
     if cutlass.const_expr(int(rate_code_const) == 0):
-        own_lo, own_hi = packed_decode_npk_k2_fast_to_e4m3x8(a0, b0, s2)
-        send_lo, send_hi = packed_decode_npk_k2_fast_to_e4m3x8(a1, b1, s2)
+        own_lo, own_hi = packed_decode_npk_k2_fast_to_e4m3x8(a0, b0, s2, str(alphabet))
+        send_lo, send_hi = packed_decode_npk_k2_fast_to_e4m3x8(a1, b1, s2, str(alphabet))
     elif cutlass.const_expr(int(rate_code_const) == 1):
-        own_lo, own_hi = packed_decode_npk_p25_fast_to_e4m3x8(a0, b0, s2)
-        send_lo, send_hi = packed_decode_npk_p25_fast_to_e4m3x8(a1, b1, s2)
+        own_lo, own_hi = packed_decode_npk_p25_fast_to_e4m3x8(a0, b0, s2, str(alphabet))
+        send_lo, send_hi = packed_decode_npk_p25_fast_to_e4m3x8(a1, b1, s2, str(alphabet))
     elif cutlass.const_expr(int(rate_code_const) == 2):
         own_lo, own_hi = packed_decode_npk_scalar32_fast_to_e4m3x8(
-            a0, b0, s2, s2_b, from_hi, 3
+            a0, b0, s2, s2_b, from_hi, 3, str(alphabet)
         )
         send_lo, send_hi = packed_decode_npk_scalar32_fast_to_e4m3x8(
-            a1, b1, s2, s2_b, from_hi, 3
+            a1, b1, s2, s2_b, from_hi, 3, str(alphabet)
         )
     elif cutlass.const_expr(int(rate_code_const) == 3):
         own_lo, own_hi = packed_decode_npk_scalar32_fast_to_e4m3x8(
-            a0, b0, s2, s2_b, from_hi, 4
+            a0, b0, s2, s2_b, from_hi, 4, str(alphabet)
         )
         send_lo, send_hi = packed_decode_npk_scalar32_fast_to_e4m3x8(
-            a1, b1, s2, s2_b, from_hi, 4
+            a1, b1, s2, s2_b, from_hi, 4, str(alphabet)
         )
     else:
         raise ValueError(
@@ -558,6 +548,7 @@ def w4a8_trellis_pair_words_fixed_rate(
     ib,
     s2,
     rate_code_const: cutlass.Constexpr[int],
+    alphabet: cutlass.Constexpr[str] = "e4m3",
 ):
     """Rate-specialized QMMA B-pair decode with zero runtime rate branching."""
 
@@ -566,17 +557,17 @@ def w4a8_trellis_pair_words_fixed_rate(
     a1 = Uint32(ld_shared_u32(smem_base + ((base1 + ia) << Int32(2))))
     b1 = Uint32(ld_shared_u32(smem_base + ((base1 + ib) << Int32(2))))
     if cutlass.const_expr(int(rate_code_const) == 0):
-        e0_lo, e0_hi = packed_decode_npk_k2_fast_to_e4m3x8(a0, b0, s2)
-        e1_lo, e1_hi = packed_decode_npk_k2_fast_to_e4m3x8(a1, b1, s2)
+        e0_lo, e0_hi = packed_decode_npk_k2_fast_to_e4m3x8(a0, b0, s2, str(alphabet))
+        e1_lo, e1_hi = packed_decode_npk_k2_fast_to_e4m3x8(a1, b1, s2, str(alphabet))
     elif cutlass.const_expr(int(rate_code_const) == 1):
-        e0_lo, e0_hi = packed_decode_npk_p25_fast_to_e4m3x8(a0, b0, s2)
-        e1_lo, e1_hi = packed_decode_npk_p25_fast_to_e4m3x8(a1, b1, s2)
+        e0_lo, e0_hi = packed_decode_npk_p25_fast_to_e4m3x8(a0, b0, s2, str(alphabet))
+        e1_lo, e1_hi = packed_decode_npk_p25_fast_to_e4m3x8(a1, b1, s2, str(alphabet))
     elif cutlass.const_expr(int(rate_code_const) == 2):
-        e0_lo, e0_hi = packed_decode_npk_scalar_fast_to_e4m3x8(a0, b0, s2, 3)
-        e1_lo, e1_hi = packed_decode_npk_scalar_fast_to_e4m3x8(a1, b1, s2, 3)
+        e0_lo, e0_hi = packed_decode_npk_scalar_fast_to_e4m3x8(a0, b0, s2, 3, str(alphabet))
+        e1_lo, e1_hi = packed_decode_npk_scalar_fast_to_e4m3x8(a1, b1, s2, 3, str(alphabet))
     elif cutlass.const_expr(int(rate_code_const) == 3):
-        e0_lo, e0_hi = packed_decode_npk_scalar_fast_to_e4m3x8(a0, b0, s2, 4)
-        e1_lo, e1_hi = packed_decode_npk_scalar_fast_to_e4m3x8(a1, b1, s2, 4)
+        e0_lo, e0_hi = packed_decode_npk_scalar_fast_to_e4m3x8(a0, b0, s2, 4, str(alphabet))
+        e1_lo, e1_hi = packed_decode_npk_scalar_fast_to_e4m3x8(a1, b1, s2, 4, str(alphabet))
     else:
         raise ValueError(
             f"unsupported fixed-rate code {int(rate_code_const)!r}; "
@@ -680,11 +671,12 @@ def w4a8_trellis_task_pair_words(
     s2,
     rate_code,
     allow_k4: cutlass.Constexpr[bool] = False,
+    alphabet: cutlass.Constexpr[str] = "e4m3",
 ):
     """Decode one K32 B pair for one task's 4-rate runtime rate code (0=k2, 1=p25, 2=k3, 3=k4)."""
 
     return npk_pair_words_both_4rate(
-        smem_base, lane, base0, base1, ia, ib, s2, rate_code
+        smem_base, lane, base0, base1, ia, ib, s2, rate_code, alphabet
     )
 
 

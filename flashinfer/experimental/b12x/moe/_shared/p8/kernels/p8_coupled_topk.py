@@ -253,11 +253,15 @@ def _p8_st_global_v2_u32(ptr: Int64, u0: Uint32, u1: Uint32, *, loc=None, ip=Non
 class P8CoupledTopKSumKernel:
     threads_per_cta = 128
 
-    def __init__(self, *, topk: int = 8, hidden: int = 4096):
-        if topk != 8 or hidden != 4096 or hidden % 512:
-            raise ValueError("P8 coupled reducer requires topk=8 and H=4096")
+    def __init__(self, *, topk: int = 8, hidden: int = 4096, experts: int = 288):
+        if topk <= 0 or hidden <= 0 or hidden % 512 or experts <= 0:
+            raise ValueError(
+                f"P8 coupled reducer requires positive topk/experts and 512-aligned hidden; "
+                f"got topk={topk}, hidden={hidden}, experts={experts}"
+            )
         self.topk = int(topk)
         self.hidden = int(hidden)
+        self.experts = int(experts)
 
     @cute.jit
     def __call__(
@@ -343,7 +347,8 @@ class P8CoupledTopKSumKernel:
         scale_component = cute.make_tensor(
             scale_component_ptr,
             cute.make_layout(
-                (Int64(4096 + 288 * 3 * 2048 + self.hidden),), stride=(1,)
+                (Int64(self.hidden) + Int64(self.experts * 3) * Int64(p8_intermediate) + Int64(self.hidden),),
+                stride=(1,),
             ),
         )
         output = cute.make_tensor(
@@ -384,7 +389,8 @@ class P8CoupledTopKSumKernel:
         scale_component = cute.make_tensor(
             scale_component_ptr,
             cute.make_layout(
-                (Int64(4096 + 288 * 3 * 2048 + self.hidden),), stride=(1,)
+                (Int64(self.hidden) + Int64(self.experts * 3) * Int64(p8_intermediate) + Int64(self.hidden),),
+                stride=(1,),
             ),
         )
         output = cute.make_tensor(
@@ -473,68 +479,53 @@ class P8CoupledTopKSumKernel:
         route_row_stride_const: cutlass.Constexpr[int],
         out_block_col: Int32,
     ):
-        row0 = Int64(token) * Int64(8)
-        w_ptr = get_ptr_as_int64(weights, row0)
-        w0, w1, w2, w3 = _p8_ld_global_nc_v4_f32(w_ptr)
-        w4, w5, w6, w7 = _p8_ld_global_nc_v4_f32(w_ptr + Int64(16))
-
+        row0 = Int64(token) * Int64(self.topk)
         r_stride_bytes = Int64(int(route_row_stride_const) * 4)
         r_ptr0 = get_ptr_as_int64(
             routes, row0 * Int64(int(route_row_stride_const)) + Int64(route_col)
         )
-        r0_0, r0_1, r0_2, r0_3 = _p8_ld_global_cs_v4_f32(r_ptr0)
-        r1_0, r1_1, r1_2, r1_3 = _p8_ld_global_cs_v4_f32(r_ptr0 + r_stride_bytes)
-        r2_0, r2_1, r2_2, r2_3 = _p8_ld_global_cs_v4_f32(r_ptr0 + Int64(2) * r_stride_bytes)
-        r3_0, r3_1, r3_2, r3_3 = _p8_ld_global_cs_v4_f32(r_ptr0 + Int64(3) * r_stride_bytes)
-        r4_0, r4_1, r4_2, r4_3 = _p8_ld_global_cs_v4_f32(r_ptr0 + Int64(4) * r_stride_bytes)
-        r5_0, r5_1, r5_2, r5_3 = _p8_ld_global_cs_v4_f32(r_ptr0 + Int64(5) * r_stride_bytes)
-        r6_0, r6_1, r6_2, r6_3 = _p8_ld_global_cs_v4_f32(r_ptr0 + Int64(6) * r_stride_bytes)
-        r7_0, r7_1, r7_2, r7_3 = _p8_ld_global_cs_v4_f32(r_ptr0 + Int64(7) * r_stride_bytes)
-
         a0 = cutlass.Float32(0.0)
         a1 = cutlass.Float32(0.0)
         a2 = cutlass.Float32(0.0)
         a3 = cutlass.Float32(0.0)
-        if w0 != cutlass.Float32(0.0):
-            a0 += w0 * r0_0
-            a1 += w0 * r0_1
-            a2 += w0 * r0_2
-            a3 += w0 * r0_3
-        if w1 != cutlass.Float32(0.0):
-            a0 += w1 * r1_0
-            a1 += w1 * r1_1
-            a2 += w1 * r1_2
-            a3 += w1 * r1_3
-        if w2 != cutlass.Float32(0.0):
-            a0 += w2 * r2_0
-            a1 += w2 * r2_1
-            a2 += w2 * r2_2
-            a3 += w2 * r2_3
-        if w3 != cutlass.Float32(0.0):
-            a0 += w3 * r3_0
-            a1 += w3 * r3_1
-            a2 += w3 * r3_2
-            a3 += w3 * r3_3
-        if w4 != cutlass.Float32(0.0):
-            a0 += w4 * r4_0
-            a1 += w4 * r4_1
-            a2 += w4 * r4_2
-            a3 += w4 * r4_3
-        if w5 != cutlass.Float32(0.0):
-            a0 += w5 * r5_0
-            a1 += w5 * r5_1
-            a2 += w5 * r5_2
-            a3 += w5 * r5_3
-        if w6 != cutlass.Float32(0.0):
-            a0 += w6 * r6_0
-            a1 += w6 * r6_1
-            a2 += w6 * r6_2
-            a3 += w6 * r6_3
-        if w7 != cutlass.Float32(0.0):
-            a0 += w7 * r7_0
-            a1 += w7 * r7_1
-            a2 += w7 * r7_2
-            a3 += w7 * r7_3
+        if cutlass.const_expr(self.topk == 8):
+            w_ptr = get_ptr_as_int64(weights, row0)
+            w0, w1, w2, w3 = _p8_ld_global_nc_v4_f32(w_ptr)
+            w4, w5, w6, w7 = _p8_ld_global_nc_v4_f32(w_ptr + Int64(16))
+            r0_0, r0_1, r0_2, r0_3 = _p8_ld_global_cs_v4_f32(r_ptr0)
+            r1_0, r1_1, r1_2, r1_3 = _p8_ld_global_cs_v4_f32(r_ptr0 + r_stride_bytes)
+            r2_0, r2_1, r2_2, r2_3 = _p8_ld_global_cs_v4_f32(r_ptr0 + Int64(2) * r_stride_bytes)
+            r3_0, r3_1, r3_2, r3_3 = _p8_ld_global_cs_v4_f32(r_ptr0 + Int64(3) * r_stride_bytes)
+            r4_0, r4_1, r4_2, r4_3 = _p8_ld_global_cs_v4_f32(r_ptr0 + Int64(4) * r_stride_bytes)
+            r5_0, r5_1, r5_2, r5_3 = _p8_ld_global_cs_v4_f32(r_ptr0 + Int64(5) * r_stride_bytes)
+            r6_0, r6_1, r6_2, r6_3 = _p8_ld_global_cs_v4_f32(r_ptr0 + Int64(6) * r_stride_bytes)
+            r7_0, r7_1, r7_2, r7_3 = _p8_ld_global_cs_v4_f32(r_ptr0 + Int64(7) * r_stride_bytes)
+            for wk, r0, r1, r2, r3 in (
+                (w0, r0_0, r0_1, r0_2, r0_3),
+                (w1, r1_0, r1_1, r1_2, r1_3),
+                (w2, r2_0, r2_1, r2_2, r2_3),
+                (w3, r3_0, r3_1, r3_2, r3_3),
+                (w4, r4_0, r4_1, r4_2, r4_3),
+                (w5, r5_0, r5_1, r5_2, r5_3),
+                (w6, r6_0, r6_1, r6_2, r6_3),
+                (w7, r7_0, r7_1, r7_2, r7_3),
+            ):
+                if wk != cutlass.Float32(0.0):
+                    a0 += wk * r0
+                    a1 += wk * r1
+                    a2 += wk * r2
+                    a3 += wk * r3
+        else:
+            for k in cutlass.range_constexpr(self.topk):
+                wk = cutlass.Float32(weights[row0 + Int64(k)])
+                r0, r1, r2, r3 = _p8_ld_global_cs_v4_f32(
+                    r_ptr0 + Int64(k) * r_stride_bytes
+                )
+                if wk != cutlass.Float32(0.0):
+                    a0 += wk * r0
+                    a1 += wk * r1
+                    a2 += wk * r2
+                    a3 += wk * r3
 
         self._finish_h512_and_store(
             output, smem_base, token, warp, lane, out_block_col, a0, a1, a2, a3
@@ -586,14 +577,10 @@ class P8CoupledTopKSumKernel:
         p8_intermediate: Int32,
         l2_resident_const: cutlass.Constexpr[bool],
     ):
-        row0 = Int64(token) * Int64(8)
-        w_ptr = get_ptr_as_int64(weights, row0)
-        w0, w1, w2, w3 = _p8_ld_global_nc_v4_f32(w_ptr)
-        w4, w5, w6, w7 = _p8_ld_global_nc_v4_f32(w_ptr + Int64(16))
-
+        row0 = Int64(token) * Int64(self.topk)
         svh_elem = (
-            Int64(4096)
-            + Int64(288 * 3) * Int64(p8_intermediate)
+            Int64(self.hidden)
+            + Int64(self.experts * 3) * Int64(p8_intermediate)
             + Int64(out_block_col + warp * Int32(128) + (lane << Int32(2)))
         )
         svh0, svh1, svh2, svh3 = _p8_ld_global_nc_f16x4_to_f32x4(
@@ -605,53 +592,55 @@ class P8CoupledTopKSumKernel:
             routes_u32,
             row0 * Int64(int(route_u32_stride_const)) + Int64(route_u32_col),
         )
-        if cutlass.const_expr(l2_resident_const):
-            p0_0, p0_1 = _p8_ld_global_ca_v2_u32(r_ptr0)
-            p1_0, p1_1 = _p8_ld_global_ca_v2_u32(r_ptr0 + r_stride_bytes)
-            p2_0, p2_1 = _p8_ld_global_ca_v2_u32(r_ptr0 + Int64(2) * r_stride_bytes)
-            p3_0, p3_1 = _p8_ld_global_ca_v2_u32(r_ptr0 + Int64(3) * r_stride_bytes)
-            p4_0, p4_1 = _p8_ld_global_ca_v2_u32(r_ptr0 + Int64(4) * r_stride_bytes)
-            p5_0, p5_1 = _p8_ld_global_ca_v2_u32(r_ptr0 + Int64(5) * r_stride_bytes)
-            p6_0, p6_1 = _p8_ld_global_ca_v2_u32(r_ptr0 + Int64(6) * r_stride_bytes)
-            p7_0, p7_1 = _p8_ld_global_ca_v2_u32(r_ptr0 + Int64(7) * r_stride_bytes)
-        else:
-            p0_0, p0_1 = _p8_ld_global_cs_v2_u32(r_ptr0)
-            p1_0, p1_1 = _p8_ld_global_cs_v2_u32(r_ptr0 + r_stride_bytes)
-            p2_0, p2_1 = _p8_ld_global_cs_v2_u32(r_ptr0 + Int64(2) * r_stride_bytes)
-            p3_0, p3_1 = _p8_ld_global_cs_v2_u32(r_ptr0 + Int64(3) * r_stride_bytes)
-            p4_0, p4_1 = _p8_ld_global_cs_v2_u32(r_ptr0 + Int64(4) * r_stride_bytes)
-            p5_0, p5_1 = _p8_ld_global_cs_v2_u32(r_ptr0 + Int64(5) * r_stride_bytes)
-            p6_0, p6_1 = _p8_ld_global_cs_v2_u32(r_ptr0 + Int64(6) * r_stride_bytes)
-            p7_0, p7_1 = _p8_ld_global_cs_v2_u32(r_ptr0 + Int64(7) * r_stride_bytes)
-
         a0 = cutlass.Float32(0.0)
         a1 = cutlass.Float32(0.0)
         a2 = cutlass.Float32(0.0)
         a3 = cutlass.Float32(0.0)
-        a0, a1, a2, a3 = self._accum_fp16_route(
-            a0, a1, a2, a3, w0, p0_0, p0_1, lane, svh0, svh1, svh2, svh3
-        )
-        a0, a1, a2, a3 = self._accum_fp16_route(
-            a0, a1, a2, a3, w1, p1_0, p1_1, lane, svh0, svh1, svh2, svh3
-        )
-        a0, a1, a2, a3 = self._accum_fp16_route(
-            a0, a1, a2, a3, w2, p2_0, p2_1, lane, svh0, svh1, svh2, svh3
-        )
-        a0, a1, a2, a3 = self._accum_fp16_route(
-            a0, a1, a2, a3, w3, p3_0, p3_1, lane, svh0, svh1, svh2, svh3
-        )
-        a0, a1, a2, a3 = self._accum_fp16_route(
-            a0, a1, a2, a3, w4, p4_0, p4_1, lane, svh0, svh1, svh2, svh3
-        )
-        a0, a1, a2, a3 = self._accum_fp16_route(
-            a0, a1, a2, a3, w5, p5_0, p5_1, lane, svh0, svh1, svh2, svh3
-        )
-        a0, a1, a2, a3 = self._accum_fp16_route(
-            a0, a1, a2, a3, w6, p6_0, p6_1, lane, svh0, svh1, svh2, svh3
-        )
-        a0, a1, a2, a3 = self._accum_fp16_route(
-            a0, a1, a2, a3, w7, p7_0, p7_1, lane, svh0, svh1, svh2, svh3
-        )
+        if cutlass.const_expr(self.topk == 8):
+            w_ptr = get_ptr_as_int64(weights, row0)
+            w0, w1, w2, w3 = _p8_ld_global_nc_v4_f32(w_ptr)
+            w4, w5, w6, w7 = _p8_ld_global_nc_v4_f32(w_ptr + Int64(16))
+            if cutlass.const_expr(l2_resident_const):
+                p0_0, p0_1 = _p8_ld_global_ca_v2_u32(r_ptr0)
+                p1_0, p1_1 = _p8_ld_global_ca_v2_u32(r_ptr0 + r_stride_bytes)
+                p2_0, p2_1 = _p8_ld_global_ca_v2_u32(r_ptr0 + Int64(2) * r_stride_bytes)
+                p3_0, p3_1 = _p8_ld_global_ca_v2_u32(r_ptr0 + Int64(3) * r_stride_bytes)
+                p4_0, p4_1 = _p8_ld_global_ca_v2_u32(r_ptr0 + Int64(4) * r_stride_bytes)
+                p5_0, p5_1 = _p8_ld_global_ca_v2_u32(r_ptr0 + Int64(5) * r_stride_bytes)
+                p6_0, p6_1 = _p8_ld_global_ca_v2_u32(r_ptr0 + Int64(6) * r_stride_bytes)
+                p7_0, p7_1 = _p8_ld_global_ca_v2_u32(r_ptr0 + Int64(7) * r_stride_bytes)
+            else:
+                p0_0, p0_1 = _p8_ld_global_cs_v2_u32(r_ptr0)
+                p1_0, p1_1 = _p8_ld_global_cs_v2_u32(r_ptr0 + r_stride_bytes)
+                p2_0, p2_1 = _p8_ld_global_cs_v2_u32(r_ptr0 + Int64(2) * r_stride_bytes)
+                p3_0, p3_1 = _p8_ld_global_cs_v2_u32(r_ptr0 + Int64(3) * r_stride_bytes)
+                p4_0, p4_1 = _p8_ld_global_cs_v2_u32(r_ptr0 + Int64(4) * r_stride_bytes)
+                p5_0, p5_1 = _p8_ld_global_cs_v2_u32(r_ptr0 + Int64(5) * r_stride_bytes)
+                p6_0, p6_1 = _p8_ld_global_cs_v2_u32(r_ptr0 + Int64(6) * r_stride_bytes)
+                p7_0, p7_1 = _p8_ld_global_cs_v2_u32(r_ptr0 + Int64(7) * r_stride_bytes)
+            for wk, p0, p1 in (
+                (w0, p0_0, p0_1),
+                (w1, p1_0, p1_1),
+                (w2, p2_0, p2_1),
+                (w3, p3_0, p3_1),
+                (w4, p4_0, p4_1),
+                (w5, p5_0, p5_1),
+                (w6, p6_0, p6_1),
+                (w7, p7_0, p7_1),
+            ):
+                a0, a1, a2, a3 = self._accum_fp16_route(
+                    a0, a1, a2, a3, wk, p0, p1, lane, svh0, svh1, svh2, svh3
+                )
+        else:
+            for k in cutlass.range_constexpr(self.topk):
+                wk = cutlass.Float32(weights[row0 + Int64(k)])
+                if cutlass.const_expr(l2_resident_const):
+                    p0, p1 = _p8_ld_global_ca_v2_u32(r_ptr0 + Int64(k) * r_stride_bytes)
+                else:
+                    p0, p1 = _p8_ld_global_cs_v2_u32(r_ptr0 + Int64(k) * r_stride_bytes)
+                a0, a1, a2, a3 = self._accum_fp16_route(
+                    a0, a1, a2, a3, wk, p0, p1, lane, svh0, svh1, svh2, svh3
+                )
 
         self._finish_h512_and_store(
             output, smem_base, token, warp, lane, out_block_col, a0, a1, a2, a3
@@ -683,7 +672,7 @@ class P8CoupledTopKSumKernel:
             col = out_block_col + warp * Int32(128) + (lane << Int32(2))
             self._reduce_and_store_h512(
                 routes, weights, output, smem_base,
-                token, warp, lane, col, 4096, out_block_col,
+                token, warp, lane, col, self.hidden, out_block_col,
             )
 
     @cute.kernel
@@ -741,7 +730,7 @@ class P8CoupledTopKSumKernel:
             u32_col = (out_block_col >> Int32(1)) + warp * Int32(64) + (lane << Int32(1))
             self._reduce_and_store_h512_fp16(
                 routes_u32, weights, scale_component, output, smem_base,
-                token, warp, lane, u32_col, 2048, out_block_col,
+                token, warp, lane, u32_col, self.hidden // 2, out_block_col,
                 p8_intermediate, False,
             )
 

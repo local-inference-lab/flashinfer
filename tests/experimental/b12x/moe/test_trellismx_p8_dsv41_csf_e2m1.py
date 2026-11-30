@@ -1,0 +1,206 @@
+"""SM120 tests for procedural-NPK E2M1 projection, inline CSF scales, and DeepSeek-V4.1 P8 geometry."""
+
+from __future__ import annotations
+
+import hashlib
+import pytest
+import torch
+
+import cutlass
+import cutlass.cute as cute
+from cutlass.cutlass_dsl import Int32, Int64, Uint32
+from cutlass.cute.runtime import from_dlpack, make_ptr
+
+from b12x._lib.intrinsics.atomics import ld_shared_u32
+from b12x._lib.intrinsics.memory import st_global_u32
+from b12x._lib.quant.csf_inline import CsfInlineReader
+from b12x._lib.utils.device import current_cuda_stream
+from b12x.moe._shared.kernels.npk_state_law import (
+    npk_decode_states_reference,
+    packed_decode_npk_to_e4m3x8,
+)
+from b12x.moe._shared.p8.options import P8RuntimeOptions
+from b12x.moe._shared.p8.plan import P8ProgramSpec
+from b12x.moe._shared.p8.rates import (
+    CSF_ROW_BASE_ENCODING,
+    PER_EXPERT_SCHEMA_V2,
+    RATE_CODE,
+    RATE_TILE_U32,
+    csf_inline_geometry,
+    decode_row_base_csf_plane,
+    pack_row_base_csf_to_block_payload,
+)
+
+
+def _encode_row_base_csf(plane: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Encode a uint8 [..., cols] UE8M0 plane into row-base + 1-bit delta + uint32 exceptions."""
+    flat = plane.detach().cpu().contiguous().reshape(-1, plane.shape[-1])
+    rows, cols = flat.shape
+    hist = torch.zeros((rows, 256), dtype=torch.int32)
+    hist.scatter_add_(1, flat.to(torch.int64), torch.ones_like(flat, dtype=torch.int32))
+    base = (hist[:, :-1] + hist[:, 1:]).argmax(dim=1).to(torch.uint8)
+    delta = flat.to(torch.int16) - base[:, None].to(torch.int16)
+    in_range = (delta == 0) | (delta == 1)
+    bits = (delta == 1).to(torch.uint8)
+    pad = (8 - (cols % 8)) % 8
+    if pad:
+        bits = torch.cat((bits, torch.zeros((rows, pad), dtype=torch.uint8)), dim=1)
+    shifts = torch.arange(8, dtype=torch.uint8)
+    bitplane = (bits.reshape(rows, -1, 8) << shifts).sum(dim=-1, dtype=torch.int16).to(torch.uint8).contiguous()
+    exc_flat = (~in_range).reshape(-1).nonzero(as_tuple=False).squeeze(-1)
+    exceptions = flat.reshape(-1)[exc_flat].to(torch.uint8).contiguous()
+    exc_index = exc_flat.to(torch.uint32).contiguous()
+    return base.contiguous(), bitplane, exceptions, exc_index
+
+
+class _NpkDecodeAllStates:
+    def __init__(self, alphabet: str):
+        self.alphabet = alphabet
+
+    @cute.kernel
+    def kernel(self, out_lo: cute.Tensor):
+        tidx = cute.arch.thread_idx()[0] + cute.arch.block_idx()[0] * Int32(256)
+        lo, _ = packed_decode_npk_to_e4m3x8(Uint32(tidx), Uint32(tidx), 4, self.alphabet)
+        out_lo[tidx] = lo
+
+    @cute.jit
+    def __call__(self, out_lo: cute.Tensor, stream):
+        self.kernel(out_lo).launch(grid=(256, 1, 1), block=(256, 1, 1), stream=stream)
+
+
+class _CsfExpandAllGroups:
+    def __init__(self, geom: tuple[int, ...]):
+        self.reader = CsfInlineReader(geom)
+        self.sections = self.reader.plane.sections
+        self.groups_per_sec = self.reader.plane.storage.groups
+        self.cg = self.reader.plane.storage.column_groups
+        self.sec_rows = self.reader.plane.rows
+
+    @cute.kernel
+    def kernel(self, storage: cute.Pointer, out: cute.Pointer):
+        tid, _, _ = cute.arch.thread_idx()
+        bid_g, bid_e, _ = cute.arch.block_idx()
+        smem = cute.arch.alloc_smem(cutlass.Uint8, 512, alignment=16)
+        group = Int32(bid_g)
+        expert = Int32(bid_e)
+        self.reader.stage_compressed(storage, expert, group, smem, Int32(tid))
+        cute.arch.cp_async_commit_group()
+        cute.arch.cp_async_wait_group(0)
+        cute.arch.fence_proxy("async.shared", space="cta")
+        cute.arch.sync_warp()
+        self.reader.expand_compressed(storage, group, smem, Int32(tid))
+        sec = group // Int32(self.groups_per_sec)
+        sg = group % Int32(self.groups_per_sec)
+        rg = sg // Int32(self.cg)
+        c = sg % Int32(self.cg)
+        out_u32 = cute.recast_ptr(out, dtype=cutlass.Uint32)
+        smem_addr = smem.toint().to(Int32)
+        for q in cutlass.range_constexpr(4):
+            row_in_tile = Int32(tid) * Int32(4) + Int32(q)
+            w = ld_shared_u32(smem_addr + row_in_tile * Int32(4))
+            dst_idx = (
+                ((Int64(expert) * Int64(self.sections) + Int64(sec)) * Int64(self.sec_rows)
+                 + Int64(rg * Int32(128) + row_in_tile)) * Int64(self.cg)
+                + Int64(c)
+            )
+            st_global_u32((out_u32 + dst_idx).toint(), w)
+
+    @cute.jit
+    def __call__(self, storage: cute.Pointer, out: cute.Pointer, n_groups: Int32, n_experts: Int32, stream):
+        self.kernel(storage, out).launch(grid=(n_groups, n_experts, 1), block=(32, 1, 1), stream=stream)
+
+
+def _require_sm120():
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 12:
+        pytest.skip("SM120 GPU required")
+
+
+@pytest.mark.parametrize("alphabet", ["e4m3", "e2m1"])
+def test_npk_inline_ptx_matches_reference_all_65536_states(alphabet: str) -> None:
+    _require_sm120()
+    dev = torch.device("cuda")
+    out_lo = torch.empty(65536, dtype=torch.int32, device=dev)
+    runner = _NpkDecodeAllStates(alphabet)
+    runner(from_dlpack(out_lo), current_cuda_stream())
+    torch.cuda.synchronize()
+    got_u8 = ((out_lo.cpu() >> 24) & 0xFF).to(torch.uint8)
+    ref_u8 = npk_decode_states_reference(torch.arange(65536, dtype=torch.int32), alphabet=alphabet)
+    got_canon = torch.where(got_u8 == 0x80, torch.zeros_like(got_u8), got_u8)
+    ref_canon = torch.where(ref_u8 == 0x80, torch.zeros_like(ref_u8), ref_u8)
+    assert torch.equal(got_canon, ref_canon), (
+        f"{alphabet} mismatch count: {int((got_canon != ref_canon).sum().item())}/65536"
+    )
+
+
+@pytest.mark.parametrize(
+    ("experts", "rows", "cols", "group_rows"),
+    [
+        (8, 2304, 160, 1152),  # W13 geometry (C divisible by 8, 2 sections)
+        (8, 5120, 36, None),   # W2 geometry (C divisible by 4 but not 8, 1 section)
+    ],
+)
+def test_row_base_csf_inline_block_payload_roundtrip(
+    experts: int, rows: int, cols: int, group_rows: int | None
+) -> None:
+    _require_sm120()
+    dev = torch.device("cuda")
+    gen = torch.Generator(device="cpu").manual_seed(17)
+    base_val = torch.randint(115, 130, (experts, rows, 1), generator=gen, dtype=torch.int32)
+    delta = torch.randint(0, 2, (experts, rows, cols), generator=gen, dtype=torch.int32)
+    plane = (base_val + delta).to(torch.uint8)
+    # Inject ~6% multi-step exceptions across rows and columns.
+    exc_mask = torch.rand((experts, rows, cols), generator=gen) < 0.06
+    exc_vals = torch.randint(105, 142, (experts, rows, cols), generator=gen, dtype=torch.int32).to(torch.uint8)
+    plane = torch.where(exc_mask, exc_vals, plane)
+
+    rb, bp, ex, ei = _encode_row_base_csf(plane)
+    assert torch.equal(decode_row_base_csf_plane(rb, bp, ex, ei, shape=(experts, rows, cols)), plane)
+
+    payload = pack_row_base_csf_to_block_payload(
+        rb, bp, ex, ei, experts=experts, rows=rows, columns=cols, group_rows=group_rows, device=dev
+    )
+    sections = 1 if group_rows is None else rows // group_rows
+    sec_rows = rows if group_rows is None else group_rows
+    geom = csf_inline_geometry(experts=experts, section_rows=sec_rows, columns=cols, sections=sections)
+    out = torch.empty((experts, rows, cols), dtype=torch.uint8, device=dev)
+    runner = _CsfExpandAllGroups(geom)
+    runner(
+        make_ptr(cutlass.Uint8, payload.storage.data_ptr(), cute.AddressSpace.gmem, assumed_align=16),
+        make_ptr(cutlass.Uint8, out.data_ptr(), cute.AddressSpace.gmem, assumed_align=16),
+        Int32(sections * (sec_rows // 128) * (cols // 4)),
+        Int32(experts),
+        current_cuda_stream(),
+    )
+    torch.cuda.synchronize()
+    assert torch.equal(out.cpu(), plane)
+
+
+def test_p8_program_spec_supports_dsv41_geometry_and_csf_inline() -> None:
+    opts = P8RuntimeOptions(
+        compact_scale_storage=True,
+        compact_input_storage=True,
+        csf_inline_scales=True,
+    )
+    spec_a = P8ProgramSpec.from_options(
+        opts,
+        rate_set=("k2", "k3", "k4"),
+        alphabet="e4m3",
+        experts=384,
+        hidden=5120,
+        intermediate=1152,
+        topk=6,
+    )
+    spec_b = P8ProgramSpec.from_options(
+        opts,
+        rate_set=("k2", "k3", "k4"),
+        alphabet="e2m1",
+        experts=384,
+        hidden=5120,
+        intermediate=1152,
+        topk=6,
+    )
+    assert spec_a.csf_inline_scales is True
+    assert spec_a.alphabet == "e4m3"
+    assert spec_b.alphabet == "e2m1"
+    assert spec_a != spec_b
+    assert (spec_b.experts, spec_b.hidden, spec_b.intermediate, spec_b.topk) == (384, 5120, 1152, 6)

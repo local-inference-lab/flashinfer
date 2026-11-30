@@ -20,6 +20,10 @@ from b12x.moe._shared.p8.kernels.npk_decode import (
 class P8W4A8MaterializedPhase1Kernel(_SharedPhase1Kernel):
     """The shared phase-1 kernel with the P8 arms' trellis decode law."""
 
+    p8_hidden = 4096
+    p8_experts = 288
+    trellis_alphabet = "e4m3"
+
     # The P8 loader fenced the async proxy before the generic-proxy reads of
     # the staged tiles; keep that ordering.
     fence_async_stage = True
@@ -36,4 +40,5 @@ class P8W4A8MaterializedPhase1Kernel(_SharedPhase1Kernel):
             s2,
             self.trellis_symbol_bits,
             self.trellis_operands_per_symbol,
+            alphabet=self.trellis_alphabet,
         )

@@ -76,6 +76,7 @@ class P8RuntimeOptions:
     debug_capture: bool = False
     compact_scale_storage: bool = False
     compact_input_storage: bool = False
+    csf_inline_scales: bool = False
 
     def __post_init__(self) -> None:
         for name, allowed in _OPTION_FIELD_TYPES.items():

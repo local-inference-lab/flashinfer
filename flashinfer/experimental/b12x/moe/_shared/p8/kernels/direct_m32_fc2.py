@@ -87,6 +87,9 @@ class P8SmallMPhase2Kernel(P8W4A8MaterializedPhase2Kernel):
     p8_tile_major = False
     tile_m = 16
     p8_intermediate = 512
+    p8_hidden = 4096
+    p8_experts = 288
+    trellis_alphabet = "e4m3"
     source_tile_m = 16
     mma_m_blocks = 1
     owned_row_groups = 4
@@ -212,7 +215,7 @@ class P8SmallMPhase2Kernel(P8W4A8MaterializedPhase2Kernel):
     ) -> cutlass.Float32:
         """Apply shared down svh after output H128 and before route sum."""
 
-        down_svh_base = Int32(4096 + 288 * 3 * self.p8_intermediate)
+        down_svh_base = Int32(self.p8_hidden + self.p8_experts * 3 * self.p8_intermediate)
         return value * scale_component[down_svh_base + output_col].to(cutlass.Float32)
 
     @cute.jit
@@ -417,6 +420,7 @@ class P8SmallMPhase2Kernel(P8W4A8MaterializedPhase2Kernel):
                                 tr_s2,
                                 rate_code,
                                 self.trellis_tile_u32 >= 32,
+                                alphabet=self.trellis_alphabet,
                             )
                         else:
                             tr_b0 = (Int32(kb * 16) + tr_n16) * staged_tile_u32
@@ -431,6 +435,7 @@ class P8SmallMPhase2Kernel(P8W4A8MaterializedPhase2Kernel):
                                     tr_s2,
                                     self.trellis_symbol_bits,
                                     self.trellis_operands_per_symbol,
+                                    alphabet=self.trellis_alphabet,
                                 )
                             )
                         b0_arr[th * 2] = d_lo0

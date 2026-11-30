@@ -49,6 +49,7 @@ class P8ProgramSpec:
 
     rate_set: tuple[str, ...] | None = None
     trellis_bits: int | None = None
+    alphabet: str = "e4m3"
     experts: int
     hidden: int
     intermediate: int
@@ -65,6 +66,7 @@ class P8ProgramSpec:
     rp2_skip_input_clear: bool
     prefill_chunk_tokens: int
     compact_input_storage: bool
+    csf_inline_scales: bool = False
     p8_down_remainder: bool
     dx2_phases: str
     p8_dx2_rowpack: bool
@@ -105,6 +107,7 @@ class P8ProgramSpec:
         options,
         *,
         rate_set: tuple[str, ...],
+        alphabet: str = "e4m3",
         experts: int = 288,
         hidden: int = 4096,
         intermediate: int = 512,
@@ -117,6 +120,7 @@ class P8ProgramSpec:
         serving = P8LaunchConfig.serving()
         return cls(
             rate_set=rate_set,
+            alphabet=alphabet,
             experts=experts,
             hidden=hidden,
             intermediate=intermediate,
@@ -134,6 +138,7 @@ class P8ProgramSpec:
             rp2_skip_input_clear=options.rp2_skip_input_clear,
             prefill_chunk_tokens=options.prefill_chunk_tokens,
             compact_input_storage=options.compact_input_storage,
+            csf_inline_scales=options.csf_inline_scales,
             p8_down_remainder=options.down_remainder == "dx2",
             dx2_phases=options.down_remainder_phases,
             p8_dx2_rowpack=options.down_remainder in ("rp", "rp2"),
@@ -293,8 +298,8 @@ def use_fp16_route_output(
                 tile_m == 32
                 and len(spec.rate_set) > 1
                 and spec.intermediate >= 256
-                and spec.topk == 8
-                and spec.hidden == 4096
+                and spec.topk > 0
+                and spec.hidden % 512 == 0
             )
         )
     )

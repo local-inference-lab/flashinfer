@@ -252,10 +252,15 @@ class MoEDynamicKernelBackend:
         self.nvfp4_csf_inline = bool(csf_inline_scales and quant_recipe == "nvfp4")
         self.csf_w13_reader = None
         self.csf_down_reader = None
-        if self.csf_inline_scales and quant_recipe not in {"nvfp4", "w4a8_mx"}:
-            raise ValueError("Inline CSF requires native FP4 weights")
+        if self.csf_inline_scales and quant_recipe not in {
+            "nvfp4",
+            "w4a8_mx",
+            "w4a8_trellis",
+        }:
+            raise ValueError("Inline CSF requires native FP4 or TrellisMX weights")
         if (
             self.csf_inline_scales
+            and quant_recipe != "w4a8_trellis"
             and mma_tiler_mn[0] not in {16, 32}
             and not (w4a8_n64_repacked and mma_tiler_mn[0] in {64, 128})
         ):
@@ -568,7 +573,7 @@ class MoEDynamicKernelBackend:
             and share_input_across_experts
             and mma_tiler_mn in {(16, 128), (32, 128)}
             and activation == "silu"
-            and num_topk == 8
+            and num_topk > 0
             and not self.trellis_intermediate_hadamard
             and not self.trellis_direct_lut
         ):
