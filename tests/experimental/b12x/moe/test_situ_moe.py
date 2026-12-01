@@ -363,18 +363,51 @@ def test_nvfp4_accuracy_and_csf_equivalence(tokens: int, has_csf: bool):
             plan_c, plan_d = situ_moe.plan(caps_c), situ_moe.plan(caps_d)
             _prepare(plan_c, device)
             _prepare(plan_d, device)
-            sc_c = [torch.empty(s.shape, dtype=s.dtype, device=s.device) for s in plan_c.scratch_specs()]
-            sc_d = [torch.empty(s.shape, dtype=s.dtype, device=s.device) for s in plan_d.scratch_specs()]
+            sc_c = [
+                torch.empty(s.shape, dtype=s.dtype, device=s.device)
+                for s in plan_c.scratch_specs()
+            ]
+            sc_d = [
+                torch.empty(s.shape, dtype=s.dtype, device=s.device)
+                for s in plan_d.scratch_specs()
+            ]
             out_c, out_d = torch.empty_like(x), torch.empty_like(x)
-            situ_moe.run(situ_moe.bind(
-                plan_c, scratch=sc_c, x=x, ids=ids, weights=weights,
-                w13=w13, s13=csf13.components[0], w2=w2, s2=csf2.components[0], output=out_c,
-                g13=g13, g2=g2, s13_exc=exc13, s13_slab_offsets=off13, s2_exc=exc2, s2_slab_offsets=off2,
-            ))
-            situ_moe.run(situ_moe.bind(
-                plan_d, scratch=sc_d, x=x, ids=ids, weights=weights,
-                w13=w13, s13=s13, w2=w2, s2=s2, output=out_d, g13=g13, g2=g2,
-            ))
+            situ_moe.run(
+                situ_moe.bind(
+                    plan_c,
+                    scratch=sc_c,
+                    x=x,
+                    ids=ids,
+                    weights=weights,
+                    w13=w13,
+                    s13=csf13.components[0],
+                    w2=w2,
+                    s2=csf2.components[0],
+                    output=out_c,
+                    g13=g13,
+                    g2=g2,
+                    s13_exc=exc13,
+                    s13_slab_offsets=off13,
+                    s2_exc=exc2,
+                    s2_slab_offsets=off2,
+                )
+            )
+            situ_moe.run(
+                situ_moe.bind(
+                    plan_d,
+                    scratch=sc_d,
+                    x=x,
+                    ids=ids,
+                    weights=weights,
+                    w13=w13,
+                    s13=s13,
+                    w2=w2,
+                    s2=s2,
+                    output=out_d,
+                    g13=g13,
+                    g2=g2,
+                )
+            )
             torch.cuda.synchronize()
             if det:
                 assert torch.equal(out_c, out_d), (
@@ -572,28 +605,48 @@ def test_nvfp4_reference_nearest_even_tie_breaking():
     block[0, 2] = 1.0
     block[0, 3] = 1.0
     rec = _quant_nvfp4_4o6_ref(block)
-    assert abs(rec[0, 1].item() - 1.0) < 1e-4, f"expected 0.75 -> 1.0 (even tie), got {rec[0, 1].item()}"
+    assert abs(rec[0, 1].item() - 1.0) < 1e-4, (
+        f"expected 0.75 -> 1.0 (even tie), got {rec[0, 1].item()}"
+    )
 
 
 def test_validation_rejects_invalid_queries_configs_and_bindings():
     device = torch.device("cuda")
     # Nonpositive hidden/intermediate rejected during query validation.
     assert not situ_moe.supports(
-        weight_format="nvfp4", hidden=-256, intermediate=128, num_experts=1, top_k=1, max_tokens=1
+        weight_format="nvfp4",
+        hidden=-256,
+        intermediate=128,
+        num_experts=1,
+        top_k=1,
+        max_tokens=1,
     )
     assert not situ_moe.supports(
-        weight_format="nvfp4", hidden=256, intermediate=0, num_experts=1, top_k=1, max_tokens=1
+        weight_format="nvfp4",
+        hidden=256,
+        intermediate=0,
+        num_experts=1,
+        top_k=1,
+        max_tokens=1,
     )
 
     # CSF prefill tile SMEM overflow (hidden=12288, intermediate=256, prefill_tile_m=128 -> 133,632 B > 99 KiB).
     big_caps = situ_moe.Caps(
-        device=device, weight_format="nvfp4", hidden=12288, intermediate=256,
-        num_experts=4, top_k=1, max_tokens=128, has_csf=True,
+        device=device,
+        weight_format="nvfp4",
+        hidden=12288,
+        intermediate=256,
+        num_experts=4,
+        top_k=1,
+        max_tokens=128,
+        has_csf=True,
     )
     with pytest.raises(ValueError, match="99 KiB"):
         plan_bad = situ_moe.plan(
             big_caps,
-            override=situ_moe.SituMoeConfig(use_decode_kernel=False, prefill_tile_m=128, fused_route_sum=False),
+            override=situ_moe.SituMoeConfig(
+                use_decode_kernel=False, prefill_tile_m=128, fused_route_sum=False
+            ),
         )
         _prepare(plan_bad, device)
     # Default config automatically picks a fitting tile (BM <= 32, BN=64).
@@ -603,12 +656,22 @@ def test_validation_rejects_invalid_queries_configs_and_bindings():
     # Bind-time rejections: exceeding max_tokens, missing gains, padded/misaligned operands, strided ids, wrong expert dim.
     e, h, inter, top_k = 16, 512, 256, 4
     caps = situ_moe.Caps(
-        device=device, weight_format="nvfp4", hidden=h, intermediate=inter,
-        num_experts=e, top_k=top_k, max_tokens=4, has_csf=False, deterministic_output=True,
+        device=device,
+        weight_format="nvfp4",
+        hidden=h,
+        intermediate=inter,
+        num_experts=e,
+        top_k=top_k,
+        max_tokens=4,
+        has_csf=False,
+        deterministic_output=True,
     )
     plan = situ_moe.plan(caps)
     _prepare(plan, device)
-    scratch = [torch.empty(s.shape, dtype=s.dtype, device=s.device) for s in plan.scratch_specs()]
+    scratch = [
+        torch.empty(s.shape, dtype=s.dtype, device=s.device)
+        for s in plan.scratch_specs()
+    ]
     w13, s13, g13, w2, s2, g2 = _make_nvfp4_weights(e, h, inter, device)
     x = torch.randn((2, h), dtype=torch.bfloat16, device=device)
     out = torch.empty_like(x)
@@ -618,23 +681,97 @@ def test_validation_rejects_invalid_queries_configs_and_bindings():
     with pytest.raises(ValueError, match="max_tokens"):
         x_big = torch.randn((5, h), dtype=torch.bfloat16, device=device)
         situ_moe.bind(
-            plan, scratch=scratch, x=x_big, ids=torch.zeros((5, top_k), dtype=torch.int32, device=device),
+            plan,
+            scratch=scratch,
+            x=x_big,
+            ids=torch.zeros((5, top_k), dtype=torch.int32, device=device),
             weights=torch.ones((5, top_k), dtype=torch.float32, device=device),
-            w13=w13, s13=s13, w2=w2, s2=s2, output=torch.empty_like(x_big), g13=g13, g2=g2,
+            w13=w13,
+            s13=s13,
+            w2=w2,
+            s2=s2,
+            output=torch.empty_like(x_big),
+            g13=g13,
+            g2=g2,
         )
     with pytest.raises(ValueError, match="g13 and g2"):
-        situ_moe.bind(plan, scratch=scratch, x=x, ids=ids, weights=weights, w13=w13, s13=s13, w2=w2, s2=s2, output=out)
+        situ_moe.bind(
+            plan,
+            scratch=scratch,
+            x=x,
+            ids=ids,
+            weights=weights,
+            w13=w13,
+            s13=s13,
+            w2=w2,
+            s2=s2,
+            output=out,
+        )
     with pytest.raises(ValueError, match="contiguous"):
         x_pad = torch.randn((2, h + 8), dtype=torch.bfloat16, device=device)[:, :h]
-        situ_moe.bind(plan, scratch=scratch, x=x_pad, ids=ids, weights=weights, w13=w13, s13=s13, w2=w2, s2=s2, output=out, g13=g13, g2=g2)
+        situ_moe.bind(
+            plan,
+            scratch=scratch,
+            x=x_pad,
+            ids=ids,
+            weights=weights,
+            w13=w13,
+            s13=s13,
+            w2=w2,
+            s2=s2,
+            output=out,
+            g13=g13,
+            g2=g2,
+        )
     with pytest.raises(ValueError, match="aligned"):
-        x_mis = torch.randn((2 * h + 1,), dtype=torch.bfloat16, device=device)[1:].view(2, h)
-        situ_moe.bind(plan, scratch=scratch, x=x_mis, ids=ids, weights=weights, w13=w13, s13=s13, w2=w2, s2=s2, output=out, g13=g13, g2=g2)
+        x_mis = torch.randn((2 * h + 1,), dtype=torch.bfloat16, device=device)[1:].view(
+            2, h
+        )
+        situ_moe.bind(
+            plan,
+            scratch=scratch,
+            x=x_mis,
+            ids=ids,
+            weights=weights,
+            w13=w13,
+            s13=s13,
+            w2=w2,
+            s2=s2,
+            output=out,
+            g13=g13,
+            g2=g2,
+        )
     with pytest.raises(ValueError, match="contiguous"):
         ids_strided = torch.zeros((top_k, 2), dtype=torch.int32, device=device).t()
-        situ_moe.bind(plan, scratch=scratch, x=x, ids=ids_strided, weights=weights, w13=w13, s13=s13, w2=w2, s2=s2, output=out, g13=g13, g2=g2)
+        situ_moe.bind(
+            plan,
+            scratch=scratch,
+            x=x,
+            ids=ids_strided,
+            weights=weights,
+            w13=w13,
+            s13=s13,
+            w2=w2,
+            s2=s2,
+            output=out,
+            g13=g13,
+            g2=g2,
+        )
     with pytest.raises(ValueError, match="w13"):
-        situ_moe.bind(plan, scratch=scratch, x=x, ids=ids, weights=weights, w13=w13[: e - 1], s13=s13, w2=w2, s2=s2, output=out, g13=g13, g2=g2)
+        situ_moe.bind(
+            plan,
+            scratch=scratch,
+            x=x,
+            ids=ids,
+            weights=weights,
+            w13=w13[: e - 1],
+            s13=s13,
+            w2=w2,
+            s2=s2,
+            output=out,
+            g13=g13,
+            g2=g2,
+        )
 
 
 def test_smaller_live_decode_batch_and_out_of_range_expert_ids():
@@ -643,12 +780,22 @@ def test_smaller_live_decode_batch_and_out_of_range_expert_ids():
     e, h, inter, top_k = 16, 512, 256, 4
     w13, s13, g13, w2, s2, g2 = _make_nvfp4_weights(e, h, inter, device)
     caps = situ_moe.Caps(
-        device=device, weight_format="nvfp4", hidden=h, intermediate=inter,
-        num_experts=e, top_k=top_k, max_tokens=4, has_csf=False, deterministic_output=True,
+        device=device,
+        weight_format="nvfp4",
+        hidden=h,
+        intermediate=inter,
+        num_experts=e,
+        top_k=top_k,
+        max_tokens=4,
+        has_csf=False,
+        deterministic_output=True,
     )
     plan = situ_moe.plan(caps)
     _prepare(plan, device)
-    scratch = [torch.empty(s.shape, dtype=s.dtype, device=s.device) for s in plan.scratch_specs()]
+    scratch = [
+        torch.empty(s.shape, dtype=s.dtype, device=s.device)
+        for s in plan.scratch_specs()
+    ]
     # Poison scratch with NaN to prove unwritten routes are never summed when eid == e.
     scratch[0].fill_(0xFF)
     x = (torch.randn((1, h), device=device) * 0.5).to(torch.bfloat16)
@@ -656,16 +803,35 @@ def test_smaller_live_decode_batch_and_out_of_range_expert_ids():
     weights = torch.tensor([[0.5, 0.25, 0.1, 0.5]], dtype=torch.float32, device=device)
     out = torch.empty_like(x)
     binding = situ_moe.bind(
-        plan, scratch=scratch, x=x, ids=ids, weights=weights,
-        w13=w13, s13=s13, w2=w2, s2=s2, output=out, g13=g13, g2=g2,
+        plan,
+        scratch=scratch,
+        x=x,
+        ids=ids,
+        weights=weights,
+        w13=w13,
+        s13=s13,
+        w2=w2,
+        s2=s2,
+        output=out,
+        g13=g13,
+        g2=g2,
     )
     situ_moe.run(binding)
     torch.cuda.synchronize()
     assert torch.isfinite(out).all()
     ids_ref = ids.clone()
     ids_ref[ids_ref >= e] = -1
-    ref = _reference_situ_moe(x, ids_ref, weights, _dequant_nvfp4(w13, s13, g13), _dequant_nvfp4(w2, s2, g2), is_nvfp4=True)
-    cos = torch.nn.functional.cosine_similarity(out.float().flatten(), ref.float().flatten(), dim=0).item()
+    ref = _reference_situ_moe(
+        x,
+        ids_ref,
+        weights,
+        _dequant_nvfp4(w13, s13, g13),
+        _dequant_nvfp4(w2, s2, g2),
+        is_nvfp4=True,
+    )
+    cos = torch.nn.functional.cosine_similarity(
+        out.float().flatten(), ref.float().flatten(), dim=0
+    ).item()
     assert cos > 0.999
 
 
@@ -681,17 +847,139 @@ def test_mxfp8_decode_zero_weight_extreme_scale_no_nan():
     ids = torch.tensor([[0, 1]], dtype=torch.int32, device=device)
     weights = torch.tensor([[0.5, 0.5]], dtype=torch.float32, device=device)
     caps = situ_moe.Caps(
-        device=device, weight_format="mxfp8", hidden=h, intermediate=inter,
-        num_experts=e, top_k=top_k, max_tokens=1,
+        device=device,
+        weight_format="mxfp8",
+        hidden=h,
+        intermediate=inter,
+        num_experts=e,
+        top_k=top_k,
+        max_tokens=1,
     )
     plan = situ_moe.plan(caps)
     _prepare(plan, device)
-    scratch = [torch.empty(s.shape, dtype=s.dtype, device=s.device) for s in plan.scratch_specs()]
+    scratch = [
+        torch.empty(s.shape, dtype=s.dtype, device=s.device)
+        for s in plan.scratch_specs()
+    ]
     out = torch.empty_like(x)
-    situ_moe.run(situ_moe.bind(
-        plan, scratch=scratch, x=x, ids=ids, weights=weights,
-        w13=w13, s13=s13, w2=w2, s2=s2, output=out,
-    ))
+    situ_moe.run(
+        situ_moe.bind(
+            plan,
+            scratch=scratch,
+            x=x,
+            ids=ids,
+            weights=weights,
+            w13=w13,
+            s13=s13,
+            w2=w2,
+            s2=s2,
+            output=out,
+        )
+    )
     torch.cuda.synchronize()
     assert torch.isfinite(out).all()
     assert out.abs().max().item() == 0.0
+
+
+@pytest.mark.parametrize(
+    ("num_experts", "max_routes", "num_routes", "pattern"),
+    [
+        (1, 64, 64, "random"),
+        (16, 64, 0, "random"),
+        (128, 64, 64, "random"),
+        (128, 512, 317, "random"),
+        (129, 256, 200, "random"),
+        (129, 512, 512, "single_last_expert"),
+        (256, 256, 200, "all_invalid"),
+        (512, 512, 512, "random"),
+        (64, 100, 150, "random"),
+        (64, 100, -5, "random"),
+    ],
+)
+def test_small_prefill_build_tasks_bit_exact(
+    num_experts, max_routes, num_routes, pattern
+):
+    """Verify SituSmallPrefillBuildTasksKernel matches CPU reference bit-for-bit across boundary geometries."""
+    import cutlass
+    from cutlass.cute.runtime import from_dlpack
+
+    from b12x._lib.compiler import compile as b12x_compile
+    from b12x._lib.compiler import run_compiled
+    from b12x._lib.utils.device import current_cuda_stream
+    from b12x.moe.situ_moe._prefill import SituSmallPrefillBuildTasksKernel
+
+    tile_m = 16
+    max_tasks = (max_routes + tile_m - 1) // tile_m + num_experts
+    device = torch.device("cuda")
+    g = torch.Generator(device="cpu").manual_seed(
+        1000 + num_experts + max_routes + num_routes
+    )
+    if pattern == "single_last_expert":
+        ids_cpu = torch.full((max_routes,), num_experts - 1, dtype=torch.int32)
+    elif pattern == "all_invalid":
+        ids_cpu = torch.where(
+            torch.arange(max_routes) % 2 == 0,
+            torch.full((max_routes,), -1, dtype=torch.int32),
+            torch.full((max_routes,), num_experts + 3, dtype=torch.int32),
+        )
+    else:
+        ids_cpu = torch.randint(
+            -2, num_experts + 2, (max_routes,), generator=g, dtype=torch.int32
+        )
+    ids = ids_cpu.to(device)
+    counts = torch.full((num_experts,), -99, device=device, dtype=torch.int32)
+    rows = torch.full((num_experts, max_routes), -77, device=device, dtype=torch.int32)
+    task_expert = torch.full((max_tasks,), -88, device=device, dtype=torch.int32)
+    task_begin = torch.full((max_tasks,), -66, device=device, dtype=torch.int32)
+
+    stream = current_cuda_stream()
+    prog = b12x_compile(
+        SituSmallPrefillBuildTasksKernel(num_experts, max_routes, tile_m, max_tasks),
+        from_dlpack(ids, assumed_align=4),
+        from_dlpack(counts, assumed_align=4),
+        from_dlpack(rows, assumed_align=4),
+        from_dlpack(task_expert, assumed_align=4),
+        from_dlpack(task_begin, assumed_align=4),
+        cutlass.Int32(num_routes),
+        stream,
+    )
+    run_compiled(
+        prog,
+        (
+            from_dlpack(ids, assumed_align=4),
+            from_dlpack(counts, assumed_align=4),
+            from_dlpack(rows, assumed_align=4),
+            from_dlpack(task_expert, assumed_align=4),
+            from_dlpack(task_begin, assumed_align=4),
+            cutlass.Int32(num_routes),
+            stream,
+        ),
+    )
+    torch.cuda.synchronize()
+
+    ref_counts = [0] * num_experts
+    ref_rows = [[] for _ in range(num_experts)]
+    eff_routes = max(0, min(num_routes, max_routes))
+    for r in range(eff_routes):
+        e = int(ids_cpu[r])
+        if 0 <= e < num_experts:
+            ref_rows[e].append(r)
+            ref_counts[e] += 1
+    ref_te = [-1] * max_tasks
+    ref_tb = []
+    t = 0
+    for e in range(num_experts):
+        c = ref_counts[e]
+        if c > 0:
+            nt = (c + tile_m - 1) // tile_m
+            for k in range(nt):
+                ref_te[t] = e
+                ref_tb.append(k * tile_m)
+                t += 1
+
+    assert counts.cpu().tolist() == ref_counts
+    got_rows = rows.cpu().tolist()
+    for e in range(num_experts):
+        assert got_rows[e][: ref_counts[e]] == ref_rows[e]
+    assert task_expert.cpu().tolist() == ref_te
+    assert task_begin.cpu().tolist()[:t] == ref_tb

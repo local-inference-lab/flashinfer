@@ -29,7 +29,7 @@ from ._tuning import (
     validate_query,
 )
 
-_COMPILE_VERSION = 4
+_COMPILE_VERSION = 5
 _SMALL_BUILD_TASKS_MAX_ROUTES = 512
 _SMALL_BUILD_TASKS_MAX_EXPERTS = 1024
 
@@ -624,13 +624,19 @@ class PreparedSituMoe:
         _validate_packed_aligned("w2", w2, 16)
         if q.weight_format == "nvfp4":
             if g13 is None or g2 is None:
-                raise ValueError("nvfp4 situ_moe requires g13 and g2 global scale tensors")
+                raise ValueError(
+                    "nvfp4 situ_moe requires g13 and g2 global scale tensors"
+                )
             expected_w13 = (e, 2 * inter, h // 2)
             expected_w2 = (e, h, inter // 2)
             if tuple(w13.shape) != expected_w13:
-                raise ValueError(f"nvfp4 w13 must have shape {expected_w13}, got {tuple(w13.shape)}")
+                raise ValueError(
+                    f"nvfp4 w13 must have shape {expected_w13}, got {tuple(w13.shape)}"
+                )
             if tuple(w2.shape) != expected_w2:
-                raise ValueError(f"nvfp4 w2 must have shape {expected_w2}, got {tuple(w2.shape)}")
+                raise ValueError(
+                    f"nvfp4 w2 must have shape {expected_w2}, got {tuple(w2.shape)}"
+                )
             _validate_packed_aligned("s13", s13, 16)
             _validate_packed_aligned("s2", s2, 16)
             _validate_packed_aligned("g13", g13, 4)
@@ -647,12 +653,20 @@ class PreparedSituMoe:
                     raise ValueError(
                         "CSF situ_moe requires s13_exc, s13_slab_offsets, s2_exc, and s2_slab_offsets"
                     )
-                expected_s13 = (e, (2 * inter) // 16, 16 * (1 + ((h // 16) * 4 + 7) // 8))
+                expected_s13 = (
+                    e,
+                    (2 * inter) // 16,
+                    16 * (1 + ((h // 16) * 4 + 7) // 8),
+                )
                 expected_s2 = (e, h // 16, 16 * (1 + ((inter // 16) * 4 + 7) // 8))
                 if tuple(s13.shape) != expected_s13:
-                    raise ValueError(f"CSF s13 must have shape {expected_s13}, got {tuple(s13.shape)}")
+                    raise ValueError(
+                        f"CSF s13 must have shape {expected_s13}, got {tuple(s13.shape)}"
+                    )
                 if tuple(s2.shape) != expected_s2:
-                    raise ValueError(f"CSF s2 must have shape {expected_s2}, got {tuple(s2.shape)}")
+                    raise ValueError(
+                        f"CSF s2 must have shape {expected_s2}, got {tuple(s2.shape)}"
+                    )
                 if s13_slab_offsets.numel() != e * ((2 * inter) // 16) + 1:
                     raise ValueError("s13_slab_offsets length mismatch")
                 if s2_slab_offsets.numel() != e * (h // 16) + 1:
@@ -665,22 +679,34 @@ class PreparedSituMoe:
                 expected_s13 = (e, 2 * inter, h // 16)
                 expected_s2 = (e, h, inter // 16)
                 if tuple(s13.shape) != expected_s13:
-                    raise ValueError(f"nvfp4 s13 must have shape {expected_s13}, got {tuple(s13.shape)}")
+                    raise ValueError(
+                        f"nvfp4 s13 must have shape {expected_s13}, got {tuple(s13.shape)}"
+                    )
                 if tuple(s2.shape) != expected_s2:
-                    raise ValueError(f"nvfp4 s2 must have shape {expected_s2}, got {tuple(s2.shape)}")
+                    raise ValueError(
+                        f"nvfp4 s2 must have shape {expected_s2}, got {tuple(s2.shape)}"
+                    )
         else:
             expected_w13 = (e, 2 * inter, h)
             expected_w2 = (e, h, inter)
             expected_s13 = (e, 2 * inter, h // 32)
             expected_s2 = (e, h, inter // 32)
             if tuple(w13.shape) != expected_w13:
-                raise ValueError(f"mxfp8 w13 must have shape {expected_w13}, got {tuple(w13.shape)}")
+                raise ValueError(
+                    f"mxfp8 w13 must have shape {expected_w13}, got {tuple(w13.shape)}"
+                )
             if tuple(w2.shape) != expected_w2:
-                raise ValueError(f"mxfp8 w2 must have shape {expected_w2}, got {tuple(w2.shape)}")
+                raise ValueError(
+                    f"mxfp8 w2 must have shape {expected_w2}, got {tuple(w2.shape)}"
+                )
             if tuple(s13.shape) != expected_s13:
-                raise ValueError(f"mxfp8 s13 must have shape {expected_s13}, got {tuple(s13.shape)}")
+                raise ValueError(
+                    f"mxfp8 s13 must have shape {expected_s13}, got {tuple(s13.shape)}"
+                )
             if tuple(s2.shape) != expected_s2:
-                raise ValueError(f"mxfp8 s2 must have shape {expected_s2}, got {tuple(s2.shape)}")
+                raise ValueError(
+                    f"mxfp8 s2 must have shape {expected_s2}, got {tuple(s2.shape)}"
+                )
             _validate_packed_aligned("s13", s13, 8)
             _validate_packed_aligned("s2", s2, 8)
 

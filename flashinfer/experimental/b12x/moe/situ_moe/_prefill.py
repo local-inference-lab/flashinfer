@@ -208,10 +208,11 @@ class SituPrefillBuildTasksKernel:
 
 
 class SituSmallPrefillBuildTasksKernel:
-    """Single-CTA fused clear + pack + task-table builder for small batches (R <= 512).
+    """Single-CTA warp-parallel fused clear + pack + task-table builder for small batches (R <= 512).
 
     Replaces 3 kernel launches (route_clear + route_pack + build_tasks) and all
-    global atomics with 1 CTA using SMEM-only deterministic packing.
+    global atomics with 1 CTA where all 128 threads scan SMEM route IDs and build
+    per-expert row lists and prefix-summed task tables in parallel.
     """
 
     def __init__(self, num_experts: int, max_routes: int, tile_m: int, max_tasks: int):
@@ -219,10 +220,19 @@ class SituSmallPrefillBuildTasksKernel:
         self.max_routes = int(max_routes)
         self.tile_m = int(tile_m)
         self.max_tasks = int(max_tasks)
+        if self.num_experts <= 0 or self.max_routes <= 0 or self.tile_m <= 0:
+            raise ValueError(
+                "num_experts, max_routes, and tile_m must be positive, "
+                f"got {(self.num_experts, self.max_routes, self.tile_m)}"
+            )
+        min_tasks = (
+            self.max_routes + self.tile_m - 1
+        ) // self.tile_m + self.num_experts
+        if self.max_tasks < min_tasks:
+            raise ValueError(f"max_tasks ({self.max_tasks}) must be >= {min_tasks}")
         self.threads = 128
 
     def _get_shared_storage_cls(self):
-        E = self.num_experts
         R = self.max_routes
 
         class SharedStorage:
@@ -230,8 +240,7 @@ class SituSmallPrefillBuildTasksKernel:
 
         SharedStorage.__annotations__ = {
             "ids": cute.struct.MemRange[cutlass.Int32, R],
-            "counts": cute.struct.MemRange[cutlass.Int32, E],
-            "offsets": cute.struct.MemRange[cutlass.Int32, E],
+            "warp_totals": cute.struct.MemRange[cutlass.Int32, 4],
         }
         return cute.struct(SharedStorage)
 
@@ -246,9 +255,7 @@ class SituSmallPrefillBuildTasksKernel:
         num_routes: Int32,
         stream: cuda.CUstream,
     ):
-        self.kernel(
-            mIds, mCounts, mRows, mTaskExpert, mTaskBegin, num_routes
-        ).launch(
+        self.kernel(mIds, mCounts, mRows, mTaskExpert, mTaskBegin, num_routes).launch(
             grid=(1, 1, 1),
             block=[self.threads, 1, 1],
             smem=self._get_shared_storage_cls().size_in_bytes(),
@@ -266,17 +273,12 @@ class SituSmallPrefillBuildTasksKernel:
         num_routes: Int32,
     ):
         tid = Int32(cute.arch.thread_idx()[0])
+        warp_id = tid >> Int32(5)
+        lane = tid & Int32(31)
         smem = cutlass.memory.SmemAllocator()
         storage = smem.allocate(self._get_shared_storage_cls())
         s_ids = storage.ids.get_tensor(cute.make_layout((self.max_routes,)))
-        s_cnt = storage.counts.get_tensor(cute.make_layout((self.num_experts,)))
-        s_off = storage.offsets.get_tensor(cute.make_layout((self.num_experts,)))
-
-        e_iters: cutlass.Constexpr = (self.num_experts + self.threads - 1) // self.threads
-        for it in cutlass.range_constexpr(e_iters):
-            e = tid + Int32(it * self.threads)
-            if e < Int32(self.num_experts):
-                s_cnt[e] = Int32(0)
+        s_wt = storage.warp_totals.get_tensor(cute.make_layout((4,)))
 
         t_iters: cutlass.Constexpr = (self.max_tasks + self.threads - 1) // self.threads
         for it in cutlass.range_constexpr(t_iters):
@@ -284,45 +286,73 @@ class SituSmallPrefillBuildTasksKernel:
             if t < Int32(self.max_tasks):
                 mTaskExpert[t] = Int32(-1)
 
-        r_iters: cutlass.Constexpr = (self.max_routes + self.threads - 1) // self.threads
+        n_routes = cutlass.min(
+            cutlass.max(num_routes, Int32(0)), Int32(self.max_routes)
+        )
+        r_iters: cutlass.Constexpr = (
+            self.max_routes + self.threads - 1
+        ) // self.threads
         for it in cutlass.range_constexpr(r_iters):
             r = tid + Int32(it * self.threads)
-            if r < num_routes:
+            if r < n_routes:
                 s_ids[r] = mIds[r]
         cute.arch.barrier()
 
-        if tid == Int32(0):
-            r = Int32(0)
-            while r < num_routes:
-                e = s_ids[r]
-                if e >= Int32(0) and e < Int32(self.num_experts):
-                    pos = s_cnt[e]
-                    mRows[e, pos] = r
-                    s_cnt[e] = pos + Int32(1)
-                r = r + Int32(1)
-            running = Int32(0)
-            for e in range(self.num_experts):
-                s_off[e] = running
-                c = s_cnt[e]
-                if c > Int32(0):
-                    running = running + (c + Int32(self.tile_m - 1)) // Int32(
-                        self.tile_m
-                    )
-        cute.arch.barrier()
-
+        # Parallel expert scan + 4-warp exclusive prefix sum over chunks of 128 experts.
+        # Preserves exact ascending route order per expert and ascending expert order in tasks.
+        e_iters: cutlass.Constexpr = (
+            self.num_experts + self.threads - 1
+        ) // self.threads
+        chunk_base = Int32(0)
         for it in cutlass.range_constexpr(e_iters):
             e = tid + Int32(it * self.threads)
+            nt = Int32(0)
             if e < Int32(self.num_experts):
-                c = s_cnt[e]
-                mCounts[e] = c
-                if c > Int32(0):
-                    base = s_off[e]
-                    nt = (c + Int32(self.tile_m - 1)) // Int32(self.tile_m)
-                    t = Int32(0)
-                    while t < nt:
-                        mTaskExpert[base + t] = e
-                        mTaskBegin[base + t] = t * Int32(self.tile_m)
-                        t = t + Int32(1)
+                pos = Int32(0)
+                r = Int32(0)
+                while r < n_routes:
+                    if s_ids[r] == e:
+                        mRows[e, pos] = r
+                        pos = pos + Int32(1)
+                    r = r + Int32(1)
+                mCounts[e] = pos
+                if pos > Int32(0):
+                    nt = (pos + Int32(self.tile_m - 1)) // Int32(self.tile_m)
+
+            # Intra-warp inclusive prefix sum via shuffle-up (5 steps for 32 lanes).
+            inc = nt
+            for offset in cutlass.range_constexpr(5):
+                delta = Int32(1 << offset)
+                up = cute.arch.shuffle_sync_up(inc, delta)
+                if lane >= delta:
+                    inc = inc + up
+            if lane == Int32(31):
+                s_wt[warp_id] = inc
+            cute.arch.barrier()
+
+            w0 = s_wt[Int32(0)]
+            w1 = s_wt[Int32(1)]
+            w2 = s_wt[Int32(2)]
+            w3 = s_wt[Int32(3)]
+            warp_off = Int32(0)
+            if warp_id == Int32(1):
+                warp_off = w0
+            elif warp_id == Int32(2):
+                warp_off = w0 + w1
+            elif warp_id == Int32(3):
+                warp_off = w0 + w1 + w2
+
+            if e < Int32(self.num_experts) and nt > Int32(0):
+                base = chunk_base + warp_off + (inc - nt)
+                t = Int32(0)
+                while t < nt:
+                    mTaskExpert[base + t] = e
+                    mTaskBegin[base + t] = t * Int32(self.tile_m)
+                    t = t + Int32(1)
+
+            chunk_base = chunk_base + w0 + w1 + w2 + w3
+            if cutlass.const_expr(it + 1 < e_iters):
+                cute.arch.barrier()
 
 
 class SituPrefillNVFP4Kernel:
@@ -360,7 +390,9 @@ class SituPrefillNVFP4Kernel:
         if tile_n not in (64, 128):
             raise ValueError(f"tile_n must be 64 or 128, got {tile_n}")
         if tile_n == 64 and (k_dim % 256 != 0 or tile_m not in (16, 32)):
-            raise ValueError("tile_n=64 requires tile_m in (16, 32) and k_dim % 256 == 0")
+            raise ValueError(
+                "tile_n=64 requires tile_m in (16, 32) and k_dim % 256 == 0"
+            )
         self.n_dim = int(n_dim)
         self.k_dim = int(k_dim)
         self.num_experts = int(num_experts)
@@ -394,8 +426,12 @@ class SituPrefillNVFP4Kernel:
         self.st_off_a = 0
         self.st_off_b = self.tile_m * self.k_bytes
         self.st_off_sfa = self.st_off_b + self.tile_n * self.k_bytes
-        self.st_off_sfb = self.st_off_sfa + ((self.tile_m * self.k_sf_bytes + 15) // 16) * 16
-        stage_end = self.st_off_sfb + (0 if self.has_csf else self.tile_n * self.k_sf_bytes)
+        self.st_off_sfb = (
+            self.st_off_sfa + ((self.tile_m * self.k_sf_bytes + 15) // 16) * 16
+        )
+        stage_end = self.st_off_sfb + (
+            0 if self.has_csf else self.tile_n * self.k_sf_bytes
+        )
         self.stage_stride = ((stage_end + 15) // 16) * 16
         self.off_csf_sfb = self.off_stage0 + 2 * self.stage_stride
         csf_bytes = self.tile_n * self.k_blocks if self.has_csf else 0
@@ -536,15 +572,39 @@ class SituPrefillNVFP4Kernel:
                                 + Int64(local_row * half_cols + word_col * Int32(4))
                             )
                             b0 = (base_u8 + (p & Uint32(0xF))) & Uint32(0xFF)
-                            b1 = (base_u8 + ((p >> Uint32(4)) & Uint32(0xF))) & Uint32(0xFF)
-                            b2 = (base_u8 + ((p >> Uint32(8)) & Uint32(0xF))) & Uint32(0xFF)
-                            b3 = (base_u8 + ((p >> Uint32(12)) & Uint32(0xF))) & Uint32(0xFF)
-                            b4 = (base_u8 + ((p >> Uint32(16)) & Uint32(0xF))) & Uint32(0xFF)
-                            b5 = (base_u8 + ((p >> Uint32(20)) & Uint32(0xF))) & Uint32(0xFF)
-                            b6 = (base_u8 + ((p >> Uint32(24)) & Uint32(0xF))) & Uint32(0xFF)
-                            b7 = (base_u8 + ((p >> Uint32(28)) & Uint32(0xF))) & Uint32(0xFF)
-                            w0 = b0 | (b1 << Uint32(8)) | (b2 << Uint32(16)) | (b3 << Uint32(24))
-                            w1 = b4 | (b5 << Uint32(8)) | (b6 << Uint32(16)) | (b7 << Uint32(24))
+                            b1 = (base_u8 + ((p >> Uint32(4)) & Uint32(0xF))) & Uint32(
+                                0xFF
+                            )
+                            b2 = (base_u8 + ((p >> Uint32(8)) & Uint32(0xF))) & Uint32(
+                                0xFF
+                            )
+                            b3 = (base_u8 + ((p >> Uint32(12)) & Uint32(0xF))) & Uint32(
+                                0xFF
+                            )
+                            b4 = (base_u8 + ((p >> Uint32(16)) & Uint32(0xF))) & Uint32(
+                                0xFF
+                            )
+                            b5 = (base_u8 + ((p >> Uint32(20)) & Uint32(0xF))) & Uint32(
+                                0xFF
+                            )
+                            b6 = (base_u8 + ((p >> Uint32(24)) & Uint32(0xF))) & Uint32(
+                                0xFF
+                            )
+                            b7 = (base_u8 + ((p >> Uint32(28)) & Uint32(0xF))) & Uint32(
+                                0xFF
+                            )
+                            w0 = (
+                                b0
+                                | (b1 << Uint32(8))
+                                | (b2 << Uint32(16))
+                                | (b3 << Uint32(24))
+                            )
+                            w1 = (
+                                b4
+                                | (b5 << Uint32(8))
+                                | (b6 << Uint32(16))
+                                | (b7 << Uint32(24))
+                            )
                             dst_off = (local_slab * Int32(16) + local_row) * Int32(
                                 self.k_blocks
                             ) + word_col * Int32(8)
@@ -566,9 +626,9 @@ class SituPrefillNVFP4Kernel:
                             base_u8 = ld_global_nc_u8(sp + Int64(local_row))
                             packed = ld_global_nc_u8(sp + Int64(16 + rem))
                             lo = (base_u8 + (packed & Uint32(0xF))) & Uint32(0xFF)
-                            hi = (base_u8 + ((packed >> Uint32(4)) & Uint32(0xF))) & Uint32(
-                                0xFF
-                            )
+                            hi = (
+                                base_u8 + ((packed >> Uint32(4)) & Uint32(0xF))
+                            ) & Uint32(0xFF)
                             dst_off = (local_slab * Int32(16) + local_row) * Int32(
                                 self.k_blocks
                             ) + pair_col * Int32(2)
@@ -621,9 +681,13 @@ class SituPrefillNVFP4Kernel:
             #   BN=64, BK=256 (k_bytes=128): 8 lanes x 16B = 128B full cache line per row!
             #   BN=128, BK=128 (k_bytes=64): 4 lanes x 16B = 64B per row.
             l2_policy = create_l2_evict_first_policy()
-            vecs_per_row: cutlass.Constexpr = self.k_bytes // 16  # 8 (BN=64) or 4 (BN=128)
+            vecs_per_row: cutlass.Constexpr = (
+                self.k_bytes // 16
+            )  # 8 (BN=64) or 4 (BN=128)
             vec_shift: cutlass.Constexpr = 3 if self.tile_n == 64 else 2
-            sf_words_per_row: cutlass.Constexpr = self.k_sf_bytes // 4  # 4 (BN=64) or 2 (BN=128)
+            sf_words_per_row: cutlass.Constexpr = (
+                self.k_sf_bytes // 4
+            )  # 4 (BN=64) or 2 (BN=128)
             sf_shift: cutlass.Constexpr = 2 if self.tile_n == 64 else 1
             a_vecs: cutlass.Constexpr = self.tile_m * vecs_per_row
             a_row = tid >> Int32(vec_shift)
@@ -643,16 +707,18 @@ class SituPrefillNVFP4Kernel:
             a1_route = Int32(-1)
             a1_ar = Int32(0)
             if const_expr(self.tile_m == 128):
-                a1_route = ld_shared_u32(
-                    s_routes + (a_row + Int32(64)) * Int32(4)
-                ).to(Int32)
+                a1_route = ld_shared_u32(s_routes + (a_row + Int32(64)) * Int32(4)).to(
+                    Int32
+                )
                 if a1_route >= Int32(0):
                     a1_ar = (
                         a1_route // Int32(self.top_k)
                         if const_expr(self.is_fc1)
                         else a1_route
                     )
-            a1_row_ptr = aq_base + Int64(a1_ar) * Int64(self.k_dim // 2) + Int64(a_col16)
+            a1_row_ptr = (
+                aq_base + Int64(a1_ar) * Int64(self.k_dim // 2) + Int64(a_col16)
+            )
 
             sfa_words: cutlass.Constexpr = self.tile_m * sf_words_per_row
             sfa_row = tid >> Int32(sf_shift)
@@ -971,14 +1037,9 @@ class SituPrefillNVFP4Kernel:
                             y = situ_activate_f32(v0, v1, rw_top)
                             mOut[route_top, col0 >> Int32(1)] = y.to(cutlass.BFloat16)
                         else:
-                            out_ptr = (
-                                out_base
-                                + (
-                                    Int64(dst_row_top) * Int64(self.n_dim)
-                                    + Int64(col0)
-                                )
-                                * Int64(2)
-                            )
+                            out_ptr = out_base + (
+                                Int64(dst_row_top) * Int64(self.n_dim) + Int64(col0)
+                            ) * Int64(2)
                             if const_expr(self.fused_route_sum):
                                 scatter_add_bf16x2(out_ptr, v0, v1)
                             else:
@@ -1012,14 +1073,9 @@ class SituPrefillNVFP4Kernel:
                             y = situ_activate_f32(v2, v3, rw_bot)
                             mOut[route_bot, col0 >> Int32(1)] = y.to(cutlass.BFloat16)
                         else:
-                            out_ptr = (
-                                out_base
-                                + (
-                                    Int64(dst_row_bot) * Int64(self.n_dim)
-                                    + Int64(col0)
-                                )
-                                * Int64(2)
-                            )
+                            out_ptr = out_base + (
+                                Int64(dst_row_bot) * Int64(self.n_dim) + Int64(col0)
+                            ) * Int64(2)
                             if const_expr(self.fused_route_sum):
                                 scatter_add_bf16x2(out_ptr, v2, v3)
                             else:
@@ -1058,7 +1114,9 @@ class SituPrefillMXFP8Kernel:
         if tile_n not in (64, 128):
             raise ValueError(f"tile_n must be 64 or 128, got {tile_n}")
         if tile_n == 64 and (k_dim % 128 != 0 or tile_m not in (16, 32)):
-            raise ValueError("tile_n=64 requires tile_m in (16, 32) and k_dim % 128 == 0")
+            raise ValueError(
+                "tile_n=64 requires tile_m in (16, 32) and k_dim % 128 == 0"
+            )
         self.n_dim = int(n_dim)
         self.k_dim = int(k_dim)
         self.num_experts = int(num_experts)
@@ -1196,14 +1254,17 @@ class SituPrefillMXFP8Kernel:
             as_base = get_ptr_as_int64(mAS, Int64(0))
             s_tile_base = get_ptr_as_int64(
                 mS,
-                (Int64(expert) * Int64(self.n_dim) + Int64(n_base)) * Int64(self.k_blocks),
+                (Int64(expert) * Int64(self.n_dim) + Int64(n_base))
+                * Int64(self.k_blocks),
             )
 
             # 16B vectorized load coordinates:
             #   BN=64, BK=128 (k_bytes=128): 8 lanes x 16B = 128B full cache line per row!
             #   BN=128, BK=64 (k_bytes=64): 4 lanes x 16B = 64B per row.
             l2_policy = create_l2_evict_first_policy()
-            vecs_per_row: cutlass.Constexpr = self.k_bytes // 16  # 8 (BN=64) or 4 (BN=128)
+            vecs_per_row: cutlass.Constexpr = (
+                self.k_bytes // 16
+            )  # 8 (BN=64) or 4 (BN=128)
             vec_shift: cutlass.Constexpr = 3 if self.tile_n == 64 else 2
             a_vecs: cutlass.Constexpr = self.tile_m * vecs_per_row
             a_row = tid >> Int32(vec_shift)
@@ -1223,9 +1284,9 @@ class SituPrefillMXFP8Kernel:
             a1_route = Int32(-1)
             a1_ar = Int32(0)
             if const_expr(self.tile_m == 128):
-                a1_route = ld_shared_u32(
-                    s_routes + (a_row + Int32(64)) * Int32(4)
-                ).to(Int32)
+                a1_route = ld_shared_u32(s_routes + (a_row + Int32(64)) * Int32(4)).to(
+                    Int32
+                )
                 if a1_route >= Int32(0):
                     a1_ar = (
                         a1_route // Int32(self.top_k)
@@ -1545,14 +1606,9 @@ class SituPrefillMXFP8Kernel:
                             y = situ_activate_f32(v0, v1, rw_top)
                             mOut[route_top, col0 >> Int32(1)] = y.to(cutlass.BFloat16)
                         else:
-                            out_ptr = (
-                                out_base
-                                + (
-                                    Int64(dst_row_top) * Int64(self.n_dim)
-                                    + Int64(col0)
-                                )
-                                * Int64(2)
-                            )
+                            out_ptr = out_base + (
+                                Int64(dst_row_top) * Int64(self.n_dim) + Int64(col0)
+                            ) * Int64(2)
                             if const_expr(self.fused_route_sum):
                                 scatter_add_bf16x2(out_ptr, v0, v1)
                             else:
@@ -1580,14 +1636,9 @@ class SituPrefillMXFP8Kernel:
                             y = situ_activate_f32(v2, v3, rw_bot)
                             mOut[route_bot, col0 >> Int32(1)] = y.to(cutlass.BFloat16)
                         else:
-                            out_ptr = (
-                                out_base
-                                + (
-                                    Int64(dst_row_bot) * Int64(self.n_dim)
-                                    + Int64(col0)
-                                )
-                                * Int64(2)
-                            )
+                            out_ptr = out_base + (
+                                Int64(dst_row_bot) * Int64(self.n_dim) + Int64(col0)
+                            ) * Int64(2)
                             if const_expr(self.fused_route_sum):
                                 scatter_add_bf16x2(out_ptr, v2, v3)
                             else:
