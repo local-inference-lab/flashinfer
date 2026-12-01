@@ -25,7 +25,9 @@ def _flat(pointer: cute.Pointer):
 @dsl_user_op
 def _ld_nc_v4_u32(addr: Int64, *, loc=None, ip=None):
     res = llvm.inline_asm(
-        llvm.StructType.get_literal([_MLIR_T.i32(), _MLIR_T.i32(), _MLIR_T.i32(), _MLIR_T.i32()]),
+        llvm.StructType.get_literal(
+            [_MLIR_T.i32(), _MLIR_T.i32(), _MLIR_T.i32(), _MLIR_T.i32()]
+        ),
         [addr.ir_value(loc=loc, ip=ip)],
         "ld.global.nc.v4.u32 {$0, $1, $2, $3}, [$4];",
         "=r,=r,=r,=r,l",
@@ -35,11 +37,46 @@ def _ld_nc_v4_u32(addr: Int64, *, loc=None, ip=None):
         loc=loc,
         ip=ip,
     )
-    return tuple(Uint32(llvm.extractvalue(_MLIR_T.i32(), res, [i], loc=loc, ip=ip)) for i in range(4))
+    return tuple(
+        Uint32(llvm.extractvalue(_MLIR_T.i32(), res, [i], loc=loc, ip=ip))
+        for i in range(4)
+    )
 
 
 @dsl_user_op
-def _st_v4_u32(addr: Int64, v0: Uint32, v1: Uint32, v2: Uint32, v3: Uint32, *, loc=None, ip=None):
+def _st_v4_f32(
+    addr: Int64,
+    v0: Float32,
+    v1: Float32,
+    v2: Float32,
+    v3: Float32,
+    *,
+    loc=None,
+    ip=None,
+):
+    llvm.inline_asm(
+        None,
+        [
+            addr.ir_value(loc=loc, ip=ip),
+            v0.ir_value(loc=loc, ip=ip),
+            v1.ir_value(loc=loc, ip=ip),
+            v2.ir_value(loc=loc, ip=ip),
+            v3.ir_value(loc=loc, ip=ip),
+        ],
+        "st.global.v4.f32 [$0], {$1, $2, $3, $4};",
+        "l,f,f,f,f",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def _st_v4_u32(
+    addr: Int64, v0: Uint32, v1: Uint32, v2: Uint32, v3: Uint32, *, loc=None, ip=None
+):
     llvm.inline_asm(
         None,
         [
@@ -62,7 +99,9 @@ def _st_v4_u32(addr: Int64, v0: Uint32, v1: Uint32, v2: Uint32, v3: Uint32, *, l
 @dsl_user_op
 def _ld_nc_v4_f32(addr: Int64, *, loc=None, ip=None):
     res = llvm.inline_asm(
-        llvm.StructType.get_literal([_MLIR_T.f32(), _MLIR_T.f32(), _MLIR_T.f32(), _MLIR_T.f32()]),
+        llvm.StructType.get_literal(
+            [_MLIR_T.f32(), _MLIR_T.f32(), _MLIR_T.f32(), _MLIR_T.f32()]
+        ),
         [addr.ir_value(loc=loc, ip=ip)],
         "ld.global.nc.v4.f32 {$0, $1, $2, $3}, [$4];",
         "=f,=f,=f,=f,l",
@@ -72,7 +111,10 @@ def _ld_nc_v4_f32(addr: Int64, *, loc=None, ip=None):
         loc=loc,
         ip=ip,
     )
-    return tuple(Float32(llvm.extractvalue(_MLIR_T.f32(), res, [i], loc=loc, ip=ip)) for i in range(4))
+    return tuple(
+        Float32(llvm.extractvalue(_MLIR_T.f32(), res, [i], loc=loc, ip=ip))
+        for i in range(4)
+    )
 
 
 @dsl_user_op
@@ -143,7 +185,16 @@ def _unpack8(w0: Uint32, w1: Uint32, w2: Uint32, w3: Uint32):
 class VecResidualMixKernel:
     """Single-pass vectorized residual mix with one barrier for all source statistics."""
 
-    def __init__(self, d: int, s: int, has_addend: bool, normalize: bool, eps: float, norm_eps: float):
+    def __init__(
+        self,
+        d: int,
+        s: int,
+        has_addend: bool,
+        normalize: bool,
+        eps: float,
+        norm_eps: float,
+        output_fp32: bool = False,
+    ):
         self.d = int(d)
         self.n_threads = self.d // 8
         self.warps = self.n_threads // 32
@@ -152,6 +203,7 @@ class VecResidualMixKernel:
         self.normalize = bool(normalize)
         self.eps = float(eps)
         self.norm_eps = float(norm_eps)
+        self.output_fp32 = bool(output_fp32)
 
     def _smem_cls(self):
         class Smem:
@@ -194,7 +246,9 @@ class VecResidualMixKernel:
             addend_stride,
             out_stride,
             out_row_stride,
-        ).launch(grid=(tokens, query_rows, 1), block=(self.n_threads, 1, 1), stream=stream)
+        ).launch(
+            grid=(tokens, query_rows, 1), block=(self.n_threads, 1, 1), stream=stream
+        )
 
     @cute.kernel
     def kernel(
@@ -223,7 +277,11 @@ class VecResidualMixKernel:
         col_b_bf16 = Int64(tid) * Int64(16)
         col_b_f32 = Int64(tid) * Int64(32)
 
-        q_base = get_ptr_as_int64(queries, Int64(0)) + Int64(query) * Int64(self.d * 4) + col_b_f32
+        q_base = (
+            get_ptr_as_int64(queries, Int64(0))
+            + Int64(query) * Int64(self.d * 4)
+            + col_b_f32
+        )
         qs = (*_ld_nc_v4_f32(q_base), *_ld_nc_v4_f32(q_base + Int64(16)))
         b_base = get_ptr_as_int64(blocks, Int64(0))
         l_base = get_ptr_as_int64(last, Int64(0))
@@ -236,15 +294,24 @@ class VecResidualMixKernel:
                 vs = _unpack8(
                     *_ld_nc_v4_u32(
                         b_base
-                        + (Int64(s) * block_stride + Int64(token) * row_stride) * Int64(2)
+                        + (Int64(s) * block_stride + Int64(token) * row_stride)
+                        * Int64(2)
                         + col_b_bf16
                     )
                 )
             else:
-                vs = _unpack8(*_ld_nc_v4_u32(l_base + Int64(token) * last_stride * Int64(2) + col_b_bf16))
+                vs = _unpack8(
+                    *_ld_nc_v4_u32(
+                        l_base + Int64(token) * last_stride * Int64(2) + col_b_bf16
+                    )
+                )
                 if cutlass.const_expr(self.has_addend):
                     avs = _unpack8(
-                        *_ld_nc_v4_u32(a_base + Int64(token) * addend_stride * Int64(2) + col_b_bf16)
+                        *_ld_nc_v4_u32(
+                            a_base
+                            + Int64(token) * addend_stride * Int64(2)
+                            + col_b_bf16
+                        )
                     )
                     vs = tuple(vs[i] + avs[i] for i in range(8))
             ss = Float32(0.0)
@@ -295,31 +362,46 @@ class VecResidualMixKernel:
                 a = a + probs[s] * vals[s, i]
             a = a * inv_sum
             acc[i] = a
-            acc_ss = acc_ss + a * a
-        wass = warp_reduce(acc_ss, _fadd)
-        cute.arch.sync_threads()
-        if lane == Int32(0):
-            red[warp] = wass
-        cute.arch.sync_threads()
-        tass = Float32(0.0)
-        for w in cutlass.range_constexpr(self.warps):
-            tass = tass + red[Int32(w)]
-        scale = cute.math.rsqrt(tass / Float32(self.d) + Float32(self.norm_eps))
+            if cutlass.const_expr(not self.output_fp32):
+                acc_ss = acc_ss + a * a
 
-        wt_base = get_ptr_as_int64(weight, Int64(0)) + Int64(query) * Int64(self.d * 4) + col_b_f32
-        wt = (*_ld_nc_v4_f32(wt_base), *_ld_nc_v4_f32(wt_base + Int64(16)))
-        o_addr = (
-            get_ptr_as_int64(output, Int64(0))
-            + (Int64(query) * out_stride + Int64(token) * out_row_stride) * Int64(2)
-            + col_b_bf16
-        )
-        _st_v4_u32(
-            o_addr,
-            _pack_bf16x2(acc[0] * scale * wt[0], acc[1] * scale * wt[1]),
-            _pack_bf16x2(acc[2] * scale * wt[2], acc[3] * scale * wt[3]),
-            _pack_bf16x2(acc[4] * scale * wt[4], acc[5] * scale * wt[5]),
-            _pack_bf16x2(acc[6] * scale * wt[6], acc[7] * scale * wt[7]),
-        )
+        if cutlass.const_expr(self.output_fp32):
+            o_addr = (
+                get_ptr_as_int64(output, Int64(0))
+                + (Int64(query) * out_stride + Int64(token) * out_row_stride) * Int64(4)
+                + col_b_f32
+            )
+            _st_v4_f32(o_addr, acc[0], acc[1], acc[2], acc[3])
+            _st_v4_f32(o_addr + Int64(16), acc[4], acc[5], acc[6], acc[7])
+        else:
+            wass = warp_reduce(acc_ss, _fadd)
+            cute.arch.sync_threads()
+            if lane == Int32(0):
+                red[warp] = wass
+            cute.arch.sync_threads()
+            tass = Float32(0.0)
+            for w in cutlass.range_constexpr(self.warps):
+                tass = tass + red[Int32(w)]
+            scale = cute.math.rsqrt(tass / Float32(self.d) + Float32(self.norm_eps))
+
+            wt_base = (
+                get_ptr_as_int64(weight, Int64(0))
+                + Int64(query) * Int64(self.d * 4)
+                + col_b_f32
+            )
+            wt = (*_ld_nc_v4_f32(wt_base), *_ld_nc_v4_f32(wt_base + Int64(16)))
+            o_addr = (
+                get_ptr_as_int64(output, Int64(0))
+                + (Int64(query) * out_stride + Int64(token) * out_row_stride) * Int64(2)
+                + col_b_bf16
+            )
+            _st_v4_u32(
+                o_addr,
+                _pack_bf16x2(acc[0] * scale * wt[0], acc[1] * scale * wt[1]),
+                _pack_bf16x2(acc[2] * scale * wt[2], acc[3] * scale * wt[3]),
+                _pack_bf16x2(acc[4] * scale * wt[4], acc[5] * scale * wt[5]),
+                _pack_bf16x2(acc[6] * scale * wt[6], acc[7] * scale * wt[7]),
+            )
 
 
 class FusedExpertCommitParallelKernel:
@@ -458,7 +540,9 @@ class FusedExpertCommitParallelKernel:
                 rt = row * Int32(self.top_k) + Int32(slot)
                 exp = Int32(ids[rt])
                 if exp >= Int32(0) and exp < Int32(self.experts):
-                    acc_moe = acc_moe + Float32(routes[Int64(rt) * Int64(self.c) + Int64(col)])
+                    acc_moe = acc_moe + Float32(
+                        routes[Int64(rt) * Int64(self.c) + Int64(col)]
+                    )
             moe_bf16 = acc_moe.to(BFloat16)
             if cutlass.const_expr(self.store_moe):
                 moe_out[Int64(row) * mos + Int64(col)] = moe_bf16
@@ -477,15 +561,24 @@ class FusedExpertCommitParallelKernel:
             x1 = buf[(warp + Int32(1)) * Int32(32) + lane]
             x2 = buf[(warp + Int32(2)) * Int32(32) + lane]
             x3 = buf[(warp + Int32(3)) * Int32(32) + lane]
-            acc_c = _add_rn(_add_rn(_add_rn(_mul_rn(x0, w0), _mul_rn(x1, w1)), _mul_rn(x2, w2)), _mul_rn(x3, w3))
+            acc_c = _add_rn(
+                _add_rn(_add_rn(_mul_rn(x0, w0), _mul_rn(x1, w1)), _mul_rn(x2, w2)),
+                _mul_rn(x3, w3),
+            )
             conv_f = Float32(0.0)
             if state > Int64(0):
-                conv_f = _mul_rn(_add_rn(acc_c, x3), Float32(self.scale)).to(BFloat16).to(Float32)
+                conv_f = (
+                    _mul_rn(_add_rn(acc_c, x3), Float32(self.scale))
+                    .to(BFloat16)
+                    .to(Float32)
+                )
             attn = Float32(attn_out[Int64(row) * a_s + Int64(col)])
             if cutlass.const_expr(self.first):
                 out_val = attn + conv_f
             else:
-                out_val = (Float32(residual[Int64(row) * rs + Int64(col)]) + attn) + conv_f
+                out_val = (
+                    Float32(residual[Int64(row) * rs + Int64(col)]) + attn
+                ) + conv_f
             if cutlass.const_expr(self.acc_fp32):
                 acc_out[Int64(row) * acs + Int64(col)] = out_val
             else:
@@ -493,7 +586,9 @@ class FusedExpertCommitParallelKernel:
             out[Int64(row) * os_ + Int64(col)] = out_val.to(BFloat16)
 
         if warp < Int32(3) and n > Int32(0) and state > Int64(0) and valid_c:
-            h[state * hs + Int64(col) * hc + Int64(warp)] = buf[(n + warp) * Int32(32) + lane].to(BFloat16)
+            h[state * hs + Int64(col) * hc + Int64(warp)] = buf[
+                (n + warp) * Int32(32) + lane
+            ].to(BFloat16)
 
         if Int32(batch) == Int32(0) and valid_c:
             end = Int32(cu[Int32(self.batches)])

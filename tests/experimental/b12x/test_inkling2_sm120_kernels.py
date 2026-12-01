@@ -14,7 +14,10 @@ if not torch.cuda.is_available():
 
 CAPABILITY = torch.cuda.get_device_capability()
 if CAPABILITY not in ((12, 0), (12, 1)):
-    pytest.skip(f"requires SM120/SM121, found SM{CAPABILITY[0]}{CAPABILITY[1]}", allow_module_level=True)
+    pytest.skip(
+        f"requires SM120/SM121, found SM{CAPABILITY[0]}{CAPABILITY[1]}",
+        allow_module_level=True,
+    )
 
 
 def test_small_k16_gemm_and_tc_gemv_bias():
@@ -31,7 +34,9 @@ def test_small_k16_gemm_and_tc_gemv_bias():
     b2 = torch.randn((256,), dtype=torch.bfloat16, device="cuda") * 0.1
     out2 = torch.empty((4, 256), dtype=torch.bfloat16, device="cuda")
 
-    with PreparationSession(device="cuda", autotune=False, compile_workers=2) as session:
+    with PreparationSession(
+        device="cuda", autotune=False, compile_workers=2
+    ) as session:
         p1 = bf16_gemv.plan(
             bf16_gemv.query_from_call(x, w, out=out),
             override=bf16_gemv.GemvConfig(backend="tc", split_k=1),
@@ -95,7 +100,9 @@ def test_splitk_router_gemv_matches_reference():
         (
             make_ptr(BFloat16, x.data_ptr(), cute.AddressSpace.gmem, assumed_align=16),
             make_ptr(BFloat16, w.data_ptr(), cute.AddressSpace.gmem, assumed_align=16),
-            make_ptr(Float32, partials.data_ptr(), cute.AddressSpace.gmem, assumed_align=16),
+            make_ptr(
+                Float32, partials.data_ptr(), cute.AddressSpace.gmem, assumed_align=16
+            ),
             Int32(tokens),
             Int64(x.stride(0)),
             Int64(w.stride(0)),
@@ -118,14 +125,19 @@ def test_inkling2_residual_mix_matches_reference():
     torch.manual_seed(5)
     tokens, sources, hidden = 4, 4, 2304
     eps = 1e-6
-    blocks = torch.randn((sources - 1, tokens, hidden), dtype=torch.bfloat16, device="cuda") * 0.5
+    blocks = (
+        torch.randn((sources - 1, tokens, hidden), dtype=torch.bfloat16, device="cuda")
+        * 0.5
+    )
     last = torch.randn((tokens, hidden), dtype=torch.bfloat16, device="cuda") * 0.5
     addend = torch.randn((tokens, hidden), dtype=torch.bfloat16, device="cuda") * 0.25
     queries = torch.randn((1, hidden), dtype=torch.float32, device="cuda") * 0.5
     weight = torch.randn((1, hidden), dtype=torch.float32, device="cuda") * 0.5 + 1.0
     out = torch.empty((1, tokens, hidden), dtype=torch.bfloat16, device="cuda")
 
-    kernel = VecResidualMixKernel(hidden, sources, has_addend=True, normalize=True, eps=eps, norm_eps=eps)
+    kernel = VecResidualMixKernel(
+        hidden, sources, has_addend=True, normalize=True, eps=eps, norm_eps=eps
+    )
     compiled = b12x_compile(
         kernel,
         make_ptr(BFloat16, 16, cute.AddressSpace.gmem, assumed_align=16),
@@ -147,12 +159,24 @@ def test_inkling2_residual_mix_matches_reference():
     run_compiled(
         compiled,
         (
-            make_ptr(BFloat16, blocks.data_ptr(), cute.AddressSpace.gmem, assumed_align=16),
-            make_ptr(BFloat16, last.data_ptr(), cute.AddressSpace.gmem, assumed_align=16),
-            make_ptr(BFloat16, addend.data_ptr(), cute.AddressSpace.gmem, assumed_align=16),
-            make_ptr(Float32, queries.data_ptr(), cute.AddressSpace.gmem, assumed_align=16),
-            make_ptr(Float32, weight.data_ptr(), cute.AddressSpace.gmem, assumed_align=16),
-            make_ptr(BFloat16, out.data_ptr(), cute.AddressSpace.gmem, assumed_align=16),
+            make_ptr(
+                BFloat16, blocks.data_ptr(), cute.AddressSpace.gmem, assumed_align=16
+            ),
+            make_ptr(
+                BFloat16, last.data_ptr(), cute.AddressSpace.gmem, assumed_align=16
+            ),
+            make_ptr(
+                BFloat16, addend.data_ptr(), cute.AddressSpace.gmem, assumed_align=16
+            ),
+            make_ptr(
+                Float32, queries.data_ptr(), cute.AddressSpace.gmem, assumed_align=16
+            ),
+            make_ptr(
+                Float32, weight.data_ptr(), cute.AddressSpace.gmem, assumed_align=16
+            ),
+            make_ptr(
+                BFloat16, out.data_ptr(), cute.AddressSpace.gmem, assumed_align=16
+            ),
             Int64(blocks.stride(0)),
             Int64(blocks.stride(1)),
             Int64(last.stride(0)),
@@ -165,7 +189,9 @@ def test_inkling2_residual_mix_matches_reference():
         ),
     )
 
-    stack = torch.cat([blocks.float(), (last.float() + addend.float()).unsqueeze(0)], dim=0)
+    stack = torch.cat(
+        [blocks.float(), (last.float() + addend.float()).unsqueeze(0)], dim=0
+    )
     rstd = torch.rsqrt(stack.square().mean(dim=-1, keepdim=True) + eps)
     logits = torch.einsum("sth,h->st", stack * rstd, queries[0])
     probs = torch.softmax(logits, dim=0)
@@ -181,7 +207,7 @@ def test_relative_prefill_and_decode_attention_match_reference():
 
     torch.manual_seed(3)
     heads, kv_heads, dim, window = 32, 4, 128, 1024
-    scale = dim ** -0.5
+    scale = dim**-0.5
 
     seq = 128
     q = torch.randn((seq, heads, dim), dtype=torch.bfloat16, device="cuda") * 0.25
@@ -200,8 +226,12 @@ def test_relative_prefill_and_decode_attention_match_reference():
     cu = torch.tensor([0, seq], dtype=torch.int32, device="cuda")
     lengths = torch.tensor([seq], dtype=torch.int32, device="cuda")
 
-    ring_k = torch.zeros((2, window, kv_heads, dim), dtype=torch.float8_e4m3fn, device="cuda")
-    ring_v = torch.zeros((2, window, kv_heads, dim), dtype=torch.float8_e4m3fn, device="cuda")
+    ring_k = torch.zeros(
+        (2, window, kv_heads, dim), dtype=torch.float8_e4m3fn, device="cuda"
+    )
+    ring_v = torch.zeros(
+        (2, window, kv_heads, dim), dtype=torch.float8_e4m3fn, device="cuda"
+    )
     ring_k[1, :seq] = k_fp8
     ring_v[1, :seq] = v_fp8
     qd = torch.randn((1, heads, dim), dtype=torch.bfloat16, device="cuda") * 0.25
@@ -215,7 +245,9 @@ def test_relative_prefill_and_decode_attention_match_reference():
     starts = torch.tensor([seq], dtype=torch.int64, device="cuda")
     d_cu = torch.tensor([0, 1], dtype=torch.int32, device="cuda")
 
-    with PreparationSession(device="cuda", autotune=False, compile_workers=2) as session:
+    with PreparationSession(
+        device="cuda", autotune=False, compile_workers=2
+    ) as session:
         p_plan = relative_prefill.plan(
             relative_prefill.Caps(
                 device="cuda",
@@ -351,15 +383,24 @@ def test_relative_prefill_and_decode_attention_match_reference():
     rows = torch.arange(seq, device="cuda")
     dist = rows[:, None] - rows[None, :]
     inside = (dist >= 0) & (dist < window)
-    bias = rel.float().permute(1, 0, 2).gather(2, dist.clamp(0, window - 1).expand(heads, seq, seq))
+    bias = (
+        rel.float()
+        .permute(1, 0, 2)
+        .gather(2, dist.clamp(0, window - 1).expand(heads, seq, seq))
+    )
     scores = scores + torch.where(inside, bias, 0.0)
     scores = scores.masked_fill(dist < 0, float("-inf"))
     logits = torch.cat([scores, sink.float().t().unsqueeze(-1)], dim=-1)
     probs = torch.softmax(logits, dim=-1)[..., :-1]
-    ref = (torch.einsum("hij,jhd->ihd", probs, vf) * torch.sigmoid(gate.float())).to(torch.bfloat16)
+    ref = (torch.einsum("hij,jhd->ihd", probs, vf) * torch.sigmoid(gate.float())).to(
+        torch.bfloat16
+    )
     assert (out.float() - ref.float()).abs().max().item() < 2e-2
     assert torch.isfinite(out_d).all()
-    assert torch.equal(ring_k[1, seq].view(torch.uint8), kd[0].to(torch.float8_e4m3fn).view(torch.uint8))
+    assert torch.equal(
+        ring_k[1, seq].view(torch.uint8),
+        kd[0].to(torch.float8_e4m3fn).view(torch.uint8),
+    )
 
 
 @pytest.mark.parametrize("window_left", [-1, 1023])
@@ -371,30 +412,47 @@ def test_relative_prefill_causal_invariance_across_16_token_boundaries(window_le
 
     torch.manual_seed(7)
     heads, kv_heads, dim, page_size, rel_extent, max_len = 24, 8, 128, 128, 1024, 128
-    scale = dim ** -0.5
+    scale = dim**-0.5
     window_size = (window_left + 1) if window_left >= 0 else 0
 
-    q_full = torch.randn((max_len, heads, dim), dtype=torch.bfloat16, device="cuda") * 0.25
-    k_full = (torch.randn((max_len, kv_heads, dim), dtype=torch.bfloat16, device="cuda") * 0.25).to(
-        torch.float8_e4m3fn
+    q_full = (
+        torch.randn((max_len, heads, dim), dtype=torch.bfloat16, device="cuda") * 0.25
     )
-    v_full = (torch.randn((max_len, kv_heads, dim), dtype=torch.bfloat16, device="cuda") * 0.25).to(
-        torch.float8_e4m3fn
+    k_full = (
+        torch.randn((max_len, kv_heads, dim), dtype=torch.bfloat16, device="cuda")
+        * 0.25
+    ).to(torch.float8_e4m3fn)
+    v_full = (
+        torch.randn((max_len, kv_heads, dim), dtype=torch.bfloat16, device="cuda")
+        * 0.25
+    ).to(torch.float8_e4m3fn)
+    bias_full = (
+        torch.randn((max_len, heads, rel_extent), dtype=torch.bfloat16, device="cuda")
+        * 1.5
     )
-    bias_full = torch.randn((max_len, heads, rel_extent), dtype=torch.bfloat16, device="cuda") * 1.5
-    gate_full = torch.randn((max_len, heads, dim), dtype=torch.bfloat16, device="cuda") * 0.25
+    gate_full = (
+        torch.randn((max_len, heads, dim), dtype=torch.bfloat16, device="cuda") * 0.25
+    )
     sink_full = torch.randn((max_len, heads), dtype=torch.bfloat16, device="cuda") * 0.1
 
     if window_left < 0:
-        k_cache = torch.zeros((2, page_size, kv_heads, dim), dtype=torch.float8_e4m3fn, device="cuda")
-        v_cache = torch.zeros((2, page_size, kv_heads, dim), dtype=torch.float8_e4m3fn, device="cuda")
+        k_cache = torch.zeros(
+            (2, page_size, kv_heads, dim), dtype=torch.float8_e4m3fn, device="cuda"
+        )
+        v_cache = torch.zeros(
+            (2, page_size, kv_heads, dim), dtype=torch.float8_e4m3fn, device="cuda"
+        )
         page_table = torch.tensor([[0, 1]], dtype=torch.int32, device="cuda")
     else:
         k_cache = torch.zeros(
-            (1, window_size + max_len, kv_heads, dim), dtype=torch.float8_e4m3fn, device="cuda"
+            (1, window_size + max_len, kv_heads, dim),
+            dtype=torch.float8_e4m3fn,
+            device="cuda",
         )
         v_cache = torch.zeros(
-            (1, window_size + max_len, kv_heads, dim), dtype=torch.float8_e4m3fn, device="cuda"
+            (1, window_size + max_len, kv_heads, dim),
+            dtype=torch.float8_e4m3fn,
+            device="cuda",
         )
         page_table = torch.empty((1, 1), dtype=torch.int32, device="cuda")
 
@@ -406,7 +464,9 @@ def test_relative_prefill_causal_invariance_across_16_token_boundaries(window_le
     cu_buf = torch.tensor([0, max_len], dtype=torch.int32, device="cuda")
     len_buf = torch.tensor([max_len], dtype=torch.int32, device="cuda")
 
-    with PreparationSession(device="cuda", autotune=False, compile_workers=2) as session:
+    with PreparationSession(
+        device="cuda", autotune=False, compile_workers=2
+    ) as session:
         p_plan = relative_prefill.plan(
             relative_prefill.Caps(
                 device="cuda",
@@ -441,9 +501,13 @@ def test_relative_prefill_causal_invariance_across_16_token_boundaries(window_le
                 gated=out_buf,
                 softmax_scale=scale,
             )
-            return PreparedCall(run=lambda: state.run(b), output=out_buf, owners=(*sc, b))
+            return PreparedCall(
+                run=lambda: state.run(b), output=out_buf, owners=(*sc, b)
+            )
 
-        session.prepare((p_plan.request(name=f"causal_{window_left}", prepare_call=_prep),))
+        session.prepare(
+            (p_plan.request(name=f"causal_{window_left}", prepare_call=_prep),)
+        )
         sc = [
             torch.empty(s.shape, dtype=s.dtype, device=s.device)
             for s in p_plan.scratch_specs()
@@ -489,7 +553,143 @@ def test_relative_prefill_causal_invariance_across_16_token_boundaries(window_le
             relative_prefill.run(binding)
             outputs[seq_len] = out_buf[:seq_len].clone()
 
-    for short_len, long_len in ((63, 64), (79, 80), (95, 96), (106, 118), (111, 112), (127, 128)):
+    for short_len, long_len in (
+        (63, 64),
+        (79, 80),
+        (95, 96),
+        (106, 118),
+        (111, 112),
+        (127, 128),
+    ):
         assert torch.equal(outputs[short_len], outputs[long_len][:short_len]), (
             f"window_left={window_left}: causal drift between L={short_len} and L={long_len}"
         )
+
+
+@pytest.mark.parametrize(
+    ("tokens", "sources", "has_addend", "streams", "normalize", "hidden", "padded_out"),
+    [
+        (4, 1, False, 1, True, 2304, False),
+        (1, 2, True, 1, True, 2304, False),
+        (8, 5, True, 1, True, 2304, False),
+        (32, 8, True, 3, True, 2304, True),
+        (64, 4, False, 3, True, 2304, False),
+        (8, 4, False, 1, False, 2304, False),
+        (8, 2, False, 3, True, 256, False),
+        (8, 4, True, 1, True, 4608, True),
+    ],
+)
+def test_inkling2_residual_mix_fp32_matches_reference(
+    tokens, sources, has_addend, streams, normalize, hidden, padded_out
+):
+    import cutlass.cute as cute
+    from cutlass import BFloat16, Float32, Int32, Int64
+    from b12x._lib.compiler import compile as b12x_compile, run_compiled
+    from b12x._lib.utils.device import current_cuda_stream
+    from b12x._lib.utils.pointers import make_ptr
+    from b12x.norm.inkling2_residual import VecResidualMixKernel
+
+    torch.manual_seed(17 + tokens + sources * 7 + streams * 13 + hidden)
+    eps = 1e-6
+    blocks = (
+        torch.randn(
+            (max(1, sources - 1), tokens, hidden), dtype=torch.bfloat16, device="cuda"
+        )
+        * 0.5
+    )
+    last = torch.randn((tokens, hidden), dtype=torch.bfloat16, device="cuda") * 0.5
+    addend = (
+        torch.randn((tokens, hidden), dtype=torch.bfloat16, device="cuda") * 0.25
+        if has_addend
+        else last
+    )
+    queries = torch.randn((streams, hidden), dtype=torch.float32, device="cuda") * (
+        hidden**-0.5
+    )
+    weight = torch.empty((streams, hidden), dtype=torch.float32, device="cuda").fill_(
+        float("nan")
+    )
+    if padded_out:
+        out_backing = torch.empty(
+            (streams, tokens + 2, hidden + 64), dtype=torch.float32, device="cuda"
+        )
+        out = out_backing[:, :tokens, :hidden]
+    else:
+        out = torch.empty((streams, tokens, hidden), dtype=torch.float32, device="cuda")
+
+    kernel = VecResidualMixKernel(
+        hidden,
+        sources,
+        has_addend=has_addend,
+        normalize=normalize,
+        eps=eps,
+        norm_eps=eps,
+        output_fp32=True,
+    )
+    compiled = b12x_compile(
+        kernel,
+        make_ptr(BFloat16, 16, cute.AddressSpace.gmem, assumed_align=16),
+        make_ptr(BFloat16, 16, cute.AddressSpace.gmem, assumed_align=16),
+        make_ptr(BFloat16, 16, cute.AddressSpace.gmem, assumed_align=16),
+        make_ptr(Float32, 16, cute.AddressSpace.gmem, assumed_align=16),
+        make_ptr(Float32, 16, cute.AddressSpace.gmem, assumed_align=16),
+        make_ptr(Float32, 16, cute.AddressSpace.gmem, assumed_align=16),
+        Int64(blocks.stride(0)),
+        Int64(blocks.stride(1)),
+        Int64(last.stride(0)),
+        Int64(addend.stride(0)),
+        Int64(out.stride(0)),
+        Int64(out.stride(1)),
+        Int32(tokens),
+        Int32(streams),
+        current_cuda_stream(),
+    )
+    run_compiled(
+        compiled,
+        (
+            make_ptr(
+                BFloat16, blocks.data_ptr(), cute.AddressSpace.gmem, assumed_align=16
+            ),
+            make_ptr(
+                BFloat16, last.data_ptr(), cute.AddressSpace.gmem, assumed_align=16
+            ),
+            make_ptr(
+                BFloat16, addend.data_ptr(), cute.AddressSpace.gmem, assumed_align=16
+            ),
+            make_ptr(
+                Float32, queries.data_ptr(), cute.AddressSpace.gmem, assumed_align=16
+            ),
+            make_ptr(
+                Float32, weight.data_ptr(), cute.AddressSpace.gmem, assumed_align=16
+            ),
+            make_ptr(Float32, out.data_ptr(), cute.AddressSpace.gmem, assumed_align=16),
+            Int64(blocks.stride(0)),
+            Int64(blocks.stride(1)),
+            Int64(last.stride(0)),
+            Int64(addend.stride(0)),
+            Int64(out.stride(0)),
+            Int64(out.stride(1)),
+            Int32(tokens),
+            Int32(streams),
+            current_cuda_stream(),
+        ),
+    )
+    torch.cuda.synchronize()
+
+    # FP32 reference: RMS-normalized keys for query dot products; normalized or raw values per `normalize`.
+    src_list = [blocks[i].float() for i in range(sources - 1)]
+    last_f = last.float() + addend.float() if has_addend else last.float()
+    src_list.append(last_f)
+    stacked = torch.stack(src_list, dim=0)  # [S, T, D]
+    rms = torch.rsqrt(stacked.square().mean(dim=-1, keepdim=True) + eps)
+    key = stacked * rms
+    val = key if normalize else stacked
+    logits = torch.einsum("std,qd->qts", key, queries)
+    probs = torch.softmax(logits, dim=-1)
+    ref = torch.einsum("qts,std->qtd", probs, val)
+
+    assert torch.isfinite(out).all(), (
+        "output_fp32 must not read NaN-filled norm weight buffer"
+    )
+    max_diff = (out - ref).abs().max().item()
+    assert max_diff < 5e-6, f"max_diff={max_diff}"
