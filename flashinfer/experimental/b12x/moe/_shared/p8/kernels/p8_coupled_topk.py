@@ -515,6 +515,32 @@ class P8CoupledTopKSumKernel:
                     a1 += wk * r1
                     a2 += wk * r2
                     a3 += wk * r3
+        elif cutlass.const_expr(self.topk == 6):
+            w0 = cutlass.Float32(weights[row0])
+            w1 = cutlass.Float32(weights[row0 + Int64(1)])
+            w2 = cutlass.Float32(weights[row0 + Int64(2)])
+            w3 = cutlass.Float32(weights[row0 + Int64(3)])
+            w4 = cutlass.Float32(weights[row0 + Int64(4)])
+            w5 = cutlass.Float32(weights[row0 + Int64(5)])
+            r0_0, r0_1, r0_2, r0_3 = _p8_ld_global_cs_v4_f32(r_ptr0)
+            r1_0, r1_1, r1_2, r1_3 = _p8_ld_global_cs_v4_f32(r_ptr0 + r_stride_bytes)
+            r2_0, r2_1, r2_2, r2_3 = _p8_ld_global_cs_v4_f32(r_ptr0 + Int64(2) * r_stride_bytes)
+            r3_0, r3_1, r3_2, r3_3 = _p8_ld_global_cs_v4_f32(r_ptr0 + Int64(3) * r_stride_bytes)
+            r4_0, r4_1, r4_2, r4_3 = _p8_ld_global_cs_v4_f32(r_ptr0 + Int64(4) * r_stride_bytes)
+            r5_0, r5_1, r5_2, r5_3 = _p8_ld_global_cs_v4_f32(r_ptr0 + Int64(5) * r_stride_bytes)
+            for wk, r0, r1, r2, r3 in (
+                (w0, r0_0, r0_1, r0_2, r0_3),
+                (w1, r1_0, r1_1, r1_2, r1_3),
+                (w2, r2_0, r2_1, r2_2, r2_3),
+                (w3, r3_0, r3_1, r3_2, r3_3),
+                (w4, r4_0, r4_1, r4_2, r4_3),
+                (w5, r5_0, r5_1, r5_2, r5_3),
+            ):
+                if wk != cutlass.Float32(0.0):
+                    a0 += wk * r0
+                    a1 += wk * r1
+                    a2 += wk * r2
+                    a3 += wk * r3
         else:
             for k in cutlass.range_constexpr(self.topk):
                 wk = cutlass.Float32(weights[row0 + Int64(k)])
@@ -627,6 +653,38 @@ class P8CoupledTopKSumKernel:
                 (w5, p5_0, p5_1),
                 (w6, p6_0, p6_1),
                 (w7, p7_0, p7_1),
+            ):
+                a0, a1, a2, a3 = self._accum_fp16_route(
+                    a0, a1, a2, a3, wk, p0, p1, lane, svh0, svh1, svh2, svh3
+                )
+        elif cutlass.const_expr(self.topk == 6):
+            w0 = cutlass.Float32(weights[row0])
+            w1 = cutlass.Float32(weights[row0 + Int64(1)])
+            w2 = cutlass.Float32(weights[row0 + Int64(2)])
+            w3 = cutlass.Float32(weights[row0 + Int64(3)])
+            w4 = cutlass.Float32(weights[row0 + Int64(4)])
+            w5 = cutlass.Float32(weights[row0 + Int64(5)])
+            if cutlass.const_expr(l2_resident_const):
+                p0_0, p0_1 = _p8_ld_global_ca_v2_u32(r_ptr0)
+                p1_0, p1_1 = _p8_ld_global_ca_v2_u32(r_ptr0 + r_stride_bytes)
+                p2_0, p2_1 = _p8_ld_global_ca_v2_u32(r_ptr0 + Int64(2) * r_stride_bytes)
+                p3_0, p3_1 = _p8_ld_global_ca_v2_u32(r_ptr0 + Int64(3) * r_stride_bytes)
+                p4_0, p4_1 = _p8_ld_global_ca_v2_u32(r_ptr0 + Int64(4) * r_stride_bytes)
+                p5_0, p5_1 = _p8_ld_global_ca_v2_u32(r_ptr0 + Int64(5) * r_stride_bytes)
+            else:
+                p0_0, p0_1 = _p8_ld_global_cs_v2_u32(r_ptr0)
+                p1_0, p1_1 = _p8_ld_global_cs_v2_u32(r_ptr0 + r_stride_bytes)
+                p2_0, p2_1 = _p8_ld_global_cs_v2_u32(r_ptr0 + Int64(2) * r_stride_bytes)
+                p3_0, p3_1 = _p8_ld_global_cs_v2_u32(r_ptr0 + Int64(3) * r_stride_bytes)
+                p4_0, p4_1 = _p8_ld_global_cs_v2_u32(r_ptr0 + Int64(4) * r_stride_bytes)
+                p5_0, p5_1 = _p8_ld_global_cs_v2_u32(r_ptr0 + Int64(5) * r_stride_bytes)
+            for wk, p0, p1 in (
+                (w0, p0_0, p0_1),
+                (w1, p1_0, p1_1),
+                (w2, p2_0, p2_1),
+                (w3, p3_0, p3_1),
+                (w4, p4_0, p4_1),
+                (w5, p5_0, p5_1),
             ):
                 a0, a1, a2, a3 = self._accum_fp16_route(
                     a0, a1, a2, a3, wk, p0, p1, lane, svh0, svh1, svh2, svh3

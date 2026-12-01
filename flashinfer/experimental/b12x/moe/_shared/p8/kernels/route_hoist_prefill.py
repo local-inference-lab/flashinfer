@@ -615,7 +615,7 @@ class P8MixedPartitionKernel:
     """
 
     threads_per_cta = 128
-    shared_words = 1536
+    shared_words = 2592
     cold_threshold = 40
 
     @cute.jit
@@ -670,11 +670,11 @@ class P8MixedPartitionKernel:
                 task_valid_rows[max_tasks - Int32(1)] = Int32(0)
         else:
             s_etb = smem_base
-            s_bkt = smem_base + Int32(1216)
-            s_tlast = smem_base + Int32(2432)
-            s_vr = smem_base + Int32(3648)
-            s_pos = smem_base + Int32(4864)
-            s_total = smem_base + Int32(6080)
+            s_bkt = smem_base + Int32(2048)
+            s_tlast = smem_base + Int32(4096)
+            s_vr = smem_base + Int32(6144)
+            s_pos = smem_base + Int32(8192)
+            s_total = smem_base + Int32(10240)
 
             i = tid
             while i <= num_experts:
@@ -840,26 +840,26 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
         self.dx2_shared_bytes = max(2 * self.stage_bytes, self.tile_m * 128 * 4)
         self.dx2_shared_words = (self.dx2_shared_bytes + 3) // 4
 
-        # SMEM header [0..3584) (`47,616 B` = `46.50 KiB` at K4 <= 48 KiB default SMEM):
-        #   [0..1168):    smem_etb (up to 292 uint32s)
-        #   [1168..2336): smem_super_base (up to 292 uint32s, M128 super-tile prefix sums)
-        #   [2336..3504): smem_eorder (up to 292 uint32s, rate-bucketed LPT expert order)
-        #   [3504..3584): smem_task_meta (tile0, tile1, expert_idx, output_tile,
+        # SMEM header [0..4736) (`48,768 B` = `47.625 KiB` at K4 <= 48 KiB default SMEM):
+        #   [0..1552):    smem_etb (up to 388 uint32s, supports up to 387 experts)
+        #   [1552..3104): smem_super_base (up to 388 uint32s, M128 super-tile prefix sums)
+        #   [3104..4656): smem_eorder (up to 388 uint32s, rate-bucketed LPT expert order)
+        #   [4656..4736): smem_task_meta (tile0, tile1, expert_idx, output_tile,
         #                 valid0, valid1, m_mask, task_slot, task_tail, gdimz,
         #                 c_ptr_lo/hi, alpha_val, rows_capacity, intermediate_tiles, n_active)
-        # 2-stage M128xK64 A [3584..19968): 2 * 8,192 B = 16,384 B (indexed by k64 & 1)
-        # 2-stage K128 SFA+SFB [19968..23040): 2 * (512 SFA + 512 gate_SFB + 512 up_SFB)
+        # 2-stage M128xK64 A [4736..21120): 2 * 8,192 B = 16,384 B (indexed by k64 & 1)
+        # 2-stage K128 SFA+SFB [21120..24192): 2 * (512 SFA + 512 gate_SFB + 512 up_SFB)
         #   = 3,072 B (indexed by (k64 >> 1) & 1, staged only on even k64 slices)
-        # 2-stage K=32 raw_B [23040..31232 at K4]: 2 * 4,096 B = 8,192 B
-        # 2-slot K=32 decoded E4M3 B ring [31232..47616 at K4]: 2 * 8,192 B = 16,384 B
-        # Epilogue stages one M64 sub-tile at a time inside [3584..40448):
+        # 2-stage K=32 raw_B [24192..32384 at K4]: 2 * 4,096 B = 8,192 B
+        # 2-slot K=32 decoded E4M3 B ring [32384..48768 at K4]: 2 * 8,192 B = 16,384 B
+        # Epilogue stages one M64 sub-tile at a time inside [4736..41600):
         #   gate FP16 [16,384 B] + up FP16 [16,384 B] + warp_q [8 * 512 = 4,096 B]
         self.coop_etb_offset = 0
-        self.coop_super_offset = 1168
-        self.coop_eorder_offset = 2336
-        self.coop_task_meta_offset = 3504
-        self.coop_epi_offset = 3584
-        self.coop_stage_start = 3584
+        self.coop_super_offset = 1552
+        self.coop_eorder_offset = 3104
+        self.coop_task_meta_offset = 4656
+        self.coop_epi_offset = 4736
+        self.coop_stage_start = 4736
 
         self.coop_stages = 2
         self.coop_a_bytes = 128 * 64  # 8,192 B

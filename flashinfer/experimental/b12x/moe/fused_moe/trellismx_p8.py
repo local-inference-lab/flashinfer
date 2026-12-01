@@ -1408,6 +1408,7 @@ class TrellisMxP8Query:
     rate_set: tuple[str, ...] = ()
     direct_tokens: int
     mac_pin: int = 0
+    csf_inline_scales: bool = False
     io_dtype: str = "bfloat16"
     activation: str = "silu"
     swiglu_limit: float = _SWIGLU_LIMIT
@@ -1486,7 +1487,9 @@ def _p8_parameter_space(query: TrellisMxP8Query, device) -> ParameterSpace:
         _P8_KNOBS,
         values={
             "backend": (P8_BACKEND,),
-            "direct_tile_m": (0, 32) if direct else (0,),
+            "direct_tile_m": (
+                (0, 32) if (direct and not query.csf_inline_scales) else (0,)
+            ),
             "grouped_tile_m": (0, grouped_tile) if not direct else (0,),
             "fc1_pipeline_stages": (2, 3) if direct else (2,),
             "fc1_warps": (4, 8) if direct else (4,),
@@ -1526,13 +1529,17 @@ def _validate_p8_config(query, config, device) -> None:
             f"the runtime pins its resident-grid cap to {int(query.mac_pin)}; a "
             f"launch configuration cannot name another ({config.mac})"
         )
+    if query.csf_inline_scales and config.direct_tile_m == 32:
+        raise ValueError(
+            "direct_tile_m=32 is unsupported when csf_inline_scales is enabled"
+        )
 
 
 #: The P8 component's tuning contract: the launch configuration a capacity
 #: races, measured on the complete invocation like every other b12x component.
 P8_TUNING = TuningContract(
     component_id="moe.decode",
-    query_schema_version=36,
+    query_schema_version=37,
     config_schema_version=32,
     query_fields=frozenset(field.name for field in fields(TrellisMxP8Query)),
     config_fields=frozenset(field.name for field in fields(P8LaunchConfig)),
@@ -1810,6 +1817,7 @@ def plan_p8_execution(
             rate_set=contract.rate_set,
             direct_tokens=direct_tokens,
             mac_pin=0 if spec.mac_override is None else int(spec.mac_override),
+            csf_inline_scales=bool(spec.csf_inline_scales),
         )
 
         def jobs(config, device):
