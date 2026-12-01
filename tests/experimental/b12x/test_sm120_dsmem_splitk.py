@@ -149,6 +149,15 @@ def _count_programmatic_graph_edges(graph: torch.cuda.CUDAGraph) -> int:
     )
 
 
+@pytest.fixture(autouse=True)
+def _clear_sm_version_cache():
+    from b12x._lib.intrinsics.arch import get_sm_version
+
+    get_sm_version.cache_clear()
+    yield
+    get_sm_version.cache_clear()
+
+
 def test_dsmem_helper_and_tc_gemv_auto_occupancy_gating(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -426,7 +435,7 @@ def test_dsmem_helper_and_tc_gemv_auto_occupancy_gating(
 def test_sm121_dsmem_auto_allows_multiwave_without_bypassing_validator(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """SM121 relaxes automatic single-wave gating while keeping explicit validation strict."""
+    """SM121 relaxes automatic single-wave gating on full device while keeping green-ctx and explicit validation strict."""
     from b12x._lib.utils import dsmem
 
     stub_raw = object()
@@ -434,12 +443,22 @@ def test_sm121_dsmem_auto_allows_multiwave_without_bypassing_validator(
     monkeypatch.setattr(torch.cuda, "is_initialized", lambda: True)
     monkeypatch.setattr(dsmem, "_CLUSTER_OCCUPANCY_CACHE", {})
     monkeypatch.setattr(dsmem, "query_cluster_occupancy", lambda *_a, **_kw: (4, 12))
+    monkeypatch.setattr(
+        dsmem.torch.cuda,
+        "get_device_properties",
+        lambda _ord: SimpleNamespace(multi_processor_count=48),
+    )
+    monkeypatch.setattr(
+        dsmem, "_stream_green_ctx_sm_count", lambda _ord, stream=None: None
+    )
 
     monkeypatch.setattr(dsmem, "get_sm_version", lambda _d=None: 120)
     assert sm120_dsmem_auto_requires_single_wave(0) is True
 
     monkeypatch.setattr(dsmem, "get_sm_version", lambda _d=None: 121)
     assert sm120_dsmem_auto_requires_single_wave(0) is False
+    assert sm120_dsmem_auto_requires_single_wave(torch.device("cpu")) is True
+    assert sm120_dsmem_auto_requires_single_wave("cpu") is True
     assert (
         validate_launcher_dsmem_cluster(
             stub_launcher,
@@ -465,6 +484,24 @@ def test_sm121_dsmem_auto_allows_multiwave_without_bypassing_validator(
         is True
     )
 
+    # Partitioned SM121 green context reverts automatic validation to single-wave.
+    monkeypatch.setattr(
+        dsmem, "_stream_green_ctx_sm_count", lambda _ord, stream=None: 8
+    )
+    assert sm120_dsmem_auto_requires_single_wave(0) is True
+    assert (
+        validate_launcher_dsmem_cluster(
+            stub_launcher,
+            grid_x=64,
+            cluster_size=4,
+            threads_per_block=128,
+            dynamic_smem_bytes=2064,
+            require_single_wave=sm120_dsmem_auto_requires_single_wave(0),
+            ordinal=0,
+        )
+        is False
+    )
+
 
 def test_dsmem_offline_compile_worker_never_calls_cuda_driver(
     monkeypatch: pytest.MonkeyPatch,
@@ -486,6 +523,8 @@ def test_dsmem_offline_compile_worker_never_calls_cuda_driver(
         torch.cuda,
         "get_device_properties",
         lambda _d=None: SimpleNamespace(
+            major=12,
+            minor=0,
             multi_processor_count=188,
             shared_memory_per_multiprocessor=101376,
             regs_per_multiprocessor=65536,
@@ -506,6 +545,7 @@ def test_dsmem_offline_compile_worker_never_calls_cuda_driver(
 
     assert dsmem.device_cluster_launch_supported(0) is True
     assert dsmem.get_active_sm_count(0) == 188
+    assert dsmem.sm120_dsmem_auto_requires_single_wave(0) is True
     assert (
         dsmem.sm120_dsmem_auto_enabled(
             0,
@@ -1080,10 +1120,9 @@ def test_dsmem_real_green_ctx_occupancy_and_zero_scratch_bloat(
     gstream = streams[0]
 
     # 1. Real CUDA driver green-context SM count and cluster occupancy query
+    total_sms = int(torch.cuda.get_device_properties(ordinal).multi_processor_count)
     assert get_active_sm_count(ordinal, stream=gstream) == 8
-    assert get_active_sm_count(ordinal) == int(
-        torch.cuda.get_device_properties(ordinal).multi_processor_count
-    )
+    assert get_active_sm_count(ordinal) == total_sms
 
     monkeypatch.setenv("B12X_TC_GEMV_DSMEM_SPLIT", "1")
     fn_primary = compile_mxfp8_tc_gemv(ordinal, 1152, 5120, 5120, 8, 4, 4, 16)
@@ -1106,7 +1145,11 @@ def test_dsmem_real_green_ctx_occupancy_and_zero_scratch_bloat(
         ordinal=ordinal,
         stream=gstream,
     )
-    assert pot_primary >= 4 and act_primary >= 72
+    assert (
+        pot_primary >= 4
+        and act_primary >= total_sms // 4
+        and act_primary > act_green
+    )
     assert pot_green >= 4 and act_green <= 4
 
     # On 8-SM green context stream, 72-block sk=4 must automatically gate to L2.
@@ -1380,3 +1423,144 @@ def test_grouped_woa_dsmem_pdl_delayed_producer_consumer_graph(
             ), f"Dependent PDL consumer read stale GroupedWoa DSMEM output at iter {it}"
     finally:
         graph.reset()
+
+
+def test_sm121_dsmem_multiwave_auto_gating_and_green_ctx(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify SM121 allows multi-wave sk=2/4 DSMEM on full device while keeping green-ctx and safety guards."""
+    from b12x.gemm.bf16_gemv._dual_tc import _dual_tc_auto_dsmem
+    from b12x.gemm.bf16_gemv._tensor_core import tc_gemv_auto_dsmem
+
+    monkeypatch.setattr("b12x._lib.utils.dsmem.get_sm_version", lambda _dev: 121)
+    monkeypatch.setattr(
+        "b12x._lib.utils.dsmem.device_cluster_launch_supported", lambda _dev: True
+    )
+    monkeypatch.setattr(
+        "b12x._lib.utils.dsmem.torch.cuda.get_device_properties",
+        lambda _ord: SimpleNamespace(
+            multi_processor_count=48,
+            shared_memory_per_multiprocessor=101376,
+            regs_per_multiprocessor=65536,
+        ),
+    )
+    monkeypatch.setattr(
+        "b12x._lib.utils.dsmem._stream_green_ctx_sm_count",
+        lambda _o, stream=None: None,
+    )
+    monkeypatch.delenv("B12X_TC_GEMV_DSMEM_SPLIT", raising=False)
+    monkeypatch.delenv("B12X_SM120_DSMEM_SPLIT", raising=False)
+
+    assert sm120_dsmem_auto_requires_single_wave(0) is False
+    assert sm120_dsmem_auto_requires_single_wave(torch.device("cpu")) is True
+    assert sm120_dsmem_auto_requires_single_wave("cpu") is True
+
+    # Full 48-SM SM121: multi-wave sk=2 and sk=4 enabled by default across decode shapes
+    assert _mxfp8_tc_gemv_auto_dsmem(0, 1792, 2, 16, max_rows=6) is True
+    assert _mxfp8_tc_gemv_auto_dsmem(0, 1792, 4, 16, max_rows=6) is True
+    assert _mxfp8_tc_gemv_auto_dsmem(0, 5120, 4, 16, max_rows=6) is True
+    assert grouped_woa_auto_dsmem(0, 2, 1024, 4096, 6, 2, 4) is True
+    assert grouped_woa_auto_dsmem(0, 2, 1024, 4096, 6, 4, 4) is True
+    assert _dual_tc_auto_dsmem(0, 6, 2, 512, 384, 5120) is True
+    assert _dual_tc_auto_dsmem(0, 6, 4, 512, 384, 5120) is True
+    assert tc_gemv_auto_dsmem(0, 6, 4, 32320, 5120) is True
+
+    # Safety guards remain enforced on SM121: sk=8, n_tiles=2 (n_per_cta=32), BF16 max_rows>8 at sk=4
+    assert _mxfp8_tc_gemv_auto_dsmem(0, 1792, 8, 16, max_rows=6) is False
+    assert _mxfp8_tc_gemv_auto_dsmem(0, 1792, 4, 32, max_rows=32, warps=4) is False
+    assert tc_gemv_auto_dsmem(0, 16, 4, 384, 5120) is False
+    assert _dual_tc_auto_dsmem(0, 16, 4, 512, 384, 5120) is False
+
+    # Partitioned 8-SM green context on SM121 reverts to single-wave residency cap
+    monkeypatch.setattr(
+        "b12x._lib.utils.dsmem._stream_green_ctx_sm_count",
+        lambda _o, stream=None: 8,
+    )
+    assert sm120_dsmem_auto_requires_single_wave(0) is True
+    assert _mxfp8_tc_gemv_auto_dsmem(0, 1792, 4, 16, max_rows=6) is False
+    assert _mxfp8_tc_gemv_auto_dsmem(0, 64, 4, 16, max_rows=6) is True
+
+
+@torch.inference_mode()
+def test_sm121_multiwave_dsmem_0ulp_parity(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify default-on multi-wave auto DSMEM selects DSMEM on SM121 and matches L2 split-K bit-for-bit."""
+    device = _require_sm120()
+    ordinal = int(device.index or 0)
+    from b12x._lib.intrinsics.arch import get_sm_version
+
+    if get_sm_version(ordinal) != 121:
+        pytest.skip("SM121 multi-wave parity test runs on GB10 (SM121)")
+
+    monkeypatch.delenv("B12X_TC_GEMV_DSMEM_SPLIT", raising=False)
+    monkeypatch.delenv("B12X_SM120_DSMEM_SPLIT", raising=False)
+    gen = torch.Generator(device="cpu").manual_seed(121)
+
+    # 1. MXFP8 TC-GEMV qkv_a (N=1792 -> 112 blocks, > 24 single-wave cap on 48 SMs), sk=4
+    m, n, k, sk = 6, 1792, 5120, 4
+    x = (torch.randn((m, k), generator=gen) * 0.2).to(
+        device=device, dtype=torch.bfloat16
+    )
+    w, s = _make_mxfp8_weight(n, k, device, seed=1211)
+    out_auto = torch.empty((m, n), dtype=torch.bfloat16, device=device)
+    out_l2 = torch.empty((m, n), dtype=torch.bfloat16, device=device)
+    ws = torch.empty(
+        mxfp8_tc_gemv_workspace_bytes(m, n, sk) // 4,
+        dtype=torch.float32,
+        device=device,
+    )
+    fl = torch.zeros(
+        mxfp8_tc_gemv_flags_bytes(n, sk) // 4, dtype=torch.uint32, device=device
+    )
+
+    fn_auto = compile_mxfp8_tc_gemv(ordinal, n, k, k, m, sk, 4, 16)
+    fn_l2 = compile_mxfp8_tc_gemv(ordinal, n, k, k, m, sk, 4, 16, use_dsmem=False)
+    assert getattr(fn_auto, "use_dsmem", False) is True
+    fn_auto(x, w, s, out_auto, None, None, None)
+    fn_l2(x, w, s, out_l2, ws, fl, None)
+    torch.cuda.synchronize(device)
+    assert torch.equal(out_auto.view(torch.uint16), out_l2.view(torch.uint16))
+
+    # 2. Grouped WoA MXFP8 (2x1024x4096 -> 128 blocks, > 48 single-wave cap on 48 SMs), sk=2
+    groups, rank, width, sk_wo = 2, 1024, 4096, 2
+    src = (torch.randn((m, groups, width), generator=gen) * 0.2).to(
+        device=device, dtype=torch.bfloat16
+    )
+    pos = torch.arange(m, dtype=torch.int64, device=device)
+    cs = torch.randn((32, 64), generator=gen, dtype=torch.float32).to(device)
+    w_wo, s_wo = _make_mxfp8_weight(groups * rank, width, device, seed=1212)
+    out_wo_auto = torch.empty(
+        (m, groups * rank), dtype=torch.bfloat16, device=device
+    )
+    out_wo_l2 = torch.empty(
+        (m, groups * rank), dtype=torch.bfloat16, device=device
+    )
+    ws_wo = torch.empty(
+        wo_a16_tc_gemv_splitk_bytes(m, groups, rank, sk_wo) // 4,
+        dtype=torch.float32,
+        device=device,
+    )
+    fl_wo = torch.zeros(
+        wo_a16_tc_gemv_flags_bytes(groups, rank, sk_wo) // 4,
+        dtype=torch.uint32,
+        device=device,
+    )
+
+    fn_wo_auto = compile_grouped_woa_tc_gemv(
+        ordinal, groups, rank, width, m, sk_wo, 4, fuse_inv_rope=True
+    )
+    fn_wo_l2 = compile_grouped_woa_tc_gemv(
+        ordinal,
+        groups,
+        rank,
+        width,
+        m,
+        sk_wo,
+        4,
+        fuse_inv_rope=True,
+        use_dsmem=False,
+    )
+    assert getattr(fn_wo_auto, "use_dsmem", False) is True
+    fn_wo_auto(src, pos, cs, w_wo, s_wo, out_wo_auto, None, None, None)
+    fn_wo_l2(src, pos, cs, w_wo, s_wo, out_wo_l2, ws_wo, fl_wo, None)
+    torch.cuda.synchronize(device)
+    assert torch.equal(out_wo_auto.view(torch.uint16), out_wo_l2.view(torch.uint16))

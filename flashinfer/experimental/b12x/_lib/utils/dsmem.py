@@ -349,16 +349,34 @@ def estimate_dsmem_ctas_per_sm(
     return max(0, min(max_by_smem, max_by_regs))
 
 
-def sm120_dsmem_auto_requires_single_wave(device: Any = None) -> bool:
+def sm120_dsmem_auto_requires_single_wave(
+    device: int | torch.device | str | None = None,
+    *,
+    stream: object | None = None,
+) -> bool:
     """Return whether automatic DSMEM selection requires single-wave residency.
 
     SM120 restricts automatic DSMEM to single-wave grids so multi-wave tail
-    scheduling does not offset the global-memory reduction savings. SM121
-    (GB10, 48 SMs) allows multi-wave automatic DSMEM because its small SM count
-    places most split-K decode projections above one cluster wave while DSMEM
-    still removes global scratch traffic and flag-zero memsets.
+    scheduling does not offset the global-memory reduction savings. Full-device
+    SM121 (GB10, 48 SMs) allows multi-wave automatic DSMEM because its small SM
+    count places most split-K decode projections above one cluster wave while
+    DSMEM still removes global scratch traffic and flag-zero memsets;
+    partitioned SM121 green contexts (``active_sms < total_sms``) and non-CUDA
+    inputs retain the single-wave cap.
     """
-    return get_sm_version(device) != 121
+    ordinal = _cuda_device_ordinal(device)
+    if ordinal is None:
+        return True
+    if get_sm_version(ordinal) != 121:
+        return True
+    active_sms = get_active_sm_count(ordinal, stream=stream)
+    try:
+        total_sms = int(
+            torch.cuda.get_device_properties(ordinal).multi_processor_count
+        )
+    except Exception:
+        return True
+    return total_sms <= 0 or active_sms < total_sms
 
 
 def sm120_dsmem_auto_enabled(
@@ -388,9 +406,10 @@ def sm120_dsmem_auto_enabled(
     - Respects per-kernel ``max_rows_for_split4`` bounds (e.g. BF16 TC-GEMV
       caps ``split_k=4`` at ``max_rows <= 8``).
     - Requires real hardware cluster support and green-context SM feasibility.
-    - Bounds ``n_blocks`` to a single hardware cluster wave based on active SM
-      count and SMEM/register-bounded CTA occupancy (capped at SM120's 2
-      clustered CTAs/SM concurrency limit).
+    - Checks SMEM/register-bounded CTA occupancy (at least 1 CTA/SM), and when
+      :func:`sm120_dsmem_auto_requires_single_wave` is True (all SM120 devices
+      and partitioned SM121 green contexts) bounds ``n_blocks`` to a single
+      hardware cluster wave (capped at 2 clustered CTAs/SM).
     """
     split_k = int(split_k)
     n_blocks = int(n_blocks)
@@ -426,7 +445,7 @@ def sm120_dsmem_auto_enabled(
     )
     if ctas_per_sm < 1:
         return False
-    if not sm120_dsmem_auto_requires_single_wave(device):
+    if not sm120_dsmem_auto_requires_single_wave(device, stream=stream):
         return True
     active_sms = get_active_sm_count(device, stream=stream)
     effective_ctas_per_sm = min(ctas_per_sm, SM120_DSMEM_MAX_CLUSTER_CTAS_PER_SM)
