@@ -170,6 +170,8 @@ def launch_spec(
         return spec
     if not isinstance(config, P8LaunchConfig):
         raise TypeError(f"config must be a P8LaunchConfig; got {type(config)}")
+    if spec.csf_inline_scales and config.direct_tile_m == 32:
+        raise ValueError("direct_tile_m=32 is unsupported when csf_inline_scales is enabled")
     return replace(
         spec,
         rp2_direct_tile_m=config.direct_tile_m,

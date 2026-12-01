@@ -501,11 +501,11 @@ class P8CoupledPrefillFC2Kernel(P8SmallMPhase2Kernel):
         self.shared_words = (self.shared_bytes + 3) // 4
 
         self.coop_etb_offset = 0
-        self.coop_super_offset = 1168
-        self.coop_eorder_offset = 2336
-        self.coop_task_meta_offset = 3504
-        self.coop_epi_offset = 3712
-        self.coop_asfa_start = 3712
+        self.coop_super_offset = 1552
+        self.coop_eorder_offset = 3104
+        self.coop_task_meta_offset = 4656
+        self.coop_epi_offset = 4864
+        self.coop_asfa_start = 4864
 
         self.coop_asfa_stages = 3
         self.coop_a_bytes = 128 * 64
@@ -525,7 +525,7 @@ class P8CoupledPrefillFC2Kernel(P8SmallMPhase2Kernel):
         self.coop_n64_a_bytes = 256 * 64
         self.coop_n64_sfa_offset = self.coop_n64_a_bytes
         self.coop_n64_sfb_offset = self.coop_n64_sfa_offset + 1024
-        self.coop_n64_asfa_bytes = self.coop_n64_sfb_offset + 256  # 17,664 B
+        self.coop_n64_asfa_bytes = self.coop_n64_sfb_offset + 512  # 17,920 B (fits N=128 CSF slot)
         self.coop_n64_raw_b_start = (
             self.coop_asfa_start + 2 * self.coop_n64_asfa_bytes
         )
@@ -661,22 +661,30 @@ class P8CoupledPrefillFC2Kernel(P8SmallMPhase2Kernel):
 
         if cute.arch.warp_idx() == Int32(4):
             if cutlass.const_expr(self.csf_inline):
-                csf_expert = (sfb_tile_base >> Int64(32)).to(Int32)
-                csf_group = (sfb_tile_base & Int64(0xFFFFFFFF)).to(Int32) + (
-                    k64_slice >> Int32(1)
-                )
-                self.csf_reader.stage_compressed(
-                    down_sfb_rp.iterator,
-                    csf_expert,
-                    csf_group,
-                    cute.make_ptr(
-                        cutlass.Uint8,
-                        sfb_base,
-                        cute.AddressSpace.smem,
-                        assumed_align=16,
-                    ),
-                    lane,
-                )
+                if (k64_slice & Int32(1)) == Int32(0):
+                    csf_sfb_base = cute.arch.make_warp_uniform(
+                        smem_base
+                        + Int32(self.coop_asfa_start)
+                        + ((k64_slice >> Int32(1)) & Int32(1))
+                        * Int32(self.coop_asfa_bytes)
+                        + Int32(self.coop_sfb_offset)
+                    )
+                    csf_expert = (sfb_tile_base >> Int64(32)).to(Int32)
+                    csf_group = (sfb_tile_base & Int64(0xFFFFFFFF)).to(Int32) + (
+                        k64_slice >> Int32(1)
+                    )
+                    self.csf_reader.stage_compressed(
+                        down_sfb_rp.iterator,
+                        csf_expert,
+                        csf_group,
+                        cute.make_ptr(
+                            cutlass.Uint8,
+                            csf_sfb_base,
+                            cute.AddressSpace.smem,
+                            assumed_align=16,
+                        ),
+                        lane,
+                    )
             else:
                 sfb_src_word = sfb_tile_base + Int64(k64_slice >> Int32(1)) * Int64(256)
                 cp_async4_shared_global(
@@ -759,22 +767,30 @@ class P8CoupledPrefillFC2Kernel(P8SmallMPhase2Kernel):
 
         if ptid < Int32(32):
             if cutlass.const_expr(self.csf_inline):
-                csf_expert = (sfb_tile_base >> Int64(32)).to(Int32)
-                csf_group = (sfb_tile_base & Int64(0xFFFFFFFF)).to(Int32) + (
-                    k64_slice >> Int32(1)
-                )
-                self.csf_reader.stage_compressed(
-                    down_sfb_rp.iterator,
-                    csf_expert,
-                    csf_group,
-                    cute.make_ptr(
-                        cutlass.Uint8,
-                        sfb_base,
-                        cute.AddressSpace.smem,
-                        assumed_align=16,
-                    ),
-                    ptid,
-                )
+                if (k64_slice & Int32(1)) == Int32(0):
+                    csf_sfb_base = (
+                        smem_base
+                        + Int32(self.coop_asfa_start)
+                        + ((k64_slice >> Int32(1)) & Int32(1))
+                        * Int32(self.coop_asfa_bytes)
+                        + Int32(self.coop_sfb_offset)
+                    )
+                    csf_expert = (sfb_tile_base >> Int64(32)).to(Int32)
+                    csf_group = (sfb_tile_base & Int64(0xFFFFFFFF)).to(Int32) + (
+                        k64_slice >> Int32(1)
+                    )
+                    self.csf_reader.stage_compressed(
+                        down_sfb_rp.iterator,
+                        csf_expert,
+                        csf_group,
+                        cute.make_ptr(
+                            cutlass.Uint8,
+                            csf_sfb_base,
+                            cute.AddressSpace.smem,
+                            assumed_align=16,
+                        ),
+                        ptid,
+                    )
             else:
                 sfb_src_word = sfb_tile_base + Int64(k64_slice >> Int32(1)) * Int64(256)
                 cp_async4_shared_global(
@@ -873,12 +889,12 @@ class P8CoupledPrefillFC2Kernel(P8SmallMPhase2Kernel):
             cute.arch.fence_proxy("async.shared", space="cta")
             _p8_fc2_bar_sync(5, 64)
             if cutlass.const_expr(self.csf_inline):
-                if cute.arch.warp_idx() == Int32(4):
-                    cur_asfa = k64_slice % Int32(3)
+                if cute.arch.warp_idx() == Int32(4) and (k64_slice & Int32(1)) == Int32(0):
+                    cur_sfb = (k64_slice >> Int32(1)) & Int32(1)
                     sfb_dst = (
                         smem_u
                         + Int32(self.coop_asfa_start)
-                        + cur_asfa * Int32(self.coop_asfa_bytes)
+                        + cur_sfb * Int32(self.coop_asfa_bytes)
                         + Int32(self.coop_sfb_offset)
                     )
                     csf_group = (sfb_tile_base & Int64(0xFFFFFFFF)).to(Int32) + (
@@ -1045,12 +1061,12 @@ class P8CoupledPrefillFC2Kernel(P8SmallMPhase2Kernel):
             cute.arch.fence_proxy("async.shared", space="cta")
             _p8_fc2_bar_sync(5, 64)
             if cutlass.const_expr(self.csf_inline):
-                if ptid < Int32(32):
-                    cur_asfa = k64_slice % Int32(3)
+                if ptid < Int32(32) and (k64_slice & Int32(1)) == Int32(0):
+                    cur_sfb = (k64_slice >> Int32(1)) & Int32(1)
                     sfb_dst = (
                         smem_base
                         + Int32(self.coop_asfa_start)
-                        + cur_asfa * Int32(self.coop_asfa_bytes)
+                        + cur_sfb * Int32(self.coop_asfa_bytes)
                         + Int32(self.coop_sfb_offset)
                     )
                     csf_group = (sfb_tile_base & Int64(0xFFFFFFFF)).to(Int32) + (
@@ -1348,11 +1364,37 @@ class P8CoupledPrefillFC2Kernel(P8SmallMPhase2Kernel):
             )
 
         if w_idx == Int32(3):
-            sfb_src_word = sfb_tile_base + Int64(k64_slice >> Int32(1)) * Int64(256)
-            cp_async4_shared_global(
-                sfb_base + (lane << Int32(4)),
-                get_ptr_as_int64(down_sfb_rp, sfb_src_word),
-            )
+            if cutlass.const_expr(self.csf_inline):
+                if (k64_slice & Int32(1)) == Int32(0):
+                    csf_sfb_base = cute.arch.make_warp_uniform(
+                        smem_base
+                        + Int32(self.coop_asfa_start)
+                        + ((k64_slice >> Int32(1)) & Int32(1))
+                        * Int32(self.coop_asfa_bytes)
+                        + Int32(self.coop_sfb_offset)
+                    )
+                    csf_expert = (sfb_tile_base >> Int64(32)).to(Int32)
+                    csf_group = (sfb_tile_base & Int64(0xFFFFFFFF)).to(Int32) + (
+                        k64_slice >> Int32(1)
+                    )
+                    self.csf_reader.stage_compressed(
+                        down_sfb_rp.iterator,
+                        csf_expert,
+                        csf_group,
+                        cute.make_ptr(
+                            cutlass.Uint8,
+                            csf_sfb_base,
+                            cute.AddressSpace.smem,
+                            assumed_align=16,
+                        ),
+                        lane,
+                    )
+            else:
+                sfb_src_word = sfb_tile_base + Int64(k64_slice >> Int32(1)) * Int64(256)
+                cp_async4_shared_global(
+                    sfb_base + (lane << Int32(4)),
+                    get_ptr_as_int64(down_sfb_rp, sfb_src_word),
+                )
 
     @cute.jit
     def _stage_fc2_asfa_slice_m64(
@@ -1425,22 +1467,30 @@ class P8CoupledPrefillFC2Kernel(P8SmallMPhase2Kernel):
 
         if p_warp == Int32(1):
             if cutlass.const_expr(self.csf_inline):
-                csf_expert = (sfb_tile_base >> Int64(32)).to(Int32)
-                csf_group = (sfb_tile_base & Int64(0xFFFFFFFF)).to(Int32) + (
-                    k64_slice >> Int32(1)
-                )
-                self.csf_reader.stage_compressed(
-                    down_sfb_rp.iterator,
-                    csf_expert,
-                    csf_group,
-                    cute.make_ptr(
-                        cutlass.Uint8,
-                        sfb_base,
-                        cute.AddressSpace.smem,
-                        assumed_align=16,
-                    ),
-                    lane,
-                )
+                if (k64_slice & Int32(1)) == Int32(0):
+                    csf_sfb_base = (
+                        smem_base
+                        + Int32(self.coop_asfa_start)
+                        + ((k64_slice >> Int32(1)) & Int32(1))
+                        * Int32(self.coop_asfa_bytes)
+                        + Int32(self.coop_sfb_offset)
+                    )
+                    csf_expert = (sfb_tile_base >> Int64(32)).to(Int32)
+                    csf_group = (sfb_tile_base & Int64(0xFFFFFFFF)).to(Int32) + (
+                        k64_slice >> Int32(1)
+                    )
+                    self.csf_reader.stage_compressed(
+                        down_sfb_rp.iterator,
+                        csf_expert,
+                        csf_group,
+                        cute.make_ptr(
+                            cutlass.Uint8,
+                            csf_sfb_base,
+                            cute.AddressSpace.smem,
+                            assumed_align=16,
+                        ),
+                        lane,
+                    )
             else:
                 sfb_src_word = sfb_tile_base + Int64(k64_slice >> Int32(1)) * Int64(256)
                 cp_async4_shared_global(
@@ -1538,12 +1588,12 @@ class P8CoupledPrefillFC2Kernel(P8SmallMPhase2Kernel):
             cute.arch.fence_proxy("async.shared", space="cta")
             _p8_fc2_bar_sync(5, 128)
             if cutlass.const_expr(self.csf_inline):
-                if p_warp_u == Int32(1):
-                    cur_asfa = k64_slice % Int32(3)
+                if p_warp_u == Int32(1) and (k64_slice & Int32(1)) == Int32(0):
+                    cur_sfb = (k64_slice >> Int32(1)) & Int32(1)
                     sfb_dst = (
                         smem_u
                         + Int32(self.coop_asfa_start)
-                        + cur_asfa * Int32(self.coop_asfa_bytes)
+                        + cur_sfb * Int32(self.coop_asfa_bytes)
                         + Int32(self.coop_sfb_offset)
                     )
                     csf_group = (sfb_tile_base & Int64(0xFFFFFFFF)).to(Int32) + (
@@ -1688,12 +1738,12 @@ class P8CoupledPrefillFC2Kernel(P8SmallMPhase2Kernel):
             cute.arch.fence_proxy("async.shared", space="cta")
             _p8_fc2_bar_sync(5, 128)
             if cutlass.const_expr(self.csf_inline):
-                if p_warp == Int32(1):
-                    cur_asfa = k64_slice % Int32(3)
+                if p_warp == Int32(1) and (k64_slice & Int32(1)) == Int32(0):
+                    cur_sfb = (k64_slice >> Int32(1)) & Int32(1)
                     sfb_dst = (
                         smem_base
                         + Int32(self.coop_asfa_start)
-                        + cur_asfa * Int32(self.coop_asfa_bytes)
+                        + cur_sfb * Int32(self.coop_asfa_bytes)
                         + Int32(self.coop_sfb_offset)
                     )
                     csf_group = (sfb_tile_base & Int64(0xFFFFFFFF)).to(Int32) + (
@@ -2069,8 +2119,18 @@ class P8CoupledPrefillFC2Kernel(P8SmallMPhase2Kernel):
             sfa_base_u = cute.arch.make_warp_uniform(
                 asfa_base + Int32(self.coop_sfa_offset)
             )
+            sfb_asfa_base = (
+                cute.arch.make_warp_uniform(
+                    smem_u
+                    + Int32(self.coop_asfa_start)
+                    + ((k64_slice >> Int32(1)) & Int32(1))
+                    * Int32(self.coop_asfa_bytes)
+                )
+                if cutlass.const_expr(self.csf_inline)
+                else asfa_base
+            )
             sfb_base_u = cute.arch.make_warp_uniform(
-                asfa_base + Int32(self.coop_sfb_offset) + (warp_u << Int32(8))
+                sfb_asfa_base + Int32(self.coop_sfb_offset) + (warp_u << Int32(8))
             )
             scale_shift = cute.arch.make_warp_uniform(
                 Uint32(k64_slice & Int32(1)) * Uint32(16)
@@ -2442,8 +2502,18 @@ class P8CoupledPrefillFC2Kernel(P8SmallMPhase2Kernel):
             sfa_base_u = cute.arch.make_warp_uniform(
                 asfa_base + Int32(self.coop_sfa_offset)
             )
+            sfb_asfa_base = (
+                cute.arch.make_warp_uniform(
+                    smem_u
+                    + Int32(self.coop_asfa_start)
+                    + ((k64_slice >> Int32(1)) & Int32(1))
+                    * Int32(self.coop_asfa_bytes)
+                )
+                if cutlass.const_expr(self.csf_inline)
+                else asfa_base
+            )
             sfb_base_u = cute.arch.make_warp_uniform(
-                asfa_base + Int32(self.coop_sfb_offset) + (warp_u << Int32(7))
+                sfb_asfa_base + Int32(self.coop_sfb_offset) + (warp_u << Int32(7))
             )
             scale_shift = cute.arch.make_warp_uniform(
                 Uint32(k64_slice & Int32(1)) * Uint32(16)
@@ -2736,7 +2806,32 @@ class P8CoupledPrefillFC2Kernel(P8SmallMPhase2Kernel):
                 get_ptr_as_int64(intermediate_u32, sf_b + lane_hi),
                 ((mask_b >> Int32(9)) & Int32(1)) << Int32(2),
             )
-        if p_warp == Int32(0) and lane < Int32(16):
+        if cutlass.const_expr(self.csf_inline):
+            if p_warp == Int32(0) and (k64_slice & Int32(1)) == Int32(0):
+                csf_sfb_base = cute.arch.make_warp_uniform(
+                    smem_base
+                    + Int32(self.coop_asfa_start)
+                    + ((k64_slice >> Int32(1)) & Int32(1))
+                    * Int32(self.coop_n64_asfa_bytes)
+                    + Int32(self.coop_n64_sfb_offset)
+                )
+                csf_expert = (sfb_tile_base >> Int64(32)).to(Int32)
+                csf_group = (sfb_tile_base & Int64(0xFFFFFFFF)).to(Int32) + (
+                    k64_slice >> Int32(1)
+                )
+                self.csf_reader.stage_compressed(
+                    down_sfb_rp.iterator,
+                    csf_expert,
+                    csf_group,
+                    cute.make_ptr(
+                        cutlass.Uint8,
+                        csf_sfb_base,
+                        cute.AddressSpace.smem,
+                        assumed_align=16,
+                    ),
+                    lane,
+                )
+        elif p_warp == Int32(0) and lane < Int32(16):
             sfb_src_word = sfb_tile_base + Int64(k64_slice >> Int32(1)) * Int64(256)
             cp_async4_shared_global(
                 sfb_base + (lane << Int32(4)),
@@ -2843,6 +2938,29 @@ class P8CoupledPrefillFC2Kernel(P8SmallMPhase2Kernel):
             cute.arch.cp_async_wait_group(1)
             cute.arch.fence_proxy("async.shared", space="cta")
             _p8_fc2_bar_sync(5, 64)
+            if cutlass.const_expr(self.csf_inline):
+                if p_warp_u == Int32(0) and (k64_slice & Int32(1)) == Int32(0):
+                    csf_sfb_dst = (
+                        smem_u
+                        + Int32(self.coop_asfa_start)
+                        + ((k64_slice >> Int32(1)) & Int32(1))
+                        * Int32(self.coop_n64_asfa_bytes)
+                        + Int32(self.coop_n64_sfb_offset)
+                    )
+                    csf_group = (sfb_tile_base & Int64(0xFFFFFFFF)).to(Int32) + (
+                        k64_slice >> Int32(1)
+                    )
+                    self.csf_reader.expand_compressed(
+                        down_sfb_rp.iterator,
+                        csf_group,
+                        cute.make_ptr(
+                            cutlass.Uint8,
+                            csf_sfb_dst,
+                            cute.AddressSpace.smem,
+                            assumed_align=16,
+                        ),
+                        lane,
+                    )
             if k64_slice >= Int32(1):
                 _p8_fc2_bar_sync(3, 192)
             da0, db0, dc0, dd0 = w4a8_trellis_prefetch_pair_u32(
@@ -2984,7 +3102,11 @@ class P8CoupledPrefillFC2Kernel(P8SmallMPhase2Kernel):
         row_base_b = cute.arch.make_warp_uniform(phys_row_b * words_per_row)
 
         sfb_tile_base = Int64(0)
-        if p_warp == Int32(0) and lane < Int32(16):
+        if cutlass.const_expr(self.csf_inline):
+            sfb_tile_base = (Int64(expert_idx) << Int64(32)) | Int64(
+                output_tile * Int32(self.csf_reader.plane.storage.column_groups)
+            )
+        elif p_warp == Int32(0) and lane < Int32(16):
             packed_tile = cute.arch.make_warp_uniform(output_tile >> Int32(1))
             packed_half = cute.arch.make_warp_uniform(output_tile & Int32(1))
             sfb_tile_base = Int64(
@@ -3123,6 +3245,7 @@ class P8CoupledPrefillFC2Kernel(P8SmallMPhase2Kernel):
         smem_base: Int32,
         warp_idx: Int32,
         intermediate_k64_tiles: Int32,
+        half_n: Int32 = Int32(0),
     ):
         facc = tuple(
             tuple(cute.make_rmem_tensor((4,), cutlass.Float32) for _nt in range(4))
@@ -3167,8 +3290,26 @@ class P8CoupledPrefillFC2Kernel(P8SmallMPhase2Kernel):
             sfa_base_u = cute.arch.make_warp_uniform(
                 asfa_base + Int32(self.coop_n64_sfa_offset) + sfa_half_off
             )
+            sfb_asfa_base = (
+                cute.arch.make_warp_uniform(
+                    smem_u
+                    + Int32(self.coop_asfa_start)
+                    + ((k64_slice >> Int32(1)) & Int32(1))
+                    * Int32(self.coop_n64_asfa_bytes)
+                )
+                if cutlass.const_expr(self.csf_inline)
+                else asfa_base
+            )
+            sfb_half_off = (
+                (half_n << Int32(8))
+                if cutlass.const_expr(self.csf_inline)
+                else Int32(0)
+            )
             sfb_base_u = cute.arch.make_warp_uniform(
-                asfa_base + Int32(self.coop_n64_sfb_offset) + (n_warp << Int32(7))
+                sfb_asfa_base
+                + Int32(self.coop_n64_sfb_offset)
+                + sfb_half_off
+                + (n_warp << Int32(7))
             )
             scale_shift = cute.arch.make_warp_uniform(
                 Uint32(k64_slice & Int32(1)) * Uint32(16)
@@ -3786,7 +3927,6 @@ class P8CoupledPrefillFC2Kernel(P8SmallMPhase2Kernel):
 
         use_m256 = (
             self.fp16_route_output
-            and not bool(getattr(self, "csf_inline", False))
             and (
                 self.per_expert_rates
                 or (
@@ -4058,6 +4198,7 @@ class P8CoupledPrefillFC2Kernel(P8SmallMPhase2Kernel):
                                 smem_base,
                                 warp_idx,
                                 inter_k64_u,
+                                Int32(half_n),
                             )
                         else:
                             self._producer_run_fc2_m256_n64(

@@ -204,3 +204,170 @@ def test_p8_program_spec_supports_dsv41_geometry_and_csf_inline() -> None:
     assert spec_b.alphabet == "e2m1"
     assert spec_a != spec_b
     assert (spec_b.experts, spec_b.hidden, spec_b.intermediate, spec_b.topk) == (384, 5120, 1152, 6)
+
+
+def test_p8_csf_inline_rejects_direct_tile_m_32() -> None:
+    from b12x.moe._shared.p8.plan import P8LaunchConfig, launch_spec
+    from b12x.moe.fused_moe.trellismx_p8 import (
+        P8_BACKEND,
+        P8_TUNING,
+        TrellisMxP8Query,
+        _p8_parameter_space,
+        _validate_p8_config,
+    )
+
+    assert P8_TUNING.query_schema_version == 37
+    query_csf = TrellisMxP8Query(
+        backend=P8_BACKEND,
+        package="b12x.moe._shared.p8",
+        options="dsv41",
+        num_experts=384,
+        hidden_size=5120,
+        intermediate_size=1152,
+        top_k=6,
+        num_tokens=16,
+        bits=3,
+        rate_set=("k2", "k3", "k4"),
+        direct_tokens=16,
+        csf_inline_scales=True,
+    )
+    space_csf = _p8_parameter_space(query_csf, device=None)
+    assert all(cfg["direct_tile_m"] == 0 for cfg in space_csf.configurations())
+
+    bad_cfg = P8LaunchConfig(
+        backend=P8_BACKEND,
+        direct_tile_m=32,
+        grouped_tile_m=0,
+        fc1_pipeline_stages=2,
+        fc1_warps=4,
+        rp2_stride=192,
+        mac=0,
+    )
+    with pytest.raises(ValueError, match="direct_tile_m=32 is unsupported"):
+        _validate_p8_config(query_csf, bad_cfg, device=None)
+
+    opts_csf = P8RuntimeOptions(
+        compact_scale_storage=True,
+        compact_input_storage=True,
+        csf_inline_scales=True,
+    )
+    spec_csf = P8ProgramSpec.from_options(
+        opts_csf,
+        rate_set=("k2", "k3", "k4"),
+        alphabet="e2m1",
+        experts=384,
+        hidden=5120,
+        intermediate=1152,
+        topk=6,
+    )
+    with pytest.raises(ValueError, match="direct_tile_m=32 is unsupported"):
+        launch_spec(spec_csf, bad_cfg)
+
+    query_dense = TrellisMxP8Query(
+        backend=P8_BACKEND,
+        package="b12x.moe._shared.p8",
+        options="dsv41",
+        num_experts=384,
+        hidden_size=5120,
+        intermediate_size=1152,
+        top_k=6,
+        num_tokens=16,
+        bits=3,
+        rate_set=("k2", "k3", "k4"),
+        direct_tokens=16,
+        csf_inline_scales=False,
+    )
+    space_dense = _p8_parameter_space(query_dense, device=None)
+    assert {cfg["direct_tile_m"] for cfg in space_dense.configurations()} == {0, 32}
+    _validate_p8_config(query_dense, bad_cfg, device=None)
+
+
+def test_p8_e384_and_m256_csf_smem_budgets_fit_default_48kib() -> None:
+    from b12x.moe._shared.p8.kernels.grouped_fc2_grid376 import P8CoupledPrefillFC2Kernel
+    from b12x.moe._shared.p8.kernels.route_hoist_prefill import (
+        P8CoupledPrefillFC1Kernel,
+        P8MixedPartitionKernel,
+    )
+
+    assert P8MixedPartitionKernel.shared_words >= 2592
+
+    fc1 = P8CoupledPrefillFC1Kernel(trellis_bits=4)
+    assert fc1.coop_super_offset >= 388 * 4
+    assert fc1.coop_shared_bytes <= 49152
+
+    fc2 = P8CoupledPrefillFC2Kernel(trellis_bits=4)
+    assert fc2.coop_super_offset >= 388 * 4
+    assert fc2.coop_shared_bytes <= 49152
+    assert fc2.coop_n64_asfa_bytes == fc2.coop_n64_sfb_offset + 512
+    assert fc2.coop_n64_dec_b_start + 2 * fc2.coop_n64_dec_b_slot_bytes <= 49152
+
+
+@pytest.mark.parametrize("route_dtype", [torch.float32, torch.float16])
+def test_p8_coupled_topk6_reducer_matches_reference(route_dtype: torch.dtype) -> None:
+    _require_sm120()
+    from b12x.moe._shared.p8.kernels.p8_coupled_topk import P8CoupledTopKSumKernel
+
+    dev = torch.device("cuda")
+    gen = torch.Generator(device=dev).manual_seed(41)
+    m, hidden, experts, inter = 37, 5120, 384, 1152
+    routes6 = torch.randn((m, 6, hidden), generator=gen, device=dev, dtype=torch.float32) * 0.25
+    if route_dtype == torch.float16:
+        routes6 = routes6.to(torch.float16)
+    weights6 = torch.rand((m, 6), generator=gen, device=dev, dtype=torch.float32)
+    weights6[0, 2] = 0.0
+    weights6[5, 0] = 0.0
+
+    # Pad to topk=8 with two zero-weight routes so the specialized topk==6 path
+    # is verified bit-for-bit against the reference topk==8 path (including the
+    # fused Hadamard + svh epilogue on the FP16 route path).
+    routes8 = torch.cat(
+        (routes6, torch.zeros((m, 2, hidden), device=dev, dtype=route_dtype)), dim=1
+    ).contiguous()
+    weights8 = torch.cat(
+        (weights6, torch.zeros((m, 2), device=dev, dtype=torch.float32)), dim=1
+    ).contiguous()
+    scale_component = torch.ones(
+        hidden + experts * 3 * inter + hidden, device=dev, dtype=torch.float16
+    )
+
+    out6 = torch.empty((m, hidden), device=dev, dtype=torch.bfloat16)
+    out8 = torch.empty((m, hidden), device=dev, dtype=torch.bfloat16)
+    k6 = P8CoupledTopKSumKernel(topk=6, hidden=hidden, experts=experts)
+    k8 = P8CoupledTopKSumKernel(topk=8, hidden=hidden, experts=experts)
+    stream = current_cuda_stream()
+    if route_dtype == torch.float32:
+        k6(
+            make_ptr(cutlass.Float32, routes6.data_ptr(), cute.AddressSpace.gmem, assumed_align=16),
+            make_ptr(cutlass.Float32, weights6.data_ptr(), cute.AddressSpace.gmem, assumed_align=16),
+            make_ptr(cutlass.BFloat16, out6.data_ptr(), cute.AddressSpace.gmem, assumed_align=16),
+            Int32(m),
+            stream,
+        )
+        k8(
+            make_ptr(cutlass.Float32, routes8.data_ptr(), cute.AddressSpace.gmem, assumed_align=16),
+            make_ptr(cutlass.Float32, weights8.data_ptr(), cute.AddressSpace.gmem, assumed_align=16),
+            make_ptr(cutlass.BFloat16, out8.data_ptr(), cute.AddressSpace.gmem, assumed_align=16),
+            Int32(m),
+            stream,
+        )
+    else:
+        k6.launch_fp16(
+            make_ptr(cutlass.Uint16, routes6.data_ptr(), cute.AddressSpace.gmem, assumed_align=16),
+            make_ptr(cutlass.Float32, weights6.data_ptr(), cute.AddressSpace.gmem, assumed_align=16),
+            make_ptr(cutlass.Float16, scale_component.data_ptr(), cute.AddressSpace.gmem, assumed_align=16),
+            make_ptr(cutlass.BFloat16, out6.data_ptr(), cute.AddressSpace.gmem, assumed_align=16),
+            Int32(m),
+            Int32(inter),
+            stream,
+        )
+        k8.launch_fp16(
+            make_ptr(cutlass.Uint16, routes8.data_ptr(), cute.AddressSpace.gmem, assumed_align=16),
+            make_ptr(cutlass.Float32, weights8.data_ptr(), cute.AddressSpace.gmem, assumed_align=16),
+            make_ptr(cutlass.Float16, scale_component.data_ptr(), cute.AddressSpace.gmem, assumed_align=16),
+            make_ptr(cutlass.BFloat16, out8.data_ptr(), cute.AddressSpace.gmem, assumed_align=16),
+            Int32(m),
+            Int32(inter),
+            stream,
+        )
+    torch.cuda.synchronize()
+    assert torch.equal(out6, out8)

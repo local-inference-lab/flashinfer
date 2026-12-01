@@ -905,6 +905,10 @@ class P8H128NarrowFC1Kernel(P8W4A8MaterializedPhase1Kernel):
         task_gate_base: Int32,
         task_up_base: Int32,
         rate_tile_u32: cutlass.Constexpr[int],
+        csf_stage_sfb: Int32 = Int32(1),
+        csf_value_offset=None,
+        csf_bounds=None,
+        csf_base_word=None,
     ):
         grouped_rp2 = bool(
             getattr(self, "p8_grouped_rp2", False)
@@ -921,10 +925,15 @@ class P8H128NarrowFC1Kernel(P8W4A8MaterializedPhase1Kernel):
         up_b_base = stage_base + Int32(
             1088 + rate_b_bytes if grouped_rp2 else self.up_b_offset
         )
-        gate_sfb_base = stage_base + Int32(
+        sfb_stage_base = (
+            smem_base + ((k64_slice >> Int32(1)) & Int32(1)) * Int32(rate_stage_bytes)
+            if cutlass.const_expr(self.csf_inline)
+            else stage_base
+        )
+        gate_sfb_base = sfb_stage_base + Int32(
             1088 + 2 * rate_b_bytes if grouped_rp2 else self.gate_sfb_offset
         )
-        up_sfb_base = stage_base + Int32(
+        up_sfb_base = sfb_stage_base + Int32(
             1600 + 2 * rate_b_bytes if grouped_rp2 else self.up_sfb_offset
         )
         words_per_token = input_k128_tiles << Int32(5)
@@ -1054,38 +1063,47 @@ class P8H128NarrowFC1Kernel(P8W4A8MaterializedPhase1Kernel):
         )
         if cutlass.const_expr(self.trellis_scaled):
             if cutlass.const_expr(self.csf_inline):
-                cg_csf = Int32(self.csf_reader.plane.storage.column_groups)
-                if tid < Int32(32):
-                    gate_grp = (
-                        Int32(self.csf_reader.plane.storage.groups)
+                if csf_stage_sfb != Int32(0) and tid < Int32(64):
+                    cg_csf = Int32(self.csf_reader.plane.storage.column_groups)
+                    is_gate = tid < Int32(32)
+                    csf_lane = tid if is_gate else tid - Int32(32)
+                    sec_id = Int32(1) if is_gate else Int32(0)
+                    grp = (
+                        sec_id * Int32(self.csf_reader.plane.storage.groups)
                         + output_tile * cg_csf
                         + k128_slice
                     )
+                    dst_addr = gate_sfb_base if is_gate else up_sfb_base
+                    cached_bounds = None
+                    if cutlass.const_expr(csf_bounds is not None):
+                        b_first, b_end = Uint32(0), Uint32(0)
+                        for b_chunk in cutlass.range_constexpr(
+                            cute.size(csf_bounds, mode=[0])
+                        ):
+                            sf = cute.arch.shuffle_sync(
+                                csf_bounds[b_chunk, 0], k128_slice & Int32(31)
+                            )
+                            se = cute.arch.shuffle_sync(
+                                csf_bounds[b_chunk, 1], k128_slice & Int32(31)
+                            )
+                            if (k128_slice >> Int32(5)) == Int32(b_chunk):
+                                b_first, b_end = sf, se
+                        cached_bounds = (b_first, b_end)
                     self.csf_reader.stage_compressed(
                         w13_sfb_rp.iterator,
                         expert_idx,
-                        gate_grp,
+                        grp,
                         cute.make_ptr(
                             cutlass.Uint8,
-                            gate_sfb_base,
+                            dst_addr,
                             cute.AddressSpace.smem,
                             assumed_align=16,
                         ),
-                        tid,
-                    )
-                elif tid < Int32(64):
-                    up_grp = output_tile * cg_csf + k128_slice
-                    self.csf_reader.stage_compressed(
-                        w13_sfb_rp.iterator,
-                        expert_idx,
-                        up_grp,
-                        cute.make_ptr(
-                            cutlass.Uint8,
-                            up_sfb_base,
-                            cute.AddressSpace.smem,
-                            assumed_align=16,
-                        ),
-                        tid - Int32(32),
+                        csf_lane,
+                        cached_bounds,
+                        csf_value_offset,
+                        csf_base_word,
+                        coordinates=(sec_id, output_tile, k128_slice),
                     )
             else:
                 self._stage_owned_sfb(
@@ -1188,6 +1206,18 @@ class P8H128NarrowFC1Kernel(P8W4A8MaterializedPhase1Kernel):
                     zs = smem_base + Int32(stg * rate_stage_bytes + 1024)
                     st_shared_u32(zs + (tid << Int32(2)), Uint32(0))
                     st_shared_u32(zs + ((Int32(8) + tid) << Int32(2)), Uint32(0))
+        csf_value_offset, csf_bounds, csf_base_word = None, None, None
+        if cutlass.const_expr(self.csf_inline and self.trellis_scaled):
+            csf_value_offset = self.csf_reader.plane.group_value_offset(
+                w13_sfb_rp.iterator
+            )
+            csf_sec = Int32(1) if warp_idx == Int32(0) else Int32(0)
+            csf_sec_expert = (
+                expert_idx * Int32(self.csf_reader.plane.sections) + csf_sec
+            )
+            csf_base_word = self.csf_reader.prefetch_row_bases(
+                w13_sfb_rp.iterator, csf_sec_expert, output_tile, lane
+            )
         num_slices = k_end - k_start
         self._stage_slice_fixed_rate(
             packed_a_u32,
@@ -1210,10 +1240,15 @@ class P8H128NarrowFC1Kernel(P8W4A8MaterializedPhase1Kernel):
             task_gate_base,
             task_up_base,
             rate_tile_u32,
+            Int32(1),
+            csf_value_offset,
+            csf_bounds,
+            csf_base_word,
         )
         cute.arch.cp_async_commit_group()
         if cutlass.const_expr(eff_stages == 3):
             if num_slices > Int32(1):
+                k1_next = k_start + Int32(1)
                 self._stage_slice_fixed_rate(
                     packed_a_u32,
                     scale_storage,
@@ -1227,7 +1262,7 @@ class P8H128NarrowFC1Kernel(P8W4A8MaterializedPhase1Kernel):
                     expert_idx,
                     output_tile,
                     Int32(1),
-                    k_start + Int32(1),
+                    k1_next,
                     input_k128_tiles,
                     intermediate_tiles,
                     packed_w13_tiles,
@@ -1235,6 +1270,10 @@ class P8H128NarrowFC1Kernel(P8W4A8MaterializedPhase1Kernel):
                     task_gate_base,
                     task_up_base,
                     rate_tile_u32,
+                    Int32(1) - (k1_next & Int32(1)),
+                    csf_value_offset,
+                    csf_bounds,
+                    csf_base_word,
                 )
             cute.arch.cp_async_commit_group()
             cute.arch.cp_async_wait_group(1)
@@ -1251,10 +1290,16 @@ class P8H128NarrowFC1Kernel(P8W4A8MaterializedPhase1Kernel):
             up_b_base = stage_base + Int32(
                 1088 + rate_b_bytes if grouped_rp2 else self.up_b_offset
             )
-            gate_sfb_base = stage_base + Int32(
+            sfb_stage_base = (
+                smem_base
+                + ((k64_slice >> Int32(1)) & Int32(1)) * Int32(rate_stage_bytes)
+                if cutlass.const_expr(self.csf_inline)
+                else stage_base
+            )
+            gate_sfb_base = sfb_stage_base + Int32(
                 1088 + 2 * rate_b_bytes if grouped_rp2 else self.gate_sfb_offset
             )
-            up_sfb_base = stage_base + Int32(
+            up_sfb_base = sfb_stage_base + Int32(
                 1600 + 2 * rate_b_bytes if grouped_rp2 else self.up_sfb_offset
             )
             next_step = local_step + Int32(eff_stages - 1)
@@ -1265,6 +1310,7 @@ class P8H128NarrowFC1Kernel(P8W4A8MaterializedPhase1Kernel):
                         wr_stage -= Int32(3)
                 else:
                     wr_stage = stage ^ Int32(1)
+                k_next = k_start + next_step
                 self._stage_slice_fixed_rate(
                     packed_a_u32,
                     scale_storage,
@@ -1278,7 +1324,7 @@ class P8H128NarrowFC1Kernel(P8W4A8MaterializedPhase1Kernel):
                     expert_idx,
                     output_tile,
                     wr_stage,
-                    k_start + next_step,
+                    k_next,
                     input_k128_tiles,
                     intermediate_tiles,
                     packed_w13_tiles,
@@ -1286,6 +1332,10 @@ class P8H128NarrowFC1Kernel(P8W4A8MaterializedPhase1Kernel):
                     task_gate_base,
                     task_up_base,
                     rate_tile_u32,
+                    Int32(1) - (k_next & Int32(1)),
+                    csf_value_offset,
+                    csf_bounds,
+                    csf_base_word,
                 )
             cute.arch.cp_async_commit_group()
             if cutlass.const_expr(eff_stages != 3):
@@ -1293,39 +1343,40 @@ class P8H128NarrowFC1Kernel(P8W4A8MaterializedPhase1Kernel):
                 cute.arch.fence_proxy("async.shared", space="cta")
                 cute.arch.sync_threads()
             if cutlass.const_expr(self.csf_inline):
-                k128_cur = k64_slice >> Int32(1)
-                cg_csf = Int32(self.csf_reader.plane.storage.column_groups)
-                if warp_idx == Int32(0):
-                    gate_grp = (
-                        Int32(self.csf_reader.plane.storage.groups)
-                        + output_tile * cg_csf
-                        + k128_cur
-                    )
-                    self.csf_reader.expand_compressed(
-                        w13_sfb_rp.iterator,
-                        gate_grp,
-                        cute.make_ptr(
-                            cutlass.Uint8,
-                            gate_sfb_base,
-                            cute.AddressSpace.smem,
-                            assumed_align=16,
-                        ),
-                        lane,
-                    )
-                elif warp_idx == Int32(1):
-                    up_grp = output_tile * cg_csf + k128_cur
-                    self.csf_reader.expand_compressed(
-                        w13_sfb_rp.iterator,
-                        up_grp,
-                        cute.make_ptr(
-                            cutlass.Uint8,
-                            up_sfb_base,
-                            cute.AddressSpace.smem,
-                            assumed_align=16,
-                        ),
-                        lane,
-                    )
-                cute.arch.sync_threads()
+                if (k64_slice & Int32(1)) == Int32(0) or k64_slice == k_start:
+                    k128_cur = k64_slice >> Int32(1)
+                    cg_csf = Int32(self.csf_reader.plane.storage.column_groups)
+                    if warp_idx == Int32(0):
+                        gate_grp = (
+                            Int32(self.csf_reader.plane.storage.groups)
+                            + output_tile * cg_csf
+                            + k128_cur
+                        )
+                        self.csf_reader.expand_compressed(
+                            w13_sfb_rp.iterator,
+                            gate_grp,
+                            cute.make_ptr(
+                                cutlass.Uint8,
+                                gate_sfb_base,
+                                cute.AddressSpace.smem,
+                                assumed_align=16,
+                            ),
+                            lane,
+                        )
+                    elif warp_idx == Int32(1):
+                        up_grp = output_tile * cg_csf + k128_cur
+                        self.csf_reader.expand_compressed(
+                            w13_sfb_rp.iterator,
+                            up_grp,
+                            cute.make_ptr(
+                                cutlass.Uint8,
+                                up_sfb_base,
+                                cute.AddressSpace.smem,
+                                assumed_align=16,
+                            ),
+                            lane,
+                        )
+                    cute.arch.sync_threads()
             scale_shift = Uint32(k64_slice & Int32(1)) * Uint32(16)
             asc = cute.make_rmem_tensor((self.mma_m_blocks,), Uint32)
             bcast_a = bool(self.p8_broadcast_a and not grouped_rp2)
