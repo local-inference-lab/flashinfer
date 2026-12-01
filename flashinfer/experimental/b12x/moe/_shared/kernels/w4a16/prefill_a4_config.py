@@ -70,13 +70,14 @@ def a4_prefill_supported(
     return (
         prepared_layout == "packed"
         and scale_format == "e4m3_k16"
-        and activation == "silu"
+        and activation in ("silu", "situ")
         and bool(is_gated)
         and dtype_name == "bfloat16"
         and (
             swiglu_limit is None
             or (
-                isinstance(swiglu_limit, (int, float))
+                activation != "situ"
+                and isinstance(swiglu_limit, (int, float))
                 and math.isfinite(swiglu_limit)
                 and swiglu_limit > 0
             )
