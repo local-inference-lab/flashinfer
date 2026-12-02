@@ -229,6 +229,25 @@ def test_memop_env_legacy_fallback_uses_sm_flags(monkeypatch) -> None:
     assert not any(ev[0] == "dma_memop_barrier_sys" for ev in events)
 
 
+def test_env_memop_sync_defaults_off_and_validates(monkeypatch) -> None:
+    monkeypatch.setattr(pcie_dma, "supports_stream_mem_ops", lambda _dev: True)
+    monkeypatch.delenv("B12X_PCIE_DMA_MEMOP_SYNC", raising=False)
+    assert pcie_dma._env_memop_sync(0) is False
+
+    monkeypatch.setenv("B12X_PCIE_DMA_MEMOP_SYNC", "0")
+    assert pcie_dma._env_memop_sync(0) is False
+
+    monkeypatch.setenv("B12X_PCIE_DMA_MEMOP_SYNC", "1")
+    assert pcie_dma._env_memop_sync(0) is True
+
+    monkeypatch.setattr(pcie_dma, "supports_stream_mem_ops", lambda _dev: False)
+    assert pcie_dma._env_memop_sync(0) is False
+
+    monkeypatch.setenv("B12X_PCIE_DMA_MEMOP_SYNC", "invalid")
+    with pytest.raises(ValueError, match="B12X_PCIE_DMA_MEMOP_SYNC"):
+        pcie_dma._env_memop_sync(0)
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 @pytest.mark.parametrize(
     ("dtype", "dtype_code"),

@@ -91,7 +91,7 @@ def _ld_global_cs_v4_u32(addr: Int64, *, loc=None, ip=None):
         }
         """,
         "=&r,=&r,=&r,=&r,l",
-        has_side_effects=False,
+        has_side_effects=True,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
         loc=loc,
@@ -1555,7 +1555,7 @@ def _launch(kernel, family, operands, *, _prepared, constants):
     ) + tuple(constants)
     return _compile_mhc_entry(
         kernel,
-        compile_spec=KernelCompileSpec.from_key(family, 19, key),
+        compile_spec=KernelCompileSpec.from_key(family, 20, key),
         compile_args=args,
         runtime_args=args,
     )

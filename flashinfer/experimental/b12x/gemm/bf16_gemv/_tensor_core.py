@@ -43,6 +43,28 @@ def _ld_global_cs_v4_u32(addr: Int64, *, loc=None, ip=None):
         Uint32(llvm.extractvalue(T.i32(), res, [3], loc=loc, ip=ip)),
     )
 
+
+@dsl_user_op
+def _ld_global_cs_v4_u32_coherent(addr: Int64, *, loc=None, ip=None):
+    """Side-effecting streaming 128-bit global load that cannot hoist above PDL wait."""
+    res = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32(), T.i32(), T.i32(), T.i32()]),
+        [Int64(addr).ir_value(loc=loc, ip=ip)],
+        "ld.global.cs.v4.u32 {$0, $1, $2, $3}, [$4];",
+        "=r,=r,=r,=r,l",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return (
+        Uint32(llvm.extractvalue(T.i32(), res, [0], loc=loc, ip=ip)),
+        Uint32(llvm.extractvalue(T.i32(), res, [1], loc=loc, ip=ip)),
+        Uint32(llvm.extractvalue(T.i32(), res, [2], loc=loc, ip=ip)),
+        Uint32(llvm.extractvalue(T.i32(), res, [3], loc=loc, ip=ip)),
+    )
+
 from b12x._lib.compile_plan import attach_programs
 from b12x._lib.compiler import KernelCompileSpec, compile as b12x_compile, run_compiled
 from b12x._lib.intrinsics.dsmem import ld_dsm_v4_f32
@@ -334,10 +356,16 @@ class TensorCoreGemvKernel:
                 offset = Int64(chunk * 128 + quad * 32)
                 pa = weight_base + Int64(row_a) * weight_stride * 2 + offset
                 pb = weight_base + Int64(row_b) * weight_stride * 2 + offset
-                wa0, wa1, wa2, wa3 = _ld_global_cs_v4_u32(pa)
-                wa4, wa5, wa6, wa7 = _ld_global_cs_v4_u32(pa + Int64(16))
-                wb0, wb1, wb2, wb3 = _ld_global_cs_v4_u32(pb)
-                wb4, wb5, wb6, wb7 = _ld_global_cs_v4_u32(pb + Int64(16))
+                if cutlass.const_expr(self.use_pdl):
+                    wa0, wa1, wa2, wa3 = _ld_global_cs_v4_u32_coherent(pa)
+                    wa4, wa5, wa6, wa7 = _ld_global_cs_v4_u32_coherent(pa + Int64(16))
+                    wb0, wb1, wb2, wb3 = _ld_global_cs_v4_u32_coherent(pb)
+                    wb4, wb5, wb6, wb7 = _ld_global_cs_v4_u32_coherent(pb + Int64(16))
+                else:
+                    wa0, wa1, wa2, wa3 = _ld_global_cs_v4_u32(pa)
+                    wa4, wa5, wa6, wa7 = _ld_global_cs_v4_u32(pa + Int64(16))
+                    wb0, wb1, wb2, wb3 = _ld_global_cs_v4_u32(pb)
+                    wb4, wb5, wb6, wb7 = _ld_global_cs_v4_u32(pb + Int64(16))
                 wa = (wa0, wa1, wa2, wa3, wa4, wa5, wa6, wa7)
                 wb = (wb0, wb1, wb2, wb3, wb4, wb5, wb6, wb7)
                 for mt in cutlass.range_constexpr(self.max_m_tiles):
@@ -369,8 +397,12 @@ class TensorCoreGemvKernel:
                 offset = Int64(chunk * 64 + quad * 16)
                 pa = weight_base + Int64(row_a) * weight_stride * 2 + offset
                 pb = weight_base + Int64(row_b) * weight_stride * 2 + offset
-                wa0, wa1, wa2, wa3 = _ld_global_cs_v4_u32(pa)
-                wb0, wb1, wb2, wb3 = _ld_global_cs_v4_u32(pb)
+                if cutlass.const_expr(self.use_pdl):
+                    wa0, wa1, wa2, wa3 = _ld_global_cs_v4_u32_coherent(pa)
+                    wb0, wb1, wb2, wb3 = _ld_global_cs_v4_u32_coherent(pb)
+                else:
+                    wa0, wa1, wa2, wa3 = _ld_global_cs_v4_u32(pa)
+                    wb0, wb1, wb2, wb3 = _ld_global_cs_v4_u32(pb)
                 wa = (wa0, wa1, wa2, wa3)
                 wb = (wb0, wb1, wb2, wb3)
                 for mt in cutlass.range_constexpr(self.max_m_tiles):
@@ -651,7 +683,7 @@ def _compile_tc_projection_cached(
             Int64(n),
             current_cuda_stream(),
             compile_spec=KernelCompileSpec.from_key(
-                "gemm.bf16_projection.tc_multirow", 6, key
+                "gemm.bf16_projection.tc_multirow", 7, key
             ),
         )
 

@@ -2319,7 +2319,9 @@ class _RecurrenceKernel:
                                 if lane == Int32(0):
                                     atomic_add_shared_i32(finished_addr, Int32(1))
                                 zero_announced = cutlass.Boolean(True)
-                        # Every read of this stage is done: release it to the producer.
+                        # Every read of this stage is done: fence generic SMEM reads
+                        # against async cp.async.bulk refills before releasing to the producer.
+                        cute.arch.fence_view_async_shared()
                         cute.arch.sync_warp()
                         if lane == Int32(0):
                             cute.arch.mbarrier_arrive(empty_bar + stage)
@@ -2503,7 +2505,7 @@ def _compile_recurrence(
         Int32(0),
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
-            "sequence.delta_prefill.recurrence", 3, key[:1] + key[2:]
+            "sequence.delta_prefill.recurrence", 4, key[:1] + key[2:]
         ),
     )
 

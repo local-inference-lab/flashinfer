@@ -27,7 +27,11 @@ import torch
 from b12x._lib.compile_plan import attach_programs
 from b12x._lib.compiler import KernelCompileSpec, run_compiled
 from b12x._lib.compiler import compile as compile_kernel
-from b12x._lib.intrinsics.memory import get_ptr_as_int64, ld_global_nc_v4_u32
+from b12x._lib.intrinsics.memory import (
+    get_ptr_as_int64,
+    ld_global_nc_v4_u32,
+    ld_global_v4_u32,
+)
 from b12x._lib.intrinsics.mma import bf16_mma_m16n8k16_f32
 from b12x._lib.intrinsics.reduction import warp_reduce
 from b12x._lib.utils.device import current_cuda_stream
@@ -40,6 +44,7 @@ from b12x.gemm.bf16_gemv._tensor_core import (
     _flat,
     _ld_global_cg_v4_f32,
     _ld_global_cs_v4_u32,
+    _ld_global_cs_v4_u32_coherent,
     _st_global_release_u32,
     _st_global_wb_v4_f32,
     tc_chunk_k,
@@ -71,15 +76,15 @@ def _st_global_wb_f32(addr: Int64, val: Float32, *, loc=None, ip=None) -> None:
 
 @dsl_user_op
 def _ld_global_cg_f32(addr: Int64, *, loc=None, ip=None) -> Float32:
-    # Safe to pipeline across independent expert indices after the CTA's acquire
-    # atomic + sync_threads barrier has published every tile's logits to L2.
+    # Side-effecting L2-coherent load so cross-CTA logit reads cannot hoist
+    # above the arrival counter + sync_threads barrier.
     return Float32(
         llvm.inline_asm(
             T.f32(),
             [Int64(addr).ir_value(loc=loc, ip=ip)],
             "ld.global.cg.f32 $0, [$1];",
             "=f,l",
-            has_side_effects=False,
+            has_side_effects=True,
             is_align_stack=False,
             asm_dialect=llvm.AsmDialect.AD_ATT,
             loc=loc,
@@ -303,17 +308,27 @@ class FusedTensorCoreSigmoidRouterKernel:
                 offset = Int64(chunk * 128 + quad * 32)
                 pa = weight_base + Int64(row_a) * weight_stride * 2 + offset
                 pb = weight_base + Int64(row_b) * weight_stride * 2 + offset
-                wa0, wa1, wa2, wa3 = _ld_global_cs_v4_u32(pa)
-                wa4, wa5, wa6, wa7 = _ld_global_cs_v4_u32(pa + Int64(16))
-                wb0, wb1, wb2, wb3 = _ld_global_cs_v4_u32(pb)
-                wb4, wb5, wb6, wb7 = _ld_global_cs_v4_u32(pb + Int64(16))
+                if cutlass.const_expr(_ROUTER_PDL):
+                    wa0, wa1, wa2, wa3 = _ld_global_cs_v4_u32_coherent(pa)
+                    wa4, wa5, wa6, wa7 = _ld_global_cs_v4_u32_coherent(pa + Int64(16))
+                    wb0, wb1, wb2, wb3 = _ld_global_cs_v4_u32_coherent(pb)
+                    wb4, wb5, wb6, wb7 = _ld_global_cs_v4_u32_coherent(pb + Int64(16))
+                else:
+                    wa0, wa1, wa2, wa3 = _ld_global_cs_v4_u32(pa)
+                    wa4, wa5, wa6, wa7 = _ld_global_cs_v4_u32(pa + Int64(16))
+                    wb0, wb1, wb2, wb3 = _ld_global_cs_v4_u32(pb)
+                    wb4, wb5, wb6, wb7 = _ld_global_cs_v4_u32(pb + Int64(16))
                 wa = (wa0, wa1, wa2, wa3, wa4, wa5, wa6, wa7)
                 wb = (wb0, wb1, wb2, wb3, wb4, wb5, wb6, wb7)
                 for mt in cutlass.range_constexpr(self.max_m_tiles):
                     token = cutlass.min(Int32(mt * 8) + group, rows - 1)
                     px = x_base + Int64(token) * x_stride * 2 + offset
-                    x0, x1, x2, x3 = ld_global_nc_v4_u32(px)
-                    x4, x5, x6, x7 = ld_global_nc_v4_u32(px + Int64(16))
+                    if cutlass.const_expr(_ROUTER_PDL):
+                        x0, x1, x2, x3 = ld_global_v4_u32(px)
+                        x4, x5, x6, x7 = ld_global_v4_u32(px + Int64(16))
+                    else:
+                        x0, x1, x2, x3 = ld_global_nc_v4_u32(px)
+                        x4, x5, x6, x7 = ld_global_nc_v4_u32(px + Int64(16))
                     xs = (x0, x1, x2, x3, x4, x5, x6, x7)
                     a0, a1, a2, a3 = acc[mt, 0], acc[mt, 1], acc[mt, 2], acc[mt, 3]
                     for s in cutlass.range_constexpr(4):
@@ -334,14 +349,21 @@ class FusedTensorCoreSigmoidRouterKernel:
                 offset = Int64(chunk * 64 + quad * 16)
                 pa = weight_base + Int64(row_a) * weight_stride * 2 + offset
                 pb = weight_base + Int64(row_b) * weight_stride * 2 + offset
-                wa0, wa1, wa2, wa3 = _ld_global_cs_v4_u32(pa)
-                wb0, wb1, wb2, wb3 = _ld_global_cs_v4_u32(pb)
+                if cutlass.const_expr(_ROUTER_PDL):
+                    wa0, wa1, wa2, wa3 = _ld_global_cs_v4_u32_coherent(pa)
+                    wb0, wb1, wb2, wb3 = _ld_global_cs_v4_u32_coherent(pb)
+                else:
+                    wa0, wa1, wa2, wa3 = _ld_global_cs_v4_u32(pa)
+                    wb0, wb1, wb2, wb3 = _ld_global_cs_v4_u32(pb)
                 wa = (wa0, wa1, wa2, wa3)
                 wb = (wb0, wb1, wb2, wb3)
                 for mt in cutlass.range_constexpr(self.max_m_tiles):
                     token = cutlass.min(Int32(mt * 8) + group, rows - 1)
                     px = x_base + Int64(token) * x_stride * 2 + offset
-                    x0, x1, x2, x3 = ld_global_nc_v4_u32(px)
+                    if cutlass.const_expr(_ROUTER_PDL):
+                        x0, x1, x2, x3 = ld_global_v4_u32(px)
+                    else:
+                        x0, x1, x2, x3 = ld_global_nc_v4_u32(px)
                     xs = (x0, x1, x2, x3)
                     a0, a1, a2, a3 = acc[mt, 0], acc[mt, 1], acc[mt, 2], acc[mt, 3]
                     for s in cutlass.range_constexpr(2):
@@ -656,7 +678,7 @@ def compile_fused_sigmoid_router(
 
     spec = KernelCompileSpec.from_key(
         "moe.fused_tc_sigmoid_router",
-        3,
+        4,
         (
             hidden,
             experts,
