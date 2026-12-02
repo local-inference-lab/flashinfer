@@ -296,7 +296,10 @@ def test_tuning_and_workspace_cover_relu2_routes_and_token_layouts(
         default_cfg = TUNING.default_config(query, device)
         validate_moe_decode_config(query, default_cfg, device)
         assert default_cfg.backend == "dynamic"
-        assert default_cfg.dynamic_route_mode == "grouped"
+        direct_eligible = quant_mode == "w4a8_mx" and num_tokens * 8 <= 32
+        assert default_cfg.dynamic_route_mode in (
+            {"direct", "grouped"} if direct_eligible else {"grouped"}
+        )
         assert default_cfg.route_planner == "internal"
         assert not default_cfg.nvfp4_materialize_intermediate
         assert default_cfg.dynamic_tile_m in expected_tiles
@@ -306,7 +309,10 @@ def test_tuning_and_workspace_cover_relu2_routes_and_token_layouts(
         assert {cfg.dynamic_tile_m for cfg in candidates} == expected_tiles
         for cfg in candidates:
             assert cfg.backend == "dynamic"
-            assert cfg.dynamic_route_mode == "grouped"
+            if direct_eligible and cfg.dynamic_tile_m == 16:
+                assert cfg.dynamic_route_mode in {"direct", "grouped"}
+            else:
+                assert cfg.dynamic_route_mode == "grouped"
             assert not cfg.nvfp4_materialize_intermediate
 
         ws_plan = _plan_core_workspace(
@@ -331,9 +337,14 @@ def test_tuning_and_workspace_cover_relu2_routes_and_token_layouts(
             spec for spec in ws_plan.tensor_specs if spec.name == "route_output"
         )
         if output_layout == "routes":
-            slices = (intermediate_size + 127) // 128
             assert route_spec.dtype == torch.float32
-            assert route_spec.shape == (slices * num_tokens * 8, 8192)
+            if quant_mode == "w4a8_mx" and (
+                default_cfg.dynamic_tile_m in {64, 128} or num_tokens == 1
+            ):
+                assert route_spec.shape == (1, 8192)
+            else:
+                slices = (intermediate_size + 127) // 128
+                assert route_spec.shape == (slices * num_tokens * 8, 8192)
         else:
             assert route_spec.dtype == torch.bfloat16
             assert route_spec.shape == (1, 8192)
@@ -932,23 +943,26 @@ def test_mx_relu2_routes_cuda_graph_replay(source_format: str, tile_m: int) -> N
 
 
 @pytest.mark.parametrize(
-    ("tile_m", "csf_inline"),
+    ("num_tokens", "tile_m", "route_mode", "csf_inline"),
     [
-        (16, False),
-        (16, True),
-        (32, True),
-        (64, False),
+        (1, 16, "direct", False),
+        (1, 16, "direct", True),
+        (8, 16, "grouped", False),
+        (8, 16, "grouped", True),
+        (8, 32, "grouped", True),
+        (8, 64, "grouped", False),
+        (8, 128, "grouped", False),
     ],
 )
 def test_w4a8_mx_csf_relu2_routes_exact_parity_and_graph_replay(
-    tile_m: int, csf_inline: bool
+    num_tokens: int, tile_m: int, route_mode: str, csf_inline: bool
 ) -> None:
     """MXFP4 CSF lossless scale compression matches native ungated ReLU² routes bit-for-bit."""
     device = require_b12x()
     from b12x.moe import fused_moe as fm
     from b12x.preparation import PreparationSession, PreparedCall
 
-    num_experts, hidden, inter, num_tokens, top_k = 8, 512, 512, 8, 4
+    num_experts, hidden, inter, top_k = 8, 512, 512, 4
     gen = torch.Generator(device="cpu").manual_seed(404)
     w1_q, w1_s, w2_q, w2_s = [], [], [], []
     for _ in range(num_experts):
@@ -1045,7 +1059,7 @@ def test_w4a8_mx_csf_relu2_routes_exact_parity_and_graph_replay(
         route_planner="internal",
         max_active_clusters=None,
         dynamic_tile_m=tile_m,
-        dynamic_route_mode="grouped",
+        dynamic_route_mode=route_mode,
         csf_inline_scales=csf_inline,
     )
     exec_plan = fm.plan_execution(
