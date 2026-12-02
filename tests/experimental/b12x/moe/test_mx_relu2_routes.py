@@ -929,3 +929,183 @@ def test_mx_relu2_routes_cuda_graph_replay(source_format: str, tile_m: int) -> N
         capture_graph=True,
     )
     torch.testing.assert_close(replayed, eager, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize(
+    ("tile_m", "csf_inline"),
+    [
+        (16, False),
+        (16, True),
+        (32, True),
+        (64, False),
+    ],
+)
+def test_w4a8_mx_csf_relu2_routes_exact_parity_and_graph_replay(
+    tile_m: int, csf_inline: bool
+) -> None:
+    """MXFP4 CSF lossless scale compression matches native ungated ReLU² routes bit-for-bit."""
+    device = require_b12x()
+    from b12x.moe import fused_moe as fm
+    from b12x.preparation import PreparationSession, PreparedCall
+
+    num_experts, hidden, inter, num_tokens, top_k = 8, 512, 512, 8, 4
+    gen = torch.Generator(device="cpu").manual_seed(404)
+    w1_q, w1_s, w2_q, w2_s = [], [], [], []
+    for _ in range(num_experts):
+        w1 = (
+            (torch.randn(inter, hidden, generator=gen) * 0.25)
+            .to(torch.bfloat16)
+            .to(device)
+        )
+        w2 = (
+            (torch.randn(hidden, inter, generator=gen) * 0.25)
+            .to(torch.bfloat16)
+            .to(device)
+        )
+        p1, s1, _ = _quantize_mxfp4_matrix(w1)
+        p2, s2, _ = _quantize_mxfp4_matrix(w2)
+        w1_q.append(p1)
+        w1_s.append(s1)
+        w2_q.append(p2)
+        w2_s.append(s2)
+
+    ones = torch.ones((num_experts,), dtype=torch.float32, device=device)
+    packed = fm.PackedWeights(
+        w13=torch.stack(w1_q),
+        w2=torch.stack(w2_q),
+        w13_block_scales=torch.stack(w1_s),
+        w2_block_scales=torch.stack(w2_s),
+        w13_global_scales=ones.clone(),
+        w2_global_scales=ones.clone(),
+    )
+    geom = fm.MoEGeometry(
+        num_experts=num_experts, hidden_size=hidden, intermediate_size=inter
+    )
+    act = fm.ActivationSpec(
+        mode=fm.ActivationMode.A8, nonlinearity="relu2", io_dtype=torch.bfloat16
+    )
+    src = fm.PackedSource(format=fm.PackedSourceFormat.MXFP4_E8M0_K32)
+
+    packed_csf = fm.PackedWeights(
+        w13=packed.w13.clone(),
+        w2=packed.w2.clone(),
+        w13_block_scales=packed.w13_block_scales.clone(),
+        w2_block_scales=packed.w2_block_scales.clone(),
+        w13_global_scales=packed.w13_global_scales.clone(),
+        w2_global_scales=packed.w2_global_scales.clone(),
+    )
+    native_plan = fm.plan_weights(source=src, activation=act, geometry=geom)
+    native_experts = fm.prepare_weights(plan=native_plan, weights=packed)
+
+    csf_plan = fm.plan_weights(
+        source=src,
+        activation=act,
+        geometry=geom,
+        constraints=fm.WeightPlanConstraints(scale_compression="csf"),
+    )
+    scale_scratch = (
+        torch.full((num_experts, inter, hidden // 32), 0xFF, dtype=torch.uint8, device=device),
+        torch.full((num_experts, hidden, inter // 32), 0xFF, dtype=torch.uint8, device=device),
+    )
+    csf_experts = fm.prepare_weights(
+        plan=csf_plan, weights=packed_csf, scale_scratch=scale_scratch
+    )
+    assert csf_experts.plan.scale_compression == "csf"
+    assert csf_experts._impl.nvfp4_csf is not None
+
+    a = (
+        (torch.randn(num_tokens, hidden, generator=gen) * 0.3)
+        .to(torch.bfloat16)
+        .to(device)
+    )
+    topk_ids = torch.stack(
+        [
+            (torch.arange(num_tokens, device=device) + s) % num_experts
+            for s in range(top_k)
+        ],
+        dim=1,
+    ).to(torch.int32)
+    topk_ids[0, -1] = -1
+    topk_weights = torch.full(
+        (num_tokens, top_k), 1.0 / top_k, dtype=torch.float32, device=device
+    )
+
+    native_out = _run_prepared_case(
+        experts=native_experts,
+        a=a,
+        topk_ids=topk_ids,
+        topk_weights=topk_weights,
+        output_layout="routes",
+        tile_m=tile_m,
+        capture_graph=False,
+    )
+
+    cfg = fm.MoeDecodeConfig(
+        backend="dynamic",
+        route_planner="internal",
+        max_active_clusters=None,
+        dynamic_tile_m=tile_m,
+        dynamic_route_mode="grouped",
+        csf_inline_scales=csf_inline,
+    )
+    exec_plan = fm.plan_execution(
+        experts=csf_experts,
+        capacity=fm.ExecutionCapacity(
+            max_tokens=num_tokens, top_k=top_k, output_layout="routes"
+        ),
+        invocation={"fast_math": False},
+        override=cfg,
+    )
+    csf_out = torch.empty((num_tokens, top_k, hidden), dtype=a.dtype, device=device)
+
+    def primer(state):
+        scratch = tuple(
+            torch.empty(spec.shape, dtype=spec.dtype, device=spec.device)
+            for spec in state.scratch.scratch_specs()
+        )
+        binding = state.bind(
+            a=a,
+            experts=csf_experts,
+            topk_ids=topk_ids,
+            topk_weights=topk_weights,
+            output=csf_out,
+            scratch=scratch,
+            input_scales_static=True,
+        )
+        return PreparedCall(run=lambda: state.run(binding), owners=(scratch, binding))
+
+    with PreparationSession(
+        device=device, autotune=False, compile_workers=0
+    ) as session:
+        session.prepare((exec_plan.request(name="relu2-csf-test", prepare_call=primer),))
+        scratch = tuple(
+            torch.empty(s.shape, dtype=s.dtype, device=device)
+            for s in exec_plan.scratch_specs()
+        )
+        session.freeze()
+        binding = fm.bind(
+            exec_plan,
+            a=a,
+            topk_ids=topk_ids,
+            topk_weights=topk_weights,
+            output=csf_out,
+            scratch=scratch,
+            input_scales_static=True,
+        )
+        scale_scratch[0].fill_(0xFF)
+        scale_scratch[1].fill_(0xFF)
+        fm.run(binding=binding)
+        torch.cuda.synchronize()
+        eager_csf = csf_out.clone()
+
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            fm.run(binding=binding)
+        csf_out.fill_(float("nan"))
+        scale_scratch[0].fill_(0xFF)
+        scale_scratch[1].fill_(0xFF)
+        graph.replay()
+        torch.cuda.synchronize()
+
+    torch.testing.assert_close(eager_csf, native_out, rtol=0, atol=0)
+    torch.testing.assert_close(csf_out, native_out, rtol=0, atol=0)
