@@ -527,6 +527,56 @@ def test_local_endpoints_uses_gid_netdev_prefix(
     assert seen == (["eth7"] if "ffff" in gid else [])
 
 
+def test_local_endpoints_reads_distinct_gid_index_per_device(tmp_path, monkeypatch):
+    """Per-device GID indices read each HCA's own GID and netdev rather than a uniform index."""
+    from b12x.comm.roce import _routes
+
+    for name, gid_idx, netdev, ip_hex, mac in (
+        ("rdma0", 3, "eth0", "0a0a:0001", "4C:BB:47:2C:1E:01"),
+        ("rdma1", 5, "eth1", "0a0a:0101", "4C:BB:47:2C:1E:02"),
+    ):
+        port = tmp_path / name / "ports" / "1"
+        (port / "gids").mkdir(parents=True)
+        (port / "gid_attrs" / "ndevs").mkdir(parents=True)
+        (port / "gids" / str(gid_idx)).write_text(
+            f"0000:0000:0000:0000:0000:ffff:{ip_hex}"
+        )
+        (port / "gid_attrs" / "ndevs" / str(gid_idx)).write_text(netdev)
+        function = tmp_path / "pci" / f"000{gid_idx}:01:00.0"
+        (function / "net" / netdev).mkdir(parents=True)
+        (function / "net" / netdev / "address").write_text(f"{mac}\n")
+        (tmp_path / name / "device").symlink_to(function)
+
+    # Decoy IPv6 entry at index 3 on rdma1 so reading a uniform index 3 would fail.
+    (tmp_path / "rdma1" / "ports" / "1" / "gids" / "3").write_text(
+        "fe80:0000:0000:0000:0000:0000:0000:0001"
+    )
+    (tmp_path / "rdma1" / "ports" / "1" / "gid_attrs" / "ndevs" / "3").write_text(
+        "decoy0"
+    )
+
+    monkeypatch.setattr(_routes, "_netmask", lambda _: "255.255.255.252")
+    asked = []
+    actual = _routes.local_endpoints(
+        ("rdma0", "rdma1"),
+        (3, 5),
+        root=tmp_path,
+        lldp=lambda ifnames: asked.extend(ifnames) or {},
+    )
+    assert actual == (
+        dataclasses.replace(
+            ep("rdma0", "10.10.0.1/30", "0003:01:00"), mac="4c:bb:47:2c:1e:01"
+        ),
+        dataclasses.replace(
+            ep("rdma1", "10.10.1.1/30", "0005:01:00"), mac="4c:bb:47:2c:1e:02"
+        ),
+    )
+    assert asked == ["eth0", "eth1"]
+
+    with pytest.raises(ValueError, match="gid_index has 1 entries for 2 devices"):
+        _routes.local_endpoints(("rdma0", "rdma1"), (3,), root=tmp_path)
+
+
 def test_lldp_neighbors_are_the_port_mac_addresses_listed_per_netdev():
     from b12x.comm.roce._routes import _mac_address, _parse_lldp
 

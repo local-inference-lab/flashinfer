@@ -137,3 +137,80 @@ def test_layout_places_variable_length_area_after_two_shot():
     for bad in (1000, (1 << 32) + 4096):
         with pytest.raises(ValueError):
             Layout(4, 2 << 20, 0, bad)
+
+
+def test_roce_create_with_gids_validates_inputs():
+    """``roce_create_with_gids`` rejects NULL or out-of-range GID indices before opening HCAs."""
+    import ctypes
+
+    from b12x.comm.roce._proxy import Layout, load
+
+    try:
+        lib = load()
+    except RuntimeError as exc:  # no C compiler or libibverbs headers
+        pytest.skip(str(exc))
+    layout = Layout(2, 4096)
+    names = (ctypes.c_char_p * 2)(b"roce0", b"roce1")
+    err = ctypes.create_string_buffer(512)
+
+    ctx = lib.roce_create_with_gids(
+        2, 0, names, 2, None, 0, 1, None, layout.total_bytes, 4096, 0, 0, err, len(err)
+    )
+    assert not ctx
+    assert b"invalid roce runtime geometry" in err.value
+
+    for bad in (-1, 256):
+        gids = (ctypes.c_int * 2)(3, bad)
+        ctx = lib.roce_create_with_gids(
+            2,
+            0,
+            names,
+            2,
+            gids,
+            0,
+            1,
+            None,
+            layout.total_bytes,
+            4096,
+            0,
+            0,
+            err,
+            len(err),
+        )
+        assert not ctx
+        assert f"invalid roce gid index {bad} for HCA 1".encode() in err.value
+
+        # The uniform ``roce_create`` wrapper delegates to ``roce_create_with_gids``.
+        ctx = lib.roce_create(
+            2,
+            0,
+            names,
+            2,
+            bad,
+            0,
+            1,
+            None,
+            layout.total_bytes,
+            4096,
+            0,
+            0,
+            err,
+            len(err),
+        )
+        assert not ctx
+        assert f"invalid roce gid index {bad} for HCA 0".encode() in err.value
+
+
+def test_proxy_rejects_mismatched_gid_index_sequence():
+    from b12x.comm.roce._proxy import Proxy
+
+    with pytest.raises(ValueError, match="gid_index has 1 entries for 2 HCAs"):
+        Proxy(
+            world_size=2,
+            rank=0,
+            hca_names=("roce0", "roce1"),
+            gid_index=(3,),
+            region_ptr=0,
+            region_bytes=4096,
+            slot_bytes=4096,
+        )
