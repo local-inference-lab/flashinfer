@@ -2024,9 +2024,10 @@ def _select_dynamic_tile_mn(
         # M64, while its coarser routing domain adds expert-tail waste.
         if quant_mode == "w4a8_mx" and activation == "relu2":
             # Ungated ReLU² W4A8 materializes M128 with 128-bit BF16 epilogue
-            # stores and wins over M16/M32/M64 from 8 routed rows/expert upward
+            # stores and wins over M16/M32/M64 from 128 routed rows upward
+            # (T>=16 at top_k=8, covering multi-stream DSpark verify & prefill)
             # while eliminating the 4x FP32 route-partial scratch plane.
-            if routed_rows >= 8 * num_experts:
+            if routed_rows >= 128 and int(n) % 128 == 0:
                 return (_LEVEL_TILE_M, _LEVEL_TILE_N)
             return (16, _LEVEL_TILE_N)
         if routed_rows >= 36 * num_experts:
@@ -2124,10 +2125,15 @@ def _w4a8_dynamic_decode_candidate(
 ) -> bool:
     """Whether prepared W4A8 should use its shared-input decode regime."""
 
+    max_routed = (
+        _W4A8_RELU2_DECODE_MAX_ROUTED_ROWS
+        if activation == "relu2"
+        else _W4A8_DECODE_MAX_ROUTED_ROWS
+    )
     return bool(
         _normalize_quant_mode(quant_mode) == "w4a8_mx"
         and activation in {"silu", SITU, "relu2"}
-        and 0 < routed_rows <= _W4A8_DECODE_MAX_ROUTED_ROWS
+        and 0 < routed_rows <= max_routed
         and _select_dynamic_tile_mn(
             routed_rows,
             n,
@@ -2524,6 +2530,10 @@ _COMPACT_W4A8_MAX_TOKENS_SM121 = 16
 # Prepared MXFP4 decode keeps the shared-input producer through M=8, while
 # pair-direct routing wins through M=4 for the common top-k=8 regime.
 _W4A8_DECODE_MAX_ROUTED_ROWS = 64
+# Ungated ReLU² keeps M16+share_input through T=15 (routed_rows=120 at top_k=8,
+# covering single-stream DSpark verify T=9) before M128 materialized takes over
+# at routed_rows>=128 (T>=16).
+_W4A8_RELU2_DECODE_MAX_ROUTED_ROWS = 120
 _DIRECT_ROUTING_MAX_ROUTED_ROWS = 32
 _MICRO_DYNAMIC_CUTOVER_PAIRS_CACHE: Dict[str, int] = {}
 _DYNAMIC_MULTICTA_CACHE: bool | None = None
