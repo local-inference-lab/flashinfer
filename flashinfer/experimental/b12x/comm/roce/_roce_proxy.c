@@ -247,6 +247,7 @@ typedef struct {
   uint16_t lid;
   enum ibv_mtu mtu;
   uint32_t max_inline;
+  int gid_index;
 } roce_hca_t;
 
 typedef struct {
@@ -255,7 +256,6 @@ typedef struct {
   int n_hca;
   int n_rail;
   int n_lane;
-  int gid_index;
   int traffic_class;
   roce_hca_t hca[ROCE_MAX_HCAS];
   uint8_t* region;
@@ -411,7 +411,7 @@ int roce_layout(int world, uint64_t slot_bytes, uint64_t pipe_bytes, uint64_t va
 
 uint64_t roce_blob_bytes(void) { return sizeof(roce_blob_t); }
 
-static int open_hca(roce_ctx_t* c, int h, const char* name) {
+static int open_hca(roce_ctx_t* c, int h, const char* name, int gid_index) {
   int num = 0;
   struct ibv_device** list = ibv_get_device_list(&num);
   if (list == NULL) {
@@ -448,7 +448,8 @@ static int open_hca(roce_ctx_t* c, int h, const char* name) {
   }
   hca->lid = port.lid;
   hca->mtu = port.active_mtu;
-  if (ibv_query_gid(hca->ctx, ROCE_PORT, c->gid_index, &hca->gid) != 0) {
+  hca->gid_index = gid_index;
+  if (ibv_query_gid(hca->ctx, ROCE_PORT, hca->gid_index, &hca->gid) != 0) {
     set_err(c, "ibv_query_gid", errno);
     return -1;
   }
@@ -518,16 +519,24 @@ static int open_hca(roce_ctx_t* c, int h, const char* name) {
   return 0;
 }
 
-roce_ctx_t* roce_create(int world, int rank, const char* const* hca_names, int n_hca, int gid_index,
-                        int traffic_class, int n_lane, void* region, uint64_t region_bytes,
-                        uint64_t slot_bytes, uint64_t pipe_bytes, uint64_t varlen_bytes, char* err,
-                        uint64_t err_len) {
+roce_ctx_t* roce_create_with_gids(int world, int rank, const char* const* hca_names, int n_hca,
+                                  const int* gid_indices, int traffic_class, int n_lane,
+                                  void* region, uint64_t region_bytes, uint64_t slot_bytes,
+                                  uint64_t pipe_bytes, uint64_t varlen_bytes, char* err,
+                                  uint64_t err_len) {
   uint64_t layout[17];
   if (roce_layout(world, slot_bytes, pipe_bytes, varlen_bytes, layout) != 0 ||
       layout[4] > region_bytes || rank < 0 || rank >= world || n_hca < 1 || n_hca > ROCE_MAX_HCAS ||
-      traffic_class < 0 || traffic_class > 255 || n_lane < 1 || n_lane > ROCE_MAX_LANES) {
+      gid_indices == NULL || traffic_class < 0 || traffic_class > 255 || n_lane < 1 ||
+      n_lane > ROCE_MAX_LANES) {
     snprintf(err, err_len, "invalid roce runtime geometry");
     return NULL;
+  }
+  for (int h = 0; h < n_hca; h++) {
+    if (gid_indices[h] < 0 || gid_indices[h] > 255) {
+      snprintf(err, err_len, "invalid roce gid index %d for HCA %d", gid_indices[h], h);
+      return NULL;
+    }
   }
   roce_ctx_t* c = calloc(1, sizeof(*c));
   if (c == NULL) {
@@ -537,7 +546,6 @@ roce_ctx_t* roce_create(int world, int rank, const char* const* hca_names, int n
   c->world = world;
   c->rank = rank;
   c->n_hca = n_hca;
-  c->gid_index = gid_index;
   c->traffic_class = traffic_class;
   c->n_lane = n_lane;
   c->region = region;
@@ -556,13 +564,25 @@ roce_ctx_t* roce_create(int world, int rank, const char* const* hca_names, int n
   c->varlen_flag_off = layout[14];
   c->varlen_bytes = layout[15];
   for (int h = 0; h < n_hca; h++) {
-    if (open_hca(c, h, hca_names[h]) != 0) {
+    if (open_hca(c, h, hca_names[h], gid_indices[h]) != 0) {
       snprintf(err, err_len, "%s", c->err);
       roce_destroy(c);
       return NULL;
     }
   }
   return c;
+}
+
+roce_ctx_t* roce_create(int world, int rank, const char* const* hca_names, int n_hca, int gid_index,
+                        int traffic_class, int n_lane, void* region, uint64_t region_bytes,
+                        uint64_t slot_bytes, uint64_t pipe_bytes, uint64_t varlen_bytes, char* err,
+                        uint64_t err_len) {
+  int gids[ROCE_MAX_HCAS];
+  for (int h = 0; h < ROCE_MAX_HCAS; h++) {
+    gids[h] = gid_index;
+  }
+  return roce_create_with_gids(world, rank, hca_names, n_hca, gids, traffic_class, n_lane, region,
+                               region_bytes, slot_bytes, pipe_bytes, varlen_bytes, err, err_len);
 }
 
 // Enable before exchanging blobs; startup allocation, never during replay.
@@ -642,7 +662,7 @@ static int connect_qp(roce_ctx_t* c, int h, int r, int p, int lane, const roce_b
   rtr.ah_attr.src_path_bits = 0;
   rtr.ah_attr.port_num = ROCE_PORT;
   memcpy(rtr.ah_attr.grh.dgid.raw, peer->gid[r], 16);
-  rtr.ah_attr.grh.sgid_index = (uint8_t)c->gid_index;
+  rtr.ah_attr.grh.sgid_index = (uint8_t)hca->gid_index;
   rtr.ah_attr.grh.hop_limit = 64;
   rtr.ah_attr.grh.traffic_class = (uint8_t)c->traffic_class;
   rtr.ah_attr.grh.flow_label = 0;

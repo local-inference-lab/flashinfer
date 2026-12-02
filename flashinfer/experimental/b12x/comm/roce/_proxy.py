@@ -15,6 +15,7 @@ import os
 import shutil
 import subprocess
 import threading
+from collections.abc import Sequence
 from pathlib import Path
 
 _SOURCE = Path(__file__).with_name("_roce_proxy.c")
@@ -121,6 +122,23 @@ def load() -> ctypes.CDLL:
             ctypes.POINTER(ctypes.c_char_p),
             ctypes.c_int,
             ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            p,
+            u64,
+            u64,
+            u64,
+            u64,
+            ctypes.c_char_p,
+            u64,
+        ]
+        lib.roce_create_with_gids.restype = p
+        lib.roce_create_with_gids.argtypes = [
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.POINTER(ctypes.c_char_p),
+            ctypes.c_int,
+            ctypes.POINTER(ctypes.c_int),
             ctypes.c_int,
             ctypes.c_int,
             p,
@@ -263,7 +281,7 @@ class Proxy:
         world_size: int,
         rank: int,
         hca_names: tuple[str, ...],
-        gid_index: int,
+        gid_index: int | Sequence[int],
         region_ptr: int,
         region_bytes: int,
         slot_bytes: int,
@@ -275,21 +293,38 @@ class Proxy:
     ) -> None:
         """Create the proxy context: open the HCAs, register the pinned region, create the queue pairs.
 
-        ``lanes`` (1..``MAX_LANES``) reliable queue pairs connect each rail; every rank must use the
-        same count, which ``connect`` checks against every peer's blob.
+        ``gid_index`` is either a uniform GID index applied to every HCA or a per-HCA sequence
+        aligned with ``hca_names``. ``lanes`` (1..``MAX_LANES``) reliable queue pairs connect each
+        rail; every rank must use the same count, which ``connect`` checks against every peer's
+        blob.
         """
         if not 1 <= int(lanes) <= MAX_LANES:
             raise ValueError(f"lanes must be 1..{MAX_LANES}, got {lanes}")
+        if isinstance(gid_index, int) and not isinstance(gid_index, bool):
+            gid_indices = (int(gid_index),) * len(hca_names)
+        elif isinstance(gid_index, Sequence) and not isinstance(
+            gid_index, (str, bytes)
+        ):
+            gid_indices = tuple(int(g) for g in gid_index)
+            if len(gid_indices) != len(hca_names):
+                raise ValueError(
+                    f"gid_index has {len(gid_indices)} entries for {len(hca_names)} HCAs"
+                )
+        else:
+            raise TypeError(
+                "gid_index must be an int or a sequence of ints aligned with hca_names"
+            )
         self.traffic_class = _traffic_class()
         self._lib = load()
         names = (ctypes.c_char_p * len(hca_names))(*[n.encode() for n in hca_names])
+        gids = (ctypes.c_int * len(gid_indices))(*gid_indices)
         err = ctypes.create_string_buffer(512)
-        self._ctx = self._lib.roce_create(
+        self._ctx = self._lib.roce_create_with_gids(
             int(world_size),
             int(rank),
             names,
             len(hca_names),
-            int(gid_index),
+            gids,
             self.traffic_class,
             int(lanes),
             ctypes.c_void_p(int(region_ptr)),
@@ -316,6 +351,7 @@ class Proxy:
         self.world_size = int(world_size)
         self.rank = int(rank)
         self.hca_names = tuple(hca_names)
+        self.gid_indices = gid_indices
         self.lanes = int(lanes)
 
     def local_blob(self) -> bytes:

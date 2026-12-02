@@ -242,6 +242,7 @@ class RoceOneshotAllReduce:
         max_gather_bytes: int = DEFAULT_MAX_GATHER_BYTES,
         hca_names: Optional[Sequence[str]] = None,
         gid_index: Optional[int] = None,
+        gid_indices: Optional[Sequence[int]] = None,
         threads: int = DEFAULT_THREADS,
         blocks: int = DEFAULT_BLOCKS,
         pipe_bytes: int = 0,
@@ -376,6 +377,16 @@ class RoceOneshotAllReduce:
         if not names:
             raise RuntimeError("no active RDMA device found for the RoCE all-reduce")
         self.hca_names = names[:MAX_HCAS]
+        if gid_indices is not None:
+            per_hca_gids = tuple(int(g) for g in gid_indices)
+            if len(per_hca_gids) != len(self.hca_names):
+                raise ValueError(
+                    f"gid_indices has {len(per_hca_gids)} entries for {len(self.hca_names)} HCAs"
+                )
+            self.gid_indices = per_hca_gids
+            self.gid_index = per_hca_gids[0]
+        else:
+            self.gid_indices = (self.gid_index,) * len(self.hca_names)
         # Stripes per peer; set from every rank's devices once they are exchanged.
         self.rail_count = 0
         self.routes: list[list[tuple[int, int]]] = []
@@ -484,7 +495,7 @@ class RoceOneshotAllReduce:
                 world_size=self.world_size,
                 rank=self.rank,
                 hca_names=self.hca_names,
-                gid_index=self.gid_index,
+                gid_index=self.gid_indices,
                 region_ptr=host_ptr,
                 region_bytes=self._layout.total_bytes,
                 slot_bytes=slot_bytes,
@@ -495,7 +506,7 @@ class RoceOneshotAllReduce:
                 lanes=self.lanes,
             )
             blob = self._proxy.local_blob()
-            endpoints = local_endpoints(self.hca_names, self.gid_index)
+            endpoints = local_endpoints(self.hca_names, self.gid_indices)
         except Exception as exc:  # noqa: BLE001 - reported collectively below
             error = str(exc)
             blob = b""
@@ -574,14 +585,19 @@ class RoceOneshotAllReduce:
             self.close()
             raise RuntimeError("RoCE all-reduce connect failed: " + "; ".join(failures))
         if self.rank == 0:
+            gid_label = (
+                str(self.gid_index)
+                if len(set(self.gid_indices)) == 1
+                else ",".join(str(g) for g in self.gid_indices)
+            )
             logger.info(
-                "RoCEnante ready: world=%d hcas=%s rails=%d lanes=%d relay=%s gid_index=%d max_size=%d traffic_class=%d",
+                "RoCEnante ready: world=%d hcas=%s rails=%d lanes=%d relay=%s gid_index=%s max_size=%d traffic_class=%d",
                 self.world_size,
                 ",".join(self.hca_names),
                 self.rail_count,
                 self.lanes,
                 "on" if self.relay_plan is not None else "off",
-                self.gid_index,
+                gid_label,
                 self.max_size,
                 self._proxy.traffic_class,
             )
@@ -1396,6 +1412,7 @@ class RoceOneshotAllReduce:
             "ctrl_offset": layout.ctrl_off,
             "hca_names": list(self.hca_names),
             "gid_index": self.gid_index,
+            "gid_indices": list(self.gid_indices),
             "traffic_class": self._proxy.traffic_class,
             "rails": self.rail_count,
             "lanes": self.lanes,
