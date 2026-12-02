@@ -141,6 +141,15 @@ def plan_execution(
             raise ValueError(
                 "execution activation mode is unavailable on the prepared weight owner"
             )
+    if (
+        capacity.output_layout == "routes"
+        and routing is not None
+        and routing.apply_router_weight_on_input
+    ):
+        raise ValueError(
+            "unweighted route outputs cannot apply router weights on input"
+        )
+
     if experts.plan.activation.outer_scale == "token":
         if smallm_max_tokens is not None:
             raise ValueError(
@@ -167,15 +176,6 @@ def plan_execution(
                 "expert-scale route outputs require NVFP4 A4, MXFP4 A8, or MXFP8 A8 preparation"
             )
         from ._preparation import plan
-
-    if (
-        capacity.output_layout == "routes"
-        and routing is not None
-        and routing.apply_router_weight_on_input
-    ):
-        raise ValueError(
-            "unweighted route outputs cannot apply router weights on input"
-        )
 
     return plan(
         experts,
