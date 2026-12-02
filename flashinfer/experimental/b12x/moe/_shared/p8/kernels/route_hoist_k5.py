@@ -3847,6 +3847,7 @@ class P8H128NarrowFC1Kernel(P8W4A8MaterializedPhase1Kernel):
                 task += Int32(gdimz)
         if cutlass.const_expr(getattr(self, "p8_use_pdl", False)):
             if pdl_signaled == Int32(0):
+                cute.arch.sync_threads()
                 cute.arch.griddepcontrol_launch_dependents()
 
 

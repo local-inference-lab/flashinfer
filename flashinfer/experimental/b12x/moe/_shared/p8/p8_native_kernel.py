@@ -338,7 +338,7 @@ def _build_arm(spec: P8ProgramSpec, key: tuple) -> _CompiledArm:
         # four ranks of a layer compile and race one identical program.
         compile_spec=KernelCompileSpec.from_fields(
             "glm53.p8.native.tp",
-            40,
+            41,
             ("fc1_row_alias376", 1),
             ("requested_m_regime_direct_policy", 1),
             ("fc1_route_hoist", 1),

@@ -224,6 +224,40 @@ def _p8_warp_excl_scan_and_sum_i32(val: Int32, *, loc=None, ip=None):
 
 
 @dsl_user_op
+def _p8_ld_global_bf16x4_to_f16_f32x4(addr: Int64, *, loc=None, ip=None):
+    """64-bit coherent load of four BF16 elements with exact FP16 storage rounding."""
+
+    res = llvm.inline_asm(
+        llvm.StructType.get_literal([T.f32(), T.f32(), T.f32(), T.f32()]),
+        [Int64(addr).ir_value(loc=loc, ip=ip)],
+        "{\n"
+        "  .reg .b32 w0, w1;\n"
+        "  .reg .b16 b0, b1, b2, b3, h0, h1, h2, h3;\n"
+        "  .reg .f32 t0, t1, t2, t3;\n"
+        "  ld.global.v2.b32 {w0, w1}, [$4];\n"
+        "  mov.b32 {b0, b1}, w0;\n"
+        "  mov.b32 {b2, b3}, w1;\n"
+        "  cvt.f32.bf16 t0, b0; cvt.rn.f16.f32 h0, t0; cvt.f32.f16 $0, h0;\n"
+        "  cvt.f32.bf16 t1, b1; cvt.rn.f16.f32 h1, t1; cvt.f32.f16 $1, h1;\n"
+        "  cvt.f32.bf16 t2, b2; cvt.rn.f16.f32 h2, t2; cvt.f32.f16 $2, h2;\n"
+        "  cvt.f32.bf16 t3, b3; cvt.rn.f16.f32 h3, t3; cvt.f32.f16 $3, h3;\n"
+        "}",
+        "=f,=f,=f,=f,l",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return (
+        cutlass.Float32(llvm.extractvalue(T.f32(), res, [0], loc=loc, ip=ip)),
+        cutlass.Float32(llvm.extractvalue(T.f32(), res, [1], loc=loc, ip=ip)),
+        cutlass.Float32(llvm.extractvalue(T.f32(), res, [2], loc=loc, ip=ip)),
+        cutlass.Float32(llvm.extractvalue(T.f32(), res, [3], loc=loc, ip=ip)),
+    )
+
+
+@dsl_user_op
 def _p8_ld_global_nc_bf16x4_to_f16_f32x4(addr: Int64, *, loc=None, ip=None):
     """64-bit non-coherent load of four BF16 elements with exact FP16 storage rounding."""
 
@@ -520,7 +554,7 @@ class P8DecodePrologueRP2Kernel:
             quarter = warp_idx
             warp_smem = smem_base + quarter * Int32(512)
             col = h512 * Int32(512) + quarter * Int32(128) + lane * Int32(4)
-            x0, x1, x2, x3 = _p8_ld_global_nc_bf16x4_to_f16_f32x4(
+            x0, x1, x2, x3 = _p8_ld_global_bf16x4_to_f16_f32x4(
                 get_ptr_as_int64(
                     a_input,
                     Int64(tok) * Int64(hidden_cols) + Int64(col),
@@ -904,6 +938,7 @@ class P8DecodePrologueRP2Kernel:
                 while z < num_routes * intermediate_tiles:
                     task_valid_rows[z] = Int32(0)
                     z += Int32(128)
+        cute.arch.sync_threads()
         cute.arch.griddepcontrol_launch_dependents()
 
 
@@ -1008,7 +1043,7 @@ class P8GroupedM16PrologueKernel:
             quarter = warp_idx
             warp_smem = smem_base + quarter * Int32(512)
             col = h512 * Int32(512) + quarter * Int32(128) + lane * Int32(4)
-            x0, x1, x2, x3 = _p8_ld_global_nc_bf16x4_to_f16_f32x4(
+            x0, x1, x2, x3 = _p8_ld_global_bf16x4_to_f16_f32x4(
                 get_ptr_as_int64(
                     a_input,
                     Int64(tok) * Int64(hidden_cols) + Int64(col),
@@ -1278,6 +1313,7 @@ class P8GroupedM16PrologueKernel:
                 row_in_tile = pos & Int32(15)
                 token_map[tile_idx * Int32(16) + row_in_tile] = r_out
                 r_out += Int32(128)
+        cute.arch.sync_threads()
         cute.arch.griddepcontrol_launch_dependents()
 
 
