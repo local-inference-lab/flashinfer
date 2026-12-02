@@ -320,10 +320,18 @@ def prepare_online_csf_weights(plan, weights, scale_scratch, *, allocate=None):
         for t in (weights.w13_global_scales, weights.w2_global_scales)
     ):
         raise ValueError("MXFP4-CSF requires unit global weight scales")
+<<<<<<< HEAD
     w1_rows = moe_activation_w1_rows(plan.activation.nonlinearity, n)
     sources = []
     for scales, rows, columns in zip(
         native, (w1_rows, h), (h // group, n // group), strict=True
+=======
+    ungated = plan.activation.nonlinearity == "relu2"
+    w13_rows = n if ungated else 2 * n
+    sources = []
+    for scales, rows, columns in zip(
+        native, (w13_rows, h), (h // group, n // group), strict=True
+>>>>>>> f433f0080 (feat(b12x/moe): enable MXFP4 CSF scale compression for ungated relu2 routes)
     ):
         logical = (
             _unswizzle_block_scale_bytes(scales, rows, columns)

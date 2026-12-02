@@ -391,22 +391,32 @@ def plan_weights(
     if constraints.scale_compression is not None and not (
         isinstance(source, PackedSource)
         and (
-            is_gated_moe_activation(activation.nonlinearity)
-            or (
-                activation.nonlinearity == "relu2"
-                and source.format.value == "modelopt_nvfp4"
-                and activation.mode is ActivationMode.A4
-                and not activation.a16_max_tokens
-            )
-        )
-        and (
             (
                 source.format.value == "fp4_e8m0_k32"
-                and activation.mode in (ActivationMode.A8, ActivationMode.A16)
+                and (
+                    (
+                        is_gated_moe_activation(activation.nonlinearity)
+                        and activation.mode in (ActivationMode.A8, ActivationMode.A16)
+                    )
+                    or (
+                        activation.nonlinearity == "relu2"
+                        and activation.mode is ActivationMode.A8
+                    )
+                )
             )
             or (
                 source.format.value == "modelopt_nvfp4"
-                and activation.mode in (ActivationMode.A4, ActivationMode.A16)
+                and (
+                    (
+                        is_gated_moe_activation(activation.nonlinearity)
+                        and activation.mode in (ActivationMode.A4, ActivationMode.A16)
+                    )
+                    or (
+                        activation.nonlinearity == "relu2"
+                        and activation.mode is ActivationMode.A4
+                        and not activation.a16_max_tokens
+                    )
+                )
             )
         )
         and (
@@ -419,8 +429,8 @@ def plan_weights(
         )
     ):
         raise ValueError(
-            "CSF scale compression requires gated native MXFP4 A8/A16, gated NVFP4 A4/A16, "
-            "or ungated ReLU2 NVFP4 A4"
+            "CSF scale compression requires gated native MXFP4 A8/A16, ungated ReLU2 MXFP4 A8, "
+            "gated NVFP4 A4/A16, or ungated ReLU2 NVFP4 A4"
         )
 
     if isinstance(source, PackedSource):

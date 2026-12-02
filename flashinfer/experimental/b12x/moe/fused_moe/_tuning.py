@@ -579,9 +579,13 @@ def _csf_inline_eligible(query, config):
         return (
             (config.backend != "micro" or _compact_w4a8_query(query))
             and query.source_format == "fp4_e8m0_k32"
-            and query.activation == "silu"
+            and query.activation in {"silu", "relu2"}
             and query.hidden_size % 256 == 0
-            and query.intermediate_size % 64 == 0
+            and (
+                query.intermediate_size % 256 == 0
+                if query.activation == "relu2"
+                else query.intermediate_size % 64 == 0
+            )
         )
     if query.csf_inline_scales and config.backend == "w4a16":
         a4_active = _w4a16_a4_prefill_active(query)
@@ -652,7 +656,7 @@ def _repacked_w4a8_decode_query(query):
         query.quant_mode == "w4a8_mx"
         and query.source_format == "fp4_e8m0_k32"
         and query.intermediate_size % 128 == 0
-        and query.activation in {"silu", SITU}
+        and query.activation in {"silu", SITU, "relu2"}
         and 0 < query.routed_rows <= _W4A8_DECODE_MAX_ROUTED_ROWS
         and not query.deterministic_output
         and query.controls.get("dynamic_work_source") != "ready_queue"
