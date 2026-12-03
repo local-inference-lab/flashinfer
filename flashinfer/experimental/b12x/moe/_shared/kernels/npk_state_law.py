@@ -145,7 +145,14 @@ def _half_from_bits(bits: torch.Tensor) -> torch.Tensor:
 _E2M1_PREGAIN_F32_HEX = "0F3fb33332"  # nextafter(1.4f, 0.0f); breaks exact midpoints toward smaller magnitude
 _E2M1_PREGAIN = 1.4
 _E2M1_POS_GRID = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
-SUPPORTED_NPK_ALPHABETS = ("e4m3", "e2m1")
+SUPPORTED_NPK_ALPHABETS = ("e4m3", "e2m1", "hybrid")
+
+
+def _resolve_static_npk_alphabet(alphabet: str, *, is_k4: bool = False) -> str:
+    alph = str(alphabet)
+    if alph == "hybrid":
+        return "e4m3" if is_k4 else "e2m1"
+    return alph
 
 
 def _npk_projection_tail_ptx(alphabet: str = "e4m3") -> str:
@@ -255,7 +262,7 @@ def packed_decode_npk_to_e4m3x8(
     multiplier = f"{_TRELLIS_MCG:#010x}"
     mask = f"{_TRELLIS_MASK:#010x}"
     or_operand = f"{_TRELLIS_OR:#010x}"
-    tail_ptx = _npk_projection_tail_ptx(str(alphabet))
+    tail_ptx = _npk_projection_tail_ptx(_resolve_static_npk_alphabet(alphabet, is_k4=(bits == 4)))
     asm = f"""
         {{
             .reg .b32 w0,w1,w2,w3,w4,w5,w6,w7, lo, hi, M;
@@ -326,7 +333,7 @@ def packed_decode_npk_pair_to_e4m3x8(
     multiplier = f"{_TRELLIS_MCG:#010x}"
     mask = f"{_TRELLIS_MASK:#010x}"
     or_operand = f"{_TRELLIS_OR:#010x}"
-    tail_ptx = _npk_projection_tail_ptx(str(alphabet))
+    tail_ptx = _npk_projection_tail_ptx(_resolve_static_npk_alphabet(alphabet, is_k4=False))
     asm = f"""
         {{
             .reg .b32 w0,w1,w2,w3,w4,w5,w6,w7, lo, hi, M, A, C;
@@ -485,10 +492,21 @@ def packed_decode_npk_4rate_to_e4m3x8(
     multiplier = f"{_TRELLIS_MCG:#010x}"
     mask = f"{_TRELLIS_MASK:#010x}"
     or_operand = f"{_TRELLIS_OR:#010x}"
-    tail_ptx = _npk_projection_tail_ptx(str(alphabet))
+    if str(alphabet) == "hybrid":
+        tail_ptx = (
+            "setp.eq.s32 p_k4, $5, 3;\n"
+            "            @p_k4 bra L_TAIL_E4M3;\n"
+            f"            {_npk_projection_tail_ptx('e2m1')}\n"
+            "            bra L_TAIL_DONE;\n"
+            "        L_TAIL_E4M3:\n"
+            f"            {_npk_projection_tail_ptx('e4m3')}\n"
+            "        L_TAIL_DONE:"
+        )
+    else:
+        tail_ptx = _npk_projection_tail_ptx(str(alphabet))
     asm = f"""
         {{
-            .reg .pred p_p25, p_k2;
+            .reg .pred p_p25, p_k2, p_k4;
             .reg .b32 win_a, win_b, bits, b2, b3, b4, t, _unused;
             .reg .b64 m64;
             .reg .b32 w0,w1,w2,w3,w4,w5,w6,w7, lo, hi, M, A, C;
@@ -680,6 +698,7 @@ __all__ = [
     "NPK_RATES",
     "SUPPORTED_NPK_ALPHABETS",
     "_npk_projection_tail_ptx",
+    "_resolve_static_npk_alphabet",
     "npk_decode_pair",
     "npk_decode_ring3",
     "npk_decode_states_reference",

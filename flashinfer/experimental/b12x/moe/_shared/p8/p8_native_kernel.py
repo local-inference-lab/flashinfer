@@ -718,7 +718,7 @@ class P8NativeTPMoE:
                     ):
                         raise RuntimeError("per-expert v2 tp_size/world_size mismatch")
                     alphabet = str(metadata.get("alphabet", "")).strip()
-                    if alphabet not in ("e4m3", "e2m1"):
+                    if alphabet not in ("e4m3", "e2m1", "hybrid"):
                         raise RuntimeError(
                             f"unsupported per-expert v2 alphabet: {alphabet!r}"
                         )

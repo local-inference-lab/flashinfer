@@ -26,6 +26,7 @@ from b12x.moe._shared.kernels.npk_state_law import (
     _PAIR_MIX_MULTIPLIER,
     _PAIR_MIX_OFFSET,
     _npk_projection_tail_ptx,
+    _resolve_static_npk_alphabet,
     npk_decode_ring3,
     npk_pair_words_both,
     npk_pair_words_both_4rate,
@@ -165,7 +166,7 @@ def packed_decode_npk_k2_fast_to_e4m3x8(
     multiplier = f"{_TRELLIS_MCG:#010x}"
     mask = f"{_TRELLIS_MASK:#010x}"
     or_operand = f"{_TRELLIS_OR:#010x}"
-    tail_ptx = _npk_projection_tail_ptx(str(alphabet))
+    tail_ptx = _npk_projection_tail_ptx(_resolve_static_npk_alphabet(alphabet, is_k4=False))
     asm = f"""
         {{
             .reg .b32 win_a, w0,w1,w2,w3,w4,w5,w6,w7, lo, hi, M;
@@ -228,7 +229,7 @@ def packed_decode_npk_p25_fast_to_e4m3x8(
     multiplier = f"{_TRELLIS_MCG:#010x}"
     mask = f"{_TRELLIS_MASK:#010x}"
     or_operand = f"{_TRELLIS_OR:#010x}"
-    tail_ptx = _npk_projection_tail_ptx(str(alphabet))
+    tail_ptx = _npk_projection_tail_ptx(_resolve_static_npk_alphabet(alphabet, is_k4=False))
     asm = f"""
         {{
             .reg .b32 win_a, w0,w1,w2,w3,w4,w5,w6,w7, lo, hi, M, A, C;
@@ -298,7 +299,7 @@ def packed_decode_npk_scalar_fast_to_e4m3x8(
     multiplier = f"{_TRELLIS_MCG:#010x}"
     mask = f"{_TRELLIS_MASK:#010x}"
     or_operand = f"{_TRELLIS_OR:#010x}"
-    tail_ptx = _npk_projection_tail_ptx(str(alphabet))
+    tail_ptx = _npk_projection_tail_ptx(_resolve_static_npk_alphabet(alphabet, is_k4=(bits == 4)))
     asm = f"""
         {{
             .reg .b32 win_a, win_b, t, _unused;
@@ -372,7 +373,7 @@ def packed_decode_npk_scalar32_fast_to_e4m3x8(
     multiplier = f"{_TRELLIS_MCG:#010x}"
     mask = f"{_TRELLIS_MASK:#010x}"
     or_operand = f"{_TRELLIS_OR:#010x}"
-    tail_ptx = _npk_projection_tail_ptx(str(alphabet))
+    tail_ptx = _npk_projection_tail_ptx(_resolve_static_npk_alphabet(alphabet, is_k4=(bits == 4)))
     w5_extract = (
         "prmt.b32 w5, win_a, 0, 0x4421;"
         if bits == 4
