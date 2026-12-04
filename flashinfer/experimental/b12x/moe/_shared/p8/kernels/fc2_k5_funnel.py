@@ -23,6 +23,7 @@ from b12x._lib.intrinsics.atomics import (
 from b12x._lib.intrinsics.memory import (
     cp_async4_shared_global,
     cp_async_u32_shared_global,
+    create_l2_evict_first_policy,
     get_ptr_as_int64,
     ld_shared_v2_u32,
     ld_shared_v4_u32,
@@ -354,16 +355,36 @@ class P8SmallMPhase2Kernel(P8W4A8MaterializedPhase2Kernel):
         rate_tile_u32: cutlass.Constexpr[int],
         valid_rows: Int32 = Int32(1),
         stage_mode: cutlass.Constexpr[int] = 0,
-        csf_value_offset=None,
-        csf_bounds=None,
-        csf_base_word=None,
+        csf_bounds_smem=None,
+        csf_l2_policy=None,
+        prefetch_bounds: cutlass.Constexpr = False,
     ):
         grouped_compact = bool(
             getattr(self, "p8_grouped_rp2", False)
             or getattr(self, "p8_grouped_1plane", False)
         )
         rate_b_bytes = 256 * int(rate_tile_u32)
-        rate_stage_bytes = 2624 + rate_b_bytes
+        use_compact_1bit = bool(
+            self.csf_inline
+            and self.trellis_scaled
+            and self.csf_reader.plane.destination == 3
+            and self.csf_reader.plane.storage.bits == 1
+            and (
+                (
+                    2 * (2368 + rate_b_bytes)
+                    + self.csf_reader.compact_1bit_bounds_bytes
+                    <= self.shared_bytes
+                )
+                if grouped_compact
+                else (
+                    self.sfb_storage_offset
+                    + 512
+                    + self.csf_reader.compact_1bit_bounds_bytes
+                    <= self.shared_bytes
+                )
+            )
+        )
+        rate_stage_bytes = (2368 if use_compact_1bit else 2624) + rate_b_bytes
         if cutlass.const_expr(grouped_compact):
             a_base = smem_base + stage * Int32(rate_stage_bytes)
             sfa_base = a_base + Int32(2048)
@@ -380,7 +401,7 @@ class P8SmallMPhase2Kernel(P8W4A8MaterializedPhase2Kernel):
             sfb_base = (
                 smem_base
                 + Int32(self.sfb_storage_offset)
-                + stage * Int32(self.sfb_stage_bytes)
+                + stage * Int32(256 if use_compact_1bit else self.sfb_stage_bytes)
             )
         if cutlass.const_expr(stage_mode != 1):
             words_per_row = intermediate_tiles << Int32(5)
@@ -535,30 +556,53 @@ class P8SmallMPhase2Kernel(P8W4A8MaterializedPhase2Kernel):
                 8,
             )
             if cutlass.const_expr(self.trellis_scaled):
-                if cutlass.const_expr(self.csf_inline):
+                if cutlass.const_expr(use_compact_1bit):
+                    if cutlass.const_expr(prefetch_bounds):
+                        if tid < Int32(32):
+                            self.csf_reader.stage_compact_1bit_codes(
+                                down_sfb_rp.iterator,
+                                expert_idx,
+                                sfb_base,
+                                tid,
+                                (Int32(0), output_tile, intermediate_slice),
+                                l2_policy=csf_l2_policy,
+                            )
+                        self.csf_reader.prefetch_column_bounds_smem(
+                            down_sfb_rp.iterator,
+                            expert_idx,
+                            output_tile,
+                            csf_bounds_smem,
+                            tid,
+                            num_threads=64 if self.threads_per_cta >= 64 else 32,
+                            sync_warp_after=True,
+                        )
+                        if tid < Int32(32):
+                            self.csf_reader.stage_compact_1bit_exceptions(
+                                down_sfb_rp.iterator,
+                                sfb_base,
+                                tid,
+                                intermediate_slice,
+                                bounds_smem=csf_bounds_smem,
+                                l2_policy=csf_l2_policy,
+                            )
+                    else:
+                        if tid < Int32(32):
+                            self.csf_reader.stage_compact_1bit(
+                                down_sfb_rp.iterator,
+                                expert_idx,
+                                sfb_base,
+                                tid,
+                                (Int32(0), output_tile, intermediate_slice),
+                                bounds_smem=csf_bounds_smem,
+                                l2_policy=csf_l2_policy,
+                            )
+                elif cutlass.const_expr(self.csf_inline):
                     if tid < Int32(32):
                         down_grp = (
                             output_tile
                             * Int32(self.csf_reader.plane.storage.column_groups)
                             + intermediate_slice
                         )
-                        cached_bounds = None
-                        if cutlass.const_expr(csf_bounds is not None):
-                            b_first, b_end = Uint32(0), Uint32(0)
-                            for b_chunk in cutlass.range_constexpr(
-                                cute.size(csf_bounds, mode=[0])
-                            ):
-                                sf = cute.arch.shuffle_sync(
-                                    csf_bounds[b_chunk, 0],
-                                    intermediate_slice & Int32(31),
-                                )
-                                se = cute.arch.shuffle_sync(
-                                    csf_bounds[b_chunk, 1],
-                                    intermediate_slice & Int32(31),
-                                )
-                                if (intermediate_slice >> Int32(5)) == Int32(b_chunk):
-                                    b_first, b_end = sf, se
-                            cached_bounds = (b_first, b_end)
                         self.csf_reader.stage_compressed(
                             down_sfb_rp.iterator,
                             expert_idx,
@@ -570,9 +614,6 @@ class P8SmallMPhase2Kernel(P8W4A8MaterializedPhase2Kernel):
                                 assumed_align=16,
                             ),
                             tid,
-                            cached_bounds,
-                            csf_value_offset,
-                            csf_base_word,
                             coordinates=(Int32(0), output_tile, intermediate_slice),
                         )
                 else:
@@ -624,10 +665,36 @@ class P8SmallMPhase2Kernel(P8W4A8MaterializedPhase2Kernel):
             or getattr(self, "p8_grouped_1plane", False)
         )
         rate_b_bytes = 256 * int(rate_tile_u32)
-        rate_stage_bytes = 2624 + rate_b_bytes
+        use_compact_1bit = bool(
+            self.csf_inline
+            and self.trellis_scaled
+            and self.csf_reader.plane.destination == 3
+            and self.csf_reader.plane.storage.bits == 1
+            and (
+                (
+                    2 * (2368 + rate_b_bytes)
+                    + self.csf_reader.compact_1bit_bounds_bytes
+                    <= self.shared_bytes
+                )
+                if grouped_compact
+                else (
+                    self.sfb_storage_offset
+                    + 512
+                    + self.csf_reader.compact_1bit_bounds_bytes
+                    <= self.shared_bytes
+                )
+            )
+        )
+        csf_bounds_bytes = (
+            self.csf_reader.compact_1bit_bounds_bytes if use_compact_1bit else 0
+        )
+        rate_stage_bytes = (2368 if use_compact_1bit else 2624) + rate_b_bytes
         eff_stages = (
             3
-            if (grouped_compact and 3 * rate_stage_bytes <= self.shared_bytes)
+            if (
+                grouped_compact
+                and 3 * rate_stage_bytes + csf_bounds_bytes <= self.shared_bytes
+            )
             else 2
         )
         if cutlass.const_expr(getattr(self, "p8_grouped_1plane", False)):
@@ -670,17 +737,16 @@ class P8SmallMPhase2Kernel(P8W4A8MaterializedPhase2Kernel):
                     zs = smem_base + Int32(stg * rate_stage_bytes + 2048)
                     st_shared_u32(zs + (tid << Int32(2)), Uint32(0))
                     st_shared_u32(zs + ((Int32(8) + tid) << Int32(2)), Uint32(0))
-        csf_value_offset, csf_bounds, csf_base_word = None, None, None
-        if cutlass.const_expr(self.csf_inline and self.trellis_scaled):
-            csf_value_offset = self.csf_reader.plane.group_value_offset(
-                down_sfb_rp.iterator
-            )
-            csf_base_word = self.csf_reader.prefetch_row_bases(
-                down_sfb_rp.iterator, expert_idx, output_tile, lane
-            )
-            csf_bounds = self.csf_reader.prefetch_column_bounds(
-                down_sfb_rp.iterator, expert_idx, output_tile
-            )
+        csf_bounds_smem = (
+            smem_base + Int32(self.shared_bytes - csf_bounds_bytes)
+            if cutlass.const_expr(use_compact_1bit)
+            else None
+        )
+        csf_l2_policy = (
+            create_l2_evict_first_policy()
+            if cutlass.const_expr(use_compact_1bit and not grouped_compact)
+            else None
+        )
         if cutlass.const_expr(getattr(self, "p8_use_pdl", False)):
             if pre_wait_pdl != Int32(0):
                 self._stage_slice_fc2_fixed_rate(
@@ -701,9 +767,9 @@ class P8SmallMPhase2Kernel(P8W4A8MaterializedPhase2Kernel):
                     rate_tile_u32,
                     valid_rows,
                     1,
-                    csf_value_offset,
-                    csf_bounds,
-                    csf_base_word,
+                    csf_bounds_smem,
+                    csf_l2_policy,
+                    True,
                 )
                 cute.arch.griddepcontrol_wait()
                 self._stage_slice_fc2_fixed_rate(
@@ -724,9 +790,9 @@ class P8SmallMPhase2Kernel(P8W4A8MaterializedPhase2Kernel):
                     rate_tile_u32,
                     valid_rows,
                     2,
-                    csf_value_offset,
-                    csf_bounds,
-                    csf_base_word,
+                    csf_bounds_smem,
+                    csf_l2_policy,
+                    False,
                 )
             else:
                 self._stage_slice_fc2_fixed_rate(
@@ -747,9 +813,9 @@ class P8SmallMPhase2Kernel(P8W4A8MaterializedPhase2Kernel):
                     rate_tile_u32,
                     valid_rows,
                     0,
-                    csf_value_offset,
-                    csf_bounds,
-                    csf_base_word,
+                    csf_bounds_smem,
+                    csf_l2_policy,
+                    True,
                 )
         else:
             self._stage_slice_fc2_fixed_rate(
@@ -770,11 +836,22 @@ class P8SmallMPhase2Kernel(P8W4A8MaterializedPhase2Kernel):
                 rate_tile_u32,
                 valid_rows,
                 0,
-                csf_value_offset,
-                csf_bounds,
-                csf_base_word,
+                csf_bounds_smem,
+                csf_l2_policy,
+                True,
             )
         cute.arch.cp_async_commit_group()
+        csf_r0 = (warp_idx << Int32(5)) + q
+        csf_bases_packed = None
+        if cutlass.const_expr(use_compact_1bit):
+            csf_bases_packed = self.csf_reader.load_lane_bases_packed(
+                down_sfb_rp.iterator,
+                expert_idx,
+                output_tile,
+                csf_r0,
+                row_stride=8,
+                n_fragments=4,
+            )
         if cutlass.const_expr(eff_stages == 3):
             if intermediate_tiles > Int32(1):
                 self._stage_slice_fc2_fixed_rate(
@@ -795,9 +872,9 @@ class P8SmallMPhase2Kernel(P8W4A8MaterializedPhase2Kernel):
                     rate_tile_u32,
                     valid_rows,
                     0,
-                    csf_value_offset,
-                    csf_bounds,
-                    csf_base_word,
+                    csf_bounds_smem,
+                    csf_l2_policy,
+                    False,
                 )
             cute.arch.cp_async_commit_group()
             cute.arch.cp_async_wait_group(1)
@@ -824,7 +901,7 @@ class P8SmallMPhase2Kernel(P8W4A8MaterializedPhase2Kernel):
                 sfb_base = (
                     smem_base
                     + Int32(self.sfb_storage_offset)
-                    + stage * Int32(self.sfb_stage_bytes)
+                    + stage * Int32(256 if use_compact_1bit else self.sfb_stage_bytes)
                 )
             next_slice = intermediate_slice + Int32(eff_stages - 1)
             if next_slice < intermediate_tiles:
@@ -852,16 +929,16 @@ class P8SmallMPhase2Kernel(P8W4A8MaterializedPhase2Kernel):
                     rate_tile_u32,
                     valid_rows,
                     0,
-                    csf_value_offset,
-                    csf_bounds,
-                    csf_base_word,
+                    csf_bounds_smem,
+                    csf_l2_policy,
+                    False,
                 )
             cute.arch.cp_async_commit_group()
             if cutlass.const_expr(eff_stages != 3):
                 cute.arch.cp_async_wait_group(1)
                 cute.arch.fence_proxy("async.shared", space="cta")
                 cute.arch.sync_threads()
-            if cutlass.const_expr(self.csf_inline):
+            if cutlass.const_expr(self.csf_inline and not use_compact_1bit):
                 if warp_idx == Int32(0):
                     down_grp = (
                         output_tile
@@ -878,8 +955,6 @@ class P8SmallMPhase2Kernel(P8W4A8MaterializedPhase2Kernel):
                             assumed_align=16,
                         ),
                         lane,
-                        value_offset=csf_value_offset,
-                        base_word=csf_base_word,
                     )
                 cute.arch.sync_threads()
             sf_row = (lane & Int32(1)) << Int32(3)
@@ -898,7 +973,25 @@ class P8SmallMPhase2Kernel(P8W4A8MaterializedPhase2Kernel):
             sfb1_0 = Uint32(0x7F7F7F7F)
             sfb0_1 = Uint32(0x7F7F7F7F)
             sfb1_1 = Uint32(0x7F7F7F7F)
-            if cutlass.const_expr(self.trellis_scaled):
+            if cutlass.const_expr(use_compact_1bit):
+                sfb_words = cute.make_rmem_tensor((4,), Uint32)
+                self.csf_reader.decode_compact_1bit_words(
+                    down_sfb_rp.iterator,
+                    sfb_base,
+                    csf_bounds_smem,
+                    intermediate_slice,
+                    csf_bases_packed,
+                    csf_r0,
+                    sfb_words,
+                    row_stride=8,
+                    n_fragments=4,
+                    aligned_v4_codes=True,
+                )
+                sfb0_0 = sfb_words[0]
+                sfb1_0 = sfb_words[1]
+                sfb0_1 = sfb_words[2]
+                sfb1_1 = sfb_words[3]
+            elif cutlass.const_expr(self.trellis_scaled):
                 sfb0_0 = ld_shared_u32(
                     sfb_base + ((n8_00 * Int32(8) + q) << Int32(2))
                 )
