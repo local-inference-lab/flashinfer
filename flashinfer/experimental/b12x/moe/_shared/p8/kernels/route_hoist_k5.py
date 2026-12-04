@@ -350,24 +350,42 @@ class P8H128NarrowFC1Kernel(P8W4A8MaterializedPhase1Kernel):
     ) -> Int32:
         split_k = Int32(1)
         if cutlass.const_expr(self._split_k_supported()):
-            if (input_k128_tiles & Int32(3)) == Int32(0):
-                cand = Int32(1)
-                if base_tasks <= Int32(64):
-                    cand = Int32(8)
-                elif base_tasks <= Int32(640):
-                    cand = Int32(4)
-                elif base_tasks <= Int32(1024):
-                    cand = Int32(2)
-                if cand > Int32(1):
-                    active_scale_bytes = Int64(
-                        int(getattr(self, "p8_input_rowpack_stride", 192)) + 32
-                    ) * Int64(input_k128_tiles * Int32(4))
-                    need_bytes = Int64(65536) + Int64(base_tasks * cand) * Int64(1024)
-                    if (
-                        active_scale_bytes <= Int64(65536)
-                        and need_bytes <= allocated_scale_bytes
-                    ):
-                        split_k = cand
+            cand = Int32(1)
+            if (
+                base_tasks <= Int32(64)
+                and (input_k128_tiles % Int32(10)) == Int32(0)
+            ):
+                cand = Int32(10)
+            elif (
+                base_tasks <= Int32(64)
+                and (input_k128_tiles & Int32(3)) == Int32(0)
+            ):
+                cand = Int32(8)
+            elif (
+                base_tasks <= Int32(144)
+                and (input_k128_tiles % Int32(5)) == Int32(0)
+            ):
+                cand = Int32(5)
+            elif (
+                base_tasks <= Int32(640)
+                and (input_k128_tiles & Int32(3)) == Int32(0)
+            ):
+                cand = Int32(4)
+            elif (
+                base_tasks <= Int32(1024)
+                and (input_k128_tiles & Int32(3)) == Int32(0)
+            ):
+                cand = Int32(2)
+            if cand > Int32(1):
+                active_scale_bytes = Int64(
+                    int(getattr(self, "p8_input_rowpack_stride", 192)) + 32
+                ) * Int64(input_k128_tiles * Int32(4))
+                need_bytes = Int64(65536) + Int64(base_tasks * cand) * Int64(1024)
+                if (
+                    active_scale_bytes <= Int64(65536)
+                    and need_bytes <= allocated_scale_bytes
+                ):
+                    split_k = cand
         return split_k
 
     @cute.jit
@@ -2741,8 +2759,54 @@ class P8H128NarrowFC1Kernel(P8W4A8MaterializedPhase1Kernel):
                             task_slot_base = Int64(65536) + (
                                 Int64(route_base_task) * Int64(split_k)
                             ) * Int64(1024)
-                            if split_k == Int32(8):
+                            if split_k == Int32(10):
+                                for s_idx in cutlass.range_constexpr(10):
+                                    rd_base = task_slot_base + Int64(s_idx * 1024)
+                                    for nt in cutlass.range_constexpr(self.p8_n8_per_warp):
+                                        col = col_base + Int32(nt * 8)
+                                        rg0, rg1 = _p8_ld_global_cg_v2_f32(
+                                            get_ptr_as_int64(
+                                                scale_storage,
+                                                rd_base + Int64(col * Int32(4)),
+                                            )
+                                        )
+                                        ru0, ru1 = _p8_ld_global_cg_v2_f32(
+                                            get_ptr_as_int64(
+                                                scale_storage,
+                                                rd_base
+                                                + Int64(512)
+                                                + Int64(col * Int32(4)),
+                                            )
+                                        )
+                                        gate_acc[0][nt][0] = gate_acc[0][nt][0] + rg0
+                                        gate_acc[0][nt][1] = gate_acc[0][nt][1] + rg1
+                                        up_acc[0][nt][0] = up_acc[0][nt][0] + ru0
+                                        up_acc[0][nt][1] = up_acc[0][nt][1] + ru1
+                            elif split_k == Int32(8):
                                 for s_idx in cutlass.range_constexpr(8):
+                                    rd_base = task_slot_base + Int64(s_idx * 1024)
+                                    for nt in cutlass.range_constexpr(self.p8_n8_per_warp):
+                                        col = col_base + Int32(nt * 8)
+                                        rg0, rg1 = _p8_ld_global_cg_v2_f32(
+                                            get_ptr_as_int64(
+                                                scale_storage,
+                                                rd_base + Int64(col * Int32(4)),
+                                            )
+                                        )
+                                        ru0, ru1 = _p8_ld_global_cg_v2_f32(
+                                            get_ptr_as_int64(
+                                                scale_storage,
+                                                rd_base
+                                                + Int64(512)
+                                                + Int64(col * Int32(4)),
+                                            )
+                                        )
+                                        gate_acc[0][nt][0] = gate_acc[0][nt][0] + rg0
+                                        gate_acc[0][nt][1] = gate_acc[0][nt][1] + rg1
+                                        up_acc[0][nt][0] = up_acc[0][nt][0] + ru0
+                                        up_acc[0][nt][1] = up_acc[0][nt][1] + ru1
+                            elif split_k == Int32(5):
+                                for s_idx in cutlass.range_constexpr(5):
                                     rd_base = task_slot_base + Int64(s_idx * 1024)
                                     for nt in cutlass.range_constexpr(self.p8_n8_per_warp):
                                         col = col_base + Int32(nt * 8)
@@ -3988,6 +4052,7 @@ class P8H128NarrowFC1Kernel(P8W4A8MaterializedPhase1Kernel):
                     Int32(expert_tile_base.shape[0]) - Int32(1)
                 ].to(Int32)
                 active_base_tasks = num_tiles * intermediate_tiles
+            split_pow2 = (split_k & (split_k - Int32(1))) == Int32(0)
             split_mask = split_k - Int32(1)
             split_shift = Int32(0)
             if split_k == Int32(2):
@@ -4014,8 +4079,17 @@ class P8H128NarrowFC1Kernel(P8W4A8MaterializedPhase1Kernel):
                     single_wave = Int32(1)
             task = Int32(bidz)
             while task < total_tasks:
-                base_task = task >> split_shift
-                k_split = task & split_mask
+                base_task = Int32(0)
+                k_split = Int32(0)
+                if split_pow2:
+                    base_task = task >> split_shift
+                    k_split = task & split_mask
+                elif split_k == Int32(10):
+                    base_task = task // Int32(10)
+                    k_split = task - base_task * Int32(10)
+                else:
+                    base_task = task // Int32(5)
+                    k_split = task - base_task * Int32(5)
                 route = Int32(0)
                 output_tile = Int32(0)
                 if tiles_pow2 and intermediate_tiles <= Int32(16):

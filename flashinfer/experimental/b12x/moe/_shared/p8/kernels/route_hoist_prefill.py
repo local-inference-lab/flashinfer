@@ -729,7 +729,7 @@ class P8MixedPartitionKernel:
                 bkt = Int32(4)
                 t_last = Int32(0)
                 vr = Int32(0)
-                if (nt & Int32(1)) != Int32(0):
+                if nt == Int32(1):
                     t_last = b1 - Int32(1)
                     vr = task_valid_rows[t_last * intermediate_tiles].to(Int32)
                     if vr > Int32(0) and vr <= Int32(16):
@@ -3876,7 +3876,7 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
             )
             nt = b1 - b0
             if cutlass.const_expr(self.cold_m16_kernel is not None):
-                if (nt & Int32(1)) != Int32(0):
+                if nt == Int32(1):
                     if (
                         task_valid_rows[
                             (b1 - Int32(1)) * intermediate_tiles
