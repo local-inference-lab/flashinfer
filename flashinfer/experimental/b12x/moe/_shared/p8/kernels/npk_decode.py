@@ -573,18 +573,21 @@ def packed_decode_npk_k2_fast_to_e2m1x8(a, b, s2, *, loc=None, ip=None):
     tail_ptx = _npk_e2m1x8_tail_ptx()
     asm = f"""
         {{
-            .reg .b32 win_a, w0,w1,w2,w3,w4,w5,w6,w7, lo, hi, M;
+            .reg .b32 win_a, s2, s4, s6, w0,w1,w2,w3,w4,w5,w6,w7, lo, hi, M;
             .reg .b32 h01,h23,h45,h67;
             shf.r.wrap.b32 win_a, $2, $1, $3;
             mov.b32 M, {multiplier};
+            shr.u32 s2, win_a, 2;
+            shr.u32 s4, win_a, 4;
+            shr.u32 s6, win_a, 6;
             prmt.b32 w7, win_a, 0, 0x4410;
-            shl.b32 w6, win_a, 14; shr.u32 w6, w6, 16;
-            shr.u32 w5, win_a, 4;  and.b32 w5, w5, 0xffff;
-            shl.b32 w4, win_a, 10; shr.u32 w4, w4, 16;
             prmt.b32 w3, win_a, 0, 0x4421;
-            shl.b32 w2, win_a, 6;  shr.u32 w2, w2, 16;
-            shr.u32 w1, win_a, 12; and.b32 w1, w1, 0xffff;
-            shl.b32 w0, win_a, 2;  shr.u32 w0, w0, 16;
+            prmt.b32 w6, s2,    0, 0x4410;
+            prmt.b32 w2, s2,    0, 0x4421;
+            prmt.b32 w5, s4,    0, 0x4410;
+            prmt.b32 w1, s4,    0, 0x4421;
+            prmt.b32 w4, s6,    0, 0x4410;
+            prmt.b32 w0, s6,    0, 0x4421;
             mul.lo.u32 w0, w0, M; lop3.b32 w0, w0, {mask}, {or_operand}, 0x6a;
             mul.lo.u32 w1, w1, M; lop3.b32 w1, w1, {mask}, {or_operand}, 0x6a;
             mul.lo.u32 w2, w2, M; lop3.b32 w2, w2, {mask}, {or_operand}, 0x6a;
