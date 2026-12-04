@@ -832,6 +832,7 @@ def _w4a16_primary_launches(scratch, caps) -> _W4A16PrimaryLaunches:
                 warps=caps.w4a16_a4_prefill_warps,
                 swiglu_limit=core.swiglu_limit,
                 swiglu_clamp_after_silu=core.swiglu_clamp_after_silu,
+                fused_topk_sum=not caps.deterministic_output,
             )
             a4_prefill = compile_w4a16_a4_prefill(
                 **a4_args,
@@ -1041,6 +1042,10 @@ def _program_carriers(
     launches.extend(item[-1] for item in scratch._mixed_trellis_launches)
     if scratch._exl3_roofline_launches is not None:
         launches.extend(scratch._exl3_roofline_launches.carriers())
+    for _item in scratch._exl3_mcg_mxfp8_launches:
+        _lch = _item[-1]
+        launches.append(_lch.input_rot)
+        launches.append(_lch.dynamic_moe)
     if scratch._prewarmed_route_pack_launches is not None:
         launches.extend(scratch._prewarmed_route_pack_launches.carriers())
     plan = scratch.launch_plan
@@ -1201,6 +1206,7 @@ class _FusedMoePrograms:
     topk_sum_launches: tuple
     mixed_trellis_launches: tuple
     exl3_roofline_launches: object | None
+    exl3_mcg_mxfp8_launches: tuple
     route_pack_launches: object | None
     w4a16: _W4A16PrimaryLaunches | None
     compact: object | None
@@ -1282,6 +1288,7 @@ def compile_fused_moe(
             scratch._prewarmed_topk_sum_launches,
             scratch._mixed_trellis_launches,
             scratch._exl3_roofline_launches,
+            scratch._exl3_mcg_mxfp8_launches,
             scratch._prewarmed_route_pack_launches,
             w4a16,
             compact,
@@ -1876,6 +1883,7 @@ def plan(
                 _prewarmed_topk_sum_launches=programs.topk_sum_launches,
                 _mixed_trellis_launches=programs.mixed_trellis_launches,
                 _exl3_roofline_launches=programs.exl3_roofline_launches,
+                _exl3_mcg_mxfp8_launches=programs.exl3_mcg_mxfp8_launches,
                 _prewarmed_route_pack_launches=programs.route_pack_launches,
             )
             launchers = list(programs.launchers)

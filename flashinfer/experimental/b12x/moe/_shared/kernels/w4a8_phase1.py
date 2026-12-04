@@ -116,6 +116,7 @@ class W4A8MaterializedPhase1Kernel:
         trellis_bits: int | None = None,
         trellis_intermediate_hadamard: bool = False,
         trellis_direct_lut: bool = False,
+        trellis_codebook: str = "lut_e4m3",
         n64_repacked: bool = False,
         n64_tail: bool = False,
     ):
@@ -205,10 +206,14 @@ class W4A8MaterializedPhase1Kernel:
         # Direct-LUT decode gathers each byte from the rate-indexed 192 KiB
         # global table instead of reading a 4 KiB shared value table; the
         # shared region is then not allocated.
-        self.trellis_direct_lut = bool(trellis_direct_lut) and self.w4a8_trellis
+        self.trellis_codebook = str(trellis_codebook).lower()
+        self.trellis_mcg = self.w4a8_trellis and self.trellis_codebook == "mcg"
+        self.trellis_direct_lut = (
+            bool(trellis_direct_lut) and self.w4a8_trellis and not self.trellis_mcg
+        )
         if self.w4a8_trellis:
             self.trellis_lut_offset = self.shared_bytes
-            if not self.trellis_direct_lut:
+            if not self.trellis_direct_lut and not self.trellis_mcg:
                 self.shared_words = (self.shared_bytes + 4096 + 3) // 4
 
     @property
@@ -1281,6 +1286,7 @@ class W4A8MaterializedPhase1Kernel:
                                 trellis_lut_addr,
                                 not self.trellis_direct_lut,
                                 self.trellis_direct_lut,
+                                self.trellis_mcg,
                             )
                             gate_b0[th * 2] = g_lo0
                             gate_b1[th * 2] = g_lo1
@@ -1298,6 +1304,7 @@ class W4A8MaterializedPhase1Kernel:
                                 trellis_lut_addr,
                                 not self.trellis_direct_lut,
                                 self.trellis_direct_lut,
+                                self.trellis_mcg,
                             )
                             up_b0[th * 2] = u_lo0
                             up_b1[th * 2] = u_lo1
@@ -2148,7 +2155,7 @@ class W4A8MaterializedPhase1Kernel:
 
         storage = smem.allocate(Storage)
         smem_base = shared_ptr_to_u32(storage.words.data_ptr())
-        if cutlass.const_expr(self.w4a8_trellis and not self.trellis_direct_lut):
+        if cutlass.const_expr(self.w4a8_trellis and not self.trellis_direct_lut and not self.trellis_mcg):
             trellis_lut_u32 = cute.recast_tensor(trellis_lut, cutlass.Uint32)
             lut_copy_i = Int32(tidx)
             while lut_copy_i < Int32(1024):
