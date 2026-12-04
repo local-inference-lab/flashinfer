@@ -28,7 +28,10 @@ from b12x._lib.intrinsics.memory import (
     ld_shared_v4_u32,
     shared_ptr_to_u32,
 )
-from b12x._lib.intrinsics.mma import mxfp8_mma_m16n8k32_f32_e4m3
+from b12x._lib.intrinsics.mma import (
+    mxfp8_mma_m16n8k32_f32_e2m1,
+    mxfp8_mma_m16n8k32_f32_e4m3,
+)
 from b12x.moe._shared.kernels.w4a8_trellis_decode import _w4a8_had128_quad
 from b12x.moe._shared.kernels.w4a8_trellis_decode import _w4a8_trellis_lane_geom
 from b12x.moe._shared.kernels.trellis_ring import (
@@ -39,6 +42,7 @@ from b12x.moe._shared.kernels.trellis_ring import (
 from b12x.moe._shared.p8.kernels.npk_decode import (
     w4a8_stage_trellis_b_tile_fixed_rate,
     w4a8_trellis_decode_prefetched_fixed_rate,
+    w4a8_trellis_decode_prefetched_fixed_rate_e2m1,
     w4a8_trellis_lane_geom_fast_fixed_rate,
     w4a8_trellis_lane_geom_fixed_rate,
     w4a8_trellis_pair_words_dispatch,
@@ -884,117 +888,116 @@ class P8SmallMPhase2Kernel(P8W4A8MaterializedPhase2Kernel):
                     sfb1_1 = ld_shared_u32(
                         sfb_base + ((n8_11 * Int32(8) + q) << Int32(2))
                     )
-                d_lo0, d_lo1, d_hi0, d_hi1 = w4a8_trellis_decode_prefetched_fixed_rate(
-                    da0_0,
-                    db0_0,
-                    da1_0,
-                    db1_0,
-                    lane,
-                    tr_s2,
-                    tr_s2_b,
-                    tr_from_hi,
-                    rate_code_const,
-                    alphabet=self.trellis_alphabet,
-                )
-                f00 = facc[0][0]
-                d0, d1, d2, d3 = mxfp8_mma_m16n8k32_f32_e4m3(
-                    f00[0],
-                    f00[1],
-                    f00[2],
-                    f00[3],
-                    a0,
-                    a1,
-                    a2,
-                    a3,
-                    d_lo0,
-                    d_lo1,
-                    asc0,
-                    sfb0_0,
-                    bid_a=kb,
-                    bid_b=kb,
-                )
-                f00[0] = d0
-                f00[1] = d1
-                f00[2] = d2
-                f00[3] = d3
-                f01 = facc[0][1]
-                d0, d1, d2, d3 = mxfp8_mma_m16n8k32_f32_e4m3(
-                    f01[0],
-                    f01[1],
-                    f01[2],
-                    f01[3],
-                    a0,
-                    a1,
-                    a2,
-                    a3,
-                    d_hi0,
-                    d_hi1,
-                    asc0,
-                    sfb1_0,
-                    bid_a=kb,
-                    bid_b=kb,
-                )
-                f01[0] = d0
-                f01[1] = d1
-                f01[2] = d2
-                f01[3] = d3
-                # Decode th=1 while th=0 QMMA executes on Tensor Cores.
-                d_lo0_1, d_lo1_1, d_hi0_1, d_hi1_1 = (
-                    w4a8_trellis_decode_prefetched_fixed_rate(
-                        da0_1,
-                        db0_1,
-                        da1_1,
-                        db1_1,
-                        lane,
-                        tr_s2,
-                        tr_s2_b,
-                        tr_from_hi,
-                        rate_code_const,
-                        alphabet=self.trellis_alphabet,
+                if cutlass.const_expr(
+                    str(self.trellis_alphabet) == "e2m1"
+                    or (
+                        str(self.trellis_alphabet) == "hybrid"
+                        and int(rate_code_const) != 3
                     )
-                )
-                f10 = facc[0][2]
-                d0, d1, d2, d3 = mxfp8_mma_m16n8k32_f32_e4m3(
-                    f10[0],
-                    f10[1],
-                    f10[2],
-                    f10[3],
-                    a0,
-                    a1,
-                    a2,
-                    a3,
-                    d_lo0_1,
-                    d_lo1_1,
-                    asc0,
-                    sfb0_1,
-                    bid_a=kb,
-                    bid_b=kb,
-                )
-                f10[0] = d0
-                f10[1] = d1
-                f10[2] = d2
-                f10[3] = d3
-                f11 = facc[0][3]
-                d0, d1, d2, d3 = mxfp8_mma_m16n8k32_f32_e4m3(
-                    f11[0],
-                    f11[1],
-                    f11[2],
-                    f11[3],
-                    a0,
-                    a1,
-                    a2,
-                    a3,
-                    d_hi0_1,
-                    d_hi1_1,
-                    asc0,
-                    sfb1_1,
-                    bid_a=kb,
-                    bid_b=kb,
-                )
-                f11[0] = d0
-                f11[1] = d1
-                f11[2] = d2
-                f11[3] = d3
+                ):
+                    d_lo0, d_lo1, d_hi0, d_hi1 = (
+                        w4a8_trellis_decode_prefetched_fixed_rate_e2m1(
+                            da0_0,
+                            db0_0,
+                            da1_0,
+                            db1_0,
+                            lane,
+                            tr_s2,
+                            tr_s2_b,
+                            tr_from_hi,
+                            rate_code_const,
+                        )
+                    )
+                    f00 = facc[0][0]
+                    d0, d1, d2, d3 = mxfp8_mma_m16n8k32_f32_e2m1(
+                        f00[0], f00[1], f00[2], f00[3],
+                        a0, a1, a2, a3, d_lo0, d_lo1, asc0, sfb0_0, bid_a=kb, bid_b=kb,
+                    )
+                    f00[0], f00[1], f00[2], f00[3] = d0, d1, d2, d3
+                    f01 = facc[0][1]
+                    d0, d1, d2, d3 = mxfp8_mma_m16n8k32_f32_e2m1(
+                        f01[0], f01[1], f01[2], f01[3],
+                        a0, a1, a2, a3, d_hi0, d_hi1, asc0, sfb1_0, bid_a=kb, bid_b=kb,
+                    )
+                    f01[0], f01[1], f01[2], f01[3] = d0, d1, d2, d3
+                    d_lo0_1, d_lo1_1, d_hi0_1, d_hi1_1 = (
+                        w4a8_trellis_decode_prefetched_fixed_rate_e2m1(
+                            da0_1,
+                            db0_1,
+                            da1_1,
+                            db1_1,
+                            lane,
+                            tr_s2,
+                            tr_s2_b,
+                            tr_from_hi,
+                            rate_code_const,
+                        )
+                    )
+                    f10 = facc[0][2]
+                    d0, d1, d2, d3 = mxfp8_mma_m16n8k32_f32_e2m1(
+                        f10[0], f10[1], f10[2], f10[3],
+                        a0, a1, a2, a3, d_lo0_1, d_lo1_1, asc0, sfb0_1, bid_a=kb, bid_b=kb,
+                    )
+                    f10[0], f10[1], f10[2], f10[3] = d0, d1, d2, d3
+                    f11 = facc[0][3]
+                    d0, d1, d2, d3 = mxfp8_mma_m16n8k32_f32_e2m1(
+                        f11[0], f11[1], f11[2], f11[3],
+                        a0, a1, a2, a3, d_hi0_1, d_hi1_1, asc0, sfb1_1, bid_a=kb, bid_b=kb,
+                    )
+                    f11[0], f11[1], f11[2], f11[3] = d0, d1, d2, d3
+                else:
+                    d_lo0, d_lo1, d_hi0, d_hi1 = (
+                        w4a8_trellis_decode_prefetched_fixed_rate(
+                            da0_0,
+                            db0_0,
+                            da1_0,
+                            db1_0,
+                            lane,
+                            tr_s2,
+                            tr_s2_b,
+                            tr_from_hi,
+                            rate_code_const,
+                            alphabet=self.trellis_alphabet,
+                        )
+                    )
+                    f00 = facc[0][0]
+                    d0, d1, d2, d3 = mxfp8_mma_m16n8k32_f32_e4m3(
+                        f00[0], f00[1], f00[2], f00[3],
+                        a0, a1, a2, a3, d_lo0, d_lo1, asc0, sfb0_0, bid_a=kb, bid_b=kb,
+                    )
+                    f00[0], f00[1], f00[2], f00[3] = d0, d1, d2, d3
+                    f01 = facc[0][1]
+                    d0, d1, d2, d3 = mxfp8_mma_m16n8k32_f32_e4m3(
+                        f01[0], f01[1], f01[2], f01[3],
+                        a0, a1, a2, a3, d_hi0, d_hi1, asc0, sfb1_0, bid_a=kb, bid_b=kb,
+                    )
+                    f01[0], f01[1], f01[2], f01[3] = d0, d1, d2, d3
+                    d_lo0_1, d_lo1_1, d_hi0_1, d_hi1_1 = (
+                        w4a8_trellis_decode_prefetched_fixed_rate(
+                            da0_1,
+                            db0_1,
+                            da1_1,
+                            db1_1,
+                            lane,
+                            tr_s2,
+                            tr_s2_b,
+                            tr_from_hi,
+                            rate_code_const,
+                            alphabet=self.trellis_alphabet,
+                        )
+                    )
+                    f10 = facc[0][2]
+                    d0, d1, d2, d3 = mxfp8_mma_m16n8k32_f32_e4m3(
+                        f10[0], f10[1], f10[2], f10[3],
+                        a0, a1, a2, a3, d_lo0_1, d_lo1_1, asc0, sfb0_1, bid_a=kb, bid_b=kb,
+                    )
+                    f10[0], f10[1], f10[2], f10[3] = d0, d1, d2, d3
+                    f11 = facc[0][3]
+                    d0, d1, d2, d3 = mxfp8_mma_m16n8k32_f32_e4m3(
+                        f11[0], f11[1], f11[2], f11[3],
+                        a0, a1, a2, a3, d_hi0_1, d_hi1_1, asc0, sfb1_1, bid_a=kb, bid_b=kb,
+                    )
+                    f11[0], f11[1], f11[2], f11[3] = d0, d1, d2, d3
             if cutlass.const_expr(eff_stages == 3):
                 cute.arch.cp_async_wait_group(1)
                 cute.arch.fence_proxy("async.shared", space="cta")
