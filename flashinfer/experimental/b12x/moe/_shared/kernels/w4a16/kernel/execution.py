@@ -632,6 +632,7 @@ def run_w4a16_moe(
     if weight_layout not in _WEIGHT_LAYOUTS:
         raise ValueError(f"unsupported W4A16 weight_layout {weight_layout!r}")
     trellis_bits = int(getattr(prepared, "trellis_bits", 3))
+    fc2_trellis_bits = int(getattr(prepared, "fc2_trellis_bits", trellis_bits))
     intermediate_hadamard = bool(getattr(prepared, "intermediate_hadamard", False))
     trellis_codebook = str(
         getattr(prepared, "trellis_codebook", None) or LUT_E4M3
@@ -644,10 +645,10 @@ def run_w4a16_moe(
     if (fc1_trellis_pair_kind is None) != (fc2_trellis_pair_kind is None):
         raise ValueError("prepared trellis pair weights have incomplete pair metadata")
     if weight_layout == "trellis_t256":
-        if trellis_bits not in _TRELLIS256_BITS:
+        if trellis_bits not in _TRELLIS256_BITS or fc2_trellis_bits not in _TRELLIS256_BITS:
             raise ValueError(
-                f"prepared trellis_t256 bitrate must be in {_TRELLIS256_BITS}, "
-                f"got {trellis_bits}"
+                f"prepared trellis_t256 bitrates must be in {_TRELLIS256_BITS}, "
+                f"got fc1={trellis_bits}, fc2={fc2_trellis_bits}"
             )
         if trellis_codebook not in _TRELLIS256_CODEBOOKS:
             raise NotImplementedError(
@@ -1284,6 +1285,7 @@ def run_w4a16_moe(
             scale_format=scale_format,
             w13_layout=w13_layout,
             trellis_bits=trellis_bits,
+            fc2_trellis_bits=fc2_trellis_bits,
             trellis_codebook=trellis_codebook,
             fc1_trellis_pair_kind=fc1_trellis_pair_kind,
             fc2_trellis_pair_kind=fc2_trellis_pair_kind,
@@ -1331,6 +1333,7 @@ def run_w4a16_moe(
             scale_format,
             w13_layout,
             trellis_bits,
+            fc2_trellis_bits,
             trellis_codebook,
             fc1_trellis_pair_kind,
             fc2_trellis_pair_kind,
@@ -1370,6 +1373,10 @@ def run_w4a16_moe(
                 else "packed",
             ),
             int(getattr(fused_launch, "trellis_bits", 3)),
+            int(
+                getattr(fused_launch, "fc2_trellis_bits", None)
+                or getattr(fused_launch, "trellis_bits", 3)
+            ),
             str(
                 getattr(
                     fused_launch,
@@ -1689,6 +1696,7 @@ def run_w4a16_moe(
             intermediate_rotation=_intermediate_rotation,
             a_input_up=launch_a_up,
             trellis_bits=trellis_bits,
+            fc2_trellis_bits=fc2_trellis_bits,
             trellis_codebook=trellis_codebook,
             fc1_trellis_pair_kind=fc1_trellis_pair_kind,
             fc2_trellis_pair_kind=fc2_trellis_pair_kind,

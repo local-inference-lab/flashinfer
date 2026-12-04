@@ -86,6 +86,7 @@ def compile_w4a16_fused_moe(
     scale_format: str = "e4m3_k16",
     w13_layout: str = "w13",
     trellis_bits: int = 3,
+    fc2_trellis_bits: int | None = None,
     trellis_codebook: str = LUT_E4M3,
     fc1_trellis_pair_kind: str | None = None,
     fc2_trellis_pair_kind: str | None = None,
@@ -133,16 +134,27 @@ def compile_w4a16_fused_moe(
     if weight_layout not in _WEIGHT_LAYOUTS:
         raise ValueError(f"unsupported W4A16 weight_layout {weight_layout!r}")
     trellis_bits = int(trellis_bits)
+    resolved_fc2_trellis_bits = (
+        trellis_bits if fc2_trellis_bits is None else int(fc2_trellis_bits)
+    )
     if weight_layout == "trellis_t256":
         if trellis_bits not in _TRELLIS256_BITS:
             raise ValueError(
                 f"trellis_t256 bits must be one of {_TRELLIS256_BITS}, got {trellis_bits}"
             )
-    elif trellis_bits != 3:
+        if resolved_fc2_trellis_bits not in _TRELLIS256_BITS:
+            raise ValueError(
+                f"trellis_t256 fc2 bits must be one of {_TRELLIS256_BITS}, got {resolved_fc2_trellis_bits}"
+            )
+    elif trellis_bits != 3 or resolved_fc2_trellis_bits != 3:
         raise ValueError("trellis_bits is only valid for trellis_t256 weights")
     # Existing 3-bpw scheduling was conservatively planned as 4 bpw. Keep that
     # grid contract stable for D6; widen only the 5/6-bpw specializations.
-    weight_bits = max(4, trellis_bits) if weight_layout == "trellis_t256" else 4
+    weight_bits = (
+        max(4, trellis_bits, resolved_fc2_trellis_bits)
+        if weight_layout == "trellis_t256"
+        else 4
+    )
     # GATE 5: the PRODUCTION 256-weight-tile fused-megakernel B-staging is now
     # wired (per-warp native [K/16,N/16,8*bits u32] tile staging + the per-lane
     # bitrate-specialized read) and ADMITTED at 3 bpw against a full-GEMM
@@ -506,6 +518,7 @@ def compile_w4a16_fused_moe(
         scale_format=scale_format,
         w13_layout=w13_layout,
         trellis_bits=trellis_bits,
+        fc2_trellis_bits=resolved_fc2_trellis_bits,
         trellis_codebook=trellis_codebook,
         fc1_trellis_pair_kind=fc1_trellis_pair_kind,
         fc2_trellis_pair_kind=fc2_trellis_pair_kind,
@@ -802,6 +815,7 @@ def compile_w4a16_fused_moe(
         intermediate_rotation=intermediate_rotation,
         dual_a=kernel.dual_a,
         trellis_bits=trellis_bits,
+        fc2_trellis_bits=resolved_fc2_trellis_bits,
         trellis_codebook=kernel.trellis_codebook,
         fc1_trellis_pair_kind=kernel.fc1_trellis_pair_kind,
         fc2_trellis_pair_kind=kernel.fc2_trellis_pair_kind,
@@ -879,6 +893,7 @@ def _w4a16_fused_moe_launch_flat(
     intermediate_rotation: bool = False,
     a_input_up: torch.Tensor | None = None,
     trellis_bits: int = 3,
+    fc2_trellis_bits: int | None = None,
     trellis_codebook: str = LUT_E4M3,
     fc1_trellis_pair_kind: str | None = None,
     fc2_trellis_pair_kind: str | None = None,
@@ -976,6 +991,7 @@ def _w4a16_fused_moe_launch_flat(
         scale_format=scale_format,
         w13_layout=w13_layout,
         trellis_bits=trellis_bits,
+        fc2_trellis_bits=fc2_trellis_bits,
         trellis_codebook=trellis_codebook,
         fc1_trellis_pair_kind=fc1_trellis_pair_kind,
         fc2_trellis_pair_kind=fc2_trellis_pair_kind,

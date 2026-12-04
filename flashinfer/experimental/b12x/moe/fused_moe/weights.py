@@ -128,6 +128,18 @@ class TrellisWeights:
 
 
 @dataclass(frozen=True)
+class NativeTrellisWeights:
+    """Zero-copy native trellis_t256_proj checkpoint tensors for one MoE layer."""
+
+    w13: torch.Tensor
+    w2: torch.Tensor
+    gate_suh: torch.Tensor
+    up_suh: torch.Tensor
+    intermediate_rotations: torch.Tensor
+    down_svh: torch.Tensor
+
+
+@dataclass(frozen=True)
 class BlockQuantWeights:
     """Raw uint8[E,N,K/block_weights,block_bytes] checkpoint blocks.
 

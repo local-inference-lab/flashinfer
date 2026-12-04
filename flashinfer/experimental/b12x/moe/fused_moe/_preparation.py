@@ -328,6 +328,7 @@ def _weight_payload(experts: PreparedExperts) -> dict[str, object]:
         "w13_layout": plan.w13_layout,
         "w4a16_layout": (None if w4a16_layout is None else w4a16_layout.value),
         "trellis_bits": plan.trellis_bits,
+        "fc2_trellis_bits": plan.fc2_trellis_bits,
         "trellis_tile_config": plan.trellis_tile_config,
         "intermediate_hadamard": plan.intermediate_hadamard,
         "trellis_codebook": plan.trellis_codebook,
@@ -1854,6 +1855,18 @@ def plan(
                 ),
                 "controls": controls,
                 **({"nvfp4_csf_programs": lsc_payload} if lsc_payload else {}),
+                **(
+                    {
+                        "trellis_programs": (
+                            experts.plan._impl.trellis_bits,
+                            experts.plan._impl.fc2_trellis_bits,
+                            experts.plan._impl.trellis_codebook,
+                            experts.plan._impl.trellis_tile_config,
+                        )
+                    }
+                    if experts.plan._impl.source_format == "b12x_trellis"
+                    else {}
+                ),
             }
         )
 
