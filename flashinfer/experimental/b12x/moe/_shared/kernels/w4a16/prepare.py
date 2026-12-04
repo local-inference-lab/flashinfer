@@ -160,6 +160,7 @@ class TrellisWeightState:
     down_svh: torch.Tensor | None = None
     intermediate_hadamard: bool = False
     tile_config: tuple[int, int, int, int] | None = None
+    shared_gate_up_suh: bool = False
 
 
 @dataclass(frozen=True)
@@ -2061,6 +2062,13 @@ def prepare_trellis256_moe_weights(
             intermediate_rotations=intermediate_rotations,
             down_svh=down_svh,
             tile_config=tile_config,
+            shared_gate_up_suh=bool(
+                gate_suh is not None
+                and up_suh is not None
+                and gate_suh.shape[0] == 1
+                and up_suh.shape[0] == 1
+                and (gate_suh.data_ptr() == up_suh.data_ptr() or bool(torch.equal(gate_suh, up_suh)))
+            ),
         ),
     )
 

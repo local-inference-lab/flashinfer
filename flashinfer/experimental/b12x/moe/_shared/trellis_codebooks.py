@@ -37,7 +37,7 @@ CODEBOOKS: tuple[str, ...] = (MCG, LUT_E4M3, LUT_FP16)
 
 # The laws the W4A8 trellis arm decodes to E4M3 operands (the ``mcg`` and
 # ``lut_fp16`` decoders produce fp16/bf16 operands for the W4A16 family).
-W4A8_ARM_CODEBOOKS: tuple[str, ...] = (LUT_E4M3, PROCEDURAL_NPK)
+W4A8_ARM_CODEBOOKS: tuple[str, ...] = (LUT_E4M3, PROCEDURAL_NPK, MCG)
 
 MCG_MULTIPLIER = 0xCBAC1FED
 CODEBOOK_SENTINELS: dict[int, str] = {MCG_MULTIPLIER: MCG}
@@ -82,7 +82,7 @@ def normalize_w4a8_arm_codebook(codebook: str) -> str:
         return text
     raise ValueError(
         f"unsupported trellis_codebook {codebook!r}; the W4A8 trellis arm "
-        f"decodes {W4A8_ARM_CODEBOOKS[0]!r} or {W4A8_ARM_CODEBOOKS[1]!r}"
+        f"decodes {list(W4A8_ARM_CODEBOOKS)}"
     )
 
 

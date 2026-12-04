@@ -192,6 +192,7 @@ class MoEDynamicKernelBackend:
         mxfp6_fmt_a: str | None = None,
         mxfp6_fmt_b: str | None = None,
         trellis_bits: int | None = None,
+        fc2_trellis_bits: int | None = None,
         trellis_intermediate_hadamard: bool = False,
         trellis_exact_hadamard: bool = False,
         trellis_fp32_boundary: bool = False,
@@ -205,6 +206,8 @@ class MoEDynamicKernelBackend:
         p8_fc1_tile_n: int = 128,
         p8_scale_sandwich: bool = False,
         p8_full_coupled: bool = False,
+        trellis_output_svh: bool = False,
+        trellis_broadcast_svh: bool = False,
     ):
         """Record the dynamic-kernel specialization and reject unsupported recipe
         combinations.
@@ -408,6 +411,12 @@ class MoEDynamicKernelBackend:
         elif trellis_bits is not None:
             raise ValueError("trellis_bits is only valid for w4a8_trellis")
         self.trellis_bits = 0 if trellis_bits is None else int(trellis_bits)
+        _fc2_bits = trellis_bits if fc2_trellis_bits is None else fc2_trellis_bits
+        if self.w4a8_trellis and _fc2_bits not in (2, 3, 4):
+            raise ValueError(
+                f"w4a8_trellis requires fc2_trellis_bits in {{2, 3, 4}}, got {_fc2_bits!r}"
+            )
+        self.fc2_trellis_bits = 0 if _fc2_bits is None else int(_fc2_bits)
         if trellis_intermediate_hadamard and not self.w4a8_trellis:
             raise ValueError(
                 "trellis_intermediate_hadamard requires quant_recipe='w4a8_trellis'"
@@ -453,7 +462,14 @@ class MoEDynamicKernelBackend:
                 "trellis_direct_lut precomposes the lut_e4m3 value table; it "
                 "does not apply to trellis_codebook='procedural_npk'"
             )
-        self.trellis_direct_lut = bool(trellis_direct_lut) and self.w4a8_trellis
+        self.trellis_mcg = self.w4a8_trellis and self.trellis_codebook == "mcg"
+        self.trellis_direct_lut = (
+            bool(trellis_direct_lut) and self.w4a8_trellis and not self.trellis_mcg
+        )
+        self.trellis_output_svh = bool(trellis_output_svh) and self.trellis_mcg
+        self.trellis_broadcast_svh = (
+            bool(trellis_broadcast_svh) and self.trellis_output_svh
+        )
         if trellis_bits == 5 and self.trellis_codebook != PROCEDURAL_NPK:
             raise ValueError(
                 "K5 needs the procedural_npk decode law; the lut_e4m3 value "
@@ -815,13 +831,19 @@ class MoEDynamicKernelBackend:
                 n64_repacked=self.w4a8_n64_repacked,
                 n64_tail=self.w4a8_n64_tail,
                 trellis_bits=(
-                    trellis_bits if self.w4a8_trellis and _p2_shared else None
+                    self.fc2_trellis_bits if self.w4a8_trellis and _p2_shared else None
                 ),
                 trellis_direct_lut=(self.trellis_direct_lut and _p2_shared),
                 trellis_codebook=(self.trellis_codebook if _p2_shared else LUT_E4M3),
                 trellis_scaled=(self.trellis_scaled and _p2_shared),
                 trellis_identity_boundary=(
                     self.trellis_identity_boundary and _p2_shared
+                ),
+                trellis_output_svh=(
+                    self.trellis_output_svh and self.w4a8_split_materialized
+                ),
+                trellis_broadcast_svh=(
+                    self.trellis_broadcast_svh and self.w4a8_split_materialized
                 ),
             )
         owner = self._owner_phase_kernels(

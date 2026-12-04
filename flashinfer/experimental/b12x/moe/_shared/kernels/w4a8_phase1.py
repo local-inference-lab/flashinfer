@@ -292,12 +292,15 @@ class W4A8MaterializedPhase1Kernel:
         # Direct-LUT decode gathers each byte from the rate-indexed 192 KiB
         # global table instead of reading a 4 KiB shared value table; the
         # shared region is then not allocated.
-        self.trellis_direct_lut = bool(trellis_direct_lut) and self.w4a8_trellis
         self.trellis_codebook = normalize_w4a8_arm_codebook(trellis_codebook)
         if self.trellis_codebook != LUT_E4M3 and not self.w4a8_trellis:
             raise ValueError(
                 f"trellis_codebook={self.trellis_codebook!r} requires a trellis payload"
             )
+        self.trellis_mcg = self.w4a8_trellis and self.trellis_codebook == "mcg"
+        self.trellis_direct_lut = (
+            bool(trellis_direct_lut) and self.w4a8_trellis and not self.trellis_mcg
+        )
         if self.trellis_codebook == PROCEDURAL_NPK and self.trellis_direct_lut:
             raise ValueError(
                 "trellis_direct_lut precomposes the lut_e4m3 value table; it "
@@ -325,9 +328,9 @@ class W4A8MaterializedPhase1Kernel:
             raise ValueError("trellis_identity_boundary requires a trellis payload")
         if self.trellis_identity_boundary and self.trellis_intermediate_hadamard:
             raise ValueError("identity and coupled trellis boundaries are exclusive")
-        # Only the lut_e4m3 arm reads the 4 KiB value table; procedural_npk
-        # decodes in registers, so its specialization neither stages the table
-        # nor reserves the shared-memory region for it.
+        # Only the lut_e4m3 arm reads the 4 KiB value table; procedural_npk and
+        # mcg decode in registers, so their specializations neither stage the
+        # table nor reserve the shared-memory region for it.
         self.w4a8_trellis_lut = (
             self.w4a8_trellis
             and self.trellis_codebook == LUT_E4M3
@@ -342,9 +345,9 @@ class W4A8MaterializedPhase1Kernel:
     def _trellis_pair_words(self, smem_base, lane, base0, base1, ia, ib, s2, lut_addr):
         """Decode the two N16 windows of one K32 step from the staged B ring.
 
-        This is the value-table law. A codebook with its own decoder overrides
-        the hook (``procedural_npk`` decodes in registers and lives in the P8
-        package); ``__init__`` refuses that id here.
+        This is the value-table / MCG law. A codebook with its own decoder
+        overrides the hook (``procedural_npk`` decodes in registers and lives
+        in the P8 package); ``__init__`` refuses that id here.
         """
         if cutlass.const_expr(self.trellis_operands_per_symbol == 2):
             from b12x.moe._shared.p8.kernels.npk_decode import (
@@ -374,6 +377,7 @@ class W4A8MaterializedPhase1Kernel:
             lut_addr,
             not self.trellis_direct_lut,
             self.trellis_direct_lut,
+            self.trellis_mcg,
         )
 
     @property
