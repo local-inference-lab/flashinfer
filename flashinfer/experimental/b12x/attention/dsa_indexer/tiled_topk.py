@@ -697,7 +697,7 @@ class DSATiledTopkKernel:
         if not cutlass.const_expr(self.zero_row_start):
             row_start = Int32(row_starts[data_bid])
         length = Int32(lengths[data_bid])
-        if input_extent > Int32(0):
+        if input_extent > Int32(0) and length >= Int32(0):
             row_end = row_start + length
             clipped_start = row_start
             if clipped_start < input_index_offset:
@@ -797,7 +797,7 @@ class DSATiledTopkKernel:
 
         need_radix = total_len > topk_static
 
-        if not need_radix:
+        if (not need_radix) and (length >= Int32(0)):
             i = Int32(tx)
             while i < topk_static:
                 is_valid = i < total_len

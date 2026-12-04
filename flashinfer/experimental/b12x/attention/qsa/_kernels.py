@@ -668,43 +668,53 @@ def _score_representatives_tiled_kernel(
     BLOCK_D: tl.constexpr = max(16, triton.next_power_of_2(INDEX_HEAD_DIM))
     rows = tl.program_id(0) * TILE_ROWS + tl.arange(0, TILE_ROWS)
     row_mask = rows < num_rows
-    request = tl.load(request_ids + rows, mask=row_mask, other=-1).to(tl.int64)
-    position = tl.load(query_positions + rows, mask=row_mask, other=0).to(tl.int64)
-    real_request = request >= 0
-    sequence_length = tl.load(
-        sequence_lengths + request,
-        mask=real_request,
-        other=0,
-    ).to(tl.int64)
-    global_eligible = tl.minimum(
-        (position + 1) // COMPRESS_RATIO,
-        sequence_length // COMPRESS_RATIO,
-    )
-    if DCP_SIZE == 1:
-        eligible = global_eligible
-    else:
-        group_interleave = CP_INTERLEAVE // COMPRESS_RATIO
-        dcp_round = DCP_SIZE * group_interleave
-        complete_rounds = global_eligible // dcp_round
-        remainder = global_eligible - complete_rounds * dcp_round
-        rank_remainder = tl.minimum(
-            tl.maximum(remainder - DCP_RANK * group_interleave, 0),
-            group_interleave,
+    if GROUP_OFFSET == 0:
+        request = tl.load(request_ids + rows, mask=row_mask, other=-1).to(tl.int64)
+        position = tl.load(query_positions + rows, mask=row_mask, other=0).to(tl.int64)
+        real_request = request >= 0
+        sequence_length = tl.load(
+            sequence_lengths + request,
+            mask=real_request,
+            other=0,
+        ).to(tl.int64)
+        global_eligible = tl.minimum(
+            (position + 1) // COMPRESS_RATIO,
+            sequence_length // COMPRESS_RATIO,
         )
-        eligible = complete_rounds * group_interleave + rank_remainder
-    eligible = tl.minimum(eligible, MAX_GROUPS)
-    eligible = tl.where(real_request, eligible, 0)
-    carry_count = tl.minimum(tl.minimum(eligible, GROUP_OFFSET), GROUP_BUDGET)
-    chunk_eligible = tl.minimum(tl.maximum(eligible - GROUP_OFFSET, 0), GROUP_COUNT)
-    if tl.program_id(1) == 0:
-        tl.store(eligible_counts + rows, eligible, mask=row_mask)
-        tl.store(merge_lengths + rows, carry_count + chunk_eligible, mask=row_mask)
+        if DCP_SIZE == 1:
+            eligible = global_eligible
+        else:
+            group_interleave = CP_INTERLEAVE // COMPRESS_RATIO
+            dcp_round = DCP_SIZE * group_interleave
+            complete_rounds = global_eligible // dcp_round
+            remainder = global_eligible - complete_rounds * dcp_round
+            rank_remainder = tl.minimum(
+                tl.maximum(remainder - DCP_RANK * group_interleave, 0),
+                group_interleave,
+            )
+            eligible = complete_rounds * group_interleave + rank_remainder
+        eligible = tl.minimum(eligible, MAX_GROUPS)
+        eligible = tl.where(real_request, eligible, 0)
+        carry_count = tl.zeros((TILE_ROWS,), dtype=tl.int64)
+        chunk_eligible = tl.minimum(eligible, GROUP_COUNT)
+        if tl.program_id(1) == 0:
+            tl.store(eligible_counts + rows, eligible, mask=row_mask)
+            tl.store(merge_lengths + rows, chunk_eligible, mask=row_mask)
+    else:
+        eligible = tl.load(eligible_counts + rows, mask=row_mask, other=0).to(tl.int64)
+        carry_count = tl.minimum(tl.minimum(eligible, GROUP_OFFSET), GROUP_BUDGET)
+        chunk_eligible = tl.minimum(tl.maximum(eligible - GROUP_OFFSET, 0), GROUP_COUNT)
+        if tl.program_id(1) == 0:
+            merge_len = tl.where(chunk_eligible > 0, carry_count + chunk_eligible, -1)
+            tl.store(merge_lengths + rows, merge_len, mask=row_mask)
     first_local = tl.program_id(1) * (BLOCK_G * GROUP_TILES)
     # Selection reads only each row's first merge_lengths columns, so groups
     # past a row's eligible count are neither scored nor stored.
     remaining = row_mask & (chunk_eligible > first_local)
     if tl.max(remaining.to(tl.int32), axis=0) == 0:
         return
+    if GROUP_OFFSET != 0:
+        request = tl.load(request_ids + rows, mask=row_mask, other=-1).to(tl.int64)
     dims = tl.arange(0, BLOCK_D)
     lanes = tl.arange(0, TILE_ROWS * HEADS_PADDED)
     query_rows = tl.program_id(0) * TILE_ROWS + lanes // HEADS_PADDED
@@ -775,8 +785,10 @@ def _stage_topk_carry_kernel(
     BLOCK_K: tl.constexpr,
 ):
     row = tl.program_id(0)
-    columns = tl.arange(0, BLOCK_K)
     eligible = tl.load(eligible_counts + row)
+    if eligible <= GROUP_OFFSET:
+        return
+    columns = tl.arange(0, BLOCK_K)
     carry_count = tl.minimum(tl.minimum(eligible, GROUP_OFFSET), GROUP_BUDGET)
     values = tl.load(
         prior_values + row * GROUP_BUDGET + columns,
@@ -834,10 +846,13 @@ def _copy_stable_topk_kernel(
     stable_ids,
     topk_values,
     topk_ids,
+    merge_lengths,
     GROUP_BUDGET: tl.constexpr,
     BLOCK_K: tl.constexpr,
 ):
     row = tl.program_id(0)
+    if tl.load(merge_lengths + row) < 0:
+        return
     columns = tl.arange(0, BLOCK_K)
     mask = columns < GROUP_BUDGET
     values = tl.load(
@@ -1488,6 +1503,7 @@ def launch_stabilize_topk(
     greater_totals: torch.Tensor,
     group_offset: int,
     group_budget: int,
+    radix_topk_values: torch.Tensor | None = None,
 ) -> None:
     """Make threshold ties exact and stable by retaining lower group IDs."""
     rows = int(scores.shape[0])
@@ -1503,7 +1519,7 @@ def launch_stabilize_topk(
         merge_lengths=merge_lengths,
         prior_ids=prior_ids,
         eligible_counts=eligible_counts,
-        topk_values=topk_values,
+        topk_values=topk_values if radix_topk_values is None else radix_topk_values,
         stable_values=stable_values,
         stable_ids=stable_ids,
         group_offset=group_offset,
@@ -1519,6 +1535,7 @@ def launch_stabilize_topk(
         stable_ids,
         topk_values,
         topk_group_ids,
+        merge_lengths,
         GROUP_BUDGET=int(group_budget),
         BLOCK_K=block_k,
         num_warps=8,

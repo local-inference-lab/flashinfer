@@ -56,7 +56,9 @@ class StableSelectionKernel:
         score_base = row.to(Int64) * stride
         length = lengths[row].to(Int32)
         selected = cutlass.min(length, Int32(self.budget))
-        if length <= self.budget:
+        if length < Int32(0):
+            pass
+        elif length <= self.budget:
             carry = cutlass.min(
                 cutlass.min(eligible[row].to(Int32), group_offset), Int32(self.budget)
             )
