@@ -961,6 +961,11 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
         my_sfb_word_base: Int64,
         k64_slice: Int32,
         stage: Int32,
+        csf_bounds=None,
+        csf_vo=None,
+        csf_base_word=None,
+        csf_sec=None,
+        csf_row_group=None,
     ):
         a_stage_base = (
             smem_base
@@ -1025,9 +1030,25 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
                         + Int32(self.coop_gate_sfb_offset)
                         + (p_half << Int32(9))
                     )
-                    csf_expert = (my_sfb_word_base >> Int64(32)).to(Int32)
+                    csf_expert = ((my_sfb_word_base >> Int64(32)) & Int64(0xFFFF)).to(Int32)
                     csf_group = (
                         (my_sfb_word_base & Int64(0xFFFFFFFF)).to(Int32) + k128_idx
+                    )
+                    cached_bounds = None
+                    if cutlass.const_expr(csf_bounds is not None):
+                        bf, be = Uint32(0), Uint32(0)
+                        k128_lane = k128_idx & Int32(31)
+                        k128_chunk = k128_idx >> Int32(5)
+                        for chunk in cutlass.range_constexpr(cute.size(csf_bounds, mode=[0])):
+                            sf = cute.arch.shuffle_sync(csf_bounds[chunk, 0], k128_lane)
+                            se = cute.arch.shuffle_sync(csf_bounds[chunk, 1], k128_lane)
+                            if k128_chunk == Int32(chunk):
+                                bf, be = sf, se
+                        cached_bounds = (bf, be)
+                    coords = (
+                        (csf_sec, csf_row_group, k128_idx)
+                        if cutlass.const_expr(csf_sec is not None and csf_row_group is not None)
+                        else None
                     )
                     self.csf_reader.stage_compressed(
                         w13_sfb_rp.iterator,
@@ -1040,6 +1061,10 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
                             assumed_align=16,
                         ),
                         h_tid,
+                        bounds=cached_bounds,
+                        value_offset=csf_vo,
+                        base_word=csf_base_word,
+                        coordinates=coords,
                     )
                 else:
                     sfb_k_off = Int64(k128_idx << Int32(8))
@@ -1109,6 +1134,41 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
         my_raw_b0 = raw_b0_base + p_half * Int32(self.coop_b_proj_bytes)
         my_raw_b1 = raw_b1_base + p_half * Int32(self.coop_b_proj_bytes)
 
+        csf_bounds = None
+        csf_vo = None
+        csf_base_word = None
+        csf_sec = None
+        csf_row_group = None
+        if cutlass.const_expr(self.csf_inline):
+            csf_expert = ((my_sfb_word_base >> Int64(32)) & Int64(0xFFFF)).to(Int32)
+            csf_row_group = (my_sfb_word_base >> Int64(48)).to(Int32)
+            csf_sec = Int32(1) - p_half
+            csf_src_exp = csf_expert * Int32(self.csf_reader.plane.sections) + csf_sec
+            csf_n_chunks = (self.csf_reader.plane.storage.column_groups + 31) // 32
+            csf_bounds = cute.make_rmem_tensor(cute.make_layout((csf_n_chunks, 2)), Uint32)
+            csf_vo = Int64(0)
+            csf_base_word = Uint32(0)
+            if h_tid < Int32(32):
+                csf_vo = self.csf_reader.plane.group_value_offset(
+                    w13_sfb_rp.iterator, coherent=self.csf_reader.coherent
+                )
+                csf_base_word = self.csf_reader.prefetch_row_bases(
+                    w13_sfb_rp.iterator, csf_src_exp, csf_row_group, h_tid
+                )
+                csf_storage_u8 = cute.recast_ptr(w13_sfb_rp.iterator, dtype=cutlass.Uint8)
+                for chunk in cutlass.range_constexpr(csf_n_chunks):
+                    col = h_tid + Int32(chunk * 32)
+                    if col < Int32(self.csf_reader.plane.storage.column_groups):
+                        grp = (
+                            csf_row_group * Int32(self.csf_reader.plane.storage.column_groups)
+                            + col
+                        )
+                        bf, be = self.csf_reader.plane.group_record_bounds(
+                            csf_storage_u8, csf_src_exp, grp, coherent=self.csf_reader.coherent
+                        )
+                        csf_bounds[chunk, 0] = bf
+                        csf_bounds[chunk, 1] = be
+
         # Prologue G0: asfa[0](k64=0) + raw_b[0](k32=0)
         self._stage_asfa_slice(
             packed_a_u32, scale_storage, w13_sfb_rp, smem_base,
@@ -1116,6 +1176,7 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
             tok_w0, tok_w1, tok_w2, tok_w3, tok_sf,
             a_smem0, a_smem1, a_smem2, a_smem3,
             my_sfb_word_base, Int32(0), Int32(0),
+            csf_bounds, csf_vo, csf_base_word, csf_sec, csf_row_group,
         )
         w4a8_stage_trellis_b_tile_fixed_rate(
             w13_rp, my_raw_b0, my_b_tile_base, tr_k16_stride,
@@ -1131,6 +1192,7 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
                 tok_w0, tok_w1, tok_w2, tok_w3, tok_sf,
                 a_smem0, a_smem1, a_smem2, a_smem3,
                 my_sfb_word_base, Int32(1), Int32(1),
+                csf_bounds, csf_vo, csf_base_word, csf_sec, csf_row_group,
             )
         w4a8_stage_trellis_b_tile_fixed_rate(
             w13_rp, my_raw_b1,
@@ -1168,23 +1230,9 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
                             assumed_align=16,
                         ),
                         h_tid,
+                        value_offset=csf_vo,
+                        base_word=csf_base_word,
                     )
-
-            if k64_slice >= Int32(1):
-                _p8_bar_sync(3, 384)
-
-            ga0, gb0, gc0, gd0 = w4a8_trellis_prefetch_pair_u32(
-                raw_b0_base, b0_own, b0_snd, ia, ib
-            )
-            ga1, gb1, gc1, gd1 = w4a8_trellis_prefetch_pair_u32(
-                raw_b0_base, b1_own, b1_snd, ia, ib
-            )
-            ua0, ub0, uc0, ud0 = w4a8_trellis_prefetch_pair_u32(
-                raw_b0_base + Int32(self.coop_b_proj_bytes), b0_own, b0_snd, ia, ib
-            )
-            ua1, ub1, uc1, ud1 = w4a8_trellis_prefetch_pair_u32(
-                raw_b0_base + Int32(self.coop_b_proj_bytes), b1_own, b1_snd, ia, ib
-            )
 
             dec0 = smem_base + Int32(self.coop_dec_b_start)
             if cutlass.const_expr(
@@ -1197,23 +1245,51 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
                     )
                 )
             ):
+                ga0, gb0, gc0, gd0 = w4a8_trellis_prefetch_pair_u32(
+                    raw_b0_base, b0_own, b0_snd, ia, ib
+                )
+                ga1, gb1, gc1, gd1 = w4a8_trellis_prefetch_pair_u32(
+                    raw_b0_base, b1_own, b1_snd, ia, ib
+                )
+                ua0, ub0, uc0, ud0 = w4a8_trellis_prefetch_pair_u32(
+                    raw_b0_base + Int32(self.coop_b_proj_bytes), b0_own, b0_snd, ia, ib
+                )
+                ua1, ub1, uc1, ud1 = w4a8_trellis_prefetch_pair_u32(
+                    raw_b0_base + Int32(self.coop_b_proj_bytes), b1_own, b1_snd, ia, ib
+                )
                 g0_p0, g0_p1 = w4a8_trellis_decode_prefetched_fixed_rate_e2m1_packed(
                     ga0, gb0, gc0, gd0, lane, s2, s2_b, from_hi, rate_code_const
                 )
-                _p8_st_shared_v2_u32(dec0 + dec_p0, g0_p0, g0_p1)
                 g1_p0, g1_p1 = w4a8_trellis_decode_prefetched_fixed_rate_e2m1_packed(
                     ga1, gb1, gc1, gd1, lane, s2, s2_b, from_hi, rate_code_const
                 )
-                _p8_st_shared_v2_u32(dec0 + dec_p1, g1_p0, g1_p1)
                 u0_p0, u0_p1 = w4a8_trellis_decode_prefetched_fixed_rate_e2m1_packed(
                     ua0, ub0, uc0, ud0, lane, s2, s2_b, from_hi, rate_code_const
                 )
-                _p8_st_shared_v2_u32(dec0 + Int32(4096) + dec_p0, u0_p0, u0_p1)
                 u1_p0, u1_p1 = w4a8_trellis_decode_prefetched_fixed_rate_e2m1_packed(
                     ua1, ub1, uc1, ud1, lane, s2, s2_b, from_hi, rate_code_const
                 )
+                if k64_slice >= Int32(1):
+                    _p8_bar_sync(3, 384)
+                _p8_st_shared_v2_u32(dec0 + dec_p0, g0_p0, g0_p1)
+                _p8_st_shared_v2_u32(dec0 + dec_p1, g1_p0, g1_p1)
+                _p8_st_shared_v2_u32(dec0 + Int32(4096) + dec_p0, u0_p0, u0_p1)
                 _p8_st_shared_v2_u32(dec0 + Int32(4096) + dec_p1, u1_p0, u1_p1)
             else:
+                if k64_slice >= Int32(1):
+                    _p8_bar_sync(3, 384)
+                ga0, gb0, gc0, gd0 = w4a8_trellis_prefetch_pair_u32(
+                    raw_b0_base, b0_own, b0_snd, ia, ib
+                )
+                ga1, gb1, gc1, gd1 = w4a8_trellis_prefetch_pair_u32(
+                    raw_b0_base, b1_own, b1_snd, ia, ib
+                )
+                ua0, ub0, uc0, ud0 = w4a8_trellis_prefetch_pair_u32(
+                    raw_b0_base + Int32(self.coop_b_proj_bytes), b0_own, b0_snd, ia, ib
+                )
+                ua1, ub1, uc1, ud1 = w4a8_trellis_prefetch_pair_u32(
+                    raw_b0_base + Int32(self.coop_b_proj_bytes), b1_own, b1_snd, ia, ib
+                )
                 g0_0, g0_1, g0_2, g0_3 = w4a8_trellis_decode_prefetched_fixed_rate(
                     ga0, gb0, gc0, gd0, lane, s2, s2_b, from_hi, rate_code_const
                 , alphabet=self.trellis_alphabet)
@@ -1234,7 +1310,8 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
 
             if k64_slice >= Int32(1):
                 _p8_bar_sync(4, 384)
-            _p8_bar_sync(5, 128)
+            else:
+                _p8_bar_sync(5, 128)
 
             next_slice = k64_slice + Int32(1)
             if next_slice < input_k64_tiles:
@@ -1245,6 +1322,7 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
                         tok_w0, tok_w1, tok_w2, tok_w3, tok_sf,
                         a_smem0, a_smem1, a_smem2, a_smem3,
                         my_sfb_word_base, next_slice, next_slice & Int32(1),
+                        csf_bounds, csf_vo, csf_base_word, csf_sec, csf_row_group,
                     )
                 w4a8_stage_trellis_b_tile_fixed_rate(
                     w13_rp, my_raw_b0,
@@ -1613,7 +1691,11 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
                     sec_id * Int32(self.csf_reader.plane.storage.groups)
                     + output_tile * Int32(self.csf_reader.plane.storage.column_groups)
                 )
-                my_sfb_word_base = (Int64(expert_idx) << Int64(32)) | Int64(base_grp)
+                my_sfb_word_base = (
+                    (Int64(output_tile) << Int64(48))
+                    | (Int64(expert_idx) << Int64(32))
+                    | Int64(base_grp)
+                )
             else:
                 sfb_tile = output_tile + intermediate_tiles
                 if p_half != Int32(0):
@@ -1750,6 +1832,11 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
         my_sfb_word_base: Int64,
         k64_slice: Int32,
         stage: Int32,
+        csf_bounds=None,
+        csf_vo=None,
+        csf_base_word=None,
+        csf_sec=None,
+        csf_row_group=None,
     ):
         a_stage_base = (
             smem_base
@@ -1812,9 +1899,25 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
                         + Int32(self.coop_gate_sfb_offset)
                         + (p_proj << Int32(9))
                     )
-                    csf_expert = (my_sfb_word_base >> Int64(32)).to(Int32)
+                    csf_expert = ((my_sfb_word_base >> Int64(32)) & Int64(0xFFFF)).to(Int32)
                     csf_group = (
                         (my_sfb_word_base & Int64(0xFFFFFFFF)).to(Int32) + k128_idx
+                    )
+                    cached_bounds = None
+                    if cutlass.const_expr(csf_bounds is not None):
+                        bf, be = Uint32(0), Uint32(0)
+                        k128_lane = k128_idx & Int32(31)
+                        k128_chunk = k128_idx >> Int32(5)
+                        for chunk in cutlass.range_constexpr(cute.size(csf_bounds, mode=[0])):
+                            sf = cute.arch.shuffle_sync(csf_bounds[chunk, 0], k128_lane)
+                            se = cute.arch.shuffle_sync(csf_bounds[chunk, 1], k128_lane)
+                            if k128_chunk == Int32(chunk):
+                                bf, be = sf, se
+                        cached_bounds = (bf, be)
+                    coords = (
+                        (csf_sec, csf_row_group, k128_idx)
+                        if cutlass.const_expr(csf_sec is not None and csf_row_group is not None)
+                        else None
                     )
                     self.csf_reader.stage_compressed(
                         w13_sfb_rp.iterator,
@@ -1827,6 +1930,10 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
                             assumed_align=16,
                         ),
                         proj_tid,
+                        bounds=cached_bounds,
+                        value_offset=csf_vo,
+                        base_word=csf_base_word,
+                        coordinates=coords,
                     )
                 else:
                     sfb_k_off = Int64(k128_idx << Int32(8))
@@ -1897,12 +2004,48 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
         my_raw_b0 = raw_b0_base + p_proj * Int32(self.coop_b_proj_bytes)
         my_raw_b1 = raw_b1_base + p_proj * Int32(self.coop_b_proj_bytes)
 
+        csf_bounds = None
+        csf_vo = None
+        csf_base_word = None
+        csf_sec = None
+        csf_row_group = None
+        if cutlass.const_expr(self.csf_inline):
+            csf_expert = ((my_sfb_word_base >> Int64(32)) & Int64(0xFFFF)).to(Int32)
+            csf_row_group = (my_sfb_word_base >> Int64(48)).to(Int32)
+            csf_sec = Int32(1) - p_proj
+            csf_src_exp = csf_expert * Int32(self.csf_reader.plane.sections) + csf_sec
+            csf_n_chunks = (self.csf_reader.plane.storage.column_groups + 31) // 32
+            csf_bounds = cute.make_rmem_tensor(cute.make_layout((csf_n_chunks, 2)), Uint32)
+            csf_vo = Int64(0)
+            csf_base_word = Uint32(0)
+            if proj_tid < Int32(32):
+                csf_vo = self.csf_reader.plane.group_value_offset(
+                    w13_sfb_rp.iterator, coherent=self.csf_reader.coherent
+                )
+                csf_base_word = self.csf_reader.prefetch_row_bases(
+                    w13_sfb_rp.iterator, csf_src_exp, csf_row_group, proj_tid
+                )
+                csf_storage_u8 = cute.recast_ptr(w13_sfb_rp.iterator, dtype=cutlass.Uint8)
+                for chunk in cutlass.range_constexpr(csf_n_chunks):
+                    col = proj_tid + Int32(chunk * 32)
+                    if col < Int32(self.csf_reader.plane.storage.column_groups):
+                        grp = (
+                            csf_row_group * Int32(self.csf_reader.plane.storage.column_groups)
+                            + col
+                        )
+                        bf, be = self.csf_reader.plane.group_record_bounds(
+                            csf_storage_u8, csf_src_exp, grp, coherent=self.csf_reader.coherent
+                        )
+                        csf_bounds[chunk, 0] = bf
+                        csf_bounds[chunk, 1] = be
+
         self._stage_asfa_slice_m64(
             packed_a_u32, scale_storage, w13_sfb_rp, smem_base,
             ptid, p_proj, proj_tid, valid0,
             tok_w0, tok_w1, tok_w2, tok_w3, tok_sf,
             a_smem0, a_smem1, a_smem2, a_smem3,
             my_sfb_word_base, Int32(0), Int32(0),
+            csf_bounds, csf_vo, csf_base_word, csf_sec, csf_row_group,
         )
         w4a8_stage_trellis_b_tile_fixed_rate(
             w13_rp, my_raw_b0, my_b_tile_base, tr_k16_stride,
@@ -1917,6 +2060,7 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
                 tok_w0, tok_w1, tok_w2, tok_w3, tok_sf,
                 a_smem0, a_smem1, a_smem2, a_smem3,
                 my_sfb_word_base, Int32(1), Int32(1),
+                csf_bounds, csf_vo, csf_base_word, csf_sec, csf_row_group,
             )
         w4a8_stage_trellis_b_tile_fixed_rate(
             w13_rp, my_raw_b1,
@@ -1929,7 +2073,10 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
         while k64_slice < input_k64_tiles:
             cute.arch.cp_async_wait_group(1)
             cute.arch.fence_proxy("async.shared", space="cta")
-            _p8_bar_sync(5, 256)
+            if p_proj == Int32(0):
+                _p8_bar_sync(5, 128)
+            else:
+                _p8_bar_sync(8, 128)
             if cutlass.const_expr(self.csf_inline):
                 if (k64_slice & Int32(1)) == Int32(0) and proj_tid < Int32(32):
                     k128_cur = k64_slice >> Int32(1)
@@ -1953,17 +2100,10 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
                             assumed_align=16,
                         ),
                         proj_tid,
+                        value_offset=csf_vo,
+                        base_word=csf_base_word,
                     )
 
-            if k64_slice >= Int32(1):
-                _p8_bar_sync(3, 384)
-
-            pa0, pb0, pc0, pd0 = w4a8_trellis_prefetch_pair_u32(
-                my_raw_b0, b0_own, b0_snd, ia, ib
-            )
-            pa1, pb1, pc1, pd1 = w4a8_trellis_prefetch_pair_u32(
-                my_raw_b0, b1_own, b1_snd, ia, ib
-            )
             dec0 = smem_base + Int32(self.coop_dec_b_start)
             if cutlass.const_expr(
                 bool(self.per_expert_rates)
@@ -1975,15 +2115,31 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
                     )
                 )
             ):
+                pa0, pb0, pc0, pd0 = w4a8_trellis_prefetch_pair_u32(
+                    my_raw_b0, b0_own, b0_snd, ia, ib
+                )
+                pa1, pb1, pc1, pd1 = w4a8_trellis_prefetch_pair_u32(
+                    my_raw_b0, b1_own, b1_snd, ia, ib
+                )
                 d0_p0, d0_p1 = w4a8_trellis_decode_prefetched_fixed_rate_e2m1_packed(
                     pa0, pb0, pc0, pd0, lane, s2, s2_b, from_hi, rate_code_const
                 )
-                _p8_st_shared_v2_u32(dec0 + dec_p0, d0_p0, d0_p1)
                 d1_p0, d1_p1 = w4a8_trellis_decode_prefetched_fixed_rate_e2m1_packed(
                     pa1, pb1, pc1, pd1, lane, s2, s2_b, from_hi, rate_code_const
                 )
+                if k64_slice >= Int32(1):
+                    _p8_bar_sync(3, 384)
+                _p8_st_shared_v2_u32(dec0 + dec_p0, d0_p0, d0_p1)
                 _p8_st_shared_v2_u32(dec0 + dec_p1, d1_p0, d1_p1)
             else:
+                if k64_slice >= Int32(1):
+                    _p8_bar_sync(3, 384)
+                pa0, pb0, pc0, pd0 = w4a8_trellis_prefetch_pair_u32(
+                    my_raw_b0, b0_own, b0_snd, ia, ib
+                )
+                pa1, pb1, pc1, pd1 = w4a8_trellis_prefetch_pair_u32(
+                    my_raw_b0, b1_own, b1_snd, ia, ib
+                )
                 d0_0, d0_1, d0_2, d0_3 = w4a8_trellis_decode_prefetched_fixed_rate(
                     pa0, pb0, pc0, pd0, lane, s2, s2_b, from_hi, rate_code_const
                 , alphabet=self.trellis_alphabet)
@@ -1996,7 +2152,11 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
 
             if k64_slice >= Int32(1):
                 _p8_bar_sync(4, 384)
-            _p8_bar_sync(5, 256)
+            else:
+                if p_proj == Int32(0):
+                    _p8_bar_sync(5, 128)
+                else:
+                    _p8_bar_sync(8, 128)
 
             next_slice = k64_slice + Int32(1)
             if next_slice < input_k64_tiles:
@@ -2007,6 +2167,7 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
                         tok_w0, tok_w1, tok_w2, tok_w3, tok_sf,
                         a_smem0, a_smem1, a_smem2, a_smem3,
                         my_sfb_word_base, next_slice, next_slice & Int32(1),
+                        csf_bounds, csf_vo, csf_base_word, csf_sec, csf_row_group,
                     )
                 w4a8_stage_trellis_b_tile_fixed_rate(
                     w13_rp, my_raw_b0,
@@ -2017,7 +2178,10 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
 
             cute.arch.cp_async_wait_group(1)
             cute.arch.fence_proxy("async.shared", space="cta")
-            _p8_bar_sync(5, 256)
+            if p_proj == Int32(0):
+                _p8_bar_sync(5, 128)
+            else:
+                _p8_bar_sync(8, 128)
 
             pa0, pb0, pc0, pd0 = w4a8_trellis_prefetch_pair_u32(
                 my_raw_b1, b0_own, b0_snd, ia, ib
@@ -2055,7 +2219,10 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
                 _p8_st_shared_v4_u32(dec1 + dec_p1, d1_0, d1_1, d1_2, d1_3)
             _p8_bar_arrive(2, 384)
 
-            _p8_bar_sync(5, 256)
+            if p_proj == Int32(0):
+                _p8_bar_sync(5, 128)
+            else:
+                _p8_bar_sync(8, 128)
             if next_slice < input_k64_tiles:
                 w4a8_stage_trellis_b_tile_fixed_rate(
                     w13_rp, my_raw_b1,
@@ -2330,7 +2497,11 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
                     sec_id * Int32(self.csf_reader.plane.storage.groups)
                     + output_tile * Int32(self.csf_reader.plane.storage.column_groups)
                 )
-                my_sfb_word_base = (Int64(expert_idx) << Int64(32)) | Int64(base_grp)
+                my_sfb_word_base = (
+                    (Int64(output_tile) << Int64(48))
+                    | (Int64(expert_idx) << Int64(32))
+                    | Int64(base_grp)
+                )
             else:
                 sfb_tile = output_tile + intermediate_tiles
                 if p_proj != Int32(0):
