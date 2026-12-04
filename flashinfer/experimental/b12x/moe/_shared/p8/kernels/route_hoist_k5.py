@@ -1219,6 +1219,9 @@ class P8H128NarrowFC1Kernel(P8W4A8MaterializedPhase1Kernel):
             csf_base_word = self.csf_reader.prefetch_row_bases(
                 w13_sfb_rp.iterator, csf_sec_expert, output_tile, lane
             )
+            csf_bounds = self.csf_reader.prefetch_column_bounds(
+                w13_sfb_rp.iterator, csf_sec_expert, output_tile
+            )
         num_slices = k_end - k_start
         self._stage_slice_fixed_rate(
             packed_a_u32,
@@ -1363,6 +1366,8 @@ class P8H128NarrowFC1Kernel(P8W4A8MaterializedPhase1Kernel):
                                 assumed_align=16,
                             ),
                             lane,
+                            value_offset=csf_value_offset,
+                            base_word=csf_base_word,
                         )
                     elif warp_idx == Int32(1):
                         up_grp = output_tile * cg_csf + k128_cur
@@ -1376,6 +1381,8 @@ class P8H128NarrowFC1Kernel(P8W4A8MaterializedPhase1Kernel):
                                 assumed_align=16,
                             ),
                             lane,
+                            value_offset=csf_value_offset,
+                            base_word=csf_base_word,
                         )
                     cute.arch.sync_threads()
             scale_shift = Uint32(k64_slice & Int32(1)) * Uint32(16)
