@@ -56,6 +56,8 @@ from b12x.moe._shared.kernels.w4a8_trellis_decode import (
     _w4a8_trellis_lane_geom,
 )
 from b12x.moe._shared.p8.kernels.npk_decode import (
+    _p8_cp_async4_l2_evict_first,
+    _p8_create_l2_evict_first_policy,
     w4a8_stage_trellis_b_tile_fixed_rate,
     w4a8_trellis_decode_prefetched_fixed_rate,
     w4a8_trellis_decode_prefetched_fixed_rate_e2m1_packed,
@@ -415,8 +417,9 @@ def _p8_fc2_stage_trellis_b_n64_fixed_rate(
     tcnt: cutlass.Constexpr[int],
     k16_rows: cutlass.Constexpr[int],
 ):
-    """Stage N=64 (4 N16-tiles/row) compact trellis B tiles via 16B cp.async4."""
+    """Stage N=64 (4 N16-tiles/row) compact trellis B tiles via L2::evict_first 16B cp.async4."""
 
+    l2_policy = _p8_create_l2_evict_first_policy()
     span_chunks = int(tile_u32_const)
     transfers = int(k16_rows) * span_chunks
     for i in cutlass.range_constexpr((transfers + int(tcnt) - 1) // int(tcnt)):
@@ -442,9 +445,10 @@ def _p8_fc2_stage_trellis_b_n64_fixed_rate(
                 + Int64(k16_local) * Int64(k16_stride_u32)
                 + Int64(chunk << Int32(2))
             )
-            cp_async4_shared_global(
+            _p8_cp_async4_l2_evict_first(
                 smem_base + (idx << Int32(4)),
                 get_ptr_as_int64(tr_u32, src),
+                l2_policy,
             )
         elif idx < Int32(transfers):
             if cutlass.const_expr(span_chunks == 16):
@@ -467,9 +471,10 @@ def _p8_fc2_stage_trellis_b_n64_fixed_rate(
                 + Int64(k16_local) * Int64(k16_stride_u32)
                 + Int64(chunk << Int32(2))
             )
-            cp_async4_shared_global(
+            _p8_cp_async4_l2_evict_first(
                 smem_base + (idx << Int32(4)),
                 get_ptr_as_int64(tr_u32, src),
+                l2_policy,
             )
 
 
@@ -4424,7 +4429,7 @@ class P8CoupledPrefillFC2Kernel(P8SmallMPhase2Kernel):
             )
             nt = b1 - b0
             if cutlass.const_expr(self.cold_m16_kernel is not None):
-                if (nt & Int32(1)) != Int32(0):
+                if nt == Int32(1):
                     if (
                         task_valid_rows[
                             (b1 - Int32(1)) * intermediate_tiles

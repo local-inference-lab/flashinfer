@@ -17,7 +17,7 @@ from __future__ import annotations
 import cutlass
 import cutlass.cute as cute
 from cutlass._mlir.dialects import llvm
-from cutlass.cutlass_dsl import Int32, Int64, T, Uint32, dsl_user_op
+from cutlass.cutlass_dsl import Int32, Int64, T, Uint32, Uint64, dsl_user_op
 
 from b12x._lib.intrinsics.atomics import ld_shared_u32
 from b12x._lib.intrinsics.constants import _TRELLIS_MASK, _TRELLIS_MCG, _TRELLIS_OR
@@ -850,6 +850,46 @@ def w4a8_trellis_pair_words_fixed_rate(
     return own_lo, peer_lo, own_hi, peer_hi
 
 
+@dsl_user_op
+def _p8_create_l2_evict_first_policy(*, loc=None, ip=None) -> Uint64:
+    """Create L2::evict_first cache policy for streaming weight tiles (pure/hoistable)."""
+    return Uint64(
+        llvm.inline_asm(
+            T.i64(),
+            [],
+            "createpolicy.fractional.L2::evict_first.b64 $0, 1.0;",
+            "=l",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def _p8_cp_async4_l2_evict_first(
+    smem_addr: Int32, global_addr: Int64, cache_policy: Uint64, *, loc=None, ip=None
+):
+    """16-byte async global->shared copy with L2::evict_first cache hint."""
+    llvm.inline_asm(
+        None,
+        [
+            Int32(smem_addr).ir_value(loc=loc, ip=ip),
+            Int64(global_addr).ir_value(loc=loc, ip=ip),
+            Uint64(cache_policy).ir_value(loc=loc, ip=ip),
+        ],
+        "cp.async.cg.shared.global.L2::cache_hint [$0], [$1], 16, $2;",
+        "r,l,l",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
 @cute.jit
 def w4a8_stage_trellis_b_tile_fixed_rate(
     tr_u32: cute.Tensor,
@@ -863,10 +903,13 @@ def w4a8_stage_trellis_b_tile_fixed_rate(
 ):
     """Exact rate-driven cp.async4 staging into compact SMEM (row stride = 8*tile_u32_const).
 
+    Uses L2::evict_first on streaming trellis weights so reusable activations
+    (packed_a / intermediate_u32) and route_output remain L2-resident.
     Caller guarantees tile_base..end lies inside tr_u32 (validated on host at load time
     and gated by valid expert_idx + slice < total_slices).
     """
 
+    l2_policy = _p8_create_l2_evict_first_policy()
     span_chunks = 2 * int(tile_u32_const)
     transfers = int(k16_rows) * span_chunks
     for i in cutlass.range_constexpr((transfers + int(tcnt) - 1) // int(tcnt)):
@@ -892,9 +935,10 @@ def w4a8_stage_trellis_b_tile_fixed_rate(
                 + Int64(k16_local) * Int64(k16_stride_u32)
                 + Int64(chunk << Int32(2))
             )
-            cp_async4_shared_global(
+            _p8_cp_async4_l2_evict_first(
                 smem_base + (idx << Int32(4)),
                 get_ptr_as_int64(tr_u32, src),
+                l2_policy,
             )
         elif idx < Int32(transfers):
             if cutlass.const_expr(span_chunks == 32):
@@ -917,9 +961,10 @@ def w4a8_stage_trellis_b_tile_fixed_rate(
                 + Int64(k16_local) * Int64(k16_stride_u32)
                 + Int64(chunk << Int32(2))
             )
-            cp_async4_shared_global(
+            _p8_cp_async4_l2_evict_first(
                 smem_base + (idx << Int32(4)),
                 get_ptr_as_int64(tr_u32, src),
+                l2_policy,
             )
 
 
