@@ -98,6 +98,7 @@ from .weights import (
     PreparedWeightFormat,
     ScaleEncoding,
     ScaleFactors,
+    NativeTrellisWeights,
     TrellisWeights,
     WeightEncoding,
     WeightPacking,
