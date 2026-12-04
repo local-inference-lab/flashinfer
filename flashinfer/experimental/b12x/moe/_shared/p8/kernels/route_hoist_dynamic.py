@@ -1368,8 +1368,8 @@ class P8GroupedM64PrologueKernel:
         h512_per_row = Int32(a_input.shape[1]) >> Int32(9)
         total_units = num_tokens * h512_per_row
         grid_x = (total_units + Int32(7)) >> Int32(3)
-        if grid_x > Int32(1128):
-            grid_x = Int32(1128)
+        if grid_x > Int32(940):
+            grid_x = Int32(940)
         if grid_x < Int32(1):
             grid_x = Int32(1)
         self.kernel_input_and_zero(
@@ -1468,6 +1468,9 @@ class P8GroupedM64PrologueKernel:
             if h512_per_row == Int32(8):
                 tok = unit >> Int32(3)
                 h512 = unit & Int32(7)
+            elif h512_per_row == Int32(10):
+                tok = ((Int64(unit) * Int64(0xCCCCCCCD)) >> Int64(35)).to(Int32)
+                h512 = unit - tok * Int32(10)
             else:
                 tok = unit // h512_per_row
                 h512 = unit - tok * h512_per_row

@@ -558,7 +558,7 @@ class P8CoupledTopKSumKernel:
         )
 
     @cute.jit
-    def _accum_fp16_route(
+    def _accum_fp16_route_raw(
         self,
         a0: cutlass.Float32,
         a1: cutlass.Float32,
@@ -567,23 +567,13 @@ class P8CoupledTopKSumKernel:
         wk: cutlass.Float32,
         p0: Uint32,
         p1: Uint32,
-        lane: Int32,
-        svh0: cutlass.Float32,
-        svh1: cutlass.Float32,
-        svh2: cutlass.Float32,
-        svh3: cutlass.Float32,
     ):
         if wk != cutlass.Float32(0.0):
-            h0, h1, h2, h3 = _p8_unpack_f16x4_to_f32x4(p0, p1)
-            h0, h1, h2, h3 = _w4a8_had128_quad(h0, h1, h2, h3, lane)
-            r0 = _p8_mul_rn_f32(h0, svh0)
-            r1 = _p8_mul_rn_f32(h1, svh1)
-            r2 = _p8_mul_rn_f32(h2, svh2)
-            r3 = _p8_mul_rn_f32(h3, svh3)
-            a0 += wk * r0
-            a1 += wk * r1
-            a2 += wk * r2
-            a3 += wk * r3
+            x0, x1, x2, x3 = _p8_unpack_f16x4_to_f32x4(p0, p1)
+            a0 += wk * x0
+            a1 += wk * x1
+            a2 += wk * x2
+            a3 += wk * x3
         return a0, a1, a2, a3
 
     @cute.jit
@@ -654,8 +644,8 @@ class P8CoupledTopKSumKernel:
                 (w6, p6_0, p6_1),
                 (w7, p7_0, p7_1),
             ):
-                a0, a1, a2, a3 = self._accum_fp16_route(
-                    a0, a1, a2, a3, wk, p0, p1, lane, svh0, svh1, svh2, svh3
+                a0, a1, a2, a3 = self._accum_fp16_route_raw(
+                    a0, a1, a2, a3, wk, p0, p1
                 )
         elif cutlass.const_expr(self.topk == 6):
             w0 = cutlass.Float32(weights[row0])
@@ -686,8 +676,8 @@ class P8CoupledTopKSumKernel:
                 (w4, p4_0, p4_1),
                 (w5, p5_0, p5_1),
             ):
-                a0, a1, a2, a3 = self._accum_fp16_route(
-                    a0, a1, a2, a3, wk, p0, p1, lane, svh0, svh1, svh2, svh3
+                a0, a1, a2, a3 = self._accum_fp16_route_raw(
+                    a0, a1, a2, a3, wk, p0, p1
                 )
         else:
             for k in cutlass.range_constexpr(self.topk):
@@ -696,10 +686,17 @@ class P8CoupledTopKSumKernel:
                     p0, p1 = _p8_ld_global_ca_v2_u32(r_ptr0 + Int64(k) * r_stride_bytes)
                 else:
                     p0, p1 = _p8_ld_global_cs_v2_u32(r_ptr0 + Int64(k) * r_stride_bytes)
-                a0, a1, a2, a3 = self._accum_fp16_route(
-                    a0, a1, a2, a3, wk, p0, p1, lane, svh0, svh1, svh2, svh3
+                a0, a1, a2, a3 = self._accum_fp16_route_raw(
+                    a0, a1, a2, a3, wk, p0, p1
                 )
 
+        # Factor H128 and shared diagonal svh out of the topk loop by linearity:
+        # sum_k wk * (svh * H128(x_k)) == svh * H128(sum_k wk * x_k).
+        a0, a1, a2, a3 = _w4a8_had128_quad(a0, a1, a2, a3, lane)
+        a0 = _p8_mul_rn_f32(a0, svh0)
+        a1 = _p8_mul_rn_f32(a1, svh1)
+        a2 = _p8_mul_rn_f32(a2, svh2)
+        a3 = _p8_mul_rn_f32(a3, svh3)
         self._finish_h512_and_store(
             output, smem_base, token, warp, lane, out_block_col, a0, a1, a2, a3
         )
