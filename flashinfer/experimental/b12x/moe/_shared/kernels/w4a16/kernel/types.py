@@ -90,6 +90,7 @@ class W4A16FusedMoeCompileResult:
     intermediate_rotation: bool = False
     dual_a: bool = False
     trellis_bits: int = 3
+    fc2_trellis_bits: int | None = None
     trellis_codebook: str = LUT_E4M3
     fc1_trellis_pair_kind: str | None = None
     fc2_trellis_pair_kind: str | None = None

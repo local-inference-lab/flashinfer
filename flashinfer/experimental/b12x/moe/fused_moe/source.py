@@ -85,11 +85,14 @@ class TrellisSource:
 
     config: TrellisConfig
     uniform_bits: int | None = None
+    fc2_uniform_bits: int | None = None
     extent: TrellisExtent | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.config, TrellisConfig):
             raise TypeError("TrellisSource.config must be a TrellisConfig")
+        if self.fc2_uniform_bits is not None and self.uniform_bits is None:
+            raise ValueError("fc2_uniform_bits requires uniform_bits")
         if self.uniform_bits is not None:
             if type(self.uniform_bits) is not int or self.uniform_bits not in (
                 2,
@@ -102,8 +105,16 @@ class TrellisSource:
             if self.config.rate.granularity is not RateGranularity.UNIFORM:
                 raise ValueError("uniform_bits requires uniform rate granularity")
             validate_codebook_bits(self.config.codebook.value, self.uniform_bits)
-            if self.config.codebook.value == "mcg" and self.uniform_bits < 3:
-                raise ValueError("MCG trellis execution requires at least K3")
+        if self.fc2_uniform_bits is not None:
+            if type(self.fc2_uniform_bits) is not int or self.fc2_uniform_bits not in (
+                2,
+                3,
+                4,
+                5,
+                6,
+            ):
+                raise ValueError("fc2_uniform_bits must be one of 2, 3, 4, 5, 6")
+            validate_codebook_bits(self.config.codebook.value, self.fc2_uniform_bits)
         if self.extent is not None and not isinstance(self.extent, TrellisExtent):
             raise TypeError("TrellisSource.extent must be a TrellisExtent or None")
 

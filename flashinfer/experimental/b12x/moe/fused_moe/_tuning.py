@@ -301,10 +301,13 @@ def _validate_w4a16_launch(query, config):
     ):
         return
     is_block_codec = query.source_format in BLOCK_CODECS
+    is_trellis = query.source_format == "b12x_trellis"
     if config.backend != "w4a16" or not (
-        is_block_codec or query.source_format in ("modelopt_nvfp4", "fp4_e8m0_k32")
+        is_block_codec
+        or is_trellis
+        or query.source_format in ("modelopt_nvfp4", "fp4_e8m0_k32")
     ):
-        raise ValueError("W4A16 tile tuning requires packed FP4 or block-codec weights")
+        raise ValueError("W4A16 tile tuning requires packed FP4, Trellis, or block-codec weights")
     if not is_block_codec and config.w4a16_route_mode != "packed":
         raise ValueError("explicit FP4 W4A16 launch geometry requires packed routing")
     if any(value is None for value in knobs):
@@ -335,11 +338,21 @@ def _validate_w4a16_launch(query, config):
         raise ValueError("unsupported W4A16 tile geometry")
     if tiles[0] * tiles[1] != tiles[2] * tiles[3]:
         raise ValueError("fused W4A16 FC1/FC2 thread counts must match")
+    if is_trellis and query.intermediate_size % tiles[1] != 0:
+        raise ValueError(
+            "trellis_t256_proj requires intermediate_size to be divisible by fc1_tile_n"
+        )
     from b12x.moe._shared.kernels.w4a16.kernel.config import (
         _candidate_tile_fits,
         _DEFAULT_MAX_SHARED_MEM,
     )
 
+    trellis_prog = query.controls.get("trellis_programs")
+    trellis_weight_bits = (
+        max(4, int(trellis_prog[0] or 3), int(trellis_prog[1] or 3))
+        if is_trellis and isinstance(trellis_prog, tuple) and len(trellis_prog) >= 2
+        else 4
+    )
     fc1_n = moe_activation_w1_rows(query.activation, query.intermediate_size)
     for n, k, tile_k, tile_n, phase_stages in (
         (fc1_n, query.hidden_size, *tiles[:2], fc1_stages or stages),
@@ -353,10 +366,19 @@ def _validate_w4a16_launch(query, config):
             tile_k=tile_k,
             cta_threads=tile_n * tile_k // 64,
             max_shared_mem=_DEFAULT_MAX_SHARED_MEM - 512,
-            weight_layout=query.source_format
-            if is_block_codec
-            else (query.w4a16_weight_layout or "packed"),
-            scale_format=query.w4a16_scale_format or "e4m3_k16",
+            weight_layout=(
+                query.source_format
+                if is_block_codec
+                else (
+                    "trellis_t256"
+                    if is_trellis
+                    else (query.w4a16_weight_layout or "packed")
+                )
+            ),
+            scale_format=(
+                "e4m3_k32" if is_trellis else (query.w4a16_scale_format or "e4m3_k16")
+            ),
+            weight_bits=trellis_weight_bits,
             uses_m_block_8=block == 8,
             pipeline_stages=phase_stages,
         ):
@@ -1008,6 +1030,41 @@ def _materialize_tuning(query, device, choice):
 def _launch_parameter_space(query, device):
     if device is None or device.sm_count <= 0:
         raise ValueError("MoE launch tuning requires the device SM count")
+    if query.source_format == "b12x_trellis" and (
+        query.quant_mode == "w4a16" or "w4a16" in query.quant_modes
+    ):
+        tp = query.controls.get("trellis_programs")
+        is_roofline_2b = (
+            isinstance(tp, tuple)
+            and len(tp) >= 3
+            and tp[2] == "lut_e4m3"
+            and tp[0] == 2
+        )
+        if not is_roofline_2b:
+            tiles = tuple(
+                t
+                for t in (
+                    (64, 256, 64, 256),
+                    (128, 128, 128, 128),
+                    (128, 128, 64, 256),
+                    (64, 128, 64, 128),
+                )
+                if query.intermediate_size % t[1] == 0
+                and query.hidden_size % t[0] == 0
+                and query.intermediate_size % t[2] == 0
+                and query.hidden_size % t[3] == 0
+            )
+            blocks = (
+                (query.w4a16_block_size_m,)
+                if query.w4a16_block_size_m is not None
+                else ((8, 16) if query.num_tokens <= 32 else (8, 16, 32, 64))
+            )
+            return {
+                "max_active_clusters": (None,),
+                "w4a16_tile_config": (None, *tiles),
+                "w4a16_block_size_m": (None, *blocks),
+                "w4a16_pipeline_stages": (None, 3, 4, 5),
+            }
     if query.source_format in BLOCK_CODECS:
         from itertools import product
 

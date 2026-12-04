@@ -140,6 +140,7 @@ class TrellisWeightState:
 
     codebook: str
     bits: int
+    fc2_bits: int | None = None
     fc1_pair_kind: str | None = None
     fc2_pair_kind: str | None = None
     fc1_pair_modes: torch.Tensor | None = None
@@ -193,6 +194,12 @@ class PreparedW4A16MoeWeights:
     @property
     def trellis_bits(self) -> int:
         return 3 if self.trellis is None else self.trellis.bits
+
+    @property
+    def fc2_trellis_bits(self) -> int:
+        if self.trellis is None:
+            return 3
+        return self.trellis.bits if self.trellis.fc2_bits is None else self.trellis.fc2_bits
 
     @property
     def fc1_trellis_pair_kind(self) -> str | None:
@@ -1524,6 +1531,7 @@ def prepare_trellis256_moe_weights(
     params_dtype: torch.dtype = torch.bfloat16,
     w13_layout: str = "packed",
     trellis_bits: int | None = None,
+    fc2_trellis_bits: int | None = None,
     dummy_scale: torch.Tensor | None = None,
     codebook: str | int = "mcg",
     gate_suh: torch.Tensor | None = None,
@@ -1558,17 +1566,17 @@ def prepare_trellis256_moe_weights(
     if params_dtype not in (torch.bfloat16, torch.float16):
         raise ValueError("trellis_t256 W4A16 weights require fp16 or bf16 activations")
     requested_trellis_bits = None if trellis_bits is None else int(trellis_bits)
-    if requested_trellis_bits is not None and requested_trellis_bits not in (
-        2,
-        3,
-        4,
-        5,
-        6,
+    requested_fc2_trellis_bits = (
+        None if fc2_trellis_bits is None else int(fc2_trellis_bits)
+    )
+    for label, req_bits in (
+        ("trellis_bits", requested_trellis_bits),
+        ("fc2_trellis_bits", requested_fc2_trellis_bits),
     ):
-        raise ValueError(
-            "trellis_t256 bits must be one of 2, 3, 4, 5, or 6, "
-            f"got {requested_trellis_bits}"
-        )
+        if req_bits is not None and req_bits not in (2, 3, 4, 5, 6):
+            raise ValueError(
+                f"trellis_t256 {label} must be one of 2, 3, 4, 5, or 6, got {req_bits}"
+            )
     if num_experts <= 0:
         raise ValueError(f"trellis_t256 requires num_experts > 0, got {num_experts}")
     if hidden_size <= 0 or intermediate_size <= 0:
@@ -1632,6 +1640,11 @@ def prepare_trellis256_moe_weights(
     synthetic = not have_w13
     if synthetic:
         resolved_trellis_bits = requested_trellis_bits or 3
+        resolved_fc2_trellis_bits = (
+            resolved_trellis_bits
+            if requested_fc2_trellis_bits is None
+            else requested_fc2_trellis_bits
+        )
         if device is None:
             raise ValueError(
                 "device is required when synthesizing trellis_t256 oracle weights"
@@ -1668,7 +1681,7 @@ def prepare_trellis256_moe_weights(
             num_experts,
             intermediate_size // 16,
             hidden_size // 16,
-            8 * resolved_trellis_bits,
+            8 * resolved_fc2_trellis_bits,
         )
         packed_w13 = _trellis256_random_native_tensor(
             w13_i32_shape, device=resolved_device, generator=generator
@@ -1680,16 +1693,13 @@ def prepare_trellis256_moe_weights(
         assert w13 is not None and w2 is not None
         w13_bits = _trellis256_bits_from_native_tensor(w13, name="w13")
         w2_bits = _trellis256_bits_from_native_tensor(w2, name="w2")
-        if w13_bits != w2_bits:
-            raise ValueError(
-                f"trellis_t256 w13/w2 bitrate mismatch: {w13_bits} vs {w2_bits}"
-            )
         resolved_trellis_bits = w13_bits
-        if resolved_trellis_bits not in (2, 3, 4, 5, 6):
-            raise ValueError(
-                "trellis_t256 tensors must encode 2, 3, 4, 5, or "
-                f"6 bpw, got {resolved_trellis_bits}"
-            )
+        resolved_fc2_trellis_bits = w2_bits
+        for label, bits in (("w13", resolved_trellis_bits), ("w2", resolved_fc2_trellis_bits)):
+            if bits not in (2, 3, 4, 5, 6):
+                raise ValueError(
+                    f"trellis_t256 {label} must encode 2, 3, 4, 5, or 6 bpw, got {bits}"
+                )
         if (
             requested_trellis_bits is not None
             and requested_trellis_bits != resolved_trellis_bits
@@ -1697,6 +1707,14 @@ def prepare_trellis256_moe_weights(
             raise ValueError(
                 "explicit trellis_bits disagrees with native tensor shape: "
                 f"requested={requested_trellis_bits}, inferred={resolved_trellis_bits}"
+            )
+        if (
+            requested_fc2_trellis_bits is not None
+            and requested_fc2_trellis_bits != resolved_fc2_trellis_bits
+        ):
+            raise ValueError(
+                "explicit fc2_trellis_bits disagrees with native w2 shape: "
+                f"requested={requested_fc2_trellis_bits}, inferred={resolved_fc2_trellis_bits}"
             )
         resolved_device = w13.device
         if resolved_device.type != "cuda":
@@ -1748,7 +1766,7 @@ def prepare_trellis256_moe_weights(
             w2,
             name="w2",
             expected_prefix_shape=expected_w2_prefix,
-            trellis_bits=resolved_trellis_bits,
+            trellis_bits=resolved_fc2_trellis_bits,
             device=resolved_device,
         )
 
@@ -1860,6 +1878,7 @@ def prepare_trellis256_moe_weights(
             )
 
     validate_codebook_bits(normalized_codebook, resolved_trellis_bits)
+    validate_codebook_bits(normalized_codebook, resolved_fc2_trellis_bits)
     alloc = torch.empty if allocate is None else allocate
     if dummy_scale is None:
         dummy_scale = alloc((4,), dtype=torch.uint8, device=resolved_device).zero_()
@@ -1912,6 +1931,11 @@ def prepare_trellis256_moe_weights(
         trellis=TrellisWeightState(
             codebook=normalized_codebook,
             bits=resolved_trellis_bits,
+            fc2_bits=(
+                None
+                if resolved_fc2_trellis_bits == resolved_trellis_bits
+                else resolved_fc2_trellis_bits
+            ),
             gate_suh=gate_suh,
             up_suh=up_suh,
             intermediate_rotations=intermediate_rotations,
