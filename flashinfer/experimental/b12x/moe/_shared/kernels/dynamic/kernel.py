@@ -71,8 +71,10 @@ from b12x._lib.intrinsics.atomics import scatter_add_v4_bf16x2
 from b12x._lib.intrinsics.memory import shared_ptr_to_u32
 from b12x._lib.utils.scale_layout import sm120_make_smem_layout_sfa
 from b12x._lib.utils.scale_layout import sm120_make_smem_layout_sfb
+from b12x._lib.intrinsics.packed import pack_f32x2_to_bfloat2
 from b12x._lib.intrinsics.memory import st_global_f32
 from b12x._lib.intrinsics.atomics import st_global_i32
+from b12x._lib.intrinsics.memory import st_global_u32
 from b12x._lib.intrinsics.memory import st_global_u64
 from b12x._lib.intrinsics.memory import st_global_v4_u32
 from b12x._lib.intrinsics.atomics import st_shared_f32
@@ -468,6 +470,7 @@ class MoEDynamicKernelBackend:
                 swiglu_limit=swiglu_limit,
                 source_tile_m=materialized_source_tile_m,
                 deterministic_output=bool(deterministic_output),
+                raw_routes=bool(raw_routes),
                 num_topk=self.num_topk,
                 n64_repacked=self.w4a8_n64_repacked,
                 n64_tail=self.w4a8_n64_tail,
@@ -482,11 +485,8 @@ class MoEDynamicKernelBackend:
                 trellis_direct_lut=(
                     self.trellis_direct_lut and self.w4a8_split_materialized
                 ),
-                # This helper is gated-only and is never launched unless the
-                # split materialized path is active.  Use a valid inert
-                # specialization for non-split activations (notably ReLU2)
-                # instead of rejecting them during otherwise valid
-                # monolithic-kernel construction.
+                # Use a valid inert specialization for non-split activations
+                # instead of rejecting them during monolithic-kernel construction.
                 activation=(
                     self.activation if self.w4a8_split_materialized else "silu"
                 ),
@@ -494,6 +494,7 @@ class MoEDynamicKernelBackend:
             self.materialized_phase2_kernel = W4A8MaterializedPhase2Kernel(
                 source_tile_m=materialized_source_tile_m,
                 deterministic_output=bool(deterministic_output),
+                raw_routes=bool(raw_routes),
                 n64_repacked=self.w4a8_n64_repacked,
                 n64_tail=self.w4a8_n64_tail,
                 trellis_bits=(
@@ -1784,25 +1785,49 @@ class MoEDynamicKernelBackend:
                     if row_lo < valid_rows:
                         physical_row = physical_row_base + row_lo
                         tok = token_map[physical_row].to(Int32)
-                        scale = down_scale * token_weights[physical_row].to(
-                            cutlass.Float32
-                        )
-                        scatter_add_bf16x2(
-                            get_ptr_as_int64(scatter_output, tok * scatter_n + col),
-                            scale * facc[blk, nt, 0],
-                            scale * facc[blk, nt, 1],
-                        )
+                        if cutlass.const_expr(self.raw_routes):
+                            st_global_u32(
+                                get_ptr_as_int64(
+                                    scatter_output,
+                                    Int64(tok) * Int64(scatter_n) + Int64(col),
+                                ),
+                                pack_f32x2_to_bfloat2(
+                                    down_scale * facc[blk, nt, 0],
+                                    down_scale * facc[blk, nt, 1],
+                                ),
+                            )
+                        else:
+                            scale = down_scale * token_weights[physical_row].to(
+                                cutlass.Float32
+                            )
+                            scatter_add_bf16x2(
+                                get_ptr_as_int64(scatter_output, tok * scatter_n + col),
+                                scale * facc[blk, nt, 0],
+                                scale * facc[blk, nt, 1],
+                            )
                     if row_hi < valid_rows:
                         physical_row = physical_row_base + row_hi
                         tok = token_map[physical_row].to(Int32)
-                        scale = down_scale * token_weights[physical_row].to(
-                            cutlass.Float32
-                        )
-                        scatter_add_bf16x2(
-                            get_ptr_as_int64(scatter_output, tok * scatter_n + col),
-                            scale * facc[blk, nt, 2],
-                            scale * facc[blk, nt, 3],
-                        )
+                        if cutlass.const_expr(self.raw_routes):
+                            st_global_u32(
+                                get_ptr_as_int64(
+                                    scatter_output,
+                                    Int64(tok) * Int64(scatter_n) + Int64(col),
+                                ),
+                                pack_f32x2_to_bfloat2(
+                                    down_scale * facc[blk, nt, 2],
+                                    down_scale * facc[blk, nt, 3],
+                                ),
+                            )
+                        else:
+                            scale = down_scale * token_weights[physical_row].to(
+                                cutlass.Float32
+                            )
+                            scatter_add_bf16x2(
+                                get_ptr_as_int64(scatter_output, tok * scatter_n + col),
+                                scale * facc[blk, nt, 2],
+                                scale * facc[blk, nt, 3],
+                            )
         elif warp_idx < Int32(self.num_mma_warps + self.num_dma_warps):
             # Mirror the compute-warps' group/barrier cadence while supplying
             # this warp's disjoint portion of each CTA-wide next-stage copy.
@@ -2085,10 +2110,14 @@ class MoEDynamicKernelBackend:
             )
 
         if cutlass.const_expr(self.csf_inline_scales and self.is_w4a8):
-            h, n, e = b_w13.shape[1], b_w13.shape[0] // 2, b_w13.shape[2]
+            h = b_w13.shape[1]
+            w13_rows = b_w13.shape[0]
+            n = w13_rows // 2 if self.is_gated else w13_rows
+            e = b_w13.shape[2]
             destination = 3 if self.w4a8_n64_repacked else 2
+            w13_halves = 2 if self.is_gated else 1
             self.csf_w13_reader = CsfInlineReader(
-                (2 * n, h // 32, 1, 9, n, h // 32, e, 8, 1, destination, 2)
+                (w13_rows, h // 32, 1, 9, n, h // 32, e, 8, 1, destination, w13_halves)
             )
             self.csf_down_reader = CsfInlineReader(
                 (h, n // 32, 1, 9, h, n // 32, e, 8, 1, destination, 1)
@@ -2462,7 +2491,7 @@ class MoEDynamicKernelBackend:
                     trellis_rotations,
                     Int32(a_input.shape[1]) // Int32(128),
                     gate_tile_cnt,
-                    Int32(b_w13.shape[0]) // Int32(256),
+                    (Int32(b_w13.shape[0]) + Int32(255)) // Int32(256),
                     max_active_clusters,
                     stream,
                     task_head=task_head,
@@ -2891,7 +2920,11 @@ class MoEDynamicKernelBackend:
         else:
             output_bytes_per_row = cols // Int32(2)
             mx_blocks_per_row = sf_blocks_per_row  # unused placeholder
-        cols_u32 = cols if cutlass.const_expr(self.raw_routes) else cols // Int32(2)
+        cols_u32 = (
+            cols
+            if cutlass.const_expr(self.raw_routes and not self.materialize_intermediate)
+            else cols // Int32(2)
+        )
         scatter_output_u32 = cute.recast_tensor(scatter_output, cutlass.Uint32)
         total_pairs = Int32(topk_ids.shape[0])
         num_topk = total_pairs // num_tokens
@@ -2940,6 +2973,41 @@ class MoEDynamicKernelBackend:
         # coverage verifies that phase 2 really overwrites the full domain.
         # Raw tasks overwrite every valid (slice, route, column). The reducer
         # masks invalid IDs without reading their uninitialized partials.
+        if cutlass.const_expr(self.raw_routes and self.materialize_intermediate):
+            # Materialized phase 2 overwrites every active route directly in BF16;
+            # clear only inactive (out-of-range / -1) route rows in phase 0.
+            warps_per_cta = Int32(self.threads_per_cta // 32)
+            warp_gid = Int32(bidz) * warps_per_cta + (Int32(tidx) >> Int32(5))
+            total_warps = Int32(gdim_z) * warps_per_cta
+            lane = Int32(tidx) & Int32(31)
+            row_vecs = cols_u32 // Int32(4)
+            zero_u32 = Uint32(0)
+            rp = warp_gid
+            while rp < total_pairs:
+                reid = local_expert_id(topk_ids[rp], num_experts)
+                if reid < Int32(0) or reid >= num_experts:
+                    row_base = scatter_base + Int64(rp) * Int64(cols_u32) * Int64(4)
+                    if (row_base & Int64(15)) == Int64(0):
+                        rv = lane
+                        while rv < row_vecs:
+                            st_global_v4_u32(
+                                row_base + Int64(rv) * Int64(16),
+                                zero_u32,
+                                zero_u32,
+                                zero_u32,
+                                zero_u32,
+                            )
+                            rv += Int32(32)
+                        rj = row_vecs * Int32(4) + lane
+                        while rj < cols_u32:
+                            scatter_output_u32[rp, rj] = zero_u32
+                            rj += Int32(32)
+                    else:
+                        rj = lane
+                        while rj < cols_u32:
+                            scatter_output_u32[rp, rj] = zero_u32
+                            rj += Int32(32)
+                rp += total_warps
         if cutlass.const_expr(
             not self.raw_routes
             and not (self.deterministic_output and self.external_materialized_fc2)
@@ -7952,7 +8020,12 @@ class MoEDynamicKernelBackend:
                             tile_n_base_cur = output_tile_idx_cur * Int32(
                                 self.tile_shape_mnk[1]
                             )
-                            if cutlass.const_expr(self.raw_routes):
+                            if cutlass.const_expr(
+                                self.raw_routes and not self.materialize_intermediate
+                            ):
+                                plane_row_base = Int64(
+                                    task_slice_begin_idx + slice_idx
+                                ) * Int64(total_pairs)
                                 for elem in cutlass.range(
                                     cute.size(down_acc), unroll_full=True
                                 ):
@@ -7968,18 +8041,9 @@ class MoEDynamicKernelBackend:
                                             )
                                         else:
                                             value = down_alpha_value * down_acc[elem]
-                                        plane = task_slice_begin_idx + slice_idx
-                                        offset = (
-                                            Int64(plane)
-                                            * Int64(total_pairs)
-                                            * Int64(scatter_N)
-                                            + Int64(route) * Int64(scatter_N)
-                                            + Int64(tile_n_base_cur)
-                                            + Int64(col)
-                                        )
                                         scatter_output[
-                                            offset // Int64(scatter_N),
-                                            offset % Int64(scatter_N),
+                                            plane_row_base + Int64(route),
+                                            Int64(tile_n_base_cur) + Int64(col),
                                         ] = value
                             else:
                                 for epi_m in cutlass.range_constexpr(epi_rest_m):
@@ -8685,7 +8749,10 @@ class MoEDynamicKernelBackend:
                                             Int32(_pkt) * Int32(32),
                                             a_u32_per_row,
                                             num_topk
-                                            if self.deterministic_output
+                                            if (
+                                                self.deterministic_output
+                                                or self.raw_routes
+                                            )
                                             else Int32(1),
                                             Int32(lane_id),
                                             32,
@@ -8829,7 +8896,10 @@ class MoEDynamicKernelBackend:
                                             Int32(_pkt) * Int32(4),
                                             a_mx_per_row,
                                             num_topk
-                                            if self.deterministic_output
+                                            if (
+                                                self.deterministic_output
+                                                or self.raw_routes
+                                            )
                                             else Int32(1),
                                             Int32(lane_id),
                                             32,
@@ -9740,7 +9810,11 @@ class MoEDynamicKernelBackend:
                     cute.arch.sync_threads()
                     phase2_slot += Int32(gdim_z)
             else:
-                phase2_m_tiles = expert_tile_base[num_experts]
+                phase2_m_tiles = (
+                    total_pairs
+                    if cutlass.const_expr(self.direct_routing)
+                    else expert_tile_base[num_experts]
+                )
                 phase2_tail = phase2_m_tiles * phase2_task_output_tiles
                 phase2_slot = Int32(bidz)
                 while phase2_slot < phase2_tail:
@@ -9751,29 +9825,30 @@ class MoEDynamicKernelBackend:
                     phase1_meta = phase2_m_tile * materialized_num_groups
                     phase2_expert = task_expert[phase1_meta].to(Int32)
                     phase2_valid_rows = task_valid_rows[phase1_meta].to(Int32)
-                    self._run_w4a8_materialized_fc2(
-                        intermediate_u32,
-                        down_rp,
-                        down_sfb_rp,
-                        scatter_output,
-                        token_map,
-                        token_weights,
-                        down_alpha,
-                        global_scale,
-                        sa_flat_addr,
-                        w4a8_sb0,
-                        w4a8_sb1,
-                        w4a8_sfbb,
-                        Int32(tidx),
-                        warp_idx,
-                        phase2_m_tile,
-                        phase2_expert,
-                        phase2_output_tile,
-                        phase2_valid_rows,
-                        rows_capacity,
-                        gate_tile_cnt,
-                        phase2_packed_output_tiles,
-                    )
+                    if phase2_valid_rows > Int32(0):
+                        self._run_w4a8_materialized_fc2(
+                            intermediate_u32,
+                            down_rp,
+                            down_sfb_rp,
+                            scatter_output,
+                            token_map,
+                            token_weights,
+                            down_alpha,
+                            global_scale,
+                            sa_flat_addr,
+                            w4a8_sb0,
+                            w4a8_sb1,
+                            w4a8_sfbb,
+                            Int32(tidx),
+                            warp_idx,
+                            phase2_m_tile,
+                            phase2_expert,
+                            phase2_output_tile,
+                            phase2_valid_rows,
+                            rows_capacity,
+                            gate_tile_cnt,
+                            phase2_packed_output_tiles,
+                        )
                     cute.arch.sync_threads()
                     phase2_slot += Int32(gdim_z)
         return

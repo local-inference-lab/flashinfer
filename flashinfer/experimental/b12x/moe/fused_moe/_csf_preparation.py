@@ -33,6 +33,8 @@ def prepare_csf_block_weights(plan, weights, *, allocate=None):
         )
     geometry = plan.geometry
     e, h, n = geometry.num_experts, geometry.hidden_size, geometry.intermediate_size
+    ungated = plan.activation.nonlinearity == "relu2"
+    w13_rows = n if ungated else 2 * n
     quantization = "nvfp4" if nvfp4 else "mxfp4"
     group_size = 16 if nvfp4 else 32
     device = weights.packed.w13.device if nvfp4 else weights.w13.device
@@ -43,7 +45,7 @@ def prepare_csf_block_weights(plan, weights, *, allocate=None):
         for source in (weights.w13_scales, weights.w2_scales)
     )
     for source, rows, columns in zip(
-        sources, (2 * n, h), (h // group_size, n // group_size), strict=True
+        sources, (w13_rows, h), (h // group_size, n // group_size), strict=True
     ):
         if not isinstance(source, CsfSource) or (
             source.num_experts,
@@ -70,7 +72,7 @@ def prepare_csf_block_weights(plan, weights, *, allocate=None):
             .reshape(-1)[: e * rows * columns]
             .reshape(e, rows, columns)
             for buffer, rows, columns in zip(
-                buffers, (2 * n, h), (h // 32, n // 32), strict=True
+                buffers, (w13_rows, h), (h // 32, n // 32), strict=True
             )
         )
         unit = (torch.empty if allocate is None else allocate)(
@@ -86,7 +88,7 @@ def prepare_csf_block_weights(plan, weights, *, allocate=None):
         )
     rotation = (
         0
-        if plan.activation.outer_scale == "token"
+        if ungated or plan.activation.outer_scale == "token"
         else n
         if plan.source.w13_layout.value
         == ("w13" if mode is ActivationMode.A16 else "w31")
@@ -251,9 +253,11 @@ def prepare_online_csf_weights(plan, weights, scale_scratch, *, allocate=None):
         for t in (weights.w13_global_scales, weights.w2_global_scales)
     ):
         raise ValueError("MXFP4-CSF requires unit global weight scales")
+    ungated = plan.activation.nonlinearity == "relu2"
+    w13_rows = n if ungated else 2 * n
     sources = []
     for scales, rows, columns in zip(
-        native, (2 * n, h), (h // group, n // group), strict=True
+        native, (w13_rows, h), (h // group, n // group), strict=True
     ):
         logical = (
             _unswizzle_block_scale_bytes(scales, rows, columns)
