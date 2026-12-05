@@ -15391,6 +15391,8 @@ def b12x_moe_fp4(*, binding: TPMoEFP4Binding) -> torch.Tensor:
         return scatter_output
 
     if impl == "micro" and quant_mode == "nvfp4" and plan.decode_config.nvfp4_decode_tc:
+        if inline_scales is not None:
+            raise ValueError("nvfp4_decode_tc does not support inline CSF scales")
         from b12x.moe._shared.kernels.nvfp4_decode_tc import (
             launch_nvfp4_decode_tc,
         )
@@ -15421,6 +15423,7 @@ def b12x_moe_fp4(*, binding: TPMoEFP4Binding) -> torch.Tensor:
             swiglu_clamp_after_silu=swiglu_clamp_after_silu,
             fast_math=bool(fast_math),
             compiled=compiled_tc,
+            max_tokens=plan.max_rows // num_topk,
         )
         return scatter_output
 

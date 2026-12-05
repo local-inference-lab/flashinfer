@@ -31,7 +31,15 @@ from ._impl import (
     plan_tp_moe_scratch,
     tp_moe_required_nbytes,
 )
-from ._tuning import FC2_TUNING, ROUTE_TUNING, MoeDecodeConfig, MoeDecodeQuery, TUNING
+from ._tuning import (
+    FC2_TUNING,
+    NVFP4_DECODE_TC_DIRECT_POOL_TUNING,
+    ROUTE_TUNING,
+    MoeDecodeConfig,
+    MoeDecodeQuery,
+    MoeNvfp4DecodeTcDirectPoolQuery,
+    TUNING,
+)
 from .planning import _packed_recipe
 from .weights import PreparedExperts
 from .execution import ExecutionCapacity, RoutingSpec
@@ -2479,4 +2487,251 @@ def plan_fc2(
         _memory_requirements=lambda config, device: MemoryRequirements(),
         _materialize=materialize,
         _device=experts.device,
+    )
+
+
+def _normalize_dtype_name(dtype: torch.dtype | str) -> str:
+    if isinstance(dtype, torch.dtype):
+        return str(dtype).removeprefix("torch.")
+    if isinstance(dtype, str):
+        return dtype.removeprefix("torch.")
+    raise TypeError(f"expected torch.dtype or str, got {type(dtype).__name__}")
+
+
+@dataclass(frozen=True, kw_only=True)
+class Nvfp4DecodeTcDirectPoolInvocation:
+    """Immutable declaration for a prepared NVFP4 decode TC direct-pool MoE plan."""
+
+    max_tokens: int
+    hidden_size: int
+    intermediate_size: int
+    top_k: int
+    num_experts: int
+    ids_dtype: torch.dtype | str = torch.int32
+    weights_dtype: torch.dtype | str = torch.float32
+    w13_layout: str = "w13"
+    per_expert_a1: bool = True
+    per_expert_a2: bool = True
+    swiglu_limit: float | None = None
+    swiglu_clamp_after_silu: bool = False
+    fast_math: bool = True
+
+    def query(self) -> MoeNvfp4DecodeTcDirectPoolQuery:
+        lim = (
+            None
+            if (self.swiglu_limit is None or float(self.swiglu_limit) >= 1.0e30)
+            else float(self.swiglu_limit)
+        )
+        return MoeNvfp4DecodeTcDirectPoolQuery(
+            max_tokens=int(self.max_tokens),
+            hidden_size=int(self.hidden_size),
+            intermediate_size=int(self.intermediate_size),
+            top_k=int(self.top_k),
+            num_experts=int(self.num_experts),
+            ids_dtype=_normalize_dtype_name(self.ids_dtype),
+            weights_dtype=_normalize_dtype_name(self.weights_dtype),
+            w13_layout=str(self.w13_layout),
+            per_expert_a1=bool(self.per_expert_a1),
+            per_expert_a2=bool(self.per_expert_a2),
+            swiglu_limit=lim,
+            swiglu_clamp_after_silu=bool(self.swiglu_clamp_after_silu),
+            fast_math=bool(self.fast_math),
+        )
+
+
+@dataclass(frozen=True)
+class _Nvfp4DecodeTcDirectPoolState:
+    query: MoeNvfp4DecodeTcDirectPoolQuery
+    compiled: object
+    device: torch.device
+
+    def run(
+        self,
+        *,
+        a: torch.Tensor,
+        local_ids: torch.Tensor,
+        local_weights: torch.Tensor,
+        device_pool: torch.Tensor,
+        active_count: torch.Tensor,
+        active_expert_ids: torch.Tensor,
+        gather_src_slots: torch.Tensor,
+        a1_gscale: torch.Tensor,
+        w1_alphas: torch.Tensor,
+        a2_gscale: torch.Tensor,
+        w2_alphas: torch.Tensor,
+        scratch: torch.Tensor,
+        output: torch.Tensor,
+        slab_bytes: int,
+        off_w1: int,
+        off_w2: int,
+        off_w1s: int,
+        off_w2s: int,
+    ) -> torch.Tensor:
+        from b12x.moe._shared.kernels.nvfp4_decode_tc import launch_nvfp4_decode_tc
+
+        query = self.query
+        if int(a.shape[1]) != query.hidden_size:
+            raise ValueError(
+                f"NVFP4 decode TC direct-pool hidden_size={int(a.shape[1])} "
+                f"differs from prepared {query.hidden_size}"
+            )
+        if int(local_ids.shape[1]) != query.top_k:
+            raise ValueError(
+                f"NVFP4 decode TC direct-pool top_k={int(local_ids.shape[1])} "
+                f"differs from prepared {query.top_k}"
+            )
+        if _normalize_dtype_name(local_ids.dtype) != query.ids_dtype:
+            raise TypeError(
+                f"NVFP4 decode TC direct-pool ids dtype {local_ids.dtype} "
+                f"differs from prepared {query.ids_dtype}"
+            )
+        if _normalize_dtype_name(local_weights.dtype) != query.weights_dtype:
+            raise TypeError(
+                f"NVFP4 decode TC direct-pool weights dtype {local_weights.dtype} "
+                f"differs from prepared {query.weights_dtype}"
+            )
+        if (int(a1_gscale.numel()) > 1) != query.per_expert_a1:
+            raise ValueError(
+                "NVFP4 decode TC direct-pool a1_gscale granularity differs from prepared plan"
+            )
+        if (int(a2_gscale.numel()) > 1) != query.per_expert_a2:
+            raise ValueError(
+                "NVFP4 decode TC direct-pool a2_gscale granularity differs from prepared plan"
+            )
+        return launch_nvfp4_decode_tc(
+            a=a,
+            topk_ids=local_ids,
+            topk_weights=local_weights,
+            w1_base=device_pool,
+            w1s_base=device_pool,
+            w2_base=device_pool,
+            w2s_base=device_pool,
+            w1_alphas=w1_alphas,
+            w2_alphas=w2_alphas,
+            a1_gscale=a1_gscale,
+            a2_gscale=a2_gscale,
+            scratch=scratch,
+            output=output,
+            num_experts=query.num_experts,
+            inter=query.intermediate_size,
+            w13_layout=query.w13_layout,
+            swiglu_limit=query.swiglu_limit,
+            swiglu_clamp_after_silu=query.swiglu_clamp_after_silu,
+            fast_math=query.fast_math,
+            off_w1=int(off_w1),
+            off_w1s=int(off_w1s),
+            off_w2=int(off_w2),
+            off_w2s=int(off_w2s),
+            w1_expert_stride=int(slab_bytes),
+            w1s_expert_stride=int(slab_bytes),
+            w2_expert_stride=int(slab_bytes),
+            w2s_expert_stride=int(slab_bytes),
+            active_count=active_count,
+            active_expert_ids=active_expert_ids,
+            gather_src_slots=gather_src_slots,
+            compiled=self.compiled,
+            max_tokens=query.max_tokens,
+        )
+
+
+@program_cache(scope="preparation")
+def compile_nvfp4_decode_tc_direct_pool(query_payload, ordinal):
+    """Compile the 4-kernel NVFP4 decode TC direct-pool bundle inside CompilePool."""
+    from b12x.moe._shared.kernels.nvfp4_decode_tc import compile_nvfp4_decode_tc
+
+    query = MoeNvfp4DecodeTcDirectPoolQuery(**dict(query_payload))
+    NVFP4_DECODE_TC_DIRECT_POOL_TUNING.validate_query(query, None)
+    return compile_nvfp4_decode_tc(
+        m=query.max_tokens,
+        k=query.hidden_size,
+        inter=query.intermediate_size,
+        top_k=query.top_k,
+        num_experts=query.num_experts,
+        ids_dtype=getattr(torch, query.ids_dtype),
+        weights_dtype=getattr(torch, query.weights_dtype),
+        w13_layout=query.w13_layout,
+        per_expert_a1=query.per_expert_a1,
+        per_expert_a2=query.per_expert_a2,
+        swiglu_limit=query.swiglu_limit,
+        swiglu_clamp_after_silu=query.swiglu_clamp_after_silu,
+        fast_math=query.fast_math,
+        use_slot_map=True,
+        device_ordinal=int(ordinal),
+    )
+
+
+def plan_nvfp4_decode_tc_direct_pool(
+    invocation: Nvfp4DecodeTcDirectPoolInvocation,
+    *,
+    device: torch.device | str | None = None,
+    override=None,
+    declaration_invocation: FrozenMapping = FrozenMapping(),
+) -> Plan:
+    """Declare a first-class PreparationSession Plan for NVFP4 decode TC direct-pool MoE."""
+    if not isinstance(invocation, Nvfp4DecodeTcDirectPoolInvocation):
+        raise TypeError(
+            "NVFP4 decode TC direct-pool preparation requires Nvfp4DecodeTcDirectPoolInvocation"
+        )
+    query = invocation.query()
+    NVFP4_DECODE_TC_DIRECT_POOL_TUNING.validate_query(query, None)
+    declaration_invocation = FrozenMapping(declaration_invocation)
+    plan_device = None if device is None else torch.device(device)
+
+    def jobs(config, detected_device):
+        return (
+            CompileJob.create(
+                "b12x.moe.fused_moe._preparation:compile_nvfp4_decode_tc_direct_pool",
+                NVFP4_DECODE_TC_DIRECT_POOL_TUNING.encode_query(query),
+                CompileJob.DEVICE_ORDINAL,
+            ),
+        )
+
+    def memory_requirements(config, detected_device):
+        from b12x.moe._shared.kernels.nvfp4_decode_tc import (
+            nvfp4_decode_tc_scratch_nbytes,
+        )
+
+        target_device = (
+            torch.device("cuda", detected_device.ordinal)
+            if detected_device is not None and detected_device.ordinal is not None
+            else (plan_device if plan_device is not None else torch.device("cpu"))
+        )
+        nbytes = nvfp4_decode_tc_scratch_nbytes(
+            query.max_tokens,
+            query.hidden_size,
+            query.intermediate_size,
+            query.top_k,
+        )
+        return MemoryRequirements(
+            scratch=(
+                scratch_buffer_spec(
+                    "nvfp4_decode_tc_direct_pool",
+                    nbytes=nbytes,
+                    device=target_device,
+                ),
+            )
+        )
+
+    def materialize(selection, detected_device):
+        bundle = compile_nvfp4_decode_tc_direct_pool(
+            NVFP4_DECODE_TC_DIRECT_POOL_TUNING.encode_query(query),
+            detected_device.ordinal,
+        )
+        load_programs(bundle)
+        state = _Nvfp4DecodeTcDirectPoolState(
+            query=query,
+            compiled=bundle,
+            device=torch.device("cuda", detected_device.ordinal),
+        )
+        return attach_programs(state, *bundle)
+
+    return Plan(
+        contract=NVFP4_DECODE_TC_DIRECT_POOL_TUNING,
+        query=query,
+        invocation=declaration_invocation,
+        override=override,
+        _compile_jobs=jobs,
+        _memory_requirements=memory_requirements,
+        _materialize=materialize,
+        _device=plan_device,
     )
