@@ -1975,9 +1975,12 @@ def _select_dynamic_tile_mn(
         planned_tile_m = int(planned_tile_m)
         if planned_tile_m not in {16, 32, 64, 128}:
             raise ValueError("planned dynamic tile M must be one of 16, 32, 64, 128")
-        if quant_mode in _MX_BYTE_CONTAINER_QUANT_MODES and planned_tile_m != 128:
+        if (
+            quant_mode == "w6a8_mx"
+            or (quant_mode == "w8a8_mx" and not is_gated_moe_activation(activation))
+        ) and planned_tile_m != 128:
             raise ValueError(
-                "MX byte-container recipes support only the M128 dynamic tile"
+                f"{quant_mode} ({activation}) supports only the M128 dynamic tile"
             )
         return planned_tile_m, _LEVEL_TILE_N
     routed_rows = max(1, int(routed_rows))

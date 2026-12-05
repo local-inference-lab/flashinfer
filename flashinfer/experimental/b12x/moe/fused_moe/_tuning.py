@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from b12x._lib.quant.block_codec import BLOCK_CODECS, block_codec
-from b12x.moe._shared.kernels.activations import moe_activation_w1_rows
+from b12x.moe._shared.kernels.activations import is_gated_moe_activation, moe_activation_w1_rows
 
 from dataclasses import dataclass, replace
 
@@ -806,11 +806,17 @@ def validate_moe_decode_config(
     if config.backend == "dynamic":
         if config.dynamic_tile_m not in {16, 32, 64, 128}:
             raise ValueError("dynamic_tile_m must be one of 16, 32, 64, 128")
-        if query.quant_mode in {"w6a8_mx", "w8a8_mx"} and config.dynamic_tile_m != 128:
-            # The MX byte-container dynamic kernels build only the (128, 128)
+        if (
+            query.quant_mode == "w6a8_mx"
+            or (
+                query.quant_mode == "w8a8_mx"
+                and not is_gated_moe_activation(query.activation)
+            )
+        ) and config.dynamic_tile_m != 128:
+            # w6a8_mx and ungated w8a8_mx dynamic kernels build only the (128, 128)
             # MMA tile; a smaller declared tile could not be materialized.
             raise ValueError(
-                "MX byte-container recipes require the production M128 dynamic tile"
+                "MX byte-container recipe requires the production M128 dynamic tile"
             )
         if config.dynamic_route_mode not in {"direct", "grouped"}:
             raise ValueError("dynamic_route_mode must be 'direct' or 'grouped'")
@@ -981,11 +987,14 @@ def _materialize_tuning(query, device, choice):
         raise ValueError("micro MoE does not support this concrete query")
     if config.backend == "dynamic":
         if (
-            effective_query.quant_mode in {"w6a8_mx", "w8a8_mx"}
-            and config.dynamic_tile_m != 128
-        ):
+            effective_query.quant_mode == "w6a8_mx"
+            or (
+                effective_query.quant_mode == "w8a8_mx"
+                and not is_gated_moe_activation(query.activation)
+            )
+        ) and config.dynamic_tile_m != 128:
             raise ValueError(
-                "MX byte-container recipes require the production M128 dynamic tile"
+                "MX byte-container recipe requires the production M128 dynamic tile"
             )
         try:
             _dynamic_direct_routing_selected(
@@ -1330,7 +1339,7 @@ TUNING = TuningContract(
     validate_query=_validate_query,
     validate_config=validate_moe_decode_config,
     default_config=_default_config,
-    candidate_contract_version=78,
+    candidate_contract_version=79,
     knobs=(
         Knob(
             name="backend",

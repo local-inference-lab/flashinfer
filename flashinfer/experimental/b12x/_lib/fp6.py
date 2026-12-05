@@ -1819,8 +1819,46 @@ def quantize_block_fp8_e4m3_bytes(
         scale_byte = Uint8(scale_u32 & Uint32(0xFF))
         inv_scale = ue8m0_output_scale_exact(scale_u32, global_scale_val)
         if inv_scale != Float32(0.0):
-            containers = _quantize_to_containers_e4m3(values, inv_scale)
-            q0, q1, q2, q3 = pack_32_byte_containers_to_4xu64(containers)
+            q0 = cvt_e4m3x8_f32(
+                values[0] * inv_scale,
+                values[1] * inv_scale,
+                values[2] * inv_scale,
+                values[3] * inv_scale,
+                values[4] * inv_scale,
+                values[5] * inv_scale,
+                values[6] * inv_scale,
+                values[7] * inv_scale,
+            )
+            q1 = cvt_e4m3x8_f32(
+                values[8] * inv_scale,
+                values[9] * inv_scale,
+                values[10] * inv_scale,
+                values[11] * inv_scale,
+                values[12] * inv_scale,
+                values[13] * inv_scale,
+                values[14] * inv_scale,
+                values[15] * inv_scale,
+            )
+            q2 = cvt_e4m3x8_f32(
+                values[16] * inv_scale,
+                values[17] * inv_scale,
+                values[18] * inv_scale,
+                values[19] * inv_scale,
+                values[20] * inv_scale,
+                values[21] * inv_scale,
+                values[22] * inv_scale,
+                values[23] * inv_scale,
+            )
+            q3 = cvt_e4m3x8_f32(
+                values[24] * inv_scale,
+                values[25] * inv_scale,
+                values[26] * inv_scale,
+                values[27] * inv_scale,
+                values[28] * inv_scale,
+                values[29] * inv_scale,
+                values[30] * inv_scale,
+                values[31] * inv_scale,
+            )
     return q0, q1, q2, q3, scale_byte
 
 

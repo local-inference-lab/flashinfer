@@ -21,6 +21,9 @@ from b12x._lib.fp6 import (
     quantize_block_fp6_e3m2,
     quantize_block_fp6_e3m2_containers,
     quantize_block_fp6_e3m2_fast,
+    quantize_block_fp6_e2m3_bytes,
+    quantize_block_fp6_e3m2_bytes,
+    quantize_block_fp8_e4m3_bytes,
     quantize_block_fp8_e4m3_containers,
 )
 from b12x._lib.dense_gemm_mxfp6 import emit_mxfp6_dense_mma_k_block
@@ -65,6 +68,21 @@ def moe_mxfp6_quantize_input_block_containers(
     if cutlass.const_expr(fmt_a == "e4m3"):
         return quantize_block_fp8_e4m3_containers(values, block_max, gs_value)
     return quantize_block_fp6_e2m3_containers(values, block_max, gs_value)
+
+
+@cute.jit
+def moe_mxfp6_quantize_input_block_bytes(
+    values: cute.Tensor,
+    block_max: Float32,
+    gs_value: Float32,
+    fmt_a: cutlass.Constexpr,
+) -> tuple[Uint64, Uint64, Uint64, Uint64, Uint8]:
+    """Quantize one 32-element MX-FP6/FP8 block to 4x u64 lanes + scale byte."""
+    if cutlass.const_expr(fmt_a == "e3m2"):
+        return quantize_block_fp6_e3m2_bytes(values, block_max, gs_value)
+    if cutlass.const_expr(fmt_a == "e4m3"):
+        return quantize_block_fp8_e4m3_bytes(values, block_max, gs_value)
+    return quantize_block_fp6_e2m3_bytes(values, block_max, gs_value)
 
 
 @cute.jit

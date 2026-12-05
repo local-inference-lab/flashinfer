@@ -54,8 +54,8 @@ from b12x._lib.intrinsics.memory import ld_shared_v2_u32
 from b12x._lib.intrinsics.memory import ld_shared_v4_u32
 from b12x._lib.smem import make_smem_memrange_alias
 from b12x.moe._shared.kernels.mxfp6_moe import moe_emit_mma_k_block
-from b12x.moe._shared.kernels.mxfp6_moe import moe_mxfp6_quantize_input_block_containers
-from b12x.moe._shared.kernels.mxfp6_moe import moe_mxfp6_store_expanded_global
+from b12x.moe._shared.kernels.mxfp6_moe import moe_mxfp6_quantize_input_block_bytes
+from b12x.moe._shared.kernels.mxfp6_moe import moe_mxfp6_store_bytes_u64_global
 from b12x._lib.intrinsics.mma import mxfp8_mma_m16n8k32_f32_e2m1
 from b12x._lib.intrinsics.mma import mxfp8_mma_m16n8k32_f32_e4m3
 from b12x.moe._shared.kernels.activations import normalize_moe_activation
@@ -77,7 +77,7 @@ from b12x._lib.intrinsics.memory import st_global_u64
 from b12x._lib.intrinsics.memory import st_global_v4_u32
 from b12x._lib.intrinsics.atomics import st_shared_f32
 from b12x._lib.intrinsics.atomics import st_shared_u32
-from b12x._lib.intrinsics.memory import st_shared_u8
+from b12x._lib.intrinsics.memory import st_shared_u64, st_shared_u8
 import cutlass.utils as utils
 from b12x._lib.intrinsics.reduction import warp_reduce
 from b12x.moe._shared.kernels.dynamic.staging import (
@@ -297,8 +297,15 @@ class MoEDynamicKernelBackend:
                 raise ValueError(
                     f"w8a8_mx requires sf_vec_size == 32 (MX K/32 blocks), got {sf_vec_size}"
                 )
-            if mma_tiler_mn != (128, 128):
-                raise ValueError("w8a8_mx supports mma_tiler_mn == (128, 128) only")
+            allowed_tiles = (
+                {(16, 128), (32, 128), (64, 128), (128, 128)}
+                if self.is_gated
+                else {(128, 128)}
+            )
+            if mma_tiler_mn not in allowed_tiles:
+                raise ValueError(
+                    f"w8a8_mx ({activation}) supports mma_tiler_mn in {sorted(allowed_tiles)} only"
+                )
             if swap_ab:
                 raise ValueError("w8a8_mx does not support swap_ab")
             if w4a8_repacked:
@@ -650,11 +657,18 @@ class MoEDynamicKernelBackend:
         if self.separate_w13_halves and self.swap_ab:
             raise ValueError("separate_w13_halves and swap_ab are mutually exclusive")
         self.w4a4_fc1_fused = bool(
-            quant_recipe == "nvfp4"
-            and self.is_gated
+            self.is_gated
             and not self.swap_ab
             and not self.separate_w13_halves
-            and mma_tiler_mn[0] <= 32
+            and (
+                (quant_recipe == "nvfp4" and mma_tiler_mn[0] <= 32)
+                or (quant_recipe == "w8a8_mx" and mma_tiler_mn[0] <= 64)
+            )
+        )
+        self.sc_aliases_sb_up = bool(
+            quant_recipe == "w8a8_mx"
+            and self.w4a4_fc1_fused
+            and not self.w4a8_repacked
         )
         # FC1 swap produce-tile width (intermediate cols per swapped MMA tile).
         # 32: for any 32-aligned n the gate-half base n%128 in {0,32,64,96}, so
@@ -673,7 +687,7 @@ class MoEDynamicKernelBackend:
         # capacity.
         a_tile_m = (
             mma_tiler_mn[0]
-            if self.quant_recipe == "nvfp4" and not self.swap_ab
+            if self.quant_recipe in ("nvfp4", "w8a8_mx") and not self.swap_ab
             else max(128, mma_tiler_mn[0])
         )
         self.sa_tile_shape_mk = (a_tile_m, tile_k)
@@ -1017,8 +1031,15 @@ class MoEDynamicKernelBackend:
             cute.size(cute.filter_zeros(sfb_smem).shape) * self.sf_dtype.width // 8
         )
         per_stage = a_bytes + nb * b_bytes + sfa_bytes + nb * sfb_bytes + n_pipe * 2 * 8
+        if self.sc_aliases_sb_up:
+            self.epi_stage = 1
+        sc_fixed_bytes = (
+            0
+            if self.sc_aliases_sb_up
+            else self.tile_shape_mnk[0] * self.tile_shape_mnk[1] * 2
+        )
         fixed = (
-            self.tile_shape_mnk[0] * self.tile_shape_mnk[1] * 2  # sC (bf16 epi)
+            sc_fixed_bytes  # sC (bf16 epi; aliases sB_up when sc_aliases_sb_up)
             + 2 * (self.num_mma_warps + 1) * 32 * 4  # route caches
             + self.tile_shape_mnk[0] * 8  # scatter caches
             + 8 * 8
@@ -1160,9 +1181,13 @@ class MoEDynamicKernelBackend:
         self.route_storage_entries = self.num_route_warps * 32
         self.sSFA_storage_elems = cute.cosize(self.sfa_smem_layout_staged)
         self.sSFB_up_storage_elems = cute.cosize(self.sfb_smem_layout_staged)
-        self.sC_storage_elems = cute.cosize(self.epi_smem_layout_staged)
+        self.sC_storage_elems = (
+            1 if self.sc_aliases_sb_up else cute.cosize(self.epi_smem_layout_staged)
+        )
         self.aux_buffer_align_bytes = self.buffer_align_bytes
-        self.sC_storage_align_bytes = self.buffer_align_bytes
+        self.sC_storage_align_bytes = (
+            1 if self.sc_aliases_sb_up else self.buffer_align_bytes
+        )
         if cutlass.const_expr(self.w4a8_repacked):
             w4a8_sA_bytes = (
                 (1 + self.w4a8_depth) * self.tile_shape_mnk[0] * self.tile_shape_mnk[2]
@@ -2815,6 +2840,20 @@ class MoEDynamicKernelBackend:
                 epi_smem_staged.outer,
                 swizzle=epi_smem_staged.inner,
             )
+        elif cutlass.const_expr(self.sc_aliases_sb_up):
+            sC_alias_ptr = cute.recast_ptr(
+                storage.sB_up.data_ptr().align(16),
+                dtype=cutlass.BFloat16,
+            )
+            sC_alias = make_smem_memrange_alias(
+                cutlass.BFloat16,
+                cute.cosize(epi_smem_staged),
+                sC_alias_ptr,
+            )
+            sC = sC_alias.get_tensor(
+                epi_smem_staged.outer,
+                swizzle=epi_smem_staged.inner,
+            )
         else:
             sC = storage.sC.get_tensor(
                 epi_smem_staged.outer,
@@ -3791,8 +3830,8 @@ class MoEDynamicKernelBackend:
                                             block_max = fmax_f32(
                                                 block_max, fabs_f32(value)
                                             )
-                                        containers, scale_byte = (
-                                            moe_mxfp6_quantize_input_block_containers(
+                                        q0, q1, q2, q3, scale_byte = (
+                                            moe_mxfp6_quantize_input_block_bytes(
                                                 values,
                                                 block_max,
                                                 gs_value,
@@ -3805,10 +3844,13 @@ class MoEDynamicKernelBackend:
                                         ) * output_bytes_per_row + (
                                             sf_idx * packed_bytes_per_sf_block
                                         )
-                                        moe_mxfp6_store_expanded_global(
+                                        moe_mxfp6_store_bytes_u64_global(
                                             packed_a_storage,
                                             output_offset,
-                                            containers,
+                                            q0,
+                                            q1,
+                                            q2,
+                                            q3,
                                         )
 
                                         k_tile_idx = sf_idx // Int32(4)
@@ -7100,6 +7142,8 @@ class MoEDynamicKernelBackend:
                                                 up_acc[None, _mt, _nt],
                                             )
                         # Activation + quant into sA
+                        if cutlass.const_expr(self.sc_aliases_sb_up):
+                            self.epilog_sync_barrier.arrive_and_wait()
                         sA_u8 = cute.recast_tensor(sA[None, None, 0], cutlass.Uint8)
                         if cutlass.const_expr(self.is_mxf8):
                             # Byte-container intermediate (w6a8_mx / w8a8_mx):
@@ -7181,20 +7225,20 @@ class MoEDynamicKernelBackend:
                                 # once per slice and cannot wipe earlier
                                 # epi-buffer stores.
                                 zero_total = Int32(128) * sf_blocks_per_row
-                                zero_idx = Int32(tidx)
+                                zero_stride_u64 = Int32(
+                                    self.num_mma_warps * self.num_threads_per_warp * 8
+                                )
+                                zero_idx = Int32(tidx) * Int32(8)
                                 while zero_idx < zero_total:
-                                    st_shared_u8(sfa_base_addr + zero_idx, Uint8(0))
-                                    zero_idx += Int32(
-                                        self.num_mma_warps * self.num_threads_per_warp
-                                    )
-                                self.epilog_sync_barrier.arrive_and_wait()
-                                zero_total_sa = Int32(128) * packed_cols
-                                zsa_idx = Int32(tidx)
+                                    st_shared_u64(sfa_base_addr + zero_idx, Uint64(0))
+                                    zero_idx += zero_stride_u64
+                                zero_total_sa = (
+                                    Int32(self.sa_tile_shape_mk[0]) * packed_cols
+                                )
+                                zsa_idx = Int32(tidx) * Int32(8)
                                 while zsa_idx < zero_total_sa:
-                                    st_shared_u8(sa_base_addr + zsa_idx, Uint8(0))
-                                    zsa_idx += Int32(
-                                        self.num_mma_warps * self.num_threads_per_warp
-                                    )
+                                    st_shared_u64(sa_base_addr + zsa_idx, Uint64(0))
+                                    zsa_idx += zero_stride_u64
                                 self.epilog_sync_barrier.arrive_and_wait()
                             quant_gs_value = gs_value
                             if cutlass.const_expr(self.dynamic_down_scale):
@@ -7233,8 +7277,8 @@ class MoEDynamicKernelBackend:
                                         )
                                         values[elem_idx] = value
                                         block_max = fmax_f32(block_max, fabs_f32(value))
-                                    containers, scale_byte = (
-                                        moe_mxfp6_quantize_input_block_containers(
+                                    q0, q1, q2, q3, scale_byte = (
+                                        moe_mxfp6_quantize_input_block_bytes(
                                             values,
                                             block_max,
                                             quant_gs_value,
@@ -7244,19 +7288,18 @@ class MoEDynamicKernelBackend:
                                     # Byte-container swizzled store into the
                                     # Float8 A smem (8-bit K-major SW128 atom
                                     # Sw<3,4,3>): the physical offset is
-                                    # flat ^ ((row&7)<<4). Raw addressing —
-                                    # the recast sA_u8 view is un-swizzled and
-                                    # only correct at row 0 for this atom.
+                                    # flat ^ ((row&7)<<4). Because _row_sw only
+                                    # touches bits [6:4], each 16-byte aligned
+                                    # half-block is contiguous after swizzle and
+                                    # can be written with two 8-byte stores.
                                     _row_sw = (row & Int32(7)) << Int32(4)
                                     _row_flat = row * Int32(self.tile_shape_mnk[2])
-                                    for elem_idx in cutlass.range_constexpr(32):
-                                        _flat = (
-                                            _row_flat + block_start + Int32(elem_idx)
-                                        )
-                                        st_shared_u8(
-                                            sa_base_addr + (_flat ^ _row_sw),
-                                            containers[elem_idx],
-                                        )
+                                    _off0 = (_row_flat + block_start) ^ _row_sw
+                                    _off1 = (_row_flat + block_start + Int32(16)) ^ _row_sw
+                                    st_shared_u64(sa_base_addr + _off0, q0)
+                                    st_shared_u64(sa_base_addr + _off0 + Int32(8), q1)
+                                    st_shared_u64(sa_base_addr + _off1, q2)
+                                    st_shared_u64(sa_base_addr + _off1 + Int32(8), q3)
                                 else:
                                     values = cute.make_rmem_tensor(
                                         (16,), cutlass.Float32

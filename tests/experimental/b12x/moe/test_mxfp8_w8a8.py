@@ -528,8 +528,18 @@ def test_dynamic_kernel_w8a8_shares_mxf8_geometry_without_fp6_packing() -> None:
 
     with pytest.raises(ValueError, match="sf_vec_size"):
         MoEDynamicKernelBackend(16, (128, 128), quant_recipe="w8a8_mx")
+    for m in (16, 32, 64):
+        small = MoEDynamicKernelBackend(
+            32, (m, 128), quant_recipe="w8a8_mx", activation="silu"
+        )
+        assert small.tile_shape_mnk == (m, 128, 128)
+        assert small.w4a4_fc1_fused is True
+        assert small.sc_aliases_sb_up is True
     with pytest.raises(ValueError, match="mma_tiler_mn"):
-        MoEDynamicKernelBackend(32, (64, 128), quant_recipe="w8a8_mx")
+        MoEDynamicKernelBackend(32, (64, 64), quant_recipe="w8a8_mx")
+    for m in (16, 32, 64):
+        with pytest.raises(ValueError, match="mma_tiler_mn"):
+            MoEDynamicKernelBackend(32, (m, 128), quant_recipe="w8a8_mx", activation="relu2")
     with pytest.raises(ValueError, match="swap_ab"):
         MoEDynamicKernelBackend(32, (128, 128), quant_recipe="w8a8_mx", swap_ab=True)
     with pytest.raises(ValueError, match="direct_routing"):
@@ -542,8 +552,8 @@ def test_dynamic_kernel_w8a8_shares_mxf8_geometry_without_fp6_packing() -> None:
         )
 
 
-def test_w8a8_tuning_requires_dynamic_backend_and_m128_tile() -> None:
-    """Tuning validation admits only the dynamic backend and M128 tile."""
+def test_w8a8_tuning_requires_dynamic_backend_and_valid_tile() -> None:
+    """Tuning validation admits only the dynamic backend and supported M tiles."""
     from b12x.moe.fused_moe._tuning import (
         MoeDecodeConfig,
         MoeDecodeQuery,
@@ -603,18 +613,43 @@ def test_w8a8_tuning_requires_dynamic_backend_and_m128_tile() -> None:
             ),
             None,
         )
-    with pytest.raises(ValueError, match="M128"):
+    for tile_m in (16, 32, 64, 128):
         validate_moe_decode_config(
             query(),
             MoeDecodeConfig(
                 backend="dynamic",
                 route_planner="internal",
                 max_active_clusters=None,
-                dynamic_tile_m=16,
+                dynamic_tile_m=tile_m,
                 dynamic_route_mode="grouped",
             ),
             None,
         )
+    with pytest.raises(ValueError, match="dynamic_tile_m"):
+        validate_moe_decode_config(
+            query(),
+            MoeDecodeConfig(
+                backend="dynamic",
+                route_planner="internal",
+                max_active_clusters=None,
+                dynamic_tile_m=48,
+                dynamic_route_mode="grouped",
+            ),
+            None,
+        )
+    for tile_m in (16, 32, 64):
+        with pytest.raises(ValueError, match="M128"):
+            validate_moe_decode_config(
+                query(activation="relu2"),
+                MoeDecodeConfig(
+                    backend="dynamic",
+                    route_planner="internal",
+                    max_active_clusters=None,
+                    dynamic_tile_m=tile_m,
+                    dynamic_route_mode="grouped",
+                ),
+                None,
+            )
 
 
 def _ue8m0_byte_from_asm(block_max: torch.Tensor, gs: torch.Tensor) -> torch.Tensor:
@@ -1034,3 +1069,94 @@ def test_w8a8_prepared_capacity_reuses_launches_for_live_counts():
             metrics = compare_to_reference(actual.float(), reference)
             assert metrics.cos >= _MIN_COS, metrics
             assert torch.isfinite(actual).all() and torch.count_nonzero(actual)
+
+
+@pytest.mark.parametrize("tile_m", [16, 32, 64])
+@pytest.mark.parametrize("i", [INTERMEDIATE_SIZE, 320, 96])
+def test_w8a8_small_tiles_match_oracle(tile_m: int, i: int) -> None:
+    """Fused small-M w8a8_mx tiles (M16/M32/M64) with sC aliasing match oracle."""
+    require_b12x()
+    from b12x.moe import fused_moe
+    from b12x.moe._shared.kernels.reference import (
+        compare_to_reference,
+        moe_reference_w8a8_mx,
+    )
+    from b12x.preparation import PreparationSession, PreparedCall
+
+    device = torch.device("cuda")
+    experts, k, tokens = NUM_EXPERTS, HIDDEN_SIZE, 16
+    prepared, native = _prepare_experts(fused_moe, experts, k, i, device)
+    a = (torch.randn(tokens, k, device=device) * 0.25).to(torch.bfloat16)
+    topk_ids, topk_weights = _routes(experts, tokens, TOP_K, device)
+    output = torch.empty(tokens, k, dtype=torch.bfloat16, device=device)
+
+    config = fused_moe.MoeDecodeConfig(
+        backend="dynamic",
+        route_planner="internal",
+        max_active_clusters=None,
+        dynamic_tile_m=tile_m,
+        dynamic_route_mode="grouped",
+    )
+    plan = fused_moe.plan_execution(
+        experts=prepared,
+        capacity=fused_moe.ExecutionCapacity(max_tokens=tokens, top_k=TOP_K),
+        invocation={"deterministic_output": True},
+        override=config,
+    )
+
+    def primer(state):
+        scratch = tuple(
+            torch.empty(spec.shape, dtype=spec.dtype, device=spec.device)
+            for spec in state.scratch.scratch_specs()
+        )
+        binding = state.bind(
+            a=a,
+            experts=prepared,
+            topk_ids=topk_ids,
+            topk_weights=topk_weights,
+            output=output,
+            scratch=scratch,
+        )
+        return PreparedCall(run=lambda: state.run(binding), owners=(scratch, binding))
+
+    with PreparationSession(device=device, autotune=False, compile_workers=0) as session:
+        session.prepare((plan.request(name=f"w8a8-m{tile_m}-i{i}", prepare_call=primer),))
+        session.freeze()
+        scratch = tuple(
+            torch.empty(spec.shape, dtype=spec.dtype, device=spec.device)
+            for spec in plan.scratch_specs()
+        )
+        binding = fused_moe.bind(
+            plan,
+            a=a,
+            experts=prepared,
+            topk_ids=topk_ids,
+            topk_weights=topk_weights,
+            output=output,
+            scratch=scratch,
+        )
+        actual = fused_moe.run(binding=binding)
+        torch.cuda.synchronize()
+
+    reference = moe_reference_w8a8_mx(
+        a.float(),
+        native["w13"],
+        native["w13_scale"],
+        native["w1_alpha"],
+        native["w2"],
+        native["w2_scale"],
+        native["w2_alpha"],
+        topk_ids,
+        topk_weights,
+        experts,
+        k,
+        i,
+        a1_gscale=native["a1_gscale"],
+        a2_gscale=native["a2_gscale"],
+    )
+    assert bool(torch.isfinite(actual.float()).all().item())
+    metrics = compare_to_reference(actual.float(), reference)
+    assert metrics.cos >= _MIN_COS, metrics
+    rms = float(reference.square().mean().sqrt().item())
+    assert rms > 0.0, "the fixture must produce signal"
+    assert metrics.rmse / rms <= _MAX_NORMALIZED_RMSE, metrics
