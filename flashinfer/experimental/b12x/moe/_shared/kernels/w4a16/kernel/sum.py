@@ -40,6 +40,7 @@ class W4A16TopKSumKernel:
         broadcast_svh: bool = False,
         float32_output: bool = False,
         apply_topk_weights: bool = False,
+        vec8_tiles_h: int | None = None,
     ):
         if element_dtype not in {"bf16", "fp16"}:
             raise ValueError(f"unsupported element_dtype {element_dtype!r}")
@@ -95,7 +96,10 @@ class W4A16TopKSumKernel:
             and self.topk <= 32
         )
         packs = self.hidden_size // 8
-        self.vec8_tiles_h = 14 if packs >= 256 else 4 if packs >= 128 else 1
+        if vec8_tiles_h is not None:
+            self.vec8_tiles_h = int(vec8_tiles_h)
+        else:
+            self.vec8_tiles_h = 14 if packs >= 256 else 4 if packs >= 128 else 1
         self.vec8_packs_per_tile = (packs + self.vec8_tiles_h - 1) // self.vec8_tiles_h
         self.vec8_threads = (
             64
