@@ -648,8 +648,13 @@ def _prepare_weights(
                 raise ValueError(
                     "ModelOpt NVFP4 A4/A8 preparation requires activation scales"
                 )
+            scale_shape = (
+                ()
+                if plan.source.format.value == "mxfp8_e8m0_k32"
+                else (plan.geometry.num_experts,)
+            )
             input_scale = (torch.empty if allocate is None else allocate)(
-                (plan.geometry.num_experts,),
+                scale_shape,
                 dtype=torch.float32,
                 device=weights.w13.device,
             ).fill_(1)
