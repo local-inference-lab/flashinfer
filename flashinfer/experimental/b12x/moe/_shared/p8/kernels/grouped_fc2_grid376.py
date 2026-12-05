@@ -4866,6 +4866,7 @@ class P8CoupledPrefillFC2KernelDX2(P8CoupledPrefillFC2Kernel):
             grid=(1, 1, 376),
             block=[self.threads_per_cta, 1, 1],
             min_blocks_per_mp=2,
+            preferred_smem_carveout=100,
             stream=stream,
         )
 
