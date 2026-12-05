@@ -167,8 +167,12 @@ class MoEDynamicKernelBackend:
         mxfp6_fmt_a: str | None = None,
         mxfp6_fmt_b: str | None = None,
         trellis_bits: int | None = None,
+        fc2_trellis_bits: int | None = None,
+        trellis_codebook: str = "lut_e4m3",
         trellis_intermediate_hadamard: bool = False,
         trellis_direct_lut: bool = False,
+        trellis_output_svh: bool = False,
+        trellis_broadcast_svh: bool = False,
     ):
         """Record the dynamic-kernel specialization and reject unsupported recipe
         combinations.
@@ -359,12 +363,26 @@ class MoEDynamicKernelBackend:
         elif trellis_bits is not None:
             raise ValueError("trellis_bits is only valid for w4a8_trellis")
         self.trellis_bits = 0 if trellis_bits is None else int(trellis_bits)
+        _fc2_bits = trellis_bits if fc2_trellis_bits is None else fc2_trellis_bits
+        if self.w4a8_trellis and _fc2_bits not in (2, 3, 4):
+            raise ValueError(
+                f"w4a8_trellis requires fc2_trellis_bits in {{2, 3, 4}}, got {_fc2_bits!r}"
+            )
+        self.fc2_trellis_bits = 0 if _fc2_bits is None else int(_fc2_bits)
+        self.trellis_codebook = str(trellis_codebook).lower()
+        self.trellis_mcg = self.w4a8_trellis and self.trellis_codebook == "mcg"
         if trellis_intermediate_hadamard and not self.w4a8_trellis:
             raise ValueError(
                 "trellis_intermediate_hadamard requires quant_recipe='w4a8_trellis'"
             )
         self.trellis_intermediate_hadamard = bool(trellis_intermediate_hadamard)
-        self.trellis_direct_lut = bool(trellis_direct_lut) and self.w4a8_trellis
+        self.trellis_direct_lut = (
+            bool(trellis_direct_lut) and self.w4a8_trellis and not self.trellis_mcg
+        )
+        self.trellis_output_svh = bool(trellis_output_svh) and self.trellis_mcg
+        self.trellis_broadcast_svh = (
+            bool(trellis_broadcast_svh) and self.trellis_output_svh
+        )
         self.w4a8_repacked = bool(w4a8_repacked)
         self.w4a8_n64_repacked = bool(w4a8_n64_repacked)
         self.w4a8_n64_tail = bool(w4a8_n64_tail)
@@ -489,6 +507,7 @@ class MoEDynamicKernelBackend:
                 trellis_direct_lut=(
                     self.trellis_direct_lut and self.w4a8_split_materialized
                 ),
+                trellis_codebook=self.trellis_codebook,
                 # This helper is gated-only and is never launched unless the
                 # split materialized path is active.  Use a valid inert
                 # specialization for non-split activations (notably ReLU2)
@@ -504,12 +523,19 @@ class MoEDynamicKernelBackend:
                 n64_repacked=self.w4a8_n64_repacked,
                 n64_tail=self.w4a8_n64_tail,
                 trellis_bits=(
-                    trellis_bits
+                    self.fc2_trellis_bits
                     if self.w4a8_trellis and self.w4a8_split_materialized
                     else None
                 ),
                 trellis_direct_lut=(
                     self.trellis_direct_lut and self.w4a8_split_materialized
+                ),
+                trellis_codebook=self.trellis_codebook,
+                trellis_output_svh=(
+                    self.trellis_output_svh and self.w4a8_split_materialized
+                ),
+                trellis_broadcast_svh=(
+                    self.trellis_broadcast_svh and self.w4a8_split_materialized
                 ),
             )
         if self.w4a8_repacked and quant_recipe not in ("w4a8_mx", "w4a8_trellis"):
@@ -2737,7 +2763,7 @@ class MoEDynamicKernelBackend:
                 self.sC_storage_align_bytes,
             ]
             trellis_lut_smem: cute.struct.Align[
-                cute.struct.MemRange[cutlass.Uint8, 4096 if self.w4a8_trellis else 16],
+                cute.struct.MemRange[cutlass.Uint8, 4096 if (self.w4a8_trellis and not self.trellis_mcg) else 16],
                 16,
             ]
             reduce_scratch: cute.struct.MemRange[cutlass.Float32, 5]
@@ -2868,7 +2894,7 @@ class MoEDynamicKernelBackend:
             )
         sfa_base_addr = ctrl_base_addr + Int32(Storage._offsets["sSFA"])
         reduce_scratch_addr = ctrl_base_addr + Int32(Storage._offsets["reduce_scratch"])
-        if cutlass.const_expr(self.w4a8_trellis):
+        if cutlass.const_expr(self.w4a8_trellis and not self.trellis_mcg):
             # Stage the 4 KiB value table once; every later decode gathers
             # from shared memory. The phase-0 grid barrier orders the copy
             # ahead of any consumer decode.
