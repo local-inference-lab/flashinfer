@@ -1514,10 +1514,10 @@ def pack_fp8_block_scaled_weight_mxfp8(
     if k % 64 != 0:
         _check_mxfp8_k(k)
     block_size = tuple(block_size)
-    if block_size not in ((128, 128), (32, 32)):
+    if block_size not in ((128, 128), (32, 32), (1, 32)):
         raise ValueError(f"unsupported FP8 weight block_size {block_size}")
-    if block_size == (32, 32) and not _scale_is_exact_ue8m0(scale):
-        raise ValueError("32x32 weight scales must be exact UE8M0")
+    if block_size in ((32, 32), (1, 32)) and not _scale_is_exact_ue8m0(scale):
+        raise ValueError(f"{block_size[0]}x{block_size[1]} weight scales must be exact UE8M0")
 
     # Arbitrary fp32 checkpoint scales (e.g. DeepSeek `weight_scale_inv`) are not
     # powers of two; re-quantize onto exact UE8M0 instead of rounding the scale

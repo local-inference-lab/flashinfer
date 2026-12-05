@@ -177,6 +177,7 @@ def _canonical_plan_execution(
     override: MoeDecodeConfig | None = None,
     scale_expansion=None,
     activation_mode: ActivationMode | None = None,
+    smallm_max_tokens: int | None = None,
 ):
     """Declare capacity variants; preparation publishes executable states."""
     return _plan_execution(
@@ -187,6 +188,7 @@ def _canonical_plan_execution(
         override=override,
         scale_expansion=scale_expansion,
         activation_mode=activation_mode,
+        smallm_max_tokens=smallm_max_tokens,
     )
 
 
