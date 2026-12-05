@@ -726,6 +726,196 @@ class _CombineNorm:
                 )
 
 
+class _Fused4StreamPackedCombineNorm:
+    """Single-block 4-stream PackedCombineNorm that loads block_output[token] once into registers."""
+
+    _PACK_ELEMENTS = 8
+    _THREADS = 256
+    _WARPS = _THREADS // 32
+
+    def __init__(
+        self,
+        streams: int,
+        hidden_size: int,
+        zero_centered: bool = True,
+        fp32_weight: bool = False,
+        threads: int = 256,
+    ) -> None:
+        self._THREADS = int(threads)
+        self._WARPS = self._THREADS // 32
+        self.streams = int(streams)
+        self.hidden_size = int(hidden_size)
+        self.zero_centered = bool(zero_centered)
+        self.fp32_weight = bool(fp32_weight)
+        self.packs = self.hidden_size // self._PACK_ELEMENTS
+        self.items = (self.packs + self._THREADS - 1) // self._THREADS
+
+    @cute.jit
+    def __call__(
+        self,
+        state: cute.Pointer,
+        block_output: cute.Pointer,
+        logits: cute.Pointer,
+        weight: cute.Pointer,
+        combined: cute.Pointer,
+        normalized: cute.Pointer,
+        eps: Float32,
+        tokens: Int32,
+        logit_stride: Int64,
+        stream: cuda.CUstream,
+    ) -> None:
+        self.kernel(
+            state,
+            block_output,
+            logits,
+            weight,
+            combined,
+            normalized,
+            eps,
+            logit_stride,
+        ).launch(grid=(tokens, 1, 1), block=(self._THREADS, 1, 1), stream=stream)
+
+    @cute.kernel
+    def kernel(
+        self,
+        state: cute.Pointer,
+        block_output: cute.Pointer,
+        logits: cute.Pointer,
+        weight: cute.Pointer,
+        combined: cute.Pointer,
+        normalized: cute.Pointer,
+        eps: Float32,
+        logit_stride: Int64,
+    ) -> None:
+        token, _, _ = cute.arch.block_idx()
+        thread, _, _ = cute.arch.thread_idx()
+        thread_i = Int32(thread)
+        allocator = cutlass.utils.SmemAllocator()
+        reduction = allocator.allocate_tensor(
+            Float32, cute.make_layout((1, self._WARPS)), byte_alignment=16
+        )
+
+        # Load block_output[token] once into registers and reuse across all 4 residual streams.
+        output_base = Int64(block_output.toint()) + Int64(token) * Int64(
+            self.hidden_size * 2
+        )
+        out_f = cute.make_rmem_tensor((self.items, self._PACK_ELEMENTS), Float32)
+        for item in cutlass.range_constexpr(self.items):
+            pack = thread_i + Int32(item * self._THREADS)
+            if pack < Int32(self.packs):
+                byte_offset = pack.to(Int64) * Int64(16)
+                output_words = ld_global_v4_u32(output_base + byte_offset)
+                for word in cutlass.range_constexpr(4):
+                    lo, hi = bfloat2_to_float2_scaled(
+                        output_words[word], Float32(1.0)
+                    )
+                    out_f[item, word * 2] = lo
+                    out_f[item, word * 2 + 1] = hi
+            else:
+                for e in cutlass.range_constexpr(self._PACK_ELEMENTS):
+                    out_f[item, e] = Float32(0.0)
+
+        tok_stream_base = Int64(token) * Int64(self.streams)
+        weight_stride_b = Int64(self.hidden_size * (4 if self.fp32_weight else 2))
+        row_stride_b = Int64(self.hidden_size * 2)
+        lane = thread_i % Int32(32)
+
+        for s in cutlass.range_constexpr(self.streams):
+            scale = Float32(0.0)
+            if lane == Int32(0):
+                logit_offset = Int64(token) * logit_stride + Int64(s)
+                scale = Float32(2.0) * _sigmoid(
+                    Float32(logits[logit_offset]) / Float32(self.streams)
+                )
+            scale = Float32(cute.arch.shuffle_sync(scale, Int32(0)))
+            stream_off = (tok_stream_base + Int64(s)) * row_stride_b
+            state_base = Int64(state.toint()) + stream_off
+            combined_base = Int64(combined.toint()) + stream_off
+            normalized_base = Int64(normalized.toint()) + stream_off
+            weight_base = Int64(weight.toint()) + Int64(s) * weight_stride_b
+
+            rounded = cute.make_rmem_tensor((self.items, self._PACK_ELEMENTS), Float32)
+            square_sum = Float32(0.0)
+            for item in cutlass.range_constexpr(self.items):
+                for e in cutlass.range_constexpr(self._PACK_ELEMENTS):
+                    rounded[item, e] = Float32(0.0)
+                pack = thread_i + Int32(item * self._THREADS)
+                if pack < Int32(self.packs):
+                    byte_offset = pack.to(Int64) * Int64(16)
+                    state_words = ld_global_v4_u32(state_base + byte_offset)
+                    combined_words = cute.make_rmem_tensor((4,), Uint32)
+                    for word in cutlass.range_constexpr(4):
+                        state_lo, state_hi = bfloat2_to_float2_scaled(
+                            state_words[word], Float32(1.0)
+                        )
+                        e = word * 2
+                        combined_words[word] = pack_f32x2_to_bfloat2(
+                            state_lo + scale * out_f[item, e],
+                            state_hi + scale * out_f[item, e + 1],
+                        )
+                        v_lo, v_hi = bfloat2_to_float2_scaled(
+                            combined_words[word], Float32(1.0)
+                        )
+                        rounded[item, e] = v_lo
+                        rounded[item, e + 1] = v_hi
+                    st_global_v4_u32(
+                        combined_base + byte_offset,
+                        combined_words[0],
+                        combined_words[1],
+                        combined_words[2],
+                        combined_words[3],
+                    )
+                for e in cutlass.range_constexpr(self._PACK_ELEMENTS):
+                    v = rounded[item, e]
+                    square_sum += v * v
+
+            total = _block_sum(square_sum, reduction)
+            cute.arch.barrier()
+            inv_rms = cute.math.rsqrt(
+                total / Float32(self.hidden_size) + eps, fastmath=True
+            )
+
+            for item in cutlass.range_constexpr(self.items):
+                pack = thread_i + Int32(item * self._THREADS)
+                if pack < Int32(self.packs):
+                    byte_offset = pack.to(Int64) * Int64(16)
+                    gains = cute.make_rmem_tensor((self._PACK_ELEMENTS,), Float32)
+                    if cutlass.const_expr(self.fp32_weight):
+                        for half in cutlass.range_constexpr(2):
+                            words = ld_global_v4_u32(
+                                weight_base
+                                + byte_offset * Int64(2)
+                                + Int64(half * 16)
+                            )
+                            for word in cutlass.range_constexpr(4):
+                                gains[half * 4 + word] = u32_as_f32(words[word])
+                    else:
+                        weight_words = ld_global_v4_u32(weight_base + byte_offset)
+                        for word in cutlass.range_constexpr(4):
+                            lo, hi = bfloat2_to_float2_scaled(
+                                weight_words[word], Float32(1.0)
+                            )
+                            gains[word * 2], gains[word * 2 + 1] = lo, hi
+                    normalized_words = cute.make_rmem_tensor((4,), Uint32)
+                    for word in cutlass.range_constexpr(4):
+                        e = word * 2
+                        w_lo, w_hi = gains[e], gains[e + 1]
+                        if cutlass.const_expr(self.zero_centered):
+                            w_lo += Float32(1.0)
+                            w_hi += Float32(1.0)
+                        normalized_words[word] = pack_f32x2_to_bfloat2(
+                            rounded[item, e] * inv_rms * w_lo,
+                            rounded[item, e + 1] * inv_rms * w_hi,
+                        )
+                    st_global_v4_u32(
+                        normalized_base + byte_offset,
+                        normalized_words[0],
+                        normalized_words[1],
+                        normalized_words[2],
+                        normalized_words[3],
+                    )
+
+
 class _PackedCombineNorm:
     _PACK_ELEMENTS = 8
     _THREADS = 256
@@ -965,7 +1155,7 @@ def _compile(
                 *args,
                 compile_spec=KernelCompileSpec.from_key(
                     "norm.hyperconnection.cute",
-                    11,
+                    12,
                     key,
                 ),
             )
