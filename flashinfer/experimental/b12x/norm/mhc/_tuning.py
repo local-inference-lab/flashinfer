@@ -628,7 +628,7 @@ TUNING = TuningContract(
     default_config=_default_config,
     validate_query=_validate_query,
     validate_config=_validate,
-    candidate_contract_version=34,
+    candidate_contract_version=35,
     knobs=(
         Knob(
             name="backend",

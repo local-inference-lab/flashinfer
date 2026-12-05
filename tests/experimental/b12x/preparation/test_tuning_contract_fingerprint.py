@@ -36,7 +36,7 @@ def test_bumped_candidate_contract_versions():
 
     assert moe_tuning.TUNING.candidate_contract_version == 79
     assert bf16_gemv_tuning.TUNING.candidate_contract_version == 21
-    assert mhc_tuning.TUNING.candidate_contract_version == 34
+    assert mhc_tuning.TUNING.candidate_contract_version == 35
 
 
 def test_every_registered_contract_has_deterministic_source_fingerprint():
