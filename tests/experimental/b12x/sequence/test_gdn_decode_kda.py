@@ -1229,3 +1229,168 @@ def test_kda_padded_state_slot_past_int32_element_boundary() -> None:
     del binding, recurrent_state, state_storage
     gc.collect()
     torch.cuda.empty_cache()
+
+
+def test_kda_fused_verify_zero_accepted_does_not_read_before_conv_state() -> None:
+    """Fused KDA verify must mask source_position < 0 to zero when num_accepted_tokens == 0."""
+    from b12x.preparation import PreparationSession, PreparedCall
+    from b12x.sequence import short_conv
+    from b12x.sequence.gdn_decode import _fused_verify as fused
+
+    device = require_sm120()
+    heads, window, slots = 2, 4, 3
+    channels = 3 * heads * 128
+    capacity = 3 + (window - 1)
+    slot_stride = channels * capacity
+
+    # Place NaN poison right before conv_state slot 0 so reading source_position == -1
+    # at slot 0, channel 0 contaminates output and updated conv_state with NaN.
+    guarded_conv = torch.full(
+        (slot_stride + slots * slot_stride,),
+        float("nan"),
+        dtype=torch.bfloat16,
+        device=device,
+    )
+    guarded_conv[slot_stride:].normal_(0.0, 0.2)
+    conv_state = guarded_conv[slot_stride:].as_strided(
+        (slots, channels, capacity), (slot_stride, capacity, 1)
+    )
+
+    x = _randn((window, channels), device=device)
+    conv_weight = _randn((channels, 4), device=device, scale=0.2)
+    mixed_qkv = torch.empty_like(x)
+    raw_g = _randn((window, heads, 128), device=device)
+    raw_beta = _randn((window, heads), device=device)
+    z = _randn((window, heads, 128), device=device)
+    A_log = _randn((heads,), device=device, dtype=torch.float32, scale=0.1)
+    dt_bias = _randn((heads, 128), device=device, dtype=torch.float32, scale=0.1)
+    norm_weight = (
+        1.0 + _randn((128,), device=device, dtype=torch.float32, scale=0.05)
+    ).contiguous()
+    recurrent_state = _randn(
+        (slots, heads, 128, 128), device=device, dtype=torch.float32, scale=0.1
+    )
+    query_start_loc = torch.tensor([0, window], dtype=torch.int32, device=device)
+    state_slot_ids = torch.tensor([0], dtype=torch.int64, device=device)
+    state_is_fresh = torch.tensor([False], dtype=torch.bool, device=device)
+    num_accepted_tokens = torch.tensor([0], dtype=torch.int32, device=device)
+    state_indices = torch.tensor([[1, 2, 0, 0]], dtype=torch.int32, device=device)
+    num_seqs = torch.tensor([1], dtype=torch.int32, device=device)
+    num_tokens = torch.tensor([window], dtype=torch.int32, device=device)
+    output = torch.full(
+        (window, heads, 128), float("nan"), dtype=torch.bfloat16, device=device
+    )
+    correction_cache = torch.empty(
+        (slots, heads, window, 128), dtype=torch.float32, device=device
+    )
+    kg_cache = torch.empty(
+        (slots, heads, window, 256), dtype=torch.bfloat16, device=device
+    )
+
+    gdn_caps = gdn.Caps(
+        device=device,
+        max_tokens=window,
+        max_seqs=1,
+        max_state_slots=slots,
+        key_heads=heads,
+        value_heads=heads,
+        state_dtype=torch.float32,
+        gate_activation="sigmoid",
+        state_index_columns=window,
+        null_state_index=0,
+        recover_speculative_state=True,
+    )
+    gdn_args = dict(
+        mixed_qkv=mixed_qkv,
+        raw_g=raw_g,
+        raw_beta=raw_beta,
+        z=z,
+        A_log=A_log,
+        dt_bias=dt_bias,
+        norm_weight=norm_weight,
+        recurrent_state=recurrent_state,
+        query_start_loc=query_start_loc,
+        num_accepted_tokens=num_accepted_tokens,
+        state_indices=state_indices,
+        num_seqs=num_seqs,
+        num_tokens=num_tokens,
+        output=output,
+        correction_cache=correction_cache,
+        kg_cache=kg_cache,
+    )
+    conv_caps = short_conv.Caps(
+        device=device,
+        mode="decode",
+        channels=channels,
+        kernel_size=4,
+        dilation=1,
+        max_tokens=window,
+        max_seqs=1,
+        max_state_slots=slots,
+        max_speculative_tokens=window - 1,
+        round_before_silu=True,
+    )
+    conv_args = dict(
+        x=x,
+        conv_weight=conv_weight,
+        conv_state=conv_state,
+        out=mixed_qkv,
+        query_start_loc=query_start_loc,
+        state_slot_ids=state_slot_ids,
+        state_is_fresh=state_is_fresh,
+        num_accepted_tokens=num_accepted_tokens,
+        num_seqs=num_seqs,
+        num_tokens=num_tokens,
+    )
+    gdn_plan = gdn.plan(
+        gdn_caps, invocation=gdn.invocation_from_tensors(gdn_caps, **gdn_args)
+    )
+    conv_plan = short_conv.plan(
+        conv_caps, invocation=short_conv.invocation_from_tensors(**conv_args)
+    )
+    bindings = {}
+
+    def prepare_gdn(state):
+        (spec,) = state.layout.scratch_specs()
+        b = state.bind_kda(
+            scratch=torch.empty(spec.shape, dtype=spec.dtype, device=device), **gdn_args
+        )
+        bindings["gdn"] = b
+        return PreparedCall(run=lambda: state.run(b, lower_bound=-5.0), output=b.output)
+
+    def prepare_conv(state):
+        scratch = {
+            s.name: torch.empty(s.shape, dtype=s.dtype, device=s.device)
+            for s in conv_plan.scratch_specs()
+        }
+        b = state.bind(plan=conv_plan, scratch=scratch, **conv_args)
+        bindings["conv"] = b
+        return PreparedCall(run=lambda: state.run(b), output=b.out)
+
+    with PreparationSession(
+        device=device, autotune=False, compile_workers=1
+    ) as session:
+        session.prepare(
+            (
+                gdn_plan.request(name="gdn", prepare_call=prepare_gdn),
+                conv_plan.request(name="conv", prepare_call=prepare_conv),
+            )
+        )
+        gdn_state = require_prepared(gdn_plan, "attention.gdn")
+        (spec,) = gdn_state.layout.scratch_specs()
+        gdn_binding = gdn.bind_kda(
+            gdn_plan,
+            scratch=torch.empty(spec.shape, dtype=spec.dtype, device=device),
+            **gdn_args,
+        )
+        prepared = fused.prepare_kda_fused_verify(gdn_binding, bindings["conv"])
+        session.freeze()
+        # Keep num_accepted_tokens == 0 when launching the fused verify kernel.
+        num_accepted_tokens.zero_()
+        output.fill_(float("nan"))
+        fused.run_kda_fused_verify(prepared)
+        torch.cuda.synchronize(device)
+        assert bool(torch.isfinite(output).all()), (
+            "KDA fused verify read negative source_position before conv_state when accepted == 0"
+        )
+        assert bool(torch.isfinite(conv_state[0]).all())

@@ -192,13 +192,6 @@ def _resolve_native_fp8_attention_mma_flags(
     return use_native_fp8_qk, use_native_fp8_pv, decode_runtime_chunk_guard
 
 
-@lru_cache(maxsize=16)
-def _dummy_plane_tma_desc_ptrs(device_index: int, num_heads: int) -> torch.Tensor:
-    return torch.zeros(
-        (num_heads,), dtype=torch.int64, device=torch.device("cuda", device_index)
-    )
-
-
 def _encode_plane_tma_descriptors(
     cache: torch.Tensor,
     *,
@@ -1457,8 +1450,8 @@ def paged_attention_forward(
             k_tma_desc_ptrs = dummy_desc_ptrs
             v_tma_desc_ptrs = dummy_desc_ptrs
         else:
-            dummy_desc_ptrs = _dummy_plane_tma_desc_ptrs(
-                torch.cuda.current_device(), plan.num_kv_heads
+            dummy_desc_ptrs = torch.zeros(
+                (plan.num_kv_heads,), dtype=torch.int64, device=k_cache.device
             )
             k_tma_desc_ptrs = dummy_desc_ptrs
             v_tma_desc_ptrs = dummy_desc_ptrs
@@ -1698,7 +1691,7 @@ def paged_attention_forward(
         forward_args.extend((relative_bias_factors_arg, relative_bias_projection_arg))
     forward_spec = KernelCompileSpec.from_key(
         "attention.paged.forward",
-        27,
+        29,
         tuple(forward_cache_key),
         labels=tuple(cache_key_labels),
     )

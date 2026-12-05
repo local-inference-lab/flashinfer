@@ -875,9 +875,11 @@ def plan_moe_weight_preparation(
             )
             continue
         if spec.quant_mode == "w4a8_mx":
-            if spec.activation not in {"silu", "situ"}:
-                raise ValueError("W4A8-MX preparation currently requires silu or situ")
             if source_format in _TRELLIS_SOURCE_FORMATS:
+                if spec.activation not in {"silu", "situ"}:
+                    raise ValueError(
+                        "W4A8-MX trellis preparation currently requires silu or situ"
+                    )
                 # Trellis payloads stay source-native (fully scaled E4M3
                 # after in-kernel decode; identity weight block scales).
                 # The w4a8 trellis kernels window K and I in 16s and run
@@ -910,6 +912,10 @@ def plan_moe_weight_preparation(
                 weight_layouts.add(PreparedWeightLayout.TRELLIS_NATIVE)
                 scale_layouts.add(PreparedScaleLayout.SOURCE_NATIVE)
                 continue
+            if spec.activation not in {"silu", "situ", "relu2"}:
+                raise ValueError(
+                    "W4A8-MX preparation currently requires silu, situ, or relu2"
+                )
             if hidden_size % 256 != 0 or intermediate_size % 32 != 0:
                 raise ValueError(
                     "W4A8-MX requires hidden_size % 256 == 0 and "
@@ -943,8 +949,8 @@ def plan_moe_weight_preparation(
             )
             continue
         if spec.quant_mode == "w8a8_mx":
-            if spec.activation != "silu":
-                raise ValueError("W8A8-MXFP8 preparation requires silu")
+            if spec.activation not in {"silu", "relu2"}:
+                raise ValueError("W8A8-MXFP8 preparation requires silu or relu2")
             # FC1 streams 128-wide K tiles over hidden (one E4M3 byte per
             # element), so hidden must be 128-aligned.  The intermediate is
             # the FC2 K extent and the FC1 N extent: FC2 needs whole UE8M0

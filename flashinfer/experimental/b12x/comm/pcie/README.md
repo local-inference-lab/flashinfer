@@ -116,8 +116,7 @@ Request labels do not affect cache identity. Calibration groups retain the order
 GPU identities, eligible configurations, layouts, aliasing, and owner geometry.
 Audit effort measures the unrestricted catalog. Explicit pins and disabled
 tuning bypass calibration. Caller-supplied benchmark contexts and dependent
-requests do not share built-in calibration. Requests retaining measured finalists
-preserve their complete family catalogs. Fused arithmetic and DCP operations
+requests do not share built-in calibration. Fused arithmetic and DCP operations
 retain their shape-specific searches. Check performance within each bucket
 against audit races when changing transport kernels or bucket boundaries.
 

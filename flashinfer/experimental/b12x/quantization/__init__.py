@@ -12,6 +12,23 @@ import importlib
 from typing import Any
 
 _OP_MODULES = ("mxfp8", "mla_norm_mxfp8", "nvfp4")
+_LAZY_HELPERS: dict[str, tuple[str, str]] = {
+    "swizzle_block_scale": (".._lib.intrinsics.reference", "swizzle_block_scale"),
+    "block_codec": (".._lib.quant.block_codec", "block_codec"),
+    "lut_e4m3_direct_table": (".._lib.quant.lut_e4m3", "lut_e4m3_direct_table"),
+    "lut_e4m3_direct_table_resident": (
+        ".._lib.quant.lut_e4m3",
+        "lut_e4m3_direct_table_resident",
+    ),
+    "lut_e4m3_value_table_resident": (
+        ".._lib.quant.lut_e4m3",
+        "lut_e4m3_value_table_resident",
+    ),
+    "expand_source_scales": (".._lib.quant._csf_prepare", "expand_source_scales"),
+    "validate_csf_source": (".._lib.quant._csf_prepare", "validate_source"),
+    "prepare_csf_payload": (".._lib.quant._csf_prepare", "prepare_csf_payload"),
+    "encode_csf_source": (".._lib.quant.csf_encode", "encode_csf_source"),
+}
 
 
 def __getattr__(name: str) -> Any:
@@ -19,11 +36,17 @@ def __getattr__(name: str) -> Any:
         module = importlib.import_module(f".{name}", __name__)
         globals()[name] = module
         return module
+    helper = _LAZY_HELPERS.get(name)
+    if helper is not None:
+        module_name, attr = helper
+        value = getattr(importlib.import_module(module_name, __name__), attr)
+        globals()[name] = value
+        return value
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def __dir__() -> list[str]:
-    return sorted(_OP_MODULES)
+    return sorted([*_OP_MODULES, *_LAZY_HELPERS])
 
 
-__all__ = list(_OP_MODULES)
+__all__ = [*_OP_MODULES, *_LAZY_HELPERS]

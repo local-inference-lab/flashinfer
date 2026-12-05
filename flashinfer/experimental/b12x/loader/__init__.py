@@ -10,8 +10,10 @@ from importlib import import_module
 _EXPORTS = {
     "capabilities": "._api",
     "DirectWeightSession": "._checkpoint",
+    "TensorRange": "._checkpoint",
     "SharedReadGroup": "._shared_checkpoint",
     "CheckpointDisplay": "._progress",
+    "stage_csf_sources": "._csf_source",
 }
 
 __all__ = list(_EXPORTS)

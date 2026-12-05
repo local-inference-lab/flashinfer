@@ -33,6 +33,13 @@ from .planner import (
     plan_extend_graph_capacity as extend_graph_capacity,
     plan_verify_graph_capacity as verify_graph_capacity,
 )
+from ._window_contract import (
+    compile_window_attention,
+    compile_window_stage,
+    run_window_attention,
+    run_window_stage,
+    validate_output_gate,
+)
 from .workspace import PagedAttentionWorkspace as Workspace
 
 
@@ -136,4 +143,9 @@ __all__ = [
     "infer_mode",
     "is_supported",
     "clear_caches",
+    "compile_window_attention",
+    "compile_window_stage",
+    "run_window_attention",
+    "run_window_stage",
+    "validate_output_gate",
 ]

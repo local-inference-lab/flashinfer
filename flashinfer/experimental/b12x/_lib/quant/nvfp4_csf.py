@@ -18,6 +18,13 @@ from cutlass.cutlass_dsl import Boolean, Int32, Int64, Uint32, Uint64, T, dsl_us
 from cutlass._mlir.dialects import nvvm
 
 from b12x._lib.compiler import KernelCompileSpec, compile as b12x_compile
+from b12x._lib.intrinsics.memory import (
+    get_ptr_as_int64,
+    ld_global_nc_u8,
+    ld_global_nc_u16,
+    ld_global_nc_u32,
+    ld_global_nc_u64,
+)
 from b12x._lib.program_cache import program_cache, register_program_cache
 from b12x._lib.runtime_control import raise_if_kernel_resolution_frozen
 from b12x._lib.utils.device import current_cuda_stream
@@ -217,21 +224,20 @@ class _Plane:
     @cute.jit
     def decode(self, tensors, expert, task, tid):
         fixed, exceptions, offsets, output, lut = tensors
-        fixed16 = cute.recast_tensor(fixed, cutlass.Uint16)
         output32 = cute.recast_tensor(output, cutlass.Uint32)
         if cutlass.const_expr(self.layout == 1):
             tile = (Int64(expert) * Int64(self.tasks) + Int64(task)) * Int64(
                 128 * (1 + self.columns // 2)
             )
-            fixed32 = cute.recast_tensor(fixed, cutlass.Uint32)
-            fixed64 = cute.recast_tensor(fixed, cutlass.Uint64)
             output64 = cute.recast_tensor(output, cutlass.Uint64)
-            bases64 = fixed64[(tile >> Int64(3)) + Int64(tid % Int32(16))]
+            bases64 = ld_global_nc_u64(
+                get_ptr_as_int64(fixed, tile + Int64(tid % Int32(16)) * Int64(8))
+            )
             pair = tid
             while pair < Int32(128 * self.columns // 8):
-                spread = fixed32[((tile + Int64(128)) >> Int64(2)) + Int64(pair)].to(
-                    Uint64
-                )
+                spread = ld_global_nc_u32(
+                    get_ptr_as_int64(fixed, tile + Int64(128) + Int64(pair) * Int64(4))
+                ).to(Uint64)
                 spread = (spread | (spread << Uint64(16))) & Uint64(0x0000FFFF0000FFFF)
                 spread = (spread | (spread << Uint64(8))) & Uint64(0x00FF00FF00FF00FF)
                 spread = (spread | (spread << Uint64(4))) & Uint64(0x0F0F0F0F0F0F0F0F)
@@ -239,7 +245,9 @@ class _Plane:
                 converted = Uint64(0)
                 for lane in cutlass.range_constexpr(8):
                     byte = (source >> Uint64(8 * lane)) & Uint64(255)
-                    converted |= lut[Int64(byte)].to(Uint64) << Uint64(8 * lane)
+                    converted |= ld_global_nc_u8(get_ptr_as_int64(lut, Int64(byte))).to(
+                        Uint64
+                    ) << Uint64(8 * lane)
                 destination = (
                     Int64(expert) * Int64(self.rows * self.columns)
                     + Int64(pair // Int32(16)) * Int64(self.rows)
@@ -251,11 +259,12 @@ class _Plane:
             tile = (Int64(expert) * Int64(self.tasks) + Int64(task)) * Int64(
                 128 * (1 + self.columns // 2)
             )
-            fixed32 = cute.recast_tensor(fixed, cutlass.Uint32)
             output64 = cute.recast_tensor(output, cutlass.Uint64)
             # Each thread writes two consecutive words. Their row bases repeat
             # every 128 output words, independent of the column-group iteration.
-            bases = fixed16[(tile + Int64((tid * 2) % 128)) >> Int64(1)].to(Uint32)
+            bases = ld_global_nc_u16(
+                get_ptr_as_int64(fixed, tile + Int64((tid * 2) % 128))
+            ).to(Uint32)
             base0 = (bases & Uint32(255)) * Uint32(0x01010101)
             base1 = (bases >> Uint32(8)) * Uint32(0x01010101)
             output_start = (
@@ -263,7 +272,9 @@ class _Plane:
             ) * Int64(self.columns // 4)
             pair = tid
             while pair < Int32(128 * self.columns // 8):
-                packed = fixed32[((tile + Int64(128)) >> Int64(2)) + Int64(pair)]
+                packed = ld_global_nc_u32(
+                    get_ptr_as_int64(fixed, tile + Int64(128) + Int64(pair) * Int64(4))
+                )
                 low, high = packed & Uint32(65535), packed >> Uint32(16)
                 low = (low | (low << Uint32(8))) & Uint32(0x00FF00FF)
                 high = (high | (high << Uint32(8))) & Uint32(0x00FF00FF)
@@ -281,7 +292,7 @@ class _Plane:
                 Int64(expert) * Int64(self.rows // 16) + Int64(row // Int32(16))
             ) * Int64(self.tile_bytes)
             rr = row % Int32(16)
-            base = fixed[tile + Int64(rr)].to(Uint32)
+            base = ld_global_nc_u8(get_ptr_as_int64(fixed, tile + Int64(rr))).to(Uint32)
             output_start = (
                 Int64(expert) * Int64(self.rows) + Int64(task * 128)
             ) * Int64(self.columns // 4)
@@ -293,17 +304,24 @@ class _Plane:
                     address = tile + Int64(
                         16 + rr * Int32(self.columns // 2) + column // Int32(2)
                     )
-                    packed = fixed16[address >> Int64(1)].to(Uint32)
+                    packed = ld_global_nc_u16(get_ptr_as_int64(fixed, address)).to(
+                        Uint32
+                    )
                     # Spread four nibbles to bytes before adding the row base.
                     # base <= 240 prevents carries between the four byte lanes.
                     values = (packed | (packed << Uint32(8))) & Uint32(0x00FF00FF)
                     values = (values | (values << Uint32(4))) & Uint32(0x0F0F0F0F)
                     values += base * Uint32(0x01010101)
                 else:
-                    selector = fixed[
-                        tile
-                        + Int64(16 + rr * Int32(self.columns // 8) + column // Int32(8))
-                    ].to(Uint32)
+                    selector = ld_global_nc_u8(
+                        get_ptr_as_int64(
+                            fixed,
+                            tile
+                            + Int64(
+                                16 + rr * Int32(self.columns // 8) + column // Int32(8)
+                            ),
+                        )
+                    ).to(Uint32)
                     mantissa_address = tile + Int64(
                         16
                         + 16 * (self.columns // 8)
@@ -311,9 +329,21 @@ class _Plane:
                         + (column // Int32(8)) * Int32(3)
                     )
                     mantissa = (
-                        fixed[mantissa_address].to(Uint32)
-                        | (fixed[mantissa_address + Int64(1)].to(Uint32) << Uint32(8))
-                        | (fixed[mantissa_address + Int64(2)].to(Uint32) << Uint32(16))
+                        ld_global_nc_u8(get_ptr_as_int64(fixed, mantissa_address)).to(
+                            Uint32
+                        )
+                        | (
+                            ld_global_nc_u8(
+                                get_ptr_as_int64(fixed, mantissa_address + Int64(1))
+                            ).to(Uint32)
+                            << Uint32(8)
+                        )
+                        | (
+                            ld_global_nc_u8(
+                                get_ptr_as_int64(fixed, mantissa_address + Int64(2))
+                            ).to(Uint32)
+                            << Uint32(16)
+                        )
                     )
                     for lane in cutlass.range_constexpr(4):
                         cc = Uint32(column % Int32(8) + Int32(lane))
@@ -326,24 +356,38 @@ class _Plane:
                 word += Int32(256)
         cute.arch.sync_threads()
         partition = Int64(expert) * Int64(self.tasks + 1) + Int64(task)
-        entry = offsets[partition] + Int64(tid)
-        end = offsets[partition + Int64(1)]
+        entry = ld_global_nc_u64(get_ptr_as_int64(offsets, partition)).to(
+            Int64
+        ) + Int64(tid)
+        end = ld_global_nc_u64(get_ptr_as_int64(offsets, partition + Int64(1))).to(
+            Int64
+        )
         while entry < end:
             if cutlass.const_expr(self.codec == 2):
                 exception_address = entry * Int64(3)
                 exception_packed = (
-                    exceptions[exception_address].to(Uint32)
-                    | (exceptions[exception_address + Int64(1)].to(Uint32) << Uint32(8))
+                    ld_global_nc_u8(get_ptr_as_int64(exceptions, exception_address)).to(
+                        Uint32
+                    )
                     | (
-                        exceptions[exception_address + Int64(2)].to(Uint32)
+                        ld_global_nc_u8(
+                            get_ptr_as_int64(exceptions, exception_address + Int64(1))
+                        ).to(Uint32)
+                        << Uint32(8)
+                    )
+                    | (
+                        ld_global_nc_u8(
+                            get_ptr_as_int64(exceptions, exception_address + Int64(2))
+                        ).to(Uint32)
                         << Uint32(16)
                     )
                 )
                 position = exception_packed & Uint32((1 << 19) - 1)
                 exception_value = exception_packed >> Uint32(19)
             else:
-                words = cute.recast_tensor(exceptions, cutlass.Uint32)
-                exception_packed = words[entry]
+                exception_packed = ld_global_nc_u32(
+                    get_ptr_as_int64(exceptions, entry * Int64(4))
+                )
                 position = exception_packed & Uint32(0xFFFFFF)
                 exception_value = exception_packed >> Uint32(24)
             exception_row = Int32(position // Uint32(self.columns))
@@ -356,7 +400,9 @@ class _Plane:
                     output[exception_destination].to(Uint32) & Uint32(7)
                 )
             if cutlass.const_expr(self.layout == 1):
-                output[exception_destination] = lut[exception_value.to(Int64)]
+                output[exception_destination] = ld_global_nc_u8(
+                    get_ptr_as_int64(lut, exception_value.to(Int64))
+                )
             else:
                 output[exception_destination] = exception_value.to(cutlass.Uint8)
             entry += Int64(256)
@@ -436,7 +482,10 @@ class _Pair:
         self.threads = max(
             getattr(self.first, "threads", 256), getattr(self.second, "threads", 256)
         )
-        if self.packed_routes is not None and self.packed_routes.rounded > 2 * self.threads:
+        if (
+            self.packed_routes is not None
+            and self.packed_routes.rounded > 2 * self.threads
+        ):
             raise ValueError(
                 "Packed CSF route capacity exceeds twice the decoder CTA thread count"
             )
@@ -711,7 +760,7 @@ def compile_nvfp4_csf_pair(
         make_ptr(cutlass.Int32, 4, cute.AddressSpace.gmem, assumed_align=4),
         make_ptr(cutlass.Int32, 4, cute.AddressSpace.gmem, assumed_align=4),
         current_cuda_stream(),
-        compile_spec=KernelCompileSpec.from_key("quant.nvfp4_csf_pair", 12, key),
+        compile_spec=KernelCompileSpec.from_key("quant.nvfp4_csf_pair", 14, key),
     )
 
 

@@ -545,3 +545,36 @@ def test_bias_and_unrounded_silu_graph(mode, tokens, speculative, bias_dtype):
             torch.testing.assert_close(binding.out, expected, rtol=0.008, atol=0.02)
             torch.testing.assert_close(case.state, state, rtol=0, atol=0)
         graph.reset()
+
+
+@pytest.mark.parametrize("mode", ["decode", "mixed"])
+def test_zero_accepted_tokens_does_not_read_before_conv_state(mode):
+    """When num_accepted_tokens == 0 (rollback == -1), position 0 must mask to 0 without negative-offset reads."""
+    case = _Case(mode, channels=384, speculative_tokens=3, max_tokens=4)
+    capacity = case.length + 3
+    stride = case.caps.channels * capacity
+    # Place a NaN poison slab immediately before slot 0 so reading source_position == -1
+    # at slot 0, channel 0 reads NaN and contaminates output/state.
+    guarded = torch.full(
+        (stride + 6 * stride,), float("nan"), dtype=torch.bfloat16, device=case.x.device
+    )
+    guarded[stride:].normal_(0.0, 0.25)
+    case.storage = guarded
+    case.state = guarded[stride:].as_strided(
+        (6, case.caps.channels, capacity), (stride, capacity, 1)
+    )
+    case.args["conv_state"] = case.state
+    with _prepared(case) as binding:
+        case.batch(
+            [4],
+            [0],
+            [False],
+            [0],
+            [False] if mode == "mixed" else None,
+        )
+        short_conv.run(binding)
+        torch.cuda.synchronize()
+        assert bool(torch.isfinite(binding.out[:4]).all()), (
+            f"short_conv ({mode}) read negative source_position before conv_state when accepted == 0"
+        )
+        assert bool(torch.isfinite(case.state[0]).all())

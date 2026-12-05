@@ -66,36 +66,50 @@ def _route_topk_values(
     eligible = expert_offsets < num_experts
     remaining = tl.where(eligible, selection_scores, neg_inf)
 
-    # Pack (order-preserving uint32(score), expert_id) into a single uint64 so
-    # each top-k step performs one reduction and breaks ties by larger expert ID.
+    # Exclude NaN scores so they cannot outrank finite/+inf values in bit-packed
+    # uint64 order. Every non-NaN float32 (including -inf) maps to key_u32 >= 0x007fffff,
+    # so a non-selectable or already-picked lane uniquely packs as 0.
+    selectable = eligible & (remaining == remaining)
     clean = remaining + 0.0
     bits = clean.to(tl.uint32, bitcast=True)
     key_u32 = tl.where((bits & 0x80000000) != 0, ~bits, bits | 0x80000000)
     packed = tl.where(
-        eligible,
+        selectable,
         (key_u32.to(tl.uint64) << 16) | expert_offsets.to(tl.uint64),
         tl.full((BLOCK_E,), 0, dtype=tl.uint64),
     )
 
-    topk_ids = tl.zeros((TOPK_BLOCK,), dtype=tl.int32)
+    topk_ids = tl.full((TOPK_BLOCK,), -1, dtype=tl.int32)
     for slot in range(TOP_K):
         best_packed = tl.max(packed, axis=0)
-        best_ids = (best_packed & 0xFFFF).to(tl.int32)
+        has_best = best_packed != 0
+        best_ids = tl.where(has_best, (best_packed & 0xFFFF).to(tl.int32), -1)
         topk_ids = tl.where(topk_offsets == slot, best_ids, topk_ids)
-        packed = tl.where(expert_offsets_i32 == best_ids, 0, packed)
+        packed = tl.where(has_best & (expert_offsets_i32 == best_ids), 0, packed)
 
-    topk_logits = tl.gather(logits, topk_ids, axis=0)
+    # A slot is unfilled (ID -1) when every remaining selection score is NaN.
+    # Gather at a clamped index so the lookup stays in bounds; the slot then
+    # reports a NaN logit and a zero weight.
+    unfilled = topk_ids < 0
+    safe_ids = tl.maximum(topk_ids, 0)
+    topk_logits = tl.where(unfilled, float("nan"), tl.gather(logits, safe_ids, axis=0))
     if SCORE_FUNC == "sqrtsoftplus" or SCORE_FUNC == "sigmoid":
-        topk_weights = tl.where(topk_mask, tl.gather(scores, topk_ids, axis=0), 0.0)
+        topk_weights = tl.where(
+            topk_mask & ~unfilled, tl.gather(scores, safe_ids, axis=0), 0.0
+        )
         if RENORMALIZE and (TOP_K > 1 or SCORE_FUNC == "sigmoid"):
             topk_weights /= tl.sum(topk_weights, axis=0) + 1e-20
     elif RENORMALIZE:
-        masked_logits = tl.where(topk_mask, topk_logits, neg_inf)
+        # Unfilled slots carry a NaN logit; leave them out of the softmax so
+        # they cannot poison the filled slots' weights.
+        filled = topk_mask & ~unfilled
+        masked_logits = tl.where(filled, topk_logits, neg_inf)
         shifted = masked_logits - tl.max(masked_logits, axis=0)
-        exp_logits = tl.where(topk_mask, tl.exp(shifted), 0.0)
+        exp_logits = tl.where(filled, tl.exp(shifted), 0.0)
         topk_weights = exp_logits / tl.sum(exp_logits, axis=0)
     else:
         topk_weights = topk_logits
+    topk_weights = tl.where(unfilled, 0.0, topk_weights)
     topk_weights *= routed_scaling_factor
 
     return topk_logits, topk_ids, topk_weights
@@ -199,7 +213,9 @@ def route_topk(
     Correction tensors steer selection but do not alter selected logits. The
     Selected softmax, sigmoid, or sqrt-softplus weights receive the scale last.
     Rows at or beyond the device-side valid-token count receive ID -1 and zero
-    logits and weights without reading their input logits.
+    logits and weights without reading their input logits. A slot with no
+    selectable expert, because every remaining selection score is NaN, receives
+    ID -1, a NaN logit and zero weight.
     """
     if router_logits.ndim != 2:
         raise ValueError(

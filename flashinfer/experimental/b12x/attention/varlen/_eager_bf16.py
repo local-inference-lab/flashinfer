@@ -187,7 +187,7 @@ def compile_programs(invocation, config, ordinal):
                     Int32(1),
                     current_cuda_stream(),
                     compile_spec=KernelCompileSpec.from_key(
-                        "attention.varlen.eager_bf16", 1, key
+                        "attention.varlen.eager_bf16", 2, key
                     ),
                 )
             )

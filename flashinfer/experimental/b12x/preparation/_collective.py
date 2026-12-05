@@ -15,7 +15,6 @@ from ._measurement import capture_benchmark_call, no_compilation
 from .tuning import CollectiveBucket
 from .types import (
     CollectiveTuningRequirement,
-    FinalistRecord,
     FrozenMapping,
     call_scope,
 )
@@ -79,11 +78,7 @@ def tuning_bucket(obligation):
     request = obligation.request
     contract = request.plan.contract
     callback = contract.collective_bucket
-    if (
-        request.collective is None
-        or callback is None
-        or request.finalist_policy is not None
-    ):
+    if request.collective is None or callback is None:
         return None
     space = obligation.configuration.space
     if (
@@ -115,6 +110,7 @@ def tuning_bucket(obligation):
                     contract.config_schema_version,
                     contract.semantic_version,
                     contract.candidate_contract_version,
+                    contract.source_fingerprint,
                 ),
                 invocation=request.plan.invocation.to_dict(),
                 bucket=bucket.identity,
@@ -226,9 +222,6 @@ def _load(job, obligation, record):
     config = contract._lower(configuration.query, configuration.device, assignment)
     if contract.config_payload(config) != record["config"]:
         raise ValueError("collective cached assignment differs from its configuration")
-    obligation.finalists = job._validate_finalists(
-        obligation, record.get("finalists", ())
-    )
     obligation.coverage = dict(record["coverage"])
     job._cache_hits += 1
     return job._selection(obligation, config, "cached", assignment)
@@ -284,16 +277,9 @@ def select(job, obligation, selections):
         (assignment.to_dict(), contract.config_payload(config).to_dict())
         for assignment, config in obligation.candidates
     )
-    policy = obligation.request.finalist_policy
-    policy_payload = (
-        None
-        if policy is None
-        else (policy.family_fields, policy.per_family, policy.max_total)
-    )
     peers = yield from exchange(
         requirement,
         "catalog",
-        finalist_policy=policy_payload,
         candidates=candidates,
         signature=contract.collective_signature(obligation.request.plan.query),
         local_key=job._choice_key(obligation, selections),
@@ -311,7 +297,6 @@ def select(job, obligation, selections):
         "cache_only",
         "rounds",
         "samples",
-        "finalist_policy",
         "bucket",
         "grid",
     ):
@@ -339,9 +324,7 @@ def select(job, obligation, selections):
             grid_choices = (FrozenMapping(grid_parents[0][1][0]),)
     cache_identity = {
         "measurement": (
-            "collective_max_stream_gated_graph_v7_aligned_sample_finalists"
-            if policy is not None
-            else "collective_max_stream_gated_graph_v7_aligned_sample_token_scaled"
+            "collective_max_stream_gated_graph_v7_aligned_sample_token_scaled"
         ),
         "repetitions": {"reduction_token_target": 100, "default": 1},
         "rounds": job.session.rounds,
@@ -365,7 +348,7 @@ def select(job, obligation, selections):
     record = next(
         (peer["record"] for peer in peers if peer["record"] is not None), None
     )
-    if record is not None and (policy is None or record.get("finalists")):
+    if record is not None:
         if bucket is not None:
             _validate_bucket_choices(
                 bucket,
@@ -552,12 +535,6 @@ def race(job, obligation, *, bucket=None):
     champion = None
     live = []
     measurements = {}
-    policy = obligation.request.finalist_policy
-
-    def family_of(trial):
-        return FrozenMapping(
-            {name: trial.assignment[name] for name in policy.family_fields}
-        )
 
     job._candidate_sharded = False
     job._candidate_count = len(obligation.candidates)
@@ -680,54 +657,6 @@ def race(job, obligation, *, bucket=None):
             )
         if champion is None:
             raise ValueError("collective race has no eligible candidates")
-        if policy is not None:
-            nominees = {}
-            for index, latency in measurements.items():
-                assignment, _ = obligation.candidates[index]
-                family = FrozenMapping(
-                    {name: assignment[name] for name in policy.family_fields}
-                )
-                previous = nominees.get(family)
-                if previous is None or (latency, index) < previous:
-                    nominees[family] = (latency, index)
-            nominees[family_of(champion)] = (champion.latency_us, champion.index)
-            if len(nominees) > policy.max_total:
-                raise ValueError("finalist family coverage exceeds max_total")
-            trials = []
-            for index in sorted(index for _, index in nominees.values()):
-                if index == champion.index:
-                    trial = champion
-                else:
-                    assignment, config = obligation.candidates[index]
-                    trial = yield from _prepare_trial(
-                        job, obligation, index, assignment, config, live, ledger=ledger
-                    )
-                trials.append(trial)
-            job._batch_index += 1
-            measurement = yield from job._measure(
-                trials,
-                champion=False,
-                eliminate=False,
-                adaptive_repeats=False,
-                repetitions=trials[0].call.benchmark_repetitions,
-                sample_exchange=sample_exchange,
-                launch_exchange=launch_exchange,
-            )
-            obligation.finalists = job._validate_finalists(
-                obligation,
-                tuple(
-                    FinalistRecord(
-                        assignment=FrozenMapping(item.assignment),
-                        family=family_of(item),
-                        candidate_index=item.index,
-                        latency_us=float(latency),
-                    )
-                    for item, latency in zip(
-                        trials, measurement.latencies_us, strict=True
-                    )
-                ),
-            )
-            obligation.coverage["finalist_count"] = len(obligation.finalists)
         peers = yield from exchange(
             requirement, "selected", assignment=champion.assignment
         )

@@ -10,13 +10,55 @@ from ._tuning import BlockscaledQuery, BlockscaledConfig, FixedBlockscaledQuery
 
 from ..._lib.gating import default_is_supported
 from ._linear import (
+    MXFP4LinearWeight,
+    MXFP8LinearWeight,
+    TensorFP8LinearWeight,
     Weight,
+    _validate_bias as validate_bias,
     blockscaled_mm as mm,
+    pack_mxfp8_linear_weight,
     pack_weight,
 )
 from . import META
-from ._a16 import NVFP4LinearWeight, w4a16, w8a16
+from ._a16 import (
+    NVFP4LinearWeight,
+    _check_tensor as check_tensor,
+    _overlap as overlap,
+    _stream_context as stream_context,
+    _weight_parts as weight_parts,
+    scale_storage,
+    w4a16,
+    w8a16,
+)
+from ._epilogues import (
+    SUPPORTS_DENSE_RESIDUAL_EPILOGUE,
+    SUPPORTS_DENSE_ROPE_EPILOGUE,
+    SUPPORTS_K_ALIGNMENT_64,
+    SUPPORTS_SWIGLU_QUANTIZE_ROWS,
+    SWIGLU_DOWN_COMPONENT,
+    DenseRopeRunner,
+    SwiGLUDownQuery,
+    SwiGLUDownState,
+    TcGemvRopeRunner,
+    dense_rope_lowering,
+    plan_swiglu_down,
+    prepare_dense_rope,
+    prepare_tc_gemv_rope,
+    run_encoded_dense_rope,
+    run_quantized_dense_rope,
+    run_swiglu_down,
+    run_tc_gemv_rope,
+    supports_swiglu_down_policy,
+)
 from ._iq2_xs import IQ2XSLinearWeight, BlockQuantLinearWeight
+from ._ops import _out_workspace as out_workspace
+from ._quantize import _quantize as _quantize_kernel
+from ._quantize import _scale_offset as mxfp8_scale_offset
+
+
+def quantize_warmup(*args, **kwargs):
+    """Warm up the blockscaled activation quantizer without launching."""
+    return _quantize_kernel.warmup(*args, **kwargs)
 
 
 def workspace_size(plan: Plan) -> int:
@@ -116,16 +158,47 @@ __all__ = [
     "plan_regimes",
     "query_from_call",
     "Weight",
+    "MXFP4LinearWeight",
+    "MXFP8LinearWeight",
+    "TensorFP8LinearWeight",
     "NVFP4LinearWeight",
     "IQ2XSLinearWeight",
     "BlockQuantLinearWeight",
+    "SUPPORTS_DENSE_RESIDUAL_EPILOGUE",
+    "SUPPORTS_DENSE_ROPE_EPILOGUE",
+    "SUPPORTS_K_ALIGNMENT_64",
+    "SUPPORTS_SWIGLU_QUANTIZE_ROWS",
+    "SWIGLU_DOWN_COMPONENT",
+    "DenseRopeRunner",
+    "SwiGLUDownQuery",
+    "SwiGLUDownState",
+    "TcGemvRopeRunner",
+    "check_tensor",
+    "dense_rope_lowering",
     "is_supported",
     "mm",
     "mm_block_fp8",
     "mm_mxfp4",
     "mm_nvfp4",
+    "mxfp8_scale_offset",
+    "out_workspace",
+    "overlap",
+    "pack_mxfp8_linear_weight",
     "pack_weight",
+    "plan_swiglu_down",
+    "prepare_dense_rope",
+    "prepare_tc_gemv_rope",
+    "quantize_warmup",
+    "run_encoded_dense_rope",
+    "run_quantized_dense_rope",
+    "run_swiglu_down",
+    "run_tc_gemv_rope",
+    "scale_storage",
+    "stream_context",
+    "supports_swiglu_down_policy",
+    "validate_bias",
     "w4a16",
     "w8a16",
+    "weight_parts",
     "workspace_size",
 ]

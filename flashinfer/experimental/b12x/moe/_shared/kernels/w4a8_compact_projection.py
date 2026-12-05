@@ -16,6 +16,9 @@ from b12x._lib.intrinsics.memory import (
     cp_async_u32_shared_global_l2hint,
     create_l2_evict_first_policy,
     get_ptr_as_int64,
+    ld_global_nc_bf16,
+    ld_global_nc_v2_u32,
+    ld_global_v2_u32,
     ld_shared_v2_u32,
     ld_shared_v4_u32,
     shared_ptr_to_u32,
@@ -37,31 +40,39 @@ from b12x._lib.intrinsics.mma import (
 )
 from b12x._lib.intrinsics.atomics import ld_shared_u32, st_shared_u32
 from b12x._lib.intrinsics.packed import pack_f32x2_to_bfloat2
+from b12x._lib.quant.csf_inline import COMPACT_1BIT_SLOT_BYTES
 from b12x.moe._shared.kernels.w4a8_compact_activation import (
     W4A8CompactMicroActivationKernel,
 )
 
 
 @cute.jit
-def _stage_compact_input_k128_swizzled(
+def _quantize_compact_k128_bf16_slice(
     source: cute.Tensor,
-    a_row_base: Int32,
-    sfa_row_base: Int32,
-    lane: Int32,
-    token: Int32,
-    col_idx: Int32,
-    k128_slice: Int32,
-    k: cutlass.Constexpr,
+    offset: Int64,
+    *,
+    coherent_source: cutlass.Constexpr = False,
 ):
-    """Quantize one token's K128 slice into an XOR-swizzled 128-byte SMEM row."""
     values = cute.make_rmem_tensor((4,), cutlass.Float32)
-    offset = (
-        Int64(token) * Int64(k)
-        + Int64(k128_slice) * Int64(128)
-        + Int64(lane * Int32(4))
-    )
-    for elem in cutlass.range_constexpr(4):
-        values[elem] = cutlass.Float32(source[offset + Int64(elem)])
+    addr = get_ptr_as_int64(source, offset)
+    if (addr & Int64(7)) == Int64(0):
+        if cutlass.const_expr(coherent_source):
+            w0, w1 = ld_global_v2_u32(addr)
+        else:
+            w0, w1 = ld_global_nc_v2_u32(addr)
+        values[0] = u32_as_f32(w0 << Uint32(16))
+        values[1] = u32_as_f32(w0 & Uint32(0xFFFF0000))
+        values[2] = u32_as_f32(w1 << Uint32(16))
+        values[3] = u32_as_f32(w1 & Uint32(0xFFFF0000))
+    else:
+        for elem in cutlass.range_constexpr(4):
+            values[elem] = (
+                cutlass.Float32(source[offset + Int64(elem)])
+                if cutlass.const_expr(coherent_source)
+                else cutlass.Float32(
+                    ld_global_nc_bf16(get_ptr_as_int64(source, offset + Int64(elem)))
+                )
+            )
     max_abs = fabs_f32(values[0])
     for elem in cutlass.range_constexpr(1, 4):
         max_abs = fmax_f32(max_abs, fabs_f32(values[elem]))
@@ -77,6 +88,31 @@ def _stage_compact_input_k128_swizzled(
         values[1] * inv_scale,
         values[2] * inv_scale,
         values[3] * inv_scale,
+    )
+    return payload, scale_byte
+
+
+@cute.jit
+def _stage_compact_input_k128_swizzled(
+    source: cute.Tensor,
+    a_row_base: Int32,
+    sfa_row_base: Int32,
+    lane: Int32,
+    token: Int32,
+    col_idx: Int32,
+    k128_slice: Int32,
+    k: cutlass.Constexpr,
+    *,
+    coherent_source: cutlass.Constexpr = False,
+):
+    """Quantize one token's K128 slice into an XOR-swizzled 128-byte SMEM row."""
+    offset = (
+        Int64(token) * Int64(k)
+        + Int64(k128_slice) * Int64(128)
+        + Int64(lane * Int32(4))
+    )
+    payload, scale_byte = _quantize_compact_k128_bf16_slice(
+        source, offset, coherent_source=coherent_source
     )
     vec = (lane >> Int32(2)) ^ col_idx
     word_in_vec = lane & Int32(3)
@@ -97,34 +133,18 @@ def _stage_compact_input_k128(
     token: Int32,
     k128_slice: Int32,
     k: cutlass.Constexpr,
+    *,
+    coherent_source: cutlass.Constexpr = False,
 ):
     """Quantize a contiguous K128 slice with eight lanes per K32 block."""
     if tid < Int32(32):
-        values = cute.make_rmem_tensor((4,), cutlass.Float32)
         offset = (
             Int64(token) * Int64(k)
             + Int64(k128_slice) * Int64(128)
             + Int64(tid * Int32(4))
         )
-        for elem in cutlass.range_constexpr(4):
-            values[elem] = cutlass.Float32(source[offset + Int64(elem)])
-        max_abs = fabs_f32(values[0])
-        for elem in cutlass.range_constexpr(1, 4):
-            max_abs = fmax_f32(max_abs, fabs_f32(values[elem]))
-        for shift in cutlass.range_constexpr(3):
-            max_abs = fmax_f32(
-                max_abs,
-                cute.arch.shuffle_sync_bfly(max_abs, offset=1 << shift),
-            )
-        _, scale_byte = pow2_ceil_ue8m0(
-            max_abs * cutlass.Float32(1.0 / FLOAT8_E4M3_MAX)
-        )
-        inv_scale = ue8m0_to_output_scale(scale_byte)
-        payload = cvt_f32x4_to_e4m3x4(
-            values[0] * inv_scale,
-            values[1] * inv_scale,
-            values[2] * inv_scale,
-            values[3] * inv_scale,
+        payload, scale_byte = _quantize_compact_k128_bf16_slice(
+            source, offset, coherent_source=coherent_source
         )
         st_shared_u32(a_base + tid * Int32(4), payload)
         if tid % Int32(8) == Int32(0):
@@ -231,13 +251,17 @@ class W4A8CompactMicroProjectionKernel:
         self.share_projection_input = False
         self.n_tiles = (self.n + self.tile_n - 1) // self.tile_n
         self.b_payload_bytes = self.tile_n * self.tile_k // 2
-        self.sfb_bytes = 512 if self.csf_inline else self.tile_n * 4
+        self.sfb_bytes = COMPACT_1BIT_SLOT_BYTES if self.csf_inline else self.tile_n * 4
         self.a_offset = 0
         self.sfa_offset = 128
         self.b_offset = 256
         self.sfb_offset = self.b_offset + self.b_payload_bytes
         self.stage_bytes = self.sfb_offset + self.sfb_bytes
-        self.shared_words = self.stages * self.stage_bytes // 4
+        self.csf_bounds_offset = self.stages * self.stage_bytes
+        self.csf_bounds_bytes = (
+            (((self.k // 128) * 8 + 8 + 255) // 256) * 256 if self.csf_inline else 0
+        )
+        self.shared_words = (self.csf_bounds_offset + self.csf_bounds_bytes) // 4
 
     @cute.jit
     def __call__(
@@ -407,10 +431,9 @@ class W4A8CompactMicroProjectionKernel:
         output_tile: Int32,
         k128_slice: Int32,
         tid: Int32,
-        bounds=None,
-        value_offset=None,
-        base_word=None,
+        bounds_smem=None,
         l2_policy=None,
+        prefetch_bounds: cutlass.Constexpr = False,
     ):
         physical_tile = output_tile // Int32(128 // self.tile_n)
         packed_half = output_tile % Int32(128 // self.tile_n)
@@ -418,39 +441,51 @@ class W4A8CompactMicroProjectionKernel:
         if physical_tile == Int32(self.n // 128):
             n_rows = Int32(64)
         if cutlass.const_expr(self.csf_inline):
-            if tid < Int32(32):
-                target = cute.make_ptr(
-                    cutlass.Uint8, dst_base, cute.AddressSpace.smem, assumed_align=16
+            half_arg = packed_half if cutlass.const_expr(self.tile_n == 64) else None
+            if cutlass.const_expr(prefetch_bounds):
+                if tid < Int32(32):
+                    self.csf_reader.stage_compact_1bit_codes(
+                        scales.iterator,
+                        expert_idx,
+                        dst_base,
+                        tid,
+                        (projection, physical_tile, k128_slice),
+                        half_idx=half_arg,
+                        l2_policy=l2_policy,
+                    )
+                section_expert = (
+                    expert_idx * Int32(self.csf_reader.plane.sections) + projection
                 )
-                group = (
-                    projection * Int32(self.csf_reader.plane.storage.groups)
-                    + physical_tile * Int32(self.csf_reader.plane.storage.column_groups)
-                    + k128_slice
-                )
-                cached = None
-                if cutlass.const_expr(bounds is not None):
-                    first, end = Uint32(0), Uint32(0)
-                    for chunk in cutlass.range_constexpr(cute.size(bounds, mode=[0])):
-                        selected_first = cute.arch.shuffle_sync(
-                            bounds[chunk, 0], k128_slice % Int32(32)
-                        )
-                        selected_end = cute.arch.shuffle_sync(
-                            bounds[chunk, 1], k128_slice % Int32(32)
-                        )
-                        if k128_slice // Int32(32) == Int32(chunk):
-                            first, end = selected_first, selected_end
-                    cached = (first, end)
-                self.csf_reader.stage_compressed(
+                self.csf_reader.prefetch_column_bounds_smem(
                     scales.iterator,
-                    expert_idx,
-                    group,
-                    target,
+                    section_expert,
+                    physical_tile,
+                    bounds_smem,
                     tid,
-                    cached,
-                    value_offset,
-                    base_word,
-                    coordinates=(projection, physical_tile, k128_slice),
+                    num_threads=64 if self.threads_per_cta >= 64 else 32,
+                    sync_warp_after=True,
                 )
+                if tid < Int32(32):
+                    self.csf_reader.stage_compact_1bit_exceptions(
+                        scales.iterator,
+                        dst_base,
+                        tid,
+                        k128_slice,
+                        bounds_smem=bounds_smem,
+                        l2_policy=l2_policy,
+                    )
+            else:
+                if tid < Int32(32):
+                    self.csf_reader.stage_compact_1bit(
+                        scales.iterator,
+                        expert_idx,
+                        dst_base,
+                        tid,
+                        (projection, physical_tile, k128_slice),
+                        bounds_smem=bounds_smem,
+                        half_idx=half_arg,
+                        l2_policy=l2_policy,
+                    )
             return
         if tid < Int32(self.tile_n // 4):
             dst_addr = dst_base + (tid << Int32(4))
@@ -497,10 +532,9 @@ class W4A8CompactMicroProjectionKernel:
         expert: Int32,
         projection_tile: Int32,
         k128_slice: Int32,
-        csf_bounds=None,
-        csf_value_offset=None,
-        csf_base_word=None,
+        csf_bounds_smem=None,
         l2_policy=None,
+        prefetch_bounds: cutlass.Constexpr = False,
     ):
         stage_base = smem_base
         if cutlass.const_expr(self.stages == 2):
@@ -552,10 +586,9 @@ class W4A8CompactMicroProjectionKernel:
                 output_tile,
                 k128_slice,
                 tid,
-                csf_bounds,
-                csf_value_offset,
-                csf_base_word,
+                csf_bounds_smem,
                 l2_policy,
+                prefetch_bounds=prefetch_bounds,
             )
         else:
             packed_tile = projection_tile // Int32(2)
@@ -621,23 +654,11 @@ class W4A8CompactMicroProjectionKernel:
             input_smem_base -= (projection_tile // Int32(self.n_tiles)) * Int32(
                 self.shared_words * 4
             )
-        csf_bounds, csf_base_word, csf_value_offset = None, None, None
-        if cutlass.const_expr(self.csf_inline):
-            # Each task keeps one validated expert and projection row group
-            # throughout its K sweep; another persistent-grid task reloads them.
-            projection = projection_tile // Int32(self.n_tiles)
-            output_tile = projection_tile % Int32(self.n_tiles)
-            physical_tile = output_tile // Int32(128 // self.tile_n)
-            section_expert = expert * Int32(self.csf_reader.plane.sections) + projection
-            csf_value_offset = self.csf_reader.plane.group_value_offset(
-                w13_sfb.iterator
-            )
-            csf_bounds = self.csf_reader.prefetch_column_bounds(
-                w13_sfb.iterator, section_expert, physical_tile
-            )
-            csf_base_word = self.csf_reader.prefetch_row_bases(
-                w13_sfb.iterator, section_expert, physical_tile, tid
-            )
+        csf_bounds_smem = (
+            smem_base + Int32(self.csf_bounds_offset)
+            if cutlass.const_expr(self.csf_inline)
+            else None
+        )
         l2_policy = create_l2_evict_first_policy()
         for preload in cutlass.range_constexpr(1):
             if cutlass.const_expr(preload < self.k // 128):
@@ -652,12 +673,38 @@ class W4A8CompactMicroProjectionKernel:
                     expert,
                     projection_tile,
                     Int32(preload),
-                    csf_bounds,
-                    csf_value_offset,
-                    csf_base_word,
+                    csf_bounds_smem,
                     l2_policy,
+                    prefetch_bounds=True,
                 )
             cute.arch.cp_async_commit_group()
+
+        csf_bases_packed = None
+        csf_r0, csf_half_offset, csf_nr = Int32(0), Int32(0), Int32(128)
+        if cutlass.const_expr(self.csf_inline):
+            # Overlap invariant base-byte loads with committed A[0]+B[0]+codes[0]+exc[0].
+            projection = projection_tile // Int32(self.n_tiles)
+            output_tile = projection_tile % Int32(self.n_tiles)
+            physical_tile = output_tile // Int32(128 // self.tile_n)
+            packed_half = output_tile % Int32(128 // self.tile_n)
+            section_expert = expert * Int32(self.csf_reader.plane.sections) + projection
+            csf_half_offset = packed_half * Int32(self.tile_n)
+            csf_r0 = (
+                csf_half_offset
+                + (warp * Int32(self.n_fragments * 2) + (lane & Int32(1))) * Int32(8)
+                + q
+            )
+            csf_bases_packed = self.csf_reader.load_lane_bases_packed(
+                w13_sfb.iterator,
+                section_expert,
+                physical_tile,
+                csf_r0,
+                row_stride=16,
+                n_fragments=self.n_fragments,
+            )
+            if cutlass.const_expr(self.tile_n == 128 and self.n64_tail):
+                if physical_tile == Int32(self.n // 128):
+                    csf_nr = Int32(64)
 
         acc = tuple(
             cute.make_rmem_tensor((4,), cutlass.Float32)
@@ -695,34 +742,42 @@ class W4A8CompactMicroProjectionKernel:
                         expert,
                         projection_tile,
                         next_slice,
-                        csf_bounds,
-                        csf_value_offset,
-                        csf_base_word,
+                        csf_bounds_smem,
                         l2_policy,
                     )
                 cute.arch.cp_async_commit_group()
             if cutlass.const_expr(self.max_copy_groups == 2):
                 cute.arch.cp_async_wait_group(1)
                 cute.arch.sync_threads()
-            if cutlass.const_expr(self.csf_inline):
-                self.csf_reader.expand_slots(
-                    w13_sfb.iterator, sfb_base, tid, self.threads_per_cta, 1
-                )
-                cute.arch.sync_threads()
-                if cutlass.const_expr(self.tile_n == 64):
-                    sfb_base += (
-                        projection_tile % Int32(self.n_tiles) & Int32(1)
-                    ) * Int32(256)
-            for nt in cutlass.range_constexpr(self.n_fragments):
-                n8 = (
-                    warp * Int32(self.n_fragments * 2)
-                    + Int32(nt * 2)
-                    + (lane & Int32(1))
-                )
-                b_scale_words[nt] = ld_shared_u32(
-                    sfb_base + ((n8 * Int32(8) + q) << Int32(2))
-                )
             asc = ld_shared_u32(input_stage_base + Int32(self.sfa_offset))
+            if cutlass.const_expr(self.csf_inline):
+                self.csf_reader.decode_compact_1bit_words(
+                    w13_sfb.iterator,
+                    sfb_base,
+                    csf_bounds_smem,
+                    k128_slice,
+                    csf_bases_packed,
+                    csf_r0,
+                    b_scale_words,
+                    row_stride=16,
+                    n_fragments=self.n_fragments,
+                    half_offset=csf_half_offset
+                    if cutlass.const_expr(self.tile_n == 64)
+                    else None,
+                    nr=csf_nr
+                    if cutlass.const_expr(self.tile_n == 128 and self.n64_tail)
+                    else None,
+                )
+            else:
+                for nt in cutlass.range_constexpr(self.n_fragments):
+                    n8 = (
+                        warp * Int32(self.n_fragments * 2)
+                        + Int32(nt * 2)
+                        + (lane & Int32(1))
+                    )
+                    b_scale_words[nt] = ld_shared_u32(
+                        sfb_base + ((n8 * Int32(8) + q) << Int32(2))
+                    )
             for kb in cutlass.range_constexpr(4):
                 # One activation is repeated across the eight hardware columns.
                 a_src = (
@@ -781,9 +836,7 @@ class W4A8CompactMicroProjectionKernel:
                         expert,
                         projection_tile,
                         next_slice,
-                        csf_bounds,
-                        csf_value_offset,
-                        csf_base_word,
+                        csf_bounds_smem,
                         l2_policy,
                     )
                 cute.arch.cp_async_commit_group()
@@ -1295,7 +1348,7 @@ class W4A8CompactCoalescedFC1Kernel:
         self.n_tiles = (self.n + self.tile_n - 1) // self.tile_n
         self.n_padded = ((self.n + 127) // 128) * 128
         self.n_fragments = self.tile_n // (self.num_warps * 16)
-        self.min_blocks_per_mp = 4 if self.tile_n == 64 else 2
+        self.min_blocks_per_mp = 4 if (self.tile_n == 64 or self.stages == 1) else 2
 
         # Shared input ring (shared across gate and up groups):
         # 8 rows * 128B E4M3 payload + 128B (8 * 4B UE8M0 scales + pad) = 1152B/stage.
@@ -1308,9 +1361,13 @@ class W4A8CompactCoalescedFC1Kernel:
 
         # Weight ring per projection group (up = group 0, gate = group 1).
         self.b_payload_bytes = self.tile_n * self.tile_k // 2
-        self.sfb_bytes = 512 if self.csf_inline else self.tile_n * 4
+        self.sfb_bytes = COMPACT_1BIT_SLOT_BYTES if self.csf_inline else self.tile_n * 4
         self.weight_stage_bytes = self.b_payload_bytes + self.sfb_bytes
-        self.weight_ring_bytes = self.stages * self.weight_stage_bytes
+        self.csf_bounds_offset = self.stages * self.weight_stage_bytes
+        self.csf_bounds_bytes = (
+            (((self.k // 128) * 8 + 8 + 255) // 256) * 256 if self.csf_inline else 0
+        )
+        self.weight_ring_bytes = self.csf_bounds_offset + self.csf_bounds_bytes
         self.total_smem_bytes = max(
             self.input_ring_bytes + 2 * self.weight_ring_bytes,
             8 * 2 * self.tile_n * 2,
@@ -1466,9 +1523,8 @@ class W4A8CompactCoalescedFC1Kernel:
         k128_slice: Int32,
         local_tid: Int32,
         l2_policy,
-        bounds=None,
-        value_offset=None,
-        base_word=None,
+        bounds_smem=None,
+        prefetch_bounds: cutlass.Constexpr = False,
     ):
         physical_tile = output_tile // Int32(128 // self.tile_n)
         packed_half = output_tile % Int32(128 // self.tile_n)
@@ -1476,39 +1532,51 @@ class W4A8CompactCoalescedFC1Kernel:
         if physical_tile == Int32(self.n // 128):
             n_rows = Int32(64)
         if cutlass.const_expr(self.csf_inline):
-            if local_tid < Int32(32):
-                target = cute.make_ptr(
-                    cutlass.Uint8, dst_base, cute.AddressSpace.smem, assumed_align=16
+            half_arg = packed_half if cutlass.const_expr(self.tile_n == 64) else None
+            if cutlass.const_expr(prefetch_bounds):
+                if local_tid < Int32(32):
+                    self.csf_reader.stage_compact_1bit_codes(
+                        scales.iterator,
+                        expert_idx,
+                        dst_base,
+                        local_tid,
+                        (projection, physical_tile, k128_slice),
+                        half_idx=half_arg,
+                        l2_policy=l2_policy,
+                    )
+                section_expert = (
+                    expert_idx * Int32(self.csf_reader.plane.sections) + projection
                 )
-                group = (
-                    projection * Int32(self.csf_reader.plane.storage.groups)
-                    + physical_tile * Int32(self.csf_reader.plane.storage.column_groups)
-                    + k128_slice
-                )
-                cached = None
-                if cutlass.const_expr(bounds is not None):
-                    first, end = Uint32(0), Uint32(0)
-                    for chunk in cutlass.range_constexpr(cute.size(bounds, mode=[0])):
-                        selected_first = cute.arch.shuffle_sync(
-                            bounds[chunk, 0], k128_slice % Int32(32)
-                        )
-                        selected_end = cute.arch.shuffle_sync(
-                            bounds[chunk, 1], k128_slice % Int32(32)
-                        )
-                        if k128_slice // Int32(32) == Int32(chunk):
-                            first, end = selected_first, selected_end
-                    cached = (first, end)
-                self.csf_reader.stage_compressed(
+                self.csf_reader.prefetch_column_bounds_smem(
                     scales.iterator,
-                    expert_idx,
-                    group,
-                    target,
+                    section_expert,
+                    physical_tile,
+                    bounds_smem,
                     local_tid,
-                    cached,
-                    value_offset,
-                    base_word,
-                    coordinates=(projection, physical_tile, k128_slice),
+                    num_threads=64,
+                    sync_warp_after=True,
                 )
+                if local_tid < Int32(32):
+                    self.csf_reader.stage_compact_1bit_exceptions(
+                        scales.iterator,
+                        dst_base,
+                        local_tid,
+                        k128_slice,
+                        bounds_smem=bounds_smem,
+                        l2_policy=l2_policy,
+                    )
+            else:
+                if local_tid < Int32(32):
+                    self.csf_reader.stage_compact_1bit(
+                        scales.iterator,
+                        expert_idx,
+                        dst_base,
+                        local_tid,
+                        (projection, physical_tile, k128_slice),
+                        bounds_smem=bounds_smem,
+                        half_idx=half_arg,
+                        l2_policy=l2_policy,
+                    )
             return
         if local_tid < Int32(self.tile_n // 4):
             dst_addr = dst_base + (local_tid << Int32(4))
@@ -1555,9 +1623,8 @@ class W4A8CompactCoalescedFC1Kernel:
         output_tile: Int32,
         k128_slice: Int32,
         l2_policy,
-        csf_bounds=None,
-        csf_value_offset=None,
-        csf_base_word=None,
+        csf_bounds_smem=None,
+        prefetch_bounds: cutlass.Constexpr = False,
     ):
         stage_idx = Int32(0)
         if cutlass.const_expr(self.stages == 2):
@@ -1614,9 +1681,8 @@ class W4A8CompactCoalescedFC1Kernel:
                 k128_slice,
                 local_tid,
                 l2_policy,
-                csf_bounds,
-                csf_value_offset,
-                csf_base_word,
+                csf_bounds_smem,
+                prefetch_bounds=prefetch_bounds,
             )
         else:
             packed_tile = projection_tile // Int32(2)
@@ -1653,6 +1719,7 @@ class W4A8CompactCoalescedFC1Kernel:
                         c_idx,
                         k128_slice,
                         self.k,
+                        coherent_source=self.use_pdl,
                     )
                     c_idx += Int32(2)
 
@@ -1707,11 +1774,6 @@ class W4A8CompactCoalescedFC1Kernel:
             cute.make_rmem_tensor((4,), cutlass.Float32)
             for _ in range(self.n_fragments)
         )
-        b_scale_words = cute.make_rmem_tensor((self.n_fragments,), Uint32)
-        b_words = cute.make_rmem_tensor((self.n_fragments * 2,), Uint32)
-        act_value = cute.make_rmem_tensor((4,), cutlass.Float32)
-        act_gate = cute.make_rmem_tensor((4,), cutlass.Float32)
-        act_up = cute.make_rmem_tensor((4,), cutlass.Float32)
         k128_tiles = Int32(self.k // 128)
 
         if cutlass.const_expr(self.use_pdl):
@@ -1738,11 +1800,6 @@ class W4A8CompactCoalescedFC1Kernel:
                 proj_smem,
                 l2_policy,
                 acc,
-                b_scale_words,
-                b_words,
-                act_value,
-                act_gate,
-                act_up,
                 warp_global,
                 group,
                 local_tid,
@@ -1775,11 +1832,6 @@ class W4A8CompactCoalescedFC1Kernel:
         proj_smem: cute.Tensor,
         l2_policy,
         acc,
-        b_scale_words: cute.Tensor,
-        b_words: cute.Tensor,
-        act_value: cute.Tensor,
-        act_gate: cute.Tensor,
-        act_up: cute.Tensor,
         warp_global: Int32,
         group: Int32,
         local_tid: Int32,
@@ -1808,19 +1860,11 @@ class W4A8CompactCoalescedFC1Kernel:
         if q_in >= group_count:
             q_in = Int32(0)
 
-        csf_bounds, csf_base_word, csf_value_offset = None, None, None
-        if cutlass.const_expr(self.csf_inline):
-            physical_tile = output_tile // Int32(128 // self.tile_n)
-            section_expert = expert * Int32(self.csf_reader.plane.sections) + group
-            csf_value_offset = self.csf_reader.plane.group_value_offset(
-                w13_sfb.iterator
-            )
-            csf_bounds = self.csf_reader.prefetch_column_bounds(
-                w13_sfb.iterator, section_expert, physical_tile
-            )
-            csf_base_word = self.csf_reader.prefetch_row_bases(
-                w13_sfb.iterator, section_expert, physical_tile, local_tid
-            )
+        csf_bounds_smem = (
+            weight_ring_base + Int32(self.csf_bounds_offset)
+            if cutlass.const_expr(self.csf_inline)
+            else None
+        )
 
         if cutlass.const_expr(0 < self.k // 128):
             self._stage_slice(
@@ -1842,15 +1886,38 @@ class W4A8CompactCoalescedFC1Kernel:
                 output_tile,
                 Int32(0),
                 l2_policy,
-                csf_bounds,
-                csf_value_offset,
-                csf_base_word,
+                csf_bounds_smem,
+                prefetch_bounds=True,
             )
         cute.arch.cp_async_commit_group()
 
+        csf_bases_packed = None
+        csf_r0, csf_half_offset, csf_nr = Int32(0), Int32(0), Int32(128)
+        if cutlass.const_expr(self.csf_inline):
+            physical_tile = output_tile // Int32(128 // self.tile_n)
+            packed_half = output_tile % Int32(128 // self.tile_n)
+            section_expert = expert * Int32(self.csf_reader.plane.sections) + group
+            csf_half_offset = packed_half * Int32(self.tile_n)
+            csf_r0 = (
+                csf_half_offset
+                + (local_warp * Int32(self.n_fragments * 2) + (lane & Int32(1)))
+                * Int32(8)
+                + q
+            )
+            csf_bases_packed = self.csf_reader.load_lane_bases_packed(
+                w13_sfb.iterator,
+                section_expert,
+                physical_tile,
+                csf_r0,
+                row_stride=16,
+                n_fragments=self.n_fragments,
+            )
+            if cutlass.const_expr(self.tile_n == 128 and self.n64_tail):
+                if physical_tile == Int32(self.n // 128):
+                    csf_nr = Int32(64)
+
         for nt in cutlass.range_constexpr(self.n_fragments):
             acc[nt].fill(0.0)
-        b_scale_words.fill(Uint32(0))
 
         k128_slice = Int32(0)
         while k128_slice < k128_tiles:
@@ -1887,38 +1954,44 @@ class W4A8CompactCoalescedFC1Kernel:
                         output_tile,
                         next_slice,
                         l2_policy,
-                        csf_bounds,
-                        csf_value_offset,
-                        csf_base_word,
+                        csf_bounds_smem,
                     )
                 cute.arch.cp_async_commit_group()
             if cutlass.const_expr(self.max_copy_groups == 2):
                 cute.arch.cp_async_wait_group(1)
                 cute.arch.sync_threads()
-            if cutlass.const_expr(self.csf_inline):
-                self.csf_reader.expand_slots(
-                    w13_sfb.iterator,
-                    sfb_base,
-                    local_tid,
-                    self.threads_per_group,
-                    1,
-                )
-                cute.arch.sync_threads()
-                if cutlass.const_expr(self.tile_n == 64):
-                    sfb_base += (output_tile & Int32(1)) * Int32(256)
-
-            for nt in cutlass.range_constexpr(self.n_fragments):
-                n8 = (
-                    local_warp * Int32(self.n_fragments * 2)
-                    + Int32(nt * 2)
-                    + (lane & Int32(1))
-                )
-                b_scale_words[nt] = ld_shared_u32(
-                    sfb_base + ((n8 * Int32(8) + q) << Int32(2))
-                )
             asc = ld_shared_u32(
                 input_stage + Int32(self.input_sfa_offset) + (q_in << Int32(2))
             )
+            b_scale_words = cute.make_rmem_tensor((self.n_fragments,), Uint32)
+            if cutlass.const_expr(self.csf_inline):
+                self.csf_reader.decode_compact_1bit_words(
+                    w13_sfb.iterator,
+                    sfb_base,
+                    csf_bounds_smem,
+                    k128_slice,
+                    csf_bases_packed,
+                    csf_r0,
+                    b_scale_words,
+                    row_stride=16,
+                    n_fragments=self.n_fragments,
+                    half_offset=csf_half_offset
+                    if cutlass.const_expr(self.tile_n == 64)
+                    else None,
+                    nr=csf_nr
+                    if cutlass.const_expr(self.tile_n == 128 and self.n64_tail)
+                    else None,
+                )
+            else:
+                for nt in cutlass.range_constexpr(self.n_fragments):
+                    n8 = (
+                        local_warp * Int32(self.n_fragments * 2)
+                        + Int32(nt * 2)
+                        + (lane & Int32(1))
+                    )
+                    b_scale_words[nt] = ld_shared_u32(
+                        sfb_base + ((n8 * Int32(8) + q) << Int32(2))
+                    )
             for kb in cutlass.range_constexpr(4):
                 phys_vec = (Int32(kb * 2) + (c >> Int32(1))) ^ q_in
                 a_src = (
@@ -1937,30 +2010,30 @@ class W4A8CompactCoalescedFC1Kernel:
                     bw0, bw1, bw2, bw3 = ld_shared_v4_u32(
                         b_base + ((source_chunk * Int32(32) + lane) << Int32(4))
                     )
-                    b_words[chunk * 4] = bw0
-                    b_words[chunk * 4 + 1] = bw1
-                    b_words[chunk * 4 + 2] = bw2
-                    b_words[chunk * 4 + 3] = bw3
-                for nt in cutlass.range_constexpr(self.n_fragments):
-                    w0, w2 = e2m1x8_to_qmma_e2m1x8(b_words[nt * 2])
-                    w1, w3 = e2m1x8_to_qmma_e2m1x8(b_words[nt * 2 + 1])
-                    sfb = b_scale_words[nt]
-                    fragment = acc[nt]
-                    x0, x1, x2, x3 = _mma_fp4_weights_fp8_activation(
-                        w0,
-                        w1,
-                        w2,
-                        w3,
-                        a0,
-                        a2,
-                        sfb,
-                        asc,
-                        block=kb,
-                    )
-                    fragment[0] = fragment[0] + x0
-                    fragment[1] = fragment[1] + x1
-                    fragment[2] = fragment[2] + x2
-                    fragment[3] = fragment[3] + x3
+                    for sub, packed_b0, packed_b1 in (
+                        (0, bw0, bw1),
+                        (1, bw2, bw3),
+                    ):
+                        nt = chunk * 2 + sub
+                        w0, w2 = e2m1x8_to_qmma_e2m1x8(packed_b0)
+                        w1, w3 = e2m1x8_to_qmma_e2m1x8(packed_b1)
+                        sfb = b_scale_words[nt]
+                        fragment = acc[nt]
+                        x0, x1, x2, x3 = _mma_fp4_weights_fp8_activation(
+                            w0,
+                            w1,
+                            w2,
+                            w3,
+                            a0,
+                            a2,
+                            sfb,
+                            asc,
+                            block=kb,
+                        )
+                        fragment[0] = fragment[0] + x0
+                        fragment[1] = fragment[1] + x1
+                        fragment[2] = fragment[2] + x2
+                        fragment[3] = fragment[3] + x3
             if cutlass.const_expr(self.max_copy_groups == 2 or self.stages == 1):
                 cute.arch.sync_threads()
             if cutlass.const_expr(self.stages == 1):
@@ -1984,9 +2057,7 @@ class W4A8CompactCoalescedFC1Kernel:
                         output_tile,
                         next_slice,
                         l2_policy,
-                        csf_bounds,
-                        csf_value_offset,
-                        csf_base_word,
+                        csf_bounds_smem,
                     )
                 cute.arch.cp_async_commit_group()
             k128_slice += Int32(1)
@@ -2025,6 +2096,9 @@ class W4A8CompactCoalescedFC1Kernel:
         rows = Int64(self.max_pairs)
         words_per_row = Int64(self.n_padded // 4)
         intermediate_u8 = cute.recast_tensor(intermediate, cutlass.Uint8)
+        act_value = cute.make_rmem_tensor((4,), cutlass.Float32)
+        act_gate = cute.make_rmem_tensor((4,), cutlass.Float32)
+        act_up = cute.make_rmem_tensor((4,), cutlass.Float32)
         for p_pass in cutlass.range_constexpr(2):
             col_idx = warp_global + Int32(p_pass * 4)
             if col_idx < group_count:
@@ -2212,10 +2286,18 @@ class W4A8CompactCoalescedFC2Kernel:
         self.b_stage_bytes = self.tile_n * self.tile_k // 2
         self.b_storage_bytes = self.stages * self.b_stage_bytes
         self.sfb_storage_offset = self.b_storage_offset + self.b_storage_bytes
-        self.sfb_stage_bytes = 512
+        self.sfb_stage_bytes = (
+            COMPACT_1BIT_SLOT_BYTES if (self.csf_inline and self.n64_tail) else 512
+        )
         self.shared_bytes = self.sfb_storage_offset + self.stages * self.sfb_stage_bytes
+        self.csf_bounds_offset = ((self.shared_bytes + 255) // 256) * 256
+        self.csf_bounds_bytes = (
+            (((self.intermediate_tiles * 8 + 8 + 255) // 256) * 256)
+            if (self.csf_inline and self.n64_tail)
+            else 0
+        )
         self.shared_words = (self.shared_bytes + 3) // 4
-        self.region_words = self.shared_words + (128 if self.csf_inline else 0)
+        self.region_words = (self.csf_bounds_offset + self.csf_bounds_bytes + 3) // 4
 
     @cute.jit
     def __call__(
@@ -2302,44 +2384,48 @@ class W4A8CompactCoalescedFC2Kernel:
         k128_slice: Int32,
         tid: Int32,
         l2_policy,
-        bounds=None,
-        value_offset=None,
-        base_word=None,
+        bounds_smem=None,
+        prefetch_bounds: cutlass.Constexpr = False,
     ):
         total_k32 = self.n // 32
         if cutlass.const_expr(self.csf_inline):
             if tid < Int32(32):
-                target = cute.make_ptr(
-                    cutlass.Uint8, dst_base, cute.AddressSpace.smem, assumed_align=16
-                )
-                group = (
-                    output_tile * Int32(self.csf_reader.plane.storage.column_groups)
-                    + k128_slice
-                )
-                cached = None
-                if cutlass.const_expr(bounds is not None):
-                    first, end = Uint32(0), Uint32(0)
-                    for chunk in cutlass.range_constexpr(cute.size(bounds, mode=[0])):
-                        selected_first = cute.arch.shuffle_sync(
-                            bounds[chunk, 0], k128_slice % Int32(32)
-                        )
-                        selected_end = cute.arch.shuffle_sync(
-                            bounds[chunk, 1], k128_slice % Int32(32)
-                        )
-                        if k128_slice // Int32(32) == Int32(chunk):
-                            first, end = selected_first, selected_end
-                    cached = (first, end)
-                self.csf_reader.stage_compressed(
-                    scales.iterator,
-                    expert_idx,
-                    group,
-                    target,
-                    tid,
-                    cached,
-                    value_offset,
-                    base_word,
-                    coordinates=(Int32(0), output_tile, k128_slice),
-                )
+                if cutlass.const_expr(prefetch_bounds):
+                    self.csf_reader.stage_compact_1bit_codes(
+                        scales.iterator,
+                        expert_idx,
+                        dst_base,
+                        tid,
+                        (Int32(0), output_tile, k128_slice),
+                        l2_policy=l2_policy,
+                    )
+                    self.csf_reader.prefetch_column_bounds_smem(
+                        scales.iterator,
+                        expert_idx,
+                        output_tile,
+                        bounds_smem,
+                        tid,
+                        num_threads=32,
+                        sync_warp_after=True,
+                    )
+                    self.csf_reader.stage_compact_1bit_exceptions(
+                        scales.iterator,
+                        dst_base,
+                        tid,
+                        k128_slice,
+                        bounds_smem=bounds_smem,
+                        l2_policy=l2_policy,
+                    )
+                else:
+                    self.csf_reader.stage_compact_1bit(
+                        scales.iterator,
+                        expert_idx,
+                        dst_base,
+                        tid,
+                        (Int32(0), output_tile, k128_slice),
+                        bounds_smem=bounds_smem,
+                        l2_policy=l2_policy,
+                    )
             return
         scales_u8 = cute.recast_tensor(scales, cutlass.Uint8)
         expert_bytes = self.k * total_k32
@@ -2379,9 +2465,8 @@ class W4A8CompactCoalescedFC2Kernel:
         output_tile: Int32,
         intermediate_slice: Int32,
         l2_policy,
-        csf_bounds=None,
-        csf_value_offset=None,
-        csf_base_word=None,
+        csf_bounds_smem=None,
+        prefetch_bounds: cutlass.Constexpr = False,
     ):
         stage = intermediate_slice & Int32(1)
         a_base = smem_base + stage * Int32(self.a_stage_bytes)
@@ -2438,9 +2523,8 @@ class W4A8CompactCoalescedFC2Kernel:
                 intermediate_slice,
                 tid,
                 l2_policy,
-                csf_bounds,
-                csf_value_offset,
-                csf_base_word,
+                csf_bounds_smem,
+                prefetch_bounds=prefetch_bounds,
             )
         else:
             packed_tile = output_tile // Int32(2)
@@ -2591,18 +2675,6 @@ class W4A8CompactCoalescedFC2Kernel:
         if q_in >= group_count:
             q_in = Int32(0)
 
-        csf_bounds, csf_base_word, csf_value_offset = None, None, None
-        if cutlass.const_expr(self.csf_inline and self.n64_tail):
-            csf_value_offset = self.csf_reader.plane.group_value_offset(
-                down_sfb_rp.iterator
-            )
-            csf_bounds = self.csf_reader.prefetch_column_bounds(
-                down_sfb_rp.iterator, expert_idx, output_tile
-            )
-            csf_base_word = self.csf_reader.prefetch_row_bases(
-                down_sfb_rp.iterator, expert_idx, output_tile, tid
-            )
-
         self._stage_slice(
             intermediate_u32,
             down_rp,
@@ -2616,14 +2688,28 @@ class W4A8CompactCoalescedFC2Kernel:
             output_tile,
             Int32(0),
             l2_policy,
-            csf_bounds,
-            csf_value_offset,
-            csf_base_word,
+            smem_base + Int32(self.csf_bounds_offset)
+            if cutlass.const_expr(self.csf_inline and self.n64_tail)
+            else None,
+            prefetch_bounds=True,
         )
         cute.arch.cp_async_commit_group()
 
+        csf_bases_packed = None
+        if cutlass.const_expr(self.csf_inline and self.n64_tail):
+            csf_bases_packed = self.csf_reader.load_lane_bases_packed(
+                down_sfb_rp.iterator,
+                expert_idx,
+                output_tile,
+                (warp_idx * Int32(4) + (lane & Int32(1))) * Int32(8) + q,
+                row_stride=16,
+                n_fragments=2,
+            )
+
         for nt in cutlass.range_constexpr(2):
             facc[nt].fill(0.0)
+        sfb_reg = cute.make_rmem_tensor((2,), Uint32)
+        sfb_reg.fill(Uint32(0))
 
         intermediate_slice = Int32(0)
         while intermediate_slice < Int32(self.intermediate_tiles):
@@ -2655,22 +2741,34 @@ class W4A8CompactCoalescedFC2Kernel:
                     output_tile,
                     next_slice,
                     l2_policy,
-                    csf_bounds,
-                    csf_value_offset,
-                    csf_base_word,
+                    smem_base + Int32(self.csf_bounds_offset)
+                    if cutlass.const_expr(self.csf_inline and self.n64_tail)
+                    else None,
                 )
             cute.arch.cp_async_commit_group()
             cute.arch.cp_async_wait_group(1)
             cute.arch.fence_proxy("async.shared", space="cta")
             cute.arch.sync_threads()
 
-            sfb_words = sfb_base
-            if cutlass.const_expr(self.csf_inline):
-                sfb_words = smem_base + Int32(self.shared_words * 4)
-                self.csf_reader.expand_warp_rows(
-                    down_sfb_rp.iterator, sfb_base, sfb_words, warp_idx, lane
-                )
             asc = ld_shared_u32(sfa_base + (q_in << Int32(2)))
+            if cutlass.const_expr(self.csf_inline and self.n64_tail):
+                self.csf_reader.decode_compact_1bit_words(
+                    down_sfb_rp.iterator,
+                    sfb_base,
+                    smem_base + Int32(self.csf_bounds_offset),
+                    intermediate_slice,
+                    csf_bases_packed,
+                    (warp_idx * Int32(4) + (lane & Int32(1))) * Int32(8) + q,
+                    sfb_reg,
+                    row_stride=16,
+                    n_fragments=2,
+                )
+            else:
+                for nt in cutlass.range_constexpr(2):
+                    n8 = warp_idx * Int32(4) + Int32(nt * 2) + (lane & Int32(1))
+                    sfb_reg[nt] = ld_shared_u32(
+                        sfb_base + ((n8 * Int32(8) + q) << Int32(2))
+                    )
 
             for kb in cutlass.range_constexpr(4):
                 u_phys = (Int32(kb * 2) + (c >> Int32(1))) ^ q_in
@@ -2694,10 +2792,7 @@ class W4A8CompactCoalescedFC2Kernel:
                     dn_b0[nt] = wb0
                     dn_b1[nt] = wb1
                 for nt in cutlass.range_constexpr(2):
-                    n8 = warp_idx * Int32(4) + Int32(nt * 2) + (lane & Int32(1))
-                    sfb_word = ld_shared_u32(
-                        sfb_words + ((n8 * Int32(8) + q) << Int32(2))
-                    )
+                    sfb_word = sfb_reg[nt]
                     fragment = facc[nt]
                     d0, d1, d2, d3 = mxfp8_mma_m16n8k32_f32_e2m1_e4m3(
                         fragment[0],

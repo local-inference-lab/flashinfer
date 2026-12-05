@@ -10,7 +10,7 @@ import torch.nn.functional as F
 
 from b12x._lib.runtime_control import kernel_resolution_guard
 from b12x.sequence import mtp_feedback as mtp
-from b12x.sequence.mtp_feedback import _cute_norm
+from b12x.sequence.mtp_feedback import _cute_norm, _cute_prefill
 from b12x.preparation import PreparationSession, PreparedCall, require_prepared
 
 from ..conftest import require_b12x as require_sm120
@@ -252,9 +252,10 @@ def test_zero_tokens_is_a_noop_and_live_count_is_capacity_checked() -> None:
             mtp.bind(binding.execution, **tensors, tokens=tokens)
 
 
+@pytest.mark.parametrize("hidden_size", (2048, 2560))
 @pytest.mark.parametrize(("tokens", "max_tokens"), [(1, 1), (3, 3), (17, 17)])
-def test_target_s4_h2560_geometry_matches_reference(
-    tokens: int, max_tokens: int
+def test_target_s4_qwen_geometry_matches_reference(
+    hidden_size: int, tokens: int, max_tokens: int
 ) -> None:
     device = require_sm120()
     binding, tensors = _make_case(
@@ -262,10 +263,10 @@ def test_target_s4_h2560_geometry_matches_reference(
         max_tokens=max_tokens,
         tokens=tokens,
         streams=4,
-        hidden_size=2560,
+        hidden_size=hidden_size,
     )
     _parameterize_weights(tensors)
-    binding = mtp.bind(binding.execution, **tensors, tokens=tokens)
+    binding = mtp.bind(binding.plan, **tensors, tokens=tokens)
     expected = _reference(binding)
     actual = mtp.run(binding)
     torch.cuda.synchronize(device)
@@ -610,9 +611,9 @@ def test_target_torch_compile_accepts_parameter_weights() -> None:
 
 def test_caps_and_run_validate_contract() -> None:
     device = require_sm120()
-    with pytest.raises(ValueError, match="Qwen3.8 CuTe contract"):
+    with pytest.raises(ValueError, match="Qwen CuTe contract"):
         mtp.Caps(device=device, max_tokens=1, hidden_size=63)
-    with pytest.raises(ValueError, match="Qwen3.8 CuTe contract"):
+    with pytest.raises(ValueError, match="Qwen CuTe contract"):
         mtp.Caps(device=device, max_tokens=1, streams=3)
     with pytest.raises(TypeError, match="torch.bfloat16"):
         mtp.Caps(device=device, max_tokens=1, dtype=torch.float16)
@@ -620,3 +621,106 @@ def test_caps_and_run_validate_contract() -> None:
     for eps in (0.0, -1.0, math.inf, math.nan):
         with pytest.raises(ValueError, match="eps must be finite and positive"):
             mtp.run(binding, eps=eps)
+
+
+@pytest.mark.parametrize("hidden_size", (2048, 2560))
+def test_prefill_tile_selection_tiers(hidden_size: int) -> None:
+    assert _cute_prefill._select_tile_config(16, hidden_size) == (16, 16, 3, 1, 1, 1)
+    assert _cute_prefill._select_tile_config(32, hidden_size) == (32, 16, 3, 2, 1, 1)
+    assert _cute_prefill._select_tile_config(64, hidden_size) == (64, 64, 3, 2, 2, 4)
+    assert _cute_prefill._select_tile_config(128, hidden_size) == (64, 64, 3, 2, 2, 4)
+    assert _cute_prefill._select_tile_config(256, hidden_size) == (128, 64, 3, 4, 2, 4)
+    assert _cute_prefill._select_tile_config(512, hidden_size) == (128, 64, 3, 4, 2, 4)
+    assert _cute_prefill._select_tile_config(1024, hidden_size) == (
+        128,
+        128,
+        3,
+        4,
+        2,
+        4,
+    )
+    assert _cute_prefill._select_tile_config(4096, hidden_size) == (
+        128,
+        128,
+        3,
+        4,
+        2,
+        4,
+    )
+    assert _cute_prefill._select_tile_config(16384, hidden_size) == (
+        128,
+        128,
+        3,
+        4,
+        2,
+        4,
+    )
+    # Non-64-aligned rows and narrow columns fall back to narrow N tiles safely.
+    assert _cute_prefill._select_tile_config(80, hidden_size) == (16, 16, 3, 1, 1, 1)
+    assert _cute_prefill._select_tile_config(1040, hidden_size) == (16, 16, 3, 1, 1, 4)
+    assert _cute_prefill._select_tile_config(1024, 32) == (128, 16, 3, 8, 1, 4)
+
+
+@pytest.mark.parametrize("hidden_size", (2048, 2560))
+@pytest.mark.parametrize("max_tokens", [64, 256, 1024])
+def test_wide_tile_prefill_matches_reference_and_preserves_tail(
+    hidden_size: int,
+    max_tokens: int,
+) -> None:
+    device = require_sm120()
+    # Exercise both full capacity and an odd partial live count to cover
+    # serpentine swizzle tail groups (group_m < swizzle_group_m) and masking.
+    live_tokens = max_tokens - 17
+    binding, tensors = _make_case(
+        device=device,
+        max_tokens=max_tokens,
+        tokens=live_tokens,
+        hidden_size=hidden_size,
+    )
+    output_tail_before = tensors["output"][live_tokens:].clone()
+    expected = _reference(binding)
+
+    # Repeat to guard against any shared-memory async-proxy pipeline race.
+    for _ in range(5):
+        tensors["output"][:live_tokens].zero_()
+        actual = mtp.run(binding)
+        torch.cuda.synchronize(device)
+        torch.testing.assert_close(actual, expected, rtol=2e-2, atol=4e-2)
+        torch.testing.assert_close(
+            tensors["output"][live_tokens:], output_tail_before, rtol=0, atol=0
+        )
+
+    full = mtp.bind(binding.plan, **tensors, tokens=max_tokens)
+    expected_full = _reference(full)
+    actual_full = mtp.run(full)
+    torch.cuda.synchronize(device)
+    torch.testing.assert_close(actual_full, expected_full, rtol=2e-2, atol=4e-2)
+
+
+@pytest.mark.parametrize("hidden_size", (2048, 2560))
+def test_large_prefill_4096_cuda_graph_replay(hidden_size: int) -> None:
+    device = require_sm120()
+    binding, _ = _make_case(
+        device=device,
+        max_tokens=4096,
+        tokens=4096,
+        hidden_size=hidden_size,
+    )
+    mtp.run(binding)
+    torch.cuda.synchronize(device)
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        captured = mtp.run(binding)
+
+    assert captured.data_ptr() == binding.output.data_ptr()
+    binding.token_embedding.copy_(torch.randn_like(binding.token_embedding).mul_(0.3))
+    binding.multi_state.copy_(torch.randn_like(binding.multi_state).mul_(0.3))
+    expected = _reference(binding)
+    allocated_before = torch.cuda.memory_allocated(device)
+    graph.replay()
+    torch.cuda.synchronize(device)
+    allocated_after = torch.cuda.memory_allocated(device)
+
+    assert allocated_after == allocated_before
+    torch.testing.assert_close(captured, expected, rtol=2e-2, atol=4e-2)

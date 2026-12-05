@@ -43,7 +43,7 @@ One-shot reductions, two-shot reductions, fixed gathers, and variable-length
 gathers share the same native write path. Non-neighbor transfers use the
 shorter direction around the ring; equal distances choose increasing ranks.
 Relays split each rail into at most 64 KiB packets. Each original sender owns
-eight mailbox slots per rail at every rank, so up to eight packets per sender
+sixteen mailbox slots per rail at every rank, so up to sixteen packets per sender
 and rail are in flight, and it reuses a slot only after the end-to-end
 acknowledgment of the packet that last used it. Acknowledgments propagate back
 only after the downstream transfer has finished reading its source, preserving
@@ -51,8 +51,8 @@ staging lifetimes without circular credit dependencies between senders. The
 sender's payload is read only by its first-hop write, so its lifetime follows
 the same completion rules as a direct write.
 
-The proxy owns about 1 MiB of extra registered host memory per rank in the
-world (8.0 MiB at eight ranks, 16.1 MiB at sixteen), allocated before connection
+The proxy owns about 2 MiB of extra registered host memory per rank in the
+world (16.1 MiB at eight ranks, 32.1 MiB at sixteen), allocated before connection
 exchange. No relay allocation or Python callback occurs during replay. Existing
 captured buffers and kernel layouts are retained. Proxy ABI 10 extends the
 connection blob and sizes the mailbox region; native consumers must use the
@@ -65,20 +65,32 @@ The two halves of the pipelined two-shot path are also separate operations.
 sum (rows `[r R / world, (r + 1) R / world)` of an `R`-row operand), and
 `gather_shards` concatenates every rank's shard along dimension 0, both over
 the two-shot buffers, chunk flags and grid, so they interleave with one-shot
-and two-shot operations in one graph. A reduce-scatter followed by a shard
-gather moves the bytes of one two-shot all-reduce and reproduces its bits,
-which lets a caller run row-local work on its shard between the halves.
-`should_reduce_scatter` and `should_gather_shards` admit operands whose rows
-hold whole 16-byte packs, whose row count (or gathered row count) divides by
-the world size, and whose whole message fits `pipe_bytes`. The control record
-carries them as op kinds 3 and 4; proxy ABI 11 adds the two kinds and changes
-no region layout.
+and two-shot operations in one graph. Over the direct/two-shot path (op kinds 3
+and 4, proxy ABI 11), a reduce-scatter followed by a shard gather moves the
+bytes of one two-shot all-reduce and reproduces its bits, which lets a caller
+run row-local work on its shard between the halves. On closed rings
+(`ring=True, ring_open=False, world_size >= 3`), eligible messages whose byte
+size divides by `2 * world_size * 16` dispatch 1-hop bidirectional ring kernels
+instead: `KIND_RING_RS` (op kind 7, `>= 4 MiB`), `KIND_RING_AG` (op kind 8,
+`>= 256 KiB`), and opt-in `KIND_RING_RSAG` (op kind 9, `ring_rsag_allreduce=True`).
+Op kinds 5 and 6 are used by the 4-rank 2-step direct-neighbor ring all-reduce.
+`KIND_RING_RS` executes hop-by-hop `dtype`-rounded ring reduction, which is
+cross-rank bit-exact and bit-exact with `KIND_RING_RSAG` after `gather_shards`,
+and matches single-rounding rank-order FP32 `KIND_TWOSHOT` within standard
+floating-point tolerance. `should_reduce_scatter` and `should_gather_shards`
+admit operands whose rows hold whole 16-byte packs, whose row count (or gathered
+row count) divides by the world size, and whose whole message fits `pipe_bytes`.
+The control record carries the two-shot halves as op kinds 3 and 4 and the 1-hop
+ring ops as kinds 7-9 over the existing proxy ABI 14 without changing the region
+layout.
 
 Each pipelined kind reuses one receive row and one flag per source, phase and
 chunk, and a kernel waits until a flag equals its op's sequence number. Two
 transitions let a rank write a peer's rows before that peer finished reading
 the previous op: a reduce-scatter or two-shot after a reduce-scatter (phase 0),
-and a shard gather after a two-shot or shard gather (phase 1). For those, every
+a shard gather after a two-shot or shard gather (phase 1), and any cross-family
+transition between direct/two-shot pipe ops (kinds 1, 3, 4) and 1-hop ring ops
+(kinds 7, 8, 9), which partition `pipe_recv` with different phase layouts. For those, every
 rank writes its start-of-op sequence into a credit word of each peer's control
 record, and the proxy holds the hazardous phase until every peer's credit
 reached the op (proxy ABI 14). Without the credits, a write overtaking a slow

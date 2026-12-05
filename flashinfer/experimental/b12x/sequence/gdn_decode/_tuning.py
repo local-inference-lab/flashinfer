@@ -182,8 +182,11 @@ def _validate_query(query: GdnQuery, _device: DeviceIdentity | None) -> None:
         raise ValueError(
             "KDA recovery requires equal heads, FP32 state and Q/K normalization"
         )
-    if not kda and query.value_heads != 3 * query.key_heads:
-        raise ValueError("Qwen GDN requires three value heads per key head")
+    if not kda and (
+        query.value_heads % query.key_heads != 0
+        or query.value_heads // query.key_heads not in (2, 3)
+    ):
+        raise ValueError("Qwen GDN requires two or three value heads per key head")
     if query.gate_activation not in ("silu", "sigmoid") or (
         kda and query.gate_activation != "sigmoid"
     ):

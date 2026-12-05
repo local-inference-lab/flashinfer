@@ -6,9 +6,16 @@ import torch
 
 from ..._lib.gating import default_is_supported
 from ..._lib.quant.mxfp8_rows import (
+    quantize_mxfp8_rows_cute,
     swiglu_quantize_mxfp8_rows_cute as swiglu_quantize_rows,
 )
-from ...gemm._shared.wo_mxfp8 import MXFP8Rows, mxfp8_rows_from_bases
+from ...gemm._shared.wo_mxfp8 import (
+    MXFP8Rows,
+    dequantize_mxfp8_rows_torch,
+    materialize_mxfp8_scale_rows,
+    mxfp8_rows_from_bases,
+    quantize_mxfp8_rows_torch,
+)
 from . import META
 from ._preparation import (
     Mxfp8Config,
@@ -124,8 +131,12 @@ __all__ = [
     "dense_rows_from_bases",
     "dense_scale_storage",
     "dense_scale_view_from_storage",
+    "dequantize_mxfp8_rows_torch",
+    "materialize_mxfp8_scale_rows",
     "plan",
     "query_from_call",
+    "quantize_mxfp8_rows_cute",
+    "quantize_mxfp8_rows_torch",
     "quantize_rows",
     "quantize_dense_rows",
     "swiglu_quantize_rows",

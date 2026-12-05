@@ -8,7 +8,7 @@ import os
 import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
-import cutlass.pipeline as pipeline
+from b12x._lib import pipeline
 import cutlass.utils as cutlass_utils
 import cutlass.utils.hopper_helpers as sm90_utils_basic
 import torch
@@ -5862,7 +5862,7 @@ def _run_mhc_prefill_bf16_project_launch(
         )
         return _compile_mhc_entry(
             _prefill_bf16_project_tma_kernel(hidden_size, split_k),
-            compile_spec=KernelCompileSpec.from_key(compile_name, 1, compile_key),
+            compile_spec=KernelCompileSpec.from_key(compile_name, 2, compile_key),
             compile_args=args,
             runtime_args=args,
         )
@@ -6039,7 +6039,7 @@ def _run_mhc_prefill_tf32_project_launch(
     )
     return _compile_mhc_entry(
         kernel,
-        compile_spec=KernelCompileSpec.from_key(compile_name, 8, compile_key),
+        compile_spec=KernelCompileSpec.from_key(compile_name, 9, compile_key),
         compile_args=args,
         runtime_args=args,
     )

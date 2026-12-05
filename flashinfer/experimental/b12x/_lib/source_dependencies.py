@@ -164,8 +164,10 @@ class SourceDependencies:
     def __init__(self, root: Path):
         self.root = root.resolve()
         self._files = {}
+        self._ast_file_digests = {}
         self._closures = {}
         self._digests = {}
+        self._ast_digests = {}
         self._callables = {}
 
     def callable_sources(self, target):
@@ -320,6 +322,14 @@ class SourceDependencies:
         self._closures[key] = result
         return result
 
+    def _ast_digest(self, path: Path) -> bytes:
+        if path not in self._ast_file_digests:
+            tree = ast.parse(path.read_bytes(), filename=str(path))
+            self._ast_file_digests[path] = hashlib.sha256(
+                ast.dump(tree, include_attributes=False).encode()
+            ).digest()
+        return self._ast_file_digests[path]
+
     def fingerprint(self, roots: tuple[tuple[str, Path], ...]) -> str:
         if roots not in self._digests:
             sources = dict(item for root in roots for item in self.closure(*root))
@@ -330,6 +340,17 @@ class SourceDependencies:
                 digest.update(self._read(path)[0])
             self._digests[roots] = digest.hexdigest()
         return self._digests[roots]
+
+    def ast_fingerprint(self, roots: tuple[tuple[str, Path], ...]) -> str:
+        if roots not in self._ast_digests:
+            sources = dict(item for root in roots for item in self.closure(*root))
+            digest = hashlib.sha256()
+            for name, path in sorted(sources.items()):
+                digest.update(name.encode())
+                digest.update(b"\0")
+                digest.update(self._ast_digest(path))
+            self._ast_digests[roots] = digest.hexdigest()
+        return self._ast_digests[roots]
 
 
 @lru_cache(maxsize=1)

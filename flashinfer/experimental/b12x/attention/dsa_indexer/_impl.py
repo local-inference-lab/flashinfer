@@ -5,7 +5,6 @@ from __future__ import annotations
 import math
 import os
 from dataclasses import dataclass
-from functools import lru_cache
 
 import torch
 
@@ -150,7 +149,6 @@ def clear_indexer_caches() -> None:
     """Clear any cached DSA indexer runtime state."""
     clear_indexer_kernel_cache()
     clear_tiled_topk_kernel_cache()
-    _cached_width_cap_tensor.cache_clear()
     from .mxfp4 import _compile as compile_mxfp4
 
     compile_mxfp4.cache_clear()
@@ -199,17 +197,6 @@ def _normalize_weights(
     return weights.to(torch.float32)
 
 
-@lru_cache(maxsize=64)
-def _cached_width_cap_tensor(
-    width: int,
-    device_type: str,
-    device_index: int | None,
-) -> torch.Tensor:
-    return torch.tensor(
-        [width], dtype=torch.int32, device=torch.device(device_type, device_index)
-    )
-
-
 def _make_active_width_tensor(
     *,
     seqlens_per_query: torch.Tensor,
@@ -221,14 +208,7 @@ def _make_active_width_tensor(
             f"{tuple(seqlens_per_query.shape)}"
         )
     active_width = seqlens_per_query.amax().reshape(1)
-    if _is_cuda_graph_capture_active(seqlens_per_query.device):
-        return active_width.clamp_(min=0, max=int(width))
-    width_cap = _cached_width_cap_tensor(
-        int(width),
-        seqlens_per_query.device.type,
-        seqlens_per_query.device.index,
-    )
-    return torch.minimum(active_width, width_cap)
+    return active_width.clamp_(min=0, max=int(width))
 
 
 def quantize_msa_q_fp8(q: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:

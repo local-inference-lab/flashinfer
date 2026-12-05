@@ -9,6 +9,7 @@ from b12x._lib.intrinsics.reference import (
     quant_dequant_mxfp8_scaled_torch,
 )
 from b12x.moe._shared.kernels.activations import (
+    GEGLU,
     SITU,
     SITU_DEFAULT_BETA,
     SITU_DEFAULT_LINEAR_BETA,
@@ -175,6 +176,8 @@ def _apply_gated_activation(
         return (
             gate * torch.sigmoid(float(swiglu_alpha) * gate) * (up + float(swiglu_beta))
         )
+    if activation == GEGLU:
+        return torch.nn.functional.gelu(gate, approximate="tanh") * up
     if activation == SITU:
         situ_gate = (
             SITU_DEFAULT_BETA

@@ -120,7 +120,8 @@ void sampling_from_logits(TensorView logits, TensorView output, Optional<TensorV
 void sampling_from_probs(TensorView probs, TensorView output, TensorView valid,
                          Optional<TensorView> maybe_indices, bool deterministic,
                          Optional<TensorView> maybe_seed_arr, uint64_t seed_val,
-                         Optional<TensorView> maybe_offset_arr, uint64_t offset_val) {
+                         Optional<TensorView> maybe_offset_arr, uint64_t offset_val,
+                         bool row_independent_rng) {
   CHECK_INPUT(probs);
   CHECK_DIM(2, probs);  // probs: (batch_size, vocab_size)
   CHECK_INPUT(valid);
@@ -149,7 +150,7 @@ void sampling_from_probs(TensorView probs, TensorView output, TensorView valid,
         seed_val,
         maybe_offset_arr.has_value() ? static_cast<uint64_t*>(maybe_offset_arr.value().data_ptr())
                                      : nullptr,
-        offset_val, stream, rng_strides.seed, rng_strides.offset);
+        offset_val, stream, rng_strides.seed, rng_strides.offset, row_independent_rng);
     TVM_FFI_ICHECK(status == cudaSuccess)
         << "SamplingFromProbs failed with error code " << cudaGetErrorString(status);
     return true;

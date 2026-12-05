@@ -128,6 +128,7 @@ class MoeDecodeConfig:
     micro_fc1_pipeline_stages: int = 2
     w4a16_direct_schedule: str = "fused"
     w4a16_packed_schedule: str = "fused"
+    nvfp4_decode_tc: bool = False
 
     @classmethod
     def from_config(cls, payload: FrozenMapping) -> "MoeDecodeConfig":
@@ -153,7 +154,7 @@ class MoeDecodeConfig:
             "w4a16_fc1_pipeline_stages",
             "w4a16_direct_schedule",
         }
-        if set(payload) - {"w4a16_packed_schedule"} != expected:
+        if set(payload) - {"w4a16_packed_schedule", "nvfp4_decode_tc"} != expected:
             raise ValueError(
                 "MoE decode config fields must be exactly "
                 f"{sorted(expected)}; got {sorted(payload)}"
@@ -222,6 +223,9 @@ class MoeDecodeConfig:
             raise TypeError(
                 "w4a16_tile_config must contain FC1 K/N and FC2 K/N integers"
             )
+        nvfp4_decode_tc = payload.get("nvfp4_decode_tc", False)
+        if type(nvfp4_decode_tc) is not bool:
+            raise TypeError("nvfp4_decode_tc must be a boolean")
         return cls(
             backend=backend,
             route_planner=route_planner,
@@ -244,6 +248,7 @@ class MoeDecodeConfig:
             w4a16_fc1_pipeline_stages=payload["w4a16_fc1_pipeline_stages"],
             w4a16_direct_schedule=payload["w4a16_direct_schedule"],
             w4a16_packed_schedule=payload.get("w4a16_packed_schedule", "fused"),
+            nvfp4_decode_tc=nvfp4_decode_tc,
         )
 
     def to_dict(self) -> dict[str, object]:
@@ -269,6 +274,7 @@ class MoeDecodeConfig:
             "w4a16_fc1_pipeline_stages": self.w4a16_fc1_pipeline_stages,
             "w4a16_direct_schedule": self.w4a16_direct_schedule,
             "w4a16_packed_schedule": self.w4a16_packed_schedule,
+            "nvfp4_decode_tc": self.nvfp4_decode_tc,
         }
 
 
@@ -462,6 +468,7 @@ def _compact_w4a8_query(query):
         query.quant_mode == "w4a8_mx"
         and query.source_format == "fp4_e8m0_k32"
         and query.intermediate_size % 128 == 64
+        and query.activation == "silu"
     )
 
 
@@ -509,6 +516,34 @@ def _nvfp4_materialization_eligible(query, config):
         and query.controls.get("dynamic_swap_ab") in (None, "0")
         and query.shared_input_scales
         and config.nvfp4_share_input
+    )
+
+
+def _nvfp4_decode_tc_query_supported(
+    query: MoeDecodeQuery, device: DeviceIdentity | None
+) -> bool:
+    if device is not None and device.compute_capability[0] < 12:
+        return False
+    if query.quant_mode != "nvfp4" or query.prequantized_input:
+        return False
+    from b12x.moe._shared.kernels.nvfp4_decode_tc import nvfp4_decode_tc_supported
+
+    return nvfp4_decode_tc_supported(
+        k=query.hidden_size,
+        inter=query.intermediate_size,
+        m=query.num_tokens,
+        top_k=query.top_k,
+        activation=query.activation,
+        w13_layout=query.w13_layout,
+        io_dtype=query.io_dtype,
+        apply_router_weight_on_input=query.apply_router_weight_on_input,
+        collect_activation_amax=query.collect_activation_amax,
+        csf_inline_scales=False,
+        split_fc1_scales=query.split_fc1_scales,
+        output_layout=query.output_layout,
+        deterministic_output=bool(query.deterministic_output),
+        swiglu_alpha=query.swiglu_alpha,
+        swiglu_beta=query.swiglu_beta,
     )
 
 
@@ -644,6 +679,18 @@ def validate_moe_decode_config(
         raise ValueError(
             "NVFP4 split materialization requires shared input and the nondeterministic SiLU M128 contract"
         )
+    if type(config.nvfp4_decode_tc) is not bool:
+        raise TypeError("nvfp4_decode_tc must be a boolean")
+    if config.nvfp4_decode_tc and not (
+        config.backend == "micro"
+        and not config.csf_inline_scales
+        and config.route_planner == "internal"
+        and config.max_active_clusters is None
+        and _nvfp4_decode_tc_query_supported(query, _device)
+    ):
+        raise ValueError(
+            "nvfp4_decode_tc requires SM120+ NVFP4 SiLU micro execution without inline CSF scales"
+        )
     if config.csf_inline_scales and not _csf_inline_eligible(query, config):
         raise ValueError(
             "Inline scales require prepared compressed planes and a compatible native FP4 kernel"
@@ -652,6 +699,7 @@ def validate_moe_decode_config(
         query.quant_mode == "w4a8_mx"
         and query.source_format == "fp4_e8m0_k32"
         and query.intermediate_size % 128 == 64
+        and query.activation == "silu"
         and config.backend == "dynamic"
         and (
             config.dynamic_tile_m not in {16, 64, 128}
@@ -823,11 +871,11 @@ def validate_moe_decode_config(
 
 
 def _csf_default_config(query, config, device):
-    """Choose conservative SM120 scale and tile defaults from routing density."""
+    """Choose conservative SM120/SM121 scale and tile defaults from routing density."""
     if (
         not query.csf_inline_scales
         or device is None
-        or device.compute_capability != (12, 0)
+        or device.compute_capability not in {(12, 0), (12, 1)}
     ):
         return config
     if _compact_w4a8_query(query):
@@ -845,6 +893,8 @@ def _csf_default_config(query, config, device):
                 )
             ),
         )
+    if device.compute_capability != (12, 0):
+        return config
     nvfp4 = _nvfp4_query(query)
     if (
         nvfp4
@@ -973,7 +1023,14 @@ def _materialize_tuning(query, device, choice):
         and query.io_dtype != "bfloat16"
     ):
         raise ValueError("compact W4A8 micro requires BF16 activations")
-    if config.backend == "micro" and not _policy_micro_supported(effective_query):
+    if (
+        config.backend == "micro"
+        and not (
+            config.nvfp4_decode_tc
+            and _nvfp4_decode_tc_query_supported(effective_query, device)
+        )
+        and not _policy_micro_supported(effective_query)
+    ):
         raise ValueError("micro MoE does not support this concrete query")
     if config.backend == "dynamic":
         if (
@@ -1029,7 +1086,13 @@ def _launch_parameter_space(query, device):
         sms = device.sm_count
         ladder = sorted(
             {1 << exponent for exponent in range(sms.bit_length())}
-            | {max(1, sms // 2), max(1, 3 * sms // 4), max(1, 7 * sms // 8), sms}
+            | {
+                max(1, sms // 4),
+                max(1, sms // 2),
+                max(1, 3 * sms // 4),
+                max(1, 7 * sms // 8),
+                sms,
+            }
         )
         return ParameterSpace.create(
             tuple(
@@ -1151,6 +1214,7 @@ def _tuning_parameters(query, device):
     from ._impl import _policy_micro_supported
 
     micro_supported = _policy_micro_supported(launch_query)
+    nvfp4_tc_supported = _nvfp4_decode_tc_query_supported(launch_query, device)
     # Direct compact FC2 launches on grid.z = tokens * ceil(hidden / 128). With
     # no cluster cap that exceeds CUDA's 65535 limit on long launches, so the
     # uncapped assignment is a resource violation, not a slow choice. A cluster
@@ -1201,7 +1265,10 @@ def _tuning_parameters(query, device):
         values=w4a16_values,
         predicates=space.predicates
         + (
-            lambda p: p["backend"] != "micro" or micro_supported,
+            lambda p: (
+                p["backend"] != "micro"
+                or (nvfp4_tc_supported if p["nvfp4_decode_tc"] else micro_supported)
+            ),
             micro_grid_fits,
         ),
         efficiency_predicates=(
@@ -1311,7 +1378,7 @@ FC2_TUNING = replace(FC2_TUNING, validate_query=_validate_fc2_query)
 TUNING = TuningContract(
     component_id="moe.decode",
     query_schema_version=33,
-    config_schema_version=34,
+    config_schema_version=35,
     query_fields=frozenset(MoeDecodeQuery.__dataclass_fields__),
     config_fields=frozenset(MoeDecodeConfig.__dataclass_fields__),
     encode_query=MoeDecodeQuery.to_dict,
@@ -1320,12 +1387,19 @@ TUNING = TuningContract(
     validate_query=_validate_query,
     validate_config=validate_moe_decode_config,
     default_config=_default_config,
-    candidate_contract_version=74,
+    candidate_contract_version=79,
     knobs=(
         Knob(
             name="backend",
             values=("w4a16", "micro", "dynamic"),
             binding=ParameterBinding.COMPILE,
+        ),
+        Knob(
+            name="nvfp4_decode_tc",
+            values=(False, True),
+            binding=ParameterBinding.COMPILE,
+            when=FrozenMapping({"backend": "micro"}),
+            otherwise=False,
         ),
         Knob(
             name="micro_fc1_tile_n",

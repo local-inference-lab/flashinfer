@@ -253,6 +253,7 @@ def get_sampling_module():
         seed_val: int,
         maybe_offset_arr: Optional[torch.Tensor],
         offset_val: int,
+        row_independent_rng: bool = False,
     ) -> None:
         module.sampling_from_probs(
             probs,
@@ -264,6 +265,7 @@ def get_sampling_module():
             seed_val,
             maybe_offset_arr,
             offset_val,
+            row_independent_rng,
         )
 
     @sampling_from_probs_out.register_fake
@@ -476,6 +478,7 @@ def get_sampling_module():
         seed: Optional[Union[int, torch.Tensor]] = None,
         offset: Optional[Union[int, torch.Tensor]] = None,
         return_valid: bool = False,
+        row_independent_rng: bool = False,
     ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
         device = probs.device
         probs = probs.float()
@@ -500,6 +503,7 @@ def get_sampling_module():
             seed_val,
             maybe_offset_arr,
             offset_val,
+            row_independent_rng,
         )
         if return_valid:
             return samples, valid
@@ -513,7 +517,10 @@ def get_sampling_module():
         indices: Optional[torch.Tensor],
         deterministic: bool,
         generator: Optional[torch.Generator],
+        seed: Optional[Union[int, torch.Tensor]] = None,
+        offset: Optional[Union[int, torch.Tensor]] = None,
         return_valid: bool = False,
+        row_independent_rng: bool = False,
     ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
         batch_size = indices.size(0) if indices is not None else probs.size(0)
         out_dtype = indices.dtype if indices is not None else torch.int32
@@ -1491,6 +1498,7 @@ def sampling_from_probs(
     seed: Optional[Union[int, torch.Tensor]] = None,
     offset: Optional[Union[int, torch.Tensor]] = None,
     return_valid: bool = False,
+    row_independent_rng: bool = False,
 ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
     r"""Fused GPU kernel for category sampling from probabilities.
 
@@ -1545,6 +1553,10 @@ def sampling_from_probs(
         When ``True``, the kernel returns an additional boolean mask
         indicating which rows had a valid (non-degenerate) distribution.
         Defaults to ``False``.
+    row_independent_rng : bool
+        When ``True``, draw every row from Philox subsequence zero so that each
+        row's sample depends only on its own seed and offset rather than its
+        batch position. Defaults to ``False``.
 
     Returns
     -------
@@ -1589,6 +1601,7 @@ def sampling_from_probs(
         seed,
         offset,
         return_valid,
+        row_independent_rng,
     )
 
 

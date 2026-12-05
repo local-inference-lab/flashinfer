@@ -60,6 +60,7 @@ META = OpMeta(
         "MXFP4_INDEX_PAGE_BYTES",
         "INDEX_HEAD_DIM",
         "PAGED_INDEX_PAGE_SIZE",
+        "write_glm_pool",
         "is_supported",
         "clear_caches",
     ),

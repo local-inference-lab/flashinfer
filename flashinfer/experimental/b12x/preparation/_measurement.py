@@ -241,14 +241,12 @@ class _TimedCall:
         samples,
         gate,
         *,
-        eviction_after_produce=False,
         repetitions=1,
     ):
         import torch
 
         self.repetitions = repetitions
         self.call, self.eviction = call, eviction
-        self.eviction_after_produce = eviction_after_produce
         self.gate = gate
         self.producers = call.benchmark_producers or (call.produce,)
         self.events = tuple(
@@ -263,21 +261,11 @@ class _TimedCall:
         from .types import call_scope
 
         with call_scope():
-            if (
-                index is not None
-                and self.eviction is not None
-                and not self.eviction_after_produce
-            ):
+            if index is not None and self.eviction is not None:
                 self.eviction()
             if self.call.reset is not None:
                 self.call.reset()
             self.producers[0 if index is None else index % len(self.producers)]()
-            if (
-                index is not None
-                and self.eviction is not None
-                and self.eviction_after_produce
-            ):
-                self.eviction()
 
     def enqueue_sample(self, index, stream):
         from .types import call_scope
@@ -311,7 +299,6 @@ class _TimedCall:
 
     def close(self):
         self.call = self.eviction = self.gate = None
-        self.eviction_after_produce = False
         self.events = ()
         self.producers = ()
 
@@ -381,7 +368,6 @@ def prepare_race_steps(
     primed=False,
     eviction=None,
     cache_policy="cold",
-    eviction_after_produce=False,
     repetitions=1,
 ):
     """Prepare event pairs for asynchronous calls on the current CUDA stream."""
@@ -428,7 +414,6 @@ def prepare_race_steps(
                         eviction,
                         samples,
                         gate,
-                        eviction_after_produce=eviction_after_produce,
                         repetitions=repetitions,
                     )
                 )

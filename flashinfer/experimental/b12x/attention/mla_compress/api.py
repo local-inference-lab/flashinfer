@@ -3,7 +3,14 @@
 from b12x.preparation import Plan
 from b12x._lib.gating import has_cutlass_dsl
 from . import reference
-from ._impl import Binding, Caps, bind, run
+from ._impl import (
+    Binding,
+    Caps,
+    _run_ratio1 as run_ratio1,
+    _run_ratio2 as run_ratio2,
+    bind,
+    run,
+)
 from ._preparation import make_plan as plan
 from ._tuning import MlaCompressQuery, TUNING
 
@@ -22,6 +29,8 @@ __all__ = [
     "plan",
     "bind",
     "run",
+    "run_ratio1",
+    "run_ratio2",
     "reference",
     "is_supported",
 ]

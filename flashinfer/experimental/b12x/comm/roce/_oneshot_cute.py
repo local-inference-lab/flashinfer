@@ -105,6 +105,35 @@ class _RoceOneshotLaunch:
         self._hca_count = int(hca_count)
 
     @cute.jit
+    def _load_effective_words(
+        self,
+        input_base: Int64,
+        addend_base: Int64,
+        offset: Int64,
+        out_words: cute.Tensor,
+    ) -> None:
+        """Load one 16-byte pack of ``input``, adding ``addend`` in FP32 when present."""
+        words = ld_global_v4_u32(input_base + offset)
+        if addend_base != Int64(0):
+            add_words = ld_global_v4_u32(addend_base + offset)
+            for word in cutlass.range_constexpr(4):
+                if cutlass.const_expr(self._dtype_name == "float32"):
+                    out_words[word] = f32_as_u32(
+                        u32_as_f32(words[word]) + u32_as_f32(add_words[word])
+                    )
+                elif cutlass.const_expr(self._dtype_name == "float16"):
+                    a_lo, a_hi = unpack_f16x2(words[word])
+                    b_lo, b_hi = unpack_f16x2(add_words[word])
+                    out_words[word] = pack_f32x2_to_f16x2(a_lo + b_lo, a_hi + b_hi)
+                else:
+                    a_lo, a_hi = unpack_bf16x2(words[word])
+                    b_lo, b_hi = unpack_bf16x2(add_words[word])
+                    out_words[word] = pack_f32x2_to_bf16x2(a_lo + b_lo, a_hi + b_hi)
+        else:
+            for word in cutlass.range_constexpr(4):
+                out_words[word] = words[word]
+
+    @cute.jit
     def _accumulate_words(
         self,
         accumulator: cute.Tensor,
@@ -158,6 +187,7 @@ class _RoceOneshotLaunch:
         self,
         input_ptr: cute.Pointer,
         output_ptr: cute.Pointer,
+        addend_base: Int64,
         size_packs: Int32,
         nbytes: Int32,
         recv_base: Int64,
@@ -177,6 +207,7 @@ class _RoceOneshotLaunch:
         self.kernel(
             input_ptr,
             output_ptr,
+            addend_base,
             size_packs,
             nbytes,
             recv_base,
@@ -201,6 +232,7 @@ class _RoceOneshotLaunch:
         self,
         input_ptr: cute.Pointer,
         output_ptr: cute.Pointer,
+        addend_base: Int64,
         size_packs: Int32,
         nbytes: Int32,
         recv_base: Int64,
@@ -237,18 +269,18 @@ class _RoceOneshotLaunch:
         # the failed sequence, so a cheap GPU-scope load is enough here.
         poisoned = ld_relaxed_gpu_u32(poison_ptr)
         if poisoned == Uint32(0):
-            # 1. stage the input into the pinned send slot
+            # 1. stage the input (plus optional fused addend) into the pinned send slot
             stage_index = index
+            eff_words = cute.make_rmem_tensor((4,), cutlass.Uint32)
             while stage_index < size_packs:
-                words = ld_global_v4_u32(
-                    input_base + Int64(stage_index) * Int64(PACK_BYTES)
-                )
+                offset = Int64(stage_index) * Int64(PACK_BYTES)
+                self._load_effective_words(input_base, addend_base, offset, eff_words)
                 st_global_v4_u32(
-                    send_slot + Int64(stage_index) * Int64(PACK_BYTES),
-                    words[0],
-                    words[1],
-                    words[2],
-                    words[3],
+                    send_slot + offset,
+                    eff_words[0],
+                    eff_words[1],
+                    eff_words[2],
+                    eff_words[3],
                 )
                 stage_index += stride
             cute.arch.sync_threads()
@@ -297,6 +329,7 @@ class _RoceOneshotLaunch:
             if failed == Uint32(0):
                 # 4. reduce in fixed rank order so every rank stores identical bits
                 reduce_index = index
+                local_words = cute.make_rmem_tensor((4,), cutlass.Uint32)
                 while reduce_index < size_packs:
                     accumulator = cute.make_rmem_tensor(
                         (self._pack_elems,), cutlass.Float32
@@ -304,7 +337,12 @@ class _RoceOneshotLaunch:
                     offset = Int64(reduce_index) * Int64(PACK_BYTES)
                     for source in cutlass.range_constexpr(self._world_size):
                         if cutlass.const_expr(source == self._rank):
-                            words = ld_global_v4_u32(input_base + offset)
+                            self._load_effective_words(
+                                input_base, addend_base, offset, local_words
+                            )
+                            self._accumulate_words(
+                                accumulator, local_words, source == 0
+                            )
                         else:
                             peer_slot = (
                                 recv_base
@@ -312,7 +350,7 @@ class _RoceOneshotLaunch:
                                 * slot_bytes
                             )
                             words = ld_relaxed_sys_v4_u32(peer_slot + offset)
-                        self._accumulate_words(accumulator, words, source == 0)
+                            self._accumulate_words(accumulator, words, source == 0)
                     self._store_accumulator(output_base + offset, accumulator)
                     reduce_index += stride
 
@@ -416,6 +454,7 @@ def get_launcher(
         launch,
         _dummy(cutlass.Uint32, 16),
         _dummy(cutlass.Uint32, 16),
+        0,
         1,
         16,
         16,
@@ -430,7 +469,7 @@ def get_launcher(
         1,
         1,
         current_cuda_stream(),
-        compile_spec=KernelCompileSpec.from_key("comm.roce.oneshot", 7, cache_key),
+        compile_spec=KernelCompileSpec.from_key("comm.roce.oneshot", 8, cache_key),
     )
 
     def run(
@@ -449,6 +488,7 @@ def get_launcher(
         poison_address: int,
         spin_limit: int,
         grid_x: int,
+        addend_address: int = 0,
     ) -> None:
         """Launch the compiled kernel with runtime scalar arguments."""
         raw(
@@ -458,6 +498,7 @@ def get_launcher(
             make_ptr(
                 cutlass.Uint32, output_address, cute.AddressSpace.gmem, assumed_align=16
             ),
+            int(addend_address),
             int(size_packs),
             int(nbytes),
             int(recv_base),

@@ -9,6 +9,7 @@ other. Each sample uses the maximum CUDA event interval across the four ranks.
 import json
 import random
 import statistics
+from dataclasses import replace
 from pathlib import Path
 
 import torch
@@ -179,7 +180,6 @@ from b12x.comm.pcie import _dcp_preparation as dcp
 from b12x.preparation import (
     PreparationSession,
     CollectiveRequirement,
-    FinalistPolicy,
     autotune_effort,
 )
 
@@ -308,14 +308,13 @@ def main():
             )
             plan = pcie.plan(query, runtime=runtime)
 
-            def request(p, label, policy=None):
+            def request(p, label):
                 return p.request(
                     name=label,
                     collective=CollectiveRequirement(label, tuple(range(4))),
                     prepare_call=lambda state: dcp.prepare_call(
                         state, local_input=source, out=out
                     ),
-                    finalist_policy=policy,
                 )
 
             with PreparationSession(
@@ -327,23 +326,13 @@ def main():
             ) as session:
                 result = None
                 if args.selections is None:
-                    result = prepare(
-                        session,
-                        (
-                            request(
-                                plan,
-                                name,
-                                FinalistPolicy(
-                                    family_fields=("implementation",), max_total=2
-                                ),
-                            ),
-                        ),
-                    )
-                    choices = {
-                        item.selection.config.implementation: item.selection.config
-                        for item in result.finalists[name]
-                    }
+                    result = prepare(session, (request(plan, name),))
                     automatic = config(plan)
+                    chosen = plan.selection.config
+                    choices = {chosen.implementation: chosen}
+                    for impl in ("dcp", "dcp_word"):
+                        if impl not in choices:
+                            choices[impl] = replace(chosen, implementation=impl)
                 else:
                     saved = selected[name]
                     assert (

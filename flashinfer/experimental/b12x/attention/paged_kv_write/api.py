@@ -113,6 +113,20 @@ def _write_fake(
     pass
 
 
+def check_layout(
+    name: str,
+    tensor: torch.Tensor,
+    *,
+    device: torch.device,
+    rank: int,
+    align: int = 16,
+) -> None:
+    """Validate tensor device, rank, inner contiguity, and outer-stride byte alignment."""
+    from ._preparation import _check_layout
+
+    _check_layout(name, tensor, device=device, rank=rank, align=align)
+
+
 def is_supported(device=None):
     return default_is_supported(device, requires=META.requires)
 
@@ -121,4 +135,12 @@ def clear_caches():
     """Compiled programs are owned by preparation sessions."""
 
 
-__all__ = ["Caps", "Plan", "plan", "run", "is_supported", "clear_caches"]
+__all__ = [
+    "Caps",
+    "Plan",
+    "check_layout",
+    "plan",
+    "run",
+    "is_supported",
+    "clear_caches",
+]

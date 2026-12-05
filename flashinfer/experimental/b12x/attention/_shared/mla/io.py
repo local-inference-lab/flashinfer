@@ -47,7 +47,8 @@ import cutlass.cute as cute
 from cutlass import Boolean, Int32, Int64, Uint32
 
 from b12x._lib.intrinsics.memory import (
-    cp_async_bulk_g2s_mbar,
+    cp_async_bulk_g2s_mbar_l2hint,
+    create_l2_evict_first_policy,
     get_ptr_as_int64,
     ld_global_nc_v2_u32,
     ld_global_nc_v4_u32,
@@ -336,6 +337,7 @@ def io_issue_gather(
         _ROPE = Int32(_GLM_ROPE_BYTES if rope_smem_stride else 0)
         _ROPE_SRC = Int64(_GLM_NOPE_SCALE_BYTES)  # rope follows nope+scales
     _FOOT = Int32(scale_bytes_per_token)
+    evict_policy = create_l2_evict_first_policy()
 
     def _issue_payload_entry(entry: Int32, idx_raw: Int32):
         full_mbar_u32 = shared_ptr_to_u32(full_mbar_ptr)
@@ -348,32 +350,36 @@ def io_issue_gather(
         data_base_i64 = get_ptr_as_int64(_section_kv, data_base_off)
 
         if cutlass.const_expr(packed_glm):
-            cp_async_bulk_g2s_mbar(
+            cp_async_bulk_g2s_mbar_l2hint(
                 kv_fp8_dst_addr + entry * Int32(kv_smem_stride),
                 data_base_i64,
                 Int32(_GLM_GMEM_STRIDE),
                 full_mbar_u32,
+                evict_policy,
             )
         elif cutlass.const_expr(packed_dsv4):
-            cp_async_bulk_g2s_mbar(
+            cp_async_bulk_g2s_mbar_l2hint(
                 kv_fp8_dst_addr + entry * Int32(kv_smem_stride),
                 data_base_i64,
                 Int32(_DSV4_IO_STRIDE),
                 full_mbar_u32,
+                evict_policy,
             )
         else:
-            cp_async_bulk_g2s_mbar(
+            cp_async_bulk_g2s_mbar_l2hint(
                 kv_fp8_dst_addr + entry * Int32(kv_smem_stride),
                 data_base_i64,
                 _NOPE,
                 full_mbar_u32,
+                evict_policy,
             )
             if cutlass.const_expr(rope_smem_stride > 0):
-                cp_async_bulk_g2s_mbar(
+                cp_async_bulk_g2s_mbar_l2hint(
                     kv_rope_dst_addr + entry * Int32(rope_smem_stride * 2),
                     data_base_i64 + _ROPE_SRC,
                     _ROPE,
                     full_mbar_u32,
+                    evict_policy,
                 )
 
     def _issue_payload():
@@ -401,32 +407,36 @@ def io_issue_gather(
                 full_mbar_u32 = shared_ptr_to_u32(full_mbar_ptr)
 
                 if cutlass.const_expr(packed_glm):
-                    cp_async_bulk_g2s_mbar(
+                    cp_async_bulk_g2s_mbar_l2hint(
                         kv_fp8_dst_addr + entry * Int32(kv_smem_stride),
                         data_base_i64,
                         Int32(_GLM_GMEM_STRIDE),
                         full_mbar_u32,
+                        evict_policy,
                     )
                 elif cutlass.const_expr(packed_dsv4):
-                    cp_async_bulk_g2s_mbar(
+                    cp_async_bulk_g2s_mbar_l2hint(
                         kv_fp8_dst_addr + entry * Int32(kv_smem_stride),
                         data_base_i64,
                         Int32(_DSV4_IO_STRIDE),
                         full_mbar_u32,
+                        evict_policy,
                     )
                 else:
-                    cp_async_bulk_g2s_mbar(
+                    cp_async_bulk_g2s_mbar_l2hint(
                         kv_fp8_dst_addr + entry * Int32(kv_smem_stride),
                         data_base_i64,
                         _NOPE,
                         full_mbar_u32,
+                        evict_policy,
                     )
                     if cutlass.const_expr(rope_smem_stride > 0):
-                        cp_async_bulk_g2s_mbar(
+                        cp_async_bulk_g2s_mbar_l2hint(
                             kv_rope_dst_addr + entry * Int32(rope_smem_stride * 2),
                             data_base_i64 + _ROPE_SRC,
                             _ROPE,
                             full_mbar_u32,
+                            evict_policy,
                         )
             eo += Int32(io_threads)
 
@@ -680,17 +690,20 @@ def io_issue_packed_payload(
     loc1 = clamped1 - blk1 * page_block_size
     data0 = Int64(blk0) * stride_kv_block + Int64(loc0) * Int64(record_bytes)
     data1 = Int64(blk1) * stride_kv_block + Int64(loc1) * Int64(record_bytes)
-    cp_async_bulk_g2s_mbar(
+    evict_policy = create_l2_evict_first_policy()
+    cp_async_bulk_g2s_mbar_l2hint(
         kv_fp8_dst_addr + io_lane * Int32(kv_smem_stride),
         get_ptr_as_int64(kv_cache_u8, data0),
         Int32(record_bytes),
         full_mbar_u32,
+        evict_policy,
     )
-    cp_async_bulk_g2s_mbar(
+    cp_async_bulk_g2s_mbar_l2hint(
         kv_fp8_dst_addr + (io_lane + Int32(32)) * Int32(kv_smem_stride),
         get_ptr_as_int64(kv_cache_u8, data1),
         Int32(record_bytes),
         full_mbar_u32,
+        evict_policy,
     )
 
 

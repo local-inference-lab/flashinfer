@@ -38,6 +38,8 @@ META = OpMeta(
         "invocation_from_tensors",
         "bind",
         "run",
+        "short_conv_out",
+        "speculative_decode_short_conv_kernel",
         "is_supported",
         "clear_caches",
     ),

@@ -73,6 +73,15 @@ def test_capped_micro_survives_past_the_uncapped_grid_limit(device, effort, toke
 
 
 def test_off_effort_keeps_expansion():
-    # `effort=off` runs no race; the heuristic default stays expansion.
-    config = TUNING.configure(_query(768, "off"), device=GB10, search=False).default
+    # `effort=off` runs no race; high-density prefill stays expansion.
+    config = TUNING.configure(_query(2048, "off"), device=GB10, search=False).default
     assert not config.csf_inline_scales
+
+
+def test_gb10_launch_ladder_includes_quarter_sm_clusters():
+    configs = [
+        config
+        for _, config in TUNING.eligible_plan(_query(16), GB10).candidates
+        if config.backend == "micro"
+    ]
+    assert 12 in {config.max_active_clusters for config in configs}

@@ -13,6 +13,7 @@ from ._impl import (
     run_lookup,
     run_lookups,
 )
+from ._kernels import hash_op, lookup_op
 from ._preparation import make_plan as plan
 from ._tuning import EngramQuery, TUNING
 from .geometry import Geometry, build_compressed_token_map, build_geometry
@@ -40,5 +41,7 @@ __all__ = [
     "run",
     "run_lookup",
     "run_lookups",
+    "hash_op",
+    "lookup_op",
     "is_supported",
 ]

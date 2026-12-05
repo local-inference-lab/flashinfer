@@ -320,3 +320,57 @@ def test_fp32_prefill_accepts_bf16_parameters_without_qk_normalization():
         torch.testing.assert_close(
             values["recurrent_state"], state, rtol=1e-4, atol=2e-6
         )
+
+
+@pytest.mark.parametrize("intermediate_dtype", [torch.bfloat16, torch.float32])
+@torch.no_grad()
+def test_gdn_prefill_ratio_2_matches_reference(intermediate_dtype):
+    device = require_b12x()
+    values = make_inputs(
+        PrefillCase("gdn", 16, 32, (64, 33, 1)),
+        device=device,
+        max_tokens=128,
+        max_seqs=4,
+    )
+    initial = values["recurrent_state"].clone()
+    expected, state = _reference(values, qk_l2norm=True)
+    args = dict(values)
+    args["a"], args["b"] = args.pop("raw_g"), args.pop("raw_beta")
+    caps = _caps(
+        device=device,
+        max_tokens=args["q"].shape[0],
+        max_seqs=args["cu_seqlens"].numel() - 1,
+        max_state_slots=args["recurrent_state"].shape[0],
+        key_heads=16,
+        value_heads=32,
+        intermediate_dtype=intermediate_dtype,
+    )
+    plan = gdn_prefill.plan(
+        caps, invocation=gdn_prefill.invocation_from_tensors(**args)
+    )
+    saved = {}
+
+    def prepare(state_obj):
+        (spec,) = state_obj.layout.scratch_specs()
+        scratch = torch.empty(spec.shape, dtype=spec.dtype, device=device)
+        binding = state_obj.bind(scratch=scratch, **args)
+        saved["binding"] = binding
+        return PreparedCall(
+            run=lambda: state_obj.run(binding), owners=(scratch, binding)
+        )
+
+    with PreparationSession(
+        device=device, autotune=False, compile_workers=0
+    ) as session:
+        session.prepare((plan.request(name="ratio2", prepare_call=prepare),))
+        values["recurrent_state"].copy_(initial)
+        plan.prepared.state.run(saved["binding"])
+        torch.cuda.synchronize(device)
+        atol_out = 2e-5 if intermediate_dtype == torch.float32 else 2e-3
+        atol_state = 2e-6 if intermediate_dtype == torch.float32 else 5e-3
+        torch.testing.assert_close(
+            values["output"][:98], expected[:98], rtol=1e-2, atol=atol_out
+        )
+        torch.testing.assert_close(
+            values["recurrent_state"], state, rtol=1e-2, atol=atol_state
+        )

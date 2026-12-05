@@ -797,7 +797,7 @@ template <uint32_t BLOCK_THREADS, BlockScanAlgorithm SCAN_ALGORITHM,
 __global__ FLASHINFER_SAMPLING_LAUNCH_BOUNDS(BLOCK_THREADS) void SamplingFromProbKernel(
     DType* probs, IdType* output, bool* valid, IdType* indices, uint32_t d, uint64_t* seed_arr,
     uint64_t seed_val, uint64_t* offset_arr, uint64_t offset_val, uint32_t seed_stride,
-    uint32_t offset_stride) {
+    uint32_t offset_stride, bool row_independent_rng) {
   curandStatePhilox4_32_10_t state;
   const uint32_t bx = blockIdx.x, tx = threadIdx.x;
 
@@ -805,7 +805,9 @@ __global__ FLASHINFER_SAMPLING_LAUNCH_BOUNDS(BLOCK_THREADS) void SamplingFromPro
   uint64_t philox_seed = seed_arr ? seed_arr[bx * seed_stride] : seed_val;
   uint64_t philox_offset = offset_arr ? offset_arr[bx * offset_stride] : offset_val;
 
-  curand_init(philox_seed, bx, philox_offset, &state);
+  // Row-independent streams draw every row from subsequence zero, so a row's samples depend
+  // only on its own seed and offset, not on its batch position.
+  curand_init(philox_seed, row_independent_rng ? 0 : bx, philox_offset, &state);
   const uint32_t row_idx = indices == nullptr ? bx : indices[bx];
 
   extern __shared__ __align__(
@@ -1922,15 +1924,16 @@ cudaError_t SamplingFromProb(T* probs, IdType* output, bool* valid, IdType* indi
                              uint32_t batch_size, uint32_t d, bool deterministic,
                              uint64_t* seed_arr, uint64_t seed_val, uint64_t* offset_arr,
                              uint64_t offset_val, cudaStream_t stream = 0, uint32_t seed_stride = 0,
-                             uint32_t offset_stride = 0) {
+                             uint32_t offset_stride = 0, bool row_independent_rng = false) {
   const uint32_t vec_size = std::gcd(16 / sizeof(T), d);
 
   auto compute_capacity = GetCudaComputeCapability();
   DISPATCH_COMPUTE_CAP_NUM_THREADS(compute_capacity, BLOCK_THREADS, {
     dim3 nblks(batch_size);
     dim3 nthrs(BLOCK_THREADS);
-    void* args[] = {&probs,      &output,     &valid,       &indices,      &d, &seed_arr, &seed_val,
-                    &offset_arr, &offset_val, &seed_stride, &offset_stride};
+    void* args[] = {&probs,      &output,      &valid,         &indices,
+                    &d,          &seed_arr,    &seed_val,      &offset_arr,
+                    &offset_val, &seed_stride, &offset_stride, &row_independent_rng};
     const uint32_t smem_size = sizeof(SamplingTempStorage<BLOCK_THREADS, SCAN_ALGO, REDUCE_ALGO>);
 
     DISPATCH_ALIGNED_VEC_SIZE(

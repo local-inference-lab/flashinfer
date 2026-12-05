@@ -33,6 +33,7 @@ META = OpMeta(
         "invocation_from_tensors",
         "bind",
         "run",
+        "run_mtp_feedback",
         "reference",
         "is_supported",
     ),
@@ -46,7 +47,7 @@ META = OpMeta(
     test_path="tests/experimental/b12x/sequence/test_mtp_feedback.py",
     since="1.3.0",
     notes=(
-        "Qualified Qwen S=4,H=2560 uses mandatory capacity-specialized "
+        "Qualified Qwen S=4,H in {2048, 2560} uses mandatory capacity-specialized "
         "CuTeDSL projection GEMMs with runtime live-row grids. Triton is used "
         "only by the normalization and reduction auxiliaries feeding those "
         "projections. Other geometries or tensor contracts are unsupported."

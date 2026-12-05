@@ -1,0 +1,771 @@
+"""Declarative MXFP8 dense GEMM prologue/epilogue contracts (SwiGLU+quant, residual, Q-RoPE)."""
+
+from __future__ import annotations
+
+import contextlib
+from dataclasses import dataclass
+
+import torch
+
+from b12x._lib.compile_plan import attach_programs, load_programs
+from b12x._lib.compile_pool import CompileJob
+from b12x._lib.dense_gemm.buffers import _cached_alpha_one
+from b12x._lib.dense_gemm.compile import _get_compiled_dense_gemm
+from b12x._lib.dense_gemm.config import _dense_gemm_policy_for
+from b12x._lib.dense_gemm.policy import (
+    _select_default_dense_gemm_plan,
+    _select_mxfp8_tile_k,
+    _validate_mxfp8_bk64_plan,
+)
+from b12x._lib.intrinsics.reference import as_grouped_scale_view_mx
+from b12x._lib.quant.mxfp8_rows import (
+    _get_compiled_swiglu_mxfp8_rows_quant,
+    mxfp8_rows_quant_launch_options,
+)
+from b12x._lib.scratch import scratch_buffer_spec
+from b12x._lib.utils.device import get_num_sm
+from b12x._lib.utils.dtypes import get_cutlass_dtype
+from b12x.preparation import MemoryRequirements, Plan, make_fixed_contract
+from b12x.preparation.types import custom_plan, require_prepared
+
+from ._mxfp8_tc_gemv import compile_mxfp8_tc_gemv_rope
+from ._preparation import _pad_activation_scale_rows
+
+SUPPORTS_DENSE_RESIDUAL_EPILOGUE = True
+SUPPORTS_DENSE_ROPE_EPILOGUE = True
+SUPPORTS_K_ALIGNMENT_64 = True
+SUPPORTS_SWIGLU_QUANTIZE_ROWS = True
+
+SWIGLU_DOWN_COMPONENT = "gemm.blockscaled_swiglu_down"
+
+
+def _cuda_stream_context(stream, device: torch.device):
+    if stream is None:
+        return contextlib.nullcontext()
+    if isinstance(stream, torch.cuda.Stream):
+        return torch.cuda.stream(stream)
+    if isinstance(stream, int) and device.type == "cuda":
+        return torch.cuda.stream(torch.cuda.ExternalStream(stream, device=device))
+    return contextlib.nullcontext()
+
+
+def _stream_to_int(stream) -> int | None:
+    if stream is None:
+        return None
+    if hasattr(stream, "cuda_stream"):
+        return int(stream.cuda_stream)
+    return int(stream)
+
+
+def _scale_mma_view_from_physical(scale_mma_base: torch.Tensor) -> torch.Tensor:
+    return scale_mma_base.view(torch.float8_e8m0fnu).permute(3, 4, 1, 5, 2, 0)
+
+
+def _angles_valid_for_dense_rope(
+    angles: torch.Tensor, rows: int, rope_dim: int
+) -> bool:
+    return (
+        angles.dtype == torch.float32
+        and angles.is_contiguous()
+        and (angles.numel() == 0 or angles.data_ptr() % 16 == 0)
+        and angles.shape in ((rows, rope_dim), (rows, rope_dim // 2, 2))
+    )
+
+
+def _extract_dense_rope_target(plan: Plan):
+    prepared = getattr(plan, "prepared", None) or getattr(plan, "_prepared", None)
+    if prepared is None:
+        return None
+    state = getattr(prepared, "state", prepared)
+    if state is None:
+        return None
+    core = getattr(state, "core", None)
+    if core is not None and getattr(core, "lowering", None) is not None:
+        lowering = core.lowering
+        return lowering, int(lowering.m), core.device, core.alpha_one
+    config = getattr(state, "config", None)
+    query = getattr(state, "query", None)
+    dense = getattr(state, "dense", None)
+    if (
+        config is not None
+        and query is not None
+        and dense is not None
+        and getattr(config, "mode", None) == "quantized"
+        and getattr(query, "recipe", None) == "mxfp8"
+        and getattr(dense, "lowering", None) is not None
+    ):
+        return dense.lowering, int(query.num_tokens), state.device, dense.alpha_one
+    return None
+
+
+def _compile_dense_gemm_from_lowering(
+    lowering,
+    device_ordinal: int,
+    *,
+    has_residual: bool = False,
+    rope_head_dim: int = 0,
+    rope_dim: int = 0,
+    rope_split: bool = False,
+    rope_inverse: bool = False,
+):
+    extra_kwargs = {"has_residual": True} if has_residual else {}
+    with torch.cuda.device(device_ordinal):
+        runner = _get_compiled_dense_gemm(
+            n=lowering.n,
+            k=lowering.k,
+            l=lowering.l,
+            c_l=lowering.kernel_c_l,
+            a_major="k",
+            b_major="k",
+            c_major="n",
+            ab_dtype=get_cutlass_dtype(lowering.ab_dtype),
+            sf_dtype=get_cutlass_dtype(lowering.sf_dtype),
+            c_dtype=get_cutlass_dtype(lowering.c_dtype),
+            alpha_dtype=get_cutlass_dtype(lowering.alpha_dtype),
+            sf_vec_size=lowering.sf_vec_size,
+            mma_k=lowering.mma_k,
+            tile_k=lowering.tile_k,
+            mma_tiler_mn=lowering.mma_tiler_mn,
+            cluster_shape_mn=lowering.cluster_shape_mn,
+            policy=lowering.policy,
+            sm_count=lowering.sm_count,
+            sm_version="sm_120",
+            load_path=lowering.load_path,
+            swap_ab=lowering.swap_ab,
+            sfb_k_reuse=False if lowering.plain_fp8 else lowering.sfb_k_reuse,
+            b_tile_major=False if lowering.plain_fp8 else lowering.b_tile_major,
+            quantize_c=False,
+            alpha_is_one=True if rope_head_dim else lowering.alpha_is_one,
+            direct_sfa_live16=False,
+            direct_m1_wo_a_inputs=False,
+            plain_fp8=lowering.plain_fp8,
+            block_fp8=lowering.block_fp8,
+            target_occupancy_override=lowering.target_occupancy_override,
+            programmatic_serialization=lowering.programmatic_serialization,
+            evict_first=lowering.evict_first,
+            rope_head_dim=int(rope_head_dim),
+            rope_dim=int(rope_dim),
+            rope_split=bool(rope_split),
+            rope_inverse=bool(rope_inverse),
+            device_ordinal=device_ordinal,
+            **extra_kwargs,
+        )
+    load_programs(runner)
+    return runner
+
+
+@dataclass(frozen=True)
+class DenseRopeRunner:
+    """Prepared MXFP8 DenseGemm runner with fused tail Q-RoPE epilogue."""
+
+    runner: object
+    alpha_one: torch.Tensor
+    lowering: object
+    rows: int
+    head_dim: int
+    rope_dim: int
+    rope_split: bool
+    rope_inverse: bool
+
+
+def dense_rope_lowering(plan: Plan):
+    """Return the active DenseGemm lowering of a prepared MXFP8 plan, or None."""
+    target = _extract_dense_rope_target(plan)
+    return None if target is None else target[0]
+
+
+def prepare_dense_rope(
+    plan: Plan,
+    *,
+    head_dim: int,
+    rope_dim: int = 64,
+    rope_split: bool = True,
+    rope_inverse: bool = False,
+) -> DenseRopeRunner | None:
+    """Compile a fused Q-RoPE epilogue twin for a prepared MXFP8 dense GEMM plan."""
+    head_dim, rope_dim = int(head_dim), int(rope_dim)
+    target = _extract_dense_rope_target(plan)
+    if target is None:
+        return None
+    lowering, rows, device, alpha_one = target
+    if (
+        lowering.ab_dtype != "float8_e4m3fn"
+        or lowering.sf_dtype != "float8_e8m0fnu"
+        or lowering.c_dtype != "bfloat16"
+        or lowering.sf_vec_size != 32
+        or lowering.l != 1
+        or lowering.swap_ab
+        or lowering.plain_fp8
+        or lowering.block_fp8
+        or lowering.is_mxfp6
+        or lowering.policy.split_k_slices != 1
+        or lowering.n % head_dim != 0
+    ):
+        return None
+    runner = _compile_dense_gemm_from_lowering(
+        lowering,
+        int(device.index or 0),
+        rope_head_dim=head_dim,
+        rope_dim=rope_dim,
+        rope_split=rope_split,
+        rope_inverse=rope_inverse,
+    )
+    if alpha_one is None:
+        alpha_one = _cached_alpha_one(device)
+    return DenseRopeRunner(
+        runner=runner,
+        alpha_one=alpha_one,
+        lowering=lowering,
+        rows=rows,
+        head_dim=head_dim,
+        rope_dim=rope_dim,
+        rope_split=bool(rope_split),
+        rope_inverse=bool(rope_inverse),
+    )
+
+
+def run_encoded_dense_rope(
+    rope_runner: DenseRopeRunner,
+    values_base: torch.Tensor,
+    mma_base: torch.Tensor,
+    weight_values: torch.Tensor,
+    weight_mma_base: torch.Tensor,
+    output: torch.Tensor,
+    angles: torch.Tensor,
+    *,
+    stream=None,
+) -> bool:
+    """Launch a fused Q-RoPE MXFP8 DenseGemm over pre-encoded MXFP8 row bases."""
+    rows, k = int(values_base.shape[0]), int(values_base.shape[1])
+    n = int(weight_values.shape[0])
+    if (
+        output.dtype != torch.bfloat16
+        or not output.is_contiguous()
+        or output.shape != (rows, n)
+        or not _angles_valid_for_dense_rope(angles, rows, rope_runner.rope_dim)
+    ):
+        return False
+    sfa = _scale_mma_view_from_physical(mma_base)
+    sfb = _scale_mma_view_from_physical(weight_mma_base)
+    rope_runner.runner(
+        a_tensor_gpu=values_base.view(rows, k, 1),
+        b_tensor_gpu=weight_values.view(n, k, 1),
+        sfa_tensor_gpu=sfa,
+        sfb_tensor_gpu=sfb,
+        c_tensor_gpu=output.view(rows, n, 1),
+        alpha_tensor_gpu=rope_runner.alpha_one,
+        stream_int=_stream_to_int(stream),
+        rope_cos_sin_gpu=angles,
+    )
+    return True
+
+
+def run_quantized_dense_rope(
+    rope_runner: DenseRopeRunner,
+    plan: Plan,
+    source: torch.Tensor,
+    weight_values: torch.Tensor,
+    weight_scales: torch.Tensor,
+    output: torch.Tensor,
+    workspace: torch.Tensor,
+    angles: torch.Tensor,
+    *,
+    stream=None,
+) -> bool:
+    """Quantize BF16 rows on ``stream`` and launch fused Q-RoPE MXFP8 DenseGemm."""
+    rows = int(source.shape[0])
+    if (
+        source.ndim != 2
+        or source.dtype != torch.bfloat16
+        or not source.is_contiguous()
+        or output.dtype != torch.bfloat16
+        or not output.is_contiguous()
+        or not _angles_valid_for_dense_rope(angles, rows, rope_runner.rope_dim)
+    ):
+        return False
+    state = require_prepared(plan, "gemm.blockscaled_precision", source.device)
+    q = state.query
+    if (
+        state.config.mode != "quantized"
+        or q.recipe != "mxfp8"
+        or state.offsets is None
+        or "quantize" not in state.programs
+        or rows > q.num_tokens
+        or workspace.numel() < state.required_workspace
+    ):
+        return False
+    import triton
+
+    sf_start, alpha_start, _, _ = state.offsets
+    stored_k = q.padded_in_features
+    packed_values = workspace[: rows * stored_k].view(torch.float8_e4m3fn)
+    scale_size = triton.cdiv(rows, 128) * triton.cdiv(stored_k // 32, 4) * 512
+    packed_scales = workspace[sf_start : sf_start + scale_size]
+    alpha = workspace[alpha_start : alpha_start + 4].view(torch.float32)
+    grid = (rows, triton.cdiv(stored_k // 32, 16), 1)
+    with _cuda_stream_context(stream, source.device):
+        state.programs["quantize"][grid](
+            source,
+            packed_values,
+            packed_scales,
+            alpha,
+            alpha,
+            alpha,
+            rows,
+            q.in_features,
+            stored_k,
+            False,
+            False,
+            32,
+            16,
+            state.config.fuse_swiglu,
+            _pad_activation_scale_rows(q, rope_runner.lowering),
+        )
+    sfa = as_grouped_scale_view_mx(packed_scales.view(1, -1), rows, stored_k)
+    sfb = (
+        as_grouped_scale_view_mx(weight_scales.view(1, -1), q.out_features, stored_k)
+        if weight_scales.ndim != 6
+        else weight_scales.view(torch.float8_e8m0fnu)
+    )
+    rope_runner.runner(
+        a_tensor_gpu=packed_values.view(rows, stored_k, 1),
+        b_tensor_gpu=weight_values.view(q.out_features, stored_k, 1),
+        sfa_tensor_gpu=sfa,
+        sfb_tensor_gpu=sfb,
+        c_tensor_gpu=output.view(rows, q.out_features, 1),
+        alpha_tensor_gpu=rope_runner.alpha_one,
+        stream_int=_stream_to_int(stream),
+        rope_cos_sin_gpu=angles,
+    )
+    return True
+
+
+@dataclass(frozen=True)
+class TcGemvRopeRunner:
+    """Prepared MXFP8 A16 TC-GEMV runner with fused Q-RoPE epilogue."""
+
+    runner: object
+    tc_flags: object
+    head_dim: int
+    rope_dim: int
+
+
+def prepare_tc_gemv_rope(
+    plan: Plan, *, head_dim: int, rope_dim: int = 64
+) -> TcGemvRopeRunner | None:
+    """Compile a fused-RoPE MXFP8 TC-GEMV runner if ``plan`` selected ``tc_gemv``."""
+    prepared = getattr(plan, "prepared", None) or getattr(plan, "_prepared", None)
+    if prepared is None:
+        return None
+    state = getattr(prepared, "state", prepared)
+    if state is None:
+        return None
+    config = getattr(state, "config", None)
+    query = getattr(state, "query", None)
+    if (
+        config is None
+        or query is None
+        or config.mode != "a16"
+        or getattr(config, "a16_backend", None) != "tc_gemv"
+        or getattr(query, "recipe", None) != "mxfp8"
+    ):
+        return None
+    head_dim, rope_dim = int(head_dim), int(rope_dim)
+    if head_dim < 128 or (head_dim & (head_dim - 1)) != 0 or rope_dim != 64:
+        return None
+    device = state.device
+    runner = compile_mxfp8_tc_gemv_rope(
+        int(device.index or 0),
+        query.out_features,
+        query.in_features,
+        query.padded_in_features,
+        query.num_tokens,
+        config.split_k,
+        config.mma_warps or 8,
+        config.tile_n or 16,
+        head_dim=head_dim,
+        rope_dim=rope_dim,
+    )
+    load_programs(runner)
+    return TcGemvRopeRunner(
+        runner=runner,
+        tc_flags=state.tc_flags,
+        head_dim=head_dim,
+        rope_dim=rope_dim,
+    )
+
+
+def run_tc_gemv_rope(
+    tc_runner: TcGemvRopeRunner,
+    source: torch.Tensor,
+    values: torch.Tensor,
+    scales: torch.Tensor,
+    output: torch.Tensor,
+    angles: torch.Tensor,
+    workspace: torch.Tensor | None,
+    *,
+    stream=None,
+) -> None:
+    """Launch a fused-RoPE MXFP8 A16 TC-GEMV runner."""
+    tc_runner.runner(
+        source,
+        values,
+        scales,
+        output,
+        angles,
+        workspace if workspace is not None and workspace.numel() > 0 else None,
+        tc_runner.tc_flags,
+        _stream_to_int(stream),
+    )
+
+
+def _resolve_swiglu_down_policy(
+    rows: int, out_features: int, padded_k: int, sm_count: int
+):
+    import cutlass
+
+    default_plan = _select_default_dense_gemm_plan(
+        rows,
+        out_features,
+        padded_k,
+        sm_count,
+        is_mxfp8=True,
+        expected_m=rows,
+    )
+    tile_k = _select_mxfp8_tile_k(rows, out_features, padded_k, rows, sm_count)
+    if default_plan.mma_tiler_mn[0] != 128 and padded_k % 128 == 0:
+        tile_k = 128
+    _validate_mxfp8_bk64_plan(
+        tile_k,
+        default_plan.mma_tiler_mn,
+        default_plan.swap_ab,
+        allow_short_m=(padded_k % 128 != 0),
+    )
+    policy = _dense_gemm_policy_for(
+        m=rows,
+        n=out_features,
+        k=padded_k,
+        l=1,
+        ab_dtype=cutlass.Float8E4M3FN,
+        c_dtype=cutlass.BFloat16,
+        mma_tiler_mn=default_plan.mma_tiler_mn,
+        cluster_shape_mn=(1, 1),
+        sm_count=sm_count,
+        tile_k=tile_k,
+        expected_m=rows,
+        generalize_mxfp8_split_k=False,
+        allow_bf16_atomic_reduction=False,
+    )
+    return default_plan, tile_k, policy
+
+
+def supports_swiglu_down_policy(
+    rows: int,
+    out_features: int,
+    padded_k: int,
+    *,
+    device: torch.device | None = None,
+    sm_count: int | None = None,
+) -> bool:
+    """Return True when SM12x MXFP8 SwiGLU+down selects a single-split-K dense plan."""
+    if sm_count is None:
+        if device is not None and device.type == "cuda":
+            sm_count = int(get_num_sm(device))
+        else:
+            sm_count = 170
+    try:
+        _, _, policy = _resolve_swiglu_down_policy(
+            int(rows), int(out_features), int(padded_k), int(sm_count)
+        )
+    except ValueError:
+        return False
+    return policy.split_k_slices == 1
+
+
+@dataclass(frozen=True)
+class SwiGLUDownQuery:
+    rows: int
+    width: int
+    padded_k: int
+    out_features: int
+    limit_finite: bool
+    limit: float
+    round_silu: bool
+    clamp_after_silu: bool
+    swiglu_alpha: float
+    swiglu_beta: float
+    residual_capable: bool
+
+
+SWIGLU_DOWN_CONTRACT = make_fixed_contract(
+    component_id=SWIGLU_DOWN_COMPONENT,
+    query_type=SwiGLUDownQuery,
+    backend="cutedsl",
+)
+
+
+def _can_fuse_residual(residual: torch.Tensor, output: torch.Tensor) -> bool:
+    return (
+        residual.is_contiguous()
+        and residual.dtype == output.dtype
+        and residual.shape == output.shape
+        and residual.device == output.device
+    )
+
+
+@dataclass(frozen=True)
+class SwiGLUDownState:
+    query: SwiGLUDownQuery
+    device: torch.device
+    swiglu_quant: object
+    dense: object
+    dense_residual: object | None
+    alpha_one: torch.Tensor
+
+    def run(
+        self,
+        gate_up: torch.Tensor,
+        values: torch.Tensor,
+        scale_rows: torch.Tensor,
+        scale_mma: torch.Tensor,
+        weight_values: torch.Tensor,
+        weight_mma_base: torch.Tensor,
+        output: torch.Tensor,
+        *,
+        residual: torch.Tensor | None = None,
+        stream=None,
+    ) -> None:
+        rows = int(gate_up.shape[0])
+        k = self.query.padded_k
+        n = self.query.out_features
+        sfa = _scale_mma_view_from_physical(scale_mma)
+        sfb = _scale_mma_view_from_physical(weight_mma_base)
+        stream_int = _stream_to_int(stream)
+        with _cuda_stream_context(stream, gate_up.device):
+            self.swiglu_quant(
+                gate_up,
+                values,
+                scale_rows.view(rows, -1),
+                scale_mma.view(-1),
+            )
+            if residual is not None:
+                if self.dense_residual is None or not _can_fuse_residual(
+                    residual, output
+                ):
+                    self.dense(
+                        a_tensor_gpu=values.view(rows, k, 1),
+                        b_tensor_gpu=weight_values.view(n, k, 1),
+                        sfa_tensor_gpu=sfa,
+                        sfb_tensor_gpu=sfb,
+                        c_tensor_gpu=output.view(rows, n, 1),
+                        alpha_tensor_gpu=self.alpha_one,
+                        stream_int=stream_int,
+                    )
+                    output.add_(residual)
+                    return
+                self.dense_residual(
+                    a_tensor_gpu=values.view(rows, k, 1),
+                    b_tensor_gpu=weight_values.view(n, k, 1),
+                    sfa_tensor_gpu=sfa,
+                    sfb_tensor_gpu=sfb,
+                    c_tensor_gpu=output.view(rows, n, 1),
+                    alpha_tensor_gpu=self.alpha_one,
+                    stream_int=stream_int,
+                    residual_gpu=residual.view(rows, n, 1),
+                )
+                return
+            self.dense(
+                a_tensor_gpu=values.view(rows, k, 1),
+                b_tensor_gpu=weight_values.view(n, k, 1),
+                sfa_tensor_gpu=sfa,
+                sfb_tensor_gpu=sfb,
+                c_tensor_gpu=output.view(rows, n, 1),
+                alpha_tensor_gpu=self.alpha_one,
+                stream_int=stream_int,
+            )
+
+
+def compile_swiglu_down(
+    query_payload: dict[str, object],
+    device_ordinal: int,
+    sm_count: int,
+) -> dict[str, object]:
+    """Compile SwiGLU+MXFP8 quantizer and DenseGemm programs for one fused down plan."""
+    import cutlass
+
+    query = SwiGLUDownQuery(**dict(query_payload))
+    ordinal = int(device_ordinal)
+    sm_count = int(sm_count)
+    default_plan, tile_k, policy = _resolve_swiglu_down_policy(
+        query.rows, query.out_features, query.padded_k, sm_count
+    )
+    if policy.split_k_slices != 1:
+        raise ValueError(
+            "fused SwiGLU+MXFP8 down projection requires split_k_slices == 1, "
+            f"got {policy.split_k_slices}"
+        )
+    subgroup_width, threads = mxfp8_rows_quant_launch_options(query.rows, "linear")
+    limit = float(query.limit) if query.limit_finite else float("inf")
+    with torch.cuda.device(ordinal):
+        swiglu_quant = _get_compiled_swiglu_mxfp8_rows_quant(
+            query.width,
+            query.padded_k,
+            subgroup_width,
+            threads,
+            limit,
+            query.round_silu,
+            query.clamp_after_silu,
+            query.swiglu_alpha,
+            query.swiglu_beta,
+            0.0,
+            False,
+            device_ordinal=ordinal,
+            sm_count=sm_count,
+        )
+        common = {
+            "n": query.out_features,
+            "k": query.padded_k,
+            "l": 1,
+            "c_l": 1,
+            "a_major": "k",
+            "b_major": "k",
+            "c_major": "n",
+            "ab_dtype": cutlass.Float8E4M3FN,
+            "sf_dtype": cutlass.Float8E8M0FNU,
+            "c_dtype": cutlass.BFloat16,
+            "alpha_dtype": cutlass.Float32,
+            "sf_vec_size": 32,
+            "mma_k": 32,
+            "tile_k": tile_k,
+            "mma_tiler_mn": default_plan.mma_tiler_mn,
+            "cluster_shape_mn": (1, 1),
+            "policy": policy,
+            "sm_count": sm_count,
+            "sm_version": "sm_120",
+            "load_path": default_plan.load_path,
+            "swap_ab": default_plan.swap_ab,
+            "sfb_k_reuse": False,
+            "b_tile_major": False,
+            "alpha_is_one": True,
+            "device_ordinal": ordinal,
+        }
+        dense = _get_compiled_dense_gemm(**common)
+        dense_residual = None
+        if (
+            query.residual_capable
+            and not default_plan.swap_ab
+            and policy.split_k_slices == 1
+        ):
+            dense_residual = _get_compiled_dense_gemm(**common, has_residual=True)
+    programs: dict[str, object] = {
+        "swiglu_quant": swiglu_quant,
+        "dense": dense,
+    }
+    if dense_residual is not None:
+        programs["dense_residual"] = dense_residual
+    return programs
+
+
+def plan_swiglu_down(
+    query: SwiGLUDownQuery,
+    *,
+    device: torch.device,
+    scratch_bytes: int = 0,
+) -> Plan:
+    """Declare a first-class PreparationSession plan for fused SwiGLU+MXFP8 down GEMM."""
+    payload = SWIGLU_DOWN_CONTRACT.encode_query(query)
+
+    def compile_jobs(_config, detected_device):
+        return (
+            CompileJob.create(
+                "b12x.gemm.blockscaled._epilogues:compile_swiglu_down",
+                payload,
+                CompileJob.DEVICE_ORDINAL,
+                detected_device.identity.sm_count,
+            ),
+        )
+
+    def materialize(_selection, detected_device):
+        ordinal = int(detected_device.ordinal)
+        sm_count = int(detected_device.identity.sm_count)
+        programs = compile_swiglu_down(payload, ordinal, sm_count)
+        swiglu_quant = programs["swiglu_quant"]
+        dense = programs["dense"]
+        dense_residual = programs.get("dense_residual")
+        cuda_device = torch.device("cuda", ordinal)
+        with torch.cuda.device(ordinal):
+            alpha_one = _cached_alpha_one(cuda_device)
+        load_programs(swiglu_quant)
+        load_programs(dense)
+        if dense_residual is not None:
+            load_programs(dense_residual)
+        state = SwiGLUDownState(
+            query=query,
+            device=cuda_device,
+            swiglu_quant=swiglu_quant,
+            dense=dense,
+            dense_residual=dense_residual,
+            alpha_one=alpha_one,
+        )
+        carriers = (
+            (swiglu_quant, dense)
+            if dense_residual is None
+            else (swiglu_quant, dense, dense_residual)
+        )
+        return attach_programs(state, *carriers)
+
+    def memory_requirements(_config, detected_device):
+        if int(scratch_bytes) <= 0:
+            return MemoryRequirements()
+        return MemoryRequirements(
+            scratch=(
+                scratch_buffer_spec(
+                    SWIGLU_DOWN_COMPONENT,
+                    nbytes=int(scratch_bytes),
+                    device=torch.device("cuda", detected_device.ordinal),
+                ),
+            )
+        )
+
+    return custom_plan(
+        contract=SWIGLU_DOWN_CONTRACT,
+        query=query,
+        device=device,
+        compile_jobs=compile_jobs,
+        memory_requirements=memory_requirements,
+        materialize=materialize,
+    )
+
+
+def run_swiglu_down(
+    plan: Plan,
+    gate_up: torch.Tensor,
+    values: torch.Tensor,
+    scale_rows: torch.Tensor,
+    scale_mma: torch.Tensor,
+    weight_values: torch.Tensor,
+    weight_mma_base: torch.Tensor,
+    output: torch.Tensor,
+    *,
+    residual: torch.Tensor | None = None,
+    stream=None,
+) -> None:
+    """Execute a prepared fused SwiGLU+MXFP8 down plan."""
+    state = require_prepared(
+        plan,
+        SWIGLU_DOWN_COMPONENT,
+        gate_up.device if gate_up.device.type == "cuda" else None,
+    )
+    if stream is None and gate_up.device.type == "cuda":
+        stream = torch.cuda.current_stream(gate_up.device)
+    state.run(
+        gate_up,
+        values,
+        scale_rows,
+        scale_mma,
+        weight_values,
+        weight_mma_base,
+        output,
+        residual=residual,
+        stream=stream,
+    )

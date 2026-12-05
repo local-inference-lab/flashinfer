@@ -65,8 +65,6 @@ from .types import (
     TuningCacheRequirement,
     TuningRequirement,
     _CompositePlan,
-    Finalist,
-    FinalistRecord,
     _Prepared,
     _close_all,
     _plan_scope,
@@ -100,7 +98,6 @@ class _Obligation:
     candidates: list = field(default_factory=list)
     coverage: dict = field(default_factory=dict)
     selection: Selection | None = None
-    finalists: tuple[FinalistRecord, ...] = ()
     key: str | None = None
     candidate_program_identity: str | None = None
     programs: dict = field(default_factory=dict)
@@ -261,6 +258,7 @@ def _declaration_key(plan):
         contract.config_schema_version,
         contract.semantic_version,
         contract.candidate_contract_version,
+        contract.source_fingerprint,
         FrozenMapping(contract.encode_query(plan.query)),
         plan.invocation,
         None if plan.override is None else contract.config_payload(plan.override),
@@ -354,7 +352,7 @@ def _expand_requests(requests):
 
 def _coalesce_requests(requests):
     """Group declaration-equivalent work while preserving its runtime bindings."""
-    groups, keys, policies, ranks_by_plan = {}, {}, {}, {}
+    groups, keys, ranks_by_plan = {}, {}, {}
     for request in requests:
         ranks = None if request.collective is None else request.collective.ranks
         if request.plan in ranks_by_plan and ranks_by_plan[request.plan] != ranks:
@@ -369,17 +367,10 @@ def _coalesce_requests(requests):
                     f"retained collective {request.name} cannot use ranks {ranks}; "
                     f"prepared ranks are {prepared.collective_tuning.ranks}"
                 )
-        if (
-            request.plan in policies
-            and policies[request.plan] != request.finalist_policy
-        ):
-            raise ValueError("requests for the same Plan must agree on finalist policy")
-        policies[request.plan] = request.finalist_policy
         key = (
             _declaration_key(request.plan),
             tuple(dict.fromkeys(keys[name] for name in request.dependencies)),
             ranks,
-            request.finalist_policy,
         )
         keys[request.name] = key
         groups.setdefault(key, []).append(request)
@@ -403,6 +394,12 @@ def _plans_of(request):
     if isinstance(plan, _CompositePlan):
         return (plan, *plan.variants.values())
     return (plan,)
+
+
+declaration_key = _declaration_key
+expand_requests = _expand_requests
+coalesce_requests = _coalesce_requests
+iter_plans = _plans_of
 
 
 def _default_compile_workers(device):
@@ -599,12 +596,29 @@ class PreparationSession:
         """Whether tuning races evict L2 or retain warmed data between samples."""
         return self._cache_policy
 
+    @property
+    def scratch_limit(self) -> int | None:
+        """Configured per-candidate scratch budget in bytes, or None when unbounded."""
+        return self._scratch_limit
+
+    def is_cancelled(self) -> bool:
+        """Return True once ``cancel_tuning()`` has been requested on this session."""
+        return self._stop.is_set()
+
+    def check_thread(self) -> None:
+        """Reject use from another thread or after the session closes."""
+        self._check_thread()
+
     def _check_thread(self):
         """Reject use from another thread or after the session closes."""
         if threading.get_ident() != self._thread:
             raise RuntimeError("only cancel_tuning may run on another thread")
         if self.state == "CLOSED":
             raise RuntimeError("preparation session is closed")
+
+    def selection_cache(self):
+        """Return the session selection cache, creating it for CUDA devices."""
+        return self._selection_cache()
 
     def _selection_cache(self):
         """Return the session selection cache, creating it for CUDA devices."""
@@ -640,6 +654,10 @@ class PreparationSession:
 
         return torch.cuda.device(self.device.ordinal)
 
+    def synchronize(self) -> None:
+        """Synchronize the preparation device when it is CUDA-backed."""
+        self._synchronize()
+
     def _synchronize(self):
         """Synchronize the preparation device when it is CUDA-backed."""
         if self.device.ordinal is not None:
@@ -652,8 +670,8 @@ class PreparationSession:
 
         ``selected_configs`` maps original scalar plans to validated configurations.
         Choices apply to declaration-equivalent aliases in this batch, preserve
-        plan handles, and cannot replace an explicit declaration override or
-        supply a measured finalist family. Composite children are scalar plans.
+        plan handles, and cannot replace an explicit declaration override.
+        Composite children are scalar plans.
         """
         self._check_thread()
         if self._job is not None:
@@ -709,10 +727,6 @@ class PreparationSession:
                     ):
                         raise ValueError(
                             "selected configuration conflicts with the plan override"
-                        )
-                    if item.finalist_policy is not None:
-                        raise ValueError(
-                            "selected configurations do not supply measured finalist families"
                         )
                     selected_configs[plan] = config
         if self.state == "FROZEN":
@@ -931,30 +945,8 @@ class PreparationSession:
         finally:
             _close_all((self._reclaim_programs,))
 
-    def race_contexts(
-        self,
-        candidates,
-        *,
-        collective_exchange=None,
-        collective_ranks=None,
-        max_candidates=16,
-        rounds=None,
-        samples=None,
-    ):
-        """Race caller-captured complete computations over prepared plan tuples."""
-        from .context import race_contexts
-
-        return race_contexts(
-            self,
-            candidates,
-            collective_exchange=collective_exchange,
-            collective_ranks=collective_ranks,
-            max_candidates=max_candidates,
-            rounds=rounds,
-            samples=samples,
-        )
-
-    def _reclaim_programs(self):
+    def reclaim_programs(self):
+        """Evict unretained compiled programs while keeping live session plans."""
         timing = PreparationTiming("cleanup", rank=self._tuning_rank)
         keep = frozenset(
             program
@@ -966,6 +958,9 @@ class PreparationSession:
             removed = evict_unretained(keep)
             gc.collect()
         timing.record("complete", evicted_entries=removed)
+
+    def _reclaim_programs(self):
+        return self.reclaim_programs()
 
     @contextmanager
     def capture(self):
@@ -1057,7 +1052,6 @@ class PreparationJob:
         self._all_programs = set()
         self._dependency_programs = {}
         self._coverage = {}
-        self._finalists = {}
         self._described_candidates = {}
         self._described_jobs = {}
         self._discovery_locks = {}
@@ -1211,12 +1205,7 @@ class PreparationJob:
     ):
         """Advance preparation until work completes or reaches a readiness boundary.
 
-        For each ready tuning key without a finalist policy, ``tuning`` contains
-        its consolidated winner. A key requesting finalists instead requires
-        every shard's contribution in ``ranks`` order, including empty shards.
-        Contributions may be interleaved across keys while preserving that
-        per-key rank order. The session selects the ordinary winner separately
-        from the globally bounded per-family finalists.
+        For each ready tuning key, ``tuning`` contains its consolidated winner.
         """
         started = time.perf_counter()
         if self._last_advance_end is not None:
@@ -1330,36 +1319,16 @@ class PreparationJob:
                         not isinstance(item, TuningRequirement)
                         or item.key not in expected
                         or item.ranks != expected[item.key].ranks
-                        or item.finalist_policy != expected[item.key].finalist_policy
                     ):
                         raise ValueError(
                             "tuning consolidation does not match pending races"
                         )
                     grouped[item.key].append(item)
-                for key, items in grouped.items():
-                    requirement = expected[key]
-                    if requirement.finalist_policy is None:
-                        if len(items) != 1 or items[0].assignment is None:
-                            raise ValueError(
-                                "tuning consolidation does not match pending races"
-                            )
-                    else:
-                        if len(items) != len(requirement.ranks):
-                            raise ValueError(
-                                "finalist consolidation requires every tuning shard"
-                            )
-                        for rank_index, item in enumerate(items):
-                            indices = [
-                                record.candidate_index for record in item.finalists
-                            ]
-                            if item.candidate_index is not None:
-                                indices.append(item.candidate_index)
-                            if any(
-                                index % len(items) != rank_index for index in indices
-                            ):
-                                raise ValueError(
-                                    "finalist contributions must follow tuning rank order"
-                                )
+                for items in grouped.values():
+                    if len(items) != 1 or items[0].assignment is None:
+                        raise ValueError(
+                            "tuning consolidation does not match pending races"
+                        )
             self._blocked = None
             send_value = contributions
         elif isinstance(self._blocked, TuningRequirement):
@@ -1493,6 +1462,7 @@ class PreparationJob:
             "config_schema": contract.config_schema_version,
             "semantic_version": contract.semantic_version,
             "candidate_contract_version": contract.candidate_contract_version,
+            "candidate_contract_fingerprint": contract.source_fingerprint,
             "query": configuration.encoded_query.to_dict(),
             "invocation": request.plan.invocation.to_dict(),
             "pin": None
@@ -1505,14 +1475,6 @@ class PreparationJob:
                 "samples": self.session.samples,
             },
         }
-        if request.finalist_policy is not None:
-            policy = request.finalist_policy
-            identity["finalist_policy"] = {
-                "version": 2,
-                "family_fields": policy.family_fields,
-                "per_family": policy.per_family,
-                "max_total": policy.max_total,
-            }
         return digest(identity)
 
     def _selection(self, obligation, config, source, assignment=None):
@@ -1529,79 +1491,8 @@ class PreparationJob:
     def _validate_retained_scratch(self, obligation, prepared):
         if self.session._scratch_limit is None:
             return
-        requests = obligation.memory_requests
-        self.session._candidate_memory(requests, prepared.selection.config)
-        plan = obligation.request.plan
-        for item in prepared.finalists:
-            config = plan.contract._lower(
-                plan.query, self.session.device.identity, item.assignment
-            )
-            self.session._candidate_memory(requests, config)
-
-    def _validate_finalists(self, obligation, records):
-        policy = obligation.request.finalist_policy
-        if policy is None:
-            if records:
-                raise ValueError("unrequested finalist metadata in tuning result")
-            return ()
-        records = tuple(
-            item if isinstance(item, FinalistRecord) else FinalistRecord(**dict(item))
-            for item in records
-        )
-        if not records or len(records) > policy.max_total:
-            raise ValueError("finalist record count differs from its bounded policy")
-        indices = set()
-        families = {}
-        for item in records:
-            index = item.candidate_index
-            if index >= len(obligation.candidates) or index in indices:
-                raise ValueError(
-                    "finalist candidate index is outside the legal catalog"
-                )
-            indices.add(index)
-            assignment, config = obligation.candidates[index]
-            if item.assignment != FrozenMapping(assignment):
-                raise ValueError("finalist assignment differs from its candidate index")
-            if self.session._scratch_limit is not None:
-                self.session._candidate_memory(obligation.memory_requests, config)
-            family = FrozenMapping(
-                {name: assignment[name] for name in policy.family_fields}
-            )
-            if item.family != family:
-                raise ValueError("finalist family differs from its legal assignment")
-            key = _json(family)
-            families[key] = families.get(key, 0) + 1
-            if families[key] > policy.per_family:
-                raise ValueError("finalist family exceeds its retention bound")
-        return tuple(
-            sorted(
-                records,
-                key=lambda item: (
-                    _json(item.family),
-                    item.latency_us,
-                    item.candidate_index,
-                ),
-            )
-        )
-
-    def _public_finalists(self, obligation, source):
-        contract = obligation.request.plan.contract
-        configuration = obligation.configuration
-        return tuple(
-            Finalist(
-                selection=self._selection(
-                    obligation,
-                    contract._lower(
-                        configuration.query, configuration.device, item.assignment
-                    ),
-                    source,
-                    item.assignment,
-                ),
-                family=item.family,
-                candidate_index=item.candidate_index,
-                latency_us=item.latency_us,
-            )
-            for item in obligation.finalists
+        self.session._candidate_memory(
+            obligation.memory_requests, prepared.selection.config
         )
 
     def _lookup(self, obligation, selections):
@@ -1615,11 +1506,6 @@ class PreparationJob:
             record = cache.get(obligation.key)
         if record is None:
             return
-        if obligation.request.finalist_policy is not None and not record.get(
-            "finalists"
-        ):
-            # A winner-only record does not establish family coverage.
-            return
         configuration, contract = (
             obligation.configuration,
             obligation.request.plan.contract,
@@ -1628,9 +1514,6 @@ class PreparationJob:
         config = contract._lower(configuration.query, configuration.device, assignment)
         obligation.selection = self._selection(obligation, config, "cached", assignment)
         obligation.coverage = dict(record["coverage"])
-        obligation.finalists = self._validate_finalists(
-            obligation, record.get("finalists", ())
-        )
         self._cache_hits += 1
 
     def _alias_shared(self, obligation):
@@ -1645,8 +1528,6 @@ class PreparationJob:
         if obligation.selection is not None and plan.contract.config_payload(
             prepared.selection.config
         ) != plan.contract.config_payload(obligation.selection.config):
-            return False
-        if prepared.finalist_policy != obligation.request.finalist_policy:
             return False
         if (
             prepared.selection.source == "default"
@@ -1663,7 +1544,6 @@ class PreparationJob:
         self.session._plans[plan] = None
         self._new_plans.append(plan)
         obligation.selection = prepared.selection
-        obligation.finalists = prepared.finalists
         obligation.ready = True
         return True
 
@@ -1699,14 +1579,11 @@ class PreparationJob:
     def _configure(self, groups):
         obligations, enumerations, requirements = [], {}, []
         for requests in groups:
-            if len({item.finalist_policy for item in requests}) != 1:
-                raise ValueError("coalesced requests must agree on finalist policy")
             request = next(
                 (
                     item
                     for item in requests
                     if item.plan.prepared is not None
-                    and item.plan.prepared.finalist_policy == item.finalist_policy
                     and (
                         not self.autotune
                         or self._locally_stopped
@@ -1743,20 +1620,6 @@ class PreparationJob:
                 override=self._selected_configs.get(plan, plan.override),
                 search=not self._warmup_only,
             )
-            if request.finalist_policy is not None and not self._locally_stopped:
-                if (
-                    configuration.space is None
-                    or self._warmup_only
-                    or configuration.space.autotune_effort is AutotuneEffort.OFF
-                ):
-                    raise ValueError(
-                        "finalists require an enabled ordinary tuning race"
-                    )
-                available = {knob.name for knob in configuration.space.knobs}
-                if set(request.finalist_policy.family_fields) - available:
-                    raise ValueError(
-                        "finalist family field is outside the plan's tuning space"
-                    )
             obligation = _Obligation(request, configuration, requests=requests)
             obligations.append(obligation)
             prepared = plan.prepared
@@ -1771,16 +1634,12 @@ class PreparationJob:
                     obligation.selection = prepared.selection
                     obligation.ready = True
             elif prepared is not None and (
-                prepared.finalist_policy == request.finalist_policy
-                and (
-                    not self.autotune
-                    or self._locally_stopped
-                    or prepared.selection.source != "default"
-                )
+                not self.autotune
+                or self._locally_stopped
+                or prepared.selection.source != "default"
             ):
                 self._validate_retained_scratch(obligation, prepared)
                 obligation.selection = prepared.selection
-                obligation.finalists = prepared.finalists
                 obligation.ready = True
             elif self._alias_shared(obligation):
                 pass
@@ -1877,11 +1736,7 @@ class PreparationJob:
                         raise ValueError(
                             f"no eligible configurations for {plan.component_id}"
                         )
-                    if (
-                        complete
-                        and len(obligation.candidates) == 1
-                        and request.finalist_policy is None
-                    ):
+                    if complete and len(obligation.candidates) == 1:
                         assignment, config = obligation.candidates[0]
                         obligation.selection = self._selection(
                             obligation, config, "fixed", assignment
@@ -2570,70 +2425,6 @@ class PreparationJob:
             with self._timing.span("race_cleanup"):
                 _close_all(closers)
 
-    def _race_finalists(self, obligation, measurements, champion, live):
-        policy = obligation.request.finalist_policy
-        if policy is None:
-            return ()
-        families = {}
-        for index, latency in measurements.items():
-            assignment, _ = obligation.candidates[index]
-            family = FrozenMapping(
-                {name: assignment[name] for name in policy.family_fields}
-            )
-            families.setdefault(_json(family), []).append((latency, index, family))
-        if not families:
-            return ()
-        nominees = {}
-        for values in families.values():
-            for _, index, family in sorted(values)[: policy.per_family]:
-                nominees[index] = family
-        if champion is not None and champion.index not in nominees:
-            assignment, _ = obligation.candidates[champion.index]
-            family = FrozenMapping(
-                {name: assignment[name] for name in policy.family_fields}
-            )
-            family_indices = [
-                index for index, selected in nominees.items() if selected == family
-            ]
-            if len(family_indices) >= policy.per_family:
-                worst = max(
-                    family_indices, key=lambda index: (measurements[index], index)
-                )
-                nominees.pop(worst)
-            nominees[champion.index] = family
-        if len(nominees) > policy.max_total:
-            raise ValueError(
-                "finalist family coverage exceeds max_total; increase the declared bound"
-            )
-        trials = []
-        for index in sorted(nominees):
-            if champion is not None and index == champion.index:
-                trial = champion
-            else:
-                assignment, config = obligation.candidates[index]
-                trial = yield from self._trial(obligation, index, assignment, config)
-                if trial is None:
-                    return ()
-                live.append(trial)
-            trials.append(trial)
-        # Tournament batches have different neighbors and cache histories.
-        # Compare every nominated family member in one fresh balanced race.
-        measured = yield from self._measure(
-            trials, champion=False, eliminate=False, adaptive_repeats=False
-        )
-        if measured is None:
-            return ()
-        records = tuple(
-            FinalistRecord(
-                assignment=FrozenMapping(trial.assignment),
-                family=nominees[trial.index],
-                candidate_index=trial.index,
-                latency_us=float(latency),
-            )
-            for trial, latency in zip(trials, measured.latencies_us, strict=True)
-        )
-        return self._validate_finalists(obligation, records)
-
     def _race(self, obligation):
         request = obligation.request
         self._phase = "preparing candidates"
@@ -2711,7 +2502,6 @@ class PreparationJob:
                 None,
                 None,
                 None,
-                finalist_policy=request.finalist_policy,
             )
         pending = remaining
         champion = None
@@ -2871,18 +2661,12 @@ class PreparationJob:
                         None,
                         None,
                         rejected_count=rejected_count,
-                        finalist_policy=request.finalist_policy,
                     )
                 raise RuntimeError(
                     f"no launchable candidates for {request.name}: "
                     f"all {rejected_count} candidates rejected by resource or "
                     "cooperative launch limits"
                 )
-            obligation.finalists = yield from self._race_finalists(
-                obligation, measurements, champion, live
-            )
-            if obligation.finalists:
-                obligation.coverage["finalist_count"] = len(obligation.finalists)
             assignment, config = obligation.candidates[best_index]
             candidate_index, latency_us = best_index, measurements[best_index]
             if rank_count > 1:
@@ -2900,8 +2684,6 @@ class PreparationJob:
                         ]
                         if program.dialect == "cute"
                     ),
-                    finalists=obligation.finalists,
-                    finalist_policy=request.finalist_policy,
                 )
             selection = self._selection(obligation, config, "tuned", assignment)
             obligation.cache_pending = rejected_count == 0
@@ -2920,7 +2702,6 @@ class PreparationJob:
         retained,
         programs,
         variants=None,
-        finalists=(),
     ):
         plan = request.plan
         prepared = _Prepared(
@@ -2931,8 +2712,6 @@ class PreparationJob:
             owners=() if call is None else tuple(call.owners),
             closers=() if call is None or call.close is None else (call.close,),
             device=self.session.device,
-            finalist_policy=request.finalist_policy if finalists else None,
-            finalists=tuple(finalists),
             variants=variants,
         )
         prepared.users.append(plan)
@@ -3001,10 +2780,6 @@ class PreparationJob:
 
         validate_scratch(selection)
         self._active_request = request
-        if self._warmup_only:
-            obligation.finalists = ()
-        elif request.finalist_policy is not None and not obligation.finalists:
-            raise RuntimeError("requested finalist families were not measured")
         if obligation.ready:
             programs = plan.prepared.programs
         else:
@@ -3031,11 +2806,6 @@ class PreparationJob:
                         config=plan.contract.config_payload(selection.config),
                         coverage=obligation.coverage,
                         programs=programs,
-                        finalists=(
-                            obligation.finalists
-                            if request.finalist_policy is not None
-                            else None
-                        ),
                     )
         for item in obligation.requests:
             self._active_request = item
@@ -3049,12 +2819,7 @@ class PreparationJob:
             if self._warmup_only:
                 selection = warmup_selection(prepared)
             validate_scratch(selection)
-            if (
-                prepared is None
-                or prepared.selection != selection
-                or prepared.finalist_policy
-                != (item.finalist_policy if obligation.finalists else None)
-            ):
+            if prepared is None or prepared.selection != selection:
                 alias = _Obligation(item, obligation.configuration, selection=selection)
                 if not self._alias_shared(alias):
                     if item.collective is not None:
@@ -3106,7 +2871,6 @@ class PreparationJob:
                             call,
                             retained,
                             expected,
-                            finalists=obligation.finalists,
                         )
                         self._temporaries.remove(guard.finish)
                         guard.restore()
@@ -3120,10 +2884,6 @@ class PreparationJob:
             self._dependency_programs[item.name] = expected
             self._plans_by_name[item.name] = item_plan
             self._coverage[item.name] = obligation.coverage
-            if obligation.finalists:
-                self._finalists[item.name] = self._public_finalists(
-                    obligation, selection.source
-                )
             if item.retain_benchmark_call:
                 if item.collective is not None:
                     yield item.collective
@@ -3154,15 +2914,7 @@ class PreparationJob:
                     obligation, configuration.default, "default"
                 )
             else:
-                peers = by_key[contribution.key]
-                if obligation.request.finalist_policy is not None:
-                    winner = self._consolidate_finalists(obligation, peers)
-                else:
-                    (winner,) = peers
-                if winner.finalist_policy != obligation.request.finalist_policy:
-                    raise ValueError(
-                        "consolidated finalist policy differs from declaration"
-                    )
+                (winner,) = by_key[contribution.key]
                 configuration.space.validate(winner.assignment)
                 config = obligation.request.plan.contract._lower(
                     configuration.query,
@@ -3172,17 +2924,6 @@ class PreparationJob:
                 obligation.selection = self._selection(
                     obligation, config, "tuned", winner.assignment
                 )
-                obligation.finalists = self._validate_finalists(
-                    obligation, winner.finalists
-                )
-                if obligation.finalists:
-                    obligation.coverage["finalist_count"] = len(obligation.finalists)
-                if (
-                    obligation.request.finalist_policy is not None
-                    and winner.candidate_index
-                    not in {item.candidate_index for item in obligation.finalists}
-                ):
-                    raise ValueError("consolidated finalists omit the ordinary winner")
                 obligation.coverage["measured_count"] = (
                     len(obligation.candidates) - winner.rejected_count
                 )
@@ -3190,60 +2931,6 @@ class PreparationJob:
             self._timing.record("request_resume", request=obligation.request.name)
             yield from self._install_obligation(obligation, selections)
         pending.clear()
-
-    def _consolidate_finalists(self, obligation, contributions):
-        policy = obligation.request.finalist_policy
-        families = {}
-        populated = []
-        for rank_index, contribution in enumerate(contributions):
-            if contribution.assignment is None:
-                shard_count = len(
-                    range(rank_index, len(obligation.candidates), len(contributions))
-                )
-                if contribution.rejected_count != shard_count:
-                    raise ValueError(
-                        "empty tuning shard did not reject all its candidates"
-                    )
-                continue
-            records = self._validate_finalists(obligation, contribution.finalists)
-            if contribution.candidate_index not in {
-                item.candidate_index for item in records
-            }:
-                raise ValueError("tuning shard finalists omit its ordinary winner")
-            if (
-                contribution.candidate_index >= len(obligation.candidates)
-                or FrozenMapping(obligation.candidates[contribution.candidate_index][0])
-                != contribution.assignment
-            ):
-                raise ValueError("tuning shard winner differs from its candidate index")
-            populated.append(contribution)
-            for item in records:
-                families.setdefault(_json(item.family), []).append(item)
-        if not populated:
-            raise RuntimeError("no launchable candidates across tuning shards")
-        winner = min(
-            populated, key=lambda item: (item.latency_us, item.candidate_index)
-        )
-        finalists = []
-        for records in families.values():
-            records.sort(key=lambda item: (item.latency_us, item.candidate_index))
-            selected = records[: policy.per_family]
-            champion = next(
-                (
-                    item
-                    for item in records
-                    if item.candidate_index == winner.candidate_index
-                ),
-                None,
-            )
-            if champion is not None and champion not in selected:
-                selected[-1] = champion
-            finalists.extend(selected)
-        return replace(
-            winner,
-            finalists=self._validate_finalists(obligation, finalists),
-            rejected_count=sum(item.rejected_count for item in contributions),
-        )
 
     def _run(self):
         if not self.requests:
@@ -3456,7 +3143,6 @@ class PreparationJob:
         result = PreparationResult(
             plans=self._plans_by_name,
             coverage=self._coverage,
-            finalists=self._finalists,
             benchmark_calls=self._benchmark_calls,
             benchmark_closers=self._benchmark_closers,
             cache_hits=self._cache_hits,

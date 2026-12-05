@@ -11,6 +11,7 @@ import torch
 from cutlass.cutlass_dsl import Int32
 
 from b12x._lib.compiler import KernelCompileSpec, compile as b12x_compile
+from b12x._lib.intrinsics.arch import get_sm_version
 from b12x._lib.quant.mxfp8_rows import quantize_mxfp8_rows_cute
 from b12x._lib.runtime_control import raise_if_kernel_resolution_frozen
 from b12x._lib.utils.device import current_cuda_stream
@@ -244,11 +245,13 @@ class _DirectW4A8CompactLaunch:
             from b12x._lib.quant.csf_inline import CsfInlineReader
 
             self.projection.csf_reader = CsfInlineReader(
-                (2 * n, k // 32, 1, 9, n, k // 32, experts, 8, 1, 3, 2)
+                (2 * n, k // 32, 1, 9, n, k // 32, experts, 8, 1, 3, 2),
+                coherent=self.use_pdl,
             )
             self.phase2.csf_inline = True
             self.phase2.csf_reader = CsfInlineReader(
-                (k, n // 32, 1, 9, k, n // 32, experts, 8, 1, 3, 1)
+                (k, n // 32, 1, 9, k, n // 32, experts, 8, 1, 3, 1),
+                coherent=self.use_pdl,
             )
 
     @cute.jit
@@ -526,7 +529,7 @@ def _compiled_direct_w4a8_compact_cached(
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
             "moe.w4a8.compact_micro",
-            40,
+            43,
             (
                 max_tokens,
                 num_topk,
@@ -571,7 +574,11 @@ def _compiled_direct_w4a8_compact(
     use_pdl: bool | None = None,
 ):
     resolved_pdl = (
-        sm120_consumer_pdl_enabled(device_index, env_var="B12X_W4A8_COMPACT_PDL")
+        sm120_consumer_pdl_enabled(
+            device_index,
+            env_var="B12X_W4A8_COMPACT_PDL",
+            default=(get_sm_version(device_index) == 121),
+        )
         if use_pdl is None
         else bool(use_pdl)
     )

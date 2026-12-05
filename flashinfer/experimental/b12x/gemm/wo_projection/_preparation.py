@@ -367,14 +367,36 @@ def plan(caps: WOProjectionScratchCaps, *, invocation=FrozenMapping(), override=
             query.positions_dtype,
         )
 
-    def _a16_wob_args(config):
+    def _a16_wob_args(config, device=None):
+        from b12x._lib.utils.dsmem import sm120_dsmem_auto_enabled
+
         k_b = caps.groups * caps.rank
+        sk_b = 1
+        if (
+            device is not None
+            and device.identity.compute_capability == (12, 1)
+            and config.decode_tile_n == 16
+            and k_b >= 2048
+            and (k_b // 64) % 2 == 0
+            and sm120_dsmem_auto_enabled(
+                device.ordinal,
+                n_blocks=(caps.hidden + 15) // 16,
+                split_k=2,
+                warps=config.wo_b_warps,
+                max_rows=caps.max_tokens,
+                n_tiles=1,
+                estimated_regs_per_thread=64,
+                max_rows_for_split4=None,
+                env_var="B12X_TC_GEMV_DSMEM_SPLIT",
+            )
+        ):
+            sk_b = 2
         return (
             caps.hidden,
             k_b,
             k_b,
             caps.max_tokens,
-            1,
+            sk_b,
             config.wo_b_warps,
             config.decode_tile_n,
         )
@@ -390,7 +412,7 @@ def plan(caps: WOProjectionScratchCaps, *, invocation=FrozenMapping(), override=
                 CompileJob.create(
                     "b12x.gemm.blockscaled._mxfp8_tc_gemv:compile_mxfp8_tc_gemv",
                     CompileJob.DEVICE_ORDINAL,
-                    *_a16_wob_args(config),
+                    *_a16_wob_args(config, device),
                 ),
             )
         return (
@@ -429,7 +451,7 @@ def plan(caps: WOProjectionScratchCaps, *, invocation=FrozenMapping(), override=
             from ._tc_gemv import compile_grouped_woa_tc_gemv
 
             a_fn = compile_grouped_woa_tc_gemv(device.ordinal, *_a16_woa_args(config))
-            b_fn = compile_mxfp8_tc_gemv(device.ordinal, *_a16_wob_args(config))
+            b_fn = compile_mxfp8_tc_gemv(device.ordinal, *_a16_wob_args(config, device))
             woa_uses_dsmem = bool(
                 config.wo_a_split_k > 1 and getattr(a_fn, "use_dsmem", False)
             )
@@ -694,6 +716,9 @@ class _PreparedWO:
     a16_wo_a: object = None
     a16_wo_b: object = None
     a16_split_k: int = 1
+
+    def scratch_specs(self):
+        return self._scratch_state.scratch_specs()
 
     def bind(self, **kwargs):
         if self.query.operation != "plain":

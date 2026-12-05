@@ -151,22 +151,36 @@ def _netmask(ifname: str) -> Optional[str]:
 
 def local_endpoints(
     names: Sequence[str],
-    gid_index: int,
+    gid_index: int | Sequence[int],
     root: Path = Path("/sys/class/infiniband"),
     lldp: Callable[[Sequence[str]], Mapping[str, tuple[str, ...]]] = lldp_neighbors,
 ) -> tuple[Endpoint, ...]:
     """Describe ``names``: the IPv4 address of each device's GID at ``gid_index`` and its netdev's prefix.
 
-    A device whose GID is not IPv4-mapped, or whose netdev or netmask cannot be read, gets
-    ``ipv4=None`` and is treated as reachable by index pairing only. ``link`` is the device's PCIe
-    link from its sysfs ``device`` entry, or None when that cannot be read. ``mac`` is the netdev's
-    address under the device's PCI function, and ``neighbors`` its LLDP neighbors from ``lldp``.
+    ``gid_index`` is either a uniform index applied to every device or a per-device sequence aligned
+    with ``names``. A device whose GID is not IPv4-mapped, or whose netdev or netmask cannot be read,
+    gets ``ipv4=None`` and is treated as reachable by index pairing only. ``link`` is the device's
+    PCIe link from its sysfs ``device`` entry, or None when that cannot be read. ``mac`` is the
+    netdev's address under the device's PCI function, and ``neighbors`` its LLDP neighbors from
+    ``lldp``.
     """
+    if isinstance(gid_index, int) and not isinstance(gid_index, bool):
+        gid_indices = (int(gid_index),) * len(names)
+    elif isinstance(gid_index, Sequence) and not isinstance(gid_index, (str, bytes)):
+        gid_indices = tuple(int(g) for g in gid_index)
+        if len(gid_indices) != len(names):
+            raise ValueError(
+                f"gid_index has {len(gid_indices)} entries for {len(names)} devices"
+            )
+    else:
+        raise TypeError(
+            "gid_index must be an int or a sequence of ints aligned with names"
+        )
     ifnames: list[str] = []
-    for name in names:
+    for name, gid in zip(names, gid_indices):
         try:
             ifnames.append(
-                (root / name / "ports" / "1" / "gid_attrs" / "ndevs" / str(gid_index))
+                (root / name / "ports" / "1" / "gid_attrs" / "ndevs" / str(gid))
                 .read_text()
                 .strip()
             )
@@ -174,15 +188,12 @@ def local_endpoints(
             ifnames.append("")
     neighbors = lldp([i for i in ifnames if i])
     out = []
-    for name, netdev in zip(names, ifnames):
+    for name, gid, netdev in zip(names, gid_indices, ifnames):
         port = root / name / "ports" / "1"
         ipv4 = None
         try:
             raw = bytes.fromhex(
-                port.joinpath("gids", str(gid_index))
-                .read_text()
-                .strip()
-                .replace(":", "")
+                port.joinpath("gids", str(gid)).read_text().strip().replace(":", "")
             )
         except (OSError, ValueError):
             raw = b""

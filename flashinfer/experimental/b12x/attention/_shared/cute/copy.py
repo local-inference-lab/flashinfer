@@ -8,6 +8,8 @@ from cutlass import const_expr
 from cutlass.cute.nvgpu import cpasync
 from cutlass.cutlass_dsl import dsl_user_op
 
+from b12x._lib import pipeline as b12x_pipeline
+
 
 @dsl_user_op
 def tma_get_copy_fn(
@@ -69,7 +71,7 @@ def tma_get_copy_fn(
     return (copy_tma if const_expr(not single_stage) else copy_tma_single_stage), s, g
 
 
-def tma_producer_copy_fn(copy: Callable, pipeline: cutlass.pipeline.PipelineAsync):
+def tma_producer_copy_fn(copy: Callable, pipeline: b12x_pipeline.PipelineAsync):
     def copy_fn(src_idx, producer_state: cutlass.pipeline.PipelineState, **new_kwargs):
         copy(
             src_idx=src_idx,

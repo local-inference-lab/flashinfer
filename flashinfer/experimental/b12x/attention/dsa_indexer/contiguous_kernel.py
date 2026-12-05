@@ -20,9 +20,7 @@ from cutlass.cute.runtime import from_dlpack
 from cutlass.cutlass_dsl import Int64, T
 
 from b12x.attention._shared.cute import copy as cute_copy
-from b12x.attention._shared.cute import (
-    pipeline as cute_pipeline,
-)
+from b12x._lib import pipeline as b12x_pipeline
 from b12x.attention._shared.cute import ops as attention_ops
 from b12x._lib.compiler import (
     KernelCompileSpec,
@@ -129,13 +127,6 @@ def _make_contiguous_k_tma_smem_stage_layout(block_k: int) -> cute.Layout:
         _make_contiguous_k_tma_smem_layout(block_k),
         (block_k, _INDEX_HEAD_DIM, 1),
         (0, 1, 2),
-    )
-
-
-@lru_cache(maxsize=16)
-def _dummy_contiguous_k_tma_desc_ptrs(device_index: int) -> torch.Tensor:
-    return torch.zeros(
-        (1,), dtype=torch.int64, device=torch.device("cuda", device_index)
     )
 
 
@@ -1133,8 +1124,8 @@ class DSAContiguousLogitsKernel:
                 s_tile_live[Int32(0)] = ballot
         cute.arch.sync_threads()
         if s_tile_live[Int32(0)] != Int32(0):
-            producer_state = cute_pipeline.PipelineStateSimple(1, Int32(0))
-            consumer_state = cute_pipeline.PipelineStateSimple(1, Int32(0))
+            producer_state = b12x_pipeline.PipelineStateSimple(1, Int32(0))
+            consumer_state = b12x_pipeline.PipelineStateSimple(1, Int32(0))
             if warp_idx == Int32(0):
                 cpasync.prefetch_descriptor(tma_atom_k)
             if warp_idx == Int32(0):
@@ -1717,8 +1708,8 @@ class DSAContiguousLogitsPrefillKernel:
                 _PREFILL_Q_STAGE_BYTES * _PREFILL_Q_HEADS_BATCH
             )
             # TMA load K-tile (256 rows x 128 bytes = 32 KB)
-            producer_state = cute_pipeline.PipelineStateSimple(1, Int32(0))
-            consumer_state = cute_pipeline.PipelineStateSimple(1, Int32(0))
+            producer_state = b12x_pipeline.PipelineStateSimple(1, Int32(0))
+            consumer_state = b12x_pipeline.PipelineStateSimple(1, Int32(0))
             if warp_idx == Int32(0):
                 cpasync.prefetch_descriptor(tma_atom_k)
             if warp_idx == Int32(0):
@@ -2283,8 +2274,8 @@ class DSAContiguousLogitsPrefill512Kernel:
             q_smem_base = k_perm_base_addr + Int32(
                 _PREFILL512_BLOCK_K * _INDEX_HEAD_DIM
             )
-            producer_state = cute_pipeline.PipelineStateSimple(1, Int32(0))
-            consumer_state = cute_pipeline.PipelineStateSimple(1, Int32(0))
+            producer_state = b12x_pipeline.PipelineStateSimple(1, Int32(0))
+            consumer_state = b12x_pipeline.PipelineStateSimple(1, Int32(0))
             if warp_idx == Int32(0):
                 cpasync.prefetch_descriptor(tma_atom_k)
             if warp_idx == Int32(0):
@@ -3029,7 +3020,6 @@ def run_contiguous_logits_kernel(
     if valid_q_rows == 0 or k_rows == 0:
         return out_view
 
-    device_index = q_fp8.device.index or 0
     k_tma_desc_ptrs = (
         staged_binding.k_tma_prefill_desc_ptrs
         if _use_prefill
@@ -3041,7 +3031,7 @@ def run_contiguous_logits_kernel(
             else (
                 torch.empty((1,), dtype=torch.int64, device=q_fp8.device)
                 if compile_only_launches_enabled()
-                else _dummy_contiguous_k_tma_desc_ptrs(device_index)
+                else torch.zeros((1,), dtype=torch.int64, device=q_fp8.device)
             )
         )
     )
@@ -3324,8 +3314,11 @@ def run_contiguous_block_scores_kernel(
             (1, 1), dtype=torch.float32, device=q_fp8.device
         )
     if k_tma_prefill_desc_ptrs is None:
-        device_index = q_fp8.device.index or 0
-        k_tma_prefill_desc_ptrs = _dummy_contiguous_k_tma_desc_ptrs(device_index)
+        k_tma_prefill_desc_ptrs = (
+            torch.empty((1,), dtype=torch.int64, device=q_fp8.device)
+            if compile_only_launches_enabled()
+            else torch.zeros((1,), dtype=torch.int64, device=q_fp8.device)
+        )
 
     output_num_k_tiles = max(1, (k_rows + _PREFILL_BLOCK_K - 1) // _PREFILL_BLOCK_K)
     kernel = _build_dsa_contiguous_prefill_kernel(

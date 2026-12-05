@@ -41,8 +41,41 @@ from ._impl import (
 from ._impl import (
     b12x_mhc_pre as run_pre,
 )
-from ._impl import run_collapse
+from ._impl import (
+    _b12x_mhc_post_impl,
+    _b12x_mhc_post_pre_impl,
+    _b12x_mhc_pre_impl,
+)
+from ._ops import _bound as bound_op, post as post_op
+from ._split_lagged import (
+    CLUSTER_AR_MHC_MAX_TOKENS,
+    SPLIT_LAGGED_MAX_TOKENS,
+    cluster_allreduce_cluster_size,
+    cluster_allreduce_transport,
+    compile_cluster_allreduce_post_y_norm,
+    compile_cluster_post_y_norm,
+    compile_readonly_fn_sinkhorn,
+    oneshot_channel_sentinel_params,
+    split_lagged_cluster_size,
+    split_lagged_partials_shape,
+    supports_cluster_allreduce_post_y_norm,
+    supports_split_lagged,
+)
 from . import META
+
+_PREPARED_IMPL_DISPATCH = {
+    "pre": _b12x_mhc_pre_impl,
+    "post": _b12x_mhc_post_impl,
+    "post_pre": _b12x_mhc_post_pre_impl,
+}
+
+
+def run_prepared(operation: str, *args, state, **kwargs):
+    """Run a prepared mHC kernel using its materialized ``state``."""
+    fn = _PREPARED_IMPL_DISPATCH.get(operation)
+    if fn is None:
+        raise ValueError(f"unsupported mHC operation {operation!r}")
+    return fn(*args, _state=state, **kwargs)
 
 
 def bind(plan: Plan, **kwargs) -> Binding:
@@ -74,5 +107,20 @@ __all__ = [
     "DEFAULT_SPLIT_K",
     "DEFAULT_BLOCK_K",
     "DEFAULT_BLOCK_H",
+    "CLUSTER_AR_MHC_MAX_TOKENS",
+    "SPLIT_LAGGED_MAX_TOKENS",
+    "bound_op",
+    "cluster_allreduce_cluster_size",
+    "cluster_allreduce_transport",
+    "compile_cluster_allreduce_post_y_norm",
+    "compile_cluster_post_y_norm",
+    "compile_readonly_fn_sinkhorn",
+    "oneshot_channel_sentinel_params",
+    "post_op",
+    "run_prepared",
+    "split_lagged_cluster_size",
+    "split_lagged_partials_shape",
+    "supports_cluster_allreduce_post_y_norm",
+    "supports_split_lagged",
     "is_supported",
 ]

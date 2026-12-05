@@ -37,6 +37,7 @@ from b12x._lib.utils.dsmem import (
     SM120_DSMEM_CLUSTER_SIZES,
     dsmem_partials_smem_bytes,
     sm120_dsmem_auto_enabled,
+    sm120_dsmem_auto_requires_single_wave,
     sm120_dsmem_cluster_feasible,
     validate_launcher_dsmem_cluster,
 )
@@ -49,6 +50,7 @@ from b12x.gemm.blockscaled._mxfp8_tc_gemv import (
     _ld_global_cg_v4_f32,
     _load_u8,
     _load_v4_u32,
+    _load_weight_v8_u32,
     _st_global_release_u32,
     _st_global_wb_v4_f32,
     _ue8m0_to_bf16x2_sm120,
@@ -296,7 +298,107 @@ class GroupedWoaTCGemvKernel:
         split_chunk_base = Int32(k_split) * self.chunks_per_split
         if cutlass.const_expr(self.use_pdl):
             cute.arch.griddepcontrol_wait()
-        for step in cutlass.range_constexpr(self.chunks_per_warp):
+        pair_steps = (
+            self.chunks_per_warp // 2
+            if (
+                self.k % 128 == 0
+                and self.chunks_per_warp >= 2
+                and (
+                    not self.fuse_inv_rope
+                    or (self.head_dim % 32 == 0 and self.nope_dim % 32 == 0)
+                )
+            )
+            else 0
+        )
+        for pstep in cutlass.range_constexpr(pair_steps):
+            chunk = split_chunk_base + warp * self.chunks_per_warp + pstep * 2
+            k_col = chunk * Int32(64) + quad * Int32(32)
+            sf_g = chunk * Int32(2) + quad
+            w_off = Int64(k_col)
+            x_off = Int64(k_col) * Int64(2)
+
+            pa0, pa1, pa2, pa3, pa4, pa5, pa6, pa7 = _load_weight_v8_u32(
+                w_base, w_base + Int64(row_a) * Int64(self.k) + w_off, self.use_pdl
+            )
+            pb0, pb1, pb2, pb3, pb4, pb5, pb6, pb7 = _load_weight_v8_u32(
+                w_base, w_base + Int64(row_b) * Int64(self.k) + w_off, self.use_pdl
+            )
+            sa = _ue8m0_to_bf16x2_sm120(
+                _load_u8(
+                    s_base + _f8_128x4_offset(row_a, sf_g, self.k_blocks4), self.use_pdl
+                )
+            )
+            sb = _ue8m0_to_bf16x2_sm120(
+                _load_u8(
+                    s_base + _f8_128x4_offset(row_b, sf_g, self.k_blocks4), self.use_pdl
+                )
+            )
+            pa_words = (pa0, pa1, pa2, pa3, pa4, pa5, pa6, pa7)
+            pb_words = (pb0, pb1, pb2, pb3, pb4, pb5, pb6, pb7)
+            for quarter in cutlass.range_constexpr(4):
+                wa0, wa1 = _e4m3x4_scaled_to_bf16x2x2_sm120(pa_words[quarter * 2], sa)
+                wa2, wa3 = _e4m3x4_scaled_to_bf16x2x2_sm120(
+                    pa_words[quarter * 2 + 1], sa
+                )
+                wb0, wb1 = _e4m3x4_scaled_to_bf16x2x2_sm120(pb_words[quarter * 2], sb)
+                wb2, wb3 = _e4m3x4_scaled_to_bf16x2x2_sm120(
+                    pb_words[quarter * 2 + 1], sb
+                )
+                h_off = x_off + Int64(quarter * 16)
+                head_d = (k_col + Int32(quarter * 8)) % Int32(self.head_dim)
+                for mt in cutlass.range_constexpr(self.max_m_tiles):
+                    token = cutlass.min(Int32(mt * 8) + group, rows - 1)
+                    px = x_base + Int64(token) * x_row_bytes + h_off
+                    x0, x1, x2, x3 = _load_v4_u32(px, self.use_pdl)
+                    if cutlass.const_expr(self.fuse_inv_rope):
+                        if head_d >= Int32(self.nope_dim):
+                            pair0 = (head_d - Int32(self.nope_dim)) >> Int32(1)
+                            pos = Int64(positions[token])
+                            row_cs = cs_base + pos * cos_sin_stride * Int64(4)
+                            if cutlass.const_expr(self.use_pdl):
+                                c0, c1, c2, c3 = ld_global_v4_f32(
+                                    row_cs + Int64(pair0) * Int64(4)
+                                )
+                                s0, s1, s2, s3 = ld_global_v4_f32(
+                                    row_cs + Int64(self.half_rope + pair0) * Int64(4)
+                                )
+                            else:
+                                c0, c1, c2, c3 = _ld_global_nc_v4_f32(
+                                    row_cs + Int64(pair0) * Int64(4)
+                                )
+                                s0, s1, s2, s3 = _ld_global_nc_v4_f32(
+                                    row_cs + Int64(self.half_rope + pair0) * Int64(4)
+                                )
+                            x0 = _inv_rotate_bf16x2(x0, c0, s0)
+                            x1 = _inv_rotate_bf16x2(x1, c1, s1)
+                            x2 = _inv_rotate_bf16x2(x2, c2, s2)
+                            x3 = _inv_rotate_bf16x2(x3, c3, s3)
+                    a0, a1, a2, a3 = bf16_mma_m16n8k16_f32(
+                        acc[mt, 0],
+                        acc[mt, 1],
+                        acc[mt, 2],
+                        acc[mt, 3],
+                        wa0,
+                        wb0,
+                        wa1,
+                        wb1,
+                        x0,
+                        x1,
+                    )
+                    a0, a1, a2, a3 = bf16_mma_m16n8k16_f32(
+                        a0,
+                        a1,
+                        a2,
+                        a3,
+                        wa2,
+                        wb2,
+                        wa3,
+                        wb3,
+                        x2,
+                        x3,
+                    )
+                    acc[mt, 0], acc[mt, 1], acc[mt, 2], acc[mt, 3] = a0, a1, a2, a3
+        for step in cutlass.range_constexpr(pair_steps * 2, self.chunks_per_warp):
             chunk = split_chunk_base + warp * self.chunks_per_warp + step
             k_col = chunk * Int32(64) + quad * Int32(16)
             sf_g = chunk * Int32(2) + (quad >> Int32(1))
@@ -682,7 +784,7 @@ def _compile_grouped_woa_tc_gemv_cached(
             Int64(rope_dim),
             current_cuda_stream(),
             compile_spec=KernelCompileSpec.from_key(
-                "gemm.wo_projection.grouped_woa_tc_gemv", 5, key
+                "gemm.wo_projection.grouped_woa_tc_gemv", 9, key
             ),
         )
 
@@ -880,7 +982,8 @@ def compile_grouped_woa_tc_gemv(
             cluster_size=split_k,
             threads_per_block=eff_warps * _LANES,
             dynamic_smem_bytes=dsmem_partials_smem_bytes(eff_warps, max_rows, 1),
-            require_single_wave=auto_dsmem,
+            require_single_wave=auto_dsmem
+            and sm120_dsmem_auto_requires_single_wave(ordinal),
             ordinal=ordinal,
         ):
             if auto_dsmem:

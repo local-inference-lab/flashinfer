@@ -186,6 +186,16 @@ def clear_caches():
     """Compiled programs are owned by preparation sessions."""
 
 
+short_conv_out = _pipeline
+
+
+def speculative_decode_short_conv_kernel():
+    """Return the Triton kernel for speculative-decode short-conv history recovery."""
+    from .._short_conv import _speculative_decode_short_conv_kernel
+
+    return _speculative_decode_short_conv_kernel
+
+
 __all__ = [
     "Caps",
     "Binding",
@@ -194,6 +204,8 @@ __all__ = [
     "invocation_from_tensors",
     "bind",
     "run",
+    "short_conv_out",
+    "speculative_decode_short_conv_kernel",
     "is_supported",
     "clear_caches",
 ]

@@ -94,6 +94,7 @@ class _RoceAllGatherLaunch:
         stage_counter_ptr: Int64,
         tail_counter_ptr: Int64,
         poison_ptr: Int64,
+        gate_ptr: Int64,
         spin_limit: Uint32,
         grid_x: Int32,
         stream: cuda.CUstream,
@@ -114,6 +115,7 @@ class _RoceAllGatherLaunch:
             stage_counter_ptr,
             tail_counter_ptr,
             poison_ptr,
+            gate_ptr,
             spin_limit,
         ).launch(
             grid=(grid_x, 1, 1),
@@ -139,132 +141,142 @@ class _RoceAllGatherLaunch:
         stage_counter_ptr: Int64,
         tail_counter_ptr: Int64,
         poison_ptr: Int64,
+        gate_ptr: Int64,
         spin_limit: Uint32,
     ) -> None:
         """Device kernel: stage, doorbell, wait for peer flags, strided copy, advance the epoch."""
-        tidx, _, _ = cute.arch.thread_idx()
-        bidx, _, _ = cute.arch.block_idx()
-        gdim, _, _ = cute.arch.grid_dim()
-        input_base = Int64(input_ptr.toint())
-        output_base = Int64(output_ptr.toint())
-        epoch = ld_relaxed_gpu_u32(epoch_ptr)
-        seq = epoch + Uint32(1)
-        slot = Int64(seq & Uint32(1))
-        send_slot = send_base + slot * slot_bytes
+        run_op = Uint32(1)
+        if gate_ptr != Int64(0):
+            if ld_relaxed_gpu_u32(gate_ptr) == Uint32(0):
+                run_op = Uint32(0)
+        if run_op != Uint32(0):
+            tidx, _, _ = cute.arch.thread_idx()
+            bidx, _, _ = cute.arch.block_idx()
+            gdim, _, _ = cute.arch.grid_dim()
+            input_base = Int64(input_ptr.toint())
+            output_base = Int64(output_ptr.toint())
+            epoch = ld_relaxed_gpu_u32(epoch_ptr)
+            seq = epoch + Uint32(1)
+            slot = Int64(seq & Uint32(1))
+            send_slot = send_base + slot * slot_bytes
 
-        index = Int32(bidx) * Int32(self._threads) + Int32(tidx)
-        stride = Int32(gdim) * Int32(self._threads)
+            index = Int32(bidx) * Int32(self._threads) + Int32(tidx)
+            stride = Int32(gdim) * Int32(self._threads)
 
-        # A recorded timeout poisons the runtime: later launches do nothing so
-        # the host sees the failure without waiting another spin limit per op.
-        # The device poison word (fourth counter) is written by the same waiting
-        # threads that write the host error word and only ever goes from 0 to
-        # the failed sequence, so a cheap GPU-scope load is enough here.
-        poisoned = ld_relaxed_gpu_u32(poison_ptr)
-        if poisoned == Uint32(0):
-            # 1. stage the local shard into the pinned send slot
-            stage_index = index
-            while stage_index < shard_packs:
-                words = ld_global_v4_u32(
-                    input_base + Int64(stage_index) * Int64(PACK_BYTES)
-                )
-                st_global_v4_u32(
-                    send_slot + Int64(stage_index) * Int64(PACK_BYTES),
-                    words[0],
-                    words[1],
-                    words[2],
-                    words[3],
-                )
-                stage_index += stride
-            cute.arch.sync_threads()
-
-            # 2. the last block to finish staging rings the proxy doorbell.  One
-            # system fence per block after the barrier (cumulative over the
-            # staging stores the barrier ordered) replaces one per thread.
-            if Int32(tidx) == Int32(0):
-                last_stager = Int32(gdim) == Int32(1)
-                if Int32(gdim) != Int32(1):
-                    fence_sc_sys()
-                    prior = atomic_add_relaxed_gpu_u32(stage_counter_ptr, Uint32(1))
-                    last_stager = (prior + Uint32(1)) % Uint32(gdim) == Uint32(0)
-                if last_stager:
-                    st_relaxed_sys_u32(ctrl_base + Int64(4), Uint32(nbytes))
-                    st_relaxed_sys_u32(
-                        ctrl_base + Int64(16) + slot * Int64(4), Uint32(nbytes)
+            # A recorded timeout poisons the runtime: later launches do nothing so
+            # the host sees the failure without waiting another spin limit per op.
+            # The device poison word (fourth counter) is written by the same waiting
+            # threads that write the host error word and only ever goes from 0 to
+            # the failed sequence, so a cheap GPU-scope load is enough here.
+            poisoned = ld_relaxed_gpu_u32(poison_ptr)
+            if poisoned == Uint32(0):
+                # 1. stage the local shard into the pinned send slot
+                stage_index = index
+                while stage_index < shard_packs:
+                    words = ld_global_v4_u32(
+                        input_base + Int64(stage_index) * Int64(PACK_BYTES)
                     )
-                    # kind[slot] = 0: a one-shot payload (a two-shot op may have used the slot).
-                    st_relaxed_sys_u32(
-                        ctrl_base + Int64(32) + slot * Int64(4), Uint32(0)
+                    st_global_v4_u32(
+                        send_slot + Int64(stage_index) * Int64(PACK_BYTES),
+                        words[0],
+                        words[1],
+                        words[2],
+                        words[3],
                     )
-                    # A single block publishes its staged payload and metadata
-                    # together; multiple blocks already fenced before arrival.
-                    fence_sc_sys()
-                    st_relaxed_sys_u32(ctrl_base, seq)
+                    stage_index += stride
+                cute.arch.sync_threads()
 
-            # 3. wait for every peer's payload-stripe flags
-            if Int32(tidx) < Int32(self._world_size * self._hca_count):
-                peer = Int32(tidx) // Int32(self._hca_count)
-                hca = Int32(tidx) - peer * Int32(self._hca_count)
-                if peer != Int32(self._rank):
-                    flag_addr = flag_base + (
-                        (Int64(peer) * Int64(self._slots) + slot)
-                        * Int64(self._hca_count)
-                        + Int64(hca)
-                    ) * Int64(self._flag_stride)
-                    timed_out = spin_until_eq_acquire_sys(flag_addr, seq, spin_limit)
-                    if timed_out != Uint32(0):
-                        st_relaxed_sys_u32(ctrl_base + Int64(12), Uint32(peer))
-                        st_relaxed_sys_u32(ctrl_base + Int64(24), Uint32(hca))
-                        st_relaxed_sys_u32(ctrl_base + Int64(8), seq)
-                        st_release_gpu_u32(poison_ptr, seq)
-            cute.arch.sync_threads()
-            # A wait that timed out in this block leaves the peer slot unreliable:
-            # skip the data phase so nothing derived from it is stored.
-            failed = ld_relaxed_gpu_u32(poison_ptr)
-            if failed == Uint32(0):
-                # 4. concatenate: shard s occupies column block s of every output row
-                out_row_packs = Int32(self._world_size) * row_packs
-                for source in cutlass.range_constexpr(self._world_size):
-                    copy_index = index
-                    while copy_index < shard_packs:
-                        row = copy_index // row_packs
-                        col = copy_index - row * row_packs
-                        dest = output_base + (
-                            Int64(row) * Int64(out_row_packs)
-                            + Int64(source) * Int64(row_packs)
-                            + Int64(col)
-                        ) * Int64(PACK_BYTES)
-                        if cutlass.const_expr(source == self._rank):
-                            words = ld_global_v4_u32(
-                                input_base + Int64(copy_index) * Int64(PACK_BYTES)
-                            )
-                        else:
-                            peer_slot = (
-                                recv_base
-                                + (Int64(source) * Int64(self._slots) + slot)
-                                * slot_bytes
-                            )
-                            words = ld_relaxed_sys_v4_u32(
-                                peer_slot + Int64(copy_index) * Int64(PACK_BYTES)
-                            )
-                        st_global_v4_u32(dest, words[0], words[1], words[2], words[3])
-                        copy_index += stride
+                # 2. the last block to finish staging rings the proxy doorbell.  One
+                # system fence per block after the barrier (cumulative over the
+                # staging stores the barrier ordered) replaces one per thread.
+                if Int32(tidx) == Int32(0):
+                    last_stager = Int32(gdim) == Int32(1)
+                    if Int32(gdim) != Int32(1):
+                        fence_sc_sys()
+                        prior = atomic_add_relaxed_gpu_u32(stage_counter_ptr, Uint32(1))
+                        last_stager = (prior + Uint32(1)) % Uint32(gdim) == Uint32(0)
+                    if last_stager:
+                        st_relaxed_sys_u32(ctrl_base + Int64(4), Uint32(nbytes))
+                        st_relaxed_sys_u32(
+                            ctrl_base + Int64(16) + slot * Int64(4), Uint32(nbytes)
+                        )
+                        # kind[slot] = 0: a one-shot payload (a two-shot op may have used the slot).
+                        st_relaxed_sys_u32(
+                            ctrl_base + Int64(32) + slot * Int64(4), Uint32(0)
+                        )
+                        # A single block publishes its staged payload and metadata
+                        # together; multiple blocks already fenced before arrival.
+                        fence_sc_sys()
+                        st_relaxed_sys_u32(ctrl_base, seq)
 
-            # 5. the last block to finish publishes the next epoch
-            fence_sc_gpu()
-            cute.arch.sync_threads()
-            if Int32(tidx) == Int32(0):
-                last_finisher = Int32(gdim) == Int32(1)
-                if Int32(gdim) != Int32(1):
-                    prior = atomic_add_relaxed_gpu_u32(tail_counter_ptr, Uint32(1))
-                    last_finisher = (prior + Uint32(1)) % Uint32(gdim) == Uint32(0)
-                if last_finisher:
-                    fence_sc_gpu()
-                    # Every block's timeout store precedes its tail arrival, so the
-                    # error word is final here.  A failed sequence keeps the epoch,
-                    # which makes every later launch a no-op until the host raises.
-                    if ld_relaxed_sys_u32(ctrl_base + Int64(8)) == Uint32(0):
-                        st_release_gpu_u32(epoch_ptr, seq)
+                # 3. wait for every peer's payload-stripe flags
+                if Int32(tidx) < Int32(self._world_size * self._hca_count):
+                    peer = Int32(tidx) // Int32(self._hca_count)
+                    hca = Int32(tidx) - peer * Int32(self._hca_count)
+                    if peer != Int32(self._rank):
+                        flag_addr = flag_base + (
+                            (Int64(peer) * Int64(self._slots) + slot)
+                            * Int64(self._hca_count)
+                            + Int64(hca)
+                        ) * Int64(self._flag_stride)
+                        timed_out = spin_until_eq_acquire_sys(
+                            flag_addr, seq, spin_limit
+                        )
+                        if timed_out != Uint32(0):
+                            st_relaxed_sys_u32(ctrl_base + Int64(12), Uint32(peer))
+                            st_relaxed_sys_u32(ctrl_base + Int64(24), Uint32(hca))
+                            st_relaxed_sys_u32(ctrl_base + Int64(8), seq)
+                            st_release_gpu_u32(poison_ptr, seq)
+                cute.arch.sync_threads()
+                # A wait that timed out in this block leaves the peer slot unreliable:
+                # skip the data phase so nothing derived from it is stored.
+                failed = ld_relaxed_gpu_u32(poison_ptr)
+                if failed == Uint32(0):
+                    # 4. concatenate: shard s occupies column block s of every output row
+                    out_row_packs = Int32(self._world_size) * row_packs
+                    for source in cutlass.range_constexpr(self._world_size):
+                        copy_index = index
+                        while copy_index < shard_packs:
+                            row = copy_index // row_packs
+                            col = copy_index - row * row_packs
+                            dest = output_base + (
+                                Int64(row) * Int64(out_row_packs)
+                                + Int64(source) * Int64(row_packs)
+                                + Int64(col)
+                            ) * Int64(PACK_BYTES)
+                            if cutlass.const_expr(source == self._rank):
+                                words = ld_global_v4_u32(
+                                    input_base + Int64(copy_index) * Int64(PACK_BYTES)
+                                )
+                            else:
+                                peer_slot = (
+                                    recv_base
+                                    + (Int64(source) * Int64(self._slots) + slot)
+                                    * slot_bytes
+                                )
+                                words = ld_relaxed_sys_v4_u32(
+                                    peer_slot + Int64(copy_index) * Int64(PACK_BYTES)
+                                )
+                            st_global_v4_u32(
+                                dest, words[0], words[1], words[2], words[3]
+                            )
+                            copy_index += stride
+
+                # 5. the last block to finish publishes the next epoch
+                fence_sc_gpu()
+                cute.arch.sync_threads()
+                if Int32(tidx) == Int32(0):
+                    last_finisher = Int32(gdim) == Int32(1)
+                    if Int32(gdim) != Int32(1):
+                        prior = atomic_add_relaxed_gpu_u32(tail_counter_ptr, Uint32(1))
+                        last_finisher = (prior + Uint32(1)) % Uint32(gdim) == Uint32(0)
+                    if last_finisher:
+                        fence_sc_gpu()
+                        # Every block's timeout store precedes its tail arrival, so the
+                        # error word is final here.  A failed sequence keeps the epoch,
+                        # which makes every later launch a no-op until the host raises.
+                        if ld_relaxed_sys_u32(ctrl_base + Int64(8)) == Uint32(0):
+                            st_release_gpu_u32(epoch_ptr, seq)
 
 
 def _dummy(dtype, alignment: int):
@@ -343,10 +355,11 @@ def get_launcher(
         16,
         16,
         16,
+        0,
         1,
         1,
         current_cuda_stream(),
-        compile_spec=KernelCompileSpec.from_key("comm.roce.allgather", 6, cache_key),
+        compile_spec=KernelCompileSpec.from_key("comm.roce.allgather", 7, cache_key),
     )
 
     def run(
@@ -366,6 +379,7 @@ def get_launcher(
         poison_address: int,
         spin_limit: int,
         grid_x: int,
+        gate_address: int = 0,
     ) -> None:
         """Launch the compiled kernel with runtime scalar arguments."""
         raw(
@@ -387,6 +401,7 @@ def get_launcher(
             int(stage_counter_address),
             int(tail_counter_address),
             int(poison_address),
+            int(gate_address),
             int(spin_limit),
             int(grid_x),
             current_cuda_stream(),

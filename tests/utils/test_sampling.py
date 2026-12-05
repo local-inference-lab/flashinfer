@@ -3414,19 +3414,32 @@ def test_chain_speculative_sampling_row_independent_rng_matches_single_row_launc
     vocab_size = 4096
     torch.manual_seed(batch_size * 10 + num_speculate_tokens)
     draft_probs = torch.softmax(
-        torch.randn(batch_size, num_speculate_tokens, vocab_size, device="cuda:0"), dim=-1
+        torch.randn(batch_size, num_speculate_tokens, vocab_size, device="cuda:0"),
+        dim=-1,
     )
     target_probs = torch.softmax(
-        torch.randn(batch_size, num_speculate_tokens + 1, vocab_size, device="cuda:0"), dim=-1
+        torch.randn(batch_size, num_speculate_tokens + 1, vocab_size, device="cuda:0"),
+        dim=-1,
     )
-    draft_token_ids = torch.multinomial(draft_probs.view(-1, vocab_size), 1).view(
-        batch_size, num_speculate_tokens
-    ).int()
+    draft_token_ids = (
+        torch.multinomial(draft_probs.view(-1, vocab_size), 1)
+        .view(batch_size, num_speculate_tokens)
+        .int()
+    )
     seed = torch.randint(0, 2**62, (batch_size,), dtype=torch.int64, device="cuda:0")
-    offset = torch.randint(0, 2**20, (batch_size,), dtype=torch.int64, device="cuda:0") * 4
+    offset = (
+        torch.randint(0, 2**20, (batch_size,), dtype=torch.int64, device="cuda:0") * 4
+    )
 
-    batched, batched_accepted, batched_emitted = flashinfer.sampling.chain_speculative_sampling(
-        draft_probs, draft_token_ids, target_probs, seed=seed, offset=offset, row_independent_rng=True
+    batched, batched_accepted, batched_emitted = (
+        flashinfer.sampling.chain_speculative_sampling(
+            draft_probs,
+            draft_token_ids,
+            target_probs,
+            seed=seed,
+            offset=offset,
+            row_independent_rng=True,
+        )
     )
     for row in range(batch_size):
         single, accepted, emitted = flashinfer.sampling.chain_speculative_sampling(
@@ -3439,3 +3452,39 @@ def test_chain_speculative_sampling_row_independent_rng_matches_single_row_launc
         assert torch.equal(batched[row : row + 1], single)
         assert torch.equal(batched_accepted[row : row + 1], accepted)
         assert torch.equal(batched_emitted[row : row + 1], emitted)
+
+
+@pytest.mark.parametrize("batch_size", [2, 7, 64])
+def test_sampling_from_probs_row_independent_rng_matches_single_row_launches(
+    batch_size,
+):
+    vocab_size = 4096
+    torch.manual_seed(batch_size * 17)
+    probs = torch.softmax(torch.randn(batch_size, vocab_size, device="cuda:0"), dim=-1)
+    seed = torch.randint(
+        0, 2**62, (batch_size,), dtype=torch.int64, device="cuda:0"
+    ).to(torch.uint64)
+    offset = (
+        torch.randint(0, 2**20, (batch_size,), dtype=torch.int64, device="cuda:0") * 4
+    ).to(torch.uint64)
+
+    batched, batched_valid = flashinfer.sampling.sampling_from_probs(
+        probs, seed=seed, offset=offset, return_valid=True, row_independent_rng=True
+    )
+    out_samples = torch.empty(batch_size, dtype=torch.int32, device="cuda:0")
+    out_valid = torch.empty(batch_size, dtype=torch.bool, device="cuda:0")
+    torch.ops.flashinfer.sampling_from_probs_out(
+        probs, out_samples, out_valid, None, True, seed, 0, offset, 0, True
+    )
+    assert torch.equal(out_samples, batched)
+    assert torch.equal(out_valid, batched_valid)
+
+    for row in range(batch_size):
+        single, valid = flashinfer.sampling.sampling_from_probs(
+            probs[row : row + 1],
+            seed=seed[row : row + 1],
+            offset=offset[row : row + 1],
+            return_valid=True,
+        )
+        assert torch.equal(batched[row : row + 1], single)
+        assert torch.equal(batched_valid[row : row + 1], valid)

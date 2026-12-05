@@ -455,3 +455,88 @@ def test_prepare_rejects_dtypes_differing_from_the_compile_key(
     with pytest.raises((TypeError, ValueError)):
         fused.prepare_kda_fused_verify(binding, conv)
     assert not launches
+
+
+def test_plan_scalar_gdn_fused_verify_contract():
+    from b12x.sequence import short_conv
+    from b12x.sequence.gdn_decode._tuning import GdnQuery
+
+    kh, vh, window, tokens, seqs, slots, spec = 4, 12, 8, 8, 2, 4, 7
+    channels = (2 * kh + vh) * 128
+    conv_caps = short_conv.Caps(
+        device=torch.device("cpu"),
+        mode="decode",
+        channels=channels,
+        kernel_size=4,
+        max_tokens=tokens,
+        max_seqs=seqs,
+        max_state_slots=slots,
+        max_speculative_tokens=spec,
+    )
+    conv_state = torch.empty((slots, channels, 3 + spec), dtype=torch.bfloat16)
+    conv_weight = torch.empty((channels, 4), dtype=torch.bfloat16)
+    norm_weight = torch.empty((128,), dtype=torch.bfloat16)
+    conv_plan = short_conv.plan(
+        conv_caps,
+        invocation=short_conv.invocation_from_tensors(
+            x=torch.empty((tokens, channels), dtype=torch.bfloat16),
+            conv_weight=conv_weight,
+            query_start_loc=torch.zeros((seqs + 1,), dtype=torch.int32),
+            state_slot_ids=torch.zeros((seqs,), dtype=torch.int64),
+            state_is_fresh=torch.zeros((seqs,), dtype=torch.bool),
+            num_accepted_tokens=torch.ones((seqs,), dtype=torch.int32),
+            num_seqs=torch.zeros((1,), dtype=torch.int32),
+            num_tokens=torch.zeros((1,), dtype=torch.int32),
+            conv_state=conv_state,
+            out=torch.empty((tokens, channels), dtype=torch.bfloat16),
+        ),
+    )
+    query = GdnQuery(
+        gate_activation="silu",
+        qk_l2norm=True,
+        state_dtype="float32",
+        key_heads=kh,
+        value_heads=vh,
+        max_seqs=seqs,
+        max_tokens=tokens,
+        state_index_columns=window,
+        max_state_slots=slots,
+        null_state_index=0,
+        a_log_dtype="float32",
+        dt_bias_dtype="float32",
+        norm_weight_dtype="bfloat16",
+        state_indices_dtype="int64",
+    )
+    plan = fused.plan_kda_fused_verify(
+        query,
+        conv_plan,
+        conv_weight=conv_weight,
+        norm_weight=norm_weight,
+        conv_state=conv_state,
+        decay_mode="scalar_gdn",
+        round_normalized=True,
+        record_width=window,
+    )
+    assert plan.query.decay_mode == "scalar_gdn"
+    assert plan.query.round_normalized is True
+    assert plan.query.record_width == window
+
+    with pytest.raises(ValueError, match="decay_mode"):
+        fused.plan_kda_fused_verify(
+            query,
+            conv_plan,
+            conv_weight=conv_weight,
+            norm_weight=norm_weight,
+            conv_state=conv_state,
+            decay_mode="invalid",
+        )
+    with pytest.raises(ValueError, match="record_width"):
+        fused.plan_kda_fused_verify(
+            query,
+            conv_plan,
+            conv_weight=conv_weight,
+            norm_weight=norm_weight,
+            conv_state=conv_state,
+            decay_mode="scalar_gdn",
+            record_width=window - 1,
+        )

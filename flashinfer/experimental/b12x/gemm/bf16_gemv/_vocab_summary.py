@@ -31,7 +31,7 @@ from dataclasses import dataclass
 import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
-import cutlass.pipeline as pipeline
+from b12x._lib import pipeline
 import cutlass.utils.hopper_helpers as sm90_utils_basic
 import torch
 from cutlass import BFloat16, Float32, Int32, Int64, Uint32
@@ -2220,7 +2220,7 @@ def _compile_vocab_summary_stage1_tma(
             Int64(n),
             current_cuda_stream(),
             compile_spec=KernelCompileSpec.from_key(
-                "gemm.bf16_vocab_summary.tma_large_m", 3, key
+                "gemm.bf16_vocab_summary.tma_large_m", 4, key
             ),
         )
 

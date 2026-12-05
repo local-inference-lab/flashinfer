@@ -44,6 +44,7 @@ from b12x._lib.utils.dsmem import (
     SM120_DSMEM_CLUSTER_SIZES,
     dsmem_partials_smem_bytes,
     sm120_dsmem_auto_enabled,
+    sm120_dsmem_auto_requires_single_wave,
     sm120_dsmem_cluster_feasible,
     validate_launcher_dsmem_cluster,
 )
@@ -199,11 +200,91 @@ def _ld_global_u8(addr: Int64, *, loc=None, ip=None) -> Uint32:
     )
 
 
+@dsl_user_op
+def _ld_global_nc_v4_u32_ro(addr: Int64, *, loc=None, ip=None):
+    res = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32(), T.i32(), T.i32(), T.i32()]),
+        [Int64(addr).ir_value(loc=loc, ip=ip)],
+        "ld.global.nc.v4.u32 {$0, $1, $2, $3}, [$4];",
+        "=r,=r,=r,=r,l",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return (
+        Uint32(llvm.extractvalue(T.i32(), res, [0], loc=loc, ip=ip)),
+        Uint32(llvm.extractvalue(T.i32(), res, [1], loc=loc, ip=ip)),
+        Uint32(llvm.extractvalue(T.i32(), res, [2], loc=loc, ip=ip)),
+        Uint32(llvm.extractvalue(T.i32(), res, [3], loc=loc, ip=ip)),
+    )
+
+
+@dsl_user_op
+def _ld_global_evict_v8_u32(addr: Int64, *, loc=None, ip=None):
+    res = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32()] * 8),
+        [Int64(addr).ir_value(loc=loc, ip=ip)],
+        "ld.global.L2::evict_first.v8.b32 {$0, $1, $2, $3, $4, $5, $6, $7}, [$8];",
+        "=r,=r,=r,=r,=r,=r,=r,=r,l",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return tuple(
+        Uint32(llvm.extractvalue(T.i32(), res, [i], loc=loc, ip=ip)) for i in range(8)
+    )
+
+
+@dsl_user_op
+def _ld_global_nc_evict_v8_u32(addr: Int64, *, loc=None, ip=None):
+    res = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32()] * 8),
+        [Int64(addr).ir_value(loc=loc, ip=ip)],
+        "ld.global.nc.L2::evict_first.v8.b32 {$0, $1, $2, $3, $4, $5, $6, $7}, [$8];",
+        "=r,=r,=r,=r,=r,=r,=r,=r,l",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return tuple(
+        Uint32(llvm.extractvalue(T.i32(), res, [i], loc=loc, ip=ip)) for i in range(8)
+    )
+
+
+@cute.jit
+def _load_weight_v8_u32(
+    w_base: Int64, addr: Int64, coherent: cutlass.Constexpr[bool] = False
+):
+    p0 = Uint32(0)
+    p1 = Uint32(0)
+    p2 = Uint32(0)
+    p3 = Uint32(0)
+    p4 = Uint32(0)
+    p5 = Uint32(0)
+    p6 = Uint32(0)
+    p7 = Uint32(0)
+    if (w_base & Int64(31)) == Int64(0):
+        if cutlass.const_expr(coherent):
+            p0, p1, p2, p3, p4, p5, p6, p7 = _ld_global_evict_v8_u32(addr)
+        else:
+            p0, p1, p2, p3, p4, p5, p6, p7 = _ld_global_nc_evict_v8_u32(addr)
+    else:
+        p0, p1, p2, p3 = _load_v4_u32(addr, coherent)
+        p4, p5, p6, p7 = _load_v4_u32(addr + Int64(16), coherent)
+    return (p0, p1, p2, p3, p4, p5, p6, p7)
+
+
 @cute.jit
 def _load_v4_u32(addr: Int64, coherent: cutlass.Constexpr[bool]):
     if cutlass.const_expr(coherent):
         return ld_global_v4_u32(addr)
-    return ld_global_nc_v4_u32(addr)
+    return _ld_global_nc_v4_u32_ro(addr)
 
 
 @cute.jit
@@ -539,7 +620,90 @@ class MXFP8MultiRowTCGemvKernel:
         if cutlass.const_expr(self.n_tiles == 1):
             row_a = cutlass.min(first_n + group, Int32(self.n - 1))
             row_b = cutlass.min(first_n + group + 8, Int32(self.n - 1))
-            for step in cutlass.range_constexpr(self.chunks_per_warp):
+            pair_steps = (
+                self.chunks_per_warp // 2
+                if (
+                    self.in_features == self.active_k
+                    and self.k % 128 == 0
+                    and self.chunks_per_warp >= 2
+                )
+                else 0
+            )
+            for pstep in cutlass.range_constexpr(pair_steps):
+                chunk = split_chunk_base + warp * self.chunks_per_warp + pstep * 2
+                k_col = chunk * Int32(64) + quad * Int32(32)
+                g = chunk * Int32(2) + quad
+                w_off = Int64(k_col)
+                x_off = Int64(k_col) * Int64(2)
+                pa0, pa1, pa2, pa3, pa4, pa5, pa6, pa7 = _load_weight_v8_u32(
+                    w_base, w_base + Int64(row_a) * Int64(self.k) + w_off, self.use_pdl
+                )
+                pb0, pb1, pb2, pb3, pb4, pb5, pb6, pb7 = _load_weight_v8_u32(
+                    w_base, w_base + Int64(row_b) * Int64(self.k) + w_off, self.use_pdl
+                )
+                sa = _ue8m0_to_bf16x2_sm120(
+                    _load_u8(
+                        s_base + _f8_128x4_offset(row_a, g, self.k_blocks4),
+                        self.use_pdl,
+                    )
+                )
+                sb = _ue8m0_to_bf16x2_sm120(
+                    _load_u8(
+                        s_base + _f8_128x4_offset(row_b, g, self.k_blocks4),
+                        self.use_pdl,
+                    )
+                )
+                pa_words = (pa0, pa1, pa2, pa3, pa4, pa5, pa6, pa7)
+                pb_words = (pb0, pb1, pb2, pb3, pb4, pb5, pb6, pb7)
+                for quarter in cutlass.range_constexpr(4):
+                    wa0, wa1 = _e4m3x4_scaled_to_bf16x2x2_sm120(
+                        pa_words[quarter * 2], sa
+                    )
+                    wa2, wa3 = _e4m3x4_scaled_to_bf16x2x2_sm120(
+                        pa_words[quarter * 2 + 1], sa
+                    )
+                    wb0, wb1 = _e4m3x4_scaled_to_bf16x2x2_sm120(
+                        pb_words[quarter * 2], sb
+                    )
+                    wb2, wb3 = _e4m3x4_scaled_to_bf16x2x2_sm120(
+                        pb_words[quarter * 2 + 1], sb
+                    )
+                    h_off = x_off + Int64(quarter * 16)
+                    for mt in cutlass.range_constexpr(self.max_m_tiles):
+                        token = cutlass.min(Int32(mt * 8) + group, rows - 1)
+                        px = x_base + Int64(token) * (x_stride_elems * Int64(2)) + h_off
+                        x0, x1, x2, x3 = _load_v4_u32(px, self.use_pdl)
+                        a0, a1, a2, a3 = bf16_mma_m16n8k16_f32(
+                            acc[0, mt, 0],
+                            acc[0, mt, 1],
+                            acc[0, mt, 2],
+                            acc[0, mt, 3],
+                            wa0,
+                            wb0,
+                            wa1,
+                            wb1,
+                            x0,
+                            x1,
+                        )
+                        a0, a1, a2, a3 = bf16_mma_m16n8k16_f32(
+                            a0,
+                            a1,
+                            a2,
+                            a3,
+                            wa2,
+                            wb2,
+                            wa3,
+                            wb3,
+                            x2,
+                            x3,
+                        )
+                        acc[0, mt, 0], acc[0, mt, 1], acc[0, mt, 2], acc[0, mt, 3] = (
+                            a0,
+                            a1,
+                            a2,
+                            a3,
+                        )
+            for step in cutlass.range_constexpr(pair_steps * 2, self.chunks_per_warp):
                 chunk = split_chunk_base + warp * self.chunks_per_warp + step
                 k_col = chunk * Int32(64) + quad * Int32(16)
                 g = chunk * Int32(2) + (quad >> Int32(1))
@@ -1085,7 +1249,7 @@ def _compile_mxfp8_tc_gemv_cached(
             Int64(in_features),
             current_cuda_stream(),
             compile_spec=KernelCompileSpec.from_key(
-                "gemm.blockscaled.mxfp8_tc_gemv", 9, key
+                "gemm.blockscaled.mxfp8_tc_gemv", 13, key
             ),
         )
 
@@ -1262,7 +1426,8 @@ def compile_mxfp8_tc_gemv(
             cluster_size=split_k,
             threads_per_block=eff_warps * _LANES,
             dynamic_smem_bytes=dsmem_partials_smem_bytes(eff_warps, max_rows, n_tiles),
-            require_single_wave=auto_dsmem,
+            require_single_wave=auto_dsmem
+            and sm120_dsmem_auto_requires_single_wave(ordinal),
             ordinal=ordinal,
         ):
             if auto_dsmem:
@@ -1354,7 +1519,7 @@ def _compile_mxfp8_tc_gemv_rope_cached(
             Int64(in_features),
             current_cuda_stream(),
             compile_spec=KernelCompileSpec.from_key(
-                "gemm.blockscaled.mxfp8_tc_gemv_rope", 5, key
+                "gemm.blockscaled.mxfp8_tc_gemv_rope", 7, key
             ),
         )
 
@@ -1508,7 +1673,8 @@ def compile_mxfp8_tc_gemv_rope(
             cluster_size=split_k,
             threads_per_block=eff_warps * _LANES,
             dynamic_smem_bytes=dsmem_partials_smem_bytes(eff_warps, max_rows, n_tiles),
-            require_single_wave=auto_dsmem,
+            require_single_wave=auto_dsmem
+            and sm120_dsmem_auto_requires_single_wave(ordinal),
             ordinal=ordinal,
         ):
             if auto_dsmem:

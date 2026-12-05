@@ -177,6 +177,7 @@ def _speculative_decode_short_conv_kernel(
                     mask=live
                     & channel_mask
                     & ~fresh
+                    & (source_position >= 0)
                     & (source_position < STATE_CAPACITY),
                     other=0.0,
                 ),
@@ -334,7 +335,11 @@ def _prepare_history_kernel(
         )
         value = tl.load(
             conv_state_ptr + source_offsets,
-            mask=live & channel_mask & ~fresh & (source_position < STATE_CAPACITY),
+            mask=live
+            & channel_mask
+            & ~fresh
+            & (source_position >= 0)
+            & (source_position < STATE_CAPACITY),
             other=0.0,
         )
         gathered_offsets = (

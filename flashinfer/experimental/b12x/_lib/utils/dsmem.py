@@ -148,33 +148,9 @@ def _stream_green_ctx_sm_count(
     """Return the active green-context SM count for ``stream`` if bound to one, else None."""
     if _driver_prohibited():
         return None
-    try:
-        import cuda.bindings.driver as cuda
+    from b12x._lib.utils.device import _active_green_ctx_sm_count
 
-        if not (
-            hasattr(cuda, "cuStreamGetGreenCtx")
-            and hasattr(cuda, "cuGreenCtxGetDevResource")
-        ):
-            return None
-        cu_stream = _resolve_cu_stream(ordinal, stream)
-        if cu_stream is None or int(cu_stream) == 0:
-            return None
-        status, green_ctx = cuda.cuStreamGetGreenCtx(cu_stream)
-        if (
-            status != cuda.CUresult.CUDA_SUCCESS
-            or green_ctx is None
-            or not int(green_ctx)
-        ):
-            return None
-        status, resource = cuda.cuGreenCtxGetDevResource(
-            green_ctx,
-            cuda.CUdevResourceType.CU_DEV_RESOURCE_TYPE_SM,
-        )
-        if status != cuda.CUresult.CUDA_SUCCESS:
-            return 0
-        return max(0, int(resource.sm.smCount))
-    except Exception:
-        return None
+    return _active_green_ctx_sm_count(ordinal, stream=stream)
 
 
 def get_active_sm_count(
@@ -252,15 +228,15 @@ def sm120_dsmem_split_enabled(
     default: bool = False,
     stream: object | None = None,
 ) -> bool:
-    """Return whether opt-in SM120 DSMEM cluster split-K should be enabled for ``device``.
+    """Return whether SM12x DSMEM cluster split-K should be enabled for ``device``.
 
     Requires ``num_splits in (2, 4, 8)``, SM120+ capability, driver support for
     ``CU_DEVICE_ATTRIBUTE_CLUSTER_LAUNCH``, and an active SM partition (including
-    any active green context) with at least ``num_splits`` SMs.  Default-on
-    gating is strictly restricted to qualified SM120 ``(12, 0)`` devices (not
-    untested SM121 ``(12, 1)``).  Callers MUST fold the returned boolean into
-    both the kernel constructor and its ``KernelCompileSpec`` / ``@program_cache``
-    key.
+    any active green context) with at least ``num_splits`` SMs.  Without an
+    explicit environment override, SM120 ``(12, 0)`` follows ``default``, while
+    SM121 ``(12, 1)`` enables ``SM120_DSMEM_AUTO_CLUSTER_SIZES`` ``(2, 4)`` by
+    default.  Callers MUST fold the returned boolean into both the kernel
+    constructor and its ``KernelCompileSpec`` / ``@program_cache`` key.
     """
     if not sm120_dsmem_cluster_feasible(device, num_splits=num_splits, stream=stream):
         return False
@@ -271,7 +247,10 @@ def sm120_dsmem_split_enabled(
     global_override = parse_pdl_env(os.environ.get("B12X_SM120_DSMEM_SPLIT"))
     if global_override is not None:
         return global_override
-    return bool(default) and get_sm_version(device) == 120
+    sm = get_sm_version(device)
+    if sm == 121:
+        return int(num_splits) in SM120_DSMEM_AUTO_CLUSTER_SIZES
+    return bool(default) and sm == 120
 
 
 def sm120_dsmem_occupancy_ok(
@@ -346,6 +325,34 @@ def estimate_dsmem_ctas_per_sm(
     return max(0, min(max_by_smem, max_by_regs))
 
 
+def sm120_dsmem_auto_requires_single_wave(
+    device: int | torch.device | str | None = None,
+    *,
+    stream: object | None = None,
+) -> bool:
+    """Return whether automatic DSMEM selection requires single-wave residency.
+
+    SM120 restricts automatic DSMEM to single-wave grids so multi-wave tail
+    scheduling does not offset the global-memory reduction savings. Full-device
+    SM121 (GB10, 48 SMs) allows multi-wave automatic DSMEM because its small SM
+    count places most split-K decode projections above one cluster wave while
+    DSMEM still removes global scratch traffic and flag-zero memsets;
+    partitioned SM121 green contexts (``active_sms < total_sms``) and non-CUDA
+    inputs retain the single-wave cap.
+    """
+    ordinal = _cuda_device_ordinal(device)
+    if ordinal is None:
+        return True
+    if get_sm_version(ordinal) != 121:
+        return True
+    active_sms = get_active_sm_count(ordinal, stream=stream)
+    try:
+        total_sms = int(torch.cuda.get_device_properties(ordinal).multi_processor_count)
+    except Exception:
+        return True
+    return total_sms <= 0 or active_sms < total_sms
+
+
 def sm120_dsmem_auto_enabled(
     device: int | torch.device | str | None,
     *,
@@ -373,9 +380,10 @@ def sm120_dsmem_auto_enabled(
     - Respects per-kernel ``max_rows_for_split4`` bounds (e.g. BF16 TC-GEMV
       caps ``split_k=4`` at ``max_rows <= 8``).
     - Requires real hardware cluster support and green-context SM feasibility.
-    - Bounds ``n_blocks`` to a single hardware cluster wave based on active SM
-      count and SMEM/register-bounded CTA occupancy (capped at SM120's 2
-      clustered CTAs/SM concurrency limit).
+    - Checks SMEM/register-bounded CTA occupancy (at least 1 CTA/SM), and when
+      :func:`sm120_dsmem_auto_requires_single_wave` is True (all SM120 devices
+      and partitioned SM121 green contexts) bounds ``n_blocks`` to a single
+      hardware cluster wave (capped at 2 clustered CTAs/SM).
     """
     split_k = int(split_k)
     n_blocks = int(n_blocks)
@@ -411,6 +419,8 @@ def sm120_dsmem_auto_enabled(
     )
     if ctas_per_sm < 1:
         return False
+    if not sm120_dsmem_auto_requires_single_wave(device, stream=stream):
+        return True
     active_sms = get_active_sm_count(device, stream=stream)
     effective_ctas_per_sm = min(ctas_per_sm, SM120_DSMEM_MAX_CLUSTER_CTAS_PER_SM)
     max_clusters_per_wave = (active_sms // split_k) * effective_ctas_per_sm
@@ -606,6 +616,7 @@ __all__ = [
     "get_active_sm_count",
     "query_cluster_occupancy",
     "sm120_dsmem_auto_enabled",
+    "sm120_dsmem_auto_requires_single_wave",
     "sm120_dsmem_cluster_feasible",
     "sm120_dsmem_context_key",
     "sm120_dsmem_occupancy_ok",

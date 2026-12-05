@@ -270,3 +270,124 @@ def test_fp8_page_offset_exceeds_signed_int32() -> None:
     torch.cuda.synchronize(device)
     torch.testing.assert_close(actual, expected, rtol=2e-2, atol=2e-2)
     torch.testing.assert_close(actual_lse, expected_lse, rtol=2e-5, atol=2e-5)
+
+
+@pytest.mark.parametrize(
+    "kv_dtype,head_dim,v_head_dim,window_size,cache_len",
+    [
+        (torch.bfloat16, 576, 512, 128, 200),
+        (FP8, 576, 512, 128, 200),
+        (FP8, 1088, 1024, 513, 600),
+    ],
+)
+@torch.inference_mode()
+def test_window_masked_v_ignores_out_of_window_and_token_zero_nans(
+    kv_dtype: torch.dtype,
+    head_dim: int,
+    v_head_dim: int,
+    window_size: int,
+    cache_len: int,
+) -> None:
+    """Poisoned out-of-window rows (left overhang + right safe_token=0) must not leak NaNs."""
+    device = require_b12x()
+    is_fp8 = kv_dtype == FP8
+    page_size = 128
+    table_width = (cache_len + page_size - 1) // page_size
+    num_pages = table_width + 1
+    vis_begin = cache_len - window_size
+    torch.manual_seed(20261201 + head_dim + (1 if is_fp8 else 0))
+
+    q = (torch.randn(1, 8, head_dim, device=device) * 0.2).to(kv_dtype)
+    cache = (torch.randn(num_pages, page_size, head_dim, device=device) * 0.2).to(
+        kv_dtype
+    )
+    # Start clean: zero every logical slot outside [vis_begin, cache_len).
+    for t in list(range(0, vis_begin)) + list(
+        range(cache_len, table_width * page_size)
+    ):
+        cache[t // page_size, t % page_size].view(torch.uint8).zero_()
+
+    page_table = torch.arange(table_width, dtype=torch.int32, device=device).unsqueeze(
+        0
+    )
+    cache_seqlens = torch.tensor([cache_len], dtype=torch.int32, device=device)
+    cu_seqlens_q = torch.tensor([0, 1], dtype=torch.int32, device=device)
+    output = torch.empty(1, 8, v_head_dim, dtype=torch.bfloat16, device=device)
+    q_scale = torch.tensor(1.0, dtype=torch.float32, device=device) if is_fp8 else None
+    kv_scale = torch.tensor(1.0, dtype=torch.float32, device=device) if is_fp8 else None
+
+    caps = dense_mla.Caps(
+        device=device,
+        mode="decode",
+        dtype=torch.bfloat16,
+        q_dtype=kv_dtype,
+        kv_dtype=kv_dtype,
+        num_q_heads=8,
+        page_size=page_size,
+        max_total_q=1,
+        max_batch=1,
+        max_cache_tokens=table_width * page_size,
+        max_page_table_width=table_width,
+        num_cache_pages=num_pages,
+        head_dim=head_dim,
+        v_head_dim=v_head_dim,
+        physical_record_width=head_dim,
+        window_size=window_size,
+        causal=True,
+    )
+    plan = dense_mla.plan(
+        caps,
+        invocation=dense_mla.invocation_from_tensors(
+            caps,
+            q=q,
+            kv_cache=cache,
+            output=output,
+            page_table=page_table,
+            cache_seqlens=cache_seqlens,
+            cu_seqlens_q=cu_seqlens_q,
+            kv_scale=kv_scale,
+            q_scale=q_scale,
+        ),
+    )
+    binding = _bind(
+        plan,
+        q=q,
+        kv_cache=cache,
+        output=output,
+        page_table=page_table,
+        cache_seqlens=cache_seqlens,
+        cu_seqlens_q=cu_seqlens_q,
+        kv_scale=kv_scale,
+        q_scale=q_scale,
+        sm_scale=SM_SCALE,
+    )
+
+    clean_out, clean_lse = dense_mla.run(binding=binding)
+    torch.cuda.synchronize(device)
+    clean_out = clean_out.clone()
+    clean_lse = clean_lse.clone()
+    assert bool(torch.isfinite(clean_out).all().item())
+
+    def _poison(tokens: list[int]) -> None:
+        for t in tokens:
+            row = cache[t // page_size, t % page_size]
+            if is_fp8:
+                row.view(torch.uint8).fill_(0x7F)
+            else:
+                row.view(torch.uint16).fill_(0x7FC0)
+
+    # Poison BOTH token 0 (hit by right-tail safe_token=0 clamp) and all
+    # pre-window tokens [0..vis_begin-1] (hit by left chunk overhang) + tail.
+    _poison(list(range(0, vis_begin)) + list(range(cache_len, table_width * page_size)))
+    poison_out, poison_lse = dense_mla.run(binding=binding)
+    torch.cuda.synchronize(device)
+    assert bool(torch.isfinite(poison_out).all().item())
+    assert bool(torch.isfinite(poison_lse).all().item())
+    assert torch.equal(poison_out, clean_out)
+    assert torch.equal(poison_lse, clean_lse)
+
+    # Positive control: poisoning one live in-window token must propagate NaN.
+    _poison([vis_begin])
+    ctrl_out, _ = dense_mla.run(binding=binding)
+    torch.cuda.synchronize(device)
+    assert bool(torch.isnan(ctrl_out).any().item())

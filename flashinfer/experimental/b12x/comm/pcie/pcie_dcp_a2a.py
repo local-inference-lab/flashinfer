@@ -373,6 +373,8 @@ class PCIeDCPA2A:
         owned_buffers: Optional[Sequence[_OwnedSharedBuffer]] = None,
         ext_module=None,
         stream_affine: bool = True,
+        threads: Optional[int] = None,
+        block_limit: Optional[int] = None,
     ) -> None:
         def normalize_and_validate():
             device_obj = _normalize_device(device)
@@ -506,6 +508,8 @@ class PCIeDCPA2A:
             owned_buffers=owned_buffers,
             ext_module=ext_module,
             stream_affine=stream_affine,
+            threads=threads,
+            block_limit=block_limit,
         )
 
         if self.device.type == "cuda":
@@ -571,6 +575,8 @@ class PCIeDCPA2A:
         owned_buffers: Optional[Sequence[_OwnedSharedBuffer]],
         ext_module,
         stream_affine: bool,
+        threads: Optional[int] = None,
+        block_limit: Optional[int] = None,
     ) -> None:
         self.rank = int(rank)
         self.world_size = int(world_size)
@@ -617,8 +623,14 @@ class PCIeDCPA2A:
         self._next_slot = 0
         self._device_slot_selection = False
         self._graph_base_slot = 0
-        self._threads_override = _env_int("B12X_PCIE_DCP_THREADS", 0)
-        self._block_limit_override = _env_int("B12X_PCIE_DCP_BLOCK_LIMIT", 0)
+        self._threads_override = (
+            _env_int("B12X_PCIE_DCP_THREADS", 0) if threads is None else int(threads)
+        )
+        self._block_limit_override = (
+            _env_int("B12X_PCIE_DCP_BLOCK_LIMIT", 0)
+            if block_limit is None
+            else int(block_limit)
+        )
         self._stream_affine = bool(stream_affine)
         self._owner_stream_key: Optional[int] = None
         self._closed = False
@@ -667,6 +679,8 @@ class PCIeDCPA2A:
         ext_module=None,
         ipc=None,
         stream_affine: bool = True,
+        threads: Optional[int] = None,
+        block_limit: Optional[int] = None,
     ) -> "PCIeDCPA2A":
         rank = dist.get_rank(group=exchange_group)
         world_size = dist.get_world_size(group=exchange_group)
@@ -778,6 +792,8 @@ class PCIeDCPA2A:
             owned_buffers=[slab],
             ext_module=ext_module,
             stream_affine=stream_affine,
+            threads=threads,
+            block_limit=block_limit,
         )
         runtime._signal_bytes = layout.signal_bytes
         runtime._exchange_chunks = layout.exchange_chunks
@@ -817,6 +833,8 @@ class PCIeDCPA2A:
         query_head_dim: Optional[int] = None,
         ext_module=None,
         stream_affine: bool = True,
+        threads: Optional[int] = None,
+        block_limit: Optional[int] = None,
     ) -> "PCIeDCPA2A":
         return cls.from_exchange_group(
             exchange_group=process_group,
@@ -827,6 +845,8 @@ class PCIeDCPA2A:
             query_head_dim=query_head_dim,
             ext_module=ext_module,
             stream_affine=stream_affine,
+            threads=threads,
+            block_limit=block_limit,
         )
 
     def all_gather_varlen(self, source, counts, *, out, plan):
@@ -1895,6 +1915,8 @@ class PCIeDCPA2APool:
         single_channel: bool = False,
         max_concurrent_channels: int = 1,
         channel_factory: Optional[Callable[[Optional[int]], PCIeDCPA2A]] = None,
+        threads: Optional[int] = None,
+        block_limit: Optional[int] = None,
     ) -> None:
         def normalize_and_validate():
             normalized_rank = int(rank)
@@ -1980,6 +2002,8 @@ class PCIeDCPA2APool:
         ) = normalized
         self.exchange_group = exchange_group
         self._legacy_ext_module = ext_module
+        self._threads_override = None if threads is None else int(threads)
+        self._block_limit_override = None if block_limit is None else int(block_limit)
         self.single_channel = bool(single_channel)
         self._channel_factory = channel_factory
         self._channels: dict[int, PCIeDCPA2A] = {}
@@ -2017,6 +2041,8 @@ class PCIeDCPA2APool:
         ext_module=None,
         single_channel: bool = False,
         max_concurrent_channels: int = 1,
+        threads: Optional[int] = None,
+        block_limit: Optional[int] = None,
     ) -> "PCIeDCPA2APool":
         return cls(
             rank=dist.get_rank(group=exchange_group),
@@ -2030,6 +2056,8 @@ class PCIeDCPA2APool:
             ext_module=ext_module,
             single_channel=single_channel,
             max_concurrent_channels=max_concurrent_channels,
+            threads=threads,
+            block_limit=block_limit,
         )
 
     @classmethod
@@ -2045,6 +2073,8 @@ class PCIeDCPA2APool:
         ext_module=None,
         single_channel: bool = False,
         max_concurrent_channels: int = 1,
+        threads: Optional[int] = None,
+        block_limit: Optional[int] = None,
     ) -> "PCIeDCPA2APool":
         return cls.from_exchange_group(
             exchange_group=process_group,
@@ -2056,6 +2086,8 @@ class PCIeDCPA2APool:
             ext_module=ext_module,
             single_channel=single_channel,
             max_concurrent_channels=max_concurrent_channels,
+            threads=threads,
+            block_limit=block_limit,
         )
 
     def _new_channel(self, stream_key: Optional[int]) -> PCIeDCPA2A:
@@ -2072,6 +2104,8 @@ class PCIeDCPA2APool:
                 query_head_dim=self.query_head_dim,
                 ext_module=self._legacy_ext_module,
                 stream_affine=not self.single_channel,
+                threads=self._threads_override,
+                block_limit=self._block_limit_override,
             )
         channel._bind_stream_key(stream_key)
         self._all_channels.append(channel)

@@ -158,7 +158,7 @@ def _validate(query, config, device):
             type(config.decode_tile_n) is not int
             or config.decode_tile_n not in (16, 32)
             or type(config.wo_a_split_k) is not int
-            or config.wo_a_split_k not in (1, 2)
+            or config.wo_a_split_k not in (1, 2, 4)
             or (query.group_width // 64) % config.wo_a_split_k != 0
             or type(config.wo_a_warps) is not int
             or config.wo_a_warps not in (4, 8)
@@ -219,15 +219,14 @@ def _parameters(query, device):
         and query.cos_sin_dtype == "float32"
     )
     a16_tiles = (16, 32) if query.max_tokens >= 17 else (16,)
-    a16_splits = (
-        (1, 2)
-        if (
-            a16_ok
-            and (query.group_width // 64) % 2 == 0
-            and query.groups * ((query.rank + 15) // 16) <= 192
-        )
-        else (1,)
-    )
+    a16_splits = [1]
+    if a16_ok and query.groups * ((query.rank + 15) // 16) <= 192:
+        for sk in (2, 4):
+            if (query.group_width // 64) % sk == 0 and (
+                sk == 2 or (device is not None and device.compute_capability == (12, 1))
+            ):
+                a16_splits.append(sk)
+    a16_splits = tuple(a16_splits)
     backends = ("mxfp8", "a16_tc_gemv") if a16_ok else ("mxfp8",)
     all_tiles = tuple(dict.fromkeys((*mxfp8_tiles, *(a16_tiles if a16_ok else ()))))
 
@@ -289,11 +288,11 @@ TUNING = TuningContract(
             binding=ParameterBinding.COMPILE,
         ),
         Knob(name="decode_tile_n", values=None, binding=ParameterBinding.COMPILE),
-        Knob(name="wo_a_split_k", values=(1, 2), binding=ParameterBinding.COMPILE),
+        Knob(name="wo_a_split_k", values=(1, 2, 4), binding=ParameterBinding.COMPILE),
         Knob(name="wo_a_warps", values=(4, 8), binding=ParameterBinding.COMPILE),
         Knob(name="wo_b_warps", values=(4, 8), binding=ParameterBinding.COMPILE),
     ),
-    candidate_contract_version=7,
+    candidate_contract_version=8,
     parameters=_parameters,
     materialize=lambda query, device, choice: WoProjectionConfig(**dict(choice)),
 )

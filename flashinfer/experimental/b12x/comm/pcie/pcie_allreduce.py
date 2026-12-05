@@ -190,10 +190,21 @@ class PCIeAllReduce:
         ipc=None,
         single_channel: bool = False,
         max_concurrent_channels: int = 1,
+        algorithm_override: Optional[str] = None,
+        hierarchical_deferred_consumption: Optional[bool] = None,
+        hierarchical_threads: Optional[int] = None,
     ) -> "PCIeAllReduce":
         world_size = dist.get_world_size(group=exchange_group)
         algorithm = _algorithm_for_world_size(world_size)
-        algorithm_override = _algorithm_override()
+        if algorithm_override is None:
+            algorithm_override = _algorithm_override()
+        else:
+            algorithm_override = str(algorithm_override).strip().lower()
+            if algorithm_override not in ("auto", "hierarchical", "island_rs"):
+                raise ValueError(
+                    "algorithm_override must be auto, hierarchical or island_rs, "
+                    f"got {algorithm_override!r}"
+                )
         qualify_direct = (
             world_size == 10 and single_channel and algorithm_override == "auto"
         )
@@ -248,6 +259,8 @@ class PCIeAllReduce:
                     max_elements=hierarchical_bytes // torch.bfloat16.itemsize,
                     ext_module=ext_module,
                     ipc=ipc,
+                    threads=hierarchical_threads,
+                    deferred_consumption=hierarchical_deferred_consumption,
                 )
             except BaseException:
                 if island_rs is not None:
@@ -355,6 +368,9 @@ class PCIeAllReduce:
         ext_module=None,
         single_channel: bool = False,
         max_concurrent_channels: int = 1,
+        algorithm_override: Optional[str] = None,
+        hierarchical_deferred_consumption: Optional[bool] = None,
+        hierarchical_threads: Optional[int] = None,
     ) -> "PCIeAllReduce":
         return cls.from_exchange_group(
             exchange_group=process_group,
@@ -367,7 +383,38 @@ class PCIeAllReduce:
             ext_module=ext_module,
             single_channel=single_channel,
             max_concurrent_channels=max_concurrent_channels,
+            algorithm_override=algorithm_override,
+            hierarchical_deferred_consumption=hierarchical_deferred_consumption,
+            hierarchical_threads=hierarchical_threads,
         )
+
+    @property
+    def island_rs(self) -> Any:
+        """Attached island reduce-scatter owner runtime, or None."""
+        return self._island_rs
+
+    @property
+    def algorithm_override(self) -> str:
+        """Resolved algorithm override ('auto', 'hierarchical', or 'island_rs')."""
+        return self._algorithm_override
+
+    @property
+    def supports_island_rs_row_shard(self) -> bool:
+        """Whether island reduce-scatter row sharding is active on this runtime."""
+        return (
+            self._island_rs is not None and self._algorithm_override != "hierarchical"
+        )
+
+    @property
+    def island_rs_max_bytes(self) -> int:
+        """Maximum BF16 byte payload supported by the attached island-RS runtime."""
+        return 0 if self._island_rs is None else int(self._island_rs.max_elements) * 2
+
+    def prepared_channel_for_stream(
+        self, stream: object = None, channel_id: Optional[str] = None
+    ) -> Any:
+        """Return the prepared underlying oneshot channel for ``stream`` / ``channel_id``."""
+        return self._runtime._prepared_channel_for_stream(stream, channel_id)
 
     @property
     def supports_all_peer_auxiliary(self) -> bool:

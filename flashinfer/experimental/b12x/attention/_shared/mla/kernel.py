@@ -2986,7 +2986,8 @@ def _sparse_mla_decode_grid_flat_launch(
         # v56: consumer-side SM120 PDL (use_pdl + griddepcontrol_wait/launch_dependents).
         # v57: coherent Q loads when consumer PDL is enabled (no ld.global.nc).
         # v58: synchronize CTA/math warps after epilogue stores before launch_dependents.
-        58,
+        # v59: L2::evict_first cache hint on cp.async.bulk KV payload gathers.
+        59,
         key_field(
             "latent_scale_identity",
             int(float(latent_scale) == 1.0 or bool(latent_scale_per_token)),

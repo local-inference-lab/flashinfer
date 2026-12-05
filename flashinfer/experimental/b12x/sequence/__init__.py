@@ -31,6 +31,10 @@ _OP_MODULES = (
     "engram",
     "embedding",
 )
+_LAZY_HELPERS: dict[str, tuple[str, str]] = {
+    "MappedHostAllocation": ("._shared.disk_table", "MappedHostAllocation"),
+    "tensor_from_pointer": ("._shared.disk_table", "_tensor_from_pointer"),
+}
 
 
 def __getattr__(name: str) -> Any:
@@ -38,11 +42,17 @@ def __getattr__(name: str) -> Any:
         module = importlib.import_module(f".{name}", __name__)
         globals()[name] = module
         return module
+    helper = _LAZY_HELPERS.get(name)
+    if helper is not None:
+        module_name, attr = helper
+        value = getattr(importlib.import_module(module_name, __name__), attr)
+        globals()[name] = value
+        return value
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def __dir__() -> list[str]:
-    return sorted(_OP_MODULES)
+    return sorted([*_OP_MODULES, *_LAZY_HELPERS])
 
 
-__all__ = list(_OP_MODULES)
+__all__ = [*_OP_MODULES, *_LAZY_HELPERS]

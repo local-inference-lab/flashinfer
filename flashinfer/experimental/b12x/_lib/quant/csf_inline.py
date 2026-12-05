@@ -2,22 +2,32 @@
 
 import cutlass
 import cutlass.cute as cute
-from cutlass.cutlass_dsl import Int32, Int64, Uint32
+from cutlass.cutlass_dsl import Int32, Int64, Uint32, Uint64
 
 from b12x._lib.intrinsics.packed import byte_perm
 from b12x._lib.intrinsics.memory import (
     cp_async4_shared_global,
+    cp_async4_shared_global_l2hint,
     cp_async_u32_shared_global,
+    cp_async_u32_shared_global_l2hint,
+    create_l2_evict_first_policy,
+    ld_shared_u16_zx_ordered,
+    ld_shared_v2_u32,
+    ld_shared_v4_u32,
     st_shared_u8,
     st_shared_v4_u32,
     ld_global_nc_u32,
+    ld_global_u32,
 )
 from b12x._lib.intrinsics.atomics import ld_shared_u32, st_shared_u32
 from b12x._lib.quant.csf_blocks import CompactBlockStoragePlane
 
 
+COMPACT_1BIT_SLOT_BYTES = 256
+
+
 class CsfInlineReader:
-    def __init__(self, geometry):
+    def __init__(self, geometry, *, coherent: bool = False):
         if len(geometry) != 11 or geometry[3] != 9:
             raise ValueError(
                 "Inline CSF requires native codes and compact group records"
@@ -25,6 +35,13 @@ class CsfInlineReader:
         self.plane = CompactBlockStoragePlane(geometry)
         self.plane.shared_exceptions = True
         self.expert_bytes = self.plane.rows * self.plane.columns
+        self.coherent = bool(coherent)
+
+    @cute.jit
+    def _ld_u32(self, addr: Int64) -> Uint32:
+        if cutlass.const_expr(self.coherent):
+            return ld_global_u32(addr)
+        return ld_global_nc_u32(addr)
 
     @cute.jit
     def stage_native(self, storage, offset, target, lane):
@@ -77,7 +94,9 @@ class CsfInlineReader:
             column = lane + Int32(chunk * 32)
             if column < Int32(groups):
                 group = row_group * Int32(groups) + column
-                first, end = self.plane.group_record_bounds(storage, expert, group)
+                first, end = self.plane.group_record_bounds(
+                    storage, expert, group, coherent=self.coherent
+                )
                 bounds[chunk, 0] = first
                 bounds[chunk, 1] = end
         return bounds
@@ -92,8 +111,716 @@ class CsfInlineReader:
             offset = Int64(self.plane.storage.bases) + (
                 expert * Int32(self.plane.storage.rows) + row
             ).to(Int64)
-            word = ld_global_nc_u32((storage + offset).toint())
+            word = self._ld_u32((storage + offset).toint().to(Int64))
         return word
+
+    @property
+    def compact_1bit_bounds_bytes(self) -> int:
+        """Aligned SMEM bytes to cache one row group's (first, end) bounds + 8B value_offset."""
+        return ((self.plane.storage.column_groups * 8 + 8 + 15) // 16) * 16
+
+    @property
+    def compact_1bit_vo_offset(self) -> int:
+        """8-byte aligned offset of cached value_offset inside bounds_smem."""
+        return self.plane.storage.column_groups * 8
+
+    @cute.jit
+    def prefetch_column_bounds_smem(
+        self,
+        storage,
+        source_expert,
+        row_group,
+        dst_smem,
+        tid,
+        *,
+        num_threads: cutlass.Constexpr = 32,
+        sync_warp_after: cutlass.Constexpr = False,
+    ):
+        """Cache one row group's (first, end) bounds and value_offset in SMEM.
+
+        Supports 32-thread (1-warp) or 64-thread (2-warp) cooperative prefetch.
+        All chunk global loads are issued into registers before SMEM stores so
+        multi-chunk geometries (e.g. K=5120, 40 column groups) overlap in flight.
+        The CTA sync_threads before the first decode publishes all writes.
+        """
+        storage = cute.recast_ptr(storage, dtype=cutlass.Uint8)
+        groups = self.plane.storage.column_groups
+        n_chunks = (groups + num_threads - 1) // num_threads
+        if tid < Int32(num_threads):
+            firsts = cute.make_rmem_tensor((n_chunks,), Uint32)
+            ends = cute.make_rmem_tensor((n_chunks,), Uint32)
+            for chunk in cutlass.range_constexpr(n_chunks):
+                col = tid + Int32(chunk * num_threads)
+                if col < Int32(groups):
+                    group = row_group * Int32(groups) + col
+                    f, e = self.plane.group_record_bounds(
+                        storage, source_expert, group, coherent=self.coherent
+                    )
+                    firsts[chunk] = f
+                    ends[chunk] = e
+            vo_u64 = Uint64(0)
+            if tid == Int32(31):
+                vo_u64 = self.plane.group_value_offset(
+                    storage, coherent=self.coherent
+                ).to(Uint64)
+            for chunk in cutlass.range_constexpr(n_chunks):
+                col = tid + Int32(chunk * num_threads)
+                if col < Int32(groups):
+                    st_shared_u32(dst_smem + (col << Int32(3)), firsts[chunk])
+                    st_shared_u32(dst_smem + (col << Int32(3)) + Int32(4), ends[chunk])
+            if tid == Int32(31):
+                st_shared_u32(
+                    dst_smem + Int32(self.compact_1bit_vo_offset),
+                    (vo_u64 & Uint64(0xFFFFFFFF)).to(Uint32),
+                )
+                st_shared_u32(
+                    dst_smem + Int32(self.compact_1bit_vo_offset + 4),
+                    (vo_u64 >> Uint64(32)).to(Uint32),
+                )
+            if cutlass.const_expr(sync_warp_after):
+                if tid < Int32(32):
+                    cute.arch.sync_warp()
+
+    @cute.jit
+    def load_lane_bases_packed(
+        self,
+        storage,
+        source_expert,
+        row_group,
+        r0,
+        *,
+        row_stride: cutlass.Constexpr,
+        n_fragments: cutlass.Constexpr,
+    ):
+        """Load this lane's invariant row base bytes into one packed Uint32."""
+        storage = cute.recast_ptr(storage, dtype=cutlass.Uint8)
+        row_base = row_group * Int32(128)
+        nr = cutlass.min(Int32(128), Int32(self.plane.storage.rows) - row_base)
+        expert_base = Int64(self.plane.storage.bases) + (
+            source_expert * Int32(self.plane.storage.rows) + row_base
+        ).to(Int64)
+        packed = Uint32(0)
+        for nt in cutlass.range_constexpr(n_fragments):
+            r = r0 + Int32(nt * row_stride)
+            if r < nr:
+                aligned = (r >> Int32(2)) << Int32(2)
+                w = self._ld_u32(
+                    (storage + expert_base + aligned.to(Int64)).toint().to(Int64)
+                )
+                b = (w >> ((r & Int32(3)) << Int32(3)).to(Uint32)) & Uint32(255)
+                packed = packed | (b << Uint32(nt * 8))
+        return packed
+
+    @cute.jit
+    def load_lane_pair_bases_packed(
+        self,
+        storage,
+        gate_expert,
+        up_expert,
+        row_group,
+        r0,
+        *,
+        row_stride: cutlass.Constexpr,
+    ):
+        """Pack 2 gate + 2 up row bases for one lane into a single Uint32."""
+        storage = cute.recast_ptr(storage, dtype=cutlass.Uint8)
+        row_base = row_group * Int32(128)
+        nr = cutlass.min(Int32(128), Int32(self.plane.storage.rows) - row_base)
+        gate_base = Int64(self.plane.storage.bases) + (
+            gate_expert * Int32(self.plane.storage.rows) + row_base
+        ).to(Int64)
+        up_base = Int64(self.plane.storage.bases) + (
+            up_expert * Int32(self.plane.storage.rows) + row_base
+        ).to(Int64)
+        packed = Uint32(0)
+        for nt in cutlass.range_constexpr(2):
+            r = r0 + Int32(nt * row_stride)
+            if r < nr:
+                aligned = (r >> Int32(2)) << Int32(2)
+                sh = ((r & Int32(3)) << Int32(3)).to(Uint32)
+                gb = (
+                    self._ld_u32(
+                        (storage + gate_base + aligned.to(Int64)).toint().to(Int64)
+                    )
+                    >> sh
+                ) & Uint32(255)
+                ub = (
+                    self._ld_u32(
+                        (storage + up_base + aligned.to(Int64)).toint().to(Int64)
+                    )
+                    >> sh
+                ) & Uint32(255)
+                packed = packed | (gb << Uint32(nt * 8)) | (ub << Uint32((nt + 2) * 8))
+        return packed
+
+    @cute.jit
+    def stage_compact_1bit_codes(
+        self,
+        storage,
+        expert,
+        target_addr,
+        lane,
+        coordinates,
+        *,
+        half_idx=None,
+        l2_policy=None,
+    ):
+        """Issue 1-bit code cp.async copies immediately with zero bounds dependency."""
+        assert self.plane.destination == 3 and self.plane.storage.bits == 1
+        storage = cute.recast_ptr(storage, dtype=cutlass.Uint8)
+        section, row_group, column_group = coordinates
+        source_expert = expert * Int32(self.plane.sections) + section
+        if cutlass.const_expr(self.plane.storage.rows % 128 == 0):
+            nr = Int32(128)
+        else:
+            nr = cutlass.min(
+                Int32(128), Int32(self.plane.storage.rows) - row_group * Int32(128)
+            )
+        if cutlass.const_expr(self.plane.columns % 4 == 0):
+            nc = Int32(4)
+        else:
+            nc = cutlass.min(
+                Int32(4), Int32(self.plane.columns) - column_group * Int32(4)
+            )
+        codes = (
+            Int64(self.plane.storage.codes)
+            + source_expert.to(Int64) * Int64(self.plane.storage.code_bytes)
+            + row_group.to(Int64) * Int64(128 * self.plane.columns // 8)
+            + ((column_group * nr).to(Int64) >> Int64(1))
+        )
+        if cutlass.const_expr(half_idx is not None):
+            if lane < Int32(2):
+                src = (
+                    storage
+                    + codes
+                    + (half_idx << Int32(5)).to(Int64)
+                    + (lane << Int32(4)).to(Int64)
+                ).toint()
+                dst = target_addr + (lane << Int32(4))
+                if cutlass.const_expr(l2_policy is not None):
+                    cp_async4_shared_global_l2hint(dst, src, l2_policy)
+                else:
+                    cp_async4_shared_global(dst, src)
+        else:
+            code_bytes = (nr * nc) >> Int32(3)
+            if cutlass.const_expr(
+                self.plane.storage.rows % 64 == 0 and self.plane.columns % 2 == 0
+            ):
+                if lane < Int32(4) and (lane << Int32(4)) < code_bytes:
+                    src = (storage + codes + (lane << Int32(4)).to(Int64)).toint()
+                    dst = target_addr + (lane << Int32(4))
+                    if cutlass.const_expr(l2_policy is not None):
+                        cp_async4_shared_global_l2hint(dst, src, l2_policy)
+                    else:
+                        cp_async4_shared_global(dst, src)
+            else:
+                if lane < Int32(16) and (lane << Int32(2)) < code_bytes:
+                    src = (storage + codes + (lane << Int32(2)).to(Int64)).toint()
+                    dst = target_addr + (lane << Int32(2))
+                    if cutlass.const_expr(l2_policy is not None):
+                        cp_async_u32_shared_global_l2hint(dst, src, l2_policy)
+                    else:
+                        cp_async_u32_shared_global(dst, src)
+
+    @cute.jit
+    def stage_compact_1bit_exceptions(
+        self,
+        storage,
+        target_addr,
+        lane,
+        column_group,
+        *,
+        bounds_smem,
+        l2_policy=None,
+        first_end=None,
+    ):
+        """Zero-STS staging of sparse exception positions and values when first < end."""
+        assert self.plane.destination == 3 and self.plane.storage.bits == 1
+        storage = cute.recast_ptr(storage, dtype=cutlass.Uint8)
+        if cutlass.const_expr(first_end is not None):
+            first, end = first_end
+        else:
+            first, end = ld_shared_v2_u32(bounds_smem + (column_group << Int32(3)))
+        if first < end:
+            vo_lo, vo_hi = ld_shared_v2_u32(
+                bounds_smem + Int32(self.compact_1bit_vo_offset)
+            )
+            vo = ((vo_hi.to(Uint64) << Uint64(32)) | vo_lo.to(Uint64)).to(Int64)
+            value_start = vo + first.to(Int64)
+            count = cutlass.min(end - first, Uint32(32))
+            if lane < Int32(17) and (lane.to(Uint32) << Uint32(1)) < count + (
+                first & Uint32(1)
+            ):
+                src_p = (
+                    storage
+                    + Int64(self.plane.storage.source_records)
+                    + ((first & ~Uint32(1)).to(Int64) << Int64(1))
+                    + (lane.to(Int64) << Int64(2))
+                ).toint()
+                dst_p = target_addr + Int32(64) + (lane << Int32(2))
+                if cutlass.const_expr(l2_policy is not None):
+                    cp_async_u32_shared_global_l2hint(dst_p, src_p, l2_policy)
+                else:
+                    cp_async_u32_shared_global(dst_p, src_p)
+            if lane < Int32(9) and (lane.to(Uint32) << Uint32(2)) < count + (
+                value_start & Int64(3)
+            ):
+                src_v = (
+                    storage + (value_start & ~Int64(3)) + (lane.to(Int64) << Int64(2))
+                ).toint()
+                dst_v = target_addr + Int32(132) + (lane << Int32(2))
+                if cutlass.const_expr(l2_policy is not None):
+                    cp_async_u32_shared_global_l2hint(dst_v, src_v, l2_policy)
+                else:
+                    cp_async_u32_shared_global(dst_v, src_v)
+
+    @cute.jit
+    def stage_compact_1bit(
+        self,
+        storage,
+        expert,
+        target_addr,
+        lane,
+        coordinates,
+        *,
+        bounds_smem,
+        half_idx=None,
+        l2_policy=None,
+    ):
+        """Zero-STS staging of 1-bit codes and sparse exceptions into a 256-byte slot.
+
+        Layout (16-byte aligned, <= 168 B used inside 256 B aligned slot):
+          [0..63]    1-bit codes (32 B when half_idx is set, else nr*nc/8 <= 64 B)
+          [64..131]  up to 32 exception positions (17 x u32, only staged if first < end)
+          [132..167] up to 32 exception values (9 x u32, only staged if first < end)
+        """
+        # Issue bounds LDS before code staging so its latency overlaps code address
+        # arithmetic and LDGSTS before the exception branch tests first < end.
+        first, end = ld_shared_v2_u32(bounds_smem + (coordinates[2] << Int32(3)))
+        self.stage_compact_1bit_codes(
+            storage,
+            expert,
+            target_addr,
+            lane,
+            coordinates,
+            half_idx=half_idx,
+            l2_policy=l2_policy,
+        )
+        self.stage_compact_1bit_exceptions(
+            storage,
+            target_addr,
+            lane,
+            coordinates[2],
+            bounds_smem=bounds_smem,
+            l2_policy=l2_policy,
+            first_end=(first, end),
+        )
+
+    @cute.jit
+    def _patch_compact_1bit_exceptions(
+        self,
+        storage,
+        slot,
+        vo_bounds_smem,
+        first,
+        end,
+        r0,
+        dst_words,
+        *,
+        nc,
+        nc_always_4: cutlass.Constexpr,
+        nc_always_even: cutlass.Constexpr,
+        row_stride: cutlass.Constexpr,
+        n_fragments: cutlass.Constexpr,
+    ):
+        """Patch register-held scale words with staged (<=32) and overflow (>32) exceptions."""
+        staged_count = cutlass.min(end - first, Uint32(32)).to(Int32)
+        pos_align = (first & Uint32(1)).to(Int32)
+        match_mask = (n_fragments - 1) * row_stride
+        for idx in cutlass.range(staged_count, unroll=1):
+            pos = ld_shared_u16_zx_ordered(
+                slot + Int32(64) + ((pos_align + idx) << Int32(1))
+            ).to(Int32)
+            if cutlass.const_expr(nc_always_4):
+                erow = pos >> Int32(2)
+                ecol = pos & Int32(3)
+            elif cutlass.const_expr(nc_always_even):
+                erow = pos >> Int32(1)
+                ecol = pos & Int32(1)
+                if nc == Int32(4):
+                    erow = pos >> Int32(2)
+                    ecol = pos & Int32(3)
+            else:
+                erow = Int32(0)
+                ecol = Int32(0)
+                if nc == Int32(4):
+                    erow = pos >> Int32(2)
+                    ecol = pos & Int32(3)
+                elif nc == Int32(2):
+                    erow = pos >> Int32(1)
+                    ecol = pos & Int32(1)
+                elif nc > Int32(0):
+                    erow = pos // nc
+                    ecol = pos % nc
+            diff = erow - r0
+            if (diff & ~Int32(match_mask)) == Int32(0):
+                vo_lo = ld_shared_u32(
+                    vo_bounds_smem + Int32(self.compact_1bit_vo_offset)
+                )
+                v = ((vo_lo + first) & Uint32(3)).to(Int32) + idx
+                val = (
+                    ld_shared_u32(slot + Int32(132) + ((v >> Int32(2)) << Int32(2)))
+                    >> ((v & Int32(3)) << Int32(3)).to(Uint32)
+                ) & Uint32(255)
+                sh = (ecol << Int32(3)).to(Uint32)
+                clear_mask = ~(Uint32(0xFF) << sh)
+                ins = val << sh
+                for nt in cutlass.range_constexpr(n_fragments):
+                    if diff == Int32(nt * row_stride):
+                        dst_words[nt] = (dst_words[nt] & clear_mask) | ins
+        if first + Uint32(32) < end:
+            vo_lo2, vo_hi2 = ld_shared_v2_u32(
+                vo_bounds_smem + Int32(self.compact_1bit_vo_offset)
+            )
+            vo = ((vo_hi2.to(Uint64) << Uint64(32)) | vo_lo2.to(Uint64)).to(Int64)
+            overflow = (end - first - Uint32(32)).to(Int32)
+            for tail in cutlass.range(overflow, unroll=1):
+                entry = first + Uint32(32) + tail.to(Uint32)
+                pos, val_u8 = self.plane.load_group_record(
+                    storage, entry, vo, coherent=self.coherent
+                )
+                if cutlass.const_expr(nc_always_4):
+                    erow = pos >> Int32(2)
+                    ecol = pos & Int32(3)
+                elif cutlass.const_expr(nc_always_even):
+                    erow = pos >> Int32(1)
+                    ecol = pos & Int32(1)
+                    if nc == Int32(4):
+                        erow = pos >> Int32(2)
+                        ecol = pos & Int32(3)
+                else:
+                    erow = Int32(0)
+                    ecol = Int32(0)
+                    if nc == Int32(4):
+                        erow = pos >> Int32(2)
+                        ecol = pos & Int32(3)
+                    elif nc == Int32(2):
+                        erow = pos >> Int32(1)
+                        ecol = pos & Int32(1)
+                    elif nc > Int32(0):
+                        erow = pos // nc
+                        ecol = pos % nc
+                diff = erow - r0
+                if (diff & ~Int32(match_mask)) == Int32(0):
+                    sh = (ecol << Int32(3)).to(Uint32)
+                    clear_mask = ~(Uint32(0xFF) << sh)
+                    ins = val_u8.to(Uint32) << sh
+                    for nt in cutlass.range_constexpr(n_fragments):
+                        if diff == Int32(nt * row_stride):
+                            dst_words[nt] = (dst_words[nt] & clear_mask) | ins
+
+    @cute.jit
+    def decode_compact_1bit_words(
+        self,
+        storage,
+        slot,
+        bounds_smem,
+        column_group,
+        bases_packed,
+        r0,
+        dst_words,
+        *,
+        row_stride: cutlass.Constexpr,
+        n_fragments: cutlass.Constexpr,
+        half_offset=None,
+        nr=None,
+        base_byte_offset: cutlass.Constexpr = 0,
+        aligned_v4_codes: cutlass.Constexpr = False,
+        aligned_v2_codes: cutlass.Constexpr = False,
+        hoist_bounds: cutlass.Constexpr = True,
+    ):
+        """Reconstruct a lane's scale words directly in registers without SMEM scratch or sync."""
+        assert self.plane.destination == 3 and self.plane.storage.bits == 1
+        assert (
+            n_fragments in (1, 2, 4)
+            and row_stride > 0
+            and (row_stride & (row_stride - 1)) == 0
+        )
+        storage = cute.recast_ptr(storage, dtype=cutlass.Uint8)
+        local_r0 = (
+            r0 - half_offset if cutlass.const_expr(half_offset is not None) else r0
+        )
+        nc_always_4 = self.plane.columns % 4 == 0
+        nc_always_even = self.plane.columns % 2 == 0
+        nc = (
+            Int32(4)
+            if cutlass.const_expr(nc_always_4)
+            else cutlass.min(
+                Int32(4), Int32(self.plane.columns) - column_group * Int32(4)
+            )
+        )
+
+        # Issue bounds LDS before code LDS when register headroom permits so both
+        # overlap in flight; register-tight kernels set hoist_bounds=False.
+        first, end = Uint32(0), Uint32(0)
+        if cutlass.const_expr(hoist_bounds):
+            first, end = ld_shared_v2_u32(bounds_smem + (column_group << Int32(3)))
+        if cutlass.const_expr(nc_always_4):
+            nibble_shift = ((local_r0 & Int32(7)) << Int32(2)).to(Uint32)
+            base_word_idx = local_r0 >> Int32(3)
+            if cutlass.const_expr(
+                aligned_v4_codes and n_fragments == 4 and row_stride == 8
+            ):
+                c0, c1, c2, c3 = ld_shared_v4_u32(slot + (base_word_idx << Int32(2)))
+                code_arr = (c0, c1, c2, c3)
+                for nt in cutlass.range_constexpr(4):
+                    nib = (code_arr[nt] >> nibble_shift) & Uint32(15)
+                    off = (nib * Uint32(0x00204081)) & Uint32(0x01010101)
+                    b_sel = (base_byte_offset + nt) * 0x1111
+                    w = byte_perm(bases_packed, Uint32(0), Int32(b_sel)) + off
+                    if cutlass.const_expr(nr is not None):
+                        if r0 + Int32(nt * row_stride) >= nr:
+                            w = Uint32(0)
+                    dst_words[nt] = w
+            elif cutlass.const_expr(
+                aligned_v2_codes and n_fragments == 2 and row_stride == 8
+            ):
+                c0, c1 = ld_shared_v2_u32(slot + (base_word_idx << Int32(2)))
+                code_arr = (c0, c1)
+                for nt in cutlass.range_constexpr(2):
+                    nib = (code_arr[nt] >> nibble_shift) & Uint32(15)
+                    off = (nib * Uint32(0x00204081)) & Uint32(0x01010101)
+                    b_sel = (base_byte_offset + nt) * 0x1111
+                    w = byte_perm(bases_packed, Uint32(0), Int32(b_sel)) + off
+                    if cutlass.const_expr(nr is not None):
+                        if r0 + Int32(nt * row_stride) >= nr:
+                            w = Uint32(0)
+                    dst_words[nt] = w
+            else:
+                for nt in cutlass.range_constexpr(n_fragments):
+                    cword = ld_shared_u32(
+                        slot
+                        + ((base_word_idx + Int32(nt * (row_stride // 8))) << Int32(2))
+                    )
+                    nib = (cword >> nibble_shift) & Uint32(15)
+                    off = (nib * Uint32(0x00204081)) & Uint32(0x01010101)
+                    b_sel = (base_byte_offset + nt) * 0x1111
+                    w = byte_perm(bases_packed, Uint32(0), Int32(b_sel)) + off
+                    if cutlass.const_expr(nr is not None):
+                        if r0 + Int32(nt * row_stride) >= nr:
+                            w = Uint32(0)
+                    dst_words[nt] = w
+        else:
+            if nc == Int32(4):
+                nibble_shift = ((local_r0 & Int32(7)) << Int32(2)).to(Uint32)
+                base_word_idx = local_r0 >> Int32(3)
+                if cutlass.const_expr(
+                    aligned_v4_codes and n_fragments == 4 and row_stride == 8
+                ):
+                    c0, c1, c2, c3 = ld_shared_v4_u32(
+                        slot + (base_word_idx << Int32(2))
+                    )
+                    code_arr = (c0, c1, c2, c3)
+                    for nt in cutlass.range_constexpr(4):
+                        nib = (code_arr[nt] >> nibble_shift) & Uint32(15)
+                        off = (nib * Uint32(0x00204081)) & Uint32(0x01010101)
+                        b_sel = (base_byte_offset + nt) * 0x1111
+                        w = byte_perm(bases_packed, Uint32(0), Int32(b_sel)) + off
+                        if cutlass.const_expr(nr is not None):
+                            if r0 + Int32(nt * row_stride) >= nr:
+                                w = Uint32(0)
+                        dst_words[nt] = w
+                else:
+                    for nt in cutlass.range_constexpr(n_fragments):
+                        cword = ld_shared_u32(
+                            slot
+                            + (
+                                (base_word_idx + Int32(nt * (row_stride // 8)))
+                                << Int32(2)
+                            )
+                        )
+                        nib = (cword >> nibble_shift) & Uint32(15)
+                        off = (nib * Uint32(0x00204081)) & Uint32(0x01010101)
+                        b_sel = (base_byte_offset + nt) * 0x1111
+                        w = byte_perm(bases_packed, Uint32(0), Int32(b_sel)) + off
+                        if cutlass.const_expr(nr is not None):
+                            if r0 + Int32(nt * row_stride) >= nr:
+                                w = Uint32(0)
+                        dst_words[nt] = w
+            elif nc == Int32(2):
+                if cutlass.const_expr(
+                    aligned_v4_codes and n_fragments == 4 and row_stride == 8
+                ):
+                    lo, hi = ld_shared_v2_u32(
+                        slot + ((local_r0 >> Int32(4)) << Int32(2))
+                    )
+                    q_shift = ((local_r0 & Int32(7)) << Int32(1)).to(Uint32)
+                    c_arr = (
+                        (lo >> q_shift) & Uint32(3),
+                        (lo >> (q_shift + Uint32(16))) & Uint32(3),
+                        (hi >> q_shift) & Uint32(3),
+                        (hi >> (q_shift + Uint32(16))) & Uint32(3),
+                    )
+                    for nt in cutlass.range_constexpr(4):
+                        off = (c_arr[nt] * Uint32(0x00204081)) & Uint32(0x01010101)
+                        b_sel = 0x4400 + (base_byte_offset + nt) * 0x0011
+                        w = byte_perm(bases_packed, Uint32(0), Int32(b_sel)) + off
+                        if cutlass.const_expr(nr is not None):
+                            if r0 + Int32(nt * row_stride) >= nr:
+                                w = Uint32(0)
+                        dst_words[nt] = w
+                else:
+                    for nt in cutlass.range_constexpr(n_fragments):
+                        lr = local_r0 + Int32(nt * row_stride)
+                        cword = ld_shared_u32(slot + ((lr >> Int32(4)) << Int32(2)))
+                        c2 = (
+                            cword >> ((lr & Int32(15)) << Int32(1)).to(Uint32)
+                        ) & Uint32(3)
+                        off = (c2 * Uint32(0x00204081)) & Uint32(0x01010101)
+                        b_sel = 0x4400 + (base_byte_offset + nt) * 0x0011
+                        w = byte_perm(bases_packed, Uint32(0), Int32(b_sel)) + off
+                        if cutlass.const_expr(nr is not None):
+                            if r0 + Int32(nt * row_stride) >= nr:
+                                w = Uint32(0)
+                        dst_words[nt] = w
+            elif cutlass.const_expr(nc_always_even):
+                for nt in cutlass.range_constexpr(n_fragments):
+                    dst_words[nt] = Uint32(0)
+            else:
+                for nt in cutlass.range_constexpr(n_fragments):
+                    w = Uint32(0)
+                    if nc > Int32(0):
+                        lr = local_r0 + Int32(nt * row_stride)
+                        field = lr * nc
+                        shift = field & Int32(31)
+                        codes = ld_shared_u32(
+                            slot + ((field >> Int32(5)) << Int32(2))
+                        ) >> shift.to(Uint32)
+                        if shift + nc > Int32(32):
+                            codes = codes | (
+                                ld_shared_u32(
+                                    slot + ((field >> Int32(5)) << Int32(2)) + Int32(4)
+                                )
+                                << (Int32(32) - shift).to(Uint32)
+                            )
+                        codes = codes & ((Uint32(1) << nc.to(Uint32)) - Uint32(1))
+                        off = (codes * Uint32(0x00204081)) & Uint32(0x01010101)
+                        b_byte = (
+                            bases_packed >> Uint32((base_byte_offset + nt) * 8)
+                        ) & Uint32(255)
+                        w = (
+                            b_byte
+                            * (
+                                Uint32(0x01010101)
+                                >> ((Int32(4) - nc) * Int32(8)).to(Uint32)
+                            )
+                            + off
+                        )
+                        if cutlass.const_expr(nr is not None):
+                            if r0 + Int32(nt * row_stride) >= nr:
+                                w = Uint32(0)
+                    dst_words[nt] = w
+
+        if cutlass.const_expr(not hoist_bounds):
+            first, end = ld_shared_v2_u32(bounds_smem + (column_group << Int32(3)))
+        if first < end:
+            self._patch_compact_1bit_exceptions(
+                storage,
+                slot,
+                bounds_smem,
+                first,
+                end,
+                r0,
+                dst_words,
+                nc=nc,
+                nc_always_4=nc_always_4,
+                nc_always_even=nc_always_even,
+                row_stride=row_stride,
+                n_fragments=n_fragments,
+            )
+
+    @cute.jit
+    def decode_compact_1bit_pair_words(
+        self,
+        storage,
+        gate_slot,
+        up_slot,
+        gate_bounds_smem,
+        column_group,
+        pair_bases_packed,
+        local_r0,
+        half_offset,
+        gate_words,
+        up_words,
+    ):
+        """Interleaved 1-bit decode for N64 Phase1 gate+up pair (2 rows each, stride 8)."""
+        assert (
+            self.plane.destination == 3
+            and self.plane.storage.bits == 1
+            and self.plane.columns % 4 == 0
+        )
+        storage = cute.recast_ptr(storage, dtype=cutlass.Uint8)
+        up_bounds_smem = gate_bounds_smem + Int32(self.compact_1bit_bounds_bytes)
+        nibble_shift = ((local_r0 & Int32(7)) << Int32(2)).to(Uint32)
+        code_byte_off = (local_r0 >> Int32(3)) << Int32(2)
+
+        # Issue all 4 LDS.64 loads back-to-back to maximize LSU ILP.
+        gc0, gc1 = ld_shared_v2_u32(gate_slot + code_byte_off)
+        uc0, uc1 = ld_shared_v2_u32(up_slot + code_byte_off)
+        gf, ge = ld_shared_v2_u32(gate_bounds_smem + (column_group << Int32(3)))
+        uf, ue = ld_shared_v2_u32(up_bounds_smem + (column_group << Int32(3)))
+
+        gn0 = (gc0 >> nibble_shift) & Uint32(15)
+        gn1 = (gc1 >> nibble_shift) & Uint32(15)
+        un0 = (uc0 >> nibble_shift) & Uint32(15)
+        un1 = (uc1 >> nibble_shift) & Uint32(15)
+
+        gate_words[0] = byte_perm(pair_bases_packed, Uint32(0), Int32(0x0000)) + (
+            (gn0 * Uint32(0x00204081)) & Uint32(0x01010101)
+        )
+        gate_words[1] = byte_perm(pair_bases_packed, Uint32(0), Int32(0x1111)) + (
+            (gn1 * Uint32(0x00204081)) & Uint32(0x01010101)
+        )
+        up_words[0] = byte_perm(pair_bases_packed, Uint32(0), Int32(0x2222)) + (
+            (un0 * Uint32(0x00204081)) & Uint32(0x01010101)
+        )
+        up_words[1] = byte_perm(pair_bases_packed, Uint32(0), Int32(0x3333)) + (
+            (un1 * Uint32(0x00204081)) & Uint32(0x01010101)
+        )
+
+        # Cold non-unrolled staged exception patcher; direct gf/uf branches avoid loop overhead.
+        if ((ge - gf) | (ue - uf)) != Uint32(0):
+            r0 = half_offset + local_r0
+            if gf < ge:
+                self._patch_compact_1bit_exceptions(
+                    storage,
+                    gate_slot,
+                    gate_bounds_smem,
+                    gf,
+                    ge,
+                    r0,
+                    gate_words,
+                    nc=Int32(4),
+                    nc_always_4=True,
+                    nc_always_even=True,
+                    row_stride=8,
+                    n_fragments=2,
+                )
+            if uf < ue:
+                self._patch_compact_1bit_exceptions(
+                    storage,
+                    up_slot,
+                    gate_bounds_smem,
+                    uf,
+                    ue,
+                    r0,
+                    up_words,
+                    nc=Int32(4),
+                    nc_always_4=True,
+                    nc_always_even=True,
+                    row_stride=8,
+                    n_fragments=2,
+                )
 
     @cute.jit
     def expand_warp_rows(self, storage, slot, rows, warp, lane, value_offset=None):
@@ -184,11 +911,13 @@ class CsfInlineReader:
             vo = (
                 value_offset
                 if cutlass.const_expr(value_offset is not None)
-                else self.plane.group_value_offset(storage)
+                else self.plane.group_value_offset(storage, coherent=self.coherent)
             )
             entry = first + Uint32(32) + lane.to(Uint32)
             while entry < end:
-                position, value = self.plane.load_group_record(storage, entry, vo)
+                position, value = self.plane.load_group_record(
+                    storage, entry, vo, coherent=self.coherent
+                )
                 erow = position >> Int32(2)
                 ecol = position & Int32(3)
                 if nc != Int32(4):
@@ -275,11 +1004,13 @@ class CsfInlineReader:
                 vo = (
                     value_offset
                     if cutlass.const_expr(value_offset is not None)
-                    else self.plane.group_value_offset(storage)
+                    else self.plane.group_value_offset(storage, coherent=self.coherent)
                 )
                 entry = first + Uint32(32) + lane.to(Uint32)
                 while entry < end:
-                    position, value = self.plane.load_group_record(storage, entry, vo)
+                    position, value = self.plane.load_group_record(
+                        storage, entry, vo, coherent=self.coherent
+                    )
                     erow = position >> Int32(2)
                     ecol = position & Int32(3)
                     local_r = erow - row_start
@@ -300,6 +1031,7 @@ class CsfInlineReader:
         value_offset=None,
         base_word=None,
         coordinates=None,
+        l2_policy=None,
     ):
         """Stage codes, bases and the first 32 exceptions in a 512-byte slot.
 
@@ -332,11 +1064,13 @@ class CsfInlineReader:
                 first, end = bounds
             else:
                 first, end = self.plane.group_record_bounds(
-                    storage, source_expert, source_group
+                    storage, source_expert, source_group, coherent=self.coherent
                 )
         address = target.toint().to(Int32)
         if cutlass.const_expr(value_offset is None):
-            value_offset = self.plane.group_value_offset(storage)
+            value_offset = self.plane.group_value_offset(
+                storage, coherent=self.coherent
+            )
         value_start = value_offset + first.to(Int64)
         if lane == Int32(0):
             st_shared_u32(address + Int32(384), first)
@@ -353,13 +1087,16 @@ class CsfInlineReader:
         bases = Int64(self.plane.storage.bases) + (
             source_expert * Int32(self.plane.storage.rows) + row_group * Int32(128)
         ).to(Int64)
+        if cutlass.const_expr(l2_policy is None):
+            l2_policy = create_l2_evict_first_policy()
         if lane < Int32(16):
             if valid and lane * Int32(16) < nr * nc * Int32(
                 self.plane.storage.bits
             ) // Int32(8):
-                cp_async4_shared_global(
+                cp_async4_shared_global_l2hint(
                     address + lane * Int32(16),
                     (storage + codes + lane.to(Int64) * Int64(16)).toint(),
+                    l2_policy,
                 )
             else:
                 st_shared_v4_u32(
@@ -378,9 +1115,10 @@ class CsfInlineReader:
         else:
             if lane < Int32(8):
                 if valid and lane * Int32(16) < nr:
-                    cp_async4_shared_global(
+                    cp_async4_shared_global_l2hint(
                         address + Int32(256) + lane * Int32(16),
                         (storage + bases + lane.to(Int64) * Int64(16)).toint(),
+                        l2_policy,
                     )
                 else:
                     st_shared_v4_u32(
@@ -394,7 +1132,7 @@ class CsfInlineReader:
         if lane < Int32(17) and lane.to(Uint32) * Uint32(2) < count + (
             first & Uint32(1)
         ):
-            cp_async_u32_shared_global(
+            cp_async_u32_shared_global_l2hint(
                 address + Int32(392) + lane * Int32(4),
                 (
                     storage
@@ -402,15 +1140,17 @@ class CsfInlineReader:
                     + (first & ~Uint32(1)).to(Int64) * Int64(2)
                     + lane.to(Int64) * Int64(4)
                 ).toint(),
+                l2_policy,
             )
         if lane < Int32(9) and lane.to(Uint32) * Uint32(4) < count + (
             value_start & Int64(3)
         ):
-            cp_async_u32_shared_global(
+            cp_async_u32_shared_global_l2hint(
                 address + Int32(460) + lane * Int32(4),
                 (
                     storage + (value_start & ~Int64(3)) + lane.to(Int64) * Int64(4)
                 ).toint(),
+                l2_policy,
             )
 
     @cute.jit
@@ -566,7 +1306,9 @@ class Nvfp4CsfStageReader(CsfInlineReader):
                 if tile < Int32(extent) and column * Int32(2) + Int32(half) < Int32(
                     self.plane.storage.column_groups
                 ):
-                    first, end = self.plane.group_record_bounds(storage, expert, group)
+                    first, end = self.plane.group_record_bounds(
+                        storage, expert, group, coherent=self.coherent
+                    )
                     bounds[chunk, half * 2] = first
                     bounds[chunk, half * 2 + 1] = end
         return bounds

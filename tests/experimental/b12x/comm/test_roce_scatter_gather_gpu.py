@@ -22,7 +22,7 @@ import torch
 import torch.distributed as dist
 from b12x.preparation import PreparationSession, PreparedCall
 
-pytestmark = pytest.mark.skipif(
+_REQUIRE_TORCHRUN = pytest.mark.skipif(
     "WORLD_SIZE" not in os.environ or int(os.environ.get("WORLD_SIZE", "1")) < 2,
     reason="requires a torchrun launch with WORLD_SIZE >= 2",
 )
@@ -114,12 +114,13 @@ def _shard(tensor: torch.Tensor, rank: int, world: int) -> torch.Tensor:
     return tensor[rank * rows : (rank + 1) * rows]
 
 
+@_REQUIRE_TORCHRUN
 @pytest.mark.parametrize("dtype", [getattr(torch, d) for d in DTYPES])
 # 128 rows: a 1 MiB BF16 message, the smallest prefill-like operand; 8192 rows: 32 MiB (BF16) or
 # 2 x 8192 rows at FP32 would exceed the pipe, so FP32 uses 2048 rows (32 MiB).
 @pytest.mark.parametrize("rows", [128, 2048, 8192])
 def test_reduce_scatter_then_gather_matches_two_shot_all_reduce(runtime, dtype, rows):
-    """Each rank's shard equals NCCL's sum within tolerance and the two-shot all-reduce bitwise."""
+    """Each rank's shard matches NCCL within tolerance and matches two-shot bitwise unless KIND_RING_RS runs."""
     world, rank = dist.get_world_size(), dist.get_rank()
     rt = runtime.runtime
     if rows * HIDDEN * dtype.itemsize > PIPE_BYTES:
@@ -137,22 +138,31 @@ def test_reduce_scatter_then_gather_matches_two_shot_all_reduce(runtime, dtype, 
         torch.testing.assert_close(
             shard, _shard(expected, rank, world), rtol=rtol, atol=atol
         )
-        if inp.numel() * inp.element_size() >= rt.pipe_threshold:
-            # The same owner reduces the same shard in the same order as the two-shot path.
+        nbytes = inp.numel() * inp.element_size()
+        if nbytes >= rt.pipe_threshold:
             reduced = runtime.all_reduce(inp)
             torch.cuda.synchronize()
-            assert torch.equal(shard, _shard(reduced, rank, world))
+            if not rt._uses_ring_rs_ag(nbytes, "ring_rs"):
+                # The same owner reduces the same shard in the same order as the two-shot path.
+                assert torch.equal(shard, _shard(reduced, rank, world))
+            else:
+                # Closed-ring KIND_RING_RS uses hop-by-hop dtype-rounded ring reduction.
+                torch.testing.assert_close(
+                    shard, _shard(reduced, rank, world), rtol=rtol, atol=atol
+                )
         assert rt.should_gather_shards(shard)
         gathered = runtime.gather_shards(shard)
         torch.cuda.synchronize()
         assert gathered.shape == inp.shape
         torch.testing.assert_close(gathered, expected, rtol=rtol, atol=atol)
+        assert torch.equal(_shard(gathered, rank, world), shard)
         peers = [torch.empty_like(gathered) for _ in range(world)]
         dist.all_gather(peers, gathered)
         for peer in peers:
             assert torch.equal(peer, gathered), "ranks must gather identical messages"
 
 
+@_REQUIRE_TORCHRUN
 def test_gather_shards_matches_torch_cat(runtime):
     """A shard gather of distinct per-rank rows equals the rank-ordered concatenation."""
     world, rank = dist.get_world_size(), dist.get_rank()
@@ -167,6 +177,7 @@ def test_gather_shards_matches_torch_cat(runtime):
     assert torch.equal(out, torch.cat(peers, dim=0))
 
 
+@_REQUIRE_TORCHRUN
 def test_rejects_ineligible_operands(runtime):
     """Eligibility and output validation happen before any launch."""
     world = dist.get_world_size()
@@ -199,6 +210,7 @@ def test_rejects_ineligible_operands(runtime):
     dist.barrier()
 
 
+@_REQUIRE_TORCHRUN
 def test_graph_interleaves_every_kind(runtime):
     """One captured graph alternating one-shot, two-shot, reduce-scatter and gather ops replays correctly."""
     world, rank = dist.get_world_size(), dist.get_rank()
@@ -242,6 +254,41 @@ def test_graph_interleaves_every_kind(runtime):
         torch.testing.assert_close(small_out, expected_small, rtol=rtol, atol=atol)
         torch.testing.assert_close(large_out, expected_large, rtol=rtol, atol=atol)
         torch.testing.assert_close(gathered, expected_large, rtol=rtol, atol=atol)
-        assert torch.equal(shard, _shard(large_out, rank, world))
-        assert torch.equal(gathered, large_out)
+        large_nbytes = large.numel() * large.element_size()
+        if not rt._uses_ring_rs_ag(large_nbytes, "ring_rs"):
+            assert torch.equal(shard, _shard(large_out, rank, world))
+            assert torch.equal(gathered, large_out)
+        else:
+            torch.testing.assert_close(
+                shard, _shard(large_out, rank, world), rtol=rtol, atol=atol
+            )
+            torch.testing.assert_close(gathered, large_out, rtol=rtol, atol=atol)
+            assert torch.equal(_shard(gathered, rank, world), shard)
+            peers = [torch.empty_like(gathered) for _ in range(world)]
+            dist.all_gather(peers, gathered)
+            for peer in peers:
+                assert torch.equal(peer, gathered), (
+                    "ranks must gather identical messages"
+                )
     dist.barrier()
+
+
+def test_ring_scatter_gather_opcodes_and_fault_guards():
+    """Verify closed-ring 7/8/9 opcode lockstep and launcher fault guards without CUDA."""
+    from b12x.comm.roce import _ring_scatter_gather_cute as rsg
+    from b12x.comm.roce import _scatter_gather_cute as sg
+
+    assert sg.KIND_REDUCE_SCATTER == 3
+    assert sg.KIND_GATHER_SHARDS == 4
+    # Opcodes 5..6 are KIND_RING2_STEP1/2 for 2-step direct-neighbor ring allreduce.
+    assert rsg.KIND_RING_RS == 7
+    assert rsg.KIND_RING_AG == 8
+    assert rsg.KIND_RING_RSAG == 9
+    assert rsg.OPERATIONS == ("ring_rs", "ring_ag", "ring_rsag")
+
+    with pytest.raises(ValueError, match="unsupported RoCE ring collective"):
+        rsg._RoceRingScatterGatherLaunch("invalid_op", "bfloat16", 4, 0, 512, 16, 2, 64)
+    with pytest.raises(ValueError, match="requires world_size >= 3"):
+        rsg._RoceRingScatterGatherLaunch("ring_rs", "bfloat16", 2, 0, 512, 16, 2, 64)
+    with pytest.raises(ValueError, match="unsupported RoCE ring collective dtype"):
+        rsg.get_launcher("ring_rs", torch.float8_e4m3fn, 4, 0, 512, 16, 2, 64, 0)

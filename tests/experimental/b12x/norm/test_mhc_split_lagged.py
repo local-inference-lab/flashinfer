@@ -60,7 +60,7 @@ def test_split_lagged_mhc_matches_reference_and_emits_bit_exact_mxfp8(
         pytest.skip("reduced matrix for FP32 norm weights")
 
     device = torch.device("cuda", torch.cuda.current_device())
-    assert SPLIT_LAGGED_MAX_TOKENS == 128
+    assert SPLIT_LAGGED_MAX_TOKENS == 256
     assert supports_split_lagged(device, tokens, hidden, norm_dtype)
     assert not supports_split_lagged(device, 0, hidden, norm_dtype)
     assert not supports_split_lagged(
@@ -329,6 +329,7 @@ def test_split_lagged_mhc_cuda_graph_replay_and_live_mutation(tokens: int):
             )
         main_stream.wait_stream(aux_stream)
 
+    torch.cuda.synchronize()
     with torch.cuda.stream(main_stream):
         run_step()
     torch.cuda.synchronize()
@@ -565,3 +566,189 @@ def test_bf16_tc_gemv_router_split_k_5_and_10(split_k: int):
     plan._prepared.state.run(x, w, out=out)
     torch.cuda.synchronize()
     torch.testing.assert_close(out, x.float() @ w.float().T, atol=5e-2, rtol=1e-2)
+
+
+@pytest.mark.parametrize("hidden", [4096, 5120, 7168])
+@pytest.mark.parametrize("tokens", [1, 6, 8])
+def test_readonly_fn_m8_capped_grid_matches_reference_and_replays_graph(
+    hidden: int, tokens: int
+):
+    from b12x.norm.mhc._split_lagged import readonly_fn_m8_grid_ctas
+
+    assert readonly_fn_m8_grid_ctas(hidden, 48) == 40
+    assert readonly_fn_m8_grid_ctas(hidden, 188) == hidden // 32
+
+    _sm120_required()
+    device = torch.device("cuda", torch.cuda.current_device())
+    ordinal = int(device.index or 0)
+    torch.manual_seed(1400 + hidden + tokens)
+    residual_out = (
+        torch.randn(tokens, 4, hidden, dtype=torch.bfloat16, device=device) * 0.5
+    )
+    fn = torch.randn(24, 4 * hidden, dtype=torch.float32, device=device) * 0.02
+    scale = torch.tensor([0.1, 0.1, 0.1], dtype=torch.float32, device=device)
+    bias = torch.randn(24, dtype=torch.float32, device=device) * 0.1
+
+    partials = torch.empty(
+        split_lagged_partials_shape(tokens, hidden), dtype=torch.float32, device=device
+    )
+    pre_full = torch.empty((tokens, 4), dtype=torch.float32, device=device)
+    post_full = torch.empty((tokens, 4), dtype=torch.float32, device=device)
+    comb_full = torch.empty((tokens, 4, 4), dtype=torch.float32, device=device)
+    pre_cap = torch.empty_like(pre_full)
+    post_cap = torch.empty_like(post_full)
+    comb_cap = torch.empty_like(comb_full)
+
+    runner_full = compile_readonly_fn_sinkhorn(
+        ordinal, hidden, 1e-20, 1e-6, 20, max_tokens=8, m8_grid_ctas=hidden // 32
+    )
+    runner_cap = compile_readonly_fn_sinkhorn(
+        ordinal, hidden, 1e-20, 1e-6, 20, max_tokens=8, m8_grid_ctas=40
+    )
+    load_programs(runner_full)
+    load_programs(runner_cap)
+
+    runner_full(residual_out, fn, scale, bias, partials, pre_full, post_full, comb_full)
+    runner_cap(residual_out, fn, scale, bias, partials, pre_cap, post_cap, comb_cap)
+    torch.cuda.synchronize()
+    torch.testing.assert_close(pre_cap, pre_full, atol=2e-5, rtol=2e-5)
+    torch.testing.assert_close(post_cap, post_full, atol=2e-5, rtol=2e-5)
+    torch.testing.assert_close(comb_cap, comb_full, atol=2e-5, rtol=2e-5)
+
+    eager = (pre_cap.clone(), post_cap.clone(), comb_cap.clone())
+    pre_cap.zero_()
+    post_cap.zero_()
+    comb_cap.zero_()
+    stream = torch.cuda.Stream(device=device)
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=stream):
+        runner_cap(
+            residual_out,
+            fn,
+            scale,
+            bias,
+            partials,
+            pre_cap,
+            post_cap,
+            comb_cap,
+            stream=stream,
+        )
+    with torch.cuda.stream(stream):
+        graph.replay()
+    torch.cuda.synchronize()
+    for actual, expected in zip((pre_cap, post_cap, comb_cap), eager, strict=True):
+        assert torch.equal(actual, expected)
+
+
+def test_readonly_fn_wide_grid_cap_and_lagged_tma_threshold():
+    from b12x.norm.mhc import _split_lagged as split_lagged
+    from b12x.norm.mhc import _tuning as mhc_tuning
+
+    assert mhc_tuning._LAGGED_TMA_MIN_TOKENS == 256
+    assert mhc_tuning.TUNING.candidate_contract_version == 34
+
+    for hidden in (4096, 5120, 7168):
+        assert split_lagged.readonly_fn_wide_grid_ctas(hidden, 48) == 40
+        assert split_lagged.readonly_fn_wide_grid_ctas(hidden, 52) == 48
+        assert split_lagged.readonly_fn_wide_grid_ctas(hidden, 64) == 56
+        assert split_lagged.readonly_fn_wide_grid_ctas(hidden, 40) == 32
+        assert split_lagged.readonly_fn_wide_grid_ctas(hidden, 128) == hidden // 32
+        assert split_lagged.readonly_fn_wide_grid_ctas(hidden, 188) == hidden // 32
+        for sm_count in (40, 48, 52, 64):
+            ctas = split_lagged.readonly_fn_wide_grid_ctas(hidden, sm_count)
+            assert sm_count - ctas >= 4
+            assert ctas % 8 == 0
+
+    partial = split_lagged.ReadOnlyFnPartial(5120, num_partials=40)
+    assert partial.num_partials == 40
+    assert partial.splits == 40
+    assert partial.max_iters == 4
+    finalize = split_lagged._SplitFinalize(5120, 1e-6, 1e-6, 20, num_partials=40)
+    assert finalize.splits == 40
+    assert finalize.num_warps == 8
+    assert finalize.splits_per_warp == 5
+
+    with pytest.raises(ValueError, match="num_partials"):
+        split_lagged.ReadOnlyFnPartial(5120, num_partials=161)
+    with pytest.raises(ValueError, match="divisible by 8"):
+        split_lagged._SplitFinalize(5120, 1e-6, 1e-6, 20, num_partials=44)
+
+
+@pytest.mark.parametrize("hidden", [4096, 5120, 7168])
+@pytest.mark.parametrize("tokens", [9, 24, 64])
+def test_readonly_fn_wide_capped_grid_matches_reference_and_replays_graph(
+    hidden: int, tokens: int
+):
+    from b12x.norm.mhc._split_lagged import readonly_fn_wide_grid_ctas
+
+    assert readonly_fn_wide_grid_ctas(hidden, 48) == 40
+    assert readonly_fn_wide_grid_ctas(hidden, 188) == hidden // 32
+
+    _sm120_required()
+    device = torch.device("cuda", torch.cuda.current_device())
+    ordinal = int(device.index or 0)
+    torch.manual_seed(1500 + hidden + tokens)
+    residual_out = (
+        torch.randn(tokens, 4, hidden, dtype=torch.bfloat16, device=device) * 0.5
+    )
+    fn = torch.randn(24, 4 * hidden, dtype=torch.float32, device=device) * 0.02
+    scale = torch.tensor([0.1, 0.1, 0.1], dtype=torch.float32, device=device)
+    bias = torch.randn(24, dtype=torch.float32, device=device) * 0.1
+
+    partials = torch.empty(
+        split_lagged_partials_shape(tokens, hidden), dtype=torch.float32, device=device
+    )
+    pre_full = torch.empty((tokens, 4), dtype=torch.float32, device=device)
+    post_full = torch.empty((tokens, 4), dtype=torch.float32, device=device)
+    comb_full = torch.empty((tokens, 4, 4), dtype=torch.float32, device=device)
+    pre_cap = torch.empty_like(pre_full)
+    post_cap = torch.empty_like(post_full)
+    comb_cap = torch.empty_like(comb_full)
+
+    runner_full = compile_readonly_fn_sinkhorn(
+        ordinal,
+        hidden,
+        1e-20,
+        1e-6,
+        20,
+        max_tokens=tokens,
+        wide_grid_ctas=hidden // 32,
+    )
+    runner_cap = compile_readonly_fn_sinkhorn(
+        ordinal, hidden, 1e-20, 1e-6, 20, max_tokens=tokens, wide_grid_ctas=40
+    )
+    load_programs(runner_full)
+    load_programs(runner_cap)
+
+    runner_full(residual_out, fn, scale, bias, partials, pre_full, post_full, comb_full)
+    runner_cap(residual_out, fn, scale, bias, partials, pre_cap, post_cap, comb_cap)
+    torch.cuda.synchronize()
+    torch.testing.assert_close(pre_cap, pre_full, atol=2e-5, rtol=2e-5)
+    torch.testing.assert_close(post_cap, post_full, atol=2e-5, rtol=2e-5)
+    torch.testing.assert_close(comb_cap, comb_full, atol=2e-5, rtol=2e-5)
+
+    eager = (pre_cap.clone(), post_cap.clone(), comb_cap.clone())
+    pre_cap.zero_()
+    post_cap.zero_()
+    comb_cap.zero_()
+    stream = torch.cuda.Stream(device=device)
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=stream):
+        runner_cap(
+            residual_out,
+            fn,
+            scale,
+            bias,
+            partials,
+            pre_cap,
+            post_cap,
+            comb_cap,
+            stream=stream,
+        )
+    with torch.cuda.stream(stream):
+        graph.replay()
+    torch.cuda.synchronize()
+    for actual, expected in zip((pre_cap, post_cap, comb_cap), eager, strict=True):
+        assert torch.equal(actual, expected)

@@ -389,39 +389,6 @@ def test_tp4_allreduce_reuses_complete_interval_winner(tmp_path, host_races, pai
             assert 0 < result.coverage["288"]["measured_count"] < lower == upper
 
 
-def test_finalist_policy_preserves_full_families_and_cached_candidate_indices(
-    tmp_path, host_races
-):
-    from b12x.preparation import FinalistPolicy
-
-    items = tuple(
-        replace(item, finalist_policy=FinalistPolicy(family_fields=("width", "blocks")))
-        for item in grid_declarations((17, 19), [])
-    )
-    original = None
-    for cached in (False, True):
-        with session(tmp_path) as engine:
-            result = engine.prepare(items, coordinator=coordinate)
-            assert result.benchmarked_candidates == (0 if cached else 12)
-            assert result.cache_hits == (2 if cached else 0)
-            for name, finalists in result.finalists.items():
-                assert {item.selection.config.width for item in finalists} == {1, 2, 4}
-                assert {item.candidate_index for item in finalists} == set(range(6))
-                assert "bucket_choices" not in result.coverage[name]
-            if cached:
-                assert result.finalists == {
-                    name: tuple(
-                        replace(
-                            item, selection=replace(item.selection, source="cached")
-                        )
-                        for item in finalists
-                    )
-                    for name, finalists in original.items()
-                }
-            else:
-                original = result.finalists
-
-
 def grid_declarations(rows, validated, *, failing=None, limit=2):
     from b12x.preparation._efficiency import capture_autotune_effort
 

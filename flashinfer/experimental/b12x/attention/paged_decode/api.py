@@ -11,7 +11,7 @@ from b12x.preparation.types import require_prepared
 
 from ..._lib.gating import default_is_supported
 from . import META
-from ._preparation import Binding, make_plan
+from ._preparation import Binding, make_plan, scratch_specs
 from ._tuning import PagedDecodeConfig, PagedDecodeQuery, validate_query
 
 _COMPONENT = "attention.paged_decode"
@@ -240,6 +240,7 @@ __all__ = [
     "is_supported",
     "plan",
     "run",
+    "scratch_specs",
     "supports",
     "write_kv",
 ]

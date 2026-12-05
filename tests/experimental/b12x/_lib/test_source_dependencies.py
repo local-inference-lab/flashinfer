@@ -274,6 +274,53 @@ class SourceDependencyTests(unittest.TestCase):
             before, dependencies.SourceDependencies(self.root).fingerprint(roots)
         )
 
+    def test_all_b12x_production_modules_resolve_source_dependency_closure(self):
+        b12x_root = SOURCE.parents[1]
+        resolver = dependencies.SourceDependencies(b12x_root)
+        checked = 0
+        failures = []
+        for path in sorted(b12x_root.rglob("*.py")):
+            rel = path.relative_to(b12x_root)
+            if rel.parts[0] in ("_compat", "testing"):
+                continue
+            if rel.name == "__init__.py":
+                module = (
+                    "b12x"
+                    if len(rel.parts) == 1
+                    else "b12x." + ".".join(rel.parts[:-1])
+                )
+            else:
+                module = "b12x." + ".".join(rel.with_suffix("").parts)
+            checked += 1
+            try:
+                closure = resolver.closure(module, path)
+            except Exception as error:
+                failures.append(f"{rel}: {type(error).__name__}: {error}")
+            else:
+                self.assertTrue(closure)
+        self.assertGreater(checked, 100)
+        self.assertEqual(failures, [])
+
+        catalog_path = b12x_root / "preparation" / "catalog.py"
+        catalog_closure = dict(
+            resolver.closure("b12x.preparation.catalog", catalog_path)
+        )
+        self.assertIn("b12x.preparation.catalog", catalog_closure)
+        self.assertNotIn("b12x.moe.fused_moe._tuning", catalog_closure)
+
+        pcie_prep_path = b12x_root / "comm" / "pcie" / "_preparation.py"
+        pcie_closure = dict(
+            resolver.closure("b12x.comm.pcie._preparation", pcie_prep_path)
+        )
+        for provider in (
+            "b12x.comm.pcie._oneshot_preparation",
+            "b12x.comm.pcie._dma_preparation",
+            "b12x.comm.pcie._twoshot_preparation",
+            "b12x.comm.pcie._dcp_preparation",
+            "b12x.comm.pcie._owner_preparation",
+        ):
+            self.assertIn(provider, pcie_closure)
+
 
 if __name__ == "__main__":
     unittest.main()

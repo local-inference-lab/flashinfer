@@ -131,8 +131,12 @@ def _validate_query(query: GdnPrefillQuery, device) -> None:
     validate_metadata_query(query)
     if query.recurrence_policy not in ("auto", "sequential_k1"):
         raise ValueError("recurrence_policy must be 'auto' or 'sequential_k1'")
-    if query.key_heads <= 0 or query.value_heads != 3 * query.key_heads:
-        raise ValueError("GDN prefill requires three value heads per key head")
+    if (
+        query.key_heads <= 0
+        or query.value_heads % query.key_heads != 0
+        or query.value_heads // query.key_heads not in (2, 3)
+    ):
+        raise ValueError("GDN prefill requires two or three value heads per key head")
     if query.head_dim != 128:
         raise ValueError(
             f"sequence.gdn_prefill requires head_dim 128, got {query.head_dim}"

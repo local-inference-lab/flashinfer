@@ -10,7 +10,6 @@ from b12x._lib.scratch import ScratchBufferSpec
 from b12x.preparation import (
     CandidateResourceIneligibleError,
     CollectiveRequirement,
-    FinalistPolicy,
     FixedMemoryRequirements,
     MemoryRequirements,
     PersistentMemory,
@@ -318,27 +317,6 @@ def test_prepared_selections_still_require_admissible_scratch(
         assert item.plan.prepared is prepared
 
 
-def test_finalist_cache_never_restores_an_excluded_family(tmp_path, monkeypatch):
-    _deterministic_timer(monkeypatch)
-    for limit, source, widths in (
-        (1024, "tuned", {1, 2, 4}),
-        (512, "tuned", {1, 2}),
-        (768, "cached", {1, 2}),
-    ):
-        item = replace(
-            _request(tuning=contract()),
-            finalist_policy=FinalistPolicy(family_fields=("width",)),
-        )
-        with session(tmp_path) as engine:
-            engine.configure_scratch_limit(limit)
-            result = engine.prepare((item,))
-            assert result.selections["scratch"].source == source
-            assert {
-                finalist.selection.config.width
-                for finalist in result.finalists["scratch"]
-            } == widths
-
-
 def test_collective_catalog_contains_only_admitted_configurations(tmp_path):
     item = _request(tuning=replace(contract(), collective_signature=lambda query: ()))
     item = replace(item, collective=CollectiveRequirement("scratch:0", (0, 1)))
@@ -355,51 +333,6 @@ def test_collective_catalog_contains_only_admitted_configurations(tmp_path):
             2,
         ]
         job.close()
-
-
-def test_scratch_admission_preserves_sharded_counts_and_finalist_indices(
-    tmp_path, monkeypatch
-):
-    _deterministic_timer(monkeypatch)
-    engines, jobs, states = [], [], []
-    try:
-        for rank in (0, 1):
-            engine = session(tmp_path / str(rank))
-            engines.append(engine)
-            engine.configure_scratch_limit(768)
-            engine.configure_tuning_shard(rank, (0, 1))
-            item = replace(
-                _request(tuning=contract(values=(1, 2, 3, 4))),
-                finalist_policy=FinalistPolicy(family_fields=("width",)),
-            )
-            job = engine.begin((item,))
-            jobs.append(job)
-            states.append(job.advance())
-        snapshots = tuple(state.ready_cache for state in states)
-        states = [job.advance(cache=snapshots) for job in jobs]
-        for index, job in enumerate(jobs):
-            while not states[index].ready_tuning:
-                states[index] = job.advance()
-        contributions = tuple(state.ready_tuning[0] for state in states)
-        assert [
-            {item.candidate_index for item in contribution.finalists}
-            for contribution in contributions
-        ] == [{0, 2}, {1}]
-        for job in jobs:
-            state = job.advance(tuning=contributions)
-            while not state.done:
-                state = job.advance()
-            result = job.result()
-            assert result.coverage["scratch"]["effective_count"] == 4
-            assert result.coverage["scratch"]["scratch_ineligible_count"] == 1
-            assert result.coverage["scratch"]["measured_count"] == 3
-            assert {
-                item.selection.config.width for item in result.finalists["scratch"]
-            } == {1, 2, 3}
-            assert state.completed_candidates == state.total_candidates
-    finally:
-        for engine in engines:
-            engine.close()
 
 
 def _install_payload(item, configuration, config, device):

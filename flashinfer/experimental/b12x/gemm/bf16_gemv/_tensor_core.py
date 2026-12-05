@@ -38,6 +38,7 @@ from b12x._lib.utils.dsmem import (
     SM120_DSMEM_CLUSTER_SIZES,
     dsmem_partials_smem_bytes,
     sm120_dsmem_auto_enabled,
+    sm120_dsmem_auto_requires_single_wave,
     sm120_dsmem_cluster_feasible,
     validate_launcher_dsmem_cluster,
 )
@@ -793,7 +794,8 @@ def compile_tc_projection(
             cluster_size=split_k,
             threads_per_block=warps * _LANES,
             dynamic_smem_bytes=dsmem_partials_smem_bytes(warps, max_rows, 1),
-            require_single_wave=auto_dsmem,
+            require_single_wave=auto_dsmem
+            and sm120_dsmem_auto_requires_single_wave(ordinal),
             ordinal=ordinal,
         ):
             if auto_dsmem:

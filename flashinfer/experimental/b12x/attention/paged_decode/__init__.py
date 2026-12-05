@@ -49,6 +49,7 @@ META = OpMeta(
         "is_supported",
         "plan",
         "run",
+        "scratch_specs",
         "supports",
         "write_kv",
     ),

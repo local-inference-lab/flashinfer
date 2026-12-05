@@ -7,6 +7,9 @@ from dataclasses import dataclass
 
 from .tuning import TuningContract
 
+# Catalog lookup loads tuning contracts whose own source closures are keyed separately.
+__b12x_source_dependencies__ = ()
+
 
 @dataclass(frozen=True, kw_only=True)
 class KernelTuningRegistration:

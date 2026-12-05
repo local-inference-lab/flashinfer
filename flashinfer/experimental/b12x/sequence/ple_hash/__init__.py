@@ -32,6 +32,7 @@ META = OpMeta(
         "Caps",
         "Plan",
         "Binding",
+        "CompilePointer",
         "PleHashConfig",
         "PleHashQuery",
         "Geometry",

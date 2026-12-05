@@ -1006,3 +1006,159 @@ def test_a4_csf_scale_readers_preserve_dense_graph_output(
                     )
     finally:
         graph.reset()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("explicit", [False, True])
+def test_a4_prefill_terms2_sizes_cache2_for_high_hidden_to_intermediate_ratio(
+    explicit, monkeypatch
+):
+    """terms=2 sizes intermediate_cache2 for 2x activation planes when H / (top_k * I) >= 1.
+
+    Previously, intermediate_cache2 was sized only as routed_rows * I * 2 bytes,
+    which is smaller than terms=2 scratch bytes at H / (top_k * I) = 1.0 (e.g.
+    GLM-5.3 TP4: H=4096, I=512, top_k=8), causing fits_buffers() to silently
+    fall back to W4A16.
+    """
+    require_b12x()
+    from b12x.moe import fused_moe as moe
+
+    hidden_size, intermediate_size, num_experts, top_k, tokens = 2048, 256, 16, 8, 128
+    _env(monkeypatch, True, 2)
+    case = _make_case(31, intermediate_size, hidden_size, num_experts, top_k)
+    invocation = {"fast_math": True}
+    if explicit:
+        case["plan"] = moe.plan_weights(
+            source=case["plan"].source,
+            activation=replace(case["plan"].activation, a4_prefill=True),
+            geometry=case["plan"].geometry,
+        )
+        for name in (
+            "B12X_W4A16_A4_PREFILL",
+            "B12X_W4A16_A4_PREFILL_TERMS",
+            "B12X_W4A16_A4_PREFILL_WARPS",
+        ):
+            monkeypatch.setenv(name, "invalid")
+        invocation["a4_prefill"] = True
+        invocation["a4_prefill_terms"] = 2
+
+    a1g, a2g = _scales(case)
+    experts = _prepare(case, a1g, a2g)
+    xp = moe.plan_execution(
+        experts=experts,
+        capacity=moe.ExecutionCapacity(max_tokens=tokens, top_k=top_k),
+        invocation=invocation,
+    )
+    x, ids, wts = _inputs(tokens, 32, hidden_size, num_experts, top_k)
+    scratch = tuple(
+        torch.empty(s.shape, dtype=s.dtype, device=x.device) for s in xp.scratch_specs()
+    )
+    out = torch.empty_like(x)
+    binding = _bind(xp, x, ids, wts, out, scratch, a4_prefill=True)
+    launches = getattr(binding, "_impl", binding).a4_prefill_launches
+    assert launches is not None and launches.terms == 2
+    moe.run(binding=binding)
+    torch.cuda.synchronize()
+    ref = _emulate(case, x, ids, wts, a1g, a2g, 2)
+    rel = ((out.double() - ref).norm() / ref.norm()).item()
+    assert rel < 4e-3, rel
+
+    for bad in (True, "2"):
+        with pytest.raises(TypeError, match="a4_prefill_terms"):
+            moe.plan_execution(
+                experts=experts,
+                capacity=moe.ExecutionCapacity(max_tokens=tokens, top_k=top_k),
+                invocation={"a4_prefill": True, "a4_prefill_terms": bad},
+            )
+    for bad in (0, 3):
+        with pytest.raises(ValueError, match="a4_prefill_terms"):
+            moe.plan_execution(
+                experts=experts,
+                capacity=moe.ExecutionCapacity(max_tokens=tokens, top_k=top_k),
+                invocation={"a4_prefill": True, "a4_prefill_terms": bad},
+            )
+    with pytest.raises(ValueError, match="a4_prefill_terms"):
+        moe.plan_execution(
+            experts=experts,
+            capacity=moe.ExecutionCapacity(max_tokens=tokens, top_k=top_k),
+            invocation={"a4_prefill": False, "a4_prefill_terms": 2},
+        )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_a4_prefill_shared_workspace_pool_rebuilds_for_terms2(monkeypatch):
+    """A shared workspace pool materialized for terms=1 must rebuild for terms=2,
+    and reuse the larger terms=2 storage when subsequently materialized for terms=1.
+    """
+    require_b12x()
+    from b12x.moe import fused_moe as moe
+    from b12x.moe.fused_moe import _impl as moe_impl
+
+    hidden_size, intermediate_size, num_experts, top_k, tokens = 2048, 256, 16, 8, 128
+    for name in (
+        "B12X_W4A16_A4_PREFILL",
+        "B12X_W4A16_A4_PREFILL_TERMS",
+        "B12X_W4A16_A4_PREFILL_WARPS",
+    ):
+        monkeypatch.setenv(name, "invalid")
+    case = _make_case(37, intermediate_size, hidden_size, num_experts, top_k)
+    case["plan"] = moe.plan_weights(
+        source=case["plan"].source,
+        activation=replace(case["plan"].activation, a4_prefill=True),
+        geometry=case["plan"].geometry,
+    )
+    a1g, a2g = _scales(case)
+    experts = _prepare(case, a1g, a2g)
+
+    plan_t1 = moe.plan_execution(
+        experts=experts,
+        capacity=moe.ExecutionCapacity(max_tokens=tokens, top_k=top_k),
+        invocation={"fast_math": True, "a4_prefill": True, "a4_prefill_terms": 1},
+    )
+    # Also verify a4_prefill_terms=2 works when a4_prefill is omitted (inherited from ActivationSpec).
+    plan_t2 = moe.plan_execution(
+        experts=experts,
+        capacity=moe.ExecutionCapacity(max_tokens=tokens, top_k=top_k),
+        invocation={"fast_math": True, "a4_prefill_terms": 2},
+    )
+
+    x, ids, wts = _inputs(tokens, 32, hidden_size, num_experts, top_k)
+    out = torch.empty_like(x)
+    scratch_t1 = tuple(
+        torch.empty(s.shape, dtype=s.dtype, device=x.device)
+        for s in plan_t1.scratch_specs()
+    )
+    scratch_t2 = tuple(
+        torch.empty(s.shape, dtype=s.dtype, device=x.device)
+        for s in plan_t2.scratch_specs()
+    )
+    _bind(plan_t1, x, ids, wts, out, scratch_t1, a4_prefill=True)
+    binding_t2 = _bind(plan_t2, x, ids, wts, out, scratch_t2, a4_prefill=True)
+    launches = getattr(binding_t2, "_impl", binding_t2).a4_prefill_launches
+    assert launches is not None and launches.terms == 2
+    moe.run(binding=binding_t2)
+    torch.cuda.synchronize()
+    ref = _emulate(case, x, ids, wts, a1g, a2g, 2)
+    rel = ((out.double() - ref).norm() / ref.norm()).item()
+    assert rel < 4e-3, rel
+
+    caps_t1 = plan_t1._prepared.state.scratch.caps
+    caps_t2 = plan_t2._prepared.state.scratch.caps
+    pool = moe_impl.allocate_tp_moe_workspace_pool()
+    moe_impl.materialize_tp_moe_arena_workspaces(pool, caps=caps_t1)
+    ws_t1 = next(iter(pool.workspaces.values()))
+    cache2_t1_bytes = (
+        ws_t1.intermediate_cache2.numel() * ws_t1.intermediate_cache2.element_size()
+    )
+
+    moe_impl.materialize_tp_moe_arena_workspaces(pool, caps=caps_t2)
+    ws_t2 = next(iter(pool.workspaces.values()))
+    cache2_t2_bytes = (
+        ws_t2.intermediate_cache2.numel() * ws_t2.intermediate_cache2.element_size()
+    )
+    assert ws_t2 is not ws_t1
+    assert cache2_t2_bytes > cache2_t1_bytes
+
+    # Subsequent terms=1 materialization reuses the larger terms=2 workspace in place.
+    moe_impl.materialize_tp_moe_arena_workspaces(pool, caps=caps_t1)
+    assert next(iter(pool.workspaces.values())) is ws_t2

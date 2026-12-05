@@ -463,7 +463,11 @@ def knob_values(query):
         if fp4 and query.output_mode == "provided"
         else (None,),
         programmatic_serialization=(False, True) if ready_small_mxfp8 else (False,),
-        evict_first=(False,),
+        evict_first=(
+            (False, True)
+            if not query.rhs_prefetch_ready and query.max_rows <= 128
+            else (False,)
+        ),
     )
 
 
@@ -534,8 +538,14 @@ def validate_config(query, config, device):
         raise ValueError(
             "programmatic MXFP8 launch requires unswapped BK128 TMA and FP32 split-K partials"
         )
-    if config.evict_first and (config.load_path != "tma" or config.swap_ab):
-        raise ValueError("evict-first MXFP8 launch requires unswapped TMA")
+    if config.evict_first and (
+        config.load_path != "tma"
+        or config.swap_ab
+        or query.max_rows > config.tile_m
+    ):
+        raise ValueError(
+            "evict-first launch requires unswapped TMA with max_rows <= tile_m"
+        )
     selected_options = launch_options(query, config)
     for name, value in query.overrides.items():
         if selected_options.get(name) != value:
@@ -603,8 +613,26 @@ def validate_config(query, config, device):
             config.tile_k, (config.tile_m, config.tile_n), config.swap_ab
         )
     if config.split_k_slices is not None and config.split_k_slices > 1:
+        sm_count = (
+            query.sm_count
+            if query.sm_count is not None
+            else (device.sm_count if device is not None else None)
+        )
+        non_split_ctas = (
+            ((query.max_rows + config.tile_m - 1) // config.tile_m)
+            * ((query.out_features + config.tile_n - 1) // config.tile_n)
+            * query.batch
+        )
+        mxfp8_row_limit = (
+            config.tile_m
+            if sm_count is not None and non_split_ctas < sm_count
+            else min(16, config.tile_m)
+        )
+        row_limit = (
+            mxfp8_row_limit if query.recipe == "mxfp8" else min(8, config.tile_m)
+        )
         if (
-            query.max_rows > min(16 if query.recipe == "mxfp8" else 8, config.tile_m)
+            query.max_rows > row_limit
             or query.batch != 1
             or config.swap_ab
             or query.in_features % (config.tile_k * config.split_k_slices)
@@ -677,7 +705,13 @@ def default_config(query, device):
         large_m_unroll=p.policy.large_m_unroll if fp8 and query.batch == 1 else None,
         target_occupancy=occupancy,
         programmatic_serialization=False,
-        evict_first=False,
+        evict_first=(
+            p.sm_count <= 64
+            and not query.rhs_prefetch_ready
+            and query.max_rows <= p.mma_tiler_mn[0]
+            and p.load_path == "tma"
+            and not p.swap_ab
+        ),
     )
 
 
@@ -748,7 +782,14 @@ def _parameters(query, device):
                 )
                 and p["tile_k"] == 128
             )
-        ) and (not p["evict_first"] or (p["load_path"] == "tma" and not p["swap_ab"]))
+        ) and (
+            not p["evict_first"]
+            or (
+                p["load_path"] == "tma"
+                and not p["swap_ab"]
+                and query.max_rows <= p["tile_m"]
+            )
+        )
 
     constrained = not query.overrides and query.batch == 1
     return ParameterSpace.create(
@@ -784,7 +825,7 @@ TUNING = TuningContract(
     default_config=default_config,
     validate_query=_validate_query,
     validate_config=validate_config,
-    candidate_contract_version=36,
+    candidate_contract_version=38,
     knobs=(
         Knob(name="backend", values=("cutedsl",), binding=ParameterBinding.COMPILE),
         Knob(name="tile_m", values=(16, 32, 64, 128), binding=ParameterBinding.COMPILE),

@@ -42,6 +42,7 @@ META = OpMeta(
         "Plan",
         "bind",
         "clear_caches",
+        "gdn_prefill_out",
         "is_supported",
         "plan",
         "invocation_from_tensors",

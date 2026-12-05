@@ -53,7 +53,7 @@ META = OpMeta(
     test_path="tests/experimental/b12x/norm/test_hyperconnection.py",
     since="1.3.0",
     notes=(
-        "The Qwen3.8 Flash Next S=4, H=2560, R=320 BF16 contract uses the "
+        "The Qwen S=4, H in {2048, 2560} BF16 HyperConnection contracts use the "
         "CuTeDSL combine+norm kernel for every non-empty live token count. "
         "Unsupported geometry or layout fails instead of falling back. Triton "
         "is used only for the auxiliary normalization, "

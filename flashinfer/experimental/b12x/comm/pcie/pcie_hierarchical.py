@@ -175,6 +175,8 @@ class PCIeHierarchicalAllReduce:
         blocks: Optional[int] = None,
         ext_module=None,
         ipc: Optional[CudaRTLibrary] = None,
+        threads: Optional[int] = None,
+        deferred_consumption: Optional[bool] = None,
     ) -> None:
         del ext_module  # native-extension injection is obsolete
         self.group = exchange_group
@@ -195,12 +197,24 @@ class PCIeHierarchicalAllReduce:
 
         self.max_elements = int(max_elements)
         self.blocks = None if blocks is None else int(blocks)
-        (
-            self.double_buffered,
-            self.deferred_consumption,
-        ) = _buffer_modes_from_env()
+        if deferred_consumption is None:
+            (
+                self.double_buffered,
+                self.deferred_consumption,
+            ) = _buffer_modes_from_env()
+        else:
+            self.double_buffered = False
+            self.deferred_consumption = bool(deferred_consumption)
         self.wait_nanosleep_cycles = _wait_nanosleep_cycles_from_env()
-        self.threads = _threads_from_env()
+        if threads is None:
+            self.threads = _threads_from_env()
+        else:
+            resolved_threads = int(threads)
+            if not 32 <= resolved_threads <= 1024 or resolved_threads % 32 != 0:
+                raise ValueError(
+                    "hierarchical threads must be a multiple of 32 in [32, 1024]"
+                )
+            self.threads = resolved_threads
         self.vectorized_bf16x2 = _vectorized_bf16x2_from_env()
         self.vectorized_bf16x2_max_elements = _vectorized_bf16x2_max_elements_from_env()
         self._layout = _make_layout(self.max_elements)

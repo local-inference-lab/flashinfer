@@ -1194,3 +1194,46 @@ def test_caps_accept_divisible_head_ratios_and_reject_invalid_capacity() -> None
             value_heads=1,
             state_index_columns=1,
         )
+
+
+@pytest.mark.parametrize("query_lengths", [(1,), (1, 1), (4, 2, 1)])
+def test_gdn_decode_ratio_2_matches_reference(query_lengths: tuple[int, ...]) -> None:
+    device = require_sm120()
+    columns = max(query_lengths)
+    max_seqs = len(query_lengths)
+    binding, tensors = _make_case(
+        device=device,
+        query_lengths=query_lengths,
+        max_tokens=max_seqs * columns,
+        max_seqs=max_seqs,
+        key_heads=16,
+        value_heads=32,
+        columns=columns,
+        accepted=query_lengths,
+    )
+    expected_state = tensors["recurrent_state"].clone()
+    expected = gdn.reference.decode(
+        tensors["mixed_qkv"],
+        tensors["a"],
+        tensors["b"],
+        tensors["z"],
+        tensors["A_log"],
+        tensors["dt_bias"],
+        tensors["norm_weight"],
+        expected_state,
+        tensors["query_start_loc"],
+        tensors["num_accepted_tokens"],
+        tensors["state_indices"],
+        tensors["num_seqs"],
+        tensors["num_tokens"],
+        key_heads=16,
+        value_heads=32,
+        gate_activation="sigmoid",
+    )
+    actual = gdn.run(binding)
+    torch.cuda.synchronize(device)
+    live = sum(query_lengths)
+    torch.testing.assert_close(actual[:live], expected[:live], rtol=1e-2, atol=2e-2)
+    torch.testing.assert_close(
+        tensors["recurrent_state"], expected_state, rtol=1e-5, atol=2e-5
+    )

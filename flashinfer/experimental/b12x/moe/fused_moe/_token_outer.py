@@ -331,6 +331,9 @@ def _gemm(
             if Activation == "swigluoai_uninterleave":
                 gate = gate * tl.div_rn(1.0, 1.0 + tl.exp(-SiluAlpha * gate))
                 up = up + SiluBeta
+            elif Activation == "geglu":
+                inner = 0.7978845608028654 * (gate + 0.044715 * gate * gate * gate)
+                gate = gate * tl.div_rn(1.0, 1.0 + tl.exp(-2.0 * inner))
             else:
                 gate = gate * tl.div_rn(1.0, 1.0 + tl.exp(-gate))
             if ClampAfter and Limit is not None:

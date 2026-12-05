@@ -6,11 +6,16 @@ import torch
 
 
 VECTOR_ALIGNMENT_BYTES = 16
+QWEN_COMBINE_NORM_STREAMS = 4
+QWEN_COMBINE_NORM_HIDDEN_SIZES = (2_048, 2_560)
 
 
 def is_qwen_combine_norm_contract(*, streams: int, hidden_size: int) -> bool:
-    """Return whether the logical shape is the Qwen3.8 production contract."""
-    return int(streams) == 4 and int(hidden_size) == 2_560
+    """Return whether the logical shape is a supported Qwen combine+norm contract."""
+    return (
+        int(streams) == QWEN_COMBINE_NORM_STREAMS
+        and int(hidden_size) in QWEN_COMBINE_NORM_HIDDEN_SIZES
+    )
 
 
 def supports_combine_norm(
@@ -44,7 +49,9 @@ def require_cute_combine_norm(
         hidden_size=hidden_size,
     ):
         raise ValueError(
-            "HyperConnection CuTe combine+norm requires streams=4 and hidden_size=2560"
+            "HyperConnection CuTe combine+norm requires "
+            f"streams={QWEN_COMBINE_NORM_STREAMS} and "
+            f"hidden_size in {QWEN_COMBINE_NORM_HIDDEN_SIZES}"
         )
     if not isinstance(state, torch.Tensor) or not state.is_cuda:
         raise RuntimeError(
@@ -124,6 +131,8 @@ def require_cute_combine_norm(
 
 
 __all__ = [
+    "QWEN_COMBINE_NORM_HIDDEN_SIZES",
+    "QWEN_COMBINE_NORM_STREAMS",
     "VECTOR_ALIGNMENT_BYTES",
     "is_qwen_combine_norm_contract",
     "require_cute_combine_norm",

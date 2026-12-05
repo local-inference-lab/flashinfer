@@ -214,7 +214,7 @@ def test_off_returns_lowerable_assignment_for_materialized_default():
     assert _tuning.TUNING.lower(q, None, choice) == config
 
 
-@pytest.mark.parametrize("tokens", [512, 1023, 1024])
+@pytest.mark.parametrize("tokens", [128, 255, 256, 512, 1024])
 @pytest.mark.parametrize("operation", ["pre", "post_pre"])
 @pytest.mark.parametrize("with_norm", [False, True])
 def test_lagged_search_uses_fused_until_tma_prefill(tokens, operation, with_norm):
@@ -226,7 +226,7 @@ def test_lagged_search_uses_fused_until_tma_prefill(tokens, operation, with_norm
     )
     configurations = [config for _, config in _tuning.TUNING.choices(q, None)]
     expected = {"tf32_fused"}
-    if with_norm and tokens >= 1024:
+    if with_norm and tokens >= 256:
         expected.add("tf32_tma")
     assert {config.backend for config in configurations} == expected
     assert _tuning.TUNING.default_config(q, None) in configurations

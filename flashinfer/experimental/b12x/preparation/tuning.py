@@ -2,12 +2,19 @@
 
 from __future__ import annotations
 
+import ast
+import functools
+import hashlib
+import inspect
 import json
 import pickle
 import re
+import textwrap
+import types
 from collections.abc import Callable, Iterable, Iterator, Mapping
-from dataclasses import dataclass, fields, replace
+from dataclasses import dataclass, field, fields, replace
 from enum import Enum
+from pathlib import Path
 from typing import Generic, TypeVar
 
 from .types import DeviceIdentity, FrozenMapping
@@ -264,6 +271,229 @@ class CollectiveBucket:
             raise ValueError("collective payload exceeds its grid interval")
 
 
+_CONTRACT_CALLABLE_FIELDS = (
+    "encode_query",
+    "encode_config",
+    "decode_config",
+    "validate_query",
+    "validate_config",
+    "default_config",
+    "parameters",
+    "materialize",
+    "equivalence_key",
+    "collective_signature",
+    "collective_bucket",
+)
+
+
+def _encode_ast_value(value: object, seen: set[int]) -> object:
+    """Serialize a constant or closure binding without addresses or host paths."""
+    if value is None or type(value) in (bool, int, str):
+        return (type(value).__name__, value)
+    if type(value) is float:
+        return ("float", repr(value))
+    if isinstance(value, (bytes, bytearray)):
+        return ("bytes", bytes(value).hex())
+    if isinstance(value, FrozenMapping):
+        value = value.to_dict()
+    if isinstance(value, Mapping):
+        if id(value) in seen:
+            return ("cycle", type(value).__qualname__)
+        seen.add(id(value))
+        try:
+            items = [
+                (_encode_ast_value(k, seen), _encode_ast_value(v, seen))
+                for k, v in value.items()
+            ]
+            items.sort(key=lambda pair: json.dumps(pair[0], sort_keys=True))
+            return ("mapping", items)
+        finally:
+            seen.remove(id(value))
+    if isinstance(value, (tuple, list)):
+        if id(value) in seen:
+            return ("cycle", type(value).__qualname__)
+        seen.add(id(value))
+        try:
+            return (
+                type(value).__name__,
+                [_encode_ast_value(item, seen) for item in value],
+            )
+        finally:
+            seen.remove(id(value))
+    if isinstance(value, (set, frozenset)):
+        if id(value) in seen:
+            return ("cycle", type(value).__qualname__)
+        seen.add(id(value))
+        try:
+            items = [_encode_ast_value(item, seen) for item in value]
+            items.sort(key=lambda item: json.dumps(item, sort_keys=True))
+            return (type(value).__name__, items)
+        finally:
+            seen.remove(id(value))
+    if isinstance(value, types.CodeType):
+        return (
+            "code",
+            value.co_argcount,
+            value.co_kwonlyargcount,
+            value.co_varnames,
+            value.co_names,
+            value.co_freevars,
+            value.co_code.hex(),
+            _encode_ast_value(value.co_consts, seen),
+        )
+    if isinstance(value, Enum):
+        return (
+            "enum",
+            type(value).__module__,
+            type(value).__qualname__,
+            _encode_ast_value(value.value, seen),
+        )
+    if (
+        inspect.isfunction(value)
+        or inspect.ismethod(value)
+        or isinstance(value, functools.partial)
+    ):
+        if id(value) in seen:
+            return ("cycle", getattr(value, "__qualname__", type(value).__qualname__))
+        seen.add(id(value))
+        try:
+            return _describe_external_callable(value, seen)
+        finally:
+            seen.remove(id(value))
+    return ("object", type(value).__module__, type(value).__qualname__)
+
+
+def _describe_external_callable(target: object, seen: set[int]) -> object:
+    """Fingerprint a callable outside the b12x package by AST or bytecode."""
+    if isinstance(target, functools.partial):
+        return (
+            "partial",
+            _describe_external_callable(target.func, seen),
+            _encode_ast_value(target.args, seen),
+            _encode_ast_value(target.keywords, seen),
+        )
+    if inspect.ismethod(target):
+        owner = (
+            target.__self__
+            if inspect.isclass(target.__self__)
+            else type(target.__self__)
+        )
+        return (
+            "method",
+            owner.__module__,
+            owner.__qualname__,
+            _describe_external_callable(target.__func__, seen),
+        )
+    unwrapped = inspect.unwrap(target)
+    defaults = _encode_ast_value(getattr(unwrapped, "__defaults__", None), seen)
+    kwdefaults = _encode_ast_value(getattr(unwrapped, "__kwdefaults__", None), seen)
+    closure = []
+    for cell in getattr(unwrapped, "__closure__", None) or ():
+        try:
+            closure.append(_encode_ast_value(cell.cell_contents, seen))
+        except ValueError:
+            closure.append(("empty_cell",))
+    ast_dump = None
+    if inspect.isfunction(unwrapped) or inspect.isclass(unwrapped):
+        try:
+            source = textwrap.dedent(inspect.getsource(unwrapped))
+            ast_dump = ast.dump(ast.parse(source), include_attributes=False)
+        except (OSError, TypeError, SyntaxError, IndentationError):
+            ast_dump = None
+    if ast_dump is not None:
+        return (
+            "ast",
+            getattr(unwrapped, "__module__", None),
+            getattr(unwrapped, "__qualname__", None),
+            ast_dump,
+            defaults,
+            kwdefaults,
+            closure,
+        )
+    code = getattr(unwrapped, "__code__", None)
+    if isinstance(code, types.CodeType):
+        return (
+            "bytecode",
+            getattr(unwrapped, "__module__", None),
+            getattr(unwrapped, "__qualname__", None),
+            _encode_ast_value(code, seen),
+            defaults,
+            kwdefaults,
+            closure,
+        )
+    return (
+        "callable",
+        getattr(unwrapped, "__module__", type(unwrapped).__module__),
+        getattr(unwrapped, "__qualname__", type(unwrapped).__qualname__),
+    )
+
+
+def _contract_source_fingerprint(contract: TuningContract) -> str:
+    """Compute a deterministic AST and structure digest for a tuning contract."""
+    from b12x._lib.source_dependencies import source_dependencies
+
+    b12x_root = Path(__file__).resolve().parents[1]
+    deps = source_dependencies(b12x_root)
+    b12x_roots: set[tuple[str, Path]] = set()
+    callable_records = []
+    seen: set[int] = set()
+    for field_name in _CONTRACT_CALLABLE_FIELDS:
+        target = getattr(contract, field_name)
+        if target is None:
+            continue
+        discovered: tuple[tuple[str, Path], ...] = ()
+        try:
+            discovered = deps.callable_sources(target)
+        except (OSError, TypeError, ValueError):
+            discovered = ()
+        in_b12x = tuple(
+            (module, path)
+            for module, path in discovered
+            if path.is_relative_to(b12x_root)
+        )
+        if in_b12x:
+            b12x_roots.update(in_b12x)
+            callable_records.append(
+                (
+                    field_name,
+                    "b12x",
+                    tuple(module for module, _ in in_b12x),
+                    getattr(target, "__qualname__", type(target).__qualname__),
+                )
+            )
+        else:
+            callable_records.append(
+                (field_name, _describe_external_callable(target, seen))
+            )
+    payload = {
+        "component_id": contract.component_id,
+        "query_schema_version": contract.query_schema_version,
+        "config_schema_version": contract.config_schema_version,
+        "semantic_version": contract.semantic_version,
+        "candidate_contract_version": contract.candidate_contract_version,
+        "query_fields": sorted(contract.query_fields),
+        "config_fields": sorted(contract.config_fields),
+        "knobs": [
+            (
+                knob.name,
+                None if knob.values is None else _identity(knob.values),
+                knob.binding.value,
+                _identity(knob.when),
+                _identity(knob.otherwise),
+            )
+            for knob in contract.knobs
+        ],
+        "callables": callable_records,
+        "b12x_ast": deps.ast_fingerprint(tuple(sorted(b12x_roots)))
+        if b12x_roots
+        else None,
+    }
+    encoded = json.dumps(
+        payload, sort_keys=True, separators=(",", ":"), allow_nan=False
+    )
+    return hashlib.sha256(encoded.encode()).hexdigest()
+
+
 @dataclass(frozen=True, kw_only=True)
 class TuningContract(Generic[QueryT, ConfigT]):
     component_id: str
@@ -295,6 +525,18 @@ class TuningContract(Generic[QueryT, ConfigT]):
     ) = None
     collective_signature: Callable[[QueryT], Mapping[str, object]] | None = None
     collective_bucket: Callable[[QueryT], CollectiveBucket | None] | None = None
+    _source_fingerprint: str | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
+
+    @property
+    def source_fingerprint(self) -> str:
+        """Deterministic AST/source content digest of this contract and its b12x closure."""
+        value = self._source_fingerprint
+        if value is None:
+            value = _contract_source_fingerprint(self)
+            object.__setattr__(self, "_source_fingerprint", value)
+        return value
 
     def __post_init__(self):
         if not re.fullmatch(r"[a-z][a-z0-9_.-]*", self.component_id):

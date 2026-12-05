@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 from ._preparation import plan, query_from_runtime
+from ._proxy import ABI_VERSION as PROXY_ABI_VERSION
 from ._tuning import RoceQuery
 from .roce_oneshot import (
     API_VERSION,
@@ -17,6 +18,7 @@ from .roce_oneshot import (
 
 __all__ = [
     "API_VERSION",
+    "PROXY_ABI_VERSION",
     "AllReduce",
     "DEFAULT_MAX_GATHER_BYTES",
     "DEFAULT_MAX_SIZE",

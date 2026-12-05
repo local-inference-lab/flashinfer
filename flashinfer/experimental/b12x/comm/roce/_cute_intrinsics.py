@@ -164,6 +164,33 @@ def spin_until_eq_acquire_sys(
 
 
 @dsl_user_op
+def spin_until_eq_acquire_gpu(
+    addr: Int64, expected: Uint32, *, loc=None, ip=None
+) -> None:
+    """Spin in GPU L2 until the word at ``addr`` equals ``expected`` (GPU scope)."""
+    _asm(
+        None,
+        [
+            Int64(addr).ir_value(loc=loc, ip=ip),
+            Uint32(expected).ir_value(loc=loc, ip=ip),
+        ],
+        """
+        {
+            .reg .pred pending;
+            .reg .b32 seen;
+        roce_gpu_wait:
+            ld.acquire.gpu.global.u32 seen, [$0];
+            setp.ne.u32 pending, seen, $1;
+            @pending bra roce_gpu_wait;
+        }
+        """,
+        "l,r",
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
 def ld_relaxed_sys_v4_u32(
     addr: Int64, *, loc=None, ip=None
 ) -> Tuple[Uint32, Uint32, Uint32, Uint32]:

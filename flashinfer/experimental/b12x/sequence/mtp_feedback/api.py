@@ -6,6 +6,7 @@ from ..._lib.gating import has_cutlass_dsl, has_triton
 
 from . import reference
 from ._impl import Binding, Caps, Plan, bind, plan, run
+from ._kernels import run_mtp_feedback
 from ._preparation import invocation_from_tensors
 from ._tuning import MtpFeedbackConfig, MtpFeedbackQuery
 
@@ -26,6 +27,7 @@ __all__ = [
     "invocation_from_tensors",
     "bind",
     "run",
+    "run_mtp_feedback",
     "reference",
     "is_supported",
 ]

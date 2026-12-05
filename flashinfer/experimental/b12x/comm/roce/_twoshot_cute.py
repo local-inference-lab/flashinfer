@@ -149,6 +149,7 @@ class _RoceTwoshotLaunch(_RoceOneshotLaunch):
         self,
         input_ptr: cute.Pointer,
         output_ptr: cute.Pointer,
+        addend_base: Int64,
         size_packs: Int32,
         nbytes: Int32,
         chunk_packs: Int32,
@@ -169,6 +170,7 @@ class _RoceTwoshotLaunch(_RoceOneshotLaunch):
         self.kernel(
             input_ptr,
             output_ptr,
+            addend_base,
             size_packs,
             nbytes,
             chunk_packs,
@@ -194,6 +196,7 @@ class _RoceTwoshotLaunch(_RoceOneshotLaunch):
         self,
         input_ptr: cute.Pointer,
         output_ptr: cute.Pointer,
+        addend_base: Int64,
         size_packs: Int32,
         nbytes: Int32,
         chunk_packs: Int32,
@@ -249,7 +252,8 @@ class _RoceTwoshotLaunch(_RoceOneshotLaunch):
                     fence_sc_sys()
                     st_relaxed_sys_u32(ctrl_base, seq)
 
-            # 2. stage every peer's shard, chunk by chunk
+            # 2. stage every peer's shard (plus optional fused addend), chunk by chunk
+            eff_words = cute.make_rmem_tensor((4,), cutlass.Uint32)
             for chunk in cutlass.range(chunks, unroll=1):
                 for shard in cutlass.range_constexpr(self._world_size):
                     if cutlass.const_expr(shard != self._rank):
@@ -260,13 +264,15 @@ class _RoceTwoshotLaunch(_RoceOneshotLaunch):
                         stage_index = lo + index
                         while stage_index < hi:
                             offset = Int64(stage_index) * Int64(PACK_BYTES)
-                            words = ld_global_v4_u32(input_base + offset)
+                            self._load_effective_words(
+                                input_base, addend_base, offset, eff_words
+                            )
                             st_global_v4_u32(
                                 send_base + offset,
-                                words[0],
-                                words[1],
-                                words[2],
-                                words[3],
+                                eff_words[0],
+                                eff_words[1],
+                                eff_words[2],
+                                eff_words[3],
                             )
                             stage_index += stride
                 cute.arch.sync_threads()
@@ -279,6 +285,7 @@ class _RoceTwoshotLaunch(_RoceOneshotLaunch):
                 )
 
             # 3. reduce our shard in fixed rank order as peers' chunks arrive
+            local_words = cute.make_rmem_tensor((4,), cutlass.Uint32)
             for chunk in cutlass.range(chunks, unroll=1):
                 if ld_relaxed_gpu_u32(poison_ptr) == Uint32(0):
                     self._wait_chunk(
@@ -299,14 +306,19 @@ class _RoceTwoshotLaunch(_RoceOneshotLaunch):
                         )
                         for source in cutlass.range_constexpr(self._world_size):
                             if cutlass.const_expr(source == self._rank):
-                                words = ld_global_v4_u32(input_base + offset)
+                                self._load_effective_words(
+                                    input_base, addend_base, offset, local_words
+                                )
+                                self._accumulate_words(
+                                    accumulator, local_words, source == 0
+                                )
                             else:
                                 words = ld_relaxed_sys_v4_u32(
                                     recv_base
                                     + Int64(source * 2) * shard_cap
                                     + shard_offset
                                 )
-                            self._accumulate_words(accumulator, words, source == 0)
+                                self._accumulate_words(accumulator, words, source == 0)
                         self._store_accumulator(output_base + offset, accumulator)
                         self._store_accumulator(send_base + offset, accumulator)
                         reduce_index += stride
@@ -427,6 +439,7 @@ def get_launcher(
         launch,
         _dummy(cutlass.Uint32, 16),
         _dummy(cutlass.Uint32, 16),
+        0,
         1,
         16,
         1,
@@ -442,7 +455,7 @@ def get_launcher(
         1,
         1,
         current_cuda_stream(),
-        compile_spec=KernelCompileSpec.from_key("comm.roce.twoshot", 2, cache_key),
+        compile_spec=KernelCompileSpec.from_key("comm.roce.twoshot", 3, cache_key),
     )
 
     def run(
@@ -462,6 +475,7 @@ def get_launcher(
         poison_address: int,
         spin_limit: int,
         grid_x: int,
+        addend_address: int = 0,
     ) -> None:
         """Launch the compiled kernel with runtime scalar arguments."""
         raw(
@@ -471,6 +485,7 @@ def get_launcher(
             make_ptr(
                 cutlass.Uint32, output_address, cute.AddressSpace.gmem, assumed_align=16
             ),
+            int(addend_address),
             int(size_packs),
             int(nbytes),
             int(chunk_packs),

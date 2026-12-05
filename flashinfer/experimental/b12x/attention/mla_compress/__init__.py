@@ -14,6 +14,8 @@ META = OpMeta(
         "plan",
         "bind",
         "run",
+        "run_ratio1",
+        "run_ratio2",
         "reference",
         "is_supported",
     ),

@@ -26,9 +26,7 @@ import cutlass.utils as utils_basic
 
 from b12x.attention._shared.cute import copy as cute_copy
 from b12x.attention._shared.cute import ops as cute_ops
-from b12x.attention._shared.cute import (
-    pipeline as cute_pipeline,
-)
+from b12x._lib import pipeline as b12x_pipeline
 from b12x.attention._shared.contiguous import layout_utils
 from b12x.attention._shared.contiguous.cute_dsl_utils import (
     assume_tensor_aligned,
@@ -136,6 +134,7 @@ def warp_mma_gemm_rs(
     smem_thr_copy_B: cute.TiledCopy,
     tCcB: Optional[cute.Tensor] = None,
     valid_k: Optional[Int32] = None,
+    valid_k_lo: Optional[Int32] = None,
 ):
     tCrB_copy_view = smem_thr_copy_B.retile(tCrB)
     cute.copy(smem_thr_copy_B, tCsB[None, None, 0], tCrB_copy_view[None, None, 0])
@@ -147,13 +146,18 @@ def warp_mma_gemm_rs(
                 tCrB_copy_view[None, None, k + 1],
             )
         if const_expr(tCcB is not None):
-            # TMA bounds describe the whole packed allocation, not this image.
-            # Zero masked V lanes in registers: softmax P=0 does not suppress NaN
-            # (or Inf) in another sequence/tail during the PV multiply.
+            # TMA bounds describe the whole packed allocation, not this image,
+            # and sliding-window tiles load pre-/post-window rows via TMA.
+            # Zero masked V lanes in registers: softmax P=0 does not suppress
+            # NaN (or Inf) in another sequence, tail, or out-of-window slot.
             fragment = tCrB[None, None, k]
             coordinates = tCcB[None, None, k]
             for element in cutlass.range_constexpr(cute.size(fragment)):
-                if coordinates[element][1] >= valid_k:
+                k_coord = coordinates[element][1]
+                masked = k_coord >= valid_k
+                if const_expr(valid_k_lo is not None):
+                    masked = masked | (k_coord < valid_k_lo)
+                if masked:
                     fragment[element] = tCrB.element_type(0.0)
         cute.gemm(tiled_mma, acc, tCrA[None, None, k], tCrB[None, None, k], acc)
 
@@ -861,7 +865,7 @@ class ContiguousAttentionForwardKernel:
         pipeline_kv_producer_group = cutlass.pipeline.CooperativeGroup(
             cutlass.pipeline.Agent.Thread
         )
-        pipeline_k = cute_pipeline.PipelineTmaAsync.create(
+        pipeline_k = b12x_pipeline.PipelineTmaAsync.create(
             barrier_storage=storage.mbar_ptr_K.data_ptr(),
             num_stages=self.num_stages,
             producer_group=pipeline_kv_producer_group,
@@ -869,7 +873,7 @@ class ContiguousAttentionForwardKernel:
             tx_count=self.tma_copy_bytes["K"],
             defer_sync=True,
         )
-        pipeline_v = cute_pipeline.PipelineTmaAsync.create(
+        pipeline_v = b12x_pipeline.PipelineTmaAsync.create(
             barrier_storage=storage.mbar_ptr_V.data_ptr(),
             num_stages=self.num_stages,
             producer_group=pipeline_kv_producer_group,
@@ -972,14 +976,14 @@ class ContiguousAttentionForwardKernel:
         tma_atom_Q: cute.CopyAtom,
         tma_atom_K: cute.CopyAtom,
         tma_atom_V: cute.CopyAtom,
-        pipeline_k: cute_pipeline.PipelineTmaAsync,
-        pipeline_v: cute_pipeline.PipelineTmaAsync,
+        pipeline_k: b12x_pipeline.PipelineTmaAsync,
+        pipeline_v: b12x_pipeline.PipelineTmaAsync,
         mbar_ptr_Q: cutlass.Pointer,
         block_info: BlockInfo,
         SeqlenInfoCls: Callable,
         TileSchedulerCls: Callable,
     ):
-        kv_producer_state = cute_pipeline.make_pipeline_state(
+        kv_producer_state = b12x_pipeline.make_pipeline_state_simple(
             cutlass.pipeline.PipelineUserType.Producer, self.num_stages
         )
         tile_scheduler = TileSchedulerCls()
@@ -1096,8 +1100,8 @@ class ContiguousAttentionForwardKernel:
         tSsQ: cute.Tensor,
         tSsK: cute.Tensor,
         tOsVt: cute.Tensor,
-        pipeline_k: cutlass.pipeline.PipelineAsync,
-        pipeline_v: cutlass.pipeline.PipelineAsync,
+        pipeline_k: b12x_pipeline.PipelineAsync,
+        pipeline_v: b12x_pipeline.PipelineAsync,
         softmax: Softmax,
         seqlen: SeqlenInfoQK,
         batch_idx: Int32,
@@ -1107,6 +1111,9 @@ class ContiguousAttentionForwardKernel:
         aux_tensors=None,
         fastdiv_mods=None,
         is_first_n_block: cutlass.Constexpr = False,
+        mask_v_bounds: cutlass.Constexpr = False,
+        valid_k_hi: Optional[Int32] = None,
+        valid_k_lo: Optional[Int32] = None,
     ):
         pipeline_k.consumer_wait(
             kv_consumer_state, pipeline_k.consumer_try_wait(kv_consumer_state)
@@ -1152,6 +1159,7 @@ class ContiguousAttentionForwardKernel:
             pipeline_v.consumer_wait(
                 kv_consumer_state, pipeline_v.consumer_try_wait(kv_consumer_state)
             )
+            n_block_base = n_block * self.tile_n
             warp_mma_gemm_rs(
                 thr_mma_pv,
                 acc_O,
@@ -1167,9 +1175,18 @@ class ContiguousAttentionForwardKernel:
                 tCcB=thr_mma_pv.partition_B(
                     cute.make_identity_tensor((self.tile_hdimv, self.tile_n))
                 )
-                if const_expr(is_first_n_block or self.is_block_sparse)
+                if const_expr(is_first_n_block or self.is_block_sparse or mask_v_bounds)
                 else None,
-                valid_k=seqlen.seqlen_k - n_block * self.tile_n,
+                valid_k=(
+                    valid_k_hi - n_block_base
+                    if const_expr(valid_k_hi is not None)
+                    else seqlen.seqlen_k - n_block_base
+                ),
+                valid_k_lo=(
+                    valid_k_lo - n_block_base
+                    if const_expr(valid_k_lo is not None)
+                    else None
+                ),
             )
             pipeline_v.consumer_release(kv_consumer_state)
         kv_consumer_state.advance()
@@ -1188,8 +1205,8 @@ class ContiguousAttentionForwardKernel:
         sV: cute.Tensor,
         sVt: cute.Tensor,
         sO: cute.Tensor,
-        pipeline_k: cutlass.pipeline.PipelineAsync,
-        pipeline_v: cutlass.pipeline.PipelineAsync,
+        pipeline_k: b12x_pipeline.PipelineAsync,
+        pipeline_v: b12x_pipeline.PipelineAsync,
         mbar_ptr_Q: cutlass.Pointer,
         gmem_tiled_copy_Q: cute.TiledCopy,
         gmem_tiled_copy_O: cute.TiledCopy,
@@ -1258,10 +1275,14 @@ class ContiguousAttentionForwardKernel:
                 for r in cutlass.range_constexpr(softmax.num_rows):
                     normalization_row = m_block * self.tile_m + taccOcO_mn[r, 0][0]
                     if normalization_row < seqlen.seqlen_q:
-                        softmax.row_max[r] = aux_tensors[0][head_idx, seqlen.offset_q + normalization_row]
-                        softmax.row_sum[r] = aux_tensors[1][head_idx, seqlen.offset_q + normalization_row]
+                        softmax.row_max[r] = aux_tensors[0][
+                            head_idx, seqlen.offset_q + normalization_row
+                        ]
+                        softmax.row_sum[r] = aux_tensors[1][
+                            head_idx, seqlen.offset_q + normalization_row
+                        ]
             acc_O.fill(0.0)
-            kv_consumer_state = cute_pipeline.make_pipeline_state(
+            kv_consumer_state = b12x_pipeline.make_pipeline_state_simple(
                 cutlass.pipeline.PipelineUserType.Consumer, self.num_stages
             )
 
@@ -1318,6 +1339,37 @@ class ContiguousAttentionForwardKernel:
                         aux_tensors=aux_tensors,
                     )
             else:
+                m_idx_min = m_block * self.tile_m
+                m_idx_max_excl = (m_block + 1) * self.tile_m
+                if const_expr(self.pack_gqa and self.qhead_per_kvhead > 1):
+                    m_idx_min = m_idx_min // self.qhead_per_kvhead
+                    m_idx_max_excl = cute.ceil_div(
+                        m_idx_max_excl, self.qhead_per_kvhead
+                    )
+                m_idx_max_excl = cutlass.min(m_idx_max_excl, seqlen.seqlen_q)
+                q_to_k_offset = seqlen.seqlen_k - seqlen.seqlen_q
+                tile_k_valid_hi = seqlen.seqlen_k
+                if const_expr(self.is_causal):
+                    tile_k_valid_hi = cutlass.min(
+                        tile_k_valid_hi, m_idx_max_excl + q_to_k_offset
+                    )
+                if const_expr(
+                    self.is_local and block_info.window_size_right is not None
+                ):
+                    tile_k_valid_hi = cutlass.min(
+                        tile_k_valid_hi,
+                        m_idx_max_excl + q_to_k_offset + block_info.window_size_right,
+                    )
+                tile_k_valid_lo = (
+                    cutlass.max(
+                        m_idx_min + q_to_k_offset - block_info.window_size_left,
+                        Int32(0),
+                    )
+                    if const_expr(
+                        self.is_local and block_info.window_size_left is not None
+                    )
+                    else None
+                )
                 n_block_min, n_block_max = block_info.get_n_block_min_max(
                     seqlen, m_block
                 )
@@ -1347,6 +1399,8 @@ class ContiguousAttentionForwardKernel:
                         partial(mask_fn, mask_seqlen=True),
                         aux_tensors=aux_tensors,
                         is_first_n_block=True,
+                        valid_k_hi=tile_k_valid_hi,
+                        valid_k_lo=tile_k_valid_lo,
                     )
                     n_block_max -= 1
 
@@ -1383,6 +1437,9 @@ class ContiguousAttentionForwardKernel:
                                 m_block,
                                 partial(mask_fn, mask_seqlen=False),
                                 aux_tensors=aux_tensors,
+                                mask_v_bounds=self.is_local,
+                                valid_k_hi=tile_k_valid_hi,
+                                valid_k_lo=tile_k_valid_lo,
                             )
                         n_block_max = cutlass.min(
                             n_block_max, n_block_min_causal_local_mask
@@ -1456,6 +1513,9 @@ class ContiguousAttentionForwardKernel:
                                 m_block,
                                 partial(mask_fn, mask_seqlen=False),
                                 aux_tensors=aux_tensors,
+                                mask_v_bounds=True,
+                                valid_k_hi=tile_k_valid_hi,
+                                valid_k_lo=tile_k_valid_lo,
                             )
 
             sink_val = None

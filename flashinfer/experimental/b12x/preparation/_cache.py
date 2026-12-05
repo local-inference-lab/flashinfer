@@ -113,6 +113,10 @@ class SelectionCache:
                 agreed.setdefault(key, record)
         self._agreed_records = agreed
 
+    def set_agreed_records(self, records: Mapping[str, object]) -> None:
+        """Install pre-reconciled selection records for cross-rank agreement."""
+        self._agreed_records = dict(records)
+
     def flush(self):
         """Merge pending records into the file under its lock."""
         if not self._pending:
@@ -148,7 +152,7 @@ class SelectionCache:
             self._pending = pending
             raise
 
-    def save(self, key, *, assignment, config, coverage, programs, finalists=None):
+    def save(self, key, *, assignment, config, coverage, programs):
         """Record a completed selection; it reaches the file at the next flush."""
         record = {
             "assignment": FrozenMapping(assignment).to_dict(),
@@ -161,16 +165,6 @@ class SelectionCache:
                 )
             ],
         }
-        if finalists is not None:
-            record["finalists"] = [
-                {
-                    "assignment": item.assignment.to_dict(),
-                    "family": item.family.to_dict(),
-                    "candidate_index": item.candidate_index,
-                    "latency_us": item.latency_us,
-                }
-                for item in finalists
-            ]
         update = {key: record}
         self.records.update(update)
         if self._agreed_records is not None:

@@ -42,7 +42,50 @@ from .pcie_vocab_argmax import (
 from ._preparation import plan, query_from_runtime
 from ._tuning import PcieConfig, PcieQuery
 from ._collective_tuning import CollectiveConfig, CollectiveQuery
+from ._cuda_ipc import CudaRTLibrary
+from ._dma_preparation import query_from_metadata as dma_query_from_metadata
+from ._oneshot_preparation import (
+    _grouped_inputs as oneshot_grouped_inputs,
+    _prepare_fused_call as oneshot_prepare_fused_call,
+    _state as _oneshot_state,
+)
+from ._owner_preparation import (
+    collective as owner_collective,
+    plan as owner_plan,
+    prepared_call as owner_prepared_call,
+    query_from_runtime as owner_query_from_runtime,
+)
+from ._row_reductions import (
+    ISLAND_WIDE_MAX_BLOCKS,
+    get_tp8_ro_mix7168_launcher,
+    get_tp8_ro_norm3584_launcher,
+    get_tp8_ro_resnorm7168_launcher,
+    run_island_mix7168,
+    run_island_norm3584,
+    run_island_resnorm7168,
+    supports_island_fused_rows,
+)
+from ._twoshot_preparation import prepared_call as twoshot_prepared_call
 from b12x.preparation import Plan
+
+
+def oneshot_has_eager_tables(channel) -> bool:
+    """Return True when a oneshot channel has eager pointer tables provisioned."""
+    return bool(getattr(_oneshot_state(channel), "eager_tables", None))
+
+
+def channel_has_eager_ptrs(channel) -> bool:
+    """Return True when a oneshot channel exposes eager peer pointers."""
+    return getattr(channel, "_eager_ptrs", None) is not None
+
+
+def allocate_shared_buffer(
+    exchange_group, nbytes: int, *, zero_fill: bool = True, ipc=None
+):
+    """Allocate a symmetric IPC-shared byte buffer across ``exchange_group``."""
+    return OneshotAllReduce._allocate_shared_buffer(
+        exchange_group, nbytes, zero_fill=zero_fill, ipc=ipc
+    )
 
 
 def is_supported(device=None) -> bool:
@@ -78,5 +121,25 @@ __all__ = [
     "parse_oneshot_max_size",
     "lse_reduce_scatter_reference",
     "owner_stage_reference",
+    "CudaRTLibrary",
+    "ISLAND_WIDE_MAX_BLOCKS",
+    "allocate_shared_buffer",
+    "channel_has_eager_ptrs",
+    "dma_query_from_metadata",
+    "get_tp8_ro_mix7168_launcher",
+    "get_tp8_ro_norm3584_launcher",
+    "get_tp8_ro_resnorm7168_launcher",
+    "oneshot_grouped_inputs",
+    "oneshot_has_eager_tables",
+    "oneshot_prepare_fused_call",
+    "owner_collective",
+    "owner_plan",
+    "owner_prepared_call",
+    "owner_query_from_runtime",
+    "run_island_mix7168",
+    "run_island_norm3584",
+    "run_island_resnorm7168",
+    "supports_island_fused_rows",
+    "twoshot_prepared_call",
     "is_supported",
 ]

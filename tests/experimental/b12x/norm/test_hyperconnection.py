@@ -299,17 +299,22 @@ def test_production_entry_point_never_falls_back_to_torch_on_cpu() -> None:
 def test_cute_combine_norm_dispatch_contract_is_explicit() -> None:
     from b12x.norm.hyperconnection import _cute_config
 
-    assert _cute_config.is_qwen_combine_norm_contract(
-        streams=4,
-        hidden_size=2560,
-    )
-    assert _cute_config.supports_combine_norm(
-        streams=4,
-        hidden_size=2560,
-    )
+    for hidden_size in (2048, 2560):
+        assert _cute_config.is_qwen_combine_norm_contract(
+            streams=4,
+            hidden_size=hidden_size,
+        )
+        assert _cute_config.supports_combine_norm(
+            streams=4,
+            hidden_size=hidden_size,
+        )
     assert not _cute_config.supports_combine_norm(
         streams=3,
         hidden_size=2560,
+    )
+    assert not _cute_config.supports_combine_norm(
+        streams=4,
+        hidden_size=64,
     )
 
 
@@ -1049,8 +1054,8 @@ def test_combine_norm_uses_cute_and_rejects_non_qwen_geometry(
         normalized.copy_(state)
 
     monkeypatch.setattr(_cute, "combine_norm", fake_cute)
-    for tokens in (4, 64):
-        streams, hidden_size = 4, 2560
+    for tokens, hidden_size in ((4, 2560), (64, 2560), (4, 2048)):
+        streams = 4
         width = streams * hidden_size
         plan = hc.plan(
             hc.Caps(
@@ -1081,7 +1086,10 @@ def test_combine_norm_uses_cute_and_rejects_non_qwen_geometry(
             streams=streams,
         )
     )
-    with pytest.raises(ValueError, match="requires streams=4 and hidden_size=2560"):
+    with pytest.raises(
+        ValueError,
+        match=r"requires streams=4 and hidden_size in \(2048, 2560\)",
+    ):
         hc.run_combine_norm(
             torch.zeros((tokens, width), dtype=torch.bfloat16, device=device),
             torch.zeros((tokens, hidden_size), dtype=torch.bfloat16, device=device),
@@ -1092,7 +1100,7 @@ def test_combine_norm_uses_cute_and_rejects_non_qwen_geometry(
         )
     torch.cuda.synchronize(device)
 
-    assert cute_shapes == [(4, 10240), (64, 10240)]
+    assert cute_shapes == [(4, 10240), (64, 10240), (4, 8192)]
     assert not hasattr(_kernels, "_combine_norm_kernel")
 
 

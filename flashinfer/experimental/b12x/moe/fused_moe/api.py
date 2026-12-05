@@ -11,17 +11,37 @@ from ..._lib.gating import default_is_supported
 from ..._lib.scratch import scratch_tensor
 from ...preparation.types import FrozenMapping, Plan, require_prepared
 from . import META
+from ._binding_ops import (
+    materialize_scale_templates,
+    prepared_moe_mxfp8_out,
+    prepared_moe_out,
+    prepared_moe_prequant_out,
+    prepared_routed_moe_out,
+    release_scale_templates,
+    release_weight_views,
+    scale_buffers,
+    supports_prequant_mxfp8,
+)
 from ._compat import Caps
 from ._impl import (
+    B12XFP4ExpertWeights,
     TPMoEScratchPlan,
     TPMoEFP4Binding as Binding,
     TPMoERouteBinding as RouteBinding,
     TPMoESparseFP4Binding as SparseBinding,
+    _w4a8_rp_shape as w4a8_rp_shape,
+    _w4a8_sfb_shape as w4a8_sfb_shape,
     b12x_moe_fp4 as _run,
     build_tp_moe_route_binding,
     build_tp_moe_sparse_fp4_binding,
     clear_tp_moe_caches as clear_caches,
+    is_w13_normalized,
     plan_tp_moe_scratch as plan,
+)
+from ._token_outer import (
+    _clear as token_outer_clear,
+    _pack as token_outer_pack,
+    _tasks as token_outer_tasks,
 )
 from .config import TrellisConfig
 from ._routing_ops import route_topk_out
@@ -33,7 +53,12 @@ from ._preparation import (
     plan_route_topk as _plan_route_topk,
     variant_for,
 )
-from .execution import ExecutionCapacity, RoutingSpec, plan_execution as _plan_execution
+from .execution import (
+    ExecutionCapacity,
+    RoutingSpec,
+    plan_execution as _plan_execution,
+    supports_route_output,
+)
 from .planning import (
     ActivationMode,
     ActivationSpec,
@@ -284,6 +309,18 @@ def run(*, binding: Binding):
 
     if isinstance(binding, TokenOuterBinding):
         return binding.run()
+    route_state = getattr(binding, "route_state", None)
+    if route_state is not None:
+        route_state.run(
+            binding.router_logits,
+            binding.selected_logits,
+            binding.topk_ids,
+            binding.topk_weights,
+            correction_bias=binding.correction_bias,
+            image_correction_bias=binding.image_correction_bias,
+            image_mask=binding.image_mask,
+            num_valid_tokens=binding.num_valid_tokens,
+        )
     return _run(binding=binding)
 
 
@@ -509,4 +546,21 @@ __all__ = [
     "run_fc2",
     "run_sparse",
     "run",
+    "B12XFP4ExpertWeights",
+    "is_w13_normalized",
+    "materialize_scale_templates",
+    "prepared_moe_mxfp8_out",
+    "prepared_moe_out",
+    "prepared_moe_prequant_out",
+    "prepared_routed_moe_out",
+    "release_scale_templates",
+    "release_weight_views",
+    "scale_buffers",
+    "supports_prequant_mxfp8",
+    "supports_route_output",
+    "token_outer_clear",
+    "token_outer_pack",
+    "token_outer_tasks",
+    "w4a8_rp_shape",
+    "w4a8_sfb_shape",
 ]

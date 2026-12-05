@@ -23,8 +23,9 @@ from b12x.preparation import FrozenMapping, Plan
 from b12x.preparation.types import require_prepared
 
 from ._cute_prefill_config import (
-    QWEN_HIDDEN_SIZE,
+    QWEN_HIDDEN_SIZES,
     QWEN_STREAMS,
+    is_qwen_projection_contract,
     projection_capacity_rows,
 )
 from ._tuning import MtpFeedbackConfig, MtpFeedbackQuery
@@ -61,10 +62,10 @@ class Caps:
         max_tokens = _positive("max_tokens", self.max_tokens)
         hidden_size = _positive("hidden_size", self.hidden_size)
         streams = _positive("streams", self.streams)
-        if hidden_size != QWEN_HIDDEN_SIZE or streams != QWEN_STREAMS:
+        if not is_qwen_projection_contract(streams=streams, hidden_size=hidden_size):
             raise ValueError(
-                "MTP feedback only implements the Qwen3.8 CuTe contract "
-                f"S={QWEN_STREAMS},H={QWEN_HIDDEN_SIZE}; got "
+                "MTP feedback only implements the Qwen CuTe contract "
+                f"S={QWEN_STREAMS},H in {QWEN_HIDDEN_SIZES}; got "
                 f"S={streams},H={hidden_size}"
             )
         if self.dtype != torch.bfloat16:

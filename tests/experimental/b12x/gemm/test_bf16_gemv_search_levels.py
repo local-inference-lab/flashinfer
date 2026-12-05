@@ -5,7 +5,15 @@ from types import SimpleNamespace
 
 import pytest
 
-from b12x.gemm.bf16_gemv._tuning import GemvConfig, GemvQuery, TUNING
+from b12x.gemm.bf16_gemv._tensor_core import TC_MAX_ROWS
+from b12x.gemm.bf16_gemv._tuning import (
+    _PREFILL_TK128_TILES,
+    GemvConfig,
+    GemvQuery,
+    TUNING,
+    _tc_split_k_candidates,
+)
+from b12x.preparation import DeviceIdentity
 
 
 def query(**changes):
@@ -107,7 +115,7 @@ def test_audit_restores_small_projection_backends_and_preserves_pins():
                 "output_aligned",
             )
         ],
-        ("tc", {"max_rows": 9}),
+        ("tc", {"max_rows": TC_MAX_ROWS + 1}),
         ("tc", {"max_rows": 8, "in_features": 65}),
         ("tc", {"max_rows": 8, "source_dtype": "float32"}),
         ("tc", {"max_rows": 8, "weight_dtype": "float32"}),
@@ -145,20 +153,21 @@ def test_tensor_core_fp32_joins_existing_projection_candidates(n, rows):
         for tile in (1, 2, 4, 8)
         for threads in (128, 256)
     }
-    expected.add(GemvConfig(backend="tc"))
+    for sk in _tc_split_k_candidates(q):
+        expected.add(GemvConfig(backend="tc", split_k=sk))
     if n >= 256:
         expected.add(GemvConfig(backend="mma"))
     for output_dtype in ("bfloat16", "float32"):
         active = replace(q, output_dtype=output_dtype, autotune_effort="default")
-        dtype_expected = set(expected)
-        if output_dtype == "bfloat16" or hasattr(torch.ops.aten.mm, "dtype_out"):
-            dtype_expected.add(GemvConfig(backend="torch"))
         TUNING.validate_config(active, GemvConfig(backend="tc"), None)
-        assert choices(active) == dtype_expected
-        assert choices(replace(active, autotune_effort="audit")) == dtype_expected | {
+        assert choices(active) == expected
+        audit_expected = set(expected) | {
             GemvConfig(backend="mma"),
             GemvConfig(backend="prefill"),
         }
+        if output_dtype == "bfloat16" or hasattr(torch.ops.aten.mm, "dtype_out"):
+            audit_expected.add(GemvConfig(backend="torch"))
+        assert choices(replace(active, autotune_effort="audit")) == audit_expected
         assert TUNING.default_config(active, None).backend == "simt"
 
 
@@ -182,3 +191,66 @@ def test_tensor_core_projection_needs_no_workspace(output_dtype):
     )
     assert requirements.scratch_nbytes == 0
     assert not requirements.persistent
+
+
+def test_sm121_wide_n_decode_defaults_to_256_simt_threads():
+    gb10 = DeviceIdentity("nvidia", (12, 1), 48, "NVIDIA GB10")
+    rtx = DeviceIdentity("nvidia", (12, 0), 188, "RTX PRO 6000 Blackwell")
+    wide = replace(
+        query(),
+        max_rows=8,
+        in_features=5120,
+        out_features=32320,
+        output_dtype="float32",
+    )
+    assert TUNING.default_config(wide, gb10) == GemvConfig(
+        backend="simt", rows_per_tile=8, block_threads=256
+    )
+    assert TUNING.default_config(wide, rtx) == GemvConfig(
+        backend="simt", rows_per_tile=8, block_threads=128
+    )
+    narrow = replace(wide, out_features=384)
+    assert TUNING.default_config(narrow, gb10) == GemvConfig(
+        backend="simt", rows_per_tile=4, block_threads=128
+    )
+
+
+def test_large_n_prefill_exposes_tk128_tiles_and_validates_prefill_tile():
+    gb10 = DeviceIdentity("nvidia", (12, 1), 48, "NVIDIA GB10")
+    q_prefill = replace(
+        query(),
+        max_rows=256,
+        in_features=5120,
+        out_features=32320,
+        output_dtype="float32",
+        autotune_effort="default",
+    )
+    prefill_choices = {
+        cfg
+        for cfg in {c for _, c in TUNING.choices(q_prefill, gb10)}
+        if cfg.backend == "prefill"
+    }
+    assert prefill_choices == {
+        GemvConfig(backend="prefill", prefill_tile=tile)
+        for tile in _PREFILL_TK128_TILES
+    }
+    assert any(cfg.backend == "torch" for _, cfg in TUNING.choices(q_prefill, gb10))
+
+    q_small_m = replace(q_prefill, max_rows=16)
+    assert not any(
+        cfg.backend == "prefill" for _, cfg in TUNING.choices(q_small_m, gb10)
+    )
+
+    for bad_backend in ("simt", "tc", "mma", "torch"):
+        with pytest.raises(ValueError, match="prefill_tile"):
+            TUNING.validate_config(
+                q_prefill,
+                GemvConfig(backend=bad_backend, prefill_tile=_PREFILL_TK128_TILES[0]),
+                gb10,
+            )
+    with pytest.raises(ValueError, match="prefill_tile"):
+        TUNING.validate_config(
+            replace(q_prefill, in_features=5120 - 64),
+            GemvConfig(backend="prefill", prefill_tile=_PREFILL_TK128_TILES[0]),
+            gb10,
+        )

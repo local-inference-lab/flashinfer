@@ -49,6 +49,7 @@ META = OpMeta(
         "bind",
         "clear_caches",
         "is_supported",
+        "kda_prefill_out",
         "plan",
         "invocation_from_tensors",
         "reference",

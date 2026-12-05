@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
-import pickle
 import hashlib
+import json
+import os
+import pickle
 from collections.abc import Mapping
 from functools import lru_cache
-import json
 from pathlib import Path
 
 from b12x._lib.compile_plan import ProgramKey
@@ -35,25 +36,46 @@ def _factory_sources(factories):
 
 
 @lru_cache(maxsize=None)
-def _compiler_context(compute_capability):
-    from cutlass import cute
-    from triton import knobs
+def _static_triton_backend(compute_capability):
     from triton.backends.compiler import GPUTarget
-    from triton.compiler.compiler import get_cache_invalidating_env_vars, make_backend
+    from triton.compiler.compiler import make_backend
     from triton.runtime.cache import triton_key
-    from b12x._lib.compiler import _static_compile_cache_context
-    from b12x._lib.compile_options import resolve_compile_options
 
     major, minor = compute_capability
     backend = make_backend(GPUTarget("cuda", major * 10 + minor, 32))
+    return triton_key(), backend, backend.hash()
+
+
+def _active_triton_libdevice() -> tuple[str | None, str | None]:
+    from triton import knobs
+
+    nvidia_knobs = getattr(knobs, "nvidia", None)
+    knob_path = getattr(nvidia_knobs, "libdevice_path", None)
+    return (
+        None if knob_path is None else str(knob_path),
+        os.environ.get("TRITON_LIBDEVICE_PATH"),
+    )
+
+
+def _compiler_context(compute_capability):
+    from cutlass import cute
+    from triton import knobs
+    from triton.compiler.compiler import get_cache_invalidating_env_vars
+    from b12x._lib.compiler import _static_compile_cache_context
+    from b12x._lib.compile_options import resolve_compile_options
+
+    triton_version_key, backend, backend_hash = _static_triton_backend(
+        compute_capability
+    )
     hook = knobs.runtime.add_stages_inspection_hook
     return (
         _static_compile_cache_context(resolve_compile_options(cute.compile)),
-        triton_key(),
-        backend.hash(),
+        triton_version_key,
+        backend_hash,
         backend.parse_options({}).hash(),
         tuple(sorted(get_cache_invalidating_env_vars().items())),
         None if hook is None else hook()[0],
+        _active_triton_libdevice(),
     )
 
 

@@ -464,12 +464,52 @@ def _direct_b_fp8(
 
 
 @cute.jit
+def _mask_fp8_quad(
+    chunk_begin: Int32,
+    visible_begin: Int32,
+    visible_end: Int32,
+    base_entry: Int32,
+) -> Uint32:
+    # A zero softmax probability does not suppress NaNs in masked V rows.
+    # Build a 4-byte E4M3 register mask (0xFF = keep, 0x00 = +0.0) per quad.
+    mask = Uint32(0)
+    for offset in cutlass.range_constexpr(4):
+        pos = chunk_begin + base_entry + Int32(offset)
+        valid = (pos >= visible_begin) and (pos < visible_end)
+        mask = mask | cutlass.select_(valid, Uint32(0xFF << (offset * 8)), Uint32(0))
+    return mask
+
+
+@cute.jit
+def _mask_bf16_pair(
+    chunk_begin: Int32,
+    visible_begin: Int32,
+    visible_end: Int32,
+    base_entry: Int32,
+) -> Uint32:
+    # A zero softmax probability does not suppress NaNs in masked V rows.
+    # Build a 2-half BF16 register mask (0xFFFF = keep, 0x0000 = +0.0) per pair.
+    pos0 = chunk_begin + base_entry
+    pos1 = pos0 + Int32(1)
+    mask = cutlass.select_(
+        (pos0 >= visible_begin) and (pos0 < visible_end), Uint32(0xFFFF), Uint32(0)
+    )
+    mask = mask | cutlass.select_(
+        (pos1 >= visible_begin) and (pos1 < visible_end), Uint32(0xFFFF0000), Uint32(0)
+    )
+    return mask
+
+
+@cute.jit
 def pv_fp8(
     weights,
     acc,
     kv_smem_addr: Int32,
     weight_scale_addr: Int32,
     weight_addr: Int32,
+    chunk_begin: Int32,
+    visible_begin: Int32,
+    visible_end: Int32,
     local_warp: Int32,
     lane: Int32,
     local_tid: Int32,
@@ -568,6 +608,24 @@ def pv_fp8(
     a_row = (lane & Int32(7)) + ((lane >> Int32(3)) & Int32(1)) * Int32(8)
     a_col = (lane >> Int32(4)) * Int32(16)
     row_scale = ld_shared_f32(weight_scale_addr + gid * Int32(4))
+    b0_masks = [
+        _mask_fp8_quad(
+            chunk_begin,
+            visible_begin,
+            visible_end,
+            Int32(k_step * 32) + tid * Int32(4),
+        )
+        for k_step in range(2)
+    ]
+    b1_masks = [
+        _mask_fp8_quad(
+            chunk_begin,
+            visible_begin,
+            visible_end,
+            Int32(k_step * 32 + 16) + tid * Int32(4),
+        )
+        for k_step in range(2)
+    ]
     for value_chunk in cutlass.range_constexpr(value_dim // 64):
         for n_tile in cutlass.range_constexpr(2):
             dimension = Int32(value_chunk * 64) + (
@@ -588,6 +646,8 @@ def pv_fp8(
                     lane,
                     record_stride_bytes=record_stride_bytes,
                 )
+                b0 = b0 & b0_masks[k_step]
+                b1 = b1 & b1_masks[k_step]
                 x0, x1, x2, x3 = mma_m16n8k32_f32_e4m3(
                     x0,
                     x1,
@@ -612,6 +672,9 @@ def pv_bf16(
     acc,
     kv_smem_addr: Int32,
     weight_addr: Int32,
+    chunk_begin: Int32,
+    visible_begin: Int32,
+    visible_end: Int32,
     local_warp: Int32,
     lane: Int32,
     *,
@@ -650,6 +713,24 @@ def pv_bf16(
 
     a_row = (lane & Int32(7)) + ((lane >> Int32(3)) & Int32(1)) * Int32(8)
     a_col = (lane >> Int32(4)) * Int32(8)
+    b0_masks = [
+        _mask_bf16_pair(
+            chunk_begin,
+            visible_begin,
+            visible_end,
+            Int32(k_step * 16) + tid * Int32(2),
+        )
+        for k_step in range(4)
+    ]
+    b1_masks = [
+        _mask_bf16_pair(
+            chunk_begin,
+            visible_begin,
+            visible_end,
+            Int32(k_step * 16 + 8) + tid * Int32(2),
+        )
+        for k_step in range(4)
+    ]
     for value_chunk in cutlass.range_constexpr(value_dim // 64):
         for n_tile in cutlass.range_constexpr(2):
             column = (
@@ -688,8 +769,8 @@ def pv_bf16(
                     + (entry + Int32(9)) * Int32(record_stride_bytes)
                     + column * Int32(2)
                 )
-                b0 = v0 | (v1 << Uint32(16))
-                b1 = v8 | (v9 << Uint32(16))
+                b0 = (v0 | (v1 << Uint32(16))) & b0_masks[k_step]
+                b1 = (v8 | (v9 << Uint32(16))) & b1_masks[k_step]
                 x0, x1, x2, x3 = mma_m16n8k16_f32_bf16(
                     x0,
                     x1,

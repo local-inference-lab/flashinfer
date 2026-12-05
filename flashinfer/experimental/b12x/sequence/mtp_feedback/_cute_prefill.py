@@ -8,7 +8,7 @@ from typing import Dict, Tuple
 import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
-import cutlass.pipeline as pipeline
+from b12x._lib import pipeline
 import cutlass.utils as cutlass_utils
 import cutlass.utils.hopper_helpers as sm90_utils_basic
 import torch
@@ -26,9 +26,9 @@ from ._cute_prefill_config import supports_prefill, tensors_support_prefill
 from b12x._lib.program_cache import register_program_cache
 
 
-_TILE_N = 16
 _TILE_K = 64
-_STAGES = 3
+_DEFAULT_TILE_N = 16
+_DEFAULT_STAGES = 3
 _BUFFER_ALIGN_BYTES = 1_024
 _CACHE_LOCK = RLock()
 _KERNEL_CACHE: Dict[Tuple[int, int, int, int, int, bool], object] = {}
@@ -123,6 +123,11 @@ class MTPPrefillBf16GemmKernel:
         streams: int,
         add_token_path: bool,
         tile_m: int = 128,
+        tile_n: int = _DEFAULT_TILE_N,
+        stages: int = _DEFAULT_STAGES,
+        warp_m: int | None = None,
+        warp_n: int | None = None,
+        swizzle_group_m: int = 1,
     ) -> None:
         self.rows = int(rows)
         self.output_columns = int(output_columns)
@@ -130,13 +135,24 @@ class MTPPrefillBf16GemmKernel:
         self.streams = int(streams)
         self.add_token_path = bool(add_token_path)
         self.tile_m = int(tile_m)
+        self.tile_n = int(tile_n)
+        self.stages = int(stages)
+        self.swizzle_group_m = int(swizzle_group_m)
         if self.tile_m not in (16, 32, 64, 128):
             raise ValueError(f"tile_m must be 16, 32, 64, or 128, got {self.tile_m}")
+        if self.tile_n not in (16, 32, 64, 128):
+            raise ValueError(f"tile_n must be 16, 32, 64, or 128, got {self.tile_n}")
+        if self.stages not in (2, 3):
+            raise ValueError(f"stages must be 2 or 3, got {self.stages}")
+        if self.swizzle_group_m <= 0:
+            raise ValueError(
+                f"swizzle_group_m must be positive, got {self.swizzle_group_m}"
+            )
         if self.rows % self.tile_m:
             raise ValueError(f"rows={self.rows} must be divisible by {self.tile_m}")
-        if self.output_columns % _TILE_N:
+        if self.output_columns % self.tile_n:
             raise ValueError(
-                f"output_columns={self.output_columns} must be divisible by {_TILE_N}"
+                f"output_columns={self.output_columns} must be divisible by {self.tile_n}"
             )
         if self.reduction_width % _TILE_K:
             raise ValueError(
@@ -146,16 +162,36 @@ class MTPPrefillBf16GemmKernel:
             raise ValueError(
                 f"rows={self.rows} must be divisible by streams={self.streams}"
             )
+        if warp_m is None or warp_n is None:
+            if self.tile_n == 16:
+                default_warp_m, default_warp_n = self.tile_m // 16, 1
+            elif self.tile_m >= 64:
+                default_warp_m, default_warp_n = 4, 2
+            else:
+                default_warp_m, default_warp_n = self.tile_m // 16, 2
+            self.warp_m = default_warp_m if warp_m is None else int(warp_m)
+            self.warp_n = default_warp_n if warp_n is None else int(warp_n)
+        else:
+            self.warp_m = int(warp_m)
+            self.warp_n = int(warp_n)
+        if self.warp_m <= 0 or self.tile_m % (self.warp_m * 16):
+            raise ValueError(
+                f"tile_m={self.tile_m} must be divisible by warp_m*16={self.warp_m * 16}"
+            )
+        if self.warp_n <= 0 or self.tile_n % (self.warp_n * 16):
+            raise ValueError(
+                f"tile_n={self.tile_n} must be divisible by warp_n*16={self.warp_n * 16}"
+            )
         self.reduction_tiles = self.reduction_width // _TILE_K
-        self.compute_warps = self.tile_m // 16
+        self.compute_warps = self.warp_m * self.warp_n
         self.producer_warp = self.compute_warps
         self.threads = (self.compute_warps + 1) * 32
 
     def _tiled_mma(self) -> cute.TiledMma:
         return cute.make_tiled_mma(
             warp.MmaF16BF16Op(cutlass.BFloat16, Float32, (16, 8, 16)),
-            (self.compute_warps, 1, 1),
-            permutation_mnk=(self.compute_warps * 16, _TILE_N, 16),
+            (self.warp_m, self.warp_n, 1),
+            permutation_mnk=(self.warp_m * 16, self.warp_n * 16, 16),
         )
 
     def _shared_layouts(self) -> tuple[cute.ComposedLayout, cute.ComposedLayout]:
@@ -169,12 +205,12 @@ class MTPPrefillBf16GemmKernel:
         )
         layout_a = cute.tile_to_shape(
             layout_atom,
-            (self.tile_m, _TILE_K, _STAGES),
+            (self.tile_m, _TILE_K, self.stages),
             order=(0, 1, 2),
         )
         layout_b = cute.tile_to_shape(
             layout_atom,
-            (_TILE_N, _TILE_K, _STAGES),
+            (self.tile_n, _TILE_K, self.stages),
             order=(0, 1, 2),
         )
         return layout_a, layout_b
@@ -188,7 +224,7 @@ class MTPPrefillBf16GemmKernel:
             pass
 
         SharedStorage.__annotations__ = {
-            "barriers": cute.struct.MemRange[cutlass.Int64, _STAGES * 2],
+            "barriers": cute.struct.MemRange[cutlass.Int64, self.stages * 2],
             "a": cute.struct.Align[
                 cute.struct.MemRange[cutlass.BFloat16, cute.cosize(layout_a)],
                 _BUFFER_ALIGN_BYTES,
@@ -235,7 +271,7 @@ class MTPPrefillBf16GemmKernel:
             cpasync.CopyBulkTensorTileG2SOp(),
             weight,
             tma_layout_b,
-            (_TILE_N, _TILE_K),
+            (self.tile_n, _TILE_K),
             num_multicast=1,
         )
         self.kernel(
@@ -253,7 +289,7 @@ class MTPPrefillBf16GemmKernel:
         ).launch(
             grid=(
                 (live_rows + Int32(self.tile_m - 1)) // Int32(self.tile_m),
-                self.output_columns // _TILE_N,
+                self.output_columns // self.tile_n,
                 1,
             ),
             block=[self.threads, 1, 1],
@@ -277,7 +313,26 @@ class MTPPrefillBf16GemmKernel:
         SharedStorage: cutlass.Constexpr,
     ):
         tidx, _, _ = cute.arch.thread_idx()
-        m_tile, n_tile, _ = cute.arch.block_idx()
+        bx, by, _ = cute.arch.block_idx()
+        if cutlass.const_expr(self.swizzle_group_m > 1):
+            num_m_tiles, num_n_tiles, _ = cute.arch.grid_dim()
+            pid = by * num_m_tiles + bx
+            group_size = Int32(self.swizzle_group_m)
+            tiles_per_group = group_size * num_n_tiles
+            group_id = pid // tiles_per_group
+            first_m = group_id * group_size
+            remaining_m = num_m_tiles - first_m
+            group_m = group_size
+            if remaining_m < group_size:
+                group_m = remaining_m
+            pid_in_group = pid - group_id * tiles_per_group
+            m_tile = first_m + (pid_in_group % group_m)
+            n_tile = pid_in_group // group_m
+            if (group_id & Int32(1)) != Int32(0):
+                n_tile = num_n_tiles - Int32(1) - n_tile
+        else:
+            m_tile = bx
+            n_tile = by
         warp_index = cute.arch.make_warp_uniform(cute.arch.warp_idx())
 
         if warp_index == 0:
@@ -288,9 +343,9 @@ class MTPPrefillBf16GemmKernel:
         storage = allocator.allocate(SharedStorage)
         shared_a = storage.a.get_tensor(layout_a.outer, swizzle=layout_a.inner)
         shared_b = storage.b.get_tensor(layout_b.outer, swizzle=layout_b.inner)
-        copy_bytes = (self.tile_m + _TILE_N) * _TILE_K * cutlass.BFloat16.width // 8
+        copy_bytes = (self.tile_m + self.tile_n) * _TILE_K * cutlass.BFloat16.width // 8
         load_pipeline = pipeline.PipelineTmaAsync.create(
-            num_stages=_STAGES,
+            num_stages=self.stages,
             producer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread),
             consumer_group=pipeline.CooperativeGroup(
                 pipeline.Agent.Thread,
@@ -309,7 +364,7 @@ class MTPPrefillBf16GemmKernel:
         )
         global_b = cute.local_tile(
             weight,
-            (_TILE_N, _TILE_K),
+            (self.tile_n, _TILE_K),
             (None, None),
         )
         cta_layout = cute.make_layout(1)
@@ -331,7 +386,7 @@ class MTPPrefillBf16GemmKernel:
         if warp_index < Int32(self.compute_warps):
             consumer_state = pipeline.make_pipeline_state(
                 pipeline.PipelineUserType.Consumer,
-                _STAGES,
+                self.stages,
             )
             thread_mma = tiled_mma.get_slice(tidx)
             thread_shared_a = thread_mma.partition_A(shared_a)
@@ -342,7 +397,7 @@ class MTPPrefillBf16GemmKernel:
             register_b = thread_mma.make_fragment_B(
                 thread_shared_b[None, None, None, 0]
             )
-            accumulator_shape = thread_mma.partition_shape_C((self.tile_m, _TILE_N))
+            accumulator_shape = thread_mma.partition_shape_C((self.tile_m, self.tile_n))
             accumulator = cute.make_rmem_tensor(accumulator_shape, Float32)
             accumulator.fill(0.0)
             copy_atom_a = cute.make_copy_atom(
@@ -376,7 +431,7 @@ class MTPPrefillBf16GemmKernel:
             accumulator_mn = _reshape_acc_to_mn(accumulator)
             coordinate_mn = _reshape_acc_to_mn(
                 thread_mma.partition_C(
-                    cute.make_identity_tensor((self.tile_m, _TILE_N))
+                    cute.make_identity_tensor((self.tile_m, self.tile_n))
                 )
             )
             for accumulator_m in cutlass.range_constexpr(
@@ -387,16 +442,18 @@ class MTPPrefillBf16GemmKernel:
                 ):
                     coordinate = coordinate_mn[accumulator_m, accumulator_n]
                     row = m_tile * Int32(self.tile_m) + coordinate[0]
-                    column = n_tile * Int32(_TILE_N) + coordinate[1]
+                    column = n_tile * Int32(self.tile_n) + coordinate[1]
                     value = accumulator_mn[accumulator_m, accumulator_n]
-                    if cutlass.const_expr(self.add_token_path):
-                        token = row // Int32(self.streams)
-                        token_offset = token.to(Int64) * Int64(
-                            self.output_columns
-                        ) + column.to(Int64)
-                        token_value = token_path[token_offset]
-                        value = Float32(cutlass.BFloat16(value)) + Float32(token_value)
                     if row < live_rows:
+                        if cutlass.const_expr(self.add_token_path):
+                            token = row // Int32(self.streams)
+                            token_offset = token.to(Int64) * Int64(
+                                self.output_columns
+                            ) + column.to(Int64)
+                            token_value = token_path[token_offset]
+                            value = Float32(cutlass.BFloat16(value)) + Float32(
+                                token_value
+                            )
                         output_offset = row.to(Int64) * Int64(
                             self.output_columns
                         ) + column.to(Int64)
@@ -405,7 +462,7 @@ class MTPPrefillBf16GemmKernel:
         elif warp_index == Int32(self.producer_warp):
             producer_state = pipeline.make_pipeline_state(
                 pipeline.PipelineUserType.Producer,
-                _STAGES,
+                self.stages,
             )
             for reduction_tile in cutlass.range_constexpr(self.reduction_tiles):
                 load_pipeline.producer_acquire(producer_state)
@@ -448,6 +505,35 @@ def _cache_key(
     )
 
 
+def _select_tile_config(
+    rows: int, output_columns: int
+) -> tuple[int, int, int, int, int, int]:
+    """Select (tile_m, tile_n, stages, warp_m, warp_n, swizzle_group_m)."""
+    if rows >= 1024 and rows % 128 == 0 and output_columns % 128 == 0:
+        return (128, 128, 3, 4, 2, 4)
+    if rows >= 256 and rows % 128 == 0 and output_columns % 64 == 0:
+        return (128, 64, 3, 4, 2, 4)
+    if rows >= 64 and rows % 64 == 0 and output_columns % 64 == 0:
+        return (64, 64, 3, 2, 2, 4)
+    tile_m = next(
+        (candidate for candidate in (128, 64, 32, 16) if rows % candidate == 0),
+        None,
+    )
+    if tile_m is None:
+        raise ValueError(
+            f"MTP CuTe rows must be a multiple of 16 and at least 16, got {rows}"
+        )
+    swizzle_group_m = 4 if rows >= 1024 else 1
+    return (
+        tile_m,
+        _DEFAULT_TILE_N,
+        _DEFAULT_STAGES,
+        tile_m // 16,
+        1,
+        swizzle_group_m,
+    )
+
+
 def compile_mtp_prefill_bf16_gemm(
     rows: int,
     output_columns: int,
@@ -470,14 +556,9 @@ def compile_mtp_prefill_bf16_gemm(
         cached = _KERNEL_CACHE.get(cache_key)
         if cached is not None:
             return cached
-        tile_m = next(
-            (candidate for candidate in (128, 64, 32, 16) if rows % candidate == 0),
-            None,
+        tile_m, tile_n, stages, warp_m, warp_n, swizzle_group_m = _select_tile_config(
+            rows, output_columns
         )
-        if tile_m is None:
-            raise ValueError(
-                f"MTP CuTe rows must be a multiple of 16 and at least 16, got {rows}"
-            )
         kernel = MTPPrefillBf16GemmKernel(
             rows=rows,
             output_columns=output_columns,
@@ -485,6 +566,11 @@ def compile_mtp_prefill_bf16_gemm(
             streams=streams,
             add_token_path=add_token_path,
             tile_m=tile_m,
+            tile_n=tile_n,
+            stages=stages,
+            warp_m=warp_m,
+            warp_n=warp_n,
+            swizzle_group_m=swizzle_group_m,
         )
         token_rows = rows // streams if add_token_path else 1
         inputs_fake = cute.runtime.make_fake_compact_tensor(
@@ -525,7 +611,7 @@ def compile_mtp_prefill_bf16_gemm(
                 current_cuda_stream(),
                 compile_spec=KernelCompileSpec.from_key(
                     "sequence.mtp_feedback.prefill_bf16_gemm",
-                    3,
+                    5,
                     cache_key[1:],
                 ),
             )

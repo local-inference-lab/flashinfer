@@ -9,6 +9,7 @@ TMA_ALIGNMENT_BYTES = 16
 PROJECTION_ROW_ALIGNMENT = 16
 QWEN_STREAMS = 4
 QWEN_HIDDEN_SIZE = 2_560
+QWEN_HIDDEN_SIZES = (2_048, 2_560)
 
 
 def _padded_rows(rows: int) -> int:
@@ -18,8 +19,8 @@ def _padded_rows(rows: int) -> int:
 
 
 def is_qwen_projection_contract(*, streams: int, hidden_size: int) -> bool:
-    """Return whether the logical shape is the Qwen3.8 MTP contract."""
-    return int(streams) == QWEN_STREAMS and int(hidden_size) == QWEN_HIDDEN_SIZE
+    """Return whether the logical shape is a supported Qwen MTP contract."""
+    return int(streams) == QWEN_STREAMS and int(hidden_size) in QWEN_HIDDEN_SIZES
 
 
 def supports_prefill(
@@ -28,7 +29,7 @@ def supports_prefill(
     streams: int,
     hidden_size: int,
 ) -> bool:
-    """Return whether the mandatory Qwen3.8 CuTe projection path applies."""
+    """Return whether the mandatory Qwen CuTe projection path applies."""
     token_count = int(tokens)
     if token_count <= 0 or not is_qwen_projection_contract(
         streams=streams,
@@ -54,8 +55,8 @@ def projection_capacity_rows(
         hidden_size=hidden_size,
     ):
         raise ValueError(
-            "MTP feedback only implements the Qwen3.8 CuTe projection "
-            f"contract S={QWEN_STREAMS},H={QWEN_HIDDEN_SIZE}; got "
+            "MTP feedback only implements the Qwen CuTe projection "
+            f"contract S={QWEN_STREAMS},H in {QWEN_HIDDEN_SIZES}; got "
             f"S={stream_count},H={int(hidden_size)}"
         )
 
@@ -90,6 +91,7 @@ def require_qwen_cute_tensors(**tensors: torch.Tensor) -> None:
 __all__ = [
     "PROJECTION_ROW_ALIGNMENT",
     "QWEN_HIDDEN_SIZE",
+    "QWEN_HIDDEN_SIZES",
     "QWEN_STREAMS",
     "TMA_ALIGNMENT_BYTES",
     "is_qwen_projection_contract",

@@ -9,7 +9,18 @@ import torch
 from cutlass.cutlass_dsl import Boolean, Int32, Int64, Uint32, Uint64
 
 from b12x._lib.intrinsics.packed import byte_perm
-from b12x._lib.intrinsics.memory import ld_shared_v4_u32, st_shared_v4_u32
+from b12x._lib.intrinsics.memory import (
+    ld_global_nc_u8,
+    ld_global_nc_u16,
+    ld_global_nc_u32,
+    ld_global_nc_u64,
+    ld_global_u8,
+    ld_global_u16,
+    ld_global_u32,
+    ld_global_u64,
+    ld_shared_v4_u32,
+    st_shared_v4_u32,
+)
 from b12x.loader._csf_blocks import (
     CsfBlockPlane,
     Quantization,
@@ -459,7 +470,7 @@ def prepare_csf_block_metadata(scales, source):
             current_cuda_stream(),
             compile_spec=KernelCompileSpec.from_key(
                 "quant.csf_block_group_metadata",
-                2,
+                4,
                 (scales.rows, scales.columns, scales.num_experts, scales.quantization),
             ),
         )
@@ -532,7 +543,27 @@ class Nvfp4BlockPlane:
 
 
 @cute.jit
-def _load(pointer, offset):
+def _load(pointer, offset, *, coherent: cutlass.Constexpr = False):
+    addr = (pointer + offset).toint().to(Int64)
+    width = pointer.dtype.width
+    if cutlass.const_expr(coherent):
+        if cutlass.const_expr(width == 8):
+            return ld_global_u8(addr)
+        if cutlass.const_expr(width == 16):
+            return ld_global_u16(addr)
+        if cutlass.const_expr(width == 32):
+            return ld_global_u32(addr)
+        if cutlass.const_expr(width == 64):
+            return ld_global_u64(addr)
+    else:
+        if cutlass.const_expr(width == 8):
+            return ld_global_nc_u8(addr)
+        if cutlass.const_expr(width == 16):
+            return ld_global_nc_u16(addr)
+        if cutlass.const_expr(width == 32):
+            return ld_global_nc_u32(addr)
+        if cutlass.const_expr(width == 64):
+            return ld_global_nc_u64(addr)
     return cute.make_tensor(pointer + offset, cute.make_layout(1))[0]
 
 
@@ -1181,44 +1212,66 @@ class CompactBlockStoragePlane:
                 entry += Uint32(4)
 
     @cute.jit
-    def group_record_bounds(self, storage, expert, group):
+    def group_record_bounds(
+        self, storage, expert, group, *, coherent: cutlass.Constexpr = False
+    ):
         page = group // Int32(32)
         words = cute.recast_ptr(storage, dtype=cutlass.Uint32)
         origin = _load(
             words,
             Int64(self.storage.page_bases // 4)
             + Int64(expert * self.storage.pages + page),
+            coherent=coherent,
         ).to(Uint32)
         prefixes = cute.recast_ptr(
             storage + Int64(self.storage.offsets), dtype=cutlass.Uint16
         )
         index = Int64(expert * self.storage.prefixes + group + page)
-        first = origin + _load(prefixes, index).to(Uint32)
-        end = origin + _load(prefixes, index + Int64(1)).to(Uint32)
+        first, end = Uint32(0), Uint32(0)
+        pair_addr = (prefixes + index).toint().to(Int64)
+        if (pair_addr & Int64(3)) == Int64(0):
+            pair = (
+                ld_global_u32(pair_addr)
+                if cutlass.const_expr(coherent)
+                else ld_global_nc_u32(pair_addr)
+            )
+            first = origin + (pair & Uint32(0xFFFF))
+            end = origin + (pair >> Uint32(16))
+        else:
+            first = origin + _load(prefixes, index, coherent=coherent).to(Uint32)
+            end = origin + _load(prefixes, index + Int64(1), coherent=coherent).to(
+                Uint32
+            )
         return first, end
 
     @cute.jit
-    def group_value_offset(self, storage):
+    def group_value_offset(self, storage, *, coherent: cutlass.Constexpr = False):
         if cutlass.const_expr(self.group_record_bytes == 3):
-            return _load(cute.recast_ptr(storage, dtype=cutlass.Uint64), Int64(0)).to(
-                Int64
-            )
+            return _load(
+                cute.recast_ptr(storage, dtype=cutlass.Uint64),
+                Int64(0),
+                coherent=coherent,
+            ).to(Int64)
         else:
             return Int64(0)
 
     @cute.jit
-    def load_group_record(self, storage, entry, value_offset):
+    def load_group_record(
+        self, storage, entry, value_offset, *, coherent: cutlass.Constexpr = False
+    ):
         if cutlass.const_expr(self.group_record_bytes == 3):
             positions = cute.recast_ptr(
                 storage + Int64(self.storage.source_records), dtype=cutlass.Uint16
             )
-            position = _load(positions, entry.to(Int64)).to(Int32)
-            value = _load(storage, value_offset + entry.to(Int64)).to(cutlass.Uint8)
+            position = _load(positions, entry.to(Int64), coherent=coherent).to(Int32)
+            value = _load(
+                storage, value_offset + entry.to(Int64), coherent=coherent
+            ).to(cutlass.Uint8)
         else:
             records = cute.recast_ptr(
                 storage + Int64(self.storage.source_records), dtype=cutlass.Uint32
             )
-            record = _load(records, entry.to(Int64)).to(Uint32)
+            record = _load(records, entry.to(Int64), coherent=coherent).to(Uint32)
             position = (record & Uint32(511)).to(Int32)
             value = (record >> Uint32(16)).to(cutlass.Uint8)
         return position, value

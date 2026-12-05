@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 from cutlass.cutlass_dsl import Int32
+from b12x.moe._shared.kernels.activations import GEGLU
+from b12x.moe._shared.kernels.activations import GEGLU_CUBIC_COEFF
+from b12x.moe._shared.kernels.activations import GEGLU_SQRT_2_OVER_PI
 from b12x.moe._shared.kernels.activations import SITU
 from b12x.moe._shared.kernels.activations import SITU_DEFAULT_BETA
 from b12x.moe._shared.kernels.activations import SITU_DEFAULT_LINEAR_BETA
@@ -49,6 +52,7 @@ class W4A16ActivationKernel:
         self.activation = activation
         self.is_gated = is_gated
         self.is_situ = activation == SITU
+        self.is_geglu = activation == GEGLU
         self.is_swigluoai = activation == SWIGLUOAI_UNINTERLEAVE
         self.swiglu_clamp_after_silu = bool(swiglu_clamp_after_silu)
         self.has_swiglu_limit = swiglu_limit is not None
@@ -67,6 +71,7 @@ class W4A16ActivationKernel:
             self.activation,
             self.is_gated,
             self.is_situ,
+            self.is_geglu,
             self.is_swigluoai,
             self.has_swiglu_limit,
             self.swiglu_limit,
@@ -155,7 +160,22 @@ class W4A16ActivationKernel:
                 ):
                     if silu > cutlass.Float32(self.swiglu_limit):
                         silu = cutlass.Float32(self.swiglu_limit)
-                if cutlass.const_expr(self.is_situ):
+                if cutlass.const_expr(self.is_geglu):
+                    inner = cutlass.Float32(GEGLU_SQRT_2_OVER_PI) * (
+                        gate + cutlass.Float32(GEGLU_CUBIC_COEFF) * gate * gate * gate
+                    )
+                    gelu = (
+                        cutlass.Float32(0.5)
+                        * gate
+                        * (
+                            cutlass.Float32(1.0)
+                            + cute.math.tanh(inner, fastmath=self.fast_math)
+                        )
+                    )
+                    activated_flat[idx] = self._cast_elem(
+                        self._cast_elem(gelu) * self._cast_elem(up_term)
+                    )
+                elif cutlass.const_expr(self.is_situ):
                     beta = cutlass.Float32(SITU_DEFAULT_BETA)
                     linear_beta = cutlass.Float32(SITU_DEFAULT_LINEAR_BETA)
                     situ_gate = (

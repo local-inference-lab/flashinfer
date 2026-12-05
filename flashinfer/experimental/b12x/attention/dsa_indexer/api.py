@@ -11,6 +11,7 @@ import torch
 from ..._lib.gating import default_is_supported
 from ...preparation import FrozenMapping, Plan, require_prepared
 from . import META
+from ._glm_pool_kernels import _write_pool as write_glm_pool
 from ._impl import clear_indexer_caches as clear_caches
 from ._preparation import invocation_from_descriptors, invocation_from_tensors, plan
 from .paged import PAGED_INDEX_PAGE_SIZE
@@ -327,6 +328,7 @@ __all__ = [
     "MXFP4_INDEX_PAGE_BYTES",
     "INDEX_HEAD_DIM",
     "PAGED_INDEX_PAGE_SIZE",
+    "write_glm_pool",
     "is_supported",
     "clear_caches",
 ]

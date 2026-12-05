@@ -158,7 +158,7 @@ def compile_bf16_to_fp6_tma(
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
             "quantization.bf16_to_fp6_tma",
-            2,
+            3,
             cache_key,
         ),
     )

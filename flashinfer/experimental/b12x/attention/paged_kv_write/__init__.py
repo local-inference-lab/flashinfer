@@ -13,7 +13,15 @@ META = OpMeta(
     name="paged_kv_write",
     group="attention",
     api_style="planned",
-    entry_points=("Caps", "Plan", "plan", "run", "is_supported", "clear_caches"),
+    entry_points=(
+        "Caps",
+        "Plan",
+        "check_layout",
+        "plan",
+        "run",
+        "is_supported",
+        "clear_caches",
+    ),
     dtypes=("bf16", "fp8_e4m3"),
     provenance=Provenance(
         repo="https://github.com/flashinfer-ai/flashinfer",

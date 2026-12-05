@@ -14,6 +14,7 @@
 
 """Shared and global memory intrinsics."""
 
+from cutlass import BFloat16
 from cutlass import Float32
 from cutlass import Int32
 from cutlass import Int64
@@ -323,6 +324,286 @@ def ld_global_nc_v4_u32(
         Uint32(llvm.extractvalue(T.i32(), result, [1], loc=loc, ip=ip)),
         Uint32(llvm.extractvalue(T.i32(), result, [2], loc=loc, ip=ip)),
         Uint32(llvm.extractvalue(T.i32(), result, [3], loc=loc, ip=ip)),
+    )
+
+
+@dsl_user_op
+def ld_global_nc_u8(base_ptr: Int64, *, loc=None, ip=None) -> Uint8:
+    """Load 8 bits from global memory via non-coherent cache (.nc)."""
+    val_i32 = llvm.inline_asm(
+        T.i32(),
+        [Int64(base_ptr).ir_value(loc=loc, ip=ip)],
+        "ld.global.nc.u8 $0, [$1];",
+        "=r,l",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return Uint8(Uint32(val_i32))
+
+
+@dsl_user_op
+def ld_global_nc_u16(base_ptr: Int64, *, loc=None, ip=None) -> Uint16:
+    """Load 16 bits from global memory via non-coherent cache (.nc)."""
+    return Uint16(
+        llvm.inline_asm(
+            T.i16(),
+            [Int64(base_ptr).ir_value(loc=loc, ip=ip)],
+            "ld.global.nc.u16 $0, [$1];",
+            "=h,l",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def ld_global_nc_bf16(base_ptr: Int64, *, loc=None, ip=None) -> BFloat16:
+    """Load one bfloat16 from global memory via non-coherent cache (.nc)."""
+    bits = llvm.inline_asm(
+        T.i16(),
+        [Int64(base_ptr).ir_value(loc=loc, ip=ip)],
+        "ld.global.nc.b16 $0, [$1];",
+        "=h,l",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return BFloat16(llvm.bitcast(T.bf16(), bits, loc=loc, ip=ip))
+
+
+@dsl_user_op
+def ld_global_nc_u64(base_ptr: Int64, *, loc=None, ip=None) -> Uint64:
+    """Load 64 bits from global memory via non-coherent cache (.nc)."""
+    return Uint64(
+        llvm.inline_asm(
+            T.i64(),
+            [Int64(base_ptr).ir_value(loc=loc, ip=ip)],
+            "ld.global.nc.u64 $0, [$1];",
+            "=l,l",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def ld_global_nc_evict_v4_u32(
+    base_ptr: Int64, *, loc=None, ip=None
+) -> Tuple[Uint32, Uint32, Uint32, Uint32]:
+    """Load 128 bits from global memory via non-coherent cache with L1 evict-first hint."""
+    result = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32(), T.i32(), T.i32(), T.i32()]),
+        [Int64(base_ptr).ir_value(loc=loc, ip=ip)],
+        "ld.global.nc.L1::evict_first.v4.u32 {$0, $1, $2, $3}, [$4];",
+        "=r,=r,=r,=r,l",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return (
+        Uint32(llvm.extractvalue(T.i32(), result, [0], loc=loc, ip=ip)),
+        Uint32(llvm.extractvalue(T.i32(), result, [1], loc=loc, ip=ip)),
+        Uint32(llvm.extractvalue(T.i32(), result, [2], loc=loc, ip=ip)),
+        Uint32(llvm.extractvalue(T.i32(), result, [3], loc=loc, ip=ip)),
+    )
+
+
+@dsl_user_op
+def ld_global_nc_evict_v8_u32(
+    base_ptr: Int64, *, loc=None, ip=None
+) -> Tuple[Uint32, Uint32, Uint32, Uint32, Uint32, Uint32, Uint32, Uint32]:
+    """Load 256 bits from global memory via non-coherent cache with L2 evict-first hint."""
+    result = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32()] * 8),
+        [Int64(base_ptr).ir_value(loc=loc, ip=ip)],
+        "ld.global.nc.L2::evict_first.v8.b32 {$0, $1, $2, $3, $4, $5, $6, $7}, [$8];",
+        "=r,=r,=r,=r,=r,=r,=r,=r,l",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return (
+        Uint32(llvm.extractvalue(T.i32(), result, [0], loc=loc, ip=ip)),
+        Uint32(llvm.extractvalue(T.i32(), result, [1], loc=loc, ip=ip)),
+        Uint32(llvm.extractvalue(T.i32(), result, [2], loc=loc, ip=ip)),
+        Uint32(llvm.extractvalue(T.i32(), result, [3], loc=loc, ip=ip)),
+        Uint32(llvm.extractvalue(T.i32(), result, [4], loc=loc, ip=ip)),
+        Uint32(llvm.extractvalue(T.i32(), result, [5], loc=loc, ip=ip)),
+        Uint32(llvm.extractvalue(T.i32(), result, [6], loc=loc, ip=ip)),
+        Uint32(llvm.extractvalue(T.i32(), result, [7], loc=loc, ip=ip)),
+    )
+
+
+@dsl_user_op
+def ld_global_u8(base_ptr: Int64, *, loc=None, ip=None) -> Uint8:
+    """Load 8 bits from coherent global memory."""
+    val_i32 = llvm.inline_asm(
+        T.i32(),
+        [Int64(base_ptr).ir_value(loc=loc, ip=ip)],
+        "ld.global.u8 $0, [$1];",
+        "=r,l",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return Uint8(Uint32(val_i32))
+
+
+@dsl_user_op
+def ld_global_u16(base_ptr: Int64, *, loc=None, ip=None) -> Uint16:
+    """Load 16 bits from coherent global memory."""
+    return Uint16(
+        llvm.inline_asm(
+            T.i16(),
+            [Int64(base_ptr).ir_value(loc=loc, ip=ip)],
+            "ld.global.u16 $0, [$1];",
+            "=h,l",
+            has_side_effects=True,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def ld_global_bf16(base_ptr: Int64, *, loc=None, ip=None) -> BFloat16:
+    """Load one bfloat16 from coherent global memory."""
+    bits = llvm.inline_asm(
+        T.i16(),
+        [Int64(base_ptr).ir_value(loc=loc, ip=ip)],
+        "ld.global.b16 $0, [$1];",
+        "=h,l",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return BFloat16(llvm.bitcast(T.bf16(), bits, loc=loc, ip=ip))
+
+
+@dsl_user_op
+def ld_global_u32(base_ptr: Int64, *, loc=None, ip=None) -> Uint32:
+    """Load 32 bits from coherent global memory."""
+    return Uint32(
+        llvm.inline_asm(
+            T.i32(),
+            [Int64(base_ptr).ir_value(loc=loc, ip=ip)],
+            "ld.global.u32 $0, [$1];",
+            "=r,l",
+            has_side_effects=True,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def ld_global_f32(base_ptr: Int64, *, loc=None, ip=None) -> Float32:
+    """Load an fp32 from coherent global memory."""
+    return Float32(
+        llvm.inline_asm(
+            T.f32(),
+            [Int64(base_ptr).ir_value(loc=loc, ip=ip)],
+            "ld.global.f32 $0, [$1];",
+            "=f,l",
+            has_side_effects=True,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def ld_global_u64(base_ptr: Int64, *, loc=None, ip=None) -> Uint64:
+    """Load 64 bits from coherent global memory."""
+    return Uint64(
+        llvm.inline_asm(
+            T.i64(),
+            [Int64(base_ptr).ir_value(loc=loc, ip=ip)],
+            "ld.global.u64 $0, [$1];",
+            "=l,l",
+            has_side_effects=True,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def ld_global_evict_v4_u32(
+    base_ptr: Int64, *, loc=None, ip=None
+) -> Tuple[Uint32, Uint32, Uint32, Uint32]:
+    """Load 128 bits from coherent global memory with L1 evict-first hint."""
+    result = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32(), T.i32(), T.i32(), T.i32()]),
+        [Int64(base_ptr).ir_value(loc=loc, ip=ip)],
+        "ld.global.L1::evict_first.v4.u32 {$0, $1, $2, $3}, [$4];",
+        "=r,=r,=r,=r,l",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return (
+        Uint32(llvm.extractvalue(T.i32(), result, [0], loc=loc, ip=ip)),
+        Uint32(llvm.extractvalue(T.i32(), result, [1], loc=loc, ip=ip)),
+        Uint32(llvm.extractvalue(T.i32(), result, [2], loc=loc, ip=ip)),
+        Uint32(llvm.extractvalue(T.i32(), result, [3], loc=loc, ip=ip)),
+    )
+
+
+@dsl_user_op
+def ld_global_evict_v8_u32(
+    base_ptr: Int64, *, loc=None, ip=None
+) -> Tuple[Uint32, Uint32, Uint32, Uint32, Uint32, Uint32, Uint32, Uint32]:
+    """Load 256 bits from coherent global memory with L2 evict-first hint."""
+    result = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32()] * 8),
+        [Int64(base_ptr).ir_value(loc=loc, ip=ip)],
+        "ld.global.L2::evict_first.v8.b32 {$0, $1, $2, $3, $4, $5, $6, $7}, [$8];",
+        "=r,=r,=r,=r,=r,=r,=r,=r,l",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return (
+        Uint32(llvm.extractvalue(T.i32(), result, [0], loc=loc, ip=ip)),
+        Uint32(llvm.extractvalue(T.i32(), result, [1], loc=loc, ip=ip)),
+        Uint32(llvm.extractvalue(T.i32(), result, [2], loc=loc, ip=ip)),
+        Uint32(llvm.extractvalue(T.i32(), result, [3], loc=loc, ip=ip)),
+        Uint32(llvm.extractvalue(T.i32(), result, [4], loc=loc, ip=ip)),
+        Uint32(llvm.extractvalue(T.i32(), result, [5], loc=loc, ip=ip)),
+        Uint32(llvm.extractvalue(T.i32(), result, [6], loc=loc, ip=ip)),
+        Uint32(llvm.extractvalue(T.i32(), result, [7], loc=loc, ip=ip)),
     )
 
 

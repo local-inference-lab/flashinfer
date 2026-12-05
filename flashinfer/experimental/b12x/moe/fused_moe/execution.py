@@ -72,6 +72,37 @@ class RoutingSpec:
     routed_scaling_factor: float = 1.0
 
 
+def supports_route_output(
+    experts,
+    *,
+    apply_router_weight_on_input: bool = False,
+    activation_mode=None,
+) -> bool:
+    """Whether ``experts`` supports unweighted ``output_layout='routes'`` outputs."""
+    if apply_router_weight_on_input:
+        return False
+    if experts.plan.activation.outer_scale == "token":
+        return True
+    from .planning import ActivationMode, _packed_recipe
+    from .source import PackedSource
+
+    impl = experts.plan._impl
+    if activation_mode is not None:
+        mode = ActivationMode(activation_mode)
+        if not isinstance(experts.plan.source, PackedSource):
+            return False
+        effective = frozenset({_packed_recipe(experts.plan.source, mode)})
+    else:
+        effective = impl.quant_modes
+    return (
+        effective == frozenset({"nvfp4"})
+        or (
+            effective == frozenset({"w4a8_mx"}) and impl.source_format == "fp4_e8m0_k32"
+        )
+        or effective == frozenset({"w8a8_mx"})
+    )
+
+
 def plan_execution(
     *,
     experts,
@@ -105,14 +136,15 @@ def plan_execution(
     if experts.plan.activation.outer_scale == "token":
         from ._token_outer import plan
     else:
-        if (
-            capacity.output_layout == "routes"
-            and experts.plan._impl.quant_modes != frozenset({"nvfp4"})
+        if capacity.output_layout == "routes" and not supports_route_output(
+            experts,
+            apply_router_weight_on_input=bool(
+                routing is not None and routing.apply_router_weight_on_input
+            ),
+            activation_mode=activation_mode,
         ):
-            raise ValueError("expert-scale route outputs require NVFP4 A4 preparation")
-        if routing is not None and routing.has_valid_tokens:
             raise ValueError(
-                "valid-token integrated routing requires token outer scaling"
+                "expert-scale route outputs require NVFP4 A4, MXFP4 A8, or MXFP8 A8 preparation"
             )
         from ._preparation import plan
 
@@ -141,4 +173,9 @@ def plan_execution(
     )
 
 
-__all__ = ["ExecutionCapacity", "RoutingSpec", "plan_execution"]
+__all__ = [
+    "ExecutionCapacity",
+    "RoutingSpec",
+    "plan_execution",
+    "supports_route_output",
+]

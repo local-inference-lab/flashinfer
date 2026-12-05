@@ -546,6 +546,16 @@ class _MaterializedPlan:
     def scratch_specs(self) -> tuple[ScratchBufferSpec, ...]:
         return self._scratch_specs
 
+    @property
+    def topk_offset_bytes(self) -> int:
+        """Byte offset of the stable top-k carry region inside QSA scratch."""
+        return int(self._layout.topk_offset_bytes)
+
+    @property
+    def topk_nbytes(self) -> int:
+        """Byte size of the stable top-k carry region inside QSA scratch."""
+        return int(self._layout.topk_nbytes)
+
     def shapes_and_dtypes(self) -> tuple[tuple[tuple[int, ...], torch.dtype], ...]:
         return tuple((spec.shape, spec.dtype) for spec in self._scratch_specs)
 

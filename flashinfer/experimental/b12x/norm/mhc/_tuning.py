@@ -21,7 +21,7 @@ _MIXES = 24
 # tuned plan; it exists for `effort=off`, which runs no race at all.
 _TF32_MIN_TOKENS = 52
 _LONG_M_TOKENS = 384
-_LAGGED_TMA_MIN_TOKENS = 1024
+_LAGGED_TMA_MIN_TOKENS = 256
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -628,7 +628,7 @@ TUNING = TuningContract(
     default_config=_default_config,
     validate_query=_validate_query,
     validate_config=_validate,
-    candidate_contract_version=32,
+    candidate_contract_version=34,
     knobs=(
         Knob(
             name="backend",

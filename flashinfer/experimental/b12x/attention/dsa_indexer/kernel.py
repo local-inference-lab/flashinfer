@@ -15,9 +15,7 @@ from cutlass.cute.nvgpu import cpasync
 from cutlass.cute.runtime import from_dlpack
 
 from b12x.attention._shared.cute import copy as cute_copy
-from b12x.attention._shared.cute import (
-    pipeline as cute_pipeline,
-)
+from b12x._lib import pipeline as b12x_pipeline
 from b12x.attention._shared.cute import ops as attention_ops
 from b12x._lib.compiler import (
     KernelCompileSpec,
@@ -447,20 +445,6 @@ def _needs_paged_index_k_scalar_load(
     ):
         return False
     return not _is_dense_non_overlapping(k_quant_bytes)
-
-
-@lru_cache(maxsize=16)
-def _dummy_paged_index_k_tma_desc_ptrs(device_index: int) -> torch.Tensor:
-    return torch.zeros(
-        (1,), dtype=torch.int64, device=torch.device("cuda", device_index)
-    )
-
-
-@lru_cache(maxsize=32)
-def _cached_int32_scalar(value: int, device_index: int) -> torch.Tensor:
-    return torch.tensor(
-        [value], dtype=torch.int32, device=torch.device("cuda", device_index)
-    )
 
 
 @cute.jit
@@ -993,8 +977,8 @@ class DSAPagedLogitsKernel:
                 w_linear += Int32(_PAGED_THREADS_PER_CTA)
             cute.arch.sync_threads()
 
-            producer_state = cute_pipeline.PipelineStateSimple(1, Int32(0))
-            consumer_state = cute_pipeline.PipelineStateSimple(1, Int32(0))
+            producer_state = b12x_pipeline.PipelineStateSimple(1, Int32(0))
+            consumer_state = b12x_pipeline.PipelineStateSimple(1, Int32(0))
             head_tile_slot = warp_idx % Int32(self.num_q_head_tiles)
             token_group = warp_idx // Int32(self.num_q_head_tiles)
             work_idx = cta_idx
@@ -1436,8 +1420,8 @@ class DSAScheduledSingleRowLogitsKernel:
                 w_linear += Int32(_PAGED_THREADS_PER_CTA)
             cute.arch.sync_threads()
 
-            producer_state = cute_pipeline.PipelineStateSimple(1, Int32(0))
-            consumer_state = cute_pipeline.PipelineStateSimple(1, Int32(0))
+            producer_state = b12x_pipeline.PipelineStateSimple(1, Int32(0))
+            consumer_state = b12x_pipeline.PipelineStateSimple(1, Int32(0))
             head_tile_slot = warp_idx % Int32(self.num_q_head_tiles)
             token_group = warp_idx // Int32(self.num_q_head_tiles)
             page_col = interval_page_start + cta_lane_idx
@@ -1774,8 +1758,8 @@ class DSAScheduledMultiRowLogitsKernel:
                 cpasync.prefetch_descriptor(tma_atom_k)
 
             num_heads = Int32(self.num_heads_static)
-            producer_state = cute_pipeline.PipelineStateSimple(1, Int32(0))
-            consumer_state = cute_pipeline.PipelineStateSimple(1, Int32(0))
+            producer_state = b12x_pipeline.PipelineStateSimple(1, Int32(0))
+            consumer_state = b12x_pipeline.PipelineStateSimple(1, Int32(0))
             head_tile_slot = warp_idx % Int32(self.num_q_head_tiles)
             token_group = warp_idx // Int32(self.num_q_head_tiles)
             current_q_idx = start_q_idx
@@ -2300,10 +2284,12 @@ def run_paged_logits_kernel(
         k_quant_bytes,
     )
     device_index = q_fp8.device.index or 0
-    k_tma_desc_ptrs = _dummy_paged_index_k_tma_desc_ptrs(device_index)
-    use_scalar_k_load_tensor = _cached_int32_scalar(
+    k_tma_desc_ptrs = torch.zeros((1,), dtype=torch.int64, device=q_fp8.device)
+    use_scalar_k_load_tensor = torch.full(
+        (1,),
         int(use_scalar_k_load),
-        device_index,
+        dtype=torch.int32,
+        device=q_fp8.device,
     )
     q_bytes = q_fp8.contiguous().view(torch.uint8)
     weights_kernel = weights.contiguous()
@@ -2862,10 +2848,12 @@ def _run_paged_tiled_logits_kernel_common(
             (1,), dtype=torch.int32, device=q_fp8.device
         )
     else:
-        k_tma_desc_ptrs = _dummy_paged_index_k_tma_desc_ptrs(device_index)
-        use_scalar_k_load_tensor = _cached_int32_scalar(
+        k_tma_desc_ptrs = torch.zeros((1,), dtype=torch.int64, device=q_fp8.device)
+        use_scalar_k_load_tensor = torch.full(
+            (1,),
             int(use_scalar_k_load),
-            device_index,
+            dtype=torch.int32,
+            device=q_fp8.device,
         )
     if not q_fp8.is_contiguous():
         raise ValueError("paged tiled logits requires contiguous q_fp8")

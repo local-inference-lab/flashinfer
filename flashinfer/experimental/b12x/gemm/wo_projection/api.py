@@ -287,6 +287,10 @@ def quantize_input_b(tmp_trg, *, plan: Plan, out=None):
     return state.quantize_b(tmp_trg, out=out)
 
 
+SUPPORTS_QUANTIZE_C_MULTIROW = True
+WOProjectionMXFP8Weights = Weights
+
+
 def is_supported(device=None) -> bool:
     return default_is_supported(device, requires=META.requires)
 
@@ -297,7 +301,9 @@ __all__ = [
     "Binding",
     "InvRopeBinding",
     "Weights",
+    "WOProjectionMXFP8Weights",
     "MXFP8Rows",
+    "SUPPORTS_QUANTIZE_C_MULTIROW",
     "WoProjectionConfig",
     "WoProjectionQuery",
     "plan",

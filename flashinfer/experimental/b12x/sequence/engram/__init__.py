@@ -22,6 +22,8 @@ META = OpMeta(
         "run",
         "run_lookup",
         "run_lookups",
+        "hash_op",
+        "lookup_op",
         "is_supported",
     ),
     dtypes=("int64", "float8_e4m3fn", "float8_e8m0fnu", "bfloat16"),

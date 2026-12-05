@@ -213,8 +213,10 @@ class _PackedRecurrentQwenKernel:
         self.key_heads = int(key_heads)
         self.value_heads = int(value_heads)
         self.head_ratio = self.value_heads // self.key_heads
-        if self.head_ratio != 3:
-            raise ValueError("CuTe Qwen GDN requires three value heads per key head")
+        if self.value_heads % self.key_heads != 0 or self.head_ratio not in (2, 3):
+            raise ValueError(
+                "CuTe Qwen GDN requires two or three value heads per key head"
+            )
         self.work_ctas = min(
             _MAX_WORK_CTAS,
             self.max_seqs * self.value_heads * (_VALUE_DIM // _VALUE_ROWS_PER_CTA),

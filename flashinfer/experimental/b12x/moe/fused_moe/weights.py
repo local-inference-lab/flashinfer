@@ -295,6 +295,56 @@ class PreparedExperts:
         decoder = self._impl.nvfp4_csf
         return decoder is not None and decoder.first.geometry[3] in range(4, 10)
 
+    @property
+    def w1_fp4(self) -> torch.Tensor:
+        return self._impl.w1_fp4
+
+    @property
+    def w2_fp4(self) -> torch.Tensor:
+        return self._impl.w2_fp4
+
+    @property
+    def w1_blockscale(self) -> torch.Tensor:
+        return self._impl.w1_blockscale
+
+    @property
+    def w2_blockscale(self) -> torch.Tensor:
+        return self._impl.w2_blockscale
+
+    @property
+    def w1_alphas(self):
+        return self._impl.w1_alphas
+
+    @property
+    def w2_alphas(self):
+        return self._impl.w2_alphas
+
+    @property
+    def a1_gscale(self):
+        return self._impl.a1_gscale
+
+    @property
+    def a2_gscale(self):
+        return self._impl.a2_gscale
+
+    @property
+    def representation(self):
+        return self._impl.representation
+
+    @property
+    def nvfp4_csf(self):
+        return self._impl.nvfp4_csf
+
+    @property
+    def transforms(self):
+        return self._impl.plan.transforms
+
+    def release_weight_views(self) -> None:
+        """Release cached view wrappers for this prepared expert bundle."""
+        from ._binding_ops import release_weight_views
+
+        release_weight_views(self._impl)
+
 
 __all__ = [
     "CsfBlockPlanes",

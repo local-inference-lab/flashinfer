@@ -482,3 +482,76 @@ def test_dynamic_reserve_sms_scales_ctas_by_blocks_per_sm():
         _apply_dynamic_reserve_sms(188, num_sm=188, blocks_per_sm=1, reserve_sms=188)
     with pytest.raises(ValueError, match="reserve_sms"):
         _apply_dynamic_reserve_sms(188, num_sm=188, blocks_per_sm=1, reserve_sms=-1)
+
+
+def test_supports_route_output_and_geglu_activation_contract():
+    from types import SimpleNamespace
+    from b12x.moe import fused_moe
+    from b12x.moe._shared.kernels.activations import (
+        GEGLU,
+        is_gated_moe_activation,
+        normalize_moe_activation,
+        normalize_swiglu_limit_for_activation,
+    )
+    from b12x.moe._shared.kernels.reference import _apply_gated_activation
+
+    assert normalize_moe_activation("geglu") == GEGLU
+    assert is_gated_moe_activation(GEGLU)
+    with pytest.raises(ValueError, match="swiglu_limit"):
+        normalize_swiglu_limit_for_activation(GEGLU, 7.0)
+
+    up = torch.randn(4, 16, dtype=torch.float32)
+    gate = torch.randn(4, 16, dtype=torch.float32)
+    torch.testing.assert_close(
+        _apply_gated_activation(
+            gate,
+            up,
+            activation=GEGLU,
+            swiglu_limit=None,
+            swiglu_alpha=1.0,
+            swiglu_beta=0.0,
+        ),
+        torch.nn.functional.gelu(gate, approximate="tanh") * up,
+    )
+
+    def _experts(src_format, act_mode, outer_scale="expert"):
+        plan = fused_moe.plan_weights(
+            source=fused_moe.PackedSource(format=src_format),
+            activation=fused_moe.ActivationSpec(
+                mode=act_mode,
+                outer_scale=outer_scale,
+                nonlinearity="silu",
+                io_dtype=torch.bfloat16,
+            ),
+            geometry=fused_moe.MoEGeometry(
+                num_experts=8, hidden_size=256, intermediate_size=256
+            ),
+        )
+        return SimpleNamespace(plan=plan, activation_modes=(act_mode,))
+
+    assert fused_moe.supports_route_output(
+        _experts(
+            fused_moe.PackedSourceFormat.MODELOPT_NVFP4, fused_moe.ActivationMode.A4
+        )
+    )
+    assert fused_moe.supports_route_output(
+        _experts(
+            fused_moe.PackedSourceFormat.MXFP4_E8M0_K32, fused_moe.ActivationMode.A8
+        )
+    )
+    assert fused_moe.supports_route_output(
+        _experts(
+            fused_moe.PackedSourceFormat.MXFP8_E8M0_K32, fused_moe.ActivationMode.A8
+        )
+    )
+    assert not fused_moe.supports_route_output(
+        _experts(
+            fused_moe.PackedSourceFormat.MODELOPT_NVFP4, fused_moe.ActivationMode.A4
+        ),
+        apply_router_weight_on_input=True,
+    )
+    assert not fused_moe.supports_route_output(
+        _experts(
+            fused_moe.PackedSourceFormat.MODELOPT_NVFP4, fused_moe.ActivationMode.A16
+        )
+    )

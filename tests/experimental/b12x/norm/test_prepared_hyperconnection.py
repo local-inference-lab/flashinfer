@@ -589,6 +589,7 @@ def test_ordinary_rmsnorm_uses_affine_weight_without_offset(
             graph.reset()
 
 
+@pytest.mark.parametrize("hidden_size", (2048, 2560))
 @pytest.mark.parametrize("num_warps", (8, 10, 16))
 @pytest.mark.parametrize("tokens", (1, 7, 4096))
 @pytest.mark.parametrize(
@@ -597,21 +598,22 @@ def test_ordinary_rmsnorm_uses_affine_weight_without_offset(
 )
 @pytest.mark.parametrize("provided", (False, True))
 def test_combine_norm_preserves_affine_precision_and_replays(
-    tokens, weight_dtype, zero_centered, provided, num_warps
+    hidden_size, tokens, weight_dtype, zero_centered, provided, num_warps
 ):
     device = require_b12x()
+    width = 4 * hidden_size
     generator = torch.Generator(device=device).manual_seed(5813)
     state = torch.randn(
-        tokens, 10240, generator=generator, device=device, dtype=torch.bfloat16
+        tokens, width, generator=generator, device=device, dtype=torch.bfloat16
     )
     block = torch.randn(
-        tokens, 2560, generator=generator, device=device, dtype=torch.bfloat16
+        tokens, hidden_size, generator=generator, device=device, dtype=torch.bfloat16
     )
     logits = torch.randn(
         tokens, 336, generator=generator, device=device, dtype=torch.bfloat16
     )[:, 320:324]
     weight = (
-        torch.randn(10240, generator=generator, device=device, dtype=weight_dtype) * 0.3
+        torch.randn(width, generator=generator, device=device, dtype=weight_dtype) * 0.3
     )
     if not zero_centered:
         weight.add_(1)
@@ -619,10 +621,10 @@ def test_combine_norm_preserves_affine_precision_and_replays(
     combined = torch.empty_like(state)
     eps = 1e-6
     plan = hc.plan(
-        hc.Caps(device=device, max_tokens=tokens, hidden_size=2560),
+        hc.Caps(device=device, max_tokens=tokens, hidden_size=hidden_size),
         override=hc.HyperConnectionConfig(
             backend="cutedsl",
-            reduction_block_h=4096,
+            reduction_block_h=1 << (hidden_size - 1).bit_length(),
             pointwise_block=256,
             reduction_num_warps=num_warps,
         ),
@@ -676,7 +678,7 @@ def test_combine_norm_preserves_affine_precision_and_replays(
             block.normal_(generator=generator)
             logits.normal_(generator=generator)
             weight.add_(0.0013)
-            residual = state.reshape(tokens, 4, 2560).float()
+            residual = state.reshape(tokens, 4, hidden_size).float()
             scale = 2 * torch.sigmoid(logits.float() / 4)
             expected = (residual + scale[..., None] * block[:, None].float()).bfloat16()
             gain = weight.float() + 1 if zero_centered else weight.float()
@@ -685,7 +687,7 @@ def test_combine_norm_preserves_affine_precision_and_replays(
                 (
                     values
                     * torch.rsqrt(values.square().mean(-1, keepdim=True) + eps)
-                    * gain.reshape(4, 2560)
+                    * gain.reshape(4, hidden_size)
                 )
                 .flatten(1)
                 .bfloat16()
@@ -706,7 +708,7 @@ def test_combine_norm_preserves_affine_precision_and_replays(
                     (
                         values
                         * torch.rsqrt(values.square().mean(-1, keepdim=True) + eps)
-                        * gain.bfloat16().float().reshape(4, 2560)
+                        * gain.bfloat16().float().reshape(4, hidden_size)
                     )
                     .flatten(1)
                     .bfloat16()

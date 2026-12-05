@@ -9,6 +9,9 @@ from cutlass.cutlass_dsl import Int64
 from b12x._lib.quant.csf_inline import Nvfp4CsfStageReader
 from b12x.moe._shared.kernels.nvfp4_phase1 import Nvfp4MaterializedPhase1Kernel
 from b12x.moe._shared.kernels.nvfp4_phase2 import Nvfp4MaterializedPhase2Kernel
+from b12x.moe._shared.kernels.activations import GEGLU
+from b12x.moe._shared.kernels.activations import GEGLU_CUBIC_COEFF
+from b12x.moe._shared.kernels.activations import GEGLU_SQRT_2_OVER_PI
 from b12x.moe._shared.kernels.activations import SITU
 from b12x.moe._shared.kernels.activations import SITU_DEFAULT_BETA
 from b12x.moe._shared.kernels.activations import SITU_DEFAULT_LINEAR_BETA
@@ -59,7 +62,7 @@ from b12x.moe._shared.kernels.activations import normalize_moe_activation
 from b12x.moe._shared.kernels.activations import normalize_swiglu_alpha_for_activation
 from b12x.moe._shared.kernels.activations import normalize_swiglu_beta_for_activation
 from b12x.moe._shared.kernels.activations import normalize_swiglu_limit_for_activation
-import cutlass.pipeline as pipeline
+from b12x._lib import pipeline
 from b12x._lib.intrinsics.quantization import quantize_block_fp4
 from b12x._lib.intrinsics.quantization import quantize_block_fp4_fast
 from b12x._lib.intrinsics.quantization import quantize_block_fp8_mx
@@ -199,6 +202,7 @@ class MoEDynamicKernelBackend:
         self.activation = activation
         self.is_gated = is_gated_moe_activation(activation)
         self.is_situ = activation == SITU
+        self.is_geglu = activation == GEGLU
         self.is_swigluoai = activation == SWIGLUOAI_UNINTERLEAVE
         self.swiglu_clamp_after_silu = bool(swiglu_clamp_after_silu)
         self.has_swiglu_limit = swiglu_limit is not None
@@ -1051,7 +1055,13 @@ class MoEDynamicKernelBackend:
             # depth-4 single-pass staging. Tile 128 keeps two passes/depth 2.
             self.w4a8_small = self.tile_shape_mnk[0] <= 32
             self.w4a8_fused = self.w4a8_small and self.is_gated
-            self.w4a8_depth = 2 if self.w4a8_fused else (4 if self.w4a8_small else 2)
+            # Repacked W4A8 always double-buffers B/sA/sSFB across two 16 KiB
+            # weight regions (and matches the two-stage named pipeline at M<=32).
+            self.w4a8_depth = (
+                2
+                if (self.w4a8_fused or self.w4a8_repacked)
+                else (4 if self.w4a8_small else 2)
+            )
             self.w4a8_b_pad = 64 if self.w4a8_small else _W4A8_B_ROW_PAD
             self.w4a8_depth_log2 = self.w4a8_depth.bit_length() - 1
             self.w4a8_fc1_windows_per_slice = (
@@ -1061,9 +1071,11 @@ class MoEDynamicKernelBackend:
             # kb ^ ((n_in>>1)&3)) instead of cp.async; the flag/epoch
             # protocol is unchanged. Small tiles only (the dispatched path).
             self.w4a8_b_tma = self.w4a8_small and not self.w4a8_repacked
-            # Fused small tiles also stage FC2 B_down in PAIRS (one 16KB
-            # granule = two output tiles), halving the FC2 sync cadence.
-            self.w4a8_fc2_pair = self.w4a8_fused
+            # Small fused and repacked tiles stage FC2 B_down in N256 pairs
+            # (one 16KB granule = two output tiles), halving the FC2 sync cadence.
+            self.w4a8_fc2_pair = self.w4a8_fused or (
+                self.w4a8_repacked and self.w4a8_small
+            )
             # Consume the already-paired FC2 window as one compile-time N256
             # unit as well.  The old consumer revisited the same epoch twice
             # and carried only one N128 accumulator set, leaving half of the
@@ -1075,10 +1087,11 @@ class MoEDynamicKernelBackend:
                 self.w4a8_repacked
                 and not self.w4a8_fused
                 and not self.w4a8_split_materialized
+                and (self.is_gated or self.w4a8_n64_repacked)
             ):
                 raise ValueError(
-                    "the first repacked W4A8 dynamic specialization requires "
-                    "the small gated or split materialized kernel"
+                    "repacked gated W4A8 dynamic execution requires the small "
+                    "fused or split materialized kernel"
                 )
         self.epi_stage = 1
         (
@@ -1251,6 +1264,19 @@ class MoEDynamicKernelBackend:
         if cutlass.const_expr(self.is_swigluoai):
             sigmoid_arg = cutlass.Float32(self.swiglu_alpha) * gate
             up_term = up + cutlass.Float32(self.swiglu_beta)
+        if cutlass.const_expr(self.is_geglu):
+            inner = cutlass.Float32(GEGLU_SQRT_2_OVER_PI) * (
+                gate + cutlass.Float32(GEGLU_CUBIC_COEFF) * gate * gate * gate
+            )
+            gelu = (
+                cutlass.Float32(0.5)
+                * gate
+                * (
+                    cutlass.Float32(1.0)
+                    + cute.math.tanh(inner, fastmath=self.fast_math)
+                )
+            )
+            return gelu * up_term
         sigmoid = cute.arch.rcp_approx(
             cutlass.Float32(1.0) + cute.math.exp(-sigmoid_arg, fastmath=self.fast_math)
         )
@@ -5480,11 +5506,19 @@ class MoEDynamicKernelBackend:
                                 sa_buf = w4a8_sa0 + par * Int32(
                                     self.tile_shape_mnk[0] * 128
                                 )
-                                if cutlass.const_expr(self.w4a8_fused):
+                                # Use a 1024-byte parity stride whenever FC1 or
+                                # FC2 stages paired SFB tiles so FC2 par=0
+                                # [0..1023] cannot overlap an in-flight FC1
+                                # par=1 slot.
+                                if cutlass.const_expr(
+                                    self.w4a8_fused or self.w4a8_fc2_pair
+                                ):
                                     sfb_buf = w4a8_sfbb + (par << Int32(10))
-                                    res_buf = w4a8_res0 + (par << Int32(11))
                                 else:
                                     sfb_buf = w4a8_sfbb + (par << Int32(9))
+                                if cutlass.const_expr(self.w4a8_fused):
+                                    res_buf = w4a8_res0 + (par << Int32(11))
+                                else:
                                     res_buf = w4a8_res0 + (par << Int32(10))
                                 # A-scale staging bufs: the sSFA region is
                                 # tiny at small tiles (tile_m*8 per stage) and
@@ -7665,6 +7699,7 @@ class MoEDynamicKernelBackend:
                                             b_lo[_ot, _nt] = blo
                                             b_hi[_ot, _nt] = bhi
                                 elif cutlass.const_expr(self.w4a8_repacked):
+                                    _fc2_kb_chunks = 8 if self.w4a8_fc2_pair else 4
                                     for _ot in cutlass.range_constexpr(
                                         self.w4a8_fc2_compute_width
                                     ):
@@ -7678,7 +7713,10 @@ class MoEDynamicKernelBackend:
                                                 b_buf
                                                 + (
                                                     (
-                                                        (Int32(_kb * 8) + chunk)
+                                                        (
+                                                            Int32(_kb * _fc2_kb_chunks)
+                                                            + chunk
+                                                        )
                                                         * Int32(32)
                                                         + Int32(lane_id)
                                                     )
@@ -8257,13 +8295,14 @@ class MoEDynamicKernelBackend:
                         if cutlass.const_expr(self.w4a8_named_pipeline):
                             self._arrive_w4a8_stage_done(par)
                         elif cutlass.const_expr(self.is_w4a8):
-                            # Both outputs in a paired window are now past
-                            # their B/sC reads, so release the producer buffer
-                            # exactly once.
-                            if Int32(tidx) == Int32(0):
+                            # Release the producer buffer per MMA warp so paths
+                            # without a scatter epilog_sync_barrier (such as
+                            # raw_routes) cannot release ahead of peer warps.
+                            cute.arch.sync_warp()
+                            if lane_c == Int32(0) and lane_g == Int32(0):
                                 atomic_add_shared_i32(
                                     w4a8_pipe_addr + Int32(16) + (par << Int32(2)),
-                                    Int32(self.num_mma_warps),
+                                    Int32(1),
                                 )
 
                     # Signal that FC2/scatter no longer needs sA, so the DMA
@@ -8512,9 +8551,11 @@ class MoEDynamicKernelBackend:
                                         )
                                         rp_nt = p_n_tile >> Int32(1)
                                         rp_half = p_n_tile & Int32(1)
+                                        rp_w13_n_tiles = (
+                                            b_w13_u32.shape[0] + 255
+                                        ) // 256
                                         rp_tile = (
-                                            task_expert_idx
-                                            * Int32(b_w13_u32.shape[0] // 256)
+                                            task_expert_idx * Int32(rp_w13_n_tiles)
                                             + rp_nt
                                         ) * Int32(w4a8_KT) + Int32(_pkt)
                                         _w4a8_stage_repacked_b_half(
@@ -8529,8 +8570,7 @@ class MoEDynamicKernelBackend:
                                             rp_ntu = pu_n_tile >> Int32(1)
                                             rp_halfu = pu_n_tile & Int32(1)
                                             rp_tileu = (
-                                                task_expert_idx
-                                                * Int32(b_w13_u32.shape[0] // 256)
+                                                task_expert_idx * Int32(rp_w13_n_tiles)
                                                 + rp_ntu
                                             ) * Int32(w4a8_KT) + Int32(_pkt)
                                             _w4a8_stage_repacked_b_half(
@@ -8663,7 +8703,9 @@ class MoEDynamicKernelBackend:
                                             32,
                                             self.tile_shape_mnk[0],
                                         )
-                                    if cutlass.const_expr(self.w4a8_fused):
+                                    if cutlass.const_expr(
+                                        self.w4a8_fused or self.w4a8_fc2_pair
+                                    ):
                                         w4a8_sfb_dst = w4a8_sfbb + (par << Int32(10))
                                     else:
                                         w4a8_sfb_dst = w4a8_sfbb + (par << Int32(9))
@@ -9013,13 +9055,23 @@ class MoEDynamicKernelBackend:
                                         * Int32(b_down_u32.shape[0] // 256)
                                         + (_pt >> Int32(1))
                                     ) * gate_tile_cnt + cur_slice_p
-                                    _w4a8_stage_repacked_b_full(
-                                        down_rp,
-                                        w4a8_b2_dst,
-                                        Int64(rp_tile2) * Int64(4096),
-                                        Int32(lane_id),
-                                        32,
-                                    )
+                                    if cutlass.const_expr(self.w4a8_fc2_pair):
+                                        _w4a8_stage_repacked_b_full(
+                                            down_rp,
+                                            w4a8_b2_dst,
+                                            Int64(rp_tile2) * Int64(4096),
+                                            Int32(lane_id),
+                                            32,
+                                        )
+                                    else:
+                                        _w4a8_stage_repacked_b_half(
+                                            down_rp,
+                                            w4a8_b2_dst,
+                                            Int64(rp_tile2) * Int64(4096),
+                                            _pt & Int32(1),
+                                            Int32(lane_id),
+                                            32,
+                                        )
                                 elif cutlass.const_expr(self.w4a8_b_tma):
                                     if lane_id == Int32(0):
                                         cute.arch.mbarrier_arrive_and_expect_tx(
@@ -9176,16 +9228,29 @@ class MoEDynamicKernelBackend:
                                 elif cutlass.const_expr(
                                     self.w4a8_repacked and not self.w4a8_trellis
                                 ):
-                                    _w4a8_stage_repacked_sfb_full(
-                                        down_sfb_rp,
-                                        w4a8_sfb2_dst,
-                                        Int64(rp_tile2) * Int64(256),
-                                        Int32(lane_id),
-                                        32,
-                                        self.csf_down_reader
-                                        if self.csf_inline_scales
-                                        else None,
-                                    )
+                                    if cutlass.const_expr(self.w4a8_fc2_pair):
+                                        _w4a8_stage_repacked_sfb_full(
+                                            down_sfb_rp,
+                                            w4a8_sfb2_dst,
+                                            Int64(rp_tile2) * Int64(256),
+                                            Int32(lane_id),
+                                            32,
+                                            self.csf_down_reader
+                                            if self.csf_inline_scales
+                                            else None,
+                                        )
+                                    else:
+                                        _w4a8_stage_repacked_sfb_half(
+                                            down_sfb_rp,
+                                            w4a8_sfb2_dst,
+                                            Int64(rp_tile2) * Int64(256),
+                                            _pt & Int32(1),
+                                            Int32(lane_id),
+                                            32,
+                                            self.csf_down_reader
+                                            if self.csf_inline_scales
+                                            else None,
+                                        )
                                 elif cutlass.const_expr(not self.w4a8_trellis):
                                     _w4a8_stage_bytes4(
                                         sfb_down_mx,

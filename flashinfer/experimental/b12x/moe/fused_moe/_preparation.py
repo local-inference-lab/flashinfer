@@ -15,6 +15,7 @@ from b12x._lib.compile_plan import attach_programs, load_programs
 from b12x._lib.compile_pool import CompileJob
 from b12x._lib.program_cache import program_cache
 from b12x._lib.scratch import scratch_buffer_spec
+from b12x._lib.utils.device import effective_cooperative_sms, get_active_sm_count
 from b12x._lib.utils.pdl import sm120_consumer_pdl_enabled
 from b12x.preparation._efficiency import capture_autotune_effort
 from b12x.preparation.types import (
@@ -129,7 +130,11 @@ def _quant_mode(experts: PreparedExperts, config: MoeDecodeConfig) -> str:
     return non_a16[0]
 
 
-def _control_snapshot(a4_prefill: bool | None = None) -> FrozenMapping:
+def _control_snapshot(
+    a4_prefill: bool | None = None,
+    *,
+    a4_prefill_terms_override: int | None = None,
+) -> FrozenMapping:
     """Capture host controls once while declaring the immutable query."""
     from . import _impl
     from b12x.moe._shared.kernels.w4a16.host import (
@@ -155,17 +160,22 @@ def _control_snapshot(a4_prefill: bool | None = None) -> FrozenMapping:
     raw_materialized = _impl.os.environ.get(_impl._DYNAMIC_NVFP4_MATERIALIZED_ENV)
     a4_enabled = a4_prefill_enabled() if a4_prefill is None else a4_prefill
     roofline_on = exl3_roofline_enabled()
+    resolved_a4_terms = (
+        int(a4_prefill_terms_override)
+        if a4_enabled and a4_prefill_terms_override is not None
+        else (a4_prefill_terms() if a4_enabled and a4_prefill is None else 1)
+    )
     return FrozenMapping(
         {
             "exl3_roofline": roofline_on,
-            "exl3_prefill_mode": exl3_roofline_prefill_mode() if roofline_on else "w2a16",
+            "exl3_prefill_mode": exl3_roofline_prefill_mode()
+            if roofline_on
+            else "w2a16",
             "trellis_decode_table": trellis_decode_table(),
             "w4a16_small_m_occupancy": _w4a16_small_m_occupancy(),
             "w4a16_fp32_topk_weights": _FP32_TOPK_WEIGHTS,
             "w4a16_a4_prefill_enabled": a4_enabled,
-            "w4a16_a4_prefill_terms": (
-                a4_prefill_terms() if a4_enabled and a4_prefill is None else 1
-            ),
+            "w4a16_a4_prefill_terms": resolved_a4_terms,
             "w4a16_a4_prefill_warps": (
                 a4_prefill_warps() if a4_enabled and a4_prefill is None else 8
             ),
@@ -235,6 +245,8 @@ def _query(
             )
             for mode in quant_modes
         )
+    has_nvfp4 = "nvfp4" in quant_modes
+    has_dynamic = any(mode != "w4a16" for mode in quant_modes)
     return MoeDecodeQuery(
         quant_mode=quant_mode,
         quant_modes=quant_modes,
@@ -255,7 +267,7 @@ def _query(
         collect_activation_amax=bool(routing.collect_activation_amax),
         deterministic_output=deterministic_output,
         output_layout=capacity.output_layout,
-        split_fc1_scales=experts._impl.w1_alphas.ndim == 2,
+        split_fc1_scales=has_dynamic and experts._impl.w1_alphas.ndim == 2,
         swiglu_limit=_codec_scalar(experts.plan.activation.swiglu_limit),
         swiglu_clamp_after_silu=experts.plan.activation.swiglu_clamp_after_silu,
         swiglu_alpha=_codec_scalar(experts.plan.activation.swiglu_alpha),
@@ -268,7 +280,9 @@ def _query(
         fast_math=bool(invocation.get("fast_math", True)),
         numerical_recipe=invocation.get("numerical_recipe"),
         controls=controls,
-        shared_input_scales=experts._impl.can_share_input(input_scales_static=True),
+        shared_input_scales=(
+            has_nvfp4 and experts._impl.can_share_input(input_scales_static=True)
+        ),
         csf_inline_scales=plan.csf_inline_scales,
         a4_prefill=invocation.get("a4_prefill"),
         autotune_effort=capture_autotune_effort().value,
@@ -332,6 +346,7 @@ def _route_query_from_moe(query: MoeDecodeQuery, routing: RoutingSpec):
         has_correction_bias=routing.has_correction_bias,
         has_image_correction_bias=routing.has_image_correction_bias,
         has_image_mask=routing.has_image_mask,
+        has_valid_tokens=routing.has_valid_tokens,
         routed_scaling_factor=routing.routed_scaling_factor,
         logits_row_stride=query.route_num_experts or query.num_experts,
         topk_row_stride=query.top_k,
@@ -587,6 +602,12 @@ def _w4a16_primary_launches(scratch, caps) -> _W4A16PrimaryLaunches:
     )
     with torch.cuda.device(core.device):
         props = torch.cuda.get_device_properties(core.device)
+        active_sms = get_active_sm_count(core.device)
+        effective_sms = effective_cooperative_sms(
+            core.device,
+            caps.reserve_sms,
+            available_sms=active_sms,
+        )
         native_direct = None
         native_tokens = int(caps.max_tokens)
         native_args = dict(
@@ -622,6 +643,7 @@ def _w4a16_primary_launches(scratch, caps) -> _W4A16PrimaryLaunches:
                     topk_ids_dtype=ids_dtype,
                     device=core.device,
                     compile_time_phase=1 if split else 0,
+                    reserve_sms=caps.reserve_sms,
                 )
                 for m in range(1, native_tokens + 1)
                 for ids_dtype in (torch.int32, torch.int64)
@@ -635,6 +657,7 @@ def _w4a16_primary_launches(scratch, caps) -> _W4A16PrimaryLaunches:
                         topk_ids_dtype=ids_dtype,
                         device=core.device,
                         compile_time_phase=3,
+                        reserve_sms=caps.reserve_sms,
                     )
                     for m in range(1, native_tokens + 1)
                     for ids_dtype in (torch.int32, torch.int64)
@@ -674,7 +697,7 @@ def _w4a16_primary_launches(scratch, caps) -> _W4A16PrimaryLaunches:
             moe_block_size=int(route_block),
             element_dtype=element_dtype,
             fast_math=caps.w4a16_fast_math,
-            sms=int(props.multi_processor_count),
+            sms=active_sms,
             max_shared_mem=int(
                 getattr(props, "shared_memory_per_block_optin", _DEFAULT_MAX_SHARED_MEM)
             ),
@@ -810,7 +833,7 @@ def _w4a16_primary_launches(scratch, caps) -> _W4A16PrimaryLaunches:
                 hidden_size=core.k,
                 intermediate_size=core.n,
                 num_experts=core.weight_E,
-                sms=max(1, int(props.multi_processor_count) - int(caps.reserve_sms)),
+                sms=effective_sms,
                 ordinal=core.device.index,
                 fast_math=bool(caps.w4a16_fast_math),
                 terms=caps.w4a16_a4_prefill_terms,
@@ -860,6 +883,7 @@ def _dynamic_program_arguments(plan, caps) -> dict[str, object]:
         prepared_w4a8
         and caps.weight_plan.source_format == "fp4_e8m0_k32"
         and int(n) % 128 == 64
+        and _impl.is_gated_moe_activation(plan.activation)
     )
     if prepared_w4a8 and int(n) % 128 != 0 and not n64_repacked:
         n = _impl._dynamic_kernel_intermediate_size(n, quant_mode)
@@ -944,6 +968,50 @@ class _CompactLaunches:
     quantize: object
 
 
+@dataclass(frozen=True)
+class _Nvfp4DecodeTcLaunches:
+    kernels: object
+
+
+def _nvfp4_decode_tc_launches(plan, caps):
+    if not (
+        plan.implementation == "micro"
+        and plan.quant_mode == "nvfp4"
+        and plan.decode_config.nvfp4_decode_tc
+    ):
+        return None
+    from b12x.moe._shared.kernels.nvfp4_decode_tc import compile_nvfp4_decode_tc
+
+    m = plan.max_rows // plan.num_topk
+    ordinal = plan.device.index
+    kernels = {
+        dtype: compile_nvfp4_decode_tc(
+            m=m,
+            k=plan.k,
+            inter=plan.n,
+            top_k=plan.num_topk,
+            num_experts=plan.weight_E,
+            ids_dtype=dtype,
+            weights_dtype=torch.float32,
+            # `_get_weight_views` normalizes gate-first (`w31`) storage into kernel-native `w13` order in place.
+            w13_layout="w13",
+            per_expert_a1=True,
+            per_expert_a2=True,
+            swiglu_limit=plan.swiglu_limit,
+            swiglu_clamp_after_silu=plan.swiglu_clamp_after_silu,
+            fast_math=bool(caps.w4a16_fast_math),
+            use_slot_map=False,
+            device_ordinal=ordinal,
+        )
+        for dtype in (torch.int32, torch.int64)
+    }
+    flat_progs = tuple(prog for bundle in kernels.values() for prog in bundle)
+    return attach_programs(
+        _Nvfp4DecodeTcLaunches(MappingProxyType(kernels)),
+        *flat_progs,
+    )
+
+
 def _compact_launches(plan, caps):
     if not (
         plan.implementation == "micro"
@@ -956,14 +1024,13 @@ def _compact_launches(plan, caps):
         _get_compiled_mxfp8_rows_quant,
         mxfp8_rows_quant_launch_options,
     )
-    from b12x._lib.utils.device import get_num_sm
     from b12x.moe._shared.kernels.w4a8_compact_micro import (
         _compiled_direct_w4a8_compact,
     )
 
     m = plan.max_rows // plan.num_topk
     ordinal = plan.device.index
-    sms = get_num_sm(plan.device)
+    sms = get_active_sm_count(plan.device)
     subgroup, threads = mxfp8_rows_quant_launch_options(m, "linear")
     quantize = _get_compiled_mxfp8_rows_quant(
         plan.k,
@@ -1014,6 +1081,7 @@ def _program_carriers(
     w4a16_launches: _W4A16PrimaryLaunches | None = None,
     *,
     compact_launches=None,
+    nvfp4_decode_tc_launches=None,
     input_scale_count: int,
     intermediate_scale_count: int,
 ):
@@ -1033,6 +1101,9 @@ def _program_carriers(
             (w4a16_launches or _w4a16_primary_launches(scratch, caps)).carriers()
         )
     elif plan.implementation == "micro":
+        if nvfp4_decode_tc_launches is not None:
+            launches.append(nvfp4_decode_tc_launches)
+            return tuple(launches)
         compact = compact_launches
         if compact is not None:
             launches.append(compact)
@@ -1102,6 +1173,7 @@ def _program_carriers(
                         weight_layout=weight_layout,
                         trellis_bits=caps.weight_plan.trellis_bits or 0,
                         trellis_intermediate_hadamard=caps.weight_plan.intermediate_hadamard,
+                        reserve_sms=caps.reserve_sms,
                     )
                     launches.append(launch)
     elif plan.implementation == "dynamic":
@@ -1188,6 +1260,7 @@ class _FusedMoePrograms:
     route_pack_launches: object | None
     w4a16: _W4A16PrimaryLaunches | None
     compact: object | None
+    nvfp4_decode_tc: object | None
     launchers: tuple
 
 
@@ -1252,11 +1325,13 @@ def compile_fused_moe(
         else None
     )
     compact = _compact_launches(scratch.launch_plan, caps)
+    nvfp4_tc = _nvfp4_decode_tc_launches(scratch.launch_plan, caps)
     launchers = _program_carriers(
         scratch,
         caps,
         w4a16,
         compact_launches=compact,
+        nvfp4_decode_tc_launches=nvfp4_tc,
         input_scale_count=int(scale_counts[0]),
         intermediate_scale_count=int(scale_counts[1]),
     )
@@ -1269,10 +1344,12 @@ def compile_fused_moe(
             scratch._prewarmed_route_pack_launches,
             w4a16,
             compact,
+            nvfp4_tc,
             launchers,
         ),
         *launchers,
         compact,
+        nvfp4_tc,
     )
 
 
@@ -1286,6 +1363,7 @@ class _FusedMoeState:
     route_launcher: object
     w4a16_launches: _W4A16PrimaryLaunches | None = None
     compact_launches: _CompactLaunches | None = None
+    nvfp4_decode_tc_launches: _Nvfp4DecodeTcLaunches | None = None
     execution_experts: object | None = None
     a4_prefill: bool | None = None
 
@@ -1350,6 +1428,42 @@ class _FusedMoeState:
         weight_views_cache = kwargs.pop("_weight_views_cache", None)
         prequant_a_values = kwargs.pop("prequant_a_values", None)
         prequant_a_scales = kwargs.pop("prequant_a_scales", None)
+        router_logits = kwargs.pop("router_logits", None)
+        selected_logits = kwargs.pop("selected_logits", None)
+        correction_bias = kwargs.pop("correction_bias", None)
+        image_correction_bias = kwargs.pop("image_correction_bias", None)
+        image_mask = kwargs.pop("image_mask", None)
+        num_valid_tokens = kwargs.pop("num_valid_tokens", None)
+        route_state = None
+        if router_logits is not None:
+            if not self.scratch.caps.route_num_experts:
+                raise ValueError("expert plan was not prepared for integrated routing")
+            if selected_logits is None:
+                raise ValueError(
+                    "integrated routing requires selected_logits destination storage"
+                )
+            if (
+                (correction_bias is not None) != self.route_query.has_correction_bias
+                or (image_correction_bias is not None)
+                != self.route_query.has_image_correction_bias
+                or (image_mask is not None) != self.route_query.has_image_mask
+                or (num_valid_tokens is not None) != self.route_query.has_valid_tokens
+            ):
+                raise ValueError(
+                    "integrated routing controls differ from the prepared route invocation"
+                )
+            route_state = _RouteTopKState(self.route_query, self.route_launcher)
+        elif any(
+            value is not None
+            for value in (
+                selected_logits,
+                correction_bias,
+                image_correction_bias,
+                image_mask,
+                num_valid_tokens,
+            )
+        ):
+            raise ValueError("routing controls require router_logits")
         if experts is not self.experts:
             raise ValueError("prepared experts differ from the plan declaration")
         kwargs["a4_prefill"] = self._precision_choice(kwargs.get("a4_prefill"))
@@ -1382,10 +1496,18 @@ class _FusedMoeState:
         binding = replace(
             self.scratch.bind(**kwargs),
             compact_launches=self.compact_launches,
+            nvfp4_decode_tc_launches=self.nvfp4_decode_tc_launches,
             output_layout=self.scratch.caps.output_layout,
             weight_views_cache=weight_views_cache,
             prequant_a_values=prequant_a_values,
             prequant_a_scales=prequant_a_scales,
+            router_logits=router_logits,
+            selected_logits=selected_logits,
+            correction_bias=correction_bias,
+            image_correction_bias=image_correction_bias,
+            image_mask=image_mask,
+            num_valid_tokens=num_valid_tokens,
+            route_state=route_state,
         )
         if (
             self.experts.plan.activation.a4_prefill is not None
@@ -1428,6 +1550,8 @@ class _FusedMoeState:
             or (route.image_correction_bias is not None)
             != self.route_query.has_image_correction_bias
             or (route.image_mask is not None) != self.route_query.has_image_mask
+            or (getattr(route, "num_valid_tokens", None) is not None)
+            != self.route_query.has_valid_tokens
         ):
             raise ValueError("route binding differs from prepared routing invocation")
 
@@ -1453,6 +1577,7 @@ class _FusedMoeState:
                     "correction_bias": binding.correction_bias,
                     "image_correction_bias": binding.image_correction_bias,
                     "image_mask": binding.image_mask,
+                    "num_valid_tokens": binding.num_valid_tokens,
                 },
             )()
             self._check_route(route)
@@ -1555,13 +1680,27 @@ def plan(
         and type(invocation["a4_prefill"]) is not bool
     ):
         raise TypeError("a4_prefill must be a boolean or None")
+    a4_terms_override = invocation.get("a4_prefill_terms")
+    if a4_terms_override is not None:
+        if type(a4_terms_override) is not int:
+            raise TypeError("a4_prefill_terms must be an integer (1 or 2)")
+        if a4_terms_override not in (1, 2):
+            raise ValueError("a4_prefill_terms must be 1 or 2")
     if activation_mode is not None:
-        if invocation.get("a4_prefill") is True:
+        if invocation.get("a4_prefill") is True or a4_terms_override is not None:
             raise ValueError(
                 "execution activation_mode cannot be combined with a4_prefill=True"
             )
         invocation = FrozenMapping({**invocation.to_dict(), "a4_prefill": False})
-    controls = _control_snapshot(experts.plan.activation.a4_prefill)
+    controls = _control_snapshot(
+        experts.plan.activation.a4_prefill,
+        a4_prefill_terms_override=a4_terms_override,
+    )
+    if a4_terms_override is not None and (
+        invocation.get("a4_prefill") is False
+        or not controls["w4a16_a4_prefill_enabled"]
+    ):
+        raise ValueError("a4_prefill_terms requires A4 prefill capability")
     cutoff = (
         min(experts.plan.activation.a16_max_tokens, capacity.max_tokens)
         if activation_mode is None
@@ -1834,6 +1973,7 @@ def plan(
                 route_launcher,
                 programs.w4a16,
                 programs.compact,
+                programs.nvfp4_decode_tc,
                 replace(experts._impl, nvfp4_csf=scale_decoder)
                 if scale_decoder is not None
                 else experts._impl,

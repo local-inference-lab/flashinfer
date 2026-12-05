@@ -161,6 +161,11 @@ class WeightPlan:
     _impl: MoEWeightPreparationPlan
     scale_compression: str | None = None
 
+    @property
+    def quant_modes(self) -> tuple[str, ...]:
+        """Active quantization modes planned for these experts."""
+        return tuple(self._impl.quant_modes)
+
 
 def _packed_recipe(source: PackedSource, mode: ActivationMode) -> str:
     """Map a packed source format and activation mode to its quant recipe."""

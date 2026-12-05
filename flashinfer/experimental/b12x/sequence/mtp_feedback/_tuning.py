@@ -11,7 +11,7 @@ from b12x.preparation import (
     ParameterBinding,
     TuningContract,
 )
-from ._cute_prefill_config import QWEN_HIDDEN_SIZE, QWEN_STREAMS
+from ._cute_prefill_config import is_qwen_projection_contract
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -74,12 +74,10 @@ def _default_config(
 def _validate_query(query: MtpFeedbackQuery, _device: DeviceIdentity | None) -> None:
     if not isinstance(query, MtpFeedbackQuery):
         raise TypeError("query must be MtpFeedbackQuery")
-    if (
-        query.dtype != "bfloat16"
-        or query.hidden_size != QWEN_HIDDEN_SIZE
-        or query.streams != QWEN_STREAMS
+    if query.dtype != "bfloat16" or not is_qwen_projection_contract(
+        streams=query.streams, hidden_size=query.hidden_size
     ):
-        raise ValueError("MTP feedback requires the existing Qwen BF16 geometry")
+        raise ValueError("MTP feedback requires a supported Qwen BF16 geometry")
     if type(query.max_tokens) is not int or query.max_tokens <= 0:
         raise ValueError("MTP token capacity must be a positive integer")
     if len(query.input_alignments) != 4 or any(

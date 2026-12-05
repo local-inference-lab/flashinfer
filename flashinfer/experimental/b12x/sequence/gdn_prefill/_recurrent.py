@@ -54,6 +54,7 @@ class _RecurrentPrefill:
     def __init__(self, caps):
         self.key_heads = caps.key_heads
         self.heads = caps.value_heads
+        self.head_ratio = caps.value_heads // caps.key_heads
         self.qk_l2norm = caps.qk_l2norm
         self.checkpoint_export = caps.checkpoint_export
         self.has_null = caps.null_state_index is not None
@@ -217,7 +218,7 @@ class _RecurrentPrefill:
             value_tile = work % Int32(4)
             head = (work // Int32(4)) % Int32(self.heads)
             seq = work // Int32(self.heads * 4)
-            key_head = head // Int32(3)
+            key_head = head // Int32(self.head_ratio)
             row = value_tile * Int32(32) + thread // Int32(8)
             start, end = Int32(cu[seq]), Int32(cu[seq + Int32(1)])
             source = Int64(initial[seq])

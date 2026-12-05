@@ -104,7 +104,7 @@ def run_combine_norm(
     zero_centered=True,
     out=None,
 ):
-    """Inject a block and normalize its BF16 residual across four 2560-wide streams.
+    """Inject a block and normalize its BF16 residual across four Qwen-width streams.
 
     ``zero_centered=False`` accepts direct BF16 or FP32 gains. A plan declared
     with ``output_mode="provided"`` requires ``out=(combined, normalized)``;

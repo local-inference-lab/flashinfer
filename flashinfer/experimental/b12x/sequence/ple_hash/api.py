@@ -5,7 +5,7 @@ from __future__ import annotations
 from ..._lib.gating import default_is_supported
 from ._contracts import Binding, Caps, Plan, bind, plan, run
 from ._tuning import PleHashConfig, PleHashQuery
-from ._preparation import invocation_from_tensors
+from ._preparation import _CompilePointer as CompilePointer, invocation_from_tensors
 from .geometry import Geometry, GeometryTensors, compute_geometry, allocate_geometry
 
 
@@ -18,6 +18,7 @@ __all__ = [
     "Caps",
     "Plan",
     "Binding",
+    "CompilePointer",
     "PleHashConfig",
     "PleHashQuery",
     "Geometry",

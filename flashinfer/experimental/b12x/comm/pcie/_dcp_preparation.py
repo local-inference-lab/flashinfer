@@ -469,7 +469,11 @@ def plan(
 
             for launcher in launchers.values():
                 validate_cluster_residency(
-                    launcher, PAIRWISE_BLOCKS, PAIRWISE_THREADS, PAIRWISE_BLOCKS
+                    launcher,
+                    PAIRWISE_BLOCKS,
+                    PAIRWISE_THREADS,
+                    PAIRWISE_BLOCKS,
+                    device=runtime.device,
                 )
         return _DcpExecutionState(query, runtime, MappingProxyType(dict(launchers)))
 

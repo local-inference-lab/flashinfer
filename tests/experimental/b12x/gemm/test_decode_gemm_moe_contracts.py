@@ -36,14 +36,14 @@ GB10 = DeviceIdentity("nvidia", (12, 1), 48, "NVIDIA GB10")
         (RTX, 33, 5128, False, False, None),
         (RTX, 33, 1024, False, False, None),
         (RTX, 64, 5128, False, False, None),
-        # SM121 (GB10) retains baseline M<=28 contiguous / M<=32 strided and tile_n=16.
+        # SM121 (GB10) retains M<=28 contiguous / M<=32 strided and uses tile_n=32 for M>=17, 512<=N<=2560.
         (GB10, 28, 5128, True, True, 16),
-        (GB10, 28, 2560, True, True, 16),
+        (GB10, 28, 2560, True, True, 32),
         (GB10, 29, 1024, True, False, None),
         (GB10, 29, 2560, True, False, None),
         (GB10, 32, 2560, True, False, None),
         (GB10, 48, 1024, True, False, None),
-        (GB10, 32, 2560, False, True, 16),
+        (GB10, 32, 2560, False, True, 32),
         (GB10, 33, 2560, False, False, None),
     ],
 )
@@ -90,12 +90,8 @@ def test_mxfp8_tc_gemv_choices_off_effort_and_sm121_unchanged(device, out_featur
             choices = TUNING.choices(query, device)
             assert choices
             assert any(cfg == default for _, cfg in choices)
-            if device == GB10:
-                if rows >= 29:
-                    assert default.mode == "quantized"
-                else:
-                    assert default.a16_backend == "tc_gemv"
-                    assert default.tile_n == 16
+            if device == GB10 and rows >= 29:
+                assert default.mode == "quantized"
             elif default.a16_backend == "tc_gemv":
                 want_n32 = (
                     rows >= 17 and in_features >= 2048 and 512 <= out_features <= 2560
@@ -511,15 +507,25 @@ def test_compact_w4a8_defaults_enable_inline_csf_and_bound_micro_tokens():
     assert cfg_prefill.csf_inline_scales is False
 
     # SM121 (GB10 Spark): coalesced micro through _COMPACT_W4A8_MAX_TOKENS_SM121,
-    # dynamic M16 above the threshold.
+    # dynamic M16 above the threshold; inline CSF enabled by default.
     for tokens in (4, 7, 8, 16, 24, 32, 64, 65):
         cfg = MOE_TUNING.default_config(_query(tokens), GB10)
-        if tokens <= _COMPACT_W4A8_MAX_TOKENS_SM121:
-            assert cfg.backend == "micro"
+        expected = "micro" if tokens <= _COMPACT_W4A8_MAX_TOKENS_SM121 else "dynamic"
+        assert cfg.backend == expected
+        assert cfg.csf_inline_scales is True
+        if expected == "micro":
+            assert cfg.max_active_clusters == (
+                12 if tokens < 12 else (16 if tokens <= 48 else 24)
+            )
+            assert cfg.micro_fc1_tile_n == (64 if tokens >= 4 else 128)
         else:
-            assert cfg.backend == "dynamic"
             assert cfg.dynamic_tile_m == 16
             assert cfg.dynamic_route_mode == "grouped"
+    assert 12 in {
+        cfg.max_active_clusters
+        for _, cfg in MOE_TUNING.eligible_plan(_query(16), GB10).candidates
+        if cfg.backend == "micro"
+    }
 
 
 def test_w4a8_compact_kernels_gate_negative_expert_ids_cleanly():
@@ -554,3 +560,267 @@ def test_w4a8_compact_kernels_gate_negative_expert_ids_cleanly():
     assert phase2.direct_routes and phase2.fused_topk == 6 and phase2.fused_groups == 2
     phase2_src = inspect.getsource(W4A8MaterializedPhase2Kernel.kernel)
     assert "if valid0 or valid1:" in phase2_src
+
+
+def test_wo_quant_chunks_64():
+    from b12x.gemm._shared.wo_mxfp8 import _wo_quant_chunks_per_program
+
+    assert _wo_quant_chunks_per_program(4096, maximum=64) == 64
+    assert _wo_quant_chunks_per_program(5120, maximum=64) == 32
+    assert _wo_quant_chunks_per_program(512, maximum=64) == 16
+    with pytest.raises(ValueError, match="chunk limit"):
+        _wo_quant_chunks_per_program(5120, maximum=128)
+
+
+def test_sm121_mxfp8_mma_warps_8_and_compact_search_candidates():
+    from b12x.gemm.blockscaled._tuning import BlockscaledQuery, TUNING
+
+    qkv_a_m6 = BlockscaledQuery(
+        recipe="mxfp8",
+        num_tokens=6,
+        in_features=5120,
+        padded_in_features=5120,
+        out_features=2112,
+        activation_mode="auto",
+    )
+    default_m6 = TUNING.default_config(qkv_a_m6, GB10)
+    assert default_m6.a16_backend == "tc_gemv"
+    assert default_m6.mma_warps == 8
+
+    cands_m6 = [cfg for _, cfg in TUNING.eligible_plan(qkv_a_m6, GB10).candidates]
+    assert any(
+        cfg.mode == "a16"
+        and cfg.a16_backend == "auto"
+        and cfg.tile_m == 16
+        and cfg.tile_n == 64
+        for cfg in cands_m6
+    )
+
+    engram_m16 = BlockscaledQuery(
+        recipe="mxfp8",
+        num_tokens=16,
+        in_features=1536,
+        padded_in_features=1536,
+        out_features=25600,
+        activation_mode="auto",
+    )
+    cands_engram = [cfg for _, cfg in TUNING.eligible_plan(engram_m16, GB10).candidates]
+    assert any(
+        cfg.mode == "quantized"
+        and cfg.dense_config is not None
+        and cfg.dense_config["tile_m"] == 64
+        and cfg.dense_config["tile_n"] == 64
+        for cfg in cands_engram
+    )
+
+
+def test_mxfp8_tc_gemv_evict_ptx_and_dense_split_k_underoccupied_m():
+    import inspect
+
+    from b12x.gemm._tuning import (
+        DenseGemmConfig,
+        DenseGemmQuery,
+        TUNING as DENSE_TUNING,
+    )
+    from b12x.gemm.blockscaled._mxfp8_tc_gemv import (
+        _ld_global_nc_evict_v8_u32,
+        _ld_global_nc_v4_u32_ro,
+    )
+
+    assert "ld.global.nc.L2::evict_first.v8.b32" in inspect.getsource(
+        _ld_global_nc_evict_v8_u32
+    )
+    assert "ld.global.nc.v4.u32" in inspect.getsource(_ld_global_nc_v4_u32_ro)
+
+    # Underoccupied 17 <= M <= tile_m (33 CTAs < 48 SMs) allows split_k_slices in (2, 4).
+    underoccupied = DenseGemmQuery(
+        recipe="mxfp8",
+        entry_point="gemm.mm",
+        weight_storage="native",
+        output_dtype="bfloat16",
+        batch=1,
+        max_rows=24,
+        in_features=5120,
+        out_features=2112,
+        output_mode="provided",
+        alpha_mode="unit",
+        workspace_form="provided",
+        workspace_nbytes=4 * 24 * 2112 * 4,
+    )
+    choices = [cfg for _, cfg in DENSE_TUNING.choices(underoccupied, GB10)]
+    m64_n64_splits = {
+        cfg.split_k_slices
+        for cfg in choices
+        if cfg.tile_m == 64 and cfg.tile_n == 64 and not cfg.swap_ab
+    }
+    assert m64_n64_splits == {1, 2, 4}
+
+    # M > tile_m still rejects split_k_slices > 1.
+    too_tall = DenseGemmConfig(
+        backend="cutedsl",
+        tile_m=16,
+        tile_n=64,
+        tile_k=128,
+        load_path="tma",
+        swap_ab=False,
+        split_k_slices=2,
+        large_m_unroll=False,
+        target_occupancy=None,
+    )
+    with pytest.raises(ValueError, match="split-K"):
+        DENSE_TUNING.validate_config(underoccupied, too_tall, GB10)
+
+    # Saturated non-split CTA count (>= sm_count) rejects split_k_slices > 1 for M > 16.
+    saturated = DenseGemmQuery(
+        recipe="mxfp8",
+        entry_point="gemm.mm",
+        weight_storage="native",
+        output_dtype="bfloat16",
+        batch=1,
+        max_rows=24,
+        in_features=5120,
+        out_features=25600,
+        output_mode="provided",
+        alpha_mode="unit",
+        workspace_form="provided",
+        workspace_nbytes=4 * 24 * 25600 * 4,
+    )
+    sat_split = DenseGemmConfig(
+        backend="cutedsl",
+        tile_m=64,
+        tile_n=64,
+        tile_k=128,
+        load_path="tma",
+        swap_ab=False,
+        split_k_slices=2,
+        large_m_unroll=False,
+        target_occupancy=None,
+    )
+    with pytest.raises(ValueError, match="split-K"):
+        DENSE_TUNING.validate_config(saturated, sat_split, GB10)
+
+
+def test_dense_gemm_decode_enables_evict_first_on_sm121_and_blockscaled_search():
+    from b12x.gemm._tuning import (
+        DenseGemmQuery,
+        TUNING as DENSE_TUNING,
+        knob_values,
+    )
+    from b12x.gemm.blockscaled._tuning import BlockscaledQuery, TUNING as BS_TUNING
+
+    decode_q = DenseGemmQuery(
+        recipe="mxfp8",
+        entry_point="gemm.mm",
+        weight_storage="native",
+        output_dtype="bfloat16",
+        batch=1,
+        max_rows=24,
+        in_features=5120,
+        out_features=1920,
+        output_mode="provided",
+        alpha_mode="unit",
+        rhs_prefetch_ready=False,
+    )
+    assert knob_values(decode_q)["evict_first"] == (False, True)
+    assert DENSE_TUNING.default_config(decode_q, GB10).evict_first is True
+    assert DENSE_TUNING.default_config(decode_q, RTX).evict_first is False
+
+    bs_q = BlockscaledQuery(
+        recipe="mxfp8",
+        num_tokens=24,
+        in_features=5120,
+        padded_in_features=5120,
+        out_features=25600,
+        activation_mode="quantized",
+    )
+    quant_evict = [
+        cfg
+        for _, cfg in BS_TUNING.choices(bs_q, GB10)
+        if cfg.mode == "quantized"
+        and cfg.dense_config is not None
+        and cfg.dense_config["evict_first"]
+    ]
+    assert quant_evict
+
+    # Multi-M-tile GEMMs (max_rows > tile_m) reuse B/SFB across M-blocks and
+    # must reject evict_first=True to avoid evicting shared weights from L2.
+    multi_tile_q = DenseGemmQuery(
+        recipe="mxfp8",
+        entry_point="gemm.mm",
+        weight_storage="native",
+        output_dtype="bfloat16",
+        batch=1,
+        max_rows=96,
+        in_features=5120,
+        out_features=1920,
+        output_mode="provided",
+        alpha_mode="unit",
+        rhs_prefetch_ready=False,
+    )
+    from b12x.gemm._tuning import DenseGemmConfig
+
+    bad_evict = DenseGemmConfig(
+        backend="cutedsl",
+        tile_m=64,
+        tile_n=64,
+        tile_k=128,
+        load_path="tma",
+        swap_ab=False,
+        split_k_slices=1,
+        large_m_unroll=False,
+        target_occupancy=None,
+        evict_first=True,
+    )
+    with pytest.raises(ValueError, match="max_rows <= tile_m"):
+        DENSE_TUNING.validate_config(multi_tile_q, bad_evict, GB10)
+
+    prefill_q = DenseGemmQuery(
+        recipe="mxfp8",
+        entry_point="gemm.mm",
+        weight_storage="native",
+        output_dtype="bfloat16",
+        batch=1,
+        max_rows=256,
+        in_features=5120,
+        out_features=1920,
+        output_mode="provided",
+        alpha_mode="unit",
+        rhs_prefetch_ready=False,
+    )
+    assert knob_values(prefill_q)["evict_first"] == (False,)
+    assert DENSE_TUNING.default_config(prefill_q, GB10).evict_first is False
+
+
+def test_w4a8_coalesced_fc1_min_blocks_and_split_lagged_max_tokens():
+    from b12x.moe._shared.kernels.w4a8_compact_activation import (
+        W4A8CompactMicroActivationKernel,
+    )
+    from b12x.moe._shared.kernels.w4a8_compact_projection import (
+        W4A8CompactCoalescedFC1Kernel,
+    )
+    from b12x.norm.mhc._split_lagged import (
+        SPLIT_LAGGED_MAX_TOKENS,
+        split_lagged_partials_shape,
+    )
+
+    act = W4A8CompactMicroActivationKernel(960, 64, swiglu_limit=None, fast_math=True)
+    assert (
+        W4A8CompactCoalescedFC1Kernel(
+            5120, 960, 8, 64, act, tile_n=64, pipeline_stages=2
+        ).min_blocks_per_mp
+        == 4
+    )
+    assert (
+        W4A8CompactCoalescedFC1Kernel(
+            5120, 960, 8, 64, act, tile_n=128, max_copy_groups=1, pipeline_stages=1
+        ).min_blocks_per_mp
+        == 4
+    )
+    assert (
+        W4A8CompactCoalescedFC1Kernel(
+            5120, 960, 8, 64, act, tile_n=128, max_copy_groups=2, pipeline_stages=2
+        ).min_blocks_per_mp
+        == 2
+    )
+    assert SPLIT_LAGGED_MAX_TOKENS == 256
+    assert split_lagged_partials_shape(256, 5120) == (256, 160, 32)

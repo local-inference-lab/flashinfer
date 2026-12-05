@@ -47,6 +47,7 @@ from b12x._lib.quant.block_codec import block_codec
 import cutlass.utils.blockscaled_layout as blockscaled_utils
 from b12x._lib.intrinsics.memory import cp_async4_shared_global
 from b12x._lib.intrinsics.memory import cp_async_bulk_g2s_mbar
+from b12x._lib.intrinsics.memory import cp_async_bulk_g2s_mbar_l2hint
 from b12x._lib.intrinsics.memory import create_l2_evict_first_policy
 from cutlass.cute.nvgpu import cpasync
 import cuda.bindings.driver as cuda
@@ -71,7 +72,7 @@ from b12x._lib.fp6 import mx_gs_numerator
 from b12x._lib.utils.fp6_geometry import mxfp6_tile_k
 from b12x._lib.intrinsics.packed import mxfp8_pair_to_bf16x2_sm120
 from b12x._lib.intrinsics.packed import nvfp4_pair_to_bf16x2_sm120
-import cutlass.pipeline as pipeline
+from b12x._lib import pipeline
 from b12x._lib.intrinsics.conversion import pow2_ceil_ue8m0
 from b12x._lib.intrinsics.trellis import q8_0_pair_to_bf16x2
 from b12x._lib.intrinsics.quantization import quantize_block_fp8_mx
@@ -3792,14 +3793,27 @@ class DenseGemmKernel:
                                         mainloop_producer_state
                                     ),
                                 )
-                            cute.copy(
-                                tma_atom_sfb,
-                                tBgSFB_k,
-                                tBsSFB_pipe,
-                                tma_bar_ptr=mainloop_pipeline.producer_get_barrier(
-                                    mainloop_producer_state
-                                ),
-                            )
+                            if cutlass.const_expr(self.evict_first):
+                                cute.copy(
+                                    tma_atom_sfb,
+                                    tBgSFB_k,
+                                    tBsSFB_pipe,
+                                    tma_bar_ptr=mainloop_pipeline.producer_get_barrier(
+                                        mainloop_producer_state
+                                    ),
+                                    cache_policy=create_l2_evict_first_policy().to(
+                                        Int64
+                                    ),
+                                )
+                            else:
+                                cute.copy(
+                                    tma_atom_sfb,
+                                    tBgSFB_k,
+                                    tBsSFB_pipe,
+                                    tma_bar_ptr=mainloop_pipeline.producer_get_barrier(
+                                        mainloop_producer_state
+                                    ),
+                                )
                             if _k_tile == 0:
                                 cute.arch.griddepcontrol_wait()
                                 if cutlass.const_expr(self.split_k_slices > 1):
@@ -3819,7 +3833,11 @@ class DenseGemmKernel:
                                 tma_bar_ptr=mainloop_pipeline.producer_get_barrier(
                                     mainloop_producer_state
                                 ),
-                                cache_policy=Int64(0x12F0000000000000),
+                                cache_policy=(
+                                    create_l2_evict_first_policy().to(Int64)
+                                    if cutlass.const_expr(self.evict_first)
+                                    else Int64(0x12F0000000000000)
+                                ),
                             )
 
                     if cutlass.const_expr(self.compact_nvfp4_sf):
@@ -4834,25 +4852,47 @@ class DenseGemmKernel:
                                 * scale_k_tiles
                                 + k_tile_global
                             ) * Int32(512)
-                            cp_async_bulk_g2s_mbar(
-                                shared_ptr_to_u32(
-                                    elem_pointer(
-                                        sSFB,
-                                        (
-                                            Int32(0),
-                                            Int32(0),
-                                            mainloop_producer_state.index,
-                                        ),
-                                    )
-                                ),
-                                get_ptr_as_int64(directSFB_nkl, scale_offset),
-                                Int32(16),
-                                shared_ptr_to_u32(
-                                    mainloop_pipeline.producer_get_barrier(
-                                        mainloop_producer_state
-                                    )
-                                ),
-                            )
+                            if cutlass.const_expr(self.evict_first):
+                                cp_async_bulk_g2s_mbar_l2hint(
+                                    shared_ptr_to_u32(
+                                        elem_pointer(
+                                            sSFB,
+                                            (
+                                                Int32(0),
+                                                Int32(0),
+                                                mainloop_producer_state.index,
+                                            ),
+                                        )
+                                    ),
+                                    get_ptr_as_int64(directSFB_nkl, scale_offset),
+                                    Int32(16),
+                                    shared_ptr_to_u32(
+                                        mainloop_pipeline.producer_get_barrier(
+                                            mainloop_producer_state
+                                        )
+                                    ),
+                                    create_l2_evict_first_policy(),
+                                )
+                            else:
+                                cp_async_bulk_g2s_mbar(
+                                    shared_ptr_to_u32(
+                                        elem_pointer(
+                                            sSFB,
+                                            (
+                                                Int32(0),
+                                                Int32(0),
+                                                mainloop_producer_state.index,
+                                            ),
+                                        )
+                                    ),
+                                    get_ptr_as_int64(directSFB_nkl, scale_offset),
+                                    Int32(16),
+                                    shared_ptr_to_u32(
+                                        mainloop_pipeline.producer_get_barrier(
+                                            mainloop_producer_state
+                                        )
+                                    ),
+                                )
                     if cutlass.const_expr(
                         self.load_path == "tma" and not self.programmatic_serialization
                     ):
@@ -4883,23 +4923,51 @@ class DenseGemmKernel:
                                         * 8192
                                         + n_start % 128 * 64
                                     )
-                                    cp_async_bulk_g2s_mbar(
-                                        shared_ptr_to_u32(
-                                            elem_pointer(
-                                                sBPacked,
-                                                (0, 0, mainloop_producer_state.index),
-                                            )
-                                        ),
-                                        get_ptr_as_int64(
-                                            directB_nkl, descriptor_offset
-                                        ),
-                                        Int32(self.tile_shape_mnk[1] * 64),
-                                        shared_ptr_to_u32(
-                                            mainloop_pipeline.producer_get_barrier(
-                                                mainloop_producer_state
-                                            )
-                                        ),
-                                    )
+                                    if cutlass.const_expr(self.evict_first):
+                                        cp_async_bulk_g2s_mbar_l2hint(
+                                            shared_ptr_to_u32(
+                                                elem_pointer(
+                                                    sBPacked,
+                                                    (
+                                                        0,
+                                                        0,
+                                                        mainloop_producer_state.index,
+                                                    ),
+                                                )
+                                            ),
+                                            get_ptr_as_int64(
+                                                directB_nkl, descriptor_offset
+                                            ),
+                                            Int32(self.tile_shape_mnk[1] * 64),
+                                            shared_ptr_to_u32(
+                                                mainloop_pipeline.producer_get_barrier(
+                                                    mainloop_producer_state
+                                                )
+                                            ),
+                                            create_l2_evict_first_policy(),
+                                        )
+                                    else:
+                                        cp_async_bulk_g2s_mbar(
+                                            shared_ptr_to_u32(
+                                                elem_pointer(
+                                                    sBPacked,
+                                                    (
+                                                        0,
+                                                        0,
+                                                        mainloop_producer_state.index,
+                                                    ),
+                                                )
+                                            ),
+                                            get_ptr_as_int64(
+                                                directB_nkl, descriptor_offset
+                                            ),
+                                            Int32(self.tile_shape_mnk[1] * 64),
+                                            shared_ptr_to_u32(
+                                                mainloop_pipeline.producer_get_barrier(
+                                                    mainloop_producer_state
+                                                )
+                                            ),
+                                        )
                             elif cutlass.const_expr(self.b_tile_major):
                                 cute.copy(
                                     tma_atom_b,
@@ -4908,7 +4976,11 @@ class DenseGemmKernel:
                                     tma_bar_ptr=mainloop_pipeline.producer_get_barrier(
                                         mainloop_producer_state
                                     ),
-                                    cache_policy=Int64(0x12F0000000000000),
+                                    cache_policy=(
+                                        create_l2_evict_first_policy().to(Int64)
+                                        if cutlass.const_expr(self.evict_first)
+                                        else Int64(0x12F0000000000000)
+                                    ),
                                 )
                             else:
                                 if cutlass.const_expr(
@@ -4943,14 +5015,27 @@ class DenseGemmKernel:
                             and not self.compact_nvfp4_sf
                             and not self.direct_sfb_representative
                         ):
-                            cute.copy(
-                                tma_atom_sfb,
-                                tBgSFB_k,
-                                tBsSFB_pipe,
-                                tma_bar_ptr=mainloop_pipeline.producer_get_barrier(
-                                    mainloop_producer_state
-                                ),
-                            )
+                            if cutlass.const_expr(self.evict_first):
+                                cute.copy(
+                                    tma_atom_sfb,
+                                    tBgSFB_k,
+                                    tBsSFB_pipe,
+                                    tma_bar_ptr=mainloop_pipeline.producer_get_barrier(
+                                        mainloop_producer_state
+                                    ),
+                                    cache_policy=create_l2_evict_first_policy().to(
+                                        Int64
+                                    ),
+                                )
+                            else:
+                                cute.copy(
+                                    tma_atom_sfb,
+                                    tBgSFB_k,
+                                    tBsSFB_pipe,
+                                    tma_bar_ptr=mainloop_pipeline.producer_get_barrier(
+                                        mainloop_producer_state
+                                    ),
+                                )
                     if cutlass.const_expr(self.load_path == "cpasync"):
                         cute.arch.cp_async_commit_group()
                         cute.arch.cp_async_wait_group(0)

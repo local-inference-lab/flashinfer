@@ -15,6 +15,7 @@ from pathlib import Path
 from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass, field
+from threading import Lock
 from typing import Any
 from types import FunctionType
 
@@ -52,10 +53,19 @@ _COMPILE_ONLY_LAUNCHES = ContextVar("b12x_compile_only_launches", default=False)
 _FORBID_LOWERING = ContextVar("b12x_forbid_triton_lowering", default=False)
 _RETAINED_PROGRAMS = ContextVar("b12x_retained_programs", default=None)
 _TRITON_HOOK = None
+_TRITON_HOOK_LOCK = Lock()
+_TRITON_JIT_COMPILE_LOCK = Lock()
 _RESIDENT_PROGRAMS = weakref.WeakValueDictionary()
 _LIVE_RETAINED_PROGRAMS = weakref.WeakSet()
 _NATIVE_JITS = weakref.WeakSet()
 _PLANNED_TRITON_JITS = weakref.WeakSet()
+
+
+def register_native_triton_jit(*jit_fns: Any) -> Any:
+    """Register one or more Triton JIT functions tracked by b12x."""
+    for jit_fn in jit_fns:
+        _NATIVE_JITS.add(jit_fn)
+    return jit_fns[0] if len(jit_fns) == 1 else jit_fns
 
 
 def retained_program_keys():
@@ -540,100 +550,110 @@ def _locked_triton_compile(
     return result
 
 
+def _ensure_jit_compile_dispatch(jit_fn: Any) -> None:
+    """Install a thread-safe ContextVar dispatcher on a JITFunction's ``compile`` once."""
+    current = jit_fn.compile
+    if getattr(current, "__b12x_compile_dispatch__", False):
+        return
+    with _TRITON_JIT_COMPILE_LOCK:
+        current = jit_fn.compile
+        if getattr(current, "__b12x_compile_dispatch__", False):
+            return
+
+        def _dispatch_compile(*args, **kwargs):
+            if planning():
+                return _plan_triton(*args, **kwargs)
+            if _FORBID_LOWERING.get():
+                return _load_triton_only(*args, **kwargs)
+            if _SERIALIZE_TRITON.get():
+                return _locked_triton_compile(current, *args, **kwargs)
+            return current(*args, **kwargs)
+
+        _dispatch_compile.__b12x_compile_dispatch__ = True
+        jit_fn.compile = _dispatch_compile
+
+
 def _ensure_triton_hook():
     global _TRITON_HOOK
     if _TRITON_HOOK is not None:
         return
-    from triton.runtime.jit import JITFunction
-    from triton.compiler.compiler import CompiledKernel
+    with _TRITON_HOOK_LOCK:
+        if _TRITON_HOOK is not None:
+            return
+        from triton.runtime.jit import JITFunction
+        from triton.compiler.compiler import CompiledKernel
 
-    original = JITFunction._do_compile
-    original_run = JITFunction.run
-    original_init = CompiledKernel._init_handles
-    original_getitem = CompiledKernel.__getitem__
+        original = JITFunction._do_compile
+        original_run = JITFunction.run
+        original_init = CompiledKernel._init_handles
+        original_getitem = CompiledKernel.__getitem__
 
-    def init_handles(self):
-        fn = getattr(getattr(getattr(self, "src", None), "fn", None), "fn", None)
-        module = getattr(fn, "__module__", "")
-        native = module == "b12x" or module.startswith("b12x.")
-        if native and self.module is None:
-            from .runtime_control import raise_if_kernel_resolution_frozen
+        def init_handles(self):
+            fn = getattr(getattr(getattr(self, "src", None), "fn", None), "fn", None)
+            module = getattr(fn, "__module__", "")
+            native = module == "b12x" or module.startswith("b12x.")
+            if native and self.module is None:
+                from .runtime_control import raise_if_kernel_resolution_frozen
 
-            raise_if_kernel_resolution_frozen(
-                "Triton compiled module load", target=fn, cache_key=self.hash
-            )
-        original_init(self)
-        if native:
-            if not hasattr(self, "__b12x_programs__"):
-                self.__b12x_programs__ = (ProgramKey("triton", self.hash, self.name),)
-            program = self.__b12x_programs__[0]
-            if _RESIDENT_PROGRAMS.get(program) is not self:
-                _RESIDENT_PROGRAMS[program] = self
+                raise_if_kernel_resolution_frozen(
+                    "Triton compiled module load", target=fn, cache_key=self.hash
+                )
+            original_init(self)
+            if native:
+                if not hasattr(self, "__b12x_programs__"):
+                    self.__b12x_programs__ = (
+                        ProgramKey("triton", self.hash, self.name),
+                    )
+                program = self.__b12x_programs__[0]
+                if _RESIDENT_PROGRAMS.get(program) is not self:
+                    _RESIDENT_PROGRAMS[program] = self
 
-    def getitem_observed(self, grid):
-        runner = original_getitem(self, grid)
-        if _OBSERVERS.get() or _RETAINED_PROGRAMS.get() is not None:
-            for program in program_keys(self):
-                record_program(program, self)
-        return runner
+        def getitem_observed(self, grid):
+            runner = original_getitem(self, grid)
+            if _OBSERVERS.get() or _RETAINED_PROGRAMS.get() is not None:
+                for program in program_keys(self):
+                    record_program(program, self)
+            return runner
 
-    def run_observed(self, *args, **kwargs):
-        result = original_run(self, *args, **kwargs)
-        if isinstance(result, DeferredTritonKernel):
-            _PLANNED_TRITON_JITS.add(self)
-        module = getattr(self.fn, "__module__", "")
-        if module == "b12x" or module.startswith("b12x."):
-            _NATIVE_JITS.add(self)
-        if result is not None and (
-            _OBSERVERS.get() or planning() or _RETAINED_PROGRAMS.get() is not None
+        def run_observed(self, *args, **kwargs):
+            result = original_run(self, *args, **kwargs)
+            if isinstance(result, DeferredTritonKernel):
+                _PLANNED_TRITON_JITS.add(self)
+            module = getattr(self.fn, "__module__", "")
+            if module == "b12x" or module.startswith("b12x."):
+                _NATIVE_JITS.add(self)
+            if result is not None and (
+                _OBSERVERS.get() or planning() or _RETAINED_PROGRAMS.get() is not None
+            ):
+                for program in program_keys(result):
+                    record_program(program, result)
+            return result
+
+        def compile_or_plan(
+            self, key, signature, device, constexprs, options, attrs, warmup
         ):
-            for program in program_keys(result):
-                record_program(program, result)
-        return result
+            module = getattr(self.fn, "__module__", "")
+            if module == "b12x" or module.startswith("b12x."):
+                from .runtime_control import raise_if_kernel_resolution_frozen
 
-    def compile_or_plan(
-        self, key, signature, device, constexprs, options, attrs, warmup
-    ):
-        module = getattr(self.fn, "__module__", "")
-        if module == "b12x" or module.startswith("b12x."):
-            from .runtime_control import raise_if_kernel_resolution_frozen
-
-            raise_if_kernel_resolution_frozen(
-                "Triton JIT miss", target=self.fn, cache_key=key
-            )
-        if (
-            not planning()
-            and not _SERIALIZE_TRITON.get()
-            and not _FORBID_LOWERING.get()
-        ):
+                raise_if_kernel_resolution_frozen(
+                    "Triton JIT miss", target=self.fn, cache_key=key
+                )
+            if planning() and not warmup:
+                raise RuntimeError(
+                    "compile-plan factories must use Triton warmup, never launch"
+                )
+            if planning() or _SERIALIZE_TRITON.get() or _FORBID_LOWERING.get():
+                _ensure_jit_compile_dispatch(self)
             return original(
                 self, key, signature, device, constexprs, options, attrs, warmup
             )
-        if planning() and not warmup:
-            raise RuntimeError(
-                "compile-plan factories must use Triton warmup, never launch"
-            )
-        previous = self.compile
-        if planning():
-            self.compile = _plan_triton
-        elif _FORBID_LOWERING.get():
-            self.compile = _load_triton_only
-        else:
-            from functools import partial
 
-            self.compile = partial(_locked_triton_compile, previous)
-        try:
-            return original(
-                self, key, signature, device, constexprs, options, attrs, warmup
-            )
-        finally:
-            self.compile = previous
-
-    JITFunction._do_compile = compile_or_plan
-    JITFunction.run = run_observed
-    CompiledKernel._init_handles = init_handles
-    CompiledKernel.__getitem__ = getitem_observed
-    _TRITON_HOOK = compile_or_plan
+        JITFunction._do_compile = compile_or_plan
+        JITFunction.run = run_observed
+        CompiledKernel._init_handles = init_handles
+        CompiledKernel.__getitem__ = getitem_observed
+        _TRITON_HOOK = compile_or_plan
 
 
 @contextmanager

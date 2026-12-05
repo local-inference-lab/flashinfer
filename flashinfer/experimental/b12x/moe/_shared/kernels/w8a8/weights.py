@@ -31,6 +31,10 @@ from typing import Any
 import torch
 
 from b12x._lib.intrinsics.reference import swizzle_block_scale, validate_e8m0_scale_grid
+from b12x.moe._shared.kernels.activations import (
+    is_gated_moe_activation,
+    normalize_moe_activation,
+)
 
 _SF_BLOCK = 32  # K elements per UE8M0 block scale
 _TILE_K = 128  # kernel K-tile width (one E4M3 byte per element along K)
@@ -184,13 +188,15 @@ def prepare_w8a8_mxfp8_weights(
     num_experts: int,
     hidden_size: int,
     intermediate_size: int,
+    activation: str = "silu",
 ) -> PreparedW8A8MXFP8Weights:
     """Prepare W8A8 MXFP8 expert weights for the fused MoE kernel.
 
     Args:
-        w13_values: FC1 (gated up+gate) E4M3 codes,
-            ``[E, 2*intermediate, hidden]`` uint8 or float8_e4m3fn.
-        w13_scale: FC1 UE8M0 K/32 grid, ``[E, 2*intermediate, hidden//32]``.
+        w13_values: FC1 E4M3 codes, ``[E, 2*intermediate, hidden]`` for gated
+            ``silu`` or ``[E, intermediate, hidden]`` for ungated ``relu2``
+            (uint8 or float8_e4m3fn).
+        w13_scale: FC1 UE8M0 K/32 grid, ``[E, w13_rows, hidden//32]``.
         w13_scale_2: per-expert f32 FC1 global weight scales (``[E]`` or scalar).
         w2_values: FC2 (down) E4M3 codes, ``[E, hidden, intermediate]``.
         w2_scale: FC2 UE8M0 K/32 grid, ``[E, hidden, intermediate//32]``.
@@ -198,7 +204,14 @@ def prepare_w8a8_mxfp8_weights(
         a1_gscale / a2_gscale: reciprocal activation global scales for the
             FC1/FC2 inputs; default is unit scale.  Runtime alphas follow the
             established preparation math ``alpha = weight_scale_2 / a_gscale``.
+        activation: MoE nonlinearity (``"silu"`` or ``"relu2"``).
     """
+    activation = normalize_moe_activation(activation)
+    if activation not in {"silu", "relu2"}:
+        raise ValueError(
+            f"W8A8 MXFP8 preparation requires silu or relu2, got {activation!r}"
+        )
+    is_gated = is_gated_moe_activation(activation)
     num_experts = int(num_experts)
     hidden_size = int(hidden_size)
     intermediate_size = int(intermediate_size)
@@ -221,7 +234,7 @@ def prepare_w8a8_mxfp8_weights(
             f"{intermediate_size}"
         )
 
-    w13_rows = 2 * intermediate_size  # gated silu FC1: [up; gate] stacked rows
+    w13_rows = 2 * intermediate_size if is_gated else intermediate_size
     w13_values = _validate_value_bytes(
         w13_values,
         name="w13_values",
@@ -281,7 +294,7 @@ def prepare_w8a8_mxfp8_weights(
             )
     # One canonical swizzle: swizzle_block_scale already pads rows to 128 and
     # scale columns to 4, so no second shape contract is asserted here.
-    if w13_split_halves(intermediate_size):
+    if is_gated and w13_split_halves(intermediate_size):
         # The gate half begins mid-atom; swizzle each half on its own so both
         # FC1 TMA descriptors address 128-row atoms from row zero.
         w13_sf_swizzled = torch.stack(

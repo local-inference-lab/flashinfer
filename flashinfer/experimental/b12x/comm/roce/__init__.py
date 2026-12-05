@@ -26,6 +26,7 @@ META = OpMeta(
     api_style="stateful",
     entry_points=(
         "API_VERSION",
+        "PROXY_ABI_VERSION",
         "AllReduce",
         "DEFAULT_MAX_GATHER_BYTES",
         "DEFAULT_MAX_SIZE",
