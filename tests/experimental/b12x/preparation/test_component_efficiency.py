@@ -334,14 +334,22 @@ def test_mla_keeps_quotients_and_explicit_split_caps(device):
 def test_varlen_retains_dense_n_axis_and_kernel_legality(device):
     module, kind, values = _declarations()[5]
     query = kind(**values)
-    for n in (80, 96, 112, 176):
+    for n in (80, 96, 112, 176, 192):
         assert (
             module.TUNING.lower(query, device, {"tile_m": 128, "tile_n": n}).tile_n == n
         )
+    # Accumulator register budget: tile_m=64 stays spill-free at tile_n=304,
+    # while tile_m=128 at tile_n=304 spills >256 FP32 regs/thread and is pruned
+    # at default effort (still accessible via audit or explicit override).
+    assert module.TUNING.lower(query, device, {"tile_m": 64, "tile_n": 304}).tile_n == 304
+    spill = {"tile_m": 128, "tile_n": 304}
+    with pytest.raises(ValueError, match="efficiency predicates"):
+        module.TUNING.lower(query, device, spill)
     choice = {"tile_m": 256, "tile_n": 16}
     with pytest.raises(ValueError, match="efficiency predicates"):
         module.TUNING.lower(query, device, choice)
     audit = replace(query, autotune_effort="audit")
+    assert module.TUNING.lower(audit, device, spill).tile_n == 304
     config = module.TUNING.lower(audit, device, choice)
     assert (
         module.TUNING.configure(query, device=device, override=config).pinned == config

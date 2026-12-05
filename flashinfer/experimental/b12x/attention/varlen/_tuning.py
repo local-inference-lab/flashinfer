@@ -162,7 +162,15 @@ def _tuning_parameters(
         },
         autotune_effort=query.autotune_effort,
         predicates=(lambda p: p["tile_m"] <= 256,),
-        efficiency_predicates=(lambda p: p["tile_m"] <= 128,),
+        efficiency_predicates=(
+            lambda p: p["tile_m"] <= 128,
+            # Four compute warps (128 threads) hold FP32 S/P (tile_m x tile_n)
+            # and O (tile_m x v_width) accumulators in registers. Exceeding 256
+            # accumulator registers per thread forces severe local-memory
+            # spilling (2-4x slower) and permanently inflates the CUDA context
+            # local-memory pool by hundreds of MiB during autotuning.
+            lambda p: p["tile_m"] * (p["tile_n"] + v_width) <= 256 * 128,
+        ),
     )
 
 
@@ -212,7 +220,7 @@ TUNING = TuningContract(
         Knob(name="tile_m", values=None, binding=ParameterBinding.COMPILE),
         Knob(name="tile_n", values=None, binding=ParameterBinding.COMPILE),
     ),
-    candidate_contract_version=4,
+    candidate_contract_version=5,
     parameters=_tuning_parameters,
     materialize=_materialize_tuning,
 )
