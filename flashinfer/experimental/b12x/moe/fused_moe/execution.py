@@ -112,11 +112,19 @@ def plan_execution(
     override=None,
     scale_expansion=None,
     activation_mode=None,
+    smallm_max_tokens: int | None = None,
 ):
     """Declare execution with an optional A4/A16 override of the token cutoff.
 
-    An explicit mode must be available on the prepared weight owner. Omission
-    preserves the owner's activation mode and inclusive A16 token cutoff.
+    An explicit ``activation_mode`` must be available on the prepared weight
+    owner. Omission preserves the owner's activation mode and inclusive A16
+    token cutoff.
+
+    ``smallm_max_tokens`` declares how much of the small-M arm's 1..16 token
+    range a ``source_format="trellismx"`` plan serves (``None``: the arm's
+    whole range, 16; ``0``: the grouped arm serves every token count). The
+    choice is validated, recorded in the plan's controls and tuning query, and
+    compiled for; it is not a process-wide setting.
     """
     from .planning import ActivationMode, _packed_recipe
     from .source import PackedSource
@@ -134,8 +142,20 @@ def plan_execution(
                 "execution activation mode is unavailable on the prepared weight owner"
             )
     if experts.plan.activation.outer_scale == "token":
+        if smallm_max_tokens is not None:
+            raise ValueError(
+                "smallm_max_tokens applies to the expert-outer MoE plan; the "
+                "token-outer plan has no TrellisMX arm"
+            )
         from ._token_outer import plan
+
+        # The token-outer plan has no small-M arm, so it takes no such argument.
+        branch_kwargs = {}
     else:
+        branch_kwargs = {
+            "activation_mode": activation_mode,
+            "smallm_max_tokens": smallm_max_tokens,
+        }
         if capacity.output_layout == "routes" and not supports_route_output(
             experts,
             apply_router_weight_on_input=bool(
@@ -157,11 +177,6 @@ def plan_execution(
             "unweighted route outputs cannot apply router weights on input"
         )
 
-    options = (
-        {}
-        if experts.plan.activation.outer_scale == "token"
-        else {"activation_mode": activation_mode}
-    )
     return plan(
         experts,
         capacity=capacity,
@@ -169,7 +184,7 @@ def plan_execution(
         invocation=invocation,
         override=override,
         scale_expansion=scale_expansion,
-        **options,
+        **branch_kwargs,
     )
 
 

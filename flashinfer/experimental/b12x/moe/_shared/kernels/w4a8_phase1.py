@@ -82,14 +82,25 @@ from b12x._lib.intrinsics.quantization import quantize_block_fp8_mx
 from b12x.moe._shared.kernels.w4a8_trellis_decode import (
     _w4a8_had128_quad,
     _w4a8_stage_trellis_b_tile,
+    _w4a8_stage_trellis_b_tile_rate,
     _w4a8_trellis_lane_geom,
     _w4a8_trellis_pair_words_both,
     _w4a8_trellis_permute_k32,
+)
+from b12x.moe._shared.kernels.trellis_ring import (
+    TRELLIS_RATE_P25,
+    TrellisRateDescriptor,
+    trellis128_pair_lane_geom,
 )
 from b12x.moe._shared.kernels.activations import (
     SITU,
     SITU_DEFAULT_BETA,
     SITU_DEFAULT_LINEAR_BETA,
+)
+from b12x.moe._shared.trellis_codebooks import (
+    LUT_E4M3,
+    PROCEDURAL_NPK,
+    normalize_w4a8_arm_codebook,
 )
 
 
@@ -103,6 +114,48 @@ class W4A8MaterializedPhase1Kernel:
     threads_per_cta = num_warps * 32
     stages = 2
 
+    # Geometry of the default M64/N128 tile. __init__ recomputes every one of
+    # these from the chosen source_tile_m; a specialization that sets its own
+    # geometry as class attributes instead of calling __init__ (the P8 arms do)
+    # inherits them.
+    tile_m = 64
+    a_row_stride = 128
+    a_payload_bytes = tile_m * 128
+    a_scale_bytes = tile_m * 4
+    b_payload_bytes = tile_n * tile_k // 2
+    sfb_bytes = (tile_n // 8) * 8 * 4
+    a_offset = 0
+    sfa_offset = a_offset + a_payload_bytes
+    gate_b_offset = sfa_offset + a_scale_bytes
+    up_b_offset = gate_b_offset + b_payload_bytes
+    gate_sfb_offset = up_b_offset + b_payload_bytes
+    up_sfb_offset = gate_sfb_offset + sfb_bytes
+    stage_bytes = up_sfb_offset + sfb_bytes
+    pipeline_bytes = stages * stage_bytes
+    epilogue_bytes = tile_m * tile_n * 2
+    shared_bytes = max(pipeline_bytes, epilogue_bytes)
+    shared_words = (shared_bytes + 3) // 4
+
+    # Specializations that set their geometry as class attributes instead of
+    # calling __init__ (the P8 arms do) inherit these option defaults.
+    cta_budget = 2
+    has_swiglu_limit = False
+    swiglu_limit = 0.0
+    csf_inline = False
+    # The P8 arms stage through the shared loader with an explicit async-proxy
+    # fence before the generic-proxy reads, as their own loader did.
+    fence_async_stage = False
+    n64_repacked = False
+    n64_tail = False
+    use_tok_smem = False
+    use_l2_evict_b = False
+    fast_m128_src = False
+    trellis_intermediate_hadamard = False
+    trellis_codebook = LUT_E4M3
+    trellis_scaled = False
+    trellis_identity_boundary = False
+    w4a8_trellis_lut = False
+
     def __init__(
         self,
         *,
@@ -113,9 +166,12 @@ class W4A8MaterializedPhase1Kernel:
         num_topk: int = 1,
         activation: str = "silu",
         swiglu_limit: float | None = None,
-        trellis_bits: int | None = None,
+        trellis_bits: int | TrellisRateDescriptor | None = None,
         trellis_intermediate_hadamard: bool = False,
         trellis_direct_lut: bool = False,
+        trellis_codebook: str = LUT_E4M3,
+        trellis_scaled: bool = False,
+        trellis_identity_boundary: bool = False,
         n64_repacked: bool = False,
         n64_tail: bool = False,
     ):
@@ -158,7 +214,33 @@ class W4A8MaterializedPhase1Kernel:
         self.a_row_stride = 64 if self.fast_m128_src else 128
         self.a_payload_bytes = self.tile_m * self.a_row_stride
         self.a_scale_bytes = self.tile_m * 4
-        self.b_payload_bytes = self.tile_n * self.tile_k // 2
+        if isinstance(trellis_bits, TrellisRateDescriptor):
+            rate = trellis_bits
+        else:
+            rate = (
+                TrellisRateDescriptor.scalar(trellis_bits)
+                if trellis_bits is not None
+                else None
+            )
+        if rate is not None and rate != TRELLIS_RATE_P25 and rate.symbol_bits not in (
+            2,
+            3,
+            4,
+        ):
+            raise ValueError(
+                f"materialized FC1 trellis rate must be K2, K3, K4 or p25; got {rate}"
+            )
+        self.trellis_rate = rate
+        self.trellis_symbol_bits = 0 if rate is None else rate.symbol_bits
+        self.trellis_operands_per_symbol = (
+            1 if rate is None else rate.operands_per_symbol
+        )
+        self.trellis_tile_u32 = 0 if rate is None else rate.tile_u32
+        self.b_payload_bytes = (
+            self.tile_n * self.tile_k // 2
+            if rate is None
+            else 128 * rate.tile_u32
+        )
         # Compact 1-bit inline CSF uses a 256 B aligned slot, which fits inside both
         # 256 B (tile_n=64) and 512 B (tile_n=128) SFB stage buffers.
         self.sfb_bytes = (self.tile_n // 8) * 8 * 4
@@ -167,10 +249,10 @@ class W4A8MaterializedPhase1Kernel:
         self.gate_b_offset = self.sfa_offset + self.a_scale_bytes
         self.up_b_offset = self.gate_b_offset + self.b_payload_bytes
         self.gate_sfb_offset = self.up_b_offset + self.b_payload_bytes
-        self.up_sfb_offset = self.gate_sfb_offset + self.sfb_bytes
-        self.stage_bytes = self.up_sfb_offset + self.sfb_bytes
+        self.up_sfb_offset = gate_sfb_offset_val = self.gate_sfb_offset + self.sfb_bytes
+        self.stage_bytes = gate_sfb_offset_val + self.sfb_bytes
         self.pipeline_bytes = self.stages * self.stage_bytes
-        self.epilogue_bytes = self.tile_m * self.tile_n * 2
+        self.epilogue_bytes = self.tile_m * self.tile_n * (4 if rate is not None else 2)
         self.shared_bytes = max(self.pipeline_bytes, self.epilogue_bytes)
         self.use_tok_smem = self.fast_m128_src
         self.use_l2_evict_b = self.fast_m128_src and self.n64_repacked
@@ -195,10 +277,8 @@ class W4A8MaterializedPhase1Kernel:
                 f"materialized W4A8 phase 1 requires silu or situ, got {activation!r}"
             )
         self.is_situ = activation == SITU
-        if trellis_bits is not None and trellis_bits not in (2, 3, 4):
-            raise ValueError(f"trellis_bits must be 2, 3, or 4, got {trellis_bits!r}")
         self.w4a8_trellis = trellis_bits is not None
-        self.trellis_bits = 0 if trellis_bits is None else int(trellis_bits)
+        self.trellis_bits = 0 if rate is None else rate.symbol_bits
         if trellis_intermediate_hadamard and not self.w4a8_trellis:
             raise ValueError("trellis_intermediate_hadamard requires trellis_bits")
         self.trellis_intermediate_hadamard = bool(trellis_intermediate_hadamard)
@@ -206,10 +286,88 @@ class W4A8MaterializedPhase1Kernel:
         # global table instead of reading a 4 KiB shared value table; the
         # shared region is then not allocated.
         self.trellis_direct_lut = bool(trellis_direct_lut) and self.w4a8_trellis
+        self.trellis_codebook = normalize_w4a8_arm_codebook(trellis_codebook)
+        if self.trellis_codebook != LUT_E4M3 and not self.w4a8_trellis:
+            raise ValueError(
+                f"trellis_codebook={self.trellis_codebook!r} requires a trellis payload"
+            )
+        if self.trellis_codebook == PROCEDURAL_NPK and self.trellis_direct_lut:
+            raise ValueError(
+                "trellis_direct_lut precomposes the lut_e4m3 value table; it "
+                "does not apply to trellis_codebook='procedural_npk'"
+            )
+        if (
+            self.trellis_codebook == PROCEDURAL_NPK
+            and type(self)._trellis_pair_words
+            is W4A8MaterializedPhase1Kernel._trellis_pair_words
+        ):
+            raise ValueError(
+                "trellis_codebook='procedural_npk' is decoded by the P8 phase "
+                "kernels (b12x.moe._shared.p8.kernels), which override "
+                "_trellis_pair_words"
+            )
+        # A scaled trellis arm reads the released UE8M0/K32 weight-scale plane
+        # instead of the identity scale word.
+        self.trellis_scaled = bool(trellis_scaled)
+        if self.trellis_scaled and not self.w4a8_trellis:
+            raise ValueError("trellis_scaled requires a trellis payload")
+        # An identity boundary keeps the raw projections and applies the
+        # ordinary activation in place instead of the H128 trellis boundary.
+        self.trellis_identity_boundary = bool(trellis_identity_boundary)
+        if self.trellis_identity_boundary and not self.w4a8_trellis:
+            raise ValueError("trellis_identity_boundary requires a trellis payload")
+        if self.trellis_identity_boundary and self.trellis_intermediate_hadamard:
+            raise ValueError("identity and coupled trellis boundaries are exclusive")
+        # Only the lut_e4m3 arm reads the 4 KiB value table; procedural_npk
+        # decodes in registers, so its specialization neither stages the table
+        # nor reserves the shared-memory region for it.
+        self.w4a8_trellis_lut = (
+            self.w4a8_trellis
+            and self.trellis_codebook == LUT_E4M3
+            and not self.trellis_direct_lut
+        )
         if self.w4a8_trellis:
             self.trellis_lut_offset = self.shared_bytes
-            if not self.trellis_direct_lut:
-                self.shared_words = (self.shared_bytes + 4096 + 3) // 4
+            if self.w4a8_trellis_lut:
+                self.shared_words = (total_shared_bytes + 4096 + 3) // 4
+
+    @cute.jit
+    def _trellis_pair_words(self, smem_base, lane, base0, base1, ia, ib, s2, lut_addr):
+        """Decode the two N16 windows of one K32 step from the staged B ring.
+
+        This is the value-table law. A codebook with its own decoder overrides
+        the hook (``procedural_npk`` decodes in registers and lives in the P8
+        package); ``__init__`` refuses that id here.
+        """
+        if cutlass.const_expr(self.trellis_operands_per_symbol == 2):
+            from b12x.moe._shared.p8.kernels.npk_decode import (
+                w4a8_trellis_pair_words_rate_dispatch,
+            )
+
+            return w4a8_trellis_pair_words_rate_dispatch(
+                smem_base,
+                lane,
+                base0,
+                base1,
+                ia,
+                ib,
+                s2,
+                self.trellis_symbol_bits,
+                self.trellis_operands_per_symbol,
+            )
+        return _w4a8_trellis_pair_words_both(
+            smem_base,
+            lane,
+            base0,
+            base1,
+            ia,
+            ib,
+            s2,
+            self.trellis_bits,
+            lut_addr,
+            not self.trellis_direct_lut,
+            self.trellis_direct_lut,
+        )
 
     @property
     def _csf_gate_bounds_offset(self) -> int:
@@ -677,36 +835,79 @@ class W4A8MaterializedPhase1Kernel:
             # prepared trellis layout, shared with the micro kernel); stage
             # the four K16 rows of this K64 epoch for gate (projection 0)
             # and up (projection 1). B is fully scaled E4M3 after decode,
-            # so the SFB regions stay unstaged.
+            # so the SFB regions stay unstaged unless trellis_scaled is set.
             tr_n16_cnt = intermediate_tiles * Int32(8)
-            tr_k16_stride = tr_n16_cnt * Int32(8 * self.trellis_bits)
-            tr_eu = Int64(input_k128_tiles * Int32(8)) * Int64(tr_k16_stride)
+            tile_u32 = Int32(self.trellis_tile_u32)
+            tr_k16_stride = tr_n16_cnt * tile_u32
             tr_w13_half = Int64(w13_rp.shape[0]) >> Int64(1)
             tr_common = (
-                Int64(expert_idx) * tr_eu
+                Int64(expert_idx)
+                * Int64(input_k128_tiles * Int32(8))
+                * Int64(tr_k16_stride)
                 + Int64(k64_slice * Int32(4)) * Int64(tr_k16_stride)
-                + Int64(output_tile * Int32(8)) * Int64(8 * self.trellis_bits)
+                + Int64(output_tile * Int32(8)) * Int64(tile_u32)
             )
-            _w4a8_stage_trellis_b_tile(
-                w13_rp,
-                gate_b_base,
-                tr_common,
-                tr_k16_stride,
-                self.trellis_bits,
-                tid,
-                self.threads_per_cta,
-                4,
-            )
-            _w4a8_stage_trellis_b_tile(
-                w13_rp,
-                up_b_base,
-                tr_common + tr_w13_half,
-                tr_k16_stride,
-                self.trellis_bits,
-                tid,
-                self.threads_per_cta,
-                4,
-            )
+            if cutlass.const_expr(self.trellis_operands_per_symbol == 1):
+                _w4a8_stage_trellis_b_tile(
+                    w13_rp,
+                    gate_b_base,
+                    tr_common,
+                    tr_k16_stride,
+                    self.trellis_bits,
+                    tid,
+                    self.threads_per_cta,
+                    4,
+                )
+                _w4a8_stage_trellis_b_tile(
+                    w13_rp,
+                    up_b_base,
+                    tr_common + tr_w13_half,
+                    tr_k16_stride,
+                    self.trellis_bits,
+                    tid,
+                    self.threads_per_cta,
+                    4,
+                )
+            else:
+                _w4a8_stage_trellis_b_tile_rate(
+                    w13_rp,
+                    gate_b_base,
+                    tr_common,
+                    tr_k16_stride,
+                    self.trellis_symbol_bits,
+                    self.trellis_operands_per_symbol,
+                    tid,
+                    self.threads_per_cta,
+                    4,
+                )
+                _w4a8_stage_trellis_b_tile_rate(
+                    w13_rp,
+                    up_b_base,
+                    tr_common + tr_w13_half,
+                    tr_k16_stride,
+                    self.trellis_symbol_bits,
+                    self.trellis_operands_per_symbol,
+                    tid,
+                    self.threads_per_cta,
+                    4,
+                )
+            if cutlass.const_expr(self.trellis_scaled):
+                # The released payload carries one UE8M0 word per K32 of each
+                # N16 window; stage both projections' scale words.
+                self._stage_sfb_half(
+                    w13_sfb_rp,
+                    gate_sfb_base,
+                    Int64(gate_tile_idx) * Int64(256),
+                    gate_packed_half,
+                    tid,
+                )
+                self._stage_sfb_half(
+                    w13_sfb_rp,
+                    up_sfb_base,
+                    Int64(up_tile) * Int64(256),
+                    up_packed_half,
+                    tid,
+                )
         elif cutlass.const_expr(self.n64_repacked):
             total_k32 = input_k128_tiles * Int32(4)
             self._stage_n64_b_k64(
@@ -884,7 +1085,12 @@ class W4A8MaterializedPhase1Kernel:
         q = lane >> Int32(2)
         c = lane & Int32(3)
         if cutlass.const_expr(self.w4a8_trellis):
-            tr_ia, tr_ib, tr_s2 = _w4a8_trellis_lane_geom(lane, self.trellis_bits)
+            if cutlass.const_expr(self.trellis_operands_per_symbol == 2):
+                tr_ia, tr_ib, tr_s2 = trellis128_pair_lane_geom(lane, 0, 4)
+            else:
+                tr_ia, tr_ib, tr_s2 = _w4a8_trellis_lane_geom(
+                    lane, self.trellis_bits
+                )
             trellis_lut_addr = Int64(smem_base + Int32(self.trellis_lut_offset))
             if cutlass.const_expr(self.trellis_direct_lut):
                 trellis_lut_addr = trellis_lut.iterator.toint()
@@ -1113,6 +1319,8 @@ class W4A8MaterializedPhase1Kernel:
                 )
             cute.arch.cp_async_commit_group()
             cute.arch.cp_async_wait_group(preload_slices)
+            if cutlass.const_expr(self.fence_async_stage):
+                cute.arch.fence_proxy("async.shared", space="cta")
             cute.arch.sync_threads()
 
             scale_shift = Uint32(k64_slice & Int32(1)) * Uint32(16)
@@ -1267,37 +1475,31 @@ class W4A8MaterializedPhase1Kernel:
                         for th in cutlass.range_constexpr(2):
                             tr_n16 = warp_n * Int32(2) + Int32(th)
                             tr_b0 = (Int32(kb * 16) + tr_n16) * Int32(
-                                8 * self.trellis_bits
+                                self.trellis_tile_u32
                             )
-                            g_lo0, g_lo1, g_hi0, g_hi1 = _w4a8_trellis_pair_words_both(
+                            g_lo0, g_lo1, g_hi0, g_hi1 = self._trellis_pair_words(
                                 gate_b_base,
                                 lane,
                                 tr_b0,
-                                tr_b0 + Int32(64 * self.trellis_bits),
+                                tr_b0 + Int32(8 * self.trellis_tile_u32),
                                 tr_ia,
                                 tr_ib,
                                 tr_s2,
-                                self.trellis_bits,
                                 trellis_lut_addr,
-                                not self.trellis_direct_lut,
-                                self.trellis_direct_lut,
                             )
                             gate_b0[th * 2] = g_lo0
                             gate_b1[th * 2] = g_lo1
                             gate_b0[th * 2 + 1] = g_hi0
                             gate_b1[th * 2 + 1] = g_hi1
-                            u_lo0, u_lo1, u_hi0, u_hi1 = _w4a8_trellis_pair_words_both(
+                            u_lo0, u_lo1, u_hi0, u_hi1 = self._trellis_pair_words(
                                 up_b_base,
                                 lane,
                                 tr_b0,
-                                tr_b0 + Int32(64 * self.trellis_bits),
+                                tr_b0 + Int32(8 * self.trellis_tile_u32),
                                 tr_ia,
                                 tr_ib,
                                 tr_s2,
-                                self.trellis_bits,
                                 trellis_lut_addr,
-                                not self.trellis_direct_lut,
-                                self.trellis_direct_lut,
                             )
                             up_b0[th * 2] = u_lo0
                             up_b1[th * 2] = u_lo1
@@ -1463,7 +1665,9 @@ class W4A8MaterializedPhase1Kernel:
                             if cutlass.const_expr(cache_sfb):
                                 gate_sfb = gate_scale_words[nt] >> scale_shift
                                 up_sfb = up_scale_words[nt] >> scale_shift
-                            elif cutlass.const_expr(not self.w4a8_trellis):
+                            elif cutlass.const_expr(
+                                not self.w4a8_trellis or self.trellis_scaled
+                            ):
                                 gate_sfb = (
                                     ld_shared_u32(
                                         gate_sfb_base
@@ -1611,6 +1815,8 @@ class W4A8MaterializedPhase1Kernel:
         # final (possibly empty) committed group must be fully retired before
         # those shared addresses are repurposed by ordinary stores.
         cute.arch.cp_async_wait_group(0)
+        if cutlass.const_expr(self.fence_async_stage):
+            cute.arch.fence_proxy("async.shared", space="cta")
         cute.arch.sync_threads()
 
         scale_expert = expert_idx
@@ -1671,6 +1877,71 @@ class W4A8MaterializedPhase1Kernel:
                                         transpose_first, transpose_second
                                     ),
                                 )
+        elif cutlass.const_expr(self.w4a8_trellis and self.trellis_identity_boundary):
+            # The trellis accumulator fragments use the same shared-memory
+            # coordinate contract as the H128 boundary. Materialize both raw
+            # projections first, then pair gate/up by their natural feature
+            # coordinate before applying the ordinary activation.
+            up_tile_base = smem_base + Int32(self.tile_m * self.tile_n * 2)
+            for nt in cutlass.range_constexpr(n_fragments):
+                col = col_base + Int32(nt * 8)
+                for blk in cutlass.range_constexpr(compute_m // 16):
+                    gate_fragment = gate_acc[blk][nt]
+                    up_fragment = up_acc[blk][nt]
+                    row_lo = Int32(blk * 16) + q
+                    row_hi = row_lo + Int32(8)
+                    st_shared_u32(
+                        epilogue_base + (row_lo * Int32(self.tile_n) + col) * Int32(2),
+                        pack_f32x2_to_bfloat2(
+                            alpha_value * gate_fragment[0],
+                            alpha_value * gate_fragment[1],
+                        ),
+                    )
+                    st_shared_u32(
+                        epilogue_base + (row_hi * Int32(self.tile_n) + col) * Int32(2),
+                        pack_f32x2_to_bfloat2(
+                            alpha_value * gate_fragment[2],
+                            alpha_value * gate_fragment[3],
+                        ),
+                    )
+                    st_shared_u32(
+                        up_tile_base + (row_lo * Int32(self.tile_n) + col) * Int32(2),
+                        pack_f32x2_to_bfloat2(
+                            alpha_value * up_fragment[0],
+                            alpha_value * up_fragment[1],
+                        ),
+                    )
+                    st_shared_u32(
+                        up_tile_base + (row_hi * Int32(self.tile_n) + col) * Int32(2),
+                        pack_f32x2_to_bfloat2(
+                            alpha_value * up_fragment[2],
+                            alpha_value * up_fragment[3],
+                        ),
+                    )
+            cute.arch.sync_threads()
+            unit_alpha = cutlass.Float32(1.0)
+            for row_it in cutlass.range_constexpr(self.tile_m // self.num_warps):
+                row = warp_idx * Int32(self.tile_m // self.num_warps) + Int32(row_it)
+                row_addr = epilogue_base + (
+                    row * Int32(self.tile_n) + lane * Int32(4)
+                ) * Int32(2)
+                up_addr = up_tile_base + (
+                    row * Int32(self.tile_n) + lane * Int32(4)
+                ) * Int32(2)
+                g0 = ld_shared_bf16_to_f32(row_addr)
+                g1 = ld_shared_bf16_to_f32(row_addr + Int32(2))
+                g2 = ld_shared_bf16_to_f32(row_addr + Int32(4))
+                g3 = ld_shared_bf16_to_f32(row_addr + Int32(6))
+                u0 = ld_shared_bf16_to_f32(up_addr)
+                u1 = ld_shared_bf16_to_f32(up_addr + Int32(2))
+                u2 = ld_shared_bf16_to_f32(up_addr + Int32(4))
+                u3 = ld_shared_bf16_to_f32(up_addr + Int32(6))
+                a0 = self._activated_value(g0, u0, unit_alpha)
+                a1 = self._activated_value(g1, u1, unit_alpha)
+                a2 = self._activated_value(g2, u2, unit_alpha)
+                a3 = self._activated_value(g3, u3, unit_alpha)
+                st_shared_u32(row_addr, pack_f32x2_to_bfloat2(a0, a1))
+                st_shared_u32(row_addr + Int32(4), pack_f32x2_to_bfloat2(a2, a3))
         elif cutlass.const_expr(self.w4a8_trellis):
             # Trellis activation boundary: raw alpha-scaled projections into
             # two shared tiles, per-row H128 + per-expert rotations + gated
@@ -2148,7 +2419,7 @@ class W4A8MaterializedPhase1Kernel:
 
         storage = smem.allocate(Storage)
         smem_base = shared_ptr_to_u32(storage.words.data_ptr())
-        if cutlass.const_expr(self.w4a8_trellis and not self.trellis_direct_lut):
+        if cutlass.const_expr(self.w4a8_trellis_lut):
             trellis_lut_u32 = cute.recast_tensor(trellis_lut, cutlass.Uint32)
             lut_copy_i = Int32(tidx)
             while lut_copy_i < Int32(1024):
