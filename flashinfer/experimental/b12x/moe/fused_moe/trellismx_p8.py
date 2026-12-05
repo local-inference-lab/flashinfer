@@ -131,6 +131,7 @@ __all__ = [
     "TrellisMxP8Unavailable",
     "attach_trellismx_p8_runtime",
     "detach_trellismx_p8_runtime",
+    "prepare_trellismx_p8_external_experts",
     "release_trellismx_execution_state",
     "trellismx_p8_attachment",
     "verify_trellismx_p8_attachment",
@@ -1285,8 +1286,8 @@ def _verify_contents(
     if runtime_per_expert or has_any_table:
         table_specs = (
             ("expert_rate", (experts,), (torch.int32,)),
-            ("w13_expert_base_upload", (2 * experts,), (torch.int32,)),
-            ("w2_expert_base", (experts,), (torch.int32,)),
+            ("w13_expert_base_upload", (2 * experts,), (torch.int64,)),
+            ("w2_expert_base", (experts,), (torch.int64,)),
         )
         for t_name, expected_shape, allowed_dtypes in table_specs:
             tensors[t_name] = _launch_table(
@@ -1327,7 +1328,11 @@ def _verify_contents(
                 f"{_REATTACH}",
             )
         assignment_digest_entry = (("per_expert_assignment", actual_assignment),)
-    if runtime_per_expert:
+    external_pool = bool(getattr(runtime, "external_stream_pool", False))
+    if external_pool:
+        _same_extent("w13_stream", tensors["w13_stream"], record.w13)
+        _same_extent("w2_stream", tensors["w2_stream"], record.w2)
+    elif runtime_per_expert:
         _same_bytes("w13_stream", tensors["w13_stream"], record.w13)
         _same_bytes("w2_stream", tensors["w2_stream"], record.w2)
     else:
@@ -1362,7 +1367,7 @@ def _verify_contents(
             validated_payloads.append(
                 (t_name, s_name, payload, validated, sec_rows, cols, sections)
             )
-        if repack or packed_record:
+        if repack or packed_record or external_pool:
             _same_bytes("w13_sfb", tensors["w13_sfb"], record.w13_sfb)
             _same_bytes("w13_sfb", tensors["w13_sfb"], record.w13_scale)
             _same_bytes("w2_sfb", tensors["w2_sfb"], record.w2_sfb)
@@ -1415,7 +1420,7 @@ def _verify_contents(
             "the P8 runtime's compact_scale_storage requires w13_scale_mx and "
             "w2_scale_mx to alias w13_sfb and w2_sfb",
         )
-        if repack or packed_record:
+        if repack or packed_record or external_pool:
             _same_bytes("w13_sfb", tensors["w13_sfb"], record.w13_sfb)
             _same_bytes("w13_sfb", tensors["w13_sfb"], record.w13_scale)
             _same_bytes("w2_sfb", tensors["w2_sfb"], record.w2_sfb)
@@ -1638,6 +1643,7 @@ def attach_trellismx_p8_runtime(
     # full-coupled runtime, the unreferenced logical UE8M0 planes and unpacked
     # rotation matrix also alias the runtime's repacked SFB and packed boundary
     # storage so no duplicate device allocations remain resident.
+    external_pool = bool(getattr(runtime, "external_stream_pool", False))
     if csf_inline:
         adopted = {
             "w13_sfb": tensors["w13_sfb"],
@@ -1646,7 +1652,7 @@ def attach_trellismx_p8_runtime(
             "w2_scale": tensors["w2_sfb"],
             "intermediate_rotations": tensors["scale_component_packed"],
         }
-        if bool(getattr(runtime, "per_expert_rates", False)):
+        if bool(getattr(runtime, "per_expert_rates", False)) and not external_pool:
             adopted["w13"] = _adopt("w13_stream", tensors["w13_stream"], record.w13)
             adopted["w2"] = _adopt("w2_stream", tensors["w2_stream"], record.w2)
     else:
@@ -1654,7 +1660,7 @@ def attach_trellismx_p8_runtime(
             name: _adopt(name, tensors[name], getattr(record, name))
             for name in ("w13_sfb", "w2_sfb")
         }
-        if bool(getattr(runtime, "per_expert_rates", False)):
+        if bool(getattr(runtime, "per_expert_rates", False)) and not external_pool:
             adopted["w13"] = _adopt("w13_stream", tensors["w13_stream"], record.w13)
             adopted["w2"] = _adopt("w2_stream", tensors["w2_stream"], record.w2)
             if not compact_scales:
@@ -1711,6 +1717,126 @@ def attach_trellismx_p8_runtime(
         _content_digests=content_digests,
     )
     return _with_record(experts, replace(record, p8=attachment, **adopted))
+
+
+def prepare_trellismx_p8_external_experts(
+    runtime: object,
+    metadata: Mapping[str, object],
+    *,
+    top_k: int,
+    global_intermediate_size: int | None = None,
+    backend: TrellisMxP8Backend | None = None,
+    options: TrellisMxP8Options | Mapping[str, object] | None = None,
+) -> PreparedExperts:
+    """Build and attach a ``PreparedExperts`` bundle directly from an external-pool P8 runtime.
+
+    Avoids materializing multi-gigabyte trellis streams or unpacked UE8M0 planes on device:
+    trellis weights alias ``runtime.w13_stream`` / ``runtime.w2_stream`` (e.g. a Helios
+    ``DEVICE_POOL``), while inline-CSF scales and coupled boundary vectors alias ``runtime``'s
+    already-resident buffers.
+    """
+    from ._impl import (
+        PreparedWeightLayout,
+        _TRELLISMX_PRE_QUANTIZED_A,
+    )
+    from .trellismx import TrellisMxBoundaryOps, TrellisMxMetadata, plan_trellismx
+
+    if not bool(getattr(runtime, "external_stream_pool", False)):
+        raise ValueError(
+            "prepare_trellismx_p8_external_experts requires a P8 runtime with external_stream_pool=True"
+        )
+    experts = int(_attribute(runtime, "experts"))
+    hidden = int(_attribute(runtime, "hidden"))
+    local = int(_attribute(runtime, "intermediate"))
+    device = torch.device(_attribute(runtime, "device"))
+    meta = TrellisMxMetadata.from_sidecar(
+        metadata,
+        num_experts=experts,
+        hidden_size=hidden,
+        intermediate_size=local,
+        top_k=top_k,
+        global_intermediate_size=global_intermediate_size,
+    )
+    outer_plan = plan_trellismx(meta)
+    impl_plan = outer_plan._impl
+    packed = _attribute(runtime, "scale_component_packed")
+    # scale_component_packed layout: [gate_up_suh(H), intermediate_scales(E*3*I), down_svh(H), signs(3*I)]
+    gate_up_suh_vec = packed[:hidden]
+    down_svh_off = hidden + experts * 3 * local
+    down_svh_vec = packed[down_svh_off : down_svh_off + hidden]
+    gate_suh = gate_up_suh_vec
+    up_suh = gate_up_suh_vec
+    down_svh = down_svh_vec
+    boundary = TrellisMxBoundaryOps(
+        hidden_size=hidden,
+        intermediate_size=local,
+        bits=int(meta.bits),
+        gate_up_suh=gate_up_suh_vec,
+        down_svh=down_svh_vec,
+    )
+    unit = _attribute(runtime, "ones")
+    w13_stream = _attribute(runtime, "w13_stream").view(torch.int16)
+    w2_stream = _attribute(runtime, "w2_stream").view(torch.int16)
+    w13_sfb = _attribute(runtime, "w13_sfb")
+    w2_sfb = _attribute(runtime, "w2_sfb")
+    runtime_per_expert = bool(getattr(runtime, "per_expert_rates", False))
+    assignment_digest = (
+        per_expert_assignment_sha256(
+            _attribute(runtime, "expert_rate"),
+            _attribute(runtime, "w13_expert_base_upload"),
+            _attribute(runtime, "w2_expert_base"),
+        )
+        if runtime_per_expert
+        else None
+    )
+    value = _PreparedW4A8TrellisWeights(
+        w13=w13_stream,
+        w2=w2_stream,
+        w13_scale=w13_sfb,
+        w2_scale=w2_sfb,
+        w13_sfb=w13_sfb,
+        w2_sfb=w2_sfb,
+        intermediate_rotations=packed,
+        gate_suh=gate_suh,
+        up_suh=up_suh,
+        down_svh=down_svh,
+        w13_global_scale=unit,
+        w2_global_scale=unit,
+        num_experts=experts,
+        hidden_size=hidden,
+        intermediate_size=local,
+        params_dtype=torch.bfloat16,
+        trellis_bits=int(meta.bits),
+        trellis_codebook=impl_plan.trellis_codebook,
+        trellis_alphabet=meta.alphabet,
+        per_expert_rates=runtime_per_expert,
+        per_expert_assignment_digest=assignment_digest,
+        trellis_pre_quantized_a=_TRELLISMX_PRE_QUANTIZED_A,
+        boundary=boundary,
+        w13_layout=impl_plan.w13_layout,
+        smallm_exact_scales=None,
+    )
+    representation = _PreparedWeightRepresentation(
+        quant_mode="w4a8_mx",
+        layout=PreparedWeightLayout.TRELLIS_NATIVE,
+        value=value,
+    )
+    impl = B12XFP4ExpertWeights(
+        plan=impl_plan,
+        a1_gscale=unit,
+        w1_fp4=value.w13,
+        w1_blockscale=value.w13_sfb,
+        w1_alphas=value.w13_global_scale,
+        a2_gscale=unit,
+        w2_fp4=value.w2,
+        w2_blockscale=value.w2_sfb,
+        w2_alphas=value.w2_global_scale,
+        representation=representation,
+    )
+    prepared = PreparedExperts(plan=outer_plan, _impl=impl)
+    return attach_trellismx_p8_runtime(
+        prepared, runtime, backend=backend, options=options
+    )
 
 
 def _program_declaration(

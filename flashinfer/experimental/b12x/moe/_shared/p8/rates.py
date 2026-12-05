@@ -279,8 +279,8 @@ def pack_per_expert_streams_cpu(
     w13_stream = torch.cat(w13_parts).contiguous()
     w2_stream = torch.cat(w2_parts).contiguous()
 
-    w13_base = torch.empty((2, experts), dtype=torch.int32)
-    w2_base = torch.empty((experts,), dtype=torch.int32)
+    w13_base = torch.empty((2, experts), dtype=torch.int64)
+    w2_base = torch.empty((experts,), dtype=torch.int64)
 
     w13_bank_start = 0
     w2_bank_start = 0

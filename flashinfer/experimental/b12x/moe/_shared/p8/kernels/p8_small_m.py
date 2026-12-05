@@ -269,7 +269,7 @@ class P8SmallMPhase2Kernel(P8W4A8MaterializedPhase2Kernel):
         rows_capacity: Int32,
         intermediate_tiles: Int32,
         packed_output_tiles: Int32,
-        task_expert_base: Int32,
+        task_expert_base: Int64,
         rate_tile_u32: cutlass.Constexpr[int],
     ):
         rate_b_bytes = 256 * int(rate_tile_u32)
@@ -366,7 +366,7 @@ class P8SmallMPhase2Kernel(P8W4A8MaterializedPhase2Kernel):
         rows_capacity: Int32,
         intermediate_tiles: Int32,
         packed_output_tiles: Int32,
-        task_expert_base: Int32,
+        task_expert_base: Int64,
         rate_code_const: cutlass.Constexpr[int],
         rate_tile_u32: cutlass.Constexpr[int],
     ):
@@ -721,7 +721,7 @@ class P8SmallMPhase2Kernel(P8W4A8MaterializedPhase2Kernel):
             and not getattr(self, "p8_down_remainder", False)
         ):
             rate_code = expert_rate[expert_idx].to(Int32)
-            task_expert_base = expert_base[expert_idx].to(Int32)
+            task_expert_base = expert_base[expert_idx].to(Int64)
             if rate_code == Int32(0):
                 self._run_k_loop_grouped_fc2_fixed_rate(
                     intermediate_u32,

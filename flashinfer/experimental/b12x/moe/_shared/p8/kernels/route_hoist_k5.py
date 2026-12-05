@@ -688,8 +688,8 @@ class P8H128NarrowFC1Kernel(P8W4A8MaterializedPhase1Kernel):
         packed_w13_tiles: Int32,
         subtile: Int32,
         task_tile: Int32 | None = None,
-        task_gate_base: Int32 | None = None,
-        task_up_base: Int32 | None = None,
+        task_gate_base: Int64 | None = None,
+        task_up_base: Int64 | None = None,
     ):
         stage = k64_slice % Int32(self.p8_pipeline_stages)
         stage_base = smem_base + stage * Int32(self.stage_bytes)
@@ -933,8 +933,8 @@ class P8H128NarrowFC1Kernel(P8W4A8MaterializedPhase1Kernel):
         intermediate_tiles: Int32,
         packed_w13_tiles: Int32,
         subtile: Int32,
-        task_gate_base: Int32,
-        task_up_base: Int32,
+        task_gate_base: Int64,
+        task_up_base: Int64,
         rate_tile_u32: cutlass.Constexpr[int],
         csf_stage_sfb: Int32 = Int32(1),
         gate_bounds_smem=None,
@@ -1258,8 +1258,8 @@ class P8H128NarrowFC1Kernel(P8W4A8MaterializedPhase1Kernel):
         intermediate_tiles: Int32,
         packed_w13_tiles: Int32,
         subtile: Int32,
-        task_gate_base: Int32,
-        task_up_base: Int32,
+        task_gate_base: Int64,
+        task_up_base: Int64,
         rate_code_const: cutlass.Constexpr[int],
         rate_tile_u32: cutlass.Constexpr[int],
         valid_rows: Int32 = Int32(1),
@@ -2477,14 +2477,14 @@ class P8H128NarrowFC1Kernel(P8W4A8MaterializedPhase1Kernel):
         c = lane & Int32(3)
         rate_code = Int32(0)
         task_tile_u32 = Int32(max(1, self.trellis_tile_u32))
-        task_gate_base = Int32(0)
-        task_up_base = Int32(0)
+        task_gate_base = Int64(0)
+        task_up_base = Int64(0)
         if cutlass.const_expr(self.w4a8_trellis):
             if cutlass.const_expr(getattr(self, "per_expert_rates", False)):
                 rate_code = expert_rate[expert_idx].to(Int32)
                 gate_table_index = Int32(2) * expert_idx
-                task_gate_base = expert_base[gate_table_index].to(Int32)
-                task_up_base = expert_base[gate_table_index + Int32(1)].to(Int32)
+                task_gate_base = expert_base[gate_table_index].to(Int64)
+                task_up_base = expert_base[gate_table_index + Int32(1)].to(Int64)
             elif cutlass.const_expr(self.trellis_operands_per_symbol == 2):
                 staged_tile_u32 = Int32(self.trellis_tile_u32)
                 tr_ia, tr_ib, tr_s2 = trellis128_pair_lane_geom(lane, 0, 4)

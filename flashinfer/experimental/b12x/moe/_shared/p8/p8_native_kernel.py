@@ -402,8 +402,8 @@ def _build_arm(spec: P8ProgramSpec, key: tuple) -> _CompiledArm:
         fake_ptr_u8(),
         ptr(cutlass.Float16, 16),
         expert_rate_ptr=ptr(cutlass.Int32, 4, 4),
-        w13_expert_base_ptr=ptr(cutlass.Int32, 4, 4),
-        w2_expert_base_ptr=ptr(cutlass.Int32, 4, 4),
+        w13_expert_base_ptr=ptr(cutlass.Int64, 8, 8),
+        w2_expert_base_ptr=ptr(cutlass.Int64, 8, 8),
         final_output_ptr=ptr(cutlass.BFloat16, 16),
         # The compile spec is the JIT cache key and includes every specialized
         # field, especially stored rate, topology and epilogue dimensions. It
@@ -417,7 +417,7 @@ def _build_arm(spec: P8ProgramSpec, key: tuple) -> _CompiledArm:
             ("fc1_route_hoist", 1),
             ("tile_m", tile_m),
             ("rate_set", ",".join(spec.rate_set)),
-            ("expert_rate_tables", 3),
+            ("expert_rate_tables", 4),
             ("npk_k5_funnel", int(small_m and spec.rate_set == ("k5",))),
             ("fc2_carveout100_grid564", int(small_m)),
             ("fc2_k5_funnel", int(small_m and spec.rate_set == ("k5",))),
@@ -619,6 +619,7 @@ class P8NativeTPMoE:
         world_size: int = 4,
         tp4_parent_sha256: tuple[str, str] | None = None,
         options: P8RuntimeOptions | None = None,
+        external_stream_pool: torch.Tensor | None = None,
     ) -> None:
         options = GLM53_SERVING_OPTIONS if options is None else options
         if not isinstance(options, P8RuntimeOptions):
@@ -675,10 +676,13 @@ class P8NativeTPMoE:
         self.csf_inline_scales = options.csf_inline_scales
         self.tp_rank = int(tp_rank)
         self.world_size = int(world_size)
-        if self.world_size not in (2, 4) or self.tp_rank not in range(self.world_size):
+        if self.world_size not in (1, 2, 3, 4, 6) or self.tp_rank not in range(
+            self.world_size
+        ):
             raise ValueError(
-                f"P8 native supports TP2 and TP4 only; got world_size={self.world_size}, tp_rank={self.tp_rank}"
+                f"P8 native supports TP1, TP2, TP3, TP4, and TP6 only; got world_size={self.world_size}, tp_rank={self.tp_rank}"
             )
+        self.external_stream_pool = external_stream_pool is not None
         self.layer = int(layer)
         if self.layer < 0:
             raise ValueError(f"P8 native layer must be non-negative; got {self.layer}")
@@ -986,7 +990,7 @@ class P8NativeTPMoE:
                 scale_tensors["coupled_sign_draw_u8"] = src.get_tensor(
                     "coupled_sign_draw_u8"
                 )
-            if per_expert_schema:
+            if per_expert_schema and not self.external_stream_pool:
                 w13_banks = {
                     name: src.get_tensor(f"w13_trellis_{name}")
                     for name in declared_rate_set
@@ -1046,23 +1050,28 @@ class P8NativeTPMoE:
                     hidden // 16,
                     2 * RATE_TILE_U32[name],
                 )
-                w13_bank = w13_banks.get(name) if count else None
-                w2_bank = w2_banks.get(name) if count else None
-                if count and (
-                    w13_bank is None or tuple(w13_bank.shape) != expected_w13
-                ):
-                    raise RuntimeError(
-                        f"unexpected {name} W13 bank shape {None if w13_bank is None else tuple(w13_bank.shape)}"
-                    )
-                if count and (w2_bank is None or tuple(w2_bank.shape) != expected_w2):
-                    raise RuntimeError(
-                        f"unexpected {name} W2 bank shape {None if w2_bank is None else tuple(w2_bank.shape)}"
-                    )
-                if count == 0 and (
-                    f"w13_trellis_{name}" in src_keys
-                    or f"w2_trellis_{name}" in src_keys
-                ):
-                    raise RuntimeError(f"empty per-expert {name} bank carries tensors")
+                if not self.external_stream_pool:
+                    w13_bank = w13_banks.get(name) if count else None
+                    w2_bank = w2_banks.get(name) if count else None
+                    if count and (
+                        w13_bank is None or tuple(w13_bank.shape) != expected_w13
+                    ):
+                        raise RuntimeError(
+                            f"unexpected {name} W13 bank shape {None if w13_bank is None else tuple(w13_bank.shape)}"
+                        )
+                    if count and (
+                        w2_bank is None or tuple(w2_bank.shape) != expected_w2
+                    ):
+                        raise RuntimeError(
+                            f"unexpected {name} W2 bank shape {None if w2_bank is None else tuple(w2_bank.shape)}"
+                        )
+                    if count == 0 and (
+                        f"w13_trellis_{name}" in src_keys
+                        or f"w2_trellis_{name}" in src_keys
+                    ):
+                        raise RuntimeError(
+                            f"empty per-expert {name} bank carries tensors"
+                        )
             self.per_expert_rates = True
             self.rate_set = declared_rate_set
         else:
@@ -1171,7 +1180,40 @@ class P8NativeTPMoE:
         # second ~0.9 GiB of unread dummy weights per layer and TP rank.  The
         # kernel reads the procedural stream through the uint32 pointers below;
         # it never dereferences the descriptor carrier values.
-        if self.per_expert_rates:
+        if self.external_stream_pool:
+            if not self.per_expert_rates:
+                raise RuntimeError(
+                    "external_stream_pool requires per-expert rate sidecar"
+                )
+            if (
+                not isinstance(external_stream_pool, torch.Tensor)
+                or external_stream_pool.device != self.device
+                or not external_stream_pool.is_contiguous()
+                or external_stream_pool.data_ptr() % 16 != 0
+                or external_stream_pool.nbytes % 16 != 0
+            ):
+                raise ValueError(
+                    "external_stream_pool must be a contiguous 16-byte-aligned CUDA tensor on device"
+                )
+            self.w13_stream = (
+                external_stream_pool.view(torch.uint8).reshape(-1).view(torch.int32)
+            )
+            self.w2_stream = self.w13_stream
+            self.expert_rate = (
+                expert_rate_u8.detach()
+                .to(device=self.device, dtype=torch.int32)
+                .contiguous()
+            )
+            self.w13_expert_base = torch.zeros(
+                (2, experts), dtype=torch.int64, device=self.device
+            )
+            self.w2_expert_base = torch.zeros(
+                (experts,), dtype=torch.int64, device=self.device
+            )
+            self.w13_expert_base_upload = torch.zeros(
+                (2 * experts,), dtype=torch.int64, device=self.device
+            )
+        elif self.per_expert_rates:
             w13_cpu, w2_cpu, rates_cpu, w13_base_cpu, w2_base_cpu = (
                 pack_per_expert_streams_cpu(
                     w13_banks,
@@ -1207,10 +1249,10 @@ class P8NativeTPMoE:
             w13_half_expert = (hidden // 16) * (intermediate // 16) * uniform_tile
             w13_half = experts * w13_half_expert
             self.w13_expert_base = torch.empty(
-                (2, experts), dtype=torch.int32, device=self.device
+                (2, experts), dtype=torch.int64, device=self.device
             )
             self.w13_expert_base[0] = (
-                torch.arange(experts, device=self.device, dtype=torch.int32)
+                torch.arange(experts, device=self.device, dtype=torch.int64)
                 * w13_half_expert
             )
             self.w13_expert_base[1] = self.w13_expert_base[0] + w13_half
@@ -1218,7 +1260,7 @@ class P8NativeTPMoE:
                 self.w13_expert_base.transpose(0, 1).reshape(-1).contiguous()
             )
             self.w2_expert_base = torch.arange(
-                experts, device=self.device, dtype=torch.int32
+                experts, device=self.device, dtype=torch.int64
             ) * ((intermediate // 16) * (hidden // 16) * uniform_tile)
         if self.csf_inline_scales:
             assert w13_csf_raw is not None and w2_csf_raw is not None
@@ -1279,20 +1321,7 @@ class P8NativeTPMoE:
         # the PACKED row length, which is bits/8 bytes per weight: hidden // 2
         # only at K4.  Deriving it from the stored rate keeps K4 byte-identical
         # while letting K3 and K5 describe their own shorter or longer rows.
-        w13_row_bytes = self.w13_stream.numel() * 4 // (experts * 2 * intermediate)
-        w2_row_bytes = self.w2_stream.numel() * 4 // (experts * hidden)
-        w13_dummy_bytes = experts * 2 * intermediate * w13_row_bytes
-        w2_dummy_bytes = experts * hidden * w2_row_bytes
-        self.w13_dummy = (
-            self.w13_stream.view(torch.uint8)
-            .reshape(-1)[:w13_dummy_bytes]
-            .reshape(experts, 2 * intermediate, w13_row_bytes)
-        )
-        self.w2_dummy = (
-            self.w2_stream.view(torch.uint8)
-            .reshape(-1)[:w2_dummy_bytes]
-            .reshape(experts, hidden, w2_row_bytes)
-        )
+        self._rebuild_dummy_descriptors()
         self.sentinel = torch.zeros(1, dtype=torch.uint8, device=self.device)
         # NPK never dereferences the LUT pointer; one zero byte stands in for it.
         self.zero_lut = torch.zeros(1, dtype=torch.uint8, device=self.device)
@@ -1352,6 +1381,58 @@ class P8NativeTPMoE:
         )
         # The compile job that declares every program a call launches.
         self.program_declaration = (P8_PROGRAM_FACTORY, self.program_spec)
+
+    def _rebuild_dummy_descriptors(self) -> None:
+        experts, hidden, intermediate = self.experts, self.hidden, self.intermediate
+        stream_bytes = self.w13_stream.numel() * 4
+        if self.external_stream_pool:
+            w13_row_bytes = 16
+            w2_row_bytes = 16
+        else:
+            w13_row_bytes = stream_bytes // (experts * 2 * intermediate)
+            w2_row_bytes = self.w2_stream.numel() * 4 // (experts * hidden)
+        w13_dummy_bytes = experts * 2 * intermediate * w13_row_bytes
+        w2_dummy_bytes = experts * hidden * w2_row_bytes
+        if (
+            w13_dummy_bytes > stream_bytes
+            or w2_dummy_bytes > self.w2_stream.numel() * 4
+        ):
+            raise ValueError(
+                f"P8 stream pool too small for dummy descriptors: need "
+                f"({w13_dummy_bytes}, {w2_dummy_bytes}) bytes, have "
+                f"({stream_bytes}, {self.w2_stream.numel() * 4})"
+            )
+        self.w13_dummy = (
+            self.w13_stream.view(torch.uint8)
+            .reshape(-1)[:w13_dummy_bytes]
+            .reshape(experts, 2 * intermediate, w13_row_bytes)
+        )
+        self.w2_dummy = (
+            self.w2_stream.view(torch.uint8)
+            .reshape(-1)[:w2_dummy_bytes]
+            .reshape(experts, hidden, w2_row_bytes)
+        )
+
+    def bind_external_stream_pool(self, external_stream_pool: torch.Tensor) -> None:
+        """Rebind external trellis stream storage (e.g., Helios DEVICE_POOL) before attachment."""
+        if not self.external_stream_pool:
+            raise RuntimeError(
+                "bind_external_stream_pool requires an external_stream_pool P8 runtime"
+            )
+        if (
+            not isinstance(external_stream_pool, torch.Tensor)
+            or external_stream_pool.device != self.device
+            or not external_stream_pool.is_contiguous()
+            or external_stream_pool.data_ptr() % 16 != 0
+        ):
+            raise ValueError(
+                "external_stream_pool must be a contiguous 16-byte-aligned CUDA tensor on device"
+            )
+        self.w13_stream = (
+            external_stream_pool.view(torch.uint8).reshape(-1).view(torch.int32)
+        )
+        self.w2_stream = self.w13_stream
+        self._rebuild_dummy_descriptors()
 
     def launch_spec(self, config: P8LaunchConfig | None = None) -> P8ProgramSpec:
         """The program spec of one launch configuration."""
@@ -1673,18 +1754,18 @@ class P8NativeTPMoE:
             policy=self.grid_policy,
             pin=self.mac_override,
         )
-        for _tbl_name, _tbl in (
-            ("expert_rate", self.expert_rate),
-            ("w13_expert_base_upload", self.w13_expert_base_upload),
-            ("w2_expert_base", self.w2_expert_base),
+        for _tbl_name, _tbl, _expected_dtype in (
+            ("expert_rate", self.expert_rate, torch.int32),
+            ("w13_expert_base_upload", self.w13_expert_base_upload, torch.int64),
+            ("w2_expert_base", self.w2_expert_base, torch.int64),
         ):
             if (
-                _tbl.dtype != torch.int32
+                _tbl.dtype != _expected_dtype
                 or _tbl.device != self.device
                 or not _tbl.is_contiguous()
             ):
                 raise RuntimeError(
-                    f"P8 native launch requires contiguous int32 {_tbl_name} on "
+                    f"P8 native launch requires contiguous {_expected_dtype} {_tbl_name} on "
                     f"{self.device}; got {_tbl.dtype} on {_tbl.device}"
                 )
         arm.compiled(
@@ -1748,8 +1829,8 @@ class P8NativeTPMoE:
             _gptr(cutlass.Uint8, self.zero_lut),
             _gptr(cutlass.Float16, self.scale_component_packed),
             expert_rate_ptr=_gptr(cutlass.Int32, self.expert_rate, 4),
-            w13_expert_base_ptr=_gptr(cutlass.Int32, self.w13_expert_base_upload, 4),
-            w2_expert_base_ptr=_gptr(cutlass.Int32, self.w2_expert_base, 4),
+            w13_expert_base_ptr=_gptr(cutlass.Int64, self.w13_expert_base_upload, 8),
+            w2_expert_base_ptr=_gptr(cutlass.Int64, self.w2_expert_base, 8),
             final_output_ptr=_gptr(cutlass.BFloat16, output),
         )
         if self.deterministic_output:
