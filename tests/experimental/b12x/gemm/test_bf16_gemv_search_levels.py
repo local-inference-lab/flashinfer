@@ -252,3 +252,44 @@ def test_large_n_prefill_exposes_tk128_tiles_and_validates_prefill_tile():
             GemvConfig(backend="prefill", prefill_tile=_PREFILL_TK128_TILES[0]),
             gb10,
         )
+
+
+@pytest.mark.parametrize("bias_dtype", ["bfloat16", "float32"])
+@pytest.mark.parametrize("output_dtype", ["bfloat16", "float32"])
+def test_tensor_core_accepts_bias_on_cpu(bias_dtype, output_dtype):
+    q = replace(
+        query(),
+        max_rows=8,
+        in_features=1024,
+        out_features=256,
+        bias_dtype=bias_dtype,
+        output_dtype=output_dtype,
+    )
+    for sk in _tc_split_k_candidates(q):
+        cfg = GemvConfig(backend="tc", split_k=sk)
+        TUNING.validate_config(q, cfg, None)
+        assert cfg in choices(q)
+
+
+def test_tensor_core_accepts_small_k16_n64_on_cpu():
+    q = replace(
+        query(),
+        max_rows=32,
+        in_features=16,
+        out_features=1024,
+        output_dtype="bfloat16",
+        bias_dtype=None,
+    )
+    cfg = GemvConfig(backend="tc", split_k=1)
+    TUNING.validate_config(q, cfg, None)
+    assert cfg in choices(q)
+
+    bad_n = replace(q, out_features=32)
+    with pytest.raises(ValueError, match="ineligible"):
+        TUNING.validate_config(bad_n, cfg, None)
+    assert cfg not in choices(bad_n)
+
+    bad_bias = replace(q, bias_dtype="bfloat16")
+    with pytest.raises(ValueError, match="ineligible"):
+        TUNING.validate_config(bad_bias, cfg, None)
+    assert cfg not in choices(bad_bias)

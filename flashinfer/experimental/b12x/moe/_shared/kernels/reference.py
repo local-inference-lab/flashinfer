@@ -1367,8 +1367,8 @@ def moe_reference_w8a8_mx(
     K: int,
     I_tp: int,
     *,
-    a1_gscale: torch.Tensor,
-    a2_gscale: torch.Tensor,
+    a1_gscale: torch.Tensor | None = None,
+    a2_gscale: torch.Tensor | None = None,
     activation: str = "silu",
     swiglu_limit: float | None = None,
     swiglu_alpha: float | None = None,
@@ -1412,8 +1412,20 @@ def moe_reference_w8a8_mx(
         token_mask = route_mask.any(dim=1)
         if not bool(token_mask.any().item()):
             continue
-        gs_fc1 = float(a1_gscale[eid].item())
-        gs_fc2 = float(a2_gscale[eid].item())
+        gs_fc1 = (
+            1.0
+            if a1_gscale is None
+            else float(
+                a1_gscale.reshape(-1)[0 if a1_gscale.numel() == 1 else eid].item()
+            )
+        )
+        gs_fc2 = (
+            1.0
+            if a2_gscale is None
+            else float(
+                a2_gscale.reshape(-1)[0 if a2_gscale.numel() == 1 else eid].item()
+            )
+        )
         alpha_fc1 = float(w1_alphas[eid].item())
         alpha_fc2 = float(w2_alphas[eid].item())
         w13_eff = _dequant_w8a8_weight_e8m0_k32(

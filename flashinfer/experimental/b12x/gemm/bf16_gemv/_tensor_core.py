@@ -26,6 +26,7 @@ from b12x._lib.compiler import KernelCompileSpec, compile as b12x_compile, run_c
 from b12x._lib.intrinsics.dsmem import ld_dsm_v4_f32
 from b12x._lib.intrinsics.memory import (
     get_ptr_as_int64,
+    ld_global_nc_u32,
     ld_global_nc_v4_u32,
     ld_global_v4_u32,
     shared_ptr_to_u32,
@@ -174,23 +175,6 @@ def _st_global_release_u32(addr: Int64, val: Uint32, *, loc=None, ip=None) -> No
         asm_dialect=llvm.AsmDialect.AD_ATT,
         loc=loc,
         ip=ip,
-    )
-
-
-@dsl_user_op
-def _ld_nc_u32_pure(addr: Int64, *, loc=None, ip=None) -> Uint32:
-    return Uint32(
-        llvm.inline_asm(
-            T.i32(),
-            [addr.ir_value(loc=loc, ip=ip)],
-            "ld.global.nc.u32 $0, [$1];",
-            "=r,l",
-            has_side_effects=False,
-            is_align_stack=False,
-            asm_dialect=llvm.AsmDialect.AD_ATT,
-            loc=loc,
-            ip=ip,
-        )
     )
 
 
@@ -701,17 +685,17 @@ class SmallK16GemmKernel:
         w_row_bytes = weight_stride * Int64(2)
         q_off = Int64(quad * Int32(4))
 
-        a0 = _ld_nc_u32_pure(x_base + Int64(rm_a) * x_row_bytes + q_off)
-        a2 = _ld_nc_u32_pure(x_base + Int64(rm_a) * x_row_bytes + q_off + Int64(16))
-        a1 = _ld_nc_u32_pure(x_base + Int64(rm_b) * x_row_bytes + q_off)
-        a3 = _ld_nc_u32_pure(x_base + Int64(rm_b) * x_row_bytes + q_off + Int64(16))
+        a0 = ld_global_nc_u32(x_base + Int64(rm_a) * x_row_bytes + q_off)
+        a2 = ld_global_nc_u32(x_base + Int64(rm_a) * x_row_bytes + q_off + Int64(16))
+        a1 = ld_global_nc_u32(x_base + Int64(rm_b) * x_row_bytes + q_off)
+        a3 = ld_global_nc_u32(x_base + Int64(rm_b) * x_row_bytes + q_off + Int64(16))
 
         rn0 = n0 + group
-        b00 = _ld_nc_u32_pure(w_base + Int64(rn0) * w_row_bytes + q_off)
-        b01 = _ld_nc_u32_pure(w_base + Int64(rn0) * w_row_bytes + q_off + Int64(16))
+        b00 = ld_global_nc_u32(w_base + Int64(rn0) * w_row_bytes + q_off)
+        b01 = ld_global_nc_u32(w_base + Int64(rn0) * w_row_bytes + q_off + Int64(16))
         rn1 = n0 + Int32(8) + group
-        b10 = _ld_nc_u32_pure(w_base + Int64(rn1) * w_row_bytes + q_off)
-        b11 = _ld_nc_u32_pure(w_base + Int64(rn1) * w_row_bytes + q_off + Int64(16))
+        b10 = ld_global_nc_u32(w_base + Int64(rn1) * w_row_bytes + q_off)
+        b11 = ld_global_nc_u32(w_base + Int64(rn1) * w_row_bytes + q_off + Int64(16))
 
         z = Float32(0.0)
         c00, c01, c02, c03 = bf16_mma_m16n8k16_f32(z, z, z, z, a0, a1, a2, a3, b00, b01)

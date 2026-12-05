@@ -695,7 +695,7 @@ class RelativePrefillKernel:
         mCuSeqlensQ: cute.Tensor,  # [B + 1] i32
         mBias: cute.Tensor,  # [T, Hq, rel_extent] bf16
         mGate: cute.Tensor,  # [T, Hq, 128] bf16
-        mSink: cute.Tensor,  # [T, Hq] bf16
+        mSink: cute.Tensor,  # [1|T, Hq] bf16
         mGated: cute.Tensor,  # [T, Hq, 128] bf16
         mOPart: cute.Tensor,  # [T, Hq, S, 128] f32
         mLsePart: cute.Tensor,  # [T, Hq, S] f32
@@ -1354,10 +1354,11 @@ class RelativePrefillKernel:
                     mGatedBytes = cute.flatten(cute.recast_tensor(mGated, cutlass.Uint8))
                     sink_sig = Float32(0.0)
                     if has_mass and d_star > Float32(0.0):
+                        sink_row = cutlass.select_(mSink.shape[0] > Int32(1), q_row, Int32(0))
                         s_u32 = _ld_global_nc_u16(
                             get_ptr_as_int64(
                                 mSinkBytes,
-                                Int64(q_row) * Int64(mSink.stride[0]) * Int64(2)
+                                Int64(sink_row) * Int64(mSink.stride[0]) * Int64(2)
                                 + Int64(q_head) * Int64(2),
                             )
                         )
@@ -1419,7 +1420,7 @@ class RelativePrefillMergeKernel:
         mLengths: cute.Tensor,  # [B] i32
         mCuSeqlensQ: cute.Tensor,  # [B + 1] i32
         mGate: cute.Tensor,  # [T, Hq, 128] bf16
-        mSink: cute.Tensor,  # [T, Hq] bf16
+        mSink: cute.Tensor,  # [1|T, Hq] bf16
         mGated: cute.Tensor,  # [T, Hq, 128] bf16
         stream: cuda.CUstream,
     ):
@@ -1534,10 +1535,11 @@ class RelativePrefillMergeKernel:
             inv_s = Float32(1.0) / s_row
             lse = m_row + cute.math.log2(s_row, fastmath=True) * Float32(LN_2)
             mSinkBytes = cute.flatten(cute.recast_tensor(mSink, cutlass.Uint8))
+            sink_row = cutlass.select_(mSink.shape[0] > Int32(1), q_row, Int32(0))
             s_u32 = _ld_global_nc_u16(
                 get_ptr_as_int64(
                     mSinkBytes,
-                    Int64(q_row) * Int64(mSink.stride[0]) * Int64(2) + Int64(head) * Int64(2),
+                    Int64(sink_row) * Int64(mSink.stride[0]) * Int64(2) + Int64(head) * Int64(2),
                 )
             )
             sink_sig = _sigmoid_f32(lse - u32_as_f32(s_u32 << Uint32(16)))

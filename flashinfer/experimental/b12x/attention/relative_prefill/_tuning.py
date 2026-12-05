@@ -8,7 +8,6 @@ from b12x.preparation import (
     FrozenMapping,
     Knob,
     ParameterBinding,
-    ParameterSpace,
     TuningContract,
 )
 from b12x.preparation._efficiency import capture_autotune_effort
@@ -90,7 +89,8 @@ def _default_config(query: RelativePrefillQuery) -> RelativePrefillConfig:
     group_size = query.group_size
     is_window = query.window_left >= 0
     if is_window:
-        if group_size <= 4 and query.max_total_q >= 2048:
+        # Grouped 64-token Q tiles use 4 warps/head, so cap at group_size <= 3 (ncw <= 12).
+        if group_size <= 3 and query.max_total_q >= 2048:
             q_tile_tokens = 64
             grouped = True
             q_in_smem = True
@@ -117,7 +117,7 @@ def _default_config(query: RelativePrefillQuery) -> RelativePrefillConfig:
             min_stages_per_split=16,
             q_in_smem=q_in_smem,
         )
-    if group_size <= 4 and query.max_total_q >= 64:
+    if group_size <= 3 and query.max_total_q >= 64:
         q_tile_tokens = 64
         grouped = True
         bn_sub = 64
@@ -160,10 +160,16 @@ def _default_config(query: RelativePrefillQuery) -> RelativePrefillConfig:
 def _validate_config(query: RelativePrefillQuery, config: RelativePrefillConfig) -> None:
     if config.q_tile_tokens < 16 or config.q_tile_tokens % 16 != 0:
         raise ValueError("q_tile_tokens must be a positive multiple of 16")
-    if config.stage_rows not in (32, 64, 128) or query.page_size % config.stage_rows != 0:
-        raise ValueError("stage_rows must be 32/64/128 and divide page_size")
-    if config.bn_sub not in (16, 32, 64) or config.stage_rows % config.bn_sub != 0:
-        raise ValueError("bn_sub must be 16/32/64 and divide stage_rows")
+    if config.stage_rows != 64 or query.page_size % config.stage_rows != 0:
+        raise ValueError("stage_rows must be 64 and divide page_size")
+    if config.bn_sub != 64:
+        raise ValueError("bn_sub must be 64")
+    if config.num_stages < 1:
+        raise ValueError("num_stages must be >= 1")
+    if config.min_stages_per_split < 1:
+        raise ValueError("min_stages_per_split must be >= 1")
+    if config.split_kv and query.window_left >= 0:
+        raise ValueError("staged-window relative_prefill does not support split_kv")
     if not 1 <= config.max_splits <= MAX_SPLITS:
         raise ValueError(f"max_splits must be in [1, {MAX_SPLITS}]")
     if not config.split_kv and config.max_splits != 1:
@@ -175,20 +181,6 @@ def _validate_config(query: RelativePrefillQuery, config: RelativePrefillConfig)
     smem = 2 * config.num_stages * config.stage_rows * 128 + (ncw * 4096 if config.q_in_smem else 0)
     if smem + 2048 > SMEM_LIMIT:
         raise ValueError("config exceeds SM120 shared-memory limit")
-
-
-def _parameters(query: RelativePrefillQuery, _device) -> ParameterSpace:
-    cfg = _default_config(query)
-    return ParameterSpace.create(
-        TUNING.knobs,
-        values={"num_stages": (cfg.num_stages,)},
-        autotune_effort=query.autotune_effort,
-    )
-
-
-def _materialize(query: RelativePrefillQuery, _device, choice) -> RelativePrefillConfig:
-    base = _default_config(query)
-    return RelativePrefillConfig(**{**base.to_dict(), **dict(choice)})
 
 
 TUNING = TuningContract(
@@ -204,11 +196,10 @@ TUNING = TuningContract(
     validate_config=lambda query, config, _device=None: _validate_config(query, config),
     default_config=lambda query, _device=None: _default_config(query),
     knobs=(
-        Knob(name="num_stages", values=None, binding=ParameterBinding.COMPILE),
+        Knob(name="implementation", values=("default",), binding=ParameterBinding.COMPILE),
     ),
     candidate_contract_version=1,
-    parameters=_parameters,
-    materialize=_materialize,
+    materialize=lambda query, _device, _choice: _default_config(query),
 )
 
 __all__ = [

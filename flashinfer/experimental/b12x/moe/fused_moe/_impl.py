@@ -7271,10 +7271,9 @@ def _prepare_w8a8_from_mxfp8_source(
     requantization and no re-packing); UE8M0 grids are validated and swizzled
     to the MMA layout by the canonical helpers, and per-expert alphas come
     from the ``*_weight_scale_2`` globals divided by the reciprocal activation
-    global scales.  Checkpoints without those globals (e.g. the MXFP8 layers of
-    TML-d24-varloop-research) pass ``None`` and run with unit alphas, which is
-    the same arithmetic as an E4M3 x UE8M0 dequantization with no extra
-    per-expert factor.  A gate-first ("w31") FC1 is rotated to kernel order
+    global scales.  Checkpoints without those globals pass ``None`` and run with
+    unit alphas, which is the same arithmetic as an E4M3 x UE8M0 dequantization
+    with no extra per-expert factor.  A gate-first ("w31") FC1 is rotated to kernel order
     here, while the payload and its scale grid are still both unswizzled, so
     the row flip and the MMA swizzle cannot disagree about which row is which.
     Returns a
@@ -7574,11 +7573,9 @@ def prepare_b12x_fp4_moe_weights(
     }
     unit_alpha_recipe = WeightPreparationTransform.W8A8_MXFP8 in plan.transforms
     if unit_alpha_recipe:
-        # Raw MXFP8 checkpoints (e.g. TML-d24-varloop-research layers 20-23)
-        # carry no *_weight_scale_2 globals and no calibrated activation
-        # scales.  The expert then runs with unit per-expert alphas, which is
-        # exactly an E4M3 x UE8M0 dequantization with no extra factor; the
-        # activation global scales default to unit as well.
+        # Raw MXFP8 checkpoints without *_weight_scale_2 globals or calibrated
+        # activation scales run with unit per-expert alphas (pure E4M3 x UE8M0
+        # dequantization) and scalar unit activation global scales.
         for name in ("w1_global_scale", "w2_global_scale", "a1_gscale", "a2_gscale"):
             required_tensors.pop(name)
     missing = sorted(name for name, value in required_tensors.items() if value is None)
@@ -7587,13 +7584,9 @@ def prepare_b12x_fp4_moe_weights(
             "non-Trellis weight preparation is missing: " + ", ".join(missing)
         )
     if unit_alpha_recipe and a1_gscale is None:
-        a1_gscale = torch.ones(
-            plan.num_experts, dtype=torch.float32, device=w1_fp4.device
-        )
+        a1_gscale = torch.ones((), dtype=torch.float32, device=w1_fp4.device)
     if unit_alpha_recipe and a2_gscale is None:
-        a2_gscale = torch.ones(
-            plan.num_experts, dtype=torch.float32, device=w1_fp4.device
-        )
+        a2_gscale = torch.ones((), dtype=torch.float32, device=w1_fp4.device)
     assert w1_blockscale is not None and w2_blockscale is not None
 
     if int(w1_fp4.shape[0]) != plan.num_experts:
@@ -7602,7 +7595,7 @@ def prepare_b12x_fp4_moe_weights(
             f"plan expert count {plan.num_experts}"
         )
 
-    if w1_global_scale is not None and w2_global_scale is not None:
+    if not unit_alpha_recipe:
         w1_runtime_alphas = _prepare_fc1_scale_vector(
             w1_global_scale,
             plan.num_experts,
@@ -7614,7 +7607,7 @@ def prepare_b12x_fp4_moe_weights(
             name="w2_global_scale",
         )
     else:
-        # w8a8_mx only: the prepared representation owns the (unit) alphas.
+        # w8a8_mx: _prepare_w8a8_from_mxfp8_source owns the per-expert runtime alphas.
         w1_runtime_alphas = None
         w2_runtime_alphas = None
     if plan.prepares_runtime_alphas:

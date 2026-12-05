@@ -32,11 +32,11 @@ META = OpMeta(
     ),
     dtypes=("bf16", "fp8_e4m3"),
     provenance=Provenance(
-        repo="local",
-        commit="local",
+        repo="https://github.com/local-inference-lab/flashinfer",
+        commit="3c5c7b148",
         paths=("b12x/attention/relative_decode/",),
     ),
-    test_path="",
+    test_path="tests/experimental/b12x/test_inkling2_sm120_kernels.py",
     since="1.3.0",
     notes=(
         "SM120 4D TMA split-KV relative-position decode/verify attention over "

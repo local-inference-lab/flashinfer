@@ -8,7 +8,6 @@ from b12x.preparation import (
     FrozenMapping,
     Knob,
     ParameterBinding,
-    ParameterSpace,
     TuningContract,
 )
 from b12x.preparation._efficiency import capture_autotune_effort
@@ -16,7 +15,7 @@ from b12x.preparation._efficiency import capture_autotune_effort
 from ._kernel import SMEM_LIMIT, default_max_splits
 
 MAX_Q_PER_REQ = 16
-MAX_SPLITS = 64
+MAX_SPLITS = 32
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -88,6 +87,11 @@ def validate_query(query: RelativeDecodeQuery) -> None:
     if query.is_window:
         if query.window_left < 0 or query.window_left >= query.page_or_window:
             raise ValueError("window_left must be in [0, page_or_window) for windowed layers")
+        if query.commit_ring and query.window_left + query.max_q_per_req > query.page_or_window:
+            raise ValueError(
+                "windowed ring commit requires window_left + max_q_per_req <= page_or_window "
+                "so new KV writes cannot overwrite historical ring slots read concurrently by split-KV CTAs"
+            )
     elif query.window_left != -1:
         raise ValueError("window_left must be -1 for paged full-attention layers")
     row_groups = (query.group_size * query.max_q_per_req + 15) // 16
@@ -97,7 +101,7 @@ def validate_query(query: RelativeDecodeQuery) -> None:
 
 def _default_config(query: RelativeDecodeQuery) -> RelativeDecodeConfig:
     max_splits = default_max_splits(
-        query.max_batch, query.num_kv_heads, num_sms=query.sm_count, cap=32
+        query.max_batch, query.num_kv_heads, num_sms=query.sm_count, cap=MAX_SPLITS
     )
     split_kv = max_splits > 1
     row_groups = max(1, (query.group_size * query.max_q_per_req + 15) // 16)
@@ -107,8 +111,6 @@ def _default_config(query: RelativeDecodeQuery) -> RelativeDecodeConfig:
     else:
         ncw = max(2, row_groups) if row_groups <= 1 else max(4, row_groups)
         num_stages = 4 if ncw <= 2 else 6
-    if ncw > 8:
-        ncw = 8
     return RelativeDecodeConfig(
         split_kv=split_kv,
         max_splits=max_splits if split_kv else 1,
@@ -120,8 +122,12 @@ def _default_config(query: RelativeDecodeQuery) -> RelativeDecodeConfig:
 
 
 def _validate_config(query: RelativeDecodeQuery, config: RelativeDecodeConfig) -> None:
-    if config.stage_rows not in (16, 32) or query.page_or_window % config.stage_rows != 0:
-        raise ValueError("stage_rows must be 16 or 32 and divide page_or_window")
+    if config.stage_rows != 16 or query.page_or_window % config.stage_rows != 0:
+        raise ValueError("stage_rows must be 16 and divide page_or_window")
+    if config.num_stages < 1:
+        raise ValueError("num_stages must be >= 1")
+    if config.min_tiles_per_split < 1:
+        raise ValueError("min_tiles_per_split must be >= 1")
     if not 1 <= config.max_splits <= MAX_SPLITS:
         raise ValueError(f"max_splits must be in [1, {MAX_SPLITS}]")
     if not config.split_kv and config.max_splits != 1:
@@ -137,20 +143,6 @@ def _validate_config(query: RelativeDecodeQuery, config: RelativeDecodeConfig) -
         raise ValueError("config exceeds SM120 shared-memory limit")
 
 
-def _parameters(query: RelativeDecodeQuery, _device) -> ParameterSpace:
-    cfg = _default_config(query)
-    return ParameterSpace.create(
-        TUNING.knobs,
-        values={"num_consumer_warps": (cfg.num_consumer_warps,)},
-        autotune_effort=query.autotune_effort,
-    )
-
-
-def _materialize(query: RelativeDecodeQuery, _device, choice) -> RelativeDecodeConfig:
-    base = _default_config(query)
-    return RelativeDecodeConfig(**{**base.to_dict(), **dict(choice)})
-
-
 TUNING = TuningContract(
     component_id="attention.relative_decode",
     query_schema_version=1,
@@ -164,11 +156,10 @@ TUNING = TuningContract(
     validate_config=lambda query, config, _device=None: _validate_config(query, config),
     default_config=lambda query, _device=None: _default_config(query),
     knobs=(
-        Knob(name="num_consumer_warps", values=None, binding=ParameterBinding.COMPILE),
+        Knob(name="implementation", values=("default",), binding=ParameterBinding.COMPILE),
     ),
     candidate_contract_version=1,
-    parameters=_parameters,
-    materialize=_materialize,
+    materialize=lambda query, _device, _choice: _default_config(query),
 )
 
 __all__ = [

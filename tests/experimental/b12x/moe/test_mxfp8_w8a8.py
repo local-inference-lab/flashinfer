@@ -906,6 +906,90 @@ def test_w8a8_situ_matches_oracle(tokens: int) -> None:
     assert metrics.rmse / rms <= _MAX_NORMALIZED_RMSE, metrics
 
 
+@pytest.mark.parametrize("activation", ["silu", "situ"])
+@pytest.mark.parametrize("tokens", [1, 5])
+def test_w8a8_unit_alpha_matches_oracle(activation: str, tokens: int) -> None:
+    """Absent weight/activation global scales run end-to-end with scalar unit scales."""
+    require_b12x()
+    from b12x.moe import fused_moe
+    from b12x.moe._shared.kernels.reference import (
+        compare_to_reference,
+        moe_reference_w8a8_mx,
+    )
+
+    from b12x.testing.reference.helpers import make_tp_moe_fp4_binding
+
+    device = torch.device("cuda")
+    experts, k, i = NUM_EXPERTS, HIDDEN_SIZE, INTERMEDIATE_SIZE
+    w13, w13_scale, w2, w2_scale = _checkpoint(experts, k, i, device)
+    plan = fused_moe.plan_weights(
+        source=fused_moe.PackedSource(
+            format=fused_moe.PackedSourceFormat.MXFP8_E8M0_K32,
+            w13_layout=fused_moe.W13Layout.W13,
+        ),
+        activation=fused_moe.ActivationSpec(
+            mode=fused_moe.ActivationMode.A8,
+            nonlinearity=activation,
+            io_dtype=torch.bfloat16,
+        ),
+        geometry=fused_moe.MoEGeometry(
+            num_experts=experts, hidden_size=k, intermediate_size=i
+        ),
+    )
+    prepared = fused_moe.prepare_weights(
+        plan=plan,
+        weights=fused_moe.PackedWeights(
+            w13=w13,
+            w2=w2,
+            w13_block_scales=w13_scale,
+            w2_block_scales=w2_scale,
+            w13_global_scales=None,
+            w2_global_scales=None,
+            input_scale=None,
+            intermediate_scale=None,
+            immutable_input_scales=True,
+        ),
+    )
+    assert prepared._impl.a1_gscale.numel() == 1
+    assert prepared._impl.a2_gscale.numel() == 1
+
+    a = (torch.randn(tokens, k, device=device) * 0.25).to(torch.bfloat16)
+    topk_ids, topk_weights = _routes(experts, tokens, TOP_K, device)
+    output = torch.empty(tokens, k, dtype=torch.bfloat16, device=device)
+
+    with make_tp_moe_fp4_binding(
+        a=a,
+        experts=prepared,
+        topk_weights=topk_weights,
+        topk_ids=topk_ids,
+        output=output,
+        quant_mode="w8a8_mx",
+    ) as binding:
+        actual = fused_moe.run(binding=binding)
+
+    reference = moe_reference_w8a8_mx(
+        a.float(),
+        w13,
+        w13_scale,
+        prepared._impl.w1_alphas,
+        w2,
+        w2_scale,
+        prepared._impl.w2_alphas,
+        topk_ids,
+        topk_weights,
+        experts,
+        k,
+        i,
+        activation=activation,
+    )
+    assert bool(torch.isfinite(actual.float()).all().item())
+    metrics = compare_to_reference(actual.float(), reference)
+    assert metrics.cos >= _MIN_COS, metrics
+    rms = float(reference.square().mean().sqrt().item())
+    assert rms > 0.0, "the fixture must produce signal"
+    assert metrics.rmse / rms <= _MAX_NORMALIZED_RMSE, metrics
+
+
 def test_w8a8_ignores_experts_without_routes() -> None:
     """Empty experts must contribute exactly nothing.
 

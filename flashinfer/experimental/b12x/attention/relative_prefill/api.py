@@ -12,7 +12,13 @@ from b12x.preparation.types import require_prepared
 from ..._lib.gating import default_is_supported
 from . import META
 from ._preparation import Binding, make_plan
-from ._tuning import RelativePrefillConfig, RelativePrefillQuery, validate_query
+from ._tuning import (
+    RelativePrefillConfig,
+    RelativePrefillQuery,
+    _default_config,
+    _validate_config,
+    validate_query,
+)
 
 _COMPONENT = "attention.relative_prefill"
 
@@ -96,19 +102,19 @@ def supports(
     if not is_supported(device):
         return False
     try:
-        validate_query(
-            RelativePrefillQuery(
-                num_q_heads=int(num_q_heads),
-                num_kv_heads=int(num_kv_heads),
-                head_dim=int(head_dim),
-                page_size=int(page_size),
-                rel_extent=int(rel_extent),
-                max_batch=1,
-                max_total_q=int(max_total_q),
-                sm_count=1,
-                window_left=int(window_left),
-            )
+        query = RelativePrefillQuery(
+            num_q_heads=int(num_q_heads),
+            num_kv_heads=int(num_kv_heads),
+            head_dim=int(head_dim),
+            page_size=int(page_size),
+            rel_extent=int(rel_extent),
+            max_batch=1,
+            max_total_q=int(max_total_q),
+            sm_count=1,
+            window_left=int(window_left),
         )
+        validate_query(query)
+        _validate_config(query, _default_config(query))
     except (TypeError, ValueError):
         return False
     return True

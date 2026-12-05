@@ -12,7 +12,13 @@ from b12x.preparation.types import require_prepared
 from ..._lib.gating import default_is_supported
 from . import META
 from ._preparation import Binding, make_plan
-from ._tuning import RelativeDecodeConfig, RelativeDecodeQuery, validate_query
+from ._tuning import (
+    RelativeDecodeConfig,
+    RelativeDecodeQuery,
+    _default_config,
+    _validate_config,
+    validate_query,
+)
 
 _COMPONENT = "attention.relative_decode"
 
@@ -115,22 +121,22 @@ def supports(
     if not is_supported(device):
         return False
     try:
-        validate_query(
-            RelativeDecodeQuery(
-                num_q_heads=int(num_q_heads),
-                num_kv_heads=int(num_kv_heads),
-                head_dim=int(head_dim),
-                is_window=bool(is_window),
-                commit_ring=bool(commit_ring),
-                page_or_window=int(page_or_window),
-                window_left=int(window_left),
-                rel_extent=int(rel_extent),
-                max_batch=1,
-                max_q_per_req=int(max_q_per_req),
-                max_total_q=int(max_q_per_req),
-                sm_count=1,
-            )
+        query = RelativeDecodeQuery(
+            num_q_heads=int(num_q_heads),
+            num_kv_heads=int(num_kv_heads),
+            head_dim=int(head_dim),
+            is_window=bool(is_window),
+            commit_ring=bool(commit_ring),
+            page_or_window=int(page_or_window),
+            window_left=int(window_left),
+            rel_extent=int(rel_extent),
+            max_batch=1,
+            max_q_per_req=int(max_q_per_req),
+            max_total_q=int(max_q_per_req),
+            sm_count=1,
         )
+        validate_query(query)
+        _validate_config(query, _default_config(query))
     except (TypeError, ValueError):
         return False
     return True

@@ -5,25 +5,31 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 
 import cutlass
-import cutlass.cute as cute
 import torch
 from cutlass import Float32
-from cutlass.cute.runtime import from_dlpack
 
 from b12x._lib.compile_plan import attach_programs, load_programs
 from b12x._lib.compile_pool import CompileJob
 from b12x._lib.compiler import KernelCompileSpec, run_compiled
 from b12x._lib.compiler import compile as b12x_compile
 from b12x._lib.program_cache import program_cache
-from b12x._lib.scratch import ScratchBufferSpec
 from b12x._lib.utils.device import current_cuda_stream
 from b12x.preparation import FrozenMapping, MemoryRequirements, Plan
 
+from .._shared._relative_prep import (
+    compile_key,
+    fake_operand,
+    kernel_operand,
+    make_dummy_part,
+    relative_scratch_specs,
+    validate_and_normalize_sink,
+    validate_operand,
+)
 from ._tuning import TUNING, RelativeDecodeConfig, RelativeDecodeQuery
 
 _FORWARD_ID = "attention.relative_decode.forward"
 _MERGE_ID = "attention.relative_decode.merge"
-_COMPILE_VERSION = 3
+_COMPILE_VERSION = 4
 
 _FORWARD_OPERANDS = (
     ("q", 3, cutlass.BFloat16, 16),
@@ -54,36 +60,6 @@ _MERGE_OPERANDS = (
     ("sink", 2, cutlass.BFloat16, 2),
     ("gated", 3, cutlass.BFloat16, 8),
 )
-
-_LAUNCH_ONLY_FIELDS = frozenset(("max_batch", "max_total_q", "sm_count", "max_splits"))
-
-
-def _fake_operand(dtype, rank: int, align: int):
-    from cutlass.cute.runtime import make_fake_tensor
-
-    shape = tuple(cute.sym_int(32) for _ in range(rank))
-    strides = tuple(1 if idx == rank - 1 else cute.sym_int(64) for idx in range(rank))
-    return make_fake_tensor(dtype, shape, strides, assumed_align=align)
-
-
-def _kernel_operand(tensor: torch.Tensor, dtype, align: int):
-    storage = tensor.view(torch.uint8) if tensor.dtype == torch.float8_e4m3fn else tensor
-    converted = from_dlpack(storage, assumed_align=align)
-    converted.element_type = dtype
-    return converted.mark_layout_dynamic(leading_dim=tensor.ndim - 1)
-
-
-def _validate_operand(name, tensor, *, device, rank, align, aligned_strides=False):
-    if tensor.device != device:
-        raise ValueError(f"{name} must be on {device}, got {tensor.device}")
-    if tensor.ndim != rank or tensor.stride(-1) != 1:
-        raise ValueError(f"{name} must have rank {rank} and a unit inner stride")
-    if tensor.data_ptr() % align:
-        raise ValueError(f"{name} must be {align}-byte aligned")
-    if aligned_strides and any(
-        stride * tensor.element_size() % align for stride in tensor.stride()[:-1]
-    ):
-        raise ValueError(f"{name} outer strides must be {align}-byte aligned")
 
 
 def _forward_kernel(query: RelativeDecodeQuery, config: RelativeDecodeConfig):
@@ -119,12 +95,6 @@ def _merge_kernel(query: RelativeDecodeQuery, config: RelativeDecodeConfig):
     )
 
 
-def _compile_key(query: RelativeDecodeQuery, config: RelativeDecodeConfig) -> tuple:
-    fields = {**dict(TUNING.encode_query(query)), **config.to_dict()}
-    excluded = _LAUNCH_ONLY_FIELDS | {"autotune_effort"}
-    return tuple(sorted((k, v) for k, v in fields.items() if k not in excluded))
-
-
 @program_cache(scope="preparation")
 def compile_relative_decode(query_payload, config_payload, ordinal):
     """Compile the forward kernel (and split merge) from metadata only."""
@@ -132,12 +102,12 @@ def compile_relative_decode(query_payload, config_payload, ordinal):
     config = RelativeDecodeConfig.from_config(FrozenMapping(config_payload))
     TUNING.validate_query(query, None)
     TUNING.validate_config(query, config, None)
-    key = _compile_key(query, config)
+    key = compile_key(TUNING, query, config)
     programs = {}
     with torch.cuda.device(ordinal):
         stream = current_cuda_stream()
         fwd_args = [
-            _fake_operand(dt, rank, align) for _, rank, dt, align in _FORWARD_OPERANDS
+            fake_operand(dt, rank, align) for _, rank, dt, align in _FORWARD_OPERANDS
         ]
         programs["forward"] = b12x_compile(
             _forward_kernel(query, config),
@@ -148,7 +118,7 @@ def compile_relative_decode(query_payload, config_payload, ordinal):
         )
         if config.split_kv:
             merge_args = [
-                _fake_operand(dt, rank, align) for _, rank, dt, align in _MERGE_OPERANDS
+                fake_operand(dt, rank, align) for _, rank, dt, align in _MERGE_OPERANDS
             ]
             programs["merge"] = b12x_compile(
                 _merge_kernel(query, config),
@@ -163,22 +133,14 @@ def compile_relative_decode(query_payload, config_payload, ordinal):
 
 def scratch_specs(query: RelativeDecodeQuery, config: RelativeDecodeConfig, device):
     """FP32 split partials sized for the layer family's row capacity."""
-    if not config.split_kv:
-        return ()
-    rows, heads, splits = query.max_total_q, query.num_q_heads, config.max_splits
-    return (
-        ScratchBufferSpec(
-            name="relative_decode.o_part",
-            shape=(rows, heads, splits, query.head_dim),
-            dtype=torch.float32,
-            device=device,
-        ),
-        ScratchBufferSpec(
-            name="relative_decode.lse_part",
-            shape=(rows, heads, splits),
-            dtype=torch.float32,
-            device=device,
-        ),
+    return relative_scratch_specs(
+        "relative_decode",
+        split_kv=config.split_kv,
+        max_total_q=query.max_total_q,
+        num_q_heads=query.num_q_heads,
+        max_splits=config.max_splits,
+        head_dim=query.head_dim,
+        device=device,
     )
 
 
@@ -239,11 +201,45 @@ class PreparedRelativeDecode:
         softmax_scale: float | None = None,
     ) -> Binding:
         query, cfg = self.query, self.config
+        if starts.ndim != 1:
+            raise ValueError(f"starts must be 1-D, got rank {starts.ndim}")
         batch = int(starts.shape[0])
         if not 0 < batch <= query.max_batch:
             raise ValueError(f"batch {batch} exceeds planned max_batch {query.max_batch}")
         if tuple(cu_seqlens_q.shape) != (batch + 1,):
             raise ValueError("cu_seqlens_q shape disagrees with starts")
+
+        if q.ndim != 3:
+            raise ValueError(f"q must be 3-D, got rank {q.ndim}")
+        total_q = int(q.shape[0])
+        if not 0 < total_q <= query.max_total_q:
+            raise ValueError(
+                f"q rows {total_q} must be in [1, {query.max_total_q}]"
+            )
+        if tuple(q.shape[1:]) != (query.num_q_heads, query.head_dim):
+            raise ValueError(
+                f"q trailing shape must be ({query.num_q_heads}, {query.head_dim}), got {tuple(q.shape[1:])}"
+            )
+        if tuple(gate.shape) != tuple(q.shape):
+            raise ValueError(f"gate shape {tuple(gate.shape)} must match q shape {tuple(q.shape)}")
+        if tuple(gated.shape) != tuple(q.shape):
+            raise ValueError(f"gated shape {tuple(gated.shape)} must match q shape {tuple(q.shape)}")
+        expected_kv_shape = (total_q, query.num_kv_heads, query.head_dim)
+        if tuple(new_k.shape) != expected_kv_shape:
+            raise ValueError(f"new_k shape must be {expected_kv_shape}, got {tuple(new_k.shape)}")
+        if tuple(new_v.shape) != expected_kv_shape:
+            raise ValueError(f"new_v shape must be {expected_kv_shape}, got {tuple(new_v.shape)}")
+        if (
+            bias.ndim != 3
+            or tuple(bias.shape[:2]) != (total_q, query.num_q_heads)
+            or bias.shape[2] < query.rel_extent
+        ):
+            raise ValueError(
+                f"bias must have shape ({total_q}, {query.num_q_heads}, >= {query.rel_extent}), "
+                f"got {tuple(bias.shape)}"
+            )
+        sink = validate_and_normalize_sink(sink, total_q=total_q, num_q_heads=query.num_q_heads)
+
         if query.is_window:
             if state_rows is None or tuple(state_rows.shape) != (batch,):
                 raise ValueError("windowed relative_decode requires state_rows [B]")
@@ -251,19 +247,36 @@ class PreparedRelativeDecode:
                 page_table = self.dummy_page_table
             if not query.commit_ring:
                 if staged_k is None or staged_v is None:
-                    raise ValueError("uncommitted windowed relative_decode requires staged_k/staged_v")
+                    raise ValueError(
+                        "uncommitted windowed relative_decode requires staged_k/staged_v"
+                    )
+                if staged_k.shape != staged_v.shape:
+                    raise ValueError("staged_k and staged_v shapes must match")
+                if (
+                    staged_k.ndim != 4
+                    or staged_k.shape[0] < batch
+                    or staged_k.shape[1] < query.page_or_window + query.max_q_per_req
+                    or tuple(staged_k.shape[2:]) != (query.num_kv_heads, query.head_dim)
+                ):
+                    raise ValueError(
+                        "staged_k/staged_v must have shape "
+                        f"(>= {batch}, >= {query.page_or_window + query.max_q_per_req}, "
+                        f"{query.num_kv_heads}, {query.head_dim}), got {tuple(staged_k.shape)}"
+                    )
             else:
                 staged_k = self.dummy_staged if staged_k is None else staged_k
                 staged_v = self.dummy_staged if staged_v is None else staged_v
         else:
-            if page_table is None or page_table.shape[0] != batch:
+            if (
+                page_table is None
+                or page_table.ndim != 2
+                or page_table.shape[0] != batch
+                or page_table.shape[1] < 1
+            ):
                 raise ValueError("paged relative_decode requires page_table [B, max_pages]")
             state_rows = self.dummy_state_rows if state_rows is None else state_rows
             staged_k = self.dummy_staged if staged_k is None else staged_k
             staged_v = self.dummy_staged if staged_v is None else staged_v
-
-        if sink.ndim == 1:
-            sink = sink.view(-1, query.num_q_heads)
 
         tensors = {
             "q": q,
@@ -285,28 +298,22 @@ class PreparedRelativeDecode:
         aligned_stride_names = {"q", "new_k", "new_v", "k_cache", "v_cache", "gate", "gated"}
         if query.is_window and not query.commit_ring:
             aligned_stride_names.update(("staged_k", "staged_v"))
-        for name, rank, _, align in _FORWARD_OPERANDS:
+        for name, rank, dt, align in _FORWARD_OPERANDS:
             if name in tensors:
-                _validate_operand(
+                validate_operand(
                     name,
                     tensors[name],
                     device=self.device,
                     rank=rank,
+                    dtype=dt,
                     align=align,
                     aligned_strides=name in aligned_stride_names,
                 )
 
-        if k_cache.dtype not in (torch.float8_e4m3fn, torch.uint8) or v_cache.dtype not in (
-            torch.float8_e4m3fn,
-            torch.uint8,
-        ):
-            raise ValueError("relative_decode requires FP8 E4M3 (or uint8 storage) KV caches")
         if tuple(k_cache.shape[1:]) != (query.page_or_window, query.num_kv_heads, query.head_dim):
             raise ValueError("k_cache shape disagrees with plan")
         if k_cache.shape != v_cache.shape:
             raise ValueError("k_cache and v_cache shapes must match")
-        if q.shape[0] > query.max_total_q:
-            raise ValueError(f"q rows {q.shape[0]} exceed planned max_total_q {query.max_total_q}")
 
         if cfg.split_kv:
             buffers = tuple(scratch)
@@ -370,7 +377,7 @@ class PreparedRelativeDecode:
                 self.programs["forward"],
                 (
                     *(
-                        _kernel_operand(tensors[name], dt, align)
+                        kernel_operand(tensors[name], dt, align)
                         for name, _, dt, align in _FORWARD_OPERANDS
                     ),
                     Float32(binding.softmax_scale),
@@ -382,7 +389,7 @@ class PreparedRelativeDecode:
                     self.programs["merge"],
                     (
                         *(
-                            _kernel_operand(tensors[name], dt, align)
+                            kernel_operand(tensors[name], dt, align)
                             for name, _, dt, align in _MERGE_OPERANDS
                         ),
                         stream,
@@ -448,21 +455,15 @@ def make_plan(caps, *, invocation=None, override=None) -> Plan:
             compile_query, config.to_dict(), detected.ordinal
         )
         load_programs(programs)
-        dummy_part = (
-            torch.zeros(
-                (1, query.num_q_heads, 1, query.head_dim),
-                dtype=torch.float32,
-                device=dev,
-            ),
-            torch.zeros((1, query.num_q_heads, 1), dtype=torch.float32, device=dev),
-        )
         state = PreparedRelativeDecode(
             query=query,
             config=config,
             device=dev,
             programs=programs,
-            dummy_part=dummy_part,
-            dummy_staged=torch.zeros((1, 1, query.num_kv_heads, query.head_dim), dtype=torch.uint8, device=dev),
+            dummy_part=make_dummy_part(query.num_q_heads, query.head_dim, dev),
+            dummy_staged=torch.zeros(
+                (1, 1, query.num_kv_heads, query.head_dim), dtype=torch.uint8, device=dev
+            ),
             dummy_page_table=torch.zeros((1, 1), dtype=torch.int32, device=dev),
             dummy_state_rows=torch.zeros((1,), dtype=torch.int64, device=dev),
         )

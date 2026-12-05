@@ -411,7 +411,7 @@ class RelativeDecodeKernel:
         mCuSeqlensQ: cute.Tensor,  # [B + 1] i32
         mBias: cute.Tensor,  # [T, Hq, rel_extent] bf16
         mGate: cute.Tensor,  # [T, Hq, 128] bf16 (used when split_kv=False)
-        mSink: cute.Tensor,  # [T, Hq] bf16 (used when split_kv=False)
+        mSink: cute.Tensor,  # [1|T, Hq] bf16 (used when split_kv=False)
         mGated: cute.Tensor,  # [T, Hq, 128] bf16 (used when split_kv=False)
         mOPart: cute.Tensor,  # [T, Hq, S, 128] f32
         mLsePart: cute.Tensor,  # [T, Hq, S] f32
@@ -1019,10 +1019,11 @@ class RelativeDecodeKernel:
                             sink_sig = Float32(0.0)
                             if has_mass and d_star > Float32(0.0):
                                 lse_val = m_star + cute.math.log2(d_star, fastmath=True) * Float32(LN_2)
+                                sink_row = cutlass.select_(mSink.shape[0] > Int32(1), q_row, Int32(0))
                                 s_u32 = _ld_global_nc_u16(
                                     get_ptr_as_int64(
                                         mSinkBytes,
-                                        Int64(q_row) * Int64(mSink.stride[0]) * Int64(2) + Int64(head) * Int64(2),
+                                        Int64(sink_row) * Int64(mSink.stride[0]) * Int64(2) + Int64(head) * Int64(2),
                                     )
                                 )
                                 sink_sig = _sigmoid_f32(lse_val - u32_as_f32(s_u32 << Uint32(16)))
@@ -1095,10 +1096,11 @@ class RelativeDecodeKernel:
                                 sink_sig = Float32(0.0)
                                 if has_mass and d_star > Float32(0.0):
                                     lse_val = m_star + cute.math.log2(d_star, fastmath=True) * Float32(LN_2)
+                                    sink_row = cutlass.select_(mSink.shape[0] > Int32(1), q_row, Int32(0))
                                     s_u32 = _ld_global_nc_u16(
                                         get_ptr_as_int64(
                                             mSinkBytes,
-                                            Int64(q_row) * Int64(mSink.stride[0]) * Int64(2) + Int64(head) * Int64(2),
+                                            Int64(sink_row) * Int64(mSink.stride[0]) * Int64(2) + Int64(head) * Int64(2),
                                         )
                                     )
                                     sink_sig = _sigmoid_f32(lse_val - u32_as_f32(s_u32 << Uint32(16)))
@@ -1187,10 +1189,11 @@ class RelativeDecodeKernel:
                                 mSinkBytes = cute.flatten(cute.recast_tensor(mSink, cutlass.Uint8))
                                 if has_mass and d_star > Float32(0.0):
                                     lse_val = m_star + cute.math.log2(d_star, fastmath=True) * Float32(LN_2)
+                                    sink_row = cutlass.select_(mSink.shape[0] > Int32(1), q_row, Int32(0))
                                     s_u32 = _ld_global_nc_u16(
                                         get_ptr_as_int64(
                                             mSinkBytes,
-                                            Int64(q_row) * Int64(mSink.stride[0]) * Int64(2) + Int64(head) * Int64(2),
+                                            Int64(sink_row) * Int64(mSink.stride[0]) * Int64(2) + Int64(head) * Int64(2),
                                         )
                                     )
                                     sink_sig = _sigmoid_f32(lse_val - u32_as_f32(s_u32 << Uint32(16)))
@@ -1298,7 +1301,7 @@ class RelativeDecodeMergeKernel:
         mStarts: cute.Tensor,  # [B] i64
         mCuSeqlensQ: cute.Tensor,  # [B + 1] i32
         mGate: cute.Tensor,  # [T, Hq, 128] bf16
-        mSink: cute.Tensor,  # [T, Hq] bf16
+        mSink: cute.Tensor,  # [1|T, Hq] bf16
         mGated: cute.Tensor,  # [T, Hq, 128] bf16
         stream: cuda.CUstream,
     ):
@@ -1481,10 +1484,11 @@ class RelativeDecodeMergeKernel:
                 inv_s = Float32(1.0) / s_row
                 lse = m_row + cute.math.log2(s_row, fastmath=True) * Float32(LN_2)
                 mSinkBytes = cute.flatten(cute.recast_tensor(mSink, cutlass.Uint8))
+                sink_row = cutlass.select_(mSink.shape[0] > Int32(1), q_row, Int32(0))
                 s_u32 = _ld_global_nc_u16(
                     get_ptr_as_int64(
                         mSinkBytes,
-                        Int64(q_row) * Int64(mSink.stride[0]) * Int64(2) + Int64(head) * Int64(2),
+                        Int64(sink_row) * Int64(mSink.stride[0]) * Int64(2) + Int64(head) * Int64(2),
                     )
                 )
                 sink_sig = _sigmoid_f32(lse - u32_as_f32(s_u32 << Uint32(16)))
