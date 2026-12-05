@@ -42,7 +42,6 @@ stores unweighted per-route BF16 rows for the FP32 top-k sum.
 from __future__ import annotations
 
 from dataclasses import dataclass
-import math
 
 import cuda.bindings.driver as cuda
 import torch
@@ -54,7 +53,9 @@ from cutlass.cutlass_dsl import Float32, Int32, Int64, T, Uint32, Uint64, dsl_us
 from b12x._lib.intrinsics.packed import bfloat2_to_float2_scaled, pack_f32x2_to_bfloat2
 from b12x._lib.intrinsics.memory import (
     cp_async4_shared_global,
+    cp_async4_shared_global_l2hint,
     cp_async_u32_shared_global,
+    create_l2_evict_first_policy,
     get_ptr_as_int64,
     ld_global_nc_v4_u32,
     ld_shared_v2_u32,
@@ -78,8 +79,8 @@ from b12x.moe._shared.kernels.w4a16.prefill_a4_config import (
     a4_prefill_block_m,
     a4_prefill_enabled,
     a4_prefill_supported,
-    a4_prefill_terms,
-    a4_prefill_warps,
+    a4_prefill_terms as a4_prefill_terms,
+    a4_prefill_warps as a4_prefill_warps,
     tensors_overlap,
     validate_prequant_a4_inputs,
 )
@@ -148,6 +149,57 @@ def prmt_b32_reg(a: Uint32, b: Uint32, sel: Uint32, *, loc=None, ip=None) -> Uin
             loc=loc,
             ip=ip,
         )
+    )
+
+
+@dsl_user_op
+def _create_l2_evict_last_policy(*, loc=None, ip=None) -> Uint64:
+    """Create an L2 evict-last policy for producer-to-consumer handoff rows."""
+    return Uint64(
+        llvm.inline_asm(
+            T.i64(),
+            [],
+            "createpolicy.fractional.L2::evict_last.b64 $0, 1.0;",
+            "=l",
+            has_side_effects=True,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def _st_global_v4_u32_l2hint(
+    base_ptr: Int64,
+    v0: Uint32,
+    v1: Uint32,
+    v2: Uint32,
+    v3: Uint32,
+    cache_policy: Uint64,
+    *,
+    loc=None,
+    ip=None,
+):
+    """Store 128 bits (4 x uint32) to global memory with an L2 cache policy."""
+    llvm.inline_asm(
+        None,
+        [
+            Int64(base_ptr).ir_value(loc=loc, ip=ip),
+            Uint32(v0).ir_value(loc=loc, ip=ip),
+            Uint32(v1).ir_value(loc=loc, ip=ip),
+            Uint32(v2).ir_value(loc=loc, ip=ip),
+            Uint32(v3).ir_value(loc=loc, ip=ip),
+            Uint64(cache_policy).ir_value(loc=loc, ip=ip),
+        ],
+        "st.global.L2::cache_hint.v4.u32 [$0], {$1, $2, $3, $4}, $5;",
+        "l,r,r,r,r,l",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
     )
 
 
@@ -465,6 +517,13 @@ class A4PackedPrefillGemm:
         self.route_off = max(self.pipeline_bytes, self.block_m * EPI_ROW_BYTES)
         self.csf_bounds_off = self.route_off + self.route_bytes
         self.shared_bytes = self.csf_bounds_off + self.csf_bounds_bytes
+        self.disjoint_aux_copy = (
+            self.block_m == 64
+            and self.terms == 1
+            and self.threads == 256
+            and not self.csf_inline_scales
+            and (TILE_K // 16) * 4 * 4 == 64
+        )
 
     @property
     def __cache_key__(self) -> tuple[object, ...]:
@@ -553,16 +612,22 @@ class A4PackedPrefillGemm:
     # -- staging -------------------------------------------------------------------
 
     @cute.jit
-    def _copy_chunk(self, dst, src, n_tile, chunk):
+    def _copy_chunk(self, dst, src, n_tile, chunk, l2_policy=None):
         if cutlass.const_expr(self.fc1_half_slab):
             if n_tile * Int32(2) + (chunk & Int32(1)) < Int32(
                 self.intermediate_size // 64
             ):
-                cp_async4_shared_global(dst, src)
+                if cutlass.const_expr(l2_policy is not None):
+                    cp_async4_shared_global_l2hint(dst, src, l2_policy)
+                else:
+                    cp_async4_shared_global(dst, src)
             else:
                 st_shared_v4_u32(dst, Uint32(0), Uint32(0), Uint32(0), Uint32(0))
         else:
-            cp_async4_shared_global(dst, src)
+            if cutlass.const_expr(l2_policy is not None):
+                cp_async4_shared_global_l2hint(dst, src, l2_policy)
+            else:
+                cp_async4_shared_global(dst, src)
 
     @cute.jit
     def _csf_row_group(self, n_tile: Int32, rg_idx: Int32) -> Int32:
@@ -675,6 +740,19 @@ class A4PackedPrefillGemm:
         cute.arch.sync_threads()
 
     @cute.jit
+    def _gather_src_row(
+        self, route_base: Int32, row: Int32, live_routes: Int32
+    ) -> Int32:
+        """Map raw packed route id staged in SMEM to gather row (token for FC1, route for FC2)."""
+        raw_route = Int32(ld_shared_u32(route_base + (row << Int32(2))))
+        src_row = Int32(0)
+        if raw_route < live_routes:
+            src_row = raw_route
+            if cutlass.const_expr(self.fc1):
+                src_row = raw_route // Int32(self.top_k)
+        return src_row
+
+    @cute.jit
     def _issue(
         self,
         tid: Int32,
@@ -683,6 +761,8 @@ class A4PackedPrefillGemm:
         k_tile: Int32,
         a_desc,
         sf_desc,
+        aux_src: Int64,
+        aux_live: Int32,
         b_desc,
         s_src: Int64,
         s_dst: Int32,
@@ -695,22 +775,58 @@ class A4PackedPrefillGemm:
         csf_rg_local: Int32,
     ):
         """Stage one K64 slice of live activations, packed weights, and scales."""
-        for src, dst, live in a_desc:
-            if live != Int32(0):
-                cp_async4_shared_global(
-                    stage_base + dst, src + Int64(k_tile) * Int64(32)
+        l2_policy = None
+        if cutlass.const_expr(not self.fc1):
+            l2_policy = create_l2_evict_first_policy()
+        if cutlass.const_expr(self.disjoint_aux_copy):
+            aux_step = Int32(32)
+            if tid >= Int32(192):
+                aux_step = Int32((TILE_K // 16) * self.size_n)
+            elif tid >= Int32(128):
+                aux_step = Int32(4)
+            aux_ptr = aux_src + Int64(k_tile) * Int64(aux_step)
+            if tid < Int32(128):
+                if aux_live != Int32(0):
+                    cp_async4_shared_global(stage_base + (tid << Int32(4)), aux_ptr)
+            elif tid < Int32(192):
+                if aux_live != Int32(0):
+                    cp_async_u32_shared_global(
+                        stage_base
+                        + Int32(self.a_stage_bytes)
+                        + ((tid - Int32(128)) << Int32(2)),
+                        aux_ptr,
+                    )
+            else:
+                s_tid = tid - Int32(192)
+                self._copy_chunk(
+                    stage_base + Int32(self.s_off) + (s_tid << Int32(4)),
+                    aux_ptr,
+                    n_tile,
+                    (s_tid >> Int32(2)) & Int32(3),
+                    l2_policy=l2_policy,
                 )
-        for src, dst, live in sf_desc:
-            if live != Int32(0):
-                cp_async_u32_shared_global(
-                    stage_base + dst, src + Int64(k_tile) * Int64(4)
-                )
-        for src, dst, chunk in b_desc:
+        else:
+            for src, dst, live in a_desc:
+                if live != Int32(0):
+                    cp_async4_shared_global(
+                        stage_base + dst, src + Int64(k_tile) * Int64(32)
+                    )
+            for src, dst, live in sf_desc:
+                if live != Int32(0):
+                    cp_async_u32_shared_global(
+                        stage_base + dst, src + Int64(k_tile) * Int64(4)
+                    )
+        b_src, b_dst, b_chunk = b_desc
+        b_k_src = b_src + Int64(k_tile) * Int64(
+            (TILE_K // 16) * (self.size_n // 64) * 512
+        )
+        for i in cutlass.range_constexpr(512 // self.threads):
             self._copy_chunk(
-                stage_base + dst,
-                src + Int64(k_tile) * Int64((TILE_K // 16) * (self.size_n // 64) * 512),
+                stage_base + b_dst + Int32(i * 4096),
+                b_k_src + Int64(i * 2 * (self.size_n // 64) * 512),
                 n_tile,
-                chunk,
+                b_chunk,
+                l2_policy=l2_policy,
             )
         if cutlass.const_expr(self.csf_inline_scales):
             self._csf_stage(
@@ -726,13 +842,14 @@ class A4PackedPrefillGemm:
                 csf_sec,
                 csf_rg_local,
             )
-        else:
+        elif cutlass.const_expr(not self.disjoint_aux_copy):
             if tid < Int32((TILE_K // 16) * 4 * 4):
                 self._copy_chunk(
                     stage_base + s_dst,
                     s_src + Int64(k_tile) * Int64((TILE_K // 16) * self.size_n),
                     n_tile,
                     (tid >> Int32(2)) & Int32(3),
+                    l2_policy=l2_policy,
                 )
 
     # -- mainloop ------------------------------------------------------------------
@@ -753,6 +870,7 @@ class A4PackedPrefillGemm:
         slot: Int32,
         expert: Int32,
         n_tile: Int32,
+        live_routes: Int32,
         live_blocks: Int32,
         acc,
     ):
@@ -766,90 +884,128 @@ class A4PackedPrefillGemm:
         a_vecs_per_plane = self.block_m * 2
         a_vec_shift = 8 if self.block_m == 128 else 7
         sf_row_shift = 7 if self.block_m == 128 else 6
-        # A copies: (plane, row, 16-byte half) vectors and per-plane scale words,
-        # spread over the CTA's threads.
-        a_desc = []
-        for i in cutlass.range_constexpr(
-            (self.terms * a_vecs_per_plane + self.threads - 1) // self.threads
-        ):
-            idx = tid + Int32(i * self.threads)
-            plane = idx >> Int32(a_vec_shift)
-            row = (idx & Int32(a_vecs_per_plane - 1)) >> Int32(1)
-            vec = idx & Int32(1)
-            live = Int32(0)
-            if idx < Int32(self.terms * a_vecs_per_plane):
+        # A, SFA, and (when disjoint) expanded S copies spread over the CTA's threads.
+        a_desc = None
+        sf_desc = None
+        aux_src = Int64(0)
+        aux_live = Int32(0)
+        if cutlass.const_expr(self.disjoint_aux_copy):
+            # Disjoint warp roles (0..127 A, 128..191 SFA, 192..255 expanded S)
+            # collapse three loop-carried 64-bit GMEM pointers into one per thread.
+            if tid < Int32(128):
+                row = tid >> Int32(1)
+                vec = tid & Int32(1)
                 if row < live_rows:
-                    live = Int32(1)
-            src_row = Int32(ld_shared_u32(route_base + (row << Int32(2))))
-            elem = Int64(src_row) * Int64(self.size_k // 8) + Int64(vec * Int32(4))
-            src = get_ptr_as_int64(a_q, elem)
-            if cutlass.const_expr(self.terms == 2):
-                if plane != Int32(0):
-                    src = get_ptr_as_int64(a_q2, elem)
-            dst = (
-                plane * Int32(self.plane_stage_bytes)
-                + row * Int32(32)
-                + (vec << Int32(4))
-            )
-            a_desc.append((src, dst, live))
-        sf_desc = []
-        for i in cutlass.range_constexpr(
-            (self.terms * self.block_m + self.threads - 1) // self.threads
-        ):
-            # Offset so that one plane's scale words use the threads A leaves idle.
-            idx = (tid + Int32(i * self.threads + a_vecs_per_plane)) & Int32(
-                self.threads - 1
-            )
-            if cutlass.const_expr(self.terms * self.block_m > self.threads):
-                idx = tid + Int32(i * self.threads)
-            plane = idx >> Int32(sf_row_shift)
-            row = idx & Int32(self.block_m - 1)
-            live = Int32(0)
-            if idx < Int32(self.terms * self.block_m):
-                if row < live_rows:
-                    live = Int32(1)
-            src_row = Int32(ld_shared_u32(route_base + (row << Int32(2))))
-            elem = Int64(src_row) * Int64(self.size_k // 64)
-            src = get_ptr_as_int64(a_sf, elem)
-            if cutlass.const_expr(self.terms == 2):
-                if plane != Int32(0):
-                    src = get_ptr_as_int64(a_sf2, elem)
-            dst = (
-                plane * Int32(self.plane_stage_bytes)
-                + Int32(self.a_stage_bytes)
-                + (row << Int32(2))
-            )
-            sf_desc.append((src, dst, live))
-        # B copies: (K16 row, chunk slot, lane vector); the vector lands at slot
-        # (v ^ (k16 & 1)) so the fragment loads below are conflict free.
-        b_desc = []
-        for i in cutlass.range_constexpr(512 // self.threads):
-            idx = tid + Int32(i * self.threads)
-            b_k16 = idx >> Int32(7)
-            b_chunk = (idx >> Int32(5)) & Int32(3)
-            b_vec = idx & Int32(31)
-            src = get_ptr_as_int64(
-                weights_i32,
-                (
-                    (Int64(expert) * Int64(k16_rows) + Int64(b_k16)) * Int64(n64_chunks)
-                    + Int64(self._chunk_n64(n_tile, b_chunk))
+                    aux_live = Int32(1)
+                src_row = self._gather_src_row(route_base, row, live_routes)
+                aux_src = get_ptr_as_int64(
+                    a_q,
+                    Int64(src_row) * Int64(self.size_k // 8) + Int64(vec * Int32(4)),
                 )
-                * Int64(128)
-                + Int64(b_vec * Int32(4)),
+            elif tid < Int32(192):
+                row = tid - Int32(128)
+                if row < live_rows:
+                    aux_live = Int32(1)
+                src_row = self._gather_src_row(route_base, row, live_routes)
+                aux_src = get_ptr_as_int64(
+                    a_sf, Int64(src_row) * Int64(self.size_k // 64)
+                )
+            else:
+                s_tid = tid - Int32(192)
+                s_k16 = (s_tid >> Int32(4)) & Int32(3)
+                s_chunk = (s_tid >> Int32(2)) & Int32(3)
+                s_part = s_tid & Int32(3)
+                aux_src = get_ptr_as_int64(
+                    scales_u8,
+                    (Int64(expert) * Int64(k16_rows) + Int64(s_k16))
+                    * Int64(self.size_n)
+                    + Int64(self._chunk_n64(n_tile, s_chunk) * Int32(64))
+                    + Int64(s_part * Int32(16)),
+                )
+        else:
+            a_desc = []
+            for i in cutlass.range_constexpr(
+                (self.terms * a_vecs_per_plane + self.threads - 1) // self.threads
+            ):
+                idx = tid + Int32(i * self.threads)
+                plane = idx >> Int32(a_vec_shift)
+                row = (idx & Int32(a_vecs_per_plane - 1)) >> Int32(1)
+                vec = idx & Int32(1)
+                live = Int32(0)
+                if idx < Int32(self.terms * a_vecs_per_plane):
+                    if row < live_rows:
+                        live = Int32(1)
+                src_row = self._gather_src_row(route_base, row, live_routes)
+                elem = Int64(src_row) * Int64(self.size_k // 8) + Int64(vec * Int32(4))
+                src = get_ptr_as_int64(a_q, elem)
+                if cutlass.const_expr(self.terms == 2):
+                    if plane != Int32(0):
+                        src = get_ptr_as_int64(a_q2, elem)
+                dst = (
+                    plane * Int32(self.plane_stage_bytes)
+                    + row * Int32(32)
+                    + (vec << Int32(4))
+                )
+                a_desc.append((src, dst, live))
+            sf_desc = []
+            for i in cutlass.range_constexpr(
+                (self.terms * self.block_m + self.threads - 1) // self.threads
+            ):
+                # Offset so that one plane's scale words use the threads A leaves idle.
+                idx = (tid + Int32(i * self.threads + a_vecs_per_plane)) & Int32(
+                    self.threads - 1
+                )
+                if cutlass.const_expr(self.terms * self.block_m > self.threads):
+                    idx = tid + Int32(i * self.threads)
+                plane = idx >> Int32(sf_row_shift)
+                row = idx & Int32(self.block_m - 1)
+                live = Int32(0)
+                if idx < Int32(self.terms * self.block_m):
+                    if row < live_rows:
+                        live = Int32(1)
+                src_row = self._gather_src_row(route_base, row, live_routes)
+                elem = Int64(src_row) * Int64(self.size_k // 64)
+                src = get_ptr_as_int64(a_sf, elem)
+                if cutlass.const_expr(self.terms == 2):
+                    if plane != Int32(0):
+                        src = get_ptr_as_int64(a_sf2, elem)
+                dst = (
+                    plane * Int32(self.plane_stage_bytes)
+                    + Int32(self.a_stage_bytes)
+                    + (row << Int32(2))
+                )
+                sf_desc.append((src, dst, live))
+        # B copies: (K16 row, chunk slot, lane vector); the vector lands at slot
+        # (v ^ (k16 & 1)) so the fragment loads below are conflict free. For 8 warps
+        # (256 threads), the second copy (tid + 256) shifts k16 by +2 with unchanged
+        # (chunk, vec, k16 & 1), so _issue derives it via constant offsets.
+        b_k16 = tid >> Int32(7)
+        b_chunk = (tid >> Int32(5)) & Int32(3)
+        b_vec = tid & Int32(31)
+        b_src = get_ptr_as_int64(
+            weights_i32,
+            (
+                (Int64(expert) * Int64(k16_rows) + Int64(b_k16)) * Int64(n64_chunks)
+                + Int64(self._chunk_n64(n_tile, b_chunk))
             )
-            dst = (
-                Int32(self.b_off)
-                + ((b_k16 * Int32(4) + b_chunk) << Int32(9))
-                + ((b_vec ^ (b_k16 & Int32(1))) << Int32(4))
-            )
-            b_desc.append((src, dst, b_chunk))
+            * Int64(128)
+            + Int64(b_vec * Int32(4)),
+        )
+        b_dst = (
+            Int32(self.b_off)
+            + ((b_k16 * Int32(4) + b_chunk) << Int32(9))
+            + ((b_vec ^ (b_k16 & Int32(1))) << Int32(4))
+        )
+        b_desc = (b_src, b_dst, b_chunk)
         s_src = Int64(0)
         s_dst = Int32(0)
         csf_val_off = Int64(0)
         csf_base_word = Uint32(0)
         csf_sec = Int32(0)
         csf_rg_local = Int32(0)
-        if cutlass.const_expr(not self.csf_inline_scales):
+        if cutlass.const_expr(
+            not self.csf_inline_scales and not self.disjoint_aux_copy
+        ):
             s_k16 = (tid >> Int32(4)) & Int32(3)
             s_chunk = (tid >> Int32(2)) & Int32(3)
             s_part = tid & Int32(3)
@@ -864,7 +1020,7 @@ class A4PackedPrefillGemm:
                 + ((s_k16 * Int32(4) + s_chunk) << Int32(6))
                 + (s_part << Int32(4))
             )
-        else:
+        elif cutlass.const_expr(self.csf_inline_scales):
             self._csf_prefetch_bounds(scales_u8, smem_base, tid, expert, n_tile)
             csf_val_off = self.csf_block_reader.plane.group_value_offset(
                 scales_u8.iterator, coherent=self.csf_block_reader.coherent
@@ -943,6 +1099,8 @@ class A4PackedPrefillGemm:
                     Int32(p),
                     a_desc,
                     sf_desc,
+                    aux_src,
+                    aux_live,
                     b_desc,
                     s_src,
                     s_dst,
@@ -973,6 +1131,8 @@ class A4PackedPrefillGemm:
                     nxt,
                     a_desc,
                     sf_desc,
+                    aux_src,
+                    aux_live,
                     b_desc,
                     s_src,
                     s_dst,
@@ -1134,6 +1294,7 @@ class A4PackedPrefillGemm:
     ):
         self._stage_epilogue(acc, smem_base, lane, m_warp, slot, alpha)
         route_base = smem_base + Int32(self.route_off)
+        out_l2_policy = _create_l2_evict_last_policy()
         # A warp stores one 512-byte output row as 32 x 16 bytes.
         for i in cutlass.range_constexpr(self.block_m * 32 // self.threads):
             idx = tid + Int32(i * self.threads)
@@ -1147,7 +1308,9 @@ class A4PackedPrefillGemm:
                 dst = Int64(route) * Int64(self.hidden_size) + Int64(
                     n_tile * Int32(256) + (vec << Int32(3))
                 )
-                st_global_v4_u32(get_ptr_as_int64(out_bf16, dst), v0, v1, v2, v3)
+                _st_global_v4_u32_l2hint(
+                    get_ptr_as_int64(out_bf16, dst), v0, v1, v2, v3, out_l2_policy
+                )
 
     @cute.jit
     def _store_fc1(
@@ -1393,24 +1556,17 @@ class A4PackedPrefillGemm:
             n_tile = tile - block * Int32(self.n_tiles)
             expert = block_expert_ids[block].to(Int32)
             if expert >= Int32(0):
-                # Gather rows (token for FC1, route for FC2); live routes form a
-                # prefix of the block.
+                # Stage raw route ids once per tile; _mainloop maps them to gather
+                # rows and the epilogue reuses route_base without a second global load.
                 if tid < Int32(self.block_m):
                     route = packed_route_indices[block * Int32(self.block_m) + tid].to(
                         Int32
                     )
-                    src = Int32(0)
-                    if route < live_routes:
-                        src = route
-                        if cutlass.const_expr(self.fc1):
-                            src = route // Int32(self.top_k)
-                    st_shared_u32(route_base + (tid << Int32(2)), Uint32(src))
+                    st_shared_u32(route_base + (tid << Int32(2)), Uint32(route))
                 cute.arch.sync_threads()
                 live_blocks = Int32(0)
                 for probe in cutlass.range_constexpr(self.block_m // 16):
-                    r = packed_route_indices[
-                        block * Int32(self.block_m) + Int32(16 * probe)
-                    ].to(Int32)
+                    r = Int32(ld_shared_u32(route_base + Int32(16 * probe * 4)))
                     if r < live_routes:
                         live_blocks = Int32(probe + 1)
                 # alpha = g / f / a_gscale: the packed global scale carries 2**119 / f.
@@ -1441,17 +1597,11 @@ class A4PackedPrefillGemm:
                     slot,
                     expert,
                     n_tile,
+                    live_routes,
                     live_blocks,
                     acc,
                 )
                 cute.arch.cp_async_wait_group(0)
-                cute.arch.sync_threads()
-                # The epilogue reads route ids, not gather rows.
-                if tid < Int32(self.block_m):
-                    route = packed_route_indices[block * Int32(self.block_m) + tid].to(
-                        Int32
-                    )
-                    st_shared_u32(route_base + (tid << Int32(2)), Uint32(route))
                 cute.arch.sync_threads()
                 if cutlass.const_expr(self.fc1):
                     self._store_fc1(
@@ -1562,7 +1712,7 @@ def _compile_a4_kernels(
         int(intermediate_size),
         int(topk),
         bool(fast_math),
-        6,
+        9,
         int(terms),
         warps,
         swiglu_limit,
@@ -1629,7 +1779,7 @@ def _compile_a4_kernels(
                 Int32(1),
                 stream,
                 compile_spec=KernelCompileSpec.from_key(
-                    f"moe.w4a16.a4_prefill.{phase}", 6, key
+                    f"moe.w4a16.a4_prefill.{phase}", 9, key
                 ),
             )
         )
@@ -1734,6 +1884,7 @@ def compile_w4a16_a4_prefill(
             element_dtype="bf16",
             apply_topk_weights=True,
             route_ids_dtype=ids_dtype,
+            discard_input=True,
         )
         for ids_dtype in (torch.int32, torch.int64)
     }
@@ -1792,7 +1943,7 @@ def _carve_sizes(
     for size in sizes:
         offsets.append(offset)
         offset = (offset + size + 255) // 256 * 256
-    return tuple(zip(offsets, sizes)), offset
+    return tuple(zip(offsets, sizes, strict=True)), offset
 
 
 def a4_prefill_scratch_bytes(
