@@ -1414,7 +1414,8 @@ def test_v41_bf16_mg2_3buf_smem_and_schedule_invariants() -> None:
     l1 = make_smem_layout_mg(traits, mg_n_hg=1)
     assert l1.kv_bufs == 2
     assert l1.kv_smem_stride == 544
-    assert l1.mbar_bytes == 16
+    # DSV4.1 BF16 reserves 10 mbarriers (80 B): SWA/indexed full + empty pipelines.
+    assert l1.mbar_bytes == 80
     assert l1.total_bytes < SM120_SMEM_CARVEOUT_BYTES
     assert get_prefill_mg_shared_storage_cls(traits, mg_n_hg=1).size_in_bytes() == (
         l1.total_bytes

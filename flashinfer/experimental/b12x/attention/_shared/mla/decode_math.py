@@ -3732,6 +3732,7 @@ def s7_epilogue(
     barrier_id: cutlass.Constexpr = 0,
     coalesced_output: cutlass.Constexpr = False,
     streaming_output: cutlass.Constexpr = False,
+    contiguous_warp_dims: cutlass.Constexpr = False,
 ):
     """S7: normalized O + base-2 LSE epilogue. ``epilogue_mode`` (const_expr)
     selects the destination + normalizer convention; the (gid, d0) output-write
@@ -3821,11 +3822,18 @@ def s7_epilogue(
     for vc in cutlass.range_constexpr(n_v_chunks):
         for nt in cutlass.range_constexpr(nt_per_warp_xv):
             at = vc * nt_per_warp_xv + nt
-            d0 = (
-                Int32(vc) * Int32(v_chunk)
-                + (Int32(nt) * Int32(n_warps) + warp_id) * Int32(8)
-                + tid * Int32(2)
-            )
+            if cutlass.const_expr(contiguous_warp_dims):
+                d0 = (
+                    Int32(vc) * Int32(v_chunk)
+                    + (warp_id * Int32(nt_per_warp_xv) + Int32(nt)) * Int32(8)
+                    + tid * Int32(2)
+                )
+            else:
+                d0 = (
+                    Int32(vc) * Int32(v_chunk)
+                    + (Int32(nt) * Int32(n_warps) + warp_id) * Int32(8)
+                    + tid * Int32(2)
+                )
             if cutlass.const_expr(coalesced_output):
                 if cutlass.const_expr(streaming_output):
                     if lo_valid:
