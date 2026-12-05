@@ -744,6 +744,90 @@ class _AddLaunch:
                 )
 
 
+class _Add3Launch:
+    """Fused 3-input elementwise reduction with FP32 accumulation and one final round."""
+
+    def __init__(self, dtype_name: str) -> None:
+        self._dtype_name = dtype_name
+
+    @cute.jit
+    def __call__(
+        self,
+        dst_ptr: cute.Pointer,
+        a_ptr: cute.Pointer,
+        b_ptr: cute.Pointer,
+        c_ptr: cute.Pointer,
+        packs: Int64,
+        grid_x: Int32,
+        stream: cuda.CUstream,
+    ) -> None:
+        self.kernel(
+            _one_tensor(dst_ptr),
+            _one_tensor(a_ptr),
+            _one_tensor(b_ptr),
+            _one_tensor(c_ptr),
+            packs,
+        ).launch(
+            grid=(grid_x, 1, 1),
+            block=(_THREADS, 1, 1),
+            cluster=(1, 1, 1),
+            stream=stream,
+        )
+
+    @cute.kernel
+    def kernel(
+        self,
+        dst: cute.Tensor,
+        a_src: cute.Tensor,
+        b_src: cute.Tensor,
+        c_src: cute.Tensor,
+        packs: Int64,
+    ) -> None:
+        tidx, _, _ = cute.arch.thread_idx()
+        bidx, _, _ = cute.arch.block_idx()
+        gdim, _, _ = cute.arch.grid_dim()
+        idx = Int64(bidx) * Int64(_THREADS) + Int64(tidx)
+        step = Int64(gdim) * Int64(_THREADS)
+        while idx < packs:
+            if cutlass.const_expr(self._dtype_name == "fp32"):
+                elem0 = idx * Int64(4)
+                av = ld_global_v4_f32(get_ptr_as_int64(a_src, elem0))
+                bv = ld_global_v4_f32(get_ptr_as_int64(b_src, elem0))
+                cv = ld_global_v4_f32(get_ptr_as_int64(c_src, elem0))
+                st_global_v4_f32(
+                    get_ptr_as_int64(dst, elem0),
+                    (av[0] + bv[0]) + cv[0],
+                    (av[1] + bv[1]) + cv[1],
+                    (av[2] + bv[2]) + cv[2],
+                    (av[3] + bv[3]) + cv[3],
+                )
+            else:
+                elem0 = idx * Int64(8)
+                aw = ld_global_v4_u32(get_ptr_as_int64(a_src, elem0))
+                bw = ld_global_v4_u32(get_ptr_as_int64(b_src, elem0))
+                cw = ld_global_v4_u32(get_ptr_as_int64(c_src, elem0))
+                out = cute.make_rmem_tensor((4,), Uint32)
+                for word in cutlass.range_constexpr(4):
+                    if cutlass.const_expr(self._dtype_name == "bf16"):
+                        a0, a1 = _unpack_bf16x2(aw[word])
+                        b0, b1 = _unpack_bf16x2(bw[word])
+                        c0, c1 = _unpack_bf16x2(cw[word])
+                        out[word] = _pack_bf16x2((a0 + b0) + c0, (a1 + b1) + c1)
+                    else:
+                        a0, a1 = f16x2_to_f32x2(aw[word])
+                        b0, b1 = f16x2_to_f32x2(bw[word])
+                        c0, c1 = f16x2_to_f32x2(cw[word])
+                        out[word] = pack_f32x2_to_half2((a0 + b0) + c0, (a1 + b1) + c1)
+                st_global_v4_u32(
+                    get_ptr_as_int64(dst, elem0),
+                    out[0],
+                    out[1],
+                    out[2],
+                    out[3],
+                )
+            idx += step
+
+
 class _QuantLaunch:
     def __init__(self, codec: str) -> None:
         self._codec = codec
@@ -1309,6 +1393,23 @@ def _compiled_add(dtype_name: str, wait=False) -> Callable:
 
 
 @functools.cache
+def _compiled_add3(dtype_name: str) -> Callable:
+    dtype = _dtype_type(dtype_name)
+    launch = _Add3Launch(dtype_name)
+    return _compile(
+        "comm.pcie_dma.add3",
+        (dtype_name,),
+        launch,
+        _fake_ptr(dtype, 16),
+        _fake_ptr(dtype, 16),
+        _fake_ptr(dtype, 16),
+        _fake_ptr(dtype, 16),
+        Int64(1),
+        Int32(1),
+    )
+
+
+@functools.cache
 def _compiled_quant(codec: str) -> Callable:
     launch = _QuantLaunch(codec)
     return _compile(
@@ -1404,6 +1505,7 @@ class DmaLaunchers:
     wait_flag: Callable
     add: tuple[Callable, ...]
     wait_add: tuple[Callable, ...]
+    add3: tuple[Callable, ...] = ()
     quant: Callable | None = None
     dequant_store: Callable | None = None
     dequant_accum: Callable | None = None
@@ -1417,6 +1519,7 @@ class DmaLaunchers:
             self.wait_flag,
             self.add,
             self.wait_add,
+            self.add3,
             self.quant,
             self.dequant_store,
             self.dequant_accum,
@@ -1445,6 +1548,7 @@ def compile_launchers(*, world_size: int, wire_mode: str) -> DmaLaunchers:
         wait_flag=_compiled_flag(True),
         add=tuple(_compiled_add(dtype) for dtype in _DTYPES),
         wait_add=tuple(_compiled_add(dtype, True) for dtype in _DTYPES),
+        add3=tuple(_compiled_add3(dtype) for dtype in _DTYPES),
         quant=_compiled_quant(codec) if compressed else None,
         dequant_store=_compiled_dequant_store(codec) if compressed else None,
         dequant_accum=_compiled_dequant_accum(codec, int(world_size) - 1)
@@ -1457,6 +1561,52 @@ def compile_launchers(*, world_size: int, wire_mode: str) -> DmaLaunchers:
         if compressed
         else None,
     )
+
+
+def supports_stream_mem_ops(device_ordinal: int) -> bool:
+    """Return True when the CUDA device supports stream memory operations."""
+    rc, dev = cuda.cuDeviceGet(int(device_ordinal))
+    if rc != cuda.CUresult.CUDA_SUCCESS:
+        return False
+    rc, supported = cuda.cuDeviceGetAttribute(
+        cuda.CUdevice_attribute.CU_DEVICE_ATTRIBUTE_CAN_USE_STREAM_MEM_OPS_V1, dev
+    )
+    return rc == cuda.CUresult.CUDA_SUCCESS and int(supported) != 0
+
+
+def _memop_wait_eq_u32(addr: int, value: int) -> cuda.CUstreamBatchMemOpParams:
+    param = cuda.CUstreamBatchMemOpParams()
+    op = cuda.CUstreamBatchMemOpType.CU_STREAM_MEM_OP_WAIT_VALUE_32
+    param.operation = op
+    param.waitValue.operation = op
+    param.waitValue.address = int(addr)
+    param.waitValue.value = int(value)
+    param.waitValue.flags = int(cuda.CUstreamWaitValue_flags.CU_STREAM_WAIT_VALUE_EQ)
+    return param
+
+
+def _memop_write_u32(addr: int, value: int) -> cuda.CUstreamBatchMemOpParams:
+    param = cuda.CUstreamBatchMemOpParams()
+    op = cuda.CUstreamBatchMemOpType.CU_STREAM_MEM_OP_WRITE_VALUE_32
+    param.operation = op
+    param.writeValue.operation = op
+    param.writeValue.address = int(addr)
+    param.writeValue.value = int(value)
+    param.writeValue.flags = int(
+        cuda.CUstreamWriteValue_flags.CU_STREAM_WRITE_VALUE_DEFAULT
+    )
+    return param
+
+
+def _memop_barrier_sys() -> cuda.CUstreamBatchMemOpParams:
+    param = cuda.CUstreamBatchMemOpParams()
+    op = cuda.CUstreamBatchMemOpType.CU_STREAM_MEM_OP_BARRIER
+    param.operation = op
+    param.memoryBarrier.operation = op
+    param.memoryBarrier.flags = int(
+        cuda.CUstreamMemoryBarrier_flags.CU_STREAM_MEMORY_BARRIER_TYPE_SYS
+    )
+    return param
 
 
 class DmaKernels:
@@ -1479,6 +1629,31 @@ class DmaKernels:
     def dma_copy(self, dst_ptr: int, src_ptr: int, bytes_: int) -> None:
         stream = int(current_cuda_stream())
         self._ipc.cudaMemcpyAsync(int(dst_ptr), int(src_ptr), int(bytes_), stream)
+
+    def dma_memop_wait_reset(self, flag_ptrs: Sequence[int]) -> None:
+        """Wait for every local 32-bit flag to equal 1, fence at system scope, and reset to 0."""
+        ptrs = tuple(int(p) for p in flag_ptrs)
+        if not ptrs:
+            raise ValueError("dma_memop_wait_reset requires at least one flag address")
+        ops = [
+            *(_memop_wait_eq_u32(ptr, 1) for ptr in ptrs),
+            _memop_barrier_sys(),
+            *(_memop_write_u32(ptr, 0) for ptr in ptrs),
+        ]
+        if len(ops) > 255:
+            raise ValueError(
+                f"cuStreamBatchMemOp supports at most 255 ops, got {len(ops)}"
+            )
+        (status,) = cuda.cuStreamBatchMemOp(current_cuda_stream(), len(ops), ops, 0)
+        if status != cuda.CUresult.CUDA_SUCCESS:
+            raise RuntimeError(f"cuStreamBatchMemOp(wait_reset) failed: {status}")
+
+    def dma_memop_barrier_sys(self) -> None:
+        """Issue a system-scope stream memory barrier without occupying any SM."""
+        ops = [_memop_barrier_sys()]
+        (status,) = cuda.cuStreamBatchMemOp(current_cuda_stream(), 1, ops, 0)
+        if status != cuda.CUresult.CUDA_SUCCESS:
+            raise RuntimeError(f"cuStreamBatchMemOp(barrier_sys) failed: {status}")
 
     def dma_set_flag(self, peer_flag_ptr: int, counter_ptr: int) -> None:
         raw = self._require_launchers().set_flag
@@ -1523,6 +1698,37 @@ class DmaKernels:
             () if wait is None else tuple(_ptr(Uint32, p, 4) for p in wait),
             packs,
             grid,
+            current_cuda_stream(),
+        )
+
+    def dma_add3(
+        self,
+        dst_ptr: int,
+        a_ptr: int,
+        b_ptr: int,
+        c_ptr: int,
+        elems: int,
+        dtype_code: int,
+    ) -> None:
+        dtype_name = _DTYPES[int(dtype_code)]
+        dtype = _dtype_type(dtype_name)
+        elems_per_pack = 4 if dtype_name == "fp32" else 8
+        if int(elems) % elems_per_pack != 0:
+            raise ValueError(
+                f"DMA add requires elems divisible by {elems_per_pack} for {dtype_name}, got {elems}"
+            )
+        packs = int(elems) // elems_per_pack
+        launchers = self._require_launchers()
+        if not launchers.add3:
+            raise RuntimeError("DMA add3 launcher was not prepared")
+        raw = launchers.add3[int(dtype_code)]
+        raw(
+            _ptr(dtype, dst_ptr, 16),
+            _ptr(dtype, a_ptr, 16),
+            _ptr(dtype, b_ptr, 16),
+            _ptr(dtype, c_ptr, 16),
+            packs,
+            _grid_for_packs(packs),
             current_cuda_stream(),
         )
 

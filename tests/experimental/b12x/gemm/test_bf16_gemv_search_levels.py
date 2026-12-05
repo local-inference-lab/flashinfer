@@ -254,3 +254,22 @@ def test_large_n_prefill_exposes_tk128_tiles_and_validates_prefill_tile():
             GemvConfig(backend="prefill", prefill_tile=_PREFILL_TK128_TILES[0]),
             gb10,
         )
+
+
+@pytest.mark.parametrize(
+    "k,n", [(1536, 8192), (4096, 12288), (4096, 12448)]
+)
+@pytest.mark.parametrize("rows", [4, 5, 8, 16])
+def test_small_m_l2_resident_projections_exclude_hot_l2_torch(k, n, rows):
+    q = replace(query(), max_rows=rows, in_features=k, out_features=n)
+    default_choices = choices(q)
+    assert GemvConfig(backend="torch") not in default_choices
+    assert GemvConfig(backend="tc", split_k=1) in default_choices
+    assert GemvConfig(backend="torch") in choices(replace(q, autotune_effort="audit"))
+
+
+def test_vocab_and_large_m_keep_torch_eligible():
+    vocab_q = replace(query(), max_rows=8, in_features=4096, out_features=77440)
+    assert GemvConfig(backend="torch") in choices(vocab_q)
+    large_m_q = replace(query(), max_rows=20, in_features=4096, out_features=12448)
+    assert GemvConfig(backend="torch") in choices(large_m_q)

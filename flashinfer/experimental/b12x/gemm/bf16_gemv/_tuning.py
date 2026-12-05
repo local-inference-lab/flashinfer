@@ -213,7 +213,7 @@ def _tc_split_k_candidates(query, device=None):
     if n_blocks >= 32:
         cands.append(1)
     min_ctas = 16 if n_blocks < 8 else 32
-    if n_blocks < 256:
+    if n_blocks <= 256:
         for sk in TC_SPLIT_K_VALUES:
             if sk == 1:
                 continue
@@ -333,6 +333,22 @@ def _parameters(query, device):
         )
         else 0
     )
+    # On high-SM GPUs (>=128 SMs), a split_k whose grid barely spills past one
+    # full SM wave (e.g., 24 * 8 = 192 CTAs on 188 SMs -> 4-CTA wave-2 tail)
+    # suffers tail-wave latency and lower warp utilization when a clean 1-wave
+    # split_k (e.g., 24 * 5 = 120 CTAs, 8 warps/CTA) is available.
+    sparse_wave2_max_ctas = (
+        (device.sm_count * 5) // 4
+        if (
+            device is not None
+            and device.sm_count >= 128
+            and any(
+                min_dram_ctas <= n_blocks * sk <= device.sm_count
+                for sk in tc_splits
+            )
+        )
+        else 0
+    )
 
     prefill_large = (
         query.max_rows >= 24
@@ -356,13 +372,19 @@ def _parameters(query, device):
         # Large-N prefill projections (M >= 24, N >= 8192, K >= 1024) expose
         # compact tk=128 TMA configs alongside torch; smaller shapes prune the
         # legacy tk=64 prefill kernel outside audit. Likewise, for
-        # small-M decode shapes (M <= 16, N <= 4096) where single-launch
-        # TC-GEMV is eligible, hot-L2 benchmarking over-favors cuBLASLt
-        # two-kernel split-K which is slower in cold DRAM across 93 layers.
+        # small-M decode shapes (M <= 16, weight_bytes <= 128 MiB L2) where
+        # single-launch TC-GEMV is eligible, hot-L2 benchmarking over-favors
+        # cuBLASLt two-kernel split-K which is slower in cold DRAM across
+        # model layers (e.g., N=8192/12288/12448 projections fit in L2 when
+        # raced in isolation but stream from DRAM in live decode). Weights
+        # exceeding L2 (>128 MiB, e.g., lm_head) already race cold-DRAM.
         # At M >= 17 cuBLASLt TMA beats TC-GEMV even in cold DRAM.
         # Similarly, on >=128-SM GPUs, DRAM-bound weights (>=1 MiB) need at
         # least 96 CTAs to hide GDDR7 latency; hot-L2 tuning otherwise picks
         # under-occupied split_k (e.g. 48 CTAs for router N=384).
+        # Conversely, when n_blocks >= 96 (N >= 1536), split_k=1 already fills
+        # DRAM bandwidth in a single kernel launch without atomic partial
+        # reduction traffic, which hot-L2 tuning can otherwise lose to split_k>1.
         efficiency_predicates=(
             lambda choice: (
                 (choice["backend"] != "mma" or _mma_preferred(query))
@@ -381,12 +403,24 @@ def _parameters(query, device):
                     choice["backend"] == "torch"
                     and _tc_eligible(query)
                     and query.max_rows <= 16
-                    and query.out_features <= 4096
+                    and weight_bytes <= (128 << 20)
+                )
+                and not (
+                    choice["backend"] == "tc"
+                    and n_blocks >= 96
+                    and choice["split_k"] > 1
                 )
                 and not (
                     choice["backend"] == "tc"
                     and min_dram_ctas > 0
                     and n_blocks * choice["split_k"] < min_dram_ctas
+                )
+                and not (
+                    choice["backend"] == "tc"
+                    and sparse_wave2_max_ctas > 0
+                    and device.sm_count
+                    < n_blocks * choice["split_k"]
+                    < sparse_wave2_max_ctas
                 )
             ),
         ),
@@ -424,7 +458,7 @@ TUNING = TuningContract(
             when=FrozenMapping({"backend": "prefill"}),
         ),
     ),
-    candidate_contract_version=21,
+    candidate_contract_version=22,
     parameters=_parameters,
     materialize=lambda query, device, choice: GemvConfig(**dict(choice)),
 )

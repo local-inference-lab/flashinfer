@@ -47,6 +47,14 @@ from ._impl import (
     _b12x_mhc_pre_impl,
 )
 from ._ops import _bound as bound_op, post as post_op
+from ._fused_ar_nonlagged import (
+    NONLAGGED_AR_MHC_MAX_TOKENS,
+    NONLAGGED_AR_MHC_PARTIAL_COLS,
+    compile_nonlagged_allreduce_mhc,
+    nonlagged_ar_mhc_partials_shape,
+    nonlagged_ar_mhc_tile_and_splits,
+    supports_nonlagged_allreduce_mhc,
+)
 from ._split_lagged import (
     CLUSTER_AR_MHC_MAX_TOKENS,
     SPLIT_LAGGED_MAX_TOKENS,
@@ -108,19 +116,25 @@ __all__ = [
     "DEFAULT_BLOCK_K",
     "DEFAULT_BLOCK_H",
     "CLUSTER_AR_MHC_MAX_TOKENS",
+    "NONLAGGED_AR_MHC_MAX_TOKENS",
+    "NONLAGGED_AR_MHC_PARTIAL_COLS",
     "SPLIT_LAGGED_MAX_TOKENS",
     "bound_op",
     "cluster_allreduce_cluster_size",
     "cluster_allreduce_transport",
     "compile_cluster_allreduce_post_y_norm",
     "compile_cluster_post_y_norm",
+    "compile_nonlagged_allreduce_mhc",
     "compile_readonly_fn_sinkhorn",
+    "nonlagged_ar_mhc_partials_shape",
+    "nonlagged_ar_mhc_tile_and_splits",
     "oneshot_channel_sentinel_params",
     "post_op",
     "run_prepared",
     "split_lagged_cluster_size",
     "split_lagged_partials_shape",
     "supports_cluster_allreduce_post_y_norm",
+    "supports_nonlagged_allreduce_mhc",
     "supports_split_lagged",
     "is_supported",
 ]

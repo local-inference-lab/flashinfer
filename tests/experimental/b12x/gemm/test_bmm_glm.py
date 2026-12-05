@@ -11,7 +11,8 @@ from ..conftest import require_b12x
 
 
 @pytest.mark.parametrize(
-    "heads,rows", [(16, 1), (32, 2), (16, 33), (32, 65), (16, 4096), (32, 4096)]
+    "heads,rows",
+    [(16, 1), (32, 2), (16, 33), (32, 65), (16, 4096), (32, 4096), (64, 4096)],
 )
 @pytest.mark.parametrize("major", ["n", "k"])
 @pytest.mark.parametrize("scale_dtype", [torch.uint8, torch.float8_e8m0fnu])
