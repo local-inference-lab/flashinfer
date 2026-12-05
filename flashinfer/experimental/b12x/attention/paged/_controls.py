@@ -34,6 +34,7 @@ _NAMES = (
     "B12X_PAGED_DECODE_GRAPH_CHUNK_PAGES",
     "B12X_PAGED_DECODE_GRAPH_MIN_CHUNK_PAGES",
     "B12X_DEBUG_PAGED_POLICY",
+    "B12X_SELECTED_FORWARD_FP8",
 )
 _CURRENT: ContextVar[Mapping[str, str | None] | None] = ContextVar(
     "paged_controls", default=None
