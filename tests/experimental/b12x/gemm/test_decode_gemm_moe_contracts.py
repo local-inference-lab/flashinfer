@@ -868,3 +868,72 @@ def test_w4a8_coalesced_fc1_min_blocks_and_split_lagged_max_tokens():
     )
     assert SPLIT_LAGGED_MAX_TOKENS == 256
     assert split_lagged_partials_shape(256, 5120) == (256, 160, 32)
+
+
+@pytest.mark.parametrize("device", [RTX, GB10])
+@pytest.mark.parametrize("rows", [1, 2, 3, 4, 5])
+def test_mxfp8_narrow_m_exposes_tma_a16_candidates_under_default_effort(device, rows):
+    from b12x.gemm.blockscaled._tuning import BlockscaledQuery, TUNING
+
+    query = BlockscaledQuery(
+        recipe="mxfp8",
+        num_tokens=rows,
+        out_features=77440,
+        in_features=4096,
+        padded_in_features=4096,
+        source_contiguous=True,
+        autotune_effort="default",
+    )
+    choices = [cfg for _, cfg in TUNING.choices(query, device)]
+    tma_a16 = [
+        cfg
+        for cfg in choices
+        if cfg.mode == "a16" and cfg.a16_backend == "auto" and cfg.tile_m == 16
+    ]
+    assert tma_a16, f"expected tma_a16 candidates for MXFP8 M={rows}"
+    assert {(cfg.tile_n, cfg.tile_k, cfg.split_k) for cfg in tma_a16} >= {
+        (32, 256, 1),
+        (64, 256, 1),
+        (128, 256, 1),
+    }
+
+    # Effort "off" still keeps the existing tc_gemv default unchanged.
+    off_query = replace(query, autotune_effort="off")
+    off_default = TUNING.default_config(off_query, device)
+    assert off_default.mode == "a16"
+    assert off_default.a16_backend == "tc_gemv"
+
+
+@pytest.mark.parametrize("device", [RTX, GB10])
+@pytest.mark.parametrize("rows", [1, 3, 8])
+def test_nvfp4_wide_n_exposes_tma_a16_candidates_while_narrow_n_stays_tc_gemv(
+    device, rows
+):
+    from b12x.gemm.blockscaled._tuning import BlockscaledQuery, TUNING
+
+    wide_q = BlockscaledQuery(
+        recipe="nvfp4",
+        num_tokens=rows,
+        out_features=77440,
+        in_features=4096,
+        padded_in_features=4096,
+        source_contiguous=True,
+        autotune_effort="default",
+    )
+    wide_tma = [
+        cfg
+        for _, cfg in TUNING.choices(wide_q, device)
+        if cfg.mode == "a16" and cfg.a16_backend == "auto"
+    ]
+    assert {(cfg.tile_m, cfg.tile_n, cfg.tile_k, cfg.split_k) for cfg in wide_tma} == {
+        (16, 64, 256, 1),
+        (16, 128, 256, 1),
+    }
+
+    narrow_q = replace(wide_q, out_features=4096)
+    narrow_tma = [
+        cfg
+        for _, cfg in TUNING.choices(narrow_q, device)
+        if cfg.mode == "a16" and cfg.a16_backend == "auto"
+    ]
+    assert narrow_tma == []

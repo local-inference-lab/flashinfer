@@ -967,7 +967,7 @@ def _tuning_parameters(query, device):
                 )
             ):
                 return True
-            if 6 <= query.num_tokens <= 28:
+            if 1 <= query.num_tokens <= 28:
                 if parameters["mode"] == "a16" and parameters["a16_backend"] == "auto":
                     return (
                         parameters["tile_m"] == 16
@@ -993,7 +993,16 @@ def _tuning_parameters(query, device):
                     )
             return False
         if nvfp4_tc_gemv:
-            return parameters["mode"] != "a16" or parameters["a16_backend"] == "tc_gemv"
+            if parameters["mode"] != "a16" or parameters["a16_backend"] == "tc_gemv":
+                return True
+            if query.out_features >= 16384 and parameters["a16_backend"] == "auto":
+                return (
+                    parameters["tile_m"] == 16
+                    and parameters["tile_n"] in (64, 128)
+                    and parameters["tile_k"] == 256
+                    and parameters["split_k"] == 1
+                )
+            return False
         return True
 
     a16_backends = ("auto",)
@@ -1124,7 +1133,7 @@ TUNING = TuningContract(
     validate_query=_validate_query,
     validate_config=_validate_config,
     default_config=_default_config,
-    candidate_contract_version=65,
+    candidate_contract_version=66,
     knobs=(
         Knob(
             name="mode", values=("a16", "quantized"), binding=ParameterBinding.COMPILE
