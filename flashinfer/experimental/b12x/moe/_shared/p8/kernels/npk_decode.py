@@ -38,10 +38,6 @@ from b12x.moe._shared.kernels.w4a8_trellis_decode import (
 from b12x.moe._shared.kernels.trellis_ring import trellis128_pair_lane_geom
 
 
-#: Name the P8 dynamic kernel and the K5 funnel kernels import.
-packed_decode_npk2_to_e4m3x8 = packed_decode_npk_to_e4m3x8
-
-
 @cute.jit
 def _npk_decode_both(smem_base, base, ia, ib, s2, bits):
     """Decode one K16 window's E4M3x4 words for both n8 halves.
@@ -117,7 +113,11 @@ def w4a8_trellis_pair_words_rate_dispatch(
 
 @cute.jit
 def w4a8_trellis_task_lane_geom(lane, rate_code):
-    """Ring geometry for one task's runtime rate code."""
+    """Ring geometry for one task's 4-rate runtime rate code (0=k2, 1=p25, 2=k3, 3=k4).
+
+    Two-word funnel geometry covers only rate codes 0..3; K5 (rate_code=4) needs
+    three-word ring extraction and is rejected for ``per_expert_rates=True``.
+    """
 
     pair = trellis128_pair_lane_geom(lane, 0, 4)
     scalar2 = _w4a8_trellis_lane_geom(lane, 2)
@@ -135,7 +135,7 @@ def w4a8_trellis_task_lane_geom(lane, rate_code):
 
 @cute.jit
 def w4a8_trellis_task_tile_u32(rate_code):
-    """The stream tile width, in uint32 words, of a runtime rate code."""
+    """Stream tile width, in uint32 words, for a 4-rate runtime code (0=k2, 1=p25, 2=k3, 3=k4)."""
 
     width = Int32(24)
     if rate_code == Int32(0):
@@ -290,6 +290,10 @@ def packed_decode_npk_scalar_fast_to_e4m3x8(
     """Constant-rate K3/K4 procedural-NPK decode to E4M3x8 with shf.r.wrap."""
 
     bits = int(bits)
+    if bits not in (3, 4):
+        raise ValueError(
+            f"constant-rate fast scalar NPK decode supports K3/K4 only, got K{bits}"
+        )
     multiplier = f"{_TRELLIS_MCG:#010x}"
     mask = f"{_TRELLIS_MASK:#010x}"
     or_operand = f"{_TRELLIS_OR:#010x}"
@@ -366,6 +370,10 @@ def packed_decode_npk_scalar32_fast_to_e4m3x8(
     """32-bit-only constant-rate K3/K4 procedural-NPK decode to E4M3x8 (no 64-bit shr.u64)."""
 
     bits = int(bits)
+    if bits not in (3, 4):
+        raise ValueError(
+            f"constant-rate fast scalar NPK decode supports K3/K4 only, got K{bits}"
+        )
     multiplier = f"{_TRELLIS_MCG:#010x}"
     mask = f"{_TRELLIS_MASK:#010x}"
     or_operand = f"{_TRELLIS_OR:#010x}"
@@ -457,7 +465,12 @@ def w4a8_trellis_lane_geom_fixed_rate(lane, rate_code_const: cutlass.Constexpr[i
         return trellis128_pair_lane_geom(lane, 0, 4)
     if cutlass.const_expr(int(rate_code_const) == 2):
         return _w4a8_trellis_lane_geom(lane, 3)
-    return _w4a8_trellis_lane_geom(lane, 4)
+    if cutlass.const_expr(int(rate_code_const) == 3):
+        return _w4a8_trellis_lane_geom(lane, 4)
+    raise ValueError(
+        f"unsupported fixed-rate code {int(rate_code_const)!r}; "
+        "expected 0 (k2), 1 (p25), 2 (k3), or 3 (k4)"
+    )
 
 
 @cute.jit
@@ -518,12 +531,17 @@ def w4a8_trellis_decode_prefetched_fixed_rate(
         send_lo, send_hi = packed_decode_npk_scalar32_fast_to_e4m3x8(
             a1, b1, s2, s2_b, from_hi, 3
         )
-    else:
+    elif cutlass.const_expr(int(rate_code_const) == 3):
         own_lo, own_hi = packed_decode_npk_scalar32_fast_to_e4m3x8(
             a0, b0, s2, s2_b, from_hi, 4
         )
         send_lo, send_hi = packed_decode_npk_scalar32_fast_to_e4m3x8(
             a1, b1, s2, s2_b, from_hi, 4
+        )
+    else:
+        raise ValueError(
+            f"unsupported fixed-rate code {int(rate_code_const)!r}; "
+            "expected 0 (k2), 1 (p25), 2 (k3), or 3 (k4)"
         )
     peer_lo = Uint32(cute.arch.shuffle_sync_bfly(send_lo, offset=2))
     peer_hi = Uint32(cute.arch.shuffle_sync_bfly(send_hi, offset=2))
@@ -556,9 +574,14 @@ def w4a8_trellis_pair_words_fixed_rate(
     elif cutlass.const_expr(int(rate_code_const) == 2):
         e0_lo, e0_hi = packed_decode_npk_scalar_fast_to_e4m3x8(a0, b0, s2, 3)
         e1_lo, e1_hi = packed_decode_npk_scalar_fast_to_e4m3x8(a1, b1, s2, 3)
-    else:
+    elif cutlass.const_expr(int(rate_code_const) == 3):
         e0_lo, e0_hi = packed_decode_npk_scalar_fast_to_e4m3x8(a0, b0, s2, 4)
         e1_lo, e1_hi = packed_decode_npk_scalar_fast_to_e4m3x8(a1, b1, s2, 4)
+    else:
+        raise ValueError(
+            f"unsupported fixed-rate code {int(rate_code_const)!r}; "
+            "expected 0 (k2), 1 (p25), 2 (k3), or 3 (k4)"
+        )
     c = lane & Int32(3)
     own_lo, own_hi, send_lo, send_hi = e0_lo, e0_hi, e1_lo, e1_hi
     if c >= Int32(2):
@@ -653,7 +676,7 @@ def w4a8_trellis_task_pair_words(
     rate_code,
     allow_k4: cutlass.Constexpr[bool] = False,
 ):
-    """Decode one K32 B pair for one task's runtime rate code."""
+    """Decode one K32 B pair for one task's 4-rate runtime rate code (0=k2, 1=p25, 2=k3, 3=k4)."""
 
     return npk_pair_words_both_4rate(
         smem_base, lane, base0, base1, ia, ib, s2, rate_code

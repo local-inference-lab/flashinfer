@@ -48,6 +48,7 @@ from b12x.moe.fused_moe.trellismx_p8 import (
     verify_trellismx_p8_attachment,
 )
 from b12x.moe.fused_moe.trellismx_p8_runtime import (
+    GLM53_PER_EXPERT_SERVING_OPTIONS,
     IN_TREE_P8_PACKAGE,
     GLM53_SERVING_OPTIONS,
     P8_PROGRAM_FACTORY,
@@ -93,13 +94,9 @@ SERVING_RESOLVED = {
     "fc1_tile_n": 128,
     "fc1_pipeline_stages": 2,
     "fc1_warps": 4,
-    "fc1_warp_quant": False,
     "fc1_broadcast_a": True,
-    "fc1_a_swizzle_rotate": False,
-    "fc1_exact_staging": False,
     "prefill_chunk_tokens": 0,
     "grid_policy": True,
-    "tile_major_tasks": False,
     "compact_input_storage": False,
     "force_materialized": None,
     "mac_override": None,
@@ -124,7 +121,12 @@ def _resolved(runtime) -> dict:
 def test_options_default_to_the_serving_configuration() -> None:
     options = P8RuntimeOptions()
     assert options == GLM53_SERVING_OPTIONS
-    values = options.as_dict()
+    assert GLM53_PER_EXPERT_SERVING_OPTIONS == dataclasses.replace(
+        P8RuntimeOptions(),
+        compact_scale_storage=True,
+        compact_input_storage=True,
+    )
+    values = dataclasses.asdict(options)
     for name, value in {
         "down_remainder": "rp2",
         "down_remainder_phases": "both",
@@ -135,7 +137,6 @@ def test_options_default_to_the_serving_configuration() -> None:
         "fc1_tile_n": 128,
         "prefill_chunk_tokens": 0,
         "grid_policy": True,
-        "fc1_warp_quant": False,
         "fc1_broadcast_a": True,
         "deterministic_output": True,
         "force_materialized": None,
@@ -144,6 +145,71 @@ def test_options_default_to_the_serving_configuration() -> None:
         assert values[name] == value and type(values[name]) is type(value), name
     with pytest.raises(dataclasses.FrozenInstanceError):
         options.epi_par = False
+
+
+def test_program_spec_from_options() -> None:
+    """``P8ProgramSpec.from_options`` derives a rank-free spec from options."""
+
+    serving = P8ProgramSpec.from_options(
+        GLM53_PER_EXPERT_SERVING_OPTIONS,
+        rate_set=("k2", "p25", "k3", "k4"),
+        experts=288,
+        hidden=4096,
+        intermediate=512,
+        topk=8,
+    )
+    assert serving.rate_set == ("k2", "p25", "k3", "k4")
+    assert serving.trellis_bits == 4
+    assert serving.full_coupled is True
+    assert serving.scale_sandwich is False
+    assert serving.compact_input_storage is True
+    assert serving.p8_down_remainder is False
+    assert serving.p8_dx2_rowpack is True
+    assert serving.p8_input_rowpack is True
+    assert (
+        serving.rp2_direct_tile_m,
+        serving.rp2_stride,
+        serving.fc1_warps,
+        serving.fc1_pipeline_stages,
+    ) == (0, 192, 4, 2)
+
+    dx2_options = P8RuntimeOptions(
+        down_remainder="dx2",
+        down_remainder_phases="fc2",
+        small_m_scheduler=False,
+        prefill_chunk_tokens=128,
+        grouped_tile_m=64,
+        mac_override=96,
+    )
+    dx2_spec = P8ProgramSpec.from_options(
+        dx2_options,
+        rate_set=("k4",),
+        experts=4,
+        hidden=256,
+        intermediate=128,
+        full_coupled=False,
+        scale_sandwich=False,
+    )
+    assert dx2_spec.p8_down_remainder is True
+    assert dx2_spec.dx2_phases == "fc2"
+    assert dx2_spec.p8_dx2_rowpack is False
+    assert dx2_spec.p8_input_rowpack is False
+    assert dx2_spec.scale_sandwich is False
+    assert dx2_spec.grouped_tile_m == 64
+    assert dx2_spec.mac_override == 96
+
+    runtime = _stand_in_runtime(prefill_chunk_tokens=128)
+    assert runtime.program_spec == P8ProgramSpec.from_options(
+        runtime.options,
+        rate_set=runtime.rate_set,
+        experts=runtime.experts,
+        hidden=runtime.hidden,
+        intermediate=runtime.intermediate,
+        topk=runtime.topk,
+        swiglu_limit=runtime.swiglu_limit,
+        full_coupled=runtime.full_coupled,
+        scale_sandwich=runtime.scale_component is not None,
+    )
 
 
 @pytest.mark.parametrize(
@@ -618,6 +684,43 @@ def test_in_tree_backend_pins_every_p8_file() -> None:
         == backend.identity
     )
     assert "b12x#342" in backend.upstream and "Brandon M. Music" in backend.upstream
+
+
+def test_in_tree_backend_attach_reuses_fresh_digests_once(monkeypatch) -> None:
+    """First attach hashes all P8 files once; subsequent attaches re-read disk."""
+
+    from b12x.moe.fused_moe.trellismx_p8 import TrellisMxP8IncompatibleError
+    from b12x.moe.fused_moe.trellismx_p8_runtime import _in_tree_p8_backend_for_attach
+
+    in_tree_p8_backend.cache_clear()
+    read_count = 0
+    real_read_bytes = Path.read_bytes
+
+    def counting_read_bytes(self):
+        nonlocal read_count
+        read_count += 1
+        return real_read_bytes(self)
+
+    monkeypatch.setattr(Path, "read_bytes", counting_read_bytes)
+
+    backend, fresh = _in_tree_p8_backend_for_attach()
+    file_count = len(backend.files)
+    assert fresh == dict(backend.files)
+    assert read_count == file_count
+    backend.verify(digests=fresh)
+    assert read_count == file_count
+
+    backend_again, second = _in_tree_p8_backend_for_attach()
+    assert backend_again is backend and second is None
+    assert read_count == file_count
+    backend_again.verify(digests=second)
+    assert read_count == 2 * file_count
+
+    tampered = dict(fresh)
+    first_path = next(iter(tampered))
+    tampered[first_path] = "0" * 64
+    with pytest.raises(TrellisMxP8IncompatibleError, match="hashes to"):
+        backend.verify(digests=tampered)
 
 
 def test_compile_cache_closure_covers_the_p8_kernels() -> None:

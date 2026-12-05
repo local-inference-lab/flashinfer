@@ -87,20 +87,7 @@ IN_TREE_P8_UPSTREAM = (
 )
 
 
-@lru_cache(maxsize=1)
-def in_tree_p8_backend():
-    """The ``TrellisMxP8Backend`` declaring this package's P8 runtime.
-
-    It pins every file of ``b12x.moe._shared.p8`` by content, so its identity
-    changes whenever the P8 kernels or runtime do. The shared b12x helpers the
-    kernels import are part of the same installed package and are covered by
-    the compile cache's source closure. Computed once per process (b12x source
-    is process-immutable); ``attach_trellismx_p8_runtime`` hashes the files
-    again on every attach.
-    """
-
-    from b12x.moe.fused_moe.trellismx_p8 import TrellisMxP8Backend
-
+def _hash_in_tree_p8_files() -> tuple[Path, dict[str, str]]:
     import b12x.moe._shared.p8 as p8
 
     package_dir = Path(p8.__file__).resolve().parent
@@ -112,6 +99,25 @@ def in_tree_p8_backend():
         files[path.relative_to(root).as_posix()] = hashlib.sha256(
             path.read_bytes()
         ).hexdigest()
+    return root, files
+
+
+@lru_cache(maxsize=1)
+def in_tree_p8_backend():
+    """The ``TrellisMxP8Backend`` declaring this package's P8 runtime.
+
+    It pins every file of ``b12x.moe._shared.p8`` by content, so its identity
+    changes whenever the P8 kernels or runtime do. The shared b12x helpers the
+    kernels import are part of the same installed package and are covered by
+    the compile cache's source closure. Computed once per process (b12x source
+    is process-immutable); ``attach_trellismx_p8_runtime`` verifies every
+    attach against disk (reusing the freshly hashed digests when initializing
+    the declaration during the same attach).
+    """
+
+    from b12x.moe.fused_moe.trellismx_p8 import TrellisMxP8Backend
+
+    root, files = _hash_in_tree_p8_files()
     backend = TrellisMxP8Backend(
         package=IN_TREE_P8_PACKAGE, files=files, upstream=IN_TREE_P8_UPSTREAM
     )
@@ -121,3 +127,18 @@ def in_tree_p8_backend():
             f"package ({root})"
         )
     return backend
+
+
+def _in_tree_p8_backend_for_attach():
+    """Return ``(backend, fresh_digests)`` for ``attach_trellismx_p8_runtime``.
+
+    When ``in_tree_p8_backend`` misses its cache during this call, its file
+    digests were just read and SHA-256 hashed from disk, so ``backend.verify``
+    checks them without reading every file twice back-to-back. Subsequent
+    attaches get ``None`` and re-read and re-hash from disk.
+    """
+
+    misses_before = in_tree_p8_backend.cache_info().misses
+    backend = in_tree_p8_backend()
+    fresh = in_tree_p8_backend.cache_info().misses > misses_before
+    return backend, (dict(backend.files) if fresh else None)

@@ -102,15 +102,25 @@ def _compile_boundary(mode: str, m: int, device: torch.device):
     scales = torch.zeros(m, HIDDEN // 32, dtype=torch.uint8, device=device)
     values = torch.zeros(m, HIDDEN, dtype=torch.float16, device=device)
 
-    def args():
-        return (
-            from_dlpack(x, assumed_align=16),
-            from_dlpack(suh, assumed_align=16),
-            from_dlpack(payload, assumed_align=16),
-            from_dlpack(scales, assumed_align=16),
-            from_dlpack(values, assumed_align=16),
-            current_cuda_stream(),
-        )
+    if mode == "e4m3":
+
+        def args():
+            return (
+                from_dlpack(x, assumed_align=16),
+                from_dlpack(suh, assumed_align=16),
+                from_dlpack(payload, assumed_align=16),
+                from_dlpack(scales, assumed_align=16),
+                current_cuda_stream(),
+            )
+    else:
+
+        def args():
+            return (
+                from_dlpack(x, assumed_align=16),
+                from_dlpack(suh, assumed_align=16),
+                from_dlpack(values, assumed_align=16),
+                current_cuda_stream(),
+            )
 
     compiled = b12x_compile(TrellisMxFusedBoundary(HIDDEN, mode), *args())
     return compiled, args, x, suh, payload, scales, values
@@ -320,7 +330,6 @@ def test_fused_boundary_ds41_shapes(m: int) -> None:
     hidden = DS41_HIDDEN
     payload = torch.zeros(m, hidden, dtype=torch.uint8, device=device)
     scales = torch.zeros(m, hidden // 32, dtype=torch.uint8, device=device)
-    values = torch.zeros(m, hidden, dtype=torch.float16, device=device)
 
     def args():
         return (
@@ -328,7 +337,6 @@ def test_fused_boundary_ds41_shapes(m: int) -> None:
             from_dlpack(suh, assumed_align=16),
             from_dlpack(payload, assumed_align=16),
             from_dlpack(scales, assumed_align=16),
-            from_dlpack(values, assumed_align=16),
             current_cuda_stream(),
         )
 
@@ -637,13 +645,11 @@ def test_fused_input_boundary_subnormal_maxima_end_to_end() -> None:
     x_device, suh_device = x.to(device), suh.to(device)
     payload = torch.zeros(m, HIDDEN, dtype=torch.uint8, device=device)
     scales = torch.zeros(m, HIDDEN // 32, dtype=torch.uint8, device=device)
-    unused = torch.zeros(m, HIDDEN, dtype=torch.float16, device=device)
     args = (
         from_dlpack(x_device, assumed_align=16),
         from_dlpack(suh_device, assumed_align=16),
         from_dlpack(payload, assumed_align=16),
         from_dlpack(scales, assumed_align=16),
-        from_dlpack(unused, assumed_align=16),
         current_cuda_stream(),
     )
     b12x_compile(TrellisMxFusedBoundary(HIDDEN, "e4m3"), *args)(*args)
@@ -658,3 +664,234 @@ def test_fused_input_boundary_subnormal_maxima_end_to_end() -> None:
     assert 0 in codes and 127 in codes and any(0 < code < 127 for code in codes)
     assert torch.equal(scales.cpu(), want_scales)
     assert torch.equal(payload.cpu(), want_payload)
+
+
+def test_no_global_dummy_cache_and_launcher_cache_is_registered() -> None:
+    """No global CUDA dummy tensor dict exists, and _LAUNCHERS is registered."""
+
+    from b12x._lib import program_cache
+    from b12x._lib.compile_plan import ProgramKey
+    from b12x.moe._shared.kernels import trellismx_boundary_fused as fused
+    from b12x.moe.fused_moe._impl import clear_tp_moe_caches
+
+    assert not hasattr(fused, "_DUMMIES")
+    assert not hasattr(fused, "_scratch")
+    assert any(
+        cache is fused._LAUNCHERS for cache, _, _ in program_cache._MAPPING_CACHES
+    )
+
+    sentinel_key = ("test_sentinel", 512, "e4m3", 1, "cuda:0")
+    sentinel_program = ProgramKey("cute", "sentinel-hash", "test.sentinel")
+
+    class _DummyCarrier:
+        __b12x_programs__ = (sentinel_program,)
+
+    carrier = _DummyCarrier()
+    fused._LAUNCHERS[sentinel_key] = carrier
+    try:
+        assert sentinel_key in fused._LAUNCHERS
+        program_cache.evict_unretained(())
+        assert sentinel_key not in fused._LAUNCHERS
+
+        fused._LAUNCHERS[sentinel_key] = carrier
+        clear_tp_moe_caches()
+        assert sentinel_key not in fused._LAUNCHERS
+    finally:
+        fused._LAUNCHERS.pop(sentinel_key, None)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_fused_input_boundary_direct_out_views_match_default() -> None:
+    """Caller-owned output views avoid copies and match default output bit-for-bit."""
+
+    from b12x.moe._shared.kernels.trellismx_boundary_fused import (
+        fused_input_boundary_fp16,
+        fused_input_boundary_quantized,
+    )
+
+    device = torch.device("cuda")
+    m = 17
+    generator = torch.Generator(device="cpu").manual_seed(20261205)
+    x = (torch.randn(m, HIDDEN, generator=generator) * 0.25).to(torch.bfloat16).to(
+        device
+    )
+    suh = (torch.randn(HIDDEN, generator=generator) * 0.25 + 1.0).to(
+        torch.float16
+    ).to(device)
+
+    want_payload, want_scales = fused_input_boundary_quantized(
+        x, suh, hidden_size=HIDDEN
+    )
+    want_fp16 = fused_input_boundary_fp16(x, suh, hidden_size=HIDDEN)
+
+    # Slice views from larger flat buffers, matching workspace.packed_a_flat / scale_flat.
+    payload_arena = torch.full(((m + 4) * HIDDEN,), 0xA5, dtype=torch.uint8, device=device)
+    scale_arena = torch.full(
+        ((m + 4) * (HIDDEN // 32),), 0x5A, dtype=torch.uint8, device=device
+    )
+    payload_view = payload_arena[: m * HIDDEN].view(m, HIDDEN)
+    scale_view = scale_arena[: m * (HIDDEN // 32)].view(m, HIDDEN // 32)
+    fp16_out = torch.full((m, HIDDEN), float("nan"), dtype=torch.float16, device=device)
+
+    got_payload, got_scales = fused_input_boundary_quantized(
+        x,
+        suh,
+        hidden_size=HIDDEN,
+        out_payload=payload_view,
+        out_scales=scale_view,
+    )
+    got_fp16 = fused_input_boundary_fp16(x, suh, hidden_size=HIDDEN, out=fp16_out)
+    torch.cuda.synchronize()
+
+    assert got_payload.data_ptr() == payload_view.data_ptr()
+    assert got_scales.data_ptr() == scale_view.data_ptr()
+    assert got_fp16.data_ptr() == fp16_out.data_ptr()
+    assert torch.equal(got_payload, want_payload)
+    assert torch.equal(got_scales, want_scales)
+    assert torch.equal(got_fp16.view(torch.int16), want_fp16.view(torch.int16))
+    # Trailing arena bytes outside the slice must remain untouched.
+    assert bool((payload_arena[m * HIDDEN :] == 0xA5).all())
+    assert bool((scale_arena[m * (HIDDEN // 32) :] == 0x5A).all())
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("dtype", (torch.bfloat16, torch.float16, torch.float32))
+def test_fused_output_stage_direct_dtype_and_inplace_match_fp32_reference(
+    dtype: torch.dtype,
+) -> None:
+    """Direct BF16/FP16/FP32 loads and in-place out=reduced match CPU FP32 reference."""
+
+    from b12x.moe._shared.kernels.trellismx_boundary_fused import fused_output_stage
+
+    device = torch.device("cuda")
+    m = 17
+    generator = torch.Generator(device="cpu").manual_seed(20261206)
+    reduced_cpu = (torch.randn(m, HIDDEN, generator=generator) * 0.5).to(dtype)
+    svh_cpu = (torch.randn(HIDDEN, generator=generator) * 0.25 + 1.0).to(torch.float16)
+
+    expected = boundary.h512_normalized(
+        boundary.h128_normalized(reduced_cpu.to(torch.float32))
+        * svh_cpu.to(torch.float32)
+    ).to(dtype)
+
+    reduced = reduced_cpu.to(device)
+    svh = svh_cpu.to(device)
+
+    out_default = fused_output_stage(reduced, svh, hidden_size=HIDDEN)
+    out_buf = torch.empty_like(reduced)
+    out_direct = fused_output_stage(reduced, svh, hidden_size=HIDDEN, out=out_buf)
+    inplace = reduced.clone()
+    out_inplace = fused_output_stage(inplace, svh, hidden_size=HIDDEN, out=inplace)
+    torch.cuda.synchronize()
+
+    assert out_direct.data_ptr() == out_buf.data_ptr()
+    assert out_inplace.data_ptr() == inplace.data_ptr()
+    assert torch.equal(out_default.cpu().view(torch.uint8), expected.view(torch.uint8))
+    assert torch.equal(out_direct.cpu().view(torch.uint8), expected.view(torch.uint8))
+    assert torch.equal(out_inplace.cpu().view(torch.uint8), expected.view(torch.uint8))
+
+    # Partial aliasing (overlapping shifted slice) must be rejected.
+    backing = torch.zeros((m + 1, HIDDEN), dtype=dtype, device=device)
+    with pytest.raises(ValueError, match="partially alias"):
+        fused_output_stage(backing[:m], svh, hidden_size=HIDDEN, out=backing[1:])
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_fused_dispatch_helpers_cuda_graph_capture_and_replay() -> None:
+    """High-level fused input/output helpers capture cleanly with zero global scratch."""
+
+    from b12x.moe._shared.kernels.trellismx_boundary_fused import (
+        fused_input_boundary_fp16,
+        fused_input_boundary_quantized,
+        fused_output_stage,
+    )
+
+    device = torch.device("cuda")
+    m = 16
+    generator = torch.Generator(device="cpu").manual_seed(20261207)
+    x = (torch.randn(m, HIDDEN, generator=generator) * 0.25).to(torch.bfloat16).to(
+        device
+    )
+    suh = (torch.randn(HIDDEN, generator=generator) * 0.25 + 1.0).to(
+        torch.float16
+    ).to(device)
+    svh = (torch.randn(HIDDEN, generator=generator) * 0.25 + 1.0).to(
+        torch.float16
+    ).to(device)
+    reduced_src = (torch.randn(m, HIDDEN, generator=generator) * 0.5).to(
+        torch.bfloat16
+    ).to(device)
+
+    payload = torch.empty((m, HIDDEN), dtype=torch.uint8, device=device)
+    scales = torch.empty((m, HIDDEN // 32), dtype=torch.uint8, device=device)
+    values = torch.empty((m, HIDDEN), dtype=torch.float16, device=device)
+    reduced = reduced_src.clone()
+
+    # Eager warmup compiles the programs for m=16.
+    fused_input_boundary_quantized(
+        x, suh, hidden_size=HIDDEN, out_payload=payload, out_scales=scales
+    )
+    fused_input_boundary_fp16(x, suh, hidden_size=HIDDEN, out=values)
+    fused_output_stage(reduced, svh, hidden_size=HIDDEN, out=reduced)
+    torch.cuda.synchronize()
+    want_payload = payload.clone()
+    want_scales = scales.clone()
+    want_values = values.clone()
+    want_out = reduced.clone()
+
+    reduced.copy_(reduced_src)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        fused_input_boundary_quantized(
+            x, suh, hidden_size=HIDDEN, out_payload=payload, out_scales=scales
+        )
+        fused_input_boundary_fp16(x, suh, hidden_size=HIDDEN, out=values)
+        fused_output_stage(reduced, svh, hidden_size=HIDDEN, out=reduced)
+
+    payload.zero_()
+    scales.zero_()
+    values.zero_()
+    reduced.copy_(reduced_src)
+    graph.replay()
+    torch.cuda.synchronize()
+    assert torch.equal(payload, want_payload)
+    assert torch.equal(scales, want_scales)
+    assert torch.equal(values.view(torch.int16), want_values.view(torch.int16))
+    assert torch.equal(reduced.view(torch.uint8), want_out.view(torch.uint8))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_legacy_six_arg_smallm_signature_still_launches() -> None:
+    """The 6-arg signature used by TrellisMxSmallM ignores unused payload/scales."""
+
+    from b12x.moe._shared.kernels.trellismx_boundary_fused import (
+        fused_input_boundary_fp16,
+    )
+
+    device = torch.device("cuda")
+    m = 4
+    generator = torch.Generator(device="cpu").manual_seed(20261208)
+    x = (torch.randn(m, HIDDEN, generator=generator) * 0.25).to(torch.bfloat16).to(
+        device
+    )
+    suh = (torch.randn(1, HIDDEN, generator=generator) * 0.25 + 1.0).to(
+        torch.float16
+    ).to(device)
+    payload = torch.full((m, HIDDEN), 0x33, dtype=torch.uint8, device=device)
+    scales = torch.full((m, HIDDEN // 32), 0x77, dtype=torch.uint8, device=device)
+    values = torch.zeros((m, HIDDEN), dtype=torch.float16, device=device)
+
+    args = (
+        from_dlpack(x, assumed_align=16),
+        from_dlpack(suh, assumed_align=16),
+        from_dlpack(payload, assumed_align=16),
+        from_dlpack(scales, assumed_align=16),
+        from_dlpack(values, assumed_align=16),
+        current_cuda_stream(),
+    )
+    b12x_compile(TrellisMxFusedBoundary(HIDDEN, "fp16"), *args)(*args)
+    want = fused_input_boundary_fp16(x, suh.reshape(-1), hidden_size=HIDDEN)
+    torch.cuda.synchronize()
+    assert torch.equal(values.view(torch.int16), want.view(torch.int16))
+    assert bool((payload == 0x33).all())
+    assert bool((scales == 0x77).all())

@@ -11,7 +11,7 @@ setting; three are defined:
 - ``lut_fp16``: integer permutation followed by a piecewise-linear FP16 value
   law; defined for uniform K5/K6.
 - ``procedural_npk``: table-free integer decode to E4M3, defined for
-  K2/K3/K4. The same state law as ``mcg`` (multiplier ``0xCBAC1FED``, lop3
+  K2/K3/K4/K5. The same state law as ``mcg`` (multiplier ``0xCBAC1FED``, lop3
   mask/or, two added fp16 halves) plus an alpha-2 compander, converted to
   E4M3 instead of widened to fp16.
 
@@ -97,5 +97,5 @@ def validate_codebook_bits(codebook: str, bits: int) -> None:
         raise ValueError("lut_e4m3 is defined only for K2/K3/K4")
     if codebook == LUT_FP16 and bits not in (5, 6):
         raise ValueError("lut_fp16 is defined only for uniform K5/K6")
-    if codebook == PROCEDURAL_NPK and bits not in (2, 3, 4):
-        raise ValueError("procedural_npk is defined only for K2/K3/K4")
+    if codebook == PROCEDURAL_NPK and bits not in (2, 3, 4, 5):
+        raise ValueError("procedural_npk is defined only for K2/K3/K4/K5")

@@ -777,16 +777,24 @@ class TrellisMxBoundaryOps:
         return h512_normalized(value)
 
     def input_boundary_quantized(
-        self, x_bf16: torch.Tensor
+        self,
+        x_bf16: torch.Tensor,
+        *,
+        out_payload: torch.Tensor | None = None,
+        out_scales: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """The kernel's A operands: ``(payload uint8 [tokens,H], scales uint8)``.
 
-        On CUDA this is ONE fused kernel launch
-        (:mod:`b12x.moe._shared.kernels.trellismx_boundary_fused`), 9.7x faster
-        than the ~40-launch torch chain and byte-exact to that chain evaluated
-        on the CPU, which divides exactly as the kernel does (the CUDA chain
-        multiplies by reciprocals, so it can differ by an fp32 ulp). On CPU the
-        torch op is used, and it stays the test oracle.
+        On CUDA this runs as a single fused kernel launch
+        (:mod:`b12x.moe._shared.kernels.trellismx_boundary_fused`), avoiding
+        intermediate tensor materialization while staying byte-exact to the
+        reference torch chain evaluated on CPU (which uses IEEE division as the
+        kernel does; CUDA torch multiplies by reciprocals and can differ by an
+        fp32 ulp). On CPU the torch op is used, and it stays the test oracle.
+
+        When ``out_payload`` and/or ``out_scales`` are provided, the kernel
+        writes directly into those contiguous caller-owned views without
+        allocating temporary output tensors.
         """
 
         from b12x.moe._shared.kernels.trellismx_boundary_fused import (
@@ -794,7 +802,11 @@ class TrellisMxBoundaryOps:
         )
 
         return fused_input_boundary_quantized(
-            x_bf16, self.gate_up_suh, hidden_size=int(self.hidden_size)
+            x_bf16,
+            self.gate_up_suh,
+            hidden_size=int(self.hidden_size),
+            out_payload=out_payload,
+            out_scales=out_scales,
         )
 
     def input_boundary_fp16(self, x_bf16: torch.Tensor) -> torch.Tensor:

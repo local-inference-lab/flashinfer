@@ -245,22 +245,28 @@ class TrellisMxP8Backend:
             )
         return Path(next(iter(locations))).resolve()
 
-    def verify(self) -> None:
+    def verify(self, *, digests: Mapping[str, str] | None = None) -> None:
         """Read and hash every pinned file now; raise naming the first mismatch.
 
         Nothing is cached between calls, so a file replaced after one attach
-        (whatever its size or modification time) fails the next.
+        (whatever its size or modification time) fails the next. When
+        ``digests`` provides SHA-256 digests freshly computed during the same
+        attach, those entries are checked without re-reading disk; any path
+        absent from ``digests`` is read and hashed from disk.
         """
 
         root = self.root()
         for path, expected in self.files:
-            try:
-                data = (root / path).read_bytes()
-            except OSError as error:
-                raise TrellisMxP8IncompatibleError(
-                    f"P8 backend file {path!r} is missing under {root}"
-                ) from error
-            actual = hashlib.sha256(data).hexdigest()
+            if digests is not None and path in digests:
+                actual = digests[path]
+            else:
+                try:
+                    data = (root / path).read_bytes()
+                except OSError as error:
+                    raise TrellisMxP8IncompatibleError(
+                        f"P8 backend file {path!r} is missing under {root}"
+                    ) from error
+                actual = hashlib.sha256(data).hexdigest()
             if actual != expected:
                 raise TrellisMxP8IncompatibleError(
                     f"P8 backend file {path!r} hashes to {actual}, but the "
@@ -310,18 +316,24 @@ P8_OPTION_ATTRIBUTES = (
     "fc1_tile_n",
     "fc1_pipeline_stages",
     "fc1_warps",
-    "fc1_warp_quant",
     "fc1_broadcast_a",
-    "fc1_a_swizzle_rotate",
-    "fc1_exact_staging",
     "prefill_chunk_tokens",
     "grid_policy",
-    "tile_major_tasks",
     "compact_input_storage",
     "force_materialized",
     "mac_override",
 )
 _OPTION_TYPES = (bool, int, float, str, type(None))
+
+
+def _check_option_type(
+    name: str, value: object, *, error_cls: type[Exception], label: str
+) -> None:
+    if type(value) not in _OPTION_TYPES:
+        raise error_cls(
+            f"{label} {name} must be a bool, int, float, str or None; "
+            f"got {type(value).__name__}"
+        )
 
 
 @dataclass(frozen=True)
@@ -347,11 +359,7 @@ class TrellisMxP8Options:
                 f"{list(P8_OPTION_ATTRIBUTES)}"
             )
         for name, value in items.items():
-            if type(value) not in _OPTION_TYPES:
-                raise TypeError(
-                    f"P8 option {name} must be a bool, int, float, str or None; "
-                    f"got {type(value).__name__}"
-                )
+            _check_option_type(name, value, error_cls=TypeError, label="P8 option")
         object.__setattr__(self, "values", tuple(sorted(items.items())))
 
     @classmethod
@@ -361,10 +369,11 @@ class TrellisMxP8Options:
         values = {}
         for name in P8_OPTION_ATTRIBUTES:
             value = _attribute(runtime, name)
-            _require(
-                type(value) in _OPTION_TYPES,
-                f"the P8 runtime's {name} must be a bool, int, float, str or None; "
-                f"got {type(value).__name__}",
+            _check_option_type(
+                name,
+                value,
+                error_cls=TrellisMxP8IncompatibleError,
+                label="the P8 runtime's",
             )
             values[name] = value
         return cls(values)
@@ -1033,10 +1042,11 @@ def attach_trellismx_p8_runtime(
     device tensors once, so it must run outside CUDA graph capture.
     """
 
+    fresh_digests: Mapping[str, str] | None = None
     if backend is None:
-        from .trellismx_p8_runtime import in_tree_p8_backend
+        from .trellismx_p8_runtime import _in_tree_p8_backend_for_attach
 
-        backend = in_tree_p8_backend()
+        backend, fresh_digests = _in_tree_p8_backend_for_attach()
     if not isinstance(backend, TrellisMxP8Backend):
         raise TypeError("backend must be a TrellisMxP8Backend")
     record = _record(experts)
@@ -1050,7 +1060,7 @@ def attach_trellismx_p8_runtime(
         raise RuntimeError("attach a P8 runtime outside CUDA graph capture")
     _check_activation(experts)
 
-    backend.verify()
+    backend.verify(digests=fresh_digests)
     module_path = backend.relative_path(type(runtime).__module__)
     _require(
         module_path in dict(backend.files),

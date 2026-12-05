@@ -751,6 +751,87 @@ def test_execution_rejects_a_foreign_trellismx_codebook() -> None:
         )
 
 
+def test_validate_codebook_bits_procedural_npk_matches_npk_rates() -> None:
+    """``procedural_npk`` accepts K2..K5 (matching ``NPK_RATES``) and rejects outside."""
+
+    from b12x.moe._shared.kernels.npk_state_law import NPK_RATES
+    from b12x.moe._shared.trellis_codebooks import (
+        LUT_E4M3,
+        LUT_FP16,
+        PROCEDURAL_NPK,
+        validate_codebook_bits,
+    )
+
+    for bits in NPK_RATES:
+        validate_codebook_bits(PROCEDURAL_NPK, bits)
+    for bad_bits in (1, 6):
+        with pytest.raises(ValueError, match="procedural_npk"):
+            validate_codebook_bits(PROCEDURAL_NPK, bad_bits)
+
+    with pytest.raises(ValueError, match="lut_e4m3"):
+        validate_codebook_bits(LUT_E4M3, 5)
+    validate_codebook_bits(LUT_FP16, 5)
+    validate_codebook_bits(LUT_FP16, 6)
+
+    _, metadata = _sidecar(bits=4)
+    meta = TrellisMxMetadata.from_sidecar(
+        metadata,
+        num_experts=_E,
+        hidden_size=_H,
+        intermediate_size=_I,
+        top_k=_TOP_K,
+    )
+    source = TrellisSource(
+        config=meta.config(),
+        uniform_bits=5,
+        extent=meta.source().extent,
+        source_format="trellismx",
+    )
+    assert source.uniform_bits == 5
+
+
+def test_p8_per_expert_rates_reject_scalar_k5_and_allow_uniform_k5() -> None:
+    """Per-expert P8 kernels accept only the 4-rate set (K2/p25/K3/K4); K5 is uniform-only."""
+
+    from b12x.moe._shared.kernels.trellis_ring import (
+        TRELLIS_RATE_P25,
+        TrellisRateDescriptor,
+    )
+    from b12x.moe._shared.p8.kernels import (
+        fc2_k5_funnel,
+        grouped_fc2_grid376,
+        npk_decode,
+        p8_small_m,
+        route_hoist_prefill,
+    )
+
+    assert not hasattr(npk_decode, "packed_decode_npk2_to_e4m3x8")
+
+    constructors = (
+        p8_small_m.P8SmallMPhase2Kernel,
+        fc2_k5_funnel.P8SmallMPhase2Kernel,
+        route_hoist_prefill.P8CoupledPrefillFC1Kernel,
+        grouped_fc2_grid376.P8CoupledPrefillFC2Kernel,
+    )
+    for cls in constructors:
+        # Uniform K5 is supported.
+        uniform_k5 = cls(trellis_bits=5, per_expert_rates=False)
+        assert uniform_k5.trellis_symbol_bits == 5
+        assert uniform_k5.per_expert_rates is False
+
+        # Per-expert mode supports K2/p25/K3/K4 max-rate descriptors.
+        per_expert_k4 = cls(trellis_bits=4, per_expert_rates=True)
+        assert per_expert_k4.per_expert_rates is True
+        per_expert_p25 = cls(trellis_bits=TRELLIS_RATE_P25, per_expert_rates=True)
+        assert per_expert_p25.per_expert_rates is True
+
+        # Per-expert mode fails closed on scalar K5 (int or descriptor).
+        with pytest.raises(ValueError, match="K5"):
+            cls(trellis_bits=5, per_expert_rates=True)
+        with pytest.raises(ValueError, match="K5"):
+            cls(trellis_bits=TrellisRateDescriptor.scalar(5), per_expert_rates=True)
+
+
 # --------------------------------------------------------------------------- #
 # CSF: lossless storage expansion, byte-exact round trip
 # --------------------------------------------------------------------------- #

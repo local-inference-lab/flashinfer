@@ -1,10 +1,10 @@
 """Fused TrellisMX boundary kernels: one launch for the whole input stage.
 
 The reference input stage is ``bf16 -> cvt.rn fp16 -> H512 -> * gate_up_suh ->
-H128 -> E4M3/UE8M0-k32``. As torch ops it is ~40 small kernel launches per call
-(~153 us, flat in m); the same arithmetic fits in one CTA per
-token, so this module implements it as a single launch with two output modes
-selected at launch:
+H128 -> E4M3/UE8M0-k32``. As torch ops it requires many small kernel launches
+with intermediate tensor materialization; the same arithmetic fits in one CTA
+per 512-element chunk, so this module implements it as a single launch with two
+output modes selected at launch:
 
 * ``mode="e4m3"`` -- the E4M3 payload (native K32 permutation) plus the UE8M0
   K32 scale bytes, byte-exact to
@@ -15,7 +15,9 @@ selected at launch:
   ``input_boundary(...).to(torch.float16)``, for the unquantized small-M arm.
 
 ``fused_output_stage`` is the second kernel: ``outer_h512(down_svh *
-h128(reduced))``, bit-exact to the same composition of the torch ops.
+h128(reduced))``, bit-exact to the same composition of the torch ops, loading
+BF16/FP16/FP32 inputs directly and supporting race-free in-place writes into
+``out`` (including ``out is reduced``).
 
 Ordering and rounding belong to the format: FP32 continuity between the H512
 and the quantizer, and one correctly-rounded ``div.rn.f32`` by the float32
@@ -32,6 +34,8 @@ from cutlass import Int32, Uint8, Uint32
 from cutlass._mlir.dialects import llvm
 from cutlass.cutlass_dsl import T, dsl_user_op
 
+from b12x._lib.program_cache import register_program_cache
+
 # The reference ops the kernels below reproduce byte for byte.
 from b12x.moe._shared.kernels.trellismx_boundary import (
     K32_PERMUTATION,
@@ -43,15 +47,16 @@ __all__ = [
     "BOUNDARY_KERNEL_VERSION",
     "TrellisMxFusedBoundary",
     "TrellisMxFusedOutputStage",
+    "clear_boundary_launcher_cache",
     "fused_input_boundary_quantized",
     "fused_input_boundary_fp16",
     "fused_output_stage",
 ]
 
-#: Compile identity of the input-stage kernel. 4: exactly two modes (``e4m3``,
-#: ``fp16``), and the K32 quantizer's exponent is exact and UE8M0-clamped for
-#: every finite block maximum. 2: one CTA per 512-value chunk.
-BOUNDARY_KERNEL_VERSION = 4
+#: Compile identity of the boundary kernels. 5: mode-specific minimal kernel
+#: signatures (no unused dummy operands) and direct BF16/FP16/FP32 input loads
+#: in the output stage.
+BOUNDARY_KERNEL_VERSION = 5
 
 _THREADS = 128
 #: Values one CTA owns: one H512 block, one `* gate_up_suh` window and one
@@ -339,6 +344,39 @@ def _quantize_k32_chunk(buf, payload, scales, bidx: Int32, cidx: Int32, tid: Int
                 )
 
 
+@cute.jit
+def _load_and_transform_chunk(
+    buf,
+    x,
+    suh,
+    hidden: cutlass.Constexpr,
+    bidx: Int32,
+    cidx: Int32,
+    tid: Int32,
+):
+    """Load one 512-value chunk and run ``bf16 -> fp16 -> H512 -> * suh -> H128``."""
+
+    offset = cidx * Int32(_CHUNK)
+    # `suh` is [hidden] from the reference op and [1, hidden] from the
+    # small-M arm's plan; both are the same flat vector.
+    suh_flat = cute.make_tensor(
+        suh.iterator, cute.make_layout((hidden,), stride=(1,))
+    )
+    for i in cutlass.range_constexpr(_CHUNK // _THREADS):
+        j = tid + Int32(i * _THREADS)
+        buf[j] = cutlass.Float32(cutlass.Float16(x[bidx, offset + j]))
+    cute.arch.sync_threads()
+    # H512, then `* gate_up_suh` and the H128: all three are block-local to
+    # the 512 values this CTA owns, so the chunk never leaves the CTA.
+    _hadamard_shared(buf, _CHUNK, _CHUNK, tid)
+    for i in cutlass.range_constexpr(_CHUNK // _THREADS):
+        j = tid + Int32(i * _THREADS)
+        buf[j] = _mul_rn_f32(buf[j], cutlass.Float32(suh_flat[offset + j]))
+    # The H128's first stage pairs values two threads wrote.
+    cute.arch.sync_threads()
+    _hadamard_shared(buf, _CHUNK, 128, tid)
+
+
 class TrellisMxFusedBoundary:
     """Input stage: bf16 x [tokens, hidden] -> E4M3/UE8M0 or FP16 operands."""
 
@@ -354,56 +392,81 @@ class TrellisMxFusedBoundary:
         self.version = BOUNDARY_KERNEL_VERSION
 
     @cute.jit
-    def __call__(self, x, suh, payload, scales, values, stream):
+    def __call__(self, x, suh, out0, out1, out2=None, stream=None):
         tokens = cute.size(x, 0)
         chunks = self.hidden // _CHUNK
         # Grid: one CTA per (token, 512-value chunk), so each token launches
         # hidden // 512 CTAs and decode sizes keep the GPU occupied.
-        self.kernel(x, suh, payload, scales, values).launch(
-            grid=(tokens, chunks, 1),
-            block=[_THREADS, 1, 1],
-            stream=stream,
-        )
+        # Mode-specific kernels accept only live output operands:
+        #   - mode="e4m3": (x, suh, payload, scales, stream)
+        #   - mode="fp16": (x, suh, values, stream)
+        # The 6-argument (x, suh, payload, scales, values, stream) signature is
+        # also accepted for callers that bind a shared scratch bundle, without
+        # passing unused operands to the device kernel.
+        if cutlass.const_expr(self.mode == "fp16"):
+            if cutlass.const_expr(stream is not None):
+                self.kernel_fp16(x, suh, out2).launch(
+                    grid=(tokens, chunks, 1),
+                    block=[_THREADS, 1, 1],
+                    stream=stream,
+                )
+            else:
+                self.kernel_fp16(x, suh, out0).launch(
+                    grid=(tokens, chunks, 1),
+                    block=[_THREADS, 1, 1],
+                    stream=out1,
+                )
+        else:
+            if cutlass.const_expr(stream is not None):
+                self.kernel_e4m3(x, suh, out0, out1).launch(
+                    grid=(tokens, chunks, 1),
+                    block=[_THREADS, 1, 1],
+                    stream=stream,
+                )
+            else:
+                self.kernel_e4m3(x, suh, out0, out1).launch(
+                    grid=(tokens, chunks, 1),
+                    block=[_THREADS, 1, 1],
+                    stream=out2,
+                )
 
     @cute.kernel
-    def kernel(self, x, suh, payload, scales, values):
+    def kernel_e4m3(self, x, suh, payload, scales):
         tidx, _, _ = cute.arch.thread_idx()
         bidx, cidx, _ = cute.arch.block_idx()
         tid = Int32(tidx)
-        offset = Int32(cidx) * Int32(_CHUNK)
-        # `suh` is [hidden] from the reference op and [1, hidden] from the
-        # small-M arm's plan; both are the same flat vector.
-        suh_flat = cute.make_tensor(
-            suh.iterator, cute.make_layout((self.hidden,), stride=(1,))
-        )
         smem = cutlass.utils.SmemAllocator()
         buf = smem.allocate_tensor(
             cutlass.Float32, cute.make_layout(_CHUNK), byte_alignment=16
         )
+        _load_and_transform_chunk(buf, x, suh, self.hidden, Int32(bidx), Int32(cidx), tid)
+        _quantize_k32_chunk(buf, payload, scales, bidx, Int32(cidx), tid)
+
+    @cute.kernel
+    def kernel_fp16(self, x, suh, values):
+        tidx, _, _ = cute.arch.thread_idx()
+        bidx, cidx, _ = cute.arch.block_idx()
+        tid = Int32(tidx)
+        offset = Int32(cidx) * Int32(_CHUNK)
+        smem = cutlass.utils.SmemAllocator()
+        buf = smem.allocate_tensor(
+            cutlass.Float32, cute.make_layout(_CHUNK), byte_alignment=16
+        )
+        _load_and_transform_chunk(buf, x, suh, self.hidden, Int32(bidx), Int32(cidx), tid)
         for i in cutlass.range_constexpr(_CHUNK // _THREADS):
             j = tid + Int32(i * _THREADS)
-            buf[j] = cutlass.Float32(cutlass.Float16(x[bidx, offset + j]))
-        cute.arch.sync_threads()
-        # H512, then `* gate_up_suh` and the H128: all three are block-local to
-        # the 512 values this CTA owns, so the chunk never leaves the CTA.
-        _hadamard_shared(buf, _CHUNK, _CHUNK, tid)
-        for i in cutlass.range_constexpr(_CHUNK // _THREADS):
-            j = tid + Int32(i * _THREADS)
-            buf[j] = _mul_rn_f32(buf[j], cutlass.Float32(suh_flat[offset + j]))
-        # The H128's first stage pairs values two threads wrote.
-        cute.arch.sync_threads()
-        _hadamard_shared(buf, _CHUNK, 128, tid)
-        # Exactly one output per mode: FP16 values or the E4M3/UE8M0 operands.
-        if cutlass.const_expr(self.mode == "fp16"):
-            for i in cutlass.range_constexpr(_CHUNK // _THREADS):
-                j = tid + Int32(i * _THREADS)
-                values[bidx, offset + j] = cutlass.Float16(buf[j])
-        else:
-            _quantize_k32_chunk(buf, payload, scales, bidx, Int32(cidx), tid)
+            values[bidx, offset + j] = cutlass.Float16(buf[j])
 
 
 class TrellisMxFusedOutputStage:
-    """Output stage: reduced [tokens, hidden] -> outer_h512(down_svh * h128)."""
+    """Output stage: reduced [tokens, hidden] -> outer_h512(down_svh * h128).
+
+    Each CTA owns a disjoint ``(token, 512-element chunk)`` slice, loads the
+    entire chunk into shared memory before the first ``sync_threads()``, and
+    only writes ``out`` after the final Hadamard barrier. In-place execution
+    (``out is reduced`` with matching shape, stride, and dtype) is therefore
+    race-free.
+    """
 
     def __init__(self, hidden: int, output_dtype: str = "bf16"):
         if hidden % 512:
@@ -414,6 +477,7 @@ class TrellisMxFusedOutputStage:
             )
         self.hidden = int(hidden)
         self.output_dtype = str(output_dtype)
+        self.version = BOUNDARY_KERNEL_VERSION
 
     @cute.jit
     def __call__(self, reduced, down_svh, out, stream):
@@ -439,9 +503,11 @@ class TrellisMxFusedOutputStage:
         buf = smem.allocate_tensor(
             cutlass.Float32, cute.make_layout(_CHUNK), byte_alignment=16
         )
+        # Widen BF16/FP16/FP32 inputs in registers so callers avoid a separate
+        # pre-cast buffer allocation and copy.
         for i in cutlass.range_constexpr(_CHUNK // _THREADS):
             j = tid + Int32(i * _THREADS)
-            buf[j] = reduced[bidx, offset + j]
+            buf[j] = cutlass.Float32(reduced[bidx, offset + j])
         # H128, then `* down_svh`, then the outer H512 over the same chunk.
         # Each Hadamard's first stage pairs values two threads wrote, so a
         # barrier closes every producer before it.
@@ -467,9 +533,8 @@ class TrellisMxFusedOutputStage:
 #
 # The fused kernels are compiled per (hidden, mode, tokens, device) because the
 # token count is a traced shape, and the first call for a key is made eagerly so
-# a later call inside a CUDA graph finds a compiled program (the same rule the
-# reference op's permutation cache follows). The torch reference stays the CPU
-# path and the test oracle.
+# a later call inside a CUDA graph finds a compiled program. The torch reference
+# stays the CPU path and the test oracle.
 # ---------------------------------------------------------------------------
 
 
@@ -480,10 +545,13 @@ def _stream():
 
 
 _LAUNCHERS: dict[tuple, object] = {}
-#: Zero-filled scratch for the operand the selected mode does not write. One
-#: buffer per shape is enough: nothing reads it, and a per-call allocation
-#: would add a launch inside a captured region.
-_DUMMIES: dict[tuple, torch.Tensor] = {}
+register_program_cache(_LAUNCHERS)
+
+
+def clear_boundary_launcher_cache() -> None:
+    """Clear compiled boundary kernel launchers cached in this module."""
+
+    _LAUNCHERS.clear()
 
 
 def _planning() -> bool:
@@ -494,43 +562,71 @@ def _planning() -> bool:
     return planning()
 
 
+def _cutlass_float_type(dtype: torch.dtype, *, role: str):
+    cutlass_type = {
+        torch.bfloat16: cutlass.BFloat16,
+        torch.float16: cutlass.Float16,
+        torch.float32: cutlass.Float32,
+    }.get(dtype)
+    if cutlass_type is None:
+        raise ValueError(f"unsupported {role} dtype {dtype}; expected bf16/fp16/fp32")
+    return cutlass_type
+
+
 def _compile_input(hidden: int, mode: str, m: int, device: torch.device):
+    if mode not in ("e4m3", "fp16"):
+        raise ValueError(f"unsupported mode {mode!r}; expected 'e4m3' or 'fp16'")
     key = (hidden, mode, m, str(device))
     compiled = _LAUNCHERS.get(key)
     if compiled is not None:
         return compiled
-    import cutlass
     from cutlass.cute.runtime import make_fake_compact_tensor
 
     from b12x._lib.compiler import compile as b12x_compile
     from b12x._lib.utils.device import current_cuda_stream
 
     # Fake compact tensors, never CUDA allocations: preparation's discovery
-    # compiles this in workers that reject CUDA
+    # compiles this in workers that reject CUDA.
     row_major = (1, 0)
+    x_fake = make_fake_compact_tensor(
+        cutlass.BFloat16, (m, hidden), stride_order=row_major, assumed_align=16
+    )
+    suh_fake = make_fake_compact_tensor(cutlass.Float16, (hidden,), assumed_align=16)
     # The scope pins the target the program is compiled for: the boundary is
     # specialized per (hidden, mode, m) and launches on that device's stream.
     with torch.cuda.device(device):
-        compiled = b12x_compile(
-            TrellisMxFusedBoundary(hidden, mode),
-            make_fake_compact_tensor(
-                cutlass.BFloat16, (m, hidden), stride_order=row_major, assumed_align=16
-            ),
-            make_fake_compact_tensor(cutlass.Float16, (hidden,), assumed_align=16),
-            make_fake_compact_tensor(
-                cutlass.Uint8, (m, hidden), stride_order=row_major, assumed_align=16
-            ),
-            make_fake_compact_tensor(
-                cutlass.Uint8,
-                (m, hidden // 32),
-                stride_order=row_major,
-                assumed_align=16,
-            ),
-            make_fake_compact_tensor(
-                cutlass.Float16, (m, hidden), stride_order=row_major, assumed_align=16
-            ),
-            current_cuda_stream(),
-        )
+        if mode == "e4m3":
+            compiled = b12x_compile(
+                TrellisMxFusedBoundary(hidden, "e4m3"),
+                x_fake,
+                suh_fake,
+                make_fake_compact_tensor(
+                    cutlass.Uint8,
+                    (m, hidden),
+                    stride_order=row_major,
+                    assumed_align=16,
+                ),
+                make_fake_compact_tensor(
+                    cutlass.Uint8,
+                    (m, hidden // 32),
+                    stride_order=row_major,
+                    assumed_align=16,
+                ),
+                current_cuda_stream(),
+            )
+        else:
+            compiled = b12x_compile(
+                TrellisMxFusedBoundary(hidden, "fp16"),
+                x_fake,
+                suh_fake,
+                make_fake_compact_tensor(
+                    cutlass.Float16,
+                    (m, hidden),
+                    stride_order=row_major,
+                    assumed_align=16,
+                ),
+                current_cuda_stream(),
+            )
     # A planning pass describes the program instead of compiling it; caching
     # that description would hand the runtime an artifact it must compile.
     if not _planning():
@@ -538,25 +634,26 @@ def _compile_input(hidden: int, mode: str, m: int, device: torch.device):
     return compiled
 
 
-def _compile_output(hidden: int, m: int, device: torch.device, dtype: torch.dtype):
-    key = ("out", hidden, m, str(device), dtype)
+def _compile_output(
+    hidden: int,
+    m: int,
+    device: torch.device,
+    dtype: torch.dtype,
+    input_dtype: torch.dtype | None = None,
+):
+    resolved_input_dtype = dtype if input_dtype is None else input_dtype
+    key = ("out", hidden, m, str(device), resolved_input_dtype, dtype)
     compiled = _LAUNCHERS.get(key)
     if compiled is not None:
         return compiled
-    import cutlass
     from cutlass.cute.runtime import make_fake_compact_tensor
 
     from b12x._lib.compiler import compile as b12x_compile
     from b12x._lib.utils.device import current_cuda_stream
 
     row_major = (1, 0)
-    output_type = {
-        torch.bfloat16: cutlass.BFloat16,
-        torch.float16: cutlass.Float16,
-        torch.float32: cutlass.Float32,
-    }.get(dtype)
-    if output_type is None:
-        raise ValueError(f"unsupported output dtype {dtype}; expected bf16/fp16/fp32")
+    input_type = _cutlass_float_type(resolved_input_dtype, role="input")
+    output_type = _cutlass_float_type(dtype, role="output")
     output_dtype = {
         torch.bfloat16: "bf16",
         torch.float16: "fp16",
@@ -564,12 +661,12 @@ def _compile_output(hidden: int, m: int, device: torch.device, dtype: torch.dtyp
     }[dtype]
     kernel = TrellisMxFusedOutputStage(hidden, output_dtype)
     # Same rule as the input stage: fake operands, one program per
-    # (hidden, m, output dtype).
+    # (hidden, m, input dtype, output dtype).
     with torch.cuda.device(device):
         compiled = b12x_compile(
             kernel,
             make_fake_compact_tensor(
-                cutlass.Float32, (m, hidden), stride_order=row_major, assumed_align=16
+                input_type, (m, hidden), stride_order=row_major, assumed_align=16
             ),
             make_fake_compact_tensor(cutlass.Float16, (hidden,), assumed_align=16),
             make_fake_compact_tensor(
@@ -584,74 +681,165 @@ def _compile_output(hidden: int, m: int, device: torch.device, dtype: torch.dtyp
     return compiled
 
 
-def _scratch(hidden: int, m: int, device: torch.device, dtype: torch.dtype):
-    key = (hidden, m, str(device), dtype)
-    buf = _DUMMIES.get(key)
-    if buf is None:
-        buf = torch.zeros(m, hidden, dtype=dtype, device=device)
-        _DUMMIES[key] = buf
-    return buf
+def _validate_out_tensor(
+    tensor: torch.Tensor,
+    *,
+    name: str,
+    shape: tuple[int, int],
+    dtype: torch.dtype,
+    device: torch.device,
+) -> None:
+    if (
+        tensor.dtype != dtype
+        or tuple(tensor.shape) != shape
+        or tensor.device != device
+        or not tensor.is_contiguous()
+    ):
+        raise ValueError(
+            f"{name} must be contiguous {dtype} {shape} on {device}; got "
+            f"{tensor.dtype} {tuple(tensor.shape)} on {tensor.device}"
+        )
 
 
 def fused_input_boundary_quantized(
-    x_bf16: torch.Tensor, gate_up_suh: torch.Tensor, *, hidden_size: int
+    x_bf16: torch.Tensor,
+    gate_up_suh: torch.Tensor,
+    *,
+    hidden_size: int,
+    out_payload: torch.Tensor | None = None,
+    out_scales: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """The kernel's A operands from the fused kernel (torch op on CPU)."""
+    """The kernel's A operands from the fused kernel (torch op on CPU).
+
+    When ``out_payload`` and/or ``out_scales`` are provided, the kernel writes
+    directly into those contiguous caller-owned views without allocating
+    temporary output tensors.
+    """
 
     from b12x.moe._shared.kernels.trellismx_boundary import (
         input_boundary_quantized,
     )
 
-    if x_bf16.device.type != "cuda":
-        return input_boundary_quantized(x_bf16, gate_up_suh, hidden_size=hidden_size)
     hidden = int(hidden_size)
     m = int(x_bf16.shape[0])
     device = x_bf16.device
+    if out_payload is not None:
+        _validate_out_tensor(
+            out_payload,
+            name="out_payload",
+            shape=(m, hidden),
+            dtype=torch.uint8,
+            device=device,
+        )
+    if out_scales is not None:
+        _validate_out_tensor(
+            out_scales,
+            name="out_scales",
+            shape=(m, hidden // 32),
+            dtype=torch.uint8,
+            device=device,
+        )
+    if device.type != "cuda":
+        return input_boundary_quantized(
+            x_bf16,
+            gate_up_suh,
+            hidden_size=hidden,
+            out_payload=out_payload,
+            out_scales=out_scales,
+        )
     compiled = _compile_input(hidden, "e4m3", m, device)
-    payload = torch.empty((m, hidden), dtype=torch.uint8, device=device)
-    scales = torch.empty((m, hidden // 32), dtype=torch.uint8, device=device)
-    compiled(
-        x_bf16,
-        gate_up_suh,
-        payload,
-        scales,
-        _scratch(hidden, m, device, torch.float16),
-        _stream(),
+    payload = (
+        out_payload
+        if out_payload is not None
+        else torch.empty((m, hidden), dtype=torch.uint8, device=device)
     )
+    scales = (
+        out_scales
+        if out_scales is not None
+        else torch.empty((m, hidden // 32), dtype=torch.uint8, device=device)
+    )
+    compiled(x_bf16, gate_up_suh, payload, scales, _stream())
     return payload, scales
 
 
 def fused_input_boundary_fp16(
-    x_bf16: torch.Tensor, gate_up_suh: torch.Tensor, *, hidden_size: int
+    x_bf16: torch.Tensor,
+    gate_up_suh: torch.Tensor,
+    *,
+    hidden_size: int,
+    out: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """The unquantized input stage as FP16 values (torch chain on CPU)."""
 
     from b12x.moe._shared.kernels.trellismx_boundary import input_boundary
 
-    if x_bf16.device.type != "cuda":
-        return input_boundary(x_bf16, gate_up_suh, hidden_size=hidden_size).to(
-            torch.float16
-        )
     hidden = int(hidden_size)
     m = int(x_bf16.shape[0])
     device = x_bf16.device
+    if out is not None:
+        _validate_out_tensor(
+            out,
+            name="out",
+            shape=(m, hidden),
+            dtype=torch.float16,
+            device=device,
+        )
+    if device.type != "cuda":
+        result = input_boundary(x_bf16, gate_up_suh, hidden_size=hidden).to(
+            torch.float16
+        )
+        if out is not None:
+            out.copy_(result)
+            return out
+        return result
     compiled = _compile_input(hidden, "fp16", m, device)
-    values = torch.empty((m, hidden), dtype=torch.float16, device=device)
-    compiled(
-        x_bf16,
-        gate_up_suh,
-        _scratch(hidden, m, device, torch.uint8),
-        torch.empty((m, hidden // 32), dtype=torch.uint8, device=device),
-        values,
-        _stream(),
+    values = (
+        out
+        if out is not None
+        else torch.empty((m, hidden), dtype=torch.float16, device=device)
     )
+    compiled(x_bf16, gate_up_suh, values, _stream())
     return values
 
 
+def _check_output_alias(reduced: torch.Tensor, out: torch.Tensor) -> None:
+    """Allow exact in-place aliasing (CTA-disjoint); reject partial overlap."""
+
+    if reduced.numel() == 0:
+        return
+    if out.untyped_storage().data_ptr() != reduced.untyped_storage().data_ptr():
+        return
+    if (
+        out.data_ptr() == reduced.data_ptr()
+        and out.dtype == reduced.dtype
+        and out.stride() == reduced.stride()
+    ):
+        return
+    in_start = reduced.data_ptr()
+    in_end = in_start + reduced.numel() * reduced.element_size()
+    out_start = out.data_ptr()
+    out_end = out_start + out.numel() * out.element_size()
+    if in_start < out_end and out_start < in_end:
+        raise ValueError(
+            "out cannot partially alias reduced; pass either a disjoint buffer "
+            "or the exact reduced tensor for in-place execution"
+        )
+
+
 def fused_output_stage(
-    reduced: torch.Tensor, down_svh: torch.Tensor, *, hidden_size: int
+    reduced: torch.Tensor,
+    down_svh: torch.Tensor,
+    *,
+    hidden_size: int,
+    out: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """``outer_h512(down_svh * h128(reduced))`` -> the caller's dtype."""
+    """``outer_h512(down_svh * h128(reduced))`` -> ``out.dtype`` (or ``reduced.dtype``).
+
+    On CUDA, ``reduced`` is loaded directly in BF16, FP16, or FP32 and widened
+    to FP32 in registers inside the kernel. When ``out`` is provided, results
+    are written directly into ``out``; passing ``out=reduced`` executes
+    in-place without temporary allocations or extra copies.
+    """
 
     from b12x.moe._shared.kernels.trellismx_boundary import (
         h128_normalized,
@@ -659,14 +847,37 @@ def fused_output_stage(
     )
 
     hidden = int(hidden_size)
-    if reduced.device.type != "cuda":
-        staged = h512_normalized(
-            h128_normalized(reduced.to(torch.float32)) * down_svh.to(torch.float32)
-        )
-        return staged.to(reduced.dtype)
     m = int(reduced.shape[0])
     device = reduced.device
-    compiled = _compile_output(hidden, m, device, reduced.dtype)
-    out = torch.empty((m, hidden), dtype=reduced.dtype, device=device)
-    compiled(reduced.to(torch.float32), down_svh, out, _stream())
-    return out
+    out_dtype = reduced.dtype if out is None else out.dtype
+    _cutlass_float_type(reduced.dtype, role="input")
+    _cutlass_float_type(out_dtype, role="output")
+    if out is not None:
+        _validate_out_tensor(
+            out,
+            name="out",
+            shape=(m, hidden),
+            dtype=out_dtype,
+            device=device,
+        )
+        _check_output_alias(reduced, out)
+    if device.type != "cuda":
+        staged = h512_normalized(
+            h128_normalized(reduced.to(torch.float32)) * down_svh.to(torch.float32)
+        ).to(out_dtype)
+        if out is not None:
+            out.copy_(staged)
+            return out
+        return staged
+    reduced_in = reduced if reduced.is_contiguous() else reduced.contiguous()
+    svh_in = down_svh if down_svh.is_contiguous() else down_svh.contiguous()
+    compiled = _compile_output(
+        hidden, m, device, out_dtype, input_dtype=reduced_in.dtype
+    )
+    target = (
+        out
+        if out is not None
+        else torch.empty((m, hidden), dtype=out_dtype, device=device)
+    )
+    compiled(reduced_in, svh_in, target, _stream())
+    return target

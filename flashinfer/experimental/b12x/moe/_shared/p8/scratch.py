@@ -148,7 +148,6 @@ def p8_launch_layout(
     deterministic_output: bool = False,
     coupled: bool = True,
     rp2_stride: int = 0,
-    strip_route_cols: int = 0,
     fp16_route_output: bool = False,
 ) -> P8ScratchLayout:
     """Exact arena of one P8 launch of ``tokens`` rows.
@@ -162,20 +161,15 @@ def p8_launch_layout(
     prologue writes token ``t``'s residual plane at row ``rp2_stride + t`` of
     the input carrier, so the carrier holds both planes. ``deterministic_output``
     adds the per-route partial sum the reducer consumes, typed as ``coupled``
-    runtime's carrier (FP32) or the identity-boundary runtime's (BF16), narrowed
-    to ``strip_route_cols`` columns when FC2 and the reducer strip-mine over
-    1024-column H512-pair output strips.
+    runtime's carrier (FP32) or the identity-boundary runtime's (BF16).
     """
 
     tokens = int(tokens)
     tile_m = int(tile_m)
-    strip_route_cols = int(strip_route_cols)
     if tokens < 1:
         raise ValueError("a P8 launch covers at least one row")
     if tile_m not in (16, 32, 64, 128):
         raise ValueError(f"unsupported P8 scratch tile size {tile_m}")
-    if strip_route_cols < 0 or (strip_route_cols and hidden % strip_route_cols):
-        raise ValueError(f"invalid P8 strip_route_cols {strip_route_cols} for H={hidden}")
     routed = tokens * topk
     physical_tiles = routed if direct else experts + (routed + tile_m - 1) // tile_m
     rows = physical_tiles * tile_m
@@ -213,7 +207,7 @@ def p8_launch_layout(
         ]
     )
     if deterministic_output:
-        route_cols = strip_route_cols if strip_route_cols > 0 else hidden
+        route_cols = hidden
         if coupled and fp16_route_output:
             route_cols //= 2
         specs.append(

@@ -8,7 +8,6 @@ from typing import Mapping, Sequence
 import torch
 
 RATE_CODE = {"k2": 0, "p25": 1, "k3": 2, "k4": 3, "k5": 4}
-RATE_NAME = tuple(RATE_CODE)
 RATE_TILE_U32 = {"k2": 16, "p25": 20, "k3": 24, "k4": 32, "k5": 40}
 PER_EXPERT_SCHEMA = "glm53-p8-coupled-h512-h128-tp4-rank-per-expert.v1"
 PER_EXPERT_SCHEMA_V2 = "trellismx-p8-coupled-per-expert-rank.v2"
@@ -187,7 +186,6 @@ __all__ = [
     "PER_EXPERT_SCHEMA_V2",
     "PER_EXPERT_SCHEMAS",
     "RATE_CODE",
-    "RATE_NAME",
     "RATE_TILE_U32",
     "decode_row_base_csf_plane",
     "max_tile_u32",

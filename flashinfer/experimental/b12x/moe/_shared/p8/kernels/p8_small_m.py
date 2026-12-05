@@ -136,15 +136,27 @@ class P8SmallMPhase2Kernel(P8W4A8MaterializedPhase2Kernel):
         scale_sandwich: bool = False,
         full_coupled: bool = False,
         trellis_bits: int | TrellisRateDescriptor = 4,
+        per_expert_rates: bool = False,
     ):
         # The only codec toggle in this P8-only arm is the stored trellis rate.
         if isinstance(trellis_bits, TrellisRateDescriptor):
             rate = trellis_bits
         else:
             rate = TrellisRateDescriptor.scalar(trellis_bits)
-        if rate != TRELLIS_RATE_P25 and rate.symbol_bits not in (2, 3, 4, 5):
+        if rate != TRELLIS_RATE_P25 and not (
+            rate.operands_per_symbol == 1 and rate.symbol_bits in (2, 3, 4, 5)
+        ):
             raise ValueError(
                 "P8 small-M FC2 supports K2, K3, K4, K5 or p25 pair streams"
+            )
+        if (
+            bool(per_expert_rates)
+            and rate.operands_per_symbol == 1
+            and rate.symbol_bits == 5
+        ):
+            raise ValueError(
+                "P8 small-M FC2 per-expert rates support only K2, p25, K3, and K4 "
+                "(rate codes 0..3); K5 requires a uniform-rate stream"
             )
         self.source_halves = 1
         self.deterministic_output = True
@@ -154,6 +166,7 @@ class P8SmallMPhase2Kernel(P8W4A8MaterializedPhase2Kernel):
         self.trellis_operands_per_symbol = rate.operands_per_symbol
         self.trellis_tile_u32 = rate.tile_u32
         self.trellis_bits = rate.symbol_bits
+        self.per_expert_rates = bool(per_expert_rates)
         self.trellis_direct_lut = False
         self.trellis_codebook = "procedural_npk"
         self.trellis_scaled = True
@@ -671,6 +684,16 @@ class P8SmallMPhase2Kernel(P8W4A8MaterializedPhase2Kernel):
         for blk in cutlass.range_constexpr(self.mma_m_blocks):
             for nt in cutlass.range_constexpr(4):
                 facc[blk][nt].fill(0.0)
+
+        if cutlass.const_expr(
+            getattr(self, "per_expert_rates", False)
+            and self.trellis_operands_per_symbol == 1
+            and self.trellis_symbol_bits == 5
+        ):
+            raise ValueError(
+                "P8 small-M FC2 per-expert rates support only K2, p25, K3, and K4 "
+                "(rate codes 0..3); K5 requires a uniform-rate stream"
+            )
 
         if cutlass.const_expr(
             self.w4a8_trellis

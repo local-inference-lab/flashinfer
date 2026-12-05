@@ -302,6 +302,33 @@ def test_silu_cap10_caps_gate_up_and_only_gate() -> None:
 def test_k32_permutation_matches_trellis_decode() -> None:
     assert tuple(boundary.K32_PERMUTATION) == tuple(_W4A8_TRELLIS_A_K32_PERM)
     assert sorted(boundary.K32_PERMUTATION) == list(range(32))
+    assert not hasattr(boundary, "_K32_PERM_CACHE")
+    assert tuple(boundary._k32_permutation(torch.device("cpu")).tolist()) == tuple(
+        boundary.K32_PERMUTATION
+    )
+
+
+def test_input_boundary_quantized_direct_out_views_cpu() -> None:
+    torch.manual_seed(20261205)
+    rows = 4
+    x = torch.randn(rows, _HIDDEN).bfloat16()
+    suh = (torch.randn(_HIDDEN) * 0.25 + 1.0).half()
+    want_payload, want_scales = boundary.input_boundary_quantized(
+        x, suh, hidden_size=_HIDDEN
+    )
+    out_payload = torch.empty_like(want_payload)
+    out_scales = torch.empty_like(want_scales)
+    got_payload, got_scales = boundary.input_boundary_quantized(
+        x,
+        suh,
+        hidden_size=_HIDDEN,
+        out_payload=out_payload,
+        out_scales=out_scales,
+    )
+    assert got_payload.data_ptr() == out_payload.data_ptr()
+    assert got_scales.data_ptr() == out_scales.data_ptr()
+    assert torch.equal(got_payload, want_payload)
+    assert torch.equal(got_scales, want_scales)
 
 
 def test_compact_activation_rejects_trellismx() -> None:
@@ -519,6 +546,37 @@ def test_cuda_graph_replay_is_bitwise() -> None:
     fresh = run(x_static, routes_static)
     for got, want in zip(captured, fresh):
         assert torch.equal(got, want)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
+def test_cuda_graph_capture_quantized_without_global_cache() -> None:
+    """Device-computed K32 permutation captures directly with no global tensor cache."""
+
+    device = torch.device("cuda")
+    rows = 8
+    torch.manual_seed(701)
+    x_static = torch.randn(rows, _HIDDEN, dtype=torch.bfloat16, device=device)
+    suh = (torch.randn(_HIDDEN, device=device) * 0.25 + 1.0).half()
+    out_payload = torch.empty((rows, _HIDDEN), dtype=torch.uint8, device=device)
+    out_scales = torch.empty((rows, _HIDDEN // 32), dtype=torch.uint8, device=device)
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        boundary.input_boundary_quantized(
+            x_static,
+            suh,
+            hidden_size=_HIDDEN,
+            out_payload=out_payload,
+            out_scales=out_scales,
+        )
+    out_payload.zero_()
+    out_scales.zero_()
+    graph.replay()
+    want_payload, want_scales = boundary.input_boundary_quantized(
+        x_static, suh, hidden_size=_HIDDEN
+    )
+    assert torch.equal(out_payload, want_payload)
+    assert torch.equal(out_scales, want_scales)
 
 
 # --------------------------------------------------------------------------- #

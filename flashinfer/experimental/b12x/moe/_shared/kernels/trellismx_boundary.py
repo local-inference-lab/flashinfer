@@ -97,22 +97,24 @@ K32_PERMUTATION = (
     27,
 )
 
-_K32_PERM_CACHE: dict[torch.device, torch.Tensor] = {}
-
-
 def _k32_permutation(device: torch.device) -> torch.Tensor:
-    """Cached device-side K32 permutation index.
+    """Device-side K32 permutation index computed without host-to-device copies.
 
-    Built once per device so the op allocates and copies nothing on the call
-    path: a host-to-device copy inside a captured region is an error.  As with
-    every b12x kernel, the first call for a device is made eagerly.
+    Each 5-bit lane index ``(b4, b3, b2, b1, b0)`` maps to
+    ``(b4, b1, b2 ^ b4, b3, b0)``, matching :data:`K32_PERMUTATION` exactly.
+    Computing it on-device from ``torch.arange`` avoids module-global CUDA
+    tensor caches and host-to-device transfers, so standalone calls capture
+    cleanly inside CUDA graphs without eager prewarming.
     """
 
-    cached = _K32_PERM_CACHE.get(device)
-    if cached is None:
-        cached = torch.tensor(K32_PERMUTATION, dtype=torch.int64, device=device)
-        _K32_PERM_CACHE[device] = cached
-    return cached
+    i = torch.arange(32, dtype=torch.int64, device=device)
+    return (
+        (i & 1)
+        | (((i >> 3) & 1) << 1)
+        | ((((i >> 2) & 1) ^ ((i >> 4) & 1)) << 2)
+        | (((i >> 1) & 1) << 3)
+        | (i & 16)
+    )
 
 
 KERNEL_CONTRACT = """\
@@ -280,7 +282,12 @@ def _ue8m0_exponent(quotient: torch.Tensor) -> torch.Tensor:
 
 
 def input_boundary_quantized(
-    x_bf16: torch.Tensor, gate_up_suh: torch.Tensor, *, hidden_size: int
+    x_bf16: torch.Tensor,
+    gate_up_suh: torch.Tensor,
+    *,
+    hidden_size: int,
+    out_payload: torch.Tensor | None = None,
+    out_scales: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Input stage -> the kernel's native A operands.
 
@@ -288,16 +295,22 @@ def input_boundary_quantized(
     the native K32-permuted E4M3 order (``K32_PERMUTATION``), ``scales`` is the
     uint8 UE8M0 byte per K32 block, ``[tokens, hidden // 32]``.  Both are laid
     out so the existing sfb repack and MMA operand path can consume them
-    unchanged.
+    unchanged. When ``out_payload`` and/or ``out_scales`` are provided, the
+    results are written into those caller-owned contiguous buffers.
     """
 
     return quantize_e4m3_ue8m0_k32_codes(
-        input_boundary(x_bf16, gate_up_suh, hidden_size=hidden_size)
+        input_boundary(x_bf16, gate_up_suh, hidden_size=hidden_size),
+        out_payload=out_payload,
+        out_scales=out_scales,
     )
 
 
 def quantize_e4m3_ue8m0_k32_codes(
     value: torch.Tensor,
+    *,
+    out_payload: torch.Tensor | None = None,
+    out_scales: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """The UE8M0/K32 quantizer of ``input_boundary_quantized`` on FP32 values.
 
@@ -312,6 +325,32 @@ def quantize_e4m3_ue8m0_k32_codes(
 
     if value.shape[-1] % 32:
         raise ValueError("MXFP8 quantization needs a width divisible by 32")
+    expected_payload_shape = tuple(value.shape)
+    expected_scales_shape = (*value.shape[:-1], value.shape[-1] // 32)
+    if out_payload is not None:
+        if (
+            out_payload.dtype != torch.uint8
+            or tuple(out_payload.shape) != expected_payload_shape
+            or out_payload.device != value.device
+            or not out_payload.is_contiguous()
+        ):
+            raise ValueError(
+                f"out_payload must be contiguous uint8 {expected_payload_shape} on "
+                f"{value.device}; got {out_payload.dtype} {tuple(out_payload.shape)} "
+                f"on {out_payload.device}"
+            )
+    if out_scales is not None:
+        if (
+            out_scales.dtype != torch.uint8
+            or tuple(out_scales.shape) != expected_scales_shape
+            or out_scales.device != value.device
+            or not out_scales.is_contiguous()
+        ):
+            raise ValueError(
+                f"out_scales must be contiguous uint8 {expected_scales_shape} on "
+                f"{value.device}; got {out_scales.dtype} {tuple(out_scales.shape)} "
+                f"on {out_scales.device}"
+            )
     value = value.to(torch.float32)
     blocks = value.reshape(*value.shape[:-1], -1, 32)
     maximum = blocks.abs().amax(dim=-1, keepdim=True)
@@ -323,6 +362,12 @@ def quantize_e4m3_ue8m0_k32_codes(
     payload = (permuted / scale).to(torch.float8_e4m3fn).view(torch.uint8)
     payload = payload.reshape(*value.shape[:-1], -1)
     scale_code = (exponent.squeeze(-1).to(torch.float32) + 127.0).to(torch.uint8)
+    if out_payload is not None:
+        out_payload.copy_(payload)
+        payload = out_payload
+    if out_scales is not None:
+        out_scales.copy_(scale_code)
+        scale_code = out_scales
     return payload, scale_code
 
 

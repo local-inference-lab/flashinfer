@@ -18,15 +18,6 @@ def select_tile(expected_m):
     return (16 if expected_m <= 1 else 32 if expected_m <= 256 else 64, 128)
 
 
-def row_tiles(valid_rows, tile_m):
-    if type(valid_rows) is not int or valid_rows < 0 or tile_m not in (16, 32, 64):
-        raise ValueError("invalid row tiling")
-    return tuple(
-        (start, min(tile_m, valid_rows - start))
-        for start in range(0, valid_rows, tile_m)
-    )
-
-
 def direct_grid_capacity(m: int, default: int = 64) -> int:
     """The serving resident-grid cap of a direct or grouped launch of ``m`` rows."""
 

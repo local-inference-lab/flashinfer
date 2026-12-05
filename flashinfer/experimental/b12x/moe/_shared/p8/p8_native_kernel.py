@@ -36,7 +36,6 @@ from .plan import (
     p8_scratch_layout_for,
     select_arm as _select_arm,
     use_fp16_route_output as _use_fp16_route_output,
-    use_strip_reduce as _use_strip_reduce,
 )
 from .rates import (
     CSF_ROW_BASE_ACCEPTED,
@@ -119,7 +118,6 @@ class _CompiledArm:
     tile_m: int
     materialized: bool
     mac: int
-    strip_reduce: bool = False
     fp16_route_output: bool = False
 
 
@@ -166,10 +164,6 @@ def _build_arm(spec: P8ProgramSpec, key: tuple) -> _CompiledArm:
     if spec.p8_down_remainder:
         if not spec.full_coupled:
             raise RuntimeError("D-x2 is implemented for the full-coupled P8 paths only")
-        if spec.fc1_warp_quant:
-            raise RuntimeError(
-                "D-x2 needs fc1_warp_quant=False: the warp-quant FC1 epilogue has no remainder writer"
-            )
         from b12x.moe._shared.p8.kernels.p8_down_remainder import (
             enable_down_remainder,
         )
@@ -179,14 +173,6 @@ def _build_arm(spec: P8ProgramSpec, key: tuple) -> _CompiledArm:
         if not spec.full_coupled:
             raise RuntimeError(
                 "D-x2-RP is implemented for the full-coupled P8 paths only"
-            )
-        if spec.fc1_warp_quant:
-            raise RuntimeError(
-                "D-x2-RP/RP2 need fc1_warp_quant=False: the warp-quant FC1 epilogue has no remainder writer"
-            )
-        if spec.tile_major_tasks:
-            raise RuntimeError(
-                "D-x2-RP/RP2 need one route per direct tile (tile_major_tasks=False)"
             )
         if spec.p8_input_rowpack and not spec.fc1_broadcast_a:
             raise RuntimeError(
@@ -203,13 +189,8 @@ def _build_arm(spec: P8ProgramSpec, key: tuple) -> _CompiledArm:
         kernel.materialized_phase1_kernel.p8_intermediate = spec.intermediate
         kernel.materialized_phase2_kernel.p8_intermediate = spec.intermediate
         if small_m:
-            kernel.materialized_phase1_kernel.p8_tile_major = spec.tile_major_tasks
-            kernel.materialized_phase2_kernel.p8_tile_major = spec.tile_major_tasks
             fc1 = kernel.materialized_phase1_kernel
-            fc1.p8_a_swizzle_rotate = spec.fc1_a_swizzle_rotate
-            fc1.p8_warp_quant = spec.fc1_warp_quant
             fc1.p8_epi_par = spec.p8_epi_par
-            fc1.p8_exact_staging = spec.fc1_exact_staging
             # Direct owner invokes _run_task with valid_rows=1. Never
             # apply this specialization to grouped multi-row owners.
             fc1.p8_broadcast_a = spec.fc1_broadcast_a
@@ -223,10 +204,7 @@ def _build_arm(spec: P8ProgramSpec, key: tuple) -> _CompiledArm:
             )
             fc1.shared_words = (fc1.shared_bytes + 3) // 4
             fc1.trellis_lut_offset = fc1.shared_bytes
-    strip_reduce = _use_strip_reduce(spec, materialized, small_m, tile_m)
     fp16_route = _use_fp16_route_output(spec, materialized, small_m, tile_m)
-    if strip_reduce:
-        kernel.materialized_phase2_kernel.strip_reduce = True
     if fp16_route:
         kernel.materialized_phase2_kernel.fp16_route_output = True
     launch = P8DynamicMoEW4A8Launch(
@@ -236,14 +214,12 @@ def _build_arm(spec: P8ProgramSpec, key: tuple) -> _CompiledArm:
         w1_n=2 * spec.intermediate,
         num_topk=spec.topk,
     )
-    if strip_reduce or fp16_route:
+    if fp16_route:
         from b12x.moe._shared.p8.kernels.p8_coupled_topk import P8CoupledTopKSumKernel
 
-        reducer_inst = P8CoupledTopKSumKernel(topk=spec.topk, hidden=spec.hidden)
-        if strip_reduce:
-            launch._strip_reducer = reducer_inst
-        if fp16_route:
-            launch._fp16_route_reducer = reducer_inst
+        launch._fp16_route_reducer = P8CoupledTopKSumKernel(
+            topk=spec.topk, hidden=spec.hidden
+        )
 
     def ptr(dtype, address: int, align: int = 16):
         return make_ptr(dtype, address, cute.AddressSpace.gmem, assumed_align=align)
@@ -350,14 +326,9 @@ def _build_arm(spec: P8ProgramSpec, key: tuple) -> _CompiledArm:
             ("fc2_k5_funnel", int(small_m and spec.rate_set == ("k5",))),
             ("grouped_fc2_grid376", int(not small_m)),
             ("compact_input_storage", int(spec.compact_input_storage and not small_m)),
-            ("strip_reduce", int(strip_reduce)),
             ("fp16_route_output", int(fp16_route)),
-            ("tile_major_tasks", int(spec.tile_major_tasks and small_m)),
             ("fc1_pipeline_stages", spec.fc1_pipeline_stages if small_m else 3),
             ("fc1_warps", spec.fc1_warps if small_m else 8),
-            ("fc1_a_swizzle_rotate", int(spec.fc1_a_swizzle_rotate and small_m)),
-            ("fc1_warp_quant", int(spec.fc1_warp_quant and small_m)),
-            ("fc1_exact_staging", int(spec.fc1_exact_staging and small_m)),
             ("fc1_broadcast_a", int(spec.fc1_broadcast_a and small_m)),
             ("materialized", int(materialized)),
             ("small_m_scheduler", int(small_m)),
@@ -393,7 +364,6 @@ def _build_arm(spec: P8ProgramSpec, key: tuple) -> _CompiledArm:
             tile_m=tile_m,
             materialized=materialized,
             mac=mac,
-            strip_reduce=strip_reduce,
             fp16_route_output=fp16_route,
         ),
         compiled,
@@ -545,21 +515,6 @@ class P8NativeTPMoE:
                 f"options must be a P8RuntimeOptions; got {type(options).__name__}"
             )
         self.options = options
-        force_materialized = options.force_materialized
-        mac_override = options.mac_override
-        deterministic_output = options.deterministic_output
-        small_m_scheduler = options.small_m_scheduler
-        fc1_tile_n = options.fc1_tile_n
-        debug_capture = options.debug_capture
-        compact_scale_storage = options.compact_scale_storage
-        compact_input_storage = options.compact_input_storage
-        prefill_chunk_tokens = options.prefill_chunk_tokens
-        grid_policy = options.grid_policy
-        tile_major_tasks = options.tile_major_tasks
-        fc1_a_swizzle_rotate = options.fc1_a_swizzle_rotate
-        fc1_warp_quant = options.fc1_warp_quant
-        fc1_exact_staging = options.fc1_exact_staging
-        fc1_broadcast_a = options.fc1_broadcast_a
         requested_device = torch.device(device)
         self.device = (
             torch.device("cuda", torch.cuda.current_device())
@@ -573,7 +528,7 @@ class P8NativeTPMoE:
         self.p8_dx2_rowpack = options.down_remainder in ("rp", "rp2")
         self.p8_input_rowpack = options.down_remainder == "rp2"
         # Keep speculative verify batches on the RP2 direct kernels when enabled.
-        self.rp2_direct_max_tokens = int(options.rp2_direct_max_tokens)
+        self.rp2_direct_max_tokens = options.rp2_direct_max_tokens
         self.rp2_skip_input_clear = options.rp2_skip_input_clear
         # The launch geometry belongs to ``P8LaunchConfig``: a prepared plan
         # races it and every prepared call names the winner, so the runtime
@@ -596,20 +551,16 @@ class P8NativeTPMoE:
                 tp_rank,
                 int(self.p8_input_rowpack),
             )
-        self.tile_major_tasks = bool(tile_major_tasks)
-        self.fc1_exact_staging = bool(fc1_exact_staging)
-        self.fc1_broadcast_a = bool(fc1_broadcast_a)
-        self.grouped_tile_m = int(options.grouped_tile_m)
-        self.fc1_a_swizzle_rotate = bool(fc1_a_swizzle_rotate)
-        self.fc1_warp_quant = bool(fc1_warp_quant)
-        self.grid_policy = bool(grid_policy)
-        self.prefill_chunk_tokens = int(prefill_chunk_tokens)
+        self.fc1_broadcast_a = options.fc1_broadcast_a
+        self.grouped_tile_m = options.grouped_tile_m
+        self.grid_policy = options.grid_policy
+        self.prefill_chunk_tokens = options.prefill_chunk_tokens
         if self.prefill_chunk_tokens < 0 or self.prefill_chunk_tokens % 64:
             raise ValueError(
                 "P8 prefill chunk must be zero or a positive multiple of 64"
             )
-        self.compact_scale_storage = bool(compact_scale_storage)
-        self.compact_input_storage = bool(compact_input_storage)
+        self.compact_scale_storage = options.compact_scale_storage
+        self.compact_input_storage = options.compact_input_storage
         self.tp_rank = int(tp_rank)
         self.world_size = int(world_size)
         if self.world_size not in (2, 4) or self.tp_rank not in range(self.world_size):
@@ -625,14 +576,14 @@ class P8NativeTPMoE:
         self.hidden = int(hidden)
         self.intermediate = int(intermediate)
         self.swiglu_limit = float(swiglu_limit)
-        self.force_materialized = force_materialized
-        self.mac_override = None if mac_override is None else int(mac_override)
-        self.deterministic_output = bool(deterministic_output)
+        self.force_materialized = options.force_materialized
+        self.mac_override = options.mac_override
+        self.deterministic_output = options.deterministic_output
         # Explicit developmental opt-in. M2/M3 and prefill retain baseline
         # selection; this is not enabled through a serving environment flag.
-        self.small_m_scheduler = bool(small_m_scheduler)
-        self.fc1_tile_n = int(fc1_tile_n)
-        self.debug_capture = bool(debug_capture)
+        self.small_m_scheduler = options.small_m_scheduler
+        self.fc1_tile_n = options.fc1_tile_n
+        self.debug_capture = options.debug_capture
         self.debug_tensors = {}
         if self.fc1_tile_n not in (32, 64, 128):
             raise ValueError("FC1 tile N must be 32, 64, or 128")
@@ -642,7 +593,7 @@ class P8NativeTPMoE:
             raise ValueError("Narrow FC1 requires small-M and SwiGLU limit 10")
         if self.small_m_scheduler and (
             not self.deterministic_output
-            or force_materialized is not None
+            or self.force_materialized is not None
             or (topk, hidden, intermediate) != (8, 4096, 2048 // self.world_size)
         ):
             raise ValueError(
@@ -1078,31 +1029,6 @@ class P8NativeTPMoE:
                 torch.arange(experts, device=self.device, dtype=torch.int32)
                 * ((intermediate // 16) * (hidden // 16) * uniform_tile)
             )
-        if self.fc1_exact_staging:
-            if (
-                self.world_size,
-                self.experts,
-                self.hidden,
-                self.intermediate,
-                self.fc1_tile_n,
-            ) != (4, 288, 4096, 512, 128) or not self.full_coupled:
-                raise ValueError(
-                    "exact staging requires full-coupled TP4 E288/H4096/I512 N128"
-                )
-            expected_words = (
-                sum(
-                    counts[name]
-                    * 2
-                    * (hidden // 16)
-                    * (intermediate // 16)
-                    * RATE_TILE_U32[name]
-                    for name in self.rate_set
-                )
-                if self.per_expert_rates
-                else 2 * experts * hidden * intermediate * self.trellis_bits // 32
-            )
-            if self.w13_stream.numel() != expected_words:
-                raise ValueError("exact staging FC1 stream extent mismatch")
         w13_scale = w13_scale.to(device=self.device).contiguous()
         w2_scale = w2_scale.to(device=self.device).contiguous()
         # The monolithic kernel consumes the logical [E, N, K/32] UE8M0
@@ -1180,7 +1106,8 @@ class P8NativeTPMoE:
         # ``P8LaunchConfig`` from it. ``self.tp_rank`` is deliberately not one:
         # it selects and verifies this rank's sidecar slice, and no launched
         # kernel receives it (see ``P8ProgramSpec``).
-        self.program_spec = P8ProgramSpec(
+        self.program_spec = P8ProgramSpec.from_options(
+            self.options,
             rate_set=self.rate_set,
             experts=self.experts,
             hidden=self.hidden,
@@ -1189,30 +1116,6 @@ class P8NativeTPMoE:
             swiglu_limit=self.swiglu_limit,
             full_coupled=self.full_coupled,
             scale_sandwich=self.scale_component is not None,
-            mac_override=self.mac_override,
-            deterministic_output=self.deterministic_output,
-            small_m_scheduler=self.small_m_scheduler,
-            force_materialized=self.force_materialized,
-            rp2_direct_max_tokens=self.rp2_direct_max_tokens,
-            rp2_skip_input_clear=self.rp2_skip_input_clear,
-            prefill_chunk_tokens=self.prefill_chunk_tokens,
-            compact_input_storage=self.compact_input_storage,
-            p8_down_remainder=self.p8_down_remainder,
-            dx2_phases=self._dx2_phases,
-            p8_dx2_rowpack=self.p8_dx2_rowpack,
-            p8_input_rowpack=self.p8_input_rowpack,
-            p8_epi_par=self.p8_epi_par,
-            tile_major_tasks=self.tile_major_tasks,
-            fc1_tile_n=self.fc1_tile_n,
-            rp2_direct_tile_m=self.rp2_direct_tile_m,
-            grouped_tile_m=self.grouped_tile_m,
-            rp2_stride=192,
-            fc1_warps=self.fc1_warps,
-            fc1_pipeline_stages=self.fc1_pipeline_stages,
-            fc1_a_swizzle_rotate=self.fc1_a_swizzle_rotate,
-            fc1_warp_quant=self.fc1_warp_quant,
-            fc1_exact_staging=self.fc1_exact_staging,
-            fc1_broadcast_a=self.fc1_broadcast_a,
         )
         # The compile job that declares every program a call launches.
         self.program_declaration = (P8_PROGRAM_FACTORY, self.program_spec)
@@ -1597,7 +1500,7 @@ class P8NativeTPMoE:
         )
         if self.deterministic_output:
             if self.full_coupled:
-                if not arm.strip_reduce and not arm.fp16_route_output:
+                if not arm.fp16_route_output:
                     reducer = self._compile_full_coupled_reducer()
                     reducer(
                         _gptr(cutlass.Float32, kernel_output),

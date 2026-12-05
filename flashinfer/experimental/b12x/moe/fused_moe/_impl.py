@@ -2670,6 +2670,9 @@ def clear_tp_moe_caches() -> None:
     Explicit workspaces and workspace pools are caller-owned and intentionally
     unaffected by this helper.
     """
+    from b12x.moe._shared.kernels.trellismx_boundary_fused import (
+        clear_boundary_launcher_cache,
+    )
     from b12x.moe._shared.kernels.w4a16.kernel.execution import clear_w4a16_kernel_cache
     from b12x.moe._shared.kernels.w4a8_compact_micro import (
         _compiled_direct_w4a8_compact,
@@ -2682,6 +2685,7 @@ def clear_tp_moe_caches() -> None:
     global _DYNAMIC_SWAP_AB_OVERRIDE
     _WEIGHT_CACHE.clear()
     _W13_NORMALIZED_STORAGES.clear()
+    clear_boundary_launcher_cache()
     clear_w4a16_kernel_cache()
     _compiled_direct_w4a8_compact.cache_clear()
     _MICRO_KERNEL_CACHE.clear()
@@ -12621,7 +12625,6 @@ class _DynamicMoEW4A8Launch:
         # so their scratch view is declared at the padded extent. A kernel that
         # writes exactly ``n`` columns declares ``n``.
         self._materialize_intermediate_n = bool(materialize_intermediate_n)
-        self._strip_reducer = None
         self._fp16_route_reducer = None
 
     @cute.jit
@@ -12698,22 +12701,11 @@ class _DynamicMoEW4A8Launch:
             layout=cute.make_layout((num_tokens * self._num_topk,), stride=(1,)),
         )
         scatter_cols = (
-            (
-                256
-                if cutlass.const_expr(self._fp16_route_reducer is not None)
-                else 512
-            )
+            self._k // 2
             if cutlass.const_expr(
-                self._strip_reducer is not None and final_output_ptr is not None
+                self._fp16_route_reducer is not None and final_output_ptr is not None
             )
-            else (
-                self._k // 2
-                if cutlass.const_expr(
-                    self._fp16_route_reducer is not None
-                    and final_output_ptr is not None
-                )
-                else self._k
-            )
+            else self._k
         )
         scatter_output = cute.make_tensor(
             scatter_ptr,
@@ -13017,99 +13009,6 @@ class _DynamicMoEW4A8Launch:
             ),
         )
         if cutlass.const_expr(
-            self._strip_reducer is not None and final_output_ptr is not None
-        ):
-            strip_lut = (
-                cute.make_tensor(
-                    trellis_lut_ptr,
-                    layout=cute.make_layout((4096,), stride=(1,)),
-                )
-                if cutlass.const_expr(trellis_lut_ptr is not None)
-                else None
-            )
-            strip_rotations = (
-                cute.make_tensor(
-                    trellis_rot_ptr,
-                    layout=cute.make_layout(
-                        (
-                            row_counts.shape[0]
-                            * (
-                                6
-                                if getattr(
-                                    self._kernel, "trellis_intermediate_hadamard", False
-                                )
-                                else 3
-                            )
-                            * self._n,
-                        ),
-                        stride=(1,),
-                    ),
-                )
-                if cutlass.const_expr(trellis_rot_ptr is not None)
-                else None
-            )
-            strip_rate = (
-                cute.make_tensor(
-                    expert_rate_ptr,
-                    layout=cute.make_layout((num_experts,), stride=(1,)),
-                )
-                if cutlass.const_expr(expert_rate_ptr is not None)
-                else None
-            )
-            strip_w2_base = (
-                cute.make_tensor(
-                    w2_expert_base_ptr,
-                    layout=cute.make_layout((num_experts,), stride=(1,)),
-                )
-                if cutlass.const_expr(w2_expert_base_ptr is not None)
-                else None
-            )
-            gate_tiles = Int32(self._w1_n // 2) // Int32(128)
-            packed_down_tiles = Int32(self._k // 256)
-            for strip_idx in cutlass.range_constexpr(self._k // 512):
-                self._kernel.materialized_phase2_kernel.launch_strip(
-                    intermediate_u32,
-                    down_rp,
-                    down_sfb_rp,
-                    scatter_output,
-                    token_map,
-                    token_weights_t,
-                    task_expert,
-                    task_valid_rows,
-                    expert_tile_base,
-                    down_alpha,
-                    global_scale,
-                    strip_lut,
-                    strip_rate,
-                    strip_w2_base,
-                    strip_rotations,
-                    gate_tiles,
-                    packed_down_tiles,
-                    Int32(strip_idx),
-                    max_active_clusters,
-                    stream,
-                )
-                if cutlass.const_expr(self._fp16_route_reducer is not None):
-                    self._fp16_route_reducer.launch_strip_fp16(
-                        scatter_ptr,
-                        topk_weights_ptr,
-                        trellis_rot_ptr,
-                        final_output_ptr,
-                        num_tokens,
-                        Int32(strip_idx),
-                        Int32(self._n),
-                        stream,
-                    )
-                else:
-                    self._strip_reducer.launch_strip(
-                        scatter_ptr,
-                        topk_weights_ptr,
-                        final_output_ptr,
-                        num_tokens,
-                        Int32(strip_idx),
-                        stream,
-                    )
-        elif cutlass.const_expr(
             self._fp16_route_reducer is not None and final_output_ptr is not None
         ):
             self._fp16_route_reducer.launch_fp16(
@@ -14229,7 +14128,9 @@ def _launch_dynamic_flat(
 
 _DYNAMIC_TILE_M_POLICY_CODES = {16: 0, 32: 1, 64: 2, 128: 3}
 _DYNAMIC_POLICY_TILE_MS = tuple(_DYNAMIC_TILE_M_POLICY_CODES)
-# Bits 10..52 encode the cluster limit; bits 53..60 encode reserve_sms (0..255);
+# Bits 10..13 encode the 4 compile-time trellis flags (exact_hadamard,
+# fp32_boundary, procedural_npk, pre_quantized_a); bits 14..52 encode
+# policy_max_active_clusters (+1); bits 53..60 encode reserve_sms (0..255);
 # bit 61 selects prequantized input; bit 62 selects FC1 budget three.
 # The signed high bit selects unweighted route output storage.
 _DYNAMIC_RESERVE_SMS_SHIFT = 53
@@ -14691,16 +14592,26 @@ def _launch_dynamic(
             )
     if trellis_pre_quantized_a:
         # The kernel runs no FC1 activation producer in this mode: the prepared
-        # input boundary writes the A operand bytes itself, one E4M3 byte per
-        # hidden channel in the native K32 permutation and one UE8M0 byte per
-        # K32 block, at token rows 0..m-1 of the arena the launch reads.
+        # input boundary writes the A operand bytes directly into the arena
+        # views (one E4M3 byte per hidden channel in the native K32 permutation
+        # and one UE8M0 byte per K32 block, at token rows 0..m-1).
         boundary = None if w4a8_prepared is None else w4a8_prepared.get("boundary")
         if boundary is None:
             raise RuntimeError(
                 "trellis_pre_quantized_a requires the prepared TrellisMX "
                 "boundary (the launch has no A producer to fall back on)"
             )
-        payload, scales = boundary.input_boundary_quantized(a)
+        payload_flat = workspace.packed_a_flat
+        scale_flat_storage = workspace.scale_flat
+        if payload_flat.numel() < m * k or scale_flat_storage.numel() < m * (k // 32):
+            raise RuntimeError(
+                "prepared A operands exceed the planned packed-input capacity"
+            )
+        payload_view = payload_flat[: m * k].view(m, k)
+        scale_view = scale_flat_storage[: m * (k // 32)].view(m, k // 32)
+        payload, scales = boundary.input_boundary_quantized(
+            a, out_payload=payload_view, out_scales=scale_view
+        )
         if tuple(payload.shape) != (m, k) or payload.dtype != torch.uint8:
             raise RuntimeError(
                 f"prepared A payload must be uint8 {(m, k)}; got "
@@ -14711,14 +14622,10 @@ def _launch_dynamic(
                 f"prepared A scales must be uint8 {(m, k // 32)}; got "
                 f"{scales.dtype} {tuple(scales.shape)}"
             )
-        payload_flat = workspace.packed_a_flat
-        scale_flat_storage = workspace.scale_flat
-        if payload_flat.numel() < m * k or scale_flat_storage.numel() < m * (k // 32):
-            raise RuntimeError(
-                "prepared A operands exceed the planned packed-input capacity"
-            )
-        payload_flat[: m * k].copy_(payload.reshape(-1))
-        scale_flat_storage[: m * (k // 32)].copy_(scales.reshape(-1))
+        if payload.data_ptr() != payload_view.data_ptr():
+            payload_view.copy_(payload)
+        if scales.data_ptr() != scale_view.data_ptr():
+            scale_view.copy_(scales)
     if deterministic_output and workspace.route_output.numel() < routed_rows * k:
         raise RuntimeError(
             "deterministic dynamic launch exceeds the planned route-output "
@@ -16908,14 +16815,28 @@ def b12x_moe_fp4(*, binding: TPMoEFP4Binding) -> torch.Tensor:
         )
 
         # One fused kernel for the whole output stage (H128 -> *down_svh ->
-        # outer H512), bit-exact to the composition below and 8.6x faster:
-        # staged = boundary.outer_h512(
-        #     h128_normalized(scatter_output.float()) * boundary.down_svh.float()
-        # )
-        staged = fused_output_stage(
-            scatter_output, boundary.down_svh, hidden_size=int(scatter_output.shape[1])
-        )
-        scatter_output.copy_(staged.to(scatter_output.dtype))
+        # outer H512), avoiding intermediate tensor materialization and staying
+        # bit-exact to:
+        #   boundary.outer_h512(
+        #       h128_normalized(scatter_output.float()) * boundary.down_svh.float()
+        #   )
+        # Each CTA owns a disjoint 512-element chunk and reads it completely
+        # before the first barrier, so contiguous scatter_output updates safely
+        # in place without temporary allocations or extra copies.
+        if scatter_output.is_contiguous():
+            fused_output_stage(
+                scatter_output,
+                boundary.down_svh,
+                hidden_size=int(scatter_output.shape[1]),
+                out=scatter_output,
+            )
+        else:
+            staged = fused_output_stage(
+                scatter_output,
+                boundary.down_svh,
+                hidden_size=int(scatter_output.shape[1]),
+            )
+            scatter_output.copy_(staged)
     return scatter_output
 
 

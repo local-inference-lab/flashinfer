@@ -11,7 +11,7 @@ The defaults are the GLM-5.3 Flash serving configuration:
 ``B12X_P8_EPI_PAR=1``, ``B12X_P8_RP2_DIRECT_MAX_TOKENS=16``,
 ``B12X_P8_RP2_SKIP_INPUT_CLEAR=1`` and the constructor options
 ``small_m_scheduler=True``, ``fc1_tile_n=128``, ``prefill_chunk_tokens=0``,
-``grid_policy=True``, ``fc1_warp_quant=False``, ``fc1_broadcast_a=True``.
+``grid_policy=True``, ``fc1_broadcast_a=True``.
 Every other field keeps the runtime's own constructor default.
 
 The launch geometry (direct and grouped tile, carrier stride, FC1 pipeline
@@ -29,7 +29,9 @@ cap axis).
 
 from __future__ import annotations
 
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, replace
+from types import UnionType
+from typing import Union, get_args, get_origin, get_type_hints
 
 __all__ = [
     "DOWN_REMAINDER_MODES",
@@ -69,9 +71,6 @@ class P8RuntimeOptions:
     #: The measured direct/grouped launch capacities a launch configuration's
     #: ``mac=0`` selects (was ``GLM53_P8_GRID_POLICY`` when not passed).
     grid_policy: bool = True
-    #: Warp-level FC1 quantization (was ``GLM53_P8_FC1_WARP_QUANT`` when not
-    #: passed).
-    fc1_warp_quant: bool = False
     #: Broadcast the single A row in the direct FC1 owner (was
     #: ``GLM53_P8_FC1_BROADCAST_A`` when not passed).
     fc1_broadcast_a: bool = True
@@ -84,30 +83,15 @@ class P8RuntimeOptions:
     debug_capture: bool = False
     compact_scale_storage: bool = False
     compact_input_storage: bool = False
-    tile_major_tasks: bool = False
-    fc1_a_swizzle_rotate: bool = False
-    fc1_exact_staging: bool = False
 
     def __post_init__(self) -> None:
-        for spec in fields(self):
-            value = getattr(self, spec.name)
-            optional = "None" in str(spec.type)
-            if value is None and optional:
-                continue
-            if "bool" in str(spec.type):
-                if type(value) is not bool:
-                    raise TypeError(
-                        f"P8 option {spec.name} must be a bool"
-                        f"{' or None' if optional else ''}; got {value!r}"
-                    )
-            elif "int" in str(spec.type):
-                if type(value) is not int:
-                    raise TypeError(
-                        f"P8 option {spec.name} must be an int"
-                        f"{' or None' if optional else ''}; got {value!r}"
-                    )
-            elif type(value) is not str:
-                raise TypeError(f"P8 option {spec.name} must be a str; got {value!r}")
+        for name, allowed in _OPTION_FIELD_TYPES.items():
+            value = getattr(self, name)
+            if type(value) not in allowed:
+                expected = " or ".join(
+                    "None" if t is type(None) else t.__name__ for t in allowed
+                )
+                raise TypeError(f"P8 option {name} must be {expected}; got {value!r}")
         if self.down_remainder not in DOWN_REMAINDER_MODES:
             raise ValueError(
                 f"down_remainder must be one of {DOWN_REMAINDER_MODES}; "
@@ -124,8 +108,16 @@ class P8RuntimeOptions:
                 f"got {self.grouped_tile_m!r}"
             )
 
-    def as_dict(self) -> dict[str, object]:
-        return {spec.name: getattr(self, spec.name) for spec in fields(self)}
+
+def _allowed_types(annotation: object) -> tuple[type, ...]:
+    if get_origin(annotation) in (Union, UnionType):
+        return get_args(annotation)
+    return (annotation,)  # type: ignore[return-value]
+
+
+_OPTION_FIELD_TYPES: dict[str, tuple[type, ...]] = {
+    name: _allowed_types(hint) for name, hint in get_type_hints(P8RuntimeOptions).items()
+}
 
 
 #: The GLM-5.3 Flash serving configuration (uniform K4).
@@ -134,17 +126,8 @@ GLM53_SERVING_OPTIONS = P8RuntimeOptions()
 #: The serving configuration for four-rate per-expert ({k2,p25,k3,k4}) TrellisMX
 #: releases: RP2 direct small-M decode (M<=16) with compact scale/input storage
 #: and grouped M32/M64 owners above M=16.
-GLM53_PER_EXPERT_SERVING_OPTIONS = P8RuntimeOptions(
-    down_remainder="rp2",
-    small_m_scheduler=True,
-    force_materialized=None,
-    grouped_tile_m=0,
-    epi_par=True,
-    fc1_broadcast_a=True,
-    rp2_direct_max_tokens=16,
-    rp2_skip_input_clear=True,
-    deterministic_output=True,
-    grid_policy=True,
+GLM53_PER_EXPERT_SERVING_OPTIONS = replace(
+    P8RuntimeOptions(),
     compact_scale_storage=True,
     compact_input_storage=True,
 )

@@ -473,14 +473,27 @@ class P8CoupledPrefillFC2Kernel(P8SmallMPhase2Kernel):
             rate = trellis_bits
         else:
             rate = TrellisRateDescriptor.scalar(trellis_bits)
-        if rate.symbol_bits not in (2, 3, 4, 5) and rate != TRELLIS_RATE_P25:
+        if rate != TRELLIS_RATE_P25 and not (
+            rate.operands_per_symbol == 1 and rate.symbol_bits in (2, 3, 4, 5)
+        ):
             raise ValueError(
                 "coupled P8 prefill FC2 supports K2, K3, K4, K5 or p25 streams"
             )
+        if (
+            bool(per_expert_rates)
+            and rate.operands_per_symbol == 1
+            and rate.symbol_bits == 5
+        ):
+            raise ValueError(
+                "coupled P8 prefill FC2 per-expert rates support only K2, p25, K3, "
+                "and K4 (rate codes 0..3); K5 requires a uniform-rate stream"
+            )
         super().__init__(
-            scale_sandwich=True, full_coupled=True, trellis_bits=rate
+            scale_sandwich=True,
+            full_coupled=True,
+            trellis_bits=rate,
+            per_expert_rates=bool(per_expert_rates),
         )
-        self.per_expert_rates = bool(per_expert_rates)
         self.strip_reduce = False
         self.fp16_route_output = False
         if (self.tile_m, self.tile_n, self.source_tile_m) != (64, 128, 64):
@@ -1093,6 +1106,13 @@ class P8CoupledPrefillFC2Kernel(P8SmallMPhase2Kernel):
 
         # Dispatch rate_code ONCE outside the K-loop
         if cutlass.const_expr(self.per_expert_rates):
+            if cutlass.const_expr(
+                self.trellis_operands_per_symbol == 1 and self.trellis_symbol_bits == 5
+            ):
+                raise ValueError(
+                    "coupled P8 prefill FC2 per-expert rates support only K2, p25, K3, "
+                    "and K4 (rate codes 0..3); K5 requires a uniform-rate stream"
+                )
             rate_code = cute.arch.make_warp_uniform(expert_rate[expert_idx].to(Int32))
             task_expert_base = expert_base[expert_idx].to(Int64)
             if rate_code == Int32(0):
@@ -1649,6 +1669,13 @@ class P8CoupledPrefillFC2Kernel(P8SmallMPhase2Kernel):
             )
 
         if cutlass.const_expr(self.per_expert_rates):
+            if cutlass.const_expr(
+                self.trellis_operands_per_symbol == 1 and self.trellis_symbol_bits == 5
+            ):
+                raise ValueError(
+                    "coupled P8 prefill FC2 per-expert rates support only K2, p25, K3, "
+                    "and K4 (rate codes 0..3); K5 requires a uniform-rate stream"
+                )
             rate_code = cute.arch.make_warp_uniform(expert_rate[expert_idx].to(Int32))
             task_expert_base = expert_base[expert_idx].to(Int64)
             if rate_code == Int32(0):
@@ -2811,6 +2838,13 @@ class P8CoupledPrefillFC2Kernel(P8SmallMPhase2Kernel):
 
         n16_off = output_tile * Int32(8) + half_n * Int32(4)
         if cutlass.const_expr(self.per_expert_rates):
+            if cutlass.const_expr(
+                self.trellis_operands_per_symbol == 1 and self.trellis_symbol_bits == 5
+            ):
+                raise ValueError(
+                    "coupled P8 prefill FC2 per-expert rates support only K2, p25, K3, "
+                    "and K4 (rate codes 0..3); K5 requires a uniform-rate stream"
+                )
             rate_code = cute.arch.make_warp_uniform(expert_rate[expert_idx].to(Int32))
             task_expert_base = expert_base[expert_idx].to(Int64)
             if rate_code == Int32(0):
@@ -3609,8 +3643,12 @@ class P8CoupledPrefillFC2Kernel(P8SmallMPhase2Kernel):
                         bkt = Int32(-1)
                         if n_m64 >= Int32(4):
                             if cutlass.const_expr(self.per_expert_rates):
-                                rc = expert_rate[e_idx].to(Int32)
-                                bkt = Int32(3) - rc
+                                rc = Int32(3) - expert_rate[e_idx].to(Int32)
+                                if rc < Int32(0):
+                                    rc = Int32(0)
+                                if rc > Int32(3):
+                                    rc = Int32(3)
+                                bkt = rc
                             else:
                                 bkt = Int32(0)
                         elif n_m64 >= Int32(2):

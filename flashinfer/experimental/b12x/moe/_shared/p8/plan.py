@@ -26,7 +26,6 @@ __all__ = [
     "p8_scratch_layout_for",
     "select_arm",
     "use_fp16_route_output",
-    "use_strip_reduce",
 ]
 
 
@@ -71,7 +70,6 @@ class P8ProgramSpec:
     p8_dx2_rowpack: bool
     p8_input_rowpack: bool
     p8_epi_par: bool
-    tile_major_tasks: bool
     fc1_tile_n: int
     #: Launch axes (``P8LaunchConfig``): the tile of each arm, the direct
     #: carrier stride, the direct arm's FC1 schedule and the resident-grid cap.
@@ -80,9 +78,6 @@ class P8ProgramSpec:
     rp2_stride: int
     fc1_warps: int
     fc1_pipeline_stages: int
-    fc1_a_swizzle_rotate: bool
-    fc1_warp_quant: bool
-    fc1_exact_staging: bool
     fc1_broadcast_a: bool
 
     def __post_init__(self) -> None:
@@ -111,6 +106,7 @@ class P8ProgramSpec:
         topk: int = 8,
         swiglu_limit: float = 10.0,
         full_coupled: bool = True,
+        scale_sandwich: bool | None = None,
     ) -> "P8ProgramSpec":
         """Build a rank-free P8ProgramSpec from a P8RuntimeOptions preset."""
         serving = P8LaunchConfig.serving()
@@ -122,7 +118,9 @@ class P8ProgramSpec:
             topk=topk,
             swiglu_limit=swiglu_limit,
             full_coupled=full_coupled,
-            scale_sandwich=not full_coupled,
+            scale_sandwich=(
+                not full_coupled if scale_sandwich is None else bool(scale_sandwich)
+            ),
             mac_override=options.mac_override,
             deterministic_output=options.deterministic_output,
             small_m_scheduler=options.small_m_scheduler,
@@ -136,16 +134,12 @@ class P8ProgramSpec:
             p8_dx2_rowpack=options.down_remainder in ("rp", "rp2"),
             p8_input_rowpack=options.down_remainder == "rp2",
             p8_epi_par=options.epi_par,
-            tile_major_tasks=options.tile_major_tasks,
             fc1_tile_n=options.fc1_tile_n,
             rp2_direct_tile_m=serving.direct_tile_m,
             grouped_tile_m=options.grouped_tile_m,
             rp2_stride=serving.rp2_stride,
             fc1_warps=serving.fc1_warps,
             fc1_pipeline_stages=serving.fc1_pipeline_stages,
-            fc1_a_swizzle_rotate=options.fc1_a_swizzle_rotate,
-            fc1_warp_quant=options.fc1_warp_quant,
-            fc1_exact_staging=options.fc1_exact_staging,
             fc1_broadcast_a=options.fc1_broadcast_a,
         )
 
@@ -277,15 +271,6 @@ def p8_capacity_launch_rows(spec: P8ProgramSpec, tokens: int) -> tuple[int, ...]
     return tuple(sorted(first_rows.values()))
 
 
-def use_strip_reduce(
-    spec: P8ProgramSpec, materialized: bool, small_m: bool, tile_m: int
-) -> bool:
-    """Whether grouped full-coupled FC2 strip-mines ``route_output`` by 512 columns."""
-
-    del spec, materialized, small_m, tile_m
-    return False
-
-
 def use_fp16_route_output(
     spec: P8ProgramSpec, materialized: bool, small_m: bool, tile_m: int
 ) -> bool:
@@ -315,9 +300,6 @@ def p8_scratch_layout_for(spec: P8ProgramSpec, rows: int):
 
     materialized, small_m = select_arm(spec, rows)
     key = arm_key(spec, materialized, small_m, rows)
-    strip_cols = (
-        512 if use_strip_reduce(spec, materialized, small_m, key[2]) else 0
-    )
     fp16_route = use_fp16_route_output(spec, materialized, small_m, key[2])
     return p8_launch_layout(
         tokens=rows,
@@ -343,7 +325,6 @@ def p8_scratch_layout_for(spec: P8ProgramSpec, rows: int):
         # arm carries the stride whether or not the launch configuration names
         # it (``arm_key`` substitutes the serving one).
         rp2_stride=key[3] if small_m and spec.p8_input_rowpack else 0,
-        strip_route_cols=strip_cols,
         fp16_route_output=fp16_route,
     )
 
