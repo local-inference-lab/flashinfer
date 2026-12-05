@@ -241,9 +241,13 @@ class W4A8MaterializedPhase1Kernel:
             if rate is None
             else 128 * rate.tile_u32
         )
-        # Compact 1-bit inline CSF uses a 256 B aligned slot, which fits inside both
-        # 256 B (tile_n=64) and 512 B (tile_n=128) SFB stage buffers.
-        self.sfb_bytes = (self.tile_n // 8) * 8 * 4
+        # Compact 1-bit inline CSF uses a 256 B aligned slot for non-trellis tile_n=64;
+        # trellis kernels still reserve 512 B for 128-row inline CSF expansion.
+        self.sfb_bytes = (
+            512
+            if (self.tile_n == 64 and rate is not None)
+            else (self.tile_n // 8) * 8 * 4
+        )
         self.a_offset = 0
         self.sfa_offset = self.a_offset + self.a_payload_bytes
         self.gate_b_offset = self.sfa_offset + self.a_scale_bytes

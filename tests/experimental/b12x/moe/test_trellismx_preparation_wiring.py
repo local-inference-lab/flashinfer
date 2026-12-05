@@ -1029,3 +1029,45 @@ def test_a_raw_scratch_plan_carries_its_declared_smallm_tokens() -> None:
     assert binding.trellismx_smallm_scratch is None
     # Dispatch's decision, not the bundle's default (16): the grouped arm.
     assert _trellismx_smallm_limit(binding) == 0
+
+
+def test_trellismx_tuning_configure_default_membership() -> None:
+    """TUNING.configure() succeeds and default_config is a member for trellismx."""
+
+    from b12x.moe import fused_moe as moe
+    from b12x.moe.fused_moe._tuning import TUNING
+    from b12x.preparation.types import DeviceIdentity
+
+    prepared = _trellismx_bundle()
+    device = DeviceIdentity("nvidia", (12, 0), 188, "NVIDIA RTX PRO 6000")
+    for num_tokens in (1, 16, 128):
+        plan = moe.plan_execution(
+            experts=prepared,
+            capacity=moe.ExecutionCapacity(max_tokens=num_tokens, top_k=2),
+        )
+        assert plan.query.source_format == "trellismx"
+        configured = TUNING.configure(plan.query, device=device)
+        eligible = TUNING.eligible_plan(plan.query, device)
+        assert configured.default in {config for _, config in eligible.candidates}
+        assert configured.default.backend == "dynamic"
+        assert configured.default.dynamic_route_mode == "grouped"
+        assert configured.default.dynamic_tile_m in {16, 32}
+
+
+def test_non_p8_w4a8_direct_materialized_rejects_tile_m32() -> None:
+    """Direct-routed materialized w4a8_mx remains M16-only when p8_small_m is False."""
+
+    import pytest
+
+    from b12x.moe._shared.kernels.dynamic.kernel import MoEDynamicKernelBackend
+
+    with pytest.raises(ValueError, match="direct routing requires"):
+        MoEDynamicKernelBackend(
+            sf_vec_size=32,
+            mma_tiler_mn=(32, 128),
+            quant_recipe="w4a8_mx",
+            w4a8_repacked=True,
+            direct_routing=True,
+            materialize_intermediate=True,
+            p8_small_m=False,
+        )

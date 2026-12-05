@@ -36,6 +36,12 @@ class CsfInlineReader:
         self.plane.shared_exceptions = True
         self.expert_bytes = self.plane.rows * self.plane.columns
         self.coherent = bool(coherent)
+        self._fast_1bit_d3 = (
+            self.plane.destination == 3
+            and self.plane.storage.bits == 1
+            and self.plane.storage.rows % 128 == 0
+            and self.plane.columns % 4 == 0
+        )
 
     @cute.jit
     def _ld_u32(self, addr: Int64) -> Uint32:
@@ -1040,12 +1046,7 @@ class CsfInlineReader:
         contain the section, row group and column group matching ``group``.
         """
         storage = cute.recast_ptr(storage, dtype=cutlass.Uint8)
-        fast_1bit_d3 = (
-            self.plane.destination == 3
-            and self.plane.storage.bits == 1
-            and self.plane.storage.rows % 128 == 0
-            and self.plane.columns % 4 == 0
-        )
+        fast_1bit_d3 = self._fast_1bit_d3
         if cutlass.const_expr(coordinates is not None):
             section, row_group, column_group = coordinates
             source_expert = expert * Int32(self.plane.sections) + section
@@ -1204,12 +1205,7 @@ class CsfInlineReader:
         """Reconstruct a ready compact slot and synchronize the decoding warp."""
         storage = cute.recast_ptr(storage, dtype=cutlass.Uint8)
         address = target.toint().to(Int32)
-        if cutlass.const_expr(
-            self.plane.destination == 3
-            and self.plane.storage.bits == 1
-            and self.plane.storage.rows % 128 == 0
-            and self.plane.columns % 4 == 0
-        ):
+        if cutlass.const_expr(self._fast_1bit_d3):
             first = ld_shared_u32(address + Int32(384))
             end = ld_shared_u32(address + Int32(388))
             position, replacement = Int32(0), Uint32(0)
