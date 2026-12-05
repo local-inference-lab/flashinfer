@@ -95,15 +95,23 @@ class W4A16TopKSumKernel:
             and self.topk <= 32
         )
         packs = self.hidden_size // 8
-        self.vec8_tiles_h = 14 if packs >= 256 else 4 if packs >= 128 else 1
-        self.vec8_packs_per_tile = (packs + self.vec8_tiles_h - 1) // self.vec8_tiles_h
-        self.vec8_threads = (
-            64
-            if self.vec8_packs_per_tile <= 64
-            else 128
-            if self.vec8_packs_per_tile <= 128
-            else 256
-        )
+        if 256 <= packs <= 512 and packs % 32 == 0:
+            # Cover the token with whole warps in one CTA.
+            self.vec8_tiles_h = 1
+            self.vec8_packs_per_tile = packs
+            self.vec8_threads = packs
+        else:
+            self.vec8_tiles_h = 14 if packs >= 256 else 4 if packs >= 128 else 1
+            self.vec8_packs_per_tile = (
+                packs + self.vec8_tiles_h - 1
+            ) // self.vec8_tiles_h
+            self.vec8_threads = (
+                64
+                if self.vec8_packs_per_tile <= 64
+                else 128
+                if self.vec8_packs_per_tile <= 128
+                else 256
+            )
 
     @cute.jit
     def _unpack_pair(self, value: cutlass.Uint32):
