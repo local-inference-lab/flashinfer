@@ -30,13 +30,47 @@ from b12x.comm.pcie._oneshot_cute import (
     _PLAIN_GRAPH_EPOCH_OFFSET,
 )
 from b12x.preparation import CollectiveRequirement, PreparationSession, PreparedCall
-from b12x.norm.mhc._fused_ar_nonlagged import (
+from b12x.norm.mhc import (
     NONLAGGED_AR_MHC_MAX_TOKENS,
+    NONLAGGED_AR_MHC_PARTIAL_COLS,
     compile_nonlagged_allreduce_mhc,
     nonlagged_ar_mhc_partials_shape,
+    nonlagged_ar_mhc_tile_and_splits,
     oneshot_channel_sentinel_params,
     supports_nonlagged_allreduce_mhc,
 )
+
+
+def test_nonlagged_allreduce_mhc_public_api():
+    from b12x.norm import mhc
+    from b12x.norm.mhc import _fused_ar_nonlagged
+
+    public_names = (
+        "NONLAGGED_AR_MHC_MAX_TOKENS",
+        "NONLAGGED_AR_MHC_PARTIAL_COLS",
+        "compile_nonlagged_allreduce_mhc",
+        "nonlagged_ar_mhc_partials_shape",
+        "nonlagged_ar_mhc_tile_and_splits",
+        "oneshot_channel_sentinel_params",
+        "supports_nonlagged_allreduce_mhc",
+    )
+    listed = set(dir(mhc))
+    for name in public_names:
+        assert name in mhc.META.entry_points
+        assert name in mhc.__all__
+        assert name in listed
+        assert getattr(mhc, name) is getattr(_fused_ar_nonlagged, name)
+
+    assert NONLAGGED_AR_MHC_MAX_TOKENS == 128
+    assert NONLAGGED_AR_MHC_PARTIAL_COLS == 36
+    assert nonlagged_ar_mhc_tile_and_splits(4, 4096, 188) == (16, 128)
+    assert nonlagged_ar_mhc_partials_shape(4, 4096, 188) == (4, 36, 128)
+    assert (
+        supports_nonlagged_allreduce_mhc(
+            torch.device("cpu"), 4, 4096, torch.bfloat16, 2
+        )
+        is False
+    )
 
 
 def _sm120_required(device: torch.device | None = None):
