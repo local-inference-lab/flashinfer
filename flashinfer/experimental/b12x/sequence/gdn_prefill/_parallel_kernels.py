@@ -573,6 +573,7 @@ class _BoundaryKernel(_RecurrenceKernel):
                                             b2,
                                             b3,
                                         )
+                            cute.arch.fence_view_async_shared()
                             cute.arch.sync_threads()
 
 
@@ -799,7 +800,7 @@ def compile_auxiliary(binding) -> Auxiliary:
                 *args,
                 current_cuda_stream(),
                 compile_spec=KernelCompileSpec.from_key(
-                    f"sequence.gdn_prefill.{name}", 2, compile_key
+                    f"sequence.gdn_prefill.{name}", 3, compile_key
                 ),
             )
         )

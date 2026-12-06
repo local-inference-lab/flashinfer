@@ -43,7 +43,7 @@ from b12x._lib.intrinsics.atomics import (
     st_shared_i32,
 )
 from ..._lib.runtime_control import raise_if_kernel_resolution_frozen
-from b12x._lib.utils.device import current_cuda_stream
+from b12x._lib.utils.device import current_cuda_stream, effective_cooperative_sms
 from b12x._lib.utils.pointers import make_ptr
 
 MXFP4_INDEX_PAGE_SIZE = 64
@@ -867,6 +867,7 @@ def prepare_fused_mxfp4(
     candidate_lengths=None,
     page_size=64,
     ctas_per_row=None,
+    reserve_sms: int = 0,
     _vector_output_pairs=None,
 ):
     """Prepare streaming top-512 selection with complete per-rank head scores.
@@ -978,7 +979,7 @@ def prepare_fused_mxfp4(
         candidate_lengths = cache_lengths
     if not 0 < width < 2**31 or max_width >= 2**31:
         raise ValueError("logical positions must fit int32")
-    sms = torch.cuda.get_device_properties(device).multi_processor_count
+    sms = effective_cooperative_sms(device, reserve_sms)
     if ctas_per_row is None:
         ctas_per_row = max(1, min((width + 511) // 512, sms // rows))
     ctas_per_row = int(ctas_per_row)
@@ -1103,7 +1104,7 @@ def prepare_fused_mxfp4(
             kernel,
             *args,
             compile_spec=KernelCompileSpec.from_key(
-                "attention.indexer.fused_indexer", 11, key
+                "attention.indexer.fused_indexer", 12, key
             ),
         )
         _check_mxfp4_cooperative_residency(kernel, launcher, num_rows=rows, num_sms=sms)

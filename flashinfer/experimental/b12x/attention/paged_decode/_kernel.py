@@ -1181,6 +1181,8 @@ class PagedDecodeKernel:
                                 valid_rows=tile_tokens,
                                 window_lo=warp_window_lo - tile_base,
                             )
+                cute.arch.fence_view_async_shared()
+                cute.arch.sync_warp()
                 with cute.arch.elect_one():
                     cute.arch.mbarrier_arrive(empty + buf)
                 t += num_key_groups

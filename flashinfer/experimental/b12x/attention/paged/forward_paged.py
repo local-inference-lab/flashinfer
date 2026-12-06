@@ -8458,6 +8458,7 @@ class PagedFp8DecodeRawForwardKernel:
         if tidx == Int32(0):
             cute.arch.mbarrier_init(mbar_ptr_K, Int32(1))
             cute.arch.mbarrier_init(mbar_ptr_V, Int32(1))
+        cute.arch.mbarrier_init_fence()
         cute.arch.sync_threads()
 
         payload_u8 = storage.payload.get_tensor(
@@ -8866,6 +8867,8 @@ class PagedFp8DecodeRawForwardKernel:
             )
             consumer_state.advance()
             tile_base += self.stage_tile_rows
+            cute.arch.fence_view_async_shared()
+            cute.arch.sync_threads()
             if tile_base < cache_len:
                 if warp_linear_idx == Int32(0):
                     _issue_paged_kv_tma_copy_2planes_tma_single_stage(
@@ -9242,6 +9245,7 @@ class PagedBf16ExtendRawForwardKernel:
         if tidx < Int32(self.num_stages):
             cute.arch.mbarrier_init(mbar_ptr_K + tidx, Int32(1))
             cute.arch.mbarrier_init(mbar_ptr_V + tidx, Int32(1))
+        cute.arch.mbarrier_init_fence()
         cute.arch.sync_threads()
 
         payload_u8 = storage.payload.get_tensor(
@@ -9816,6 +9820,7 @@ class PagedBf16ExtendRawForwardKernel:
             consumer_state.advance()
             tile_base += Int32(self.stage_tile_rows)
             prefetch_base += Int32(self.stage_tile_rows)
+            cute.arch.fence_view_async_shared()
             cute.arch.sync_threads()
 
         for mma_q in cutlass.range_constexpr(self.num_mma_q):
@@ -10393,6 +10398,7 @@ class PagedFp8ExtendRawForwardKernel:
             if tidx < Int32(self.num_stages):
                 cute.arch.mbarrier_init(mbar_ptr_K + tidx, Int32(1))
                 cute.arch.mbarrier_init(mbar_ptr_V + tidx, Int32(1))
+            cute.arch.mbarrier_init_fence()
             cute.arch.sync_threads()
 
         payload_u8 = storage.payload.get_tensor(
@@ -10778,6 +10784,8 @@ class PagedFp8ExtendRawForwardKernel:
                     lane,
                     warp_q_idx,
                 )
+                if const_expr(not self.use_cooperative_kv_load):
+                    cute.arch.fence_view_async_shared()
                 cute.arch.sync_threads()
                 if const_expr(self.use_overlapped_tma_kv_load and self.num_stages == 1):
                     if (
@@ -10918,6 +10926,8 @@ class PagedFp8ExtendRawForwardKernel:
                     lane,
                     warp_q_idx,
                 )
+                if const_expr(not self.use_cooperative_kv_load):
+                    cute.arch.fence_view_async_shared()
                 cute.arch.sync_threads()
                 if const_expr(self.use_overlapped_tma_kv_load and self.num_stages == 1):
                     if (
@@ -11193,6 +11203,12 @@ class PagedFp8ExtendRawForwardKernel:
 
             consumer_state.advance()
             tile_base += Int32(self.stage_tile_rows)
+            if const_expr(
+                not self.use_cooperative_kv_load and not self.use_overlapped_tma_kv_load
+            ):
+                cute.arch.fence_view_async_shared()
+                if const_expr(self.num_stages == 1):
+                    cute.arch.sync_threads()
             if const_expr(self.num_stages == 1) and tile_base < chunk_end:
                 if const_expr(self.use_cooperative_kv_load):
                     _issue_paged_kv_cp_async_64x128(

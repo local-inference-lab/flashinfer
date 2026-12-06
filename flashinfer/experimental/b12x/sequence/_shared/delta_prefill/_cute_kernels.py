@@ -1569,6 +1569,7 @@ class _RecurrenceKernel:
             for stage_index in cutlass.range_constexpr(self.stages):
                 cute.arch.mbarrier_init(full_bar + stage_index, Int32(33))
                 cute.arch.mbarrier_init(empty_bar + stage_index, Int32(self.mma_warps))
+        cute.arch.mbarrier_init_fence()
         if rank >= Int32(0):
             entry = thread
             while entry < Int32(self.band_tiles + 1):
@@ -2283,6 +2284,7 @@ class _RecurrenceKernel:
                                     atomic_add_shared_i32(finished_addr, Int32(1))
                                 zero_announced = cutlass.Boolean(True)
                         # Every read of this stage is done: release it to the producer.
+                        cute.arch.fence_view_async_shared()
                         cute.arch.sync_warp()
                         if lane == Int32(0):
                             cute.arch.mbarrier_arrive(empty_bar + stage)
@@ -2462,7 +2464,7 @@ def _compile_recurrence(
         Int32(0),
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
-            "sequence.delta_prefill.recurrence", 2, key[:1] + key[2:]
+            "sequence.delta_prefill.recurrence", 3, key[:1] + key[2:]
         ),
     )
 

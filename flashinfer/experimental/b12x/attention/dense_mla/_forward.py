@@ -314,6 +314,7 @@ class DenseMlaForwardKernel:
                 global_sum_fragment[0] = global_sum[0]
                 global_sum_fragment[1] = global_sum[1]
 
+            cute.arch.fence_view_async_shared()
             cute.arch.barrier(
                 barrier_id=barrier_id,
                 number_of_threads=128,
@@ -552,6 +553,7 @@ class DenseMlaForwardKernel:
                     mbar_base + Int32(self.kv_stages + stage),
                     Int32(self.query_tile),
                 )
+        cute.arch.mbarrier_init_fence()
         cute.arch.barrier()
 
         if warp == Int32(self.math_warps):

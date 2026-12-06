@@ -179,10 +179,15 @@ class W4A8MaterializedPhase2Kernel:
                 if trellis_bits is not None
                 else None
             )
-        if rate is not None and rate != TRELLIS_RATE_P25 and rate.symbol_bits not in (
-            2,
-            3,
-            4,
+        if (
+            rate is not None
+            and rate != TRELLIS_RATE_P25
+            and rate.symbol_bits
+            not in (
+                2,
+                3,
+                4,
+            )
         ):
             raise ValueError(
                 f"materialized FC2 trellis rate must be K2, K3, K4 or p25; got {rate}"
@@ -194,9 +199,7 @@ class W4A8MaterializedPhase2Kernel:
         )
         self.trellis_tile_u32 = 0 if rate is None else rate.tile_u32
         self.b_stage_bytes = (
-            self.tile_n * self.tile_k // 2
-            if rate is None
-            else 256 * rate.tile_u32
+            self.tile_n * self.tile_k // 2 if rate is None else 256 * rate.tile_u32
         )
         self.b_storage_bytes = self.stages * self.b_stage_bytes
         self.use_tma_b = (
@@ -864,9 +867,7 @@ class W4A8MaterializedPhase2Kernel:
             if cutlass.const_expr(self.trellis_operands_per_symbol == 2):
                 tr_ia, tr_ib, tr_s2 = trellis128_pair_lane_geom(lane, 0, 4)
             else:
-                tr_ia, tr_ib, tr_s2 = _w4a8_trellis_lane_geom(
-                    lane, self.trellis_bits
-                )
+                tr_ia, tr_ib, tr_s2 = _w4a8_trellis_lane_geom(lane, self.trellis_bits)
             trellis_lut_addr = Int64(smem_base + Int32(self.trellis_lut_offset))
             if cutlass.const_expr(self.trellis_direct_lut):
                 trellis_lut_addr = trellis_lut.iterator.toint()
@@ -1567,6 +1568,7 @@ class W4A8MaterializedPhase2Kernel:
             if tid == Int32(0):
                 for s in cutlass.range_constexpr(self.stages):
                     cute.arch.mbarrier_init(mbar_base + Int32(s), Int32(1))
+            cute.arch.mbarrier_init_fence()
             cute.arch.sync_threads()
 
         no_tail_barrier = self.stages >= 3
@@ -1746,6 +1748,8 @@ class W4A8MaterializedPhase2Kernel:
                         fragment[2] = d2
                         fragment[3] = d3
 
+            if cutlass.const_expr(self.use_tma_b):
+                cute.arch.fence_view_async_shared()
             if cutlass.const_expr(not no_tail_barrier):
                 cute.arch.sync_threads()
             k64_slice += Int32(1)

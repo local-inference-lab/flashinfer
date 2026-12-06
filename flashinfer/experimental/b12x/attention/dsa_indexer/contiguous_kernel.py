@@ -1093,6 +1093,7 @@ class DSAContiguousLogitsKernel:
 
         if tx == 0:
             cute.arch.mbarrier_init(mbar_ptr_k, Int32(1))
+        cute.arch.mbarrier_init_fence()
         row_linear = tx
         while row_linear < Int32(_BLOCK_Q):
             q_row = q_tile_base + row_linear
@@ -1671,6 +1672,7 @@ class DSAContiguousLogitsPrefillKernel:
 
         if tx == 0:
             cute.arch.mbarrier_init(mbar_ptr_k, Int32(1))
+        cute.arch.mbarrier_init_fence()
         row_linear = tx
         while row_linear < Int32(_PREFILL_BLOCK_Q):
             q_row = q_tile_base + row_linear
@@ -2231,6 +2233,7 @@ class DSAContiguousLogitsPrefill512Kernel:
 
         if tx == 0:
             cute.arch.mbarrier_init(mbar_ptr_k, Int32(1))
+        cute.arch.mbarrier_init_fence()
         row_linear = tx
         while row_linear < Int32(_PREFILL512_BLOCK_Q):
             q_row = q_tile_base + row_linear
@@ -3180,7 +3183,7 @@ def run_contiguous_logits_kernel(
         )
     compile_spec = KernelCompileSpec.from_facts(
         "attention.indexer.contiguous_logits",
-        3,
+        4,
         *facts,
     )
     if launcher is not None:
@@ -3363,7 +3366,7 @@ def run_contiguous_block_scores_kernel(
     )
     compile_spec = KernelCompileSpec.from_facts(
         "attention.indexer.contiguous_block_scores",
-        2,
+        3,
         *facts,
     )
     b12x_launch(

@@ -209,6 +209,7 @@ def _scratch_caps(query, *, device, config):
         paged_logits_k_rows=query.paged_logits_k_rows,
         score_mode=query.score_mode,
         num_idx_heads=query.num_idx_heads,
+        reserve_sms=query.reserve_sms,
     )
 
 
@@ -410,6 +411,7 @@ def _query(caps, invocation):
         cache_format=caps.cache_format,
         max_candidates=caps.max_candidates,
         candidate_topk_blocks=caps.candidate_topk_blocks,
+        reserve_sms=int(getattr(caps, "reserve_sms", 0)),
         operands=operands,
     )
 

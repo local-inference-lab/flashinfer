@@ -857,6 +857,7 @@ class ContiguousAttentionForwardKernel:
         mbar_ptr_Q = storage.mbar_ptr.data_ptr()
         if warp_idx == 0:
             cute.arch.mbarrier_init(mbar_ptr_Q, 1)
+        cute.arch.mbarrier_init_fence()
         cute.arch.sync_threads()
 
         pipeline_kv_consumer_group = cutlass.pipeline.CooperativeGroup(
@@ -1560,6 +1561,7 @@ class ContiguousAttentionForwardKernel:
                     batch_idx,
                 )
 
+            cute.arch.fence_view_async_shared()
             cute.arch.barrier(
                 barrier_id=int(NamedBarrierFwd.PFull),
                 number_of_threads=self.num_threads,

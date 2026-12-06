@@ -1,0 +1,837 @@
+"""SM120 Green-Context and cooperative SM contract regressions for DSA indexer."""
+
+from __future__ import annotations
+
+from dataclasses import replace
+from types import SimpleNamespace
+
+import pytest
+import torch
+
+from b12x._lib.utils.device import (
+    effective_cooperative_sms,
+    get_active_sm_count,
+    get_num_sm,
+)
+from b12x.preparation import DeviceIdentity, FrozenMapping
+
+
+def _require_sm120() -> torch.device:
+    if not torch.cuda.is_available():
+        pytest.skip("requires CUDA")
+    cap = torch.cuda.get_device_capability(0)
+    if cap != (12, 0):
+        pytest.skip(f"requires SM120, got {cap}")
+    return torch.device("cuda", 0)
+
+
+def _clamp_cooperative_grid(
+    grid: tuple[int, int, int], capacity: int
+) -> tuple[int, int, int]:
+    """Mirror Helios clamp_cooperative_grid: clamp the largest grid axis to fit capacity."""
+    axis = 0
+    if grid[1] > grid[axis]:
+        axis = 1
+    if grid[2] > grid[axis]:
+        axis = 2
+    plane = max(1, grid[(axis + 1) % 3] * grid[(axis + 2) % 3])
+    max_workers = max(1, capacity // plane)
+    clamped = list(grid)
+    clamped[axis] = min(clamped[axis], max_workers)
+    return (clamped[0], clamped[1], clamped[2])
+
+
+def _fp8_golden_topk(q_fp8, weights, k_fp8, k_scales, page_table, seqlens, topk):
+    q_f = q_fp8.float()
+    k_f = k_fp8.float()
+    rows = q_fp8.shape[0]
+    page_size = k_fp8.shape[1]
+    out_vals = []
+    out_idxs = []
+    for r in range(rows):
+        sl = int(seqlens[r].item())
+        npages = (sl + page_size - 1) // page_size
+        pids = page_table[r, :npages].long()
+        k_seq = k_f[pids].reshape(-1, 128)[:sl]
+        ks_seq = k_scales[pids].reshape(-1)[:sl]
+        dots = torch.einsum("hd,td->ht", q_f[r], k_seq)
+        scores = (torch.relu(dots) * weights[r, :, None]).sum(dim=0) * ks_seq
+        k = min(topk, sl)
+        vals, idxs = torch.topk(scores, k)
+        out_vals.append(vals)
+        out_idxs.append(idxs)
+    return out_vals, out_idxs
+
+
+def _assert_fp8_topk_matches(got_idx, got_val, ref_vals, topk, *, atol=2e-2):
+    for r, ref_v in enumerate(ref_vals):
+        k = ref_v.numel()
+        got_v = torch.sort(got_val[r], descending=True).values
+        torch.testing.assert_close(got_v[:k], ref_v, atol=atol, rtol=atol)
+        if k < topk:
+            assert torch.all(got_idx[r, got_val[r] == float("-inf")] == -1)
+
+
+def _capture_kernel_nodes(fn, stream: torch.cuda.Stream):
+    import cuda.bindings.driver as cu
+
+    raw_stream = cu.CUstream(stream.cuda_stream)
+    st = cu.cuStreamBeginCapture(
+        raw_stream, cu.CUstreamCaptureMode.CU_STREAM_CAPTURE_MODE_RELAXED
+    )[0]
+    assert st == cu.CUresult.CUDA_SUCCESS
+    try:
+        with torch.cuda.stream(stream):
+            fn()
+    finally:
+        st, graph = cu.cuStreamEndCapture(raw_stream)
+    assert st == cu.CUresult.CUDA_SUCCESS
+    st, _, count = cu.cuGraphGetNodes(graph)
+    assert st == cu.CUresult.CUDA_SUCCESS
+    st, nodes, _ = cu.cuGraphGetNodes(graph, count)
+    assert st == cu.CUresult.CUDA_SUCCESS
+    kernel_nodes = []
+    for node in nodes:
+        st, node_type = cu.cuGraphNodeGetType(node)
+        assert st == cu.CUresult.CUDA_SUCCESS
+        if node_type == cu.CUgraphNodeType.CU_GRAPH_NODE_TYPE_KERNEL:
+            kernel_nodes.append(node)
+    return graph, kernel_nodes
+
+
+def _kernel_node_cooperative_flag(node) -> int:
+    import cuda.bindings.driver as cu
+
+    st, val = cu.cuGraphKernelNodeGetAttribute(
+        node, cu.CUkernelNodeAttrID.CU_LAUNCH_ATTRIBUTE_COOPERATIVE
+    )
+    assert st == cu.CUresult.CUDA_SUCCESS
+    return int(val.cooperative)
+
+
+def test_dsa_indexer_reserve_sms_validation() -> None:
+    from b12x.attention.dsa_indexer._tuning import DsaIndexerQuery, _validate_query
+    from b12x.attention.dsa_indexer.api import Caps
+    from b12x.attention.dsa_indexer.scratch import (
+        B12XIndexerPagedScratchCaps,
+        B12XIndexerScratchCaps,
+        INDEXER_SOURCE_LAYOUT_PAGED,
+    )
+
+    for bad in (-1, True, False, "4"):
+        with pytest.raises(ValueError, match="reserve_sms"):
+            Caps(
+                device="cpu",
+                num_q_heads=32,
+                max_q_rows=4,
+                max_page_table_width=64,
+                topk=512,
+                reserve_sms=bad,  # type: ignore[arg-type]
+            )
+        with pytest.raises(ValueError, match="reserve_sms"):
+            B12XIndexerScratchCaps(
+                device="cpu",
+                source_layout=INDEXER_SOURCE_LAYOUT_PAGED,
+                num_q_heads=32,
+                max_q_rows=4,
+                max_page_table_width=64,
+                topk=512,
+                reserve_sms=bad,  # type: ignore[arg-type]
+            )
+        with pytest.raises(ValueError, match="reserve_sms"):
+            B12XIndexerPagedScratchCaps(
+                device="cpu",
+                num_q_heads=32,
+                max_q_rows=4,
+                max_page_table_width=64,
+                topk=512,
+                reserve_sms=bad,  # type: ignore[arg-type]
+            )
+
+    dev = DeviceIdentity("nvidia", (12, 0), 188, "RTX PRO 6000")
+    base_query = DsaIndexerQuery(
+        source_layout="paged",
+        mode="decode",
+        dtype="bfloat16",
+        kv_dtype="uint8",
+        num_q_heads=32,
+        num_idx_heads=1,
+        max_q_rows=4,
+        max_k_rows=4096,
+        top_k=512,
+        page_size=64,
+        score_mode="dsa",
+        shared_page_table=False,
+        max_page_table_width=64,
+        route="auto",
+        output_physical_slots=False,
+        supertile_k=0,
+        prefill_block_k=256,
+        reserve_paged_logits=False,
+        paged_logits_k_rows=0,
+        operands=FrozenMapping({}),
+    )
+    _validate_query(replace(base_query, reserve_sms=28), dev)
+    with pytest.raises(ValueError, match="reserve_sms"):
+        _validate_query(replace(base_query, reserve_sms=-1), dev)
+    with pytest.raises(ValueError, match="reserve_sms"):
+        _validate_query(replace(base_query, reserve_sms=188), dev)
+
+
+def test_dsa_indexer_tuning_and_mxfp4_respect_reserve_sms() -> None:
+    from b12x.attention.dsa_indexer._mxfp4_preparation import (
+        _multiquery_dense_spec,
+        resolve_fused_mxfp4_kwargs,
+    )
+    from b12x.attention.dsa_indexer._mxfp4_tuning import (
+        FusedMXFP4Config,
+        configuration_values,
+        default_fused_config,
+    )
+    from b12x.attention.dsa_indexer._tuning import (
+        DsaIndexerConfig,
+        DsaIndexerQuery,
+        FUSED_MERGE_AUTO,
+        FUSED_MERGE_COOPERATIVE,
+        TUNING,
+        _equivalence,
+        _tuning_ctas,
+        _validate_config,
+    )
+
+    dev = DeviceIdentity("nvidia", (12, 0), 188, "RTX PRO 6000")
+    fp8_query = DsaIndexerQuery(
+        source_layout="paged",
+        mode="decode",
+        dtype="bfloat16",
+        kv_dtype="uint8",
+        num_q_heads=32,
+        num_idx_heads=1,
+        max_q_rows=4,
+        max_k_rows=512 * 64,
+        top_k=2048,
+        page_size=64,
+        score_mode="dsa",
+        shared_page_table=False,
+        max_page_table_width=512,
+        route="auto",
+        output_physical_slots=False,
+        supertile_k=0,
+        prefill_block_k=256,
+        reserve_paged_logits=False,
+        paged_logits_k_rows=0,
+        operands=FrozenMapping({}),
+        reserve_sms=0,
+    )
+    assert _tuning_ctas(fp8_query, dev) == 47
+    assert _tuning_ctas(replace(fp8_query, reserve_sms=28), dev) == 40
+    assert TUNING.query_schema_version == 25
+
+    mxfp4_query = DsaIndexerQuery(
+        source_layout="paged",
+        mode="decode",
+        dtype="bfloat16",
+        kv_dtype="uint8",
+        num_q_heads=32,
+        num_idx_heads=1,
+        max_q_rows=4,
+        max_k_rows=512 * 64,
+        top_k=512,
+        page_size=64,
+        score_mode="dsa",
+        shared_page_table=False,
+        max_page_table_width=512,
+        route="auto",
+        output_physical_slots=False,
+        supertile_k=0,
+        prefill_block_k=256,
+        reserve_paged_logits=False,
+        paged_logits_k_rows=0,
+        cache_format="mxfp4",
+        operands=FrozenMapping(
+            {
+                "q_mxfp4": {"alignment": 16},
+                "q_scales": {"alignment": 16},
+                "page_table": {"shape": (4, 512)},
+            }
+        ),
+        reserve_sms=0,
+    )
+    reserved_query = replace(mxfp4_query, reserve_sms=28)  # 160 effective SMs
+    cfg_44 = DsaIndexerConfig(
+        backend="native",
+        fused_merge=FUSED_MERGE_COOPERATIVE,
+        mxfp4=FusedMXFP4Config(ctas_per_row=44, mxfp4_aligned_q=True),
+    )
+    # 4 * 44 = 176 fits 188 SMs but exceeds 160 effective SMs.
+    _validate_config(mxfp4_query, cfg_44, dev)
+    with pytest.raises(ValueError, match="resident capacity"):
+        _validate_config(reserved_query, cfg_44, dev)
+
+    cfg_auto_44 = replace(cfg_44, fused_merge=FUSED_MERGE_AUTO)
+    assert _equivalence(mxfp4_query, dev, cfg_auto_44)["merge"] == "cooperative"
+    assert _equivalence(reserved_query, dev, cfg_auto_44)["merge"] == "serial"
+
+    kwargs = resolve_fused_mxfp4_kwargs(
+        reserved_query, cfg_auto_44, SimpleNamespace(identity=dev)
+    )
+    assert kwargs["num_sms"] == 160
+    assert kwargs["merge_threshold"] == 512 * 64
+
+    assert default_fused_config(reserved_query, dev).ctas_per_row <= 40
+    assert 40 in configuration_values(reserved_query, dev)
+
+    # _multiquery_dense_spec must not double-subtract reserve_sms.
+    mq_query = replace(
+        reserved_query,
+        max_q_rows=8,
+        operands=FrozenMapping(
+            {
+                "q_mxfp4": {"alignment": 16},
+                "q_scales": {"alignment": 16},
+                "page_table": {"shape": (2, 512)},
+            }
+        ),
+    )
+    mq_cfg = TUNING.default_config(mq_query, dev)
+    assert (
+        _multiquery_dense_spec(mq_query, mq_cfg, SimpleNamespace(identity=dev))
+        is not None
+    )
+
+
+def test_dsa_indexer_sm_helpers_route_through_effective_cooperative_sms(
+    monkeypatch,
+) -> None:
+    from b12x.attention.dsa_indexer import _impl, fused_indexer, kernel, scratch
+
+    active_sms = {"value": 160}
+
+    def fake_effective(dev, reserve_sms=0, stream=None, *, available_sms=None):
+        base = active_sms["value"] if available_sms is None else available_sms
+        return effective_cooperative_sms(None, reserve_sms, available_sms=base)
+
+    monkeypatch.setattr(fused_indexer, "effective_cooperative_sms", fake_effective)
+    monkeypatch.setattr(scratch, "effective_cooperative_sms", fake_effective)
+    monkeypatch.setattr(kernel, "effective_cooperative_sms", fake_effective)
+    monkeypatch.setattr(_impl, "effective_cooperative_sms", fake_effective)
+
+    dev = torch.device("cuda", 0)
+    assert (
+        fused_indexer._resolve_default_ctas_per_group(
+            num_rows=4, max_pages=1024, device=dev, reserve_sms=0
+        )
+        == 40
+    )
+    assert (
+        fused_indexer._resolve_default_ctas_per_group(
+            num_rows=4, max_pages=1024, device=dev, reserve_sms=20
+        )
+        == 35
+    )
+    launch_cfg = fused_indexer._resolve_fused_launch_config(
+        num_rows=32, width=4096, device=dev, reserve_sms=20
+    )
+    assert launch_cfg.total_ctas <= 140
+
+    # Uncached persistent/stream CTA queries reflect live SM partition changes.
+    assert kernel._default_dsa_persistent_ctas(0) == 160 * 4
+    active_sms["value"] = 80
+    assert kernel._default_dsa_persistent_ctas(0) == 80 * 4
+    assert kernel._default_dsa_persistent_ctas(0, reserve_sms=16) == 64 * 4
+    assert (
+        kernel._resolve_stream_scorer_ctas(device_index=0, q_rows=4, reserve_sms=16)
+        == 16
+    )
+
+    plan = scratch.plan_indexer_scratch(
+        scratch.B12XIndexerScratchCaps(
+            device=dev,
+            source_layout=scratch.INDEXER_SOURCE_LAYOUT_PAGED,
+            num_q_heads=32,
+            max_q_rows=4,
+            max_page_table_width=512,
+            topk=2048,
+            route=scratch.INDEXER_PAGED_ROUTE_FUSED,
+            reserve_sms=16,
+        )
+    )
+    assert plan.layout.reserve_sms == 16
+    assert plan.layout.fused_ctas_per_group == 16  # (80 - 16) // 4
+
+
+def test_run_fused_paged_indexer_forces_serial_fallback_when_grid_exceeds_effective_sms(
+    monkeypatch,
+) -> None:
+    from b12x.attention.dsa_indexer import fused_indexer
+
+    captured = []
+    monkeypatch.setattr(
+        fused_indexer,
+        "effective_cooperative_sms",
+        lambda _dev, reserve_sms=0: 16 - reserve_sms,
+    )
+    monkeypatch.setattr(fused_indexer, "current_cuda_stream", lambda: None)
+    monkeypatch.setattr(
+        fused_indexer,
+        "_launch_fused",
+        lambda k, *a, **kw: captured.append(k),
+    )
+
+    if not torch.cuda.is_available():
+        pytest.skip("requires CUDA device tensors")
+    dev = torch.device("cuda", 0)
+    rows, heads, topk, pages = 4, 32, 512, 64
+    # 4 * 8 = 32 CTAs > 16 effective SMs (even though ctas_per_group=8 <= 16).
+    fused_indexer.run_fused_paged_indexer(
+        q_bytes=torch.empty((rows, heads, 128), dtype=torch.uint8, device=dev),
+        weights=torch.empty((rows, heads), dtype=torch.float32, device=dev),
+        k_quant_bytes=torch.empty((pages, 64, 128), dtype=torch.uint8, device=dev),
+        k_scales=torch.empty((pages, 64), dtype=torch.float32, device=dev),
+        real_page_table=torch.zeros((rows, pages), dtype=torch.int32, device=dev),
+        seqlens=torch.full((rows,), pages * 64, dtype=torch.int32, device=dev),
+        num_heads=heads,
+        topk=topk,
+        ctas_per_group=8,
+        merge_threshold=0,
+    )
+    assert len(captured) == 1
+    assert captured[0].merge_threshold == fused_indexer._FORCE_LAST_CTA
+    assert captured[0].coop_merge_possible is False
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_sm120_fused_indexer_sets_cuda_cooperative_launch_attribute() -> None:
+    """Cooperative DSAFusedIndexerKernel launches must set CU_LAUNCH_ATTRIBUTE_COOPERATIVE."""
+    import cuda.bindings.driver as cu
+    from b12x.attention.dsa_indexer import fused_indexer, mxfp4
+    from tests.experimental.b12x.attention import test_fused_mxfp4 as tf
+
+    device = _require_sm120()
+    rows, heads, topk, pages = 4, 32, 512, 64
+    q_fp8 = (torch.randn((rows, heads, 128), device=device) * 0.5).to(
+        torch.float8_e4m3fn
+    )
+    weights = torch.randn((rows, heads), dtype=torch.float32, device=device)
+    k_fp8 = (torch.randn((pages, 64, 128), device=device) * 0.5).to(torch.float8_e4m3fn)
+    k_scales = torch.rand((pages, 64), dtype=torch.float32, device=device) + 0.1
+    pt = (
+        torch.arange(pages, dtype=torch.int32, device=device)
+        .unsqueeze(0)
+        .expand(rows, -1)
+        .contiguous()
+    )
+    seqlens = torch.full((rows,), pages * 64, dtype=torch.int32, device=device)
+    out_i = torch.empty((rows, topk), dtype=torch.int32, device=device)
+    out_v = torch.empty((rows, topk), dtype=torch.float32, device=device)
+    pack_cap, state_cap = fused_indexer.fused_indexer_scratch_capacity(rows, topk, 32)
+    pack_v = torch.empty(pack_cap, dtype=torch.float32, device=device)
+    pack_i = torch.empty(pack_cap, dtype=torch.int32, device=device)
+    state = torch.zeros(state_cap, dtype=torch.int32, device=device)
+
+    def _run_fp8(threshold: int):
+        fused_indexer.run_fused_paged_indexer(
+            q_bytes=q_fp8.view(torch.uint8),
+            weights=weights,
+            k_quant_bytes=k_fp8.view(torch.uint8),
+            k_scales=k_scales,
+            real_page_table=pt,
+            seqlens=seqlens,
+            num_heads=heads,
+            topk=topk,
+            ctas_per_group=8,
+            merge_threshold=threshold,
+            out_indices=out_i,
+            out_values=out_v,
+            pack_values=pack_v,
+            pack_indices=pack_i,
+            merge_state=state,
+            merge_state_preinitialized=True,
+        )
+
+    # Warm up both cooperative and serial variants before graph capture.
+    _run_fp8(0)
+    _run_fp8(fused_indexer._FORCE_LAST_CTA)
+    torch.cuda.synchronize(device)
+
+    stream = torch.cuda.Stream(device=device)
+    graph_coop, nodes_coop = _capture_kernel_nodes(lambda: _run_fp8(0), stream)
+    try:
+        assert len(nodes_coop) == 1
+        assert _kernel_node_cooperative_flag(nodes_coop[0]) == 1
+    finally:
+        cu.cuGraphDestroy(graph_coop)
+
+    graph_serial, nodes_serial = _capture_kernel_nodes(
+        lambda: _run_fp8(fused_indexer._FORCE_LAST_CTA), stream
+    )
+    try:
+        assert len(nodes_serial) == 1
+        assert _kernel_node_cooperative_flag(nodes_serial[0]) == 0
+    finally:
+        cu.cuGraphDestroy(graph_serial)
+
+    # Verify MXFP4 cooperative kernel node also carries CU_LAUNCH_ATTRIBUTE_COOPERATIVE=1.
+    case = tf._case(page_size=64, gathered=False, shared=False, width=4096)
+    case.args["ctas_per_row"] = 8
+    case.mutate(0, case.width, "mixed")
+    call = mxfp4.prepare_fused_mxfp4(**case.args)
+    torch.cuda.synchronize(device)
+    graph_mxfp4, nodes_mxfp4 = _capture_kernel_nodes(call, stream)
+    try:
+        coop_flags = [_kernel_node_cooperative_flag(n) for n in nodes_mxfp4]
+        assert 1 in coop_flags, f"expected cooperative MXFP4 node, got {coop_flags}"
+    finally:
+        cu.cuGraphDestroy(graph_mxfp4)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_sm120_fp8_and_mxfp4_fused_indexer_green_context_no_deadlock() -> None:
+    """FP8 and MXFP4 fused indexer execute cleanly inside a partitioned Green Context."""
+    import cuda.bindings.driver as cu
+    from flashinfer.green_ctx import split_device_green_ctx_by_sm_count
+    from b12x.attention.dsa_indexer import fused_indexer, mxfp4
+    from tests.experimental.b12x.attention import test_fused_mxfp4 as tf
+
+    device = _require_sm120()
+    total_sms = get_num_sm(device)
+    assert total_sms >= 64
+    streams, resources = split_device_green_ctx_by_sm_count(device, [32])
+    small_stream = streams[0]
+    small_sms = int(resources[0].sm.smCount)
+    assert 8 <= small_sms < total_sms
+
+    st, gctx = cu.cuStreamGetGreenCtx(cu.CUstream(small_stream.cuda_stream))
+    assert st == cu.CUresult.CUDA_SUCCESS
+    st, green_cu_ctx = cu.cuCtxFromGreenCtx(gctx)
+    assert st == cu.CUresult.CUDA_SUCCESS
+
+    rows, heads, topk, pages = 4, 32, 512, 128
+    torch.manual_seed(20261206)
+    q_fp8 = (torch.randn((rows, heads, 128), device=device) * 0.5).to(
+        torch.float8_e4m3fn
+    )
+    weights = torch.randn((rows, heads), dtype=torch.float32, device=device)
+    k_fp8 = (torch.randn((pages, 64, 128), device=device) * 0.5).to(torch.float8_e4m3fn)
+    k_scales = torch.rand((pages, 64), dtype=torch.float32, device=device) + 0.1
+    pt = (
+        torch.arange(pages, dtype=torch.int32, device=device)
+        .unsqueeze(0)
+        .expand(rows, -1)
+        .contiguous()
+    )
+    seqlens = torch.tensor(
+        [pages * 64, pages * 64 - 19, pages * 64 - 131, 777],
+        dtype=torch.int32,
+        device=device,
+    )
+    ref_vals, _ = _fp8_golden_topk(q_fp8, weights, k_fp8, k_scales, pt, seqlens, topk)
+
+    # Pre-allocate MXFP4 buffers on primary context before pushing Green Context.
+    case_auto = tf._case(page_size=64, gathered=False, shared=False, width=4096)
+    case_auto.args["ctas_per_row"] = None
+    expected_auto, logical_auto = case_auto.mutate(0, case_auto.width, "mixed")
+
+    case_over = tf._case(page_size=64, gathered=False, shared=False, width=4096)
+    case_over.args["ctas_per_row"] = (
+        small_sms // 2
+    )  # rows * ctas = 2 * small_sms > small_sms
+    expected_over, logical_over = case_over.mutate(1, case_over.width, "mixed")
+    torch.cuda.synchronize(device)
+
+    st = cu.cuCtxPushCurrent(green_cu_ctx)[0]
+    assert st == cu.CUresult.CUDA_SUCCESS
+    try:
+        with torch.cuda.stream(small_stream):
+            assert get_active_sm_count(0) == small_sms
+            assert effective_cooperative_sms(device, 0) == small_sms
+
+            # 1. FP8 default cooperative path sized to small_sms.
+            idx_auto, val_auto = fused_indexer.run_fused_paged_indexer(
+                q_bytes=q_fp8.view(torch.uint8),
+                weights=weights,
+                k_quant_bytes=k_fp8.view(torch.uint8),
+                k_scales=k_scales,
+                real_page_table=pt,
+                seqlens=seqlens,
+                num_heads=heads,
+                topk=topk,
+            )
+            small_stream.synchronize()
+            _assert_fp8_topk_matches(idx_auto, val_auto, ref_vals, topk)
+
+            # 2. FP8 oversized explicit ctas_per_group -> automatic serial fallback.
+            idx_over, val_over = fused_indexer.run_fused_paged_indexer(
+                q_bytes=q_fp8.view(torch.uint8),
+                weights=weights,
+                k_quant_bytes=k_fp8.view(torch.uint8),
+                k_scales=k_scales,
+                real_page_table=pt,
+                seqlens=seqlens,
+                num_heads=heads,
+                topk=topk,
+                ctas_per_group=small_sms // 2,
+                merge_threshold=0,
+            )
+            small_stream.synchronize()
+            _assert_fp8_topk_matches(idx_over, val_over, ref_vals, topk)
+
+            # 3. MXFP4 default cooperative path sized to small_sms.
+            call_auto = mxfp4.prepare_fused_mxfp4(**case_auto.args)
+            call_auto()
+            small_stream.synchronize()
+            tf._assert_selected(case_auto, expected_auto, logical_auto)
+
+            # 4. MXFP4 oversized explicit ctas_per_row -> automatic serial fallback.
+            call_over = mxfp4.prepare_fused_mxfp4(**case_over.args)
+            call_over()
+            small_stream.synchronize()
+            tf._assert_selected(case_over, expected_over, logical_over)
+    finally:
+        cu.cuCtxPopCurrent()
+
+    assert get_active_sm_count(0) == total_sms
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize(
+    "grid_layout,tile_schedule,rows,ctas_per_row",
+    [
+        ("flat", "contiguous", 4, None),
+        ("row_major", "contiguous", 4, None),
+        ("row_major", "cyclic", 4, None),
+        ("slice_major", "contiguous", 4, None),
+        ("slice_major", "cyclic", 4, None),
+        # Row-axis clamping: rows > ctas_per_row so Helios clamps the row dimension.
+        ("row_major", "cyclic", 16, 11),
+        ("slice_major", "contiguous", 16, 11),
+    ],
+)
+def test_sm120_mxfp4_survives_helios_cooperative_grid_clamping_in_green_ctx(
+    monkeypatch,
+    grid_layout: str,
+    tile_schedule: str,
+    rows: int,
+    ctas_per_row: int | None,
+) -> None:
+    """Compile full-device cooperative MXFP4 graph, clamp grid per Helios, replay in Green Context."""
+    import cuda.bindings.driver as cu
+    from flashinfer.green_ctx import split_device_green_ctx_by_sm_count
+    from b12x.attention.dsa_indexer import fused_indexer, mxfp4
+    from tests.experimental.b12x.attention import test_fused_mxfp4 as tf
+
+    device = _require_sm120()
+    full_sms = get_num_sm(device)
+    assert full_sms >= 160, f"expected >=160 SMs on SM120, got {full_sms}"
+
+    streams, resources = split_device_green_ctx_by_sm_count(device, [32])
+    compute_stream = streams[1]
+    compute_sms = int(resources[1].sm.smCount)
+    assert compute_sms < full_sms
+
+    ctas = (full_sms // rows) if ctas_per_row is None else ctas_per_row
+    assert rows * ctas <= full_sms
+    assert rows * ctas > compute_sms
+
+    constructor = fused_indexer.DSAFusedIndexerKernel
+
+    def configured_kernel(**kwargs):
+        kwargs.update(grid_layout=grid_layout, tile_schedule=tile_schedule)
+        return constructor(**kwargs)
+
+    monkeypatch.setattr(fused_indexer, "DSAFusedIndexerKernel", configured_kernel)
+
+    # Build a multi-row MXFP4 case with enough 512-key tiles for all CTAs.
+    width = max(4096, ((ctas * 512 + 4095) // 4096) * 4096)
+    page_size = 64
+    pages = width // page_size
+    page_bytes = page_size * 68
+    pool = torch.empty((pages, page_bytes), dtype=torch.uint8, device=device)
+    gen = torch.Generator().manual_seed(20261206)
+    keys = torch.randint(0, 256, (width, 64), dtype=torch.uint8, generator=gen)
+    scales = (
+        torch.tensor([127, 128, 129, 130], dtype=torch.uint8).expand(width, 4).clone()
+    )
+    pool[:, : page_size * 64].copy_(keys.reshape(pages, page_size * 64))
+    pool[:, page_size * 64 :].copy_(scales.reshape(pages, page_size * 4))
+
+    args = dict(
+        q_mxfp4=torch.empty((rows, 32, 64), dtype=torch.uint8, device=device),
+        q_scales=torch.empty((rows, 32, 4), dtype=torch.uint8, device=device),
+        query_weights=torch.empty((rows, 32), dtype=torch.bfloat16, device=device),
+        index_k_cache=pool,
+        page_table=torch.empty((rows, pages), dtype=torch.int32, device=device),
+        cache_lengths=torch.empty((rows,), dtype=torch.int32, device=device),
+        active_width=torch.empty((1,), dtype=torch.int32, device=device),
+        output_indices=torch.empty((rows, 512), dtype=torch.int32, device=device),
+        output_scores=torch.empty((rows, 512), dtype=torch.float32, device=device),
+        page_size=page_size,
+        ctas_per_row=ctas,
+    )
+    case = tf._Case(args, page_size, width, 0, keys, scales)
+    expected, logical = case.mutate(0, width, "mixed")
+
+    call = mxfp4.prepare_fused_mxfp4(**args)
+    torch.cuda.synchronize(device)
+    tf._assert_selected(case, expected, logical)
+    ref_indices = args["output_indices"].clone()
+    ref_scores = args["output_scores"].clone()
+
+    # Capture on full-SM primary context, then clamp cooperative node grids per Helios.
+    cap_stream = torch.cuda.Stream(device=device)
+    graph, kernel_nodes = _capture_kernel_nodes(call, cap_stream)
+    graph_exec = None
+    try:
+        clamped_any = False
+        for node in kernel_nodes:
+            if _kernel_node_cooperative_flag(node) != 1:
+                continue
+            st, params = cu.cuGraphKernelNodeGetParams(node)
+            assert st == cu.CUresult.CUDA_SUCCESS
+            orig_grid = (
+                int(params.gridDimX),
+                int(params.gridDimY),
+                int(params.gridDimZ),
+            )
+            # Also exercise a non-divisible flat clamp (compute_sms - 2).
+            target_cap = compute_sms - 2 if grid_layout == "flat" else compute_sms
+            new_grid = _clamp_cooperative_grid(orig_grid, target_cap)
+            assert new_grid != orig_grid
+            assert new_grid[0] * new_grid[1] * new_grid[2] <= compute_sms
+            params.gridDimX, params.gridDimY, params.gridDimZ = new_grid
+            st = cu.cuGraphKernelNodeSetParams(node, params)[0]
+            assert st == cu.CUresult.CUDA_SUCCESS
+            clamped_any = True
+        assert clamped_any, "expected a cooperative MXFP4 kernel node to clamp"
+
+        st, graph_exec = cu.cuGraphInstantiate(graph, 0)
+        assert st == cu.CUresult.CUDA_SUCCESS
+
+        # Replay 3 times inside the partitioned Green Context stream.
+        raw_green = cu.CUstream(compute_stream.cuda_stream)
+        for _ in range(3):
+            args["output_indices"].fill_(-17)
+            args["output_scores"].fill_(float("nan"))
+            torch.cuda.synchronize(device)
+            st = cu.cuGraphLaunch(graph_exec, raw_green)[0]
+            assert st == cu.CUresult.CUDA_SUCCESS
+            compute_stream.synchronize()
+            assert not bool(call.scratch[-1].count_nonzero())
+            tf._assert_selected(case, expected, logical)
+            assert torch.equal(
+                torch.sort(args["output_scores"], dim=1).values,
+                torch.sort(ref_scores, dim=1).values,
+            )
+    finally:
+        if graph_exec is not None:
+            cu.cuGraphExecDestroy(graph_exec)
+        cu.cuGraphDestroy(graph)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("rows,clamp_delta", [(4, 0), (4, 2), (8, 3)])
+def test_sm120_fp8_survives_helios_cooperative_grid_clamping_in_green_ctx(
+    rows: int, clamp_delta: int
+) -> None:
+    """Compile full-device cooperative FP8 graph, clamp grid per Helios, replay in Green Context."""
+    import cuda.bindings.driver as cu
+    from flashinfer.green_ctx import split_device_green_ctx_by_sm_count
+    from b12x.attention.dsa_indexer import fused_indexer
+
+    device = _require_sm120()
+    full_sms = get_num_sm(device)
+    assert full_sms >= 160
+
+    streams, resources = split_device_green_ctx_by_sm_count(device, [32])
+    compute_stream = streams[1]
+    compute_sms = int(resources[1].sm.smCount)
+    assert compute_sms < full_sms
+
+    ctas = full_sms // rows
+    assert rows * ctas > compute_sms
+    heads, topk, pages = 32, 512, max(128, ctas * 2)
+
+    torch.manual_seed(20261206 + rows)
+    q_fp8 = (torch.randn((rows, heads, 128), device=device) * 0.5).to(
+        torch.float8_e4m3fn
+    )
+    weights = torch.randn((rows, heads), dtype=torch.float32, device=device)
+    k_fp8 = (torch.randn((pages, 64, 128), device=device) * 0.5).to(torch.float8_e4m3fn)
+    k_scales = torch.rand((pages, 64), dtype=torch.float32, device=device) + 0.1
+    pt = (
+        torch.arange(pages, dtype=torch.int32, device=device)
+        .unsqueeze(0)
+        .expand(rows, -1)
+        .contiguous()
+    )
+    seqlens = torch.tensor(
+        [pages * 64 - r * 73 for r in range(rows)], dtype=torch.int32, device=device
+    )
+    ref_vals, _ = _fp8_golden_topk(q_fp8, weights, k_fp8, k_scales, pt, seqlens, topk)
+
+    out_i = torch.empty((rows, topk), dtype=torch.int32, device=device)
+    out_v = torch.empty((rows, topk), dtype=torch.float32, device=device)
+    pack_cap, state_cap = fused_indexer.fused_indexer_scratch_capacity(
+        rows, topk, full_sms
+    )
+    pack_v = torch.empty(pack_cap, dtype=torch.float32, device=device)
+    pack_i = torch.empty(pack_cap, dtype=torch.int32, device=device)
+    state = torch.zeros(state_cap, dtype=torch.int32, device=device)
+
+    def _run():
+        fused_indexer.run_fused_paged_indexer(
+            q_bytes=q_fp8.view(torch.uint8),
+            weights=weights,
+            k_quant_bytes=k_fp8.view(torch.uint8),
+            k_scales=k_scales,
+            real_page_table=pt,
+            seqlens=seqlens,
+            num_heads=heads,
+            topk=topk,
+            ctas_per_group=ctas,
+            merge_threshold=0,
+            out_indices=out_i,
+            out_values=out_v,
+            pack_values=pack_v,
+            pack_indices=pack_i,
+            merge_state=state,
+            merge_state_preinitialized=True,
+        )
+
+    _run()
+    torch.cuda.synchronize(device)
+    _assert_fp8_topk_matches(out_i, out_v, ref_vals, topk)
+
+    cap_stream = torch.cuda.Stream(device=device)
+    graph, kernel_nodes = _capture_kernel_nodes(_run, cap_stream)
+    graph_exec = None
+    try:
+        assert len(kernel_nodes) == 1
+        node = kernel_nodes[0]
+        assert _kernel_node_cooperative_flag(node) == 1
+        st, params = cu.cuGraphKernelNodeGetParams(node)
+        assert st == cu.CUresult.CUDA_SUCCESS
+        orig_grid = (int(params.gridDimX), int(params.gridDimY), int(params.gridDimZ))
+        new_grid = _clamp_cooperative_grid(orig_grid, compute_sms - clamp_delta)
+        assert new_grid[0] < orig_grid[0]
+        params.gridDimX, params.gridDimY, params.gridDimZ = new_grid
+        st = cu.cuGraphKernelNodeSetParams(node, params)[0]
+        assert st == cu.CUresult.CUDA_SUCCESS
+
+        st, graph_exec = cu.cuGraphInstantiate(graph, 0)
+        assert st == cu.CUresult.CUDA_SUCCESS
+
+        raw_green = cu.CUstream(compute_stream.cuda_stream)
+        for _ in range(3):
+            out_i.fill_(-17)
+            out_v.fill_(float("nan"))
+            torch.cuda.synchronize(device)
+            st = cu.cuGraphLaunch(graph_exec, raw_green)[0]
+            assert st == cu.CUresult.CUDA_SUCCESS
+            compute_stream.synchronize()
+            assert not bool(state.count_nonzero())
+            _assert_fp8_topk_matches(out_i, out_v, ref_vals, topk)
+    finally:
+        if graph_exec is not None:
+            cu.cuGraphExecDestroy(graph_exec)
+        cu.cuGraphDestroy(graph)

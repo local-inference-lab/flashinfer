@@ -8429,9 +8429,7 @@ def prepare_b12x_trellis_w4a8_weights(
     if isinstance(weights, TrellisMxPerExpertWeights):
         from b12x.moe._shared.p8.rates import pack_per_expert_streams_cpu
 
-        rate_set = tuple(
-            rate for rate in PER_EXPERT_RATES if rate in weights.w13_banks
-        )
+        rate_set = tuple(rate for rate in PER_EXPERT_RATES if rate in weights.w13_banks)
         w13_cpu, w2_cpu, _, _, _ = pack_per_expert_streams_cpu(
             weights.w13_banks,
             weights.w2_banks,
@@ -13676,7 +13674,7 @@ def _get_dynamic_kernel(
         ),
         compile_spec=KernelCompileSpec.from_key(
             "integration.tp_moe.dynamic",
-            25,
+            26,
             cache_key,
         ),
         dsl_compile_options=dsl_compile_options,

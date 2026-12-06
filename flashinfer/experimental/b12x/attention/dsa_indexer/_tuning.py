@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass, field, replace
 
+from b12x._lib.utils.device import effective_cooperative_sms
 from b12x.preparation import DeviceIdentity, FrozenMapping
 from b12x.preparation._efficiency import (
     capture_autotune_effort,
@@ -55,6 +56,7 @@ class DsaIndexerQuery:
     cache_format: str = "fp8"
     max_candidates: int = 0
     candidate_topk_blocks: int = 0
+    reserve_sms: int = 0
     autotune_effort: str = field(default_factory=capture_autotune_effort)
 
 
@@ -97,9 +99,29 @@ def _encode_config(config: DsaIndexerConfig) -> dict[str, object]:
     return config.to_dict()
 
 
+def _effective_device_sms(query, device) -> int:
+    return effective_cooperative_sms(
+        None,
+        int(getattr(query, "reserve_sms", 0)),
+        available_sms=int(device.sm_count),
+    )
+
+
 def _validate_query(query: DsaIndexerQuery, _device: DeviceIdentity | None) -> None:
     if not isinstance(query, DsaIndexerQuery):
         raise TypeError("query must be DsaIndexerQuery")
+    if (
+        isinstance(query.reserve_sms, bool)
+        or not isinstance(query.reserve_sms, int)
+        or query.reserve_sms < 0
+    ):
+        raise ValueError("DSA reserve_sms must be a non-negative integer")
+    if _device is not None:
+        effective_cooperative_sms(
+            None,
+            query.reserve_sms,
+            available_sms=int(_device.sm_count),
+        )
     if query.source_layout not in ("paged", "contiguous"):
         raise ValueError("unsupported DSA source layout")
     if query.mode not in ("decode", "prefill"):
@@ -166,10 +188,11 @@ def _validate_config(query, config: DsaIndexerConfig, _device) -> None:
             raise ValueError(
                 "small-output MXFP4 requires canonical fixed geometry and neutral streaming options"
             )
+        eff_sms = _effective_device_sms(query, _device)
         serial = (
             config.fused_merge == "serial"
             or query.max_q_rows * fused.ctas_per_row
-            > _device.sm_count * fused.mxfp4_coop_residency
+            > eff_sms * fused.mxfp4_coop_residency
         )
         if config.fused_merge == "cooperative" and serial:
             raise ValueError("cooperative MXFP4 grid exceeds resident capacity")
@@ -270,17 +293,17 @@ def _tuning_ctas(query: DsaIndexerQuery, device: DeviceIdentity | None) -> int:
         if query.route == "paged_fused":
             raise ValueError("fused paged DSA is unavailable for this query")
         return 0
-    return max(
-        1, min(query.max_page_table_width, device.sm_count // max(1, query.max_q_rows))
-    )
+    eff_sms = _effective_device_sms(query, device)
+    return max(1, min(query.max_page_table_width, eff_sms // max(1, query.max_q_rows)))
 
 
 def _equivalence(query, device, config):
     if query.cache_format == "mxfp4":
+        eff_sms = _effective_device_sms(query, device)
         serial = (
             config.fused_merge == "serial"
             or query.max_q_rows * config.mxfp4.ctas_per_row
-            > device.sm_count * config.mxfp4.mxfp4_coop_residency
+            > eff_sms * config.mxfp4.mxfp4_coop_residency
         )
         if query.candidate_topk_blocks:
             return {"hierarchical_ctas": config.mxfp4.ctas_per_row}
@@ -329,9 +352,10 @@ def _parameters(query, device):
         )
         from ._mxfp4_tuning import default_ctas, multiquery_ctas, multiquery_q_tile
 
+        eff_sms = _effective_device_sms(query, device)
         width = query.max_candidates or query.max_page_table_width * query.page_size
         tiles = max(1, (width + 511) // 512)
-        def_c = default_ctas(query.max_q_rows, width, device.sm_count)
+        def_c = default_ctas(query.max_q_rows, width, eff_sms)
         multiquery_only = (
             not query.candidate_topk_blocks
             and not query.max_candidates
@@ -345,10 +369,10 @@ def _parameters(query, device):
                 query.max_q_rows,
                 query.num_q_heads,
                 width=width,
-                sms=device.sm_count,
+                sms=eff_sms,
                 shared_pages=_shared_request_page_table(query),
             )
-            mq_cap = multiquery_ctas(query.max_q_rows, width, device.sm_count, mq_qt)
+            mq_cap = multiquery_ctas(query.max_q_rows, width, eff_sms, mq_qt)
             max_c = max(mq_cap, 4) if query.max_q_rows >= 512 else mq_cap
             cta_values = tuple(c for c in cta_values if c == def_c or c <= max_c)
         elif query.max_q_rows >= 512 and not query.max_candidates:
@@ -396,7 +420,7 @@ def _parameters(query, device):
                 variants.append(replace(base, mxfp4_unsigned_candidate_pages=True))
             if base.ctas_per_row > 1:
                 variants.append(replace(base, state_reset_pdl=False))
-                if query.max_q_rows * base.ctas_per_row <= device.sm_count:
+                if query.max_q_rows * base.ctas_per_row <= eff_sms:
                     variants.append(
                         replace(
                             base, mxfp4_merge_bits=16, mxfp4_histogram_count_bits=32
@@ -463,7 +487,7 @@ def _parameters(query, device):
                     )
                 )
             for ctas in configuration_values(query, device):
-                if device.sm_count < query.max_q_rows * ctas <= device.sm_count * 2:
+                if eff_sms < query.max_q_rows * ctas <= eff_sms * 2:
                     variants.append(
                         replace(
                             default_fused_config(query, device, ctas_per_row=ctas),
@@ -505,7 +529,7 @@ def _parameters(query, device):
 
 TUNING = TuningContract(
     component_id="attention.dsa_indexer",
-    query_schema_version=24,
+    query_schema_version=25,
     config_schema_version=24,
     query_fields=frozenset(DsaIndexerQuery.__dataclass_fields__),
     config_fields=frozenset(DsaIndexerConfig.__dataclass_fields__),

@@ -1631,6 +1631,7 @@ class BitmaskUnionVerifyMLAKernel:
         if tid == Int32(0):
             for s in cutlass.range_constexpr(3):
                 cute.arch.mbarrier_init(mbar_ptr + s, Int32(32))
+        cute.arch.mbarrier_init_fence()
         cute.arch.sync_threads()
 
         # ── S0: Vectorized 16B BF16 Q staging (64 rows x 64 vecs = 4096 vecs = 16 iters/thread) ──
@@ -1772,6 +1773,7 @@ class BitmaskUnionVerifyMLAKernel:
                     warp_id,
                     lane,
                 )
+                cute.arch.fence_view_async_shared()
                 cute.arch.sync_threads()
                 cons_idx = cons_idx + Int32(1)
                 if cons_idx == Int32(_SWA_STAGES):
@@ -1786,6 +1788,7 @@ class BitmaskUnionVerifyMLAKernel:
                 if tid == Int32(0):
                     for s in cutlass.range_constexpr(3):
                         cute.arch.mbarrier_init(mbar_ptr + s, Int32(32))
+                cute.arch.mbarrier_init_fence()
                 cute.arch.sync_threads()
 
             if idx_cnt > Int32(0):
@@ -1882,6 +1885,7 @@ class BitmaskUnionVerifyMLAKernel:
                         warp_id,
                         lane,
                     )
+                    cute.arch.fence_view_async_shared()
                     cute.arch.sync_threads()
                     cons_idx = cons_idx + Int32(1)
                     if cons_idx == Int32(_IDX_STAGES):
@@ -2824,7 +2828,7 @@ def bitmask_union_verify_mla(
     )
     spec = KernelCompileSpec.from_key(
         "attention.mla.bitmask_union_verify_m64",
-        5,
+        6,
         cache_key,
         labels=(
             "num_heads",

@@ -1836,6 +1836,7 @@ def _run_dsv41_bf16_tile(
         gsum1_frag[0] = gs1[0]
         gsum1_frag[1] = gs1[1]
 
+    cute.arch.fence_view_async_shared()
     cute.arch.barrier(barrier_id=1, number_of_threads=block_threads)
     next_lc = ci + Int32(1)
     if next_lc < loop_tiles:
@@ -2957,7 +2958,6 @@ def s6_xv_nope_mg_dsv4(
     return acc0, acc1
 
 
-
 @cute.jit
 def s1_qk_nope_glm_mg2(
     qk0,
@@ -3019,9 +3019,7 @@ def s1_qk_nope_glm_mg2(
 
     sfb = Uint32(0x7F)
     k_base = (
-        kv_fp8_base_addr
-        + (warp_first_cand + b_row) * Int32(kv_smem_stride)
-        + b_col
+        kv_fp8_base_addr + (warp_first_cand + b_row) * Int32(kv_smem_stride) + b_col
     )
     q0_base = q_fp8_g0 + a_row * Int32(q_nope_stride) + a_col
     q1_base = q_fp8_g1 + a_row * Int32(q_nope_stride) + a_col
@@ -3259,10 +3257,20 @@ def s6_xv_nope_mg_glm(
             h00, h01 = f16x2_to_f32x2(_cvt_e4m3x2_to_f16x2(fhi))
             flo = _cvt_f32x2_to_e4m3x2(c00 - h00, c01 - h01)
             row0_off = gid * Int32(w_fp8_stride)
-            st_shared_u8(hi_g0 + row0_off + wcol_e0, (fhi & Uint32(0xFF)).to(cutlass.Uint8))
-            st_shared_u8(hi_g0 + row0_off + wcol_e1, ((fhi >> Uint32(8)) & Uint32(0xFF)).to(cutlass.Uint8))
-            st_shared_u8(lo_g0 + row0_off + wcol_e0, (flo & Uint32(0xFF)).to(cutlass.Uint8))
-            st_shared_u8(lo_g0 + row0_off + wcol_e1, ((flo >> Uint32(8)) & Uint32(0xFF)).to(cutlass.Uint8))
+            st_shared_u8(
+                hi_g0 + row0_off + wcol_e0, (fhi & Uint32(0xFF)).to(cutlass.Uint8)
+            )
+            st_shared_u8(
+                hi_g0 + row0_off + wcol_e1,
+                ((fhi >> Uint32(8)) & Uint32(0xFF)).to(cutlass.Uint8),
+            )
+            st_shared_u8(
+                lo_g0 + row0_off + wcol_e0, (flo & Uint32(0xFF)).to(cutlass.Uint8)
+            )
+            st_shared_u8(
+                lo_g0 + row0_off + wcol_e1,
+                ((flo >> Uint32(8)) & Uint32(0xFF)).to(cutlass.Uint8),
+            )
 
             c02 = w_pre0[2] * vsc0 * si01
             c03 = w_pre0[3] * vsc1 * si01
@@ -3270,16 +3278,30 @@ def s6_xv_nope_mg_glm(
             h02, h03 = f16x2_to_f32x2(_cvt_e4m3x2_to_f16x2(fhi))
             flo = _cvt_f32x2_to_e4m3x2(c02 - h02, c03 - h03)
             row1_off = (gid + Int32(8)) * Int32(w_fp8_stride)
-            st_shared_u8(hi_g0 + row1_off + wcol_e0, (fhi & Uint32(0xFF)).to(cutlass.Uint8))
-            st_shared_u8(hi_g0 + row1_off + wcol_e1, ((fhi >> Uint32(8)) & Uint32(0xFF)).to(cutlass.Uint8))
-            st_shared_u8(lo_g0 + row1_off + wcol_e0, (flo & Uint32(0xFF)).to(cutlass.Uint8))
-            st_shared_u8(lo_g0 + row1_off + wcol_e1, ((flo >> Uint32(8)) & Uint32(0xFF)).to(cutlass.Uint8))
+            st_shared_u8(
+                hi_g0 + row1_off + wcol_e0, (fhi & Uint32(0xFF)).to(cutlass.Uint8)
+            )
+            st_shared_u8(
+                hi_g0 + row1_off + wcol_e1,
+                ((fhi >> Uint32(8)) & Uint32(0xFF)).to(cutlass.Uint8),
+            )
+            st_shared_u8(
+                lo_g0 + row1_off + wcol_e0, (flo & Uint32(0xFF)).to(cutlass.Uint8)
+            )
+            st_shared_u8(
+                lo_g0 + row1_off + wcol_e1,
+                ((flo >> Uint32(8)) & Uint32(0xFF)).to(cutlass.Uint8),
+            )
 
             if cutlass.const_expr(two):
                 hi_g1 = hi_g0 + w_group_bytes
                 lo_g1 = lo_g0 + w_group_bytes
-                raw10 = ld_shared_f32_offset(w_head_sc_lane_base, g1_sc_bytes + vc * hpb * 4)
-                raw11 = ld_shared_f32_offset(w_head_sc_lane_base, g1_sc_bytes + (vc * hpb + 8) * 4)
+                raw10 = ld_shared_f32_offset(
+                    w_head_sc_lane_base, g1_sc_bytes + vc * hpb * 4
+                )
+                raw11 = ld_shared_f32_offset(
+                    w_head_sc_lane_base, g1_sc_bytes + (vc * hpb + 8) * 4
+                )
                 sc10 = fmax_f32(raw10, Float32(1e-10)) * inv_fp8_max
                 sc11 = fmax_f32(raw11, Float32(1e-10)) * inv_fp8_max
                 si10 = rcp_approx_ftz(sc10)
@@ -3292,26 +3314,51 @@ def s6_xv_nope_mg_glm(
                 fhi = _cvt_f32x2_to_e4m3x2(c10, c11)
                 h10, h11 = f16x2_to_f32x2(_cvt_e4m3x2_to_f16x2(fhi))
                 flo = _cvt_f32x2_to_e4m3x2(c10 - h10, c11 - h11)
-                st_shared_u8(hi_g1 + row0_off + wcol_e0, (fhi & Uint32(0xFF)).to(cutlass.Uint8))
-                st_shared_u8(hi_g1 + row0_off + wcol_e1, ((fhi >> Uint32(8)) & Uint32(0xFF)).to(cutlass.Uint8))
-                st_shared_u8(lo_g1 + row0_off + wcol_e0, (flo & Uint32(0xFF)).to(cutlass.Uint8))
-                st_shared_u8(lo_g1 + row0_off + wcol_e1, ((flo >> Uint32(8)) & Uint32(0xFF)).to(cutlass.Uint8))
+                st_shared_u8(
+                    hi_g1 + row0_off + wcol_e0, (fhi & Uint32(0xFF)).to(cutlass.Uint8)
+                )
+                st_shared_u8(
+                    hi_g1 + row0_off + wcol_e1,
+                    ((fhi >> Uint32(8)) & Uint32(0xFF)).to(cutlass.Uint8),
+                )
+                st_shared_u8(
+                    lo_g1 + row0_off + wcol_e0, (flo & Uint32(0xFF)).to(cutlass.Uint8)
+                )
+                st_shared_u8(
+                    lo_g1 + row0_off + wcol_e1,
+                    ((flo >> Uint32(8)) & Uint32(0xFF)).to(cutlass.Uint8),
+                )
 
                 c12 = w_pre1[2] * vsc0 * si11
                 c13 = w_pre1[3] * vsc1 * si11
                 fhi = _cvt_f32x2_to_e4m3x2(c12, c13)
                 h12, h13 = f16x2_to_f32x2(_cvt_e4m3x2_to_f16x2(fhi))
                 flo = _cvt_f32x2_to_e4m3x2(c12 - h12, c13 - h13)
-                st_shared_u8(hi_g1 + row1_off + wcol_e0, (fhi & Uint32(0xFF)).to(cutlass.Uint8))
-                st_shared_u8(hi_g1 + row1_off + wcol_e1, ((fhi >> Uint32(8)) & Uint32(0xFF)).to(cutlass.Uint8))
-                st_shared_u8(lo_g1 + row1_off + wcol_e0, (flo & Uint32(0xFF)).to(cutlass.Uint8))
-                st_shared_u8(lo_g1 + row1_off + wcol_e1, ((flo >> Uint32(8)) & Uint32(0xFF)).to(cutlass.Uint8))
+                st_shared_u8(
+                    hi_g1 + row1_off + wcol_e0, (fhi & Uint32(0xFF)).to(cutlass.Uint8)
+                )
+                st_shared_u8(
+                    hi_g1 + row1_off + wcol_e1,
+                    ((fhi >> Uint32(8)) & Uint32(0xFF)).to(cutlass.Uint8),
+                )
+                st_shared_u8(
+                    lo_g1 + row1_off + wcol_e0, (flo & Uint32(0xFF)).to(cutlass.Uint8)
+                )
+                st_shared_u8(
+                    lo_g1 + row1_off + wcol_e1,
+                    ((flo >> Uint32(8)) & Uint32(0xFF)).to(cutlass.Uint8),
+                )
 
         cute.arch.barrier(**bar_kw)
 
         for vc_off in cutlass.range_constexpr(2):
             vc = pair * 2 + vc_off
-            hi_g0 = w_fp8_base_addr + Int32(vc_off * 2) * w_parity_bytes + a_row * Int32(w_fp8_stride) + a_col
+            hi_g0 = (
+                w_fp8_base_addr
+                + Int32(vc_off * 2) * w_parity_bytes
+                + a_row * Int32(w_fp8_stride)
+                + a_col
+            )
             lo_g0 = hi_g0 + w_parity_bytes
             sc00 = sc00_p[vc_off]
             sc01 = sc01_p[vc_off]
@@ -3364,6 +3411,7 @@ def s6_xv_nope_mg_glm(
                     acc1[at][2] = acc1[at][2] + xv12 * sc11
                     acc1[at][3] = acc1[at][3] + xv13 * sc11
     return acc0, acc1
+
 
 class UnifiedPrefillMGKernel:
     def __init__(
@@ -3798,6 +3846,7 @@ class UnifiedPrefillMGKernel:
         if tid == Int32(0):
             for s in cutlass.range_constexpr(n_buf):
                 cute.arch.mbarrier_init(mbar_base + s, Int32(mbar_arrive_count))
+        cute.arch.mbarrier_init_fence()
         cute.arch.barrier()
 
         section_len = Int32(topk_length[token_idx])
@@ -5455,6 +5504,7 @@ class UnifiedPrefillMGKernel:
                         gsum1_frag[0] = gs1[0]
                         gsum1_frag[1] = gs1[1]
 
+                    cute.arch.fence_view_async_shared()
                     cute.arch.barrier(
                         barrier_id=1, number_of_threads=self.block_threads
                     )
@@ -5831,7 +5881,8 @@ def _sparse_mla_prefill_mg_flat_launch(
         # identity fold is forced ON -- no per-scalar variants get compiled.
         # v6: DSV4.1 BF16 s6_xv ks-outer loop interchange (8x fewer ldmatrix,
         # direct acc accumulation) and 3-buffer hybrid KV SMEM pipeline.
-        6,
+        # v7: fence async.shared before consumer release and mbarrier_init_fence.
+        7,
         key_field(
             "latent_scale_identity",
             int(float(latent_scale) == 1.0 or bool(latent_scale_per_token)),

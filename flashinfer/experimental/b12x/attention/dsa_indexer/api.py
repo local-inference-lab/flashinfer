@@ -45,6 +45,7 @@ class Caps:
     cache_format: Literal["fp8", "mxfp4"] = "fp8"
     max_candidates: int = 0
     candidate_topk_blocks: int = 0
+    reserve_sms: int = 0
 
     def __post_init__(self):
         device = torch.device(self.device)
@@ -85,6 +86,12 @@ class Caps:
         object.__setattr__(
             self, "candidate_topk_blocks", int(self.candidate_topk_blocks)
         )
+        if (
+            isinstance(self.reserve_sms, bool)
+            or not isinstance(self.reserve_sms, int)
+            or self.reserve_sms < 0
+        ):
+            raise ValueError("reserve_sms must be a non-negative integer")
         if self.cache_format == "fp8":
             if self.page_size != PAGED_INDEX_PAGE_SIZE:
                 raise ValueError(

@@ -19,6 +19,7 @@ from b12x._lib.scratch_layout import (
     dtype_nbytes,
     materialize_scratch_view,
 )
+from b12x._lib.utils.device import effective_cooperative_sms
 from b12x.attention.dsa_indexer._impl import (
     IndexerContiguousMetadata,
     IndexerPagedDecodeMetadata,
@@ -105,6 +106,7 @@ class B12XIndexerScratchCaps:
     cache_format: str = "fp8"
     max_candidates: int = 0
     candidate_topk_blocks: int = 0
+    reserve_sms: int = 0
 
     def __post_init__(self) -> None:
         device = torch.device(self.device)
@@ -148,6 +150,12 @@ class B12XIndexerScratchCaps:
         object.__setattr__(
             self, "candidate_topk_blocks", max(int(self.candidate_topk_blocks), 0)
         )
+        if (
+            isinstance(self.reserve_sms, bool)
+            or not isinstance(self.reserve_sms, int)
+            or self.reserve_sms < 0
+        ):
+            raise ValueError("reserve_sms must be a non-negative integer")
 
         object.__setattr__(self, "num_q_heads", max(int(self.num_q_heads), 1))
         object.__setattr__(self, "num_idx_heads", max(int(self.num_idx_heads), 1))
@@ -225,6 +233,7 @@ class B12XIndexerPagedScratchCaps:
     num_idx_heads: int = 1
     # Cross-CTA merge arm of the fused route (see DsaIndexerConfig.fused_merge).
     fused_merge: str = FUSED_MERGE_AUTO
+    reserve_sms: int = 0
 
     def __post_init__(self) -> None:
         if self.fused_merge not in FUSED_MERGE_CHOICES:
@@ -232,6 +241,12 @@ class B12XIndexerPagedScratchCaps:
                 f"unsupported fused_merge {self.fused_merge!r}; expected one of "
                 f"{FUSED_MERGE_CHOICES}"
             )
+        if (
+            isinstance(self.reserve_sms, bool)
+            or not isinstance(self.reserve_sms, int)
+            or self.reserve_sms < 0
+        ):
+            raise ValueError("reserve_sms must be a non-negative integer")
         device = torch.device(self.device)
         if device.type == "cuda" and device.index is None:
             device = torch.device("cuda", torch.cuda.current_device())
@@ -343,6 +358,7 @@ class _B12XIndexerPagedScratchLayout:
     stream_scorer_ctas: int
     fused_ctas_per_group: int
     fused_merge_threshold: int
+    reserve_sms: int = 0
     prefill_block_k: int | None
     tile_logits_elements: int
     gather_k_rows: int
@@ -426,6 +442,7 @@ class B12XIndexerPagedScratch:
     stream_scorer_ctas: int
     fused_ctas_per_group: int = 1
     fused_merge_threshold: int = 0
+    reserve_sms: int = 0
     shared_page_table: bool = False
     prefill_block_k: int | None = None
     fixed_capacity: bool = True
@@ -952,7 +969,7 @@ def _indexer_paged_scratch_layout(
     )
     device = torch.device(caps.device)
     if device.type == "cuda":
-        num_sms = torch.cuda.get_device_properties(device).multi_processor_count
+        num_sms = effective_cooperative_sms(device, caps.reserve_sms)
     else:
         num_sms = 1
     persistent_scorer_ctas = max(num_sms * 4, 1)
@@ -1128,6 +1145,7 @@ def _indexer_paged_scratch_layout(
         stream_scorer_ctas=stream_scorer_ctas,
         fused_ctas_per_group=fused_ctas_per_group,
         fused_merge_threshold=fused_merge_threshold,
+        reserve_sms=int(caps.reserve_sms),
         prefill_block_k=prefill_block_k,
         tile_logits_elements=tile_logits_elements,
         gather_k_rows=gather_k_rows,
@@ -1523,6 +1541,7 @@ def _materialize_indexer_paged_scratch(
         stream_scorer_ctas=layout.stream_scorer_ctas,
         fused_ctas_per_group=layout.fused_ctas_per_group,
         fused_merge_threshold=layout.fused_merge_threshold,
+        reserve_sms=int(layout.reserve_sms),
         shared_page_table=bool(caps.shared_page_table),
         prefill_block_k=layout.prefill_block_k,
         indexer_k_quant_bytes=indexer_k_quant_bytes,
@@ -2423,6 +2442,7 @@ def plan_indexer_scratch(
             cache_format="mxfp4",
             max_candidates=caps.max_candidates,
             candidate_topk_blocks=caps.candidate_topk_blocks,
+            reserve_sms=caps.reserve_sms,
         )
         query = _query(declaration, FrozenMapping())
         device = detect_device(caps.device)
@@ -2451,6 +2471,7 @@ def plan_indexer_scratch(
                 score_mode=caps.score_mode,
                 num_idx_heads=caps.num_idx_heads,
                 fused_merge=fused_merge,
+                reserve_sms=caps.reserve_sms,
             )
         )
     elif caps.source_layout == INDEXER_SOURCE_LAYOUT_CONTIGUOUS:

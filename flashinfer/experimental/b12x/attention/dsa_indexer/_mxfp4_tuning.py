@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass
 
+from b12x._lib.utils.device import effective_cooperative_sms
+
 
 @dataclass(frozen=True, kw_only=True)
 class FusedMXFP4Config:
@@ -149,9 +151,17 @@ def default_ctas(rows: int, width: int, sms: int) -> int:
     return ctas
 
 
+def _effective_device_sms(query, device) -> int:
+    return effective_cooperative_sms(
+        None,
+        int(getattr(query, "reserve_sms", 0)),
+        available_sms=int(device.sm_count),
+    )
+
+
 def configuration_values(query, device):
     width = query.max_candidates or query.max_page_table_width * query.page_size
-    sms = device.sm_count
+    sms = _effective_device_sms(query, device)
     tiles = (width + 511) // 512
     return tuple(
         sorted(
@@ -170,7 +180,7 @@ def configuration_values(query, device):
 def default_fused_config(query, device, *, ctas_per_row=None):
     """Resolve a resource-based backup, including explicitly pinned CTA counts."""
     width = query.max_candidates or query.max_page_table_width * query.page_size
-    sms = device.sm_count
+    sms = _effective_device_sms(query, device)
     ctas = (
         default_ctas(query.max_q_rows, width, sms)
         if ctas_per_row is None

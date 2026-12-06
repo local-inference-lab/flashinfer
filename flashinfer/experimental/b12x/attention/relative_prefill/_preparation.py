@@ -29,7 +29,7 @@ from ._tuning import TUNING, RelativePrefillConfig, RelativePrefillQuery
 
 _FORWARD_ID = "attention.relative_prefill.forward"
 _MERGE_ID = "attention.relative_prefill.merge"
-_COMPILE_VERSION = 6
+_COMPILE_VERSION = 7
 
 _FORWARD_OPERANDS = (
     ("q", 3, cutlass.BFloat16, 16),
@@ -184,11 +184,15 @@ class PreparedRelativePrefill:
             raise ValueError(f"lengths must be 1-D, got rank {lengths.ndim}")
         batch = int(lengths.shape[0])
         if not 0 < batch <= query.max_batch:
-            raise ValueError(f"batch {batch} exceeds planned max_batch {query.max_batch}")
+            raise ValueError(
+                f"batch {batch} exceeds planned max_batch {query.max_batch}"
+            )
         if tuple(cu_seqlens_q.shape) != (batch + 1,):
             raise ValueError("cu_seqlens_q shape disagrees with lengths")
         if query.window_left < 0 and (
-            page_table.ndim != 2 or page_table.shape[0] != batch or page_table.shape[1] < 1
+            page_table.ndim != 2
+            or page_table.shape[0] != batch
+            or page_table.shape[1] < 1
         ):
             raise ValueError("page_table shape disagrees with lengths")
 
@@ -196,17 +200,19 @@ class PreparedRelativePrefill:
             raise ValueError(f"q must be 3-D, got rank {q.ndim}")
         total_q = int(q.shape[0])
         if not 0 < total_q <= query.max_total_q:
-            raise ValueError(
-                f"q rows {total_q} must be in [1, {query.max_total_q}]"
-            )
+            raise ValueError(f"q rows {total_q} must be in [1, {query.max_total_q}]")
         if tuple(q.shape[1:]) != (query.num_q_heads, query.head_dim):
             raise ValueError(
                 f"q trailing shape must be ({query.num_q_heads}, {query.head_dim}), got {tuple(q.shape[1:])}"
             )
         if tuple(gate.shape) != tuple(q.shape):
-            raise ValueError(f"gate shape {tuple(gate.shape)} must match q shape {tuple(q.shape)}")
+            raise ValueError(
+                f"gate shape {tuple(gate.shape)} must match q shape {tuple(q.shape)}"
+            )
         if tuple(gated.shape) != tuple(q.shape):
-            raise ValueError(f"gated shape {tuple(gated.shape)} must match q shape {tuple(q.shape)}")
+            raise ValueError(
+                f"gated shape {tuple(gated.shape)} must match q shape {tuple(q.shape)}"
+            )
         # The kernel reads bias[:, :, :caps.rel_extent] for distances 0 <= d < rel_extent
         # while permitting wider backing tables.
         if (
@@ -218,7 +224,9 @@ class PreparedRelativePrefill:
                 f"bias must have shape ({total_q}, {query.num_q_heads}, >= {query.rel_extent}), "
                 f"got {tuple(bias.shape)}"
             )
-        sink = validate_and_normalize_sink(sink, total_q=total_q, num_q_heads=query.num_q_heads)
+        sink = validate_and_normalize_sink(
+            sink, total_q=total_q, num_q_heads=query.num_q_heads
+        )
 
         tensors = {
             "q": q,
@@ -258,7 +266,11 @@ class PreparedRelativePrefill:
                     f"(>= {batch}, >= {window_size + total_q} and multiple of {cfg.stage_rows}, "
                     f"{query.num_kv_heads}, {query.head_dim}), got {tuple(k_cache.shape)}"
                 )
-        elif tuple(k_cache.shape[1:]) != (query.page_size, query.num_kv_heads, query.head_dim):
+        elif tuple(k_cache.shape[1:]) != (
+            query.page_size,
+            query.num_kv_heads,
+            query.head_dim,
+        ):
             raise ValueError("k_cache shape disagrees with plan")
         if k_cache.shape != v_cache.shape:
             raise ValueError("k_cache and v_cache shapes must match")
@@ -275,7 +287,9 @@ class PreparedRelativePrefill:
         else:
             o_part, lse_part = self.dummy_part
 
-        scale = float(softmax_scale) if softmax_scale is not None else query.head_dim**-0.5
+        scale = (
+            float(softmax_scale) if softmax_scale is not None else query.head_dim**-0.5
+        )
         return Binding(
             plan=plan,
             q=q,

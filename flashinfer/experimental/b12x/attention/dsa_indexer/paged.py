@@ -875,6 +875,7 @@ def index_topk_fp8(
             ctas_per_group=int(scratch.fused_ctas_per_group),
             merge_threshold=int(scratch.fused_merge_threshold),
             output_physical_slots=output_physical_slots,
+            reserve_sms=int(getattr(scratch, "reserve_sms", 0)),
             launcher=None if launchers is None else launchers["fused"],
         )
         return idx

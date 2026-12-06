@@ -19,7 +19,11 @@ from b12x._lib.compiler import KernelCompileSpec, compile as b12x_compile, run_c
 from b12x._lib.program_cache import program_cache
 from b12x._lib.scratch import scratch_buffer_spec, scratch_tensor
 from b12x._lib.scratch_layout import align_up
-from b12x._lib.utils.device import current_cuda_stream
+from b12x._lib.utils.device import (
+    current_cuda_stream,
+    effective_cooperative_sms,
+    get_active_sm_count,
+)
 from b12x._lib.utils.pointers import make_ptr
 from b12x.preparation import FrozenMapping
 
@@ -71,16 +75,34 @@ class FusedMXFP4Runtime:
     candidate_output_lengths: torch.Tensor | None
 
 
+def _active_device_sms(device) -> int:
+    identity = getattr(device, "identity", None)
+    identity_sms = None if identity is None else int(identity.sm_count)
+    ordinal = getattr(device, "ordinal", None)
+    if ordinal is not None:
+        active_sms = int(get_active_sm_count(int(ordinal)))
+        return active_sms if identity_sms is None else min(identity_sms, active_sms)
+    if identity_sms is not None:
+        return identity_sms
+    return int(get_active_sm_count(None))
+
+
+def _effective_device_sms(query, device) -> int:
+    return effective_cooperative_sms(
+        None,
+        int(getattr(query, "reserve_sms", 0)),
+        available_sms=_active_device_sms(device),
+    )
+
+
 def resolve_fused_mxfp4_kwargs(query, config, device):
     """Map the typed configuration to concrete kernel constructor choices."""
     from .fused_indexer import KV_LAYOUT_PAGED
 
     fused = config.mxfp4
     width = query.max_candidates or query.max_page_table_width * query.page_size
-    resident = (
-        query.max_q_rows * fused.ctas_per_row
-        <= device.identity.sm_count * fused.mxfp4_coop_residency
-    )
+    sms = _effective_device_sms(query, device)
+    resident = query.max_q_rows * fused.ctas_per_row <= sms * fused.mxfp4_coop_residency
     if config.fused_merge == "cooperative" and not resident:
         raise ValueError("cooperative MXFP4 CTAs must fit a resident GPU wave")
     serial = config.fused_merge == "serial" or not resident
@@ -89,7 +111,7 @@ def resolve_fused_mxfp4_kwargs(query, config, device):
         topk=512,
         kv_layout=KV_LAYOUT_PAGED,
         ctas_per_group=fused.ctas_per_row,
-        num_sms=device.identity.sm_count,
+        num_sms=sms,
         merge_threshold=width if serial else 0,
         max_seq_capacity=width,
         k_quant_page_stride=query.page_size * 68,
@@ -179,8 +201,12 @@ def _multiquery_dense_spec(query, config, device):
         multiquery_q_tile,
     )
 
+    active_sms = _active_device_sms(device)
+    sms = _effective_device_sms(query, device)
     default_cfg = default_fused_config(
-        query, device.identity, ctas_per_row=fused.ctas_per_row
+        query,
+        SimpleNamespace(sm_count=active_sms),
+        ctas_per_row=fused.ctas_per_row,
     )
     if fused != default_cfg:
         return None
@@ -188,15 +214,11 @@ def _multiquery_dense_spec(query, config, device):
         query.max_q_rows,
         query.num_q_heads,
         width=width,
-        sms=device.identity.sm_count,
+        sms=sms,
         shared_pages=_shared_request_page_table(query),
     )
-    if fused.ctas_per_row == default_ctas(
-        query.max_q_rows, width, device.identity.sm_count
-    ):
-        ctas = multiquery_ctas(
-            query.max_q_rows, width, device.identity.sm_count, q_tile
-        )
+    if fused.ctas_per_row == default_ctas(query.max_q_rows, width, sms):
+        ctas = multiquery_ctas(query.max_q_rows, width, sms, q_tile)
     else:
         ctas = max(1, min((width + 255) // 256, fused.ctas_per_row))
     return (q_tile, ctas)
@@ -216,22 +238,21 @@ def _multiquery_hierarchical_spec(query, config, device):
         return None
     from ._mxfp4_tuning import default_ctas, multiquery_ctas, multiquery_q_tile
 
+    sms = _effective_device_sms(query, device)
     q_tile = multiquery_q_tile(
         query.max_q_rows,
         query.num_q_heads,
         width=width,
         hierarchical=True,
-        sms=device.identity.sm_count,
+        sms=sms,
         shared_pages=_shared_request_page_table(query),
     )
     fused = config.mxfp4
-    if fused.ctas_per_row == default_ctas(
-        query.max_q_rows, width, device.identity.sm_count
-    ):
+    if fused.ctas_per_row == default_ctas(query.max_q_rows, width, sms):
         ctas = multiquery_ctas(
             query.max_q_rows,
             width,
-            device.identity.sm_count,
+            sms,
             q_tile,
             hierarchical=True,
         )
@@ -845,7 +866,7 @@ def compile_fused_mxfp4(query_payload, config_payload, ordinal):
                     values, runtime.scratch, width, config.mxfp4.ordered_output
                 ),
                 compile_spec=KernelCompileSpec.from_key(
-                    "attention.indexer.fused_indexer", 11, (facts.to_dict(),)
+                    "attention.indexer.fused_indexer", 12, (facts.to_dict(),)
                 ),
             )
             if kernel.merge_in_kernel:
@@ -901,16 +922,25 @@ class MXFP4PreparedState:
         with torch.cuda.device(caps.device):
             load_programs(programs)
             if not caps.candidate_topk_blocks and self.multiquery_dense is None:
-                from .fused_indexer import _check_mxfp4_cooperative_residency
+                from .fused_indexer import (
+                    DSAFusedIndexerKernel,
+                    _check_mxfp4_cooperative_residency,
+                )
 
                 launcher = programs.fused
                 if isinstance(launcher, DeferredCuTeKernel):
                     launcher = launcher._load()
+                compiled_kwargs = programs.facts.get("constructor")
+                compiled_kernel = (
+                    DSAFusedIndexerKernel(**dict(compiled_kwargs))
+                    if compiled_kwargs is not None
+                    else _kernel(query, config, device)
+                )
                 _check_mxfp4_cooperative_residency(
-                    _kernel(query, config, device),
+                    compiled_kernel,
                     launcher,
                     num_rows=caps.max_q_rows,
-                    num_sms=device.identity.sm_count,
+                    num_sms=_effective_device_sms(query, device),
                 )
 
     @property
