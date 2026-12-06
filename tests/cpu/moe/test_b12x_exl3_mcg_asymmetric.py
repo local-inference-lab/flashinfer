@@ -468,3 +468,70 @@ def test_exl3_mcg_mxfp8_eligibility_and_buffer_carving():
             topk_weights=torch.zeros(256 * 4, dtype=torch.float32),
             output=torch.zeros((256, 1024), dtype=torch.float32),
         )
+
+    # Zero-token prefill returns output immediately without touching CUDA streams or kernels.
+    empty_out = torch.zeros((0, 1024), dtype=torch.bfloat16)
+    got_empty = run_exl3_mcg_mxfp8_prefill(
+        launches=SimpleNamespace(),  # type: ignore[arg-type]
+        buffers=bufs,
+        x=torch.zeros((0, 1024), dtype=torch.bfloat16),
+        w13_flat=torch.zeros(1, dtype=torch.int32),
+        w2_flat=torch.zeros(1, dtype=torch.int32),
+        gate_suh=torch.zeros(1024, dtype=torch.bfloat16),
+        intermediate_rotations=torch.zeros(1, dtype=torch.bfloat16),
+        down_svh=torch.zeros(1024, dtype=torch.bfloat16),
+        topk_ids=torch.zeros(0, dtype=torch.int32),
+        topk_weights=torch.zeros(0, dtype=torch.float32),
+        output=empty_out,
+    )
+    assert got_empty is empty_out
+
+
+def test_dynamic_kernel_backend_rejects_monolithic_mcg_and_asymmetric_fc2() -> None:
+    from b12x.moe._shared.kernels.dynamic.kernel import MoEDynamicKernelBackend
+
+    with pytest.raises(ValueError, match="split-materialized"):
+        MoEDynamicKernelBackend(
+            sf_vec_size=32,
+            mma_tiler_mn=(16, 128),
+            quant_recipe="w4a8_trellis",
+            w4a8_repacked=True,
+            trellis_bits=3,
+            trellis_codebook="mcg",
+            materialize_intermediate=False,
+        )
+
+    with pytest.raises(ValueError, match="asymmetric fc2_trellis_bits"):
+        MoEDynamicKernelBackend(
+            sf_vec_size=32,
+            mma_tiler_mn=(16, 128),
+            quant_recipe="w4a8_trellis",
+            w4a8_repacked=True,
+            trellis_bits=3,
+            fc2_trellis_bits=2,
+            trellis_codebook="lut_e4m3",
+            materialize_intermediate=False,
+        )
+
+
+def test_trellis_codebook_bounds_and_non_trellis_shared_scales_guard() -> None:
+    from b12x.moe._shared.trellis_codebooks import validate_codebook_bits
+
+    with pytest.raises(ValueError, match="2\\.\\.6"):
+        validate_codebook_bits("mcg", 7)
+
+    nvfp4_plan = moe.plan_weights(
+        source=moe.PackedSource(format=moe.PackedSourceFormat.MODELOPT_NVFP4),
+        activation=moe.ActivationSpec(
+            mode="a4",
+            nonlinearity="silu",
+            io_dtype=torch.bfloat16,
+        ),
+        geometry=moe.MoEGeometry(
+            num_experts=8,
+            hidden_size=512,
+            intermediate_size=256,
+        ),
+    )
+    with pytest.raises(ValueError, match="trellis source format"):
+        replace(nvfp4_plan._impl, trellis_shared_input_scales=True)

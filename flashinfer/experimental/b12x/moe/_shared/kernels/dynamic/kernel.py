@@ -424,6 +424,18 @@ class MoEDynamicKernelBackend:
             or self.w4a8_m64_materialized
             or self.w4a8_m128_materialized
         )
+        if self.trellis_mcg and not self.w4a8_split_materialized:
+            raise ValueError(
+                "trellis_codebook='mcg' requires split-materialized W4A8 execution"
+            )
+        if (
+            self.w4a8_trellis
+            and self.fc2_trellis_bits != self.trellis_bits
+            and not self.w4a8_split_materialized
+        ):
+            raise ValueError(
+                "asymmetric fc2_trellis_bits requires split-materialized W4A8 execution"
+            )
         # NVFP4 split-materialized (large-M prefill): the cooperative kernel
         # keeps only the routing/input-quantization front-end (it publishes
         # the expert-major packed-A + swizzled-SFA domain and the deferred

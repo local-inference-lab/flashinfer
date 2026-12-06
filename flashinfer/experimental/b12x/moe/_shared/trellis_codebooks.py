@@ -58,6 +58,8 @@ def validate_codebook_bits(codebook: str, bits: int) -> None:
     defined only on their construction ranges.
     """
 
+    if bits not in (2, 3, 4, 5, 6):
+        raise ValueError(f"unsupported trellis bitrate {bits!r}; expected 2..6")
     if codebook == LUT_E4M3 and bits not in (2, 3, 4):
         raise ValueError("lut_e4m3 is defined only for K2/K3/K4")
     if codebook == LUT_FP16 and bits not in (5, 6):
