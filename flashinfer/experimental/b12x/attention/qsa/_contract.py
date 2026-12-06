@@ -2482,8 +2482,11 @@ def _qsa_decode_impl(
     attention_splits: int = 0,
     programs: QsaPrograms | None = None,
     cache_only: bool = False,
+    groups_only: bool = False,
 ) -> None:
     """Launch selector state updates, optionally followed by sparse attention."""
+    if groups_only and query is not None:
+        raise ValueError("groups_only requires selection_only (query must be None)")
     rows = int(index_query.shape[0])
     q_heads = int(output.shape[1])
     head_dim = int(output.shape[2])
@@ -2719,21 +2722,15 @@ def _qsa_decode_impl(
             caps=caps,
             _prepared=None if programs is None else programs.support,
         )
-        prior_values = chunk_topk_values_b
-        prior_ids = chunk_topk_ids_b
-        final_ids = prior_ids
+        final_ids = chunk_topk_ids
         for score_chunk in range(int(num_score_chunks)):
             group_offset = score_chunk * int(score_chunk_groups)
             group_count = min(
                 int(score_chunk_groups), int(caps.max_groups) - group_offset
             )
-            output_values = (
-                chunk_topk_values if score_chunk % 2 == 0 else chunk_topk_values_b
-            )
-            output_ids = chunk_topk_ids if score_chunk % 2 == 0 else chunk_topk_ids_b
             if group_offset:
                 launch_stage_topk_carry(
-                    prior_values=prior_values,
+                    prior_values=chunk_topk_values,
                     eligible_counts=chunk_eligible,
                     scores=chunk_scores,
                     group_offset=group_offset,
@@ -2753,23 +2750,27 @@ def _qsa_decode_impl(
                 group_offset=group_offset,
                 group_count=group_count,
                 caps=caps,
+                reuse_eligible=bool(group_offset),
+                skip_empty_merge=bool(group_offset),
                 _prepared=None if programs is None else programs.support,
             )
             launch_topk_groups(
                 scores=chunk_scores,
                 eligible_counts=chunk_merge_lengths,
-                topk_values=output_values,
-                topk_group_ids=output_ids,
+                topk_values=chunk_topk_values_b,
+                topk_group_ids=chunk_topk_ids_b,
                 group_budget=group_budget,
+                skip_negative_lengths=bool(group_offset),
                 _prepared=None if programs is None else programs.support,
             )
             launch_stabilize_topk(
                 scores=chunk_scores,
                 merge_lengths=chunk_merge_lengths,
-                prior_ids=prior_ids,
+                prior_ids=chunk_topk_ids,
                 eligible_counts=chunk_eligible,
-                topk_values=output_values,
-                topk_group_ids=output_ids,
+                topk_values=chunk_topk_values,
+                topk_group_ids=chunk_topk_ids,
+                radix_topk_values=chunk_topk_values_b,
                 tie_counts=chunk_tie_counts,
                 greater_counts=chunk_greater_counts,
                 stable_values=chunk_stable_values,
@@ -2780,11 +2781,9 @@ def _qsa_decode_impl(
                 group_budget=group_budget,
                 _prepared=None if programs is None else programs.support,
             )
-            prior_values, prior_ids = output_values, output_ids
-            final_ids = output_ids
 
         selected = selected_positions[row_slice]
-        if int(caps.dcp_size) == 1:
+        if int(caps.dcp_size) == 1 and not groups_only:
             launch_expand_selected_groups(
                 topk_group_ids=final_ids,
                 eligible_counts=chunk_eligible,
@@ -2928,6 +2927,7 @@ def _qsa_decode_op(
     output_lse_offset_bytes: int,
     selection_only: bool,
     cache_only: bool = False,
+    groups_only: bool = False,
 ) -> None:
     state = require_prepared(
         plan_from_handle(plan_handle), "attention.qsa", query.device
@@ -3046,6 +3046,7 @@ def _qsa_decode_op(
         attention_splits=state.caps.attention_splits,
         programs=state.programs,
         cache_only=cache_only,
+        groups_only=groups_only,
     )
 
 
@@ -3111,6 +3112,7 @@ def _qsa_decode_fake(
     output_lse_offset_bytes: int,
     selection_only: bool,
     cache_only: bool = False,
+    groups_only: bool = False,
 ) -> None:
     return None
 
@@ -3242,6 +3244,7 @@ def _qsa_decode_shared_op(
     output_lse_offset_bytes: int,
     selection_only: bool,
     cache_only: bool = False,
+    groups_only: bool = False,
 ) -> None:
     state = require_prepared(
         plan_from_handle(plan_handle), "attention.qsa", query.device
@@ -3368,6 +3371,7 @@ def _qsa_decode_shared_op(
         attention_splits=state.caps.attention_splits,
         programs=state.programs,
         cache_only=cache_only,
+        groups_only=groups_only,
     )
 
 
@@ -3431,6 +3435,7 @@ def _qsa_decode_shared_fake(
     output_lse_offset_bytes: int,
     selection_only: bool,
     cache_only: bool = False,
+    groups_only: bool = False,
 ) -> None:
     return None
 
@@ -3451,8 +3456,13 @@ def _run(
     selection_only: bool = False,
     programs: QsaPrograms | None = None,
     cache_only: bool = False,
+    groups_only: bool = False,
 ) -> torch.Tensor:
     """Validate a complete transaction and launch its combined or selector stage."""
+    if groups_only and (not selection_only or cache_only):
+        raise ValueError(
+            "groups_only requires selection_only=True and cache_only=False"
+        )
     if not isinstance(binding, Binding):
         raise TypeError("binding must be a qsa.Binding")
     caps = binding.state.caps
@@ -3648,6 +3658,7 @@ def _run(
             attention_splits=caps.attention_splits,
             programs=programs,
             cache_only=cache_only,
+            groups_only=groups_only,
         )
         return binding.output[:rows]
 
@@ -3713,6 +3724,7 @@ def _run(
             int(layout.output_lse_offset_bytes),
             selection_only,
             cache_only,
+            groups_only,
         )
         return binding.output[:rows]
     _qsa_decode_op(
@@ -3776,6 +3788,7 @@ def _run(
         int(layout.output_lse_offset_bytes),
         selection_only,
         cache_only,
+        groups_only,
     )
     return binding.output[:rows]
 
@@ -3797,6 +3810,7 @@ def run(
     reuse: DraftSelectionReuse | None = None,
     cache_only: bool = False,
     selection_only: bool = False,
+    groups_only: bool = False,
 ) -> torch.Tensor | None:
     """Run one packed QSA decode transaction after main K/V writes are enqueued.
 
@@ -3865,6 +3879,10 @@ def run(
     including ``positions_by_axis.T``.
     Selector projections may be disjoint dense-row views of a fused Q/K
     projection; their positive row strides are consumed without staging copies.
+    Passing ``groups_only=True`` (valid only with ``selection_only=True`` and no
+    bound ``draft_selection``) skips expanding group IDs into token positions in
+    ``binding.selected_positions``; callers consume ``binding.topk_group_ids``
+    directly.
     """
     if not isinstance(binding, Binding):
         raise TypeError("binding must be a qsa.Binding")
@@ -3874,6 +3892,12 @@ def run(
         raise ValueError("DCP QSA requires select() followed by attend()")
     if cache_only and selection_only:
         raise ValueError("cache-only QSA performs no selection")
+    if groups_only and not selection_only:
+        raise ValueError("groups_only requires selection_only=True")
+    if groups_only and binding.draft_selection is not None:
+        raise ValueError(
+            "groups_only cannot be combined with bound draft_selection anchor recording"
+        )
     if (cache_only or selection_only) and (
         reuse is not None
         or binding.selection_stream is not None
@@ -4003,7 +4027,7 @@ def run(
             list(inputs.values()),
         )
     if selection_only:
-        _run(binding, **inputs, selection_only=True)
+        _run(binding, **inputs, selection_only=True, groups_only=groups_only)
         _record_draft_anchors(binding, query_positions)
         return None
     stream = binding.selection_stream
@@ -4072,10 +4096,7 @@ def select(
         is_prefilling=is_prefilling,
         selection_only=True,
     )
-    if binding.state.num_score_chunks % 2:
-        group_ids, scores = binding.topk_group_ids, binding.topk_values
-    else:
-        group_ids, scores = binding.topk_group_ids_b, binding.topk_values_b
+    group_ids, scores = binding.topk_group_ids, binding.topk_values
     rows = int(query.shape[0])
     return LocalSelection(group_ids=group_ids[:rows], scores=scores[:rows])
 
