@@ -450,13 +450,14 @@ def test_p8_native_compile_version_and_contract_pin(
     assert len(captured_specs) == 1
     compile_spec = captured_specs[0]
     assert compile_spec.kernel_id == "glm53.p8.native.tp"
-    assert p8_native_kernel.P8_NATIVE_COMPILE_VERSION == 42
-    assert compile_spec.version == 42
+    assert p8_native_kernel.P8_NATIVE_COMPILE_VERSION == 43
+    assert compile_spec.version == 43
     payload = json.loads(compile_spec.json_key)
     field_map = dict(payload["facts"]) if isinstance(payload["facts"], list) else payload["facts"]
     assert field_map["csf_inline_scales"] == 1
     assert field_map["alphabet"] == "e2m1"
     assert field_map["experts"] == 384
+    assert "swiglu_limit" in field_map
     assert "strip_reduce" not in field_map
     assert pruned.isdisjoint(field_map)
 

@@ -29,7 +29,6 @@ from b12x.moe._shared.kernels.npk_state_law import (
     _PAIR_MIX_OFFSET,
     _npk_projection_tail_ptx,
     _resolve_static_npk_alphabet,
-    npk_decode_ring3,
     npk_pair_words_both,
     npk_pair_words_both_4rate,
     npk_pair_words_both_p25,
@@ -40,33 +39,6 @@ from b12x.moe._shared.kernels.w4a8_trellis_decode import (
     _w4a8_trellis_lane_geom,
 )
 from b12x.moe._shared.kernels.trellis_ring import trellis128_pair_lane_geom
-
-
-@cute.jit
-def _npk_decode_both(
-    smem_base, base, ia, ib, s2, bits, alphabet: cutlass.Constexpr[str] = "e4m3"
-):
-    """Decode one K16 window's E4M3x4 words for both n8 halves.
-
-    The ring law reads the third ring word at K5 and reproduces the two-word
-    funnel at K3 and K4; see ``npk_state_law.npk_ring3_windows``.
-    """
-
-    return npk_decode_ring3(smem_base, base, ia, ib, s2, bits, alphabet)
-
-
-@cute.jit
-def _npk_pair_words_both(
-    smem_base, lane, base0, base1, ia, ib, s2, bits, alphabet: cutlass.Constexpr[str] = "e4m3"
-):
-    return npk_pair_words_both(smem_base, lane, base0, base1, ia, ib, s2, bits, alphabet)
-
-
-@cute.jit
-def _npk_pair_words_both_p25(
-    smem_base, lane, base0, base1, ia, ib, s2, alphabet: cutlass.Constexpr[str] = "e4m3"
-):
-    return npk_pair_words_both_p25(smem_base, lane, base0, base1, ia, ib, s2, alphabet)
 
 
 @cute.jit
@@ -87,7 +59,7 @@ def w4a8_trellis_pair_words_dispatch(
     """Dispatch SQG or table-free NPK using compile-time LUT mode flags."""
 
     if cutlass.const_expr(not lut_in_smem and not direct_lut):
-        return _npk_pair_words_both(smem_base, lane, base0, base1, ia, ib, s2, bits, alphabet)
+        return npk_pair_words_both(smem_base, lane, base0, base1, ia, ib, s2, bits, alphabet)
     return _sqg_pair_words_both(
         smem_base,
         lane,
@@ -119,7 +91,7 @@ def w4a8_trellis_pair_words_rate_dispatch(
     """Dispatch the table-free decoder for scalar and pair rate descriptors."""
 
     if cutlass.const_expr(int(operands_per_symbol) == 2):
-        return _npk_pair_words_both_p25(smem_base, lane, base0, base1, ia, ib, s2, alphabet)
+        return npk_pair_words_both_p25(smem_base, lane, base0, base1, ia, ib, s2, alphabet)
     return npk_pair_words_both(smem_base, lane, base0, base1, ia, ib, s2, symbol_bits, alphabet)
 
 

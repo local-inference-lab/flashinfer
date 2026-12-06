@@ -32,11 +32,6 @@ from b12x.moe._shared.kernels.w4a8_trellis_decode import (
 )
 from b12x.moe._shared.trellis_codebooks import LUT_E4M3, PROCEDURAL_NPK
 
-#: Rates the W4A8 phase and dynamic kernels accept. K5 is a P8 arm; it decodes
-#: through the same law with the ring extraction, which is what
-#: ``npk_decode_ring3`` selects at that rate.
-NPK_BITS = NPK_RATES
-
 
 @cute.jit
 def _w4a8_npk_decode_both(
@@ -187,7 +182,6 @@ def _w4a8_trellis_pair_words_codebook(
 
 __all__ = [
     "E4M3_MAX",
-    "NPK_BITS",
     "NPK_RATES",
     "PROCEDURAL_NPK",
     "npk_decode_states_reference",

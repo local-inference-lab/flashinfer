@@ -2011,7 +2011,7 @@ class P8DynamicKernelBackend(MoEDynamicKernelBackend):
                 getattr(self.materialized_phase1_kernel, "p8_hidden", 4096)
             )
             self.p8_m16_phase1_kernel.p8_experts = int(
-                getattr(self.materialized_phase1_kernel, "p8_experts", 288)
+                self.materialized_phase1_kernel.p8_experts
             )
             self.p8_m16_phase1_kernel.trellis_alphabet = str(
                 getattr(self.materialized_phase1_kernel, "trellis_alphabet", "e4m3")
@@ -2023,7 +2023,7 @@ class P8DynamicKernelBackend(MoEDynamicKernelBackend):
                 getattr(self.materialized_phase2_kernel, "p8_hidden", 4096)
             )
             self.p8_m16_phase2_kernel.p8_experts = int(
-                getattr(self.materialized_phase2_kernel, "p8_experts", 288)
+                self.materialized_phase2_kernel.p8_experts
             )
             self.p8_m16_phase2_kernel.trellis_alphabet = str(
                 getattr(self.materialized_phase2_kernel, "trellis_alphabet", "e4m3")

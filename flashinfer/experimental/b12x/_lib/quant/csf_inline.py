@@ -1044,6 +1044,10 @@ class CsfInlineReader:
         Callers publish the asynchronous copies before reconstructing the slot.
         Dense exception tails remain in the resident payload. Optional coordinates
         contain the section, row group and column group matching ``group``.
+
+        When ``bounds is None``, lane 0 loads ``group_record_bounds`` and broadcasts
+        via ``shuffle_sync``; callers must enter with a full 32-lane convergent warp
+        and warp-uniform ``group``/``valid``.
         """
         storage = cute.recast_ptr(storage, dtype=cutlass.Uint8)
         fast_1bit_d3 = self._fast_1bit_d3

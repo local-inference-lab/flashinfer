@@ -1185,7 +1185,7 @@ def test_p8_compile_spec_keys_swiglu_limit(monkeypatch) -> None:
     import json
 
     assert len(captured_specs) == 2
-    assert captured_specs[0].version == 42
+    assert captured_specs[0].version == 43
     assert captured_specs[0].hash_key != captured_specs[1].hash_key
     assert ["swiglu_limit", "10.0"] in json.loads(captured_specs[0].json_key)["facts"]
     assert ["swiglu_limit", "5.0"] in json.loads(captured_specs[1].json_key)["facts"]

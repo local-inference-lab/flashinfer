@@ -4270,7 +4270,7 @@ class P8CoupledPrefillFC2Kernel(P8SmallMPhase2Kernel):
         if cutlass.const_expr(self.cold_m16_kernel is not None):
             self.cold_m16_kernel.p8_intermediate = int(self.p8_intermediate)
             self.cold_m16_kernel.p8_hidden = int(getattr(self, "p8_hidden", 4096))
-            self.cold_m16_kernel.p8_experts = int(getattr(self, "p8_experts", 288))
+            self.cold_m16_kernel.p8_experts = int(self.p8_experts)
             self.cold_m16_kernel.num_topk = int(getattr(self, "num_topk", 8))
             self.cold_m16_kernel.csf_inline = bool(getattr(self, "csf_inline", False))
             self.cold_m16_kernel.csf_reader = getattr(self, "csf_reader", None)

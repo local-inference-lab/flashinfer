@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from typing import Mapping, Sequence
+from typing import Mapping, NamedTuple, Sequence
 
 import torch
 
@@ -367,32 +367,49 @@ def pack_row_base_csf_to_block_payload(
     )
 
 
+class CsfInlineGeometry(NamedTuple):
+    """Named 11-field geometry tuple consumed by :class:`CsfInlineReader`."""
+
+    plane_rows: int
+    plane_columns: int
+    bits: int
+    layout: int
+    rows: int
+    columns: int
+    experts: int
+    groups: int
+    shared: int
+    destination: int
+    sections: int
+
+
 def csf_inline_geometry(
     *,
     experts: int,
     section_rows: int,
     columns: int,
     sections: int = 1,
-) -> tuple[int, ...]:
-    """Return the 11-tuple :class:`CsfInlineReader` geometry for P8 inline CSF."""
-    return (
-        int(section_rows),
-        int(columns),
-        1,
-        9,
-        int(section_rows),
-        int(columns),
-        int(experts),
-        1,
-        1,
-        3,
-        int(sections),
+) -> CsfInlineGeometry:
+    """Return the named :class:`CsfInlineReader` geometry for P8 inline CSF."""
+    return CsfInlineGeometry(
+        plane_rows=int(section_rows),
+        plane_columns=int(columns),
+        bits=1,
+        layout=9,
+        rows=int(section_rows),
+        columns=int(columns),
+        experts=int(experts),
+        groups=1,
+        shared=1,
+        destination=3,
+        sections=int(sections),
     )
 
 
 __all__ = [
     "CSF_ROW_BASE_ACCEPTED",
     "CSF_ROW_BASE_ENCODING",
+    "CsfInlineGeometry",
     "PAIR_MIX_INCREMENT",
     "PAIR_MIX_MULTIPLIER",
     "PER_EXPERT_SCHEMA",
