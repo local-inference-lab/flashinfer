@@ -60,6 +60,7 @@ class MoeDecodeQuery:
     split_fc1_scales: bool = False
     shared_input_scales: bool = False
     csf_inline_scales: bool = False
+    csf_inline_scales_versioned: bool = True
     swiglu_clamp_after_silu: bool = False
     a4_prefill: bool | None = None
     autotune_effort: str = "default"
@@ -107,6 +108,8 @@ class MoeDecodeQuery:
             d["prequantized_input"] = True
         if self.reserve_sms:
             d["reserve_sms"] = int(self.reserve_sms)
+        if not self.csf_inline_scales_versioned:
+            d["csf_inline_scales_versioned"] = False
         return d
 
 
@@ -470,6 +473,16 @@ def _csf_inline_eligible(query, config):
             and query.w4a16_weight_layout == "packed"
             and (not a4_active or query.w4a16_scale_format == "e4m3_k16")
         )
+    if query.csf_inline_scales and config.backend == "micro" and config.nvfp4_decode_tc:
+        return bool(
+            not config.nvfp4_materialize_intermediate
+            and config.dynamic_tile_m is None
+            and config.dynamic_route_mode is None
+            and config.route_planner == "internal"
+            and config.max_active_clusters is None
+            and query.csf_inline_scales_versioned
+            and _nvfp4_decode_tc_query_supported(query, None)
+        )
     tile = query.controls.get("dynamic_tile_mn")
     return bool(
         query.csf_inline_scales
@@ -550,8 +563,8 @@ def _nvfp4_decode_tc_query_supported(
     from b12x.moe._shared.kernels.nvfp4_decode_tc import nvfp4_decode_tc_supported
 
     # query.csf_inline_scales indicates compressed CSF scale planes are available
-    # to race both expanded (config.csf_inline_scales=False) and inline candidates;
-    # nvfp4_decode_tc runs on expanded native F8_128x4 scales only.
+    # to race both expanded (config.csf_inline_scales=False) and inline
+    # (config.csf_inline_scales=True) nvfp4_decode_tc candidates.
     return nvfp4_decode_tc_supported(
         k=query.hidden_size,
         inter=query.intermediate_size,
@@ -562,7 +575,7 @@ def _nvfp4_decode_tc_query_supported(
         io_dtype=query.io_dtype,
         apply_router_weight_on_input=query.apply_router_weight_on_input,
         collect_activation_amax=query.collect_activation_amax,
-        csf_inline_scales=False,
+        csf_inline_scales=query.csf_inline_scales,
         split_fc1_scales=query.split_fc1_scales,
         output_layout=query.output_layout,
         deterministic_output=bool(query.deterministic_output),
@@ -707,14 +720,11 @@ def validate_moe_decode_config(
         raise TypeError("nvfp4_decode_tc must be a boolean")
     if config.nvfp4_decode_tc and not (
         config.backend == "micro"
-        and not config.csf_inline_scales
         and config.route_planner == "internal"
         and config.max_active_clusters is None
         and _nvfp4_decode_tc_query_supported(query, _device)
     ):
-        raise ValueError(
-            "nvfp4_decode_tc requires SM120+ NVFP4 SiLU micro execution without inline CSF scales"
-        )
+        raise ValueError("nvfp4_decode_tc requires SM120+ NVFP4 SiLU micro execution")
     if config.csf_inline_scales and not _csf_inline_eligible(query, config):
         raise ValueError(
             "Inline scales require prepared compressed planes and a compatible native FP4 kernel"
@@ -1509,7 +1519,7 @@ TUNING = TuningContract(
     validate_query=_validate_query,
     validate_config=validate_moe_decode_config,
     default_config=_default_config,
-    candidate_contract_version=80,
+    candidate_contract_version=81,
     knobs=(
         Knob(
             name="backend",
