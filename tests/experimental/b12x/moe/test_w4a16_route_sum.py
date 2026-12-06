@@ -139,3 +139,50 @@ def test_route_sum_4byte_aligned_output(weighted):
         )
         torch.cuda.synchronize()
         torch.testing.assert_close(out4, ref_out, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("rows", [3, 64, 512])
+@pytest.mark.parametrize("weighted", [False, True])
+def test_route_sum_aligned_single_cta_hidden2560(rows, weighted):
+    from b12x.moe._shared.kernels.w4a16.kernel.sum import W4A16TopKSumKernel
+
+    kernel = W4A16TopKSumKernel(topk=10, hidden_size=2560, apply_topk_weights=weighted)
+    assert kernel.vec8_tiles_h == 1
+    assert kernel.vec8_threads == 320
+
+    torch.manual_seed(912)
+    topk, hidden, experts = 10, 2560, 512
+    ids = torch.randint(experts, (rows, topk), device="cuda", dtype=torch.int32)
+    ids[-1, -1] = -1
+    values = torch.randn((rows, topk, hidden), device="cuda", dtype=torch.bfloat16)
+    weights = torch.randint(1, 5, (rows, topk), device="cuda").float() / 4
+    output = torch.empty((rows, hidden), device="cuda", dtype=torch.bfloat16)
+    launcher = compile_w4a16_topk_sum(
+        m=rows,
+        topk=topk,
+        hidden_size=hidden,
+        num_experts=experts,
+        route_num_experts=experts,
+        apply_topk_weights=weighted,
+    )
+    _w4a16_topk_sum_launch_flat(
+        values,
+        output,
+        rows,
+        topk,
+        hidden,
+        "bf16",
+        torch.cuda.current_stream().cuda_stream,
+        num_experts=experts,
+        route_expert_ids=ids,
+        topk_weights=weights if weighted else None,
+        launcher=launcher,
+    )
+    torch.cuda.synchronize()
+    valid = (ids >= 0) & (ids < experts)
+    expected_values = values.float().masked_fill(~valid[..., None], 0.0)
+    if weighted:
+        expected_values *= weights[..., None]
+    expected = expected_values.sum(dim=1).bfloat16()
+    torch.testing.assert_close(output, expected, rtol=0, atol=0)
