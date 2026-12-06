@@ -569,6 +569,7 @@ class DSATiledTopkKernel:
         extent_splits: int = 1,
         smem_candidate_capacity: int = _DEFAULT_SMEM_CANDIDATES,
         write_values: bool = True,
+        skip_leq_topk: bool = False,
     ):
         self.extent_splits = int(extent_splits)
         self.is_tiled = is_tiled
@@ -585,6 +586,7 @@ class DSATiledTopkKernel:
         self.output_physical_slots = bool(output_physical_slots)
         self.smem_candidate_capacity = int(smem_candidate_capacity)
         self.write_values = bool(write_values)
+        self.skip_leq_topk = bool(skip_leq_topk)
         if self.smem_candidate_capacity < self.topk:
             raise ValueError(
                 "shared candidate capacity must cover top-k output capacity, got "
@@ -797,7 +799,7 @@ class DSATiledTopkKernel:
 
         need_radix = total_len > topk_static
 
-        if not need_radix:
+        if (not need_radix) & (not cutlass.const_expr(self.skip_leq_topk)):
             i = Int32(tx)
             while i < topk_static:
                 is_valid = i < total_len
@@ -1333,6 +1335,7 @@ def _build_row_topk_kernel(
     output_physical_slots: bool = False,
     smem_candidate_capacity: int = _DEFAULT_SMEM_CANDIDATES,
     write_values: bool = True,
+    skip_leq_topk: bool = False,
 ):
     return DSATiledTopkKernel(
         is_tiled=False,
@@ -1343,6 +1346,7 @@ def _build_row_topk_kernel(
         output_physical_slots=output_physical_slots,
         smem_candidate_capacity=smem_candidate_capacity,
         write_values=write_values,
+        skip_leq_topk=skip_leq_topk,
     )
 
 
@@ -1718,6 +1722,7 @@ def run_row_topk(
     output_index_offset: int = 0,
     output_gather_table: torch.Tensor | None = None,
     write_values: bool = True,
+    skip_leq_topk: bool = False,
     launcher=None,
     launcher_sink: dict[tuple[object, ...], object] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -1836,7 +1841,12 @@ def run_row_topk(
         Int32(0),
         current_cuda_stream(),
     )
-    launcher_key = ("row", bool(output_gather_table is not None), bool(write_values))
+    launcher_key = (
+        "row",
+        bool(output_gather_table is not None),
+        bool(write_values),
+        bool(skip_leq_topk),
+    )
     if isinstance(launcher, Mapping):
         launcher = launcher[launcher_key]
     if launcher is not None:
@@ -1850,6 +1860,7 @@ def run_row_topk(
         output_gather_table is not None,
         smem_candidate_capacity,
         bool(write_values),
+        bool(skip_leq_topk),
     )
     input_key_tensor = row_logits
     lengths_key_tensor = lengths
@@ -1870,7 +1881,9 @@ def run_row_topk(
             "output_gather_table", output_gather_table_for_kernel, dynamic=True
         ),
         (
-            "row_topk_v10_initialized_overflow_output",
+            "row_topk_v11_skip_leq_topk"
+            if skip_leq_topk
+            else "row_topk_v10_initialized_overflow_output",
             topk,
             output_gather_table is not None,
             smem_candidate_capacity,

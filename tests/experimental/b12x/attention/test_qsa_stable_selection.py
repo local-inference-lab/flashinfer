@@ -140,3 +140,96 @@ def test_stable_selection_exact_replay(budget, group_offset, pattern):
             assert torch.all(ids[live_rows:] == -98765)
         assert _CACHE.keys() == resolved.keys()
         assert all(_CACHE[key] is value for key, value in resolved.items())
+
+
+@pytest.mark.parametrize("budget", [512, 2048])
+def test_stable_selection_preserve_empty_carry_keeps_dest_untouched(budget):
+    device = require_b12x()
+    rows, width, group_offset = 6, budget + 1024, 4096
+    generator = torch.Generator(device=device).manual_seed(4242)
+    scores = torch.rand((rows, width), generator=generator, device=device)
+    scores[:, :budget].copy_(scores[:, :budget].sort(descending=True).values)
+    # Rows 0, 2, 4 have merge_lengths == 0 (no new eligible groups in this chunk);
+    # rows 1, 3, 5 have active merge lengths across <= budget and > budget regimes.
+    lengths = torch.tensor(
+        [0, budget - 13, 0, budget, 0, width], dtype=torch.int32, device=device
+    )
+    eligible = torch.tensor(
+        [
+            128,
+            budget - 13,
+            group_offset,
+            budget,
+            512,
+            group_offset + width - budget,
+        ],
+        dtype=torch.int32,
+        device=device,
+    )
+    prior = (
+        torch.arange(budget, dtype=torch.int32, device=device)
+        .expand(rows, -1)
+        .contiguous()
+    )
+    dest_values = torch.full((rows, budget), 7.25, dtype=torch.float32, device=device)
+    dest_ids = torch.full((rows, budget), 1234, dtype=torch.int32, device=device)
+    scratch_values = torch.empty_like(dest_values)
+    scratch_ids = torch.empty_like(dest_ids)
+    masked = scores.masked_fill(
+        torch.arange(width, device=device)[None, :] >= lengths[:, None],
+        -float("inf"),
+    )
+    scratch_values.copy_(masked.topk(budget, sorted=False).values)
+    stable_values = torch.full_like(dest_values, -99.0)
+    stable_ids = torch.full_like(dest_ids, -99)
+    blocks = (width + 511) // 512
+    counts = torch.empty((rows, blocks), dtype=torch.int32, device=device)
+    other_counts = torch.empty_like(counts)
+    thresholds = torch.empty((rows,), dtype=torch.float32, device=device)
+    totals = torch.empty_like(lengths)
+
+    launch_stabilize_topk(
+        scores=scores,
+        merge_lengths=lengths,
+        prior_ids=prior,
+        eligible_counts=eligible,
+        topk_values=scratch_values,
+        topk_group_ids=scratch_ids,
+        tie_counts=counts,
+        greater_counts=other_counts,
+        stable_values=stable_values,
+        stable_ids=stable_ids,
+        thresholds=thresholds,
+        greater_totals=totals,
+        group_offset=group_offset,
+        group_budget=budget,
+        dest_values=dest_values,
+        dest_ids=dest_ids,
+        preserve_empty_carry=True,
+    )
+    torch.cuda.synchronize(device)
+
+    for row in (0, 2, 4):
+        assert torch.all(dest_values[row] == 7.25)
+        assert torch.all(dest_ids[row] == 1234)
+        assert torch.all(stable_values[row] == -99.0)
+        assert torch.all(stable_ids[row] == -99)
+
+    for row in (1, 3, 5):
+        length = int(lengths[row])
+        carry = min(int(eligible[row]), group_offset, budget)
+        global_ids = (
+            torch.arange(length, device=device, dtype=torch.int32)
+            + group_offset
+            - carry
+        )
+        global_ids[:carry] = prior[row, :carry]
+        order = torch.argsort(scores[row, :length], descending=True, stable=True)[
+            :budget
+        ]
+        expected_v = torch.full((budget,), -float("inf"), device=device)
+        expected_i = torch.full((budget,), -1, dtype=torch.int32, device=device)
+        expected_v[: len(order)] = scores[row, order]
+        expected_i[: len(order)] = global_ids[order]
+        torch.testing.assert_close(dest_values[row], expected_v, rtol=0, atol=0)
+        assert torch.equal(dest_ids[row], expected_i)
