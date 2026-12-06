@@ -210,7 +210,7 @@ def test_legacy_ring_rs_uses_sm_flags(monkeypatch) -> None:
     monkeypatch.setattr(pcie_dma, "supports_stream_mem_ops", lambda _dev: True)
     monkeypatch.delenv("B12X_PCIE_DMA_MEMOP_SYNC", raising=False)
     runtime, main_stream, events = _make_stub_runtime(
-        rank=2, world_size=4, use_memop=pcie_dma._env_memop_sync(0)
+        rank=2, world_size=4, use_memop=pcie_dma._parse_memop_sync_env()
     )
     monkeypatch.setattr(torch.cuda, "set_device", lambda _d: None)
     monkeypatch.setattr(torch.cuda, "current_stream", lambda _d: main_stream)
@@ -227,23 +227,19 @@ def test_legacy_ring_rs_uses_sm_flags(monkeypatch) -> None:
     assert not any(ev[0] == "dma_memop_barrier_sys" for ev in events)
 
 
-def test_env_memop_sync_defaults_off_and_validates(monkeypatch) -> None:
-    monkeypatch.setattr(pcie_dma, "supports_stream_mem_ops", lambda _dev: True)
+def test_parse_memop_sync_env_defaults_off_and_validates(monkeypatch) -> None:
     monkeypatch.delenv("B12X_PCIE_DMA_MEMOP_SYNC", raising=False)
-    assert pcie_dma._env_memop_sync(0) is False
+    assert pcie_dma._parse_memop_sync_env() is False
 
     monkeypatch.setenv("B12X_PCIE_DMA_MEMOP_SYNC", "0")
-    assert pcie_dma._env_memop_sync(0) is False
+    assert pcie_dma._parse_memop_sync_env() is False
 
     monkeypatch.setenv("B12X_PCIE_DMA_MEMOP_SYNC", "1")
-    assert pcie_dma._env_memop_sync(0) is True
-
-    monkeypatch.setattr(pcie_dma, "supports_stream_mem_ops", lambda _dev: False)
-    assert pcie_dma._env_memop_sync(0) is False
+    assert pcie_dma._parse_memop_sync_env() is True
 
     monkeypatch.setenv("B12X_PCIE_DMA_MEMOP_SYNC", "invalid")
     with pytest.raises(ValueError, match="B12X_PCIE_DMA_MEMOP_SYNC"):
-        pcie_dma._env_memop_sync(0)
+        pcie_dma._parse_memop_sync_env()
 
 
 def test_negotiate_memop_sync_agreement_hw_fallback_and_mismatch(monkeypatch) -> None:
@@ -261,15 +257,15 @@ def test_negotiate_memop_sync_agreement_hw_fallback_and_mismatch(monkeypatch) ->
     monkeypatch.delenv("B12X_PCIE_DMA_MEMOP_SYNC", raising=False)
     monkeypatch.setattr(pcie_dma, "supports_stream_mem_ops", lambda _dev: True)
     monkeypatch.setattr(
-        pcie_dma, "_broadcast_gather_object", make_gather([(False, False), (False, False)])
+        pcie_dma, "_broadcast_gather_object", make_gather([("0", True), ("0", True)])
     )
     assert pcie_dma._negotiate_memop_sync(group, 0, "") is False
-    assert seen[-1] == ((False, False), group)
+    assert seen[-1] == (("0", True), group)
 
     # All ranks opt in and support stream memops on ring transport -> True.
     monkeypatch.setenv("B12X_PCIE_DMA_MEMOP_SYNC", "1")
     monkeypatch.setattr(
-        pcie_dma, "_broadcast_gather_object", make_gather([(True, True), (True, True)])
+        pcie_dma, "_broadcast_gather_object", make_gather([("1", True), ("1", True)])
     )
     assert pcie_dma._negotiate_memop_sync(group, 0, "") is True
     assert pcie_dma._negotiate_memop_sync(group, 0, "ag") is True
@@ -281,16 +277,27 @@ def test_negotiate_memop_sync_agreement_hw_fallback_and_mismatch(monkeypatch) ->
 
     # Any rank lacking hardware support uniformly falls back to False across the group.
     monkeypatch.setattr(
-        pcie_dma, "_broadcast_gather_object", make_gather([(True, True), (True, False)])
+        pcie_dma, "_broadcast_gather_object", make_gather([("1", True), ("1", False)])
     )
     assert pcie_dma._negotiate_memop_sync(group, 0, "") is False
 
     # Mismatched B12X_PCIE_DMA_MEMOP_SYNC across ranks fails closed with RuntimeError.
     monkeypatch.setattr(
-        pcie_dma, "_broadcast_gather_object", make_gather([(True, True), (False, False)])
+        pcie_dma, "_broadcast_gather_object", make_gather([("1", True), ("0", True)])
     )
     with pytest.raises(RuntimeError, match="B12X_PCIE_DMA_MEMOP_SYNC"):
         pcie_dma._negotiate_memop_sync(group, 0, "")
+
+    # Malformed string on one rank is gathered first so every rank raises uniformly.
+    monkeypatch.setenv("B12X_PCIE_DMA_MEMOP_SYNC", "tru")
+    seen_before = len(seen)
+    monkeypatch.setattr(
+        pcie_dma, "_broadcast_gather_object", make_gather([("tru", True), ("1", True)])
+    )
+    with pytest.raises(ValueError, match="B12X_PCIE_DMA_MEMOP_SYNC"):
+        pcie_dma._negotiate_memop_sync(group, 0, "")
+    assert len(seen) == seen_before + 1
+    assert seen[-1] == (("tru", True), group)
 
 
 def test_compile_launchers_omits_add3_by_default(monkeypatch) -> None:
@@ -433,3 +440,27 @@ def test_dma_memop_wait_reset_100_graph_replays_varying_payload() -> None:
         assert out[0].item() == expected_val
         assert out[-1].item() == expected_val
     graph.reset()
+
+
+def test_dma_preparation_query_uses_runtime_flag_slots() -> None:
+    """_dma_preparation query setup uses FLAG_SLOTS (272) and FLAG_STRIDE (128) from pcie_dma."""
+    from b12x.comm.pcie._dma_preparation import query_from_runtime
+
+    stub = SimpleNamespace(
+        world_size=4,
+        rank=0,
+        max_bytes=1 << 20,
+        shard_capacity=1 << 18,
+        _fp8="",
+        _pieces_override=0,
+        _a2a_chunks_override=0,
+        _fp8_stage=None,
+        _fp8_stage_stride=0,
+    )
+    query = query_from_runtime(stub, surface="DmaAllReduce.all_reduce", call={})
+    assert query.setup["flag_slots"] == pcie_dma.FLAG_SLOTS == 272
+    assert query.setup["flag_stride"] == pcie_dma.FLAG_STRIDE == 128
+    assert query.setup["counter_bytes"] == 3 * pcie_dma.FLAG_SLOTS * 4
+    assert query.setup["slab_nbytes"] == (
+        pcie_dma.FLAG_SLOTS * pcie_dma.FLAG_STRIDE + 6 * stub.shard_capacity
+    )

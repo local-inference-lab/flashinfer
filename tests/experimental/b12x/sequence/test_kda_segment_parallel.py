@@ -361,3 +361,52 @@ def test_kda_segment_parallel_cuda_graph_replay():
         assert torch.equal(pool_graph[2], pool_eager[2])
         assert torch.equal(pool_graph[3], pool_eager[3])
         assert torch.equal(pool_graph[4], pool_eager[4])
+
+
+@pytest.mark.parametrize(
+    "max_seqs,max_tokens",
+    [
+        (1, 256),
+        (16, 512),
+        (32, 512),
+        (33, 512),
+        (40, 1024),
+        (64, 1024),
+        (65, 2048),
+        (128, 2048),
+        (256, 4096),
+    ],
+)
+def test_kda_segment_default_config_is_member_of_eligible_choices(
+    max_seqs: int, max_tokens: int
+) -> None:
+    """SEGMENT_TUNING.default_config stays inside eligible choices for all max_seqs, including > 32."""
+    from dataclasses import replace
+
+    from b12x.sequence.kda_prefill._segment import SEGMENT_TUNING
+    from b12x.sequence.kda_prefill._tuning import KdaPrefillQuery
+
+    query = KdaPrefillQuery(
+        max_tokens=max_tokens,
+        max_seqs=max_seqs,
+        max_state_slots=2 + 4 * max_seqs,
+        heads=16,
+        head_dim=128,
+        model_dtype="bfloat16",
+        state_dtype="float32",
+        qk_l2norm=True,
+        null_state_index=0,
+        checkpoint_export=False,
+        a_log_dtype="float32",
+        dt_bias_dtype="float32",
+        state_indices_dtype="int64",
+    )
+    default = SEGMENT_TUNING.default_config(query, None)
+    assert default in {config for _, config in SEGMENT_TUNING.choices(query, None)}
+    off_choices = [
+        config
+        for _, config in SEGMENT_TUNING.choices(
+            replace(query, autotune_effort="off"), None
+        )
+    ]
+    assert off_choices == [default]

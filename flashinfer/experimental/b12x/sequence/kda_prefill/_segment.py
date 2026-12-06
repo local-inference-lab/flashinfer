@@ -144,9 +144,11 @@ def _segment_tuning_parameters(query: KdaPrefillQuery, device):
     del device
     full_window = tiles_capacity(query.max_tokens, query.max_seqs)
     min_window = int(query.max_seqs)
+    default_window = _default_segment_window(query)
     windows = tuple(
         dict.fromkeys(
-            [w for w in _SEGMENT_WINDOW_CANDIDATES if min_window <= w <= full_window]
+            [default_window]
+            + [w for w in _SEGMENT_WINDOW_CANDIDATES if min_window <= w <= full_window]
             + [full_window]
         )
     )

@@ -169,6 +169,41 @@ def nonlagged_ar_mhc_partials_shape(
     return (int(tokens), NONLAGGED_AR_MHC_PARTIAL_COLS, int(splits))
 
 
+def _validate_nonlagged_ar_mhc_geometry(
+    hidden: int,
+    world_size: int,
+    rank: int,
+    *,
+    has_allreduce: bool,
+    max_tokens: int | None = None,
+    norm_dtype: torch.dtype | None = None,
+    sinkhorn_iters: int | None = None,
+) -> None:
+    if hidden not in NONLAGGED_AR_MHC_HIDDEN_SIZES or hidden % 32 != 0:
+        raise ValueError(
+            f"hidden must be one of {sorted(NONLAGGED_AR_MHC_HIDDEN_SIZES)}, got {hidden}"
+        )
+    if has_allreduce:
+        if world_size not in CLUSTER_AR_MHC_WORLD_SIZES:
+            raise ValueError(
+                f"world_size must be one of {sorted(CLUSTER_AR_MHC_WORLD_SIZES)}, got {world_size}"
+            )
+    elif world_size < 1:
+        raise ValueError(f"world_size must be >= 1, got {world_size}")
+    if not (0 <= rank < world_size):
+        raise ValueError(f"rank ({rank}) must be in [0, {world_size})")
+    if max_tokens is not None and not (1 <= max_tokens <= NONLAGGED_AR_MHC_MAX_TOKENS):
+        raise ValueError(
+            f"max_tokens must be in [1, {NONLAGGED_AR_MHC_MAX_TOKENS}], got {max_tokens}"
+        )
+    if norm_dtype is not None and norm_dtype not in (torch.bfloat16, torch.float32):
+        raise ValueError(
+            f"norm_dtype must be torch.bfloat16 or torch.float32, got {norm_dtype}"
+        )
+    if sinkhorn_iters is not None and sinkhorn_iters < 1:
+        raise ValueError(f"sinkhorn_iters must be >= 1, got {sinkhorn_iters}")
+
+
 class AllReduceMhcNonLaggedPartialKernel:
     """Stage 1 PDL kernel: Lamport PCIe AllReduce + mHC post-update + Gram + TF32 MMA partials."""
 
@@ -191,6 +226,13 @@ class AllReduceMhcNonLaggedPartialKernel:
         self.rank = int(rank)
         self.tile_m = int(tile_m)
         self.splits = int(splits)
+        self.has_allreduce = bool(has_allreduce)
+        _validate_nonlagged_ar_mhc_geometry(
+            self.hidden,
+            self.world_size,
+            self.rank,
+            has_allreduce=self.has_allreduce,
+        )
         self.total_steps = self.hidden // 32
         if self.tile_m not in (16, 32, 64):
             raise ValueError(f"tile_m must be in (16, 32, 64), got {self.tile_m}")
@@ -200,7 +242,6 @@ class AllReduceMhcNonLaggedPartialKernel:
             )
         self.steps_per_split = self.total_steps // self.splits
         self.packs = self.hidden // 8
-        self.has_allreduce = bool(has_allreduce)
         self.has_addend = bool(has_addend)
         self.device_slot_selection = bool(device_slot_selection) and self.has_allreduce
         self.slot_bias = int(slot_bias) & 1 if self.device_slot_selection else 0
@@ -899,6 +940,19 @@ class NonLaggedGramFinalizeKernel:
         self.ctas_per_row = int(ctas_per_row)
         self.use_pdl = bool(use_pdl)
         self.release_dependents = bool(release_dependents)
+        if self.hidden not in NONLAGGED_AR_MHC_HIDDEN_SIZES or self.hidden % 32 != 0:
+            raise ValueError(
+                f"hidden must be one of {sorted(NONLAGGED_AR_MHC_HIDDEN_SIZES)}, got {self.hidden}"
+            )
+        total_steps = self.hidden // 32
+        if self.splits <= 0 or total_steps % self.splits != 0:
+            raise ValueError(
+                f"splits ({self.splits}) must divide hidden // 32 ({total_steps})"
+            )
+        if self.sinkhorn_iters < 1:
+            raise ValueError(f"sinkhorn_iters must be >= 1, got {self.sinkhorn_iters}")
+        if self.ctas_per_row <= 0:
+            raise ValueError(f"ctas_per_row must be >= 1, got {self.ctas_per_row}")
         self.packs = self.hidden // 8
         if self.packs % self.ctas_per_row != 0:
             raise ValueError(
@@ -1223,13 +1277,22 @@ def compile_nonlagged_allreduce_mhc(
     world_size = int(world_size)
     rank = int(rank)
     max_tokens = int(max_tokens)
+    has_allreduce = bool(has_allreduce)
     rms_eps = float(rms_eps)
     hc_eps = float(hc_eps)
     norm_eps = float(norm_eps)
     sinkhorn_iters = int(sinkhorn_iters)
+    _validate_nonlagged_ar_mhc_geometry(
+        hidden,
+        world_size,
+        rank,
+        has_allreduce=has_allreduce,
+        max_tokens=max_tokens,
+        norm_dtype=norm_dtype,
+        sinkhorn_iters=sinkhorn_iters,
+    )
     norm_is_bf16 = norm_dtype == torch.bfloat16
     norm_cute_dt = BFloat16 if norm_is_bf16 else Float32
-    has_allreduce = bool(has_allreduce)
     has_addend = bool(has_addend)
     device_slot_selection = bool(device_slot_selection) and has_allreduce
     slot_bias = int(slot_bias) & 1 if device_slot_selection else 0

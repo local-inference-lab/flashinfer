@@ -220,9 +220,13 @@ def _align_up(value: int, alignment: int) -> int:
     return (value + alignment - 1) // alignment * alignment
 
 
-def _parse_memop_sync_env() -> bool:
+def _parse_memop_sync_env(raw_value: str | None = None) -> bool:
     """Parse ``B12X_PCIE_DMA_MEMOP_SYNC`` without querying device capabilities."""
-    raw = os.getenv("B12X_PCIE_DMA_MEMOP_SYNC", "0").strip().lower()
+    raw = (
+        os.getenv("B12X_PCIE_DMA_MEMOP_SYNC", "0")
+        if raw_value is None
+        else raw_value
+    ).strip().lower()
     if raw in ("0", "false", "off", "no"):
         return False
     if raw not in ("1", "true", "on", "yes"):
@@ -230,31 +234,26 @@ def _parse_memop_sync_env() -> bool:
     return True
 
 
-def _env_memop_sync(device_ordinal: int) -> bool:
-    """Return True when zero-SM ``cuStreamBatchMemOp`` flag sync is enabled and supported.
-
-    Defaults to off because system-scope stream-memop barriers and per-hop 4-byte CE
-    flag copies regress TP4 ring ``all_reduce`` / ``reduce_scatter`` and large-chunk
-    ``all_gather`` compared with the dedicated ``flag_stream`` SM counter path. Opt in
-    with ``B12X_PCIE_DMA_MEMOP_SYNC=1`` for zero-SM overlapped small/medium ``all_gather``.
-    """
-    return _parse_memop_sync_env() and supports_stream_mem_ops(device_ordinal)
-
-
 def _negotiate_memop_sync(
     exchange_group: ProcessGroup, device_ordinal: int, fp8_mode: str
 ) -> bool:
     """Negotiate uniform stream-memop flag sync across all ranks in ``exchange_group``.
 
-    All ranks must agree on ``B12X_PCIE_DMA_MEMOP_SYNC``; mismatched settings raise
-    ``RuntimeError`` instead of mixing incompatible flag protocols. When all ranks
-    opt in, stream-memop sync activates only if every rank reports hardware support
-    and ``fp8_mode`` uses ring transport rather than all-to-all.
+    Defaults to off because system-scope stream-memop barriers and per-hop 4-byte CE
+    flag copies regress TP4 ring ``all_reduce`` / ``reduce_scatter`` and large-chunk
+    ``all_gather`` compared with the dedicated ``flag_stream`` SM counter path. Opt in
+    with ``B12X_PCIE_DMA_MEMOP_SYNC=1`` for zero-SM overlapped small/medium ``all_gather``.
+
+    Raw environment values are gathered before validation so a malformed string on
+    one rank raises uniformly across all ranks instead of hanging peers in the
+    collective. Mismatched settings raise ``RuntimeError``; when all ranks opt in,
+    stream-memop sync activates only if every rank reports hardware support and
+    ``fp8_mode`` uses ring transport rather than all-to-all.
     """
-    local_env = _parse_memop_sync_env()
-    local_hw = bool(supports_stream_mem_ops(device_ordinal)) if local_env else False
-    gathered = _broadcast_gather_object((local_env, local_hw), exchange_group)
-    env_flags = [bool(env) for env, _ in gathered]
+    local_raw = os.getenv("B12X_PCIE_DMA_MEMOP_SYNC", "0")
+    local_hw = bool(supports_stream_mem_ops(device_ordinal))
+    gathered = _broadcast_gather_object((local_raw, local_hw), exchange_group)
+    env_flags = [_parse_memop_sync_env(str(raw)) for raw, _ in gathered]
     hw_flags = [bool(hw) for _, hw in gathered]
     if len(set(env_flags)) > 1:
         raise RuntimeError(

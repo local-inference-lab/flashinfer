@@ -161,6 +161,20 @@ def _weight_bytes(query) -> int:
     return query.in_features * query.out_features * elem_bytes
 
 
+def _dram_split_floor(
+    n_blocks: int, weight_bytes: int, sm_count: int | None, tc_splits: tuple[int, ...]
+) -> int:
+    """Return the minimum split-K CTA count (96) for DRAM-bound weights on >=96-SM GPUs."""
+    if (
+        sm_count is not None
+        and sm_count >= 96
+        and weight_bytes >= (1 << 20)
+        and any(n_blocks * sk >= 96 for sk in tc_splits if sk > 1)
+    ):
+        return 96
+    return 0
+
+
 def default_config(query, device):
     sm_count = _device_sm_count(device)
     if (
@@ -176,13 +190,8 @@ def default_config(query, device):
             and n_blocks < sm_count // 2
             and any(sk > 1 for sk in tc_splits)
         ):
-            dram_floor = (
-                96
-                if (
-                    _weight_bytes(query) >= (1 << 20)
-                    and any(n_blocks * sk >= 96 for sk in tc_splits if sk > 1)
-                )
-                else 0
+            dram_floor = _dram_split_floor(
+                n_blocks, _weight_bytes(query), sm_count, tc_splits
             )
             target_ctas = max(min(96, sm_count // 2), dram_floor)
             best_sk = next(
@@ -362,16 +371,7 @@ def _parameters(query, device):
     sm_count = _device_sm_count(device)
     n_blocks = (query.out_features + 15) // 16
     weight_bytes = _weight_bytes(query)
-    min_dram_ctas = (
-        96
-        if (
-            sm_count is not None
-            and sm_count >= 96
-            and weight_bytes >= (1 << 20)
-            and any(n_blocks * sk >= 96 for sk in tc_splits if sk > 1)
-        )
-        else 0
-    )
+    min_dram_ctas = _dram_split_floor(n_blocks, weight_bytes, sm_count, tc_splits)
 
     prefill_large = (
         query.max_rows >= 24

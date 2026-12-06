@@ -15,7 +15,6 @@ replay, and signals PDL dependents.
 from __future__ import annotations
 
 import operator
-import os
 
 import cuda.bindings.driver as cuda
 import cutlass
@@ -31,6 +30,7 @@ from b12x._lib.compiler import compile as compile_kernel
 from b12x._lib.intrinsics.memory import (
     get_ptr_as_int64,
     ld_global_cg_f32,
+    ld_global_cs_v4_u32,
     ld_global_nc_v4_u32,
     ld_global_v4_u32,
 )
@@ -38,6 +38,7 @@ from b12x._lib.intrinsics.mma import bf16_mma_m16n8k16_f32
 from b12x._lib.intrinsics.packed import f32_to_raw_bits
 from b12x._lib.intrinsics.reduction import warp_reduce
 from b12x._lib.utils.device import current_cuda_stream
+from b12x._lib.utils.pdl import sm120_consumer_pdl_enabled
 from b12x._lib.utils.pointers import make_ptr
 from b12x.comm.pcie._cute_intrinsics import redux_max_u32
 from b12x.gemm.bf16_gemv._tensor_core import (
@@ -48,18 +49,11 @@ from b12x.gemm.bf16_gemv._tensor_core import (
     _flat,
     _ld_global_cg_v4_f32,
     _ld_global_cs_v4_u32,
-    _ld_global_cs_v4_u32_coherent,
     _st_global_release_u32,
     _st_global_wb_v4_f32,
     tc_chunk_k,
 )
 
-_ROUTER_PDL = os.environ.get("B12X_TC_GEMV_PDL", "1").strip().lower() not in (
-    "0",
-    "false",
-    "no",
-    "off",
-)
 _LANES = 32
 
 
@@ -125,6 +119,7 @@ class FusedTensorCoreSigmoidRouterKernel:
         has_correction_bias: bool = True,
         renormalize: bool = True,
         routed_scaling_factor: float = 2.5,
+        use_pdl: bool = True,
     ):
         if hidden <= 0 or hidden % TC_K_MULTIPLE:
             raise ValueError(
@@ -159,6 +154,7 @@ class FusedTensorCoreSigmoidRouterKernel:
         self.has_correction_bias = bool(has_correction_bias)
         self.renormalize = bool(renormalize)
         self.routed_scaling_factor = float(routed_scaling_factor)
+        self.use_pdl = bool(use_pdl)
 
     def _shared_storage_cls(self):
         class SharedStorage:
@@ -207,7 +203,7 @@ class FusedTensorCoreSigmoidRouterKernel:
             grid=(self.n_blocks, self.split_k, 1),
             block=(self.warps * _LANES, 1, 1),
             stream=stream,
-            use_pdl=_ROUTER_PDL,
+            use_pdl=self.use_pdl,
         )
 
     @cute.kernel
@@ -225,7 +221,7 @@ class FusedTensorCoreSigmoidRouterKernel:
         rows: Int32,
         x_stride: Int64,
     ):
-        if cutlass.const_expr(_ROUTER_PDL):
+        if cutlass.const_expr(self.use_pdl):
             cute.arch.griddepcontrol_wait()
 
         thread, _, _ = cute.arch.thread_idx()
@@ -255,11 +251,11 @@ class FusedTensorCoreSigmoidRouterKernel:
                 offset = Int64(chunk * 128 + quad * 32)
                 pa = weight_base + Int64(row_a) * weight_stride * 2 + offset
                 pb = weight_base + Int64(row_b) * weight_stride * 2 + offset
-                if cutlass.const_expr(_ROUTER_PDL):
-                    wa0, wa1, wa2, wa3 = _ld_global_cs_v4_u32_coherent(pa)
-                    wa4, wa5, wa6, wa7 = _ld_global_cs_v4_u32_coherent(pa + Int64(16))
-                    wb0, wb1, wb2, wb3 = _ld_global_cs_v4_u32_coherent(pb)
-                    wb4, wb5, wb6, wb7 = _ld_global_cs_v4_u32_coherent(pb + Int64(16))
+                if cutlass.const_expr(self.use_pdl):
+                    wa0, wa1, wa2, wa3 = ld_global_cs_v4_u32(pa)
+                    wa4, wa5, wa6, wa7 = ld_global_cs_v4_u32(pa + Int64(16))
+                    wb0, wb1, wb2, wb3 = ld_global_cs_v4_u32(pb)
+                    wb4, wb5, wb6, wb7 = ld_global_cs_v4_u32(pb + Int64(16))
                 else:
                     wa0, wa1, wa2, wa3 = _ld_global_cs_v4_u32(pa)
                     wa4, wa5, wa6, wa7 = _ld_global_cs_v4_u32(pa + Int64(16))
@@ -270,7 +266,7 @@ class FusedTensorCoreSigmoidRouterKernel:
                 for mt in cutlass.range_constexpr(self.max_m_tiles):
                     token = cutlass.min(Int32(mt * 8) + group, rows - 1)
                     px = x_base + Int64(token) * x_stride * 2 + offset
-                    if cutlass.const_expr(_ROUTER_PDL):
+                    if cutlass.const_expr(self.use_pdl):
                         x0, x1, x2, x3 = ld_global_v4_u32(px)
                         x4, x5, x6, x7 = ld_global_v4_u32(px + Int64(16))
                     else:
@@ -296,9 +292,9 @@ class FusedTensorCoreSigmoidRouterKernel:
                 offset = Int64(chunk * 64 + quad * 16)
                 pa = weight_base + Int64(row_a) * weight_stride * 2 + offset
                 pb = weight_base + Int64(row_b) * weight_stride * 2 + offset
-                if cutlass.const_expr(_ROUTER_PDL):
-                    wa0, wa1, wa2, wa3 = _ld_global_cs_v4_u32_coherent(pa)
-                    wb0, wb1, wb2, wb3 = _ld_global_cs_v4_u32_coherent(pb)
+                if cutlass.const_expr(self.use_pdl):
+                    wa0, wa1, wa2, wa3 = ld_global_cs_v4_u32(pa)
+                    wb0, wb1, wb2, wb3 = ld_global_cs_v4_u32(pb)
                 else:
                     wa0, wa1, wa2, wa3 = _ld_global_cs_v4_u32(pa)
                     wb0, wb1, wb2, wb3 = _ld_global_cs_v4_u32(pb)
@@ -307,7 +303,7 @@ class FusedTensorCoreSigmoidRouterKernel:
                 for mt in cutlass.range_constexpr(self.max_m_tiles):
                     token = cutlass.min(Int32(mt * 8) + group, rows - 1)
                     px = x_base + Int64(token) * x_stride * 2 + offset
-                    if cutlass.const_expr(_ROUTER_PDL):
+                    if cutlass.const_expr(self.use_pdl):
                         x0, x1, x2, x3 = ld_global_v4_u32(px)
                     else:
                         x0, x1, x2, x3 = ld_global_nc_v4_u32(px)
@@ -541,7 +537,7 @@ class FusedTensorCoreSigmoidRouterKernel:
             if Int32(thread) == 0:
                 _st_global_release_u32(route_flag_addr, Uint32(0))
 
-        if cutlass.const_expr(_ROUTER_PDL):
+        if cutlass.const_expr(self.use_pdl):
             cute.arch.sync_threads()
             cute.arch.griddepcontrol_launch_dependents()
 
@@ -612,6 +608,11 @@ def compile_fused_sigmoid_router(
         rounded_max_rows, experts, split_k
     )
 
+    use_pdl = sm120_consumer_pdl_enabled(
+        torch.device("cuda", ordinal),
+        env_var="B12X_TC_GEMV_PDL",
+        default=True,
+    )
     kernel = FusedTensorCoreSigmoidRouterKernel(
         hidden=hidden,
         experts=experts,
@@ -621,6 +622,7 @@ def compile_fused_sigmoid_router(
         has_correction_bias=bool(has_correction_bias),
         renormalize=bool(renormalize),
         routed_scaling_factor=float(routed_scaling_factor),
+        use_pdl=use_pdl,
     )
 
     spec = KernelCompileSpec.from_key(
@@ -635,7 +637,7 @@ def compile_fused_sigmoid_router(
             bool(has_correction_bias),
             bool(renormalize),
             float(routed_scaling_factor),
-            ("pdl", int(_ROUTER_PDL)),
+            ("pdl", int(use_pdl)),
         ),
     )
 

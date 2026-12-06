@@ -687,3 +687,81 @@ def test_nonlagged_allreduce_mhc_live_pcie_tp2():
     _sm120_required(torch.device("cuda:1"))
     port = _find_free_port()
     mp.spawn(_live_tp_worker, args=(2, port), nprocs=2, join=True)
+
+
+def test_compile_and_partial_kernel_reject_invalid_geometry() -> None:
+    """Public compile_nonlagged_allreduce_mhc and kernel constructors fail closed on bad geometry."""
+    from b12x.norm.mhc import compile_nonlagged_allreduce_mhc
+    from b12x.norm.mhc._fused_ar_nonlagged import (
+        AllReduceMhcNonLaggedPartialKernel,
+        NonLaggedGramFinalizeKernel,
+    )
+
+    # Invalid hidden sizes (not in NONLAGGED_AR_MHC_HIDDEN_SIZES or not divisible by 32).
+    with pytest.raises(ValueError, match="hidden"):
+        AllReduceMhcNonLaggedPartialKernel(4100, world_size=2, rank=0, tile_m=16, splits=4)
+    with pytest.raises(ValueError, match="hidden"):
+        NonLaggedGramFinalizeKernel(4100, 4, 1e-5, 1e-5, 1e-5, 20, True)
+    with pytest.raises(ValueError, match="hidden"):
+        compile_nonlagged_allreduce_mhc(
+            0, 4100, 2, 0, 16, 1e-5, 1e-5, 1e-5, 20, torch.bfloat16
+        )
+
+    # Invalid world_size when has_allreduce=True and has_allreduce=False.
+    with pytest.raises(ValueError, match="world_size"):
+        AllReduceMhcNonLaggedPartialKernel(4096, world_size=5, rank=0, tile_m=16, splits=4)
+    with pytest.raises(ValueError, match="world_size"):
+        compile_nonlagged_allreduce_mhc(
+            0, 4096, 5, 0, 16, 1e-5, 1e-5, 1e-5, 20, torch.bfloat16
+        )
+    with pytest.raises(ValueError, match="world_size"):
+        AllReduceMhcNonLaggedPartialKernel(
+            4096, world_size=0, rank=0, tile_m=16, splits=4, has_allreduce=False
+        )
+    # Valid non-allreduce single-rank configuration constructs cleanly.
+    kernel = AllReduceMhcNonLaggedPartialKernel(
+        4096, world_size=1, rank=0, tile_m=16, splits=4, has_allreduce=False
+    )
+    assert kernel.world_size == 1
+    assert kernel.rank == 0
+
+    # Invalid rank out of [0, world_size).
+    for bad_rank in (-1, 2):
+        with pytest.raises(ValueError, match="rank"):
+            AllReduceMhcNonLaggedPartialKernel(
+                4096, world_size=2, rank=bad_rank, tile_m=16, splits=4
+            )
+        with pytest.raises(ValueError, match="rank"):
+            compile_nonlagged_allreduce_mhc(
+                0, 4096, 2, bad_rank, 16, 1e-5, 1e-5, 1e-5, 20, torch.bfloat16
+            )
+
+    # Invalid splits, ctas_per_row, sinkhorn_iters, max_tokens, or norm_dtype.
+    for bad_splits in (-1, 0, 3):
+        with pytest.raises(ValueError, match="splits"):
+            AllReduceMhcNonLaggedPartialKernel(
+                4096, world_size=2, rank=0, tile_m=16, splits=bad_splits
+            )
+        with pytest.raises(ValueError, match="splits"):
+            NonLaggedGramFinalizeKernel(4096, bad_splits, 1e-5, 1e-5, 1e-5, 20, True)
+    for bad_ctas in (-2, 0):
+        with pytest.raises(ValueError, match="ctas_per_row"):
+            NonLaggedGramFinalizeKernel(
+                4096, 4, 1e-5, 1e-5, 1e-5, 20, True, ctas_per_row=bad_ctas
+            )
+    for bad_iters in (-1, 0):
+        with pytest.raises(ValueError, match="sinkhorn_iters"):
+            NonLaggedGramFinalizeKernel(4096, 4, 1e-5, 1e-5, 1e-5, bad_iters, True)
+        with pytest.raises(ValueError, match="sinkhorn_iters"):
+            compile_nonlagged_allreduce_mhc(
+                0, 4096, 2, 0, 16, 1e-5, 1e-5, 1e-5, bad_iters, torch.bfloat16
+            )
+    for bad_tokens in (0, 129):
+        with pytest.raises(ValueError, match="max_tokens"):
+            compile_nonlagged_allreduce_mhc(
+                0, 4096, 2, 0, bad_tokens, 1e-5, 1e-5, 1e-5, 20, torch.bfloat16
+            )
+    with pytest.raises(ValueError, match="norm_dtype"):
+        compile_nonlagged_allreduce_mhc(
+            0, 4096, 2, 0, 16, 1e-5, 1e-5, 1e-5, 20, torch.float16
+        )
