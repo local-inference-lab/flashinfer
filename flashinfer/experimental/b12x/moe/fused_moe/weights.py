@@ -138,6 +138,18 @@ class NativeTrellisWeights:
     intermediate_rotations: torch.Tensor
     down_svh: torch.Tensor
 
+    def __post_init__(self) -> None:
+        for name in (
+            "w13",
+            "w2",
+            "gate_suh",
+            "up_suh",
+            "intermediate_rotations",
+            "down_svh",
+        ):
+            if not isinstance(getattr(self, name), torch.Tensor):
+                raise TypeError(f"NativeTrellisWeights.{name} must be a torch.Tensor")
+
 
 @dataclass(frozen=True)
 class BlockQuantWeights:
