@@ -767,10 +767,12 @@ def test_safe_cluster_allreduce_size_clamp():
         assert _safe_cluster_allreduce_size(1, 8, sms) == 4
         assert _safe_cluster_allreduce_size(1, 1, sms) == 1
 
+    assert _safe_cluster_allreduce_size(192, 4, 188) == 1
+    assert _safe_cluster_allreduce_size(256, 4, 128) == 1
     with pytest.raises(ValueError, match="<= available SM count"):
         _safe_cluster_allreduce_size(128, 1, 120)
     with pytest.raises(ValueError, match="<= available SM count"):
-        _safe_cluster_allreduce_size(192, 4, 188)
+        _safe_cluster_allreduce_size(192, 4, 120)
     with pytest.raises(ValueError, match="<= available SM count"):
         _safe_cluster_allreduce_size(4, 4, 12)
     with pytest.raises(ValueError, match="cluster_size must be >= 1"):
@@ -786,13 +788,16 @@ def test_compile_cluster_allreduce_post_y_norm_clamps_oversubscribed_caller(
     """Verify unmodified callers passing cluster_size=4 compile and dispatch cs=1 at M=48."""
 
     class _StubCompiled:
-        def __init__(self, cs: int, transport: str):
+        def __init__(self, cs: int, transport: str, multi_row: bool):
             self.cluster_size = cs
             self.transport = transport
-            self.__b12x_programs__ = (ProgramKey("cute", f"stub:{cs}:{transport}"),)
+            self.multi_row = multi_row
+            self.__b12x_programs__ = (
+                ProgramKey("cute", f"stub:{cs}:{transport}:{int(multi_row)}"),
+            )
 
-    compiled_specs: list[tuple[int, str]] = []
-    dispatched: list[tuple[int, str, int]] = []
+    compiled_specs: list[tuple[int, str, bool]] = []
+    dispatched: list[tuple[int, str, bool, int]] = []
     clamp_calls: list[tuple[int, int, int | None]] = []
     sm_holder = {"count": 188}
     real_clamp = _safe_cluster_allreduce_size
@@ -802,13 +807,13 @@ def test_compile_cluster_allreduce_post_y_norm_clamps_oversubscribed_caller(
         return real_clamp(tokens, requested_cs, sm_count, hidden=hidden)
 
     def fake_compile(kernel, *_args, **_kwargs):
-        spec = (kernel.cluster_size, kernel.transport)
+        spec = (kernel.cluster_size, kernel.transport, kernel.multi_row)
         compiled_specs.append(spec)
-        return _StubCompiled(kernel.cluster_size, kernel.transport)
+        return _StubCompiled(kernel.cluster_size, kernel.transport, kernel.multi_row)
 
     def fake_run_compiled(raw, args):
         tokens_arg = int(args[-2])
-        dispatched.append((raw.cluster_size, raw.transport, tokens_arg))
+        dispatched.append((raw.cluster_size, raw.transport, raw.multi_row, tokens_arg))
 
     def make_cpu_call_args(tokens: int, hidden: int = 5120):
         x = torch.empty((tokens, hidden), dtype=torch.bfloat16)
@@ -851,10 +856,15 @@ def test_compile_cluster_allreduce_post_y_norm_clamps_oversubscribed_caller(
             cluster_size=4,
             transport="rsag",
         )
-        assert compiled_specs == [(4, "rsag"), (1, "rsag")]
+        assert compiled_specs == [
+            (4, "rsag", False),
+            (1, "rsag", False),
+            (1, "rsag", True),
+        ]
         assert {pk.key for pk in program_keys(runner)} == {
-            "stub:4:rsag",
-            "stub:1:rsag",
+            "stub:4:rsag:0",
+            "stub:1:rsag:0",
+            "stub:1:rsag:1",
         }
 
         # Same cached runner keeps cs=4 for M<=4 and deterministically caps M>=5 to cs=1
@@ -862,7 +872,11 @@ def test_compile_cluster_allreduce_post_y_norm_clamps_oversubscribed_caller(
         runner(16, 32, *make_cpu_call_args(4), shard_packs=4 * 640)
         runner(16, 32, *make_cpu_call_args(32), shard_packs=32 * 640)
         runner(16, 32, *make_cpu_call_args(48), shard_packs=48 * 640)
-        assert dispatched == [(4, "rsag", 4), (1, "rsag", 32), (1, "rsag", 48)]
+        assert dispatched == [
+            (4, "rsag", False, 4),
+            (1, "rsag", False, 32),
+            (1, "rsag", False, 48),
+        ]
         assert (48, 4, 188) in clamp_calls
 
         # Also verify cluster_size=8 with transport="auto" on a 120-SM green context:
@@ -882,22 +896,24 @@ def test_compile_cluster_allreduce_post_y_norm_clamps_oversubscribed_caller(
             transport="auto",
         )
         assert compiled_specs == [
-            (4, "oneshot"),
-            (4, "rsag"),
-            (1, "rsag"),
+            (4, "oneshot", False),
+            (4, "rsag", False),
+            (1, "rsag", False),
+            (1, "rsag", True),
         ]
         runner_c8(16, 32, *make_cpu_call_args(1), shard_packs=640)
         runner_c8(16, 32, *make_cpu_call_args(16), shard_packs=16 * 640)
         runner_c8(16, 32, *make_cpu_call_args(32), shard_packs=32 * 640)
         assert dispatched == [
-            (4, "oneshot", 1),
-            (1, "rsag", 16),
-            (1, "rsag", 32),
+            (4, "oneshot", False, 1),
+            (1, "rsag", False, 16),
+            (1, "rsag", False, 32),
         ]
         with pytest.raises(ValueError, match="<= available SM count"):
             runner_c8(16, 32, *make_cpu_call_args(128), shard_packs=128 * 640)
 
-        # Verify explicit cluster_size=2 compiles only reachable (2, oneshot), (2, rsag), (1, rsag).
+        # Verify explicit cluster_size=2 compiles only reachable (2, oneshot), (2, rsag), (1, rsag)
+        # plus multi-row (1, rsag, True) for M=129..256.
         compiled_specs.clear()
         dispatched.clear()
         compile_cluster_allreduce_post_y_norm.cache_clear()
@@ -911,11 +927,20 @@ def test_compile_cluster_allreduce_post_y_norm_clamps_oversubscribed_caller(
             cluster_size=2,
             transport="auto",
         )
-        assert compiled_specs == [(2, "oneshot"), (2, "rsag"), (1, "rsag")]
+        assert compiled_specs == [
+            (2, "oneshot", False),
+            (2, "rsag", False),
+            (1, "rsag", False),
+            (1, "rsag", True),
+        ]
         runner_c2(16, 32, *make_cpu_call_args(1), shard_packs=640)
         runner_c2(16, 32, *make_cpu_call_args(4), shard_packs=4 * 640)
         runner_c2(16, 32, *make_cpu_call_args(5), shard_packs=5 * 640)
-        assert dispatched == [(2, "oneshot", 1), (2, "rsag", 4), (1, "rsag", 5)]
+        assert dispatched == [
+            (2, "oneshot", False, 1),
+            (2, "rsag", False, 4),
+            (1, "rsag", False, 5),
+        ]
 
         # Illegal non-portable cluster_size=16 fails closed at compile time.
         with pytest.raises(ValueError, match="is not legal"):
@@ -937,21 +962,26 @@ def test_compile_cluster_allreduce_post_y_norm_no_unreachable_cs8(monkeypatch):
     """Verify legacy cluster_size=8 callers never compile unreachable cs=8 cubins or plans."""
 
     class _StubCompiled:
-        def __init__(self, cs: int, transport: str):
+        def __init__(self, cs: int, transport: str, multi_row: bool):
             self.cluster_size = cs
             self.transport = transport
-            self.__b12x_programs__ = (ProgramKey("cute", f"stub:{cs}:{transport}"),)
+            self.multi_row = multi_row
+            self.__b12x_programs__ = (
+                ProgramKey("cute", f"stub:{cs}:{transport}:{int(multi_row)}"),
+            )
 
-    compiled_specs: list[tuple[int, str]] = []
-    dispatched: list[tuple[int, str, int]] = []
+    compiled_specs: list[tuple[int, str, bool]] = []
+    dispatched: list[tuple[int, str, bool, int]] = []
 
     def fake_compile(kernel, *_args, **_kwargs):
-        spec = (kernel.cluster_size, kernel.transport)
+        spec = (kernel.cluster_size, kernel.transport, kernel.multi_row)
         compiled_specs.append(spec)
-        return _StubCompiled(kernel.cluster_size, kernel.transport)
+        return _StubCompiled(kernel.cluster_size, kernel.transport, kernel.multi_row)
 
     def fake_run_compiled(raw, args):
-        dispatched.append((raw.cluster_size, raw.transport, int(args[-2])))
+        dispatched.append(
+            (raw.cluster_size, raw.transport, raw.multi_row, int(args[-2]))
+        )
 
     def make_cpu_call_args(tokens: int, hidden: int = 5120):
         x = torch.empty((tokens, hidden), dtype=torch.bfloat16)
@@ -980,10 +1010,27 @@ def test_compile_cluster_allreduce_post_y_norm_no_unreachable_cs8(monkeypatch):
         monkeypatch.setattr(_split_lagged_mod, "run_compiled", fake_run_compiled)
 
         expected_by_mode = {
-            (4, "auto"): [(4, "oneshot"), (4, "rsag"), (1, "rsag")],
-            (4, "oneshot"): [(4, "oneshot"), (1, "oneshot")],
-            (4, "rsag"): [(4, "rsag"), (1, "rsag")],
-            (2, "auto"): [(4, "oneshot"), (1, "oneshot")],
+            (4, "auto"): [
+                (4, "oneshot", False),
+                (4, "rsag", False),
+                (1, "rsag", False),
+                (1, "rsag", True),
+            ],
+            (4, "oneshot"): [
+                (4, "oneshot", False),
+                (1, "oneshot", False),
+                (1, "oneshot", True),
+            ],
+            (4, "rsag"): [
+                (4, "rsag", False),
+                (1, "rsag", False),
+                (1, "rsag", True),
+            ],
+            (2, "auto"): [
+                (4, "oneshot", False),
+                (1, "oneshot", False),
+                (1, "oneshot", True),
+            ],
         }
         for hidden in (4096, 5120, 7168):
             for (ws, transport), expected in expected_by_mode.items():
@@ -1000,25 +1047,41 @@ def test_compile_cluster_allreduce_post_y_norm_no_unreachable_cs8(monkeypatch):
                     transport=transport,
                 )
                 assert compiled_specs == expected
-                assert all(cs != 8 for cs, _ in compiled_specs)
+                assert all(cs != 8 for cs, _, _ in compiled_specs)
                 assert {pk.key for pk in program_keys(runner)} == {
-                    f"stub:{cs}:{t}" for cs, t in expected
+                    f"stub:{cs}:{t}:{int(mr)}" for cs, t, mr in expected
                 }
 
-        # Verify runtime dispatch across all regimes for cluster_size=8, ws=4, transport="auto".
+        # Verify runtime dispatch across all regimes (including 129..256 multi-row)
+        # and verify capture SM floor is capped at CLUSTER_AR_MHC_MAX_ROW_BLOCKS (128).
+        from b12x._lib.utils.device import track_capture_min_compute_sms
+
         compile_cluster_allreduce_post_y_norm.cache_clear()
         runner = compile_cluster_allreduce_post_y_norm(
             0, 5120, 4, 0, 1e-20, torch.bfloat16, cluster_size=8, transport="auto"
         )
-        for m in (1, 2, 4, 5, 48):
-            runner(16, 32, *make_cpu_call_args(m), shard_packs=m * 640)
+        with track_capture_min_compute_sms() as min_sms:
+            for m in (1, 2, 4, 5, 48, 128, 192, 256):
+                runner(16, 32, *make_cpu_call_args(m), shard_packs=m * 640)
         assert dispatched == [
-            (4, "oneshot", 1),
-            (4, "rsag", 2),
-            (4, "rsag", 4),
-            (1, "rsag", 5),
-            (1, "rsag", 48),
+            (4, "oneshot", False, 1),
+            (4, "rsag", False, 2),
+            (4, "rsag", False, 4),
+            (1, "rsag", False, 5),
+            (1, "rsag", False, 48),
+            (1, "rsag", False, 128),
+            (1, "rsag", True, 192),
+            (1, "rsag", True, 256),
         ]
+        assert min_sms["min_compute_sms"] == 128
+        with pytest.raises(ValueError, match="<= available SM count"):
+            runner(
+                16,
+                32,
+                *make_cpu_call_args(256),
+                shard_packs=256 * 640,
+                available_sms=120,
+            )
     finally:
         compile_cluster_allreduce_post_y_norm.cache_clear()
 

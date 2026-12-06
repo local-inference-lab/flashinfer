@@ -84,7 +84,8 @@ from ._kernels import (
 
 SPLIT_LAGGED_MAX_TOKENS = 256
 SPLIT_LAGGED_HIDDEN_SIZES = (4096, 5120, 7168)
-CLUSTER_AR_MHC_MAX_TOKENS = 128
+CLUSTER_AR_MHC_MAX_TOKENS = 256
+CLUSTER_AR_MHC_MAX_ROW_BLOCKS = 128
 CLUSTER_AR_MHC_ONESHOT_MAX_TOKENS = 1
 _MAX_CLUSTER_ALLREDUCE_SIZE = 4
 CLUSTER_AR_MHC_WORLD_SIZES = (2, 3, 4, 6, 8)
@@ -217,10 +218,11 @@ def _safe_cluster_allreduce_size(
             )
     if sm_count is not None:
         sm_count_i = int(sm_count)
-        if tokens_i * cs > sm_count_i:
+        row_blocks = min(tokens_i, CLUSTER_AR_MHC_MAX_ROW_BLOCKS)
+        if row_blocks * cs > sm_count_i:
             raise ValueError(
-                f"ClusterMhcAllReducePostYNorm requires tokens * cluster_size "
-                f"({tokens_i} * {cs} = {tokens_i * cs}) <= available SM count "
+                f"ClusterMhcAllReducePostYNorm requires row_blocks * cluster_size "
+                f"({row_blocks} * {cs} = {row_blocks * cs}) <= available SM count "
                 f"({sm_count_i}) for full-grid Lamport co-residency"
             )
     return cs
@@ -231,7 +233,7 @@ def cluster_allreduce_transport(tokens: int, world_size: int) -> str:
 
     For TP2 (where 1-hop and 2-hop move identical byte volume) or single-token
     batches (``tokens <= 1``), 1-hop ``"oneshot"`` minimizes round-trip latency.
-    For multi-token batches (``2 <= tokens <= 128``) with ``world_size >= 3``,
+    For multi-token batches (``2 <= tokens <= 256``) with ``world_size >= 3``,
     2-hop Lamport reduce-scatter + all-gather (``"rsag"``) halves per-rank PCIe
     TX traffic on TP4 (1.5x vs 3.0x payload) while keeping the entire AllReduce +
     mHC + RMSNorm + MXFP8 sequence fused in a single kernel launch.
@@ -1873,9 +1875,10 @@ def supports_cluster_allreduce_post_y_norm(
     sm_count = _available_sm_count(device, stream=stream, available_sms=available_sms)
     if sm_count is None:
         return False
-    # Grid is (eff_cluster_size, max_tokens, 1); peer-spinning Lamport CTAs require
-    # every CTA in the grid to co-reside simultaneously across SMs.
-    return sm_count >= max(36, max_tokens_i * eff_cluster_size)
+    # Grid is (eff_cluster_size, min(max_tokens, CLUSTER_AR_MHC_MAX_ROW_BLOCKS), 1);
+    # peer-spinning Lamport CTAs require every CTA in the grid to co-reside simultaneously.
+    row_blocks = min(max_tokens_i, CLUSTER_AR_MHC_MAX_ROW_BLOCKS)
+    return sm_count >= max(36, row_blocks * eff_cluster_size)
 
 
 def oneshot_channel_sentinel_params(
@@ -1965,6 +1968,7 @@ class ClusterMhcAllReducePostYNorm:
         slot_bias: int = 0,
         release_dependents: bool = False,
         transport: str = "oneshot",
+        multi_row: bool = False,
     ):
         self.hidden = int(hidden)
         self.world_size = int(world_size)
@@ -2010,6 +2014,11 @@ class ClusterMhcAllReducePostYNorm:
         self.device_slot_selection = bool(device_slot_selection)
         self.slot_bias = int(slot_bias) & 1 if self.device_slot_selection else 0
         self.release_dependents = bool(release_dependents)
+        self.multi_row = bool(multi_row)
+        if self.multi_row and self.cluster_size != 1:
+            raise ValueError(
+                f"ClusterMhcAllReducePostYNorm multi_row=True requires cluster_size == 1, got {self.cluster_size}"
+            )
 
     @cute.jit
     def __call__(
@@ -2051,8 +2060,16 @@ class ClusterMhcAllReducePostYNorm:
             cute.make_tensor(a_scales_ptr, cute.make_layout((Int64(1) << Int64(30),))),
             shard_packs,
             payload_ready_region_packs,
+            tokens,
         )
-        if const_expr(self.cluster_size > 1):
+        if const_expr(self.multi_row):
+            row_blocks = cutlass.min(tokens, Int32(CLUSTER_AR_MHC_MAX_ROW_BLOCKS))
+            launch_call.launch(
+                grid=(1, row_blocks, 1),
+                block=(self.threads, 1, 1),
+                stream=stream,
+            )
+        elif const_expr(self.cluster_size > 1):
             launch_call.launch(
                 grid=(self.cluster_size, tokens, 1),
                 block=(self.threads, 1, 1),
@@ -2085,8 +2102,9 @@ class ClusterMhcAllReducePostYNorm:
         a_scales: cute.Tensor,
         shard_packs: Int64,
         payload_ready_region_packs: Int64,
+        tokens: Int32,
     ):
-        c_rank, row, _ = cute.arch.block_idx()
+        c_rank, by, _ = cute.arch.block_idx()
         tid, _, _ = cute.arch.thread_idx()
         gdim_x, gdim_y, _ = cute.arch.grid_dim()
         lane, warp = tid % 32, tid // 32
@@ -2114,6 +2132,100 @@ class ClusterMhcAllReducePostYNorm:
                     Uint32(gdim_x) * Uint32(gdim_y),
                 )
 
+        if const_expr(self.multi_row):
+            row = Int32(by)
+            while row < tokens:
+                self._run_row(
+                    c_rank,
+                    row,
+                    tid,
+                    lane,
+                    warp,
+                    slot_table,
+                    warp_sq,
+                    cta_sq,
+                    cta_sq_u32,
+                    x_ptr,
+                    addend_ptr,
+                    res_ptr,
+                    prev_post,
+                    prev_comb,
+                    incoming,
+                    norm_ptr,
+                    norm_t,
+                    out_ptr,
+                    y_ptr,
+                    a_values_u32,
+                    a_scales,
+                    shard_packs,
+                    payload_ready_region_packs,
+                )
+                cute.arch.sync_threads()
+                row += Int32(gdim_y)
+        else:
+            self._run_row(
+                c_rank,
+                Int32(by),
+                tid,
+                lane,
+                warp,
+                slot_table,
+                warp_sq,
+                cta_sq,
+                cta_sq_u32,
+                x_ptr,
+                addend_ptr,
+                res_ptr,
+                prev_post,
+                prev_comb,
+                incoming,
+                norm_ptr,
+                norm_t,
+                out_ptr,
+                y_ptr,
+                a_values_u32,
+                a_scales,
+                shard_packs,
+                payload_ready_region_packs,
+            )
+
+        if const_expr(self.cluster_size > 1):
+            # Hold shared memory until every CTA in the cluster has read cta_sq
+            # and completed its output writes before releasing dependents.
+            cute.arch.cluster_arrive()
+            cute.arch.cluster_wait()
+
+        if const_expr(self.release_dependents):
+            cute.arch.sync_threads()
+            cute.arch.griddepcontrol_launch_dependents()
+
+    @cute.jit
+    def _run_row(
+        self,
+        c_rank,
+        row: Int32,
+        tid,
+        lane,
+        warp,
+        slot_table: cute.Pointer,
+        warp_sq: cute.Tensor,
+        cta_sq: cute.Tensor,
+        cta_sq_u32: Uint32,
+        x_ptr: cute.Pointer,
+        addend_ptr: cute.Pointer,
+        res_ptr: cute.Pointer,
+        prev_post: cute.Tensor,
+        prev_comb: cute.Tensor,
+        incoming: cute.Tensor,
+        norm_ptr: cute.Pointer,
+        norm_t: cute.Tensor,
+        out_ptr: cute.Pointer,
+        y_ptr: cute.Pointer,
+        a_values_u32: cute.Tensor,
+        a_scales: cute.Tensor,
+        shard_packs: Int64,
+        payload_ready_region_packs: Int64,
+    ):
         row_bytes = Int64(self.hidden * 2)
         res_base = Int64(res_ptr.toint()) + Int64(row) * Int64(4) * row_bytes
         out_base = Int64(out_ptr.toint()) + Int64(row) * Int64(4) * row_bytes
@@ -2546,16 +2658,6 @@ class ClusterMhcAllReducePostYNorm:
                         Int64(row) * Int64(self.hidden // 32) + Int64(pack >> Int32(2))
                     ] = scale_byte.to(Uint8)
 
-        if const_expr(self.cluster_size > 1):
-            # Hold shared memory until every CTA in the cluster has read cta_sq
-            # and completed its output writes before releasing dependents.
-            cute.arch.cluster_arrive()
-            cute.arch.cluster_wait()
-
-        if const_expr(self.release_dependents):
-            cute.arch.sync_threads()
-            cute.arch.griddepcontrol_launch_dependents()
-
 
 @program_cache
 def compile_cluster_allreduce_post_y_norm(
@@ -2599,13 +2701,14 @@ def compile_cluster_allreduce_post_y_norm(
                 f"cluster_size={requested_cs_init} is not legal for hidden={hidden} "
                 f"(packs={packs}); expected one of {CLUSTER_AR_MHC_CLUSTER_SIZES}"
             )
-    specs: list[tuple[int, str]] = []
-    # Compile exactly the reachable (cluster_size, transport) pairs across the
-    # three token regimes: M=1 (oneshot), M=2..4 (rsag/oneshot), M>=5 (cs=1).
+    specs: list[tuple[int, str, bool]] = []
+    # Compile exactly the reachable (cluster_size, transport, multi_row) triples across
+    # all token regimes: M=1 (oneshot), M=2..4 (rsag/oneshot), M=5..128 (cs=1),
+    # and M=129..256 (cs=1, multi_row=True).
     # Runtime dispatch clamps requested_cs <= cluster_allreduce_cluster_size(tokens) <= 4,
     # so any cluster_size > _MAX_CLUSTER_ALLREDUCE_SIZE (e.g. legacy cluster_size=8)
     # never compiles unreachable cs=8 cubins.
-    for sample_tokens in (1, 2, 5):
+    for sample_tokens in (1, 2, 5, CLUSTER_AR_MHC_MAX_TOKENS):
         req_cs = (
             int(cluster_size)
             if cluster_size is not None
@@ -2617,7 +2720,8 @@ def compile_cluster_allreduce_post_y_norm(
             if transport == "auto"
             else transport
         )
-        specs.append((cs, resolved_t))
+        multi_row = sample_tokens > CLUSTER_AR_MHC_MAX_ROW_BLOCKS
+        specs.append((cs, resolved_t, multi_row))
     specs = list(dict.fromkeys(specs))
 
     fake = (
@@ -2635,9 +2739,9 @@ def compile_cluster_allreduce_post_y_norm(
         make_ptr(Uint32, 16, cute.AddressSpace.gmem, assumed_align=16),
         make_ptr(Uint8, 16, cute.AddressSpace.gmem, assumed_align=16),
     )
-    compiled_by_spec: dict[tuple[int, str], object] = {}
+    compiled_by_spec: dict[tuple[int, str, bool], object] = {}
     with torch.cuda.device(ordinal):
-        for cs, resolved_t in specs:
+        for cs, resolved_t, multi_row in specs:
             kernel = ClusterMhcAllReducePostYNorm(
                 hidden,
                 world_size,
@@ -2651,6 +2755,7 @@ def compile_cluster_allreduce_post_y_norm(
                 slot_bias=slot_bias,
                 release_dependents=release_dependents,
                 transport=resolved_t,
+                multi_row=multi_row,
             )
             key = (
                 hidden,
@@ -2665,8 +2770,9 @@ def compile_cluster_allreduce_post_y_norm(
                 slot_bias,
                 release_dependents,
                 resolved_t,
+                multi_row,
             )
-            compiled_by_spec[(cs, resolved_t)] = b12x_compile(
+            compiled_by_spec[(cs, resolved_t, multi_row)] = b12x_compile(
                 kernel,
                 *fake,
                 Int64(1),
@@ -2674,7 +2780,7 @@ def compile_cluster_allreduce_post_y_norm(
                 Int32(1),
                 current_cuda_stream(),
                 compile_spec=KernelCompileSpec.from_key(
-                    "norm.mhc.cluster_allreduce_post_y_norm", 4, key
+                    "norm.mhc.cluster_allreduce_post_y_norm", 5, key
                 ),
             )
 
@@ -2741,13 +2847,15 @@ def compile_cluster_allreduce_post_y_norm(
         cs = _safe_cluster_allreduce_size(
             tokens, requested_cs, eff_sm_count, hidden=hidden
         )
-        record_min_compute_sms(int(tokens) * int(cs))
+        row_blocks = min(int(tokens), CLUSTER_AR_MHC_MAX_ROW_BLOCKS)
+        record_min_compute_sms(row_blocks * int(cs))
         resolved_t = (
             cluster_allreduce_transport(tokens, world_size)
             if transport == "auto"
             else transport
         )
-        raw = compiled_by_spec[(cs, resolved_t)]
+        multi_row = tokens > CLUSTER_AR_MHC_MAX_ROW_BLOCKS
+        raw = compiled_by_spec[(cs, resolved_t, multi_row)]
         add_t = input_addend if has_addend else x
         av_t = a_values if (emit_mxfp8 and a_values is not None) else y
         as_t = a_scales if (emit_mxfp8 and a_scales is not None) else y
@@ -2830,6 +2938,7 @@ def compile_cluster_allreduce_post_y_norm(
 
 
 __all__ = [
+    "CLUSTER_AR_MHC_MAX_ROW_BLOCKS",
     "CLUSTER_AR_MHC_MAX_TOKENS",
     "CLUSTER_AR_MHC_ONESHOT_MAX_TOKENS",
     "CLUSTER_AR_MHC_WORLD_SIZES",
