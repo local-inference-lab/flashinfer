@@ -11,10 +11,10 @@ tuning keys. Every caller still binds its own serving operands.
 
 | Declaration | Candidates |
 | --- | --- |
-| Staged `AllReduce.all_reduce`, direct peer groups | Native pull; LL and Simple peer push; BF16 payload-ready full reduction and reduce-scatter/all-gather; provisioned BF16 two-shot |
+| Staged `AllReduce.all_reduce`, direct peer groups | Native pull; LL and Simple peer push; BF16 payload-ready full reduction and reduce-scatter/all-gather (plus TP8 topology-aware 2-GPU-island and 2+2+4 variants); provisioned BF16 two-shot |
 | Staged fused residual addition and RMSNorm | Native staged transports compatible with declared input, residual, normalization, grouping, and output arithmetic |
-| DCP `all_gather_heads` and `lse_reduce_scatter`, TP2/4/8 | Thread count and block limit; equivalent effective grids are measured once |
-| DCP `all_gather_heads`, TP4/8/16 | Ring on TP4/8/16; phased and recursive profiles on TP8/16, on SM120 devices with at least 64 SMs |
+| DCP `all_gather_heads` and `lse_reduce_scatter`, TP2/4/8 | Thread count and block limit; equivalent effective grids are measured once; word exchange (`dcp_word`) for bounded aligned gathers |
+| DCP `all_gather_heads`, TP4/8/16 | Ring on TP4/8/16; phased, recursive, and TP8 2+2+4 push (`dcp_topo224_push`) profiles on TP8/16, on SM120 devices with at least 64 SMs |
 | DCP `lse_reduce_scatter`, TP4 | Direct and XOR pairwise push schedules |
 | BF16 two-shot push, TP4 | Direct and XOR pairwise payload schedules |
 | IslandRS `all_reduce`, TP16 | Thread and active-CTA counts; four SM transports combining local pull or push with cross-island full reduction or reduce-scatter/all-gather; hybrid local SM writes and cross-island copy-engine transfers |

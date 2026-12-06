@@ -254,8 +254,8 @@ def _staging_layout(
     exchange_offset = slot_bytes
     local_elements = total_heads // world_size * query_head_dim
     exchange_words = (
-        min(4096, max_batch_size * local_elements // 2)
-        if world_size in (2, 4) and local_elements <= 16384
+        min(8192 if world_size == 8 else 4096, max_batch_size * local_elements // 2)
+        if world_size in (2, 4, 8) and local_elements <= 16384
         else 0
     )
     exchange_chunks = (exchange_words + 63) // 64

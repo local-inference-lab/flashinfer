@@ -384,6 +384,12 @@ def test_plain_catalog_uses_storage_bounds_instead_of_shape_policy(shape, world,
         expected |= {"tp2_remote_push", "tp2_remote_push_simple"}
     if dtype == "bfloat16":
         expected |= {"remote_push_full", "remote_push_rsag"}
+        if world == 8:
+            expected |= {
+                "tp8_island2_oneshot",
+                "tp8_island2_rsag",
+                "tp8_topo224_rsag",
+            }
     assert set(alternatives) == expected
     query = CollectiveQuery(
         operation="all_reduce",

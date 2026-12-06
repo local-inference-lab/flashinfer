@@ -94,6 +94,10 @@ def compile_selected_gather(world, rank, row_words, threads, blocks, chunks, tra
         from ._island_gather_cute import SwitchPushGather
 
         operation = SwitchPushGather(world, rank, row_words, threads, blocks, chunks)
+    elif transport == "topo224_push":
+        from ._island_gather_cute import Topo224PushGather
+
+        operation = Topo224PushGather(world, rank, row_words, threads, blocks, chunks)
     elif transport in ("phased_barrier", "phased_push"):
         from ._phased_gather_cute import PhasedGather
 
@@ -128,7 +132,7 @@ def compile_selected_gather(world, rank, row_words, threads, blocks, chunks, tra
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
             "comm.pcie.selected_gather",
-            23,
+            24,
             (world, rank, row_words, threads, blocks, chunks, transport),
         ),
     )

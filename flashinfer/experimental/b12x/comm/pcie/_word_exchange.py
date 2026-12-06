@@ -26,7 +26,8 @@ from b12x._lib.utils.pointers import make_ptr
 from ._dcp_cute_common import _membar_sys
 
 CHUNK_WORDS = 64
-MAX_CHUNKS = 64
+MAX_CHUNKS = 128
+MAX_BLOCKS = 64
 
 
 @dsl_user_op
@@ -128,14 +129,14 @@ def _publish_packet(address: Int64, value: Uint64, *, loc=None, ip=None):
 class WordExchange:
     def __init__(self, rank, world, row_words, threads, chunks, has_gate=False):
         if (
-            world not in (2, 4)
+            world not in (2, 4, 8)
             or not 0 <= rank < world
             or row_words <= 0
             or threads not in (32, 64, 128, 256)
             or not 1 <= chunks <= MAX_CHUNKS
         ):
             raise ValueError(
-                "word exchange requires TP2/TP4 and a bounded warp/chunk layout"
+                "word exchange requires TP2/TP4/TP8 and a bounded warp/chunk layout"
             )
         self.rank, self.world, self.row_words = rank, world, row_words
         self.warps, self.chunks = threads // 32, chunks
@@ -151,6 +152,10 @@ class WordExchange:
         p1: cute.Pointer,
         p2: cute.Pointer,
         p3: cute.Pointer,
+        p4: cute.Pointer,
+        p5: cute.Pointer,
+        p6: cute.Pointer,
+        p7: cute.Pointer,
         stride: Int64,
         offset: Int64,
         counter_offset: Int64,
@@ -159,12 +164,41 @@ class WordExchange:
         stream: cuda.CUstream,
     ):
         self.kernel(
-            source, output, gate, p0, p1, p2, p3, stride, offset, counter_offset, rows
+            source,
+            output,
+            gate,
+            p0,
+            p1,
+            p2,
+            p3,
+            p4,
+            p5,
+            p6,
+            p7,
+            stride,
+            offset,
+            counter_offset,
+            rows,
         ).launch(grid=(grid_blocks, 1, 1), block=(self.warps * 32, 1, 1), stream=stream)
 
     @cute.kernel
     def kernel(
-        self, source, output, gate, p0, p1, p2, p3, stride, offset, counter_offset, rows
+        self,
+        source,
+        output,
+        gate,
+        p0,
+        p1,
+        p2,
+        p3,
+        p4,
+        p5,
+        p6,
+        p7,
+        stride,
+        offset,
+        counter_offset,
+        rows,
     ):
         run_gather = cutlass.Boolean(True)
         if cutlass.const_expr(self.has_gate):
@@ -180,6 +214,10 @@ class WordExchange:
                 p1,
                 p2,
                 p3,
+                p4,
+                p5,
+                p6,
+                p7,
                 stride,
                 offset,
                 counter_offset,
@@ -196,6 +234,10 @@ class WordExchange:
         p1,
         p2,
         p3,
+        p4,
+        p5,
+        p6,
+        p7,
         stride,
         offset,
         counter_offset,
@@ -203,7 +245,7 @@ class WordExchange:
         grid_blocks,
         prefetched=None,
     ):
-        data = (p0, p1, p2, p3)
+        data = (p0, p1, p2, p3, p4, p5, p6, p7)
         tx, _, _ = cute.arch.thread_idx()
         bx, _, _ = cute.arch.block_idx()
         tx, bx = Int32(tx), Int32(bx)
@@ -241,11 +283,11 @@ class WordExchange:
                     # No peer can leave sequence one until this warp sends its
                     # sequence-two packets. Seeing one therefore acknowledges
                     # cleared banks without racing the next exchange.
-                    for peer in cutlass.range_constexpr(self.world):
-                        if cutlass.const_expr(peer != self.rank):
+                    for peer_step in cutlass.range_constexpr(1, self.world):
+                        peer = (self.rank + peer_step) % self.world
+                        ready = _peer_counter(data[peer].toint() + counter)
+                        while ready != Uint32(1):
                             ready = _peer_counter(data[peer].toint() + counter)
-                            while ready != Uint32(1):
-                                ready = _peer_counter(data[peer].toint() + counter)
                 cute.arch.sync_warp()
                 epoch = Uint32(2)
             bank = Int64(epoch & Uint32(1)) * stride + offset
@@ -263,42 +305,42 @@ class WordExchange:
                         * Int32(CHUNK_WORDS)
                         + within
                     ) * Int64(8)
-                    for peer in cutlass.range_constexpr(self.world):
-                        if cutlass.const_expr(peer != self.rank):
-                            _publish_packet(
-                                data[peer].toint() + bank + address_offset, packet
-                            )
+                    for peer_step in cutlass.range_constexpr(1, self.world):
+                        peer = (self.rank + peer_step) % self.world
+                        _publish_packet(
+                            data[peer].toint() + bank + address_offset, packet
+                        )
                     destination = (
                         word // Int32(self.row_words) * Int32(self.world)
                         + Int32(self.rank)
                     ) * Int32(self.row_words)
                     destination += word % Int32(self.row_words)
                     cute.arch.store(output + Int64(destination), value)
-            for peer in cutlass.range_constexpr(self.world):
-                if cutlass.const_expr(peer != self.rank):
-                    for item in cutlass.range_constexpr(2):
-                        within = lane + Int32(item * 32)
-                        word = chunk * Int32(CHUNK_WORDS) + within
-                        if word < total:
-                            address = (
-                                local
-                                + bank
-                                + Int64(
-                                    (chunk * Int32(self.world) + Int32(peer))
-                                    * Int32(CHUNK_WORDS)
-                                    + within
-                                )
-                                * Int64(8)
+            for peer_step in cutlass.range_constexpr(1, self.world):
+                peer = (self.rank + peer_step) % self.world
+                for item in cutlass.range_constexpr(2):
+                    within = lane + Int32(item * 32)
+                    word = chunk * Int32(CHUNK_WORDS) + within
+                    if word < total:
+                        address = (
+                            local
+                            + bank
+                            + Int64(
+                                (chunk * Int32(self.world) + Int32(peer))
+                                * Int32(CHUNK_WORDS)
+                                + within
                             )
+                            * Int64(8)
+                        )
+                        packet = _packet(address)
+                        while Uint32(packet >> Uint64(32)) != epoch:
                             packet = _packet(address)
-                            while Uint32(packet >> Uint64(32)) != epoch:
-                                packet = _packet(address)
-                            destination = (
-                                word // Int32(self.row_words) * Int32(self.world)
-                                + Int32(peer)
-                            ) * Int32(self.row_words)
-                            destination += word % Int32(self.row_words)
-                            cute.arch.store(output + Int64(destination), Uint32(packet))
+                        destination = (
+                            word // Int32(self.row_words) * Int32(self.world)
+                            + Int32(peer)
+                        ) * Int32(self.row_words)
+                        destination += word % Int32(self.row_words)
+                        cute.arch.store(output + Int64(destination), Uint32(packet))
             cute.arch.sync_warp()
             if lane == Int32(0) and chunk < count:
                 _publish_counter(
@@ -324,7 +366,7 @@ class WordExchange:
 def compile_word_exchange(
     rank, world, row_words, threads, blocks, chunks, has_gate=False
 ):
-    if not 1 <= blocks <= MAX_CHUNKS:
+    if not 1 <= blocks <= MAX_BLOCKS:
         raise ValueError("word exchange grid limit must be between one and 64")
     has_gate = bool(has_gate)
     operation = WordExchange(rank, world, row_words, threads, chunks, has_gate=has_gate)
@@ -337,7 +379,7 @@ def compile_word_exchange(
         pointer(Uint32, alignment=4),
         pointer(Uint32, alignment=4),
         pointer(Uint32, alignment=4),
-        *(pointer(Uint8) for _ in range(4)),
+        *(pointer(Uint8) for _ in range(8)),
         Int64(256),
         Int64(256),
         Int64(256),
@@ -346,7 +388,7 @@ def compile_word_exchange(
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
             "comm.pcie.word_exchange",
-            2,
+            3,
             (rank, world, row_words, threads, chunks, has_gate),
         ),
     )
@@ -364,7 +406,7 @@ def compile_word_exchange(
             raise ValueError("word exchange exceeds its declared chunk capacity")
         if source % 4 or output % 4:
             raise ValueError("word exchange requires aligned 32-bit payload words")
-        padded_data = (*data, *data)[:4]
+        padded_data = (*data, *data, *data, *data)[:8]
         grid = min(
             blocks,
             (rows * row_words + CHUNK_WORDS * (threads // 32) - 1)

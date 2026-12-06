@@ -115,8 +115,16 @@ def test_dcp8_races_phased_push_recursive_and_ring():
     plan = _preparation.plan(query, runtime=runtime)
     assert "dcp_recursive_outer_first" not in plan.query.alternatives
     assert "dcp_phased_push" in plan.query.alternatives
+    assert "dcp_topo224_push" in plan.query.alternatives
+    assert "dcp_word" in plan.query.alternatives
     assert "dcp_recursive" in plan.query.alternatives
     assert "dcp_ring" in plan.query.alternatives
+    topo224 = [
+        value for value in configs(plan) if value.implementation == "dcp_topo224_push"
+    ]
+    assert {value.threads for value in topo224} == {128, 256, 512}
+    assert {value.blocks for value in topo224} == {16}
+    assert {value.active_blocks for value in topo224} == {8, 16}
     push = [
         value for value in configs(plan) if value.implementation == "dcp_phased_push"
     ]
@@ -220,9 +228,10 @@ def test_native_pin_retains_the_fixed_plan_and_explicit_profile_is_authoritative
 def test_unqualified_hardware_does_not_admit_phased_candidates(device, effort, world):
     query, runtime = native_query(world=world)
     plan = _preparation.plan(query, runtime=runtime)
-    assert {value.implementation for value in configs(plan, device, effort=effort)} == {
-        "dcp"
-    }
+    expected = {"dcp", "dcp_word"} if (effort == "default" and world == 8) else {"dcp"}
+    assert {value.implementation for value in configs(plan, device, effort=effort)} == (
+        expected
+    )
     phased = CollectiveConfig(
         implementation="dcp_phased",
         threads=256,
@@ -232,6 +241,16 @@ def test_unqualified_hardware_does_not_admit_phased_candidates(device, effort, w
     )
     with pytest.raises(ValueError, match="parameter space"):
         TUNING.validate_config(plan.query, phased, device)
+    if world == 8:
+        topo224 = CollectiveConfig(
+            implementation="dcp_topo224_push",
+            threads=256,
+            blocks=16,
+            submode="barrier",
+            active_blocks=16,
+        )
+        with pytest.raises(ValueError, match="parameter space"):
+            TUNING.validate_config(plan.query, topo224, device)
 
 
 @pytest.mark.parametrize("owner", ["DcpAllToAll", "DcpAllToAllPool"])
@@ -360,7 +379,7 @@ def test_shape_rank_and_byte_width_participate_in_collective_identity():
     assert signatures[0] == signatures[1]
     assert signatures[0] != signatures[2]
     assert signatures[0] != signatures[3]
-    assert TUNING.candidate_contract_version == 13
+    assert TUNING.candidate_contract_version == 15
 
 
 @pytest.mark.parametrize(

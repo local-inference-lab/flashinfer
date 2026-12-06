@@ -315,6 +315,9 @@ class _OneshotLaunch(_PackedMath):
             "remote_push_simple",
             "remote_push_full",
             "remote_push_rsag",
+            "tp8_island2_oneshot",
+            "tp8_island2_rsag",
+            "tp8_topo224_rsag",
         ):
             raise ValueError(f"invalid plain oneshot transport {transport!r}")
         if has_addend and (not stage_input or dtype_name != "bfloat16"):
@@ -349,6 +352,20 @@ class _OneshotLaunch(_PackedMath):
         ):
             raise ValueError(
                 "Payload-ready push requires staged BF16 input on a supported rank group"
+            )
+        if transport in (
+            "tp8_island2_oneshot",
+            "tp8_island2_rsag",
+            "tp8_topo224_rsag",
+        ) and (
+            world_size != 8
+            or not 0 <= rank < 8
+            or not stage_input
+            or not device_slot_selection
+            or dtype_name != "bfloat16"
+        ):
+            raise ValueError(
+                "TP8 topology-aware push requires staged BF16 graph input on 8 ranks"
             )
         self._world_size = int(world_size)
         self._rank = int(rank)
@@ -788,6 +805,817 @@ class _OneshotLaunch(_PackedMath):
                         )
                         st_relaxed_sys_global_v4_u32(
                             address, Uint32(0), Uint32(0), Uint32(0), Uint32(0)
+                        )
+                    index += stride
+        elif cutlass.const_expr(
+            self._transport in ("tp8_island2_oneshot", "tp8_island2_rsag")
+        ):
+            slot_table = peer_ptrs + Int64(slot) * Int64(_MAX_RANKS)
+            local_base = Int64(slot_table[self._rank]) + plain_region_packs * Int64(16)
+            island_base = 0 if self._rank < 4 else 4
+            lane4 = self._rank % 4
+            cross_peer = self._rank ^ 4
+            if cutlass.const_expr(self._transport == "tp8_island2_oneshot"):
+                # Hop 1 TX: intra-island rotated all-to-all (zero cross-switch uplink).
+                pub_idx = index
+                while pub_idx < size_packs:
+                    words = self._load_pack(
+                        input_base, addend_base, Int64(pub_idx) * Int64(16)
+                    )
+                    for d in cutlass.range_constexpr(1, 4):
+                        target = island_base + ((lane4 + d) % 4)
+                        dst = (
+                            Int64(slot_table[target])
+                            + plain_region_packs * Int64(16)
+                            + (
+                                Int64(self._rank) * plain_capacity_packs
+                                + Int64(pub_idx)
+                            )
+                            * Int64(16)
+                        )
+                        self._publish_bf16_words(dst, words)
+                    pub_idx += stride
+
+                # Hop 1 RX + Hop 2 TX: reduce 4 intra-island shards, stage partial to output_base
+                # (alias-safe per-thread), and push 1-to-1 to cross_peer = rank ^ 4.
+                mid_idx = index
+                while mid_idx < size_packs:
+                    self_words = self._load_pack(
+                        input_base, addend_base, Int64(mid_idx) * Int64(16)
+                    )
+                    isl_words = cute.make_rmem_tensor((4, 4), Uint32)
+                    for w in cutlass.range_constexpr(4):
+                        isl_words[lane4, w] = self_words[w]
+                    waiting = cutlass.Boolean(True)
+                    while waiting:
+                        waiting = cutlass.Boolean(False)
+                        for d in cutlass.range_constexpr(1, 4):
+                            pl = (lane4 + d) % 4
+                            peer = island_base + pl
+                            addr = local_base + (
+                                Int64(peer) * plain_capacity_packs + Int64(mid_idx)
+                            ) * Int64(16)
+                            rw = ld_relaxed_sys_global_v4_u32(addr)
+                            for w in cutlass.range_constexpr(4):
+                                isl_words[pl, w] = rw[w]
+                                waiting = (
+                                    waiting
+                                    | ((rw[w] & Uint32(0xFFFF)) == Uint32(0))
+                                    | ((rw[w] & Uint32(0xFFFF0000)) == Uint32(0))
+                                )
+                    for d in cutlass.range_constexpr(1, 4):
+                        peer = island_base + ((lane4 + d) % 4)
+                        addr = local_base + (
+                            Int64(peer) * plain_capacity_packs + Int64(mid_idx)
+                        ) * Int64(16)
+                        st_relaxed_sys_global_v4_u32(
+                            addr, Uint32(0), Uint32(0), Uint32(0), Uint32(0)
+                        )
+                    isl_res = cute.make_rmem_tensor((4,), Uint32)
+                    for w in cutlass.range_constexpr(4):
+                        acc_lo = Float32(0.0)
+                        acc_hi = Float32(0.0)
+                        for pl in cutlass.range_constexpr(4):
+                            lo, hi = unpack_bf16x2(isl_words[pl, w])
+                            if cutlass.const_expr(pl == 0):
+                                acc_lo = lo
+                                acc_hi = hi
+                            else:
+                                acc_lo = acc_lo + lo
+                                acc_hi = acc_hi + hi
+                        isl_res[w] = pack_f32x2_to_bf16x2(acc_lo, acc_hi)
+                    st_global_v4_u32(
+                        output_base + Int64(mid_idx) * Int64(16),
+                        isl_res[0],
+                        isl_res[1],
+                        isl_res[2],
+                        isl_res[3],
+                    )
+                    cross_dst = (
+                        Int64(slot_table[cross_peer])
+                        + plain_region_packs * Int64(16)
+                        + (Int64(self._rank) * plain_capacity_packs + Int64(mid_idx))
+                        * Int64(16)
+                    )
+                    self._publish_bf16_words(cross_dst, isl_res)
+                    mid_idx += stride
+
+                # Hop 2 RX: receive paired cross_peer partial, sum island0 + island1, write output.
+                fin_idx = index
+                while fin_idx < size_packs:
+                    cross_addr = local_base + (
+                        Int64(cross_peer) * plain_capacity_packs + Int64(fin_idx)
+                    ) * Int64(16)
+                    rem = cute.make_rmem_tensor((4,), Uint32)
+                    waiting = cutlass.Boolean(True)
+                    while waiting:
+                        rw = ld_relaxed_sys_global_v4_u32(cross_addr)
+                        waiting = cutlass.Boolean(False)
+                        for w in cutlass.range_constexpr(4):
+                            rem[w] = rw[w]
+                            waiting = (
+                                waiting
+                                | ((rw[w] & Uint32(0xFFFF)) == Uint32(0))
+                                | ((rw[w] & Uint32(0xFFFF0000)) == Uint32(0))
+                            )
+                    st_relaxed_sys_global_v4_u32(
+                        cross_addr, Uint32(0), Uint32(0), Uint32(0), Uint32(0)
+                    )
+                    loc_isl = ld_global_v4_u32(output_base + Int64(fin_idx) * Int64(16))
+                    fin = cute.make_rmem_tensor((4,), Uint32)
+                    for w in cutlass.range_constexpr(4):
+                        a_lo, a_hi = unpack_bf16x2(loc_isl[w])
+                        b_lo, b_hi = unpack_bf16x2(rem[w])
+                        if cutlass.const_expr(self._rank < 4):
+                            fin[w] = pack_f32x2_to_bf16x2(a_lo + b_lo, a_hi + b_hi)
+                        else:
+                            fin[w] = pack_f32x2_to_bf16x2(b_lo + a_lo, b_hi + a_hi)
+                    st_global_v4_u32(
+                        output_base + Int64(fin_idx) * Int64(16),
+                        fin[0],
+                        fin[1],
+                        fin[2],
+                        fin[3],
+                    )
+                    fin_idx += stride
+            else:
+                # tp8_island2_rsag: 3-hop topology-aware RS -> 1-to-1 cross-switch -> intra-island AG.
+                part4 = size_packs // Int32(4)
+                rot4 = Int64(lane4) * Int64(part4)
+                size64 = Int64(size_packs)
+
+                # Phase 1 TX: non-owners push their slice to intra-island owner.
+                pub_idx = index
+                while pub_idx < size_packs:
+                    sp = Int64(pub_idx) + rot4
+                    if sp >= size64:
+                        sp -= size64
+                    ol = (
+                        Int32(sp) % Int32(4)
+                        if part4 == Int32(0)
+                        else (
+                            Int32(3)
+                            if Int32(sp) // part4 >= Int32(4)
+                            else Int32(sp) // part4
+                        )
+                    )
+                    local_owner = Int32(island_base) + ol
+                    if local_owner != Int32(self._rank):
+                        words = self._load_pack(input_base, addend_base, sp * Int64(16))
+                        dst = (
+                            Int64(slot_table[local_owner])
+                            + plain_region_packs * Int64(16)
+                            + (Int64(self._rank) * plain_capacity_packs + sp)
+                            * Int64(16)
+                        )
+                        self._publish_bf16_words(dst, words)
+                    pub_idx += stride
+
+                # Phase 1 RX + Phase 2 TX: owners reduce 4 intra-island shards and push to cross_peer.
+                mid_idx = index
+                while mid_idx < size_packs:
+                    ol = (
+                        mid_idx % Int32(4)
+                        if part4 == Int32(0)
+                        else (
+                            Int32(3)
+                            if mid_idx // part4 >= Int32(4)
+                            else mid_idx // part4
+                        )
+                    )
+                    local_owner = Int32(island_base) + ol
+                    if local_owner == Int32(self._rank):
+                        self_words = self._load_pack(
+                            input_base, addend_base, Int64(mid_idx) * Int64(16)
+                        )
+                        isl_words = cute.make_rmem_tensor((4, 4), Uint32)
+                        for w in cutlass.range_constexpr(4):
+                            isl_words[lane4, w] = self_words[w]
+                        waiting = cutlass.Boolean(True)
+                        while waiting:
+                            waiting = cutlass.Boolean(False)
+                            for d in cutlass.range_constexpr(1, 4):
+                                pl = (lane4 + d) % 4
+                                peer = island_base + pl
+                                addr = local_base + (
+                                    Int64(peer) * plain_capacity_packs + Int64(mid_idx)
+                                ) * Int64(16)
+                                rw = ld_relaxed_sys_global_v4_u32(addr)
+                                for w in cutlass.range_constexpr(4):
+                                    isl_words[pl, w] = rw[w]
+                                    waiting = (
+                                        waiting
+                                        | ((rw[w] & Uint32(0xFFFF)) == Uint32(0))
+                                        | ((rw[w] & Uint32(0xFFFF0000)) == Uint32(0))
+                                    )
+                        for d in cutlass.range_constexpr(1, 4):
+                            peer = island_base + ((lane4 + d) % 4)
+                            addr = local_base + (
+                                Int64(peer) * plain_capacity_packs + Int64(mid_idx)
+                            ) * Int64(16)
+                            st_relaxed_sys_global_v4_u32(
+                                addr, Uint32(0), Uint32(0), Uint32(0), Uint32(0)
+                            )
+                        isl_res = cute.make_rmem_tensor((4,), Uint32)
+                        for w in cutlass.range_constexpr(4):
+                            acc_lo = Float32(0.0)
+                            acc_hi = Float32(0.0)
+                            for pl in cutlass.range_constexpr(4):
+                                lo, hi = unpack_bf16x2(isl_words[pl, w])
+                                if cutlass.const_expr(pl == 0):
+                                    acc_lo = lo
+                                    acc_hi = hi
+                                else:
+                                    acc_lo = acc_lo + lo
+                                    acc_hi = acc_hi + hi
+                            isl_res[w] = pack_f32x2_to_bf16x2(acc_lo, acc_hi)
+                        st_global_v4_u32(
+                            output_base + Int64(mid_idx) * Int64(16),
+                            isl_res[0],
+                            isl_res[1],
+                            isl_res[2],
+                            isl_res[3],
+                        )
+                        cross_dst = (
+                            Int64(slot_table[cross_peer])
+                            + plain_region_packs * Int64(16)
+                            + (
+                                Int64(self._rank) * plain_capacity_packs
+                                + Int64(mid_idx)
+                            )
+                            * Int64(16)
+                        )
+                        self._publish_bf16_words(cross_dst, isl_res)
+                    mid_idx += stride
+
+                # Phase 2 RX + Phase 3 TX: owners complete cross-switch sum and broadcast intra-island.
+                ag_tx = index
+                while ag_tx < size_packs:
+                    ol = (
+                        ag_tx % Int32(4)
+                        if part4 == Int32(0)
+                        else (
+                            Int32(3) if ag_tx // part4 >= Int32(4) else ag_tx // part4
+                        )
+                    )
+                    local_owner = Int32(island_base) + ol
+                    if local_owner == Int32(self._rank):
+                        cross_addr = local_base + (
+                            Int64(cross_peer) * plain_capacity_packs + Int64(ag_tx)
+                        ) * Int64(16)
+                        rem = cute.make_rmem_tensor((4,), Uint32)
+                        waiting = cutlass.Boolean(True)
+                        while waiting:
+                            rw = ld_relaxed_sys_global_v4_u32(cross_addr)
+                            waiting = cutlass.Boolean(False)
+                            for w in cutlass.range_constexpr(4):
+                                rem[w] = rw[w]
+                                waiting = (
+                                    waiting
+                                    | ((rw[w] & Uint32(0xFFFF)) == Uint32(0))
+                                    | ((rw[w] & Uint32(0xFFFF0000)) == Uint32(0))
+                                )
+                        st_relaxed_sys_global_v4_u32(
+                            cross_addr, Uint32(0), Uint32(0), Uint32(0), Uint32(0)
+                        )
+                        loc_isl = ld_global_v4_u32(
+                            output_base + Int64(ag_tx) * Int64(16)
+                        )
+                        fin = cute.make_rmem_tensor((4,), Uint32)
+                        for w in cutlass.range_constexpr(4):
+                            a_lo, a_hi = unpack_bf16x2(loc_isl[w])
+                            b_lo, b_hi = unpack_bf16x2(rem[w])
+                            if cutlass.const_expr(self._rank < 4):
+                                fin[w] = pack_f32x2_to_bf16x2(a_lo + b_lo, a_hi + b_hi)
+                            else:
+                                fin[w] = pack_f32x2_to_bf16x2(b_lo + a_lo, b_hi + a_hi)
+                        st_global_v4_u32(
+                            output_base + Int64(ag_tx) * Int64(16),
+                            fin[0],
+                            fin[1],
+                            fin[2],
+                            fin[3],
+                        )
+                        for d in cutlass.range_constexpr(1, 4):
+                            target = island_base + ((lane4 + d) % 4)
+                            dst = (
+                                Int64(slot_table[target])
+                                + plain_region_packs * Int64(16)
+                                + (
+                                    Int64(self._rank) * plain_capacity_packs
+                                    + Int64(ag_tx)
+                                )
+                                * Int64(16)
+                            )
+                            self._publish_bf16_words(dst, fin)
+                    ag_tx += stride
+
+                # Phase 3 RX: non-owners gather final reduced pack from local_owner.
+                while index < size_packs:
+                    sp = Int64(index) + rot4
+                    if sp >= size64:
+                        sp -= size64
+                    ol = (
+                        Int32(sp) % Int32(4)
+                        if part4 == Int32(0)
+                        else (
+                            Int32(3)
+                            if Int32(sp) // part4 >= Int32(4)
+                            else Int32(sp) // part4
+                        )
+                    )
+                    local_owner = Int32(island_base) + ol
+                    if local_owner != Int32(self._rank):
+                        addr = local_base + (
+                            Int64(local_owner) * plain_capacity_packs + sp
+                        ) * Int64(16)
+                        gathered = cute.make_rmem_tensor((4,), Uint32)
+                        waiting = cutlass.Boolean(True)
+                        while waiting:
+                            rw = ld_relaxed_sys_global_v4_u32(addr)
+                            waiting = cutlass.Boolean(False)
+                            for w in cutlass.range_constexpr(4):
+                                gathered[w] = rw[w]
+                                waiting = (
+                                    waiting
+                                    | ((rw[w] & Uint32(0xFFFF)) == Uint32(0))
+                                    | ((rw[w] & Uint32(0xFFFF0000)) == Uint32(0))
+                                )
+                        st_global_v4_u32(
+                            output_base + sp * Int64(16),
+                            gathered[0],
+                            gathered[1],
+                            gathered[2],
+                            gathered[3],
+                        )
+                        st_relaxed_sys_global_v4_u32(
+                            addr, Uint32(0), Uint32(0), Uint32(0), Uint32(0)
+                        )
+                    index += stride
+        elif cutlass.const_expr(self._transport == "tp8_topo224_rsag"):
+            # True (2, 2, 4) PIX-island topology-aware TP8 Lamport RSAG:
+            #   Switch A = {0, 1} (PIX), Switch B = {2, 3} (PIX), Switch C = {4, 5, 6, 7} (PIX).
+            # Phase 1: 100% intra-PIX RS to per-switch quarter owners (0 cross-CPU hops).
+            # Phase 2: Single cross-CPU hop 3-way exchange among {oa, ob, oc}.
+            # Phase 3: 100% intra-PIX AG from per-switch owner to switch peers.
+            # Canonical FP32 tree: ((r0 + r1) + (r2 + r3)) + (r4 + r5 + r6 + r7).
+            slot_table = peer_ptrs + Int64(slot) * Int64(_MAX_RANKS)
+            local_base = Int64(slot_table[self._rank]) + plain_region_packs * Int64(16)
+            part4 = size_packs // Int32(4)
+            size64 = Int64(size_packs)
+
+            if cutlass.const_expr(self._rank < 4):
+                pix_peer = self._rank ^ 1
+                is_sw_a = self._rank < 2
+                my_bit = self._rank & 1
+                other_pair = self._rank ^ 2
+
+                # Phase 1 TX: non-owners push their packs intra-PIX to pix_peer.
+                pub_idx = index
+                while pub_idx < size_packs:
+                    q = (
+                        pub_idx % Int32(4)
+                        if part4 == Int32(0)
+                        else (
+                            Int32(3)
+                            if pub_idx // part4 >= Int32(4)
+                            else pub_idx // part4
+                        )
+                    )
+                    if (q & Int32(1)) != Int32(my_bit):
+                        words = self._load_pack(
+                            input_base, addend_base, Int64(pub_idx) * Int64(16)
+                        )
+                        dst = (
+                            Int64(slot_table[pix_peer])
+                            + plain_region_packs * Int64(16)
+                            + (
+                                Int64(self._rank) * plain_capacity_packs
+                                + Int64(pub_idx)
+                            )
+                            * Int64(16)
+                        )
+                        self._publish_bf16_words(dst, words)
+                    pub_idx += stride
+
+                # Phase 1 RX + Phase 2 TX: owners reduce 2 intra-PIX shards, save partial
+                # to output_base (in-place safe), and push cross-CPU to other_pair & oc.
+                mid_idx = index
+                while mid_idx < size_packs:
+                    q = (
+                        mid_idx % Int32(4)
+                        if part4 == Int32(0)
+                        else (
+                            Int32(3)
+                            if mid_idx // part4 >= Int32(4)
+                            else mid_idx // part4
+                        )
+                    )
+                    if (q & Int32(1)) == Int32(my_bit):
+                        self_words = self._load_pack(
+                            input_base, addend_base, Int64(mid_idx) * Int64(16)
+                        )
+                        pix_addr = local_base + (
+                            Int64(pix_peer) * plain_capacity_packs + Int64(mid_idx)
+                        ) * Int64(16)
+                        pix_w = cute.make_rmem_tensor((4,), Uint32)
+                        waiting = cutlass.Boolean(True)
+                        while waiting:
+                            rw = ld_relaxed_sys_global_v4_u32(pix_addr)
+                            waiting = cutlass.Boolean(False)
+                            for w in cutlass.range_constexpr(4):
+                                pix_w[w] = rw[w]
+                                waiting = (
+                                    waiting
+                                    | ((rw[w] & Uint32(0xFFFF)) == Uint32(0))
+                                    | ((rw[w] & Uint32(0xFFFF0000)) == Uint32(0))
+                                )
+                        st_relaxed_sys_global_v4_u32(
+                            pix_addr, Uint32(0), Uint32(0), Uint32(0), Uint32(0)
+                        )
+                        sw_sum = cute.make_rmem_tensor((4,), Uint32)
+                        for w in cutlass.range_constexpr(4):
+                            a_lo, a_hi = unpack_bf16x2(self_words[w])
+                            b_lo, b_hi = unpack_bf16x2(pix_w[w])
+                            if cutlass.const_expr(my_bit == 0):
+                                sw_sum[w] = pack_f32x2_to_bf16x2(
+                                    a_lo + b_lo, a_hi + b_hi
+                                )
+                            else:
+                                sw_sum[w] = pack_f32x2_to_bf16x2(
+                                    b_lo + a_lo, b_hi + a_hi
+                                )
+                        st_global_v4_u32(
+                            output_base + Int64(mid_idx) * Int64(16),
+                            sw_sum[0],
+                            sw_sum[1],
+                            sw_sum[2],
+                            sw_sum[3],
+                        )
+                        oc = Int32(4) + q
+                        op_dst = (
+                            Int64(slot_table[other_pair])
+                            + plain_region_packs * Int64(16)
+                            + (
+                                Int64(self._rank) * plain_capacity_packs
+                                + Int64(mid_idx)
+                            )
+                            * Int64(16)
+                        )
+                        oc_dst = (
+                            Int64(slot_table[oc])
+                            + plain_region_packs * Int64(16)
+                            + (
+                                Int64(self._rank) * plain_capacity_packs
+                                + Int64(mid_idx)
+                            )
+                            * Int64(16)
+                        )
+                        self._publish_bf16_words(op_dst, sw_sum)
+                        self._publish_bf16_words(oc_dst, sw_sum)
+                    mid_idx += stride
+
+                # Phase 2 RX + Phase 3 TX: owners complete 3-way cross-switch reduction and
+                # broadcast final pack intra-PIX to pix_peer.
+                ag_tx = index
+                while ag_tx < size_packs:
+                    q = (
+                        ag_tx % Int32(4)
+                        if part4 == Int32(0)
+                        else (
+                            Int32(3) if ag_tx // part4 >= Int32(4) else ag_tx // part4
+                        )
+                    )
+                    if (q & Int32(1)) == Int32(my_bit):
+                        oc = Int32(4) + q
+                        op_addr = local_base + (
+                            Int64(other_pair) * plain_capacity_packs + Int64(ag_tx)
+                        ) * Int64(16)
+                        oc_addr = local_base + (
+                            Int64(oc) * plain_capacity_packs + Int64(ag_tx)
+                        ) * Int64(16)
+                        op_w = cute.make_rmem_tensor((4,), Uint32)
+                        oc_w = cute.make_rmem_tensor((4,), Uint32)
+                        waiting = cutlass.Boolean(True)
+                        while waiting:
+                            w_op = ld_relaxed_sys_global_v4_u32(op_addr)
+                            w_oc = ld_relaxed_sys_global_v4_u32(oc_addr)
+                            waiting = cutlass.Boolean(False)
+                            for w in cutlass.range_constexpr(4):
+                                op_w[w] = w_op[w]
+                                oc_w[w] = w_oc[w]
+                                waiting = (
+                                    waiting
+                                    | ((w_op[w] & Uint32(0xFFFF)) == Uint32(0))
+                                    | ((w_op[w] & Uint32(0xFFFF0000)) == Uint32(0))
+                                    | ((w_oc[w] & Uint32(0xFFFF)) == Uint32(0))
+                                    | ((w_oc[w] & Uint32(0xFFFF0000)) == Uint32(0))
+                                )
+                        st_relaxed_sys_global_v4_u32(
+                            op_addr, Uint32(0), Uint32(0), Uint32(0), Uint32(0)
+                        )
+                        st_relaxed_sys_global_v4_u32(
+                            oc_addr, Uint32(0), Uint32(0), Uint32(0), Uint32(0)
+                        )
+                        loc_sw = ld_global_v4_u32(
+                            output_base + Int64(ag_tx) * Int64(16)
+                        )
+                        fin = cute.make_rmem_tensor((4,), Uint32)
+                        for w in cutlass.range_constexpr(4):
+                            s_lo, s_hi = unpack_bf16x2(loc_sw[w])
+                            p_lo, p_hi = unpack_bf16x2(op_w[w])
+                            c_lo, c_hi = unpack_bf16x2(oc_w[w])
+                            if cutlass.const_expr(is_sw_a):
+                                ab_lo = s_lo + p_lo
+                                ab_hi = s_hi + p_hi
+                            else:
+                                ab_lo = p_lo + s_lo
+                                ab_hi = p_hi + s_hi
+                            fin[w] = pack_f32x2_to_bf16x2(ab_lo + c_lo, ab_hi + c_hi)
+                        st_global_v4_u32(
+                            output_base + Int64(ag_tx) * Int64(16),
+                            fin[0],
+                            fin[1],
+                            fin[2],
+                            fin[3],
+                        )
+                        pix_dst = (
+                            Int64(slot_table[pix_peer])
+                            + plain_region_packs * Int64(16)
+                            + (Int64(self._rank) * plain_capacity_packs + Int64(ag_tx))
+                            * Int64(16)
+                        )
+                        self._publish_bf16_words(pix_dst, fin)
+                    ag_tx += stride
+
+                # Phase 3 RX: non-owners gather final reduced pack from pix_peer.
+                while index < size_packs:
+                    q = (
+                        index % Int32(4)
+                        if part4 == Int32(0)
+                        else (
+                            Int32(3) if index // part4 >= Int32(4) else index // part4
+                        )
+                    )
+                    if (q & Int32(1)) != Int32(my_bit):
+                        pix_addr = local_base + (
+                            Int64(pix_peer) * plain_capacity_packs + Int64(index)
+                        ) * Int64(16)
+                        gathered = cute.make_rmem_tensor((4,), Uint32)
+                        waiting = cutlass.Boolean(True)
+                        while waiting:
+                            rw = ld_relaxed_sys_global_v4_u32(pix_addr)
+                            waiting = cutlass.Boolean(False)
+                            for w in cutlass.range_constexpr(4):
+                                gathered[w] = rw[w]
+                                waiting = (
+                                    waiting
+                                    | ((rw[w] & Uint32(0xFFFF)) == Uint32(0))
+                                    | ((rw[w] & Uint32(0xFFFF0000)) == Uint32(0))
+                                )
+                        st_global_v4_u32(
+                            output_base + Int64(index) * Int64(16),
+                            gathered[0],
+                            gathered[1],
+                            gathered[2],
+                            gathered[3],
+                        )
+                        st_relaxed_sys_global_v4_u32(
+                            pix_addr, Uint32(0), Uint32(0), Uint32(0), Uint32(0)
+                        )
+                    index += stride
+            else:
+                # Switch C = {4, 5, 6, 7} (4-GPU PIX switch).
+                lane4 = self._rank - 4
+                rot4 = Int64(lane4) * Int64(part4)
+                oa_c = self._rank & 1
+                ob_c = 2 + oa_c
+
+                # Phase 1 TX: non-owners push rotated slice intra-PIX to owner oc = 4 + q.
+                pub_idx = index
+                while pub_idx < size_packs:
+                    sp = Int64(pub_idx) + rot4
+                    if sp >= size64:
+                        sp -= size64
+                    q = (
+                        Int32(sp) % Int32(4)
+                        if part4 == Int32(0)
+                        else (
+                            Int32(3)
+                            if Int32(sp) // part4 >= Int32(4)
+                            else Int32(sp) // part4
+                        )
+                    )
+                    oc = Int32(4) + q
+                    if oc != Int32(self._rank):
+                        words = self._load_pack(input_base, addend_base, sp * Int64(16))
+                        dst = (
+                            Int64(slot_table[oc])
+                            + plain_region_packs * Int64(16)
+                            + (Int64(self._rank) * plain_capacity_packs + sp)
+                            * Int64(16)
+                        )
+                        self._publish_bf16_words(dst, words)
+                    pub_idx += stride
+
+                # Phase 1 RX + Phase 2 TX: owners reduce 4 intra-PIX shards and push to oa_c & ob_c.
+                mid_idx = index
+                while mid_idx < size_packs:
+                    q = (
+                        mid_idx % Int32(4)
+                        if part4 == Int32(0)
+                        else (
+                            Int32(3)
+                            if mid_idx // part4 >= Int32(4)
+                            else mid_idx // part4
+                        )
+                    )
+                    oc = Int32(4) + q
+                    if oc == Int32(self._rank):
+                        self_words = self._load_pack(
+                            input_base, addend_base, Int64(mid_idx) * Int64(16)
+                        )
+                        c_words = cute.make_rmem_tensor((4, 4), Uint32)
+                        for w in cutlass.range_constexpr(4):
+                            c_words[lane4, w] = self_words[w]
+                        waiting = cutlass.Boolean(True)
+                        while waiting:
+                            waiting = cutlass.Boolean(False)
+                            for d in cutlass.range_constexpr(1, 4):
+                                pl = (lane4 + d) % 4
+                                peer = 4 + pl
+                                addr = local_base + (
+                                    Int64(peer) * plain_capacity_packs + Int64(mid_idx)
+                                ) * Int64(16)
+                                rw = ld_relaxed_sys_global_v4_u32(addr)
+                                for w in cutlass.range_constexpr(4):
+                                    c_words[pl, w] = rw[w]
+                                    waiting = (
+                                        waiting
+                                        | ((rw[w] & Uint32(0xFFFF)) == Uint32(0))
+                                        | ((rw[w] & Uint32(0xFFFF0000)) == Uint32(0))
+                                    )
+                        for d in cutlass.range_constexpr(1, 4):
+                            peer = 4 + ((lane4 + d) % 4)
+                            addr = local_base + (
+                                Int64(peer) * plain_capacity_packs + Int64(mid_idx)
+                            ) * Int64(16)
+                            st_relaxed_sys_global_v4_u32(
+                                addr, Uint32(0), Uint32(0), Uint32(0), Uint32(0)
+                            )
+                        sw_c = cute.make_rmem_tensor((4,), Uint32)
+                        for w in cutlass.range_constexpr(4):
+                            acc_lo = Float32(0.0)
+                            acc_hi = Float32(0.0)
+                            for pl in cutlass.range_constexpr(4):
+                                lo, hi = unpack_bf16x2(c_words[pl, w])
+                                if cutlass.const_expr(pl == 0):
+                                    acc_lo = lo
+                                    acc_hi = hi
+                                else:
+                                    acc_lo = acc_lo + lo
+                                    acc_hi = acc_hi + hi
+                            sw_c[w] = pack_f32x2_to_bf16x2(acc_lo, acc_hi)
+                        st_global_v4_u32(
+                            output_base + Int64(mid_idx) * Int64(16),
+                            sw_c[0],
+                            sw_c[1],
+                            sw_c[2],
+                            sw_c[3],
+                        )
+                        oa_dst = (
+                            Int64(slot_table[oa_c])
+                            + plain_region_packs * Int64(16)
+                            + (
+                                Int64(self._rank) * plain_capacity_packs
+                                + Int64(mid_idx)
+                            )
+                            * Int64(16)
+                        )
+                        ob_dst = (
+                            Int64(slot_table[ob_c])
+                            + plain_region_packs * Int64(16)
+                            + (
+                                Int64(self._rank) * plain_capacity_packs
+                                + Int64(mid_idx)
+                            )
+                            * Int64(16)
+                        )
+                        self._publish_bf16_words(oa_dst, sw_c)
+                        self._publish_bf16_words(ob_dst, sw_c)
+                    mid_idx += stride
+
+                # Phase 2 RX + Phase 3 TX: owners complete 3-way reduction and broadcast intra-PIX.
+                ag_tx = index
+                while ag_tx < size_packs:
+                    q = (
+                        ag_tx % Int32(4)
+                        if part4 == Int32(0)
+                        else (
+                            Int32(3) if ag_tx // part4 >= Int32(4) else ag_tx // part4
+                        )
+                    )
+                    oc = Int32(4) + q
+                    if oc == Int32(self._rank):
+                        oa_addr = local_base + (
+                            Int64(oa_c) * plain_capacity_packs + Int64(ag_tx)
+                        ) * Int64(16)
+                        ob_addr = local_base + (
+                            Int64(ob_c) * plain_capacity_packs + Int64(ag_tx)
+                        ) * Int64(16)
+                        oa_w = cute.make_rmem_tensor((4,), Uint32)
+                        ob_w = cute.make_rmem_tensor((4,), Uint32)
+                        waiting = cutlass.Boolean(True)
+                        while waiting:
+                            w_oa = ld_relaxed_sys_global_v4_u32(oa_addr)
+                            w_ob = ld_relaxed_sys_global_v4_u32(ob_addr)
+                            waiting = cutlass.Boolean(False)
+                            for w in cutlass.range_constexpr(4):
+                                oa_w[w] = w_oa[w]
+                                ob_w[w] = w_ob[w]
+                                waiting = (
+                                    waiting
+                                    | ((w_oa[w] & Uint32(0xFFFF)) == Uint32(0))
+                                    | ((w_oa[w] & Uint32(0xFFFF0000)) == Uint32(0))
+                                    | ((w_ob[w] & Uint32(0xFFFF)) == Uint32(0))
+                                    | ((w_ob[w] & Uint32(0xFFFF0000)) == Uint32(0))
+                                )
+                        st_relaxed_sys_global_v4_u32(
+                            oa_addr, Uint32(0), Uint32(0), Uint32(0), Uint32(0)
+                        )
+                        st_relaxed_sys_global_v4_u32(
+                            ob_addr, Uint32(0), Uint32(0), Uint32(0), Uint32(0)
+                        )
+                        loc_c = ld_global_v4_u32(output_base + Int64(ag_tx) * Int64(16))
+                        fin = cute.make_rmem_tensor((4,), Uint32)
+                        for w in cutlass.range_constexpr(4):
+                            a_lo, a_hi = unpack_bf16x2(oa_w[w])
+                            b_lo, b_hi = unpack_bf16x2(ob_w[w])
+                            c_lo, c_hi = unpack_bf16x2(loc_c[w])
+                            fin[w] = pack_f32x2_to_bf16x2(
+                                (a_lo + b_lo) + c_lo, (a_hi + b_hi) + c_hi
+                            )
+                        st_global_v4_u32(
+                            output_base + Int64(ag_tx) * Int64(16),
+                            fin[0],
+                            fin[1],
+                            fin[2],
+                            fin[3],
+                        )
+                        for d in cutlass.range_constexpr(1, 4):
+                            target = 4 + ((lane4 + d) % 4)
+                            dst = (
+                                Int64(slot_table[target])
+                                + plain_region_packs * Int64(16)
+                                + (
+                                    Int64(self._rank) * plain_capacity_packs
+                                    + Int64(ag_tx)
+                                )
+                                * Int64(16)
+                            )
+                            self._publish_bf16_words(dst, fin)
+                    ag_tx += stride
+
+                # Phase 3 RX: non-owners gather final reduced pack from oc = 4 + q.
+                while index < size_packs:
+                    sp = Int64(index) + rot4
+                    if sp >= size64:
+                        sp -= size64
+                    q = (
+                        Int32(sp) % Int32(4)
+                        if part4 == Int32(0)
+                        else (
+                            Int32(3)
+                            if Int32(sp) // part4 >= Int32(4)
+                            else Int32(sp) // part4
+                        )
+                    )
+                    oc = Int32(4) + q
+                    if oc != Int32(self._rank):
+                        addr = local_base + (
+                            Int64(oc) * plain_capacity_packs + sp
+                        ) * Int64(16)
+                        gathered = cute.make_rmem_tensor((4,), Uint32)
+                        waiting = cutlass.Boolean(True)
+                        while waiting:
+                            rw = ld_relaxed_sys_global_v4_u32(addr)
+                            waiting = cutlass.Boolean(False)
+                            for w in cutlass.range_constexpr(4):
+                                gathered[w] = rw[w]
+                                waiting = (
+                                    waiting
+                                    | ((rw[w] & Uint32(0xFFFF)) == Uint32(0))
+                                    | ((rw[w] & Uint32(0xFFFF0000)) == Uint32(0))
+                                )
+                        st_global_v4_u32(
+                            output_base + sp * Int64(16),
+                            gathered[0],
+                            gathered[1],
+                            gathered[2],
+                            gathered[3],
+                        )
+                        st_relaxed_sys_global_v4_u32(
+                            addr, Uint32(0), Uint32(0), Uint32(0), Uint32(0)
                         )
                     index += stride
         elif cutlass.const_expr(

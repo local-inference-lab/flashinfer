@@ -15,6 +15,7 @@ GATHER_MODES = {
     "selected_phased_push": ("barrier",),
     "selected_ring": ("barrier",),
     "selected_switch_push": ("barrier",),
+    "selected_topo224_push": ("barrier",),
     "selected_recursive": ("barrier",),
     "selected_recursive_ready": ("barrier",),
     "selected_recursive_outer_first": ("barrier",),
@@ -43,10 +44,10 @@ def selected_gather_profile(transport, blocks, mode, active):
     elif transport == "selected_ring":
         if not ((blocks == 8 and active == 8) or (blocks == 16 and active == 16)):
             raise ValueError("ring gather requires 8/8 or 16/16 physical/active CTAs")
-    elif transport == "selected_switch_push":
+    elif transport in ("selected_switch_push", "selected_topo224_push"):
         if not ((blocks == 8 and active == 8) or (blocks == 16 and active in (8, 16))):
             raise ValueError(
-                "switch_push gather requires 8/8 or 16/(8|16) physical/active CTAs"
+                f"{transport} gather requires 8/8 or 16/(8|16) physical/active CTAs"
             )
     elif transport in (
         "selected_recursive",
@@ -96,6 +97,12 @@ def validate_query(query):
     ):
         raise ValueError(
             "switch push gather requires DCP4 with 128, 256, or 512 threads per CTA"
+        )
+    if transport == "selected_topo224_push" and (
+        query.world_size != 8 or call["threads"] not in (128, 256, 512)
+    ):
+        raise ValueError(
+            "topo224 push gather requires DCP8 with 128, 256, or 512 threads per CTA"
         )
     if transport == "selected_recursive_pix_last" and (
         query.world_size not in (4, 8, 16)
