@@ -6,7 +6,7 @@ from b12x._lib.quant.block_codec import BLOCK_CODECS
 
 import math
 from collections.abc import Mapping
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from functools import lru_cache
 from types import MappingProxyType
 
@@ -303,6 +303,14 @@ def _query(
             has_nvfp4 and experts._impl.can_share_input(input_scales_static=True)
         ),
         csf_inline_scales=plan.csf_inline_scales,
+        csf_inline_scales_versioned=(
+            not plan.csf_inline_scales
+            or (lsc := getattr(experts._impl, "nvfp4_csf", None)) is None
+            or (
+                _tensor_version_or_none(lsc.first.scales.storage) is not None
+                and _tensor_version_or_none(lsc.second.scales.storage) is not None
+            )
+        ),
         a4_prefill=invocation.get("a4_prefill"),
         autotune_effort=capture_autotune_effort().value,
         prequantized_input=capacity.input_format == "mxfp8",
@@ -1031,6 +1039,10 @@ def _nvfp4_decode_tc_launches(plan, caps):
             swiglu_clamp_after_silu=plan.swiglu_clamp_after_silu,
             fast_math=bool(caps.w4a16_fast_math),
             use_slot_map=False,
+            csf_inline_scales=bool(
+                caps.weight_plan.csf_inline_scales
+                and plan.decode_config.csf_inline_scales
+            ),
             device_ordinal=ordinal,
         )
         for dtype in (torch.int32, torch.int64)
@@ -1390,6 +1402,116 @@ def compile_fused_moe(
     )
 
 
+def _tensor_version_or_none(tensor: torch.Tensor) -> int | None:
+    if tensor.is_inference():
+        return None
+    try:
+        return int(tensor._version)
+    except RuntimeError:
+        return None
+
+
+def _csf_plane_snapshot(
+    plane: object,
+) -> tuple[object, torch.Tensor, int, int] | None:
+    storage = getattr(plane, "storage", None)
+    if not isinstance(storage, torch.Tensor):
+        return None
+    ver = _tensor_version_or_none(storage)
+    if ver is None:
+        return None
+    return (plane, storage, int(storage.data_ptr()), ver)
+
+
+def _require_matching_csf_inline_storage(
+    exec_decoder: object, expert_decoder: object | None
+) -> None:
+    if expert_decoder is None:
+        return
+    if (
+        exec_decoder.first.scales.storage is not expert_decoder.first.scales.storage
+        or exec_decoder.second.scales.storage
+        is not expert_decoder.second.scales.storage
+    ):
+        raise ValueError(
+            "Scale expansion plans for nvfp4_decode_tc inline CSF must share "
+            "the expert weights compressed scale storage"
+        )
+
+
+def _validate_or_reuse_csf_inline_planes(
+    cache: list[object],
+    first_plane: object,
+    second_plane: object,
+    *,
+    k: int,
+    n: int,
+    num_experts: int,
+    device: torch.device,
+) -> bool:
+    """Validate or reuse cached version-tracked CSF inline scale planes.
+
+    Returns True when both planes are validated for this binding (either via a
+    matching version-tracked snapshot or fresh ``check_header=True`` validation
+    outside CUDA graph capture), and False when the target stream is currently
+    capturing without a matching snapshot.
+
+    Unversioned storage (such as tensors created under ``torch.inference_mode()``)
+    never populates the version cache so a missing version counter is never
+    treated as proof of immutability; it validates cleanly outside capture and
+    fails closed if bound fresh during capture.
+    """
+    from b12x.moe._shared.kernels.nvfp4_decode_tc import (
+        _is_cuda_stream_capturing,
+        validate_nvfp4_decode_tc_csf_plane,
+    )
+
+    cur1 = _csf_plane_snapshot(first_plane)
+    cur2 = _csf_plane_snapshot(second_plane)
+    if cache and cur1 is not None and cur2 is not None:
+        c1, c2, ck, cn, ce, cdev = cache[0]
+        if (
+            c1[0] is cur1[0]
+            and c1[1] is cur1[1]
+            and c1[2] == cur1[2]
+            and c1[3] == cur1[3]
+            and c2[0] is cur2[0]
+            and c2[1] is cur2[1]
+            and c2[2] == cur2[2]
+            and c2[3] == cur2[3]
+            and ck == int(k)
+            and cn == int(n)
+            and ce == int(num_experts)
+            and cdev == device
+        ):
+            return True
+    if _is_cuda_stream_capturing(device):
+        return False
+    validate_nvfp4_decode_tc_csf_plane(
+        first_plane,
+        rows=2 * int(n),
+        columns=int(k) // 16,
+        num_experts=int(num_experts),
+        device=device,
+        name="w1s_base",
+        check_header=True,
+    )
+    validate_nvfp4_decode_tc_csf_plane(
+        second_plane,
+        rows=int(k),
+        columns=int(n) // 16,
+        num_experts=int(num_experts),
+        device=device,
+        name="w2s_base",
+        check_header=True,
+    )
+    if cur1 is not None and cur2 is not None:
+        cache[:] = [(cur1, cur2, int(k), int(n), int(num_experts), device)]
+    else:
+        cache.clear()
+    return True
+
+
 @dataclass(frozen=True)
 class _FusedMoeState:
     experts: PreparedExperts
@@ -1403,6 +1525,9 @@ class _FusedMoeState:
     nvfp4_decode_tc_launches: _Nvfp4DecodeTcLaunches | None = None
     execution_experts: object | None = None
     a4_prefill: bool | None = None
+    csf_inline_validation_cache: list[object] = field(
+        default_factory=list, repr=False, compare=False, hash=False
+    )
 
     def _precision_choice(self, requested):
         if self.a4_prefill is None:
@@ -1599,6 +1724,23 @@ class _FusedMoeState:
                 ),
             )
         decoder = binding.experts.nvfp4_csf
+        if (
+            decoder is not None
+            and binding.implementation == "micro"
+            and binding.quant_mode == "nvfp4"
+            and self.config.nvfp4_decode_tc
+            and self.config.csf_inline_scales
+        ):
+            if _validate_or_reuse_csf_inline_planes(
+                self.csf_inline_validation_cache,
+                decoder.first.scales,
+                decoder.second.scales,
+                k=int(binding.k),
+                n=int(binding.n),
+                num_experts=int(binding.weight_E),
+                device=binding.device,
+            ):
+                binding = replace(binding, csf_inline_scales_validated=True)
         if (
             decoder is not None
             and decoder.packed_route_geometry is not None
@@ -2046,6 +2188,31 @@ def plan(
             launchers = tuple(launchers)
             carrier_tree = attach_programs(scratch, *launchers)
             load_programs(carrier_tree)
+            exec_experts = (
+                replace(experts._impl, nvfp4_csf=scale_decoder)
+                if scale_decoder is not None
+                else experts._impl
+            )
+            csf_inline_validation_cache: list[object] = []
+            exec_decoder = exec_experts.nvfp4_csf
+            lp = scratch.launch_plan
+            if (
+                exec_decoder is not None
+                and lp.implementation == "micro"
+                and lp.quant_mode == "nvfp4"
+                and lp.decode_config.nvfp4_decode_tc
+                and lp.decode_config.csf_inline_scales
+            ):
+                _require_matching_csf_inline_storage(exec_decoder, lsc)
+                _validate_or_reuse_csf_inline_planes(
+                    csf_inline_validation_cache,
+                    exec_decoder.first.scales,
+                    exec_decoder.second.scales,
+                    k=int(lp.k),
+                    n=int(lp.n),
+                    num_experts=int(lp.weight_E),
+                    device=lp.device,
+                )
             return _FusedMoeState(
                 experts,
                 scratch,
@@ -2056,10 +2223,9 @@ def plan(
                 programs.w4a16,
                 programs.compact,
                 programs.nvfp4_decode_tc,
-                replace(experts._impl, nvfp4_csf=scale_decoder)
-                if scale_decoder is not None
-                else experts._impl,
+                exec_experts,
                 a4_prefill=query.a4_prefill,
+                csf_inline_validation_cache=csf_inline_validation_cache,
             )
 
         return Plan(
