@@ -133,6 +133,9 @@ class _CompiledPrograms:
 P8_PROGRAM_FACTORY = __name__ + ":compile_p8_programs"
 
 
+#: Compile-cache version of ``glm53.p8.native.tp`` arm programs.
+P8_NATIVE_COMPILE_VERSION = 42
+
 #: Maximum expert count supported by the 388-entry cooperative prefill SMEM
 #: routing headers (indices ``0..experts`` inclusive).
 P8_MAX_EXPERTS = 387
@@ -148,7 +151,9 @@ def _validate_p8_program_experts(
         or spec.scale_sandwich
         or spec.small_m_scheduler
         or small_m
-    ) and not (1 <= spec.experts <= P8_MAX_EXPERTS):
+    ) and (
+        isinstance(spec.experts, bool) or not (1 <= spec.experts <= P8_MAX_EXPERTS)
+    ):
         raise ValueError(
             f"P8 full-coupled, scale-sandwich, and small-M kernels require "
             f"1..{P8_MAX_EXPERTS} experts; got {spec.experts}"
@@ -160,6 +165,11 @@ def _build_arm(spec: P8ProgramSpec, key: tuple) -> _CompiledArm:
 
     materialized, small_m, tile_m, rp2_stride, _, _ = key
     _validate_p8_program_experts(spec, small_m=bool(small_m))
+    if not materialized and spec.alphabet != "e4m3":
+        raise ValueError(
+            "non-materialized monolithic P8 arm supports alphabet='e4m3' only; "
+            f"got {spec.alphabet!r}"
+        )
     mac = (
         spec.mac_override
         if spec.mac_override is not None
@@ -373,7 +383,7 @@ def _build_arm(spec: P8ProgramSpec, key: tuple) -> _CompiledArm:
         # four ranks of a layer compile and race one identical program.
         compile_spec=KernelCompileSpec.from_fields(
             "glm53.p8.native.tp",
-            42,
+            P8_NATIVE_COMPILE_VERSION,
             ("fc1_row_alias376", 1),
             ("requested_m_regime_direct_policy", 1),
             ("fc1_route_hoist", 1),

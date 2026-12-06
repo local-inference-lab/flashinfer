@@ -486,7 +486,6 @@ class P8CoupledPrefillFC2Kernel(P8SmallMPhase2Kernel):
     mma_m_blocks = 4
     owned_row_groups = 16
     prefill_grouped = True
-    strip_reduce = False
     fp16_route_output = False
 
     coop_threads = 192
@@ -535,7 +534,6 @@ class P8CoupledPrefillFC2Kernel(P8SmallMPhase2Kernel):
             trellis_bits=rate,
             per_expert_rates=bool(per_expert_rates),
         )
-        self.strip_reduce = False
         self.fp16_route_output = False
         if (self.tile_m, self.tile_n, self.source_tile_m) != (64, 128, 64):
             raise ValueError("coupled P8 prefill FC2 requires M64/N128 physical tiles")
@@ -4234,8 +4232,6 @@ class P8CoupledPrefillFC2Kernel(P8SmallMPhase2Kernel):
         max_active_clusters: cutlass.Int32,
         stream: cuda.CUstream,
     ):
-        if cutlass.const_expr(self.strip_reduce):
-            return
         full_stride = (
             packed_output_tiles * Int32(128)
             if cutlass.const_expr(self.fp16_route_output)

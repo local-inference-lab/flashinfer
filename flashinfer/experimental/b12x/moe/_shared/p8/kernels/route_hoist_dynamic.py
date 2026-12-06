@@ -2028,9 +2028,6 @@ class P8DynamicKernelBackend(MoEDynamicKernelBackend):
             self.p8_m16_phase2_kernel.trellis_alphabet = str(
                 getattr(self.materialized_phase2_kernel, "trellis_alphabet", "e4m3")
             )
-            self.p8_m16_phase2_kernel.strip_reduce = bool(
-                getattr(self.materialized_phase2_kernel, "strip_reduce", False)
-            )
             self.p8_m16_phase2_kernel.fp16_route_output = bool(
                 getattr(self.materialized_phase2_kernel, "fp16_route_output", False)
             )

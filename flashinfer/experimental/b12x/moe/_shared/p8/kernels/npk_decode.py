@@ -978,7 +978,6 @@ def w4a8_trellis_task_pair_words(
     ib,
     s2,
     rate_code,
-    allow_k4: cutlass.Constexpr[bool] = False,
     alphabet: cutlass.Constexpr[str] = "e4m3",
 ):
     """Decode one K32 B pair for one task's 4-rate runtime rate code (0=k2, 1=p25, 2=k3, 3=k4)."""

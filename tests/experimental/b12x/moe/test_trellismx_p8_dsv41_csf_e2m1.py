@@ -371,3 +371,152 @@ def test_p8_coupled_topk6_reducer_matches_reference(route_dtype: torch.dtype) ->
         )
     torch.cuda.synchronize()
     assert torch.equal(out6, out8)
+
+
+def test_p8_native_compile_version_and_contract_pin(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Pin glm53.p8.native.tp compile version (42), option pruning, and carveout/signatures."""
+    import dataclasses
+    import inspect
+    import json
+
+    from b12x.moe._shared.kernels import w4a8_npk_decode
+    from b12x.moe._shared.p8 import options as p8_options
+    from b12x.moe._shared.p8 import p8_native_kernel
+    from b12x.moe._shared.p8.kernels import npk_decode, p8_small_m
+    from b12x.moe.fused_moe import _tuning
+
+    # Candidate contract version stays aligned with #69 (81).
+    assert _tuning.TUNING.candidate_contract_version == 81
+
+    # Pruned P8 options are completely absent from P8RuntimeOptions and P8ProgramSpec.
+    pruned = {
+        "fc1_warp_quant",
+        "tile_major_tasks",
+        "fc1_a_swizzle_rotate",
+        "fc1_exact_staging",
+    }
+    opt_fields = {f.name for f in dataclasses.fields(p8_options.P8RuntimeOptions)}
+    spec_fields = {f.name for f in dataclasses.fields(P8ProgramSpec)}
+    assert pruned.isdisjoint(opt_fields)
+    assert pruned.isdisjoint(spec_fields)
+    assert "csf_inline_scales" in opt_fields
+    assert "csf_inline_scales" in spec_fields
+    assert p8_options.GLM53_PER_EXPERT_SERVING_OPTIONS == dataclasses.replace(
+        p8_options.GLM53_SERVING_OPTIONS,
+        compact_scale_storage=True,
+        compact_input_storage=True,
+    )
+
+    # p8_small_m launch uses preferred_smem_carveout=100 alongside min_blocks_per_mp=2.
+    small_m_src = inspect.getsource(p8_small_m.P8SmallMPhase2Kernel.__call__)
+    assert "min_blocks_per_mp=2" in small_m_src
+    assert "preferred_smem_carveout=100" in small_m_src
+
+    # Unused allow_k4 parameter is removed from w4a8_trellis_task_pair_words.
+    assert "allow_k4" not in inspect.signature(npk_decode.w4a8_trellis_task_pair_words).parameters
+
+    # Non-P8 W4A8 NPK decode declares alphabet parameter and rejects non-e4m3.
+    assert "alphabet" in inspect.signature(w4a8_npk_decode._w4a8_trellis_pair_words_codebook).parameters
+    assert "alphabet" in inspect.signature(w4a8_npk_decode._w4a8_npk_decode_both).parameters
+
+    # Pin glm53.p8.native.tp compile version (42) via CPU-only _build_arm trace capture.
+    captured_specs = []
+
+    def _fake_compile(*_args, **kwargs):
+        captured_specs.append(kwargs["compile_spec"])
+        return object()
+
+    monkeypatch.setattr(p8_native_kernel, "b12x_compile", _fake_compile)
+    monkeypatch.setattr(p8_native_kernel, "current_cuda_stream", lambda: None)
+    monkeypatch.setattr(p8_native_kernel, "attach_programs", lambda obj, *_a: obj)
+
+    opts = P8RuntimeOptions(
+        compact_scale_storage=True,
+        compact_input_storage=True,
+        csf_inline_scales=True,
+    )
+    spec = P8ProgramSpec.from_options(
+        opts,
+        rate_set=("k2", "k3", "k4"),
+        alphabet="e2m1",
+        experts=384,
+        hidden=5120,
+        intermediate=1152,
+        topk=6,
+    )
+    p8_native_kernel._build_arm(spec, (True, True, 16, 192, False, False))
+    assert len(captured_specs) == 1
+    compile_spec = captured_specs[0]
+    assert compile_spec.kernel_id == "glm53.p8.native.tp"
+    assert p8_native_kernel.P8_NATIVE_COMPILE_VERSION == 42
+    assert compile_spec.version == 42
+    payload = json.loads(compile_spec.json_key)
+    field_map = dict(payload["facts"]) if isinstance(payload["facts"], list) else payload["facts"]
+    assert field_map["csf_inline_scales"] == 1
+    assert field_map["alphabet"] == "e2m1"
+    assert field_map["experts"] == 384
+    assert "strip_reduce" not in field_map
+    assert pruned.isdisjoint(field_map)
+
+
+@pytest.mark.parametrize(("alphabet", "compander"), [("e2m1", "1.4"), ("hybrid", "2.0")])
+def test_non_p8_trellismx_fallback_rejects_non_e4m3_alphabet(
+    alphabet: str, compander: str
+) -> None:
+    """Unattached non-e4m3 TrellisMX bundles must fail closed on non-P8 fallback."""
+    from b12x.moe import fused_moe as moe
+    from b12x.moe.fused_moe.trellismx import prepare_trellismx_experts
+
+    gen = torch.Generator().manual_seed(7)
+    experts, hidden, inter, bits, top_k = 32, 512, 256, 4, 4
+    tensors = {
+        "w13_trellis": torch.randint(
+            0, 1 << 15, (2, experts, hidden // 16, inter // 16, 16 * bits),
+            generator=gen, dtype=torch.int16,
+        ),
+        "w2_trellis": torch.randint(
+            0, 1 << 15, (experts, inter // 16, hidden // 16, 16 * bits),
+            generator=gen, dtype=torch.int16,
+        ),
+        "w13_scale_ue8m0": torch.full((experts, 2 * inter, hidden // 32), 127, dtype=torch.uint8),
+        "w2_scale_ue8m0": torch.full((experts, hidden, inter // 32), 127, dtype=torch.uint8),
+        "intermediate_scales_fp16": torch.ones((experts, 3 * inter), dtype=torch.float16),
+        "coupled_sign_draw_u8": torch.zeros(experts, dtype=torch.uint8),
+        "gate_up_suh_fp16": torch.ones(hidden, dtype=torch.float16),
+        "down_svh_fp16": torch.ones(hidden, dtype=torch.float16),
+    }
+    metadata = {
+        "law": "procedural-npk",
+        "compander_scale": compander,
+        "alphabet": alphabet,
+        "scale": "ue8m0-k32",
+        "boundary": "coupled-h512-h128-suh-svh-v1",
+        "activation": "silu-cap10",
+        "bits": str(bits),
+        "hidden": str(hidden),
+        "experts_start": "0",
+        "experts_end": str(experts),
+        "intermediate_per_rank": str(inter),
+        "topk": str(top_k),
+        "world_size": "1",
+        "slice_begin": "0",
+        "slice_end": str(inter),
+        "schema": "test-trellismx-sidecar.v1",
+    }
+    prepared = prepare_trellismx_experts(
+        tensors,
+        metadata,
+        num_experts=experts,
+        hidden_size=hidden,
+        intermediate_size=inter,
+        top_k=top_k,
+        device=torch.device("cpu"),
+    )
+    assert prepared._impl.representation.value.trellis_alphabet == alphabet
+    with pytest.raises(ValueError, match="alphabet='e4m3' only"):
+        moe.plan_execution(
+            experts=prepared,
+            capacity=moe.ExecutionCapacity(max_tokens=8, top_k=top_k),
+        )

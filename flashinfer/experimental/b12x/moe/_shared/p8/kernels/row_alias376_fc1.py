@@ -75,7 +75,6 @@ from b12x.moe._shared.p8.kernels.npk_decode import (
     w4a8_trellis_pair_words_rate_dispatch,
     w4a8_trellis_prefetch_pair_u32,
     w4a8_trellis_task_lane_geom,
-    w4a8_trellis_task_pair_words,
     w4a8_trellis_task_tile_u32,
 )
 

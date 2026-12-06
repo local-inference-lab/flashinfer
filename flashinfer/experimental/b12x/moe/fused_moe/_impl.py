@@ -1127,6 +1127,17 @@ class TPMoEScratchPlan:
                 f"top-k {int(topk_ids.shape[1])} does not match TP MoE scratch "
                 f"top-k={int(self.caps.num_topk)}"
             )
+        prepared_rec = getattr(experts.representation, "value", None)
+        if (
+            isinstance(prepared_rec, _PreparedW4A8TrellisWeights)
+            and prepared_rec.p8 is None
+            and prepared_rec.trellis_alphabet != "e4m3"
+        ):
+            raise ValueError(
+                "non-P8 TrellisMX fallback supports alphabet='e4m3' only; "
+                f"got {prepared_rec.trellis_alphabet!r} (attach a P8 runtime "
+                "with trellismx_p8.attach_trellismx_p8_runtime)"
+            )
         if a_scales is not None:
             if not self.caps.prequantized_input:
                 raise ValueError(
@@ -8226,6 +8237,7 @@ class _PreparedW4A8TrellisWeights:
     params_dtype: torch.dtype
     trellis_bits: int
     trellis_codebook: str = "procedural_npk"
+    trellis_alphabet: str = "e4m3"
     # The coupled boundary divides by the exact Sylvester norm and keeps its
     # per-expert arithmetic in FP32.
     trellis_exact_hadamard: bool = True
@@ -8272,6 +8284,11 @@ class _PreparedW4A8TrellisWeights:
         if int(self.trellis_bits) not in (2, 3, 4):
             raise ValueError(
                 f"prepared W4A8 trellis bits must be 2, 3 or 4; got {self.trellis_bits}"
+            )
+        if self.trellis_alphabet not in ("e4m3", "e2m1", "hybrid"):
+            raise ValueError(
+                "prepared W4A8 trellis alphabet must be 'e4m3', 'e2m1', or "
+                f"'hybrid'; got {self.trellis_alphabet!r}"
             )
         if self.intermediate_rotations.dtype != torch.float16:
             raise TypeError("prepared W4A8 trellis rotations must be fp16")
@@ -8587,6 +8604,7 @@ def prepare_b12x_trellis_w4a8_weights(
         params_dtype=torch.bfloat16,
         trellis_bits=bits,
         trellis_codebook=plan.trellis_codebook,
+        trellis_alphabet=weights.alphabet,
         trellis_pre_quantized_a=_TRELLISMX_PRE_QUANTIZED_A,
         boundary=boundary,
         w13_layout=plan.w13_layout,
@@ -16803,6 +16821,15 @@ def b12x_moe_fp4(*, binding: TPMoEFP4Binding) -> torch.Tensor:
             raise RuntimeError(
                 "the W4A8-MX weight plan did not materialize its required "
                 "QMMA representation"
+            )
+        if (
+            isinstance(prepared_payload, _PreparedW4A8TrellisWeights)
+            and prepared_payload.trellis_alphabet != "e4m3"
+        ):
+            raise ValueError(
+                "non-P8 W4A8 TrellisMX fallback supports alphabet='e4m3' only; "
+                f"got {prepared_payload.trellis_alphabet!r} (attach a P8 runtime "
+                "with trellismx_p8.attach_trellismx_p8_runtime)"
             )
         _launch_dynamic(
             workspace=s,

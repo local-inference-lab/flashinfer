@@ -231,6 +231,7 @@ class P8SmallMPhase2Kernel(P8W4A8MaterializedPhase2Kernel):
             grid=(1, 1, max_active_clusters * Int32(2)),
             block=[self.threads_per_cta, 1, 1],
             min_blocks_per_mp=2,
+            preferred_smem_carveout=100,
             stream=stream,
         )
 
@@ -962,7 +963,6 @@ class P8SmallMPhase2Kernel(P8W4A8MaterializedPhase2Kernel):
                                     tr_ib,
                                     tr_s2,
                                     rate_code,
-                                    self.trellis_tile_u32 >= 32,
                                     alphabet=self.trellis_alphabet,
                                 )
                             else:
