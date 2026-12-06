@@ -1308,3 +1308,152 @@ def test_nvfp4_decode_tc_bundle_pickle_and_copy_roundtrip():
             2560,
             512,
         )
+
+
+@pytest.mark.parametrize("fast_math", [True, False])
+@pytest.mark.parametrize("swiglu_limit", [None, 7.0])
+def test_nvfp4_decode_tc_qwen4_parallel_epilogue_and_pdl_kill_switch(
+    monkeypatch: pytest.MonkeyPatch,
+    fast_math: bool,
+    swiglu_limit: float | None,
+) -> None:
+    """Verify Qwen4-35B-A3B geometry (H=2048, I=512, K=8) produces bit-exact FC1
+    intermediates and matching outputs across early-PDL (PDL=1) and PDL=0 kill-switch,
+    including inactive rows and poisoned CUDA-graph replay."""
+    from b12x.moe._shared.kernels.nvfp4_decode_tc import (
+        launch_nvfp4_decode_tc,
+        nvfp4_decode_tc_scratch_layout,
+    )
+
+    require_b12x()
+    device = torch.device("cuda:0")
+    num_experts, hidden_size, intermediate_size, top_k, m = 32, 2048, 512, 8, 6
+    if not nvfp4_decode_tc_supported(
+        k=hidden_size,
+        inter=intermediate_size,
+        m=m,
+        top_k=top_k,
+        activation="silu",
+    ):
+        pytest.skip("SM120+ NVFP4 decode TC MoE not supported for this geometry")
+
+    w1_fp4, w1_s, w1_alpha, a1_gs, w2_fp4, w2_s, w2_alpha, a2_gs = _make_nvfp4_weights(
+        num_experts, hidden_size, intermediate_size, device, seed=909
+    )
+    gen = torch.Generator(device=device).manual_seed(910)
+    x = (
+        torch.randn(
+            (m, hidden_size), dtype=torch.bfloat16, device=device, generator=gen
+        )
+        * 0.25
+    )
+    topk_ids = torch.stack(
+        [
+            torch.randperm(
+                num_experts, device=device, dtype=torch.int32, generator=gen
+            )[:top_k]
+            for _ in range(m)
+        ]
+    )
+    topk_ids[-1, :] = -1  # Inactive row must stay zeroed
+    topk_weights = torch.full(
+        (m, top_k), 1.0 / top_k, dtype=torch.float32, device=device
+    )
+
+    slayout, snbytes = nvfp4_decode_tc_scratch_layout(
+        m, hidden_size, intermediate_size, top_k
+    )
+    off_fp4, sz_fp4 = slayout["inter_fp4"]
+    off_sf, sz_sf = slayout["inter_sf"]
+
+    def _run_with_pdl(pdl_val: str):
+        monkeypatch.setenv("B12X_SM120_CONSUMER_PDL", pdl_val)
+        scratch = torch.zeros((snbytes,), dtype=torch.uint8, device=device)
+        out = torch.full(
+            (m, hidden_size), float("nan"), dtype=torch.bfloat16, device=device
+        )
+        compiled = compile_nvfp4_decode_tc(
+            m=m,
+            k=hidden_size,
+            inter=intermediate_size,
+            top_k=top_k,
+            num_experts=num_experts,
+            w13_layout="w13",
+            swiglu_limit=swiglu_limit,
+            fast_math=fast_math,
+        )
+        launch_nvfp4_decode_tc(
+            a=x,
+            topk_ids=topk_ids,
+            topk_weights=topk_weights,
+            w1_base=w1_fp4,
+            w1s_base=w1_s,
+            w2_base=w2_fp4,
+            w2s_base=w2_s,
+            w1_alphas=w1_alpha,
+            w2_alphas=w2_alpha,
+            a1_gscale=a1_gs,
+            a2_gscale=a2_gs,
+            scratch=scratch,
+            output=out,
+            num_experts=num_experts,
+            inter=intermediate_size,
+            w13_layout="w13",
+            swiglu_limit=swiglu_limit,
+            fast_math=fast_math,
+            compiled=compiled,
+        )
+        torch.cuda.synchronize(device)
+        return (
+            scratch[off_fp4 : off_fp4 + sz_fp4].clone(),
+            scratch[off_sf : off_sf + sz_sf].clone(),
+            out.clone(),
+            compiled,
+        )
+
+    fp4_pdl1, sf_pdl1, out_pdl1, compiled_pdl1 = _run_with_pdl("1")
+    fp4_pdl0, sf_pdl0, out_pdl0, _ = _run_with_pdl("0")
+
+    assert torch.equal(fp4_pdl1, fp4_pdl0)
+    assert torch.equal(sf_pdl1, sf_pdl0)
+    assert torch.isfinite(out_pdl1).all()
+    assert torch.isfinite(out_pdl0).all()
+    assert torch.count_nonzero(out_pdl1[-1]) == 0
+    assert torch.count_nonzero(out_pdl0[-1]) == 0
+    assert _cos(out_pdl1[:-1], out_pdl0[:-1]) >= 0.9999
+
+    # Poisoned CUDA-graph replay with early PDL enabled
+    monkeypatch.setenv("B12X_SM120_CONSUMER_PDL", "1")
+    scratch_g = torch.zeros((snbytes,), dtype=torch.uint8, device=device)
+    out_g = torch.empty((m, hidden_size), dtype=torch.bfloat16, device=device)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        launch_nvfp4_decode_tc(
+            a=x,
+            topk_ids=topk_ids,
+            topk_weights=topk_weights,
+            w1_base=w1_fp4,
+            w1s_base=w1_s,
+            w2_base=w2_fp4,
+            w2s_base=w2_s,
+            w1_alphas=w1_alpha,
+            w2_alphas=w2_alpha,
+            a1_gscale=a1_gs,
+            a2_gscale=a2_gs,
+            scratch=scratch_g,
+            output=out_g,
+            num_experts=num_experts,
+            inter=intermediate_size,
+            w13_layout="w13",
+            swiglu_limit=swiglu_limit,
+            fast_math=fast_math,
+            compiled=compiled_pdl1,
+        )
+    for _ in range(2):
+        out_g.fill_(float("nan"))
+        graph.replay()
+        torch.cuda.synchronize(device)
+        assert torch.isfinite(out_g).all()
+        assert torch.count_nonzero(out_g[-1]) == 0
+        assert _cos(out_g[:-1], out_pdl0[:-1]) >= 0.9999
+    del graph
