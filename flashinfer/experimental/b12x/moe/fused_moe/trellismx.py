@@ -892,6 +892,7 @@ class TrellisMxWeights:
     intermediate_scales: ScaleFactors
     output_scales: ScaleFactors
     expert_sign_patterns: torch.Tensor
+    alphabet: str = ALPHABET
 
     def __post_init__(self) -> None:
         for name in ("w13", "w2"):
@@ -905,6 +906,11 @@ class TrellisMxWeights:
                 )
         if not isinstance(self.expert_sign_patterns, torch.Tensor):
             raise TypeError("TrellisMxWeights.expert_sign_patterns must be a tensor")
+        if self.alphabet not in SUPPORTED_ALPHABETS:
+            raise ValueError(
+                f"TrellisMxWeights.alphabet must be one of {sorted(SUPPORTED_ALPHABETS)!r}; "
+                f"got {self.alphabet!r}"
+            )
 
 
 @dataclass(frozen=True)
@@ -921,6 +927,14 @@ class TrellisMxPerExpertWeights:
     intermediate_scales: ScaleFactors
     output_scales: ScaleFactors
     expert_sign_patterns: torch.Tensor
+    alphabet: str = ALPHABET
+
+    def __post_init__(self) -> None:
+        if self.alphabet not in SUPPORTED_ALPHABETS:
+            raise ValueError(
+                "TrellisMxPerExpertWeights.alphabet must be one of "
+                f"{sorted(SUPPORTED_ALPHABETS)!r}; got {self.alphabet!r}"
+            )
 
 
 def _require(
@@ -1307,6 +1321,7 @@ def build_trellismx_weights(
             ),
             output_scales=ScaleFactors(tensors["down_svh_fp16"]),
             expert_sign_patterns=signs,
+            alphabet=meta.alphabet,
         )
     return TrellisMxWeights(
         w13=tensors["w13_trellis"],
@@ -1319,6 +1334,7 @@ def build_trellismx_weights(
         ),
         output_scales=ScaleFactors(tensors["down_svh_fp16"]),
         expert_sign_patterns=signs,
+        alphabet=meta.alphabet,
     )
 
 

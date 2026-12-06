@@ -419,7 +419,6 @@ class P8SmallMPhase2Kernel(P8W4A8MaterializedPhase2Kernel):
                                 tr_ib,
                                 tr_s2,
                                 rate_code,
-                                self.trellis_tile_u32 >= 32,
                                 alphabet=self.trellis_alphabet,
                             )
                         else:

@@ -442,6 +442,7 @@ class MoEDynamicKernelBackend:
                 "staging dtype of the coupled intermediate boundary"
             )
         self.trellis_codebook = normalize_w4a8_arm_codebook(trellis_codebook)
+        self.trellis_alphabet = "e4m3"
         if self.trellis_codebook != LUT_E4M3 and not self.w4a8_trellis:
             raise ValueError(
                 f"trellis_codebook={self.trellis_codebook!r} requires "
@@ -617,18 +618,20 @@ class MoEDynamicKernelBackend:
             and not self.direct_routing
             # The caller's operand buffers are indexed by TOKEN row, which is
             # what token_map holds when the scatter stores token indices.
-            # deterministic_output stores routed-pair indices instead and the
-            # gather's /num_topk recovery does not reproduce the token row in
-            # this arm (measured: mixed M=8, cos -0.015 vs 0.9996), so refuse
-            # it rather than run it wrong.
+            # deterministic_output and raw_routes store routed-pair indices
+            # instead and the gather's /num_topk recovery does not reproduce
+            # the token row in this arm (measured: mixed M=8, cos -0.015 vs
+            # 0.9996), so refuse them rather than run wrong.
             and not deterministic_output
+            and not raw_routes
         ):
             raise ValueError(
                 "trellis_pre_quantized_a requires quant_recipe='w4a8_trellis', "
                 "trellis_codebook='procedural_npk', "
-                "materialize_intermediate=False, w4a8_n64_repacked=False and "
-                "direct_routing=False and deterministic_output=False (the "
-                "monolithic arm that gathers FC1 A through token_map)"
+                "materialize_intermediate=False, w4a8_n64_repacked=False, "
+                "direct_routing=False, deterministic_output=False, and "
+                "raw_routes=False (the monolithic arm that gathers FC1 A "
+                "through token_map)"
             )
         # Which phase kernels a P8 owner replaces. When both are owned, the
         # procedural-NPK split materialization is decoded by the P8 phase
@@ -6275,6 +6278,11 @@ class MoEDynamicKernelBackend:
                                                     self.trellis_bits,
                                                     trellis_lut_addr,
                                                     self.trellis_codebook,
+                                                    alphabet=getattr(
+                                                        self,
+                                                        "trellis_alphabet",
+                                                        "e4m3",
+                                                    ),
                                                 )
                                             )
                                             b_lo[_nt] = blo
@@ -6297,6 +6305,11 @@ class MoEDynamicKernelBackend:
                                                         self.trellis_bits,
                                                         trellis_lut_addr,
                                                         self.trellis_codebook,
+                                                        alphabet=getattr(
+                                                            self,
+                                                            "trellis_alphabet",
+                                                            "e4m3",
+                                                        ),
                                                     )
                                                 )
                                                 b_lo_u[_nt] = blo_u
@@ -8365,6 +8378,11 @@ class MoEDynamicKernelBackend:
                                                     self.trellis_bits,
                                                     trellis_lut_addr,
                                                     self.trellis_codebook,
+                                                    alphabet=getattr(
+                                                        self,
+                                                        "trellis_alphabet",
+                                                        "e4m3",
+                                                    ),
                                                 )
                                             )
                                             b_lo[_ot, _nt] = blo

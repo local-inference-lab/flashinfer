@@ -1123,6 +1123,11 @@ def attach_trellismx_p8_runtime(
         alphabet=runtime_alphabet,
     )
     _require(
+        getattr(record, "trellis_alphabet", "e4m3") == runtime_alphabet,
+        f"the P8 runtime's alphabet={runtime_alphabet!r} does not match the "
+        f"bundle's {getattr(record, 'trellis_alphabet', 'e4m3')!r}",
+    )
+    _require(
         torch.device(_attribute(runtime, "device")) == device,
         f"the P8 runtime lives on {_attribute(runtime, 'device')}, the bundle on {device}",
     )

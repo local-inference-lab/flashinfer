@@ -379,7 +379,8 @@ def main() -> None:
                     ends[idx].record()
                 torch.cuda.synchronize()
                 times_us = sorted(
-                    s.elapsed_time(e) * 1000.0 for s, e in zip(starts, ends)
+                    s.elapsed_time(e) * 1000.0
+                    for s, e in zip(starts, ends, strict=True)
                 )
                 median_us = times_us[len(times_us) // 2]
                 bench_str = f"  median_us={median_us:8.1f}"

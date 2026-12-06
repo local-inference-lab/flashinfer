@@ -121,7 +121,7 @@ GLM53_SERVING_OPTIONS = P8RuntimeOptions()
 #: releases: RP2 direct small-M decode (M<=16) with compact scale/input storage
 #: and grouped M32/M64 owners above M=16.
 GLM53_PER_EXPERT_SERVING_OPTIONS = replace(
-    P8RuntimeOptions(),
+    GLM53_SERVING_OPTIONS,
     compact_scale_storage=True,
     compact_input_storage=True,
 )
