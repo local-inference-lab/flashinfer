@@ -383,7 +383,6 @@ class MoEWeightPreparationPlan:
             )
             _validate_trellis_codebook_bits(codebook, bits)
             _validate_trellis_codebook_bits(codebook, fc2_bits)
-            object.__setattr__(self, "fc2_trellis_bits", fc2_bits)
             object.__setattr__(self, "trellis_codebook", codebook)
             tile_config = self.trellis_tile_config or (64, 256, 64, 256)
             tile_config = tuple(int(value) for value in tile_config)
@@ -514,6 +513,7 @@ class MoEWeightPreparationPlan:
             or self.trellis_rate_granularity is not None
             or self.trellis_pair_kinds is not None
             or self.intermediate_hadamard_blocks is not None
+            or self.trellis_shared_input_scales
         ):
             raise ValueError("trellis storage settings require a trellis source format")
         for name in ("num_experts", "hidden_size", "intermediate_size"):

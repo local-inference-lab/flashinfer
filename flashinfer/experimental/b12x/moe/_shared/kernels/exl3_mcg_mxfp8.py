@@ -27,7 +27,7 @@ from cutlass.cutlass_dsl import Int32
 import torch
 
 from b12x._lib.compiler import KernelCompileSpec, compile as b12x_compile
-from b12x._lib.scratch_layout import align_up
+from b12x._lib.scratch_layout import align_up, dtype_nbytes
 from b12x._lib.utils.device import current_cuda_stream
 from b12x.moe._shared.kernels.dynamic.kernel import MoEDynamicKernelBackend
 from b12x.moe._shared.kernels.w4a8_trellis_decode import _w4a8_had128_quad
@@ -264,7 +264,7 @@ def _ctrl_layout(
     def _add(name: str, count: int, dtype: torch.dtype) -> None:
         nonlocal off
         off = align_up(off, 16)
-        nbytes = int(count) * torch.empty((), dtype=dtype).element_size()
+        nbytes = int(count) * dtype_nbytes(dtype)
         fields[name] = (off, int(count), dtype)
         off += nbytes
 
@@ -356,13 +356,13 @@ def carve_exl3_mcg_mxfp8_buffers(
         phys_tiles=phys_tiles,
     )
     inter_bytes = rows_padded * (int(intermediate_size) + int(intermediate_size) // 32)
-    need = (
-        align_up(int(max_tokens) * int(hidden_size) * 2, _ALIGN)
-        + align_up(int(max_tokens) * int(hidden_size), _ALIGN)
-        + align_up(int(max_tokens) * (int(hidden_size) // 8), _ALIGN)
-        + align_up(inter_bytes, _ALIGN)
-        + ctrl_bytes
-        + _ALIGN
+    need = exl3_mcg_mxfp8_scratch_nbytes(
+        max_tokens=max_tokens,
+        num_experts=num_experts,
+        hidden_size=hidden_size,
+        intermediate_size=intermediate_size,
+        top_k=top_k,
+        tile_m=tile_m,
     )
     flat = scratch_u8.view(torch.uint8).reshape(-1)
     if flat.numel() < need:
@@ -390,7 +390,7 @@ def carve_exl3_mcg_mxfp8_buffers(
 
     views: dict[str, torch.Tensor] = {}
     for name, (foff, count, dtype) in ctrl_fields.items():
-        es = torch.empty((), dtype=dtype).element_size()
+        es = dtype_nbytes(dtype)
         views[name] = ctrl_zero_region[foff : foff + count * es].view(dtype)
 
     return Exl3McgMxfp8Buffers(
@@ -647,8 +647,10 @@ def run_exl3_mcg_mxfp8_prefill(
         raise TypeError(
             f"EXL3 MCG MXFP8 prefill requires a bfloat16 output buffer, got {output.dtype}"
         )
-    stream = current_cuda_stream() if stream is None else stream
     m = int(x.shape[0])
+    if m == 0:
+        return output
+    stream = current_cuda_stream() if stream is None else stream
     routed_rows = m * launches.top_k
     ids_cutlass = cutlass.Int32 if launches.ids_dtype == torch.int32 else cutlass.Int64
     ids_align = 4 if launches.ids_dtype == torch.int32 else 8
