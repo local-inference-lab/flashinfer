@@ -27,6 +27,7 @@ from cutlass.cutlass_dsl import Int32
 import torch
 
 from b12x._lib.compiler import KernelCompileSpec, compile as b12x_compile
+from b12x._lib.scratch_layout import align_up
 from b12x._lib.utils.device import current_cuda_stream
 from b12x.moe._shared.kernels.dynamic.kernel import MoEDynamicKernelBackend
 from b12x.moe._shared.kernels.w4a8_trellis_decode import _w4a8_had128_quad
@@ -35,10 +36,6 @@ EXL3_MCG_MXFP8_TILE_M = 64
 EXL3_MCG_MXFP8_TILE_N = 128
 EXL3_MCG_MXFP8_MIN_TOKENS = 256
 _ALIGN = 256
-
-
-def _align_up(n: int, align: int = _ALIGN) -> int:
-    return ((int(n) + align - 1) // align) * align
 
 
 def exl3_mcg_mxfp8_enabled() -> bool:
@@ -64,8 +61,11 @@ def exl3_mcg_mxfp8_eligible(
     collect_activation_amax: bool,
     deterministic_output: bool,
     dtype: torch.dtype,
+    enabled: bool | None = None,
 ) -> bool:
-    if not exl3_mcg_mxfp8_enabled():
+    if enabled is None:
+        enabled = exl3_mcg_mxfp8_enabled()
+    if not enabled:
         return False
     fc2 = trellis_bits if fc2_trellis_bits is None else fc2_trellis_bits
     return bool(
@@ -263,7 +263,7 @@ def _ctrl_layout(
 
     def _add(name: str, count: int, dtype: torch.dtype) -> None:
         nonlocal off
-        off = _align_up(off, 16)
+        off = align_up(off, 16)
         nbytes = int(count) * torch.empty((), dtype=dtype).element_size()
         fields[name] = (off, int(count), dtype)
         off += nbytes
@@ -294,7 +294,7 @@ def _ctrl_layout(
     _add("expert_tile_base", num_experts + 1, torch.int32)
     _add("token_map", rows_padded, torch.int32)
     _add("token_weights", rows_padded, torch.float32)
-    return _align_up(off, _ALIGN), fields
+    return align_up(off, _ALIGN), fields
 
 
 def exl3_mcg_mxfp8_scratch_nbytes(
@@ -320,11 +320,11 @@ def exl3_mcg_mxfp8_scratch_nbytes(
         phys_tiles=phys_tiles,
     )
     total = 0
-    total += _align_up(int(max_tokens) * int(hidden_size) * 2)
-    total += _align_up(int(max_tokens) * int(hidden_size))
-    total += _align_up(int(max_tokens) * (int(hidden_size) // 8))
-    total += _align_up(
-        rows_padded * (int(intermediate_size) + int(intermediate_size) // 32)
+    total += align_up(int(max_tokens) * int(hidden_size) * 2, _ALIGN)
+    total += align_up(int(max_tokens) * int(hidden_size), _ALIGN)
+    total += align_up(int(max_tokens) * (int(hidden_size) // 8), _ALIGN)
+    total += align_up(
+        rows_padded * (int(intermediate_size) + int(intermediate_size) // 32), _ALIGN
     )
     total += ctrl_bytes
     total += _ALIGN  # dummy_w13 / dummy_w2
@@ -355,13 +355,14 @@ def carve_exl3_mcg_mxfp8_buffers(
         max_tasks=max_tasks,
         phys_tiles=phys_tiles,
     )
-    need = exl3_mcg_mxfp8_scratch_nbytes(
-        max_tokens=max_tokens,
-        num_experts=num_experts,
-        hidden_size=hidden_size,
-        intermediate_size=intermediate_size,
-        top_k=top_k,
-        tile_m=tile_m,
+    inter_bytes = rows_padded * (int(intermediate_size) + int(intermediate_size) // 32)
+    need = (
+        align_up(int(max_tokens) * int(hidden_size) * 2, _ALIGN)
+        + align_up(int(max_tokens) * int(hidden_size), _ALIGN)
+        + align_up(int(max_tokens) * (int(hidden_size) // 8), _ALIGN)
+        + align_up(inter_bytes, _ALIGN)
+        + ctrl_bytes
+        + _ALIGN
     )
     flat = scratch_u8.view(torch.uint8).reshape(-1)
     if flat.numel() < need:
@@ -373,7 +374,7 @@ def carve_exl3_mcg_mxfp8_buffers(
 
     def _take(nbytes: int) -> torch.Tensor:
         nonlocal off
-        start = _align_up(off, _ALIGN)
+        start = align_up(off, _ALIGN)
         end = start + nbytes
         off = end
         return flat[start:end]
@@ -383,7 +384,6 @@ def carve_exl3_mcg_mxfp8_buffers(
     )
     packed_a = _take(int(max_tokens) * int(hidden_size))
     scale_flat = _take(int(max_tokens) * (int(hidden_size) // 8))
-    inter_bytes = rows_padded * (int(intermediate_size) + int(intermediate_size) // 32)
     intermediate_u32 = _take(inter_bytes).view(torch.int32)
     ctrl_zero_region = _take(ctrl_bytes)
     dummy = _take(64)
@@ -428,41 +428,6 @@ def carve_exl3_mcg_mxfp8_buffers(
     )
 
 
-def allocate_exl3_mcg_mxfp8_buffers(
-    *,
-    max_tokens: int,
-    num_experts: int,
-    hidden_size: int,
-    intermediate_size: int,
-    top_k: int,
-    device: torch.device,
-    tile_m: int = EXL3_MCG_MXFP8_TILE_M,
-) -> Exl3McgMxfp8Buffers:
-    nbytes = exl3_mcg_mxfp8_scratch_nbytes(
-        max_tokens=max_tokens,
-        num_experts=num_experts,
-        hidden_size=hidden_size,
-        intermediate_size=intermediate_size,
-        top_k=top_k,
-        tile_m=tile_m,
-    )
-    arena = torch.empty(nbytes, dtype=torch.uint8, device=device)
-    ones = torch.ones(num_experts, dtype=torch.float32, device=device)
-    return carve_exl3_mcg_mxfp8_buffers(
-        arena,
-        ones=ones,
-        max_tokens=max_tokens,
-        num_experts=num_experts,
-        hidden_size=hidden_size,
-        intermediate_size=intermediate_size,
-        top_k=top_k,
-        tile_m=tile_m,
-    )
-
-
-_COMPILE_CACHE: dict[tuple, Exl3McgMxfp8Launches] = {}
-
-
 def compile_exl3_mcg_mxfp8_prefill(
     *,
     num_experts: int,
@@ -476,12 +441,13 @@ def compile_exl3_mcg_mxfp8_prefill(
     ids_dtype: torch.dtype,
     device: torch.device,
     tile_m: int = EXL3_MCG_MXFP8_TILE_M,
+    reserve_sms: int = 0,
 ) -> Exl3McgMxfp8Launches:
     from cutlass.base_dsl.compiler import OptLevel
     from b12x.moe.fused_moe._impl import _DynamicMoEW4A8Launch
 
-
     sms = int(torch.cuda.get_device_properties(device).multi_processor_count)
+    mac = max(1, sms - int(reserve_sms))
     E, K, n = int(num_experts), int(hidden_size), int(intermediate_size)
     w1_n = 2 * n
     ids_cutlass = cutlass.Int32 if ids_dtype == torch.int32 else cutlass.Int64
@@ -622,7 +588,7 @@ def compile_exl3_mcg_mxfp8_prefill(
         broadcast_svh=bool(broadcast_svh),
         ids_dtype=ids_dtype,
         tile_m=int(tile_m),
-        mac=sms,
+        mac=mac,
     )
     return launches
 
@@ -637,6 +603,7 @@ def compile_exl3_mcg_mxfp8_matrix(
     fc2_bits: int,
     activation: str,
     device: torch.device,
+    reserve_sms: int = 0,
 ) -> tuple[tuple[torch.dtype, bool, Exl3McgMxfp8Launches], ...]:
     return tuple(
         (
@@ -653,6 +620,7 @@ def compile_exl3_mcg_mxfp8_matrix(
                 broadcast_svh=broadcast_svh,
                 ids_dtype=ids_dtype,
                 device=device,
+                reserve_sms=reserve_sms,
             ),
         )
         for ids_dtype in (torch.int32, torch.int64)
@@ -675,6 +643,10 @@ def run_exl3_mcg_mxfp8_prefill(
     output: torch.Tensor,
     stream: cuda.CUstream | None = None,
 ) -> torch.Tensor:
+    if output.dtype != torch.bfloat16:
+        raise TypeError(
+            f"EXL3 MCG MXFP8 prefill requires a bfloat16 output buffer, got {output.dtype}"
+        )
     stream = current_cuda_stream() if stream is None else stream
     m = int(x.shape[0])
     routed_rows = m * launches.top_k
@@ -697,7 +669,7 @@ def run_exl3_mcg_mxfp8_prefill(
     )
 
     # 2. Zero BF16 scatter target before Phase 2 coalesced red_add_global_v4_bf16x2
-    scatter_bf16 = output if output.dtype == torch.bfloat16 else buffers.x_rot[:m]
+    scatter_bf16 = output[:m]
     scatter_bf16.zero_()
 
     # 3. Route + MXFP8-A quant + Phase1 (FC1 + H128 + SiTU + H128 + MXFP8) + Phase2 (FC2 + H128*down_svh + scatter)
@@ -758,6 +730,4 @@ def run_exl3_mcg_mxfp8_prefill(
         _gptr(cutlass.Uint8, down_svh),
         _gptr(cutlass.Float16, intermediate_rotations),
     )
-    if scatter_bf16.data_ptr() != output.data_ptr():
-        output.copy_(scatter_bf16)
     return output

@@ -875,6 +875,8 @@ class TPMoEScratchCaps:
     reserve_sms: int = 0
     exl3_roofline: bool | None = None
     exl3_prefill_mode: str | None = None
+    exl3_mcg_mxfp8_prefill: bool | None = None
+    exl3_mcg_mxfp8_cap_w4a16: bool = False
     frozen: bool = True
 
     def __post_init__(self) -> None:
@@ -1149,6 +1151,7 @@ class TPMoEScratchPlan:
             and output_expert_map is None
             and activation_amax is None
             and output is not None
+            and output.dtype == torch.bfloat16
         ):
             _prepared_mcg = experts.representation_for("w4a16")
             if (
@@ -7575,6 +7578,7 @@ def plan_b12x_fp4_moe_weights(
     trellis_codebook: str | None = None,
     trellis_rate_granularity: str | None = None,
     trellis_pair_kinds: Sequence[str] | frozenset[str] | None = None,
+    trellis_shared_input_scales: bool = False,
     intermediate_hadamard_blocks: tuple[int, int] | None = None,
 ) -> MoEWeightPreparationPlan:
     """Plan the one canonical weight allocation used by selected recipes."""
@@ -7614,6 +7618,7 @@ def plan_b12x_fp4_moe_weights(
     return replace(
         result,
         csf_inline_scales=bool(csf_inline_scales),
+        trellis_shared_input_scales=bool(trellis_shared_input_scales),
     )
 
 
@@ -9340,7 +9345,10 @@ def plan_tp_moe_arena_layout(
             w4a16_prefill_fused_sum=w4a16_prefill_fused_sum,
             trellis_bits=weight_plan.trellis_bits or 3,
             fc2_trellis_bits=weight_plan.fc2_trellis_bits,
-            trellis_tile_config=weight_plan.trellis_tile_config,
+            trellis_tile_config=(
+                plan.decode_config.w4a16_tile_config
+                or weight_plan.trellis_tile_config
+            ),
             trellis_pair_kinds=weight_plan.trellis_pair_kinds,
             trellis_codebook=_derive_trellis_codebook(
                 weight_plan.source_format, weight_plan.trellis_codebook
@@ -10218,9 +10226,54 @@ def _plan_tp_moe_arena_layout_from_caps(
     )
 
 
+def _exl3_mcg_mxfp8_plan_eligible(
+    caps: TPMoEScratchCaps,
+    core_plan: _TPCoreWorkspacePlan,
+    *,
+    activation: str,
+    full_capacity_tokens: int,
+) -> bool:
+    if core_plan.device.type != "cuda":
+        return False
+    if (
+        caps.route_num_experts is not None
+        and caps.route_num_experts != 0
+        and caps.route_num_experts != core_plan.weight_E
+    ):
+        return False
+    from b12x.moe._shared.kernels.exl3_mcg_mxfp8 import exl3_mcg_mxfp8_eligible
+
+    return exl3_mcg_mxfp8_eligible(
+        quant_mode=caps.quant_mode,
+        full_rotation=core_plan.full_rotation,
+        trellis_codebook=core_plan.trellis_codebook,
+        intermediate_hadamard=core_plan.intermediate_hadamard,
+        projection_mixed_trellis=core_plan.projection_mixed_trellis,
+        trellis_pair_kinds=core_plan.trellis_pair_kinds,
+        trellis_bits=core_plan.trellis_bits,
+        fc2_trellis_bits=core_plan.fc2_trellis_bits,
+        activation=activation,
+        hidden_size=core_plan.k,
+        intermediate_size=core_plan.n,
+        capacity_tokens=full_capacity_tokens,
+        raw_routes=caps.output_layout == "routes",
+        apply_router_weight_on_input=caps.apply_router_weight_on_input,
+        collect_activation_amax=caps.collect_activation_amax,
+        deterministic_output=core_plan.deterministic_output,
+        dtype=core_plan.dtype,
+        enabled=caps.exl3_mcg_mxfp8_prefill,
+    )
+
+
 def tp_moe_required_nbytes(caps: TPMoEScratchCaps) -> int:
     """Return the planned arena bytes without compiling launches or retaining storage."""
+    if caps.source_format != "b12x_trellis" or caps.quant_mode != "w4a16":
+        return _plan_tp_moe_arena_layout_from_caps(
+            caps,
+            deterministic_output=caps.deterministic_output,
+        ).total_nbytes
     return plan_tp_moe_scratch(caps, prewarm_launches=False).scratch_specs()[0].nbytes
+
 
 def plan_tp_moe_scratch(
     caps: TPMoEScratchCaps,
@@ -10228,238 +10281,157 @@ def plan_tp_moe_scratch(
     prewarm_launches: bool = True,
 ) -> TPMoEScratchPlan:
     deterministic_output = caps.deterministic_output
-    layout = _plan_tp_moe_arena_layout_from_caps(
-        caps,
-        deterministic_output=deterministic_output,
-    )
-    full_capacity_tokens = max(layout.core_token_counts or (int(caps.max_tokens),))
-    capacity_tokens = full_capacity_tokens
-    launch_plan = plan_tp_moe_execution(
-        num_tokens=capacity_tokens,
-        num_topk=caps.num_topk,
-        device=caps.device,
-        weight_plan=caps.weight_plan,
-        quant_mode=caps.quant_mode,
-        swiglu_limit=caps.swiglu_limit,
-        swiglu_clamp_after_silu=caps.swiglu_clamp_after_silu,
-        swiglu_alpha=caps.swiglu_alpha,
-        swiglu_beta=caps.swiglu_beta,
-        apply_router_weight_on_input=caps.apply_router_weight_on_input,
-        deterministic_output=deterministic_output,
-        decode_config=caps.decode_config,
-        reserve_sms=caps.reserve_sms,
-    )
-    resolved_block_size_m = _resolve_trellis_route_block_size(caps)
-    core_workspace_plan = _plan_core_workspace(
-        launch_plan.implementation,
-        launch_plan.quant_mode,
-        launch_plan.state_E,
-        launch_plan.weight_E,
-        launch_plan.k,
-        launch_plan.n,
-        launch_plan.num_topk,
-        launch_plan.device,
-        launch_plan.dtype,
-        routed_rows=launch_plan.routed_rows,
-        max_rows=launch_plan.max_rows,
-        activation=launch_plan.activation,
-        dynamic_physical_tiles=launch_plan.dynamic_physical_tiles,
-        dynamic_task_capacity=launch_plan.dynamic_task_capacity,
-        dynamic_tile_m=launch_plan.execution.tile_m,
-        dynamic_tile_n=launch_plan.execution.tile_n,
-        dynamic_route_mode=launch_plan.decode_config.dynamic_route_mode,
-        nvfp4_materialize_intermediate=launch_plan.decode_config.nvfp4_materialize_intermediate,
-        nvfp4_decode_tc=launch_plan.decode_config.nvfp4_decode_tc,
-        source_format=caps.source_format,
-        w13_layout=caps.w13_layout,
-        w4a16_weight_layout=caps.w4a16_weight_layout,
-        w4a16_scale_format=caps.w4a16_scale_format,
-        route_num_experts=caps.route_num_experts,
-        w4a16_block_size_m=resolved_block_size_m,
-        w4a16_prefill_fused_sum=caps.w4a16_prefill_fused_sum,
-        trellis_bits=caps.weight_plan.trellis_bits or 3,
-        fc2_trellis_bits=caps.weight_plan.fc2_trellis_bits,
-        trellis_tile_config=(
-            caps.decode_config.w4a16_tile_config
-            or caps.weight_plan.trellis_tile_config
-        ),
-        trellis_pair_kinds=caps.weight_plan.trellis_pair_kinds,
-        trellis_codebook=_derive_trellis_codebook(
-            caps.weight_plan.source_format, caps.weight_plan.trellis_codebook
-        ),
-        intermediate_hadamard=caps.weight_plan.intermediate_hadamard,
-        projection_mixed_trellis=_uses_projection_mixed_trellis(caps.weight_plan),
-        exl3_roofline=caps.exl3_roofline,
-        exl3_prefill_mode=caps.exl3_prefill_mode,
-        w4a16_fast_math=caps.w4a16_fast_math,
-        w4a16_a4_prefill_terms=(
-            caps.w4a16_a4_prefill_terms if caps.w4a16_a4_prefill_enabled else None
-        ),
-        apply_router_weight_on_input=caps.apply_router_weight_on_input,
-        collect_activation_amax=caps.collect_activation_amax,
-        deterministic_output=launch_plan.deterministic_output,
-        raw_routes=caps.output_layout == "routes",
-        swiglu_limit=launch_plan.swiglu_limit,
-        swiglu_clamp_after_silu=launch_plan.swiglu_clamp_after_silu,
-        swiglu_alpha=launch_plan.swiglu_alpha,
-        swiglu_beta=launch_plan.swiglu_beta,
-    )
-    from b12x.moe._shared.kernels.exl3_mcg_mxfp8 import (
-        exl3_mcg_mxfp8_eligible,
-        exl3_mcg_mxfp8_scratch_nbytes,
-    )
 
-    _mcg_prefill_eligible = (
-        core_workspace_plan.device.type == "cuda"
-        and (caps.route_num_experts is None or caps.route_num_experts == 0 or caps.route_num_experts == core_workspace_plan.weight_E)
-        and exl3_mcg_mxfp8_eligible(
-            quant_mode=caps.quant_mode,
-            full_rotation=core_workspace_plan.full_rotation,
-            trellis_codebook=core_workspace_plan.trellis_codebook,
-            intermediate_hadamard=core_workspace_plan.intermediate_hadamard,
-            projection_mixed_trellis=core_workspace_plan.projection_mixed_trellis,
-            trellis_pair_kinds=core_workspace_plan.trellis_pair_kinds,
-            trellis_bits=core_workspace_plan.trellis_bits,
-            fc2_trellis_bits=core_workspace_plan.fc2_trellis_bits,
-            activation=launch_plan.activation,
-            hidden_size=core_workspace_plan.k,
-            intermediate_size=core_workspace_plan.n,
-            capacity_tokens=full_capacity_tokens,
-            raw_routes=caps.output_layout == "routes",
-            apply_router_weight_on_input=caps.apply_router_weight_on_input,
-            collect_activation_amax=caps.collect_activation_amax,
-            deterministic_output=launch_plan.deterministic_output,
-            dtype=core_workspace_plan.dtype,
+    def _lower_scratch_plans(plan_caps: TPMoEScratchCaps):
+        plan_layout = _plan_tp_moe_arena_layout_from_caps(
+            plan_caps,
+            deterministic_output=deterministic_output,
         )
+        plan_capacity_tokens = max(
+            plan_layout.core_token_counts or (int(plan_caps.max_tokens),)
+        )
+        plan_launch = plan_tp_moe_execution(
+            num_tokens=plan_capacity_tokens,
+            num_topk=plan_caps.num_topk,
+            device=plan_caps.device,
+            weight_plan=plan_caps.weight_plan,
+            quant_mode=plan_caps.quant_mode,
+            swiglu_limit=plan_caps.swiglu_limit,
+            swiglu_clamp_after_silu=plan_caps.swiglu_clamp_after_silu,
+            swiglu_alpha=plan_caps.swiglu_alpha,
+            swiglu_beta=plan_caps.swiglu_beta,
+            apply_router_weight_on_input=plan_caps.apply_router_weight_on_input,
+            deterministic_output=deterministic_output,
+            decode_config=plan_caps.decode_config,
+            reserve_sms=plan_caps.reserve_sms,
+        )
+        plan_block_size_m = _resolve_trellis_route_block_size(plan_caps)
+        plan_core = _plan_core_workspace(
+            plan_launch.implementation,
+            plan_launch.quant_mode,
+            plan_launch.state_E,
+            plan_launch.weight_E,
+            plan_launch.k,
+            plan_launch.n,
+            plan_launch.num_topk,
+            plan_launch.device,
+            plan_launch.dtype,
+            routed_rows=plan_launch.routed_rows,
+            max_rows=plan_launch.max_rows,
+            activation=plan_launch.activation,
+            dynamic_physical_tiles=plan_launch.dynamic_physical_tiles,
+            dynamic_task_capacity=plan_launch.dynamic_task_capacity,
+            dynamic_tile_m=plan_launch.execution.tile_m,
+            dynamic_tile_n=plan_launch.execution.tile_n,
+            dynamic_route_mode=plan_launch.decode_config.dynamic_route_mode,
+            nvfp4_materialize_intermediate=plan_launch.decode_config.nvfp4_materialize_intermediate,
+            nvfp4_decode_tc=plan_launch.decode_config.nvfp4_decode_tc,
+            source_format=plan_caps.source_format,
+            w13_layout=plan_caps.w13_layout,
+            w4a16_weight_layout=plan_caps.w4a16_weight_layout,
+            w4a16_scale_format=plan_caps.w4a16_scale_format,
+            route_num_experts=plan_caps.route_num_experts,
+            w4a16_block_size_m=plan_block_size_m,
+            w4a16_prefill_fused_sum=plan_caps.w4a16_prefill_fused_sum,
+            trellis_bits=plan_caps.weight_plan.trellis_bits or 3,
+            fc2_trellis_bits=plan_caps.weight_plan.fc2_trellis_bits,
+            trellis_tile_config=(
+                plan_caps.decode_config.w4a16_tile_config
+                or plan_caps.weight_plan.trellis_tile_config
+            ),
+            trellis_pair_kinds=plan_caps.weight_plan.trellis_pair_kinds,
+            trellis_codebook=_derive_trellis_codebook(
+                plan_caps.weight_plan.source_format,
+                plan_caps.weight_plan.trellis_codebook,
+            ),
+            intermediate_hadamard=plan_caps.weight_plan.intermediate_hadamard,
+            projection_mixed_trellis=_uses_projection_mixed_trellis(
+                plan_caps.weight_plan
+            ),
+            exl3_roofline=plan_caps.exl3_roofline,
+            exl3_prefill_mode=plan_caps.exl3_prefill_mode,
+            w4a16_fast_math=plan_caps.w4a16_fast_math,
+            w4a16_a4_prefill_terms=(
+                plan_caps.w4a16_a4_prefill_terms
+                if plan_caps.w4a16_a4_prefill_enabled
+                else None
+            ),
+            apply_router_weight_on_input=plan_caps.apply_router_weight_on_input,
+            collect_activation_amax=plan_caps.collect_activation_amax,
+            deterministic_output=plan_launch.deterministic_output,
+            raw_routes=plan_caps.output_layout == "routes",
+            swiglu_limit=plan_launch.swiglu_limit,
+            swiglu_clamp_after_silu=plan_launch.swiglu_clamp_after_silu,
+            swiglu_alpha=plan_launch.swiglu_alpha,
+            swiglu_beta=plan_launch.swiglu_beta,
+        )
+        return (
+            plan_layout,
+            plan_capacity_tokens,
+            plan_launch,
+            plan_block_size_m,
+            plan_core,
+        )
+
+    (
+        layout,
+        full_capacity_tokens,
+        launch_plan,
+        resolved_block_size_m,
+        core_workspace_plan,
+    ) = _lower_scratch_plans(caps)
+    capacity_tokens = full_capacity_tokens
+    w4a16_caps = caps
+    mcg_prefill_eligible = _exl3_mcg_mxfp8_plan_eligible(
+        caps,
+        core_workspace_plan,
+        activation=launch_plan.activation,
+        full_capacity_tokens=full_capacity_tokens,
     )
-    if _mcg_prefill_eligible and full_capacity_tokens >= 256:
-        _capped_counts = (
+    if (
+        mcg_prefill_eligible
+        and full_capacity_tokens >= 256
+        and caps.exl3_mcg_mxfp8_cap_w4a16
+        and caps.weight_plan.trellis_shared_input_scales
+    ):
+        capped_counts = (
             tuple(min(int(c), 255) for c in caps.core_token_counts)
             if caps.core_token_counts is not None
             else None
         )
-        _w4a16_caps = replace(
+        w4a16_caps = replace(
             caps,
             max_tokens=min(int(caps.max_tokens), 255),
-            core_token_counts=_capped_counts,
+            core_token_counts=capped_counts,
         )
-        layout = _plan_tp_moe_arena_layout_from_caps(
-            _w4a16_caps,
-            deterministic_output=deterministic_output,
-        )
-        capacity_tokens = max(layout.core_token_counts or (int(_w4a16_caps.max_tokens),))
-        launch_plan = plan_tp_moe_execution(
-            num_tokens=capacity_tokens,
-            num_topk=_w4a16_caps.num_topk,
-            device=_w4a16_caps.device,
-            weight_plan=_w4a16_caps.weight_plan,
-            quant_mode=_w4a16_caps.quant_mode,
-            swiglu_limit=_w4a16_caps.swiglu_limit,
-            swiglu_clamp_after_silu=_w4a16_caps.swiglu_clamp_after_silu,
-            swiglu_alpha=_w4a16_caps.swiglu_alpha,
-            swiglu_beta=_w4a16_caps.swiglu_beta,
-            apply_router_weight_on_input=_w4a16_caps.apply_router_weight_on_input,
-            deterministic_output=deterministic_output,
-            decode_config=_w4a16_caps.decode_config,
-            reserve_sms=_w4a16_caps.reserve_sms,
-        )
-        resolved_block_size_m = _resolve_trellis_route_block_size(_w4a16_caps)
-        core_workspace_plan = _plan_core_workspace(
-            launch_plan.implementation,
-            launch_plan.quant_mode,
-            launch_plan.state_E,
-            launch_plan.weight_E,
-            launch_plan.k,
-            launch_plan.n,
-            launch_plan.num_topk,
-            launch_plan.device,
-            launch_plan.dtype,
-            routed_rows=launch_plan.routed_rows,
-            max_rows=launch_plan.max_rows,
-            activation=launch_plan.activation,
-            dynamic_physical_tiles=launch_plan.dynamic_physical_tiles,
-            dynamic_task_capacity=launch_plan.dynamic_task_capacity,
-            dynamic_tile_m=launch_plan.execution.tile_m,
-            dynamic_tile_n=launch_plan.execution.tile_n,
-            dynamic_route_mode=launch_plan.decode_config.dynamic_route_mode,
-            nvfp4_materialize_intermediate=launch_plan.decode_config.nvfp4_materialize_intermediate,
-            source_format=_w4a16_caps.source_format,
-            w13_layout=_w4a16_caps.w13_layout,
-            w4a16_weight_layout=_w4a16_caps.w4a16_weight_layout,
-            w4a16_scale_format=_w4a16_caps.w4a16_scale_format,
-            route_num_experts=_w4a16_caps.route_num_experts,
-            w4a16_block_size_m=resolved_block_size_m,
-            w4a16_prefill_fused_sum=_w4a16_caps.w4a16_prefill_fused_sum,
-            trellis_bits=_w4a16_caps.weight_plan.trellis_bits or 3,
-            fc2_trellis_bits=_w4a16_caps.weight_plan.fc2_trellis_bits,
-            trellis_tile_config=(
-                _w4a16_caps.decode_config.w4a16_tile_config
-                or _w4a16_caps.weight_plan.trellis_tile_config
-            ),
-            trellis_pair_kinds=_w4a16_caps.weight_plan.trellis_pair_kinds,
-            trellis_codebook=_derive_trellis_codebook(
-                _w4a16_caps.weight_plan.source_format, _w4a16_caps.weight_plan.trellis_codebook
-            ),
-            intermediate_hadamard=_w4a16_caps.weight_plan.intermediate_hadamard,
-            projection_mixed_trellis=_uses_projection_mixed_trellis(_w4a16_caps.weight_plan),
-            exl3_roofline=_w4a16_caps.exl3_roofline,
-            exl3_prefill_mode=_w4a16_caps.exl3_prefill_mode,
-            w4a16_fast_math=_w4a16_caps.w4a16_fast_math,
-            w4a16_a4_prefill_terms=(
-                _w4a16_caps.w4a16_a4_prefill_terms if _w4a16_caps.w4a16_a4_prefill_enabled else None
-            ),
-            apply_router_weight_on_input=_w4a16_caps.apply_router_weight_on_input,
-            collect_activation_amax=_w4a16_caps.collect_activation_amax,
-            deterministic_output=launch_plan.deterministic_output,
-            raw_routes=_w4a16_caps.output_layout == "routes",
-            swiglu_limit=launch_plan.swiglu_limit,
-            swiglu_clamp_after_silu=launch_plan.swiglu_clamp_after_silu,
-            swiglu_alpha=launch_plan.swiglu_alpha,
-            swiglu_beta=launch_plan.swiglu_beta,
-        )
+        (
+            layout,
+            capacity_tokens,
+            launch_plan,
+            resolved_block_size_m,
+            core_workspace_plan,
+        ) = _lower_scratch_plans(w4a16_caps)
     if prewarm_launches:
         fused_launches, topk_sum_launches = _plan_full_rotation_w4a16_launches(
-            caps=caps,
+            caps=w4a16_caps,
             core_plan=core_workspace_plan,
             capacity_tokens=capacity_tokens,
         )
         mixed_trellis_launches = _plan_projection_mixed_trellis_launches(
-            caps=caps,
+            caps=w4a16_caps,
             core_plan=core_workspace_plan,
             capacity_tokens=capacity_tokens,
         )
         exl3_roofline_launches = _plan_exl3_roofline_launches(
-            caps=caps,
+            caps=w4a16_caps,
             core_plan=core_workspace_plan,
             capacity_tokens=capacity_tokens,
         )
-        from b12x.moe._shared.kernels.exl3_mcg_mxfp8 import (
-            compile_exl3_mcg_mxfp8_matrix,
-            exl3_mcg_mxfp8_eligible,
-        )
-
-        if (
-            core_workspace_plan.device.type == "cuda"
-            and exl3_mcg_mxfp8_eligible(
-                quant_mode=caps.quant_mode,
-                full_rotation=core_workspace_plan.full_rotation,
-                trellis_codebook=core_workspace_plan.trellis_codebook,
-                intermediate_hadamard=core_workspace_plan.intermediate_hadamard,
-                projection_mixed_trellis=core_workspace_plan.projection_mixed_trellis,
-                trellis_pair_kinds=core_workspace_plan.trellis_pair_kinds,
-                trellis_bits=core_workspace_plan.trellis_bits,
-                fc2_trellis_bits=core_workspace_plan.fc2_trellis_bits,
-                activation=launch_plan.activation,
-                hidden_size=core_workspace_plan.k,
-                intermediate_size=core_workspace_plan.n,
-                capacity_tokens=full_capacity_tokens,
-                raw_routes=caps.output_layout == "routes",
-                apply_router_weight_on_input=caps.apply_router_weight_on_input,
-                collect_activation_amax=caps.collect_activation_amax,
-                deterministic_output=launch_plan.deterministic_output,
-                dtype=core_workspace_plan.dtype,
+        if mcg_prefill_eligible:
+            from b12x.moe._shared.kernels.exl3_mcg_mxfp8 import (
+                compile_exl3_mcg_mxfp8_matrix,
             )
-        ):
+
             exl3_mcg_mxfp8_launches = compile_exl3_mcg_mxfp8_matrix(
                 num_experts=core_workspace_plan.weight_E,
                 hidden_size=core_workspace_plan.k,
@@ -10473,6 +10445,7 @@ def plan_tp_moe_scratch(
                 ),
                 activation=launch_plan.activation,
                 device=core_workspace_plan.device,
+                reserve_sms=caps.reserve_sms,
             )
         else:
             exl3_mcg_mxfp8_launches = ()
@@ -10507,41 +10480,21 @@ def plan_tp_moe_scratch(
             bucket_tokens=False,
         )
     _total_scratch_nbytes = layout.total_nbytes
-    if core_workspace_plan.device.type == "cuda":
+    if mcg_prefill_eligible:
         from b12x.moe._shared.kernels.exl3_mcg_mxfp8 import (
-            exl3_mcg_mxfp8_eligible,
             exl3_mcg_mxfp8_scratch_nbytes,
         )
 
-        if exl3_mcg_mxfp8_launches or exl3_mcg_mxfp8_eligible(
-            quant_mode=caps.quant_mode,
-            full_rotation=core_workspace_plan.full_rotation,
-            trellis_codebook=core_workspace_plan.trellis_codebook,
-            intermediate_hadamard=core_workspace_plan.intermediate_hadamard,
-            projection_mixed_trellis=core_workspace_plan.projection_mixed_trellis,
-            trellis_pair_kinds=core_workspace_plan.trellis_pair_kinds,
-            trellis_bits=core_workspace_plan.trellis_bits,
-            fc2_trellis_bits=core_workspace_plan.fc2_trellis_bits,
-            activation=launch_plan.activation,
-            hidden_size=core_workspace_plan.k,
-            intermediate_size=core_workspace_plan.n,
-            capacity_tokens=full_capacity_tokens,
-            raw_routes=caps.output_layout == "routes",
-            apply_router_weight_on_input=caps.apply_router_weight_on_input,
-            collect_activation_amax=caps.collect_activation_amax,
-            deterministic_output=launch_plan.deterministic_output,
-            dtype=core_workspace_plan.dtype,
-        ):
-            _total_scratch_nbytes = max(
-                _total_scratch_nbytes,
-                exl3_mcg_mxfp8_scratch_nbytes(
-                    max_tokens=full_capacity_tokens,
-                    num_experts=core_workspace_plan.weight_E,
-                    hidden_size=core_workspace_plan.k,
-                    intermediate_size=core_workspace_plan.n,
-                    top_k=core_workspace_plan.num_topk,
-                ),
-            )
+        _total_scratch_nbytes = max(
+            _total_scratch_nbytes,
+            exl3_mcg_mxfp8_scratch_nbytes(
+                max_tokens=full_capacity_tokens,
+                num_experts=core_workspace_plan.weight_E,
+                hidden_size=core_workspace_plan.k,
+                intermediate_size=core_workspace_plan.n,
+                top_k=core_workspace_plan.num_topk,
+            ),
+        )
     return TPMoEScratchPlan(
         caps=caps,
         layout=layout,
@@ -10716,7 +10669,7 @@ def _prewarm_w4a16_planned_launches(
                     prefill_fused_sum_fp32=build_prefill_fused_sum,
                     collect_activation_amax=collect_activation_amax,
                     trellis_bits=workspace.trellis_bits,
-                    fc2_trellis_bits=workspace.fc2_trellis_bits,
+                    fc2_trellis_bits=getattr(workspace, "fc2_trellis_bits", None),
                     trellis_codebook=workspace.trellis_codebook or LUT_E4M3,
                     fc1_trellis_pair_kind=_fc_trellis_pair_kind(workspace),
                     fc2_trellis_pair_kind=_fc_trellis_pair_kind(workspace),
@@ -10895,7 +10848,7 @@ def _prewarm_w4a16_planned_launches(
                         w13_layout=w13_layout,
                         collect_activation_amax=False,
                         trellis_bits=workspace.trellis_bits,
-                        fc2_trellis_bits=workspace.fc2_trellis_bits,
+                        fc2_trellis_bits=getattr(workspace, "fc2_trellis_bits", None),
                         fc1_trellis_pair_kind=_fc_trellis_pair_kind(workspace),
                         fc2_trellis_pair_kind=_fc_trellis_pair_kind(workspace),
                         force_tile_config=workspace.trellis_tile_config,
@@ -11129,7 +11082,10 @@ def materialize_tp_moe_arena_workspaces(
             w4a16_prefill_fused_sum=caps.w4a16_prefill_fused_sum,
             trellis_bits=weight_plan.trellis_bits or 3,
             fc2_trellis_bits=weight_plan.fc2_trellis_bits,
-            trellis_tile_config=weight_plan.trellis_tile_config,
+            trellis_tile_config=(
+                caps.decode_config.w4a16_tile_config
+                or weight_plan.trellis_tile_config
+            ),
             trellis_pair_kinds=weight_plan.trellis_pair_kinds,
             trellis_codebook=_derive_trellis_codebook(
                 weight_plan.source_format, weight_plan.trellis_codebook
@@ -11183,6 +11139,7 @@ def materialize_tp_moe_arena_workspaces(
                     not set(core_token_counts).issubset(existing.planned_token_counts)
                     or existing.trellis_bits != core_plan.trellis_bits
                     or existing.fc2_trellis_bits != core_plan.fc2_trellis_bits
+                    or existing.trellis_tile_config != core_plan.trellis_tile_config
                     or existing.intermediate_hadamard != core_plan.intermediate_hadamard
                     or existing.planned_apply_router_weight_on_input
                     != bool(apply_router_weight_on_input)
@@ -15217,17 +15174,44 @@ def b12x_moe_fp4(*, binding: TPMoEFP4Binding) -> torch.Tensor:
         )
 
         _prep = binding.experts.representation_for("w4a16")
+        w13 = _prep.w13 if _prep.w13.is_contiguous() else _prep.w13.contiguous()
+        w2 = _prep.w2 if _prep.w2.is_contiguous() else _prep.w2.contiguous()
+        gate_suh = (
+            _prep.gate_suh
+            if _prep.gate_suh.is_contiguous()
+            else _prep.gate_suh.contiguous()
+        )
+        intermediate_rotations = (
+            _prep.intermediate_rotations
+            if _prep.intermediate_rotations.is_contiguous()
+            else _prep.intermediate_rotations.contiguous()
+        )
+        down_svh = (
+            _prep.down_svh
+            if _prep.down_svh.is_contiguous()
+            else _prep.down_svh.contiguous()
+        )
+        topk_ids = (
+            binding.topk_ids
+            if binding.topk_ids.is_contiguous()
+            else binding.topk_ids.contiguous()
+        )
+        topk_weights = (
+            binding.topk_weights
+            if binding.topk_weights.is_contiguous()
+            else binding.topk_weights.contiguous()
+        )
         return run_exl3_mcg_mxfp8_prefill(
             binding.exl3_mcg_mxfp8_launches,
             binding.exl3_mcg_mxfp8_buffers,
             x=binding.a,
-            w13_flat=_prep.w13.contiguous().view(torch.int32).reshape(-1),
-            w2_flat=_prep.w2.contiguous().view(torch.int32).reshape(-1),
-            gate_suh=_prep.gate_suh.contiguous().reshape(-1),
-            intermediate_rotations=_prep.intermediate_rotations.contiguous().reshape(-1),
-            down_svh=_prep.down_svh.contiguous().reshape(-1),
-            topk_ids=binding.topk_ids.contiguous().reshape(-1),
-            topk_weights=binding.topk_weights.contiguous().reshape(-1),
+            w13_flat=w13.view(torch.int32).reshape(-1),
+            w2_flat=w2.view(torch.int32).reshape(-1),
+            gate_suh=gate_suh.reshape(-1),
+            intermediate_rotations=intermediate_rotations.reshape(-1),
+            down_svh=down_svh.reshape(-1),
+            topk_ids=topk_ids.reshape(-1),
+            topk_weights=topk_weights.reshape(-1),
             output=_require_binding_field(binding, "output"),
         )
     if binding.implementation == "exl3_roofline":

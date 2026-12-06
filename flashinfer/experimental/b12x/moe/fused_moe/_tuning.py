@@ -1143,7 +1143,7 @@ def _launch_parameter_space(query, device):
             isinstance(tp, tuple)
             and len(tp) >= 3
             and tp[2] == "lut_e4m3"
-            and tp[0] == 2
+            and 2 in (tp[0], tp[1] if tp[1] is not None else tp[0])
         )
         if not is_roofline_2b:
             tiles = tuple(

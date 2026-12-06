@@ -17,7 +17,7 @@ from ._impl import (
     prepare_b12x_trellis_v2_weights,
     prepare_b12x_iq2_xs_weights,
 )
-from .config import TrellisConfig
+from .config import ScaleGranularity, TrellisConfig
 from .source import PackedSource, TrellisSource, WeightSource
 from .trellis_layout import TrellisStaging
 from .weights import (
@@ -401,6 +401,10 @@ def plan_weights(
             if geometry.intermediate_size % 256 != 0
             else (64, 256, 64, 256)
         )
+        trellis_shared_input_scales = (
+            config.scale.input_scales.vectors is ScaleGranularity.PER_LAYER
+            and config.scale.input_scales.gains is ScaleGranularity.NONE
+        )
         raw_plan = plan_b12x_fp4_moe_weights(
             quant_modes=recipe,
             source_format="b12x_trellis",
@@ -417,6 +421,7 @@ def plan_weights(
             intermediate_hadamard=expert.kind == "intermediate_hadamard",
             trellis_codebook=config.codebook.value,
             trellis_rate_granularity=config.rate.granularity.value,
+            trellis_shared_input_scales=trellis_shared_input_scales,
             intermediate_hadamard_blocks=(
                 None
                 if expert.kind == "none"

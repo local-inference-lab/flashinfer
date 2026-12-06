@@ -312,6 +312,7 @@ class MoEWeightPreparationPlan:
     trellis_rate_granularity: str | None = None
     trellis_pair_kinds: frozenset[str] | None = None
     intermediate_hadamard_blocks: tuple[int, int] | None = None
+    trellis_shared_input_scales: bool = False
     csf_inline_scales: bool = False
 
     def __post_init__(self) -> None:
@@ -361,6 +362,7 @@ class MoEWeightPreparationPlan:
             )
             _validate_trellis_codebook_bits(codebook, bits)
             _validate_trellis_codebook_bits(codebook, fc2_bits)
+            object.__setattr__(self, "fc2_trellis_bits", fc2_bits)
             object.__setattr__(self, "trellis_codebook", codebook)
             tile_config = self.trellis_tile_config or (64, 256, 64, 256)
             tile_config = tuple(int(value) for value in tile_config)

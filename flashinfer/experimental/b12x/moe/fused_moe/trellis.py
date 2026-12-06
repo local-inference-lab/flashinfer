@@ -805,6 +805,11 @@ def prepare_trellis_weights(
 
     if isinstance(source, TrellisConfig):
         source = TrellisSource(config=source)
+    if source.fc2_uniform_bits not in (None, source.uniform_bits):
+        raise NotImplementedError(
+            "prepare_trellis_weights does not support asymmetric fc2_uniform_bits; "
+            "use NativeTrellisWeights"
+        )
     config = source.config
     codes = weights.codes
     if codes.dtype != torch.uint8:

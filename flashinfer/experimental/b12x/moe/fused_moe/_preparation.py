@@ -161,6 +161,7 @@ def _control_snapshot(
         _FP32_TOPK_WEIGHTS,
         _w4a16_small_m_occupancy,
     )
+    from b12x.moe._shared.kernels.exl3_mcg_mxfp8 import exl3_mcg_mxfp8_enabled
     from b12x.moe._shared.kernels.exl3_roofline_launch import (
         exl3_roofline_enabled,
         exl3_roofline_prefill_mode,
@@ -186,6 +187,7 @@ def _control_snapshot(
             "exl3_prefill_mode": exl3_roofline_prefill_mode()
             if roofline_on
             else "w2a16",
+            "exl3_mcg_mxfp8_prefill": exl3_mcg_mxfp8_enabled(),
             "trellis_decode_table": trellis_decode_table(),
             "w4a16_small_m_occupancy": (
                 int(w4a16_small_m_occupancy_override)
@@ -266,6 +268,19 @@ def _query(
         )
     has_nvfp4 = "nvfp4" in quant_modes
     has_dynamic = any(mode != "w4a16" for mode in quant_modes)
+    query_controls = controls
+    if plan.source_format == "b12x_trellis":
+        query_controls = FrozenMapping(
+            {
+                **controls.to_dict(),
+                "trellis_programs": (
+                    plan.trellis_bits,
+                    plan.fc2_trellis_bits,
+                    plan.trellis_codebook,
+                    plan.trellis_tile_config,
+                ),
+            }
+        )
     return MoeDecodeQuery(
         quant_mode=quant_mode,
         quant_modes=quant_modes,
@@ -298,7 +313,7 @@ def _query(
         w4a16_block_size_m=invocation.get("w4a16_block_size_m"),
         fast_math=bool(invocation.get("fast_math", True)),
         numerical_recipe=invocation.get("numerical_recipe"),
-        controls=controls,
+        controls=query_controls,
         shared_input_scales=(
             has_nvfp4 and experts._impl.can_share_input(input_scales_static=True)
         ),
@@ -437,6 +452,19 @@ def _lower_caps(
         ),
         exl3_roofline=bool(query.controls.get("exl3_roofline", True)),
         exl3_prefill_mode=str(query.controls.get("exl3_prefill_mode", "w2a16")),
+        exl3_mcg_mxfp8_prefill=bool(
+            query.controls.get("exl3_mcg_mxfp8_prefill", True)
+        ),
+        exl3_mcg_mxfp8_cap_w4a16=bool(
+            weight_plan.trellis_shared_input_scales
+            and query.io_dtype == "bfloat16"
+            and not query.collect_activation_amax
+            and (
+                query.route_num_experts is None
+                or query.route_num_experts == 0
+                or query.route_num_experts == query.num_experts
+            )
+        ),
         swiglu_beta=_decode_scalar(query.swiglu_beta),
         prequantized_input=query.prequantized_input,
         reserve_sms=query.reserve_sms,
@@ -1859,20 +1887,8 @@ def plan(
                         "deterministic_output": query.deterministic_output,
                     }
                 ),
-                "controls": controls,
+                "controls": query.controls,
                 **({"nvfp4_csf_programs": lsc_payload} if lsc_payload else {}),
-                **(
-                    {
-                        "trellis_programs": (
-                            experts.plan._impl.trellis_bits,
-                            experts.plan._impl.fc2_trellis_bits,
-                            experts.plan._impl.trellis_codebook,
-                            experts.plan._impl.trellis_tile_config,
-                        )
-                    }
-                    if experts.plan._impl.source_format == "b12x_trellis"
-                    else {}
-                ),
             }
         )
 
