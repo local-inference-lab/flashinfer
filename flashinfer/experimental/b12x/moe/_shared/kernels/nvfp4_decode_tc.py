@@ -1230,6 +1230,12 @@ class Nvfp4DecodeTcFc2:
                         )
 
 
+def _restore_nvfp4_decode_tc_bundle(
+    kernels, max_m: int, top_k: int, k: int, inter: int
+) -> "_Nvfp4DecodeTcBundle":
+    return _Nvfp4DecodeTcBundle(kernels, max_m=max_m, top_k=top_k, k=k, inter=inter)
+
+
 class _Nvfp4DecodeTcBundle(tuple):
     """Compiled 4-kernel NVFP4 decode TC bundle carrying compiled capacity metadata."""
 
@@ -1240,6 +1246,15 @@ class _Nvfp4DecodeTcBundle(tuple):
         obj.k = int(k)
         obj.inter = int(inter)
         return obj
+
+    def __reduce__(self):
+        return _restore_nvfp4_decode_tc_bundle, (
+            tuple(self),
+            self.max_m,
+            self.top_k,
+            self.k,
+            self.inter,
+        )
 
 
 _COMPILED_CACHE: dict[tuple[object, ...], _Nvfp4DecodeTcBundle] = {}

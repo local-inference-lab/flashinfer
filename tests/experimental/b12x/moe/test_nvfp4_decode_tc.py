@@ -1273,3 +1273,38 @@ def test_nvfp4_decode_tc_direct_pool_plan_session_sub_capacity_and_graph_replay(
         torch.cuda.synchronize(device)
         result.close()
         session.close()
+
+
+def test_nvfp4_decode_tc_bundle_pickle_and_copy_roundtrip():
+    import copy
+    import pickle
+
+    from b12x.moe._shared.kernels.nvfp4_decode_tc import _Nvfp4DecodeTcBundle
+
+    bundle = _Nvfp4DecodeTcBundle(
+        ("k_route", "k_fc1", "k_fc2", "k_epilogue"),
+        max_m=128,
+        top_k=8,
+        k=2560,
+        inter=512,
+    )
+    for protocol in range(pickle.HIGHEST_PROTOCOL + 1):
+        restored = pickle.loads(pickle.dumps(bundle, protocol=protocol))
+        assert isinstance(restored, _Nvfp4DecodeTcBundle)
+        assert tuple(restored) == ("k_route", "k_fc1", "k_fc2", "k_epilogue")
+        assert (restored.max_m, restored.top_k, restored.k, restored.inter) == (
+            128,
+            8,
+            2560,
+            512,
+        )
+
+    for copied in (copy.copy(bundle), copy.deepcopy(bundle)):
+        assert isinstance(copied, _Nvfp4DecodeTcBundle)
+        assert tuple(copied) == ("k_route", "k_fc1", "k_fc2", "k_epilogue")
+        assert (copied.max_m, copied.top_k, copied.k, copied.inter) == (
+            128,
+            8,
+            2560,
+            512,
+        )
