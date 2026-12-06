@@ -1534,7 +1534,9 @@ class DmaLaunchers:
         return program_keys(self.__b12x_dependencies__)
 
 
-def compile_launchers(*, world_size: int, wire_mode: str) -> DmaLaunchers:
+def compile_launchers(
+    *, world_size: int, wire_mode: str, include_add3: bool = False
+) -> DmaLaunchers:
     """Resolve the primitive programs reachable by declaration metadata."""
 
     if int(world_size) not in (2, 3, 4, 6, 8, 10, 16):
@@ -1548,7 +1550,7 @@ def compile_launchers(*, world_size: int, wire_mode: str) -> DmaLaunchers:
         wait_flag=_compiled_flag(True),
         add=tuple(_compiled_add(dtype) for dtype in _DTYPES),
         wait_add=tuple(_compiled_add(dtype, True) for dtype in _DTYPES),
-        add3=tuple(_compiled_add3(dtype) for dtype in _DTYPES),
+        add3=tuple(_compiled_add3(dtype) for dtype in _DTYPES) if include_add3 else (),
         quant=_compiled_quant(codec) if compressed else None,
         dequant_store=_compiled_dequant_store(codec) if compressed else None,
         dequant_accum=_compiled_dequant_accum(codec, int(world_size) - 1)

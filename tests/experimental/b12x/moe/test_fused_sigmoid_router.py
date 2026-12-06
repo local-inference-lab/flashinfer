@@ -14,7 +14,7 @@ def _require_cuda():
 
 
 @pytest.mark.parametrize("rows", [1, 2, 4, 5, 8, 16])
-@pytest.mark.parametrize("split_k", [4, 8])
+@pytest.mark.parametrize("split_k", [1, 4, 8])
 def test_fused_sigmoid_router_matches_reference(rows, split_k):
     _require_cuda()
     device = torch.device("cuda:0")

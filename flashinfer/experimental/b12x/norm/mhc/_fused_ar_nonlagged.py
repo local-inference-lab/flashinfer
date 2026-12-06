@@ -1374,6 +1374,12 @@ def compile_nonlagged_allreduce_mhc(
             raise ValueError(
                 f"shard_packs ({shard_packs}) must cover payload packs ({tokens * (hidden // 8)})"
             )
+        required_partials = tokens * NONLAGGED_AR_MHC_PARTIAL_COLS * splits
+        if partials.numel() < required_partials:
+            raise ValueError(
+                f"partials buffer requires at least {required_partials} elements "
+                f"(tokens={tokens}, splits={splits}), got {partials.numel()}"
+            )
         add_t = input_addend if has_addend else x
         for name, tensor in (
             ("x", x),

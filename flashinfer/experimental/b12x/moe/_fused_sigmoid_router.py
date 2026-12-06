@@ -14,6 +14,7 @@ replay, and signals PDL dependents.
 
 from __future__ import annotations
 
+import operator
 import os
 
 import cuda.bindings.driver as cuda
@@ -29,13 +30,16 @@ from b12x._lib.compiler import KernelCompileSpec, run_compiled
 from b12x._lib.compiler import compile as compile_kernel
 from b12x._lib.intrinsics.memory import (
     get_ptr_as_int64,
+    ld_global_cg_f32,
     ld_global_nc_v4_u32,
     ld_global_v4_u32,
 )
 from b12x._lib.intrinsics.mma import bf16_mma_m16n8k16_f32
+from b12x._lib.intrinsics.packed import f32_to_raw_bits
 from b12x._lib.intrinsics.reduction import warp_reduce
 from b12x._lib.utils.device import current_cuda_stream
 from b12x._lib.utils.pointers import make_ptr
+from b12x.comm.pcie._cute_intrinsics import redux_max_u32
 from b12x.gemm.bf16_gemv._tensor_core import (
     TC_K_MULTIPLE,
     TC_MAX_ROWS,
@@ -75,15 +79,13 @@ def _st_global_wb_f32(addr: Int64, val: Float32, *, loc=None, ip=None) -> None:
 
 
 @dsl_user_op
-def _ld_global_cg_f32(addr: Int64, *, loc=None, ip=None) -> Float32:
-    # Side-effecting L2-coherent load so cross-CTA logit reads cannot hoist
-    # above the arrival counter + sync_threads barrier.
-    return Float32(
+def _redux_max_s32(value: Int32, *, loc=None, ip=None) -> Int32:
+    return Int32(
         llvm.inline_asm(
-            T.f32(),
-            [Int64(addr).ir_value(loc=loc, ip=ip)],
-            "ld.global.cg.f32 $0, [$1];",
-            "=f,l",
+            T.i32(),
+            [Int32(value).ir_value(loc=loc, ip=ip)],
+            "redux.sync.max.s32 $0, $1, 0xffffffff;",
+            "=r,r",
             has_side_effects=True,
             is_align_stack=False,
             asm_dialect=llvm.AsmDialect.AD_ATT,
@@ -93,67 +95,12 @@ def _ld_global_cg_f32(addr: Int64, *, loc=None, ip=None) -> Float32:
     )
 
 
-@dsl_user_op
-def _f32_to_u32(value: Float32, *, loc=None, ip=None) -> Uint32:
-    return Uint32(
-        llvm.inline_asm(
-            T.i32(),
-            [Float32(value).ir_value(loc=loc, ip=ip)],
-            "mov.b32 $0, $1;",
-            "=r,f",
-            has_side_effects=False,
-            is_align_stack=False,
-            asm_dialect=llvm.AsmDialect.AD_ATT,
-            loc=loc,
-            ip=ip,
-        )
-    )
-
-
-@dsl_user_op
-def _redux_max_u32(value: Uint32, *, loc=None, ip=None) -> Uint32:
-    return Uint32(
-        llvm.inline_asm(
-            T.i32(),
-            [Uint32(value).ir_value(loc=loc, ip=ip)],
-            "redux.sync.max.u32 $0, $1, 0xffffffff;",
-            "=r,r",
-            has_side_effects=False,
-            is_align_stack=False,
-            asm_dialect=llvm.AsmDialect.AD_ATT,
-            loc=loc,
-            ip=ip,
-        )
-    )
-
-
-@dsl_user_op
-def _redux_max_s32(value: Int32, *, loc=None, ip=None) -> Int32:
-    return Int32(
-        llvm.inline_asm(
-            T.i32(),
-            [Int32(value).ir_value(loc=loc, ip=ip)],
-            "redux.sync.max.s32 $0, $1, 0xffffffff;",
-            "=r,r",
-            has_side_effects=False,
-            is_align_stack=False,
-            asm_dialect=llvm.AsmDialect.AD_ATT,
-            loc=loc,
-            ip=ip,
-        )
-    )
-
-
-def _sum(a, b):
-    return a + b
-
-
 @cute.jit
 def _order_key_f32(value: Float32) -> Uint32:
     # Map IEEE-754 float32 bits (with -0.0 canonicalized to +0.0) to a
     # strictly order-preserving unsigned 32-bit integer key.
     clean = value + Float32(0.0)
-    bits = _f32_to_u32(clean)
+    bits = f32_to_raw_bits(clean)
     key = bits | Uint32(0x80000000)
     if (bits & Uint32(0x80000000)) != Uint32(0):
         key = bits ^ Uint32(0xFFFFFFFF)
@@ -522,7 +469,7 @@ class FusedTensorCoreSigmoidRouterKernel:
                 if row < rows:
                     row_base = logits_base + Int64(row) * logits_stride * Int64(4)
                     raw = [
-                        _ld_global_cg_f32(
+                        ld_global_cg_f32(
                             row_base + Int64(g * 32 + lane) * Int64(4)
                         )
                         for g in range(groups)
@@ -549,7 +496,7 @@ class FusedTensorCoreSigmoidRouterKernel:
                                 best_key = k_val
                                 best_id = eid
 
-                        warp_key = _redux_max_u32(best_key)
+                        warp_key = redux_max_u32(best_key)
                         tie_id = best_id if best_key == warp_key else Int32(-1)
                         win_id = _redux_max_s32(tie_id)
 
@@ -575,7 +522,7 @@ class FusedTensorCoreSigmoidRouterKernel:
                         contrib = (
                             chosen_score if lane < Int32(self.top_k) else Float32(0.0)
                         )
-                        denom = warp_reduce(contrib, _sum) + Float32(1e-20)
+                        denom = warp_reduce(contrib, operator.add) + Float32(1e-20)
                         chosen_weight = (chosen_score / denom) * Float32(
                             self.routed_scaling_factor
                         )

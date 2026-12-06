@@ -578,6 +578,10 @@ class _PrepareKernel:
         self.is_gdn = bool(is_gdn)
         self.tiles_capacity = int(tiles_capacity)
         self.window_tiles = int(window_tiles)
+        if not 1 <= self.window_tiles <= 65535:
+            raise ValueError(
+                f"delta prefill prepare grid.y requires 1 <= window_tiles <= 65535, got {self.window_tiles}"
+            )
         self.qk_l2norm = bool(qk_l2norm)
         self.a_log_type = a_log_type
         self.dt_bias_type = dt_bias_type

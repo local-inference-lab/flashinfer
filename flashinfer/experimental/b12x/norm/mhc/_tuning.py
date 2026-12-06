@@ -207,7 +207,7 @@ def _default_config(query, device):
         ):
             return _fused_config(query)
         if not query.lagged_mix and query.max_tokens >= _TF32_MIN_TOKENS:
-            tile_m = 64 if query.max_tokens >= 256 else 32 if query.max_tokens >= 128 else 16
+            tile_m = _fused_tile_m_choices(query.max_tokens)[-1]
             return _fused_config(query, tile_m=tile_m)
     config = _projection_default_config(query, device)
     threshold = int(query.controls.get("B12X_MHC_PREFILL_MIN_TOKENS", "96"))
@@ -333,6 +333,14 @@ def _fused_eligible(query):
     return query.operation == "post_pre" or (
         query.operation == "pre" and query.expanded_residual
     )
+
+
+def _fused_tile_m_choices(max_tokens: int) -> tuple[int, ...]:
+    if max_tokens < 128:
+        return (16,)
+    if max_tokens < 256:
+        return (16, 32)
+    return (16, 32, 64)
 
 
 def _fused_k_splits_candidates(query):
@@ -464,13 +472,7 @@ def _tuning_parameters(query: MhcQuery, device: DeviceIdentity | None):
     partials = query.controls.get("B12X_MHC_PARTIALS_PER_CTA")
     values = {
         "backend": backends,
-        "fused_tile_m": (
-            (16,)
-            if query.max_tokens < 128
-            else (16, 32)
-            if query.max_tokens < 256
-            else (16, 32, 64)
-        ),
+        "fused_tile_m": _fused_tile_m_choices(query.max_tokens),
         "fused_k_splits": _fused_k_splits_candidates(query),
         "lagged_prepare": (False, True) if query.lagged_mix else (False,),
         "partials_per_cta": (int(partials),)

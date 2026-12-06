@@ -27,7 +27,11 @@ from b12x.preparation.types import Plan, require_prepared
 
 from ._dma_kernels import DmaKernels, supports_stream_mem_ops
 from ._cuda_ipc import CudaRTLibrary
-from .pcie_oneshot import PCIeOneshotAllReduce, _normalize_device
+from .pcie_oneshot import (
+    PCIeOneshotAllReduce,
+    _broadcast_gather_object,
+    _normalize_device,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -216,21 +220,52 @@ def _align_up(value: int, alignment: int) -> int:
     return (value + alignment - 1) // alignment * alignment
 
 
+def _parse_memop_sync_env() -> bool:
+    """Parse ``B12X_PCIE_DMA_MEMOP_SYNC`` without querying device capabilities."""
+    raw = os.getenv("B12X_PCIE_DMA_MEMOP_SYNC", "0").strip().lower()
+    if raw in ("0", "false", "off", "no"):
+        return False
+    if raw not in ("1", "true", "on", "yes"):
+        raise ValueError(f"unrecognized B12X_PCIE_DMA_MEMOP_SYNC value: {raw!r}")
+    return True
+
+
 def _env_memop_sync(device_ordinal: int) -> bool:
     """Return True when zero-SM ``cuStreamBatchMemOp`` flag sync is enabled and supported.
 
     Defaults to off because system-scope stream-memop barriers and per-hop 4-byte CE
     flag copies regress TP4 ring ``all_reduce`` / ``reduce_scatter`` and large-chunk
     ``all_gather`` compared with the dedicated ``flag_stream`` SM counter path. Opt in
-    with ``B12X_PCIE_DMA_MEMOP_SYNC=1`` for zero-SM overlapped small/medium ``all_gather``
-    or asymmetric ``x8_rank`` bypass paths.
+    with ``B12X_PCIE_DMA_MEMOP_SYNC=1`` for zero-SM overlapped small/medium ``all_gather``.
     """
-    raw = os.getenv("B12X_PCIE_DMA_MEMOP_SYNC", "0").strip().lower()
-    if raw in ("0", "false", "off", "no"):
-        return False
-    if raw not in ("1", "true", "on", "yes"):
-        raise ValueError(f"unrecognized B12X_PCIE_DMA_MEMOP_SYNC value: {raw!r}")
-    return supports_stream_mem_ops(device_ordinal)
+    return _parse_memop_sync_env() and supports_stream_mem_ops(device_ordinal)
+
+
+def _negotiate_memop_sync(
+    exchange_group: ProcessGroup, device_ordinal: int, fp8_mode: str
+) -> bool:
+    """Negotiate uniform stream-memop flag sync across all ranks in ``exchange_group``.
+
+    All ranks must agree on ``B12X_PCIE_DMA_MEMOP_SYNC``; mismatched settings raise
+    ``RuntimeError`` instead of mixing incompatible flag protocols. When all ranks
+    opt in, stream-memop sync activates only if every rank reports hardware support
+    and ``fp8_mode`` uses ring transport rather than all-to-all.
+    """
+    local_env = _parse_memop_sync_env()
+    local_hw = bool(supports_stream_mem_ops(device_ordinal)) if local_env else False
+    gathered = _broadcast_gather_object((local_env, local_hw), exchange_group)
+    env_flags = [bool(env) for env, _ in gathered]
+    hw_flags = [bool(hw) for _, hw in gathered]
+    if len(set(env_flags)) > 1:
+        raise RuntimeError(
+            "B12X_PCIE_DMA_MEMOP_SYNC must match across all PCIe DMA ranks, "
+            f"got per-rank settings {env_flags}"
+        )
+    return (
+        all(env_flags)
+        and all(hw_flags)
+        and fp8_mode not in ("a2a", "i8_a2a", "mx_a2a")
+    )
 
 
 class PCIeDmaAllReduce:
@@ -240,6 +275,9 @@ class PCIeDmaAllReduce:
     multiple CUDA streams needs separate channels (same contract as the
     oneshot runtime).
     """
+
+    _use_memop_sync: bool = False
+    _const_one_ptr: int = 0
 
     def __init__(
         self,
@@ -330,6 +368,7 @@ class PCIeDmaAllReduce:
             self._wait_counters_base = self._send_counters_base + FLAG_SLOTS * 4
             self._wait_done_base = self._wait_counters_base + FLAG_SLOTS * 4
             self._const_one = None
+            self._const_one_ptr = 0
             self._use_memop_sync = False
             # Local-only ping-pong accumulators for RS (never IPC-exported).
             self._local_accum = torch.empty(
@@ -351,6 +390,9 @@ class PCIeDmaAllReduce:
             self._a2a_qdone = []
             self._a2a_ownq = []
         else:
+            use_memop_sync = _negotiate_memop_sync(
+                exchange_group, self.device.index or 0, self._fp8
+            )
             steps = 2 * (self.world_size - 1)
             slab_bytes = flags_bytes + steps * self.shard_capacity
             self._slab_nbytes = slab_bytes
@@ -377,9 +419,8 @@ class PCIeDmaAllReduce:
             # zero-SM stream-memop mode; kept outside zero-initialized peer storage
             # so exported checkpoints retain the constant value 1 across reload.
             self._const_one = torch.ones(1, dtype=torch.int32, device=self.device)
-            self._use_memop_sync = _env_memop_sync(
-                self.device.index or 0
-            ) and self._fp8 not in ("a2a", "i8_a2a", "mx_a2a")
+            self._const_one_ptr = self._const_one.data_ptr()
+            self._use_memop_sync = use_memop_sync
             self._copy_stream = _create_high_priority_stream(self.device)
             self._flag_stream = _create_high_priority_stream(self.device)
             # Separate CE/flag streams for the a2a broadcast phase (so allgather
@@ -485,7 +526,7 @@ class PCIeDmaAllReduce:
             # Flush all local scratch reads and 1 -> 0 flag resets at system
             # scope on `main` before signaling peers that scratch is reusable.
             self._kernels.dma_memop_barrier_sys()
-            const_one = self._const_one.data_ptr()
+            const_one = self._const_one_ptr
             if self.world_size == 4:
                 peers = tuple(p for p in range(4) if p != self.rank)
                 for peer in peers:
@@ -962,8 +1003,8 @@ class PCIeDmaAllReduce:
         add_done = self._piece_events
         flag_stream = self._flag_stream
         copied = self._copied_events
-        use_memop = getattr(self, "_use_memop_sync", False)
-        const_one = self._const_one.data_ptr() if use_memop else 0
+        use_memop = self._use_memop_sync
+        const_one = self._const_one_ptr
         if not use_memop:
             flag_stream.wait_event(self._input_ready)
 
@@ -1187,8 +1228,8 @@ class PCIeDmaAllReduce:
         def slot(step: int, piece: int) -> int:
             return step * pieces + piece
 
-        use_memop = getattr(self, "_use_memop_sync", False)
-        const_one = self._const_one.data_ptr() if use_memop else 0
+        use_memop = self._use_memop_sync
+        const_one = self._const_one_ptr
         self._input_ready.record(main)
         copy_stream.wait_event(self._input_ready)
         if not use_memop:
@@ -1307,8 +1348,8 @@ class PCIeDmaAllReduce:
         def slot(step: int, piece: int) -> int:
             return step * pieces + piece
 
-        use_memop = getattr(self, "_use_memop_sync", False)
-        const_one = self._const_one.data_ptr() if use_memop else 0
+        use_memop = self._use_memop_sync
+        const_one = self._const_one_ptr
         self._input_ready.record(main)
         copy_stream.wait_event(self._input_ready)
         if not use_memop:
@@ -1844,13 +1885,13 @@ class PCIeDmaAllReduce:
             slot = FLAG_SLOTS - 1
             flag = self._flag_ptr(self.rank, slot)
             self._kernels.dma_set_flag(flag, self._send_counter_ptr(slot))
-            use_memop = getattr(self, "_use_memop_sync", False)
+            use_memop = self._use_memop_sync
             if use_memop:
                 # Probe the 1 -> 0 stream-memop path on a dedicated word inside
                 # the priming slot so repeat priming stays idempotent and does
                 # not interfere with the monotonic SM counter at flag + 0.
                 memop_flag = flag + 8
-                self._kernels.dma_copy(memop_flag, self._const_one.data_ptr(), 4)
+                self._kernels.dma_copy(memop_flag, self._const_one_ptr, 4)
                 self._kernels.dma_memop_wait_reset((memop_flag,))
                 self._kernels.dma_memop_barrier_sys()
             self._kernels.dma_wait_flag(flag, self._wait_counter_ptr(slot))

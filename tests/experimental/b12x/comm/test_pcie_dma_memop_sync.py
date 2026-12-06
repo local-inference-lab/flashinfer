@@ -10,9 +10,7 @@ import torch
 from b12x.comm.pcie import _dma_kernels, pcie_dma
 
 
-def _make_stub_runtime(
-    *, rank: int, world_size: int = 4, use_memop: bool = True, x8_rank: int = 2
-):
+def _make_stub_runtime(*, rank: int, world_size: int = 4, use_memop: bool = True):
     events: list[tuple[object, ...]] = []
     active_stream = ["main"]
 
@@ -92,9 +90,9 @@ def _make_stub_runtime(
     runtime._fp8_stage_stride = 0
     runtime._eager_replays = {}
     runtime._pieces_override = 2
-    runtime._x8_rank = x8_rank
     runtime._use_memop_sync = use_memop
     runtime._const_one = torch.ones(1, dtype=torch.int32)
+    runtime._const_one_ptr = runtime._const_one.data_ptr()
     runtime._kernels = _FakeKernels()
     runtime._copy_stream = _FakeStream("copy")
     runtime._flag_stream = _FakeStream("flag")
@@ -113,14 +111,13 @@ def _make_stub_runtime(
 
 
 @pytest.mark.parametrize("rank", [0, 1, 2, 3])
-def test_memop_bypass_rs_zero_sm_sync_and_fused_add3(monkeypatch, rank: int) -> None:
+def test_memop_ring_rs_zero_sm_sync_and_dma_add(monkeypatch, rank: int) -> None:
     runtime, main_stream, events = _make_stub_runtime(
-        rank=rank, world_size=4, use_memop=True, x8_rank=2
+        rank=rank, world_size=4, use_memop=True
     )
     monkeypatch.setattr(torch.cuda, "set_device", lambda _d: None)
     monkeypatch.setattr(torch.cuda, "current_stream", lambda _d: main_stream)
     monkeypatch.setattr(torch.cuda, "stream", lambda s: s)
-    monkeypatch.delenv("B12X_PCIE_DMA_X8_BYPASS", raising=False)
 
     # Shard size >= 1 MiB so pieces=2 activates cleanly.
     inp = torch.empty((2048, 1024), dtype=torch.bfloat16)
@@ -175,7 +172,7 @@ def test_memop_bypass_rs_zero_sm_sync_and_fused_add3(monkeypatch, rank: int) -> 
 def test_memop_sym_ag_and_rs_all_peer_tp4_done_barrier(monkeypatch) -> None:
     for op in ("ag", "rs", "ar"):
         runtime, main_stream, events = _make_stub_runtime(
-            rank=1, world_size=4, use_memop=True, x8_rank=-1
+            rank=1, world_size=4, use_memop=True
         )
         monkeypatch.setattr(torch.cuda, "set_device", lambda _d: None)
         monkeypatch.setattr(torch.cuda, "current_stream", lambda _d: main_stream)
@@ -209,14 +206,15 @@ def test_memop_sym_ag_and_rs_all_peer_tp4_done_barrier(monkeypatch) -> None:
         assert {ev[2] for ev in done_copies} == expected_done_dsts
 
 
-def test_memop_env_legacy_fallback_uses_sm_flags(monkeypatch) -> None:
+def test_legacy_ring_rs_uses_sm_flags(monkeypatch) -> None:
+    monkeypatch.setattr(pcie_dma, "supports_stream_mem_ops", lambda _dev: True)
+    monkeypatch.delenv("B12X_PCIE_DMA_MEMOP_SYNC", raising=False)
     runtime, main_stream, events = _make_stub_runtime(
-        rank=2, world_size=4, use_memop=False, x8_rank=2
+        rank=2, world_size=4, use_memop=pcie_dma._env_memop_sync(0)
     )
     monkeypatch.setattr(torch.cuda, "set_device", lambda _d: None)
     monkeypatch.setattr(torch.cuda, "current_stream", lambda _d: main_stream)
     monkeypatch.setattr(torch.cuda, "stream", lambda s: s)
-    monkeypatch.setenv("B12X_PCIE_DMA_X8_BYPASS", "1")
 
     inp = torch.empty((2048, 1024), dtype=torch.bfloat16)
     out = torch.empty((512, 1024), dtype=torch.bfloat16)
@@ -248,6 +246,78 @@ def test_env_memop_sync_defaults_off_and_validates(monkeypatch) -> None:
         pcie_dma._env_memop_sync(0)
 
 
+def test_negotiate_memop_sync_agreement_hw_fallback_and_mismatch(monkeypatch) -> None:
+    group = object()
+    seen: list[tuple[object, object]] = []
+
+    def make_gather(result):
+        def _fake_gather(local_obj, grp):
+            seen.append((local_obj, grp))
+            return result
+
+        return _fake_gather
+
+    # Default off across all ranks -> False without enabling memop.
+    monkeypatch.delenv("B12X_PCIE_DMA_MEMOP_SYNC", raising=False)
+    monkeypatch.setattr(pcie_dma, "supports_stream_mem_ops", lambda _dev: True)
+    monkeypatch.setattr(
+        pcie_dma, "_broadcast_gather_object", make_gather([(False, False), (False, False)])
+    )
+    assert pcie_dma._negotiate_memop_sync(group, 0, "") is False
+    assert seen[-1] == ((False, False), group)
+
+    # All ranks opt in and support stream memops on ring transport -> True.
+    monkeypatch.setenv("B12X_PCIE_DMA_MEMOP_SYNC", "1")
+    monkeypatch.setattr(
+        pcie_dma, "_broadcast_gather_object", make_gather([(True, True), (True, True)])
+    )
+    assert pcie_dma._negotiate_memop_sync(group, 0, "") is True
+    assert pcie_dma._negotiate_memop_sync(group, 0, "ag") is True
+    assert pcie_dma._negotiate_memop_sync(group, 0, "ring") is True
+
+    # All-to-all wire modes disable memop sync even when all ranks opt in and support it.
+    for a2a_mode in ("a2a", "i8_a2a", "mx_a2a"):
+        assert pcie_dma._negotiate_memop_sync(group, 0, a2a_mode) is False
+
+    # Any rank lacking hardware support uniformly falls back to False across the group.
+    monkeypatch.setattr(
+        pcie_dma, "_broadcast_gather_object", make_gather([(True, True), (True, False)])
+    )
+    assert pcie_dma._negotiate_memop_sync(group, 0, "") is False
+
+    # Mismatched B12X_PCIE_DMA_MEMOP_SYNC across ranks fails closed with RuntimeError.
+    monkeypatch.setattr(
+        pcie_dma, "_broadcast_gather_object", make_gather([(True, True), (False, False)])
+    )
+    with pytest.raises(RuntimeError, match="B12X_PCIE_DMA_MEMOP_SYNC"):
+        pcie_dma._negotiate_memop_sync(group, 0, "")
+
+
+def test_compile_launchers_omits_add3_by_default(monkeypatch) -> None:
+    add3_calls: list[str] = []
+
+    monkeypatch.setattr(_dma_kernels, "_compiled_flag", lambda wait: f"flag:{wait}")
+    monkeypatch.setattr(
+        _dma_kernels, "_compiled_add", lambda dtype, wait=False: f"add:{dtype}:{wait}"
+    )
+
+    def _fake_add3(dtype: str) -> str:
+        add3_calls.append(dtype)
+        return f"add3:{dtype}"
+
+    monkeypatch.setattr(_dma_kernels, "_compiled_add3", _fake_add3)
+
+    default_launchers = _dma_kernels.compile_launchers(world_size=4, wire_mode="")
+    assert default_launchers.add3 == ()
+    assert add3_calls == []
+
+    explicit_launchers = _dma_kernels.compile_launchers(
+        world_size=4, wire_mode="", include_add3=True
+    )
+    assert explicit_launchers.add3 == ("add3:bf16", "add3:fp16", "add3:fp32")
+    assert add3_calls == ["bf16", "fp16", "fp32"]
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 @pytest.mark.parametrize(
     ("dtype", "dtype_code"),
@@ -256,7 +326,9 @@ def test_env_memop_sync_defaults_off_and_validates(monkeypatch) -> None:
 @pytest.mark.parametrize("elems", [1024 * 5120, 4096 + 8])
 def test_dma_add3_gpu_parity(dtype: torch.dtype, dtype_code: int, elems: int) -> None:
     device = torch.device("cuda:0")
-    launchers = _dma_kernels.compile_launchers(world_size=4, wire_mode="")
+    launchers = _dma_kernels.compile_launchers(
+        world_size=4, wire_mode="", include_add3=True
+    )
     kernels = _dma_kernels.DmaKernels(ipc=None)
     kernels.install(launchers)
 
@@ -285,7 +357,9 @@ def test_dma_memop_wait_reset_100_graph_replays_varying_payload() -> None:
         pytest.skip("stream memory ops unsupported on device 0")
     ipc = CudaRTLibrary()
     ipc.cudaSetDevice(0)
-    launchers = _dma_kernels.compile_launchers(world_size=4, wire_mode="")
+    launchers = _dma_kernels.compile_launchers(
+        world_size=4, wire_mode="", include_add3=True
+    )
     kernels = _dma_kernels.DmaKernels(ipc=ipc)
     kernels.install(launchers)
 
