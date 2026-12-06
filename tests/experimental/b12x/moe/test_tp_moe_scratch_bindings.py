@@ -587,6 +587,7 @@ def test_nvfp4_mid_atom_gate_boundary_caps_dynamic_tile_m(
         "nvfp4",
         num_experts=512,
         activation="silu",
+        compute_capability=(12, 0),
     ) == (128, 128)
 
 

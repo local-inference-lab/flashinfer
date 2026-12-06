@@ -2061,11 +2061,16 @@ def _select_dynamic_tile_mn(
     # boundary probes put M16->M32 between 14 and 15 routed rows/expert, while
     # SM120 prefill measurements match W4A8's M32->M64 crossover at 36 rows/expert
     # (reducing expert-weight reads by ~2x on 512x320 M=2048 half-chunks).
+    # On GB10 (SM121, 48 SMs), M128 halves block parallelism and regresses
+    # high-expert-count prefill (E=512, I=640, T=8192: 28.49 ms/L at M128 vs
+    # 12.41 ms/L at M64), so cap gated NVFP4 at M64.
+    if compute_capability is None:
+        compute_capability = _current_compute_capability()
     if routed_rows < 15 * num_experts:
         tile_m = 16
     elif routed_rows < 36 * num_experts:
         tile_m = 32
-    elif routed_rows < 96 * num_experts:
+    elif routed_rows < 96 * num_experts or compute_capability == (12, 1):
         tile_m = 64
     else:
         tile_m = _LEVEL_TILE_M
