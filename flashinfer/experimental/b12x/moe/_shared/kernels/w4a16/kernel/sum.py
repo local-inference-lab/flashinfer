@@ -2,8 +2,13 @@
 
 from __future__ import annotations
 
+from cutlass._mlir.dialects import llvm
 from cutlass.cutlass_dsl import Int32
 from cutlass.cutlass_dsl import Int64
+from cutlass.cutlass_dsl import T
+from cutlass.cutlass_dsl import Uint32
+from cutlass.cutlass_dsl import Uint64
+from cutlass.cutlass_dsl import dsl_user_op
 import cuda.bindings.driver as cuda
 import cutlass.cute as cute
 import cutlass
@@ -13,7 +18,7 @@ from b12x.moe._shared.kernels.w4a16.kernel.config import (
     _materialize_w4a16_topk_route_f32,
 )
 from b12x._lib.intrinsics.memory import (
-    ld_global_v4_u32,
+    create_l2_evict_first_policy,
     st_global_u32,
     st_global_v4_u32,
 )
@@ -23,6 +28,49 @@ from b12x.comm.pcie._cute_intrinsics import (
     unpack_bf16x2,
     unpack_f16x2,
 )
+
+
+@dsl_user_op
+def _ld_global_v4_u32_l2hint(
+    base_ptr: Int64, cache_policy: Uint64, *, loc=None, ip=None
+):
+    """Load 128 bits (4 x uint32) from global memory with an L2 cache policy."""
+    result = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32(), T.i32(), T.i32(), T.i32()]),
+        [
+            Int64(base_ptr).ir_value(loc=loc, ip=ip),
+            Uint64(cache_policy).ir_value(loc=loc, ip=ip),
+        ],
+        "ld.global.L2::cache_hint.v4.u32 {$0, $1, $2, $3}, [$4], $5;",
+        "=r,=r,=r,=r,l,l",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return (
+        Uint32(llvm.extractvalue(T.i32(), result, [0], loc=loc, ip=ip)),
+        Uint32(llvm.extractvalue(T.i32(), result, [1], loc=loc, ip=ip)),
+        Uint32(llvm.extractvalue(T.i32(), result, [2], loc=loc, ip=ip)),
+        Uint32(llvm.extractvalue(T.i32(), result, [3], loc=loc, ip=ip)),
+    )
+
+
+@dsl_user_op
+def _discard_global_l2_128(base_ptr: Int64, *, loc=None, ip=None):
+    """Discard a 128-byte-aligned global memory line in L2 without writeback."""
+    llvm.inline_asm(
+        None,
+        [Int64(base_ptr).ir_value(loc=loc, ip=ip)],
+        "discard.global.L2 [$0], 128;",
+        "l",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
 
 
 class W4A16TopKSumKernel:
@@ -40,6 +88,7 @@ class W4A16TopKSumKernel:
         broadcast_svh: bool = False,
         float32_output: bool = False,
         apply_topk_weights: bool = False,
+        discard_input: bool = False,
     ):
         if element_dtype not in {"bf16", "fp16"}:
             raise ValueError(f"unsupported element_dtype {element_dtype!r}")
@@ -94,16 +143,33 @@ class W4A16TopKSumKernel:
             and self.hidden_size % 8 == 0
             and self.topk <= 32
         )
-        packs = self.hidden_size // 8
-        self.vec8_tiles_h = 14 if packs >= 256 else 4 if packs >= 128 else 1
-        self.vec8_packs_per_tile = (packs + self.vec8_tiles_h - 1) // self.vec8_tiles_h
-        self.vec8_threads = (
-            64
-            if self.vec8_packs_per_tile <= 64
-            else 128
-            if self.vec8_packs_per_tile <= 128
-            else 256
+        # Opt-in destructive L2 discard for dead ephemeral FC2 scratch rows.
+        # Requiring hidden_size % 256 == 0 makes packs (= hidden_size // 8) a
+        # multiple of 32 (512 B = 4 x 128 B), so warp-aligned tiles of 32 or 64
+        # packs never split a 128 B cache line across warps/CTAs and every
+        # active warp runs with all 32 lanes enabled for convergent sync_warp().
+        self.discard_input_l2 = bool(
+            discard_input and self.vec8_fast_path and self.hidden_size % 256 == 0
         )
+        packs = self.hidden_size // 8
+        if self.discard_input_l2:
+            self.vec8_packs_per_tile = 64 if packs >= 256 else 32
+            self.vec8_tiles_h = (
+                packs + self.vec8_packs_per_tile - 1
+            ) // self.vec8_packs_per_tile
+            self.vec8_threads = self.vec8_packs_per_tile
+        else:
+            self.vec8_tiles_h = 14 if packs >= 256 else 4 if packs >= 128 else 1
+            self.vec8_packs_per_tile = (
+                packs + self.vec8_tiles_h - 1
+            ) // self.vec8_tiles_h
+            self.vec8_threads = (
+                64
+                if self.vec8_packs_per_tile <= 64
+                else 128
+                if self.vec8_packs_per_tile <= 128
+                else 256
+            )
 
     @cute.jit
     def _unpack_pair(self, value: cutlass.Uint32):
@@ -584,6 +650,23 @@ class W4A16TopKSumKernel:
             fc2_base_addr = Int64(fc2_flat.iterator.toint())
             out_base_addr = Int64(output_flat.iterator.toint())
             out_aligned16 = (out_base_addr & Int64(15)) == Int64(0)
+            if cutlass.const_expr(self.discard_input_l2):
+                fc2_bytes = Int64(active_m) * Int64(self.topk * self.hidden_size * 2)
+                out_bytes = Int64(active_m) * Int64(self.hidden_size * 2)
+                discard_ok = Int32(0)
+                if out_base_addr < fc2_base_addr:
+                    if fc2_base_addr - out_base_addr >= out_bytes:
+                        discard_ok = Int32(1)
+                elif fc2_base_addr < out_base_addr:
+                    if out_base_addr - fc2_base_addr >= fc2_bytes:
+                        discard_ok = Int32(1)
+                if (fc2_base_addr & Int64(127)) != Int64(0):
+                    discard_ok = Int32(0)
+                if fc2_base_addr < Int64(0):
+                    discard_ok = Int32(0)
+                if out_base_addr < Int64(0):
+                    discard_ok = Int32(0)
+            fc2_l2_policy = create_l2_evict_first_policy()
             pack = tile_start + tid
             while pack < tile_end:
                 acc = cute.make_rmem_tensor((8,), cutlass.Float32)
@@ -595,7 +678,7 @@ class W4A16TopKSumKernel:
                     addr = fc2_base_addr + (
                         Int64(row) * Int64(packs) + Int64(pack)
                     ) * Int64(16)
-                    words = ld_global_v4_u32(addr)
+                    words = _ld_global_v4_u32_l2hint(addr, fc2_l2_policy)
                     if cutlass.const_expr(self.apply_topk_weights):
                         wt = aw[i]
                         for p in cutlass.range_constexpr(4):
@@ -631,6 +714,20 @@ class W4A16TopKSumKernel:
                     st_global_u32(out_addr + Int64(4), w1)
                     st_global_u32(out_addr + Int64(8), w2)
                     st_global_u32(out_addr + Int64(12), w3)
+                if cutlass.const_expr(self.discard_input_l2):
+                    # Store above depends on all loaded route words in every lane,
+                    # ensuring all LDGs completed into registers before sync_warp().
+                    cute.arch.sync_warp()
+                    if discard_ok != Int32(0):
+                        if (tid & Int32(7)) == Int32(0):
+                            j = Int32(0)
+                            while j < n_act:
+                                d_row = arows[j]
+                                d_addr = fc2_base_addr + (
+                                    Int64(d_row) * Int64(packs) + Int64(pack)
+                                ) * Int64(16)
+                                _discard_global_l2_128(d_addr)
+                                j += Int32(1)
                 pack += Int32(self.vec8_threads)
             return
         idx = Int32(bidx) * Int32(self.cta_threads) + Int32(tidx)
