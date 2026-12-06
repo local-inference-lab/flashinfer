@@ -64,6 +64,33 @@ def _encode(query: VarlenAttentionQuery) -> dict[str, object]:
     }
 
 
+# ContiguousAttentionForwardKernel sets num_mma_regs = 248 (within the SM120
+# 256-register/thread ceiling) across 4 compute warps (128 threads), holding
+# FP32 S/P (tile_m x tile_n) and O (tile_m x v_width) accumulators in registers.
+_FP32_ACCUM_REGS_PER_THREAD = 256
+_COMPUTE_THREADS = 4 * 32
+_ACCUM_BUDGET_ELEMS = _FP32_ACCUM_REGS_PER_THREAD * _COMPUTE_THREADS
+
+
+def _within_accum_budget(tile_m: int, tile_n: int, v_width: int) -> bool:
+    return (
+        tile_m * (tile_n + v_width) <= _ACCUM_BUDGET_ELEMS
+        or (tile_m == 64 and tile_n == 16)
+    )
+
+
+def _clamp_default_to_accum_budget(
+    tile_m: int, tile_n: int, v_width: int
+) -> tuple[int, int]:
+    if _within_accum_budget(tile_m, tile_n, v_width):
+        return tile_m, tile_n
+    for candidate_m in (tile_m, 64):
+        max_n = ((_ACCUM_BUDGET_ELEMS // candidate_m) - v_width) // 16 * 16
+        if max_n >= 16:
+            return candidate_m, min(tile_n, max_n)
+    return 64, 16
+
+
 def _default_config(
     query: VarlenAttentionQuery,
     _device: DeviceIdentity | None,
@@ -73,15 +100,18 @@ def _default_config(
             tile_m=query.block_tile_m, tile_n=query.block_tile_n
         )
     if query.q_head_dim <= 64:
-        return VarlenAttentionConfig(tile_m=128, tile_n=128)
-    if query.q_head_dim <= 128 or (query.q_head_dim == 192 and query.v_head_dim <= 128):
-        return VarlenAttentionConfig(tile_m=128, tile_n=64)
-    if query.q_head_dim == 256:
-        return VarlenAttentionConfig(
-            tile_m=64,
-            tile_n=32 if query.causal else 48,
-        )
-    raise ValueError(f"unsupported contiguous head_dim={query.q_head_dim}")
+        tile_m, tile_n = 128, 128
+    elif query.q_head_dim <= 128 or (
+        query.q_head_dim == 192 and query.v_head_dim <= 128
+    ):
+        tile_m, tile_n = 128, 64
+    elif query.q_head_dim == 256:
+        tile_m, tile_n = 64, 32 if query.causal else 48
+    else:
+        raise ValueError(f"unsupported contiguous head_dim={query.q_head_dim}")
+    v_width = (query.v_head_dim + 15) // 16 * 16
+    tile_m, tile_n = _clamp_default_to_accum_budget(tile_m, tile_n, v_width)
+    return VarlenAttentionConfig(tile_m=tile_m, tile_n=tile_n)
 
 
 def _validate_query(
@@ -162,7 +192,15 @@ def _tuning_parameters(
         },
         autotune_effort=query.autotune_effort,
         predicates=(lambda p: p["tile_m"] <= 256,),
-        efficiency_predicates=(lambda p: p["tile_m"] <= 128,),
+        efficiency_predicates=(
+            lambda p: p["tile_m"] <= 128,
+            # Prune tiles exceeding the 256-register/thread FP32 accumulator
+            # ceiling (forcing heavy local-memory spills and inflating the CUDA
+            # context local-memory pool during autotuning), while preserving the
+            # smallest (64, 16) tile floor so large v_head_dim never empties the
+            # default candidate space.
+            lambda p: _within_accum_budget(p["tile_m"], p["tile_n"], v_width),
+        ),
     )
 
 
@@ -212,7 +250,7 @@ TUNING = TuningContract(
         Knob(name="tile_m", values=None, binding=ParameterBinding.COMPILE),
         Knob(name="tile_n", values=None, binding=ParameterBinding.COMPILE),
     ),
-    candidate_contract_version=4,
+    candidate_contract_version=5,
     parameters=_tuning_parameters,
     materialize=_materialize_tuning,
 )

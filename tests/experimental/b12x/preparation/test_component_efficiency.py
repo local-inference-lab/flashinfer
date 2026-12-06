@@ -334,14 +334,22 @@ def test_mla_keeps_quotients_and_explicit_split_caps(device):
 def test_varlen_retains_dense_n_axis_and_kernel_legality(device):
     module, kind, values = _declarations()[5]
     query = kind(**values)
-    for n in (80, 96, 112, 176):
+    for n in (80, 96, 112, 176, 192):
         assert (
             module.TUNING.lower(query, device, {"tile_m": 128, "tile_n": n}).tile_n == n
         )
+    # Accumulator register budget: tile_m=64 stays spill-free at tile_n=304,
+    # while tile_m=128 at tile_n=304 spills >256 FP32 regs/thread and is pruned
+    # at default effort (still accessible via audit or explicit override).
+    assert module.TUNING.lower(query, device, {"tile_m": 64, "tile_n": 304}).tile_n == 304
+    spill = {"tile_m": 128, "tile_n": 304}
+    with pytest.raises(ValueError, match="efficiency predicates"):
+        module.TUNING.lower(query, device, spill)
     choice = {"tile_m": 256, "tile_n": 16}
     with pytest.raises(ValueError, match="efficiency predicates"):
         module.TUNING.lower(query, device, choice)
     audit = replace(query, autotune_effort="audit")
+    assert module.TUNING.lower(audit, device, spill).tile_n == 304
     config = module.TUNING.lower(audit, device, choice)
     assert (
         module.TUNING.configure(query, device=device, override=config).pinned == config
@@ -352,6 +360,38 @@ def test_varlen_retains_dense_n_axis_and_kernel_legality(device):
         module.TUNING.lower(audit, device, {"tile_m": 768, "tile_n": 384})
     with pytest.raises(ValueError, match="unsupported by the production kernel"):
         module.TUNING.lower(audit, device, {"tile_m": 256, "tile_n": 384})
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize(
+    ("q_head_dim", "v_head_dim", "expected_default"),
+    [
+        (64, 64, (128, 128)),
+        (64, 192, (128, 64)),
+        (64, 256, (64, 128)),
+        (64, 512, (64, 16)),
+        (128, 128, (128, 64)),
+        (128, 256, (64, 64)),
+        (128, 512, (64, 16)),
+        (192, 128, (128, 64)),
+        (256, 256, (64, 48)),
+        (256, 512, (64, 16)),
+    ],
+)
+def test_varlen_default_in_choices_and_floor_for_asymmetric_v_head_dim(
+    device, q_head_dim, v_head_dim, expected_default
+):
+    module, kind, values = _declarations()[5]
+    query = kind(**{**values, "q_head_dim": q_head_dim, "v_head_dim": v_head_dim})
+    default = module.TUNING.default_config(query, device)
+    assert (default.tile_m, default.tile_n) == expected_default
+    choices = [cfg for _, cfg in module.TUNING.choices(query, device)]
+    assert choices, "default candidate space must remain non-empty"
+    assert default in choices
+    off_query = replace(query, autotune_effort="off")
+    off_plan = module.TUNING.eligible_plan(off_query, device)
+    assert [cfg for _, cfg in off_plan.candidates] == [default]
+    assert module.TUNING.configure(off_query, device=device).default == default
 
 
 @pytest.mark.parametrize("device", DEVICES)
