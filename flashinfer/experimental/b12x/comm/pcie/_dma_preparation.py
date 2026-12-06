@@ -57,6 +57,8 @@ def query_from_runtime(runtime, *, surface: str, call) -> PcieQuery:
         raise ValueError(
             "DMA preparation crossover metadata differs from its runtime channel"
         )
+    from .pcie_dma import FLAG_SLOTS, FLAG_STRIDE
+
     world = int(runtime.world_size)
     if world == 16:
         steps = 16
@@ -65,14 +67,14 @@ def query_from_runtime(runtime, *, surface: str, call) -> PcieQuery:
         counter_bytes = 0
     else:
         steps = 2 * (world - 1)
-        slab_nbytes = 256 * 128 + steps * int(runtime.shard_capacity)
+        slab_nbytes = FLAG_SLOTS * FLAG_STRIDE + steps * int(runtime.shard_capacity)
         local_accum_nbytes = 0
-        counter_bytes = 3 * 256 * 4
+        counter_bytes = 3 * FLAG_SLOTS * 4
     setup = FrozenMapping(
         {
             "shard_capacity": int(runtime.shard_capacity),
-            "flag_slots": 256,
-            "flag_stride": 128,
+            "flag_slots": FLAG_SLOTS,
+            "flag_stride": FLAG_STRIDE,
             "steps": steps,
             "slab_nbytes": slab_nbytes,
             "local_accum_nbytes": local_accum_nbytes,

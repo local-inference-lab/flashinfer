@@ -240,7 +240,7 @@ class _MhcCompileOperands:
 
 
 @program_cache(scope="preparation")
-def _fake_operands(query_payload, ordinal, fused=False):
+def _fake_operands(query_payload, ordinal, fused_splits=0):
     """Reuse shape-faithful operands across a query's compile configurations."""
     from torch._subclasses.fake_tensor import FakeTensorMode
 
@@ -264,7 +264,8 @@ def _fake_operands(query_payload, ordinal, fused=False):
                 prev_post=empty((m, 4), torch.float32),
                 prev_comb=empty((m, 4, 4), torch.float32),
                 partials=empty(
-                    (m, h // 32, 26) if fused else (m, s, 25), torch.float32
+                    (m, fused_splits, 26) if fused_splits else (m, s, 25),
+                    torch.float32,
                 ),
                 fn=empty(
                     (
@@ -298,7 +299,11 @@ def _compile_mhc(query_payload, config_payload, native_payload, ordinal):
     query = _decode_query(query_payload)
     config = MhcConfig.from_config(FrozenMapping(config_payload))
     native = _NativeLaunch(**native_payload)
-    fake = _fake_operands(query_payload, ordinal, config.backend == "tf32_fused")
+    fake = _fake_operands(
+        query_payload,
+        ordinal,
+        config.projection_k_splits if config.backend == "tf32_fused" else 0,
+    )
     operands = fake.tensors
     programs = {}
     with fake.mode, compile_only_launches():
@@ -325,7 +330,8 @@ def _compile_mhc(query_payload, config_payload, native_payload, ordinal):
         if native.route == "tf32_fused":
             from . import _fused_tf32
 
-            mix, y = operands["mix"], operands["y"]
+            mix = operands["mix"] if query.lagged_mix else None
+            y = operands["y"] if query.lagged_mix else x
             programs["partial"] = _fused_tf32.partial(
                 x=x,
                 residual=residual,
@@ -335,10 +341,12 @@ def _compile_mhc(query_payload, config_payload, native_payload, ordinal):
                 partials=partials,
                 out=out,
                 pre_mix=mix,
-                y=y,
+                y=y if query.lagged_mix else None,
                 pre_only=query.operation == "pre",
                 tile_m=config.projection_tile_m,
+                k_splits=config.projection_k_splits,
                 fuse_norm=query.has_norm_weight,
+                lagged=query.lagged_mix,
             )
             programs["finalize"] = _fused_tf32.finalize(
                 residual=out,
@@ -351,6 +359,8 @@ def _compile_mhc(query_payload, config_payload, native_payload, ordinal):
                 norm_weight=norm,
                 pre_mix=mix,
                 pre_out=mix,
+                k_splits=config.projection_k_splits,
+                lagged=query.lagged_mix,
                 **_fused_numerics(query),
             )
             return programs
@@ -382,7 +392,7 @@ def _compile_mhc(query_payload, config_payload, native_payload, ordinal):
                         out=out,
                         fn=fn,
                         partials=partials,
-                        split_fp32_fn=query.lagged_mix,
+                        split_fp32_fn=True,
                         **_projection_options(config),
                     )
                 else:
@@ -460,9 +470,10 @@ def _compile_mhc(query_payload, config_payload, native_payload, ordinal):
                     partials_per_cta=native.partials_per_cta,
                 )
             else:
+                lagged_y_fused = native.route == "tf32"
                 post_pre_programs(
-                    mix if config.lagged_prepare else None,
-                    y if config.lagged_prepare else None,
+                    mix if (config.lagged_prepare or lagged_y_fused) else None,
+                    y if (config.lagged_prepare or lagged_y_fused) else None,
                 )
             programs["finalize"] = kernels._run_mhc_finalize_gram_launch(
                 residual=out,
@@ -576,7 +587,7 @@ def _post_pre_primary(query, config, native, programs):
             project = partial(
                 kernels._run_mhc_prefill_tf32_project_launch,
                 _prepared=programs["project"],
-                split_fp32_fn=query.lagged_mix,
+                split_fp32_fn=True,
                 **_projection_options(config),
             )
 
@@ -618,7 +629,7 @@ def _post_pre_primary(query, config, native, programs):
                 native=native,
             )
 
-        def primary(*, fn_bf16=None, **args):
+        def primary(*, fn_bf16=None, norm_weight=None, **args):
             return entry(**args, _prepared=programs["partial"])
 
     return primary
@@ -636,7 +647,9 @@ def _launchers(query, config, native, programs):
                     _fused_tf32.partial,
                     pre_only=query.operation == "pre",
                     tile_m=config.projection_tile_m,
+                    k_splits=config.projection_k_splits,
                     fuse_norm=query.has_norm_weight,
+                    lagged=query.lagged_mix,
                     _prepared=programs["partial"],
                 ),
                 programs,
@@ -644,6 +657,8 @@ def _launchers(query, config, native, programs):
             "finalize": attach_programs(
                 partial(
                     _fused_tf32.finalize,
+                    k_splits=config.projection_k_splits,
+                    lagged=query.lagged_mix,
                     _prepared=programs["finalize"],
                     **_fused_numerics(query),
                 ),

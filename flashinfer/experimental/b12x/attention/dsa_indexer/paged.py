@@ -241,49 +241,6 @@ def _gather_shared_paged_supertile_kernel(
     token_offsets = pid * block_tokens + tl.arange(0, block_tokens)
     token_mask = token_offsets < supertile_tokens
 
-    page_cols = source_page_offset + token_offsets // page_size
-    slot_offsets = token_offsets % page_size
-    page_ids = tl.load(
-        real_page_table + page_cols,
-        mask=token_mask & (page_cols < page_table_width),
-        other=-1,
-    )
-    valid_tokens = token_mask & (page_ids >= 0)
-    # Packed multi-group allocations can span more than 4 GiB. Keep address
-    # math 64-bit even though the logical page IDs themselves are int32.
-    page_byte_offsets = page_ids.to(tl.int64) * cache_row_stride_bytes
-
-    byte_offsets = tl.arange(0, index_head_dim)
-    k_bytes = tl.load(
-        index_k_cache
-        + page_byte_offsets[:, None]
-        + slot_offsets[:, None] * index_head_dim
-        + byte_offsets[None, :],
-        mask=valid_tokens[:, None],
-        other=0,
-    )
-    tl.store(
-        k_quant_out + token_offsets[:, None] * index_head_dim + byte_offsets[None, :],
-        k_bytes,
-        mask=token_mask[:, None],
-    )
-
-    scale_byte_offsets = tl.arange(0, 4)
-    scale_bytes = tl.load(
-        index_k_cache
-        + page_byte_offsets[:, None]
-        + cache_data_bytes
-        + slot_offsets[:, None] * 4
-        + scale_byte_offsets[None, :],
-        mask=valid_tokens[:, None],
-        other=0,
-    )
-    tl.store(
-        k_scale_bytes_out + token_offsets[:, None] * 4 + scale_byte_offsets[None, :],
-        scale_bytes,
-        mask=token_mask[:, None],
-    )
-
     row_offsets = token_offsets
     row_mask = row_offsets < q_rows
     row_lengths = tl.load(seqlens_per_query + row_offsets, mask=row_mask, other=0)
@@ -293,6 +250,69 @@ def _gather_shared_paged_supertile_kernel(
         k_start_out + row_offsets, tl.zeros((block_tokens,), tl.int32), mask=row_mask
     )
     tl.store(k_end_out + row_offsets, local_ends, mask=row_mask)
+
+    # Skip gathering KV pages for 512-token K-tiles past every query row's live
+    # sequence length. Scanning seqlens from the tail exits on the first load
+    # for causal active tiles and eliminates all DRAM traffic on empty supertiles.
+    tile_start_global = (
+        source_page_offset * page_size + ((pid * block_tokens) // 512) * 512
+    )
+    any_live = False
+    r_base = ((q_rows - 1) // block_tokens) * block_tokens
+    while (r_base >= 0) and (not any_live):
+        r_offs = r_base + tl.arange(0, block_tokens)
+        r_lens = tl.load(seqlens_per_query + r_offs, mask=r_offs < q_rows, other=0)
+        if tl.max(r_lens, axis=0) > tile_start_global:
+            any_live = True
+        r_base -= block_tokens
+
+    if any_live:
+        page_cols = source_page_offset + token_offsets // page_size
+        slot_offsets = token_offsets % page_size
+        page_ids = tl.load(
+            real_page_table + page_cols,
+            mask=token_mask & (page_cols < page_table_width),
+            other=-1,
+        )
+        valid_tokens = token_mask & (page_ids >= 0)
+        # Packed multi-group allocations can span more than 4 GiB. Keep address
+        # math 64-bit even though the logical page IDs themselves are int32.
+        page_byte_offsets = page_ids.to(tl.int64) * cache_row_stride_bytes
+
+        byte_offsets = tl.arange(0, index_head_dim)
+        k_bytes = tl.load(
+            index_k_cache
+            + page_byte_offsets[:, None]
+            + slot_offsets[:, None] * index_head_dim
+            + byte_offsets[None, :],
+            mask=valid_tokens[:, None],
+            other=0,
+        )
+        tl.store(
+            k_quant_out
+            + token_offsets[:, None] * index_head_dim
+            + byte_offsets[None, :],
+            k_bytes,
+            mask=token_mask[:, None],
+        )
+
+        scale_byte_offsets = tl.arange(0, 4)
+        scale_bytes = tl.load(
+            index_k_cache
+            + page_byte_offsets[:, None]
+            + cache_data_bytes
+            + slot_offsets[:, None] * 4
+            + scale_byte_offsets[None, :],
+            mask=valid_tokens[:, None],
+            other=0,
+        )
+        tl.store(
+            k_scale_bytes_out
+            + token_offsets[:, None] * 4
+            + scale_byte_offsets[None, :],
+            scale_bytes,
+            mask=token_mask[:, None],
+        )
 
 
 @dataclass(frozen=True)
@@ -1131,31 +1151,33 @@ def index_topk_fp8(
 
         is_first = chunk_idx == 0
         is_last = chunk_idx == num_chunks - 1
+        in_place_carry = False
         if carry_buf_values is not None:
-            carry_values = (
-                carry_buf_values.select(0, (chunk_idx - 1) % 2)
-                .narrow(0, 0, q_rows)
-                .narrow(1, 0, topk)
-            )
-            carry_indices = (
-                carry_buf_indices.select(0, (chunk_idx - 1) % 2)
-                .narrow(0, 0, q_rows)
-                .narrow(1, 0, topk)
-            )
-            out_values = (
-                final_values
-                if is_last
-                else carry_buf_values.select(0, chunk_idx % 2)
-                .narrow(0, 0, q_rows)
-                .narrow(1, 0, topk)
-            )
-            out_indices = (
-                final_raw_indices
-                if is_last
-                else carry_buf_indices.select(0, chunk_idx % 2)
-                .narrow(0, 0, q_rows)
-                .narrow(1, 0, topk)
-            )
+            if not output_physical_slots:
+                # Fold in-place directly on (final_values, final_raw_indices):
+                # chunk 0 writes them, and subsequent empty chunks return
+                # immediately with zero global traffic.
+                carry_values = None if is_first else final_values
+                carry_indices = None if is_first else final_raw_indices
+                out_values = final_values
+                out_indices = final_raw_indices
+                in_place_carry = not is_first
+            else:
+                carry_v0 = (
+                    carry_buf_values.select(0, 0)
+                    .narrow(0, 0, q_rows)
+                    .narrow(1, 0, topk)
+                )
+                carry_i0 = (
+                    carry_buf_indices.select(0, 0)
+                    .narrow(0, 0, q_rows)
+                    .narrow(1, 0, topk)
+                )
+                carry_values = None if is_first else carry_v0
+                carry_indices = None if is_first else carry_i0
+                out_values = final_values if is_last else carry_v0
+                out_indices = final_raw_indices if is_last else carry_i0
+                in_place_carry = (not is_first) and (not is_last)
         else:
             # Single chunk: is_first folds nothing and writes straight to the output.
             carry_values = None
@@ -1224,6 +1246,7 @@ def index_topk_fp8(
                 ),
                 output_page_size=page_size,
                 write_values=not is_last or write_final_values,
+                in_place_carry=in_place_carry,
                 launcher=None if launchers is None else launchers["tiled"],
                 launcher_sink=launcher_sink,
             )
