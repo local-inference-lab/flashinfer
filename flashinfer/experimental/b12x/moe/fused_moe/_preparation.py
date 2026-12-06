@@ -161,6 +161,7 @@ def _control_snapshot(
         _FP32_TOPK_WEIGHTS,
         _w4a16_small_m_occupancy,
     )
+    from b12x.moe._shared.kernels.exl3_mcg_mxfp8 import exl3_mcg_mxfp8_enabled
     from b12x.moe._shared.kernels.exl3_roofline_launch import (
         exl3_roofline_enabled,
         exl3_roofline_prefill_mode,
@@ -186,6 +187,7 @@ def _control_snapshot(
             "exl3_prefill_mode": exl3_roofline_prefill_mode()
             if roofline_on
             else "w2a16",
+            "exl3_mcg_mxfp8_prefill": exl3_mcg_mxfp8_enabled(),
             "trellis_decode_table": trellis_decode_table(),
             "w4a16_small_m_occupancy": (
                 int(w4a16_small_m_occupancy_override)
@@ -266,6 +268,19 @@ def _query(
         )
     has_nvfp4 = "nvfp4" in quant_modes
     has_dynamic = any(mode != "w4a16" for mode in quant_modes)
+    query_controls = controls
+    if plan.source_format == "b12x_trellis":
+        query_controls = FrozenMapping(
+            {
+                **controls.to_dict(),
+                "trellis_programs": (
+                    plan.trellis_bits,
+                    plan.fc2_trellis_bits,
+                    plan.trellis_codebook,
+                    plan.trellis_tile_config,
+                ),
+            }
+        )
     return MoeDecodeQuery(
         quant_mode=quant_mode,
         quant_modes=quant_modes,
@@ -298,7 +313,7 @@ def _query(
         w4a16_block_size_m=invocation.get("w4a16_block_size_m"),
         fast_math=bool(invocation.get("fast_math", True)),
         numerical_recipe=invocation.get("numerical_recipe"),
-        controls=controls,
+        controls=query_controls,
         shared_input_scales=(
             has_nvfp4 and experts._impl.can_share_input(input_scales_static=True)
         ),
@@ -328,6 +343,7 @@ def _weight_payload(experts: PreparedExperts) -> dict[str, object]:
         "w13_layout": plan.w13_layout,
         "w4a16_layout": (None if w4a16_layout is None else w4a16_layout.value),
         "trellis_bits": plan.trellis_bits,
+        "fc2_trellis_bits": plan.fc2_trellis_bits,
         "trellis_tile_config": plan.trellis_tile_config,
         "intermediate_hadamard": plan.intermediate_hadamard,
         "trellis_codebook": plan.trellis_codebook,
@@ -436,6 +452,19 @@ def _lower_caps(
         ),
         exl3_roofline=bool(query.controls.get("exl3_roofline", True)),
         exl3_prefill_mode=str(query.controls.get("exl3_prefill_mode", "w2a16")),
+        exl3_mcg_mxfp8_prefill=bool(
+            query.controls.get("exl3_mcg_mxfp8_prefill", True)
+        ),
+        exl3_mcg_mxfp8_cap_w4a16=bool(
+            weight_plan.trellis_shared_input_scales
+            and query.io_dtype == "bfloat16"
+            and not query.collect_activation_amax
+            and (
+                query.route_num_experts is None
+                or query.route_num_experts == 0
+                or query.route_num_experts == query.num_experts
+            )
+        ),
         swiglu_beta=_decode_scalar(query.swiglu_beta),
         prequantized_input=query.prequantized_input,
         reserve_sms=query.reserve_sms,
@@ -1123,6 +1152,10 @@ def _program_carriers(
     launches.extend(item[-1] for item in scratch._mixed_trellis_launches)
     if scratch._exl3_roofline_launches is not None:
         launches.extend(scratch._exl3_roofline_launches.carriers())
+    for _item in scratch._exl3_mcg_mxfp8_launches:
+        _lch = _item[-1]
+        launches.append(_lch.input_rot)
+        launches.append(_lch.dynamic_moe)
     if scratch._prewarmed_route_pack_launches is not None:
         launches.extend(scratch._prewarmed_route_pack_launches.carriers())
     plan = scratch.launch_plan
@@ -1291,6 +1324,7 @@ class _FusedMoePrograms:
     topk_sum_launches: tuple
     mixed_trellis_launches: tuple
     exl3_roofline_launches: object | None
+    exl3_mcg_mxfp8_launches: tuple
     route_pack_launches: object | None
     w4a16: _W4A16PrimaryLaunches | None
     compact: object | None
@@ -1378,6 +1412,7 @@ def compile_fused_moe(
             scratch._prewarmed_topk_sum_launches,
             scratch._mixed_trellis_launches,
             scratch._exl3_roofline_launches,
+            scratch._exl3_mcg_mxfp8_launches,
             scratch._prewarmed_route_pack_launches,
             w4a16,
             compact,
@@ -1852,7 +1887,7 @@ def plan(
                         "deterministic_output": query.deterministic_output,
                     }
                 ),
-                "controls": controls,
+                "controls": query.controls,
                 **({"nvfp4_csf_programs": lsc_payload} if lsc_payload else {}),
             }
         )
@@ -2009,6 +2044,7 @@ def plan(
                 _prewarmed_topk_sum_launches=programs.topk_sum_launches,
                 _mixed_trellis_launches=programs.mixed_trellis_launches,
                 _exl3_roofline_launches=programs.exl3_roofline_launches,
+                _exl3_mcg_mxfp8_launches=programs.exl3_mcg_mxfp8_launches,
                 _prewarmed_route_pack_launches=programs.route_pack_launches,
             )
             launchers = list(programs.launchers)

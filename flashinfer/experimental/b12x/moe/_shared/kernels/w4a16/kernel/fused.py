@@ -94,6 +94,7 @@ class W4A16FusedMoeKernel:
         scale_format: str = "e4m3_k16",
         w13_layout: str = "w13",
         trellis_bits: int = 3,
+        fc2_trellis_bits: int | None = None,
         trellis_codebook: str = LUT_E4M3,
         fc1_trellis_pair_kind: str | None = None,
         fc2_trellis_pair_kind: str | None = None,
@@ -247,6 +248,9 @@ class W4A16FusedMoeKernel:
         self.swiglu_beta = float(swiglu_beta)
         self.weight_layout = weight_layout
         self.trellis_bits = int(trellis_bits)
+        self.fc2_trellis_bits = (
+            self.trellis_bits if fc2_trellis_bits is None else int(fc2_trellis_bits)
+        )
         self.trellis_codebook = str(trellis_codebook).lower()
         if self.weight_layout == "trellis_t256":
             if self.trellis_codebook not in _TRELLIS256_CODEBOOKS:
@@ -271,7 +275,7 @@ class W4A16FusedMoeKernel:
         if self.fc1_trellis_pair_kind is not None:
             if weight_layout != "trellis_t256":
                 raise ValueError("fused trellis pairs require trellis_t256 weights")
-            if self.trellis_bits != 3:
+            if self.trellis_bits != 3 or self.fc2_trellis_bits != 3:
                 raise ValueError(
                     "fused trellis pairs require the trellis_bits=3 base specialization"
                 )
@@ -429,7 +433,7 @@ class W4A16FusedMoeKernel:
             weight_layout=weight_layout,
             scale_format=scale_format,
             w13_layout=("packed" if weight_layout == "trellis_t256" else w13_layout),
-            trellis_bits=self.trellis_bits,
+            trellis_bits=self.fc2_trellis_bits,
             trellis_codebook=self.trellis_codebook,
             trellis_pair_kind=self.fc2_trellis_pair_kind,
             trellis_rate_axis=("k" if self.fc2_trellis_pair_kind is not None else None),
@@ -502,6 +506,7 @@ class W4A16FusedMoeKernel:
             and self.trellis_codebook == LUT_E4M3
             and self.intermediate_hadamard
             and self.trellis_bits == 2
+            and self.fc2_trellis_bits == 2
             and self.fc1_trellis_pair_kind is None
             and self.fc2_trellis_pair_kind is None
             and self.blocks_per_sm == 1
@@ -576,6 +581,7 @@ class W4A16FusedMoeKernel:
             self.swiglu_beta,
             self.weight_layout,
             self.trellis_bits,
+            self.fc2_trellis_bits,
             self.trellis_codebook,
             self.fc1_trellis_pair_kind,
             self.fc2_trellis_pair_kind,

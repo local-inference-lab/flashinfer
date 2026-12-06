@@ -17,7 +17,7 @@ from ._impl import (
     prepare_b12x_trellis_v2_weights,
     prepare_b12x_iq2_xs_weights,
 )
-from .config import TrellisConfig
+from .config import ScaleGranularity, TrellisConfig
 from .source import PackedSource, TrellisSource, WeightSource
 from .trellis_layout import TrellisStaging
 from .weights import (
@@ -29,6 +29,7 @@ from .weights import (
     PreparedExperts,
     PreparedWeightFormat,
     ScaleEncoding,
+    NativeTrellisWeights,
     TrellisWeights,
     WeightEncoding,
     WeightPacking,
@@ -384,6 +385,11 @@ def plan_weights(
             raise ValueError("rotation_dtype requires a uniform full-rotation path")
         recipe = "w4a16"
         bits = source.uniform_bits or 3
+        fc2_bits = (
+            bits
+            if source.fc2_uniform_bits is None
+            else int(source.fc2_uniform_bits)
+        )
         # Match the native K2 intermediate-Hadamard and projection-tiered
         # geometries; container identity does not select an execution policy.
         tile_config = (
@@ -391,7 +397,13 @@ def plan_weights(
             if expert.kind == "intermediate_hadamard" and bits == 2
             else (128, 256, 64, 256)
             if config.codebook.value == "mcg" and source.uniform_bits is None
+            else (128, 128, 128, 128)
+            if geometry.intermediate_size % 256 != 0
             else (64, 256, 64, 256)
+        )
+        trellis_shared_input_scales = (
+            config.scale.input_scales.vectors is ScaleGranularity.PER_LAYER
+            and config.scale.input_scales.gains is ScaleGranularity.NONE
         )
         raw_plan = plan_b12x_fp4_moe_weights(
             quant_modes=recipe,
@@ -404,10 +416,12 @@ def plan_weights(
             w13_layout="w31",
             w4a16_layout="trellis_native",
             trellis_bits=bits,
+            fc2_trellis_bits=fc2_bits,
             trellis_tile_config=tile_config,
             intermediate_hadamard=expert.kind == "intermediate_hadamard",
             trellis_codebook=config.codebook.value,
             trellis_rate_granularity=config.rate.granularity.value,
+            trellis_shared_input_scales=trellis_shared_input_scales,
             intermediate_hadamard_blocks=(
                 None
                 if expert.kind == "none"
@@ -536,8 +550,10 @@ def _prepare_weights(
             plan=plan._impl, weights=weights, allocate=allocate
         )
     elif isinstance(plan.source, TrellisSource):
-        if not isinstance(weights, TrellisWeights):
-            raise TypeError("Trellis preparation requires TrellisWeights")
+        if not isinstance(weights, (TrellisWeights, NativeTrellisWeights)):
+            raise TypeError(
+                "Trellis preparation requires TrellisWeights or NativeTrellisWeights"
+            )
         prepared = prepare_b12x_trellis_v2_weights(
             plan=plan._impl,
             source=plan.source,

@@ -1229,3 +1229,78 @@ def packed_decode_iq2_xxs_to_bfloat2x4(
         loc=loc,
         ip=ip,
     )
+
+
+@dsl_user_op
+def packed_decode_trellis_mcg_to_e4m3x8(
+    win_a, win_b, bits: int = 3, *, loc=None, ip=None
+):
+    """8 MCG trellis windows -> 2 packed E4M3x4 words for SM120 MXFP8 MMA.
+
+    Decodes eight overlapping 16-bit MCG windows in registers to four fp16x2
+    pairs (matching ``packed_dequant_trellis_to_half2x4``) and rounds directly
+    to E4M3x4 words ``(lo, hi)`` with ``lo = [w0..w3]`` and ``hi = [w4..w7]``.
+    MCG codebook values lie in ``[-3.95, +3.95]``, well inside E4M3's normal
+    range at unit scale (UE8M0 ``0x7F``).
+    """
+    bits = int(bits)
+    if bits not in (2, 3, 4):
+        raise ValueError(
+            f"unsupported MCG-E4M3 trellis bitrate {bits}; expected 2, 3, or 4"
+        )
+    asm = """
+        {
+            .reg .b32 w0,w1,w2,w3,w4,w5,w6,w7, lo, hi, M;
+            .reg .b32 h01,h23,h45,h67;
+            .reg .b16 e01,e23,e45,e67;
+            mov.b32 M, __MCG__;
+            and.b32 w7, $2, 0xffff;
+            shr.u32 w6, $2, __B1__;  and.b32 w6, w6, 0xffff;
+            shr.u32 w5, $2, __B2__;  and.b32 w5, w5, 0xffff;
+            shr.u32 w4, $2, __B3__;  and.b32 w4, w4, 0xffff;
+            and.b32 w3, $3, 0xffff;
+            shr.u32 w2, $3, __B1__;  and.b32 w2, w2, 0xffff;
+            shr.u32 w1, $3, __B2__;  and.b32 w1, w1, 0xffff;
+            shr.u32 w0, $3, __B3__;  and.b32 w0, w0, 0xffff;
+            mul.lo.u32 w0, w0, M;  lop3.b32 w0, w0, __MASK__, __OR__, 0x6a;
+            mul.lo.u32 w1, w1, M;  lop3.b32 w1, w1, __MASK__, __OR__, 0x6a;
+            mul.lo.u32 w2, w2, M;  lop3.b32 w2, w2, __MASK__, __OR__, 0x6a;
+            mul.lo.u32 w3, w3, M;  lop3.b32 w3, w3, __MASK__, __OR__, 0x6a;
+            mul.lo.u32 w4, w4, M;  lop3.b32 w4, w4, __MASK__, __OR__, 0x6a;
+            mul.lo.u32 w5, w5, M;  lop3.b32 w5, w5, __MASK__, __OR__, 0x6a;
+            mul.lo.u32 w6, w6, M;  lop3.b32 w6, w6, __MASK__, __OR__, 0x6a;
+            mul.lo.u32 w7, w7, M;  lop3.b32 w7, w7, __MASK__, __OR__, 0x6a;
+            prmt.b32 lo, w0, w1, 0x5410;  prmt.b32 hi, w0, w1, 0x7632;  add.rn.f16x2 h01, lo, hi;
+            prmt.b32 lo, w2, w3, 0x5410;  prmt.b32 hi, w2, w3, 0x7632;  add.rn.f16x2 h23, lo, hi;
+            prmt.b32 lo, w4, w5, 0x5410;  prmt.b32 hi, w4, w5, 0x7632;  add.rn.f16x2 h45, lo, hi;
+            prmt.b32 lo, w6, w7, 0x5410;  prmt.b32 hi, w6, w7, 0x7632;  add.rn.f16x2 h67, lo, hi;
+            cvt.rn.satfinite.e4m3x2.f16x2 e01, h01;
+            cvt.rn.satfinite.e4m3x2.f16x2 e23, h23;
+            cvt.rn.satfinite.e4m3x2.f16x2 e45, h45;
+            cvt.rn.satfinite.e4m3x2.f16x2 e67, h67;
+            mov.b32 $0, {e01, e23};
+            mov.b32 $1, {e45, e67};
+        }
+        """
+    asm = _trellis_mcg_asm_constants(
+        asm.replace("__B1__", str(bits))
+        .replace("__B2__", str(2 * bits))
+        .replace("__B3__", str(3 * bits))
+    )
+    result = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32(), T.i32()]),
+        [
+            Uint32(win_a).ir_value(loc=loc, ip=ip),
+            Uint32(win_b).ir_value(loc=loc, ip=ip),
+        ],
+        asm,
+        "=r,=r,r,r",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    lo = llvm.extractvalue(T.i32(), result, [0], loc=loc, ip=ip)
+    hi = llvm.extractvalue(T.i32(), result, [1], loc=loc, ip=ip)
+    return Uint32(lo), Uint32(hi)
