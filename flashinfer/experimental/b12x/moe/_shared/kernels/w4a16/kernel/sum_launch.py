@@ -53,6 +53,17 @@ def compile_w4a16_topk_sum(
     route_cutlass_dtype = (
         cutlass.Int32 if route_ids_dtype == torch.int32 else cutlass.Int64
     )
+    vec8_tiles_h = (
+        2
+        if (
+            int(m) >= 128
+            and not full_rotation
+            and not float32_output
+            and hidden_size % 8 == 0
+            and hidden_size // 8 >= 256
+        )
+        else None
+    )
     cache_key = (
         "w4a16_topk_sum",
         element_dtype,
@@ -67,6 +78,7 @@ def compile_w4a16_topk_sum(
         bool(broadcast_svh),
         bool(float32_output),
         apply_topk_weights,
+        vec8_tiles_h,
     )
     cached = _SUM_CACHE.get(cache_key)
     if cached is not None:
@@ -108,6 +120,7 @@ def compile_w4a16_topk_sum(
         broadcast_svh=broadcast_svh,
         float32_output=float32_output,
         apply_topk_weights=apply_topk_weights,
+        vec8_tiles_h=vec8_tiles_h,
     )
     raise_if_kernel_resolution_frozen(
         "cute.compile", target=kernel, cache_key=cache_key
