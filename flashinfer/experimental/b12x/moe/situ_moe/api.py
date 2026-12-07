@@ -14,8 +14,13 @@ from b12x.preparation.types import require_prepared
 
 from ..._lib.gating import default_is_supported
 from . import META
-from ._preparation import Binding, make_plan
-from ._quant import partition_csf_slab_offsets
+from ._scales import (
+    PreparedCsfScales,
+    PreparedMxfp8Scale,
+    partition_csf_slab_offsets,
+    prepare_csf_scales,
+    prepare_mxfp8_scale,
+)
 from ._tuning import SituMoeConfig, SituMoeQuery, validate_query
 
 _COMPONENT = "moe.situ_moe"
@@ -36,8 +41,34 @@ class Caps:
     deterministic_output: bool = False
 
 
+@dataclass(frozen=True)
+class Binding:
+    """Bound tensors and cached CuTe operand views for one prepared ``situ_moe`` invocation."""
+
+    plan: Plan
+    x: torch.Tensor
+    ids: torch.Tensor
+    weights: torch.Tensor
+    w13: torch.Tensor
+    s13: torch.Tensor
+    w2: torch.Tensor
+    s2: torch.Tensor
+    output: torch.Tensor
+    g13: torch.Tensor | None
+    g2: torch.Tensor | None
+    s13_exc: torch.Tensor | None
+    s13_slab_offsets: torch.Tensor | None
+    s2_exc: torch.Tensor | None
+    s2_slab_offsets: torch.Tensor | None
+    scratch_views: dict[str, torch.Tensor]
+    _operands: object = None
+    _retained_tensors: tuple[torch.Tensor, ...] = ()
+
+
 def plan(caps: Caps, *, invocation=None, override: SituMoeConfig | None = None) -> Plan:
     """Declare a prepared SiTU MoE execution plan."""
+    from ._preparation import make_plan
+
     return make_plan(caps, invocation=invocation, override=override)
 
 
@@ -49,9 +80,9 @@ def bind(
     ids: torch.Tensor,
     weights: torch.Tensor,
     w13: torch.Tensor,
-    s13: torch.Tensor,
+    s13: torch.Tensor | PreparedCsfScales | PreparedMxfp8Scale,
     w2: torch.Tensor,
-    s2: torch.Tensor,
+    s2: torch.Tensor | PreparedCsfScales | PreparedMxfp8Scale,
     output: torch.Tensor,
     g13: torch.Tensor | None = None,
     g2: torch.Tensor | None = None,
@@ -133,6 +164,8 @@ __all__ = [
     "Binding",
     "Caps",
     "Plan",
+    "PreparedCsfScales",
+    "PreparedMxfp8Scale",
     "SituMoeConfig",
     "SituMoeQuery",
     "bind",
@@ -140,6 +173,8 @@ __all__ = [
     "is_supported",
     "partition_csf_slab_offsets",
     "plan",
+    "prepare_csf_scales",
+    "prepare_mxfp8_scale",
     "run",
     "supports",
 ]

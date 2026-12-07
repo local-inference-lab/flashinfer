@@ -43,8 +43,16 @@ from b12x._lib.intrinsics.packed import pack_f32x2_to_bfloat2
 from ._math import (
     ld_global_nc_l2evict_v4_u32,
     ld_global_nc_u8,
-    rcp_rn_f32,
+    nvfp4_gain_ratio,
+    shfl_up_i32,
     situ_activate_f32,
+)
+from ._tuning import (
+    SMEM_LIMIT_BYTES,
+    prefill_build_tasks_smem_bytes,
+    prefill_mxfp8_smem_layout,
+    prefill_nvfp4_smem_layout,
+    small_prefill_build_tasks_smem_bytes,
 )
 
 
@@ -126,22 +134,25 @@ class SituPrefillRoutePackKernel:
 
 
 class SituPrefillBuildTasksKernel:
-    """Single-CTA task-table builder mapping ``counts[E]`` -> ``(task_expert, task_begin)``."""
+    """Single-CTA parallel task-table builder mapping ``counts[E]`` -> ``(task_expert, task_begin)``."""
 
     def __init__(self, num_experts: int, tile_m: int):
         self.num_experts = int(num_experts)
         self.tile_m = int(tile_m)
         self.threads = 128
+        self.smem_bytes = prefill_build_tasks_smem_bytes(self.num_experts)
+        if self.smem_bytes > SMEM_LIMIT_BYTES:
+            raise ValueError(
+                f"prefill task builder requires {self.smem_bytes} B shared memory, "
+                f"exceeding SM120 limit {SMEM_LIMIT_BYTES} B"
+            )
 
     def _get_shared_storage_cls(self):
-        E = self.num_experts
-
         class SharedStorage:
             pass
 
         SharedStorage.__annotations__ = {
-            "counts": cute.struct.MemRange[cutlass.Int32, E],
-            "offsets": cute.struct.MemRange[cutlass.Int32, E],
+            "warp_totals": cute.struct.MemRange[cutlass.Int32, 4],
         }
         return cute.struct(SharedStorage)
 
@@ -168,50 +179,64 @@ class SituPrefillBuildTasksKernel:
         mTaskBegin: cute.Tensor,
     ):
         tid = Int32(cute.arch.thread_idx()[0])
+        warp = tid // Int32(32)
+        lane = tid % Int32(32)
         smem = cutlass.memory.SmemAllocator()
         storage = smem.allocate(self._get_shared_storage_cls())
-        s_cnt = storage.counts.get_tensor(cute.make_layout((self.num_experts,)))
-        s_off = storage.offsets.get_tensor(cute.make_layout((self.num_experts,)))
+        s_warp_totals = storage.warp_totals.get_tensor(cute.make_layout((4,)))
 
-        e_iters: cutlass.Constexpr = (
-            self.num_experts + self.threads - 1
-        ) // self.threads
-        for it in cutlass.range_constexpr(e_iters):
-            e = tid + Int32(it * self.threads)
-            if e < Int32(self.num_experts):
-                s_cnt[e] = mCounts[e]
+        chunk_e: cutlass.Constexpr = (self.num_experts + self.threads - 1) // self.threads
+        e_start = tid * Int32(chunk_e)
+        e_end = cutlass.min(e_start + Int32(chunk_e), Int32(self.num_experts))
+
+        my_sum = Int32(0)
+        e = e_start
+        while e < e_end:
+            c = mCounts[e]
+            if c > Int32(0):
+                my_sum = my_sum + (c + Int32(self.tile_m - 1)) // Int32(self.tile_m)
+            e = e + Int32(1)
+
+        # Full-warp inclusive scan (all 32 lanes execute shfl_up unconditionally).
+        v = my_sum
+        for delta in (1, 2, 4, 8, 16):
+            other = shfl_up_i32(v, delta)
+            if lane >= Int32(delta):
+                v = v + other
+        if lane == Int32(31):
+            s_warp_totals[warp] = v
         cute.arch.barrier()
 
-        if tid == Int32(0):
-            running = Int32(0)
-            for e in range(self.num_experts):
-                s_off[e] = running
-                c = s_cnt[e]
-                if c > Int32(0):
-                    running = running + (c + Int32(self.tile_m - 1)) // Int32(
-                        self.tile_m
-                    )
-        cute.arch.barrier()
+        warp_prefix = Int32(0)
+        if warp > Int32(0):
+            warp_prefix = warp_prefix + s_warp_totals[0]
+        if warp > Int32(1):
+            warp_prefix = warp_prefix + s_warp_totals[1]
+        if warp > Int32(2):
+            warp_prefix = warp_prefix + s_warp_totals[2]
 
-        for it in cutlass.range_constexpr(e_iters):
-            e = tid + Int32(it * self.threads)
-            if e < Int32(self.num_experts):
-                c = s_cnt[e]
-                if c > Int32(0):
-                    base = s_off[e]
-                    nt = (c + Int32(self.tile_m - 1)) // Int32(self.tile_m)
-                    t = Int32(0)
-                    while t < nt:
-                        mTaskExpert[base + t] = e
-                        mTaskBegin[base + t] = t * Int32(self.tile_m)
-                        t = t + Int32(1)
+        base = warp_prefix + v - my_sum
+        e = e_start
+        while e < e_end:
+            c = mCounts[e]
+            if c > Int32(0):
+                nt = (c + Int32(self.tile_m - 1)) // Int32(self.tile_m)
+                t = Int32(0)
+                while t < nt:
+                    mTaskExpert[base + t] = e
+                    mTaskBegin[base + t] = t * Int32(self.tile_m)
+                    t = t + Int32(1)
+                base = base + nt
+            e = e + Int32(1)
 
 
 class SituSmallPrefillBuildTasksKernel:
-    """Single-CTA fused clear + pack + task-table builder for small batches (R <= 512).
+    """Single-CTA parallel clear + stable pack + task-table builder for small batches (R <= 512).
 
     Replaces 3 kernel launches (route_clear + route_pack + build_tasks) and all
-    global atomics with 1 CTA using SMEM-only deterministic packing.
+    global atomics with 1 CTA where all 128 threads partition experts contiguously,
+    perform a single broadcast scan of ``s_ids`` to pack routes in strict ascending
+    order, and compute task offsets with a parallel warp-shuffle prefix sum.
     """
 
     def __init__(self, num_experts: int, max_routes: int, tile_m: int, max_tasks: int):
@@ -220,6 +245,15 @@ class SituSmallPrefillBuildTasksKernel:
         self.tile_m = int(tile_m)
         self.max_tasks = int(max_tasks)
         self.threads = 128
+        self.smem_bytes = small_prefill_build_tasks_smem_bytes(
+            self.num_experts, self.max_routes
+        )
+        if self.smem_bytes > SMEM_LIMIT_BYTES:
+            raise ValueError(
+                f"small prefill route packer requires {self.smem_bytes} B shared memory for "
+                f"num_experts={self.num_experts}, max_routes={self.max_routes}, "
+                f"exceeding SM120 limit {SMEM_LIMIT_BYTES} B"
+            )
 
     def _get_shared_storage_cls(self):
         E = self.num_experts
@@ -231,7 +265,7 @@ class SituSmallPrefillBuildTasksKernel:
         SharedStorage.__annotations__ = {
             "ids": cute.struct.MemRange[cutlass.Int32, R],
             "counts": cute.struct.MemRange[cutlass.Int32, E],
-            "offsets": cute.struct.MemRange[cutlass.Int32, E],
+            "warp_totals": cute.struct.MemRange[cutlass.Int32, 4],
         }
         return cute.struct(SharedStorage)
 
@@ -266,17 +300,23 @@ class SituSmallPrefillBuildTasksKernel:
         num_routes: Int32,
     ):
         tid = Int32(cute.arch.thread_idx()[0])
+        warp = tid // Int32(32)
+        lane = tid % Int32(32)
         smem = cutlass.memory.SmemAllocator()
         storage = smem.allocate(self._get_shared_storage_cls())
         s_ids = storage.ids.get_tensor(cute.make_layout((self.max_routes,)))
         s_cnt = storage.counts.get_tensor(cute.make_layout((self.num_experts,)))
-        s_off = storage.offsets.get_tensor(cute.make_layout((self.num_experts,)))
+        s_warp_totals = storage.warp_totals.get_tensor(cute.make_layout((4,)))
 
-        e_iters: cutlass.Constexpr = (self.num_experts + self.threads - 1) // self.threads
-        for it in cutlass.range_constexpr(e_iters):
-            e = tid + Int32(it * self.threads)
-            if e < Int32(self.num_experts):
-                s_cnt[e] = Int32(0)
+        n_routes = cutlass.min(num_routes, Int32(self.max_routes))
+        chunk_e: cutlass.Constexpr = (self.num_experts + self.threads - 1) // self.threads
+        e_start = tid * Int32(chunk_e)
+        e_end = cutlass.min(e_start + Int32(chunk_e), Int32(self.num_experts))
+
+        e = e_start
+        while e < e_end:
+            s_cnt[e] = Int32(0)
+            e = e + Int32(1)
 
         t_iters: cutlass.Constexpr = (self.max_tasks + self.threads - 1) // self.threads
         for it in cutlass.range_constexpr(t_iters):
@@ -287,42 +327,84 @@ class SituSmallPrefillBuildTasksKernel:
         r_iters: cutlass.Constexpr = (self.max_routes + self.threads - 1) // self.threads
         for it in cutlass.range_constexpr(r_iters):
             r = tid + Int32(it * self.threads)
-            if r < num_routes:
+            if r < n_routes:
                 s_ids[r] = mIds[r]
         cute.arch.barrier()
 
-        if tid == Int32(0):
-            r = Int32(0)
-            while r < num_routes:
-                e = s_ids[r]
-                if e >= Int32(0) and e < Int32(self.num_experts):
-                    pos = s_cnt[e]
-                    mRows[e, pos] = r
-                    s_cnt[e] = pos + Int32(1)
-                r = r + Int32(1)
-            running = Int32(0)
-            for e in range(self.num_experts):
-                s_off[e] = running
-                c = s_cnt[e]
-                if c > Int32(0):
-                    running = running + (c + Int32(self.tile_m - 1)) // Int32(
-                        self.tile_m
-                    )
+        # Parallel stable route packing: each thread owns contiguous experts [e_start, e_end)
+        # and scans broadcast s_ids[0..n_routes-1] once in ascending order (zero atomics).
+        s_ids_addr = shared_ptr_to_u32(storage.ids.data_ptr())
+        my_sum = Int32(0)
+        if const_expr(chunk_e == 1):
+            if e_start < Int32(self.num_experts):
+                row_ptr = get_ptr_as_int64(
+                    mRows, Int64(e_start) * Int64(self.max_routes)
+                )
+                pos = Int32(0)
+                r = Int32(0)
+                while r < n_routes:
+                    eid = ld_shared_u32(s_ids_addr + r * Int32(4)).to(Int32)
+                    if eid == e_start:
+                        st_global_u32(
+                            row_ptr + Int64(pos) * Int64(4), r.to(Uint32)
+                        )
+                        pos = pos + Int32(1)
+                    r = r + Int32(1)
+                s_cnt[e_start] = pos
+                mCounts[e_start] = pos
+                if pos > Int32(0):
+                    my_sum = (pos + Int32(self.tile_m - 1)) // Int32(self.tile_m)
+        else:
+            if e_start < e_end:
+                r = Int32(0)
+                while r < n_routes:
+                    eid = ld_shared_u32(s_ids_addr + r * Int32(4)).to(Int32)
+                    if eid >= e_start and eid < e_end:
+                        pos = s_cnt[eid]
+                        mRows[eid, pos] = r
+                        s_cnt[eid] = pos + Int32(1)
+                    r = r + Int32(1)
+                e = e_start
+                while e < e_end:
+                    c = s_cnt[e]
+                    mCounts[e] = c
+                    if c > Int32(0):
+                        my_sum = my_sum + (c + Int32(self.tile_m - 1)) // Int32(
+                            self.tile_m
+                        )
+                    e = e + Int32(1)
+
+        # Full-warp inclusive scan (all 32 lanes active, zero divergence).
+        v = my_sum
+        for delta in (1, 2, 4, 8, 16):
+            other = shfl_up_i32(v, delta)
+            if lane >= Int32(delta):
+                v = v + other
+        if lane == Int32(31):
+            s_warp_totals[warp] = v
         cute.arch.barrier()
 
-        for it in cutlass.range_constexpr(e_iters):
-            e = tid + Int32(it * self.threads)
-            if e < Int32(self.num_experts):
-                c = s_cnt[e]
-                mCounts[e] = c
-                if c > Int32(0):
-                    base = s_off[e]
-                    nt = (c + Int32(self.tile_m - 1)) // Int32(self.tile_m)
-                    t = Int32(0)
-                    while t < nt:
-                        mTaskExpert[base + t] = e
-                        mTaskBegin[base + t] = t * Int32(self.tile_m)
-                        t = t + Int32(1)
+        warp_prefix = Int32(0)
+        if warp > Int32(0):
+            warp_prefix = warp_prefix + s_warp_totals[0]
+        if warp > Int32(1):
+            warp_prefix = warp_prefix + s_warp_totals[1]
+        if warp > Int32(2):
+            warp_prefix = warp_prefix + s_warp_totals[2]
+
+        base = warp_prefix + v - my_sum
+        e = e_start
+        while e < e_end:
+            c = s_cnt[e]
+            if c > Int32(0):
+                nt = (c + Int32(self.tile_m - 1)) // Int32(self.tile_m)
+                t = Int32(0)
+                while t < nt:
+                    mTaskExpert[base + t] = e
+                    mTaskBegin[base + t] = t * Int32(self.tile_m)
+                    t = t + Int32(1)
+                base = base + nt
+            e = e + Int32(1)
 
 
 class SituPrefillNVFP4Kernel:
@@ -385,27 +467,27 @@ class SituPrefillNVFP4Kernel:
         self.m_frags = (self.tile_m // self.m_warps) // 16
         self.n_frags = (self.tile_n // self.n_warps) // 8
 
-        # Double-buffered SMEM layout (all 16B aligned):
+        # Double-buffered SMEM layout (all 16B aligned), shared with tuning admission:
         #   s_routes[BM] i32
         #   stage 0 & 1: s_a[BM, k_bytes] + s_b[BN, k_bytes] + s_sfa[BM, k_sf_bytes] (+ s_sfb[BN, k_sf_bytes] if dense)
         #   s_csf_sfb[BN, k_blocks] u8 (if has_csf, decoded once per CTA)
-        self.off_routes = 0
-        self.off_stage0 = ((self.tile_m * 4 + 15) // 16) * 16
-        self.st_off_a = 0
-        self.st_off_b = self.tile_m * self.k_bytes
-        self.st_off_sfa = self.st_off_b + self.tile_n * self.k_bytes
-        self.st_off_sfb = self.st_off_sfa + ((self.tile_m * self.k_sf_bytes + 15) // 16) * 16
-        stage_end = self.st_off_sfb + (0 if self.has_csf else self.tile_n * self.k_sf_bytes)
-        self.stage_stride = ((stage_end + 15) // 16) * 16
-        self.off_csf_sfb = self.off_stage0 + 2 * self.stage_stride
-        csf_bytes = self.tile_n * self.k_blocks if self.has_csf else 0
-        self.smem_bytes = ((self.off_csf_sfb + csf_bytes + 15) // 16) * 16
-        smem_limit = 99 * 1024
-        if self.smem_bytes > smem_limit:
+        smem_layout = prefill_nvfp4_smem_layout(
+            self.k_dim, self.tile_m, self.has_csf, self.tile_n
+        )
+        self.off_routes = smem_layout["off_routes"]
+        self.off_stage0 = smem_layout["off_stage0"]
+        self.st_off_a = smem_layout["st_off_a"]
+        self.st_off_b = smem_layout["st_off_b"]
+        self.st_off_sfa = smem_layout["st_off_sfa"]
+        self.st_off_sfb = smem_layout["st_off_sfb"]
+        self.stage_stride = smem_layout["stage_stride"]
+        self.off_csf_sfb = smem_layout["off_csf_sfb"]
+        self.smem_bytes = smem_layout["smem_bytes"]
+        if self.smem_bytes > SMEM_LIMIT_BYTES:
             raise ValueError(
                 f"NVFP4 prefill (BM={self.tile_m}, BN={self.tile_n}, K={self.k_dim}, "
                 f"has_csf={self.has_csf}) requires {self.smem_bytes} B shared memory, "
-                f"exceeding SM120 limit {smem_limit} B"
+                f"exceeding SM120 limit {SMEM_LIMIT_BYTES} B"
             )
 
     def _get_shared_storage_cls(self):
@@ -576,15 +658,20 @@ class SituPrefillNVFP4Kernel:
                             st_shared_u8(s_csf_sfb + dst_off + Int32(1), hi.to(Uint8))
                 cute.arch.barrier()
 
-                exc_start = mSlabOffs[first_slab_idx]
-                exc_end = mSlabOffs[first_slab_idx + Int32(self.slabs_per_tile)]
+                exc_len = Int32(mExc.shape[0])
+                exc_start = cutlass.max(Int32(0), mSlabOffs[first_slab_idx])
+                exc_end = cutlass.min(
+                    mSlabOffs[first_slab_idx + Int32(self.slabs_per_tile)], exc_len
+                )
                 tile_flat_base = slab0 * Int32(16 * self.k_blocks)
+                tile_flat_limit = Int32(self.tile_n * self.k_blocks)
                 pos = exc_start + tid
                 while pos < exc_end:
                     rec = ld_global_nc_u32(get_ptr_as_int64(mExc, Int64(pos)))
                     flat = (rec & Uint32(0xFFFFFF)).to(Int32) - tile_flat_base
-                    val = ((rec >> Uint32(24)) & Uint32(0xFF)).to(Uint8)
-                    st_shared_u8(s_csf_sfb + flat, val)
+                    if flat >= Int32(0) and flat < tile_flat_limit:
+                        val = ((rec >> Uint32(24)) & Uint32(0xFF)).to(Uint8)
+                        st_shared_u8(s_csf_sfb + flat, val)
                     pos = pos + Int32(self.threads)
             cute.arch.barrier()
 
@@ -933,8 +1020,8 @@ class SituPrefillNVFP4Kernel:
 
             # Epilogue: apply outer/global gain; if is_fc1, fuse interleaved (gate, up) SiTU + route weight;
             # if is_fc2 + fused_route_sum, scatter-add bf16x2 directly into mOut[tok, col0:col0+2]!
-            g_ratio = mG[expert] * rcp_rn_f32(
-                Float32(1536.0) * mG[Int32(self.num_experts) + expert]
+            g_ratio = nvfp4_gain_ratio(
+                mG[expert], mG[Int32(self.num_experts) + expert]
             )
             out_base = get_ptr_as_int64(mOut, Int64(0))
             for mf in cutlass.range_constexpr(self.m_frags):
@@ -1079,14 +1166,23 @@ class SituPrefillMXFP8Kernel:
         self.m_frags = (self.tile_m // self.m_warps) // 16
         self.n_frags = (self.tile_n // self.n_warps) // 8
 
-        self.off_routes = 0
-        self.off_stage0 = ((self.tile_m * 4 + 15) // 16) * 16
-        self.st_off_a = 0
-        self.st_off_b = self.tile_m * self.k_bytes
-        self.st_off_sfa = self.st_off_b + self.tile_n * self.k_bytes
-        self.st_off_sfb = self.st_off_sfa + ((self.tile_m * 4 + 15) // 16) * 16
-        self.stage_stride = ((self.st_off_sfb + self.tile_n * 4 + 15) // 16) * 16
-        self.smem_bytes = self.off_stage0 + 2 * self.stage_stride
+        smem_layout = prefill_mxfp8_smem_layout(
+            self.k_dim, self.tile_m, self.tile_n
+        )
+        self.off_routes = smem_layout["off_routes"]
+        self.off_stage0 = smem_layout["off_stage0"]
+        self.st_off_a = smem_layout["st_off_a"]
+        self.st_off_b = smem_layout["st_off_b"]
+        self.st_off_sfa = smem_layout["st_off_sfa"]
+        self.st_off_sfb = smem_layout["st_off_sfb"]
+        self.stage_stride = smem_layout["stage_stride"]
+        self.smem_bytes = smem_layout["smem_bytes"]
+        if self.smem_bytes > SMEM_LIMIT_BYTES:
+            raise ValueError(
+                f"MXFP8 prefill (BM={self.tile_m}, BN={self.tile_n}, K={self.k_dim}) "
+                f"requires {self.smem_bytes} B shared memory, exceeding SM120 limit "
+                f"{SMEM_LIMIT_BYTES} B"
+            )
 
     def _get_shared_storage_cls(self):
         nbytes = self.smem_bytes

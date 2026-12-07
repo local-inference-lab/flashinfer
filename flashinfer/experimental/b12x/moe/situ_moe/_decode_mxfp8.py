@@ -31,7 +31,7 @@ from ._math import (
 )
 
 
-SMEM_LIMIT_BYTES = 99 * 1024
+from ._tuning import SMEM_LIMIT_BYTES, decode_mxfp8_smem_layout
 
 
 @cute.jit
@@ -109,12 +109,18 @@ class SituDecodeFC1MXFP8Kernel:
         self.k_blocks = self.hidden // 32
         self.k_iters = self.hidden // 128  # 16 lanes x 8B = 128B/iter = 4 blocks/iter
         self.threads = 128
-        self.token_chunk = min(4, self.max_tokens)
-
         self.act_q_bytes = self.hidden
         self.act_s_bytes = self.k_blocks * 4
-        self.act_stride_bytes = ((self.act_q_bytes + self.act_s_bytes + 15) // 16) * 16
-        self.smem_bytes = self.token_chunk * self.act_stride_bytes
+        (
+            self.act_stride_bytes,
+            self.token_chunk,
+            self.smem_bytes,
+        ) = decode_mxfp8_smem_layout(self.hidden, self.max_tokens)
+        if self.smem_bytes > SMEM_LIMIT_BYTES:
+            raise ValueError(
+                f"MXFP8 FC1 decode requires {self.smem_bytes} B shared memory for "
+                f"hidden={self.hidden}, exceeding SM120 limit {SMEM_LIMIT_BYTES} B"
+            )
 
     def _get_shared_storage_cls(self):
         nbytes = self.smem_bytes
@@ -289,12 +295,18 @@ class SituDecodeFC2MXFP8Kernel:
         self.k_blocks = self.intermediate // 32
         self.k_iters = self.intermediate // 64
         self.threads = 128
-        self.token_chunk = min(4, self.max_tokens)
-
         self.act_q_bytes = self.intermediate
         self.act_s_bytes = self.k_blocks * 4
-        self.act_stride_bytes = ((self.act_q_bytes + self.act_s_bytes + 15) // 16) * 16
-        self.smem_bytes = self.token_chunk * self.act_stride_bytes
+        (
+            self.act_stride_bytes,
+            self.token_chunk,
+            self.smem_bytes,
+        ) = decode_mxfp8_smem_layout(self.intermediate, self.max_tokens)
+        if self.smem_bytes > SMEM_LIMIT_BYTES:
+            raise ValueError(
+                f"MXFP8 FC2 decode requires {self.smem_bytes} B shared memory for "
+                f"intermediate={self.intermediate}, exceeding SM120 limit {SMEM_LIMIT_BYTES} B"
+            )
 
     def _get_shared_storage_cls(self):
         nbytes = self.smem_bytes

@@ -37,6 +37,12 @@ from ._math import (
     shfl_xor_f32,
     ue8m0_byte_to_f32,
 )
+from ._scales import partition_csf_slab_offsets
+from ._tuning import (
+    SMEM_LIMIT_BYTES,
+    quant_nvfp4_smem_bytes,
+    small_route_pack_smem_bytes,
+)
 
 
 @dsl_user_op
@@ -125,48 +131,6 @@ def _u32_as_f32(x: Uint32, *, loc=None, ip=None) -> Float32:
     )
 
 
-def partition_csf_slab_offsets(
-    exceptions: torch.Tensor,
-    starts: torch.Tensor,
-    num_experts: int,
-    rows: int,
-    cols: int,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Partition expert-major CSF exceptions into per-16-row-slab contiguous ranges.
-
-    Executed once at weight-load time on GPU. Returns ``(slab_exceptions, slab_offsets)``
-    where ``slab_offsets`` has shape ``[E * (rows // 16) + 1]`` (int32) and
-    ``slab_exceptions`` has the exact same ``uint32`` exception records sorted by
-    ``(expert, slab)``.
-    """
-    if rows % 16:
-        raise ValueError(f"CSF rows must be a multiple of 16, got {rows}")
-    slabs = rows // 16
-    total_slabs = num_experts * slabs
-    device = exceptions.device
-    if exceptions.numel() == 0:
-        return (
-            torch.empty((0,), dtype=torch.uint32, device=device),
-            torch.zeros((total_slabs + 1,), dtype=torch.int32, device=device),
-        )
-    exc_u32 = exceptions.contiguous()
-    starts_i64 = starts.to(torch.int64)
-    counts_per_expert = starts_i64[1:] - starts_i64[:-1]
-    expert_ids = torch.repeat_interleave(
-        torch.arange(num_experts, dtype=torch.int64, device=device), counts_per_expert
-    )
-    flats = exc_u32.to(torch.int64) & 0xFFFFFF
-    slab_in_expert = flats // (16 * cols)
-    global_slab = expert_ids * slabs + slab_in_expert
-    order = torch.argsort(global_slab, stable=True)
-    sorted_exc = exc_u32.index_select(0, order).contiguous()
-    sorted_slab = global_slab.index_select(0, order)
-    slab_counts = torch.bincount(sorted_slab, minlength=total_slabs).to(torch.int32)
-    slab_offsets = torch.zeros((total_slabs + 1,), dtype=torch.int32, device=device)
-    slab_offsets[1:] = torch.cumsum(slab_counts, dim=0, dtype=torch.int32)
-    return sorted_exc, slab_offsets
-
-
 class SituInputQuantNVFP4Kernel:
     """Exact Inkling-2-Mini four-or-six MAE block-16 NVFP4 row quantizer.
 
@@ -180,6 +144,12 @@ class SituInputQuantNVFP4Kernel:
         self.hidden = int(hidden)
         self.num_blocks = self.hidden // 16
         self.threads = 128
+        self.smem_bytes = quant_nvfp4_smem_bytes(self.hidden)
+        if self.smem_bytes > SMEM_LIMIT_BYTES:
+            raise ValueError(
+                f"NVFP4 input quantizer requires {self.smem_bytes} B shared memory for "
+                f"hidden={self.hidden}, exceeding SM120 limit {SMEM_LIMIT_BYTES} B"
+            )
 
     def _get_shared_storage_cls(self):
         row_bytes = self.hidden * 2
@@ -434,6 +404,13 @@ class SituSmallRoutePackKernel:
         self.num_experts = int(num_experts)
         self.num_routes = int(num_routes)
         self.max_slots = min(self.num_experts, self.num_routes)
+        self.smem_bytes = small_route_pack_smem_bytes(self.num_experts, self.num_routes)
+        if self.smem_bytes > SMEM_LIMIT_BYTES:
+            raise ValueError(
+                f"decode route packer requires {self.smem_bytes} B shared memory for "
+                f"num_experts={self.num_experts}, num_routes={self.num_routes}, "
+                f"exceeding SM120 limit {SMEM_LIMIT_BYTES} B"
+            )
 
     def _get_shared_storage_cls(self):
         E = self.num_experts
@@ -564,15 +541,15 @@ class SituRouteSumKernel:
         m_rows = mOut.shape[0]
         h_tiles = (self.hidden // 2 + self.pairs_per_cta - 1) // self.pairs_per_cta
         self.kernel(mRouteOut, mIds, mOut).launch(
-            grid=(h_tiles, m_rows, 1),
+            grid=(m_rows, h_tiles, 1),
             block=[self.threads, 1, 1],
             stream=stream,
         )
 
     @cute.kernel
     def kernel(self, mRouteOut: cute.Tensor, mIds: cute.Tensor, mOut: cute.Tensor):
-        tile = Int32(cute.arch.block_idx()[0])
-        tok = Int32(cute.arch.block_idx()[1])
+        tok = Int32(cute.arch.block_idx()[0])
+        tile = Int32(cute.arch.block_idx()[1])
         tid = Int32(cute.arch.thread_idx()[0])
         pair_col = tile * Int32(self.pairs_per_cta) + tid
         if pair_col < Int32(self.hidden // 2):

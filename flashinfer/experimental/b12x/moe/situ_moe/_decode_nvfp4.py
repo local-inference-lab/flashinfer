@@ -35,11 +35,12 @@ from ._math import (
     ld_global_nc_v2_u32,
     ld_shared_u8,
     load_dense_slab_to_smem,
-    rcp_rn_f32,
+    nvfp4_gain_ratio,
     shfl_idx_f32,
     shfl_xor_f32,
     situ_activate_f32,
 )
+from ._tuning import SMEM_LIMIT_BYTES, decode_nvfp4_smem_layout
 
 
 @cute.jit
@@ -115,21 +116,17 @@ class SituDecodeFC1NVFP4Kernel:
         self.scale_bytes = 16 * self.k_blocks
         self.act_f16_bytes_per_tok = self.hidden * 2  # K * 2B
         self.act_scale_bytes_per_tok = self.k_blocks * 4  # stored as u32 E4M3 byte
-        self.act_stride_bytes = (
-            self.act_f16_bytes_per_tok + self.act_scale_bytes_per_tok
-        )
-        scale_padded = ((self.scale_bytes + 15) // 16) * 16
-        # Tile up to 4 active tokens per expert when SMEM permits (SM120 limit = 99 KiB).
-        smem_limit = 99 * 1024
-        chunk = min(4, self.max_tokens)
-        while chunk > 1 and scale_padded + chunk * self.act_stride_bytes > smem_limit:
-            chunk -= 1
-        self.token_chunk = chunk
-        self.smem_bytes = scale_padded + self.token_chunk * self.act_stride_bytes
-        if self.smem_bytes > smem_limit:
+        (
+            scale_padded,
+            self.act_stride_bytes,
+            self.token_chunk,
+            self.smem_bytes,
+        ) = decode_nvfp4_smem_layout(self.hidden, self.max_tokens)
+        del scale_padded
+        if self.smem_bytes > SMEM_LIMIT_BYTES:
             raise ValueError(
                 f"NVFP4 FC1 decode requires {self.smem_bytes} B shared memory for "
-                f"hidden={self.hidden}, exceeding SM120 limit {smem_limit} B"
+                f"hidden={self.hidden}, exceeding SM120 limit {SMEM_LIMIT_BYTES} B"
             )
 
     def _get_shared_storage_cls(self):
@@ -250,8 +247,8 @@ class SituDecodeFC1NVFP4Kernel:
                 (Int64(expert) * Int64(self.n_rows) + Int64(row_in_expert))
                 * Int64(self.hidden // 2),
             )
-            g_ratio = mG13[expert] * rcp_rn_f32(
-                Float32(1536.0) * mG13[Int32(self.num_experts) + expert]
+            g_ratio = nvfp4_gain_ratio(
+                mG13[expert], mG13[Int32(self.num_experts) + expert]
             )
 
             # Process routed tokens for this expert in chunks of self.token_chunk (reusing weights in regs!).
@@ -375,20 +372,17 @@ class SituDecodeFC2NVFP4Kernel:
         self.scale_bytes = 16 * self.k_blocks
         self.act_f16_bytes_per_tok = self.intermediate * 2
         self.act_scale_bytes_per_tok = self.k_blocks * 4
-        self.act_stride_bytes = (
-            self.act_f16_bytes_per_tok + self.act_scale_bytes_per_tok
-        )
-        scale_padded = ((self.scale_bytes + 15) // 16) * 16
-        smem_limit = 99 * 1024
-        chunk = min(4, self.max_tokens)
-        while chunk > 1 and scale_padded + chunk * self.act_stride_bytes > smem_limit:
-            chunk -= 1
-        self.token_chunk = chunk
-        self.smem_bytes = scale_padded + self.token_chunk * self.act_stride_bytes
-        if self.smem_bytes > smem_limit:
+        (
+            scale_padded,
+            self.act_stride_bytes,
+            self.token_chunk,
+            self.smem_bytes,
+        ) = decode_nvfp4_smem_layout(self.intermediate, self.max_tokens)
+        del scale_padded
+        if self.smem_bytes > SMEM_LIMIT_BYTES:
             raise ValueError(
                 f"NVFP4 FC2 decode requires {self.smem_bytes} B shared memory for "
-                f"intermediate={self.intermediate}, exceeding SM120 limit {smem_limit} B"
+                f"intermediate={self.intermediate}, exceeding SM120 limit {SMEM_LIMIT_BYTES} B"
             )
 
     def _get_shared_storage_cls(self):
@@ -504,8 +498,8 @@ class SituDecodeFC2NVFP4Kernel:
                 (Int64(expert) * Int64(self.hidden) + Int64(out_row))
                 * Int64(self.intermediate // 2),
             )
-            g_ratio = mG2[expert] * rcp_rn_f32(
-                Float32(1536.0) * mG2[Int32(self.num_experts) + expert]
+            g_ratio = nvfp4_gain_ratio(
+                mG2[expert], mG2[Int32(self.num_experts) + expert]
             )
 
             t_base = Int32(0)

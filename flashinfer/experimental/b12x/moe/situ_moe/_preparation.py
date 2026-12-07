@@ -21,34 +21,46 @@ from b12x._lib.scratch import ScratchBufferSpec, scratch_buffer_spec, scratch_te
 from b12x._lib.utils.device import current_cuda_stream
 from b12x.preparation import FrozenMapping, MemoryRequirements, Plan
 
+from ._scales import (
+    PreparedCsfScales,
+    PreparedMxfp8Scale,
+    _validate_csf_slab_ranges,
+    _validate_e8m0_grid,
+    _validate_packed_aligned,
+)
 from ._tuning import (
     TUNING,
     SituMoeConfig,
     SituMoeQuery,
+    use_small_prefill_build_tasks,
     validate_config,
     validate_query,
 )
+from .api import Binding, Caps
 
-_COMPILE_VERSION = 4
-_SMALL_BUILD_TASKS_MAX_ROUTES = 512
-_SMALL_BUILD_TASKS_MAX_EXPERTS = 1024
+_COMPILE_VERSION = 5
+
+_NVFP4_WEIGHT_DTYPES = tuple(
+    d
+    for d in (torch.uint8, getattr(torch, "float4_e2m1fn_x2", None))
+    if d is not None
+)
+_NVFP4_SCALE_DTYPES = tuple(
+    d
+    for d in (torch.uint8, getattr(torch, "float8_e4m3fn", None))
+    if d is not None
+)
+_MXFP8_WEIGHT_DTYPES = tuple(
+    d
+    for d in (torch.uint8, getattr(torch, "float8_e4m3fn", None))
+    if d is not None
+)
 
 
 def _fake_operand(dtype, rank: int, align: int):
     shape = tuple(cute.sym_int(32) for _ in range(rank))
     strides = tuple(1 if i == rank - 1 else cute.sym_int(64) for i in range(rank))
     return make_fake_tensor(dtype, shape, strides, assumed_align=align)
-
-
-def _validate_packed_aligned(name: str, tensor: torch.Tensor, align: int) -> None:
-    if not tensor.is_contiguous():
-        raise ValueError(
-            f"{name} must be contiguous (packed rows), got shape={tuple(tensor.shape)}, stride={tensor.stride()}"
-        )
-    if tensor.numel() and (tensor.data_ptr() % align) != 0:
-        raise ValueError(
-            f"{name} data pointer {hex(tensor.data_ptr())} is not {align}-byte aligned"
-        )
 
 
 def _kernel_operand(tensor: torch.Tensor, dtype, align: int):
@@ -68,7 +80,9 @@ def _kernel_operand(tensor: torch.Tensor, dtype, align: int):
 def _compile_key(query: SituMoeQuery, config: SituMoeConfig) -> tuple:
     fields = {**TUNING.encode_query(query), **config.to_dict()}
     excluded = {"sm_count", "autotune_effort"}
-    if not config.use_decode_kernel:
+    if config.use_decode_kernel:
+        excluded.add("prefill_tile_m")
+    else:
         excluded.add("max_tokens")
     return tuple(sorted((k, v) for k, v in fields.items() if k not in excluded))
 
@@ -287,10 +301,7 @@ def compile_situ_moe(query_payload, config_payload, ordinal):
         else:
             bm = config.prefill_tile_m
             max_tasks = (query.max_routes + bm - 1) // bm + query.num_experts
-            if (
-                query.max_routes <= _SMALL_BUILD_TASKS_MAX_ROUTES
-                and query.num_experts <= _SMALL_BUILD_TASKS_MAX_EXPERTS
-            ):
+            if use_small_prefill_build_tasks(query.num_experts, query.max_routes):
                 programs["small_build_tasks"] = b12x_compile(
                     SituSmallPrefillBuildTasksKernel(
                         query.num_experts, query.max_routes, bm, max_tasks
@@ -502,10 +513,15 @@ def _scratch_layout(
 def scratch_specs(
     query: SituMoeQuery, config: SituMoeConfig, device: torch.device
 ) -> tuple[ScratchBufferSpec, ...]:
-    """Caller-owned scratch specification (zero scale_scratch even with CSF!)."""
+    """Caller-owned scratch specification (16B aligned; zero scale_scratch even with CSF)."""
     _, total_bytes = _scratch_layout(query, config)
     return (
-        scratch_buffer_spec("situ_moe_workspace", nbytes=total_bytes, device=device),
+        scratch_buffer_spec(
+            "situ_moe_workspace",
+            nbytes=total_bytes,
+            device=device,
+            alignment=16,
+        ),
     )
 
 
@@ -523,25 +539,34 @@ def _slice_scratch(
 
 
 @dataclass(frozen=True)
-class Binding:
-    """Bound tensors for one prepared ``situ_moe`` invocation."""
+class _BoundOperands:
+    """Pre-built CuTe operand tuples owned by a ``Binding`` (avoids per-run DLPack rebuilds)."""
 
-    plan: Plan
-    x: torch.Tensor
-    ids: torch.Tensor
-    weights: torch.Tensor
-    w13: torch.Tensor
-    s13: torch.Tensor
-    w2: torch.Tensor
-    s2: torch.Tensor
-    output: torch.Tensor
-    g13: torch.Tensor | None
-    g2: torch.Tensor | None
-    s13_exc: torch.Tensor | None
-    s13_slab_offsets: torch.Tensor | None
-    s2_exc: torch.Tensor | None
-    s2_slab_offsets: torch.Tensor | None
-    scratch_views: dict[str, torch.Tensor]
+    quant_fc1: tuple
+    quant_fc2: tuple
+    fc1: tuple
+    fc2: tuple
+    small_pack: tuple | None = None
+    small_build_tasks: tuple | None = None
+    route_clear: tuple | None = None
+    route_pack: tuple | None = None
+    build_tasks: tuple | None = None
+    route_sum: tuple | None = None
+
+
+def _check_tensor_device_dtype(
+    name: str,
+    tensor: torch.Tensor,
+    *,
+    device: torch.device,
+    dtypes: tuple[torch.dtype, ...],
+) -> None:
+    if not isinstance(tensor, torch.Tensor):
+        raise TypeError(f"{name} must be a torch.Tensor, got {type(tensor).__name__}")
+    if tensor.device != device:
+        raise ValueError(f"{name} must be on {device}, got {tensor.device}")
+    if tensor.dtype not in dtypes:
+        raise ValueError(f"{name} must have dtype in {dtypes}, got {tensor.dtype}")
 
 
 class PreparedSituMoe:
@@ -569,6 +594,290 @@ class PreparedSituMoe:
     def scratch_specs(self) -> tuple[ScratchBufferSpec, ...]:
         return self._specs
 
+    def _build_cached_operands(
+        self,
+        *,
+        x: torch.Tensor,
+        ids_flat: torch.Tensor,
+        weights_flat: torch.Tensor,
+        w13: torch.Tensor,
+        s13: torch.Tensor,
+        w2: torch.Tensor,
+        s2: torch.Tensor,
+        output: torch.Tensor,
+        g13: torch.Tensor | None,
+        g2: torch.Tensor | None,
+        s13_exc: torch.Tensor | None,
+        s13_slab_offsets: torch.Tensor | None,
+        s2_exc: torch.Tensor | None,
+        s2_slab_offsets: torch.Tensor | None,
+        arena: torch.Tensor,
+        sv: dict[str, torch.Tensor],
+    ) -> tuple[_BoundOperands | None, tuple[torch.Tensor, ...]]:
+        m = int(x.shape[0])
+        if m == 0:
+            return None, (arena,)
+        q = self.query
+        cfg = self.config
+        r = m * q.top_k
+        is_nvfp4 = q.weight_format == "nvfp4"
+
+        aq1 = sv["aq1"][:m]
+        as1 = sv["as1"][:m]
+        inter = sv["inter"][:r]
+        aq2 = sv["aq2"][:r]
+        as2 = sv["as2"][:r]
+        route_out = None if cfg.fused_route_sum else sv["route_out"][:r]
+        fc2_out = output if cfg.fused_route_sum else route_out
+
+        w13_flat = w13.view(torch.uint8).reshape(-1)
+        w2_flat = w2.view(torch.uint8).reshape(-1)
+
+        retained: list[torch.Tensor] = [
+            arena,
+            aq1,
+            as1,
+            inter,
+            aq2,
+            as2,
+            w13_flat,
+            w2_flat,
+        ]
+        if route_out is not None:
+            retained.append(route_out)
+
+        op_x = _kernel_operand(x, cutlass.BFloat16, 16)
+        op_aq1 = _kernel_operand(aq1, cutlass.Uint8, 16)
+        op_as1 = _kernel_operand(as1, cutlass.Uint8, 8)
+        op_inter = _kernel_operand(inter, cutlass.BFloat16, 16)
+        op_aq2 = _kernel_operand(aq2, cutlass.Uint8, 16)
+        op_as2 = _kernel_operand(as2, cutlass.Uint8, 8)
+        op_w13 = _kernel_operand(w13_flat, cutlass.Uint8, 16)
+        op_w2 = _kernel_operand(w2_flat, cutlass.Uint8, 16)
+        op_ids = _kernel_operand(ids_flat, cutlass.Int32, 4)
+        op_weights = _kernel_operand(weights_flat, cutlass.Float32, 4)
+        op_fc2_out = _kernel_operand(fc2_out, cutlass.BFloat16, 16)
+        op_output = _kernel_operand(output, cutlass.BFloat16, 16)
+
+        if is_nvfp4:
+            aouter1 = sv["aouter1"][:m]
+            aouter2 = sv["aouter2"][:r]
+            s13_flat = s13.view(torch.uint8).reshape(-1)
+            s2_flat = s2.view(torch.uint8).reshape(-1)
+            g13_flat = g13.reshape(-1)
+            g2_flat = g2.reshape(-1)
+            retained.extend([aouter1, aouter2, s13_flat, s2_flat, g13_flat, g2_flat])
+
+            op_aouter1 = _kernel_operand(aouter1, cutlass.Float32, 4)
+            op_aouter2 = _kernel_operand(aouter2, cutlass.Float32, 4)
+            op_s13 = _kernel_operand(s13_flat, cutlass.Uint8, 16)
+            op_s2 = _kernel_operand(s2_flat, cutlass.Uint8, 16)
+            op_g13 = _kernel_operand(g13_flat, cutlass.Float32, 4)
+            op_g2 = _kernel_operand(g2_flat, cutlass.Float32, 4)
+            exc1 = (
+                s13_exc if q.has_csf and s13_exc.numel() > 0 else self.dummy_u32
+            )
+            off1 = s13_slab_offsets if q.has_csf else self.dummy_i32
+            exc2 = (
+                s2_exc if q.has_csf and s2_exc.numel() > 0 else self.dummy_u32
+            )
+            off2 = s2_slab_offsets if q.has_csf else self.dummy_i32
+            op_exc1 = _kernel_operand(exc1, cutlass.Uint32, 4)
+            op_off1 = _kernel_operand(off1, cutlass.Int32, 4)
+            op_exc2 = _kernel_operand(exc2, cutlass.Uint32, 4)
+            op_off2 = _kernel_operand(off2, cutlass.Int32, 4)
+
+            quant_fc1_ops = (op_x, op_aq1, op_as1, op_aouter1)
+            quant_fc2_ops = (op_inter, op_aq2, op_as2, op_aouter2)
+        else:
+            s13_u8 = s13.view(torch.uint8)
+            s2_u8 = s2.view(torch.uint8)
+            retained.extend([s13_u8, s2_u8])
+            op_s13 = _kernel_operand(s13_u8, cutlass.Uint8, 8)
+            op_s2 = _kernel_operand(s2_u8, cutlass.Uint8, 8)
+
+            quant_fc1_ops = (op_x, op_aq1, op_as1)
+            quant_fc2_ops = (op_inter, op_aq2, op_as2)
+
+        small_pack_ops = None
+        small_build_tasks_ops = None
+        route_clear_ops = None
+        route_pack_ops = None
+        build_tasks_ops = None
+
+        if cfg.use_decode_kernel:
+            max_slots = min(q.num_experts, r)
+            act_exp = sv["active_experts"][:max_slots]
+            act_cnt = sv["active_counts"][:max_slots]
+            act_rts = sv["active_routes"][:max_slots, : q.max_routes]
+            retained.extend([act_exp, act_cnt, act_rts])
+
+            op_act_exp = _kernel_operand(act_exp, cutlass.Int32, 4)
+            op_act_cnt = _kernel_operand(act_cnt, cutlass.Int32, 4)
+            op_act_rts = _kernel_operand(act_rts, cutlass.Int32, 4)
+            small_pack_ops = (op_ids, op_act_exp, op_act_cnt, op_act_rts, cutlass.Int32(r))
+
+            if is_nvfp4:
+                fc1_ops = (
+                    op_aq1,
+                    op_as1,
+                    op_aouter1,
+                    op_w13,
+                    op_s13,
+                    op_exc1,
+                    op_off1,
+                    op_g13,
+                    op_weights,
+                    op_act_exp,
+                    op_act_cnt,
+                    op_act_rts,
+                    op_inter,
+                )
+                fc2_ops = (
+                    op_aq2,
+                    op_as2,
+                    op_aouter2,
+                    op_w2,
+                    op_s2,
+                    op_exc2,
+                    op_off2,
+                    op_g2,
+                    op_act_exp,
+                    op_act_cnt,
+                    op_act_rts,
+                    op_fc2_out,
+                )
+            else:
+                fc1_ops = (
+                    op_aq1,
+                    op_as1,
+                    op_w13,
+                    op_s13,
+                    op_weights,
+                    op_act_exp,
+                    op_act_cnt,
+                    op_act_rts,
+                    op_inter,
+                )
+                fc2_ops = (
+                    op_aq2,
+                    op_as2,
+                    op_w2,
+                    op_s2,
+                    op_act_exp,
+                    op_act_cnt,
+                    op_act_rts,
+                    op_fc2_out,
+                )
+        else:
+            counts = sv["counts"]
+            rows = sv["rows"]
+            bm = cfg.prefill_tile_m
+            cur_tasks = (r + bm - 1) // bm + q.num_experts
+            task_exp = sv["task_expert"][:cur_tasks]
+            task_beg = sv["task_begin"][:cur_tasks]
+            retained.extend([counts, rows, task_exp, task_beg])
+
+            op_counts = _kernel_operand(counts, cutlass.Int32, 4)
+            op_rows = _kernel_operand(rows, cutlass.Int32, 4)
+            op_task_exp_full = _kernel_operand(sv["task_expert"], cutlass.Int32, 4)
+            op_task_beg_full = _kernel_operand(sv["task_begin"], cutlass.Int32, 4)
+            op_task_exp = _kernel_operand(task_exp, cutlass.Int32, 4)
+            op_task_beg = _kernel_operand(task_beg, cutlass.Int32, 4)
+
+            if "small_build_tasks" in self.programs:
+                small_build_tasks_ops = (
+                    op_ids,
+                    op_counts,
+                    op_rows,
+                    op_task_exp_full,
+                    op_task_beg_full,
+                    cutlass.Int32(r),
+                )
+            else:
+                route_clear_ops = (op_counts, op_task_exp_full)
+                route_pack_ops = (op_ids, op_counts, op_rows, cutlass.Int32(r))
+                build_tasks_ops = (op_counts, op_task_exp, op_task_beg)
+
+            if is_nvfp4:
+                fc1_ops = (
+                    op_aq1,
+                    op_as1,
+                    op_aouter1,
+                    op_w13,
+                    op_s13,
+                    op_exc1,
+                    op_off1,
+                    op_g13,
+                    op_weights,
+                    op_rows,
+                    op_counts,
+                    op_task_exp,
+                    op_task_beg,
+                    op_inter,
+                )
+                fc2_ops = (
+                    op_aq2,
+                    op_as2,
+                    op_aouter2,
+                    op_w2,
+                    op_s2,
+                    op_exc2,
+                    op_off2,
+                    op_g2,
+                    op_weights,
+                    op_rows,
+                    op_counts,
+                    op_task_exp,
+                    op_task_beg,
+                    op_fc2_out,
+                )
+            else:
+                fc1_ops = (
+                    op_aq1,
+                    op_as1,
+                    op_w13,
+                    op_s13,
+                    op_weights,
+                    op_rows,
+                    op_counts,
+                    op_task_exp,
+                    op_task_beg,
+                    op_inter,
+                )
+                fc2_ops = (
+                    op_aq2,
+                    op_as2,
+                    op_w2,
+                    op_s2,
+                    op_weights,
+                    op_rows,
+                    op_counts,
+                    op_task_exp,
+                    op_task_beg,
+                    op_fc2_out,
+                )
+
+        route_sum_ops = None
+        if not cfg.fused_route_sum:
+            route_sum_ops = (op_fc2_out, op_ids, op_output)
+
+        return (
+            _BoundOperands(
+                quant_fc1=quant_fc1_ops,
+                quant_fc2=quant_fc2_ops,
+                fc1=fc1_ops,
+                fc2=fc2_ops,
+                small_pack=small_pack_ops,
+                small_build_tasks=small_build_tasks_ops,
+                route_clear=route_clear_ops,
+                route_pack=route_pack_ops,
+                build_tasks=build_tasks_ops,
+                route_sum=route_sum_ops,
+            ),
+            tuple(retained),
+        )
+
     def bind(
         self,
         *,
@@ -578,9 +887,9 @@ class PreparedSituMoe:
         ids: torch.Tensor,
         weights: torch.Tensor,
         w13: torch.Tensor,
-        s13: torch.Tensor,
+        s13: torch.Tensor | PreparedCsfScales | PreparedMxfp8Scale,
         w2: torch.Tensor,
-        s2: torch.Tensor,
+        s2: torch.Tensor | PreparedCsfScales | PreparedMxfp8Scale,
         output: torch.Tensor,
         g13: torch.Tensor | None = None,
         g2: torch.Tensor | None = None,
@@ -620,81 +929,286 @@ class PreparedSituMoe:
         _validate_packed_aligned("weights", weights, 4)
 
         e, h, inter = q.num_experts, q.hidden, q.intermediate
-        _validate_packed_aligned("w13", w13, 16)
-        _validate_packed_aligned("w2", w2, 16)
         if q.weight_format == "nvfp4":
+            _check_tensor_device_dtype(
+                "w13", w13, device=self.device, dtypes=_NVFP4_WEIGHT_DTYPES
+            )
+            _check_tensor_device_dtype(
+                "w2", w2, device=self.device, dtypes=_NVFP4_WEIGHT_DTYPES
+            )
+            _validate_packed_aligned("w13", w13, 16)
+            _validate_packed_aligned("w2", w2, 16)
             if g13 is None or g2 is None:
                 raise ValueError("nvfp4 situ_moe requires g13 and g2 global scale tensors")
-            expected_w13 = (e, 2 * inter, h // 2)
-            expected_w2 = (e, h, inter // 2)
-            if tuple(w13.shape) != expected_w13:
-                raise ValueError(f"nvfp4 w13 must have shape {expected_w13}, got {tuple(w13.shape)}")
-            if tuple(w2.shape) != expected_w2:
-                raise ValueError(f"nvfp4 w2 must have shape {expected_w2}, got {tuple(w2.shape)}")
-            _validate_packed_aligned("s13", s13, 16)
-            _validate_packed_aligned("s2", s2, 16)
+            _check_tensor_device_dtype(
+                "g13", g13, device=self.device, dtypes=(torch.float32,)
+            )
+            _check_tensor_device_dtype(
+                "g2", g2, device=self.device, dtypes=(torch.float32,)
+            )
             _validate_packed_aligned("g13", g13, 4)
             _validate_packed_aligned("g2", g2, 4)
             if g13.numel() != 2 * e or g2.numel() != 2 * e:
                 raise ValueError(f"g13 and g2 must have {2 * e} elements")
+            expected_w13 = (e, 2 * inter, h // 2)
+            expected_w2 = (e, h, inter // 2)
+            if tuple(w13.shape) != expected_w13:
+                raise ValueError(
+                    f"nvfp4 w13 must have shape {expected_w13}, got {tuple(w13.shape)}"
+                )
+            if tuple(w2.shape) != expected_w2:
+                raise ValueError(
+                    f"nvfp4 w2 must have shape {expected_w2}, got {tuple(w2.shape)}"
+                )
             if q.has_csf:
+                if isinstance(s13, PreparedCsfScales):
+                    if s13_exc is not None or s13_slab_offsets is not None:
+                        raise ValueError(
+                            "pass either PreparedCsfScales for s13 or raw s13_exc/s13_slab_offsets, not both"
+                        )
+                    if s13.device != self.device:
+                        raise ValueError(
+                            f"s13 PreparedCsfScales must be on {self.device}, got {s13.device}"
+                        )
+                    if (s13.num_experts, s13.rows, s13.cols) != (e, 2 * inter, h // 16):
+                        raise ValueError(
+                            f"s13 PreparedCsfScales geometry {(s13.num_experts, s13.rows, s13.cols)} "
+                            f"does not match {(e, 2 * inter, h // 16)}"
+                        )
+                    s13_tensor = s13.fixed
+                    s13_exc = s13.exceptions
+                    s13_slab_offsets = s13.slab_offsets
+                else:
+                    if s13_exc is None or s13_slab_offsets is None:
+                        raise ValueError(
+                            "CSF situ_moe requires PreparedCsfScales or s13_exc and s13_slab_offsets"
+                        )
+                    _check_tensor_device_dtype(
+                        "s13", s13, device=self.device, dtypes=(torch.uint8,)
+                    )
+                    expected_s13 = (
+                        e,
+                        (2 * inter) // 16,
+                        16 * (1 + ((h // 16) * 4 + 7) // 8),
+                    )
+                    if tuple(s13.shape) != expected_s13:
+                        raise ValueError(
+                            f"CSF s13 must have shape {expected_s13}, got {tuple(s13.shape)}"
+                        )
+                    _validate_packed_aligned("s13", s13, 16)
+                    _check_tensor_device_dtype(
+                        "s13_exc", s13_exc, device=self.device, dtypes=(torch.uint32,)
+                    )
+                    _check_tensor_device_dtype(
+                        "s13_slab_offsets",
+                        s13_slab_offsets,
+                        device=self.device,
+                        dtypes=(torch.int32,),
+                    )
+                    _validate_csf_slab_ranges(
+                        s13_exc,
+                        s13_slab_offsets,
+                        e,
+                        2 * inter,
+                        h // 16,
+                        name="s13",
+                    )
+                    s13_tensor = s13
+
+                if isinstance(s2, PreparedCsfScales):
+                    if s2_exc is not None or s2_slab_offsets is not None:
+                        raise ValueError(
+                            "pass either PreparedCsfScales for s2 or raw s2_exc/s2_slab_offsets, not both"
+                        )
+                    if s2.device != self.device:
+                        raise ValueError(
+                            f"s2 PreparedCsfScales must be on {self.device}, got {s2.device}"
+                        )
+                    if (s2.num_experts, s2.rows, s2.cols) != (e, h, inter // 16):
+                        raise ValueError(
+                            f"s2 PreparedCsfScales geometry {(s2.num_experts, s2.rows, s2.cols)} "
+                            f"does not match {(e, h, inter // 16)}"
+                        )
+                    s2_tensor = s2.fixed
+                    s2_exc = s2.exceptions
+                    s2_slab_offsets = s2.slab_offsets
+                else:
+                    if s2_exc is None or s2_slab_offsets is None:
+                        raise ValueError(
+                            "CSF situ_moe requires PreparedCsfScales or s2_exc and s2_slab_offsets"
+                        )
+                    _check_tensor_device_dtype(
+                        "s2", s2, device=self.device, dtypes=(torch.uint8,)
+                    )
+                    expected_s2 = (
+                        e,
+                        h // 16,
+                        16 * (1 + ((inter // 16) * 4 + 7) // 8),
+                    )
+                    if tuple(s2.shape) != expected_s2:
+                        raise ValueError(
+                            f"CSF s2 must have shape {expected_s2}, got {tuple(s2.shape)}"
+                        )
+                    _validate_packed_aligned("s2", s2, 16)
+                    _check_tensor_device_dtype(
+                        "s2_exc", s2_exc, device=self.device, dtypes=(torch.uint32,)
+                    )
+                    _check_tensor_device_dtype(
+                        "s2_slab_offsets",
+                        s2_slab_offsets,
+                        device=self.device,
+                        dtypes=(torch.int32,),
+                    )
+                    _validate_csf_slab_ranges(
+                        s2_exc,
+                        s2_slab_offsets,
+                        e,
+                        h,
+                        inter // 16,
+                        name="s2",
+                    )
+                    s2_tensor = s2
+            else:
                 if (
-                    s13_exc is None
-                    or s13_slab_offsets is None
-                    or s2_exc is None
-                    or s2_slab_offsets is None
+                    isinstance(s13, PreparedCsfScales)
+                    or isinstance(s2, PreparedCsfScales)
+                    or any(
+                        v is not None
+                        for v in (s13_exc, s13_slab_offsets, s2_exc, s2_slab_offsets)
+                    )
                 ):
                     raise ValueError(
-                        "CSF situ_moe requires s13_exc, s13_slab_offsets, s2_exc, and s2_slab_offsets"
+                        "CSF scale operands require a plan with has_csf=True"
                     )
-                expected_s13 = (e, (2 * inter) // 16, 16 * (1 + ((h // 16) * 4 + 7) // 8))
-                expected_s2 = (e, h // 16, 16 * (1 + ((inter // 16) * 4 + 7) // 8))
-                if tuple(s13.shape) != expected_s13:
-                    raise ValueError(f"CSF s13 must have shape {expected_s13}, got {tuple(s13.shape)}")
-                if tuple(s2.shape) != expected_s2:
-                    raise ValueError(f"CSF s2 must have shape {expected_s2}, got {tuple(s2.shape)}")
-                if s13_slab_offsets.numel() != e * ((2 * inter) // 16) + 1:
-                    raise ValueError("s13_slab_offsets length mismatch")
-                if s2_slab_offsets.numel() != e * (h // 16) + 1:
-                    raise ValueError("s2_slab_offsets length mismatch")
-                _validate_packed_aligned("s13_exc", s13_exc, 4)
-                _validate_packed_aligned("s13_slab_offsets", s13_slab_offsets, 4)
-                _validate_packed_aligned("s2_exc", s2_exc, 4)
-                _validate_packed_aligned("s2_slab_offsets", s2_slab_offsets, 4)
-            else:
+                _check_tensor_device_dtype(
+                    "s13", s13, device=self.device, dtypes=_NVFP4_SCALE_DTYPES
+                )
+                _check_tensor_device_dtype(
+                    "s2", s2, device=self.device, dtypes=_NVFP4_SCALE_DTYPES
+                )
                 expected_s13 = (e, 2 * inter, h // 16)
                 expected_s2 = (e, h, inter // 16)
                 if tuple(s13.shape) != expected_s13:
-                    raise ValueError(f"nvfp4 s13 must have shape {expected_s13}, got {tuple(s13.shape)}")
+                    raise ValueError(
+                        f"nvfp4 s13 must have shape {expected_s13}, got {tuple(s13.shape)}"
+                    )
                 if tuple(s2.shape) != expected_s2:
-                    raise ValueError(f"nvfp4 s2 must have shape {expected_s2}, got {tuple(s2.shape)}")
+                    raise ValueError(
+                        f"nvfp4 s2 must have shape {expected_s2}, got {tuple(s2.shape)}"
+                    )
+                _validate_packed_aligned("s13", s13, 16)
+                _validate_packed_aligned("s2", s2, 16)
+                s13_tensor = s13
+                s2_tensor = s2
         else:
+            if any(
+                v is not None
+                for v in (g13, g2, s13_exc, s13_slab_offsets, s2_exc, s2_slab_offsets)
+            ):
+                raise ValueError(
+                    "mxfp8 situ_moe does not accept NVFP4 gain or CSF metadata tensors"
+                )
+            _check_tensor_device_dtype(
+                "w13", w13, device=self.device, dtypes=_MXFP8_WEIGHT_DTYPES
+            )
+            _check_tensor_device_dtype(
+                "w2", w2, device=self.device, dtypes=_MXFP8_WEIGHT_DTYPES
+            )
+            _validate_packed_aligned("w13", w13, 16)
+            _validate_packed_aligned("w2", w2, 16)
             expected_w13 = (e, 2 * inter, h)
             expected_w2 = (e, h, inter)
-            expected_s13 = (e, 2 * inter, h // 32)
-            expected_s2 = (e, h, inter // 32)
             if tuple(w13.shape) != expected_w13:
-                raise ValueError(f"mxfp8 w13 must have shape {expected_w13}, got {tuple(w13.shape)}")
+                raise ValueError(
+                    f"mxfp8 w13 must have shape {expected_w13}, got {tuple(w13.shape)}"
+                )
             if tuple(w2.shape) != expected_w2:
-                raise ValueError(f"mxfp8 w2 must have shape {expected_w2}, got {tuple(w2.shape)}")
-            if tuple(s13.shape) != expected_s13:
-                raise ValueError(f"mxfp8 s13 must have shape {expected_s13}, got {tuple(s13.shape)}")
-            if tuple(s2.shape) != expected_s2:
-                raise ValueError(f"mxfp8 s2 must have shape {expected_s2}, got {tuple(s2.shape)}")
-            _validate_packed_aligned("s13", s13, 8)
-            _validate_packed_aligned("s2", s2, 8)
+                raise ValueError(
+                    f"mxfp8 w2 must have shape {expected_w2}, got {tuple(w2.shape)}"
+                )
+            if isinstance(s13, PreparedMxfp8Scale):
+                if s13.device != self.device:
+                    raise ValueError(
+                        f"s13 PreparedMxfp8Scale must be on {self.device}, got {s13.device}"
+                    )
+                if (s13.num_experts, s13.rows, s13.k) != (e, 2 * inter, h):
+                    raise ValueError(
+                        f"s13 PreparedMxfp8Scale geometry {(s13.num_experts, s13.rows, s13.k)} "
+                        f"does not match {(e, 2 * inter, h)}"
+                    )
+                s13_tensor = s13.scales
+            else:
+                if not isinstance(s13, torch.Tensor):
+                    raise TypeError(f"s13 must be a torch.Tensor or PreparedMxfp8Scale")
+                if s13.device != self.device:
+                    raise ValueError(f"s13 must be on {self.device}, got {s13.device}")
+                s13_tensor = _validate_e8m0_grid(
+                    s13,
+                    name="mxfp8 s13",
+                    num_experts=e,
+                    rows=2 * inter,
+                    k=h,
+                    sf_block=32,
+                )
+                _validate_packed_aligned("s13", s13_tensor, 8)
+
+            if isinstance(s2, PreparedMxfp8Scale):
+                if s2.device != self.device:
+                    raise ValueError(
+                        f"s2 PreparedMxfp8Scale must be on {self.device}, got {s2.device}"
+                    )
+                if (s2.num_experts, s2.rows, s2.k) != (e, h, inter):
+                    raise ValueError(
+                        f"s2 PreparedMxfp8Scale geometry {(s2.num_experts, s2.rows, s2.k)} "
+                        f"does not match {(e, h, inter)}"
+                    )
+                s2_tensor = s2.scales
+            else:
+                if not isinstance(s2, torch.Tensor):
+                    raise TypeError(f"s2 must be a torch.Tensor or PreparedMxfp8Scale")
+                if s2.device != self.device:
+                    raise ValueError(f"s2 must be on {self.device}, got {s2.device}")
+                s2_tensor = _validate_e8m0_grid(
+                    s2,
+                    name="mxfp8 s2",
+                    num_experts=e,
+                    rows=h,
+                    k=inter,
+                    sf_block=32,
+                )
+                _validate_packed_aligned("s2", s2_tensor, 8)
 
         arena = scratch_tensor(scratch, self._specs, owner="situ_moe")
         views = _slice_scratch(arena, self._layout)
+        ids_flat = ids.view(-1)
+        weights_flat = weights.view(-1)
+        operands, retained = self._build_cached_operands(
+            x=x,
+            ids_flat=ids_flat,
+            weights_flat=weights_flat,
+            w13=w13,
+            s13=s13_tensor,
+            w2=w2,
+            s2=s2_tensor,
+            output=output,
+            g13=g13,
+            g2=g2,
+            s13_exc=s13_exc,
+            s13_slab_offsets=s13_slab_offsets,
+            s2_exc=s2_exc,
+            s2_slab_offsets=s2_slab_offsets,
+            arena=arena,
+            sv=views,
+        )
         return Binding(
             plan=plan,
             x=x,
-            ids=ids.view(-1),
-            weights=weights.view(-1),
+            ids=ids_flat,
+            weights=weights_flat,
             w13=w13,
-            s13=s13,
+            s13=s13_tensor,
             w2=w2,
-            s2=s2,
+            s2=s2_tensor,
             output=output,
             g13=g13,
             g2=g2,
@@ -703,360 +1217,48 @@ class PreparedSituMoe:
             s2_exc=s2_exc,
             s2_slab_offsets=s2_slab_offsets,
             scratch_views=views,
+            _operands=operands,
+            _retained_tensors=retained,
         )
 
     def run(self, binding: Binding) -> torch.Tensor:
-        q = self.query
         cfg = self.config
-        m = int(binding.x.shape[0])
-        if m == 0:
+        ops: _BoundOperands | None = binding._operands
+        if ops is None:
             return binding.output
-        r = m * q.top_k
-        sv = binding.scratch_views
-        is_nvfp4 = q.weight_format == "nvfp4"
-
-        aq1 = sv["aq1"][:m]
-        as1 = sv["as1"][:m]
-        inter = sv["inter"][:r]
-        aq2 = sv["aq2"][:r]
-        as2 = sv["as2"][:r]
-        route_out = None if cfg.fused_route_sum else sv["route_out"][:r]
-        fc2_out = binding.output if cfg.fused_route_sum else route_out
-
-        w13_flat = binding.w13.view(torch.uint8).reshape(-1)
-        w2_flat = binding.w2.view(torch.uint8).reshape(-1)
 
         with torch.cuda.device(self.device):
             stream = current_cuda_stream()
             # 1. Quantize input [M, H]
-            if is_nvfp4:
-                aouter1 = sv["aouter1"][:m]
-                aouter2 = sv["aouter2"][:r]
-                run_compiled(
-                    self.programs["quant_fc1"],
-                    (
-                        _kernel_operand(binding.x, cutlass.BFloat16, 16),
-                        _kernel_operand(aq1, cutlass.Uint8, 16),
-                        _kernel_operand(as1, cutlass.Uint8, 8),
-                        _kernel_operand(aouter1, cutlass.Float32, 4),
-                        stream,
-                    ),
-                )
-            else:
-                run_compiled(
-                    self.programs["quant_fc1"],
-                    (
-                        _kernel_operand(binding.x, cutlass.BFloat16, 16),
-                        _kernel_operand(aq1, cutlass.Uint8, 16),
-                        _kernel_operand(as1, cutlass.Uint8, 8),
-                        stream,
-                    ),
-                )
+            run_compiled(self.programs["quant_fc1"], (*ops.quant_fc1, stream))
 
             # 2. Group routes + FC1 (fused SiTU) + quantize inter + FC2
             if cfg.use_decode_kernel:
-                max_slots = min(q.num_experts, r)
-                act_exp = sv["active_experts"][:max_slots]
-                act_cnt = sv["active_counts"][:max_slots]
-                act_rts = sv["active_routes"][:max_slots, : q.max_routes]
+                run_compiled(self.programs["small_pack"], (*ops.small_pack, stream))
+            elif ops.small_build_tasks is not None:
                 run_compiled(
-                    self.programs["small_pack"],
-                    (
-                        _kernel_operand(binding.ids, cutlass.Int32, 4),
-                        _kernel_operand(act_exp, cutlass.Int32, 4),
-                        _kernel_operand(act_cnt, cutlass.Int32, 4),
-                        _kernel_operand(act_rts, cutlass.Int32, 4),
-                        cutlass.Int32(r),
-                        stream,
-                    ),
+                    self.programs["small_build_tasks"],
+                    (*ops.small_build_tasks, stream),
                 )
-                if is_nvfp4:
-                    s13_flat = binding.s13.view(torch.uint8).reshape(-1)
-                    s2_flat = binding.s2.view(torch.uint8).reshape(-1)
-                    exc1 = (
-                        binding.s13_exc
-                        if q.has_csf and binding.s13_exc.numel() > 0
-                        else self.dummy_u32
-                    )
-                    off1 = binding.s13_slab_offsets if q.has_csf else self.dummy_i32
-                    exc2 = (
-                        binding.s2_exc
-                        if q.has_csf and binding.s2_exc.numel() > 0
-                        else self.dummy_u32
-                    )
-                    off2 = binding.s2_slab_offsets if q.has_csf else self.dummy_i32
-                    run_compiled(
-                        self.programs["fc1"],
-                        (
-                            _kernel_operand(aq1, cutlass.Uint8, 16),
-                            _kernel_operand(as1, cutlass.Uint8, 8),
-                            _kernel_operand(aouter1, cutlass.Float32, 4),
-                            _kernel_operand(w13_flat, cutlass.Uint8, 16),
-                            _kernel_operand(s13_flat, cutlass.Uint8, 16),
-                            _kernel_operand(exc1, cutlass.Uint32, 4),
-                            _kernel_operand(off1, cutlass.Int32, 4),
-                            _kernel_operand(
-                                binding.g13.reshape(-1), cutlass.Float32, 4
-                            ),
-                            _kernel_operand(binding.weights, cutlass.Float32, 4),
-                            _kernel_operand(act_exp, cutlass.Int32, 4),
-                            _kernel_operand(act_cnt, cutlass.Int32, 4),
-                            _kernel_operand(act_rts, cutlass.Int32, 4),
-                            _kernel_operand(inter, cutlass.BFloat16, 16),
-                            stream,
-                        ),
-                    )
-                    run_compiled(
-                        self.programs["quant_fc2"],
-                        (
-                            _kernel_operand(inter, cutlass.BFloat16, 16),
-                            _kernel_operand(aq2, cutlass.Uint8, 16),
-                            _kernel_operand(as2, cutlass.Uint8, 8),
-                            _kernel_operand(aouter2, cutlass.Float32, 4),
-                            stream,
-                        ),
-                    )
-                    run_compiled(
-                        self.programs["fc2"],
-                        (
-                            _kernel_operand(aq2, cutlass.Uint8, 16),
-                            _kernel_operand(as2, cutlass.Uint8, 8),
-                            _kernel_operand(aouter2, cutlass.Float32, 4),
-                            _kernel_operand(w2_flat, cutlass.Uint8, 16),
-                            _kernel_operand(s2_flat, cutlass.Uint8, 16),
-                            _kernel_operand(exc2, cutlass.Uint32, 4),
-                            _kernel_operand(off2, cutlass.Int32, 4),
-                            _kernel_operand(binding.g2.reshape(-1), cutlass.Float32, 4),
-                            _kernel_operand(act_exp, cutlass.Int32, 4),
-                            _kernel_operand(act_cnt, cutlass.Int32, 4),
-                            _kernel_operand(act_rts, cutlass.Int32, 4),
-                            _kernel_operand(route_out, cutlass.BFloat16, 16),
-                            stream,
-                        ),
-                    )
-                else:
-                    s13_u8 = binding.s13.view(torch.uint8)
-                    s2_u8 = binding.s2.view(torch.uint8)
-                    run_compiled(
-                        self.programs["fc1"],
-                        (
-                            _kernel_operand(aq1, cutlass.Uint8, 16),
-                            _kernel_operand(as1, cutlass.Uint8, 8),
-                            _kernel_operand(w13_flat, cutlass.Uint8, 16),
-                            _kernel_operand(s13_u8, cutlass.Uint8, 8),
-                            _kernel_operand(binding.weights, cutlass.Float32, 4),
-                            _kernel_operand(act_exp, cutlass.Int32, 4),
-                            _kernel_operand(act_cnt, cutlass.Int32, 4),
-                            _kernel_operand(act_rts, cutlass.Int32, 4),
-                            _kernel_operand(inter, cutlass.BFloat16, 16),
-                            stream,
-                        ),
-                    )
-                    run_compiled(
-                        self.programs["quant_fc2"],
-                        (
-                            _kernel_operand(inter, cutlass.BFloat16, 16),
-                            _kernel_operand(aq2, cutlass.Uint8, 16),
-                            _kernel_operand(as2, cutlass.Uint8, 8),
-                            stream,
-                        ),
-                    )
-                    run_compiled(
-                        self.programs["fc2"],
-                        (
-                            _kernel_operand(aq2, cutlass.Uint8, 16),
-                            _kernel_operand(as2, cutlass.Uint8, 8),
-                            _kernel_operand(w2_flat, cutlass.Uint8, 16),
-                            _kernel_operand(s2_u8, cutlass.Uint8, 8),
-                            _kernel_operand(act_exp, cutlass.Int32, 4),
-                            _kernel_operand(act_cnt, cutlass.Int32, 4),
-                            _kernel_operand(act_rts, cutlass.Int32, 4),
-                            _kernel_operand(route_out, cutlass.BFloat16, 16),
-                            stream,
-                        ),
-                    )
             else:
-                counts = sv["counts"]
-                rows = sv["rows"]
-                bm = cfg.prefill_tile_m
-                cur_tasks = (r + bm - 1) // bm + q.num_experts
-                task_exp = sv["task_expert"][:cur_tasks]
-                task_beg = sv["task_begin"][:cur_tasks]
-                if "small_build_tasks" in self.programs:
-                    run_compiled(
-                        self.programs["small_build_tasks"],
-                        (
-                            _kernel_operand(binding.ids, cutlass.Int32, 4),
-                            _kernel_operand(counts, cutlass.Int32, 4),
-                            _kernel_operand(rows, cutlass.Int32, 4),
-                            _kernel_operand(sv["task_expert"], cutlass.Int32, 4),
-                            _kernel_operand(sv["task_begin"], cutlass.Int32, 4),
-                            cutlass.Int32(r),
-                            stream,
-                        ),
-                    )
-                else:
-                    run_compiled(
-                        self.programs["route_clear"],
-                        (
-                            _kernel_operand(counts, cutlass.Int32, 4),
-                            _kernel_operand(sv["task_expert"], cutlass.Int32, 4),
-                            stream,
-                        ),
-                    )
-                    run_compiled(
-                        self.programs["route_pack"],
-                        (
-                            _kernel_operand(binding.ids, cutlass.Int32, 4),
-                            _kernel_operand(counts, cutlass.Int32, 4),
-                            _kernel_operand(rows, cutlass.Int32, 4),
-                            cutlass.Int32(r),
-                            stream,
-                        ),
-                    )
-                    run_compiled(
-                        self.programs["build_tasks"],
-                        (
-                            _kernel_operand(counts, cutlass.Int32, 4),
-                            _kernel_operand(task_exp, cutlass.Int32, 4),
-                            _kernel_operand(task_beg, cutlass.Int32, 4),
-                            stream,
-                        ),
-                    )
-                if is_nvfp4:
-                    s13_flat = binding.s13.view(torch.uint8).reshape(-1)
-                    s2_flat = binding.s2.view(torch.uint8).reshape(-1)
-                    exc1 = (
-                        binding.s13_exc
-                        if q.has_csf and binding.s13_exc.numel() > 0
-                        else self.dummy_u32
-                    )
-                    off1 = binding.s13_slab_offsets if q.has_csf else self.dummy_i32
-                    exc2 = (
-                        binding.s2_exc
-                        if q.has_csf and binding.s2_exc.numel() > 0
-                        else self.dummy_u32
-                    )
-                    off2 = binding.s2_slab_offsets if q.has_csf else self.dummy_i32
-                    run_compiled(
-                        self.programs["fc1"],
-                        (
-                            _kernel_operand(aq1, cutlass.Uint8, 16),
-                            _kernel_operand(as1, cutlass.Uint8, 8),
-                            _kernel_operand(aouter1, cutlass.Float32, 4),
-                            _kernel_operand(w13_flat, cutlass.Uint8, 16),
-                            _kernel_operand(s13_flat, cutlass.Uint8, 16),
-                            _kernel_operand(exc1, cutlass.Uint32, 4),
-                            _kernel_operand(off1, cutlass.Int32, 4),
-                            _kernel_operand(
-                                binding.g13.reshape(-1), cutlass.Float32, 4
-                            ),
-                            _kernel_operand(binding.weights, cutlass.Float32, 4),
-                            _kernel_operand(rows, cutlass.Int32, 4),
-                            _kernel_operand(counts, cutlass.Int32, 4),
-                            _kernel_operand(task_exp, cutlass.Int32, 4),
-                            _kernel_operand(task_beg, cutlass.Int32, 4),
-                            _kernel_operand(inter, cutlass.BFloat16, 16),
-                            stream,
-                        ),
-                    )
-                    run_compiled(
-                        self.programs["quant_fc2"],
-                        (
-                            _kernel_operand(inter, cutlass.BFloat16, 16),
-                            _kernel_operand(aq2, cutlass.Uint8, 16),
-                            _kernel_operand(as2, cutlass.Uint8, 8),
-                            _kernel_operand(aouter2, cutlass.Float32, 4),
-                            stream,
-                        ),
-                    )
-                    if cfg.fused_route_sum:
-                        binding.output.zero_()
-                    run_compiled(
-                        self.programs["fc2"],
-                        (
-                            _kernel_operand(aq2, cutlass.Uint8, 16),
-                            _kernel_operand(as2, cutlass.Uint8, 8),
-                            _kernel_operand(aouter2, cutlass.Float32, 4),
-                            _kernel_operand(w2_flat, cutlass.Uint8, 16),
-                            _kernel_operand(s2_flat, cutlass.Uint8, 16),
-                            _kernel_operand(exc2, cutlass.Uint32, 4),
-                            _kernel_operand(off2, cutlass.Int32, 4),
-                            _kernel_operand(binding.g2.reshape(-1), cutlass.Float32, 4),
-                            _kernel_operand(binding.weights, cutlass.Float32, 4),
-                            _kernel_operand(rows, cutlass.Int32, 4),
-                            _kernel_operand(counts, cutlass.Int32, 4),
-                            _kernel_operand(task_exp, cutlass.Int32, 4),
-                            _kernel_operand(task_beg, cutlass.Int32, 4),
-                            _kernel_operand(fc2_out, cutlass.BFloat16, 16),
-                            stream,
-                        ),
-                    )
-                else:
-                    s13_u8 = binding.s13.view(torch.uint8)
-                    s2_u8 = binding.s2.view(torch.uint8)
-                    run_compiled(
-                        self.programs["fc1"],
-                        (
-                            _kernel_operand(aq1, cutlass.Uint8, 16),
-                            _kernel_operand(as1, cutlass.Uint8, 8),
-                            _kernel_operand(w13_flat, cutlass.Uint8, 16),
-                            _kernel_operand(s13_u8, cutlass.Uint8, 8),
-                            _kernel_operand(binding.weights, cutlass.Float32, 4),
-                            _kernel_operand(rows, cutlass.Int32, 4),
-                            _kernel_operand(counts, cutlass.Int32, 4),
-                            _kernel_operand(task_exp, cutlass.Int32, 4),
-                            _kernel_operand(task_beg, cutlass.Int32, 4),
-                            _kernel_operand(inter, cutlass.BFloat16, 16),
-                            stream,
-                        ),
-                    )
-                    run_compiled(
-                        self.programs["quant_fc2"],
-                        (
-                            _kernel_operand(inter, cutlass.BFloat16, 16),
-                            _kernel_operand(aq2, cutlass.Uint8, 16),
-                            _kernel_operand(as2, cutlass.Uint8, 8),
-                            stream,
-                        ),
-                    )
-                    if cfg.fused_route_sum:
-                        binding.output.zero_()
-                    run_compiled(
-                        self.programs["fc2"],
-                        (
-                            _kernel_operand(aq2, cutlass.Uint8, 16),
-                            _kernel_operand(as2, cutlass.Uint8, 8),
-                            _kernel_operand(w2_flat, cutlass.Uint8, 16),
-                            _kernel_operand(s2_u8, cutlass.Uint8, 8),
-                            _kernel_operand(binding.weights, cutlass.Float32, 4),
-                            _kernel_operand(rows, cutlass.Int32, 4),
-                            _kernel_operand(counts, cutlass.Int32, 4),
-                            _kernel_operand(task_exp, cutlass.Int32, 4),
-                            _kernel_operand(task_beg, cutlass.Int32, 4),
-                            _kernel_operand(fc2_out, cutlass.BFloat16, 16),
-                            stream,
-                        ),
-                    )
+                run_compiled(self.programs["route_clear"], (*ops.route_clear, stream))
+                run_compiled(self.programs["route_pack"], (*ops.route_pack, stream))
+                run_compiled(self.programs["build_tasks"], (*ops.build_tasks, stream))
+
+            run_compiled(self.programs["fc1"], (*ops.fc1, stream))
+            run_compiled(self.programs["quant_fc2"], (*ops.quant_fc2, stream))
+            if cfg.fused_route_sum:
+                binding.output.zero_()
+            run_compiled(self.programs["fc2"], (*ops.fc2, stream))
 
             # 3. Deterministic FP32 sum across top-K routes -> BF16 [M, H]
-            if not cfg.fused_route_sum:
-                run_compiled(
-                    self.programs["route_sum"],
-                    (
-                        _kernel_operand(route_out, cutlass.BFloat16, 16),
-                        _kernel_operand(binding.ids, cutlass.Int32, 4),
-                        _kernel_operand(binding.output, cutlass.BFloat16, 16),
-                        stream,
-                    ),
-                )
+            if ops.route_sum is not None:
+                run_compiled(self.programs["route_sum"], (*ops.route_sum, stream))
 
         return binding.output
 
 
 def make_plan(caps, *, invocation=None, override=None) -> Plan:
-    from .api import Caps
-
     if not isinstance(caps, Caps):
         raise TypeError("caps must be situ_moe.Caps")
     if invocation:

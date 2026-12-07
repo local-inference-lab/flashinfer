@@ -15,7 +15,7 @@ from cutlass._mlir.dialects import llvm
 from cutlass.cutlass_dsl import T, dsl_user_op
 
 from b12x._lib.intrinsics.atomics import ld_shared_u32, st_shared_u32
-from b12x._lib.intrinsics.math import div_rn_f32
+from b12x._lib.intrinsics.math import div_rn_f32, fabs_f32
 from b12x._lib.intrinsics.memory import (
     create_l2_evict_first_policy,
     get_ptr_as_int64,
@@ -321,6 +321,34 @@ def shfl_idx_f32(val: Float32, src_lane: int, *, loc=None, ip=None) -> Float32:
     )
 
 
+@dsl_user_op
+def shfl_up_i32(val: Int32, delta: int, *, loc=None, ip=None) -> Int32:
+    return Int32(
+        llvm.inline_asm(
+            T.i32(),
+            [Int32(val).ir_value(loc=loc, ip=ip)],
+            f"shfl.sync.up.b32 $0, $1, {int(delta)}, 0x0, 0xffffffff;",
+            "=r,r",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@cute.jit
+def nvfp4_gain_ratio(num: Float32, den: Float32) -> Float32:
+    """Compute ``num / (1536 * den)`` without intermediate overflow on large finite gains."""
+    out = Float32(0.0)
+    if fabs_f32(num) >= Float32(1.0):
+        out = div_rn_f32(num * Float32(1.0 / 1536.0), den)
+    else:
+        out = div_rn_f32(num, den) * Float32(1.0 / 1536.0)
+    return out
+
+
 # Native SM120 block-scaled MMA intrinsics are imported from b12x._lib.intrinsics.mma.
 
 
@@ -370,16 +398,20 @@ def expand_csf_slab_to_smem(
 
     cute.arch.barrier()
 
-    # Apply pre-partitioned sparse exceptions for this slab (mean 1.8-5.8/slab).
-    exc_start = mSlabOffs[slab_idx]
-    exc_end = mSlabOffs[slab_idx + Int32(1)]
+    # Apply pre-partitioned sparse exceptions for this slab (mean 1.8-5.8/slab),
+    # clamping both exception-buffer and slab-SMEM bounds as defense in depth.
+    exc_len = Int32(mExc.shape[0])
+    exc_start = cutlass.max(Int32(0), mSlabOffs[slab_idx])
+    exc_end = cutlass.min(mSlabOffs[slab_idx + Int32(1)], exc_len)
     slab_flat_base = slab * Int32(16 * cols)
+    slab_flat_limit = Int32(16 * cols)
     pos = exc_start + tid
     while pos < exc_end:
         rec = ld_global_nc_u32(get_ptr_as_int64(mExc, Int64(pos)))
         flat = (rec & Uint32(0xFFFFFF)).to(Int32) - slab_flat_base
-        val = ((rec >> Uint32(24)) & Uint32(0xFF)).to(Uint8)
-        st_shared_u8(smem_scales_addr + flat, val)
+        if flat >= Int32(0) and flat < slab_flat_limit:
+            val = ((rec >> Uint32(24)) & Uint32(0xFF)).to(Uint8)
+            st_shared_u8(smem_scales_addr + flat, val)
         pos = pos + Int32(threads)
 
     cute.arch.barrier()
