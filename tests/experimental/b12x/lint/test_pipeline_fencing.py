@@ -130,23 +130,32 @@ def test_no_bare_cutlass_tma_or_async_pipelines_in_b12x() -> None:
     )
 
 
-def test_unified_pipeline_wrapper_fences_before_arrive() -> None:
-    wrapper_path = REPO / WRAPPER_REL
-    tree = ast.parse(wrapper_path.read_text(), filename=str(WRAPPER_REL))
+def scan_unified_pipeline_wrapper(source: str, filename: str = "<string>") -> list[str]:
+    """Verify b12x._lib.pipeline consumer_release() fencing and warp sync order."""
+    tree = ast.parse(source, filename=filename)
     classes = {
         node.name: node
         for node in tree.body
         if isinstance(node, ast.ClassDef) and node.name in FORBIDDEN_PIPELINE_CLASSES
     }
-    assert set(classes) == FORBIDDEN_PIPELINE_CLASSES
+    violations: list[str] = []
+    missing_classes = sorted(FORBIDDEN_PIPELINE_CLASSES - set(classes))
+    if missing_classes:
+        violations.append(
+            f"{filename}: missing pipeline wrapper class(es): {', '.join(missing_classes)}"
+        )
+        return violations
 
     for cls_name, cls_node in classes.items():
         methods = {n.name: n for n in cls_node.body if isinstance(n, ast.FunctionDef)}
-        assert "consumer_release" in methods, (
-            f"{cls_name} must override consumer_release()"
-        )
+        if "consumer_release" not in methods:
+            violations.append(
+                f"{filename}: {cls_name} must override consumer_release()"
+            )
+            continue
         fn = methods["consumer_release"]
         fence_stmt_idx: int | None = None
+        sync_warp_stmt_idx: int | None = None
         arrive_stmt_idx: int | None = None
         for idx, stmt in enumerate(fn.body):
             for sub in ast.walk(stmt):
@@ -160,20 +169,117 @@ def test_unified_pipeline_wrapper_fences_before_arrive() -> None:
                             and fence_stmt_idx is None
                         ):
                             fence_stmt_idx = idx
+                    elif callee == "cute.arch.sync_warp":
+                        # Must be top-level unconditional statement across the full warp.
+                        if (
+                            isinstance(stmt, ast.Expr)
+                            and stmt.value is sub
+                            and sync_warp_stmt_idx is None
+                        ):
+                            sync_warp_stmt_idx = idx
                     elif callee == "self.sync_object_empty.arrive":
                         if arrive_stmt_idx is None:
                             arrive_stmt_idx = idx
-        assert fence_stmt_idx is not None, (
-            f"{cls_name}.consumer_release() must unconditionally call "
-            "cute.arch.fence_view_async_shared()"
-        )
-        assert arrive_stmt_idx is not None, (
-            f"{cls_name}.consumer_release() must call self.sync_object_empty.arrive(...)"
-        )
-        assert fence_stmt_idx < arrive_stmt_idx, (
-            f"{cls_name}.consumer_release() must emit fence_view_async_shared() "
-            "before sync_object_empty.arrive(...)"
-        )
+        if fence_stmt_idx is None:
+            violations.append(
+                f"{filename}: {cls_name}.consumer_release() must unconditionally call "
+                "cute.arch.fence_view_async_shared()"
+            )
+        if arrive_stmt_idx is None:
+            violations.append(
+                f"{filename}: {cls_name}.consumer_release() must call "
+                "self.sync_object_empty.arrive(...)"
+            )
+        if (
+            fence_stmt_idx is not None
+            and arrive_stmt_idx is not None
+            and not (fence_stmt_idx < arrive_stmt_idx)
+        ):
+            violations.append(
+                f"{filename}: {cls_name}.consumer_release() must emit "
+                "fence_view_async_shared() before sync_object_empty.arrive(...)"
+            )
+        if cls_name == "PipelineTmaAsync":
+            if sync_warp_stmt_idx is None:
+                violations.append(
+                    f"{filename}: {cls_name}.consumer_release() must unconditionally "
+                    "call cute.arch.sync_warp() before signaling-thread arrive"
+                )
+            elif (
+                fence_stmt_idx is not None
+                and arrive_stmt_idx is not None
+                and not (fence_stmt_idx < sync_warp_stmt_idx < arrive_stmt_idx)
+            ):
+                violations.append(
+                    f"{filename}: {cls_name}.consumer_release() must emit "
+                    "cute.arch.sync_warp() strictly between "
+                    "fence_view_async_shared() and sync_object_empty.arrive(...)"
+                )
+    return violations
+
+
+def test_unified_pipeline_wrapper_fences_before_arrive() -> None:
+    wrapper_path = REPO / WRAPPER_REL
+    violations = scan_unified_pipeline_wrapper(
+        wrapper_path.read_text(), filename=str(WRAPPER_REL)
+    )
+    assert not violations, "\n  ".join(violations)
+
+
+def test_unified_pipeline_wrapper_scanner_rejects_missing_or_misordered_sync_warp() -> (
+    None
+):
+    pipeline_async_ok = """
+class PipelineAsync:
+    def consumer_release(self, state, *, loc=None, ip=None):
+        cute.arch.fence_view_async_shared(loc=loc, ip=ip)
+        self.sync_object_empty.arrive(state.index, self.consumer_mask, loc=loc, ip=ip)
+"""
+    missing_sync_warp = (
+        pipeline_async_ok
+        + """
+class PipelineTmaAsync:
+    def consumer_release(self, state, *, loc=None, ip=None):
+        cute.arch.fence_view_async_shared(loc=loc, ip=ip)
+        if_generate(self.is_signaling_thread, lambda: self.sync_object_empty.arrive(state.index, self.consumer_mask))
+"""
+    )
+    assert scan_unified_pipeline_wrapper(missing_sync_warp)
+
+    misordered_sync_warp = (
+        pipeline_async_ok
+        + """
+class PipelineTmaAsync:
+    def consumer_release(self, state, *, loc=None, ip=None):
+        cute.arch.sync_warp(loc=loc, ip=ip)
+        cute.arch.fence_view_async_shared(loc=loc, ip=ip)
+        if_generate(self.is_signaling_thread, lambda: self.sync_object_empty.arrive(state.index, self.consumer_mask))
+"""
+    )
+    assert scan_unified_pipeline_wrapper(misordered_sync_warp)
+
+    conditional_sync_warp = (
+        pipeline_async_ok
+        + """
+class PipelineTmaAsync:
+    def consumer_release(self, state, *, loc=None, ip=None):
+        cute.arch.fence_view_async_shared(loc=loc, ip=ip)
+        if_generate(self.is_signaling_thread, lambda: (cute.arch.sync_warp(), self.sync_object_empty.arrive(state.index, self.consumer_mask)))
+"""
+    )
+    assert scan_unified_pipeline_wrapper(conditional_sync_warp)
+
+    good = (
+        pipeline_async_ok
+        + """
+class PipelineTmaAsync:
+    def consumer_release(self, state, *, loc=None, ip=None):
+        cute.arch.fence_view_async_shared(loc=loc, ip=ip)
+        cute.arch.sync_warp(loc=loc, ip=ip)
+        if_generate(self.is_signaling_thread, lambda: self.sync_object_empty.arrive(state.index, self.consumer_mask))
+"""
+    )
+    assert not scan_unified_pipeline_wrapper(good)
 
 
 def test_scanner_catches_bare_and_allows_fenced_patterns() -> None:

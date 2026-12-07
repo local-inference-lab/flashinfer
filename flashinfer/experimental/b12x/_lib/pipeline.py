@@ -12,6 +12,12 @@ before consumer reads complete.
 All b12x TMA and async shared-memory consumer pipelines must use the wrappers in
 this module, whose ``consumer_release()`` unconditionally emits
 ``cute.arch.fence_view_async_shared()`` before ``sync_object_empty.arrive(...)``.
+In ``PipelineTmaAsync.consumer_release()``, only ``self.is_signaling_thread``
+(lane 0 in single-CTA launches, or lanes ``0..cluster_size-1`` in multicast
+clusters) arrives on behalf of the entire consumer warp; it therefore also emits
+``cute.arch.sync_warp()`` between ``cute.arch.fence_view_async_shared()`` and
+``if_generate(self.is_signaling_thread, ...)`` so every lane's generic-proxy
+SMEM loads and async-shared fence complete before the empty mbarrier release.
 """
 
 from __future__ import annotations
@@ -153,6 +159,7 @@ class PipelineTmaAsync(PipelineTmaAsyncOg, PipelineAsync):
         ip=None,
     ) -> None:
         cute.arch.fence_view_async_shared(loc=loc, ip=ip)
+        cute.arch.sync_warp(loc=loc, ip=ip)
         if_generate(
             self.is_signaling_thread,
             lambda: self.sync_object_empty.arrive(
