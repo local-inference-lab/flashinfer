@@ -146,7 +146,6 @@ def _half_from_bits(bits: torch.Tensor) -> torch.Tensor:
 _E2M1_PREGAIN_F32_HEX = "0F3fb33332"  # nextafter(1.4f, 0.0f); breaks exact midpoints toward smaller magnitude
 _E2M1_PREGAIN = 1.4
 _E2M1_POS_GRID = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
-SUPPORTED_NPK_ALPHABETS = ("e4m3", "e2m1", "hybrid")
 
 
 def _resolve_static_npk_alphabet(alphabet: str, *, is_k4: bool = False) -> str:
@@ -703,7 +702,6 @@ def npk_pair_words_both_p25(
 __all__ = [
     "E4M3_MAX",
     "NPK_RATES",
-    "SUPPORTED_NPK_ALPHABETS",
     "_npk_projection_tail_ptx",
     "_resolve_static_npk_alphabet",
     "npk_decode_pair",

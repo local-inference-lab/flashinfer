@@ -62,6 +62,7 @@ from b12x.moe._shared.kernels.w4a8_trellis_decode import (
     _w4a8_trellis_permute_k32,
 )
 
+from b12x.moe._shared.p8.plan import supports_grouped_m16_1plane
 from b12x.moe._shared.p8.kernels.w4a8_phase1 import (
     P8W4A8MaterializedPhase1Kernel,
 )
@@ -1771,16 +1772,25 @@ class P8DynamicKernelBackend(MoEDynamicKernelBackend):
         return bool(
             self.p8_grouped_m32
             and not self.p8_small_m
-            and self.p8_full_coupled
-            and self.p8_per_expert_rates
-            and self.deterministic_output
-            and not getattr(self, "p8_down_remainder", False)
             and self.p8_m16_phase1_kernel is not None
             and self.p8_m16_phase2_kernel is not None
-            and int(getattr(self.materialized_phase1_kernel, "p8_intermediate", 0))
-            >= 256
-            and not getattr(self.materialized_phase1_kernel, "p8_down_remainder", False)
-            and not getattr(self.materialized_phase2_kernel, "p8_down_remainder", False)
+            and supports_grouped_m16_1plane(
+                full_coupled=bool(self.p8_full_coupled),
+                deterministic_output=bool(self.deterministic_output),
+                p8_down_remainder=bool(
+                    getattr(self, "p8_down_remainder", False)
+                    or getattr(
+                        self.materialized_phase1_kernel, "p8_down_remainder", False
+                    )
+                    or getattr(
+                        self.materialized_phase2_kernel, "p8_down_remainder", False
+                    )
+                ),
+                per_expert_rates=bool(self.p8_per_expert_rates),
+                intermediate=int(
+                    getattr(self.materialized_phase1_kernel, "p8_intermediate", 0)
+                ),
+            )
             and not getattr(
                 self.materialized_phase1_kernel, "diagnostic_raw_fc1", False
             )

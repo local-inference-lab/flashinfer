@@ -97,6 +97,7 @@ from b12x.moe._shared.p8.plan import (
     P8ProgramSpec,
     launch_spec,
     p8_capacity_scratch_nbytes,
+    supports_grouped_m16_1plane,
 )
 from b12x.moe._shared.p8.rates import (
     decode_csf_block_payload_expert_chunk,
@@ -2014,7 +2015,15 @@ def _query_grouped_m32_supported(query: TrellisMxP8Query) -> bool:
 
     if not query.csf_inline_scales and query.alphabet == "e4m3":
         return True
-    return len(query.rate_set) > 1 and int(query.intermediate_size) >= 256
+    # P8ProgramSpec enforces full_coupled=True, deterministic_output=True, and
+    # p8_down_remainder=False whenever csf_inline_scales or alphabet != "e4m3".
+    return supports_grouped_m16_1plane(
+        full_coupled=True,
+        deterministic_output=True,
+        p8_down_remainder=False,
+        per_expert_rates=len(query.rate_set) > 1,
+        intermediate=int(query.intermediate_size),
+    )
 
 
 def _p8_parameter_space(query: TrellisMxP8Query, device) -> ParameterSpace:

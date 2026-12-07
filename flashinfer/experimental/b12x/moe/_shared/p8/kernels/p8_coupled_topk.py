@@ -9,9 +9,12 @@ vectors (`256 B` = two full `128 B` cache lines per warp, zero RMW).
 
 For `M64/M128` grouped prefill (`launch_fp16` / `launch_strip_fp16`), `FC2`
 scatters compact pre-H128 `FP16` values (`2 B/elem`, cutting `route_output`
-GDDR7 write+read traffic and scratch footprint in half) and this reducer applies
-the exact per-route `H128` + `down_svh` transform in registers before router-order
-`FP32` accumulation with zero ULP drift.
+GDDR7 write+read traffic and scratch footprint in half). Because `H128` and the
+shared diagonal `down_svh` are linear across routes, `_reduce_fp16` accumulates
+raw weighted `FP16` routes in deterministic router order (`FP32`) first and
+applies `H128` + `down_svh` once after the top-k loop. Outputs are deterministic
+across runs and bit-identical between specialized `topk=6` and zero-padded
+`topk=8` (rather than zero-ULP-identical to per-route `H128` + `down_svh`).
 """
 
 from __future__ import annotations

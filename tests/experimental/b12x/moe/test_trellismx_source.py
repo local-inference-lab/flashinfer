@@ -945,15 +945,24 @@ def test_p8_per_expert_rates_reject_scalar_k5_and_allow_uniform_k5() -> None:
         with pytest.raises(ValueError, match="1..387 experts"):
             _build_arm(bad_key_sm_spec, (True, True, 16, 0, False, False))
 
-    # Non-materialized monolithic arm fails closed for non-e4m3 alphabets.
+    # Non-coupled specs and forced non-materialized monolithic arms fail closed for non-e4m3 alphabets.
     for bad_alphabet in ("e2m1", "hybrid"):
+        with pytest.raises(ValueError, match="full_coupled=True"):
+            P8ProgramSpec.from_options(
+                dc_replace(GLM53_SERVING_OPTIONS, small_m_scheduler=False),
+                rate_set=("k4",),
+                alphabet=bad_alphabet,
+                experts=384,
+                full_coupled=False,
+                scale_sandwich=False,
+            )
         mono_spec = P8ProgramSpec.from_options(
             dc_replace(GLM53_SERVING_OPTIONS, small_m_scheduler=False),
             rate_set=("k4",),
             alphabet=bad_alphabet,
             experts=384,
-            full_coupled=False,
-            scale_sandwich=False,
+            full_coupled=True,
+            scale_sandwich=True,
         )
         with pytest.raises(ValueError, match="alphabet='e4m3' only"):
             _build_arm(mono_spec, (False, False, 32, 0, False, False))

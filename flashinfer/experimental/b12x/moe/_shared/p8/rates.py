@@ -52,11 +52,7 @@ def validate_alphabet_and_compander(
                 f"TrellisMX metadata 'compander_scale' must be a number; got {raw_compander!r}"
             )
         try:
-            compander = (
-                float(raw_compander)
-                if isinstance(raw_compander, str)
-                else float(raw_compander)
-            )
+            compander = float(raw_compander)
         except (TypeError, ValueError) as exc:
             raise ValueError(
                 f"TrellisMX metadata 'compander_scale' must be a number; got {raw_compander!r}"

@@ -77,6 +77,45 @@ class _NpkDecodeAllStates:
         self.kernel(out_lo).launch(grid=(256, 1, 1), block=(256, 1, 1), stream=stream)
 
 
+class _NpkFastE2M1DecodeAllStates:
+    """Exercise production f16x2 E2M1x8 decoders from npk_decode.py on all 65,536 states."""
+
+    def __init__(self, variant: str):
+        self.variant = variant
+
+    @cute.kernel
+    def kernel(self, out_packed: cute.Tensor):
+        from b12x.moe._shared.p8.kernels.npk_decode import (
+            packed_decode_npk_k2_fast_to_e2m1x8,
+            packed_decode_npk_p25_fast_to_e2m1x8,
+            packed_decode_npk_scalar32_fast_to_e2m1x8,
+        )
+
+        tidx = cute.arch.thread_idx()[0] + cute.arch.block_idx()[0] * Int32(256)
+        w = Uint32(tidx)
+        if cutlass.const_expr(self.variant == "k2"):
+            packed = packed_decode_npk_k2_fast_to_e2m1x8(w, w, Int32(0))
+        elif cutlass.const_expr(self.variant == "p25"):
+            packed = packed_decode_npk_p25_fast_to_e2m1x8(w, w, Int32(0))
+        elif cutlass.const_expr(self.variant == "k3"):
+            packed = packed_decode_npk_scalar32_fast_to_e2m1x8(
+                w, w, Int32(0), Int32(0), Int32(0), 3
+            )
+        elif cutlass.const_expr(self.variant == "k4"):
+            packed = packed_decode_npk_scalar32_fast_to_e2m1x8(
+                w, w, Int32(0), Int32(0), Int32(0), 4
+            )
+        else:
+            raise ValueError(f"unexpected variant {self.variant!r}")
+        out_packed[tidx] = packed
+
+    @cute.jit
+    def __call__(self, out_packed: cute.Tensor, stream):
+        self.kernel(out_packed).launch(
+            grid=(256, 1, 1), block=(256, 1, 1), stream=stream
+        )
+
+
 class _CsfExpandAllGroups:
     def __init__(self, geom: tuple[int, ...]):
         self.reader = CsfInlineReader(geom)
@@ -150,6 +189,78 @@ def test_npk_inline_ptx_matches_reference_all_65536_states(alphabet: str) -> Non
     assert torch.equal(got_canon, ref_canon), (
         f"{alphabet} mismatch count: {int((got_canon != ref_canon).sum().item())}/65536"
     )
+
+
+@pytest.mark.parametrize("variant", ["k2", "p25", "k3", "k4"])
+def test_npk_fast_f16x2_e2m1_decoders_match_reference_all_65536_states(
+    variant: str,
+) -> None:
+    """Production f16x2 HMUL2+HFMA2 E2M1x8 decoders match CPU reference with 0/65536 diffs on SM120."""
+    _require_sm120()
+    from b12x.moe._shared.p8.rates import PAIR_MIX_INCREMENT, PAIR_MIX_MULTIPLIER
+
+    # E2M1 nibble (0..15) -> canonical E4M3FN byte (-0.0 canonicalized to 0x00).
+    e2m1_to_e4m3 = torch.tensor(
+        [
+            0x00,
+            0x30,
+            0x38,
+            0x3C,
+            0x40,
+            0x44,
+            0x48,
+            0x4C,
+            0x00,
+            0xB0,
+            0xB8,
+            0xBC,
+            0xC0,
+            0xC4,
+            0xC8,
+            0xCC,
+        ],
+        dtype=torch.uint8,
+    )
+    dev = torch.device("cuda")
+    out_packed = torch.empty(65536, dtype=torch.int32, device=dev)
+    runner = _NpkFastE2M1DecodeAllStates(variant)
+    runner(from_dlpack(out_packed), current_cuda_stream())
+    torch.cuda.synchronize()
+    packed_cpu = out_packed.cpu().to(torch.int64) & 0xFFFFFFFF
+
+    states = torch.arange(65536, dtype=torch.int32)
+    ref_u8 = npk_decode_states_reference(states, alphabet="e2m1")
+    ref_canon = torch.where(ref_u8 == 0x80, torch.zeros_like(ref_u8), ref_u8)
+
+    if variant == "p25":
+        # w6 holds the unmixed low 16-bit state in bits [27:24]; w7 holds the
+        # pair-mixed state in bits [31:28]. Verify both across all 65,536 states.
+        got_w6 = e2m1_to_e4m3[(packed_cpu >> 24) & 0xF]
+        assert torch.equal(got_w6, ref_canon), (
+            f"p25 w6 mismatch count: {int((got_w6 != ref_canon).sum().item())}/65536"
+        )
+        mixed_states = (
+            (states.to(torch.int64) * PAIR_MIX_MULTIPLIER + PAIR_MIX_INCREMENT) & 0xFFFF
+        ).to(torch.int32)
+        ref_mixed = npk_decode_states_reference(mixed_states, alphabet="e2m1")
+        ref_mixed_canon = torch.where(
+            ref_mixed == 0x80, torch.zeros_like(ref_mixed), ref_mixed
+        )
+        got_w7 = e2m1_to_e4m3[(packed_cpu >> 28) & 0xF]
+        assert torch.equal(got_w7, ref_mixed_canon), (
+            f"p25 w7 mismatch count: {int((got_w7 != ref_mixed_canon).sum().item())}/65536"
+        )
+    else:
+        # w7 holds the low 16-bit state in bits [31:28] (for k3/k4, w3 also holds it in [15:12]).
+        got_w7 = e2m1_to_e4m3[(packed_cpu >> 28) & 0xF]
+        assert torch.equal(got_w7, ref_canon), (
+            f"{variant} w7 mismatch count: {int((got_w7 != ref_canon).sum().item())}/65536"
+        )
+        if variant in ("k3", "k4"):
+            got_w3 = e2m1_to_e4m3[(packed_cpu >> 12) & 0xF]
+            assert torch.equal(got_w3, ref_canon), (
+                f"{variant} w3 mismatch count: {int((got_w3 != ref_canon).sum().item())}/65536"
+            )
 
 
 @pytest.mark.parametrize(
@@ -396,9 +507,16 @@ def test_p8_coupled_topk6_reducer_matches_reference(route_dtype: torch.dtype) ->
     weights8 = torch.cat(
         (weights6, torch.zeros((m, 2), device=dev, dtype=torch.float32)), dim=1
     ).contiguous()
-    scale_component = torch.ones(
-        hidden + experts * 3 * inter + hidden, device=dev, dtype=torch.float16
-    )
+    scale_component = (
+        0.5
+        + torch.rand(
+            hidden + experts * 3 * inter + hidden,
+            generator=gen,
+            device=dev,
+            dtype=torch.float32,
+        )
+        * 1.5
+    ).to(torch.float16)
 
     out6 = torch.empty((m, hidden), device=dev, dtype=torch.bfloat16)
     out8 = torch.empty((m, hidden), device=dev, dtype=torch.bfloat16)
@@ -601,8 +719,8 @@ def test_p8_native_compile_version_and_contract_pin(
     assert len(captured_specs) == 1
     compile_spec = captured_specs[0]
     assert compile_spec.kernel_id == "glm53.p8.native.tp"
-    assert p8_native_kernel.P8_NATIVE_COMPILE_VERSION == 44
-    assert compile_spec.version == 44
+    assert p8_native_kernel.P8_NATIVE_COMPILE_VERSION == 45
+    assert compile_spec.version == 45
     payload = json.loads(compile_spec.json_key)
     field_map = (
         dict(payload["facts"])
@@ -1621,3 +1739,338 @@ def test_p8_native_csf_inline_vs_dense_17_tokens_small_intermediate(
         )
         assert cosine >= 0.99999
         assert float(diff.max().item()) <= 1.0
+
+
+def test_p8_non_e4m3_rejects_dx2_non_deterministic_and_aligns_m32_gate() -> None:
+    """Non-E4M3 rejects dx2 / non-deterministic / non-coupled up front and shares one M32 gate."""
+    from b12x.moe._shared.p8.launch import P8LaunchConfig
+    from b12x.moe._shared.p8.plan import (
+        P8_GROUPED_M16_1PLANE_MIN_INTERMEDIATE,
+        grouped_m32_uses_m16_1plane,
+        supports_grouped_m16_1plane,
+    )
+    from b12x.moe.fused_moe.trellismx_p8 import (
+        P8_BACKEND,
+        TrellisMxP8Query,
+        _p8_parameter_space,
+        _query_grouped_m32_supported,
+        _validate_p8_config,
+    )
+
+    assert P8_GROUPED_M16_1PLANE_MIN_INTERMEDIATE == 256
+
+    for alphabet in ("e2m1", "hybrid"):
+        opts_dx2 = P8RuntimeOptions(down_remainder="dx2")
+        with pytest.raises(ValueError, match="unsupported with down_remainder='dx2'"):
+            P8ProgramSpec.from_options(
+                opts_dx2,
+                rate_set=("k2", "p25", "k3", "k4"),
+                alphabet=alphabet,
+                experts=4,
+                hidden=512,
+                intermediate=512,
+                topk=2,
+            )
+
+        opts_nondet = P8RuntimeOptions(deterministic_output=False)
+        with pytest.raises(ValueError, match="deterministic_output=True"):
+            P8ProgramSpec.from_options(
+                opts_nondet,
+                rate_set=("k2", "p25", "k3", "k4"),
+                alphabet=alphabet,
+                experts=4,
+                hidden=512,
+                intermediate=512,
+                topk=2,
+            )
+
+        with pytest.raises(ValueError, match="full_coupled=True"):
+            P8ProgramSpec.from_options(
+                P8RuntimeOptions(),
+                rate_set=("k2", "p25", "k3", "k4"),
+                alphabet=alphabet,
+                experts=4,
+                hidden=512,
+                intermediate=512,
+                topk=2,
+                full_coupled=False,
+            )
+
+    # Planner, tuning space, and validator agree across every admitted (alphabet, csf, rate_set, I).
+    for alphabet in ("e4m3", "e2m1", "hybrid"):
+        for csf_inline in (False, True):
+            for rate_set in (("k4",), ("k2", "p25", "k3", "k4")):
+                for intermediate in (128, 256, 512):
+                    opts = P8RuntimeOptions(
+                        compact_scale_storage=True,
+                        compact_input_storage=True,
+                        csf_inline_scales=csf_inline,
+                    )
+                    spec = P8ProgramSpec.from_options(
+                        opts,
+                        rate_set=rate_set,
+                        alphabet=alphabet,
+                        experts=4,
+                        hidden=512,
+                        intermediate=intermediate,
+                        topk=2,
+                    )
+                    query = TrellisMxP8Query(
+                        backend=P8_BACKEND,
+                        package="b12x.moe._shared.p8",
+                        options="check",
+                        num_experts=4,
+                        hidden_size=512,
+                        intermediate_size=intermediate,
+                        top_k=2,
+                        num_tokens=512,
+                        bits=4,
+                        rate_set=rate_set,
+                        direct_tokens=16,
+                        csf_inline_scales=csf_inline,
+                        alphabet=alphabet,
+                    )
+                    expected_m16 = supports_grouped_m16_1plane(
+                        full_coupled=True,
+                        deterministic_output=True,
+                        p8_down_remainder=False,
+                        per_expert_rates=len(rate_set) > 1,
+                        intermediate=intermediate,
+                    )
+                    assert grouped_m32_uses_m16_1plane(spec) is expected_m16
+                    expected_m32 = (
+                        True
+                        if (not csf_inline and alphabet == "e4m3")
+                        else expected_m16
+                    )
+                    assert _query_grouped_m32_supported(query) is expected_m32
+                    space = _p8_parameter_space(query, device=None)
+                    tiles = {cfg["grouped_tile_m"] for cfg in space.configurations()}
+                    cfg_m32 = P8LaunchConfig(grouped_tile_m=32)
+                    if expected_m32:
+                        assert 32 in tiles
+                        _validate_p8_config(query, cfg_m32, device=None)
+                    else:
+                        assert 32 not in tiles
+                        with pytest.raises(
+                            ValueError, match="grouped_tile_m=32 is unsupported"
+                        ):
+                            _validate_p8_config(query, cfg_m32, device=None)
+
+
+def _synthetic_uniform_coupled_csf_sidecar(
+    *,
+    bits: int = 4,
+    experts: int = 4,
+    hidden: int = 512,
+    intermediate: int = 256,
+    world_size: int = 2,
+    layer: int = 0,
+    rank: int = 0,
+):
+    from b12x.moe._shared.p8.p8_coupled_scales import (
+        COMPOSITION_TARGET,
+        COUPLED_CAST_ORDER,
+        COUPLED_COMPONENT,
+        COUPLED_SCHEMA,
+        SIGN_DRAW,
+        SIGN_GENERATOR,
+        TRANSFORM_ID,
+        rank_local_coupled_signs,
+        tensor_sha256,
+    )
+
+    gen = torch.Generator(device="cpu").manual_seed(41 + bits)
+    words = 2 * RATE_TILE_U32[f"k{bits}"]
+    w13_trellis = torch.randint(
+        -32768,
+        32767,
+        (2, experts, hidden // 16, intermediate // 16, words),
+        generator=gen,
+        dtype=torch.int16,
+    )
+    w2_trellis = torch.randint(
+        -32768,
+        32767,
+        (experts, intermediate // 16, hidden // 16, words),
+        generator=gen,
+        dtype=torch.int16,
+    )
+    w13_scale = torch.randint(
+        118,
+        132,
+        (experts, 2 * intermediate, hidden // 32),
+        generator=gen,
+        dtype=torch.int32,
+    ).to(torch.uint8)
+    w2_scale = torch.randint(
+        118,
+        132,
+        (experts, hidden, intermediate // 32),
+        generator=gen,
+        dtype=torch.int32,
+    ).to(torch.uint8)
+    w13_rb, w13_bp, w13_ex, w13_ei = _encode_row_base_csf(w13_scale)
+    w2_rb, w2_bp, w2_ex, w2_ei = _encode_row_base_csf(w2_scale)
+
+    tensors: dict[str, torch.Tensor] = {
+        "w13_trellis": w13_trellis,
+        "w2_trellis": w2_trellis,
+        "w13_scale_csf_base": w13_rb,
+        "w13_scale_csf_bitplane": w13_bp,
+        "w13_scale_csf_exceptions": w13_ex,
+        "w13_scale_csf_exc_index": w13_ei,
+        "w2_scale_csf_base": w2_rb,
+        "w2_scale_csf_bitplane": w2_bp,
+        "w2_scale_csf_exceptions": w2_ex,
+        "w2_scale_csf_exc_index": w2_ei,
+        "gate_up_suh_fp16": torch.ones(hidden, dtype=torch.float16),
+        "intermediate_scales_fp16": torch.ones(
+            (experts, 3 * intermediate), dtype=torch.float16
+        ),
+        "down_svh_fp16": torch.ones(hidden, dtype=torch.float16),
+    }
+    signs = rank_local_coupled_signs(
+        intermediate=intermediate, rank=rank, world_size=world_size
+    )
+    metadata: dict[str, str] = {
+        "schema": COUPLED_SCHEMA.replace("tp4", f"tp{world_size}"),
+        "layer": str(layer),
+        "rank": str(rank),
+        "world_size": str(world_size),
+        "bits": str(bits),
+        "alphabet": "e4m3",
+        "scale": "ue8m0-k32",
+        "law": "procedural-mcg-alpha2",
+        "ldlq": "false",
+        "source_design_sha256": "a" * 64,
+        "encoder_transform_sha256": "c" * 64,
+        "component": COUPLED_COMPONENT,
+        "composition_target": COMPOSITION_TARGET,
+        "boundary": COMPOSITION_TARGET,
+        "cast_order": COUPLED_CAST_ORDER,
+        "full_coupled": "true",
+        "h512": "normalized-sylvester-512-v1",
+        "h128": "normalized-sylvester-128-v1",
+        "transform_id": TRANSFORM_ID,
+        "fc1_interleave": "slot0-atom32-slot1-atom32-v1",
+        "sign_generator": SIGN_GENERATOR,
+        "sign_draw": str(SIGN_DRAW),
+        "sign_pre_axis": "1",
+        "sign_post_axis": "2",
+        "activation": "silu-cap10",
+        "global_intermediate": str(intermediate * world_size),
+        "local_atom_begin": str(rank * (intermediate // 32)),
+        "tp_slice": "contiguous-atom32-v1",
+        "gate_up_suh_shared": "true",
+        "down_svh_shared": "true",
+        "coupled_signs_shared": "true",
+        "signed_scales": "true",
+        "sha256_coupled_signs_fp16": tensor_sha256(signs),
+        "csf_encoding": CSF_ROW_BASE_ENCODING,
+        "sha256_w13_scale_ue8m0": tensor_sha256(w13_scale),
+        "sha256_w2_scale_ue8m0": tensor_sha256(w2_scale),
+    }
+    for name in ("gate_up_suh_fp16", "intermediate_scales_fp16", "down_svh_fp16"):
+        metadata[f"sha256_{name}"] = tensor_sha256(tensors[name])
+    return tensors, metadata
+
+
+@pytest.mark.parametrize(
+    ("bits", "tokens", "down_remainder"),
+    [
+        (3, 1, "rp2"),
+        (4, 1, "rp2"),
+        (5, 1, "rp2"),
+        (4, 1, "none"),
+        (4, 17, "rp2"),
+    ],
+)
+def test_p8_native_uniform_csf_inline_vs_dense_small_m_and_prefill(
+    bits: int, tokens: int, down_remainder: str
+) -> None:
+    """Uniform-rate inline CSF matches expanded dense scales on both small-M (m=1) and M64 prefill arms."""
+    _require_sm120()
+    from b12x.moe._shared.p8.p8_native_kernel import (
+        P8NativeTPMoE,
+        P8TensorSource,
+        compile_p8_programs,
+    )
+    from b12x.moe._shared.p8.plan import arm_key, select_arm
+
+    dev = torch.device("cuda")
+    hidden, intermediate, topk = 512, 256, 2
+    tensors, metadata = _synthetic_uniform_coupled_csf_sidecar(
+        bits=bits, hidden=hidden, intermediate=intermediate
+    )
+
+    torch.manual_seed(404 + bits + tokens)
+    x = (
+        torch.randn(tokens, hidden, device=dev, dtype=torch.bfloat16) * 0.01
+    ).contiguous()
+    ids = torch.randint(0, 4, (tokens, topk), device=dev, dtype=torch.int32)
+    for row in range(tokens):
+        if ids[row, 0] == ids[row, 1]:
+            ids[row, 1] = (ids[row, 0] + 1) % 4
+    w = torch.softmax(
+        torch.randn(tokens, topk, device=dev, dtype=torch.float32), dim=-1
+    )
+
+    outputs = {}
+    for csf_inline in (False, True):
+        opts = P8RuntimeOptions(
+            down_remainder=down_remainder,
+            compact_scale_storage=True,
+            compact_input_storage=True,
+            csf_inline_scales=csf_inline,
+        )
+        rt = P8NativeTPMoE(
+            P8TensorSource(tensors, metadata),
+            device=dev,
+            tp_rank=0,
+            world_size=2,
+            layer=0,
+            topk=topk,
+            hidden=hidden,
+            intermediate=intermediate,
+            expected_transform_sha256="c" * 64,
+            options=opts,
+        )
+        materialized, small_m = select_arm(rt.program_spec, tokens)
+        if tokens == 1:
+            assert materialized is True and small_m is True
+            assert arm_key(rt.program_spec, materialized, small_m, tokens)[2] == 16
+        else:
+            assert materialized is True and small_m is False
+            if csf_inline:
+                assert arm_key(rt.program_spec, materialized, small_m, tokens)[2] == 64
+        rt.install_compiled_programs(
+            compile_p8_programs(rt.program_spec, tokens, 0), tokens
+        )
+        (scratch_spec,) = rt.scratch_specs(dev, tokens)
+        scratch = torch.full(
+            (scratch_spec.nbytes,), 0x5A, dtype=torch.uint8, device=dev
+        )
+        out = torch.empty_like(x)
+        rt(x, w, ids, out=out, scratch=scratch)
+        torch.cuda.synchronize()
+        outputs[csf_inline] = out
+
+    out_dense = outputs[False]
+    out_inline = outputs[True]
+    assert torch.isfinite(out_dense).all()
+    assert torch.isfinite(out_inline).all()
+    rms = float(out_dense.float().pow(2).mean().sqrt().item())
+    assert rms > 1.0
+    if tokens == 1:
+        assert torch.equal(out_inline, out_dense), (
+            f"uniform k{bits} m=1 inline CSF vs dense max_abs="
+            f"{float((out_inline.float() - out_dense.float()).abs().max().item())}"
+        )
+    else:
+        cosine = float(
+            torch.nn.functional.cosine_similarity(
+                out_inline.float().flatten(), out_dense.float().flatten(), dim=0
+            ).item()
+        )
+        assert cosine >= 0.99999

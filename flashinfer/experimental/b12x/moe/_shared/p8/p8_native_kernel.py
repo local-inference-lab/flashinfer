@@ -35,6 +35,7 @@ from .plan import (
     p8_capacity_scratch_nbytes,
     p8_scratch_layout_for,
     select_arm as _select_arm,
+    supports_grouped_m16_1plane,
     use_fp16_route_output as _use_fp16_route_output,
 )
 from .rates import (
@@ -136,7 +137,7 @@ P8_PROGRAM_FACTORY = __name__ + ":compile_p8_programs"
 
 
 #: Compile-cache version of ``glm53.p8.native.tp`` arm programs.
-P8_NATIVE_COMPILE_VERSION = 44
+P8_NATIVE_COMPILE_VERSION = 45
 
 #: Maximum expert count supported by the 388-entry cooperative prefill SMEM
 #: routing headers (indices ``0..experts`` inclusive).
@@ -1588,14 +1589,26 @@ class P8NativeTPMoE:
             or (
                 not small_m
                 and materialized
-                and self.full_coupled
-                and self.per_expert_rates
-                and self.deterministic_output
-                and not self.p8_down_remainder
                 and not self.debug_capture
                 and (
-                    (tile_m == 32 and self.intermediate >= 256)
-                    or (tile_m == 64 and self.compact_input_storage)
+                    (
+                        tile_m == 32
+                        and supports_grouped_m16_1plane(
+                            full_coupled=self.full_coupled,
+                            deterministic_output=self.deterministic_output,
+                            p8_down_remainder=self.p8_down_remainder,
+                            per_expert_rates=self.per_expert_rates,
+                            intermediate=self.intermediate,
+                        )
+                    )
+                    or (
+                        tile_m == 64
+                        and self.full_coupled
+                        and self.per_expert_rates
+                        and self.deterministic_output
+                        and not self.p8_down_remainder
+                        and self.compact_input_storage
+                    )
                 )
             )
         )

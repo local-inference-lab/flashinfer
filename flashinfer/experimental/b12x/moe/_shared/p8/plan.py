@@ -17,6 +17,7 @@ from .scratch import p8_launch_layout, use_small_m
 from .tile_policy import select_tile
 
 __all__ = [
+    "P8_GROUPED_M16_1PLANE_MIN_INTERMEDIATE",
     "P8ProgramSpec",
     "arm_key",
     "grouped_m32_uses_m16_1plane",
@@ -26,8 +27,11 @@ __all__ = [
     "p8_launch_rows",
     "p8_scratch_layout_for",
     "select_arm",
+    "supports_grouped_m16_1plane",
     "use_fp16_route_output",
 ]
+
+P8_GROUPED_M16_1PLANE_MIN_INTERMEDIATE = 256
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -117,22 +121,32 @@ class P8ProgramSpec:
                 raise ValueError(
                     "direct_tile_m=32 is unsupported when csf_inline_scales is enabled"
                 )
-        if self.rp2_direct_tile_m == 32 and self.alphabet != "e4m3":
-            raise ValueError(
-                f"direct_tile_m=32 is unsupported for alphabet={self.alphabet!r}"
-            )
+        if self.alphabet != "e4m3":
+            if not self.full_coupled or not self.deterministic_output:
+                raise ValueError(
+                    f"alphabet={self.alphabet!r} requires full_coupled=True and "
+                    "deterministic_output=True"
+                )
+            if self.p8_down_remainder:
+                raise ValueError(
+                    f"alphabet={self.alphabet!r} is unsupported with down_remainder='dx2'"
+                )
+            if self.rp2_direct_tile_m == 32:
+                raise ValueError(
+                    f"direct_tile_m=32 is unsupported for alphabet={self.alphabet!r}"
+                )
         if self.grouped_tile_m == 32 and not grouped_m32_uses_m16_1plane(self):
             if self.csf_inline_scales:
                 raise ValueError(
                     "grouped_tile_m=32 is unsupported when csf_inline_scales is enabled "
                     "unless full-coupled deterministic per-expert P8 has "
-                    "intermediate >= 256 without dx2"
+                    f"intermediate >= {P8_GROUPED_M16_1PLANE_MIN_INTERMEDIATE} without dx2"
                 )
             if self.alphabet != "e4m3":
                 raise ValueError(
                     f"grouped_tile_m=32 is unsupported for alphabet={self.alphabet!r} "
                     "unless full-coupled deterministic per-expert P8 has "
-                    "intermediate >= 256 without dx2"
+                    f"intermediate >= {P8_GROUPED_M16_1PLANE_MIN_INTERMEDIATE} without dx2"
                 )
 
     @classmethod
@@ -246,15 +260,34 @@ def select_arm(spec: P8ProgramSpec, rows: int) -> tuple[bool, bool]:
     return bool(spec.full_coupled or small_m), small_m
 
 
+def supports_grouped_m16_1plane(
+    *,
+    full_coupled: bool,
+    deterministic_output: bool,
+    p8_down_remainder: bool,
+    per_expert_rates: bool,
+    intermediate: int,
+) -> bool:
+    """Whether grouped M32 can route through the CSF- and multi-alphabet-capable M16 1-plane path."""
+
+    return bool(
+        full_coupled
+        and deterministic_output
+        and not p8_down_remainder
+        and per_expert_rates
+        and int(intermediate) >= P8_GROUPED_M16_1PLANE_MIN_INTERMEDIATE
+    )
+
+
 def grouped_m32_uses_m16_1plane(spec: P8ProgramSpec) -> bool:
     """Whether grouped M32 routes through the CSF- and multi-alphabet-capable M16 1-plane path."""
 
-    return bool(
-        getattr(spec, "full_coupled", False)
-        and getattr(spec, "deterministic_output", False)
-        and not getattr(spec, "p8_down_remainder", False)
-        and len(getattr(spec, "rate_set", ()) or ()) > 1
-        and int(getattr(spec, "intermediate", 0)) >= 256
+    return supports_grouped_m16_1plane(
+        full_coupled=bool(getattr(spec, "full_coupled", False)),
+        deterministic_output=bool(getattr(spec, "deterministic_output", False)),
+        p8_down_remainder=bool(getattr(spec, "p8_down_remainder", False)),
+        per_expert_rates=len(getattr(spec, "rate_set", ()) or ()) > 1,
+        intermediate=int(getattr(spec, "intermediate", 0)),
     )
 
 
@@ -370,8 +403,7 @@ def use_fp16_route_output(
             tile_m == 64
             or (
                 tile_m == 32
-                and len(spec.rate_set) > 1
-                and spec.intermediate >= 256
+                and grouped_m32_uses_m16_1plane(spec)
                 and spec.topk > 0
                 and spec.hidden % 512 == 0
             )

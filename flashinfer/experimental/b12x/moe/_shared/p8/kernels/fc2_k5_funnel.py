@@ -33,8 +33,13 @@ from b12x._lib.intrinsics.mma import (
     mxfp8_mma_m16n8k32_f32_e2m1,
     mxfp8_mma_m16n8k32_f32_e4m3,
 )
-from b12x.moe._shared.kernels.w4a8_trellis_decode import _w4a8_had128_quad
-from b12x.moe._shared.kernels.w4a8_trellis_decode import _w4a8_trellis_lane_geom
+from b12x.moe._shared.kernels.w4a8_trellis_decode import (
+    _w4a8_had128_quad,
+    _w4a8_stage_trellis_b_tile,
+    _w4a8_stage_trellis_b_tile_per_expert,
+    _w4a8_stage_trellis_b_tile_rate,
+    _w4a8_trellis_lane_geom,
+)
 from b12x.moe._shared.kernels.trellis_ring import (
     TRELLIS_RATE_P25,
     TrellisRateDescriptor,
@@ -337,6 +342,148 @@ class P8SmallMPhase2Kernel(P8W4A8MaterializedPhase2Kernel):
             self.p8_hidden + self.p8_experts * 3 * self.p8_intermediate
         )
         return value * scale_component[down_svh_base + output_col].to(cutlass.Float32)
+
+    @cute.jit
+    def _stage_slice_csf_inline(
+        self,
+        intermediate_u32: cute.Tensor,
+        down_rp: cute.Tensor,
+        down_sfb_rp: cute.Tensor,
+        smem_base: Int32,
+        tid: Int32,
+        source_m_tile: Int32,
+        m_half: Int32,
+        expert_idx: Int32,
+        output_tile: Int32,
+        intermediate_slice: Int32,
+        rows_capacity: Int32,
+        intermediate_tiles: Int32,
+        packed_output_tiles: Int32,
+        valid_rows: Int32,
+        expert_rate: cute.Tensor | None = None,
+        expert_base: cute.Tensor | None = None,
+    ):
+        """Stage A/SFA, uniform- or per-expert trellis B, and compressed CSF SFB."""
+
+        stage = intermediate_slice & Int32(1)
+        a_base = smem_base + stage * Int32(self.a_stage_bytes)
+        sfa_base = a_base + Int32(self.a_payload_bytes)
+        b_base = (
+            smem_base + Int32(self.b_storage_offset) + stage * Int32(self.b_stage_bytes)
+        )
+        sfb_base = (
+            smem_base
+            + Int32(self.sfb_storage_offset)
+            + stage * Int32(self.sfb_stage_bytes)
+        )
+
+        words_per_row = intermediate_tiles * Int32(32)
+        physical_row_base = source_m_tile * Int32(self.source_tile_m) + m_half * Int32(
+            self.tile_m
+        )
+
+        for i in cutlass.range_constexpr(
+            (self.tile_m * 8 + self.threads_per_cta - 1) // self.threads_per_cta
+        ):
+            idx = tid + Int32(i * self.threads_per_cta)
+            if idx < Int32(self.tile_m * 8):
+                row = idx >> Int32(3)
+                vec = idx & Int32(7)
+                physical_vec = vec ^ (row & Int32(7))
+                src_word = (
+                    (physical_row_base + row) * words_per_row
+                    + intermediate_slice * Int32(32)
+                    + (vec << Int32(2))
+                )
+                cp_async4_shared_global(
+                    a_base + row * Int32(self.tile_k) + (physical_vec << Int32(4)),
+                    get_ptr_as_int64(intermediate_u32, src_word),
+                )
+        if tid < Int32(self.tile_m):
+            sf_src = (
+                rows_capacity * words_per_row
+                + intermediate_slice * rows_capacity
+                + physical_row_base
+                + tid
+            )
+            cp_async_u32_shared_global(
+                sfa_base + (tid << Int32(2)),
+                get_ptr_as_int64(intermediate_u32, sf_src),
+            )
+
+        tr_n16_cnt = packed_output_tiles * Int32(16)
+        if cutlass.const_expr(getattr(self, "per_expert_rates", False)):
+            rate_code = expert_rate[expert_idx].to(Int32)
+            tile_u32 = w4a8_trellis_task_tile_u32(rate_code)
+            tr_k16_stride = tr_n16_cnt * tile_u32
+            tr_base = (
+                Int64(expert_base[expert_idx])
+                + Int64(intermediate_slice * Int32(8)) * Int64(tr_k16_stride)
+                + Int64(output_tile * Int32(8)) * Int64(tile_u32)
+            )
+            _w4a8_stage_trellis_b_tile_per_expert(
+                down_rp,
+                b_base,
+                tr_base,
+                tr_k16_stride,
+                self.trellis_tile_u32,
+                tile_u32,
+                tid,
+                self.threads_per_cta,
+                8,
+            )
+        else:
+            tile_u32 = Int32(self.trellis_tile_u32)
+            tr_k16_stride = tr_n16_cnt * tile_u32
+            tr_eu = Int64(intermediate_tiles * Int32(8)) * Int64(tr_k16_stride)
+            tr_base = (
+                Int64(expert_idx) * tr_eu
+                + Int64(intermediate_slice * Int32(8)) * Int64(tr_k16_stride)
+                + Int64(output_tile * Int32(8)) * Int64(tile_u32)
+            )
+            if cutlass.const_expr(self.trellis_operands_per_symbol == 1):
+                _w4a8_stage_trellis_b_tile(
+                    down_rp,
+                    b_base,
+                    tr_base,
+                    tr_k16_stride,
+                    self.trellis_bits,
+                    tid,
+                    self.threads_per_cta,
+                    8,
+                )
+            else:
+                _w4a8_stage_trellis_b_tile_rate(
+                    down_rp,
+                    b_base,
+                    tr_base,
+                    tr_k16_stride,
+                    self.trellis_symbol_bits,
+                    self.trellis_operands_per_symbol,
+                    tid,
+                    self.threads_per_cta,
+                    8,
+                )
+
+        if cutlass.const_expr(self.trellis_scaled):
+            if tid < Int32(32):
+                down_grp = (
+                    output_tile * Int32(self.csf_reader.plane.storage.column_groups)
+                    + intermediate_slice
+                )
+                self.csf_reader.stage_compressed(
+                    down_sfb_rp.iterator,
+                    expert_idx,
+                    down_grp,
+                    cute.make_ptr(
+                        cutlass.Uint8,
+                        sfb_base,
+                        cute.AddressSpace.smem,
+                        assumed_align=16,
+                    ),
+                    tid,
+                    coordinates=(Int32(0), output_tile, intermediate_slice),
+                )
 
     @cute.jit
     def _stage_slice_fc2_fixed_rate(
@@ -1422,24 +1569,44 @@ class P8SmallMPhase2Kernel(P8W4A8MaterializedPhase2Kernel):
                 if cutlass.const_expr(self.trellis_direct_lut):
                     trellis_lut_addr = trellis_lut.iterator.toint()
 
-            self._stage_slice(
-                intermediate_u32,
-                down_rp,
-                down_sfb_rp,
-                smem_base,
-                tid,
-                source_m_tile,
-                m_half,
-                expert_idx,
-                output_tile,
-                Int32(0),
-                rows_capacity,
-                intermediate_tiles,
-                packed_output_tiles,
-                valid_rows,
-                expert_rate,
-                expert_base,
-            )
+            if cutlass.const_expr(self.csf_inline):
+                self._stage_slice_csf_inline(
+                    intermediate_u32,
+                    down_rp,
+                    down_sfb_rp,
+                    smem_base,
+                    tid,
+                    source_m_tile,
+                    m_half,
+                    expert_idx,
+                    output_tile,
+                    Int32(0),
+                    rows_capacity,
+                    intermediate_tiles,
+                    packed_output_tiles,
+                    valid_rows,
+                    expert_rate,
+                    expert_base,
+                )
+            else:
+                self._stage_slice(
+                    intermediate_u32,
+                    down_rp,
+                    down_sfb_rp,
+                    smem_base,
+                    tid,
+                    source_m_tile,
+                    m_half,
+                    expert_idx,
+                    output_tile,
+                    Int32(0),
+                    rows_capacity,
+                    intermediate_tiles,
+                    packed_output_tiles,
+                    valid_rows,
+                    expert_rate,
+                    expert_base,
+                )
             cute.arch.cp_async_commit_group()
 
             intermediate_slice = Int32(0)
@@ -1465,28 +1632,67 @@ class P8SmallMPhase2Kernel(P8W4A8MaterializedPhase2Kernel):
 
                 next_slice = intermediate_slice + Int32(1)
                 if next_slice < intermediate_tiles:
-                    self._stage_slice(
-                        intermediate_u32,
-                        down_rp,
-                        down_sfb_rp,
-                        smem_base,
-                        tid,
-                        source_m_tile,
-                        m_half,
-                        expert_idx,
-                        output_tile,
-                        next_slice,
-                        rows_capacity,
-                        intermediate_tiles,
-                        packed_output_tiles,
-                        valid_rows,
-                        expert_rate,
-                        expert_base,
-                    )
+                    if cutlass.const_expr(self.csf_inline):
+                        self._stage_slice_csf_inline(
+                            intermediate_u32,
+                            down_rp,
+                            down_sfb_rp,
+                            smem_base,
+                            tid,
+                            source_m_tile,
+                            m_half,
+                            expert_idx,
+                            output_tile,
+                            next_slice,
+                            rows_capacity,
+                            intermediate_tiles,
+                            packed_output_tiles,
+                            valid_rows,
+                            expert_rate,
+                            expert_base,
+                        )
+                    else:
+                        self._stage_slice(
+                            intermediate_u32,
+                            down_rp,
+                            down_sfb_rp,
+                            smem_base,
+                            tid,
+                            source_m_tile,
+                            m_half,
+                            expert_idx,
+                            output_tile,
+                            next_slice,
+                            rows_capacity,
+                            intermediate_tiles,
+                            packed_output_tiles,
+                            valid_rows,
+                            expert_rate,
+                            expert_base,
+                        )
                 cute.arch.cp_async_commit_group()
                 cute.arch.cp_async_wait_group(1)
                 cute.arch.fence_proxy("async.shared", space="cta")
                 cute.arch.sync_threads()
+                if cutlass.const_expr(self.csf_inline and self.trellis_scaled):
+                    if warp_idx == Int32(0):
+                        down_grp = (
+                            output_tile
+                            * Int32(self.csf_reader.plane.storage.column_groups)
+                            + intermediate_slice
+                        )
+                        self.csf_reader.expand_compressed(
+                            down_sfb_rp.iterator,
+                            down_grp,
+                            cute.make_ptr(
+                                cutlass.Uint8,
+                                sfb_base,
+                                cute.AddressSpace.smem,
+                                assumed_align=16,
+                            ),
+                            lane,
+                        )
+                    cute.arch.sync_threads()
 
                 asc = cute.make_rmem_tensor((self.mma_m_blocks,), Uint32)
                 for blk in cutlass.range_constexpr(self.mma_m_blocks):
