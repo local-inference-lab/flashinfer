@@ -190,29 +190,44 @@ def test_prepare_trellis_weights_rejects_asymmetric_fc2_uniform_bits():
 
 
 def test_query_propagates_trellis_programs_and_lower_caps_w4a16_cap_guard():
+    from b12x.moe.fused_moe._impl import plan_b12x_fp4_moe_weights, plan_tp_moe_scratch
+    from b12x.moe.fused_moe._preparation import _weight_payload, variant_for
+
     controls = _control_snapshot()
     assert "exl3_mcg_mxfp8_prefill" in controls
+    assert "exl3_mcg_mxfp8_cap_w4a16" in controls
+    # Default preparation retains full W4A16 fallback capacity unless opted in.
+    assert controls["exl3_mcg_mxfp8_cap_w4a16"] is False
 
     shared_plan = _make_plan(fc1_bits=2, fc2_bits=3)
+    suh_shared = torch.ones(4096, dtype=torch.float16)
+    shared_rep = SimpleNamespace(
+        gate_suh=suh_shared,
+        up_suh=suh_shared,
+        trellis=SimpleNamespace(shared_gate_up_suh=True),
+    )
     experts = SimpleNamespace(
         plan=shared_plan,
         num_experts=256,
         hidden_size=4096,
         intermediate_size=512,
         device=torch.device("cpu"),
-        _impl=SimpleNamespace(w1_alphas=torch.ones(256)),
+        _impl=SimpleNamespace(
+            w1_alphas=torch.ones(256),
+            representation_for=lambda mode: shared_rep if mode == "w4a16" else None,
+        ),
     )
-    capacity = ExecutionCapacity(max_tokens=512, top_k=8)
+    capacity = ExecutionCapacity(max_tokens=2048, top_k=8)
     routing = RoutingSpec()
-    q = _query(
+    q_default = _query(
         experts,  # type: ignore[arg-type]
         capacity,
-        512,
+        2048,
         routing,
         controls,
         FrozenMapping({}),
     )
-    assert q.controls["trellis_programs"] == (
+    assert q_default.controls["trellis_programs"] == (
         2,
         3,
         "mcg",
@@ -223,11 +238,88 @@ def test_query_propagates_trellis_programs_and_lower_caps_w4a16_cap_guard():
         route_planner="packed",
         max_active_clusters=None,
     )
-    caps_shared = _lower_caps(q, cfg, shared_plan._impl, torch.device("cpu"))
-    assert caps_shared.exl3_mcg_mxfp8_prefill is bool(
+    caps_default = _lower_caps(q_default, cfg, shared_plan._impl, torch.device("cpu"))
+    assert caps_default.exl3_mcg_mxfp8_prefill is bool(
         controls["exl3_mcg_mxfp8_prefill"]
     )
-    assert caps_shared.exl3_mcg_mxfp8_cap_w4a16 is True
+    assert caps_default.exl3_mcg_mxfp8_cap_w4a16 is False
+
+    # Weight payload carries trellis_shared_input_scales so compile-side reconstruction and
+    # materialize-side plan_tp_moe_scratch always resolve the exact same fallback capacity.
+    w_payload = _weight_payload(experts)  # type: ignore[arg-type]
+    assert w_payload["trellis_shared_input_scales"] is True
+    w_args = dict(w_payload)
+    w_args["params_dtype"] = getattr(
+        torch, str(w_args["params_dtype"]).removeprefix("torch.")
+    )
+    reconstructed_plan = plan_b12x_fp4_moe_weights(**w_args)
+    assert reconstructed_plan.trellis_shared_input_scales is True
+
+    opt_in_controls = FrozenMapping(
+        {**controls.to_dict(), "exl3_mcg_mxfp8_cap_w4a16": True}
+    )
+    q_opt_in = _query(
+        experts,  # type: ignore[arg-type]
+        capacity,
+        2048,
+        routing,
+        opt_in_controls,
+        FrozenMapping({}),
+    )
+    assert q_opt_in.controls["exl3_mcg_mxfp8_cap_w4a16"] is True
+    caps_compile = _lower_caps(
+        q_opt_in, cfg, reconstructed_plan, torch.device("cuda", 0)
+    )
+    caps_mat = _lower_caps(
+        q_opt_in, cfg, shared_plan._impl, torch.device("cuda", 0)
+    )
+    assert caps_compile.exl3_mcg_mxfp8_cap_w4a16 is True
+    assert caps_mat.exl3_mcg_mxfp8_cap_w4a16 is True
+    scratch_compile = plan_tp_moe_scratch(caps_compile, prewarm_launches=False)
+    scratch_mat = plan_tp_moe_scratch(caps_mat, prewarm_launches=False)
+    assert (
+        scratch_compile._core_workspace_plan.routed_rows
+        == scratch_mat._core_workspace_plan.routed_rows
+        == 255 * 8
+    )
+    # An unlisted small batch (M=128) served through the 2048-token capacity variant fits
+    # the capped 255-token W4A16 arena and route-packer capacity identically.
+    selected_variant = variant_for({2048: scratch_mat}, 128)
+    assert selected_variant is scratch_mat
+    assert 128 * 8 <= selected_variant._core_workspace_plan.routed_rows
+
+    # Distinct [2, H] gate/up input scales must disable the 255-token cap even under opt-in.
+    distinct_rep = SimpleNamespace(
+        gate_suh=torch.ones(4096, dtype=torch.float16),
+        up_suh=torch.full((4096,), 2.0, dtype=torch.float16),
+        trellis=SimpleNamespace(shared_gate_up_suh=False),
+    )
+    experts_distinct = SimpleNamespace(
+        plan=shared_plan,
+        num_experts=256,
+        hidden_size=4096,
+        intermediate_size=512,
+        device=torch.device("cpu"),
+        _impl=SimpleNamespace(
+            w1_alphas=torch.ones(256),
+            representation_for=lambda mode: distinct_rep if mode == "w4a16" else None,
+        ),
+    )
+    q_distinct = _query(
+        experts_distinct,  # type: ignore[arg-type]
+        capacity,
+        2048,
+        routing,
+        opt_in_controls,
+        FrozenMapping({}),
+    )
+    assert q_distinct.controls["exl3_mcg_mxfp8_cap_w4a16"] is False
+    assert (
+        _lower_caps(
+            q_distinct, cfg, shared_plan._impl, torch.device("cpu")
+        ).exl3_mcg_mxfp8_cap_w4a16
+        is False
+    )
 
     # Per-expert input scales or partial routed experts must NOT enable the 255-token W4A16 cap.
     per_expert_plan = _make_plan(
@@ -235,25 +327,50 @@ def test_query_propagates_trellis_programs_and_lower_caps_w4a16_cap_guard():
         fc2_bits=3,
         input_vectors=ScaleGranularity.PER_EXPERT,
     )
-    caps_per_expert = _lower_caps(q, cfg, per_expert_plan._impl, torch.device("cpu"))
+    caps_per_expert = _lower_caps(q_opt_in, cfg, per_expert_plan._impl, torch.device("cpu"))
     assert caps_per_expert.exl3_mcg_mxfp8_cap_w4a16 is False
 
-    q_partial = replace(q, route_num_experts=128)
+    q_partial = replace(q_opt_in, route_num_experts=128)
     caps_partial = _lower_caps(q_partial, cfg, shared_plan._impl, torch.device("cpu"))
     assert caps_partial.exl3_mcg_mxfp8_cap_w4a16 is False
 
 
 def test_trellis_tuning_query_dedups_by_fc1_fc2_bits_and_exposes_w4a16_space():
+    import json
+    from b12x.moe.fused_moe._preparation import _weight_payload
+
     dev = DeviceIdentity("nvidia", (12, 1), 48, "NVIDIA GB10")
-    queries = []
+    controls = _control_snapshot()
+    capacity = ExecutionCapacity(max_tokens=8, top_k=8)
+    routing = RoutingSpec()
+    encoded_queries = []
+    weight_keys = []
     for fc1_bits, fc2_bits in ((2, 3), (3, 3), (2, 4)):
         plan_w = _make_plan(fc1_bits=fc1_bits, fc2_bits=fc2_bits)
-        assert (plan_w._impl.trellis_bits, plan_w._impl.fc2_trellis_bits) == (
-            fc1_bits,
-            fc2_bits,
+        experts = SimpleNamespace(
+            plan=plan_w,
+            num_experts=256,
+            hidden_size=4096,
+            intermediate_size=512,
+            device=torch.device("cpu"),
+            _impl=SimpleNamespace(w1_alphas=torch.ones(256)),
         )
-        queries.append((plan_w._impl.trellis_bits, plan_w._impl.fc2_trellis_bits))
-    assert len(set(queries)) == 3
+        q_layer = _query(
+            experts,  # type: ignore[arg-type]
+            capacity,
+            8,
+            routing,
+            controls,
+            FrozenMapping({}),
+        )
+        assert q_layer.controls["trellis_programs"][:2] == (fc1_bits, fc2_bits)
+        encoded_queries.append(
+            json.dumps(TUNING.encode_query(q_layer), sort_keys=True)
+        )
+        wp = _weight_payload(experts)  # type: ignore[arg-type]
+        weight_keys.append((wp["trellis_bits"], wp["fc2_trellis_bits"]))
+    assert len(set(encoded_queries)) == 3
+    assert weight_keys == [(2, 3), (3, 3), (2, 4)]
 
     q = MoeDecodeQuery(
         quant_mode="w4a16",
@@ -535,3 +652,558 @@ def test_trellis_codebook_bounds_and_non_trellis_shared_scales_guard() -> None:
     )
     with pytest.raises(ValueError, match="trellis source format"):
         replace(nvfp4_plan._impl, trellis_shared_input_scales=True)
+
+
+def _make_cpu_mcg_experts(
+    *,
+    num_experts: int = 8,
+    hidden_size: int = 256,
+    intermediate_size: int = 256,
+    shared_suh: bool = True,
+    fc1_bits: int = 2,
+    fc2_bits: int = 3,
+):
+    from b12x.moe._shared.kernels.w4a16.prepare import (
+        PreparedW4A16MoeWeights,
+        TrellisWeightState,
+    )
+    from b12x.moe.fused_moe._impl import (
+        B12XFP4ExpertWeights,
+        PreparedWeightLayout,
+        _PreparedWeightRepresentation,
+    )
+
+    plan = moe.plan_weights(
+        source=moe.TrellisSource(
+            config=_make_mcg_config(),
+            uniform_bits=fc1_bits,
+            fc2_uniform_bits=fc2_bits,
+        ),
+        activation=moe.ActivationSpec(
+            mode="a16", nonlinearity="situ", io_dtype=torch.bfloat16
+        ),
+        geometry=moe.MoEGeometry(
+            num_experts=num_experts,
+            hidden_size=hidden_size,
+            intermediate_size=intermediate_size,
+        ),
+    )
+    k_tiles = hidden_size // 16
+    n_tiles = intermediate_size // 16
+    w13 = torch.zeros(
+        (2, num_experts, k_tiles, n_tiles, 16 * fc1_bits), dtype=torch.int16
+    ).reshape(-1)
+    w2 = torch.zeros(
+        (num_experts, n_tiles, k_tiles, 16 * fc2_bits), dtype=torch.int16
+    ).reshape(-1)
+    gate_suh = torch.ones((hidden_size,), dtype=torch.float16)
+    up_suh = (
+        gate_suh
+        if shared_suh
+        else torch.full((hidden_size,), 2.0, dtype=torch.float16)
+    )
+    intermediate_rotations = torch.ones(
+        (num_experts, 3, intermediate_size), dtype=torch.float16
+    )
+    down_svh = torch.ones((hidden_size,), dtype=torch.float16)
+    dummy_scale = torch.ones((num_experts,), dtype=torch.float32)
+    trellis_state = TrellisWeightState(
+        codebook="mcg",
+        bits=fc1_bits,
+        fc2_bits=fc2_bits,
+        gate_suh=gate_suh,
+        up_suh=up_suh,
+        intermediate_rotations=intermediate_rotations,
+        down_svh=down_svh,
+        intermediate_hadamard=False,
+        tile_config=plan._impl.trellis_tile_config,
+        shared_gate_up_suh=shared_suh,
+    )
+    tile_cfg = plan._impl.trellis_tile_config or (64, 256, 64, 256)
+    value = PreparedW4A16MoeWeights(
+        w13=w13,
+        w13_scale=torch.ones(1, dtype=torch.uint8),
+        w13_global_scale=dummy_scale,
+        w2=w2,
+        w2_scale=torch.ones(1, dtype=torch.uint8),
+        w2_global_scale=dummy_scale,
+        workspace=torch.empty(0, dtype=torch.uint8),
+        hidden_size=hidden_size,
+        intermediate_size=intermediate_size,
+        num_experts=num_experts,
+        is_gated=True,
+        params_dtype=torch.bfloat16,
+        fc1_tile_n=tile_cfg[1],
+        fc2_tile_n=tile_cfg[3],
+        source_format="b12x_trellis",
+        w13_layout="trellis_t256_proj",
+        weight_layout="trellis_t256",
+        scale_format="e4m3_k32",
+        trellis=trellis_state,
+    )
+    rep = _PreparedWeightRepresentation(
+        quant_mode="w4a16",
+        layout=PreparedWeightLayout.TRELLIS_NATIVE,
+        value=value,
+    )
+    unit_input = torch.ones((), dtype=torch.float32)
+    impl = B12XFP4ExpertWeights(
+        plan=plan._impl,
+        a1_gscale=unit_input,
+        w1_fp4=value.w13,
+        w1_blockscale=value.w13_scale,
+        w1_alphas=value.w13_global_scale,
+        a2_gscale=unit_input,
+        w2_fp4=value.w2,
+        w2_blockscale=value.w2_scale,
+        w2_alphas=value.w2_global_scale,
+        representation=rep,
+    )
+    return plan, SimpleNamespace(_impl=impl, plan=plan)
+
+
+def test_exl3_mcg_mxfp8_bind_validation_and_w4a16_fallback_across_255_256() -> None:
+    from b12x.moe._shared.kernels.exl3_mcg_mxfp8 import Exl3McgMxfp8Launches
+    from b12x.moe.fused_moe._impl import TPMoEScratchCaps, plan_tp_moe_scratch
+
+    E, H, I, top_k = 8, 256, 256, 2
+    plan, experts_shared = _make_cpu_mcg_experts(
+        num_experts=E, hidden_size=H, intermediate_size=I, shared_suh=True
+    )
+    _, experts_distinct = _make_cpu_mcg_experts(
+        num_experts=E, hidden_size=H, intermediate_size=I, shared_suh=False
+    )
+    caps = TPMoEScratchCaps(
+        max_tokens=256,
+        num_topk=top_k,
+        device=torch.device("cpu"),
+        weight_plan=plan._impl,
+        quant_mode="w4a16",
+        decode_config=MoeDecodeConfig(
+            backend="w4a16", route_planner="packed", max_active_clusters=None
+        ),
+        exl3_mcg_mxfp8_prefill=True,
+    )
+    dummy_launch = Exl3McgMxfp8Launches(
+        input_rot=None,
+        dynamic_moe=None,
+        num_experts=E,
+        hidden_size=H,
+        intermediate_size=I,
+        top_k=top_k,
+        fc1_bits=2,
+        fc2_bits=3,
+        activation="situ",
+        broadcast_svh=True,
+        ids_dtype=torch.int32,
+        mac=16,
+        reserve_sms=0,
+    )
+    scratch_plan = replace(
+        plan_tp_moe_scratch(caps, prewarm_launches=False),
+        _exl3_mcg_mxfp8_launches=((torch.int32, True, dummy_launch),),
+        _prewarmed_fused_launches=(
+            (256, SimpleNamespace(broadcast_suh=True)),
+        ),
+        _prewarmed_topk_sum_launches=(
+            (torch.int32, False, SimpleNamespace(broadcast_svh=True)),
+        ),
+    )
+    buf = torch.empty(scratch_plan._scratch_specs[0].nbytes, dtype=torch.uint8)
+    scratch = {"tp_moe.scratch": buf}
+
+    a256 = torch.zeros((256, H), dtype=torch.bfloat16)
+    ids256 = torch.zeros((256, top_k), dtype=torch.int32)
+    wts256 = torch.ones((256, top_k), dtype=torch.float32)
+    out256 = torch.zeros((256, H), dtype=torch.bfloat16)
+
+    # Valid MXFP8 fast bind at M=256 with shared suh and BF16 output.
+    b_mxfp8 = scratch_plan.bind(
+        a=a256,
+        experts=experts_shared._impl,
+        topk_weights=wts256,
+        topk_ids=ids256,
+        scratch=scratch,
+        output=out256,
+    )
+    assert b_mxfp8.implementation == "exl3_mcg_mxfp8"
+    assert tuple(b_mxfp8.output.shape) == (256, H)
+
+    # Validation guards on MXFP8 fast bind (Blocker 1):
+    with pytest.raises(TypeError, match="float32"):
+        scratch_plan.bind(
+            a=a256,
+            experts=experts_shared._impl,
+            topk_weights=wts256.to(torch.bfloat16),
+            topk_ids=ids256,
+            scratch=scratch,
+            output=out256,
+        )
+    with pytest.raises(TypeError, match="int32 or int64"):
+        scratch_plan.bind(
+            a=a256,
+            experts=experts_shared._impl,
+            topk_weights=wts256,
+            topk_ids=ids256.to(torch.int16),
+            scratch=scratch,
+            output=out256,
+        )
+    with pytest.raises(ValueError, match="output"):
+        scratch_plan.bind(
+            a=a256,
+            experts=experts_shared._impl,
+            topk_weights=wts256,
+            topk_ids=ids256,
+            scratch=scratch,
+            output=out256[:-1],  # short BF16 buffer must fail, not OOB write!
+        )
+    with pytest.raises(ValueError, match="contiguous"):
+        scratch_plan.bind(
+            a=a256,
+            experts=experts_shared._impl,
+            topk_weights=wts256,
+            topk_ids=ids256.t().contiguous().t(),
+            scratch=scratch,
+            output=out256,
+        )
+    with pytest.raises(ValueError, match="shape mismatch"):
+        scratch_plan.bind(
+            a=a256,
+            experts=experts_shared._impl,
+            topk_weights=wts256[:-1],
+            topk_ids=ids256,
+            scratch=scratch,
+            output=out256,
+        )
+
+    # Blocker 2: Distinct [2, H] input scales AND shared-scales FP32 / omitted output must
+    # both succeed cleanly across M=255 and M=256 via full-capacity W4A16 fallback!
+    for m in (255, 256):
+        am = a256[:m]
+        idsm = ids256[:m]
+        wtsm = wts256[:m]
+        b_distinct = scratch_plan.bind(
+            a=am,
+            experts=experts_distinct._impl,
+            topk_weights=wtsm,
+            topk_ids=idsm,
+            scratch=scratch,
+            output=torch.zeros((m, H), dtype=torch.bfloat16),
+        )
+        assert b_distinct.implementation == "w4a16"
+        b_fp32 = scratch_plan.bind(
+            a=am,
+            experts=experts_shared._impl,
+            topk_weights=wtsm,
+            topk_ids=idsm,
+            scratch=scratch,
+            output=torch.zeros((m, H), dtype=torch.float32),
+        )
+        assert b_fp32.implementation == "w4a16"
+        b_none = scratch_plan.bind(
+            a=am,
+            experts=experts_shared._impl,
+            topk_weights=wtsm,
+            topk_ids=idsm,
+            scratch=scratch,
+            output=None,
+        )
+        assert b_none.implementation == "w4a16"
+
+
+def test_p8_uniform_k5_procedural_npk_constructor_works_and_k5_mcg_rejected() -> None:
+    from b12x.moe._shared.kernels.dynamic.kernel import MoEDynamicKernelBackend
+    from b12x.moe._shared.p8.kernels.route_hoist_dynamic import P8DynamicKernelBackend
+
+    # Blocker 4: P8 uniform K5 procedural_npk must still construct cleanly.
+    p8_k5 = P8DynamicKernelBackend(
+        16,
+        (64, 128),
+        activation="silu",
+        quant_recipe="w4a8_trellis",
+        w4a8_repacked=True,
+        num_topk=4,
+        trellis_rate_set=("k5",),
+        trellis_codebook="procedural_npk",
+        trellis_scaled=True,
+        materialize_intermediate=True,
+        share_input_across_experts=True,
+        p8_full_coupled=True,
+        p8_scale_sandwich=True,
+        deterministic_output=True,
+    )
+    assert p8_k5.trellis_bits == 5
+    assert p8_k5.fc2_trellis_bits == 5
+
+    # Non-procedural_npk codebooks must still reject K5 on either FC1 or FC2.
+    with pytest.raises(ValueError, match="procedural_npk"):
+        MoEDynamicKernelBackend(
+            16,
+            (64, 128),
+            activation="silu",
+            quant_recipe="w4a8_trellis",
+            w4a8_repacked=True,
+            num_topk=4,
+            trellis_bits=3,
+            fc2_trellis_bits=5,
+            trellis_codebook="mcg",
+            materialize_intermediate=True,
+            share_input_across_experts=True,
+        )
+
+
+def test_trellismx_rejects_asymmetric_fc2_and_native_carrier_rejects_intermediate_hadamard() -> None:
+    from b12x.moe.fused_moe.weights import NativeTrellisWeights
+
+    # Should-Fix 1: trellismx rejects unequal fc2_uniform_bits.
+    cfg_npk = TrellisConfig(
+        version=2,
+        codebook=TrellisCodebook.PROCEDURAL_NPK,
+        rate=TrellisRateConfig(granularity=RateGranularity.UNIFORM),
+        transform=TrellisTransformConfig(
+            projection=TrellisProjectionTransform(kind="scaled_hadamard", block_size=128),
+            expert=TrellisExpertTransform(kind="none"),
+        ),
+        scale=TrellisScaleConfig(
+            input_scales=TrellisScaleFactorsConfig(
+                vectors=ScaleGranularity.PER_EXPERT,
+                gains=ScaleGranularity.NONE,
+            ),
+            intermediate_scales=TrellisScaleFactorsConfig(
+                vectors=ScaleGranularity.PER_EXPERT,
+                gains=ScaleGranularity.NONE,
+            ),
+            output_scales=TrellisScaleFactorsConfig(
+                vectors=ScaleGranularity.PER_EXPERT,
+                gains=ScaleGranularity.NONE,
+            ),
+        ),
+    )
+    with pytest.raises(ValueError, match="equal FC1 and FC2"):
+        moe.TrellisSource(
+            config=cfg_npk,
+            uniform_bits=3,
+            fc2_uniform_bits=4,
+            source_format="trellismx",
+        )
+
+    # Should-Fix 2: NativeTrellisWeights is rejected on intermediate_hadamard plans.
+    cfg_lut = TrellisConfig(
+        version=2,
+        codebook=TrellisCodebook.LUT_E4M3,
+        rate=TrellisRateConfig(granularity=RateGranularity.UNIFORM),
+        transform=TrellisTransformConfig(
+            projection=TrellisProjectionTransform(kind="scaled_hadamard", block_size=128),
+            expert=TrellisExpertTransform(
+                kind="intermediate_hadamard",
+                pre_block_size=512,
+                post_block_size=128,
+            ),
+        ),
+        scale=TrellisScaleConfig(
+            input_scales=TrellisScaleFactorsConfig(
+                vectors=ScaleGranularity.PER_LAYER,
+                gains=ScaleGranularity.NONE,
+            ),
+            intermediate_scales=TrellisScaleFactorsConfig(
+                vectors=ScaleGranularity.PER_EXPERT,
+                gains=ScaleGranularity.NONE,
+            ),
+            output_scales=TrellisScaleFactorsConfig(
+                vectors=ScaleGranularity.PER_EXPERT,
+                gains=ScaleGranularity.NONE,
+            ),
+        ),
+    )
+    plan_ih = moe.plan_weights(
+        source=moe.TrellisSource(config=cfg_lut, uniform_bits=3),
+        activation=moe.ActivationSpec(
+            mode="a16", nonlinearity="silu", io_dtype=torch.bfloat16
+        ),
+        geometry=moe.MoEGeometry(num_experts=2, hidden_size=512, intermediate_size=512),
+    )
+    native = NativeTrellisWeights(
+        w13=torch.zeros((2, 64, 32, 48), dtype=torch.int16),
+        w2=torch.zeros((2, 32, 32, 48), dtype=torch.int16),
+        gate_suh=torch.ones(512, dtype=torch.float16),
+        up_suh=torch.ones(512, dtype=torch.float16),
+        intermediate_rotations=torch.ones((2, 3, 512), dtype=torch.float16),
+        down_svh=torch.ones(512, dtype=torch.float16),
+    )
+    with pytest.raises(ValueError, match="intermediate_hadamard"):
+        moe.prepare_weights(
+            plan=plan_ih, weights=native, device=torch.device("cpu")
+        )
+
+
+def test_exl3_mcg_mxfp8_respects_green_context_sm_partition_explicit_stream_and_no_extra_clear(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import contextlib
+    from b12x.moe._shared.kernels import exl3_mcg_mxfp8 as mxfp8_mod
+    from b12x.moe._shared.kernels.exl3_mcg_mxfp8 import Exl3McgMxfp8Launches
+
+    E, H, I, top_k, M = 4, 256, 256, 2, 256
+    nbytes = exl3_mcg_mxfp8_scratch_nbytes(
+        max_tokens=M, num_experts=E, hidden_size=H, intermediate_size=I, top_k=top_k
+    )
+    scratch = torch.empty(nbytes, dtype=torch.uint8)
+    bufs = carve_exl3_mcg_mxfp8_buffers(
+        scratch,
+        ones=torch.ones(E, dtype=torch.float32),
+        max_tokens=M,
+        num_experts=E,
+        hidden_size=H,
+        intermediate_size=I,
+        top_k=top_k,
+    )
+
+    # Blocker 5 + Should-Fix 4 + Simplification 1:
+    # Simulate a 20-SM Green Context partition (smaller than a 48-SM device) with reserve_sms=4
+    # AND an explicit non-default stream; verify active_mac == 16, ctrl_zero_region zeroes on
+    # the supplied stream, and output is NOT zeroed by the Python wrapper.
+    recorded: dict[str, object] = {}
+    stream_events: list[int] = []
+
+    def fake_eff_sms(device, reserve_sms=0, stream=None, *, available_sms=None):
+        recorded["eff_reserve"] = reserve_sms
+        recorded["eff_stream"] = int(stream) if stream is not None else None
+        return 20 - int(reserve_sms)
+
+    class _FakeExtStream:
+        def __init__(self, raw, device=None):
+            self.raw = raw
+
+    @contextlib.contextmanager
+    def fake_cuda_stream(st):
+        stream_events.append(st.raw)
+        yield
+        stream_events.append(-st.raw)
+
+    orig_zero = bufs.ctrl_zero_region.zero_
+
+    def tracked_ctrl_zero():
+        recorded["ctrl_zero_active_streams"] = list(stream_events)
+        return orig_zero()
+
+    def fake_input_rot(x_p, suh_p, out_p, m_arg, st):
+        recorded["rot_stream"] = int(st)
+
+    def fake_dynamic_moe(*args):
+        recorded["mac"] = args[-4]
+        recorded["dyn_stream"] = int(args[-3])
+
+    monkeypatch.setattr(mxfp8_mod, "effective_cooperative_sms", fake_eff_sms)
+    monkeypatch.setattr(torch.cuda, "ExternalStream", _FakeExtStream)
+    monkeypatch.setattr(torch.cuda, "stream", fake_cuda_stream)
+    monkeypatch.setattr(bufs.ctrl_zero_region, "zero_", tracked_ctrl_zero)
+
+    # Sentinel value in output must remain untouched by Python wrapper (dynamic kernel clears it).
+    output = torch.full((M, H), 3.25, dtype=torch.bfloat16)
+    launches = Exl3McgMxfp8Launches(
+        input_rot=fake_input_rot,
+        dynamic_moe=fake_dynamic_moe,
+        num_experts=E,
+        hidden_size=H,
+        intermediate_size=I,
+        top_k=top_k,
+        fc1_bits=2,
+        fc2_bits=3,
+        activation="situ",
+        broadcast_svh=True,
+        ids_dtype=torch.int32,
+        mac=48,  # compiled on full 48-SM device
+        reserve_sms=4,
+    )
+    run_exl3_mcg_mxfp8_prefill(
+        launches,
+        bufs,
+        x=torch.zeros((M, H), dtype=torch.bfloat16),
+        w13_flat=torch.zeros(16, dtype=torch.int32),
+        w2_flat=torch.zeros(16, dtype=torch.int32),
+        gate_suh=torch.zeros(H, dtype=torch.float16),
+        intermediate_rotations=torch.zeros(16, dtype=torch.float16),
+        down_svh=torch.zeros(H, dtype=torch.float16),
+        topk_ids=torch.zeros(M * top_k, dtype=torch.int32),
+        topk_weights=torch.ones(M * top_k, dtype=torch.float32),
+        output=output,
+        stream=0x1234,
+    )
+    assert recorded["eff_reserve"] == 4
+    assert recorded["eff_stream"] == 0x1234
+    assert recorded["mac"] == 16  # 20-SM partition - 4 reserve (NOT stale 48!)
+    assert recorded["ctrl_zero_active_streams"] == [0x1234]
+    assert recorded["rot_stream"] == 0x1234
+    assert recorded["dyn_stream"] == 0x1234
+    assert torch.all(output == 3.25)  # no redundant Python output.zero_()
+
+
+def test_workspace_pool_reuse_checks_block_size_and_pipeline_stages(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from b12x.moe.fused_moe import _impl as impl_mod
+    from b12x.moe.fused_moe._impl import (
+        TPMoEScratchCaps,
+        TPMoEWorkspacePool,
+        materialize_tp_moe_arena_workspaces,
+    )
+
+    plan = moe.plan_weights(
+        source=moe.TrellisSource(
+            config=_make_mcg_config(), uniform_bits=2, fc2_uniform_bits=3
+        ),
+        activation=moe.ActivationSpec(
+            mode="a16", nonlinearity="situ", io_dtype=torch.bfloat16
+        ),
+        geometry=moe.MoEGeometry(num_experts=8, hidden_size=256, intermediate_size=256),
+    )
+    prewarm_calls: list[dict[str, object]] = []
+
+    def fake_prewarm(ws, **kwargs):
+        ws.planned_scale_format = kwargs["scale_format"]
+        prewarm_calls.append({"block_size_m": ws.route_block_size_m, **kwargs})
+
+    monkeypatch.setattr(impl_mod, "_prewarm_w4a16_planned_launches", fake_prewarm)
+    pool = TPMoEWorkspacePool()
+
+    def run_mat(*, block_size_m: int, stages: int, fc1_stages: int):
+        cfg = MoeDecodeConfig(
+            backend="w4a16",
+            route_planner="packed",
+            max_active_clusters=None,
+            w4a16_tile_config=(64, 256, 64, 256),
+            w4a16_block_size_m=block_size_m,
+            w4a16_pipeline_stages=stages,
+            w4a16_fc1_pipeline_stages=fc1_stages,
+        )
+        caps = TPMoEScratchCaps(
+            max_tokens=16,
+            num_topk=2,
+            device=torch.device("cpu"),
+            weight_plan=plan._impl,
+            quant_mode="w4a16",
+            decode_config=cfg,
+            w4a16_block_size_m=block_size_m,
+        )
+        materialize_tp_moe_arena_workspaces(pool, caps=caps)
+
+    run_mat(block_size_m=32, stages=3, fc1_stages=2)
+    assert len(prewarm_calls) == 1
+    assert prewarm_calls[-1]["block_size_m"] == 32
+    assert prewarm_calls[-1]["pipeline_stages"] == 3
+    assert prewarm_calls[-1]["fc1_pipeline_stages"] == 2
+
+    # Same config reuses the pool entry without re-materializing.
+    run_mat(block_size_m=32, stages=3, fc1_stages=2)
+    assert len(prewarm_calls) == 1
+
+    # Different block_size_m with the same tile must invalidate reuse and re-materialize.
+    run_mat(block_size_m=64, stages=3, fc1_stages=2)
+    assert len(prewarm_calls) == 2
+    assert prewarm_calls[-1]["block_size_m"] == 64
+
+    # Different pipeline depths with the same tile and block_size_m must re-materialize and forward.
+    run_mat(block_size_m=64, stages=4, fc1_stages=3)
+    assert len(prewarm_calls) == 3
+    assert prewarm_calls[-1]["pipeline_stages"] == 4
+    assert prewarm_calls[-1]["fc1_pipeline_stages"] == 3

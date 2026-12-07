@@ -412,9 +412,9 @@ class MoEDynamicKernelBackend:
             raise ValueError("trellis_bits is only valid for w4a8_trellis")
         self.trellis_bits = 0 if trellis_bits is None else int(trellis_bits)
         _fc2_bits = trellis_bits if fc2_trellis_bits is None else fc2_trellis_bits
-        if self.w4a8_trellis and _fc2_bits not in (2, 3, 4):
+        if self.w4a8_trellis and _fc2_bits not in (2, 3, 4, 5):
             raise ValueError(
-                f"w4a8_trellis requires fc2_trellis_bits in {{2, 3, 4}}, got {_fc2_bits!r}"
+                f"w4a8_trellis requires fc2_trellis_bits in {{2, 3, 4, 5}}, got {_fc2_bits!r}"
             )
         self.fc2_trellis_bits = 0 if _fc2_bits is None else int(_fc2_bits)
         if trellis_intermediate_hadamard and not self.w4a8_trellis:
@@ -470,10 +470,12 @@ class MoEDynamicKernelBackend:
         self.trellis_broadcast_svh = (
             bool(trellis_broadcast_svh) and self.trellis_output_svh
         )
-        if trellis_bits == 5 and self.trellis_codebook != PROCEDURAL_NPK:
+        if (
+            trellis_bits == 5 or self.fc2_trellis_bits == 5
+        ) and self.trellis_codebook != PROCEDURAL_NPK:
             raise ValueError(
-                "K5 needs the procedural_npk decode law; the lut_e4m3 value "
-                "table is rate-indexed up to K4"
+                "K5 needs the procedural_npk decode law; the lut_e4m3 and mcg "
+                "decoders support rates up to K4"
             )
         # Only the lut_e4m3 arm reads the 4 KiB value table; procedural_npk
         # decodes in registers, so its specialization neither stages the table

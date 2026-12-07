@@ -28,7 +28,7 @@ import torch
 
 from b12x._lib.compiler import KernelCompileSpec, compile as b12x_compile
 from b12x._lib.scratch_layout import align_up, dtype_nbytes
-from b12x._lib.utils.device import current_cuda_stream
+from b12x._lib.utils.device import current_cuda_stream, effective_cooperative_sms
 from b12x.moe._shared.kernels.dynamic.kernel import MoEDynamicKernelBackend
 from b12x.moe._shared.kernels.w4a8_trellis_decode import _w4a8_had128_quad
 
@@ -40,6 +40,10 @@ _ALIGN = 256
 
 def exl3_mcg_mxfp8_enabled() -> bool:
     return os.environ.get("B12X_EXL3_MCG_MXFP8_PREFILL", "1") != "0"
+
+
+def exl3_mcg_mxfp8_cap_w4a16_enabled() -> bool:
+    return os.environ.get("B12X_EXL3_MCG_MXFP8_CAP_W4A16", "0") == "1"
 
 
 def exl3_mcg_mxfp8_eligible(
@@ -199,6 +203,7 @@ class Exl3McgMxfp8Launches:
     ids_dtype: torch.dtype
     tile_m: int = EXL3_MCG_MXFP8_TILE_M
     mac: int = 48
+    reserve_sms: int = 0
 
 
 @dataclass
@@ -446,8 +451,9 @@ def compile_exl3_mcg_mxfp8_prefill(
     from cutlass.base_dsl.compiler import OptLevel
     from b12x.moe.fused_moe._impl import _DynamicMoEW4A8Launch
 
-    sms = int(torch.cuda.get_device_properties(device).multi_processor_count)
-    mac = max(1, sms - int(reserve_sms))
+    mac = effective_cooperative_sms(
+        device, reserve_sms=int(reserve_sms), stream=current_cuda_stream()
+    )
     E, K, n = int(num_experts), int(hidden_size), int(intermediate_size)
     w1_n = 2 * n
     ids_cutlass = cutlass.Int32 if ids_dtype == torch.int32 else cutlass.Int64
@@ -589,6 +595,7 @@ def compile_exl3_mcg_mxfp8_prefill(
         ids_dtype=ids_dtype,
         tile_m=int(tile_m),
         mac=mac,
+        reserve_sms=int(reserve_sms),
     )
     return launches
 
@@ -628,6 +635,24 @@ def compile_exl3_mcg_mxfp8_matrix(
     )
 
 
+def _resolve_stream(
+    stream: cuda.CUstream | torch.cuda.Stream | int | None,
+    device: torch.device,
+) -> tuple[cuda.CUstream, torch.cuda.Stream | None]:
+    if stream is None:
+        return current_cuda_stream(), None
+    if isinstance(stream, torch.cuda.Stream):
+        raw = int(stream.cuda_stream)
+        return cuda.CUstream(raw), stream
+    raw = int(stream)
+    cu_stream = stream if isinstance(stream, cuda.CUstream) else cuda.CUstream(raw)
+    if device.type == "cuda":
+        cur = torch.cuda.current_stream(device)
+        if raw == int(cur.cuda_stream):
+            return cu_stream, None
+    return cu_stream, torch.cuda.ExternalStream(raw, device=device)
+
+
 def run_exl3_mcg_mxfp8_prefill(
     launches: Exl3McgMxfp8Launches,
     buffers: Exl3McgMxfp8Buffers,
@@ -641,25 +666,73 @@ def run_exl3_mcg_mxfp8_prefill(
     topk_ids: torch.Tensor,
     topk_weights: torch.Tensor,
     output: torch.Tensor,
-    stream: cuda.CUstream | None = None,
+    stream: cuda.CUstream | torch.cuda.Stream | int | None = None,
 ) -> torch.Tensor:
     if output.dtype != torch.bfloat16:
         raise TypeError(
             f"EXL3 MCG MXFP8 prefill requires a bfloat16 output buffer, got {output.dtype}"
         )
-    m = int(x.shape[0])
+    if x.ndim != 2 or x.dtype != torch.bfloat16 or not x.is_contiguous() or x.data_ptr() % 16:
+        raise ValueError(
+            "EXL3 MCG MXFP8 prefill requires contiguous 16B-aligned rank-2 bfloat16 input"
+        )
+    m, k = int(x.shape[0]), int(x.shape[1])
     if m == 0:
         return output
-    stream = current_cuda_stream() if stream is None else stream
+    if k != launches.hidden_size:
+        raise ValueError(
+            f"EXL3 MCG MXFP8 input hidden_size {k} != compiled {launches.hidden_size}"
+        )
+    if (
+        output.ndim != 2
+        or output.device != x.device
+        or not output.is_contiguous()
+        or output.data_ptr() % 16
+        or int(output.shape[1]) != k
+        or int(output.shape[0]) < m
+    ):
+        raise ValueError(
+            f"EXL3 MCG MXFP8 output must be contiguous 16B-aligned bfloat16[>={m}, {k}] on {x.device}"
+        )
     routed_rows = m * launches.top_k
-    ids_cutlass = cutlass.Int32 if launches.ids_dtype == torch.int32 else cutlass.Int64
     ids_align = 4 if launches.ids_dtype == torch.int32 else 8
+    if (
+        topk_ids.dtype != launches.ids_dtype
+        or topk_ids.device != x.device
+        or not topk_ids.is_contiguous()
+        or topk_ids.data_ptr() % ids_align
+        or topk_ids.numel() != routed_rows
+    ):
+        raise ValueError(
+            f"EXL3 MCG MXFP8 topk_ids must be contiguous aligned {launches.ids_dtype}[{routed_rows}] on {x.device}"
+        )
+    if (
+        topk_weights.dtype != torch.float32
+        or topk_weights.device != x.device
+        or not topk_weights.is_contiguous()
+        or topk_weights.data_ptr() % 4
+        or topk_weights.numel() != routed_rows
+    ):
+        raise ValueError(
+            f"EXL3 MCG MXFP8 topk_weights must be contiguous aligned float32[{routed_rows}] on {x.device}"
+        )
+    cu_stream, torch_stream = _resolve_stream(stream, x.device)
+    active_mac = effective_cooperative_sms(
+        x.device,
+        reserve_sms=int(getattr(launches, "reserve_sms", 0)),
+        stream=cu_stream,
+    )
+    ids_cutlass = cutlass.Int32 if launches.ids_dtype == torch.int32 else cutlass.Int64
 
     def _gptr(dtype, t, align=16):
         return make_ptr(dtype, t.data_ptr(), cute.AddressSpace.gmem, assumed_align=align)
 
-    # Reset aliased arena control/barrier scalars & queues in stream order (CUDA-graph safe).
-    buffers.ctrl_zero_region.zero_()
+    # Reset aliased arena control/barrier scalars & queues on the executing stream (CUDA-graph safe).
+    if torch_stream is None:
+        buffers.ctrl_zero_region.zero_()
+    else:
+        with torch.cuda.stream(torch_stream):
+            buffers.ctrl_zero_region.zero_()
 
     # 1. Input boundary: H128(fp16(x) * gate_suh) -> x_rot [M, H] bf16
     launches.input_rot(
@@ -667,14 +740,12 @@ def run_exl3_mcg_mxfp8_prefill(
         _gptr(cutlass.Float16, gate_suh),
         _gptr(cutlass.BFloat16, buffers.x_rot),
         m,
-        stream,
+        cu_stream,
     )
 
-    # 2. Zero BF16 scatter target before Phase 2 coalesced red_add_global_v4_bf16x2
+    # 2. Route + MXFP8-A quant + Phase1 (FC1 + H128 + SiTU + H128 + MXFP8) + Phase2 (FC2 + H128*down_svh + scatter).
+    # The dynamic frontend clears scatter_output[:m] itself before atomic accumulation.
     scatter_bf16 = output[:m]
-    scatter_bf16.zero_()
-
-    # 3. Route + MXFP8-A quant + Phase1 (FC1 + H128 + SiTU + H128 + MXFP8) + Phase2 (FC2 + H128*down_svh + scatter)
     weight_dtype = cutlass.Float4E2M1FN
     launches.dynamic_moe(
         _gptr(cutlass.BFloat16, buffers.x_rot),
@@ -727,8 +798,8 @@ def run_exl3_mcg_mxfp8_prefill(
         buffers.rows_padded,
         buffers.max_tasks,
         buffers.phys_tiles,
-        launches.mac,
-        stream,
+        active_mac,
+        cu_stream,
         _gptr(cutlass.Uint8, down_svh),
         _gptr(cutlass.Float16, intermediate_rotations),
     )

@@ -162,7 +162,10 @@ def _control_snapshot(
         _FP32_TOPK_WEIGHTS,
         _w4a16_small_m_occupancy,
     )
-    from b12x.moe._shared.kernels.exl3_mcg_mxfp8 import exl3_mcg_mxfp8_enabled
+    from b12x.moe._shared.kernels.exl3_mcg_mxfp8 import (
+        exl3_mcg_mxfp8_cap_w4a16_enabled,
+        exl3_mcg_mxfp8_enabled,
+    )
     from b12x.moe._shared.kernels.exl3_roofline_launch import (
         exl3_roofline_enabled,
         exl3_roofline_prefill_mode,
@@ -189,6 +192,7 @@ def _control_snapshot(
             if roofline_on
             else "w2a16",
             "exl3_mcg_mxfp8_prefill": exl3_mcg_mxfp8_enabled(),
+            "exl3_mcg_mxfp8_cap_w4a16": exl3_mcg_mxfp8_cap_w4a16_enabled(),
             "trellis_decode_table": trellis_decode_table(),
             "w4a16_small_m_occupancy": (
                 int(w4a16_small_m_occupancy_override)
@@ -271,9 +275,28 @@ def _query(
     has_dynamic = any(mode != "w4a16" for mode in quant_modes)
     query_controls = controls
     if plan.source_format == "b12x_trellis":
+        _cap_requested = bool(controls.get("exl3_mcg_mxfp8_cap_w4a16", False))
+        _prep_w4a16 = (
+            experts._impl.representation_for("w4a16")
+            if hasattr(experts._impl, "representation_for")
+            else None
+        )
+        _prepared_shared_suh = bool(
+            _prep_w4a16 is not None
+            and _prep_w4a16.gate_suh is not None
+            and _prep_w4a16.up_suh is not None
+            and _prep_w4a16.gate_suh.numel() == experts.hidden_size
+            and (
+                _prep_w4a16.up_suh.data_ptr() == _prep_w4a16.gate_suh.data_ptr()
+                or bool(getattr(_prep_w4a16.trellis, "shared_gate_up_suh", False))
+            )
+        )
         query_controls = FrozenMapping(
             {
                 **controls.to_dict(),
+                "exl3_mcg_mxfp8_cap_w4a16": bool(
+                    _cap_requested and _prepared_shared_suh
+                ),
                 "trellis_programs": (
                     plan.trellis_bits,
                     plan.fc2_trellis_bits,
@@ -357,6 +380,7 @@ def _weight_payload(experts: PreparedExperts) -> dict[str, object]:
         "intermediate_hadamard": plan.intermediate_hadamard,
         "trellis_codebook": plan.trellis_codebook,
         "trellis_rate_granularity": plan.trellis_rate_granularity,
+        "trellis_shared_input_scales": plan.trellis_shared_input_scales,
         "trellis_pair_kinds": None
         if plan.trellis_pair_kinds is None
         else tuple(plan.trellis_pair_kinds),
@@ -465,7 +489,8 @@ def _lower_caps(
             query.controls.get("exl3_mcg_mxfp8_prefill", True)
         ),
         exl3_mcg_mxfp8_cap_w4a16=bool(
-            weight_plan.trellis_shared_input_scales
+            query.controls.get("exl3_mcg_mxfp8_cap_w4a16", False)
+            and weight_plan.trellis_shared_input_scales
             and query.io_dtype == "bfloat16"
             and not query.collect_activation_amax
             and (

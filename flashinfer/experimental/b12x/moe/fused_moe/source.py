@@ -118,6 +118,15 @@ class TrellisSource:
                 raise ValueError("trellismx requires an explicit uniform_bits")
             if self.config.rate.granularity is not RateGranularity.UNIFORM:
                 raise ValueError("trellismx requires uniform rate granularity")
+            if (
+                self.fc2_uniform_bits is not None
+                and self.fc2_uniform_bits != self.uniform_bits
+            ):
+                raise ValueError(
+                    "trellismx requires equal FC1 and FC2 bitrates; got "
+                    f"uniform_bits={self.uniform_bits}, "
+                    f"fc2_uniform_bits={self.fc2_uniform_bits}"
+                )
         if self.fc2_uniform_bits is not None and self.uniform_bits is None:
             raise ValueError("fc2_uniform_bits requires uniform_bits")
         if self.uniform_bits is not None:

@@ -313,6 +313,8 @@ class TPW4A16Workspace:
     planned_swiglu_limit: float | None = None
     planned_swiglu_alpha: float = 1.0
     planned_swiglu_beta: float = 0.0
+    planned_pipeline_stages: int | None = None
+    planned_fc1_pipeline_stages: int | None = None
     planned_scale_format: str = "e4m3_k16"
     planned_collect_activation_amax: bool = False
     planned_prefill_fused_sum_fp32: bool = False
@@ -1203,6 +1205,72 @@ class TPMoEScratchPlan:
             and output is not None
             and output.dtype == torch.bfloat16
         ):
+            if not isinstance(experts, B12XFP4ExpertWeights):
+                raise TypeError("experts must come from prepare_b12x_fp4_moe_weights")
+            _cp = self._core_workspace_plan
+            _m = int(a.shape[0])
+            _k = int(a.shape[1])
+            _num_topk = int(topk_ids.shape[1])
+            if topk_weights.ndim != 2 or topk_ids.ndim != 2:
+                raise ValueError("topk_weights and topk_ids must be rank-2 tensors")
+            if topk_weights.shape != topk_ids.shape:
+                raise ValueError(
+                    "topk_weights and topk_ids shape mismatch: "
+                    f"{tuple(topk_weights.shape)} vs {tuple(topk_ids.shape)}"
+                )
+            if topk_ids.shape[0] != _m:
+                raise ValueError(
+                    f"routing batch mismatch: expected {_m}, got {topk_ids.shape[0]}"
+                )
+            if topk_weights.dtype != torch.float32:
+                raise TypeError("full-rotation Trellis topk_weights must be float32")
+            if topk_ids.dtype not in (torch.int32, torch.int64):
+                raise TypeError("full-rotation Trellis topk_ids must be int32 or int64")
+            if a.dtype != torch.bfloat16 or a.device != _cp.device:
+                raise ValueError(
+                    f"EXL3 MCG MXFP8 input must be bfloat16 on {_cp.device}"
+                )
+            if not a.is_contiguous() or a.data_ptr() % 16:
+                raise ValueError(
+                    "EXL3 MCG MXFP8 input must be contiguous and 16B-aligned"
+                )
+            _ids_align = 4 if topk_ids.dtype == torch.int32 else 8
+            if (
+                topk_ids.device != a.device
+                or not topk_ids.is_contiguous()
+                or topk_ids.data_ptr() % _ids_align
+            ):
+                raise ValueError(
+                    "EXL3 MCG MXFP8 topk_ids must be contiguous and aligned on the input device"
+                )
+            if (
+                topk_weights.device != a.device
+                or not topk_weights.is_contiguous()
+                or topk_weights.data_ptr() % 4
+            ):
+                raise ValueError(
+                    "EXL3 MCG MXFP8 topk_weights must be contiguous and 4B-aligned on the input device"
+                )
+            if (
+                output.device != a.device
+                or output.ndim != 2
+                or tuple(output.shape) not in {(_m, _k), (int(self.caps.max_tokens), _k)}
+                or not output.is_contiguous()
+                or output.data_ptr() % 16
+            ):
+                raise ValueError(
+                    "EXL3 MCG MXFP8 output must be a contiguous 16B-aligned live or "
+                    "capacity bfloat16 buffer on the input device"
+                )
+            if (
+                experts.num_experts != _cp.weight_E
+                or experts.intermediate_size != _cp.n
+                or experts.activation != self.launch_plan.activation
+                or experts.source_format != self.caps.source_format
+            ):
+                raise ValueError(
+                    "EXL3 MCG MXFP8 experts do not match scratch plan geometry or activation"
+                )
             _prepared_mcg = experts.representation_for("w4a16")
             if (
                 _prepared_mcg is not None
@@ -1216,6 +1284,21 @@ class TPMoEScratchPlan:
                     or bool(getattr(_prepared_mcg.trellis, "shared_gate_up_suh", False))
                 )
             ):
+                for _tname, _tensor in (
+                    ("w13", _prepared_mcg.w13),
+                    ("w2", _prepared_mcg.w2),
+                    ("gate_suh", _prepared_mcg.gate_suh),
+                    ("intermediate_rotations", _prepared_mcg.intermediate_rotations),
+                    ("down_svh", _prepared_mcg.down_svh),
+                ):
+                    if (
+                        _tensor.device != a.device
+                        or not _tensor.is_contiguous()
+                        or _tensor.data_ptr() % 16
+                    ):
+                        raise ValueError(
+                            f"EXL3 MCG MXFP8 prepared {_tname} must be contiguous 16B-aligned on {a.device}"
+                        )
                 from b12x.moe._shared.kernels.exl3_mcg_mxfp8 import (
                     carve_exl3_mcg_mxfp8_buffers,
                 )
@@ -1230,8 +1313,7 @@ class TPMoEScratchPlan:
                     None,
                 )
                 if _mcg_launch is not None:
-                    _cp = self._core_workspace_plan
-                    _cap_m = max(int(self.caps.max_tokens), int(a.shape[0]))
+                    _cap_m = max(int(self.caps.max_tokens), _m)
                     _mcg_bufs = carve_exl3_mcg_mxfp8_buffers(
                         scratch_storage,
                         ones=experts.w1_alphas,
@@ -1256,7 +1338,7 @@ class TPMoEScratchPlan:
                         device=_cp.device,
                         dtype=_cp.dtype,
                         execution_plan=self.launch_plan,
-                        output=output[: int(a.shape[0])],
+                        output=output[:_m],
                         input_scales_static=bool(input_scales_static),
                         fast_math=True,
                         quant_mode="w4a16",
@@ -8292,6 +8374,11 @@ def prepare_b12x_trellis_v2_weights(
     if params_dtype is None:
         raise TypeError(f"unsupported trellis activation dtype {plan.io_dtype!r}")
     if isinstance(weights, NativeTrellisWeights):
+        if plan.intermediate_hadamard:
+            raise ValueError(
+                "NativeTrellisWeights does not carry intermediate_hadamard sign data; "
+                "use TrellisWeights for intermediate_hadamard plans"
+            )
         from b12x.moe._shared.kernels.w4a16.prepare import (
             prepare_trellis256_moe_weights,
         )
@@ -8567,6 +8654,11 @@ def prepare_b12x_trellis_w4a8_weights(
     hidden = int(plan.hidden_size)
     local = int(plan.intermediate_size)
     bits = int(plan.trellis_bits)
+    if plan.fc2_trellis_bits is not None and int(plan.fc2_trellis_bits) != bits:
+        raise ValueError(
+            "trellismx W4A8 preparation requires equal FC1 and FC2 bitrates; "
+            f"got fc1={bits}, fc2={plan.fc2_trellis_bits}"
+        )
     hidden_tiles = hidden // 16
     local_tiles = local // 16
     stream_words = 16 * bits
@@ -11296,6 +11388,8 @@ def _prewarm_w4a16_planned_launches(
     collect_activation_amax: bool = False,
     prefill_fused_sum: bool = False,
     reserve_sms: int = 0,
+    pipeline_stages: int | None = None,
+    fc1_pipeline_stages: int | None = None,
 ) -> None:
     """Resolve every W4A16 kernel shape owned by a frozen arena.
 
@@ -11433,6 +11527,8 @@ def _prewarm_w4a16_planned_launches(
                     fc1_trellis_pair_kind=_fc_trellis_pair_kind(workspace),
                     fc2_trellis_pair_kind=_fc_trellis_pair_kind(workspace),
                     force_tile_config=workspace.trellis_tile_config,
+                    pipeline_stages=pipeline_stages,
+                    fc1_pipeline_stages=fc1_pipeline_stages,
                     intermediate_rotation=full_rotation,
                     full_rotation=full_rotation,
                     intermediate_hadamard=workspace.intermediate_hadamard,
@@ -11927,6 +12023,11 @@ def materialize_tp_moe_arena_workspaces(
                     or existing.trellis_bits != core_plan.trellis_bits
                     or existing.fc2_trellis_bits != core_plan.fc2_trellis_bits
                     or existing.trellis_tile_config != core_plan.trellis_tile_config
+                    or existing.route_block_size_m != core_plan.route_block_size_m
+                    or getattr(existing, "planned_pipeline_stages", None)
+                    != caps.decode_config.w4a16_pipeline_stages
+                    or getattr(existing, "planned_fc1_pipeline_stages", None)
+                    != caps.decode_config.w4a16_fc1_pipeline_stages
                     or existing.intermediate_hadamard != core_plan.intermediate_hadamard
                     or existing.planned_apply_router_weight_on_input
                     != bool(apply_router_weight_on_input)
@@ -12006,6 +12107,12 @@ def materialize_tp_moe_arena_workspaces(
             materialized.planned_prefill_fused_sum_fp32 = (
                 core_plan.prefill_fused_sum_fp32
             )
+            materialized.planned_pipeline_stages = (
+                caps.decode_config.w4a16_pipeline_stages
+            )
+            materialized.planned_fc1_pipeline_stages = (
+                caps.decode_config.w4a16_fc1_pipeline_stages
+            )
             t_prewarm0 = time.perf_counter() if _B12X_TIMING else 0.0
             _prewarm_w4a16_planned_launches(
                 materialized,
@@ -12021,6 +12128,8 @@ def materialize_tp_moe_arena_workspaces(
                 collect_activation_amax=collect_activation_amax,
                 prefill_fused_sum=core_plan.prefill_fused_sum_fp32,
                 reserve_sms=caps.reserve_sms,
+                pipeline_stages=caps.decode_config.w4a16_pipeline_stages,
+                fc1_pipeline_stages=caps.decode_config.w4a16_fc1_pipeline_stages,
             )
             if _B12X_TIMING:
                 prewarm_ms += (time.perf_counter() - t_prewarm0) * 1000.0
@@ -16529,44 +16638,29 @@ def b12x_moe_fp4(*, binding: TPMoEFP4Binding) -> torch.Tensor:
         )
 
         _prep = binding.experts.representation_for("w4a16")
-        w13 = _prep.w13 if _prep.w13.is_contiguous() else _prep.w13.contiguous()
-        w2 = _prep.w2 if _prep.w2.is_contiguous() else _prep.w2.contiguous()
-        gate_suh = (
-            _prep.gate_suh
-            if _prep.gate_suh.is_contiguous()
-            else _prep.gate_suh.contiguous()
-        )
-        intermediate_rotations = (
-            _prep.intermediate_rotations
-            if _prep.intermediate_rotations.is_contiguous()
-            else _prep.intermediate_rotations.contiguous()
-        )
-        down_svh = (
-            _prep.down_svh
-            if _prep.down_svh.is_contiguous()
-            else _prep.down_svh.contiguous()
-        )
-        topk_ids = (
-            binding.topk_ids
-            if binding.topk_ids.is_contiguous()
-            else binding.topk_ids.contiguous()
-        )
-        topk_weights = (
-            binding.topk_weights
-            if binding.topk_weights.is_contiguous()
-            else binding.topk_weights.contiguous()
-        )
+        if not (
+            _prep.w13.is_contiguous()
+            and _prep.w2.is_contiguous()
+            and _prep.gate_suh.is_contiguous()
+            and _prep.intermediate_rotations.is_contiguous()
+            and _prep.down_svh.is_contiguous()
+            and binding.topk_ids.is_contiguous()
+            and binding.topk_weights.is_contiguous()
+        ):
+            raise ValueError(
+                "EXL3 MCG MXFP8 execution requires contiguous prepared weights and routing tensors"
+            )
         return run_exl3_mcg_mxfp8_prefill(
             binding.exl3_mcg_mxfp8_launches,
             binding.exl3_mcg_mxfp8_buffers,
             x=binding.a,
-            w13_flat=w13.view(torch.int32).reshape(-1),
-            w2_flat=w2.view(torch.int32).reshape(-1),
-            gate_suh=gate_suh.reshape(-1),
-            intermediate_rotations=intermediate_rotations.reshape(-1),
-            down_svh=down_svh.reshape(-1),
-            topk_ids=topk_ids.reshape(-1),
-            topk_weights=topk_weights.reshape(-1),
+            w13_flat=_prep.w13.view(torch.int32).reshape(-1),
+            w2_flat=_prep.w2.view(torch.int32).reshape(-1),
+            gate_suh=_prep.gate_suh.reshape(-1),
+            intermediate_rotations=_prep.intermediate_rotations.reshape(-1),
+            down_svh=_prep.down_svh.reshape(-1),
+            topk_ids=binding.topk_ids.reshape(-1),
+            topk_weights=binding.topk_weights.reshape(-1),
             output=_require_binding_field(binding, "output"),
         )
     if binding.implementation == "exl3_roofline":
