@@ -436,13 +436,56 @@ def test_cpu_csf_and_mxfp8_scale_validation():
         situ_moe.partition_csf_slab_offsets(
             bad_exc, torch.tensor([0, 1], dtype=torch.int64), 1, 16, 16
         )
+    with pytest.raises(ValueError, match="even"):
+        situ_moe.partition_csf_slab_offsets(
+            torch.empty((0,), dtype=torch.uint32),
+            torch.zeros((2,), dtype=torch.int64),
+            1,
+            16,
+            15,
+        )
+    with pytest.raises(ValueError, match="even"):
+        situ_moe.PreparedCsfScales(
+            fixed=torch.zeros((1, 1, 16 * (1 + 8)), dtype=torch.uint8),
+            exceptions=torch.empty((0,), dtype=torch.uint32),
+            slab_offsets=torch.zeros((2,), dtype=torch.int32),
+            num_experts=1,
+            rows=16,
+            cols=15,
+        )
     with pytest.raises(ValueError, match="24-bit"):
         situ_moe.partition_csf_slab_offsets(
             torch.empty((0,), dtype=torch.uint32),
             torch.zeros((2,), dtype=torch.int64),
             1,
             16384,
-            1025,
+            1026,
+        )
+
+    # CPU plan() rejects non-CUDA devices cleanly, and bind() rejects non-tensor x with TypeError.
+    with pytest.raises(ValueError, match="CUDA device"):
+        situ_moe.plan(
+            situ_moe.Caps(
+                device="cpu",
+                weight_format="nvfp4",
+                hidden=256,
+                intermediate=128,
+                num_experts=4,
+                top_k=1,
+                max_tokens=1,
+            )
+        )
+    with pytest.raises(TypeError, match="torch.Tensor"):
+        situ_moe.bind(
+            None,  # type: ignore[arg-type]
+            x="not_a_tensor",  # type: ignore[arg-type]
+            ids=torch.zeros((1, 1), dtype=torch.int32),
+            weights=torch.ones((1, 1), dtype=torch.float32),
+            w13=torch.empty((1,), dtype=torch.uint8),
+            s13=torch.empty((1,), dtype=torch.uint8),
+            w2=torch.empty((1,), dtype=torch.uint8),
+            s2=torch.empty((1,), dtype=torch.uint8),
+            output=torch.empty((1,), dtype=torch.bfloat16),
         )
 
     # PreparedCsfScales rejects out-of-slab records and bad offsets directly.
@@ -1189,6 +1232,8 @@ def test_decode_only_fallback_and_mxfp8_chunk_shrink_launch():
     # 2) MXFP8 hidden=24576, intermediate=128, max_tokens=4 (shrinks token_chunk 4 -> 3)
     e2, h2, inter2, top_k2, tokens2 = 1, 24576, 128, 1, 4
     w13_m, s13_m, w2_m, s2_m = _make_mxfp8_weights(e2, h2, inter2, device)
+    prep_s13_m = situ_moe.prepare_mxfp8_scale(s13_m, num_experts=e2, rows=2 * inter2, k=h2)
+    prep_s2_m = situ_moe.prepare_mxfp8_scale(s2_m, num_experts=e2, rows=h2, k=inter2)
     caps_mx = situ_moe.Caps(
         device=device,
         weight_format="mxfp8",
@@ -1213,9 +1258,9 @@ def test_decode_only_fallback_and_mxfp8_chunk_shrink_launch():
             ids=ids2,
             weights=weights2,
             w13=w13_m,
-            s13=s13_m,
+            s13=prep_s13_m,
             w2=w2_m,
-            s2=s2_m,
+            s2=prep_s2_m,
             output=out2,
         )
     )
@@ -1231,8 +1276,10 @@ def test_decode_only_fallback_and_mxfp8_chunk_shrink_launch():
 @pytest.mark.parametrize(
     "weight_format,has_csf,tokens",
     [
+        ("nvfp4", True, 4),
         ("nvfp4", True, 8),
         ("nvfp4", True, 64),
+        ("mxfp8", False, 4),
         ("mxfp8", False, 8),
         ("mxfp8", False, 64),
     ],
@@ -1268,6 +1315,9 @@ def test_cuda_graph_capture_and_bit_exact_replay(
     )
     plan = situ_moe.plan(caps)
     _prepare(plan, device)
+    assert require_prepared(plan, "moe.situ_moe").config.use_decode_kernel is (
+        tokens <= 4
+    )
     scratch = _alloc_aligned_scratch(plan)
     out_eager = torch.empty_like(x)
     out_graph = torch.empty_like(x)
@@ -1289,17 +1339,21 @@ def test_cuda_graph_capture_and_bit_exact_replay(
     situ_moe.run(b_eager)
     torch.cuda.synchronize()
 
-    b_graph = situ_moe.bind(
-        plan, scratch=scratch, x=x, ids=ids, weights=weights, output=out_graph, **kw
-    )
+    # Capture bind() + run() directly inside torch.cuda.graph to verify zero-sync bind().
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(stream):
-        situ_moe.run(b_graph)
+        b_warm = situ_moe.bind(
+            plan, scratch=scratch, x=x, ids=ids, weights=weights, output=out_graph, **kw
+        )
+        situ_moe.run(b_warm)
     torch.cuda.current_stream().wait_stream(stream)
 
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
+        b_graph = situ_moe.bind(
+            plan, scratch=scratch, x=x, ids=ids, weights=weights, output=out_graph, **kw
+        )
         situ_moe.run(b_graph)
     out_graph.zero_()
     graph.replay()
@@ -1490,7 +1544,22 @@ def test_validation_rejects_invalid_queries_configs_and_bindings():
             w13=w13[: e - 1], s13=s13, w2=w2, s2=s2, output=out, g13=g13, g2=g2,
         )
 
-    # Raw CSF bind rejects malformed slab offsets and out-of-slab records.
+    # Non-tensor activation/routing/output operands raise TypeError (not AttributeError).
+    for bad_kw in (
+        dict(x="bad"),
+        dict(output="bad"),
+        dict(ids="bad"),
+        dict(weights="bad"),
+    ):
+        call_kw = dict(
+            scratch=scratch, x=x, ids=ids, weights=weights,
+            w13=w13, s13=s13, w2=w2, s2=s2, output=out, g13=g13, g2=g2,
+        )
+        call_kw.update(bad_kw)
+        with pytest.raises(TypeError, match="torch.Tensor"):
+            situ_moe.bind(plan, **call_kw)
+
+    # CSF bind requires PreparedCsfScales (load-time validation); malformed metadata rejected at prep time.
     caps_csf = situ_moe.Caps(
         device=device,
         weight_format="nvfp4",
@@ -1507,32 +1576,47 @@ def test_validation_rejects_invalid_queries_configs_and_bindings():
     sc_csf = _alloc_aligned_scratch(plan_csf)
     csf13 = _encode_csf_source(s13, quantization="nvfp4")
     csf2 = _encode_csf_source(s2, quantization="nvfp4")
+    prep13 = situ_moe.prepare_csf_scales(csf13)
+    prep2 = situ_moe.prepare_csf_scales(csf2)
+    with pytest.raises(TypeError, match="PreparedCsfScales"):
+        situ_moe.bind(
+            plan_csf, scratch=sc_csf, x=x, ids=ids, weights=weights,
+            w13=w13, s13=csf13.components[0], w2=w2, s2=prep2,
+            output=out, g13=g13, g2=g2,
+        )
+    with pytest.raises(TypeError, match="PreparedCsfScales"):
+        situ_moe.bind(
+            plan_csf, scratch=sc_csf, x=x, ids=ids, weights=weights,
+            w13=w13, s13=prep13, w2=w2, s2=csf2.components[0],
+            output=out, g13=g13, g2=g2,
+        )
     exc13, off13 = situ_moe.partition_csf_slab_offsets(
         csf13.components[1], csf13.starts, e, 2 * inter, h // 16
-    )
-    exc2, off2 = situ_moe.partition_csf_slab_offsets(
-        csf2.components[1], csf2.starts, e, h, inter // 16
     )
     bad_off13 = off13.clone()
     bad_off13[-1] += 1
     with pytest.raises(ValueError, match="monotonic and span"):
-        situ_moe.bind(
-            plan_csf, scratch=sc_csf, x=x, ids=ids, weights=weights,
-            w13=w13, s13=csf13.components[0], w2=w2, s2=csf2.components[0],
-            output=out, g13=g13, g2=g2,
-            s13_exc=exc13, s13_slab_offsets=bad_off13, s2_exc=exc2, s2_slab_offsets=off2,
+        situ_moe.PreparedCsfScales(
+            fixed=csf13.components[0],
+            exceptions=exc13,
+            slab_offsets=bad_off13,
+            num_experts=e,
+            rows=2 * inter,
+            cols=h // 16,
         )
     bad_exc13 = exc13.clone()
     bad_exc13[0] = ((bad_exc13[0].to(torch.int64) & 0xFF000000) | 0x00FFFFFF).to(torch.uint32)
     with pytest.raises(ValueError, match="outside their assigned 16-row slab"):
-        situ_moe.bind(
-            plan_csf, scratch=sc_csf, x=x, ids=ids, weights=weights,
-            w13=w13, s13=csf13.components[0], w2=w2, s2=csf2.components[0],
-            output=out, g13=g13, g2=g2,
-            s13_exc=bad_exc13, s13_slab_offsets=off13, s2_exc=exc2, s2_slab_offsets=off2,
+        situ_moe.PreparedCsfScales(
+            fixed=csf13.components[0],
+            exceptions=bad_exc13,
+            slab_offsets=off13,
+            num_experts=e,
+            rows=2 * inter,
+            cols=h // 16,
         )
 
-    # Raw MXFP8 bind rejects reserved 0xFF scale bytes and BF16 weights.
+    # MXFP8 bind requires PreparedMxfp8Scale; prepare_mxfp8_scale rejects 0xFF and accepts float8_e8m0fnu.
     caps_mx = situ_moe.Caps(
         device=device,
         weight_format="mxfp8",
@@ -1549,11 +1633,30 @@ def test_validation_rejects_invalid_queries_configs_and_bindings():
     s13_nan = s13_m.clone()
     s13_nan[0, 0, 0] = 0xFF
     with pytest.raises(ValueError, match="0xFF"):
+        situ_moe.prepare_mxfp8_scale(s13_nan, num_experts=e, rows=2 * inter, k=h)
+    prep_s13_m = situ_moe.prepare_mxfp8_scale(
+        s13_m.view(torch.float8_e8m0fnu) if hasattr(torch, "float8_e8m0fnu") else s13_m,
+        num_experts=e,
+        rows=2 * inter,
+        k=h,
+    )
+    prep_s2_m = situ_moe.prepare_mxfp8_scale(
+        s2_m.view(torch.float8_e8m0fnu) if hasattr(torch, "float8_e8m0fnu") else s2_m,
+        num_experts=e,
+        rows=h,
+        k=inter,
+    )
+    with pytest.raises(TypeError, match="PreparedMxfp8Scale"):
         situ_moe.bind(
             plan_mx, scratch=sc_mx, x=x, ids=ids, weights=weights,
-            w13=w13_m, s13=s13_nan, w2=w2_m, s2=s2_m, output=out,
+            w13=w13_m, s13=s13_m, w2=w2_m, s2=prep_s2_m, output=out,
         )
-    # Legitimate float8_e4m3fn weights and float8_e8m0fnu scales pass cleanly.
+    with pytest.raises(TypeError, match="PreparedMxfp8Scale"):
+        situ_moe.bind(
+            plan_mx, scratch=sc_mx, x=x, ids=ids, weights=weights,
+            w13=w13_m, s13=prep_s13_m, w2=w2_m, s2=s2_m, output=out,
+        )
+    # Legitimate float8_e4m3fn weights and prepared float8_e8m0fnu scales pass cleanly.
     b_mx_ok = situ_moe.bind(
         plan_mx,
         scratch=sc_mx,
@@ -1561,13 +1664,23 @@ def test_validation_rejects_invalid_queries_configs_and_bindings():
         ids=ids,
         weights=weights,
         w13=w13_m.view(torch.float8_e4m3fn),
-        s13=s13_m.view(torch.float8_e8m0fnu) if hasattr(torch, "float8_e8m0fnu") else s13_m,
+        s13=prep_s13_m,
         w2=w2_m.view(torch.float8_e4m3fn),
-        s2=s2_m.view(torch.float8_e8m0fnu) if hasattr(torch, "float8_e8m0fnu") else s2_m,
+        s2=prep_s2_m,
         output=out,
     )
     situ_moe.run(b_mx_ok)
     torch.cuda.synchronize()
+
+    # Load-time scale preparers refuse execution during CUDA graph capture.
+    cap_graph = torch.cuda.CUDAGraph()
+    with pytest.raises(RuntimeError, match="CUDA graph capture"):
+        with torch.cuda.graph(cap_graph):
+            situ_moe.prepare_mxfp8_scale(s13_m, num_experts=e, rows=2 * inter, k=h)
+    cap_graph2 = torch.cuda.CUDAGraph()
+    with pytest.raises(RuntimeError, match="CUDA graph capture"):
+        with torch.cuda.graph(cap_graph2):
+            situ_moe.prepare_csf_scales(csf13)
 
 
 @_requires_sm120
@@ -1630,8 +1743,18 @@ def test_mxfp8_decode_zero_weight_extreme_scale_no_nan():
     e, h, inter, top_k = 4, 256, 128, 2
     w13 = torch.zeros((e, 2 * inter, h), dtype=torch.uint8, device=device)
     w2 = torch.zeros((e, h, inter), dtype=torch.uint8, device=device)
-    s13 = torch.full((e, 2 * inter, h // 32), 254, dtype=torch.uint8, device=device)
-    s2 = torch.full((e, h, inter // 32), 254, dtype=torch.uint8, device=device)
+    s13 = situ_moe.prepare_mxfp8_scale(
+        torch.full((e, 2 * inter, h // 32), 254, dtype=torch.uint8, device=device),
+        num_experts=e,
+        rows=2 * inter,
+        k=h,
+    )
+    s2 = situ_moe.prepare_mxfp8_scale(
+        torch.full((e, h, inter // 32), 254, dtype=torch.uint8, device=device),
+        num_experts=e,
+        rows=h,
+        k=inter,
+    )
     x = torch.full((1, h), 32768.0, dtype=torch.bfloat16, device=device)
     ids = torch.tensor([[0, 1]], dtype=torch.int32, device=device)
     weights = torch.tensor([[0.5, 0.5]], dtype=torch.float32, device=device)

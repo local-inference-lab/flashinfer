@@ -8,7 +8,6 @@ from __future__ import annotations
 import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
-import torch
 from cutlass import Float32, Int32, Int64, Uint8, Uint32, const_expr
 from cutlass.cutlass_dsl import dsl_user_op
 from cutlass._mlir.dialects import llvm
@@ -37,7 +36,6 @@ from ._math import (
     shfl_xor_f32,
     ue8m0_byte_to_f32,
 )
-from ._scales import partition_csf_slab_offsets
 from ._tuning import (
     SMEM_LIMIT_BYTES,
     quant_nvfp4_smem_bytes,

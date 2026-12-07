@@ -24,8 +24,6 @@ from b12x.preparation import FrozenMapping, MemoryRequirements, Plan
 from ._scales import (
     PreparedCsfScales,
     PreparedMxfp8Scale,
-    _validate_csf_slab_ranges,
-    _validate_e8m0_grid,
     _validate_packed_aligned,
 )
 from ._tuning import (
@@ -893,17 +891,13 @@ class PreparedSituMoe:
         output: torch.Tensor,
         g13: torch.Tensor | None = None,
         g2: torch.Tensor | None = None,
-        s13_exc: torch.Tensor | None = None,
-        s13_slab_offsets: torch.Tensor | None = None,
-        s2_exc: torch.Tensor | None = None,
-        s2_slab_offsets: torch.Tensor | None = None,
     ) -> Binding:
-        """Bind live contiguous, aligned operands and scratch for execution or CUDA-graph capture."""
+        """Bind live contiguous, aligned operands and scratch with zero syncs for execution or CUDA-graph capture."""
         q = self.query
-        if x.device != self.device or output.device != self.device:
-            raise ValueError(f"x and output must be on {self.device}")
-        if x.dtype != torch.bfloat16 or output.dtype != torch.bfloat16:
-            raise ValueError("x and output must be bfloat16")
+        _check_tensor_device_dtype("x", x, device=self.device, dtypes=(torch.bfloat16,))
+        _check_tensor_device_dtype(
+            "output", output, device=self.device, dtypes=(torch.bfloat16,)
+        )
         if x.ndim != 2 or x.shape[1] != q.hidden:
             raise ValueError(f"x must have shape [M, {q.hidden}], got {tuple(x.shape)}")
         if x.shape[0] > q.max_tokens:
@@ -916,10 +910,10 @@ class PreparedSituMoe:
             )
         _validate_packed_aligned("x", x, 16)
         _validate_packed_aligned("output", output, 16)
-        if ids.device != self.device or weights.device != self.device:
-            raise ValueError(f"ids and weights must be on {self.device}")
-        if ids.dtype != torch.int32 or weights.dtype != torch.float32:
-            raise ValueError("ids must be int32 and weights must be float32")
+        _check_tensor_device_dtype("ids", ids, device=self.device, dtypes=(torch.int32,))
+        _check_tensor_device_dtype(
+            "weights", weights, device=self.device, dtypes=(torch.float32,)
+        )
         if (
             ids.numel() != x.shape[0] * q.top_k
             or weights.numel() != x.shape[0] * q.top_k
@@ -929,6 +923,10 @@ class PreparedSituMoe:
         _validate_packed_aligned("weights", weights, 4)
 
         e, h, inter = q.num_experts, q.hidden, q.intermediate
+        s13_exc: torch.Tensor | None = None
+        s13_slab_offsets: torch.Tensor | None = None
+        s2_exc: torch.Tensor | None = None
+        s2_slab_offsets: torch.Tensor | None = None
         if q.weight_format == "nvfp4":
             _check_tensor_device_dtype(
                 "w13", w13, device=self.device, dtypes=_NVFP4_WEIGHT_DTYPES
@@ -961,121 +959,44 @@ class PreparedSituMoe:
                     f"nvfp4 w2 must have shape {expected_w2}, got {tuple(w2.shape)}"
                 )
             if q.has_csf:
-                if isinstance(s13, PreparedCsfScales):
-                    if s13_exc is not None or s13_slab_offsets is not None:
-                        raise ValueError(
-                            "pass either PreparedCsfScales for s13 or raw s13_exc/s13_slab_offsets, not both"
-                        )
-                    if s13.device != self.device:
-                        raise ValueError(
-                            f"s13 PreparedCsfScales must be on {self.device}, got {s13.device}"
-                        )
-                    if (s13.num_experts, s13.rows, s13.cols) != (e, 2 * inter, h // 16):
-                        raise ValueError(
-                            f"s13 PreparedCsfScales geometry {(s13.num_experts, s13.rows, s13.cols)} "
-                            f"does not match {(e, 2 * inter, h // 16)}"
-                        )
-                    s13_tensor = s13.fixed
-                    s13_exc = s13.exceptions
-                    s13_slab_offsets = s13.slab_offsets
-                else:
-                    if s13_exc is None or s13_slab_offsets is None:
-                        raise ValueError(
-                            "CSF situ_moe requires PreparedCsfScales or s13_exc and s13_slab_offsets"
-                        )
-                    _check_tensor_device_dtype(
-                        "s13", s13, device=self.device, dtypes=(torch.uint8,)
+                if not isinstance(s13, PreparedCsfScales):
+                    raise TypeError(
+                        "CSF situ_moe requires PreparedCsfScales for s13 "
+                        "(call prepare_csf_scales() at weight-load time)"
                     )
-                    expected_s13 = (
-                        e,
-                        (2 * inter) // 16,
-                        16 * (1 + ((h // 16) * 4 + 7) // 8),
+                if s13.device != self.device:
+                    raise ValueError(
+                        f"s13 PreparedCsfScales must be on {self.device}, got {s13.device}"
                     )
-                    if tuple(s13.shape) != expected_s13:
-                        raise ValueError(
-                            f"CSF s13 must have shape {expected_s13}, got {tuple(s13.shape)}"
-                        )
-                    _validate_packed_aligned("s13", s13, 16)
-                    _check_tensor_device_dtype(
-                        "s13_exc", s13_exc, device=self.device, dtypes=(torch.uint32,)
+                if (s13.num_experts, s13.rows, s13.cols) != (e, 2 * inter, h // 16):
+                    raise ValueError(
+                        f"s13 PreparedCsfScales geometry {(s13.num_experts, s13.rows, s13.cols)} "
+                        f"does not match {(e, 2 * inter, h // 16)}"
                     )
-                    _check_tensor_device_dtype(
-                        "s13_slab_offsets",
-                        s13_slab_offsets,
-                        device=self.device,
-                        dtypes=(torch.int32,),
-                    )
-                    _validate_csf_slab_ranges(
-                        s13_exc,
-                        s13_slab_offsets,
-                        e,
-                        2 * inter,
-                        h // 16,
-                        name="s13",
-                    )
-                    s13_tensor = s13
+                s13_tensor = s13.fixed
+                s13_exc = s13.exceptions
+                s13_slab_offsets = s13.slab_offsets
 
-                if isinstance(s2, PreparedCsfScales):
-                    if s2_exc is not None or s2_slab_offsets is not None:
-                        raise ValueError(
-                            "pass either PreparedCsfScales for s2 or raw s2_exc/s2_slab_offsets, not both"
-                        )
-                    if s2.device != self.device:
-                        raise ValueError(
-                            f"s2 PreparedCsfScales must be on {self.device}, got {s2.device}"
-                        )
-                    if (s2.num_experts, s2.rows, s2.cols) != (e, h, inter // 16):
-                        raise ValueError(
-                            f"s2 PreparedCsfScales geometry {(s2.num_experts, s2.rows, s2.cols)} "
-                            f"does not match {(e, h, inter // 16)}"
-                        )
-                    s2_tensor = s2.fixed
-                    s2_exc = s2.exceptions
-                    s2_slab_offsets = s2.slab_offsets
-                else:
-                    if s2_exc is None or s2_slab_offsets is None:
-                        raise ValueError(
-                            "CSF situ_moe requires PreparedCsfScales or s2_exc and s2_slab_offsets"
-                        )
-                    _check_tensor_device_dtype(
-                        "s2", s2, device=self.device, dtypes=(torch.uint8,)
+                if not isinstance(s2, PreparedCsfScales):
+                    raise TypeError(
+                        "CSF situ_moe requires PreparedCsfScales for s2 "
+                        "(call prepare_csf_scales() at weight-load time)"
                     )
-                    expected_s2 = (
-                        e,
-                        h // 16,
-                        16 * (1 + ((inter // 16) * 4 + 7) // 8),
+                if s2.device != self.device:
+                    raise ValueError(
+                        f"s2 PreparedCsfScales must be on {self.device}, got {s2.device}"
                     )
-                    if tuple(s2.shape) != expected_s2:
-                        raise ValueError(
-                            f"CSF s2 must have shape {expected_s2}, got {tuple(s2.shape)}"
-                        )
-                    _validate_packed_aligned("s2", s2, 16)
-                    _check_tensor_device_dtype(
-                        "s2_exc", s2_exc, device=self.device, dtypes=(torch.uint32,)
+                if (s2.num_experts, s2.rows, s2.cols) != (e, h, inter // 16):
+                    raise ValueError(
+                        f"s2 PreparedCsfScales geometry {(s2.num_experts, s2.rows, s2.cols)} "
+                        f"does not match {(e, h, inter // 16)}"
                     )
-                    _check_tensor_device_dtype(
-                        "s2_slab_offsets",
-                        s2_slab_offsets,
-                        device=self.device,
-                        dtypes=(torch.int32,),
-                    )
-                    _validate_csf_slab_ranges(
-                        s2_exc,
-                        s2_slab_offsets,
-                        e,
-                        h,
-                        inter // 16,
-                        name="s2",
-                    )
-                    s2_tensor = s2
+                s2_tensor = s2.fixed
+                s2_exc = s2.exceptions
+                s2_slab_offsets = s2.slab_offsets
             else:
-                if (
-                    isinstance(s13, PreparedCsfScales)
-                    or isinstance(s2, PreparedCsfScales)
-                    or any(
-                        v is not None
-                        for v in (s13_exc, s13_slab_offsets, s2_exc, s2_slab_offsets)
-                    )
+                if isinstance(s13, PreparedCsfScales) or isinstance(
+                    s2, PreparedCsfScales
                 ):
                     raise ValueError(
                         "CSF scale operands require a plan with has_csf=True"
@@ -1101,12 +1022,9 @@ class PreparedSituMoe:
                 s13_tensor = s13
                 s2_tensor = s2
         else:
-            if any(
-                v is not None
-                for v in (g13, g2, s13_exc, s13_slab_offsets, s2_exc, s2_slab_offsets)
-            ):
+            if g13 is not None or g2 is not None:
                 raise ValueError(
-                    "mxfp8 situ_moe does not accept NVFP4 gain or CSF metadata tensors"
+                    "mxfp8 situ_moe does not accept NVFP4 gain tensors"
                 )
             _check_tensor_device_dtype(
                 "w13", w13, device=self.device, dtypes=_MXFP8_WEIGHT_DTYPES
@@ -1126,57 +1044,37 @@ class PreparedSituMoe:
                 raise ValueError(
                     f"mxfp8 w2 must have shape {expected_w2}, got {tuple(w2.shape)}"
                 )
-            if isinstance(s13, PreparedMxfp8Scale):
-                if s13.device != self.device:
-                    raise ValueError(
-                        f"s13 PreparedMxfp8Scale must be on {self.device}, got {s13.device}"
-                    )
-                if (s13.num_experts, s13.rows, s13.k) != (e, 2 * inter, h):
-                    raise ValueError(
-                        f"s13 PreparedMxfp8Scale geometry {(s13.num_experts, s13.rows, s13.k)} "
-                        f"does not match {(e, 2 * inter, h)}"
-                    )
-                s13_tensor = s13.scales
-            else:
-                if not isinstance(s13, torch.Tensor):
-                    raise TypeError(f"s13 must be a torch.Tensor or PreparedMxfp8Scale")
-                if s13.device != self.device:
-                    raise ValueError(f"s13 must be on {self.device}, got {s13.device}")
-                s13_tensor = _validate_e8m0_grid(
-                    s13,
-                    name="mxfp8 s13",
-                    num_experts=e,
-                    rows=2 * inter,
-                    k=h,
-                    sf_block=32,
+            if not isinstance(s13, PreparedMxfp8Scale):
+                raise TypeError(
+                    "mxfp8 situ_moe requires PreparedMxfp8Scale for s13 "
+                    "(call prepare_mxfp8_scale() at weight-load time)"
                 )
-                _validate_packed_aligned("s13", s13_tensor, 8)
+            if s13.device != self.device:
+                raise ValueError(
+                    f"s13 PreparedMxfp8Scale must be on {self.device}, got {s13.device}"
+                )
+            if (s13.num_experts, s13.rows, s13.k) != (e, 2 * inter, h):
+                raise ValueError(
+                    f"s13 PreparedMxfp8Scale geometry {(s13.num_experts, s13.rows, s13.k)} "
+                    f"does not match {(e, 2 * inter, h)}"
+                )
+            s13_tensor = s13.scales
 
-            if isinstance(s2, PreparedMxfp8Scale):
-                if s2.device != self.device:
-                    raise ValueError(
-                        f"s2 PreparedMxfp8Scale must be on {self.device}, got {s2.device}"
-                    )
-                if (s2.num_experts, s2.rows, s2.k) != (e, h, inter):
-                    raise ValueError(
-                        f"s2 PreparedMxfp8Scale geometry {(s2.num_experts, s2.rows, s2.k)} "
-                        f"does not match {(e, h, inter)}"
-                    )
-                s2_tensor = s2.scales
-            else:
-                if not isinstance(s2, torch.Tensor):
-                    raise TypeError(f"s2 must be a torch.Tensor or PreparedMxfp8Scale")
-                if s2.device != self.device:
-                    raise ValueError(f"s2 must be on {self.device}, got {s2.device}")
-                s2_tensor = _validate_e8m0_grid(
-                    s2,
-                    name="mxfp8 s2",
-                    num_experts=e,
-                    rows=h,
-                    k=inter,
-                    sf_block=32,
+            if not isinstance(s2, PreparedMxfp8Scale):
+                raise TypeError(
+                    "mxfp8 situ_moe requires PreparedMxfp8Scale for s2 "
+                    "(call prepare_mxfp8_scale() at weight-load time)"
                 )
-                _validate_packed_aligned("s2", s2_tensor, 8)
+            if s2.device != self.device:
+                raise ValueError(
+                    f"s2 PreparedMxfp8Scale must be on {self.device}, got {s2.device}"
+                )
+            if (s2.num_experts, s2.rows, s2.k) != (e, h, inter):
+                raise ValueError(
+                    f"s2 PreparedMxfp8Scale geometry {(s2.num_experts, s2.rows, s2.k)} "
+                    f"does not match {(e, h, inter)}"
+                )
+            s2_tensor = s2.scales
 
         arena = scratch_tensor(scratch, self._specs, owner="situ_moe")
         views = _slice_scratch(arena, self._layout)
@@ -1264,7 +1162,9 @@ def make_plan(caps, *, invocation=None, override=None) -> Plan:
     if invocation:
         raise ValueError("situ_moe declarations carry no invocation metadata")
     device = torch.device(caps.device)
-    if device.type == "cuda" and device.index is None:
+    if device.type != "cuda":
+        raise ValueError(f"situ_moe requires a CUDA device, got {device}")
+    if device.index is None:
         device = torch.device("cuda", torch.cuda.current_device())
     sm_count = torch.cuda.get_device_properties(device).multi_processor_count
     query = SituMoeQuery(

@@ -27,12 +27,15 @@ from cutlass import Float32, Int32, Int64, Uint32, const_expr
 from b12x._lib.intrinsics.atomics import ld_shared_u32, st_shared_u32
 from b12x._lib.intrinsics.conversion import fp4_decode_4bytes
 from b12x._lib.intrinsics.dot import fp4_dot8_sum
-from b12x._lib.intrinsics.memory import get_ptr_as_int64, shared_ptr_to_u32
+from b12x._lib.intrinsics.memory import (
+    get_ptr_as_int64,
+    ld_global_nc_v2_u32,
+    shared_ptr_to_u32,
+)
 
 from ._math import (
     e4m3_byte_to_f32,
     expand_csf_slab_to_smem,
-    ld_global_nc_v2_u32,
     ld_shared_u8,
     load_dense_slab_to_smem,
     nvfp4_gain_ratio,
@@ -117,12 +120,11 @@ class SituDecodeFC1NVFP4Kernel:
         self.act_f16_bytes_per_tok = self.hidden * 2  # K * 2B
         self.act_scale_bytes_per_tok = self.k_blocks * 4  # stored as u32 E4M3 byte
         (
-            scale_padded,
+            self.scale_padded,
             self.act_stride_bytes,
             self.token_chunk,
             self.smem_bytes,
         ) = decode_nvfp4_smem_layout(self.hidden, self.max_tokens)
-        del scale_padded
         if self.smem_bytes > SMEM_LIMIT_BYTES:
             raise ValueError(
                 f"NVFP4 FC1 decode requires {self.smem_bytes} B shared memory for "
@@ -210,7 +212,7 @@ class SituDecodeFC1NVFP4Kernel:
             storage = smem.allocate(self._get_shared_storage_cls())
             smem_base = shared_ptr_to_u32(storage.payload.data_ptr())
             scales_base = smem_base
-            act_base = smem_base + Int32(((self.scale_bytes + 15) // 16) * 16)
+            act_base = smem_base + Int32(self.scale_padded)
 
             if const_expr(self.has_csf):
                 expand_csf_slab_to_smem(
@@ -373,12 +375,11 @@ class SituDecodeFC2NVFP4Kernel:
         self.act_f16_bytes_per_tok = self.intermediate * 2
         self.act_scale_bytes_per_tok = self.k_blocks * 4
         (
-            scale_padded,
+            self.scale_padded,
             self.act_stride_bytes,
             self.token_chunk,
             self.smem_bytes,
         ) = decode_nvfp4_smem_layout(self.intermediate, self.max_tokens)
-        del scale_padded
         if self.smem_bytes > SMEM_LIMIT_BYTES:
             raise ValueError(
                 f"NVFP4 FC2 decode requires {self.smem_bytes} B shared memory for "
@@ -463,7 +464,7 @@ class SituDecodeFC2NVFP4Kernel:
             storage = smem.allocate(self._get_shared_storage_cls())
             smem_base = shared_ptr_to_u32(storage.payload.data_ptr())
             scales_base = smem_base
-            act_base = smem_base + Int32(((self.scale_bytes + 15) // 16) * 16)
+            act_base = smem_base + Int32(self.scale_padded)
 
             if const_expr(self.has_csf):
                 expand_csf_slab_to_smem(

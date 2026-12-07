@@ -86,12 +86,18 @@ def bind(
     output: torch.Tensor,
     g13: torch.Tensor | None = None,
     g2: torch.Tensor | None = None,
-    s13_exc: torch.Tensor | None = None,
-    s13_slab_offsets: torch.Tensor | None = None,
-    s2_exc: torch.Tensor | None = None,
-    s2_slab_offsets: torch.Tensor | None = None,
 ) -> Binding:
-    """Bind live activation, routing, weight, and scratch tensors to a prepared plan."""
+    """Bind live activation, routing, weight, and scratch tensors to a prepared plan.
+
+    Performs O(1) metadata-only validation with zero D2H stream syncs and zero
+    GPU allocations, making ``bind()`` unconditionally safe for hot-path re-binding
+    and CUDA-graph capture. Weight scales must be prepared once at load time:
+      - ``has_csf=True``: pass ``PreparedCsfScales`` (from ``prepare_csf_scales()``)
+      - ``weight_format="mxfp8"``: pass ``PreparedMxfp8Scale`` (from ``prepare_mxfp8_scale()``)
+      - dense NVFP4 (``has_csf=False``): pass contiguous ``uint8`` / ``float8_e4m3fn`` tensors
+    """
+    if not isinstance(x, torch.Tensor):
+        raise TypeError(f"x must be a torch.Tensor, got {type(x).__name__}")
     state = require_prepared(plan, _COMPONENT, x.device)
     return state.bind(
         plan=plan,
@@ -106,10 +112,6 @@ def bind(
         output=output,
         g13=g13,
         g2=g2,
-        s13_exc=s13_exc,
-        s13_slab_offsets=s13_slab_offsets,
-        s2_exc=s2_exc,
-        s2_slab_offsets=s2_slab_offsets,
     )
 
 

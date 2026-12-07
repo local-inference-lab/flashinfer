@@ -14,16 +14,12 @@ from cutlass._mlir import ir
 from cutlass._mlir.dialects import llvm
 from cutlass.cutlass_dsl import T, dsl_user_op
 
-from b12x._lib.intrinsics.atomics import ld_shared_u32, st_shared_u32
+from b12x._lib.intrinsics.atomics import st_shared_u32
 from b12x._lib.intrinsics.math import div_rn_f32, fabs_f32
 from b12x._lib.intrinsics.memory import (
-    create_l2_evict_first_policy,
     get_ptr_as_int64,
     ld_global_nc_u32,
-    ld_global_nc_v2_u32,
-    ld_global_nc_v4_u32,
     st_shared_u8,
-    st_shared_v4_u32,
 )
 
 FP32_MAX = 3.4028234663852886e38

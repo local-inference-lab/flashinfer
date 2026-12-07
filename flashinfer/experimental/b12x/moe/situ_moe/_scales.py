@@ -36,6 +36,10 @@ def _validate_csf_geometry(num_experts: int, rows: int, cols: int, *, name: str)
         )
     if rows % 16 != 0:
         raise ValueError(f"{name}: CSF rows must be a multiple of 16, got {rows}")
+    if cols % 2 != 0:
+        raise ValueError(
+            f"{name}: CSF cols must be even (2 nibbles per packed byte), got {cols}"
+        )
     if rows * cols > _CSF_MAX_FLAT_ELEMENTS:
         raise ValueError(
             f"{name}: CSF 24-bit flat position limit exceeded ({rows} * {cols} > {_CSF_MAX_FLAT_ELEMENTS})"
@@ -73,6 +77,10 @@ def _validate_csf_slab_ranges(
         )
     _validate_packed_aligned(f"{name}_exc", exc, 4)
     _validate_packed_aligned(f"{name}_slab_offsets", slab_offsets, 4)
+    if exc.device.type == "cuda" and torch.cuda.is_current_stream_capturing():
+        raise RuntimeError(
+            f"{name}: CSF scales must be prepared before CUDA graph capture"
+        )
 
     num_exc = int(exc.numel())
     offs_i64 = slab_offsets.to(torch.int64)
@@ -134,6 +142,10 @@ def partition_csf_slab_offsets(
     if starts.numel() != num_experts + 1:
         raise ValueError(
             f"CSF starts must have length {num_experts + 1}, got {starts.numel()}"
+        )
+    if exceptions.device.type == "cuda" and torch.cuda.is_current_stream_capturing():
+        raise RuntimeError(
+            "partition_csf_slab_offsets must be called before CUDA graph capture"
         )
 
     total_slabs = num_experts * slabs
@@ -200,7 +212,7 @@ class PreparedCsfScales:
         slabs = _validate_csf_geometry(
             self.num_experts, self.rows, self.cols, name="PreparedCsfScales"
         )
-        expected_fixed = (self.num_experts, slabs, 16 * (1 + (self.cols * 4 + 7) // 8))
+        expected_fixed = (self.num_experts, slabs, 16 * (1 + self.cols // 2))
         if (
             not isinstance(self.fixed, torch.Tensor)
             or self.fixed.dtype != torch.uint8
@@ -211,6 +223,12 @@ class PreparedCsfScales:
                 f"got {getattr(self.fixed, 'dtype', type(self.fixed))} {getattr(self.fixed, 'shape', None)}"
             )
         _validate_packed_aligned("PreparedCsfScales.fixed", self.fixed, 16)
+        if not isinstance(self.exceptions, torch.Tensor) or not isinstance(
+            self.slab_offsets, torch.Tensor
+        ):
+            raise TypeError(
+                "PreparedCsfScales.exceptions and slab_offsets must be torch.Tensor"
+            )
         if self.exceptions.device != self.fixed.device or self.slab_offsets.device != self.fixed.device:
             raise ValueError("PreparedCsfScales tensors must all reside on the same device")
         _validate_csf_slab_ranges(
@@ -280,6 +298,12 @@ def _validate_e8m0_grid(
     sf_block: int = 32,
 ) -> torch.Tensor:
     """Reuse b12x's canonical UE8M0 finite-grid validator (with CUTLASS-free fallback)."""
+    if not isinstance(grid, torch.Tensor):
+        raise TypeError(f"{name} must be a torch.Tensor")
+    if grid.device.type == "cuda" and torch.cuda.is_current_stream_capturing():
+        raise RuntimeError(
+            f"{name}: MXFP8 scales must be prepared before CUDA graph capture"
+        )
     try:
         from b12x._lib.intrinsics.reference import validate_e8m0_scale_grid
     except ImportError:

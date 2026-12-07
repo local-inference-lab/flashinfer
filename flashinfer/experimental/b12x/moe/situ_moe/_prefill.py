@@ -596,66 +596,42 @@ class SituPrefillNVFP4Kernel:
                 fixed_base_ptr = get_ptr_as_int64(
                     mS, Int64(first_slab_idx) * Int64(slab_bytes)
                 )
-                if const_expr(half_cols % 4 == 0):
-                    # 4x vectorized u32 CSF decode: 1 u32 load (4 packed bytes) -> 8 scales -> 2 u32 SMEM stores.
-                    words_per_row: cutlass.Constexpr = half_cols // 4
-                    words_per_tile: cutlass.Constexpr = self.tile_n * words_per_row
-                    iters_csf: cutlass.Constexpr = (
-                        words_per_tile + self.threads - 1
-                    ) // self.threads
-                    for it in cutlass.range_constexpr(iters_csf):
-                        idx = tid + Int32(it * self.threads)
-                        if idx < Int32(words_per_tile):
-                            local_slab = idx // Int32(16 * words_per_row)
-                            rem = idx - local_slab * Int32(16 * words_per_row)
-                            local_row = rem // Int32(words_per_row)
-                            word_col = rem - local_row * Int32(words_per_row)
-                            sp = fixed_base_ptr + Int64(local_slab) * Int64(slab_bytes)
-                            base_u8 = ld_global_nc_u8(sp + Int64(local_row))
-                            p = ld_global_nc_u32(
-                                sp
-                                + Int64(16)
-                                + Int64(local_row * half_cols + word_col * Int32(4))
-                            )
-                            b0 = (base_u8 + (p & Uint32(0xF))) & Uint32(0xFF)
-                            b1 = (base_u8 + ((p >> Uint32(4)) & Uint32(0xF))) & Uint32(0xFF)
-                            b2 = (base_u8 + ((p >> Uint32(8)) & Uint32(0xF))) & Uint32(0xFF)
-                            b3 = (base_u8 + ((p >> Uint32(12)) & Uint32(0xF))) & Uint32(0xFF)
-                            b4 = (base_u8 + ((p >> Uint32(16)) & Uint32(0xF))) & Uint32(0xFF)
-                            b5 = (base_u8 + ((p >> Uint32(20)) & Uint32(0xF))) & Uint32(0xFF)
-                            b6 = (base_u8 + ((p >> Uint32(24)) & Uint32(0xF))) & Uint32(0xFF)
-                            b7 = (base_u8 + ((p >> Uint32(28)) & Uint32(0xF))) & Uint32(0xFF)
-                            w0 = b0 | (b1 << Uint32(8)) | (b2 << Uint32(16)) | (b3 << Uint32(24))
-                            w1 = b4 | (b5 << Uint32(8)) | (b6 << Uint32(16)) | (b7 << Uint32(24))
-                            dst_off = (local_slab * Int32(16) + local_row) * Int32(
-                                self.k_blocks
-                            ) + word_col * Int32(8)
-                            st_shared_u32(s_csf_sfb + dst_off, w0)
-                            st_shared_u32(s_csf_sfb + dst_off + Int32(4), w1)
-                else:
-                    pairs_per_tile: cutlass.Constexpr = self.tile_n * half_cols
-                    iters_csf: cutlass.Constexpr = (
-                        pairs_per_tile + self.threads - 1
-                    ) // self.threads
-                    for it in cutlass.range_constexpr(iters_csf):
-                        idx = tid + Int32(it * self.threads)
-                        if idx < Int32(pairs_per_tile):
-                            local_slab = idx // Int32(16 * half_cols)
-                            rem = idx - local_slab * Int32(16 * half_cols)
-                            local_row = rem // Int32(half_cols)
-                            pair_col = rem - local_row * Int32(half_cols)
-                            sp = fixed_base_ptr + Int64(local_slab) * Int64(slab_bytes)
-                            base_u8 = ld_global_nc_u8(sp + Int64(local_row))
-                            packed = ld_global_nc_u8(sp + Int64(16 + rem))
-                            lo = (base_u8 + (packed & Uint32(0xF))) & Uint32(0xFF)
-                            hi = (base_u8 + ((packed >> Uint32(4)) & Uint32(0xF))) & Uint32(
-                                0xFF
-                            )
-                            dst_off = (local_slab * Int32(16) + local_row) * Int32(
-                                self.k_blocks
-                            ) + pair_col * Int32(2)
-                            st_shared_u8(s_csf_sfb + dst_off, lo.to(Uint8))
-                            st_shared_u8(s_csf_sfb + dst_off + Int32(1), hi.to(Uint8))
+                # 4x vectorized u32 CSF decode (k_dim % 128 == 0 => half_cols % 4 == 0):
+                # 1 u32 load (4 packed bytes) -> 8 scales -> 2 u32 SMEM stores.
+                words_per_row: cutlass.Constexpr = half_cols // 4
+                words_per_tile: cutlass.Constexpr = self.tile_n * words_per_row
+                iters_csf: cutlass.Constexpr = (
+                    words_per_tile + self.threads - 1
+                ) // self.threads
+                for it in cutlass.range_constexpr(iters_csf):
+                    idx = tid + Int32(it * self.threads)
+                    if idx < Int32(words_per_tile):
+                        local_slab = idx // Int32(16 * words_per_row)
+                        rem = idx - local_slab * Int32(16 * words_per_row)
+                        local_row = rem // Int32(words_per_row)
+                        word_col = rem - local_row * Int32(words_per_row)
+                        sp = fixed_base_ptr + Int64(local_slab) * Int64(slab_bytes)
+                        base_u8 = ld_global_nc_u8(sp + Int64(local_row))
+                        p = ld_global_nc_u32(
+                            sp
+                            + Int64(16)
+                            + Int64(local_row * half_cols + word_col * Int32(4))
+                        )
+                        b0 = (base_u8 + (p & Uint32(0xF))) & Uint32(0xFF)
+                        b1 = (base_u8 + ((p >> Uint32(4)) & Uint32(0xF))) & Uint32(0xFF)
+                        b2 = (base_u8 + ((p >> Uint32(8)) & Uint32(0xF))) & Uint32(0xFF)
+                        b3 = (base_u8 + ((p >> Uint32(12)) & Uint32(0xF))) & Uint32(0xFF)
+                        b4 = (base_u8 + ((p >> Uint32(16)) & Uint32(0xF))) & Uint32(0xFF)
+                        b5 = (base_u8 + ((p >> Uint32(20)) & Uint32(0xF))) & Uint32(0xFF)
+                        b6 = (base_u8 + ((p >> Uint32(24)) & Uint32(0xF))) & Uint32(0xFF)
+                        b7 = (base_u8 + ((p >> Uint32(28)) & Uint32(0xF))) & Uint32(0xFF)
+                        w0 = b0 | (b1 << Uint32(8)) | (b2 << Uint32(16)) | (b3 << Uint32(24))
+                        w1 = b4 | (b5 << Uint32(8)) | (b6 << Uint32(16)) | (b7 << Uint32(24))
+                        dst_off = (local_slab * Int32(16) + local_row) * Int32(
+                            self.k_blocks
+                        ) + word_col * Int32(8)
+                        st_shared_u32(s_csf_sfb + dst_off, w0)
+                        st_shared_u32(s_csf_sfb + dst_off + Int32(4), w1)
                 cute.arch.barrier()
 
                 exc_len = Int32(mExc.shape[0])

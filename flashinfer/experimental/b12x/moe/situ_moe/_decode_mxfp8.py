@@ -19,11 +19,14 @@ import cutlass.cute as cute
 from cutlass import Float32, Int32, Int64, Uint32, const_expr
 
 from b12x._lib.intrinsics.atomics import ld_shared_u32, st_shared_u32
-from b12x._lib.intrinsics.memory import get_ptr_as_int64, shared_ptr_to_u32
+from b12x._lib.intrinsics.memory import (
+    get_ptr_as_int64,
+    ld_global_nc_v2_u32,
+    shared_ptr_to_u32,
+)
 
 from ._math import (
     e4m3x4_dot_f32,
-    ld_global_nc_v2_u32,
     shfl_idx_f32,
     shfl_xor_f32,
     situ_activate_f32,
