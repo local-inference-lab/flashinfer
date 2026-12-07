@@ -16,6 +16,7 @@ storage:
 
 from __future__ import annotations
 
+import contextlib
 from dataclasses import dataclass
 import os
 
@@ -204,6 +205,7 @@ class Exl3McgMxfp8Launches:
     tile_m: int = EXL3_MCG_MXFP8_TILE_M
     mac: int = 48
     reserve_sms: int = 0
+    fast_math: bool = False
 
 
 @dataclass
@@ -262,7 +264,7 @@ def _ctrl_layout(
     rows_padded: int,
     max_tasks: int,
     phys_tiles: int,
-) -> tuple[int, dict[str, tuple[int, int, torch.dtype]]]:
+) -> tuple[int, int, dict[str, tuple[int, int, torch.dtype]]]:
     off = 0
     fields: dict[str, tuple[int, int, torch.dtype]] = {}
 
@@ -297,9 +299,12 @@ def _ctrl_layout(
     _add("row_counts", num_experts, torch.int32)
     _add("expert_write_rows", num_experts, torch.int32)
     _add("expert_tile_base", num_experts + 1, torch.int32)
+    # Write-before-read routing arrays sit after the zeroed barrier/queue prefix
+    # so per-launch resets avoid clearing 256+ KiB of overwritten token arrays.
+    zero_bytes = align_up(off, 16)
     _add("token_map", rows_padded, torch.int32)
     _add("token_weights", rows_padded, torch.float32)
-    return align_up(off, _ALIGN), fields
+    return align_up(off, _ALIGN), zero_bytes, fields
 
 
 def exl3_mcg_mxfp8_scratch_nbytes(
@@ -318,7 +323,7 @@ def exl3_mcg_mxfp8_scratch_nbytes(
         intermediate_size=intermediate_size,
         tile_m=tile_m,
     )
-    ctrl_bytes, _ = _ctrl_layout(
+    ctrl_bytes, _zero_bytes, _ = _ctrl_layout(
         num_experts=num_experts,
         rows_padded=rows_padded,
         max_tasks=max_tasks,
@@ -354,7 +359,7 @@ def carve_exl3_mcg_mxfp8_buffers(
         intermediate_size=intermediate_size,
         tile_m=tile_m,
     )
-    ctrl_bytes, ctrl_fields = _ctrl_layout(
+    ctrl_bytes, ctrl_zero_bytes, ctrl_fields = _ctrl_layout(
         num_experts=num_experts,
         rows_padded=rows_padded,
         max_tasks=max_tasks,
@@ -390,13 +395,14 @@ def carve_exl3_mcg_mxfp8_buffers(
     packed_a = _take(int(max_tokens) * int(hidden_size))
     scale_flat = _take(int(max_tokens) * (int(hidden_size) // 8))
     intermediate_u32 = _take(inter_bytes).view(torch.int32)
-    ctrl_zero_region = _take(ctrl_bytes)
+    ctrl_region = _take(ctrl_bytes)
+    ctrl_zero_region = ctrl_region[:ctrl_zero_bytes]
     dummy = _take(64)
 
     views: dict[str, torch.Tensor] = {}
     for name, (foff, count, dtype) in ctrl_fields.items():
         es = dtype_nbytes(dtype)
-        views[name] = ctrl_zero_region[foff : foff + count * es].view(dtype)
+        views[name] = ctrl_region[foff : foff + count * es].view(dtype)
 
     return Exl3McgMxfp8Buffers(
         x_rot=x_rot,
@@ -447,139 +453,154 @@ def compile_exl3_mcg_mxfp8_prefill(
     device: torch.device,
     tile_m: int = EXL3_MCG_MXFP8_TILE_M,
     reserve_sms: int = 0,
+    fast_math: bool = False,
 ) -> Exl3McgMxfp8Launches:
     from cutlass.base_dsl.compiler import OptLevel
     from b12x.moe.fused_moe._impl import _DynamicMoEW4A8Launch
 
-    mac = effective_cooperative_sms(
-        device, reserve_sms=int(reserve_sms), stream=current_cuda_stream()
+    target_device = torch.device(device)
+    dev_ctx = (
+        torch.cuda.device(target_device)
+        if target_device.type == "cuda"
+        else contextlib.nullcontext()
     )
-    E, K, n = int(num_experts), int(hidden_size), int(intermediate_size)
-    w1_n = 2 * n
-    ids_cutlass = cutlass.Int32 if ids_dtype == torch.int32 else cutlass.Int64
-    ids_align = 4 if ids_dtype == torch.int32 else 8
+    with dev_ctx:
+        compile_stream = (
+            cuda.CUstream(int(torch.cuda.current_stream(target_device).cuda_stream))
+            if target_device.type == "cuda"
+            else current_cuda_stream()
+        )
+        mac = effective_cooperative_sms(
+            target_device, reserve_sms=int(reserve_sms), stream=compile_stream
+        )
+        E, K, n = int(num_experts), int(hidden_size), int(intermediate_size)
+        w1_n = 2 * n
+        ids_cutlass = cutlass.Int32 if ids_dtype == torch.int32 else cutlass.Int64
+        ids_align = 4 if ids_dtype == torch.int32 else 8
 
-    rot_kernel = Exl3McgInputRotationKernel(hidden_size=K)
-    rot_launcher = _InputRotLaunch(rot_kernel)
-    compiled_rot = b12x_compile(
-        rot_launcher,
-        make_ptr(cutlass.BFloat16, 16, cute.AddressSpace.gmem, assumed_align=16),
-        make_ptr(cutlass.Float16, 16, cute.AddressSpace.gmem, assumed_align=16),
-        make_ptr(cutlass.BFloat16, 16, cute.AddressSpace.gmem, assumed_align=16),
-        Int32(1),
-        current_cuda_stream(),
-        compile_spec=KernelCompileSpec.from_fields(
-            "b12x.exl3_mcg_mxfp8.input_rot", 1, ("hidden", K)
-        ),
-        dsl_compile_options=OptLevel(2),
-    )
+        rot_kernel = Exl3McgInputRotationKernel(hidden_size=K)
+        rot_launcher = _InputRotLaunch(rot_kernel)
+        compiled_rot = b12x_compile(
+            rot_launcher,
+            make_ptr(cutlass.BFloat16, 16, cute.AddressSpace.gmem, assumed_align=16),
+            make_ptr(cutlass.Float16, 16, cute.AddressSpace.gmem, assumed_align=16),
+            make_ptr(cutlass.BFloat16, 16, cute.AddressSpace.gmem, assumed_align=16),
+            Int32(1),
+            compile_stream,
+            compile_spec=KernelCompileSpec.from_fields(
+                "b12x.exl3_mcg_mxfp8.input_rot", 1, ("hidden", K)
+            ),
+            dsl_compile_options=OptLevel(2),
+        )
 
-    dyn_kernel = MoEDynamicKernelBackend(
-        16,
-        (tile_m, EXL3_MCG_MXFP8_TILE_N),
-        activation=activation,
-        quant_recipe="w4a8_trellis",
-        w4a8_repacked=True,
-        num_topk=int(top_k),
-        trellis_bits=int(fc1_bits),
-        fc2_trellis_bits=int(fc2_bits),
-        trellis_codebook="mcg",
-        trellis_intermediate_hadamard=False,
-        trellis_direct_lut=False,
-        trellis_output_svh=True,
-        trellis_broadcast_svh=bool(broadcast_svh),
-        direct_routing=False,
-        materialize_intermediate=True,
-        share_input_across_experts=True,
-    )
-    dyn_launcher = _DynamicMoEW4A8Launch(
-        dyn_kernel, k=K, n=n, w1_n=w1_n, num_topk=int(top_k)
-    )
-    weight_dtype = cutlass.Float4E2M1FN
-    fake_ptr_u8 = lambda: make_ptr(cutlass.Uint8, 16, cute.AddressSpace.gmem, assumed_align=16)
-    fake_ptr_u32 = lambda: make_ptr(cutlass.Uint32, 16, cute.AddressSpace.gmem, assumed_align=16)
-    fake_ptr_i32 = lambda: make_ptr(cutlass.Int32, 4, cute.AddressSpace.gmem, assumed_align=4)
-    fake_i32 = lambda shape: cute.runtime.make_fake_compact_tensor(cutlass.Int32, shape, assumed_align=4)
-    fake_f32 = lambda shape: cute.runtime.make_fake_compact_tensor(cutlass.Float32, shape, assumed_align=4)
-    b_w13_fake = cute.runtime.make_fake_compact_tensor(
-        weight_dtype, (w1_n, K, E), stride_order=(1, 0, 2), assumed_align=16
-    )
-    b_down_fake = cute.runtime.make_fake_compact_tensor(
-        weight_dtype, (K, n, E), stride_order=(1, 0, 2), assumed_align=16
-    )
+        dyn_kernel = MoEDynamicKernelBackend(
+            16,
+            (tile_m, EXL3_MCG_MXFP8_TILE_N),
+            activation=activation,
+            fast_math=bool(fast_math),
+            quant_recipe="w4a8_trellis",
+            w4a8_repacked=True,
+            num_topk=int(top_k),
+            trellis_bits=int(fc1_bits),
+            fc2_trellis_bits=int(fc2_bits),
+            trellis_codebook="mcg",
+            trellis_intermediate_hadamard=False,
+            trellis_direct_lut=False,
+            trellis_output_svh=True,
+            trellis_broadcast_svh=bool(broadcast_svh),
+            direct_routing=False,
+            materialize_intermediate=True,
+            share_input_across_experts=True,
+        )
+        dyn_launcher = _DynamicMoEW4A8Launch(
+            dyn_kernel, k=K, n=n, w1_n=w1_n, num_topk=int(top_k)
+        )
+        weight_dtype = cutlass.Float4E2M1FN
+        fake_ptr_u8 = lambda: make_ptr(cutlass.Uint8, 16, cute.AddressSpace.gmem, assumed_align=16)
+        fake_ptr_u32 = lambda: make_ptr(cutlass.Uint32, 16, cute.AddressSpace.gmem, assumed_align=16)
+        fake_ptr_i32 = lambda: make_ptr(cutlass.Int32, 4, cute.AddressSpace.gmem, assumed_align=4)
+        fake_i32 = lambda shape: cute.runtime.make_fake_compact_tensor(cutlass.Int32, shape, assumed_align=4)
+        fake_f32 = lambda shape: cute.runtime.make_fake_compact_tensor(cutlass.Float32, shape, assumed_align=4)
+        b_w13_fake = cute.runtime.make_fake_compact_tensor(
+            weight_dtype, (w1_n, K, E), stride_order=(1, 0, 2), assumed_align=16
+        )
+        b_down_fake = cute.runtime.make_fake_compact_tensor(
+            weight_dtype, (K, n, E), stride_order=(1, 0, 2), assumed_align=16
+        )
 
-    compiled_dyn = b12x_compile(
-        dyn_launcher,
-        make_ptr(cutlass.BFloat16, 16, cute.AddressSpace.gmem, assumed_align=16),
-        make_ptr(ids_cutlass, ids_align, cute.AddressSpace.gmem, assumed_align=ids_align),
-        make_ptr(cutlass.Float32, 4, cute.AddressSpace.gmem, assumed_align=4),
-        make_ptr(weight_dtype, 16, cute.AddressSpace.gmem, assumed_align=16),
-        make_ptr(cutlass.Float8E4M3FN, 16, cute.AddressSpace.gmem, assumed_align=16),
-        fake_ptr_u8(),
-        fake_ptr_u8(),
-        fake_ptr_u32(),
-        fake_i32((1,)),
-        fake_i32((1,)),
-        fake_i32((1,)),
-        fake_i32((1,)),
-        fake_i32((1,)),
-        fake_i32((1,)),
-        fake_i32((1,)),
-        fake_ptr_i32(),
-        fake_ptr_i32(),
-        fake_ptr_i32(),
-        fake_ptr_i32(),
-        fake_ptr_i32(),
-        fake_ptr_i32(),
-        fake_ptr_i32(),
-        b_w13_fake,
-        make_ptr(cutlass.Float8E4M3FN, 16, cute.AddressSpace.gmem, assumed_align=16),
-        b_down_fake,
-        make_ptr(cutlass.Float8E4M3FN, 16, cute.AddressSpace.gmem, assumed_align=16),
-        fake_ptr_u8(),
-        fake_ptr_u8(),
-        fake_ptr_u8(),
-        fake_ptr_u8(),
-        fake_ptr_u32(),
-        fake_ptr_u32(),
-        fake_ptr_u32(),
-        fake_ptr_u32(),
-        fake_i32((E,)),
-        fake_i32((E,)),
-        fake_i32((E + 1,)),
-        fake_f32((E,)),
-        fake_f32((E,)),
-        fake_f32((E,)),
-        fake_f32((E,)),
-        make_ptr(cutlass.BFloat16, 16, cute.AddressSpace.gmem, assumed_align=16),
-        fake_ptr_i32(),
-        make_ptr(cutlass.Float32, 16, cute.AddressSpace.gmem, assumed_align=16),
-        1,
-        1,
-        1,
-        1,
-        1,
-        1,
-        1,
-        current_cuda_stream(),
-        fake_ptr_u8(),
-        make_ptr(cutlass.Float16, 16, cute.AddressSpace.gmem, assumed_align=16),
-        compile_spec=KernelCompileSpec.from_fields(
-            "b12x.exl3_mcg_mxfp8.dynamic_moe",
+        compiled_dyn = b12x_compile(
+            dyn_launcher,
+            make_ptr(cutlass.BFloat16, 16, cute.AddressSpace.gmem, assumed_align=16),
+            make_ptr(ids_cutlass, ids_align, cute.AddressSpace.gmem, assumed_align=ids_align),
+            make_ptr(cutlass.Float32, 4, cute.AddressSpace.gmem, assumed_align=4),
+            make_ptr(weight_dtype, 16, cute.AddressSpace.gmem, assumed_align=16),
+            make_ptr(cutlass.Float8E4M3FN, 16, cute.AddressSpace.gmem, assumed_align=16),
+            fake_ptr_u8(),
+            fake_ptr_u8(),
+            fake_ptr_u32(),
+            fake_i32((1,)),
+            fake_i32((1,)),
+            fake_i32((1,)),
+            fake_i32((1,)),
+            fake_i32((1,)),
+            fake_i32((1,)),
+            fake_i32((1,)),
+            fake_ptr_i32(),
+            fake_ptr_i32(),
+            fake_ptr_i32(),
+            fake_ptr_i32(),
+            fake_ptr_i32(),
+            fake_ptr_i32(),
+            fake_ptr_i32(),
+            b_w13_fake,
+            make_ptr(cutlass.Float8E4M3FN, 16, cute.AddressSpace.gmem, assumed_align=16),
+            b_down_fake,
+            make_ptr(cutlass.Float8E4M3FN, 16, cute.AddressSpace.gmem, assumed_align=16),
+            fake_ptr_u8(),
+            fake_ptr_u8(),
+            fake_ptr_u8(),
+            fake_ptr_u8(),
+            fake_ptr_u32(),
+            fake_ptr_u32(),
+            fake_ptr_u32(),
+            fake_ptr_u32(),
+            fake_i32((E,)),
+            fake_i32((E,)),
+            fake_i32((E + 1,)),
+            fake_f32((E,)),
+            fake_f32((E,)),
+            fake_f32((E,)),
+            fake_f32((E,)),
+            make_ptr(cutlass.BFloat16, 16, cute.AddressSpace.gmem, assumed_align=16),
+            fake_ptr_i32(),
+            make_ptr(cutlass.Float32, 16, cute.AddressSpace.gmem, assumed_align=16),
             1,
-            ("tile_m", tile_m),
-            ("fc1_bits", int(fc1_bits)),
-            ("fc2_bits", int(fc2_bits)),
-            ("activation", str(activation)),
-            ("broadcast_svh", int(bool(broadcast_svh))),
-            ("ids_i64", int(ids_dtype == torch.int64)),
-            ("experts", E),
-            ("hidden", K),
-            ("intermediate", n),
-            ("top_k", int(top_k)),
-        ),
-        dsl_compile_options=OptLevel(2),
-    )
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            compile_stream,
+            fake_ptr_u8(),
+            make_ptr(cutlass.Float16, 16, cute.AddressSpace.gmem, assumed_align=16),
+            compile_spec=KernelCompileSpec.from_fields(
+                "b12x.exl3_mcg_mxfp8.dynamic_moe",
+                1,
+                ("tile_m", tile_m),
+                ("fc1_bits", int(fc1_bits)),
+                ("fc2_bits", int(fc2_bits)),
+                ("activation", str(activation)),
+                ("fast_math", int(bool(fast_math))),
+                ("broadcast_svh", int(bool(broadcast_svh))),
+                ("ids_i64", int(ids_dtype == torch.int64)),
+                ("experts", E),
+                ("hidden", K),
+                ("intermediate", n),
+                ("top_k", int(top_k)),
+            ),
+            dsl_compile_options=OptLevel(2),
+        )
 
     launches = Exl3McgMxfp8Launches(
         input_rot=compiled_rot,
@@ -596,6 +617,7 @@ def compile_exl3_mcg_mxfp8_prefill(
         tile_m=int(tile_m),
         mac=mac,
         reserve_sms=int(reserve_sms),
+        fast_math=bool(fast_math),
     )
     return launches
 
@@ -611,6 +633,7 @@ def compile_exl3_mcg_mxfp8_matrix(
     activation: str,
     device: torch.device,
     reserve_sms: int = 0,
+    fast_math: bool = False,
 ) -> tuple[tuple[torch.dtype, bool, Exl3McgMxfp8Launches], ...]:
     return tuple(
         (
@@ -628,6 +651,7 @@ def compile_exl3_mcg_mxfp8_matrix(
                 ids_dtype=ids_dtype,
                 device=device,
                 reserve_sms=reserve_sms,
+                fast_math=fast_math,
             ),
         )
         for ids_dtype in (torch.int32, torch.int64)
@@ -640,8 +664,15 @@ def _resolve_stream(
     device: torch.device,
 ) -> tuple[cuda.CUstream, torch.cuda.Stream | None]:
     if stream is None:
+        if device.type == "cuda":
+            cur = torch.cuda.current_stream(device)
+            return cuda.CUstream(int(cur.cuda_stream)), cur
         return current_cuda_stream(), None
     if isinstance(stream, torch.cuda.Stream):
+        if device.type == "cuda" and stream.device != device:
+            raise ValueError(
+                f"EXL3 MCG MXFP8 explicit stream device {stream.device} != input device {device}"
+            )
         raw = int(stream.cuda_stream)
         return cuda.CUstream(raw), stream
     raw = int(stream)
@@ -649,7 +680,7 @@ def _resolve_stream(
     if device.type == "cuda":
         cur = torch.cuda.current_stream(device)
         if raw == int(cur.cuda_stream):
-            return cu_stream, None
+            return cu_stream, cur
     return cu_stream, torch.cuda.ExternalStream(raw, device=device)
 
 
@@ -716,6 +747,31 @@ def run_exl3_mcg_mxfp8_prefill(
         raise ValueError(
             f"EXL3 MCG MXFP8 topk_weights must be contiguous aligned float32[{routed_rows}] on {x.device}"
         )
+    expected_w13_u32 = (
+        launches.num_experts
+        * 2
+        * (launches.hidden_size // 16)
+        * (launches.intermediate_size // 16)
+        * 8
+        * launches.fc1_bits
+    )
+    expected_w2_u32 = (
+        launches.num_experts
+        * (launches.intermediate_size // 16)
+        * (launches.hidden_size // 16)
+        * 8
+        * launches.fc2_bits
+    )
+    if int(w13_flat.numel()) != expected_w13_u32:
+        raise ValueError(
+            f"EXL3 MCG MXFP8 w13 payload has {w13_flat.numel()} i32 words, "
+            f"expected {expected_w13_u32} for fc1_bits={launches.fc1_bits}"
+        )
+    if int(w2_flat.numel()) != expected_w2_u32:
+        raise ValueError(
+            f"EXL3 MCG MXFP8 w2 payload has {w2_flat.numel()} i32 words, "
+            f"expected {expected_w2_u32} for fc2_bits={launches.fc2_bits}"
+        )
     cu_stream, torch_stream = _resolve_stream(stream, x.device)
     active_mac = effective_cooperative_sms(
         x.device,
@@ -727,80 +783,86 @@ def run_exl3_mcg_mxfp8_prefill(
     def _gptr(dtype, t, align=16):
         return make_ptr(dtype, t.data_ptr(), cute.AddressSpace.gmem, assumed_align=align)
 
-    # Reset aliased arena control/barrier scalars & queues on the executing stream (CUDA-graph safe).
-    if torch_stream is None:
-        buffers.ctrl_zero_region.zero_()
-    else:
-        with torch.cuda.stream(torch_stream):
+    dev_ctx = (
+        torch.cuda.device(x.device)
+        if x.device.type == "cuda"
+        else contextlib.nullcontext()
+    )
+    with dev_ctx:
+        # Reset aliased arena control/barrier scalars & queues on the executing stream (CUDA-graph safe).
+        if torch_stream is None:
             buffers.ctrl_zero_region.zero_()
+        else:
+            with torch.cuda.stream(torch_stream):
+                buffers.ctrl_zero_region.zero_()
 
-    # 1. Input boundary: H128(fp16(x) * gate_suh) -> x_rot [M, H] bf16
-    launches.input_rot(
-        _gptr(cutlass.BFloat16, x),
-        _gptr(cutlass.Float16, gate_suh),
-        _gptr(cutlass.BFloat16, buffers.x_rot),
-        m,
-        cu_stream,
-    )
+        # 1. Input boundary: H128(fp16(x) * gate_suh) -> x_rot [M, H] bf16
+        launches.input_rot(
+            _gptr(cutlass.BFloat16, x),
+            _gptr(cutlass.Float16, gate_suh),
+            _gptr(cutlass.BFloat16, buffers.x_rot),
+            m,
+            cu_stream,
+        )
 
-    # 2. Route + MXFP8-A quant + Phase1 (FC1 + H128 + SiTU + H128 + MXFP8) + Phase2 (FC2 + H128*down_svh + scatter).
-    # The dynamic frontend clears scatter_output[:m] itself before atomic accumulation.
-    scatter_bf16 = output[:m]
-    weight_dtype = cutlass.Float4E2M1FN
-    launches.dynamic_moe(
-        _gptr(cutlass.BFloat16, buffers.x_rot),
-        _gptr(ids_cutlass, topk_ids, ids_align),
-        _gptr(cutlass.Float32, topk_weights, 4),
-        _gptr(weight_dtype, buffers.packed_a),
-        _gptr(cutlass.Float8E4M3FN, buffers.scale_flat),
-        _gptr(cutlass.Uint8, buffers.packed_a),
-        _gptr(cutlass.Uint8, buffers.scale_flat),
-        _gptr(cutlass.Uint32, buffers.intermediate_u32),
-        buffers.barrier_count,
-        buffers.barrier_epoch,
-        buffers.pair_head,
-        buffers.producers_done,
-        buffers.all_pub,
-        buffers.task_head,
-        buffers.task_tail,
-        _gptr(cutlass.Int32, buffers.task_ready, 4),
-        _gptr(cutlass.Int32, buffers.task_expert, 4),
-        _gptr(cutlass.Int32, buffers.task_m_tile, 4),
-        _gptr(cutlass.Int32, buffers.task_slice_begin, 4),
-        _gptr(cutlass.Int32, buffers.task_slice_count, 4),
-        _gptr(cutlass.Int32, buffers.task_valid_rows, 4),
-        _gptr(cutlass.Int32, buffers.tile_write_count, 4),
-        _gptr(weight_dtype, buffers.dummy_w13),
-        _gptr(cutlass.Float8E4M3FN, buffers.scale_flat),
-        _gptr(weight_dtype, buffers.dummy_w2),
-        _gptr(cutlass.Float8E4M3FN, buffers.scale_flat),
-        _gptr(cutlass.Uint8, buffers.scale_flat),
-        _gptr(cutlass.Uint8, buffers.scale_flat),
-        _gptr(cutlass.Uint8, buffers.scale_flat),
-        _gptr(cutlass.Uint8, buffers.scale_flat),
-        _gptr(cutlass.Uint32, w13_flat),
-        _gptr(cutlass.Uint32, buffers.sentinel_u32, 4),
-        _gptr(cutlass.Uint32, w2_flat),
-        _gptr(cutlass.Uint32, buffers.sentinel_u32, 4),
-        buffers.row_counts,
-        buffers.expert_write_rows,
-        buffers.expert_tile_base,
-        buffers.ones,
-        buffers.ones,
-        buffers.ones,
-        buffers.ones,
-        _gptr(cutlass.BFloat16, scatter_bf16, 4),
-        _gptr(cutlass.Int32, buffers.token_map, 4),
-        _gptr(cutlass.Float32, buffers.token_weights, 4),
-        m,
-        routed_rows,
-        m,
-        buffers.rows_padded,
-        buffers.max_tasks,
-        buffers.phys_tiles,
-        active_mac,
-        cu_stream,
-        _gptr(cutlass.Uint8, down_svh),
-        _gptr(cutlass.Float16, intermediate_rotations),
-    )
+        # 2. Route + MXFP8-A quant + Phase1 (FC1 + H128 + SiTU + H128 + MXFP8) + Phase2 (FC2 + H128*down_svh + scatter).
+        # The dynamic frontend clears scatter_output[:m] itself before atomic accumulation.
+        scatter_bf16 = output[:m]
+        weight_dtype = cutlass.Float4E2M1FN
+        launches.dynamic_moe(
+            _gptr(cutlass.BFloat16, buffers.x_rot),
+            _gptr(ids_cutlass, topk_ids, ids_align),
+            _gptr(cutlass.Float32, topk_weights, 4),
+            _gptr(weight_dtype, buffers.packed_a),
+            _gptr(cutlass.Float8E4M3FN, buffers.scale_flat),
+            _gptr(cutlass.Uint8, buffers.packed_a),
+            _gptr(cutlass.Uint8, buffers.scale_flat),
+            _gptr(cutlass.Uint32, buffers.intermediate_u32),
+            buffers.barrier_count,
+            buffers.barrier_epoch,
+            buffers.pair_head,
+            buffers.producers_done,
+            buffers.all_pub,
+            buffers.task_head,
+            buffers.task_tail,
+            _gptr(cutlass.Int32, buffers.task_ready, 4),
+            _gptr(cutlass.Int32, buffers.task_expert, 4),
+            _gptr(cutlass.Int32, buffers.task_m_tile, 4),
+            _gptr(cutlass.Int32, buffers.task_slice_begin, 4),
+            _gptr(cutlass.Int32, buffers.task_slice_count, 4),
+            _gptr(cutlass.Int32, buffers.task_valid_rows, 4),
+            _gptr(cutlass.Int32, buffers.tile_write_count, 4),
+            _gptr(weight_dtype, buffers.dummy_w13),
+            _gptr(cutlass.Float8E4M3FN, buffers.scale_flat),
+            _gptr(weight_dtype, buffers.dummy_w2),
+            _gptr(cutlass.Float8E4M3FN, buffers.scale_flat),
+            _gptr(cutlass.Uint8, buffers.scale_flat),
+            _gptr(cutlass.Uint8, buffers.scale_flat),
+            _gptr(cutlass.Uint8, buffers.scale_flat),
+            _gptr(cutlass.Uint8, buffers.scale_flat),
+            _gptr(cutlass.Uint32, w13_flat),
+            _gptr(cutlass.Uint32, buffers.sentinel_u32, 4),
+            _gptr(cutlass.Uint32, w2_flat),
+            _gptr(cutlass.Uint32, buffers.sentinel_u32, 4),
+            buffers.row_counts,
+            buffers.expert_write_rows,
+            buffers.expert_tile_base,
+            buffers.ones,
+            buffers.ones,
+            buffers.ones,
+            buffers.ones,
+            _gptr(cutlass.BFloat16, scatter_bf16, 4),
+            _gptr(cutlass.Int32, buffers.token_map, 4),
+            _gptr(cutlass.Float32, buffers.token_weights, 4),
+            m,
+            routed_rows,
+            m,
+            buffers.rows_padded,
+            buffers.max_tasks,
+            buffers.phys_tiles,
+            active_mac,
+            cu_stream,
+            _gptr(cutlass.Uint8, down_svh),
+            _gptr(cutlass.Float16, intermediate_rotations),
+        )
     return output

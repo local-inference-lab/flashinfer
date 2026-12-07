@@ -1199,6 +1199,24 @@ class TPMoEScratchPlan:
         if (
             self._exl3_mcg_mxfp8_launches
             and int(a.shape[0]) >= 256
+            and self.caps.exl3_mcg_mxfp8_cap_w4a16
+            and (
+                route_expert_map is not None
+                or output_expert_map is not None
+                or activation_amax is not None
+                or output is None
+                or output.dtype != torch.bfloat16
+            )
+        ):
+            raise ValueError(
+                "exl3_mcg_mxfp8_cap_w4a16=True caps W4A16 fallback at 255 tokens and "
+                "requires a caller-owned bfloat16 output tensor with unmapped routing "
+                "and no activation_amax for M >= 256; disable exl3_mcg_mxfp8_cap_w4a16 "
+                "to retain full W4A16 fallback capacity"
+            )
+        if (
+            self._exl3_mcg_mxfp8_launches
+            and int(a.shape[0]) >= 256
             and route_expert_map is None
             and output_expert_map is None
             and activation_amax is None
@@ -1313,6 +1331,49 @@ class TPMoEScratchPlan:
                     None,
                 )
                 if _mcg_launch is not None:
+                    _prep_fc1_bits = int(getattr(_prepared_mcg, "trellis_bits", _mcg_launch.fc1_bits))
+                    _prep_fc2_bits = int(
+                        getattr(_prepared_mcg, "fc2_trellis_bits", _prep_fc1_bits)
+                    )
+                    if (
+                        _prep_fc1_bits != _mcg_launch.fc1_bits
+                        or _prep_fc2_bits != _mcg_launch.fc2_bits
+                    ):
+                        raise ValueError(
+                            "EXL3 MCG MXFP8 prepared weights bitrates "
+                            f"(fc1={_prep_fc1_bits}, fc2={_prep_fc2_bits}) do not match "
+                            f"compiled launch (fc1={_mcg_launch.fc1_bits}, "
+                            f"fc2={_mcg_launch.fc2_bits})"
+                        )
+                    _expected_w13_u32 = (
+                        _mcg_launch.num_experts
+                        * 2
+                        * (_mcg_launch.hidden_size // 16)
+                        * (_mcg_launch.intermediate_size // 16)
+                        * 8
+                        * _mcg_launch.fc1_bits
+                    )
+                    _expected_w2_u32 = (
+                        _mcg_launch.num_experts
+                        * (_mcg_launch.intermediate_size // 16)
+                        * (_mcg_launch.hidden_size // 16)
+                        * 8
+                        * _mcg_launch.fc2_bits
+                    )
+                    if (
+                        int(_prepared_mcg.w13.view(torch.int32).numel()) != _expected_w13_u32
+                        or int(_prepared_mcg.w2.view(torch.int32).numel()) != _expected_w2_u32
+                    ):
+                        raise ValueError(
+                            "EXL3 MCG MXFP8 physical weight payload sizes do not match "
+                            f"compiled bitrates (fc1={_mcg_launch.fc1_bits}, "
+                            f"fc2={_mcg_launch.fc2_bits})"
+                        )
+                    _resolved_fast_math = bool(self.caps.w4a16_fast_math)
+                    if fast_math is not None and bool(fast_math) != _resolved_fast_math:
+                        raise ValueError(
+                            "EXL3 MCG MXFP8 fast_math differs from the prepared numerical contract"
+                        )
                     _cap_m = max(int(self.caps.max_tokens), _m)
                     _mcg_bufs = carve_exl3_mcg_mxfp8_buffers(
                         scratch_storage,
@@ -1340,7 +1401,7 @@ class TPMoEScratchPlan:
                         execution_plan=self.launch_plan,
                         output=output[:_m],
                         input_scales_static=bool(input_scales_static),
-                        fast_math=True,
+                        fast_math=_resolved_fast_math,
                         quant_mode="w4a16",
                         decode_config=self.caps.decode_config,
                         routed_rows_capacity=_cp.routed_rows,
@@ -7972,11 +8033,20 @@ def prepare_b12x_fp4_moe_weights(
                 f"exl3 manifest codebook {manifest.codebook!r} does not match "
                 f"the plan's trellis_codebook {plan.trellis_codebook!r}"
             )
-        if manifest.rates.bits is not None and manifest.rates.bits != plan.trellis_bits:
-            raise ValueError(
-                f"exl3 manifest declares bits={manifest.rates.bits}; the plan "
-                f"declares trellis_bits={plan.trellis_bits}"
-            )
+        if manifest.rates.bits is not None:
+            if manifest.rates.bits != plan.trellis_bits:
+                raise ValueError(
+                    f"exl3 manifest declares bits={manifest.rates.bits}; the plan "
+                    f"declares trellis_bits={plan.trellis_bits}"
+                )
+            if (
+                plan.fc2_trellis_bits is not None
+                and manifest.rates.bits != plan.fc2_trellis_bits
+            ):
+                raise ValueError(
+                    f"exl3 manifest declares bits={manifest.rates.bits}; the plan "
+                    f"declares fc2_trellis_bits={plan.fc2_trellis_bits}"
+                )
         if manifest.rates.structure != (plan.trellis_rate_granularity or "uniform"):
             raise ValueError(
                 "exl3 manifest rate structure "
@@ -8379,6 +8449,24 @@ def prepare_b12x_trellis_v2_weights(
                 "NativeTrellisWeights does not carry intermediate_hadamard sign data; "
                 "use TrellisWeights for intermediate_hadamard plans"
             )
+        if (
+            (plan.trellis_rate_granularity or "uniform") != "uniform"
+            or plan.trellis_pair_kinds is not None
+        ):
+            raise ValueError(
+                "NativeTrellisWeights requires a uniform-rate trellis plan; "
+                "use TrellisWeights for projection-mixed plans"
+            )
+        # NativeTrellisWeights binds the full-rotation W4A16/MXFP8 path whose
+        # internal rotation arithmetic is always FP16 (even when public I/O is BF16).
+        native_params_dtype = (
+            rotation_dtype if rotation_dtype is not None else torch.float16
+        )
+        if native_params_dtype != torch.float16:
+            raise TypeError(
+                "NativeTrellisWeights full-rotation preparation requires fp16 "
+                f"internal precision, got {native_params_dtype}"
+            )
         from b12x.moe._shared.kernels.w4a16.prepare import (
             prepare_trellis256_moe_weights,
         )
@@ -8394,7 +8482,7 @@ def prepare_b12x_trellis_v2_weights(
             fc1_tile_n=tile_config[1],
             fc2_tile_n=tile_config[3],
             device=device,
-            params_dtype=rotation_dtype or params_dtype,
+            params_dtype=native_params_dtype,
             w13_layout="trellis_t256_proj",
             trellis_bits=plan.trellis_bits,
             fc2_trellis_bits=plan.fc2_trellis_bits,
@@ -11294,6 +11382,7 @@ def plan_tp_moe_scratch(
                 activation=launch_plan.activation,
                 device=core_workspace_plan.device,
                 reserve_sms=caps.reserve_sms,
+                fast_math=bool(caps.w4a16_fast_math),
             )
         else:
             exl3_mcg_mxfp8_launches = ()

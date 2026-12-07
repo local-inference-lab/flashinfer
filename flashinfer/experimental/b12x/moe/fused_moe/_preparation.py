@@ -276,21 +276,31 @@ def _query(
     query_controls = controls
     if plan.source_format == "b12x_trellis":
         _cap_requested = bool(controls.get("exl3_mcg_mxfp8_cap_w4a16", False))
-        _prep_w4a16 = (
-            experts._impl.representation_for("w4a16")
-            if hasattr(experts._impl, "representation_for")
-            else None
-        )
-        _prepared_shared_suh = bool(
-            _prep_w4a16 is not None
-            and _prep_w4a16.gate_suh is not None
-            and _prep_w4a16.up_suh is not None
-            and _prep_w4a16.gate_suh.numel() == experts.hidden_size
-            and (
-                _prep_w4a16.up_suh.data_ptr() == _prep_w4a16.gate_suh.data_ptr()
-                or bool(getattr(_prep_w4a16.trellis, "shared_gate_up_suh", False))
+        _prepared_shared_suh = False
+        if _cap_requested:
+            _prep_w4a16 = (
+                experts._impl.representation_for("w4a16")
+                if hasattr(experts._impl, "representation_for")
+                else None
             )
-        )
+            _gate_suh = getattr(_prep_w4a16, "gate_suh", None)
+            _up_suh = getattr(_prep_w4a16, "up_suh", None)
+            _prepared_shared_suh = bool(
+                _prep_w4a16 is not None
+                and _gate_suh is not None
+                and _up_suh is not None
+                and _gate_suh.numel() == experts.hidden_size
+                and (
+                    _up_suh.data_ptr() == _gate_suh.data_ptr()
+                    or bool(
+                        getattr(
+                            getattr(_prep_w4a16, "trellis", None),
+                            "shared_gate_up_suh",
+                            False,
+                        )
+                    )
+                )
+            )
         query_controls = FrozenMapping(
             {
                 **controls.to_dict(),

@@ -383,6 +383,11 @@ class MoEWeightPreparationPlan:
             )
             _validate_trellis_codebook_bits(codebook, bits)
             _validate_trellis_codebook_bits(codebook, fc2_bits)
+            if "w4a8_mx" in self.quant_modes and fc2_bits != bits:
+                raise ValueError(
+                    "W4A8-MX trellis execution requires equal fc1 and fc2 trellis "
+                    f"bitrates (got trellis_bits={bits}, fc2_trellis_bits={fc2_bits})"
+                )
             object.__setattr__(self, "trellis_codebook", codebook)
             tile_config = self.trellis_tile_config or (64, 256, 64, 256)
             tile_config = tuple(int(value) for value in tile_config)
@@ -961,6 +966,16 @@ def plan_moe_weight_preparation(
                         "W4A8-MX trellis execution supports only "
                         "uniform-rate profiles; mixed-rate profiles "
                         "require quant_mode='w4a16'"
+                    )
+                if (
+                    fc2_trellis_bits is not None
+                    and trellis_bits is not None
+                    and int(fc2_trellis_bits) != int(trellis_bits)
+                ):
+                    raise ValueError(
+                        "W4A8-MX trellis execution requires equal fc1 and fc2 "
+                        f"trellis bitrates (got trellis_bits={trellis_bits}, "
+                        f"fc2_trellis_bits={fc2_trellis_bits})"
                     )
                 if hidden_size % 128 != 0 or intermediate_size % 128 != 0:
                     raise ValueError(
