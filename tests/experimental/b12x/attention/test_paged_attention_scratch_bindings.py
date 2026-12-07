@@ -1304,3 +1304,139 @@ def test_mimo_v25_fp8_decode_graph_pads_large_power2_page_table_width(
         num_pages=2048,
         expect_page_table_width=16_385,
     )
+
+
+def test_msa_decode_compile_bindings_aligns_split_budget_with_runtime() -> None:
+    require_b12x()
+
+    batch, page_table_width, num_pages = 32, 32, 1024
+    device = torch.device("cuda", 0)
+    caps = B12XPagedAttentionScratchCaps(
+        device=device,
+        mode="decode",
+        dtype=torch.bfloat16,
+        kv_dtype=torch.float8_e4m3fn,
+        num_q_heads=16,
+        num_kv_heads=1,
+        head_dim_qk=128,
+        head_dim_vo=128,
+        page_size=128,
+        max_total_q=batch,
+        max_batch=batch,
+        max_page_table_width=page_table_width,
+        max_work_items=batch * 32,
+        max_partial_rows=batch * 32,
+        num_cache_pages=num_pages,
+        use_cuda_graph=True,
+        msa_block_sparse=True,
+    )
+
+    def _desc(shape: tuple[int, ...], dtype: str) -> dict[str, object]:
+        strides = []
+        stride = 1
+        for dim in reversed(shape):
+            strides.append(stride)
+            stride *= dim
+        return {
+            "shape": shape,
+            "strides": tuple(reversed(strides)),
+            "dtype": dtype,
+            "alignment": 16,
+        }
+
+    invocation = paged.invocation_from_descriptors(
+        caps,
+        operands={
+            "q": _desc((batch, 16, 128), "bfloat16"),
+            "k_cache": _desc((num_pages, 128, 1, 128), "float8_e4m3fn"),
+            "v_cache": _desc((num_pages, 128, 1, 128), "float8_e4m3fn"),
+            "output": _desc((batch, 16, 128), "bfloat16"),
+            "page_table": _desc((batch, page_table_width), "int32"),
+            "cache_seqlens": _desc((batch,), "int32"),
+            "cu_seqlens_q": _desc((batch + 1,), "int32"),
+        },
+    )
+    config = paged.GqaConfig(
+        graph_ctas_per_sm=2,
+        cta_tile_q=16,
+        query_tiles_per_request=1,
+        architecture_max_chunks_per_request=32,
+        max_chunks_per_request=32,
+        max_work_items=96,
+        max_partial_rows=128,
+        max_effective_kv_pages=page_table_width,
+        worst_page_count=page_table_width,
+        base_chunk_pages_runs=((page_table_width, 1),),
+    )
+    bindings = scratch_api.make_compile_bindings(caps, config, invocation, device)
+    assert len(bindings) > 0
+    for binding in bindings.values():
+        assert binding.scratch._plan.padded_batch_size >= batch * 32
+        assert binding.scratch._plan.padded_batch_size <= caps.max_work_items
+        assert binding.scratch.block_valid_mask.shape[0] == caps.max_work_items
+
+
+def test_msa_decode_compile_bindings_rejects_underprovisioned_work_items() -> None:
+    require_b12x()
+
+    batch, page_table_width, num_pages = 32, 32, 1024
+    device = torch.device("cuda", 0)
+    caps = B12XPagedAttentionScratchCaps(
+        device=device,
+        mode="decode",
+        dtype=torch.bfloat16,
+        kv_dtype=torch.float8_e4m3fn,
+        num_q_heads=16,
+        num_kv_heads=1,
+        head_dim_qk=128,
+        head_dim_vo=128,
+        page_size=128,
+        max_total_q=batch,
+        max_batch=batch,
+        max_page_table_width=page_table_width,
+        max_work_items=128,
+        max_partial_rows=128,
+        num_cache_pages=num_pages,
+        use_cuda_graph=True,
+        msa_block_sparse=True,
+    )
+
+    def _desc(shape: tuple[int, ...], dtype: str) -> dict[str, object]:
+        strides = []
+        stride = 1
+        for dim in reversed(shape):
+            strides.append(stride)
+            stride *= dim
+        return {
+            "shape": shape,
+            "strides": tuple(reversed(strides)),
+            "dtype": dtype,
+            "alignment": 16,
+        }
+
+    invocation = paged.invocation_from_descriptors(
+        caps,
+        operands={
+            "q": _desc((batch, 16, 128), "bfloat16"),
+            "k_cache": _desc((num_pages, 128, 1, 128), "float8_e4m3fn"),
+            "v_cache": _desc((num_pages, 128, 1, 128), "float8_e4m3fn"),
+            "output": _desc((batch, 16, 128), "bfloat16"),
+            "page_table": _desc((batch, page_table_width), "int32"),
+            "cache_seqlens": _desc((batch,), "int32"),
+            "cu_seqlens_q": _desc((batch + 1,), "int32"),
+        },
+    )
+    config = paged.GqaConfig(
+        graph_ctas_per_sm=2,
+        cta_tile_q=16,
+        query_tiles_per_request=1,
+        architecture_max_chunks_per_request=32,
+        max_chunks_per_request=32,
+        max_work_items=96,
+        max_partial_rows=128,
+        max_effective_kv_pages=page_table_width,
+        worst_page_count=page_table_width,
+        base_chunk_pages_runs=((page_table_width, 1),),
+    )
+    with pytest.raises(ValueError, match="block-valid entries"):
+        scratch_api.make_compile_bindings(caps, config, invocation, device)
