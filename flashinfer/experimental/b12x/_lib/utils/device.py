@@ -199,6 +199,32 @@ def get_active_sm_count(
     return int(get_num_sm(dev))
 
 
+def validate_reserve_sms(reserve_sms: int, *, name: str = "reserve_sms") -> int:
+    """Validate that ``reserve_sms`` is a non-negative integer (rejecting bool)."""
+    if (
+        isinstance(reserve_sms, bool)
+        or not isinstance(reserve_sms, int)
+        or reserve_sms < 0
+    ):
+        raise ValueError(f"{name} must be a non-negative integer, got {reserve_sms!r}")
+    return reserve_sms
+
+
+def validate_active_sm_count(
+    active_sm_count: int, *, name: str = "active_sm_count"
+) -> int:
+    """Validate that ``active_sm_count`` is a non-negative integer (0 = unpartitioned)."""
+    if (
+        isinstance(active_sm_count, bool)
+        or not isinstance(active_sm_count, int)
+        or active_sm_count < 0
+    ):
+        raise ValueError(
+            f"{name} must be a non-negative integer, got {active_sm_count!r}"
+        )
+    return active_sm_count
+
+
 def effective_cooperative_sms(
     device: torch.device | int | str | None,
     reserve_sms: int = 0,
@@ -207,14 +233,7 @@ def effective_cooperative_sms(
     available_sms: int | None = None,
 ) -> int:
     """Return usable SM count for a cooperative kernel after active-context partitioning and ``reserve_sms``."""
-    if (
-        isinstance(reserve_sms, bool)
-        or not isinstance(reserve_sms, int)
-        or reserve_sms < 0
-    ):
-        raise ValueError(
-            f"reserve_sms must be a non-negative integer, got {reserve_sms!r}"
-        )
+    validate_reserve_sms(reserve_sms)
     if available_sms is None:
         dev, ordinal = _normalize_cuda_device(device)
         if dev is None or ordinal is None:

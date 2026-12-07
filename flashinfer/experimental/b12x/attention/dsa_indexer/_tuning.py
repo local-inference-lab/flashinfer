@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass, field, replace
 
-from b12x._lib.utils.device import effective_cooperative_sms
+from b12x._lib.utils.device import validate_active_sm_count, validate_reserve_sms
 from b12x.preparation import DeviceIdentity, FrozenMapping
 from b12x.preparation._efficiency import (
     capture_autotune_effort,
@@ -21,6 +21,7 @@ from ._mxfp4_tuning import (
     FusedMXFP4Config,
     configuration_values,
     default_fused_config,
+    effective_device_sms,
     small_output_config,
 )
 
@@ -57,6 +58,7 @@ class DsaIndexerQuery:
     max_candidates: int = 0
     candidate_topk_blocks: int = 0
     reserve_sms: int = 0
+    active_sm_count: int = 0
     autotune_effort: str = field(default_factory=capture_autotune_effort)
 
 
@@ -99,29 +101,17 @@ def _encode_config(config: DsaIndexerConfig) -> dict[str, object]:
     return config.to_dict()
 
 
-def _effective_device_sms(query, device) -> int:
-    return effective_cooperative_sms(
-        None,
-        int(getattr(query, "reserve_sms", 0)),
-        available_sms=int(device.sm_count),
-    )
-
-
 def _validate_query(query: DsaIndexerQuery, _device: DeviceIdentity | None) -> None:
     if not isinstance(query, DsaIndexerQuery):
         raise TypeError("query must be DsaIndexerQuery")
-    if (
-        isinstance(query.reserve_sms, bool)
-        or not isinstance(query.reserve_sms, int)
-        or query.reserve_sms < 0
-    ):
-        raise ValueError("DSA reserve_sms must be a non-negative integer")
+    validate_reserve_sms(query.reserve_sms, name="DSA reserve_sms")
+    validate_active_sm_count(query.active_sm_count, name="DSA active_sm_count")
     if _device is not None:
-        effective_cooperative_sms(
-            None,
-            query.reserve_sms,
-            available_sms=int(_device.sm_count),
-        )
+        if query.active_sm_count > int(_device.sm_count):
+            raise ValueError("DSA active_sm_count exceeds device SM count")
+        effective_device_sms(query, _device)
+    elif query.active_sm_count > 0:
+        effective_device_sms(query, None)
     if query.source_layout not in ("paged", "contiguous"):
         raise ValueError("unsupported DSA source layout")
     if query.mode not in ("decode", "prefill"):
@@ -188,7 +178,7 @@ def _validate_config(query, config: DsaIndexerConfig, _device) -> None:
             raise ValueError(
                 "small-output MXFP4 requires canonical fixed geometry and neutral streaming options"
             )
-        eff_sms = _effective_device_sms(query, _device)
+        eff_sms = effective_device_sms(query, _device)
         serial = (
             config.fused_merge == "serial"
             or query.max_q_rows * fused.ctas_per_row
@@ -246,10 +236,9 @@ def _validate_config(query, config: DsaIndexerConfig, _device) -> None:
         if fused.ctas_per_row > max(1, (width + 511) // 512):
             raise ValueError("MXFP4 CTA count exceeds score tiles")
         if not query.candidate_topk_blocks:
-            from types import SimpleNamespace
             from ._mxfp4_preparation import _kernel
 
-            _kernel(query, config, SimpleNamespace(identity=_device))
+            _kernel(query, config, _device)
     elif config.mxfp4 is not None:
         raise ValueError("MXFP4 fused configuration requires the MXFP4 cache recipe")
 
@@ -293,13 +282,13 @@ def _tuning_ctas(query: DsaIndexerQuery, device: DeviceIdentity | None) -> int:
         if query.route == "paged_fused":
             raise ValueError("fused paged DSA is unavailable for this query")
         return 0
-    eff_sms = _effective_device_sms(query, device)
+    eff_sms = effective_device_sms(query, device)
     return max(1, min(query.max_page_table_width, eff_sms // max(1, query.max_q_rows)))
 
 
 def _equivalence(query, device, config):
     if query.cache_format == "mxfp4":
-        eff_sms = _effective_device_sms(query, device)
+        eff_sms = effective_device_sms(query, device)
         serial = (
             config.fused_merge == "serial"
             or query.max_q_rows * config.mxfp4.ctas_per_row
@@ -352,7 +341,7 @@ def _parameters(query, device):
         )
         from ._mxfp4_tuning import default_ctas, multiquery_ctas, multiquery_q_tile
 
-        eff_sms = _effective_device_sms(query, device)
+        eff_sms = effective_device_sms(query, device)
         width = query.max_candidates or query.max_page_table_width * query.page_size
         tiles = max(1, (width + 511) // 512)
         def_c = default_ctas(query.max_q_rows, width, eff_sms)
@@ -363,7 +352,8 @@ def _parameters(query, device):
             and width > 512
             and _explicit_request_page_table(query)
         )
-        cta_values = configuration_values(query, device)
+        all_cta_values = configuration_values(query, device, sms=eff_sms)
+        cta_values = all_cta_values
         if multiquery_only:
             mq_qt = multiquery_q_tile(
                 query.max_q_rows,
@@ -388,7 +378,7 @@ def _parameters(query, device):
         )
         configs = []
         for ctas in cta_values:
-            base = default_fused_config(query, device, ctas_per_row=ctas)
+            base = default_fused_config(query, device, ctas_per_row=ctas, sms=eff_sms)
             if query.candidate_topk_blocks or multiquery_only:
                 configs.append(FrozenMapping(base.to_dict()))
                 continue
@@ -409,7 +399,7 @@ def _parameters(query, device):
                         )
                     )
         if not query.candidate_topk_blocks and not multiquery_only:
-            base = default_fused_config(query, device)
+            base = default_fused_config(query, device, sms=eff_sms)
             variants = [
                 replace(base, mxfp4_warp_weights=not base.mxfp4_warp_weights),
                 replace(base, mxfp4_query_offset_mode=1),
@@ -486,11 +476,13 @@ def _parameters(query, device):
                         mxfp4_compact_shared=True,
                     )
                 )
-            for ctas in configuration_values(query, device):
+            for ctas in all_cta_values:
                 if eff_sms < query.max_q_rows * ctas <= eff_sms * 2:
                     variants.append(
                         replace(
-                            default_fused_config(query, device, ctas_per_row=ctas),
+                            default_fused_config(
+                                query, device, ctas_per_row=ctas, sms=eff_sms
+                            ),
                             mxfp4_threads=512,
                             mxfp4_compact_shared=True,
                             mxfp4_coop_residency=2,

@@ -387,8 +387,8 @@ def _make_paged_index_k_tma_source(
     return _assume_paged_k_tma_source_aligned(t_pages)
 
 
-def _default_dsa_persistent_ctas(device_index: int, *, reserve_sms: int = 0) -> int:
-    num_sms = int(effective_cooperative_sms(device_index, reserve_sms))
+def _default_dsa_persistent_ctas(device_index: int) -> int:
+    num_sms = int(effective_cooperative_sms(device_index))
     return max(num_sms * 4, 1)
 
 
@@ -396,11 +396,8 @@ def _resolve_dsa_persistent_ctas(
     *,
     device_index: int,
     q_rows: int,
-    reserve_sms: int = 0,
 ) -> int:
-    persistent_ctas = _default_dsa_persistent_ctas(
-        device_index, reserve_sms=reserve_sms
-    )
+    persistent_ctas = _default_dsa_persistent_ctas(device_index)
     if q_rows >= 4:
         persistent_ctas = max(persistent_ctas // 2, 1)
     return persistent_ctas
@@ -3067,11 +3064,9 @@ def _env_indexer_stream_scorer_enabled() -> bool:
     return raw.strip().lower() in {"1", "true", "on", "yes"}
 
 
-def _resolve_stream_scorer_ctas(
-    *, device_index: int, q_rows: int, reserve_sms: int = 0
-) -> int:
+def _resolve_stream_scorer_ctas(*, device_index: int, q_rows: int) -> int:
     """One wave of 1024-thread CTAs (1 CTA/SM) split evenly across rows."""
-    num_sms = int(effective_cooperative_sms(device_index, reserve_sms))
+    num_sms = int(effective_cooperative_sms(device_index))
     rows = max(1, int(q_rows))
     return max(1, (num_sms + rows - 1) // rows)
 

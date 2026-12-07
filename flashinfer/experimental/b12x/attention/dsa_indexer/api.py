@@ -9,6 +9,7 @@ from typing import Literal
 import torch
 
 from ..._lib.gating import default_is_supported
+from ..._lib.utils.device import validate_reserve_sms
 from ...preparation import FrozenMapping, Plan, require_prepared
 from . import META
 from ._glm_pool_kernels import _write_pool as write_glm_pool
@@ -86,12 +87,7 @@ class Caps:
         object.__setattr__(
             self, "candidate_topk_blocks", int(self.candidate_topk_blocks)
         )
-        if (
-            isinstance(self.reserve_sms, bool)
-            or not isinstance(self.reserve_sms, int)
-            or self.reserve_sms < 0
-        ):
-            raise ValueError("reserve_sms must be a non-negative integer")
+        validate_reserve_sms(self.reserve_sms)
         if self.cache_format == "fp8":
             if self.page_size != PAGED_INDEX_PAGE_SIZE:
                 raise ValueError(

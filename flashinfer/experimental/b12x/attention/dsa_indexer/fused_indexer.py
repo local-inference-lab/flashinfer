@@ -119,21 +119,6 @@ _THREADS_PER_CTA = 1024
 _MAX_CHUNK_ELEMENTS = 8192
 
 
-@dsl_user_op
-def _exit_thread(*, loc=None, ip=None):
-    llvm.inline_asm(
-        None,
-        [],
-        "exit;",
-        "",
-        has_side_effects=True,
-        is_align_stack=False,
-        asm_dialect=llvm.AsmDialect.AD_ATT,
-        loc=loc,
-        ip=ip,
-    )
-
-
 # Constexpr K/V-layout specialization (the ONLY contiguous-vs-paged divergence in the
 # fused kernel — everything downstream of the SMEM staging tile is shared).
 KV_LAYOUT_CONTIGUOUS_MLA = 0
@@ -894,6 +879,7 @@ def fused_indexer_workspace_nbytes(
     topk: int,
     *,
     device: torch.device | str | None = None,
+    reserve_sms: int = 0,
 ) -> int:
     if device is None:
         device = torch.device("cuda", torch.cuda.current_device())
@@ -901,25 +887,36 @@ def fused_indexer_workspace_nbytes(
     if device.type != "cuda":
         # CPU planning fallback: assume 1 CTA/group worst case.
         return max(int(num_rows), 1) * (_STATE_WORDS_PER_GROUP * 4 + int(topk) * 8)
-    launch = _resolve_fused_launch_config(int(num_rows), int(width), device)
+    launch = _resolve_fused_launch_config(
+        int(num_rows), int(width), device, reserve_sms=reserve_sms
+    )
     return _fused_indexer_state_nbytes(launch) + _fused_indexer_carry_nbytes(
         launch, int(topk)
     )
 
 
 def _fused_indexer_capacity_nbytes(
-    max_rows: int, max_width: int, topk: int, *, device: torch.device
+    max_rows: int,
+    max_width: int,
+    topk: int,
+    *,
+    device: torch.device,
+    reserve_sms: int = 0,
 ) -> int:
     max_rows = max(int(max_rows), 1)
     max_width = max(int(max_width), 1)
     if device.type != "cuda":
-        return fused_indexer_workspace_nbytes(max_rows, max_width, topk, device=device)
+        return fused_indexer_workspace_nbytes(
+            max_rows, max_width, topk, device=device, reserve_sms=reserve_sms
+        )
     # Worst case over the strides that change ctas_per_group / num_groups.
     candidate_widths = {1, max_width}
     if max_width > FUSED_MIN_WIDTH:
         candidate_widths.add(FUSED_MIN_WIDTH + 1)
     return max(
-        fused_indexer_workspace_nbytes(max_rows, w, topk, device=device)
+        fused_indexer_workspace_nbytes(
+            max_rows, w, topk, device=device, reserve_sms=reserve_sms
+        )
         for w in candidate_widths
     )
 
@@ -1010,8 +1007,11 @@ def _resolve_default_ctas_per_group(
     max_pages: int,
     device: torch.device,
     reserve_sms: int = 0,
+    available_sms: int | None = None,
 ) -> int:
-    num_sms = effective_cooperative_sms(device, reserve_sms)
+    num_sms = effective_cooperative_sms(
+        device, reserve_sms, available_sms=available_sms
+    )
     # Target a single CTA wave (rows * ctas_per_group ~ num_sms): more CTAs
     # only add last-CTA merge work + a second wave. Never split below 1 page.
     return max(1, min(int(max_pages), num_sms // max(1, int(num_rows))))
@@ -5825,7 +5825,9 @@ class DSAFusedIndexerKernel:
                                         self.vector_output_pairs,
                                         threads=self.radix_threads,
                                     )
-                                # reset the group's counters so the next launch / graph replay starts clean
+                                # Reconverge warps after the total <= topk tail before resetting
+                                # the group's counters so the next launch / graph replay starts clean.
+                                cute.arch.sync_warp()
                                 cute.arch.sync_threads()
                                 if tx == Int32(0):
                                     merge_state[output_offset] = Int32(0)
@@ -6020,6 +6022,7 @@ def run_fused_paged_indexer(
     merge_state_preinitialized: bool = False,
     output_physical_slots: bool = False,
     reserve_sms: int = 0,
+    available_sms: int | None = None,
     launcher=None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Paged fused indexer. ctas_per_group>1 splits the row's K across cooperating CTAs.
@@ -6043,13 +6046,18 @@ def run_fused_paged_indexer(
     rows = int(q_bytes.shape[0])
     dev = q_bytes.device
     max_pages = int(real_page_table.shape[1])
-    num_sms = effective_cooperative_sms(dev, reserve_sms) if dev.type == "cuda" else 1
+    num_sms = (
+        effective_cooperative_sms(dev, reserve_sms, available_sms=available_sms)
+        if dev.type == "cuda"
+        else 1
+    )
     if ctas_per_group is None:
         ctas_per_group = _resolve_default_ctas_per_group(
             num_rows=rows,
             max_pages=max_pages,
             device=dev,
             reserve_sms=reserve_sms,
+            available_sms=available_sms,
         )
     ctas_per_group = max(1, int(ctas_per_group))
     if merge_threshold is None:

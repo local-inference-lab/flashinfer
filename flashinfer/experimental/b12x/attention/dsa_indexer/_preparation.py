@@ -16,6 +16,7 @@ from b12x._lib.compile_plan import attach_programs, compile_only_launches, load_
 from b12x._lib.compiler import observe_launchers
 from b12x._lib.compile_pool import CompileJob
 from b12x._lib.program_cache import program_cache
+from b12x._lib.utils.device import get_active_sm_count, get_num_sm
 from b12x.preparation import FrozenMapping, MemoryRequirements, Plan
 from b12x.preparation.types import require_prepared
 
@@ -210,6 +211,7 @@ def _scratch_caps(query, *, device, config):
         score_mode=query.score_mode,
         num_idx_heads=query.num_idx_heads,
         reserve_sms=query.reserve_sms,
+        active_sm_count=query.active_sm_count,
     )
 
 
@@ -369,6 +371,12 @@ def _query(caps, invocation):
         raise ValueError(
             "DSA FP8 declarations require invocation_from_tensors metadata"
         )
+    active_sm_count = 0
+    if caps.device.type == "cuda":
+        active_sms = int(get_active_sm_count(caps.device))
+        physical_sms = int(get_num_sm(caps.device))
+        if active_sms < physical_sms:
+            active_sm_count = active_sms
     return DsaIndexerQuery(
         source_layout=INDEXER_SOURCE_LAYOUT_PAGED,
         mode=caps.mode,
@@ -411,7 +419,8 @@ def _query(caps, invocation):
         cache_format=caps.cache_format,
         max_candidates=caps.max_candidates,
         candidate_topk_blocks=caps.candidate_topk_blocks,
-        reserve_sms=int(getattr(caps, "reserve_sms", 0)),
+        reserve_sms=caps.reserve_sms,
+        active_sm_count=active_sm_count,
         operands=operands,
     )
 

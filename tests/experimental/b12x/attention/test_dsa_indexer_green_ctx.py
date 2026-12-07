@@ -16,12 +16,12 @@ from b12x._lib.utils.device import (
 from b12x.preparation import DeviceIdentity, FrozenMapping
 
 
-def _require_sm120() -> torch.device:
+def _require_sm12x() -> torch.device:
     if not torch.cuda.is_available():
         pytest.skip("requires CUDA")
     cap = torch.cuda.get_device_capability(0)
-    if cap != (12, 0):
-        pytest.skip(f"requires SM120, got {cap}")
+    if cap not in ((12, 0), (12, 1)):
+        pytest.skip(f"requires SM120 or SM121, got {cap}")
     return torch.device("cuda", 0)
 
 
@@ -172,10 +172,21 @@ def test_dsa_indexer_reserve_sms_validation() -> None:
         operands=FrozenMapping({}),
     )
     _validate_query(replace(base_query, reserve_sms=28), dev)
+    _validate_query(replace(base_query, active_sm_count=32, reserve_sms=4), dev)
     with pytest.raises(ValueError, match="reserve_sms"):
         _validate_query(replace(base_query, reserve_sms=-1), dev)
     with pytest.raises(ValueError, match="reserve_sms"):
         _validate_query(replace(base_query, reserve_sms=188), dev)
+    with pytest.raises(ValueError, match="reserve_sms"):
+        _validate_query(replace(base_query, active_sm_count=32, reserve_sms=32), dev)
+    for bad_active in (-1, True, False, "32"):
+        with pytest.raises(ValueError, match="active_sm_count"):
+            _validate_query(
+                replace(base_query, active_sm_count=bad_active),  # type: ignore[arg-type]
+                dev,
+            )
+    with pytest.raises(ValueError, match="active_sm_count"):
+        _validate_query(replace(base_query, active_sm_count=189), dev)
 
 
 def test_dsa_indexer_tuning_and_mxfp4_respect_reserve_sms() -> None:
@@ -281,7 +292,8 @@ def test_dsa_indexer_tuning_and_mxfp4_respect_reserve_sms() -> None:
     assert default_fused_config(reserved_query, dev).ctas_per_row <= 40
     assert 40 in configuration_values(reserved_query, dev)
 
-    # _multiquery_dense_spec must not double-subtract reserve_sms.
+    # _multiquery_dense_spec must not double-subtract reserve_sms and must agree
+    # with TUNING.default_config under partitioned active_sm_count < device.sm_count.
     mq_query = replace(
         reserved_query,
         max_q_rows=8,
@@ -298,6 +310,48 @@ def test_dsa_indexer_tuning_and_mxfp4_respect_reserve_sms() -> None:
         _multiquery_dense_spec(mq_query, mq_cfg, SimpleNamespace(identity=dev))
         is not None
     )
+
+    # Partitioned Green-Context scenario (Blocker #1 regression):
+    # max_q_rows=16, width=16384, explicit request page_table (4 requests),
+    # physical=188 SMs, active_sm_count=24 SMs (so default_ctas yields rows * ctas > 24
+    # serial=True, whereas physical=188 SMs yields serial=False).
+    green_mq_query = replace(
+        mxfp4_query,
+        max_q_rows=16,
+        max_page_table_width=256,
+        max_k_rows=16384,
+        active_sm_count=24,
+        operands=FrozenMapping(
+            {
+                "q_mxfp4": {"alignment": 16},
+                "q_scales": {"alignment": 16},
+                "page_table": {"shape": (4, 256)},
+            }
+        ),
+    )
+    green_mq_cfg = TUNING.default_config(green_mq_query, dev)
+    assert green_mq_cfg.mxfp4 is not None
+    assert green_mq_cfg.mxfp4.tile_schedule == "contiguous"
+    assert green_mq_cfg.mxfp4.mxfp4_serial_state_words == 2
+    assert (
+        _multiquery_dense_spec(
+            green_mq_query, green_mq_cfg, SimpleNamespace(identity=dev)
+        )
+        is not None
+    )
+    # _validate_config and resolve_fused_mxfp4_kwargs agree on cooperative rejection
+    # when 32 < rows * ctas <= 188.
+    green_coop_cfg = DsaIndexerConfig(
+        backend="native",
+        fused_merge=FUSED_MERGE_COOPERATIVE,
+        mxfp4=FusedMXFP4Config(ctas_per_row=4, mxfp4_aligned_q=True),
+    )
+    with pytest.raises(ValueError, match="resident capacity"):
+        _validate_config(green_mq_query, green_coop_cfg, dev)
+    with pytest.raises(ValueError, match="resident GPU wave"):
+        resolve_fused_mxfp4_kwargs(
+            green_mq_query, green_coop_cfg, SimpleNamespace(identity=dev)
+        )
 
 
 def test_dsa_indexer_sm_helpers_route_through_effective_cooperative_sms(
@@ -333,16 +387,19 @@ def test_dsa_indexer_sm_helpers_route_through_effective_cooperative_sms(
         num_rows=32, width=4096, device=dev, reserve_sms=20
     )
     assert launch_cfg.total_ctas <= 140
+    ws_full = fused_indexer.fused_indexer_workspace_nbytes(
+        64, 4096, 512, device=dev, reserve_sms=0
+    )
+    ws_reserved = fused_indexer.fused_indexer_workspace_nbytes(
+        64, 4096, 512, device=dev, reserve_sms=120
+    )
+    assert ws_reserved < ws_full
 
     # Uncached persistent/stream CTA queries reflect live SM partition changes.
     assert kernel._default_dsa_persistent_ctas(0) == 160 * 4
     active_sms["value"] = 80
     assert kernel._default_dsa_persistent_ctas(0) == 80 * 4
-    assert kernel._default_dsa_persistent_ctas(0, reserve_sms=16) == 64 * 4
-    assert (
-        kernel._resolve_stream_scorer_ctas(device_index=0, q_rows=4, reserve_sms=16)
-        == 16
-    )
+    assert kernel._resolve_stream_scorer_ctas(device_index=0, q_rows=4) == 20
 
     plan = scratch.plan_indexer_scratch(
         scratch.B12XIndexerScratchCaps(
@@ -369,7 +426,9 @@ def test_run_fused_paged_indexer_forces_serial_fallback_when_grid_exceeds_effect
     monkeypatch.setattr(
         fused_indexer,
         "effective_cooperative_sms",
-        lambda _dev, reserve_sms=0: 16 - reserve_sms,
+        lambda _dev, reserve_sms=0, *, available_sms=None: (
+            (16 if available_sms is None else available_sms) - reserve_sms
+        ),
     )
     monkeypatch.setattr(fused_indexer, "current_cuda_stream", lambda: None)
     monkeypatch.setattr(
@@ -407,7 +466,7 @@ def test_sm120_fused_indexer_sets_cuda_cooperative_launch_attribute() -> None:
     from b12x.attention.dsa_indexer import fused_indexer, mxfp4
     from tests.experimental.b12x.attention import test_fused_mxfp4 as tf
 
-    device = _require_sm120()
+    device = _require_sm12x()
     rows, heads, topk, pages = 4, 32, 512, 64
     q_fp8 = (torch.randn((rows, heads, 128), device=device) * 0.5).to(
         torch.float8_e4m3fn
@@ -471,7 +530,9 @@ def test_sm120_fused_indexer_sets_cuda_cooperative_launch_attribute() -> None:
     finally:
         cu.cuGraphDestroy(graph_serial)
 
-    # Verify MXFP4 cooperative kernel node also carries CU_LAUNCH_ATTRIBUTE_COOPERATIVE=1.
+    # Verify MXFP4 cooperative kernel node carries CU_LAUNCH_ATTRIBUTE_COOPERATIVE=1
+    # (exactly 1 cooperative node, while state reset remains non-cooperative) and
+    # serial MXFP4 carries 0 cooperative nodes.
     case = tf._case(page_size=64, gathered=False, shared=False, width=4096)
     case.args["ctas_per_row"] = 8
     case.mutate(0, case.width, "mixed")
@@ -480,9 +541,26 @@ def test_sm120_fused_indexer_sets_cuda_cooperative_launch_attribute() -> None:
     graph_mxfp4, nodes_mxfp4 = _capture_kernel_nodes(call, stream)
     try:
         coop_flags = [_kernel_node_cooperative_flag(n) for n in nodes_mxfp4]
-        assert 1 in coop_flags, f"expected cooperative MXFP4 node, got {coop_flags}"
+        assert coop_flags.count(1) == 1, (
+            f"expected exactly 1 cooperative MXFP4 node, got {coop_flags}"
+        )
     finally:
         cu.cuGraphDestroy(graph_mxfp4)
+
+    case_serial = tf._case(page_size=64, gathered=False, shared=False, width=4096)
+    case_serial.args["ctas_per_row"] = 8
+    case_serial.args["reserve_sms"] = get_num_sm(device) - 8
+    case_serial.mutate(1, case_serial.width, "mixed")
+    call_serial = mxfp4.prepare_fused_mxfp4(**case_serial.args)
+    torch.cuda.synchronize(device)
+    graph_mxfp4_serial, nodes_mxfp4_serial = _capture_kernel_nodes(call_serial, stream)
+    try:
+        serial_flags = [_kernel_node_cooperative_flag(n) for n in nodes_mxfp4_serial]
+        assert len(serial_flags) >= 1 and serial_flags.count(1) == 0, (
+            f"expected 0 cooperative MXFP4 serial nodes, got {serial_flags}"
+        )
+    finally:
+        cu.cuGraphDestroy(graph_mxfp4_serial)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
@@ -493,9 +571,12 @@ def test_sm120_fp8_and_mxfp4_fused_indexer_green_context_no_deadlock() -> None:
     from b12x.attention.dsa_indexer import fused_indexer, mxfp4
     from tests.experimental.b12x.attention import test_fused_mxfp4 as tf
 
-    device = _require_sm120()
+    device = _require_sm12x()
     total_sms = get_num_sm(device)
-    assert total_sms >= 64
+    if total_sms < 64:
+        pytest.skip(
+            f"requires >= 64 SMs to partition a 32-SM Green Context, got {total_sms}"
+        )
     streams, resources = split_device_green_ctx_by_sm_count(device, [32])
     small_stream = streams[0]
     small_sms = int(resources[0].sm.smCount)
@@ -620,9 +701,12 @@ def test_sm120_mxfp4_survives_helios_cooperative_grid_clamping_in_green_ctx(
     from b12x.attention.dsa_indexer import fused_indexer, mxfp4
     from tests.experimental.b12x.attention import test_fused_mxfp4 as tf
 
-    device = _require_sm120()
+    device = _require_sm12x()
     full_sms = get_num_sm(device)
-    assert full_sms >= 160, f"expected >=160 SMs on SM120, got {full_sms}"
+    if full_sms < 160:
+        pytest.skip(
+            f"requires >= 160 SMs to test 156-SM cooperative clamping, got {full_sms}"
+        )
 
     streams, resources = split_device_green_ctx_by_sm_count(device, [32])
     compute_stream = streams[1]
@@ -738,9 +822,12 @@ def test_sm120_fp8_survives_helios_cooperative_grid_clamping_in_green_ctx(
     from flashinfer.green_ctx import split_device_green_ctx_by_sm_count
     from b12x.attention.dsa_indexer import fused_indexer
 
-    device = _require_sm120()
+    device = _require_sm12x()
     full_sms = get_num_sm(device)
-    assert full_sms >= 160
+    if full_sms < 160:
+        pytest.skip(
+            f"requires >= 160 SMs to test 156-SM cooperative clamping, got {full_sms}"
+        )
 
     streams, resources = split_device_green_ctx_by_sm_count(device, [32])
     compute_stream = streams[1]
@@ -835,3 +922,211 @@ def test_sm120_fp8_survives_helios_cooperative_grid_clamping_in_green_ctx(
         if graph_exec is not None:
             cu.cuGraphExecDestroy(graph_exec)
         cu.cuGraphDestroy(graph)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_sm12x_mxfp4_preparation_session_green_context_and_cache_isolation() -> None:
+    """PreparationSession + CompilePool + MXFP4PreparedState stay consistent inside
+    a partitioned Green Context and isolate @program_cache entries across SM partitions
+    on the same GPU ordinal."""
+    import cuda.bindings.driver as cu
+    from flashinfer.green_ctx import split_device_green_ctx_by_sm_count
+    from b12x._lib.program_cache import PreparationProgramCache
+    from b12x.attention import dsa_indexer as api
+    from b12x.attention.dsa_indexer._mxfp4_preparation import (
+        MXFP4PreparedState,
+        compile_fused_mxfp4,
+    )
+    from b12x.attention.dsa_indexer._mxfp4_tuning import FusedMXFP4Config
+    from b12x.attention.dsa_indexer._tuning import (
+        DsaIndexerConfig,
+        FUSED_MERGE_COOPERATIVE,
+        TUNING,
+    )
+    from b12x.preparation import PreparationSession, PreparedCall, require_prepared
+    from b12x.preparation.device import detect_device
+    from tests.experimental.b12x.attention import test_mxfp4_multiquery as mq
+
+    device = _require_sm12x()
+    total_sms = get_num_sm(device)
+    if total_sms < 64:
+        pytest.skip(
+            f"requires >= 64 SMs to partition a 32-SM Green Context, got {total_sms}"
+        )
+
+    streams, resources = split_device_green_ctx_by_sm_count(device, [32])
+    small_stream = streams[0]
+    small_sms = int(resources[0].sm.smCount)
+    assert 8 <= small_sms < total_sms
+
+    st, gctx = cu.cuStreamGetGreenCtx(cu.CUstream(small_stream.cuda_stream))
+    assert st == cu.CUresult.CUDA_SUCCESS
+    st, green_cu_ctx = cu.cuCtxFromGreenCtx(gctx)
+    assert st == cu.CUresult.CUDA_SUCCESS
+
+    rows = 16
+    batch = 4
+    heads = 32
+    page_size = 64
+    page_width = 256  # width = 16384
+    width = page_width * page_size
+    pool_pages = 64
+
+    q_mxfp4, q_scales, query_weights, pool = mq._make_mxfp4_inputs(
+        rows=rows,
+        heads=heads,
+        width=width,
+        page_size=page_size,
+        pool_pages=pool_pages,
+        seed=20261207,
+        device=device,
+    )
+    gen = torch.Generator(device=device).manual_seed(20261208)
+    page_table = torch.randint(
+        0,
+        pool_pages,
+        (batch, page_width),
+        dtype=torch.int32,
+        device=device,
+        generator=gen,
+    )
+    request_ids = (
+        torch.arange(batch, dtype=torch.int32, device=device)
+        .repeat_interleave(rows // batch)
+        .contiguous()
+    )
+    cache_lengths = torch.randint(
+        4096, width + 1, (rows,), dtype=torch.int32, device=device, generator=gen
+    )
+    active_width = torch.tensor([width], dtype=torch.int32, device=device)
+    out_i = torch.empty((rows, 512), dtype=torch.int32, device=device)
+    out_v = torch.empty((rows, 512), dtype=torch.float32, device=device)
+    args = dict(
+        q_mxfp4=q_mxfp4,
+        q_scales=q_scales,
+        query_weights=query_weights,
+        index_k_cache=pool,
+        page_table=page_table,
+        cache_lengths=cache_lengths,
+        active_width=active_width,
+        output_indices=out_i,
+        output_scores=out_v,
+    )
+    caps = api.Caps(
+        device=device,
+        num_q_heads=heads,
+        max_q_rows=rows,
+        max_page_table_width=page_width,
+        topk=512,
+        page_size=page_size,
+        cache_format="mxfp4",
+    )
+    invocation = api.invocation_from_tensors(caps, **args)
+    ref_scores = mq._reference_scores(
+        q_mxfp4,
+        q_scales,
+        query_weights,
+        pool,
+        page_table,
+        cache_lengths,
+        width,
+        page_size,
+        width=width,
+        row_to_req=request_ids,
+    )
+    torch.cuda.synchronize(device)
+
+    # 1. Explicit-request multi-query MXFP4 prepared via PreparationSession (using
+    # offline CompilePool workers) inside a 32-SM Green Context.
+    st = cu.cuCtxPushCurrent(green_cu_ctx)[0]
+    assert st == cu.CUresult.CUDA_SUCCESS
+    try:
+        with torch.cuda.stream(small_stream):
+            green_plan = api.plan(caps, invocation=invocation)
+            assert green_plan.query.active_sm_count == small_sms
+
+            # Cooperative override that fits total_sms but exceeds small_sms must be
+            # rejected consistently by TUNING validation.
+            oversized_coop = DsaIndexerConfig(
+                backend="native",
+                fused_merge=FUSED_MERGE_COOPERATIVE,
+                mxfp4=FusedMXFP4Config(
+                    ctas_per_row=(small_sms // rows) + 2, mxfp4_aligned_q=True
+                ),
+            )
+            assert rows * oversized_coop.mxfp4.ctas_per_row <= total_sms
+            assert rows * oversized_coop.mxfp4.ctas_per_row > small_sms
+            with pytest.raises(ValueError, match="resident capacity"):
+                TUNING.validate_config(
+                    green_plan.query, oversized_coop, detect_device(device).identity
+                )
+
+            with PreparationSession(device=device, autotune=False) as session:
+
+                def _prepare_call(state):
+                    specs = state.layout.scratch_specs()
+                    scratch = [
+                        torch.empty(s.shape, dtype=s.dtype, device=device)
+                        for s in specs
+                    ]
+                    binding = api.bind(
+                        green_plan,
+                        scratch=scratch,
+                        request_ids=request_ids,
+                        **args,
+                    )
+                    return PreparedCall(
+                        run=lambda: api.run(binding),
+                        output=out_i,
+                        owners=(scratch, binding),
+                    )
+
+                session.prepare(
+                    (green_plan.request(name="green_mq", prepare_call=_prepare_call),)
+                )
+                state = require_prepared(green_plan, "attention.dsa_indexer", device)
+                assert state.multiquery_dense is not None
+                assert state.programs.facts["effective_sms"] == small_sms
+
+                scratch = [
+                    torch.empty(s.shape, dtype=s.dtype, device=device)
+                    for s in api.scratch_specs(green_plan, device=device)
+                ]
+                binding = api.bind(
+                    green_plan, scratch=scratch, request_ids=request_ids, **args
+                )
+                api.run(binding)
+                small_stream.synchronize()
+                mq._assert_topk512_exact(out_i, out_v, ref_scores)
+    finally:
+        cu.cuCtxPopCurrent()
+
+    # 2. Cross-partition @program_cache(scope="preparation") isolation on ordinal 0:
+    # compiling inside a single PreparationProgramCache for both the 32-SM Green
+    # Context query and the full-SM primary context query produces distinct cached
+    # programs with matching effective_sms and non-None executables.
+    full_plan = api.plan(caps, invocation=invocation)
+    assert full_plan.query.active_sm_count == 0
+    detected = detect_device(device)
+    green_cfg = TUNING.default_config(green_plan.query, detected.identity)
+    full_cfg = TUNING.default_config(full_plan.query, detected.identity)
+    with PreparationProgramCache().activate():
+        progs_green = compile_fused_mxfp4(
+            TUNING.encode_query(replace(green_plan.query, autotune_effort="default")),
+            TUNING.encode_config(green_cfg),
+            0,
+        )
+        progs_full = compile_fused_mxfp4(
+            TUNING.encode_query(replace(full_plan.query, autotune_effort="default")),
+            TUNING.encode_config(full_cfg),
+            0,
+        )
+    assert progs_green is not progs_full
+    assert progs_green.facts["effective_sms"] == small_sms
+    assert progs_full.facts["effective_sms"] == total_sms
+    assert progs_green.local is not None
+    assert progs_full.local is not None
+
+    # MXFP4PreparedState rejects mismatched compiled effective_sms vs query SM budget.
+    with pytest.raises(ValueError, match="effective SM budget"):
+        MXFP4PreparedState(caps, green_plan.query, green_cfg, detected, progs_full)
