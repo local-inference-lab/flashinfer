@@ -552,6 +552,7 @@ def _score_representatives_kernel(
     CP_INTERLEAVE: tl.constexpr,
     BLOCK_G: tl.constexpr,
     BLOCK_D: tl.constexpr,
+    SKIP_EMPTY_MERGE: tl.constexpr = False,
 ):
     row = tl.program_id(0)
     group_block = tl.program_id(1)
@@ -586,7 +587,11 @@ def _score_representatives_kernel(
     chunk_eligible = tl.minimum(tl.maximum(eligible - GROUP_OFFSET, 0), GROUP_COUNT)
     if group_block == 0:
         tl.store(eligible_counts + row, eligible)
-        tl.store(merge_lengths + row, carry_count + chunk_eligible)
+        if SKIP_EMPTY_MERGE and GROUP_OFFSET != 0:
+            merge_len = tl.where(chunk_eligible > 0, carry_count + chunk_eligible, -1)
+        else:
+            merge_len = carry_count + chunk_eligible
+        tl.store(merge_lengths + row, merge_len)
     local_groups = group_block * BLOCK_G + tl.arange(0, BLOCK_G)
     groups = GROUP_OFFSET + local_groups
     group_mask = local_groups < GROUP_COUNT
@@ -815,6 +820,21 @@ def _score_representatives_tiled_kernel(
                     remaining = remaining & ~member
 
 
+@triton.jit
+def _slice_has_gt(ptr, row_lo, row_hi, threshold, other, BLOCK_K: tl.constexpr):
+    columns = tl.arange(0, BLOCK_K)
+    has_work = 0
+    for base in range(row_lo, row_hi, BLOCK_K):
+        r = base + columns
+        v = tl.load(ptr + r, mask=r < row_hi, other=other)
+        has_work = has_work | tl.max((v > threshold).to(tl.int32), axis=0)
+    return has_work
+
+
+def _persistent_grid_x(rows: int, sm_count: int, *, min_ctas: int = 0) -> int:
+    return min(int(rows), max(int(min_ctas), 4 * max(1, int(sm_count))))
+
+
 @triton.jit(do_not_specialize=["num_rows"])
 def _stage_topk_carry_kernel(
     prior_values,
@@ -825,6 +845,7 @@ def _stage_topk_carry_kernel(
     GROUP_OFFSET: tl.constexpr,
     GROUP_BUDGET: tl.constexpr,
     BLOCK_K: tl.constexpr,
+    SKIP_EMPTY_MERGE: tl.constexpr = False,
 ):
     pid = tl.program_id(0)
     nprog = tl.num_programs(0)
@@ -832,17 +853,12 @@ def _stage_topk_carry_kernel(
     row_lo = pid * rows_per
     row_hi = tl.minimum(row_lo + rows_per, num_rows)
     columns = tl.arange(0, BLOCK_K)
-    # Vectorized coalesced pre-check over this CTA slice
-    has_work = 0
-    for base in range(row_lo, row_hi, BLOCK_K):
-        r = base + columns
-        e = tl.load(eligible_counts + r, mask=r < row_hi, other=0)
-        has_work = has_work | tl.max((e > GROUP_OFFSET).to(tl.int32), axis=0)
-    if has_work == 0:
+    min_eligible = GROUP_OFFSET if SKIP_EMPTY_MERGE else 0
+    if _slice_has_gt(eligible_counts, row_lo, row_hi, min_eligible, 0, BLOCK_K) == 0:
         return
     for row in range(row_lo, row_hi):
         eligible = tl.load(eligible_counts + row)
-        if eligible > GROUP_OFFSET:
+        if eligible > min_eligible:
             carry_count = tl.minimum(tl.minimum(eligible, GROUP_OFFSET), GROUP_BUDGET)
             values = tl.load(
                 prior_values + row * GROUP_BUDGET + columns,
@@ -912,12 +928,7 @@ def _copy_stable_topk_kernel(
     row_hi = tl.minimum(row_lo + rows_per, num_rows)
     columns = tl.arange(0, BLOCK_K)
     mask = columns < GROUP_BUDGET
-    has_work = 0
-    for base in range(row_lo, row_hi, BLOCK_K):
-        r = base + columns
-        m = tl.load(merge_lengths + r, mask=r < row_hi, other=-1)
-        has_work = has_work | tl.max((m >= 0).to(tl.int32), axis=0)
-    if has_work == 0:
+    if _slice_has_gt(merge_lengths, row_lo, row_hi, -1, -1, BLOCK_K) == 0:
         return
     for row in range(row_lo, row_hi):
         if tl.load(merge_lengths + row) >= 0:
@@ -1366,8 +1377,9 @@ def launch_score_representatives(
     caps,
     reuse_eligible: bool = False,
     skip_empty_merge: bool = False,
+    sm_count: int | None = None,
 ) -> None:
-    del reuse_eligible, skip_empty_merge
+    del reuse_eligible, sm_count
     rows = int(prepared_query.shape[0])
     block_g = 32
     _launch_triton(
@@ -1399,6 +1411,7 @@ def launch_score_representatives(
         CP_INTERLEAVE=int(getattr(caps, "cp_kv_cache_interleave_size", 1)),
         BLOCK_G=block_g,
         BLOCK_D=triton.next_power_of_2(int(caps.index_head_dim)),
+        SKIP_EMPTY_MERGE=bool(skip_empty_merge),
         num_warps=4,
     )
 
@@ -1430,9 +1443,22 @@ def launch_score_representatives_tiled(
     caps,
     reuse_eligible: bool = False,
     skip_empty_merge: bool = False,
+    sm_count: int | None = None,
 ) -> None:
     rows = int(prepared_query.shape[0])
-    sm_count = max(1, int(get_active_sm_count(prepared_query.device)))
+    bounded_grid = int(group_offset) != 0 and bool(reuse_eligible)
+    resolved_sm_count = (
+        max(
+            1,
+            int(
+                get_active_sm_count(prepared_query.device)
+                if sm_count is None
+                else sm_count
+            ),
+        )
+        if bounded_grid
+        else 0
+    )
     context = _support_launch_context.get()
     # Preparation compiles every configuration: one plan serves both decode
     # rows and prefill chunks.
@@ -1442,11 +1468,12 @@ def launch_score_representatives_tiled(
         if selected or compiling:
             grid_y = triton.cdiv(int(group_count), block_g * group_tiles)
             grid_x = (
-                triton.cdiv(rows, tile_rows)
-                if int(group_offset) == 0 or not reuse_eligible
-                else min(
-                    triton.cdiv(rows, tile_rows), max(1, sm_count // max(1, grid_y))
+                min(
+                    triton.cdiv(rows, tile_rows),
+                    max(1, resolved_sm_count // max(1, grid_y)),
                 )
+                if bounded_grid
+                else triton.cdiv(rows, tile_rows)
             )
             _launch_triton(
                 _score_representatives_tiled_kernel,
@@ -1497,12 +1524,16 @@ def launch_stage_topk_carry(
     scores: torch.Tensor,
     group_offset: int,
     group_budget: int,
+    skip_empty_merge: bool = False,
+    sm_count: int | None = None,
 ) -> None:
     rows = int(scores.shape[0])
-    sm_count = max(1, int(get_active_sm_count(scores.device)))
+    resolved_sm_count = max(
+        1, int(get_active_sm_count(scores.device) if sm_count is None else sm_count)
+    )
     _launch_triton(
         _stage_topk_carry_kernel,
-        (min(rows, max(128, 4 * sm_count)),),
+        (_persistent_grid_x(rows, resolved_sm_count, min_ctas=128),),
         prior_values,
         eligible_counts,
         scores,
@@ -1511,6 +1542,7 @@ def launch_stage_topk_carry(
         GROUP_OFFSET=int(group_offset),
         GROUP_BUDGET=int(group_budget),
         BLOCK_K=triton.next_power_of_2(int(group_budget)),
+        SKIP_EMPTY_MERGE=bool(skip_empty_merge),
         num_warps=8,
     )
 
@@ -1523,6 +1555,7 @@ def launch_topk_groups(
     topk_group_ids: torch.Tensor,
     group_budget: int,
     skip_negative_lengths: bool = False,
+    sm_count: int | None = None,
 ) -> None:
     # This is the exact single-row radix kernel, not the cooperative multi-CTA
     # persistent path.
@@ -1545,6 +1578,7 @@ def launch_topk_groups(
         output_values=topk_values,
         output_indices=topk_group_ids,
         skip_negative_lengths=bool(skip_negative_lengths),
+        sm_count=sm_count,
         **options,
     )
 
@@ -1590,6 +1624,7 @@ def launch_stabilize_topk(
     group_offset: int,
     group_budget: int,
     radix_topk_values: torch.Tensor | None = None,
+    sm_count: int | None = None,
 ) -> None:
     """Make threshold ties exact and stable by retaining lower group IDs."""
     rows = int(scores.shape[0])
@@ -1600,7 +1635,9 @@ def launch_stabilize_topk(
     prepared = None
     if context is not None and not context[1]:
         prepared = context[0]["stable_selection"]
-    sm_count = max(1, int(get_active_sm_count(scores.device)))
+    resolved_sm_count = max(
+        1, int(get_active_sm_count(scores.device) if sm_count is None else sm_count)
+    )
     raw = launch_stable_selection(
         scores=scores,
         merge_lengths=merge_lengths,
@@ -1612,12 +1649,13 @@ def launch_stabilize_topk(
         group_offset=group_offset,
         group_budget=group_budget,
         prepared=prepared,
+        sm_count=resolved_sm_count,
     )
     if context is not None and context[1]:
         context[0]["stable_selection"] = raw
     _launch_triton(
         _copy_stable_topk_kernel,
-        (min(rows, max(128, 4 * sm_count)),),
+        (_persistent_grid_x(rows, resolved_sm_count, min_ctas=128),),
         stable_values,
         stable_ids,
         topk_values,

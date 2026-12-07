@@ -784,30 +784,27 @@ class DSATiledTopkKernel:
             strip_size = cutlass.min(Int32(32), rows_per)
             strip_stride = Int32(gdim_x) * strip_size
             strip_base = Int32(bid0) * strip_size
-            any_live = Int32(0)
-            w_id = Int32(tx) // Int32(32)
-            l_id = Int32(tx) % Int32(32)
-            chk_strip = strip_base + w_id * strip_stride
-            while chk_strip < batch_size:
-                chk_r = chk_strip + l_id
-                if (l_id < strip_size) & (chk_r < batch_size):
-                    if Int32(lengths[chk_r]) >= Int32(0):
-                        any_live = Int32(1)
-                chk_strip = chk_strip + Int32(_THREADS_PER_CTA // 32) * strip_stride
-            if Int32(tx) == Int32(0):
-                storage.counter.get_tensor(cute.make_layout((1,), stride=(1,)))[0] = (
-                    Int32(0)
+            cur_strip = strip_base
+            if batch_size > Int32(gdim_x):
+                any_live = Int32(0)
+                w_id = Int32(tx) // Int32(32)
+                l_id = Int32(tx) % Int32(32)
+                chk_strip = strip_base + w_id * strip_stride
+                while chk_strip < batch_size:
+                    chk_r = chk_strip + l_id
+                    if (l_id < strip_size) & (chk_r < batch_size):
+                        if Int32(lengths[chk_r]) >= Int32(0):
+                            any_live = Int32(1)
+                    chk_strip = chk_strip + Int32(_THREADS_PER_CTA // 32) * strip_stride
+                if Int32(tx) == Int32(0):
+                    _smem_st(ctr, Int32(0), Int32(0))
+                cute.arch.sync_threads()
+                if any_live != Int32(0):
+                    _smem_red_add(ctr, Int32(0), Int32(1))
+                cute.arch.sync_threads()
+                cur_strip = (
+                    strip_base if _smem_ld(ctr, Int32(0)) != Int32(0) else batch_size
                 )
-            cute.arch.sync_threads()
-            if any_live != Int32(0):
-                _smem_red_add(ctr, Int32(0), Int32(1))
-            cute.arch.sync_threads()
-            cur_strip = (
-                strip_base
-                if storage.counter.get_tensor(cute.make_layout((1,), stride=(1,)))[0]
-                != Int32(0)
-                else batch_size
-            )
             sub_idx = Int32(0)
             while cur_strip < batch_size:
                 row = cur_strip + sub_idx
@@ -1803,7 +1800,7 @@ def run_tiled_topk(
         Int32(output_page_size),
         Int32(output_row_stride),
         Int32(output_row_base),
-        Int32(0),
+        Int32(1),
         current_cuda_stream(),
     )
     cache_key = (
@@ -1887,6 +1884,7 @@ def run_row_topk(
     output_gather_table: torch.Tensor | None = None,
     write_values: bool = True,
     skip_negative_lengths: bool = False,
+    sm_count: int | None = None,
     launcher=None,
     launcher_sink: dict[tuple[object, ...], object] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -1976,8 +1974,16 @@ def run_row_topk(
     carry_indices = topk_indices
     flat_carry_values = carry_values.reshape(-1)
     flat_carry_indices = carry_indices.reshape(-1)
-    sm_count = max(1, int(get_active_sm_count(row_logits.device)))
-    max_ctas = Int32(4 * sm_count) if skip_negative_lengths else Int32(0)
+    if skip_negative_lengths:
+        resolved_sm_count = max(
+            1,
+            int(
+                get_active_sm_count(row_logits.device) if sm_count is None else sm_count
+            ),
+        )
+        max_ctas = Int32(4 * resolved_sm_count)
+    else:
+        max_ctas = Int32(1)
     args = (
         _to_kernel_tensor(flat_input, cutlass.Float32, assumed_align=4),
         _to_kernel_tensor(lengths, cutlass.Int32, assumed_align=4),

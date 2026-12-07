@@ -18,6 +18,7 @@ from ..._lib.compile_plan import (
 )
 from ..._lib.compile_pool import CompileJob
 from ..._lib.scratch import ScratchBufferSpec, scratch_buffer_spec, scratch_tensor
+from ..._lib.utils.device import get_active_sm_count
 from ...preparation.types import (
     FrozenMapping,
     MemoryRequirements,
@@ -2690,6 +2691,8 @@ def _qsa_decode_impl(
 
     from ._sparse_gqa import launch_sparse_paged_gqa
 
+    sm_count = max(1, int(get_active_sm_count(scores.device)))
+
     for row_offset in range(0, rows, work_rows):
         chunk_rows = min(work_rows, rows - row_offset)
         row_slice = slice(row_offset, row_offset + chunk_rows)
@@ -2735,6 +2738,8 @@ def _qsa_decode_impl(
                     scores=chunk_scores,
                     group_offset=group_offset,
                     group_budget=group_budget,
+                    skip_empty_merge=True,
+                    sm_count=sm_count,
                     _prepared=None if programs is None else programs.support,
                 )
             launch_score_representatives_tiled(
@@ -2752,6 +2757,7 @@ def _qsa_decode_impl(
                 caps=caps,
                 reuse_eligible=bool(group_offset),
                 skip_empty_merge=bool(group_offset),
+                sm_count=sm_count,
                 _prepared=None if programs is None else programs.support,
             )
             launch_topk_groups(
@@ -2761,6 +2767,7 @@ def _qsa_decode_impl(
                 topk_group_ids=chunk_topk_ids_b,
                 group_budget=group_budget,
                 skip_negative_lengths=bool(group_offset),
+                sm_count=sm_count,
                 _prepared=None if programs is None else programs.support,
             )
             launch_stabilize_topk(
@@ -2779,6 +2786,7 @@ def _qsa_decode_impl(
                 greater_totals=chunk_greater_totals,
                 group_offset=group_offset,
                 group_budget=group_budget,
+                sm_count=sm_count,
                 _prepared=None if programs is None else programs.support,
             )
 
@@ -3597,7 +3605,7 @@ def _run(
 
     if programs is not None:
         _qsa_decode_impl(
-            query,
+            None if selection_only else query,
             index_query,
             raw_index_key,
             request_ids,

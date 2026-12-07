@@ -79,26 +79,28 @@ class StableSelectionKernel:
         strip_size = cutlass.min(Int32(32), rows_per)
         strip_stride = Int32(gdim) * strip_size
         strip_base = Int32(bid) * strip_size
-        any_live = Int32(0)
-        chk_strip = strip_base + warp * strip_stride
-        while chk_strip < rows:
-            chk_r = chk_strip + lane
-            if (lane < strip_size) & (chk_r < rows):
-                if lengths[chk_r].to(Int32) >= Int32(0):
-                    any_live = Int32(1)
-            chk_strip = chk_strip + Int32(8) * strip_stride
-        for shift in cutlass.range_constexpr(5):
-            any_live = any_live | cute.arch.shuffle_sync_bfly(
-                any_live, offset=16 >> shift
-            )
-        if lane == Int32(0):
-            live_flags[warp] = any_live
-        cute.arch.sync_threads()
-        cta_live = Int32(0)
-        for w in cutlass.range_constexpr(8):
-            cta_live = cta_live | live_flags[w]
-        cute.arch.sync_threads()
-        cur_strip = strip_base if cta_live != Int32(0) else rows
+        cur_strip = strip_base
+        if rows > Int32(gdim):
+            any_live = Int32(0)
+            chk_strip = strip_base + warp * strip_stride
+            while chk_strip < rows:
+                chk_r = chk_strip + lane
+                if (lane < strip_size) & (chk_r < rows):
+                    if lengths[chk_r].to(Int32) >= Int32(0):
+                        any_live = Int32(1)
+                chk_strip = chk_strip + Int32(8) * strip_stride
+            for shift in cutlass.range_constexpr(5):
+                any_live = any_live | cute.arch.shuffle_sync_bfly(
+                    any_live, offset=16 >> shift
+                )
+            if lane == Int32(0):
+                live_flags[warp] = any_live
+            cute.arch.sync_threads()
+            cta_live = Int32(0)
+            for w in cutlass.range_constexpr(8):
+                cta_live = cta_live | live_flags[w]
+            cute.arch.sync_threads()
+            cur_strip = strip_base if cta_live != Int32(0) else rows
         sub_idx = Int32(0)
         while cur_strip < rows:
             row = cur_strip + sub_idx
@@ -286,6 +288,7 @@ def launch_stable_selection(
     prepared=None,
     input_order=False,
     indices_only=False,
+    sm_count: int | None = None,
 ):
     if indices_only and group_offset != 0:
         raise ValueError("indices-only selection does not accept segmented scores")
@@ -319,13 +322,15 @@ def launch_stable_selection(
             )
             for t, tensor in zip(_TYPES, tensors, strict=True)
         )
-        sm_count = max(1, int(get_active_sm_count(scores.device)))
+        resolved_sm_count = max(
+            1, int(get_active_sm_count(scores.device) if sm_count is None else sm_count)
+        )
         raw(
             pointers,
             Int64(scores.stride(0)),
             Int32(scores.shape[0]),
             Int32(group_offset),
-            Int32(4 * sm_count),
+            Int32(4 * resolved_sm_count),
             current_cuda_stream(),
         )
         return raw
