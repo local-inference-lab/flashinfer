@@ -498,15 +498,31 @@ def test_p8_coupled_topk6_reducer_matches_reference(route_dtype: torch.dtype) ->
     weights6[0, 2] = 0.0
     weights6[5, 0] = 0.0
 
-    # Pad to topk=8 with two zero-weight routes so the specialized topk==6 path
-    # is verified bit-for-bit against the reference topk==8 path (including the
-    # fused Hadamard + svh epilogue on the FP16 route path).
-    routes8 = torch.cat(
-        (routes6, torch.zeros((m, 2, hidden), device=dev, dtype=route_dtype)), dim=1
+    # Pad to topk=8 with two dropped (-1) routes carrying positive nonzero weights
+    # and poisoned NaN partials, plus a 4-byte-aligned (non-16-byte-aligned)
+    # contiguous FP32 weight view storage[1:].view(m, 8), so topk==6 is verified
+    # bit-for-bit against topk==8 while also exercising dropped-ID skipping and
+    # 4-byte-aligned scalar weight loads.
+    ids6 = torch.randint(
+        0, experts, (m, 6), generator=gen, device=dev, dtype=torch.int32
+    )
+    ids8 = torch.cat(
+        (ids6, torch.full((m, 2), -1, device=dev, dtype=torch.int32)), dim=1
     ).contiguous()
-    weights8 = torch.cat(
-        (weights6, torch.zeros((m, 2), device=dev, dtype=torch.float32)), dim=1
+    poison = torch.full((m, 2, hidden), float("nan"), device=dev, dtype=route_dtype)
+    routes8 = torch.cat((routes6, poison), dim=1).contiguous()
+    weights8_aligned = torch.cat(
+        (
+            weights6,
+            torch.full((m, 2), 0.75, device=dev, dtype=torch.float32),
+        ),
+        dim=1,
     ).contiguous()
+    w8_storage = torch.empty(m * 8 + 1, device=dev, dtype=torch.float32)
+    weights8 = w8_storage[1:].view(m, 8)
+    weights8.copy_(weights8_aligned)
+    assert weights8.is_contiguous() and weights8.data_ptr() % 4 == 0
+    assert weights8.data_ptr() % 16 != 0
     scale_component = (
         0.5
         + torch.rand(
@@ -535,7 +551,13 @@ def test_p8_coupled_topk6_reducer_matches_reference(route_dtype: torch.dtype) ->
                 cutlass.Float32,
                 weights6.data_ptr(),
                 cute.AddressSpace.gmem,
-                assumed_align=16,
+                assumed_align=4,
+            ),
+            make_ptr(
+                cutlass.Int32,
+                ids6.data_ptr(),
+                cute.AddressSpace.gmem,
+                assumed_align=4,
             ),
             make_ptr(
                 cutlass.BFloat16,
@@ -557,7 +579,13 @@ def test_p8_coupled_topk6_reducer_matches_reference(route_dtype: torch.dtype) ->
                 cutlass.Float32,
                 weights8.data_ptr(),
                 cute.AddressSpace.gmem,
-                assumed_align=16,
+                assumed_align=4,
+            ),
+            make_ptr(
+                cutlass.Int32,
+                ids8.data_ptr(),
+                cute.AddressSpace.gmem,
+                assumed_align=4,
             ),
             make_ptr(
                 cutlass.BFloat16,
@@ -580,7 +608,13 @@ def test_p8_coupled_topk6_reducer_matches_reference(route_dtype: torch.dtype) ->
                 cutlass.Float32,
                 weights6.data_ptr(),
                 cute.AddressSpace.gmem,
-                assumed_align=16,
+                assumed_align=4,
+            ),
+            make_ptr(
+                cutlass.Int32,
+                ids6.data_ptr(),
+                cute.AddressSpace.gmem,
+                assumed_align=4,
             ),
             make_ptr(
                 cutlass.Float16,
@@ -609,7 +643,13 @@ def test_p8_coupled_topk6_reducer_matches_reference(route_dtype: torch.dtype) ->
                 cutlass.Float32,
                 weights8.data_ptr(),
                 cute.AddressSpace.gmem,
-                assumed_align=16,
+                assumed_align=4,
+            ),
+            make_ptr(
+                cutlass.Int32,
+                ids8.data_ptr(),
+                cute.AddressSpace.gmem,
+                assumed_align=4,
             ),
             make_ptr(
                 cutlass.Float16,
@@ -628,6 +668,7 @@ def test_p8_coupled_topk6_reducer_matches_reference(route_dtype: torch.dtype) ->
             stream,
         )
     torch.cuda.synchronize()
+    assert torch.isfinite(out6).all()
     assert torch.equal(out6, out8)
 
 
@@ -719,8 +760,8 @@ def test_p8_native_compile_version_and_contract_pin(
     assert len(captured_specs) == 1
     compile_spec = captured_specs[0]
     assert compile_spec.kernel_id == "glm53.p8.native.tp"
-    assert p8_native_kernel.P8_NATIVE_COMPILE_VERSION == 45
-    assert compile_spec.version == 45
+    assert p8_native_kernel.P8_NATIVE_COMPILE_VERSION == 46
+    assert compile_spec.version == 46
     payload = json.loads(compile_spec.json_key)
     field_map = (
         dict(payload["facts"])
@@ -1722,6 +1763,22 @@ def test_p8_native_csf_inline_vs_dense_17_tokens_small_intermediate(
         torch.cuda.synchronize()
         outputs[csf_inline] = out
 
+        # Reuse the exact same scratch without clearing, drop both routes of one
+        # token via -1 expert IDs while retaining positive nonzero weights, and
+        # verify that token's output is all zeros (no stale partial leakage).
+        dropped_tok = min(3, tokens - 1)
+        ids_dropped = ids.clone()
+        ids_dropped[dropped_tok] = -1
+        assert bool((w[dropped_tok] > 0).all().item())
+        out_dropped = torch.full_like(x, float("nan"))
+        rt(x, w, ids_dropped, out=out_dropped, scratch=scratch)
+        torch.cuda.synchronize()
+        assert torch.equal(
+            out_dropped[dropped_tok], torch.zeros_like(out_dropped[dropped_tok])
+        )
+        keep_mask = torch.arange(tokens, device=dev) != dropped_tok
+        assert torch.equal(out_dropped[keep_mask], out[keep_mask])
+
     out_dense = outputs[False]
     out_inline = outputs[True]
     assert torch.isfinite(out_dense).all()
@@ -1805,6 +1862,7 @@ def test_p8_non_e4m3_rejects_dx2_non_deterministic_and_aligns_m32_gate() -> None
                         compact_scale_storage=True,
                         compact_input_storage=True,
                         csf_inline_scales=csf_inline,
+                        small_m_scheduler=(len(rate_set) > 1 or alphabet == "e4m3"),
                     )
                     spec = P8ProgramSpec.from_options(
                         opts,
@@ -1826,7 +1884,7 @@ def test_p8_non_e4m3_rejects_dx2_non_deterministic_and_aligns_m32_gate() -> None
                         num_tokens=512,
                         bits=4,
                         rate_set=rate_set,
-                        direct_tokens=16,
+                        direct_tokens=16 if opts.small_m_scheduler else 0,
                         csf_inline_scales=csf_inline,
                         alphabet=alphabet,
                     )
@@ -1856,6 +1914,255 @@ def test_p8_non_e4m3_rejects_dx2_non_deterministic_and_aligns_m32_gate() -> None
                             ValueError, match="grouped_tile_m=32 is unsupported"
                         ):
                             _validate_p8_config(query, cfg_m32, device=None)
+
+
+def test_p8_non_e4m3_small_m_one_token_validation_and_routing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Non-E4M3 specs validate the 1-token arm up front and build every capacity arm cleanly."""
+    from b12x.moe._shared.p8 import p8_native_kernel
+    from b12x.moe._shared.p8.plan import arm_key, p8_capacity_launch_rows, select_arm
+
+    compile_calls = []
+    monkeypatch.setattr(
+        p8_native_kernel,
+        "b12x_compile",
+        lambda *_a, **_kw: compile_calls.append(1) or object(),
+    )
+    monkeypatch.setattr(p8_native_kernel, "current_cuda_stream", lambda: None)
+    monkeypatch.setattr(p8_native_kernel, "attach_programs", lambda obj, *_a: obj)
+
+    for alphabet in ("e2m1", "hybrid"):
+        # With small_m_scheduler=True, down_remainder="rp" / "none", uniform rate,
+        # narrow fc1_tile_n, fc1_broadcast_a=False, and force_materialized=False
+        # cannot run the 1-token E2M1/hybrid small-M kernel and fail closed up front.
+        for bad_opts in (
+            P8RuntimeOptions(down_remainder="rp"),
+            P8RuntimeOptions(down_remainder="none"),
+            P8RuntimeOptions(fc1_tile_n=64),
+            P8RuntimeOptions(fc1_broadcast_a=False),
+            P8RuntimeOptions(force_materialized=False),
+        ):
+            with pytest.raises(ValueError, match=f"alphabet={alphabet!r}"):
+                P8ProgramSpec.from_options(
+                    bad_opts,
+                    rate_set=("k2", "k3"),
+                    alphabet=alphabet,
+                    experts=4,
+                    hidden=512,
+                    intermediate=128,
+                    topk=2,
+                )
+
+        with pytest.raises(ValueError, match="per-expert rates"):
+            P8ProgramSpec.from_options(
+                P8RuntimeOptions(down_remainder="rp2"),
+                rate_set=("k4",),
+                alphabet=alphabet,
+                experts=4,
+                hidden=512,
+                intermediate=128,
+                topk=2,
+            )
+
+        # With small_m_scheduler=True + down_remainder="rp2" + per-expert rates,
+        # every arm enumerated for capacities 1 and 17 builds cleanly without error.
+        ok_rp2_spec = P8ProgramSpec.from_options(
+            P8RuntimeOptions(down_remainder="rp2", csf_inline_scales=True),
+            rate_set=("k2", "k3"),
+            alphabet=alphabet,
+            experts=4,
+            hidden=512,
+            intermediate=128,
+            topk=2,
+        )
+        for cap in (1, 17):
+            for rows in p8_capacity_launch_rows(ok_rp2_spec, cap):
+                mat, sm = select_arm(ok_rp2_spec, rows)
+                key = arm_key(ok_rp2_spec, mat, sm, rows)
+                p8_native_kernel._build_arm(ok_rp2_spec, key)
+
+        # With small_m_scheduler=False, down_remainder="rp" / "none" and uniform
+        # rates are admitted, m=1 promotes to grouped M64, and every capacity arm builds.
+        for dr, rset in (
+            ("rp", ("k2", "k3")),
+            ("none", ("k2", "k3")),
+            ("none", ("k4",)),
+        ):
+            grouped_spec = P8ProgramSpec.from_options(
+                P8RuntimeOptions(
+                    down_remainder=dr,
+                    small_m_scheduler=False,
+                    csf_inline_scales=True,
+                ),
+                rate_set=rset,
+                alphabet=alphabet,
+                experts=4,
+                hidden=512,
+                intermediate=128,
+                topk=2,
+            )
+            assert select_arm(grouped_spec, 1) == (True, False)
+            assert arm_key(grouped_spec, True, False, 1)[2] == 64
+            for cap in (1, 17):
+                for rows in p8_capacity_launch_rows(grouped_spec, cap):
+                    mat, sm = select_arm(grouped_spec, rows)
+                    key = arm_key(grouped_spec, mat, sm, rows)
+                    p8_native_kernel._build_arm(grouped_spec, key)
+    assert len(compile_calls) > 0
+
+
+def test_p8_native_grouped_unaligned_weights_and_dropped_routes_topk8() -> None:
+    """SM120 8-route grouped E2M1 handles 4-byte-aligned offset weights and -1 routes on reused scratch."""
+    _require_sm120()
+    from b12x.moe._shared.p8.p8_native_kernel import (
+        P8NativeTPMoE,
+        P8TensorSource,
+        compile_p8_programs,
+    )
+    from b12x.moe._shared.p8.plan import arm_key
+
+    dev = torch.device("cuda")
+    tokens, hidden, intermediate, experts, topk = 17, 512, 128, 8, 8
+    gen = torch.Generator(device="cpu").manual_seed(77)
+    from b12x.moe._shared.p8.p8_coupled_scales import tensor_sha256
+    from b12x.moe._shared.p8.rates import PAIR_MIX_INCREMENT, PAIR_MIX_MULTIPLIER
+
+    rates_order = ("k2", "k3")
+    counts = {"k2": 4, "p25": 0, "k3": 4, "k4": 0}
+    w13_scale = torch.randint(
+        118,
+        132,
+        (experts, 2 * intermediate, hidden // 32),
+        generator=gen,
+        dtype=torch.int32,
+    ).to(torch.uint8)
+    w2_scale = torch.randint(
+        118,
+        132,
+        (experts, hidden, intermediate // 32),
+        generator=gen,
+        dtype=torch.int32,
+    ).to(torch.uint8)
+    w13_rb, w13_bp, w13_ex, w13_ei = _encode_row_base_csf(w13_scale)
+    w2_rb, w2_bp, w2_ex, w2_ei = _encode_row_base_csf(w2_scale)
+    tensors: dict[str, torch.Tensor] = {
+        "expert_rate_u8": torch.tensor(
+            [RATE_CODE["k2"]] * 4 + [RATE_CODE["k3"]] * 4, dtype=torch.uint8
+        ),
+        "expert_slot_u16": torch.tensor([0, 1, 2, 3, 0, 1, 2, 3], dtype=torch.uint16),
+        "w13_scale_csf_base": w13_rb,
+        "w13_scale_csf_bitplane": w13_bp,
+        "w13_scale_csf_exceptions": w13_ex,
+        "w13_scale_csf_exc_index": w13_ei,
+        "w2_scale_csf_base": w2_rb,
+        "w2_scale_csf_bitplane": w2_bp,
+        "w2_scale_csf_exceptions": w2_ex,
+        "w2_scale_csf_exc_index": w2_ei,
+        "gate_up_suh_fp16": torch.ones(hidden, dtype=torch.float16),
+        "intermediate_scales_fp16": torch.ones(
+            (experts, 3 * intermediate), dtype=torch.float16
+        ),
+        "down_svh_fp16": torch.ones(hidden, dtype=torch.float16),
+        "coupled_sign_draw_u8": torch.zeros(experts, dtype=torch.uint8),
+    }
+    for rate in rates_order:
+        words = 2 * RATE_TILE_U32[rate]
+        tensors[f"w13_trellis_{rate}"] = torch.randint(
+            -32768,
+            32767,
+            (2, 4, hidden // 16, intermediate // 16, words),
+            generator=gen,
+            dtype=torch.int16,
+        )
+        tensors[f"w2_trellis_{rate}"] = torch.randint(
+            -32768,
+            32767,
+            (4, intermediate // 16, hidden // 16, words),
+            generator=gen,
+            dtype=torch.int16,
+        )
+    metadata: dict[str, str] = {
+        "schema": PER_EXPERT_SCHEMA_V2,
+        "layer": "0",
+        "rank": "0",
+        "tp_size": "2",
+        "world_size": "2",
+        "law": "procedural-npk",
+        "alphabet": "e2m1",
+        "compander_scale": "1.4",
+        "scale": "ue8m0-k32",
+        "pair_mix_multiplier": str(PAIR_MIX_MULTIPLIER),
+        "pair_mix_increment": str(PAIR_MIX_INCREMENT),
+        "rate_set": ",".join(rates_order),
+        "rate_assignment_sha256": "d" * 64,
+        "csf_encoding": CSF_ROW_BASE_ENCODING,
+        "sha256_w13_scale_ue8m0": tensor_sha256(w13_scale),
+        "sha256_w2_scale_ue8m0": tensor_sha256(w2_scale),
+        **{f"experts_{rate}": str(count) for rate, count in counts.items()},
+    }
+    for name in ("gate_up_suh_fp16", "intermediate_scales_fp16", "down_svh_fp16"):
+        metadata[f"sha256_{name}"] = tensor_sha256(tensors[name])
+
+    rt = P8NativeTPMoE(
+        P8TensorSource(tensors, metadata),
+        device=dev,
+        tp_rank=0,
+        world_size=2,
+        layer=0,
+        topk=topk,
+        hidden=hidden,
+        intermediate=intermediate,
+        options=P8RuntimeOptions(
+            compact_scale_storage=True,
+            compact_input_storage=True,
+            csf_inline_scales=True,
+        ),
+    )
+    assert arm_key(rt.program_spec, True, False, tokens)[2] == 64
+    rt.install_compiled_programs(
+        compile_p8_programs(rt.program_spec, tokens, 0), tokens
+    )
+    (scratch_spec,) = rt.scratch_specs(dev, tokens)
+    scratch = torch.full((scratch_spec.nbytes,), 0x5A, dtype=torch.uint8, device=dev)
+
+    torch.manual_seed(808)
+    x = (
+        torch.randn(tokens, hidden, device=dev, dtype=torch.bfloat16) * 0.01
+    ).contiguous()
+    ids = (
+        torch.arange(topk, device=dev, dtype=torch.int32)
+        .unsqueeze(0)
+        .expand(tokens, -1)
+        .contiguous()
+    )
+    w_aligned = torch.softmax(
+        torch.randn(tokens, topk, device=dev, dtype=torch.float32), dim=-1
+    ).contiguous()
+    # Contiguous 4-byte-aligned offset view: storage[1:].view(17, 8).
+    w_storage = torch.empty(tokens * topk + 1, device=dev, dtype=torch.float32)
+    w_offset = w_storage[1:].view(tokens, topk)
+    w_offset.copy_(w_aligned)
+    assert w_offset.is_contiguous() and w_offset.data_ptr() % 4 == 0
+    assert w_offset.data_ptr() % 16 != 0
+
+    out_aligned = torch.empty_like(x)
+    out_offset = torch.empty_like(x)
+    rt(x, w_aligned, ids, out=out_aligned, scratch=scratch)
+    rt(x, w_offset, ids, out=out_offset, scratch=scratch)
+    torch.cuda.synchronize()
+    assert torch.isfinite(out_offset).all()
+    assert torch.equal(out_offset, out_aligned)
+
+    # Reuse the same scratch with all 8 routes of token 5 set to -1 and positive weights.
+    ids_dropped = ids.clone()
+    ids_dropped[5] = -1
+    out_dropped = torch.full_like(x, float("nan"))
+    rt(x, w_offset, ids_dropped, out=out_dropped, scratch=scratch)
+    torch.cuda.synchronize()
+    assert torch.equal(out_dropped[5], torch.zeros_like(out_dropped[5]))
+    keep = torch.arange(tokens, device=dev) != 5
+    assert torch.equal(out_dropped[keep], out_aligned[keep])
 
 
 def _synthetic_uniform_coupled_csf_sidecar(
@@ -2055,6 +2362,22 @@ def test_p8_native_uniform_csf_inline_vs_dense_small_m_and_prefill(
         rt(x, w, ids, out=out, scratch=scratch)
         torch.cuda.synchronize()
         outputs[csf_inline] = out
+
+        # Reuse the exact same scratch without clearing, drop both routes of one
+        # token via -1 expert IDs while retaining positive nonzero weights, and
+        # verify that token's output is all zeros (no stale partial leakage).
+        dropped_tok = min(3, tokens - 1)
+        ids_dropped = ids.clone()
+        ids_dropped[dropped_tok] = -1
+        assert bool((w[dropped_tok] > 0).all().item())
+        out_dropped = torch.full_like(x, float("nan"))
+        rt(x, w, ids_dropped, out=out_dropped, scratch=scratch)
+        torch.cuda.synchronize()
+        assert torch.equal(
+            out_dropped[dropped_tok], torch.zeros_like(out_dropped[dropped_tok])
+        )
+        keep_mask = torch.arange(tokens, device=dev) != dropped_tok
+        assert torch.equal(out_dropped[keep_mask], out[keep_mask])
 
     out_dense = outputs[False]
     out_inline = outputs[True]

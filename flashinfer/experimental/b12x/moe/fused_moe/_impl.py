@@ -13183,6 +13183,7 @@ class _DynamicMoEW4A8Launch:
             self._fp16_route_reducer.launch_fp16(
                 scatter_ptr,
                 topk_weights_ptr,
+                topk_ids_ptr,
                 trellis_rot_ptr,
                 final_output_ptr,
                 num_tokens,

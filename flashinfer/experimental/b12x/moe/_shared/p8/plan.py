@@ -109,6 +109,10 @@ class P8ProgramSpec:
                     "csf_inline_scales requires full_coupled=True and "
                     "deterministic_output=True"
                 )
+            if self.force_materialized is False:
+                raise ValueError(
+                    "csf_inline_scales is unsupported with force_materialized=False"
+                )
             if self.p8_down_remainder:
                 raise ValueError(
                     "csf_inline_scales is unsupported with down_remainder='dx2'"
@@ -127,6 +131,11 @@ class P8ProgramSpec:
                     f"alphabet={self.alphabet!r} requires full_coupled=True and "
                     "deterministic_output=True"
                 )
+            if self.force_materialized is False:
+                raise ValueError(
+                    f"alphabet={self.alphabet!r} is unsupported with "
+                    "force_materialized=False"
+                )
             if self.p8_down_remainder:
                 raise ValueError(
                     f"alphabet={self.alphabet!r} is unsupported with down_remainder='dx2'"
@@ -134,6 +143,17 @@ class P8ProgramSpec:
             if self.rp2_direct_tile_m == 32:
                 raise ValueError(
                     f"direct_tile_m=32 is unsupported for alphabet={self.alphabet!r}"
+                )
+            if self.small_m_scheduler and (
+                len(normalized) <= 1
+                or not self.p8_input_rowpack
+                or self.fc1_tile_n != 128
+                or not self.fc1_broadcast_a
+            ):
+                raise ValueError(
+                    f"alphabet={self.alphabet!r} with small_m_scheduler=True requires "
+                    "per-expert rates, down_remainder='rp2', fc1_tile_n=128, and "
+                    "fc1_broadcast_a=True (or set small_m_scheduler=False)"
                 )
         if self.grouped_tile_m == 32 and not grouped_m32_uses_m16_1plane(self):
             if self.csf_inline_scales:
@@ -313,7 +333,7 @@ def arm_key(
         tile_m = spec.grouped_tile_m or select_tile(selected_m)[0]
         if (
             not spec.grouped_tile_m
-            and tile_m == 32
+            and tile_m in (16, 32)
             and materialized
             and getattr(spec, "full_coupled", False)
             and getattr(spec, "deterministic_output", False)
@@ -322,10 +342,10 @@ def arm_key(
                 getattr(spec, "csf_inline_scales", False)
                 or getattr(spec, "alphabet", "e4m3") != "e4m3"
             )
-            and not grouped_m32_uses_m16_1plane(spec)
+            and not (tile_m == 32 and grouped_m32_uses_m16_1plane(spec))
         ):
-            # Grouped M32 only decodes inline CSF / non-E4M3 alphabets via the
-            # M16 1-plane path (per-expert rates and intermediate >= 256);
+            # Grouped M16/M32 only decode inline CSF / non-E4M3 alphabets via
+            # the M16 1-plane path (tile_m=32, per-expert rates, I >= 256);
             # otherwise fall back to the CSF/multi-alphabet M64 prefill arm.
             tile_m = 64
         return (

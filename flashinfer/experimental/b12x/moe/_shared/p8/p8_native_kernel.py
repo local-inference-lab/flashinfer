@@ -137,7 +137,7 @@ P8_PROGRAM_FACTORY = __name__ + ":compile_p8_programs"
 
 
 #: Compile-cache version of ``glm53.p8.native.tp`` arm programs.
-P8_NATIVE_COMPILE_VERSION = 45
+P8_NATIVE_COMPILE_VERSION = 46
 
 #: Maximum expert count supported by the 388-entry cooperative prefill SMEM
 #: routing headers (indices ``0..experts`` inclusive).
@@ -486,6 +486,7 @@ def _build_coupled_reducer(spec: P8ProgramSpec):
         ),
         make_ptr(cutlass.Float32, 16, cute.AddressSpace.gmem, assumed_align=16),
         make_ptr(cutlass.Float32, 4, cute.AddressSpace.gmem, assumed_align=4),
+        make_ptr(cutlass.Int32, 4, cute.AddressSpace.gmem, assumed_align=4),
         make_ptr(cutlass.BFloat16, 16, cute.AddressSpace.gmem, assumed_align=16),
         1,
         current_cuda_stream(),
@@ -493,7 +494,7 @@ def _build_coupled_reducer(spec: P8ProgramSpec):
         # a rank-local route output and receives no rank.
         compile_spec=KernelCompileSpec.from_fields(
             "glm53.p8.native.coupled_topk",
-            8,
+            9,
             ("topk", spec.topk),
             ("hidden", spec.hidden),
             ("experts", spec.experts),
@@ -1751,6 +1752,7 @@ class P8NativeTPMoE:
                     reducer(
                         _gptr(cutlass.Float32, kernel_output),
                         _gptr(cutlass.Float32, flat_weights, 4),
+                        _gptr(cutlass.Int32, flat_ids, 4),
                         _gptr(cutlass.BFloat16, output),
                         m,
                         current_cuda_stream(),
