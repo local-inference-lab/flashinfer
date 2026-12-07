@@ -103,6 +103,12 @@ class P8ProgramSpec:
         resolved_bits = (max_tile_u32(normalized) + 7) // 8 if bits is None else bits
         object.__setattr__(self, "rate_set", normalized)
         object.__setattr__(self, "trellis_bits", resolved_bits)
+        if self.small_m_scheduler and normalized == ("k2",):
+            raise ValueError(
+                "uniform rate_set=('k2',) is unsupported with small_m_scheduler=True; "
+                "P8 small-M supports uniform K3/K4/K5 or per-expert rates "
+                "(set small_m_scheduler=False for uniform K2)"
+            )
         if self.csf_inline_scales:
             if not self.full_coupled or not self.deterministic_output:
                 raise ValueError(
@@ -333,7 +339,16 @@ def arm_key(
         tile_m = spec.grouped_tile_m or select_tile(selected_m)[0]
         if (
             not spec.grouped_tile_m
-            and tile_m in (16, 32)
+            and tile_m == 16
+            and materialized
+            and getattr(spec, "full_coupled", False)
+            and getattr(spec, "deterministic_output", False)
+        ):
+            # Full-coupled grouped owners exist for M32 and M64 only.
+            tile_m = 64
+        elif (
+            not spec.grouped_tile_m
+            and tile_m == 32
             and materialized
             and getattr(spec, "full_coupled", False)
             and getattr(spec, "deterministic_output", False)
@@ -342,11 +357,11 @@ def arm_key(
                 getattr(spec, "csf_inline_scales", False)
                 or getattr(spec, "alphabet", "e4m3") != "e4m3"
             )
-            and not (tile_m == 32 and grouped_m32_uses_m16_1plane(spec))
+            and not grouped_m32_uses_m16_1plane(spec)
         ):
-            # Grouped M16/M32 only decode inline CSF / non-E4M3 alphabets via
-            # the M16 1-plane path (tile_m=32, per-expert rates, I >= 256);
-            # otherwise fall back to the CSF/multi-alphabet M64 prefill arm.
+            # Grouped M32 only decodes inline CSF / non-E4M3 alphabets via
+            # the M16 1-plane path (per-expert rates, I >= 256); otherwise
+            # fall back to the CSF/multi-alphabet M64 prefill arm.
             tile_m = 64
         return (
             materialized,

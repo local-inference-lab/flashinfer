@@ -2009,7 +2009,111 @@ def test_p8_non_e4m3_small_m_one_token_validation_and_routing(
                     mat, sm = select_arm(grouped_spec, rows)
                     key = arm_key(grouped_spec, mat, sm, rows)
                     p8_native_kernel._build_arm(grouped_spec, key)
+
+    # Uniform K2 rejects small_m_scheduler=True up front (both dense and inline CSF)
+    # and routes cleanly to grouped M64 at m=1 when small_m_scheduler=False.
+    for csf_inline in (False, True):
+        with pytest.raises(ValueError, match="k2.*small_m_scheduler"):
+            P8ProgramSpec.from_options(
+                P8RuntimeOptions(
+                    small_m_scheduler=True,
+                    csf_inline_scales=csf_inline,
+                ),
+                rate_set=("k2",),
+                alphabet="e4m3",
+                experts=4,
+                hidden=512,
+                intermediate=256,
+                topk=2,
+            )
+        k2_grouped = P8ProgramSpec.from_options(
+            P8RuntimeOptions(
+                down_remainder="none",
+                small_m_scheduler=False,
+                csf_inline_scales=csf_inline,
+            ),
+            rate_set=("k2",),
+            alphabet="e4m3",
+            experts=4,
+            hidden=512,
+            intermediate=256,
+            topk=2,
+        )
+        assert select_arm(k2_grouped, 1) == (True, False)
+        assert arm_key(k2_grouped, True, False, 1)[2] == 64
+        for cap in (1, 17):
+            for rows in p8_capacity_launch_rows(k2_grouped, cap):
+                mat, sm = select_arm(k2_grouped, rows)
+                key = arm_key(k2_grouped, mat, sm, rows)
+                p8_native_kernel._build_arm(k2_grouped, key)
     assert len(compile_calls) > 0
+
+
+@pytest.mark.parametrize(("alphabet", "compander"), [("e2m1", 1.4), ("hybrid", 2.0)])
+def test_p8_native_grouped_fallback_non_e4m3_one_token_constructor_and_run(
+    alphabet: str, compander: float
+) -> None:
+    """Real P8NativeTPMoE accepts grouped fallback (small_m_scheduler=False, down_remainder='none', force_materialized=None) at m=1."""
+    _require_sm120()
+    from b12x.moe._shared.p8.p8_native_kernel import (
+        P8NativeTPMoE,
+        P8TensorSource,
+        compile_p8_programs,
+    )
+    from b12x.moe._shared.p8.plan import arm_key, select_arm
+
+    dev = torch.device("cuda")
+    tokens, hidden, intermediate, topk = 1, 512, 128, 2
+    tensors, metadata = _synthetic_per_expert_v2_csf_sidecar(
+        alphabet=alphabet, compander_scale=compander
+    )
+
+    torch.manual_seed(909)
+    x = (
+        torch.randn(tokens, hidden, device=dev, dtype=torch.bfloat16) * 0.01
+    ).contiguous()
+    ids = torch.tensor([[0, 2]], device=dev, dtype=torch.int32)
+    w = torch.tensor([[0.6, 0.4]], device=dev, dtype=torch.float32)
+
+    outputs = {}
+    for csf_inline in (False, True):
+        opts = P8RuntimeOptions(
+            down_remainder="none",
+            small_m_scheduler=False,
+            force_materialized=None,
+            compact_scale_storage=True,
+            compact_input_storage=True,
+            csf_inline_scales=csf_inline,
+        )
+        rt = P8NativeTPMoE(
+            P8TensorSource(tensors, metadata),
+            device=dev,
+            tp_rank=0,
+            world_size=2,
+            layer=0,
+            topk=topk,
+            hidden=hidden,
+            intermediate=intermediate,
+            options=opts,
+        )
+        assert select_arm(rt.program_spec, tokens) == (True, False)
+        assert arm_key(rt.program_spec, True, False, tokens)[2] == 64
+        rt.install_compiled_programs(
+            compile_p8_programs(rt.program_spec, tokens, 0), tokens
+        )
+        (scratch_spec,) = rt.scratch_specs(dev, tokens)
+        scratch = torch.full(
+            (scratch_spec.nbytes,), 0x5A, dtype=torch.uint8, device=dev
+        )
+        out = torch.empty_like(x)
+        rt(x, w, ids, out=out, scratch=scratch)
+        torch.cuda.synchronize()
+        outputs[csf_inline] = out
+
+    assert torch.isfinite(outputs[False]).all()
+    assert torch.isfinite(outputs[True]).all()
+    assert float(outputs[False].float().pow(2).mean().sqrt().item()) > 1.0
+    assert torch.equal(outputs[True], outputs[False])
 
 
 def test_p8_native_grouped_unaligned_weights_and_dropped_routes_topk8() -> None:
@@ -2284,19 +2388,22 @@ def _synthetic_uniform_coupled_csf_sidecar(
 
 
 @pytest.mark.parametrize(
-    ("bits", "tokens", "down_remainder"),
+    ("bits", "tokens", "down_remainder", "small_m_scheduler"),
     [
-        (3, 1, "rp2"),
-        (4, 1, "rp2"),
-        (5, 1, "rp2"),
-        (4, 1, "none"),
-        (4, 17, "rp2"),
+        (2, 1, "rp2", True),
+        (2, 1, "rp2", False),
+        (2, 17, "rp2", False),
+        (3, 1, "rp2", True),
+        (4, 1, "rp2", True),
+        (5, 1, "rp2", True),
+        (4, 1, "none", True),
+        (4, 17, "rp2", True),
     ],
 )
 def test_p8_native_uniform_csf_inline_vs_dense_small_m_and_prefill(
-    bits: int, tokens: int, down_remainder: str
+    bits: int, tokens: int, down_remainder: str, small_m_scheduler: bool
 ) -> None:
-    """Uniform-rate inline CSF matches expanded dense scales on both small-M (m=1) and M64 prefill arms."""
+    """Uniform-rate inline CSF matches expanded dense scales (and rejects uniform K2 small-M up front)."""
     _require_sm120()
     from b12x.moe._shared.p8.p8_native_kernel import (
         P8NativeTPMoE,
@@ -2310,6 +2417,30 @@ def test_p8_native_uniform_csf_inline_vs_dense_small_m_and_prefill(
     tensors, metadata = _synthetic_uniform_coupled_csf_sidecar(
         bits=bits, hidden=hidden, intermediate=intermediate
     )
+
+    if bits == 2 and small_m_scheduler:
+        for csf_inline in (False, True):
+            opts = P8RuntimeOptions(
+                down_remainder=down_remainder,
+                small_m_scheduler=True,
+                compact_scale_storage=True,
+                compact_input_storage=True,
+                csf_inline_scales=csf_inline,
+            )
+            with pytest.raises(ValueError, match="k2.*small_m_scheduler"):
+                P8NativeTPMoE(
+                    P8TensorSource(tensors, metadata),
+                    device=dev,
+                    tp_rank=0,
+                    world_size=2,
+                    layer=0,
+                    topk=topk,
+                    hidden=hidden,
+                    intermediate=intermediate,
+                    expected_transform_sha256="c" * 64,
+                    options=opts,
+                )
+        return
 
     torch.manual_seed(404 + bits + tokens)
     x = (
@@ -2327,6 +2458,7 @@ def test_p8_native_uniform_csf_inline_vs_dense_small_m_and_prefill(
     for csf_inline in (False, True):
         opts = P8RuntimeOptions(
             down_remainder=down_remainder,
+            small_m_scheduler=small_m_scheduler,
             compact_scale_storage=True,
             compact_input_storage=True,
             csf_inline_scales=csf_inline,
@@ -2344,12 +2476,12 @@ def test_p8_native_uniform_csf_inline_vs_dense_small_m_and_prefill(
             options=opts,
         )
         materialized, small_m = select_arm(rt.program_spec, tokens)
-        if tokens == 1:
+        if tokens == 1 and small_m_scheduler:
             assert materialized is True and small_m is True
             assert arm_key(rt.program_spec, materialized, small_m, tokens)[2] == 16
         else:
             assert materialized is True and small_m is False
-            if csf_inline:
+            if csf_inline or tokens == 1:
                 assert arm_key(rt.program_spec, materialized, small_m, tokens)[2] == 64
         rt.install_compiled_programs(
             compile_p8_programs(rt.program_spec, tokens, 0), tokens

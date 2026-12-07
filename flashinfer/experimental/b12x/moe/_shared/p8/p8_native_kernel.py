@@ -1150,7 +1150,14 @@ class P8NativeTPMoE:
                 )
             grouped = (
                 not self.small_m_scheduler
-                and self.force_materialized is True
+                and (
+                    self.force_materialized is True
+                    or (
+                        self.full_coupled
+                        and self.deterministic_output
+                        and self.force_materialized is None
+                    )
+                )
                 and self.grouped_tile_m in (0, 32, 64)
             )
             if not (grouped or (self.small_m_scheduler and self.fc1_tile_n == 128)):
@@ -1764,6 +1771,7 @@ class P8NativeTPMoE:
                     m=m,
                     num_topk=self.topk,
                     k=self.hidden,
+                    route_expert_ids=flat_ids,
                     stream=current_cuda_stream(),
                 )
         if self.debug_capture:
