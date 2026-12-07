@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import math
 from typing import Mapping, NamedTuple, Sequence
 
@@ -12,6 +13,8 @@ RATE_TILE_U32 = {"k2": 16, "p25": 20, "k3": 24, "k4": 32, "k5": 40}
 PER_EXPERT_SCHEMA = "glm53-p8-coupled-h512-h128-tp4-rank-per-expert.v1"
 PER_EXPERT_SCHEMA_V2 = "trellismx-p8-coupled-per-expert-rank.v2"
 PER_EXPERT_SCHEMAS = (PER_EXPERT_SCHEMA, PER_EXPERT_SCHEMA_V2)
+SUPPORTED_ALPHABETS = frozenset({"e4m3", "e2m1", "hybrid"})
+COMPANDER_SCALE_BY_ALPHABET = {"e4m3": 2.0, "e2m1": 1.4, "hybrid": 2.0}
 CSF_ROW_BASE_ENCODING = "ue8m0-row-base-offset1-u32-exceptions.v1"
 CSF_ROW_BASE_ACCEPTED = frozenset(
     {
@@ -21,6 +24,57 @@ CSF_ROW_BASE_ACCEPTED = frozenset(
 )
 PAIR_MIX_MULTIPLIER = 1664525
 PAIR_MIX_INCREMENT = 1013904223
+
+
+def validate_alphabet_and_compander(
+    metadata: Mapping[str, object], *, law: str
+) -> tuple[str, float]:
+    """Validate declared TrellisMX alphabet and its paired compander scale."""
+
+    if "alphabet" not in metadata:
+        raise ValueError("TrellisMX metadata is missing required field 'alphabet'")
+    raw_alphabet = metadata["alphabet"]
+    if not isinstance(raw_alphabet, str):
+        raise ValueError(
+            f"TrellisMX metadata 'alphabet' must be a string; got {raw_alphabet!r}"
+        )
+    alphabet = raw_alphabet.strip()
+    if alphabet not in SUPPORTED_ALPHABETS:
+        raise ValueError(
+            f"TrellisMX alphabet must be one of {sorted(SUPPORTED_ALPHABETS)!r}; "
+            f"got {alphabet!r}"
+        )
+    expected_compander = COMPANDER_SCALE_BY_ALPHABET[alphabet]
+    if "compander_scale" in metadata:
+        raw_compander = metadata["compander_scale"]
+        if isinstance(raw_compander, bool):
+            raise ValueError(
+                f"TrellisMX metadata 'compander_scale' must be a number; got {raw_compander!r}"
+            )
+        try:
+            compander = (
+                float(raw_compander)
+                if isinstance(raw_compander, str)
+                else float(raw_compander)
+            )
+        except (TypeError, ValueError) as exc:
+            raise ValueError(
+                f"TrellisMX metadata 'compander_scale' must be a number; got {raw_compander!r}"
+            ) from exc
+        if compander != expected_compander:
+            raise ValueError(
+                f"TrellisMX compander_scale must be {expected_compander} for "
+                f"alphabet {alphabet!r}; got {compander!r} (a different compander "
+                "is a different law)"
+            )
+    elif law == "procedural-mcg-alpha2" and alphabet == "e4m3":
+        compander = expected_compander
+    else:
+        raise ValueError(
+            "TrellisMX metadata is missing required field 'compander_scale'; "
+            f"law {law!r} with alphabet {alphabet!r} does not imply it"
+        )
+    return alphabet, compander
 
 
 def normalize_rate_set(value) -> tuple[str, ...]:
@@ -65,24 +119,28 @@ def max_tile_u32(rate_set: tuple[str, ...]) -> int:
     return max(RATE_TILE_U32[name] for name in rate_set)
 
 
-def decode_row_base_csf_plane(
+def _validate_row_base_csf_exc_index(flat_idx: torch.Tensor, limit: int) -> None:
+    """Validate that 1D exception indices lie in ``[0, limit)`` and strictly increase."""
+
+    if flat_idx.numel() == 0:
+        return
+    if int(flat_idx.min().item()) < 0 or int(flat_idx.max().item()) >= limit:
+        raise ValueError("row-base CSF exception index out of bounds")
+    if flat_idx.numel() > 1 and bool((flat_idx[1:] <= flat_idx[:-1]).any()):
+        raise ValueError("row-base CSF exception indices must be strictly increasing")
+
+
+def _validate_row_base_csf_inputs(
     row_base: torch.Tensor,
     bitplane: torch.Tensor,
     exceptions: torch.Tensor,
     exc_index: torch.Tensor,
     *,
-    shape: Sequence[int],
-) -> torch.Tensor:
-    """Expand a lossless row-base + 1-bit delta + uint32 exception UE8M0 plane.
+    rows: int,
+    cols: int,
+) -> int:
+    """Validate row-base CSF tensor dtypes and shapes; return ``packed_cols``."""
 
-    Implements ``ue8m0-row-base-offset1-u32-exceptions.v1`` bit-exactly on CPU
-    or CUDA without allocating floating-point temporaries.
-    """
-    target = tuple(int(dim) for dim in shape)
-    if len(target) < 2:
-        raise ValueError(f"row-base CSF target shape must be at least 2D; got {target}")
-    cols = target[-1]
-    rows = math.prod(target[:-1])
     if row_base.dtype != torch.uint8 or tuple(row_base.shape) != (rows,):
         raise ValueError(
             f"row_base expected uint8 {(rows,)}, got {row_base.dtype} {tuple(row_base.shape)}"
@@ -102,6 +160,30 @@ def decode_row_base_csf_plane(
         raise ValueError(
             f"exc_index expected 1D uint32/int32/int64 matching exceptions; got {exc_index.dtype} {tuple(exc_index.shape)}"
         )
+    return packed_cols
+
+
+def decode_row_base_csf_plane(
+    row_base: torch.Tensor,
+    bitplane: torch.Tensor,
+    exceptions: torch.Tensor,
+    exc_index: torch.Tensor,
+    *,
+    shape: Sequence[int],
+) -> torch.Tensor:
+    """Expand a lossless row-base + 1-bit delta + uint32 exception UE8M0 plane.
+
+    Implements ``ue8m0-row-base-offset1-u32-exceptions.v1`` bit-exactly on CPU
+    or CUDA without allocating floating-point temporaries.
+    """
+    target = tuple(int(dim) for dim in shape)
+    if len(target) < 2:
+        raise ValueError(f"row-base CSF target shape must be at least 2D; got {target}")
+    cols = target[-1]
+    rows = math.prod(target[:-1])
+    _validate_row_base_csf_inputs(
+        row_base, bitplane, exceptions, exc_index, rows=rows, cols=cols
+    )
     dev = row_base.device
     shifts = torch.arange(8, dtype=torch.uint8, device=dev)
     unpacked = ((bitplane.to(dev)[..., None] >> shifts) & 1).reshape(rows, -1)[:, :cols]
@@ -112,14 +194,65 @@ def decode_row_base_csf_plane(
     )
     if exceptions.numel():
         flat_idx = exc_index.to(device=dev, dtype=torch.int64)
-        if int(flat_idx.min().item()) < 0 or int(flat_idx.max().item()) >= rows * cols:
-            raise ValueError("row-base CSF exception index out of bounds")
-        if flat_idx.numel() > 1 and bool((flat_idx[1:] <= flat_idx[:-1]).any()):
-            raise ValueError(
-                "row-base CSF exception indices must be strictly increasing"
-            )
+        _validate_row_base_csf_exc_index(flat_idx, rows * cols)
         out.reshape(-1)[flat_idx] = exceptions.to(dev)
     return out.reshape(target).contiguous()
+
+
+def sha256_row_base_csf_plane(
+    row_base: torch.Tensor,
+    bitplane: torch.Tensor,
+    exceptions: torch.Tensor,
+    exc_index: torch.Tensor,
+    *,
+    shape: Sequence[int],
+    chunk_rows: int = 4096,
+) -> str:
+    """Compute the SHA-256 digest of a row-base CSF plane's logical UE8M0 bytes in bounded chunks."""
+
+    target = tuple(int(dim) for dim in shape)
+    if len(target) < 2:
+        raise ValueError(f"row-base CSF target shape must be at least 2D; got {target}")
+    cols = target[-1]
+    rows = math.prod(target[:-1])
+    _validate_row_base_csf_inputs(
+        row_base, bitplane, exceptions, exc_index, rows=rows, cols=cols
+    )
+    rb_cpu = row_base.detach().cpu().contiguous()
+    bp_cpu = bitplane.detach().cpu().contiguous()
+    exc_cpu = exceptions.detach().cpu().contiguous()
+    flat_idx = exc_index.detach().cpu().to(dtype=torch.int64).contiguous()
+    _validate_row_base_csf_exc_index(flat_idx, rows * cols)
+    shifts = torch.arange(8, dtype=torch.uint8)
+    hasher = hashlib.sha256()
+    step = max(1, int(chunk_rows))
+    n_exc = int(flat_idx.numel())
+    exc_pos = 0
+    for r0 in range(0, rows, step):
+        r1 = min(rows, r0 + step)
+        unpacked = ((bp_cpu[r0:r1, :, None] >> shifts) & 1).reshape(r1 - r0, -1)[
+            :, :cols
+        ]
+        block = (
+            (rb_cpu[r0:r1].to(torch.int16).unsqueeze(-1) + unpacked.to(torch.int16))
+            .to(torch.uint8)
+            .contiguous()
+        )
+        if exc_pos < n_exc:
+            elem_start = r0 * cols
+            elem_end = r1 * cols
+            end_pos = (
+                int(
+                    torch.searchsorted(flat_idx[exc_pos:], elem_end, right=False).item()
+                )
+                + exc_pos
+            )
+            if end_pos > exc_pos:
+                sub_idx = flat_idx[exc_pos:end_pos] - elem_start
+                block.reshape(-1)[sub_idx] = exc_cpu[exc_pos:end_pos]
+                exc_pos = end_pos
+        hasher.update(memoryview(block.numpy()))
+    return hasher.hexdigest()
 
 
 def pack_per_expert_streams_cpu(
@@ -229,28 +362,9 @@ def pack_row_base_csf_to_block_payload(
             f"group_rows={group_rows}"
         )
     total_rows = experts * rows
-    packed_cols = (columns + 7) // 8
-    if row_base.dtype != torch.uint8 or tuple(row_base.shape) != (total_rows,):
-        raise ValueError(
-            f"row_base expected uint8 {(total_rows,)}, got {row_base.dtype} {tuple(row_base.shape)}"
-        )
-    if bitplane.dtype != torch.uint8 or tuple(bitplane.shape) != (
-        total_rows,
-        packed_cols,
-    ):
-        raise ValueError(
-            f"bitplane expected uint8 {(total_rows, packed_cols)}, got {bitplane.dtype} {tuple(bitplane.shape)}"
-        )
-    if exceptions.dtype != torch.uint8 or exceptions.ndim != 1:
-        raise ValueError(
-            f"exceptions expected 1D uint8, got {exceptions.dtype} {tuple(exceptions.shape)}"
-        )
-    if exc_index.dtype not in (torch.uint32, torch.int32, torch.int64) or tuple(
-        exc_index.shape
-    ) != tuple(exceptions.shape):
-        raise ValueError(
-            f"exc_index expected 1D uint32/int32/int64 matching exceptions; got {exc_index.dtype} {tuple(exc_index.shape)}"
-        )
+    packed_cols = _validate_row_base_csf_inputs(
+        row_base, bitplane, exceptions, exc_index, rows=total_rows, cols=columns
+    )
 
     dev = torch.device(device)
     sections = rows // sec_rows
@@ -273,8 +387,10 @@ def pack_row_base_csf_to_block_payload(
     ).contiguous()
 
     if clamp_max < 255:
-        if int(rb_gpu.max().item()) >= clamp_max:
-            rb_gpu = rb_gpu.clamp(max=clamp_max - 1)
+        saturated = rb_gpu >= clamp_max
+        if bool(saturated.any()):
+            bp_gpu = torch.where(saturated[:, None], torch.zeros_like(bp_gpu), bp_gpu)
+            rb_gpu = rb_gpu.clamp(max=clamp_max)
         if exc_gpu.numel() > 0:
             exc_gpu = exc_gpu.clamp(max=clamp_max)
 
@@ -284,11 +400,7 @@ def pack_row_base_csf_to_block_payload(
 
     total_groups = num_sec_experts * groups
     if n_exc > 0:
-        if (
-            int(idx_gpu.min().item()) < 0
-            or int(idx_gpu.max().item()) >= total_rows * columns
-        ):
-            raise ValueError("row-base CSF exception index out of bounds")
+        _validate_row_base_csf_exc_index(idx_gpu, total_rows * columns)
         row_global = idx_gpu // columns
         col = idx_gpu % columns
         e = row_global // rows
@@ -385,6 +497,229 @@ def pack_row_base_csf_to_block_payload(
     )
 
 
+def validate_csf_block_payload_storage(
+    storage: torch.Tensor,
+    *,
+    experts: int,
+    section_rows: int,
+    columns: int,
+    sections: int = 1,
+) -> tuple[object, int, int]:
+    """Validate flat ``destination=3`` 1-bit CSF payload storage header and bounds.
+
+    Returns ``(layout, values_offset, n_exc)``.
+    """
+    from b12x._lib.quant.csf_blocks import BlockStorageLayout
+
+    experts = int(experts)
+    section_rows = int(section_rows)
+    columns = int(columns)
+    sections = int(sections)
+    if (
+        experts <= 0
+        or section_rows <= 0
+        or columns <= 0
+        or sections <= 0
+        or section_rows % 128 != 0
+        or columns % 4 != 0
+    ):
+        raise ValueError(
+            "CSF block payload requires 128-aligned section_rows and 4-aligned columns; "
+            f"got experts={experts}, section_rows={section_rows}, columns={columns}, sections={sections}"
+        )
+    if (
+        not isinstance(storage, torch.Tensor)
+        or storage.dtype != torch.uint8
+        or storage.ndim != 1
+        or not storage.is_contiguous()
+    ):
+        raise ValueError("CSF block payload storage must be 1D contiguous uint8")
+    num_sec_experts = experts * sections
+    layout = BlockStorageLayout(
+        section_rows, columns, num_sec_experts, "mxfp4", group_records=True
+    )
+    if storage.numel() < layout.source_records:
+        raise ValueError(
+            f"CSF block payload storage too short ({storage.numel()} < {layout.source_records})"
+        )
+    values_offset = int(storage[:8].view(torch.int64).item())
+    if (
+        values_offset < layout.source_records
+        or (values_offset - layout.source_records) % 2 != 0
+    ):
+        raise ValueError(
+            f"CSF block payload has invalid values_offset={values_offset} "
+            f"(source_records={layout.source_records})"
+        )
+    n_exc = (values_offset - layout.source_records) // 2
+    if values_offset + n_exc > storage.numel():
+        raise ValueError(
+            f"CSF block payload exception region exceeds storage "
+            f"({values_offset + n_exc} > {storage.numel()})"
+        )
+    return layout, values_offset, n_exc
+
+
+def decode_csf_block_payload_expert_chunk(
+    storage: torch.Tensor,
+    *,
+    experts: int,
+    section_rows: int,
+    columns: int,
+    sections: int = 1,
+    expert_start: int,
+    expert_end: int,
+    validated: tuple[object, int, int] | None = None,
+) -> torch.Tensor:
+    """Decode logical UE8M0 scales for ``[expert_start, expert_end)`` from ``destination=3`` CSF storage."""
+
+    if validated is None:
+        layout, values_offset, n_exc = validate_csf_block_payload_storage(
+            storage,
+            experts=experts,
+            section_rows=section_rows,
+            columns=columns,
+            sections=sections,
+        )
+    else:
+        layout, values_offset, n_exc = validated
+    e0 = int(expert_start)
+    e1 = int(expert_end)
+    if not (0 <= e0 < e1 <= int(experts)):
+        raise ValueError(
+            f"CSF decode expert slice [{e0}, {e1}) out of range for experts={experts}"
+        )
+    dev = storage.device
+    s0 = e0 * int(sections)
+    s1 = e1 * int(sections)
+    chunk_se = s1 - s0
+    rg_count = int(section_rows) // 128
+    cg = int(columns) // 4
+    groups = rg_count * cg
+    pages = (groups + 31) // 32
+
+    bases = storage[
+        layout.bases + s0 * section_rows : layout.bases + s1 * section_rows
+    ].reshape(chunk_se, section_rows)
+    code_bytes = storage[
+        layout.codes + s0 * layout.code_bytes : layout.codes + s1 * layout.code_bytes
+    ].reshape(chunk_se, rg_count, cg, 64)
+    lo = code_bytes & 0x0F
+    hi = code_bytes >> 4
+    nib_grp = torch.stack((lo, hi), dim=-1).reshape(chunk_se, rg_count, cg, 128)
+    nibbles = nib_grp.permute(0, 1, 3, 2)
+    shifts = torch.arange(4, dtype=torch.uint8, device=dev)
+    deltas = ((nibbles[..., None] >> shifts) & 1).reshape(
+        chunk_se, section_rows, columns
+    )
+    out_i16 = bases.to(torch.int16).unsqueeze(-1) + deltas.to(torch.int16)
+    if int(out_i16.max().item()) > 255:
+        raise ValueError("CSF block payload decoded scale overflows uint8")
+    out = out_i16.to(torch.uint8)
+
+    page_bases = (
+        storage[layout.page_bases + s0 * pages * 4 : layout.page_bases + s1 * pages * 4]
+        .view(torch.uint32)
+        .reshape(chunk_se, pages)
+        .to(torch.int64)
+    )
+    offsets = (
+        storage[
+            layout.offsets + s0 * (groups + pages) * 2 : layout.offsets
+            + s1 * (groups + pages) * 2
+        ]
+        .view(torch.uint16)
+        .reshape(chunk_se, groups + pages)
+        .to(torch.int64)
+    )
+    g_ids = torch.arange(groups, device=dev, dtype=torch.int64)
+    g_pages = g_ids // 32
+    g_slot = g_ids + g_pages
+    pb = page_bases[:, g_pages]
+    starts = pb + offsets[:, g_slot]
+    ends = pb + offsets[:, g_slot + 1]
+    if (
+        bool((ends < starts).any())
+        or bool((starts < 0).any())
+        or bool((ends > n_exc).any())
+    ):
+        raise ValueError("CSF block payload group exception offsets out of bounds")
+    counts = ends - starts
+    chunk_exc = int(counts.sum().item())
+    if chunk_exc > 0:
+        flat_starts = starts.reshape(-1)
+        flat_counts = counts.reshape(-1)
+        nz = flat_counts.nonzero(as_tuple=False).squeeze(-1)
+        nz_starts = flat_starts[nz]
+        nz_counts = flat_counts[nz]
+        group_of_exc = torch.repeat_interleave(nz, nz_counts)
+        cum = torch.cumsum(nz_counts, dim=0)
+        group_base_exc = cum - nz_counts
+        within = torch.arange(
+            chunk_exc, device=dev, dtype=torch.int64
+        ) - torch.repeat_interleave(group_base_exc, nz_counts)
+        rec_idx = torch.repeat_interleave(nz_starts, nz_counts) + within
+        pos_all = storage[
+            layout.source_records : layout.source_records + 2 * n_exc
+        ].view(torch.uint16)
+        val_all = storage[values_offset : values_offset + n_exc]
+        exc_pos = pos_all[rec_idx].to(torch.int64)
+        if int(exc_pos.max().item()) >= 512:
+            raise ValueError("CSF block payload exception position out of bounds")
+        exc_val = val_all[rec_idx]
+        se_local = group_of_exc // groups
+        grp = group_of_exc % groups
+        rg = grp // cg
+        cg_idx = grp % cg
+        r = rg * 128 + (exc_pos // 4)
+        c = cg_idx * 4 + (exc_pos % 4)
+        out[se_local, r, c] = exc_val
+    return out.reshape(
+        e1 - e0, int(sections) * int(section_rows), int(columns)
+    ).contiguous()
+
+
+def decode_csf_block_payload_storage(
+    storage: torch.Tensor,
+    *,
+    experts: int,
+    section_rows: int,
+    columns: int,
+    sections: int = 1,
+    chunk_experts: int = 16,
+) -> torch.Tensor:
+    """Decode an entire ``destination=3`` CSF payload storage into ``uint8 [E, sections*section_rows, columns]``."""
+
+    validated = validate_csf_block_payload_storage(
+        storage,
+        experts=experts,
+        section_rows=section_rows,
+        columns=columns,
+        sections=sections,
+    )
+    out = torch.empty(
+        (int(experts), int(sections) * int(section_rows), int(columns)),
+        dtype=torch.uint8,
+        device=storage.device,
+    )
+    step = max(1, int(chunk_experts))
+    for e0 in range(0, int(experts), step):
+        e1 = min(int(experts), e0 + step)
+        out[e0:e1].copy_(
+            decode_csf_block_payload_expert_chunk(
+                storage,
+                experts=experts,
+                section_rows=section_rows,
+                columns=columns,
+                sections=sections,
+                expert_start=e0,
+                expert_end=e1,
+                validated=validated,
+            )
+        )
+    return out
+
+
 class CsfInlineGeometry(NamedTuple):
     """Named 11-field geometry tuple consumed by :class:`CsfInlineReader`."""
 
@@ -425,6 +760,7 @@ def csf_inline_geometry(
 
 
 __all__ = [
+    "COMPANDER_SCALE_BY_ALPHABET",
     "CSF_ROW_BASE_ACCEPTED",
     "CSF_ROW_BASE_ENCODING",
     "CsfInlineGeometry",
@@ -435,11 +771,17 @@ __all__ = [
     "PER_EXPERT_SCHEMAS",
     "RATE_CODE",
     "RATE_TILE_U32",
+    "SUPPORTED_ALPHABETS",
     "csf_inline_geometry",
+    "decode_csf_block_payload_expert_chunk",
+    "decode_csf_block_payload_storage",
     "decode_row_base_csf_plane",
     "max_tile_u32",
     "normalize_rate_set",
     "pack_per_expert_streams_cpu",
     "pack_row_base_csf_to_block_payload",
     "rate_set_bits",
+    "sha256_row_base_csf_plane",
+    "validate_alphabet_and_compander",
+    "validate_csf_block_payload_storage",
 ]

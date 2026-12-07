@@ -178,6 +178,23 @@ def test_row_base_csf_inline_block_payload_roundtrip(
     plane = torch.where(exc_mask, exc_vals, plane)
 
     rb, bp, ex, ei = _encode_row_base_csf(plane)
+    # Force an exception-free row encoded explicitly with base 247 and zero deltas
+    # (and a row with base 246 + 0/1 deltas reaching 247) so the UE8M0 clamp ceiling
+    # is verified end-to-end on SM120 hardware.
+    row_247 = 0
+    row_246 = 1
+    ei_i64 = ei.to(torch.int64)
+    keep = (ei_i64 < row_247 * cols) | (ei_i64 >= (row_246 + 1) * cols)
+    ex = ex[keep].contiguous()
+    ei = ei[keep].contiguous()
+    rb[row_247] = 247
+    bp[row_247].zero_()
+    plane[0, row_247, :] = 247
+    rb[row_246] = 246
+    bp[row_246].fill_(0xAA)
+    plane[0, row_246, :] = torch.tensor(
+        [246 + (c & 1) for c in range(cols)], dtype=torch.uint8
+    )
     assert torch.equal(
         decode_row_base_csf_plane(rb, bp, ex, ei, shape=(experts, rows, cols)), plane
     )
@@ -673,3 +690,371 @@ def test_non_p8_trellismx_fallback_rejects_non_e4m3_alphabet(
             experts=prepared,
             capacity=moe.ExecutionCapacity(max_tokens=8, top_k=top_k),
         )
+
+
+def test_p8_admitted_top12_geometry_has_nonempty_space_and_valid_default() -> None:
+    """Admitted top-k=12 geometry (E=384, M=16, direct_tokens=16) has a nonempty space and legal default."""
+    from b12x.moe._shared.p8.launch import P8LaunchConfig
+    from b12x.moe._shared.p8.plan import p8_scratch_layout_for
+    from b12x.moe.fused_moe.trellismx_p8 import (
+        P8_BACKEND,
+        P8_TUNING,
+        TrellisMxP8Query,
+        _p8_parameter_space,
+        _validate_p8_config,
+    )
+
+    for csf_inline in (False, True):
+        for num_tokens, top_k, expected_stride in (
+            (16, 12, 256),
+            (17, 12, 256),
+            (16, 16, 320),
+            (16, 384, 6208),
+        ):
+            query = TrellisMxP8Query(
+                backend=P8_BACKEND,
+                package="b12x",
+                options="dsv41",
+                num_experts=384,
+                hidden_size=4096,
+                intermediate_size=512,
+                top_k=top_k,
+                num_tokens=num_tokens,
+                bits=4,
+                rate_set=("k2", "k3", "k4"),
+                direct_tokens=16,
+                csf_inline_scales=csf_inline,
+            )
+            space = _p8_parameter_space(query, device=None)
+            configs = [cfg for _, cfg in P8_TUNING.choices(query, None)]
+            assert len(configs) > 0, (csf_inline, num_tokens, top_k)
+            assert len(list(space.configurations())) > 0
+            default = P8_TUNING.default_config(query, None)
+            assert default.rp2_stride == expected_stride
+            assert default in configs
+            P8_TUNING.validate_config(query, default, None)
+            with pytest.raises(ValueError, match="must exceed"):
+                _validate_p8_config(query, P8LaunchConfig.serving(), None)
+
+    spec_top12 = P8ProgramSpec.from_options(
+        P8RuntimeOptions(),
+        rate_set=("k2", "k3", "k4"),
+        alphabet="hybrid",
+        experts=384,
+        hidden=4096,
+        intermediate=512,
+        topk=12,
+    )
+    assert spec_top12.rp2_stride == 256
+    layout = p8_scratch_layout_for(spec_top12, 16)
+    assert layout.region("packed_a").nbytes // spec_top12.hidden >= 256 + 16
+    assert layout.region("scale_flat").nbytes >= (256 + 16) * (spec_top12.hidden // 32)
+
+
+def test_row_base_csf_pack_preserves_valid_base_247() -> None:
+    """Packing preserves UE8M0 base 247 with zero deltas and clears saturated increments."""
+    from b12x.moe._shared.p8.rates import decode_csf_block_payload_storage
+
+    experts, rows, cols = 2, 256, 16
+    total_rows = experts * rows
+    rb = torch.full((total_rows,), 127, dtype=torch.uint8)
+    bp = torch.zeros((total_rows, cols // 8), dtype=torch.uint8)
+
+    # Row 0: exception-free base 247, zero deltas -> must decode to 247 everywhere.
+    rb[0] = 247
+    bp[0] = 0
+    # Row 1: saturated base 247 with nonzero delta bits -> increments cleared -> 247 everywhere.
+    rb[1] = 247
+    bp[1] = 0xFF
+    # Row 2: saturated base 250 with delta bits -> clamped to 247, increments cleared -> 247.
+    rb[2] = 250
+    bp[2] = 0xAA
+    # Row 3: base 246 with alternating 0/1 deltas -> decodes to 246 and 247.
+    rb[3] = 246
+    bp[3] = 0xAA
+    # Row 4: base 247 with an in-range exception (120) and an above-ceiling exception (250 -> 247).
+    rb[4] = 247
+    bp[4] = 0
+    ex = torch.tensor([120, 250], dtype=torch.uint8)
+    ei = torch.tensor([4 * cols + 3, 4 * cols + 9], dtype=torch.uint32)
+
+    payload = pack_row_base_csf_to_block_payload(
+        rb,
+        bp,
+        ex,
+        ei,
+        experts=experts,
+        rows=rows,
+        columns=cols,
+        group_rows=128,
+        device=torch.device("cpu"),
+    )
+    decoded = decode_csf_block_payload_storage(
+        payload.storage,
+        experts=experts,
+        section_rows=128,
+        columns=cols,
+        sections=2,
+    )
+    assert torch.equal(decoded[0, 0], torch.full((cols,), 247, dtype=torch.uint8))
+    assert torch.equal(decoded[0, 1], torch.full((cols,), 247, dtype=torch.uint8))
+    assert torch.equal(decoded[0, 2], torch.full((cols,), 247, dtype=torch.uint8))
+    assert torch.equal(
+        decoded[0, 3],
+        torch.tensor([246 + (c & 1) for c in range(cols)], dtype=torch.uint8),
+    )
+    expected_row4 = torch.full((cols,), 247, dtype=torch.uint8)
+    expected_row4[3] = 120
+    expected_row4[9] = 247
+    assert torch.equal(decoded[0, 4], expected_row4)
+
+
+@pytest.mark.parametrize(
+    "bad_indices",
+    [
+        [5, 5],  # duplicate coordinate
+        [10, 5],  # descending coordinates
+    ],
+)
+def test_row_base_csf_rejects_duplicate_and_descending_exception_indices(
+    bad_indices: list[int],
+) -> None:
+    """Both dense and inline CSF loaders enforce strictly increasing exception indices."""
+    from b12x.moe._shared.p8.rates import sha256_row_base_csf_plane
+
+    experts, rows, cols = 2, 256, 16
+    total_rows = experts * rows
+    rb = torch.full((total_rows,), 127, dtype=torch.uint8)
+    bp = torch.zeros((total_rows, cols // 8), dtype=torch.uint8)
+    ex = torch.tensor([120, 121], dtype=torch.uint8)
+    ei = torch.tensor(bad_indices, dtype=torch.uint32)
+
+    with pytest.raises(ValueError, match="strictly increasing"):
+        decode_row_base_csf_plane(rb, bp, ex, ei, shape=(experts, rows, cols))
+    with pytest.raises(ValueError, match="strictly increasing"):
+        sha256_row_base_csf_plane(rb, bp, ex, ei, shape=(experts, rows, cols))
+    with pytest.raises(ValueError, match="strictly increasing"):
+        pack_row_base_csf_to_block_payload(
+            rb,
+            bp,
+            ex,
+            ei,
+            experts=experts,
+            rows=rows,
+            columns=cols,
+            group_rows=128,
+            device=torch.device("cpu"),
+        )
+
+
+def _synthetic_per_expert_v2_csf_sidecar(
+    *,
+    alphabet: str = "e2m1",
+    compander_scale: str | None = "1.4",
+    experts: int = 4,
+    hidden: int = 512,
+    intermediate: int = 128,
+    world_size: int = 2,
+    layer: int = 0,
+    rank: int = 0,
+):
+    from b12x.moe._shared.p8.p8_coupled_scales import tensor_sha256
+    from b12x.moe._shared.p8.rates import PAIR_MIX_INCREMENT, PAIR_MIX_MULTIPLIER
+
+    gen = torch.Generator(device="cpu").manual_seed(29)
+    rates_order = ("k2", "k3")
+    counts = {"k2": 2, "p25": 0, "k3": 2, "k4": 0}
+    expert_rate_u8 = torch.tensor(
+        [RATE_CODE["k2"], RATE_CODE["k2"], RATE_CODE["k3"], RATE_CODE["k3"]],
+        dtype=torch.uint8,
+    )
+    expert_slot_u16 = torch.tensor([0, 1, 0, 1], dtype=torch.uint16)
+
+    w13_scale = torch.randint(
+        118,
+        132,
+        (experts, 2 * intermediate, hidden // 32),
+        generator=gen,
+        dtype=torch.int32,
+    ).to(torch.uint8)
+    w2_scale = torch.randint(
+        118,
+        132,
+        (experts, hidden, intermediate // 32),
+        generator=gen,
+        dtype=torch.int32,
+    ).to(torch.uint8)
+    w13_rb, w13_bp, w13_ex, w13_ei = _encode_row_base_csf(w13_scale)
+    w2_rb, w2_bp, w2_ex, w2_ei = _encode_row_base_csf(w2_scale)
+
+    tensors: dict[str, torch.Tensor] = {
+        "expert_rate_u8": expert_rate_u8,
+        "expert_slot_u16": expert_slot_u16,
+        "w13_scale_csf_base": w13_rb,
+        "w13_scale_csf_bitplane": w13_bp,
+        "w13_scale_csf_exceptions": w13_ex,
+        "w13_scale_csf_exc_index": w13_ei,
+        "w2_scale_csf_base": w2_rb,
+        "w2_scale_csf_bitplane": w2_bp,
+        "w2_scale_csf_exceptions": w2_ex,
+        "w2_scale_csf_exc_index": w2_ei,
+        "gate_up_suh_fp16": torch.ones(hidden, dtype=torch.float16),
+        "intermediate_scales_fp16": torch.ones(
+            (experts, 3 * intermediate), dtype=torch.float16
+        ),
+        "down_svh_fp16": torch.ones(hidden, dtype=torch.float16),
+        "coupled_sign_draw_u8": torch.zeros(experts, dtype=torch.uint8),
+    }
+    for rate in rates_order:
+        count = counts[rate]
+        words = 2 * RATE_TILE_U32[rate]
+        tensors[f"w13_trellis_{rate}"] = torch.randint(
+            -32768,
+            32767,
+            (2, count, hidden // 16, intermediate // 16, words),
+            generator=gen,
+            dtype=torch.int16,
+        )
+        tensors[f"w2_trellis_{rate}"] = torch.randint(
+            -32768,
+            32767,
+            (count, intermediate // 16, hidden // 16, words),
+            generator=gen,
+            dtype=torch.int16,
+        )
+    metadata: dict[str, str] = {
+        "schema": PER_EXPERT_SCHEMA_V2,
+        "layer": str(layer),
+        "rank": str(rank),
+        "tp_size": str(world_size),
+        "world_size": str(world_size),
+        "law": "procedural-npk",
+        "alphabet": alphabet,
+        "scale": "ue8m0-k32",
+        "pair_mix_multiplier": str(PAIR_MIX_MULTIPLIER),
+        "pair_mix_increment": str(PAIR_MIX_INCREMENT),
+        "rate_set": ",".join(rates_order),
+        "rate_assignment_sha256": "b" * 64,
+        "csf_encoding": CSF_ROW_BASE_ENCODING,
+        "sha256_w13_scale_ue8m0": tensor_sha256(w13_scale),
+        "sha256_w2_scale_ue8m0": tensor_sha256(w2_scale),
+        **{f"experts_{rate}": str(count) for rate, count in counts.items()},
+    }
+    if compander_scale is not None:
+        metadata["compander_scale"] = compander_scale
+    for name in ("gate_up_suh_fp16", "intermediate_scales_fp16", "down_svh_fp16"):
+        metadata[f"sha256_{name}"] = tensor_sha256(tensors[name])
+    return tensors, metadata
+
+
+@pytest.mark.parametrize("csf_inline", [False, True])
+def test_p8_native_honors_csf_scale_digests_in_dense_and_inline_modes(
+    csf_inline: bool,
+) -> None:
+    """Declared W13/W2 UE8M0 SHA-256 digests are enforced identically in dense and inline CSF modes."""
+    from b12x.moe._shared.p8.p8_native_kernel import P8NativeTPMoE, P8TensorSource
+
+    tensors, metadata = _synthetic_per_expert_v2_csf_sidecar()
+    opts = P8RuntimeOptions(
+        compact_scale_storage=True,
+        compact_input_storage=True,
+        csf_inline_scales=csf_inline,
+    )
+    rt = P8NativeTPMoE(
+        P8TensorSource(tensors, metadata),
+        device=torch.device("cpu"),
+        tp_rank=0,
+        world_size=2,
+        layer=0,
+        topk=2,
+        hidden=512,
+        intermediate=128,
+        options=opts,
+    )
+    assert rt.csf_inline_scales is csf_inline
+    assert rt.alphabet == "e2m1"
+
+    for key in ("sha256_w13_scale_ue8m0", "sha256_w2_scale_ue8m0"):
+        stale_meta = dict(metadata)
+        stale_meta[key] = "0" * 64
+        with pytest.raises(
+            RuntimeError,
+            match=f"expanded CSF scale hash mismatch for {key.removeprefix('sha256_')}",
+        ):
+            P8NativeTPMoE(
+                P8TensorSource(tensors, stale_meta),
+                device=torch.device("cpu"),
+                tp_rank=0,
+                world_size=2,
+                layer=0,
+                topk=2,
+                hidden=512,
+                intermediate=128,
+                options=opts,
+            )
+
+
+@pytest.mark.parametrize(
+    ("alphabet", "compander", "match"),
+    [
+        ("e2m1", "2.0", "compander_scale must be 1.4"),
+        ("hybrid", "1.4", "compander_scale must be 2.0"),
+        ("e4m3", "1.4", "compander_scale must be 2.0"),
+        ("e2m1", None, "missing required field 'compander_scale'"),
+    ],
+)
+def test_p8_native_validates_per_expert_v2_compander_scale(
+    alphabet: str, compander: str | None, match: str
+) -> None:
+    """Direct P8NativeTPMoE construction rejects inconsistent alphabet/compander_scale metadata."""
+    from b12x.moe._shared.p8.p8_native_kernel import P8NativeTPMoE, P8TensorSource
+
+    tensors, metadata = _synthetic_per_expert_v2_csf_sidecar(
+        alphabet=alphabet, compander_scale=compander
+    )
+    opts = P8RuntimeOptions(
+        compact_scale_storage=True,
+        compact_input_storage=True,
+        csf_inline_scales=True,
+    )
+    with pytest.raises(RuntimeError, match=match):
+        P8NativeTPMoE(
+            P8TensorSource(tensors, metadata),
+            device=torch.device("cpu"),
+            tp_rank=0,
+            world_size=2,
+            layer=0,
+            topk=2,
+            hidden=512,
+            intermediate=128,
+            options=opts,
+        )
+
+
+@pytest.mark.parametrize(
+    ("args", "match"),
+    [
+        (["--bench", "--bench-iters", "0"], "--bench-iters must be positive"),
+        (["--bench", "--bench-warmup", "-1"], "--bench-warmup must be non-negative"),
+    ],
+)
+def test_p8_example_cli_validates_bench_arguments(args: list[str], match: str) -> None:
+    """Example CLI rejects non-positive --bench-iters and negative --bench-warmup before loading."""
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    script = (
+        Path(__file__).resolve().parents[4]
+        / "examples"
+        / "experimental"
+        / "b12x_trellismx_p8_runtime.py"
+    )
+    proc = subprocess.run(
+        [sys.executable, str(script), *args],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 2
+    assert match in proc.stderr

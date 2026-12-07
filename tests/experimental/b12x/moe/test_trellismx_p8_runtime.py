@@ -98,6 +98,7 @@ SERVING_RESOLVED = {
     "prefill_chunk_tokens": 0,
     "grid_policy": True,
     "compact_input_storage": False,
+    "csf_inline_scales": False,
     "force_materialized": None,
     "mac_override": None,
 }

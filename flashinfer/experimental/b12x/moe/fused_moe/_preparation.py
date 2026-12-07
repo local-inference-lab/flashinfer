@@ -2071,12 +2071,20 @@ def _validate_trellismx_declaration(experts, capacity, routing, invocation) -> N
     if invocation.get("a4_prefill") is True:
         raise ValueError("TrellisMX has no A4 prefill precision")
     record = getattr(experts._impl.representation, "value", None)
-    if record is not None and getattr(record, "trellis_alphabet", "e4m3") != "e4m3":
-        raise ValueError(
-            "non-P8 TrellisMX fallback supports alphabet='e4m3' only; "
-            f"got {record.trellis_alphabet!r} (attach a P8 runtime with "
-            "trellismx_p8.attach_trellismx_p8_runtime)"
+    if record is not None:
+        from ._impl import (
+            _PreparedW4A8TrellisWeights,
+            _require_unpacked_trellismx_fallback,
         )
+
+        if isinstance(record, _PreparedW4A8TrellisWeights):
+            _require_unpacked_trellismx_fallback(record)
+        elif getattr(record, "trellis_alphabet", "e4m3") != "e4m3":
+            raise ValueError(
+                "non-P8 TrellisMX fallback supports alphabet='e4m3' only; "
+                f"got {record.trellis_alphabet!r} (attach a P8 runtime with "
+                "trellismx_p8.attach_trellismx_p8_runtime)"
+            )
 
 
 def plan(

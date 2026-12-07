@@ -694,6 +694,9 @@ def test_replace_keeps_the_runtime_only_while_compatible(fake_backend) -> None:
             dataclasses.replace(record, **{name: getattr(record, name).clone()})
     with pytest.raises(TrellisMxP8IncompatibleError, match="trellis_bits"):
         dataclasses.replace(record, trellis_bits=3)
+    for other_alphabet in ("e2m1", "hybrid"):
+        with pytest.raises(TrellisMxP8IncompatibleError, match="trellis_alphabet"):
+            dataclasses.replace(record, trellis_alphabet=other_alphabet)
     # The bundle's own canonical-storage guard or the attachment rejects it.
     with pytest.raises(ValueError, match="canonical scale storage|w1_blockscale"):
         dataclasses.replace(impl, w1_blockscale=record.w13_sfb.clone())
@@ -973,6 +976,19 @@ def test_the_descriptor_keeps_the_record_contract(fake_backend) -> None:
     record = _record(pickle.loads(pickle.dumps(attached)))
     with pytest.raises(TrellisMxP8IncompatibleError, match="trellis_bits"):
         dataclasses.replace(record, trellis_bits=3)
+    for other_alphabet in ("e2m1", "hybrid"):
+        with pytest.raises(TrellisMxP8IncompatibleError, match="trellis_alphabet"):
+            dataclasses.replace(record, trellis_alphabet=other_alphabet)
+    # Even an older descriptor omitting trellis_alphabet from _fields checks contract.alphabet.
+    legacy_desc = dataclasses.replace(
+        record.p8,
+        _fields=tuple(
+            item for item in record.p8._fields if item[0] != "trellis_alphabet"
+        ),
+    )
+    legacy_record = dataclasses.replace(record, p8=legacy_desc)
+    with pytest.raises(TrellisMxP8IncompatibleError, match="trellis_alphabet"):
+        dataclasses.replace(legacy_record, trellis_alphabet="e2m1")
     with pytest.raises(TrellisMxP8IncompatibleError, match="down_svh"):
         dataclasses.replace(record, down_svh=record.down_svh[..., :8].clone())
     # Addresses and contents are not visible to a descriptor; rebinding verifies them.
@@ -1715,3 +1731,343 @@ def test_trellis_launch_policy_bits_round_trip(clusters, flags) -> None:
         clusters,
     )
     assert _impl._decode_dynamic_trellis_policy(policy) == (exact, fp32, npk, prequant)
+
+
+# --------------------------------------------------------------------------- #
+# inline CSF attachment: scale verification, identity, pickle/rebind, detach
+# --------------------------------------------------------------------------- #
+
+
+def _encode_row_base_csf_cpu(
+    plane: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    flat = plane.detach().cpu().contiguous().reshape(-1, plane.shape[-1])
+    rows, cols = flat.shape
+    base = flat[:, 0].clone()
+    delta = flat.to(torch.int16) - base[:, None].to(torch.int16)
+    in_range = (delta == 0) | (delta == 1)
+    bits = (delta == 1).to(torch.uint8)
+    pad = (8 - (cols % 8)) % 8
+    if pad:
+        bits = torch.cat((bits, torch.zeros((rows, pad), dtype=torch.uint8)), dim=1)
+    shifts = torch.arange(8, dtype=torch.uint8)
+    bitplane = (
+        (bits.reshape(rows, -1, 8) << shifts)
+        .sum(dim=-1, dtype=torch.int16)
+        .to(torch.uint8)
+        .contiguous()
+    )
+    exc_flat = (~in_range).reshape(-1).nonzero(as_tuple=False).squeeze(-1)
+    exceptions = flat.reshape(-1)[exc_flat].to(torch.uint8).contiguous()
+    exc_index = exc_flat.to(torch.uint32).contiguous()
+    return base.contiguous(), bitplane, exceptions, exc_index
+
+
+def _csf_inline_runtime(
+    fake_backend,
+    tensors,
+    prepared,
+    *,
+    w13_scale: torch.Tensor | None = None,
+    w2_scale: torch.Tensor | None = None,
+    packed_boundary: torch.Tensor | None = None,
+    **overrides,
+):
+    from b12x.moe._shared.p8.rates import pack_row_base_csf_to_block_payload
+
+    record = _record(prepared)
+    w13_plane = tensors["w13_scale_ue8m0"] if w13_scale is None else w13_scale
+    w2_plane = tensors["w2_scale_ue8m0"] if w2_scale is None else w2_scale
+    w13_payload = pack_row_base_csf_to_block_payload(
+        *_encode_row_base_csf_cpu(w13_plane),
+        experts=_E,
+        rows=2 * _I,
+        columns=_H // 32,
+        group_rows=_I,
+        device=torch.device("cpu"),
+    )
+    w2_payload = pack_row_base_csf_to_block_payload(
+        *_encode_row_base_csf_cpu(w2_plane),
+        experts=_E,
+        rows=_H,
+        columns=_I // 32,
+        group_rows=None,
+        device=torch.device("cpu"),
+    )
+    w13_sfb = w13_payload.storage.view(torch.int32).reshape(-1)
+    w2_sfb = w2_payload.storage.view(torch.int32).reshape(-1)
+
+    if record.intermediate_rotations.ndim == 2:
+        runtime = _runtime(fake_backend, tensors, prepared, **overrides)
+    else:
+        # Deserialized inline-CSF record: build fake runtime against saved packed boundary.
+        saved_packed = (
+            record.intermediate_rotations.clone()
+            if packed_boundary is None
+            else packed_boundary
+        )
+        local = int(record.intermediate_size)
+        unpacked_rot = trellismx_p8._unpack_boundary_rotations(
+            saved_packed, experts=_E, hidden=_H, intermediate=local
+        )
+        dummy_record = SimpleNamespace(
+            w13=record.w13,
+            num_experts=record.num_experts,
+            hidden_size=record.hidden_size,
+            intermediate_size=record.intermediate_size,
+            trellis_bits=record.trellis_bits,
+            intermediate_rotations=unpacked_rot,
+            w13_sfb=w13_sfb,
+            w2_sfb=w2_sfb,
+        )
+        fake_tensors = {
+            "w13_trellis": record.w13,
+            "w2_trellis": record.w2,
+            "w13_scale_ue8m0": w13_sfb,
+            "w2_scale_ue8m0": w2_sfb,
+            "gate_up_suh_fp16": record.gate_suh.reshape(-1),
+            "intermediate_scales_fp16": unpacked_rot[:, : 3 * local],
+            "down_svh_fp16": record.down_svh.reshape(-1),
+        }
+        runtime = fake_backend.runtime_class(
+            fake_tensors, dummy_record, top_k=_TOP_K, **overrides
+        )
+        runtime.scale_component_packed = saved_packed
+
+    runtime.compact_scale_storage = True
+    runtime.csf_inline_scales = True
+    runtime.w13_csf_payload = w13_payload
+    runtime.w2_csf_payload = w2_payload
+    runtime.w13_sfb = w13_sfb
+    runtime.w2_sfb = w2_sfb
+    runtime.w13_scale_mx = w13_sfb
+    runtime.w2_scale_mx = w2_sfb
+    runtime.program_spec = dataclasses.replace(
+        runtime.program_spec, csf_inline_scales=True
+    )
+    runtime.program_declaration = (
+        runtime.program_declaration[0],
+        runtime.program_spec,
+    )
+    if packed_boundary is not None:
+        runtime.scale_component_packed = packed_boundary
+    return runtime
+
+
+def test_csf_inline_attach_rejects_one_scale_mismatch(fake_backend) -> None:
+    """Changing even one logical W13 or W2 scale byte in an inline-CSF runtime fails attach."""
+
+    tensors, metadata = _sidecar(scale_bytes=(127, 127))
+    prepared = _prepare(tensors, metadata)
+
+    bad_w2 = tensors["w2_scale_ue8m0"].clone()
+    bad_w2[0, 0, 0] = 128
+    rt_bad_w2 = _csf_inline_runtime(fake_backend, tensors, prepared, w2_scale=bad_w2)
+    with pytest.raises(TrellisMxP8IncompatibleError, match="w2_sfb"):
+        attach_trellismx_p8_runtime(prepared, rt_bad_w2, backend=fake_backend.backend)
+
+    bad_w13 = tensors["w13_scale_ue8m0"].clone()
+    bad_w13[-1, -1, -1] = 128
+    rt_bad_w13 = _csf_inline_runtime(fake_backend, tensors, prepared, w13_scale=bad_w13)
+    with pytest.raises(TrellisMxP8IncompatibleError, match="w13_sfb"):
+        attach_trellismx_p8_runtime(prepared, rt_bad_w13, backend=fake_backend.backend)
+
+    rt_good = _csf_inline_runtime(fake_backend, tensors, prepared)
+    attached = attach_trellismx_p8_runtime(
+        prepared, rt_good, backend=fake_backend.backend
+    )
+    verify_trellismx_p8_attachment(attached)
+
+
+def test_csf_inline_verify_detects_in_place_edit_after_attach(fake_backend) -> None:
+    """Explicit re-verification detects in-place edits on adopted inline-CSF storage."""
+
+    tensors, metadata = _sidecar(scale_bytes=(127, 127))
+    prepared = _prepare(tensors, metadata)
+    runtime = _csf_inline_runtime(fake_backend, tensors, prepared)
+    attached = attach_trellismx_p8_runtime(
+        prepared, runtime, backend=fake_backend.backend
+    )
+    verify_trellismx_p8_attachment(attached)
+    record = _record(attached)
+
+    # Mutate one byte in place on the shared w2_sfb / w2_csf_payload storage.
+    w2_u8 = runtime.w2_sfb.view(torch.uint8)
+    saved_byte = int(w2_u8[1024].item())
+    w2_u8[1024] = saved_byte ^ 1
+    with pytest.raises(TrellisMxP8IncompatibleError, match="w2_sfb"):
+        verify_trellismx_p8_attachment(attached)
+    w2_u8[1024] = saved_byte
+    verify_trellismx_p8_attachment(attached)
+
+    # Mutate one byte in place on the shared w13_sfb / w13_csf_payload storage.
+    w13_u8 = runtime.w13_sfb.view(torch.uint8)
+    saved_w13 = int(w13_u8[1024].item())
+    w13_u8[1024] = saved_w13 ^ 1
+    with pytest.raises(TrellisMxP8IncompatibleError, match="w13_sfb"):
+        verify_trellismx_p8_attachment(attached)
+    w13_u8[1024] = saved_w13
+    verify_trellismx_p8_attachment(attached)
+
+    # Mutate the adopted packed boundary vector in place.
+    runtime.scale_component_packed[-1] = -runtime.scale_component_packed[-1]
+    with pytest.raises(TrellisMxP8IncompatibleError, match="scale_component_packed"):
+        verify_trellismx_p8_attachment(attached)
+    runtime.scale_component_packed[-1] = -runtime.scale_component_packed[-1]
+    verify_trellismx_p8_attachment(attached)
+
+    # Mutate the separate down_svh vector on the record in place.
+    record.down_svh.mul_(2)
+    with pytest.raises(TrellisMxP8IncompatibleError, match="scale_component_packed"):
+        verify_trellismx_p8_attachment(attached)
+    record.down_svh.div_(2)
+    verify_trellismx_p8_attachment(attached)
+
+
+def test_csf_inline_mode_is_part_of_identity_and_cross_mode_rebind_is_rejected(
+    fake_backend,
+) -> None:
+    """Dense and inline-CSF attachments have distinct identities and cannot rebind across modes."""
+
+    tensors, metadata = _sidecar(scale_bytes=(127, 127))
+    prepared = _prepare(tensors, metadata)
+    dense_rt = _runtime(fake_backend, tensors, prepared)
+    inline_rt = _csf_inline_runtime(fake_backend, tensors, prepared)
+
+    dense_attached = attach_trellismx_p8_runtime(
+        prepared, dense_rt, backend=fake_backend.backend
+    )
+    inline_attached = attach_trellismx_p8_runtime(
+        prepared, inline_rt, backend=fake_backend.backend
+    )
+    dense_att = trellismx_p8_attachment(dense_attached)
+    inline_att = trellismx_p8_attachment(inline_attached)
+    assert dense_att.options.as_dict()["csf_inline_scales"] is False
+    assert inline_att.options.as_dict()["csf_inline_scales"] is True
+    assert dense_att.options.identity != inline_att.options.identity
+    assert dense_att.identity != inline_att.identity
+
+    # An older descriptor omitting csf_inline_scales defaults to dense.
+    older_opts = TrellisMxP8Options(
+        {
+            k: v
+            for k, v in dense_att.options.as_dict().items()
+            if k != "csf_inline_scales"
+        }
+    )
+    older_desc = dataclasses.replace(
+        pickle.loads(pickle.dumps(dense_att)), options=older_opts
+    )
+    assert older_desc.identity == dense_att.identity
+    assert older_desc.identity != inline_att.identity
+
+    # Rebinding a pickled dense bundle with an inline runtime is rejected.
+    dense_back = pickle.loads(pickle.dumps(dense_attached))
+    inline_for_dense = _csf_inline_runtime(fake_backend, tensors, dense_back)
+    with pytest.raises(TrellisMxP8IncompatibleError, match="deserialized bundle"):
+        attach_trellismx_p8_runtime(
+            dense_back, inline_for_dense, backend=fake_backend.backend
+        )
+
+    # Rebinding a pickled inline bundle with a dense runtime is rejected.
+    inline_back = pickle.loads(pickle.dumps(inline_attached))
+    dense_for_inline = _runtime(fake_backend, tensors, prepared)
+    with pytest.raises(TrellisMxP8IncompatibleError, match="deserialized bundle"):
+        attach_trellismx_p8_runtime(
+            inline_back, dense_for_inline, backend=fake_backend.backend
+        )
+
+
+def test_csf_inline_pickle_rebind_and_detach_plan(fake_backend) -> None:
+    """Pickling/rebinding and detaching/planning both work cleanly on an inline-CSF bundle."""
+
+    from b12x.moe._shared.kernels.trellismx_smallm import _boundary_vectors
+
+    tensors, metadata = _sidecar(scale_bytes=(127, 127))
+    prepared = _prepare(tensors, metadata)
+    runtime = _csf_inline_runtime(fake_backend, tensors, prepared)
+    attached = attach_trellismx_p8_runtime(
+        prepared, runtime, backend=fake_backend.backend
+    )
+    live = trellismx_p8_attachment(attached)
+
+    # 1. Pickle and rebind against the saved packed representation.
+    back = pickle.loads(pickle.dumps(attached))
+    descriptor = trellismx_p8_attachment(back)
+    assert isinstance(descriptor, TrellisMxP8Descriptor)
+    assert descriptor.identity == live.identity
+
+    # Rebind rejects a one-scale mismatch against the saved packed CSF bytes.
+    bad_w2 = tensors["w2_scale_ue8m0"].clone()
+    bad_w2[0, 0, 0] = 128
+    bad_rebind_rt = _csf_inline_runtime(fake_backend, tensors, back, w2_scale=bad_w2)
+    with pytest.raises(TrellisMxP8IncompatibleError, match="w2_sfb"):
+        attach_trellismx_p8_runtime(back, bad_rebind_rt, backend=fake_backend.backend)
+
+    # Rebind with matching packed representation succeeds and executes.
+    good_rebind_rt = _csf_inline_runtime(fake_backend, tensors, back)
+    rebound = attach_trellismx_p8_runtime(
+        back, good_rebind_rt, backend=fake_backend.backend
+    )
+    assert trellismx_p8_attachment(rebound).identity == live.identity
+    verify_trellismx_p8_attachment(rebound)
+    binding = _binding(rebound._impl)
+    assert _impl.b12x_moe_fp4(binding=binding) is binding.output
+    assert len(good_rebind_rt.calls) == 1
+
+    # Rebind rejects an in-place tampered descriptor even if the runtime copies it.
+    tampered_back = pickle.loads(pickle.dumps(attached))
+    _record(tampered_back).w2_sfb.view(torch.uint8)[1024] ^= 1
+    tampered_rt = _csf_inline_runtime(fake_backend, tensors, tampered_back)
+    tampered_rt.w2_csf_payload.storage.copy_(
+        _record(tampered_back).w2_sfb.view(torch.uint8)
+    )
+    tampered_rt.w2_sfb = tampered_rt.w2_csf_payload.storage.view(torch.int32).reshape(
+        -1
+    )
+    tampered_rt.w2_scale_mx = tampered_rt.w2_sfb
+    with pytest.raises(TrellisMxP8IncompatibleError, match="w2_sfb"):
+        attach_trellismx_p8_runtime(
+            tampered_back, tampered_rt, backend=fake_backend.backend
+        )
+
+    # 2. Detach (from live or pickled descriptor) reconstructs fallback layouts cleanly.
+    for source_bundle in (attached, back):
+        detached = detach_trellismx_p8_runtime(source_bundle)
+        assert trellismx_p8_attachment(detached) is None
+        det_rec = _record(detached)
+        prep_rec = _record(prepared)
+        assert torch.equal(det_rec.w13_scale, prep_rec.w13_scale)
+        assert torch.equal(det_rec.w2_scale, prep_rec.w2_scale)
+        assert torch.equal(det_rec.w13_sfb, prep_rec.w13_sfb)
+        assert torch.equal(det_rec.w2_sfb, prep_rec.w2_sfb)
+        assert torch.equal(
+            det_rec.intermediate_rotations, prep_rec.intermediate_rotations
+        )
+        plan = moe.plan_execution(
+            experts=detached,
+            capacity=moe.ExecutionCapacity(max_tokens=8, top_k=_TOP_K),
+        )
+        assert plan.query.controls["trellismx_smallm"] is True
+        suh, svh, rots = _boundary_vectors(
+            detached,
+            None,
+            num_experts=_E,
+            hidden_size=_H,
+            intermediate_size=_I,
+            device=torch.device("cpu"),
+        )
+        assert tuple(rots.shape) == (_E, 6 * _I)
+        assert torch.equal(rots, prep_rec.intermediate_rotations)
+        assert torch.equal(suh.reshape(-1), prep_rec.gate_suh.reshape(-1))
+        assert torch.equal(svh.reshape(-1), prep_rec.down_svh.reshape(-1))
+
+    # Bypassing detach_trellismx_p8_runtime via raw dataclasses.replace fails closed on fallback planning.
+    raw_unattached = trellismx_p8._with_record(
+        attached, dataclasses.replace(_record(attached), p8=None)
+    )
+    with pytest.raises(ValueError, match="unpacked scales and 2D rotations"):
+        moe.plan_execution(
+            experts=raw_unattached,
+            capacity=moe.ExecutionCapacity(max_tokens=8, top_k=_TOP_K),
+        )

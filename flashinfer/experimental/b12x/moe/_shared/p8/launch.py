@@ -14,7 +14,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, fields
 
-__all__ = ["P8_LAUNCH_AXES", "P8LaunchConfig"]
+__all__ = ["P8_LAUNCH_AXES", "P8LaunchConfig", "default_rp2_stride"]
 
 #: Axes whose value specializes a compiled program.
 COMPILE_AXES = (
@@ -32,7 +32,18 @@ P8_LAUNCH_AXES = ("backend",) + COMPILE_AXES + RUNTIME_AXES
 _DIRECT_TILES = (0, 16, 32)
 #: Grouped tile M values the kernels accept; 0 keeps the tile policy.
 _GROUPED_TILES = (0, 32, 64)
-_STRIDES = (128, 192)
+_MIN_RP2_STRIDE = 128
+_RP2_STRIDE_ALIGN = 64
+_DEFAULT_RP2_STRIDE = 192
+
+
+def default_rp2_stride(routed: int) -> int:
+    """Smallest 64-row-aligned RP2 carrier stride exceeding ``routed`` (at least 192)."""
+
+    routed = int(routed)
+    if routed < _DEFAULT_RP2_STRIDE:
+        return _DEFAULT_RP2_STRIDE
+    return ((routed // _RP2_STRIDE_ALIGN) + 1) * _RP2_STRIDE_ALIGN
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -74,9 +85,13 @@ class P8LaunchConfig:
             raise ValueError("FC1 pipeline supports two or three stages")
         if self.fc1_warps not in (4, 8):
             raise ValueError("FC1 supports four or eight warps")
-        if self.rp2_stride not in _STRIDES:
+        if (
+            self.rp2_stride < _MIN_RP2_STRIDE
+            or self.rp2_stride % _RP2_STRIDE_ALIGN != 0
+        ):
             raise ValueError(
-                f"RP2 carrier stride must be one of {_STRIDES}; got {self.rp2_stride}"
+                f"RP2 carrier stride must be a multiple of {_RP2_STRIDE_ALIGN} "
+                f">= {_MIN_RP2_STRIDE}; got {self.rp2_stride}"
             )
         if self.mac < 0:
             raise ValueError("the resident-grid cap must be non-negative")

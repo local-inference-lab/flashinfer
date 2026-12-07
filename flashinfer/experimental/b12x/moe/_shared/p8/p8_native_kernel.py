@@ -52,6 +52,8 @@ from .rates import (
     normalize_rate_set,
     pack_per_expert_streams_cpu,
     pack_row_base_csf_to_block_payload,
+    sha256_row_base_csf_plane,
+    validate_alphabet_and_compander,
 )
 from .p8_coupled_scales import (
     COUPLED_SCHEMA as P8_COUPLED_SCHEMA,
@@ -729,22 +731,22 @@ class P8NativeTPMoE:
                     )
                 self.trellis_bits = (max_tile_u32(declared_rate_set) + 7) // 8
                 if per_expert_v2_schema:
-                    if metadata.get("law") not in (
+                    law = metadata.get("law")
+                    if law not in (
                         "procedural-npk",
                         "procedural-mcg-alpha2",
                     ):
-                        raise RuntimeError(
-                            f"unsupported per-expert v2 law: {metadata.get('law')!r}"
-                        )
+                        raise RuntimeError(f"unsupported per-expert v2 law: {law!r}")
                     if metadata.get("tp_size", metadata.get("world_size")) != str(
                         self.world_size
                     ):
                         raise RuntimeError("per-expert v2 tp_size/world_size mismatch")
-                    alphabet = str(metadata.get("alphabet", "")).strip()
-                    if alphabet not in ("e4m3", "e2m1", "hybrid"):
-                        raise RuntimeError(
-                            f"unsupported per-expert v2 alphabet: {alphabet!r}"
+                    try:
+                        alphabet, _ = validate_alphabet_and_compander(
+                            metadata, law=str(law)
                         )
+                    except ValueError as error:
+                        raise RuntimeError(str(error)) from error
                     self.alphabet = alphabet
                     base_required = {
                         "layer": str(self.layer),
@@ -801,6 +803,13 @@ class P8NativeTPMoE:
                 or (identity_schema and metadata.get("boundary") != "identity")
             ):
                 raise RuntimeError(f"invalid P8 native sidecar metadata: {metadata}")
+            if not per_expert_v2_schema:
+                try:
+                    validate_alphabet_and_compander(
+                        metadata, law=str(metadata.get("law", ""))
+                    )
+                except ValueError as error:
+                    raise RuntimeError(str(error)) from error
             if per_expert_v2_schema:
                 source_design_sha256 = metadata.get("rate_assignment_sha256")
                 if (
@@ -866,6 +875,11 @@ class P8NativeTPMoE:
                     raise RuntimeError(
                         f"unsupported row-base CSF encoding: {metadata.get('csf_encoding')!r}"
                     )
+                num_e = (
+                    int(expert_rate_u8.shape[0])
+                    if per_expert_schema
+                    else int(w13.shape[1])
+                )
                 w13_csf_raw = (
                     src.get_tensor("w13_scale_csf_base"),
                     src.get_tensor("w13_scale_csf_bitplane"),
@@ -878,6 +892,26 @@ class P8NativeTPMoE:
                     src.get_tensor("w2_scale_csf_exceptions"),
                     src.get_tensor("w2_scale_csf_exc_index"),
                 )
+                for sname, csf_raw, sshape in (
+                    (
+                        "w13_scale_ue8m0",
+                        w13_csf_raw,
+                        (num_e, 2 * intermediate, hidden // 32),
+                    ),
+                    (
+                        "w2_scale_ue8m0",
+                        w2_csf_raw,
+                        (num_e, hidden, intermediate // 32),
+                    ),
+                ):
+                    exp_h = metadata.get(f"sha256_{sname}")
+                    if (
+                        exp_h is not None
+                        and sha256_row_base_csf_plane(*csf_raw, shape=sshape) != exp_h
+                    ):
+                        raise RuntimeError(
+                            f"expanded CSF scale hash mismatch for {sname}"
+                        )
                 w13_scale = None
                 w2_scale = None
             elif "w13_scale_ue8m0" in src_keys:

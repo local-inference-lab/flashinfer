@@ -32,12 +32,15 @@ from typing import Mapping
 import torch
 
 from .._shared.p8.rates import (
+    COMPANDER_SCALE_BY_ALPHABET,
     PAIR_MIX_INCREMENT,
     PAIR_MIX_MULTIPLIER,
     PER_EXPERT_SCHEMA,
     PER_EXPERT_SCHEMA_V2,
     PER_EXPERT_SCHEMAS,
     RATE_TILE_U32,
+    SUPPORTED_ALPHABETS,
+    validate_alphabet_and_compander,
 )
 from .config import (
     RateGranularity,
@@ -74,8 +77,6 @@ LAW_PROCEDURAL_NPK = "procedural-npk"
 LAW_ALIASES = frozenset({LAW_PROCEDURAL_NPK, "procedural-mcg-alpha2"})
 COMPANDER_SCALE = 2.0
 ALPHABET = "e4m3"
-SUPPORTED_ALPHABETS = frozenset({"e4m3", "e2m1", "hybrid"})
-COMPANDER_SCALE_BY_ALPHABET = {"e4m3": 2.0, "e2m1": 1.4, "hybrid": 2.0}
 SCALE_GRID = "ue8m0-k32"
 BOUNDARY = "coupled-h512-h128-suh-svh-v1"
 ACTIVATION = "silu-cap10"
@@ -154,18 +155,6 @@ def _int_field(
         ) from exc
 
 
-def _float_field(
-    metadata: Mapping[str, object], *names: str, default: object = ...
-) -> float:
-    value = _field(metadata, *names, default=default)
-    try:
-        return float(str(value)) if isinstance(value, str) else float(value)
-    except (TypeError, ValueError) as exc:
-        raise ValueError(
-            f"TrellisMX metadata {names[0]!r} must be a number; got {value!r}"
-        ) from exc
-
-
 def _text_field(
     metadata: Mapping[str, object], *names: str, default: object = ...
 ) -> str:
@@ -224,28 +213,7 @@ class TrellisMxMetadata:
                 "older label 'procedural-mcg-alpha2'); refusing to interpret "
                 "another codec"
             )
-        alphabet = _text_field(metadata, "alphabet")
-        if alphabet not in SUPPORTED_ALPHABETS:
-            raise ValueError(
-                f"TrellisMX alphabet must be one of {sorted(SUPPORTED_ALPHABETS)!r}; "
-                f"got {alphabet!r}"
-            )
-        expected_compander = COMPANDER_SCALE_BY_ALPHABET[alphabet]
-        if "compander_scale" in metadata:
-            compander = _float_field(metadata, "compander_scale")
-            if compander != expected_compander:
-                raise ValueError(
-                    f"TrellisMX compander_scale must be {expected_compander} for "
-                    f"alphabet {alphabet!r}; got {compander!r} (a different compander "
-                    "is a different law)"
-                )
-        elif law == "procedural-mcg-alpha2" and alphabet == "e4m3":
-            compander = COMPANDER_SCALE
-        else:
-            raise ValueError(
-                "TrellisMX metadata is missing required field 'compander_scale'; "
-                f"law {law!r} with alphabet {alphabet!r} does not imply it"
-            )
+        alphabet, compander = validate_alphabet_and_compander(metadata, law=law)
         scale = _text_field(metadata, "scale")
         if scale != SCALE_GRID:
             raise ValueError(f"TrellisMX scale must be {SCALE_GRID!r}; got {scale!r}")

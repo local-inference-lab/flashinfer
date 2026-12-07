@@ -185,6 +185,10 @@ def p8_launch_layout(
         if grouped_scales
         else (experts + routed + 1) * tile_m * (hidden // 8)
     )
+    if direct and rp2_stride and not grouped_scales:
+        scale_elements = max(
+            scale_elements, (int(rp2_stride) + tokens) * (hidden // 32)
+        )
     specs = [
         ("packed_a", "uint8", (input_rows * hidden,)),
         ("scale_flat", "uint8", (scale_elements,)),

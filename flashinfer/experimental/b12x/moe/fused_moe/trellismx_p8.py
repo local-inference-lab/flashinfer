@@ -92,11 +92,16 @@ from b12x.preparation.types import (
     _CompositePlan,
 )
 
-from b12x.moe._shared.p8.launch import P8LaunchConfig
+from b12x.moe._shared.p8.launch import P8LaunchConfig, default_rp2_stride
 from b12x.moe._shared.p8.plan import (
     P8ProgramSpec,
     launch_spec,
     p8_capacity_scratch_nbytes,
+)
+from b12x.moe._shared.p8.rates import (
+    decode_csf_block_payload_expert_chunk,
+    decode_csf_block_payload_storage,
+    validate_csf_block_payload_storage,
 )
 from b12x.moe._shared.p8.scratch import P8_ARENA_ALIGNMENT
 
@@ -320,6 +325,7 @@ P8_OPTION_ATTRIBUTES = (
     "prefill_chunk_tokens",
     "grid_policy",
     "compact_input_storage",
+    "csf_inline_scales",
     "force_materialized",
     "mac_override",
 )
@@ -368,7 +374,10 @@ class TrellisMxP8Options:
 
         values = {}
         for name in P8_OPTION_ATTRIBUTES:
-            value = _attribute(runtime, name)
+            if name == "csf_inline_scales" and not hasattr(runtime, name):
+                value: object = False
+            else:
+                value = _attribute(runtime, name)
             _check_option_type(
                 name,
                 value,
@@ -480,6 +489,7 @@ _RECORD_FIELDS = (
     "params_dtype",
     "trellis_bits",
     "trellis_codebook",
+    "trellis_alphabet",
     "trellis_exact_hadamard",
     "trellis_fp32_boundary",
     "trellis_pre_quantized_a",
@@ -520,13 +530,30 @@ _RUNTIME_SETTINGS = (
     "deterministic_output",
     "debug_capture",
     "compact_scale_storage",
-    "csf_inline_scales",
 )
 _MISSING = object()
 
 
 def _same_setting(current: object, recorded: object) -> bool:
     return type(current) is type(recorded) and bool(current == recorded)
+
+
+def _entry_identity(
+    backend: TrellisMxP8Backend,
+    contract: TrellisMxP8Contract,
+    options: TrellisMxP8Options,
+) -> str:
+    """Canonical identity digest for an attachment or descriptor."""
+
+    resolved = dict(options.values)
+    resolved.setdefault("csf_inline_scales", False)
+    return _digest(
+        {
+            "backend": backend.identity,
+            "contract": contract.computation(),
+            "options": [list(item) for item in sorted(resolved.items())],
+        }
+    )
 
 
 class _P8Entry:
@@ -565,13 +592,7 @@ class _P8Entry:
         resolved options: equal identities execute the same computation with
         the same kernel selection."""
 
-        return _digest(
-            {
-                "backend": self.backend.identity,
-                "contract": self.contract.computation(),
-                "options": [list(item) for item in self.options.values],
-            }
-        )
+        return _entry_identity(self.backend, self.contract, self.options)
 
     def _check_fields(self, record: _PreparedW4A8TrellisWeights) -> None:
         for name, expected in self._fields:
@@ -580,6 +601,12 @@ class _P8Entry:
                     f"the attached P8 runtime was verified for {name}={expected!r}; got "
                     f"{getattr(record, name, None)!r}"
                 )
+        actual_alphabet = getattr(record, "trellis_alphabet", "e4m3")
+        if actual_alphabet != self.contract.alphabet:
+            raise TrellisMxP8IncompatibleError(
+                "the attached P8 runtime was verified for "
+                f"trellis_alphabet={self.contract.alphabet!r}; got {actual_alphabet!r}"
+            )
 
     def check_owner(
         self, owner: B12XFP4ExpertWeights, record: _PreparedW4A8TrellisWeights
@@ -642,6 +669,8 @@ class TrellisMxP8Attachment(_P8Entry):
     #: ``(factory, metadata)`` of the compile job declaring the runtime's
     #: programs.
     programs: tuple[str, object] = ()  # type: ignore[assignment]
+    #: Independent SHA-256 content digests for packed/adopted runtime storage.
+    _content_digests: tuple[tuple[str, str], ...] = field(default=(), repr=False)
 
     #: A launchable attachment (a :class:`TrellisMxP8Descriptor` is not).
     live = True
@@ -679,6 +708,8 @@ class TrellisMxP8Attachment(_P8Entry):
                 )
         for name, recorded in self._settings:
             current = getattr(runtime, name, _MISSING)
+            if current is _MISSING and name == "csf_inline_scales":
+                current = False
             if not _same_setting(current, recorded):
                 raise TrellisMxP8IncompatibleError(
                     f"the attached P8 runtime's {name} changed from {recorded!r} to "
@@ -700,6 +731,7 @@ class TrellisMxP8Attachment(_P8Entry):
                 self.resident_nbytes,
                 self.token,
                 self.programs,
+                self._content_digests,
             ),
         )
 
@@ -727,6 +759,7 @@ class TrellisMxP8Descriptor(_P8Entry):
     resident_nbytes: int = 0
     token: str = ""
     programs: tuple[str, object] | None = None
+    _content_digests: tuple[tuple[str, str], ...] = field(default=(), repr=False)
 
     live = False
 
@@ -775,6 +808,7 @@ class TrellisMxP8Descriptor(_P8Entry):
                 self.resident_nbytes,
                 self.token,
                 self.programs,
+                self._content_digests,
             ),
         )
 
@@ -886,11 +920,31 @@ def _same_bytes(
     )
 
 
+def _tensor_bytes_sha256(
+    tensor: torch.Tensor, *, chunk_bytes: int = 4 * 1024 * 1024
+) -> str:
+    """SHA-256 of ``tensor``'s linear bytes, hashed in bounded host chunks."""
+
+    flat = _bytes(tensor)
+    total = int(flat.numel())
+    hasher = hashlib.sha256()
+    for start in range(0, total, chunk_bytes):
+        stop = min(total, start + chunk_bytes)
+        hasher.update(memoryview(flat[start:stop].cpu().numpy()))
+    return hasher.hexdigest()
+
+
 def _packed_boundary(record: _PreparedW4A8TrellisWeights) -> torch.Tensor:
     """``cat(gate_up_suh, intermediate_scales, down_svh, coupled_signs)`` (fp16)."""
 
     local = int(record.intermediate_size)
     rotations = record.intermediate_rotations
+    _require(
+        rotations.ndim == 2
+        and tuple(rotations.shape) == (int(record.num_experts), 6 * local),
+        "the prepared bundle's intermediate_rotations must be unpacked 2D "
+        f"[{(int(record.num_experts), 6 * local)}]; got {tuple(rotations.shape)}",
+    )
     signs = rotations[:, 3 * local :]
     _require(
         bool(torch.equal(signs, signs[:1].expand_as(signs))),
@@ -909,6 +963,215 @@ def _packed_boundary(record: _PreparedW4A8TrellisWeights) -> torch.Tensor:
             signs[0].reshape(-1),
         )
     ).to(torch.float16)
+
+
+def _verify_packed_boundary_slices(
+    packed: torch.Tensor, record: _PreparedW4A8TrellisWeights
+) -> None:
+    """Verify a 1D packed coupled boundary against the record's separate suh/svh vectors."""
+
+    experts = int(record.num_experts)
+    hidden = int(record.hidden_size)
+    local = int(record.intermediate_size)
+    expected_len = 2 * hidden + (experts + 1) * 3 * local
+    flat = packed.detach().contiguous().reshape(-1)
+    _require(
+        flat.dtype == torch.float16 and int(flat.numel()) == expected_len,
+        f"the P8 runtime's scale_component_packed must be fp16[{expected_len}]; "
+        f"got {flat.dtype}{tuple(flat.shape)}",
+    )
+    _require(
+        bool(torch.equal(_bytes(record.gate_suh), _bytes(record.up_suh))),
+        "the P8 runtime shares gate_up_suh between gate and up; the bundle's differ",
+    )
+    down_offset = hidden + experts * 3 * local
+    _same_bytes("scale_component_packed", flat[:hidden], record.gate_suh)
+    _same_bytes(
+        "scale_component_packed",
+        flat[down_offset : down_offset + hidden],
+        record.down_svh,
+    )
+
+
+def _unpack_boundary_rotations(
+    packed: torch.Tensor, *, experts: int, hidden: int, intermediate: int
+) -> torch.Tensor:
+    """Reconstruct ``[E, 6 * I]`` fp16 ``intermediate_rotations`` from packed boundary storage."""
+
+    experts = int(experts)
+    hidden = int(hidden)
+    intermediate = int(intermediate)
+    expected_len = 2 * hidden + (experts + 1) * 3 * intermediate
+    flat = packed.detach().contiguous().reshape(-1)
+    if flat.dtype != torch.float16 or int(flat.numel()) != expected_len:
+        raise ValueError(
+            f"packed boundary must be fp16[{expected_len}]; "
+            f"got {flat.dtype}{tuple(flat.shape)}"
+        )
+    inter_end = hidden + experts * 3 * intermediate
+    signs_start = inter_end + hidden
+    inter = flat[hidden:inter_end].reshape(experts, 3 * intermediate)
+    signs = (
+        flat[signs_start : signs_start + 3 * intermediate]
+        .reshape(1, 3 * intermediate)
+        .expand(experts, 3 * intermediate)
+    )
+    return torch.cat((inter, signs), dim=1).contiguous()
+
+
+def _w4a8_sfb_to_logical_e8m0(
+    sfb: torch.Tensor,
+    *,
+    weight_E: int,
+    rows: int,
+    k_dim: int,
+    gated_half_rows: int | None = None,
+) -> torch.Tensor:
+    """Reconstruct logical ``uint8 [E, rows, k_dim // 32]`` UE8M0 scales from W4A8 SFB."""
+
+    experts = int(weight_E)
+    rows = int(rows)
+    k_dim = int(k_dim)
+    scale_cols = k_dim // 32
+    nt = -(-rows // 256)
+    kt = -(-k_dim // 128)
+    full = (
+        sfb.detach()
+        .contiguous()
+        .view(torch.uint8)
+        .reshape(experts, nt, kt, 32, 8, 4)
+        .permute(0, 1, 3, 4, 2, 5)
+        .reshape(experts, nt * 256, kt * 4)
+    )
+    has_tail = nt * 256 != rows or kt * 4 != scale_cols
+    if has_tail and gated_half_rows is not None:
+        half = int(gated_half_rows)
+        half_pad = -(-half // 128) * 128
+        return torch.cat(
+            (
+                full[:, :half, :scale_cols],
+                full[:, half_pad : half_pad + half, :scale_cols],
+            ),
+            dim=1,
+        ).contiguous()
+    return full[:, :rows, :scale_cols].contiguous()
+
+
+def _validate_runtime_csf_payload(
+    runtime: object,
+    *,
+    attr: str,
+    name: str,
+    tensor: torch.Tensor,
+    experts: int,
+    section_rows: int,
+    columns: int,
+    sections: int,
+    device: torch.device,
+) -> tuple[object, tuple[object, int, int]]:
+    """Validate an inline-CSF runtime payload object and its backing storage."""
+
+    from b12x._lib.quant.csf_blocks import CsfBlockPayload
+
+    payload = getattr(runtime, attr, None)
+    _require(
+        isinstance(payload, CsfBlockPayload),
+        f"csf_inline_scales requires runtime.{attr} to be a CsfBlockPayload",
+    )
+    _require(
+        payload.quantization == "mxfp4"
+        and payload.native_codes is True
+        and int(payload.group_record_bytes) == 3
+        and int(payload.destination) == 3
+        and int(payload.sections) == int(sections)
+        and int(payload.rows) == int(section_rows)
+        and int(payload.columns) == int(columns)
+        and int(payload.num_experts) == int(experts) * int(sections),
+        f"the P8 runtime's {attr} geometry does not match the prepared bundle",
+    )
+    _require(
+        isinstance(payload.storage, torch.Tensor) and payload.storage.device == device,
+        f"the P8 runtime's {attr}.storage lives on "
+        f"{getattr(payload.storage, 'device', None)}, the bundle on {device}",
+    )
+    try:
+        validated = validate_csf_block_payload_storage(
+            payload.storage,
+            experts=experts,
+            section_rows=section_rows,
+            columns=columns,
+            sections=sections,
+        )
+    except ValueError as error:
+        raise TrellisMxP8IncompatibleError(
+            f"the P8 runtime's {attr} has invalid CSF storage: {error}"
+        ) from error
+    _same_bytes(name, tensor, payload.storage)
+    return payload, validated
+
+
+def _verify_csf_scales_match_logical(
+    name: str,
+    storage: torch.Tensor,
+    expected_scale: torch.Tensor,
+    *,
+    experts: int,
+    section_rows: int,
+    columns: int,
+    sections: int,
+    validated: tuple[object, int, int],
+    chunk_experts: int = 16,
+) -> None:
+    """Decode inline CSF payload storage in bounded expert chunks and compare against logical scales."""
+
+    expected_shape = (int(experts), int(sections) * int(section_rows), int(columns))
+    _require(
+        expected_scale.dtype == torch.uint8
+        and tuple(expected_scale.shape) == expected_shape,
+        f"the prepared bundle's logical scale plane for {name} must be uint8 "
+        f"{expected_shape}; got {expected_scale.dtype} {tuple(expected_scale.shape)}",
+    )
+    step = max(1, int(chunk_experts))
+    for e0 in range(0, int(experts), step):
+        e1 = min(int(experts), e0 + step)
+        try:
+            decoded = decode_csf_block_payload_expert_chunk(
+                storage,
+                experts=experts,
+                section_rows=section_rows,
+                columns=columns,
+                sections=sections,
+                expert_start=e0,
+                expert_end=e1,
+                validated=validated,
+            )
+        except ValueError as error:
+            raise TrellisMxP8IncompatibleError(
+                f"the P8 runtime's {name} CSF payload failed decode: {error}"
+            ) from error
+        _require(
+            bool(torch.equal(decoded, expected_scale[e0:e1])),
+            f"the P8 runtime's {name} decoded CSF scales differ from the prepared bundle's bytes",
+        )
+
+
+def _check_content_digests(
+    tensors: Mapping[str, torch.Tensor],
+    expected_digests: Mapping[str, str] | None,
+    names: tuple[str, ...],
+) -> tuple[tuple[str, str], ...]:
+    """Hash ``names`` in bounded chunks and check against ``expected_digests`` when provided."""
+
+    actual = tuple((name, _tensor_bytes_sha256(tensors[name])) for name in names)
+    if expected_digests:
+        for name, digest in actual:
+            expected = expected_digests.get(name)
+            if expected is not None:
+                _require(
+                    digest == expected,
+                    f"the P8 runtime's {name} bytes changed after attachment; {_REATTACH}",
+                )
+    return actual
 
 
 def _repacked(record: _PreparedW4A8TrellisWeights, name: str) -> torch.Tensor:
@@ -935,17 +1198,25 @@ def _verify_contents(
     device: torch.device,
     *,
     repack: bool,
-) -> dict[str, torch.Tensor]:
+    packed_record: bool = False,
+    content_digests: Mapping[str, str] | None = None,
+) -> tuple[dict[str, torch.Tensor], tuple[tuple[str, str], ...]]:
     """Layout-check the runtime's raw-pointer tensors and compare their bytes.
 
     ``repack`` recomputes the repacked planes from the logical ones instead of
     trusting the record's (after attach the record holds the runtime's own).
-    Returns the runtime tensors by name.
+    ``packed_record`` indicates that ``record`` already holds the adopted
+    packed scales and 1D boundary (on descriptor rebind or explicit re-verify).
+    Returns ``(tensors, content_digests)``.
     """
 
     tensors = {name: _launch_tensor(runtime, name, device) for name in _RUNTIME_TENSORS}
     compact_scales = bool(getattr(runtime, "compact_scale_storage", False))
     csf_inline = bool(getattr(runtime, "csf_inline_scales", False))
+    experts = int(record.num_experts)
+    hidden = int(record.hidden_size)
+    local = int(record.intermediate_size)
+    digests: tuple[tuple[str, str], ...] = ()
     if bool(getattr(runtime, "per_expert_rates", False)):
         _same_bytes("w13_stream", tensors["w13_stream"], record.w13)
         _same_bytes("w2_stream", tensors["w2_stream"], record.w2)
@@ -961,29 +1232,69 @@ def _verify_contents(
             "the P8 runtime's csf_inline_scales requires w13_scale_mx and "
             "w2_scale_mx to alias w13_sfb and w2_sfb",
         )
-        for p_attr, t_name in (
-            ("w13_csf_payload", "w13_sfb"),
-            ("w2_csf_payload", "w2_sfb"),
-        ):
-            payload = getattr(runtime, p_attr, None)
-            _require(
-                payload is not None and hasattr(payload, "storage"),
-                f"csf_inline_scales requires runtime.{p_attr}",
+        csf_specs = (
+            ("w13_csf_payload", "w13_sfb", "w13_scale", local, hidden // 32, 2),
+            ("w2_csf_payload", "w2_sfb", "w2_scale", hidden, local // 32, 1),
+        )
+        validated_payloads = []
+        for p_attr, t_name, s_name, sec_rows, cols, sections in csf_specs:
+            payload, validated = _validate_runtime_csf_payload(
+                runtime,
+                attr=p_attr,
+                name=t_name,
+                tensor=tensors[t_name],
+                experts=experts,
+                section_rows=sec_rows,
+                columns=cols,
+                sections=sections,
+                device=device,
             )
-            _same_bytes(t_name, tensors[t_name], payload.storage)
-        if repack:
+            validated_payloads.append(
+                (t_name, s_name, payload, validated, sec_rows, cols, sections)
+            )
+        if repack or packed_record:
             _same_bytes("w13_sfb", tensors["w13_sfb"], record.w13_sfb)
+            _same_bytes("w13_sfb", tensors["w13_sfb"], record.w13_scale)
             _same_bytes("w2_sfb", tensors["w2_sfb"], record.w2_sfb)
+            _same_bytes("w2_sfb", tensors["w2_sfb"], record.w2_scale)
             _same_bytes(
                 "scale_component_packed",
                 tensors["scale_component_packed"],
                 record.intermediate_rotations,
             )
+            _verify_packed_boundary_slices(tensors["scale_component_packed"], record)
+            digests = _check_content_digests(
+                tensors,
+                content_digests,
+                ("w13_sfb", "w2_sfb", "scale_component_packed"),
+            )
         else:
+            for (
+                t_name,
+                s_name,
+                payload,
+                validated,
+                sec_rows,
+                cols,
+                sections,
+            ) in validated_payloads:
+                _verify_csf_scales_match_logical(
+                    t_name,
+                    payload.storage,
+                    getattr(record, s_name),
+                    experts=experts,
+                    section_rows=sec_rows,
+                    columns=cols,
+                    sections=sections,
+                    validated=validated,
+                )
             _same_bytes(
                 "scale_component_packed",
                 tensors["scale_component_packed"],
                 _packed_boundary(record),
+            )
+            digests = _check_content_digests(
+                tensors, None, ("w13_sfb", "w2_sfb", "scale_component_packed")
             )
     elif compact_scales:
         _require(
@@ -994,7 +1305,7 @@ def _verify_contents(
             "the P8 runtime's compact_scale_storage requires w13_scale_mx and "
             "w2_scale_mx to alias w13_sfb and w2_sfb",
         )
-        if repack:
+        if repack or packed_record:
             _same_bytes("w13_sfb", tensors["w13_sfb"], record.w13_sfb)
             _same_bytes("w13_sfb", tensors["w13_sfb"], record.w13_scale)
             _same_bytes("w2_sfb", tensors["w2_sfb"], record.w2_sfb)
@@ -1004,6 +1315,12 @@ def _verify_contents(
                 tensors["scale_component_packed"],
                 record.intermediate_rotations,
             )
+            _verify_packed_boundary_slices(tensors["scale_component_packed"], record)
+            digests = _check_content_digests(
+                tensors,
+                content_digests,
+                ("w13_sfb", "w2_sfb", "scale_component_packed"),
+            )
         else:
             for name in ("w13_sfb", "w2_sfb"):
                 _same_bytes(name, tensors[name], getattr(record, name))
@@ -1012,6 +1329,9 @@ def _verify_contents(
                 "scale_component_packed",
                 tensors["scale_component_packed"],
                 _packed_boundary(record),
+            )
+            digests = _check_content_digests(
+                tensors, None, ("w13_sfb", "w2_sfb", "scale_component_packed")
             )
     else:
         if bool(getattr(runtime, "per_expert_rates", False)):
@@ -1028,7 +1348,7 @@ def _verify_contents(
             tensors["scale_component_packed"],
             _packed_boundary(record),
         )
-    return tensors
+    return tensors, digests
 
 
 def _check_activation(experts: PreparedExperts) -> None:
@@ -1161,13 +1481,44 @@ def attach_trellismx_p8_runtime(
         type(compact_scales) is bool,
         f"the P8 runtime's compact_scale_storage must be a bool; got {compact_scales!r}",
     )
+    csf_inline = getattr(runtime, "csf_inline_scales", False)
+    _require(
+        type(csf_inline) is bool,
+        f"the P8 runtime's csf_inline_scales must be a bool; got {csf_inline!r}",
+    )
     _require(callable(runtime), "the P8 runtime must be callable")
     resolved = TrellisMxP8Options.from_runtime(runtime)
     if options is not None:
         _check_declared_options(options, resolved)
     programs = _program_declaration(runtime, backend)
 
-    tensors = _verify_contents(runtime, record, device, repack=False)
+    expected_identity = _entry_identity(backend, contract, resolved)
+    if isinstance(previous, TrellisMxP8Descriptor):
+        _require(
+            previous.identity == expected_identity,
+            "the runtime differs from the one this deserialized bundle was attached "
+            f"to (identity {expected_identity}, the descriptor's "
+            f"{previous.identity})",
+        )
+        previous_packed = csf_inline or compact_scales
+        _require(
+            (record.intermediate_rotations.ndim == 1) == previous_packed,
+            "the runtime's scale/boundary packing mode differs from the "
+            "deserialized bundle's saved representation",
+        )
+        previous_digests = dict(previous._content_digests)
+    else:
+        previous_packed = False
+        previous_digests = None
+
+    tensors, content_digests = _verify_contents(
+        runtime,
+        record,
+        device,
+        repack=False,
+        packed_record=previous_packed,
+        content_digests=previous_digests,
+    )
 
     # The runtime repacked its own copy of both UE8M0 planes, byte-identical to
     # the bundle's (checked above). The attached bundle holds the runtime's
@@ -1176,7 +1527,6 @@ def attach_trellismx_p8_runtime(
     # full-coupled runtime, the unreferenced logical UE8M0 planes and unpacked
     # rotation matrix also alias the runtime's repacked SFB and packed boundary
     # storage so no duplicate device allocations remain resident.
-    csf_inline = bool(getattr(runtime, "csf_inline_scales", False))
     if csf_inline:
         adopted = {
             "w13_sfb": tensors["w13_sfb"],
@@ -1209,10 +1559,10 @@ def attach_trellismx_p8_runtime(
             )
             adopted["w2_scale"] = _adopt("w2_sfb", tensors["w2_sfb"], record.w2_scale)
             adopted["intermediate_rotations"] = tensors["scale_component_packed"]
-    record = replace(record, p8=None, **adopted)
-    shared = {
-        _TensorIdentity.of(getattr(record, name)).storage for name in _RECORD_TENSORS
+    final_tensors = {
+        name: adopted.get(name, getattr(record, name)) for name in _RECORD_TENSORS
     }
+    shared = {_TensorIdentity.of(tensor).storage for tensor in final_tensors.values()}
     private = {}
     for name in ("w13_sfb", "w2_sfb", "scale_component_packed"):
         storage = tensors[name].untyped_storage()
@@ -1225,30 +1575,22 @@ def attach_trellismx_p8_runtime(
         contract=contract,
         options=resolved,
         _tensors=tuple(
-            (name, _TensorIdentity.of(getattr(record, name)))
-            for name in _RECORD_TENSORS
+            (name, _TensorIdentity.of(final_tensors[name])) for name in _RECORD_TENSORS
         ),
         _fields=tuple((name, getattr(record, name)) for name in _RECORD_FIELDS),
         _handles=tuple((name, tensors[name]) for name in _RUNTIME_TENSORS),
         _settings=tuple(
             (name, _attribute(runtime, name))
             for name in _RUNTIME_SETTINGS
-            if name not in ("rate_set", "alphabet", "csf_inline_scales")
-            or hasattr(runtime, name)
+            if name not in ("rate_set", "alphabet") or hasattr(runtime, name)
         )
         + resolved.values,
         resident_nbytes=sum(private.values()),
         token=uuid.uuid4().hex,
         programs=programs,
+        _content_digests=content_digests,
     )
-    if isinstance(previous, TrellisMxP8Descriptor):
-        _require(
-            previous.identity == attachment.identity,
-            "the runtime differs from the one this deserialized bundle was attached "
-            f"to (identity {attachment.identity}, the descriptor's "
-            f"{previous.identity})",
-        )
-    return _with_record(experts, replace(record, p8=attachment))
+    return _with_record(experts, replace(record, p8=attachment, **adopted))
 
 
 def _program_declaration(
@@ -1333,12 +1675,80 @@ def _with_record(
 
 
 def detach_trellismx_p8_runtime(experts: PreparedExperts) -> PreparedExperts:
-    """Return a copy of ``experts`` without its P8 runtime (or descriptor)."""
+    """Return a copy of ``experts`` without its P8 runtime (or descriptor).
+
+    When the attached runtime adopted compact or inline-CSF scale/boundary
+    storage, detaching reconstructs the standard unpacked logical UE8M0 scale
+    planes, W4A8 SFB planes, and 2D ``intermediate_rotations`` required by
+    ordinary fallback planning and execution.
+    """
 
     record = _record(experts)
     if record.p8 is None:
         return experts
-    return _with_record(experts, replace(record, p8=None))
+    entry = record.p8
+    csf_inline = bool(entry.options.as_dict().get("csf_inline_scales", False))
+    num_experts = int(record.num_experts)
+    hidden = int(record.hidden_size)
+    local = int(record.intermediate_size)
+    restored: dict[str, torch.Tensor] = {}
+    if csf_inline:
+        w13_scale = decode_csf_block_payload_storage(
+            record.w13_sfb.detach().contiguous().view(torch.uint8).reshape(-1),
+            experts=num_experts,
+            section_rows=local,
+            columns=hidden // 32,
+            sections=2,
+        )
+        w2_scale = decode_csf_block_payload_storage(
+            record.w2_sfb.detach().contiguous().view(torch.uint8).reshape(-1),
+            experts=num_experts,
+            section_rows=hidden,
+            columns=local // 32,
+            sections=1,
+        )
+        restored["w13_scale"] = w13_scale
+        restored["w2_scale"] = w2_scale
+        restored["w13_sfb"] = _e8m0_scale_to_w4a8_sfb_inplace(
+            w13_scale.clone(),
+            weight_E=num_experts,
+            rows=2 * local,
+            k_dim=hidden,
+            gated_half_rows=local,
+        )
+        restored["w2_sfb"] = _e8m0_scale_to_w4a8_sfb_inplace(
+            w2_scale.clone(),
+            weight_E=num_experts,
+            rows=hidden,
+            k_dim=local,
+        )
+        restored["intermediate_rotations"] = _unpack_boundary_rotations(
+            record.intermediate_rotations,
+            experts=num_experts,
+            hidden=hidden,
+            intermediate=local,
+        )
+    elif record.intermediate_rotations.ndim == 1:
+        restored["w13_scale"] = _w4a8_sfb_to_logical_e8m0(
+            record.w13_sfb,
+            weight_E=num_experts,
+            rows=2 * local,
+            k_dim=hidden,
+            gated_half_rows=local,
+        )
+        restored["w2_scale"] = _w4a8_sfb_to_logical_e8m0(
+            record.w2_sfb,
+            weight_E=num_experts,
+            rows=hidden,
+            k_dim=local,
+        )
+        restored["intermediate_rotations"] = _unpack_boundary_rotations(
+            record.intermediate_rotations,
+            experts=num_experts,
+            hidden=hidden,
+            intermediate=local,
+        )
+    return _with_record(experts, replace(record, p8=None, **restored))
 
 
 def verify_trellismx_p8_attachment(experts: PreparedExperts) -> None:
@@ -1346,11 +1756,11 @@ def verify_trellismx_p8_attachment(experts: PreparedExperts) -> None:
 
     Checks the runtime's handles and settings, the record and owner, every
     raw-pointer layout and extent, the repacked planes recomputed from the
-    logical ones, and the packed boundary vectors. Synchronizing: call it
-    outside CUDA graph capture, after anything that may have written the
-    bundle's or the runtime's tensors in place, and before capturing graphs
-    that launch the runtime. Raises :class:`TrellisMxP8IncompatibleError`
-    naming the first difference.
+    logical ones (or independent digests for packed inline-CSF/compact storage),
+    and the packed boundary vectors. Synchronizing: call it outside CUDA graph
+    capture, after anything that may have written the bundle's or the runtime's
+    tensors in place, and before capturing graphs that launch the runtime.
+    Raises :class:`TrellisMxP8IncompatibleError` naming the first difference.
     """
 
     record = _record(experts)
@@ -1362,8 +1772,15 @@ def verify_trellismx_p8_attachment(experts: PreparedExperts) -> None:
     attachment.check_runtime()
     attachment.check_record(record)
     attachment.check_owner(experts._impl, record)
+    csf_inline = bool(getattr(attachment.runtime, "csf_inline_scales", False))
+    compact_scales = bool(getattr(attachment.runtime, "compact_scale_storage", False))
     _verify_contents(
-        attachment.runtime, record, attachment.contract.device, repack=True
+        attachment.runtime,
+        record,
+        attachment.contract.device,
+        repack=True,
+        packed_record=csf_inline or compact_scales,
+        content_digests=dict(attachment._content_digests),
     )
 
 
@@ -1464,6 +1881,14 @@ def _mac_ladder(sm_count: int) -> tuple[int, ...]:
     return tuple(sorted({0, *(rung for rung in rungs if rung <= sm_count)}))
 
 
+def _p8_default_config(query: TrellisMxP8Query, device) -> P8LaunchConfig:
+    """Serving P8 launch configuration with a legal RP2 carrier stride for ``query``."""
+
+    del device
+    routed = min(int(query.num_tokens), int(query.direct_tokens)) * int(query.top_k)
+    return P8LaunchConfig(rp2_stride=default_rp2_stride(routed))
+
+
 def _p8_parameter_space(query: TrellisMxP8Query, device) -> ParameterSpace:
     """The launch configurations one capacity races.
 
@@ -1485,6 +1910,10 @@ def _p8_parameter_space(query: TrellisMxP8Query, device) -> ParameterSpace:
     )
     top = macs[-1]
     routed = min(int(query.num_tokens), int(query.direct_tokens)) * int(query.top_k)
+    default_stride = default_rp2_stride(routed)
+    rp2_strides = (
+        (192, 128) if (direct and default_stride == 192) else (default_stride,)
+    )
 
     def stride_fits(assignment) -> bool:
         # A direct call's high and residual carriers must not overlap.
@@ -1500,7 +1929,7 @@ def _p8_parameter_space(query: TrellisMxP8Query, device) -> ParameterSpace:
             "grouped_tile_m": (0, grouped_tile) if not direct else (0,),
             "fc1_pipeline_stages": (2, 3) if direct else (2,),
             "fc1_warps": (4, 8) if direct else (4,),
-            "rp2_stride": (192, 128) if direct else (192,),
+            "rp2_stride": rp2_strides,
             "mac": macs,
         },
         predicates=(stride_fits,),
@@ -1557,7 +1986,7 @@ P8_TUNING = TuningContract(
     decode_config=P8LaunchConfig.from_config,
     validate_query=_validate_p8_query,
     validate_config=_validate_p8_config,
-    default_config=lambda query, device: P8LaunchConfig.serving(),
+    default_config=_p8_default_config,
     knobs=_P8_KNOBS,
     parameters=_p8_parameter_space,
 )
@@ -1827,16 +2256,19 @@ def plan_p8_execution(
             csf_inline_scales=bool(spec.csf_inline_scales),
         )
 
+        default_cfg = _p8_default_config(query, None)
+
         def jobs(config, device):
             del device
-            return entry.compile_jobs(tokens, config)
+            return entry.compile_jobs(tokens, default_cfg if config is None else config)
 
         def memory(config, device):
             resident = entry.resident_nbytes
+            resolved_cfg = default_cfg if config is None else config
             return MemoryRequirements(
                 # The arena lives where the runtime executes: on the bundle's
                 # device, which is the one the attachment verified.
-                scratch=_scratch_specs(contract.device, spec, tokens, config),
+                scratch=_scratch_specs(contract.device, spec, tokens, resolved_cfg),
                 # Already allocated by the runtime; one key per attachment, so
                 # every capacity planned for this layer counts it once.
                 persistent=(
@@ -1849,7 +2281,7 @@ def plan_p8_execution(
             )
 
         def materialize(selection, device):
-            config = P8LaunchConfig.serving() if selection is None else selection.config
+            config = default_cfg if selection is None else selection.config
             if not isinstance(config, P8LaunchConfig):
                 raise TypeError("a P8 plan materializes a P8LaunchConfig")
             attachment = entry.require_live()

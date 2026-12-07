@@ -1131,13 +1131,8 @@ class TPMoEScratchPlan:
         if (
             isinstance(prepared_rec, _PreparedW4A8TrellisWeights)
             and prepared_rec.p8 is None
-            and prepared_rec.trellis_alphabet != "e4m3"
         ):
-            raise ValueError(
-                "non-P8 TrellisMX fallback supports alphabet='e4m3' only; "
-                f"got {prepared_rec.trellis_alphabet!r} (attach a P8 runtime "
-                "with trellismx_p8.attach_trellismx_p8_runtime)"
-            )
+            _require_unpacked_trellismx_fallback(prepared_rec)
         if a_scales is not None:
             if not self.caps.prequantized_input:
                 raise ValueError(
@@ -15829,6 +15824,35 @@ def _on_cuda(tensor: torch.Tensor) -> bool:
     return tensor.is_cuda
 
 
+def _require_unpacked_trellismx_fallback(record: _PreparedW4A8TrellisWeights) -> None:
+    """Reject non-P8 TrellisMX fallback on unsupported alphabets or packed P8 storage."""
+
+    if record.trellis_alphabet != "e4m3":
+        raise ValueError(
+            "non-P8 TrellisMX fallback supports alphabet='e4m3' only; "
+            f"got {record.trellis_alphabet!r} (attach a P8 runtime "
+            "with trellismx_p8.attach_trellismx_p8_runtime)"
+        )
+    experts = int(record.num_experts)
+    hidden = int(record.hidden_size)
+    local = int(record.intermediate_size)
+    expected_rot = (experts, 6 * local)
+    expected_w13_scale = (experts, 2 * local, hidden // 32)
+    expected_w2_scale = (experts, hidden, local // 32)
+    if (
+        tuple(record.intermediate_rotations.shape) != expected_rot
+        or record.w13_scale.dtype != torch.uint8
+        or tuple(record.w13_scale.shape) != expected_w13_scale
+        or record.w2_scale.dtype != torch.uint8
+        or tuple(record.w2_scale.shape) != expected_w2_scale
+    ):
+        raise ValueError(
+            "non-P8 TrellisMX fallback requires unpacked scales and 2D rotations; "
+            "detach the P8 runtime with trellismx_p8.detach_trellismx_p8_runtime "
+            "or prepare the bundle again"
+        )
+
+
 def _validate_trellismx_binding(
     binding: TPMoEFP4Binding,
     *,
@@ -16881,15 +16905,8 @@ def b12x_moe_fp4(*, binding: TPMoEFP4Binding) -> torch.Tensor:
                 "the W4A8-MX weight plan did not materialize its required "
                 "QMMA representation"
             )
-        if (
-            isinstance(prepared_payload, _PreparedW4A8TrellisWeights)
-            and prepared_payload.trellis_alphabet != "e4m3"
-        ):
-            raise ValueError(
-                "non-P8 W4A8 TrellisMX fallback supports alphabet='e4m3' only; "
-                f"got {prepared_payload.trellis_alphabet!r} (attach a P8 runtime "
-                "with trellismx_p8.attach_trellismx_p8_runtime)"
-            )
+        if isinstance(prepared_payload, _PreparedW4A8TrellisWeights):
+            _require_unpacked_trellismx_fallback(prepared_payload)
         _launch_dynamic(
             workspace=s,
             weights=wv,

@@ -11,7 +11,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 
-from .launch import P8LaunchConfig
+from .launch import P8LaunchConfig, default_rp2_stride
 from .rates import max_tile_u32, normalize_rate_set, rate_set_bits
 from .scratch import p8_launch_layout, use_small_m
 from .tile_policy import select_tile
@@ -116,6 +116,12 @@ class P8ProgramSpec:
     ) -> "P8ProgramSpec":
         """Build a rank-free P8ProgramSpec from a P8RuntimeOptions preset."""
         serving = P8LaunchConfig.serving()
+        direct_tokens = (
+            max(1, int(options.rp2_direct_max_tokens))
+            if options.small_m_scheduler and options.down_remainder == "rp2"
+            else (1 if options.small_m_scheduler else 0)
+        )
+        rp2_stride = default_rp2_stride(direct_tokens * int(topk))
         return cls(
             rate_set=rate_set,
             alphabet=alphabet,
@@ -145,7 +151,7 @@ class P8ProgramSpec:
             fc1_tile_n=options.fc1_tile_n,
             rp2_direct_tile_m=serving.direct_tile_m,
             grouped_tile_m=options.grouped_tile_m,
-            rp2_stride=serving.rp2_stride,
+            rp2_stride=rp2_stride,
             fc1_warps=serving.fc1_warps,
             fc1_pipeline_stages=serving.fc1_pipeline_stages,
             fc1_broadcast_a=options.fc1_broadcast_a,

@@ -112,6 +112,10 @@ def main() -> None:
         help="timed iterations when --bench is enabled",
     )
     args = parser.parse_args()
+    if args.bench_warmup < 0:
+        parser.error("--bench-warmup must be non-negative")
+    if args.bench_iters <= 0:
+        parser.error("--bench-iters must be positive")
     token_counts = [int(value) for value in args.tokens.split(",")]
 
     if not torch.cuda.is_available():
