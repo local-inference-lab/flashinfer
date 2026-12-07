@@ -365,6 +365,19 @@ def per_expert_assignment_sha256(
     return hasher.hexdigest()
 
 
+def expert_rate_sha256(expert_rate: torch.Tensor) -> str:
+    """Canonical SHA-256 digest of an immutable per-expert rate-code table."""
+    if expert_rate.ndim != 1 or expert_rate.is_floating_point():
+        raise ValueError(
+            f"expert_rate must be a 1-D integer tensor; got {expert_rate.dtype} {tuple(expert_rate.shape)}"
+        )
+    rate_cpu = expert_rate.detach().to(device="cpu", dtype=torch.int32).contiguous()
+    hasher = hashlib.sha256()
+    hasher.update(f"p8-expert-rate-v1:{int(rate_cpu.shape[0])}:".encode())
+    hasher.update(memoryview(rate_cpu.numpy().astype("<i4", copy=False)))
+    return hasher.hexdigest()
+
+
 def uniform_rate_assignment_sha256(
     *,
     experts: int,
@@ -852,6 +865,7 @@ __all__ = [
     "decode_csf_block_payload_expert_chunk",
     "decode_csf_block_payload_storage",
     "decode_row_base_csf_plane",
+    "expert_rate_sha256",
     "max_tile_u32",
     "normalize_rate_set",
     "pack_per_expert_streams_cpu",

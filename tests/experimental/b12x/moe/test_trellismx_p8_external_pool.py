@@ -1,4 +1,4 @@
-"""CPU contract tests for 64-bit external VRAM pool addressing and TP1/2/3/4/6 support."""
+"""Contract and SM120 tests for 64-bit external VRAM pool addressing and TP1/2/3/4/6 support."""
 
 from __future__ import annotations
 
@@ -9,14 +9,197 @@ import pytest
 import torch
 
 from b12x.moe._shared.p8 import p8_native_kernel
+from b12x.moe._shared.p8.launch import P8LaunchConfig
 from b12x.moe._shared.p8.options import P8RuntimeOptions
+from b12x.moe._shared.p8.p8_coupled_scales import tensor_sha256
+from b12x.moe._shared.p8.p8_native_kernel import (
+    P8NativeTPMoE,
+    P8TensorSource,
+    compile_p8_programs,
+)
 from b12x.moe._shared.p8.plan import P8ProgramSpec
 from b12x.moe._shared.p8.rates import (
+    CSF_ROW_BASE_ENCODING,
+    PAIR_MIX_INCREMENT,
+    PAIR_MIX_MULTIPLIER,
+    PER_EXPERT_SCHEMA_V2,
     RATE_CODE,
     RATE_TILE_U32,
     pack_per_expert_streams_cpu,
 )
-from b12x.moe.fused_moe.trellismx_p8 import prepare_trellismx_p8_external_experts
+from b12x.moe.fused_moe.trellismx_p8 import (
+    TrellisMxP8IncompatibleError,
+    prepare_trellismx_p8_external_experts,
+    verify_trellismx_p8_attachment,
+)
+
+
+def _require_sm120() -> None:
+    if not torch.cuda.is_available():
+        pytest.skip("requires CUDA")
+    if torch.cuda.get_device_capability() < (12, 0):
+        pytest.skip("requires SM120+")
+
+
+def _encode_row_base_csf(
+    scale_u8: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Encode dense ``[E, rows, cols]`` uint8 UE8M0 scales into row-base CSF."""
+    experts, rows, cols = scale_u8.shape
+    flat = scale_u8.reshape(experts * rows, cols).to(torch.int32)
+    row_base = flat.min(dim=1).values.clamp(max=247)
+    delta = flat - row_base.unsqueeze(1)
+    is_exc = (delta < 0) | (delta > 1)
+    bit_vals = (delta == 1).to(torch.uint8)
+    packed_cols = (cols + 7) // 8
+    padded = torch.zeros(
+        (experts * rows, packed_cols * 8), dtype=torch.uint8, device=scale_u8.device
+    )
+    padded[:, :cols] = bit_vals
+    shifts = torch.arange(8, dtype=torch.uint8, device=scale_u8.device)
+    bitplane = (
+        (padded.view(experts * rows, packed_cols, 8) << shifts)
+        .sum(dim=-1)
+        .to(torch.uint8)
+    )
+    exc_mask_flat = is_exc.reshape(-1)
+    exc_index = torch.nonzero(exc_mask_flat, as_tuple=False).reshape(-1).to(torch.int32)
+    exceptions = flat.reshape(-1)[exc_mask_flat].to(torch.uint8)
+    return (
+        row_base.to(torch.uint8).contiguous(),
+        bitplane.contiguous(),
+        exceptions.contiguous(),
+        exc_index.contiguous(),
+    )
+
+
+def _synthetic_per_expert_v2_sidecar(
+    *,
+    experts: int = 4,
+    hidden: int = 512,
+    intermediate: int = 128,
+    world_size: int = 1,
+    rank: int = 0,
+    layer: int = 0,
+    alphabet: str = "e4m3",
+    compander_scale: float = 2.0,
+    seed: int = 228,
+) -> tuple[dict[str, torch.Tensor], dict[str, str]]:
+    """Build a synthetic per-expert v2 sidecar with non-trivial boundary vectors and CSF scales."""
+    gen = torch.Generator(device="cpu").manual_seed(seed)
+    rates_order = ("k2", "k4")
+    k2_cnt = experts // 2
+    k4_cnt = experts - k2_cnt
+    counts = {"k2": k2_cnt, "p25": 0, "k3": 0, "k4": k4_cnt}
+    rate_codes = [RATE_CODE["k2"]] * k2_cnt + [RATE_CODE["k4"]] * k4_cnt
+    slots = list(range(k2_cnt)) + list(range(k4_cnt))
+
+    w13_scale = torch.randint(
+        118,
+        132,
+        (experts, 2 * intermediate, hidden // 32),
+        generator=gen,
+        dtype=torch.int32,
+    ).to(torch.uint8)
+    w2_scale = torch.randint(
+        118,
+        132,
+        (experts, hidden, intermediate // 32),
+        generator=gen,
+        dtype=torch.int32,
+    ).to(torch.uint8)
+    w13_rb, w13_bp, w13_ex, w13_ei = _encode_row_base_csf(w13_scale)
+    w2_rb, w2_bp, w2_ex, w2_ei = _encode_row_base_csf(w2_scale)
+
+    gate_up_suh = (
+        0.5 + 0.5 * torch.rand(hidden, generator=gen, dtype=torch.float32)
+    ).to(torch.float16)
+    inter_scales = (
+        0.5
+        + 0.5
+        * torch.rand((experts, 3 * intermediate), generator=gen, dtype=torch.float32)
+    ).to(torch.float16)
+    down_svh = (0.5 + 0.5 * torch.rand(hidden, generator=gen, dtype=torch.float32)).to(
+        torch.float16
+    )
+
+    tensors: dict[str, torch.Tensor] = {
+        "expert_rate_u8": torch.tensor(rate_codes, dtype=torch.uint8),
+        "expert_slot_u16": torch.tensor(slots, dtype=torch.uint16),
+        "w13_scale_csf_base": w13_rb,
+        "w13_scale_csf_bitplane": w13_bp,
+        "w13_scale_csf_exceptions": w13_ex,
+        "w13_scale_csf_exc_index": w13_ei,
+        "w2_scale_csf_base": w2_rb,
+        "w2_scale_csf_bitplane": w2_bp,
+        "w2_scale_csf_exceptions": w2_ex,
+        "w2_scale_csf_exc_index": w2_ei,
+        "gate_up_suh_fp16": gate_up_suh,
+        "intermediate_scales_fp16": inter_scales,
+        "down_svh_fp16": down_svh,
+        "coupled_sign_draw_u8": torch.zeros(experts, dtype=torch.uint8),
+    }
+    for rate in rates_order:
+        cnt = counts[rate]
+        words = 2 * RATE_TILE_U32[rate]
+        tensors[f"w13_trellis_{rate}"] = torch.randint(
+            -32768,
+            32767,
+            (2, cnt, hidden // 16, intermediate // 16, words),
+            generator=gen,
+            dtype=torch.int16,
+        )
+        tensors[f"w2_trellis_{rate}"] = torch.randint(
+            -32768,
+            32767,
+            (cnt, intermediate // 16, hidden // 16, words),
+            generator=gen,
+            dtype=torch.int16,
+        )
+
+    metadata: dict[str, str] = {
+        "schema": PER_EXPERT_SCHEMA_V2,
+        "layer": str(layer),
+        "rank": str(rank),
+        "tp_size": str(world_size),
+        "world_size": str(world_size),
+        "law": "procedural-npk",
+        "alphabet": alphabet,
+        "compander_scale": str(compander_scale),
+        "scale": "ue8m0-k32",
+        "activation": "silu-cap10",
+        "pair_mix_multiplier": str(PAIR_MIX_MULTIPLIER),
+        "pair_mix_increment": str(PAIR_MIX_INCREMENT),
+        "rate_set": ",".join(rates_order),
+        "rate_assignment_sha256": "e" * 64,
+        "csf_encoding": CSF_ROW_BASE_ENCODING,
+        "sha256_w13_scale_ue8m0": tensor_sha256(w13_scale),
+        "sha256_w2_scale_ue8m0": tensor_sha256(w2_scale),
+        **{f"experts_{rate}": str(count) for rate, count in counts.items()},
+    }
+    for name in ("gate_up_suh_fp16", "intermediate_scales_fp16", "down_svh_fp16"):
+        metadata[f"sha256_{name}"] = tensor_sha256(tensors[name])
+    return tensors, metadata
+
+
+class _RecordingTensorSource(P8TensorSource):
+    """P8TensorSource that records every accessed tensor key."""
+
+    def __init__(self, tensors, metadata, *, forbidden_prefixes: tuple[str, ...] = ()):
+        super().__init__(tensors, metadata)
+        self.accessed: list[str] = []
+        self._forbidden = forbidden_prefixes
+
+    def get_tensor(self, name: str):
+        self.accessed.append(name)
+        for prefix in self._forbidden:
+            if name.startswith(prefix):
+                raise AssertionError(f"unexpected eager tensor read: {name}")
+        return super().get_tensor(name)
+
+
+def _min_external_pool_bytes(*, experts: int, hidden: int, intermediate: int) -> int:
+    return max(experts * 2 * intermediate * 16, experts * hidden * 16)
 
 
 def test_pack_per_expert_streams_cpu_emits_int64_bases() -> None:
@@ -149,8 +332,618 @@ def test_p8_native_rejects_unsupported_world_sizes(bad_world_size: int) -> None:
         )
 
 
+@pytest.mark.parametrize("world_size", [1, 2, 3, 6])
+def test_p8_native_non_tp4_rejects_non_coupled_schema(world_size: int) -> None:
+    """All non-TP4 world sizes enforce the full-coupled schema consistently."""
+    meta = {
+        "schema": "glm53-p8-identity-mcg-tp4-rank.v1",
+        "boundary": "identity",
+        "layer": "0",
+        "rank": "0",
+        "world_size": str(world_size),
+        "bits": "4",
+        "alphabet": "e4m3",
+        "scale": "ue8m0-k32",
+        "law": "procedural-mcg-alpha2",
+        "ldlq": "false",
+    }
+    with pytest.raises(
+        RuntimeError, match=f"TP{world_size} port only supports the full-coupled schema"
+    ):
+        P8NativeTPMoE(
+            P8TensorSource({}, meta),
+            layer=0,
+            tp_rank=0,
+            world_size=world_size,
+            device=torch.device("cpu"),
+            topk=2,
+            hidden=512,
+            intermediate=128,
+            options=P8RuntimeOptions(small_m_scheduler=False),
+        )
+
+
 def test_prepare_trellismx_p8_external_experts_rejects_non_external_runtime() -> None:
     """prepare_trellismx_p8_external_experts rejects runtimes without external_stream_pool=True."""
     fake_rt = SimpleNamespace(external_stream_pool=False)
     with pytest.raises(ValueError, match="external_stream_pool=True"):
         prepare_trellismx_p8_external_experts(fake_rt, {}, top_k=6)
+
+
+def test_p8_external_stream_pool_skips_trellis_reads_and_aliases_base_views() -> None:
+    """External-pool init skips disk trellis reads, resident reads once, and w13 base views alias."""
+    experts, hidden, intermediate = 4, 512, 128
+    tensors, metadata = _synthetic_per_expert_v2_sidecar(
+        experts=experts, hidden=hidden, intermediate=intermediate, world_size=1
+    )
+    min_bytes = _min_external_pool_bytes(
+        experts=experts, hidden=hidden, intermediate=intermediate
+    )
+    pool = torch.zeros(min_bytes, dtype=torch.uint8)
+    opts = P8RuntimeOptions(
+        compact_scale_storage=True,
+        compact_input_storage=True,
+        csf_inline_scales=True,
+    )
+
+    ext_src = _RecordingTensorSource(
+        tensors, metadata, forbidden_prefixes=("w13_trellis_", "w2_trellis_")
+    )
+    ext_rt = P8NativeTPMoE(
+        ext_src,
+        layer=0,
+        tp_rank=0,
+        world_size=1,
+        device=torch.device("cpu"),
+        topk=2,
+        hidden=hidden,
+        intermediate=intermediate,
+        options=opts,
+        external_stream_pool=pool,
+    )
+    assert ext_rt.external_stream_pool is True
+    assert ext_rt.w13_stream.data_ptr() == pool.data_ptr()
+    assert ext_rt.w2_stream.data_ptr() == pool.data_ptr()
+    assert ext_rt.w13_expert_base_upload.dtype == torch.int64
+    assert ext_rt.w2_expert_base.dtype == torch.int64
+    assert ext_rt.w13_expert_base.shape == (2, experts)
+    assert ext_rt.w13_expert_base_upload.shape == (2 * experts,)
+    # w13_expert_base aliases w13_expert_base_upload so writes through either view stay coherent.
+    assert (
+        ext_rt.w13_expert_base.untyped_storage().data_ptr()
+        == ext_rt.w13_expert_base_upload.untyped_storage().data_ptr()
+    )
+    big_gate = (1 << 33) + 64
+    big_up = (1 << 33) + 128
+    ext_rt.w13_expert_base[0, 2] = big_gate
+    ext_rt.w13_expert_base[1, 2] = big_up
+    assert int(ext_rt.w13_expert_base_upload[4].item()) == big_gate
+    assert int(ext_rt.w13_expert_base_upload[5].item()) == big_up
+
+    # Resident mode reads each trellis bank exactly once (no duplicate disk load).
+    res_src = _RecordingTensorSource(tensors, metadata)
+    P8NativeTPMoE(
+        res_src,
+        layer=0,
+        tp_rank=0,
+        world_size=1,
+        device=torch.device("cpu"),
+        topk=2,
+        hidden=hidden,
+        intermediate=intermediate,
+        options=opts,
+    )
+    for key in ("w13_trellis_k2", "w13_trellis_k4", "w2_trellis_k2", "w2_trellis_k4"):
+        assert res_src.accessed.count(key) == 1
+
+
+def test_p8_external_stream_pool_validation_and_atomic_rebind() -> None:
+    """Constructor and bind_external_stream_pool validate alignment/size/mode atomically."""
+    experts, hidden, intermediate = 4, 512, 128
+    tensors, metadata = _synthetic_per_expert_v2_sidecar(
+        experts=experts, hidden=hidden, intermediate=intermediate, world_size=1
+    )
+    min_bytes = _min_external_pool_bytes(
+        experts=experts, hidden=hidden, intermediate=intermediate
+    )
+    opts = P8RuntimeOptions(
+        compact_scale_storage=True,
+        compact_input_storage=True,
+        csf_inline_scales=True,
+    )
+
+    # Non-per-expert uniform sidecar fails closed before reading trellis payloads.
+    uni_meta = {
+        "schema": "glm53-p8-identity-mcg-tp4-rank.v1",
+        "boundary": "identity",
+        "layer": "0",
+        "rank": "0",
+        "world_size": "4",
+        "bits": "4",
+        "alphabet": "e4m3",
+        "scale": "ue8m0-k32",
+        "law": "procedural-mcg-alpha2",
+        "ldlq": "false",
+    }
+    uni_src = _RecordingTensorSource(
+        {}, uni_meta, forbidden_prefixes=("w13_trellis", "w2_trellis")
+    )
+    with pytest.raises(RuntimeError, match="requires per-expert rate sidecar"):
+        P8NativeTPMoE(
+            uni_src,
+            layer=0,
+            tp_rank=0,
+            world_size=4,
+            device=torch.device("cpu"),
+            topk=2,
+            hidden=hidden,
+            intermediate=intermediate,
+            options=P8RuntimeOptions(small_m_scheduler=False),
+            external_stream_pool=torch.zeros(min_bytes, dtype=torch.uint8),
+        )
+
+    # Build a valid pool plus invalid pools for constructor and rebind checks.
+    raw = torch.zeros(min_bytes + 64, dtype=torch.uint8)
+    align_off = (16 - (raw.data_ptr() % 16)) % 16
+    pool_a = raw[align_off : align_off + min_bytes]
+    assert pool_a.is_contiguous() and pool_a.data_ptr() % 16 == 0
+    misaligned = raw[align_off + 4 : align_off + 4 + min_bytes]
+    assert misaligned.data_ptr() % 16 != 0
+    non_contig = torch.zeros(min_bytes * 2, dtype=torch.uint8)[::2]
+    assert not non_contig.is_contiguous()
+    undersized = raw[align_off : align_off + min_bytes - 16]
+
+    bad_pools: list[tuple[object, str]] = [
+        ("not-a-tensor", "contiguous 16-byte-aligned"),
+        (non_contig, "contiguous 16-byte-aligned"),
+        (misaligned, "contiguous 16-byte-aligned"),
+        (raw[align_off : align_off + min_bytes + 1], "byte size divisible by 16"),
+        (raw[align_off : align_off + min_bytes + 4], "byte size divisible by 16"),
+        (raw[align_off : align_off + min_bytes + 8], "byte size divisible by 16"),
+        (raw[align_off : align_off + min_bytes + 12], "byte size divisible by 16"),
+        (undersized, "too small for dummy descriptors"),
+    ]
+    for bad_pool, pattern in bad_pools:
+        with pytest.raises(ValueError, match=pattern):
+            P8NativeTPMoE(
+                P8TensorSource(tensors, metadata),
+                layer=0,
+                tp_rank=0,
+                world_size=1,
+                device=torch.device("cpu"),
+                topk=2,
+                hidden=hidden,
+                intermediate=intermediate,
+                options=opts,
+                external_stream_pool=bad_pool,  # type: ignore[arg-type]
+            )
+
+    # Resident runtime rejects bind_external_stream_pool.
+    res_rt = P8NativeTPMoE(
+        P8TensorSource(tensors, metadata),
+        layer=0,
+        tp_rank=0,
+        world_size=1,
+        device=torch.device("cpu"),
+        topk=2,
+        hidden=hidden,
+        intermediate=intermediate,
+        options=opts,
+    )
+    with pytest.raises(RuntimeError, match="requires an external_stream_pool"):
+        res_rt.bind_external_stream_pool(pool_a)
+
+    # Construct valid external runtime and test atomic rejection + valid rebind.
+    ext_rt = P8NativeTPMoE(
+        P8TensorSource(tensors, metadata),
+        layer=0,
+        tp_rank=0,
+        world_size=1,
+        device=torch.device("cpu"),
+        topk=2,
+        hidden=hidden,
+        intermediate=intermediate,
+        options=opts,
+        external_stream_pool=pool_a,
+    )
+    orig_w13_stream = ext_rt.w13_stream
+    orig_w2_stream = ext_rt.w2_stream
+    orig_w13_dummy = ext_rt.w13_dummy
+    orig_w2_dummy = ext_rt.w2_dummy
+
+    for bad_pool, pattern in bad_pools:
+        with pytest.raises(ValueError, match=pattern):
+            ext_rt.bind_external_stream_pool(bad_pool)  # type: ignore[arg-type]
+        # Atomicity: none of the four stream/descriptor attributes moved on error.
+        assert ext_rt.w13_stream is orig_w13_stream
+        assert ext_rt.w2_stream is orig_w2_stream
+        assert ext_rt.w13_dummy is orig_w13_dummy
+        assert ext_rt.w2_dummy is orig_w2_dummy
+
+    # Valid rebind atomically moves stream + dummy descriptors to pool_b.
+    if torch.cuda.is_available():
+        wrong_dev_pool = torch.zeros(min_bytes, dtype=torch.uint8, device="cuda")
+        with pytest.raises(ValueError, match="contiguous 16-byte-aligned"):
+            ext_rt.bind_external_stream_pool(wrong_dev_pool)
+        assert ext_rt.w13_stream is orig_w13_stream
+        assert ext_rt.w2_stream is orig_w2_stream
+        assert ext_rt.w13_dummy is orig_w13_dummy
+        assert ext_rt.w2_dummy is orig_w2_dummy
+    raw_b = torch.zeros(min_bytes + 64, dtype=torch.uint8)
+    align_b = (16 - (raw_b.data_ptr() % 16)) % 16
+    pool_b = raw_b[align_b : align_b + min_bytes + 16]
+    ext_rt.bind_external_stream_pool(pool_b)
+    assert ext_rt.w13_stream.data_ptr() == pool_b.data_ptr()
+    assert ext_rt.w2_stream.data_ptr() == pool_b.data_ptr()
+    assert ext_rt.w13_dummy.data_ptr() == pool_b.data_ptr()
+    assert ext_rt.w2_dummy.data_ptr() == pool_b.data_ptr()
+
+
+def test_prepare_trellismx_p8_external_experts_gating_boundary_and_dynamic_verify() -> (
+    None
+):
+    """prepare_trellismx_p8_external_experts gates non-compact/topk, slices boundary, and supports dynamic verify."""
+    experts, hidden, intermediate, topk = 4, 512, 128, 2
+    tensors, metadata = _synthetic_per_expert_v2_sidecar(
+        experts=experts, hidden=hidden, intermediate=intermediate, world_size=1
+    )
+    min_bytes = _min_external_pool_bytes(
+        experts=experts, hidden=hidden, intermediate=intermediate
+    )
+    pool = torch.zeros(min_bytes + 1024, dtype=torch.uint8)
+    assert pool.data_ptr() % 16 == 0
+
+    # Non-compact, non-CSF runtime is rejected cleanly up front.
+    non_compact_rt = P8NativeTPMoE(
+        P8TensorSource(tensors, metadata),
+        layer=0,
+        tp_rank=0,
+        world_size=1,
+        device=torch.device("cpu"),
+        topk=topk,
+        hidden=hidden,
+        intermediate=intermediate,
+        options=P8RuntimeOptions(
+            compact_scale_storage=False,
+            csf_inline_scales=False,
+        ),
+        external_stream_pool=pool,
+    )
+    with pytest.raises(ValueError, match="csf_inline_scales=True or .*compact_scale"):
+        prepare_trellismx_p8_external_experts(non_compact_rt, metadata, top_k=topk)
+
+    # Compact / CSF runtime validates top_k, slices boundary, and tolerates dynamic offset updates.
+    for csf_inline in (False, True):
+        opts = P8RuntimeOptions(
+            compact_scale_storage=True,
+            compact_input_storage=True,
+            csf_inline_scales=csf_inline,
+        )
+        rt = P8NativeTPMoE(
+            P8TensorSource(tensors, metadata),
+            layer=0,
+            tp_rank=0,
+            world_size=1,
+            device=torch.device("cpu"),
+            topk=topk,
+            hidden=hidden,
+            intermediate=intermediate,
+            options=opts,
+            external_stream_pool=pool,
+        )
+        with pytest.raises(
+            ValueError, match="top_k=6 does not match P8 runtime topk=2"
+        ):
+            prepare_trellismx_p8_external_experts(rt, metadata, top_k=6)
+
+        attached = prepare_trellismx_p8_external_experts(rt, metadata, top_k=topk)
+        rec = attached._impl.representation.value
+        assert torch.equal(rec.boundary.gate_up_suh, tensors["gate_up_suh_fp16"])
+        assert torch.equal(rec.boundary.down_svh, tensors["down_svh_fp16"])
+        verify_trellismx_p8_attachment(attached)
+
+        # Dynamic in-place 64-bit offset updates must pass verify_trellismx_p8_attachment().
+        rt.w13_expert_base[0].copy_(
+            torch.tensor(
+                [(1 << 32) + 16 * i for i in range(experts)], dtype=torch.int64
+            )
+        )
+        rt.w13_expert_base[1].copy_(
+            torch.tensor(
+                [(1 << 32) + 256 + 16 * i for i in range(experts)], dtype=torch.int64
+            )
+        )
+        rt.w2_expert_base.copy_(
+            torch.tensor(
+                [(1 << 33) + 32 * i for i in range(experts)], dtype=torch.int64
+            )
+        )
+        verify_trellismx_p8_attachment(attached)
+
+        # Mutating the immutable expert_rate table in-place must fail verification.
+        orig_rate0 = int(rt.expert_rate[0].item())
+        rt.expert_rate[0] = (orig_rate0 + 1) % 4
+        with pytest.raises(TrellisMxP8IncompatibleError, match="expert_rate table"):
+            verify_trellismx_p8_attachment(attached)
+        rt.expert_rate[0] = orig_rate0
+        verify_trellismx_p8_attachment(attached)
+
+        # Rebinding the external pool after attachment invalidates the pinned stream handle.
+        new_pool = torch.zeros(min_bytes + 2048, dtype=torch.uint8)
+        rt.bind_external_stream_pool(new_pool)
+        with pytest.raises(TrellisMxP8IncompatibleError):
+            verify_trellismx_p8_attachment(attached)
+
+
+@pytest.mark.parametrize(
+    ("case_name", "csf_inline", "down_remainder", "launch_cfg", "token_counts"),
+    [
+        ("direct_m32_dense", False, "rp2", P8LaunchConfig(direct_tile_m=32), (1, 4)),
+        ("dx2_dense", False, "dx2", None, (1, 17)),
+        ("serving_csf_inline", True, "rp2", None, (1, 17)),
+    ],
+)
+def test_p8_external_pool_offsets_beyond_single_layer_fc2_paths(
+    case_name: str,
+    csf_inline: bool,
+    down_remainder: str,
+    launch_cfg: P8LaunchConfig | None,
+    token_counts: tuple[int, ...],
+) -> None:
+    """External-pool offsets strictly past single-layer w13/w2 extents match resident bit-exact on all FC2 paths."""
+    _require_sm120()
+    dev = torch.device("cuda")
+    experts, hidden, intermediate, topk = 4, 512, 128, 2
+    tensors, metadata = _synthetic_per_expert_v2_sidecar(
+        experts=experts,
+        hidden=hidden,
+        intermediate=intermediate,
+        world_size=1,
+        alphabet="e4m3",
+        compander_scale=2.0,
+        seed=505,
+    )
+    opts = P8RuntimeOptions(
+        down_remainder=down_remainder,
+        compact_scale_storage=True,
+        compact_input_storage=True,
+        csf_inline_scales=csf_inline,
+    )
+
+    res_rt = P8NativeTPMoE(
+        P8TensorSource(tensors, metadata),
+        layer=0,
+        tp_rank=0,
+        world_size=1,
+        device=dev,
+        topk=topk,
+        hidden=hidden,
+        intermediate=intermediate,
+        options=opts,
+    )
+
+    # Compute the exact static single-layer descriptor extents from _impl.py:12968-12977
+    # and place both W13 and W2 payloads STRICTLY BEYOND those bounds in an external pool.
+    tr_bits = int(res_rt.trellis_bits)
+    single_layer_w13_u32 = (
+        experts * 2 * (hidden // 16) * (intermediate // 16) * 8 * tr_bits
+    )
+    single_layer_w2_u32 = experts * (intermediate // 16) * (hidden // 16) * 8 * tr_bits
+    w13_offset_u32 = ((single_layer_w13_u32 + 64) + 3) & ~3
+    w2_offset_u32 = (
+        (w13_offset_u32 + res_rt.w13_stream.numel() + single_layer_w2_u32 + 64) + 3
+    ) & ~3
+    total_u32 = ((w2_offset_u32 + res_rt.w2_stream.numel() + 64) + 3) & ~3
+
+    # Poison the leading single-layer region so skipped cp.async or offset-0 reads fail loudly.
+    pool_u32 = torch.full((total_u32,), 0x5A5A5A5A, dtype=torch.int32, device=dev)
+    pool_u32[w13_offset_u32 : w13_offset_u32 + res_rt.w13_stream.numel()].copy_(
+        res_rt.w13_stream
+    )
+    pool_u32[w2_offset_u32 : w2_offset_u32 + res_rt.w2_stream.numel()].copy_(
+        res_rt.w2_stream
+    )
+    pool_bytes = pool_u32.view(torch.uint8)
+    assert pool_bytes.data_ptr() % 16 == 0 and pool_bytes.nbytes % 16 == 0
+
+    ext_src = _RecordingTensorSource(
+        tensors, metadata, forbidden_prefixes=("w13_trellis_", "w2_trellis_")
+    )
+    ext_rt = P8NativeTPMoE(
+        ext_src,
+        layer=0,
+        tp_rank=0,
+        world_size=1,
+        device=dev,
+        topk=topk,
+        hidden=hidden,
+        intermediate=intermediate,
+        options=opts,
+        external_stream_pool=pool_bytes,
+    )
+    attached = prepare_trellismx_p8_external_experts(ext_rt, metadata, top_k=topk)
+    ext_rt.w13_expert_base_upload.copy_(res_rt.w13_expert_base_upload + w13_offset_u32)
+    ext_rt.w2_expert_base.copy_(res_rt.w2_expert_base + w2_offset_u32)
+    assert int(ext_rt.w2_expert_base.min().item()) > single_layer_w2_u32
+    assert int(ext_rt.w13_expert_base_upload.min().item()) > single_layer_w13_u32
+    verify_trellismx_p8_attachment(attached)
+
+    max_tokens = max(token_counts)
+    res_spec = res_rt.launch_spec(launch_cfg)
+    ext_spec = ext_rt.launch_spec(launch_cfg)
+    res_rt.install_compiled_programs(
+        compile_p8_programs(res_spec, max_tokens, 0), max_tokens, launch_cfg
+    )
+    ext_rt.install_compiled_programs(
+        compile_p8_programs(ext_spec, max_tokens, 0), max_tokens, launch_cfg
+    )
+    (res_scratch_spec,) = res_rt.scratch_specs(dev, max_tokens, launch_cfg)
+    (ext_scratch_spec,) = ext_rt.scratch_specs(dev, max_tokens, launch_cfg)
+    res_scratch = torch.full(
+        (res_scratch_spec.nbytes,), 0x5A, dtype=torch.uint8, device=dev
+    )
+    ext_scratch = torch.full(
+        (ext_scratch_spec.nbytes,), 0x5A, dtype=torch.uint8, device=dev
+    )
+
+    for tokens in token_counts:
+        torch.manual_seed(600 + tokens)
+        x = (
+            torch.randn(tokens, hidden, device=dev, dtype=torch.bfloat16) * 0.01
+        ).contiguous()
+        ids = torch.randint(0, experts, (tokens, topk), device=dev, dtype=torch.int32)
+        for row in range(tokens):
+            if ids[row, 0] == ids[row, 1]:
+                ids[row, 1] = (ids[row, 0] + 1) % experts
+        w = torch.softmax(
+            torch.randn(tokens, topk, device=dev, dtype=torch.float32), dim=-1
+        )
+
+        out_res = torch.empty_like(x)
+        out_ext = torch.empty_like(x)
+        res_rt(x, w, ids, out=out_res, scratch=res_scratch, config=launch_cfg)
+        ext_rt(x, w, ids, out=out_ext, scratch=ext_scratch, config=launch_cfg)
+        torch.cuda.synchronize()
+        assert torch.isfinite(out_res).all()
+        assert torch.isfinite(out_ext).all()
+        assert float(out_res.float().pow(2).mean().sqrt().item()) > 1.0
+        assert torch.equal(out_ext, out_res), (
+            f"{case_name} tokens={tokens} max_abs="
+            f"{float((out_ext.float() - out_res.float()).abs().max().item())}"
+        )
+
+
+def test_p8_external_pool_64bit_offset_past_int32_word_boundary() -> None:
+    """True 64-bit uint32-word offsets > INT32_MAX (>8 GiB bytes) match resident bit-exact on SM120."""
+    _require_sm120()
+    free_bytes, _ = torch.cuda.mem_get_info()
+    if free_bytes < 12 * (1 << 30):
+        pytest.skip(
+            f"requires >= 12 GiB free VRAM; got {free_bytes / (1 << 30):.1f} GiB"
+        )
+
+    dev = torch.device("cuda")
+    experts, hidden, intermediate, topk = 4, 512, 128, 2
+    tensors, metadata = _synthetic_per_expert_v2_sidecar(
+        experts=experts,
+        hidden=hidden,
+        intermediate=intermediate,
+        world_size=1,
+        alphabet="e4m3",
+        compander_scale=2.0,
+        seed=707,
+    )
+
+    # Strictly above signed 32-bit INT32_MAX in uint32 words (> 8 GiB byte offset!).
+    w13_offset_u32 = (1 << 31) + 4096
+    res_csf = P8NativeTPMoE(
+        P8TensorSource(tensors, metadata),
+        layer=0,
+        tp_rank=0,
+        world_size=1,
+        device=dev,
+        topk=topk,
+        hidden=hidden,
+        intermediate=intermediate,
+        options=P8RuntimeOptions(
+            compact_scale_storage=True,
+            compact_input_storage=True,
+            csf_inline_scales=True,
+        ),
+    )
+    w2_offset_u32 = ((w13_offset_u32 + res_csf.w13_stream.numel() + 4096) + 3) & ~3
+    total_u32 = ((w2_offset_u32 + res_csf.w2_stream.numel() + 64) + 3) & ~3
+
+    pool_u32 = torch.empty((total_u32,), dtype=torch.int32, device=dev)
+    pool_u32[:1024].fill_(0x5A5A5A5A)
+    pool_u32[w13_offset_u32 : w13_offset_u32 + res_csf.w13_stream.numel()].copy_(
+        res_csf.w13_stream
+    )
+    pool_u32[w2_offset_u32 : w2_offset_u32 + res_csf.w2_stream.numel()].copy_(
+        res_csf.w2_stream
+    )
+    pool_bytes = pool_u32.view(torch.uint8)
+
+    try:
+        for csf_inline, launch_cfg, tokens in (
+            (True, None, 1),
+            (True, None, 17),
+            (False, P8LaunchConfig(direct_tile_m=32), 1),
+        ):
+            opts = P8RuntimeOptions(
+                compact_scale_storage=True,
+                compact_input_storage=True,
+                csf_inline_scales=csf_inline,
+            )
+            res_rt = (
+                res_csf
+                if csf_inline
+                else P8NativeTPMoE(
+                    P8TensorSource(tensors, metadata),
+                    layer=0,
+                    tp_rank=0,
+                    world_size=1,
+                    device=dev,
+                    topk=topk,
+                    hidden=hidden,
+                    intermediate=intermediate,
+                    options=opts,
+                )
+            )
+            ext_rt = P8NativeTPMoE(
+                P8TensorSource(tensors, metadata),
+                layer=0,
+                tp_rank=0,
+                world_size=1,
+                device=dev,
+                topk=topk,
+                hidden=hidden,
+                intermediate=intermediate,
+                options=opts,
+                external_stream_pool=pool_bytes,
+            )
+            ext_rt.w13_expert_base_upload.copy_(
+                res_rt.w13_expert_base_upload + w13_offset_u32
+            )
+            ext_rt.w2_expert_base.copy_(res_rt.w2_expert_base + w2_offset_u32)
+            assert int(ext_rt.w13_expert_base_upload.min().item()) > (1 << 31)
+            assert int(ext_rt.w2_expert_base.min().item()) > (1 << 31)
+
+            res_rt.install_compiled_programs(
+                compile_p8_programs(res_rt.launch_spec(launch_cfg), tokens, 0),
+                tokens,
+                launch_cfg,
+            )
+            ext_rt.install_compiled_programs(
+                compile_p8_programs(ext_rt.launch_spec(launch_cfg), tokens, 0),
+                tokens,
+                launch_cfg,
+            )
+            (scratch_spec,) = ext_rt.scratch_specs(dev, tokens, launch_cfg)
+            scratch = torch.zeros(scratch_spec.nbytes, dtype=torch.uint8, device=dev)
+
+            torch.manual_seed(800 + tokens)
+            x = (
+                torch.randn(tokens, hidden, device=dev, dtype=torch.bfloat16) * 0.01
+            ).contiguous()
+            ids = torch.randint(
+                0, experts, (tokens, topk), device=dev, dtype=torch.int32
+            )
+            for row in range(tokens):
+                if ids[row, 0] == ids[row, 1]:
+                    ids[row, 1] = (ids[row, 0] + 1) % experts
+            w = torch.softmax(
+                torch.randn(tokens, topk, device=dev, dtype=torch.float32), dim=-1
+            )
+
+            out_res = torch.empty_like(x)
+            out_ext = torch.empty_like(x)
+            res_rt(x, w, ids, out=out_res, scratch=scratch, config=launch_cfg)
+            ext_rt(x, w, ids, out=out_ext, scratch=scratch, config=launch_cfg)
+            torch.cuda.synchronize()
+            assert torch.isfinite(out_ext).all()
+            assert float(out_ext.float().pow(2).mean().sqrt().item()) > 1.0
+            assert torch.equal(out_ext, out_res)
+    finally:
+        del pool_bytes, pool_u32
+        torch.cuda.empty_cache()

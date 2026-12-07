@@ -102,6 +102,7 @@ from b12x.moe._shared.p8.plan import (
 from b12x.moe._shared.p8.rates import (
     decode_csf_block_payload_expert_chunk,
     decode_csf_block_payload_storage,
+    expert_rate_sha256,
     per_expert_assignment_sha256,
     uniform_rate_assignment_sha256,
     validate_csf_block_payload_storage,
@@ -1022,38 +1023,10 @@ def _packed_boundary(record: _PreparedW4A8TrellisWeights) -> torch.Tensor:
     ).to(torch.float16)
 
 
-def _verify_packed_boundary_slices(
-    packed: torch.Tensor, record: _PreparedW4A8TrellisWeights
-) -> None:
-    """Verify a 1D packed coupled boundary against the record's separate suh/svh vectors."""
-
-    experts = int(record.num_experts)
-    hidden = int(record.hidden_size)
-    local = int(record.intermediate_size)
-    expected_len = 2 * hidden + (experts + 1) * 3 * local
-    flat = packed.detach().contiguous().reshape(-1)
-    _require(
-        flat.dtype == torch.float16 and int(flat.numel()) == expected_len,
-        f"the P8 runtime's scale_component_packed must be fp16[{expected_len}]; "
-        f"got {flat.dtype}{tuple(flat.shape)}",
-    )
-    _require(
-        bool(torch.equal(_bytes(record.gate_suh), _bytes(record.up_suh))),
-        "the P8 runtime shares gate_up_suh between gate and up; the bundle's differ",
-    )
-    down_offset = hidden + experts * 3 * local
-    _same_bytes("scale_component_packed", flat[:hidden], record.gate_suh)
-    _same_bytes(
-        "scale_component_packed",
-        flat[down_offset : down_offset + hidden],
-        record.down_svh,
-    )
-
-
-def _unpack_boundary_rotations(
+def _packed_boundary_views(
     packed: torch.Tensor, *, experts: int, hidden: int, intermediate: int
-) -> torch.Tensor:
-    """Reconstruct ``[E, 6 * I]`` fp16 ``intermediate_rotations`` from packed boundary storage."""
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Slice ``scale_component_packed`` into ``(gate_up_suh, inter_scales, down_svh, signs)``."""
 
     experts = int(experts)
     hidden = int(hidden)
@@ -1067,12 +1040,49 @@ def _unpack_boundary_rotations(
         )
     inter_end = hidden + experts * 3 * intermediate
     signs_start = inter_end + hidden
-    inter = flat[hidden:inter_end].reshape(experts, 3 * intermediate)
-    signs = (
-        flat[signs_start : signs_start + 3 * intermediate]
-        .reshape(1, 3 * intermediate)
-        .expand(experts, 3 * intermediate)
+    return (
+        flat[:hidden],
+        flat[hidden:inter_end].reshape(experts, 3 * intermediate),
+        flat[inter_end:signs_start],
+        flat[signs_start : signs_start + 3 * intermediate],
     )
+
+
+def _verify_packed_boundary_slices(
+    packed: torch.Tensor, record: _PreparedW4A8TrellisWeights
+) -> None:
+    """Verify a 1D packed coupled boundary against the record's separate suh/svh vectors."""
+
+    try:
+        gate_up_suh, _, down_svh, _ = _packed_boundary_views(
+            packed,
+            experts=int(record.num_experts),
+            hidden=int(record.hidden_size),
+            intermediate=int(record.intermediate_size),
+        )
+    except ValueError as exc:
+        raise TrellisMxP8IncompatibleError(
+            f"the P8 runtime's scale_component_packed is invalid: {exc}"
+        ) from exc
+    _require(
+        bool(torch.equal(_bytes(record.gate_suh), _bytes(record.up_suh))),
+        "the P8 runtime shares gate_up_suh between gate and up; the bundle's differ",
+    )
+    _same_bytes("scale_component_packed", gate_up_suh, record.gate_suh)
+    _same_bytes("scale_component_packed", down_svh, record.down_svh)
+
+
+def _unpack_boundary_rotations(
+    packed: torch.Tensor, *, experts: int, hidden: int, intermediate: int
+) -> torch.Tensor:
+    """Reconstruct ``[E, 6 * I]`` fp16 ``intermediate_rotations`` from packed boundary storage."""
+
+    experts = int(experts)
+    intermediate = int(intermediate)
+    _, inter, _, signs_vec = _packed_boundary_views(
+        packed, experts=experts, hidden=hidden, intermediate=intermediate
+    )
+    signs = signs_vec.reshape(1, 3 * intermediate).expand(experts, 3 * intermediate)
     return torch.cat((inter, signs), dim=1).contiguous()
 
 
@@ -1281,6 +1291,7 @@ def _verify_contents(
         f"the P8 runtime has per_expert_rates={runtime_per_expert}, "
         f"the prepared bundle has per_expert_rates={record_per_expert}",
     )
+    external_pool = bool(getattr(runtime, "external_stream_pool", False))
     has_any_table = any(hasattr(runtime, name) for name in _RUNTIME_TABLE_HANDLES)
     assignment_digest_entry: tuple[tuple[str, str], ...] = ()
     if runtime_per_expert or has_any_table:
@@ -1297,38 +1308,66 @@ def _verify_contents(
                 expected_shape=expected_shape,
                 allowed_dtypes=allowed_dtypes,
             )
-        actual_assignment = per_expert_assignment_sha256(
-            tensors["expert_rate"],
-            tensors["w13_expert_base_upload"],
-            tensors["w2_expert_base"],
-        )
-        if runtime_per_expert:
-            expected_assignment = getattr(record, "per_expert_assignment_digest", None)
+        if external_pool:
+            # Dynamic external-pool offloaders update w13_expert_base_upload
+            # and w2_expert_base in-place per step/layer while keeping the
+            # int64 table handles and immutable expert_rate codes fixed.
+            actual_rate_digest = expert_rate_sha256(tensors["expert_rate"])
+            expected_rate_digest = getattr(record, "per_expert_assignment_digest", None)
             _require(
-                isinstance(expected_assignment, str) and len(expected_assignment) == 64,
-                "per-expert P8 attachment requires a canonical assignment digest on "
-                "the prepared bundle; prepare the bundle again",
+                isinstance(expected_rate_digest, str)
+                and len(expected_rate_digest) == 64,
+                "external-pool P8 attachment requires a canonical expert-rate digest "
+                "on the prepared bundle; prepare the bundle via "
+                "prepare_trellismx_p8_external_experts",
             )
+            _require(
+                actual_rate_digest == expected_rate_digest,
+                "the P8 runtime's expert_rate table does not match the prepared "
+                "external-pool bundle",
+            )
+            if content_digests and "expert_rate" in content_digests:
+                _require(
+                    actual_rate_digest == content_digests["expert_rate"],
+                    "the P8 runtime's expert_rate table changed after attachment; "
+                    f"{_REATTACH}",
+                )
+            assignment_digest_entry = (("expert_rate", actual_rate_digest),)
         else:
-            expected_assignment = uniform_rate_assignment_sha256(
-                experts=experts,
-                hidden=hidden,
-                intermediate=local,
-                trellis_bits=int(record.trellis_bits),
+            actual_assignment = per_expert_assignment_sha256(
+                tensors["expert_rate"],
+                tensors["w13_expert_base_upload"],
+                tensors["w2_expert_base"],
             )
-        _require(
-            actual_assignment == expected_assignment,
-            "the P8 runtime's per-expert rate/base tables do not match the prepared "
-            "bundle's expert-to-weight assignment",
-        )
-        if content_digests and "per_expert_assignment" in content_digests:
+            if runtime_per_expert:
+                expected_assignment = getattr(
+                    record, "per_expert_assignment_digest", None
+                )
+                _require(
+                    isinstance(expected_assignment, str)
+                    and len(expected_assignment) == 64,
+                    "per-expert P8 attachment requires a canonical assignment digest on "
+                    "the prepared bundle; prepare the bundle again",
+                )
+            else:
+                expected_assignment = uniform_rate_assignment_sha256(
+                    experts=experts,
+                    hidden=hidden,
+                    intermediate=local,
+                    trellis_bits=int(record.trellis_bits),
+                )
             _require(
-                actual_assignment == content_digests["per_expert_assignment"],
-                "the P8 runtime's expert assignment tables changed after attachment; "
-                f"{_REATTACH}",
+                actual_assignment == expected_assignment,
+                "the P8 runtime's per-expert rate/base tables do not match the prepared "
+                "bundle's expert-to-weight assignment",
             )
-        assignment_digest_entry = (("per_expert_assignment", actual_assignment),)
-    external_pool = bool(getattr(runtime, "external_stream_pool", False))
+            if content_digests and "per_expert_assignment" in content_digests:
+                _require(
+                    actual_assignment == content_digests["per_expert_assignment"],
+                    "the P8 runtime's expert assignment tables changed after attachment; "
+                    f"{_REATTACH}",
+                )
+            assignment_digest_entry = (("per_expert_assignment", actual_assignment),)
     if external_pool:
         _same_extent("w13_stream", tensors["w13_stream"], record.w13)
         _same_extent("w2_stream", tensors["w2_stream"], record.w2)
@@ -1745,10 +1784,21 @@ def prepare_trellismx_p8_external_experts(
         raise ValueError(
             "prepare_trellismx_p8_external_experts requires a P8 runtime with external_stream_pool=True"
         )
+    csf_inline = bool(getattr(runtime, "csf_inline_scales", False))
+    compact_scales = bool(getattr(runtime, "compact_scale_storage", False))
+    if not (csf_inline or compact_scales):
+        raise ValueError(
+            "prepare_trellismx_p8_external_experts requires "
+            "runtime.csf_inline_scales=True or runtime.compact_scale_storage=True"
+        )
     experts = int(_attribute(runtime, "experts"))
     hidden = int(_attribute(runtime, "hidden"))
     local = int(_attribute(runtime, "intermediate"))
-    device = torch.device(_attribute(runtime, "device"))
+    runtime_topk = int(_attribute(runtime, "topk"))
+    if int(top_k) != runtime_topk:
+        raise ValueError(
+            f"top_k={int(top_k)} does not match P8 runtime topk={runtime_topk}"
+        )
     meta = TrellisMxMetadata.from_sidecar(
         metadata,
         num_experts=experts,
@@ -1760,10 +1810,9 @@ def prepare_trellismx_p8_external_experts(
     outer_plan = plan_trellismx(meta)
     impl_plan = outer_plan._impl
     packed = _attribute(runtime, "scale_component_packed")
-    # scale_component_packed layout: [gate_up_suh(H), intermediate_scales(E*3*I), down_svh(H), signs(3*I)]
-    gate_up_suh_vec = packed[:hidden]
-    down_svh_off = hidden + experts * 3 * local
-    down_svh_vec = packed[down_svh_off : down_svh_off + hidden]
+    gate_up_suh_vec, _, down_svh_vec, _ = _packed_boundary_views(
+        packed, experts=experts, hidden=hidden, intermediate=local
+    )
     gate_suh = gate_up_suh_vec
     up_suh = gate_up_suh_vec
     down_svh = down_svh_vec
@@ -1780,12 +1829,11 @@ def prepare_trellismx_p8_external_experts(
     w13_sfb = _attribute(runtime, "w13_sfb")
     w2_sfb = _attribute(runtime, "w2_sfb")
     runtime_per_expert = bool(getattr(runtime, "per_expert_rates", False))
+    # External-pool base tables are mutated in-place dynamically; pin only the
+    # immutable expert_rate digest so verify_trellismx_p8_attachment() remains
+    # valid after dynamic pool offsets are populated.
     assignment_digest = (
-        per_expert_assignment_sha256(
-            _attribute(runtime, "expert_rate"),
-            _attribute(runtime, "w13_expert_base_upload"),
-            _attribute(runtime, "w2_expert_base"),
-        )
+        expert_rate_sha256(_attribute(runtime, "expert_rate"))
         if runtime_per_expert
         else None
     )

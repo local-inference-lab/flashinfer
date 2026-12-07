@@ -816,8 +816,10 @@ class P8NativeTPMoE:
                 PER_EXPERT_SCHEMA,
                 PER_EXPERT_SCHEMA_V2,
             }
-            if self.world_size == 2 and not full_coupled_schema:
-                raise RuntimeError("TP2 port only supports the full-coupled schema")
+            if self.world_size != 4 and not full_coupled_schema:
+                raise RuntimeError(
+                    f"TP{self.world_size} port only supports the full-coupled schema"
+                )
             if (
                 not (identity_schema or scale_component_schema or full_coupled_schema)
                 or any(
@@ -871,24 +873,16 @@ class P8NativeTPMoE:
                     "historical P8 sidecars cannot satisfy a v2 design pin"
                 )
             src_keys = set(src.keys())
+            if self.external_stream_pool and not per_expert_schema:
+                raise RuntimeError(
+                    "external_stream_pool requires per-expert rate sidecar"
+                )
             if per_expert_schema:
                 expert_rate_u8 = src.get_tensor("expert_rate_u8")
                 expert_slot_u16 = src.get_tensor("expert_slot_u16")
-                w13_banks = {
-                    name: src.get_tensor(f"w13_trellis_{name}")
-                    for name in declared_rate_set
-                    if f"w13_trellis_{name}" in src_keys
-                }
-                w2_banks = {
-                    name: src.get_tensor(f"w2_trellis_{name}")
-                    for name in declared_rate_set
-                    if f"w2_trellis_{name}" in src_keys
-                }
                 w13 = None
                 w2 = None
             else:
-                w13_banks = None
-                w2_banks = None
                 w13 = src.get_tensor("w13_trellis")
                 w2 = src.get_tensor("w2_trellis")
             w13_csf_raw = None
@@ -1185,33 +1179,27 @@ class P8NativeTPMoE:
                 raise RuntimeError(
                     "external_stream_pool requires per-expert rate sidecar"
                 )
-            if (
-                not isinstance(external_stream_pool, torch.Tensor)
-                or external_stream_pool.device != self.device
-                or not external_stream_pool.is_contiguous()
-                or external_stream_pool.data_ptr() % 16 != 0
-                or external_stream_pool.nbytes % 16 != 0
-            ):
-                raise ValueError(
-                    "external_stream_pool must be a contiguous 16-byte-aligned CUDA tensor on device"
-                )
-            self.w13_stream = (
-                external_stream_pool.view(torch.uint8).reshape(-1).view(torch.int32)
-            )
+            self.w13_stream = self._validate_external_stream_pool(external_stream_pool)
             self.w2_stream = self.w13_stream
             self.expert_rate = (
                 expert_rate_u8.detach()
                 .to(device=self.device, dtype=torch.int32)
                 .contiguous()
             )
-            self.w13_expert_base = torch.zeros(
-                (2, experts), dtype=torch.int64, device=self.device
-            )
-            self.w2_expert_base = torch.zeros(
-                (experts,), dtype=torch.int64, device=self.device
-            )
+            # Dynamic 64-bit uint32-word offset tables updated in-place by the
+            # caller before each inference launch against the external pool.
+            # ``w13_expert_base`` aliases ``w13_expert_base_upload`` as a (2, E)
+            # view ([0, e] = gate, [1, e] = up) so writes through either handle
+            # stay coherent; zero init permits safe autotune/warmup launches
+            # against the bound pool prior to dynamic page-in.
             self.w13_expert_base_upload = torch.zeros(
                 (2 * experts,), dtype=torch.int64, device=self.device
+            )
+            self.w13_expert_base = self.w13_expert_base_upload.view(
+                experts, 2
+            ).transpose(0, 1)
+            self.w2_expert_base = torch.zeros(
+                (experts,), dtype=torch.int64, device=self.device
             )
         elif self.per_expert_rates:
             w13_cpu, w2_cpu, rates_cpu, w13_base_cpu, w2_base_cpu = (
@@ -1321,7 +1309,9 @@ class P8NativeTPMoE:
         # the PACKED row length, which is bits/8 bytes per weight: hidden // 2
         # only at K4.  Deriving it from the stored rate keeps K4 byte-identical
         # while letting K3 and K5 describe their own shorter or longer rows.
-        self._rebuild_dummy_descriptors()
+        self.w13_dummy, self.w2_dummy = self._build_dummy_descriptors(
+            self.w13_stream, self.w2_stream
+        )
         self.sentinel = torch.zeros(1, dtype=torch.uint8, device=self.device)
         # NPK never dereferences the LUT pointer; one zero byte stands in for it.
         self.zero_lut = torch.zeros(1, dtype=torch.uint8, device=self.device)
@@ -1382,57 +1372,71 @@ class P8NativeTPMoE:
         # The compile job that declares every program a call launches.
         self.program_declaration = (P8_PROGRAM_FACTORY, self.program_spec)
 
-    def _rebuild_dummy_descriptors(self) -> None:
-        experts, hidden, intermediate = self.experts, self.hidden, self.intermediate
-        stream_bytes = self.w13_stream.numel() * 4
-        if self.external_stream_pool:
-            w13_row_bytes = 16
-            w2_row_bytes = 16
-        else:
-            w13_row_bytes = stream_bytes // (experts * 2 * intermediate)
-            w2_row_bytes = self.w2_stream.numel() * 4 // (experts * hidden)
-        w13_dummy_bytes = experts * 2 * intermediate * w13_row_bytes
-        w2_dummy_bytes = experts * hidden * w2_row_bytes
-        if (
-            w13_dummy_bytes > stream_bytes
-            or w2_dummy_bytes > self.w2_stream.numel() * 4
-        ):
-            raise ValueError(
-                f"P8 stream pool too small for dummy descriptors: need "
-                f"({w13_dummy_bytes}, {w2_dummy_bytes}) bytes, have "
-                f"({stream_bytes}, {self.w2_stream.numel() * 4})"
-            )
-        self.w13_dummy = (
-            self.w13_stream.view(torch.uint8)
-            .reshape(-1)[:w13_dummy_bytes]
-            .reshape(experts, 2 * intermediate, w13_row_bytes)
-        )
-        self.w2_dummy = (
-            self.w2_stream.view(torch.uint8)
-            .reshape(-1)[:w2_dummy_bytes]
-            .reshape(experts, hidden, w2_row_bytes)
-        )
-
-    def bind_external_stream_pool(self, external_stream_pool: torch.Tensor) -> None:
-        """Rebind external trellis stream storage (e.g., Helios DEVICE_POOL) before attachment."""
-        if not self.external_stream_pool:
-            raise RuntimeError(
-                "bind_external_stream_pool requires an external_stream_pool P8 runtime"
-            )
+    def _validate_external_stream_pool(
+        self, external_stream_pool: torch.Tensor
+    ) -> torch.Tensor:
         if (
             not isinstance(external_stream_pool, torch.Tensor)
             or external_stream_pool.device != self.device
             or not external_stream_pool.is_contiguous()
             or external_stream_pool.data_ptr() % 16 != 0
+            or external_stream_pool.nbytes % 16 != 0
         ):
             raise ValueError(
-                "external_stream_pool must be a contiguous 16-byte-aligned CUDA tensor on device"
+                "external_stream_pool must be a contiguous 16-byte-aligned "
+                "tensor on device with byte size divisible by 16"
             )
-        self.w13_stream = (
-            external_stream_pool.view(torch.uint8).reshape(-1).view(torch.int32)
+        return external_stream_pool.view(torch.uint8).reshape(-1).view(torch.int32)
+
+    def _build_dummy_descriptors(
+        self, w13_stream: torch.Tensor, w2_stream: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        experts, hidden, intermediate = self.experts, self.hidden, self.intermediate
+        w13_bytes = w13_stream.numel() * 4
+        w2_bytes = w2_stream.numel() * 4
+        if self.external_stream_pool:
+            w13_row_bytes = 16
+            w2_row_bytes = 16
+        else:
+            w13_row_bytes = w13_bytes // (experts * 2 * intermediate)
+            w2_row_bytes = w2_bytes // (experts * hidden)
+        w13_dummy_bytes = experts * 2 * intermediate * w13_row_bytes
+        w2_dummy_bytes = experts * hidden * w2_row_bytes
+        if w13_dummy_bytes > w13_bytes or w2_dummy_bytes > w2_bytes:
+            raise ValueError(
+                f"P8 stream pool too small for dummy descriptors: need "
+                f"({w13_dummy_bytes}, {w2_dummy_bytes}) bytes, have "
+                f"({w13_bytes}, {w2_bytes})"
+            )
+        w13_dummy = (
+            w13_stream.view(torch.uint8)
+            .reshape(-1)[:w13_dummy_bytes]
+            .reshape(experts, 2 * intermediate, w13_row_bytes)
         )
-        self.w2_stream = self.w13_stream
-        self._rebuild_dummy_descriptors()
+        w2_dummy = (
+            w2_stream.view(torch.uint8)
+            .reshape(-1)[:w2_dummy_bytes]
+            .reshape(experts, hidden, w2_row_bytes)
+        )
+        return w13_dummy, w2_dummy
+
+    def bind_external_stream_pool(self, external_stream_pool: torch.Tensor) -> None:
+        """Atomically rebind external trellis stream storage (e.g., DEVICE_POOL) before attachment.
+
+        Callers update ``w13_expert_base_upload`` (aliased by ``w13_expert_base``)
+        and ``w2_expert_base`` in-place with 64-bit uint32-word offsets into the
+        bound pool before launching inference.
+        """
+        if not self.external_stream_pool:
+            raise RuntimeError(
+                "bind_external_stream_pool requires an external_stream_pool P8 runtime"
+            )
+        stream = self._validate_external_stream_pool(external_stream_pool)
+        w13_dummy, w2_dummy = self._build_dummy_descriptors(stream, stream)
+        self.w13_stream = stream
+        self.w2_stream = stream
+        self.w13_dummy = w13_dummy
+        self.w2_dummy = w2_dummy
 
     def launch_spec(self, config: P8LaunchConfig | None = None) -> P8ProgramSpec:
         """The program spec of one launch configuration."""
