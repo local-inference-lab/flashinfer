@@ -687,3 +687,68 @@ def test_active_width_and_scalar_fill_respect_cuda_mempool_and_graph_capture():
     assert int(captured_width.item()) == 512
     assert int(captured_scalar.item()) == 1
     assert int(captured_dummy.item()) == 0
+
+
+def test_csf_decoder_prepare_routes_active_table_through_persistent_allocator(
+    monkeypatch,
+):
+    """CSF decoders route their retained per-decoder active table through allocate_constant."""
+    from types import SimpleNamespace
+
+    from b12x._lib import device_constants
+    from b12x._lib.quant import csf_routing, mxfp4_csf, nvfp4_csf
+
+    monkeypatch.setattr(csf_routing, "compile_csf_active_experts", lambda *a, **k: "r")
+    monkeypatch.setattr(nvfp4_csf, "compile_nvfp4_csf_pair", lambda *a, **k: "p")
+    monkeypatch.setattr(mxfp4_csf, "compile_mxfp4_csf_pair", lambda *a, **k: "m")
+    monkeypatch.setattr(nvfp4_csf, "_matches_scale_output", lambda plane, out: True)
+
+    allocations: list[tuple[tuple[int, ...], torch.dtype, torch.device]] = []
+    allocated_tensors: list[torch.Tensor] = []
+
+    def tracking_allocator(shape, dtype, device):
+        allocations.append((tuple(shape), dtype, torch.device(device)))
+        t = torch.empty(shape, dtype=dtype, device=device)
+        allocated_tensors.append(t)
+        return t
+
+    dev = torch.device("cpu")
+    nv_plane = SimpleNamespace(
+        num_experts=16,
+        fixed=torch.empty(1, dtype=torch.uint8, device=dev),
+        geometry=(16, 128, 128, 4, 1, 1, 16),
+        validate=lambda: None,
+    )
+    out13 = torch.empty(16 * 128 * 128, dtype=torch.uint8, device=dev)
+    out2 = torch.empty(16 * 128 * 128, dtype=torch.uint8, device=dev)
+
+    mx_plane = SimpleNamespace(
+        num_experts=12,
+        rows=128,
+        columns=64,
+        bases=torch.empty(1, dtype=torch.uint8, device=dev),
+        geometry=(12, 128, 64),
+    )
+    mx_out13 = torch.empty(12 * 128 * 64, dtype=torch.uint8, device=dev)
+    mx_out2 = torch.empty(12 * 128 * 64, dtype=torch.uint8, device=dev)
+
+    with device_constants.persistent_constant_allocator(tracking_allocator):
+        nv_dec = nvfp4_csf.Nvfp4CsfDecoder.prepare(nv_plane, nv_plane, out13, out2)
+        mx_dec = mxfp4_csf.Mxfp4CsfDecoder.prepare(
+            mx_plane, mx_plane, mx_out13, mx_out2
+        )
+
+    assert allocations == [
+        ((16,), torch.int32, dev),
+        ((12,), torch.int32, dev),
+    ]
+    assert nv_dec.active is allocated_tensors[0]
+    assert mx_dec.active is allocated_tensors[1]
+
+    # Outside a persistent scope, allocate_constant falls back to torch.empty.
+    fallback_nv = nvfp4_csf.Nvfp4CsfDecoder.prepare(nv_plane, nv_plane, out13, out2)
+    fallback_mx = mxfp4_csf.Mxfp4CsfDecoder.prepare(
+        mx_plane, mx_plane, mx_out13, mx_out2
+    )
+    assert fallback_nv.active.shape == (16,) and fallback_nv.active.dtype == torch.int32
+    assert fallback_mx.active.shape == (12,) and fallback_mx.active.dtype == torch.int32
