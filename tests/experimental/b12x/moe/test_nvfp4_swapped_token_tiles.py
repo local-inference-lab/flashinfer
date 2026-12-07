@@ -268,7 +268,7 @@ def test_unplanned_nvfp4_n320_workspace_and_plan_agree_on_separate_w13_halves():
             assert ws_plan.dynamic_task_capacity == tp_plan.dynamic_task_capacity
 
 
-def test_nvfp4_n320_separate_w13_halves_m64_parity():
+def test_nvfp4_n336_separate_w13_halves_m64_parity():
     """Default heuristic selects tile_m=64 for 16-mod-32 separate_w13_halves at >=36 rows/expert."""
     device = require_b12x()
     # 80 * 2 = 160 routed rows across 4 experts = 40 routed rows/expert in [36, 96).
@@ -346,7 +346,7 @@ def test_nvfp4_n320_separate_w13_halves_m64_parity():
     with PreparationSession(
         device=device, autotune=False, compile_workers=0
     ) as session:
-        session.prepare((plan.request(name="n320-m64", prepare_call=call),))
+        session.prepare((plan.request(name="n336-m64", prepare_call=call),))
         assert plan.prepared.state.scratch.launch_plan.execution.tile_m == 64
         scratch = tuple(
             torch.empty(spec.shape, dtype=spec.dtype, device=device)
@@ -399,7 +399,7 @@ def test_nvfp4_n320_separate_w13_halves_m64_parity():
                 _assert_oracle(
                     output,
                     reference,
-                    context="N320-M64-separate-w13-halves",
+                    context="N336-M64-separate-w13-halves",
                     min_cos=0.9999,
                     max_normalized_rmse=0.015,
                 )

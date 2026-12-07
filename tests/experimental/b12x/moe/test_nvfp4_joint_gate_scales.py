@@ -2,12 +2,11 @@
 
 The gate half of the joint FC1 block-scale plane then starts inside a 128-row
 scale atom. For 32-aligned widths the swapped FC1 reads it from the joint plane,
-so a launch builds no padded per-half planes. The result must equal the same
+so a launch builds no padded per-half planes. The result must match the same
 experts stored at the next multiple of 128 with zero rows and columns appended,
-which run the unswapped FC1 on atom-aligned halves. One route per token keeps
-the comparison free of the route sum's accumulation order; the order of FC2's
-intermediate slices remains, so the comparison is bounded by the difference
-between two launches of one owner.
+which run the unswapped FC1 on atom-aligned halves. One route per token with
+deterministic output eliminates both route-sum and FC2 intermediate-slice
+accumulation order differences, so narrow and padded outputs match bitwise.
 """
 
 from __future__ import annotations
@@ -60,6 +59,7 @@ def _run(prepared, x, ids, weights):
         capacity=moe.ExecutionCapacity(
             max_tokens=TOKENS, top_k=1, output_layout="token"
         ),
+        routing=moe.RoutingSpec(deterministic_output=True),
         invocation=FrozenMapping({}),
     )
     retained = []
@@ -84,12 +84,9 @@ def _run(prepared, x, ids, weights):
         device="cuda", autotune=False, compile_workers=0
     ) as session:
         session.prepare((declaration.request(name="experts", prepare_call=prepare),))
-        launches = []
-        for _ in range(2):
-            retained[0].run()
-            torch.cuda.synchronize()
-            launches.append(output.clone())
-    return launches
+        retained[0].run()
+        torch.cuda.synchronize()
+        return output.clone()
 
 
 @pytest.mark.parametrize("intermediate", [96, 160, 320, 576])
@@ -149,22 +146,8 @@ def test_gate_scales_read_from_the_joint_plane_match_atom_aligned_halves(
         "_split_gated_nvfp4_scale_views",
         lambda *args, **kwargs: split_calls.append(args[1]) or split(*args, **kwargs),
     )
-    narrow, narrow_again = _run(
-        _prepare(intermediate, w13, s13, w2, s2), x, ids, weights
-    )
+    narrow = _run(_prepare(intermediate, w13, s13, w2, s2), x, ids, weights)
     assert not split_calls, "a 32-aligned width must not rebuild per-half scale planes"
-    wide, wide_again = _run(
-        _prepare(padded, wide13, wide_s13, wide2, wide_s2), x, ids, weights
-    )
+    wide = _run(_prepare(padded, wide13, wide_s13, wide2, wide_s2), x, ids, weights)
     assert torch.isfinite(narrow).all() and narrow.float().abs().max() > 0
-
-    def distance(left, right):
-        return float(
-            torch.linalg.vector_norm(left.float() - right.float())
-            / torch.linalg.vector_norm(right.float())
-        )
-
-    # FC2 adds one partial per 128-column intermediate slice in launch order, so two
-    # launches of one owner differ; the two owners may differ by no more than that.
-    repeat = max(distance(narrow, narrow_again), distance(wide, wide_again))
-    assert distance(narrow, wide) <= 3 * repeat, (distance(narrow, wide), repeat)
+    torch.testing.assert_close(narrow, wide, rtol=0, atol=0)
