@@ -120,10 +120,12 @@ class P8SmallMPhase2Kernel(P8W4A8MaterializedPhase2Kernel):
         else:
             rate = TrellisRateDescriptor.scalar(trellis_bits)
         if rate != TRELLIS_RATE_P25 and rate.symbol_bits not in (2, 3, 4, 5):
-            raise ValueError(
-                "P8 small-M FC2 supports K2, K3, K4, K5 or p25 streams"
-            )
-        if bool(per_expert_rates) and rate.operands_per_symbol == 1 and rate.symbol_bits == 5:
+            raise ValueError("P8 small-M FC2 supports K2, K3, K4, K5 or p25 streams")
+        if (
+            bool(per_expert_rates)
+            and rate.operands_per_symbol == 1
+            and rate.symbol_bits == 5
+        ):
             raise ValueError(
                 "P8 per-expert rates support only K2, p25, K3, and K4 "
                 "(rate codes 0..3); K5 requires a uniform-rate stream"
@@ -215,7 +217,9 @@ class P8SmallMPhase2Kernel(P8W4A8MaterializedPhase2Kernel):
     ) -> cutlass.Float32:
         """Apply shared down svh after output H128 and before route sum."""
 
-        down_svh_base = Int32(self.p8_hidden + self.p8_experts * 3 * self.p8_intermediate)
+        down_svh_base = Int32(
+            self.p8_hidden + self.p8_experts * 3 * self.p8_intermediate
+        )
         return value * scale_component[down_svh_base + output_col].to(cutlass.Float32)
 
     @cute.jit
@@ -401,13 +405,10 @@ class P8SmallMPhase2Kernel(P8W4A8MaterializedPhase2Kernel):
                 if cutlass.const_expr(self.w4a8_trellis):
                     for th in cutlass.range_constexpr(2):
                         tr_n16 = warp_idx * Int32(2) + Int32(th)
-                        if cutlass.const_expr(
-                            getattr(self, "per_expert_rates", False)
-                        ):
+                        if cutlass.const_expr(getattr(self, "per_expert_rates", False)):
                             row_stride_u32 = Int32(8 * self.trellis_tile_u32)
                             tr_b0 = (
-                                Int32(kb * 2) * row_stride_u32
-                                + tr_n16 * task_tile_u32
+                                Int32(kb * 2) * row_stride_u32 + tr_n16 * task_tile_u32
                             )
                             base1 = tr_b0 + row_stride_u32
                             d_lo0, d_lo1, d_hi0, d_hi1 = w4a8_trellis_task_pair_words(

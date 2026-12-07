@@ -68,7 +68,9 @@ class P8NarrowFC1Kernel(P8W4A8MaterializedPhase1Kernel):
         if tile_n not in (32, 64):
             raise ValueError("P8 narrow FC1 supports N32/N64 only")
         if type(trellis_bits) is not int or trellis_bits not in (3, 4, 5):
-            raise ValueError("P8 narrow FC1 supports uniform K3, K4, or K5 streams only")
+            raise ValueError(
+                "P8 narrow FC1 supports uniform K3, K4, or K5 streams only"
+            )
         self.trellis_bits = trellis_bits
         # A staged N128xK64 trellis B half is 4 k16 x 8 n16 windows of 8*bits
         # u32 words = 1024*bits bytes; the inherited constant is the K4 value.

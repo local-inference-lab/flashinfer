@@ -95,9 +95,7 @@ class P8ProgramSpec:
                 f"(rate codes 0..3); K5 requires a uniform-rate stream, got {normalized!r}"
             )
         bits = rate_set_bits(normalized)
-        resolved_bits = (
-            (max_tile_u32(normalized) + 7) // 8 if bits is None else bits
-        )
+        resolved_bits = (max_tile_u32(normalized) + 7) // 8 if bits is None else bits
         object.__setattr__(self, "rate_set", normalized)
         object.__setattr__(self, "trellis_bits", resolved_bits)
 
@@ -171,7 +169,9 @@ def launch_spec(
     if not isinstance(config, P8LaunchConfig):
         raise TypeError(f"config must be a P8LaunchConfig; got {type(config)}")
     if spec.csf_inline_scales and config.direct_tile_m == 32:
-        raise ValueError("direct_tile_m=32 is unsupported when csf_inline_scales is enabled")
+        raise ValueError(
+            "direct_tile_m=32 is unsupported when csf_inline_scales is enabled"
+        )
     return replace(
         spec,
         rp2_direct_tile_m=config.direct_tile_m,

@@ -1204,7 +1204,9 @@ def attach_trellismx_p8_runtime(
                     "w2_scale_mx", tensors["w2_scale_mx"], record.w2_scale
                 )
         if compact_scales:
-            adopted["w13_scale"] = _adopt("w13_sfb", tensors["w13_sfb"], record.w13_scale)
+            adopted["w13_scale"] = _adopt(
+                "w13_sfb", tensors["w13_sfb"], record.w13_scale
+            )
             adopted["w2_scale"] = _adopt("w2_sfb", tensors["w2_sfb"], record.w2_scale)
             adopted["intermediate_rotations"] = tensors["scale_component_packed"]
     record = replace(record, p8=None, **adopted)

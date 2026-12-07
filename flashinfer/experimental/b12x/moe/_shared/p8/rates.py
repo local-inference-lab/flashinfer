@@ -115,7 +115,9 @@ def decode_row_base_csf_plane(
         if int(flat_idx.min().item()) < 0 or int(flat_idx.max().item()) >= rows * cols:
             raise ValueError("row-base CSF exception index out of bounds")
         if flat_idx.numel() > 1 and bool((flat_idx[1:] <= flat_idx[:-1]).any()):
-            raise ValueError("row-base CSF exception indices must be strictly increasing")
+            raise ValueError(
+                "row-base CSF exception indices must be strictly increasing"
+            )
         out.reshape(-1)[flat_idx] = exceptions.to(dev)
     return out.reshape(target).contiguous()
 
@@ -232,7 +234,10 @@ def pack_row_base_csf_to_block_payload(
         raise ValueError(
             f"row_base expected uint8 {(total_rows,)}, got {row_base.dtype} {tuple(row_base.shape)}"
         )
-    if bitplane.dtype != torch.uint8 or tuple(bitplane.shape) != (total_rows, packed_cols):
+    if bitplane.dtype != torch.uint8 or tuple(bitplane.shape) != (
+        total_rows,
+        packed_cols,
+    ):
         raise ValueError(
             f"bitplane expected uint8 {(total_rows, packed_cols)}, got {bitplane.dtype} {tuple(bitplane.shape)}"
         )
@@ -260,8 +265,12 @@ def pack_row_base_csf_to_block_payload(
 
     rb_gpu = row_base.to(device=dev, dtype=torch.uint8, non_blocking=True).contiguous()
     bp_gpu = bitplane.to(device=dev, dtype=torch.uint8, non_blocking=True).contiguous()
-    exc_gpu = exceptions.to(device=dev, dtype=torch.uint8, non_blocking=True).contiguous()
-    idx_gpu = exc_index.to(device=dev, dtype=torch.int64, non_blocking=True).contiguous()
+    exc_gpu = exceptions.to(
+        device=dev, dtype=torch.uint8, non_blocking=True
+    ).contiguous()
+    idx_gpu = exc_index.to(
+        device=dev, dtype=torch.int64, non_blocking=True
+    ).contiguous()
 
     if clamp_max < 255:
         if int(rb_gpu.max().item()) >= clamp_max:
@@ -275,7 +284,10 @@ def pack_row_base_csf_to_block_payload(
 
     total_groups = num_sec_experts * groups
     if n_exc > 0:
-        if int(idx_gpu.min().item()) < 0 or int(idx_gpu.max().item()) >= total_rows * columns:
+        if (
+            int(idx_gpu.min().item()) < 0
+            or int(idx_gpu.max().item()) >= total_rows * columns
+        ):
             raise ValueError("row-base CSF exception index out of bounds")
         row_global = idx_gpu // columns
         col = idx_gpu % columns
@@ -320,7 +332,9 @@ def pack_row_base_csf_to_block_payload(
     # Permute to [L, rg_count, cg, 64, 2] and pack 2 adjacent rows (even row -> low nibble, odd row -> high nibble)
     nib_grp = nibbles.permute(0, 1, 3, 2).reshape(num_sec_experts, rg_count, cg, 64, 2)
     packed_codes = (nib_grp[..., 0] | (nib_grp[..., 1] << 4)).contiguous().reshape(-1)
-    storage[layout.codes : layout.codes + layout.experts * layout.code_bytes].copy_(packed_codes)
+    storage[layout.codes : layout.codes + layout.experts * layout.code_bytes].copy_(
+        packed_codes
+    )
 
     # 3. Page bases [L, pages] uint32 and page-relative group offsets [L, groups + pages] uint16
     p_mat = prefix[:-1].reshape(num_sec_experts, groups)
@@ -332,7 +346,9 @@ def pack_row_base_csf_to_block_payload(
     ).copy_(page_bases.to(torch.uint32).reshape(-1))
 
     # Build [L, groups + pages] uint16 offsets (each page of <=32 groups has len+1 entries)
-    offsets_i32 = torch.empty((num_sec_experts, groups + pages), dtype=torch.int32, device=dev)
+    offsets_i32 = torch.empty(
+        (num_sec_experts, groups + pages), dtype=torch.int32, device=dev
+    )
     g_ids = torch.arange(groups, device=dev, dtype=torch.int64)
     g_pages = g_ids // 32
     g_dst = g_ids + g_pages
@@ -340,12 +356,14 @@ def pack_row_base_csf_to_block_payload(
     offsets_i32[:, g_dst] = rel_starts.to(torch.int32)
     # Closing sentinel at the end of every page
     last_g_per_page = torch.clamp(page_idx + 31, max=groups - 1)
-    closing_dst = last_g_per_page + torch.arange(pages, device=dev, dtype=torch.int64) + 1
+    closing_dst = (
+        last_g_per_page + torch.arange(pages, device=dev, dtype=torch.int64) + 1
+    )
     rel_ends = p_end[:, last_g_per_page] - page_bases
     offsets_i32[:, closing_dst] = rel_ends.to(torch.int32)
-    storage[layout.offsets : layout.offsets + num_sec_experts * (groups + pages) * 2].view(
-        torch.uint16
-    ).copy_(offsets_i32.to(torch.uint16).reshape(-1))
+    storage[
+        layout.offsets : layout.offsets + num_sec_experts * (groups + pages) * 2
+    ].view(torch.uint16).copy_(offsets_i32.to(torch.uint16).reshape(-1))
 
     # 4. Compact 3-byte exception records (uint16 positions + uint8 values)
     if n_exc > 0:

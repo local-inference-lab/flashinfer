@@ -32,7 +32,9 @@ from b12x.moe._shared.p8.rates import (
 )
 
 
-def _encode_row_base_csf(plane: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+def _encode_row_base_csf(
+    plane: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Encode a uint8 [..., cols] UE8M0 plane into row-base + 1-bit delta + uint32 exceptions."""
     flat = plane.detach().cpu().contiguous().reshape(-1, plane.shape[-1])
     rows, cols = flat.shape
@@ -46,7 +48,12 @@ def _encode_row_base_csf(plane: torch.Tensor) -> tuple[torch.Tensor, torch.Tenso
     if pad:
         bits = torch.cat((bits, torch.zeros((rows, pad), dtype=torch.uint8)), dim=1)
     shifts = torch.arange(8, dtype=torch.uint8)
-    bitplane = (bits.reshape(rows, -1, 8) << shifts).sum(dim=-1, dtype=torch.int16).to(torch.uint8).contiguous()
+    bitplane = (
+        (bits.reshape(rows, -1, 8) << shifts)
+        .sum(dim=-1, dtype=torch.int16)
+        .to(torch.uint8)
+        .contiguous()
+    )
     exc_flat = (~in_range).reshape(-1).nonzero(as_tuple=False).squeeze(-1)
     exceptions = flat.reshape(-1)[exc_flat].to(torch.uint8).contiguous()
     exc_index = exc_flat.to(torch.uint32).contiguous()
@@ -60,7 +67,9 @@ class _NpkDecodeAllStates:
     @cute.kernel
     def kernel(self, out_lo: cute.Tensor):
         tidx = cute.arch.thread_idx()[0] + cute.arch.block_idx()[0] * Int32(256)
-        lo, _ = packed_decode_npk_to_e4m3x8(Uint32(tidx), Uint32(tidx), 4, self.alphabet)
+        lo, _ = packed_decode_npk_to_e4m3x8(
+            Uint32(tidx), Uint32(tidx), 4, self.alphabet
+        )
         out_lo[tidx] = lo
 
     @cute.jit
@@ -99,15 +108,24 @@ class _CsfExpandAllGroups:
             row_in_tile = Int32(tid) * Int32(4) + Int32(q)
             w = ld_shared_u32(smem_addr + row_in_tile * Int32(4))
             dst_idx = (
-                ((Int64(expert) * Int64(self.sections) + Int64(sec)) * Int64(self.sec_rows)
-                 + Int64(rg * Int32(128) + row_in_tile)) * Int64(self.cg)
-                + Int64(c)
-            )
+                (Int64(expert) * Int64(self.sections) + Int64(sec))
+                * Int64(self.sec_rows)
+                + Int64(rg * Int32(128) + row_in_tile)
+            ) * Int64(self.cg) + Int64(c)
             st_global_u32((out_u32 + dst_idx).toint(), w)
 
     @cute.jit
-    def __call__(self, storage: cute.Pointer, out: cute.Pointer, n_groups: Int32, n_experts: Int32, stream):
-        self.kernel(storage, out).launch(grid=(n_groups, n_experts, 1), block=(32, 1, 1), stream=stream)
+    def __call__(
+        self,
+        storage: cute.Pointer,
+        out: cute.Pointer,
+        n_groups: Int32,
+        n_experts: Int32,
+        stream,
+    ):
+        self.kernel(storage, out).launch(
+            grid=(n_groups, n_experts, 1), block=(32, 1, 1), stream=stream
+        )
 
 
 def _require_sm120():
@@ -124,7 +142,9 @@ def test_npk_inline_ptx_matches_reference_all_65536_states(alphabet: str) -> Non
     runner(from_dlpack(out_lo), current_cuda_stream())
     torch.cuda.synchronize()
     got_u8 = ((out_lo.cpu() >> 24) & 0xFF).to(torch.uint8)
-    ref_u8 = npk_decode_states_reference(torch.arange(65536, dtype=torch.int32), alphabet=alphabet)
+    ref_u8 = npk_decode_states_reference(
+        torch.arange(65536, dtype=torch.int32), alphabet=alphabet
+    )
     got_canon = torch.where(got_u8 == 0x80, torch.zeros_like(got_u8), got_u8)
     ref_canon = torch.where(ref_u8 == 0x80, torch.zeros_like(ref_u8), ref_u8)
     assert torch.equal(got_canon, ref_canon), (
@@ -136,7 +156,7 @@ def test_npk_inline_ptx_matches_reference_all_65536_states(alphabet: str) -> Non
     ("experts", "rows", "cols", "group_rows"),
     [
         (8, 2304, 160, 1152),  # W13 geometry (C divisible by 8, 2 sections)
-        (8, 5120, 36, None),   # W2 geometry (C divisible by 4 but not 8, 1 section)
+        (8, 5120, 36, None),  # W2 geometry (C divisible by 4 but not 8, 1 section)
     ],
 )
 def test_row_base_csf_inline_block_payload_roundtrip(
@@ -145,28 +165,51 @@ def test_row_base_csf_inline_block_payload_roundtrip(
     _require_sm120()
     dev = torch.device("cuda")
     gen = torch.Generator(device="cpu").manual_seed(17)
-    base_val = torch.randint(115, 130, (experts, rows, 1), generator=gen, dtype=torch.int32)
+    base_val = torch.randint(
+        115, 130, (experts, rows, 1), generator=gen, dtype=torch.int32
+    )
     delta = torch.randint(0, 2, (experts, rows, cols), generator=gen, dtype=torch.int32)
     plane = (base_val + delta).to(torch.uint8)
     # Inject ~6% multi-step exceptions across rows and columns.
     exc_mask = torch.rand((experts, rows, cols), generator=gen) < 0.06
-    exc_vals = torch.randint(105, 142, (experts, rows, cols), generator=gen, dtype=torch.int32).to(torch.uint8)
+    exc_vals = torch.randint(
+        105, 142, (experts, rows, cols), generator=gen, dtype=torch.int32
+    ).to(torch.uint8)
     plane = torch.where(exc_mask, exc_vals, plane)
 
     rb, bp, ex, ei = _encode_row_base_csf(plane)
-    assert torch.equal(decode_row_base_csf_plane(rb, bp, ex, ei, shape=(experts, rows, cols)), plane)
+    assert torch.equal(
+        decode_row_base_csf_plane(rb, bp, ex, ei, shape=(experts, rows, cols)), plane
+    )
 
     payload = pack_row_base_csf_to_block_payload(
-        rb, bp, ex, ei, experts=experts, rows=rows, columns=cols, group_rows=group_rows, device=dev
+        rb,
+        bp,
+        ex,
+        ei,
+        experts=experts,
+        rows=rows,
+        columns=cols,
+        group_rows=group_rows,
+        device=dev,
     )
     sections = 1 if group_rows is None else rows // group_rows
     sec_rows = rows if group_rows is None else group_rows
-    geom = csf_inline_geometry(experts=experts, section_rows=sec_rows, columns=cols, sections=sections)
+    geom = csf_inline_geometry(
+        experts=experts, section_rows=sec_rows, columns=cols, sections=sections
+    )
     out = torch.empty((experts, rows, cols), dtype=torch.uint8, device=dev)
     runner = _CsfExpandAllGroups(geom)
     runner(
-        make_ptr(cutlass.Uint8, payload.storage.data_ptr(), cute.AddressSpace.gmem, assumed_align=16),
-        make_ptr(cutlass.Uint8, out.data_ptr(), cute.AddressSpace.gmem, assumed_align=16),
+        make_ptr(
+            cutlass.Uint8,
+            payload.storage.data_ptr(),
+            cute.AddressSpace.gmem,
+            assumed_align=16,
+        ),
+        make_ptr(
+            cutlass.Uint8, out.data_ptr(), cute.AddressSpace.gmem, assumed_align=16
+        ),
         Int32(sections * (sec_rows // 128) * (cols // 4)),
         Int32(experts),
         current_cuda_stream(),
@@ -203,7 +246,12 @@ def test_p8_program_spec_supports_dsv41_geometry_and_csf_inline() -> None:
     assert spec_a.alphabet == "e4m3"
     assert spec_b.alphabet == "e2m1"
     assert spec_a != spec_b
-    assert (spec_b.experts, spec_b.hidden, spec_b.intermediate, spec_b.topk) == (384, 5120, 1152, 6)
+    assert (spec_b.experts, spec_b.hidden, spec_b.intermediate, spec_b.topk) == (
+        384,
+        5120,
+        1152,
+        6,
+    )
 
 
 def test_p8_csf_inline_rejects_direct_tile_m_32() -> None:
@@ -283,7 +331,9 @@ def test_p8_csf_inline_rejects_direct_tile_m_32() -> None:
 
 
 def test_p8_e384_and_m256_csf_smem_budgets_fit_default_48kib() -> None:
-    from b12x.moe._shared.p8.kernels.grouped_fc2_grid376 import P8CoupledPrefillFC2Kernel
+    from b12x.moe._shared.p8.kernels.grouped_fc2_grid376 import (
+        P8CoupledPrefillFC2Kernel,
+    )
     from b12x.moe._shared.p8.kernels.route_hoist_prefill import (
         P8CoupledPrefillFC1Kernel,
         P8MixedPartitionKernel,
@@ -310,7 +360,10 @@ def test_p8_coupled_topk6_reducer_matches_reference(route_dtype: torch.dtype) ->
     dev = torch.device("cuda")
     gen = torch.Generator(device=dev).manual_seed(41)
     m, hidden, experts, inter = 37, 5120, 384, 1152
-    routes6 = torch.randn((m, 6, hidden), generator=gen, device=dev, dtype=torch.float32) * 0.25
+    routes6 = (
+        torch.randn((m, 6, hidden), generator=gen, device=dev, dtype=torch.float32)
+        * 0.25
+    )
     if route_dtype == torch.float16:
         routes6 = routes6.to(torch.float16)
     weights6 = torch.rand((m, 6), generator=gen, device=dev, dtype=torch.float32)
@@ -337,34 +390,104 @@ def test_p8_coupled_topk6_reducer_matches_reference(route_dtype: torch.dtype) ->
     stream = current_cuda_stream()
     if route_dtype == torch.float32:
         k6(
-            make_ptr(cutlass.Float32, routes6.data_ptr(), cute.AddressSpace.gmem, assumed_align=16),
-            make_ptr(cutlass.Float32, weights6.data_ptr(), cute.AddressSpace.gmem, assumed_align=16),
-            make_ptr(cutlass.BFloat16, out6.data_ptr(), cute.AddressSpace.gmem, assumed_align=16),
+            make_ptr(
+                cutlass.Float32,
+                routes6.data_ptr(),
+                cute.AddressSpace.gmem,
+                assumed_align=16,
+            ),
+            make_ptr(
+                cutlass.Float32,
+                weights6.data_ptr(),
+                cute.AddressSpace.gmem,
+                assumed_align=16,
+            ),
+            make_ptr(
+                cutlass.BFloat16,
+                out6.data_ptr(),
+                cute.AddressSpace.gmem,
+                assumed_align=16,
+            ),
             Int32(m),
             stream,
         )
         k8(
-            make_ptr(cutlass.Float32, routes8.data_ptr(), cute.AddressSpace.gmem, assumed_align=16),
-            make_ptr(cutlass.Float32, weights8.data_ptr(), cute.AddressSpace.gmem, assumed_align=16),
-            make_ptr(cutlass.BFloat16, out8.data_ptr(), cute.AddressSpace.gmem, assumed_align=16),
+            make_ptr(
+                cutlass.Float32,
+                routes8.data_ptr(),
+                cute.AddressSpace.gmem,
+                assumed_align=16,
+            ),
+            make_ptr(
+                cutlass.Float32,
+                weights8.data_ptr(),
+                cute.AddressSpace.gmem,
+                assumed_align=16,
+            ),
+            make_ptr(
+                cutlass.BFloat16,
+                out8.data_ptr(),
+                cute.AddressSpace.gmem,
+                assumed_align=16,
+            ),
             Int32(m),
             stream,
         )
     else:
         k6.launch_fp16(
-            make_ptr(cutlass.Uint16, routes6.data_ptr(), cute.AddressSpace.gmem, assumed_align=16),
-            make_ptr(cutlass.Float32, weights6.data_ptr(), cute.AddressSpace.gmem, assumed_align=16),
-            make_ptr(cutlass.Float16, scale_component.data_ptr(), cute.AddressSpace.gmem, assumed_align=16),
-            make_ptr(cutlass.BFloat16, out6.data_ptr(), cute.AddressSpace.gmem, assumed_align=16),
+            make_ptr(
+                cutlass.Uint16,
+                routes6.data_ptr(),
+                cute.AddressSpace.gmem,
+                assumed_align=16,
+            ),
+            make_ptr(
+                cutlass.Float32,
+                weights6.data_ptr(),
+                cute.AddressSpace.gmem,
+                assumed_align=16,
+            ),
+            make_ptr(
+                cutlass.Float16,
+                scale_component.data_ptr(),
+                cute.AddressSpace.gmem,
+                assumed_align=16,
+            ),
+            make_ptr(
+                cutlass.BFloat16,
+                out6.data_ptr(),
+                cute.AddressSpace.gmem,
+                assumed_align=16,
+            ),
             Int32(m),
             Int32(inter),
             stream,
         )
         k8.launch_fp16(
-            make_ptr(cutlass.Uint16, routes8.data_ptr(), cute.AddressSpace.gmem, assumed_align=16),
-            make_ptr(cutlass.Float32, weights8.data_ptr(), cute.AddressSpace.gmem, assumed_align=16),
-            make_ptr(cutlass.Float16, scale_component.data_ptr(), cute.AddressSpace.gmem, assumed_align=16),
-            make_ptr(cutlass.BFloat16, out8.data_ptr(), cute.AddressSpace.gmem, assumed_align=16),
+            make_ptr(
+                cutlass.Uint16,
+                routes8.data_ptr(),
+                cute.AddressSpace.gmem,
+                assumed_align=16,
+            ),
+            make_ptr(
+                cutlass.Float32,
+                weights8.data_ptr(),
+                cute.AddressSpace.gmem,
+                assumed_align=16,
+            ),
+            make_ptr(
+                cutlass.Float16,
+                scale_component.data_ptr(),
+                cute.AddressSpace.gmem,
+                assumed_align=16,
+            ),
+            make_ptr(
+                cutlass.BFloat16,
+                out8.data_ptr(),
+                cute.AddressSpace.gmem,
+                assumed_align=16,
+            ),
             Int32(m),
             Int32(inter),
             stream,
@@ -415,11 +538,22 @@ def test_p8_native_compile_version_and_contract_pin(
     assert "preferred_smem_carveout=100" in small_m_src
 
     # Unused allow_k4 parameter is removed from w4a8_trellis_task_pair_words.
-    assert "allow_k4" not in inspect.signature(npk_decode.w4a8_trellis_task_pair_words).parameters
+    assert (
+        "allow_k4"
+        not in inspect.signature(npk_decode.w4a8_trellis_task_pair_words).parameters
+    )
 
     # Non-P8 W4A8 NPK decode declares alphabet parameter and rejects non-e4m3.
-    assert "alphabet" in inspect.signature(w4a8_npk_decode._w4a8_trellis_pair_words_codebook).parameters
-    assert "alphabet" in inspect.signature(w4a8_npk_decode._w4a8_npk_decode_both).parameters
+    assert (
+        "alphabet"
+        in inspect.signature(
+            w4a8_npk_decode._w4a8_trellis_pair_words_codebook
+        ).parameters
+    )
+    assert (
+        "alphabet"
+        in inspect.signature(w4a8_npk_decode._w4a8_npk_decode_both).parameters
+    )
 
     # Pin glm53.p8.native.tp compile version (42) via CPU-only _build_arm trace capture.
     captured_specs = []
@@ -453,7 +587,11 @@ def test_p8_native_compile_version_and_contract_pin(
     assert p8_native_kernel.P8_NATIVE_COMPILE_VERSION == 43
     assert compile_spec.version == 43
     payload = json.loads(compile_spec.json_key)
-    field_map = dict(payload["facts"]) if isinstance(payload["facts"], list) else payload["facts"]
+    field_map = (
+        dict(payload["facts"])
+        if isinstance(payload["facts"], list)
+        else payload["facts"]
+    )
     assert field_map["csf_inline_scales"] == 1
     assert field_map["alphabet"] == "e2m1"
     assert field_map["experts"] == 384
@@ -462,7 +600,9 @@ def test_p8_native_compile_version_and_contract_pin(
     assert pruned.isdisjoint(field_map)
 
 
-@pytest.mark.parametrize(("alphabet", "compander"), [("e2m1", "1.4"), ("hybrid", "2.0")])
+@pytest.mark.parametrize(
+    ("alphabet", "compander"), [("e2m1", "1.4"), ("hybrid", "2.0")]
+)
 def test_non_p8_trellismx_fallback_rejects_non_e4m3_alphabet(
     alphabet: str, compander: str
 ) -> None:
@@ -474,16 +614,28 @@ def test_non_p8_trellismx_fallback_rejects_non_e4m3_alphabet(
     experts, hidden, inter, bits, top_k = 32, 512, 256, 4, 4
     tensors = {
         "w13_trellis": torch.randint(
-            0, 1 << 15, (2, experts, hidden // 16, inter // 16, 16 * bits),
-            generator=gen, dtype=torch.int16,
+            0,
+            1 << 15,
+            (2, experts, hidden // 16, inter // 16, 16 * bits),
+            generator=gen,
+            dtype=torch.int16,
         ),
         "w2_trellis": torch.randint(
-            0, 1 << 15, (experts, inter // 16, hidden // 16, 16 * bits),
-            generator=gen, dtype=torch.int16,
+            0,
+            1 << 15,
+            (experts, inter // 16, hidden // 16, 16 * bits),
+            generator=gen,
+            dtype=torch.int16,
         ),
-        "w13_scale_ue8m0": torch.full((experts, 2 * inter, hidden // 32), 127, dtype=torch.uint8),
-        "w2_scale_ue8m0": torch.full((experts, hidden, inter // 32), 127, dtype=torch.uint8),
-        "intermediate_scales_fp16": torch.ones((experts, 3 * inter), dtype=torch.float16),
+        "w13_scale_ue8m0": torch.full(
+            (experts, 2 * inter, hidden // 32), 127, dtype=torch.uint8
+        ),
+        "w2_scale_ue8m0": torch.full(
+            (experts, hidden, inter // 32), 127, dtype=torch.uint8
+        ),
+        "intermediate_scales_fp16": torch.ones(
+            (experts, 3 * inter), dtype=torch.float16
+        ),
         "coupled_sign_draw_u8": torch.zeros(experts, dtype=torch.uint8),
         "gate_up_suh_fp16": torch.ones(hidden, dtype=torch.float16),
         "down_svh_fp16": torch.ones(hidden, dtype=torch.float16),

@@ -1142,7 +1142,9 @@ def test_p8_per_expert_rates_reject_scalar_k5_and_allow_uniform_k5() -> None:
     empty_out = torch.empty((0, 64), dtype=torch.bfloat16)
     assert stub(empty_x, empty_w, empty_ids, out=empty_out) is empty_out
     with pytest.raises(RuntimeError, match="output contract mismatch"):
-        stub(empty_x, empty_w, empty_ids, out=torch.empty((0, 32), dtype=torch.bfloat16))
+        stub(
+            empty_x, empty_w, empty_ids, out=torch.empty((0, 32), dtype=torch.bfloat16)
+        )
     with pytest.raises(RuntimeError, match="routing contract mismatch"):
         stub(empty_x, empty_w, torch.empty((0, 4), dtype=torch.int32), out=empty_out)
 

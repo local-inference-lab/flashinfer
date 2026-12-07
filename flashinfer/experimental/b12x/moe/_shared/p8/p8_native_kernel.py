@@ -141,19 +141,12 @@ P8_NATIVE_COMPILE_VERSION = 43
 P8_MAX_EXPERTS = 387
 
 
-def _validate_p8_program_experts(
-    spec: P8ProgramSpec, *, small_m: bool = False
-) -> None:
+def _validate_p8_program_experts(spec: P8ProgramSpec, *, small_m: bool = False) -> None:
     """Reject unsupported expert counts for P8 kernels."""
 
     if (
-        spec.full_coupled
-        or spec.scale_sandwich
-        or spec.small_m_scheduler
-        or small_m
-    ) and (
-        isinstance(spec.experts, bool) or not (1 <= spec.experts <= P8_MAX_EXPERTS)
-    ):
+        spec.full_coupled or spec.scale_sandwich or spec.small_m_scheduler or small_m
+    ) and (isinstance(spec.experts, bool) or not (1 <= spec.experts <= P8_MAX_EXPERTS)):
         raise ValueError(
             f"P8 full-coupled, scale-sandwich, and small-M kernels require "
             f"1..{P8_MAX_EXPERTS} experts; got {spec.experts}"
@@ -166,10 +159,7 @@ def _validate_p8_program_swiglu_limit(
     """Reject non-10.0 SwiGLU limits for P8 FC1 kernels that hardcode cap 10.0."""
 
     if (
-        spec.full_coupled
-        or spec.scale_sandwich
-        or spec.small_m_scheduler
-        or small_m
+        spec.full_coupled or spec.scale_sandwich or spec.small_m_scheduler or small_m
     ) and float(spec.swiglu_limit) != 10.0:
         raise ValueError(
             "P8 full-coupled, scale-sandwich, and small-M kernels require swiglu_limit == 10.0; "
@@ -434,7 +424,9 @@ def _build_arm(spec: P8ProgramSpec, key: tuple) -> _CompiledArm:
             ("deterministic_output", int(spec.deterministic_output)),
             (
                 "swiglu_limit",
-                repr(0.0 if float(spec.swiglu_limit) == 0.0 else float(spec.swiglu_limit)),
+                repr(
+                    0.0 if float(spec.swiglu_limit) == 0.0 else float(spec.swiglu_limit)
+                ),
             ),
             ("down_remainder", int(spec.p8_down_remainder)),
             (
@@ -727,9 +719,7 @@ class P8NativeTPMoE:
             per_expert_schema = schema in PER_EXPERT_SCHEMAS
             bits_text = metadata.get("bits", "")
             if per_expert_schema:
-                declared_rate_set = normalize_rate_set(
-                    metadata.get("rate_set", "")
-                )
+                declared_rate_set = normalize_rate_set(metadata.get("rate_set", ""))
                 if not (
                     len(declared_rate_set) >= 2
                     and set(declared_rate_set) <= {"k2", "p25", "k3", "k4"}
@@ -816,9 +806,7 @@ class P8NativeTPMoE:
                 if (
                     not isinstance(source_design_sha256, str)
                     or len(source_design_sha256) != 64
-                    or any(
-                        c not in "0123456789abcdef" for c in source_design_sha256
-                    )
+                    or any(c not in "0123456789abcdef" for c in source_design_sha256)
                 ):
                     raise RuntimeError(
                         "per-expert v2 sidecar lacks valid rate_assignment_sha256"
@@ -837,8 +825,7 @@ class P8NativeTPMoE:
                     not isinstance(source_design_sha256, str)
                     or len(source_design_sha256) != 64
                     or any(
-                        char not in "0123456789abcdef"
-                        for char in source_design_sha256
+                        char not in "0123456789abcdef" for char in source_design_sha256
                     )
                 ):
                     raise RuntimeError("v2 P8 sidecar lacks a valid source design hash")
@@ -930,7 +917,9 @@ class P8NativeTPMoE:
                 ):
                     exp_h = metadata.get(f"sha256_{sname}")
                     if exp_h is not None and _p8_tensor_sha256(stensor) != exp_h:
-                        raise RuntimeError(f"expanded CSF scale hash mismatch for {sname}")
+                        raise RuntimeError(
+                            f"expanded CSF scale hash mismatch for {sname}"
+                        )
             else:
                 raise RuntimeError(
                     "P8 sidecar missing UE8M0 or row-base CSF weight scales"
@@ -1006,7 +995,9 @@ class P8NativeTPMoE:
                 )
                 w13_bank = w13_banks.get(name) if count else None
                 w2_bank = w2_banks.get(name) if count else None
-                if count and (w13_bank is None or tuple(w13_bank.shape) != expected_w13):
+                if count and (
+                    w13_bank is None or tuple(w13_bank.shape) != expected_w13
+                ):
                     raise RuntimeError(
                         f"unexpected {name} W13 bank shape {None if w13_bank is None else tuple(w13_bank.shape)}"
                     )
@@ -1043,7 +1034,9 @@ class P8NativeTPMoE:
             self.rate_set = (f"k{self.trellis_bits}",)
         if w13_scale is not None:
             if tuple(w13_scale.shape) != (experts, 2 * intermediate, hidden // 32):
-                raise RuntimeError(f"unexpected W13 scale shape {tuple(w13_scale.shape)}")
+                raise RuntimeError(
+                    f"unexpected W13 scale shape {tuple(w13_scale.shape)}"
+                )
             if tuple(w2_scale.shape) != (experts, hidden, intermediate // 32):
                 raise RuntimeError(f"unexpected W2 scale shape {tuple(w2_scale.shape)}")
         self.experts = experts
@@ -1119,14 +1112,16 @@ class P8NativeTPMoE:
         # kernel reads the procedural stream through the uint32 pointers below;
         # it never dereferences the descriptor carrier values.
         if self.per_expert_rates:
-            w13_cpu, w2_cpu, rates_cpu, w13_base_cpu, w2_base_cpu = pack_per_expert_streams_cpu(
-                w13_banks,
-                w2_banks,
-                expert_rate_u8,
-                expert_slot_u16,
-                rate_set=self.rate_set,
-                hidden=hidden,
-                intermediate=intermediate,
+            w13_cpu, w2_cpu, rates_cpu, w13_base_cpu, w2_base_cpu = (
+                pack_per_expert_streams_cpu(
+                    w13_banks,
+                    w2_banks,
+                    expert_rate_u8,
+                    expert_slot_u16,
+                    rate_set=self.rate_set,
+                    hidden=hidden,
+                    intermediate=intermediate,
+                )
             )
             self.w13_stream = w13_cpu.to(device=self.device).reshape(-1).contiguous()
             self.w2_stream = w2_cpu.to(device=self.device).reshape(-1).contiguous()
@@ -1162,10 +1157,9 @@ class P8NativeTPMoE:
             self.w13_expert_base_upload = (
                 self.w13_expert_base.transpose(0, 1).reshape(-1).contiguous()
             )
-            self.w2_expert_base = (
-                torch.arange(experts, device=self.device, dtype=torch.int32)
-                * ((intermediate // 16) * (hidden // 16) * uniform_tile)
-            )
+            self.w2_expert_base = torch.arange(
+                experts, device=self.device, dtype=torch.int32
+            ) * ((intermediate // 16) * (hidden // 16) * uniform_tile)
         if self.csf_inline_scales:
             assert w13_csf_raw is not None and w2_csf_raw is not None
             self.w13_csf_payload = pack_row_base_csf_to_block_payload(
@@ -1668,9 +1662,7 @@ class P8NativeTPMoE:
             _gptr(cutlass.Uint8, self.zero_lut),
             _gptr(cutlass.Float16, self.scale_component_packed),
             expert_rate_ptr=_gptr(cutlass.Int32, self.expert_rate, 4),
-            w13_expert_base_ptr=_gptr(
-                cutlass.Int32, self.w13_expert_base_upload, 4
-            ),
+            w13_expert_base_ptr=_gptr(cutlass.Int32, self.w13_expert_base_upload, 4),
             w2_expert_base_ptr=_gptr(cutlass.Int32, self.w2_expert_base, 4),
             final_output_ptr=_gptr(cutlass.BFloat16, output),
         )

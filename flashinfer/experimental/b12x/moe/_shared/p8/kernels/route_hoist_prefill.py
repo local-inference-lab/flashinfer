@@ -450,9 +450,7 @@ def _p8_st_shared_v4_u32(
 
 
 @dsl_user_op
-def _p8_st_shared_v2_u32(
-    addr: Int32, v0: Uint32, v1: Uint32, *, loc=None, ip=None
-):
+def _p8_st_shared_v2_u32(addr: Int32, v0: Uint32, v1: Uint32, *, loc=None, ip=None):
     llvm.inline_asm(
         None,
         [
@@ -899,7 +897,9 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
 
         self.coop_stages = 2
         self.coop_a_bytes = 128 * 64  # 8,192 B
-        self.coop_sf_start = self.coop_stage_start + self.coop_stages * self.coop_a_bytes
+        self.coop_sf_start = (
+            self.coop_stage_start + self.coop_stages * self.coop_a_bytes
+        )
         self.coop_sfa_bytes = 128 * 4  # 512 B
         self.coop_gate_sfb_offset = self.coop_sfa_bytes  # 512 B
         self.coop_up_sfb_offset = self.coop_gate_sfb_offset + 512  # 1,024 B
@@ -908,7 +908,9 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
         self.coop_raw_b_start = (
             self.coop_sf_start + self.coop_stages * self.coop_sf_bytes
         )
-        self.coop_b_proj_bytes = 64 * rate.tile_u32  # 2,048 B at K4 (`K=32` = 2 K16 rows)
+        self.coop_b_proj_bytes = (
+            64 * rate.tile_u32
+        )  # 2,048 B at K4 (`K=32` = 2 K16 rows)
         self.coop_b_stage_bytes = 2 * self.coop_b_proj_bytes  # 4,096 B (gate + up)
         self.coop_dec_b_start = self.coop_raw_b_start + 2 * self.coop_b_stage_bytes
         self.coop_dec_b_slot_bytes = 8192  # 4,096 B gate + 4,096 B up
@@ -967,11 +969,7 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
         csf_sec=None,
         csf_row_group=None,
     ):
-        a_stage_base = (
-            smem_base
-            + Int32(self.coop_stage_start)
-            + (stage << Int32(13))
-        )
+        a_stage_base = smem_base + Int32(self.coop_stage_start) + (stage << Int32(13))
         if my_valid_rows > Int32(0):
             my_a_base = a_stage_base + (p_half << Int32(12))
             k_word_off = k64_slice << Int32(4)
@@ -1030,16 +1028,20 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
                         + Int32(self.coop_gate_sfb_offset)
                         + (p_half << Int32(9))
                     )
-                    csf_expert = ((my_sfb_word_base >> Int64(32)) & Int64(0xFFFF)).to(Int32)
-                    csf_group = (
-                        (my_sfb_word_base & Int64(0xFFFFFFFF)).to(Int32) + k128_idx
+                    csf_expert = ((my_sfb_word_base >> Int64(32)) & Int64(0xFFFF)).to(
+                        Int32
                     )
+                    csf_group = (my_sfb_word_base & Int64(0xFFFFFFFF)).to(
+                        Int32
+                    ) + k128_idx
                     cached_bounds = None
                     if cutlass.const_expr(csf_bounds is not None):
                         bf, be = Uint32(0), Uint32(0)
                         k128_lane = k128_idx & Int32(31)
                         k128_chunk = k128_idx >> Int32(5)
-                        for chunk in cutlass.range_constexpr(cute.size(csf_bounds, mode=[0])):
+                        for chunk in cutlass.range_constexpr(
+                            cute.size(csf_bounds, mode=[0])
+                        ):
                             sf = cute.arch.shuffle_sync(csf_bounds[chunk, 0], k128_lane)
                             se = cute.arch.shuffle_sync(csf_bounds[chunk, 1], k128_lane)
                             if k128_chunk == Int32(chunk):
@@ -1047,7 +1049,9 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
                         cached_bounds = (bf, be)
                     coords = (
                         (csf_sec, csf_row_group, k128_idx)
-                        if cutlass.const_expr(csf_sec is not None and csf_row_group is not None)
+                        if cutlass.const_expr(
+                            csf_sec is not None and csf_row_group is not None
+                        )
                         else None
                     )
                     self.csf_reader.stage_compressed(
@@ -1145,7 +1149,9 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
             csf_sec = Int32(1) - p_half
             csf_src_exp = csf_expert * Int32(self.csf_reader.plane.sections) + csf_sec
             csf_n_chunks = (self.csf_reader.plane.storage.column_groups + 31) // 32
-            csf_bounds = cute.make_rmem_tensor(cute.make_layout((csf_n_chunks, 2)), Uint32)
+            csf_bounds = cute.make_rmem_tensor(
+                cute.make_layout((csf_n_chunks, 2)), Uint32
+            )
             csf_vo = Int64(0)
             csf_base_word = Uint32(0)
             if h_tid < Int32(32):
@@ -1155,49 +1161,102 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
                 csf_base_word = self.csf_reader.prefetch_row_bases(
                     w13_sfb_rp.iterator, csf_src_exp, csf_row_group, h_tid
                 )
-                csf_storage_u8 = cute.recast_ptr(w13_sfb_rp.iterator, dtype=cutlass.Uint8)
+                csf_storage_u8 = cute.recast_ptr(
+                    w13_sfb_rp.iterator, dtype=cutlass.Uint8
+                )
                 for chunk in cutlass.range_constexpr(csf_n_chunks):
                     col = h_tid + Int32(chunk * 32)
                     if col < Int32(self.csf_reader.plane.storage.column_groups):
                         grp = (
-                            csf_row_group * Int32(self.csf_reader.plane.storage.column_groups)
+                            csf_row_group
+                            * Int32(self.csf_reader.plane.storage.column_groups)
                             + col
                         )
                         bf, be = self.csf_reader.plane.group_record_bounds(
-                            csf_storage_u8, csf_src_exp, grp, coherent=self.csf_reader.coherent
+                            csf_storage_u8,
+                            csf_src_exp,
+                            grp,
+                            coherent=self.csf_reader.coherent,
                         )
                         csf_bounds[chunk, 0] = bf
                         csf_bounds[chunk, 1] = be
 
         # Prologue G0: asfa[0](k64=0) + raw_b[0](k32=0)
         self._stage_asfa_slice(
-            packed_a_u32, scale_storage, w13_sfb_rp, smem_base,
-            p_half, h_tid, my_valid_rows,
-            tok_w0, tok_w1, tok_w2, tok_w3, tok_sf,
-            a_smem0, a_smem1, a_smem2, a_smem3,
-            my_sfb_word_base, Int32(0), Int32(0),
-            csf_bounds, csf_vo, csf_base_word, csf_sec, csf_row_group,
+            packed_a_u32,
+            scale_storage,
+            w13_sfb_rp,
+            smem_base,
+            p_half,
+            h_tid,
+            my_valid_rows,
+            tok_w0,
+            tok_w1,
+            tok_w2,
+            tok_w3,
+            tok_sf,
+            a_smem0,
+            a_smem1,
+            a_smem2,
+            a_smem3,
+            my_sfb_word_base,
+            Int32(0),
+            Int32(0),
+            csf_bounds,
+            csf_vo,
+            csf_base_word,
+            csf_sec,
+            csf_row_group,
         )
         w4a8_stage_trellis_b_tile_fixed_rate(
-            w13_rp, my_raw_b0, my_b_tile_base, tr_k16_stride,
-            tile_u32_const, h_tid, 64, 2,
+            w13_rp,
+            my_raw_b0,
+            my_b_tile_base,
+            tr_k16_stride,
+            tile_u32_const,
+            h_tid,
+            64,
+            2,
         )
         cute.arch.cp_async_commit_group()
 
         # Prologue G1: asfa[1](k64=1 if >1) + raw_b[1](k32=1)
         if input_k64_tiles > Int32(1):
             self._stage_asfa_slice(
-                packed_a_u32, scale_storage, w13_sfb_rp, smem_base,
-                p_half, h_tid, my_valid_rows,
-                tok_w0, tok_w1, tok_w2, tok_w3, tok_sf,
-                a_smem0, a_smem1, a_smem2, a_smem3,
-                my_sfb_word_base, Int32(1), Int32(1),
-                csf_bounds, csf_vo, csf_base_word, csf_sec, csf_row_group,
+                packed_a_u32,
+                scale_storage,
+                w13_sfb_rp,
+                smem_base,
+                p_half,
+                h_tid,
+                my_valid_rows,
+                tok_w0,
+                tok_w1,
+                tok_w2,
+                tok_w3,
+                tok_sf,
+                a_smem0,
+                a_smem1,
+                a_smem2,
+                a_smem3,
+                my_sfb_word_base,
+                Int32(1),
+                Int32(1),
+                csf_bounds,
+                csf_vo,
+                csf_base_word,
+                csf_sec,
+                csf_row_group,
             )
         w4a8_stage_trellis_b_tile_fixed_rate(
-            w13_rp, my_raw_b1,
+            w13_rp,
+            my_raw_b1,
             my_b_tile_base + Int64(2) * Int64(tr_k16_stride),
-            tr_k16_stride, tile_u32_const, h_tid, 64, 2,
+            tr_k16_stride,
+            tile_u32_const,
+            h_tid,
+            64,
+            2,
         )
         cute.arch.cp_async_commit_group()
 
@@ -1217,9 +1276,9 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
                         + Int32(self.coop_gate_sfb_offset)
                         + (p_half << Int32(9))
                     )
-                    csf_group = (
-                        (my_sfb_word_base & Int64(0xFFFFFFFF)).to(Int32) + k128_cur
-                    )
+                    csf_group = (my_sfb_word_base & Int64(0xFFFFFFFF)).to(
+                        Int32
+                    ) + k128_cur
                     self.csf_reader.expand_compressed(
                         w13_sfb_rp.iterator,
                         csf_group,
@@ -1291,21 +1350,61 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
                     raw_b0_base + Int32(self.coop_b_proj_bytes), b1_own, b1_snd, ia, ib
                 )
                 g0_0, g0_1, g0_2, g0_3 = w4a8_trellis_decode_prefetched_fixed_rate(
-                    ga0, gb0, gc0, gd0, lane, s2, s2_b, from_hi, rate_code_const
-                , alphabet=self.trellis_alphabet)
+                    ga0,
+                    gb0,
+                    gc0,
+                    gd0,
+                    lane,
+                    s2,
+                    s2_b,
+                    from_hi,
+                    rate_code_const,
+                    alphabet=self.trellis_alphabet,
+                )
                 _p8_st_shared_v4_u32(dec0 + dec_p0, g0_0, g0_1, g0_2, g0_3)
                 g1_0, g1_1, g1_2, g1_3 = w4a8_trellis_decode_prefetched_fixed_rate(
-                    ga1, gb1, gc1, gd1, lane, s2, s2_b, from_hi, rate_code_const
-                , alphabet=self.trellis_alphabet)
+                    ga1,
+                    gb1,
+                    gc1,
+                    gd1,
+                    lane,
+                    s2,
+                    s2_b,
+                    from_hi,
+                    rate_code_const,
+                    alphabet=self.trellis_alphabet,
+                )
                 _p8_st_shared_v4_u32(dec0 + dec_p1, g1_0, g1_1, g1_2, g1_3)
                 u0_0, u0_1, u0_2, u0_3 = w4a8_trellis_decode_prefetched_fixed_rate(
-                    ua0, ub0, uc0, ud0, lane, s2, s2_b, from_hi, rate_code_const
-                , alphabet=self.trellis_alphabet)
-                _p8_st_shared_v4_u32(dec0 + Int32(4096) + dec_p0, u0_0, u0_1, u0_2, u0_3)
+                    ua0,
+                    ub0,
+                    uc0,
+                    ud0,
+                    lane,
+                    s2,
+                    s2_b,
+                    from_hi,
+                    rate_code_const,
+                    alphabet=self.trellis_alphabet,
+                )
+                _p8_st_shared_v4_u32(
+                    dec0 + Int32(4096) + dec_p0, u0_0, u0_1, u0_2, u0_3
+                )
                 u1_0, u1_1, u1_2, u1_3 = w4a8_trellis_decode_prefetched_fixed_rate(
-                    ua1, ub1, uc1, ud1, lane, s2, s2_b, from_hi, rate_code_const
-                , alphabet=self.trellis_alphabet)
-                _p8_st_shared_v4_u32(dec0 + Int32(4096) + dec_p1, u1_0, u1_1, u1_2, u1_3)
+                    ua1,
+                    ub1,
+                    uc1,
+                    ud1,
+                    lane,
+                    s2,
+                    s2_b,
+                    from_hi,
+                    rate_code_const,
+                    alphabet=self.trellis_alphabet,
+                )
+                _p8_st_shared_v4_u32(
+                    dec0 + Int32(4096) + dec_p1, u1_0, u1_1, u1_2, u1_3
+                )
             _p8_bar_arrive(1, 384)
 
             if k64_slice >= Int32(1):
@@ -1317,17 +1416,41 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
             if next_slice < input_k64_tiles:
                 if k64_slice >= Int32(1):
                     self._stage_asfa_slice(
-                        packed_a_u32, scale_storage, w13_sfb_rp, smem_base,
-                        p_half, h_tid, my_valid_rows,
-                        tok_w0, tok_w1, tok_w2, tok_w3, tok_sf,
-                        a_smem0, a_smem1, a_smem2, a_smem3,
-                        my_sfb_word_base, next_slice, next_slice & Int32(1),
-                        csf_bounds, csf_vo, csf_base_word, csf_sec, csf_row_group,
+                        packed_a_u32,
+                        scale_storage,
+                        w13_sfb_rp,
+                        smem_base,
+                        p_half,
+                        h_tid,
+                        my_valid_rows,
+                        tok_w0,
+                        tok_w1,
+                        tok_w2,
+                        tok_w3,
+                        tok_sf,
+                        a_smem0,
+                        a_smem1,
+                        a_smem2,
+                        a_smem3,
+                        my_sfb_word_base,
+                        next_slice,
+                        next_slice & Int32(1),
+                        csf_bounds,
+                        csf_vo,
+                        csf_base_word,
+                        csf_sec,
+                        csf_row_group,
                     )
                 w4a8_stage_trellis_b_tile_fixed_rate(
-                    w13_rp, my_raw_b0,
-                    my_b_tile_base + Int64(next_slice << Int32(2)) * Int64(tr_k16_stride),
-                    tr_k16_stride, tile_u32_const, h_tid, 64, 2,
+                    w13_rp,
+                    my_raw_b0,
+                    my_b_tile_base
+                    + Int64(next_slice << Int32(2)) * Int64(tr_k16_stride),
+                    tr_k16_stride,
+                    tile_u32_const,
+                    h_tid,
+                    64,
+                    2,
                 )
             cute.arch.cp_async_commit_group()
 
@@ -1378,29 +1501,75 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
                 _p8_st_shared_v2_u32(dec1 + Int32(4096) + dec_p1, u1_p0, u1_p1)
             else:
                 g0_0, g0_1, g0_2, g0_3 = w4a8_trellis_decode_prefetched_fixed_rate(
-                    ga0, gb0, gc0, gd0, lane, s2, s2_b, from_hi, rate_code_const
-                , alphabet=self.trellis_alphabet)
+                    ga0,
+                    gb0,
+                    gc0,
+                    gd0,
+                    lane,
+                    s2,
+                    s2_b,
+                    from_hi,
+                    rate_code_const,
+                    alphabet=self.trellis_alphabet,
+                )
                 _p8_st_shared_v4_u32(dec1 + dec_p0, g0_0, g0_1, g0_2, g0_3)
                 g1_0, g1_1, g1_2, g1_3 = w4a8_trellis_decode_prefetched_fixed_rate(
-                    ga1, gb1, gc1, gd1, lane, s2, s2_b, from_hi, rate_code_const
-                , alphabet=self.trellis_alphabet)
+                    ga1,
+                    gb1,
+                    gc1,
+                    gd1,
+                    lane,
+                    s2,
+                    s2_b,
+                    from_hi,
+                    rate_code_const,
+                    alphabet=self.trellis_alphabet,
+                )
                 _p8_st_shared_v4_u32(dec1 + dec_p1, g1_0, g1_1, g1_2, g1_3)
                 u0_0, u0_1, u0_2, u0_3 = w4a8_trellis_decode_prefetched_fixed_rate(
-                    ua0, ub0, uc0, ud0, lane, s2, s2_b, from_hi, rate_code_const
-                , alphabet=self.trellis_alphabet)
-                _p8_st_shared_v4_u32(dec1 + Int32(4096) + dec_p0, u0_0, u0_1, u0_2, u0_3)
+                    ua0,
+                    ub0,
+                    uc0,
+                    ud0,
+                    lane,
+                    s2,
+                    s2_b,
+                    from_hi,
+                    rate_code_const,
+                    alphabet=self.trellis_alphabet,
+                )
+                _p8_st_shared_v4_u32(
+                    dec1 + Int32(4096) + dec_p0, u0_0, u0_1, u0_2, u0_3
+                )
                 u1_0, u1_1, u1_2, u1_3 = w4a8_trellis_decode_prefetched_fixed_rate(
-                    ua1, ub1, uc1, ud1, lane, s2, s2_b, from_hi, rate_code_const
-                , alphabet=self.trellis_alphabet)
-                _p8_st_shared_v4_u32(dec1 + Int32(4096) + dec_p1, u1_0, u1_1, u1_2, u1_3)
+                    ua1,
+                    ub1,
+                    uc1,
+                    ud1,
+                    lane,
+                    s2,
+                    s2_b,
+                    from_hi,
+                    rate_code_const,
+                    alphabet=self.trellis_alphabet,
+                )
+                _p8_st_shared_v4_u32(
+                    dec1 + Int32(4096) + dec_p1, u1_0, u1_1, u1_2, u1_3
+                )
             _p8_bar_arrive(2, 384)
 
             _p8_bar_sync(5, 128)
             if next_slice < input_k64_tiles:
                 w4a8_stage_trellis_b_tile_fixed_rate(
-                    w13_rp, my_raw_b1,
-                    my_b_tile_base + Int64((next_slice << Int32(2)) + Int32(2)) * Int64(tr_k16_stride),
-                    tr_k16_stride, tile_u32_const, h_tid, 64, 2,
+                    w13_rp,
+                    my_raw_b1,
+                    my_b_tile_base
+                    + Int64((next_slice << Int32(2)) + Int32(2)) * Int64(tr_k16_stride),
+                    tr_k16_stride,
+                    tile_u32_const,
+                    h_tid,
+                    64,
+                    2,
                 )
             cute.arch.cp_async_commit_group()
 
@@ -1451,31 +1620,71 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
         my_raw_b1 = raw_b1_base + p_half * Int32(self.coop_b_proj_bytes)
 
         self._stage_asfa_slice(
-            packed_a_u32, scale_storage, w13_sfb_rp, smem_base,
-            p_half, h_tid, my_valid_rows,
-            tok_w0, tok_w1, tok_w2, tok_w3, tok_sf,
-            a_smem0, a_smem1, a_smem2, a_smem3,
-            my_sfb_word_base, Int32(0), Int32(0),
+            packed_a_u32,
+            scale_storage,
+            w13_sfb_rp,
+            smem_base,
+            p_half,
+            h_tid,
+            my_valid_rows,
+            tok_w0,
+            tok_w1,
+            tok_w2,
+            tok_w3,
+            tok_sf,
+            a_smem0,
+            a_smem1,
+            a_smem2,
+            a_smem3,
+            my_sfb_word_base,
+            Int32(0),
+            Int32(0),
         )
         _w4a8_stage_trellis_b_tile_rate(
-            w13_rp, my_raw_b0, my_b_tile_base, tr_k16_stride,
-            self.trellis_symbol_bits, self.trellis_operands_per_symbol, h_tid, 64, 2,
+            w13_rp,
+            my_raw_b0,
+            my_b_tile_base,
+            tr_k16_stride,
+            self.trellis_symbol_bits,
+            self.trellis_operands_per_symbol,
+            h_tid,
+            64,
+            2,
         )
         cute.arch.cp_async_commit_group()
 
         if input_k64_tiles > Int32(1):
             self._stage_asfa_slice(
-                packed_a_u32, scale_storage, w13_sfb_rp, smem_base,
-                p_half, h_tid, my_valid_rows,
-                tok_w0, tok_w1, tok_w2, tok_w3, tok_sf,
-                a_smem0, a_smem1, a_smem2, a_smem3,
-                my_sfb_word_base, Int32(1), Int32(1),
+                packed_a_u32,
+                scale_storage,
+                w13_sfb_rp,
+                smem_base,
+                p_half,
+                h_tid,
+                my_valid_rows,
+                tok_w0,
+                tok_w1,
+                tok_w2,
+                tok_w3,
+                tok_sf,
+                a_smem0,
+                a_smem1,
+                a_smem2,
+                a_smem3,
+                my_sfb_word_base,
+                Int32(1),
+                Int32(1),
             )
         _w4a8_stage_trellis_b_tile_rate(
-            w13_rp, my_raw_b1,
+            w13_rp,
+            my_raw_b1,
             my_b_tile_base + Int64(2) * Int64(tr_k16_stride),
             tr_k16_stride,
-            self.trellis_symbol_bits, self.trellis_operands_per_symbol, h_tid, 64, 2,
+            self.trellis_symbol_bits,
+            self.trellis_operands_per_symbol,
+            h_tid,
+            64,
+            2,
         )
         cute.arch.cp_async_commit_group()
 
@@ -1494,9 +1703,9 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
                         + Int32(self.coop_gate_sfb_offset)
                         + (p_half << Int32(9))
                     )
-                    csf_group = (
-                        (my_sfb_word_base & Int64(0xFFFFFFFF)).to(Int32) + k128_cur
-                    )
+                    csf_group = (my_sfb_word_base & Int64(0xFFFFFFFF)).to(
+                        Int32
+                    ) + k128_cur
                     self.csf_reader.expand_compressed(
                         w13_sfb_rp.iterator,
                         csf_group,
@@ -1513,26 +1722,54 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
 
             dec0 = smem_base + Int32(self.coop_dec_b_start)
             g0_0, g0_1, g0_2, g0_3 = w4a8_trellis_pair_words_rate_dispatch(
-                raw_b0_base, lane, b0, b0 + Int32(8 * tile_u32),
-                ia, ib, s2, self.trellis_symbol_bits, self.trellis_operands_per_symbol,
+                raw_b0_base,
+                lane,
+                b0,
+                b0 + Int32(8 * tile_u32),
+                ia,
+                ib,
+                s2,
+                self.trellis_symbol_bits,
+                self.trellis_operands_per_symbol,
                 alphabet=self.trellis_alphabet,
             )
             _p8_st_shared_v4_u32(dec0 + dec_p0, g0_0, g0_1, g0_2, g0_3)
             g1_0, g1_1, g1_2, g1_3 = w4a8_trellis_pair_words_rate_dispatch(
-                raw_b0_base, lane, b1, b1 + Int32(8 * tile_u32),
-                ia, ib, s2, self.trellis_symbol_bits, self.trellis_operands_per_symbol,
+                raw_b0_base,
+                lane,
+                b1,
+                b1 + Int32(8 * tile_u32),
+                ia,
+                ib,
+                s2,
+                self.trellis_symbol_bits,
+                self.trellis_operands_per_symbol,
                 alphabet=self.trellis_alphabet,
             )
             _p8_st_shared_v4_u32(dec0 + dec_p1, g1_0, g1_1, g1_2, g1_3)
             u0_0, u0_1, u0_2, u0_3 = w4a8_trellis_pair_words_rate_dispatch(
-                raw_b0_base + Int32(self.coop_b_proj_bytes), lane, b0, b0 + Int32(8 * tile_u32),
-                ia, ib, s2, self.trellis_symbol_bits, self.trellis_operands_per_symbol,
+                raw_b0_base + Int32(self.coop_b_proj_bytes),
+                lane,
+                b0,
+                b0 + Int32(8 * tile_u32),
+                ia,
+                ib,
+                s2,
+                self.trellis_symbol_bits,
+                self.trellis_operands_per_symbol,
                 alphabet=self.trellis_alphabet,
             )
             _p8_st_shared_v4_u32(dec0 + Int32(4096) + dec_p0, u0_0, u0_1, u0_2, u0_3)
             u1_0, u1_1, u1_2, u1_3 = w4a8_trellis_pair_words_rate_dispatch(
-                raw_b0_base + Int32(self.coop_b_proj_bytes), lane, b1, b1 + Int32(8 * tile_u32),
-                ia, ib, s2, self.trellis_symbol_bits, self.trellis_operands_per_symbol,
+                raw_b0_base + Int32(self.coop_b_proj_bytes),
+                lane,
+                b1,
+                b1 + Int32(8 * tile_u32),
+                ia,
+                ib,
+                s2,
+                self.trellis_symbol_bits,
+                self.trellis_operands_per_symbol,
                 alphabet=self.trellis_alphabet,
             )
             _p8_st_shared_v4_u32(dec0 + Int32(4096) + dec_p1, u1_0, u1_1, u1_2, u1_3)
@@ -1545,17 +1782,37 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
             if next_slice < input_k64_tiles:
                 if k64_slice >= Int32(1):
                     self._stage_asfa_slice(
-                        packed_a_u32, scale_storage, w13_sfb_rp, smem_base,
-                        p_half, h_tid, my_valid_rows,
-                        tok_w0, tok_w1, tok_w2, tok_w3, tok_sf,
-                        a_smem0, a_smem1, a_smem2, a_smem3,
-                        my_sfb_word_base, next_slice, next_slice & Int32(1),
+                        packed_a_u32,
+                        scale_storage,
+                        w13_sfb_rp,
+                        smem_base,
+                        p_half,
+                        h_tid,
+                        my_valid_rows,
+                        tok_w0,
+                        tok_w1,
+                        tok_w2,
+                        tok_w3,
+                        tok_sf,
+                        a_smem0,
+                        a_smem1,
+                        a_smem2,
+                        a_smem3,
+                        my_sfb_word_base,
+                        next_slice,
+                        next_slice & Int32(1),
                     )
                 _w4a8_stage_trellis_b_tile_rate(
-                    w13_rp, my_raw_b0,
-                    my_b_tile_base + Int64(next_slice << Int32(2)) * Int64(tr_k16_stride),
+                    w13_rp,
+                    my_raw_b0,
+                    my_b_tile_base
+                    + Int64(next_slice << Int32(2)) * Int64(tr_k16_stride),
                     tr_k16_stride,
-                    self.trellis_symbol_bits, self.trellis_operands_per_symbol, h_tid, 64, 2,
+                    self.trellis_symbol_bits,
+                    self.trellis_operands_per_symbol,
+                    h_tid,
+                    64,
+                    2,
                 )
             cute.arch.cp_async_commit_group()
 
@@ -1564,26 +1821,54 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
             _p8_bar_sync(5, 128)
             dec1 = smem_base + Int32(self.coop_dec_b_start + self.coop_dec_b_slot_bytes)
             g0_0, g0_1, g0_2, g0_3 = w4a8_trellis_pair_words_rate_dispatch(
-                raw_b1_base, lane, b0, b0 + Int32(8 * tile_u32),
-                ia, ib, s2, self.trellis_symbol_bits, self.trellis_operands_per_symbol,
+                raw_b1_base,
+                lane,
+                b0,
+                b0 + Int32(8 * tile_u32),
+                ia,
+                ib,
+                s2,
+                self.trellis_symbol_bits,
+                self.trellis_operands_per_symbol,
                 alphabet=self.trellis_alphabet,
             )
             _p8_st_shared_v4_u32(dec1 + dec_p0, g0_0, g0_1, g0_2, g0_3)
             g1_0, g1_1, g1_2, g1_3 = w4a8_trellis_pair_words_rate_dispatch(
-                raw_b1_base, lane, b1, b1 + Int32(8 * tile_u32),
-                ia, ib, s2, self.trellis_symbol_bits, self.trellis_operands_per_symbol,
+                raw_b1_base,
+                lane,
+                b1,
+                b1 + Int32(8 * tile_u32),
+                ia,
+                ib,
+                s2,
+                self.trellis_symbol_bits,
+                self.trellis_operands_per_symbol,
                 alphabet=self.trellis_alphabet,
             )
             _p8_st_shared_v4_u32(dec1 + dec_p1, g1_0, g1_1, g1_2, g1_3)
             u0_0, u0_1, u0_2, u0_3 = w4a8_trellis_pair_words_rate_dispatch(
-                raw_b1_base + Int32(self.coop_b_proj_bytes), lane, b0, b0 + Int32(8 * tile_u32),
-                ia, ib, s2, self.trellis_symbol_bits, self.trellis_operands_per_symbol,
+                raw_b1_base + Int32(self.coop_b_proj_bytes),
+                lane,
+                b0,
+                b0 + Int32(8 * tile_u32),
+                ia,
+                ib,
+                s2,
+                self.trellis_symbol_bits,
+                self.trellis_operands_per_symbol,
                 alphabet=self.trellis_alphabet,
             )
             _p8_st_shared_v4_u32(dec1 + Int32(4096) + dec_p0, u0_0, u0_1, u0_2, u0_3)
             u1_0, u1_1, u1_2, u1_3 = w4a8_trellis_pair_words_rate_dispatch(
-                raw_b1_base + Int32(self.coop_b_proj_bytes), lane, b1, b1 + Int32(8 * tile_u32),
-                ia, ib, s2, self.trellis_symbol_bits, self.trellis_operands_per_symbol,
+                raw_b1_base + Int32(self.coop_b_proj_bytes),
+                lane,
+                b1,
+                b1 + Int32(8 * tile_u32),
+                ia,
+                ib,
+                s2,
+                self.trellis_symbol_bits,
+                self.trellis_operands_per_symbol,
                 alphabet=self.trellis_alphabet,
             )
             _p8_st_shared_v4_u32(dec1 + Int32(4096) + dec_p1, u1_0, u1_1, u1_2, u1_3)
@@ -1592,10 +1877,16 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
             _p8_bar_sync(5, 128)
             if next_slice < input_k64_tiles:
                 _w4a8_stage_trellis_b_tile_rate(
-                    w13_rp, my_raw_b1,
-                    my_b_tile_base + Int64((next_slice << Int32(2)) + Int32(2)) * Int64(tr_k16_stride),
+                    w13_rp,
+                    my_raw_b1,
+                    my_b_tile_base
+                    + Int64((next_slice << Int32(2)) + Int32(2)) * Int64(tr_k16_stride),
                     tr_k16_stride,
-                    self.trellis_symbol_bits, self.trellis_operands_per_symbol, h_tid, 64, 2,
+                    self.trellis_symbol_bits,
+                    self.trellis_operands_per_symbol,
+                    h_tid,
+                    64,
+                    2,
                 )
             cute.arch.cp_async_commit_group()
 
@@ -1664,33 +1955,72 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
         tok_sf = Int32(0)
         if row0 < my_valid_rows:
             tok_w0 = (
-                ((token_map[my_stage_row_base + row0].to(Int32) // Int32(self.num_topk)) * words_per_token + vec_words) << Int32(1)
+                (
+                    (
+                        token_map[my_stage_row_base + row0].to(Int32)
+                        // Int32(self.num_topk)
+                    )
+                    * words_per_token
+                    + vec_words
+                )
+                << Int32(1)
             ) | Int32(1)
         if row1 < my_valid_rows:
             tok_w1 = (
-                ((token_map[my_stage_row_base + row1].to(Int32) // Int32(self.num_topk)) * words_per_token + vec_words) << Int32(1)
+                (
+                    (
+                        token_map[my_stage_row_base + row1].to(Int32)
+                        // Int32(self.num_topk)
+                    )
+                    * words_per_token
+                    + vec_words
+                )
+                << Int32(1)
             ) | Int32(1)
         if row2 < my_valid_rows:
             tok_w2 = (
-                ((token_map[my_stage_row_base + row2].to(Int32) // Int32(self.num_topk)) * words_per_token + vec_words) << Int32(1)
+                (
+                    (
+                        token_map[my_stage_row_base + row2].to(Int32)
+                        // Int32(self.num_topk)
+                    )
+                    * words_per_token
+                    + vec_words
+                )
+                << Int32(1)
             ) | Int32(1)
         if row3 < my_valid_rows:
             tok_w3 = (
-                ((token_map[my_stage_row_base + row3].to(Int32) // Int32(self.num_topk)) * words_per_token + vec_words) << Int32(1)
+                (
+                    (
+                        token_map[my_stage_row_base + row3].to(Int32)
+                        // Int32(self.num_topk)
+                    )
+                    * words_per_token
+                    + vec_words
+                )
+                << Int32(1)
             ) | Int32(1)
         if h_tid < my_valid_rows:
             tok_sf = (
-                ((token_map[my_stage_row_base + h_tid].to(Int32) // Int32(self.num_topk)) * input_k128_tiles * Int32(4)) << Int32(1)
+                (
+                    (
+                        token_map[my_stage_row_base + h_tid].to(Int32)
+                        // Int32(self.num_topk)
+                    )
+                    * input_k128_tiles
+                    * Int32(4)
+                )
+                << Int32(1)
             ) | Int32(1)
 
         my_sfb_word_base = Int64(0)
         if h_tid < Int32(32):
             if cutlass.const_expr(self.csf_inline):
                 sec_id = Int32(1) - p_half
-                base_grp = (
-                    sec_id * Int32(self.csf_reader.plane.storage.groups)
-                    + output_tile * Int32(self.csf_reader.plane.storage.column_groups)
-                )
+                base_grp = sec_id * Int32(
+                    self.csf_reader.plane.storage.groups
+                ) + output_tile * Int32(self.csf_reader.plane.storage.column_groups)
                 my_sfb_word_base = (
                     (Int64(output_tile) << Int64(48))
                     | (Int64(expert_idx) << Int64(32))
@@ -1721,48 +2051,140 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
             rate_code = cute.arch.make_warp_uniform(expert_rate[expert_u].to(Int32))
             my_stream_base = expert_base[(expert_u << Int32(1)) + p_half].to(Int64)
             if rate_code == Int32(0):
-                my_b_tile_base = my_stream_base + Int64(output_tile * Int32(8)) * Int64(16)
+                my_b_tile_base = my_stream_base + Int64(output_tile * Int32(8)) * Int64(
+                    16
+                )
                 tr_k16_stride = intermediate_tiles * Int32(128)
                 self._producer_kloop_fixed_rate(
-                    packed_a_u32, scale_storage, w13_rp, w13_sfb_rp, smem_base,
-                    p_half, h_tid, lane, c, pair0, pair1, my_valid_rows,
-                    tok_w0, tok_w1, tok_w2, tok_w3, tok_sf,
-                    a_smem0, a_smem1, a_smem2, a_smem3,
-                    my_b_tile_base, tr_k16_stride, my_sfb_word_base,
-                    input_k64_tiles, 0, 16,
+                    packed_a_u32,
+                    scale_storage,
+                    w13_rp,
+                    w13_sfb_rp,
+                    smem_base,
+                    p_half,
+                    h_tid,
+                    lane,
+                    c,
+                    pair0,
+                    pair1,
+                    my_valid_rows,
+                    tok_w0,
+                    tok_w1,
+                    tok_w2,
+                    tok_w3,
+                    tok_sf,
+                    a_smem0,
+                    a_smem1,
+                    a_smem2,
+                    a_smem3,
+                    my_b_tile_base,
+                    tr_k16_stride,
+                    my_sfb_word_base,
+                    input_k64_tiles,
+                    0,
+                    16,
                 )
             elif rate_code == Int32(1):
-                my_b_tile_base = my_stream_base + Int64(output_tile * Int32(8)) * Int64(20)
+                my_b_tile_base = my_stream_base + Int64(output_tile * Int32(8)) * Int64(
+                    20
+                )
                 tr_k16_stride = intermediate_tiles * Int32(160)
                 self._producer_kloop_fixed_rate(
-                    packed_a_u32, scale_storage, w13_rp, w13_sfb_rp, smem_base,
-                    p_half, h_tid, lane, c, pair0, pair1, my_valid_rows,
-                    tok_w0, tok_w1, tok_w2, tok_w3, tok_sf,
-                    a_smem0, a_smem1, a_smem2, a_smem3,
-                    my_b_tile_base, tr_k16_stride, my_sfb_word_base,
-                    input_k64_tiles, 1, 20,
+                    packed_a_u32,
+                    scale_storage,
+                    w13_rp,
+                    w13_sfb_rp,
+                    smem_base,
+                    p_half,
+                    h_tid,
+                    lane,
+                    c,
+                    pair0,
+                    pair1,
+                    my_valid_rows,
+                    tok_w0,
+                    tok_w1,
+                    tok_w2,
+                    tok_w3,
+                    tok_sf,
+                    a_smem0,
+                    a_smem1,
+                    a_smem2,
+                    a_smem3,
+                    my_b_tile_base,
+                    tr_k16_stride,
+                    my_sfb_word_base,
+                    input_k64_tiles,
+                    1,
+                    20,
                 )
             elif rate_code == Int32(2):
-                my_b_tile_base = my_stream_base + Int64(output_tile * Int32(8)) * Int64(24)
+                my_b_tile_base = my_stream_base + Int64(output_tile * Int32(8)) * Int64(
+                    24
+                )
                 tr_k16_stride = intermediate_tiles * Int32(192)
                 self._producer_kloop_fixed_rate(
-                    packed_a_u32, scale_storage, w13_rp, w13_sfb_rp, smem_base,
-                    p_half, h_tid, lane, c, pair0, pair1, my_valid_rows,
-                    tok_w0, tok_w1, tok_w2, tok_w3, tok_sf,
-                    a_smem0, a_smem1, a_smem2, a_smem3,
-                    my_b_tile_base, tr_k16_stride, my_sfb_word_base,
-                    input_k64_tiles, 2, 24,
+                    packed_a_u32,
+                    scale_storage,
+                    w13_rp,
+                    w13_sfb_rp,
+                    smem_base,
+                    p_half,
+                    h_tid,
+                    lane,
+                    c,
+                    pair0,
+                    pair1,
+                    my_valid_rows,
+                    tok_w0,
+                    tok_w1,
+                    tok_w2,
+                    tok_w3,
+                    tok_sf,
+                    a_smem0,
+                    a_smem1,
+                    a_smem2,
+                    a_smem3,
+                    my_b_tile_base,
+                    tr_k16_stride,
+                    my_sfb_word_base,
+                    input_k64_tiles,
+                    2,
+                    24,
                 )
             else:
-                my_b_tile_base = my_stream_base + Int64(output_tile * Int32(8)) * Int64(32)
+                my_b_tile_base = my_stream_base + Int64(output_tile * Int32(8)) * Int64(
+                    32
+                )
                 tr_k16_stride = intermediate_tiles * Int32(256)
                 self._producer_kloop_fixed_rate(
-                    packed_a_u32, scale_storage, w13_rp, w13_sfb_rp, smem_base,
-                    p_half, h_tid, lane, c, pair0, pair1, my_valid_rows,
-                    tok_w0, tok_w1, tok_w2, tok_w3, tok_sf,
-                    a_smem0, a_smem1, a_smem2, a_smem3,
-                    my_b_tile_base, tr_k16_stride, my_sfb_word_base,
-                    input_k64_tiles, 3, 32,
+                    packed_a_u32,
+                    scale_storage,
+                    w13_rp,
+                    w13_sfb_rp,
+                    smem_base,
+                    p_half,
+                    h_tid,
+                    lane,
+                    c,
+                    pair0,
+                    pair1,
+                    my_valid_rows,
+                    tok_w0,
+                    tok_w1,
+                    tok_w2,
+                    tok_w3,
+                    tok_sf,
+                    a_smem0,
+                    a_smem1,
+                    a_smem2,
+                    a_smem3,
+                    my_b_tile_base,
+                    tr_k16_stride,
+                    my_sfb_word_base,
+                    input_k64_tiles,
+                    3,
+                    32,
                 )
         else:
             tile_u32 = Int32(self.trellis_tile_u32)
@@ -1785,20 +2207,59 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
                     else (2 if self.trellis_bits == 3 else 3)
                 )
                 self._producer_kloop_fixed_rate(
-                    packed_a_u32, scale_storage, w13_rp, w13_sfb_rp, smem_base,
-                    p_half, h_tid, lane, c, pair0, pair1, my_valid_rows,
-                    tok_w0, tok_w1, tok_w2, tok_w3, tok_sf,
-                    a_smem0, a_smem1, a_smem2, a_smem3,
-                    my_b_tile_base, tr_k16_stride, my_sfb_word_base,
-                    input_k64_tiles, rc_const, self.trellis_tile_u32,
+                    packed_a_u32,
+                    scale_storage,
+                    w13_rp,
+                    w13_sfb_rp,
+                    smem_base,
+                    p_half,
+                    h_tid,
+                    lane,
+                    c,
+                    pair0,
+                    pair1,
+                    my_valid_rows,
+                    tok_w0,
+                    tok_w1,
+                    tok_w2,
+                    tok_w3,
+                    tok_sf,
+                    a_smem0,
+                    a_smem1,
+                    a_smem2,
+                    a_smem3,
+                    my_b_tile_base,
+                    tr_k16_stride,
+                    my_sfb_word_base,
+                    input_k64_tiles,
+                    rc_const,
+                    self.trellis_tile_u32,
                 )
             else:
                 self._producer_kloop_generic(
-                    packed_a_u32, scale_storage, w13_rp, w13_sfb_rp, smem_base,
-                    p_half, h_tid, lane, pair0, pair1, my_valid_rows,
-                    tok_w0, tok_w1, tok_w2, tok_w3, tok_sf,
-                    a_smem0, a_smem1, a_smem2, a_smem3,
-                    my_b_tile_base, tr_k16_stride, my_sfb_word_base,
+                    packed_a_u32,
+                    scale_storage,
+                    w13_rp,
+                    w13_sfb_rp,
+                    smem_base,
+                    p_half,
+                    h_tid,
+                    lane,
+                    pair0,
+                    pair1,
+                    my_valid_rows,
+                    tok_w0,
+                    tok_w1,
+                    tok_w2,
+                    tok_w3,
+                    tok_sf,
+                    a_smem0,
+                    a_smem1,
+                    a_smem2,
+                    a_smem3,
+                    my_b_tile_base,
+                    tr_k16_stride,
+                    my_sfb_word_base,
                     input_k64_tiles,
                 )
 
@@ -1838,11 +2299,7 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
         csf_sec=None,
         csf_row_group=None,
     ):
-        a_stage_base = (
-            smem_base
-            + Int32(self.coop_stage_start)
-            + (stage << Int32(13))
-        )
+        a_stage_base = smem_base + Int32(self.coop_stage_start) + (stage << Int32(13))
         if ptid < Int32(64) and valid0 > Int32(0):
             k_word_off = k64_slice << Int32(4)
             is_v0 = tok_w0 & Int32(1)
@@ -1899,16 +2356,20 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
                         + Int32(self.coop_gate_sfb_offset)
                         + (p_proj << Int32(9))
                     )
-                    csf_expert = ((my_sfb_word_base >> Int64(32)) & Int64(0xFFFF)).to(Int32)
-                    csf_group = (
-                        (my_sfb_word_base & Int64(0xFFFFFFFF)).to(Int32) + k128_idx
+                    csf_expert = ((my_sfb_word_base >> Int64(32)) & Int64(0xFFFF)).to(
+                        Int32
                     )
+                    csf_group = (my_sfb_word_base & Int64(0xFFFFFFFF)).to(
+                        Int32
+                    ) + k128_idx
                     cached_bounds = None
                     if cutlass.const_expr(csf_bounds is not None):
                         bf, be = Uint32(0), Uint32(0)
                         k128_lane = k128_idx & Int32(31)
                         k128_chunk = k128_idx >> Int32(5)
-                        for chunk in cutlass.range_constexpr(cute.size(csf_bounds, mode=[0])):
+                        for chunk in cutlass.range_constexpr(
+                            cute.size(csf_bounds, mode=[0])
+                        ):
                             sf = cute.arch.shuffle_sync(csf_bounds[chunk, 0], k128_lane)
                             se = cute.arch.shuffle_sync(csf_bounds[chunk, 1], k128_lane)
                             if k128_chunk == Int32(chunk):
@@ -1916,7 +2377,9 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
                         cached_bounds = (bf, be)
                     coords = (
                         (csf_sec, csf_row_group, k128_idx)
-                        if cutlass.const_expr(csf_sec is not None and csf_row_group is not None)
+                        if cutlass.const_expr(
+                            csf_sec is not None and csf_row_group is not None
+                        )
                         else None
                     )
                     self.csf_reader.stage_compressed(
@@ -2015,7 +2478,9 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
             csf_sec = Int32(1) - p_proj
             csf_src_exp = csf_expert * Int32(self.csf_reader.plane.sections) + csf_sec
             csf_n_chunks = (self.csf_reader.plane.storage.column_groups + 31) // 32
-            csf_bounds = cute.make_rmem_tensor(cute.make_layout((csf_n_chunks, 2)), Uint32)
+            csf_bounds = cute.make_rmem_tensor(
+                cute.make_layout((csf_n_chunks, 2)), Uint32
+            )
             csf_vo = Int64(0)
             csf_base_word = Uint32(0)
             if proj_tid < Int32(32):
@@ -2025,47 +2490,102 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
                 csf_base_word = self.csf_reader.prefetch_row_bases(
                     w13_sfb_rp.iterator, csf_src_exp, csf_row_group, proj_tid
                 )
-                csf_storage_u8 = cute.recast_ptr(w13_sfb_rp.iterator, dtype=cutlass.Uint8)
+                csf_storage_u8 = cute.recast_ptr(
+                    w13_sfb_rp.iterator, dtype=cutlass.Uint8
+                )
                 for chunk in cutlass.range_constexpr(csf_n_chunks):
                     col = proj_tid + Int32(chunk * 32)
                     if col < Int32(self.csf_reader.plane.storage.column_groups):
                         grp = (
-                            csf_row_group * Int32(self.csf_reader.plane.storage.column_groups)
+                            csf_row_group
+                            * Int32(self.csf_reader.plane.storage.column_groups)
                             + col
                         )
                         bf, be = self.csf_reader.plane.group_record_bounds(
-                            csf_storage_u8, csf_src_exp, grp, coherent=self.csf_reader.coherent
+                            csf_storage_u8,
+                            csf_src_exp,
+                            grp,
+                            coherent=self.csf_reader.coherent,
                         )
                         csf_bounds[chunk, 0] = bf
                         csf_bounds[chunk, 1] = be
 
         self._stage_asfa_slice_m64(
-            packed_a_u32, scale_storage, w13_sfb_rp, smem_base,
-            ptid, p_proj, proj_tid, valid0,
-            tok_w0, tok_w1, tok_w2, tok_w3, tok_sf,
-            a_smem0, a_smem1, a_smem2, a_smem3,
-            my_sfb_word_base, Int32(0), Int32(0),
-            csf_bounds, csf_vo, csf_base_word, csf_sec, csf_row_group,
+            packed_a_u32,
+            scale_storage,
+            w13_sfb_rp,
+            smem_base,
+            ptid,
+            p_proj,
+            proj_tid,
+            valid0,
+            tok_w0,
+            tok_w1,
+            tok_w2,
+            tok_w3,
+            tok_sf,
+            a_smem0,
+            a_smem1,
+            a_smem2,
+            a_smem3,
+            my_sfb_word_base,
+            Int32(0),
+            Int32(0),
+            csf_bounds,
+            csf_vo,
+            csf_base_word,
+            csf_sec,
+            csf_row_group,
         )
         w4a8_stage_trellis_b_tile_fixed_rate(
-            w13_rp, my_raw_b0, my_b_tile_base, tr_k16_stride,
-            tile_u32_const, proj_tid, 128, 2,
+            w13_rp,
+            my_raw_b0,
+            my_b_tile_base,
+            tr_k16_stride,
+            tile_u32_const,
+            proj_tid,
+            128,
+            2,
         )
         cute.arch.cp_async_commit_group()
 
         if input_k64_tiles > Int32(1):
             self._stage_asfa_slice_m64(
-                packed_a_u32, scale_storage, w13_sfb_rp, smem_base,
-                ptid, p_proj, proj_tid, valid0,
-                tok_w0, tok_w1, tok_w2, tok_w3, tok_sf,
-                a_smem0, a_smem1, a_smem2, a_smem3,
-                my_sfb_word_base, Int32(1), Int32(1),
-                csf_bounds, csf_vo, csf_base_word, csf_sec, csf_row_group,
+                packed_a_u32,
+                scale_storage,
+                w13_sfb_rp,
+                smem_base,
+                ptid,
+                p_proj,
+                proj_tid,
+                valid0,
+                tok_w0,
+                tok_w1,
+                tok_w2,
+                tok_w3,
+                tok_sf,
+                a_smem0,
+                a_smem1,
+                a_smem2,
+                a_smem3,
+                my_sfb_word_base,
+                Int32(1),
+                Int32(1),
+                csf_bounds,
+                csf_vo,
+                csf_base_word,
+                csf_sec,
+                csf_row_group,
             )
         w4a8_stage_trellis_b_tile_fixed_rate(
-            w13_rp, my_raw_b1,
+            w13_rp,
+            my_raw_b1,
             my_b_tile_base + Int64(2) * Int64(tr_k16_stride),
-            tr_k16_stride, tile_u32_const, proj_tid, 128, 2,
+            tr_k16_stride,
+            tile_u32_const,
+            proj_tid,
+            128,
+            2,
         )
         cute.arch.cp_async_commit_group()
 
@@ -2087,9 +2607,9 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
                         + Int32(self.coop_gate_sfb_offset)
                         + (p_proj << Int32(9))
                     )
-                    csf_group = (
-                        (my_sfb_word_base & Int64(0xFFFFFFFF)).to(Int32) + k128_cur
-                    )
+                    csf_group = (my_sfb_word_base & Int64(0xFFFFFFFF)).to(
+                        Int32
+                    ) + k128_cur
                     self.csf_reader.expand_compressed(
                         w13_sfb_rp.iterator,
                         csf_group,
@@ -2141,12 +2661,30 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
                     my_raw_b0, b1_own, b1_snd, ia, ib
                 )
                 d0_0, d0_1, d0_2, d0_3 = w4a8_trellis_decode_prefetched_fixed_rate(
-                    pa0, pb0, pc0, pd0, lane, s2, s2_b, from_hi, rate_code_const
-                , alphabet=self.trellis_alphabet)
+                    pa0,
+                    pb0,
+                    pc0,
+                    pd0,
+                    lane,
+                    s2,
+                    s2_b,
+                    from_hi,
+                    rate_code_const,
+                    alphabet=self.trellis_alphabet,
+                )
                 _p8_st_shared_v4_u32(dec0 + dec_p0, d0_0, d0_1, d0_2, d0_3)
                 d1_0, d1_1, d1_2, d1_3 = w4a8_trellis_decode_prefetched_fixed_rate(
-                    pa1, pb1, pc1, pd1, lane, s2, s2_b, from_hi, rate_code_const
-                , alphabet=self.trellis_alphabet)
+                    pa1,
+                    pb1,
+                    pc1,
+                    pd1,
+                    lane,
+                    s2,
+                    s2_b,
+                    from_hi,
+                    rate_code_const,
+                    alphabet=self.trellis_alphabet,
+                )
                 _p8_st_shared_v4_u32(dec0 + dec_p1, d1_0, d1_1, d1_2, d1_3)
             _p8_bar_arrive(1, 384)
 
@@ -2162,17 +2700,42 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
             if next_slice < input_k64_tiles:
                 if k64_slice >= Int32(1):
                     self._stage_asfa_slice_m64(
-                        packed_a_u32, scale_storage, w13_sfb_rp, smem_base,
-                        ptid, p_proj, proj_tid, valid0,
-                        tok_w0, tok_w1, tok_w2, tok_w3, tok_sf,
-                        a_smem0, a_smem1, a_smem2, a_smem3,
-                        my_sfb_word_base, next_slice, next_slice & Int32(1),
-                        csf_bounds, csf_vo, csf_base_word, csf_sec, csf_row_group,
+                        packed_a_u32,
+                        scale_storage,
+                        w13_sfb_rp,
+                        smem_base,
+                        ptid,
+                        p_proj,
+                        proj_tid,
+                        valid0,
+                        tok_w0,
+                        tok_w1,
+                        tok_w2,
+                        tok_w3,
+                        tok_sf,
+                        a_smem0,
+                        a_smem1,
+                        a_smem2,
+                        a_smem3,
+                        my_sfb_word_base,
+                        next_slice,
+                        next_slice & Int32(1),
+                        csf_bounds,
+                        csf_vo,
+                        csf_base_word,
+                        csf_sec,
+                        csf_row_group,
                     )
                 w4a8_stage_trellis_b_tile_fixed_rate(
-                    w13_rp, my_raw_b0,
-                    my_b_tile_base + Int64(next_slice << Int32(2)) * Int64(tr_k16_stride),
-                    tr_k16_stride, tile_u32_const, proj_tid, 128, 2,
+                    w13_rp,
+                    my_raw_b0,
+                    my_b_tile_base
+                    + Int64(next_slice << Int32(2)) * Int64(tr_k16_stride),
+                    tr_k16_stride,
+                    tile_u32_const,
+                    proj_tid,
+                    128,
+                    2,
                 )
             cute.arch.cp_async_commit_group()
 
@@ -2210,12 +2773,30 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
                 _p8_st_shared_v2_u32(dec1 + dec_p1, d1_p0, d1_p1)
             else:
                 d0_0, d0_1, d0_2, d0_3 = w4a8_trellis_decode_prefetched_fixed_rate(
-                    pa0, pb0, pc0, pd0, lane, s2, s2_b, from_hi, rate_code_const
-                , alphabet=self.trellis_alphabet)
+                    pa0,
+                    pb0,
+                    pc0,
+                    pd0,
+                    lane,
+                    s2,
+                    s2_b,
+                    from_hi,
+                    rate_code_const,
+                    alphabet=self.trellis_alphabet,
+                )
                 _p8_st_shared_v4_u32(dec1 + dec_p0, d0_0, d0_1, d0_2, d0_3)
                 d1_0, d1_1, d1_2, d1_3 = w4a8_trellis_decode_prefetched_fixed_rate(
-                    pa1, pb1, pc1, pd1, lane, s2, s2_b, from_hi, rate_code_const
-                , alphabet=self.trellis_alphabet)
+                    pa1,
+                    pb1,
+                    pc1,
+                    pd1,
+                    lane,
+                    s2,
+                    s2_b,
+                    from_hi,
+                    rate_code_const,
+                    alphabet=self.trellis_alphabet,
+                )
                 _p8_st_shared_v4_u32(dec1 + dec_p1, d1_0, d1_1, d1_2, d1_3)
             _p8_bar_arrive(2, 384)
 
@@ -2225,9 +2806,15 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
                 _p8_bar_sync(8, 128)
             if next_slice < input_k64_tiles:
                 w4a8_stage_trellis_b_tile_fixed_rate(
-                    w13_rp, my_raw_b1,
-                    my_b_tile_base + Int64((next_slice << Int32(2)) + Int32(2)) * Int64(tr_k16_stride),
-                    tr_k16_stride, tile_u32_const, proj_tid, 128, 2,
+                    w13_rp,
+                    my_raw_b1,
+                    my_b_tile_base
+                    + Int64((next_slice << Int32(2)) + Int32(2)) * Int64(tr_k16_stride),
+                    tr_k16_stride,
+                    tile_u32_const,
+                    proj_tid,
+                    128,
+                    2,
                 )
             cute.arch.cp_async_commit_group()
 
@@ -2280,33 +2867,75 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
         my_raw_b1 = raw_b1_base + p_proj * Int32(self.coop_b_proj_bytes)
 
         self._stage_asfa_slice_m64(
-            packed_a_u32, scale_storage, w13_sfb_rp, smem_base,
-            ptid, p_proj, proj_tid, valid0,
-            tok_w0, tok_w1, tok_w2, tok_w3, tok_sf,
-            a_smem0, a_smem1, a_smem2, a_smem3,
-            my_sfb_word_base, Int32(0), Int32(0),
+            packed_a_u32,
+            scale_storage,
+            w13_sfb_rp,
+            smem_base,
+            ptid,
+            p_proj,
+            proj_tid,
+            valid0,
+            tok_w0,
+            tok_w1,
+            tok_w2,
+            tok_w3,
+            tok_sf,
+            a_smem0,
+            a_smem1,
+            a_smem2,
+            a_smem3,
+            my_sfb_word_base,
+            Int32(0),
+            Int32(0),
         )
         if proj_tid < Int32(64):
             _w4a8_stage_trellis_b_tile_rate(
-                w13_rp, my_raw_b0, my_b_tile_base, tr_k16_stride,
-                self.trellis_symbol_bits, self.trellis_operands_per_symbol, proj_tid, 64, 2,
+                w13_rp,
+                my_raw_b0,
+                my_b_tile_base,
+                tr_k16_stride,
+                self.trellis_symbol_bits,
+                self.trellis_operands_per_symbol,
+                proj_tid,
+                64,
+                2,
             )
         cute.arch.cp_async_commit_group()
 
         if input_k64_tiles > Int32(1):
             self._stage_asfa_slice_m64(
-                packed_a_u32, scale_storage, w13_sfb_rp, smem_base,
-                ptid, p_proj, proj_tid, valid0,
-                tok_w0, tok_w1, tok_w2, tok_w3, tok_sf,
-                a_smem0, a_smem1, a_smem2, a_smem3,
-                my_sfb_word_base, Int32(1), Int32(1),
+                packed_a_u32,
+                scale_storage,
+                w13_sfb_rp,
+                smem_base,
+                ptid,
+                p_proj,
+                proj_tid,
+                valid0,
+                tok_w0,
+                tok_w1,
+                tok_w2,
+                tok_w3,
+                tok_sf,
+                a_smem0,
+                a_smem1,
+                a_smem2,
+                a_smem3,
+                my_sfb_word_base,
+                Int32(1),
+                Int32(1),
             )
         if proj_tid < Int32(64):
             _w4a8_stage_trellis_b_tile_rate(
-                w13_rp, my_raw_b1,
+                w13_rp,
+                my_raw_b1,
                 my_b_tile_base + Int64(2) * Int64(tr_k16_stride),
                 tr_k16_stride,
-                self.trellis_symbol_bits, self.trellis_operands_per_symbol, proj_tid, 64, 2,
+                self.trellis_symbol_bits,
+                self.trellis_operands_per_symbol,
+                proj_tid,
+                64,
+                2,
             )
         cute.arch.cp_async_commit_group()
 
@@ -2325,9 +2954,9 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
                         + Int32(self.coop_gate_sfb_offset)
                         + (p_proj << Int32(9))
                     )
-                    csf_group = (
-                        (my_sfb_word_base & Int64(0xFFFFFFFF)).to(Int32) + k128_cur
-                    )
+                    csf_group = (my_sfb_word_base & Int64(0xFFFFFFFF)).to(
+                        Int32
+                    ) + k128_cur
                     self.csf_reader.expand_compressed(
                         w13_sfb_rp.iterator,
                         csf_group,
@@ -2344,14 +2973,28 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
 
             dec0 = smem_base + Int32(self.coop_dec_b_start)
             d0_0, d0_1, d0_2, d0_3 = w4a8_trellis_pair_words_rate_dispatch(
-                my_raw_b0, lane, b0, b0 + Int32(8 * tile_u32),
-                ia, ib, s2, self.trellis_symbol_bits, self.trellis_operands_per_symbol,
+                my_raw_b0,
+                lane,
+                b0,
+                b0 + Int32(8 * tile_u32),
+                ia,
+                ib,
+                s2,
+                self.trellis_symbol_bits,
+                self.trellis_operands_per_symbol,
                 alphabet=self.trellis_alphabet,
             )
             _p8_st_shared_v4_u32(dec0 + dec_p0, d0_0, d0_1, d0_2, d0_3)
             d1_0, d1_1, d1_2, d1_3 = w4a8_trellis_pair_words_rate_dispatch(
-                my_raw_b0, lane, b1, b1 + Int32(8 * tile_u32),
-                ia, ib, s2, self.trellis_symbol_bits, self.trellis_operands_per_symbol,
+                my_raw_b0,
+                lane,
+                b1,
+                b1 + Int32(8 * tile_u32),
+                ia,
+                ib,
+                s2,
+                self.trellis_symbol_bits,
+                self.trellis_operands_per_symbol,
                 alphabet=self.trellis_alphabet,
             )
             _p8_st_shared_v4_u32(dec0 + dec_p1, d1_0, d1_1, d1_2, d1_3)
@@ -2364,18 +3007,39 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
             if next_slice < input_k64_tiles:
                 if k64_slice >= Int32(1):
                     self._stage_asfa_slice_m64(
-                        packed_a_u32, scale_storage, w13_sfb_rp, smem_base,
-                        ptid, p_proj, proj_tid, valid0,
-                        tok_w0, tok_w1, tok_w2, tok_w3, tok_sf,
-                        a_smem0, a_smem1, a_smem2, a_smem3,
-                        my_sfb_word_base, next_slice, next_slice & Int32(1),
+                        packed_a_u32,
+                        scale_storage,
+                        w13_sfb_rp,
+                        smem_base,
+                        ptid,
+                        p_proj,
+                        proj_tid,
+                        valid0,
+                        tok_w0,
+                        tok_w1,
+                        tok_w2,
+                        tok_w3,
+                        tok_sf,
+                        a_smem0,
+                        a_smem1,
+                        a_smem2,
+                        a_smem3,
+                        my_sfb_word_base,
+                        next_slice,
+                        next_slice & Int32(1),
                     )
                 if proj_tid < Int32(64):
                     _w4a8_stage_trellis_b_tile_rate(
-                        w13_rp, my_raw_b0,
-                        my_b_tile_base + Int64(next_slice << Int32(2)) * Int64(tr_k16_stride),
+                        w13_rp,
+                        my_raw_b0,
+                        my_b_tile_base
+                        + Int64(next_slice << Int32(2)) * Int64(tr_k16_stride),
                         tr_k16_stride,
-                        self.trellis_symbol_bits, self.trellis_operands_per_symbol, proj_tid, 64, 2,
+                        self.trellis_symbol_bits,
+                        self.trellis_operands_per_symbol,
+                        proj_tid,
+                        64,
+                        2,
                     )
             cute.arch.cp_async_commit_group()
 
@@ -2384,14 +3048,28 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
             _p8_bar_sync(5, 256)
             dec1 = smem_base + Int32(self.coop_dec_b_start + self.coop_dec_b_slot_bytes)
             d0_0, d0_1, d0_2, d0_3 = w4a8_trellis_pair_words_rate_dispatch(
-                my_raw_b1, lane, b0, b0 + Int32(8 * tile_u32),
-                ia, ib, s2, self.trellis_symbol_bits, self.trellis_operands_per_symbol,
+                my_raw_b1,
+                lane,
+                b0,
+                b0 + Int32(8 * tile_u32),
+                ia,
+                ib,
+                s2,
+                self.trellis_symbol_bits,
+                self.trellis_operands_per_symbol,
                 alphabet=self.trellis_alphabet,
             )
             _p8_st_shared_v4_u32(dec1 + dec_p0, d0_0, d0_1, d0_2, d0_3)
             d1_0, d1_1, d1_2, d1_3 = w4a8_trellis_pair_words_rate_dispatch(
-                my_raw_b1, lane, b1, b1 + Int32(8 * tile_u32),
-                ia, ib, s2, self.trellis_symbol_bits, self.trellis_operands_per_symbol,
+                my_raw_b1,
+                lane,
+                b1,
+                b1 + Int32(8 * tile_u32),
+                ia,
+                ib,
+                s2,
+                self.trellis_symbol_bits,
+                self.trellis_operands_per_symbol,
                 alphabet=self.trellis_alphabet,
             )
             _p8_st_shared_v4_u32(dec1 + dec_p1, d1_0, d1_1, d1_2, d1_3)
@@ -2400,10 +3078,16 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
             _p8_bar_sync(5, 256)
             if next_slice < input_k64_tiles and proj_tid < Int32(64):
                 _w4a8_stage_trellis_b_tile_rate(
-                    w13_rp, my_raw_b1,
-                    my_b_tile_base + Int64((next_slice << Int32(2)) + Int32(2)) * Int64(tr_k16_stride),
+                    w13_rp,
+                    my_raw_b1,
+                    my_b_tile_base
+                    + Int64((next_slice << Int32(2)) + Int32(2)) * Int64(tr_k16_stride),
                     tr_k16_stride,
-                    self.trellis_symbol_bits, self.trellis_operands_per_symbol, proj_tid, 64, 2,
+                    self.trellis_symbol_bits,
+                    self.trellis_operands_per_symbol,
+                    proj_tid,
+                    64,
+                    2,
                 )
             cute.arch.cp_async_commit_group()
 
@@ -2470,33 +3154,72 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
             a_smem3 = (row3 << Int32(6)) + ((vec ^ (row3 & Int32(3))) << Int32(4))
             if row0 < valid0:
                 tok_w0 = (
-                    ((token_map[my_stage_row_base + row0].to(Int32) // Int32(self.num_topk)) * words_per_token + vec_words) << Int32(1)
+                    (
+                        (
+                            token_map[my_stage_row_base + row0].to(Int32)
+                            // Int32(self.num_topk)
+                        )
+                        * words_per_token
+                        + vec_words
+                    )
+                    << Int32(1)
                 ) | Int32(1)
             if row1 < valid0:
                 tok_w1 = (
-                    ((token_map[my_stage_row_base + row1].to(Int32) // Int32(self.num_topk)) * words_per_token + vec_words) << Int32(1)
+                    (
+                        (
+                            token_map[my_stage_row_base + row1].to(Int32)
+                            // Int32(self.num_topk)
+                        )
+                        * words_per_token
+                        + vec_words
+                    )
+                    << Int32(1)
                 ) | Int32(1)
             if row2 < valid0:
                 tok_w2 = (
-                    ((token_map[my_stage_row_base + row2].to(Int32) // Int32(self.num_topk)) * words_per_token + vec_words) << Int32(1)
+                    (
+                        (
+                            token_map[my_stage_row_base + row2].to(Int32)
+                            // Int32(self.num_topk)
+                        )
+                        * words_per_token
+                        + vec_words
+                    )
+                    << Int32(1)
                 ) | Int32(1)
             if row3 < valid0:
                 tok_w3 = (
-                    ((token_map[my_stage_row_base + row3].to(Int32) // Int32(self.num_topk)) * words_per_token + vec_words) << Int32(1)
+                    (
+                        (
+                            token_map[my_stage_row_base + row3].to(Int32)
+                            // Int32(self.num_topk)
+                        )
+                        * words_per_token
+                        + vec_words
+                    )
+                    << Int32(1)
                 ) | Int32(1)
             if ptid < valid0:
                 tok_sf = (
-                    ((token_map[my_stage_row_base + ptid].to(Int32) // Int32(self.num_topk)) * input_k128_tiles * Int32(4)) << Int32(1)
+                    (
+                        (
+                            token_map[my_stage_row_base + ptid].to(Int32)
+                            // Int32(self.num_topk)
+                        )
+                        * input_k128_tiles
+                        * Int32(4)
+                    )
+                    << Int32(1)
                 ) | Int32(1)
 
         my_sfb_word_base = Int64(0)
         if proj_tid < Int32(32):
             if cutlass.const_expr(self.csf_inline):
                 sec_id = Int32(1) - p_proj
-                base_grp = (
-                    sec_id * Int32(self.csf_reader.plane.storage.groups)
-                    + output_tile * Int32(self.csf_reader.plane.storage.column_groups)
-                )
+                base_grp = sec_id * Int32(
+                    self.csf_reader.plane.storage.groups
+                ) + output_tile * Int32(self.csf_reader.plane.storage.column_groups)
                 my_sfb_word_base = (
                     (Int64(output_tile) << Int64(48))
                     | (Int64(expert_idx) << Int64(32))
@@ -2526,48 +3249,144 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
             rate_code = cute.arch.make_warp_uniform(expert_rate[expert_u].to(Int32))
             my_stream_base = expert_base[(expert_u << Int32(1)) + p_proj].to(Int64)
             if rate_code == Int32(0):
-                my_b_tile_base = my_stream_base + Int64(output_tile * Int32(8)) * Int64(16)
+                my_b_tile_base = my_stream_base + Int64(output_tile * Int32(8)) * Int64(
+                    16
+                )
                 tr_k16_stride = intermediate_tiles * Int32(128)
                 self._producer_kloop_m64_fixed_rate(
-                    packed_a_u32, scale_storage, w13_rp, w13_sfb_rp, smem_base,
-                    ptid, p_proj, proj_tid, lane, c, pair0, pair1, valid0,
-                    tok_w0, tok_w1, tok_w2, tok_w3, tok_sf,
-                    a_smem0, a_smem1, a_smem2, a_smem3,
-                    my_b_tile_base, tr_k16_stride, my_sfb_word_base,
-                    input_k64_tiles, 0, 16,
+                    packed_a_u32,
+                    scale_storage,
+                    w13_rp,
+                    w13_sfb_rp,
+                    smem_base,
+                    ptid,
+                    p_proj,
+                    proj_tid,
+                    lane,
+                    c,
+                    pair0,
+                    pair1,
+                    valid0,
+                    tok_w0,
+                    tok_w1,
+                    tok_w2,
+                    tok_w3,
+                    tok_sf,
+                    a_smem0,
+                    a_smem1,
+                    a_smem2,
+                    a_smem3,
+                    my_b_tile_base,
+                    tr_k16_stride,
+                    my_sfb_word_base,
+                    input_k64_tiles,
+                    0,
+                    16,
                 )
             elif rate_code == Int32(1):
-                my_b_tile_base = my_stream_base + Int64(output_tile * Int32(8)) * Int64(20)
+                my_b_tile_base = my_stream_base + Int64(output_tile * Int32(8)) * Int64(
+                    20
+                )
                 tr_k16_stride = intermediate_tiles * Int32(160)
                 self._producer_kloop_m64_fixed_rate(
-                    packed_a_u32, scale_storage, w13_rp, w13_sfb_rp, smem_base,
-                    ptid, p_proj, proj_tid, lane, c, pair0, pair1, valid0,
-                    tok_w0, tok_w1, tok_w2, tok_w3, tok_sf,
-                    a_smem0, a_smem1, a_smem2, a_smem3,
-                    my_b_tile_base, tr_k16_stride, my_sfb_word_base,
-                    input_k64_tiles, 1, 20,
+                    packed_a_u32,
+                    scale_storage,
+                    w13_rp,
+                    w13_sfb_rp,
+                    smem_base,
+                    ptid,
+                    p_proj,
+                    proj_tid,
+                    lane,
+                    c,
+                    pair0,
+                    pair1,
+                    valid0,
+                    tok_w0,
+                    tok_w1,
+                    tok_w2,
+                    tok_w3,
+                    tok_sf,
+                    a_smem0,
+                    a_smem1,
+                    a_smem2,
+                    a_smem3,
+                    my_b_tile_base,
+                    tr_k16_stride,
+                    my_sfb_word_base,
+                    input_k64_tiles,
+                    1,
+                    20,
                 )
             elif rate_code == Int32(2):
-                my_b_tile_base = my_stream_base + Int64(output_tile * Int32(8)) * Int64(24)
+                my_b_tile_base = my_stream_base + Int64(output_tile * Int32(8)) * Int64(
+                    24
+                )
                 tr_k16_stride = intermediate_tiles * Int32(192)
                 self._producer_kloop_m64_fixed_rate(
-                    packed_a_u32, scale_storage, w13_rp, w13_sfb_rp, smem_base,
-                    ptid, p_proj, proj_tid, lane, c, pair0, pair1, valid0,
-                    tok_w0, tok_w1, tok_w2, tok_w3, tok_sf,
-                    a_smem0, a_smem1, a_smem2, a_smem3,
-                    my_b_tile_base, tr_k16_stride, my_sfb_word_base,
-                    input_k64_tiles, 2, 24,
+                    packed_a_u32,
+                    scale_storage,
+                    w13_rp,
+                    w13_sfb_rp,
+                    smem_base,
+                    ptid,
+                    p_proj,
+                    proj_tid,
+                    lane,
+                    c,
+                    pair0,
+                    pair1,
+                    valid0,
+                    tok_w0,
+                    tok_w1,
+                    tok_w2,
+                    tok_w3,
+                    tok_sf,
+                    a_smem0,
+                    a_smem1,
+                    a_smem2,
+                    a_smem3,
+                    my_b_tile_base,
+                    tr_k16_stride,
+                    my_sfb_word_base,
+                    input_k64_tiles,
+                    2,
+                    24,
                 )
             else:
-                my_b_tile_base = my_stream_base + Int64(output_tile * Int32(8)) * Int64(32)
+                my_b_tile_base = my_stream_base + Int64(output_tile * Int32(8)) * Int64(
+                    32
+                )
                 tr_k16_stride = intermediate_tiles * Int32(256)
                 self._producer_kloop_m64_fixed_rate(
-                    packed_a_u32, scale_storage, w13_rp, w13_sfb_rp, smem_base,
-                    ptid, p_proj, proj_tid, lane, c, pair0, pair1, valid0,
-                    tok_w0, tok_w1, tok_w2, tok_w3, tok_sf,
-                    a_smem0, a_smem1, a_smem2, a_smem3,
-                    my_b_tile_base, tr_k16_stride, my_sfb_word_base,
-                    input_k64_tiles, 3, 32,
+                    packed_a_u32,
+                    scale_storage,
+                    w13_rp,
+                    w13_sfb_rp,
+                    smem_base,
+                    ptid,
+                    p_proj,
+                    proj_tid,
+                    lane,
+                    c,
+                    pair0,
+                    pair1,
+                    valid0,
+                    tok_w0,
+                    tok_w1,
+                    tok_w2,
+                    tok_w3,
+                    tok_sf,
+                    a_smem0,
+                    a_smem1,
+                    a_smem2,
+                    a_smem3,
+                    my_b_tile_base,
+                    tr_k16_stride,
+                    my_sfb_word_base,
+                    input_k64_tiles,
+                    3,
+                    32,
                 )
         else:
             tile_u32 = Int32(self.trellis_tile_u32)
@@ -2590,20 +3409,61 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
                     else (2 if self.trellis_bits == 3 else 3)
                 )
                 self._producer_kloop_m64_fixed_rate(
-                    packed_a_u32, scale_storage, w13_rp, w13_sfb_rp, smem_base,
-                    ptid, p_proj, proj_tid, lane, c, pair0, pair1, valid0,
-                    tok_w0, tok_w1, tok_w2, tok_w3, tok_sf,
-                    a_smem0, a_smem1, a_smem2, a_smem3,
-                    my_b_tile_base, tr_k16_stride, my_sfb_word_base,
-                    input_k64_tiles, rc_const, self.trellis_tile_u32,
+                    packed_a_u32,
+                    scale_storage,
+                    w13_rp,
+                    w13_sfb_rp,
+                    smem_base,
+                    ptid,
+                    p_proj,
+                    proj_tid,
+                    lane,
+                    c,
+                    pair0,
+                    pair1,
+                    valid0,
+                    tok_w0,
+                    tok_w1,
+                    tok_w2,
+                    tok_w3,
+                    tok_sf,
+                    a_smem0,
+                    a_smem1,
+                    a_smem2,
+                    a_smem3,
+                    my_b_tile_base,
+                    tr_k16_stride,
+                    my_sfb_word_base,
+                    input_k64_tiles,
+                    rc_const,
+                    self.trellis_tile_u32,
                 )
             else:
                 self._producer_kloop_m64_generic(
-                    packed_a_u32, scale_storage, w13_rp, w13_sfb_rp, smem_base,
-                    ptid, p_proj, proj_tid, lane, pair0, pair1, valid0,
-                    tok_w0, tok_w1, tok_w2, tok_w3, tok_sf,
-                    a_smem0, a_smem1, a_smem2, a_smem3,
-                    my_b_tile_base, tr_k16_stride, my_sfb_word_base,
+                    packed_a_u32,
+                    scale_storage,
+                    w13_rp,
+                    w13_sfb_rp,
+                    smem_base,
+                    ptid,
+                    p_proj,
+                    proj_tid,
+                    lane,
+                    pair0,
+                    pair1,
+                    valid0,
+                    tok_w0,
+                    tok_w1,
+                    tok_w2,
+                    tok_w3,
+                    tok_sf,
+                    a_smem0,
+                    a_smem1,
+                    a_smem2,
+                    a_smem3,
+                    my_b_tile_base,
+                    tr_k16_stride,
+                    my_sfb_word_base,
                     input_k64_tiles,
                 )
 
@@ -2642,40 +3502,89 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
         nt0 = int(nt_base_const)
         nt1 = int(nt_base_const) + 1
         blk = int(blk_const)
-        asc = (
-            ld_shared_u32(sfa_lane_ptr + Int32(blk * 64))
-            >> scale_shift
-        )
+        asc = ld_shared_u32(sfa_lane_ptr + Int32(blk * 64)) >> scale_shift
         a_lo = a_lane_ptr + Int32(blk * 1024)
         a0, a2 = ld_shared_v2_u32(a_lo)
         a1, a3 = ld_shared_v2_u32(a_lo + Int32(512))
 
-        mma_fn = mxfp8_mma_m16n8k32_f32_e2m1 if cutlass.const_expr(use_e2m1) else mxfp8_mma_m16n8k32_f32_e4m3
+        mma_fn = (
+            mxfp8_mma_m16n8k32_f32_e2m1
+            if cutlass.const_expr(use_e2m1)
+            else mxfp8_mma_m16n8k32_f32_e4m3
+        )
         gf0 = gate_acc[blk][nt0]
         r0, r1, r2, r3 = mma_fn(
-            gf0[0], gf0[1], gf0[2], gf0[3],
-            a0, a1, a2, a3, g_lo0, g_lo1, asc, gsfb0, bid_a=kb_const, bid_b=kb_const,
+            gf0[0],
+            gf0[1],
+            gf0[2],
+            gf0[3],
+            a0,
+            a1,
+            a2,
+            a3,
+            g_lo0,
+            g_lo1,
+            asc,
+            gsfb0,
+            bid_a=kb_const,
+            bid_b=kb_const,
         )
         gf0[0], gf0[1], gf0[2], gf0[3] = r0, r1, r2, r3
 
         gf1 = gate_acc[blk][nt1]
         r0, r1, r2, r3 = mma_fn(
-            gf1[0], gf1[1], gf1[2], gf1[3],
-            a0, a1, a2, a3, g_hi0, g_hi1, asc, gsfb1, bid_a=kb_const, bid_b=kb_const,
+            gf1[0],
+            gf1[1],
+            gf1[2],
+            gf1[3],
+            a0,
+            a1,
+            a2,
+            a3,
+            g_hi0,
+            g_hi1,
+            asc,
+            gsfb1,
+            bid_a=kb_const,
+            bid_b=kb_const,
         )
         gf1[0], gf1[1], gf1[2], gf1[3] = r0, r1, r2, r3
 
         uf0 = up_acc[blk][nt0]
         r0, r1, r2, r3 = mma_fn(
-            uf0[0], uf0[1], uf0[2], uf0[3],
-            a0, a1, a2, a3, u_lo0, u_lo1, asc, usfb0, bid_a=kb_const, bid_b=kb_const,
+            uf0[0],
+            uf0[1],
+            uf0[2],
+            uf0[3],
+            a0,
+            a1,
+            a2,
+            a3,
+            u_lo0,
+            u_lo1,
+            asc,
+            usfb0,
+            bid_a=kb_const,
+            bid_b=kb_const,
         )
         uf0[0], uf0[1], uf0[2], uf0[3] = r0, r1, r2, r3
 
         uf1 = up_acc[blk][nt1]
         r0, r1, r2, r3 = mma_fn(
-            uf1[0], uf1[1], uf1[2], uf1[3],
-            a0, a1, a2, a3, u_hi0, u_hi1, asc, usfb1, bid_a=kb_const, bid_b=kb_const,
+            uf1[0],
+            uf1[1],
+            uf1[2],
+            uf1[3],
+            a0,
+            a1,
+            a2,
+            a3,
+            u_hi0,
+            u_hi1,
+            asc,
+            usfb1,
+            bid_a=kb_const,
+            bid_b=kb_const,
         )
         uf1[0], uf1[1], uf1[2], uf1[3] = r0, r1, r2, r3
 
@@ -2705,27 +3614,99 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
         use_e2m1: cutlass.Constexpr[bool] = False,
     ):
         self._mma_m16_nt(
-            gate_acc, up_acc, a_lane_ptr, sfa_lane_ptr, scale_shift,
-            g_lo0, g_lo1, g_hi0, g_hi1, u_lo0, u_lo1, u_hi0, u_hi1,
-            gsfb0, gsfb1, usfb0, usfb1, 0, nt_base_const, kb_const, use_e2m1,
+            gate_acc,
+            up_acc,
+            a_lane_ptr,
+            sfa_lane_ptr,
+            scale_shift,
+            g_lo0,
+            g_lo1,
+            g_hi0,
+            g_hi1,
+            u_lo0,
+            u_lo1,
+            u_hi0,
+            u_hi1,
+            gsfb0,
+            gsfb1,
+            usfb0,
+            usfb1,
+            0,
+            nt_base_const,
+            kb_const,
+            use_e2m1,
         )
         if (m_mask & Int32(1)) != Int32(0):
             self._mma_m16_nt(
-                gate_acc, up_acc, a_lane_ptr, sfa_lane_ptr, scale_shift,
-                g_lo0, g_lo1, g_hi0, g_hi1, u_lo0, u_lo1, u_hi0, u_hi1,
-                gsfb0, gsfb1, usfb0, usfb1, 1, nt_base_const, kb_const, use_e2m1,
+                gate_acc,
+                up_acc,
+                a_lane_ptr,
+                sfa_lane_ptr,
+                scale_shift,
+                g_lo0,
+                g_lo1,
+                g_hi0,
+                g_hi1,
+                u_lo0,
+                u_lo1,
+                u_hi0,
+                u_hi1,
+                gsfb0,
+                gsfb1,
+                usfb0,
+                usfb1,
+                1,
+                nt_base_const,
+                kb_const,
+                use_e2m1,
             )
         if (m_mask & Int32(2)) != Int32(0):
             self._mma_m16_nt(
-                gate_acc, up_acc, a_lane_ptr, sfa_lane_ptr, scale_shift,
-                g_lo0, g_lo1, g_hi0, g_hi1, u_lo0, u_lo1, u_hi0, u_hi1,
-                gsfb0, gsfb1, usfb0, usfb1, 2, nt_base_const, kb_const, use_e2m1,
+                gate_acc,
+                up_acc,
+                a_lane_ptr,
+                sfa_lane_ptr,
+                scale_shift,
+                g_lo0,
+                g_lo1,
+                g_hi0,
+                g_hi1,
+                u_lo0,
+                u_lo1,
+                u_hi0,
+                u_hi1,
+                gsfb0,
+                gsfb1,
+                usfb0,
+                usfb1,
+                2,
+                nt_base_const,
+                kb_const,
+                use_e2m1,
             )
         if (m_mask & Int32(4)) != Int32(0):
             self._mma_m16_nt(
-                gate_acc, up_acc, a_lane_ptr, sfa_lane_ptr, scale_shift,
-                g_lo0, g_lo1, g_hi0, g_hi1, u_lo0, u_lo1, u_hi0, u_hi1,
-                gsfb0, gsfb1, usfb0, usfb1, 3, nt_base_const, kb_const, use_e2m1,
+                gate_acc,
+                up_acc,
+                a_lane_ptr,
+                sfa_lane_ptr,
+                scale_shift,
+                g_lo0,
+                g_lo1,
+                g_hi0,
+                g_hi1,
+                u_lo0,
+                u_lo1,
+                u_hi0,
+                u_hi1,
+                gsfb0,
+                gsfb1,
+                usfb0,
+                usfb1,
+                3,
+                nt_base_const,
+                kb_const,
+                use_e2m1,
             )
 
     @cute.jit
@@ -2780,9 +3761,27 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
                 + (u_phys0 << Int32(4))
             )
             self._mma_m64_masked_nt(
-                gate_acc, up_acc, a_ptr0, sfa_ptr0, scale_shift,
-                g0_0, g0_1, g1_0, g1_1, u0_0, u0_1, u1_0, u1_1,
-                gsfb0, gsfb1, usfb0, usfb1, m_mask, 0, 0, use_e2m1,
+                gate_acc,
+                up_acc,
+                a_ptr0,
+                sfa_ptr0,
+                scale_shift,
+                g0_0,
+                g0_1,
+                g1_0,
+                g1_1,
+                u0_0,
+                u0_1,
+                u1_0,
+                u1_1,
+                gsfb0,
+                gsfb1,
+                usfb0,
+                usfb1,
+                m_mask,
+                0,
+                0,
+                use_e2m1,
             )
 
             ln = _p8_laneid()
@@ -2803,9 +3802,27 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
                 + (u_phys0 << Int32(4))
             )
             self._mma_m64_masked_nt(
-                gate_acc, up_acc, a_ptr0, sfa_ptr0, scale_shift,
-                g2_0, g2_1, g3_0, g3_1, u2_0, u2_1, u3_0, u3_1,
-                gsfb2, gsfb3, usfb2, usfb3, m_mask, 2, 0, use_e2m1,
+                gate_acc,
+                up_acc,
+                a_ptr0,
+                sfa_ptr0,
+                scale_shift,
+                g2_0,
+                g2_1,
+                g3_0,
+                g3_1,
+                u2_0,
+                u2_1,
+                u3_0,
+                u3_1,
+                gsfb2,
+                gsfb3,
+                usfb2,
+                usfb3,
+                m_mask,
+                2,
+                0,
+                use_e2m1,
             )
             _p8_bar_arrive(3, 384)
 
@@ -2830,9 +3847,27 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
                 + (u_phys1 << Int32(4))
             )
             self._mma_m64_masked_nt(
-                gate_acc, up_acc, a_ptr1, sfa_ptr1, scale_shift,
-                g0_0, g0_1, g1_0, g1_1, u0_0, u0_1, u1_0, u1_1,
-                gsfb0, gsfb1, usfb0, usfb1, m_mask, 0, 1, use_e2m1,
+                gate_acc,
+                up_acc,
+                a_ptr1,
+                sfa_ptr1,
+                scale_shift,
+                g0_0,
+                g0_1,
+                g1_0,
+                g1_1,
+                u0_0,
+                u0_1,
+                u1_0,
+                u1_1,
+                gsfb0,
+                gsfb1,
+                usfb0,
+                usfb1,
+                m_mask,
+                0,
+                1,
+                use_e2m1,
             )
 
             ln = _p8_laneid()
@@ -2855,9 +3890,27 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
                 + (u_phys1 << Int32(4))
             )
             self._mma_m64_masked_nt(
-                gate_acc, up_acc, a_ptr1, sfa_ptr1, scale_shift,
-                g2_0, g2_1, g3_0, g3_1, u2_0, u2_1, u3_0, u3_1,
-                gsfb2, gsfb3, usfb2, usfb3, m_mask, 2, 1, use_e2m1,
+                gate_acc,
+                up_acc,
+                a_ptr1,
+                sfa_ptr1,
+                scale_shift,
+                g2_0,
+                g2_1,
+                g3_0,
+                g3_1,
+                u2_0,
+                u2_1,
+                u3_0,
+                u3_1,
+                gsfb2,
+                gsfb3,
+                usfb2,
+                usfb3,
+                m_mask,
+                2,
+                1,
+                use_e2m1,
             )
             _p8_bar_arrive(4, 384)
 
@@ -2899,7 +3952,15 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
             bool(self.per_expert_rates) and str(self.trellis_alphabet) == "e2m1"
         ):
             self._consumer_kloop_fc1_m64(
-                gate_acc, up_acc, smem_u, warp_u, m_mask, dec_b0_u, dec_b1_u, k64_end, True
+                gate_acc,
+                up_acc,
+                smem_u,
+                warp_u,
+                m_mask,
+                dec_b0_u,
+                dec_b1_u,
+                k64_end,
+                True,
             )
         elif cutlass.const_expr(
             bool(self.per_expert_rates) and str(self.trellis_alphabet) == "hybrid"
@@ -2909,15 +3970,39 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
             )
             if is_e2m1 != Int32(0):
                 self._consumer_kloop_fc1_m64(
-                    gate_acc, up_acc, smem_u, warp_u, m_mask, dec_b0_u, dec_b1_u, k64_end, True
+                    gate_acc,
+                    up_acc,
+                    smem_u,
+                    warp_u,
+                    m_mask,
+                    dec_b0_u,
+                    dec_b1_u,
+                    k64_end,
+                    True,
                 )
             else:
                 self._consumer_kloop_fc1_m64(
-                    gate_acc, up_acc, smem_u, warp_u, m_mask, dec_b0_u, dec_b1_u, k64_end, False
+                    gate_acc,
+                    up_acc,
+                    smem_u,
+                    warp_u,
+                    m_mask,
+                    dec_b0_u,
+                    dec_b1_u,
+                    k64_end,
+                    False,
                 )
         else:
             self._consumer_kloop_fc1_m64(
-                gate_acc, up_acc, smem_u, warp_u, m_mask, dec_b0_u, dec_b1_u, k64_end, False
+                gate_acc,
+                up_acc,
+                smem_u,
+                warp_u,
+                m_mask,
+                dec_b0_u,
+                dec_b1_u,
+                k64_end,
+                False,
             )
 
         _p8_bar_sync(6, 384)
@@ -2929,7 +4014,9 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
             Int32(ld_shared_u32(meta_base + Int32(16)))
         )
         alpha_value = u32_as_f32(ld_shared_u32(meta_base + Int32(48)))
-        epilogue_base = cute.arch.make_warp_uniform(smem_u + Int32(self.coop_epi_offset))
+        epilogue_base = cute.arch.make_warp_uniform(
+            smem_u + Int32(self.coop_epi_offset)
+        )
         up_epilogue_base = cute.arch.make_warp_uniform(epilogue_base + Int32(16384))
         ln_epi = _p8_laneid()
         q_epi = ln_epi >> Int32(2)
@@ -3033,48 +4120,89 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
         use_e2m1: cutlass.Constexpr[bool] = False,
     ):
         blk = int(blk_const)
-        asc = (
-            ld_shared_u32(sfa_lane_ptr + Int32(blk * 64))
-            >> scale_shift
-        )
+        asc = ld_shared_u32(sfa_lane_ptr + Int32(blk * 64)) >> scale_shift
         a_lo = a_lane_ptr + Int32(blk * 1024)
         a0, a2 = ld_shared_v2_u32(a_lo)
         a1, a3 = ld_shared_v2_u32(a_lo + Int32(512))
 
-        mma_fn = mxfp8_mma_m16n8k32_f32_e2m1 if cutlass.const_expr(use_e2m1) else mxfp8_mma_m16n8k32_f32_e4m3
+        mma_fn = (
+            mxfp8_mma_m16n8k32_f32_e2m1
+            if cutlass.const_expr(use_e2m1)
+            else mxfp8_mma_m16n8k32_f32_e4m3
+        )
         gf0 = gate_acc[blk][0]
         g0, g1, g2, g3 = mma_fn(
-            gf0[0], gf0[1], gf0[2], gf0[3],
-            a0, a1, a2, a3,
-            g_lo0, g_lo1, asc, gsfb0,
-            bid_a=kb_const, bid_b=kb_const,
+            gf0[0],
+            gf0[1],
+            gf0[2],
+            gf0[3],
+            a0,
+            a1,
+            a2,
+            a3,
+            g_lo0,
+            g_lo1,
+            asc,
+            gsfb0,
+            bid_a=kb_const,
+            bid_b=kb_const,
         )
         gf0[0], gf0[1], gf0[2], gf0[3] = g0, g1, g2, g3
 
         gf1 = gate_acc[blk][1]
         g0, g1, g2, g3 = mma_fn(
-            gf1[0], gf1[1], gf1[2], gf1[3],
-            a0, a1, a2, a3,
-            g_hi0, g_hi1, asc, gsfb1,
-            bid_a=kb_const, bid_b=kb_const,
+            gf1[0],
+            gf1[1],
+            gf1[2],
+            gf1[3],
+            a0,
+            a1,
+            a2,
+            a3,
+            g_hi0,
+            g_hi1,
+            asc,
+            gsfb1,
+            bid_a=kb_const,
+            bid_b=kb_const,
         )
         gf1[0], gf1[1], gf1[2], gf1[3] = g0, g1, g2, g3
 
         uf0 = up_acc[blk][0]
         u0, u1, u2, u3 = mma_fn(
-            uf0[0], uf0[1], uf0[2], uf0[3],
-            a0, a1, a2, a3,
-            u_lo0, u_lo1, asc, usfb0,
-            bid_a=kb_const, bid_b=kb_const,
+            uf0[0],
+            uf0[1],
+            uf0[2],
+            uf0[3],
+            a0,
+            a1,
+            a2,
+            a3,
+            u_lo0,
+            u_lo1,
+            asc,
+            usfb0,
+            bid_a=kb_const,
+            bid_b=kb_const,
         )
         uf0[0], uf0[1], uf0[2], uf0[3] = u0, u1, u2, u3
 
         uf1 = up_acc[blk][1]
         u0, u1, u2, u3 = mma_fn(
-            uf1[0], uf1[1], uf1[2], uf1[3],
-            a0, a1, a2, a3,
-            u_hi0, u_hi1, asc, usfb1,
-            bid_a=kb_const, bid_b=kb_const,
+            uf1[0],
+            uf1[1],
+            uf1[2],
+            uf1[3],
+            a0,
+            a1,
+            a2,
+            a3,
+            u_hi0,
+            u_hi1,
+            asc,
+            usfb1,
+            bid_a=kb_const,
+            bid_b=kb_const,
         )
         uf1[0], uf1[1], uf1[2], uf1[3] = u0, u1, u2, u3
 
@@ -3104,10 +4232,26 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
     ):
         for local_blk in cutlass.range_constexpr(2):
             self._mma_m16(
-                gate_acc, up_acc, a_lane_ptr, sfa_lane_ptr, scale_shift,
-                g_lo0, g_lo1, g_hi0, g_hi1, u_lo0, u_lo1, u_hi0, u_hi1,
-                gsfb0, gsfb1, usfb0, usfb1,
-                int(blk_base_const) + local_blk, kb_const, use_e2m1,
+                gate_acc,
+                up_acc,
+                a_lane_ptr,
+                sfa_lane_ptr,
+                scale_shift,
+                g_lo0,
+                g_lo1,
+                g_hi0,
+                g_hi1,
+                u_lo0,
+                u_lo1,
+                u_hi0,
+                u_hi1,
+                gsfb0,
+                gsfb1,
+                usfb0,
+                usfb1,
+                int(blk_base_const) + local_blk,
+                kb_const,
+                use_e2m1,
             )
 
     @cute.jit
@@ -3135,29 +4279,21 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
                 off_lo = ((local_lo << Int32(7)) + col) << Int32(1)
                 st_shared_u32(
                     epilogue_base + off_lo,
-                    _p8_pack_f32x2_to_half2(
-                        alpha_value * gf[0], alpha_value * gf[1]
-                    ),
+                    _p8_pack_f32x2_to_half2(alpha_value * gf[0], alpha_value * gf[1]),
                 )
                 st_shared_u32(
                     up_epilogue_base + off_lo,
-                    _p8_pack_f32x2_to_half2(
-                        alpha_value * uf[0], alpha_value * uf[1]
-                    ),
+                    _p8_pack_f32x2_to_half2(alpha_value * uf[0], alpha_value * uf[1]),
                 )
             if local_hi < row_limit:
                 off_hi = ((local_hi << Int32(7)) + col) << Int32(1)
                 st_shared_u32(
                     epilogue_base + off_hi,
-                    _p8_pack_f32x2_to_half2(
-                        alpha_value * gf[2], alpha_value * gf[3]
-                    ),
+                    _p8_pack_f32x2_to_half2(alpha_value * gf[2], alpha_value * gf[3]),
                 )
                 st_shared_u32(
                     up_epilogue_base + off_hi,
-                    _p8_pack_f32x2_to_half2(
-                        alpha_value * uf[2], alpha_value * uf[3]
-                    ),
+                    _p8_pack_f32x2_to_half2(alpha_value * uf[2], alpha_value * uf[3]),
                 )
 
     @cute.jit
@@ -3176,9 +4312,16 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
     ):
         for lb in cutlass.range_constexpr(2):
             self._store_epilogue_m16(
-                gate_acc, up_acc, epilogue_base, up_epilogue_base,
-                col_base, q, alpha_value, row_limit,
-                int(blk_base_const) + lb, int(local_row_off_const) + lb * 16,
+                gate_acc,
+                up_acc,
+                epilogue_base,
+                up_epilogue_base,
+                col_base,
+                q,
+                alpha_value,
+                row_limit,
+                int(blk_base_const) + lb,
+                int(local_row_off_const) + lb * 16,
             )
 
     @cute.jit
@@ -3220,7 +4363,9 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
         row_limit_u = cute.arch.make_warp_uniform(row_limit)
 
         lane = _p8_laneid()
-        epilogue_base = cute.arch.make_warp_uniform(smem_u + Int32(self.coop_epi_offset))
+        epilogue_base = cute.arch.make_warp_uniform(
+            smem_u + Int32(self.coop_epi_offset)
+        )
         up_epilogue_base = cute.arch.make_warp_uniform(epilogue_base + Int32(16384))
         warp_q_base = cute.arch.make_warp_uniform(
             smem_u + Int32(self.coop_warp_q_offset) + (warp_u << Int32(9))
@@ -3248,7 +4393,9 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
             get_ptr_as_int64(scale_component, Int64(sc_svh_base + Int32(64)))
         )
 
-        sign_base = Int32(self.p8_hidden + self.p8_experts * 3 * self.p8_intermediate + self.p8_hidden)
+        sign_base = Int32(
+            self.p8_hidden + self.p8_experts * 3 * self.p8_intermediate + self.p8_hidden
+        )
         pre0_elem = sign_base + output_tile * Int32(256) + raw_idx
         sn_pre0_u0, sn_pre0_u1 = _p8_ld_global_nc_v2_u32(
             get_ptr_as_int64(scale_component, Int64(pre0_elem))
@@ -3281,15 +4428,11 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
 
         local_row = warp_u
         while local_row < row_limit_u:
-            addr0 = proj_base + (
-                ((local_row << Int32(7)) + atom_col_base) << Int32(1)
-            )
+            addr0 = proj_base + (((local_row << Int32(7)) + atom_col_base) << Int32(1))
             r0, r1, r2, r3 = _p8_ld_shared_f16x4_to_f32x4(addr0)
             ln_r = _p8_laneid_dep(_p8_f32_as_u32(r0))
             p0, p1, p2, p3 = _p8_had128_quad_nopred(r0, r1, r2, r3, ln_r)
-            p0, p1, p2, p3 = _p8_mul_f32x4_by_f16x4(
-                p0, p1, p2, p3, svh0_u0, svh0_u1
-            )
+            p0, p1, p2, p3 = _p8_mul_f32x4_by_f16x4(p0, p1, p2, p3, svh0_u0, svh0_u1)
             p0, p1, p2, p3 = _p8_had128_quad_nopred(p0, p1, p2, p3, ln_r)
             p0, p1, p2, p3 = _p8_mul_f32x4_by_f16x4(
                 p0, p1, p2, p3, sn_pre0_u0, sn_pre0_u1
@@ -3300,9 +4443,7 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
             addr1 = addr0 + Int32(128)
             r4, r5, r6, r7 = _p8_ld_shared_f16x4_to_f32x4(addr1)
             q0, q1, q2, q3 = _p8_had128_quad_nopred(r4, r5, r6, r7, ln_r)
-            q0, q1, q2, q3 = _p8_mul_f32x4_by_f16x4(
-                q0, q1, q2, q3, svh1_u0, svh1_u1
-            )
+            q0, q1, q2, q3 = _p8_mul_f32x4_by_f16x4(q0, q1, q2, q3, svh1_u0, svh1_u1)
             q0, q1, q2, q3 = _p8_had128_quad_nopred(q0, q1, q2, q3, ln_r)
             q0, q1, q2, q3 = _p8_mul_f32x4_by_f16x4(
                 q0, q1, q2, q3, sn_pre1_u0, sn_pre1_u1
@@ -3325,9 +4466,7 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
             a2 = _p8_sel_f32_ge16(ln_r, second2, first2)
             a3 = _p8_sel_f32_ge16(ln_r, second3, first3)
             a0, a1, a2, a3 = _p8_had128_quad_nopred(a0, a1, a2, a3, ln_r)
-            a0, a1, a2, a3 = _p8_mul_f32x4_by_f16x4(
-                a0, a1, a2, a3, dsuh_u0, dsuh_u1
-            )
+            a0, a1, a2, a3 = _p8_mul_f32x4_by_f16x4(a0, a1, a2, a3, dsuh_u0, dsuh_u1)
             a0, a1, a2, a3 = _p8_had128_quad_nopred(a0, a1, a2, a3, ln_r)
 
             st_shared_v4_f32(warp_q_base + (ln_r << Int32(4)), a0, a1, a2, a3)
@@ -3356,9 +4495,7 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
             for offset in cutlass.range_constexpr(3):
                 other = cute.arch.shuffle_sync_bfly(block_max, offset=1 << offset)
                 block_max = fmax_f32(block_max, other)
-            _, scale_byte = pow2_ceil_ue8m0(
-                block_max * cutlass.Float32(1.0 / 448.0)
-            )
+            _, scale_byte = pow2_ceil_ue8m0(block_max * cutlass.Float32(1.0 / 448.0))
             inv_scale = ue8m0_to_output_scale(scale_byte)
             payload = cvt_f32x4_to_e4m3x4(
                 v0 * inv_scale,
@@ -3380,13 +4517,8 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
             sb2 = cute.arch.shuffle_sync(sb0, Int32(16))
             sb3 = cute.arch.shuffle_sync(sb0, Int32(24))
             if ln_q == Int32(0):
-                intermediate_u32[
-                    sf_base + output_tile * rows_cap_u + phys_row
-                ] = (
-                    sb0
-                    | (sb1 << Uint32(8))
-                    | (sb2 << Uint32(16))
-                    | (sb3 << Uint32(24))
+                intermediate_u32[sf_base + output_tile * rows_cap_u + phys_row] = (
+                    sb0 | (sb1 << Uint32(8)) | (sb2 << Uint32(16)) | (sb3 << Uint32(24))
                 )
             cute.arch.sync_warp()
             local_row = cute.arch.make_warp_uniform(local_row + Int32(8))
@@ -3446,37 +4578,139 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
                 + (u_phys0 << Int32(4))
             )
             self._mma_m32_pair(
-                gate_acc, up_acc, a_lane_ptr0, sfa_ptr0, scale_shift,
-                g_lo0, g_lo1, g_hi0, g_hi1, u_lo0, u_lo1, u_hi0, u_hi1,
-                gsfb0, gsfb1, usfb0, usfb1, 0, 0, use_e2m1,
+                gate_acc,
+                up_acc,
+                a_lane_ptr0,
+                sfa_ptr0,
+                scale_shift,
+                g_lo0,
+                g_lo1,
+                g_hi0,
+                g_hi1,
+                u_lo0,
+                u_lo1,
+                u_hi0,
+                u_hi1,
+                gsfb0,
+                gsfb1,
+                usfb0,
+                usfb1,
+                0,
+                0,
+                use_e2m1,
             )
             self._mma_m32_pair(
-                gate_acc, up_acc, a_lane_ptr0, sfa_ptr0, scale_shift,
-                g_lo0, g_lo1, g_hi0, g_hi1, u_lo0, u_lo1, u_hi0, u_hi1,
-                gsfb0, gsfb1, usfb0, usfb1, 2, 0, use_e2m1,
+                gate_acc,
+                up_acc,
+                a_lane_ptr0,
+                sfa_ptr0,
+                scale_shift,
+                g_lo0,
+                g_lo1,
+                g_hi0,
+                g_hi1,
+                u_lo0,
+                u_lo1,
+                u_hi0,
+                u_hi1,
+                gsfb0,
+                gsfb1,
+                usfb0,
+                usfb1,
+                2,
+                0,
+                use_e2m1,
             )
             self._mma_m16(
-                gate_acc, up_acc, a_lane_ptr0, sfa_ptr0, scale_shift,
-                g_lo0, g_lo1, g_hi0, g_hi1, u_lo0, u_lo1, u_hi0, u_hi1,
-                gsfb0, gsfb1, usfb0, usfb1, 4, 0, use_e2m1,
+                gate_acc,
+                up_acc,
+                a_lane_ptr0,
+                sfa_ptr0,
+                scale_shift,
+                g_lo0,
+                g_lo1,
+                g_hi0,
+                g_hi1,
+                u_lo0,
+                u_lo1,
+                u_hi0,
+                u_hi1,
+                gsfb0,
+                gsfb1,
+                usfb0,
+                usfb1,
+                4,
+                0,
+                use_e2m1,
             )
             if (m_mask & Int32(16)) != Int32(0):
                 self._mma_m16(
-                    gate_acc, up_acc, a_lane_ptr0, sfa_ptr0, scale_shift,
-                    g_lo0, g_lo1, g_hi0, g_hi1, u_lo0, u_lo1, u_hi0, u_hi1,
-                    gsfb0, gsfb1, usfb0, usfb1, 5, 0, use_e2m1,
+                    gate_acc,
+                    up_acc,
+                    a_lane_ptr0,
+                    sfa_ptr0,
+                    scale_shift,
+                    g_lo0,
+                    g_lo1,
+                    g_hi0,
+                    g_hi1,
+                    u_lo0,
+                    u_lo1,
+                    u_hi0,
+                    u_hi1,
+                    gsfb0,
+                    gsfb1,
+                    usfb0,
+                    usfb1,
+                    5,
+                    0,
+                    use_e2m1,
                 )
             if (m_mask & Int32(32)) != Int32(0):
                 self._mma_m16(
-                    gate_acc, up_acc, a_lane_ptr0, sfa_ptr0, scale_shift,
-                    g_lo0, g_lo1, g_hi0, g_hi1, u_lo0, u_lo1, u_hi0, u_hi1,
-                    gsfb0, gsfb1, usfb0, usfb1, 6, 0, use_e2m1,
+                    gate_acc,
+                    up_acc,
+                    a_lane_ptr0,
+                    sfa_ptr0,
+                    scale_shift,
+                    g_lo0,
+                    g_lo1,
+                    g_hi0,
+                    g_hi1,
+                    u_lo0,
+                    u_lo1,
+                    u_hi0,
+                    u_hi1,
+                    gsfb0,
+                    gsfb1,
+                    usfb0,
+                    usfb1,
+                    6,
+                    0,
+                    use_e2m1,
                 )
             if (m_mask & Int32(64)) != Int32(0):
                 self._mma_m16(
-                    gate_acc, up_acc, a_lane_ptr0, sfa_ptr0, scale_shift,
-                    g_lo0, g_lo1, g_hi0, g_hi1, u_lo0, u_lo1, u_hi0, u_hi1,
-                    gsfb0, gsfb1, usfb0, usfb1, 7, 0, use_e2m1,
+                    gate_acc,
+                    up_acc,
+                    a_lane_ptr0,
+                    sfa_ptr0,
+                    scale_shift,
+                    g_lo0,
+                    g_lo1,
+                    g_hi0,
+                    g_hi1,
+                    u_lo0,
+                    u_lo1,
+                    u_hi0,
+                    u_hi1,
+                    gsfb0,
+                    gsfb1,
+                    usfb0,
+                    usfb1,
+                    7,
+                    0,
+                    use_e2m1,
                 )
             _p8_bar_arrive(3, 384)
 
@@ -3490,37 +4724,139 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
             )
             a_lane_ptr1 = a_lane_ptr0 ^ Int32(32)
             self._mma_m32_pair(
-                gate_acc, up_acc, a_lane_ptr1, sfa_ptr0, scale_shift,
-                g_lo0, g_lo1, g_hi0, g_hi1, u_lo0, u_lo1, u_hi0, u_hi1,
-                gsfb0, gsfb1, usfb0, usfb1, 0, 1, use_e2m1,
+                gate_acc,
+                up_acc,
+                a_lane_ptr1,
+                sfa_ptr0,
+                scale_shift,
+                g_lo0,
+                g_lo1,
+                g_hi0,
+                g_hi1,
+                u_lo0,
+                u_lo1,
+                u_hi0,
+                u_hi1,
+                gsfb0,
+                gsfb1,
+                usfb0,
+                usfb1,
+                0,
+                1,
+                use_e2m1,
             )
             self._mma_m32_pair(
-                gate_acc, up_acc, a_lane_ptr1, sfa_ptr0, scale_shift,
-                g_lo0, g_lo1, g_hi0, g_hi1, u_lo0, u_lo1, u_hi0, u_hi1,
-                gsfb0, gsfb1, usfb0, usfb1, 2, 1, use_e2m1,
+                gate_acc,
+                up_acc,
+                a_lane_ptr1,
+                sfa_ptr0,
+                scale_shift,
+                g_lo0,
+                g_lo1,
+                g_hi0,
+                g_hi1,
+                u_lo0,
+                u_lo1,
+                u_hi0,
+                u_hi1,
+                gsfb0,
+                gsfb1,
+                usfb0,
+                usfb1,
+                2,
+                1,
+                use_e2m1,
             )
             self._mma_m16(
-                gate_acc, up_acc, a_lane_ptr1, sfa_ptr0, scale_shift,
-                g_lo0, g_lo1, g_hi0, g_hi1, u_lo0, u_lo1, u_hi0, u_hi1,
-                gsfb0, gsfb1, usfb0, usfb1, 4, 1, use_e2m1,
+                gate_acc,
+                up_acc,
+                a_lane_ptr1,
+                sfa_ptr0,
+                scale_shift,
+                g_lo0,
+                g_lo1,
+                g_hi0,
+                g_hi1,
+                u_lo0,
+                u_lo1,
+                u_hi0,
+                u_hi1,
+                gsfb0,
+                gsfb1,
+                usfb0,
+                usfb1,
+                4,
+                1,
+                use_e2m1,
             )
             if (m_mask & Int32(16)) != Int32(0):
                 self._mma_m16(
-                    gate_acc, up_acc, a_lane_ptr1, sfa_ptr0, scale_shift,
-                    g_lo0, g_lo1, g_hi0, g_hi1, u_lo0, u_lo1, u_hi0, u_hi1,
-                    gsfb0, gsfb1, usfb0, usfb1, 5, 1, use_e2m1,
+                    gate_acc,
+                    up_acc,
+                    a_lane_ptr1,
+                    sfa_ptr0,
+                    scale_shift,
+                    g_lo0,
+                    g_lo1,
+                    g_hi0,
+                    g_hi1,
+                    u_lo0,
+                    u_lo1,
+                    u_hi0,
+                    u_hi1,
+                    gsfb0,
+                    gsfb1,
+                    usfb0,
+                    usfb1,
+                    5,
+                    1,
+                    use_e2m1,
                 )
             if (m_mask & Int32(32)) != Int32(0):
                 self._mma_m16(
-                    gate_acc, up_acc, a_lane_ptr1, sfa_ptr0, scale_shift,
-                    g_lo0, g_lo1, g_hi0, g_hi1, u_lo0, u_lo1, u_hi0, u_hi1,
-                    gsfb0, gsfb1, usfb0, usfb1, 6, 1, use_e2m1,
+                    gate_acc,
+                    up_acc,
+                    a_lane_ptr1,
+                    sfa_ptr0,
+                    scale_shift,
+                    g_lo0,
+                    g_lo1,
+                    g_hi0,
+                    g_hi1,
+                    u_lo0,
+                    u_lo1,
+                    u_hi0,
+                    u_hi1,
+                    gsfb0,
+                    gsfb1,
+                    usfb0,
+                    usfb1,
+                    6,
+                    1,
+                    use_e2m1,
                 )
             if (m_mask & Int32(64)) != Int32(0):
                 self._mma_m16(
-                    gate_acc, up_acc, a_lane_ptr1, sfa_ptr0, scale_shift,
-                    g_lo0, g_lo1, g_hi0, g_hi1, u_lo0, u_lo1, u_hi0, u_hi1,
-                    gsfb0, gsfb1, usfb0, usfb1, 7, 1, use_e2m1,
+                    gate_acc,
+                    up_acc,
+                    a_lane_ptr1,
+                    sfa_ptr0,
+                    scale_shift,
+                    g_lo0,
+                    g_lo1,
+                    g_hi0,
+                    g_hi1,
+                    u_lo0,
+                    u_lo1,
+                    u_hi0,
+                    u_hi1,
+                    gsfb0,
+                    gsfb1,
+                    usfb0,
+                    usfb1,
+                    7,
+                    1,
+                    use_e2m1,
                 )
             _p8_bar_arrive(4, 384)
 
@@ -3564,7 +4900,15 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
             bool(self.per_expert_rates) and str(self.trellis_alphabet) == "e2m1"
         ):
             self._consumer_kloop_fc1(
-                gate_acc, up_acc, smem_u, warp_u, m_mask, dec_b0_u, dec_b1_u, k64_end, True
+                gate_acc,
+                up_acc,
+                smem_u,
+                warp_u,
+                m_mask,
+                dec_b0_u,
+                dec_b1_u,
+                k64_end,
+                True,
             )
         elif cutlass.const_expr(
             bool(self.per_expert_rates) and str(self.trellis_alphabet) == "hybrid"
@@ -3574,15 +4918,39 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
             )
             if is_e2m1 != Int32(0):
                 self._consumer_kloop_fc1(
-                    gate_acc, up_acc, smem_u, warp_u, m_mask, dec_b0_u, dec_b1_u, k64_end, True
+                    gate_acc,
+                    up_acc,
+                    smem_u,
+                    warp_u,
+                    m_mask,
+                    dec_b0_u,
+                    dec_b1_u,
+                    k64_end,
+                    True,
                 )
             else:
                 self._consumer_kloop_fc1(
-                    gate_acc, up_acc, smem_u, warp_u, m_mask, dec_b0_u, dec_b1_u, k64_end, False
+                    gate_acc,
+                    up_acc,
+                    smem_u,
+                    warp_u,
+                    m_mask,
+                    dec_b0_u,
+                    dec_b1_u,
+                    k64_end,
+                    False,
                 )
         else:
             self._consumer_kloop_fc1(
-                gate_acc, up_acc, smem_u, warp_u, m_mask, dec_b0_u, dec_b1_u, k64_end, False
+                gate_acc,
+                up_acc,
+                smem_u,
+                warp_u,
+                m_mask,
+                dec_b0_u,
+                dec_b1_u,
+                k64_end,
+                False,
             )
 
         _p8_bar_sync(6, 384)
@@ -3591,9 +4959,7 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
             smem_u + Int32(self.coop_task_meta_offset) + z
         )
         tile0 = cute.arch.make_warp_uniform(Int32(ld_shared_u32(meta_base)))
-        tile1 = cute.arch.make_warp_uniform(
-            Int32(ld_shared_u32(meta_base + Int32(4)))
-        )
+        tile1 = cute.arch.make_warp_uniform(Int32(ld_shared_u32(meta_base + Int32(4))))
         valid0 = cute.arch.make_warp_uniform(
             Int32(ld_shared_u32(meta_base + Int32(16)))
         )
@@ -3607,7 +4973,9 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
         intermediate_tiles = cute.arch.make_warp_uniform(
             Int32(ld_shared_u32(meta_base + Int32(56)))
         )
-        epilogue_base = cute.arch.make_warp_uniform(smem_u + Int32(self.coop_epi_offset))
+        epilogue_base = cute.arch.make_warp_uniform(
+            smem_u + Int32(self.coop_epi_offset)
+        )
         up_epilogue_base = cute.arch.make_warp_uniform(epilogue_base + Int32(16384))
         ln_epi0 = _p8_laneid()
         q_epi = ln_epi0 >> Int32(2)
@@ -3616,19 +4984,40 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
         # Sub-tile 0 (`valid0 <= 64` rows) staged in `32 KiB` [2560..35328)
         if valid0 > Int32(0):
             self._store_epilogue_m32_pair(
-                gate_acc, up_acc, epilogue_base, up_epilogue_base,
-                col_base, q_epi, alpha_value, valid0, 0, 0,
+                gate_acc,
+                up_acc,
+                epilogue_base,
+                up_epilogue_base,
+                col_base,
+                q_epi,
+                alpha_value,
+                valid0,
+                0,
+                0,
             )
             if valid0 > Int32(32):
                 self._store_epilogue_m32_pair(
-                    gate_acc, up_acc, epilogue_base, up_epilogue_base,
-                    col_base, q_epi, alpha_value, valid0, 2, 32,
+                    gate_acc,
+                    up_acc,
+                    epilogue_base,
+                    up_epilogue_base,
+                    col_base,
+                    q_epi,
+                    alpha_value,
+                    valid0,
+                    2,
+                    32,
                 )
             _p8_bar_sync(7, 256)
             self._epilogue_h128_quant_single_tile_8warp(
-                intermediate_u32, scale_component, smem_u,
-                warp_u, rows_capacity, intermediate_tiles,
-                tile0 * Int32(64), valid0,
+                intermediate_u32,
+                scale_component,
+                smem_u,
+                warp_u,
+                rows_capacity,
+                intermediate_tiles,
+                tile0 * Int32(64),
+                valid0,
             )
 
         # Sub-tile 1 (`valid1 <= 64` rows) reuses the same `32 KiB` [2560..35328)
@@ -3639,29 +5028,66 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
             q_epi1 = ln_epi1 >> Int32(2)
             col_base1 = warp_u * Int32(16) + ((ln_epi1 & Int32(3)) << Int32(1))
             self._store_epilogue_m16(
-                gate_acc, up_acc, epilogue_base, up_epilogue_base,
-                col_base1, q_epi1, alpha_val1, valid1, 4, 0,
+                gate_acc,
+                up_acc,
+                epilogue_base,
+                up_epilogue_base,
+                col_base1,
+                q_epi1,
+                alpha_val1,
+                valid1,
+                4,
+                0,
             )
             if valid1 > Int32(16):
                 self._store_epilogue_m16(
-                    gate_acc, up_acc, epilogue_base, up_epilogue_base,
-                    col_base1, q_epi1, alpha_val1, valid1, 5, 16,
+                    gate_acc,
+                    up_acc,
+                    epilogue_base,
+                    up_epilogue_base,
+                    col_base1,
+                    q_epi1,
+                    alpha_val1,
+                    valid1,
+                    5,
+                    16,
                 )
             if valid1 > Int32(32):
                 self._store_epilogue_m16(
-                    gate_acc, up_acc, epilogue_base, up_epilogue_base,
-                    col_base1, q_epi1, alpha_val1, valid1, 6, 32,
+                    gate_acc,
+                    up_acc,
+                    epilogue_base,
+                    up_epilogue_base,
+                    col_base1,
+                    q_epi1,
+                    alpha_val1,
+                    valid1,
+                    6,
+                    32,
                 )
             if valid1 > Int32(48):
                 self._store_epilogue_m16(
-                    gate_acc, up_acc, epilogue_base, up_epilogue_base,
-                    col_base1, q_epi1, alpha_val1, valid1, 7, 48,
+                    gate_acc,
+                    up_acc,
+                    epilogue_base,
+                    up_epilogue_base,
+                    col_base1,
+                    q_epi1,
+                    alpha_val1,
+                    valid1,
+                    7,
+                    48,
                 )
             _p8_bar_sync(7, 256)
             self._epilogue_h128_quant_single_tile_8warp(
-                intermediate_u32, scale_component, smem_u,
-                warp_u, rows_capacity, intermediate_tiles,
-                tile1 * Int32(64), valid1,
+                intermediate_u32,
+                scale_component,
+                smem_u,
+                warp_u,
+                rows_capacity,
+                intermediate_tiles,
+                tile1 * Int32(64),
+                valid1,
             )
 
     @cute.jit
@@ -3698,9 +5124,9 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
                 routed_m64 = max_m64 - num_e
             max_super = ((routed_m64 + Int32(1)) >> Int32(1)) + num_e
             max_tasks = max_super * intermediate_tiles
-            grid_z = (
-                max_tasks + Int32(self.tasks_per_cta - 1)
-            ) // Int32(self.tasks_per_cta)
+            grid_z = (max_tasks + Int32(self.tasks_per_cta - 1)) // Int32(
+                self.tasks_per_cta
+            )
             if grid_z > Int32(564):
                 grid_z = Int32(564)
             if grid_z < Int32(188):
@@ -3709,8 +5135,7 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
             grid_z = Int32(188)
 
         if cutlass.const_expr(
-            self.mixed_partition_kernel is not None
-            and self.cold_m16_kernel is not None
+            self.mixed_partition_kernel is not None and self.cold_m16_kernel is not None
         ):
             self.mixed_partition_kernel(
                 expert_tile_base,
@@ -3871,18 +5296,13 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
         e_eff = tid
         while e_eff < num_experts:
             b0 = Int32(ld_shared_u32(smem_etb_base + (e_eff << Int32(2))))
-            b1 = Int32(
-                ld_shared_u32(smem_etb_base + ((e_eff + Int32(1)) << Int32(2)))
-            )
+            b1 = Int32(ld_shared_u32(smem_etb_base + ((e_eff + Int32(1)) << Int32(2))))
             nt = b1 - b0
             if cutlass.const_expr(self.cold_m16_kernel is not None):
                 if nt == Int32(1):
-                    if (
-                        task_valid_rows[
-                            (b1 - Int32(1)) * intermediate_tiles
-                        ].to(Int32)
-                        == Int32(0)
-                    ):
+                    if task_valid_rows[(b1 - Int32(1)) * intermediate_tiles].to(
+                        Int32
+                    ) == Int32(0):
                         nt = nt - Int32(1)
             st_shared_u32(smem_eff_base + (e_eff << Int32(2)), Uint32(nt))
             e_eff += Int32(384)
@@ -3919,7 +5339,9 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
                     incl = match
                     for sh in cutlass.range_constexpr(5):
                         off = 1 << sh
-                        prev = cute.arch.shuffle_sync_up(incl, offset=off, mask_and_clamp=0)
+                        prev = cute.arch.shuffle_sync_up(
+                            incl, offset=off, mask_and_clamp=0
+                        )
                         if lane >= Int32(off):
                             incl = incl + prev
                     excl = incl - match
@@ -3967,9 +5389,7 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
                     Uint32(run_acc * intermediate_tiles),
                 )
                 st_shared_u32(meta_init + Int32(36), Uint32(Int32(gdimz)))
-                c_ptr = get_ptr_as_int64(
-                    task_expert, Int64(task_expert.shape[0] - 1)
-                )
+                c_ptr = get_ptr_as_int64(task_expert, Int64(task_expert.shape[0] - 1))
                 st_shared_u32(
                     meta_init + Int32(40),
                     Uint32(Int32(c_ptr & Int64(0xFFFFFFFF))),
@@ -4066,7 +5486,8 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
                 ].to(cutlass.Float32)
                 st_shared_u32(meta_ptr + Int32(48), _p8_f32_as_u32(a_val))
                 if cutlass.const_expr(
-                    bool(self.per_expert_rates) and str(self.trellis_alphabet) == "hybrid"
+                    bool(self.per_expert_rates)
+                    and str(self.trellis_alphabet) == "hybrid"
                 ):
                     rc_e = expert_rate[expert_idx].to(Int32)
                     is_e2m1_u = Int32(0)
@@ -4084,7 +5505,9 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
             if has_rows != Int32(0):
                 valid1_u = cute.arch.make_warp_uniform(
                     Int32(
-                        ld_shared_u32(smem_base + Int32(self.coop_task_meta_offset + 20))
+                        ld_shared_u32(
+                            smem_base + Int32(self.coop_task_meta_offset + 20)
+                        )
                     )
                 )
                 if valid1_u == Int32(0):

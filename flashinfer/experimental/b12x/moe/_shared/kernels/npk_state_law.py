@@ -263,7 +263,9 @@ def packed_decode_npk_to_e4m3x8(
     multiplier = f"{_TRELLIS_MCG:#010x}"
     mask = f"{_TRELLIS_MASK:#010x}"
     or_operand = f"{_TRELLIS_OR:#010x}"
-    tail_ptx = _npk_projection_tail_ptx(_resolve_static_npk_alphabet(alphabet, is_k4=(bits == 4)))
+    tail_ptx = _npk_projection_tail_ptx(
+        _resolve_static_npk_alphabet(alphabet, is_k4=(bits == 4))
+    )
     asm = f"""
         {{
             .reg .b32 w0,w1,w2,w3,w4,w5,w6,w7, lo, hi, M;
@@ -321,9 +323,7 @@ def packed_decode_npk_to_e4m3x8(
 
 
 @dsl_user_op
-def packed_decode_npk_pair_to_e4m3x8(
-    win, alphabet: str = "e4m3", *, loc=None, ip=None
-):
+def packed_decode_npk_pair_to_e4m3x8(win, alphabet: str = "e4m3", *, loc=None, ip=None):
     """Decode one 31-bit pair-rate window to two packed E4M3x4 words.
 
     ``win`` ends at the lane's final state. Its four states are five bits
@@ -334,7 +334,9 @@ def packed_decode_npk_pair_to_e4m3x8(
     multiplier = f"{_TRELLIS_MCG:#010x}"
     mask = f"{_TRELLIS_MASK:#010x}"
     or_operand = f"{_TRELLIS_OR:#010x}"
-    tail_ptx = _npk_projection_tail_ptx(_resolve_static_npk_alphabet(alphabet, is_k4=False))
+    tail_ptx = _npk_projection_tail_ptx(
+        _resolve_static_npk_alphabet(alphabet, is_k4=False)
+    )
     asm = f"""
         {{
             .reg .b32 w0,w1,w2,w3,w4,w5,w6,w7, lo, hi, M, A, C;
@@ -605,10 +607,14 @@ def npk_pair_words_both_4rate(
 
     a0 = Uint32(ld_shared_u32(smem_base + ((base0_u32 + ia) << Int32(2))))
     b0 = Uint32(ld_shared_u32(smem_base + ((base0_u32 + ib) << Int32(2))))
-    e0_lo, e0_hi = packed_decode_npk_4rate_to_e4m3x8(a0, b0, s2, rate_code, str(alphabet))
+    e0_lo, e0_hi = packed_decode_npk_4rate_to_e4m3x8(
+        a0, b0, s2, rate_code, str(alphabet)
+    )
     a1 = Uint32(ld_shared_u32(smem_base + ((base1_u32 + ia) << Int32(2))))
     b1 = Uint32(ld_shared_u32(smem_base + ((base1_u32 + ib) << Int32(2))))
-    e1_lo, e1_hi = packed_decode_npk_4rate_to_e4m3x8(a1, b1, s2, rate_code, str(alphabet))
+    e1_lo, e1_hi = packed_decode_npk_4rate_to_e4m3x8(
+        a1, b1, s2, rate_code, str(alphabet)
+    )
     c = lane & Int32(3)
     own_lo, own_hi, send_lo, send_hi = e0_lo, e0_hi, e1_lo, e1_hi
     if c >= Int32(2):

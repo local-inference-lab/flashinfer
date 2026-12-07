@@ -1110,7 +1110,9 @@ class CsfInlineReader:
                 + source_expert.to(Int64) * Int64(self.plane.storage.code_bytes)
                 + row_group.to(Int64)
                 * Int64(128 * self.plane.columns * self.plane.storage.bits // 8)
-                + (column_group * nr).to(Int64) * Int64(self.plane.storage.bits) // Int64(2)
+                + (column_group * nr).to(Int64)
+                * Int64(self.plane.storage.bits)
+                // Int64(2)
             )
         bases = Int64(self.plane.storage.bases) + (
             source_expert * Int32(self.plane.storage.rows) + row_group * Int32(128)
@@ -1233,10 +1235,9 @@ class CsfInlineReader:
                         )
                         >> ((v & Int32(3)) << Int32(3)).to(Uint32)
                     ) & Uint32(255)
-            code_u16 = (
-                ld_shared_u32(address + ((lane >> Int32(1)) << Int32(2)))
-                >> ((lane & Int32(1)) << Int32(4)).to(Uint32)
-            )
+            code_u16 = ld_shared_u32(address + ((lane >> Int32(1)) << Int32(2))) >> (
+                (lane & Int32(1)) << Int32(4)
+            ).to(Uint32)
             bw = (
                 base_word
                 if cutlass.const_expr(base_word is not None)
@@ -1344,13 +1345,17 @@ class CsfInlineReader:
                     )
                     if cutlass.const_expr(self.plane.destination == 0):
                         base = byte_perm(
-                            row_base_word, row_base_word, (row % Int32(4)) * Int32(0x1111)
+                            row_base_word,
+                            row_base_word,
+                            (row % Int32(4)) * Int32(0x1111),
                         )
                         if nc == Int32(2):
                             offsets &= Uint32(0x00000F0F)
                     elif nc == Int32(4):
                         base = byte_perm(
-                            row_base_word, row_base_word, (row % Int32(4)) * Int32(0x1111)
+                            row_base_word,
+                            row_base_word,
+                            (row % Int32(4)) * Int32(0x1111),
                         )
                     else:
                         pair = row_base_word >> ((row % Int32(4)) * Int32(8)).to(Uint32)

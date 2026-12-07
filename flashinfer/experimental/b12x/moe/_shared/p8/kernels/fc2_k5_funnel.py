@@ -191,9 +191,7 @@ class P8SmallMPhase2Kernel(P8W4A8MaterializedPhase2Kernel):
         if rate != TRELLIS_RATE_P25 and not (
             rate.operands_per_symbol == 1 and rate.symbol_bits in (2, 3, 4, 5)
         ):
-            raise ValueError(
-                "P8 small-M FC2 supports K2, K3, K4, K5 or p25 streams"
-            )
+            raise ValueError("P8 small-M FC2 supports K2, K3, K4, K5 or p25 streams")
         if (
             bool(per_expert_rates)
             and rate.operands_per_symbol == 1
@@ -332,7 +330,9 @@ class P8SmallMPhase2Kernel(P8W4A8MaterializedPhase2Kernel):
     ) -> cutlass.Float32:
         """Apply shared down svh after output H128 and before route sum."""
 
-        down_svh_base = Int32(self.p8_hidden + self.p8_experts * 3 * self.p8_intermediate)
+        down_svh_base = Int32(
+            self.p8_hidden + self.p8_experts * 3 * self.p8_intermediate
+        )
         return value * scale_component[down_svh_base + output_col].to(cutlass.Float32)
 
     @cute.jit
@@ -417,9 +417,7 @@ class P8SmallMPhase2Kernel(P8W4A8MaterializedPhase2Kernel):
                         + (vec << Int32(2))
                     )
                     cp_async4_shared_global(
-                        a_base
-                        + (r16 << Int32(7))
-                        + ((vec ^ row) << Int32(4)),
+                        a_base + (r16 << Int32(7)) + ((vec ^ row) << Int32(4)),
                         get_ptr_as_int64(intermediate_u32, src_word),
                     )
                 if tid < Int32(16):
@@ -445,9 +443,7 @@ class P8SmallMPhase2Kernel(P8W4A8MaterializedPhase2Kernel):
                             + (vec << Int32(2))
                         )
                         cp_async4_shared_global(
-                            a_base
-                            + (row << Int32(7))
-                            + ((vec ^ row) << Int32(4)),
+                            a_base + (row << Int32(7)) + ((vec ^ row) << Int32(4)),
                             get_ptr_as_int64(intermediate_u32, src_word),
                         )
                 elif cutlass.const_expr(getattr(self, "p8_dx2_rowpack", False)):
@@ -941,8 +937,7 @@ class P8SmallMPhase2Kernel(P8W4A8MaterializedPhase2Kernel):
             if cutlass.const_expr(self.csf_inline and not use_compact_1bit):
                 if warp_idx == Int32(0):
                     down_grp = (
-                        output_tile
-                        * Int32(self.csf_reader.plane.storage.column_groups)
+                        output_tile * Int32(self.csf_reader.plane.storage.column_groups)
                         + intermediate_slice
                     )
                     self.csf_reader.expand_compressed(
@@ -992,18 +987,10 @@ class P8SmallMPhase2Kernel(P8W4A8MaterializedPhase2Kernel):
                 sfb0_1 = sfb_words[2]
                 sfb1_1 = sfb_words[3]
             elif cutlass.const_expr(self.trellis_scaled):
-                sfb0_0 = ld_shared_u32(
-                    sfb_base + ((n8_00 * Int32(8) + q) << Int32(2))
-                )
-                sfb1_0 = ld_shared_u32(
-                    sfb_base + ((n8_01 * Int32(8) + q) << Int32(2))
-                )
-                sfb0_1 = ld_shared_u32(
-                    sfb_base + ((n8_10 * Int32(8) + q) << Int32(2))
-                )
-                sfb1_1 = ld_shared_u32(
-                    sfb_base + ((n8_11 * Int32(8) + q) << Int32(2))
-                )
+                sfb0_0 = ld_shared_u32(sfb_base + ((n8_00 * Int32(8) + q) << Int32(2)))
+                sfb1_0 = ld_shared_u32(sfb_base + ((n8_01 * Int32(8) + q) << Int32(2)))
+                sfb0_1 = ld_shared_u32(sfb_base + ((n8_10 * Int32(8) + q) << Int32(2)))
+                sfb1_1 = ld_shared_u32(sfb_base + ((n8_11 * Int32(8) + q) << Int32(2)))
             for kb in cutlass.range_constexpr(4):
                 u_phys = Int32(kb * 2) + (c >> Int32(1))
                 a_lo = a_base + (u_phys << Int32(4)) + ((c & Int32(1)) << Int32(3))
@@ -1057,14 +1044,38 @@ class P8SmallMPhase2Kernel(P8W4A8MaterializedPhase2Kernel):
                     )
                     f00 = facc[0][0]
                     d0, d1, d2, d3 = mxfp8_mma_m16n8k32_f32_e2m1(
-                        f00[0], f00[1], f00[2], f00[3],
-                        a0, a1, a2, a3, d_lo0, d_lo1, asc0, sfb0_0, bid_a=kb, bid_b=kb,
+                        f00[0],
+                        f00[1],
+                        f00[2],
+                        f00[3],
+                        a0,
+                        a1,
+                        a2,
+                        a3,
+                        d_lo0,
+                        d_lo1,
+                        asc0,
+                        sfb0_0,
+                        bid_a=kb,
+                        bid_b=kb,
                     )
                     f00[0], f00[1], f00[2], f00[3] = d0, d1, d2, d3
                     f01 = facc[0][1]
                     d0, d1, d2, d3 = mxfp8_mma_m16n8k32_f32_e2m1(
-                        f01[0], f01[1], f01[2], f01[3],
-                        a0, a1, a2, a3, d_hi0, d_hi1, asc0, sfb1_0, bid_a=kb, bid_b=kb,
+                        f01[0],
+                        f01[1],
+                        f01[2],
+                        f01[3],
+                        a0,
+                        a1,
+                        a2,
+                        a3,
+                        d_hi0,
+                        d_hi1,
+                        asc0,
+                        sfb1_0,
+                        bid_a=kb,
+                        bid_b=kb,
                     )
                     f01[0], f01[1], f01[2], f01[3] = d0, d1, d2, d3
                     d_lo0_1, d_lo1_1, d_hi0_1, d_hi1_1 = (
@@ -1082,14 +1093,38 @@ class P8SmallMPhase2Kernel(P8W4A8MaterializedPhase2Kernel):
                     )
                     f10 = facc[0][2]
                     d0, d1, d2, d3 = mxfp8_mma_m16n8k32_f32_e2m1(
-                        f10[0], f10[1], f10[2], f10[3],
-                        a0, a1, a2, a3, d_lo0_1, d_lo1_1, asc0, sfb0_1, bid_a=kb, bid_b=kb,
+                        f10[0],
+                        f10[1],
+                        f10[2],
+                        f10[3],
+                        a0,
+                        a1,
+                        a2,
+                        a3,
+                        d_lo0_1,
+                        d_lo1_1,
+                        asc0,
+                        sfb0_1,
+                        bid_a=kb,
+                        bid_b=kb,
                     )
                     f10[0], f10[1], f10[2], f10[3] = d0, d1, d2, d3
                     f11 = facc[0][3]
                     d0, d1, d2, d3 = mxfp8_mma_m16n8k32_f32_e2m1(
-                        f11[0], f11[1], f11[2], f11[3],
-                        a0, a1, a2, a3, d_hi0_1, d_hi1_1, asc0, sfb1_1, bid_a=kb, bid_b=kb,
+                        f11[0],
+                        f11[1],
+                        f11[2],
+                        f11[3],
+                        a0,
+                        a1,
+                        a2,
+                        a3,
+                        d_hi0_1,
+                        d_hi1_1,
+                        asc0,
+                        sfb1_1,
+                        bid_a=kb,
+                        bid_b=kb,
                     )
                     f11[0], f11[1], f11[2], f11[3] = d0, d1, d2, d3
                 else:
@@ -1109,14 +1144,38 @@ class P8SmallMPhase2Kernel(P8W4A8MaterializedPhase2Kernel):
                     )
                     f00 = facc[0][0]
                     d0, d1, d2, d3 = mxfp8_mma_m16n8k32_f32_e4m3(
-                        f00[0], f00[1], f00[2], f00[3],
-                        a0, a1, a2, a3, d_lo0, d_lo1, asc0, sfb0_0, bid_a=kb, bid_b=kb,
+                        f00[0],
+                        f00[1],
+                        f00[2],
+                        f00[3],
+                        a0,
+                        a1,
+                        a2,
+                        a3,
+                        d_lo0,
+                        d_lo1,
+                        asc0,
+                        sfb0_0,
+                        bid_a=kb,
+                        bid_b=kb,
                     )
                     f00[0], f00[1], f00[2], f00[3] = d0, d1, d2, d3
                     f01 = facc[0][1]
                     d0, d1, d2, d3 = mxfp8_mma_m16n8k32_f32_e4m3(
-                        f01[0], f01[1], f01[2], f01[3],
-                        a0, a1, a2, a3, d_hi0, d_hi1, asc0, sfb1_0, bid_a=kb, bid_b=kb,
+                        f01[0],
+                        f01[1],
+                        f01[2],
+                        f01[3],
+                        a0,
+                        a1,
+                        a2,
+                        a3,
+                        d_hi0,
+                        d_hi1,
+                        asc0,
+                        sfb1_0,
+                        bid_a=kb,
+                        bid_b=kb,
                     )
                     f01[0], f01[1], f01[2], f01[3] = d0, d1, d2, d3
                     d_lo0_1, d_lo1_1, d_hi0_1, d_hi1_1 = (
@@ -1135,14 +1194,38 @@ class P8SmallMPhase2Kernel(P8W4A8MaterializedPhase2Kernel):
                     )
                     f10 = facc[0][2]
                     d0, d1, d2, d3 = mxfp8_mma_m16n8k32_f32_e4m3(
-                        f10[0], f10[1], f10[2], f10[3],
-                        a0, a1, a2, a3, d_lo0_1, d_lo1_1, asc0, sfb0_1, bid_a=kb, bid_b=kb,
+                        f10[0],
+                        f10[1],
+                        f10[2],
+                        f10[3],
+                        a0,
+                        a1,
+                        a2,
+                        a3,
+                        d_lo0_1,
+                        d_lo1_1,
+                        asc0,
+                        sfb0_1,
+                        bid_a=kb,
+                        bid_b=kb,
                     )
                     f10[0], f10[1], f10[2], f10[3] = d0, d1, d2, d3
                     f11 = facc[0][3]
                     d0, d1, d2, d3 = mxfp8_mma_m16n8k32_f32_e4m3(
-                        f11[0], f11[1], f11[2], f11[3],
-                        a0, a1, a2, a3, d_hi0_1, d_hi1_1, asc0, sfb1_1, bid_a=kb, bid_b=kb,
+                        f11[0],
+                        f11[1],
+                        f11[2],
+                        f11[3],
+                        a0,
+                        a1,
+                        a2,
+                        a3,
+                        d_hi0_1,
+                        d_hi1_1,
+                        asc0,
+                        sfb1_1,
+                        bid_a=kb,
+                        bid_b=kb,
                     )
                     f11[0], f11[1], f11[2], f11[3] = d0, d1, d2, d3
             if cutlass.const_expr(eff_stages == 3):
@@ -1329,7 +1412,9 @@ class P8SmallMPhase2Kernel(P8W4A8MaterializedPhase2Kernel):
                     tr_ia, tr_ib, tr_s2 = trellis128_pair_lane_geom(lane, 0, 4)
                 else:
                     staged_tile_u32 = Int32(self.trellis_tile_u32)
-                    tr_ia, tr_ib, tr_s2 = _w4a8_trellis_lane_geom(lane, self.trellis_bits)
+                    tr_ia, tr_ib, tr_s2 = _w4a8_trellis_lane_geom(
+                        lane, self.trellis_bits
+                    )
                 trellis_lut_addr = Int64(smem_base + Int32(self.trellis_lut_offset))
                 if cutlass.const_expr(self.trellis_direct_lut):
                     trellis_lut_addr = trellis_lut.iterator.toint()
@@ -1414,7 +1499,9 @@ class P8SmallMPhase2Kernel(P8W4A8MaterializedPhase2Kernel):
                     dx2_asc = cute.make_rmem_tensor((self.mma_m_blocks,), Uint32)
                     for blk in cutlass.range_constexpr(self.mma_m_blocks):
                         sf_row = Int32(blk * 16) + q + ((lane & Int32(1)) << Int32(3))
-                        dx2_asc[blk] = ld_shared_u32(dx2_sfa_base + (sf_row << Int32(2)))
+                        dx2_asc[blk] = ld_shared_u32(
+                            dx2_sfa_base + (sf_row << Int32(2))
+                        )
 
                 for kb in cutlass.range_constexpr(4):
                     u_phys = (Int32(kb * 2) + (c >> Int32(1))) ^ q
@@ -1466,16 +1553,18 @@ class P8SmallMPhase2Kernel(P8W4A8MaterializedPhase2Kernel):
                                     + tr_n16 * task_tile_u32
                                 )
                                 base1 = tr_b0 + row_stride_u32
-                                d_lo0, d_lo1, d_hi0, d_hi1 = w4a8_trellis_task_pair_words(
-                                    b_base,
-                                    lane,
-                                    tr_b0,
-                                    base1,
-                                    tr_ia,
-                                    tr_ib,
-                                    tr_s2,
-                                    rate_code,
-                                    alphabet=self.trellis_alphabet,
+                                d_lo0, d_lo1, d_hi0, d_hi1 = (
+                                    w4a8_trellis_task_pair_words(
+                                        b_base,
+                                        lane,
+                                        tr_b0,
+                                        base1,
+                                        tr_ia,
+                                        tr_ib,
+                                        tr_s2,
+                                        rate_code,
+                                        alphabet=self.trellis_alphabet,
+                                    )
                                 )
                             else:
                                 tr_b0 = (Int32(kb * 16) + tr_n16) * staged_tile_u32
@@ -1551,10 +1640,12 @@ class P8SmallMPhase2Kernel(P8W4A8MaterializedPhase2Kernel):
                 if cutlass.const_expr(not self.scale_sandwich):
                     # Preserve the identity serving boundary exactly:
                     # BF16(down_scale * slice_dot), route weight, ordered BF16 sum.
-                    down_scale = down_alpha[expert_idx].to(cutlass.Float32) * global_scale[
-                        expert_idx
-                    ].to(cutlass.Float32)
-                    weight = token_weights[source_m_tile * Int32(16)].to(cutlass.Float32)
+                    down_scale = down_alpha[expert_idx].to(
+                        cutlass.Float32
+                    ) * global_scale[expert_idx].to(cutlass.Float32)
+                    weight = token_weights[source_m_tile * Int32(16)].to(
+                        cutlass.Float32
+                    )
                     col_base = (
                         output_tile * Int32(128) + warp_idx * Int32(32) + c * Int32(2)
                     )
@@ -1568,7 +1659,9 @@ class P8SmallMPhase2Kernel(P8W4A8MaterializedPhase2Kernel):
                                 previous = cutlass.Float32(0.0)
                                 if intermediate_slice > Int32(0):
                                     previous = cutlass.Float32(
-                                        scatter_output[source_m_tile, col + Int32(element)]
+                                        scatter_output[
+                                            source_m_tile, col + Int32(element)
+                                        ]
                                     )
                                 weighted = weight * partial
                                 scatter_output[source_m_tile, col + Int32(element)] = (
@@ -1608,9 +1701,7 @@ class P8SmallMPhase2Kernel(P8W4A8MaterializedPhase2Kernel):
                                 down_scale * fragment[1],
                             ),
                         )
-                    if cutlass.const_expr(
-                        not getattr(self, "p8_dx2_rowpack", False)
-                    ):
+                    if cutlass.const_expr(not getattr(self, "p8_dx2_rowpack", False)):
                         if row_hi < valid_rows:
                             st_shared_u32(
                                 physical_base
@@ -1651,7 +1742,8 @@ class P8SmallMPhase2Kernel(P8W4A8MaterializedPhase2Kernel):
                     if getattr(self, "p8_grouped_1plane", False)
                     else (
                         2
-                        if getattr(self, "p8_grouped_rp2", False) and self.num_warps == 4
+                        if getattr(self, "p8_grouped_rp2", False)
+                        and self.num_warps == 4
                         else self.owned_row_groups
                     )
                 )
@@ -1659,14 +1751,18 @@ class P8SmallMPhase2Kernel(P8W4A8MaterializedPhase2Kernel):
                     hrow = warp_idx + Int32(row_group * self.num_warps)
                     if hrow < valid_rows:
                         hcol = lane * Int32(4)
-                        addr = physical_base + (hrow * Int32(self.tile_n) + hcol) * Int32(2)
+                        addr = physical_base + (
+                            hrow * Int32(self.tile_n) + hcol
+                        ) * Int32(2)
                         h0 = _p8_ld_shared_f16_to_f32(addr)
                         h1 = _p8_ld_shared_f16_to_f32(addr + Int32(2))
                         h2 = _p8_ld_shared_f16_to_f32(addr + Int32(4))
                         h3 = _p8_ld_shared_f16_to_f32(addr + Int32(6))
                         h0, h1, h2, h3 = _w4a8_had128_quad(h0, h1, h2, h3, lane)
                         output_col = output_tile * Int32(128) + hcol
-                        h0 = self._scale_down_after_h128(h0, scale_component, output_col)
+                        h0 = self._scale_down_after_h128(
+                            h0, scale_component, output_col
+                        )
                         h1 = self._scale_down_after_h128(
                             h1, scale_component, output_col + Int32(1)
                         )
@@ -1837,9 +1933,9 @@ class P8SmallMPhase2Kernel(P8W4A8MaterializedPhase2Kernel):
                                 out_row = token_map[
                                     source_tile * Int32(self.source_tile_m) + r_idx
                                 ].to(Int32)
-                                scatter_u32[
-                                    out_row, output_tile * Int32(64) + tid
-                                ] = Uint32(0)
+                                scatter_u32[out_row, output_tile * Int32(64) + tid] = (
+                                    Uint32(0)
+                                )
                                 r_idx += Int32(1)
                     else:
                         r_idx = Int32(0)
@@ -1858,9 +1954,7 @@ class P8SmallMPhase2Kernel(P8W4A8MaterializedPhase2Kernel):
                             getattr(self, "p8_cold_m16_from_m64", False)
                         ):
                             next_t = Int32(gdimz) + atomic_add_global_i32(
-                                get_ptr_as_int64(
-                                    task_valid_rows, max_tasks - Int32(3)
-                                ),
+                                get_ptr_as_int64(task_valid_rows, max_tasks - Int32(3)),
                                 Int32(1),
                             )
                         else:

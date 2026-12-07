@@ -1092,7 +1092,9 @@ def validate_trellismx_tensors(
     has_plain = any(name in tensors for name in PLAIN_SCALE_NAMES)
     has_csf = any(name in tensors for name in CSF_SCALE_NAMES)
     has_row_base_csf = any(name in tensors for name in ROW_BASE_CSF_NAMES)
-    scale_family_count = sum(bool(flag) for flag in (has_plain, has_csf, has_row_base_csf))
+    scale_family_count = sum(
+        bool(flag) for flag in (has_plain, has_csf, has_row_base_csf)
+    )
     if scale_family_count > 1:
         raise ValueError(
             "TrellisMX sidecar carries both plain and CSF weight scales; a "
@@ -1129,7 +1131,10 @@ def validate_trellismx_tensors(
                     f"TrellisMX sidecar is missing row-base CSF tensor {name!r}"
                 )
         _require(
-            tensors, "w13_scale_csf_base", dtype=torch.uint8, shape=(experts * 2 * local,)
+            tensors,
+            "w13_scale_csf_base",
+            dtype=torch.uint8,
+            shape=(experts * 2 * local,),
         )
         _require(
             tensors,

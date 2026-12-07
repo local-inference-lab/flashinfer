@@ -160,9 +160,7 @@ class P8H128NarrowFC1Kernel(P8W4A8MaterializedPhase1Kernel):
         else:
             rate = TrellisRateDescriptor.scalar(trellis_bits)
         if rate != TRELLIS_RATE_P25 and rate.symbol_bits not in (3, 4, 5):
-            raise ValueError(
-                "P8 direct FC1 supports K3, K4, K5 or p25 streams"
-            )
+            raise ValueError("P8 direct FC1 supports K3, K4, K5 or p25 streams")
         self.trellis_rate = rate
         self.trellis_symbol_bits = rate.symbol_bits
         self.trellis_operands_per_symbol = rate.operands_per_symbol
@@ -542,9 +540,7 @@ class P8H128NarrowFC1Kernel(P8W4A8MaterializedPhase1Kernel):
                         4,
                     )
             if cutlass.const_expr(self.trellis_scaled):
-                if cutlass.const_expr(
-                    getattr(self, "per_expert_rates", False)
-                ):
+                if cutlass.const_expr(getattr(self, "per_expert_rates", False)):
                     self._stage_owned_sfb(
                         w13_sfb_rp,
                         gate_sfb_base,
@@ -625,9 +621,10 @@ class P8H128NarrowFC1Kernel(P8W4A8MaterializedPhase1Kernel):
             idx = tid + Int32(i * self.threads_per_cta)
             if idx < Int32((1 if self.p8_broadcast_a else self.tile_m) * 4):
                 row = idx >> Int32(2)
-                if cutlass.const_expr(
-                    self.p8_broadcast_a or self.mma_m_blocks != 2
-                ) or row < valid_rows:
+                if (
+                    cutlass.const_expr(self.p8_broadcast_a or self.mma_m_blocks != 2)
+                    or row < valid_rows
+                ):
                     vec = idx & Int32(3)
                     tok = cached_payload_tokens[i]
                     physical_vec = vec ^ (row & Int32(7))
@@ -646,9 +643,10 @@ class P8H128NarrowFC1Kernel(P8W4A8MaterializedPhase1Kernel):
                         get_ptr_as_int64(packed_a_u32, src_word),
                     )
         if tid < Int32(1 if self.p8_broadcast_a else self.tile_m):
-            if cutlass.const_expr(
-                self.p8_broadcast_a or self.mma_m_blocks != 2
-            ) or tid < valid_rows:
+            if (
+                cutlass.const_expr(self.p8_broadcast_a or self.mma_m_blocks != 2)
+                or tid < valid_rows
+            ):
                 tok = cached_scale_token
                 sf_src = tok * input_k128_tiles * Int32(4) + (
                     k64_slice >> Int32(1)
@@ -660,10 +658,9 @@ class P8H128NarrowFC1Kernel(P8W4A8MaterializedPhase1Kernel):
         up_packed_half = output_tile & Int32(1)
         gate_packed_half = (output_tile + intermediate_tiles) & Int32(1)
         tr_k16_stride = intermediate_tiles * Int32(8 * int(rate_tile_u32))
-        slice_off = (
-            Int64(k64_slice * Int32(4)) * Int64(tr_k16_stride)
-            + Int64(output_tile) * Int64(8 * int(rate_tile_u32))
-        )
+        slice_off = Int64(k64_slice * Int32(4)) * Int64(tr_k16_stride) + Int64(
+            output_tile
+        ) * Int64(8 * int(rate_tile_u32))
         w4a8_stage_trellis_b_tile_fixed_rate(
             w13_rp,
             gate_b_base,
@@ -858,7 +855,9 @@ class P8H128NarrowFC1Kernel(P8W4A8MaterializedPhase1Kernel):
             scale_shift = Uint32(k64_slice & Int32(1)) * Uint32(16)
             asc = cute.make_rmem_tensor((self.mma_m_blocks,), Uint32)
             for blk in cutlass.range_constexpr(self.mma_m_blocks):
-                if cutlass.const_expr(blk == 0 or self.mma_m_blocks != 2) or valid_rows > Int32(blk * 16):
+                if cutlass.const_expr(
+                    blk == 0 or self.mma_m_blocks != 2
+                ) or valid_rows > Int32(blk * 16):
                     sf_row = Int32(blk * 16) + q + ((lane & Int32(1)) << Int32(3))
                     if cutlass.const_expr(self.p8_broadcast_a):
                         sf_row = Int32(0)
@@ -875,7 +874,9 @@ class P8H128NarrowFC1Kernel(P8W4A8MaterializedPhase1Kernel):
                     u_phys = Int32(kb * 2) + (c >> Int32(1))
                 a_frag = cute.make_rmem_tensor((self.mma_m_blocks, 4), Uint32)
                 for blk in cutlass.range_constexpr(self.mma_m_blocks):
-                    if cutlass.const_expr(blk == 0 or self.mma_m_blocks != 2) or valid_rows > Int32(blk * 16):
+                    if cutlass.const_expr(
+                        blk == 0 or self.mma_m_blocks != 2
+                    ) or valid_rows > Int32(blk * 16):
                         a_lo = (
                             a_base
                             + Int32(blk * 16 * 128)
@@ -955,7 +956,9 @@ class P8H128NarrowFC1Kernel(P8W4A8MaterializedPhase1Kernel):
                         )
                     )
                     for blk in cutlass.range_constexpr(self.mma_m_blocks):
-                        if cutlass.const_expr(blk == 0 or self.mma_m_blocks != 2) or valid_rows > Int32(blk * 16):
+                        if cutlass.const_expr(
+                            blk == 0 or self.mma_m_blocks != 2
+                        ) or valid_rows > Int32(blk * 16):
                             gf0 = gate_acc[blk][th * 2]
                             g0, g1, g2, g3 = mxfp8_mma_m16n8k32_f32_e4m3(
                                 gf0[0],
@@ -1013,7 +1016,9 @@ class P8H128NarrowFC1Kernel(P8W4A8MaterializedPhase1Kernel):
                         )
                     )
                     for blk in cutlass.range_constexpr(self.mma_m_blocks):
-                        if cutlass.const_expr(blk == 0 or self.mma_m_blocks != 2) or valid_rows > Int32(blk * 16):
+                        if cutlass.const_expr(
+                            blk == 0 or self.mma_m_blocks != 2
+                        ) or valid_rows > Int32(blk * 16):
                             uf0 = up_acc[blk][th * 2]
                             u0, u1, u2, u3 = mxfp8_mma_m16n8k32_f32_e4m3(
                                 uf0[0],
@@ -1137,9 +1142,7 @@ class P8H128NarrowFC1Kernel(P8W4A8MaterializedPhase1Kernel):
                 task_up_base = expert_base[gate_table_index + Int32(1)].to(Int32)
             else:
                 staged_tile_u32 = Int32(self.trellis_tile_u32)
-                tr_ia, tr_ib, tr_s2 = _w4a8_trellis_lane_geom(
-                    lane, self.trellis_bits
-                )
+                tr_ia, tr_ib, tr_s2 = _w4a8_trellis_lane_geom(lane, self.trellis_bits)
             tr_n16_count = intermediate_tiles * Int32(8)
             prefetch_slice_stride = tr_n16_count * task_tile_u32
             trellis_lut_addr = Int64(smem_base + Int32(self.trellis_lut_offset))
@@ -1401,8 +1404,7 @@ class P8H128NarrowFC1Kernel(P8W4A8MaterializedPhase1Kernel):
                         + Int32(next_slice * Int32(4)) * prefetch_slice_stride,
                         task_gate_sfb_base
                         + Int32((next_slice >> Int32(1)) * Int32(256)),
-                        task_up_sfb_base
-                        + Int32((next_slice >> Int32(1)) * Int32(256)),
+                        task_up_sfb_base + Int32((next_slice >> Int32(1)) * Int32(256)),
                     )
                 cute.arch.cp_async_commit_group()
                 cute.arch.cp_async_wait_group(self.p8_pipeline_stages - 1)
@@ -1671,7 +1673,9 @@ class P8H128NarrowFC1Kernel(P8W4A8MaterializedPhase1Kernel):
                 row_lo = Int32(blk * 16) + q
                 row_hi = row_lo + Int32(8)
                 if cutlass.const_expr(self.scale_sandwich):
-                    if cutlass.const_expr(blk == 0 or self.mma_m_blocks != 2) or valid_rows > Int32(blk * 16):
+                    if cutlass.const_expr(
+                        blk == 0 or self.mma_m_blocks != 2
+                    ) or valid_rows > Int32(blk * 16):
                         st_shared_u32(
                             epilogue_base
                             + (row_lo * projection_row_stride + col) * Int32(2),
@@ -2348,7 +2352,9 @@ class P8H128FC1Kernel(P8H128NarrowFC1Kernel):
     ) -> cutlass.Float32:
         # Packed scales occupy H + E*3I + H FP16 elements. Fixed signs are
         # shared by every expert on this TP rank and occupy pre[2I]|post[I].
-        sign_base = Int32(self.p8_hidden + self.p8_experts * 3 * self.p8_intermediate + self.p8_hidden)
+        sign_base = Int32(
+            self.p8_hidden + self.p8_experts * 3 * self.p8_intermediate + self.p8_hidden
+        )
         return scale_component[sign_base + sign_idx].to(cutlass.Float32)
 
     @cute.jit

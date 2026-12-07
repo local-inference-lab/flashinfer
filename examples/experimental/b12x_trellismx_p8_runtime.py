@@ -368,10 +368,12 @@ def main() -> None:
                     fused_moe.run(binding=binding)
                 torch.cuda.synchronize()
                 starts = [
-                    torch.cuda.Event(enable_timing=True) for _ in range(args.bench_iters)
+                    torch.cuda.Event(enable_timing=True)
+                    for _ in range(args.bench_iters)
                 ]
                 ends = [
-                    torch.cuda.Event(enable_timing=True) for _ in range(args.bench_iters)
+                    torch.cuda.Event(enable_timing=True)
+                    for _ in range(args.bench_iters)
                 ]
                 for idx in range(args.bench_iters):
                     starts[idx].record()

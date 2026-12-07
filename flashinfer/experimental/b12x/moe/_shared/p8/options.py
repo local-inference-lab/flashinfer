@@ -110,7 +110,8 @@ def _allowed_types(annotation: object) -> tuple[type, ...]:
 
 
 _OPTION_FIELD_TYPES: dict[str, tuple[type, ...]] = {
-    name: _allowed_types(hint) for name, hint in get_type_hints(P8RuntimeOptions).items()
+    name: _allowed_types(hint)
+    for name, hint in get_type_hints(P8RuntimeOptions).items()
 }
 
 

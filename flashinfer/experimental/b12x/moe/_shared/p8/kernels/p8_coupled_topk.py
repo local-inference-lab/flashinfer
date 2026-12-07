@@ -304,9 +304,7 @@ class P8CoupledTopKSumKernel:
     ):
         routes = cute.make_tensor(
             route_ptr,
-            cute.make_layout(
-                (Int64(active_m) * Int64(self.topk * 512),), stride=(1,)
-            ),
+            cute.make_layout((Int64(active_m) * Int64(self.topk * 512),), stride=(1,)),
         )
         weights = cute.make_tensor(
             weight_ptr,
@@ -347,7 +345,11 @@ class P8CoupledTopKSumKernel:
         scale_component = cute.make_tensor(
             scale_component_ptr,
             cute.make_layout(
-                (Int64(self.hidden) + Int64(self.experts * 3) * Int64(p8_intermediate) + Int64(self.hidden),),
+                (
+                    Int64(self.hidden)
+                    + Int64(self.experts * 3) * Int64(p8_intermediate)
+                    + Int64(self.hidden),
+                ),
                 stride=(1,),
             ),
         )
@@ -389,7 +391,11 @@ class P8CoupledTopKSumKernel:
         scale_component = cute.make_tensor(
             scale_component_ptr,
             cute.make_layout(
-                (Int64(self.hidden) + Int64(self.experts * 3) * Int64(p8_intermediate) + Int64(self.hidden),),
+                (
+                    Int64(self.hidden)
+                    + Int64(self.experts * 3) * Int64(p8_intermediate)
+                    + Int64(self.hidden),
+                ),
                 stride=(1,),
             ),
         )
@@ -433,8 +439,12 @@ class P8CoupledTopKSumKernel:
         c4_bytes = lane << Int32(4)
         x0_0, x0_1, x0_2, x0_3 = _p8_ld_shared_v4_f32(smem_base + c4_bytes)
         x1_0, x1_1, x1_2, x1_3 = _p8_ld_shared_v4_f32(smem_base + Int32(512) + c4_bytes)
-        x2_0, x2_1, x2_2, x2_3 = _p8_ld_shared_v4_f32(smem_base + Int32(1024) + c4_bytes)
-        x3_0, x3_1, x3_2, x3_3 = _p8_ld_shared_v4_f32(smem_base + Int32(1536) + c4_bytes)
+        x2_0, x2_1, x2_2, x2_3 = _p8_ld_shared_v4_f32(
+            smem_base + Int32(1024) + c4_bytes
+        )
+        x3_0, x3_1, x3_2, x3_3 = _p8_ld_shared_v4_f32(
+            smem_base + Int32(1536) + c4_bytes
+        )
 
         half = cutlass.Float32(0.5)
         y0 = half * (x0_0 + x1_0 + x2_0 + x3_0)
@@ -459,9 +469,8 @@ class P8CoupledTopKSumKernel:
 
         u01 = pack_f32x2_to_bfloat2(y0, y1)
         u23 = pack_f32x2_to_bfloat2(y2, y3)
-        out_elem = (
-            Int64(token) * Int64(self.hidden)
-            + Int64(out_block_col + warp * Int32(128) + (lane << Int32(2)))
+        out_elem = Int64(token) * Int64(self.hidden) + Int64(
+            out_block_col + warp * Int32(128) + (lane << Int32(2))
         )
         _p8_st_global_v2_u32(get_ptr_as_int64(output, out_elem), u01, u23)
 
@@ -494,12 +503,24 @@ class P8CoupledTopKSumKernel:
             w4, w5, w6, w7 = _p8_ld_global_nc_v4_f32(w_ptr + Int64(16))
             r0_0, r0_1, r0_2, r0_3 = _p8_ld_global_cs_v4_f32(r_ptr0)
             r1_0, r1_1, r1_2, r1_3 = _p8_ld_global_cs_v4_f32(r_ptr0 + r_stride_bytes)
-            r2_0, r2_1, r2_2, r2_3 = _p8_ld_global_cs_v4_f32(r_ptr0 + Int64(2) * r_stride_bytes)
-            r3_0, r3_1, r3_2, r3_3 = _p8_ld_global_cs_v4_f32(r_ptr0 + Int64(3) * r_stride_bytes)
-            r4_0, r4_1, r4_2, r4_3 = _p8_ld_global_cs_v4_f32(r_ptr0 + Int64(4) * r_stride_bytes)
-            r5_0, r5_1, r5_2, r5_3 = _p8_ld_global_cs_v4_f32(r_ptr0 + Int64(5) * r_stride_bytes)
-            r6_0, r6_1, r6_2, r6_3 = _p8_ld_global_cs_v4_f32(r_ptr0 + Int64(6) * r_stride_bytes)
-            r7_0, r7_1, r7_2, r7_3 = _p8_ld_global_cs_v4_f32(r_ptr0 + Int64(7) * r_stride_bytes)
+            r2_0, r2_1, r2_2, r2_3 = _p8_ld_global_cs_v4_f32(
+                r_ptr0 + Int64(2) * r_stride_bytes
+            )
+            r3_0, r3_1, r3_2, r3_3 = _p8_ld_global_cs_v4_f32(
+                r_ptr0 + Int64(3) * r_stride_bytes
+            )
+            r4_0, r4_1, r4_2, r4_3 = _p8_ld_global_cs_v4_f32(
+                r_ptr0 + Int64(4) * r_stride_bytes
+            )
+            r5_0, r5_1, r5_2, r5_3 = _p8_ld_global_cs_v4_f32(
+                r_ptr0 + Int64(5) * r_stride_bytes
+            )
+            r6_0, r6_1, r6_2, r6_3 = _p8_ld_global_cs_v4_f32(
+                r_ptr0 + Int64(6) * r_stride_bytes
+            )
+            r7_0, r7_1, r7_2, r7_3 = _p8_ld_global_cs_v4_f32(
+                r_ptr0 + Int64(7) * r_stride_bytes
+            )
             for wk, r0, r1, r2, r3 in (
                 (w0, r0_0, r0_1, r0_2, r0_3),
                 (w1, r1_0, r1_1, r1_2, r1_3),
@@ -524,10 +545,18 @@ class P8CoupledTopKSumKernel:
             w5 = cutlass.Float32(weights[row0 + Int64(5)])
             r0_0, r0_1, r0_2, r0_3 = _p8_ld_global_cs_v4_f32(r_ptr0)
             r1_0, r1_1, r1_2, r1_3 = _p8_ld_global_cs_v4_f32(r_ptr0 + r_stride_bytes)
-            r2_0, r2_1, r2_2, r2_3 = _p8_ld_global_cs_v4_f32(r_ptr0 + Int64(2) * r_stride_bytes)
-            r3_0, r3_1, r3_2, r3_3 = _p8_ld_global_cs_v4_f32(r_ptr0 + Int64(3) * r_stride_bytes)
-            r4_0, r4_1, r4_2, r4_3 = _p8_ld_global_cs_v4_f32(r_ptr0 + Int64(4) * r_stride_bytes)
-            r5_0, r5_1, r5_2, r5_3 = _p8_ld_global_cs_v4_f32(r_ptr0 + Int64(5) * r_stride_bytes)
+            r2_0, r2_1, r2_2, r2_3 = _p8_ld_global_cs_v4_f32(
+                r_ptr0 + Int64(2) * r_stride_bytes
+            )
+            r3_0, r3_1, r3_2, r3_3 = _p8_ld_global_cs_v4_f32(
+                r_ptr0 + Int64(3) * r_stride_bytes
+            )
+            r4_0, r4_1, r4_2, r4_3 = _p8_ld_global_cs_v4_f32(
+                r_ptr0 + Int64(4) * r_stride_bytes
+            )
+            r5_0, r5_1, r5_2, r5_3 = _p8_ld_global_cs_v4_f32(
+                r_ptr0 + Int64(5) * r_stride_bytes
+            )
             for wk, r0, r1, r2, r3 in (
                 (w0, r0_0, r0_1, r0_2, r0_3),
                 (w1, r1_0, r1_1, r1_2, r1_3),
@@ -644,9 +673,7 @@ class P8CoupledTopKSumKernel:
                 (w6, p6_0, p6_1),
                 (w7, p7_0, p7_1),
             ):
-                a0, a1, a2, a3 = self._accum_fp16_route_raw(
-                    a0, a1, a2, a3, wk, p0, p1
-                )
+                a0, a1, a2, a3 = self._accum_fp16_route_raw(a0, a1, a2, a3, wk, p0, p1)
         elif cutlass.const_expr(self.topk == 6):
             w0 = cutlass.Float32(weights[row0])
             w1 = cutlass.Float32(weights[row0 + Int64(1)])
@@ -676,9 +703,7 @@ class P8CoupledTopKSumKernel:
                 (w4, p4_0, p4_1),
                 (w5, p5_0, p5_1),
             ):
-                a0, a1, a2, a3 = self._accum_fp16_route_raw(
-                    a0, a1, a2, a3, wk, p0, p1
-                )
+                a0, a1, a2, a3 = self._accum_fp16_route_raw(a0, a1, a2, a3, wk, p0, p1)
         else:
             for k in cutlass.range_constexpr(self.topk):
                 wk = cutlass.Float32(weights[row0 + Int64(k)])
@@ -686,9 +711,7 @@ class P8CoupledTopKSumKernel:
                     p0, p1 = _p8_ld_global_ca_v2_u32(r_ptr0 + Int64(k) * r_stride_bytes)
                 else:
                     p0, p1 = _p8_ld_global_cs_v2_u32(r_ptr0 + Int64(k) * r_stride_bytes)
-                a0, a1, a2, a3 = self._accum_fp16_route_raw(
-                    a0, a1, a2, a3, wk, p0, p1
-                )
+                a0, a1, a2, a3 = self._accum_fp16_route_raw(a0, a1, a2, a3, wk, p0, p1)
 
         # Factor H128 and shared diagonal svh out of the topk loop by linearity:
         # sum_k wk * (svh * H128(x_k)) == svh * H128(sum_k wk * x_k).
@@ -726,8 +749,16 @@ class P8CoupledTopKSumKernel:
             out_block_col = block * Int32(512)
             col = out_block_col + warp * Int32(128) + (lane << Int32(2))
             self._reduce_and_store_h512(
-                routes, weights, output, smem_base,
-                token, warp, lane, col, self.hidden, out_block_col,
+                routes,
+                weights,
+                output,
+                smem_base,
+                token,
+                warp,
+                lane,
+                col,
+                self.hidden,
+                out_block_col,
             )
 
     @cute.kernel
@@ -753,8 +784,16 @@ class P8CoupledTopKSumKernel:
             local = warp * Int32(128) + (lane << Int32(2))
             out_block_col = strip_idx * Int32(512)
             self._reduce_and_store_h512(
-                routes, weights, output, smem_base,
-                token, warp, lane, local, 512, out_block_col,
+                routes,
+                weights,
+                output,
+                smem_base,
+                token,
+                warp,
+                lane,
+                local,
+                512,
+                out_block_col,
             )
 
     @cute.kernel
@@ -782,11 +821,23 @@ class P8CoupledTopKSumKernel:
 
         if token < active_m:
             out_block_col = block * Int32(512)
-            u32_col = (out_block_col >> Int32(1)) + warp * Int32(64) + (lane << Int32(1))
+            u32_col = (
+                (out_block_col >> Int32(1)) + warp * Int32(64) + (lane << Int32(1))
+            )
             self._reduce_and_store_h512_fp16(
-                routes_u32, weights, scale_component, output, smem_base,
-                token, warp, lane, u32_col, self.hidden // 2, out_block_col,
-                p8_intermediate, False,
+                routes_u32,
+                weights,
+                scale_component,
+                output,
+                smem_base,
+                token,
+                warp,
+                lane,
+                u32_col,
+                self.hidden // 2,
+                out_block_col,
+                p8_intermediate,
+                False,
             )
 
     @cute.kernel
@@ -814,9 +865,19 @@ class P8CoupledTopKSumKernel:
             u32_col = warp * Int32(64) + (lane << Int32(1))
             out_block_col = strip_idx * Int32(512)
             self._reduce_and_store_h512_fp16(
-                routes_u32, weights, scale_component, output, smem_base,
-                token, warp, lane, u32_col, 256, out_block_col,
-                p8_intermediate, True,
+                routes_u32,
+                weights,
+                scale_component,
+                output,
+                smem_base,
+                token,
+                warp,
+                lane,
+                u32_col,
+                256,
+                out_block_col,
+                p8_intermediate,
+                True,
             )
 
 

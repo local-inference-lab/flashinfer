@@ -1500,9 +1500,7 @@ class P8H128FC1Kernel(P8H128NarrowFC1Kernel):
         # Packed scales occupy H + E*3I + H FP16 elements. Fixed signs are
         # shared by every expert on this TP rank and occupy pre[2I]|post[I].
         sign_base = Int32(
-            self.p8_hidden
-            + self.p8_experts * 3 * self.p8_intermediate
-            + self.p8_hidden
+            self.p8_hidden + self.p8_experts * 3 * self.p8_intermediate + self.p8_hidden
         )
         return scale_component[sign_base + sign_idx].to(cutlass.Float32)
 
