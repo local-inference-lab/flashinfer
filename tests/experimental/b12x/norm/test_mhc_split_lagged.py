@@ -576,7 +576,7 @@ def test_readonly_fn_m8_capped_grid_matches_reference_and_replays_graph(
     from b12x.norm.mhc._split_lagged import readonly_fn_m8_grid_ctas
 
     assert readonly_fn_m8_grid_ctas(hidden, 48) == 40
-    assert readonly_fn_m8_grid_ctas(hidden, 188) == hidden // 32
+    assert readonly_fn_m8_grid_ctas(hidden, 188) == (hidden // 32) // 2
 
     _sm120_required()
     device = torch.device("cuda", torch.cuda.current_device())

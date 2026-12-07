@@ -687,10 +687,13 @@ def test_cluster_allreduce_sizing_and_transport_policy():
     for m in (5, 8, 16):
         assert cluster_allreduce_cluster_size(m) == 1
         assert split_lagged_cluster_size(m) == 8
-    for m in (17, 32, 48):
+    for m in (17, 32, 41):
         assert cluster_allreduce_cluster_size(m) == 1
         assert split_lagged_cluster_size(m) == 4
-    for m in (49, 64, 128):
+    for m in (42, 48, 64):
+        assert cluster_allreduce_cluster_size(m) == 1
+        assert split_lagged_cluster_size(m) == 2
+    for m in (65, 128):
         assert cluster_allreduce_cluster_size(m) == 1
         assert split_lagged_cluster_size(m) == 1
 

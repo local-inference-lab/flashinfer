@@ -557,7 +557,10 @@ def test_low_sm_and_none_default_membership_across_tc_pruned_regime():
                 assert off_selected == {default}
                 assert selected <= audit_selected
 
-                torch_pruned = _tc_eligible(q) and rows <= 16 and n <= 4096
+                torch_pruned = _tc_eligible(q) and (
+                    (rows <= 16 and n <= 4096)
+                    or (n <= 512 and rows <= 32 and k * n * 2 <= (16 << 20))
+                )
                 if torch_pruned:
                     assert GemvConfig(backend="torch") not in selected
                     if _torch_eligible(q):
@@ -749,7 +752,8 @@ def test_small_sm_tc_split_k_allows_3x_sm_min_128_ctas():
         selected = {c for _, c in TUNING.choices(q, gb10)}
         assert default in selected
         assert GemvConfig(backend="tc", split_k=4) in selected
-        
+
+
 @pytest.mark.parametrize("bias_dtype", ["bfloat16", "float32"])
 @pytest.mark.parametrize("output_dtype", ["bfloat16", "float32"])
 def test_tensor_core_accepts_bias_on_cpu(bias_dtype, output_dtype):
@@ -894,3 +898,72 @@ def test_small_k16_default_membership_across_devices():
                     assert GemvConfig(backend="torch") not in selected
                 if 9 <= rows <= 16 and n <= 4096:
                     assert default == GemvConfig(backend="tc", split_k=1)
+
+
+def test_wide_lm_head_and_small_n_exclude_cublaslt():
+    sm120 = DeviceIdentity("nvidia", (12, 0), 188, "RTX PRO 6000 Blackwell")
+    for rows, expected_tile in (
+        (17, (48, 64, 128, 3, 2)),
+        (48, (48, 64, 128, 3, 2)),
+        (49, (64, 64, 128, 4, 2)),
+        (64, (64, 64, 128, 4, 2)),
+    ):
+        q = replace(
+            query(),
+            max_rows=rows,
+            in_features=5120,
+            out_features=43136,
+            autotune_effort="default",
+        )
+        default = TUNING.default_config(q, sm120)
+        assert default == GemvConfig(backend="prefill", prefill_tile=expected_tile)
+        TUNING.validate_config(q, default, sm120)
+        selected = {c for _, c in TUNING.choices(q, sm120)}
+        audit_selected = {
+            c for _, c in TUNING.choices(replace(q, autotune_effort="audit"), sm120)
+        }
+        assert default in selected
+        assert GemvConfig(backend="torch") not in selected
+        assert GemvConfig(backend="torch") in audit_selected
+
+    for rows in (17, 24, 32):
+        q_small = replace(
+            query(),
+            max_rows=rows,
+            in_features=5120,
+            out_features=384,
+            autotune_effort="default",
+        )
+        default = TUNING.default_config(q_small, sm120)
+        assert default.backend == "tc"
+        selected = {c for _, c in TUNING.choices(q_small, sm120)}
+        assert default in selected
+        assert GemvConfig(backend="torch") not in selected
+
+
+def test_draft_lm_nvfp4_wide_n_policy_and_mhc_knobs(monkeypatch):
+    from b12x._lib.dense_gemm.policy import _select_default_mma_tiler_mn
+    from b12x.norm.mhc._split_lagged import (
+        mhc_ro_m8_k_steps,
+        readonly_fn_m8_grid_ctas,
+        split_lagged_cluster_size,
+    )
+
+    for m in (48, 60, 64, 80, 128):
+        assert _select_default_mma_tiler_mn(m, 43136, 188, is_mxfp8=False) == (64, 128)
+
+    monkeypatch.delenv("B12X_MHC_POST_YNORM_CLUSTER4_MAX_M", raising=False)
+    monkeypatch.delenv("B12X_MHC_POST_YNORM_CLUSTER2_MAX_M", raising=False)
+    monkeypatch.delenv("B12X_MHC_RO_M8_K_STEPS", raising=False)
+    assert split_lagged_cluster_size(41) == 4
+    assert split_lagged_cluster_size(42) == 2
+    assert split_lagged_cluster_size(64) == 2
+    assert split_lagged_cluster_size(65) == 1
+    assert mhc_ro_m8_k_steps(5120) == 2
+    assert readonly_fn_m8_grid_ctas(5120, 188) == 80
+    assert readonly_fn_m8_grid_ctas(5120, 48) == 40
+
+    monkeypatch.setenv("B12X_MHC_RO_M8_K_STEPS", "1")
+    assert readonly_fn_m8_grid_ctas(5120, 188) == 160
+    monkeypatch.setenv("B12X_MHC_RO_M8_K_STEPS", "4")
+    assert readonly_fn_m8_grid_ctas(5120, 188) == 40
