@@ -7,6 +7,7 @@ so these assertions are load-bearing.
 from __future__ import annotations
 
 import importlib
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -400,3 +401,88 @@ def test_offline_compile_identity_matches_parent_without_cuda_probing(monkeypatc
     assert compiler._device_arch_key(7) == ("cuda", (12, 1), 48)
     with pytest.raises(RuntimeError, match="cannot change"):
         compiler._configure_offline_compile_target(7, (12, 0), 48)
+
+
+def test_race_fuzz_latches_delay_and_install_state(monkeypatch):
+    """Latching prevents mid-process B12X_RACE_FUZZ_DELAY edits from splitting cache keys and patching."""
+    race_fuzz = importlib.import_module("b12x._lib.race_fuzz")
+
+    def _reset():
+        monkeypatch.setattr(race_fuzz, "_latched", False)
+        monkeypatch.setattr(race_fuzz, "_latched_ns", None)
+        monkeypatch.setattr(race_fuzz, "_installed", False)
+        compiler._runtime_toolchain_key.cache_clear()
+
+    def _fake_cutlass():
+        orig = {
+            "sync_threads": lambda *a, **k: "sync_threads",
+            "barrier": lambda *a, **k: "barrier",
+            "mbarrier_wait": lambda *a, **k: "mbarrier_wait",
+        }
+        fake_arch = SimpleNamespace(**orig)
+        fake_cute = SimpleNamespace(arch=fake_arch)
+        fake_llvm = SimpleNamespace(
+            inline_asm=lambda *a, **k: None,
+            AsmDialect=SimpleNamespace(AD_ATT=0),
+        )
+        fake_dialects = SimpleNamespace(llvm=fake_llvm)
+        monkeypatch.setitem(sys.modules, "cutlass", SimpleNamespace(cute=fake_cute))
+        monkeypatch.setitem(sys.modules, "cutlass.cute", fake_cute)
+        monkeypatch.setitem(
+            sys.modules, "cutlass._mlir", SimpleNamespace(dialects=fake_dialects)
+        )
+        monkeypatch.setitem(sys.modules, "cutlass._mlir.dialects", fake_dialects)
+        monkeypatch.setitem(
+            sys.modules,
+            "cutlass.cutlass_dsl",
+            SimpleNamespace(dsl_user_op=lambda fn: fn),
+        )
+        return fake_arch, orig
+
+    try:
+        # 1. First install with env unset latches disabled; setting env later is ignored.
+        _reset()
+        fake_arch, orig = _fake_cutlass()
+        monkeypatch.delenv(race_fuzz.ENV, raising=False)
+        race_fuzz.install_from_environment()
+        assert race_fuzz.active_delay_ns() is None
+        key_before = compiler._runtime_toolchain_key()
+        assert not any(k == "b12x_race_fuzz_delay_ns" for k, *_ in key_before)
+
+        monkeypatch.setenv(race_fuzz.ENV, "1")
+        race_fuzz.install_from_environment()
+        for name, fn in orig.items():
+            assert getattr(fake_arch, name) is fn
+        assert race_fuzz.active_delay_ns() is None
+        compiler.clear_compile_cache()
+        assert compiler._runtime_toolchain_key() == key_before
+
+        # 2. Toolchain key probe with env unset latches disabled before first install.
+        _reset()
+        fake_arch, orig = _fake_cutlass()
+        monkeypatch.delenv(race_fuzz.ENV, raising=False)
+        key_uninstrumented = compiler._runtime_toolchain_key()
+        assert not any(k == "b12x_race_fuzz_delay_ns" for k, *_ in key_uninstrumented)
+
+        monkeypatch.setenv(race_fuzz.ENV, "4096")
+        race_fuzz.install_from_environment()
+        for name, fn in orig.items():
+            assert getattr(fake_arch, name) is fn
+        assert race_fuzz.active_delay_ns() is None
+
+        # 3. Toolchain key probe with env set latches 4096 even if unset before install.
+        _reset()
+        fake_arch, orig = _fake_cutlass()
+        monkeypatch.setenv(race_fuzz.ENV, "1")
+        key_delayed = compiler._runtime_toolchain_key()
+        assert ("b12x_race_fuzz_delay_ns", 4096) in key_delayed
+
+        monkeypatch.delenv(race_fuzz.ENV, raising=False)
+        race_fuzz.install_from_environment()
+        assert race_fuzz.active_delay_ns() == 4096
+        for name, fn in orig.items():
+            wrapped = getattr(fake_arch, name)
+            assert wrapped is not fn
+            assert wrapped.__wrapped__ is fn
+    finally:
+        compiler._runtime_toolchain_key.cache_clear()

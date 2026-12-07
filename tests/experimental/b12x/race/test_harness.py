@@ -284,6 +284,72 @@ def test_race_fuzz_delay_isolates_compile_cache_both_orders(tmp_path, delay_firs
     )
 
 
+_MID_PROCESS_DELAY_PROBE = r"""
+import json
+import os
+import torch
+from b12x._lib import race_fuzz
+from b12x._lib.compiler import compile_cache_info
+from b12x.gemm.bf16_gemv._prefill import compile_prefill
+
+run1 = compile_prefill(0, max_rows=64, n=256, k=256, output_dtype="bfloat16")
+x1 = torch.randn((16, 256), device="cuda", dtype=torch.bfloat16)
+w1 = torch.randn((256, 256), device="cuda", dtype=torch.bfloat16)
+out1 = torch.empty((16, 256), device="cuda", dtype=torch.bfloat16)
+run1(x1, w1, out1)
+
+os.environ["B12X_RACE_FUZZ_DELAY"] = "1"
+run2 = compile_prefill(0, max_rows=64, n=256, k=512, output_dtype="bfloat16")
+x2 = torch.randn((16, 512), device="cuda", dtype=torch.bfloat16)
+w2 = torch.randn((256, 512), device="cuda", dtype=torch.bfloat16)
+out2 = torch.empty((16, 256), device="cuda", dtype=torch.bfloat16)
+run2(x2, w2, out2)
+torch.cuda.synchronize()
+print(
+    json.dumps(
+        {
+            "active_delay_ns": race_fuzz.active_delay_ns(),
+            "cache_info": compile_cache_info(),
+        }
+    )
+)
+"""
+
+
+def test_race_fuzz_delay_set_mid_process_does_not_poison_normal_cache(tmp_path):
+    """Setting B12X_RACE_FUZZ_DELAY after an initial compile does not instrument cached objects."""
+    require_b12x()
+    root = Path(__file__).resolve().parents[4]
+    env = dict(os.environ)
+    env.pop("B12X_RACE_FUZZ_DELAY", None)
+    env.update(
+        PYTHONPATH=os.pathsep.join(
+            (str(root), str(root / "flashinfer/experimental/b12x/_compat"))
+        ),
+        B12X_COMPILE_CACHE_DIR=str(tmp_path),
+        B12X_COMPILE_DISK_CACHE="1",
+        B12X_COMPILE_MEMORY_CACHE="1",
+    )
+    res = subprocess.run(
+        [sys.executable, "-c", _MID_PROCESS_DELAY_PROBE],
+        env=env,
+        cwd=root,
+        capture_output=True,
+        text=True,
+        timeout=180,
+    )
+    assert res.returncode == 0, res.stdout + res.stderr
+    payload = json.loads(res.stdout.splitlines()[-1])
+    assert payload["active_delay_ns"] is None
+    assert payload["cache_info"]["compile_misses"] == 2
+    objs = sorted(tmp_path.rglob("*.o"))
+    assert len(objs) == 2
+    for obj in objs:
+        assert not _sass_has_race_fuzz_delay(obj, tmp_path), (
+            f"mid-process B12X_RACE_FUZZ_DELAY poisoned normal disk cache object {obj}"
+        )
+
+
 def test_mutations_targets_resolve_and_patch():
     """Every registered mutation target resolves to a source file with unique matches."""
     from . import mutations

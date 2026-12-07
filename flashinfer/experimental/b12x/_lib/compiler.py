@@ -1516,11 +1516,6 @@ def _target_source_fingerprint(func: Any) -> str:
         ("b12x._lib.compiler", _COMPILER_SOURCE),
         ("b12x._lib.runtime_patches", _PACKAGE_ROOT / "_lib" / "runtime_patches.py"),
     )
-    if _active_race_fuzz_delay_ns() is not None:
-        roots = (
-            *roots,
-            ("b12x._lib.race_fuzz", _PACKAGE_ROOT / "_lib" / "race_fuzz.py"),
-        )
     return source_dependencies(_PACKAGE_ROOT).fingerprint(roots)
 
 
