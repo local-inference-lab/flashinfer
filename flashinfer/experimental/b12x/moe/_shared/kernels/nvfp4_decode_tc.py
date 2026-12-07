@@ -33,13 +33,7 @@ from cutlass.cutlass_dsl import T, dsl_user_op
 
 from b12x._lib.compiler import KernelCompileSpec, compile as b12x_compile, run_compiled
 from b12x._lib.intrinsics.atomics import scatter_add_bf16x2
-from b12x._lib.intrinsics.constants import FLOAT4_E2M1_MAX, FLOAT8_E4M3_MAX
-from b12x._lib.intrinsics.conversion import (
-    cvt_f32_to_e4m3,
-    fp8_e4m3_to_f32,
-    fp8_e4m3_to_f32_and_rcp,
-)
-from b12x._lib.intrinsics.math import fabs_f32, fmin_f32, rcp_approx_ftz
+from b12x._lib.intrinsics.math import fabs_f32
 from b12x._lib.intrinsics.memory import (
     ld_global_nc_u32,
     ld_global_nc_v4_u32,
@@ -52,6 +46,8 @@ from b12x._lib.intrinsics.packed import bfloat2_to_float2_scaled
 from b12x._lib.intrinsics.quantization import (
     quantize_block_fp4,
     quantize_block_fp4_fast,
+    quantize_lane_fp4,
+    quantize_lane_fp4_fast,
 )
 from b12x._lib.program_cache import register_program_cache
 from b12x._lib.utils.device import current_cuda_stream
@@ -98,6 +94,50 @@ def _shfl_xor_f32(val: Float32, mask: int, *, loc=None, ip=None) -> Float32:
 
 
 @dsl_user_op
+def _shfl_xor_u32_masked(
+    val: Uint32, mask: int, membermask: Uint32, *, loc=None, ip=None
+) -> Uint32:
+    return Uint32(
+        llvm.inline_asm(
+            T.i32(),
+            [
+                Uint32(val).ir_value(loc=loc, ip=ip),
+                Uint32(membermask).ir_value(loc=loc, ip=ip),
+            ],
+            f"shfl.sync.bfly.b32 $0, $1, {int(mask)}, 0x1f, $2;",
+            "=r,r,r",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def _shfl_xor_f32_masked(
+    val: Float32, mask: int, membermask: Uint32, *, loc=None, ip=None
+) -> Float32:
+    return Float32(
+        llvm.inline_asm(
+            T.f32(),
+            [
+                Float32(val).ir_value(loc=loc, ip=ip),
+                Uint32(membermask).ir_value(loc=loc, ip=ip),
+            ],
+            f"shfl.sync.bfly.b32 $0, $1, {int(mask)}, 0x1f, $2;",
+            "=f,f,r",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
 def _shfl_idx_u32(val: Uint32, src_lane: Int32, *, loc=None, ip=None) -> Uint32:
     return Uint32(
         llvm.inline_asm(
@@ -129,33 +169,6 @@ def _st_global_u8(addr: Int64, val: Uint8, *, loc=None, ip=None) -> None:
         asm_dialect=llvm.AsmDialect.AD_ATT,
         loc=loc,
         ip=ip,
-    )
-
-
-@dsl_user_op
-def _cvt_e2m1_single_f32(val: Float32, *, loc=None, ip=None) -> Uint32:
-    """Convert one float32 to a 4-bit E2M1 nibble in bits [3:0] of uint32."""
-    return Uint32(
-        llvm.inline_asm(
-            T.i32(),
-            [Float32(val).ir_value(loc=loc, ip=ip)],
-            """
-            {
-                .reg .b8 byte0;
-                .reg .f32 zero;
-                mov.f32 zero, 0f00000000;
-                cvt.rn.satfinite.e2m1x2.f32 byte0, zero, $1;
-                cvt.u32.u8 $0, byte0;
-                and.b32 $0, $0, 0xf;
-            }
-            """,
-            "=r,f",
-            has_side_effects=False,
-            is_align_stack=False,
-            asm_dialect=llvm.AsmDialect.AD_ATT,
-            loc=loc,
-            ip=ip,
-        )
     )
 
 
@@ -775,6 +788,8 @@ class Nvfp4DecodeTcFc1:
         q = lane >> Int32(2)
         c = lane & Int32(3)
 
+        # QuantA waits for RouteGroupAndZero to retire before releasing Fc1,
+        # so u_* route metadata is already globally visible ahead of _pdl_wait().
         num_u = Int32(_flat(u_num)[Int64(0)])
         if u < num_u:
             cnt = Int32(_flat(u_count)[Int64(u)])
@@ -952,9 +967,10 @@ class Nvfp4DecodeTcFc1:
                 if cutlass.const_expr(self.threads >= 128):
                     # Parallel 16-thread-per-token (half-warp) epilogue: 1 thread per
                     # output channel reduces across warps, computes SiLU in parallel,
-                    # finds half-warp amax via shfl_xor, and packs 16 FP4 nibbles.
+                    # finds half-warp amax via masked shfl_xor, and packs 16 FP4 nibbles.
                     tok_idx = tid >> Int32(4)
                     ch_idx = tid & Int32(15)
+                    half_mask = Uint32(0x0000FFFF) << Uint32(lane & Int32(16))
                     if tok_idx < cnt:
                         alpha = Float32(_flat(g1_alphas)[Int64(eid)])
                         a2_idx = (
@@ -986,73 +1002,20 @@ class Nvfp4DecodeTcFc1:
                         act = Float32(BFloat16(silu_gt * up_a))
                         amax = fabs_f32(act)
                         for shift in cutlass.range_constexpr(4):
-                            other = _shfl_xor_f32(amax, 8 >> shift)
+                            other = _shfl_xor_f32_masked(amax, 8 >> shift, half_mask)
                             if other > amax:
                                 amax = other
 
-                        scale_b = Uint8(0)
-                        nib = Uint32(0)
                         if cutlass.const_expr(self.fast_math):
-                            if a2_gs != Float32(0.0):
-                                fp4_max_rcp = rcp_approx_ftz(Float32(FLOAT4_E2M1_MAX))
-                                scale_float = a2_gs * (amax * fp4_max_rcp)
-                                scale_float = fmin_f32(
-                                    scale_float, Float32(FLOAT8_E4M3_MAX)
-                                )
-                                scale_u32 = cvt_f32_to_e4m3(scale_float)
-                                scale_b = Uint8(scale_u32 & Uint32(0xFF))
-                                inv_qscale = fp8_e4m3_to_f32_and_rcp(scale_u32)
-                                if inv_qscale != Float32(0.0):
-                                    nib = _cvt_e2m1_single_f32(
-                                        act * (inv_qscale * a2_gs)
-                                    )
+                            nib, scale_b = quantize_lane_fp4_fast(act, amax, a2_gs)
                         else:
-                            scale_float = amax * a2_gs / Float32(FLOAT4_E2M1_MAX)
-                            scale_float = fmin_f32(
-                                scale_float, Float32(FLOAT8_E4M3_MAX)
-                            )
-                            scale_u32 = cvt_f32_to_e4m3(scale_float)
-                            scale_b = Uint8(scale_u32 & Uint32(0xFF))
-                            qscale = fp8_e4m3_to_f32(scale_u32)
-                            if qscale != Float32(0.0) and a2_gs != Float32(0.0):
-                                vscale = qscale / a2_gs
-                                mag = fabs_f32(act)
-                                nb = Uint32(0)
-                                if mag > vscale * Float32(
-                                    0.25
-                                ) and mag < vscale * Float32(0.75):
-                                    nb = Uint32(1)
-                                elif mag >= vscale * Float32(
-                                    0.75
-                                ) and mag <= vscale * Float32(1.25):
-                                    nb = Uint32(2)
-                                elif mag > vscale * Float32(
-                                    1.25
-                                ) and mag < vscale * Float32(1.75):
-                                    nb = Uint32(3)
-                                elif mag >= vscale * Float32(
-                                    1.75
-                                ) and mag <= vscale * Float32(2.5):
-                                    nb = Uint32(4)
-                                elif mag > vscale * Float32(
-                                    2.5
-                                ) and mag < vscale * Float32(3.5):
-                                    nb = Uint32(5)
-                                elif mag >= vscale * Float32(
-                                    3.5
-                                ) and mag <= vscale * Float32(5.0):
-                                    nb = Uint32(6)
-                                elif mag > vscale * Float32(5.0):
-                                    nb = Uint32(7)
-                                if nb != Uint32(0) and act < Float32(0.0):
-                                    nb = nb | Uint32(0x8)
-                                nib = nb
+                            nib, scale_b = quantize_lane_fp4(act, amax, a2_gs)
 
                         word = nib << Uint32((ch_idx & Int32(7)) * Int32(4))
-                        word = word | _shfl_xor_u32(word, 1)
-                        word = word | _shfl_xor_u32(word, 2)
-                        word = word | _shfl_xor_u32(word, 4)
-                        word_hi = _shfl_xor_u32(word, 8)
+                        word = word | _shfl_xor_u32_masked(word, 1, half_mask)
+                        word = word | _shfl_xor_u32_masked(word, 2, half_mask)
+                        word = word | _shfl_xor_u32_masked(word, 4, half_mask)
+                        word_hi = _shfl_xor_u32_masked(word, 8, half_mask)
                         if ch_idx == Int32(0):
                             packed64 = (Uint64(word_hi) << Uint64(32)) | Uint64(word)
                             dst = Int64(u * Int32(8) + tok_idx) * Int64(

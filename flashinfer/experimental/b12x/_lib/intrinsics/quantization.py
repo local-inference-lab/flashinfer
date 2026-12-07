@@ -27,6 +27,7 @@ from b12x._lib.intrinsics.conversion import (
     cvt_e2m1x8_f32,
     cvt_f32_to_e4m3,
     cvt_f32x4_to_e4m3x4,
+    cvt_fp32x2_to_e2m1x2,
     fp8_e4m3_to_f32,
     fp8_e4m3_to_f32_and_rcp,
     pow2_ceil_ue8m0,
@@ -158,6 +159,54 @@ def bfloat2_to_float16(xw_h2: cute.Tensor, scale: Float32) -> cute.Tensor:
 
 
 @cute.jit
+def _quantize_fp4_nibble_thresholds(
+    q: Float32,
+    t025: Float32,
+    t075: Float32,
+    t125: Float32,
+    t175: Float32,
+    t250: Float32,
+    t350: Float32,
+    t500: Float32,
+) -> Uint32:
+    """Quantize one float32 value to a 4-bit E2M1 nibble using precomputed thresholds."""
+    mag = fabs_f32(q)
+    nibble = Uint32(0)
+    if mag > t025 and mag < t075:
+        nibble = Uint32(1)
+    elif mag >= t075 and mag <= t125:
+        nibble = Uint32(2)
+    elif mag > t125 and mag < t175:
+        nibble = Uint32(3)
+    elif mag >= t175 and mag <= t250:
+        nibble = Uint32(4)
+    elif mag > t250 and mag < t350:
+        nibble = Uint32(5)
+    elif mag >= t350 and mag <= t500:
+        nibble = Uint32(6)
+    elif mag > t500:
+        nibble = Uint32(7)
+    if nibble != Uint32(0) and q < Float32(0.0):
+        nibble = nibble | Uint32(0x8)
+    return nibble
+
+
+@cute.jit
+def quantize_scalar_fp4_nibble(q: Float32, value_scale: Float32) -> Uint32:
+    """Quantize one float32 value to a 4-bit E2M1 nibble in bits [3:0]."""
+    return _quantize_fp4_nibble_thresholds(
+        q,
+        value_scale * Float32(0.25),
+        value_scale * Float32(0.75),
+        value_scale * Float32(1.25),
+        value_scale * Float32(1.75),
+        value_scale * Float32(2.5),
+        value_scale * Float32(3.5),
+        value_scale * Float32(5.0),
+    )
+
+
+@cute.jit
 def quantize_and_pack_16(y_f32: cute.Tensor, value_scale: Float32) -> Uint64:
     """Quantize 16 float32 values to FP4 and pack into uint64."""
     t025 = value_scale * Float32(0.25)
@@ -169,25 +218,9 @@ def quantize_and_pack_16(y_f32: cute.Tensor, value_scale: Float32) -> Uint64:
     t500 = value_scale * Float32(5.0)
     packed = Uint64(0)
     for i in cutlass.range_constexpr(16):
-        q = y_f32[i]
-        mag = fabs_f32(q)
-        nibble = Uint8(0)
-        if mag > t025 and mag < t075:
-            nibble = Uint8(1)
-        elif mag >= t075 and mag <= t125:
-            nibble = Uint8(2)
-        elif mag > t125 and mag < t175:
-            nibble = Uint8(3)
-        elif mag >= t175 and mag <= t250:
-            nibble = Uint8(4)
-        elif mag > t250 and mag < t350:
-            nibble = Uint8(5)
-        elif mag >= t350 and mag <= t500:
-            nibble = Uint8(6)
-        elif mag > t500:
-            nibble = Uint8(7)
-        if nibble != Uint8(0) and q < Float32(0.0):
-            nibble = nibble | Uint8(0x8)
+        nibble = _quantize_fp4_nibble_thresholds(
+            y_f32[i], t025, t075, t125, t175, t250, t350, t500
+        )
         packed = packed | (Uint64(nibble) << Uint64(i * 4))
     return packed
 
@@ -268,6 +301,56 @@ def quantize_block_fp4_fast(
                 values, inv_quantized_scale * global_scale_val
             )
     return packed64, scale_byte
+
+
+@cute.jit
+def quantize_lane_fp4(
+    value: Float32,
+    max_abs: Float32,
+    global_scale_val: Float32,
+) -> Tuple[Uint32, cutlass.Uint8]:
+    """Quantize one lane's float32 value in a 16-element FP4 block.
+
+    Returns ``(nibble_u32, scale_byte)`` with the 4-bit E2M1 code in bits
+    ``[3:0]`` of ``nibble_u32``, matching :func:`quantize_block_fp4`.
+    """
+    scale_float = max_abs * global_scale_val / Float32(FLOAT4_E2M1_MAX)
+    scale_float = fmin_f32(scale_float, Float32(FLOAT8_E4M3_MAX))
+    scale_u32 = cvt_f32_to_e4m3(scale_float)
+    scale_byte = cutlass.Uint8(scale_u32 & Uint32(0xFF))
+    quantized_scale = fp8_e4m3_to_f32(scale_u32)
+    nibble = Uint32(0)
+    if quantized_scale != Float32(0.0) and global_scale_val != Float32(0.0):
+        nibble = quantize_scalar_fp4_nibble(value, quantized_scale / global_scale_val)
+    return nibble, scale_byte
+
+
+@cute.jit
+def quantize_lane_fp4_fast(
+    value: Float32,
+    max_abs: Float32,
+    global_scale_val: Float32,
+) -> Tuple[Uint32, cutlass.Uint8]:
+    """Fast approximate single-lane FP4 quantization in a 16-element block.
+
+    Returns ``(nibble_u32, scale_byte)`` with the 4-bit E2M1 code in bits
+    ``[3:0]`` of ``nibble_u32``, matching :func:`quantize_block_fp4_fast`.
+    """
+    scale_byte = cutlass.Uint8(0)
+    nibble = Uint32(0)
+    if global_scale_val != Float32(0.0):
+        fp4_max_rcp = rcp_approx_ftz(Float32(FLOAT4_E2M1_MAX))
+        scale_float = global_scale_val * (max_abs * fp4_max_rcp)
+        scale_float = fmin_f32(scale_float, Float32(FLOAT8_E4M3_MAX))
+        scale_u32 = cvt_f32_to_e4m3(scale_float)
+        scale_byte = cutlass.Uint8(scale_u32 & Uint32(0xFF))
+        inv_quantized_scale = fp8_e4m3_to_f32_and_rcp(scale_u32)
+        if inv_quantized_scale != Float32(0.0):
+            nibble = cvt_fp32x2_to_e2m1x2(
+                value * (inv_quantized_scale * global_scale_val),
+                Float32(0.0),
+            ) & Uint32(0xF)
+    return nibble, scale_byte
 
 
 @cute.jit

@@ -1310,24 +1310,133 @@ def test_nvfp4_decode_tc_bundle_pickle_and_copy_roundtrip():
         )
 
 
+_FP4_DEQUANT_LUT = (
+    0.0,
+    0.5,
+    1.0,
+    1.5,
+    2.0,
+    3.0,
+    4.0,
+    6.0,
+    -0.0,
+    -0.5,
+    -1.0,
+    -1.5,
+    -2.0,
+    -3.0,
+    -4.0,
+    -6.0,
+)
+
+
+def _torch_nvfp4_moe_ref(
+    x: torch.Tensor,
+    topk_ids: torch.Tensor,
+    topk_weights: torch.Tensor,
+    w1_fp4: torch.Tensor,
+    w1_s: torch.Tensor,
+    w1_alpha: torch.Tensor,
+    a1_gs: torch.Tensor,
+    w2_fp4: torch.Tensor,
+    w2_s: torch.Tensor,
+    w2_alpha: torch.Tensor,
+    a2_gs: torch.Tensor,
+    *,
+    w13_layout: str = "w13",
+    swiglu_limit: float | None = None,
+) -> torch.Tensor:
+    """Independent pure-PyTorch exact-IEEE NVFP4 MoE oracle (FC1 + SwiGLU + FP4 requant + FC2)."""
+    from b12x._lib.intrinsics.reference import _fp4_encode_nibbles, _fp4_quantize_values
+
+    device = x.device
+    lut = torch.tensor(_FP4_DEQUANT_LUT, dtype=torch.float32, device=device)
+
+    def _unswizzle_sf(s: torch.Tensor) -> torch.Tensor:
+        b, r, c = s.shape
+        return (
+            s.view(b, r // 128, c // 4, 32, 4, 4)
+            .permute(0, 1, 4, 3, 2, 5)
+            .contiguous()
+            .view(b, r, c)
+        )
+
+    def _dequant(fp4_u8: torch.Tensor, sf_e4m3: torch.Tensor) -> torch.Tensor:
+        lo = lut[(fp4_u8 & 0xF).long()]
+        hi = lut[((fp4_u8 >> 4) & 0xF).long()]
+        vals = torch.stack([lo, hi], dim=-1).reshape(*fp4_u8.shape[:-1], -1)
+        sf = sf_e4m3.view(torch.float8_e4m3fn).float()
+        return (vals.view(*sf.shape, 16) * sf.unsqueeze(-1)).reshape(vals.shape)
+
+    def _quant_exact(t: torch.Tensor, gs: float) -> tuple[torch.Tensor, torch.Tensor]:
+        tf = t.float().view(*t.shape[:-1], -1, 16)
+        amax = tf.abs().amax(dim=-1, keepdim=True)
+        scale = (amax * gs / 6.0).clamp(max=448.0).to(torch.float8_e4m3fn)
+        qscale = scale.float()
+        valid = (qscale != 0) & (gs != 0.0)
+        vscale = torch.where(valid, qscale / gs, torch.ones_like(qscale))
+        scaled = torch.where(valid, tf / vscale, torch.zeros_like(tf))
+        qvals = _fp4_quantize_values(scaled).view(*t.shape)
+        nibs = _fp4_encode_nibbles(qvals).view(*t.shape[:-1], -1, 2)
+        packed = (nibs[..., 0] | (nibs[..., 1] << 4)).to(torch.uint8)
+        return packed, scale.view(torch.uint8).squeeze(-1)
+
+    m, k = x.shape
+    inter = w1_fp4.shape[1] // 2
+    w1_dq = _dequant(w1_fp4, _unswizzle_sf(w1_s))
+    w2_dq = _dequant(w2_fp4, _unswizzle_sf(w2_s))
+    out = torch.zeros((m, k), dtype=torch.float32, device=device)
+    for ti in range(m):
+        for ki in range(topk_ids.shape[1]):
+            eid = int(topk_ids[ti, ki].item())
+            if eid < 0:
+                continue
+            a_fp4, a_sf = _quant_exact(x[ti].float(), float(a1_gs[eid].item()))
+            a_dq = _dequant(a_fp4, a_sf)
+            y1 = (w1_dq[eid] @ a_dq) * float(w1_alpha[eid].item())
+            if w13_layout == "w13":
+                up, gt = y1[:inter], y1[inter:]
+            else:
+                gt, up = y1[:inter], y1[inter:]
+            if swiglu_limit is not None:
+                gt = gt.clamp(max=swiglu_limit)
+                up = up.clamp(min=-swiglu_limit, max=swiglu_limit)
+            act = (torch.nn.functional.silu(gt) * up).to(torch.bfloat16).float()
+            ifp4, isf = _quant_exact(act, float(a2_gs[eid].item()))
+            i_dq = _dequant(ifp4, isf)
+            out[ti] += (
+                (w2_dq[eid] @ i_dq)
+                * float(w2_alpha[eid].item())
+                * float(topk_weights[ti, ki].item())
+            )
+    return out.to(torch.bfloat16)
+
+
+@pytest.mark.parametrize("m", [1, 6])
 @pytest.mark.parametrize("fast_math", [True, False])
 @pytest.mark.parametrize("swiglu_limit", [None, 7.0])
 def test_nvfp4_decode_tc_qwen4_parallel_epilogue_and_pdl_kill_switch(
     monkeypatch: pytest.MonkeyPatch,
+    m: int,
     fast_math: bool,
     swiglu_limit: float | None,
 ) -> None:
-    """Verify Qwen4-35B-A3B geometry (H=2048, I=512, K=8) produces bit-exact FC1
-    intermediates and matching outputs across early-PDL (PDL=1) and PDL=0 kill-switch,
-    including inactive rows and poisoned CUDA-graph replay."""
+    """Verify Qwen4-35B-A3B hidden/intermediate/top_k dimensions (H=2048, I=512, K=8)
+    with num_experts=32 exercise the parallel half-warp FC1 epilogue (threads=256 >= 128),
+    match independent oracles across fast_math/swiglu_limit modes (non-TC fused_moe for
+    fast_math=True and pure-PyTorch exact-IEEE NVFP4 for fast_math=False), and produce
+    bit-exact FC1 intermediates across early-PDL (PDL=1) and PDL=0, including odd-cnt
+    M=1, inactive rows, and poisoned CUDA-graph replay."""
     from b12x.moe._shared.kernels.nvfp4_decode_tc import (
+        _select_fc1_warps,
         launch_nvfp4_decode_tc,
         nvfp4_decode_tc_scratch_layout,
     )
 
     require_b12x()
     device = torch.device("cuda:0")
-    num_experts, hidden_size, intermediate_size, top_k, m = 32, 2048, 512, 8, 6
+    num_experts, hidden_size, intermediate_size, top_k = 32, 2048, 512, 8
+    assert _select_fc1_warps(hidden_size) * 32 >= 128
     if not nvfp4_decode_tc_supported(
         k=hidden_size,
         inter=intermediate_size,
@@ -1338,14 +1447,15 @@ def test_nvfp4_decode_tc_qwen4_parallel_epilogue_and_pdl_kill_switch(
         pytest.skip("SM120+ NVFP4 decode TC MoE not supported for this geometry")
 
     w1_fp4, w1_s, w1_alpha, a1_gs, w2_fp4, w2_s, w2_alpha, a2_gs = _make_nvfp4_weights(
-        num_experts, hidden_size, intermediate_size, device, seed=909
+        num_experts, hidden_size, intermediate_size, device, seed=909 + m
     )
-    gen = torch.Generator(device=device).manual_seed(910)
+    gen = torch.Generator(device=device).manual_seed(910 + m)
+    x_scale = 0.5 if swiglu_limit is not None else 0.25
     x = (
         torch.randn(
             (m, hidden_size), dtype=torch.bfloat16, device=device, generator=gen
         )
-        * 0.25
+        * x_scale
     )
     topk_ids = torch.stack(
         [
@@ -1355,10 +1465,70 @@ def test_nvfp4_decode_tc_qwen4_parallel_epilogue_and_pdl_kill_switch(
             for _ in range(m)
         ]
     )
-    topk_ids[-1, :] = -1  # Inactive row must stay zeroed
+    live_m = m - 1 if m > 1 else m
+    if live_m < m:
+        topk_ids[live_m:, :] = -1  # Inactive row must stay zeroed
     topk_weights = torch.full(
         (m, top_k), 1.0 / top_k, dtype=torch.float32, device=device
     )
+    if live_m < m:
+        topk_weights[live_m:, :] = 0.0
+
+    # Independent reference oracle:
+    # - fast_math=False: pure-PyTorch exact-IEEE NVFP4 oracle (micro backend uses fast_math)
+    # - fast_math=True: non-TC fused_moe micro backend
+    if fast_math:
+        experts = prepare_tp_moe_fp4_experts(
+            a=x,
+            a1_gscale=a1_gs,
+            w1_fp4=w1_fp4,
+            w1_blockscale=w1_s,
+            w1_alphas=w1_alpha,
+            a2_gscale=a2_gs,
+            w2_fp4=w2_fp4,
+            w2_blockscale=w2_s,
+            w2_alphas=w2_alpha,
+            activation="silu",
+            quant_mode="nvfp4",
+            w13_layout="w13",
+            swiglu_limit=swiglu_limit,
+        )
+        out_ref = torch.full(
+            (m, hidden_size), float("nan"), dtype=torch.bfloat16, device=device
+        )
+        with _prepare_nvfp4_binding(
+            a=x,
+            experts=experts,
+            topk_weights=topk_weights,
+            topk_ids=topk_ids,
+            output=out_ref,
+            decode_config=MoeDecodeConfig(
+                backend="micro",
+                route_planner="internal",
+                max_active_clusters=None,
+                nvfp4_decode_tc=False,
+            ),
+            fast_math=fast_math,
+        ) as (b_ref, ref_state):
+            assert ref_state.config.nvfp4_decode_tc is False
+            fused_moe.run(binding=b_ref)
+            torch.cuda.synchronize(device)
+    else:
+        out_ref = _torch_nvfp4_moe_ref(
+            x,
+            topk_ids,
+            topk_weights,
+            w1_fp4,
+            w1_s,
+            w1_alpha,
+            a1_gs,
+            w2_fp4,
+            w2_s,
+            w2_alpha,
+            a2_gs,
+            w13_layout="w13",
+            swiglu_limit=swiglu_limit,
+        )
 
     slayout, snbytes = nvfp4_decode_tc_scratch_layout(
         m, hidden_size, intermediate_size, top_k
@@ -1418,9 +1588,12 @@ def test_nvfp4_decode_tc_qwen4_parallel_epilogue_and_pdl_kill_switch(
     assert torch.equal(sf_pdl1, sf_pdl0)
     assert torch.isfinite(out_pdl1).all()
     assert torch.isfinite(out_pdl0).all()
-    assert torch.count_nonzero(out_pdl1[-1]) == 0
-    assert torch.count_nonzero(out_pdl0[-1]) == 0
-    assert _cos(out_pdl1[:-1], out_pdl0[:-1]) >= 0.9999
+    assert _cos(out_pdl1[:live_m], out_pdl0[:live_m]) >= 0.9999
+    assert _cos(out_pdl1[:live_m], out_ref[:live_m]) >= 0.9999
+    assert _cos(out_pdl0[:live_m], out_ref[:live_m]) >= 0.9999
+    if live_m < m:
+        assert torch.count_nonzero(out_pdl1[live_m:]) == 0
+        assert torch.count_nonzero(out_pdl0[live_m:]) == 0
 
     # Poisoned CUDA-graph replay with early PDL enabled
     monkeypatch.setenv("B12X_SM120_CONSUMER_PDL", "1")
@@ -1454,6 +1627,177 @@ def test_nvfp4_decode_tc_qwen4_parallel_epilogue_and_pdl_kill_switch(
         graph.replay()
         torch.cuda.synchronize(device)
         assert torch.isfinite(out_g).all()
-        assert torch.count_nonzero(out_g[-1]) == 0
-        assert _cos(out_g[:-1], out_pdl0[:-1]) >= 0.9999
+        assert _cos(out_g[:live_m], out_ref[:live_m]) >= 0.9999
+        if live_m < m:
+            assert torch.count_nonzero(out_g[live_m:]) == 0
     del graph
+
+
+@pytest.mark.parametrize("fast_math", [True, False])
+@pytest.mark.parametrize("swiglu_limit", [None, 7.0])
+def test_nvfp4_decode_tc_narrow_k_scalar_epilogue_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+    fast_math: bool,
+    swiglu_limit: float | None,
+) -> None:
+    """Exercise the retained threads < 128 scalar FC1 epilogue fallback (k=512 -> warps=2,
+    threads=64) across PDL=1/0, fast_math, and swiglu_limit against independent oracles."""
+    from b12x.moe._shared.kernels.nvfp4_decode_tc import (
+        _select_fc1_warps,
+        launch_nvfp4_decode_tc,
+        nvfp4_decode_tc_scratch_layout,
+    )
+
+    require_b12x()
+    device = torch.device("cuda:0")
+    num_experts, hidden_size, intermediate_size, top_k, m = 16, 512, 256, 4, 4
+    assert _select_fc1_warps(hidden_size) * 32 < 128
+    if not nvfp4_decode_tc_supported(
+        k=hidden_size,
+        inter=intermediate_size,
+        m=m,
+        top_k=top_k,
+        activation="silu",
+    ):
+        pytest.skip("SM120+ NVFP4 decode TC MoE not supported for this geometry")
+
+    w1_fp4, w1_s, w1_alpha, a1_gs, w2_fp4, w2_s, w2_alpha, a2_gs = _make_nvfp4_weights(
+        num_experts, hidden_size, intermediate_size, device, seed=941
+    )
+    gen = torch.Generator(device=device).manual_seed(942)
+    x_scale = 0.5 if swiglu_limit is not None else 0.25
+    x = (
+        torch.randn(
+            (m, hidden_size), dtype=torch.bfloat16, device=device, generator=gen
+        )
+        * x_scale
+    )
+    topk_ids = torch.stack(
+        [
+            torch.randperm(
+                num_experts, device=device, dtype=torch.int32, generator=gen
+            )[:top_k]
+            for _ in range(m)
+        ]
+    )
+    topk_ids[-1, :] = -1
+    topk_weights = torch.full(
+        (m, top_k), 1.0 / top_k, dtype=torch.float32, device=device
+    )
+    topk_weights[-1, :] = 0.0
+
+    if fast_math:
+        experts = prepare_tp_moe_fp4_experts(
+            a=x,
+            a1_gscale=a1_gs,
+            w1_fp4=w1_fp4,
+            w1_blockscale=w1_s,
+            w1_alphas=w1_alpha,
+            a2_gscale=a2_gs,
+            w2_fp4=w2_fp4,
+            w2_blockscale=w2_s,
+            w2_alphas=w2_alpha,
+            activation="silu",
+            quant_mode="nvfp4",
+            w13_layout="w13",
+            swiglu_limit=swiglu_limit,
+        )
+        out_ref = torch.full(
+            (m, hidden_size), float("nan"), dtype=torch.bfloat16, device=device
+        )
+        with _prepare_nvfp4_binding(
+            a=x,
+            experts=experts,
+            topk_weights=topk_weights,
+            topk_ids=topk_ids,
+            output=out_ref,
+            decode_config=MoeDecodeConfig(
+                backend="micro",
+                route_planner="internal",
+                max_active_clusters=None,
+                nvfp4_decode_tc=False,
+            ),
+            fast_math=fast_math,
+        ) as (b_ref, ref_state):
+            assert ref_state.config.nvfp4_decode_tc is False
+            fused_moe.run(binding=b_ref)
+            torch.cuda.synchronize(device)
+    else:
+        out_ref = _torch_nvfp4_moe_ref(
+            x,
+            topk_ids,
+            topk_weights,
+            w1_fp4,
+            w1_s,
+            w1_alpha,
+            a1_gs,
+            w2_fp4,
+            w2_s,
+            w2_alpha,
+            a2_gs,
+            w13_layout="w13",
+            swiglu_limit=swiglu_limit,
+        )
+
+    slayout, snbytes = nvfp4_decode_tc_scratch_layout(
+        m, hidden_size, intermediate_size, top_k
+    )
+    off_fp4, sz_fp4 = slayout["inter_fp4"]
+    off_sf, sz_sf = slayout["inter_sf"]
+
+    def _run_with_pdl(pdl_val: str):
+        monkeypatch.setenv("B12X_SM120_CONSUMER_PDL", pdl_val)
+        scratch = torch.zeros((snbytes,), dtype=torch.uint8, device=device)
+        out = torch.full(
+            (m, hidden_size), float("nan"), dtype=torch.bfloat16, device=device
+        )
+        compiled = compile_nvfp4_decode_tc(
+            m=m,
+            k=hidden_size,
+            inter=intermediate_size,
+            top_k=top_k,
+            num_experts=num_experts,
+            w13_layout="w13",
+            swiglu_limit=swiglu_limit,
+            fast_math=fast_math,
+        )
+        launch_nvfp4_decode_tc(
+            a=x,
+            topk_ids=topk_ids,
+            topk_weights=topk_weights,
+            w1_base=w1_fp4,
+            w1s_base=w1_s,
+            w2_base=w2_fp4,
+            w2s_base=w2_s,
+            w1_alphas=w1_alpha,
+            w2_alphas=w2_alpha,
+            a1_gscale=a1_gs,
+            a2_gscale=a2_gs,
+            scratch=scratch,
+            output=out,
+            num_experts=num_experts,
+            inter=intermediate_size,
+            w13_layout="w13",
+            swiglu_limit=swiglu_limit,
+            fast_math=fast_math,
+            compiled=compiled,
+        )
+        torch.cuda.synchronize(device)
+        return (
+            scratch[off_fp4 : off_fp4 + sz_fp4].clone(),
+            scratch[off_sf : off_sf + sz_sf].clone(),
+            out.clone(),
+        )
+
+    fp4_pdl1, sf_pdl1, out_pdl1 = _run_with_pdl("1")
+    fp4_pdl0, sf_pdl0, out_pdl0 = _run_with_pdl("0")
+
+    assert torch.equal(fp4_pdl1, fp4_pdl0)
+    assert torch.equal(sf_pdl1, sf_pdl0)
+    assert torch.isfinite(out_pdl1).all()
+    assert torch.isfinite(out_pdl0).all()
+    assert torch.count_nonzero(out_pdl1[-1]) == 0
+    assert torch.count_nonzero(out_pdl0[-1]) == 0
+    assert _cos(out_pdl1[:-1], out_pdl0[:-1]) >= 0.9999
+    assert _cos(out_pdl1[:-1], out_ref[:-1]) >= 0.9999
+    assert _cos(out_pdl0[:-1], out_ref[:-1]) >= 0.9999
