@@ -2,7 +2,7 @@
 
 Every family here updates recurrent or convolution state in place, so
 ``reset`` copies the state pool (and output) back from a pristine clone taken
-after preparation, and the state pool is compared along with the output.
+before preparation, and the state pool is compared along with the output.
 
 - ``seq_gdn_prefill`` / ``seq_kda_prefill``: the delta-rule prefill
   (``sequence/_shared/delta_prefill``). The prepare kernel of a window runs on
@@ -21,21 +21,7 @@ from __future__ import annotations
 
 import torch
 
-from ._base import Scenario, _generator
-
-
-def _frozen_session(device, *requests):
-    from b12x.preparation import PreparationSession
-
-    session = PreparationSession(device=device, autotune=False, compile_workers=2)
-    session.__enter__()
-    try:
-        session.prepare(tuple(requests))
-        session.freeze()
-    except BaseException:
-        session.__exit__(None, None, None)
-        raise
-    return session
+from ._base import Scenario, _frozen_session, _generator
 
 
 def _restorer(pairs):
@@ -151,45 +137,51 @@ def _prefill(device, case, recipe):
         args["a"], args["b"] = args.pop("raw_g"), args.pop("raw_beta")
     run_kwargs = {"lower_bound": -5.0} if recipe == "kda" else {}
 
+    # Snapshot destinations before priming so skipped writes during replay
+    # cannot inherit the primed call's answers. make_inputs reads slots [0, S)
+    # and writes final slots [S, 2S) and checkpoint slots [2S, 3S).
+    written = tensors["recurrent_state"][max_seqs : 3 * max_seqs]
+    output = tensors["output"]
+    pristine = [(written, written.clone()), (output, output.clone())]
+    restore = _restorer(pristine)
+
     def call(state):
         (spec,) = state.layout.scratch_specs()
         scratch = torch.empty(spec.shape, dtype=spec.dtype, device=device)
         binding = state.bind(scratch=scratch, **args)
         return PreparedCall(
-            run=lambda: state.run(binding, **run_kwargs), owners=(scratch, binding)
+            run=lambda: state.run(binding, **run_kwargs),
+            reset=restore,
+            restore=restore,
+            owners=(scratch, binding),
         )
 
-    session = _frozen_session(
+    with _frozen_session(
         device, plan.request(name=f"race.{recipe}_prefill", prepare_call=call)
-    )
-    state = plan.prepared.state
-    (spec,) = state.layout.scratch_specs()
-    scratch = torch.empty(spec.shape, dtype=spec.dtype, device=device)
-    binding = op.bind(plan, scratch=scratch, **args)
-    # make_inputs reads slots [0, S) and writes final slots [S, 2S) and
-    # checkpoint slots [2S, 3S): restore and compare only the written ones.
-    written = binding.recurrent_state[max_seqs : 3 * max_seqs]
-    output = binding.output
-    pristine = [(written, written.clone()), (output, output.clone())]
+    ) as (session, release):
+        state = plan.prepared.state
+        (spec,) = state.layout.scratch_specs()
+        scratch = torch.empty(spec.shape, dtype=spec.dtype, device=device)
+        binding = op.bind(plan, scratch=scratch, **args)
 
-    def forward():
-        op.run(binding, **run_kwargs)
+        def forward():
+            op.run(binding, **run_kwargs)
 
-    try:
-        windows = state.layout.launched_windows(None, None)
-    except Exception:  # noqa: BLE001 - description only
-        windows = "?"
-    return Scenario(
-        forward=forward,
-        outputs={"output": output, "state": written},
-        reset=_restorer(pristine),
-        close=lambda: session.__exit__(None, None, None),
-        keepalive=[session, plan, binding, scratch, tensors, pristine],
-        description=(
-            f"{recipe.upper()} prefill heads {key_heads}/{value_heads} lengths {lengths} "
-            f"config {override.to_dict() if override is not None else 'default'} windows {windows}"
-        ),
-    )
+        try:
+            windows = state.layout.launched_windows(None, None)
+        except Exception:  # noqa: BLE001 - description only
+            windows = "?"
+        return Scenario(
+            forward=forward,
+            outputs={"output": output, "state": written},
+            reset=restore,
+            close=release(),
+            keepalive=[session, plan, binding, scratch, tensors, pristine],
+            description=(
+                f"{recipe.upper()} prefill heads {key_heads}/{value_heads} lengths {lengths} "
+                f"config {override.to_dict() if override is not None else 'default'} windows {windows}"
+            ),
+        )
 
 
 def seq_gdn_prefill(device, case) -> Scenario:
@@ -269,6 +261,10 @@ def seq_gdn_decode(device, case) -> Scenario:
     }
     plan = gdn.plan(caps, invocation=gdn.invocation_from_tensors(caps, **tensors))
 
+    pool, output = tensors["recurrent_state"], tensors["output"]
+    pristine = [(pool, pool.clone()), (output, output.clone())]
+    restore = _restorer(pristine)
+
     def call(state):
         if "scratch" not in tensors:
             (spec,) = state.layout.scratch_specs()
@@ -276,29 +272,29 @@ def seq_gdn_decode(device, case) -> Scenario:
                 spec.shape, dtype=spec.dtype, device=spec.device
             )
         binding = state.bind(**tensors)
-        return PreparedCall(run=lambda: state.run(binding))
+        return PreparedCall(
+            run=lambda: state.run(binding), reset=restore, restore=restore
+        )
 
-    session = _frozen_session(
+    with _frozen_session(
         device, plan.request(name="race.gdn_decode", prepare_call=call)
-    )
-    binding = gdn.bind(plan, **tensors)
-    pool, output = tensors["recurrent_state"], tensors["output"]
-    pristine = [(pool, pool.clone()), (output, output.clone())]
+    ) as (session, release):
+        binding = gdn.bind(plan, **tensors)
 
-    def forward():
-        gdn.run(binding)
+        def forward():
+            gdn.run(binding)
 
-    return Scenario(
-        forward=forward,
-        outputs={"output": output, "state": pool},
-        reset=_restorer(pristine),
-        close=lambda: session.__exit__(None, None, None),
-        keepalive=[session, plan, binding, tensors, pristine],
-        description=(
-            f"GDN decode heads {key_heads}/{value_heads} columns {columns} "
-            f"lengths {lengths} accepted {tuple(accepted)}"
-        ),
-    )
+        return Scenario(
+            forward=forward,
+            outputs={"output": output, "state": pool},
+            reset=restore,
+            close=release(),
+            keepalive=[session, plan, binding, tensors, pristine],
+            description=(
+                f"GDN decode heads {key_heads}/{value_heads} columns {columns} "
+                f"lengths {lengths} accepted {tuple(accepted)}"
+            ),
+        )
 
 
 # --------------------------------------------------------------------------
@@ -389,6 +385,10 @@ def seq_short_conv(device, case) -> Scenario:
     plan = short_conv.plan(caps, invocation=short_conv.invocation_from_tensors(**args))
     box = []
 
+    out = args["out"]
+    pristine = [(storage, storage.clone()), (out, torch.full_like(out, float("nan")))]
+    restore = _restorer(pristine)
+
     def call(prepared):
         scratch = {
             s.name: torch.empty(s.shape, dtype=s.dtype, device=s.device)
@@ -396,29 +396,32 @@ def seq_short_conv(device, case) -> Scenario:
         }
         binding = prepared.bind(plan=plan, scratch=scratch, **args)
         box.append(binding)
-        return PreparedCall(run=lambda: prepared.run(binding), output=binding.out)
+        return PreparedCall(
+            run=lambda: prepared.run(binding),
+            output=binding.out,
+            reset=restore,
+            restore=restore,
+        )
 
-    session = _frozen_session(
+    with _frozen_session(
         device, plan.request(name="race.short_conv", prepare_call=call)
-    )
-    binding = box[0]
-    out = args["out"]
-    pristine = [(storage, storage.clone()), (out, torch.full_like(out, float("nan")))]
+    ) as (session, release):
+        binding = box[0]
 
-    def forward():
-        short_conv.run(binding)
+        def forward():
+            short_conv.run(binding)
 
-    return Scenario(
-        forward=forward,
-        outputs={"out": out, "state": storage},
-        reset=_restorer(pristine),
-        close=lambda: session.__exit__(None, None, None),
-        keepalive=[session, plan, binding, args, storage, pristine],
-        description=(
-            f"short conv {mode} C={channels} taps={kernel_size} dilation={dilation} "
-            f"spec={speculative} lengths {tuple(lengths)}"
-        ),
-    )
+        return Scenario(
+            forward=forward,
+            outputs={"out": out, "state": storage},
+            reset=restore,
+            close=release(),
+            keepalive=[session, plan, binding, args, storage, pristine],
+            description=(
+                f"short conv {mode} C={channels} taps={kernel_size} dilation={dilation} "
+                f"spec={speculative} lengths {tuple(lengths)}"
+            ),
+        )
 
 
 FAMILIES = {

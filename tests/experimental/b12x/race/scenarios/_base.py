@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Callable
 
@@ -31,3 +32,26 @@ def _rows_for_waves(device, n, waves, tile_m=64, tile_n=128) -> int:
 
 def _generator(case) -> torch.Generator:
     return torch.Generator(device="cpu").manual_seed(int(case.get("seed", 5)))
+
+
+@contextmanager
+def _frozen_session(device, *requests):
+    """Prepare ``requests`` and freeze; close on failure unless released."""
+    from b12x.preparation import PreparationSession
+
+    session = PreparationSession(device=device, autotune=False, compile_workers=2)
+    session.__enter__()
+    owned = True
+
+    def release():
+        nonlocal owned
+        owned = False
+        return lambda: session.__exit__(None, None, None)
+
+    try:
+        session.prepare(tuple(requests))
+        session.freeze()
+        yield session, release
+    finally:
+        if owned:
+            session.__exit__(None, None, None)

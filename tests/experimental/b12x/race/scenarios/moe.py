@@ -33,7 +33,7 @@ import random
 
 import torch
 
-from ._base import Scenario, _generator
+from ._base import Scenario, _frozen_session, _generator
 
 
 def _routes(gen, m, num_experts, top_k, device):
@@ -152,7 +152,7 @@ def _fused_moe(device, case, *, mode, implementation, deterministic) -> Scenario
     """Prepare and freeze one exact-M ``fused_moe`` execution (the flow of
     ``b12x.testing.reference.helpers.make_tp_moe_fp4_binding``, kept open)."""
     from b12x.moe import fused_moe
-    from b12x.preparation import FrozenMapping, PreparationSession, PreparedCall
+    from b12x.preparation import FrozenMapping, PreparedCall
     from b12x.preparation.types import require_prepared
 
     m, top_k = case["m"], case["top_k"]
@@ -198,11 +198,7 @@ def _fused_moe(device, case, *, mode, implementation, deterministic) -> Scenario
     request = declaration.request(
         name=f"race.moe_{implementation}", prepare_call=prepare_call
     )
-    session = PreparationSession(device=device, autotune=False, compile_workers=2)
-    session.__enter__()
-    try:
-        session.prepare((request,))
-        session.freeze()
+    with _frozen_session(device, request) as (session, release):
         scratch = scratch_for(require_prepared(request.plan, "moe.decode"))
         binding = fused_moe.bind(request.plan, scratch=scratch, **tensors)
         selected = getattr(binding, "implementation", None)
@@ -219,31 +215,28 @@ def _fused_moe(device, case, *, mode, implementation, deterministic) -> Scenario
         torch.cuda.synchronize(device)
         if not bool(torch.isfinite(output).all()) or not bool(output.ne(0).any()):
             raise ValueError(f"case {case}: eager output is not finite and nonzero")
-    except BaseException:
-        session.__exit__(None, None, None)
-        raise
 
-    return Scenario(
-        forward=forward,
-        outputs={"out": output},
-        reset=lambda: output.fill_(float("nan")),
-        close=lambda: session.__exit__(None, None, None),
-        keepalive=[
-            session,
-            request,
-            binding,
-            scratch,
-            experts,
-            a,
-            topk_ids,
-            topk_weights,
-        ],
-        description=(
-            f"fused MoE {implementation} {mode} M={m} E={case['experts']} top_k={top_k} "
-            f"{case['hidden']}->{case['intermediate']}"
-            + (", deterministic output" if deterministic else "")
-        ),
-    )
+        return Scenario(
+            forward=forward,
+            outputs={"out": output},
+            reset=lambda: output.fill_(float("nan")),
+            close=release(),
+            keepalive=[
+                session,
+                request,
+                binding,
+                scratch,
+                experts,
+                a,
+                topk_ids,
+                topk_weights,
+            ],
+            description=(
+                f"fused MoE {implementation} {mode} M={m} E={case['experts']} top_k={top_k} "
+                f"{case['hidden']}->{case['intermediate']}"
+                + (", deterministic output" if deterministic else "")
+            ),
+        )
 
 
 def moe_w4a16(device, case) -> Scenario:
@@ -383,7 +376,7 @@ _W4A16_BARRIER_FENCE = (
     "            threadfence()\n"
 )
 _W4A16_MUTATION = {
-    "module": "b12x.moe._shared.kernels.w4a16.kernel",
+    "module": "b12x.moe._shared.kernels.w4a16.kernel.fused",
     "replace": [(_W4A16_BARRIER_FENCE, "")],
     "family": "moe_w4a16",
     "cases": [

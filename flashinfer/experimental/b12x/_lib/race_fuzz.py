@@ -10,11 +10,12 @@ kernels only slow down; a kernel that relies on warps finishing in a
 particular order (for example, publishing results through one thread before
 the rest of its CTA has written them) sees that order change.
 
-Any ``B12X_`` variable outside the compiler's operational set is part of the
-compile cache key, so instrumented kernels never share cache entries with
-normal ones, and spawned compile workers inherit the setting. The key's
-environment part is fixed once a process computes it, so the variable must be
-set before the first compile; changing it later has no effect.
+The resolved delay is part of ``b12x._lib.compiler``'s runtime toolchain key
+and source fingerprint, so instrumented kernels never share cache entries with
+normal ones (or with a different delay setting), and spawned compile workers
+inherit the setting. The toolchain key is fixed once a process computes it, so
+the variable must be set before the first compile; changing it later has no
+effect.
 """
 
 from __future__ import annotations
@@ -33,6 +34,11 @@ def delay_ns() -> int | None:
     if value <= 0:
         raise ValueError(f"{ENV} must be a positive delay in nanoseconds")
     return value
+
+
+def active_delay_ns() -> int | None:
+    """Return the resolved delay in effect for compilation in this process."""
+    return _installed_ns if _installed_ns is not None else delay_ns()
 
 
 def install_from_environment() -> None:

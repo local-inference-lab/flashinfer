@@ -15,21 +15,7 @@ from __future__ import annotations
 
 import torch
 
-from ._base import Scenario, _generator
-
-
-def _frozen_session(device, *requests):
-    from b12x.preparation import PreparationSession
-
-    session = PreparationSession(device=device, autotune=False, compile_workers=2)
-    session.__enter__()
-    try:
-        session.prepare(tuple(requests))
-        session.freeze()
-    except BaseException:
-        session.__exit__(None, None, None)
-        raise
-    return session
+from ._base import Scenario, _frozen_session, _generator
 
 
 def _poison(tensors):
@@ -103,26 +89,26 @@ def norm_mhc(device, case) -> Scenario:
             owners=(scratch, bound),
         )
 
-    session = _frozen_session(
+    with _frozen_session(
         device, plan.request(name=f"race.mhc_{operation}", prepare_call=call)
-    )
-    (spec,) = plan.scratch_specs()
-    scratch = torch.empty(spec.shape, dtype=spec.dtype, device=device)
-    result = outputs()
-    binding = mhc.bind(plan, scratch=scratch, tokens=tokens, **result)
-    run = mhc.run_pre if operation == "pre" else mhc.run_post_pre
+    ) as (session, release):
+        (spec,) = plan.scratch_specs()
+        scratch = torch.empty(spec.shape, dtype=spec.dtype, device=device)
+        result = outputs()
+        binding = mhc.bind(plan, scratch=scratch, tokens=tokens, **result)
+        run = mhc.run_pre if operation == "pre" else mhc.run_post_pre
 
-    def forward():
-        run(*args, **options, binding=binding)
+        def forward():
+            run(*args, **options, binding=binding)
 
-    return Scenario(
-        forward=forward,
-        outputs=result,
-        reset=_poison(result.values()),
-        close=lambda: session.__exit__(None, None, None),
-        keepalive=[session, plan, binding, scratch, args],
-        description=f"mHC {operation} tokens={tokens} hidden={hidden}",
-    )
+        return Scenario(
+            forward=forward,
+            outputs=result,
+            reset=_poison(result.values()),
+            close=release(),
+            keepalive=[session, plan, binding, scratch, args],
+            description=f"mHC {operation} tokens={tokens} hidden={hidden}",
+        )
 
 
 # --------------------------------------------------------------------------
@@ -172,21 +158,27 @@ def norm_hc_engram(device, case) -> Scenario:
             )
         ),
     )
-    session = _frozen_session(device, request)
+    with _frozen_session(device, request) as (session, release):
 
-    def forward():
-        hc.run_engram_mix(
-            state, projected, weights, eps=1e-20, plan=plan, out=output, token_mask=mask
+        def forward():
+            hc.run_engram_mix(
+                state,
+                projected,
+                weights,
+                eps=1e-20,
+                plan=plan,
+                out=output,
+                token_mask=mask,
+            )
+
+        return Scenario(
+            forward=forward,
+            outputs={"out": output},
+            reset=lambda: output.fill_(float("nan")),
+            close=release(),
+            keepalive=[session, plan, state, projected, weights, mask],
+            description=f"HyperConnection engram_mix tokens={tokens} hidden={hidden} mask={mask is not None}",
         )
-
-    return Scenario(
-        forward=forward,
-        outputs={"out": output},
-        reset=lambda: output.fill_(float("nan")),
-        close=lambda: session.__exit__(None, None, None),
-        keepalive=[session, plan, state, projected, weights, mask],
-        description=f"HyperConnection engram_mix tokens={tokens} hidden={hidden} mask={mask is not None}",
-    )
 
 
 # --------------------------------------------------------------------------
@@ -252,20 +244,24 @@ def quant_mxfp8(device, case) -> Scenario:
             run=lambda: state.run(source, values, scale_rows, scale_mma)
         ),
     )
-    session = _frozen_session(device, request)
-    raw_values = values.view(torch.uint8)
+    with _frozen_session(device, request) as (session, release):
+        raw_values = values.view(torch.uint8)
 
-    def forward():
-        mxfp8.quantize_rows(source, values, scale_rows, scale_mma, plan=plan)
+        def forward():
+            mxfp8.quantize_rows(source, values, scale_rows, scale_mma, plan=plan)
 
-    return Scenario(
-        forward=forward,
-        outputs={"values": raw_values, "scale_rows": scale_rows, "scale_mma": storage},
-        reset=_poison((raw_values, scale_rows, storage)),
-        close=lambda: session.__exit__(None, None, None),
-        keepalive=[session, plan, source, values, scale_mma],
-        description=f"MXFP8 row quantize {rows}x{columns} {dtype}",
-    )
+        return Scenario(
+            forward=forward,
+            outputs={
+                "values": raw_values,
+                "scale_rows": scale_rows,
+                "scale_mma": storage,
+            },
+            reset=_poison((raw_values, scale_rows, storage)),
+            close=release(),
+            keepalive=[session, plan, source, values, scale_mma],
+            description=f"MXFP8 row quantize {rows}x{columns} {dtype}",
+        )
 
 
 FAMILIES = {

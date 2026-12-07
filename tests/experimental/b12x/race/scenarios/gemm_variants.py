@@ -20,26 +20,7 @@ from __future__ import annotations
 
 import torch
 
-from ._base import Scenario, _generator, _rows_for_waves
-
-
-def _frozen_session(device, *requests):
-    """Prepare ``requests`` and freeze; the caller closes it (see gemm.py)."""
-    from b12x.preparation import PreparationSession
-
-    session = PreparationSession(device=device, autotune=False, compile_workers=2)
-    session.__enter__()
-    try:
-        session.prepare(tuple(requests))
-        session.freeze()
-    except BaseException:
-        session.__exit__(None, None, None)
-        raise
-    return session
-
-
-def _close(session):
-    return lambda: session.__exit__(None, None, None)
+from ._base import Scenario, _frozen_session, _generator, _rows_for_waves
 
 
 def _randn(gen, shape, scale, dtype, device):
@@ -92,27 +73,27 @@ def _packed_scenario(device, case, weight, source, *, label, activation_scale=No
             )
         )
 
-    session = _frozen_session(
+    with _frozen_session(
         device, plan.request(name=f"race.{label}", prepare_call=call)
-    )
-    options = (
-        {}
-        if activation_scale is None
-        else {"activation_global_scale": activation_scale}
-    )
+    ) as (session, release):
+        options = (
+            {}
+            if activation_scale is None
+            else {"activation_global_scale": activation_scale}
+        )
 
-    def forward():
-        blockscaled.mm(source, weight, out, plan=plan, **options)
+        def forward():
+            blockscaled.mm(source, weight, out, plan=plan, **options)
 
-    split = "" if case.get("split_k") is None else f" split_k={case['split_k']}"
-    return Scenario(
-        forward=forward,
-        outputs={"out": out},
-        reset=lambda: out.fill_(float("nan")),
-        close=_close(session),
-        keepalive=[session, plan, weight, source, activation_scale],
-        description=f"packed {label} {mode}{split} {rows}x{weight.in_features}->{weight.out_features}",
-    )
+        split = "" if case.get("split_k") is None else f" split_k={case['split_k']}"
+        return Scenario(
+            forward=forward,
+            outputs={"out": out},
+            reset=lambda: out.fill_(float("nan")),
+            close=release(),
+            keepalive=[session, plan, weight, source, activation_scale],
+            description=f"packed {label} {mode}{split} {rows}x{weight.in_features}->{weight.out_features}",
+        )
 
 
 def gemm_packed_nvfp4(device, case) -> Scenario:
@@ -252,24 +233,26 @@ def gemm_dense_nvfp4(device, case) -> Scenario:
             run=lambda: state.run(*lhs, *rhs, alpha, out, None, torch.bfloat16, None)
         )
 
-    session = _frozen_session(
+    with _frozen_session(
         device, plan.request(name="race.dense_nvfp4", prepare_call=call)
-    )
+    ) as (session, release):
 
-    def forward():
-        blockscaled.mm(lhs, rhs, out, plan=plan, alpha=alpha, out_dtype=torch.bfloat16)
+        def forward():
+            blockscaled.mm(
+                lhs, rhs, out, plan=plan, alpha=alpha, out_dtype=torch.bfloat16
+            )
 
-    return Scenario(
-        forward=forward,
-        outputs={"out": out},
-        reset=lambda: out.fill_(float("nan")),
-        close=_close(session),
-        keepalive=[session, plan, lhs, rhs, alpha],
-        description=(
-            f"dense NVFP4 {case.get('load_path', 'tma')} tile={tile} swap_ab={swap} "
-            f"{rows}x{k}->{n}"
-        ),
-    )
+        return Scenario(
+            forward=forward,
+            outputs={"out": out},
+            reset=lambda: out.fill_(float("nan")),
+            close=release(),
+            keepalive=[session, plan, lhs, rhs, alpha],
+            description=(
+                f"dense NVFP4 {case.get('load_path', 'tma')} tile={tile} swap_ab={swap} "
+                f"{rows}x{k}->{n}"
+            ),
+        )
 
 
 # --------------------------------------------------------------------------
@@ -317,29 +300,29 @@ def gemm_block_fp8_linear(device, case) -> Scenario:
         )
         return PreparedCall(run=lambda: state.run_binding(binding), output=output)
 
-    session = _frozen_session(
+    with _frozen_session(
         device, plan.request(name="race.block_fp8", prepare_call=call)
-    )
-    binding = bfl.bind(
-        plan,
-        scratch=owned["scratch"],
-        source=source,
-        packed_weight=packed,
-        output=output,
-        bias=bias,
-    )
+    ) as (session, release):
+        binding = bfl.bind(
+            plan,
+            scratch=owned["scratch"],
+            source=source,
+            packed_weight=packed,
+            output=output,
+            bias=bias,
+        )
 
-    def forward():
-        bfl.run(binding=binding)
+        def forward():
+            bfl.run(binding=binding)
 
-    return Scenario(
-        forward=forward,
-        outputs={"out": output},
-        reset=lambda: output.fill_(float("nan")),
-        close=_close(session),
-        keepalive=[session, plan, binding, owned, packed, source, bias],
-        description=f"block-FP8 linear {rows}x{k}->{n}",
-    )
+        return Scenario(
+            forward=forward,
+            outputs={"out": output},
+            reset=lambda: output.fill_(float("nan")),
+            close=release(),
+            keepalive=[session, plan, binding, owned, packed, source, bias],
+            description=f"block-FP8 linear {rows}x{k}->{n}",
+        )
 
 
 def gemm_tensor_fp8_linear(device, case) -> Scenario:
@@ -379,22 +362,22 @@ def gemm_tensor_fp8_linear(device, case) -> Scenario:
             )
         )
 
-    session = _frozen_session(
+    with _frozen_session(
         device, plan.request(name="race.tensor_fp8", prepare_call=call)
-    )
-    out = torch.empty((rows, n), dtype=torch.bfloat16, device=device)
+    ) as (session, release):
+        out = torch.empty((rows, n), dtype=torch.bfloat16, device=device)
 
-    def forward():
-        out.copy_(tfl.mm(source, packed, plan=plan))
+        def forward():
+            out.copy_(tfl.mm(source, packed, plan=plan))
 
-    return Scenario(
-        forward=forward,
-        outputs={"out": out},
-        reset=lambda: out.fill_(float("nan")),
-        close=_close(session),
-        keepalive=[session, plan, packed, source],
-        description=f"tensor-FP8 linear {rows}x{k}->{n}",
-    )
+        return Scenario(
+            forward=forward,
+            outputs={"out": out},
+            reset=lambda: out.fill_(float("nan")),
+            close=release(),
+            keepalive=[session, plan, packed, source],
+            description=f"tensor-FP8 linear {rows}x{k}->{n}",
+        )
 
 
 def gemm_wo_projection(device, case) -> Scenario:
@@ -443,22 +426,27 @@ def gemm_wo_projection(device, case) -> Scenario:
         binding = state.bind(scratch=scratch, source_tgd=source, weights=weights)
         return PreparedCall(run=lambda: state.run(binding))
 
-    session = _frozen_session(device, plan.request(name="race.wo", prepare_call=call))
-    scratch = tuple(torch.empty(s.shape, dtype=s.dtype, device=device) for s in specs)
-    binding = wo.bind(plan, scratch=scratch, source_tgd=source, weights=weights)
-    output = binding.output
+    with _frozen_session(device, plan.request(name="race.wo", prepare_call=call)) as (
+        session,
+        release,
+    ):
+        scratch = tuple(
+            torch.empty(s.shape, dtype=s.dtype, device=device) for s in specs
+        )
+        binding = wo.bind(plan, scratch=scratch, source_tgd=source, weights=weights)
+        output = binding.output
 
-    def forward():
-        wo.run(binding=binding, plan=plan)
+        def forward():
+            wo.run(binding=binding, plan=plan)
 
-    return Scenario(
-        forward=forward,
-        outputs={"out": output},
-        reset=lambda: output.fill_(float("nan")),
-        close=_close(session),
-        keepalive=[session, plan, binding, scratch, weights, source],
-        description=f"WO projection {rows}x{groups}x{width} rank {rank} -> {hidden}",
-    )
+        return Scenario(
+            forward=forward,
+            outputs={"out": output},
+            reset=lambda: output.fill_(float("nan")),
+            close=release(),
+            keepalive=[session, plan, binding, scratch, weights, source],
+            description=f"WO projection {rows}x{groups}x{width} rank {rank} -> {hidden}",
+        )
 
 
 # --------------------------------------------------------------------------
@@ -516,19 +504,22 @@ def gemm_bmm(device, case) -> Scenario:
             run=lambda: state.run(lhs, rhs, out, b_major=major, sf_axis=major)
         )
 
-    session = _frozen_session(device, plan.request(name="race.bmm", prepare_call=call))
+    with _frozen_session(device, plan.request(name="race.bmm", prepare_call=call)) as (
+        session,
+        release,
+    ):
 
-    def forward():
-        gemm.bmm(lhs, rhs, out, plan=plan, **spec)
+        def forward():
+            gemm.bmm(lhs, rhs, out, plan=plan, **spec)
 
-    return Scenario(
-        forward=forward,
-        outputs={"out": out},
-        reset=lambda: out.fill_(float("nan")),
-        close=_close(session),
-        keepalive=[session, plan, lhs, rhs],
-        description=f"MXFP8 BMM {major}-major B={batch} M={m} K={k} N={n}",
-    )
+        return Scenario(
+            forward=forward,
+            outputs={"out": out},
+            reset=lambda: out.fill_(float("nan")),
+            close=release(),
+            keepalive=[session, plan, lhs, rhs],
+            description=f"MXFP8 BMM {major}-major B={batch} M={m} K={k} N={n}",
+        )
 
 
 def gemm_mla_query_projection(device, case) -> Scenario:
@@ -564,20 +555,23 @@ def gemm_mla_query_projection(device, case) -> Scenario:
             run=lambda: state.run(q_nope, weight, q_pe, out, q_scale=q_scale)
         )
 
-    session = _frozen_session(device, plan.request(name="race.mla", prepare_call=call))
+    with _frozen_session(device, plan.request(name="race.mla", prepare_call=call)) as (
+        session,
+        release,
+    ):
 
-    def forward():
-        mla.run(q_nope, weight, q_pe, out, plan=plan, q_scale=q_scale)
+        def forward():
+            mla.run(q_nope, weight, q_pe, out, plan=plan, q_scale=q_scale)
 
-    raw = out.view(torch.uint8) if fp8 else out
-    return Scenario(
-        forward=forward,
-        outputs={"out": raw},
-        reset=lambda: raw.fill_(0x7F if fp8 else float("nan")),
-        close=_close(session),
-        keepalive=[session, plan, weight, q_nope, q_pe, q_scale],
-        description=f"MLA query projection heads={heads} M={m} out={dtype}",
-    )
+        raw = out.view(torch.uint8) if fp8 else out
+        return Scenario(
+            forward=forward,
+            outputs={"out": raw},
+            reset=lambda: raw.fill_(0x7F if fp8 else float("nan")),
+            close=release(),
+            keepalive=[session, plan, weight, q_nope, q_pe, q_scale],
+            description=f"MLA query projection heads={heads} M={m} out={dtype}",
+        )
 
 
 # --------------------------------------------------------------------------
@@ -610,20 +604,23 @@ def gemm_bf16_gemv(device, case) -> Scenario:
     def call(state):
         return PreparedCall(run=lambda: state.run(x, weight, out=out, bias=bias))
 
-    session = _frozen_session(device, plan.request(name="race.gemv", prepare_call=call))
+    with _frozen_session(device, plan.request(name="race.gemv", prepare_call=call)) as (
+        session,
+        release,
+    ):
 
-    def forward():
-        bf16_gemv.mm(x, weight, out=out, bias=bias, plan=plan)
+        def forward():
+            bf16_gemv.mm(x, weight, out=out, bias=bias, plan=plan)
 
-    return Scenario(
-        forward=forward,
-        outputs={"out": out},
-        reset=lambda: out.fill_(float("nan")),
-        close=_close(session),
-        keepalive=[session, plan, x, weight, bias],
-        description=f"BF16 projection {backend} {rows}x{k}->{n}"
-        + (" +bias" if bias is not None else ""),
-    )
+        return Scenario(
+            forward=forward,
+            outputs={"out": out},
+            reset=lambda: out.fill_(float("nan")),
+            close=release(),
+            keepalive=[session, plan, x, weight, bias],
+            description=f"BF16 projection {backend} {rows}x{k}->{n}"
+            + (" +bias" if bias is not None else ""),
+        )
 
 
 FAMILIES = {

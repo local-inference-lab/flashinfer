@@ -32,6 +32,19 @@ import torch
 class NoisyScenario(AssertionError):
     """Quiet replays disagree beyond what the check can tolerate."""
 
+    def __init__(
+        self,
+        message: str,
+        *,
+        output: str | None = None,
+        spread: float | None = None,
+        worst: Mapping[str, float] | None = None,
+    ):
+        super().__init__(message)
+        self.output = output
+        self.spread = spread
+        self.worst = dict(worst) if worst is not None else {}
+
 
 @dataclass
 class RaceReport:
@@ -76,7 +89,9 @@ class ReplayCheck:
         self.device = device or next(iter(outputs.values())).device
         self.outputs = dict(outputs)
         self.names = list(self.outputs)
+        caller_stream = torch.cuda.current_stream(self.device)
         self.stream = torch.cuda.Stream(device=self.device)
+        self.stream.wait_stream(caller_stream)
 
         def step():
             if reset is not None:
@@ -126,14 +141,20 @@ class ReplayCheck:
                 if self.quiet_spread[n] > broken:
                     raise NoisyScenario(
                         f"output {n}: quiet replays already differ by "
-                        f"{self.quiet_spread[n]:.3g} of the output scale"
+                        f"{self.quiet_spread[n]:.3g} of the output scale",
+                        output=n,
+                        spread=self.quiet_spread[n],
+                        worst=self.quiet_spread,
                     )
             else:
                 self.limits[n] = 0.0
                 if self.quiet_spread[n]:
                     raise NoisyScenario(
                         f"output {n}: {int(self.quiet_spread[n])} integer values differ "
-                        "between quiet replays; canonicalize them"
+                        "between quiet replays; canonicalize them",
+                        output=n,
+                        spread=self.quiet_spread[n],
+                        worst=self.quiet_spread,
                     )
 
     def _replay(self):
@@ -146,12 +167,15 @@ class ReplayCheck:
             return (cur != ref).sum().float()
         cur, ref = cur.float(), ref.float()
         finite = torch.isfinite(ref)
+        same_nonfinite = (torch.isnan(cur) & torch.isnan(ref)) | (cur == ref)
         diff = torch.where(finite, (cur - ref).abs(), torch.zeros_like(ref))
-        # NaN compares false; make a broken finiteness pattern infinitely wrong.
-        diff = torch.where(
-            torch.isfinite(cur) == finite, diff, torch.full_like(ref, float("inf"))
+        # NaN compares false; make any changed finiteness or non-finite kind infinitely wrong.
+        matching_class = torch.where(finite, torch.isfinite(cur), same_nonfinite)
+        diff = torch.where(matching_class, diff, torch.full_like(ref, float("inf")))
+        return (
+            torch.nan_to_num(diff, nan=float("inf"), posinf=float("inf")).amax()
+            / self.scales[n]
         )
-        return torch.nan_to_num(diff, nan=float("inf")).amax() / self.scales[n]
 
     def _compare_ops(self):
         torch.stack([self._error(n) for n in self.names], out=self.errors)
@@ -163,10 +187,13 @@ class ReplayCheck:
                 continue
             cur, ref = self.outputs[n], self.refs[n]
             if self.floating[n]:
-                bad = (cur.float() - ref.float()).abs() > self.limits[n] * self.scales[
-                    n
-                ]
-                bad |= torch.isfinite(cur) != torch.isfinite(ref)
+                cur_f, ref_f = cur.float(), ref.float()
+                finite = torch.isfinite(ref_f)
+                same_nonfinite = (torch.isnan(cur_f) & torch.isnan(ref_f)) | (
+                    cur_f == ref_f
+                )
+                bad = (cur_f - ref_f).abs() > self.limits[n] * self.scales[n]
+                bad |= ~torch.where(finite, torch.isfinite(cur_f), same_nonfinite)
             else:
                 bad = cur != ref
             entry = {"error_over_scale": round(err, 4), "elements": int(bad.sum())}
