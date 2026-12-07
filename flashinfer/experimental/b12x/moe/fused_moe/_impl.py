@@ -8253,6 +8253,8 @@ class _PreparedW4A8TrellisWeights:
     trellis_bits: int
     trellis_codebook: str = "procedural_npk"
     trellis_alphabet: str = "e4m3"
+    per_expert_rates: bool = False
+    per_expert_assignment_digest: str | None = None
     # The coupled boundary divides by the exact Sylvester norm and keeps its
     # per-expert arithmetic in FP32.
     trellis_exact_hadamard: bool = True
@@ -8440,18 +8442,29 @@ def prepare_b12x_trellis_w4a8_weights(
             raise ValueError(f"{name} must live on CPU or CUDA")
         return tensor.to(device=device)
 
+    per_expert_rates = False
+    per_expert_assignment_digest: str | None = None
     if isinstance(weights, TrellisMxPerExpertWeights):
-        from b12x.moe._shared.p8.rates import pack_per_expert_streams_cpu
+        from b12x.moe._shared.p8.rates import (
+            pack_per_expert_streams_cpu,
+            per_expert_assignment_sha256,
+        )
 
         rate_set = tuple(rate for rate in PER_EXPERT_RATES if rate in weights.w13_banks)
-        w13_cpu, w2_cpu, _, _, _ = pack_per_expert_streams_cpu(
-            weights.w13_banks,
-            weights.w2_banks,
-            weights.expert_rates,
-            weights.expert_slots,
-            rate_set=rate_set,
-            hidden=hidden,
-            intermediate=local,
+        w13_cpu, w2_cpu, rates_cpu, w13_base_cpu, w2_base_cpu = (
+            pack_per_expert_streams_cpu(
+                weights.w13_banks,
+                weights.w2_banks,
+                weights.expert_rates,
+                weights.expert_slots,
+                rate_set=rate_set,
+                hidden=hidden,
+                intermediate=local,
+            )
+        )
+        per_expert_rates = True
+        per_expert_assignment_digest = per_expert_assignment_sha256(
+            rates_cpu, w13_base_cpu, w2_base_cpu
         )
         w13 = w13_cpu.to(device=device).view(torch.int16).reshape(-1).contiguous()
         w2 = w2_cpu.to(device=device).view(torch.int16).reshape(-1).contiguous()
@@ -8618,6 +8631,8 @@ def prepare_b12x_trellis_w4a8_weights(
         trellis_bits=bits,
         trellis_codebook=plan.trellis_codebook,
         trellis_alphabet=weights.alphabet,
+        per_expert_rates=per_expert_rates,
+        per_expert_assignment_digest=per_expert_assignment_digest,
         trellis_pre_quantized_a=_TRELLISMX_PRE_QUANTIZED_A,
         boundary=boundary,
         w13_layout=plan.w13_layout,
@@ -15825,8 +15840,18 @@ def _on_cuda(tensor: torch.Tensor) -> bool:
 
 
 def _require_unpacked_trellismx_fallback(record: _PreparedW4A8TrellisWeights) -> None:
-    """Reject non-P8 TrellisMX fallback on unsupported alphabets or packed P8 storage."""
+    """Reject non-P8 TrellisMX fallback on per-expert streams, unsupported alphabets, or packed P8 storage."""
 
+    if (
+        getattr(record, "per_expert_rates", False)
+        or record.w13.ndim != 5
+        or record.w2.ndim != 4
+    ):
+        raise ValueError(
+            "non-P8 TrellisMX fallback supports uniform-rate weights only; "
+            "this bundle carries per-expert variable-rate streams "
+            "(attach a P8 runtime with trellismx_p8.attach_trellismx_p8_runtime)"
+        )
     if record.trellis_alphabet != "e4m3":
         raise ValueError(
             "non-P8 TrellisMX fallback supports alphabet='e4m3' only; "

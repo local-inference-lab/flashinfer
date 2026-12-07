@@ -601,8 +601,8 @@ def test_p8_native_compile_version_and_contract_pin(
     assert len(captured_specs) == 1
     compile_spec = captured_specs[0]
     assert compile_spec.kernel_id == "glm53.p8.native.tp"
-    assert p8_native_kernel.P8_NATIVE_COMPILE_VERSION == 43
-    assert compile_spec.version == 43
+    assert p8_native_kernel.P8_NATIVE_COMPILE_VERSION == 44
+    assert compile_spec.version == 44
     payload = json.loads(compile_spec.json_key)
     field_map = (
         dict(payload["facts"])
@@ -1156,3 +1156,233 @@ def test_p8_example_cli_validates_bench_arguments(args: list[str], match: str) -
     )
     assert proc.returncode == 2
     assert match in proc.stderr
+
+
+def _synthetic_per_expert_v2_dense_sidecar(
+    *,
+    experts: int,
+    hidden: int,
+    intermediate: int,
+    rates_order: tuple[str, ...] = ("k2", "k4"),
+    alphabet: str = "e4m3",
+    world_size: int = 2,
+    layer: int = 0,
+    rank: int = 0,
+):
+    from b12x.moe._shared.p8.p8_coupled_scales import tensor_sha256
+    from b12x.moe._shared.p8.rates import PAIR_MIX_INCREMENT, PAIR_MIX_MULTIPLIER
+
+    gen = torch.Generator(device="cpu").manual_seed(71)
+    counts = {r: 0 for r in ("k2", "p25", "k3", "k4")}
+    expert_rate = torch.empty(experts, dtype=torch.uint8)
+    expert_slot = torch.empty(experts, dtype=torch.uint16)
+    for e in range(experts):
+        r = rates_order[e % len(rates_order)]
+        expert_rate[e] = RATE_CODE[r]
+        expert_slot[e] = counts[r]
+        counts[r] += 1
+    w13_scale = torch.randint(
+        120,
+        124,
+        (experts, 2 * intermediate, hidden // 32),
+        generator=gen,
+        dtype=torch.int32,
+    ).to(torch.uint8)
+    w2_scale = torch.randint(
+        120,
+        124,
+        (experts, hidden, intermediate // 32),
+        generator=gen,
+        dtype=torch.int32,
+    ).to(torch.uint8)
+    tensors: dict[str, torch.Tensor] = {
+        "expert_rate_u8": expert_rate,
+        "expert_slot_u16": expert_slot,
+        "w13_scale_ue8m0": w13_scale,
+        "w2_scale_ue8m0": w2_scale,
+        "gate_up_suh_fp16": torch.ones(hidden, dtype=torch.float16),
+        "intermediate_scales_fp16": torch.ones(
+            (experts, 3 * intermediate), dtype=torch.float16
+        ),
+        "down_svh_fp16": torch.ones(hidden, dtype=torch.float16),
+        "coupled_sign_draw_u8": torch.zeros(experts, dtype=torch.uint8),
+    }
+    for rate in rates_order:
+        cnt = counts[rate]
+        if cnt == 0:
+            continue
+        words = 2 * RATE_TILE_U32[rate]
+        tensors[f"w13_trellis_{rate}"] = torch.randint(
+            -32768,
+            32767,
+            (2, cnt, hidden // 16, intermediate // 16, words),
+            generator=gen,
+            dtype=torch.int16,
+        )
+        tensors[f"w2_trellis_{rate}"] = torch.randint(
+            -32768,
+            32767,
+            (cnt, intermediate // 16, hidden // 16, words),
+            generator=gen,
+            dtype=torch.int16,
+        )
+    metadata: dict[str, str] = {
+        "schema": PER_EXPERT_SCHEMA_V2,
+        "layer": str(layer),
+        "rank": str(rank),
+        "tp_size": str(world_size),
+        "world_size": str(world_size),
+        "law": "procedural-npk",
+        "alphabet": alphabet,
+        "compander_scale": "2.0" if alphabet in ("e4m3", "hybrid") else "1.4",
+        "scale": "ue8m0-k32",
+        "pair_mix_multiplier": str(PAIR_MIX_MULTIPLIER),
+        "pair_mix_increment": str(PAIR_MIX_INCREMENT),
+        "rate_set": ",".join(rates_order),
+        "rate_assignment_sha256": "b" * 64,
+        "sha256_w13_scale_ue8m0": tensor_sha256(w13_scale),
+        "sha256_w2_scale_ue8m0": tensor_sha256(w2_scale),
+        **{f"experts_{r}": str(c) for r, c in counts.items()},
+    }
+    for name in ("gate_up_suh_fp16", "intermediate_scales_fp16", "down_svh_fp16"):
+        metadata[f"sha256_{name}"] = tensor_sha256(tensors[name])
+    return tensors, metadata
+
+
+def test_p8_direct_split_k_large_batch_no_scale_overlap() -> None:
+    """Direct RP2 split-K partials start past all live residual scale rows (M=192, H=5120, I=256)."""
+    _require_sm120()
+    from b12x.moe._shared.p8.launch import P8LaunchConfig
+    from b12x.moe._shared.p8.p8_native_kernel import (
+        P8NativeTPMoE,
+        P8TensorSource,
+        compile_p8_programs,
+    )
+
+    dev = torch.device("cuda")
+    experts, hidden, intermediate, topk, tokens = 64, 5120, 256, 1, 192
+    tensors, metadata = _synthetic_per_expert_v2_dense_sidecar(
+        experts=experts, hidden=hidden, intermediate=intermediate
+    )
+    opts = P8RuntimeOptions(
+        compact_scale_storage=True,
+        compact_input_storage=True,
+        rp2_direct_max_tokens=tokens,
+    )
+    rt = P8NativeTPMoE(
+        P8TensorSource(tensors, metadata),
+        device=dev,
+        tp_rank=0,
+        world_size=2,
+        layer=0,
+        topk=topk,
+        hidden=hidden,
+        intermediate=intermediate,
+        options=opts,
+    )
+    assert rt.program_spec.rp2_stride == 256
+
+    torch.manual_seed(101)
+    x = torch.randn(tokens, hidden, device=dev, dtype=torch.bfloat16) * 0.25
+    ids = (torch.arange(tokens, device=dev, dtype=torch.int32) % experts).reshape(
+        tokens, topk
+    )
+    w = torch.ones(tokens, topk, device=dev, dtype=torch.float32)
+
+    # Split-K=4 direct RP2 (tile_m=16, live residual scales occupy 71,680 bytes > 65,536).
+    rt.install_compiled_programs(
+        compile_p8_programs(rt.program_spec, tokens, 0), tokens
+    )
+    (spec_split,) = rt.scratch_specs(dev, tokens)
+    scratch_split = torch.full(
+        (spec_split.nbytes,), 0x5A, dtype=torch.uint8, device=dev
+    )
+    out_split = torch.empty_like(x)
+    rt(x, w, ids, out=out_split, scratch=scratch_split)
+
+    # Unsplit direct RP2 reference (direct_tile_m=32 disables FC1 split-K while keeping exact RP2 math).
+    cfg_unsplit = P8LaunchConfig(direct_tile_m=32, rp2_stride=256)
+    unsplit_spec = rt.launch_spec(cfg_unsplit)
+    rt.install_compiled_programs(
+        compile_p8_programs(unsplit_spec, tokens, 0), tokens, cfg_unsplit
+    )
+    (spec_unsplit,) = rt.scratch_specs(dev, tokens, cfg_unsplit)
+    scratch_unsplit = torch.full(
+        (spec_unsplit.nbytes,), 0x5A, dtype=torch.uint8, device=dev
+    )
+    out_unsplit = torch.empty_like(x)
+    rt(x, w, ids, out=out_unsplit, scratch=scratch_unsplit, config=cfg_unsplit)
+    torch.cuda.synchronize()
+
+    assert torch.isfinite(out_split).all()
+    diff = (out_split.float() - out_unsplit.float()).abs()
+    rms = float(out_unsplit.float().pow(2).mean().sqrt().item())
+    assert rms > 0.1
+    assert float(diff.max().item()) <= 0.0625
+    assert float(diff[153:].max().item()) <= 0.0625
+
+
+def test_p8_direct_single_expert_more_tasks_than_ctas() -> None:
+    """Single-expert direct RP2 with >752 FC2 tasks keeps its work counter disjoint from expert_tile_base[1]."""
+    _require_sm120()
+    from b12x.moe._shared.p8.p8_native_kernel import (
+        P8NativeTPMoE,
+        P8TensorSource,
+        compile_p8_programs,
+    )
+
+    dev = torch.device("cuda")
+    experts, hidden, intermediate, topk, tokens = 1, 1024, 256, 1, 129
+    tensors, metadata = _synthetic_per_expert_v2_dense_sidecar(
+        experts=experts, hidden=hidden, intermediate=intermediate
+    )
+    opts = P8RuntimeOptions(
+        compact_scale_storage=True,
+        compact_input_storage=True,
+        rp2_direct_max_tokens=192,
+    )
+    rt = P8NativeTPMoE(
+        P8TensorSource(tensors, metadata),
+        device=dev,
+        tp_rank=0,
+        world_size=2,
+        layer=0,
+        topk=topk,
+        hidden=hidden,
+        intermediate=intermediate,
+        options=opts,
+    )
+
+    torch.manual_seed(202)
+    x = torch.randn(tokens, hidden, device=dev, dtype=torch.bfloat16) * 0.25
+    ids = torch.zeros(tokens, topk, device=dev, dtype=torch.int32)
+    w = torch.ones(tokens, topk, device=dev, dtype=torch.float32)
+
+    rt.install_compiled_programs(
+        compile_p8_programs(rt.program_spec, tokens, 0), tokens
+    )
+    (spec_batch,) = rt.scratch_specs(dev, tokens)
+    scratch_batch = torch.full(
+        (spec_batch.nbytes,), 0x5A, dtype=torch.uint8, device=dev
+    )
+    out_batch = torch.empty_like(x)
+    rt(x, w, ids, out=out_batch, scratch=scratch_batch)
+
+    rt.install_compiled_programs(compile_p8_programs(rt.program_spec, 1, 0), 1)
+    (spec_one,) = rt.scratch_specs(dev, 1)
+    scratch_one = torch.zeros((spec_one.nbytes,), dtype=torch.uint8, device=dev)
+    out_per_token = torch.empty_like(x)
+    for i in range(tokens):
+        rt(
+            x[i : i + 1],
+            w[i : i + 1],
+            ids[i : i + 1],
+            out=out_per_token[i : i + 1],
+            scratch=scratch_one,
+        )
+    torch.cuda.synchronize()
+
+    assert torch.isfinite(out_batch).all()
+    diff = (out_batch.float() - out_per_token.float()).abs()
+    assert float(out_per_token.float().pow(2).mean().sqrt().item()) > 0.1
+    assert float(diff.max().item()) <= 0.0625

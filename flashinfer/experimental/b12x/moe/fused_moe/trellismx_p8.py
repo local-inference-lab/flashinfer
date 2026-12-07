@@ -101,6 +101,8 @@ from b12x.moe._shared.p8.plan import (
 from b12x.moe._shared.p8.rates import (
     decode_csf_block_payload_expert_chunk,
     decode_csf_block_payload_storage,
+    per_expert_assignment_sha256,
+    uniform_rate_assignment_sha256,
     validate_csf_block_payload_storage,
 )
 from b12x.moe._shared.p8.scratch import P8_ARENA_ALIGNMENT
@@ -490,6 +492,8 @@ _RECORD_FIELDS = (
     "trellis_bits",
     "trellis_codebook",
     "trellis_alphabet",
+    "per_expert_rates",
+    "per_expert_assignment_digest",
     "trellis_exact_hadamard",
     "trellis_fp32_boundary",
     "trellis_pre_quantized_a",
@@ -515,6 +519,12 @@ _RUNTIME_TENSORS = (
     "w2_sfb",
     "scale_component_packed",
 )
+#: Runtime launch-table tensors read as raw pointers for per-expert codec and address lookup.
+_RUNTIME_TABLE_HANDLES = (
+    "expert_rate",
+    "w13_expert_base_upload",
+    "w2_expert_base",
+)
 #: Runtime settings the attachment verifies and then holds fixed.
 _RUNTIME_SETTINGS = (
     "device",
@@ -525,6 +535,7 @@ _RUNTIME_SETTINGS = (
     "trellis_bits",
     "rate_set",
     "alphabet",
+    "per_expert_rates",
     "swiglu_limit",
     "full_coupled",
     "deterministic_output",
@@ -708,7 +719,10 @@ class TrellisMxP8Attachment(_P8Entry):
                 )
         for name, recorded in self._settings:
             current = getattr(runtime, name, _MISSING)
-            if current is _MISSING and name == "csf_inline_scales":
+            if current is _MISSING and name in (
+                "csf_inline_scales",
+                "per_expert_rates",
+            ):
                 current = False
             if not _same_setting(current, recorded):
                 raise TrellisMxP8IncompatibleError(
@@ -885,6 +899,47 @@ def _launch_tensor(runtime: object, name: str, device: torch.device) -> torch.Te
         tensor.data_ptr() % 16 == 0,
         f"the P8 runtime's {name} must start 16-byte aligned; it starts "
         f"{tensor.data_ptr() % 16} bytes past a boundary",
+    )
+    return tensor
+
+
+def _launch_table(
+    runtime: object,
+    name: str,
+    device: torch.device,
+    *,
+    expected_shape: tuple[int, ...],
+    allowed_dtypes: tuple[torch.dtype, ...],
+) -> torch.Tensor:
+    """A runtime launch-table tensor read as a raw pointer, layout- and shape-checked."""
+
+    tensor = _attribute(runtime, name)
+    _require(
+        isinstance(tensor, torch.Tensor), f"the P8 runtime's {name} must be a tensor"
+    )
+    _require(
+        tensor.device == device,
+        f"the P8 runtime's {name} lives on {tensor.device}, the bundle on {device}",
+    )
+    _require(
+        tensor.is_contiguous(),
+        f"the P8 runtime's {name} must be contiguous: its kernels read it through "
+        "a raw pointer",
+    )
+    _require(
+        tensor.dtype in allowed_dtypes,
+        f"the P8 runtime's {name} must have dtype in {allowed_dtypes}; got {tensor.dtype}",
+    )
+    _require(
+        tuple(tensor.shape) == expected_shape,
+        f"the P8 runtime's {name} must have shape {expected_shape}; "
+        f"got {tuple(tensor.shape)}",
+    )
+    align = tensor.element_size()
+    _require(
+        tensor.data_ptr() % align == 0,
+        f"the P8 runtime's {name} must be {align}-byte aligned; it starts "
+        f"{tensor.data_ptr() % align} bytes past a boundary",
     )
     return tensor
 
@@ -1217,7 +1272,61 @@ def _verify_contents(
     hidden = int(record.hidden_size)
     local = int(record.intermediate_size)
     digests: tuple[tuple[str, str], ...] = ()
-    if bool(getattr(runtime, "per_expert_rates", False)):
+    runtime_per_expert = bool(getattr(runtime, "per_expert_rates", False))
+    record_per_expert = bool(getattr(record, "per_expert_rates", False))
+    _require(
+        runtime_per_expert == record_per_expert,
+        f"the P8 runtime has per_expert_rates={runtime_per_expert}, "
+        f"the prepared bundle has per_expert_rates={record_per_expert}",
+    )
+    has_any_table = any(hasattr(runtime, name) for name in _RUNTIME_TABLE_HANDLES)
+    assignment_digest_entry: tuple[tuple[str, str], ...] = ()
+    if runtime_per_expert or has_any_table:
+        table_specs = (
+            ("expert_rate", (experts,), (torch.int32,)),
+            ("w13_expert_base_upload", (2 * experts,), (torch.int32, torch.int64)),
+            ("w2_expert_base", (experts,), (torch.int32, torch.int64)),
+        )
+        for t_name, expected_shape, allowed_dtypes in table_specs:
+            tensors[t_name] = _launch_table(
+                runtime,
+                t_name,
+                device,
+                expected_shape=expected_shape,
+                allowed_dtypes=allowed_dtypes,
+            )
+        actual_assignment = per_expert_assignment_sha256(
+            tensors["expert_rate"],
+            tensors["w13_expert_base_upload"],
+            tensors["w2_expert_base"],
+        )
+        if runtime_per_expert:
+            expected_assignment = getattr(record, "per_expert_assignment_digest", None)
+            _require(
+                isinstance(expected_assignment, str) and len(expected_assignment) == 64,
+                "per-expert P8 attachment requires a canonical assignment digest on "
+                "the prepared bundle; prepare the bundle again",
+            )
+        else:
+            expected_assignment = uniform_rate_assignment_sha256(
+                experts=experts,
+                hidden=hidden,
+                intermediate=local,
+                trellis_bits=int(record.trellis_bits),
+            )
+        _require(
+            actual_assignment == expected_assignment,
+            "the P8 runtime's per-expert rate/base tables do not match the prepared "
+            "bundle's expert-to-weight assignment",
+        )
+        if content_digests and "per_expert_assignment" in content_digests:
+            _require(
+                actual_assignment == content_digests["per_expert_assignment"],
+                "the P8 runtime's expert assignment tables changed after attachment; "
+                f"{_REATTACH}",
+            )
+        assignment_digest_entry = (("per_expert_assignment", actual_assignment),)
+    if runtime_per_expert:
         _same_bytes("w13_stream", tensors["w13_stream"], record.w13)
         _same_bytes("w2_stream", tensors["w2_stream"], record.w2)
     else:
@@ -1348,7 +1457,7 @@ def _verify_contents(
             tensors["scale_component_packed"],
             _packed_boundary(record),
         )
-    return tensors, digests
+    return tensors, digests + assignment_digest_entry
 
 
 def _check_activation(experts: PreparedExperts) -> None:
@@ -1494,6 +1603,7 @@ def attach_trellismx_p8_runtime(
 
     expected_identity = _entry_identity(backend, contract, resolved)
     if isinstance(previous, TrellisMxP8Descriptor):
+        previous.check_record(record)
         _require(
             previous.identity == expected_identity,
             "the runtime differs from the one this deserialized bundle was attached "
@@ -1578,11 +1688,20 @@ def attach_trellismx_p8_runtime(
             (name, _TensorIdentity.of(final_tensors[name])) for name in _RECORD_TENSORS
         ),
         _fields=tuple((name, getattr(record, name)) for name in _RECORD_FIELDS),
-        _handles=tuple((name, tensors[name]) for name in _RUNTIME_TENSORS),
+        _handles=tuple((name, tensors[name]) for name in _RUNTIME_TENSORS)
+        + tuple(
+            (name, tensors[name]) for name in _RUNTIME_TABLE_HANDLES if name in tensors
+        ),
         _settings=tuple(
             (name, _attribute(runtime, name))
             for name in _RUNTIME_SETTINGS
-            if name not in ("rate_set", "alphabet") or hasattr(runtime, name)
+            if name not in ("rate_set", "alphabet", "per_expert_rates")
+            or hasattr(runtime, name)
+        )
+        + (
+            ()
+            if hasattr(runtime, "per_expert_rates")
+            else (("per_expert_rates", False),)
         )
         + resolved.values,
         resident_nbytes=sum(private.values()),

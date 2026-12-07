@@ -262,9 +262,11 @@ class P8SmallMPhase2Kernel(P8W4A8MaterializedPhase2Kernel):
         packed_output_tiles: cutlass.Int32,
         max_active_clusters: cutlass.Int32,
         stream: cuda.CUstream,
+        work_counter: cute.Tensor | None = None,
     ):
         """Extend the 16-argument parent launch ABI with scale_component and per-expert rate tables."""
 
+        counter = expert_tile_base if work_counter is None else work_counter
         grid_z = Int32(564)
         min_blocks = 2
         if cutlass.const_expr(
@@ -304,6 +306,7 @@ class P8SmallMPhase2Kernel(P8W4A8MaterializedPhase2Kernel):
             task_expert,
             task_valid_rows,
             expert_tile_base,
+            counter,
             down_alpha,
             global_scale,
             trellis_lut,
@@ -1823,6 +1826,7 @@ class P8SmallMPhase2Kernel(P8W4A8MaterializedPhase2Kernel):
         task_expert: cute.Tensor,
         task_valid_rows: cute.Tensor,
         expert_tile_base: cute.Tensor,
+        work_counter: cute.Tensor,
         down_alpha: cute.Tensor,
         global_scale: cute.Tensor,
         trellis_lut: cute.Tensor,
@@ -1959,7 +1963,7 @@ class P8SmallMPhase2Kernel(P8W4A8MaterializedPhase2Kernel):
                             )
                         else:
                             next_t = Int32(gdimz) + atomic_add_global_i32(
-                                get_ptr_as_int64(expert_tile_base, Int32(1)),
+                                get_ptr_as_int64(work_counter, Int32(0)),
                                 Int32(1),
                             )
                         st_shared_u32(smem_base, Uint32(next_t))

@@ -314,6 +314,86 @@ def pack_per_expert_streams_cpu(
     return w13_stream, w2_stream, rates_i32, w13_base, w2_base
 
 
+def per_expert_assignment_sha256(
+    expert_rate: torch.Tensor,
+    w13_expert_base: torch.Tensor,
+    w2_expert_base: torch.Tensor,
+) -> str:
+    """Canonical SHA-256 digest of a per-expert rate and stream-base assignment.
+
+    Accepts ``w13_expert_base`` either in ``[2, E]`` layout or interleaved
+    ``[2 * E]`` upload layout (``[gate_0, up_0, gate_1, up_1, ...]``).
+    """
+    if expert_rate.ndim != 1 or expert_rate.is_floating_point():
+        raise ValueError(
+            f"expert_rate must be a 1D integer tensor; got {expert_rate.dtype} {tuple(expert_rate.shape)}"
+        )
+    rate_cpu = expert_rate.detach().to(device="cpu", dtype=torch.int32).contiguous()
+    experts = int(rate_cpu.shape[0])
+    if w13_expert_base.is_floating_point():
+        raise ValueError(
+            f"w13_expert_base must be an integer tensor; got {w13_expert_base.dtype}"
+        )
+    if w13_expert_base.ndim == 2 and tuple(w13_expert_base.shape) == (2, experts):
+        w13_flat = (
+            w13_expert_base.detach()
+            .transpose(0, 1)
+            .reshape(-1)
+            .to(device="cpu", dtype=torch.int64)
+            .contiguous()
+        )
+    elif w13_expert_base.ndim == 1 and int(w13_expert_base.shape[0]) == 2 * experts:
+        w13_flat = (
+            w13_expert_base.detach().to(device="cpu", dtype=torch.int64).contiguous()
+        )
+    else:
+        raise ValueError(
+            f"w13_expert_base must have shape {(2, experts)} or {(2 * experts,)}; "
+            f"got {tuple(w13_expert_base.shape)}"
+        )
+    if (
+        w2_expert_base.ndim != 1
+        or int(w2_expert_base.shape[0]) != experts
+        or w2_expert_base.is_floating_point()
+    ):
+        raise ValueError(
+            f"w2_expert_base must be an integer tensor of shape {(experts,)}; "
+            f"got {w2_expert_base.dtype} {tuple(w2_expert_base.shape)}"
+        )
+    w2_cpu = w2_expert_base.detach().to(device="cpu", dtype=torch.int64).contiguous()
+    hasher = hashlib.sha256()
+    hasher.update(f"p8-assignment-v1:{experts}:".encode())
+    hasher.update(memoryview(rate_cpu.numpy().astype("<i4", copy=False)))
+    hasher.update(memoryview(w13_flat.numpy().astype("<i8", copy=False)))
+    hasher.update(memoryview(w2_cpu.numpy().astype("<i8", copy=False)))
+    return hasher.hexdigest()
+
+
+def uniform_rate_assignment_sha256(
+    *,
+    experts: int,
+    hidden: int,
+    intermediate: int,
+    trellis_bits: int,
+) -> str:
+    """Canonical SHA-256 digest of a uniform-rate expert assignment."""
+    name = f"k{int(trellis_bits)}"
+    if name not in RATE_CODE:
+        raise ValueError(f"unsupported uniform trellis_bits={trellis_bits}")
+    experts = int(experts)
+    tile = RATE_TILE_U32[name]
+    rate = torch.full((experts,), RATE_CODE[name], dtype=torch.int32)
+    w13_half_expert = (int(hidden) // 16) * (int(intermediate) // 16) * tile
+    w13_half = experts * w13_half_expert
+    w13_base = torch.empty((2, experts), dtype=torch.int64)
+    w13_base[0] = torch.arange(experts, dtype=torch.int64) * w13_half_expert
+    w13_base[1] = w13_base[0] + w13_half
+    w2_base = torch.arange(experts, dtype=torch.int64) * (
+        (int(intermediate) // 16) * (int(hidden) // 16) * tile
+    )
+    return per_expert_assignment_sha256(rate, w13_base, w2_base)
+
+
 def pack_row_base_csf_to_block_payload(
     row_base: torch.Tensor,
     bitplane: torch.Tensor,

@@ -345,8 +345,28 @@ class P8H128NarrowFC1Kernel(P8W4A8MaterializedPhase1Kernel):
         )
 
     @cute.jit
+    def _split_k_partials_base(
+        self,
+        num_routes: Int32,
+        input_k128_tiles: Int32,
+    ) -> Int64:
+        num_tokens = (num_routes + Int32(self.num_topk) - Int32(1)) // Int32(
+            self.num_topk
+        )
+        rp2_stride = Int32(int(getattr(self, "p8_input_rowpack_stride", 192)))
+        active_scale_bytes = Int64(rp2_stride + num_tokens) * Int64(
+            input_k128_tiles * Int32(4)
+        )
+        aligned = ((active_scale_bytes + Int64(1023)) // Int64(1024)) * Int64(1024)
+        base = Int64(65536)
+        if aligned > base:
+            base = aligned
+        return base
+
+    @cute.jit
     def _choose_split_k(
         self,
+        num_routes: Int32,
         base_tasks: Int32,
         input_k128_tiles: Int32,
         allocated_scale_bytes: Int64,
@@ -367,14 +387,11 @@ class P8H128NarrowFC1Kernel(P8W4A8MaterializedPhase1Kernel):
             ):
                 cand = Int32(2)
             if cand > Int32(1):
-                active_scale_bytes = Int64(
-                    int(getattr(self, "p8_input_rowpack_stride", 192)) + 32
-                ) * Int64(input_k128_tiles * Int32(4))
-                need_bytes = Int64(65536) + Int64(base_tasks * cand) * Int64(1024)
-                if (
-                    active_scale_bytes <= Int64(65536)
-                    and need_bytes <= allocated_scale_bytes
-                ):
+                partials_base = self._split_k_partials_base(
+                    num_routes, input_k128_tiles
+                )
+                need_bytes = partials_base + Int64(base_tasks * cand) * Int64(1024)
+                if need_bytes <= allocated_scale_bytes:
                     split_k = cand
         return split_k
 
@@ -402,18 +419,21 @@ class P8H128NarrowFC1Kernel(P8W4A8MaterializedPhase1Kernel):
         packed_w13_tiles: cutlass.Int32,
         max_active_clusters: cutlass.Int32,
         stream: cuda.CUstream,
+        work_counter: cute.Tensor | None = None,
     ):
+        counter = expert_tile_base if work_counter is None else work_counter
         grid_z = max_active_clusters * Int32(self.cta_budget)
         min_blocks = self.cta_budget
         if cutlass.const_expr(self._split_k_supported()):
-            base_tasks = Int32(task_expert.shape[0]) * intermediate_tiles
+            num_routes = Int32(task_expert.shape[0])
+            base_tasks = num_routes * intermediate_tiles
             allocated_scale_bytes = (
-                Int64(Int32(expert_tile_base.shape[0]) + Int32(task_expert.shape[0]))
+                Int64(Int32(alpha.shape[0]) + Int32(1) + num_routes)
                 * Int64(self.tile_m)
                 * Int64(input_k128_tiles * Int32(16))
             )
             split_k = self._choose_split_k(
-                base_tasks, input_k128_tiles, allocated_scale_bytes
+                num_routes, base_tasks, input_k128_tiles, allocated_scale_bytes
             )
             grid_z = base_tasks * split_k
             if cutlass.const_expr(self.num_warps == 4 and self.p8_pipeline_stages == 2):
@@ -440,6 +460,7 @@ class P8H128NarrowFC1Kernel(P8W4A8MaterializedPhase1Kernel):
                 task_expert,
                 task_valid_rows,
                 expert_tile_base,
+                counter,
                 alpha,
                 input_global_scale,
                 trellis_lut,
@@ -472,6 +493,7 @@ class P8H128NarrowFC1Kernel(P8W4A8MaterializedPhase1Kernel):
                 task_expert,
                 task_valid_rows,
                 expert_tile_base,
+                counter,
                 alpha,
                 input_global_scale,
                 trellis_lut,
@@ -2391,6 +2413,7 @@ class P8H128NarrowFC1Kernel(P8W4A8MaterializedPhase1Kernel):
         k_split: Int32 = Int32(0),
         split_k: Int32 = Int32(1),
         signal_pdl_before_epilogue: Int32 = Int32(0),
+        partials_base: Int64 = Int64(65536),
     ):
         grouped_compact = bool(
             getattr(self, "p8_grouped_rp2", False)
@@ -3005,7 +3028,7 @@ class P8H128NarrowFC1Kernel(P8W4A8MaterializedPhase1Kernel):
                     if q < valid_rows:
                         orig_route = token_map[source_m_tile * Int32(16) + q].to(Int32)
                         route_base_task = orig_route * intermediate_tiles + output_tile
-                        slot_byte_base = Int64(65536) + (
+                        slot_byte_base = partials_base + (
                             Int64(route_base_task) * Int64(split_k) + Int64(k_split)
                         ) * Int64(1024)
                         for nt in cutlass.range_constexpr(self.p8_n8_per_warp):
@@ -3033,7 +3056,7 @@ class P8H128NarrowFC1Kernel(P8W4A8MaterializedPhase1Kernel):
                                 u1,
                             )
                 else:
-                    slot_byte_base = Int64(65536) + (
+                    slot_byte_base = partials_base + (
                         Int64(base_task) * Int64(split_k) + Int64(k_split)
                     ) * Int64(1024)
                     if q == Int32(0):
@@ -3090,7 +3113,7 @@ class P8H128NarrowFC1Kernel(P8W4A8MaterializedPhase1Kernel):
                                 up_acc[0][nt][1] = cutlass.Float32(0.0)
                                 up_acc[0][nt][2] = cutlass.Float32(0.0)
                                 up_acc[0][nt][3] = cutlass.Float32(0.0)
-                            task_slot_base = Int64(65536) + (
+                            task_slot_base = partials_base + (
                                 Int64(route_base_task) * Int64(split_k)
                             ) * Int64(1024)
                             if split_k == Int32(10):
@@ -3235,7 +3258,7 @@ class P8H128NarrowFC1Kernel(P8W4A8MaterializedPhase1Kernel):
                                 up_acc[0][nt][3] = cutlass.Float32(0.0)
                             s_idx = Int32(0)
                             while s_idx < split_k:
-                                rd_base = Int64(65536) + (
+                                rd_base = partials_base + (
                                     Int64(base_task) * Int64(split_k) + Int64(s_idx)
                                 ) * Int64(1024)
                                 for nt in cutlass.range_constexpr(self.p8_n8_per_warp):
@@ -4274,6 +4297,7 @@ class P8H128NarrowFC1Kernel(P8W4A8MaterializedPhase1Kernel):
         task_expert: cute.Tensor,
         task_valid_rows: cute.Tensor,
         expert_tile_base: cute.Tensor,
+        work_counter: cute.Tensor,
         alpha: cute.Tensor,
         input_global_scale: cute.Tensor,
         trellis_lut: cute.Tensor,
@@ -4394,7 +4418,7 @@ class P8H128NarrowFC1Kernel(P8W4A8MaterializedPhase1Kernel):
                             )
                         else:
                             next_t = Int32(gdimz) + atomic_add_global_i32(
-                                get_ptr_as_int64(expert_tile_base, Int32(0)),
+                                get_ptr_as_int64(work_counter, Int32(0)),
                                 Int32(1),
                             )
                         st_shared_u32(smem_base, Uint32(next_t))
@@ -4405,14 +4429,16 @@ class P8H128NarrowFC1Kernel(P8W4A8MaterializedPhase1Kernel):
                 else:
                     task = total_tasks
         elif cutlass.const_expr(self._split_k_supported()):
-            base_tasks = Int32(task_expert.shape[0]) * intermediate_tiles
+            num_routes = Int32(task_expert.shape[0])
+            base_tasks = num_routes * intermediate_tiles
             allocated_scale_bytes = (
-                Int64(Int32(expert_tile_base.shape[0]) + Int32(task_expert.shape[0]))
+                Int64(Int32(alpha.shape[0]) + Int32(1) + num_routes)
                 * Int64(self.tile_m)
                 * Int64(input_k128_tiles * Int32(16))
             )
+            partials_base = self._split_k_partials_base(num_routes, input_k128_tiles)
             split_k = self._choose_split_k(
-                base_tasks, input_k128_tiles, allocated_scale_bytes
+                num_routes, base_tasks, input_k128_tiles, allocated_scale_bytes
             )
             active_base_tasks = base_tasks
             if cutlass.const_expr(getattr(self, "p8_grouped_rp2", False)):
@@ -4504,6 +4530,7 @@ class P8H128NarrowFC1Kernel(P8W4A8MaterializedPhase1Kernel):
                         k_split,
                         split_k,
                         single_wave,
+                        partials_base,
                     )
                     if single_wave != Int32(0):
                         pdl_signaled = Int32(1)
@@ -4512,7 +4539,7 @@ class P8H128NarrowFC1Kernel(P8W4A8MaterializedPhase1Kernel):
                         cute.arch.sync_threads()
                         if tid == Int32(0):
                             next_t = Int32(gdimz) + atomic_add_global_i32(
-                                get_ptr_as_int64(expert_tile_base, Int32(0)),
+                                get_ptr_as_int64(work_counter, Int32(0)),
                                 Int32(1),
                             )
                             st_shared_u32(smem_base, Uint32(next_t))

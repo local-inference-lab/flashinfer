@@ -480,6 +480,8 @@ class P8DecodePrologueRP2Kernel:
         task_expert: cute.Tensor,
         task_valid_rows: cute.Tensor,
         expert_tile_base: cute.Tensor,
+        fc1_work_counter: cute.Tensor,
+        fc2_work_counter: cute.Tensor,
         intermediate_tiles: cutlass.Int32,
         stream: cuda.CUstream,
     ):
@@ -496,6 +498,8 @@ class P8DecodePrologueRP2Kernel:
             task_expert,
             task_valid_rows,
             expert_tile_base,
+            fc1_work_counter,
+            fc2_work_counter,
             intermediate_tiles,
         ).launch(
             grid=(num_tokens * h512_per_row + Int32(1), 1, 1),
@@ -518,6 +522,8 @@ class P8DecodePrologueRP2Kernel:
         task_expert: cute.Tensor,
         task_valid_rows: cute.Tensor,
         expert_tile_base: cute.Tensor,
+        fc1_work_counter: cute.Tensor,
+        fc2_work_counter: cute.Tensor,
         intermediate_tiles: cutlass.Int32,
     ):
         tidx, _, _ = cute.arch.thread_idx()
@@ -740,8 +746,8 @@ class P8DecodePrologueRP2Kernel:
                             task_expert[my_tile] = my_e
                             token_map[my_tile * Int32(16) + Int32(8)] = my_vrows
                     if lane == Int32(0):
-                        expert_tile_base[Int32(0)] = Int32(0)
-                        expert_tile_base[Int32(1)] = Int32(0)
+                        fc1_work_counter[Int32(0)] = Int32(0)
+                        fc2_work_counter[Int32(0)] = Int32(0)
                         expert_tile_base[num_experts] = total_tiles
                     z = lane
                     while z < total_tiles * intermediate_tiles:
@@ -885,8 +891,8 @@ class P8DecodePrologueRP2Kernel:
                             s_prefix_base + (num_routes << Int32(2)),
                             Uint32(total_tiles),
                         )
-                        expert_tile_base[Int32(0)] = Int32(0)
-                        expert_tile_base[Int32(1)] = Int32(0)
+                        fc1_work_counter[Int32(0)] = Int32(0)
+                        fc2_work_counter[Int32(0)] = Int32(0)
                         expert_tile_base[num_experts] = total_tiles
                 cute.arch.sync_threads()
                 num_tiles = Int32(
@@ -912,8 +918,8 @@ class P8DecodePrologueRP2Kernel:
                     task_expert[r] = topk_ids[r].to(Int32)
                     r += Int32(128)
                 if tid == Int32(0):
-                    expert_tile_base[Int32(0)] = Int32(0)
-                    expert_tile_base[Int32(1)] = Int32(0)
+                    fc1_work_counter[Int32(0)] = Int32(0)
+                    fc2_work_counter[Int32(0)] = Int32(0)
                     expert_tile_base[num_experts] = num_routes
                 z = tid
                 while z < num_routes * intermediate_tiles:
@@ -932,7 +938,8 @@ class P8GroupedM16PrologueKernel:
     Block ``num_tokens * 8`` histograms routed expert IDs in shared memory, orders
     M16 tiles longest-processing-time first (``k4 -> k3 -> p25 -> k2``), writes
     ``task_expert``, ``task_valid_rows``, ``token_map``, and ``expert_tile_base``,
-    and resets the FC1/FC2 work-stealing counters in ``expert_tile_base[0:2]``.
+    and resets the FC1/FC2 work-stealing counters in ``fc1_work_counter[0]`` and
+    ``fc2_work_counter[0]``.
     """
 
     threads_per_cta = 128
@@ -951,6 +958,8 @@ class P8GroupedM16PrologueKernel:
         task_expert: cute.Tensor,
         task_valid_rows: cute.Tensor,
         expert_tile_base: cute.Tensor,
+        fc1_work_counter: cute.Tensor,
+        fc2_work_counter: cute.Tensor,
         stream: cuda.CUstream,
     ):
         num_tokens = Int32(a_input.shape[0])
@@ -966,6 +975,8 @@ class P8GroupedM16PrologueKernel:
             task_expert,
             task_valid_rows,
             expert_tile_base,
+            fc1_work_counter,
+            fc2_work_counter,
         ).launch(
             grid=(num_tokens * h512_per_row + Int32(1), 1, 1),
             block=[self.threads_per_cta, 1, 1],
@@ -987,6 +998,8 @@ class P8GroupedM16PrologueKernel:
         task_expert: cute.Tensor,
         task_valid_rows: cute.Tensor,
         expert_tile_base: cute.Tensor,
+        fc1_work_counter: cute.Tensor,
+        fc2_work_counter: cute.Tensor,
     ):
         tidx, _, _ = cute.arch.thread_idx()
         bidx, _, _ = cute.arch.block_idx()
@@ -1235,8 +1248,8 @@ class P8GroupedM16PrologueKernel:
                     inv_tiles = (inv_cnt + Int32(15)) >> Int32(4)
                     st_shared_u32(s_tile_base + (num_experts << Int32(2)), Uint32(off4))
                     total_tiles = off4 + inv_tiles
-                    expert_tile_base[Int32(0)] = Int32(0)
-                    expert_tile_base[Int32(1)] = Int32(0)
+                    fc1_work_counter[Int32(0)] = Int32(0)
+                    fc2_work_counter[Int32(0)] = Int32(0)
                     expert_tile_base[num_experts] = total_tiles
             cute.arch.sync_threads()
             e_idx = tid
@@ -1886,6 +1899,8 @@ class P8DynamicKernelBackend(MoEDynamicKernelBackend):
                 grouped_experts,
                 task_valid_rows,
                 expert_tile_base,
+                task_head,
+                task_tail,
                 gate_tile_cnt,
                 stream,
             )
@@ -1911,6 +1926,7 @@ class P8DynamicKernelBackend(MoEDynamicKernelBackend):
                 Int32(b_w13.shape[0]) // Int32(256),
                 max_active_clusters,
                 stream,
+                work_counter=task_head,
             )
             self.materialized_phase2_kernel(
                 intermediate_u32,
@@ -1932,6 +1948,7 @@ class P8DynamicKernelBackend(MoEDynamicKernelBackend):
                 Int32(b_down.shape[0]) // Int32(256),
                 max_active_clusters,
                 stream,
+                work_counter=task_tail,
             )
         elif cutlass.const_expr(self._use_grouped_m16_1plane()):
             assert trellis_rotations is not None
@@ -1986,6 +2003,8 @@ class P8DynamicKernelBackend(MoEDynamicKernelBackend):
                 task_expert,
                 task_valid_rows,
                 expert_tile_base,
+                task_head,
+                task_tail,
                 stream,
             )
             self.p8_m16_phase1_kernel(
@@ -2010,6 +2029,7 @@ class P8DynamicKernelBackend(MoEDynamicKernelBackend):
                 Int32(b_w13.shape[0]) // Int32(256),
                 max_active_clusters,
                 stream,
+                work_counter=task_head,
             )
             self.p8_m16_phase2_kernel(
                 intermediate_u32,
@@ -2031,6 +2051,7 @@ class P8DynamicKernelBackend(MoEDynamicKernelBackend):
                 Int32(b_down.shape[0]) // Int32(256),
                 max_active_clusters,
                 stream,
+                work_counter=task_tail,
             )
         elif cutlass.const_expr(self._use_grouped_m64_prefill()):
             assert trellis_rotations is not None

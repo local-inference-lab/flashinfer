@@ -2071,3 +2071,311 @@ def test_csf_inline_pickle_rebind_and_detach_plan(fake_backend) -> None:
             experts=raw_unattached,
             capacity=moe.ExecutionCapacity(max_tokens=8, top_k=_TOP_K),
         )
+
+
+def _prepare_mixed_k2_k4_e4m3_bundle():
+    """Prepare a 2-expert mixed K2/K4 E4M3 TrellisMxPerExpertWeights bundle on CPU."""
+    from b12x.moe._shared.p8.rates import (
+        PAIR_MIX_INCREMENT,
+        PAIR_MIX_MULTIPLIER,
+        PER_EXPERT_SCHEMA_V2,
+        RATE_CODE,
+        RATE_TILE_U32,
+    )
+
+    experts, hidden, local, top_k = 2, _H, _I, 1
+    gen = torch.Generator(device="cpu").manual_seed(77)
+    w13_banks = {
+        "k2": torch.randint(
+            -32768,
+            32767,
+            (2, 1, hidden // 16, local // 16, 2 * RATE_TILE_U32["k2"]),
+            generator=gen,
+            dtype=torch.int16,
+        ),
+        "k4": torch.randint(
+            -32768,
+            32767,
+            (2, 1, hidden // 16, local // 16, 2 * RATE_TILE_U32["k4"]),
+            generator=gen,
+            dtype=torch.int16,
+        ),
+    }
+    w2_banks = {
+        "k2": torch.randint(
+            -32768,
+            32767,
+            (1, local // 16, hidden // 16, 2 * RATE_TILE_U32["k2"]),
+            generator=gen,
+            dtype=torch.int16,
+        ),
+        "k4": torch.randint(
+            -32768,
+            32767,
+            (1, local // 16, hidden // 16, 2 * RATE_TILE_U32["k4"]),
+            generator=gen,
+            dtype=torch.int16,
+        ),
+    }
+    expert_rates = torch.tensor([RATE_CODE["k2"], RATE_CODE["k4"]], dtype=torch.uint8)
+    expert_slots = torch.tensor([0, 0], dtype=torch.uint16)
+    w13_scale = torch.full((experts, 2 * local, hidden // 32), 127, dtype=torch.uint8)
+    w2_scale = torch.full((experts, hidden, local // 32), 127, dtype=torch.uint8)
+    gate_up_suh = torch.ones(hidden, dtype=torch.float16)
+    intermediate_scales = torch.ones((experts, 3 * local), dtype=torch.float16)
+    down_svh = torch.ones(hidden, dtype=torch.float16)
+    sign_draw = torch.zeros(experts, dtype=torch.uint8)
+
+    sidecar_tensors = {
+        "w13_trellis_k2": w13_banks["k2"],
+        "w13_trellis_k4": w13_banks["k4"],
+        "w2_trellis_k2": w2_banks["k2"],
+        "w2_trellis_k4": w2_banks["k4"],
+        "expert_rate_u8": expert_rates,
+        "expert_slot_u16": expert_slots,
+        "w13_scale_ue8m0": w13_scale,
+        "w2_scale_ue8m0": w2_scale,
+        "gate_up_suh_fp16": gate_up_suh,
+        "intermediate_scales_fp16": intermediate_scales,
+        "down_svh_fp16": down_svh,
+        "coupled_sign_draw_u8": sign_draw,
+    }
+    metadata = {
+        "schema": PER_EXPERT_SCHEMA_V2,
+        "law": "procedural-npk",
+        "compander_scale": "2.0",
+        "alphabet": "e4m3",
+        "scale": "ue8m0-k32",
+        "boundary": "coupled-h512-h128-suh-svh-v1",
+        "activation": "silu-cap10",
+        "rate_set": "k2,k4",
+        "pair_mix_multiplier": str(PAIR_MIX_MULTIPLIER),
+        "pair_mix_increment": str(PAIR_MIX_INCREMENT),
+        "experts_k2": "1",
+        "experts_p25": "0",
+        "experts_k3": "0",
+        "experts_k4": "1",
+        "hidden": str(hidden),
+        "experts_start": "0",
+        "experts_end": str(experts),
+        "intermediate_per_rank": str(local),
+        "topk": str(top_k),
+        "world_size": "1",
+        "slice_begin": "0",
+        "slice_end": str(local),
+    }
+    prepared = trellismx.prepare_trellismx_experts(
+        sidecar_tensors,
+        metadata,
+        num_experts=experts,
+        hidden_size=hidden,
+        intermediate_size=local,
+        top_k=top_k,
+        device=torch.device("cpu"),
+    )
+    tensors = {
+        "w13_banks": w13_banks,
+        "w2_banks": w2_banks,
+        "expert_rates": expert_rates,
+        "expert_slots": expert_slots,
+        "w13_scale_ue8m0": w13_scale,
+        "w2_scale_ue8m0": w2_scale,
+        "gate_up_suh_fp16": gate_up_suh,
+        "intermediate_scales_fp16": intermediate_scales,
+        "down_svh_fp16": down_svh,
+    }
+    return prepared, tensors
+
+
+def _per_expert_runtime(
+    fake_backend,
+    tensors,
+    prepared,
+    *,
+    expert_rates: torch.Tensor | None = None,
+    expert_slots: torch.Tensor | None = None,
+    compact_scales: bool = False,
+):
+    from b12x.moe._shared.p8.rates import pack_per_expert_streams_cpu
+
+    record = _record(prepared)
+    rates = tensors["expert_rates"] if expert_rates is None else expert_rates
+    slots = tensors["expert_slots"] if expert_slots is None else expert_slots
+    w13_stream, w2_stream, rate_i32, w13_base, w2_base = pack_per_expert_streams_cpu(
+        tensors["w13_banks"],
+        tensors["w2_banks"],
+        rates,
+        slots,
+        rate_set=("k2", "k4"),
+        hidden=int(record.hidden_size),
+        intermediate=int(record.intermediate_size),
+    )
+    fake_tensors = {
+        "w13_trellis": w13_stream.view(torch.int16),
+        "w2_trellis": w2_stream.view(torch.int16),
+        "w13_scale_ue8m0": tensors["w13_scale_ue8m0"],
+        "w2_scale_ue8m0": tensors["w2_scale_ue8m0"],
+        "gate_up_suh_fp16": tensors["gate_up_suh_fp16"],
+        "intermediate_scales_fp16": tensors["intermediate_scales_fp16"],
+        "down_svh_fp16": tensors["down_svh_fp16"],
+    }
+    dummy_record = SimpleNamespace(
+        w13=record.w13,
+        num_experts=record.num_experts,
+        hidden_size=record.hidden_size,
+        intermediate_size=record.intermediate_size,
+        trellis_bits=record.trellis_bits,
+        intermediate_rotations=record.intermediate_rotations
+        if record.intermediate_rotations.ndim == 2
+        else trellismx_p8._unpack_boundary_rotations(
+            record.intermediate_rotations,
+            experts=int(record.num_experts),
+            hidden=int(record.hidden_size),
+            intermediate=int(record.intermediate_size),
+        ),
+        w13_sfb=record.w13_sfb,
+        w2_sfb=record.w2_sfb,
+    )
+    runtime = fake_backend.runtime_class(
+        fake_tensors,
+        dummy_record,
+        top_k=1,
+        per_expert_rates=True,
+        rate_set=("k2", "k4"),
+        alphabet="e4m3",
+        compact_scale_storage=compact_scales,
+    )
+    runtime.w13_stream = w13_stream.contiguous()
+    runtime.w2_stream = w2_stream.contiguous()
+    runtime.expert_rate = rate_i32.contiguous()
+    runtime.w13_expert_base = w13_base.contiguous()
+    runtime.w13_expert_base_upload = w13_base.transpose(0, 1).reshape(-1).contiguous()
+    runtime.w2_expert_base = w2_base.contiguous()
+    if compact_scales:
+        runtime.w13_scale_mx = runtime.w13_sfb
+        runtime.w2_scale_mx = runtime.w2_sfb
+    runtime.program_spec = dataclasses.replace(
+        runtime.program_spec,
+        rate_set=("k2", "k4"),
+        alphabet="e4m3",
+    )
+    runtime.program_declaration = (
+        runtime.program_declaration[0],
+        runtime.program_spec,
+    )
+    return runtime
+
+
+def test_p8_attachment_rejects_swapped_per_expert_assignment_and_table_tampering(
+    fake_backend,
+) -> None:
+    """Swapping per-expert assignments with identical streams/counts fails at attach, check_runtime, verify, and rebind."""
+    from b12x.moe._shared.p8.rates import RATE_CODE
+
+    prepared, tensors = _prepare_mixed_k2_k4_e4m3_bundle()
+    assert _record(prepared).per_expert_rates is True
+    assert isinstance(_record(prepared).per_expert_assignment_digest, str)
+
+    good_rt = _per_expert_runtime(fake_backend, tensors, prepared)
+    swapped_rates = torch.tensor([RATE_CODE["k4"], RATE_CODE["k2"]], dtype=torch.uint8)
+    swapped_rt = _per_expert_runtime(
+        fake_backend, tensors, prepared, expert_rates=swapped_rates
+    )
+    # Confirm the stream payloads are byte-identical despite swapped expert assignments.
+    assert torch.equal(good_rt.w13_stream, swapped_rt.w13_stream)
+    assert torch.equal(good_rt.w2_stream, swapped_rt.w2_stream)
+    assert not torch.equal(good_rt.expert_rate, swapped_rt.expert_rate)
+
+    # 1. Attach rejects swapped assignment.
+    with pytest.raises(
+        TrellisMxP8IncompatibleError, match="expert-to-weight assignment"
+    ):
+        attach_trellismx_p8_runtime(prepared, swapped_rt, backend=fake_backend.backend)
+
+    # 2. Matching assignment attaches cleanly and binds launch-table handles.
+    attached = attach_trellismx_p8_runtime(
+        prepared, good_rt, backend=fake_backend.backend
+    )
+    verify_trellismx_p8_attachment(attached)
+    attachment = trellismx_p8_attachment(attached)
+
+    # 3. Replacing any launch-table handle after attach is caught by check_runtime().
+    for attr in ("expert_rate", "w13_expert_base_upload", "w2_expert_base"):
+        orig = getattr(good_rt, attr)
+        setattr(good_rt, attr, orig.clone())
+        with pytest.raises(TrellisMxP8IncompatibleError, match=attr):
+            attachment.check_runtime()
+        setattr(good_rt, attr, orig)
+    attachment.check_runtime()
+
+    # 4. In-place mutation of launch tables is caught by verify_trellismx_p8_attachment().
+    orig_rate0 = int(good_rt.expert_rate[0].item())
+    good_rt.expert_rate[0] = int(good_rt.expert_rate[1].item())
+    with pytest.raises(
+        TrellisMxP8IncompatibleError, match="expert-to-weight assignment"
+    ):
+        verify_trellismx_p8_attachment(attached)
+    good_rt.expert_rate[0] = orig_rate0
+    verify_trellismx_p8_attachment(attached)
+
+    # 5. Pickled descriptor preserves the assignment digest and rejects swapped rebind.
+    restored = pickle.loads(pickle.dumps(attached))
+    with pytest.raises(
+        TrellisMxP8IncompatibleError, match="expert-to-weight assignment"
+    ):
+        attach_trellismx_p8_runtime(restored, swapped_rt, backend=fake_backend.backend)
+    rebound = attach_trellismx_p8_runtime(
+        restored,
+        _per_expert_runtime(fake_backend, tensors, restored),
+        backend=fake_backend.backend,
+    )
+    verify_trellismx_p8_attachment(rebound)
+
+
+def test_detached_mixed_rate_e4m3_bundle_rejects_uniform_fallback_plan(
+    fake_backend,
+) -> None:
+    """Detaching a mixed K2/K4 E4M3 bundle preserves per-expert identity and rejects uniform-rate fallback planning."""
+    from b12x.moe._shared.kernels.trellismx_smallm import TrellisMxSmallM
+
+    prepared, tensors = _prepare_mixed_k2_k4_e4m3_bundle()
+    # Even before attaching P8, uniform fallback planning must reject per-expert bundles.
+    with pytest.raises(ValueError, match="uniform-rate weights only"):
+        moe.plan_execution(
+            experts=prepared,
+            capacity=moe.ExecutionCapacity(max_tokens=1, top_k=1),
+        )
+
+    # Attach compact P8 runtime, then detach (reconstructing dense scales & 2D rotations).
+    rt = _per_expert_runtime(fake_backend, tensors, prepared, compact_scales=True)
+    attached = attach_trellismx_p8_runtime(prepared, rt, backend=fake_backend.backend)
+    detached = detach_trellismx_p8_runtime(attached)
+    assert trellismx_p8_attachment(detached) is None
+    assert _record(detached).per_expert_rates is True
+    assert (
+        _record(detached).per_expert_assignment_digest
+        == _record(prepared).per_expert_assignment_digest
+    )
+
+    # Both single-token (small-M) and multi-token fallback plans must fail closed with ValueError.
+    for max_tokens in (1, 8):
+        with pytest.raises(ValueError, match="uniform-rate weights only"):
+            moe.plan_execution(
+                experts=detached,
+                capacity=moe.ExecutionCapacity(max_tokens=max_tokens, top_k=1),
+            )
+    with pytest.raises(ValueError, match="uniform-rate weights only"):
+        TrellisMxSmallM.plan(detached, max_tokens=1, top_k=1)
+
+    # Re-attaching a matching P8 runtime succeeds and plans through P8.
+    reattached = attach_trellismx_p8_runtime(
+        detached,
+        _per_expert_runtime(fake_backend, tensors, detached, compact_scales=True),
+        backend=fake_backend.backend,
+    )
+    p8_plan = moe.plan_execution(
+        experts=reattached,
+        capacity=moe.ExecutionCapacity(max_tokens=1, top_k=1),
+    )
+    assert isinstance(p8_plan.query, trellismx_p8.TrellisMxP8Query)
+    assert p8_plan.query.backend == fake_backend.backend.identity
