@@ -171,6 +171,15 @@ def effective_device_sms(query, device) -> int:
     )
 
 
+def resolve_mxfp4_serial_merge(query, config, sms: int) -> bool:
+    """Return whether MXFP4 uses serial last-CTA merge, rejecting non-resident cooperative grids."""
+    fused = config.mxfp4
+    resident = query.max_q_rows * fused.ctas_per_row <= sms * fused.mxfp4_coop_residency
+    if config.fused_merge == "cooperative" and not resident:
+        raise ValueError("cooperative MXFP4 grid exceeds resident capacity")
+    return config.fused_merge == "serial" or not resident
+
+
 def configuration_values(query, device, *, sms: int | None = None):
     width = query.max_candidates or query.max_page_table_width * query.page_size
     if sms is None:

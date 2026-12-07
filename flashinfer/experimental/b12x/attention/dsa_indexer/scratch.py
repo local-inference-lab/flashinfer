@@ -2425,6 +2425,8 @@ def plan_indexer_scratch(
     if fused_merge not in FUSED_MERGE_CHOICES:
         raise ValueError(f"unsupported fused_merge {fused_merge!r}")
     if caps.cache_format == "mxfp4":
+        from dataclasses import replace
+
         from .api import Caps
         from ._preparation import _query
         from ._mxfp4_preparation import workspace_layout
@@ -2451,7 +2453,10 @@ def plan_indexer_scratch(
             reserve_sms=caps.reserve_sms,
         )
         query = _query(declaration, FrozenMapping())
+        if caps.active_sm_count:
+            query = replace(query, active_sm_count=caps.active_sm_count)
         device = detect_device(caps.device)
+        TUNING.validate_query(query, device.identity)
         config = TUNING.default_config(query, device.identity)
         inner = workspace_layout(declaration, query, config, device)
     elif caps.source_layout == INDEXER_SOURCE_LAYOUT_PAGED:

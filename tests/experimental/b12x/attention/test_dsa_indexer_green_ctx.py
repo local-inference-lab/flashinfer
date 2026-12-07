@@ -348,7 +348,7 @@ def test_dsa_indexer_tuning_and_mxfp4_respect_reserve_sms() -> None:
     )
     with pytest.raises(ValueError, match="resident capacity"):
         _validate_config(green_mq_query, green_coop_cfg, dev)
-    with pytest.raises(ValueError, match="resident GPU wave"):
+    with pytest.raises(ValueError, match="resident capacity"):
         resolve_fused_mxfp4_kwargs(
             green_mq_query, green_coop_cfg, SimpleNamespace(identity=dev)
         )
@@ -1130,3 +1130,251 @@ def test_sm12x_mxfp4_preparation_session_green_context_and_cache_isolation() -> 
     # MXFP4PreparedState rejects mismatched compiled effective_sms vs query SM budget.
     with pytest.raises(ValueError, match="effective SM budget"):
         MXFP4PreparedState(caps, green_plan.query, green_cfg, detected, progs_full)
+
+
+def test_fp8_paged_fused_succeeds_when_effective_sms_below_max_q_rows(
+    monkeypatch,
+) -> None:
+    """FP8 paged_fused with effective_cooperative_sms < max_q_rows (e.g. 8-SM Green
+    Context or high reserve_sms) clamps ctas_per_group=1 and must not fail pack
+    scratch validation during compile_indexer or live index_topk_fp8, and eager
+    prepared replay must skip driver SM queries."""
+    device = _require_sm12x()
+    total_sms = get_num_sm(device)
+    if total_sms < 16:
+        pytest.skip(f"Requires >= 16 SMs to test num_sms < max_q_rows, got {total_sms}")
+
+    from b12x._lib.compile_plan import load_programs
+    from b12x.attention.dsa_indexer import (
+        _preparation,
+        api,
+        fused_indexer,
+        paged as dsa_paged,
+    )
+    from b12x.attention.dsa_indexer._tuning import TUNING
+    from b12x.attention.dsa_indexer.scratch import (
+        B12XIndexerScratchCaps,
+        plan_indexer_scratch,
+    )
+    from b12x.preparation.device import detect_device
+
+    rows = 16
+    heads = 64
+    topk = 512
+    page_size = 64
+    max_pages = 16
+    small_sms = 8
+
+    # Both explicit active_sm_count=8 and reserve_sms=total_sms-8 yield num_sms=8 < rows=16.
+    for caps_kwargs in (
+        {"active_sm_count": small_sms, "reserve_sms": 0},
+        {"active_sm_count": 0, "reserve_sms": total_sms - small_sms},
+    ):
+        plan = plan_indexer_scratch(
+            B12XIndexerScratchCaps(
+                device=device,
+                source_layout="paged",
+                num_q_heads=heads,
+                max_q_rows=rows,
+                max_page_table_width=max_pages,
+                topk=topk,
+                page_size=page_size,
+                mode="decode",
+                route="auto",
+                **caps_kwargs,
+            )
+        )
+        assert plan.inner.layout.route == "paged_fused"
+        assert plan.inner.layout.fused_ctas_per_group == 1
+        assert plan.inner.layout.fused_pack_elements == small_sms * topk
+        assert plan.inner.layout.fused_pack_elements < rows * topk
+
+    # Live GPU execution through plan_indexer_scratch -> bind -> index_topk_fp8.
+    torch.manual_seed(202607)
+    num_cache_pages = max_pages + 4
+    q_fp8 = torch.randn((rows, heads, 128), device=device, dtype=torch.float32).to(
+        torch.float8_e4m3fn
+    )
+    weights = torch.randn((rows, heads), device=device, dtype=torch.float32)
+    index_k_cache = torch.empty(
+        (num_cache_pages, page_size * (128 + 4)), device=device, dtype=torch.uint8
+    )
+    quant_view, scale_view = dsa_paged._split_index_k_cache_runtime_views(index_k_cache)
+    quant_view.copy_(
+        torch.randn(quant_view.shape, device=device, dtype=torch.float32)
+        .to(torch.float8_e4m3fn)
+        .view(torch.uint8)
+    )
+    scale_view.copy_(torch.rand(scale_view.shape, device=device, dtype=torch.float32))
+    real_page_table = (
+        torch.arange(max_pages, device=device, dtype=torch.int32)
+        .unsqueeze(0)
+        .expand(rows, max_pages)
+        .contiguous()
+    )
+    seqlens = torch.full(
+        (rows,), max_pages * page_size, device=device, dtype=torch.int32
+    )
+    active_width = torch.tensor([max_pages], device=device, dtype=torch.int32)
+    out_indices = torch.empty((rows, topk), device=device, dtype=torch.int32)
+    out_scores = torch.empty((rows, topk), device=device, dtype=torch.float32)
+
+    plan_small = plan_indexer_scratch(
+        B12XIndexerScratchCaps(
+            device=device,
+            source_layout="paged",
+            num_q_heads=heads,
+            max_q_rows=rows,
+            max_page_table_width=max_pages,
+            topk=topk,
+            page_size=page_size,
+            mode="decode",
+            route="auto",
+            active_sm_count=small_sms,
+        )
+    )
+    scratch = [
+        torch.empty(s.shape, dtype=s.dtype, device=device)
+        for s in plan_small.scratch_specs()
+    ]
+    binding = plan_small.bind(
+        scratch=scratch,
+        real_page_table=real_page_table,
+        cache_seqlens_int32=seqlens,
+        active_width=active_width,
+        expected_num_q_heads=heads,
+    )
+
+    # Also verify compile_indexer succeeds with effective SMs = 8 < max_q_rows = 16.
+    caps_api = api.Caps(
+        device=device,
+        num_q_heads=heads,
+        max_q_rows=rows,
+        max_page_table_width=max_pages,
+        topk=topk,
+        page_size=page_size,
+        mode="decode",
+        route="auto",
+        reserve_sms=total_sms - small_sms,
+    )
+    invocation = _preparation.invocation_from_tensors(
+        caps_api,
+        q_fp8=q_fp8,
+        query_weights=weights,
+        index_k_cache=index_k_cache,
+        page_table=real_page_table,
+        cache_lengths=seqlens,
+        active_width=active_width,
+        output_indices=out_indices,
+        output_scores=out_scores,
+    )
+    query = _preparation._query(caps_api, invocation)
+    cfg = TUNING.default_config(query, detect_device(device).identity)
+    compiled_programs = _preparation.compile_indexer(
+        TUNING.encode_query(query), TUNING.encode_config(cfg), 0
+    )
+    assert "fused" in compiled_programs
+
+    # Live eager execution through index_topk_fp8 with workspace scratch sized for 8 SMs.
+    idx_small = dsa_paged.index_topk_fp8(
+        q_fp8=q_fp8,
+        weights=weights,
+        index_k_cache=index_k_cache,
+        binding=binding,
+        page_size=page_size,
+        topk=topk,
+        expected_num_q_heads=heads,
+        out_indices=out_indices,
+        out_scores=out_scores,
+    )
+    ref_idx, _ = fused_indexer.run_fused_paged_indexer(
+        q_bytes=q_fp8.view(torch.uint8),
+        weights=weights,
+        k_quant_bytes=quant_view,
+        k_scales=scale_view,
+        real_page_table=real_page_table,
+        seqlens=seqlens,
+        num_heads=heads,
+        topk=topk,
+        ctas_per_group=1,
+        merge_threshold=fused_indexer._FORCE_LAST_CTA,
+    )
+    torch.cuda.synchronize(device)
+    for r in range(rows):
+        assert set(idx_small[r].cpu().tolist()) == set(ref_idx[r].cpu().tolist())
+
+    # Prepared FP8 replay (explicit launcher + ctas_per_group + merge_threshold)
+    # must not invoke effective_cooperative_sms on eager replay.
+    loaded_launchers = load_programs(compiled_programs)
+
+    def _forbid_sm_query(*_args, **_kwargs):
+        raise AssertionError(
+            "prepared FP8 replay must not query effective_cooperative_sms"
+        )
+
+    monkeypatch.setattr(fused_indexer, "effective_cooperative_sms", _forbid_sm_query)
+    out_replay = torch.empty_like(out_indices)
+    out_replay_scores = torch.empty_like(out_scores)
+    dsa_paged.index_topk_fp8(
+        q_fp8=q_fp8,
+        weights=weights,
+        index_k_cache=index_k_cache,
+        binding=binding,
+        page_size=page_size,
+        topk=topk,
+        expected_num_q_heads=heads,
+        out_indices=out_replay,
+        out_scores=out_replay_scores,
+        launchers=loaded_launchers,
+    )
+    torch.cuda.synchronize(device)
+    for r in range(rows):
+        assert set(out_replay[r].cpu().tolist()) == set(ref_idx[r].cpu().tolist())
+
+
+def test_plan_indexer_scratch_mxfp4_preserves_active_sm_count() -> None:
+    """Direct plan_indexer_scratch(..., cache_format='mxfp4') must apply and
+    validate caps.active_sm_count rather than dropping it for physical SM count."""
+    device = _require_sm12x()
+    total_sms = get_num_sm(device)
+    if total_sms <= 32:
+        pytest.skip(
+            f"Requires > 32 SMs to distinguish active_sm_count=24, got {total_sms}"
+        )
+
+    from b12x.attention.dsa_indexer.scratch import (
+        B12XIndexerScratchCaps,
+        plan_indexer_scratch,
+    )
+
+    common = dict(
+        device=device,
+        source_layout="paged",
+        num_q_heads=64,
+        max_q_rows=4,
+        max_page_table_width=512,
+        topk=512,
+        page_size=64,
+        mode="decode",
+        cache_format="mxfp4",
+    )
+    plan_full = plan_indexer_scratch(B12XIndexerScratchCaps(**common))
+    plan_active_24 = plan_indexer_scratch(
+        B12XIndexerScratchCaps(**common, active_sm_count=24)
+    )
+    plan_reserve_24 = plan_indexer_scratch(
+        B12XIndexerScratchCaps(**common, reserve_sms=total_sms - 24)
+    )
+
+    assert plan_active_24.scratch_specs() == plan_reserve_24.scratch_specs()
+    assert plan_active_24.inner.nbytes == plan_reserve_24.inner.nbytes
+    assert plan_active_24.inner.nbytes < plan_full.inner.nbytes
+
+    with pytest.raises(ValueError, match="active_sm_count exceeds device SM count"):
+        plan_indexer_scratch(
+            B12XIndexerScratchCaps(**common, active_sm_count=total_sms + 1)
+        )
+    with pytest.raises(ValueError, match=r"reserve_sms must be in \[0, 24\)"):
+        plan_indexer_scratch(
+            B12XIndexerScratchCaps(**common, active_sm_count=24, reserve_sms=24)
+        )

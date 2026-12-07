@@ -22,6 +22,7 @@ from ._mxfp4_tuning import (
     configuration_values,
     default_fused_config,
     effective_device_sms,
+    resolve_mxfp4_serial_merge,
     small_output_config,
 )
 
@@ -179,13 +180,7 @@ def _validate_config(query, config: DsaIndexerConfig, _device) -> None:
                 "small-output MXFP4 requires canonical fixed geometry and neutral streaming options"
             )
         eff_sms = effective_device_sms(query, _device)
-        serial = (
-            config.fused_merge == "serial"
-            or query.max_q_rows * fused.ctas_per_row
-            > eff_sms * fused.mxfp4_coop_residency
-        )
-        if config.fused_merge == "cooperative" and serial:
-            raise ValueError("cooperative MXFP4 grid exceeds resident capacity")
+        serial = resolve_mxfp4_serial_merge(query, config, eff_sms)
         if fused.grid_layout == "row_major" and (
             query.max_q_rows > 65535 or fused.ctas_per_row > 2**31 - 1
         ):

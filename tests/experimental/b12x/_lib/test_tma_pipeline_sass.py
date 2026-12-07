@@ -506,7 +506,13 @@ def test_compiled_b12x_tma_kernels_have_fenced_syncs_arrive_sass(
 
 @pytest.mark.parametrize(
     "kernel_family",
-    ["paged_decode", "relative_decode", "relative_prefill", "delta_prefill"],
+    [
+        "paged_decode",
+        "relative_decode",
+        "relative_prefill",
+        "delta_prefill",
+        "dense_mla",
+    ],
 )
 def test_compiled_hand_rolled_b12x_tma_kernels_have_fenced_syncs_arrive_sass(
     monkeypatch, tmp_path, kernel_family: str
@@ -650,6 +656,33 @@ def test_compiled_hand_rolled_b12x_tma_kernels_have_fenced_syncs_arrive_sass(
                 compile_spec=KernelCompileSpec.from_key(
                     "sequence.delta_prefill.recurrence.sass_audit", 1, (8, 64)
                 ),
+            )
+        elif kernel_family == "dense_mla":
+            import torch
+            from b12x.attention import dense_mla
+            from b12x.attention.dense_mla import _preparation as dm_prep
+            from b12x.attention.dense_mla._tuning import TUNING as DM_TUNING
+            from b12x.preparation.device import detect_device
+
+            decl = dense_mla.plan(
+                dense_mla.Caps(
+                    device=device,
+                    mode="decode",
+                    kv_dtype=torch.float8_e4m3fn,
+                    num_q_heads=16,
+                    page_size=64,
+                    max_total_q=2,
+                    max_batch=2,
+                    max_cache_tokens=128,
+                    max_page_table_width=2,
+                    num_cache_pages=4,
+                )
+            )
+            cfg = DM_TUNING.default_config(decl.query, detect_device(device).identity)
+            dm_prep.compile_dense_mla(
+                DM_TUNING.encode_query(decl.query),
+                DM_TUNING.encode_config(cfg),
+                ordinal,
             )
         else:
             raise AssertionError(f"unexpected kernel family {kernel_family}")

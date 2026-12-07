@@ -873,6 +873,11 @@ def _collect_tma_guard_symbols(stmts: list[ast.stmt]) -> set[str]:
 def _is_valid_tma_const_expr_guard(
     test: ast.AST, allowed_guard_symbols: set[str] | None
 ) -> bool:
+    """Accept `const_expr(...)` guards matching a TMA flag or enclosing TMA-issue symbol.
+
+    Uses symbol-name heuristics rather than full boolean dataflow analysis, while
+    rejecting direct negations of a TMA flag (e.g. `const_expr(not self.use_tma_b)`).
+    """
     if not isinstance(test, ast.Call):
         return False
     callee = _dotted_name(test.func)
@@ -884,7 +889,11 @@ def _is_valid_tma_const_expr_guard(
     syms = _expr_symbols(cond) - {"self", "const_expr", "cutlass"}
     if not syms:
         return False
-    if any("tma" in s.lower() for s in syms):
+    is_negated = isinstance(cond, ast.UnaryOp) and isinstance(cond.op, ast.Not)
+    has_tma_sym = any("tma" in s.lower() for s in syms)
+    if is_negated and has_tma_sym:
+        return False
+    if has_tma_sym:
         return True
     if allowed_guard_symbols is not None and (syms & allowed_guard_symbols):
         return True
@@ -1603,6 +1612,18 @@ def test_generalized_tma_scanners_catch_regressions() -> None:
             "        cute.arch.mbarrier_wait(mbar, phase=0)\n"
             "        consume()\n"
             "        if const_expr(False):\n"
+            "            cute.arch.fence_view_async_shared()\n"
+            "        cute.arch.sync_threads()\n"
+        ),
+        # Negated TMA flag guard must not satisfy TMA consumer fencing.
+        (
+            "def k():\n"
+            "    for i in range(n):\n"
+            "        if cutlass.const_expr(self.use_tma_b):\n"
+            "            cp_async_bulk_g2s_mbar(dst, src, sz, mbar)\n"
+            "        cute.arch.mbarrier_wait(mbar, phase=0)\n"
+            "        consume()\n"
+            "        if cutlass.const_expr(not self.use_tma_b):\n"
             "            cute.arch.fence_view_async_shared()\n"
             "        cute.arch.sync_threads()\n"
         ),

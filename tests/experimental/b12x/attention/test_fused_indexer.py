@@ -41,7 +41,10 @@ def test_fused_indexer_warmup_rows_cover_glm_policies(monkeypatch):
     monkeypatch.setattr(
         fused_indexer,
         "effective_cooperative_sms",
-        lambda _dev, reserve_sms=0: 188 - reserve_sms,
+        lambda _dev, reserve_sms=0, *, available_sms=None: (
+            188 if available_sms is None else available_sms
+        )
+        - reserve_sms,
     )
 
     rows = fused_indexer_decode_warmup_rows(
@@ -62,7 +65,10 @@ def test_fused_indexer_warmup_rows_deduplicate_policies(monkeypatch):
     monkeypatch.setattr(
         fused_indexer,
         "effective_cooperative_sms",
-        lambda _dev, reserve_sms=0: 4 - reserve_sms,
+        lambda _dev, reserve_sms=0, *, available_sms=None: (
+            4 if available_sms is None else available_sms
+        )
+        - reserve_sms,
     )
 
     rows = fused_indexer_decode_warmup_rows(
@@ -87,7 +93,10 @@ def test_fused_indexer_warmup_rows_cover_sm120_c4_policies(monkeypatch):
     monkeypatch.setattr(
         fused_indexer,
         "effective_cooperative_sms",
-        lambda _dev, reserve_sms=0: 188 - reserve_sms,
+        lambda _dev, reserve_sms=0, *, available_sms=None: (
+            188 if available_sms is None else available_sms
+        )
+        - reserve_sms,
     )
 
     rows = fused_indexer_decode_warmup_rows(
@@ -112,7 +121,10 @@ def test_fused_indexer_warmup_rows_cover_glm53_flash_c4_policies(monkeypatch):
     monkeypatch.setattr(
         fused_indexer,
         "effective_cooperative_sms",
-        lambda _dev, reserve_sms=0: 188 - reserve_sms,
+        lambda _dev, reserve_sms=0, *, available_sms=None: (
+            188 if available_sms is None else available_sms
+        )
+        - reserve_sms,
     )
 
     rows = fused_indexer_decode_warmup_rows(

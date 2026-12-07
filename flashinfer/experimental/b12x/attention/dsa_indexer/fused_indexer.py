@@ -901,22 +901,17 @@ def _fused_indexer_capacity_nbytes(
     topk: int,
     *,
     device: torch.device,
-    reserve_sms: int = 0,
 ) -> int:
     max_rows = max(int(max_rows), 1)
     max_width = max(int(max_width), 1)
     if device.type != "cuda":
-        return fused_indexer_workspace_nbytes(
-            max_rows, max_width, topk, device=device, reserve_sms=reserve_sms
-        )
+        return fused_indexer_workspace_nbytes(max_rows, max_width, topk, device=device)
     # Worst case over the strides that change ctas_per_group / num_groups.
     candidate_widths = {1, max_width}
     if max_width > FUSED_MIN_WIDTH:
         candidate_widths.add(FUSED_MIN_WIDTH + 1)
     return max(
-        fused_indexer_workspace_nbytes(
-            max_rows, w, topk, device=device, reserve_sms=reserve_sms
-        )
+        fused_indexer_workspace_nbytes(max_rows, w, topk, device=device)
         for w in candidate_widths
     )
 
@@ -5905,6 +5900,10 @@ def _launch_fused(kernel, cute_args, key_tensors, policy, *, launcher=None):
     supplies the already-resolved launcher; this branch must never consult the
     compiler cache during serving replay.
     """
+    if launcher is not None:
+        from b12x._lib.compiler import run_compiled
+
+        return run_compiled(launcher, cute_args)
     # The variant string names the traced kernel body: the direct-K score
     # path and the cross-CTA merge arm (cooperative grid barrier, or the
     # serial last-CTA arm for a group that oversubscribes the SMs, see
@@ -5931,10 +5930,6 @@ def _launch_fused(kernel, cute_args, key_tensors, policy, *, launcher=None):
     compile_spec = KernelCompileSpec.from_key(
         "attention.indexer.fused_indexer", 2, cache_key, labels=labels
     )
-    if launcher is not None:
-        from b12x._lib.compiler import run_compiled
-
-        return run_compiled(launcher, cute_args)
     return b12x_launch(
         kernel,
         compile_spec=compile_spec,
@@ -6046,28 +6041,41 @@ def run_fused_paged_indexer(
     rows = int(q_bytes.shape[0])
     dev = q_bytes.device
     max_pages = int(real_page_table.shape[1])
-    num_sms = (
-        effective_cooperative_sms(dev, reserve_sms, available_sms=available_sms)
-        if dev.type == "cuda"
-        else 1
+    prepared_replay = (
+        launcher is not None
+        and ctas_per_group is not None
+        and merge_threshold is not None
     )
-    if ctas_per_group is None:
-        ctas_per_group = _resolve_default_ctas_per_group(
-            num_rows=rows,
-            max_pages=max_pages,
-            device=dev,
-            reserve_sms=reserve_sms,
-            available_sms=available_sms,
+    if prepared_replay:
+        num_sms = 0
+        ctas_per_group = max(1, int(ctas_per_group))
+    else:
+        num_sms = (
+            effective_cooperative_sms(dev, reserve_sms, available_sms=available_sms)
+            if dev.type == "cuda"
+            else 1
         )
-    ctas_per_group = max(1, int(ctas_per_group))
-    if merge_threshold is None:
-        merge_threshold = _resolve_default_merge_threshold(
-            ctas_per_group=ctas_per_group,
-            num_heads=int(num_heads),
-            topk=int(topk),
-        )
-    if dev.type == "cuda" and ctas_per_group > 1 and rows * ctas_per_group > num_sms:
-        merge_threshold = _FORCE_LAST_CTA
+        if ctas_per_group is None:
+            ctas_per_group = _resolve_default_ctas_per_group(
+                num_rows=rows,
+                max_pages=max_pages,
+                device=dev,
+                reserve_sms=reserve_sms,
+                available_sms=available_sms,
+            )
+        ctas_per_group = max(1, int(ctas_per_group))
+        if merge_threshold is None:
+            merge_threshold = _resolve_default_merge_threshold(
+                ctas_per_group=ctas_per_group,
+                num_heads=int(num_heads),
+                topk=int(topk),
+            )
+        if (
+            dev.type == "cuda"
+            and ctas_per_group > 1
+            and rows * ctas_per_group > num_sms
+        ):
+            merge_threshold = _FORCE_LAST_CTA
 
     out_i = (
         torch.empty((rows, topk), dtype=torch.int32, device=dev)
@@ -6082,7 +6090,9 @@ def run_fused_paged_indexer(
     if pack_values is not None and pack_indices is not None and merge_state is not None:
         # Workspace-owned fixed-capacity scratch. Capacity is validated against
         # fused_indexer_scratch_capacity by the workspace at allocation time.
-        pack_need = rows * ctas_per_group * int(topk)
+        # Single-CTA groups disable in-kernel cross-CTA merge and never touch
+        # pack_values/pack_indices (matching _alloc_merge_scratch's 1-element dummy).
+        pack_need = 1 if ctas_per_group <= 1 else rows * ctas_per_group * int(topk)
         state_need = rows * _COOP_STATE_WORDS
         if pack_values.numel() < pack_need or pack_indices.numel() < pack_need:
             raise ValueError(
@@ -6102,6 +6112,28 @@ def run_fused_paged_indexer(
             state.zero_()
     else:
         pack_v, pack_i, state = _alloc_merge_scratch(rows, topk, ctas_per_group, dev)
+    # k_start/k_end are constexpr-dead in the PAGED kernel. Reuse the existing
+    # int32 row metadata instead of capturing a pointless zero-fill kernel.
+    unused_k_bounds = seqlens
+    args = (
+        _to_kernel_tensor(q_bytes, cutlass.Uint8, assumed_align=4),
+        _to_kernel_tensor(weights, cutlass.Float32, assumed_align=4),
+        _to_kernel_tensor(k_quant_bytes, cutlass.Uint8, assumed_align=4),
+        _to_kernel_tensor(k_scales, cutlass.Float32, assumed_align=4),
+        _to_kernel_tensor(real_page_table, cutlass.Int32, assumed_align=4),
+        _to_kernel_tensor(seqlens, cutlass.Int32, assumed_align=4),
+        _to_kernel_tensor(unused_k_bounds, cutlass.Int32, assumed_align=4),
+        _to_kernel_tensor(unused_k_bounds, cutlass.Int32, assumed_align=4),
+        _to_kernel_tensor(out_i, cutlass.Int32, assumed_align=4),
+        _to_kernel_tensor(out_v, cutlass.Float32, assumed_align=4),
+        _to_kernel_tensor(pack_v, cutlass.Float32, assumed_align=4),
+        _to_kernel_tensor(pack_i, cutlass.Int32, assumed_align=4),
+        _to_kernel_tensor(state, cutlass.Int32, assumed_align=4),
+        current_cuda_stream(),
+    )
+    if launcher is not None:
+        _launch_fused(None, args, (), (), launcher=launcher)
+        return out_i, out_v
     # Real dim-0 byte stride of the K-quant tensor: the packed paged cache interleaves
     # per-page scales (stride 8448), a plain [pages,64,128] view is contiguous (8192).
     # The wide g2s load must use this, not a hardcoded stride, to read the right page.
@@ -6122,25 +6154,6 @@ def run_fused_paged_indexer(
         max_seq_capacity=max_pages * _PAGE_SIZE,
         vectorized_q_load=vectorized_q_load,
         q_row_stride_bytes=q_row_stride_bytes,
-    )
-    # k_start/k_end are constexpr-dead in the PAGED kernel. Reuse the existing
-    # int32 row metadata instead of capturing a pointless zero-fill kernel.
-    unused_k_bounds = seqlens
-    args = (
-        _to_kernel_tensor(q_bytes, cutlass.Uint8, assumed_align=4),
-        _to_kernel_tensor(weights, cutlass.Float32, assumed_align=4),
-        _to_kernel_tensor(k_quant_bytes, cutlass.Uint8, assumed_align=4),
-        _to_kernel_tensor(k_scales, cutlass.Float32, assumed_align=4),
-        _to_kernel_tensor(real_page_table, cutlass.Int32, assumed_align=4),
-        _to_kernel_tensor(seqlens, cutlass.Int32, assumed_align=4),
-        _to_kernel_tensor(unused_k_bounds, cutlass.Int32, assumed_align=4),
-        _to_kernel_tensor(unused_k_bounds, cutlass.Int32, assumed_align=4),
-        _to_kernel_tensor(out_i, cutlass.Int32, assumed_align=4),
-        _to_kernel_tensor(out_v, cutlass.Float32, assumed_align=4),
-        _to_kernel_tensor(pack_v, cutlass.Float32, assumed_align=4),
-        _to_kernel_tensor(pack_i, cutlass.Int32, assumed_align=4),
-        _to_kernel_tensor(state, cutlass.Int32, assumed_align=4),
-        current_cuda_stream(),
     )
     key_tensors = [
         ("q", q_bytes),
@@ -6174,7 +6187,6 @@ def run_fused_paged_indexer(
             bool(vectorized_q_load),
             q_row_stride_bytes,
         ),
-        launcher=launcher,
     )
     return out_i, out_v
 

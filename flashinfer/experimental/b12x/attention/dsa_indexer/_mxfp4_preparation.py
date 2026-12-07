@@ -23,7 +23,7 @@ from b12x._lib.utils.device import current_cuda_stream
 from b12x._lib.utils.pointers import make_ptr
 from b12x.preparation import FrozenMapping
 
-from ._mxfp4_tuning import effective_device_sms
+from ._mxfp4_tuning import effective_device_sms, resolve_mxfp4_serial_merge
 
 _UNSET = object()
 
@@ -83,10 +83,7 @@ def resolve_fused_mxfp4_kwargs(query, config, device, *, sms: int | None = None)
     width = query.max_candidates or query.max_page_table_width * query.page_size
     if sms is None:
         sms = effective_device_sms(query, device)
-    resident = query.max_q_rows * fused.ctas_per_row <= sms * fused.mxfp4_coop_residency
-    if config.fused_merge == "cooperative" and not resident:
-        raise ValueError("cooperative MXFP4 CTAs must fit a resident GPU wave")
-    serial = config.fused_merge == "serial" or not resident
+    serial = resolve_mxfp4_serial_merge(query, config, sms)
     return dict(
         num_heads_static=query.num_q_heads,
         topk=512,
