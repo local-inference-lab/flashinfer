@@ -103,7 +103,6 @@ def test_empty_chunk_opt_in_flags_and_sm_count_forwarding(monkeypatch):
         scores=scores,
         group_offset=256,
         group_budget=512,
-        sm_count=16,
     )
     assert launched[-1][2]["SKIP_EMPTY_MERGE"] is False
     assert sm_calls == []
@@ -757,16 +756,13 @@ def test_stage_carry_and_scalar_scorer_preserve_intermediate_rows(skip_empty_mer
     assert torch.equal(out_ids[empty_rows], carry_ids[empty_rows])
 
 
-def test_qsa_run_groups_only_skips_position_expansion_and_matches_selection(
-    monkeypatch,
-):
+def test_qsa_run_groups_only_skips_position_expansion_and_matches_selection():
     from b12x.attention import qsa
     from b12x.preparation import PreparationSession
     from b12x.preparation.types import PreparedCall
 
     device = require_b12x()
     torch.manual_seed(71)
-    monkeypatch.setattr(_contract, "_SCORE_WORKSPACE_LIMIT_BYTES", 4 * (512 + 256) * 4)
     caps = qsa.Caps(
         device=device,
         max_batch=2,
@@ -777,6 +773,7 @@ def test_qsa_run_groups_only_skips_position_expansion_and_matches_selection(
         num_compressed_cache_pages=64,
         main_page_size=64,
         compressed_page_size=16,
+        score_workspace_bytes=4 * (512 + 256) * 4,
     )
     declaration = qsa.plan(
         caps,
@@ -950,7 +947,11 @@ def test_qsa_run_groups_only_skips_position_expansion_and_matches_selection(
 
             reset_state()
             qsa.run(
-                binding, query=None, selection_only=True, groups_only=False, **dynamic
+                binding,
+                query=dummy_query,
+                selection_only=True,
+                groups_only=False,
+                **dynamic,
             )
             torch.cuda.synchronize(device)
             ref_ids = binding.topk_group_ids.clone()
@@ -959,7 +960,11 @@ def test_qsa_run_groups_only_skips_position_expansion_and_matches_selection(
 
             reset_state()
             qsa.run(
-                binding, query=None, selection_only=True, groups_only=True, **dynamic
+                binding,
+                query=dummy_query,
+                selection_only=True,
+                groups_only=True,
+                **dynamic,
             )
             torch.cuda.synchronize(device)
             assert torch.all(binding.selected_positions == -77)

@@ -753,6 +753,8 @@ class Binding:
     prepared_index_query: torch.Tensor
     scores: torch.Tensor
     eligible_group_counts: torch.Tensor
+    # Per-row merge input count for the current score chunk; -1 marks an empty
+    # follow-up chunk whose carried top-k rows are preserved without re-sorting.
     merge_lengths: torch.Tensor
     topk_values: torch.Tensor
     topk_group_ids: torch.Tensor
@@ -3833,6 +3835,8 @@ def run(
     original-token positions to ``binding.selected_positions`` (valid positions
     first, then ``-1``), then returns ``None`` without attending, so a caller can
     run its own attention over the selection. It also uses the calling stream.
+    As with ``cache_only=True``, ``query`` retains the prepared shape/stride
+    tensor contract and its values are unused.
 
     Main Q/K/V writes precede this call on the calling stream. By default all
     QSA work follows them on that stream. A binding with ``selection_stream``
@@ -4056,7 +4060,8 @@ def run(
         main_stream = torch.cuda.current_stream()
         stream.wait_event(index_ready)
         with torch.cuda.stream(stream):
-            _run(binding, **inputs, selection_only=True)
+            # selection_stream always runs full attention next, so expand positions.
+            _run(binding, **inputs, selection_only=True, groups_only=False)
             binding._selection_done.record(stream)
         main_stream.wait_event(binding._selection_done)
         result = _run_attention(

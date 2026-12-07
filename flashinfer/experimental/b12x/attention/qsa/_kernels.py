@@ -854,8 +854,12 @@ def _stage_topk_carry_kernel(
     row_hi = tl.minimum(row_lo + rows_per, num_rows)
     columns = tl.arange(0, BLOCK_K)
     min_eligible = GROUP_OFFSET if SKIP_EMPTY_MERGE else 0
-    if _slice_has_gt(eligible_counts, row_lo, row_hi, min_eligible, 0, BLOCK_K) == 0:
-        return
+    if rows_per > 1:
+        if (
+            _slice_has_gt(eligible_counts, row_lo, row_hi, min_eligible, 0, BLOCK_K)
+            == 0
+        ):
+            return
     for row in range(row_lo, row_hi):
         eligible = tl.load(eligible_counts + row)
         if eligible > min_eligible:
@@ -883,10 +887,13 @@ def _remap_topk_group_ids_kernel(
     BLOCK_K: tl.constexpr,
 ):
     row = tl.program_id(0)
+    merge_len = tl.load(merge_lengths + row)
+    if merge_len < 0:
+        return
     columns = tl.arange(0, BLOCK_K)
     eligible = tl.load(eligible_counts + row)
     carry_count = tl.minimum(tl.minimum(eligible, GROUP_OFFSET), GROUP_BUDGET)
-    output_count = tl.minimum(tl.load(merge_lengths + row), GROUP_BUDGET)
+    output_count = tl.minimum(merge_len, GROUP_BUDGET)
     local = tl.load(
         local_ids + row * GROUP_BUDGET + columns,
         mask=columns < GROUP_BUDGET,
@@ -928,8 +935,9 @@ def _copy_stable_topk_kernel(
     row_hi = tl.minimum(row_lo + rows_per, num_rows)
     columns = tl.arange(0, BLOCK_K)
     mask = columns < GROUP_BUDGET
-    if _slice_has_gt(merge_lengths, row_lo, row_hi, -1, -1, BLOCK_K) == 0:
-        return
+    if rows_per > 1:
+        if _slice_has_gt(merge_lengths, row_lo, row_hi, -1, -1, BLOCK_K) == 0:
+            return
     for row in range(row_lo, row_hi):
         if tl.load(merge_lengths + row) >= 0:
             values = tl.load(
@@ -1528,12 +1536,16 @@ def launch_stage_topk_carry(
     sm_count: int | None = None,
 ) -> None:
     rows = int(scores.shape[0])
-    resolved_sm_count = max(
-        1, int(get_active_sm_count(scores.device) if sm_count is None else sm_count)
-    )
+    if rows <= 128:
+        grid_x = rows
+    else:
+        resolved_sm_count = max(
+            1, int(get_active_sm_count(scores.device) if sm_count is None else sm_count)
+        )
+        grid_x = _persistent_grid_x(rows, resolved_sm_count, min_ctas=128)
     _launch_triton(
         _stage_topk_carry_kernel,
-        (_persistent_grid_x(rows, resolved_sm_count, min_ctas=128),),
+        (grid_x,),
         prior_values,
         eligible_counts,
         scores,
