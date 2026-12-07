@@ -17,7 +17,12 @@ from b12x._lib.compile_pool import CompileJob
 from b12x._lib.compiler import KernelCompileSpec, run_compiled
 from b12x._lib.compiler import compile as b12x_compile
 from b12x._lib.program_cache import program_cache
-from b12x._lib.scratch import ScratchBufferSpec, scratch_buffer_spec, scratch_tensor
+from b12x._lib.scratch import (
+    ScratchBufferSpec,
+    require_disjoint,
+    scratch_buffer_spec,
+    scratch_tensor,
+)
 from b12x._lib.utils.device import current_cuda_stream
 from b12x.preparation import FrozenMapping, MemoryRequirements, Plan
 
@@ -1077,6 +1082,7 @@ class PreparedSituMoe:
             s2_tensor = s2.scales
 
         arena = scratch_tensor(scratch, self._specs, owner="situ_moe")
+        require_disjoint(output, (arena,), owner="situ_moe output")
         views = _slice_scratch(arena, self._layout)
         ids_flat = ids.view(-1)
         weights_flat = weights.view(-1)

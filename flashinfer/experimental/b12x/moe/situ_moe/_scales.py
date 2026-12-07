@@ -119,7 +119,10 @@ def partition_csf_slab_offsets(
     ``(slab_exceptions, slab_offsets)`` where ``slab_offsets`` has shape
     ``[E * (rows // 16) + 1]`` (int32), spans ``[0, num_exc]`` monotonically,
     and ``slab_exceptions`` stores the validated ``uint32`` exception records
-    sorted by ``(expert, slab)``.
+    sorted by ``(expert, slab)``. Callers working with raw CSF components outside
+    ``CsfSource`` pass the returned pair into ``PreparedCsfScales(...)`` before
+    calling ``bind()``; callers with a ``CsfSource`` should prefer
+    ``prepare_csf_scales()``.
     """
     slabs = _validate_csf_geometry(
         int(num_experts), int(rows), int(cols), name="partition_csf_slab_offsets"
@@ -196,7 +199,12 @@ def partition_csf_slab_offsets(
 
 @dataclass(frozen=True)
 class PreparedCsfScales:
-    """Validated 16-row-slab NVFP4 CSF scale bundle prepared once at weight-load time."""
+    """Validated 16-row-slab NVFP4 CSF scale bundle prepared once at weight-load time.
+
+    Accepts any geometry with ``rows % 16 == 0`` (matching the 16-row kernel
+    slabs); ``prepare_csf_scales(CsfSource)`` additionally enforces
+    ``rows % 32 == 0`` via ``CsfSource.validate()``.
+    """
 
     fixed: torch.Tensor
     exceptions: torch.Tensor

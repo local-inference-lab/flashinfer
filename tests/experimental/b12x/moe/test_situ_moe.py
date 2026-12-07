@@ -1559,6 +1559,14 @@ def test_validation_rejects_invalid_queries_configs_and_bindings():
         with pytest.raises(TypeError, match="torch.Tensor"):
             situ_moe.bind(plan, **call_kw)
 
+    # Aliasing output with the scratch arena fails fast.
+    out_aliased = scratch[0][: out.numel() * 2].view(torch.bfloat16).view_as(out)
+    with pytest.raises(ValueError, match="must not overlap"):
+        situ_moe.bind(
+            plan, scratch=scratch, x=x, ids=ids, weights=weights,
+            w13=w13, s13=s13, w2=w2, s2=s2, output=out_aliased, g13=g13, g2=g2,
+        )
+
     # CSF bind requires PreparedCsfScales (load-time validation); malformed metadata rejected at prep time.
     caps_csf = situ_moe.Caps(
         device=device,

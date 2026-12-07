@@ -3,11 +3,13 @@
 
 """SM120/SM121 CuTe-DSL fused route-weighted SiTU MoE for Inkling 2 Mini.
 
-Implements the exact Inkling 2 Mini routed-expert numerical contract where route
-weights multiply the SiTU-gated intermediate BEFORE intermediate BF16 rounding
-and per-route quantization:
+Distinct from ``b12x.moe.fused_moe`` (which applies route weights *after* FC2
+and uses 128-row expanded CSF blocks), this operator implements the exact
+Inkling 2 Mini routed-expert numerical contract where route weights multiply
+the SiTU-gated intermediate *before* BF16 rounding and per-route quantization:
   - NVFP4 (L0-19): four-or-six MAE block-16 quantization, interleaved gate/up
-    fused SiTU epilogue, and optional zero-scratch inline CSF scale decoding.
+    fused SiTU epilogue, and optional zero-scratch inline 16-row-slab CSF scale
+    decoding.
   - MXFP8 (L20-23): per-32 UE8M0 E4M3 quantization with native SM120
     ``kind::mxf8f6f4`` block-scaled tensor-core MMA and warp-specialized decode.
 """

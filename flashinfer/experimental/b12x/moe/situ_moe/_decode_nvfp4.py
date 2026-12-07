@@ -116,7 +116,6 @@ class SituDecodeFC1NVFP4Kernel:
         self.k_blocks = self.hidden // 16
         self.k_iters = self.k_blocks // 16  # 16 lanes/row -> 128B coalesced line
         self.threads = 256
-        self.scale_bytes = 16 * self.k_blocks
         self.act_f16_bytes_per_tok = self.hidden * 2  # K * 2B
         self.act_scale_bytes_per_tok = self.k_blocks * 4  # stored as u32 E4M3 byte
         (
@@ -371,7 +370,6 @@ class SituDecodeFC2NVFP4Kernel:
         self.k_blocks = self.intermediate // 16
         self.k_iters = self.k_blocks // 8  # 8 lanes/row -> 64B coalesced line
         self.threads = 128
-        self.scale_bytes = 16 * self.k_blocks
         self.act_f16_bytes_per_tok = self.intermediate * 2
         self.act_scale_bytes_per_tok = self.k_blocks * 4
         (

@@ -92,7 +92,9 @@ def bind(
     Performs O(1) metadata-only validation with zero D2H stream syncs and zero
     GPU allocations, making ``bind()`` unconditionally safe for hot-path re-binding
     and CUDA-graph capture. Weight scales must be prepared once at load time:
-      - ``has_csf=True``: pass ``PreparedCsfScales`` (from ``prepare_csf_scales()``)
+      - ``has_csf=True``: pass ``PreparedCsfScales`` (from ``prepare_csf_scales(CsfSource)``,
+        or constructed from raw components via ``partition_csf_slab_offsets()`` ->
+        ``PreparedCsfScales(...)``)
       - ``weight_format="mxfp8"``: pass ``PreparedMxfp8Scale`` (from ``prepare_mxfp8_scale()``)
       - dense NVFP4 (``has_csf=False``): pass contiguous ``uint8`` / ``float8_e4m3fn`` tensors
     """

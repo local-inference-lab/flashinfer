@@ -5,7 +5,7 @@
 
 Usage (RTX 5090 on GPU 1):
     CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=1 \\
-    python tests/experimental/b12x/moe/bench_situ_moe.py
+    python benchmarks/experimental/b12x/benchmark_situ_moe.py
 
 Times multi-replay CUDA graphs (default 40 replays/graph for M <= 64 -> 0.051 us
 CUDA-event tick resolution, avoiding 2.048 us single-replay quantization) with
