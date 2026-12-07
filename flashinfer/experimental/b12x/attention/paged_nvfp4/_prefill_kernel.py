@@ -10,11 +10,12 @@ bank-conflict-free XOR-swizzled E4M3 shared memory (``8 KiB``/stage), and signal
 independent ``full_k`` / ``full_v`` mbarriers so V transfers overlap QK MMA and
 online softmax.
 
-Consumer warps (12 warps for ``group_size % 6 == 0`` covering 32 Q tokens x all 6 Q
-heads in one CTA; else 8 warps) hold 16 Q rows per warp (``NUM_MMA_Q=1``, zero
-register spills) and execute full-rate SM120 ``mma.sync.aligned.m16n8k32.f16.e4m3``
-for both QK and per-tile PV (accumulating cross-tile ``O`` and online softmax in
-FP32), fed directly by ``ldmatrix.m8n8.x4.b16`` (K) and ``ldmatrix.m16n16.x1.trans.b8`` (V).
+Consumer warps (8 warps, each holding 16 Q rows with ``NUM_MMA_Q=1`` and zero
+register spills) execute full-rate SM120 ``mma.sync.aligned.m16n8k32.f16.e4m3``
+for both QK and per-tile PV (with overflow-safe scaling ``Q_FP8_MAX=1.0`` and
+``P_FP8_SCALE=4.0`` so worst-case sums stay below FP16 max for all finite E4M3
+``|K|, |V| <= 448``, and FP32 cross-tile ``O`` and online softmax), fed directly
+by ``ldmatrix.m8n8.x4.b16`` (K) and ``ldmatrix.m16n16.x1.trans.b8`` (V).
 """
 
 from __future__ import annotations
@@ -26,7 +27,7 @@ from cutlass import Float32, Int32, Int64, Uint32, const_expr
 from cutlass._mlir.dialects import llvm
 from cutlass.cutlass_dsl import T, dsl_user_op
 
-from b12x._lib.intrinsics.conversion import cvt_f32x4_to_e4m3x4
+from b12x._lib.intrinsics.conversion import cvt_f32x4_to_e4m3x4, f16x2_to_f32x2
 from b12x._lib.intrinsics.math import fabs_f32, fmax_f32
 from b12x._lib.intrinsics.memory import (
     get_ptr_as_int64,
@@ -49,10 +50,12 @@ from b12x.attention.paged_decode._kernel import LOG2_E
 from ._math import _extract_e4m3_broadcast
 
 WARP_Q_ROWS = 16
-CTA_ROWS = 4 * WARP_Q_ROWS  # legacy alias preserved for imports
 REL_RANK = 16
-Q_FP8_MAX = 16.0
-P_FP8_SCALE = 32.0
+# Bounded so FP16 MMA accumulators cannot overflow for any finite E4M3 K/V (|K|,|V| <= 448):
+#   QK (D=128): 128 * 1.0 * 448 = 57,344 < 65,504
+#   PV (k=32):   32 * 4.0 * 448 = 57,344 < 65,504
+Q_FP8_MAX = 1.0
+P_FP8_SCALE = 4.0
 _STAGE_ROWS = 32
 _STAGE_HALF_BYTES = _STAGE_ROWS * 128  # 4096 B per K or V E4M3 plane
 _STAGE_BYTES = 2 * _STAGE_HALF_BYTES  # 8192 B per stage
@@ -105,7 +108,7 @@ def _mma_m16n8k32_f16_e4m3(
         {$0, $1};
         """,
         "=r,=r,r,r,r,r,r,r,0,1",
-        has_side_effects=False,
+        has_side_effects=True,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
         loc=loc,
@@ -114,32 +117,6 @@ def _mma_m16n8k32_f16_e4m3(
     r0 = llvm.extractvalue(T.i32(), res, [0], loc=loc, ip=ip)
     r1 = llvm.extractvalue(T.i32(), res, [1], loc=loc, ip=ip)
     return Uint32(r0), Uint32(r1)
-
-
-@dsl_user_op
-def _f16x2_to_f32x2(h2: Uint32, *, loc=None, ip=None):
-    """Unpack packed IEEE FP16x2 ``u32`` into two FP32 values."""
-    res = llvm.inline_asm(
-        llvm.StructType.get_literal([T.f32(), T.f32()]),
-        [Uint32(h2).ir_value(loc=loc, ip=ip)],
-        """
-        {
-            .reg .b16 lo, hi;
-            mov.b32 {lo, hi}, $2;
-            cvt.f32.f16 $0, lo;
-            cvt.f32.f16 $1, hi;
-        }
-        """,
-        "=f,=f,r",
-        has_side_effects=False,
-        is_align_stack=False,
-        asm_dialect=llvm.AsmDialect.AD_ATT,
-        loc=loc,
-        ip=ip,
-    )
-    f0 = llvm.extractvalue(T.f32(), res, [0], loc=loc, ip=ip)
-    f1 = llvm.extractvalue(T.f32(), res, [1], loc=loc, ip=ip)
-    return Float32(f0), Float32(f1)
 
 
 @dsl_user_op
@@ -337,10 +314,10 @@ def _qk_ldmatrix_fp8mma_f16(
             r1,
             r3,
         )
-    f0, f1 = _f16x2_to_f32x2(h0)
-    f2, f3 = _f16x2_to_f32x2(h1)
-    f4, f5 = _f16x2_to_f32x2(h2)
-    f6, f7 = _f16x2_to_f32x2(h3)
+    f0, f1 = f16x2_to_f32x2(h0)
+    f2, f3 = f16x2_to_f32x2(h1)
+    f4, f5 = f16x2_to_f32x2(h2)
+    f6, f7 = f16x2_to_f32x2(h3)
     s0p = (q_scale_log2_0, q_scale_log2_0)
     s1p = (q_scale_log2_1, q_scale_log2_1)
     f0, f1 = cute.arch.mul_packed_f32x2((f0, f1), s0p)
@@ -390,10 +367,10 @@ def _pv_ldmatrix_trans_fp8mma_f16(
         )
         h0, h1 = _mma_m16n8k32_f16_e4m3(z, z, p0, p1, p2, p3, b0_lo, b1_lo)
         h2, h3 = _mma_m16n8k32_f16_e4m3(z, z, p0, p1, p2, p3, b0_hi, b1_hi)
-        f0, f1 = _f16x2_to_f32x2(h0)
-        f2, f3 = _f16x2_to_f32x2(h1)
-        f4, f5 = _f16x2_to_f32x2(h2)
-        f6, f7 = _f16x2_to_f32x2(h3)
+        f0, f1 = f16x2_to_f32x2(h0)
+        f2, f3 = f16x2_to_f32x2(h1)
+        f4, f5 = f16x2_to_f32x2(h2)
+        f6, f7 = f16x2_to_f32x2(h3)
         o_frag[mma_d, 0] = o_frag[mma_d, 0] + f0
         o_frag[mma_d, 1] = o_frag[mma_d, 1] + f1
         o_frag[mma_d, 2] = o_frag[mma_d, 2] + f2
@@ -698,8 +675,8 @@ class PagedNVFP4PrefillKernel:
         if tidx < Int32(S):
             cute.arch.mbarrier_init(full_k_mbar + tidx, Int32(64))
             cute.arch.mbarrier_init(full_v_mbar + tidx, Int32(64))
-            cute.arch.mbarrier_init(empty_k_mbar + tidx, Int32(NQW))
-            cute.arch.mbarrier_init(empty_v_mbar + tidx, Int32(NQW))
+            cute.arch.mbarrier_init(empty_k_mbar + tidx, Int32(NQW * 32))
+            cute.arch.mbarrier_init(empty_v_mbar + tidx, Int32(NQW * 32))
         cute.arch.mbarrier_init_fence()
         cute.arch.sync_threads()
 
@@ -878,7 +855,7 @@ class PagedNVFP4PrefillKernel:
                     o_frag[mma_d, reg_id] = Float32(0.0)
             for row_slot in cutlass.range_constexpr(2):
                 m_frag[row_slot] = Float32(-Float32.inf)
-                d_frag[row_slot] = Float32(1.0)
+                d_frag[row_slot] = Float32(0.0)
                 if const_expr(self.has_sinks):
                     if row_valid[row_slot] != Int32(0):
                         raw = (
@@ -889,6 +866,9 @@ class PagedNVFP4PrefillKernel:
                         sv = raw * Float32(LOG2_E)
                         m_frag[row_slot] = cutlass.select_(
                             raw == Float32.inf, -Float32.inf, sv
+                        )
+                        d_frag[row_slot] = cutlass.select_(
+                            m_frag[row_slot] != -Float32.inf, Float32(1.0), Float32(0.0)
                         )
 
             frag_S = cute.make_rmem_tensor(
@@ -962,22 +942,20 @@ class PagedNVFP4PrefillKernel:
                             for r in cutlass.range_constexpr(8):
                                 frag_S[sub, r] = Float32(-Float32.inf)
 
-                    with cute.arch.elect_one():
-                        cute.arch.mbarrier_arrive(empty_k_mbar + buf)
+                    cute.arch.sync_warp()
+                    cute.arch.mbarrier_arrive(empty_k_mbar + buf)
 
                     _update_mdo_pack_p_fp8_32(
                         frag_S, o_frag, m_frag, d_frag, p_fp8_regs
                     )
                     cute.arch.mbarrier_wait(full_v_mbar + buf, phase=phase)
                     _pv_ldmatrix_trans_fp8mma_f16(o_frag, p_fp8_regs, sV_base, lane)
-                    with cute.arch.elect_one():
-                        cute.arch.mbarrier_arrive(empty_v_mbar + buf)
+                    cute.arch.sync_warp()
+                    cute.arch.mbarrier_arrive(empty_v_mbar + buf)
                 else:
-                    with cute.arch.elect_one():
-                        cute.arch.mbarrier_arrive(empty_k_mbar + buf)
+                    cute.arch.mbarrier_arrive(empty_k_mbar + buf)
                     cute.arch.mbarrier_wait(full_v_mbar + buf, phase=phase)
-                    with cute.arch.elect_one():
-                        cute.arch.mbarrier_arrive(empty_v_mbar + buf)
+                    cute.arch.mbarrier_arrive(empty_v_mbar + buf)
                 t += Int32(1)
 
             for row_slot in cutlass.range_constexpr(2):
@@ -1016,4 +994,4 @@ class PagedNVFP4PrefillKernel:
                         ).to(cutlass.BFloat16)
 
 
-__all__ = ["CTA_ROWS", "PagedNVFP4PrefillKernel", "REL_RANK"]
+__all__ = ["PagedNVFP4PrefillKernel", "REL_RANK"]

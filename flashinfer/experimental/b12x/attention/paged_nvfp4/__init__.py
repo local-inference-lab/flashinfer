@@ -5,13 +5,19 @@
 
 Covers:
   - ``PagedNVFP4KVWriteKernel``: single-pass vectorized BF16 -> NVFP4 paged
-    cache append (4-or-6 MAE K scales, max/6 V scales, capture-safe, negative
-    slots skipped).
+    cache append (K-only hardcoded 4-or-6 MAE block scales, fixed max/6 V block
+    scales, no global tensor scale, capture-safe, negative slots skipped).
   - ``PagedNVFP4DecodeKernel`` (+ shared ``PagedDecodeMergeKernel``): split-KV
     warp-specialized decode/verify attention with row/head sinks, sliding
     windows, and dense relative-distance bias.
-  - ``PagedNVFP4PrefillKernel``: FP8-MMA 2x-Q-reuse tiled chunked prefill
-    attention with row/head sinks, sliding windows, and factored relative bias.
+  - ``PagedNVFP4PrefillKernel``: warp-specialized 4-producer/8-consumer
+    ``ldmatrix`` FP8-MMA chunked prefill attention with row/head sinks, sliding
+    windows, and factored relative bias.
+
+Cache layout note: uses ``b12x``'s token-major 4-tensor paged cache layout
+(``[pages, page_size, Hkv, D // 2]`` uint8 + ``[pages, page_size, Hkv, D // 16]``
+E4M3 scales), distinct from upstream ``NVFP44Over6Config`` and the SM100/SM103
+head-major MSA layout (``docs/design_docs/nvfp4_msa_paged_kv_layout.md``).
 """
 
 from __future__ import annotations

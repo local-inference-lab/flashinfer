@@ -115,6 +115,14 @@ def _pack_operands(spec, tensors: dict[str, torch.Tensor]) -> list:
     return [_kernel_operand(tensors[name], dt, align) for name, _, dt, align in spec]
 
 
+def _as_u8_operand(
+    name: str, tensor: torch.Tensor, allowed: tuple[torch.dtype, ...]
+) -> torch.Tensor:
+    if tensor.dtype not in allowed:
+        raise ValueError(f"{name} must have dtype in {allowed}, got {tensor.dtype}")
+    return tensor if tensor.dtype == torch.uint8 else tensor.view(torch.uint8)
+
+
 def _validate_operand(
     name: str,
     tensor: torch.Tensor,
@@ -455,9 +463,9 @@ class PreparedPagedNVFP4:
         total_q = int(q.shape[0])
         if batch <= 0 or batch > query.max_batch:
             raise ValueError(f"batch {batch} out of range (1..{query.max_batch})")
-        if total_q > query.max_total_q:
+        if total_q <= 0 or total_q > query.max_total_q:
             raise ValueError(
-                f"total_q {total_q} exceeds max_total_q {query.max_total_q}"
+                f"total_q {total_q} out of range (1..{query.max_total_q})"
             )
         if tuple(q.shape[1:]) != (query.num_q_heads, query.head_dim_qk):
             raise ValueError(f"q shape mismatch: {tuple(q.shape)}")
@@ -468,10 +476,14 @@ class PreparedPagedNVFP4:
         if int(cu_seqlens_q.shape[0]) != batch + 1:
             raise ValueError(f"cu_seqlens_q len {cu_seqlens_q.shape[0]} != {batch + 1}")
 
-        k_cache_u8 = k_cache.view(torch.uint8)
-        k_scales_u8 = k_scales.view(torch.uint8)
-        v_cache_u8 = v_cache.view(torch.uint8)
-        v_scales_u8 = v_scales.view(torch.uint8)
+        k_cache_u8 = _as_u8_operand("k_cache", k_cache, (torch.uint8,))
+        k_scales_u8 = _as_u8_operand(
+            "k_scales", k_scales, (torch.uint8, torch.float8_e4m3fn)
+        )
+        v_cache_u8 = _as_u8_operand("v_cache", v_cache, (torch.uint8,))
+        v_scales_u8 = _as_u8_operand(
+            "v_scales", v_scales, (torch.uint8, torch.float8_e4m3fn)
+        )
         _validate_operand("k_cache", k_cache_u8, device=self.device, rank=4, align=16)
         _validate_operand("k_scales", k_scales_u8, device=self.device, rank=4, align=8)
         _validate_operand("v_cache", v_cache_u8, device=self.device, rank=4, align=16)
@@ -683,8 +695,10 @@ class PreparedPagedNVFP4:
         with torch.cuda.device(self.device):
             stream = current_cuda_stream()
             if query.mode == "prefill":
-                args = _pack_operands(_PREFILL_OPERANDS, tensors)
                 max_q = min(int(binding.q.shape[0]), query.max_q_per_req)
+                if max_q <= 0:
+                    return binding.output
+                args = _pack_operands(_PREFILL_OPERANDS, tensors)
                 run_compiled(
                     self.programs["forward"],
                     (*args, Int32(max_q), Float32(binding.softmax_scale), stream),
@@ -712,19 +726,6 @@ class PreparedPagedNVFP4:
         slot_mapping: torch.Tensor,
     ) -> None:
         query = self.query
-        num_tokens = int(slot_mapping.shape[0])
-        if num_tokens == 0:
-            return
-        k_u8 = k_cache.view(torch.uint8)
-        ks_u8 = k_scales.view(torch.uint8)
-        v_u8 = v_cache.view(torch.uint8)
-        vs_u8 = v_scales.view(torch.uint8)
-        _validate_operand(
-            "key", key, device=self.device, rank=3, align=16, dtype=torch.bfloat16
-        )
-        _validate_operand(
-            "value", value, device=self.device, rank=3, align=16, dtype=torch.bfloat16
-        )
         _validate_operand(
             "slot_mapping",
             slot_mapping,
@@ -733,10 +734,25 @@ class PreparedPagedNVFP4:
             align=8,
             dtype=torch.int64,
         )
+        _validate_operand(
+            "key", key, device=self.device, rank=3, align=16, dtype=torch.bfloat16
+        )
+        _validate_operand(
+            "value", value, device=self.device, rank=3, align=16, dtype=torch.bfloat16
+        )
+        k_u8 = _as_u8_operand("k_cache", k_cache, (torch.uint8,))
+        ks_u8 = _as_u8_operand(
+            "k_scales", k_scales, (torch.uint8, torch.float8_e4m3fn)
+        )
+        v_u8 = _as_u8_operand("v_cache", v_cache, (torch.uint8,))
+        vs_u8 = _as_u8_operand(
+            "v_scales", v_scales, (torch.uint8, torch.float8_e4m3fn)
+        )
         _validate_operand("k_cache", k_u8, device=self.device, rank=4, align=16)
         _validate_operand("k_scales", ks_u8, device=self.device, rank=4, align=8)
         _validate_operand("v_cache", v_u8, device=self.device, rank=4, align=16)
         _validate_operand("v_scales", vs_u8, device=self.device, rank=4, align=8)
+        num_tokens = int(slot_mapping.shape[0])
         if int(key.shape[0]) < num_tokens or int(value.shape[0]) < num_tokens:
             raise ValueError("key and value must have at least len(slot_mapping) rows")
         if tuple(key.shape[1:]) != (query.num_kv_heads, query.head_dim_qk):
@@ -776,6 +792,8 @@ class PreparedPagedNVFP4:
             query.head_dim_vo // 16,
         ):
             raise ValueError(f"v_scales shape mismatch: {tuple(vs_u8.shape)}")
+        if num_tokens == 0:
+            return
         tensors = {
             "key": key,
             "value": value,

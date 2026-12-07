@@ -4,11 +4,19 @@
 """Public surface for :mod:`b12x.attention.paged_nvfp4`.
 
 Numerical and edge-case contract:
-  - ``kv_format="nvfp4_4o6k"`` stores block-16 NVFP4 K (4-or-6 MAE block scale
-    selection) and block-16 NVFP4 V (max/6 block scale).
+  - ``kv_format="nvfp4_4o6k"`` stores block-16 NVFP4 K (hardcoded K-only 4-or-6
+    MAE block scale selection, no global tensor scale) and block-16 NVFP4 V
+    (fixed max/6 block scale) in ``b12x``'s token-major 4-tensor paged cache
+    layout (``[pages, page_size, Hkv, D // 2]`` packed uint8 data and
+    ``[pages, page_size, Hkv, D // 16]`` E4M3 scales). This is distinct from
+    upstream ``NVFP44Over6Config`` (which configures general GEMM activation
+    quantization) and the SM100/SM103 head-major MSA paged KV layout
+    (``docs/design_docs/nvfp4_msa_paged_kv_layout.md``).
   - Decode/verify uses BF16-MMA (preserving full E2M1 * E4M3 dynamic range up to
-    ``2688.0``). Prefill uses SM120 FP8-MMA with in-register ``e2m1 * e4m3 ->
-    e4m3`` saturation, clamping dequantized ``|K|`` and ``|V|`` to ``<= 448.0``.
+    ``2688.0``). Prefill uses SM120 FP8-MMA with producer-dequant ``e2m1 * e4m3
+    -> e4m3`` saturation (clamping dequantized ``|K|`` and ``|V|`` to
+    ``<= 448.0``) and overflow-safe FP16-accum scaling (``Q_FP8_MAX=1.0``,
+    ``P_FP8_SCALE=4.0``).
   - Requests with ``cache_seqlens[b] <= 0`` or ``qo_len <= 0`` exit early without
     writing ``output`` rows (matching ``b12x.attention.paged_decode``).
 """
@@ -32,7 +40,14 @@ _COMPONENT = "attention.paged_nvfp4"
 
 @dataclass(frozen=True, kw_only=True)
 class Caps:
-    """Static contract for one paged NVFP4 (4-or-6 MAE K) attention family."""
+    """Static contract for one paged NVFP4 (4-or-6 MAE K) attention family.
+
+    ``max_q_per_req`` bounds each individual request's query length
+    (``cu_seqlens_q[b + 1] - cu_seqlens_q[b] <= max_q_per_req``). Callers must
+    honor this per-request bound: ``bind()`` validates ``total_q`` on host
+    without syncing device ``cu_seqlens_q`` so capture-safe CUDA graphs remain
+    zero-sync.
+    """
 
     device: torch.device | str
     mode: str  # "decode", "verify", or "prefill"
@@ -79,7 +94,12 @@ def bind(
     relative_bias_projection: torch.Tensor | None = None,
     softmax_scale: float | None = None,
 ) -> Binding:
-    """Validate and bind live tensors to a prepared ``paged_nvfp4`` plan."""
+    """Validate and bind live tensors to a prepared ``paged_nvfp4`` plan.
+
+    Requires ``1 <= q.shape[0] <= max_batch * max_q_per_req`` and each request's
+    device query span ``cu_seqlens_q[b + 1] - cu_seqlens_q[b] <= max_q_per_req``
+    (not host-synced here to keep ``bind()`` CUDA-graph capture-safe).
+    """
     state = require_prepared(plan, _COMPONENT, q.device)
     return state.bind(
         plan=plan,

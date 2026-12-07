@@ -23,12 +23,12 @@ from b12x.attention.paged.forward_paged import (
 )
 from b12x.attention.paged_decode._kernel import (
     LOG2_E,
-    SMEM_LIMIT,
     PagedDecodeMergeKernel,
     _add_relative_bias_subtile,
     _mask_subtile,
-    default_max_splits,
 )
+
+from .._shared._relative_constants import SMEM_LIMIT, default_max_splits
 
 from ._math import (
     kv_stage_sizes,
@@ -237,6 +237,8 @@ class PagedNVFP4DecodeKernel:
         )
         ntiles = my_tile_hi - my_tile_lo
         num_row_groups = (packed_rows + 15) // 16
+        if num_row_groups > Int32(NCW):
+            _exit_thread()
         num_key_groups = Int32(NCW) // num_row_groups
         if num_key_groups > Int32(S):
             num_key_groups = Int32(S)
@@ -249,7 +251,7 @@ class PagedNVFP4DecodeKernel:
         empty_mbar = storage.empty.data_ptr()
         if tidx < Int32(S):
             cute.arch.mbarrier_init(full_mbar + tidx, Int32(32))
-            cute.arch.mbarrier_init(empty_mbar + tidx, num_row_groups)
+            cute.arch.mbarrier_init(empty_mbar + tidx, num_row_groups * Int32(32))
         cute.arch.mbarrier_init_fence()
         cute.arch.sync_threads()
 
@@ -485,8 +487,8 @@ class PagedNVFP4DecodeKernel:
                                 warp_window_lo - tile_base,
                                 skip_mask=False,
                             )
-                with cute.arch.elect_one():
-                    cute.arch.mbarrier_arrive(empty_mbar + buf)
+                cute.arch.sync_warp()
+                cute.arch.mbarrier_arrive(empty_mbar + buf)
                 t += num_key_groups
                 j += Int32(1)
 

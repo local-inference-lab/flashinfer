@@ -10,6 +10,7 @@ import torch
 
 from b12x.attention import paged_nvfp4
 from b12x.preparation import PreparationSession
+from b12x.preparation.types import require_prepared
 
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] < 12,
@@ -691,12 +692,322 @@ def test_paged_nvfp4_caller_owned_placeholders_zero_seqlen_and_nan_tail(mode):
     v_deq = _dequant_nvfp4_block16(v_cache, v_scales)
     ref = _reference_attention(q, k_deq, v_deq, page_table, cache_seqlens, cu_seqlens_q)
     assert torch.isfinite(out[:q_per_req]).all()
+    rel_l2 = (out[:q_per_req].float() - ref[:q_per_req].float()).norm() / ref[
+        :q_per_req
+    ].float().norm().clamp_min(1e-6)
     cos = torch.nn.functional.cosine_similarity(
         out[:q_per_req].float().flatten(), ref[:q_per_req].float().flatten(), dim=0
     )
     assert cos.item() > (0.9999 if mode == "decode" else 0.9990), f"cos={cos.item()}"
+    assert rel_l2.item() < (5e-3 if mode == "decode" else 4e-2), (
+        f"rel_l2={rel_l2.item()}"
+    )
     # Inactive request 1 (cache_seqlens == 0) must exit without overwriting output.
     assert torch.equal(out[q_per_req:], torch.full_like(out[q_per_req:], sentinel))
+
+
+@torch.no_grad()
+@pytest.mark.parametrize("sink_mode", ["none", "neg_inf_head", "neg_inf_row"])
+def test_paged_nvfp4_prefill_no_sink_and_neg_inf_sink_rel_l2(sink_mode):
+    """Regression test: prefill must not add a phantom +1.0 to softmax d when sink is absent or -inf."""
+    device = torch.device("cuda")
+    torch.manual_seed(606)
+    hq, hkv, d, page_size, q_len = 16, 8, 128, 128, 64
+    has_sinks = sink_mode != "none"
+    sink_layout = "row" if sink_mode == "neg_inf_row" else "head"
+    caps = paged_nvfp4.Caps(
+        device=device,
+        mode="prefill",
+        num_q_heads=hq,
+        num_kv_heads=hkv,
+        head_dim_qk=d,
+        head_dim_vo=d,
+        page_size=page_size,
+        max_batch=1,
+        max_q_per_req=q_len,
+        has_sinks=has_sinks,
+        sink_layout=sink_layout,
+    )
+    decl = _prepare_plan(caps)
+    k_cache, k_scales, v_cache, v_scales = _alloc_caches(1, page_size, hkv, d, device)
+    k_raw = (torch.randn(q_len, hkv, d, device=device) * 0.5).to(torch.bfloat16)
+    v_raw = (torch.randn(q_len, hkv, d, device=device) * 0.5).to(torch.bfloat16)
+    slots = torch.arange(q_len, dtype=torch.int64, device=device)
+    paged_nvfp4.write_kv(
+        decl,
+        key=k_raw,
+        value=v_raw,
+        k_cache=k_cache,
+        k_scales=k_scales,
+        v_cache=v_cache,
+        v_scales=v_scales,
+        slot_mapping=slots,
+    )
+    q = (torch.randn(q_len, hq, d, device=device) * 0.5).to(torch.bfloat16)
+    out = torch.empty_like(q)
+    page_table = torch.zeros((1, 1), dtype=torch.int32, device=device)
+    cache_seqlens = torch.tensor([q_len], dtype=torch.int32, device=device)
+    cu_seqlens_q = torch.tensor([0, q_len], dtype=torch.int32, device=device)
+    sinks = None
+    if sink_mode == "neg_inf_head":
+        sinks = torch.full((hq,), float("-inf"), dtype=torch.float32, device=device)
+    elif sink_mode == "neg_inf_row":
+        sinks = torch.full(
+            (q_len, hq), float("-inf"), dtype=torch.float32, device=device
+        )
+
+    binding = paged_nvfp4.bind(
+        decl,
+        q=q,
+        k_cache=k_cache,
+        k_scales=k_scales,
+        v_cache=v_cache,
+        v_scales=v_scales,
+        output=out,
+        page_table=page_table,
+        cache_seqlens=cache_seqlens,
+        cu_seqlens_q=cu_seqlens_q,
+        attention_sink_bias=sinks,
+    )
+    paged_nvfp4.run(binding)
+
+    k_deq = _dequant_nvfp4_block16(k_cache, k_scales)
+    v_deq = _dequant_nvfp4_block16(v_cache, v_scales)
+    ref = _reference_attention(
+        q, k_deq, v_deq, page_table, cache_seqlens, cu_seqlens_q, sinks=sinks
+    )
+    assert torch.isfinite(out).all()
+    tok0_rel_l2 = (out[0].float() - ref[0].float()).norm() / ref[
+        0
+    ].float().norm().clamp_min(1e-6)
+    all_rel_l2 = (out.float() - ref.float()).norm() / ref.float().norm().clamp_min(1e-6)
+    assert tok0_rel_l2.item() < 4e-2, f"tok0_rel_l2={tok0_rel_l2.item()}"
+    assert all_rel_l2.item() < 4e-2, f"all_rel_l2={all_rel_l2.item()}"
+
+
+@torch.no_grad()
+def test_paged_nvfp4_prefill_high_magnitude_no_fp16_overflow():
+    """Regression test: |K|, |V| up to 448.0 must never overflow prefill FP16 accumulators."""
+    device = torch.device("cuda")
+    torch.manual_seed(707)
+    hq, hkv, d, page_size = 16, 8, 128, 128
+    q_len, seq_len = 128, 256
+    caps = paged_nvfp4.Caps(
+        device=device,
+        mode="prefill",
+        num_q_heads=hq,
+        num_kv_heads=hkv,
+        head_dim_qk=d,
+        head_dim_vo=d,
+        page_size=page_size,
+        max_batch=1,
+        max_q_per_req=q_len,
+    )
+    decl = _prepare_plan(caps)
+    k_cache, k_scales, v_cache, v_scales = _alloc_caches(2, page_size, hkv, d, device)
+    page_table = torch.tensor([[0, 1]], dtype=torch.int32, device=device)
+    cache_seqlens = torch.tensor([seq_len], dtype=torch.int32, device=device)
+    cu_seqlens_q = torch.tensor([0, q_len], dtype=torch.int32, device=device)
+    slots = torch.arange(seq_len, dtype=torch.int64, device=device)
+
+    # Case 1: worst-case uniform |K| = |V| = 448.0 with uniform Q = 1.0.
+    k_uni = torch.full((seq_len, hkv, d), 448.0, dtype=torch.bfloat16, device=device)
+    v_uni = torch.full((seq_len, hkv, d), 448.0, dtype=torch.bfloat16, device=device)
+    q_uni = torch.ones((q_len, hq, d), dtype=torch.bfloat16, device=device)
+    out_uni = torch.empty_like(q_uni)
+    paged_nvfp4.write_kv(
+        decl,
+        key=k_uni,
+        value=v_uni,
+        k_cache=k_cache,
+        k_scales=k_scales,
+        v_cache=v_cache,
+        v_scales=v_scales,
+        slot_mapping=slots,
+    )
+    paged_nvfp4.run(
+        paged_nvfp4.bind(
+            decl,
+            q=q_uni,
+            k_cache=k_cache,
+            k_scales=k_scales,
+            v_cache=v_cache,
+            v_scales=v_scales,
+            output=out_uni,
+            page_table=page_table,
+            cache_seqlens=cache_seqlens,
+            cu_seqlens_q=cu_seqlens_q,
+        )
+    )
+    ref_uni = _reference_attention(
+        q_uni,
+        _dequant_nvfp4_block16(k_cache, k_scales).clamp(-448.0, 448.0),
+        _dequant_nvfp4_block16(v_cache, v_scales).clamp(-448.0, 448.0),
+        page_table,
+        cache_seqlens,
+        cu_seqlens_q,
+    )
+    assert torch.isfinite(out_uni).all()
+    rel_uni = (
+        out_uni.float() - ref_uni.float()
+    ).norm() / ref_uni.float().norm().clamp_min(1e-6)
+    assert rel_uni.item() < 6e-2, f"rel_uni={rel_uni.item()}"
+
+    # Case 2: aligned 16-channel outliers at 448.0 mixed with Gaussian channels.
+    k_out = (torch.randn(seq_len, hkv, d, device=device) * 0.5).to(torch.bfloat16)
+    v_out = (torch.randn(seq_len, hkv, d, device=device) * 0.5).to(torch.bfloat16)
+    k_out[:, :, :16] = 448.0
+    v_out[:32, :, :16] = 448.0
+    q_out = (torch.randn(q_len, hq, d, device=device) * 0.5).to(torch.bfloat16)
+    q_out[:, :, :16] = 10.0
+    out_out = torch.empty_like(q_out)
+    paged_nvfp4.write_kv(
+        decl,
+        key=k_out,
+        value=v_out,
+        k_cache=k_cache,
+        k_scales=k_scales,
+        v_cache=v_cache,
+        v_scales=v_scales,
+        slot_mapping=slots,
+    )
+    paged_nvfp4.run(
+        paged_nvfp4.bind(
+            decl,
+            q=q_out,
+            k_cache=k_cache,
+            k_scales=k_scales,
+            v_cache=v_cache,
+            v_scales=v_scales,
+            output=out_out,
+            page_table=page_table,
+            cache_seqlens=cache_seqlens,
+            cu_seqlens_q=cu_seqlens_q,
+        )
+    )
+    ref_out = _reference_attention(
+        q_out,
+        _dequant_nvfp4_block16(k_cache, k_scales).clamp(-448.0, 448.0),
+        _dequant_nvfp4_block16(v_cache, v_scales).clamp(-448.0, 448.0),
+        page_table,
+        cache_seqlens,
+        cu_seqlens_q,
+    )
+    assert torch.isfinite(out_out).all()
+    cos_out = torch.nn.functional.cosine_similarity(
+        out_out.float().flatten(), ref_out.float().flatten(), dim=0
+    )
+    rel_out = (
+        out_out.float() - ref_out.float()
+    ).norm() / ref_out.float().norm().clamp_min(1e-6)
+    assert cos_out.item() > 0.998, f"cos_out={cos_out.item()}"
+    assert rel_out.item() < 8e-2, f"rel_out={rel_out.item()}"
+
+
+@torch.no_grad()
+@pytest.mark.parametrize(
+    "mode,hq,hkv,window_left,expect_unsplit_head_splits",
+    [
+        ("decode", 24, 8, -1, False),
+        ("prefill", 24, 8, -1, False),
+        ("decode", 32, 4, 255, True),
+    ],
+)
+def test_paged_nvfp4_gqa_geometries_and_unsplit_head_splits(
+    mode, hq, hkv, window_left, expect_unsplit_head_splits
+):
+    """Exercise GQA ratio 3 (24Q/8KV) and GQA ratio 8 (32Q/4KV) with split_kv=False & head_splits>1."""
+    device = torch.device("cuda")
+    torch.manual_seed(808 + hq + hkv)
+    d, page_size = 128, 128
+    batch = 2
+    q_per_req = 1 if mode == "decode" else 96
+    seq_len = 320
+    pages_per_req = (seq_len + page_size - 1) // page_size
+    total_pages = batch * pages_per_req
+    caps = paged_nvfp4.Caps(
+        device=device,
+        mode=mode,
+        num_q_heads=hq,
+        num_kv_heads=hkv,
+        head_dim_qk=d,
+        head_dim_vo=d,
+        page_size=page_size,
+        max_batch=batch,
+        max_q_per_req=q_per_req,
+        window_left=window_left,
+    )
+    decl = _prepare_plan(caps)
+    if expect_unsplit_head_splits:
+        cfg = require_prepared(decl, "attention.paged_nvfp4").config
+        assert cfg.split_kv is False
+        assert cfg.head_splits > 1
+    scratch = _alloc_scratch(decl, device)
+    k_cache, k_scales, v_cache, v_scales = _alloc_caches(
+        total_pages, page_size, hkv, d, device
+    )
+    page_table = torch.arange(total_pages, dtype=torch.int32, device=device).view(
+        batch, pages_per_req
+    )
+    for b in range(batch):
+        k_raw = (torch.randn(seq_len, hkv, d, device=device) * 0.5).to(torch.bfloat16)
+        v_raw = (torch.randn(seq_len, hkv, d, device=device) * 0.5).to(torch.bfloat16)
+        slots = torch.arange(
+            b * pages_per_req * page_size,
+            b * pages_per_req * page_size + seq_len,
+            dtype=torch.int64,
+            device=device,
+        )
+        paged_nvfp4.write_kv(
+            decl,
+            key=k_raw,
+            value=v_raw,
+            k_cache=k_cache,
+            k_scales=k_scales.view(torch.float8_e4m3fn),
+            v_cache=v_cache,
+            v_scales=v_scales.view(torch.float8_e4m3fn),
+            slot_mapping=slots,
+        )
+    total_q = batch * q_per_req
+    q = (torch.randn(total_q, hq, d, device=device) * 0.5).to(torch.bfloat16)
+    out = torch.empty_like(q)
+    cache_seqlens = torch.full((batch,), seq_len, dtype=torch.int32, device=device)
+    cu_seqlens_q = torch.arange(
+        0, total_q + 1, q_per_req, dtype=torch.int32, device=device
+    )
+    paged_nvfp4.run(
+        paged_nvfp4.bind(
+            decl,
+            scratch=scratch,
+            q=q,
+            k_cache=k_cache,
+            k_scales=k_scales.view(torch.float8_e4m3fn),
+            v_cache=v_cache,
+            v_scales=v_scales.view(torch.float8_e4m3fn),
+            output=out,
+            page_table=page_table,
+            cache_seqlens=cache_seqlens,
+            cu_seqlens_q=cu_seqlens_q,
+        )
+    )
+    ref = _reference_attention(
+        q,
+        _dequant_nvfp4_block16(k_cache, k_scales),
+        _dequant_nvfp4_block16(v_cache, v_scales),
+        page_table,
+        cache_seqlens,
+        cu_seqlens_q,
+        window_left=window_left,
+    )
+    assert torch.isfinite(out).all()
+    rel_l2 = (out.float() - ref.float()).norm() / ref.float().norm().clamp_min(1e-6)
+    cos = torch.nn.functional.cosine_similarity(
+        out.float().flatten(), ref.float().flatten(), dim=0
+    )
+    assert cos.item() > (0.9999 if mode == "decode" else 0.9990), f"cos={cos.item()}"
+    assert rel_l2.item() < (5e-3 if mode == "decode" else 4e-2), (
+        f"rel_l2={rel_l2.item()}"
+    )
 
 
 def test_paged_nvfp4_validation_rejects_unsupported_and_mismatched_operands():
@@ -803,3 +1114,104 @@ def test_paged_nvfp4_validation_rejects_unsupported_and_mismatched_operands():
             v_scales=v_scales,
             slot_mapping=torch.arange(4, dtype=torch.int64, device=device),
         )
+
+    # total_q == 0 must be rejected in bind() (prevents grid_x == 0 launch failure).
+    with pytest.raises(ValueError, match="total_q"):
+        paged_nvfp4.bind(
+            decl,
+            scratch=scratch,
+            q=torch.empty((0, 16, 128), dtype=torch.bfloat16, device=device),
+            k_cache=k_cache,
+            k_scales=k_scales,
+            v_cache=v_cache,
+            v_scales=v_scales,
+            output=torch.empty((0, 16, 128), dtype=torch.bfloat16, device=device),
+            page_table=page_table,
+            cache_seqlens=cache_seqlens,
+            cu_seqlens_q=cu_seqlens_q,
+        )
+
+    # Wrong cache/scale dtypes must raise ValueError before .view(torch.uint8).
+    bad_k_cache = torch.zeros((2, 128, 8, 32), dtype=torch.bfloat16, device=device)
+    with pytest.raises(ValueError, match="k_cache"):
+        paged_nvfp4.bind(
+            decl,
+            scratch=scratch,
+            q=q,
+            k_cache=bad_k_cache,
+            k_scales=k_scales,
+            v_cache=v_cache,
+            v_scales=v_scales,
+            output=out,
+            page_table=page_table,
+            cache_seqlens=cache_seqlens,
+            cu_seqlens_q=cu_seqlens_q,
+        )
+    bad_k_scales = torch.zeros((2, 128, 8, 4), dtype=torch.float16, device=device)
+    with pytest.raises(ValueError, match="k_scales"):
+        paged_nvfp4.write_kv(
+            decl,
+            key=torch.zeros((4, 8, 128), dtype=torch.bfloat16, device=device),
+            value=torch.zeros((4, 8, 128), dtype=torch.bfloat16, device=device),
+            k_cache=k_cache,
+            k_scales=bad_k_scales,
+            v_cache=v_cache,
+            v_scales=v_scales,
+            slot_mapping=torch.arange(4, dtype=torch.int64, device=device),
+        )
+
+    # 0-D slot_mapping must raise ValueError instead of IndexError.
+    with pytest.raises(ValueError, match="slot_mapping"):
+        paged_nvfp4.write_kv(
+            decl,
+            key=torch.zeros((4, 8, 128), dtype=torch.bfloat16, device=device),
+            value=torch.zeros((4, 8, 128), dtype=torch.bfloat16, device=device),
+            k_cache=k_cache,
+            k_scales=k_scales,
+            v_cache=v_cache,
+            v_scales=v_scales,
+            slot_mapping=torch.tensor(0, dtype=torch.int64, device=device),
+        )
+
+    # Out-of-contract per-request qo_len > max_q_per_req with num_row_groups > NCW
+    # must exit cleanly on device rather than dividing by zero.
+    wide_caps = paged_nvfp4.Caps(
+        device=device,
+        mode="decode",
+        num_q_heads=64,
+        num_kv_heads=1,
+        head_dim_qk=128,
+        head_dim_vo=128,
+        page_size=128,
+        max_batch=5,
+        max_q_per_req=1,
+        window_left=255,
+    )
+    wide_decl = _prepare_plan(wide_caps)
+    wide_cfg = require_prepared(wide_decl, "attention.paged_nvfp4").config
+    assert wide_cfg.split_kv is False
+    wide_scratch = _alloc_scratch(wide_decl, device)
+    wkc, wks, wvc, wvs = _alloc_caches(2, 128, 1, 128, device)
+    wq = torch.zeros((5, 64, 128), dtype=torch.bfloat16, device=device)
+    wo = torch.full_like(wq, 2.5)
+    # head_splits=4 -> sub_group=16, NCW=4. Request 0 claims qo_len=5
+    # (packed_rows=80 -> num_row_groups=5 > NCW=4); remaining requests claim qo_len=0.
+    paged_nvfp4.run(
+        paged_nvfp4.bind(
+            wide_decl,
+            scratch=wide_scratch,
+            q=wq,
+            k_cache=wkc,
+            k_scales=wks,
+            v_cache=wvc,
+            v_scales=wvs,
+            output=wo,
+            page_table=torch.zeros((5, 1), dtype=torch.int32, device=device),
+            cache_seqlens=torch.full((5,), 4, dtype=torch.int32, device=device),
+            cu_seqlens_q=torch.tensor(
+                [0, 5, 5, 5, 5, 5], dtype=torch.int32, device=device
+            ),
+        )
+    )
+    torch.cuda.synchronize()
+    assert torch.equal(wo, torch.full_like(wq, 2.5))
