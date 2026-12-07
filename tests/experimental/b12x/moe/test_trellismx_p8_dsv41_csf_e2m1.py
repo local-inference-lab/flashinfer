@@ -809,6 +809,104 @@ def test_row_base_csf_pack_preserves_valid_base_247() -> None:
     assert torch.equal(decoded[0, 4], expected_row4)
 
 
+def test_decode_csf_block_payload_expert_chunk_cuda_and_oob() -> None:
+    """Chunked CSF decode handles exceptions on CUDA (avoiding uint16 index_cuda) and rejects high-bit OOB positions."""
+    from b12x.moe._shared.p8.rates import (
+        decode_csf_block_payload_expert_chunk,
+        decode_csf_block_payload_storage,
+        validate_csf_block_payload_storage,
+    )
+
+    experts, rows, cols, sec_rows = 4, 256, 16, 128
+    gen = torch.Generator(device="cpu").manual_seed(41)
+    base_val = torch.randint(
+        118, 130, (experts, rows, 1), generator=gen, dtype=torch.int32
+    )
+    delta = torch.randint(0, 2, (experts, rows, cols), generator=gen, dtype=torch.int32)
+    plane = (base_val + delta).to(torch.uint8)
+    exc_mask = torch.rand((experts, rows, cols), generator=gen) < 0.08
+    exc_vals = torch.randint(
+        105, 145, (experts, rows, cols), generator=gen, dtype=torch.int32
+    ).to(torch.uint8)
+    plane = torch.where(exc_mask, exc_vals, plane)
+    # Guarantee boundary group positions (0 and 511) are exercised as exceptions.
+    plane[0, 0, 0] = 99
+    plane[0, 127, 3] = 160
+    plane[3, 255, 15] = 175
+    rb, bp, ex, ei = _encode_row_base_csf(plane)
+    assert ex.numel() > 0
+
+    devices = [torch.device("cpu")]
+    if torch.cuda.is_available():
+        devices.append(torch.device("cuda"))
+
+    for dev in devices:
+        payload = pack_row_base_csf_to_block_payload(
+            rb,
+            bp,
+            ex,
+            ei,
+            experts=experts,
+            rows=rows,
+            columns=cols,
+            group_rows=sec_rows,
+            device=dev,
+        )
+        chunk0 = decode_csf_block_payload_expert_chunk(
+            payload.storage,
+            experts=experts,
+            section_rows=sec_rows,
+            columns=cols,
+            sections=2,
+            expert_start=0,
+            expert_end=2,
+        )
+        chunk1 = decode_csf_block_payload_expert_chunk(
+            payload.storage,
+            experts=experts,
+            section_rows=sec_rows,
+            columns=cols,
+            sections=2,
+            expert_start=2,
+            expert_end=4,
+        )
+        assert chunk0.device.type == dev.type
+        assert chunk1.device.type == dev.type
+        assert torch.equal(torch.cat((chunk0, chunk1), dim=0).cpu(), plane)
+
+        decoded = decode_csf_block_payload_storage(
+            payload.storage,
+            experts=experts,
+            section_rows=sec_rows,
+            columns=cols,
+            sections=2,
+            chunk_experts=2,
+        )
+        assert decoded.device.type == dev.type
+        assert torch.equal(decoded.cpu(), plane)
+
+        # Corrupt the first exception position to 0xFFFF (-1 as int16) and confirm unsigned mask catches OOB.
+        layout, _, _ = validate_csf_block_payload_storage(
+            payload.storage,
+            experts=experts,
+            section_rows=sec_rows,
+            columns=cols,
+            sections=2,
+        )
+        bad_storage = payload.storage.clone()
+        bad_storage[layout.source_records : layout.source_records + 2].fill_(0xFF)
+        with pytest.raises(ValueError, match="exception position out of bounds"):
+            decode_csf_block_payload_expert_chunk(
+                bad_storage,
+                experts=experts,
+                section_rows=sec_rows,
+                columns=cols,
+                sections=2,
+                expert_start=0,
+                expert_end=experts,
+            )
+
+
 @pytest.mark.parametrize(
     "bad_indices",
     [

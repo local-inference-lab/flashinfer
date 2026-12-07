@@ -661,9 +661,9 @@ def decode_csf_block_payload_expert_chunk(
         rec_idx = torch.repeat_interleave(nz_starts, nz_counts) + within
         pos_all = storage[
             layout.source_records : layout.source_records + 2 * n_exc
-        ].view(torch.uint16)
+        ].view(torch.int16)
         val_all = storage[values_offset : values_offset + n_exc]
-        exc_pos = pos_all[rec_idx].to(torch.int64)
+        exc_pos = pos_all[rec_idx].to(torch.int64) & 0xFFFF
         if int(exc_pos.max().item()) >= 512:
             raise ValueError("CSF block payload exception position out of bounds")
         exc_val = val_all[rec_idx]
