@@ -19,6 +19,7 @@ from .tile_policy import select_tile
 __all__ = [
     "P8ProgramSpec",
     "arm_key",
+    "grouped_m32_uses_m16_1plane",
     "launch_spec",
     "p8_capacity_launch_rows",
     "p8_capacity_scratch_nbytes",
@@ -98,6 +99,41 @@ class P8ProgramSpec:
         resolved_bits = (max_tile_u32(normalized) + 7) // 8 if bits is None else bits
         object.__setattr__(self, "rate_set", normalized)
         object.__setattr__(self, "trellis_bits", resolved_bits)
+        if self.csf_inline_scales:
+            if not self.full_coupled or not self.deterministic_output:
+                raise ValueError(
+                    "csf_inline_scales requires full_coupled=True and "
+                    "deterministic_output=True"
+                )
+            if self.p8_down_remainder:
+                raise ValueError(
+                    "csf_inline_scales is unsupported with down_remainder='dx2'"
+                )
+            if self.fc1_tile_n != 128:
+                raise ValueError(
+                    f"csf_inline_scales requires fc1_tile_n=128; got {self.fc1_tile_n}"
+                )
+            if self.rp2_direct_tile_m == 32:
+                raise ValueError(
+                    "direct_tile_m=32 is unsupported when csf_inline_scales is enabled"
+                )
+        if self.rp2_direct_tile_m == 32 and self.alphabet != "e4m3":
+            raise ValueError(
+                f"direct_tile_m=32 is unsupported for alphabet={self.alphabet!r}"
+            )
+        if self.grouped_tile_m == 32 and not grouped_m32_uses_m16_1plane(self):
+            if self.csf_inline_scales:
+                raise ValueError(
+                    "grouped_tile_m=32 is unsupported when csf_inline_scales is enabled "
+                    "unless full-coupled deterministic per-expert P8 has "
+                    "intermediate >= 256 without dx2"
+                )
+            if self.alphabet != "e4m3":
+                raise ValueError(
+                    f"grouped_tile_m=32 is unsupported for alphabet={self.alphabet!r} "
+                    "unless full-coupled deterministic per-expert P8 has "
+                    "intermediate >= 256 without dx2"
+                )
 
     @classmethod
     def from_options(
@@ -210,6 +246,18 @@ def select_arm(spec: P8ProgramSpec, rows: int) -> tuple[bool, bool]:
     return bool(spec.full_coupled or small_m), small_m
 
 
+def grouped_m32_uses_m16_1plane(spec: P8ProgramSpec) -> bool:
+    """Whether grouped M32 routes through the CSF- and multi-alphabet-capable M16 1-plane path."""
+
+    return bool(
+        getattr(spec, "full_coupled", False)
+        and getattr(spec, "deterministic_output", False)
+        and not getattr(spec, "p8_down_remainder", False)
+        and len(getattr(spec, "rate_set", ()) or ()) > 1
+        and int(getattr(spec, "intermediate", 0)) >= 256
+    )
+
+
 def arm_key(
     spec: P8ProgramSpec,
     materialized: bool,
@@ -229,10 +277,28 @@ def arm_key(
     if selected_m < 1:
         raise ValueError(f"a P8 arm covers at least one row; got {selected_m}")
     if not small_m:
+        tile_m = spec.grouped_tile_m or select_tile(selected_m)[0]
+        if (
+            not spec.grouped_tile_m
+            and tile_m == 32
+            and materialized
+            and getattr(spec, "full_coupled", False)
+            and getattr(spec, "deterministic_output", False)
+            and not getattr(spec, "p8_down_remainder", False)
+            and (
+                getattr(spec, "csf_inline_scales", False)
+                or getattr(spec, "alphabet", "e4m3") != "e4m3"
+            )
+            and not grouped_m32_uses_m16_1plane(spec)
+        ):
+            # Grouped M32 only decodes inline CSF / non-E4M3 alphabets via the
+            # M16 1-plane path (per-expert rates and intermediate >= 256);
+            # otherwise fall back to the CSF/multi-alphabet M64 prefill arm.
+            tile_m = 64
         return (
             materialized,
             False,
-            spec.grouped_tile_m or select_tile(selected_m)[0],
+            tile_m,
             0,
             0,
             0,

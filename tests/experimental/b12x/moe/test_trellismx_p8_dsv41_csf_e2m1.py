@@ -281,7 +281,7 @@ def test_p8_csf_inline_rejects_direct_tile_m_32() -> None:
         _validate_p8_config,
     )
 
-    assert P8_TUNING.query_schema_version == 37
+    assert P8_TUNING.query_schema_version == 38
     query_csf = TrellisMxP8Query(
         backend=P8_BACKEND,
         package="b12x.moe._shared.p8",
@@ -1386,3 +1386,238 @@ def test_p8_direct_single_expert_more_tasks_than_ctas() -> None:
     diff = (out_batch.float() - out_per_token.float()).abs()
     assert float(out_per_token.float().pow(2).mean().sqrt().item()) > 0.1
     assert float(diff.max().item()) <= 0.0625
+
+
+def test_p8_csf_inline_grouped_m32_policy_and_rejection(monkeypatch) -> None:
+    """Small-intermediate or uniform inline CSF promotes grouped policy to M64 and rejects grouped_tile_m=32."""
+    from b12x.moe._shared.p8 import p8_native_kernel
+    from b12x.moe._shared.p8.launch import P8LaunchConfig
+    from b12x.moe._shared.p8.plan import arm_key, launch_spec
+    from b12x.moe.fused_moe.trellismx_p8 import (
+        P8_BACKEND,
+        TrellisMxP8Query,
+        _p8_parameter_space,
+        _validate_p8_config,
+    )
+
+    opts_csf = P8RuntimeOptions(
+        compact_scale_storage=True,
+        compact_input_storage=True,
+        csf_inline_scales=True,
+    )
+    spec_i128_csf = P8ProgramSpec.from_options(
+        opts_csf,
+        rate_set=("k2", "p25", "k3", "k4"),
+        alphabet="e2m1",
+        experts=4,
+        hidden=512,
+        intermediate=128,
+        topk=2,
+    )
+    # Default grouped policy at 17 tokens promotes M32 -> M64 when I < 256.
+    assert arm_key(spec_i128_csf, True, False, 17)[2] == 64
+
+    # Mixed-rate I >= 256 keeps CSF-capable grouped M32 (M16 1-plane path) at 17 tokens.
+    spec_i256_csf = P8ProgramSpec.from_options(
+        opts_csf,
+        rate_set=("k2", "p25", "k3", "k4"),
+        alphabet="e2m1",
+        experts=4,
+        hidden=512,
+        intermediate=256,
+        topk=2,
+    )
+    assert arm_key(spec_i256_csf, True, False, 17)[2] == 32
+
+    # Uniform-rate inline CSF cannot use M16 1-plane even at I >= 256 -> promotes to M64.
+    spec_uniform_csf = P8ProgramSpec.from_options(
+        opts_csf,
+        rate_set=("k4",),
+        alphabet="e4m3",
+        experts=4,
+        hidden=512,
+        intermediate=256,
+        topk=2,
+    )
+    assert arm_key(spec_uniform_csf, True, False, 17)[2] == 64
+
+    # Non-E4M3 dense at I=128 also promotes grouped M32 -> M64 instead of falling back to E4M3-only dynamic kernel.
+    spec_i128_e2m1_dense = P8ProgramSpec.from_options(
+        P8RuntimeOptions(compact_scale_storage=True, compact_input_storage=True),
+        rate_set=("k2", "p25", "k3", "k4"),
+        alphabet="e2m1",
+        experts=4,
+        hidden=512,
+        intermediate=128,
+        topk=2,
+    )
+    assert arm_key(spec_i128_e2m1_dense, True, False, 17)[2] == 64
+
+    # Explicit grouped_tile_m=32 is rejected before compilation on options, launch_spec, and tuning validation.
+    opts_bad_m32 = P8RuntimeOptions(
+        compact_scale_storage=True,
+        compact_input_storage=True,
+        csf_inline_scales=True,
+        grouped_tile_m=32,
+    )
+    with pytest.raises(ValueError, match="grouped_tile_m=32 is unsupported"):
+        P8ProgramSpec.from_options(
+            opts_bad_m32,
+            rate_set=("k2", "p25", "k3", "k4"),
+            alphabet="e4m3",
+            experts=4,
+            hidden=512,
+            intermediate=128,
+            topk=2,
+        )
+    bad_cfg = P8LaunchConfig(grouped_tile_m=32)
+    with pytest.raises(ValueError, match="grouped_tile_m=32 is unsupported"):
+        launch_spec(spec_i128_csf, bad_cfg)
+    with pytest.raises(ValueError, match="grouped_tile_m=32 is unsupported"):
+        launch_spec(spec_uniform_csf, bad_cfg)
+    with pytest.raises(ValueError, match="grouped_tile_m=32 is unsupported"):
+        launch_spec(spec_i128_e2m1_dense, bad_cfg)
+
+    # _build_arm itself fails closed before invoking b12x_compile if forced onto a non-CSF M32 arm.
+    compile_calls = []
+    monkeypatch.setattr(
+        p8_native_kernel,
+        "b12x_compile",
+        lambda *_a, **_kw: compile_calls.append(1) or object(),
+    )
+    with pytest.raises(ValueError, match="csf_inline_scales=True is unsupported"):
+        p8_native_kernel._build_arm(spec_i128_csf, (True, False, 32, 0, 0, 0))
+    assert compile_calls == []
+
+    # Tuning space excludes grouped_tile_m=32 for both M=17 and M=512 when I=128 inline CSF (or e2m1 dense).
+    for num_tokens in (17, 512):
+        for csf_inline, alphabet in ((True, "e4m3"), (True, "e2m1"), (False, "e2m1")):
+            q_i128 = TrellisMxP8Query(
+                backend=P8_BACKEND,
+                package="b12x.moe._shared.p8",
+                options="small",
+                num_experts=4,
+                hidden_size=512,
+                intermediate_size=128,
+                top_k=2,
+                num_tokens=num_tokens,
+                bits=4,
+                rate_set=("k2", "p25", "k3", "k4"),
+                direct_tokens=16,
+                csf_inline_scales=csf_inline,
+                alphabet=alphabet,
+            )
+            space = _p8_parameter_space(q_i128, device=None)
+            assert {cfg["grouped_tile_m"] for cfg in space.configurations()} == {0}
+            with pytest.raises(ValueError, match="grouped_tile_m=32 is unsupported"):
+                _validate_p8_config(q_i128, bad_cfg, device=None)
+            _validate_p8_config(q_i128, P8LaunchConfig(grouped_tile_m=64), device=None)
+
+    # Mixed-rate I=256 inline CSF at M=512 still admits grouped_tile_m=32 in tuning and validation.
+    q_i256 = TrellisMxP8Query(
+        backend=P8_BACKEND,
+        package="b12x.moe._shared.p8",
+        options="dsv41",
+        num_experts=4,
+        hidden_size=512,
+        intermediate_size=256,
+        top_k=2,
+        num_tokens=512,
+        bits=4,
+        rate_set=("k2", "p25", "k3", "k4"),
+        direct_tokens=16,
+        csf_inline_scales=True,
+        alphabet="e2m1",
+    )
+    space_i256 = _p8_parameter_space(q_i256, device=None)
+    assert {cfg["grouped_tile_m"] for cfg in space_i256.configurations()} == {0, 32}
+    _validate_p8_config(q_i256, bad_cfg, device=None)
+
+
+@pytest.mark.parametrize(
+    ("alphabet", "compander", "compact_input"),
+    [
+        ("e2m1", "1.4", True),
+        ("e4m3", "2.0", True),
+        ("e2m1", "1.4", False),
+    ],
+)
+def test_p8_native_csf_inline_vs_dense_17_tokens_small_intermediate(
+    alphabet: str, compander: str, compact_input: bool
+) -> None:
+    """17-token launch on the 4-expert H=512 I=128 CSF fixture matches expanded dense scales on SM120."""
+    _require_sm120()
+    from b12x.moe._shared.p8.p8_native_kernel import (
+        P8NativeTPMoE,
+        P8TensorSource,
+        compile_p8_programs,
+    )
+    from b12x.moe._shared.p8.plan import arm_key
+
+    dev = torch.device("cuda")
+    tokens, hidden, intermediate, topk = 17, 512, 128, 2
+    tensors, metadata = _synthetic_per_expert_v2_csf_sidecar(
+        alphabet=alphabet, compander_scale=compander
+    )
+
+    torch.manual_seed(303)
+    x = (
+        torch.randn(tokens, hidden, device=dev, dtype=torch.bfloat16) * 0.01
+    ).contiguous()
+    ids = torch.randint(0, 4, (tokens, topk), device=dev, dtype=torch.int32)
+    for row in range(tokens):
+        if ids[row, 0] == ids[row, 1]:
+            ids[row, 1] = (ids[row, 0] + 1) % 4
+    w = torch.softmax(
+        torch.randn(tokens, topk, device=dev, dtype=torch.float32), dim=-1
+    )
+
+    outputs = {}
+    for csf_inline in (False, True):
+        opts = P8RuntimeOptions(
+            compact_scale_storage=True,
+            compact_input_storage=compact_input,
+            csf_inline_scales=csf_inline,
+        )
+        rt = P8NativeTPMoE(
+            P8TensorSource(tensors, metadata),
+            device=dev,
+            tp_rank=0,
+            world_size=2,
+            layer=0,
+            topk=topk,
+            hidden=hidden,
+            intermediate=intermediate,
+            options=opts,
+        )
+        if csf_inline or alphabet != "e4m3":
+            assert arm_key(rt.program_spec, True, False, tokens)[2] == 64
+        rt.install_compiled_programs(
+            compile_p8_programs(rt.program_spec, tokens, 0), tokens
+        )
+        (scratch_spec,) = rt.scratch_specs(dev, tokens)
+        scratch = torch.full(
+            (scratch_spec.nbytes,), 0x5A, dtype=torch.uint8, device=dev
+        )
+        out = torch.empty_like(x)
+        rt(x, w, ids, out=out, scratch=scratch)
+        torch.cuda.synchronize()
+        outputs[csf_inline] = out
+
+    out_dense = outputs[False]
+    out_inline = outputs[True]
+    assert torch.isfinite(out_dense).all()
+    assert torch.isfinite(out_inline).all()
+    rms = float(out_dense.float().pow(2).mean().sqrt().item())
+    assert rms > 1.0
+    diff = (out_inline.float() - out_dense.float()).abs()
+    if alphabet == "e2m1":
+        assert float(diff.max().item()) == 0.0
+    else:
+        cosine = float(
+            torch.nn.functional.cosine_similarity(
+                out_inline.float().flatten(), out_dense.float().flatten(), dim=0
+            ).item()
+        )
+        assert cosine >= 0.99999
+        assert float(diff.max().item()) <= 1.0

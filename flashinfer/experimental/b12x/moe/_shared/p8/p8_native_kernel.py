@@ -266,6 +266,23 @@ def _build_arm(spec: P8ProgramSpec, key: tuple) -> _CompiledArm:
                 _sub.p8_intermediate = spec.intermediate
                 _sub.p8_hidden = spec.hidden
                 _sub.p8_experts = spec.experts
+    if spec.csf_inline_scales and not kernel._supports_csf_inline():
+        raise ValueError(
+            f"csf_inline_scales=True is unsupported for P8 arm {key} "
+            f"(intermediate={spec.intermediate}, rate_set={spec.rate_set!r}, "
+            f"full_coupled={spec.full_coupled}, "
+            f"deterministic_output={spec.deterministic_output}, "
+            f"p8_down_remainder={spec.p8_down_remainder})"
+        )
+    if spec.alphabet != "e4m3" and not (
+        kernel._use_grouped_rp2_decode()
+        or kernel._use_grouped_m16_1plane()
+        or kernel._use_grouped_m64_prefill()
+    ):
+        raise ValueError(
+            f"alphabet={spec.alphabet!r} is unsupported for P8 arm {key} "
+            f"(intermediate={spec.intermediate}, rate_set={spec.rate_set!r})"
+        )
     if spec.full_coupled:
         if small_m:
             fc1 = kernel.materialized_phase1_kernel
@@ -1635,6 +1652,20 @@ class P8NativeTPMoE:
             policy=self.grid_policy,
             pin=self.mac_override,
         )
+        for _tbl_name, _tbl in (
+            ("expert_rate", self.expert_rate),
+            ("w13_expert_base_upload", self.w13_expert_base_upload),
+            ("w2_expert_base", self.w2_expert_base),
+        ):
+            if (
+                _tbl.dtype != torch.int32
+                or _tbl.device != self.device
+                or not _tbl.is_contiguous()
+            ):
+                raise RuntimeError(
+                    f"P8 native launch requires contiguous int32 {_tbl_name} on "
+                    f"{self.device}; got {_tbl.dtype} on {_tbl.device}"
+                )
         arm.compiled(
             _gptr(cutlass.BFloat16, x),
             _gptr(cutlass.Int32, flat_ids, 4),

@@ -2379,3 +2379,79 @@ def test_detached_mixed_rate_e4m3_bundle_rejects_uniform_fallback_plan(
     )
     assert isinstance(p8_plan.query, trellismx_p8.TrellisMxP8Query)
     assert p8_plan.query.backend == fake_backend.backend.identity
+
+
+def test_p8_attachment_rejects_int64_expert_base_tables_for_int32_abi(
+    fake_backend,
+) -> None:
+    """Converting valid int32 expert-base tables to int64 preserves the canonical digest yet fails attach/rebind."""
+    from b12x.moe._shared.p8.rates import per_expert_assignment_sha256
+
+    prepared, tensors = _prepare_mixed_k2_k4_e4m3_bundle()
+    good_rt = _per_expert_runtime(fake_backend, tensors, prepared)
+    assert good_rt.expert_rate.dtype == torch.int32
+    assert good_rt.w13_expert_base_upload.dtype == torch.int32
+    assert good_rt.w2_expert_base.dtype == torch.int32
+
+    expected_digest = _record(prepared).per_expert_assignment_digest
+    for attr in ("w13_expert_base_upload", "w2_expert_base"):
+        bad_rt = _per_expert_runtime(fake_backend, tensors, prepared)
+        setattr(bad_rt, attr, getattr(bad_rt, attr).to(torch.int64).contiguous())
+        # Confirm value-preserving int64 widening keeps the canonical digest identical.
+        assert (
+            per_expert_assignment_sha256(
+                bad_rt.expert_rate,
+                bad_rt.w13_expert_base_upload,
+                bad_rt.w2_expert_base,
+            )
+            == expected_digest
+        )
+        with pytest.raises(
+            TrellisMxP8IncompatibleError,
+            match=rf"{attr} must have dtype in \(torch\.int32,\); got torch\.int64",
+        ):
+            attach_trellismx_p8_runtime(prepared, bad_rt, backend=fake_backend.backend)
+
+    # Descriptor rebind must enforce the exact same int32 ABI contract.
+    attached = attach_trellismx_p8_runtime(
+        prepared, good_rt, backend=fake_backend.backend
+    )
+    restored = pickle.loads(pickle.dumps(attached))
+    for attr in ("w13_expert_base_upload", "w2_expert_base"):
+        bad_rt = _per_expert_runtime(fake_backend, tensors, restored)
+        setattr(bad_rt, attr, getattr(bad_rt, attr).to(torch.int64).contiguous())
+        with pytest.raises(
+            TrellisMxP8IncompatibleError,
+            match=rf"{attr} must have dtype in \(torch\.int32,\); got torch\.int64",
+        ):
+            attach_trellismx_p8_runtime(restored, bad_rt, backend=fake_backend.backend)
+
+    # Uniform-rate runtimes exposing launch tables must also require int32 base tables.
+    uni_tensors, uni_meta = _sidecar()
+    uni_prepared = _prepare(uni_tensors, uni_meta)
+    uni_record = _record(uni_prepared)
+    uni_rt = _runtime(fake_backend, uni_tensors, uni_prepared)
+    uniform_tile = 8 * _BITS
+    w13_half_expert = (_H // 16) * (_I // 16) * uniform_tile
+    w13_half = _E * w13_half_expert
+    w13_base = torch.empty((2, _E), dtype=torch.int32)
+    w13_base[0] = torch.arange(_E, dtype=torch.int32) * w13_half_expert
+    w13_base[1] = w13_base[0] + w13_half
+    uni_rt.expert_rate = torch.full((_E,), 3, dtype=torch.int32)
+    uni_rt.w13_expert_base_upload = w13_base.transpose(0, 1).reshape(-1).contiguous()
+    uni_rt.w2_expert_base = torch.arange(_E, dtype=torch.int32) * (
+        (_I // 16) * (_H // 16) * uniform_tile
+    )
+    assert uni_record.per_expert_rates is False
+    for attr in ("w13_expert_base_upload", "w2_expert_base"):
+        orig = getattr(uni_rt, attr)
+        setattr(uni_rt, attr, orig.to(torch.int64).contiguous())
+        with pytest.raises(
+            TrellisMxP8IncompatibleError,
+            match=rf"{attr} must have dtype in \(torch\.int32,\); got torch\.int64",
+        ):
+            attach_trellismx_p8_runtime(
+                uni_prepared, uni_rt, backend=fake_backend.backend
+            )
+        setattr(uni_rt, attr, orig)
+    attach_trellismx_p8_runtime(uni_prepared, uni_rt, backend=fake_backend.backend)

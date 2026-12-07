@@ -1804,6 +1804,31 @@ class P8DynamicKernelBackend(MoEDynamicKernelBackend):
             )
         )
 
+    def _supports_csf_inline(self) -> bool:
+        """Whether every weight-scale consumer launched by this backend decodes inline CSF."""
+        if (
+            self._use_grouped_rp2_decode()
+            or self._use_grouped_m16_1plane()
+            or self._use_grouped_m64_prefill()
+        ):
+            return True
+        if not (self.external_materialized_fc1 and self.external_materialized_fc2):
+            return False
+        if (
+            self.p8_grouped_m32
+            or getattr(self, "p8_down_remainder", False)
+            or getattr(self.materialized_phase1_kernel, "p8_down_remainder", False)
+            or getattr(self.materialized_phase2_kernel, "p8_down_remainder", False)
+            or self.p8_fc1_tile_n != 128
+            or self.mma_tiler_mn == (32, 128)
+        ):
+            return False
+        return bool(
+            self.p8_small_m
+            and self.p8_scale_sandwich
+            and self.mma_tiler_mn == (16, 128)
+        )
+
     @cute.jit
     def __call__(
         self,
@@ -2127,6 +2152,16 @@ class P8DynamicKernelBackend(MoEDynamicKernelBackend):
                 stream,
             )
         else:
+            if cutlass.const_expr(
+                (
+                    getattr(self.materialized_phase1_kernel, "csf_inline", False)
+                    or getattr(self.materialized_phase2_kernel, "csf_inline", False)
+                )
+                and not self._supports_csf_inline()
+            ):
+                raise ValueError(
+                    "inline CSF weight scales are unsupported on the fallback dynamic P8 arm"
+                )
             self._parent_call(
                 a_input,
                 topk_ids,

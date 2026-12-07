@@ -1284,8 +1284,8 @@ def _verify_contents(
     if runtime_per_expert or has_any_table:
         table_specs = (
             ("expert_rate", (experts,), (torch.int32,)),
-            ("w13_expert_base_upload", (2 * experts,), (torch.int32, torch.int64)),
-            ("w2_expert_base", (experts,), (torch.int32, torch.int64)),
+            ("w13_expert_base_upload", (2 * experts,), (torch.int32,)),
+            ("w2_expert_base", (experts,), (torch.int32,)),
         )
         for t_name, expected_shape, allowed_dtypes in table_specs:
             tensors[t_name] = _launch_table(
@@ -1952,6 +1952,7 @@ class TrellisMxP8Query:
     direct_tokens: int
     mac_pin: int = 0
     csf_inline_scales: bool = False
+    alphabet: str = "e4m3"
     io_dtype: str = "bfloat16"
     activation: str = "silu"
     swiglu_limit: float = _SWIGLU_LIMIT
@@ -2008,6 +2009,14 @@ def _p8_default_config(query: TrellisMxP8Query, device) -> P8LaunchConfig:
     return P8LaunchConfig(rp2_stride=default_rp2_stride(routed))
 
 
+def _query_grouped_m32_supported(query: TrellisMxP8Query) -> bool:
+    """Whether grouped M32 is supported for ``query``."""
+
+    if not query.csf_inline_scales and query.alphabet == "e4m3":
+        return True
+    return len(query.rate_set) > 1 and int(query.intermediate_size) >= 256
+
+
 def _p8_parameter_space(query: TrellisMxP8Query, device) -> ParameterSpace:
     """The launch configurations one capacity races.
 
@@ -2021,7 +2030,12 @@ def _p8_parameter_space(query: TrellisMxP8Query, device) -> ParameterSpace:
     """
 
     direct = 0 < int(query.num_tokens) <= int(query.direct_tokens)
-    grouped_tile = 32 if int(query.num_tokens) > 256 else 64
+    grouped_m32_supported = _query_grouped_m32_supported(query)
+    if direct or not grouped_m32_supported:
+        grouped_tiles: tuple[int, ...] = (0,)
+    else:
+        grouped_tile = 32 if int(query.num_tokens) > 256 else 64
+        grouped_tiles = (0, grouped_tile)
     macs = (
         (0,)
         if int(query.mac_pin)
@@ -2043,9 +2057,11 @@ def _p8_parameter_space(query: TrellisMxP8Query, device) -> ParameterSpace:
         values={
             "backend": (P8_BACKEND,),
             "direct_tile_m": (
-                (0, 32) if (direct and not query.csf_inline_scales) else (0,)
+                (0, 32)
+                if (direct and not query.csf_inline_scales and query.alphabet == "e4m3")
+                else (0,)
             ),
-            "grouped_tile_m": (0, grouped_tile) if not direct else (0,),
+            "grouped_tile_m": grouped_tiles,
             "fc1_pipeline_stages": (2, 3) if direct else (2,),
             "fc1_warps": (4, 8) if direct else (4,),
             "rp2_stride": rp2_strides,
@@ -2084,9 +2100,17 @@ def _validate_p8_config(query, config, device) -> None:
             f"the runtime pins its resident-grid cap to {int(query.mac_pin)}; a "
             f"launch configuration cannot name another ({config.mac})"
         )
-    if query.csf_inline_scales and config.direct_tile_m == 32:
+    if config.direct_tile_m == 32 and (
+        query.csf_inline_scales or query.alphabet != "e4m3"
+    ):
         raise ValueError(
-            "direct_tile_m=32 is unsupported when csf_inline_scales is enabled"
+            "direct_tile_m=32 is unsupported when csf_inline_scales is enabled "
+            f"or alphabet != 'e4m3' (got alphabet={query.alphabet!r})"
+        )
+    if config.grouped_tile_m == 32 and not _query_grouped_m32_supported(query):
+        raise ValueError(
+            "grouped_tile_m=32 is unsupported when csf_inline_scales is enabled "
+            "or alphabet != 'e4m3' without per-expert rates and intermediate_size >= 256"
         )
 
 
@@ -2094,7 +2118,7 @@ def _validate_p8_config(query, config, device) -> None:
 #: races, measured on the complete invocation like every other b12x component.
 P8_TUNING = TuningContract(
     component_id="moe.decode",
-    query_schema_version=37,
+    query_schema_version=38,
     config_schema_version=32,
     query_fields=frozenset(field.name for field in fields(TrellisMxP8Query)),
     config_fields=frozenset(field.name for field in fields(P8LaunchConfig)),
@@ -2373,6 +2397,7 @@ def plan_p8_execution(
             direct_tokens=direct_tokens,
             mac_pin=0 if spec.mac_override is None else int(spec.mac_override),
             csf_inline_scales=bool(spec.csf_inline_scales),
+            alphabet=contract.alphabet,
         )
 
         default_cfg = _p8_default_config(query, None)
