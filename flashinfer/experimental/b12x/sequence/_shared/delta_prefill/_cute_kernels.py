@@ -2507,7 +2507,11 @@ def _compile_recurrence(
         ),
     )
 
-    window_tiles = int(binding._state.window_tiles)
+    ring_rows = (
+        min(2, int(binding._state.max_windows))
+        * int(binding._state.window_tiles)
+        * _CHUNK
+    )
     ring_qkv_flag = bool(ring_qkv)
     ring_out_flag = bool(ring_out)
 
@@ -2516,21 +2520,13 @@ def _compile_recurrence(
             raise ValueError(
                 "compiled delta-rule recurrence kernel does not match the binding"
             )
-        min_v_rows = (
-            ((int(window) & 1) + 1) * window_tiles * _CHUNK
-            if ring_qkv_flag
-            else int(active.token_capacity)
-        )
+        min_v_rows = ring_rows if ring_qkv_flag else int(active.token_capacity)
         if active.v.shape[0] < min_v_rows:
             raise ValueError(
                 f"delta-rule recurrence requires v rows >= {min_v_rows} "
                 f"(ring_qkv={ring_qkv_flag}), got {active.v.shape[0]}"
             )
-        min_out_rows = (
-            ((int(window) & 1) + 1) * window_tiles * _CHUNK
-            if ring_out_flag
-            else int(active.token_capacity)
-        )
+        min_out_rows = ring_rows if ring_out_flag else int(active.token_capacity)
         if active.output.shape[0] < min_out_rows:
             raise ValueError(
                 f"delta-rule recurrence requires output rows >= {min_out_rows} "
@@ -2725,7 +2721,11 @@ def _compile_prepare(
         ),
     )
 
-    window_tiles = int(binding._state.window_tiles)
+    ring_rows = (
+        min(2, int(binding._state.max_windows))
+        * int(binding._state.window_tiles)
+        * _CHUNK
+    )
     ring_qkv_flag = bool(ring_qkv)
 
     def launch(
@@ -2735,11 +2735,7 @@ def _compile_prepare(
             raise ValueError(
                 "compiled delta-rule prepare kernel does not match the binding"
             )
-        min_qk_rows = (
-            ((int(window) & 1) + 1) * window_tiles * _CHUNK
-            if ring_qkv_flag
-            else int(active.token_capacity)
-        )
+        min_qk_rows = ring_rows if ring_qkv_flag else int(active.token_capacity)
         if active.q.shape[0] < min_qk_rows or active.k.shape[0] < min_qk_rows:
             raise ValueError(
                 f"delta-rule prepare requires q/k rows >= {min_qk_rows} "
@@ -2909,15 +2905,22 @@ def run_prefill(
     launched = plan.max_windows if windows is None else int(windows)
     if launched < 1 or launched > plan.max_windows:
         raise ValueError(f"windows must be in 1..{plan.max_windows}, got {launched}")
-    if resources is None:
-        resources = _side_resources(device, launched)
-    if len(resources.events) < 2 * launched + 1:
-        raise ValueError("prepared prefill event capacity is insufficient")
-    if on_window_output is not None and len(resources.out_events) < launched:
-        raise ValueError("prepared prefill output event capacity is insufficient")
+    if resources is not None:
+        if len(resources.events) < 2 * launched + 1:
+            raise ValueError("prepared prefill event capacity is insufficient")
+        if on_window_output is not None and len(resources.out_events) < launched:
+            raise ValueError("prepared prefill output event capacity is insufficient")
     prologue, prepare, recurrence = programs
     gate_scale = float(lower_bound) * _LOG2E
     with torch.cuda.device(device):
+        if resources is None:
+            resources = _side_resources(device, launched)
+            if len(resources.events) < 2 * launched + 1:
+                raise ValueError("prepared prefill event capacity is insufficient")
+            if on_window_output is not None and len(resources.out_events) < launched:
+                raise ValueError(
+                    "prepared prefill output event capacity is insufficient"
+                )
         main = torch.cuda.current_stream(device)
         side = resources.stream
         fork = resources.events[2 * launched]

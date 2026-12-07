@@ -204,23 +204,72 @@ def test_ring_vs_linear_launch_row_capacity_guards(monkeypatch):
         with pytest.raises(ValueError, match="linear raw_g/raw_beta rows >= 128"):
             prep_ring(bad_g_binding, 1.0, 1.0, 1e-6, 0)
 
-        # Undersized ring buffers (32 rows: fits window 0 but not window 1's slot [32:64]).
+        # Undersized 1-slot ring buffers (32 < 64) must fail immediately on window 0
+        # before any GPU state mutation or window-1 callback can run.
         undersized = _make_binding(q_rows=32, v_rows=32, g_rows=128, out_rows=32)
-        prep_ring(undersized, 1.0, 1.0, 1e-6, 0)
         with pytest.raises(ValueError, match="prepare requires q/k rows >= 64"):
-            prep_ring(undersized, 1.0, 1.0, 1e-6, 1)
-        rec_ring(undersized, 0)
+            prep_ring(undersized, 1.0, 1.0, 1e-6, 0)
         with pytest.raises(ValueError, match="recurrence requires v rows >= 64"):
-            rec_ring(undersized, 1)
+            rec_ring(undersized, 0)
 
         # Valid ring binding passes on both even and odd windows.
+        prep_ring(ring_binding, 1.0, 1.0, 1e-6, 0)
         prep_ring(ring_binding, 1.0, 1.0, 1e-6, 1)
+        rec_ring(ring_binding, 0)
         rec_ring(ring_binding, 1)
     finally:
         _cute_kernels._PREPARE_CACHE.clear()
         _cute_kernels._PREPARE_CACHE.update(prep_backup)
         _cute_kernels._RECURRENCE_CACHE.clear()
         _cute_kernels._RECURRENCE_CACHE.update(rec_backup)
+
+
+def test_run_prefill_resolves_resources_inside_target_cuda_device(monkeypatch):
+    from contextlib import contextmanager
+
+    order = []
+    active_device = [None]
+    target = torch.device("cuda:1")
+
+    @contextmanager
+    def fake_cuda_device(dev):
+        order.append(("enter", dev))
+        prev = active_device[0]
+        active_device[0] = dev
+        try:
+            yield
+        finally:
+            active_device[0] = prev
+            order.append(("exit", dev))
+
+    def fake_side_resources(dev, windows):
+        order.append(("side_resources", dev, active_device[0], windows))
+        # Return insufficient events to exit cleanly right after verifying device scoping.
+        return _cute_kernels._SideResources(
+            stream=None, events=[], out_stream=None, out_events=[]
+        )
+
+    monkeypatch.setattr(torch.cuda, "device", fake_cuda_device)
+    monkeypatch.setattr(_cute_kernels, "_side_resources", fake_side_resources)
+
+    binding = SimpleNamespace(
+        _state=SimpleNamespace(max_windows=2),
+        output=SimpleNamespace(device=target),
+    )
+    with pytest.raises(ValueError, match="prepared prefill event capacity"):
+        _cute_kernels.run_prefill(
+            binding,
+            programs=(lambda _b: None, lambda *_a: None, lambda *_a: None),
+            resources=None,
+            lower_bound=-1e9,
+            scale=1.0,
+            eps=1e-6,
+        )
+    assert order == [
+        ("enter", target),
+        ("side_resources", target, target, 2),
+        ("exit", target),
+    ]
 
 
 def test_ring_qkv_rejects_kda_and_run_prefill_validates_out_events():
@@ -414,8 +463,7 @@ def test_ring_qkv_and_ring_out_match_linear_prefill_bit_exact():
             if src_idx.numel() > 0:
                 out_graph.index_copy_(0, src_idx, out_ring.index_select(0, dst_idx))
 
-        graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph):
+        def _run_graph_pipeline() -> None:
             _cute_kernels.run_prefill(
                 binding_graph,
                 programs=(prologue, prepare_ring, recurrence_ring),
@@ -426,10 +474,25 @@ def test_ring_qkv_and_ring_out_match_linear_prefill_bit_exact():
                 on_window_prepare=on_window_prepare_graph,
                 on_window_output=on_window_output_graph,
             )
-        for _ in range(2):
+
+        # Warm-run the static-shape callbacks eagerly before CUDA-graph capture.
+        _run_graph_pipeline()
+        torch.cuda.synchronize(device)
+        torch.testing.assert_close(out_graph, out_lin, atol=0.0, rtol=0.0)
+        torch.testing.assert_close(state_graph, state_lin, atol=0.0, rtol=0.0)
+
+        graph = torch.cuda.CUDAGraph()
+        try:
             state_graph.copy_(args["recurrent_state"])
             out_graph.zero_()
-            graph.replay()
-            torch.cuda.synchronize(device)
-            torch.testing.assert_close(out_graph, out_lin, atol=0.0, rtol=0.0)
-            torch.testing.assert_close(state_graph, state_lin, atol=0.0, rtol=0.0)
+            with torch.cuda.graph(graph):
+                _run_graph_pipeline()
+            for _ in range(2):
+                state_graph.copy_(args["recurrent_state"])
+                out_graph.zero_()
+                graph.replay()
+                torch.cuda.synchronize(device)
+                torch.testing.assert_close(out_graph, out_lin, atol=0.0, rtol=0.0)
+                torch.testing.assert_close(state_graph, state_lin, atol=0.0, rtol=0.0)
+        finally:
+            graph.reset()
