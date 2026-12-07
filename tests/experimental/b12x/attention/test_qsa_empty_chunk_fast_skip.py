@@ -87,7 +87,7 @@ def test_qsa_empty_chunk_fast_skip_preserves_canonical_carry_and_order(rows, all
     stride = budget + group_count
 
     # Seed canonical chunk-0 carry values with exact descending (score, -group_id) order.
-    raw_carry_values = torch.randn((rows, budget), dtype=torch.float32, device=device)
+    raw_carry_values = torch.rand((rows, budget), dtype=torch.float32, device=device) * 4.0
     # Introduce exact ties on row 0 to exercise deterministic lower-group-ID tie breaking.
     raw_carry_values[0, :16] = 1.25
     carry_values, order = torch.sort(raw_carry_values, dim=1, descending=True)
@@ -167,7 +167,7 @@ def test_qsa_empty_chunk_fast_skip_preserves_canonical_carry_and_order(rows, all
     scores = torch.full(
         (rows, stride), -float("inf"), dtype=torch.float32, device=device
     )
-    new_scores = torch.randn((rows, 128), dtype=torch.float32, device=device) + 2.0
+    new_scores = torch.rand((rows, 128), dtype=torch.float32, device=device) * 4.0 + 2.0
     if not all_empty:
         scores[0, budget : budget + 1] = new_scores[0, :1]
         scores[::5, budget : budget + 128] = new_scores[::5]
