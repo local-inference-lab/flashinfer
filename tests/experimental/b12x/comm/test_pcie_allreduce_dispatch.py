@@ -523,3 +523,84 @@ def test_tp16_hierarchical_failure_closes_attached_island(monkeypatch):
             exchange_group=object(), device="cpu", max_size=28 << 20
         )
     assert island_closed == [True]
+
+
+def test_tp3_bf16_twoshot_size_band_inplace_and_env_toggle(monkeypatch):
+    twoshot = object.__new__(PCIeTwoShotBF16)
+    twoshot.device = torch.device("cpu")
+    twoshot.world_size = 3
+    twoshot.row_elems = 8
+    twoshot.max_rows = (4 << 20) // 16
+    twoshot._closed = False
+
+    primary = SimpleNamespace(
+        rank=0,
+        world_size=3,
+        device=torch.device("cpu"),
+        max_size=8 << 20,
+        _sentinel_supported=False,
+        _transport_policy=(False, True, True, True, True),
+    )
+    manager = dispatch.PCIeAllReduce(
+        primary, "oneshot", bf16_twoshot=twoshot, algorithm_override="auto"
+    )
+
+    monkeypatch.delenv("B12X_PCIE_BF16_TWOSHOT_TP3", raising=False)
+    for nbytes, expected in (
+        ((256 << 10) - 64, False),
+        (256 << 10, True),
+        (2 << 20, True),
+        (4 << 20, True),
+        ((4 << 20) + 64, False),
+    ):
+        inp = torch.empty(nbytes // 2, dtype=torch.bfloat16)
+        out = torch.empty_like(inp)
+        assert manager._use_bf16_twoshot(inp, out) == expected
+        assert manager._use_bf16_twoshot(inp, None) == expected
+        assert manager._use_bf16_twoshot(inp, inp) == expected
+
+    storage = torch.empty((256 << 10) // 2 + 8, dtype=torch.bfloat16)
+    assert not manager._use_bf16_twoshot(storage[:-8], storage[8:])
+
+    monkeypatch.setenv("B12X_PCIE_BF16_TWOSHOT_TP3", "0")
+    inp = torch.empty((256 << 10) // 2, dtype=torch.bfloat16)
+    assert not manager._use_bf16_twoshot(inp, None)
+
+    monkeypatch.setenv("B12X_PCIE_BF16_TWOSHOT_TP3", "bogus")
+    with pytest.raises(ValueError, match="B12X_PCIE_BF16_TWOSHOT_TP3"):
+        manager._use_bf16_twoshot(inp, None)
+
+
+def test_tp3_twoshot_capacity_capped_at_4mib(monkeypatch):
+    seen = {}
+    runtime = SimpleNamespace(
+        rank=0,
+        world_size=3,
+        max_size=8 << 20,
+        device=torch.device("cpu"),
+        close=lambda: None,
+    )
+    monkeypatch.setattr(dispatch.dist, "get_world_size", lambda group: 3)
+    monkeypatch.setattr(
+        dispatch.PCIeOneshotAllReducePool,
+        "from_exchange_group",
+        lambda **kwargs: runtime,
+    )
+    monkeypatch.setattr(
+        dispatch.PCIeAllReduce, "_maybe_island_rs", lambda **kwargs: None
+    )
+    monkeypatch.setattr(dispatch, "_bf16_twoshot_supported", lambda **kwargs: True)
+
+    def make_twoshot(**kwargs):
+        seen["max_rows"] = kwargs["max_rows"]
+        seen["row_elems"] = kwargs["row_elems"]
+        return SimpleNamespace(close=lambda: None)
+
+    monkeypatch.setattr(dispatch.PCIeTwoShotBF16, "from_exchange_group", make_twoshot)
+    dispatch.PCIeAllReduce.from_exchange_group(
+        exchange_group=object(),
+        device="cpu",
+        max_size=8 << 20,
+        single_channel=True,
+    )
+    assert seen == {"max_rows": (4 << 20) // 16, "row_elems": 8}
