@@ -17,11 +17,23 @@ def test_paged_mqa_uses_runtime_storage_and_preserves_untouched_logits(monkeypat
     monkeypatch.setattr(tvm_ffi, "use_torch_stream", nullcontext)
     calls = []
 
-    def launch(query, cache, scales, weights, lengths, table, output):
+    def launch(query, cache, scales, weights, lengths, table, output, counters, grid):
+        assert counters is op.sched_counters
+        assert grid == op.grid_x
         calls.append((query, cache, scales, weights, lengths, table))
         output[:, :2].copy_(weights[:, :1].expand(-1, 2))
 
-    names = ("Q", "KV", "KV_scales", "Weights", "context_lens", "block_table", "Logits")
+    names = (
+        "Q",
+        "KV",
+        "KV_scales",
+        "Weights",
+        "context_lens",
+        "block_table",
+        "Logits",
+        "sched_counters",
+        "grid_x",
+    )
     record = {"ffi_entry": "run", "arg_plan": [("tensor", name) for name in names]}
     op = object.__new__(PagedMqaPlan)
     template = torch.zeros(1)
@@ -30,6 +42,8 @@ def test_paged_mqa_uses_runtime_storage_and_preserves_untouched_logits(monkeypat
     op.output = op.logical_output = op.schedule_meta = template
     op._retained = (template,)
     op._programs, op.num_sms, op.max_context_len = [({"run": launch}, record)], 4, 5
+    op.sched_counters = torch.zeros(2, dtype=torch.uint32)
+    op.grid_x = 2
     op.functional()
     del template
     assert reference() is None and op.launch_count == 1

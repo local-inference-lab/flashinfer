@@ -23,6 +23,41 @@ from flashinfer.utils import (
 from flashinfer.gemm.gemm_base import CUDNN_FP4_MXFP4_SM120_CUDNN_VERSION_ERROR
 
 
+def test_cute_dsl_unit_alpha_uses_active_constant_allocator():
+    from b12x._lib.device_constants import persistent_constant_allocator
+    from flashinfer.gemm.gemm_mm_fp4_cute_dsl import _prepare_alpha_for_launch
+
+    device = torch.device("cuda", 0)
+    allocations = []
+
+    def allocate(shape, *, dtype, device):
+        tensor = torch.empty(shape, dtype=dtype, device=device)
+        allocations.append(tensor)
+        return tensor
+
+    with persistent_constant_allocator(allocate):
+        unit = _prepare_alpha_for_launch(None, device)
+        assert (
+            allocations[0] is unit
+            and unit.shape == (1,)
+            and unit.dtype == torch.float32
+        )
+        explicit = torch.tensor(2.0, device=device)
+        assert (
+            _prepare_alpha_for_launch(explicit, device).data_ptr()
+            == explicit.data_ptr()
+        )
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            output = _prepare_alpha_for_launch(None, device) * 3
+        graph.replay()
+        assert output.item() == 3 and len(allocations) == 1
+    with persistent_constant_allocator(allocate):
+        other = _prepare_alpha_for_launch(None, device)
+        assert allocations[1] is other and other.data_ptr() != unit.data_ptr()
+        assert other.item() == 1 and len(allocations) == 2
+
+
 def _test_mm_fp4(
     m, n, k, res_dtype, backend, use_128x4_sf_layout, auto_tuning, fp4_type
 ):
