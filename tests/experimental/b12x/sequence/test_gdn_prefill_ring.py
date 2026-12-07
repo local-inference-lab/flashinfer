@@ -50,9 +50,177 @@ def test_sm121_window_budget_is_bounded_and_preserves_sm120():
     expected_sm121 = default_window_tiles(
         query.heads, query.max_tokens, query.max_seqs, window_bytes_budget=9 << 20
     )
+    assert cfg_120.window_tiles == 83
+    assert cfg_121.window_tiles == 20
     assert cfg_120.window_tiles == expected_sm120
     assert cfg_121.window_tiles == expected_sm121
     assert cfg_121.window_tiles < cfg_120.window_tiles
+
+
+def test_side_resources_canonicalizes_cuda_device_and_isolates_ordinals(monkeypatch):
+    side_backup = dict(_cute_kernels._SIDE)
+    _cute_kernels._SIDE.clear()
+    try:
+        current_dev = [0]
+        capturing = [False]
+
+        class _FakeStream:
+            def __init__(self, *, device):
+                self.device = device
+
+        class _FakeEvent:
+            def record(self, _stream):
+                pass
+
+        monkeypatch.setattr(torch.cuda, "current_device", lambda: current_dev[0])
+        monkeypatch.setattr(
+            torch.cuda, "is_current_stream_capturing", lambda: capturing[0]
+        )
+        monkeypatch.setattr(torch.cuda, "Stream", _FakeStream)
+        monkeypatch.setattr(torch.cuda, "Event", _FakeEvent)
+        monkeypatch.setattr(
+            torch.cuda, "current_stream", lambda dev: _FakeStream(device=dev)
+        )
+
+        res_explicit = _cute_kernels._side_resources(torch.device("cuda:0"), 3)
+        assert None not in _cute_kernels._SIDE
+        assert 0 in _cute_kernels._SIDE
+
+        # Capture with unindexed torch.device("cuda") must hit the warmed ordinal 0 pool.
+        capturing[0] = True
+        res_implicit = _cute_kernels._side_resources(torch.device("cuda"), 3)
+        assert res_implicit is res_explicit
+
+        # Switching to device 1 must not reuse device 0's handles and must fail during capture.
+        current_dev[0] = 1
+        with pytest.raises(RuntimeError, match="must be created by a warm run"):
+            _cute_kernels._side_resources(torch.device("cuda"), 3)
+
+        capturing[0] = False
+        res_dev1 = _cute_kernels._side_resources(torch.device("cuda"), 3)
+        assert res_dev1 is not res_explicit
+        assert set(_cute_kernels._SIDE.keys()) == {0, 1}
+        assert res_dev1.stream.device == torch.device("cuda:1")
+    finally:
+        _cute_kernels._SIDE.clear()
+        _cute_kernels._SIDE.update(side_backup)
+
+
+def test_ring_vs_linear_launch_row_capacity_guards(monkeypatch):
+    prep_backup = dict(_cute_kernels._PREPARE_CACHE)
+    rec_backup = dict(_cute_kernels._RECURRENCE_CACHE)
+    _cute_kernels._PREPARE_CACHE.clear()
+    _cute_kernels._RECURRENCE_CACHE.clear()
+    try:
+        monkeypatch.setattr(
+            _cute_kernels, "raise_if_kernel_resolution_frozen", lambda *a, **kw: None
+        )
+        monkeypatch.setattr(_cute_kernels, "_PrepareKernel", lambda **kw: object())
+        monkeypatch.setattr(_cute_kernels, "_RecurrenceKernel", lambda **kw: object())
+        monkeypatch.setattr(
+            _cute_kernels, "b12x_compile", lambda *a, **kw: lambda *x: None
+        )
+        monkeypatch.setattr(_cute_kernels, "attach_programs", lambda *a, **kw: None)
+        monkeypatch.setattr(_cute_kernels, "current_cuda_stream", lambda: None)
+        monkeypatch.setattr(_cute_kernels, "_fake_pointer", lambda *a, **kw: None)
+        monkeypatch.setattr(_cute_kernels, "_pointer", lambda *a, **kw: None)
+
+        caps = SimpleNamespace(
+            is_gdn=True,
+            heads=4,
+            key_heads=4,
+            qk_l2norm=True,
+            tiles_capacity=16,
+            checkpoint_export=False,
+            null_state_index=0,
+        )
+        state = SimpleNamespace(
+            caps=caps,
+            window_tiles=2,
+            max_windows=4,
+            recurrence_rows=4,
+            v_split=1,
+            k_split=1,
+            stages=2,
+            max_sequence_tiles=16,
+        )
+
+        def _make_binding(
+            *,
+            token_capacity: int = 128,
+            q_rows: int = 128,
+            v_rows: int = 128,
+            g_rows: int = 128,
+            out_rows: int = 128,
+        ):
+            t_i32 = torch.zeros((4,), dtype=torch.int32)
+            t_f32 = torch.zeros((4,), dtype=torch.float32)
+            return SimpleNamespace(
+                _state=state,
+                token_capacity=token_capacity,
+                q=torch.zeros((q_rows, 4, 128), dtype=torch.bfloat16),
+                k=torch.zeros((q_rows, 4, 128), dtype=torch.bfloat16),
+                v=torch.zeros((v_rows, 4, 128), dtype=torch.bfloat16),
+                raw_g=torch.zeros((g_rows, 4), dtype=torch.bfloat16),
+                raw_beta=torch.zeros((g_rows, 4), dtype=torch.bfloat16),
+                A_log=t_f32,
+                dt_bias=t_f32,
+                cu_seqlens=t_i32,
+                band_base=t_i32,
+                sorted_seq=t_i32,
+                window_table=t_i32,
+                pos_seq=t_i32,
+                pos_local=t_i32,
+                initial_state_indices=t_i32,
+                final_state_indices=torch.zeros((4, 1), dtype=torch.int32),
+                checkpoint_state_indices=t_i32,
+                checkpoint_offsets=t_i32,
+                num_seqs=t_i32,
+                ready_flags=t_i32,
+                ws=torch.zeros((64,), dtype=torch.uint8),
+                recurrent_state=torch.zeros((4, 4, 128, 128), dtype=torch.float32),
+                output=torch.zeros((out_rows, 4, 128), dtype=torch.bfloat16),
+            )
+
+        base = _make_binding()
+        _, prep_lin = _cute_kernels._compile_prepare(base, ring_qkv=False)
+        _, prep_ring = _cute_kernels._compile_prepare(base, ring_qkv=True)
+        _, rec_lin = _cute_kernels._compile_recurrence(
+            base, ring_qkv=False, ring_out=False
+        )
+        _, rec_ring = _cute_kernels._compile_recurrence(
+            base, ring_qkv=True, ring_out=True
+        )
+
+        # Ring-sized binding (2 * 2 * 16 = 64 < 128) must be rejected by linear programs.
+        ring_binding = _make_binding(q_rows=64, v_rows=64, g_rows=128, out_rows=64)
+        with pytest.raises(ValueError, match="prepare requires q/k rows >= 128"):
+            prep_lin(ring_binding, 1.0, 1.0, 1e-6, 0)
+        with pytest.raises(ValueError, match="recurrence requires v rows >= 128"):
+            rec_lin(ring_binding, 0)
+
+        # Ring-sized raw_g/raw_beta (64 < 128) must be rejected even with ring_qkv=True.
+        bad_g_binding = _make_binding(q_rows=64, v_rows=64, g_rows=64, out_rows=64)
+        with pytest.raises(ValueError, match="linear raw_g/raw_beta rows >= 128"):
+            prep_ring(bad_g_binding, 1.0, 1.0, 1e-6, 0)
+
+        # Undersized ring buffers (32 rows: fits window 0 but not window 1's slot [32:64]).
+        undersized = _make_binding(q_rows=32, v_rows=32, g_rows=128, out_rows=32)
+        prep_ring(undersized, 1.0, 1.0, 1e-6, 0)
+        with pytest.raises(ValueError, match="prepare requires q/k rows >= 64"):
+            prep_ring(undersized, 1.0, 1.0, 1e-6, 1)
+        rec_ring(undersized, 0)
+        with pytest.raises(ValueError, match="recurrence requires v rows >= 64"):
+            rec_ring(undersized, 1)
+
+        # Valid ring binding passes on both even and odd windows.
+        prep_ring(ring_binding, 1.0, 1.0, 1e-6, 1)
+        rec_ring(ring_binding, 1)
+    finally:
+        _cute_kernels._PREPARE_CACHE.clear()
+        _cute_kernels._PREPARE_CACHE.update(prep_backup)
+        _cute_kernels._RECURRENCE_CACHE.clear()
+        _cute_kernels._RECURRENCE_CACHE.update(rec_backup)
 
 
 def test_ring_qkv_rejects_kda_and_run_prefill_validates_out_events():
@@ -116,7 +284,7 @@ def test_ring_qkv_and_ring_out_match_linear_prefill_bit_exact():
     )
 
     state_lin = args["recurrent_state"].clone()
-    out_lin = torch.empty_like(args["output"])
+    out_lin = torch.zeros_like(args["output"])
     lin_args = dict(args, recurrent_state=state_lin, output=out_lin)
 
     plan = gdn_prefill.plan(
@@ -166,7 +334,9 @@ def test_ring_qkv_and_ring_out_match_linear_prefill_bit_exact():
             output=out_ring,
             recurrent_state=state_ring,
         )
-        _cute_kernels.prewarm_binding(binding_ring, ring_qkv=True, ring_out=True)
+        resources = _cute_kernels.prewarm_binding(
+            binding_ring, ring_qkv=True, ring_out=True
+        )
         prologue, prepare_ring, recurrence_ring = _cute_kernels.compile_binding(
             binding_ring, ring_qkv=True, ring_out=True
         )
@@ -208,7 +378,6 @@ def test_ring_qkv_and_ring_out_match_linear_prefill_bit_exact():
             if src_idx.numel() > 0:
                 out_reconstructed[src_idx] = out_ring[dst_idx]
 
-        resources = _cute_kernels._side_resources(device, state.layout.max_windows)
         _cute_kernels.run_prefill(
             binding_ring,
             programs=(prologue, prepare_ring, recurrence_ring),
@@ -221,5 +390,46 @@ def test_ring_qkv_and_ring_out_match_linear_prefill_bit_exact():
         )
         torch.cuda.synchronize(device)
 
-    torch.testing.assert_close(out_reconstructed, out_lin, atol=0.0, rtol=0.0)
-    torch.testing.assert_close(state_ring, state_lin, atol=0.0, rtol=0.0)
+        torch.testing.assert_close(out_reconstructed, out_lin, atol=0.0, rtol=0.0)
+        torch.testing.assert_close(state_ring, state_lin, atol=0.0, rtol=0.0)
+
+        # Verify CUDA-graph capture and replay of the 3-stream ring pipeline using
+        # static-shape callbacks and automatic prewarmed resource resolution (resources=None).
+        window_maps = [
+            _window_token_map(binding_ring, w) for w in range(state.layout.max_windows)
+        ]
+        out_graph = torch.zeros_like(out_lin)
+        state_graph = args["recurrent_state"].clone()
+        binding_graph = replace(binding_ring, recurrent_state=state_graph)
+
+        def on_window_prepare_graph(_b, window: int) -> None:
+            src_idx, dst_idx = window_maps[window]
+            if src_idx.numel() > 0:
+                q_ring.index_copy_(0, dst_idx, args["q"].index_select(0, src_idx))
+                k_ring.index_copy_(0, dst_idx, args["k"].index_select(0, src_idx))
+                v_ring.index_copy_(0, dst_idx, args["v"].index_select(0, src_idx))
+
+        def on_window_output_graph(_b, window: int) -> None:
+            src_idx, dst_idx = window_maps[window]
+            if src_idx.numel() > 0:
+                out_graph.index_copy_(0, src_idx, out_ring.index_select(0, dst_idx))
+
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            _cute_kernels.run_prefill(
+                binding_graph,
+                programs=(prologue, prepare_ring, recurrence_ring),
+                resources=None,
+                lower_bound=-1e9,
+                scale=1.0 / math.sqrt(head_dim),
+                eps=1e-6,
+                on_window_prepare=on_window_prepare_graph,
+                on_window_output=on_window_output_graph,
+            )
+        for _ in range(2):
+            state_graph.copy_(args["recurrent_state"])
+            out_graph.zero_()
+            graph.replay()
+            torch.cuda.synchronize(device)
+            torch.testing.assert_close(out_graph, out_lin, atol=0.0, rtol=0.0)
+            torch.testing.assert_close(state_graph, state_lin, atol=0.0, rtol=0.0)

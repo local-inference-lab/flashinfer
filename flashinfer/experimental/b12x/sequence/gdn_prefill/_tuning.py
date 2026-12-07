@@ -249,8 +249,6 @@ def _tuning_parameters(query: GdnPrefillQuery, device):
         -(-capacity // 4),
         l2_default,
     }
-    if l2_budget < WINDOW_BYTES_BUDGET:
-        window_set.add(max(1, (l2_default * 4) // 5))
     windows = tuple(sorted(window_set))
     # Segments at or above max_tokens all plan one segment per sequence: the
     # same segment count, window and work, over a wider shared-memory band.
