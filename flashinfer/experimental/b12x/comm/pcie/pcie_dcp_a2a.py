@@ -1269,6 +1269,7 @@ class PCIeDCPA2A:
                 threads,
                 True,
                 has_gate=has_gate,
+                gather_pull=state.query.call.get("gather_pull"),
             ):
                 raise RuntimeError(
                     "cold PCIe DCP gather CUDA graph capture is not allowed; "

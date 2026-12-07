@@ -52,28 +52,28 @@ from ._cute_intrinsics import (
 )
 
 
+_GATHER_PULL_MIN_BYTES = 4096
+
+
 def _gather_pull_enabled(world_size: int) -> bool:
     """Select the pull data plane for the generic (non-TP2) head gather.
 
-    On host-bridge (NODE) PCIe fabrics where SM-issued peer reads substantially
-    outperform SM-issued posted peer writes, pull stages each rank's local
-    segment into its own staging slot, crosses the per-CTA barrier, and reads
-    every peer's staging slot directly.
-    ``B12X_PCIE_DCP_GATHER_PULL``: ``auto`` (default, pull at world 3 only),
-    ``1`` (pull at every world, world 2 included; small payloads stay push),
-    ``0`` (always push).
+    On asymmetric host-bridge PCIe fabrics where SM-issued peer reads outperform
+    staggered posted peer writes, pull stages each rank's local segment into its
+    own staging slot, crosses the per-CTA barrier, and reads every peer's
+    staging slot directly.
+    ``B12X_PCIE_DCP_GATHER_PULL``: ``auto`` / ``0`` (default: staggered push),
+    ``1`` (pull at every world, world 2 included; small payloads stay push).
     """
-    mode = os.environ.get("B12X_PCIE_DCP_GATHER_PULL", "auto").strip().lower()
-    if mode in ("0", "off", "push", "false"):
+    raw = os.environ.get("B12X_PCIE_DCP_GATHER_PULL")
+    if raw is None or not raw.strip():
+        return False
+    mode = raw.strip().lower()
+    if mode in ("auto", "0", "off", "push", "false"):
         return False
     if mode in ("1", "on", "pull", "true"):
         return True
-    return int(world_size) == 3
-
-
-def _gather_pull_min_bytes() -> int:
-    """Per-rank payload (bytes) from which the pull plane is used; smaller stays push."""
-    return max(0, int(os.environ.get("B12X_PCIE_DCP_GATHER_PULL_MIN_BYTES", "4096")))
+    raise ValueError(f"unrecognized B12X_PCIE_DCP_GATHER_PULL value: {raw!r}")
 
 
 _MAX_BLOCKS = 64
@@ -3221,17 +3221,20 @@ def _gather_launcher_key(
     threads: int,
     device_slot_selection: bool,
     has_gate: bool = False,
+    gather_pull: bool | None = None,
 ) -> tuple[object, ...]:
     """Return the cache key for an all-gather-heads launcher."""
-    gather_pull = _gather_pull_enabled(world_size)
+    resolved_pull = (
+        _gather_pull_enabled(world_size) if gather_pull is None else bool(gather_pull)
+    )
     return (
         int(world_size),
         int(rank),
         int(threads),
         bool(device_slot_selection),
         bool(has_gate),
-        bool(gather_pull),
-        int(_gather_pull_min_bytes() if gather_pull else 0),
+        bool(resolved_pull),
+        int(_GATHER_PULL_MIN_BYTES if resolved_pull else 0),
     )
 
 
@@ -3241,6 +3244,7 @@ def is_all_gather_heads_prepared(
     threads: int,
     device_slot_selection: bool,
     has_gate: bool = False,
+    gather_pull: bool | None = None,
 ) -> bool:
     return (
         _gather_launcher_key(
@@ -3249,6 +3253,7 @@ def is_all_gather_heads_prepared(
             threads,
             device_slot_selection,
             has_gate=has_gate,
+            gather_pull=gather_pull,
         )
         in _PREPARED_GATHER_LAUNCHERS
     )
@@ -3260,9 +3265,12 @@ def _gather_pull_context_key(
     threads: int,
     device_slot_selection: bool,
     has_gate: bool = False,
+    gather_pull: bool | None = None,
 ) -> tuple[bool, int]:
-    gather_pull = _gather_pull_enabled(world_size)
-    return (bool(gather_pull), int(_gather_pull_min_bytes() if gather_pull else 0))
+    resolved_pull = (
+        _gather_pull_enabled(world_size) if gather_pull is None else bool(gather_pull)
+    )
+    return (bool(resolved_pull), int(_GATHER_PULL_MIN_BYTES if resolved_pull else 0))
 
 
 @program_cache(context_key=_gather_pull_context_key)
@@ -3272,6 +3280,7 @@ def _get_compiled_all_gather_heads(
     threads: int,
     device_slot_selection: bool,
     has_gate: bool = False,
+    gather_pull: bool | None = None,
 ) -> Callable:
     """Compile and retain one all-gather-heads launcher specialization."""
     has_gate = bool(has_gate)
@@ -3282,9 +3291,11 @@ def _get_compiled_all_gather_heads(
         device_slot_selection,
         has_gate=has_gate,
     )
-    gather_pull = _gather_pull_enabled(world_size)
-    pull_min_bytes = _gather_pull_min_bytes() if gather_pull else 0
-    launch._gather_pull = gather_pull
+    resolved_pull = (
+        _gather_pull_enabled(world_size) if gather_pull is None else bool(gather_pull)
+    )
+    pull_min_bytes = _GATHER_PULL_MIN_BYTES if resolved_pull else 0
+    launch._gather_pull = resolved_pull
     launch._pull_min_packs = (pull_min_bytes + 15) // 16
     key = (
         int(world_size),
@@ -3292,7 +3303,7 @@ def _get_compiled_all_gather_heads(
         int(threads),
         bool(device_slot_selection),
         has_gate,
-        bool(gather_pull),
+        bool(resolved_pull),
         int(pull_min_bytes),
     )
     raise_if_kernel_resolution_frozen("cute.compile", target=launch, cache_key=key)

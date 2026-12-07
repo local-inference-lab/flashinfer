@@ -219,13 +219,6 @@ def _select_default_mma_tiler_mn(
     ):
         return (64, 128)
 
-    # DN27-2: Wide-N NVFP4/FP4 decode/verify (e.g. Draft LM head N=43136,
-    # M_dft=60..80) suffers an M=64->80 cliff when jumping from (64, 128) to
-    # (128, 128). Keeping (64, 128) across 48 <= M <= 128 sustains ~63-72 us
-    # across M=60..80 on SM120, beating both (128, 128) and (128, 64).
-    if not _use_low_sm_dense_tactics(sm_count) and 48 <= plan_m <= 128 and n >= 32768:
-        return (64, 128)
-
     coarse_tiles = ((m + coarse_tile[0] - 1) // coarse_tile[0]) * (
         (n + coarse_tile[1] - 1) // coarse_tile[1]
     )

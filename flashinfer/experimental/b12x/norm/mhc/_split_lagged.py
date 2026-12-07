@@ -254,6 +254,19 @@ _DEFAULT_MHC_POST_YNORM_CLUSTER2_MAX_M = 64
 _DEFAULT_MHC_RO_M8_K_STEPS = 2
 
 
+def _parse_nonneg_int_env(name: str, default: int) -> int:
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        val = int(raw.strip())
+    except ValueError as exc:
+        raise ValueError(f"invalid {name} integer value: {raw!r}") from exc
+    if val < 0:
+        raise ValueError(f"{name} must be non-negative, got {val}")
+    return val
+
+
 def mhc_post_ynorm_cluster4_max_m() -> int:
     """Return max tokens using 4-CTA DSM cluster for ``ClusterMhcPostYNorm``.
 
@@ -262,15 +275,10 @@ def mhc_post_ynorm_cluster4_max_m() -> int:
     avoiding exact-188-SM 4-CTA cluster starvation when a concurrent auxiliary
     kernel holds SMs by dropping ``M=42..64`` to ``cluster=2``).
     """
-    raw = os.environ.get("B12X_MHC_POST_YNORM_CLUSTER4_MAX_M", "").strip()
-    if raw:
-        try:
-            val = int(raw)
-            if val >= 0:
-                return val
-        except ValueError:
-            pass
-    return _DEFAULT_MHC_POST_YNORM_CLUSTER4_MAX_M
+    return _parse_nonneg_int_env(
+        "B12X_MHC_POST_YNORM_CLUSTER4_MAX_M",
+        _DEFAULT_MHC_POST_YNORM_CLUSTER4_MAX_M,
+    )
 
 
 def mhc_post_ynorm_cluster2_max_m() -> int:
@@ -279,41 +287,51 @@ def mhc_post_ynorm_cluster2_max_m() -> int:
     Guarded by ``B12X_MHC_POST_YNORM_CLUSTER2_MAX_M`` (default ``64``, so
     ``42..64`` runs with ``cluster=2`` -> <= 128 <= 188 SMs on SM120).
     """
-    raw = os.environ.get("B12X_MHC_POST_YNORM_CLUSTER2_MAX_M", "").strip()
-    if raw:
-        try:
-            val = int(raw)
-            if val >= 0:
-                return val
-        except ValueError:
-            pass
-    return _DEFAULT_MHC_POST_YNORM_CLUSTER2_MAX_M
+    return _parse_nonneg_int_env(
+        "B12X_MHC_POST_YNORM_CLUSTER2_MAX_M",
+        _DEFAULT_MHC_POST_YNORM_CLUSTER2_MAX_M,
+    )
 
 
-def mhc_ro_m8_k_steps(hidden: int, *, k_steps: int | None = None) -> int:
+def mhc_ro_m8_k_steps(hidden: int) -> int:
     """Return K-slices per CTA for ``ReadOnlyFnPartialM8`` on >=128-SM GPUs.
 
     Guarded by ``B12X_MHC_RO_M8_K_STEPS`` (default ``2``: ``80`` CTAs at
     ``hidden=5120`` vs ``160`` at ``k_steps=1``, ``40`` at ``k_steps=4``).
-    Falls back to ``1`` if the requested value does not evenly divide
+    Explicitly configured values must be positive integers that evenly divide
     ``hidden // 32`` with a multiple-of-8 partial count for ``_SplitFinalize``.
     """
     base_splits = int(hidden) // 32
-    if k_steps is None:
-        raw = os.environ.get("B12X_MHC_RO_M8_K_STEPS", "").strip()
-        if raw:
-            try:
-                req = int(raw)
-            except ValueError:
-                req = _DEFAULT_MHC_RO_M8_K_STEPS
-        else:
-            req = _DEFAULT_MHC_RO_M8_K_STEPS
-    else:
-        req = int(k_steps)
-    if req < 1:
+    raw = os.environ.get("B12X_MHC_RO_M8_K_STEPS")
+    if raw is None or not raw.strip():
+        req = _DEFAULT_MHC_RO_M8_K_STEPS
+        if base_splits % req == 0 and (base_splits // req) % 8 == 0:
+            return req
         return 1
-    if base_splits % req == 0 and (base_splits // req) % 8 == 0:
-        return req
+    try:
+        req = int(raw.strip())
+    except ValueError as exc:
+        raise ValueError(
+            f"invalid B12X_MHC_RO_M8_K_STEPS integer value: {raw!r}"
+        ) from exc
+    if req < 1 or base_splits % req != 0 or (base_splits // req) % 8 != 0:
+        raise ValueError(
+            f"B12X_MHC_RO_M8_K_STEPS={req} is invalid for hidden={hidden} "
+            f"(must divide {base_splits} with multiple-of-8 partial count)"
+        )
+    return req
+
+
+def _select_split_lagged_cluster_size(
+    tokens: int, *, cluster4_max_m: int, cluster2_max_m: int
+) -> int:
+    tokens = int(tokens)
+    if tokens <= 16:
+        return 8
+    if tokens <= cluster4_max_m:
+        return 4
+    if tokens <= cluster2_max_m:
+        return 2
     return 1
 
 
@@ -329,14 +347,11 @@ def split_lagged_cluster_size(tokens: int) -> int:
       cluster (at most 128 CTAs <= 188 SMs, avoiding 4-CTA oversubscription).
     - ``tokens > 64``: 1 CTA per row.
     """
-    tokens = int(tokens)
-    if tokens <= 16:
-        return 8
-    if tokens <= mhc_post_ynorm_cluster4_max_m():
-        return 4
-    if tokens <= mhc_post_ynorm_cluster2_max_m():
-        return 2
-    return 1
+    return _select_split_lagged_cluster_size(
+        tokens,
+        cluster4_max_m=mhc_post_ynorm_cluster4_max_m(),
+        cluster2_max_m=mhc_post_ynorm_cluster2_max_m(),
+    )
 
 
 def supports_split_lagged(
@@ -1576,7 +1591,22 @@ class _SplitFinalize:
                 comb[cbase + Int64(15)] = m33
 
 
-@program_cache
+def _cluster_post_y_norm_context_key(
+    ordinal: int,
+    hidden: int,
+    pre_only: bool,
+    norm_eps: float,
+    norm_dtype: torch.dtype,
+    *,
+    cluster_size: int | None = None,
+    emit_mxfp8: bool = False,
+):
+    if cluster_size is not None:
+        return ()
+    return (mhc_post_ynorm_cluster4_max_m(), mhc_post_ynorm_cluster2_max_m())
+
+
+@program_cache(context_key=_cluster_post_y_norm_context_key)
 def compile_cluster_post_y_norm(
     ordinal: int,
     hidden: int,
@@ -1594,6 +1624,8 @@ def compile_cluster_post_y_norm(
     emit_mxfp8 = bool(emit_mxfp8)
     norm_cute_dt = BFloat16 if norm_is_bf16 else Float32
     cluster_sizes = (8, 4, 2, 1) if cluster_size is None else (int(cluster_size),)
+    cluster4_max_m = mhc_post_ynorm_cluster4_max_m() if cluster_size is None else 0
+    cluster2_max_m = mhc_post_ynorm_cluster2_max_m() if cluster_size is None else 0
 
     fake = (
         make_ptr(BFloat16, 16, cute.AddressSpace.gmem, assumed_align=16),
@@ -1658,7 +1690,13 @@ def compile_cluster_post_y_norm(
         raw = (
             fixed_raw
             if fixed_raw is not None
-            else compiled_by_cluster[split_lagged_cluster_size(tokens)]
+            else compiled_by_cluster[
+                _select_split_lagged_cluster_size(
+                    tokens,
+                    cluster4_max_m=cluster4_max_m,
+                    cluster2_max_m=cluster2_max_m,
+                )
+            ]
         )
         x_t = residual if pre_only else x
         pp_t = incoming if pre_only else prev_post

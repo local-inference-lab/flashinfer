@@ -21,6 +21,16 @@ def bf16_twoshot_tp3_enabled() -> bool:
     raise ValueError(f"unrecognized B12X_PCIE_BF16_TWOSHOT_TP3 value: {raw!r}")
 
 
+def tp3_bf16_uses_twoshot(nbytes: int, *, max_size: int | None = None) -> bool:
+    """Return True when TP3 BF16 all-reduce uses lossless PCIeTwoShotBF16 for ``nbytes``."""
+    cap = (
+        BF16_TWOSHOT_TP3_MAX_BYTES
+        if max_size is None
+        else min(int(max_size), BF16_TWOSHOT_TP3_MAX_BYTES)
+    )
+    return bf16_twoshot_tp3_enabled() and BF16_TWOSHOT_TP3_MIN_BYTES <= nbytes <= cap
+
+
 def tp4_bf16_transport(
     nbytes: int, *, payload_ready: bool, twoshot_available: bool
 ) -> str:

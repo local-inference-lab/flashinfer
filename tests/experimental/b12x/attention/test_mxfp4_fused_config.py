@@ -633,7 +633,8 @@ def test_multiquery_prefilter_and_merge_split_policy(monkeypatch):
 
     assert multiquery_merge_splits(47, 16, 188) == 4
     assert multiquery_merge_splits(48, 16, 188) == 2
-    assert multiquery_merge_splits(64, 4, 188) == 2
+    assert multiquery_merge_splits(64, 16, 188) == 2
+    assert multiquery_merge_splits(64, 15, 188) == 1
     assert multiquery_merge_splits(65, 16, 188) == 1
     assert multiquery_merge_splits(8, 3, 188) == 1
 
@@ -664,3 +665,59 @@ def test_multiquery_prefilter_and_merge_split_policy(monkeypatch):
 
     with pytest.raises(ValueError, match="merge_splits"):
         multiquery_scratch_shapes(32, 16, merge_splits=3)
+
+    with pytest.raises(TypeError):
+        multiquery_merge_splits(32, 16)  # sms is required, no SM120 default
+
+    monkeypatch.setenv("B12X_DSA_HIER_PREFILTER", "maybe")
+    with pytest.raises(ValueError, match="B12X_DSA_HIER_PREFILTER"):
+        dsa_hier_prefilter_enabled()
+    monkeypatch.delenv("B12X_DSA_HIER_PREFILTER", raising=False)
+
+    monkeypatch.setenv("B12X_DSA_MQ_MERGE_SPLIT", "invalid")
+    with pytest.raises(ValueError, match="B12X_DSA_MQ_MERGE_SPLIT"):
+        dsa_mq_merge_split_enabled()
+
+
+def test_compile_indexer_context_key_and_merge_splits_mismatch_guard(monkeypatch):
+    from types import SimpleNamespace
+
+    from b12x.attention.dsa_indexer import _mxfp4_preparation as mxfp4_prep
+    from b12x.attention.dsa_indexer import _preparation as dsa_prep
+    from b12x.preparation import FrozenMapping
+
+    monkeypatch.delenv("B12X_DSA_HIER_PREFILTER", raising=False)
+    monkeypatch.delenv("B12X_DSA_MQ_MERGE_SPLIT", raising=False)
+
+    mxfp4_payload = (("cache_format", "mxfp4"),)
+    fp8_payload = (("cache_format", "fp8"),)
+    assert dsa_prep._compile_indexer_context_key(fp8_payload, (), 0) == ()
+    assert dsa_prep._compile_indexer_context_key(mxfp4_payload, (), 0) == (True, True)
+
+    monkeypatch.setenv("B12X_DSA_MQ_MERGE_SPLIT", "0")
+    assert dsa_prep._compile_indexer_context_key(mxfp4_payload, (), 0) == (True, False)
+    monkeypatch.setenv("B12X_DSA_HIER_PREFILTER", "0")
+    assert dsa_prep._compile_indexer_context_key(mxfp4_payload, (), 0) == (False, False)
+
+    # Verify MXFP4PreparedState rejects stale merge_splits facts rather than sizing
+    # a smaller scratch buffer than the compiled kernel expects.
+    caps = SimpleNamespace(
+        device=torch.device("cpu"),
+        max_q_rows=32,
+        candidate_topk_blocks=0,
+    )
+    query = SimpleNamespace(max_q_rows=32, reserve_sms=0, active_sm_count=188)
+    device = SimpleNamespace(identity=SimpleNamespace(sm_count=188))
+    stale_programs = SimpleNamespace(
+        facts=FrozenMapping(
+            {
+                "effective_sms": 188,
+                "multiquery_dense": (8, 16),
+                "multiquery_hierarchical": None,
+                "multiquery_merge_splits": 4,
+            }
+        )
+    )
+    monkeypatch.setenv("B12X_DSA_MQ_MERGE_SPLIT", "0")
+    with pytest.raises(ValueError, match="merge_splits"):
+        mxfp4_prep.MXFP4PreparedState(caps, query, None, device, stale_programs)

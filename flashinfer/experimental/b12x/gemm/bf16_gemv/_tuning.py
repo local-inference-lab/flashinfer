@@ -179,21 +179,12 @@ def _weight_bytes(query) -> int:
     return query.in_features * query.out_features * elem_bytes
 
 
-def _small_n_excludes_torch(query, weight_bytes: int) -> bool:
-    """Block cuBLASLt 2-kernel split-K on small-N BF16 shapes where single-launch tc is eligible (M<=32, DN27-7)."""
+def _wide_lm_head_excludes_torch(query, sm_count: int | None) -> bool:
+    """Prune cuBLASLt Kernel2 for wide-N LM head M=17..64 when Bf16PrefillKernel is eligible (SM120 >=128 SMs, DN27-8)."""
     return (
-        _tc_eligible(query)
-        and query.source_dtype == query.weight_dtype == "bfloat16"
-        and query.out_features <= 512
-        and query.max_rows <= 32
-        and weight_bytes <= (16 << 20)
-    )
-
-
-def _wide_lm_head_excludes_torch(query) -> bool:
-    """Prune cuBLASLt Kernel2 for wide-N LM head M=17..64 when Bf16PrefillKernel is eligible (DN27-8)."""
-    return (
-        _prefill_eligible(query)
+        sm_count is not None
+        and sm_count >= 128
+        and _prefill_eligible(query)
         and query.out_features >= 32768
         and 17 <= query.max_rows <= 64
         and query.in_features >= 1024
@@ -203,10 +194,9 @@ def _wide_lm_head_excludes_torch(query) -> bool:
 def default_config(query, device):
     sm_count = _device_sm_count(device)
     weight_bytes = _weight_bytes(query)
-    small_n_no_torch = _small_n_excludes_torch(query, weight_bytes)
-    wide_lm_no_torch = _wide_lm_head_excludes_torch(query)
-    tc_excludes_torch = _tc_eligible(query) and (
-        (query.max_rows <= 16 and query.out_features <= 4096) or small_n_no_torch
+    wide_lm_no_torch = _wide_lm_head_excludes_torch(query, sm_count)
+    tc_excludes_torch = (
+        _tc_eligible(query) and query.max_rows <= 16 and query.out_features <= 4096
     )
     if tc_excludes_torch:
         n_blocks = (query.out_features + 15) // 16
@@ -248,12 +238,7 @@ def default_config(query, device):
             )
             return GemvConfig(backend="prefill", prefill_tile=opt_tile)
         return GemvConfig(backend="prefill", prefill_tile=None)
-    if (
-        _torch_eligible(query)
-        and query.max_rows > 8
-        and not tc_excludes_torch
-        and not small_n_no_torch
-    ):
+    if _torch_eligible(query) and query.max_rows > 8 and not tc_excludes_torch:
         return GemvConfig(backend="torch")
     n_tiles = (query.out_features + 63) // 64
     minimum_mma_rows = 24 if n_tiles >= 64 else ((64 + n_tiles - 1) // n_tiles) * 32
@@ -431,8 +416,7 @@ def _parameters(query, device):
         else 0
     )
 
-    small_n_no_torch = _small_n_excludes_torch(query, weight_bytes)
-    wide_lm_no_torch = _wide_lm_head_excludes_torch(query)
+    wide_lm_no_torch = _wide_lm_head_excludes_torch(query, sm_count)
     prefill_large = (
         query.max_rows >= 17
         and query.out_features >= 8192
@@ -491,7 +475,6 @@ def _parameters(query, device):
                             and query.max_rows <= 16
                             and query.out_features <= 4096
                         )
-                        or small_n_no_torch
                         or wide_lm_no_torch
                     )
                 )

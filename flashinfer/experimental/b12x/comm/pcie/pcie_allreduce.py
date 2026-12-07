@@ -54,9 +54,8 @@ from .pcie_twoshot import TWOSHOT_REQUIRED_SMS
 from ._allreduce_policy import (
     BF16_TWOSHOT_MIN_BYTES,
     BF16_TWOSHOT_MAX_BYTES,
-    BF16_TWOSHOT_TP3_MIN_BYTES,
     BF16_TWOSHOT_TP3_MAX_BYTES,
-    bf16_twoshot_tp3_enabled,
+    tp3_bf16_uses_twoshot,
     tp4_bf16_transport,
 )
 
@@ -503,18 +502,18 @@ class PCIeAllReduce:
             return False
         nbytes = inp.numel() * inp.element_size()
         if self.world_size == 4:
-            min_bytes = BF16_TWOSHOT_MIN_BYTES
-            max_bytes = BF16_TWOSHOT_MAX_BYTES
-        elif self.world_size == 3 and bf16_twoshot_tp3_enabled():
-            min_bytes = BF16_TWOSHOT_TP3_MIN_BYTES
-            max_bytes = BF16_TWOSHOT_TP3_MAX_BYTES
+            if nbytes < BF16_TWOSHOT_MIN_BYTES or nbytes > min(
+                self.max_size, BF16_TWOSHOT_MAX_BYTES
+            ):
+                return False
+        elif self.world_size == 3:
+            if not tp3_bf16_uses_twoshot(
+                nbytes, max_size=getattr(self._runtime, "max_size", None)
+            ):
+                return False
         else:
             return False
-        if (
-            nbytes < min_bytes
-            or nbytes > min(self.max_size, max_bytes)
-            or not target.accepts(inp)
-        ):
+        if not target.accepts(inp):
             return False
         if self.world_size == 4:
             payload_ready = (

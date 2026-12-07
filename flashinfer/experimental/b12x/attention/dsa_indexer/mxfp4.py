@@ -1927,6 +1927,18 @@ def _ld_global_cg_u16(addr: Int64, *, loc=None, ip=None) -> Uint16:
     )
 
 
+def _parse_bool_env(name: str, default: bool) -> bool:
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    norm = raw.strip().lower()
+    if norm in ("1", "true", "on", "yes"):
+        return True
+    if norm in ("0", "false", "off", "no"):
+        return False
+    raise ValueError(f"unrecognized {name} value: {raw!r}")
+
+
 def dsa_hier_prefilter_enabled() -> bool:
     """Return True when MultiQuery merge filters partitions against cutoff before trimming.
 
@@ -1934,12 +1946,7 @@ def dsa_hier_prefilter_enabled() -> bool:
     candidates against ``cutoff`` in registers before checking the 2048-slot
     carry overflow avoids redundant serial ``_trim_smem_u16_512`` calls.
     """
-    return os.environ.get("B12X_DSA_HIER_PREFILTER", "1").strip().lower() not in (
-        "0",
-        "false",
-        "off",
-        "no",
-    )
+    return _parse_bool_env("B12X_DSA_HIER_PREFILTER", True)
 
 
 def dsa_mq_merge_split_enabled() -> bool:
@@ -1949,24 +1956,19 @@ def dsa_mq_merge_split_enabled() -> bool:
     partition merge across ``2..4`` CTAs (``grid=(rows, merge_splits, 1)``) so
     mid-batch decode fills SM120 and cuts merge latency.
     """
-    return os.environ.get("B12X_DSA_MQ_MERGE_SPLIT", "1").strip().lower() not in (
-        "0",
-        "false",
-        "off",
-        "no",
-    )
+    return _parse_bool_env("B12X_DSA_MQ_MERGE_SPLIT", True)
 
 
-def multiquery_merge_splits(rows: int, ctas: int, sms: int = 188) -> int:
+def multiquery_merge_splits(rows: int, ctas: int, sms: int) -> int:
     """Return parallel split-merge CTA count per row in ``{1, 2, 4}`` for dense MultiQuery."""
     rows = int(rows)
     ctas = int(ctas)
     sms = max(1, int(sms))
-    if not dsa_mq_merge_split_enabled() or rows < 1 or rows > 64 or ctas < 4:
+    if not dsa_mq_merge_split_enabled() or rows < 1 or rows > 64 or ctas < 16:
         return 1
-    if rows * 4 <= sms and ctas >= 8:
+    if rows * 4 <= sms:
         return 4
-    if rows * 2 <= sms and ctas >= 4:
+    if rows * 2 <= sms:
         return 2
     return 1
 
