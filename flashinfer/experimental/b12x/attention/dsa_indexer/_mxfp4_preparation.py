@@ -288,13 +288,17 @@ def workspace_layout(
             else multiquery_dense
         )
         if mq_dense is not None:
-            from .mxfp4 import multiquery_scratch_shapes
+            from .mxfp4 import multiquery_merge_splits, multiquery_scratch_shapes
 
             _, ctas = mq_dense
+            resolved_sms = (
+                effective_device_sms(query, device) if sms is None else int(sms)
+            )
+            merge_splits = multiquery_merge_splits(query.max_q_rows, ctas, resolved_sms)
             shapes = {
                 name: (shape, dtype)
                 for name, (dtype, shape) in multiquery_scratch_shapes(
-                    rows, ctas
+                    rows, ctas, merge_splits=merge_splits
                 ).items()
             }
         else:
@@ -610,10 +614,18 @@ def _multiquery_hierarchical_arguments(values, views, width, ctas):
     return local, merge_expand
 
 
-def _compile_multiquery_dense(query, q_tile, ctas, facts):
-    from .mxfp4 import MultiQueryFusedMXFP4
+def _compile_multiquery_dense(query, q_tile, ctas, facts, *, merge_splits: int = 1):
+    from .mxfp4 import MultiQueryFusedMXFP4, dsa_hier_prefilter_enabled
 
-    obj = MultiQueryFusedMXFP4(query.num_q_heads, query.page_size, ctas, q_tile)
+    prefilter = dsa_hier_prefilter_enabled()
+    obj = MultiQueryFusedMXFP4(
+        query.num_q_heads,
+        query.page_size,
+        ctas,
+        q_tile,
+        prefilter=prefilter,
+        merge_splits=merge_splits,
+    )
     dtypes = (
         Uint8,
         Uint8,
@@ -633,7 +645,9 @@ def _compile_multiquery_dense(query, q_tile, ctas, facts):
     pointers = tuple(
         make_ptr(d, 256, cute.AddressSpace.gmem, assumed_align=1) for d in dtypes
     )
-    spec_key = (query.num_q_heads, query.page_size, ctas, q_tile)
+    base_key = (query.num_q_heads, query.page_size, ctas, q_tile)
+    local_spec_key = (*base_key, int(obj.merge_splits_active))
+    merge_spec_key = (*base_key, bool(prefilter), int(obj.merge_splits_active))
     local = b12x_compile(
         obj.local,
         *pointers,
@@ -647,7 +661,7 @@ def _compile_multiquery_dense(query, q_tile, ctas, facts):
         Int32(1),
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
-            "attention.indexer.mxfp4_multiquery_local", 7, spec_key
+            "attention.indexer.mxfp4_multiquery_local", 8, local_spec_key
         ),
     )
     merge = None
@@ -658,7 +672,7 @@ def _compile_multiquery_dense(query, q_tile, ctas, facts):
             Int32(query.max_q_rows),
             current_cuda_stream(),
             compile_spec=KernelCompileSpec.from_key(
-                "attention.indexer.mxfp4_multiquery_merge", 5, spec_key
+                "attention.indexer.mxfp4_multiquery_merge", 6, merge_spec_key
             ),
         )
     return local, merge
@@ -666,8 +680,16 @@ def _compile_multiquery_dense(query, q_tile, ctas, facts):
 
 def _compile_multiquery_hierarchical(query, q_tile, ctas, facts):
     from .hierarchical_fused import MultiQueryHierarchicalMXFP4
+    from .mxfp4 import dsa_hier_prefilter_enabled
 
-    obj = MultiQueryHierarchicalMXFP4(query.num_q_heads, query.page_size, ctas, q_tile)
+    prefilter = dsa_hier_prefilter_enabled()
+    obj = MultiQueryHierarchicalMXFP4(
+        query.num_q_heads,
+        query.page_size,
+        ctas,
+        q_tile,
+        prefilter=prefilter,
+    )
     dtypes = (
         Uint8,
         Uint8,
@@ -689,6 +711,7 @@ def _compile_multiquery_hierarchical(query, q_tile, ctas, facts):
         make_ptr(d, 256, cute.AddressSpace.gmem, assumed_align=1) for d in dtypes
     )
     spec_key = (query.num_q_heads, query.page_size, ctas, q_tile)
+    merge_spec_key = (*spec_key, bool(prefilter))
     local = b12x_compile(
         obj.local,
         *pointers,
@@ -716,7 +739,7 @@ def _compile_multiquery_hierarchical(query, q_tile, ctas, facts):
         Int64(1),
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
-            "attention.indexer.mxfp4_mq_hier_merge_expand", 5, spec_key
+            "attention.indexer.mxfp4_mq_hier_merge_expand", 6, merge_spec_key
         ),
     )
     return local, merge_expand
@@ -779,7 +802,16 @@ def _compile_hierarchical(query, config, facts):
     return local, merge
 
 
-@program_cache(scope="preparation")
+def _fused_mxfp4_env_key(query_payload, config_payload, ordinal):
+    from .mxfp4 import dsa_hier_prefilter_enabled, dsa_mq_merge_split_enabled
+
+    return (
+        dsa_hier_prefilter_enabled(),
+        dsa_mq_merge_split_enabled(),
+    )
+
+
+@program_cache(scope="preparation", context_key=_fused_mxfp4_env_key)
 def compile_fused_mxfp4(query_payload, config_payload, ordinal):
     """Compile selected programs from capacity metadata without live allocations."""
     from torch._subclasses.fake_tensor import FakeTensorMode
@@ -825,8 +857,13 @@ def compile_fused_mxfp4(query_payload, config_payload, ordinal):
                 local, merge = _compile_hierarchical(query, config, facts)
                 sort = _compile("sort", (2048, True), ordinal)
         elif mq_dense is not None:
+            from .mxfp4 import multiquery_merge_splits
+
             q_tile, ctas = mq_dense
-            local, merge = _compile_multiquery_dense(query, q_tile, ctas, facts)
+            merge_splits = multiquery_merge_splits(query.max_q_rows, ctas, eff_sms)
+            local, merge = _compile_multiquery_dense(
+                query, q_tile, ctas, facts, merge_splits=merge_splits
+            )
         else:
             from .kernel import _to_kernel_tensor
 
