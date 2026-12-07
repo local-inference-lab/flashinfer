@@ -1215,3 +1215,47 @@ def test_paged_nvfp4_validation_rejects_unsupported_and_mismatched_operands():
     )
     torch.cuda.synchronize()
     assert torch.equal(wo, torch.full_like(wq, 2.5))
+
+
+def test_paged_nvfp4_materialize_recomputes_max_splits():
+    """Autotune head_splits sweeps recompute max_splits to avoid CTA oversubscription."""
+    from b12x.attention._shared._relative_constants import default_max_splits
+    from b12x.attention.paged_nvfp4._tuning import (
+        MAX_SPLITS,
+        PagedNVFP4Query,
+        TUNING,
+        _consumer_warps,
+        default_config,
+    )
+
+    query = PagedNVFP4Query(
+        mode="decode",
+        kv_format="nvfp4_4o6k",
+        num_q_heads=32,
+        num_kv_heads=4,
+        head_dim_qk=128,
+        head_dim_vo=128,
+        page_size=128,
+        max_batch=2,
+        max_q_per_req=1,
+        window_left=-1,
+        causal=True,
+        has_sinks=False,
+        sink_layout="head",
+        has_relative_bias=False,
+        has_factored_relative_bias=False,
+        sm_count=170,
+        autotune_effort="thorough",
+    )
+    base = default_config(query, None)
+    assert base.split_kv is True
+    assert base.head_splits == 1
+    swept = TUNING.materialize(query, None, {"head_splits": 4})
+    target_ctas = query.sm_count * (2 if _consumer_warps(query) == 4 else 1)
+    expected_splits = default_max_splits(
+        query.max_batch, query.num_kv_heads, target_ctas, MAX_SPLITS, head_splits=4
+    )
+    assert swept.head_splits == 4
+    assert swept.max_splits == expected_splits
+    assert swept.max_splits < base.max_splits
+

@@ -269,7 +269,17 @@ def _parameters(query: PagedNVFP4Query, device):
 
 def _materialize(query: PagedNVFP4Query, device, choice):
     base = default_config(query, device)
-    return PagedNVFP4Config(**{**base.to_dict(), **dict(choice)})
+    payload = {**base.to_dict(), **dict(choice)}
+    if base.split_kv and payload["head_splits"] != base.head_splits:
+        target_ctas = query.sm_count * (2 if _consumer_warps(query) == 4 else 1)
+        payload["max_splits"] = default_max_splits(
+            query.max_batch,
+            query.num_kv_heads,
+            target_ctas,
+            MAX_SPLITS,
+            head_splits=payload["head_splits"],
+        )
+    return PagedNVFP4Config(**payload)
 
 
 TUNING = TuningContract(

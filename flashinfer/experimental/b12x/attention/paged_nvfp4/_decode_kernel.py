@@ -28,8 +28,6 @@ from b12x.attention.paged_decode._kernel import (
     _mask_subtile,
 )
 
-from .._shared._relative_constants import SMEM_LIMIT, default_max_splits
-
 from ._math import (
     kv_stage_sizes,
     make_kv_shared_storage_cls,
@@ -650,6 +648,4 @@ class PagedNVFP4DecodeKernel:
 __all__ = [
     "PagedDecodeMergeKernel",
     "PagedNVFP4DecodeKernel",
-    "SMEM_LIMIT",
-    "default_max_splits",
 ]
