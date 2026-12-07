@@ -43,6 +43,7 @@ def compile_w4a16_topk_sum(
     broadcast_svh: bool = False,
     float32_output: bool = False,
     apply_topk_weights: bool | None = None,
+    discard_input: bool = False,
 ) -> W4A16TopKSumCompileResult:
     cutlass_dtype = _cutlass_element_dtype(element_dtype)
     if route_ids_dtype not in (torch.int32, torch.int64):
@@ -50,6 +51,7 @@ def compile_w4a16_topk_sum(
     if apply_topk_weights is None:
         apply_topk_weights = _FP32_TOPK_WEIGHTS and not full_rotation
     apply_topk_weights = bool(apply_topk_weights)
+    discard_input = bool(discard_input)
     route_cutlass_dtype = (
         cutlass.Int32 if route_ids_dtype == torch.int32 else cutlass.Int64
     )
@@ -67,6 +69,7 @@ def compile_w4a16_topk_sum(
         bool(broadcast_svh),
         bool(float32_output),
         apply_topk_weights,
+        discard_input,
     )
     cached = _SUM_CACHE.get(cache_key)
     if cached is not None:
@@ -108,6 +111,7 @@ def compile_w4a16_topk_sum(
         broadcast_svh=broadcast_svh,
         float32_output=float32_output,
         apply_topk_weights=apply_topk_weights,
+        discard_input=discard_input,
     )
     raise_if_kernel_resolution_frozen(
         "cute.compile", target=kernel, cache_key=cache_key
@@ -126,7 +130,7 @@ def compile_w4a16_topk_sum(
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
             "moe.w4a16.topk_sum",
-            9,
+            11,
             cache_key,
         ),
     )
@@ -143,6 +147,7 @@ def compile_w4a16_topk_sum(
         use_expert_map=bool(use_expert_map),
         broadcast_svh=bool(broadcast_svh),
         apply_topk_weights=apply_topk_weights,
+        discard_input=bool(discard_input),
     )
     attach_programs(result, compiled)
     _SUM_CACHE[cache_key] = result
@@ -166,9 +171,15 @@ def _w4a16_topk_sum_launch_flat(
     expert_map: torch.Tensor | None = None,
     svh_table: torch.Tensor | None = None,
     launcher: W4A16TopKSumCompileResult | None = None,
+    allow_discard_input: bool = False,
 ) -> None:
     full_rotation = bool(full_rotation)
     intermediate_hadamard = bool(intermediate_hadamard)
+    if launcher is not None and launcher.discard_input and not allow_discard_input:
+        raise ValueError(
+            "prepared W4A16 top-k sum launcher discards fc2_out in L2; "
+            "pass allow_discard_input=True only when fc2_out is dead scratch"
+        )
     if route_expert_ids is None:
         raise ValueError("W4A16 top-k sum requires route_expert_ids")
     route_ids_dtype = route_expert_ids.dtype
