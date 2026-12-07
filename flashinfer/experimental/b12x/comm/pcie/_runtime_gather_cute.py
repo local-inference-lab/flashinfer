@@ -8,7 +8,7 @@ from cutlass import Int32, Int64, Uint8, Uint32
 from b12x._lib.compiler import KernelCompileSpec, compile as compile_kernel
 from b12x._lib.compile_plan import attach_programs
 from b12x._lib.program_cache import program_cache
-from b12x._lib.utils.device import current_cuda_stream
+from b12x._lib.utils.device import current_cuda_stream, require_min_compute_sms
 from b12x._lib.utils.pointers import make_ptr
 from ._dcp_a2a_cute import _MAX_BLOCKS, _AllGatherHeadsLaunch
 from ._dcp_cute_common import (
@@ -235,6 +235,12 @@ def compile_selected_gather(world, rank, row_words, threads, blocks, chunks, tra
             and output < source + rows * row_words * 4
         ):
             raise ValueError("gather requires disjoint input and output")
+        launch_stream = current_cuda_stream()
+        require_min_compute_sms(
+            int(blocks),
+            stream=launch_stream,
+            owner=f"PCIe selected_gather.{transport}",
+        )
         raw(
             pointer(Uint32, source),
             pointer(Uint32, output),
@@ -247,7 +253,7 @@ def compile_selected_gather(world, rank, row_words, threads, blocks, chunks, tra
             Int64(stride),
             Int64(offset),
             Int64(counter),
-            current_cuda_stream(),
+            launch_stream,
         )
 
     return attach_programs(run, raw)

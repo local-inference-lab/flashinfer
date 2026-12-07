@@ -31,6 +31,7 @@ from b12x._lib.utils.device import (
     cuda_stream_from_int_or_current,
     cuda_stream_to_int,
     current_cuda_stream,
+    require_min_compute_sms,
 )
 from b12x._lib.utils.pointers import make_ptr
 from ._cute_intrinsics import _globaltimer
@@ -2546,6 +2547,12 @@ def get_island_rs_launcher(
                 or timing_slices < required_slices
             ):
                 raise ValueError("group timing storage does not cover the launch")
+        launch_stream = cuda_stream_from_int_or_current(cuda_stream_to_int(stream))
+        require_min_compute_sms(
+            int(blocks),
+            stream=launch_stream,
+            owner="PCIe island_rs",
+        )
         raw(
             *(
                 make_ptr(
@@ -2581,7 +2588,7 @@ def get_island_rs_launcher(
             timing_calls,
             timing_blocks,
             timing_slices,
-            cuda_stream_from_int_or_current(cuda_stream_to_int(stream)),
+            launch_stream,
         )
 
     return attach_programs(run, raw)
@@ -3474,6 +3481,12 @@ def get_island_norm3584_launcher(
         blocks,
         stream=None,
     ):
+        launch_stream = cuda_stream_from_int_or_current(cuda_stream_to_int(stream))
+        require_min_compute_sms(
+            int(blocks),
+            stream=launch_stream,
+            owner="PCIe island_v4_norm3584",
+        )
         raw(
             *(
                 make_ptr(
@@ -3511,7 +3524,7 @@ def get_island_norm3584_launcher(
             int(quarter_capacity),
             Float32(float(eps)),
             int(blocks),
-            cuda_stream_from_int_or_current(cuda_stream_to_int(stream)),
+            launch_stream,
         )
 
     return attach_programs(run, raw)
@@ -3578,6 +3591,12 @@ def get_island_resnorm7168_launcher(
         blocks,
         stream=None,
     ):
+        launch_stream = cuda_stream_from_int_or_current(cuda_stream_to_int(stream))
+        require_min_compute_sms(
+            int(blocks),
+            stream=launch_stream,
+            owner="PCIe island_v4_resnorm7168",
+        )
         raw(
             *(
                 make_ptr(
@@ -3624,7 +3643,7 @@ def get_island_resnorm7168_launcher(
             int(norm_out_stride),
             Float32(float(eps)),
             int(blocks),
-            cuda_stream_from_int_or_current(cuda_stream_to_int(stream)),
+            launch_stream,
         )
 
     return attach_programs(run, raw)

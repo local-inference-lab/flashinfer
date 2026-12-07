@@ -33,7 +33,7 @@ from b12x._lib.intrinsics.memory import (
     st_global_v4_u32,
 )
 from b12x._lib.runtime_control import raise_if_kernel_resolution_frozen
-from b12x._lib.utils.device import current_cuda_stream
+from b12x._lib.utils.device import current_cuda_stream, require_min_compute_sms
 from b12x._lib.utils.pointers import make_ptr
 
 from ._dcp_cute_common import _threadfence_sys
@@ -723,6 +723,12 @@ def get_twoshot_bf16_launcher(
             raise ValueError("two-shot launcher does not accept an addend address")
         if len(staging_addresses) != 16 or len(signal_addresses) != 16:
             raise ValueError("two-shot scalar pointer ABI requires sixteen peers")
+        launch_stream = current_cuda_stream()
+        require_min_compute_sms(
+            int(grid_x),
+            stream=launch_stream,
+            owner=f"PCIe twoshot_bf16.{operation}",
+        )
         raw_args = (
             make_ptr(
                 cutlass.Uint32,
@@ -766,7 +772,7 @@ def get_twoshot_bf16_launcher(
             shard_packs,
             total_packs,
             grid_x,
-            current_cuda_stream(),
+            launch_stream,
         )
         raw(*raw_args)
 
@@ -1230,6 +1236,12 @@ def get_twoshot_bf16_allreduce_launcher(
             raise ValueError("two-shot pull launcher does not accept an addend address")
         if len(staging_addresses) != 16 or len(signal_addresses) != 16:
             raise ValueError("two-shot scalar pointer ABI requires sixteen peers")
+        launch_stream = current_cuda_stream()
+        require_min_compute_sms(
+            int(grid_x),
+            stream=launch_stream,
+            owner="PCIe twoshot_bf16.all_reduce_pull",
+        )
         raw_args = (
             make_ptr(
                 cutlass.Uint32,
@@ -1273,7 +1285,7 @@ def get_twoshot_bf16_allreduce_launcher(
             shard_packs,
             total_packs,
             grid_x,
-            current_cuda_stream(),
+            launch_stream,
         )
         raw(*raw_args)
 

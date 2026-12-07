@@ -11,6 +11,7 @@ import torch
 import torch.distributed as dist
 from torch.distributed import ProcessGroup
 
+from b12x._lib.utils.device import require_min_compute_sms
 from b12x.preparation.types import Plan, require_prepared
 
 from ._tuning import PAIRWISE_BLOCKS
@@ -2487,6 +2488,7 @@ class PCIeDCPA2APool:
         handles cannot identify target versus draft graphs across ranks.
         """
         previous_channels: Optional[dict[int, PCIeDCPA2A]] = None
+        logical_id: Optional[str] = None
         if not self.single_channel and _is_current_stream_capturing(self.device):
             raise RuntimeError(
                 "PCIe DCP A2A capture context must be entered before CUDA graph "
@@ -2533,7 +2535,6 @@ class PCIeDCPA2APool:
             channel = self._logical_channels[logical_id]
             channel._bind_stream_key(stream_key)
             self._channels[key] = channel
-            self._captured_channel_ids.add(logical_id)
         else:
             previous_channels = dict(self._channels)
             stream_key = _current_stream_key(self.device, stream)
@@ -2544,6 +2545,15 @@ class PCIeDCPA2APool:
             self._channels[key] = channel
         self._capture_channel_stack.append(channel)
         try:
+            if self.max_concurrent_channels > 1:
+                require_min_compute_sms(
+                    DCP_A2A_REQUIRED_SMS * self.max_concurrent_channels,
+                    device=self.device,
+                    stream=stream,
+                    owner="PCIe DCP A2A pool capture",
+                )
+            if logical_id is not None:
+                self._captured_channel_ids.add(logical_id)
             yield channel
         finally:
             popped = self._capture_channel_stack.pop()

@@ -26,6 +26,7 @@ from b12x._lib.utils.device import (
     cuda_stream_from_int_or_current,
     cuda_stream_to_int,
     current_cuda_stream,
+    require_min_compute_sms,
 )
 from b12x._lib.utils.pointers import make_ptr
 
@@ -1427,6 +1428,12 @@ def get_tp8_ro_mix7168_launcher(
         eager_slot,
         stream=None,
     ):
+        launch_stream = cuda_stream_from_int_or_current(cuda_stream_to_int(stream))
+        require_min_compute_sms(
+            int(ab) + int(rows),
+            stream=launch_stream,
+            owner="PCIe tp8_ro_mix7168",
+        )
         raw(
             make_ptr(
                 cutlass.Uint64, int(peer_table_addr), cute.AddressSpace.gmem, assumed_align=16
@@ -1469,7 +1476,7 @@ def get_tp8_ro_mix7168_launcher(
             Float32(float(eps)),
             Float32(float(oeps)),
             Int32(int(eager_slot)),
-            cuda_stream_from_int_or_current(cuda_stream_to_int(stream)),
+            launch_stream,
         )
 
     return attach_programs(run, raw)
@@ -1536,6 +1543,12 @@ def get_tp8_ro_norm3584_launcher(
         eager_slot,
         stream=None,
     ):
+        launch_stream = cuda_stream_from_int_or_current(cuda_stream_to_int(stream))
+        require_min_compute_sms(
+            int(ab) + int(rows),
+            stream=launch_stream,
+            owner="PCIe tp8_ro_norm3584",
+        )
         raw(
             make_ptr(
                 cutlass.Uint64, int(peer_table_addr), cute.AddressSpace.gmem, assumed_align=16
@@ -1560,7 +1573,7 @@ def get_tp8_ro_norm3584_launcher(
             Int64(int(plain_capacity_packs)),
             Float32(float(eps)),
             Int32(int(eager_slot)),
-            cuda_stream_from_int_or_current(cuda_stream_to_int(stream)),
+            launch_stream,
         )
 
     return attach_programs(run, raw)
@@ -1634,6 +1647,12 @@ def get_tp8_ro_resnorm7168_launcher(
         eager_slot,
         stream=None,
     ):
+        launch_stream = cuda_stream_from_int_or_current(cuda_stream_to_int(stream))
+        require_min_compute_sms(
+            int(ab) + int(rows),
+            stream=launch_stream,
+            owner="PCIe tp8_ro_resnorm7168",
+        )
         raw(
             make_ptr(
                 cutlass.Uint64, int(peer_table_addr), cute.AddressSpace.gmem, assumed_align=16
@@ -1666,7 +1685,7 @@ def get_tp8_ro_resnorm7168_launcher(
             Int64(int(nout_s)),
             Float32(float(eps)),
             Int32(int(eager_slot)),
-            cuda_stream_from_int_or_current(cuda_stream_to_int(stream)),
+            launch_stream,
         )
 
     return attach_programs(run, raw)

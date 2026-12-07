@@ -29,7 +29,7 @@ from b12x._lib.intrinsics.memory import (
     u32_as_f32,
 )
 from b12x._lib.runtime_control import raise_if_kernel_resolution_frozen
-from b12x._lib.utils.device import current_cuda_stream
+from b12x._lib.utils.device import current_cuda_stream, require_min_compute_sms
 from b12x._lib.utils.pointers import make_ptr
 
 from ._cute_intrinsics import (
@@ -3306,6 +3306,12 @@ def get_oneshot_launcher(
                 raise ValueError(
                     "Simple incoming capacity must leave space for CTA flags"
                 )
+        launch_stream = current_cuda_stream()
+        require_min_compute_sms(
+            int(grid_x),
+            stream=launch_stream,
+            owner="PCIe oneshot",
+        )
         raw(
             make_ptr(
                 cutlass.Uint64,
@@ -3345,7 +3351,7 @@ def get_oneshot_launcher(
             int(plain_local_slot1),
             int(plain_peer_slot1),
             int(grid_x),
-            current_cuda_stream(),
+            launch_stream,
         )
 
     _PREPARED_ONESHOT_LAUNCHERS.add(process_key)
@@ -3586,6 +3592,12 @@ def get_fused_oneshot_launcher(
         group_weights_address: int = 0,
         group_ids_address: int = 0,
     ) -> None:
+        launch_stream = current_cuda_stream()
+        require_min_compute_sms(
+            int(grid_x),
+            stream=launch_stream,
+            owner="PCIe oneshot_fused_rmsnorm",
+        )
         raw(
             make_ptr(
                 cutlass.Uint64,
@@ -3645,7 +3657,7 @@ def get_fused_oneshot_launcher(
                 cute.AddressSpace.gmem,
                 assumed_align=4,
             ),
-            current_cuda_stream(),
+            launch_stream,
         )
 
     _PREPARED_FUSED_ONESHOT_LAUNCHERS.add(process_key)

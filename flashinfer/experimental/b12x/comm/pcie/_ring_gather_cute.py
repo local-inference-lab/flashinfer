@@ -9,7 +9,7 @@ from cutlass._mlir.dialects import llvm
 from b12x._lib.compiler import KernelCompileSpec, compile as compile_kernel
 from b12x._lib.compile_plan import attach_programs
 from b12x._lib.program_cache import program_cache
-from b12x._lib.utils.device import current_cuda_stream
+from b12x._lib.utils.device import current_cuda_stream, require_min_compute_sms
 from b12x._lib.utils.pointers import make_ptr
 
 from b12x._lib.intrinsics.memory import (
@@ -361,13 +361,19 @@ def compile_varlen_ring(world, rank, capacity, bank_bytes):
     )
 
     def run(output, counts, stages, signals, stride):
+        launch_stream = current_cuda_stream()
+        require_min_compute_sms(
+            8,
+            stream=launch_stream,
+            owner="PCIe varlen_ring",
+        )
         raw(
             pointer(Uint32, output),
             pointer(Int64, counts, 8),
             tuple(pointer(Uint8, p) for p in (tuple(stages) * 16)[:16]),
             tuple(pointer(Uint32, p, 4) for p in (tuple(signals) * 16)[:16]),
             Int64(stride),
-            current_cuda_stream(),
+            launch_stream,
         )
 
     return attach_programs(run, raw)

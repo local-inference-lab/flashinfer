@@ -12,6 +12,7 @@ import torch
 import torch.distributed as dist
 from torch.distributed import ProcessGroup
 
+from b12x._lib.utils.device import get_visible_sm_count
 from b12x.preparation import FrozenMapping, Plan
 from b12x.preparation.types import require_prepared
 from b12x.preparation.device import detect_device
@@ -73,9 +74,7 @@ def _bf16_twoshot_supported(*, exchange_group, device, world_size) -> bool:
     visible_sms = _run_collective_preallocation_setup(
         owner="PCIe twoshot-bf16 capability query",
         exchange_group=exchange_group,
-        setup=lambda: int(
-            torch.cuda.get_device_properties(device).multi_processor_count
-        ),
+        setup=lambda: int(get_visible_sm_count(device)),
     )
     counts = _broadcast_gather_object(visible_sms, exchange_group)
     if len(counts) != world_size or any(

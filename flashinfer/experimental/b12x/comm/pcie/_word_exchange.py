@@ -21,7 +21,7 @@ from cutlass.cutlass_dsl import T, dsl_user_op
 from b12x._lib.compiler import KernelCompileSpec, compile as compile_kernel
 from b12x._lib.compile_plan import attach_programs
 from b12x._lib.program_cache import program_cache
-from b12x._lib.utils.device import current_cuda_stream
+from b12x._lib.utils.device import current_cuda_stream, require_min_compute_sms
 from b12x._lib.utils.pointers import make_ptr
 from ._dcp_cute_common import _membar_sys
 
@@ -412,6 +412,12 @@ def compile_word_exchange(
             (rows * row_words + CHUNK_WORDS * (threads // 32) - 1)
             // (CHUNK_WORDS * (threads // 32)),
         )
+        launch_stream = current_cuda_stream()
+        require_min_compute_sms(
+            int(grid),
+            stream=launch_stream,
+            owner="PCIe word_exchange",
+        )
         executable(
             pointer(Uint32, source, 4),
             pointer(Uint32, output, 4),
@@ -422,7 +428,7 @@ def compile_word_exchange(
             Int64(counter_offset),
             Int32(rows),
             Int32(grid),
-            current_cuda_stream(),
+            launch_stream,
         )
 
     return attach_programs(launch, executable)

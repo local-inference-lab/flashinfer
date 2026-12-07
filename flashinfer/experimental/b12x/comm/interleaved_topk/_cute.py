@@ -21,7 +21,7 @@ from cutlass.cutlass_dsl import T, dsl_user_op
 from b12x._lib.compile_plan import attach_programs
 from b12x._lib.compiler import KernelCompileSpec, compile as b12x_compile
 from b12x._lib.program_cache import program_cache
-from b12x._lib.utils.device import current_cuda_stream
+from b12x._lib.utils.device import current_cuda_stream, require_min_compute_sms
 from b12x._lib.utils.pointers import make_ptr
 from b12x.comm.pcie._cute_intrinsics import graph_epoch_arrive_serialized
 
@@ -1388,6 +1388,13 @@ def compile_interleaved_topk_slots(world: int, device_ordinal: int = 0):
         rank: int,
         cache_pages: int,
     ) -> None:
+        launch_stream = current_cuda_stream()
+        require_min_compute_sms(
+            int(ids.size(0)),
+            device=ids.device,
+            stream=launch_stream,
+            owner="PCIe interleaved_topk_slots",
+        )
         raw(
             _i32_ptr(ids.data_ptr()),
             _u32_ptr(scores.data_ptr()),
@@ -1404,7 +1411,7 @@ def compile_interleaved_topk_slots(world: int, device_ordinal: int = 0):
             Int64(tables.size(1)),
             Int32(cache_pages),
             Int32(ids.size(0)),
-            current_cuda_stream(),
+            launch_stream,
         )
 
     return attach_programs(run, raw)

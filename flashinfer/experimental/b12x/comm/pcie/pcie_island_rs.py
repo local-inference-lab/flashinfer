@@ -10,6 +10,7 @@ import torch
 import torch.distributed as dist
 from torch.distributed import ProcessGroup
 
+from b12x._lib.utils.device import get_visible_sm_count
 from b12x.preparation.types import Plan, require_prepared
 
 from ._island_copy import copy_scratch_bytes
@@ -141,9 +142,7 @@ class PCIeIslandRSAllReduce:
         sms = _run_collective_preallocation_setup(
             owner="PCIe island reduce-scatter capability query",
             exchange_group=self.group,
-            setup=lambda: int(
-                torch.cuda.get_device_properties(self.device).multi_processor_count
-            ),
+            setup=lambda: int(get_visible_sm_count(self.device)),
         )
         limits = [None] * self.world_size
         dist.all_gather_object(limits, (sms, blocks), group=self.group)
