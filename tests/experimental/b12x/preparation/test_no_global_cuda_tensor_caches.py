@@ -146,9 +146,6 @@ def _annotation_mentions_tensor(annotation: ast.expr | None) -> bool:
 def _find_unregistered_global_cuda_tensor_dicts(
     tree: ast.Module, label: str
 ) -> list[str]:
-    if label == "_lib/device_constants.py":
-        return []
-
     program_caches: set[str] = set()
     for node in ast.walk(tree):
         if isinstance(node, ast.Call):
@@ -452,6 +449,27 @@ def test_detector_rejects_unregistered_global_cuda_tensor_dicts():
     assert (
         len(_find_unregistered_global_cuda_tensor_dicts(bad_bitor, "synthetic.py")) == 1
     )
+
+
+def test_b12x_allocator_owns_core_gemm_unit_scale():
+    from b12x._lib import device_constants
+    from flashinfer import _device_constants as core
+    from flashinfer.gemm.gemm_mm_fp4_cute_dsl import _prepare_alpha_for_launch
+
+    allocated = []
+
+    def allocate(shape, *, dtype, device):
+        tensor = torch.empty(shape, dtype=dtype, device=device)
+        allocated.append(tensor)
+        return tensor
+
+    with device_constants.persistent_constant_allocator(allocate) as scope:
+        assert core.active_scope() is scope
+        unit = _prepare_alpha_for_launch(None, "cpu")
+        assert _prepare_alpha_for_launch(None, "cpu") is unit
+        assert len(allocated) == 1 and allocated[0] is unit
+        torch.testing.assert_close(unit, torch.ones(1, dtype=torch.float32))
+    assert core.active_scope() is not scope
 
 
 def test_device_constants_allocator_calling_convention():

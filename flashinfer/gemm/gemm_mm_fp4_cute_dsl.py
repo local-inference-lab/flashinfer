@@ -20,6 +20,7 @@ from typing import Optional
 
 import torch
 
+from .._device_constants import get_device_constant
 from ..utils import get_device_index
 
 logger = logging.getLogger(__name__)
@@ -250,17 +251,18 @@ def _make_blockscaled_gemm_compile_fn(
     return compile_kernel
 
 
-def _prepare_alpha_for_launch(alpha_tensor, device):
-    """Return the explicit FP32 scale or the active allocator's device unit scale."""
-    if alpha_tensor is None:
-        from b12x._lib.device_constants import get_device_constant
+def _make_alpha_one(device, allocate):
+    return allocate((1,), dtype=torch.float32, device=device).fill_(1.0)
 
+
+def _prepare_alpha_for_launch(alpha_tensor, device):
+    """Return the explicit scale or a unit scale owned by the active scope.
+
+    Prewarm the implicit scale in that scope before CUDA graph capture.
+    """
+    if alpha_tensor is None:
         return get_device_constant(
-            "flashinfer.cute_dsl_gemm.alpha_one",
-            device,
-            lambda dev, allocate: allocate((1,), dtype=torch.float32, device=dev).fill_(
-                1.0
-            ),
+            "flashinfer.cute_dsl_gemm.alpha_one", device, _make_alpha_one
         )
     if alpha_tensor.dim() == 0:
         return alpha_tensor.unsqueeze(0)

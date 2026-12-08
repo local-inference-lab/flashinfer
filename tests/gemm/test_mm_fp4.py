@@ -3,6 +3,9 @@
 # tests/gemm/test_unified_gemm_fuzz.py -- extend an adapter/axis there. Add cases
 # here only as deliberate regression anchors or for paths the fuzzer cannot express.
 
+import subprocess
+import sys
+
 import pytest
 import torch
 import torch.nn.functional as F
@@ -23,11 +26,33 @@ from flashinfer.utils import (
 from flashinfer.gemm.gemm_base import CUDNN_FP4_MXFP4_SM120_CUDNN_VERSION_ERROR
 
 
+def test_cute_dsl_unit_alpha_without_b12x():
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            """
+import sys
+sys.modules["b12x"] = None
+
+import torch
+from flashinfer.gemm.gemm_mm_fp4_cute_dsl import _prepare_alpha_for_launch
+
+unit = _prepare_alpha_for_launch(None, "cpu")
+torch.testing.assert_close(unit, torch.ones(1, dtype=torch.float32))
+assert _prepare_alpha_for_launch(None, "cpu") is unit
+""",
+        ],
+        check=True,
+    )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 def test_cute_dsl_unit_alpha_uses_active_constant_allocator():
-    from b12x._lib.device_constants import persistent_constant_allocator
+    from flashinfer._device_constants import persistent_constant_allocator
     from flashinfer.gemm.gemm_mm_fp4_cute_dsl import _prepare_alpha_for_launch
 
-    device = torch.device("cuda", 0)
+    device = torch.device("cuda", torch.cuda.current_device())
     allocations = []
 
     def allocate(shape, *, dtype, device):

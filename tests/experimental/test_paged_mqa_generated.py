@@ -646,6 +646,9 @@ def test_functional_paged_graph_replays_live_operands(heads, batch):
         heads, 64, 1, batch, 8192, uniform=True
     )
     plan = _validation_plan(q, kv, weights, lengths, pages, width)
+    if batch == 1:
+        # 8,192 tokens occupy 32 KV splits on the rectangle-scheduled route.
+        assert plan.grid_x == min(32, plan.num_sms)
     output = torch.empty_like(plan.output)
     plan.functional()
     graph = torch.cuda.CUDAGraph()
