@@ -203,6 +203,7 @@ class _SelectedPositionPagedForwardKernel:
         self.kv_heads = int(kv_heads)
         self.heads_per_kv = self.q_heads // self.kv_heads
         self.kv_is_fp8 = bool(kv_is_fp8)
+        self.arch = 89 if torch.cuda.get_device_capability() == (8, 9) else 120
         self.direct_output = bool(direct_output)
         self.return_lse = bool(return_lse)
         self.kv_warps = int(kv_warps)
@@ -401,7 +402,6 @@ class _SelectedPositionPagedForwardKernel:
         ).launch(
             grid=(rows, self.kv_heads, splits),
             block=(self.threads, 1, 1),
-            cluster=(1, 1, 1),
             stream=stream,
         )
 
@@ -765,7 +765,7 @@ class _SelectedPositionPagedForwardKernel:
                         init_val=(
                             softmax.row_max[m] if const_expr(not is_first) else None
                         ),
-                        arch=120,
+                        arch=self.arch,
                     )
                 warp_max = cute.arch.warp_reduction_max(warp_max, threads_in_group=4)
                 if is_group_leader:
@@ -799,7 +799,7 @@ class _SelectedPositionPagedForwardKernel:
                 scale_m = Float32(1.0)
                 if const_expr(is_first):
                     softmax.row_sum[m] = cute_ops.fadd_reduce(
-                        acc_row_exp, init_val=None, arch=120
+                        acc_row_exp, init_val=None, arch=self.arch
                     )
                 else:
                     scale_m = cute.math.exp2(
@@ -809,7 +809,7 @@ class _SelectedPositionPagedForwardKernel:
                     softmax.row_sum[m] = cute_ops.fadd_reduce(
                         acc_row_exp,
                         init_val=softmax.row_sum[m] * scale_m,
-                        arch=120,
+                        arch=self.arch,
                     )
                 score_mn[m, None].store(acc_row_exp)
                 for n in cutlass.range_constexpr(cute.size(score_mn.shape[1])):
@@ -1046,7 +1046,7 @@ class _SelectedPositionPagedForwardKernel:
         softmax = Softmax.create(
             score_scale,
             cute.size(score_mn_layout.shape[0]),
-            arch=120,
+            arch=self.arch,
         )
         softmax.reset()
 

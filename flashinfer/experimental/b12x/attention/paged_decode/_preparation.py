@@ -200,30 +200,34 @@ def compile_paged_decode(query_payload, config_payload, ordinal):
     programs = {}
     with torch.cuda.device(ordinal):
         stream = current_cuda_stream()
-        fwd_args = [
-            _fake_operand(_operand_dtype(dt, query), _operand_rank(rank, query), align)
-            for _, rank, dt, align in _FORWARD_OPERANDS
-        ]
-        programs["forward"] = b12x_compile(
-            _forward_kernel(query, config),
-            *fwd_args,
-            Float32(1.0),
-            stream,
-            compile_spec=KernelCompileSpec.from_key(_FORWARD_ID, _COMPILE_VERSION, key),
-        )
-        if config.split_kv:
-            merge_args = [
-                _fake_operand(dt, _operand_rank(rank, query), align)
-                for _, rank, dt, align in _MERGE_OPERANDS
+        if torch.cuda.get_device_capability(ordinal) == (8, 9):
+            from ._ada_decode import compile_programs
+            programs.update(compile_programs(query, config))
+        else:
+            fwd_args = [
+                _fake_operand(_operand_dtype(dt, query), _operand_rank(rank, query), align)
+                for _, rank, dt, align in _FORWARD_OPERANDS
             ]
-            programs["merge"] = b12x_compile(
-                _merge_kernel(query, config),
-                *merge_args,
+            programs["forward"] = b12x_compile(
+                _forward_kernel(query, config),
+                *fwd_args,
+                Float32(1.0),
                 stream,
-                compile_spec=KernelCompileSpec.from_key(
-                    _MERGE_ID, _COMPILE_VERSION, key
-                ),
+                compile_spec=KernelCompileSpec.from_key(_FORWARD_ID, _COMPILE_VERSION, key),
             )
+            if config.split_kv:
+                merge_args = [
+                    _fake_operand(dt, _operand_rank(rank, query), align)
+                    for _, rank, dt, align in _MERGE_OPERANDS
+                ]
+                programs["merge"] = b12x_compile(
+                    _merge_kernel(query, config),
+                    *merge_args,
+                    stream,
+                    compile_spec=KernelCompileSpec.from_key(
+                        _MERGE_ID, _COMPILE_VERSION, key
+                    ),
+                )
         write_args = [
             _fake_operand(_operand_dtype(dt, query), rank, align)
             for _, rank, dt, align in _KV_WRITE_OPERANDS
@@ -719,6 +723,9 @@ class PreparedPagedDecode:
             )
 
     def run(self, binding: Binding) -> torch.Tensor:
+        if "ada" in self.programs:
+            from ._ada_decode import run
+            return run(self, binding)
         query, cfg = self.query, self.config
         tensors = {
             "q": binding.q,

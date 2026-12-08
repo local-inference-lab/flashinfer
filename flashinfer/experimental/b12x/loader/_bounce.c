@@ -1,5 +1,5 @@
 /* Included by _batch.c. Fixed read slots stay owned until their CUDA copy finishes. */
-#define BOUNCE_SLOTS 16
+#define BOUNCE_SLOTS 4
 #define BOUNCE_SLOT_BYTES (1 << 20)
 #define BOUNCE_BYTES (BOUNCE_SLOTS * BOUNCE_SLOT_BYTES)
 #ifdef B12X_HAVE_LIBURING

@@ -80,6 +80,10 @@ def fmax(
     loc=None,
     ip=None,
 ) -> Float32:
+    from cutlass.base_dsl import Arch
+    from cutlass.cutlass_dsl import BaseDSL
+    if c is not None and BaseDSL._get_dsl().get_arch_enum() == Arch.sm_89:
+        return fmax(fmax(a, b, loc=loc, ip=ip), c, loc=loc, ip=ip)
     args = (
         Float32(a).ir_value(loc=loc, ip=ip),
         Float32(b).ir_value(loc=loc, ip=ip),

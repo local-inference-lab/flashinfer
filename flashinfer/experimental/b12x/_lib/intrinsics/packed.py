@@ -14,6 +14,8 @@
 
 """Packed numeric arithmetic and fragment layouts."""
 
+from cutlass.cutlass_dsl import BaseDSL
+from cutlass.base_dsl import Arch
 from cutlass import Float32
 from cutlass import Int32
 from cutlass.cutlass_dsl import T
@@ -179,7 +181,8 @@ def bfloat2_mul(a: Uint32, b: Uint32, *, loc=None, ip=None) -> Uint32:
         llvm.inline_asm(
             T.i32(),
             [Uint32(a).ir_value(loc=loc, ip=ip), Uint32(b).ir_value(loc=loc, ip=ip)],
-            "mul.bf16x2 $0, $1, $2;",
+            ("{ .reg .b32 z; mov.b32 z, 0x80008000; fma.rn.bf16x2 $0, $1, $2, z; }"
+             if BaseDSL._get_dsl().get_arch_enum() == Arch.sm_89 else "mul.bf16x2 $0, $1, $2;"),
             "=r,r,r",
             has_side_effects=False,
             is_align_stack=False,
@@ -539,6 +542,8 @@ def fp8x4_e4m3_to_bfloat2x2_native_sm120(
     SM120 target. Callers must therefore keep this helper behind an SM120-only
     compiled entry instead of using it in a portable kernel specialization.
     """
+    if BaseDSL._get_dsl().get_arch_enum() == Arch.sm_89:
+        return fp8x4_e4m3_to_bfloat2x2_via_f16(packed, loc=loc, ip=ip)
     result = llvm.inline_asm(
         llvm.StructType.get_literal([T.i32(), T.i32()]),
         [Uint32(packed).ir_value(loc=loc, ip=ip)],

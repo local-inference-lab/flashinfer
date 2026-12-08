@@ -276,7 +276,6 @@ class _PackedRecurrentQwenKernel:
         ).launch(
             grid=(self.work_ctas, 1, 1),
             block=(_THREADS, 1, 1),
-            cluster=(1, 1, 1),
             stream=stream,
         )
 
