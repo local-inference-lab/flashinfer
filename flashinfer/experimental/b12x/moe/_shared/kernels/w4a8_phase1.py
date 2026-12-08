@@ -20,7 +20,31 @@ import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
 
-from cutlass.cutlass_dsl import Int32, Int64, Uint16, Uint32
+from cutlass._mlir.dialects import llvm
+from cutlass.cutlass_dsl import Int32, Int64, Uint16, Uint32, dsl_user_op
+
+
+@dsl_user_op
+def _cp_async4_l2_evict_first(
+    smem_addr: Int32, global_addr: Int64, cache_policy: Int64, *, loc=None, ip=None
+):
+    """16-byte async global->shared copy with an L2 cache hint (evict_first)."""
+    llvm.inline_asm(
+        None,
+        [
+            Int32(smem_addr).ir_value(loc=loc, ip=ip),
+            Int64(global_addr).ir_value(loc=loc, ip=ip),
+            Int64(cache_policy).ir_value(loc=loc, ip=ip),
+        ],
+        "cp.async.cg.shared.global.L2::cache_hint [$0], [$1], 16, $2;",
+        "r,l,l",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
 
 from b12x._lib.intrinsics.constants import FLOAT8_E4M3_MAX
 from b12x._lib.intrinsics.conversion import (
@@ -31,7 +55,6 @@ from b12x._lib.intrinsics.conversion import (
 from b12x._lib.intrinsics.math import fmax_f32, fabs_f32
 from b12x._lib.intrinsics.memory import (
     cp_async4_shared_global,
-    cp_async4_shared_global_l2hint,
     cp_async4_shared_global_zfill,
     cp_async_u32_shared_global,
     cp_async_u32_shared_global_zfill,
@@ -239,7 +262,7 @@ class W4A8MaterializedPhase1Kernel:
         self.epilogue_bytes = self.tile_m * self.tile_n * (4 if rate is not None else 2)
         self.shared_bytes = max(self.pipeline_bytes, self.epilogue_bytes)
         self.use_tok_smem = self.fast_m128_src
-        self.use_l2_evict_b = self.fast_m128_src
+        self.use_l2_evict_b = self.fast_m128_src and self.n64_repacked
         self.tok_smem_offset = ((self.shared_bytes + 15) // 16) * 16
         total_shared_bytes = (
             self.tok_smem_offset + self.tile_m * 4
@@ -440,7 +463,6 @@ class W4A8MaterializedPhase1Kernel:
         packed_half: Int32,
         k_half: Int32,
         tid: Int32,
-        l2_policy=None,
     ):
         # Prepared weights are [K32, N32-chunk, lane, n8-in-chunk].  Select
         # two K32 blocks and one tile_n part from the enclosing N256xK128 tile.
@@ -463,17 +485,10 @@ class W4A8MaterializedPhase1Kernel:
                     )
                     + Int64(lane * Int32(4))
                 )
-                if cutlass.const_expr(l2_policy is not None):
-                    cp_async4_shared_global_l2hint(
-                        dst_base + (idx << Int32(4)),
-                        get_ptr_as_int64(weights, src_word),
-                        l2_policy,
-                    )
-                else:
-                    cp_async4_shared_global(
-                        dst_base + (idx << Int32(4)),
-                        get_ptr_as_int64(weights, src_word),
-                    )
+                cp_async4_shared_global(
+                    dst_base + (idx << Int32(4)),
+                    get_ptr_as_int64(weights, src_word),
+                )
 
     @cute.jit
     def _stage_sfb_half(
@@ -543,7 +558,7 @@ class W4A8MaterializedPhase1Kernel:
                 + Int64(lane * Int32(4))
             )
             if cutlass.const_expr(l2_policy is not None):
-                cp_async4_shared_global_l2hint(
+                _cp_async4_l2_evict_first(
                     dst_addr,
                     get_ptr_as_int64(weights, n64_source_word),
                     l2_policy,
@@ -983,7 +998,6 @@ class W4A8MaterializedPhase1Kernel:
                 gate_packed_half,
                 k_half,
                 tid,
-                l2_policy=l2_policy,
             )
             self._stage_b_half_k64(
                 w13_rp,
@@ -992,7 +1006,6 @@ class W4A8MaterializedPhase1Kernel:
                 up_packed_half,
                 k_half,
                 tid,
-                l2_policy=l2_policy,
             )
             if not self.fast_m128_src or k_half == Int32(0):
                 self._stage_sfb_half(
@@ -1452,12 +1465,6 @@ class W4A8MaterializedPhase1Kernel:
                             >> scale_shift
                         )
 
-                if cutlass.const_expr(is_m128_n64):
-                    g_sfb0 = gate_scale_words[0] >> scale_shift
-                    g_sfb1 = gate_scale_words[1] >> scale_shift
-                    u_sfb0 = up_scale_words[0] >> scale_shift
-                    u_sfb1 = up_scale_words[1] >> scale_shift
-
                 for kb in cutlass.range_constexpr(2):
                     u_phys = (
                         (Int32(kb * 2) + (c >> Int32(1))) ^ (q >> Int32(1))
@@ -1548,6 +1555,10 @@ class W4A8MaterializedPhase1Kernel:
                     if cutlass.const_expr(is_m128_n64):
                         # Stream one M16 A-fragment at a time so only 4 A regs
                         # stay live (instead of 32) and ld.shared overlaps MMAs.
+                        g_sfb0 = gate_scale_words[0] >> scale_shift
+                        g_sfb1 = gate_scale_words[1] >> scale_shift
+                        u_sfb0 = up_scale_words[0] >> scale_shift
+                        u_sfb1 = up_scale_words[1] >> scale_shift
                         for blk in cutlass.range_constexpr(m_blocks):
                             a_lo = (
                                 a_base

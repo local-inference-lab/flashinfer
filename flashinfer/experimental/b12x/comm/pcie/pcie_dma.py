@@ -51,12 +51,6 @@ FP8_QUANT_BLOCK = 128
 # priming. Reserve disjoint ranges in 144..253 for all_to_all data and shared
 # all-peer entry/exit barriers (used by both all_to_all and _all_reduce_fp8).
 _A2A_DATA_FLAG_BASE = 144
-# Disjoint slots in [216..223] for TP=3 phase-locked all_gather.
-_AG_PL_P0_SLOT = 216
-_AG_PL_P1_SLOT = 217
-_AG_PL_BARRIER_SLOT = 218
-_AG_PL_DONE0_SLOT = 219
-_AG_PL_DONE1_SLOT = 220
 _A2A_READY_FLAG_BASE = 224
 _A2A_DONE_FLAG_BASE = 240
 
@@ -207,12 +201,6 @@ def _normalize_fp8_mode(value: str | None) -> str:
     if raw in ("ag", "1"):
         return "ag"
     raise ValueError(f"unrecognized PCIe DMA wire mode: {value!r}")
-
-
-def _ag_phase_lock_enabled() -> bool:
-    """Opt-in phase-locked direct 2-phase schedule for TP=3 all_gather."""
-    raw = os.getenv("B12X_PCIE_DMA_AG_PHASE_LOCK", "0").strip().lower()
-    return raw in ("1", "true", "on", "yes")
 
 
 def _load_kernels(ipc: CudaRTLibrary) -> DmaKernels:
@@ -405,7 +393,6 @@ class PCIeDmaAllReduce:
             self._fp8_stage_stride = stride
         self._pieces_override = int(os.getenv("B12X_PCIE_DMA_PIECES", "0"))
         self._a2a_chunks_override = int(os.getenv("B12X_PCIE_DMA_A2A_CHUNKS", "0"))
-        self._ag_phase_lock = _ag_phase_lock_enabled()
         self.min_bytes = 0
         wire_modes = {
             "i8": "int8-ag",
@@ -1028,7 +1015,7 @@ class PCIeDmaAllReduce:
                         piece_elems,
                     )
                 else:
-                    kernels.dma_sm_copy(
+                    kernels.dma_copy(
                         piece_ptr(recv_chunk, p),
                         scratch_piece(rank, k, p),
                         piece_bytes,
@@ -1083,8 +1070,6 @@ class PCIeDmaAllReduce:
             )
         if self.world_size == 16:
             return self._run_prepared_all_gather_4x4(inp, out=out)
-        if self.world_size == 3 and getattr(self, "_ag_phase_lock", False):
-            return self._run_prepared_all_gather_tp3_phase_locked(inp, out=out)
         kernels = self._kernels
         world = self.world_size
         rank = self.rank
@@ -1123,9 +1108,9 @@ class PCIeDmaAllReduce:
         copy_stream.wait_event(self._input_ready)
         flag_stream.wait_event(self._input_ready)
         local_stream.wait_event(self._input_ready)
-        # Copy local shard into output[rank] via SM on local_stream while hop 0 P2P runs on CE.
+        # Copy local shard into output[rank] on local_stream while hop 0 P2P runs on CE.
         with torch.cuda.stream(local_stream):
-            kernels.dma_sm_copy(base + rank * shard_bytes, in_base, shard_bytes)
+            kernels.dma_copy(base + rank * shard_bytes, in_base, shard_bytes)
 
         for k in range(steps):
             recv_chunk = (rank - k - 1) % world
@@ -1152,7 +1137,7 @@ class PCIeDmaAllReduce:
                 add_done[p].record(main)
                 with torch.cuda.stream(local_stream):
                     local_stream.wait_event(add_done[p])
-                    kernels.dma_sm_copy(
+                    kernels.dma_copy(
                         piece_ptr(recv_chunk, p),
                         scratch_piece(rank, k, p),
                         piece_bytes,
@@ -1167,132 +1152,6 @@ class PCIeDmaAllReduce:
         )
         kernels.dma_wait_flag(
             self._flag_ptr(rank, done), self._counter_ptr(self._wait_counters, done)
-        )
-        return out
-
-    def _run_prepared_all_gather_tp3_phase_locked(
-        self, inp: torch.Tensor, *, out: torch.Tensor
-    ) -> torch.Tensor:
-        """Phase-locked direct 2-phase TP=3 all_gather (100% SM flag sync).
-
-        In heterogeneous TP=3 topologies (two PIX peers sharing one PCIe switch
-        uplink plus one NODE peer across the root complex), direct 2-phase
-        schedules without phase locking let the faster PIX hop start Phase 1
-        early and collide with the slower NODE hop on both the shared uplink
-        and the NODE receiver's RX port.
-
-        Phase 0 runs ``r -> (r + 1) % 3`` and Phase 1 runs ``r -> (r + 2) % 3``.
-        After each rank observes its Phase 0 receive (``src0 -> r``), it signals
-        ``dst0 = (r + 1) % 3`` on ``_AG_PL_BARRIER_SLOT`` so that ``dst0`` knows
-        ``r``'s RX (and the shared switch uplink) is clear before starting its
-        Phase 1 write to ``r``. Both phases read directly from ``inp`` and write
-        disjoint scratch slots, while local D2D copies run via ``dma_sm_copy``.
-        """
-        kernels = self._kernels
-        rank = self.rank
-        dst0 = (rank + 1) % 3
-        src0 = (rank - 1) % 3
-        dst1 = src0
-        src1 = dst0
-        shard_bytes = inp.numel() * inp.element_size()
-
-        base = out.data_ptr()
-        in_base = inp.data_ptr()
-        main = torch.cuda.current_stream(self.device)
-        copy_stream = self._copy_stream
-        flag_stream = self._flag_stream
-        local_stream = self._ag_copy_stream
-        p0_recv = self._piece_events[0]
-        pl_done = self._piece_events[1]
-        p1_recv = self._piece_events[2]
-        copied = self._copied_events
-
-        self._input_ready.record(main)
-        copy_stream.wait_event(self._input_ready)
-        flag_stream.wait_event(self._input_ready)
-        local_stream.wait_event(self._input_ready)
-        with torch.cuda.stream(local_stream):
-            kernels.dma_sm_copy(base + rank * shard_bytes, in_base, shard_bytes)
-
-        # Phase 0: r -> dst0 = (r + 1) % 3 into scratch slot 0.
-        with torch.cuda.stream(copy_stream):
-            kernels.dma_copy(self._scratch_ptr(dst0, 0), in_base, shard_bytes)
-            copied[0].record(copy_stream)
-        with torch.cuda.stream(flag_stream):
-            flag_stream.wait_event(copied[0])
-            kernels.dma_set_flag(
-                self._flag_ptr(dst0, _AG_PL_P0_SLOT),
-                self._counter_ptr(self._send_counters, _AG_PL_P0_SLOT),
-            )
-        kernels.dma_wait_flag(
-            self._flag_ptr(rank, _AG_PL_P0_SLOT),
-            self._counter_ptr(self._wait_counters, _AG_PL_P0_SLOT),
-        )
-        p0_recv.record(main)
-        with torch.cuda.stream(local_stream):
-            local_stream.wait_event(p0_recv)
-            kernels.dma_sm_copy(
-                base + src0 * shard_bytes,
-                self._scratch_ptr(rank, 0),
-                shard_bytes,
-            )
-
-        # Phase-lock barrier: publish Phase 0 RX completion to dst0, wait for
-        # dst1 (= src0) to publish its Phase 0 RX completion before Phase 1 TX.
-        kernels.dma_set_flag(
-            self._flag_ptr(dst0, _AG_PL_BARRIER_SLOT),
-            self._counter_ptr(self._send_counters, _AG_PL_BARRIER_SLOT),
-        )
-        kernels.dma_wait_flag(
-            self._flag_ptr(rank, _AG_PL_BARRIER_SLOT),
-            self._counter_ptr(self._wait_counters, _AG_PL_BARRIER_SLOT),
-        )
-        pl_done.record(main)
-
-        # Phase 1: r -> dst1 = (r + 2) % 3 into scratch slot 1.
-        with torch.cuda.stream(copy_stream):
-            copy_stream.wait_event(pl_done)
-            kernels.dma_copy(self._scratch_ptr(dst1, 1), in_base, shard_bytes)
-            copied[1].record(copy_stream)
-        with torch.cuda.stream(flag_stream):
-            flag_stream.wait_event(copied[1])
-            kernels.dma_set_flag(
-                self._flag_ptr(dst1, _AG_PL_P1_SLOT),
-                self._counter_ptr(self._send_counters, _AG_PL_P1_SLOT),
-            )
-        kernels.dma_wait_flag(
-            self._flag_ptr(rank, _AG_PL_P1_SLOT),
-            self._counter_ptr(self._wait_counters, _AG_PL_P1_SLOT),
-        )
-        p1_recv.record(main)
-        with torch.cuda.stream(local_stream):
-            local_stream.wait_event(p1_recv)
-            kernels.dma_sm_copy(
-                base + src1 * shard_bytes,
-                self._scratch_ptr(rank, 1),
-                shard_bytes,
-            )
-
-        main.wait_stream(copy_stream)
-        main.wait_stream(flag_stream)
-        main.wait_stream(local_stream)
-        # Two-peer exit handshake guarantees both peers finished reading their
-        # scratch slots 0 and 1 before the next call or CUDA graph replay.
-        kernels.dma_set_flag(
-            self._flag_ptr(src0, _AG_PL_DONE0_SLOT),
-            self._counter_ptr(self._send_counters, _AG_PL_DONE0_SLOT),
-        )
-        kernels.dma_set_flag(
-            self._flag_ptr(src1, _AG_PL_DONE1_SLOT),
-            self._counter_ptr(self._send_counters, _AG_PL_DONE1_SLOT),
-        )
-        kernels.dma_wait_flag(
-            self._flag_ptr(rank, _AG_PL_DONE0_SLOT),
-            self._counter_ptr(self._wait_counters, _AG_PL_DONE0_SLOT),
-        )
-        kernels.dma_wait_flag(
-            self._flag_ptr(rank, _AG_PL_DONE1_SLOT),
-            self._counter_ptr(self._wait_counters, _AG_PL_DONE1_SLOT),
         )
         return out
 
@@ -1478,7 +1337,7 @@ class PCIeDmaAllReduce:
                 self._counter_ptr(self._send_counters, slot),
             )
         if not in_place:
-            kernels.dma_sm_copy(
+            kernels.dma_copy(
                 out_base + rank * slice_bytes,
                 in_base + rank * slice_bytes,
                 slice_bytes,
@@ -1525,7 +1384,7 @@ class PCIeDmaAllReduce:
                     self._flag_ptr(rank, fslot),
                     self._counter_ptr(self._wait_counters, fslot),
                 )
-                kernels.dma_sm_copy(
+                kernels.dma_copy(
                     out_base + src_peer * slice_bytes + p * piece_bytes,
                     self._scratch_ptr(rank, step) + p * piece_bytes,
                     piece_bytes,
@@ -1796,8 +1655,8 @@ class PCIeDmaAllReduce:
         flag_stream.wait_event(self._input_ready)
 
         # Copy own shard into p1_slot[island] and out[rank] on main while Phase 1 hop 0 runs.
-        kernels.dma_sm_copy(p1_slot(rank, island), in_base, shard_bytes)
-        kernels.dma_sm_copy(out_shard_ptr(island, lane), in_base, shard_bytes)
+        kernels.dma_copy(p1_slot(rank, island), in_base, shard_bytes)
+        kernels.dma_copy(out_shard_ptr(island, lane), in_base, shard_bytes)
 
         # Phase 1: Cross-4 ring AG (3 hops x 1*S).
         for k in range(3):
@@ -1827,7 +1686,7 @@ class PCIeDmaAllReduce:
                 )
                 # Publish readiness before local copy into out so next hop forwards immediately.
                 p1_recv_done[p].record(main)
-                kernels.dma_sm_copy(
+                kernels.dma_copy(
                     out_shard_ptr(recv_island, lane) + p * p1_bytes,
                     p1_slot(rank, recv_island) + p * p1_bytes,
                     p1_bytes,
@@ -1864,12 +1723,12 @@ class PCIeDmaAllReduce:
                     self._wait_counter_ptr(slot),
                 )
                 add_done[p].record(main)
-                kernels.dma_sm_copy(
+                kernels.dma_copy(
                     out_shard_ptr(t0, recv_lane),
                     p2_slot(rank, k) + t0 * shard_bytes,
                     shard_bytes,
                 )
-                kernels.dma_sm_copy(
+                kernels.dma_copy(
                     out_shard_ptr(t1, recv_lane),
                     p2_slot(rank, k) + t1 * shard_bytes,
                     shard_bytes,
@@ -1908,7 +1767,6 @@ class PCIeDmaAllReduce:
             self._kernels.dma_wait_flag(flag, self._wait_counter_ptr(slot))
             scratch = flag + 16
             self._kernels.dma_copy(scratch, scratch, 16)
-            self._kernels.dma_sm_copy(scratch, scratch, 16)
             for dtype_code, elems in ((0, 8), (1, 8), (2, 4)):
                 self._kernels.dma_add(scratch, scratch, scratch, elems, dtype_code)
                 self._kernels.dma_set_flag(flag, self._send_counter_ptr(slot))

@@ -47,7 +47,6 @@ from b12x._lib.utils.pointers import make_ptr
 
 _THREADS = 256
 _MAX_GRID = 64
-_SM_COPY_MAX_GRID = 64
 _QUANT_BLOCK = 128
 _WARPS_PER_CTA = _THREADS // 32
 _MX_SCALES_PER_BLOCK = 4
@@ -745,53 +744,6 @@ class _AddLaunch:
                 )
 
 
-class _SmCopyLaunch:
-    """Vectorized 16-byte SM device-to-device copy.
-
-    Offloading local D2D copies onto the SM avoids sharing Copy Engine queues
-    with concurrent peer-to-peer DMA transfers while keeping grid footprint
-    bounded for overlapped compute.
-    """
-
-    @cute.jit
-    def __call__(
-        self,
-        dst_ptr: cute.Pointer,
-        src_ptr: cute.Pointer,
-        packs: Int64,
-        grid_x: Int32,
-        stream: cuda.CUstream,
-    ) -> None:
-        self.kernel(
-            _one_tensor(dst_ptr),
-            _one_tensor(src_ptr),
-            packs,
-        ).launch(
-            grid=(grid_x, 1, 1),
-            block=(_THREADS, 1, 1),
-            cluster=(1, 1, 1),
-            stream=stream,
-        )
-
-    @cute.kernel
-    def kernel(
-        self,
-        dst: cute.Tensor,
-        src: cute.Tensor,
-        packs: Int64,
-    ) -> None:
-        tidx, _, _ = cute.arch.thread_idx()
-        bidx, _, _ = cute.arch.block_idx()
-        gdim, _, _ = cute.arch.grid_dim()
-        idx = Int64(bidx) * Int64(_THREADS) + Int64(tidx)
-        step = Int64(gdim) * Int64(_THREADS)
-        while idx < packs:
-            word0 = idx * Int64(4)
-            v0, v1, v2, v3 = ld_global_v4_u32(get_ptr_as_int64(src, word0))
-            st_global_v4_u32(get_ptr_as_int64(dst, word0), v0, v1, v2, v3)
-            idx += step
-
-
 class _QuantLaunch:
     def __init__(self, codec: str) -> None:
         self._codec = codec
@@ -1357,20 +1309,6 @@ def _compiled_add(dtype_name: str, wait=False) -> Callable:
 
 
 @program_cache
-def _compiled_sm_copy() -> Callable:
-    launch = _SmCopyLaunch()
-    return _compile(
-        "comm.pcie_dma.sm_copy",
-        (),
-        launch,
-        _fake_ptr(Uint32, 16),
-        _fake_ptr(Uint32, 16),
-        Int64(1),
-        Int32(1),
-    )
-
-
-@program_cache
 def _compiled_quant(codec: str) -> Callable:
     launch = _QuantLaunch(codec)
     return _compile(
@@ -1466,7 +1404,6 @@ class DmaLaunchers:
     wait_flag: Callable
     add: tuple[Callable, ...]
     wait_add: tuple[Callable, ...]
-    sm_copy: Callable | None = None
     quant: Callable | None = None
     dequant_store: Callable | None = None
     dequant_accum: Callable | None = None
@@ -1480,7 +1417,6 @@ class DmaLaunchers:
             self.wait_flag,
             self.add,
             self.wait_add,
-            self.sm_copy,
             self.quant,
             self.dequant_store,
             self.dequant_accum,
@@ -1509,7 +1445,6 @@ def compile_launchers(*, world_size: int, wire_mode: str) -> DmaLaunchers:
         wait_flag=_compiled_flag(True),
         add=tuple(_compiled_add(dtype) for dtype in _DTYPES),
         wait_add=tuple(_compiled_add(dtype, True) for dtype in _DTYPES),
-        sm_copy=_compiled_sm_copy(),
         quant=_compiled_quant(codec) if compressed else None,
         dequant_store=_compiled_dequant_store(codec) if compressed else None,
         dequant_accum=_compiled_dequant_accum(codec, int(world_size) - 1)
@@ -1544,29 +1479,6 @@ class DmaKernels:
     def dma_copy(self, dst_ptr: int, src_ptr: int, bytes_: int) -> None:
         stream = int(current_cuda_stream())
         self._ipc.cudaMemcpyAsync(int(dst_ptr), int(src_ptr), int(bytes_), stream)
-
-    def dma_sm_copy(self, dst_ptr: int, src_ptr: int, bytes_: int) -> None:
-        nbytes = int(bytes_)
-        if nbytes <= 0:
-            return
-        raw = self._require_launchers().sm_copy
-        if (
-            raw is None
-            or (nbytes & 15) != 0
-            or (int(dst_ptr) & 15) != 0
-            or (int(src_ptr) & 15) != 0
-        ):
-            self.dma_copy(dst_ptr, src_ptr, nbytes)
-            return
-        packs = nbytes // 16
-        grid = max(1, min(_SM_COPY_MAX_GRID, (packs + _THREADS - 1) // _THREADS))
-        raw(
-            _ptr(Uint32, dst_ptr, 16),
-            _ptr(Uint32, src_ptr, 16),
-            packs,
-            grid,
-            current_cuda_stream(),
-        )
 
     def dma_set_flag(self, peer_flag_ptr: int, counter_ptr: int) -> None:
         raw = self._require_launchers().set_flag
@@ -1746,25 +1658,38 @@ def _install_codec_methods() -> None:
         setattr(
             DmaKernels,
             f"dma_dequant_accum{suffix}",
-            lambda self, out, inp, payloads, scales, elems, _codec=codec: (
-                self._dequant_accum(_codec, out, inp, payloads, scales, elems)
+            lambda self,
+            out,
+            inp,
+            payloads,
+            scales,
+            elems,
+            _codec=codec: self._dequant_accum(
+                _codec, out, inp, payloads, scales, elems
             ),
         )
         setattr(
             DmaKernels,
             f"dma_dequant_add_quant{suffix}",
-            lambda self, out, local, payload_in, scales_in, payload_out, scales_out, elems, store_bf16, _codec=codec: (
-                self._dequant_add_quant(
-                    _codec,
-                    out,
-                    local,
-                    payload_in,
-                    scales_in,
-                    payload_out,
-                    scales_out,
-                    elems,
-                    store_bf16,
-                )
+            lambda self,
+            out,
+            local,
+            payload_in,
+            scales_in,
+            payload_out,
+            scales_out,
+            elems,
+            store_bf16,
+            _codec=codec: self._dequant_add_quant(
+                _codec,
+                out,
+                local,
+                payload_in,
+                scales_in,
+                payload_out,
+                scales_out,
+                elems,
+                store_bf16,
             ),
         )
 

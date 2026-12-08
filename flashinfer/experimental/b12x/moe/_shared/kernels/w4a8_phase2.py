@@ -19,7 +19,6 @@ from cutlass.cutlass_dsl import Int32, Int64, Uint8, Uint32
 
 from b12x._lib.intrinsics.memory import (
     cp_async4_shared_global,
-    cp_async4_shared_global_l2hint,
     cp_async4_shared_global_zfill,
     cp_async_bulk_g2s_mbar_l2hint,
     cp_async_u32_shared_global,
@@ -1490,17 +1489,10 @@ class W4A8MaterializedPhase2Kernel:
                         + Int64((packed_n32 + chunk) * Int32(32 * 4))
                         + Int64(lane * Int32(4))
                     )
-                    if cutlass.const_expr(l2_policy is not None):
-                        cp_async4_shared_global_l2hint(
-                            b_base + (idx << Int32(4)),
-                            get_ptr_as_int64(down_rp, src_word),
-                            l2_policy,
-                        )
-                    else:
-                        cp_async4_shared_global(
-                            b_base + (idx << Int32(4)),
-                            get_ptr_as_int64(down_rp, src_word),
-                        )
+                    cp_async4_shared_global(
+                        b_base + (idx << Int32(4)),
+                        get_ptr_as_int64(down_rp, src_word),
+                    )
             if k_half == Int32(0):
                 sfb_word_base = Int64(b_tile) * Int64(256)
                 if tid < Int32(((self.tile_n // 8) * 8) // 4):
@@ -1564,7 +1556,7 @@ class W4A8MaterializedPhase2Kernel:
             )
 
         mbar_base = None
-        l2_policy = create_l2_evict_first_policy()
+        l2_policy = None
         if cutlass.const_expr(self.use_tma_b):
             mbar_base = cute.make_ptr(
                 cutlass.Int64,
@@ -1572,6 +1564,7 @@ class W4A8MaterializedPhase2Kernel:
                 cute.AddressSpace.smem,
                 assumed_align=8,
             )
+            l2_policy = create_l2_evict_first_policy()
             if tid == Int32(0):
                 for s in cutlass.range_constexpr(self.stages):
                     cute.arch.mbarrier_init(mbar_base + Int32(s), Int32(1))
@@ -1703,10 +1696,6 @@ class W4A8MaterializedPhase2Kernel:
                     sf_row = Int32(blk * 16) + q + ((lane & Int32(1)) << Int32(3))
                     asc[blk] = ld_shared_u32(sfa_base + (sf_row << Int32(2)))
 
-            sfb0 = sfb_reg[0] >> scale_shift
-            sfb1 = sfb_reg[1] >> scale_shift
-            sfb2 = sfb_reg[2] >> scale_shift
-            sfb3 = sfb_reg[3] >> scale_shift
             for kb in cutlass.range_constexpr(2):
                 w0, w1, w2, w3 = ld_shared_v4_u32(
                     b_base
@@ -1737,15 +1726,6 @@ class W4A8MaterializedPhase2Kernel:
                     a1, a3 = ld_shared_v2_u32(a_lo + Int32(8 * 64))
                     asc_val = asc[blk] >> scale_shift
                     for nt in cutlass.range_constexpr(n_fragments):
-                        sfb_v = (
-                            sfb0
-                            if cutlass.const_expr(nt == 0)
-                            else sfb1
-                            if cutlass.const_expr(nt == 1)
-                            else sfb2
-                            if cutlass.const_expr(nt == 2)
-                            else sfb3
-                        )
                         fragment = facc[blk][nt]
                         d0, d1, d2, d3 = mxfp8_mma_m16n8k32_f32_e2m1(
                             fragment[0],
@@ -1759,7 +1739,7 @@ class W4A8MaterializedPhase2Kernel:
                             dn_b0[nt],
                             dn_b1[nt],
                             asc_val,
-                            sfb_v,
+                            sfb_reg[nt] >> scale_shift,
                             bid_a=kb,
                             bid_b=kb,
                         )
