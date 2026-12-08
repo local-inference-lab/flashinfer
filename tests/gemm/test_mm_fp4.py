@@ -5,6 +5,7 @@
 
 import subprocess
 import sys
+from pathlib import Path
 
 import pytest
 import torch
@@ -27,7 +28,7 @@ from flashinfer.gemm.gemm_base import CUDNN_FP4_MXFP4_SM120_CUDNN_VERSION_ERROR
 
 
 def test_cute_dsl_unit_alpha_without_b12x():
-    subprocess.run(
+    result = subprocess.run(
         [
             sys.executable,
             "-c",
@@ -43,8 +44,12 @@ torch.testing.assert_close(unit, torch.ones(1, dtype=torch.float32))
 assert _prepare_alpha_for_launch(None, "cpu") is unit
 """,
         ],
-        check=True,
+        cwd=Path(__file__).resolve().parents[2],
+        capture_output=True,
+        text=True,
+        timeout=120,
     )
+    assert result.returncode == 0, result.stderr
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")

@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import ast
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
 import torch
 
-B12X_ROOT = Path(__file__).resolve().parents[4] / "flashinfer/experimental/b12x"
+REPO_ROOT = Path(__file__).resolve().parents[4]
+B12X_ROOT = REPO_ROOT / "flashinfer/experimental/b12x"
 
 _CACHE_DECORATORS = frozenset({"lru_cache", "cache"})
 _TENSOR_FACTORIES = frozenset(
@@ -449,6 +452,31 @@ def test_detector_rejects_unregistered_global_cuda_tensor_dicts():
     assert (
         len(_find_unregistered_global_cuda_tensor_dicts(bad_bitor, "synthetic.py")) == 1
     )
+
+
+def test_b12x_device_constants_without_flashinfer_init():
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            """
+import sys
+from b12x._lib.dense_gemm import buffers
+from b12x._lib.device_constants import persistent_constant_allocator
+
+with persistent_constant_allocator(None):
+    unit = buffers._cached_alpha_one("cpu")
+    assert unit.item() == 1.0
+    assert buffers.alpha_one_resident("cpu") is unit
+assert "flashinfer" not in sys.modules
+""",
+        ],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert result.returncode == 0, result.stderr
 
 
 def test_b12x_allocator_owns_core_gemm_unit_scale():
