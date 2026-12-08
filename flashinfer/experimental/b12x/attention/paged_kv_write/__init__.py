@@ -1,7 +1,8 @@
-"""Prepared BF16/FP8 paged-cache writes independent of the attention kernel.
+"""Prepared BF16/FP8/NVFP4 paged-cache writes independent of the attention kernel.
 
 Declare ``plan(Caps(...))``, admit it through ``PreparationSession``, then call
-``run(plan, key=..., value=..., k_cache=..., v_cache=..., slot_mapping=...)``.
+``run(plan, key=..., value=..., k_cache=..., v_cache=..., slot_mapping=...)``
+(plus ``k_scales``/``v_scales`` for ``kv_dtype="nvfp4_4o6k"``).
 The caller owns the cache and graph-stable source and slot-mapping buffers.
 """
 
@@ -22,7 +23,7 @@ META = OpMeta(
         "is_supported",
         "clear_caches",
     ),
-    dtypes=("bf16", "fp8_e4m3"),
+    dtypes=("bf16", "fp8_e4m3", "nvfp4_4o6k"),
     provenance=Provenance(
         repo="https://github.com/flashinfer-ai/flashinfer",
         commit="98fb87a461183f98",

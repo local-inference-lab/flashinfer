@@ -1,16 +1,18 @@
 # `b12x` Paged NVFP4 (`nvfp4_4o6k`) KV Cache Layout Contract (SM120 / SM121)
 
 This note specifies the physical storage layout, element quantization contract,
-and kernel access invariants for `b12x.attention.paged_nvfp4` (`kv_format="nvfp4_4o6k"`),
-and records how it intentionally differs from the SM100/SM103 MSA paged NVFP4
-layout ([`nvfp4_msa_paged_kv_layout.md`](./nvfp4_msa_paged_kv_layout.md)) and
-upstream `NVFP44Over6Config`.
+and kernel access invariants for `b12x`'s `nvfp4_4o6k` paged KV format across
+`b12x.attention.paged_kv_write`, `b12x.attention.paged_decode`, and
+`b12x.attention.paged_nvfp4`, and records how it intentionally differs from the
+SM100/SM103 MSA paged NVFP4 layout
+([`nvfp4_msa_paged_kv_layout.md`](./nvfp4_msa_paged_kv_layout.md)) and upstream
+`NVFP44Over6Config`.
 
 ## 1. Fixed geometry
 
 | Symbol | Value | Meaning |
 |---|---|---|
-| `D` | `128` | `head_dim_qk == head_dim_vo` |
+| `D` | `128` | `head_dim_qk == head_dim_vo` (attention; `paged_kv_write` supports any multiple of 16) |
 | `P` | `128` | tokens per page (`page_size`) |
 | `G` | `16` | contiguous head-dim channels per E4M3 block scale |
 | `DATA_DIM` | `D // 2 = 64` | packed E2M1 bytes per token per KV head |
@@ -42,9 +44,9 @@ For `Hkv = 8, D = 128, P = 128` across 8 global KV layers:
 
 ## 3. Canonical 4-tensor token-major layout
 
-`b12x.attention.paged_nvfp4` stores K/V data and scales in **four separate
-token-major tensors** mirroring `b12x.attention.paged_decode`'s
-`[pages, page_size, Hkv, ...]` NHD page pool layout:
+`b12x` stores NVFP4 K/V data and scales in **four separate token-major tensors**
+mirroring `b12x.attention.paged_decode`'s `[pages, page_size, Hkv, ...]` NHD
+page pool layout:
 
 | Tensor | Shape (row-major) | Dtype | Row byte width | Alignment |
 |---|---|---|---|---|
@@ -53,15 +55,33 @@ token-major tensors** mirroring `b12x.attention.paged_decode`'s
 | `k_scales` | `[num_pages, 128, Hkv, 8]` | `uint8` / `float8_e4m3fn` | `8 B` | 8 B |
 | `v_scales` | `[num_pages, 128, Hkv, 8]` | `uint8` / `float8_e4m3fn` | `8 B` | 8 B |
 
-### 3.1 Ingress and MMA implications on SM120 / SM121
+### 3.1 Op ownership in `b12x.attention`
+
+- **KV write (`b12x.attention.paged_kv_write` and `paged_decode.write_kv`):**
+  Shared `PagedKVWriteKernel` (`paged_decode/_kv_write.py`) specialized via
+  `const_expr` across `"bfloat16"`, `"float8_e4m3fn"`, and `"nvfp4_4o6k"`.
+  Standalone `paged_kv_write.run(..., k_scales=..., v_scales=...)` dispatches
+  through companion `@torch.library.custom_op("b12x::paged_kv_write_scaled",
+  mutates_args=("k_cache", "k_scales", "v_cache", "v_scales"))`, leaving the
+  existing 2-tensor `b12x::paged_kv_write` schema untouched for BF16/FP8.
+- **Decode / verify (`b12x.attention.paged_decode`):**
+  Shared `PagedDecodeKernel` (`paged_decode/_kernel.py`) specialized via
+  `const_expr` for `Caps(kv_dtype="nvfp4_4o6k", ...)` with optional
+  `k_scales`/`v_scales` on `bind()` and `write_kv()`.
+- **Chunked prefill (`b12x.attention.paged_nvfp4`):**
+  Standalone `PagedNVFP4PrefillKernel` (4-producer/8-consumer FP8-MMA with
+  producer-side register dequant into XOR-swizzled E4M3 SMEM).
+
+### 3.2 Ingress and MMA implications on SM120 / SM121
 
 - **Why `k_scales`/`v_scales` use `cp.async` instead of TMA:** Each token's scale
   row is `D // 16 = 8` bytes wide (`stride[2] = 8 B`), which violates TMA's
   16-byte global stride/alignment requirement. The decode/verify producer uses
-  `cp.async` into linear shared memory with `ld_shared_u8_offset` reads; the
-  prefill producer uses 2 lanes/row 128-byte coalesced global loads into
-  register dequantization (`e2m1 * e4m3 -> e4m3`) followed by XOR-swizzled E4M3
-  SMEM staging for `ldmatrix` + `mma.sync.aligned.m16n8k32.row.col.f16.e4m3.e4m3.f16`.
+  `cp.async` into linear shared memory with `ld_shared_u8_offset` reads (gated
+  by `const_expr` in `PagedDecodeKernel`, while BF16/FP8 keep TMA); the prefill
+  producer uses 2 lanes/row 128-byte coalesced global loads into register
+  dequantization (`e2m1 * e4m3 -> e4m3`) followed by XOR-swizzled E4M3 SMEM
+  staging for `ldmatrix` + `mma.sync.aligned.m16n8k32.row.col.f16.e4m3.e4m3.f16`.
 - **Dynamic range difference between decode and prefill:**
   - Decode/verify dequantizes to BF16 (`cvt.rn.bf16x2.e2m1x2` +
     `cvt.rn.bf16x2.e4m3x2` + `mul.bf16x2`) and executes BF16 MMA (exact up to
@@ -72,10 +92,10 @@ token-major tensors** mirroring `b12x.attention.paged_decode`'s
 
 ## 4. Intentional differences vs. SM100/SM103 MSA (`nvfp4_msa_paged_kv_layout.md`)
 
-| Dimension | `b12x.attention.paged_nvfp4` (SM120/SM121) | `flashinfer.msa_ops` (SM100/SM103) |
+| Dimension | `b12x` `nvfp4_4o6k` (SM120/SM121) | `flashinfer.msa_ops` (SM100/SM103) |
 |---|---|---|
 | Storage topology | 4 separate token-major tensors `[pages, P, Hkv, ...]` | Single slab per page with head-major `[Hkv, P, ...]` regions |
 | V-scale layout | Linear unswizzled `[pages, P, Hkv, 8]` | SM100 consumer swizzle `(t//4)*4 + s//2, (s%2)*4 + t%4` |
 | Quantization rule | K: 4-or-6 MAE (`4o6k`), V: `max/6`; no global scales | Per-side `k_global_scale` / `v_global_scale`; `nvfp4` or `nvfp4_4over6` |
 | Attention families | Dense/sliding-window causal GQA (`D=128, P=128`), sinks, relative bias | MiniMax Sparse Attention (`TOPK=16`, `Hkv <= 4`) |
-| `b12x` integration | Directly matches `b12x` NHD paged pool & `PagedDecodeMergeKernel` | Dedicated MSA route & `page_layout()` |
+| `b12x` integration | Shared `paged_kv_write` / `paged_decode` + standalone `paged_nvfp4` prefill | Dedicated MSA route & `page_layout()` |

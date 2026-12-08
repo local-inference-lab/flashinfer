@@ -47,7 +47,7 @@ from b12x.attention.paged.forward_paged import (
 )
 from b12x.attention.paged_decode._kernel import LOG2_E
 
-from ._math import _extract_e4m3_broadcast
+from .._shared.nvfp4 import _extract_e4m3_broadcast
 
 WARP_Q_ROWS = 16
 REL_RANK = 16

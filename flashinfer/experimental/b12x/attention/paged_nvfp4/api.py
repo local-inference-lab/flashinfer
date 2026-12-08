@@ -1,22 +1,21 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""Public surface for :mod:`b12x.attention.paged_nvfp4`.
+"""Public surface for :mod:`b12x.attention.paged_nvfp4` (standalone prefill).
 
 Numerical and edge-case contract:
-  - ``kv_format="nvfp4_4o6k"`` stores block-16 NVFP4 K (hardcoded K-only 4-or-6
-    MAE block scale selection, no global tensor scale) and block-16 NVFP4 V
-    (fixed max/6 block scale) in ``b12x``'s token-major 4-tensor paged cache
-    layout (``[pages, page_size, Hkv, D // 2]`` packed uint8 data and
-    ``[pages, page_size, Hkv, D // 16]`` E4M3 scales). This is distinct from
-    upstream ``NVFP44Over6Config`` (which configures general GEMM activation
-    quantization) and the SM100/SM103 head-major MSA paged KV layout
-    (``docs/design_docs/nvfp4_msa_paged_kv_layout.md``).
-  - Decode/verify uses BF16-MMA (preserving full E2M1 * E4M3 dynamic range up to
-    ``2688.0``). Prefill uses SM120 FP8-MMA with producer-dequant ``e2m1 * e4m3
-    -> e4m3`` saturation (clamping dequantized ``|K|`` and ``|V|`` to
-    ``<= 448.0``) and overflow-safe FP16-accum scaling (``Q_FP8_MAX=1.0``,
-    ``P_FP8_SCALE=4.0``).
+  - ``kv_format="nvfp4_4o6k"`` reads block-16 NVFP4 K (hardcoded K-only 4-or-6
+    MAE block scales, no global tensor scale) and block-16 NVFP4 V (fixed max/6
+    block scales) from ``b12x``'s token-major 4-tensor paged cache layout
+    (``[pages, page_size, Hkv, D // 2]`` packed uint8 data and
+    ``[pages, page_size, Hkv, D // 16]`` E4M3 scales). See
+    ``docs/design_docs/b12x_paged_nvfp4_kv_layout.md``.
+  - Prefill uses SM120 FP8-MMA with producer-dequant ``e2m1 * e4m3 -> e4m3``
+    saturation (clamping dequantized ``|K|`` and ``|V|`` to ``<= 448.0``) and
+    overflow-safe FP16-accum scaling (``Q_FP8_MAX=1.0``, ``P_FP8_SCALE=4.0``).
+  - For KV cache writes and decode/verify over the same cache layout, use
+    :mod:`b12x.attention.paged_kv_write` and :mod:`b12x.attention.paged_decode`
+    with ``kv_dtype="nvfp4_4o6k"``.
   - Requests with ``cache_seqlens[b] <= 0`` or ``qo_len <= 0`` exit early without
     writing ``output`` rows (matching ``b12x.attention.paged_decode``).
 """
@@ -40,7 +39,7 @@ _COMPONENT = "attention.paged_nvfp4"
 
 @dataclass(frozen=True, kw_only=True)
 class Caps:
-    """Static contract for one paged NVFP4 (4-or-6 MAE K) attention family.
+    """Static contract for one paged NVFP4 FP8-MMA prefill attention family.
 
     ``max_q_per_req`` bounds each individual request's query length
     (``cu_seqlens_q[b + 1] - cu_seqlens_q[b] <= max_q_per_req``). Callers must
@@ -50,7 +49,6 @@ class Caps:
     """
 
     device: torch.device | str
-    mode: str  # "decode", "verify", or "prefill"
     kv_format: str = "nvfp4_4o6k"
     num_q_heads: int
     num_kv_heads: int
@@ -58,12 +56,11 @@ class Caps:
     head_dim_vo: int
     page_size: int
     max_batch: int
-    max_q_per_req: int = 1
+    max_q_per_req: int = 128
     window_left: int = -1
     causal: bool = True
     has_sinks: bool = False
     sink_layout: str = "head"
-    has_relative_bias: bool = False
     has_factored_relative_bias: bool = False
     caller_owned_placeholders: bool = False
 
@@ -71,7 +68,7 @@ class Caps:
 def plan(
     caps: Caps, *, invocation=None, override: PagedNVFP4Config | None = None
 ) -> Plan:
-    """Declare a prepared paged NVFP4 attention and KV-write plan."""
+    """Declare a prepared paged NVFP4 prefill attention plan."""
     return make_plan(caps, invocation=invocation, override=override)
 
 
@@ -89,12 +86,11 @@ def bind(
     cache_seqlens: torch.Tensor,
     cu_seqlens_q: torch.Tensor,
     attention_sink_bias: torch.Tensor | None = None,
-    relative_attention_bias: torch.Tensor | None = None,
     relative_bias_factors: torch.Tensor | None = None,
     relative_bias_projection: torch.Tensor | None = None,
     softmax_scale: float | None = None,
 ) -> Binding:
-    """Validate and bind live tensors to a prepared ``paged_nvfp4`` plan.
+    """Validate and bind live tensors to a prepared ``paged_nvfp4`` prefill plan.
 
     Requires ``1 <= q.shape[0] <= max_batch * max_q_per_req`` and each request's
     device query span ``cu_seqlens_q[b + 1] - cu_seqlens_q[b] <= max_q_per_req``
@@ -114,7 +110,6 @@ def bind(
         cache_seqlens=cache_seqlens,
         cu_seqlens_q=cu_seqlens_q,
         attention_sink_bias=attention_sink_bias,
-        relative_attention_bias=relative_attention_bias,
         relative_bias_factors=relative_bias_factors,
         relative_bias_projection=relative_bias_projection,
         softmax_scale=softmax_scale,
@@ -122,33 +117,10 @@ def bind(
 
 
 def run(binding: Binding) -> torch.Tensor:
-    """Execute a bound prepared ``paged_nvfp4`` plan."""
+    """Execute a bound prepared ``paged_nvfp4`` prefill plan."""
     if not isinstance(binding, Binding):
         raise TypeError("binding must be paged_nvfp4.Binding")
     return require_prepared(binding.plan, _COMPONENT, binding.q.device).run(binding)
-
-
-def write_kv(
-    plan: Plan,
-    *,
-    key: torch.Tensor,
-    value: torch.Tensor,
-    k_cache: torch.Tensor,
-    k_scales: torch.Tensor,
-    v_cache: torch.Tensor,
-    v_scales: torch.Tensor,
-    slot_mapping: torch.Tensor,
-) -> None:
-    """Quantize BF16 ``key``/``value`` and append to paged NVFP4 caches (negative slots skipped)."""
-    require_prepared(plan, _COMPONENT, key.device).write_kv(
-        key=key,
-        value=value,
-        k_cache=k_cache,
-        k_scales=k_scales,
-        v_cache=v_cache,
-        v_scales=v_scales,
-        slot_mapping=slot_mapping,
-    )
 
 
 def is_supported(device=None) -> bool:
@@ -158,26 +130,23 @@ def is_supported(device=None) -> bool:
 
 def supports(
     *,
-    mode: str,
     kv_format: str = "nvfp4_4o6k",
     num_q_heads: int,
     num_kv_heads: int,
     head_dim_qk: int,
     head_dim_vo: int,
     page_size: int,
-    max_q_per_req: int = 1,
+    max_q_per_req: int = 128,
     window_left: int = -1,
     causal: bool = True,
     has_sinks: bool = False,
     sink_layout: str = "head",
-    has_relative_bias: bool = False,
     has_factored_relative_bias: bool = False,
 ) -> bool:
-    """Return True if the requested geometry and feature flags are supported."""
+    """Return True if the requested prefill geometry and feature flags are supported."""
     try:
         validate_query(
             PagedNVFP4Query(
-                mode=mode,
                 kv_format=kv_format,
                 num_q_heads=int(num_q_heads),
                 num_kv_heads=int(num_kv_heads),
@@ -190,9 +159,7 @@ def supports(
                 causal=bool(causal),
                 has_sinks=bool(has_sinks),
                 sink_layout=sink_layout,
-                has_relative_bias=bool(has_relative_bias),
                 has_factored_relative_bias=bool(has_factored_relative_bias),
-                sm_count=1,
             )
         )
     except (TypeError, ValueError):
@@ -216,5 +183,4 @@ __all__ = [
     "plan",
     "run",
     "supports",
-    "write_kv",
 ]

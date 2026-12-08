@@ -1,18 +1,26 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""SM120 reference, accuracy, edge-case, and CUDA-graph tests for b12x.attention.paged_nvfp4."""
+"""SM120 reference, accuracy, contract, and CUDA-graph tests for b12x paged NVFP4 (nvfp4_4o6k).
+
+Covers all three consolidated entry points:
+  - ``b12x.attention.paged_kv_write`` (``kv_dtype="nvfp4_4o6k"``, ``b12x::paged_kv_write_scaled``)
+  - ``b12x.attention.paged_decode`` (``kv_dtype="nvfp4_4o6k"`` decode/verify + ``write_kv``)
+  - ``b12x.attention.paged_nvfp4`` (standalone FP8-MMA chunked prefill)
+"""
 
 from __future__ import annotations
+
+from contextlib import nullcontext
 
 import pytest
 import torch
 
-from b12x.attention import paged_nvfp4
-from b12x.preparation import PreparationSession
+from b12x.attention import paged_decode, paged_kv_write, paged_nvfp4
+from b12x.preparation import PreparationSession, PreparedCall
 from b12x.preparation.types import require_prepared
 
-pytestmark = pytest.mark.skipif(
+requires_sm120 = pytest.mark.skipif(
     not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] < 12,
     reason="requires SM120+ CUDA GPU",
 )
@@ -134,11 +142,8 @@ def _reference_attention(
     return out
 
 
-def _prepare_plan(caps: paged_nvfp4.Caps):
-    from b12x.preparation import PreparedCall
-
-    decl = paged_nvfp4.plan(caps)
-    with PreparationSession(device=caps.device) as session:
+def _prepare(decl, device):
+    with PreparationSession(device=device) as session:
         session.prepare(
             (
                 decl.request(
@@ -148,6 +153,22 @@ def _prepare_plan(caps: paged_nvfp4.Caps):
             )
         )
     return decl
+
+
+def _prepare_kv_writer(hkv: int, d: int, page_size: int, device: torch.device):
+    return _prepare(
+        paged_kv_write.plan(
+            paged_kv_write.Caps(
+                device=device,
+                num_kv_heads=hkv,
+                head_dim_k=d,
+                head_dim_v=d,
+                page_size=page_size,
+                kv_dtype="nvfp4_4o6k",
+            )
+        ),
+        device,
+    )
 
 
 def _alloc_caches(pages: int, page_size: int, hkv: int, d: int, device: torch.device):
@@ -173,23 +194,201 @@ def _alloc_scratch(decl, device: torch.device, *, oversize_bytes: int = 0):
     ]
 
 
+# ---------------------------------------------------------------------------
+# CPU contract tests (run without GPU)
+# ---------------------------------------------------------------------------
+
+
+def test_paged_decode_nvfp4_materialize_recomputes_max_splits():
+    """Autotune head_splits sweeps recompute max_splits to avoid CTA oversubscription."""
+    from b12x.attention.paged_decode._kernel import default_max_splits
+    from b12x.attention.paged_decode._tuning import (
+        MAX_SPLITS,
+        PagedDecodeQuery,
+        TUNING,
+        _consumer_warps,
+        default_config,
+    )
+
+    query = PagedDecodeQuery(
+        kv_dtype="nvfp4_4o6k",
+        num_q_heads=32,
+        num_kv_heads=4,
+        head_dim_qk=128,
+        head_dim_vo=128,
+        page_size=128,
+        max_batch=2,
+        max_q_per_req=1,
+        window_left=-1,
+        causal=True,
+        has_sinks=False,
+        descale_layout="tensor",
+        sm_count=170,
+        autotune_effort="thorough",
+    )
+    assert _consumer_warps(query) == 4
+    base = default_config(query, None)
+    assert base.split_kv is True
+    assert base.head_splits == 1
+    assert base.num_stages == 12
+    swept = TUNING.materialize(query, None, {"head_splits": 4})
+    target_ctas = query.sm_count * 2
+    expected_splits = default_max_splits(
+        query.max_batch, query.num_kv_heads, target_ctas, MAX_SPLITS, head_splits=4
+    )
+    assert swept.head_splits == 4
+    assert swept.max_splits == expected_splits
+    assert swept.max_splits < base.max_splits
+
+
+def test_paged_nvfp4_consolidated_contracts_cpu(monkeypatch):
+    """Validate CPU contracts for paged_decode, paged_kv_write, and standalone paged_nvfp4."""
+    # paged_decode accepts nvfp4_4o6k only for 128/128, page_size=128, causal=True, no tail.
+    assert paged_decode.supports(
+        num_q_heads=16,
+        num_kv_heads=8,
+        head_dim_qk=128,
+        head_dim_vo=128,
+        page_size=128,
+        kv_dtype="nvfp4_4o6k",
+    )
+    assert not paged_decode.supports(
+        num_q_heads=16,
+        num_kv_heads=8,
+        head_dim_qk=128,
+        head_dim_vo=128,
+        page_size=64,
+        kv_dtype="nvfp4_4o6k",
+    )
+    assert not paged_decode.supports(
+        num_q_heads=16,
+        num_kv_heads=8,
+        head_dim_qk=64,
+        head_dim_vo=64,
+        page_size=128,
+        kv_dtype="nvfp4_4o6k",
+    )
+    assert not paged_decode.supports(
+        num_q_heads=16,
+        num_kv_heads=8,
+        head_dim_qk=128,
+        head_dim_vo=128,
+        page_size=128,
+        kv_dtype="nvfp4_4o6k",
+        causal=False,
+    )
+    assert not paged_decode.supports(
+        num_q_heads=16,
+        num_kv_heads=8,
+        head_dim_qk=128,
+        head_dim_vo=128,
+        page_size=128,
+        kv_dtype="nvfp4_4o6k",
+        tail_pages_per_request=2,
+    )
+
+    # paged_nvfp4 is standalone prefill: no write_kv entry point.
+    assert "write_kv" not in paged_nvfp4.META.entry_points
+    assert not hasattr(paged_nvfp4, "write_kv")
+    assert paged_nvfp4.supports(
+        kv_format="nvfp4_4o6k",
+        num_q_heads=16,
+        num_kv_heads=8,
+        head_dim_qk=128,
+        head_dim_vo=128,
+        page_size=128,
+    )
+    assert not paged_nvfp4.supports(
+        kv_format="nvfp4",
+        num_q_heads=16,
+        num_kv_heads=8,
+        head_dim_qk=128,
+        head_dim_vo=128,
+        page_size=128,
+    )
+    assert not paged_nvfp4.supports(
+        num_q_heads=16,
+        num_kv_heads=8,
+        head_dim_qk=128,
+        head_dim_vo=128,
+        page_size=128,
+        causal=False,
+    )
+
+    # paged_kv_write accepts nvfp4_4o6k and registers companion 4-tensor mutating op.
+    decl = paged_kv_write.plan(
+        paged_kv_write.Caps(
+            device="cuda:0",
+            num_kv_heads=8,
+            head_dim_k=128,
+            head_dim_v=128,
+            page_size=128,
+            kv_dtype="nvfp4_4o6k",
+        )
+    )
+    assert decl.query.kv_dtype == "nvfp4_4o6k"
+    assert hasattr(torch.ops.b12x, "paged_kv_write_scaled")
+
+    # CPU dispatch check on PreparedPagedKVWrite for nvfp4_4o6k.
+    from b12x.attention.paged_kv_write import _preparation as kv_prep
+    from b12x.attention.paged_kv_write._tuning import PagedKVWriteQuery
+
+    q = PagedKVWriteQuery(
+        num_kv_heads=2,
+        head_dim_k=128,
+        head_dim_v=128,
+        page_size=128,
+        kv_dtype="nvfp4_4o6k",
+    )
+    state = kv_prep.PreparedPagedKVWrite(q, torch.device("cpu"), object(), None)
+    seen = []
+
+    class Operand:
+        def __init__(self, tensor):
+            self.tensor = tensor
+
+        def mark_layout_dynamic(self, **kwargs):
+            return self
+
+    monkeypatch.setattr(kv_prep, "from_dlpack", lambda t, **kw: Operand(t))
+    monkeypatch.setattr(kv_prep, "run_compiled", lambda p, a: seen.append(a))
+    monkeypatch.setattr(kv_prep, "current_cuda_stream", lambda: None)
+    monkeypatch.setattr(torch.cuda, "device", lambda dev: nullcontext())
+    key = torch.zeros((2, 2, 128), dtype=torch.bfloat16)
+    kc = torch.zeros((1, 128, 2, 64), dtype=torch.uint8)
+    ks = torch.zeros((1, 128, 2, 8), dtype=torch.float8_e4m3fn)
+    vc = torch.zeros((1, 128, 2, 64), dtype=torch.uint8)
+    vs = torch.zeros((1, 128, 2, 8), dtype=torch.uint8)
+    slots = torch.tensor([0, 1], dtype=torch.int64)
+    state.run(
+        key=key,
+        value=key,
+        k_cache=kc,
+        v_cache=vc,
+        slot_mapping=slots,
+        k_scales=ks,
+        v_scales=vs,
+    )
+    assert len(seen) == 1
+    assert seen[-1][5].tensor.data_ptr() == ks.data_ptr()
+    assert seen[-1][6].tensor.data_ptr() == vs.data_ptr()
+    with pytest.raises(ValueError, match="k_scales"):
+        state.run(key=key, value=key, k_cache=kc, v_cache=vc, slot_mapping=slots)
+
+
+# ---------------------------------------------------------------------------
+# SM120 CUDA accuracy, edge-case, torch.compile, and CUDA-graph tests
+# ---------------------------------------------------------------------------
+
+
+@requires_sm120
 @torch.no_grad()
-def test_paged_nvfp4_kv_write_accuracy_and_skip_negative_slots():
+@pytest.mark.parametrize("via_compile", [False, True])
+def test_paged_kv_write_nvfp4_accuracy_skip_negative_and_torch_compile(via_compile):
     device = torch.device("cuda")
     torch.manual_seed(101)
     hkv, d, page_size, pages, tokens = 8, 128, 128, 4, 37
-    caps = paged_nvfp4.Caps(
-        device=device,
-        mode="decode",
-        num_q_heads=16,
-        num_kv_heads=hkv,
-        head_dim_qk=d,
-        head_dim_vo=d,
-        page_size=page_size,
-        max_batch=2,
-        max_q_per_req=1,
-    )
-    decl = _prepare_plan(caps)
+    writer = _prepare_kv_writer(hkv, d, page_size, device)
     key = (torch.randn(tokens, hkv, d, device=device) * 1.5).to(torch.bfloat16)
     val = (torch.randn(tokens, hkv, d, device=device) * 1.5).to(torch.bfloat16)
     k_cache, k_scales, v_cache, v_scales = _alloc_caches(
@@ -198,16 +397,31 @@ def test_paged_nvfp4_kv_write_accuracy_and_skip_negative_slots():
 
     slots = torch.arange(tokens, dtype=torch.int64, device=device) * 3 + 5
     slots[-3:] = -1  # padded rows must be skipped
-    paged_nvfp4.write_kv(
-        decl,
-        key=key,
-        value=val,
-        k_cache=k_cache,
-        k_scales=k_scales,
-        v_cache=v_cache,
-        v_scales=v_scales,
-        slot_mapping=slots,
-    )
+
+    def do_write():
+        paged_kv_write.run(
+            writer,
+            key=key,
+            value=val,
+            k_cache=k_cache,
+            k_scales=k_scales,
+            v_cache=v_cache,
+            v_scales=v_scales,
+            slot_mapping=slots,
+        )
+
+    if via_compile:
+        from torch.fx.experimental.proxy_tensor import make_fx
+
+        traced = make_fx(do_write)()
+        assert torch.ops.b12x.paged_kv_write_scaled.default in {
+            node.target for node in traced.graph.nodes if node.op == "call_function"
+        }
+        compiled_write = torch.compile(traced, fullgraph=True, dynamic=False)
+        compiled_write()
+    else:
+        do_write()
+
     k_deq = _dequant_nvfp4_block16(k_cache, k_scales)
     v_deq = _dequant_nvfp4_block16(v_cache, v_scales)
     for t in range(tokens - 3):
@@ -225,6 +439,7 @@ def test_paged_nvfp4_kv_write_accuracy_and_skip_negative_slots():
     assert v_cache[0, 0].count_nonzero().item() == 0
 
 
+@requires_sm120
 @torch.no_grad()
 @pytest.mark.parametrize(
     "batch,q_per_req,seq_lens",
@@ -234,7 +449,7 @@ def test_paged_nvfp4_kv_write_accuracy_and_skip_negative_slots():
         (2, 4, [260, 1040]),
     ],
 )
-def test_paged_nvfp4_decode_matches_dequant_reference_with_sinks_and_relbias(
+def test_paged_decode_nvfp4_matches_dequant_reference_with_sinks_and_relbias(
     batch, q_per_req, seq_lens
 ):
     device = torch.device("cuda")
@@ -243,9 +458,8 @@ def test_paged_nvfp4_decode_matches_dequant_reference_with_sinks_and_relbias(
     max_seq = max(seq_lens)
     pages_per_req = (max_seq + page_size - 1) // page_size
     total_pages = batch * pages_per_req + 2
-    caps = paged_nvfp4.Caps(
+    caps = paged_decode.Caps(
         device=device,
-        mode="decode" if q_per_req == 1 else "verify",
         num_q_heads=hq,
         num_kv_heads=hkv,
         head_dim_qk=d,
@@ -253,11 +467,12 @@ def test_paged_nvfp4_decode_matches_dequant_reference_with_sinks_and_relbias(
         page_size=page_size,
         max_batch=batch,
         max_q_per_req=q_per_req,
+        kv_dtype="nvfp4_4o6k",
         has_sinks=True,
         sink_layout="row",
         has_relative_bias=True,
     )
-    decl = _prepare_plan(caps)
+    decl = _prepare(paged_decode.plan(caps), device)
     # Use oversized pooled 1D uint8 scratch to exercise [:spec.nbytes] slicing.
     scratch = _alloc_scratch(decl, device, oversize_bytes=1024)
     k_cache, k_scales, v_cache, v_scales = _alloc_caches(
@@ -275,7 +490,7 @@ def test_paged_nvfp4_decode_matches_dequant_reference_with_sinks_and_relbias(
         v_raw = (torch.randn(sl, hkv, d, device=device) * 0.5).to(torch.bfloat16)
         pos = torch.arange(sl, dtype=torch.int64, device=device)
         slots = pids[pos // page_size].long() * page_size + (pos % page_size)
-        paged_nvfp4.write_kv(
+        paged_decode.write_kv(
             decl,
             key=k_raw,
             value=v_raw,
@@ -296,7 +511,7 @@ def test_paged_nvfp4_decode_matches_dequant_reference_with_sinks_and_relbias(
     sinks = torch.randn(total_q, hq, dtype=torch.float32, device=device) * 0.5
     rel_bias = (torch.randn(total_q, hq, 1024, device=device) * 0.1).to(torch.bfloat16)
 
-    binding = paged_nvfp4.bind(
+    binding = paged_decode.bind(
         decl,
         scratch=scratch,
         q=q,
@@ -311,7 +526,7 @@ def test_paged_nvfp4_decode_matches_dequant_reference_with_sinks_and_relbias(
         attention_sink_bias=sinks,
         relative_attention_bias=rel_bias,
     )
-    paged_nvfp4.run(binding)
+    paged_decode.run(binding)
 
     k_deq = _dequant_nvfp4_block16(k_cache, k_scales)
     v_deq = _dequant_nvfp4_block16(v_cache, v_scales)
@@ -335,7 +550,7 @@ def test_paged_nvfp4_decode_matches_dequant_reference_with_sinks_and_relbias(
 
     # CUDA graph capture & bit-exact replay check.
     out_graph = torch.empty_like(q)
-    g_binding = paged_nvfp4.bind(
+    g_binding = paged_decode.bind(
         decl,
         scratch=scratch,
         q=q,
@@ -352,13 +567,14 @@ def test_paged_nvfp4_decode_matches_dequant_reference_with_sinks_and_relbias(
     )
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        paged_nvfp4.run(g_binding)
+        paged_decode.run(g_binding)
     graph.replay()
     torch.cuda.synchronize()
     torch.testing.assert_close(out_graph, out, rtol=0, atol=0)
     graph.reset()
 
 
+@requires_sm120
 @torch.no_grad()
 @pytest.mark.parametrize(
     "ctx_lens,q_lens",
@@ -381,7 +597,6 @@ def test_paged_nvfp4_prefill_matches_dequant_reference_with_factored_relbias(
     total_pages = batch * pages_per_req
     caps = paged_nvfp4.Caps(
         device=device,
-        mode="prefill",
         num_q_heads=hq,
         num_kv_heads=hkv,
         head_dim_qk=d,
@@ -393,7 +608,11 @@ def test_paged_nvfp4_prefill_matches_dequant_reference_with_factored_relbias(
         sink_layout="row",
         has_factored_relative_bias=True,
     )
-    decl = _prepare_plan(caps)
+    decl = _prepare(paged_nvfp4.plan(caps), device)
+    assert list(require_prepared(decl, "attention.paged_nvfp4").programs.keys()) == [
+        "forward"
+    ]
+    writer = _prepare_kv_writer(hkv, d, page_size, device)
     k_cache, k_scales, v_cache, v_scales = _alloc_caches(
         total_pages, page_size, hkv, d, device
     )
@@ -409,8 +628,8 @@ def test_paged_nvfp4_prefill_matches_dequant_reference_with_factored_relbias(
         v_raw = (torch.randn(sl, hkv, d, device=device) * 0.5).to(torch.bfloat16)
         pos = torch.arange(sl, dtype=torch.int64, device=device)
         slots = pids[pos // page_size].long() * page_size + (pos % page_size)
-        paged_nvfp4.write_kv(
-            decl,
+        paged_kv_write.run(
+            writer,
             key=k_raw,
             value=v_raw,
             k_cache=k_cache,
@@ -499,17 +718,17 @@ def test_paged_nvfp4_prefill_matches_dequant_reference_with_factored_relbias(
     graph.reset()
 
 
+@requires_sm120
 @torch.no_grad()
-def test_paged_nvfp4_decode_window_and_head_sinks():
+def test_paged_decode_nvfp4_window_and_head_sinks():
     """Verify sliding-window masking and per-head FP32 sinks (including +inf sink)."""
     device = torch.device("cuda")
     torch.manual_seed(404)
     hq, hkv, d, page_size, batch, seq_len, window_left = 16, 8, 128, 128, 2, 700, 255
     pages_per_req = (seq_len + page_size - 1) // page_size
     total_pages = batch * pages_per_req
-    caps = paged_nvfp4.Caps(
+    caps = paged_decode.Caps(
         device=device,
-        mode="decode",
         num_q_heads=hq,
         num_kv_heads=hkv,
         head_dim_qk=d,
@@ -517,11 +736,12 @@ def test_paged_nvfp4_decode_window_and_head_sinks():
         page_size=page_size,
         max_batch=batch,
         max_q_per_req=1,
+        kv_dtype="nvfp4_4o6k",
         window_left=window_left,
         has_sinks=True,
         sink_layout="head",
     )
-    decl = _prepare_plan(caps)
+    decl = _prepare(paged_decode.plan(caps), device)
     scratch = _alloc_scratch(decl, device)
     k_cache, k_scales, v_cache, v_scales = _alloc_caches(
         total_pages, page_size, hkv, d, device
@@ -539,7 +759,7 @@ def test_paged_nvfp4_decode_window_and_head_sinks():
             dtype=torch.int64,
             device=device,
         )
-        paged_nvfp4.write_kv(
+        paged_decode.write_kv(
             decl,
             key=k_raw,
             value=v_raw,
@@ -557,7 +777,7 @@ def test_paged_nvfp4_decode_window_and_head_sinks():
     sinks = torch.randn(hq, dtype=torch.float32, device=device) * 0.5
     sinks[0] = float("inf")  # +inf sink must produce exact zero output on head 0
 
-    binding = paged_nvfp4.bind(
+    binding = paged_decode.bind(
         decl,
         scratch=scratch,
         q=q,
@@ -571,7 +791,7 @@ def test_paged_nvfp4_decode_window_and_head_sinks():
         cu_seqlens_q=cu_seqlens_q,
         attention_sink_bias=sinks,
     )
-    paged_nvfp4.run(binding)
+    paged_decode.run(binding)
 
     k_deq = _dequant_nvfp4_block16(k_cache, k_scales)
     v_deq = _dequant_nvfp4_block16(v_cache, v_scales)
@@ -592,6 +812,7 @@ def test_paged_nvfp4_decode_window_and_head_sinks():
     assert cos.item() > 0.9999, f"cos={cos.item()}"
 
 
+@requires_sm120
 @torch.no_grad()
 @pytest.mark.parametrize("mode", ["decode", "prefill"])
 def test_paged_nvfp4_caller_owned_placeholders_zero_seqlen_and_nan_tail(mode):
@@ -602,90 +823,117 @@ def test_paged_nvfp4_caller_owned_placeholders_zero_seqlen_and_nan_tail(mode):
     batch = 2
     q_per_req = 1 if mode == "decode" else 64
     active_seq = 135  # 1 full page + 7 tokens on partial page 1
-    caps = paged_nvfp4.Caps(
-        device=device,
-        mode=mode,
-        num_q_heads=hq,
-        num_kv_heads=hkv,
-        head_dim_qk=d,
-        head_dim_vo=d,
-        page_size=page_size,
-        max_batch=batch,
-        max_q_per_req=q_per_req,
-        caller_owned_placeholders=True,
+    writer = paged_kv_write.plan(
+        paged_kv_write.Caps(
+            device=device,
+            num_kv_heads=hkv,
+            head_dim_k=d,
+            head_dim_v=d,
+            page_size=page_size,
+            kv_dtype="nvfp4_4o6k",
+        )
     )
-    decl = _prepare_plan(caps)
-    scratch = _alloc_scratch(decl, device)
-    # In prefill mode with caller_owned_placeholders=True and no sinks/relbias,
-    # only the placeholder buffers should be requested (no decode split-KV buffers).
-    if mode == "prefill":
-        spec_names = {s.name for s in decl.scratch_specs()}
-        assert "paged_nvfp4.o_part" not in spec_names
-        assert "paged_nvfp4.lse_part" not in spec_names
-        assert "paged_nvfp4.dummy_rel_proj" in spec_names
+    if mode == "decode":
+        decl = paged_decode.plan(
+            paged_decode.Caps(
+                device=device,
+                num_q_heads=hq,
+                num_kv_heads=hkv,
+                head_dim_qk=d,
+                head_dim_vo=d,
+                page_size=page_size,
+                max_batch=batch,
+                max_q_per_req=q_per_req,
+                kv_dtype="nvfp4_4o6k",
+                caller_owned_placeholders=True,
+            )
+        )
+    else:
+        decl = paged_nvfp4.plan(
+            paged_nvfp4.Caps(
+                device=device,
+                num_q_heads=hq,
+                num_kv_heads=hkv,
+                head_dim_qk=d,
+                head_dim_vo=d,
+                page_size=page_size,
+                max_batch=batch,
+                max_q_per_req=q_per_req,
+                caller_owned_placeholders=True,
+            )
+        )
+    with PreparationSession(device=device) as session:
+        session.prepare(
+            (
+                writer.request(
+                    name="writer",
+                    prepare_call=lambda state: PreparedCall(run=lambda: None),
+                ),
+                decl.request(
+                    name="attn",
+                    prepare_call=lambda state: PreparedCall(run=lambda: None),
+                ),
+            )
+        )
+        scratch = _alloc_scratch(decl, device)
+        if mode == "prefill":
+            spec_names = {s.name for s in decl.scratch_specs()}
+            assert "paged_nvfp4.o_part" not in spec_names
+            assert "paged_nvfp4.lse_part" not in spec_names
+            assert "paged_nvfp4.dummy_rel_proj" in spec_names
 
-    k_cache, k_scales, v_cache, v_scales = _alloc_caches(4, page_size, hkv, d, device)
-    # Poison every scale byte with E4M3 NaN (0x7F) and data with 0xFF before writing active tokens.
-    k_cache.fill_(0xFF)
-    v_cache.fill_(0xFF)
-    k_scales.fill_(0x7F)
-    v_scales.fill_(0x7F)
+        k_cache, k_scales, v_cache, v_scales = _alloc_caches(4, page_size, hkv, d, device)
+        # Poison every scale byte with E4M3 NaN (0x7F) and data with 0xFF before writing active tokens.
+        k_cache.fill_(0xFF)
+        v_cache.fill_(0xFF)
+        k_scales.fill_(0x7F)
+        v_scales.fill_(0x7F)
 
-    k_raw = (torch.randn(active_seq, hkv, d, device=device) * 0.5).to(torch.bfloat16)
-    v_raw = (torch.randn(active_seq, hkv, d, device=device) * 0.5).to(torch.bfloat16)
-    slots = torch.arange(active_seq, dtype=torch.int64, device=device)
-    paged_nvfp4.write_kv(
-        decl,
-        key=k_raw,
-        value=v_raw,
-        k_cache=k_cache,
-        k_scales=k_scales,
-        v_cache=v_cache,
-        v_scales=v_scales,
-        slot_mapping=slots,
-    )
+        k_raw = (torch.randn(active_seq, hkv, d, device=device) * 0.5).to(torch.bfloat16)
+        v_raw = (torch.randn(active_seq, hkv, d, device=device) * 0.5).to(torch.bfloat16)
+        slots = torch.arange(active_seq, dtype=torch.int64, device=device)
 
-    total_q = batch * q_per_req
-    q = (torch.randn(total_q, hq, d, device=device) * 0.5).to(torch.bfloat16)
-    sentinel = 3.25
-    out = torch.full_like(q, sentinel)
-    page_table = torch.tensor([[0, 1], [2, 3]], dtype=torch.int32, device=device)
-    # Batch 0 active with partial NaN-tailed page; batch 1 has seq_len == 0.
-    cache_seqlens = torch.tensor([active_seq, 0], dtype=torch.int32, device=device)
-    cu_seqlens_q = torch.tensor(
-        [0, q_per_req, total_q], dtype=torch.int32, device=device
-    )
+        total_q = batch * q_per_req
+        q = (torch.randn(total_q, hq, d, device=device) * 0.5).to(torch.bfloat16)
+        sentinel = 3.25
+        out = torch.full_like(q, sentinel)
+        page_table = torch.tensor([[0, 1], [2, 3]], dtype=torch.int32, device=device)
+        # Batch 0 active with partial NaN-tailed page; batch 1 has seq_len == 0.
+        cache_seqlens = torch.tensor([active_seq, 0], dtype=torch.int32, device=device)
+        cu_seqlens_q = torch.tensor(
+            [0, q_per_req, total_q], dtype=torch.int32, device=device
+        )
 
-    # Capture write_kv + run inside a single CUDA graph under caller_owned_placeholders=True.
-    binding = paged_nvfp4.bind(
-        decl,
-        scratch=scratch,
-        q=q,
-        k_cache=k_cache,
-        k_scales=k_scales,
-        v_cache=v_cache,
-        v_scales=v_scales,
-        output=out,
-        page_table=page_table,
-        cache_seqlens=cache_seqlens,
-        cu_seqlens_q=cu_seqlens_q,
-    )
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        paged_nvfp4.write_kv(
+        op = paged_decode if mode == "decode" else paged_nvfp4
+        binding = op.bind(
             decl,
-            key=k_raw,
-            value=v_raw,
+            scratch=scratch,
+            q=q,
             k_cache=k_cache,
             k_scales=k_scales,
             v_cache=v_cache,
             v_scales=v_scales,
-            slot_mapping=slots,
+            output=out,
+            page_table=page_table,
+            cache_seqlens=cache_seqlens,
+            cu_seqlens_q=cu_seqlens_q,
         )
-        paged_nvfp4.run(binding)
-    graph.replay()
-    torch.cuda.synchronize()
-    graph.reset()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            paged_kv_write.run(
+                writer,
+                key=k_raw,
+                value=v_raw,
+                k_cache=k_cache,
+                k_scales=k_scales,
+                v_cache=v_cache,
+                v_scales=v_scales,
+                slot_mapping=slots,
+            )
+            op.run(binding)
+        graph.replay()
+        torch.cuda.synchronize()
+        graph.reset()
 
     # Active request 0 must be finite and match reference despite NaN-poisoned page tail.
     k_deq = _dequant_nvfp4_block16(k_cache, k_scales)
@@ -706,6 +954,7 @@ def test_paged_nvfp4_caller_owned_placeholders_zero_seqlen_and_nan_tail(mode):
     assert torch.equal(out[q_per_req:], torch.full_like(out[q_per_req:], sentinel))
 
 
+@requires_sm120
 @torch.no_grad()
 @pytest.mark.parametrize("sink_mode", ["none", "neg_inf_head", "neg_inf_row"])
 def test_paged_nvfp4_prefill_no_sink_and_neg_inf_sink_rel_l2(sink_mode):
@@ -715,26 +964,30 @@ def test_paged_nvfp4_prefill_no_sink_and_neg_inf_sink_rel_l2(sink_mode):
     hq, hkv, d, page_size, q_len = 16, 8, 128, 128, 64
     has_sinks = sink_mode != "none"
     sink_layout = "row" if sink_mode == "neg_inf_row" else "head"
-    caps = paged_nvfp4.Caps(
-        device=device,
-        mode="prefill",
-        num_q_heads=hq,
-        num_kv_heads=hkv,
-        head_dim_qk=d,
-        head_dim_vo=d,
-        page_size=page_size,
-        max_batch=1,
-        max_q_per_req=q_len,
-        has_sinks=has_sinks,
-        sink_layout=sink_layout,
+    decl = _prepare(
+        paged_nvfp4.plan(
+            paged_nvfp4.Caps(
+                device=device,
+                num_q_heads=hq,
+                num_kv_heads=hkv,
+                head_dim_qk=d,
+                head_dim_vo=d,
+                page_size=page_size,
+                max_batch=1,
+                max_q_per_req=q_len,
+                has_sinks=has_sinks,
+                sink_layout=sink_layout,
+            )
+        ),
+        device,
     )
-    decl = _prepare_plan(caps)
+    writer = _prepare_kv_writer(hkv, d, page_size, device)
     k_cache, k_scales, v_cache, v_scales = _alloc_caches(1, page_size, hkv, d, device)
     k_raw = (torch.randn(q_len, hkv, d, device=device) * 0.5).to(torch.bfloat16)
     v_raw = (torch.randn(q_len, hkv, d, device=device) * 0.5).to(torch.bfloat16)
     slots = torch.arange(q_len, dtype=torch.int64, device=device)
-    paged_nvfp4.write_kv(
-        decl,
+    paged_kv_write.run(
+        writer,
         key=k_raw,
         value=v_raw,
         k_cache=k_cache,
@@ -785,6 +1038,7 @@ def test_paged_nvfp4_prefill_no_sink_and_neg_inf_sink_rel_l2(sink_mode):
     assert all_rel_l2.item() < 4e-2, f"all_rel_l2={all_rel_l2.item()}"
 
 
+@requires_sm120
 @torch.no_grad()
 def test_paged_nvfp4_prefill_high_magnitude_no_fp16_overflow():
     """Regression test: |K|, |V| up to 448.0 must never overflow prefill FP16 accumulators."""
@@ -792,18 +1046,22 @@ def test_paged_nvfp4_prefill_high_magnitude_no_fp16_overflow():
     torch.manual_seed(707)
     hq, hkv, d, page_size = 16, 8, 128, 128
     q_len, seq_len = 128, 256
-    caps = paged_nvfp4.Caps(
-        device=device,
-        mode="prefill",
-        num_q_heads=hq,
-        num_kv_heads=hkv,
-        head_dim_qk=d,
-        head_dim_vo=d,
-        page_size=page_size,
-        max_batch=1,
-        max_q_per_req=q_len,
+    decl = _prepare(
+        paged_nvfp4.plan(
+            paged_nvfp4.Caps(
+                device=device,
+                num_q_heads=hq,
+                num_kv_heads=hkv,
+                head_dim_qk=d,
+                head_dim_vo=d,
+                page_size=page_size,
+                max_batch=1,
+                max_q_per_req=q_len,
+            )
+        ),
+        device,
     )
-    decl = _prepare_plan(caps)
+    writer = _prepare_kv_writer(hkv, d, page_size, device)
     k_cache, k_scales, v_cache, v_scales = _alloc_caches(2, page_size, hkv, d, device)
     page_table = torch.tensor([[0, 1]], dtype=torch.int32, device=device)
     cache_seqlens = torch.tensor([seq_len], dtype=torch.int32, device=device)
@@ -815,8 +1073,8 @@ def test_paged_nvfp4_prefill_high_magnitude_no_fp16_overflow():
     v_uni = torch.full((seq_len, hkv, d), 448.0, dtype=torch.bfloat16, device=device)
     q_uni = torch.ones((q_len, hq, d), dtype=torch.bfloat16, device=device)
     out_uni = torch.empty_like(q_uni)
-    paged_nvfp4.write_kv(
-        decl,
+    paged_kv_write.run(
+        writer,
         key=k_uni,
         value=v_uni,
         k_cache=k_cache,
@@ -861,8 +1119,8 @@ def test_paged_nvfp4_prefill_high_magnitude_no_fp16_overflow():
     q_out = (torch.randn(q_len, hq, d, device=device) * 0.5).to(torch.bfloat16)
     q_out[:, :, :16] = 10.0
     out_out = torch.empty_like(q_out)
-    paged_nvfp4.write_kv(
-        decl,
+    paged_kv_write.run(
+        writer,
         key=k_out,
         value=v_out,
         k_cache=k_cache,
@@ -904,6 +1162,7 @@ def test_paged_nvfp4_prefill_high_magnitude_no_fp16_overflow():
     assert rel_out.item() < 8e-2, f"rel_out={rel_out.item()}"
 
 
+@requires_sm120
 @torch.no_grad()
 @pytest.mark.parametrize(
     "mode,hq,hkv,window_left,expect_unsplit_head_splits",
@@ -925,23 +1184,46 @@ def test_paged_nvfp4_gqa_geometries_and_unsplit_head_splits(
     seq_len = 320
     pages_per_req = (seq_len + page_size - 1) // page_size
     total_pages = batch * pages_per_req
-    caps = paged_nvfp4.Caps(
-        device=device,
-        mode=mode,
-        num_q_heads=hq,
-        num_kv_heads=hkv,
-        head_dim_qk=d,
-        head_dim_vo=d,
-        page_size=page_size,
-        max_batch=batch,
-        max_q_per_req=q_per_req,
-        window_left=window_left,
-    )
-    decl = _prepare_plan(caps)
-    if expect_unsplit_head_splits:
-        cfg = require_prepared(decl, "attention.paged_nvfp4").config
-        assert cfg.split_kv is False
-        assert cfg.head_splits > 1
+    writer = _prepare_kv_writer(hkv, d, page_size, device)
+    if mode == "decode":
+        decl = _prepare(
+            paged_decode.plan(
+                paged_decode.Caps(
+                    device=device,
+                    num_q_heads=hq,
+                    num_kv_heads=hkv,
+                    head_dim_qk=d,
+                    head_dim_vo=d,
+                    page_size=page_size,
+                    max_batch=batch,
+                    max_q_per_req=q_per_req,
+                    kv_dtype="nvfp4_4o6k",
+                    window_left=window_left,
+                )
+            ),
+            device,
+        )
+        if expect_unsplit_head_splits:
+            cfg = require_prepared(decl, "attention.paged_decode").config
+            assert cfg.split_kv is False
+            assert cfg.head_splits > 1
+    else:
+        decl = _prepare(
+            paged_nvfp4.plan(
+                paged_nvfp4.Caps(
+                    device=device,
+                    num_q_heads=hq,
+                    num_kv_heads=hkv,
+                    head_dim_qk=d,
+                    head_dim_vo=d,
+                    page_size=page_size,
+                    max_batch=batch,
+                    max_q_per_req=q_per_req,
+                    window_left=window_left,
+                )
+            ),
+            device,
+        )
     scratch = _alloc_scratch(decl, device)
     k_cache, k_scales, v_cache, v_scales = _alloc_caches(
         total_pages, page_size, hkv, d, device
@@ -958,8 +1240,8 @@ def test_paged_nvfp4_gqa_geometries_and_unsplit_head_splits(
             dtype=torch.int64,
             device=device,
         )
-        paged_nvfp4.write_kv(
-            decl,
+        paged_kv_write.run(
+            writer,
             key=k_raw,
             value=v_raw,
             k_cache=k_cache,
@@ -975,8 +1257,9 @@ def test_paged_nvfp4_gqa_geometries_and_unsplit_head_splits(
     cu_seqlens_q = torch.arange(
         0, total_q + 1, q_per_req, dtype=torch.int32, device=device
     )
-    paged_nvfp4.run(
-        paged_nvfp4.bind(
+    op = paged_decode if mode == "decode" else paged_nvfp4
+    op.run(
+        op.bind(
             decl,
             scratch=scratch,
             q=q,
@@ -1010,57 +1293,40 @@ def test_paged_nvfp4_gqa_geometries_and_unsplit_head_splits(
     )
 
 
+@requires_sm120
 def test_paged_nvfp4_validation_rejects_unsupported_and_mismatched_operands():
     device = torch.device("cuda")
-    # Unsupported query shapes / formats.
-    assert not paged_nvfp4.supports(
-        mode="decode",
-        kv_format="nvfp4",
-        num_q_heads=16,
-        num_kv_heads=8,
-        head_dim_qk=128,
-        head_dim_vo=128,
-        page_size=128,
+    decl = _prepare(
+        paged_decode.plan(
+            paged_decode.Caps(
+                device=device,
+                num_q_heads=16,
+                num_kv_heads=8,
+                head_dim_qk=128,
+                head_dim_vo=128,
+                page_size=128,
+                max_batch=2,
+                max_q_per_req=1,
+                kv_dtype="nvfp4_4o6k",
+            )
+        ),
+        device,
     )
-    assert not paged_nvfp4.supports(
-        mode="decode",
-        num_q_heads=16,
-        num_kv_heads=8,
-        head_dim_qk=64,
-        head_dim_vo=64,
-        page_size=128,
+    prefill_decl = _prepare(
+        paged_nvfp4.plan(
+            paged_nvfp4.Caps(
+                device=device,
+                num_q_heads=16,
+                num_kv_heads=8,
+                head_dim_qk=128,
+                head_dim_vo=128,
+                page_size=128,
+                max_batch=2,
+                max_q_per_req=64,
+            )
+        ),
+        device,
     )
-    assert not paged_nvfp4.supports(
-        mode="decode",
-        num_q_heads=16,
-        num_kv_heads=8,
-        head_dim_qk=128,
-        head_dim_vo=128,
-        page_size=128,
-        causal=False,
-    )
-    assert paged_nvfp4.supports(
-        mode="decode",
-        kv_format="nvfp4_4o6k",
-        num_q_heads=16,
-        num_kv_heads=8,
-        head_dim_qk=128,
-        head_dim_vo=128,
-        page_size=128,
-    )
-
-    caps = paged_nvfp4.Caps(
-        device=device,
-        mode="decode",
-        num_q_heads=16,
-        num_kv_heads=8,
-        head_dim_qk=128,
-        head_dim_vo=128,
-        page_size=128,
-        max_batch=2,
-        max_q_per_req=1,
-    )
-    decl = _prepare_plan(caps)
     scratch = _alloc_scratch(decl, device)
     k_cache, k_scales, v_cache, v_scales = _alloc_caches(2, 128, 8, 128, device)
     q = torch.zeros((2, 16, 128), dtype=torch.bfloat16, device=device)
@@ -1071,7 +1337,7 @@ def test_paged_nvfp4_validation_rejects_unsupported_and_mismatched_operands():
 
     # Mismatched page count between k_cache and v_cache.
     with pytest.raises(ValueError, match="page count"):
-        paged_nvfp4.bind(
+        paged_decode.bind(
             decl,
             scratch=scratch,
             q=q,
@@ -1086,8 +1352,8 @@ def test_paged_nvfp4_validation_rejects_unsupported_and_mismatched_operands():
         )
 
     # Unexpected optional sinks when has_sinks=False.
-    with pytest.raises(ValueError, match="attention_sink_bias"):
-        paged_nvfp4.bind(
+    with pytest.raises(ValueError, match="sinks"):
+        paged_decode.bind(
             decl,
             scratch=scratch,
             q=q,
@@ -1103,8 +1369,8 @@ def test_paged_nvfp4_validation_rejects_unsupported_and_mismatched_operands():
         )
 
     # Wrong write_kv dtype.
-    with pytest.raises(ValueError, match="bfloat16"):
-        paged_nvfp4.write_kv(
+    with pytest.raises(ValueError, match="BF16"):
+        paged_decode.write_kv(
             decl,
             key=torch.zeros((4, 8, 128), dtype=torch.float16, device=device),
             value=torch.zeros((4, 8, 128), dtype=torch.bfloat16, device=device),
@@ -1115,11 +1381,10 @@ def test_paged_nvfp4_validation_rejects_unsupported_and_mismatched_operands():
             slot_mapping=torch.arange(4, dtype=torch.int64, device=device),
         )
 
-    # total_q == 0 must be rejected in bind() (prevents grid_x == 0 launch failure).
+    # total_q == 0 must be rejected in prefill bind() (prevents grid_x == 0 launch failure).
     with pytest.raises(ValueError, match="total_q"):
         paged_nvfp4.bind(
-            decl,
-            scratch=scratch,
+            prefill_decl,
             q=torch.empty((0, 16, 128), dtype=torch.bfloat16, device=device),
             k_cache=k_cache,
             k_scales=k_scales,
@@ -1132,9 +1397,9 @@ def test_paged_nvfp4_validation_rejects_unsupported_and_mismatched_operands():
         )
 
     # Wrong cache/scale dtypes must raise ValueError before .view(torch.uint8).
-    bad_k_cache = torch.zeros((2, 128, 8, 32), dtype=torch.bfloat16, device=device)
+    bad_k_cache = torch.zeros((2, 128, 8, 64), dtype=torch.bfloat16, device=device)
     with pytest.raises(ValueError, match="k_cache"):
-        paged_nvfp4.bind(
+        paged_decode.bind(
             decl,
             scratch=scratch,
             q=q,
@@ -1149,7 +1414,7 @@ def test_paged_nvfp4_validation_rejects_unsupported_and_mismatched_operands():
         )
     bad_k_scales = torch.zeros((2, 128, 8, 4), dtype=torch.float16, device=device)
     with pytest.raises(ValueError, match="k_scales"):
-        paged_nvfp4.write_kv(
+        paged_decode.write_kv(
             decl,
             key=torch.zeros((4, 8, 128), dtype=torch.bfloat16, device=device),
             value=torch.zeros((4, 8, 128), dtype=torch.bfloat16, device=device),
@@ -1162,7 +1427,7 @@ def test_paged_nvfp4_validation_rejects_unsupported_and_mismatched_operands():
 
     # 0-D slot_mapping must raise ValueError instead of IndexError.
     with pytest.raises(ValueError, match="slot_mapping"):
-        paged_nvfp4.write_kv(
+        paged_decode.write_kv(
             decl,
             key=torch.zeros((4, 8, 128), dtype=torch.bfloat16, device=device),
             value=torch.zeros((4, 8, 128), dtype=torch.bfloat16, device=device),
@@ -1175,20 +1440,24 @@ def test_paged_nvfp4_validation_rejects_unsupported_and_mismatched_operands():
 
     # Out-of-contract per-request qo_len > max_q_per_req with num_row_groups > NCW
     # must exit cleanly on device rather than dividing by zero.
-    wide_caps = paged_nvfp4.Caps(
-        device=device,
-        mode="decode",
-        num_q_heads=64,
-        num_kv_heads=1,
-        head_dim_qk=128,
-        head_dim_vo=128,
-        page_size=128,
-        max_batch=5,
-        max_q_per_req=1,
-        window_left=255,
+    wide_decl = _prepare(
+        paged_decode.plan(
+            paged_decode.Caps(
+                device=device,
+                num_q_heads=64,
+                num_kv_heads=1,
+                head_dim_qk=128,
+                head_dim_vo=128,
+                page_size=128,
+                max_batch=5,
+                max_q_per_req=1,
+                kv_dtype="nvfp4_4o6k",
+                window_left=255,
+            )
+        ),
+        device,
     )
-    wide_decl = _prepare_plan(wide_caps)
-    wide_cfg = require_prepared(wide_decl, "attention.paged_nvfp4").config
+    wide_cfg = require_prepared(wide_decl, "attention.paged_decode").config
     assert wide_cfg.split_kv is False
     wide_scratch = _alloc_scratch(wide_decl, device)
     wkc, wks, wvc, wvs = _alloc_caches(2, 128, 1, 128, device)
@@ -1196,8 +1465,8 @@ def test_paged_nvfp4_validation_rejects_unsupported_and_mismatched_operands():
     wo = torch.full_like(wq, 2.5)
     # head_splits=4 -> sub_group=16, NCW=4. Request 0 claims qo_len=5
     # (packed_rows=80 -> num_row_groups=5 > NCW=4); remaining requests claim qo_len=0.
-    paged_nvfp4.run(
-        paged_nvfp4.bind(
+    paged_decode.run(
+        paged_decode.bind(
             wide_decl,
             scratch=wide_scratch,
             q=wq,
@@ -1215,47 +1484,3 @@ def test_paged_nvfp4_validation_rejects_unsupported_and_mismatched_operands():
     )
     torch.cuda.synchronize()
     assert torch.equal(wo, torch.full_like(wq, 2.5))
-
-
-def test_paged_nvfp4_materialize_recomputes_max_splits():
-    """Autotune head_splits sweeps recompute max_splits to avoid CTA oversubscription."""
-    from b12x.attention._shared._relative_constants import default_max_splits
-    from b12x.attention.paged_nvfp4._tuning import (
-        MAX_SPLITS,
-        PagedNVFP4Query,
-        TUNING,
-        _consumer_warps,
-        default_config,
-    )
-
-    query = PagedNVFP4Query(
-        mode="decode",
-        kv_format="nvfp4_4o6k",
-        num_q_heads=32,
-        num_kv_heads=4,
-        head_dim_qk=128,
-        head_dim_vo=128,
-        page_size=128,
-        max_batch=2,
-        max_q_per_req=1,
-        window_left=-1,
-        causal=True,
-        has_sinks=False,
-        sink_layout="head",
-        has_relative_bias=False,
-        has_factored_relative_bias=False,
-        sm_count=170,
-        autotune_effort="thorough",
-    )
-    base = default_config(query, None)
-    assert base.split_kv is True
-    assert base.head_splits == 1
-    swept = TUNING.materialize(query, None, {"head_splits": 4})
-    target_ctas = query.sm_count * (2 if _consumer_warps(query) == 4 else 1)
-    expected_splits = default_max_splits(
-        query.max_batch, query.num_kv_heads, target_ctas, MAX_SPLITS, head_splits=4
-    )
-    assert swept.head_splits == 4
-    assert swept.max_splits == expected_splits
-    assert swept.max_splits < base.max_splits
-

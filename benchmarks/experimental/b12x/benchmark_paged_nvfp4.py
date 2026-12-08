@@ -2,11 +2,11 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""Reproducible SM120/SM121 microbenchmark for b12x.attention.paged_nvfp4 vs FP8 baselines.
+"""Reproducible SM120/SM121 microbenchmark for b12x paged NVFP4 (nvfp4_4o6k) vs FP8 baselines.
 
 Reproduces all 17 rows (KV write, decode, and prefill/extend) comparing
-``b12x.attention.paged_nvfp4`` (``nvfp4_4o6k``) against ``paged_kv_write``,
-``paged_decode``, and ``paged`` FP8 baselines using multi-step CUDA graph replay:
+``nvfp4_4o6k`` (``paged_kv_write``, ``paged_decode``, and standalone
+``paged_nvfp4`` prefill) against FP8 baselines using multi-step CUDA graph replay:
 
     CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=1 \\
         python benchmarks/experimental/b12x/benchmark_paged_nvfp4.py
@@ -115,17 +115,14 @@ def bench_kv_write(device: torch.device, *, steps: int) -> None:
         device,
     )
     nv4_sess, nv4_plan = _prepare(
-        paged_nvfp4.plan(
-            paged_nvfp4.Caps(
+        paged_kv_write.plan(
+            paged_kv_write.Caps(
                 device=device,
-                mode="decode",
-                num_q_heads=16,
                 num_kv_heads=hkv,
-                head_dim_qk=HEAD_DIM,
-                head_dim_vo=HEAD_DIM,
+                head_dim_k=HEAD_DIM,
+                head_dim_v=HEAD_DIM,
                 page_size=PAGE_SIZE,
-                max_batch=1,
-                max_q_per_req=1,
+                kv_dtype="nvfp4_4o6k",
             )
         ),
         device,
@@ -162,7 +159,7 @@ def bench_kv_write(device: torch.device, *, steps: int) -> None:
             )
             nv4_us = (
                 _bench_graph_ms(
-                    lambda: paged_nvfp4.write_kv(
+                    lambda: paged_kv_write.run(
                         nv4_plan,
                         key=key,
                         value=val,
@@ -238,17 +235,16 @@ def bench_decode(device: torch.device, *, steps: int) -> None:
                 k_descale=one,
                 v_descale=one,
             )
-            fp8_ms = _bench_graph_ms(lambda: paged_decode.run(fp8_binding), steps=steps)
+            fp8_ms = _bench_graph_ms(lambda b=fp8_binding: paged_decode.run(b), steps=steps)
             del k_fp8, v_fp8, fp8_scratch, fp8_binding
         finally:
             fp8_sess.close()
         torch.cuda.empty_cache()
 
         nv4_sess, nv4_plan = _prepare(
-            paged_nvfp4.plan(
-                paged_nvfp4.Caps(
+            paged_decode.plan(
+                paged_decode.Caps(
                     device=device,
-                    mode="decode",
                     num_q_heads=hq,
                     num_kv_heads=hkv,
                     head_dim_qk=HEAD_DIM,
@@ -256,6 +252,7 @@ def bench_decode(device: torch.device, *, steps: int) -> None:
                     page_size=PAGE_SIZE,
                     max_batch=batch,
                     max_q_per_req=1,
+                    kv_dtype="nvfp4_4o6k",
                     has_sinks=True,
                     sink_layout="row",
                     has_relative_bias=True,
@@ -269,7 +266,7 @@ def bench_decode(device: torch.device, *, steps: int) -> None:
             ks_nv4 = torch.zeros((total_pages, PAGE_SIZE, hkv, HEAD_DIM // 16), dtype=torch.uint8, device=device)
             vs_nv4 = torch.zeros_like(ks_nv4)
             nv4_scratch = _alloc_scratch(nv4_plan, device)
-            nv4_binding = paged_nvfp4.bind(
+            nv4_binding = paged_decode.bind(
                 nv4_plan,
                 scratch=nv4_scratch,
                 q=q,
@@ -284,7 +281,7 @@ def bench_decode(device: torch.device, *, steps: int) -> None:
                 attention_sink_bias=sinks,
                 relative_attention_bias=rel,
             )
-            nv4_ms = _bench_graph_ms(lambda: paged_nvfp4.run(nv4_binding), steps=steps)
+            nv4_ms = _bench_graph_ms(lambda b=nv4_binding: paged_decode.run(b), steps=steps)
             bytes_read = 2 * batch * ctx * hkv * (HEAD_DIM // 2 + HEAD_DIM // 16)
             gbps = (bytes_read / (nv4_ms * 1e-3)) / 1e9
             del k_nv4, v_nv4, ks_nv4, vs_nv4, nv4_scratch, nv4_binding
@@ -380,7 +377,7 @@ def bench_prefill(device: torch.device, *, steps: int) -> None:
             fp8_sess.prepare((fp8_plan.request(name="fp8_ext", prepare_call=_fp8_prep),), autotune=False)
             fp8_scratch = _alloc_scratch(fp8_plan, device)
             fp8_binding = paged.bind(fp8_plan, scratch=fp8_scratch, **fp8_args, window_left=-1)
-            fp8_ms = _bench_graph_ms(lambda: paged.run(binding=fp8_binding), steps=steps)
+            fp8_ms = _bench_graph_ms(lambda b=fp8_binding: paged.run(binding=b), steps=steps)
             fp8_tf = flops / (fp8_ms * 1e-3) / 1e12
             del k_fp8, v_fp8, fp8_scratch, fp8_binding, fp8_plan
         finally:
@@ -391,7 +388,6 @@ def bench_prefill(device: torch.device, *, steps: int) -> None:
             paged_nvfp4.plan(
                 paged_nvfp4.Caps(
                     device=device,
-                    mode="prefill",
                     num_q_heads=hq,
                     num_kv_heads=hkv,
                     head_dim_qk=HEAD_DIM,
@@ -426,7 +422,7 @@ def bench_prefill(device: torch.device, *, steps: int) -> None:
                 relative_bias_factors=rf,
                 relative_bias_projection=rp,
             )
-            nv4_ms = _bench_graph_ms(lambda: paged_nvfp4.run(nv4_binding), steps=steps)
+            nv4_ms = _bench_graph_ms(lambda b=nv4_binding: paged_nvfp4.run(b), steps=steps)
             nv4_tf = flops / (nv4_ms * 1e-3) / 1e12
             del k_nv4, v_nv4, ks_nv4, vs_nv4, nv4_binding
         finally:

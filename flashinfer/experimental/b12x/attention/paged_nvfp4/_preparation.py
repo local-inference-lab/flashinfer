@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""Prepared lifecycle for SM120 paged NVFP4 (4-or-6 MAE K) attention and KV writes."""
+"""Prepared lifecycle for SM120 standalone paged NVFP4 FP8-MMA prefill."""
 
 from __future__ import annotations
 
@@ -27,32 +27,12 @@ from ._tuning import (
     TUNING,
     PagedNVFP4Config,
     PagedNVFP4Query,
-    _consumer_warps,
     validate_config,
     validate_query,
 )
 
-_DECODE_ID = "attention.paged_nvfp4.decode"
-_MERGE_ID = "attention.paged_nvfp4.merge"
 _PREFILL_ID = "attention.paged_nvfp4.prefill"
-_KV_WRITE_ID = "attention.paged_nvfp4.kv_write"
-_COMPILE_VERSION = 8
-
-_DECODE_OPERANDS = (
-    ("q", 3, cutlass.BFloat16, 16),
-    ("k_cache", 4, cutlass.Uint8, 16),
-    ("k_scales", 4, cutlass.Uint8, 8),
-    ("v_cache", 4, cutlass.Uint8, 16),
-    ("v_scales", 4, cutlass.Uint8, 8),
-    ("page_table", 2, cutlass.Int32, 4),
-    ("cache_seqlens", 1, cutlass.Int32, 4),
-    ("cu_seqlens_q", 1, cutlass.Int32, 4),
-    ("output", 3, cutlass.BFloat16, 16),
-    ("o_part", 4, cutlass.Float32, 16),
-    ("lse_part", 3, cutlass.Float32, 4),
-    ("sinks", "sinks", cutlass.Float32, 4),
-    ("relative_bias", 3, cutlass.BFloat16, 2),
-)
+_COMPILE_VERSION = 9
 
 _PREFILL_OPERANDS = (
     ("q", 3, cutlass.BFloat16, 16),
@@ -67,25 +47,6 @@ _PREFILL_OPERANDS = (
     ("sinks", "sinks", cutlass.Float32, 4),
     ("relative_bias_factors", 3, cutlass.BFloat16, 4),
     ("relative_bias_projection", 2, cutlass.BFloat16, 4),
-)
-
-_MERGE_OPERANDS = (
-    ("o_part", 4, cutlass.Float32, 16),
-    ("lse_part", 3, cutlass.Float32, 4),
-    ("cache_seqlens", 1, cutlass.Int32, 4),
-    ("cu_seqlens_q", 1, cutlass.Int32, 4),
-    ("output", 3, cutlass.BFloat16, 16),
-    ("sinks", "sinks", cutlass.Float32, 4),
-)
-
-_KV_WRITE_OPERANDS = (
-    ("key", 3, cutlass.BFloat16, 16),
-    ("value", 3, cutlass.BFloat16, 16),
-    ("k_cache", 4, cutlass.Uint8, 16),
-    ("k_scales", 4, cutlass.Uint8, 8),
-    ("v_cache", 4, cutlass.Uint8, 16),
-    ("v_scales", 4, cutlass.Uint8, 8),
-    ("slot_mapping", 1, cutlass.Int64, 8),
 )
 
 
@@ -170,45 +131,17 @@ def _slice_scratch(buf: torch.Tensor, spec: ScratchBufferSpec) -> torch.Tensor:
 
 def _compile_key(query: PagedNVFP4Query, config: PagedNVFP4Config) -> tuple:
     fields = {**TUNING.encode_query(query), **config.to_dict()}
-    fields["ncw"] = _consumer_warps(query)
     excluded = {
         "max_batch",
-        "sm_count",
-        "max_splits",
+        "max_q_per_req",
         "autotune_effort",
         "caller_owned_placeholders",
     }
-    if query.mode == "prefill":
-        excluded.add("max_q_per_req")
     return tuple(sorted((k, v) for k, v in fields.items() if k not in excluded))
-
-
-def _merge_key(query: PagedNVFP4Query, config: PagedNVFP4Config) -> tuple:
-    return (
-        query.num_q_heads,
-        query.max_q_per_req,
-        config.min_tiles_per_split,
-        config.stage_rows,
-        query.head_dim_vo,
-        query.window_left,
-        query.has_sinks,
-        query.sink_layout,
-    )
-
-
-def _kv_write_key(query: PagedNVFP4Query) -> tuple:
-    return (
-        query.num_kv_heads,
-        query.head_dim_qk,
-        query.head_dim_vo,
-        query.page_size,
-    )
 
 
 @program_cache(scope="preparation")
 def compile_paged_nvfp4(query_payload, config_payload, ordinal):
-    from ._decode_kernel import PagedDecodeMergeKernel, PagedNVFP4DecodeKernel
-    from ._kv_write import PagedNVFP4KVWriteKernel
     from ._prefill_kernel import PagedNVFP4PrefillKernel
 
     query = PagedNVFP4Query(**dict(query_payload))
@@ -216,27 +149,26 @@ def compile_paged_nvfp4(query_payload, config_payload, ordinal):
     validate_query(query)
     validate_config(query, config)
     key = _compile_key(query, config)
-    programs = {}
     with torch.cuda.device(ordinal):
         stream = current_cuda_stream()
-        if query.mode == "prefill":
-            args = [
-                _fake_operand(dt, _operand_rank(rank, query), align)
-                for _, rank, dt, align in _PREFILL_OPERANDS
-            ]
-            kernel = PagedNVFP4PrefillKernel(
-                group_size=query.group_size,
-                window_left=query.window_left,
-                has_sinks=query.has_sinks,
-                sink_layout=query.sink_layout,
-                stage_rows=config.stage_rows,
-                num_stages=config.num_stages,
-                head_dim_qk=query.head_dim_qk,
-                head_dim_vo=query.head_dim_vo,
-                page_size=query.page_size,
-                has_factored_relative_bias=query.has_factored_relative_bias,
-            )
-            programs["forward"] = b12x_compile(
+        args = [
+            _fake_operand(dt, _operand_rank(rank, query), align)
+            for _, rank, dt, align in _PREFILL_OPERANDS
+        ]
+        kernel = PagedNVFP4PrefillKernel(
+            group_size=query.group_size,
+            window_left=query.window_left,
+            has_sinks=query.has_sinks,
+            sink_layout=query.sink_layout,
+            stage_rows=config.stage_rows,
+            num_stages=config.num_stages,
+            head_dim_qk=query.head_dim_qk,
+            head_dim_vo=query.head_dim_vo,
+            page_size=query.page_size,
+            has_factored_relative_bias=query.has_factored_relative_bias,
+        )
+        return {
+            "forward": b12x_compile(
                 kernel,
                 *args,
                 Int32(1),
@@ -246,107 +178,15 @@ def compile_paged_nvfp4(query_payload, config_payload, ordinal):
                     _PREFILL_ID, _COMPILE_VERSION, key
                 ),
             )
-        else:
-            args = [
-                _fake_operand(dt, _operand_rank(rank, query), align)
-                for _, rank, dt, align in _DECODE_OPERANDS
-            ]
-            kernel = PagedNVFP4DecodeKernel(
-                group_size=query.group_size,
-                max_q_per_req=query.max_q_per_req,
-                window_left=query.window_left,
-                has_sinks=query.has_sinks,
-                split_kv=config.split_kv,
-                stage_rows=config.stage_rows,
-                num_stages=config.num_stages,
-                num_consumer_warps=_consumer_warps(query),
-                min_tiles_per_split=config.min_tiles_per_split,
-                head_dim_qk=query.head_dim_qk,
-                head_dim_vo=query.head_dim_vo,
-                page_size=query.page_size,
-                head_splits=config.head_splits,
-                has_relative_bias=query.has_relative_bias,
-                sink_layout=query.sink_layout,
-            )
-            programs["forward"] = b12x_compile(
-                kernel,
-                *args,
-                Float32(1.0),
-                stream,
-                compile_spec=KernelCompileSpec.from_key(
-                    _DECODE_ID, _COMPILE_VERSION, key
-                ),
-            )
-            if config.split_kv:
-                merge_args = [
-                    _fake_operand(dt, _operand_rank(rank, query), align)
-                    for _, rank, dt, align in _MERGE_OPERANDS
-                ]
-                heads_per_cta = next(h for h in (4, 2, 1) if query.num_q_heads % h == 0)
-                merge_kernel = PagedDecodeMergeKernel(
-                    num_q_heads=query.num_q_heads,
-                    max_q_per_req=query.max_q_per_req,
-                    min_tiles_per_split=config.min_tiles_per_split,
-                    stage_rows=config.stage_rows,
-                    head_dim_vo=query.head_dim_vo,
-                    window_left=query.window_left,
-                    heads_per_cta=heads_per_cta,
-                    has_sinks=query.has_sinks,
-                    sink_layout=query.sink_layout,
-                )
-                programs["merge"] = b12x_compile(
-                    merge_kernel,
-                    *merge_args,
-                    stream,
-                    compile_spec=KernelCompileSpec.from_key(
-                        _MERGE_ID, _COMPILE_VERSION, _merge_key(query, config)
-                    ),
-                )
-        write_args = [
-            _fake_operand(dt, rank, align) for _, rank, dt, align in _KV_WRITE_OPERANDS
-        ]
-        writer = PagedNVFP4KVWriteKernel(
-            num_kv_heads=query.num_kv_heads,
-            head_dim_k=query.head_dim_qk,
-            head_dim_v=query.head_dim_vo,
-            page_size=query.page_size,
-        )
-        programs["kv_write"] = b12x_compile(
-            writer,
-            *write_args,
-            Int32(1),
-            stream,
-            compile_spec=KernelCompileSpec.from_key(
-                _KV_WRITE_ID, _COMPILE_VERSION, _kv_write_key(query)
-            ),
-        )
-    return programs
+        }
 
 
 def scratch_specs(
     query: PagedNVFP4Query, config: PagedNVFP4Config, device
 ) -> tuple[ScratchBufferSpec, ...]:
+    del config
     specs: list[ScratchBufferSpec] = []
     heads = query.num_q_heads
-    if query.mode != "prefill" and (config.split_kv or query.caller_owned_placeholders):
-        rows = query.max_total_q if config.split_kv else 1
-        splits = config.max_splits if config.split_kv else 1
-        specs.append(
-            ScratchBufferSpec(
-                name="paged_nvfp4.o_part",
-                shape=(rows, heads, splits, query.head_dim_vo),
-                dtype=torch.float32,
-                device=device,
-            )
-        )
-        specs.append(
-            ScratchBufferSpec(
-                name="paged_nvfp4.lse_part",
-                shape=(rows, heads, splits),
-                dtype=torch.float32,
-                device=device,
-            )
-        )
     if query.caller_owned_placeholders:
         if not query.has_sinks:
             sink_shape = (1, heads) if query.sink_layout == "row" else (heads,)
@@ -358,7 +198,7 @@ def scratch_specs(
                     device=device,
                 )
             )
-        if query.mode == "prefill" and not query.has_factored_relative_bias:
+        if not query.has_factored_relative_bias:
             specs.append(
                 ScratchBufferSpec(
                     name="paged_nvfp4.dummy_rel_proj",
@@ -372,7 +212,7 @@ def scratch_specs(
 
 @dataclass(frozen=True)
 class Binding:
-    """Bound tensors for one prepared ``paged_nvfp4`` attention invocation."""
+    """Bound tensors for one prepared ``paged_nvfp4`` prefill invocation."""
 
     plan: Plan
     q: torch.Tensor
@@ -384,12 +224,9 @@ class Binding:
     page_table: torch.Tensor
     cache_seqlens: torch.Tensor
     cu_seqlens_q: torch.Tensor
-    o_part: torch.Tensor | None
-    lse_part: torch.Tensor | None
     sinks: torch.Tensor
-    relative_bias: torch.Tensor | None
-    relative_bias_factors: torch.Tensor | None
-    relative_bias_projection: torch.Tensor | None
+    relative_bias_factors: torch.Tensor
+    relative_bias_projection: torch.Tensor
     softmax_scale: float
 
 
@@ -399,8 +236,6 @@ class PreparedPagedNVFP4:
     config: PagedNVFP4Config
     device: torch.device
     programs: dict
-    dummy_o_part: torch.Tensor | None
-    dummy_lse_part: torch.Tensor | None
     dummy_sinks: torch.Tensor | None
     dummy_rel_proj: torch.Tensor | None
 
@@ -422,12 +257,11 @@ class PreparedPagedNVFP4:
         cache_seqlens: torch.Tensor,
         cu_seqlens_q: torch.Tensor,
         attention_sink_bias: torch.Tensor | None = None,
-        relative_attention_bias: torch.Tensor | None = None,
         relative_bias_factors: torch.Tensor | None = None,
         relative_bias_projection: torch.Tensor | None = None,
         softmax_scale: float | None = None,
     ) -> Binding:
-        query, cfg = self.query, self.config
+        query = self.query
         _validate_operand(
             "q", q, device=self.device, rank=3, align=16, dtype=torch.bfloat16
         )
@@ -533,8 +367,6 @@ class PreparedPagedNVFP4:
             spec.name: _slice_scratch(buf, spec)
             for spec, buf in zip(specs, buffers, strict=True)
         }
-        o_part = sliced.get("paged_nvfp4.o_part", self.dummy_o_part)
-        lse_part = sliced.get("paged_nvfp4.lse_part", self.dummy_lse_part)
 
         if query.has_sinks:
             if attention_sink_bias is None:
@@ -564,89 +396,50 @@ class PreparedPagedNVFP4:
                 )
             sinks = sliced.get("paged_nvfp4.dummy_sinks", self.dummy_sinks)
 
-        rel_bias = rel_fac = rel_proj = None
-        if query.mode == "prefill":
-            if relative_attention_bias is not None:
+        if query.has_factored_relative_bias:
+            if relative_bias_factors is None or relative_bias_projection is None:
                 raise ValueError(
-                    "prefill mode does not accept dense relative_attention_bias"
+                    "factored relative bias requires both factors and projection"
                 )
-            if query.has_factored_relative_bias:
-                if relative_bias_factors is None or relative_bias_projection is None:
-                    raise ValueError(
-                        "factored relative bias requires both factors and projection"
-                    )
-                _validate_operand(
-                    "relative_bias_factors",
-                    relative_bias_factors,
-                    device=self.device,
-                    rank=3,
-                    align=4,
-                    dtype=torch.bfloat16,
+            _validate_operand(
+                "relative_bias_factors",
+                relative_bias_factors,
+                device=self.device,
+                rank=3,
+                align=4,
+                dtype=torch.bfloat16,
+            )
+            _validate_operand(
+                "relative_bias_projection",
+                relative_bias_projection,
+                device=self.device,
+                rank=2,
+                align=4,
+                dtype=torch.bfloat16,
+            )
+            if tuple(relative_bias_factors.shape) != (
+                total_q,
+                query.num_q_heads,
+                REL_RANK,
+            ):
+                raise ValueError(
+                    f"relative_bias_factors shape mismatch: {tuple(relative_bias_factors.shape)}"
                 )
-                _validate_operand(
-                    "relative_bias_projection",
-                    relative_bias_projection,
-                    device=self.device,
-                    rank=2,
-                    align=4,
-                    dtype=torch.bfloat16,
+            if int(relative_bias_projection.shape[1]) != REL_RANK:
+                raise ValueError(
+                    f"relative_bias_projection rank {relative_bias_projection.shape[1]} != {REL_RANK}"
                 )
-                if tuple(relative_bias_factors.shape) != (
-                    total_q,
-                    query.num_q_heads,
-                    REL_RANK,
-                ):
-                    raise ValueError(
-                        f"relative_bias_factors shape mismatch: {tuple(relative_bias_factors.shape)}"
-                    )
-                if int(relative_bias_projection.shape[1]) != REL_RANK:
-                    raise ValueError(
-                        f"relative_bias_projection rank {relative_bias_projection.shape[1]} != {REL_RANK}"
-                    )
-                rel_fac, rel_proj = relative_bias_factors, relative_bias_projection
-            else:
-                if (
-                    relative_bias_factors is not None
-                    or relative_bias_projection is not None
-                ):
-                    raise ValueError(
-                        "factored relative bias passed to plan with has_factored_relative_bias=False"
-                    )
-                rel_fac = q
-                rel_proj = sliced.get("paged_nvfp4.dummy_rel_proj", self.dummy_rel_proj)
+            rel_fac, rel_proj = relative_bias_factors, relative_bias_projection
         else:
             if (
                 relative_bias_factors is not None
                 or relative_bias_projection is not None
             ):
                 raise ValueError(
-                    "decode/verify mode does not accept factored relative bias"
+                    "factored relative bias passed to plan with has_factored_relative_bias=False"
                 )
-            if query.has_relative_bias:
-                if relative_attention_bias is None:
-                    raise ValueError("plan requires relative_attention_bias")
-                _validate_operand(
-                    "relative_attention_bias",
-                    relative_attention_bias,
-                    device=self.device,
-                    rank=3,
-                    align=2,
-                    dtype=torch.bfloat16,
-                )
-                if tuple(relative_attention_bias.shape[:2]) != (
-                    total_q,
-                    query.num_q_heads,
-                ):
-                    raise ValueError(
-                        f"relative_attention_bias shape mismatch: {tuple(relative_attention_bias.shape)}"
-                    )
-                rel_bias = relative_attention_bias
-            else:
-                if relative_attention_bias is not None:
-                    raise ValueError(
-                        "relative_attention_bias passed to plan with has_relative_bias=False"
-                    )
-                rel_bias = q
+            rel_fac = q
+            rel_proj = sliced.get("paged_nvfp4.dummy_rel_proj", self.dummy_rel_proj)
 
         scale = (
             float(softmax_scale)
@@ -664,17 +457,16 @@ class PreparedPagedNVFP4:
             page_table=page_table,
             cache_seqlens=cache_seqlens,
             cu_seqlens_q=cu_seqlens_q,
-            o_part=o_part,
-            lse_part=lse_part,
             sinks=sinks,
-            relative_bias=rel_bias,
             relative_bias_factors=rel_fac,
             relative_bias_projection=rel_proj,
             softmax_scale=scale,
         )
 
     def run(self, binding: Binding) -> torch.Tensor:
-        query = self.query
+        max_q = min(int(binding.q.shape[0]), self.query.max_q_per_req)
+        if max_q <= 0:
+            return binding.output
         tensors = {
             "q": binding.q,
             "k_cache": binding.k_cache,
@@ -685,130 +477,18 @@ class PreparedPagedNVFP4:
             "cache_seqlens": binding.cache_seqlens,
             "cu_seqlens_q": binding.cu_seqlens_q,
             "output": binding.output,
-            "o_part": binding.o_part,
-            "lse_part": binding.lse_part,
             "sinks": binding.sinks,
-            "relative_bias": binding.relative_bias,
             "relative_bias_factors": binding.relative_bias_factors,
             "relative_bias_projection": binding.relative_bias_projection,
         }
         with torch.cuda.device(self.device):
             stream = current_cuda_stream()
-            if query.mode == "prefill":
-                max_q = min(int(binding.q.shape[0]), query.max_q_per_req)
-                if max_q <= 0:
-                    return binding.output
-                args = _pack_operands(_PREFILL_OPERANDS, tensors)
-                run_compiled(
-                    self.programs["forward"],
-                    (*args, Int32(max_q), Float32(binding.softmax_scale), stream),
-                )
-            else:
-                args = _pack_operands(_DECODE_OPERANDS, tensors)
-                run_compiled(
-                    self.programs["forward"],
-                    (*args, Float32(binding.softmax_scale), stream),
-                )
-                if self.config.split_kv:
-                    m_args = _pack_operands(_MERGE_OPERANDS, tensors)
-                    run_compiled(self.programs["merge"], (*m_args, stream))
-        return binding.output
-
-    def write_kv(
-        self,
-        *,
-        key: torch.Tensor,
-        value: torch.Tensor,
-        k_cache: torch.Tensor,
-        k_scales: torch.Tensor,
-        v_cache: torch.Tensor,
-        v_scales: torch.Tensor,
-        slot_mapping: torch.Tensor,
-    ) -> None:
-        query = self.query
-        _validate_operand(
-            "slot_mapping",
-            slot_mapping,
-            device=self.device,
-            rank=1,
-            align=8,
-            dtype=torch.int64,
-        )
-        _validate_operand(
-            "key", key, device=self.device, rank=3, align=16, dtype=torch.bfloat16
-        )
-        _validate_operand(
-            "value", value, device=self.device, rank=3, align=16, dtype=torch.bfloat16
-        )
-        k_u8 = _as_u8_operand("k_cache", k_cache, (torch.uint8,))
-        ks_u8 = _as_u8_operand(
-            "k_scales", k_scales, (torch.uint8, torch.float8_e4m3fn)
-        )
-        v_u8 = _as_u8_operand("v_cache", v_cache, (torch.uint8,))
-        vs_u8 = _as_u8_operand(
-            "v_scales", v_scales, (torch.uint8, torch.float8_e4m3fn)
-        )
-        _validate_operand("k_cache", k_u8, device=self.device, rank=4, align=16)
-        _validate_operand("k_scales", ks_u8, device=self.device, rank=4, align=8)
-        _validate_operand("v_cache", v_u8, device=self.device, rank=4, align=16)
-        _validate_operand("v_scales", vs_u8, device=self.device, rank=4, align=8)
-        num_tokens = int(slot_mapping.shape[0])
-        if int(key.shape[0]) < num_tokens or int(value.shape[0]) < num_tokens:
-            raise ValueError("key and value must have at least len(slot_mapping) rows")
-        if tuple(key.shape[1:]) != (query.num_kv_heads, query.head_dim_qk):
-            raise ValueError(f"key shape mismatch: {tuple(key.shape)}")
-        if tuple(value.shape[1:]) != (query.num_kv_heads, query.head_dim_vo):
-            raise ValueError(f"value shape mismatch: {tuple(value.shape)}")
-        pages = int(k_u8.shape[0])
-        if (
-            int(ks_u8.shape[0]) != pages
-            or int(v_u8.shape[0]) != pages
-            or int(vs_u8.shape[0]) != pages
-        ):
-            raise ValueError(
-                "k_cache, k_scales, v_cache, and v_scales must have identical page counts"
-            )
-        if tuple(k_u8.shape[1:]) != (
-            query.page_size,
-            query.num_kv_heads,
-            query.head_dim_qk // 2,
-        ):
-            raise ValueError(f"k_cache shape mismatch: {tuple(k_u8.shape)}")
-        if tuple(ks_u8.shape[1:]) != (
-            query.page_size,
-            query.num_kv_heads,
-            query.head_dim_qk // 16,
-        ):
-            raise ValueError(f"k_scales shape mismatch: {tuple(ks_u8.shape)}")
-        if tuple(v_u8.shape[1:]) != (
-            query.page_size,
-            query.num_kv_heads,
-            query.head_dim_vo // 2,
-        ):
-            raise ValueError(f"v_cache shape mismatch: {tuple(v_u8.shape)}")
-        if tuple(vs_u8.shape[1:]) != (
-            query.page_size,
-            query.num_kv_heads,
-            query.head_dim_vo // 16,
-        ):
-            raise ValueError(f"v_scales shape mismatch: {tuple(vs_u8.shape)}")
-        if num_tokens == 0:
-            return
-        tensors = {
-            "key": key,
-            "value": value,
-            "k_cache": k_u8,
-            "k_scales": ks_u8,
-            "v_cache": v_u8,
-            "v_scales": vs_u8,
-            "slot_mapping": slot_mapping,
-        }
-        args = _pack_operands(_KV_WRITE_OPERANDS, tensors)
-        with torch.cuda.device(self.device):
+            args = _pack_operands(_PREFILL_OPERANDS, tensors)
             run_compiled(
-                self.programs["kv_write"],
-                (*args, Int32(num_tokens), current_cuda_stream()),
+                self.programs["forward"],
+                (*args, Int32(max_q), Float32(binding.softmax_scale), stream),
             )
+        return binding.output
 
 
 def make_plan(caps, *, invocation=None, override=None) -> Plan:
@@ -821,9 +501,7 @@ def make_plan(caps, *, invocation=None, override=None) -> Plan:
     device = torch.device(caps.device)
     if device.type == "cuda" and device.index is None:
         device = torch.device("cuda", torch.cuda.current_device())
-    sm_count = torch.cuda.get_device_properties(device).multi_processor_count
     query = PagedNVFP4Query(
-        mode=caps.mode,
         kv_format=caps.kv_format,
         num_q_heads=int(caps.num_q_heads),
         num_kv_heads=int(caps.num_kv_heads),
@@ -836,9 +514,7 @@ def make_plan(caps, *, invocation=None, override=None) -> Plan:
         causal=bool(caps.causal),
         has_sinks=bool(caps.has_sinks),
         sink_layout=caps.sink_layout,
-        has_relative_bias=bool(caps.has_relative_bias),
         has_factored_relative_bias=bool(caps.has_factored_relative_bias),
-        sm_count=int(sm_count),
         caller_owned_placeholders=bool(caps.caller_owned_placeholders),
     )
     validate_query(query)
@@ -866,22 +542,8 @@ def make_plan(caps, *, invocation=None, override=None) -> Plan:
         load_programs(programs)
         dev = torch.device("cuda", detected.ordinal)
         if query.caller_owned_placeholders:
-            d_o = d_lse = d_sinks = d_rel_proj = None
+            d_sinks = d_rel_proj = None
         else:
-            d_o = (
-                torch.empty(
-                    (1, query.num_q_heads, 1, query.head_dim_vo),
-                    dtype=torch.float32,
-                    device=dev,
-                )
-                if query.mode != "prefill" and not cfg.split_kv
-                else None
-            )
-            d_lse = (
-                torch.empty((1, query.num_q_heads, 1), dtype=torch.float32, device=dev)
-                if query.mode != "prefill" and not cfg.split_kv
-                else None
-            )
             s_shape = (
                 (1, query.num_q_heads)
                 if query.sink_layout == "row"
@@ -894,7 +556,7 @@ def make_plan(caps, *, invocation=None, override=None) -> Plan:
             )
             d_rel_proj = (
                 torch.zeros((1, REL_RANK), dtype=torch.bfloat16, device=dev)
-                if query.mode == "prefill" and not query.has_factored_relative_bias
+                if not query.has_factored_relative_bias
                 else None
             )
         state = PreparedPagedNVFP4(
@@ -902,8 +564,6 @@ def make_plan(caps, *, invocation=None, override=None) -> Plan:
             config=cfg,
             device=dev,
             programs=programs,
-            dummy_o_part=d_o,
-            dummy_lse_part=d_lse,
             dummy_sinks=d_sinks,
             dummy_rel_proj=d_rel_proj,
         )

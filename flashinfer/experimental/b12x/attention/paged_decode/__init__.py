@@ -53,7 +53,7 @@ META = OpMeta(
         "supports",
         "write_kv",
     ),
-    dtypes=("bf16", "fp8_e4m3"),
+    dtypes=("bf16", "fp8_e4m3", "nvfp4_4o6k"),
     provenance=Provenance(
         repo="https://github.com/local-inference-lab/b12x",
         commit="8a99d639",
@@ -63,8 +63,9 @@ META = OpMeta(
     since="1.3.0",
     notes=(
         "Built from b12x.attention.paged's TMA and MMA primitives; tested against "
-        "paged.reference for 192/128 GQA16/GQA8, windows, sinks, FP8 KV, "
-        "non-causal windows, ragged verify and CUDA-graph replay."
+        "paged.reference for 192/128 GQA16/GQA8, windows, sinks, FP8 and "
+        "NVFP4 (4-or-6 MAE K) KV, non-causal windows, ragged verify and "
+        "CUDA-graph replay."
     ),
 )
 

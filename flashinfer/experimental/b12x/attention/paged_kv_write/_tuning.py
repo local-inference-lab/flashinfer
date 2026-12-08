@@ -25,9 +25,11 @@ class PagedKVWriteQuery:
             )
         ):
             raise ValueError("paged KV dimensions must be positive Int32 integers")
-        if self.kv_dtype not in ("bfloat16", "float8_e4m3fn"):
-            raise ValueError("paged KV writes require BF16 or FP8 E4M3 caches")
-        vector = 16 if self.kv_dtype == "float8_e4m3fn" else 8
+        if self.kv_dtype not in ("bfloat16", "float8_e4m3fn", "nvfp4_4o6k"):
+            raise ValueError(
+                "paged KV writes require BF16, FP8 E4M3, or nvfp4_4o6k caches"
+            )
+        vector = 16 if self.kv_dtype in ("float8_e4m3fn", "nvfp4_4o6k") else 8
         if self.head_dim_k % vector or self.head_dim_v % vector:
             raise ValueError(f"paged KV head dimensions must be multiples of {vector}")
         if self.num_kv_heads * (self.head_dim_k + self.head_dim_v) >= 2**31:

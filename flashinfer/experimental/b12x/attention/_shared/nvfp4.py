@@ -34,22 +34,6 @@ def kv_stage_sizes(
     return kd, ks, vd, vs, kd + ks + vd + vs
 
 
-def make_kv_shared_storage_cls(num_stages: int, payload_bytes: int):
-    """Build the ``cute.struct`` shared-memory layout for producer/consumer KV staging."""
-
-    class SharedStorage:
-        pass
-
-    SharedStorage.__annotations__ = {
-        "full": cute.struct.MemRange[cutlass.Int64, num_stages],
-        "empty": cute.struct.MemRange[cutlass.Int64, num_stages],
-        "payload": cute.struct.Align[
-            cute.struct.MemRange[cutlass.Uint8, payload_bytes], 16
-        ],
-    }
-    return cute.struct(SharedStorage)
-
-
 @dsl_user_op
 def _cvt_e2m1x2_to_bf16x2_sm120(
     packed_u8_in_u32: Uint32, *, loc=None, ip=None

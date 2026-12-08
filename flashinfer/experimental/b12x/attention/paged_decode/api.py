@@ -42,7 +42,7 @@ class Caps:
     page_size: int
     max_batch: int
     max_q_per_req: int = 8
-    kv_dtype: torch.dtype = torch.bfloat16
+    kv_dtype: torch.dtype | str = torch.bfloat16
     window_left: int = -1
     causal: bool = True
     has_sinks: bool = False
@@ -74,6 +74,8 @@ def bind(
     attention_sink_bias: torch.Tensor | None = None,
     k_descale: torch.Tensor | None = None,
     v_descale: torch.Tensor | None = None,
+    k_scales: torch.Tensor | None = None,
+    v_scales: torch.Tensor | None = None,
     relative_attention_bias: torch.Tensor | None = None,
     tail_k_cache: torch.Tensor | None = None,
     tail_v_cache: torch.Tensor | None = None,
@@ -83,7 +85,9 @@ def bind(
 
     Shapes: ``q [T, Hq, Dqk]`` (may be a strided view), ``output [T, Hq, Dvo]``,
     ``k_cache [pages, page_size, Hkv, Dqk]`` and ``v_cache [pages, page_size,
-    Hkv, Dvo]`` views, ``page_table [B, W]``,
+    Hkv, Dvo]`` views (or packed uint8 ``[..., Dqk // 2]`` / ``[..., Dvo // 2]``
+    paired with ``k_scales``/``v_scales`` ``[..., Dqk // 16]`` / ``[..., Dvo // 16]``
+    uint8/float8_e4m3fn for ``kv_dtype="nvfp4_4o6k"``), ``page_table [B, W]``,
     ``cache_seqlens [B]`` (KV length including the new rows), ``cu_seqlens_q
     [B + 1]``; FP8 caches take float32 ``k_descale``/``v_descale`` of shape
     ``[1]``, ``[B]`` or ``[B, Hkv]`` per ``Caps.descale_layout``.  ``scratch`` is the
@@ -111,11 +115,12 @@ def bind(
     attention reads both sources without modifying either cache.
 
     All tensors must be on the plan's device with unit inner strides.  Q and
-    cache addresses and outer strides must be 16-byte aligned.  Cache outer
-    strides must be positive, and each page stride must be divisible by the
-    selected stage-row count times ``cache.stride(1)``.  Both caches must have the
-    same page count.  Split scratch must be contiguous; output and the FP32
-    output partial buffer require 16-byte aligned addresses.
+    cache addresses and outer strides must be 16-byte aligned (NVFP4 scale
+    tensors require 8-byte alignment).  Cache outer strides must be positive,
+    and for BF16/FP8 each page stride must be divisible by the selected
+    stage-row count times ``cache.stride(1)``.  Both caches must have the same
+    page count.  Split scratch must be contiguous; output and the FP32 output
+    partial buffer require 16-byte aligned addresses.
     """
     state = require_prepared(plan, _COMPONENT, q.device)
     return state.bind(
@@ -131,6 +136,8 @@ def bind(
         attention_sink_bias=attention_sink_bias,
         k_descale=k_descale,
         v_descale=v_descale,
+        k_scales=k_scales,
+        v_scales=v_scales,
         relative_attention_bias=relative_attention_bias,
         tail_k_cache=tail_k_cache,
         tail_v_cache=tail_v_cache,
@@ -155,6 +162,8 @@ def write_kv(
     slot_mapping: torch.Tensor,
     k_scale: torch.Tensor | None = None,
     v_scale: torch.Tensor | None = None,
+    k_scales: torch.Tensor | None = None,
+    v_scales: torch.Tensor | None = None,
     dummy_scale: torch.Tensor | None = None,
 ) -> None:
     """Append new K/V rows to the layer family's paged caches.
@@ -163,7 +172,9 @@ def write_kv(
     allowed); ``k_cache``/``v_cache`` are the same views ``bind`` takes;
     ``slot_mapping [T]`` is int64 ``page * page_size + offset`` with negative
     entries skipped (padded rows).  FP8 caches store ``e4m3(x / scale)`` with
-    float32 ``k_scale``/``v_scale`` of one element.  Capture-safe.
+    float32 ``k_scale``/``v_scale`` of one element.  ``kv_dtype="nvfp4_4o6k"``
+    caches store block-16 NVFP4 (4-or-6 MAE K, max/6 V) into ``k_cache``/
+    ``v_cache`` and E4M3 scales into ``k_scales``/``v_scales``.  Capture-safe.
     """
     require_prepared(plan, _COMPONENT, key.device).write_kv(
         key=key,
@@ -173,6 +184,8 @@ def write_kv(
         slot_mapping=slot_mapping,
         k_scale=k_scale,
         v_scale=v_scale,
+        k_scales=k_scales,
+        v_scales=v_scales,
         dummy_scale=dummy_scale,
     )
 
@@ -188,7 +201,7 @@ def supports(
     head_dim_qk: int,
     head_dim_vo: int,
     page_size: int,
-    kv_dtype: torch.dtype = torch.bfloat16,
+    kv_dtype: torch.dtype | str = torch.bfloat16,
     max_q_per_req: int = 8,
     window_left: int = -1,
     causal: bool = True,
