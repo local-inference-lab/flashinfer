@@ -504,9 +504,7 @@ def _exact_overflow_fallback(
                 s_hist0[warp] = val_w
             cute.arch.sync_threads()
             if tx < Int32(32):
-                orig_w = (
-                    Int32(s_hist0[tx]) if tx < Int32(threads // 32) else Int32(0)
-                )
+                orig_w = Int32(s_hist0[tx]) if tx < Int32(threads // 32) else Int32(0)
                 scan_w = orig_w
                 for sh in cutlass.range_constexpr(5):
                     dist = Int32(1 << sh)
@@ -1436,9 +1434,7 @@ class DSATiledTopkKernel:
                                 i = i + Int32(_THREADS_PER_CTA)
 
                             cute.arch.sync_threads()
-                            if cutlass.const_expr(
-                                self.stable_ties and round_idx == 3
-                            ):
+                            if cutlass.const_expr(self.stable_ties and round_idx == 3):
                                 tie_count = cutlass.min(
                                     _smem_ld(ni0, Int32(0)),
                                     Int32(smem_candidate_capacity),
@@ -1453,6 +1449,9 @@ class DSATiledTopkKernel:
                                             )
                                             ti = ti + Int32(_THREADS_PER_CTA)
                                     else:
+                                        # Pairwise rank comparison in SMEM; bounded by
+                                        # smem_candidate_capacity (1024 for topk<=512,
+                                        # 8192 for topk=2048) before overflow fallback.
                                         ti = Int32(tx)
                                         while ti < tie_count:
                                             my_idx = Int32(s_cand0[ti])
@@ -1463,9 +1462,9 @@ class DSATiledTopkKernel:
                                                     rank = rank + Int32(1)
                                                 j = j + Int32(1)
                                             if rank < rem_ties:
-                                                s_out[
-                                                    topk_static - rem_ties + rank
-                                                ] = my_idx
+                                                s_out[topk_static - rem_ties + rank] = (
+                                                    my_idx
+                                                )
                                             ti = ti + Int32(_THREADS_PER_CTA)
                                 cute.arch.sync_threads()
 
@@ -2129,27 +2128,13 @@ def run_row_topk(
         max_ctas,
         current_cuda_stream(),
     )
-    if stable_ties and not skip_negative_lengths:
+    if skip_negative_lengths or stable_ties:
         launcher_key = (
             "row",
             bool(output_gather_table is not None),
             bool(write_values),
-            "stable_ties",
-        )
-    elif skip_negative_lengths and stable_ties:
-        launcher_key = (
-            "row",
-            bool(output_gather_table is not None),
-            bool(write_values),
-            True,
-            True,
-        )
-    elif skip_negative_lengths:
-        launcher_key = (
-            "row",
-            bool(output_gather_table is not None),
-            bool(write_values),
-            True,
+            bool(skip_negative_lengths),
+            bool(stable_ties),
         )
     else:
         launcher_key = (

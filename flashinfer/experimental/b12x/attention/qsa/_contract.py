@@ -19,7 +19,6 @@ from ..._lib.compile_plan import (
 )
 from ..._lib.compile_pool import CompileJob
 from ..._lib.scratch import ScratchBufferSpec, scratch_buffer_spec, scratch_tensor
-from ..._lib.utils.device import get_active_sm_count
 from ...preparation.types import (
     FrozenMapping,
     MemoryRequirements,
@@ -43,6 +42,22 @@ _SCORE_WORKSPACE_LIMIT_BYTES = 128 * 1024 * 1024
 _MIN_TOPK_WORKSPACE_BYTES = 1024 * 1024
 _STABLE_TOPK_BLOCK = 512
 _MAX_SCORE_CHUNK_GROUPS = 65536
+_STRIPE_CHUNK0_ROWS = 288
+
+
+def _supports_chunk0_stripe(
+    *,
+    group_offset: int,
+    dcp_size: int,
+    chunk_rows: int,
+    group_count: int,
+) -> bool:
+    return (
+        int(group_offset) == 0
+        and int(dcp_size) == 1
+        and int(chunk_rows) >= 2048
+        and int(group_count) >= 4096
+    )
 
 
 def _align_up(value: int, alignment: int = _ALIGN_BYTES) -> int:
@@ -2642,7 +2657,10 @@ def _qsa_decode_impl(
         dtype=torch.float32,
     )
     from ._kernels import (
+        _resolve_sm_count,
+        launch_commit_raw_ring,
         launch_compress_completed_groups,
+        launch_copy_stable_topk,
         launch_expand_global_selected_groups,
         launch_expand_selected_groups,
         launch_prepare_index_query,
@@ -2650,7 +2668,6 @@ def _qsa_decode_impl(
         launch_stabilize_topk,
         launch_stage_topk_carry,
         launch_topk_groups,
-        launch_commit_raw_ring,
     )
 
     # Completion consumes the old ring before the current suffix can wrap it.
@@ -2694,7 +2711,7 @@ def _qsa_decode_impl(
 
     from ._sparse_gqa import launch_sparse_paged_gqa
 
-    sm_count = max(1, int(get_active_sm_count(scores.device)))
+    sm_count = _resolve_sm_count(scores.device, None)
 
     for row_offset in range(0, rows, work_rows):
         chunk_rows = min(work_rows, rows - row_offset)
@@ -2745,19 +2762,20 @@ def _qsa_decode_impl(
                     sm_count=sm_count,
                     _prepared=None if programs is None else programs.support,
                 )
-            stripe_chunk0_stable = (
-                group_offset == 0
-                and bool(groups_only)
-                and int(caps.dcp_size) == 1
-                and chunk_rows >= 2048
-                and int(group_count) >= 4096
+            chunk0_stripe_eligible = _supports_chunk0_stripe(
+                group_offset=group_offset,
+                dcp_size=int(caps.dcp_size),
+                chunk_rows=chunk_rows,
+                group_count=group_count,
             )
+            stripe_chunk0_stable = bool(groups_only) and chunk0_stripe_eligible
             if stripe_chunk0_stable:
                 # L2-striped chunk-0 scoring + stable-tie TopK: keep chunk_scores[:nr]
-                # L2-resident across score and top-k and avoid the separate stabilize pass.
-                stripe_rows = 288
-                for s0 in range(0, chunk_rows, stripe_rows):
-                    s1 = min(s0 + stripe_rows, chunk_rows)
+                # L2-resident across score and top-k, avoid StableSelectionKernel's
+                # full-row re-scan, and sort each stripe's compact winners into
+                # canonical descending (score, -group_id) order while still hot in L2.
+                for s0 in range(0, chunk_rows, _STRIPE_CHUNK0_ROWS):
+                    s1 = min(s0 + _STRIPE_CHUNK0_ROWS, chunk_rows)
                     sr = slice(s0, s1)
                     nr = s1 - s0
                     launch_score_representatives_tiled(
@@ -2781,11 +2799,21 @@ def _qsa_decode_impl(
                     launch_topk_groups(
                         scores=chunk_scores[:nr],
                         eligible_counts=chunk_merge_lengths[sr],
-                        topk_values=chunk_topk_values[sr],
-                        topk_group_ids=chunk_topk_ids[sr],
+                        topk_values=chunk_stable_values[:nr],
+                        topk_group_ids=chunk_stable_ids[:nr],
                         group_budget=group_budget,
                         skip_negative_lengths=False,
                         stable_ties=True,
+                        sm_count=sm_count,
+                        _prepared=None if programs is None else programs.support,
+                    )
+                    launch_copy_stable_topk(
+                        stable_values=chunk_stable_values[:nr],
+                        stable_ids=chunk_stable_ids[:nr],
+                        topk_values=chunk_topk_values[sr],
+                        topk_group_ids=chunk_topk_ids[sr],
+                        merge_lengths=chunk_merge_lengths[sr],
+                        group_budget=group_budget,
                         sm_count=sm_count,
                         _prepared=None if programs is None else programs.support,
                     )
@@ -2820,20 +2848,14 @@ def _qsa_decode_impl(
                     sm_count=sm_count,
                     _prepared=None if programs is None else programs.support,
                 )
-                if (
-                    compile_only_launches_enabled()
-                    and group_offset == 0
-                    and int(caps.dcp_size) == 1
-                    and chunk_rows >= 2048
-                    and int(group_count) >= 4096
-                ):
+                if compile_only_launches_enabled() and chunk0_stripe_eligible:
                     # Also pre-compile the stable_ties=True row_topk carrier used by
                     # L2-striped groups_only=True execution under frozen sessions.
                     launch_topk_groups(
-                        scores=chunk_scores[:288],
-                        eligible_counts=chunk_merge_lengths[:288],
-                        topk_values=chunk_topk_values[:288],
-                        topk_group_ids=chunk_topk_ids[:288],
+                        scores=chunk_scores[:_STRIPE_CHUNK0_ROWS],
+                        eligible_counts=chunk_merge_lengths[:_STRIPE_CHUNK0_ROWS],
+                        topk_values=chunk_stable_values[:_STRIPE_CHUNK0_ROWS],
+                        topk_group_ids=chunk_stable_ids[:_STRIPE_CHUNK0_ROWS],
                         group_budget=group_budget,
                         skip_negative_lengths=False,
                         stable_ties=True,

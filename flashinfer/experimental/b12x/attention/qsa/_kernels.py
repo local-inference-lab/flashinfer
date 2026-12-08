@@ -831,6 +831,10 @@ def _slice_has_gt(ptr, row_lo, row_hi, threshold, other, BLOCK_K: tl.constexpr):
     return has_work
 
 
+def _resolve_sm_count(device: torch.device, sm_count: int | None) -> int:
+    return max(1, int(get_active_sm_count(device) if sm_count is None else sm_count))
+
+
 def _persistent_grid_x(rows: int, sm_count: int, *, min_ctas: int = 0) -> int:
     return min(int(rows), max(int(min_ctas), 4 * max(1, int(sm_count))))
 
@@ -887,13 +891,10 @@ def _remap_topk_group_ids_kernel(
     BLOCK_K: tl.constexpr,
 ):
     row = tl.program_id(0)
-    merge_len = tl.load(merge_lengths + row)
-    if merge_len < 0:
-        return
     columns = tl.arange(0, BLOCK_K)
     eligible = tl.load(eligible_counts + row)
     carry_count = tl.minimum(tl.minimum(eligible, GROUP_OFFSET), GROUP_BUDGET)
-    output_count = tl.minimum(merge_len, GROUP_BUDGET)
+    output_count = tl.minimum(tl.load(merge_lengths + row), GROUP_BUDGET)
     local = tl.load(
         local_ids + row * GROUP_BUDGET + columns,
         mask=columns < GROUP_BUDGET,
@@ -1128,6 +1129,10 @@ def _support_kernel_key(kernel: object, constexprs: Mapping[str, object]) -> str
         )
     if "GROUP_OFFSET" in constexprs:
         key = f"{key}/offset-{int(constexprs['GROUP_OFFSET'])}"
+    if "REUSE_ELIGIBLE" in constexprs:
+        key = f"{key}/reuse-{int(bool(constexprs['REUSE_ELIGIBLE']))}"
+    if "SKIP_EMPTY_MERGE" in constexprs:
+        key = f"{key}/skip-{int(bool(constexprs['SKIP_EMPTY_MERGE']))}"
     return key
 
 
@@ -1457,16 +1462,7 @@ def launch_score_representatives_tiled(
     rows = int(prepared_query.shape[0])
     bounded_grid = int(group_offset) != 0 and bool(reuse_eligible)
     resolved_sm_count = (
-        max(
-            1,
-            int(
-                get_active_sm_count(prepared_query.device)
-                if sm_count is None
-                else sm_count
-            ),
-        )
-        if bounded_grid
-        else 0
+        _resolve_sm_count(prepared_query.device, sm_count) if bounded_grid else 0
     )
     context = _support_launch_context.get()
     # Preparation compiles every configuration: one plan serves both decode
@@ -1540,9 +1536,7 @@ def launch_stage_topk_carry(
     if rows <= 128:
         grid_x = rows
     else:
-        resolved_sm_count = max(
-            1, int(get_active_sm_count(scores.device) if sm_count is None else sm_count)
-        )
+        resolved_sm_count = _resolve_sm_count(scores.device, sm_count)
         grid_x = _persistent_grid_x(rows, resolved_sm_count, min_ctas=128)
     _launch_triton(
         _stage_topk_carry_kernel,
@@ -1622,6 +1616,34 @@ def launch_remap_topk_group_ids(
     )
 
 
+def launch_copy_stable_topk(
+    *,
+    stable_values: torch.Tensor,
+    stable_ids: torch.Tensor,
+    topk_values: torch.Tensor,
+    topk_group_ids: torch.Tensor,
+    merge_lengths: torch.Tensor,
+    group_budget: int,
+    sm_count: int | None = None,
+) -> None:
+    """Sort each active row's top-k pairs into canonical descending (score, -group_id) order."""
+    rows = int(stable_values.shape[0])
+    resolved_sm_count = _resolve_sm_count(stable_values.device, sm_count)
+    _launch_triton(
+        _copy_stable_topk_kernel,
+        (_persistent_grid_x(rows, resolved_sm_count, min_ctas=128),),
+        stable_values,
+        stable_ids,
+        topk_values,
+        topk_group_ids,
+        merge_lengths,
+        rows,
+        GROUP_BUDGET=int(group_budget),
+        BLOCK_K=triton.next_power_of_2(int(group_budget)),
+        num_warps=8,
+    )
+
+
 def launch_stabilize_topk(
     *,
     scores: torch.Tensor,
@@ -1642,17 +1664,13 @@ def launch_stabilize_topk(
     sm_count: int | None = None,
 ) -> None:
     """Make threshold ties exact and stable by retaining lower group IDs."""
-    rows = int(scores.shape[0])
-    block_k = triton.next_power_of_2(int(group_budget))
     from ._stable_select_cute import launch_stable_selection
 
     context = _support_launch_context.get()
     prepared = None
     if context is not None and not context[1]:
         prepared = context[0]["stable_selection"]
-    resolved_sm_count = max(
-        1, int(get_active_sm_count(scores.device) if sm_count is None else sm_count)
-    )
+    resolved_sm_count = _resolve_sm_count(scores.device, sm_count)
     raw = launch_stable_selection(
         scores=scores,
         merge_lengths=merge_lengths,
@@ -1668,18 +1686,14 @@ def launch_stabilize_topk(
     )
     if context is not None and context[1]:
         context[0]["stable_selection"] = raw
-    _launch_triton(
-        _copy_stable_topk_kernel,
-        (_persistent_grid_x(rows, resolved_sm_count, min_ctas=128),),
-        stable_values,
-        stable_ids,
-        topk_values,
-        topk_group_ids,
-        merge_lengths,
-        rows,
-        GROUP_BUDGET=int(group_budget),
-        BLOCK_K=block_k,
-        num_warps=8,
+    launch_copy_stable_topk(
+        stable_values=stable_values,
+        stable_ids=stable_ids,
+        topk_values=topk_values,
+        topk_group_ids=topk_group_ids,
+        merge_lengths=merge_lengths,
+        group_budget=group_budget,
+        sm_count=resolved_sm_count,
     )
 
 
@@ -1748,6 +1762,7 @@ _SUPPORT_WRAPPER_NAMES = (
     "launch_stage_topk_carry",
     "launch_topk_groups",
     "launch_remap_topk_group_ids",
+    "launch_copy_stable_topk",
     "launch_stabilize_topk",
     "launch_expand_selected_groups",
     "launch_expand_global_selected_groups",
@@ -1769,6 +1784,7 @@ __all__ = [
     "launch_stage_topk_carry",
     "launch_topk_groups",
     "launch_remap_topk_group_ids",
+    "launch_copy_stable_topk",
     "launch_stabilize_topk",
     "launch_expand_selected_groups",
     "launch_expand_global_selected_groups",
