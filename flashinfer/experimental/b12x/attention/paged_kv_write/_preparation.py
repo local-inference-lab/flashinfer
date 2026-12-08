@@ -3,77 +3,31 @@
 from dataclasses import dataclass
 
 import cutlass
-import cutlass.cute as cute
 import torch
-from cutlass.cute.runtime import from_dlpack, make_fake_tensor
+from cutlass.cute.runtime import from_dlpack
 
 from b12x._lib.compile_plan import attach_programs, load_programs
 from b12x._lib.compile_pool import CompileJob
-from b12x._lib.compiler import KernelCompileSpec, run_compiled
-from b12x._lib.compiler import compile as b12x_compile
+from b12x._lib.compiler import run_compiled
 from b12x._lib.program_cache import program_cache
 from b12x._lib.utils.device import current_cuda_stream
 from b12x.preparation import FrozenMapping, MemoryRequirements, Plan
 
+from ..paged_decode._kv_write import compile_paged_kv_write, kv_write_operands
 from ._tuning import PagedKVWriteQuery, TUNING
-
-_COMPILE_VERSION = 2
-
-
-def _operands(kv_dtype: str):
-    if kv_dtype == "nvfp4_4o6k":
-        return (
-            ("key", 3, cutlass.BFloat16, 16),
-            ("value", 3, cutlass.BFloat16, 16),
-            ("k_cache", 4, cutlass.Uint8, 16),
-            ("v_cache", 4, cutlass.Uint8, 16),
-            ("slot_mapping", 1, cutlass.Int64, 8),
-            ("k_scales", 4, cutlass.Uint8, 8),
-            ("v_scales", 4, cutlass.Uint8, 8),
-        )
-    fp8 = kv_dtype == "float8_e4m3fn"
-    return (
-        ("key", 3, cutlass.BFloat16, 16),
-        ("value", 3, cutlass.BFloat16, 16),
-        ("k_cache", 4, cutlass.Uint8 if fp8 else cutlass.BFloat16, 16),
-        ("v_cache", 4, cutlass.Uint8 if fp8 else cutlass.BFloat16, 16),
-        ("slot_mapping", 1, cutlass.Int64, 8),
-        ("k_scale", 1, cutlass.Float32, 4),
-        ("v_scale", 1, cutlass.Float32, 4),
-    )
 
 
 @program_cache(scope="preparation")
 def compile_writer(payload, ordinal):
-    from ..paged_decode._kv_write import PagedKVWriteKernel
-
     q = PagedKVWriteQuery(**dict(payload))
-    operands = tuple(
-        make_fake_tensor(
-            dtype,
-            tuple(cute.sym_int(32) for _ in range(rank)),
-            tuple(cute.sym_int(64) for _ in range(rank - 1)) + (1,),
-            assumed_align=align,
-        )
-        for _, rank, dtype, align in _operands(q.kv_dtype)
-    )
     with torch.cuda.device(ordinal):
-        return b12x_compile(
-            PagedKVWriteKernel(
-                num_kv_heads=q.num_kv_heads,
-                head_dim_k=q.head_dim_k,
-                head_dim_v=q.head_dim_v,
-                page_size=q.page_size,
-                kv_format=q.kv_dtype,
-            ),
-            *operands,
-            cutlass.Int32(1),
-            current_cuda_stream(),
-            compile_spec=KernelCompileSpec.from_key(
-                "attention.paged_kv_write",
-                _COMPILE_VERSION,
-                (q.num_kv_heads, q.head_dim_k, q.head_dim_v, q.page_size, q.kv_dtype),
-            ),
+        return compile_paged_kv_write(
+            kv_dtype=q.kv_dtype,
+            num_kv_heads=q.num_kv_heads,
+            head_dim_k=q.head_dim_k,
+            head_dim_v=q.head_dim_v,
+            page_size=q.page_size,
+            stream=current_cuda_stream(),
         )
 
 
@@ -130,7 +84,7 @@ class PreparedPagedKVWrite:
             v_cache=v_cache,
             slot_mapping=slot_mapping,
         )
-        ops = _operands(q.kv_dtype)
+        ops = kv_write_operands(q.kv_dtype)
         for name, rank, _, align in ops[:5]:
             _check_layout(
                 name, tensors[name], device=self.device, rank=rank, align=align
@@ -175,7 +129,7 @@ class PreparedPagedKVWrite:
                 scale_u8 = (
                     scale if scale.dtype == torch.uint8 else scale.view(torch.uint8)
                 )
-                _check_layout(name, scale_u8, device=self.device, rank=4, align=8)
+                _check_layout(name, scale_u8, device=self.device, rank=4, align=1)
                 if tuple(scale_u8.shape[1:]) != (q.page_size, q.num_kv_heads, dim):
                     raise ValueError(f"{name} geometry differs from preparation")
                 tensors[name] = scale_u8

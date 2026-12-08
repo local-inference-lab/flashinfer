@@ -48,12 +48,17 @@ For `Hkv = 8, D = 128, P = 128` across 8 global KV layers:
 mirroring `b12x.attention.paged_decode`'s `[pages, page_size, Hkv, ...]` NHD
 page pool layout:
 
-| Tensor | Shape (row-major) | Dtype | Row byte width | Alignment |
+| Tensor | Shape (row-major) | Dtype | Row byte width | Alignment (attention / writer) |
 |---|---|---|---|---|
-| `k_cache` | `[num_pages, 128, Hkv, 64]` | `uint8` | `64 B` | 16 B |
-| `v_cache` | `[num_pages, 128, Hkv, 64]` | `uint8` | `64 B` | 16 B |
-| `k_scales` | `[num_pages, 128, Hkv, 8]` | `uint8` / `float8_e4m3fn` | `8 B` | 8 B |
-| `v_scales` | `[num_pages, 128, Hkv, 8]` | `uint8` / `float8_e4m3fn` | `8 B` | 8 B |
+| `k_cache` | `[num_pages, 128, Hkv, 64]` | `uint8` | `64 B` | 16 B / 8 B |
+| `v_cache` | `[num_pages, 128, Hkv, 64]` | `uint8` | `64 B` | 16 B / 8 B |
+| `k_scales` | `[num_pages, 128, Hkv, 8]` | `uint8` / `float8_e4m3fn` | `8 B` | 8 B / 1 B |
+| `v_scales` | `[num_pages, 128, Hkv, 8]` | `uint8` / `float8_e4m3fn` | `8 B` | 8 B / 1 B |
+
+Standalone `paged_kv_write` emits 8-byte data stores (`st_global_v2_u32`) and
+1-byte scale stores (`st_global_u8`), supporting any multiple-of-16 head dim;
+`D=128` attention readers (`paged_decode`, `paged_nvfp4`) require 16 B data and
+8 B scale alignment for vectorized `cp.async` / coalesced loads.
 
 ### 3.1 Op ownership in `b12x.attention`
 

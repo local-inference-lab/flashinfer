@@ -359,4 +359,86 @@ class PagedKVWriteKernel:
         )
 
 
-__all__ = ["KV_WRITE_THREADS", "PagedKVWriteKernel"]
+KV_WRITE_COMPILE_ID = "attention.paged_kv_write"
+KV_WRITE_COMPILE_VERSION = 2
+
+
+def kv_write_operands(kv_dtype: str):
+    """Canonical 7-operand (name, rank, cutlass dtype, alignment) table for ``PagedKVWriteKernel``.
+
+    NVFP4 stores use ``st_global_v2_u32`` (8 B) for packed data and
+    ``st_global_u8`` (1 B) for scales, supporting any multiple-of-16 head dim.
+    """
+    if kv_dtype == "nvfp4_4o6k":
+        return (
+            ("key", 3, cutlass.BFloat16, 16),
+            ("value", 3, cutlass.BFloat16, 16),
+            ("k_cache", 4, cutlass.Uint8, 8),
+            ("v_cache", 4, cutlass.Uint8, 8),
+            ("slot_mapping", 1, cutlass.Int64, 8),
+            ("k_scales", 4, cutlass.Uint8, 1),
+            ("v_scales", 4, cutlass.Uint8, 1),
+        )
+    fp8 = kv_dtype == "float8_e4m3fn"
+    return (
+        ("key", 3, cutlass.BFloat16, 16),
+        ("value", 3, cutlass.BFloat16, 16),
+        ("k_cache", 4, cutlass.Uint8 if fp8 else cutlass.BFloat16, 16),
+        ("v_cache", 4, cutlass.Uint8 if fp8 else cutlass.BFloat16, 16),
+        ("slot_mapping", 1, cutlass.Int64, 8),
+        ("k_scale", 1, cutlass.Float32, 4),
+        ("v_scale", 1, cutlass.Float32, 4),
+    )
+
+
+def compile_paged_kv_write(
+    *,
+    kv_dtype: str,
+    num_kv_heads: int,
+    head_dim_k: int,
+    head_dim_v: int,
+    page_size: int,
+    stream: cuda.CUstream,
+):
+    """Compile ``PagedKVWriteKernel`` under one canonical compile identity shared across ops."""
+    from cutlass.cute.runtime import make_fake_tensor
+
+    from b12x._lib.compiler import KernelCompileSpec
+    from b12x._lib.compiler import compile as b12x_compile
+
+    operands = tuple(
+        make_fake_tensor(
+            dtype,
+            tuple(cute.sym_int(32) for _ in range(rank)),
+            tuple(cute.sym_int(64) for _ in range(rank - 1)) + (1,),
+            assumed_align=align,
+        )
+        for _, rank, dtype, align in kv_write_operands(kv_dtype)
+    )
+    return b12x_compile(
+        PagedKVWriteKernel(
+            num_kv_heads=num_kv_heads,
+            head_dim_k=head_dim_k,
+            head_dim_v=head_dim_v,
+            page_size=page_size,
+            kv_format=kv_dtype,
+        ),
+        *operands,
+        cutlass.Int32(1),
+        stream,
+        compile_spec=KernelCompileSpec.from_key(
+            KV_WRITE_COMPILE_ID,
+            KV_WRITE_COMPILE_VERSION,
+            (num_kv_heads, head_dim_k, head_dim_v, page_size, kv_dtype),
+        ),
+    )
+
+
+__all__ = [
+    "KV_WRITE_COMPILE_ID",
+    "KV_WRITE_COMPILE_VERSION",
+    "KV_WRITE_THREADS",
+    "PagedKVWriteKernel",
+    "compile_paged_kv_write",
+    "kv_write_operands",
+]

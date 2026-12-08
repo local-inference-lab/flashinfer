@@ -45,9 +45,7 @@ from b12x.attention.paged.forward_paged import (
     _exp2_approx_ftz_f32,
     _max_nan_f32,
 )
-from b12x.attention.paged_decode._kernel import LOG2_E
-
-from .._shared.nvfp4 import _extract_e4m3_broadcast
+from .._shared.nvfp4 import LOG2_E, _extract_e4m3_broadcast
 
 WARP_Q_ROWS = 16
 REL_RANK = 16
@@ -850,12 +848,16 @@ class PagedNVFP4PrefillKernel:
                             )
                         rel_q_regs[row_slot, k2] = v
 
+            positive_sink = cute.make_rmem_tensor(
+                cute.make_layout((2,), stride=(1,)), Int32
+            )
             for mma_d in cutlass.range_constexpr(8):
                 for reg_id in cutlass.range_constexpr(8):
                     o_frag[mma_d, reg_id] = Float32(0.0)
             for row_slot in cutlass.range_constexpr(2):
                 m_frag[row_slot] = Float32(-Float32.inf)
                 d_frag[row_slot] = Float32(0.0)
+                positive_sink[row_slot] = Int32(0)
                 if const_expr(self.has_sinks):
                     if row_valid[row_slot] != Int32(0):
                         raw = (
@@ -863,9 +865,11 @@ class PagedNVFP4PrefillKernel:
                             if const_expr(self.sink_per_row)
                             else Float32(mSinks[q_head_idx])
                         )
+                        is_pos_inf = raw == Float32.inf
+                        positive_sink[row_slot] = Int32(is_pos_inf)
                         sv = raw * Float32(LOG2_E)
                         m_frag[row_slot] = cutlass.select_(
-                            raw == Float32.inf, -Float32.inf, sv
+                            is_pos_inf, -Float32.inf, sv
                         )
                         d_frag[row_slot] = cutlass.select_(
                             m_frag[row_slot] != -Float32.inf, Float32(1.0), Float32(0.0)
@@ -966,32 +970,25 @@ class PagedNVFP4PrefillKernel:
                     inv_d = Float32(0.0)
                     if d_val > Float32(0.0) and m_val != -Float32.inf:
                         inv_d = Float32(1.0 / P_FP8_SCALE) / d_val
-                    positive_sink = Int32(0)
-                    if const_expr(self.has_sinks):
-                        raw_sink = (
-                            Float32(mSinks[q_row, q_head_idx])
-                            if const_expr(self.sink_per_row)
-                            else Float32(mSinks[q_head_idx])
-                        )
-                        positive_sink = Int32(raw_sink == Float32.inf)
-                    final_scale = cutlass.select_(
-                        positive_sink != Int32(0), Float32(0.0), inv_d
-                    )
+                    pos_sink = positive_sink[row_slot]
                     for mma_d in cutlass.range_constexpr(8):
                         c0 = mma_d * 16 + Int32(2) * lane_quad
                         c8 = c0 + Int32(8)
-                        mO[q_row, q_head_idx, c0 + 0] = (
-                            o_frag[mma_d, row_slot * 2 + 0] * final_scale
-                        ).to(cutlass.BFloat16)
-                        mO[q_row, q_head_idx, c0 + 1] = (
-                            o_frag[mma_d, row_slot * 2 + 1] * final_scale
-                        ).to(cutlass.BFloat16)
-                        mO[q_row, q_head_idx, c8 + 0] = (
-                            o_frag[mma_d, row_slot * 2 + 4] * final_scale
-                        ).to(cutlass.BFloat16)
-                        mO[q_row, q_head_idx, c8 + 1] = (
-                            o_frag[mma_d, row_slot * 2 + 5] * final_scale
-                        ).to(cutlass.BFloat16)
+                        o0 = o_frag[mma_d, row_slot * 2 + 0] * inv_d
+                        o1 = o_frag[mma_d, row_slot * 2 + 1] * inv_d
+                        o2 = o_frag[mma_d, row_slot * 2 + 4] * inv_d
+                        o3 = o_frag[mma_d, row_slot * 2 + 5] * inv_d
+                        if pos_sink != Int32(0):
+                            o0, o1, o2, o3 = (
+                                Float32(0.0),
+                                Float32(0.0),
+                                Float32(0.0),
+                                Float32(0.0),
+                            )
+                        mO[q_row, q_head_idx, c0 + 0] = o0.to(cutlass.BFloat16)
+                        mO[q_row, q_head_idx, c0 + 1] = o1.to(cutlass.BFloat16)
+                        mO[q_row, q_head_idx, c8 + 0] = o2.to(cutlass.BFloat16)
+                        mO[q_row, q_head_idx, c8 + 1] = o3.to(cutlass.BFloat16)
 
 
 __all__ = ["PagedNVFP4PrefillKernel", "REL_RANK"]

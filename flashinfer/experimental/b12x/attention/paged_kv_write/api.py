@@ -50,9 +50,9 @@ def run(
     Sources are ``[T, Hkv, Dk/Dv]`` with unit inner strides.  BF16 and FP8
     caches are ``[pages, page_size, Hkv, Dk/Dv]`` with 16-byte aligned
     addresses and outer byte strides.  ``kv_dtype="nvfp4_4o6k"`` caches are
-    packed ``uint8`` ``[pages, page_size, Hkv, Dk//2 or Dv//2]`` (16-byte
+    packed ``uint8`` ``[pages, page_size, Hkv, Dk//2 or Dv//2]`` (8-byte
     aligned) paired with ``k_scales``/``v_scales`` block-16 E4M3 scales
-    ``[pages, page_size, Hkv, Dk//16 or Dv//16]`` (8-byte aligned, ``uint8``
+    ``[pages, page_size, Hkv, Dk//16 or Dv//16]`` (byte-aligned, ``uint8``
     or ``float8_e4m3fn``).  Nonoverlapping strided views are supported.
     ``slot_mapping`` is contiguous int64 ``[T]`` containing
     ``page * page_size + offset``. Negative and out-of-capacity destinations
@@ -128,16 +128,16 @@ def _write_op(
 
 @_write_op.register_fake
 def _write_fake(
-    plan_handle,
-    key,
-    value,
-    k_cache,
-    v_cache,
-    slot_mapping,
-    k_scale,
-    v_scale,
-    dummy_scale,
-):
+    plan_handle: int,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    slot_mapping: torch.Tensor,
+    k_scale: torch.Tensor | None,
+    v_scale: torch.Tensor | None,
+    dummy_scale: torch.Tensor | None,
+) -> None:
     pass
 
 
@@ -169,15 +169,15 @@ def _write_scaled_op(
 
 @_write_scaled_op.register_fake
 def _write_scaled_fake(
-    plan_handle,
-    key,
-    value,
-    k_cache,
-    k_scales,
-    v_cache,
-    v_scales,
-    slot_mapping,
-):
+    plan_handle: int,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    k_cache: torch.Tensor,
+    k_scales: torch.Tensor,
+    v_cache: torch.Tensor,
+    v_scales: torch.Tensor,
+    slot_mapping: torch.Tensor,
+) -> None:
     pass
 
 

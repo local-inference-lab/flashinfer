@@ -66,7 +66,6 @@ from b12x.attention.paged.forward_paged import (
     _literal_pv_mma_into_ofrag_plane_bf16_packed,
     _literal_qk_mma_into_sfrag_plane_bf16,
     _literal_update_mdo_states_fp32_pack_p,
-    _mask_pv_bf16_pair,
     _mask_pv_bf16_pair_windowed,
     _max_nan_f32,
     _make_paged_kv_tma_source_tensor,
@@ -1371,6 +1370,7 @@ class PagedDecodeKernel:
                                 window_lo=warp_window_lo - tile_base,
                             )
                 if const_expr(self.kv_nvfp4):
+                    cute.arch.fence_view_async_shared()
                     cute.arch.sync_warp()
                     cute.arch.mbarrier_arrive(empty + buf)
                 else:
@@ -1394,7 +1394,7 @@ class PagedDecodeKernel:
             )
             o_words = self.num_mma_d_vo * 8 * 32
             md_base = self.comb_o_floats
-            if is_consumer:
+            if is_consumer and key_group > Int32(0):
                 for mma_d in cutlass.range_constexpr(self.num_mma_d_vo):
                     for reg_id in cutlass.range_constexpr(8):
                         sComb[warp * o_words + (mma_d * 8 + reg_id) * 32 + lane] = (
@@ -1475,7 +1475,7 @@ class PagedDecodeKernel:
                 if row_valid[row_slot] != Int32(0):
                     m_star = m_frag[0, row_slot]
                     d_star = d_frag[0, row_slot]
-                    has_mass = (m_star != -Float32.inf) and (d_star > Float32(0.0))
+                    has_mass = m_star != -Float32.inf
                     inv_d = Float32(0.0)
                     if has_mass:
                         inv_d = cute.arch.rcp_approx(d_star)
@@ -1491,9 +1491,6 @@ class PagedDecodeKernel:
                             else mSinks[head]
                         )
                         positive_sink = Int32(sink == Float32.inf)
-                    final_scale = cutlass.select_(
-                        positive_sink != Int32(0), Float32(0.0), inv_d
-                    )
                     if const_expr(self.split_kv):
                         part_base = (
                             Int64(q_row) * Int64(mOPart.stride[0])
@@ -1502,20 +1499,31 @@ class PagedDecodeKernel:
                         ) * Int64(4)
                         for mma_d in cutlass.range_constexpr(self.num_mma_d_vo):
                             dim_low = mma_d * 16 + lane_pair_base
+                            o0 = o_frag[0, mma_d, row_slot * 2 + 0] * inv_d
+                            o1 = o_frag[0, mma_d, row_slot * 2 + 1] * inv_d
+                            o2 = o_frag[0, mma_d, row_slot * 2 + 4] * inv_d
+                            o3 = o_frag[0, mma_d, row_slot * 2 + 5] * inv_d
+                            if positive_sink != Int32(0):
+                                o0, o1, o2, o3 = (
+                                    Float32(0),
+                                    Float32(0),
+                                    Float32(0),
+                                    Float32(0),
+                                )
                             st_global_v2_f32(
                                 get_ptr_as_int64(
                                     mOPartBytes, part_base + Int64(dim_low * 4)
                                 ),
-                                o_frag[0, mma_d, row_slot * 2 + 0] * final_scale,
-                                o_frag[0, mma_d, row_slot * 2 + 1] * final_scale,
+                                o0,
+                                o1,
                             )
                             st_global_v2_f32(
                                 get_ptr_as_int64(
                                     mOPartBytes,
                                     part_base + Int64((dim_low + 8) * 4),
                                 ),
-                                o_frag[0, mma_d, row_slot * 2 + 4] * final_scale,
-                                o_frag[0, mma_d, row_slot * 2 + 5] * final_scale,
+                                o2,
+                                o3,
                             )
                         if lane_quad == Int32(0):
                             lse = Float32(-Float32.inf)
@@ -1528,18 +1536,21 @@ class PagedDecodeKernel:
                     else:
                         for mma_d in cutlass.range_constexpr(self.num_mma_d_vo):
                             dim_low = mma_d * 16 + lane_pair_base
-                            mO[q_row, head, dim_low + 0] = (
-                                o_frag[0, mma_d, row_slot * 2 + 0] * final_scale
-                            ).to(cutlass.BFloat16)
-                            mO[q_row, head, dim_low + 1] = (
-                                o_frag[0, mma_d, row_slot * 2 + 1] * final_scale
-                            ).to(cutlass.BFloat16)
-                            mO[q_row, head, dim_low + 8] = (
-                                o_frag[0, mma_d, row_slot * 2 + 4] * final_scale
-                            ).to(cutlass.BFloat16)
-                            mO[q_row, head, dim_low + 9] = (
-                                o_frag[0, mma_d, row_slot * 2 + 5] * final_scale
-                            ).to(cutlass.BFloat16)
+                            o0 = o_frag[0, mma_d, row_slot * 2 + 0] * inv_d
+                            o1 = o_frag[0, mma_d, row_slot * 2 + 1] * inv_d
+                            o2 = o_frag[0, mma_d, row_slot * 2 + 4] * inv_d
+                            o3 = o_frag[0, mma_d, row_slot * 2 + 5] * inv_d
+                            if positive_sink != Int32(0):
+                                o0, o1, o2, o3 = (
+                                    Float32(0),
+                                    Float32(0),
+                                    Float32(0),
+                                    Float32(0),
+                                )
+                            mO[q_row, head, dim_low + 0] = o0.to(cutlass.BFloat16)
+                            mO[q_row, head, dim_low + 1] = o1.to(cutlass.BFloat16)
+                            mO[q_row, head, dim_low + 8] = o2.to(cutlass.BFloat16)
+                            mO[q_row, head, dim_low + 9] = o3.to(cutlass.BFloat16)
 
 
 class PagedDecodeMergeKernel:

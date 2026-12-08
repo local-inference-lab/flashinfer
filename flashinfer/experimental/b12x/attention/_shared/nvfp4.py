@@ -22,6 +22,8 @@ from b12x._lib.intrinsics.mma import bf16_mma_m16n16k16_f32
 from b12x._lib.intrinsics.packed import bfloat2_mul
 from b12x.attention.paged.forward_paged import _mask_pv_bf16_pair_windowed
 
+LOG2_E = 1.4426950408889634
+
 
 def kv_stage_sizes(
     stage_rows: int, head_dim_qk: int, head_dim_vo: int
