@@ -1123,3 +1123,86 @@ def test_w4a8_mx_csf_relu2_routes_exact_parity_and_graph_replay(
 
     torch.testing.assert_close(eager_csf, native_out, rtol=0, atol=0)
     torch.testing.assert_close(csf_out, native_out, rtol=0, atol=0)
+
+
+def test_relu2_csf_rejects_non_multiple_of_128_intermediate():
+    from b12x.moe import fused_moe as fm
+
+    with pytest.raises(ValueError, match="CSF scale compression"):
+        fm.plan_weights(
+            source=fm.PackedSource(
+                format=fm.PackedSourceFormat.MXFP4_E8M0_K32,
+                w13_layout="w13",
+            ),
+            activation=fm.ActivationSpec(
+                mode=fm.ActivationMode.A8,
+                nonlinearity="relu2",
+                io_dtype=torch.bfloat16,
+            ),
+            geometry=fm.MoEGeometry(
+                num_experts=8,
+                hidden_size=512,
+                intermediate_size=192,
+            ),
+            constraints=fm.WeightPlanConstraints(scale_compression="csf"),
+        )
+
+
+def test_gated_raw_routes_disables_w4a8_materialized_and_relu2_boundary():
+    from b12x.moe.fused_moe import _impl
+
+    # Gated W4A8 MXFP4 with raw_routes=True must never select materialized execution.
+    for n in (192, 512):
+        assert not _impl._w4a8_dynamic_materialized_enabled(
+            quant_mode="w4a8_mx",
+            activation="silu",
+            num_tokens=64,
+            routed_rows=512,
+            num_experts=32,
+            k=8192,
+            n=n,
+            w4a8_repacked=True,
+            share_input_across_experts=True,
+            deterministic_output=False,
+            planned_tile_m=128,
+            raw_routes=True,
+        )
+
+    # ReLU2 DSpark verify boundary (top_k=8): 120 stays M16 decode, 128 crosses to M128 materialized.
+    assert _impl._select_dynamic_tile_mn(
+        120, 512, "w4a8_mx", num_experts=256, activation="relu2", compute_capability=(12, 0)
+    ) == (16, 128)
+    assert _impl._select_dynamic_tile_mn(
+        127, 512, "w4a8_mx", num_experts=256, activation="relu2", compute_capability=(12, 0)
+    ) == (16, 128)
+    assert _impl._select_dynamic_tile_mn(
+        128, 512, "w4a8_mx", num_experts=256, activation="relu2", compute_capability=(12, 0)
+    ) == (128, 128)
+    assert _impl._w4a8_dynamic_materialized_enabled(
+        quant_mode="w4a8_mx",
+        activation="relu2",
+        num_tokens=16,
+        routed_rows=128,
+        num_experts=256,
+        k=8192,
+        n=512,
+        w4a8_repacked=True,
+        share_input_across_experts=True,
+        deterministic_output=False,
+        planned_tile_m=128,
+        raw_routes=True,
+    )
+    assert not _impl._w4a8_dynamic_materialized_enabled(
+        quant_mode="w4a8_mx",
+        activation="relu2",
+        num_tokens=15,
+        routed_rows=120,
+        num_experts=256,
+        k=8192,
+        n=512,
+        w4a8_repacked=True,
+        share_input_across_experts=True,
+        deterministic_output=False,
+        planned_tile_m=16,
+        raw_routes=True,
+    )

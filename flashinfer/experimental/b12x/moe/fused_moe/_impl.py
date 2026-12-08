@@ -2647,9 +2647,12 @@ def _w4a8_dynamic_materialized_enabled(
     deterministic_output: bool,
     planned_tile_m: int | None = None,
     trellis_codebook: str | None = None,
+    raw_routes: bool = False,
 ) -> bool:
     """Resolve the complete unified-W4A8 specialization as one decision."""
 
+    if raw_routes and activation != "relu2":
+        return False
     if str(trellis_codebook or "").lower() == PROCEDURAL_NPK:
         # The procedural-NPK trellis arm has no materialized-intermediate
         # implementation (its phase kernels have no codebook selection), so a
@@ -4934,6 +4937,7 @@ def _plan_core_workspace(
             ),
             deterministic_output=deterministic_output,
             planned_tile_m=dynamic_tile_m,
+            raw_routes=raw_routes,
         )
     )
     route_output_rows = (
@@ -13395,11 +13399,14 @@ def _get_dynamic_kernel(
         deterministic_output=deterministic_output,
         planned_tile_m=planned_tile_m,
         trellis_codebook=trellis_codebook,
+        raw_routes=raw_routes,
     ) or (not raw_routes and quant_mode == "nvfp4" and nvfp4_materialize_intermediate)
     if w4a8_n64_repacked and not w4a8_repacked:
         raise ValueError("w4a8_n64_repacked requires repacked W4A8 weights")
     if w4a8_n64_repacked and n % 64 != 0:
         raise ValueError("w4a8_n64_repacked requires N divisible by 64")
+    if w4a8_n64_repacked and raw_routes:
+        raise ValueError("w4a8_n64_repacked does not support output_layout='routes'")
     if w4a8_n64_repacked:
         materialize_intermediate = True
         share_input_across_experts = True
@@ -14071,6 +14078,7 @@ def _launch_dynamic_flat(
         deterministic_output=deterministic_output,
         planned_tile_m=planned_tile_m,
         trellis_codebook=trellis_codebook,
+        raw_routes=raw_routes,
     ) or (not raw_routes and quant_mode == "nvfp4" and nvfp4_materialize_intermediate)
     external_route_plan_supported = _dynamic_external_route_plan_supported(
         quant_mode=quant_mode,
@@ -14910,6 +14918,7 @@ def _launch_dynamic(
             share_input_across_experts=share_input_across_experts,
             deterministic_output=deterministic_output,
             planned_tile_m=planned_tile_m,
+            raw_routes=raw_routes,
         )
     )
     if raw_routes:
@@ -17116,6 +17125,7 @@ def b12x_moe_fp4(*, binding: TPMoEFP4Binding) -> torch.Tensor:
                 share_input_across_experts=share_input,
                 deterministic_output=deterministic_output,
                 planned_tile_m=planned_tile_m,
+                raw_routes=raw_routes,
             )
         )
         _launch_dynamic(

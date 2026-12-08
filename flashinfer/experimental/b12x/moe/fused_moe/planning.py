@@ -401,6 +401,7 @@ def plan_weights(
                     or (
                         activation.nonlinearity == "relu2"
                         and activation.mode is ActivationMode.A8
+                        and geometry.intermediate_size % 128 == 0
                     )
                 )
             )

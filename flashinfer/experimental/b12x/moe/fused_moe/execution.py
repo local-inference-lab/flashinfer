@@ -83,6 +83,7 @@ def supports_route_output(
         return False
     if experts.plan.activation.outer_scale == "token":
         return True
+    from ._impl import is_gated_moe_activation
     from .planning import ActivationMode, _packed_recipe
     from .source import PackedSource
 
@@ -94,10 +95,17 @@ def supports_route_output(
         effective = frozenset({_packed_recipe(experts.plan.source, mode)})
     else:
         effective = impl.quant_modes
+    n64_repacked = (
+        impl.source_format == "fp4_e8m0_k32"
+        and int(experts.plan.geometry.intermediate_size) % 128 == 64
+        and is_gated_moe_activation(experts.plan.activation.nonlinearity)
+    )
     return (
         effective == frozenset({"nvfp4"})
         or (
-            effective == frozenset({"w4a8_mx"}) and impl.source_format == "fp4_e8m0_k32"
+            effective == frozenset({"w4a8_mx"})
+            and impl.source_format == "fp4_e8m0_k32"
+            and not n64_repacked
         )
         or effective == frozenset({"w8a8_mx"})
     )
