@@ -152,6 +152,10 @@ def run_unified_prefill(
     traits_override: UnifiedMLATraits | None = None,
     prepared: object | None = None,
     mg_enabled: bool | None = None,
+    mxfp8_wo_out: object | None = None,
+    positions: torch.Tensor | None = None,
+    cos_sin_cache: torch.Tensor | None = None,
+    mxfp8_heads_per_group: int | None = None,
 ):
     """Unified SM120 sparse-MLA single-pass prefill -> BF16 O + base-2 LSE.
 
@@ -288,10 +292,14 @@ def run_unified_prefill(
 
     q = q.contiguous()
     topk_indices = topk_indices.contiguous()
+    fuse_mxfp8_wo = mxfp8_wo_out is not None
     if output is None:
-        output = torch.empty(
-            (num_tokens, heads, d_v), dtype=torch.bfloat16, device=device
-        )
+        if fuse_mxfp8_wo:
+            output = q.as_strided((1, 1, d_v), (d_v, d_v, 1))
+        else:
+            output = torch.empty(
+                (num_tokens, heads, d_v), dtype=torch.bfloat16, device=device
+            )
     if lse_out is None:
         lse_out = torch.empty((num_tokens, heads), dtype=torch.float32, device=device)
 
@@ -345,6 +353,10 @@ def run_unified_prefill(
                 fp8_rope=bool(traits.fp8_rope),
                 latent_scale_per_token=bool(traits.latent_scale_per_token),
                 traits_override=replace(traits, compute_mode=compute_mode),
+                mxfp8_wo_out=mxfp8_wo_out,
+                positions=positions,
+                cos_sin_cache=cos_sin_cache,
+                mxfp8_heads_per_group=mxfp8_heads_per_group,
             )
             if prepared is not None:
                 kwargs["prepared"] = (
@@ -367,7 +379,7 @@ def run_unified_prefill(
                 launches.append(launch)
         if compile_only_launches_enabled():
             return tuple(launches)
-        return output, lse_out
+        return (mxfp8_wo_out if fuse_mxfp8_wo else output), lse_out
 
     if model_type == ModelType.DSV41:
         return _run_partitioned_mg(
