@@ -1186,12 +1186,13 @@ class P8NativeTPMoE:
                 .to(device=self.device, dtype=torch.int32)
                 .contiguous()
             )
-            # Dynamic 64-bit uint32-word offset tables updated in-place by the
-            # caller before each inference launch against the external pool.
-            # ``w13_expert_base`` aliases ``w13_expert_base_upload`` as a (2, E)
-            # view ([0, e] = gate, [1, e] = up) so writes through either handle
-            # stay coherent; zero init permits safe autotune/warmup launches
-            # against the bound pool prior to dynamic page-in.
+            # Dynamic 16-byte-aligned 64-bit uint32-word offset tables (multiples
+            # of 4 uint32 words, required by 16-byte cp.async.cg loads) updated
+            # in-place by the caller before each inference launch against the
+            # external pool. ``w13_expert_base`` aliases ``w13_expert_base_upload``
+            # as a (2, E) view ([0, e] = gate, [1, e] = up) so writes through
+            # either handle stay coherent; zero init permits safe autotune/warmup
+            # launches against the bound pool prior to dynamic page-in.
             self.w13_expert_base_upload = torch.zeros(
                 (2 * experts,), dtype=torch.int64, device=self.device
             )
@@ -1395,6 +1396,18 @@ class P8NativeTPMoE:
         w13_bytes = w13_stream.numel() * 4
         w2_bytes = w2_stream.numel() * 4
         if self.external_stream_pool:
+            # Zero-initialized base tables read from offset 0 during warmup/autotune
+            # prior to dynamic page-in, so the bound pool must fit at least one
+            # max-rate expert slab for both W13 (gate/up) and W2.
+            min_expert_bytes = (
+                (hidden // 16) * (intermediate // 16) * max_tile_u32(self.rate_set) * 4
+            )
+            if w13_bytes < min_expert_bytes or w2_bytes < min_expert_bytes:
+                raise ValueError(
+                    f"P8 external stream pool too small for a single max-rate expert "
+                    f"slab: need >= {min_expert_bytes} bytes, have "
+                    f"({w13_bytes}, {w2_bytes})"
+                )
             w13_row_bytes = 16
             w2_row_bytes = 16
         else:
@@ -1423,9 +1436,12 @@ class P8NativeTPMoE:
     def bind_external_stream_pool(self, external_stream_pool: torch.Tensor) -> None:
         """Atomically rebind external trellis stream storage (e.g., DEVICE_POOL) before attachment.
 
-        Callers update ``w13_expert_base_upload`` (aliased by ``w13_expert_base``)
-        and ``w2_expert_base`` in-place with 64-bit uint32-word offsets into the
-        bound pool before launching inference.
+        Resets ``w13_expert_base_upload`` (aliased by ``w13_expert_base``) and
+        ``w2_expert_base`` in-place to zero after validation succeeds so stale
+        offsets from a previous pool cannot survive a rebind. Callers then update
+        these tables in-place with 16-byte-aligned 64-bit uint32-word offsets
+        (multiples of 4 uint32 words; required by 16-byte cp.async.cg loads)
+        into the bound pool before launching inference.
         """
         if not self.external_stream_pool:
             raise RuntimeError(
@@ -1437,6 +1453,10 @@ class P8NativeTPMoE:
         self.w2_stream = stream
         self.w13_dummy = w13_dummy
         self.w2_dummy = w2_dummy
+        # Restore zero-init warmup safety asynchronously without replacing
+        # tensor handles or breaking the w13_expert_base alias.
+        self.w13_expert_base_upload.zero_()
+        self.w2_expert_base.zero_()
 
     def launch_spec(self, config: P8LaunchConfig | None = None) -> P8ProgramSpec:
         """The program spec of one launch configuration."""

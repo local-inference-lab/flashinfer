@@ -117,6 +117,31 @@ class P8ScaleSandwich:
         ]
 
 
+def packed_boundary_views(
+    packed: torch.Tensor, *, experts: int, hidden: int, intermediate: int
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Slice ``P8ScaleSandwich.packed`` into ``(gate_up_suh, inter_scales, down_svh, signs)``."""
+
+    experts = int(experts)
+    hidden = int(hidden)
+    intermediate = int(intermediate)
+    expected_len = 2 * hidden + (experts + 1) * 3 * intermediate
+    flat = packed.detach().contiguous().reshape(-1)
+    if flat.dtype != torch.float16 or int(flat.numel()) != expected_len:
+        raise ValueError(
+            f"packed boundary must be fp16[{expected_len}]; "
+            f"got {flat.dtype}{tuple(flat.shape)}"
+        )
+    inter_end = hidden + experts * 3 * intermediate
+    signs_start = inter_end + hidden
+    return (
+        flat[:hidden],
+        flat[hidden:inter_end].reshape(experts, 3 * intermediate),
+        flat[inter_end:signs_start],
+        flat[signs_start : signs_start + 3 * intermediate],
+    )
+
+
 def qsrt_coupled_signs_reference(
     length: int,
     *,
@@ -568,6 +593,7 @@ __all__ = [
     "coupled_reference",
     "hadamard_blocks",
     "had128_scaled",
+    "packed_boundary_views",
     "quantize_e4m3_ue8m0_per32",
     "scale_sandwich_reference",
     "qsrt_coupled_signs_reference",

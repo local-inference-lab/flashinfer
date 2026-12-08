@@ -125,7 +125,9 @@ def _w4a8_stage_trellis_b_tile_per_expert(
     16-byte chunks per row and skip the unread suffix. Callers guarantee that
     valid per-expert ``tile_base`` entries address in-bounds slabs of the
     backing stream or external VRAM pool (which may exceed the single-layer
-    descriptor shape of ``tr_u32``); negative addresses are predicated out.
+    descriptor shape of ``tr_u32``) and that each non-negative ``tile_base`` is
+    a multiple of 4 uint32 words (16-byte aligned) for 16-byte ``cp.async.cg``
+    loads; negative addresses are predicated out.
     """
 
     span_chunks = 2 * int(max_tile_u32)

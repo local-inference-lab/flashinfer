@@ -93,6 +93,7 @@ from b12x.preparation.types import (
 )
 
 from b12x.moe._shared.p8.launch import P8LaunchConfig, default_rp2_stride
+from b12x.moe._shared.p8.p8_coupled_scales import packed_boundary_views
 from b12x.moe._shared.p8.plan import (
     P8ProgramSpec,
     launch_spec,
@@ -1023,38 +1024,13 @@ def _packed_boundary(record: _PreparedW4A8TrellisWeights) -> torch.Tensor:
     ).to(torch.float16)
 
 
-def _packed_boundary_views(
-    packed: torch.Tensor, *, experts: int, hidden: int, intermediate: int
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Slice ``scale_component_packed`` into ``(gate_up_suh, inter_scales, down_svh, signs)``."""
-
-    experts = int(experts)
-    hidden = int(hidden)
-    intermediate = int(intermediate)
-    expected_len = 2 * hidden + (experts + 1) * 3 * intermediate
-    flat = packed.detach().contiguous().reshape(-1)
-    if flat.dtype != torch.float16 or int(flat.numel()) != expected_len:
-        raise ValueError(
-            f"packed boundary must be fp16[{expected_len}]; "
-            f"got {flat.dtype}{tuple(flat.shape)}"
-        )
-    inter_end = hidden + experts * 3 * intermediate
-    signs_start = inter_end + hidden
-    return (
-        flat[:hidden],
-        flat[hidden:inter_end].reshape(experts, 3 * intermediate),
-        flat[inter_end:signs_start],
-        flat[signs_start : signs_start + 3 * intermediate],
-    )
-
-
 def _verify_packed_boundary_slices(
     packed: torch.Tensor, record: _PreparedW4A8TrellisWeights
 ) -> None:
     """Verify a 1D packed coupled boundary against the record's separate suh/svh vectors."""
 
     try:
-        gate_up_suh, _, down_svh, _ = _packed_boundary_views(
+        gate_up_suh, _, down_svh, _ = packed_boundary_views(
             packed,
             experts=int(record.num_experts),
             hidden=int(record.hidden_size),
@@ -1079,7 +1055,7 @@ def _unpack_boundary_rotations(
 
     experts = int(experts)
     intermediate = int(intermediate)
-    _, inter, _, signs_vec = _packed_boundary_views(
+    _, inter, _, signs_vec = packed_boundary_views(
         packed, experts=experts, hidden=hidden, intermediate=intermediate
     )
     signs = signs_vec.reshape(1, 3 * intermediate).expand(experts, 3 * intermediate)
@@ -1312,6 +1288,14 @@ def _verify_contents(
             # Dynamic external-pool offloaders update w13_expert_base_upload
             # and w2_expert_base in-place per step/layer while keeping the
             # int64 table handles and immutable expert_rate codes fixed.
+            for base_name in ("w13_expert_base_upload", "w2_expert_base"):
+                base_tbl = tensors[base_name]
+                misaligned = (base_tbl >= 0) & ((base_tbl & 3) != 0)
+                _require(
+                    not bool(misaligned.any().item()),
+                    f"the P8 runtime's {base_name} offsets must be multiples of 4 "
+                    "uint32 words (16-byte aligned) for cp.async loads",
+                )
             actual_rate_digest = expert_rate_sha256(tensors["expert_rate"])
             expected_rate_digest = getattr(record, "per_expert_assignment_digest", None)
             _require(
@@ -1323,8 +1307,9 @@ def _verify_contents(
             )
             _require(
                 actual_rate_digest == expected_rate_digest,
-                "the P8 runtime's expert_rate table does not match the prepared "
-                "external-pool bundle",
+                "the P8 runtime's expert_rate digest does not match the prepared "
+                "external-pool bundle (expert_rate mismatch or external-vs-resident "
+                "bundle mismatch)",
             )
             if content_digests and "expert_rate" in content_digests:
                 _require(
@@ -1771,8 +1756,15 @@ def prepare_trellismx_p8_external_experts(
 
     Avoids materializing multi-gigabyte trellis streams or unpacked UE8M0 planes on device:
     trellis weights alias ``runtime.w13_stream`` / ``runtime.w2_stream`` (e.g. a Helios
-    ``DEVICE_POOL``), while inline-CSF scales and coupled boundary vectors alias ``runtime``'s
-    already-resident buffers.
+    ``DEVICE_POOL``), while inline-CSF or compact scales and coupled boundary vectors alias
+    ``runtime``'s already-resident buffers.
+
+    External-pool mode requires ``per_expert_rates=True`` (uniform-rate stagers remain
+    single-layer clamped) and ``csf_inline_scales=True`` or ``compact_scale_storage=True``.
+    :func:`verify_trellismx_p8_attachment` pins the external pool handle/extent, ``int64``
+    base-table handles and 4-``uint32``-word (16-byte) offset alignment, the immutable
+    ``expert_rate`` digest, and SFB/boundary content digests — not dynamically paged pool
+    payload bytes.
     """
     from ._impl import (
         PreparedWeightLayout,
@@ -1810,7 +1802,7 @@ def prepare_trellismx_p8_external_experts(
     outer_plan = plan_trellismx(meta)
     impl_plan = outer_plan._impl
     packed = _attribute(runtime, "scale_component_packed")
-    gate_up_suh_vec, _, down_svh_vec, _ = _packed_boundary_views(
+    gate_up_suh_vec, _, down_svh_vec, _ = packed_boundary_views(
         packed, experts=experts, hidden=hidden, intermediate=local
     )
     gate_suh = gate_up_suh_vec

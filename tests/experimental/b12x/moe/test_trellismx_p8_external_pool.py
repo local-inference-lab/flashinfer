@@ -501,7 +501,7 @@ def test_p8_external_stream_pool_validation_and_atomic_rebind() -> None:
         (raw[align_off : align_off + min_bytes + 4], "byte size divisible by 16"),
         (raw[align_off : align_off + min_bytes + 8], "byte size divisible by 16"),
         (raw[align_off : align_off + min_bytes + 12], "byte size divisible by 16"),
-        (undersized, "too small for dummy descriptors"),
+        (undersized, "too small for a single max-rate expert slab"),
     ]
     for bad_pool, pattern in bad_pools:
         with pytest.raises(ValueError, match=pattern):
@@ -550,17 +550,27 @@ def test_p8_external_stream_pool_validation_and_atomic_rebind() -> None:
     orig_w2_stream = ext_rt.w2_stream
     orig_w13_dummy = ext_rt.w13_dummy
     orig_w2_dummy = ext_rt.w2_dummy
+    orig_w13_base_upload = ext_rt.w13_expert_base_upload
+    orig_w2_base = ext_rt.w2_expert_base
+
+    # Populate non-zero offsets before testing rejected rebinds: failed rebinds
+    # must leave both pool handles AND base tables untouched.
+    ext_rt.w13_expert_base_upload.fill_(4096)
+    ext_rt.w2_expert_base.fill_(8192)
 
     for bad_pool, pattern in bad_pools:
         with pytest.raises(ValueError, match=pattern):
             ext_rt.bind_external_stream_pool(bad_pool)  # type: ignore[arg-type]
-        # Atomicity: none of the four stream/descriptor attributes moved on error.
+        # Atomicity: none of the stream/descriptor/base attributes moved on error.
         assert ext_rt.w13_stream is orig_w13_stream
         assert ext_rt.w2_stream is orig_w2_stream
         assert ext_rt.w13_dummy is orig_w13_dummy
         assert ext_rt.w2_dummy is orig_w2_dummy
+        assert int(ext_rt.w13_expert_base_upload[0].item()) == 4096
+        assert int(ext_rt.w2_expert_base[0].item()) == 8192
 
-    # Valid rebind atomically moves stream + dummy descriptors to pool_b.
+    # Valid rebind atomically moves stream + dummy descriptors to pool_b and
+    # resets base tables in-place to zero while keeping handles & alias intact.
     if torch.cuda.is_available():
         wrong_dev_pool = torch.zeros(min_bytes, dtype=torch.uint8, device="cuda")
         with pytest.raises(ValueError, match="contiguous 16-byte-aligned"):
@@ -577,6 +587,82 @@ def test_p8_external_stream_pool_validation_and_atomic_rebind() -> None:
     assert ext_rt.w2_stream.data_ptr() == pool_b.data_ptr()
     assert ext_rt.w13_dummy.data_ptr() == pool_b.data_ptr()
     assert ext_rt.w2_dummy.data_ptr() == pool_b.data_ptr()
+    assert ext_rt.w13_expert_base_upload is orig_w13_base_upload
+    assert ext_rt.w2_expert_base is orig_w2_base
+    assert torch.equal(
+        ext_rt.w13_expert_base_upload, torch.zeros_like(ext_rt.w13_expert_base_upload)
+    )
+    assert torch.equal(ext_rt.w13_expert_base, torch.zeros_like(ext_rt.w13_expert_base))
+    assert torch.equal(ext_rt.w2_expert_base, torch.zeros_like(ext_rt.w2_expert_base))
+
+
+@pytest.mark.parametrize(
+    ("experts", "hidden", "intermediate", "expected_pattern"),
+    [
+        # Dummy floor = 16 KiB < 32 KiB k4 expert slab -> slab floor rejects 16 KiB pool.
+        (2, 512, 128, "single max-rate expert slab"),
+        # Dummy floor = 32 KiB < 64 KiB k4 expert slab -> slab floor rejects 32 KiB pool.
+        (4, 512, 256, "single max-rate expert slab"),
+        # Dummy floor = 64 KiB > 32 KiB k4 expert slab -> dummy floor rejects 32 KiB pool.
+        (8, 512, 128, "too small for dummy descriptors"),
+    ],
+)
+def test_p8_external_stream_pool_enforces_single_expert_slab_and_dummy_floors(
+    experts: int, hidden: int, intermediate: int, expected_pattern: str
+) -> None:
+    """External-pool init and rebind enforce both the single max-rate expert slab and dummy-descriptor floors."""
+    tensors, metadata = _synthetic_per_expert_v2_sidecar(
+        experts=experts, hidden=hidden, intermediate=intermediate, world_size=1
+    )
+    opts = P8RuntimeOptions(
+        compact_scale_storage=True,
+        compact_input_storage=True,
+        csf_inline_scales=True,
+    )
+    dummy_floor = max(experts * 2 * intermediate * 16, experts * hidden * 16)
+    slab_floor = (hidden // 16) * (intermediate // 16) * RATE_TILE_U32["k4"] * 4
+    too_small_bytes = min(dummy_floor, slab_floor)
+    valid_bytes = max(dummy_floor, slab_floor)
+    assert too_small_bytes < valid_bytes
+
+    too_small_pool = torch.zeros(too_small_bytes, dtype=torch.uint8)
+    valid_pool = torch.zeros(valid_bytes, dtype=torch.uint8)
+    assert too_small_pool.data_ptr() % 16 == 0 and valid_pool.data_ptr() % 16 == 0
+
+    with pytest.raises(ValueError, match=expected_pattern):
+        P8NativeTPMoE(
+            P8TensorSource(tensors, metadata),
+            layer=0,
+            tp_rank=0,
+            world_size=1,
+            device=torch.device("cpu"),
+            topk=2,
+            hidden=hidden,
+            intermediate=intermediate,
+            options=opts,
+            external_stream_pool=too_small_pool,
+        )
+
+    rt = P8NativeTPMoE(
+        P8TensorSource(tensors, metadata),
+        layer=0,
+        tp_rank=0,
+        world_size=1,
+        device=torch.device("cpu"),
+        topk=2,
+        hidden=hidden,
+        intermediate=intermediate,
+        options=opts,
+        external_stream_pool=valid_pool,
+    )
+    rt.w13_expert_base_upload.fill_(1024)
+    rt.w2_expert_base.fill_(2048)
+    orig_stream = rt.w13_stream
+    with pytest.raises(ValueError, match=expected_pattern):
+        rt.bind_external_stream_pool(too_small_pool)
+    assert rt.w13_stream is orig_stream
+    assert int(rt.w13_expert_base_upload[0].item()) == 1024
+    assert int(rt.w2_expert_base[0].item()) == 2048
 
 
 def test_prepare_trellismx_p8_external_experts_gating_boundary_and_dynamic_verify() -> (
@@ -660,17 +746,44 @@ def test_prepare_trellismx_p8_external_experts_gating_boundary_and_dynamic_verif
         )
         verify_trellismx_p8_attachment(attached)
 
+        # Misaligned non-negative offsets (not multiples of 4 uint32 words) fail verify.
+        for bad_rem in (1, 2, 3):
+            saved_w13 = int(rt.w13_expert_base_upload[0].item())
+            rt.w13_expert_base_upload[0] = (1 << 32) + bad_rem
+            with pytest.raises(
+                TrellisMxP8IncompatibleError, match="multiples of 4 uint32 words"
+            ):
+                verify_trellismx_p8_attachment(attached)
+            rt.w13_expert_base_upload[0] = saved_w13
+
+            saved_w2 = int(rt.w2_expert_base[0].item())
+            rt.w2_expert_base[0] = (1 << 33) + bad_rem
+            with pytest.raises(
+                TrellisMxP8IncompatibleError, match="multiples of 4 uint32 words"
+            ):
+                verify_trellismx_p8_attachment(attached)
+            rt.w2_expert_base[0] = saved_w2
+        verify_trellismx_p8_attachment(attached)
+
         # Mutating the immutable expert_rate table in-place must fail verification.
         orig_rate0 = int(rt.expert_rate[0].item())
         rt.expert_rate[0] = (orig_rate0 + 1) % 4
-        with pytest.raises(TrellisMxP8IncompatibleError, match="expert_rate table"):
+        with pytest.raises(
+            TrellisMxP8IncompatibleError,
+            match="external-vs-resident bundle mismatch",
+        ):
             verify_trellismx_p8_attachment(attached)
         rt.expert_rate[0] = orig_rate0
         verify_trellismx_p8_attachment(attached)
 
-        # Rebinding the external pool after attachment invalidates the pinned stream handle.
+        # Rebinding the external pool resets stale offsets to 0 and invalidates
+        # the pinned stream handle on the existing attachment.
         new_pool = torch.zeros(min_bytes + 2048, dtype=torch.uint8)
         rt.bind_external_stream_pool(new_pool)
+        assert torch.equal(
+            rt.w13_expert_base_upload, torch.zeros_like(rt.w13_expert_base_upload)
+        )
+        assert torch.equal(rt.w2_expert_base, torch.zeros_like(rt.w2_expert_base))
         with pytest.raises(TrellisMxP8IncompatibleError):
             verify_trellismx_p8_attachment(attached)
 
@@ -947,3 +1060,86 @@ def test_p8_external_pool_64bit_offset_past_int32_word_boundary() -> None:
     finally:
         del pool_bytes, pool_u32
         torch.cuda.empty_cache()
+
+
+def test_p8_external_pool_rebind_to_smaller_pool_resets_offsets_and_launches_safely() -> (
+    None
+):
+    """Rebinding from a large pool with huge offsets to a minimal single-slab pool resets offsets and launches safely."""
+    _require_sm120()
+    dev = torch.device("cuda")
+    experts, hidden, intermediate, topk = 4, 512, 256, 2
+    tensors, metadata = _synthetic_per_expert_v2_sidecar(
+        experts=experts,
+        hidden=hidden,
+        intermediate=intermediate,
+        world_size=1,
+        alphabet="e4m3",
+        compander_scale=2.0,
+        seed=909,
+    )
+    opts = P8RuntimeOptions(
+        compact_scale_storage=True,
+        compact_input_storage=True,
+        csf_inline_scales=True,
+    )
+
+    slab_bytes = (hidden // 16) * (intermediate // 16) * RATE_TILE_U32["k4"] * 4
+    dummy_floor = max(experts * 2 * intermediate * 16, experts * hidden * 16)
+    small_pool_bytes = max(slab_bytes, dummy_floor)
+    assert slab_bytes == 65536 and dummy_floor == 32768 and small_pool_bytes == 65536
+
+    # Initial large pool (~32 MiB) with offsets far past small_pool_bytes.
+    large_pool = torch.zeros(32 * 1024 * 1024, dtype=torch.uint8, device=dev)
+    rt = P8NativeTPMoE(
+        P8TensorSource(tensors, metadata),
+        layer=0,
+        tp_rank=0,
+        world_size=1,
+        device=dev,
+        topk=topk,
+        hidden=hidden,
+        intermediate=intermediate,
+        options=opts,
+        external_stream_pool=large_pool,
+    )
+    orig_w13_base_upload = rt.w13_expert_base_upload
+    orig_w2_base = rt.w2_expert_base
+    # Populate large 4-word-aligned offsets that would OOB small_pool by >100x if left stale.
+    rt.w13_expert_base_upload.fill_(4 * 1024 * 1024)
+    rt.w2_expert_base.fill_(6 * 1024 * 1024)
+
+    # Rebind to a minimal single-slab pool: stale offsets must reset to 0 in-place.
+    small_pool = torch.zeros(small_pool_bytes, dtype=torch.uint8, device=dev)
+    rt.bind_external_stream_pool(small_pool)
+    assert rt.w13_expert_base_upload is orig_w13_base_upload
+    assert rt.w2_expert_base is orig_w2_base
+    assert torch.equal(
+        rt.w13_expert_base_upload, torch.zeros_like(rt.w13_expert_base_upload)
+    )
+    assert torch.equal(rt.w13_expert_base, torch.zeros_like(rt.w13_expert_base))
+    assert torch.equal(rt.w2_expert_base, torch.zeros_like(rt.w2_expert_base))
+
+    # Immediate zero-init warmup launch on small_pool (both m=1 direct and m=17 grouped)
+    # must execute without OOB faults and produce finite outputs.
+    for tokens in (1, 17):
+        rt.install_compiled_programs(
+            compile_p8_programs(rt.program_spec, tokens, 0), tokens
+        )
+        (scratch_spec,) = rt.scratch_specs(dev, tokens)
+        scratch = torch.zeros(scratch_spec.nbytes, dtype=torch.uint8, device=dev)
+        torch.manual_seed(910 + tokens)
+        x = (
+            torch.randn(tokens, hidden, device=dev, dtype=torch.bfloat16) * 0.01
+        ).contiguous()
+        ids = torch.randint(0, experts, (tokens, topk), device=dev, dtype=torch.int32)
+        for row in range(tokens):
+            if ids[row, 0] == ids[row, 1]:
+                ids[row, 1] = (ids[row, 0] + 1) % experts
+        w = torch.softmax(
+            torch.randn(tokens, topk, device=dev, dtype=torch.float32), dim=-1
+        )
+        out = torch.empty_like(x)
+        rt(x, w, ids, out=out, scratch=scratch)
+        torch.cuda.synchronize()
+        assert torch.isfinite(out).all()
