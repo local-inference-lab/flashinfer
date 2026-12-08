@@ -40,7 +40,7 @@ from b12x._lib.intrinsics.memory import (
 from b12x._lib.intrinsics.packed import frag_layout_swizzle_16b_to_8b
 from b12x._lib.intrinsics.mma import mxfp8_mma_m16n8k32_f32_e4m3
 from cutlass import Int64
-from b12x._lib.utils.device import current_cuda_stream
+from b12x._lib.utils.device import current_cuda_stream, effective_cooperative_sms
 
 
 _INDEX_HEAD_DIM = 128
@@ -387,9 +387,8 @@ def _make_paged_index_k_tma_source(
     return _assume_paged_k_tma_source_aligned(t_pages)
 
 
-@lru_cache(maxsize=16)
 def _default_dsa_persistent_ctas(device_index: int) -> int:
-    num_sms = int(torch.cuda.get_device_properties(device_index).multi_processor_count)
+    num_sms = int(effective_cooperative_sms(device_index))
     return max(num_sms * 4, 1)
 
 
@@ -951,6 +950,7 @@ class DSAPagedLogitsKernel:
         if cta_idx < total_work:
             if tx == 0:
                 cute.arch.mbarrier_init(mbar_ptr_k, Int32(1))
+            cute.arch.mbarrier_init_fence()
             if (warp_idx == Int32(0)) & (use_scalar_k_load_flag == Int32(0)):
                 cpasync.prefetch_descriptor(tma_atom_k)
 
@@ -1020,6 +1020,7 @@ class DSAPagedLogitsKernel:
                         _repack_k_page_to_permuted(
                             k_page_base_addr, k_page_perm_base_addr, tx
                         )
+                        cute.arch.fence_view_async_shared()
                         cute.arch.sync_threads()
 
                         valid_slots = seq_len - page_base
@@ -1394,6 +1395,7 @@ class DSAScheduledSingleRowLogitsKernel:
         ):
             if tx == 0:
                 cute.arch.mbarrier_init(mbar_ptr_k, Int32(1))
+            cute.arch.mbarrier_init_fence()
             if (warp_idx == Int32(0)) & (use_scalar_k_load_flag == Int32(0)):
                 cpasync.prefetch_descriptor(tma_atom_k)
 
@@ -1459,6 +1461,7 @@ class DSAScheduledSingleRowLogitsKernel:
                         _repack_k_page_to_permuted(
                             k_page_base_addr, k_page_perm_base_addr, tx
                         )
+                        cute.arch.fence_view_async_shared()
                         cute.arch.sync_threads()
 
                         valid_slots = seq_len - page_base
@@ -1754,6 +1757,7 @@ class DSAScheduledMultiRowLogitsKernel:
         ):
             if tx == 0:
                 cute.arch.mbarrier_init(mbar_ptr_k, Int32(1))
+            cute.arch.mbarrier_init_fence()
             if (warp_idx == Int32(0)) & (use_scalar_k_load_flag == Int32(0)):
                 cpasync.prefetch_descriptor(tma_atom_k)
 
@@ -1851,6 +1855,7 @@ class DSAScheduledMultiRowLogitsKernel:
                                 _repack_k_page_to_permuted(
                                     k_page_base_addr, k_page_perm_base_addr, tx
                                 )
+                                cute.arch.fence_view_async_shared()
                                 cute.arch.sync_threads()
 
                                 valid_slots = seq_len - page_base
@@ -2492,7 +2497,7 @@ def run_paged_logits_kernel(
         )
     compile_spec = KernelCompileSpec.from_key(
         "attention.indexer.paged_logits",
-        2,
+        3,
         cache_key,
     )
     b12x_launch(
@@ -3006,7 +3011,7 @@ def _run_paged_tiled_logits_kernel_common(
         )
     compile_spec = KernelCompileSpec.from_key(
         "attention.indexer.paged_tiled_logits",
-        2,
+        3,
         cache_key,
     )
     if launcher is not None:
@@ -3061,7 +3066,7 @@ def _env_indexer_stream_scorer_enabled() -> bool:
 
 def _resolve_stream_scorer_ctas(*, device_index: int, q_rows: int) -> int:
     """One wave of 1024-thread CTAs (1 CTA/SM) split evenly across rows."""
-    num_sms = int(torch.cuda.get_device_properties(device_index).multi_processor_count)
+    num_sms = int(effective_cooperative_sms(device_index))
     rows = max(1, int(q_rows))
     return max(1, (num_sms + rows - 1) // rows)
 

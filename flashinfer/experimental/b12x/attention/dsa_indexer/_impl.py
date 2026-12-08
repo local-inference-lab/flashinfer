@@ -8,6 +8,8 @@ from dataclasses import dataclass
 
 import torch
 
+from b12x._lib.utils.device import effective_cooperative_sms
+
 from .kernel import (
     IndexerScoreMode,
     IndexerOutputMode,
@@ -76,6 +78,7 @@ def build_paged_mqa_schedule_metadata(
     block_kv: int,
     num_sms: int | None = None,
     out: torch.Tensor | None = None,
+    reserve_sms: int = 0,
 ) -> torch.Tensor:
     """Build paged-MQA schedule metadata on the input device."""
 
@@ -112,9 +115,7 @@ def build_paged_mqa_schedule_metadata(
             num_sms = out.shape[0] - 1
     if num_sms is None:
         if context_lens.device.type == "cuda":
-            num_sms = torch.cuda.get_device_properties(
-                context_lens.device
-            ).multi_processor_count
+            num_sms = effective_cooperative_sms(context_lens.device, reserve_sms)
         else:
             num_sms = 1
     if num_sms <= 0:

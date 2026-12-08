@@ -42,7 +42,7 @@ from b12x._lib.compiler import compile as b12x_compile
 from b12x._lib.compile_plan import attach_programs
 from b12x._lib.program_cache import program_cache
 from b12x._lib.runtime_control import raise_if_kernel_resolution_frozen
-from b12x._lib.utils.device import current_cuda_stream
+from b12x._lib.utils.device import current_cuda_stream, require_min_compute_sms
 from b12x._lib.utils.pointers import make_ptr
 
 from ._cute_intrinsics import (
@@ -491,6 +491,12 @@ def get_launcher(
         addend_address: int = 0,
     ) -> None:
         """Launch the compiled kernel with runtime scalar arguments."""
+        launch_stream = current_cuda_stream()
+        require_min_compute_sms(
+            int(grid_x),
+            stream=launch_stream,
+            owner="RoCE oneshot",
+        )
         raw(
             make_ptr(
                 cutlass.Uint32, input_address, cute.AddressSpace.gmem, assumed_align=16
@@ -512,7 +518,7 @@ def get_launcher(
             int(poison_address),
             int(spin_limit),
             int(grid_x),
-            current_cuda_stream(),
+            launch_stream,
         )
 
     _PREPARED_LAUNCHERS.add(process_key)

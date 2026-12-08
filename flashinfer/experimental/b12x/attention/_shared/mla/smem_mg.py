@@ -20,6 +20,8 @@ _KV_BUF_COUNT = 2
 _W_FP8_BUF_COUNT = 2
 _MATH_WARPS = 8
 _W_FP8_PAD = 16
+# full[0..kv_bufs-1] + empty[0..kv_bufs-1] mbarriers (8 bytes each).
+_MBAR_BYTES = _KV_BUF_COUNT * 2 * 8
 
 
 def _align_up(value: int, alignment: int) -> int:
@@ -139,16 +141,14 @@ def make_smem_layout_mg(
     # ldmatrix fragments live (and spilled) across the full kernel.
     alias_qrope = bf16_qk or is_glm
     dsv41_fp8_pv = traits.model_type == ModelType.DSV41 and traits.fp8_internal
-    # DSV4.1 BF16 at mg_n_hg==2 uses a hybrid KV stage: three 64x304B buffers
-    # (58,368B total) triple-buffer indexed NVFP4 tiles (304B bank-conflict-free
-    # stride) and single-buffer 64x544B SWA MXFP8 tiles in slots 0..1 (34,816B
-    # <= 38,912B) while slot 2 prefetches the first indexed tile, fitting 32
-    # heads/CTA within the 101,376B SM120 carveout (99,968B total).
-    dsv41_hybrid_kv = (
-        traits.model_type == ModelType.DSV41
-        and not traits.fp8_internal
-        and mg_n_hg == 2
-    )
+    dsv41_bf16 = traits.model_type == ModelType.DSV41 and not traits.fp8_internal
+    # DSV4.1 BF16 at mg_n_hg==2 uses a 3-stage hybrid KV region: three 64x304B
+    # indexed NVFP4 buffers (58,368B total, 304B bank-conflict-free stride)
+    # allow simultaneous PV(t), QK(t+1), and async IO(t+2), while SWA MXFP8
+    # tiles (64x544B = 34,816B) occupy the low span with the third indexed slot
+    # [38,912B, 58,368B) disjoint for SWA-to-indexed prefetch. Total SMEM is
+    # 99,968B <= 101,376B SM120 carveout.
+    dsv41_hybrid_kv = dsv41_bf16 and mg_n_hg == 2
     if dsv41_hybrid_kv:
         bufs = 3
     # Keep the model-native padded KV row in both compute modes.  DSV4's 464-B
@@ -256,7 +256,9 @@ def make_smem_layout_mg(
 
     off = _align_up(off, 16)
     mbar_off = off
-    mbar_bytes = _align_up(bufs * 8, 16)
+    # DSV4.1 BF16 reserves 10 mbarriers (80 B): SWA full[0..1], indexed
+    # full[0..2], indexed empty[0..2], and SWA empty[0..1].
+    mbar_bytes = 10 * 8 if dsv41_bf16 else _MBAR_BYTES
     off = mbar_off + mbar_bytes
 
     reduce_off = off
@@ -266,9 +268,23 @@ def make_smem_layout_mg(
     reduce_bytes = mg_n_hg * reduce_group_bytes
     off = reduce_off + reduce_bytes
 
+    is_glm_next_fp8 = (
+        not bf16_qk
+        and traits.model_type == ModelType.GLM_NEXT
+        and traits.scale_format == ScaleFormat.ARBITRARY_FP32
+        and traits.nt_per_warp_xv == 2
+    )
+
     w_head_sc_off = off
     w_head_sc_stride = hpb
-    w_head_sc_group_bytes = n_v_chunks * hpb * 4
+    if is_glm_next_fp8:
+        # Lock-free per-warp packed BF16x2 absmax scratch: [g, vc, gid ^ vc, warp_id] u32
+        # where gid indexes hpb // 2 = 8 head pairs (packing heads (gid, gid + 8) into one
+        # u32), giving n_v_chunks * (hpb // 2) * _MATH_WARPS * 4 = n_v_chunks * hpb * _MATH_WARPS * 2 B
+        # (8 warps * 4 B = 32 B per (g, vc, gid) for conflict-free LDS.128).
+        w_head_sc_group_bytes = n_v_chunks * hpb * _MATH_WARPS * 2
+    else:
+        w_head_sc_group_bytes = n_v_chunks * hpb * 4
     w_head_sc_bytes = mg_n_hg * w_head_sc_group_bytes
     off = w_head_sc_off + w_head_sc_bytes
 
@@ -276,11 +292,14 @@ def make_smem_layout_mg(
     w_fp8_stride = bi + _W_FP8_PAD
     w_fp8_group_bytes = hpb * w_fp8_stride
     w_fp8_parity_bytes = mg_n_hg * w_fp8_group_bytes
-    w_fp8_bufs = (
-        4
-        if (is_glm and traits.scale_format == ScaleFormat.ARBITRARY_FP32)
-        else _W_FP8_BUF_COUNT
-    )
+    if is_glm_next_fp8 and mg_n_hg == 1:
+        # Single-head-group GLM_NEXT stages all four FP16 V-chunks simultaneously
+        # (4 * 2,304 B = 9,216 B <= 10,240 B) to eliminate inter-pair barriers.
+        w_fp8_bufs = 8
+    elif is_glm and traits.scale_format == ScaleFormat.ARBITRARY_FP32:
+        w_fp8_bufs = 4
+    else:
+        w_fp8_bufs = _W_FP8_BUF_COUNT
     off = w_fp8_off + w_fp8_parity_bytes * w_fp8_bufs
 
     if alias_qrope:
@@ -557,16 +576,19 @@ def _run_module_asserts() -> None:
     )
     v41_bf16_1 = make_smem_layout_mg(v41_bf16, mg_n_hg=1)
     assert v41_bf16_1.kv_smem_stride == 544
+    assert v41_bf16_1.kv_fp8_buf_bytes * v41_bf16_1.kv_bufs >= 3 * 64 * 304
+    assert v41_bf16_1.mbar_bytes == 80
     assert v41_bf16_1.total_bytes < SM120_SMEM_CARVEOUT_BYTES
     get_prefill_mg_shared_storage_cls(v41_bf16, mg_n_hg=1)
 
     v41_bf16_2 = make_smem_layout_mg(v41_bf16, mg_n_hg=2)
     assert v41_bf16_2.heads_per_cta == 32
-    assert v41_bf16_2.kv_bufs == 3
     assert v41_bf16_2.kv_smem_stride == 304
+    assert v41_bf16_2.kv_bufs == 3
     assert v41_bf16_2.kv_fp8_buf_bytes == 64 * 304
     assert v41_bf16_2.kv_fp8_buf_bytes * (v41_bf16_2.kv_bufs - 1) >= 64 * 544
-    assert v41_bf16_2.mbar_bytes >= v41_bf16_2.kv_bufs * 8
+    assert v41_bf16_2.kv_fp8_buf_bytes * v41_bf16_2.kv_bufs >= 64 * 544 + 64 * 304
+    assert v41_bf16_2.mbar_bytes == 80
     assert v41_bf16_2.mbar_bytes % 16 == 0
     assert v41_bf16_2.total_bytes < SM120_SMEM_CARVEOUT_BYTES, (
         f"V4.1 BF16 MG2 prefill smem {v41_bf16_2.total_bytes}B exceeds "

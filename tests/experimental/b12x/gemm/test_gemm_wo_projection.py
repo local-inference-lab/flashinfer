@@ -389,6 +389,65 @@ def test_pack_fp8_block_scaled_weight_accepts_float_scales() -> None:
     )
 
 
+def test_scale_is_exact_ue8m0_accepts_min_subnormal_and_rejects_nonfinite() -> None:
+    """Exact UE8M0 float validation accepts all 255 finite powers of two [2**-127, 2**127] and rejects +inf/NaN."""
+    from b12x.gemm._shared.wo_mxfp8 import _scale_is_exact_ue8m0
+
+    all_finite_u8 = torch.arange(255, dtype=torch.uint8)
+    all_finite_f32 = all_finite_u8.view(torch.float8_e8m0fnu).to(torch.float32)
+    assert _scale_is_exact_ue8m0(all_finite_f32) is True
+    assert _scale_is_exact_ue8m0(torch.tensor([2.0**-127], dtype=torch.float32)) is True
+    assert _scale_is_exact_ue8m0(torch.tensor([2.0**127], dtype=torch.float32)) is True
+    assert _scale_is_exact_ue8m0(torch.tensor([2.0**-127], dtype=torch.float64)) is True
+
+    for bad in (
+        torch.tensor([float("inf")], dtype=torch.float32),
+        torch.tensor([1.0, float("inf")], dtype=torch.float32),
+        torch.tensor([float("-inf")], dtype=torch.float32),
+        torch.tensor([float("nan")], dtype=torch.float32),
+        torch.tensor([0.0], dtype=torch.float32),
+        torch.tensor([-1.0], dtype=torch.float32),
+        torch.tensor([2.0**-128], dtype=torch.float32),
+        torch.tensor([1.5], dtype=torch.float32),
+        torch.tensor([1.0 + 1e-12], dtype=torch.float64),
+    ):
+        assert _scale_is_exact_ue8m0(bad) is False, f"expected False for {bad!r}"
+
+
+def test_pack_fp8_block_scaled_weight_1x32_min_ue8m0_and_rejects_inf() -> None:
+    """1x32 weight packing accepts minimum UE8M0 scale 2**-127 (byte 0) and rejects +inf."""
+    require_b12x()
+
+    m, k = 128, 256
+    weight = torch.ones((m, k), device="cuda", dtype=torch.float8_e4m3fn)
+    scale_min = torch.full((m, k // 32), 2.0**-127, device="cuda", dtype=torch.float32)
+    scale_min[0, 1] = 1.0
+    scale_min[0, 2] = 2.0**127
+
+    packed = pack_fp8_block_scaled_weight_mxfp8(
+        weight,
+        scale_min,
+        m=m,
+        k=k,
+        block_size=(1, 32),
+    )
+    got_u8 = packed.scale_rows.view(torch.uint8)[0]
+    assert int(got_u8[0, 0].item()) == 0
+    assert int(got_u8[0, 1].item()) == 127
+    assert int(got_u8[0, 2].item()) == 254
+
+    scale_inf = torch.ones((m, k // 32), device="cuda", dtype=torch.float32)
+    scale_inf[0, 0] = float("inf")
+    with pytest.raises(ValueError, match="1x32 weight scales must be exact UE8M0"):
+        pack_fp8_block_scaled_weight_mxfp8(
+            weight,
+            scale_inf,
+            m=m,
+            k=k,
+            block_size=(1, 32),
+        )
+
+
 def test_quantize_mxfp8_rows_dequantizes_on_gpu() -> None:
     require_b12x()
     torch.manual_seed(20260522)

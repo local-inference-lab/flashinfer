@@ -6,7 +6,7 @@ from b12x._lib.quant.block_codec import BLOCK_CODECS
 
 import math
 from collections.abc import Mapping
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from functools import lru_cache
 from types import MappingProxyType
 
@@ -304,6 +304,14 @@ def _query(
             has_nvfp4 and experts._impl.can_share_input(input_scales_static=True)
         ),
         csf_inline_scales=plan.csf_inline_scales,
+        csf_inline_scales_versioned=(
+            not plan.csf_inline_scales
+            or (lsc := getattr(experts._impl, "nvfp4_csf", None)) is None
+            or (
+                _tensor_version_or_none(lsc.first.scales.storage) is not None
+                and _tensor_version_or_none(lsc.second.scales.storage) is not None
+            )
+        ),
         a4_prefill=invocation.get("a4_prefill"),
         autotune_effort=capture_autotune_effort().value,
         prequantized_input=capacity.input_format == "mxfp8",
@@ -461,6 +469,32 @@ class _W4A16PrimaryLaunches:
     route_pack: object | None
     native_direct: object | None = None
     a4_prefill: object | None = None
+    decode_topk_sum: object | None = None
+    decode_mapped_topk_sum: object | None = None
+    topk_sum_prefill_min_m: int = 0
+
+    def _select_topk_sum(
+        self,
+        *,
+        tokens: int,
+        route_ids_dtype: torch.dtype,
+        has_route_map: bool,
+    ):
+        table = self.mapped_topk_sum if has_route_map else self.topk_sum
+        decode_table = (
+            self.decode_mapped_topk_sum if has_route_map else self.decode_topk_sum
+        )
+        if decode_table is not None:
+            min_m = self.topk_sum_prefill_min_m
+            if min_m <= 0:
+                from b12x.moe._shared.kernels.w4a16.kernel.config import (
+                    _TOPK_SUM_PREFILL_MIN_M,
+                )
+
+                min_m = _TOPK_SUM_PREFILL_MIN_M
+            if int(tokens) < min_m:
+                table = decode_table
+        return table[route_ids_dtype]
 
     def select_a4(
         self,
@@ -525,7 +559,15 @@ class _W4A16PrimaryLaunches:
             )
         )
         if native_direct:
-            return self.packed, self.topk_sum[route_ids_dtype], None
+            return (
+                self.packed,
+                self._select_topk_sum(
+                    tokens=tokens,
+                    route_ids_dtype=route_ids_dtype,
+                    has_route_map=False,
+                ),
+                None,
+            )
         direct = (
             int(tokens) == self.tokens
             and self.route_mode != "packed"
@@ -536,9 +578,11 @@ class _W4A16PrimaryLaunches:
         if direct:
             return (
                 self.direct_mapped if has_route_map else self.direct,
-                (self.mapped_topk_sum if has_route_map else self.topk_sum)[
-                    route_ids_dtype
-                ],
+                self._select_topk_sum(
+                    tokens=tokens,
+                    route_ids_dtype=route_ids_dtype,
+                    has_route_map=has_route_map,
+                ),
                 None,
             )
         if self.route_pack is None:
@@ -547,7 +591,11 @@ class _W4A16PrimaryLaunches:
             )
         return (
             self.packed_mapped if has_route_map else self.packed,
-            (self.mapped_topk_sum if has_route_map else self.topk_sum)[route_ids_dtype],
+            self._select_topk_sum(
+                tokens=tokens,
+                route_ids_dtype=route_ids_dtype,
+                has_route_map=has_route_map,
+            ),
             self.route_pack,
         )
 
@@ -564,6 +612,16 @@ class _W4A16PrimaryLaunches:
                     ()
                     if self.mapped_topk_sum is None
                     else self.mapped_topk_sum.values()
+                ),
+                *(
+                    ()
+                    if self.decode_topk_sum is None
+                    else self.decode_topk_sum.values()
+                ),
+                *(
+                    ()
+                    if self.decode_mapped_topk_sum is None
+                    else self.decode_mapped_topk_sum.values()
                 ),
                 self.native_direct,
                 *(() if self.route_pack is None else self.route_pack.carriers()),
@@ -585,6 +643,7 @@ def _w4a16_primary_launches(scratch, caps) -> _W4A16PrimaryLaunches:
     from b12x.moe._shared.kernels.w4a16.kernel.config import (
         _DEFAULT_MAX_SHARED_MEM,
         _MAX_DIRECT_TOPK_ROUTE_M,
+        _TOPK_SUM_PREFILL_MIN_M,
         _W4A16_SMALL_M_DIRECT_MAX_M,
     )
     from b12x.moe._shared.kernels.w4a16.kernel.types import (
@@ -596,6 +655,9 @@ def _w4a16_primary_launches(scratch, caps) -> _W4A16PrimaryLaunches:
     )
     from b12x.moe._shared.kernels.w4a16.kernel.fused_launch import (
         compile_w4a16_fused_moe,
+    )
+    from b12x.moe._shared.kernels.w4a16.kernel.sum import (
+        _select_w4a16_topk_sum_vec8_tiles_h,
     )
     from b12x.moe._shared.kernels.w4a16.kernel.sum_launch import compile_w4a16_topk_sum
     from b12x.moe._shared.kernels.w4a16.route_pack import (
@@ -822,6 +884,44 @@ def _w4a16_primary_launches(scratch, caps) -> _W4A16PrimaryLaunches:
                 for dtype in (torch.int32, torch.int64)
             }
         )
+        decode_topk_sum = None
+        decode_mapped_topk_sum = None
+        if _select_w4a16_topk_sum_vec8_tiles_h(
+            m=tokens,
+            topk=core.num_topk,
+            hidden_size=core.k,
+        ) != _select_w4a16_topk_sum_vec8_tiles_h(
+            m=1,
+            topk=core.num_topk,
+            hidden_size=core.k,
+        ):
+            decode_topk_sum = MappingProxyType(
+                {
+                    dtype: compile_w4a16_topk_sum(
+                        m=1,
+                        topk=core.num_topk,
+                        hidden_size=core.k,
+                        element_dtype=element_dtype,
+                        route_ids_dtype=dtype,
+                    )
+                    for dtype in (torch.int32, torch.int64)
+                }
+            )
+            decode_mapped_topk_sum = MappingProxyType(
+                {
+                    dtype: compile_w4a16_topk_sum(
+                        m=1,
+                        topk=core.num_topk,
+                        hidden_size=core.k,
+                        element_dtype=element_dtype,
+                        num_experts=core.weight_E,
+                        route_num_experts=caps.route_num_experts or core.weight_E,
+                        route_ids_dtype=dtype,
+                        use_expert_map=True,
+                    )
+                    for dtype in (torch.int32, torch.int64)
+                }
+            )
         route_pack = compile_w4a16_route_pack_launches(
             tokens=tokens,
             topk=core.num_topk,
@@ -891,6 +991,9 @@ def _w4a16_primary_launches(scratch, caps) -> _W4A16PrimaryLaunches:
         route_pack=route_pack,
         native_direct=native_direct,
         a4_prefill=a4_prefill,
+        decode_topk_sum=decode_topk_sum,
+        decode_mapped_topk_sum=decode_mapped_topk_sum,
+        topk_sum_prefill_min_m=_TOPK_SUM_PREFILL_MIN_M,
     )
 
 
@@ -1035,6 +1138,10 @@ def _nvfp4_decode_tc_launches(plan, caps):
             swiglu_clamp_after_silu=plan.swiglu_clamp_after_silu,
             fast_math=bool(caps.w4a16_fast_math),
             use_slot_map=False,
+            csf_inline_scales=bool(
+                caps.weight_plan.csf_inline_scales
+                and plan.decode_config.csf_inline_scales
+            ),
             device_ordinal=ordinal,
         )
         for dtype in (torch.int32, torch.int64)
@@ -1337,20 +1444,39 @@ def _program_carriers(
                 for dtype in (torch.int32, torch.int64)
             )
         if plan.deterministic_output:
+            from b12x.moe._shared.kernels.w4a16.kernel.sum import (
+                _select_w4a16_topk_sum_vec8_tiles_h,
+            )
             from b12x.moe._shared.kernels.w4a16.kernel.sum_launch import (
                 compile_w4a16_topk_sum,
             )
 
             # The dynamic kernel writes one result per routed pair. Its
-            # deterministic reduction is a separate retained launch.
-            launches.append(
-                compile_w4a16_topk_sum(
-                    m=exact_m,
+            # deterministic reduction is a separate retained launch. Warm every
+            # distinct vec8 tiling bucket reachable for live 1 <= m <= exact_m
+            # so sub-capacity calls hit _SUM_CACHE under frozen resolution.
+            element_dtype = _impl._w4a16_element_dtype(plan.dtype)
+            seen_tiles_h: set[int | None] = set()
+            for sum_m in (1, exact_m):
+                tiles_h = _select_w4a16_topk_sum_vec8_tiles_h(
+                    m=sum_m,
                     topk=plan.num_topk,
                     hidden_size=plan.k,
-                    element_dtype=_impl._w4a16_element_dtype(plan.dtype),
                 )
-            )
+                if tiles_h in seen_tiles_h:
+                    continue
+                seen_tiles_h.add(tiles_h)
+                for dtype in (torch.int32, torch.int64):
+                    launches.append(
+                        compile_w4a16_topk_sum(
+                            m=sum_m,
+                            topk=plan.num_topk,
+                            hidden_size=plan.k,
+                            element_dtype=element_dtype,
+                            apply_topk_weights=False,
+                            route_ids_dtype=dtype,
+                        )
+                    )
     return tuple(launches)
 
 
@@ -1575,6 +1701,149 @@ def compile_fused_moe(
     )
 
 
+def _tensor_version_or_none(tensor: torch.Tensor) -> int | None:
+    if tensor.is_inference():
+        return None
+    try:
+        return int(tensor._version)
+    except RuntimeError:
+        return None
+
+
+@dataclass(frozen=True, eq=False)
+class _CsfPlaneSnapshot:
+    plane: object
+    storage: torch.Tensor
+    data_ptr: int
+    version: int
+
+    def matches(self, other: _CsfPlaneSnapshot) -> bool:
+        return (
+            self.plane is other.plane
+            and self.storage is other.storage
+            and self.data_ptr == other.data_ptr
+            and self.version == other.version
+        )
+
+
+@dataclass(frozen=True, eq=False)
+class _CsfValidationCacheEntry:
+    first: _CsfPlaneSnapshot
+    second: _CsfPlaneSnapshot
+    k: int
+    n: int
+    num_experts: int
+    device: torch.device
+
+    def matches(self, other: _CsfValidationCacheEntry) -> bool:
+        return (
+            self.first.matches(other.first)
+            and self.second.matches(other.second)
+            and self.k == other.k
+            and self.n == other.n
+            and self.num_experts == other.num_experts
+            and self.device == other.device
+        )
+
+
+def _csf_plane_snapshot(plane: object) -> _CsfPlaneSnapshot | None:
+    storage = getattr(plane, "storage", None)
+    if not isinstance(storage, torch.Tensor):
+        return None
+    ver = _tensor_version_or_none(storage)
+    if ver is None:
+        return None
+    return _CsfPlaneSnapshot(
+        plane=plane, storage=storage, data_ptr=int(storage.data_ptr()), version=ver
+    )
+
+
+def _require_matching_csf_inline_storage(
+    exec_decoder: object, expert_decoder: object | None
+) -> None:
+    if expert_decoder is None:
+        return
+    if (
+        exec_decoder.first.scales.storage is not expert_decoder.first.scales.storage
+        or exec_decoder.second.scales.storage
+        is not expert_decoder.second.scales.storage
+    ):
+        raise ValueError(
+            "Scale expansion plans for nvfp4_decode_tc inline CSF must share "
+            "the expert weights compressed scale storage"
+        )
+
+
+def _validate_or_reuse_csf_inline_planes(
+    cache: list[_CsfValidationCacheEntry],
+    first_plane: object,
+    second_plane: object,
+    *,
+    k: int,
+    n: int,
+    num_experts: int,
+    device: torch.device,
+) -> bool:
+    """Validate or reuse cached version-tracked CSF inline scale planes.
+
+    Returns True when both planes are validated for this binding (either via a
+    matching version-tracked snapshot or fresh ``check_header=True`` validation
+    outside CUDA graph capture), and False when the target stream is currently
+    capturing without a matching snapshot.
+
+    Unversioned storage (such as tensors created under ``torch.inference_mode()``)
+    never populates the version cache so a missing version counter is never
+    treated as proof of immutability; it validates cleanly outside capture and
+    fails closed if bound fresh during capture.
+    """
+    from b12x.moe._shared.kernels.nvfp4_decode_tc import (
+        _is_cuda_stream_capturing,
+        validate_nvfp4_decode_tc_csf_plane,
+    )
+
+    cur1 = _csf_plane_snapshot(first_plane)
+    cur2 = _csf_plane_snapshot(second_plane)
+    entry = (
+        _CsfValidationCacheEntry(
+            first=cur1,
+            second=cur2,
+            k=int(k),
+            n=int(n),
+            num_experts=int(num_experts),
+            device=device,
+        )
+        if cur1 is not None and cur2 is not None
+        else None
+    )
+    if cache and entry is not None and cache[0].matches(entry):
+        return True
+    if _is_cuda_stream_capturing(device):
+        return False
+    validate_nvfp4_decode_tc_csf_plane(
+        first_plane,
+        rows=2 * int(n),
+        columns=int(k) // 16,
+        num_experts=int(num_experts),
+        device=device,
+        name="w1s_base",
+        check_header=True,
+    )
+    validate_nvfp4_decode_tc_csf_plane(
+        second_plane,
+        rows=int(k),
+        columns=int(n) // 16,
+        num_experts=int(num_experts),
+        device=device,
+        name="w2s_base",
+        check_header=True,
+    )
+    if entry is not None:
+        cache[:] = [entry]
+    else:
+        cache.clear()
+    return True
+
+
 @dataclass(frozen=True)
 class _FusedMoeState:
     experts: PreparedExperts
@@ -1594,6 +1863,9 @@ class _FusedMoeState:
     # TrellisMX: the arm's plan and buffers when this variant's token count is
     # one the arm serves, built here so dispatch only looks it up.
     trellismx_smallm_plan: object | None = None
+    csf_inline_validation_cache: list[_CsfValidationCacheEntry] = field(
+        default_factory=list, repr=False, compare=False, hash=False
+    )
 
     def _precision_choice(self, requested):
         if self.a4_prefill is None:
@@ -1806,6 +2078,23 @@ class _FusedMoeState:
         decoder = binding.experts.nvfp4_csf
         if (
             decoder is not None
+            and binding.implementation == "micro"
+            and binding.quant_mode == "nvfp4"
+            and self.config.nvfp4_decode_tc
+            and self.config.csf_inline_scales
+        ):
+            if _validate_or_reuse_csf_inline_planes(
+                self.csf_inline_validation_cache,
+                decoder.first.scales,
+                decoder.second.scales,
+                k=int(binding.k),
+                n=int(binding.n),
+                num_experts=int(binding.weight_E),
+                device=binding.device,
+            ):
+                binding = replace(binding, csf_inline_scales_validated=True)
+        if (
+            decoder is not None
             and decoder.packed_route_geometry is not None
             and binding.route_pack_launches is not None
             and binding.route_expert_map is None
@@ -1850,8 +2139,59 @@ class _FusedMoeState:
         )
 
     def run_sparse(self, binding):
-        from ._impl import b12x_sparse_moe_fp4
+        """Prepared routing plus this state's dense prepared expert bind."""
+        import torch
 
+        from ._impl import (
+            TPMoEWorkspacePool,
+            _normalize_quant_mode_requested,
+            _normalize_swiglu_params,
+            _select_sparse_routing,
+        )
+
+        caps = self.scratch.caps
+        if binding.decode_config is not None and binding.decode_config != self.config:
+            raise ValueError("decode_config differs from the prepared plan's config")
+        fast_math = caps.w4a16_fast_math
+        if binding.fast_math is not None and bool(binding.fast_math) != fast_math:
+            raise ValueError("fast_math differs from the prepared numerical contract")
+        if (
+            binding.quant_mode is not None
+            and _normalize_quant_mode_requested(binding.quant_mode) != caps.quant_mode
+        ):
+            raise ValueError("quant_mode differs from the prepared plan")
+        # The sparse binding stores swiglu parameters already normalized, so a
+        # caller default is the normalized default; only a non-default value
+        # that conflicts with the plan is rejected.
+        default_swiglu = _normalize_swiglu_params(
+            self.experts._impl.activation, None, None, None
+        )
+        plan_swiglu = _normalize_swiglu_params(
+            self.experts._impl.activation,
+            caps.swiglu_limit,
+            caps.swiglu_alpha,
+            caps.swiglu_beta,
+        )
+        for name, got, default, planned in zip(
+            ("swiglu_limit", "swiglu_alpha", "swiglu_beta"),
+            (binding.swiglu_limit, binding.swiglu_alpha, binding.swiglu_beta),
+            default_swiglu,
+            plan_swiglu,
+        ):
+            if got is not None and got != default and got != planned:
+                raise ValueError(f"{name} differs from the prepared plan")
+        # The plan compiles one clamp order; the binding default is False.
+        if binding.swiglu_clamp_after_silu and not caps.swiglu_clamp_after_silu:
+            raise ValueError("swiglu_clamp_after_silu differs from the prepared plan")
+        if int(binding.hidden_states.shape[1]) != int(caps.k):
+            raise ValueError("hidden size differs from the prepared plan")
+        top_k = (
+            int(binding.routing.topk_ids.shape[1])
+            if binding.routing is not None
+            else binding.top_k
+        )
+        if top_k is not None and int(top_k) != int(caps.num_topk):
+            raise ValueError("top_k differs from the prepared plan")
         if binding.routing is None:
             route = type(
                 "_Route",
@@ -1867,9 +2207,67 @@ class _FusedMoeState:
                 },
             )()
             self._check_route(route)
-        return b12x_sparse_moe_fp4(
-            binding=binding, route_topk_launcher=self.route_launcher
+        if (
+            binding.routing is not None
+            and binding.routed_scaling_factor != 1.0
+            and caps.apply_router_weight_on_input
+        ):
+            raise ValueError(
+                "routed_scaling_factor with caller routing is not supported when "
+                "the plan applies router weights on input"
+            )
+        # Resolve every failure before the route kernel launches.
+        pool = binding.scratch
+        if not isinstance(pool, TPMoEWorkspacePool):
+            raise TypeError(
+                "run_sparse requires a TPMoEWorkspacePool scratch; it caches the "
+                "prepared scratch buffers on the pool"
+            )
+        specs = self.scratch.scratch_specs()
+        device = binding.hidden_states.device
+        # Keyed by layout, so layers and variants with identical scratch share
+        # one buffer set (callers run one pool lane in stream order).
+        key = ("prepared_sparse", device, self.scratch.shapes_and_dtypes())
+        buffers = pool.workspaces.get(key)
+        if buffers is None:
+            if pool.frozen:
+                raise RuntimeError(
+                    "prepared sparse needs a non-frozen TPMoEWorkspacePool for its "
+                    "first call per scratch layout (pools with a shared arena are "
+                    "frozen at creation and are not supported by prepared sparse)"
+                )
+            if torch.cuda.is_current_stream_capturing():
+                raise RuntimeError(
+                    "prepared sparse scratch buffers are not allocated for CUDA "
+                    "graph capture; make one call with this pool before capture"
+                )
+            # The kernels own their per-call state, as on the dense prepared
+            # path. The buffers are zeroed once at allocation, outside capture.
+            buffers = tuple(
+                torch.zeros(spec.shape, dtype=spec.dtype, device=device)
+                for spec in specs
+            )
+            pool.workspaces[key] = buffers
+        selected = _select_sparse_routing(binding, self.route_launcher)
+        # A missing output is allocated by the expert launch, which knows the
+        # output layout and rejects allocation during graph capture.
+        dense = self.bind(
+            a=binding.hidden_states,
+            topk_ids=selected.topk_ids,
+            topk_weights=selected.topk_weights,
+            output=binding.output,
+            scratch=buffers,
+            input_scales_static=binding.input_scales_static,
+            fast_math=fast_math,
+            activation_amax=binding.activation_amax,
+            layer_idx=binding.layer_idx,
         )
+        result = self.run(dense)
+        if binding.routing is not None and binding.routed_scaling_factor != 1.0:
+            result.mul_(binding.routed_scaling_factor)
+        if binding.return_routing:
+            return result, selected
+        return result
 
 
 def variant_for(variants: Mapping[int, object], tokens: int):
@@ -1956,6 +2354,21 @@ def _validate_trellismx_declaration(experts, capacity, routing, invocation) -> N
         raise ValueError("TrellisMX does not take expert route maps")
     if invocation.get("a4_prefill") is True:
         raise ValueError("TrellisMX has no A4 prefill precision")
+    record = getattr(experts._impl.representation, "value", None)
+    if record is not None:
+        from ._impl import (
+            _PreparedW4A8TrellisWeights,
+            _require_unpacked_trellismx_fallback,
+        )
+
+        if isinstance(record, _PreparedW4A8TrellisWeights):
+            _require_unpacked_trellismx_fallback(record)
+        elif getattr(record, "trellis_alphabet", "e4m3") != "e4m3":
+            raise ValueError(
+                "non-P8 TrellisMX fallback supports alphabet='e4m3' only; "
+                f"got {record.trellis_alphabet!r} (attach a P8 runtime with "
+                "trellismx_p8.attach_trellismx_p8_runtime)"
+            )
 
 
 def plan(
@@ -2326,6 +2739,26 @@ def plan(
                 if scale_decoder is not None
                 else experts._impl
             )
+            csf_inline_validation_cache: list[_CsfValidationCacheEntry] = []
+            exec_decoder = execution_experts.nvfp4_csf
+            lp = scratch.launch_plan
+            if (
+                exec_decoder is not None
+                and lp.implementation == "micro"
+                and lp.quant_mode == "nvfp4"
+                and lp.decode_config.nvfp4_decode_tc
+                and lp.decode_config.csf_inline_scales
+            ):
+                _require_matching_csf_inline_storage(exec_decoder, lsc)
+                _validate_or_reuse_csf_inline_planes(
+                    csf_inline_validation_cache,
+                    exec_decoder.first.scales,
+                    exec_decoder.second.scales,
+                    k=int(lp.k),
+                    n=int(lp.n),
+                    num_experts=int(lp.weight_E),
+                    device=lp.device,
+                )
             return _FusedMoeState(
                 experts,
                 scratch,
@@ -2342,6 +2775,7 @@ def plan(
                 if query.source_format == "trellismx"
                 else None,
                 trellismx_smallm_plan=_trellismx_smallm_arm(execution_experts, query),
+                csf_inline_validation_cache=csf_inline_validation_cache,
             )
 
         return Plan(

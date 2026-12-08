@@ -823,6 +823,15 @@ class TrellisMxSmallM:
                 "the small-M arm requires the prepared TrellisMX bundle; got "
                 f"source_format={getattr(impl, 'source_format', None)!r}"
             )
+        record = getattr(getattr(impl, "representation", None), "value", None)
+        if record is not None:
+            from b12x.moe.fused_moe._impl import (
+                _PreparedW4A8TrellisWeights,
+                _require_unpacked_trellismx_fallback,
+            )
+
+            if isinstance(record, _PreparedW4A8TrellisWeights):
+                _require_unpacked_trellismx_fallback(record)
         hidden = int(impl.hidden_size)
         intermediate = int(impl.intermediate_size)
         num_experts = int(impl.num_experts)

@@ -194,12 +194,21 @@ def compile_window_stage(
     history_dtype: str,
     first_position: int,
     device_ordinal: int,
+    lookback: int | None = None,
 ):
     """Compile circular KV window staging kernel into FP8 caller-owned buffers."""
     import cutlass
     import cutlass.cute as cute
     from cutlass.cute.runtime import make_fake_tensor
 
+    kernel = WindowStageKernel(
+        heads=heads,
+        dim=dim,
+        capacity=capacity,
+        window=window,
+        first_position=first_position,
+        lookback=lookback,
+    )
     operands = tuple(
         make_fake_tensor(
             dtype,
@@ -211,20 +220,22 @@ def compile_window_stage(
     )
     with torch.cuda.device(device_ordinal):
         return compile_kernel(
-            WindowStageKernel(
-                heads=heads,
-                dim=dim,
-                capacity=capacity,
-                window=window,
-                first_position=first_position,
-            ),
+            kernel,
             *operands,
             cutlass.Int32(1),
             current_cuda_stream(),
             compile_spec=KernelCompileSpec.from_key(
                 "attention.window_stage",
-                2,
-                (heads, dim, capacity, window, history_dtype, first_position),
+                3,
+                (
+                    heads,
+                    dim,
+                    capacity,
+                    window,
+                    history_dtype,
+                    first_position,
+                    kernel.lookback,
+                ),
             ),
         )
 

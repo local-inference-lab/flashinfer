@@ -16,9 +16,8 @@ from ._impl import (
     run_kda,
 )
 from ._preparation import plan, invocation_from_tensors
-from ._tuning import GdnConfig, GdnQuery
+from ._tuning import GdnConfig, GdnQuery, KdaFusedVerifyQuery
 from ._commit import KdaCommitBinding, bind_kda_commit, run_kda_commit
-from ._fused_verify import KdaFusedVerifyQuery, plan_kda_fused_verify
 from ._kernels import _gdn_decode_op as gdn_decode_out
 
 
@@ -26,6 +25,41 @@ def is_supported(device=None) -> bool:
     """True when mandatory Qwen CuTe and its Triton auxiliaries are usable."""
     del device
     return has_cutlass_dsl() and has_triton()
+
+
+def plan_kda_fused_verify(
+    recurrence_plan,
+    conv_plan,
+    *,
+    conv_weight,
+    norm_weight,
+    conv_state,
+    block_v: int = 32,
+    dependencies: tuple[str, ...] = (),
+    decay_mode: str = "kda",
+    round_normalized: bool = False,
+    record_width: int | None = None,
+):
+    """Declare a first-class PreparationSession Plan for fused KDA or scalar-GDN verification.
+
+    Compiling the fused CuTe kernel runs through ``PreparationSession`` and
+    ``CompilePool`` rather than eagerly in a finalizer. Pass the prepared plan
+    to ``prepare_kda_fused_verify(..., plan=fused_plan)``.
+    """
+    from ._fused_verify import plan_kda_fused_verify as plan_fused
+
+    return plan_fused(
+        recurrence_plan,
+        conv_plan,
+        conv_weight=conv_weight,
+        norm_weight=norm_weight,
+        conv_state=conv_state,
+        block_v=block_v,
+        dependencies=dependencies,
+        decay_mode=decay_mode,
+        round_normalized=round_normalized,
+        record_width=record_width,
+    )
 
 
 def prepare_kda_fused_verify(

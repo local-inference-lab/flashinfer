@@ -1311,6 +1311,8 @@ class PagedMqaPlan:
                 block_table,
                 output,
                 num_sms=self.num_sms,
+                sched_counters=self.sched_counters,
+                grid_x=self.grid_x,
             )
             with tvm_ffi.use_torch_stream():
                 for module, record in self._programs:

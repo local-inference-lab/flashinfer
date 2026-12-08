@@ -962,3 +962,32 @@ def test_tensor_core_gemv_replays_live_rows(n, k, output_dtype):
                         assert state.launcher is launcher
                 finally:
                     graph.reset()
+
+
+@cuda_required
+@pytest.mark.parametrize("pdl", ["0", "1"])
+@pytest.mark.parametrize("source_dtype", [torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("weight_dtype", [torch.bfloat16, torch.float32])
+def test_simt_gemv_scalar_dot_mixed_operand_dtypes(
+    monkeypatch, pdl, source_dtype, weight_dtype
+):
+    """SIMT scalar_dot loads each operand using its own element width even with PDL off."""
+    monkeypatch.setenv("B12X_BF16_GEMV_PDL", pdl)
+    torch.manual_seed(901)
+    m, n, k = 4, 8, 129
+    x_buf = torch.randn(m * k + 1, device="cuda", dtype=source_dtype)
+    w_buf = torch.randn(n * k + 1, device="cuda", dtype=weight_dtype)
+    # 1-element offset leaves 2-byte alignment for BF16 operands so a mismatched f32 load traps.
+    x = x_buf[1:].view(m, k)
+    w = w_buf[1:].view(n, k)
+    actual = _mm(
+        x,
+        w,
+        output_dtype=torch.float32,
+        override=bf16_gemv.GemvConfig(
+            backend="simt", rows_per_tile=4, block_threads=128
+        ),
+    )
+    torch.cuda.synchronize()
+    expected = x.double() @ w.double().T
+    torch.testing.assert_close(actual.double(), expected, rtol=2e-5, atol=2e-5)

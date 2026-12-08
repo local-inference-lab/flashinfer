@@ -23,6 +23,7 @@ if TYPE_CHECKING:
 
 
 from b12x.attention.paged.planner import (
+    _MSA_DECODE_MAX_CHUNKS_PER_REQUEST,
     PagedPlan,
     PagedPlanBudget,
     create_paged_plan,
@@ -2302,7 +2303,7 @@ class B12XPagedAttentionScratchPlan:
                 window_left=-1,
                 enable_cuda_graph=True,
                 graph_chunk_policy=False,
-                max_batch_size_if_split=batch * 32,
+                max_batch_size_if_split=batch * _MSA_DECODE_MAX_CHUNKS_PER_REQUEST,
                 msa_block_sparse=True,
                 plan_budget=None,
             )
@@ -2683,9 +2684,14 @@ def make_compile_bindings(
     )
     force_split = invocation.get("force_split_kv")
     graph_chunk_policy = bool(invocation.get("graph_chunk_policy", caps.use_cuda_graph))
+    max_batch_size_if_split = int(config.max_work_items)
     if caps.use_cuda_graph and caps.mode == "decode":
         if caps.msa_block_sparse:
             force_split, graph_chunk_policy = True, False
+            max_batch_size_if_split = max(
+                max_batch_size_if_split,
+                int(page_table.shape[0]) * _MSA_DECODE_MAX_CHUNKS_PER_REQUEST,
+            )
         else:
             force_split = config.max_partial_rows > 0
             cache_lengths = ((config.worst_page_count - 1) * caps.page_size + 1,) * len(
@@ -2706,7 +2712,7 @@ def make_compile_bindings(
         force_split_kv=force_split,
         enable_cuda_graph=caps.use_cuda_graph,
         graph_chunk_policy=graph_chunk_policy,
-        max_batch_size_if_split=int(config.max_work_items),
+        max_batch_size_if_split=max_batch_size_if_split,
         graph_ctas_per_sm=int(config.graph_ctas_per_sm),
         plan_budget=PagedPlanBudget(
             max_total_q=caps.max_total_q,
@@ -2721,6 +2727,11 @@ def make_compile_bindings(
         host_q_lengths=q_lengths,
         host_cache_lengths=cache_lengths,
     )
+    if int(plan.padded_batch_size) > caps.max_work_items:
+        raise ValueError(
+            f"paged plan needs {int(plan.padded_batch_size)} block-valid entries, "
+            f"scratch capacity is {caps.max_work_items}"
+        )
 
     def fake(shape: tuple[int, ...], dtype: torch.dtype) -> torch.Tensor:
         return fake_view(

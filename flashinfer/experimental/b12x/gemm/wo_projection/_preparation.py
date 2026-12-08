@@ -7,7 +7,11 @@ from dataclasses import dataclass
 
 import torch
 
+from b12x._lib.compile_plan import load_programs
 from b12x._lib.compile_pool import CompileJob
+from b12x._lib.program_cache import program_cache
+from b12x._lib.utils.dsmem import _is_no_compile_phase, sm120_dsmem_context_key
+from b12x._lib.utils.pdl import sm120_consumer_pdl_enabled
 from b12x.preparation import FrozenMapping, MemoryRequirements, PersistentMemory, Plan
 
 from .._shared.wo_mxfp8 import (
@@ -15,6 +19,39 @@ from .._shared.wo_mxfp8 import (
     _materialize_wo_projection_scratch,
 )
 from ._tuning import TUNING, WoProjectionQuery
+
+
+def _wo_a16_context_key(ordinal, *, pdl_env_var):
+    dsmem_key = sm120_dsmem_context_key(ordinal, env_var="B12X_TC_GEMV_DSMEM_SPLIT")
+    return (
+        sm120_consumer_pdl_enabled(ordinal, env_var=pdl_env_var),
+        dsmem_key,
+        _is_no_compile_phase() if dsmem_key[0] else False,
+    )
+
+
+def _wo_a16_woa_context_key(ordinal, *args):
+    del args
+    return _wo_a16_context_key(ordinal, pdl_env_var="B12X_WO_TC_GEMV_PDL")
+
+
+@program_cache(scope="preparation", context_key=_wo_a16_woa_context_key)
+def compile_a16_wo_a(ordinal, *args):
+    from ._tc_gemv import compile_grouped_woa_tc_gemv
+
+    return compile_grouped_woa_tc_gemv(ordinal, *args)
+
+
+def _wo_a16_wob_context_key(ordinal, *args):
+    del args
+    return _wo_a16_context_key(ordinal, pdl_env_var="B12X_MXFP8_TC_GEMV_PDL")
+
+
+@program_cache(scope="preparation", context_key=_wo_a16_wob_context_key)
+def compile_a16_wo_b(ordinal, *args):
+    from b12x.gemm.blockscaled._mxfp8_tc_gemv import compile_mxfp8_tc_gemv
+
+    return compile_mxfp8_tc_gemv(ordinal, *args)
 
 
 def _fused_tile_override():
@@ -405,12 +442,12 @@ def plan(caps: WOProjectionScratchCaps, *, invocation=FrozenMapping(), override=
         if config.backend == "a16_tc_gemv":
             return (
                 CompileJob.create(
-                    "b12x.gemm.wo_projection._tc_gemv:compile_grouped_woa_tc_gemv",
+                    "b12x.gemm.wo_projection._preparation:compile_a16_wo_a",
                     CompileJob.DEVICE_ORDINAL,
                     *_a16_woa_args(config),
                 ),
                 CompileJob.create(
-                    "b12x.gemm.blockscaled._mxfp8_tc_gemv:compile_mxfp8_tc_gemv",
+                    "b12x.gemm.wo_projection._preparation:compile_a16_wo_b",
                     CompileJob.DEVICE_ORDINAL,
                     *_a16_wob_args(config, device),
                 ),
@@ -447,11 +484,10 @@ def plan(caps: WOProjectionScratchCaps, *, invocation=FrozenMapping(), override=
     def materialize(selection, device):
         config = selection.config
         if config.backend == "a16_tc_gemv":
-            from b12x.gemm.blockscaled._mxfp8_tc_gemv import compile_mxfp8_tc_gemv
-            from ._tc_gemv import compile_grouped_woa_tc_gemv
-
-            a_fn = compile_grouped_woa_tc_gemv(device.ordinal, *_a16_woa_args(config))
-            b_fn = compile_mxfp8_tc_gemv(device.ordinal, *_a16_wob_args(config, device))
+            a_fn = compile_a16_wo_a(device.ordinal, *_a16_woa_args(config))
+            b_fn = compile_a16_wo_b(device.ordinal, *_a16_wob_args(config, device))
+            load_programs(a_fn)
+            load_programs(b_fn)
             woa_uses_dsmem = bool(
                 config.wo_a_split_k > 1 and getattr(a_fn, "use_dsmem", False)
             )
@@ -944,8 +980,12 @@ class _PreparedWO:
             )
         return binding.output if binding.return_3d else binding.output[:, :, 0]
 
-    def run_inv_rope(self, binding, *, stream=None):
+    def run_inv_rope(self, binding, *, stream=None, skip_quantize_a: bool = False):
         if self.a16_wo_a is not None:
+            if skip_quantize_a:
+                raise ValueError(
+                    "skip_quantize_a=True requires an MXFP8-input WO plan (not A16)"
+                )
             from b12x._lib.utils.device import cuda_stream_to_int, zero_u32_async
 
             stream_int = cuda_stream_to_int(stream)
@@ -974,41 +1014,117 @@ class _PreparedWO:
             )
             return binding.output if binding.return_3d else binding.output[:, :, 0]
         tokens = binding.o.shape[0]
-        self.quantizers.quantize_a_inv_rope(
-            binding.o,
-            binding.positions,
-            binding.cos_sin_cache,
-            binding.x_q,
-            groups=binding.weights.groups,
-            heads_per_group=binding.heads_per_group,
-            nope_dim=binding.nope_dim,
-            rope_dim=binding.rope_dim,
+        if not skip_quantize_a:
+            self.quantizers.quantize_a_inv_rope(
+                binding.o,
+                binding.positions,
+                binding.cos_sin_cache,
+                binding.x_q,
+                groups=binding.weights.groups,
+                heads_per_group=binding.heads_per_group,
+                nope_dim=binding.nope_dim,
+                rope_dim=binding.rope_dim,
+            )
+        return self._run_from_x_q(
+            x_q=binding.x_q,
+            weights=binding.weights,
+            tmp=binding.tmp,
+            tmp_q=binding.tmp_q,
+            output=binding.output,
+            tokens=tokens,
+            return_3d=binding.return_3d,
+            stream=stream,
         )
-        a_values = binding.weights.wo_a.values
+
+    def run_prequantized(
+        self,
+        *,
+        x_q,
+        weights,
+        scratch,
+        out=None,
+        return_3d: bool = False,
+        stream=None,
+    ):
+        """Run WO_a + WO_b directly from prequantized MXFP8Rows (e.g. fused MLA epilogue).
+
+        Caller owns ``weights`` and ``scratch`` matching this prepared ``plan``.
+        """
+        if self.a16_wo_a is not None:
+            raise ValueError(
+                "run_prequantized requires an MXFP8-input WO plan (not A16)"
+            )
+        if return_3d != self.query.return_3d:
+            raise ValueError("WO output form differs from declaration")
+        values = x_q.values
+        if values.ndim not in (2, 3):
+            raise ValueError(
+                f"WO prequantized x_q.values must be 2D or 3D, got shape {tuple(values.shape)}"
+            )
+        tokens = int(values.shape[0])
+        expected_shapes = (
+            ((tokens, self.query.group_width), (tokens, self.query.group_width, 1))
+            if self.query.groups == 1
+            else ((tokens, self.query.group_width, self.query.groups),)
+        )
+        if tuple(values.shape) not in expected_shapes:
+            raise ValueError(
+                f"WO prequantized x_q.values shape {tuple(values.shape)} does not match "
+                f"plan (tokens={tokens}, group_width={self.query.group_width}, "
+                f"groups={self.query.groups})"
+            )
+        self._check_tokens(tokens)
+        self._check_weights(weights)
+        self._scratch_state._check_live_capacity(tokens=tokens, weights=weights)
+        views = self._scratch_state._views_from_scratch(
+            scratch=scratch, tokens=tokens, out=out
+        )
+        return self._run_from_x_q(
+            x_q=x_q,
+            weights=weights,
+            tmp=views.tmp,
+            tmp_q=views.tmp_q,
+            output=views.output,
+            tokens=tokens,
+            return_3d=return_3d,
+            stream=stream,
+        )
+
+    def _run_from_x_q(
+        self,
+        *,
+        x_q,
+        weights,
+        tmp,
+        tmp_q,
+        output,
+        tokens: int,
+        return_3d: bool,
+        stream=None,
+    ):
+        a_values = weights.wo_a.values
         if a_values.ndim == 2:
             a_values = a_values.unsqueeze(-1)
         quantized_c = (
             (
-                binding.tmp_q.values,
-                binding.tmp_q.scale_rows.reshape(tokens, -1),
-                binding.tmp_q.scale_mma,
+                tmp_q.values,
+                tmp_q.scale_rows.reshape(tokens, -1),
+                tmp_q.scale_mma,
             )
             if self.ordinary_a.lowering.quantize_c
             else None
         )
         self.ordinary_a.run(
             (
-                binding.x_q.values.view(
-                    tokens, self.query.group_width, self.query.groups
-                ),
-                binding.x_q.scale_mma,
+                x_q.values.view(tokens, self.query.group_width, self.query.groups),
+                x_q.scale_mma,
             ),
-            (a_values, binding.weights.wo_a.scale_mma),
-            out=binding.tmp,
+            (a_values, weights.wo_a.scale_mma),
+            out=tmp,
             alpha=None,
             stream=stream,
             rhs_values_tiled=(
-                binding.weights.wo_a.values_tiled
+                weights.wo_a.values_tiled
                 if self.ordinary_a.lowering.b_tile_major
                 else None
             ),
@@ -1016,36 +1132,34 @@ class _PreparedWO:
         )
         if self.fused_b is not None:
             source = (
-                binding.tmp
-                if binding.weights.groups != 1
-                else binding.tmp.as_strided(
-                    (tokens, binding.weights.rank), (binding.weights.rank, 1)
-                )
+                tmp
+                if weights.groups != 1
+                else tmp.as_strided((tokens, weights.rank), (weights.rank, 1))
             )
             self.fused_b.run(
                 source,
-                binding.weights.wo_b.values.reshape(binding.weights.hidden, -1, 1),
-                binding.weights.wo_b.scale_mma,
-                out=binding.output,
+                weights.wo_b.values.reshape(weights.hidden, -1, 1),
+                weights.wo_b.scale_mma,
+                out=output,
                 stream=stream,
                 rhs_values_tiled=(
-                    binding.weights.wo_b.values_tiled if self.query.wo_b_tiled else None
+                    weights.wo_b.values_tiled if self.query.wo_b_tiled else None
                 ),
             )
         else:
             if quantized_c is None:
-                self.quantizers.quantize_b(binding.tmp, binding.tmp_q)
+                self.quantizers.quantize_b(tmp, tmp_q)
             self.ordinary_b.run(
-                (binding.tmp_q.values.unsqueeze(-1), binding.tmp_q.scale_mma),
+                (tmp_q.values.unsqueeze(-1), tmp_q.scale_mma),
                 (
-                    binding.weights.wo_b.values.unsqueeze(-1),
-                    binding.weights.wo_b.scale_mma,
+                    weights.wo_b.values.unsqueeze(-1),
+                    weights.wo_b.scale_mma,
                 ),
-                out=binding.output,
+                out=output,
                 alpha=None,
                 stream=stream,
             )
-        return binding.output if binding.return_3d else binding.output[:, :, 0]
+        return output if return_3d else output[:, :, 0]
 
 
 __all__ = ["plan"]

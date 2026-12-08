@@ -1438,3 +1438,78 @@ def test_nvfp4_dynamic_pdl_kill_switch_parity_and_cache_isolation(
         min_cos=0.9999,
         max_normalized_rmse=0.01,
     )
+
+
+@pytest.mark.parametrize("tokens", [16, 32])
+def test_legacy_caps_w4a16_inline_csf_matches_expanded(tokens: int) -> None:
+    """``plan(Caps(...))`` without a prepared W4A16 launch must not read encoded scales.
+
+    On SM120 the default W4A16 config selects inline CSF from 16 tokens. The
+    eager W4A16 launch compiles an expanded-scale kernel, so the binding has to
+    expand the scales. Forcing the inline config reproduces that on any SM12x.
+    """
+    from b12x.moe.fused_moe import Caps, plan
+    from b12x.moe.fused_moe._impl import b12x_moe_fp4
+
+    require_b12x()
+    # Caps validates scratch against an indexed device.
+    device = torch.device("cuda", torch.cuda.current_device())
+    num_experts, hidden, intermediate, topk = 128, 2560, 320, 10
+    experts = _make_w4a16_csf_experts(
+        device,
+        num_experts=num_experts,
+        hidden_size=hidden,
+        intermediate_size=intermediate,
+        seed=5000 + tokens,
+    )._impl
+    gen = torch.Generator(device="cpu").manual_seed(5100 + tokens)
+    x = (torch.randn((tokens, hidden), generator=gen) * 0.25).to(
+        device=device, dtype=torch.bfloat16
+    )
+    ids = torch.stack(
+        [torch.randperm(num_experts, generator=gen)[:topk] for _ in range(tokens)]
+    ).to(device=device, dtype=torch.int32)
+    weights = torch.softmax(torch.randn((tokens, topk), generator=gen), dim=-1).to(
+        device=device, dtype=torch.float32
+    )
+
+    def caps(decode_config=None):
+        return Caps(
+            max_tokens=tokens,
+            num_topk=topk,
+            device=device,
+            weight_plan=experts.plan,
+            quant_mode="w4a16",
+            decode_config=decode_config,
+        )
+
+    # Pin both arms: on SM120 the default config is already inline here.
+    default = caps()
+    assert default.decode_config.backend == "w4a16"
+    expanded = caps(replace(default.decode_config, csf_inline_scales=False))
+    inline = caps(replace(default.decode_config, csf_inline_scales=True))
+    assert not expanded.decode_config.csf_inline_scales
+    assert inline.decode_config.csf_inline_scales
+    outputs = []
+    for scratch_caps in (expanded, inline):
+        scratch_plan = plan(scratch_caps)
+        scratch = tuple(
+            torch.empty(spec.shape, dtype=spec.dtype, device=spec.device)
+            for spec in scratch_plan.scratch_specs()
+        )
+        output = torch.empty_like(x)
+        binding = scratch_plan.bind(
+            scratch=scratch,
+            a=x,
+            experts=experts,
+            topk_weights=weights,
+            topk_ids=ids,
+            output=output,
+            input_scales_static=True,
+        )
+        assert binding.fused_launch is None
+        b12x_moe_fp4(binding=binding)
+        outputs.append(output)
+    torch.cuda.synchronize()
+    assert torch.isfinite(outputs[0]).all() and torch.count_nonzero(outputs[0])
+    assert torch.equal(outputs[0].view(torch.int16), outputs[1].view(torch.int16))

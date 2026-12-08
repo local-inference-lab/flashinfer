@@ -880,55 +880,119 @@ def test_p8_per_expert_rates_reject_scalar_k5_and_allow_uniform_k5() -> None:
     )
     assert non_p8_m16.w4a8_m1_materialized is True
 
-    # P8 full-coupled, scale-sandwich, and small-M compilers fail closed when experts != 288.
+    # P8 full-coupled, scale-sandwich, and small-M compilers accept 1..387 experts
+    # (including GLM-5.3's 288 and DS4.1's 384) and fail closed outside that range.
     from dataclasses import replace as dc_replace
     from b12x.moe._shared.p8.p8_native_kernel import (
+        P8_MAX_EXPERTS,
         P8NativeTPMoE,
         _build_arm,
+        _validate_p8_program_experts,
         compile_p8_programs,
     )
     from b12x.moe._shared.p8.kernels.p8_narrow_fc1 import P8NarrowFC1Kernel
 
-    bad_fc_spec = P8ProgramSpec.from_options(
-        dc_replace(GLM53_SERVING_OPTIONS, small_m_scheduler=False),
-        rate_set=("k4",),
-        experts=376,
-        full_coupled=True,
-    )
-    with pytest.raises(ValueError, match="288 experts"):
-        compile_p8_programs(bad_fc_spec, 16, 0)
-    with pytest.raises(ValueError, match="288 experts"):
-        _build_arm(bad_fc_spec, (False, False, 32, 0, False, False))
+    assert P8_MAX_EXPERTS == 387
+    for valid_experts in (288, 384, P8_MAX_EXPERTS):
+        ok_fc = P8ProgramSpec.from_options(
+            GLM53_SERVING_OPTIONS,
+            rate_set=("k4",),
+            experts=valid_experts,
+            full_coupled=True,
+        )
+        _validate_p8_program_experts(ok_fc)
+        _validate_p8_program_experts(ok_fc, small_m=True)
 
-    bad_sw_spec = P8ProgramSpec.from_options(
-        dc_replace(GLM53_SERVING_OPTIONS, small_m_scheduler=False),
-        rate_set=("k4",),
-        experts=376,
-        full_coupled=False,
-        scale_sandwich=True,
-    )
-    with pytest.raises(ValueError, match="288 experts"):
-        _build_arm(bad_sw_spec, (True, False, 32, 0, False, False))
+    for bad_experts in (0, -1, P8_MAX_EXPERTS + 1):
+        bad_fc_spec = P8ProgramSpec.from_options(
+            dc_replace(GLM53_SERVING_OPTIONS, small_m_scheduler=False),
+            rate_set=("k4",),
+            experts=bad_experts,
+            full_coupled=True,
+        )
+        with pytest.raises(ValueError, match="1..387 experts"):
+            compile_p8_programs(bad_fc_spec, 16, 0)
+        with pytest.raises(ValueError, match="1..387 experts"):
+            _build_arm(bad_fc_spec, (False, False, 32, 0, False, False))
 
-    bad_sm_spec = P8ProgramSpec.from_options(
-        dc_replace(GLM53_SERVING_OPTIONS, small_m_scheduler=True),
-        rate_set=("k4",),
-        experts=376,
-        full_coupled=False,
-        scale_sandwich=False,
-    )
-    with pytest.raises(ValueError, match="288 experts"):
-        _build_arm(bad_sm_spec, (True, False, 16, 0, False, False))
+        bad_sw_spec = P8ProgramSpec.from_options(
+            dc_replace(GLM53_SERVING_OPTIONS, small_m_scheduler=False),
+            rate_set=("k4",),
+            experts=bad_experts,
+            full_coupled=False,
+            scale_sandwich=True,
+        )
+        with pytest.raises(ValueError, match="1..387 experts"):
+            _build_arm(bad_sw_spec, (True, False, 32, 0, False, False))
 
-    bad_key_sm_spec = P8ProgramSpec.from_options(
-        dc_replace(GLM53_SERVING_OPTIONS, small_m_scheduler=False),
-        rate_set=("k4",),
-        experts=376,
-        full_coupled=False,
-        scale_sandwich=False,
+        bad_sm_spec = P8ProgramSpec.from_options(
+            dc_replace(GLM53_SERVING_OPTIONS, small_m_scheduler=True),
+            rate_set=("k4",),
+            experts=bad_experts,
+            full_coupled=False,
+            scale_sandwich=False,
+        )
+        with pytest.raises(ValueError, match="1..387 experts"):
+            _build_arm(bad_sm_spec, (True, False, 16, 0, False, False))
+
+        bad_key_sm_spec = P8ProgramSpec.from_options(
+            dc_replace(GLM53_SERVING_OPTIONS, small_m_scheduler=False),
+            rate_set=("k4",),
+            experts=bad_experts,
+            full_coupled=False,
+            scale_sandwich=False,
+        )
+        with pytest.raises(ValueError, match="1..387 experts"):
+            _build_arm(bad_key_sm_spec, (True, True, 16, 0, False, False))
+
+    # Non-coupled specs and forced non-materialized monolithic arms fail closed for non-e4m3 alphabets.
+    for bad_alphabet in ("e2m1", "hybrid"):
+        with pytest.raises(ValueError, match="full_coupled=True"):
+            P8ProgramSpec.from_options(
+                dc_replace(GLM53_SERVING_OPTIONS, small_m_scheduler=False),
+                rate_set=("k4",),
+                alphabet=bad_alphabet,
+                experts=384,
+                full_coupled=False,
+                scale_sandwich=False,
+            )
+        mono_spec = P8ProgramSpec.from_options(
+            dc_replace(GLM53_SERVING_OPTIONS, small_m_scheduler=False),
+            rate_set=("k4",),
+            alphabet=bad_alphabet,
+            experts=384,
+            full_coupled=True,
+            scale_sandwich=True,
+        )
+        with pytest.raises(ValueError, match="alphabet='e4m3' only"):
+            _build_arm(mono_spec, (False, False, 32, 0, False, False))
+
+    # trellis_pre_quantized_a rejects raw_routes=True (routed-pair indices vs token rows).
+    with pytest.raises(ValueError, match="raw_routes=False"):
+        MoEDynamicKernelBackend(
+            32,
+            (16, 128),
+            quant_recipe="w4a8_trellis",
+            w4a8_repacked=True,
+            trellis_codebook="procedural_npk",
+            trellis_bits=4,
+            trellis_pre_quantized_a=True,
+            raw_routes=True,
+            deterministic_output=False,
+        )
+    ok_prequant = MoEDynamicKernelBackend(
+        32,
+        (16, 128),
+        quant_recipe="w4a8_trellis",
+        w4a8_repacked=True,
+        trellis_codebook="procedural_npk",
+        trellis_bits=4,
+        trellis_pre_quantized_a=True,
+        raw_routes=False,
+        deterministic_output=False,
     )
-    with pytest.raises(ValueError, match="288 experts"):
-        _build_arm(bad_key_sm_spec, (True, True, 16, 0, False, False))
+    assert ok_prequant.trellis_pre_quantized_a is True
+    assert ok_prequant.raw_routes is False
 
     # P8 narrow FC1 accepts uniform K3/K4/K5 streams only and rejects descriptors, bools, and multi-rate sets.
     for bad_bits in (TRELLIS_RATE_P25, TrellisRateDescriptor.scalar(3), True, False, 2):
@@ -1087,7 +1151,9 @@ def test_p8_per_expert_rates_reject_scalar_k5_and_allow_uniform_k5() -> None:
     empty_out = torch.empty((0, 64), dtype=torch.bfloat16)
     assert stub(empty_x, empty_w, empty_ids, out=empty_out) is empty_out
     with pytest.raises(RuntimeError, match="output contract mismatch"):
-        stub(empty_x, empty_w, empty_ids, out=torch.empty((0, 32), dtype=torch.bfloat16))
+        stub(
+            empty_x, empty_w, empty_ids, out=torch.empty((0, 32), dtype=torch.bfloat16)
+        )
     with pytest.raises(RuntimeError, match="routing contract mismatch"):
         stub(empty_x, empty_w, torch.empty((0, 4), dtype=torch.int32), out=empty_out)
 
@@ -1130,7 +1196,7 @@ def test_p8_compile_spec_keys_swiglu_limit(monkeypatch) -> None:
     import json
 
     assert len(captured_specs) == 2
-    assert captured_specs[0].version == 42
+    assert captured_specs[0].version == p8_nk.P8_NATIVE_COMPILE_VERSION
     assert captured_specs[0].hash_key != captured_specs[1].hash_key
     assert ["swiglu_limit", "10.0"] in json.loads(captured_specs[0].json_key)["facts"]
     assert ["swiglu_limit", "5.0"] in json.loads(captured_specs[1].json_key)["facts"]

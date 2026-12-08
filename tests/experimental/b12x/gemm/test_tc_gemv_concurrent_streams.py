@@ -66,17 +66,23 @@ def test_bf16_tc_gemv_dual_stream_cuda_graph_glm53_kda_shape(
     plan_a, res_a, sess_a = _prepare_bf16_plan(x, w_a, out=out_a, split_k=split_k)
     plan_b, res_b, sess_b = _prepare_bf16_plan(x, w_b, out=out_b, split_k=split_k)
     try:
+        from b12x.gemm.bf16_gemv._tensor_core import tc_gemv_auto_dsmem
+
         mem_a = plan_a.memory_requirements()
         assert mem_a.persistent == ()
-        assert mem_a.scratch_nbytes > 0
+        uses_dsmem = tc_gemv_auto_dsmem(dev.index or 0, m, split_k, n, k)
+        if uses_dsmem:
+            assert mem_a.scratch_nbytes == 0
+        else:
+            assert mem_a.scratch_nbytes > 0
         ws_a = (
             torch.full((mem_a.scratch_nbytes,), 0xFF, dtype=torch.uint8, device=dev)
-            if pass_workspace
+            if pass_workspace and mem_a.scratch_nbytes > 0
             else None
         )
         ws_b = (
             torch.full((mem_a.scratch_nbytes,), 0xFF, dtype=torch.uint8, device=dev)
-            if pass_workspace
+            if pass_workspace and mem_a.scratch_nbytes > 0
             else None
         )
 
@@ -173,9 +179,26 @@ def test_blockscaled_tc_gemv_dual_stream_cuda_graph_poisoned_workspace(
             "flag" in str(item.key) or "tc_gemv" in str(item.key)
             for item in mem.persistent
         ), f"unexpected TC-GEMV persistent state: {mem.persistent}"
-        assert mem.scratch_nbytes > 0
-        ws_a = torch.full((mem.scratch_nbytes,), 0xFF, dtype=torch.uint8, device=dev)
-        ws_b = torch.full((mem.scratch_nbytes,), 0xFF, dtype=torch.uint8, device=dev)
+        from b12x.gemm.blockscaled._mxfp8_tc_gemv import _mxfp8_tc_gemv_auto_dsmem
+
+        uses_dsmem = recipe == "mxfp8" and _mxfp8_tc_gemv_auto_dsmem(
+            dev.index or 0,
+            n,
+            split_k,
+            override.tile_n or 16,
+            max_rows=m,
+            warps=override.mma_warps or 8,
+            in_features=k,
+            padded_k=k,
+        )
+        if uses_dsmem:
+            assert mem.scratch_nbytes == 0
+            ws_a = None
+            ws_b = None
+        else:
+            assert mem.scratch_nbytes > 0
+            ws_a = torch.full((mem.scratch_nbytes,), 0xFF, dtype=torch.uint8, device=dev)
+            ws_b = torch.full((mem.scratch_nbytes,), 0xFF, dtype=torch.uint8, device=dev)
 
         # Ensure plan_b is prepared too (shared=True hits the same materialized state).
         plan_b = plan_a
@@ -188,8 +211,9 @@ def test_blockscaled_tc_gemv_dual_stream_cuda_graph_poisoned_workspace(
         ev_join = torch.cuda.Event()
 
         def _body() -> None:
-            ws_a.fill_(0xFF)
-            ws_b.fill_(0xFF)
+            if ws_a is not None and ws_b is not None:
+                ws_a.fill_(0xFF)
+                ws_b.fill_(0xFF)
             ev_fork.record(main_stream)
             aux_stream.wait_event(ev_fork)
             blockscaled.mm(x, w_a, plan=plan_a, out=out_a, workspace=ws_a)

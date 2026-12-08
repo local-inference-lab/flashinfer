@@ -12,6 +12,7 @@ import torch
 import triton
 import triton.language as tl
 
+from b12x._lib.utils.device import require_min_compute_sms
 from ._island_rs_cute import MAX_BLOCKS, _AG_ARRIVED, _RS_ARRIVED, _XS_ARRIVED
 
 PHYSICAL_COUNTERS = tl.constexpr(MAX_BLOCKS)
@@ -1544,7 +1545,7 @@ class RowReduction:
     def rank_coordinates(self):
         return self.owner.rank % 4, self.owner.rank // 4
 
-    def arguments(self, source, destination):
+    def arguments(self, source, destination, *, stream=None):
         from .pcie_island_rs import _validate_output_overlap
 
         owner = self.owner
@@ -1564,6 +1565,12 @@ class RowReduction:
                 "PCIe row reduction requires matching 16-byte aligned BF16 rows"
             )
         _validate_output_overlap(source, destination)
+        require_min_compute_sms(
+            int(owner.blocks),
+            device=owner.device,
+            stream=stream,
+            owner="PCIe island row reduction",
+        )
         lane, island = self.rank_coordinates
         stages = tuple(owner._slab_ptrs[4 * island + i] for i in range(4))
         across = tuple(owner._slab_ptrs[4 * i + lane] for i in range(4))
@@ -1591,7 +1598,13 @@ class TP8RoRowReduction:
     ar_threads: int
     is_tp8_ro: bool = True
 
-    def resolve_slot(self):
+    def resolve_slot(self, *, stream=None):
+        require_min_compute_sms(
+            int(self.ar_blocks) + int(self.rows),
+            device=self.owner.device,
+            stream=stream,
+            owner="PCIe TP8 RO row reduction",
+        )
         state = self.owner._ext._state(self.owner._ptr)
         capturing = torch.cuda.is_current_stream_capturing()
         if state.device_slot_selection or capturing:
@@ -1620,7 +1633,13 @@ def prepared_rows(plan, *, rows, width, threads):
         if owner.world_size != 8 or not 1 <= rows <= 32:
             return None
         transport = state.query.call.get("transport")
-        if transport not in ("remote_push_full", "remote_push_rsag"):
+        if transport in ("remote_push_full", "remote_push_rsag"):
+            fused_transport = transport
+        elif transport == "tp8_island2_oneshot":
+            fused_transport = "remote_push_full"
+        elif transport in ("tp8_island2_rsag", "tp8_topo224_rsag"):
+            fused_transport = "remote_push_rsag"
+        else:
             return None
         setup = state.query.setup
         if (
@@ -1647,7 +1666,7 @@ def prepared_rows(plan, *, rows, width, threads):
             owner=owner,
             width=width,
             rows=rows,
-            transport=transport,
+            transport=fused_transport,
             plain_region_packs=plain_region_packs,
             plain_capacity_packs=plain_capacity_packs,
             ar_blocks=ar_blocks,

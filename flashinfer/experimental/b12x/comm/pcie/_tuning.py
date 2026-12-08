@@ -37,14 +37,14 @@ SURFACES = {
     "PCIeTwoShotBF16.all_gather": (2, 3, 4, 6, 8, 10),
     "TwoShotReduceScatter.reduce_scatter_fp8": (2, 4, 8),
     "TwoShotReduceScatter.all_gather_fp8": (2, 4, 8),
-    "DcpAllToAll.lse_reduce_scatter": (2, 4, 8, 9, 10, 12, 16),
+    "DcpAllToAll.lse_reduce_scatter": (2, 3, 4, 8, 9, 10, 12, 16),
     "DcpAllToAll.all_gather_varlen": (2, 4),
-    "DcpAllToAll.all_gather_heads": (2, 4, 8, 9, 10, 12, 16),
+    "DcpAllToAll.all_gather_heads": (2, 3, 4, 8, 9, 10, 12, 16),
     "DcpAllToAll.all_gather_pair": (2, 4, 8, 16),
     "DcpAllToAll.all_gather_pair_kimi_topk": (2, 4, 8, 16),
     "DcpAllToAll.kimi_topk16": (2, 4, 8, 16),
-    "DcpAllToAllPool.lse_reduce_scatter": (2, 4, 8, 9, 10, 12, 16),
-    "DcpAllToAllPool.all_gather_heads": (2, 4, 8, 9, 10, 12, 16),
+    "DcpAllToAllPool.lse_reduce_scatter": (2, 3, 4, 8, 9, 10, 12, 16),
+    "DcpAllToAllPool.all_gather_heads": (2, 3, 4, 8, 9, 10, 12, 16),
     "DcpAllToAllPool.all_gather_pair": (2, 4, 8, 16),
     "DcpAllToAllPool.all_gather_pair_kimi_topk": (2, 4, 8, 16),
     "DcpAllToAllPool.kimi_topk16": (2, 4, 8, 16),
@@ -103,8 +103,7 @@ def _validate_query(query: PcieQuery, device) -> None:
             dma = query.call.get("cross_island_dma", False)
             cross_push = query.call.get("cross_island_push", False)
             if any(
-                type(value) is not bool
-                for value in (push, scattered, dma, cross_push)
+                type(value) is not bool for value in (push, scattered, dma, cross_push)
             ):
                 raise TypeError("island protocol choices must be booleans")
             if dma and not (push and scattered):
@@ -187,8 +186,8 @@ def _validate_query(query: PcieQuery, device) -> None:
             nbytes = prod(query.call["shape"]) * element_bytes
             chunks = query.setup.get("exchange_chunks", 0)
             if (
-                query.world_size not in (2, 4)
-                or not 1 <= chunks <= 64
+                query.world_size not in (2, 4, 8)
+                or not 1 <= chunks <= 128
                 or not 0 < nbytes <= chunks * 64 * 4
                 or nbytes % 4
                 or not query.call.get("disjoint_output", False)
@@ -203,7 +202,7 @@ def _validate_query(query: PcieQuery, device) -> None:
                 != 2 * query.setup["slot_bytes"]
             ):
                 raise ValueError(
-                    "word exchange requires disjoint aligned data and owned TP2/TP4 state"
+                    "word exchange requires disjoint aligned data and owned TP2/TP4/TP8 state"
                 )
     if query.surface.endswith(".all_gather_pair"):
         blocks = query.call.get("row_blocks", 1)
@@ -250,6 +249,6 @@ def _validate_query(query: PcieQuery, device) -> None:
         )
 
 
-TUNING = replace(TUNING, query_schema_version=44, validate_query=_validate_query)
+TUNING = replace(TUNING, query_schema_version=45, validate_query=_validate_query)
 
 __all__ = ["PcieQuery", "PcieConfig", "SURFACES", "TUNING"]

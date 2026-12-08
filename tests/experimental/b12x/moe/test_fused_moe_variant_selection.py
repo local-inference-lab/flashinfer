@@ -745,3 +745,38 @@ def test_heuristic_decode_config_keeps_deterministic_queries_off_micro(
         assert config.dynamic_route_mode == "grouped"
     else:
         assert config.backend == "micro"
+
+
+@pytest.mark.parametrize("inline", [False, True])
+def test_w4a16_fused_launch_records_inline_csf_scales(monkeypatch, inline):
+    """Bindings gate compressed scale storage on the launch's compiled flag."""
+    from b12x._lib.compile_plan import ProgramKey
+
+    from ..conftest import require_b12x
+
+    require_b12x()
+    monkeypatch.setattr(w4a16_fused_launch, "_FUSED_CACHE", {})
+    monkeypatch.setattr(
+        w4a16_fused_launch,
+        "b12x_compile",
+        lambda *a, **k: SimpleNamespace(
+            __b12x_programs__=(ProgramKey("cute", "fused", "fused"),)
+        ),
+    )
+    launch = w4a16_fused_launch.compile_w4a16_fused_moe(
+        size_m=16,
+        hidden_size=256,
+        intermediate_size=256,
+        num_experts=8,
+        top_k=2,
+        activation="silu",
+        apply_router_weight_on_input=False,
+        zero_fc2_output=False,
+        moe_block_size=8,
+        max_m_blocks=32,
+        sms=188,
+        max_shared_mem=w4a16_config._DEFAULT_MAX_SHARED_MEM,
+        force_tile_config=(128, 128, 128, 128),
+        csf_inline_scales=inline,
+    )
+    assert launch.csf_inline_scales is inline

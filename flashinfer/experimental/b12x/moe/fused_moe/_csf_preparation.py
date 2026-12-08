@@ -131,7 +131,15 @@ def prepare_csf_block_weights(plan, weights, *, allocate=None):
             for s in source_outputs
         )
     elif not nvfp4:
-        table = torch.arange(256, device=device).clamp_max_(247).to(torch.uint8)
+        if mode is ActivationMode.A16:
+            from b12x.moe._shared.kernels.w4a16.prepare import (
+                _E8M0_K32_BF16_MAX_SCALE_BYTE,
+            )
+
+            clamp = _E8M0_K32_BF16_MAX_SCALE_BYTE
+        else:
+            clamp = 247
+        table = torch.arange(256, device=device).clamp_max_(clamp).to(torch.uint8)
         tables = (table, table)
     prepared = _prepare_weights(
         plan=plan, weights=native_weights, allocate=allocate, scale_allocate=torch.empty

@@ -26,6 +26,7 @@ from b12x._lib.utils.dtypes import _hardware_info_cache, _num_sm_cache
 
 
 _CAPTURE_MIN_COMPUTE_SMS_LOCAL = threading.local()
+_TORCH_CURRENT_STREAM = torch.cuda.current_stream
 
 
 @contextmanager
@@ -60,6 +61,65 @@ def record_min_compute_sms(min_sms: int) -> None:
     value = int(min_sms)
     if value > stack[-1]["min_compute_sms"]:
         stack[-1]["min_compute_sms"] = value
+
+
+@torch._dynamo.disable
+def get_visible_sm_count(
+    device: torch.device | int | str,
+    *,
+    stream: object | None = None,
+) -> int:
+    """Return usable SM count for ``device``, clamped by any active CUDA Green Context."""
+    physical_sms = int(torch.cuda.get_device_properties(device).multi_processor_count)
+    dev, ordinal = _normalize_cuda_device(device)
+    if dev is None or ordinal is None:
+        return physical_sms
+    green_sms = _active_green_ctx_sm_count(ordinal, stream=stream)
+    if green_sms is not None:
+        return min(physical_sms, int(green_sms))
+    return physical_sms
+
+
+@torch._dynamo.disable
+def require_min_compute_sms(
+    required_sms: int,
+    *,
+    device: torch.device | int | str | None = None,
+    stream: object | None = None,
+    available_sms: int | None = None,
+    owner: str = "spin-barrier collective",
+) -> None:
+    """Validate active SM co-residency and record ``min_compute_sms`` during capture.
+
+    Spin-barrier collectives require all launched CTAs to be simultaneously
+    resident on the active SM partition.  When a live CUDA device (or explicit
+    ``available_sms`` bound) is present, raises ``ValueError`` before launch if
+    ``required_sms`` exceeds the active SM count, and records ``required_sms`` on
+    any active :func:`track_capture_min_compute_sms` scope.
+    """
+    required = int(required_sms)
+    if required <= 0:
+        raise ValueError(f"{owner} requires a positive CTA count, got {required}")
+    if available_sms is not None:
+        active_sms: int | None = get_active_sm_count(
+            device, stream=stream, available_sms=available_sms
+        )
+    elif _offline_compile_active() or not torch.cuda.is_available():
+        active_sms = None
+    elif device is None and stream is None and not torch.cuda.is_initialized():
+        active_sms = None
+    else:
+        dev, ordinal = _normalize_cuda_device(device)
+        if dev is None or ordinal is None:
+            active_sms = None
+        else:
+            active_sms = get_active_sm_count(dev, stream=stream)
+    if active_sms is not None and required > active_sms:
+        raise ValueError(
+            f"{owner} requires {required} co-resident SMs, but active SM "
+            f"partition exposes {active_sms}"
+        )
+    record_min_compute_sms(required)
 
 
 def _offline_compile_active() -> bool:
@@ -122,7 +182,12 @@ def _active_green_ctx_sm_count(
     if raw_stream is None:
         try:
             if torch.cuda.is_initialized():
-                raw_stream = int(torch.cuda.current_stream(ordinal).cuda_stream)
+                if torch.cuda.current_stream is _TORCH_CURRENT_STREAM and hasattr(
+                    torch._C, "_cuda_getCurrentRawStream"
+                ):
+                    raw_stream = int(torch._C._cuda_getCurrentRawStream(ordinal))
+                else:
+                    raw_stream = int(torch.cuda.current_stream(ordinal).cuda_stream)
         except Exception:
             raw_stream = None
     if (
@@ -199,6 +264,32 @@ def get_active_sm_count(
     return int(get_num_sm(dev))
 
 
+def validate_reserve_sms(reserve_sms: int, *, name: str = "reserve_sms") -> int:
+    """Validate that ``reserve_sms`` is a non-negative integer (rejecting bool)."""
+    if (
+        isinstance(reserve_sms, bool)
+        or not isinstance(reserve_sms, int)
+        or reserve_sms < 0
+    ):
+        raise ValueError(f"{name} must be a non-negative integer, got {reserve_sms!r}")
+    return reserve_sms
+
+
+def validate_active_sm_count(
+    active_sm_count: int, *, name: str = "active_sm_count"
+) -> int:
+    """Validate that ``active_sm_count`` is a non-negative integer (0 = unpartitioned)."""
+    if (
+        isinstance(active_sm_count, bool)
+        or not isinstance(active_sm_count, int)
+        or active_sm_count < 0
+    ):
+        raise ValueError(
+            f"{name} must be a non-negative integer, got {active_sm_count!r}"
+        )
+    return active_sm_count
+
+
 def effective_cooperative_sms(
     device: torch.device | int | str | None,
     reserve_sms: int = 0,
@@ -207,14 +298,7 @@ def effective_cooperative_sms(
     available_sms: int | None = None,
 ) -> int:
     """Return usable SM count for a cooperative kernel after active-context partitioning and ``reserve_sms``."""
-    if (
-        isinstance(reserve_sms, bool)
-        or not isinstance(reserve_sms, int)
-        or reserve_sms < 0
-    ):
-        raise ValueError(
-            f"reserve_sms must be a non-negative integer, got {reserve_sms!r}"
-        )
+    validate_reserve_sms(reserve_sms)
     if available_sms is None:
         dev, ordinal = _normalize_cuda_device(device)
         if dev is None or ordinal is None:

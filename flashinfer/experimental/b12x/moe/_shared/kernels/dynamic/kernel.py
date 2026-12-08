@@ -252,10 +252,15 @@ class MoEDynamicKernelBackend:
         self.nvfp4_csf_inline = bool(csf_inline_scales and quant_recipe == "nvfp4")
         self.csf_w13_reader = None
         self.csf_down_reader = None
-        if self.csf_inline_scales and quant_recipe not in {"nvfp4", "w4a8_mx"}:
-            raise ValueError("Inline CSF requires native FP4 weights")
+        if self.csf_inline_scales and quant_recipe not in {
+            "nvfp4",
+            "w4a8_mx",
+            "w4a8_trellis",
+        }:
+            raise ValueError("Inline CSF requires native FP4 or TrellisMX weights")
         if (
             self.csf_inline_scales
+            and quant_recipe != "w4a8_trellis"
             and mma_tiler_mn[0] not in {16, 32}
             and not (w4a8_n64_repacked and mma_tiler_mn[0] in {64, 128})
         ):
@@ -437,6 +442,7 @@ class MoEDynamicKernelBackend:
                 "staging dtype of the coupled intermediate boundary"
             )
         self.trellis_codebook = normalize_w4a8_arm_codebook(trellis_codebook)
+        self.trellis_alphabet = "e4m3"
         if self.trellis_codebook != LUT_E4M3 and not self.w4a8_trellis:
             raise ValueError(
                 f"trellis_codebook={self.trellis_codebook!r} requires "
@@ -568,7 +574,7 @@ class MoEDynamicKernelBackend:
             and share_input_across_experts
             and mma_tiler_mn in {(16, 128), (32, 128)}
             and activation == "silu"
-            and num_topk == 8
+            and num_topk > 0
             and not self.trellis_intermediate_hadamard
             and not self.trellis_direct_lut
         ):
@@ -604,6 +610,19 @@ class MoEDynamicKernelBackend:
             or self.w4a8_m128_materialized
             or self.p8_grouped_m32
         )
+        if self.w4a8_n64_repacked and (
+            self.direct_routing
+            or self.w4a8_trellis
+            or not (
+                self.w4a8_m16_materialized
+                or self.w4a8_m64_materialized
+                or self.w4a8_m128_materialized
+            )
+        ):
+            raise ValueError(
+                "w4a8_n64_repacked requires grouped split-materialized "
+                "M16, M64, or M128 execution"
+            )
         if self.trellis_pre_quantized_a and not (
             self.w4a8_trellis
             and self.trellis_codebook == PROCEDURAL_NPK
@@ -612,18 +631,20 @@ class MoEDynamicKernelBackend:
             and not self.direct_routing
             # The caller's operand buffers are indexed by TOKEN row, which is
             # what token_map holds when the scatter stores token indices.
-            # deterministic_output stores routed-pair indices instead and the
-            # gather's /num_topk recovery does not reproduce the token row in
-            # this arm (measured: mixed M=8, cos -0.015 vs 0.9996), so refuse
-            # it rather than run it wrong.
+            # deterministic_output and raw_routes store routed-pair indices
+            # instead and the gather's /num_topk recovery does not reproduce
+            # the token row in this arm (measured: mixed M=8, cos -0.015 vs
+            # 0.9996), so refuse them rather than run wrong.
             and not deterministic_output
+            and not raw_routes
         ):
             raise ValueError(
                 "trellis_pre_quantized_a requires quant_recipe='w4a8_trellis', "
                 "trellis_codebook='procedural_npk', "
-                "materialize_intermediate=False, w4a8_n64_repacked=False and "
-                "direct_routing=False and deterministic_output=False (the "
-                "monolithic arm that gathers FC1 A through token_map)"
+                "materialize_intermediate=False, w4a8_n64_repacked=False, "
+                "direct_routing=False, deterministic_output=False, and "
+                "raw_routes=False (the monolithic arm that gathers FC1 A "
+                "through token_map)"
             )
         # Which phase kernels a P8 owner replaces. When both are owned, the
         # procedural-NPK split materialization is decoded by the P8 phase
@@ -895,10 +916,7 @@ class MoEDynamicKernelBackend:
                     self.w4a8_repacked
                     and (
                         (quant_recipe == "w4a8_mx" and mma_tiler_mn == (16, 128))
-                        or (
-                            self.p8_small_m
-                            and mma_tiler_mn in {(16, 128), (32, 128)}
-                        )
+                        or (self.p8_small_m and mma_tiler_mn in {(16, 128), (32, 128)})
                     )
                 )
             )
@@ -6273,6 +6291,11 @@ class MoEDynamicKernelBackend:
                                                     self.trellis_bits,
                                                     trellis_lut_addr,
                                                     self.trellis_codebook,
+                                                    alphabet=getattr(
+                                                        self,
+                                                        "trellis_alphabet",
+                                                        "e4m3",
+                                                    ),
                                                 )
                                             )
                                             b_lo[_nt] = blo
@@ -6295,6 +6318,11 @@ class MoEDynamicKernelBackend:
                                                         self.trellis_bits,
                                                         trellis_lut_addr,
                                                         self.trellis_codebook,
+                                                        alphabet=getattr(
+                                                            self,
+                                                            "trellis_alphabet",
+                                                            "e4m3",
+                                                        ),
                                                     )
                                                 )
                                                 b_lo_u[_nt] = blo_u
@@ -6542,6 +6570,8 @@ class MoEDynamicKernelBackend:
                                                 w4a8_facc_u[_fi + 1] = u1
                                                 w4a8_facc_u[_fi + 2] = u2
                                                 w4a8_facc_u[_fi + 3] = u3
+                                if cutlass.const_expr(self.is_w4a8 and self.w4a8_b_tma):
+                                    cute.arch.fence_view_async_shared()
                                 if cutlass.const_expr(self.w4a8_named_pipeline):
                                     self._arrive_w4a8_stage_done(par)
                                 else:
@@ -8361,6 +8391,11 @@ class MoEDynamicKernelBackend:
                                                     self.trellis_bits,
                                                     trellis_lut_addr,
                                                     self.trellis_codebook,
+                                                    alphabet=getattr(
+                                                        self,
+                                                        "trellis_alphabet",
+                                                        "e4m3",
+                                                    ),
                                                 )
                                             )
                                             b_lo[_ot, _nt] = blo
@@ -8959,6 +8994,8 @@ class MoEDynamicKernelBackend:
                                     # before the next output reuses sC.
                                     self.epilog_sync_barrier.arrive_and_wait()
 
+                        if cutlass.const_expr(self.is_w4a8 and self.w4a8_b_tma):
+                            cute.arch.fence_view_async_shared()
                         if cutlass.const_expr(self.w4a8_named_pipeline):
                             self._arrive_w4a8_stage_done(par)
                         elif cutlass.const_expr(self.is_w4a8):

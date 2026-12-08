@@ -974,3 +974,37 @@ def test_qsa_run_groups_only_skips_position_expansion_and_matches_selection():
             )
         finally:
             result.close()
+
+
+def test_support_kernel_key_distinguishes_reuse_and_skip_flags() -> None:
+    from flashinfer.experimental.b12x.attention.qsa._kernels import (
+        _score_representatives_tiled_kernel,
+        _stage_topk_carry_kernel,
+        _support_kernel_key,
+    )
+
+    base = {
+        "GROUP_COUNT": 4096,
+        "TILE_ROWS": 128,
+        "BLOCK_G": 64,
+        "GROUP_TILES": 64,
+        "GROUP_OFFSET": 4096,
+    }
+    k00 = _support_kernel_key(
+        _score_representatives_tiled_kernel,
+        {**base, "REUSE_ELIGIBLE": False, "SKIP_EMPTY_MERGE": False},
+    )
+    k11 = _support_kernel_key(
+        _score_representatives_tiled_kernel,
+        {**base, "REUSE_ELIGIBLE": True, "SKIP_EMPTY_MERGE": True},
+    )
+    assert k00 != k11
+    c0 = _support_kernel_key(
+        _stage_topk_carry_kernel,
+        {"GROUP_OFFSET": 4096, "SKIP_EMPTY_MERGE": False},
+    )
+    c1 = _support_kernel_key(
+        _stage_topk_carry_kernel,
+        {"GROUP_OFFSET": 4096, "SKIP_EMPTY_MERGE": True},
+    )
+    assert c0 != c1

@@ -27,6 +27,12 @@ def test_tensor_core_router_projection_replay(rows):
     check_router_replay(rows, 8, 8, 4, 2560, 512, 10, projection="tensor_core")
 
 
+@pytest.mark.parametrize("hidden", [64, 128])
+@pytest.mark.parametrize("rows", [1, 9])
+def test_tensor_core_router_projection_small_hidden_replay(hidden, rows):
+    check_router_replay(rows, 8, 8, 4, hidden, 64, 8, projection="tensor_core")
+
+
 def check_router_replay(
     rows, tile, warps, warps_per_expert, hidden, experts, top_k, *, projection="simt"
 ):

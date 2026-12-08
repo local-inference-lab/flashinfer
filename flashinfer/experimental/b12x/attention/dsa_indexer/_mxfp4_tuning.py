@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass
 
+from b12x._lib.utils.device import effective_cooperative_sms
+
 
 @dataclass(frozen=True, kw_only=True)
 class FusedMXFP4Config:
@@ -149,9 +151,39 @@ def default_ctas(rows: int, width: int, sms: int) -> int:
     return ctas
 
 
-def configuration_values(query, device):
+def effective_device_sms(query, device) -> int:
+    """Resolve the single authoritative cooperative SM budget for a DSA query."""
+    identity = getattr(device, "identity", device)
+    available_sms = None if identity is None else int(identity.sm_count)
+    active_sm_count = int(getattr(query, "active_sm_count", 0))
+    if active_sm_count > 0:
+        available_sms = (
+            active_sm_count
+            if available_sms is None
+            else min(available_sms, active_sm_count)
+        )
+    if available_sms is None:
+        raise ValueError("effective SM count requires a device identity")
+    return effective_cooperative_sms(
+        None,
+        int(getattr(query, "reserve_sms", 0)),
+        available_sms=available_sms,
+    )
+
+
+def resolve_mxfp4_serial_merge(query, config, sms: int) -> bool:
+    """Return whether MXFP4 uses serial last-CTA merge, rejecting non-resident cooperative grids."""
+    fused = config.mxfp4
+    resident = query.max_q_rows * fused.ctas_per_row <= sms * fused.mxfp4_coop_residency
+    if config.fused_merge == "cooperative" and not resident:
+        raise ValueError("cooperative MXFP4 grid exceeds resident capacity")
+    return config.fused_merge == "serial" or not resident
+
+
+def configuration_values(query, device, *, sms: int | None = None):
     width = query.max_candidates or query.max_page_table_width * query.page_size
-    sms = device.sm_count
+    if sms is None:
+        sms = effective_device_sms(query, device)
     tiles = (width + 511) // 512
     return tuple(
         sorted(
@@ -167,10 +199,11 @@ def configuration_values(query, device):
     )
 
 
-def default_fused_config(query, device, *, ctas_per_row=None):
+def default_fused_config(query, device, *, ctas_per_row=None, sms: int | None = None):
     """Resolve a resource-based backup, including explicitly pinned CTA counts."""
     width = query.max_candidates or query.max_page_table_width * query.page_size
-    sms = device.sm_count
+    if sms is None:
+        sms = effective_device_sms(query, device)
     ctas = (
         default_ctas(query.max_q_rows, width, sms)
         if ctas_per_row is None

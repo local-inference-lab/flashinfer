@@ -18,6 +18,7 @@ from cutlass.cutlass_dsl import Boolean, Int32, Int64, Uint32, Uint64, T, dsl_us
 from cutlass._mlir.dialects import nvvm
 
 from b12x._lib.compiler import KernelCompileSpec, compile as b12x_compile
+from b12x._lib.device_constants import allocate_constant
 from b12x._lib.intrinsics.memory import (
     get_ptr_as_int64,
     ld_global_nc_u8,
@@ -1124,8 +1125,8 @@ class Nvfp4CsfDecoder:
                 )
                 for ids64 in (False, True)
             ),
-            torch.empty(
-                first.num_experts, dtype=torch.int32, device=first.fixed.device
+            allocate_constant(
+                (first.num_experts,), dtype=torch.int32, device=first.fixed.device
             ),
             indexed_scales=indexed_scales,
             bitmap_routes=first.geometry[3] in range(4, 10),

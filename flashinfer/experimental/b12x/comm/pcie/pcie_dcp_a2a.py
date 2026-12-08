@@ -11,6 +11,7 @@ import torch
 import torch.distributed as dist
 from torch.distributed import ProcessGroup
 
+from b12x._lib.utils.device import require_min_compute_sms
 from b12x.preparation.types import Plan, require_prepared
 
 from ._tuning import PAIRWISE_BLOCKS
@@ -40,7 +41,7 @@ from .pcie_oneshot import (
 )
 
 
-SUPPORTED_WORLD_SIZES = (2, 4, 8, 9, 10, 12, 16)
+SUPPORTED_WORLD_SIZES = (2, 3, 4, 8, 9, 10, 12, 16)
 SUPPORTED_DTYPES = (torch.float16, torch.bfloat16)
 SUPPORTED_GATHER_DTYPES = (*SUPPORTED_DTYPES, torch.float8_e4m3fn)
 SUPPORTED_PAIR_DTYPES = (*SUPPORTED_GATHER_DTYPES, torch.float32)
@@ -254,8 +255,8 @@ def _staging_layout(
     exchange_offset = slot_bytes
     local_elements = total_heads // world_size * query_head_dim
     exchange_words = (
-        min(4096, max_batch_size * local_elements // 2)
-        if world_size in (2, 4) and local_elements <= 16384
+        min(8192 if world_size == 8 else 4096, max_batch_size * local_elements // 2)
+        if world_size in (2, 4, 8) and local_elements <= 16384
         else 0
     )
     exchange_chunks = (exchange_words + 63) // 64
@@ -1171,6 +1172,12 @@ class PCIeDCPA2A:
             )
         if not out.is_contiguous():
             raise ValueError("output must be contiguous")
+        input_nbytes = local_input.numel() * local_input.element_size()
+        if (
+            local_input.data_ptr() < out.data_ptr() + out.nbytes
+            and out.data_ptr() < local_input.data_ptr() + input_nbytes
+        ):
+            raise ValueError("all_gather_heads requires disjoint input and output")
         if batch * self.total_heads * self.query_head_dim > self._output_capacity_elems:
             raise ValueError("PCIe DCP all-gather staging capacity exceeded")
         threads, block_limit = self._resolve_launch_config(
@@ -1222,14 +1229,8 @@ class PCIeDCPA2A:
                 raise ValueError(
                     "word exchange dtype differs from its prepared word geometry"
                 )
-            nbytes = local_input.numel() * local_input.element_size()
-            if nbytes % 4 or nbytes // 4 > self._exchange_chunks * 64:
+            if input_nbytes % 4 or input_nbytes // 4 > self._exchange_chunks * 64:
                 raise ValueError("word exchange exceeds its declared receive capacity")
-            if (
-                local_input.data_ptr() < out.data_ptr() + out.nbytes
-                and out.data_ptr() < local_input.data_ptr() + nbytes
-            ):
-                raise ValueError("word exchange requires disjoint input and output")
             for field in (
                 "exchange_chunks",
                 "exchange_offset",
@@ -1268,6 +1269,7 @@ class PCIeDCPA2A:
                 threads,
                 True,
                 has_gate=has_gate,
+                gather_pull=state.query.call.get("gather_pull"),
             ):
                 raise RuntimeError(
                     "cold PCIe DCP gather CUDA graph capture is not allowed; "
@@ -2487,6 +2489,7 @@ class PCIeDCPA2APool:
         handles cannot identify target versus draft graphs across ranks.
         """
         previous_channels: Optional[dict[int, PCIeDCPA2A]] = None
+        logical_id: Optional[str] = None
         if not self.single_channel and _is_current_stream_capturing(self.device):
             raise RuntimeError(
                 "PCIe DCP A2A capture context must be entered before CUDA graph "
@@ -2533,7 +2536,6 @@ class PCIeDCPA2APool:
             channel = self._logical_channels[logical_id]
             channel._bind_stream_key(stream_key)
             self._channels[key] = channel
-            self._captured_channel_ids.add(logical_id)
         else:
             previous_channels = dict(self._channels)
             stream_key = _current_stream_key(self.device, stream)
@@ -2544,6 +2546,15 @@ class PCIeDCPA2APool:
             self._channels[key] = channel
         self._capture_channel_stack.append(channel)
         try:
+            if self.max_concurrent_channels > 1:
+                require_min_compute_sms(
+                    DCP_A2A_REQUIRED_SMS * self.max_concurrent_channels,
+                    device=self.device,
+                    stream=stream,
+                    owner="PCIe DCP A2A pool capture",
+                )
+            if logical_id is not None:
+                self._captured_channel_ids.add(logical_id)
             yield channel
         finally:
             popped = self._capture_channel_stack.pop()

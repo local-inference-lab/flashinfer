@@ -32,11 +32,6 @@ from b12x.moe._shared.kernels.w4a8_trellis_decode import (
 )
 from b12x.moe._shared.trellis_codebooks import LUT_E4M3, PROCEDURAL_NPK
 
-#: Rates the W4A8 phase and dynamic kernels accept. K5 is a P8 arm; it decodes
-#: through the same law with the ring extraction, which is what
-#: ``npk_decode_ring3`` selects at that rate.
-NPK_BITS = NPK_RATES
-
 
 @cute.jit
 def _w4a8_npk_decode_both(
@@ -46,6 +41,7 @@ def _w4a8_npk_decode_both(
     ib: Int32,
     s2: Int32,
     bits: cutlass.Constexpr,
+    alphabet: cutlass.Constexpr[str] = "e4m3",
 ):
     """Decode one K16 window's E4M3x4 words for both n8 halves.
 
@@ -54,7 +50,12 @@ def _w4a8_npk_decode_both(
     always did.
     """
 
-    return npk_decode_ring3(smem_base, base_u32, ia, ib, s2, bits)
+    if cutlass.const_expr(str(alphabet) != "e4m3"):
+        raise ValueError(
+            "non-P8 W4A8 procedural_npk decode supports alphabet='e4m3' only; "
+            f"got {str(alphabet)!r}"
+        )
+    return npk_decode_ring3(smem_base, base_u32, ia, ib, s2, bits, alphabet="e4m3")
 
 
 @cute.jit
@@ -66,10 +67,13 @@ def _w4a8_npk_decode_half(
     s2: Int32,
     n_high: Int32,
     bits: cutlass.Constexpr,
+    alphabet: cutlass.Constexpr[str] = "e4m3",
 ) -> Uint32:
     """Decode one K16 window's E4M3x4 word for one n8 half of an N16 tile."""
 
-    lo, hi = _w4a8_npk_decode_both(smem_base, base_u32, ia, ib, s2, bits)
+    lo, hi = _w4a8_npk_decode_both(
+        smem_base, base_u32, ia, ib, s2, bits, alphabet=alphabet
+    )
     value = lo
     if n_high != Int32(0):
         value = hi
@@ -87,6 +91,7 @@ def _w4a8_npk_pair_words(
     s2: Int32,
     n_high: Int32,
     bits: cutlass.Constexpr,
+    alphabet: cutlass.Constexpr[str] = "e4m3",
 ):
     """(b0, b1) QMMA E4M3 words for one n8 half and one K32 block.
 
@@ -95,8 +100,12 @@ def _w4a8_npk_pair_words(
     the lane quad, pinned by tests/moe/test_w4a8_fragment_probe.py.
     """
 
-    e0 = _w4a8_npk_decode_half(smem_base, base0_u32, ia, ib, s2, n_high, bits)
-    e1 = _w4a8_npk_decode_half(smem_base, base1_u32, ia, ib, s2, n_high, bits)
+    e0 = _w4a8_npk_decode_half(
+        smem_base, base0_u32, ia, ib, s2, n_high, bits, alphabet=alphabet
+    )
+    e1 = _w4a8_npk_decode_half(
+        smem_base, base1_u32, ia, ib, s2, n_high, bits, alphabet=alphabet
+    )
     c = lane & Int32(3)
     own = e0
     send = e1
@@ -132,12 +141,27 @@ def _w4a8_trellis_pair_words_codebook(
     lut_addr: Int64,
     codebook: cutlass.Constexpr = LUT_E4M3,
     direct_lut: cutlass.Constexpr = False,
+    alphabet: cutlass.Constexpr[str] = "e4m3",
 ):
     """(b0, b1) QMMA E4M3 words for one n8 half, by codebook."""
 
     if cutlass.const_expr(codebook == PROCEDURAL_NPK):
+        if cutlass.const_expr(str(alphabet) != "e4m3"):
+            raise ValueError(
+                "non-P8 W4A8 procedural_npk decode supports alphabet='e4m3' only; "
+                f"got {str(alphabet)!r}"
+            )
         own, peer = _w4a8_npk_pair_words(
-            smem_base, lane, base0_u32, base1_u32, ia, ib, s2, n_high, bits
+            smem_base,
+            lane,
+            base0_u32,
+            base1_u32,
+            ia,
+            ib,
+            s2,
+            n_high,
+            bits,
+            alphabet=alphabet,
         )
     else:
         own, peer = _w4a8_trellis_pair_words(
@@ -158,7 +182,6 @@ def _w4a8_trellis_pair_words_codebook(
 
 __all__ = [
     "E4M3_MAX",
-    "NPK_BITS",
     "NPK_RATES",
     "PROCEDURAL_NPK",
     "npk_decode_states_reference",

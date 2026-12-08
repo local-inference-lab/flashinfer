@@ -10,7 +10,11 @@ import torch
 from cutlass import Float32, Int32, Int64, Uint32
 
 from b12x._lib.compile_plan import attach_programs
-from b12x._lib.utils.device import cuda_stream_from_int_or_current, cuda_stream_to_int
+from b12x._lib.utils.device import (
+    cuda_stream_from_int_or_current,
+    cuda_stream_to_int,
+    require_min_compute_sms,
+)
 from b12x._lib.program_cache import program_cache
 from ._dma_kernels import _compile, _fake_ptr, _ptr
 from ._island_rs_cute import (
@@ -537,6 +541,9 @@ def get_packet_programs(rank, threads, device_index):
         if main.cuda_stream == transport.cuda_stream:
             raise ValueError("island packet compute and copy streams must be distinct")
         stream = cuda_stream_from_int_or_current(main.cuda_stream)
+        require_min_compute_sms(
+            1, stream=stream, owner="PCIe island copy rendezvous"
+        )
         quarter_bytes = quarter_capacity * 4
         # The SM protocol keeps both of its banks through the next SM invocation.
         base_offset = (final_offset + 8 * quarter_bytes + 255) // 256 * 256
@@ -725,6 +732,9 @@ def _setup_packet_context(
     if main.cuda_stream == transport.cuda_stream:
         raise ValueError("island packet compute and copy streams must be distinct")
     cu_stream = cuda_stream_from_int_or_current(main.cuda_stream)
+    require_min_compute_sms(
+        1, stream=cu_stream, owner="PCIe island copy rendezvous"
+    )
     quarter_bytes = quarter_capacity * 4
     base_offset = (final_offset + 8 * quarter_bytes + 255) // 256 * 256
     bases = tuple(ptr + base_offset for ptr in slab_addresses)

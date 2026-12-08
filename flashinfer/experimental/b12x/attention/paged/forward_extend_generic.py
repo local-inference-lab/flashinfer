@@ -4827,6 +4827,7 @@ class PagedForwardKernel:
                         cute.arch.mbarrier_init(mbar_ptr_K + tidx, Int32(1))
                     if const_expr(self.use_paged_v_tma):
                         cute.arch.mbarrier_init(mbar_ptr_V + tidx, Int32(1))
+                cute.arch.mbarrier_init_fence()
                 cute.arch.sync_threads()
             payload_u8 = storage.payload.get_tensor(
                 cute.make_layout((self.traits.shared_storage_bytes,), stride=(1,))
@@ -4996,6 +4997,7 @@ class PagedForwardKernel:
                             cute.arch.mbarrier_init(mbar_ptr_K + tidx, Int32(1))
                         if const_expr(self.use_paged_v_tma):
                             cute.arch.mbarrier_init(mbar_ptr_V + tidx, Int32(1))
+                    cute.arch.mbarrier_init_fence()
                     cute.arch.sync_threads()
                 payload_u8 = storage.payload.get_tensor(
                     cute.make_layout((k_bytes + v_bytes,), stride=(1,))
@@ -7422,6 +7424,9 @@ class PagedForwardKernel:
                     pipeline_v.consumer_release(kv_consumer_state)
                 if const_expr(self.use_paged_k_tma or self.use_paged_v_tma):
                     kv_consumer_state.advance()
+                    if const_expr(self.use_paged_kv_tma_fp8_raw_issue):
+                        cute.arch.fence_view_async_shared()
+                        cute.arch.sync_threads()
                     if next_tile_base < chunk_end:
                         if warp_linear_idx == Int32(0):
                             if const_expr(self.use_paged_k_tma):

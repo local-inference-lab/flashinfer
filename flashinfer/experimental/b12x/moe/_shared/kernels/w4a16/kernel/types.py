@@ -52,6 +52,7 @@ class W4A16TopKSumCompileResult:
     use_expert_map: bool = False
     broadcast_svh: bool = False
     apply_topk_weights: bool = False
+    vec8_tiles_h: int | None = None
 
 
 @dataclass(frozen=True)
@@ -102,6 +103,8 @@ class W4A16FusedMoeCompileResult:
     small_m_direct_launches: tuple[_W4A16SmallMDirectLaunch, ...] = ()
     trellis_direct_lut: bool = False
     reserve_sms: int = 0
+    # The kernel decodes compressed CSF scale planes inline.
+    csf_inline_scales: bool = False
 
 
 @dataclass(frozen=True)

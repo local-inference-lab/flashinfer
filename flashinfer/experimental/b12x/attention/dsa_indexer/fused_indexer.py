@@ -33,7 +33,7 @@ from b12x._lib.scratch import (
     scratch_buffer_spec,
     scratch_tensor,
 )
-from b12x._lib.utils.device import current_cuda_stream
+from b12x._lib.utils.device import current_cuda_stream, effective_cooperative_sms
 
 # Kept in lock-step with the source kernels we fuse.
 from b12x.attention.dsa_indexer._tuning import (
@@ -117,21 +117,6 @@ _DIRECT_K_SCORE_ENABLED = os.environ.get("B12X_INDEXER_DIRECT_K", "1").lower() n
 _THREADS_PER_CTA = 1024
 # Per-CTA K-slice cap; each CTA streams its slice through MMA sub-tiles.
 _MAX_CHUNK_ELEMENTS = 8192
-
-
-@dsl_user_op
-def _exit_thread(*, loc=None, ip=None):
-    llvm.inline_asm(
-        None,
-        [],
-        "exit;",
-        "",
-        has_side_effects=True,
-        is_align_stack=False,
-        asm_dialect=llvm.AsmDialect.AD_ATT,
-        loc=loc,
-        ip=ip,
-    )
 
 
 # Constexpr K/V-layout specialization (the ONLY contiguous-vs-paged divergence in the
@@ -300,7 +285,7 @@ def _align_up(value: int, multiple: int) -> int:
 
 
 def _resolve_fused_launch_config(
-    num_rows: int, width: int, device: torch.device
+    num_rows: int, width: int, device: torch.device, *, reserve_sms: int = 0
 ) -> _FusedLaunchConfig:
     """Split query rows across cooperative CTA groups.
 
@@ -312,7 +297,7 @@ def _resolve_fused_launch_config(
     chunk_size = min(
         max_chunk, _align_up((width + ctas_per_group - 1) // ctas_per_group, 1)
     )
-    num_sms = torch.cuda.get_device_properties(device).multi_processor_count
+    num_sms = effective_cooperative_sms(device, reserve_sms)
     num_groups = min(max(num_rows, 1), max(1, num_sms // ctas_per_group))
     total_ctas = max(1, num_groups * ctas_per_group)
     return _FusedLaunchConfig(
@@ -894,6 +879,7 @@ def fused_indexer_workspace_nbytes(
     topk: int,
     *,
     device: torch.device | str | None = None,
+    reserve_sms: int = 0,
 ) -> int:
     if device is None:
         device = torch.device("cuda", torch.cuda.current_device())
@@ -901,14 +887,20 @@ def fused_indexer_workspace_nbytes(
     if device.type != "cuda":
         # CPU planning fallback: assume 1 CTA/group worst case.
         return max(int(num_rows), 1) * (_STATE_WORDS_PER_GROUP * 4 + int(topk) * 8)
-    launch = _resolve_fused_launch_config(int(num_rows), int(width), device)
+    launch = _resolve_fused_launch_config(
+        int(num_rows), int(width), device, reserve_sms=reserve_sms
+    )
     return _fused_indexer_state_nbytes(launch) + _fused_indexer_carry_nbytes(
         launch, int(topk)
     )
 
 
 def _fused_indexer_capacity_nbytes(
-    max_rows: int, max_width: int, topk: int, *, device: torch.device
+    max_rows: int,
+    max_width: int,
+    topk: int,
+    *,
+    device: torch.device,
 ) -> int:
     max_rows = max(int(max_rows), 1)
     max_width = max(int(max_width), 1)
@@ -1009,8 +1001,12 @@ def _resolve_default_ctas_per_group(
     num_rows: int,
     max_pages: int,
     device: torch.device,
+    reserve_sms: int = 0,
+    available_sms: int | None = None,
 ) -> int:
-    num_sms = torch.cuda.get_device_properties(device).multi_processor_count
+    num_sms = effective_cooperative_sms(
+        device, reserve_sms, available_sms=available_sms
+    )
     # Target a single CTA wave (rows * ctas_per_group ~ num_sms): more CTAs
     # only add last-CTA merge work + a second wave. Never split below 1 page.
     return max(1, min(int(max_pages), num_sms // max(1, int(num_rows))))
@@ -1074,6 +1070,7 @@ def fused_indexer_decode_warmup_rows(
     max_pages: int,
     device: torch.device,
     fused_merge: str = FUSED_MERGE_AUTO,
+    reserve_sms: int = 0,
 ) -> tuple[int, ...]:
     """Return one safe launch row count per compiled decode policy.
 
@@ -1111,6 +1108,7 @@ def fused_indexer_decode_warmup_rows(
             num_rows=rows,
             max_pages=int(max_pages),
             device=device,
+            reserve_sms=reserve_sms,
         )
         merge_threshold = resolve_fused_merge_threshold(
             fused_merge,
@@ -3173,6 +3171,7 @@ class DSAFusedIndexerKernel:
                 min_blocks_per_mp=self.coop_resident_blocks,
                 stream=stream,
                 use_pdl=self.state_reset_pdl,
+                cooperative=self.coop_merge_possible,
             )
 
     @cute.kernel
@@ -3377,34 +3376,32 @@ class DSAFusedIndexerKernel:
         tx, _, _ = cute.arch.thread_idx()
         bid, bid_y, _ = cute.arch.block_idx()
         bid = Int32(bid)
-        # Relay: ctas_per_group CTAs cooperate on one row (group). Each owns a
-        # page-slice and emits a LOCAL top-k into candidate[cta_in_group, group, :];
-        # the host merges the per-CTA partials. ctas_per_group==1 => single-CTA.
-        ctas_pg = Int32(self.ctas_per_group)
+        grid_x, grid_y, _ = cute.arch.grid_dim()
+        num_rows = Int32(q_bytes.shape[0])
+        # Relay: live_ctas_pg CTAs cooperate on one row (group) and grid-stride
+        # over rows when a cooperative launch is clamped on a smaller SM partition.
         if cutlass.const_expr(self.mxfp4 and self.grid_layout == "slice_major"):
-            group_id = bid
+            live_ctas_pg = Int32(grid_y)
             cta_in_group = Int32(bid_y)
+            row_start = bid
+            row_stride = Int32(grid_x)
         elif cutlass.const_expr(self.mxfp4 and self.grid_layout == "row_major"):
-            group_id = Int32(bid_y)
+            live_ctas_pg = Int32(grid_x)
             cta_in_group = bid
+            row_start = Int32(bid_y)
+            row_stride = Int32(grid_y)
         else:
-            group_id = bid // ctas_pg
-            cta_in_group = bid - group_id * ctas_pg
-        q_idx = group_id
-        if cutlass.const_expr(not self.mxfp4):
-            if cutlass.const_expr(self.kv_layout == KV_LAYOUT_PAGED):
-                live_length = Int32(seqlens_per_query[q_idx])
-            else:
-                live_length = Int32(k_end[q_idx]) - Int32(k_start[q_idx])
-            live_pages = (
-                cutlass.max(live_length, Int32(0)) + Int32(_PAGE_SIZE - 1)
-            ) // Int32(_PAGE_SIZE)
-            ctas_pg = cutlass.max(Int32(1), cutlass.min(ctas_pg, live_pages))
-            # Empty slices must not join the merge. Block-to-row addressing and
-            # scratch extents remain capture-static; every live participant uses
-            # the same count for partitioning, barriers, and state reset.
-            if cta_in_group >= ctas_pg:
-                _exit_thread()
+            live_ctas_pg = Int32(1)
+            cta_in_group = Int32(0)
+            row_start = bid
+            row_stride = Int32(grid_x)
+            if Int32(grid_x) >= num_rows:
+                live_ctas_pg = cutlass.min(
+                    Int32(self.ctas_per_group), Int32(grid_x) // num_rows
+                )
+                row_start = bid // live_ctas_pg
+                cta_in_group = bid - row_start * live_ctas_pg
+                row_stride = num_rows
         lane = tx % Int32(_WARP_THREADS)
         warp_idx = tx // Int32(_WARP_THREADS)
         topk_static = Int32(self.topk)
@@ -3489,643 +3486,531 @@ class DSAFusedIndexerKernel:
         ni1 = shared_ptr_to_u32(storage.ni1.data_ptr())
         lr = shared_ptr_to_u32(storage.last_rem.data_ptr())
 
-        # Q vectors and head weights do not depend on the row length, so their
-        # loads are issued before the seq_len -> page-table -> page-fetch
-        # chain and complete while it resolves; they are stored to shared
-        # memory once the first pages are in flight. Thread ``t`` owns Q
-        # vector ``t`` (16 bytes of one head) in the ldmatrix-permuted
-        # per-head-tile layout and weight ``t``.
-        q_v0 = Uint32(0)
-        q_v1 = Uint32(0)
-        q_v2 = Uint32(0)
-        q_v3 = Uint32(0)
-        q_dst_addr = Int32(0)
-        q_owner = Int32(0)
-        if cutlass.const_expr(self.vectorized_q_load):
-            if tx < Int32(self.padded_q_heads * (_INDEX_HEAD_DIM // 16)):
-                q_owner = Int32(1)
-                q_head = tx // Int32(_INDEX_HEAD_DIM // 16)
-                q_vec = tx - q_head * Int32(_INDEX_HEAD_DIM // 16)
-                if q_head < num_heads:
-                    q_v0, q_v1, q_v2, q_v3 = ld_global_v4_u32(
-                        get_ptr_as_int64(
-                            q_bytes,
-                            Int64(q_idx) * Int64(self.q_row_stride_bytes)
-                            + Int64(q_head) * Int64(_INDEX_HEAD_DIM)
-                            + Int64(q_vec) * Int64(16),
-                        )
-                    )
-                q_tile = q_head // Int32(_PAGED_Q_HEAD_TILE)
-                q_dst_addr = _smem_addr_from_b128_offset(
-                    q_smem_base_addr
-                    + q_tile * Int32(_PAGED_Q_HEAD_TILE * _INDEX_HEAD_DIM),
-                    _permuted_offset_128b(
-                        q_head - q_tile * Int32(_PAGED_Q_HEAD_TILE),
-                        q_vec,
-                        Int32(_INDEX_HEAD_DIM // 16),
-                    ),
-                )
-        if cutlass.const_expr(not self.mxfp4_compact_shared):
-            w_val = Float32(0.0)
-            if tx < Int32(self.padded_q_heads):
-                if tx < num_heads:
-                    w_val = Float32(weights[q_idx, tx])
-
-        # PAGED: valid k = [0, seqlen) via page table. CONTIGUOUS_MLA: contiguous k =
-        # [k_start, k_end) with abs_start = k_start (no page table).
-        abs_start = Int32(0)
-        if cutlass.const_expr(self.kv_layout == KV_LAYOUT_PAGED):
-            seq_len = Int32(seqlens_per_query[q_idx])
-        else:
-            abs_start = Int32(k_start[q_idx])
-            seq_len = Int32(k_end[q_idx]) - abs_start
-        mxfp4_score_width = Int32(0)
-        if cutlass.const_expr(self.mxfp4):
-            mxfp4_score_width = Int32(mxfp4_operands[4])
-            seq_len = cutlass.min(seq_len, mxfp4_operands[1][0])
-            if cutlass.const_expr(self.candidates):
-                seq_len = cutlass.min(mxfp4_score_width, mxfp4_operands[3][q_idx])
-                if seqlens_per_query[q_idx] <= Int32(0) or mxfp4_operands[1][
-                    0
-                ] <= Int32(0):
-                    seq_len = Int32(0)
-            else:
-                seq_len = cutlass.min(seq_len, mxfp4_score_width)
-        if seq_len < Int32(0):
-            seq_len = Int32(0)
-        total_pages = (seq_len + Int32(_PAGE_SIZE - 1)) // Int32(_PAGE_SIZE)
-        if cutlass.const_expr(self.mxfp4):
-            total_pages = Int32(
-                (Int64(seq_len) + Int64(_PAGE_SIZE - 1)) // Int64(_PAGE_SIZE)
-            )
-        # This CTA's page-slice of the row (balanced split across ctas_pg CTAs).
-        pages_per_cta = (total_pages + ctas_pg - Int32(1)) // ctas_pg
-        page_start = cta_in_group * pages_per_cta
-        page_end = page_start + pages_per_cta
-        if page_end > total_pages:
-            page_end = total_pages
-        if page_start > total_pages:
-            page_start = total_pages
-
-        # Page ids of the slice are read two pages ahead of their use (pid_cur
-        # and pid_p1 hold pages p and p+1 at the top of iteration p) so the
-        # page-table load never sits between a landed page and the next fetch
-        # issue. The first page is issued before Q staging so its fetch
-        # overlaps the Q and weight staging.
-        scales_base_addr = shared_ptr_to_u32(storage.scales.data_ptr())
-        pid_cur = Int32(-1)
-        pid_p1 = Int32(-1)
-        pid_p2 = Int32(-1)
-        if cutlass.const_expr(
-            self.kv_layout == KV_LAYOUT_PAGED and not self.direct_k_score
-        ):
-            pid_cur = _page_id_or_invalid(real_page_table, q_idx, page_start, page_end)
-            pid_p1 = _page_id_or_invalid(
-                real_page_table, q_idx, page_start + Int32(1), page_end
-            )
-            if pid_cur >= Int32(0):
-                _stream_issue_k_page_cp_async(
-                    k_quant_bytes,
-                    k_scales,
-                    pid_cur,
-                    k_page_perm_base_addr,
-                    scales_base_addr,
-                    Int32(0),
-                    tx,
-                    k_quant_page_stride=int(self.k_quant_page_stride),
-                    k_scales_row_stride=int(self.k_scales_row_stride),
-                    issue_threads=self.radix_threads,
-                )
-            cute.arch.cp_async_commit_group()
-
-        # Stage q + weights. Q lands straight in the ldmatrix-permuted
-        # per-head-tile layout so the score core consumes raw fragments on
-        # BOTH operands (no byte packs, no 16b->8b fragment swizzles); heads
-        # past num_heads stage zeros.
-        if cutlass.const_expr(self.vectorized_q_load):
-            if q_owner != Int32(0):
-                st_shared_v4_u32(q_dst_addr, q_v0, q_v1, q_v2, q_v3)
-        elif cutlass.const_expr(not self.mxfp4):
-            # Preserve arbitrary tensor head/row strides.  Each thread moves
-            # individual bytes directly into the same XOR-permuted granules as
-            # the vectorized loader; this is the correctness fallback for views
-            # whose 128-byte head rows are not 16-byte vector-load compatible.
-            q_linear = tx
-            total_q_bytes = Int32(self.padded_q_heads * _INDEX_HEAD_DIM)
-            while q_linear < total_q_bytes:
-                head_idx = q_linear // Int32(_INDEX_HEAD_DIM)
-                col_idx = q_linear - head_idx * Int32(_INDEX_HEAD_DIM)
-                vec_idx = col_idx // Int32(16)
-                byte_idx = col_idx - vec_idx * Int32(16)
-                tile_idx = head_idx // Int32(_PAGED_Q_HEAD_TILE)
-                row_in_tile = head_idx - tile_idx * Int32(_PAGED_Q_HEAD_TILE)
-                tile_base = q_smem_base_addr + tile_idx * Int32(
-                    _PAGED_Q_HEAD_TILE * _INDEX_HEAD_DIM
-                )
-                dst_addr = (
-                    _smem_addr_from_b128_offset(
-                        tile_base,
-                        _permuted_offset_128b(
-                            row_in_tile, vec_idx, Int32(_INDEX_HEAD_DIM // 16)
-                        ),
-                    )
-                    + byte_idx
-                )
-                q_byte = cutlass.Uint8(0)
-                if head_idx < num_heads:
-                    q_byte = q_bytes[q_idx, head_idx, col_idx]
-                st_shared_u8(dst_addr, q_byte)
-                q_linear += Int32(self.radix_threads)
-        if cutlass.const_expr(not self.mxfp4_compact_shared):
-            if tx < Int32(self.padded_q_heads):
-                s_w[tx] = w_val
-            cute.arch.sync_threads()
-
-        head_tile_slot = warp_idx % Int32(self.num_q_head_tiles)
-        token_group = warp_idx // Int32(self.num_q_head_tiles)
-
-        if cutlass.const_expr(self.mxfp4 and self.selection_groups == 4):
-            if cutlass.const_expr(self.mxfp4_share_cutoff):
-                if tx == Int32(0):
-                    _smem_st(ni0, Int32(0), Int32(0))
-                cute.arch.sync_threads()
-            filter_key = Uint32(0)
-            partition = tx // Int32(256)
-            partition_thread = tx % Int32(256)
-            partition_warp = partition_thread // Int32(32)
-            partition_barrier = partition + Int32(1)
-            carry_count = Int32(0)
-            cutoff = Float32(-float("inf"))
-            span_first = Int32(
-                cutlass.min(Int64(page_start) * Int64(_PAGE_SIZE), Int64(seq_len))
-            )
-            span_end = Int32(
-                cutlass.min(Int64(page_end) * Int64(_PAGE_SIZE), Int64(seq_len))
-            )
-            tile_start = span_first
-            q_flat = cute.make_tensor(
-                q_bytes.iterator, cute.make_layout((Int64(1) << Int64(40),))
-            )
-            qs_flat = cute.make_tensor(
-                mxfp4_operands[0].iterator, cute.make_layout((Int64(1) << Int64(40),))
-            )
-            weights_flat = cute.make_tensor(
-                weights.iterator, cute.make_layout((Int64(1) << Int64(40),))
-            )
-            if cutlass.const_expr(self.mxfp4_warp_weights):
-                weight_pairs = self.mxfp4_scorer._load_weight_pairs(weights, q_idx)
-            else:
-                weight_pairs = None
-            mxfp4_page_row_stride = Int64(real_page_table.stride[0])
-            if real_page_table.shape[0] == Int32(1):
-                mxfp4_page_row_stride = Int64(0)
-            pool_flat = cute.make_tensor(
-                k_quant_bytes.iterator, cute.make_layout((Int64(1) << Int64(40),))
-            )
-            pages_flat = cute.make_tensor(
-                real_page_table.iterator, cute.make_layout((Int64(1) << Int64(40),))
-            )
-            candidates_flat = cute.make_tensor(
-                mxfp4_operands[2].iterator, cute.make_layout((Int64(1) << Int64(40),))
-            )
-            p_values = cute.make_tensor(
-                s_c0_values.iterator + partition * Int32(self.carry_cap // 4),
-                cute.make_layout((self.carry_cap // 4,), stride=(1,)),
-            )
-            p_indices = cute.make_tensor(
-                s_c0_gindex.iterator + partition * Int32(self.carry_cap // 4),
-                cute.make_layout((self.carry_cap // 4,), stride=(1,)),
-            )
-            p_selected_values = cute.make_tensor(
-                s_c1_values.iterator + partition * Int32(512),
-                cute.make_layout((512,), stride=(1,)),
-            )
-            p_selected_indices = cute.make_tensor(
-                s_c1_gindex.iterator + partition * Int32(512),
-                cute.make_layout((512,), stride=(1,)),
-            )
-            p_hist0 = cute.make_tensor(
-                s_hist0.iterator + partition * Int32(384),
-                cute.make_layout((384,), stride=(1,)),
-            )
-            p_hist1 = cute.make_tensor(
-                s_hist1.iterator + partition * Int32(384),
-                cute.make_layout((384,), stride=(1,)),
-            )
-            p_out = cute.make_tensor(
-                s_out.iterator + partition * Int32(512),
-                cute.make_layout((512,), stride=(1,)),
-            )
-            p_hist_address = h0 + partition * Int32(1536)
-            p_counter = ctr + partition * Int32(4)
-            p_threshold = thr + partition * Int32(4)
-            p_remaining = lr + partition * Int32(4)
-            p_cached_hist_address = (
-                shared_ptr_to_u32(storage.hist1.data_ptr())
-                + partition * Int32(1536)
-                + Int32(512)
-            )
-            while tile_start < span_end:
-                count = cutlass.min(
-                    Int32(128),
-                    cutlass.max(
-                        span_end - tile_start - partition * Int32(128), Int32(0)
-                    ),
-                )
-                if cutlass.const_expr(self.mxfp4_score_batch_tiles == 2):
-                    count += cutlass.min(
-                        Int32(128),
-                        cutlass.max(
-                            span_end - tile_start - Int32(512) - partition * Int32(128),
-                            Int32(0),
-                        ),
-                    )
-                if carry_count + Int32(128 * self.mxfp4_score_batch_tiles) > Int32(
-                    self.carry_cap // 4
-                ):
-                    cute.arch.barrier(
-                        barrier_id=partition_barrier, number_of_threads=256
-                    )
-                    _mxfp4_private_radix_select(
-                        p_values,
-                        p_indices,
-                        p_selected_values,
-                        p_selected_indices,
-                        carry_count,
-                        topk_static,
-                        partition_thread,
-                        p_hist0,
-                        p_hist1,
-                        p_out,
-                        p_hist_address,
-                        p_counter,
-                        p_threshold,
-                        p_remaining,
-                        selection_threads=256,
-                        barrier_id=partition_barrier,
-                        maintain_histogram=True,
-                        cached_histogram_valid=(cutoff != Float32(-float("inf"))),
-                    )
-                    cute.arch.barrier(
-                        barrier_id=partition_barrier, number_of_threads=256
-                    )
-                    i = Int32(partition_thread)
-                    while i < topk_static:
-                        p_values[i] = Float32(p_selected_values[i])
-                        p_indices[i] = Int32(p_selected_indices[i])
-                        i += Int32(256)
-                    cute.arch.barrier(
-                        barrier_id=partition_barrier, number_of_threads=256
-                    )
-                    carry_count = topk_static
-                    value = Float32(float("inf"))
-                    i = Int32(partition_thread)
-                    while i < topk_static:
-                        value = cutlass.min(value, Float32(p_values[i]))
-                        i += Int32(256)
-                    for delta in (16, 8, 4, 2, 1):
-                        value = cutlass.min(
-                            value, cute.arch.shuffle_sync_bfly(value, offset=delta)
-                        )
-                    if lane == Int32(0):
-                        s_scale[partition * Int32(16) + partition_warp] = value
-                    cute.arch.barrier(
-                        barrier_id=partition_barrier, number_of_threads=256
-                    )
-                    if partition_warp == Int32(0):
-                        value = Float32(float("inf"))
-                        if lane < Int32(8):
-                            value = Float32(s_scale[partition * Int32(16) + lane])
-                        for delta in (16, 8, 4, 2, 1):
-                            value = cutlass.min(
-                                value, cute.arch.shuffle_sync_bfly(value, offset=delta)
-                            )
-                        if lane == Int32(0):
-                            s_scale[partition * Int32(16) + Int32(8)] = value
-                    cute.arch.barrier(
-                        barrier_id=partition_barrier, number_of_threads=256
-                    )
-                    cutoff = Float32(s_scale[partition * Int32(16) + Int32(8)])
-                    if cutlass.const_expr(self.mxfp4_share_cutoff):
-                        if partition_thread == Int32(0):
-                            key = _convert_to_uint32(cutoff)
-                            if cutoff == Float32(0):
-                                key = Uint32(0x7FFFFFFF)
-                            _mxfp4_publish_cutoff(ni0, key)
-                            _smem_st(
-                                p_threshold,
-                                Int32(0),
-                                _smem_xadd(ni0, Int32(0), Int32(0)),
-                            )
-                    cute.arch.barrier(
-                        barrier_id=partition_barrier, number_of_threads=256
-                    )
-                    if cutlass.const_expr(self.mxfp4_share_cutoff):
-                        filter_key = Uint32(_smem_ld(p_threshold, Int32(0)))
-                        own_key = _convert_to_uint32(cutoff)
-                        if cutoff == Float32(0):
-                            own_key = Uint32(0x7FFFFFFF)
-                        if cutlass.const_expr(
-                            self.mxfp4_cutoff_strategy == "shared_compact"
-                        ):
-                            if filter_key > own_key:
-                                if partition_thread == Int32(0):
-                                    _smem_st(p_counter, Int32(0), Int32(0))
-                                cute.arch.barrier(
-                                    barrier_id=partition_barrier, number_of_threads=256
-                                )
-                                for retained_batch in cutlass.range_constexpr(2):
-                                    retained_index = partition_thread + Int32(
-                                        retained_batch * 256
-                                    )
-                                    retained_value = Float32(
-                                        p_selected_values[retained_index]
-                                    )
-                                    retained_logical = Int32(
-                                        p_selected_indices[retained_index]
-                                    )
-                                    retained_key = _convert_to_uint32(retained_value)
-                                    accept_retained = retained_key >= filter_key
-                                    mask = cute.arch.vote_ballot_sync(accept_retained)
-                                    rank = Int32(
-                                        cute.arch.popc(
-                                            mask
-                                            & ((Uint32(1) << Uint32(lane)) - Uint32(1))
-                                        )
-                                    )
-                                    size = Int32(cute.arch.popc(mask))
-                                    base = Int32(0)
-                                    if lane == Int32(0) and size > Int32(0):
-                                        base = _smem_xadd(p_counter, Int32(0), size)
-                                    base = cute.arch.shuffle_sync(base, Int32(0))
-                                    if accept_retained:
-                                        p_values[base + rank] = retained_value
-                                        p_indices[base + rank] = retained_logical
-                                    else:
-                                        _smem_red_add(
-                                            p_cached_hist_address,
-                                            Int32(retained_key >> Uint32(24)),
-                                            Int32(-1),
-                                        )
-                                cute.arch.barrier(
-                                    barrier_id=partition_barrier, number_of_threads=256
-                                )
-                                carry_count = _smem_ld(p_counter, Int32(0))
-                                cute.arch.barrier(
-                                    barrier_id=partition_barrier, number_of_threads=256
-                                )
-                for score_batch in cutlass.range_constexpr(
-                    self.mxfp4_score_batch_tiles
-                ):
-                    self.mxfp4_scorer._score_tile_fused(
-                        q_flat,
-                        qs_flat,
-                        weights_flat,
-                        pool_flat,
-                        pages_flat,
-                        seqlens_per_query,
-                        mxfp4_operands[1],
-                        candidates_flat,
-                        mxfp4_operands[3],
-                        s_c0_values,
-                        Int32(q_bytes.shape[0]),
-                        mxfp4_score_width,
-                        Int32(real_page_table.shape[1]),
-                        mxfp4_page_row_stride,
-                        Int64(k_quant_bytes.stride[0]),
-                        Int64(k_quant_bytes.shape[0]),
-                        tile_start + Int32(score_batch) * Int32(512),
-                        row_index=q_idx,
-                        local_output=True,
-                        output_base=partition * Int32(self.carry_cap // 4 - 128)
-                        + carry_count
-                        + Int32(score_batch) * Int32(128),
-                        logical_indices=s_c0_gindex,
-                        weight_pairs=weight_pairs,
-                        aligned_q=self.mxfp4_aligned_q,
-                        carry_query_offsets=self.mxfp4_query_offset_mode != 0,
-                        logical_query_index=self.mxfp4_query_offset_mode == 2,
-                        unsigned_candidate_pages=self.mxfp4_unsigned_candidate_pages,
-                    )
-                filter_live = cutoff != Float32(-float("inf"))
-                if cutlass.const_expr(self.mxfp4_share_cutoff):
-                    filter_live = filter_key > Uint32(0x007FFFFF)
-                if filter_live:
-                    cute.arch.barrier(
-                        barrier_id=partition_barrier, number_of_threads=256
-                    )
-                    value = Float32(-float("inf"))
-                    logical = Int32(-1)
-                    accept = False
-                    if partition_thread < count:
-                        value = Float32(p_values[carry_count + partition_thread])
-                        logical = Int32(p_indices[carry_count + partition_thread])
-                        if cutlass.const_expr(self.mxfp4_share_cutoff):
-                            accept = _convert_to_uint32(value) >= filter_key
-                        else:
-                            accept = value >= cutoff
-                    if partition_thread == Int32(0):
-                        _smem_st(p_counter, Int32(0), Int32(0))
-                    cute.arch.barrier(
-                        barrier_id=partition_barrier, number_of_threads=256
-                    )
-                    if accept:
-                        slot = _smem_xadd(p_counter, Int32(0), Int32(1))
-                        p_values[carry_count + slot] = value
-                        p_indices[carry_count + slot] = logical
-                        digit = Int32(_convert_to_uint32(value) >> Uint32(24))
-                        _smem_red_add(p_cached_hist_address, digit, Int32(1))
-                    cute.arch.barrier(
-                        barrier_id=partition_barrier, number_of_threads=256
-                    )
-                    carry_count += _smem_ld(p_counter, Int32(0))
-                    cute.arch.barrier(
-                        barrier_id=partition_barrier, number_of_threads=256
-                    )
+        group_id = row_start
+        while group_id < num_rows:
+            q_idx = group_id
+            ctas_pg = live_ctas_pg
+            if cutlass.const_expr(not self.mxfp4):
+                if cutlass.const_expr(self.kv_layout == KV_LAYOUT_PAGED):
+                    live_length = Int32(seqlens_per_query[q_idx])
                 else:
-                    carry_count += count
-                tile_start += Int32(512 * self.mxfp4_score_batch_tiles)
-            if carry_count > topk_static:
-                cute.arch.barrier(barrier_id=partition_barrier, number_of_threads=256)
-                _mxfp4_private_radix_select(
-                    p_values,
-                    p_indices,
-                    p_selected_values,
-                    p_selected_indices,
-                    carry_count,
-                    topk_static,
-                    partition_thread,
-                    p_hist0,
-                    p_hist1,
-                    p_out,
-                    p_hist_address,
-                    p_counter,
-                    p_threshold,
-                    p_remaining,
-                    selection_threads=256,
-                    barrier_id=partition_barrier,
-                    maintain_histogram=True,
-                    cached_histogram_valid=(cutoff != Float32(-float("inf"))),
-                )
-                cute.arch.barrier(barrier_id=partition_barrier, number_of_threads=256)
-                i = Int32(partition_thread)
-                while i < topk_static:
-                    p_values[i] = Float32(p_selected_values[i])
-                    p_indices[i] = Int32(p_selected_indices[i])
-                    i += Int32(256)
-                cute.arch.barrier(barrier_id=partition_barrier, number_of_threads=256)
-                carry_count = topk_static
-            if partition_thread == Int32(0):
-                s_relay[partition] = carry_count
-            cute.arch.sync_threads()
-            # Local top-k carries contain an exact global top-k.
-            gathered_values = cute.make_rmem_tensor((2,), Float32)
-            gathered_indices = cute.make_rmem_tensor((2,), Int32)
-            gathered_targets = cute.make_rmem_tensor((2,), Int32)
-            gathered_targets.fill(-1)
-            for slot in cutlass.range_constexpr(2):
-                item = tx + Int32(slot * 1024)
-                source_partition = item // Int32(512)
-                local_index = item % Int32(512)
-                prefix = Int32(0)
-                source_count = Int32(0)
-                for group in cutlass.range_constexpr(4):
-                    value = Int32(s_relay[group])
-                    if Int32(group) < source_partition:
-                        prefix += value
-                    if Int32(group) == source_partition:
-                        source_count = value
-                if local_index < source_count:
-                    source = source_partition * Int32(self.carry_cap // 4) + local_index
-                    gathered_values[slot] = Float32(s_c0_values[source])
-                    gathered_indices[slot] = Int32(s_c0_gindex[source])
-                    gathered_targets[slot] = prefix + local_index
-            cute.arch.sync_threads()
-            for slot in cutlass.range_constexpr(2):
-                target = Int32(gathered_targets[slot])
-                if target >= Int32(0):
-                    s_c0_values[target] = gathered_values[slot]
-                    s_c0_gindex[target] = gathered_indices[slot]
-            cute.arch.sync_threads()
-            carry_count = Int32(0)
-            for group in cutlass.range_constexpr(4):
-                carry_count += Int32(s_relay[group])
-            if carry_count > topk_static:
-                _mxfp4_private_radix_select(
-                    s_c0_values,
-                    s_c0_gindex,
-                    s_c1_values,
-                    s_c1_gindex,
-                    carry_count,
-                    topk_static,
-                    tx,
-                    s_hist0,
-                    s_hist1,
-                    s_out,
-                    h0,
-                    ctr,
-                    thr,
-                    lr,
-                )
-                cute.arch.sync_threads()
-                if tx < topk_static:
-                    s_c0_values[tx] = Float32(s_c1_values[tx])
-                    s_c0_gindex[tx] = Int32(s_c1_gindex[tx])
-                cute.arch.sync_threads()
-                carry_count = topk_static
-        elif cutlass.const_expr(self.mxfp4 and self.selection_groups == 2):
-            partition = tx // Int32(512)
-            partition_thread = tx % Int32(512)
-            partition_warp = partition_thread // Int32(32)
-            partition_barrier = partition + Int32(1)
-            carry_count = Int32(0)
-            cutoff = Float32(-float("inf"))
-            span_first = Int32(
-                cutlass.min(Int64(page_start) * Int64(_PAGE_SIZE), Int64(seq_len))
-            )
-            span_end = Int32(
-                cutlass.min(Int64(page_end) * Int64(_PAGE_SIZE), Int64(seq_len))
-            )
-            tile_start = span_first
-            q_flat = cute.make_tensor(
-                q_bytes.iterator, cute.make_layout((Int64(1) << Int64(40),))
-            )
-            qs_flat = cute.make_tensor(
-                mxfp4_operands[0].iterator, cute.make_layout((Int64(1) << Int64(40),))
-            )
-            weights_flat = cute.make_tensor(
-                weights.iterator, cute.make_layout((Int64(1) << Int64(40),))
-            )
-            if cutlass.const_expr(self.mxfp4_warp_weights):
-                weight_pairs = self.mxfp4_scorer._load_weight_pairs(weights, q_idx)
+                    live_length = Int32(k_end[q_idx]) - Int32(k_start[q_idx])
+                live_pages = (
+                    cutlass.max(live_length, Int32(0)) + Int32(_PAGE_SIZE - 1)
+                ) // Int32(_PAGE_SIZE)
+                ctas_pg = cutlass.max(Int32(1), cutlass.min(ctas_pg, live_pages))
+                # Empty slices must not join the merge. Block-to-row addressing and
+                # scratch extents remain capture-static; every live participant uses
+                # the same count for partitioning, barriers, and state reset.
+                row_active = cta_in_group < ctas_pg
             else:
-                weight_pairs = None
-            mxfp4_page_row_stride = Int64(real_page_table.stride[0])
-            if real_page_table.shape[0] == Int32(1):
-                mxfp4_page_row_stride = Int64(0)
-            pool_flat = cute.make_tensor(
-                k_quant_bytes.iterator, cute.make_layout((Int64(1) << Int64(40),))
-            )
-            pages_flat = cute.make_tensor(
-                real_page_table.iterator, cute.make_layout((Int64(1) << Int64(40),))
-            )
-            candidates_flat = cute.make_tensor(
-                mxfp4_operands[2].iterator, cute.make_layout((Int64(1) << Int64(40),))
-            )
-            p_values = cute.make_tensor(
-                s_c0_values.iterator + partition * Int32(self.carry_cap // 2),
-                cute.make_layout((self.carry_cap // 2,), stride=(1,)),
-            )
-            p_indices = cute.make_tensor(
-                s_c0_gindex.iterator + partition * Int32(self.carry_cap // 2),
-                cute.make_layout((self.carry_cap // 2,), stride=(1,)),
-            )
-            p_selected_values = cute.make_tensor(
-                s_c1_values.iterator + partition * Int32(512),
-                cute.make_layout((512,), stride=(1,)),
-            )
-            p_selected_indices = cute.make_tensor(
-                s_c1_gindex.iterator + partition * Int32(512),
-                cute.make_layout((512,), stride=(1,)),
-            )
-            p_hist0 = cute.make_tensor(
-                s_hist0.iterator + partition * Int32(384),
-                cute.make_layout((384,), stride=(1,)),
-            )
-            p_hist1 = cute.make_tensor(
-                s_hist1.iterator + partition * Int32(384),
-                cute.make_layout((384,), stride=(1,)),
-            )
-            p_out = cute.make_tensor(
-                s_out.iterator + partition * Int32(512),
-                cute.make_layout((512,), stride=(1,)),
-            )
-            p_hist_address = h0 + partition * Int32(1536)
-            p_counter = ctr + partition * Int32(4)
-            p_threshold = thr + partition * Int32(4)
-            p_remaining = lr + partition * Int32(4)
-            while tile_start < span_end:
-                count = cutlass.min(
-                    Int32(256),
-                    cutlass.max(
-                        span_end - tile_start - partition * Int32(256), Int32(0)
-                    ),
-                )
-                if cutlass.const_expr(self.mxfp4_score_batch_tiles == 2):
-                    count += cutlass.min(
-                        Int32(256),
-                        cutlass.max(
-                            span_end - tile_start - Int32(512) - partition * Int32(256),
-                            Int32(0),
-                        ),
+                row_active = True
+            if row_active:
+                # Q vectors and head weights do not depend on the row length, so their
+                # loads are issued before the seq_len -> page-table -> page-fetch
+                # chain and complete while it resolves; they are stored to shared
+                # memory once the first pages are in flight. Thread ``t`` owns Q
+                # vector ``t`` (16 bytes of one head) in the ldmatrix-permuted
+                # per-head-tile layout and weight ``t``.
+                q_v0 = Uint32(0)
+                q_v1 = Uint32(0)
+                q_v2 = Uint32(0)
+                q_v3 = Uint32(0)
+                q_dst_addr = Int32(0)
+                q_owner = Int32(0)
+                if cutlass.const_expr(self.vectorized_q_load):
+                    if tx < Int32(self.padded_q_heads * (_INDEX_HEAD_DIM // 16)):
+                        q_owner = Int32(1)
+                        q_head = tx // Int32(_INDEX_HEAD_DIM // 16)
+                        q_vec = tx - q_head * Int32(_INDEX_HEAD_DIM // 16)
+                        if q_head < num_heads:
+                            q_v0, q_v1, q_v2, q_v3 = ld_global_v4_u32(
+                                get_ptr_as_int64(
+                                    q_bytes,
+                                    Int64(q_idx) * Int64(self.q_row_stride_bytes)
+                                    + Int64(q_head) * Int64(_INDEX_HEAD_DIM)
+                                    + Int64(q_vec) * Int64(16),
+                                )
+                            )
+                        q_tile = q_head // Int32(_PAGED_Q_HEAD_TILE)
+                        q_dst_addr = _smem_addr_from_b128_offset(
+                            q_smem_base_addr
+                            + q_tile * Int32(_PAGED_Q_HEAD_TILE * _INDEX_HEAD_DIM),
+                            _permuted_offset_128b(
+                                q_head - q_tile * Int32(_PAGED_Q_HEAD_TILE),
+                                q_vec,
+                                Int32(_INDEX_HEAD_DIM // 16),
+                            ),
+                        )
+                if cutlass.const_expr(not self.mxfp4_compact_shared):
+                    w_val = Float32(0.0)
+                    if tx < Int32(self.padded_q_heads):
+                        if tx < num_heads:
+                            w_val = Float32(weights[q_idx, tx])
+
+                # PAGED: valid k = [0, seqlen) via page table. CONTIGUOUS_MLA: contiguous k =
+                # [k_start, k_end) with abs_start = k_start (no page table).
+                abs_start = Int32(0)
+                if cutlass.const_expr(self.kv_layout == KV_LAYOUT_PAGED):
+                    seq_len = Int32(seqlens_per_query[q_idx])
+                else:
+                    abs_start = Int32(k_start[q_idx])
+                    seq_len = Int32(k_end[q_idx]) - abs_start
+                mxfp4_score_width = Int32(0)
+                if cutlass.const_expr(self.mxfp4):
+                    mxfp4_score_width = Int32(mxfp4_operands[4])
+                    seq_len = cutlass.min(seq_len, mxfp4_operands[1][0])
+                    if cutlass.const_expr(self.candidates):
+                        seq_len = cutlass.min(
+                            mxfp4_score_width, mxfp4_operands[3][q_idx]
+                        )
+                        if seqlens_per_query[q_idx] <= Int32(0) or mxfp4_operands[1][
+                            0
+                        ] <= Int32(0):
+                            seq_len = Int32(0)
+                    else:
+                        seq_len = cutlass.min(seq_len, mxfp4_score_width)
+                if seq_len < Int32(0):
+                    seq_len = Int32(0)
+                total_pages = (seq_len + Int32(_PAGE_SIZE - 1)) // Int32(_PAGE_SIZE)
+                if cutlass.const_expr(self.mxfp4):
+                    total_pages = Int32(
+                        (Int64(seq_len) + Int64(_PAGE_SIZE - 1)) // Int64(_PAGE_SIZE)
                     )
-                if carry_count + Int32(256 * self.mxfp4_score_batch_tiles) > Int32(
-                    self.carry_cap // 2
+                # This CTA's page-slice of the row (balanced split across ctas_pg CTAs).
+                pages_per_cta = (total_pages + ctas_pg - Int32(1)) // ctas_pg
+                page_start = cta_in_group * pages_per_cta
+                page_end = page_start + pages_per_cta
+                if page_end > total_pages:
+                    page_end = total_pages
+                if page_start > total_pages:
+                    page_start = total_pages
+
+                # Page ids of the slice are read two pages ahead of their use (pid_cur
+                # and pid_p1 hold pages p and p+1 at the top of iteration p) so the
+                # page-table load never sits between a landed page and the next fetch
+                # issue. The first page is issued before Q staging so its fetch
+                # overlaps the Q and weight staging.
+                scales_base_addr = shared_ptr_to_u32(storage.scales.data_ptr())
+                pid_cur = Int32(-1)
+                pid_p1 = Int32(-1)
+                pid_p2 = Int32(-1)
+                if cutlass.const_expr(
+                    self.kv_layout == KV_LAYOUT_PAGED and not self.direct_k_score
                 ):
-                    cute.arch.barrier(
-                        barrier_id=partition_barrier, number_of_threads=512
+                    pid_cur = _page_id_or_invalid(
+                        real_page_table, q_idx, page_start, page_end
                     )
-                    if partition_thread < Int32(256):
+                    pid_p1 = _page_id_or_invalid(
+                        real_page_table, q_idx, page_start + Int32(1), page_end
+                    )
+                    if pid_cur >= Int32(0):
+                        _stream_issue_k_page_cp_async(
+                            k_quant_bytes,
+                            k_scales,
+                            pid_cur,
+                            k_page_perm_base_addr,
+                            scales_base_addr,
+                            Int32(0),
+                            tx,
+                            k_quant_page_stride=int(self.k_quant_page_stride),
+                            k_scales_row_stride=int(self.k_scales_row_stride),
+                            issue_threads=self.radix_threads,
+                        )
+                    cute.arch.cp_async_commit_group()
+
+                # Stage q + weights. Q lands straight in the ldmatrix-permuted
+                # per-head-tile layout so the score core consumes raw fragments on
+                # BOTH operands (no byte packs, no 16b->8b fragment swizzles); heads
+                # past num_heads stage zeros.
+                if cutlass.const_expr(self.vectorized_q_load):
+                    if q_owner != Int32(0):
+                        st_shared_v4_u32(q_dst_addr, q_v0, q_v1, q_v2, q_v3)
+                elif cutlass.const_expr(not self.mxfp4):
+                    # Preserve arbitrary tensor head/row strides.  Each thread moves
+                    # individual bytes directly into the same XOR-permuted granules as
+                    # the vectorized loader; this is the correctness fallback for views
+                    # whose 128-byte head rows are not 16-byte vector-load compatible.
+                    q_linear = tx
+                    total_q_bytes = Int32(self.padded_q_heads * _INDEX_HEAD_DIM)
+                    while q_linear < total_q_bytes:
+                        head_idx = q_linear // Int32(_INDEX_HEAD_DIM)
+                        col_idx = q_linear - head_idx * Int32(_INDEX_HEAD_DIM)
+                        vec_idx = col_idx // Int32(16)
+                        byte_idx = col_idx - vec_idx * Int32(16)
+                        tile_idx = head_idx // Int32(_PAGED_Q_HEAD_TILE)
+                        row_in_tile = head_idx - tile_idx * Int32(_PAGED_Q_HEAD_TILE)
+                        tile_base = q_smem_base_addr + tile_idx * Int32(
+                            _PAGED_Q_HEAD_TILE * _INDEX_HEAD_DIM
+                        )
+                        dst_addr = (
+                            _smem_addr_from_b128_offset(
+                                tile_base,
+                                _permuted_offset_128b(
+                                    row_in_tile, vec_idx, Int32(_INDEX_HEAD_DIM // 16)
+                                ),
+                            )
+                            + byte_idx
+                        )
+                        q_byte = cutlass.Uint8(0)
+                        if head_idx < num_heads:
+                            q_byte = q_bytes[q_idx, head_idx, col_idx]
+                        st_shared_u8(dst_addr, q_byte)
+                        q_linear += Int32(self.radix_threads)
+                if cutlass.const_expr(not self.mxfp4_compact_shared):
+                    if tx < Int32(self.padded_q_heads):
+                        s_w[tx] = w_val
+                    cute.arch.sync_threads()
+
+                head_tile_slot = warp_idx % Int32(self.num_q_head_tiles)
+                token_group = warp_idx // Int32(self.num_q_head_tiles)
+
+                if cutlass.const_expr(self.mxfp4 and self.selection_groups == 4):
+                    if cutlass.const_expr(self.mxfp4_share_cutoff):
+                        if tx == Int32(0):
+                            _smem_st(ni0, Int32(0), Int32(0))
+                        cute.arch.sync_threads()
+                    filter_key = Uint32(0)
+                    partition = tx // Int32(256)
+                    partition_thread = tx % Int32(256)
+                    partition_warp = partition_thread // Int32(32)
+                    partition_barrier = partition + Int32(1)
+                    carry_count = Int32(0)
+                    cutoff = Float32(-float("inf"))
+                    span_first = Int32(
+                        cutlass.min(
+                            Int64(page_start) * Int64(_PAGE_SIZE), Int64(seq_len)
+                        )
+                    )
+                    span_end = Int32(
+                        cutlass.min(Int64(page_end) * Int64(_PAGE_SIZE), Int64(seq_len))
+                    )
+                    tile_start = span_first
+                    q_flat = cute.make_tensor(
+                        q_bytes.iterator, cute.make_layout((Int64(1) << Int64(40),))
+                    )
+                    qs_flat = cute.make_tensor(
+                        mxfp4_operands[0].iterator,
+                        cute.make_layout((Int64(1) << Int64(40),)),
+                    )
+                    weights_flat = cute.make_tensor(
+                        weights.iterator, cute.make_layout((Int64(1) << Int64(40),))
+                    )
+                    if cutlass.const_expr(self.mxfp4_warp_weights):
+                        weight_pairs = self.mxfp4_scorer._load_weight_pairs(
+                            weights, q_idx
+                        )
+                    else:
+                        weight_pairs = None
+                    mxfp4_page_row_stride = Int64(real_page_table.stride[0])
+                    if real_page_table.shape[0] == Int32(1):
+                        mxfp4_page_row_stride = Int64(0)
+                    pool_flat = cute.make_tensor(
+                        k_quant_bytes.iterator,
+                        cute.make_layout((Int64(1) << Int64(40),)),
+                    )
+                    pages_flat = cute.make_tensor(
+                        real_page_table.iterator,
+                        cute.make_layout((Int64(1) << Int64(40),)),
+                    )
+                    candidates_flat = cute.make_tensor(
+                        mxfp4_operands[2].iterator,
+                        cute.make_layout((Int64(1) << Int64(40),)),
+                    )
+                    p_values = cute.make_tensor(
+                        s_c0_values.iterator + partition * Int32(self.carry_cap // 4),
+                        cute.make_layout((self.carry_cap // 4,), stride=(1,)),
+                    )
+                    p_indices = cute.make_tensor(
+                        s_c0_gindex.iterator + partition * Int32(self.carry_cap // 4),
+                        cute.make_layout((self.carry_cap // 4,), stride=(1,)),
+                    )
+                    p_selected_values = cute.make_tensor(
+                        s_c1_values.iterator + partition * Int32(512),
+                        cute.make_layout((512,), stride=(1,)),
+                    )
+                    p_selected_indices = cute.make_tensor(
+                        s_c1_gindex.iterator + partition * Int32(512),
+                        cute.make_layout((512,), stride=(1,)),
+                    )
+                    p_hist0 = cute.make_tensor(
+                        s_hist0.iterator + partition * Int32(384),
+                        cute.make_layout((384,), stride=(1,)),
+                    )
+                    p_hist1 = cute.make_tensor(
+                        s_hist1.iterator + partition * Int32(384),
+                        cute.make_layout((384,), stride=(1,)),
+                    )
+                    p_out = cute.make_tensor(
+                        s_out.iterator + partition * Int32(512),
+                        cute.make_layout((512,), stride=(1,)),
+                    )
+                    p_hist_address = h0 + partition * Int32(1536)
+                    p_counter = ctr + partition * Int32(4)
+                    p_threshold = thr + partition * Int32(4)
+                    p_remaining = lr + partition * Int32(4)
+                    p_cached_hist_address = (
+                        shared_ptr_to_u32(storage.hist1.data_ptr())
+                        + partition * Int32(1536)
+                        + Int32(512)
+                    )
+                    while tile_start < span_end:
+                        count = cutlass.min(
+                            Int32(128),
+                            cutlass.max(
+                                span_end - tile_start - partition * Int32(128), Int32(0)
+                            ),
+                        )
+                        if cutlass.const_expr(self.mxfp4_score_batch_tiles == 2):
+                            count += cutlass.min(
+                                Int32(128),
+                                cutlass.max(
+                                    span_end
+                                    - tile_start
+                                    - Int32(512)
+                                    - partition * Int32(128),
+                                    Int32(0),
+                                ),
+                            )
+                        if carry_count + Int32(
+                            128 * self.mxfp4_score_batch_tiles
+                        ) > Int32(self.carry_cap // 4):
+                            cute.arch.barrier(
+                                barrier_id=partition_barrier, number_of_threads=256
+                            )
+                            _mxfp4_private_radix_select(
+                                p_values,
+                                p_indices,
+                                p_selected_values,
+                                p_selected_indices,
+                                carry_count,
+                                topk_static,
+                                partition_thread,
+                                p_hist0,
+                                p_hist1,
+                                p_out,
+                                p_hist_address,
+                                p_counter,
+                                p_threshold,
+                                p_remaining,
+                                selection_threads=256,
+                                barrier_id=partition_barrier,
+                                maintain_histogram=True,
+                                cached_histogram_valid=(
+                                    cutoff != Float32(-float("inf"))
+                                ),
+                            )
+                            cute.arch.barrier(
+                                barrier_id=partition_barrier, number_of_threads=256
+                            )
+                            i = Int32(partition_thread)
+                            while i < topk_static:
+                                p_values[i] = Float32(p_selected_values[i])
+                                p_indices[i] = Int32(p_selected_indices[i])
+                                i += Int32(256)
+                            cute.arch.barrier(
+                                barrier_id=partition_barrier, number_of_threads=256
+                            )
+                            carry_count = topk_static
+                            value = Float32(float("inf"))
+                            i = Int32(partition_thread)
+                            while i < topk_static:
+                                value = cutlass.min(value, Float32(p_values[i]))
+                                i += Int32(256)
+                            for delta in (16, 8, 4, 2, 1):
+                                value = cutlass.min(
+                                    value,
+                                    cute.arch.shuffle_sync_bfly(value, offset=delta),
+                                )
+                            if lane == Int32(0):
+                                s_scale[partition * Int32(16) + partition_warp] = value
+                            cute.arch.barrier(
+                                barrier_id=partition_barrier, number_of_threads=256
+                            )
+                            if partition_warp == Int32(0):
+                                value = Float32(float("inf"))
+                                if lane < Int32(8):
+                                    value = Float32(
+                                        s_scale[partition * Int32(16) + lane]
+                                    )
+                                for delta in (16, 8, 4, 2, 1):
+                                    value = cutlass.min(
+                                        value,
+                                        cute.arch.shuffle_sync_bfly(
+                                            value, offset=delta
+                                        ),
+                                    )
+                                if lane == Int32(0):
+                                    s_scale[partition * Int32(16) + Int32(8)] = value
+                            cute.arch.barrier(
+                                barrier_id=partition_barrier, number_of_threads=256
+                            )
+                            cutoff = Float32(s_scale[partition * Int32(16) + Int32(8)])
+                            if cutlass.const_expr(self.mxfp4_share_cutoff):
+                                if partition_thread == Int32(0):
+                                    key = _convert_to_uint32(cutoff)
+                                    if cutoff == Float32(0):
+                                        key = Uint32(0x7FFFFFFF)
+                                    _mxfp4_publish_cutoff(ni0, key)
+                                    _smem_st(
+                                        p_threshold,
+                                        Int32(0),
+                                        _smem_xadd(ni0, Int32(0), Int32(0)),
+                                    )
+                            cute.arch.barrier(
+                                barrier_id=partition_barrier, number_of_threads=256
+                            )
+                            if cutlass.const_expr(self.mxfp4_share_cutoff):
+                                filter_key = Uint32(_smem_ld(p_threshold, Int32(0)))
+                                own_key = _convert_to_uint32(cutoff)
+                                if cutoff == Float32(0):
+                                    own_key = Uint32(0x7FFFFFFF)
+                                if cutlass.const_expr(
+                                    self.mxfp4_cutoff_strategy == "shared_compact"
+                                ):
+                                    if filter_key > own_key:
+                                        if partition_thread == Int32(0):
+                                            _smem_st(p_counter, Int32(0), Int32(0))
+                                        cute.arch.barrier(
+                                            barrier_id=partition_barrier,
+                                            number_of_threads=256,
+                                        )
+                                        for retained_batch in cutlass.range_constexpr(
+                                            2
+                                        ):
+                                            retained_index = partition_thread + Int32(
+                                                retained_batch * 256
+                                            )
+                                            retained_value = Float32(
+                                                p_selected_values[retained_index]
+                                            )
+                                            retained_logical = Int32(
+                                                p_selected_indices[retained_index]
+                                            )
+                                            retained_key = _convert_to_uint32(
+                                                retained_value
+                                            )
+                                            accept_retained = retained_key >= filter_key
+                                            mask = cute.arch.vote_ballot_sync(
+                                                accept_retained
+                                            )
+                                            rank = Int32(
+                                                cute.arch.popc(
+                                                    mask
+                                                    & (
+                                                        (Uint32(1) << Uint32(lane))
+                                                        - Uint32(1)
+                                                    )
+                                                )
+                                            )
+                                            size = Int32(cute.arch.popc(mask))
+                                            base = Int32(0)
+                                            if lane == Int32(0) and size > Int32(0):
+                                                base = _smem_xadd(
+                                                    p_counter, Int32(0), size
+                                                )
+                                            base = cute.arch.shuffle_sync(
+                                                base, Int32(0)
+                                            )
+                                            if accept_retained:
+                                                p_values[base + rank] = retained_value
+                                                p_indices[base + rank] = (
+                                                    retained_logical
+                                                )
+                                            else:
+                                                _smem_red_add(
+                                                    p_cached_hist_address,
+                                                    Int32(retained_key >> Uint32(24)),
+                                                    Int32(-1),
+                                                )
+                                        cute.arch.barrier(
+                                            barrier_id=partition_barrier,
+                                            number_of_threads=256,
+                                        )
+                                        carry_count = _smem_ld(p_counter, Int32(0))
+                                        cute.arch.barrier(
+                                            barrier_id=partition_barrier,
+                                            number_of_threads=256,
+                                        )
+                        for score_batch in cutlass.range_constexpr(
+                            self.mxfp4_score_batch_tiles
+                        ):
+                            self.mxfp4_scorer._score_tile_fused(
+                                q_flat,
+                                qs_flat,
+                                weights_flat,
+                                pool_flat,
+                                pages_flat,
+                                seqlens_per_query,
+                                mxfp4_operands[1],
+                                candidates_flat,
+                                mxfp4_operands[3],
+                                s_c0_values,
+                                Int32(q_bytes.shape[0]),
+                                mxfp4_score_width,
+                                Int32(real_page_table.shape[1]),
+                                mxfp4_page_row_stride,
+                                Int64(k_quant_bytes.stride[0]),
+                                Int64(k_quant_bytes.shape[0]),
+                                tile_start + Int32(score_batch) * Int32(512),
+                                row_index=q_idx,
+                                local_output=True,
+                                output_base=partition * Int32(self.carry_cap // 4 - 128)
+                                + carry_count
+                                + Int32(score_batch) * Int32(128),
+                                logical_indices=s_c0_gindex,
+                                weight_pairs=weight_pairs,
+                                aligned_q=self.mxfp4_aligned_q,
+                                carry_query_offsets=self.mxfp4_query_offset_mode != 0,
+                                logical_query_index=self.mxfp4_query_offset_mode == 2,
+                                unsigned_candidate_pages=self.mxfp4_unsigned_candidate_pages,
+                            )
+                        filter_live = cutoff != Float32(-float("inf"))
+                        if cutlass.const_expr(self.mxfp4_share_cutoff):
+                            filter_live = filter_key > Uint32(0x007FFFFF)
+                        if filter_live:
+                            cute.arch.barrier(
+                                barrier_id=partition_barrier, number_of_threads=256
+                            )
+                            value = Float32(-float("inf"))
+                            logical = Int32(-1)
+                            accept = False
+                            if partition_thread < count:
+                                value = Float32(
+                                    p_values[carry_count + partition_thread]
+                                )
+                                logical = Int32(
+                                    p_indices[carry_count + partition_thread]
+                                )
+                                if cutlass.const_expr(self.mxfp4_share_cutoff):
+                                    accept = _convert_to_uint32(value) >= filter_key
+                                else:
+                                    accept = value >= cutoff
+                            if partition_thread == Int32(0):
+                                _smem_st(p_counter, Int32(0), Int32(0))
+                            cute.arch.barrier(
+                                barrier_id=partition_barrier, number_of_threads=256
+                            )
+                            if accept:
+                                slot = _smem_xadd(p_counter, Int32(0), Int32(1))
+                                p_values[carry_count + slot] = value
+                                p_indices[carry_count + slot] = logical
+                                digit = Int32(_convert_to_uint32(value) >> Uint32(24))
+                                _smem_red_add(p_cached_hist_address, digit, Int32(1))
+                            cute.arch.barrier(
+                                barrier_id=partition_barrier, number_of_threads=256
+                            )
+                            carry_count += _smem_ld(p_counter, Int32(0))
+                            cute.arch.barrier(
+                                barrier_id=partition_barrier, number_of_threads=256
+                            )
+                        else:
+                            carry_count += count
+                        tile_start += Int32(512 * self.mxfp4_score_batch_tiles)
+                    if carry_count > topk_static:
+                        cute.arch.barrier(
+                            barrier_id=partition_barrier, number_of_threads=256
+                        )
                         _mxfp4_private_radix_select(
                             p_values,
                             p_indices,
@@ -4142,581 +4027,1115 @@ class DSAFusedIndexerKernel:
                             p_threshold,
                             p_remaining,
                             selection_threads=256,
-                            barrier_id=partition + Int32(3),
+                            barrier_id=partition_barrier,
+                            maintain_histogram=True,
+                            cached_histogram_valid=(cutoff != Float32(-float("inf"))),
                         )
-                    cute.arch.barrier(
-                        barrier_id=partition_barrier, number_of_threads=512
-                    )
-                    p_values[partition_thread] = Float32(
-                        p_selected_values[partition_thread]
-                    )
-                    p_indices[partition_thread] = Int32(
-                        p_selected_indices[partition_thread]
-                    )
-                    cute.arch.barrier(
-                        barrier_id=partition_barrier, number_of_threads=512
-                    )
-                    carry_count = topk_static
-                    value = Float32(p_values[partition_thread])
-                    for delta in (16, 8, 4, 2, 1):
-                        value = cutlass.min(
-                            value, cute.arch.shuffle_sync_bfly(value, offset=delta)
+                        cute.arch.barrier(
+                            barrier_id=partition_barrier, number_of_threads=256
                         )
-                    if lane == Int32(0):
-                        s_scale[partition * Int32(32) + partition_warp] = value
-                    cute.arch.barrier(
-                        barrier_id=partition_barrier, number_of_threads=512
-                    )
-                    if partition_warp == Int32(0):
-                        value = Float32(float("inf"))
-                        if lane < Int32(16):
-                            value = Float32(s_scale[partition * Int32(32) + lane])
-                        for delta in (16, 8, 4, 2, 1):
-                            value = cutlass.min(
-                                value, cute.arch.shuffle_sync_bfly(value, offset=delta)
-                            )
-                        if lane == Int32(0):
-                            s_scale[partition * Int32(32) + Int32(16)] = value
-                    cute.arch.barrier(
-                        barrier_id=partition_barrier, number_of_threads=512
-                    )
-                    cutoff = Float32(s_scale[partition * Int32(32) + Int32(16)])
-                    cute.arch.barrier(
-                        barrier_id=partition_barrier, number_of_threads=512
-                    )
-                for score_batch in cutlass.range(self.mxfp4_score_batch_tiles):
-                    self.mxfp4_scorer._score_tile_fused(
-                        q_flat,
-                        qs_flat,
-                        weights_flat,
-                        pool_flat,
-                        pages_flat,
-                        seqlens_per_query,
-                        mxfp4_operands[1],
-                        candidates_flat,
-                        mxfp4_operands[3],
-                        s_c0_values,
-                        Int32(q_bytes.shape[0]),
-                        mxfp4_score_width,
-                        Int32(real_page_table.shape[1]),
-                        mxfp4_page_row_stride,
-                        Int64(k_quant_bytes.stride[0]),
-                        Int64(k_quant_bytes.shape[0]),
-                        tile_start + Int32(score_batch) * Int32(512),
-                        row_index=q_idx,
-                        local_output=True,
-                        output_base=partition * Int32(self.carry_cap // 2 - 256)
-                        + carry_count
-                        + Int32(score_batch) * Int32(256),
-                        logical_indices=s_c0_gindex,
-                        weight_pairs=weight_pairs,
-                        aligned_q=self.mxfp4_aligned_q,
-                        carry_query_offsets=self.mxfp4_query_offset_mode != 0,
-                        logical_query_index=self.mxfp4_query_offset_mode == 2,
-                        unsigned_candidate_pages=self.mxfp4_unsigned_candidate_pages,
-                    )
-                if cutoff != Float32(-float("inf")):
-                    cute.arch.barrier(
-                        barrier_id=partition_barrier, number_of_threads=512
-                    )
-                    value = Float32(-float("inf"))
-                    logical = Int32(-1)
-                    accept = False
-                    if partition_thread < count:
-                        value = Float32(p_values[carry_count + partition_thread])
-                        logical = Int32(p_indices[carry_count + partition_thread])
-                        accept = value >= cutoff
+                        i = Int32(partition_thread)
+                        while i < topk_static:
+                            p_values[i] = Float32(p_selected_values[i])
+                            p_indices[i] = Int32(p_selected_indices[i])
+                            i += Int32(256)
+                        cute.arch.barrier(
+                            barrier_id=partition_barrier, number_of_threads=256
+                        )
+                        carry_count = topk_static
                     if partition_thread == Int32(0):
-                        _smem_st(p_counter, Int32(0), Int32(0))
-                    cute.arch.barrier(
-                        barrier_id=partition_barrier, number_of_threads=512
-                    )
-                    if accept:
-                        slot = _smem_xadd(p_counter, Int32(0), Int32(1))
-                        p_values[carry_count + slot] = value
-                        p_indices[carry_count + slot] = logical
-                    cute.arch.barrier(
-                        barrier_id=partition_barrier, number_of_threads=512
-                    )
-                    carry_count += _smem_ld(p_counter, Int32(0))
-                    cute.arch.barrier(
-                        barrier_id=partition_barrier, number_of_threads=512
-                    )
-                else:
-                    carry_count += count
-                tile_start += Int32(512 * self.mxfp4_score_batch_tiles)
-            if carry_count > topk_static:
-                cute.arch.barrier(barrier_id=partition_barrier, number_of_threads=512)
-                if partition_thread < Int32(256):
-                    _mxfp4_private_radix_select(
-                        p_values,
-                        p_indices,
-                        p_selected_values,
-                        p_selected_indices,
-                        carry_count,
-                        topk_static,
-                        partition_thread,
-                        p_hist0,
-                        p_hist1,
-                        p_out,
-                        p_hist_address,
-                        p_counter,
-                        p_threshold,
-                        p_remaining,
-                        selection_threads=256,
-                        barrier_id=partition + Int32(3),
-                    )
-                cute.arch.barrier(barrier_id=partition_barrier, number_of_threads=512)
-                p_values[partition_thread] = Float32(
-                    p_selected_values[partition_thread]
-                )
-                p_indices[partition_thread] = Int32(
-                    p_selected_indices[partition_thread]
-                )
-                cute.arch.barrier(barrier_id=partition_barrier, number_of_threads=512)
-                carry_count = topk_static
-            if partition_thread == Int32(0):
-                s_relay[partition] = carry_count
-            cute.arch.sync_threads()
-            # Local top-k carries contain an exact global top-k.
-            left_count = Int32(s_relay[0])
-            right_count = Int32(s_relay[1])
-            if tx < right_count:
-                s_c0_values[left_count + tx] = Float32(
-                    s_c0_values[Int32(self.carry_cap // 2) + tx]
-                )
-                s_c0_gindex[left_count + tx] = Int32(
-                    s_c0_gindex[Int32(self.carry_cap // 2) + tx]
-                )
-            cute.arch.sync_threads()
-            carry_count = left_count + right_count
-            if carry_count > topk_static:
-                _mxfp4_private_radix_select(
-                    s_c0_values,
-                    s_c0_gindex,
-                    s_c1_values,
-                    s_c1_gindex,
-                    carry_count,
-                    topk_static,
-                    tx,
-                    s_hist0,
-                    s_hist1,
-                    s_out,
-                    h0,
-                    ctr,
-                    thr,
-                    lr,
-                )
-                cute.arch.sync_threads()
-                if tx < topk_static:
-                    s_c0_values[tx] = Float32(s_c1_values[tx])
-                    s_c0_gindex[tx] = Int32(s_c1_gindex[tx])
-                cute.arch.sync_threads()
-                carry_count = topk_static
-        elif cutlass.const_expr(self.mxfp4):
-            carry_count = Int32(0)
-            cutoff = Float32(-float("inf"))
-            span_first = Int32(
-                cutlass.min(Int64(page_start) * Int64(_PAGE_SIZE), Int64(seq_len))
-            )
-            span_end = Int32(
-                cutlass.min(Int64(page_end) * Int64(_PAGE_SIZE), Int64(seq_len))
-            )
-            tile_start = span_first
-            if cutlass.const_expr(self.tile_schedule == "cyclic"):
-                span_end = seq_len
-                tile_start = Int32(
-                    cutlass.min(
-                        Int64(cta_in_group) * Int64(self.mxfp4_score_group),
-                        Int64(seq_len),
-                    )
-                )
-            q_flat = cute.make_tensor(
-                q_bytes.iterator, cute.make_layout((Int64(1) << Int64(40),))
-            )
-            qs_flat = cute.make_tensor(
-                mxfp4_operands[0].iterator, cute.make_layout((Int64(1) << Int64(40),))
-            )
-            weights_flat = cute.make_tensor(
-                weights.iterator, cute.make_layout((Int64(1) << Int64(40),))
-            )
-            if cutlass.const_expr(self.mxfp4_warp_weights):
-                weight_pairs = self.mxfp4_scorer._load_weight_pairs(weights, q_idx)
-            else:
-                weight_pairs = None
-            pool_flat = cute.make_tensor(
-                k_quant_bytes.iterator, cute.make_layout((Int64(1) << Int64(40),))
-            )
-            pages_flat = cute.make_tensor(
-                real_page_table.iterator, cute.make_layout((Int64(1) << Int64(40),))
-            )
-            candidates_flat = cute.make_tensor(
-                mxfp4_operands[2].iterator, cute.make_layout((Int64(1) << Int64(40),))
-            )
-            mxfp4_page_row_stride = Int64(real_page_table.stride[0])
-            if real_page_table.shape[0] == Int32(1):
-                mxfp4_page_row_stride = Int64(0)
-            while tile_start < span_end:
-                count = cutlass.min(
-                    Int32(self.mxfp4_score_group), span_end - tile_start
-                )
-                if carry_count + Int32(self.mxfp4_score_group) > Int32(
-                    self.carry_cap
-                ) and cutoff > Float32(-float("inf")):
-                    values = cute.make_rmem_tensor((self.mxfp4_carry_slots,), Float32)
-                    indices = cute.make_rmem_tensor((self.mxfp4_carry_slots,), Int32)
+                        s_relay[partition] = carry_count
                     cute.arch.sync_threads()
-                    for slot in cutlass.range_constexpr(self.mxfp4_carry_slots):
-                        idx = tx + Int32(slot * self.radix_threads)
-                        values[slot] = Float32(-float("inf"))
-                        indices[slot] = Int32(-1)
-                        if idx < carry_count:
-                            values[slot] = Float32(s_c0_values[idx])
-                            indices[slot] = Int32(s_c0_gindex[idx])
-                    if tx == Int32(0):
-                        _smem_st(ni0, Int32(0), Int32(0))
+                    # Local top-k carries contain an exact global top-k.
+                    gathered_values = cute.make_rmem_tensor((2,), Float32)
+                    gathered_indices = cute.make_rmem_tensor((2,), Int32)
+                    gathered_targets = cute.make_rmem_tensor((2,), Int32)
+                    gathered_targets.fill(-1)
+                    for slot in cutlass.range_constexpr(2):
+                        item = tx + Int32(slot * 1024)
+                        source_partition = item // Int32(512)
+                        local_index = item % Int32(512)
+                        prefix = Int32(0)
+                        source_count = Int32(0)
+                        for group in cutlass.range_constexpr(4):
+                            value = Int32(s_relay[group])
+                            if Int32(group) < source_partition:
+                                prefix += value
+                            if Int32(group) == source_partition:
+                                source_count = value
+                        if local_index < source_count:
+                            source = (
+                                source_partition * Int32(self.carry_cap // 4)
+                                + local_index
+                            )
+                            gathered_values[slot] = Float32(s_c0_values[source])
+                            gathered_indices[slot] = Int32(s_c0_gindex[source])
+                            gathered_targets[slot] = prefix + local_index
                     cute.arch.sync_threads()
-                    for slot in cutlass.range_constexpr(self.mxfp4_carry_slots):
-                        idx = tx + Int32(slot * self.radix_threads)
-                        if idx < carry_count and values[slot] >= cutoff:
-                            pos = _smem_xadd(ni0, Int32(0), Int32(1))
-                            s_c0_values[pos] = values[slot]
-                            s_c0_gindex[pos] = indices[slot]
+                    for slot in cutlass.range_constexpr(2):
+                        target = Int32(gathered_targets[slot])
+                        if target >= Int32(0):
+                            s_c0_values[target] = gathered_values[slot]
+                            s_c0_gindex[target] = gathered_indices[slot]
                     cute.arch.sync_threads()
-                    carry_count = _smem_ld(ni0, Int32(0))
-                if carry_count + Int32(self.mxfp4_score_group) > Int32(self.carry_cap):
-                    cute.arch.sync_threads()
-                    _mxfp4_radix_select(
-                        s_c0_values,
-                        s_c0_gindex,
-                        s_c1_values,
-                        s_c1_gindex,
-                        carry_count,
-                        topk_static,
-                        tx,
-                        s_hist0,
-                        s_hist1,
-                        s_out,
-                        h0,
-                        ctr,
-                        thr,
-                        lr,
-                        threads=self.radix_threads,
-                    )
-                    cute.arch.sync_threads()
-                    i = Int32(tx)
-                    while i < topk_static:
-                        s_c0_values[i] = Float32(s_c1_values[i])
-                        s_c0_gindex[i] = Int32(s_c1_gindex[i])
-                        i += Int32(self.radix_threads)
-                    cute.arch.sync_threads()
-                    carry_count = topk_static
-                    value = Float32(float("inf"))
-                    if tx < topk_static:
-                        value = Float32(s_c0_values[tx])
-                    for shift in cutlass.range_constexpr(5):
-                        value = cutlass.min(
-                            value, cute.arch.shuffle_sync_bfly(value, offset=1 << shift)
-                        )
-                    if tx % Int32(32) == Int32(0):
-                        s_c1_values[tx // Int32(32)] = value
-                    cute.arch.sync_threads()
-                    value = Float32(float("inf"))
-                    if tx % Int32(32) < Int32(self.radix_threads // 32):
-                        value = Float32(s_c1_values[tx % Int32(32)])
-                    for shift in cutlass.range_constexpr(5):
-                        value = cutlass.min(
-                            value, cute.arch.shuffle_sync_bfly(value, offset=1 << shift)
-                        )
-                    cutoff = value
-                    cute.arch.sync_threads()
-                for score_pass in cutlass.range_constexpr(self.mxfp4_score_passes):
-                    self.mxfp4_scorer._score_tile_fused(
-                        q_flat,
-                        qs_flat,
-                        weights_flat,
-                        pool_flat,
-                        pages_flat,
-                        seqlens_per_query,
-                        mxfp4_operands[1],
-                        candidates_flat,
-                        mxfp4_operands[3],
-                        s_c0_values,
-                        Int32(q_bytes.shape[0]),
-                        mxfp4_score_width,
-                        Int32(real_page_table.shape[1]),
-                        mxfp4_page_row_stride,
-                        Int64(k_quant_bytes.stride[0]),
-                        Int64(k_quant_bytes.shape[0]),
-                        tile_start + Int32(score_pass * self.mxfp4_chunk),
-                        row_index=q_idx,
-                        local_output=True,
-                        output_base=carry_count + Int32(score_pass * self.mxfp4_chunk),
-                        logical_indices=s_c0_gindex,
-                        hardware_scale_select=self.candidates
-                        and self.score_width <= 512,
-                        weight_pairs=weight_pairs,
-                        aligned_q=self.mxfp4_aligned_q,
-                        carry_query_offsets=self.mxfp4_query_offset_mode != 0,
-                        logical_query_index=self.mxfp4_query_offset_mode == 2,
-                        unsigned_candidate_pages=self.mxfp4_unsigned_candidate_pages,
-                    )
-                carry_count += count
-                if cutlass.const_expr(self.tile_schedule == "cyclic"):
-                    tile_start += Int32(
-                        cutlass.min(
-                            Int64(self.ctas_per_group) * Int64(self.mxfp4_score_group),
-                            Int64(span_end) - Int64(tile_start),
-                        )
-                    )
-                else:
-                    tile_start += count
-            cute.arch.sync_threads()
-            if carry_count > topk_static:
-                _mxfp4_radix_select(
-                    s_c0_values,
-                    s_c0_gindex,
-                    s_c1_values,
-                    s_c1_gindex,
-                    carry_count,
-                    topk_static,
-                    tx,
-                    s_hist0,
-                    s_hist1,
-                    s_out,
-                    h0,
-                    ctr,
-                    thr,
-                    lr,
-                    threads=self.radix_threads,
-                )
-                cute.arch.sync_threads()
-                i = Int32(tx)
-                while i < topk_static:
-                    s_c0_values[i] = Float32(s_c1_values[i])
-                    s_c0_gindex[i] = Int32(s_c1_gindex[i])
-                    i += Int32(self.radix_threads)
-                cute.arch.sync_threads()
-                carry_count = topk_static
-        elif cutlass.const_expr(self.direct_k_score):
-            # Warp-owns-tokens score: every warp streams 8 consecutive tokens
-            # per round with K fragments read straight from L2 (no staging,
-            # no producer pipeline, no per-page barrier). Slot bookkeeping is
-            # uniform register arithmetic, so different rounds write disjoint
-            # carry regions and the only CTA rendezvous are trims.
-            carry_count = Int32(0)
-            span_first = page_start * Int32(_PAGE_SIZE)
-            span_end_tok = page_end * Int32(_PAGE_SIZE)
-            if span_end_tok > seq_len:
-                span_end_tok = seq_len
-            span = span_end_tok - span_first
-            if span < Int32(0):
-                span = Int32(0)
-            lane4 = lane % Int32(4)
-            round_base = Int32(0)
-            while round_base < span:
-                round_valid = span - round_base
-                if round_valid > Int32(256):
-                    round_valid = Int32(256)
-                if carry_count + Int32(256) > Int32(self.carry_cap):
-                    cute.arch.sync_threads()
-                    _fused_radix_select(
-                        s_c0_values,
-                        s_c0_gindex,
-                        s_c1_values,
-                        s_c1_gindex,
-                        carry_count,
-                        topk_static,
-                        self.cands,
-                        tx,
-                        s_hist0,
-                        s_hist1,
-                        s_out,
-                        s_cand0,
-                        s_cand1,
-                        h0,
-                        ctr,
-                        thr,
-                        ni0,
-                        ni1,
-                        lr,
-                        threads=self.radix_threads,
-                    )
-                    cute.arch.sync_threads()
-                    ti = Int32(tx)
-                    while ti < topk_static:
-                        s_c0_values[ti] = Float32(s_c1_values[ti])
-                        s_c0_gindex[ti] = Int32(s_c1_gindex[ti])
-                        ti += Int32(self.radix_threads)
-                    cute.arch.sync_threads()
-                    carry_count = topk_static
-                my_rel = round_base + warp_idx * Int32(8)
-                pid = Int32(-1)
-                tip0 = Int32(0)
-                if my_rel < span:
-                    my_page = my_rel // Int32(_PAGE_SIZE)
-                    tip0 = my_rel - my_page * Int32(_PAGE_SIZE)
-                    pcol = page_start + my_page
-                    if pcol < Int32(real_page_table.shape[1]):
-                        pid = Int32(real_page_table[q_idx, pcol])
-                t0 = Float32(0.0)
-                t1 = Float32(0.0)
-                if pid >= Int32(0):
-                    k_off = Int64(pid) * Int64(self.k_quant_page_stride) + Int64(
-                        (tip0 + lane // Int32(4)) * Int32(_INDEX_HEAD_DIM)
-                        + lane4 * Int32(4)
-                    )
-                    t0, t1 = _score_tokens_direct_k(
-                        q_smem_base_addr,
-                        s_w,
-                        num_heads,
-                        k_quant_bytes,
-                        k_off,
-                        lane,
-                        self.num_q_head_tiles,
-                    )
-                if lane < Int32(4):
-                    for cc in cutlass.range_constexpr(2):
-                        col = Int32(2) * lane4 + Int32(cc)
-                        tok_rel = my_rel + col
-                        if tok_rel < span:
-                            val = Float32(-3.4028235e38)
-                            gidx = Int32(-1)
-                            if pid >= Int32(0):
-                                if cutlass.const_expr(cc == 0):
-                                    tsel = t0
-                                else:
-                                    tsel = t1
-                                scale_addr = get_ptr_as_int64(
-                                    k_scales,
-                                    Int64(pid) * Int64(self.k_scales_row_stride)
-                                    + Int64(tip0 + col),
-                                )
-                                val = Float32(tsel * ld_global_nc_f32(scale_addr))
-                                if cutlass.const_expr(self.paged_output):
-                                    gidx = pid * Int32(_PAGE_SIZE) + tip0 + col
-                                else:
-                                    gidx = span_first + tok_rel
-                            s_c0_values[carry_count + tok_rel - round_base] = val
-                            s_c0_gindex[carry_count + tok_rel - round_base] = gidx
-                carry_count = carry_count + round_valid
-                round_base += Int32(256)
-            cute.arch.sync_threads()
-            if carry_count > topk_static:
-                _fused_radix_select(
-                    s_c0_values,
-                    s_c0_gindex,
-                    s_c1_values,
-                    s_c1_gindex,
-                    carry_count,
-                    topk_static,
-                    self.cands,
-                    tx,
-                    s_hist0,
-                    s_hist1,
-                    s_out,
-                    s_cand0,
-                    s_cand1,
-                    h0,
-                    ctr,
-                    thr,
-                    ni0,
-                    ni1,
-                    lr,
-                    threads=self.radix_threads,
-                )
-                cute.arch.sync_threads()
-                ti = Int32(tx)
-                while ti < topk_static:
-                    s_c0_values[ti] = Float32(s_c1_values[ti])
-                    s_c0_gindex[ti] = Int32(s_c1_gindex[ti])
-                    ti += Int32(self.radix_threads)
-                cute.arch.sync_threads()
-                carry_count = topk_static
-        else:
-            carry_count = Int32(0)
-            # Paged K pipeline: page 0 of the slice was issued before Q
-            # staging; iteration p issues page p+1 into the K stage page p-2
-            # used (the 3-stage ring holds p-1, p, and p+1), then waits for
-            # page p. Deferred-reduce flow (page_splits == 1): page p's
-            # reduce and carry append run at iteration p+1 behind the
-            # pipeline barrier, so one barrier per page orders both the K
-            # stage and the partials handoff, and page p-1's scales stay live
-            # for it (4-slot scales ring).
-            k_stage = Int32(0)
-            sc_slot = Int32(0)
-            cur_scale_addr = scales_base_addr
-            prev_do = Int32(0)
-            prev_valid = Int32(0)
-            prev_out_base = Int32(0)
-            prev_scale_addr = scales_base_addr
-            prev_pl2 = Int32(0)
-            cur_pl2 = Int32(0)
-            page_col = page_start
-            while page_col < page_end:
-                page_base = page_col * Int32(_PAGE_SIZE)
-                valid_slots = seq_len - page_base
-                if valid_slots > Int32(_PAGE_SIZE):
-                    valid_slots = Int32(_PAGE_SIZE)
-                n_new = Int32(0)
-                do_page = Int32(0)
-                page_id = Int32(0)
-                if cutlass.const_expr(self.kv_layout == KV_LAYOUT_PAGED):
-                    page_id = pid_cur
-                    if (page_id >= Int32(0)) & (valid_slots > Int32(0)):
-                        do_page = Int32(1)
-                    # Read the id of page p+2 now; it is issued at iteration p+1.
-                    pid_p2 = _page_id_or_invalid(
-                        real_page_table, q_idx, page_col + Int32(2), page_end
-                    )
-                else:
-                    if valid_slots > Int32(0):
-                        do_page = Int32(1)
-
-                cur_k_base = _k_stage_addr(
-                    k_stage, k_page_perm_base_addr, k_page_base_addr, k_page3_base_addr
-                )
-                cur_scale_base = scales_base_addr
-                if cutlass.const_expr(self.kv_layout == KV_LAYOUT_PAGED):
-                    nxt_valid = Int32(0)
-                    if (page_col + Int32(1) < page_end) & (pid_p1 >= Int32(0)):
-                        nxt_valid = Int32(1)
-                    next_stage = k_stage + Int32(1)
-                    if next_stage == Int32(_K_STAGES):
-                        next_stage = Int32(0)
-                    nsc = sc_slot + Int32(1)
-                    if nsc == Int32(4):
-                        nsc = Int32(0)
-                    if nxt_valid != Int32(0):
-                        _stream_issue_k_page_cp_async(
-                            k_quant_bytes,
-                            k_scales,
-                            pid_p1,
-                            _k_stage_addr(
-                                next_stage,
-                                k_page_perm_base_addr,
-                                k_page_base_addr,
-                                k_page3_base_addr,
-                            ),
-                            scales_base_addr + nsc * Int32(_PAGE_SIZE * 4),
-                            Int32(0),
+                    carry_count = Int32(0)
+                    for group in cutlass.range_constexpr(4):
+                        carry_count += Int32(s_relay[group])
+                    if carry_count > topk_static:
+                        _mxfp4_private_radix_select(
+                            s_c0_values,
+                            s_c0_gindex,
+                            s_c1_values,
+                            s_c1_gindex,
+                            carry_count,
+                            topk_static,
                             tx,
-                            k_quant_page_stride=int(self.k_quant_page_stride),
-                            k_scales_row_stride=int(self.k_scales_row_stride),
-                            issue_threads=self.radix_threads,
+                            s_hist0,
+                            s_hist1,
+                            s_out,
+                            h0,
+                            ctr,
+                            thr,
+                            lr,
                         )
-                    cute.arch.cp_async_commit_group()
-                    # Page p has landed once every group but the newest has
-                    # completed; the barrier then orders page p-1's partials
-                    # for the deferred reduce.
-                    cute.arch.cp_async_wait_group(1)
+                        cute.arch.sync_threads()
+                        if tx < topk_static:
+                            s_c0_values[tx] = Float32(s_c1_values[tx])
+                            s_c0_gindex[tx] = Int32(s_c1_gindex[tx])
+                        cute.arch.sync_threads()
+                        carry_count = topk_static
+                elif cutlass.const_expr(self.mxfp4 and self.selection_groups == 2):
+                    partition = tx // Int32(512)
+                    partition_thread = tx % Int32(512)
+                    partition_warp = partition_thread // Int32(32)
+                    partition_barrier = partition + Int32(1)
+                    carry_count = Int32(0)
+                    cutoff = Float32(-float("inf"))
+                    span_first = Int32(
+                        cutlass.min(
+                            Int64(page_start) * Int64(_PAGE_SIZE), Int64(seq_len)
+                        )
+                    )
+                    span_end = Int32(
+                        cutlass.min(Int64(page_end) * Int64(_PAGE_SIZE), Int64(seq_len))
+                    )
+                    tile_start = span_first
+                    q_flat = cute.make_tensor(
+                        q_bytes.iterator, cute.make_layout((Int64(1) << Int64(40),))
+                    )
+                    qs_flat = cute.make_tensor(
+                        mxfp4_operands[0].iterator,
+                        cute.make_layout((Int64(1) << Int64(40),)),
+                    )
+                    weights_flat = cute.make_tensor(
+                        weights.iterator, cute.make_layout((Int64(1) << Int64(40),))
+                    )
+                    if cutlass.const_expr(self.mxfp4_warp_weights):
+                        weight_pairs = self.mxfp4_scorer._load_weight_pairs(
+                            weights, q_idx
+                        )
+                    else:
+                        weight_pairs = None
+                    mxfp4_page_row_stride = Int64(real_page_table.stride[0])
+                    if real_page_table.shape[0] == Int32(1):
+                        mxfp4_page_row_stride = Int64(0)
+                    pool_flat = cute.make_tensor(
+                        k_quant_bytes.iterator,
+                        cute.make_layout((Int64(1) << Int64(40),)),
+                    )
+                    pages_flat = cute.make_tensor(
+                        real_page_table.iterator,
+                        cute.make_layout((Int64(1) << Int64(40),)),
+                    )
+                    candidates_flat = cute.make_tensor(
+                        mxfp4_operands[2].iterator,
+                        cute.make_layout((Int64(1) << Int64(40),)),
+                    )
+                    p_values = cute.make_tensor(
+                        s_c0_values.iterator + partition * Int32(self.carry_cap // 2),
+                        cute.make_layout((self.carry_cap // 2,), stride=(1,)),
+                    )
+                    p_indices = cute.make_tensor(
+                        s_c0_gindex.iterator + partition * Int32(self.carry_cap // 2),
+                        cute.make_layout((self.carry_cap // 2,), stride=(1,)),
+                    )
+                    p_selected_values = cute.make_tensor(
+                        s_c1_values.iterator + partition * Int32(512),
+                        cute.make_layout((512,), stride=(1,)),
+                    )
+                    p_selected_indices = cute.make_tensor(
+                        s_c1_gindex.iterator + partition * Int32(512),
+                        cute.make_layout((512,), stride=(1,)),
+                    )
+                    p_hist0 = cute.make_tensor(
+                        s_hist0.iterator + partition * Int32(384),
+                        cute.make_layout((384,), stride=(1,)),
+                    )
+                    p_hist1 = cute.make_tensor(
+                        s_hist1.iterator + partition * Int32(384),
+                        cute.make_layout((384,), stride=(1,)),
+                    )
+                    p_out = cute.make_tensor(
+                        s_out.iterator + partition * Int32(512),
+                        cute.make_layout((512,), stride=(1,)),
+                    )
+                    p_hist_address = h0 + partition * Int32(1536)
+                    p_counter = ctr + partition * Int32(4)
+                    p_threshold = thr + partition * Int32(4)
+                    p_remaining = lr + partition * Int32(4)
+                    while tile_start < span_end:
+                        count = cutlass.min(
+                            Int32(256),
+                            cutlass.max(
+                                span_end - tile_start - partition * Int32(256), Int32(0)
+                            ),
+                        )
+                        if cutlass.const_expr(self.mxfp4_score_batch_tiles == 2):
+                            count += cutlass.min(
+                                Int32(256),
+                                cutlass.max(
+                                    span_end
+                                    - tile_start
+                                    - Int32(512)
+                                    - partition * Int32(256),
+                                    Int32(0),
+                                ),
+                            )
+                        if carry_count + Int32(
+                            256 * self.mxfp4_score_batch_tiles
+                        ) > Int32(self.carry_cap // 2):
+                            cute.arch.barrier(
+                                barrier_id=partition_barrier, number_of_threads=512
+                            )
+                            if partition_thread < Int32(256):
+                                _mxfp4_private_radix_select(
+                                    p_values,
+                                    p_indices,
+                                    p_selected_values,
+                                    p_selected_indices,
+                                    carry_count,
+                                    topk_static,
+                                    partition_thread,
+                                    p_hist0,
+                                    p_hist1,
+                                    p_out,
+                                    p_hist_address,
+                                    p_counter,
+                                    p_threshold,
+                                    p_remaining,
+                                    selection_threads=256,
+                                    barrier_id=partition + Int32(3),
+                                )
+                            cute.arch.barrier(
+                                barrier_id=partition_barrier, number_of_threads=512
+                            )
+                            p_values[partition_thread] = Float32(
+                                p_selected_values[partition_thread]
+                            )
+                            p_indices[partition_thread] = Int32(
+                                p_selected_indices[partition_thread]
+                            )
+                            cute.arch.barrier(
+                                barrier_id=partition_barrier, number_of_threads=512
+                            )
+                            carry_count = topk_static
+                            value = Float32(p_values[partition_thread])
+                            for delta in (16, 8, 4, 2, 1):
+                                value = cutlass.min(
+                                    value,
+                                    cute.arch.shuffle_sync_bfly(value, offset=delta),
+                                )
+                            if lane == Int32(0):
+                                s_scale[partition * Int32(32) + partition_warp] = value
+                            cute.arch.barrier(
+                                barrier_id=partition_barrier, number_of_threads=512
+                            )
+                            if partition_warp == Int32(0):
+                                value = Float32(float("inf"))
+                                if lane < Int32(16):
+                                    value = Float32(
+                                        s_scale[partition * Int32(32) + lane]
+                                    )
+                                for delta in (16, 8, 4, 2, 1):
+                                    value = cutlass.min(
+                                        value,
+                                        cute.arch.shuffle_sync_bfly(
+                                            value, offset=delta
+                                        ),
+                                    )
+                                if lane == Int32(0):
+                                    s_scale[partition * Int32(32) + Int32(16)] = value
+                            cute.arch.barrier(
+                                barrier_id=partition_barrier, number_of_threads=512
+                            )
+                            cutoff = Float32(s_scale[partition * Int32(32) + Int32(16)])
+                            cute.arch.barrier(
+                                barrier_id=partition_barrier, number_of_threads=512
+                            )
+                        for score_batch in cutlass.range(self.mxfp4_score_batch_tiles):
+                            self.mxfp4_scorer._score_tile_fused(
+                                q_flat,
+                                qs_flat,
+                                weights_flat,
+                                pool_flat,
+                                pages_flat,
+                                seqlens_per_query,
+                                mxfp4_operands[1],
+                                candidates_flat,
+                                mxfp4_operands[3],
+                                s_c0_values,
+                                Int32(q_bytes.shape[0]),
+                                mxfp4_score_width,
+                                Int32(real_page_table.shape[1]),
+                                mxfp4_page_row_stride,
+                                Int64(k_quant_bytes.stride[0]),
+                                Int64(k_quant_bytes.shape[0]),
+                                tile_start + Int32(score_batch) * Int32(512),
+                                row_index=q_idx,
+                                local_output=True,
+                                output_base=partition * Int32(self.carry_cap // 2 - 256)
+                                + carry_count
+                                + Int32(score_batch) * Int32(256),
+                                logical_indices=s_c0_gindex,
+                                weight_pairs=weight_pairs,
+                                aligned_q=self.mxfp4_aligned_q,
+                                carry_query_offsets=self.mxfp4_query_offset_mode != 0,
+                                logical_query_index=self.mxfp4_query_offset_mode == 2,
+                                unsigned_candidate_pages=self.mxfp4_unsigned_candidate_pages,
+                            )
+                        if cutoff != Float32(-float("inf")):
+                            cute.arch.barrier(
+                                barrier_id=partition_barrier, number_of_threads=512
+                            )
+                            value = Float32(-float("inf"))
+                            logical = Int32(-1)
+                            accept = False
+                            if partition_thread < count:
+                                value = Float32(
+                                    p_values[carry_count + partition_thread]
+                                )
+                                logical = Int32(
+                                    p_indices[carry_count + partition_thread]
+                                )
+                                accept = value >= cutoff
+                            if partition_thread == Int32(0):
+                                _smem_st(p_counter, Int32(0), Int32(0))
+                            cute.arch.barrier(
+                                barrier_id=partition_barrier, number_of_threads=512
+                            )
+                            if accept:
+                                slot = _smem_xadd(p_counter, Int32(0), Int32(1))
+                                p_values[carry_count + slot] = value
+                                p_indices[carry_count + slot] = logical
+                            cute.arch.barrier(
+                                barrier_id=partition_barrier, number_of_threads=512
+                            )
+                            carry_count += _smem_ld(p_counter, Int32(0))
+                            cute.arch.barrier(
+                                barrier_id=partition_barrier, number_of_threads=512
+                            )
+                        else:
+                            carry_count += count
+                        tile_start += Int32(512 * self.mxfp4_score_batch_tiles)
+                    if carry_count > topk_static:
+                        cute.arch.barrier(
+                            barrier_id=partition_barrier, number_of_threads=512
+                        )
+                        if partition_thread < Int32(256):
+                            _mxfp4_private_radix_select(
+                                p_values,
+                                p_indices,
+                                p_selected_values,
+                                p_selected_indices,
+                                carry_count,
+                                topk_static,
+                                partition_thread,
+                                p_hist0,
+                                p_hist1,
+                                p_out,
+                                p_hist_address,
+                                p_counter,
+                                p_threshold,
+                                p_remaining,
+                                selection_threads=256,
+                                barrier_id=partition + Int32(3),
+                            )
+                        cute.arch.barrier(
+                            barrier_id=partition_barrier, number_of_threads=512
+                        )
+                        p_values[partition_thread] = Float32(
+                            p_selected_values[partition_thread]
+                        )
+                        p_indices[partition_thread] = Int32(
+                            p_selected_indices[partition_thread]
+                        )
+                        cute.arch.barrier(
+                            barrier_id=partition_barrier, number_of_threads=512
+                        )
+                        carry_count = topk_static
+                    if partition_thread == Int32(0):
+                        s_relay[partition] = carry_count
                     cute.arch.sync_threads()
-                    cur_scale_base = cur_scale_addr
-                    if cutlass.const_expr(self.page_splits == 1):
-                        # Reduce + append the PREVIOUS page: its partials (all
-                        # head tiles) and its scales are ordered by the pipeline
-                        # barrier above; the score of the current page then runs
-                        # into the other partials buffer with no trailing barrier.
+                    # Local top-k carries contain an exact global top-k.
+                    left_count = Int32(s_relay[0])
+                    right_count = Int32(s_relay[1])
+                    if tx < right_count:
+                        s_c0_values[left_count + tx] = Float32(
+                            s_c0_values[Int32(self.carry_cap // 2) + tx]
+                        )
+                        s_c0_gindex[left_count + tx] = Int32(
+                            s_c0_gindex[Int32(self.carry_cap // 2) + tx]
+                        )
+                    cute.arch.sync_threads()
+                    carry_count = left_count + right_count
+                    if carry_count > topk_static:
+                        _mxfp4_private_radix_select(
+                            s_c0_values,
+                            s_c0_gindex,
+                            s_c1_values,
+                            s_c1_gindex,
+                            carry_count,
+                            topk_static,
+                            tx,
+                            s_hist0,
+                            s_hist1,
+                            s_out,
+                            h0,
+                            ctr,
+                            thr,
+                            lr,
+                        )
+                        cute.arch.sync_threads()
+                        if tx < topk_static:
+                            s_c0_values[tx] = Float32(s_c1_values[tx])
+                            s_c0_gindex[tx] = Int32(s_c1_gindex[tx])
+                        cute.arch.sync_threads()
+                        carry_count = topk_static
+                elif cutlass.const_expr(self.mxfp4):
+                    carry_count = Int32(0)
+                    cutoff = Float32(-float("inf"))
+                    span_first = Int32(
+                        cutlass.min(
+                            Int64(page_start) * Int64(_PAGE_SIZE), Int64(seq_len)
+                        )
+                    )
+                    span_end = Int32(
+                        cutlass.min(Int64(page_end) * Int64(_PAGE_SIZE), Int64(seq_len))
+                    )
+                    tile_start = span_first
+                    if cutlass.const_expr(self.tile_schedule == "cyclic"):
+                        span_end = seq_len
+                        tile_start = Int32(
+                            cutlass.min(
+                                Int64(cta_in_group) * Int64(self.mxfp4_score_group),
+                                Int64(seq_len),
+                            )
+                        )
+                    q_flat = cute.make_tensor(
+                        q_bytes.iterator, cute.make_layout((Int64(1) << Int64(40),))
+                    )
+                    qs_flat = cute.make_tensor(
+                        mxfp4_operands[0].iterator,
+                        cute.make_layout((Int64(1) << Int64(40),)),
+                    )
+                    weights_flat = cute.make_tensor(
+                        weights.iterator, cute.make_layout((Int64(1) << Int64(40),))
+                    )
+                    if cutlass.const_expr(self.mxfp4_warp_weights):
+                        weight_pairs = self.mxfp4_scorer._load_weight_pairs(
+                            weights, q_idx
+                        )
+                    else:
+                        weight_pairs = None
+                    pool_flat = cute.make_tensor(
+                        k_quant_bytes.iterator,
+                        cute.make_layout((Int64(1) << Int64(40),)),
+                    )
+                    pages_flat = cute.make_tensor(
+                        real_page_table.iterator,
+                        cute.make_layout((Int64(1) << Int64(40),)),
+                    )
+                    candidates_flat = cute.make_tensor(
+                        mxfp4_operands[2].iterator,
+                        cute.make_layout((Int64(1) << Int64(40),)),
+                    )
+                    mxfp4_page_row_stride = Int64(real_page_table.stride[0])
+                    if real_page_table.shape[0] == Int32(1):
+                        mxfp4_page_row_stride = Int64(0)
+                    while tile_start < span_end:
+                        count = cutlass.min(
+                            Int32(self.mxfp4_score_group), span_end - tile_start
+                        )
+                        if carry_count + Int32(self.mxfp4_score_group) > Int32(
+                            self.carry_cap
+                        ) and cutoff > Float32(-float("inf")):
+                            values = cute.make_rmem_tensor(
+                                (self.mxfp4_carry_slots,), Float32
+                            )
+                            indices = cute.make_rmem_tensor(
+                                (self.mxfp4_carry_slots,), Int32
+                            )
+                            cute.arch.sync_threads()
+                            for slot in cutlass.range_constexpr(self.mxfp4_carry_slots):
+                                idx = tx + Int32(slot * self.radix_threads)
+                                values[slot] = Float32(-float("inf"))
+                                indices[slot] = Int32(-1)
+                                if idx < carry_count:
+                                    values[slot] = Float32(s_c0_values[idx])
+                                    indices[slot] = Int32(s_c0_gindex[idx])
+                            if tx == Int32(0):
+                                _smem_st(ni0, Int32(0), Int32(0))
+                            cute.arch.sync_threads()
+                            for slot in cutlass.range_constexpr(self.mxfp4_carry_slots):
+                                idx = tx + Int32(slot * self.radix_threads)
+                                if idx < carry_count and values[slot] >= cutoff:
+                                    pos = _smem_xadd(ni0, Int32(0), Int32(1))
+                                    s_c0_values[pos] = values[slot]
+                                    s_c0_gindex[pos] = indices[slot]
+                            cute.arch.sync_threads()
+                            carry_count = _smem_ld(ni0, Int32(0))
+                        if carry_count + Int32(self.mxfp4_score_group) > Int32(
+                            self.carry_cap
+                        ):
+                            cute.arch.sync_threads()
+                            _mxfp4_radix_select(
+                                s_c0_values,
+                                s_c0_gindex,
+                                s_c1_values,
+                                s_c1_gindex,
+                                carry_count,
+                                topk_static,
+                                tx,
+                                s_hist0,
+                                s_hist1,
+                                s_out,
+                                h0,
+                                ctr,
+                                thr,
+                                lr,
+                                threads=self.radix_threads,
+                            )
+                            cute.arch.sync_threads()
+                            i = Int32(tx)
+                            while i < topk_static:
+                                s_c0_values[i] = Float32(s_c1_values[i])
+                                s_c0_gindex[i] = Int32(s_c1_gindex[i])
+                                i += Int32(self.radix_threads)
+                            cute.arch.sync_threads()
+                            carry_count = topk_static
+                            value = Float32(float("inf"))
+                            if tx < topk_static:
+                                value = Float32(s_c0_values[tx])
+                            for shift in cutlass.range_constexpr(5):
+                                value = cutlass.min(
+                                    value,
+                                    cute.arch.shuffle_sync_bfly(
+                                        value, offset=1 << shift
+                                    ),
+                                )
+                            if tx % Int32(32) == Int32(0):
+                                s_c1_values[tx // Int32(32)] = value
+                            cute.arch.sync_threads()
+                            value = Float32(float("inf"))
+                            if tx % Int32(32) < Int32(self.radix_threads // 32):
+                                value = Float32(s_c1_values[tx % Int32(32)])
+                            for shift in cutlass.range_constexpr(5):
+                                value = cutlass.min(
+                                    value,
+                                    cute.arch.shuffle_sync_bfly(
+                                        value, offset=1 << shift
+                                    ),
+                                )
+                            cutoff = value
+                            cute.arch.sync_threads()
+                        for score_pass in cutlass.range_constexpr(
+                            self.mxfp4_score_passes
+                        ):
+                            self.mxfp4_scorer._score_tile_fused(
+                                q_flat,
+                                qs_flat,
+                                weights_flat,
+                                pool_flat,
+                                pages_flat,
+                                seqlens_per_query,
+                                mxfp4_operands[1],
+                                candidates_flat,
+                                mxfp4_operands[3],
+                                s_c0_values,
+                                Int32(q_bytes.shape[0]),
+                                mxfp4_score_width,
+                                Int32(real_page_table.shape[1]),
+                                mxfp4_page_row_stride,
+                                Int64(k_quant_bytes.stride[0]),
+                                Int64(k_quant_bytes.shape[0]),
+                                tile_start + Int32(score_pass * self.mxfp4_chunk),
+                                row_index=q_idx,
+                                local_output=True,
+                                output_base=carry_count
+                                + Int32(score_pass * self.mxfp4_chunk),
+                                logical_indices=s_c0_gindex,
+                                hardware_scale_select=self.candidates
+                                and self.score_width <= 512,
+                                weight_pairs=weight_pairs,
+                                aligned_q=self.mxfp4_aligned_q,
+                                carry_query_offsets=self.mxfp4_query_offset_mode != 0,
+                                logical_query_index=self.mxfp4_query_offset_mode == 2,
+                                unsigned_candidate_pages=self.mxfp4_unsigned_candidate_pages,
+                            )
+                        carry_count += count
+                        if cutlass.const_expr(self.tile_schedule == "cyclic"):
+                            tile_start += Int32(
+                                cutlass.min(
+                                    Int64(ctas_pg) * Int64(self.mxfp4_score_group),
+                                    Int64(span_end) - Int64(tile_start),
+                                )
+                            )
+                        else:
+                            tile_start += count
+                    cute.arch.sync_threads()
+                    if carry_count > topk_static:
+                        _mxfp4_radix_select(
+                            s_c0_values,
+                            s_c0_gindex,
+                            s_c1_values,
+                            s_c1_gindex,
+                            carry_count,
+                            topk_static,
+                            tx,
+                            s_hist0,
+                            s_hist1,
+                            s_out,
+                            h0,
+                            ctr,
+                            thr,
+                            lr,
+                            threads=self.radix_threads,
+                        )
+                        cute.arch.sync_threads()
+                        i = Int32(tx)
+                        while i < topk_static:
+                            s_c0_values[i] = Float32(s_c1_values[i])
+                            s_c0_gindex[i] = Int32(s_c1_gindex[i])
+                            i += Int32(self.radix_threads)
+                        cute.arch.sync_threads()
+                        carry_count = topk_static
+                elif cutlass.const_expr(self.direct_k_score):
+                    # Warp-owns-tokens score: every warp streams 8 consecutive tokens
+                    # per round with K fragments read straight from L2 (no staging,
+                    # no producer pipeline, no per-page barrier). Slot bookkeeping is
+                    # uniform register arithmetic, so different rounds write disjoint
+                    # carry regions and the only CTA rendezvous are trims.
+                    carry_count = Int32(0)
+                    span_first = page_start * Int32(_PAGE_SIZE)
+                    span_end_tok = page_end * Int32(_PAGE_SIZE)
+                    if span_end_tok > seq_len:
+                        span_end_tok = seq_len
+                    span = span_end_tok - span_first
+                    if span < Int32(0):
+                        span = Int32(0)
+                    lane4 = lane % Int32(4)
+                    round_base = Int32(0)
+                    while round_base < span:
+                        round_valid = span - round_base
+                        if round_valid > Int32(256):
+                            round_valid = Int32(256)
+                        if carry_count + Int32(256) > Int32(self.carry_cap):
+                            cute.arch.sync_threads()
+                            _fused_radix_select(
+                                s_c0_values,
+                                s_c0_gindex,
+                                s_c1_values,
+                                s_c1_gindex,
+                                carry_count,
+                                topk_static,
+                                self.cands,
+                                tx,
+                                s_hist0,
+                                s_hist1,
+                                s_out,
+                                s_cand0,
+                                s_cand1,
+                                h0,
+                                ctr,
+                                thr,
+                                ni0,
+                                ni1,
+                                lr,
+                                threads=self.radix_threads,
+                            )
+                            cute.arch.sync_threads()
+                            ti = Int32(tx)
+                            while ti < topk_static:
+                                s_c0_values[ti] = Float32(s_c1_values[ti])
+                                s_c0_gindex[ti] = Int32(s_c1_gindex[ti])
+                                ti += Int32(self.radix_threads)
+                            cute.arch.sync_threads()
+                            carry_count = topk_static
+                        my_rel = round_base + warp_idx * Int32(8)
+                        pid = Int32(-1)
+                        tip0 = Int32(0)
+                        if my_rel < span:
+                            my_page = my_rel // Int32(_PAGE_SIZE)
+                            tip0 = my_rel - my_page * Int32(_PAGE_SIZE)
+                            pcol = page_start + my_page
+                            if pcol < Int32(real_page_table.shape[1]):
+                                pid = Int32(real_page_table[q_idx, pcol])
+                        t0 = Float32(0.0)
+                        t1 = Float32(0.0)
+                        if pid >= Int32(0):
+                            k_off = Int64(pid) * Int64(
+                                self.k_quant_page_stride
+                            ) + Int64(
+                                (tip0 + lane // Int32(4)) * Int32(_INDEX_HEAD_DIM)
+                                + lane4 * Int32(4)
+                            )
+                            t0, t1 = _score_tokens_direct_k(
+                                q_smem_base_addr,
+                                s_w,
+                                num_heads,
+                                k_quant_bytes,
+                                k_off,
+                                lane,
+                                self.num_q_head_tiles,
+                            )
+                        if lane < Int32(4):
+                            for cc in cutlass.range_constexpr(2):
+                                col = Int32(2) * lane4 + Int32(cc)
+                                tok_rel = my_rel + col
+                                if tok_rel < span:
+                                    val = Float32(-3.4028235e38)
+                                    gidx = Int32(-1)
+                                    if pid >= Int32(0):
+                                        if cutlass.const_expr(cc == 0):
+                                            tsel = t0
+                                        else:
+                                            tsel = t1
+                                        scale_addr = get_ptr_as_int64(
+                                            k_scales,
+                                            Int64(pid) * Int64(self.k_scales_row_stride)
+                                            + Int64(tip0 + col),
+                                        )
+                                        val = Float32(
+                                            tsel * ld_global_nc_f32(scale_addr)
+                                        )
+                                        if cutlass.const_expr(self.paged_output):
+                                            gidx = pid * Int32(_PAGE_SIZE) + tip0 + col
+                                        else:
+                                            gidx = span_first + tok_rel
+                                    s_c0_values[carry_count + tok_rel - round_base] = (
+                                        val
+                                    )
+                                    s_c0_gindex[carry_count + tok_rel - round_base] = (
+                                        gidx
+                                    )
+                        carry_count = carry_count + round_valid
+                        round_base += Int32(256)
+                    cute.arch.sync_threads()
+                    if carry_count > topk_static:
+                        _fused_radix_select(
+                            s_c0_values,
+                            s_c0_gindex,
+                            s_c1_values,
+                            s_c1_gindex,
+                            carry_count,
+                            topk_static,
+                            self.cands,
+                            tx,
+                            s_hist0,
+                            s_hist1,
+                            s_out,
+                            s_cand0,
+                            s_cand1,
+                            h0,
+                            ctr,
+                            thr,
+                            ni0,
+                            ni1,
+                            lr,
+                            threads=self.radix_threads,
+                        )
+                        cute.arch.sync_threads()
+                        ti = Int32(tx)
+                        while ti < topk_static:
+                            s_c0_values[ti] = Float32(s_c1_values[ti])
+                            s_c0_gindex[ti] = Int32(s_c1_gindex[ti])
+                            ti += Int32(self.radix_threads)
+                        cute.arch.sync_threads()
+                        carry_count = topk_static
+                else:
+                    carry_count = Int32(0)
+                    # Paged K pipeline: page 0 of the slice was issued before Q
+                    # staging; iteration p issues page p+1 into the K stage page p-2
+                    # used (the 3-stage ring holds p-1, p, and p+1), then waits for
+                    # page p. Deferred-reduce flow (page_splits == 1): page p's
+                    # reduce and carry append run at iteration p+1 behind the
+                    # pipeline barrier, so one barrier per page orders both the K
+                    # stage and the partials handoff, and page p-1's scales stay live
+                    # for it (4-slot scales ring).
+                    k_stage = Int32(0)
+                    sc_slot = Int32(0)
+                    cur_scale_addr = scales_base_addr
+                    prev_do = Int32(0)
+                    prev_valid = Int32(0)
+                    prev_out_base = Int32(0)
+                    prev_scale_addr = scales_base_addr
+                    prev_pl2 = Int32(0)
+                    cur_pl2 = Int32(0)
+                    page_col = page_start
+                    while page_col < page_end:
+                        page_base = page_col * Int32(_PAGE_SIZE)
+                        valid_slots = seq_len - page_base
+                        if valid_slots > Int32(_PAGE_SIZE):
+                            valid_slots = Int32(_PAGE_SIZE)
+                        n_new = Int32(0)
+                        do_page = Int32(0)
+                        page_id = Int32(0)
+                        if cutlass.const_expr(self.kv_layout == KV_LAYOUT_PAGED):
+                            page_id = pid_cur
+                            if (page_id >= Int32(0)) & (valid_slots > Int32(0)):
+                                do_page = Int32(1)
+                            # Read the id of page p+2 now; it is issued at iteration p+1.
+                            pid_p2 = _page_id_or_invalid(
+                                real_page_table, q_idx, page_col + Int32(2), page_end
+                            )
+                        else:
+                            if valid_slots > Int32(0):
+                                do_page = Int32(1)
+
+                        cur_k_base = _k_stage_addr(
+                            k_stage,
+                            k_page_perm_base_addr,
+                            k_page_base_addr,
+                            k_page3_base_addr,
+                        )
+                        cur_scale_base = scales_base_addr
+                        if cutlass.const_expr(self.kv_layout == KV_LAYOUT_PAGED):
+                            nxt_valid = Int32(0)
+                            if (page_col + Int32(1) < page_end) & (pid_p1 >= Int32(0)):
+                                nxt_valid = Int32(1)
+                            next_stage = k_stage + Int32(1)
+                            if next_stage == Int32(_K_STAGES):
+                                next_stage = Int32(0)
+                            nsc = sc_slot + Int32(1)
+                            if nsc == Int32(4):
+                                nsc = Int32(0)
+                            if nxt_valid != Int32(0):
+                                _stream_issue_k_page_cp_async(
+                                    k_quant_bytes,
+                                    k_scales,
+                                    pid_p1,
+                                    _k_stage_addr(
+                                        next_stage,
+                                        k_page_perm_base_addr,
+                                        k_page_base_addr,
+                                        k_page3_base_addr,
+                                    ),
+                                    scales_base_addr + nsc * Int32(_PAGE_SIZE * 4),
+                                    Int32(0),
+                                    tx,
+                                    k_quant_page_stride=int(self.k_quant_page_stride),
+                                    k_scales_row_stride=int(self.k_scales_row_stride),
+                                    issue_threads=self.radix_threads,
+                                )
+                            cute.arch.cp_async_commit_group()
+                            # Page p has landed once every group but the newest has
+                            # completed; the barrier then orders page p-1's partials
+                            # for the deferred reduce.
+                            cute.arch.cp_async_wait_group(1)
+                            cute.arch.sync_threads()
+                            cur_scale_base = cur_scale_addr
+                            if cutlass.const_expr(self.page_splits == 1):
+                                # Reduce + append the PREVIOUS page: its partials (all
+                                # head tiles) and its scales are ordered by the pipeline
+                                # barrier above; the score of the current page then runs
+                                # into the other partials buffer with no trailing barrier.
+                                if prev_do != Int32(0):
+                                    if tx < score_threads:
+                                        if (head_tile_slot == Int32(0)) & (
+                                            lane < Int32(_PAGED_TOKENS_PER_GROUP)
+                                        ):
+                                            slot_idx = (
+                                                token_group
+                                                * Int32(_PAGED_TOKENS_PER_GROUP)
+                                                + lane
+                                            )
+                                            if slot_idx < prev_valid:
+                                                logit = Float32(0.0)
+                                                h_i = Int32(0)
+                                                if prev_pl2 == Int32(0):
+                                                    while h_i < Int32(
+                                                        self.num_q_head_tiles
+                                                    ):
+                                                        logit = Float32(
+                                                            logit
+                                                            + s_partial_logits[
+                                                                slot_idx, h_i
+                                                            ]
+                                                        )
+                                                        h_i += Int32(1)
+                                                else:
+                                                    while h_i < Int32(
+                                                        self.num_q_head_tiles
+                                                    ):
+                                                        logit = Float32(
+                                                            logit
+                                                            + s_partial_logits2[
+                                                                slot_idx, h_i
+                                                            ]
+                                                        )
+                                                        h_i += Int32(1)
+                                                s_c0_values[carry_count + slot_idx] = (
+                                                    Float32(
+                                                        logit
+                                                        * ld_shared_f32(
+                                                            prev_scale_addr
+                                                            + slot_idx * Int32(4)
+                                                        )
+                                                    )
+                                                )
+                                                s_c0_gindex[carry_count + slot_idx] = (
+                                                    prev_out_base + slot_idx
+                                                )
+                                    carry_count = carry_count + prev_valid
+                                    prev_do = Int32(0)
+                        if do_page != Int32(0):
+                            n_new = valid_slots
+                            if cutlass.const_expr(self.kv_layout == KV_LAYOUT_PAGED):
+                                pass
+                            else:
+                                # CONTIGUOUS_MLA: masked wide scalar load into linear staging, then repack.
+                                _load_flat_k_tile_wide(
+                                    k_quant_bytes,
+                                    abs_start + page_base,
+                                    valid_slots,
+                                    s_k_page_stage,
+                                    tx,
+                                    Int32(self.radix_threads),
+                                )
+                                scale_idx = tx
+                                while scale_idx < Int32(_PAGE_SIZE):
+                                    sv = Float32(0.0)
+                                    if scale_idx < valid_slots:
+                                        sv = Float32(
+                                            k_scales[abs_start + page_base + scale_idx]
+                                        )
+                                    s_scale[scale_idx] = sv
+                                    scale_idx += Int32(self.radix_threads)
+                                cute.arch.sync_threads()
+                                _repack_k_page_wide(
+                                    k_page_base_addr,
+                                    k_page_perm_base_addr,
+                                    tx,
+                                    Int32(self.radix_threads),
+                                )
+                                cute.arch.sync_threads()
+
+                            if cutlass.const_expr(
+                                self.kv_layout == KV_LAYOUT_PAGED
+                                and self.page_splits == 1
+                            ):
+                                tb_defer = token_group * Int32(_PAGED_TOKENS_PER_GROUP)
+                                if tx < score_threads:
+                                    if tb_defer < valid_slots:
+                                        htb_defer = head_tile_slot * Int32(
+                                            _PAGED_Q_HEAD_TILE
+                                        )
+                                        if cur_pl2 == Int32(0):
+                                            _compute_mxfp8_tile_partials_qldm(
+                                                q_smem_base_addr,
+                                                s_w,
+                                                num_heads,
+                                                cur_k_base,
+                                                tb_defer,
+                                                htb_defer,
+                                                head_tile_slot,
+                                                lane,
+                                                s_partial_logits,
+                                                token_group
+                                                * Int32(_PAGED_TOKENS_PER_GROUP),
+                                                head_tile_slot,
+                                            )
+                                        else:
+                                            _compute_mxfp8_tile_partials_qldm(
+                                                q_smem_base_addr,
+                                                s_w,
+                                                num_heads,
+                                                cur_k_base,
+                                                tb_defer,
+                                                htb_defer,
+                                                head_tile_slot,
+                                                lane,
+                                                s_partial_logits2,
+                                                token_group
+                                                * Int32(_PAGED_TOKENS_PER_GROUP),
+                                                head_tile_slot,
+                                            )
+                                prev_do = Int32(1)
+                                prev_valid = valid_slots
+                                prev_scale_addr = cur_scale_addr
+                                prev_pl2 = cur_pl2
+                                cur_pl2 = cur_pl2 ^ Int32(1)
+                                prev_out_base = abs_start + page_base
+                                if cutlass.const_expr(self.paged_output):
+                                    prev_out_base = page_id * Int32(_PAGE_SIZE)
+                            else:
+                                split_idx = Int32(0)
+                                while split_idx < Int32(self.page_splits):
+                                    # No partial-logits pre-zero: every group with token_base <
+                                    # valid_slots runs the MMA (writing all its token columns for
+                                    # all head tiles), and the reduce only reads slot_idx <
+                                    # valid_slots -> it never consumes a stale (unwritten) partial.
+                                    token_base = split_idx * Int32(
+                                        self.tokens_per_work
+                                    ) + token_group * Int32(_PAGED_TOKENS_PER_GROUP)
+                                    if tx < score_threads:
+                                        if token_base < valid_slots:
+                                            head_tile_base = head_tile_slot * Int32(
+                                                _PAGED_Q_HEAD_TILE
+                                            )
+                                            _compute_mxfp8_tile_partials_qldm(
+                                                q_smem_base_addr,
+                                                s_w,
+                                                num_heads,
+                                                cur_k_base,
+                                                token_base,
+                                                head_tile_base,
+                                                head_tile_slot,
+                                                lane,
+                                                s_partial_logits,
+                                                token_group
+                                                * Int32(_PAGED_TOKENS_PER_GROUP),
+                                                head_tile_slot,
+                                            )
+                                    cute.arch.sync_threads()
+                                    if tx < score_threads:
+                                        if (head_tile_slot == Int32(0)) & (
+                                            lane < Int32(_PAGED_TOKENS_PER_GROUP)
+                                        ):
+                                            slot_idx = token_base + lane
+                                            if slot_idx < valid_slots:
+                                                logit = Float32(0.0)
+                                                partial_row = (
+                                                    token_group
+                                                    * Int32(_PAGED_TOKENS_PER_GROUP)
+                                                    + lane
+                                                )
+                                                h_i = Int32(0)
+                                                while h_i < Int32(
+                                                    self.num_q_head_tiles
+                                                ):
+                                                    logit = Float32(
+                                                        logit
+                                                        + s_partial_logits[
+                                                            partial_row, h_i
+                                                        ]
+                                                    )
+                                                    h_i += Int32(1)
+                                                s_c0_values[carry_count + slot_idx] = (
+                                                    Float32(
+                                                        logit
+                                                        * ld_shared_f32(
+                                                            cur_scale_base
+                                                            + slot_idx * Int32(4)
+                                                        )
+                                                    )
+                                                )
+                                                output_idx = (
+                                                    abs_start + page_base + slot_idx
+                                                )
+                                                if cutlass.const_expr(
+                                                    self.kv_layout == KV_LAYOUT_PAGED
+                                                    and self.paged_output
+                                                ):
+                                                    output_idx = (
+                                                        page_id * Int32(_PAGE_SIZE)
+                                                        + slot_idx
+                                                    )
+                                                s_c0_gindex[carry_count + slot_idx] = (
+                                                    output_idx
+                                                )
+                                    # Always synchronize after reducing a split: even on
+                                    # page_splits==1 (CONTIGUOUS_MLA), non-score warps
+                                    # otherwise advance to the next page and overwrite
+                                    # s_scale before score warps finish reading it.
+                                    cute.arch.sync_threads()
+                                    split_idx += Int32(1)
+                        # ---- accumulate + conditional trim ----
+                        is_last = page_col == (page_end - Int32(1))
+                        need_trim = Int32(0) != Int32(0)
+                        if cutlass.const_expr(
+                            self.kv_layout == KV_LAYOUT_PAGED and self.page_splits == 1
+                        ):
+                            # Deferred flow: the count already advanced at the deferred
+                            # append; the current page appends next iteration (or in the
+                            # post-loop tail), so only capacity pressure trims here -- the
+                            # final trim runs after the loop.
+                            need_trim = carry_count + Int32(_PAGE_SIZE) > Int32(
+                                self.carry_cap
+                            )
+                        else:
+                            # This page's n_new scored tokens were written into carry0[carry_count:].
+                            if do_page != Int32(0):
+                                carry_count = carry_count + n_new
+                            # Trim carry0 back to topk only when the next page would overflow the
+                            # over-sized accumulator, or at the very end. This runs the radix once
+                            # per ~(_BATCH_SLACK/_PAGE_SIZE) pages instead of every page.
+                            need_trim = (
+                                carry_count + Int32(_PAGE_SIZE) > Int32(self.carry_cap)
+                            ) | (is_last & (carry_count > topk_static))
+                        if cutlass.const_expr(self.kv_layout == KV_LAYOUT_PAGED):
+                            k_stage = k_stage + Int32(1)
+                            if k_stage == Int32(_K_STAGES):
+                                k_stage = Int32(0)
+                            pid_cur = pid_p1
+                            pid_p1 = pid_p2
+                            sc_slot = sc_slot + Int32(1)
+                            if sc_slot == Int32(4):
+                                sc_slot = Int32(0)
+                            cur_scale_addr = scales_base_addr + sc_slot * Int32(
+                                _PAGE_SIZE * 4
+                            )
+                        if need_trim:
+                            cute.arch.sync_threads()
+                            _fused_radix_select(
+                                s_c0_values,
+                                s_c0_gindex,
+                                s_c1_values,
+                                s_c1_gindex,
+                                carry_count,
+                                topk_static,
+                                self.cands,
+                                tx,
+                                s_hist0,
+                                s_hist1,
+                                s_out,
+                                s_cand0,
+                                s_cand1,
+                                h0,
+                                ctr,
+                                thr,
+                                ni0,
+                                ni1,
+                                lr,
+                                threads=self.radix_threads,
+                            )
+                            cute.arch.sync_threads()
+                            i = Int32(tx)
+                            while i < topk_static:
+                                s_c0_values[i] = Float32(s_c1_values[i])
+                                s_c0_gindex[i] = Int32(s_c1_gindex[i])
+                                i += Int32(self.radix_threads)
+                            cute.arch.sync_threads()
+                            carry_count = topk_static
+                        page_col += Int32(1)
+
+                    cute.arch.sync_threads()
+                    if cutlass.const_expr(
+                        self.kv_layout == KV_LAYOUT_PAGED and self.page_splits == 1
+                    ):
+                        # Drain the deferred pipeline: the last page's partials are ordered
+                        # by the barrier above; append it, then run the final trim the
+                        # in-loop path no longer performs.
                         if prev_do != Int32(0):
                             if tx < score_threads:
                                 if (head_tile_slot == Int32(0)) & (
@@ -4753,415 +5172,43 @@ class DSAFusedIndexerKernel:
                                             prev_out_base + slot_idx
                                         )
                             carry_count = carry_count + prev_valid
-                            prev_do = Int32(0)
-                if do_page != Int32(0):
-                    n_new = valid_slots
-                    if cutlass.const_expr(self.kv_layout == KV_LAYOUT_PAGED):
-                        pass
-                    else:
-                        # CONTIGUOUS_MLA: masked wide scalar load into linear staging, then repack.
-                        _load_flat_k_tile_wide(
-                            k_quant_bytes,
-                            abs_start + page_base,
-                            valid_slots,
-                            s_k_page_stage,
-                            tx,
-                            Int32(self.radix_threads),
-                        )
-                        scale_idx = tx
-                        while scale_idx < Int32(_PAGE_SIZE):
-                            sv = Float32(0.0)
-                            if scale_idx < valid_slots:
-                                sv = Float32(
-                                    k_scales[abs_start + page_base + scale_idx]
-                                )
-                            s_scale[scale_idx] = sv
-                            scale_idx += Int32(self.radix_threads)
+                        # Order deferred-reduce writes to s_c0_values/s_c0_gindex before
+                        # downstream readers (final trim, single-CTA output write, or
+                        # cross-CTA merge) consume carry0 across all threads.
                         cute.arch.sync_threads()
-                        _repack_k_page_wide(
-                            k_page_base_addr,
-                            k_page_perm_base_addr,
-                            tx,
-                            Int32(self.radix_threads),
-                        )
-                        cute.arch.sync_threads()
-
-                    if cutlass.const_expr(
-                        self.kv_layout == KV_LAYOUT_PAGED and self.page_splits == 1
-                    ):
-                        tb_defer = token_group * Int32(_PAGED_TOKENS_PER_GROUP)
-                        if tx < score_threads:
-                            if tb_defer < valid_slots:
-                                htb_defer = head_tile_slot * Int32(_PAGED_Q_HEAD_TILE)
-                                if cur_pl2 == Int32(0):
-                                    _compute_mxfp8_tile_partials_qldm(
-                                        q_smem_base_addr,
-                                        s_w,
-                                        num_heads,
-                                        cur_k_base,
-                                        tb_defer,
-                                        htb_defer,
-                                        head_tile_slot,
-                                        lane,
-                                        s_partial_logits,
-                                        token_group * Int32(_PAGED_TOKENS_PER_GROUP),
-                                        head_tile_slot,
-                                    )
-                                else:
-                                    _compute_mxfp8_tile_partials_qldm(
-                                        q_smem_base_addr,
-                                        s_w,
-                                        num_heads,
-                                        cur_k_base,
-                                        tb_defer,
-                                        htb_defer,
-                                        head_tile_slot,
-                                        lane,
-                                        s_partial_logits2,
-                                        token_group * Int32(_PAGED_TOKENS_PER_GROUP),
-                                        head_tile_slot,
-                                    )
-                        prev_do = Int32(1)
-                        prev_valid = valid_slots
-                        prev_scale_addr = cur_scale_addr
-                        prev_pl2 = cur_pl2
-                        cur_pl2 = cur_pl2 ^ Int32(1)
-                        prev_out_base = abs_start + page_base
-                        if cutlass.const_expr(self.paged_output):
-                            prev_out_base = page_id * Int32(_PAGE_SIZE)
-                    else:
-                        split_idx = Int32(0)
-                        while split_idx < Int32(self.page_splits):
-                            # No partial-logits pre-zero: every group with token_base <
-                            # valid_slots runs the MMA (writing all its token columns for
-                            # all head tiles), and the reduce only reads slot_idx <
-                            # valid_slots -> it never consumes a stale (unwritten) partial.
-                            token_base = split_idx * Int32(
-                                self.tokens_per_work
-                            ) + token_group * Int32(_PAGED_TOKENS_PER_GROUP)
-                            if tx < score_threads:
-                                if token_base < valid_slots:
-                                    head_tile_base = head_tile_slot * Int32(
-                                        _PAGED_Q_HEAD_TILE
-                                    )
-                                    _compute_mxfp8_tile_partials_qldm(
-                                        q_smem_base_addr,
-                                        s_w,
-                                        num_heads,
-                                        cur_k_base,
-                                        token_base,
-                                        head_tile_base,
-                                        head_tile_slot,
-                                        lane,
-                                        s_partial_logits,
-                                        token_group * Int32(_PAGED_TOKENS_PER_GROUP),
-                                        head_tile_slot,
-                                    )
-                            cute.arch.sync_threads()
-                            if tx < score_threads:
-                                if (head_tile_slot == Int32(0)) & (
-                                    lane < Int32(_PAGED_TOKENS_PER_GROUP)
-                                ):
-                                    slot_idx = token_base + lane
-                                    if slot_idx < valid_slots:
-                                        logit = Float32(0.0)
-                                        partial_row = (
-                                            token_group * Int32(_PAGED_TOKENS_PER_GROUP)
-                                            + lane
-                                        )
-                                        h_i = Int32(0)
-                                        while h_i < Int32(self.num_q_head_tiles):
-                                            logit = Float32(
-                                                logit
-                                                + s_partial_logits[partial_row, h_i]
-                                            )
-                                            h_i += Int32(1)
-                                        s_c0_values[carry_count + slot_idx] = Float32(
-                                            logit
-                                            * ld_shared_f32(
-                                                cur_scale_base + slot_idx * Int32(4)
-                                            )
-                                        )
-                                        output_idx = abs_start + page_base + slot_idx
-                                        if cutlass.const_expr(
-                                            self.kv_layout == KV_LAYOUT_PAGED
-                                            and self.paged_output
-                                        ):
-                                            output_idx = (
-                                                page_id * Int32(_PAGE_SIZE) + slot_idx
-                                            )
-                                        s_c0_gindex[carry_count + slot_idx] = output_idx
-                            # Always synchronize after reducing a split: even on
-                            # page_splits==1 (CONTIGUOUS_MLA), non-score warps
-                            # otherwise advance to the next page and overwrite
-                            # s_scale before score warps finish reading it.
-                            cute.arch.sync_threads()
-                            split_idx += Int32(1)
-                # ---- accumulate + conditional trim ----
-                is_last = page_col == (page_end - Int32(1))
-                need_trim = Int32(0) != Int32(0)
-                if cutlass.const_expr(
-                    self.kv_layout == KV_LAYOUT_PAGED and self.page_splits == 1
-                ):
-                    # Deferred flow: the count already advanced at the deferred
-                    # append; the current page appends next iteration (or in the
-                    # post-loop tail), so only capacity pressure trims here -- the
-                    # final trim runs after the loop.
-                    need_trim = carry_count + Int32(_PAGE_SIZE) > Int32(self.carry_cap)
-                else:
-                    # This page's n_new scored tokens were written into carry0[carry_count:].
-                    if do_page != Int32(0):
-                        carry_count = carry_count + n_new
-                    # Trim carry0 back to topk only when the next page would overflow the
-                    # over-sized accumulator, or at the very end. This runs the radix once
-                    # per ~(_BATCH_SLACK/_PAGE_SIZE) pages instead of every page.
-                    need_trim = (
-                        carry_count + Int32(_PAGE_SIZE) > Int32(self.carry_cap)
-                    ) | (is_last & (carry_count > topk_static))
-                if cutlass.const_expr(self.kv_layout == KV_LAYOUT_PAGED):
-                    k_stage = k_stage + Int32(1)
-                    if k_stage == Int32(_K_STAGES):
-                        k_stage = Int32(0)
-                    pid_cur = pid_p1
-                    pid_p1 = pid_p2
-                    sc_slot = sc_slot + Int32(1)
-                    if sc_slot == Int32(4):
-                        sc_slot = Int32(0)
-                    cur_scale_addr = scales_base_addr + sc_slot * Int32(_PAGE_SIZE * 4)
-                if need_trim:
-                    cute.arch.sync_threads()
-                    _fused_radix_select(
-                        s_c0_values,
-                        s_c0_gindex,
-                        s_c1_values,
-                        s_c1_gindex,
-                        carry_count,
-                        topk_static,
-                        self.cands,
-                        tx,
-                        s_hist0,
-                        s_hist1,
-                        s_out,
-                        s_cand0,
-                        s_cand1,
-                        h0,
-                        ctr,
-                        thr,
-                        ni0,
-                        ni1,
-                        lr,
-                        threads=self.radix_threads,
-                    )
-                    cute.arch.sync_threads()
-                    i = Int32(tx)
-                    while i < topk_static:
-                        s_c0_values[i] = Float32(s_c1_values[i])
-                        s_c0_gindex[i] = Int32(s_c1_gindex[i])
-                        i += Int32(self.radix_threads)
-                    cute.arch.sync_threads()
-                    carry_count = topk_static
-                page_col += Int32(1)
-
-            cute.arch.sync_threads()
-            if cutlass.const_expr(
-                self.kv_layout == KV_LAYOUT_PAGED and self.page_splits == 1
-            ):
-                # Drain the deferred pipeline: the last page's partials are ordered
-                # by the barrier above; append it, then run the final trim the
-                # in-loop path no longer performs.
-                if prev_do != Int32(0):
-                    if tx < score_threads:
-                        if (head_tile_slot == Int32(0)) & (
-                            lane < Int32(_PAGED_TOKENS_PER_GROUP)
-                        ):
-                            slot_idx = (
-                                token_group * Int32(_PAGED_TOKENS_PER_GROUP) + lane
+                        if carry_count > topk_static:
+                            _fused_radix_select(
+                                s_c0_values,
+                                s_c0_gindex,
+                                s_c1_values,
+                                s_c1_gindex,
+                                carry_count,
+                                topk_static,
+                                self.cands,
+                                tx,
+                                s_hist0,
+                                s_hist1,
+                                s_out,
+                                s_cand0,
+                                s_cand1,
+                                h0,
+                                ctr,
+                                thr,
+                                ni0,
+                                ni1,
+                                lr,
+                                threads=self.radix_threads,
                             )
-                            if slot_idx < prev_valid:
-                                logit = Float32(0.0)
-                                h_i = Int32(0)
-                                if prev_pl2 == Int32(0):
-                                    while h_i < Int32(self.num_q_head_tiles):
-                                        logit = Float32(
-                                            logit + s_partial_logits[slot_idx, h_i]
-                                        )
-                                        h_i += Int32(1)
-                                else:
-                                    while h_i < Int32(self.num_q_head_tiles):
-                                        logit = Float32(
-                                            logit + s_partial_logits2[slot_idx, h_i]
-                                        )
-                                        h_i += Int32(1)
-                                s_c0_values[carry_count + slot_idx] = Float32(
-                                    logit
-                                    * ld_shared_f32(
-                                        prev_scale_addr + slot_idx * Int32(4)
-                                    )
-                                )
-                                s_c0_gindex[carry_count + slot_idx] = (
-                                    prev_out_base + slot_idx
-                                )
-                    carry_count = carry_count + prev_valid
-                # Order deferred-reduce writes to s_c0_values/s_c0_gindex before
-                # downstream readers (final trim, single-CTA output write, or
-                # cross-CTA merge) consume carry0 across all threads.
-                cute.arch.sync_threads()
-                if carry_count > topk_static:
-                    _fused_radix_select(
-                        s_c0_values,
-                        s_c0_gindex,
-                        s_c1_values,
-                        s_c1_gindex,
-                        carry_count,
-                        topk_static,
-                        self.cands,
-                        tx,
-                        s_hist0,
-                        s_hist1,
-                        s_out,
-                        s_cand0,
-                        s_cand1,
-                        h0,
-                        ctr,
-                        thr,
-                        ni0,
-                        ni1,
-                        lr,
-                        threads=self.radix_threads,
-                    )
-                    cute.arch.sync_threads()
-                    i = Int32(tx)
-                    while i < topk_static:
-                        s_c0_values[i] = Float32(s_c1_values[i])
-                        s_c0_gindex[i] = Int32(s_c1_gindex[i])
-                        i += Int32(self.radix_threads)
-                    cute.arch.sync_threads()
-                    carry_count = topk_static
-        if cutlass.const_expr(not self.mxfp4 and self.merge_in_kernel):
-            if ctas_pg == Int32(1):
-                single_out = Int32(tx)
-                while single_out < topk_static:
-                    single_valid = single_out < carry_count
-                    out_values[group_id, single_out] = (
-                        Float32(s_c0_values[single_out])
-                        if single_valid
-                        else Float32(float("-inf"))
-                    )
-                    out_indices[group_id, single_out] = (
-                        Int32(s_c0_gindex[single_out]) if single_valid else Int32(-1)
-                    )
-                    single_out += Int32(self.radix_threads)
-                _exit_thread()
-        if cutlass.const_expr(not self.merge_in_kernel):
-            if cutlass.const_expr(self.mxfp4 and self.ordered_output):
-                _mxfp4_order_output(
-                    out_indices,
-                    out_values,
-                    group_id,
-                    s_c0_gindex,
-                    s_c0_values,
-                    tx,
-                    carry_count,
-                    True,
-                    merge_state,
-                    0,
-                    self.output_position_capacity,
-                    self.vector_output_pairs,
-                    threads=self.radix_threads,
-                )
-                if (group_id == Int32(0)) & (tx == Int32(0)):
-                    merge_state[Int64(0)] = Int32(0)
-                    merge_state[Int64(1)] = Int32(0)
-            else:
-                i = Int32(tx)
-                while i < topk_static:
-                    is_valid = i < carry_count
-                    out_values[group_id, i] = (
-                        Float32(s_c0_values[i]) if is_valid else Float32(float("-inf"))
-                    )
-                    out_indices[group_id, i] = (
-                        Int32(s_c0_gindex[i]) if is_valid else Int32(-1)
-                    )
-                    i += Int32(self.radix_threads)
-        else:
-            if cutlass.const_expr(self.state_reset_pdl):
-                cute.arch.griddepcontrol_wait()
-            # ---- in-kernel cross-CTA merge: runtime-selected strategy ----
-            # All CTAs in a group share the row's live K length (seq_len, from
-            # metadata), so they pick the SAME arm with no extra barrier:
-            #   seq_len >  merge_threshold -> cooperative grid-barrier radix over
-            #     the SMEM carries (parallel; amortizes the barriers at long K);
-            #   seq_len <= merge_threshold -> serial last-CTA reduction over a
-            #     packed slab (no grid barriers; cheaper for few-row/short-K).
-            # Both arms index the per-group _COOP_STATE_WORDS state block via
-            # _fused_state_offset, so groups taking different arms never collide.
-            if cutlass.const_expr(self.mxfp4):
-                ctas_pg = Int32(self.ctas_per_group)
-            barrier_phase = Int32(0)
-            cap = Int32(self.pack_cap)
-            slab_base = Int64(group_id) * Int64(cap)
-            pack_v_row = cute.make_tensor(
-                pack_values.iterator + slab_base,
-                cute.make_layout((self.pack_cap,), stride=(1,)),
-            )
-            pack_i_row = cute.make_tensor(
-                pack_indices.iterator + slab_base,
-                cute.make_layout((self.pack_cap,), stride=(1,)),
-            )
-            # Pre-declare every variable assigned inside the dynamic arms below;
-            # cute forbids a None->typed transition inside a dynamic `if`.
-            i = Int32(0)
-            base = Int32(0)
-            off = Int32(0)
-            total = Int32(0)
-            key = Uint32(0)
-            mask = Uint32(0)
-            prefix = Uint32(0)
-            shift = Uint32(0)
-            pivot_bin = Int32(0)
-            count_gt = Int32(0)
-            digit = Int32(0)
-            bin_count = Int32(0)
-            winners = Int32(0)
-            remaining_k = Int32(0)
-            done = Int32(0)
-            local_gt = Int32(0)
-            local_eq = Int32(0)
-            gt_base = Int32(0)
-            eq_base = Int32(0)
-            pos = Int32(0)
-            c = Int32(0)
-            coop_possible = Int32(1 if self.coop_merge_possible else 0)
-            if cutlass.const_expr(
-                self.mxfp4 and self.mxfp4_merge_bits == 16 and self.coop_merge_possible
-            ):
-                last_departure = _mxfp4_onepass_merge(
-                    merge_state,
-                    group_id,
-                    cta_in_group,
-                    ctas_pg,
-                    tx,
-                    lane,
-                    warp_idx,
-                    s_c0_values,
-                    s_c0_gindex,
-                    carry_count,
-                    out_values,
-                    out_indices,
-                    s_hist0,
-                    coop_hist_addr,
-                    s_coop_scalars,
-                    s_coop_counters,
-                    coop_ctr_addr,
-                    self.mxfp4_histogram_fine_words,
-                    self.mxfp4_histogram_active_cap,
-                    self.mxfp4_histogram_count_bits,
-                    self.mxfp4_histogram_bitmap,
-                    k_page_base_addr,
-                    self.radix_threads,
-                )
-                if cutlass.const_expr(self.ordered_output):
-                    if last_departure:
+                            cute.arch.sync_threads()
+                            i = Int32(tx)
+                            while i < topk_static:
+                                s_c0_values[i] = Float32(s_c1_values[i])
+                                s_c0_gindex[i] = Int32(s_c1_gindex[i])
+                                i += Int32(self.radix_threads)
+                            cute.arch.sync_threads()
+                            carry_count = topk_static
+                if cutlass.const_expr(not self.merge_in_kernel):
+                    if cutlass.const_expr(self.mxfp4 and self.ordered_output):
                         _mxfp4_order_output(
                             out_indices,
                             out_values,
@@ -5169,432 +5216,626 @@ class DSAFusedIndexerKernel:
                             s_c0_gindex,
                             s_c0_values,
                             tx,
-                            Int32(512),
-                            False,
+                            carry_count,
+                            True,
                             merge_state,
                             0,
                             self.output_position_capacity,
                             self.vector_output_pairs,
                             threads=self.radix_threads,
                         )
-            elif (seq_len > Int32(self.merge_threshold)) & (coop_possible != Int32(0)):
-                # ---- cooperative grid-barrier radix merge ----
-                # MXFP4 refines the high sixteen BF16 key bits in two byte rounds.
-                # FP8 round 0 histograms the top 12 key bits of every candidate,
-                # round 1 the next 12 bits of the candidates matching the
-                # round-0 pivot, and round 2 the low byte of those matching
-                # the round-1 pivot. Each round accumulates the group's
-                # histogram into its own global buffer, so one grid barrier
-                # per round publishes it, and every CTA then reads the buffer
-                # back and derives the same pivot digit. The round-0 barrier
-                # also publishes the group's candidate total. Winners above
-                # the final pivot prefix and the tie fill at the prefix are
-                # placed through two group counters whose bases follow from
-                # the histogram, so no barrier separates them, and the
-                # refinement stops once the pivot bin holds exactly the
-                # remaining slots. The last CTA to leave zeroes the state
-                # block. The 4096-bin local histogram lives in the K ring,
-                # which is idle once scoring is done.
-                if tx == Int32(0):
-                    red_add_global_i32(
-                        _fused_state_ptr(
-                            merge_state, group_id, Int32(_FUSED_STATE_TOTAL)
-                        ),
-                        carry_count,
-                    )
-                cute.arch.cp_async_wait_group(0)
-                wide_hist_addr = k_page_base_addr
-                for hist_pass in cutlass.range_constexpr(1024 // self.radix_threads):
-                    st_shared_v4_u32(
-                        wide_hist_addr
-                        + (tx + Int32(hist_pass * self.radix_threads)) * Int32(16),
-                        Uint32(0),
-                        Uint32(0),
-                        Uint32(0),
-                        Uint32(0),
-                    )
-                if tx < Int32(_RADIX):
-                    s_hist0[tx] = Int32(0)
-                cute.arch.sync_threads()
-                if cutlass.const_expr(self.mxfp4):
-                    # BF16 scores are determined by the high sixteen ordered-key bits.
-                    barrier_phase = _coop_narrow_round(
-                        merge_state,
-                        group_id,
-                        _FUSED_COARSE0,
-                        s_c0_values,
-                        carry_count,
-                        Uint32(0),
-                        Uint32(0),
-                        coop_hist_addr,
-                        s_hist0,
-                        topk_static,
-                        barrier_phase,
-                        ctas_pg,
-                        tx,
-                        lane,
-                        warp_idx,
-                        s_coop_scalars,
-                        24,
-                        True,
-                        threads=self.radix_threads,
-                    )
-                else:
-                    barrier_phase = _coop_wide_round(
-                        merge_state,
-                        group_id,
-                        _FUSED_COARSE0,
-                        _FUSED_FINE0,
-                        s_c0_values,
-                        carry_count,
-                        Uint32(0),
-                        Uint32(0),
-                        20,
-                        wide_hist_addr,
-                        coop_hist_addr,
-                        s_hist0,
-                        topk_static,
-                        barrier_phase,
-                        ctas_pg,
-                        tx,
-                        lane,
-                        warp_idx,
-                        s_coop_scalars,
-                        True,
-                        threads=self.radix_threads,
-                    )
-                total = Int32(s_coop_scalars[3])
-                if total <= topk_static:
-                    # Every candidate survives: pack at an atomic base; CTA 0 pads.
-                    if tx == Int32(0):
-                        s_coop_counters[1] = atomic_add_global_i32(
-                            _fused_state_ptr(
-                                merge_state, group_id, Int32(_FUSED_STATE_OUTPUT)
-                            ),
-                            carry_count,
-                        )
-                    cute.arch.sync_threads()
-                    base = Int32(s_coop_counters[1])
-                    i = Int32(tx)
-                    while i < carry_count:
-                        out_values[group_id, base + i] = Float32(s_c0_values[i])
-                        out_indices[group_id, base + i] = Int32(s_c0_gindex[i])
-                        i += Int32(self.radix_threads)
-                    if cta_in_group == Int32(0):
-                        i = total + Int32(tx)
+                        if (group_id == Int32(0)) & (tx == Int32(0)):
+                            merge_state[Int64(0)] = Int32(0)
+                            merge_state[Int64(1)] = Int32(0)
+                    else:
+                        i = Int32(tx)
                         while i < topk_static:
-                            out_values[group_id, i] = Float32(float("-inf"))
-                            out_indices[group_id, i] = Int32(-1)
+                            is_valid = i < carry_count
+                            out_values[group_id, i] = (
+                                Float32(s_c0_values[i])
+                                if is_valid
+                                else Float32(float("-inf"))
+                            )
+                            out_indices[group_id, i] = (
+                                Int32(s_c0_gindex[i]) if is_valid else Int32(-1)
+                            )
                             i += Int32(self.radix_threads)
                 else:
-                    pivot_bin = Int32(s_coop_scalars[0])
-                    count_gt = Int32(s_coop_scalars[1])
-                    bin_count = Int32(s_coop_scalars[2])
-                    if cutlass.const_expr(self.mxfp4):
-                        prefix = Uint32(pivot_bin) << Uint32(24)
-                        mask = Uint32(0xFF000000)
-                    else:
-                        prefix = Uint32(pivot_bin) << Uint32(20)
-                        mask = Uint32(0xFFF00000)
-                    winners = count_gt
-                    remaining_k = topk_static - count_gt
-                    done = Int32(0)
-                    if bin_count == remaining_k:
-                        done = Int32(1)
-                    if done == Int32(0):
-                        if cutlass.const_expr(self.mxfp4):
-                            barrier_phase = _coop_narrow_round(
-                                merge_state,
-                                group_id,
-                                _FUSED_COARSE1,
-                                s_c0_values,
-                                carry_count,
-                                mask,
-                                prefix,
-                                coop_hist_addr,
-                                s_hist0,
-                                remaining_k,
-                                barrier_phase,
-                                ctas_pg,
-                                tx,
-                                lane,
-                                warp_idx,
-                                s_coop_scalars,
-                                16,
-                                threads=self.radix_threads,
-                            )
-                        else:
-                            barrier_phase = _coop_wide_round(
-                                merge_state,
-                                group_id,
-                                _FUSED_COARSE1,
-                                _FUSED_FINE1,
-                                s_c0_values,
-                                carry_count,
-                                mask,
-                                prefix,
-                                8,
-                                wide_hist_addr,
-                                coop_hist_addr,
-                                s_hist0,
-                                remaining_k,
-                                barrier_phase,
-                                ctas_pg,
-                                tx,
-                                lane,
-                                warp_idx,
-                                s_coop_scalars,
-                                False,
-                                threads=self.radix_threads,
-                            )
-                        pivot_bin = Int32(s_coop_scalars[0])
-                        count_gt = Int32(s_coop_scalars[1])
-                        bin_count = Int32(s_coop_scalars[2])
-                        if cutlass.const_expr(self.mxfp4):
-                            prefix = prefix | (Uint32(pivot_bin) << Uint32(16))
-                            mask = Uint32(0xFFFF0000)
-                            done = Int32(1)
-                        else:
-                            prefix = prefix | (Uint32(pivot_bin) << Uint32(8))
-                            mask = Uint32(0xFFFFFF00)
-                        winners = winners + count_gt
-                        remaining_k = remaining_k - count_gt
-                        if bin_count == remaining_k:
-                            done = Int32(1)
-                    if done == Int32(0):
-                        barrier_phase = _coop_narrow_round(
-                            merge_state,
-                            group_id,
-                            _FUSED_COARSE2,
-                            s_c0_values,
-                            carry_count,
-                            mask,
-                            prefix,
-                            coop_hist_addr,
-                            s_hist0,
-                            remaining_k,
-                            barrier_phase,
-                            ctas_pg,
-                            tx,
-                            lane,
-                            warp_idx,
-                            s_coop_scalars,
-                            threads=self.radix_threads,
-                        )
-                        pivot_bin = Int32(s_coop_scalars[0])
-                        count_gt = Int32(s_coop_scalars[1])
-                        bin_count = Int32(s_coop_scalars[2])
-                        prefix = prefix | Uint32(pivot_bin)
-                        mask = Uint32(0xFFFFFFFF)
-                        winners = winners + count_gt
-                        remaining_k = remaining_k - count_gt
-                    # Count this CTA's winners and pivot ties, then reserve
-                    # their group slots: winners fill [0, winners), ties fill
-                    # [winners, topk) in arrival order.
-                    if tx == Int32(0):
-                        s_coop_counters[0] = Int32(0)
-                        s_coop_counters[1] = Int32(0)
-                    cute.arch.sync_threads()
-                    i = Int32(tx)
-                    while i < carry_count:
-                        key = _convert_to_uint32(Float32(s_c0_values[i])) & mask
-                        if key > prefix:
-                            _smem_xadd(coop_ctr_addr, Int32(0), Int32(1))
-                        else:
-                            if key == prefix:
-                                _smem_xadd(coop_ctr_addr, Int32(1), Int32(1))
-                        i += Int32(self.radix_threads)
-                    cute.arch.sync_threads()
-                    if tx == Int32(0):
-                        local_gt = Int32(s_coop_counters[0])
-                        local_eq = Int32(s_coop_counters[1])
-                        # One 64-bit fetch-add reserves the winner slots (low
-                        # word) and the tie slots (high word).
-                        reserved = atomic_add_global_u64(
-                            _fused_state_ptr(
-                                merge_state, group_id, Int32(_FUSED_STATE_OUTPUT)
-                            ),
-                            Int64(local_gt) + (Int64(local_eq) << Int64(32)),
-                        )
-                        s_coop_scalars[0] = Uint32(
-                            (reserved & Int64(0xFFFFFFFF)).to(Int32)
-                        )
-                        s_coop_scalars[1] = Uint32(
-                            winners + (reserved >> Int64(32)).to(Int32)
-                        )
-                        s_coop_counters[0] = Int32(0)
-                        s_coop_counters[1] = Int32(0)
-                    cute.arch.sync_threads()
-                    gt_base = Int32(s_coop_scalars[0])
-                    eq_base = Int32(s_coop_scalars[1])
-                    i = Int32(tx)
-                    while i < carry_count:
-                        key = _convert_to_uint32(Float32(s_c0_values[i])) & mask
-                        if key > prefix:
-                            pos = gt_base + _smem_xadd(
-                                coop_ctr_addr, Int32(0), Int32(1)
-                            )
-                            out_values[group_id, pos] = Float32(s_c0_values[i])
-                            out_indices[group_id, pos] = Int32(s_c0_gindex[i])
-                        else:
-                            if key == prefix:
-                                pos = eq_base + _smem_xadd(
-                                    coop_ctr_addr, Int32(1), Int32(1)
+                    if cutlass.const_expr(not self.mxfp4):
+                        run_merge = ctas_pg != Int32(1)
+                        if not run_merge:
+                            single_out = Int32(tx)
+                            while single_out < topk_static:
+                                single_valid = single_out < carry_count
+                                out_values[group_id, single_out] = (
+                                    Float32(s_c0_values[single_out])
+                                    if single_valid
+                                    else Float32(float("-inf"))
                                 )
-                                if pos < topk_static:
-                                    out_values[group_id, pos] = Float32(s_c0_values[i])
-                                    out_indices[group_id, pos] = Int32(s_c0_gindex[i])
-                        i += Int32(self.radix_threads)
-                # Departure: once its output is placed, every CTA publishes
-                # that it is done with the group state, and the last one
-                # zeroes the whole block (round histograms and counters) so
-                # the next launch or graph replay starts clean. The fence
-                # orders this CTA's reservation and histogram traffic before
-                # its departure becomes visible, so the zeroing can never
-                # overtake a pending reservation.
-                cute.arch.sync_threads()
-                if tx == Int32(0):
-                    threadfence()
-                    s_relay[0] = atomic_add_global_i32(
-                        _fused_state_ptr(
-                            merge_state, group_id, Int32(_FUSED_STATE_CLEANUP)
-                        ),
-                        Int32(1),
-                    )
-                cute.arch.sync_threads()
-                if Int32(s_relay[0]) == (ctas_pg - Int32(1)):
-                    if cutlass.const_expr(self.mxfp4 and self.ordered_output):
-                        threadfence()
-                        _mxfp4_order_output(
-                            out_indices,
-                            out_values,
-                            group_id,
-                            s_c0_gindex,
-                            s_c0_values,
-                            tx,
-                            Int32(512),
-                            False,
-                            merge_state,
-                            _COOP_STATE_WORDS,
-                            self.output_position_capacity,
-                            self.vector_output_pairs,
-                            threads=self.radix_threads,
-                        )
+                                out_indices[group_id, single_out] = (
+                                    Int32(s_c0_gindex[single_out])
+                                    if single_valid
+                                    else Int32(-1)
+                                )
+                                single_out += Int32(self.radix_threads)
                     else:
-                        i = Int32(tx)
-                        while i < Int32(_COOP_STATE_WORDS):
-                            merge_state[_fused_state_offset(group_id, i)] = Int32(0)
-                            i += Int32(self.radix_threads)
-            else:
-                # ---- in-kernel cross-CTA merge (relay) ----
-                # Each CTA atomically packs its carry_count REAL candidates into the
-                # per-group global slab; the last-arriving CTA radix-selects the final
-                # top-k over the packed reals and writes the row (no host merge launch).
-                # 1. reserve a contiguous slab slot for this CTA's real candidates.
-                #    woff/arrival live in this group's coop-state block (via
-                #    _FUSED_STATE_OUTPUT / _FUSED_STATE_ARRIVAL), so a group on
-                #    this arm never collides with a sibling group on the coop arm.
-                if cutlass.const_expr(
-                    self.mxfp4
-                    and not self.coop_merge_possible
-                    and self.mxfp4_serial_state_words == 2
-                ):
-                    output_offset = Int64(group_id) * Int64(2)
-                    arrival_offset = output_offset + Int64(1)
-                else:
-                    output_offset = _fused_state_offset(
-                        group_id, Int32(_FUSED_STATE_OUTPUT)
+                        run_merge = True
+                    # Pre-declare every variable assigned inside the dynamic merge
+                    # arms before `if run_merge:` so CuTe DSL sees stable types on
+                    # both sides of the dynamic `if` (single-CTA vs cross-CTA merge).
+                    barrier_phase = Int32(0)
+                    cap = Int32(self.pack_cap)
+                    slab_base = Int64(group_id) * Int64(cap)
+                    pack_v_row = cute.make_tensor(
+                        pack_values.iterator + slab_base,
+                        cute.make_layout((self.pack_cap,), stride=(1,)),
                     )
-                    arrival_offset = _fused_state_offset(
-                        group_id, Int32(_FUSED_STATE_ARRIVAL)
+                    pack_i_row = cute.make_tensor(
+                        pack_indices.iterator + slab_base,
+                        cute.make_layout((self.pack_cap,), stride=(1,)),
                     )
-                if tx == Int32(0):
-                    woff_ptr = get_ptr_as_int64(merge_state, output_offset)
-                    s_relay[0] = atomic_add_global_i32(woff_ptr, carry_count)
-                cute.arch.sync_threads()
-                off = Int32(s_relay[0])
-                # 2. publish carry0[0:carry_count] into slab[slab_base+off : +count]
-                i = Int32(tx)
-                while i < carry_count:
-                    pack_values[slab_base + off + i] = Float32(s_c0_values[i])
-                    pack_indices[slab_base + off + i] = Int32(s_c0_gindex[i])
-                    i += Int32(self.radix_threads)
-                cute.arch.sync_threads()
-                # 3. release the writes, then bump arrival; old==ctas-1 => I am last
-                if tx == Int32(0):
-                    threadfence()
-                    arr_ptr = get_ptr_as_int64(merge_state, arrival_offset)
-                    s_relay[1] = atomic_add_global_i32(arr_ptr, Int32(1))
-                cute.arch.sync_threads()
-                if Int32(s_relay[1]) == (ctas_pg - Int32(1)):
-                    threadfence()  # acquire: observe every producer's packed writes
-                    total = ld_global_acquire_i32(
-                        get_ptr_as_int64(merge_state, output_offset)
-                    )
-                    if total > topk_static:
-                        _fused_radix_select(
-                            pack_v_row,
-                            pack_i_row,
-                            s_c1_values,
-                            s_c1_gindex,
-                            total,
-                            topk_static,
-                            self.cands,
-                            tx,
-                            s_hist0,
-                            s_hist1,
-                            s_out,
-                            s_cand0,
-                            s_cand1,
-                            h0,
-                            ctr,
-                            thr,
-                            ni0,
-                            ni1,
-                            lr,
-                            threads=self.radix_threads,
-                        )
-                        cute.arch.sync_threads()
-                        i = Int32(tx)
-                        while i < topk_static:
-                            out_values[group_id, i] = Float32(s_c1_values[i])
-                            out_indices[group_id, i] = Int32(s_c1_gindex[i])
-                            i += Int32(self.radix_threads)
-                    else:
-                        i = Int32(tx)
-                        while i < topk_static:
-                            if i < total:
-                                out_values[group_id, i] = Float32(pack_v_row[i])
-                                out_indices[group_id, i] = Int32(pack_i_row[i])
+                    i = Int32(0)
+                    base = Int32(0)
+                    off = Int32(0)
+                    total = Int32(0)
+                    key = Uint32(0)
+                    mask = Uint32(0)
+                    prefix = Uint32(0)
+                    shift = Uint32(0)
+                    pivot_bin = Int32(0)
+                    count_gt = Int32(0)
+                    digit = Int32(0)
+                    bin_count = Int32(0)
+                    winners = Int32(0)
+                    remaining_k = Int32(0)
+                    done = Int32(0)
+                    local_gt = Int32(0)
+                    local_eq = Int32(0)
+                    gt_base = Int32(0)
+                    eq_base = Int32(0)
+                    pos = Int32(0)
+                    c = Int32(0)
+                    coop_possible = Int32(1 if self.coop_merge_possible else 0)
+                    if run_merge:
+                        if cutlass.const_expr(self.state_reset_pdl):
+                            cute.arch.griddepcontrol_wait()
+                        # ---- in-kernel cross-CTA merge: runtime-selected strategy ----
+                        # All CTAs in a group share the row's live K length (seq_len, from
+                        # metadata), so they pick the SAME arm with no extra barrier:
+                        #   seq_len >  merge_threshold -> cooperative grid-barrier radix over
+                        #     the SMEM carries (parallel; amortizes the barriers at long K);
+                        #   seq_len <= merge_threshold -> serial last-CTA reduction over a
+                        #     packed slab (no grid barriers; cheaper for few-row/short-K).
+                        # Both arms index the per-group _COOP_STATE_WORDS state block via
+                        # _fused_state_offset, so groups taking different arms never collide.
+                        if cutlass.const_expr(
+                            self.mxfp4
+                            and self.mxfp4_merge_bits == 16
+                            and self.coop_merge_possible
+                        ):
+                            last_departure = _mxfp4_onepass_merge(
+                                merge_state,
+                                group_id,
+                                cta_in_group,
+                                ctas_pg,
+                                tx,
+                                lane,
+                                warp_idx,
+                                s_c0_values,
+                                s_c0_gindex,
+                                carry_count,
+                                out_values,
+                                out_indices,
+                                s_hist0,
+                                coop_hist_addr,
+                                s_coop_scalars,
+                                s_coop_counters,
+                                coop_ctr_addr,
+                                self.mxfp4_histogram_fine_words,
+                                self.mxfp4_histogram_active_cap,
+                                self.mxfp4_histogram_count_bits,
+                                self.mxfp4_histogram_bitmap,
+                                k_page_base_addr,
+                                self.radix_threads,
+                            )
+                            if cutlass.const_expr(self.ordered_output):
+                                if last_departure:
+                                    _mxfp4_order_output(
+                                        out_indices,
+                                        out_values,
+                                        group_id,
+                                        s_c0_gindex,
+                                        s_c0_values,
+                                        tx,
+                                        Int32(512),
+                                        False,
+                                        merge_state,
+                                        0,
+                                        self.output_position_capacity,
+                                        self.vector_output_pairs,
+                                        threads=self.radix_threads,
+                                    )
+                        elif (seq_len > Int32(self.merge_threshold)) & (
+                            coop_possible != Int32(0)
+                        ):
+                            # ---- cooperative grid-barrier radix merge ----
+                            # MXFP4 refines the high sixteen BF16 key bits in two byte rounds.
+                            # FP8 round 0 histograms the top 12 key bits of every candidate,
+                            # round 1 the next 12 bits of the candidates matching the
+                            # round-0 pivot, and round 2 the low byte of those matching
+                            # the round-1 pivot. Each round accumulates the group's
+                            # histogram into its own global buffer, so one grid barrier
+                            # per round publishes it, and every CTA then reads the buffer
+                            # back and derives the same pivot digit. The round-0 barrier
+                            # also publishes the group's candidate total. Winners above
+                            # the final pivot prefix and the tie fill at the prefix are
+                            # placed through two group counters whose bases follow from
+                            # the histogram, so no barrier separates them, and the
+                            # refinement stops once the pivot bin holds exactly the
+                            # remaining slots. The last CTA to leave zeroes the state
+                            # block. The 4096-bin local histogram lives in the K ring,
+                            # which is idle once scoring is done.
+                            if tx == Int32(0):
+                                red_add_global_i32(
+                                    _fused_state_ptr(
+                                        merge_state, group_id, Int32(_FUSED_STATE_TOTAL)
+                                    ),
+                                    carry_count,
+                                )
+                            cute.arch.cp_async_wait_group(0)
+                            wide_hist_addr = k_page_base_addr
+                            for hist_pass in cutlass.range_constexpr(
+                                1024 // self.radix_threads
+                            ):
+                                st_shared_v4_u32(
+                                    wide_hist_addr
+                                    + (tx + Int32(hist_pass * self.radix_threads))
+                                    * Int32(16),
+                                    Uint32(0),
+                                    Uint32(0),
+                                    Uint32(0),
+                                    Uint32(0),
+                                )
+                            if tx < Int32(_RADIX):
+                                s_hist0[tx] = Int32(0)
+                            cute.arch.sync_threads()
+                            if cutlass.const_expr(self.mxfp4):
+                                # BF16 scores are determined by the high sixteen ordered-key bits.
+                                barrier_phase = _coop_narrow_round(
+                                    merge_state,
+                                    group_id,
+                                    _FUSED_COARSE0,
+                                    s_c0_values,
+                                    carry_count,
+                                    Uint32(0),
+                                    Uint32(0),
+                                    coop_hist_addr,
+                                    s_hist0,
+                                    topk_static,
+                                    barrier_phase,
+                                    ctas_pg,
+                                    tx,
+                                    lane,
+                                    warp_idx,
+                                    s_coop_scalars,
+                                    24,
+                                    True,
+                                    threads=self.radix_threads,
+                                )
                             else:
-                                out_values[group_id, i] = Float32(float("-inf"))
-                                out_indices[group_id, i] = Int32(-1)
-                            i += Int32(self.radix_threads)
-                    if cutlass.const_expr(self.mxfp4 and self.ordered_output):
-                        cute.arch.sync_threads()
-                        _mxfp4_order_output(
-                            out_indices,
-                            out_values,
-                            group_id,
-                            s_c0_gindex,
-                            s_c0_values,
-                            tx,
-                            Int32(512),
-                            False,
-                            merge_state,
-                            0
-                            if self.mxfp4_serial_state_words == 2
-                            and not self.coop_merge_possible
-                            else _COOP_STATE_WORDS,
-                            self.output_position_capacity,
-                            self.vector_output_pairs,
-                            threads=self.radix_threads,
-                        )
-                    # reset the group's counters so the next launch / graph replay starts clean
-                    cute.arch.sync_threads()
-                    if tx == Int32(0):
-                        merge_state[output_offset] = Int32(0)
-                        merge_state[arrival_offset] = Int32(0)
+                                barrier_phase = _coop_wide_round(
+                                    merge_state,
+                                    group_id,
+                                    _FUSED_COARSE0,
+                                    _FUSED_FINE0,
+                                    s_c0_values,
+                                    carry_count,
+                                    Uint32(0),
+                                    Uint32(0),
+                                    20,
+                                    wide_hist_addr,
+                                    coop_hist_addr,
+                                    s_hist0,
+                                    topk_static,
+                                    barrier_phase,
+                                    ctas_pg,
+                                    tx,
+                                    lane,
+                                    warp_idx,
+                                    s_coop_scalars,
+                                    True,
+                                    threads=self.radix_threads,
+                                )
+                            total = Int32(s_coop_scalars[3])
+                            if total <= topk_static:
+                                # Every candidate survives: pack at an atomic base; CTA 0 pads.
+                                if tx == Int32(0):
+                                    s_coop_counters[1] = atomic_add_global_i32(
+                                        _fused_state_ptr(
+                                            merge_state,
+                                            group_id,
+                                            Int32(_FUSED_STATE_OUTPUT),
+                                        ),
+                                        carry_count,
+                                    )
+                                cute.arch.sync_threads()
+                                base = Int32(s_coop_counters[1])
+                                i = Int32(tx)
+                                while i < carry_count:
+                                    out_values[group_id, base + i] = Float32(
+                                        s_c0_values[i]
+                                    )
+                                    out_indices[group_id, base + i] = Int32(
+                                        s_c0_gindex[i]
+                                    )
+                                    i += Int32(self.radix_threads)
+                                if cta_in_group == Int32(0):
+                                    i = total + Int32(tx)
+                                    while i < topk_static:
+                                        out_values[group_id, i] = Float32(float("-inf"))
+                                        out_indices[group_id, i] = Int32(-1)
+                                        i += Int32(self.radix_threads)
+                            else:
+                                pivot_bin = Int32(s_coop_scalars[0])
+                                count_gt = Int32(s_coop_scalars[1])
+                                bin_count = Int32(s_coop_scalars[2])
+                                if cutlass.const_expr(self.mxfp4):
+                                    prefix = Uint32(pivot_bin) << Uint32(24)
+                                    mask = Uint32(0xFF000000)
+                                else:
+                                    prefix = Uint32(pivot_bin) << Uint32(20)
+                                    mask = Uint32(0xFFF00000)
+                                winners = count_gt
+                                remaining_k = topk_static - count_gt
+                                done = Int32(0)
+                                if bin_count == remaining_k:
+                                    done = Int32(1)
+                                if done == Int32(0):
+                                    if cutlass.const_expr(self.mxfp4):
+                                        barrier_phase = _coop_narrow_round(
+                                            merge_state,
+                                            group_id,
+                                            _FUSED_COARSE1,
+                                            s_c0_values,
+                                            carry_count,
+                                            mask,
+                                            prefix,
+                                            coop_hist_addr,
+                                            s_hist0,
+                                            remaining_k,
+                                            barrier_phase,
+                                            ctas_pg,
+                                            tx,
+                                            lane,
+                                            warp_idx,
+                                            s_coop_scalars,
+                                            16,
+                                            threads=self.radix_threads,
+                                        )
+                                    else:
+                                        barrier_phase = _coop_wide_round(
+                                            merge_state,
+                                            group_id,
+                                            _FUSED_COARSE1,
+                                            _FUSED_FINE1,
+                                            s_c0_values,
+                                            carry_count,
+                                            mask,
+                                            prefix,
+                                            8,
+                                            wide_hist_addr,
+                                            coop_hist_addr,
+                                            s_hist0,
+                                            remaining_k,
+                                            barrier_phase,
+                                            ctas_pg,
+                                            tx,
+                                            lane,
+                                            warp_idx,
+                                            s_coop_scalars,
+                                            False,
+                                            threads=self.radix_threads,
+                                        )
+                                    pivot_bin = Int32(s_coop_scalars[0])
+                                    count_gt = Int32(s_coop_scalars[1])
+                                    bin_count = Int32(s_coop_scalars[2])
+                                    if cutlass.const_expr(self.mxfp4):
+                                        prefix = prefix | (
+                                            Uint32(pivot_bin) << Uint32(16)
+                                        )
+                                        mask = Uint32(0xFFFF0000)
+                                        done = Int32(1)
+                                    else:
+                                        prefix = prefix | (
+                                            Uint32(pivot_bin) << Uint32(8)
+                                        )
+                                        mask = Uint32(0xFFFFFF00)
+                                    winners = winners + count_gt
+                                    remaining_k = remaining_k - count_gt
+                                    if bin_count == remaining_k:
+                                        done = Int32(1)
+                                if done == Int32(0):
+                                    barrier_phase = _coop_narrow_round(
+                                        merge_state,
+                                        group_id,
+                                        _FUSED_COARSE2,
+                                        s_c0_values,
+                                        carry_count,
+                                        mask,
+                                        prefix,
+                                        coop_hist_addr,
+                                        s_hist0,
+                                        remaining_k,
+                                        barrier_phase,
+                                        ctas_pg,
+                                        tx,
+                                        lane,
+                                        warp_idx,
+                                        s_coop_scalars,
+                                        threads=self.radix_threads,
+                                    )
+                                    pivot_bin = Int32(s_coop_scalars[0])
+                                    count_gt = Int32(s_coop_scalars[1])
+                                    bin_count = Int32(s_coop_scalars[2])
+                                    prefix = prefix | Uint32(pivot_bin)
+                                    mask = Uint32(0xFFFFFFFF)
+                                    winners = winners + count_gt
+                                    remaining_k = remaining_k - count_gt
+                                # Count this CTA's winners and pivot ties, then reserve
+                                # their group slots: winners fill [0, winners), ties fill
+                                # [winners, topk) in arrival order.
+                                if tx == Int32(0):
+                                    s_coop_counters[0] = Int32(0)
+                                    s_coop_counters[1] = Int32(0)
+                                cute.arch.sync_threads()
+                                i = Int32(tx)
+                                while i < carry_count:
+                                    key = (
+                                        _convert_to_uint32(Float32(s_c0_values[i]))
+                                        & mask
+                                    )
+                                    if key > prefix:
+                                        _smem_xadd(coop_ctr_addr, Int32(0), Int32(1))
+                                    else:
+                                        if key == prefix:
+                                            _smem_xadd(
+                                                coop_ctr_addr, Int32(1), Int32(1)
+                                            )
+                                    i += Int32(self.radix_threads)
+                                cute.arch.sync_threads()
+                                if tx == Int32(0):
+                                    local_gt = Int32(s_coop_counters[0])
+                                    local_eq = Int32(s_coop_counters[1])
+                                    # One 64-bit fetch-add reserves the winner slots (low
+                                    # word) and the tie slots (high word).
+                                    reserved = atomic_add_global_u64(
+                                        _fused_state_ptr(
+                                            merge_state,
+                                            group_id,
+                                            Int32(_FUSED_STATE_OUTPUT),
+                                        ),
+                                        Int64(local_gt)
+                                        + (Int64(local_eq) << Int64(32)),
+                                    )
+                                    s_coop_scalars[0] = Uint32(
+                                        (reserved & Int64(0xFFFFFFFF)).to(Int32)
+                                    )
+                                    s_coop_scalars[1] = Uint32(
+                                        winners + (reserved >> Int64(32)).to(Int32)
+                                    )
+                                    s_coop_counters[0] = Int32(0)
+                                    s_coop_counters[1] = Int32(0)
+                                cute.arch.sync_threads()
+                                gt_base = Int32(s_coop_scalars[0])
+                                eq_base = Int32(s_coop_scalars[1])
+                                i = Int32(tx)
+                                while i < carry_count:
+                                    key = (
+                                        _convert_to_uint32(Float32(s_c0_values[i]))
+                                        & mask
+                                    )
+                                    if key > prefix:
+                                        pos = gt_base + _smem_xadd(
+                                            coop_ctr_addr, Int32(0), Int32(1)
+                                        )
+                                        out_values[group_id, pos] = Float32(
+                                            s_c0_values[i]
+                                        )
+                                        out_indices[group_id, pos] = Int32(
+                                            s_c0_gindex[i]
+                                        )
+                                    else:
+                                        if key == prefix:
+                                            pos = eq_base + _smem_xadd(
+                                                coop_ctr_addr, Int32(1), Int32(1)
+                                            )
+                                            if pos < topk_static:
+                                                out_values[group_id, pos] = Float32(
+                                                    s_c0_values[i]
+                                                )
+                                                out_indices[group_id, pos] = Int32(
+                                                    s_c0_gindex[i]
+                                                )
+                                    i += Int32(self.radix_threads)
+                            # Departure: once its output is placed, every CTA publishes
+                            # that it is done with the group state, and the last one
+                            # zeroes the whole block (round histograms and counters) so
+                            # the next launch or graph replay starts clean. The fence
+                            # orders this CTA's reservation and histogram traffic before
+                            # its departure becomes visible, so the zeroing can never
+                            # overtake a pending reservation.
+                            cute.arch.sync_threads()
+                            if tx == Int32(0):
+                                threadfence()
+                                s_relay[0] = atomic_add_global_i32(
+                                    _fused_state_ptr(
+                                        merge_state,
+                                        group_id,
+                                        Int32(_FUSED_STATE_CLEANUP),
+                                    ),
+                                    Int32(1),
+                                )
+                            cute.arch.sync_threads()
+                            if Int32(s_relay[0]) == (ctas_pg - Int32(1)):
+                                if cutlass.const_expr(
+                                    self.mxfp4 and self.ordered_output
+                                ):
+                                    threadfence()
+                                    _mxfp4_order_output(
+                                        out_indices,
+                                        out_values,
+                                        group_id,
+                                        s_c0_gindex,
+                                        s_c0_values,
+                                        tx,
+                                        Int32(512),
+                                        False,
+                                        merge_state,
+                                        _COOP_STATE_WORDS,
+                                        self.output_position_capacity,
+                                        self.vector_output_pairs,
+                                        threads=self.radix_threads,
+                                    )
+                                else:
+                                    i = Int32(tx)
+                                    while i < Int32(_COOP_STATE_WORDS):
+                                        merge_state[
+                                            _fused_state_offset(group_id, i)
+                                        ] = Int32(0)
+                                        i += Int32(self.radix_threads)
+                        else:
+                            # ---- in-kernel cross-CTA merge (relay) ----
+                            # Each CTA atomically packs its carry_count REAL candidates into the
+                            # per-group global slab; the last-arriving CTA radix-selects the final
+                            # top-k over the packed reals and writes the row (no host merge launch).
+                            # 1. reserve a contiguous slab slot for this CTA's real candidates.
+                            #    woff/arrival live in this group's coop-state block (via
+                            #    _FUSED_STATE_OUTPUT / _FUSED_STATE_ARRIVAL), so a group on
+                            #    this arm never collides with a sibling group on the coop arm.
+                            if cutlass.const_expr(
+                                self.mxfp4
+                                and not self.coop_merge_possible
+                                and self.mxfp4_serial_state_words == 2
+                            ):
+                                output_offset = Int64(group_id) * Int64(2)
+                                arrival_offset = output_offset + Int64(1)
+                            else:
+                                output_offset = _fused_state_offset(
+                                    group_id, Int32(_FUSED_STATE_OUTPUT)
+                                )
+                                arrival_offset = _fused_state_offset(
+                                    group_id, Int32(_FUSED_STATE_ARRIVAL)
+                                )
+                            if tx == Int32(0):
+                                woff_ptr = get_ptr_as_int64(merge_state, output_offset)
+                                s_relay[0] = atomic_add_global_i32(
+                                    woff_ptr, carry_count
+                                )
+                            cute.arch.sync_threads()
+                            off = Int32(s_relay[0])
+                            # 2. publish carry0[0:carry_count] into slab[slab_base+off : +count]
+                            i = Int32(tx)
+                            while i < carry_count:
+                                pack_values[slab_base + off + i] = Float32(
+                                    s_c0_values[i]
+                                )
+                                pack_indices[slab_base + off + i] = Int32(
+                                    s_c0_gindex[i]
+                                )
+                                i += Int32(self.radix_threads)
+                            cute.arch.sync_threads()
+                            # 3. release the writes, then bump arrival; old==ctas-1 => I am last
+                            if tx == Int32(0):
+                                threadfence()
+                                arr_ptr = get_ptr_as_int64(merge_state, arrival_offset)
+                                s_relay[1] = atomic_add_global_i32(arr_ptr, Int32(1))
+                            cute.arch.sync_threads()
+                            if Int32(s_relay[1]) == (ctas_pg - Int32(1)):
+                                threadfence()  # acquire: observe every producer's packed writes
+                                total = ld_global_acquire_i32(
+                                    get_ptr_as_int64(merge_state, output_offset)
+                                )
+                                if total > topk_static:
+                                    _fused_radix_select(
+                                        pack_v_row,
+                                        pack_i_row,
+                                        s_c1_values,
+                                        s_c1_gindex,
+                                        total,
+                                        topk_static,
+                                        self.cands,
+                                        tx,
+                                        s_hist0,
+                                        s_hist1,
+                                        s_out,
+                                        s_cand0,
+                                        s_cand1,
+                                        h0,
+                                        ctr,
+                                        thr,
+                                        ni0,
+                                        ni1,
+                                        lr,
+                                        threads=self.radix_threads,
+                                    )
+                                    cute.arch.sync_threads()
+                                    i = Int32(tx)
+                                    while i < topk_static:
+                                        out_values[group_id, i] = Float32(
+                                            s_c1_values[i]
+                                        )
+                                        out_indices[group_id, i] = Int32(s_c1_gindex[i])
+                                        i += Int32(self.radix_threads)
+                                else:
+                                    i = Int32(tx)
+                                    while i < topk_static:
+                                        out_val = Float32(float("-inf"))
+                                        out_idx = Int32(-1)
+                                        if i < total:
+                                            out_val = Float32(pack_v_row[i])
+                                            out_idx = Int32(pack_i_row[i])
+                                        out_values[group_id, i] = out_val
+                                        out_indices[group_id, i] = out_idx
+                                        i += Int32(self.radix_threads)
+                                if cutlass.const_expr(
+                                    self.mxfp4 and self.ordered_output
+                                ):
+                                    cute.arch.sync_warp()
+                                    cute.arch.sync_threads()
+                                    _mxfp4_order_output(
+                                        out_indices,
+                                        out_values,
+                                        group_id,
+                                        s_c0_gindex,
+                                        s_c0_values,
+                                        tx,
+                                        Int32(512),
+                                        False,
+                                        merge_state,
+                                        0
+                                        if self.mxfp4_serial_state_words == 2
+                                        and not self.coop_merge_possible
+                                        else _COOP_STATE_WORDS,
+                                        self.output_position_capacity,
+                                        self.vector_output_pairs,
+                                        threads=self.radix_threads,
+                                    )
+                                # Reconverge warps after the total <= topk tail before resetting
+                                # the group's counters so the next launch / graph replay starts clean.
+                                cute.arch.sync_warp()
+                                cute.arch.sync_threads()
+                                if tx == Int32(0):
+                                    merge_state[output_offset] = Int32(0)
+                                    merge_state[arrival_offset] = Int32(0)
+            group_id += row_stride
+            if group_id < num_rows:
+                if cutlass.const_expr(
+                    self.kv_layout == KV_LAYOUT_PAGED
+                    and not self.mxfp4
+                    and not self.direct_k_score
+                ):
+                    cute.arch.cp_async_wait_group(0)
+                cute.arch.sync_threads()
 
 
 @lru_cache(maxsize=64)
@@ -5659,6 +5900,10 @@ def _launch_fused(kernel, cute_args, key_tensors, policy, *, launcher=None):
     supplies the already-resolved launcher; this branch must never consult the
     compiler cache during serving replay.
     """
+    if launcher is not None:
+        from b12x._lib.compiler import run_compiled
+
+        return run_compiled(launcher, cute_args)
     # The variant string names the traced kernel body: the direct-K score
     # path and the cross-CTA merge arm (cooperative grid barrier, or the
     # serial last-CTA arm for a group that oversubscribes the SMs, see
@@ -5670,25 +5915,21 @@ def _launch_fused(kernel, cute_args, key_tensors, policy, *, launcher=None):
         # so this keeps its historical key. The suffix keeps the key honest (no trace
         # collision) if a <16-SM device ever oversubscribes a direct-K build.
         variant = (
-            "fused_indexer_v14_deferred_sync_directk64"
+            "fused_indexer_v15_deferred_sync_directk64"
             if kernel.coop_co_resident
-            else "fused_indexer_v14_deferred_sync_directk64_oversub_serial"
+            else "fused_indexer_v15_deferred_sync_directk64_oversub_serial"
         )
     elif kernel.coop_co_resident:
-        variant = "fused_indexer_v14_deferred_sync_coop"
+        variant = "fused_indexer_v15_deferred_sync_coop"
     else:
-        variant = "fused_indexer_v14_deferred_sync_oversub_serial"
+        variant = "fused_indexer_v15_deferred_sync_oversub_serial"
     cache_key = tuple(_fused_indexer_tensor_key(name, t) for name, t in key_tensors) + (
         (variant,) + tuple(policy),
     )
     labels = tuple(name for name, _ in key_tensors) + ("policy",)
     compile_spec = KernelCompileSpec.from_key(
-        "attention.indexer.fused_indexer", 1, cache_key, labels=labels
+        "attention.indexer.fused_indexer", 2, cache_key, labels=labels
     )
-    if launcher is not None:
-        from b12x._lib.compiler import run_compiled
-
-        return run_compiled(launcher, cute_args)
     return b12x_launch(
         kernel,
         compile_spec=compile_spec,
@@ -5775,6 +6016,8 @@ def run_fused_paged_indexer(
     merge_state: torch.Tensor | None = None,
     merge_state_preinitialized: bool = False,
     output_physical_slots: bool = False,
+    reserve_sms: int = 0,
+    available_sms: int | None = None,
     launcher=None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Paged fused indexer. ctas_per_group>1 splits the row's K across cooperating CTAs.
@@ -5798,19 +6041,41 @@ def run_fused_paged_indexer(
     rows = int(q_bytes.shape[0])
     dev = q_bytes.device
     max_pages = int(real_page_table.shape[1])
-    if ctas_per_group is None:
-        ctas_per_group = _resolve_default_ctas_per_group(
-            num_rows=rows,
-            max_pages=max_pages,
-            device=dev,
+    prepared_replay = (
+        launcher is not None
+        and ctas_per_group is not None
+        and merge_threshold is not None
+    )
+    if prepared_replay:
+        num_sms = 0
+        ctas_per_group = max(1, int(ctas_per_group))
+    else:
+        num_sms = (
+            effective_cooperative_sms(dev, reserve_sms, available_sms=available_sms)
+            if dev.type == "cuda"
+            else 1
         )
-    ctas_per_group = max(1, int(ctas_per_group))
-    if merge_threshold is None:
-        merge_threshold = _resolve_default_merge_threshold(
-            ctas_per_group=ctas_per_group,
-            num_heads=int(num_heads),
-            topk=int(topk),
-        )
+        if ctas_per_group is None:
+            ctas_per_group = _resolve_default_ctas_per_group(
+                num_rows=rows,
+                max_pages=max_pages,
+                device=dev,
+                reserve_sms=reserve_sms,
+                available_sms=available_sms,
+            )
+        ctas_per_group = max(1, int(ctas_per_group))
+        if merge_threshold is None:
+            merge_threshold = _resolve_default_merge_threshold(
+                ctas_per_group=ctas_per_group,
+                num_heads=int(num_heads),
+                topk=int(topk),
+            )
+        if (
+            dev.type == "cuda"
+            and ctas_per_group > 1
+            and rows * ctas_per_group > num_sms
+        ):
+            merge_threshold = _FORCE_LAST_CTA
 
     out_i = (
         torch.empty((rows, topk), dtype=torch.int32, device=dev)
@@ -5825,7 +6090,9 @@ def run_fused_paged_indexer(
     if pack_values is not None and pack_indices is not None and merge_state is not None:
         # Workspace-owned fixed-capacity scratch. Capacity is validated against
         # fused_indexer_scratch_capacity by the workspace at allocation time.
-        pack_need = rows * ctas_per_group * int(topk)
+        # Single-CTA groups disable in-kernel cross-CTA merge and never touch
+        # pack_values/pack_indices (matching _alloc_merge_scratch's 1-element dummy).
+        pack_need = 1 if ctas_per_group <= 1 else rows * ctas_per_group * int(topk)
         state_need = rows * _COOP_STATE_WORDS
         if pack_values.numel() < pack_need or pack_indices.numel() < pack_need:
             raise ValueError(
@@ -5845,28 +6112,6 @@ def run_fused_paged_indexer(
             state.zero_()
     else:
         pack_v, pack_i, state = _alloc_merge_scratch(rows, topk, ctas_per_group, dev)
-    # Real dim-0 byte stride of the K-quant tensor: the packed paged cache interleaves
-    # per-page scales (stride 8448), a plain [pages,64,128] view is contiguous (8192).
-    # The wide g2s load must use this, not a hardcoded stride, to read the right page.
-    k_quant_page_stride = int(k_quant_bytes.stride(0))
-    k_scales_row_stride = int(k_scales.stride(0))
-    vectorized_q_load = _can_vectorize_q_load(q_bytes)
-    q_row_stride_bytes = int(q_bytes.stride(0)) if vectorized_q_load else 0
-    num_sms = torch.cuda.get_device_properties(dev).multi_processor_count
-    kernel = _build_fused_indexer_kernel(
-        KV_LAYOUT_PAGED,
-        int(num_heads),
-        int(topk),
-        bool(output_physical_slots),
-        ctas_per_group,
-        num_sms=int(num_sms),
-        merge_threshold=int(merge_threshold),
-        k_quant_page_stride=k_quant_page_stride,
-        k_scales_row_stride=k_scales_row_stride,
-        max_seq_capacity=max_pages * _PAGE_SIZE,
-        vectorized_q_load=vectorized_q_load,
-        q_row_stride_bytes=q_row_stride_bytes,
-    )
     # k_start/k_end are constexpr-dead in the PAGED kernel. Reuse the existing
     # int32 row metadata instead of capturing a pointless zero-fill kernel.
     unused_k_bounds = seqlens
@@ -5885,6 +6130,30 @@ def run_fused_paged_indexer(
         _to_kernel_tensor(pack_i, cutlass.Int32, assumed_align=4),
         _to_kernel_tensor(state, cutlass.Int32, assumed_align=4),
         current_cuda_stream(),
+    )
+    if launcher is not None:
+        _launch_fused(None, args, (), (), launcher=launcher)
+        return out_i, out_v
+    # Real dim-0 byte stride of the K-quant tensor: the packed paged cache interleaves
+    # per-page scales (stride 8448), a plain [pages,64,128] view is contiguous (8192).
+    # The wide g2s load must use this, not a hardcoded stride, to read the right page.
+    k_quant_page_stride = int(k_quant_bytes.stride(0))
+    k_scales_row_stride = int(k_scales.stride(0))
+    vectorized_q_load = _can_vectorize_q_load(q_bytes)
+    q_row_stride_bytes = int(q_bytes.stride(0)) if vectorized_q_load else 0
+    kernel = _build_fused_indexer_kernel(
+        KV_LAYOUT_PAGED,
+        int(num_heads),
+        int(topk),
+        bool(output_physical_slots),
+        ctas_per_group,
+        num_sms=int(num_sms),
+        merge_threshold=int(merge_threshold),
+        k_quant_page_stride=k_quant_page_stride,
+        k_scales_row_stride=k_scales_row_stride,
+        max_seq_capacity=max_pages * _PAGE_SIZE,
+        vectorized_q_load=vectorized_q_load,
+        q_row_stride_bytes=q_row_stride_bytes,
     )
     key_tensors = [
         ("q", q_bytes),
@@ -5918,7 +6187,6 @@ def run_fused_paged_indexer(
             bool(vectorized_q_load),
             q_row_stride_bytes,
         ),
-        launcher=launcher,
     )
     return out_i, out_v
 

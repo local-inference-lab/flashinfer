@@ -35,14 +35,14 @@ from cutlass.cute.runtime import from_dlpack
 from b12x._lib.compiler import compile as b12x_compile
 from b12x._lib.intrinsics.memory import shared_ptr_to_u32
 from b12x._lib.utils.device import current_cuda_stream
-from b12x.moe._shared.kernels.npk_state_law import NPK_RATES
+from b12x.moe._shared.kernels.npk_state_law import (
+    NPK_RATES,
+    npk_decode_ring3 as _p8_npk_decode_both,
+)
 from b12x.moe._shared.kernels.w4a8_npk_decode import (
     _w4a8_npk_decode_both,
     npk_decode_states_reference,
     packed_decode_npk_to_e4m3x8,
-)
-from b12x.moe._shared.p8.kernels.npk_decode import (
-    _npk_decode_both as _p8_npk_decode_both,
 )
 from b12x.moe._shared.kernels.w4a8_trellis_decode import (
     _w4a8_trellis_lane_geom,

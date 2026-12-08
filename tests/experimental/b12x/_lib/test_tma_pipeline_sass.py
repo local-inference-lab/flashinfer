@@ -502,3 +502,221 @@ def test_compiled_b12x_tma_kernels_have_fenced_syncs_arrive_sass(
             for obj, h in all_hazards
         )
     )
+
+
+@pytest.mark.parametrize(
+    "kernel_family",
+    [
+        "paged_decode",
+        "relative_decode",
+        "relative_prefill",
+        "delta_prefill",
+        "dense_mla",
+    ],
+)
+def test_compiled_hand_rolled_b12x_tma_kernels_have_fenced_syncs_arrive_sass(
+    monkeypatch, tmp_path, kernel_family: str
+) -> None:
+    """Verify compiled SM120/SM121 SASS for hand-rolled TMA loops emits FENCE.VIEW.ASYNC.S
+    and drains all generic SMEM load scoreboards before SYNCS.ARRIVE.TRANS64.A1T0."""
+    device = require_b12x()
+    if shutil.which("nvdisasm") is None:
+        pytest.skip("nvdisasm not available on PATH")
+
+    from b12x._lib import compiler as b12x_compiler
+
+    cache_dir = tmp_path / f"b12x_compile_{kernel_family}"
+    monkeypatch.setenv("B12X_COMPILE_CACHE_DIR", str(cache_dir))
+    b12x_compiler.clear_compile_cache()
+    ordinal = 0 if device.index is None else int(device.index)
+    try:
+        if kernel_family == "paged_decode":
+            import torch
+            from b12x.attention import paged_decode
+            from b12x.attention.paged_decode import _preparation as pd_prep
+            from b12x.attention.paged_decode._tuning import TUNING as PD_TUNING
+            from b12x.preparation.device import detect_device
+
+            caps = paged_decode.Caps(
+                device=device,
+                num_q_heads=16,
+                num_kv_heads=2,
+                head_dim_qk=128,
+                head_dim_vo=128,
+                page_size=64,
+                max_batch=4,
+                max_q_per_req=1,
+                kv_dtype=torch.float8_e4m3fn,
+            )
+            decl = paged_decode.plan(caps)
+            cfg = PD_TUNING.default_config(decl.query, detect_device(device).identity)
+            pd_prep.compile_paged_decode(
+                PD_TUNING.encode_query(decl.query),
+                PD_TUNING.encode_config(cfg),
+                ordinal,
+            )
+        elif kernel_family == "relative_decode":
+            from b12x.attention.relative_decode import _preparation as rd_prep
+            from b12x.attention.relative_decode._tuning import (
+                RelativeDecodeQuery,
+                TUNING as RD_TUNING,
+            )
+            from b12x.preparation.device import detect_device
+
+            detected = detect_device(device)
+            query = RelativeDecodeQuery(
+                num_q_heads=16,
+                num_kv_heads=2,
+                head_dim=128,
+                is_window=False,
+                commit_ring=False,
+                page_or_window=64,
+                window_left=-1,
+                rel_extent=64,
+                max_batch=4,
+                max_q_per_req=1,
+                max_total_q=4,
+                sm_count=detected.identity.sm_count,
+            )
+            cfg = RD_TUNING.default_config(query, detected.identity)
+            rd_prep.compile_relative_decode(
+                RD_TUNING.encode_query(query),
+                RD_TUNING.encode_config(cfg),
+                ordinal,
+            )
+        elif kernel_family == "relative_prefill":
+            from b12x.attention.relative_prefill import _preparation as rp_prep
+            from b12x.attention.relative_prefill._tuning import (
+                RelativePrefillQuery,
+                TUNING as RP_TUNING,
+            )
+            from b12x.preparation.device import detect_device
+
+            detected = detect_device(device)
+            query = RelativePrefillQuery(
+                num_q_heads=16,
+                num_kv_heads=2,
+                head_dim=128,
+                page_size=64,
+                rel_extent=64,
+                max_batch=1,
+                max_total_q=128,
+                sm_count=detected.identity.sm_count,
+            )
+            cfg = RP_TUNING.default_config(query, detected.identity)
+            rp_prep.compile_relative_prefill(
+                RP_TUNING.encode_query(query),
+                RP_TUNING.encode_config(cfg),
+                ordinal,
+            )
+        elif kernel_family == "delta_prefill":
+            import cutlass
+            from cutlass import BFloat16, Float32, Int32, Int64
+            from b12x._lib.compiler import KernelCompileSpec, compile as b12x_compile
+            from b12x._lib.utils.device import current_cuda_stream
+            from b12x.sequence._shared.delta_prefill import _cute_kernels as dp
+
+            kernel = dp._RecurrenceKernel(
+                heads=8,
+                tiles_capacity=64,
+                window_tiles=8,
+                rows=4,
+                v_split=64,
+                k_split=1,
+                stages=2,
+                checkpoint_export=False,
+                null_state_index=0,
+                index_type=Int32,
+                summary_mode=0,
+                max_sequence_tiles=64,
+                is_gdn=False,
+            )
+            b12x_compile(
+                kernel,
+                dp._fake_pointer(BFloat16),
+                dp._fake_pointer(Int32),
+                dp._fake_pointer(Int32),
+                dp._fake_pointer(Int32),
+                dp._fake_pointer(Int32),
+                dp._fake_pointer(Int32),
+                dp._fake_pointer(Int32),
+                dp._fake_pointer(Int32),
+                dp._fake_pointer(Int32),
+                dp._fake_pointer(Int32),
+                dp._fake_pointer(Int32),
+                dp._fake_pointer(cutlass.Int8),
+                dp._fake_pointer(Float32),
+                dp._fake_pointer(BFloat16),
+                Int64(1),
+                Int64(1),
+                Int64(1),
+                Int64(1),
+                Int32(0),
+                current_cuda_stream(),
+                compile_spec=KernelCompileSpec.from_key(
+                    "sequence.delta_prefill.recurrence.sass_audit", 1, (8, 64)
+                ),
+            )
+        elif kernel_family == "dense_mla":
+            import torch
+            from b12x.attention import dense_mla
+            from b12x.attention.dense_mla import _preparation as dm_prep
+            from b12x.attention.dense_mla._tuning import TUNING as DM_TUNING
+            from b12x.preparation.device import detect_device
+
+            decl = dense_mla.plan(
+                dense_mla.Caps(
+                    device=device,
+                    mode="decode",
+                    kv_dtype=torch.float8_e4m3fn,
+                    num_q_heads=16,
+                    page_size=64,
+                    max_total_q=2,
+                    max_batch=2,
+                    max_cache_tokens=128,
+                    max_page_table_width=2,
+                    num_cache_pages=4,
+                )
+            )
+            cfg = DM_TUNING.default_config(decl.query, detect_device(device).identity)
+            dm_prep.compile_dense_mla(
+                DM_TUNING.encode_query(decl.query),
+                DM_TUNING.encode_config(cfg),
+                ordinal,
+            )
+        else:
+            raise AssertionError(f"unexpected kernel family {kernel_family}")
+    finally:
+        b12x_compiler.clear_compile_cache()
+
+    obj_files = sorted(cache_dir.rglob("*.o"))
+    assert obj_files, f"Expected compiled .o artifacts for {kernel_family}"
+
+    total_arrives = 0
+    total_fences = 0
+    all_hazards: list[tuple[Path, SassScoreboardHazard]] = []
+    for obj in obj_files:
+        cubins = extract_embedded_cubins(obj.read_bytes())
+        assert cubins, f"No embedded EM_CUDA cubin found in {obj}"
+        for cubin in cubins:
+            disasm = disassemble_cubin_hex(cubin)
+            total_fences += disasm.count("FENCE.VIEW.ASYNC.S")
+            arrives, hazards = audit_disassembly_for_unfenced_syncs_arrive(disasm)
+            total_arrives += arrives
+            all_hazards.extend((obj, h) for h in hazards)
+
+    assert total_arrives > 0, (
+        f"Expected >=1 consumer SYNCS.ARRIVE.TRANS64.A1T0 in {kernel_family}"
+    )
+    assert total_fences > 0, (
+        f"Expected >=1 FENCE.VIEW.ASYNC.S in compiled {kernel_family} SASS"
+    )
+    assert not all_hazards, (
+        f"Detected unfenced/undrained SMEM scoreboards at SYNCS.ARRIVE in {kernel_family}:\n"
+        + "\n".join(
+            f"  {obj.name} {h.function}@0x{h.pc:x}: wait=0x{h.wait_mask:02x} "
+            f"smem=0x{h.inflight_smem_bars:02x} fence=0x{h.inflight_fence_bars:02x} "
+            f"unfenced={h.unfenced_smem} | {h.instruction}"
+            for obj, h in all_hazards
+        )
+    )

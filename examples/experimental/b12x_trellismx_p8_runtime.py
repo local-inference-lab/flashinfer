@@ -94,7 +94,28 @@ def main() -> None:
         default=32,
         help="rows per call compared with the CPU reference",
     )
+    parser.add_argument(
+        "--bench",
+        action="store_true",
+        help="measure median CUDA-event latency per token count after parity checks",
+    )
+    parser.add_argument(
+        "--bench-warmup",
+        type=int,
+        default=10,
+        help="warmup iterations when --bench is enabled",
+    )
+    parser.add_argument(
+        "--bench-iters",
+        type=int,
+        default=50,
+        help="timed iterations when --bench is enabled",
+    )
     args = parser.parse_args()
+    if args.bench_warmup < 0:
+        parser.error("--bench-warmup must be non-negative")
+    if args.bench_iters <= 0:
+        parser.error("--bench-iters must be positive")
     token_counts = [int(value) for value in args.tokens.split(",")]
 
     if not torch.cuda.is_available():
@@ -345,11 +366,36 @@ def main() -> None:
             ).item()
             good = same and cosine >= 0.9999
             failed |= not good
+            bench_str = ""
+            if args.bench:
+                for _ in range(args.bench_warmup):
+                    fused_moe.run(binding=binding)
+                torch.cuda.synchronize()
+                starts = [
+                    torch.cuda.Event(enable_timing=True)
+                    for _ in range(args.bench_iters)
+                ]
+                ends = [
+                    torch.cuda.Event(enable_timing=True)
+                    for _ in range(args.bench_iters)
+                ]
+                for idx in range(args.bench_iters):
+                    starts[idx].record()
+                    fused_moe.run(binding=binding)
+                    ends[idx].record()
+                torch.cuda.synchronize()
+                times_us = sorted(
+                    s.elapsed_time(e) * 1000.0
+                    for s, e in zip(starts, ends, strict=True)
+                )
+                median_us = times_us[len(times_us) // 2]
+                bench_str = f"  median_us={median_us:8.1f}"
             print(
                 f"m={rows:5d} {'direct ' if direct_arm else 'grouped'} "
                 f"launch {selected.compile_identity()} "
                 f"fused_moe==runtime: {same}  cosine vs reference "
-                f"({count} rows): {cosine:.7f}  {'OK' if good else 'FAIL'}",
+                f"({count} rows): {cosine:.7f}{bench_str}  "
+                f"{'OK' if good else 'FAIL'}",
                 flush=True,
             )
     finally:

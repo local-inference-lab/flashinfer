@@ -17,6 +17,8 @@ Splitting mHC into two stages separates the critical path from the coefficient p
 
 from __future__ import annotations
 
+import os
+
 import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
@@ -247,19 +249,109 @@ def cluster_allreduce_transport(tokens: int, world_size: int) -> str:
     return "rsag"
 
 
-def split_lagged_cluster_size(tokens: int) -> int:
-    """Return the SM120 CTA-per-row cluster size for ``ClusterMhcPostYNorm``.
+_DEFAULT_MHC_POST_YNORM_CLUSTER4_MAX_M = 41
+_DEFAULT_MHC_POST_YNORM_CLUSTER2_MAX_M = 64
+_DEFAULT_MHC_RO_M8_K_STEPS = 2
 
-    Smaller batches split each hidden row across an 8-CTA or 4-CTA DSM cluster to
-    minimize per-row latency; wider batches (M > 48) already saturate SM120 SMs
-    with one CTA per row and avoid hardware cluster-slot serialization.
+
+def _parse_nonneg_int_env(name: str, default: int) -> int:
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        val = int(raw.strip())
+    except ValueError as exc:
+        raise ValueError(f"invalid {name} integer value: {raw!r}") from exc
+    if val < 0:
+        raise ValueError(f"{name} must be non-negative, got {val}")
+    return val
+
+
+def mhc_post_ynorm_cluster4_max_m() -> int:
+    """Return max tokens using 4-CTA DSM cluster for ``ClusterMhcPostYNorm``.
+
+    Guarded by ``B12X_MHC_POST_YNORM_CLUSTER4_MAX_M`` (default ``41``: at
+    ``M=41``, ``4 * 41 = 164`` CTAs leave 24 SMs of headroom on 188-SM SM120,
+    avoiding exact-188-SM 4-CTA cluster starvation when a concurrent auxiliary
+    kernel holds SMs by dropping ``M=42..64`` to ``cluster=2``).
     """
+    return _parse_nonneg_int_env(
+        "B12X_MHC_POST_YNORM_CLUSTER4_MAX_M",
+        _DEFAULT_MHC_POST_YNORM_CLUSTER4_MAX_M,
+    )
+
+
+def mhc_post_ynorm_cluster2_max_m() -> int:
+    """Return max tokens using 2-CTA DSM cluster for ``ClusterMhcPostYNorm``.
+
+    Guarded by ``B12X_MHC_POST_YNORM_CLUSTER2_MAX_M`` (default ``64``, so
+    ``42..64`` runs with ``cluster=2`` -> <= 128 <= 188 SMs on SM120).
+    """
+    return _parse_nonneg_int_env(
+        "B12X_MHC_POST_YNORM_CLUSTER2_MAX_M",
+        _DEFAULT_MHC_POST_YNORM_CLUSTER2_MAX_M,
+    )
+
+
+def mhc_ro_m8_k_steps(hidden: int) -> int:
+    """Return K-slices per CTA for ``ReadOnlyFnPartialM8`` on >=128-SM GPUs.
+
+    Guarded by ``B12X_MHC_RO_M8_K_STEPS`` (default ``2``: ``80`` CTAs at
+    ``hidden=5120`` vs ``160`` at ``k_steps=1``, ``40`` at ``k_steps=4``).
+    Explicitly configured values must be positive integers that evenly divide
+    ``hidden // 32`` with a multiple-of-8 partial count for ``_SplitFinalize``.
+    """
+    base_splits = int(hidden) // 32
+    raw = os.environ.get("B12X_MHC_RO_M8_K_STEPS")
+    if raw is None or not raw.strip():
+        req = _DEFAULT_MHC_RO_M8_K_STEPS
+        if base_splits % req == 0 and (base_splits // req) % 8 == 0:
+            return req
+        return 1
+    try:
+        req = int(raw.strip())
+    except ValueError as exc:
+        raise ValueError(
+            f"invalid B12X_MHC_RO_M8_K_STEPS integer value: {raw!r}"
+        ) from exc
+    if req < 1 or base_splits % req != 0 or (base_splits // req) % 8 != 0:
+        raise ValueError(
+            f"B12X_MHC_RO_M8_K_STEPS={req} is invalid for hidden={hidden} "
+            f"(must divide {base_splits} with multiple-of-8 partial count)"
+        )
+    return req
+
+
+def _select_split_lagged_cluster_size(
+    tokens: int, *, cluster4_max_m: int, cluster2_max_m: int
+) -> int:
     tokens = int(tokens)
     if tokens <= 16:
         return 8
-    if tokens <= 48:
+    if tokens <= cluster4_max_m:
         return 4
+    if tokens <= cluster2_max_m:
+        return 2
     return 1
+
+
+def split_lagged_cluster_size(tokens: int) -> int:
+    """Return the SM120 CTA-per-row cluster size for ``ClusterMhcPostYNorm``.
+
+    By default:
+    - ``tokens <= 16``: 8-CTA DSM cluster (at most 128 CTAs <= 188 SMs).
+    - ``17 <= tokens <= 41`` (``B12X_MHC_POST_YNORM_CLUSTER4_MAX_M``): 4-CTA DSM
+      cluster (at ``M=41``, 164 CTAs <= 188 SMs with 24-SM headroom for
+      concurrent auxiliary streams).
+    - ``42 <= tokens <= 64`` (``B12X_MHC_POST_YNORM_CLUSTER2_MAX_M``): 2-CTA DSM
+      cluster (at most 128 CTAs <= 188 SMs, avoiding 4-CTA oversubscription).
+    - ``tokens > 64``: 1 CTA per row.
+    """
+    return _select_split_lagged_cluster_size(
+        tokens,
+        cluster4_max_m=mhc_post_ynorm_cluster4_max_m(),
+        cluster2_max_m=mhc_post_ynorm_cluster2_max_m(),
+    )
 
 
 def supports_split_lagged(
@@ -291,12 +383,15 @@ def readonly_fn_m8_grid_ctas(hidden: int, sm_count: int) -> int:
     On low-SM GPUs (``sm_count < 128``, such as 48-SM SM121), cap the auxiliary
     partial grid to leave at least 8 SMs free so concurrent 4-CTA communication
     kernels launch immediately without waiting behind a full-chip wave.
+    On high-SM GPUs (``sm_count >= 128``), fold ``mhc_ro_m8_k_steps(hidden)``
+    K-tiles per CTA (default 2 -> 80 CTAs at ``hidden=5120``) so the auxiliary
+    stream halves launch/reduction overhead while leaving ample SM headroom.
     """
     k_tiles = int(hidden) // 32
     if int(sm_count) < 128:
         budget = max(8, ((int(sm_count) - 8) // 8) * 8)
         return min(k_tiles, budget)
-    return k_tiles
+    return k_tiles // mhc_ro_m8_k_steps(hidden)
 
 
 def readonly_fn_wide_grid_ctas(hidden: int, sm_count: int) -> int:
@@ -1496,7 +1591,22 @@ class _SplitFinalize:
                 comb[cbase + Int64(15)] = m33
 
 
-@program_cache
+def _cluster_post_y_norm_context_key(
+    ordinal: int,
+    hidden: int,
+    pre_only: bool,
+    norm_eps: float,
+    norm_dtype: torch.dtype,
+    *,
+    cluster_size: int | None = None,
+    emit_mxfp8: bool = False,
+):
+    if cluster_size is not None:
+        return ()
+    return (mhc_post_ynorm_cluster4_max_m(), mhc_post_ynorm_cluster2_max_m())
+
+
+@program_cache(context_key=_cluster_post_y_norm_context_key)
 def compile_cluster_post_y_norm(
     ordinal: int,
     hidden: int,
@@ -1513,7 +1623,9 @@ def compile_cluster_post_y_norm(
     norm_is_bf16 = norm_dtype == torch.bfloat16
     emit_mxfp8 = bool(emit_mxfp8)
     norm_cute_dt = BFloat16 if norm_is_bf16 else Float32
-    cluster_sizes = (8, 4, 1) if cluster_size is None else (int(cluster_size),)
+    cluster_sizes = (8, 4, 2, 1) if cluster_size is None else (int(cluster_size),)
+    cluster4_max_m = mhc_post_ynorm_cluster4_max_m() if cluster_size is None else 0
+    cluster2_max_m = mhc_post_ynorm_cluster2_max_m() if cluster_size is None else 0
 
     fake = (
         make_ptr(BFloat16, 16, cute.AddressSpace.gmem, assumed_align=16),
@@ -1578,7 +1690,13 @@ def compile_cluster_post_y_norm(
         raw = (
             fixed_raw
             if fixed_raw is not None
-            else compiled_by_cluster[split_lagged_cluster_size(tokens)]
+            else compiled_by_cluster[
+                _select_split_lagged_cluster_size(
+                    tokens,
+                    cluster4_max_m=cluster4_max_m,
+                    cluster2_max_m=cluster2_max_m,
+                )
+            ]
         )
         x_t = residual if pre_only else x
         pp_t = incoming if pre_only else prev_post
@@ -1636,7 +1754,21 @@ def compile_cluster_post_y_norm(
     return attach_programs(run, *compiled_by_cluster.values())
 
 
-@program_cache
+def _readonly_fn_cache_context_key(
+    ordinal: int,
+    hidden: int,
+    rms_eps: float,
+    hc_eps: float,
+    sinkhorn_iters: int,
+    *,
+    max_tokens: int | None = None,
+    m8_grid_ctas: int | None = None,
+    wide_grid_ctas: int | None = None,
+):
+    return (None if m8_grid_ctas is not None else mhc_ro_m8_k_steps(hidden),)
+
+
+@program_cache(context_key=_readonly_fn_cache_context_key)
 def compile_readonly_fn_sinkhorn(
     ordinal: int,
     hidden: int,
@@ -2930,6 +3062,7 @@ __all__ = [
     "CLUSTER_AR_MHC_ONESHOT_MAX_TOKENS",
     "CLUSTER_AR_MHC_WORLD_SIZES",
     "ClusterMhcAllReducePostYNorm",
+    "ReadOnlyFnPartialM8",
     "SPLIT_LAGGED_HIDDEN_SIZES",
     "SPLIT_LAGGED_MAX_TOKENS",
     "cluster_allreduce_cluster_size",
@@ -2937,6 +3070,9 @@ __all__ = [
     "compile_cluster_allreduce_post_y_norm",
     "compile_cluster_post_y_norm",
     "compile_readonly_fn_sinkhorn",
+    "mhc_post_ynorm_cluster2_max_m",
+    "mhc_post_ynorm_cluster4_max_m",
+    "mhc_ro_m8_k_steps",
     "readonly_fn_m8_grid_ctas",
     "readonly_fn_wide_grid_ctas",
     "oneshot_channel_sentinel_params",

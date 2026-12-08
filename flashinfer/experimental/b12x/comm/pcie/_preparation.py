@@ -90,6 +90,7 @@ def _selected_gather_query(query, transport, thread_counts):
             not setup.get("blocks_override", 0)
             and (
                 (transport == "selected_recursive_pix_last" and query.world_size == 8)
+                or (transport == "selected_topo224_push" and query.world_size == 8)
                 or (transport == "selected_switch_push" and query.world_size == 4)
                 or (
                     transport == "selected_ring"
@@ -282,13 +283,16 @@ def plan(
             )
         if query.world_size == 8:
             specializations.append(("dcp_phased_push", "selected_phased_push", (128,)))
+            specializations.append(
+                ("dcp_topo224_push", "selected_topo224_push", (128, 256, 512))
+            )
         for name, transport, threads in specializations:
             selected = _selected_gather_query(query, transport, threads)
             if selected is not None:
                 alternatives[name] = (selected, runtime)
         if (
             query.surface.endswith(".all_gather_heads")
-            and query.world_size in (2, 4)
+            and query.world_size in (2, 4, 8)
             and query.setup.get("exchange_chunks", 0) > 0
             and query.call.get("word_aligned", False)
             and query.call.get("disjoint_output", False)

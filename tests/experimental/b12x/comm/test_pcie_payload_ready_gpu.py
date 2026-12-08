@@ -64,7 +64,14 @@ def _exercise_collectives(rank, world, device, dtype_name, profile):
             for alias in (False, True):
                 source = torch.full((packs * 8,), rank + 1, device=device, dtype=dtype)
                 out = source if alias else torch.empty_like(source)
-                for transport in ("pull", "remote_push_full", "remote_push_rsag"):
+                transports = ("pull", "remote_push_full", "remote_push_rsag")
+                if world == 8:
+                    transports += (
+                        "tp8_island2_oneshot",
+                        "tp8_island2_rsag",
+                        "tp8_topo224_rsag",
+                    )
+                for transport in transports:
                     query = one.query_from_runtime(
                         target,
                         surface="OneshotAllReduce.all_reduce",

@@ -18,7 +18,13 @@ import torch
 from b12x._lib.compile_plan import attach_programs
 from b12x._lib.compiler import KernelCompileSpec, run_compiled
 from b12x._lib.compiler import compile as compile_kernel
-from b12x._lib.intrinsics.memory import get_ptr_as_int64, ld_global_v4_u32, u32_as_f32
+from b12x._lib.intrinsics.memory import (
+    get_ptr_as_int64,
+    ld_global_nc_v4_u32,
+    ld_global_v4_u32,
+    u32_as_f32,
+)
+from b12x._lib.intrinsics.mma import bf16_mma_m16n8k16_f32
 from b12x._lib.intrinsics.reduction import warp_reduce
 from b12x._lib.utils.device import current_cuda_stream
 from b12x._lib.utils.pointers import make_ptr
@@ -293,6 +299,113 @@ class TensorCoreRouterKernel(TensorCoreGemvKernel):
         super().__init__(experts, hidden)
         self.rows_per_tile = rows_per_tile
         self.top_k = top_k
+
+    @cute.jit
+    def project_tile(
+        self,
+        x: cute.Tensor,
+        weight: cute.Tensor,
+        output: cute.Tensor,
+        rows: Int32,
+        x_stride: Int64,
+        weight_stride: Int64,
+        output_stride: Int64,
+        first_row: Int32,
+        result_dtype: cutlass.Constexpr,
+    ):
+        thread, _, _ = cute.arch.thread_idx()
+        block, _, _ = cute.arch.block_idx()
+        warp = Int32(thread) // 32
+        lane = Int32(thread) % 32
+        group = lane // 4
+        quad = lane % 4
+        first = Int32(block) * 16
+        # Clamped loads keep partial tiles and absent rows in bounds; their
+        # stores are masked.
+        row_a = cutlass.min(first + group, Int32(self.n - 1))
+        row_b = cutlass.min(first + group + 8, Int32(self.n - 1))
+        token = cutlass.min(first_row + group, rows - 1)
+        weight_base = get_ptr_as_int64(weight, Int64(0))
+        x_base = get_ptr_as_int64(x, Int64(0))
+        acc0 = Float32(0.0)
+        acc1 = Float32(0.0)
+        acc2 = Float32(0.0)
+        acc3 = Float32(0.0)
+        for step in cutlass.range_constexpr(self.chunks_per_warp):
+            chunk = warp * self.chunks_per_warp + step
+            if cutlass.const_expr(self.chunk_k == 64):
+                offset = Int64(chunk * 128 + quad * 32)
+                pa = weight_base + Int64(row_a) * weight_stride * 2 + offset
+                pb = weight_base + Int64(row_b) * weight_stride * 2 + offset
+                px = x_base + Int64(token) * x_stride * 2 + offset
+                wa0, wa1, wa2, wa3 = ld_global_nc_v4_u32(pa)
+                wa4, wa5, wa6, wa7 = ld_global_nc_v4_u32(pa + Int64(16))
+                wb0, wb1, wb2, wb3 = ld_global_nc_v4_u32(pb)
+                wb4, wb5, wb6, wb7 = ld_global_nc_v4_u32(pb + Int64(16))
+                x0, x1, x2, x3 = ld_global_nc_v4_u32(px)
+                x4, x5, x6, x7 = ld_global_nc_v4_u32(px + Int64(16))
+                wa = (wa0, wa1, wa2, wa3, wa4, wa5, wa6, wa7)
+                wb = (wb0, wb1, wb2, wb3, wb4, wb5, wb6, wb7)
+                xs = (x0, x1, x2, x3, x4, x5, x6, x7)
+                for s in cutlass.range_constexpr(4):
+                    acc0, acc1, acc2, acc3 = bf16_mma_m16n8k16_f32(
+                        acc0,
+                        acc1,
+                        acc2,
+                        acc3,
+                        wa[2 * s],
+                        wb[2 * s],
+                        wa[2 * s + 1],
+                        wb[2 * s + 1],
+                        xs[2 * s],
+                        xs[2 * s + 1],
+                    )
+            else:
+                offset = Int64(chunk * 64 + quad * 16)
+                pa = weight_base + Int64(row_a) * weight_stride * 2 + offset
+                pb = weight_base + Int64(row_b) * weight_stride * 2 + offset
+                px = x_base + Int64(token) * x_stride * 2 + offset
+                wa0, wa1, wa2, wa3 = ld_global_nc_v4_u32(pa)
+                wb0, wb1, wb2, wb3 = ld_global_nc_v4_u32(pb)
+                x0, x1, x2, x3 = ld_global_nc_v4_u32(px)
+                wa = (wa0, wa1, wa2, wa3)
+                wb = (wb0, wb1, wb2, wb3)
+                xs = (x0, x1, x2, x3)
+                for s in cutlass.range_constexpr(2):
+                    acc0, acc1, acc2, acc3 = bf16_mma_m16n8k16_f32(
+                        acc0,
+                        acc1,
+                        acc2,
+                        acc3,
+                        wa[2 * s],
+                        wb[2 * s],
+                        wa[2 * s + 1],
+                        wb[2 * s + 1],
+                        xs[2 * s],
+                        xs[2 * s + 1],
+                    )
+
+        storage = cutlass.utils.SmemAllocator().allocate(self._shared_storage_cls())
+        partials = storage.partials.get_tensor(
+            cute.make_layout((self.warps * 32 * 4,))
+        )
+        base = (warp * 32 + lane) * 4
+        partials[base] = acc0
+        partials[base + 1] = acc1
+        partials[base + 2] = acc2
+        partials[base + 3] = acc3
+        cute.arch.sync_threads()
+        if warp == 0:
+            for e in cutlass.range_constexpr(4):
+                total = Float32(0.0)
+                for w in cutlass.range_constexpr(self.warps):
+                    total = total + partials[Int32(w * 32 * 4) + lane * 4 + e]
+                feature = first + group + (8 if e >= 2 else 0)
+                row = first_row + quad * 2 + (e % 2)
+                if feature < self.n and row < rows:
+                    output[Int64(row) * output_stride + Int64(feature)] = total.to(
+                        result_dtype
+                    )
 
     @cute.jit
     def __call__(

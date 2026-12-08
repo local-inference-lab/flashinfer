@@ -868,3 +868,68 @@ def test_w4a8_coalesced_fc1_min_blocks_and_split_lagged_max_tokens():
     )
     assert SPLIT_LAGGED_MAX_TOKENS == 256
     assert split_lagged_partials_shape(256, 5120) == (256, 160, 32)
+
+
+@pytest.mark.parametrize("device", [RTX, GB10])
+@pytest.mark.parametrize("rows", [1, 2, 3, 4, 5])
+def test_mxfp8_narrow_m_exposes_tma_a16_candidates_under_default_effort(device, rows):
+    from b12x.gemm.blockscaled._tuning import BlockscaledQuery, TUNING
+
+    query = BlockscaledQuery(
+        recipe="mxfp8",
+        num_tokens=rows,
+        out_features=77440,
+        in_features=4096,
+        padded_in_features=4096,
+        source_contiguous=True,
+        autotune_effort="default",
+    )
+    choices = [cfg for _, cfg in TUNING.choices(query, device)]
+    tma_a16 = [
+        cfg
+        for cfg in choices
+        if cfg.mode == "a16" and cfg.a16_backend == "auto"
+    ]
+    assert {
+        (cfg.tile_m, cfg.tile_n, cfg.tile_k, cfg.split_k, cfg.mma_warps)
+        for cfg in tma_a16
+    } == {
+        (16, 32, 256, 1, 4),
+        (16, 64, 256, 1, 4),
+        (16, 128, 256, 1, 4),
+    }
+    # Wide-N quantized M64xN64 candidates stay gated to M >= 6.
+    assert [cfg for cfg in choices if cfg.mode == "quantized"] == []
+
+    # Effort "off" still keeps the existing tc_gemv default unchanged.
+    off_query = replace(query, autotune_effort="off")
+    off_default = TUNING.default_config(off_query, device)
+    assert off_default.mode == "a16"
+    assert off_default.a16_backend == "tc_gemv"
+
+
+@pytest.mark.parametrize("device", [RTX, GB10])
+def test_mxfp8_wide_n_quantized_m64_n64_gate_starts_at_m6(device):
+    from b12x.gemm.blockscaled._tuning import BlockscaledQuery, TUNING
+
+    query = BlockscaledQuery(
+        recipe="mxfp8",
+        num_tokens=6,
+        out_features=77440,
+        in_features=4096,
+        padded_in_features=4096,
+        source_contiguous=True,
+        autotune_effort="default",
+    )
+    m6_quant = [
+        cfg
+        for _, cfg in TUNING.choices(query, device)
+        if cfg.mode == "quantized"
+    ]
+    assert m6_quant
+    assert all(
+        cfg.dense_config is not None
+        and cfg.dense_config["tile_m"] == 64
+        and cfg.dense_config["tile_n"] == 64
+        for cfg in m6_quant
+    )

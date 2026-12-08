@@ -135,7 +135,13 @@ def _qk_fp8_into_sfrag(frag_S, q_regs, k_plane0: Int32, lane: Int32, key_base: I
 
 @cute.jit
 def _pv_fp8_into_ofrag(
-    o_frag, p_frag, v_plane0: Int32, lane: Int32, key_base: Int32, valid_rows: Int32, window_lo: Int32
+    o_frag,
+    p_frag,
+    v_plane0: Int32,
+    lane: Int32,
+    key_base: Int32,
+    valid_rows: Int32,
+    window_lo: Int32,
 ):
     """O += P V over one 16-key sub-tile of 128-byte FP8 V rows in swizzled SMEM."""
     lane16 = lane % Int32(16)
@@ -219,10 +225,21 @@ def _scale_bias_mask_subtile(
                 r1 = row_slot * 2 + 1
                 r4 = row_slot * 2 + 4
                 r5 = row_slot * 2 + 5
-                b0 = u32_as_f32(ld_global_nc_u16_zext_u32(bptr + Int64(d0) * Int64(2)) << Uint32(16))
-                b1 = u32_as_f32(ld_global_nc_u16_zext_u32(bptr + Int64(d0 - Int32(1)) * Int64(2)) << Uint32(16))
-                b4 = u32_as_f32(ld_global_nc_u16_zext_u32(bptr + Int64(d0 - Int32(8)) * Int64(2)) << Uint32(16))
-                b5 = u32_as_f32(ld_global_nc_u16_zext_u32(bptr + Int64(d0 - Int32(9)) * Int64(2)) << Uint32(16))
+                b0 = u32_as_f32(
+                    ld_global_nc_u16_zext_u32(bptr + Int64(d0) * Int64(2)) << Uint32(16)
+                )
+                b1 = u32_as_f32(
+                    ld_global_nc_u16_zext_u32(bptr + Int64(d0 - Int32(1)) * Int64(2))
+                    << Uint32(16)
+                )
+                b4 = u32_as_f32(
+                    ld_global_nc_u16_zext_u32(bptr + Int64(d0 - Int32(8)) * Int64(2))
+                    << Uint32(16)
+                )
+                b5 = u32_as_f32(
+                    ld_global_nc_u16_zext_u32(bptr + Int64(d0 - Int32(9)) * Int64(2))
+                    << Uint32(16)
+                )
                 frag_S[0, 0, r0] = frag_S[0, 0, r0] * sm_scale + b0
                 frag_S[0, 0, r1] = frag_S[0, 0, r1] * sm_scale + b1
                 frag_S[0, 0, r4] = frag_S[0, 0, r4] * sm_scale + b4
@@ -235,7 +252,9 @@ def _scale_bias_mask_subtile(
     else:
         for reg_id in cutlass.range_constexpr(8):
             row_slot = (reg_id % 4) // 2
-            key_local = key_base + lane_pair_base + Int32(8 * (reg_id // 4) + (reg_id % 2))
+            key_local = (
+                key_base + lane_pair_base + Int32(8 * (reg_id // 4) + (reg_id % 2))
+            )
             key_abs = tile_base + key_local
             valid = (
                 (row_valid[row_slot] != Int32(0))
@@ -249,7 +268,9 @@ def _scale_bias_mask_subtile(
                 if any_biased:
                     dist = causal_hi[row_slot] - key_abs
                     if dist < Int32(rel_extent):
-                        b_u32 = ld_global_nc_u16_zext_u32(bias_ptr[row_slot] + Int64(dist) * Int64(2))
+                        b_u32 = ld_global_nc_u16_zext_u32(
+                            bias_ptr[row_slot] + Int64(dist) * Int64(2)
+                        )
                         s = s + u32_as_f32(b_u32 << Uint32(16))
                 frag_S[0, 0, reg_id] = s
             else:
@@ -269,8 +290,12 @@ def _online_softmax_pack_p(
     for row_slot in cutlass.range_constexpr(2):
         m_prev = Float32(m_frag[0, row_slot])
         m_local = _max_nan_f32(
-            _max_nan_f32(s_frag[0, 0, row_slot * 2 + 0], s_frag[0, 0, row_slot * 2 + 1]),
-            _max_nan_f32(s_frag[0, 0, row_slot * 2 + 4], s_frag[0, 0, row_slot * 2 + 5]),
+            _max_nan_f32(
+                s_frag[0, 0, row_slot * 2 + 0], s_frag[0, 0, row_slot * 2 + 1]
+            ),
+            _max_nan_f32(
+                s_frag[0, 0, row_slot * 2 + 4], s_frag[0, 0, row_slot * 2 + 5]
+            ),
         )
         m_new = _max_nan_f32(m_prev, m_local)
         m_new = _max_nan_f32(m_new, cute.arch.shuffle_sync_bfly(m_new, offset=2))
@@ -330,12 +355,16 @@ class RelativeDecodeKernel:
         if head_dim != 128:
             raise ValueError("RelativeDecodeKernel requires head_dim == 128")
         if stage_rows != 16 or page_or_window % stage_rows != 0:
-            raise ValueError(f"unsupported stage_rows={stage_rows} for page_or_window={page_or_window}")
+            raise ValueError(
+                f"unsupported stage_rows={stage_rows} for page_or_window={page_or_window}"
+            )
         if max_q_per_req < 1 or max_q_per_req > 16:
             raise ValueError("max_q_per_req must be in 1..16")
         rows_cap = group_size * max_q_per_req
         if (rows_cap + 15) // 16 > num_consumer_warps:
-            raise ValueError(f"row capacity {rows_cap} exceeds {num_consumer_warps} consumer warps")
+            raise ValueError(
+                f"row capacity {rows_cap} exceeds {num_consumer_warps} consumer warps"
+            )
         self.group_size = int(group_size)
         self.max_q_per_req = int(max_q_per_req)
         self.head_dim = int(head_dim)
@@ -356,11 +385,15 @@ class RelativeDecodeKernel:
         self.v_bytes = self.kv_plane_total_bytes
         self.comb_o_floats = self.ncw * 8 * 8 * 32
         self.comb_md_floats = self.ncw * 2 * 32
-        comb_bytes = 0 if self.ncw == 1 else (self.comb_o_floats + 2 * self.comb_md_floats) * 4
+        comb_bytes = (
+            0 if self.ncw == 1 else (self.comb_o_floats + 2 * self.comb_md_floats) * 4
+        )
         # Stage 0 holds the up-to-16 new tokens (2048B K + 2048B V) after the TMA loop.
         self.shared_storage_bytes = max(self.k_bytes + self.v_bytes, comb_bytes, 4096)
         if self.shared_storage_bytes + 2048 > SMEM_LIMIT:
-            raise ValueError(f"shared storage {self.shared_storage_bytes} exceeds SM120 limit")
+            raise ValueError(
+                f"shared storage {self.shared_storage_bytes} exceeds SM120 limit"
+            )
 
     def _get_shared_storage_cls(self):
         class SharedStorage:
@@ -482,7 +515,9 @@ class RelativeDecodeKernel:
                 total_live = mCuSeqlensQ[num_reqs]
                 total_cap = mGated.shape[0]
                 if total_live < total_cap:
-                    mGatedBytes0 = cute.flatten(cute.recast_tensor(mGated, cutlass.Uint8))
+                    mGatedBytes0 = cute.flatten(
+                        cute.recast_tensor(mGated, cutlass.Uint8)
+                    )
                     g_t_s = Int64(mGated.stride[0]) * Int64(2)
                     g_h_s = Int64(mGated.stride[1]) * Int64(2)
                     rp = total_live + warp
@@ -492,7 +527,9 @@ class RelativeDecodeKernel:
                             st_global_v2_u32(
                                 get_ptr_as_int64(
                                     mGatedBytes0,
-                                    Int64(rp) * g_t_s + Int64(hd) * g_h_s + Int64(lane * 8),
+                                    Int64(rp) * g_t_s
+                                    + Int64(hd) * g_h_s
+                                    + Int64(lane * 8),
                                 ),
                                 Uint32(0),
                                 Uint32(0),
@@ -524,8 +561,20 @@ class RelativeDecodeKernel:
                         chunk = idx & Int32(7)
                         pos_s = Int64(self.page_or_window) + Int64(tok)
                         col_b = Int64(chunk * Int32(16))
-                        st_global_v4_u32(sk_base + pos_s * sk_s1 + col_b, Uint32(0), Uint32(0), Uint32(0), Uint32(0))
-                        st_global_v4_u32(sv_base + pos_s * sv_s1 + col_b, Uint32(0), Uint32(0), Uint32(0), Uint32(0))
+                        st_global_v4_u32(
+                            sk_base + pos_s * sk_s1 + col_b,
+                            Uint32(0),
+                            Uint32(0),
+                            Uint32(0),
+                            Uint32(0),
+                        )
+                        st_global_v4_u32(
+                            sv_base + pos_s * sv_s1 + col_b,
+                            Uint32(0),
+                            Uint32(0),
+                            Uint32(0),
+                            Uint32(0),
+                        )
                         idx += Int32(self.num_warps * 32)
             _exit_thread()
 
@@ -538,7 +587,9 @@ class RelativeDecodeKernel:
             )
         tile_begin = first_key // Int32(STAGE)
         tile_end = (start + Int32(STAGE - 1)) // Int32(STAGE)
-        num_hist_tiles = cutlass.select_(tile_end > tile_begin, tile_end - tile_begin, Int32(0))
+        num_hist_tiles = cutlass.select_(
+            tile_end > tile_begin, tile_end - tile_begin, Int32(0)
+        )
 
         active_splits = Int32(1)
         my_tile_lo = tile_begin
@@ -555,7 +606,9 @@ class RelativeDecodeKernel:
                     Int32(self.min_tiles_per_split),
                     tiles_per_split,
                 )
-                active_splits = (num_hist_tiles + tiles_per_split - Int32(1)) // tiles_per_split
+                active_splits = (
+                    num_hist_tiles + tiles_per_split - Int32(1)
+                ) // tiles_per_split
                 my_tile_lo = tile_begin + split_idx * tiles_per_split
                 my_tile_hi = cutlass.select_(
                     my_tile_lo + tiles_per_split < tile_end,
@@ -565,7 +618,9 @@ class RelativeDecodeKernel:
             if split_idx >= active_splits:
                 _exit_thread()
 
-        ntiles = cutlass.select_(my_tile_hi > my_tile_lo, my_tile_hi - my_tile_lo, Int32(0))
+        ntiles = cutlass.select_(
+            my_tile_hi > my_tile_lo, my_tile_hi - my_tile_lo, Int32(0)
+        )
         owns_new = split_idx == active_splits - Int32(1)
 
         group_size = Int32(self.group_size)
@@ -606,7 +661,9 @@ class RelativeDecodeKernel:
         row_group = warp % num_row_groups
         key_group = warp // num_row_groups
 
-        o_frag = cute.make_rmem_tensor(cute.make_layout((1, 8, 8), stride=(64, 8, 1)), Float32)
+        o_frag = cute.make_rmem_tensor(
+            cute.make_layout((1, 8, 8), stride=(64, 8, 1)), Float32
+        )
         m_frag = cute.make_rmem_tensor(cute.make_layout((1, 2), stride=(2, 1)), Float32)
         d_frag = cute.make_rmem_tensor(cute.make_layout((1, 2), stride=(2, 1)), Float32)
         row_valid = cute.make_rmem_tensor(cute.make_layout((2,), stride=(1,)), Int32)
@@ -615,14 +672,18 @@ class RelativeDecodeKernel:
         causal_hi = cute.make_rmem_tensor(cute.make_layout((2,), stride=(1,)), Int32)
         window_lo = cute.make_rmem_tensor(cute.make_layout((2,), stride=(1,)), Int32)
         bias_ptr = cute.make_rmem_tensor(cute.make_layout((2,), stride=(1,)), Int64)
-        q_regs = cute.make_rmem_tensor(cute.make_layout((8, 1, 4), stride=(4, 4, 1)), Uint32)
+        q_regs = cute.make_rmem_tensor(
+            cute.make_layout((8, 1, 4), stride=(4, 4, 1)), Uint32
+        )
 
         lane_group = lane // Int32(4)
         lane_quad = lane % Int32(4)
         lane_pair_base = Int32(2) * lane_quad
         warp_row_base = row_group * Int32(16)
         frag_s_layout = cute.make_layout((1, 1, 8), stride=(8, 8, 1))
-        p_frag = cute.make_rmem_tensor(cute.make_layout((1, 1, 4), stride=(4, 4, 1)), Uint32)
+        p_frag = cute.make_rmem_tensor(
+            cute.make_layout((1, 1, 4), stride=(4, 4, 1)), Uint32
+        )
 
         state_row_i32 = Int32(0)
         if const_expr(self.is_window):
@@ -639,7 +700,9 @@ class RelativeDecodeKernel:
                 plane_stage_layout,
             )
             sV0 = _get_memrange_tensor(
-                _make_payload_memrange(payload_u8, cutlass.Uint8, self.k_bytes, plane_elems),
+                _make_payload_memrange(
+                    payload_u8, cutlass.Uint8, self.k_bytes, plane_elems
+                ),
                 plane_stage_layout,
             )
             gK0 = cute.local_tile(mKHead, (STAGE, 128), (None, 0, None))
@@ -676,12 +739,16 @@ class RelativeDecodeKernel:
                 buf = kg_t * stages_per_group + j % stages_per_group
                 use = j // stages_per_group
                 if use > Int32(0):
-                    cute.arch.mbarrier_wait(empty + buf, phase=(use - Int32(1)) & Int32(1))
+                    cute.arch.mbarrier_wait(
+                        empty + buf, phase=(use - Int32(1)) & Int32(1)
+                    )
                 token_base = (my_tile_lo + t) * Int32(STAGE)
                 tile_in_block = Int32(0)
                 block_id = state_row_i32
                 if const_expr(self.is_window):
-                    tile_in_block = (token_base % Int32(self.page_or_window)) // Int32(STAGE)
+                    tile_in_block = (token_base % Int32(self.page_or_window)) // Int32(
+                        STAGE
+                    )
                 else:
                     page_idx = token_base // Int32(self.page_or_window)
                     if page_idx - pt_base >= Int32(32):
@@ -691,10 +758,16 @@ class RelativeDecodeKernel:
                         if pt_idx < page_table_width:
                             pid_lane = mPageTable[request_idx, pt_idx]
                     block_id = cute.arch.shuffle_sync(pid_lane, page_idx - pt_base)
-                    tile_in_block = (token_base - page_idx * Int32(self.page_or_window)) // Int32(STAGE)
+                    tile_in_block = (
+                        token_base - page_idx * Int32(self.page_or_window)
+                    ) // Int32(STAGE)
                 with cute.arch.elect_one():
-                    cute.arch.mbarrier_arrive_and_expect_tx(full_K + buf, self.kv_plane_stage_bytes)
-                    cute.arch.mbarrier_arrive_and_expect_tx(full_V + buf, self.kv_plane_stage_bytes)
+                    cute.arch.mbarrier_arrive_and_expect_tx(
+                        full_K + buf, self.kv_plane_stage_bytes
+                    )
+                    cute.arch.mbarrier_arrive_and_expect_tx(
+                        full_V + buf, self.kv_plane_stage_bytes
+                    )
                 cute.copy(
                     tma_atom_K,
                     gK_part[None, tile_in_block, block_id],
@@ -815,8 +888,16 @@ class RelativeDecodeKernel:
                         )
                         _online_softmax_pack_p(frag_S, o_frag, m_frag, d_frag, p_frag)
                         _pv_fp8_into_ofrag(
-                            o_frag, p_frag, v0, lane, Int32(sub * 16), tile_tokens, warp_window_lo - tile_base
+                            o_frag,
+                            p_frag,
+                            v0,
+                            lane,
+                            Int32(sub * 16),
+                            tile_tokens,
+                            warp_window_lo - tile_base,
                         )
+                cute.arch.fence_view_async_shared()
+                cute.arch.sync_warp()
                 with cute.arch.elect_one():
                     cute.arch.mbarrier_arrive(empty + buf)
                 t += num_key_groups
@@ -829,14 +910,12 @@ class RelativeDecodeKernel:
         if owns_new:
             k_smem0 = shared_ptr_to_u32(payload_u8.iterator)
             v_smem0 = k_smem0 + Int32(2048)
-            nk_base = (
-                get_ptr_as_int64(mNewK, 0)
-                + Int64(kv_head_idx) * Int64(mNewK.stride[1]) * Int64(2)
-            )
-            nv_base = (
-                get_ptr_as_int64(mNewV, 0)
-                + Int64(kv_head_idx) * Int64(mNewV.stride[1]) * Int64(2)
-            )
+            nk_base = get_ptr_as_int64(mNewK, 0) + Int64(kv_head_idx) * Int64(
+                mNewK.stride[1]
+            ) * Int64(2)
+            nv_base = get_ptr_as_int64(mNewV, 0) + Int64(kv_head_idx) * Int64(
+                mNewV.stride[1]
+            ) * Int64(2)
             nk_s0 = Int64(mNewK.stride[0]) * Int64(2)
             nv_s0 = Int64(mNewV.stride[0]) * Int64(2)
             k_cache_base = get_ptr_as_int64(mKCache, 0)
@@ -895,19 +974,39 @@ class RelativeDecodeKernel:
                     if const_expr(self.is_window):
                         if const_expr(self.commit_ring):
                             if state_row >= Int64(0):
-                                rslot = Int64((start + tok) % Int32(self.page_or_window))
-                                st_global_v4_u32(
-                                    k_cache_base + state_row * k_s0 + rslot * k_s1 + k_h_off + col_fp8,
-                                    ke0, ke1, ke2, ke3,
+                                rslot = Int64(
+                                    (start + tok) % Int32(self.page_or_window)
                                 )
                                 st_global_v4_u32(
-                                    v_cache_base + state_row * v_s0 + rslot * v_s1 + v_h_off + col_fp8,
-                                    ve0, ve1, ve2, ve3,
+                                    k_cache_base
+                                    + state_row * k_s0
+                                    + rslot * k_s1
+                                    + k_h_off
+                                    + col_fp8,
+                                    ke0,
+                                    ke1,
+                                    ke2,
+                                    ke3,
+                                )
+                                st_global_v4_u32(
+                                    v_cache_base
+                                    + state_row * v_s0
+                                    + rslot * v_s1
+                                    + v_h_off
+                                    + col_fp8,
+                                    ve0,
+                                    ve1,
+                                    ve2,
+                                    ve3,
                                 )
                         else:
                             pos_s = Int64(self.page_or_window) + Int64(tok)
-                            st_global_v4_u32(sk_base + pos_s * sk_s1 + col_fp8, ke0, ke1, ke2, ke3)
-                            st_global_v4_u32(sv_base + pos_s * sv_s1 + col_fp8, ve0, ve1, ve2, ve3)
+                            st_global_v4_u32(
+                                sk_base + pos_s * sk_s1 + col_fp8, ke0, ke1, ke2, ke3
+                            )
+                            st_global_v4_u32(
+                                sv_base + pos_s * sv_s1 + col_fp8, ve0, ve1, ve2, ve3
+                            )
                     else:
                         pos_abs = start + tok
                         p_idx = pos_abs // Int32(self.page_or_window)
@@ -915,21 +1014,51 @@ class RelativeDecodeKernel:
                         p_id = Int64(mPageTable[request_idx, p_idx])
                         if p_id >= Int64(0):
                             st_global_v4_u32(
-                                k_cache_base + p_id * k_s0 + p_off * k_s1 + k_h_off + col_fp8,
-                                ke0, ke1, ke2, ke3,
+                                k_cache_base
+                                + p_id * k_s0
+                                + p_off * k_s1
+                                + k_h_off
+                                + col_fp8,
+                                ke0,
+                                ke1,
+                                ke2,
+                                ke3,
                             )
                             st_global_v4_u32(
-                                v_cache_base + p_id * v_s0 + p_off * v_s1 + v_h_off + col_fp8,
-                                ve0, ve1, ve2, ve3,
+                                v_cache_base
+                                + p_id * v_s0
+                                + p_off * v_s1
+                                + v_h_off
+                                + col_fp8,
+                                ve0,
+                                ve1,
+                                ve2,
+                                ve3,
                             )
                 else:
-                    st_shared_v4_u32(k_smem0 + swiz_off, Uint32(0), Uint32(0), Uint32(0), Uint32(0))
-                    st_shared_v4_u32(v_smem0 + swiz_off, Uint32(0), Uint32(0), Uint32(0), Uint32(0))
+                    st_shared_v4_u32(
+                        k_smem0 + swiz_off, Uint32(0), Uint32(0), Uint32(0), Uint32(0)
+                    )
+                    st_shared_v4_u32(
+                        v_smem0 + swiz_off, Uint32(0), Uint32(0), Uint32(0), Uint32(0)
+                    )
                     if const_expr(self.is_window and not self.commit_ring):
                         if tok < Int32(self.max_q_per_req):
                             pos_s = Int64(self.page_or_window) + Int64(tok)
-                            st_global_v4_u32(sk_base + pos_s * sk_s1 + col_fp8, Uint32(0), Uint32(0), Uint32(0), Uint32(0))
-                            st_global_v4_u32(sv_base + pos_s * sv_s1 + col_fp8, Uint32(0), Uint32(0), Uint32(0), Uint32(0))
+                            st_global_v4_u32(
+                                sk_base + pos_s * sk_s1 + col_fp8,
+                                Uint32(0),
+                                Uint32(0),
+                                Uint32(0),
+                                Uint32(0),
+                            )
+                            st_global_v4_u32(
+                                sv_base + pos_s * sv_s1 + col_fp8,
+                                Uint32(0),
+                                Uint32(0),
+                                Uint32(0),
+                                Uint32(0),
+                            )
                 idx += Int32(self.num_warps * 32)
             cute.arch.sync_threads()
             if is_consumer and key_group == Int32(0):
@@ -954,7 +1083,9 @@ class RelativeDecodeKernel:
                     self.rel_extent,
                 )
                 _online_softmax_pack_p(frag_S, o_frag, m_frag, d_frag, p_frag)
-                _pv_fp8_into_ofrag(o_frag, p_frag, v_smem0, lane, Int32(0), qo_len, Int32(0))
+                _pv_fp8_into_ofrag(
+                    o_frag, p_frag, v_smem0, lane, Int32(0), qo_len, Int32(0)
+                )
             cute.arch.sync_threads()
 
         # ---- Epilogue: direct register store when num_key_groups == 1, else SMEM combine ----
@@ -980,64 +1111,117 @@ class RelativeDecodeKernel:
                             for mma_d in cutlass.range_constexpr(8):
                                 dim_low = mma_d * 16 + lane_pair_base
                                 st_global_v2_f32(
-                                    get_ptr_as_int64(mOPartBytes, part_base + Int64(dim_low * 4)),
+                                    get_ptr_as_int64(
+                                        mOPartBytes, part_base + Int64(dim_low * 4)
+                                    ),
                                     o_frag[0, mma_d, row_slot * 2 + 0] * inv_d,
                                     o_frag[0, mma_d, row_slot * 2 + 1] * inv_d,
                                 )
                                 st_global_v2_f32(
-                                    get_ptr_as_int64(mOPartBytes, part_base + Int64((dim_low + 8) * 4)),
+                                    get_ptr_as_int64(
+                                        mOPartBytes,
+                                        part_base + Int64((dim_low + 8) * 4),
+                                    ),
                                     o_frag[0, mma_d, row_slot * 2 + 4] * inv_d,
                                     o_frag[0, mma_d, row_slot * 2 + 5] * inv_d,
                                 )
                             if lane_quad == Int32(0):
                                 lse = Float32(-Float32.inf)
                                 if has_mass and d_star > Float32(0.0):
-                                    lse = m_star + cute.math.log2(d_star, fastmath=True) * Float32(LN_2)
+                                    lse = m_star + cute.math.log2(
+                                        d_star, fastmath=True
+                                    ) * Float32(LN_2)
                                 mLsePart[q_row, head, split_idx] = lse
                         else:
-                            mGateBytes = cute.flatten(cute.recast_tensor(mGate, cutlass.Uint8))
-                            mSinkBytes = cute.flatten(cute.recast_tensor(mSink, cutlass.Uint8))
-                            mGatedBytes = cute.flatten(cute.recast_tensor(mGated, cutlass.Uint8))
+                            mGateBytes = cute.flatten(
+                                cute.recast_tensor(mGate, cutlass.Uint8)
+                            )
+                            mSinkBytes = cute.flatten(
+                                cute.recast_tensor(mSink, cutlass.Uint8)
+                            )
+                            mGatedBytes = cute.flatten(
+                                cute.recast_tensor(mGated, cutlass.Uint8)
+                            )
                             sink_sig = Float32(0.0)
                             if has_mass and d_star > Float32(0.0):
-                                lse_val = m_star + cute.math.log2(d_star, fastmath=True) * Float32(LN_2)
-                                sink_row = cutlass.select_(mSink.shape[0] > Int32(1), q_row, Int32(0))
+                                lse_val = m_star + cute.math.log2(
+                                    d_star, fastmath=True
+                                ) * Float32(LN_2)
+                                sink_row = cutlass.select_(
+                                    mSink.shape[0] > Int32(1), q_row, Int32(0)
+                                )
                                 s_u32 = ld_global_nc_u16_zext_u32(
                                     get_ptr_as_int64(
                                         mSinkBytes,
-                                        Int64(sink_row) * Int64(mSink.stride[0]) * Int64(2) + Int64(head) * Int64(2),
+                                        Int64(sink_row)
+                                        * Int64(mSink.stride[0])
+                                        * Int64(2)
+                                        + Int64(head) * Int64(2),
                                     )
                                 )
-                                sink_sig = _sigmoid_f32(lse_val - u32_as_f32(s_u32 << Uint32(16)))
+                                sink_sig = _sigmoid_f32(
+                                    lse_val - u32_as_f32(s_u32 << Uint32(16))
+                                )
                             gate_row = (
-                                Int64(q_row) * Int64(mGate.stride[0]) + Int64(head) * Int64(mGate.stride[1])
+                                Int64(q_row) * Int64(mGate.stride[0])
+                                + Int64(head) * Int64(mGate.stride[1])
                             ) * Int64(2)
                             gated_row = (
-                                Int64(q_row) * Int64(mGated.stride[0]) + Int64(head) * Int64(mGated.stride[1])
+                                Int64(q_row) * Int64(mGated.stride[0])
+                                + Int64(head) * Int64(mGated.stride[1])
                             ) * Int64(2)
                             top_mask = Uint32(0xFFFF0000)
                             for mma_d in cutlass.range_constexpr(8):
                                 dim_low = mma_d * 16 + lane_pair_base
-                                g01 = ld_global_nc_u32(get_ptr_as_int64(mGateBytes, gate_row + Int64(dim_low * 2)))
-                                g89 = ld_global_nc_u32(
-                                    get_ptr_as_int64(mGateBytes, gate_row + Int64((dim_low + 8) * 2))
+                                g01 = ld_global_nc_u32(
+                                    get_ptr_as_int64(
+                                        mGateBytes, gate_row + Int64(dim_low * 2)
+                                    )
                                 )
-                                y0 = (o_frag[0, mma_d, row_slot * 2 + 0] * inv_d) * _sigmoid_f32(u32_as_f32(g01 << Uint32(16))) * sink_sig
-                                y1 = (o_frag[0, mma_d, row_slot * 2 + 1] * inv_d) * _sigmoid_f32(u32_as_f32(g01 & top_mask)) * sink_sig
-                                y2 = (o_frag[0, mma_d, row_slot * 2 + 4] * inv_d) * _sigmoid_f32(u32_as_f32(g89 << Uint32(16))) * sink_sig
-                                y3 = (o_frag[0, mma_d, row_slot * 2 + 5] * inv_d) * _sigmoid_f32(u32_as_f32(g89 & top_mask)) * sink_sig
+                                g89 = ld_global_nc_u32(
+                                    get_ptr_as_int64(
+                                        mGateBytes, gate_row + Int64((dim_low + 8) * 2)
+                                    )
+                                )
+                                y0 = (
+                                    (o_frag[0, mma_d, row_slot * 2 + 0] * inv_d)
+                                    * _sigmoid_f32(u32_as_f32(g01 << Uint32(16)))
+                                    * sink_sig
+                                )
+                                y1 = (
+                                    (o_frag[0, mma_d, row_slot * 2 + 1] * inv_d)
+                                    * _sigmoid_f32(u32_as_f32(g01 & top_mask))
+                                    * sink_sig
+                                )
+                                y2 = (
+                                    (o_frag[0, mma_d, row_slot * 2 + 4] * inv_d)
+                                    * _sigmoid_f32(u32_as_f32(g89 << Uint32(16)))
+                                    * sink_sig
+                                )
+                                y3 = (
+                                    (o_frag[0, mma_d, row_slot * 2 + 5] * inv_d)
+                                    * _sigmoid_f32(u32_as_f32(g89 & top_mask))
+                                    * sink_sig
+                                )
                                 st_global_u32(
-                                    get_ptr_as_int64(mGatedBytes, gated_row + Int64(dim_low * 2)),
+                                    get_ptr_as_int64(
+                                        mGatedBytes, gated_row + Int64(dim_low * 2)
+                                    ),
                                     pack_f32x2_to_bfloat2(y0, y1),
                                 )
                                 st_global_u32(
-                                    get_ptr_as_int64(mGatedBytes, gated_row + Int64((dim_low + 8) * 2)),
+                                    get_ptr_as_int64(
+                                        mGatedBytes,
+                                        gated_row + Int64((dim_low + 8) * 2),
+                                    ),
                                     pack_f32x2_to_bfloat2(y2, y3),
                                 )
         else:
             if num_key_groups == Int32(1):
                 if is_consumer:
-                    mOPartBytes = cute.flatten(cute.recast_tensor(mOPart, cutlass.Uint8))
+                    mOPartBytes = cute.flatten(
+                        cute.recast_tensor(mOPart, cutlass.Uint8)
+                    )
                     for row_slot in cutlass.range_constexpr(2):
                         if row_valid[row_slot] != Int32(0):
                             m_star = Float32(m_frag[0, row_slot])
@@ -1057,79 +1241,146 @@ class RelativeDecodeKernel:
                                 for mma_d in cutlass.range_constexpr(8):
                                     dim_low = mma_d * 16 + lane_pair_base
                                     st_global_v2_f32(
-                                        get_ptr_as_int64(mOPartBytes, part_base + Int64(dim_low * 4)),
+                                        get_ptr_as_int64(
+                                            mOPartBytes, part_base + Int64(dim_low * 4)
+                                        ),
                                         o_frag[0, mma_d, row_slot * 2 + 0] * inv_d,
                                         o_frag[0, mma_d, row_slot * 2 + 1] * inv_d,
                                     )
                                     st_global_v2_f32(
-                                        get_ptr_as_int64(mOPartBytes, part_base + Int64((dim_low + 8) * 4)),
+                                        get_ptr_as_int64(
+                                            mOPartBytes,
+                                            part_base + Int64((dim_low + 8) * 4),
+                                        ),
                                         o_frag[0, mma_d, row_slot * 2 + 4] * inv_d,
                                         o_frag[0, mma_d, row_slot * 2 + 5] * inv_d,
                                     )
                                 if lane_quad == Int32(0):
                                     lse = Float32(-Float32.inf)
                                     if has_mass and d_star > Float32(0.0):
-                                        lse = m_star + cute.math.log2(d_star, fastmath=True) * Float32(LN_2)
+                                        lse = m_star + cute.math.log2(
+                                            d_star, fastmath=True
+                                        ) * Float32(LN_2)
                                     mLsePart[q_row, head, split_idx] = lse
                             else:
-                                mGateBytes = cute.flatten(cute.recast_tensor(mGate, cutlass.Uint8))
-                                mSinkBytes = cute.flatten(cute.recast_tensor(mSink, cutlass.Uint8))
-                                mGatedBytes = cute.flatten(cute.recast_tensor(mGated, cutlass.Uint8))
+                                mGateBytes = cute.flatten(
+                                    cute.recast_tensor(mGate, cutlass.Uint8)
+                                )
+                                mSinkBytes = cute.flatten(
+                                    cute.recast_tensor(mSink, cutlass.Uint8)
+                                )
+                                mGatedBytes = cute.flatten(
+                                    cute.recast_tensor(mGated, cutlass.Uint8)
+                                )
                                 sink_sig = Float32(0.0)
                                 if has_mass and d_star > Float32(0.0):
-                                    lse_val = m_star + cute.math.log2(d_star, fastmath=True) * Float32(LN_2)
-                                    sink_row = cutlass.select_(mSink.shape[0] > Int32(1), q_row, Int32(0))
+                                    lse_val = m_star + cute.math.log2(
+                                        d_star, fastmath=True
+                                    ) * Float32(LN_2)
+                                    sink_row = cutlass.select_(
+                                        mSink.shape[0] > Int32(1), q_row, Int32(0)
+                                    )
                                     s_u32 = ld_global_nc_u16_zext_u32(
                                         get_ptr_as_int64(
                                             mSinkBytes,
-                                            Int64(sink_row) * Int64(mSink.stride[0]) * Int64(2) + Int64(head) * Int64(2),
+                                            Int64(sink_row)
+                                            * Int64(mSink.stride[0])
+                                            * Int64(2)
+                                            + Int64(head) * Int64(2),
                                         )
                                     )
-                                    sink_sig = _sigmoid_f32(lse_val - u32_as_f32(s_u32 << Uint32(16)))
+                                    sink_sig = _sigmoid_f32(
+                                        lse_val - u32_as_f32(s_u32 << Uint32(16))
+                                    )
                                 gate_row = (
-                                    Int64(q_row) * Int64(mGate.stride[0]) + Int64(head) * Int64(mGate.stride[1])
+                                    Int64(q_row) * Int64(mGate.stride[0])
+                                    + Int64(head) * Int64(mGate.stride[1])
                                 ) * Int64(2)
                                 gated_row = (
-                                    Int64(q_row) * Int64(mGated.stride[0]) + Int64(head) * Int64(mGated.stride[1])
+                                    Int64(q_row) * Int64(mGated.stride[0])
+                                    + Int64(head) * Int64(mGated.stride[1])
                                 ) * Int64(2)
                                 top_mask = Uint32(0xFFFF0000)
                                 for mma_d in cutlass.range_constexpr(8):
                                     dim_low = mma_d * 16 + lane_pair_base
-                                    g01 = ld_global_nc_u32(get_ptr_as_int64(mGateBytes, gate_row + Int64(dim_low * 2)))
-                                    g89 = ld_global_nc_u32(
-                                        get_ptr_as_int64(mGateBytes, gate_row + Int64((dim_low + 8) * 2))
+                                    g01 = ld_global_nc_u32(
+                                        get_ptr_as_int64(
+                                            mGateBytes, gate_row + Int64(dim_low * 2)
+                                        )
                                     )
-                                    y0 = (o_frag[0, mma_d, row_slot * 2 + 0] * inv_d) * _sigmoid_f32(u32_as_f32(g01 << Uint32(16))) * sink_sig
-                                    y1 = (o_frag[0, mma_d, row_slot * 2 + 1] * inv_d) * _sigmoid_f32(u32_as_f32(g01 & top_mask)) * sink_sig
-                                    y2 = (o_frag[0, mma_d, row_slot * 2 + 4] * inv_d) * _sigmoid_f32(u32_as_f32(g89 << Uint32(16))) * sink_sig
-                                    y3 = (o_frag[0, mma_d, row_slot * 2 + 5] * inv_d) * _sigmoid_f32(u32_as_f32(g89 & top_mask)) * sink_sig
+                                    g89 = ld_global_nc_u32(
+                                        get_ptr_as_int64(
+                                            mGateBytes,
+                                            gate_row + Int64((dim_low + 8) * 2),
+                                        )
+                                    )
+                                    y0 = (
+                                        (o_frag[0, mma_d, row_slot * 2 + 0] * inv_d)
+                                        * _sigmoid_f32(u32_as_f32(g01 << Uint32(16)))
+                                        * sink_sig
+                                    )
+                                    y1 = (
+                                        (o_frag[0, mma_d, row_slot * 2 + 1] * inv_d)
+                                        * _sigmoid_f32(u32_as_f32(g01 & top_mask))
+                                        * sink_sig
+                                    )
+                                    y2 = (
+                                        (o_frag[0, mma_d, row_slot * 2 + 4] * inv_d)
+                                        * _sigmoid_f32(u32_as_f32(g89 << Uint32(16)))
+                                        * sink_sig
+                                    )
+                                    y3 = (
+                                        (o_frag[0, mma_d, row_slot * 2 + 5] * inv_d)
+                                        * _sigmoid_f32(u32_as_f32(g89 & top_mask))
+                                        * sink_sig
+                                    )
                                     st_global_u32(
-                                        get_ptr_as_int64(mGatedBytes, gated_row + Int64(dim_low * 2)),
+                                        get_ptr_as_int64(
+                                            mGatedBytes, gated_row + Int64(dim_low * 2)
+                                        ),
                                         pack_f32x2_to_bfloat2(y0, y1),
                                     )
                                     st_global_u32(
-                                        get_ptr_as_int64(mGatedBytes, gated_row + Int64((dim_low + 8) * 2)),
+                                        get_ptr_as_int64(
+                                            mGatedBytes,
+                                            gated_row + Int64((dim_low + 8) * 2),
+                                        ),
                                         pack_f32x2_to_bfloat2(y2, y3),
                                     )
             else:
                 sComb = cute.make_tensor(
                     cute.recast_ptr(payload_u8.iterator.align(16), dtype=Float32),
-                    cute.make_layout((self.comb_o_floats + 2 * self.comb_md_floats,), stride=(1,)),
+                    cute.make_layout(
+                        (self.comb_o_floats + 2 * self.comb_md_floats,), stride=(1,)
+                    ),
                 )
                 o_words = 8 * 8 * 32
                 md_base = self.comb_o_floats
                 if is_consumer:
                     for mma_d in cutlass.range_constexpr(8):
                         for reg_id in cutlass.range_constexpr(8):
-                            sComb[warp * o_words + (mma_d * 8 + reg_id) * 32 + lane] = o_frag[0, mma_d, reg_id]
+                            sComb[warp * o_words + (mma_d * 8 + reg_id) * 32 + lane] = (
+                                o_frag[0, mma_d, reg_id]
+                            )
                     for row_slot in cutlass.range_constexpr(2):
-                        sComb[md_base + (warp * 2 + row_slot) * 32 + lane] = m_frag[0, row_slot]
-                        sComb[md_base + self.comb_md_floats + (warp * 2 + row_slot) * 32 + lane] = d_frag[0, row_slot]
+                        sComb[md_base + (warp * 2 + row_slot) * 32 + lane] = m_frag[
+                            0, row_slot
+                        ]
+                        sComb[
+                            md_base
+                            + self.comb_md_floats
+                            + (warp * 2 + row_slot) * 32
+                            + lane
+                        ] = d_frag[0, row_slot]
                 cute.arch.sync_threads()
 
-                scales = cute.make_rmem_tensor(cute.make_layout((NCW,), stride=(1,)), Float32)
+                scales = cute.make_rmem_tensor(
+                    cute.make_layout((NCW,), stride=(1,)), Float32
+                )
                 if is_consumer:
-                    mOPartBytes = cute.flatten(cute.recast_tensor(mOPart, cutlass.Uint8))
+                    mOPartBytes = cute.flatten(
+                        cute.recast_tensor(mOPart, cutlass.Uint8)
+                    )
                     for row_slot in cutlass.range_constexpr(2):
                         if row_valid[row_slot] != Int32(0):
                             m_star = Float32(-Float32.inf)
@@ -1137,7 +1388,8 @@ class RelativeDecodeKernel:
                                 if Int32(k) < num_key_groups:
                                     w = row_group + Int32(k) * num_row_groups
                                     m_star = _max_nan_f32(
-                                        m_star, sComb[md_base + (w * 2 + row_slot) * 32 + lane]
+                                        m_star,
+                                        sComb[md_base + (w * 2 + row_slot) * 32 + lane],
                                     )
                             has_mass = m_star != -Float32.inf
                             d_star = Float32(0.0)
@@ -1145,12 +1397,21 @@ class RelativeDecodeKernel:
                                 scales[k] = Float32(0.0)
                                 if Int32(k) < num_key_groups and has_mass:
                                     w = row_group + Int32(k) * num_row_groups
-                                    m_k = sComb[md_base + (w * 2 + row_slot) * 32 + lane]
+                                    m_k = sComb[
+                                        md_base + (w * 2 + row_slot) * 32 + lane
+                                    ]
                                     if m_k != -Float32.inf:
-                                        scales[k] = _exp2_approx_ftz_f32((m_k - m_star) * Float32(LOG2_E))
+                                        scales[k] = _exp2_approx_ftz_f32(
+                                            (m_k - m_star) * Float32(LOG2_E)
+                                        )
                                     d_star += (
                                         scales[k]
-                                        * sComb[md_base + self.comb_md_floats + (w * 2 + row_slot) * 32 + lane]
+                                        * sComb[
+                                            md_base
+                                            + self.comb_md_floats
+                                            + (w * 2 + row_slot) * 32
+                                            + lane
+                                        ]
                                     )
                             inv_d = Float32(0.0)
                             if has_mass and d_star > Float32(0.0):
@@ -1168,22 +1429,35 @@ class RelativeDecodeKernel:
                                     + Int64(split_idx) * Int64(mOPart.stride[2])
                                 ) * Int64(4)
                             else:
-                                mSinkBytes = cute.flatten(cute.recast_tensor(mSink, cutlass.Uint8))
+                                mSinkBytes = cute.flatten(
+                                    cute.recast_tensor(mSink, cutlass.Uint8)
+                                )
                                 if has_mass and d_star > Float32(0.0):
-                                    lse_val = m_star + cute.math.log2(d_star, fastmath=True) * Float32(LN_2)
-                                    sink_row = cutlass.select_(mSink.shape[0] > Int32(1), q_row, Int32(0))
+                                    lse_val = m_star + cute.math.log2(
+                                        d_star, fastmath=True
+                                    ) * Float32(LN_2)
+                                    sink_row = cutlass.select_(
+                                        mSink.shape[0] > Int32(1), q_row, Int32(0)
+                                    )
                                     s_u32 = ld_global_nc_u16_zext_u32(
                                         get_ptr_as_int64(
                                             mSinkBytes,
-                                            Int64(sink_row) * Int64(mSink.stride[0]) * Int64(2) + Int64(head) * Int64(2),
+                                            Int64(sink_row)
+                                            * Int64(mSink.stride[0])
+                                            * Int64(2)
+                                            + Int64(head) * Int64(2),
                                         )
                                     )
-                                    sink_sig = _sigmoid_f32(lse_val - u32_as_f32(s_u32 << Uint32(16)))
+                                    sink_sig = _sigmoid_f32(
+                                        lse_val - u32_as_f32(s_u32 << Uint32(16))
+                                    )
                                 gate_row = (
-                                    Int64(q_row) * Int64(mGate.stride[0]) + Int64(head) * Int64(mGate.stride[1])
+                                    Int64(q_row) * Int64(mGate.stride[0])
+                                    + Int64(head) * Int64(mGate.stride[1])
                                 ) * Int64(2)
                                 gated_row = (
-                                    Int64(q_row) * Int64(mGated.stride[0]) + Int64(head) * Int64(mGated.stride[1])
+                                    Int64(q_row) * Int64(mGated.stride[0])
+                                    + Int64(head) * Int64(mGated.stride[1])
                                 ) * Int64(2)
 
                             for mma_d in cutlass.range_constexpr(8):
@@ -1196,10 +1470,22 @@ class RelativeDecodeKernel:
                                         if Int32(k) < num_key_groups:
                                             w = row_group + Int32(k) * num_row_groups
                                             base = w * o_words + (mma_d * 8) * 32 + lane
-                                            a0 += scales[k] * sComb[base + (row_slot * 2 + 0) * 32]
-                                            a1 += scales[k] * sComb[base + (row_slot * 2 + 1) * 32]
-                                            a2 += scales[k] * sComb[base + (row_slot * 2 + 4) * 32]
-                                            a3 += scales[k] * sComb[base + (row_slot * 2 + 5) * 32]
+                                            a0 += (
+                                                scales[k]
+                                                * sComb[base + (row_slot * 2 + 0) * 32]
+                                            )
+                                            a1 += (
+                                                scales[k]
+                                                * sComb[base + (row_slot * 2 + 1) * 32]
+                                            )
+                                            a2 += (
+                                                scales[k]
+                                                * sComb[base + (row_slot * 2 + 4) * 32]
+                                            )
+                                            a3 += (
+                                                scales[k]
+                                                * sComb[base + (row_slot * 2 + 5) * 32]
+                                            )
                                     dim_low = mma_d * 16 + lane_pair_base
                                     o0 = a0 * inv_d
                                     o1 = a1 * inv_d
@@ -1207,40 +1493,86 @@ class RelativeDecodeKernel:
                                     o3 = a3 * inv_d
                                     if const_expr(self.split_kv):
                                         st_global_v2_f32(
-                                            get_ptr_as_int64(mOPartBytes, part_base + Int64(dim_low * 4)),
-                                            o0, o1,
+                                            get_ptr_as_int64(
+                                                mOPartBytes,
+                                                part_base + Int64(dim_low * 4),
+                                            ),
+                                            o0,
+                                            o1,
                                         )
                                         st_global_v2_f32(
-                                            get_ptr_as_int64(mOPartBytes, part_base + Int64((dim_low + 8) * 4)),
-                                            o2, o3,
+                                            get_ptr_as_int64(
+                                                mOPartBytes,
+                                                part_base + Int64((dim_low + 8) * 4),
+                                            ),
+                                            o2,
+                                            o3,
                                         )
                                     else:
-                                        mGateBytes = cute.flatten(cute.recast_tensor(mGate, cutlass.Uint8))
-                                        mGatedBytes = cute.flatten(cute.recast_tensor(mGated, cutlass.Uint8))
+                                        mGateBytes = cute.flatten(
+                                            cute.recast_tensor(mGate, cutlass.Uint8)
+                                        )
+                                        mGatedBytes = cute.flatten(
+                                            cute.recast_tensor(mGated, cutlass.Uint8)
+                                        )
                                         top_mask = Uint32(0xFFFF0000)
                                         g01 = ld_global_nc_u32(
-                                            get_ptr_as_int64(mGateBytes, gate_row + Int64(dim_low * 2))
+                                            get_ptr_as_int64(
+                                                mGateBytes,
+                                                gate_row + Int64(dim_low * 2),
+                                            )
                                         )
                                         g89 = ld_global_nc_u32(
-                                            get_ptr_as_int64(mGateBytes, gate_row + Int64((dim_low + 8) * 2))
+                                            get_ptr_as_int64(
+                                                mGateBytes,
+                                                gate_row + Int64((dim_low + 8) * 2),
+                                            )
                                         )
-                                        y0 = o0 * _sigmoid_f32(u32_as_f32(g01 << Uint32(16))) * sink_sig
-                                        y1 = o1 * _sigmoid_f32(u32_as_f32(g01 & top_mask)) * sink_sig
-                                        y2 = o2 * _sigmoid_f32(u32_as_f32(g89 << Uint32(16))) * sink_sig
-                                        y3 = o3 * _sigmoid_f32(u32_as_f32(g89 & top_mask)) * sink_sig
+                                        y0 = (
+                                            o0
+                                            * _sigmoid_f32(
+                                                u32_as_f32(g01 << Uint32(16))
+                                            )
+                                            * sink_sig
+                                        )
+                                        y1 = (
+                                            o1
+                                            * _sigmoid_f32(u32_as_f32(g01 & top_mask))
+                                            * sink_sig
+                                        )
+                                        y2 = (
+                                            o2
+                                            * _sigmoid_f32(
+                                                u32_as_f32(g89 << Uint32(16))
+                                            )
+                                            * sink_sig
+                                        )
+                                        y3 = (
+                                            o3
+                                            * _sigmoid_f32(u32_as_f32(g89 & top_mask))
+                                            * sink_sig
+                                        )
                                         st_global_u32(
-                                            get_ptr_as_int64(mGatedBytes, gated_row + Int64(dim_low * 2)),
+                                            get_ptr_as_int64(
+                                                mGatedBytes,
+                                                gated_row + Int64(dim_low * 2),
+                                            ),
                                             pack_f32x2_to_bfloat2(y0, y1),
                                         )
                                         st_global_u32(
-                                            get_ptr_as_int64(mGatedBytes, gated_row + Int64((dim_low + 8) * 2)),
+                                            get_ptr_as_int64(
+                                                mGatedBytes,
+                                                gated_row + Int64((dim_low + 8) * 2),
+                                            ),
                                             pack_f32x2_to_bfloat2(y2, y3),
                                         )
                             if const_expr(self.split_kv):
                                 if lane_quad == Int32(0) and key_group == Int32(0):
                                     lse = Float32(-Float32.inf)
                                     if has_mass and d_star > Float32(0.0):
-                                        lse = m_star + cute.math.log2(d_star, fastmath=True) * Float32(LN_2)
+                                        lse = m_star + cute.math.log2(
+                                            d_star, fastmath=True
+                                        ) * Float32(LN_2)
                                     mLsePart[q_row, head, split_idx] = lse
 
 
@@ -1287,7 +1619,9 @@ class RelativeDecodeMergeKernel:
         mGated: cute.Tensor,  # [T, Hq, 128] bf16
         stream: cuda.CUstream,
     ):
-        self.kernel(mOPart, mLsePart, mStarts, mCuSeqlensQ, mGate, mSink, mGated).launch(
+        self.kernel(
+            mOPart, mLsePart, mStarts, mCuSeqlensQ, mGate, mSink, mGated
+        ).launch(
             grid=(mStarts.shape[0], self.max_q_per_req, self.num_q_heads),
             block=[32, self.warps_per_row, 1],
             stream=stream,
@@ -1346,7 +1680,9 @@ class RelativeDecodeMergeKernel:
             )
         tile_begin = first_key // Int32(STAGE)
         tile_end = (start + Int32(STAGE - 1)) // Int32(STAGE)
-        num_hist_tiles = cutlass.select_(tile_end > tile_begin, tile_end - tile_begin, Int32(0))
+        num_hist_tiles = cutlass.select_(
+            tile_end > tile_begin, tile_end - tile_begin, Int32(0)
+        )
         active = Int32(1)
         if num_hist_tiles > Int32(0):
             tiles_per_split = (num_hist_tiles + num_splits - Int32(1)) // num_splits
@@ -1361,7 +1697,8 @@ class RelativeDecodeMergeKernel:
 
         mOPartBytes = cute.flatten(cute.recast_tensor(mOPart, cutlass.Uint8))
         row_base = (
-            Int64(q_row) * Int64(mOPart.stride[0]) + Int64(head) * Int64(mOPart.stride[1])
+            Int64(q_row) * Int64(mOPart.stride[0])
+            + Int64(head) * Int64(mOPart.stride[1])
         ) * Int64(4) + Int64(lane * 16)
         split_stride_bytes = Int64(mOPart.stride[2]) * Int64(4)
         acc0 = Float32(0.0)
@@ -1377,7 +1714,9 @@ class RelativeDecodeMergeKernel:
                 lv_lane = mLsePart[q_row, head, lane]
             m_row = lv_lane
             for offset in cutlass.range_constexpr(5):
-                m_row = _max_nan_f32(m_row, cute.arch.shuffle_sync_bfly(m_row, offset=1 << offset))
+                m_row = _max_nan_f32(
+                    m_row, cute.arch.shuffle_sync_bfly(m_row, offset=1 << offset)
+                )
             w_lane = Float32(0.0)
             if m_row != -Float32.inf and lv_lane != -Float32.inf:
                 w_lane = _exp2_approx_ftz_f32((lv_lane - m_row) * log2_e)
@@ -1390,16 +1729,27 @@ class RelativeDecodeMergeKernel:
                     w2 = cute.arch.shuffle_sync(w_lane, sp + Int32(2 * WPR))
                     w3 = cute.arch.shuffle_sync(w_lane, sp + Int32(3 * WPR))
                     x0, x1, x2, x3 = ld_global_v4_f32(
-                        get_ptr_as_int64(mOPartBytes, row_base + Int64(sp) * split_stride_bytes)
+                        get_ptr_as_int64(
+                            mOPartBytes, row_base + Int64(sp) * split_stride_bytes
+                        )
                     )
                     y0, y1, y2, y3 = ld_global_v4_f32(
-                        get_ptr_as_int64(mOPartBytes, row_base + Int64(sp + Int32(WPR)) * split_stride_bytes)
+                        get_ptr_as_int64(
+                            mOPartBytes,
+                            row_base + Int64(sp + Int32(WPR)) * split_stride_bytes,
+                        )
                     )
                     z0, z1, z2, z3 = ld_global_v4_f32(
-                        get_ptr_as_int64(mOPartBytes, row_base + Int64(sp + Int32(2 * WPR)) * split_stride_bytes)
+                        get_ptr_as_int64(
+                            mOPartBytes,
+                            row_base + Int64(sp + Int32(2 * WPR)) * split_stride_bytes,
+                        )
                     )
                     u0, u1, u2, u3 = ld_global_v4_f32(
-                        get_ptr_as_int64(mOPartBytes, row_base + Int64(sp + Int32(3 * WPR)) * split_stride_bytes)
+                        get_ptr_as_int64(
+                            mOPartBytes,
+                            row_base + Int64(sp + Int32(3 * WPR)) * split_stride_bytes,
+                        )
                     )
                     acc0 += w0 * x0 + w1 * y0 + w2 * z0 + w3 * u0
                     acc1 += w0 * x1 + w1 * y1 + w2 * z1 + w3 * u1
@@ -1409,7 +1759,9 @@ class RelativeDecodeMergeKernel:
                 while sp < active:
                     w = cute.arch.shuffle_sync(w_lane, sp)
                     o0, o1, o2, o3 = ld_global_v4_f32(
-                        get_ptr_as_int64(mOPartBytes, row_base + Int64(sp) * split_stride_bytes)
+                        get_ptr_as_int64(
+                            mOPartBytes, row_base + Int64(sp) * split_stride_bytes
+                        )
                     )
                     acc0 += w * o0
                     acc1 += w * o1
@@ -1424,7 +1776,9 @@ class RelativeDecodeMergeKernel:
                 sp += Int32(32)
             m_row = m_local
             for offset in cutlass.range_constexpr(5):
-                m_row = _max_nan_f32(m_row, cute.arch.shuffle_sync_bfly(m_row, offset=1 << offset))
+                m_row = _max_nan_f32(
+                    m_row, cute.arch.shuffle_sync_bfly(m_row, offset=1 << offset)
+                )
             s_local = Float32(0.0)
             if m_row != -Float32.inf:
                 sp = lane
@@ -1441,7 +1795,9 @@ class RelativeDecodeMergeKernel:
                     if lv != -Float32.inf:
                         w = _exp2_approx_ftz_f32((lv - m_row) * log2_e)
                         o0, o1, o2, o3 = ld_global_v4_f32(
-                            get_ptr_as_int64(mOPartBytes, row_base + Int64(sp) * split_stride_bytes)
+                            get_ptr_as_int64(
+                                mOPartBytes, row_base + Int64(sp) * split_stride_bytes
+                            )
                         )
                         acc0 += w * o0
                         acc1 += w * o1
@@ -1470,7 +1826,8 @@ class RelativeDecodeMergeKernel:
                 s_u32 = ld_global_nc_u16_zext_u32(
                     get_ptr_as_int64(
                         mSinkBytes,
-                        Int64(sink_row) * Int64(mSink.stride[0]) * Int64(2) + Int64(head) * Int64(2),
+                        Int64(sink_row) * Int64(mSink.stride[0]) * Int64(2)
+                        + Int64(head) * Int64(2),
                     )
                 )
                 sink_sig = _sigmoid_f32(lse - u32_as_f32(s_u32 << Uint32(16)))
@@ -1478,7 +1835,11 @@ class RelativeDecodeMergeKernel:
             mGatedBytes = cute.flatten(cute.recast_tensor(mGated, cutlass.Uint8))
             gate_ptr = get_ptr_as_int64(
                 mGateBytes,
-                (Int64(q_row) * Int64(mGate.stride[0]) + Int64(head) * Int64(mGate.stride[1])) * Int64(2)
+                (
+                    Int64(q_row) * Int64(mGate.stride[0])
+                    + Int64(head) * Int64(mGate.stride[1])
+                )
+                * Int64(2)
                 + Int64(lane * 8),
             )
             g01, g23 = ld_global_nc_v2_u32(gate_ptr)
@@ -1498,7 +1859,11 @@ class RelativeDecodeMergeKernel:
             y3 = (t3 * inv_s) * _sigmoid_f32(u32_as_f32(g23 & top_mask)) * sink_sig
             gated_ptr = get_ptr_as_int64(
                 mGatedBytes,
-                (Int64(q_row) * Int64(mGated.stride[0]) + Int64(head) * Int64(mGated.stride[1])) * Int64(2)
+                (
+                    Int64(q_row) * Int64(mGated.stride[0])
+                    + Int64(head) * Int64(mGated.stride[1])
+                )
+                * Int64(2)
                 + Int64(lane * 8),
             )
             st_global_v2_u32(

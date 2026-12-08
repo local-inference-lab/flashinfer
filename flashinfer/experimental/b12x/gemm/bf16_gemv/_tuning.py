@@ -40,6 +40,7 @@ class GemvQuery:
 
 _PREFILL_TK128_TILES = (
     (16, 64, 128, 1, 2),
+    (48, 64, 128, 3, 2),
     (64, 64, 128, 4, 2),
     (128, 64, 128, 4, 2),
 )
@@ -178,9 +179,26 @@ def _weight_bytes(query) -> int:
     return query.in_features * query.out_features * elem_bytes
 
 
+def _wide_lm_head_excludes_torch(query, sm_count: int | None) -> bool:
+    """Prune cuBLASLt Kernel2 for wide-N LM head M=17..64 when Bf16PrefillKernel is eligible (SM120 >=128 SMs, DN27-8)."""
+    return (
+        sm_count is not None
+        and sm_count >= 128
+        and _prefill_eligible(query)
+        and query.out_features >= 32768
+        and 17 <= query.max_rows <= 64
+        and query.in_features >= 1024
+    )
+
+
 def default_config(query, device):
     sm_count = _device_sm_count(device)
-    if _tc_eligible(query) and query.max_rows <= 16 and query.out_features <= 4096:
+    weight_bytes = _weight_bytes(query)
+    wide_lm_no_torch = _wide_lm_head_excludes_torch(query, sm_count)
+    tc_excludes_torch = (
+        _tc_eligible(query) and query.max_rows <= 16 and query.out_features <= 4096
+    )
+    if tc_excludes_torch:
         n_blocks = (query.out_features + 15) // 16
         tc_splits = _tc_split_k_candidates(query, device)
         if (
@@ -192,7 +210,7 @@ def default_config(query, device):
             dram_floor = (
                 96
                 if (
-                    _weight_bytes(query) >= (1 << 20)
+                    weight_bytes >= (1 << 20)
                     and any(n_blocks * sk >= 96 for sk in tc_splits if sk > 1)
                 )
                 else 0
@@ -205,14 +223,22 @@ def default_config(query, device):
             return GemvConfig(backend="tc", split_k=best_sk)
         if query.max_rows > 8:
             # efficiency_predicates prunes backend="torch" whenever _tc_eligible,
-            # max_rows <= 16, and out_features <= 4096 regardless of sm_count.
-            # _tc_split_k_candidates returns a non-empty ascending tuple with 1
-            # first whenever present (out_features >= 497 / n_blocks >= 32 or no
-            # legal split_k > 1), so tc_splits[0] yields split_k=1 when legal and
-            # otherwise the smallest legal split_k > 1 (e.g., out_features <= 496
-            # on <96-SM / device=None).
+            # max_rows <= 16, and out_features <= 4096 regardless of sm_count
+            # (or for small-N shapes with M <= 32). _tc_split_k_candidates
+            # returns a non-empty ascending tuple with 1 first whenever present
+            # (out_features >= 497 / n_blocks >= 32 or no legal split_k > 1), so
+            # tc_splits[0] yields split_k=1 when legal and otherwise the
+            # smallest legal split_k > 1 (e.g., out_features <= 496 on <96-SM /
+            # device=None).
             return GemvConfig(backend="tc", split_k=tc_splits[0])
-    if _torch_eligible(query) and query.max_rows > 8:
+    if wide_lm_no_torch:
+        if query.in_features % 128 == 0:
+            opt_tile = (
+                (48, 64, 128, 3, 2) if query.max_rows <= 48 else (64, 64, 128, 4, 2)
+            )
+            return GemvConfig(backend="prefill", prefill_tile=opt_tile)
+        return GemvConfig(backend="prefill", prefill_tile=None)
+    if _torch_eligible(query) and query.max_rows > 8 and not tc_excludes_torch:
         return GemvConfig(backend="torch")
     n_tiles = (query.out_features + 63) // 64
     minimum_mma_rows = 24 if n_tiles >= 64 else ((64 + n_tiles - 1) // n_tiles) * 32
@@ -390,8 +416,9 @@ def _parameters(query, device):
         else 0
     )
 
+    wide_lm_no_torch = _wide_lm_head_excludes_torch(query, sm_count)
     prefill_large = (
-        query.max_rows >= 24
+        query.max_rows >= 17
         and query.out_features >= 8192
         and query.in_features >= 1024
     )
@@ -409,13 +436,16 @@ def _parameters(query, device):
             "prefill_tile": prefill_tiles,
         },
         predicates=(eligible,),
-        # Large-N prefill projections (M >= 24, N >= 8192, K >= 1024) expose
+        # Large-N prefill projections (M >= 17, N >= 8192, K >= 1024) expose
         # compact tk=128 TMA configs alongside torch; smaller shapes prune the
         # legacy tk=64 prefill kernel outside audit. Likewise, for
         # small-M decode shapes (M <= 16, N <= 4096) where single-launch
         # TC-GEMV is eligible, hot-L2 benchmarking over-favors cuBLASLt
         # two-kernel split-K which is slower in cold DRAM across 93 layers.
-        # At M >= 17 cuBLASLt TMA beats TC-GEMV even in cold DRAM.
+        # Small-N shapes (N <= 512, M <= 32, weight <= 16 MiB) also block
+        # cuBLASLt 2-kernel split-K (DN27-7). For wide LM head shapes
+        # (N >= 32768, 17 <= M <= 64) when Bf16PrefillKernel is eligible,
+        # cuBLASLt Kernel2 is pruned (DN27-8).
         # Similarly, on >=96-SM GPUs (e.g. RTX PRO 5000 110 SMs, RTX PRO 6000
         # 188 SMs), DRAM-bound weights (>=1 MiB) need at least 96 CTAs when
         # using split-K (`split_k > 1`) to hide GDDR7 latency; hot-L2 tuning
@@ -439,9 +469,14 @@ def _parameters(query, device):
                 )
                 and not (
                     choice["backend"] == "torch"
-                    and _tc_eligible(query)
-                    and query.max_rows <= 16
-                    and query.out_features <= 4096
+                    and (
+                        (
+                            _tc_eligible(query)
+                            and query.max_rows <= 16
+                            and query.out_features <= 4096
+                        )
+                        or wide_lm_no_torch
+                    )
                 )
                 and not (
                     choice["backend"] == "tc"
@@ -485,7 +520,7 @@ TUNING = TuningContract(
             when=FrozenMapping({"backend": "prefill"}),
         ),
     ),
-    candidate_contract_version=23,
+    candidate_contract_version=24,
     parameters=_parameters,
     materialize=lambda query, device, choice: GemvConfig(**dict(choice)),
 )

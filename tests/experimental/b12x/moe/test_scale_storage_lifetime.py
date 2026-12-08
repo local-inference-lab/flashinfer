@@ -255,15 +255,24 @@ def test_dynamic_nvfp4_tail_views_reject_materialization_during_capture(monkeypa
     )
     spec = SimpleNamespace(is_gated=True)
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+    # 32-aligned widths run swapped FC1 on the joint scale plane and need no tail views.
+    _impl._ensure_dynamic_nvfp4_tail_views(
+        views, 320, 2560, activation_spec=spec, immutable_scales=True
+    )
+    assert views.w13_up_sf is None
+    assert views.w13_gate_sf is None
+    assert views.dynamic_down_fp4 is None
     with pytest.raises(RuntimeError, match="before CUDA graph capture"):
         _impl._ensure_dynamic_nvfp4_tail_views(
-            views, 320, 2560, activation_spec=spec, immutable_scales=True
+            views, 336, 2560, activation_spec=spec, immutable_scales=True
         )
     # Once materialized eagerly before capture, capture succeeds without work.
     views.w13_up_sf = torch.empty(1)
     views.w13_gate_sf = torch.empty(1)
+    views.dynamic_down_fp4 = torch.empty(1)
+    views.dynamic_down_sf = torch.empty(1)
     _impl._ensure_dynamic_nvfp4_tail_views(
-        views, 320, 2560, activation_spec=spec, immutable_scales=True
+        views, 336, 2560, activation_spec=spec, immutable_scales=True
     )
 
 
@@ -274,7 +283,7 @@ def test_prepared_moe_out_reuses_nvfp4_tail_views_under_cuda_graph(monkeypatch):
     from b12x.testing.reference.helpers import require_b12x
 
     device = require_b12x()
-    E, K, N, M, top_k = 8, 512, 320, 64, 2
+    E, K, N, M, top_k = 8, 512, 336, 64, 2
     gen = torch.Generator(device="cpu").manual_seed(20261130)
 
     w13 = torch.randint(
@@ -347,7 +356,7 @@ def test_prepared_moe_out_reuses_nvfp4_tail_views_under_cuda_graph(monkeypatch):
         return PreparedCall(run=lambda: state.run(binding))
 
     PreparationSession(compile_workers=0, autotune=False).prepare(
-        (plan.request(name="moe_n320", prepare_call=prep),)
+        (plan.request(name="moe_n336", prepare_call=prep),)
     )
     # Match Ignition's post-finalization view release before compiled warmup.
     experts.release_weight_views()

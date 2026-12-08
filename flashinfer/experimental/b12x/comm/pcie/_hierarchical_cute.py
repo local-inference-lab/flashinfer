@@ -17,7 +17,7 @@ from b12x._lib.compiler import KernelCompileSpec
 from b12x._lib.compiler import compile as b12x_compile
 from b12x._lib.compile_plan import attach_programs
 from b12x._lib.runtime_control import raise_if_kernel_resolution_frozen
-from b12x._lib.utils.device import current_cuda_stream
+from b12x._lib.utils.device import current_cuda_stream, require_min_compute_sms
 from b12x._lib.utils.pointers import make_ptr
 
 from ._cute_intrinsics import pack_f32x2_to_bf16x2, unpack_bf16x2
@@ -862,6 +862,12 @@ def get_hierarchical_launcher(
         padded_slabs = tuple(int(address) for address in slab_addresses) + (0,) * (
             _MAX_WORLD_SIZE - world_size
         )
+        launch_stream = current_cuda_stream()
+        require_min_compute_sms(
+            int(blocks),
+            stream=launch_stream,
+            owner="PCIe hierarchical",
+        )
         raw(
             *(
                 make_ptr(
@@ -892,7 +898,7 @@ def get_hierarchical_launcher(
             final1_offset,
             elements,
             blocks,
-            current_cuda_stream(),
+            launch_stream,
         )
 
     return attach_programs(run, raw)

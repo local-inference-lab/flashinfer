@@ -32,12 +32,15 @@ from typing import Mapping
 import torch
 
 from .._shared.p8.rates import (
+    COMPANDER_SCALE_BY_ALPHABET,
     PAIR_MIX_INCREMENT,
     PAIR_MIX_MULTIPLIER,
     PER_EXPERT_SCHEMA,
     PER_EXPERT_SCHEMA_V2,
     PER_EXPERT_SCHEMAS,
     RATE_TILE_U32,
+    SUPPORTED_ALPHABETS,
+    validate_alphabet_and_compander,
 )
 from .config import (
     RateGranularity,
@@ -152,18 +155,6 @@ def _int_field(
         ) from exc
 
 
-def _float_field(
-    metadata: Mapping[str, object], *names: str, default: object = ...
-) -> float:
-    value = _field(metadata, *names, default=default)
-    try:
-        return float(str(value)) if isinstance(value, str) else float(value)
-    except (TypeError, ValueError) as exc:
-        raise ValueError(
-            f"TrellisMX metadata {names[0]!r} must be a number; got {value!r}"
-        ) from exc
-
-
 def _text_field(
     metadata: Mapping[str, object], *names: str, default: object = ...
 ) -> str:
@@ -222,29 +213,7 @@ class TrellisMxMetadata:
                 "older label 'procedural-mcg-alpha2'); refusing to interpret "
                 "another codec"
             )
-        # GLM-5.3 sidecars carry the older ``procedural-mcg-alpha2`` label and
-        # no compander field: that label *is* the alpha-2 compander, so 2.0 is
-        # implied. The canonical ``procedural-npk`` id must state it, and a
-        # present value other than 2.0 is always rejected.
-        if "compander_scale" in metadata:
-            compander = _float_field(metadata, "compander_scale")
-            if compander != COMPANDER_SCALE:
-                raise ValueError(
-                    "TrellisMX compander_scale must be 2.0; got "
-                    f"{compander!r} (a different compander is a different law)"
-                )
-        elif law == "procedural-mcg-alpha2":
-            compander = COMPANDER_SCALE
-        else:
-            raise ValueError(
-                "TrellisMX metadata is missing required field 'compander_scale'; "
-                f"law {law!r} does not imply it"
-            )
-        alphabet = _text_field(metadata, "alphabet")
-        if alphabet != ALPHABET:
-            raise ValueError(
-                f"TrellisMX alphabet must be {ALPHABET!r}; got {alphabet!r}"
-            )
+        alphabet, compander = validate_alphabet_and_compander(metadata, law=law)
         scale = _text_field(metadata, "scale")
         if scale != SCALE_GRID:
             raise ValueError(f"TrellisMX scale must be {SCALE_GRID!r}; got {scale!r}")
@@ -891,6 +860,7 @@ class TrellisMxWeights:
     intermediate_scales: ScaleFactors
     output_scales: ScaleFactors
     expert_sign_patterns: torch.Tensor
+    alphabet: str = ALPHABET
 
     def __post_init__(self) -> None:
         for name in ("w13", "w2"):
@@ -904,6 +874,11 @@ class TrellisMxWeights:
                 )
         if not isinstance(self.expert_sign_patterns, torch.Tensor):
             raise TypeError("TrellisMxWeights.expert_sign_patterns must be a tensor")
+        if self.alphabet not in SUPPORTED_ALPHABETS:
+            raise ValueError(
+                f"TrellisMxWeights.alphabet must be one of {sorted(SUPPORTED_ALPHABETS)!r}; "
+                f"got {self.alphabet!r}"
+            )
 
 
 @dataclass(frozen=True)
@@ -920,6 +895,14 @@ class TrellisMxPerExpertWeights:
     intermediate_scales: ScaleFactors
     output_scales: ScaleFactors
     expert_sign_patterns: torch.Tensor
+    alphabet: str = ALPHABET
+
+    def __post_init__(self) -> None:
+        if self.alphabet not in SUPPORTED_ALPHABETS:
+            raise ValueError(
+                "TrellisMxPerExpertWeights.alphabet must be one of "
+                f"{sorted(SUPPORTED_ALPHABETS)!r}; got {self.alphabet!r}"
+            )
 
 
 def _require(
@@ -1077,7 +1060,9 @@ def validate_trellismx_tensors(
     has_plain = any(name in tensors for name in PLAIN_SCALE_NAMES)
     has_csf = any(name in tensors for name in CSF_SCALE_NAMES)
     has_row_base_csf = any(name in tensors for name in ROW_BASE_CSF_NAMES)
-    scale_family_count = sum(bool(flag) for flag in (has_plain, has_csf, has_row_base_csf))
+    scale_family_count = sum(
+        bool(flag) for flag in (has_plain, has_csf, has_row_base_csf)
+    )
     if scale_family_count > 1:
         raise ValueError(
             "TrellisMX sidecar carries both plain and CSF weight scales; a "
@@ -1114,7 +1099,10 @@ def validate_trellismx_tensors(
                     f"TrellisMX sidecar is missing row-base CSF tensor {name!r}"
                 )
         _require(
-            tensors, "w13_scale_csf_base", dtype=torch.uint8, shape=(experts * 2 * local,)
+            tensors,
+            "w13_scale_csf_base",
+            dtype=torch.uint8,
+            shape=(experts * 2 * local,),
         )
         _require(
             tensors,
@@ -1306,6 +1294,7 @@ def build_trellismx_weights(
             ),
             output_scales=ScaleFactors(tensors["down_svh_fp16"]),
             expert_sign_patterns=signs,
+            alphabet=meta.alphabet,
         )
     return TrellisMxWeights(
         w13=tensors["w13_trellis"],
@@ -1318,6 +1307,7 @@ def build_trellismx_weights(
         ),
         output_scales=ScaleFactors(tensors["down_svh_fp16"]),
         expert_sign_patterns=signs,
+        alphabet=meta.alphabet,
     )
 
 

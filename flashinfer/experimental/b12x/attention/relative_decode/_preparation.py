@@ -29,7 +29,7 @@ from ._tuning import TUNING, RelativeDecodeConfig, RelativeDecodeQuery
 
 _FORWARD_ID = "attention.relative_decode.forward"
 _MERGE_ID = "attention.relative_decode.merge"
-_COMPILE_VERSION = 4
+_COMPILE_VERSION = 5
 
 _FORWARD_OPERANDS = (
     ("q", 3, cutlass.BFloat16, 16),
@@ -205,7 +205,9 @@ class PreparedRelativeDecode:
             raise ValueError(f"starts must be 1-D, got rank {starts.ndim}")
         batch = int(starts.shape[0])
         if not 0 < batch <= query.max_batch:
-            raise ValueError(f"batch {batch} exceeds planned max_batch {query.max_batch}")
+            raise ValueError(
+                f"batch {batch} exceeds planned max_batch {query.max_batch}"
+            )
         if tuple(cu_seqlens_q.shape) != (batch + 1,):
             raise ValueError("cu_seqlens_q shape disagrees with starts")
 
@@ -213,22 +215,28 @@ class PreparedRelativeDecode:
             raise ValueError(f"q must be 3-D, got rank {q.ndim}")
         total_q = int(q.shape[0])
         if not 0 < total_q <= query.max_total_q:
-            raise ValueError(
-                f"q rows {total_q} must be in [1, {query.max_total_q}]"
-            )
+            raise ValueError(f"q rows {total_q} must be in [1, {query.max_total_q}]")
         if tuple(q.shape[1:]) != (query.num_q_heads, query.head_dim):
             raise ValueError(
                 f"q trailing shape must be ({query.num_q_heads}, {query.head_dim}), got {tuple(q.shape[1:])}"
             )
         if tuple(gate.shape) != tuple(q.shape):
-            raise ValueError(f"gate shape {tuple(gate.shape)} must match q shape {tuple(q.shape)}")
+            raise ValueError(
+                f"gate shape {tuple(gate.shape)} must match q shape {tuple(q.shape)}"
+            )
         if tuple(gated.shape) != tuple(q.shape):
-            raise ValueError(f"gated shape {tuple(gated.shape)} must match q shape {tuple(q.shape)}")
+            raise ValueError(
+                f"gated shape {tuple(gated.shape)} must match q shape {tuple(q.shape)}"
+            )
         expected_kv_shape = (total_q, query.num_kv_heads, query.head_dim)
         if tuple(new_k.shape) != expected_kv_shape:
-            raise ValueError(f"new_k shape must be {expected_kv_shape}, got {tuple(new_k.shape)}")
+            raise ValueError(
+                f"new_k shape must be {expected_kv_shape}, got {tuple(new_k.shape)}"
+            )
         if tuple(new_v.shape) != expected_kv_shape:
-            raise ValueError(f"new_v shape must be {expected_kv_shape}, got {tuple(new_v.shape)}")
+            raise ValueError(
+                f"new_v shape must be {expected_kv_shape}, got {tuple(new_v.shape)}"
+            )
         # The kernel reads bias[:, :, :caps.rel_extent] for distances 0 <= d < rel_extent
         # while permitting wider backing tables.
         if (
@@ -240,7 +248,9 @@ class PreparedRelativeDecode:
                 f"bias must have shape ({total_q}, {query.num_q_heads}, >= {query.rel_extent}), "
                 f"got {tuple(bias.shape)}"
             )
-        sink = validate_and_normalize_sink(sink, total_q=total_q, num_q_heads=query.num_q_heads)
+        sink = validate_and_normalize_sink(
+            sink, total_q=total_q, num_q_heads=query.num_q_heads
+        )
 
         if query.is_window:
             if state_rows is None or tuple(state_rows.shape) != (batch,):
@@ -275,7 +285,9 @@ class PreparedRelativeDecode:
                 or page_table.shape[0] != batch
                 or page_table.shape[1] < 1
             ):
-                raise ValueError("paged relative_decode requires page_table [B, max_pages]")
+                raise ValueError(
+                    "paged relative_decode requires page_table [B, max_pages]"
+                )
             state_rows = self.dummy_state_rows if state_rows is None else state_rows
             staged_k = self.dummy_staged if staged_k is None else staged_k
             staged_v = self.dummy_staged if staged_v is None else staged_v
@@ -297,7 +309,15 @@ class PreparedRelativeDecode:
             "sink": sink,
             "gated": gated,
         }
-        aligned_stride_names = {"q", "new_k", "new_v", "k_cache", "v_cache", "gate", "gated"}
+        aligned_stride_names = {
+            "q",
+            "new_k",
+            "new_v",
+            "k_cache",
+            "v_cache",
+            "gate",
+            "gated",
+        }
         if query.is_window and not query.commit_ring:
             aligned_stride_names.update(("staged_k", "staged_v"))
         for name, rank, dt, align in _FORWARD_OPERANDS:
@@ -312,7 +332,11 @@ class PreparedRelativeDecode:
                     aligned_strides=name in aligned_stride_names,
                 )
 
-        if tuple(k_cache.shape[1:]) != (query.page_or_window, query.num_kv_heads, query.head_dim):
+        if tuple(k_cache.shape[1:]) != (
+            query.page_or_window,
+            query.num_kv_heads,
+            query.head_dim,
+        ):
             raise ValueError("k_cache shape disagrees with plan")
         if k_cache.shape != v_cache.shape:
             raise ValueError("k_cache and v_cache shapes must match")
@@ -329,7 +353,9 @@ class PreparedRelativeDecode:
         else:
             o_part, lse_part = self.dummy_part
 
-        scale = float(softmax_scale) if softmax_scale is not None else query.head_dim**-0.5
+        scale = (
+            float(softmax_scale) if softmax_scale is not None else query.head_dim**-0.5
+        )
         return Binding(
             plan=plan,
             q=q,
@@ -444,7 +470,9 @@ def make_plan(caps, *, invocation=None, override=None) -> Plan:
             programs=programs,
             dummy_part=make_dummy_part(query.num_q_heads, query.head_dim, dev),
             dummy_staged=torch.zeros(
-                (1, 1, query.num_kv_heads, query.head_dim), dtype=torch.uint8, device=dev
+                (1, 1, query.num_kv_heads, query.head_dim),
+                dtype=torch.uint8,
+                device=dev,
             ),
             dummy_page_table=torch.zeros((1, 1), dtype=torch.int32, device=dev),
             dummy_state_rows=torch.zeros((1,), dtype=torch.int64, device=dev),

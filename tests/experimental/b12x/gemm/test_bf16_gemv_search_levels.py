@@ -749,7 +749,8 @@ def test_small_sm_tc_split_k_allows_3x_sm_min_128_ctas():
         selected = {c for _, c in TUNING.choices(q, gb10)}
         assert default in selected
         assert GemvConfig(backend="tc", split_k=4) in selected
-        
+
+
 @pytest.mark.parametrize("bias_dtype", ["bfloat16", "float32"])
 @pytest.mark.parametrize("output_dtype", ["bfloat16", "float32"])
 def test_tensor_core_accepts_bias_on_cpu(bias_dtype, output_dtype):
@@ -894,3 +895,107 @@ def test_small_k16_default_membership_across_devices():
                     assert GemvConfig(backend="torch") not in selected
                 if 9 <= rows <= 16 and n <= 4096:
                     assert default == GemvConfig(backend="tc", split_k=1)
+
+
+def test_wide_lm_head_and_small_n_exclude_cublaslt():
+    sm120 = DeviceIdentity("nvidia", (12, 0), 188, "RTX PRO 6000 Blackwell")
+    sm121 = DeviceIdentity("nvidia", (12, 1), 48, "DGX Spark GB10")
+    for rows, expected_tile in (
+        (17, (48, 64, 128, 3, 2)),
+        (48, (48, 64, 128, 3, 2)),
+        (49, (64, 64, 128, 4, 2)),
+        (64, (64, 64, 128, 4, 2)),
+    ):
+        q = replace(
+            query(),
+            max_rows=rows,
+            in_features=5120,
+            out_features=43136,
+            autotune_effort="default",
+        )
+        default = TUNING.default_config(q, sm120)
+        assert default == GemvConfig(backend="prefill", prefill_tile=expected_tile)
+        TUNING.validate_config(q, default, sm120)
+        selected = {c for _, c in TUNING.choices(q, sm120)}
+        audit_selected = {
+            c for _, c in TUNING.choices(replace(q, autotune_effort="audit"), sm120)
+        }
+        assert default in selected
+        assert GemvConfig(backend="torch") not in selected
+        assert GemvConfig(backend="torch") in audit_selected
+        # Low-SM SM121 keeps torch unpruned.
+        sm121_selected = {c for _, c in TUNING.choices(q, sm121)}
+        assert GemvConfig(backend="torch") in sm121_selected
+
+    # Small-N shapes with M > 16 keep torch available so autotuning can pick cuBLASLt.
+    for rows in (17, 24, 32):
+        q_small = replace(
+            query(),
+            max_rows=rows,
+            in_features=5120,
+            out_features=384,
+            autotune_effort="default",
+        )
+        for dev in (sm120, sm121):
+            selected = {c for _, c in TUNING.choices(q_small, dev)}
+            assert GemvConfig(backend="torch") in selected
+
+
+def test_draft_lm_nvfp4_wide_n_policy_and_mhc_knobs(monkeypatch):
+    import inspect
+
+    from b12x._lib.dense_gemm.policy import _select_default_mma_tiler_mn
+    from b12x.norm.mhc._split_lagged import (
+        compile_cluster_post_y_norm,
+        mhc_post_ynorm_cluster2_max_m,
+        mhc_post_ynorm_cluster4_max_m,
+        mhc_ro_m8_k_steps,
+        readonly_fn_m8_grid_ctas,
+        split_lagged_cluster_size,
+    )
+
+    # N=43136 on 188-SM keeps (64, 128) for m <= 64 and (128, 128) for m > 64;
+    # very wide N=65536 keeps (64, 64) for m <= 64 and (128, 128) for m > 64.
+    for m in (48, 60, 64):
+        assert _select_default_mma_tiler_mn(m, 43136, 188, is_mxfp8=False) == (64, 128)
+    for m in (80, 128):
+        assert _select_default_mma_tiler_mn(m, 43136, 188, is_mxfp8=False) == (128, 128)
+    for m in (48, 64):
+        assert _select_default_mma_tiler_mn(m, 65536, 188, is_mxfp8=False) == (64, 64)
+
+    monkeypatch.delenv("B12X_MHC_POST_YNORM_CLUSTER4_MAX_M", raising=False)
+    monkeypatch.delenv("B12X_MHC_POST_YNORM_CLUSTER2_MAX_M", raising=False)
+    monkeypatch.delenv("B12X_MHC_RO_M8_K_STEPS", raising=False)
+    assert split_lagged_cluster_size(41) == 4
+    assert split_lagged_cluster_size(42) == 2
+    assert split_lagged_cluster_size(64) == 2
+    assert split_lagged_cluster_size(65) == 1
+    assert mhc_ro_m8_k_steps(5120) == 2
+    assert readonly_fn_m8_grid_ctas(5120, 188) == 80
+    assert readonly_fn_m8_grid_ctas(5120, 48) == 40
+
+    monkeypatch.setenv("B12X_MHC_RO_M8_K_STEPS", "1")
+    assert readonly_fn_m8_grid_ctas(5120, 188) == 160
+    monkeypatch.setenv("B12X_MHC_RO_M8_K_STEPS", "4")
+    assert readonly_fn_m8_grid_ctas(5120, 188) == 40
+
+    # Fail-fast env validation on malformed mHC knobs.
+    for bad in ("3", "0", "-1", "abc"):
+        monkeypatch.setenv("B12X_MHC_RO_M8_K_STEPS", bad)
+        with pytest.raises(ValueError, match="B12X_MHC_RO_M8_K_STEPS"):
+            mhc_ro_m8_k_steps(5120)
+    monkeypatch.setenv("B12X_MHC_POST_YNORM_CLUSTER4_MAX_M", "-5")
+    with pytest.raises(ValueError, match="B12X_MHC_POST_YNORM_CLUSTER4_MAX_M"):
+        mhc_post_ynorm_cluster4_max_m()
+    monkeypatch.setenv("B12X_MHC_POST_YNORM_CLUSTER2_MAX_M", "nope")
+    with pytest.raises(ValueError, match="B12X_MHC_POST_YNORM_CLUSTER2_MAX_M"):
+        mhc_post_ynorm_cluster2_max_m()
+
+    # Hot-path run() inside compile_cluster_post_y_norm must not read os.environ.
+    src = inspect.getsource(compile_cluster_post_y_norm)
+    run_body = src.split("def run(", maxsplit=1)[1]
+    assert "os.environ" not in run_body
+    assert "mhc_post_ynorm_cluster" not in run_body
+    assert "split_lagged_cluster_size(" not in run_body.replace(
+        "_select_split_lagged_cluster_size(", ""
+    )

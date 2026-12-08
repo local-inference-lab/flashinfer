@@ -954,9 +954,10 @@ def _tuning_parameters(query, device):
     def prefer_tc_gemv(parameters):
         # Single-launch TC-GEMV streams MXFP8/NVFP4 weights once directly from
         # DRAM without TMA wave tails or SplitKReduce. For MXFP8 at M <= 28 it
-        # beats most dense GEMMs, while M in [6, 28] retains a compact subset of
-        # TMA A16 and (for wide N >= 16384) quantized M64xN64 candidates. For
-        # NVFP4 it prunes TMA A16 while keeping quantized A4 candidates raced.
+        # beats most dense GEMMs, while retaining compact TMA A16 K256
+        # candidates across M in [1, 28] and (for wide N >= 16384) quantized
+        # M64xN64 candidates across M in [6, 28]. For NVFP4 it prunes TMA A16
+        # while keeping quantized A4 candidates raced.
         if mxfp8_tc_gemv:
             if (
                 query.num_tokens > 28
@@ -967,30 +968,33 @@ def _tuning_parameters(query, device):
                 )
             ):
                 return True
-            if 6 <= query.num_tokens <= 28:
-                if parameters["mode"] == "a16" and parameters["a16_backend"] == "auto":
-                    return (
-                        parameters["tile_m"] == 16
-                        and parameters["tile_n"] in (32, 64, 128)
-                        and parameters["tile_k"] == 256
-                        and parameters["split_k"] == 1
-                        and parameters["mma_warps"] == 4
+            if parameters["mode"] == "a16" and parameters["a16_backend"] == "auto":
+                return (
+                    parameters["tile_m"] == 16
+                    and parameters["tile_n"] in (32, 64, 128)
+                    and parameters["tile_k"] == 256
+                    and parameters["split_k"] == 1
+                    and parameters["mma_warps"] == 4
+                )
+            if (
+                query.num_tokens >= 6
+                and parameters["mode"] == "quantized"
+                and query.out_features >= 16384
+            ):
+                dense = parameters["dense_config"]
+                return (
+                    dense is not None
+                    and dense["tile_m"] == 64
+                    and dense["tile_n"] == 64
+                    and (
+                        dense["tile_k"] == 256
+                        or (query.num_tokens > 16 and dense["tile_k"] == 128)
                     )
-                if parameters["mode"] == "quantized" and query.out_features >= 16384:
-                    dense = parameters["dense_config"]
-                    return (
-                        dense is not None
-                        and dense["tile_m"] == 64
-                        and dense["tile_n"] == 64
-                        and (
-                            dense["tile_k"] == 256
-                            or (query.num_tokens > 16 and dense["tile_k"] == 128)
-                        )
-                        and dense["split_k_slices"] in (1, 2)
-                        and not dense["large_m_unroll"]
-                        and not dense["swap_ab"]
-                        and not dense["programmatic_serialization"]
-                    )
+                    and dense["split_k_slices"] in (1, 2)
+                    and not dense["large_m_unroll"]
+                    and not dense["swap_ab"]
+                    and not dense["programmatic_serialization"]
+                )
             return False
         if nvfp4_tc_gemv:
             return parameters["mode"] != "a16" or parameters["a16_backend"] == "tc_gemv"
@@ -1124,7 +1128,7 @@ TUNING = TuningContract(
     validate_query=_validate_query,
     validate_config=_validate_config,
     default_config=_default_config,
-    candidate_contract_version=65,
+    candidate_contract_version=67,
     knobs=(
         Knob(
             name="mode", values=("a16", "quantized"), binding=ParameterBinding.COMPILE

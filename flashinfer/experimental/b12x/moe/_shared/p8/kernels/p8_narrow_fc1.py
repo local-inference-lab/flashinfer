@@ -60,12 +60,17 @@ from b12x.moe._shared.p8.kernels.w4a8_phase1 import (
 class P8NarrowFC1Kernel(P8W4A8MaterializedPhase1Kernel):
     tile_m = 16
     source_tile_m = 16
+    p8_intermediate = 512
+    p8_hidden = 4096
+    p8_experts = 288
 
     def __init__(self, tile_n: int, *, trellis_bits: int = 4):
         if tile_n not in (32, 64):
             raise ValueError("P8 narrow FC1 supports N32/N64 only")
         if type(trellis_bits) is not int or trellis_bits not in (3, 4, 5):
-            raise ValueError("P8 narrow FC1 supports uniform K3, K4, or K5 streams only")
+            raise ValueError(
+                "P8 narrow FC1 supports uniform K3, K4, or K5 streams only"
+            )
         self.trellis_bits = trellis_bits
         # A staged N128xK64 trellis B half is 4 k16 x 8 n16 windows of 8*bits
         # u32 words = 1024*bits bytes; the inherited constant is the K4 value.
@@ -114,11 +119,11 @@ class P8NarrowFC1Kernel(P8W4A8MaterializedPhase1Kernel):
         N64 path needs an explicit cross-CTA owner for the adjacent half first.
         """
 
-        hidden = Int32(4096)
-        intermediate = Int32(512)
+        hidden = Int32(self.p8_hidden)
+        intermediate = Int32(self.p8_intermediate)
         scale_idx = (
             hidden
-            + expert_idx * Int32(3 * 512)
+            + expert_idx * Int32(3 * self.p8_intermediate)
             + projection_slot * intermediate
             + local_col
         )
@@ -135,7 +140,10 @@ class P8NarrowFC1Kernel(P8W4A8MaterializedPhase1Kernel):
         """Apply private down suh with FP32 multiply followed by FP16 store before H128 (p8_coupled_scales.py)."""
 
         scale_idx = (
-            Int32(4096) + expert_idx * Int32(3 * 512) + Int32(2 * 512) + local_col
+            Int32(self.p8_hidden)
+            + expert_idx * Int32(3 * self.p8_intermediate)
+            + Int32(2 * self.p8_intermediate)
+            + local_col
         )
         scaled = value * scale_component[scale_idx].to(cutlass.Float32)
         # The following H128 owner must consume this rounded FP16 value.  The
@@ -530,6 +538,7 @@ class P8NarrowFC1Kernel(P8W4A8MaterializedPhase1Kernel):
                             not self.trellis_direct_lut
                             and self.trellis_codebook != "procedural_npk",
                             self.trellis_direct_lut,
+                            alphabet=self.trellis_alphabet,
                         )
                         gate_b0[th * 2] = g_lo0
                         gate_b1[th * 2] = g_lo1
@@ -548,6 +557,7 @@ class P8NarrowFC1Kernel(P8W4A8MaterializedPhase1Kernel):
                             not self.trellis_direct_lut
                             and self.trellis_codebook != "procedural_npk",
                             self.trellis_direct_lut,
+                            alphabet=self.trellis_alphabet,
                         )
                         up_b0[th * 2] = u_lo0
                         up_b1[th * 2] = u_lo1
@@ -818,13 +828,13 @@ class P8NarrowFC1Kernel(P8W4A8MaterializedPhase1Kernel):
         rows_capacity = Int32(token_map.shape[0])
         tasks_per_route = intermediate_tiles * Int32(self.subtiles)
         task = Int32(bidz)
-        while task < Int32(8) * tasks_per_route:
+        while task < Int32(self.num_topk) * tasks_per_route:
             route = task // tasks_per_route
             tile = task % tasks_per_route
             output_tile = tile // Int32(self.subtiles)
             subtile = tile % Int32(self.subtiles)
             expert = task_expert[route].to(Int32)
-            if expert >= Int32(0) and expert < Int32(288):
+            if expert >= Int32(0) and expert < Int32(self.p8_experts):
                 self._run_task(
                     packed_a_u32,
                     scale_storage,

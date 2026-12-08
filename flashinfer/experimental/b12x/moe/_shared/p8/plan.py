@@ -11,22 +11,27 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 
-from .launch import P8LaunchConfig
+from .launch import P8LaunchConfig, default_rp2_stride
 from .rates import max_tile_u32, normalize_rate_set, rate_set_bits
 from .scratch import p8_launch_layout, use_small_m
 from .tile_policy import select_tile
 
 __all__ = [
+    "P8_GROUPED_M16_1PLANE_MIN_INTERMEDIATE",
     "P8ProgramSpec",
     "arm_key",
+    "grouped_m32_uses_m16_1plane",
     "launch_spec",
     "p8_capacity_launch_rows",
     "p8_capacity_scratch_nbytes",
     "p8_launch_rows",
     "p8_scratch_layout_for",
     "select_arm",
+    "supports_grouped_m16_1plane",
     "use_fp16_route_output",
 ]
+
+P8_GROUPED_M16_1PLANE_MIN_INTERMEDIATE = 256
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -49,6 +54,7 @@ class P8ProgramSpec:
 
     rate_set: tuple[str, ...] | None = None
     trellis_bits: int | None = None
+    alphabet: str = "e4m3"
     experts: int
     hidden: int
     intermediate: int
@@ -65,6 +71,7 @@ class P8ProgramSpec:
     rp2_skip_input_clear: bool
     prefill_chunk_tokens: int
     compact_input_storage: bool
+    csf_inline_scales: bool = False
     p8_down_remainder: bool
     dx2_phases: str
     p8_dx2_rowpack: bool
@@ -93,11 +100,80 @@ class P8ProgramSpec:
                 f"(rate codes 0..3); K5 requires a uniform-rate stream, got {normalized!r}"
             )
         bits = rate_set_bits(normalized)
-        resolved_bits = (
-            (max_tile_u32(normalized) + 7) // 8 if bits is None else bits
-        )
+        resolved_bits = (max_tile_u32(normalized) + 7) // 8 if bits is None else bits
         object.__setattr__(self, "rate_set", normalized)
         object.__setattr__(self, "trellis_bits", resolved_bits)
+        if self.small_m_scheduler and normalized == ("k2",):
+            raise ValueError(
+                "uniform rate_set=('k2',) is unsupported with small_m_scheduler=True; "
+                "P8 small-M supports uniform K3/K4/K5 or per-expert rates "
+                "(set small_m_scheduler=False for uniform K2)"
+            )
+        if self.csf_inline_scales:
+            if not self.full_coupled or not self.deterministic_output:
+                raise ValueError(
+                    "csf_inline_scales requires full_coupled=True and "
+                    "deterministic_output=True"
+                )
+            if self.force_materialized is False:
+                raise ValueError(
+                    "csf_inline_scales is unsupported with force_materialized=False"
+                )
+            if self.p8_down_remainder:
+                raise ValueError(
+                    "csf_inline_scales is unsupported with down_remainder='dx2'"
+                )
+            if self.fc1_tile_n != 128:
+                raise ValueError(
+                    f"csf_inline_scales requires fc1_tile_n=128; got {self.fc1_tile_n}"
+                )
+            if self.rp2_direct_tile_m == 32:
+                raise ValueError(
+                    "direct_tile_m=32 is unsupported when csf_inline_scales is enabled"
+                )
+        if self.alphabet != "e4m3":
+            if not self.full_coupled or not self.deterministic_output:
+                raise ValueError(
+                    f"alphabet={self.alphabet!r} requires full_coupled=True and "
+                    "deterministic_output=True"
+                )
+            if self.force_materialized is False:
+                raise ValueError(
+                    f"alphabet={self.alphabet!r} is unsupported with "
+                    "force_materialized=False"
+                )
+            if self.p8_down_remainder:
+                raise ValueError(
+                    f"alphabet={self.alphabet!r} is unsupported with down_remainder='dx2'"
+                )
+            if self.rp2_direct_tile_m == 32:
+                raise ValueError(
+                    f"direct_tile_m=32 is unsupported for alphabet={self.alphabet!r}"
+                )
+            if self.small_m_scheduler and (
+                len(normalized) <= 1
+                or not self.p8_input_rowpack
+                or self.fc1_tile_n != 128
+                or not self.fc1_broadcast_a
+            ):
+                raise ValueError(
+                    f"alphabet={self.alphabet!r} with small_m_scheduler=True requires "
+                    "per-expert rates, down_remainder='rp2', fc1_tile_n=128, and "
+                    "fc1_broadcast_a=True (or set small_m_scheduler=False)"
+                )
+        if self.grouped_tile_m == 32 and not grouped_m32_uses_m16_1plane(self):
+            if self.csf_inline_scales:
+                raise ValueError(
+                    "grouped_tile_m=32 is unsupported when csf_inline_scales is enabled "
+                    "unless full-coupled deterministic per-expert P8 has "
+                    f"intermediate >= {P8_GROUPED_M16_1PLANE_MIN_INTERMEDIATE} without dx2"
+                )
+            if self.alphabet != "e4m3":
+                raise ValueError(
+                    f"grouped_tile_m=32 is unsupported for alphabet={self.alphabet!r} "
+                    "unless full-coupled deterministic per-expert P8 has "
+                    f"intermediate >= {P8_GROUPED_M16_1PLANE_MIN_INTERMEDIATE} without dx2"
+                )
 
     @classmethod
     def from_options(
@@ -105,6 +181,7 @@ class P8ProgramSpec:
         options,
         *,
         rate_set: tuple[str, ...],
+        alphabet: str = "e4m3",
         experts: int = 288,
         hidden: int = 4096,
         intermediate: int = 512,
@@ -115,8 +192,15 @@ class P8ProgramSpec:
     ) -> "P8ProgramSpec":
         """Build a rank-free P8ProgramSpec from a P8RuntimeOptions preset."""
         serving = P8LaunchConfig.serving()
+        direct_tokens = (
+            max(1, int(options.rp2_direct_max_tokens))
+            if options.small_m_scheduler and options.down_remainder == "rp2"
+            else (1 if options.small_m_scheduler else 0)
+        )
+        rp2_stride = default_rp2_stride(direct_tokens * int(topk))
         return cls(
             rate_set=rate_set,
+            alphabet=alphabet,
             experts=experts,
             hidden=hidden,
             intermediate=intermediate,
@@ -134,6 +218,7 @@ class P8ProgramSpec:
             rp2_skip_input_clear=options.rp2_skip_input_clear,
             prefill_chunk_tokens=options.prefill_chunk_tokens,
             compact_input_storage=options.compact_input_storage,
+            csf_inline_scales=options.csf_inline_scales,
             p8_down_remainder=options.down_remainder == "dx2",
             dx2_phases=options.down_remainder_phases,
             p8_dx2_rowpack=options.down_remainder in ("rp", "rp2"),
@@ -142,7 +227,7 @@ class P8ProgramSpec:
             fc1_tile_n=options.fc1_tile_n,
             rp2_direct_tile_m=serving.direct_tile_m,
             grouped_tile_m=options.grouped_tile_m,
-            rp2_stride=serving.rp2_stride,
+            rp2_stride=rp2_stride,
             fc1_warps=serving.fc1_warps,
             fc1_pipeline_stages=serving.fc1_pipeline_stages,
             fc1_broadcast_a=options.fc1_broadcast_a,
@@ -165,6 +250,10 @@ def launch_spec(
         return spec
     if not isinstance(config, P8LaunchConfig):
         raise TypeError(f"config must be a P8LaunchConfig; got {type(config)}")
+    if spec.csf_inline_scales and config.direct_tile_m == 32:
+        raise ValueError(
+            "direct_tile_m=32 is unsupported when csf_inline_scales is enabled"
+        )
     return replace(
         spec,
         rp2_direct_tile_m=config.direct_tile_m,
@@ -197,6 +286,37 @@ def select_arm(spec: P8ProgramSpec, rows: int) -> tuple[bool, bool]:
     return bool(spec.full_coupled or small_m), small_m
 
 
+def supports_grouped_m16_1plane(
+    *,
+    full_coupled: bool,
+    deterministic_output: bool,
+    p8_down_remainder: bool,
+    per_expert_rates: bool,
+    intermediate: int,
+) -> bool:
+    """Whether grouped M32 can route through the CSF- and multi-alphabet-capable M16 1-plane path."""
+
+    return bool(
+        full_coupled
+        and deterministic_output
+        and not p8_down_remainder
+        and per_expert_rates
+        and int(intermediate) >= P8_GROUPED_M16_1PLANE_MIN_INTERMEDIATE
+    )
+
+
+def grouped_m32_uses_m16_1plane(spec: P8ProgramSpec) -> bool:
+    """Whether grouped M32 routes through the CSF- and multi-alphabet-capable M16 1-plane path."""
+
+    return supports_grouped_m16_1plane(
+        full_coupled=bool(getattr(spec, "full_coupled", False)),
+        deterministic_output=bool(getattr(spec, "deterministic_output", False)),
+        p8_down_remainder=bool(getattr(spec, "p8_down_remainder", False)),
+        per_expert_rates=len(getattr(spec, "rate_set", ()) or ()) > 1,
+        intermediate=int(getattr(spec, "intermediate", 0)),
+    )
+
+
 def arm_key(
     spec: P8ProgramSpec,
     materialized: bool,
@@ -216,10 +336,37 @@ def arm_key(
     if selected_m < 1:
         raise ValueError(f"a P8 arm covers at least one row; got {selected_m}")
     if not small_m:
+        tile_m = spec.grouped_tile_m or select_tile(selected_m)[0]
+        if (
+            not spec.grouped_tile_m
+            and tile_m == 16
+            and materialized
+            and getattr(spec, "full_coupled", False)
+            and getattr(spec, "deterministic_output", False)
+        ):
+            # Full-coupled grouped owners exist for M32 and M64 only.
+            tile_m = 64
+        elif (
+            not spec.grouped_tile_m
+            and tile_m == 32
+            and materialized
+            and getattr(spec, "full_coupled", False)
+            and getattr(spec, "deterministic_output", False)
+            and not getattr(spec, "p8_down_remainder", False)
+            and (
+                getattr(spec, "csf_inline_scales", False)
+                or getattr(spec, "alphabet", "e4m3") != "e4m3"
+            )
+            and not grouped_m32_uses_m16_1plane(spec)
+        ):
+            # Grouped M32 only decodes inline CSF / non-E4M3 alphabets via
+            # the M16 1-plane path (per-expert rates, I >= 256); otherwise
+            # fall back to the CSF/multi-alphabet M64 prefill arm.
+            tile_m = 64
         return (
             materialized,
             False,
-            spec.grouped_tile_m or select_tile(selected_m)[0],
+            tile_m,
             0,
             0,
             0,
@@ -291,10 +438,9 @@ def use_fp16_route_output(
             tile_m == 64
             or (
                 tile_m == 32
-                and len(spec.rate_set) > 1
-                and spec.intermediate >= 256
-                and spec.topk == 8
-                and spec.hidden == 4096
+                and grouped_m32_uses_m16_1plane(spec)
+                and spec.topk > 0
+                and spec.hidden % 512 == 0
             )
         )
     )

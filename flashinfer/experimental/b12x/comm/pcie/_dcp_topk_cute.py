@@ -19,7 +19,7 @@ from b12x._lib.intrinsics.memory import (
     st_global_v4_u32,
 )
 from b12x._lib.runtime_control import raise_if_kernel_resolution_frozen
-from b12x._lib.utils.device import current_cuda_stream
+from b12x._lib.utils.device import current_cuda_stream, require_min_compute_sms
 from b12x._lib.utils.pointers import make_ptr
 
 from ._dcp_cute_common import block_pair_barrier, _membar_sys
@@ -537,6 +537,12 @@ def _get_compiled_topk_stage(
             raise ValueError("candidate counts differ from the compiled DCP top-k mode")
         candidates = _pad_ptrs(candidate_ptrs, world_size)
         signals = _pad_ptrs(signal_ptrs, world_size)
+        launch_stream = current_cuda_stream()
+        require_min_compute_sms(
+            int(blocks),
+            stream=launch_stream,
+            owner="PCIe dcp_topk.owner_stage",
+        )
         raw(
             make_ptr(
                 Uint32,
@@ -578,7 +584,7 @@ def _get_compiled_topk_stage(
             int(candidate_plane_elems),
             int(blocks),
             int(bool(wait_for_prior_consumer)),
-            current_cuda_stream(),
+            launch_stream,
         )
 
     return attach_programs(run, raw)

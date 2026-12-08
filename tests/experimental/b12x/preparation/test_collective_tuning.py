@@ -384,6 +384,12 @@ def test_plain_catalog_uses_storage_bounds_instead_of_shape_policy(shape, world,
         expected |= {"tp2_remote_push", "tp2_remote_push_simple"}
     if dtype == "bfloat16":
         expected |= {"remote_push_full", "remote_push_rsag"}
+        if world == 8:
+            expected |= {
+                "tp8_island2_oneshot",
+                "tp8_island2_rsag",
+                "tp8_topo224_rsag",
+            }
     assert set(alternatives) == expected
     query = CollectiveQuery(
         operation="all_reduce",
@@ -786,3 +792,64 @@ def test_cancelled_collective_progress_retains_completed_measurements(
         assert result.selections["partial"].source == "default"
         assert result.benchmarked_candidates == 1
         assert snapshots[-1].completed_candidates == snapshots[-1].total_candidates == 1
+
+
+@pytest.mark.parametrize(
+    "transport,expected_fused",
+    [
+        ("remote_push_full", "remote_push_full"),
+        ("remote_push_rsag", "remote_push_rsag"),
+        ("tp8_island2_oneshot", "remote_push_full"),
+        ("tp8_island2_rsag", "remote_push_rsag"),
+        ("tp8_topo224_rsag", "remote_push_rsag"),
+    ],
+)
+def test_tp8_ro_prepared_rows_accepts_tp8_payload_ready_transports(
+    transport, expected_fused
+):
+    from types import SimpleNamespace
+
+    from b12x.comm.pcie.island_row import TP8RoRowReduction, prepared_rows
+    from b12x.comm.pcie.pcie_oneshot import PCIeOneshotAllReduce
+    from b12x.preparation import DeviceIdentity
+
+    owner = object.__new__(PCIeOneshotAllReduce)
+    owner.world_size = 8
+    owner._ptr = 1
+    owner._ext = SimpleNamespace(
+        _state=lambda _ptr: SimpleNamespace(
+            eager_tables=(0x1000,),
+            eager_buffer_bytes=65536,
+            plain_payload_ready_region_packs=128,
+            sharded_eager_storage=True,
+            transport_policy=(0, 0, 0),
+        )
+    )
+    state = SimpleNamespace(
+        runtime=owner,
+        query=SimpleNamespace(
+            call={
+                "transport": transport,
+                "payload_ready_region_packs": 128,
+                "blocks": 16,
+                "threads": 256,
+            },
+            setup={
+                "dtype": "bfloat16",
+                "shape": (4, 7168),
+                "stride": (7168, 1),
+            },
+        ),
+    )
+    identity = DeviceIdentity("nvidia", (12, 0), 188, "test device")
+    plan = SimpleNamespace(
+        prepared=SimpleNamespace(
+            device=SimpleNamespace(identity=identity),
+            state=state,
+        )
+    )
+    layout = prepared_rows(plan, rows=4, width=7168, threads=256)
+    assert isinstance(layout, TP8RoRowReduction)
+    assert layout.transport == expected_fused
+    assert layout.plain_region_packs == 128
+    assert layout.plain_capacity_packs == 4096

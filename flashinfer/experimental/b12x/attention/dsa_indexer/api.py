@@ -9,6 +9,7 @@ from typing import Literal
 import torch
 
 from ..._lib.gating import default_is_supported
+from ..._lib.utils.device import validate_reserve_sms
 from ...preparation import FrozenMapping, Plan, require_prepared
 from . import META
 from ._glm_pool_kernels import _write_pool as write_glm_pool
@@ -45,6 +46,7 @@ class Caps:
     cache_format: Literal["fp8", "mxfp4"] = "fp8"
     max_candidates: int = 0
     candidate_topk_blocks: int = 0
+    reserve_sms: int = 0
 
     def __post_init__(self):
         device = torch.device(self.device)
@@ -85,6 +87,7 @@ class Caps:
         object.__setattr__(
             self, "candidate_topk_blocks", int(self.candidate_topk_blocks)
         )
+        validate_reserve_sms(self.reserve_sms)
         if self.cache_format == "fp8":
             if self.page_size != PAGED_INDEX_PAGE_SIZE:
                 raise ValueError(

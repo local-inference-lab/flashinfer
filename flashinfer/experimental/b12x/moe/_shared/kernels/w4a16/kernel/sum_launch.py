@@ -19,7 +19,10 @@ from b12x.moe._shared.kernels.w4a16.kernel.config import (
     _FP32_TOPK_WEIGHTS,
     _cutlass_element_dtype,
 )
-from b12x.moe._shared.kernels.w4a16.kernel.sum import W4A16TopKSumKernel
+from b12x.moe._shared.kernels.w4a16.kernel.sum import (
+    W4A16TopKSumKernel,
+    _select_w4a16_topk_sum_vec8_tiles_h,
+)
 from b12x.moe._shared.kernels.w4a16.kernel.types import W4A16TopKSumCompileResult
 
 
@@ -53,6 +56,13 @@ def compile_w4a16_topk_sum(
     route_cutlass_dtype = (
         cutlass.Int32 if route_ids_dtype == torch.int32 else cutlass.Int64
     )
+    vec8_tiles_h = _select_w4a16_topk_sum_vec8_tiles_h(
+        m=m,
+        topk=topk,
+        hidden_size=hidden_size,
+        full_rotation=full_rotation,
+        float32_output=float32_output,
+    )
     cache_key = (
         "w4a16_topk_sum",
         element_dtype,
@@ -67,6 +77,7 @@ def compile_w4a16_topk_sum(
         bool(broadcast_svh),
         bool(float32_output),
         apply_topk_weights,
+        vec8_tiles_h,
     )
     cached = _SUM_CACHE.get(cache_key)
     if cached is not None:
@@ -108,6 +119,7 @@ def compile_w4a16_topk_sum(
         broadcast_svh=broadcast_svh,
         float32_output=float32_output,
         apply_topk_weights=apply_topk_weights,
+        vec8_tiles_h=vec8_tiles_h,
     )
     raise_if_kernel_resolution_frozen(
         "cute.compile", target=kernel, cache_key=cache_key
@@ -143,6 +155,7 @@ def compile_w4a16_topk_sum(
         use_expert_map=bool(use_expert_map),
         broadcast_svh=bool(broadcast_svh),
         apply_topk_weights=apply_topk_weights,
+        vec8_tiles_h=vec8_tiles_h,
     )
     attach_programs(result, compiled)
     _SUM_CACHE[cache_key] = result

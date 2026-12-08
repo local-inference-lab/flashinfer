@@ -12,6 +12,48 @@ from tests.experimental.b12x.preparation.test_precision_choices import (
 )
 
 
+@pytest.mark.parametrize("compressed", [False, True])
+@pytest.mark.parametrize("tokens", [1, 16, 128])
+def test_tensor_planner_forwards_compressed_scales(compressed, tokens, monkeypatch):
+    """``Caps`` forwards compressed-scale availability to the decode heuristic."""
+    import torch
+
+    from b12x.moe import fused_moe as moe
+    from b12x.moe.fused_moe import _compat
+
+    from ..conftest import require_b12x
+
+    device = require_b12x()
+    weights = moe.plan_weights(
+        source=moe.PackedSource(format="modelopt_nvfp4", w13_layout="w13"),
+        activation=moe.ActivationSpec(
+            mode="a4", nonlinearity="silu", io_dtype=torch.bfloat16
+        ),
+        geometry=moe.MoEGeometry(
+            num_experts=512, hidden_size=2560, intermediate_size=640
+        ),
+    )._impl
+    queries = []
+    tuning = _compat.TUNING
+
+    class _Capture:
+        def configure(self, query, **kwargs):
+            queries.append(query)
+            return tuning.configure(query, **kwargs)
+
+    monkeypatch.setattr(_compat, "TUNING", _Capture())
+    caps = moe.Caps(
+        max_tokens=tokens,
+        num_topk=10,
+        device=device,
+        quant_mode="nvfp4",
+        weight_plan=replace(weights, csf_inline_scales=compressed),
+    )
+    assert [q.csf_inline_scales for q in queries] == [compressed]
+    if not compressed:
+        assert not caps.decode_config.csf_inline_scales
+
+
 @pytest.mark.parametrize("capacity", [4, 32, 128])
 def test_prepared_compressed_planes_race_both_scale_decoders(capacity):
     native = replace(_nvfp4_query(), num_tokens=capacity, routed_rows=capacity * 4)
@@ -25,9 +67,14 @@ def test_prepared_compressed_planes_race_both_scale_decoders(capacity):
     for config in csf_configs:
         assert MoeDecodeConfig.from_config(FrozenMapping(config.to_dict())) == config
         if config.csf_inline_scales:
-            assert config.backend == "dynamic"
+            assert config.backend == "dynamic" or (
+                config.backend == "micro" and config.nvfp4_decode_tc
+            )
             assert not config.nvfp4_materialize_intermediate
-            assert config.dynamic_tile_m in {16, 32}
+            if config.backend == "dynamic":
+                assert config.dynamic_tile_m in {16, 32}
+            else:
+                assert config.dynamic_tile_m is None
 
 
 @pytest.mark.parametrize("mode", ["nvfp4", "w4a8_mx"])
@@ -131,7 +178,9 @@ def test_expansion_only_families_reject_inline_override(mode, n, backend, materi
     expanded = next(
         c
         for c in configs
-        if c.backend == backend and c.nvfp4_materialize_intermediate == materialized
+        if c.backend == backend
+        and c.nvfp4_materialize_intermediate == materialized
+        and not c.nvfp4_decode_tc
     )
     assert not expanded.csf_inline_scales
     with pytest.raises(ValueError, match="prepared compressed planes"):

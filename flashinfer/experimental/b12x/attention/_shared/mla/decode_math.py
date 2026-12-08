@@ -3702,73 +3702,25 @@ def s6b_xv_rope_h8_swap_ab(
 # Port of decode_dsv4 :725-783, adapted to the rs-1 base-2 merge (split.py:1138).
 # =============================================================================
 @cute.jit
-def s7_epilogue(
-    acc_nope,  # list[N_V_CHUNKS*NT_PER_WARP_XV] of length-4
-    acc_rope,  # length-4 Float32 (unused if not v_has_rope)
-    global_max,  # length-2 Float32 list
-    global_sum,  # length-2 Float32 list
-    out_o: cute.Tensor,  # (HPB, D_V) bf16 O view (partial mid_out OR final output)
-    out_lse: cute.Tensor,  # (HPB,) f32 base-2 LSE view (mid_lse OR out_lse)
-    warp_id: Int32,
-    lane: Int32,
+def s7_compute_inv_normalizers(
+    global_max,
+    global_sum,
+    gid: Int32,
     *,
-    n_v_chunks: cutlass.Constexpr,  # 7
-    v_chunk: cutlass.Constexpr,  # QUANT_TILE = 64
-    d_nope: cutlass.Constexpr,  # 448
-    d_rope: cutlass.Constexpr,  # 64
-    n_warps: cutlass.Constexpr,  # 8
-    valid_hpb: cutlass.Constexpr,  # <= HPB
-    nt_per_warp_xv: cutlass.Constexpr = 1,  # 1 DSV4 / 2 GLM
-    v_has_rope: cutlass.Constexpr = True,  # True DSV4 / False GLM (V == nope only)
-    rope_tiles_per_warp: cutlass.Constexpr = 1,
-    epilogue_mode: cutlass.Constexpr = EPILOGUE_PARTIAL_WRITEBACK,
-    has_attn_sink: cutlass.Constexpr = False,  # FINAL_BF16 only: fold per-head sink
-    attn_sink=None,  # (heads,) f32 view (FINAL_BF16 + has_attn_sink)
-    head_base: Int32 = None,  # first head index of this CTA (sink indexing)
+    valid_hpb: cutlass.Constexpr,
+    use_attn_sink: cutlass.Constexpr = False,
+    attn_sink=None,
+    head_base: Int32 = None,
     fast_rcp: cutlass.Constexpr = False,
-    staging_base_addr: Int32 = None,
-    d_v: cutlass.Constexpr = 0,
-    num_threads: cutlass.Constexpr = 0,
-    barrier_id: cutlass.Constexpr = 0,
-    coalesced_output: cutlass.Constexpr = False,
-    streaming_output: cutlass.Constexpr = False,
 ):
-    """S7: normalized O + base-2 LSE epilogue. ``epilogue_mode`` (const_expr)
-    selects the destination + normalizer convention; the (gid, d0) output-write
-    geometry is IDENTICAL for both, so only the per-row inverse-normalizer and the
-    LSE fold diverge.
-
-    PARTIAL_WRITEBACK (DEFAULT, decode/split): write normalized per-split output
-    and base-2 LSE for SparseMLASplitDecodeMergeKernel in merge.py.
-    The merge reduces over the split axis assuming each partial is the
-    PER-SPLIT-NORMALIZED output (acc / this split's softmax sum) tagged with the
-    split's base-2 LSE (log2(sum) + max). inv_g = 1/global_sum (0 if empty);
-    O[head][dim] = acc * inv_g; base-2 LSE = log2(global_sum) + global_max. Empty
-    split -> LSE = -inf sentinel (the merge's skip condition) and O = 0.
-    ``num_splits=1`` is the trivial 1-split merge (partial == final O).
-
-    FINAL_BF16 (prefill single-pass): the CTA processed ALL topk in one online
-    softmax, so ``global_sum``/``global_max`` are the FINAL row sum l / max m and
-    we write the FINAL normalized BF16 O directly into output[token,h,d] (this
-    out_o view), plus the FINAL base-2 LSE (NO merge). With ``has_attn_sink`` the
-    FlashMLA V4 sink folds into BOTH the normalizer and the LSE
-    (prefill_kernel.cuh:485-560, base-2 domain):
-        il  = 1 / (l + exp2(sink_log2 - m))          (vs 1/l without sink)
-        lse = log2(l) + m ; lse += log2(1 + exp2(sink_log2 - lse))  (empty -> sink_log2)
-    where sink_log2 = attn_sink[head] * LOG2E. This is algebraically the FlashMLA
-    ``out *= sigmoid(lse_e - sink)`` + log-sum-exp LSE fold the prefill reference
-    cross-checks."""
-    gid = lane >> Int32(2)
-    tid = lane & Int32(3)
-
-    # ── per-physical-row inverse normalizer (gid heads, gid+8 heads). ──
+    """Compute per-physical-row inverse normalizers (gid and gid+8 heads)."""
     lo_valid = gid < Int32(valid_hpb) if cutlass.const_expr(valid_hpb < 8) else True
     hi_valid = (
         (gid + Int32(8)) < Int32(valid_hpb)
         if cutlass.const_expr(8 < valid_hpb < 16)
         else True
     )
-    if cutlass.const_expr(epilogue_mode == EPILOGUE_FINAL_BF16 and has_attn_sink):
+    if cutlass.const_expr(use_attn_sink):
         # FINAL_BF16 + sink: overflow-safe normalizer matching merge.py:
         #   new_m = max(m, sink_log2); inv_g = exp2(m - new_m) / (l*exp2(m - new_m) + exp2(sink_log2 - new_m))
         # Reduces to 1/(l + exp2(sink_log2 - m)) when m >= sink_log2 and never
@@ -3812,88 +3764,96 @@ def s7_epilogue(
                 inv_g1 = rcp_approx_ftz(global_sum[1])
             else:
                 inv_g1 = Float32(1.0) / global_sum[1]
+    return inv_g0, inv_g1
 
-    # NoPE dims: d0 = vc*V_CHUNK + (nt*N_WARPS + warp_id)*8 + tid*2 (per N-tile).
-    # Cast to the output element type (bf16 for the split.py mid_out partials AND
-    # the prefill final output; the merge consumes bf16 -- fp32 also works for the
-    # standalone probe). Output-write geometry is mode-invariant.
-    _ot = out_o.element_type
+
+@cute.jit
+def s7_stage_bf16_smem(
+    acc_nope,
+    acc_rope,
+    inv_g0: Float32,
+    inv_g1: Float32,
+    warp_id: Int32,
+    lane: Int32,
+    staging_base_addr: Int32,
+    *,
+    n_v_chunks: cutlass.Constexpr,
+    v_chunk: cutlass.Constexpr,
+    d_nope: cutlass.Constexpr,
+    d_v: cutlass.Constexpr,
+    n_warps: cutlass.Constexpr,
+    valid_hpb: cutlass.Constexpr,
+    nt_per_warp_xv: cutlass.Constexpr = 1,
+    v_has_rope: cutlass.Constexpr = True,
+    rope_tiles_per_warp: cutlass.Constexpr = 1,
+    streaming_output: cutlass.Constexpr = True,
+    bf16x2_rope: cutlass.Constexpr = False,
+    contiguous_warp_dims: cutlass.Constexpr = False,
+):
+    """Stage normalized [valid_hpb, d_v] BF16 outputs into shared memory."""
+    gid = lane >> Int32(2)
+    tid = lane & Int32(3)
+    lo_valid = gid < Int32(valid_hpb) if cutlass.const_expr(valid_hpb < 8) else True
+    hi_valid = (
+        (gid + Int32(8)) < Int32(valid_hpb)
+        if cutlass.const_expr(8 < valid_hpb < 16)
+        else True
+    )
     for vc in cutlass.range_constexpr(n_v_chunks):
         for nt in cutlass.range_constexpr(nt_per_warp_xv):
             at = vc * nt_per_warp_xv + nt
-            d0 = (
-                Int32(vc) * Int32(v_chunk)
-                + (Int32(nt) * Int32(n_warps) + warp_id) * Int32(8)
-                + tid * Int32(2)
-            )
-            if cutlass.const_expr(coalesced_output):
-                if cutlass.const_expr(streaming_output):
-                    if lo_valid:
-                        st_shared_bf16x2_from_f32(
-                            staging_base_addr + (gid * Int32(d_v) + d0) * Int32(2),
-                            acc_nope[at][0] * inv_g0,
-                            acc_nope[at][1] * inv_g0,
-                        )
-                    if cutlass.const_expr(valid_hpb > 8):
-                        if hi_valid:
-                            st_shared_bf16x2_from_f32(
-                                staging_base_addr
-                                + ((gid + Int32(8)) * Int32(d_v) + d0) * Int32(2),
-                                acc_nope[at][2] * inv_g1,
-                                acc_nope[at][3] * inv_g1,
-                            )
-                else:
-                    if lo_valid:
-                        st_shared_bf16_from_f32(
-                            staging_base_addr + (gid * Int32(d_v) + d0) * Int32(2),
-                            acc_nope[at][0] * inv_g0,
-                        )
-                        st_shared_bf16_from_f32(
-                            staging_base_addr
-                            + (gid * Int32(d_v) + d0 + Int32(1)) * Int32(2),
-                            acc_nope[at][1] * inv_g0,
-                        )
-                    if cutlass.const_expr(valid_hpb > 8):
-                        if hi_valid:
-                            st_shared_bf16_from_f32(
-                                staging_base_addr
-                                + ((gid + Int32(8)) * Int32(d_v) + d0) * Int32(2),
-                                acc_nope[at][2] * inv_g1,
-                            )
-                            st_shared_bf16_from_f32(
-                                staging_base_addr
-                                + ((gid + Int32(8)) * Int32(d_v) + d0 + Int32(1))
-                                * Int32(2),
-                                acc_nope[at][3] * inv_g1,
-                            )
-            elif cutlass.const_expr(_ot == cutlass.BFloat16):
+            if cutlass.const_expr(contiguous_warp_dims):
+                d0 = (
+                    Int32(vc) * Int32(v_chunk)
+                    + (warp_id * Int32(nt_per_warp_xv) + Int32(nt)) * Int32(8)
+                    + tid * Int32(2)
+                )
+            else:
+                d0 = (
+                    Int32(vc) * Int32(v_chunk)
+                    + (Int32(nt) * Int32(n_warps) + warp_id) * Int32(8)
+                    + tid * Int32(2)
+                )
+            if cutlass.const_expr(streaming_output):
                 if lo_valid:
-                    store_bf16x2(
-                        get_ptr_as_int64(out_o, cute.crd2idx((gid, d0), out_o.layout)),
+                    st_shared_bf16x2_from_f32(
+                        staging_base_addr + (gid * Int32(d_v) + d0) * Int32(2),
                         acc_nope[at][0] * inv_g0,
                         acc_nope[at][1] * inv_g0,
                     )
                 if cutlass.const_expr(valid_hpb > 8):
                     if hi_valid:
-                        store_bf16x2(
-                            get_ptr_as_int64(
-                                out_o, cute.crd2idx((gid + Int32(8), d0), out_o.layout)
-                            ),
+                        st_shared_bf16x2_from_f32(
+                            staging_base_addr
+                            + ((gid + Int32(8)) * Int32(d_v) + d0) * Int32(2),
                             acc_nope[at][2] * inv_g1,
                             acc_nope[at][3] * inv_g1,
                         )
             else:
                 if lo_valid:
-                    out_o[gid, d0] = (acc_nope[at][0] * inv_g0).to(_ot)
-                    out_o[gid, d0 + Int32(1)] = (acc_nope[at][1] * inv_g0).to(_ot)
+                    st_shared_bf16_from_f32(
+                        staging_base_addr + (gid * Int32(d_v) + d0) * Int32(2),
+                        acc_nope[at][0] * inv_g0,
+                    )
+                    st_shared_bf16_from_f32(
+                        staging_base_addr
+                        + (gid * Int32(d_v) + d0 + Int32(1)) * Int32(2),
+                        acc_nope[at][1] * inv_g0,
+                    )
                 if cutlass.const_expr(valid_hpb > 8):
                     if hi_valid:
-                        out_o[gid + Int32(8), d0] = (acc_nope[at][2] * inv_g1).to(_ot)
-                        out_o[gid + Int32(8), d0 + Int32(1)] = (
-                            acc_nope[at][3] * inv_g1
-                        ).to(_ot)
+                        st_shared_bf16_from_f32(
+                            staging_base_addr
+                            + ((gid + Int32(8)) * Int32(d_v) + d0) * Int32(2),
+                            acc_nope[at][2] * inv_g1,
+                        )
+                        st_shared_bf16_from_f32(
+                            staging_base_addr
+                            + ((gid + Int32(8)) * Int32(d_v) + d0 + Int32(1))
+                            * Int32(2),
+                            acc_nope[at][3] * inv_g1,
+                        )
 
-    # RoPE dims (DSV4 only: V_HAS_ROPE). GLM V == nope-only so this is elided.
     if cutlass.const_expr(v_has_rope):
         for nt in cutlass.range_constexpr(rope_tiles_per_warp):
             r = nt * 4
@@ -3902,7 +3862,22 @@ def s7_epilogue(
                 + (Int32(nt) * Int32(n_warps) + warp_id) * Int32(8)
                 + tid * Int32(2)
             )
-            if cutlass.const_expr(coalesced_output):
+            if cutlass.const_expr(bf16x2_rope):
+                if lo_valid:
+                    st_shared_bf16x2_from_f32(
+                        staging_base_addr + (gid * Int32(d_v) + rd0) * Int32(2),
+                        acc_rope[r + 0] * inv_g0,
+                        acc_rope[r + 1] * inv_g0,
+                    )
+                if cutlass.const_expr(valid_hpb > 8):
+                    if hi_valid:
+                        st_shared_bf16x2_from_f32(
+                            staging_base_addr
+                            + ((gid + Int32(8)) * Int32(d_v) + rd0) * Int32(2),
+                            acc_rope[r + 2] * inv_g1,
+                            acc_rope[r + 3] * inv_g1,
+                        )
+            else:
                 if lo_valid:
                     st_shared_bf16_from_f32(
                         staging_base_addr + (gid * Int32(d_v) + rd0) * Int32(2),
@@ -3926,34 +3901,171 @@ def s7_epilogue(
                             * Int32(2),
                             acc_rope[r + 3] * inv_g1,
                         )
-            elif cutlass.const_expr(_ot == cutlass.BFloat16):
-                if lo_valid:
-                    store_bf16x2(
-                        get_ptr_as_int64(out_o, cute.crd2idx((gid, rd0), out_o.layout)),
-                        acc_rope[r + 0] * inv_g0,
-                        acc_rope[r + 1] * inv_g0,
+
+
+@cute.jit
+def s7_write_base2_lse(
+    global_max,
+    global_sum,
+    out_lse: cute.Tensor,
+    warp_id: Int32,
+    lane: Int32,
+    *,
+    valid_hpb: cutlass.Constexpr,
+    use_attn_sink: cutlass.Constexpr = False,
+    attn_sink=None,
+    head_base: Int32 = None,
+):
+    """Write base-2 LSE (with optional overflow-safe attention-sink fold)."""
+    gid = lane >> Int32(2)
+    tid = lane & Int32(3)
+    lo_valid = gid < Int32(valid_hpb) if cutlass.const_expr(valid_hpb < 8) else True
+    hi_valid = (
+        (gid + Int32(8)) < Int32(valid_hpb)
+        if cutlass.const_expr(8 < valid_hpb < 16)
+        else True
+    )
+    if warp_id == Int32(0) and tid == Int32(0):
+        lse0 = Float32(_NEG_INF)
+        lse1 = Float32(_NEG_INF)
+        if global_sum[0] != Float32(0.0):
+            lse0 = _log2_approx_ftz_f32(global_sum[0]) + global_max[0]
+        if global_sum[1] != Float32(0.0):
+            lse1 = _log2_approx_ftz_f32(global_sum[1]) + global_max[1]
+        if cutlass.const_expr(use_attn_sink):
+            # Overflow-safe FlashMLA sink fold in base-2 domain:
+            # lse = max(lse, sink) + log2(1 + exp2(min(lse, sink) - max(lse, sink)))
+            if lo_valid:
+                sink0 = Float32(attn_sink[head_base + gid]) * Float32(LOG2_E)
+                if lse0 != Float32(_NEG_INF):
+                    m0 = fmax_f32(lse0, sink0)
+                    lse0 = m0 + _log2_approx_ftz_f32(
+                        Float32(1.0) + _exp2_approx_ftz_f32(fmin_f32(lse0, sink0) - m0)
                     )
-                if cutlass.const_expr(valid_hpb > 8):
-                    if hi_valid:
-                        store_bf16x2(
-                            get_ptr_as_int64(
-                                out_o, cute.crd2idx((gid + Int32(8), rd0), out_o.layout)
-                            ),
-                            acc_rope[r + 2] * inv_g1,
-                            acc_rope[r + 3] * inv_g1,
+                else:
+                    lse0 = sink0
+            if cutlass.const_expr(valid_hpb > 8):
+                if hi_valid:
+                    sink1 = Float32(attn_sink[head_base + gid + Int32(8)]) * Float32(
+                        LOG2_E
+                    )
+                    if lse1 != Float32(_NEG_INF):
+                        m1 = fmax_f32(lse1, sink1)
+                        lse1 = m1 + _log2_approx_ftz_f32(
+                            Float32(1.0)
+                            + _exp2_approx_ftz_f32(fmin_f32(lse1, sink1) - m1)
                         )
-            else:
-                if lo_valid:
-                    out_o[gid, rd0] = (acc_rope[r + 0] * inv_g0).to(_ot)
-                    out_o[gid, rd0 + Int32(1)] = (acc_rope[r + 1] * inv_g0).to(_ot)
-                if cutlass.const_expr(valid_hpb > 8):
-                    if hi_valid:
-                        out_o[gid + Int32(8), rd0] = (acc_rope[r + 2] * inv_g1).to(_ot)
-                        out_o[gid + Int32(8), rd0 + Int32(1)] = (
-                            acc_rope[r + 3] * inv_g1
-                        ).to(_ot)
+                    else:
+                        lse1 = sink1
+        if lo_valid:
+            out_lse[gid] = lse0
+        if cutlass.const_expr(valid_hpb > 8):
+            if hi_valid:
+                out_lse[gid + Int32(8)] = lse1
+
+
+@cute.jit
+def s7_epilogue(
+    acc_nope,  # list[N_V_CHUNKS*NT_PER_WARP_XV] of length-4
+    acc_rope,  # length-4 Float32 (unused if not v_has_rope)
+    global_max,  # length-2 Float32 list
+    global_sum,  # length-2 Float32 list
+    out_o: cute.Tensor,  # (HPB, D_V) bf16 O view (partial mid_out OR final output)
+    out_lse: cute.Tensor,  # (HPB,) f32 base-2 LSE view (mid_lse OR out_lse)
+    warp_id: Int32,
+    lane: Int32,
+    *,
+    n_v_chunks: cutlass.Constexpr,  # 7
+    v_chunk: cutlass.Constexpr,  # QUANT_TILE = 64
+    d_nope: cutlass.Constexpr,  # 448
+    d_rope: cutlass.Constexpr,  # 64
+    n_warps: cutlass.Constexpr,  # 8
+    valid_hpb: cutlass.Constexpr,  # <= HPB
+    nt_per_warp_xv: cutlass.Constexpr = 1,  # 1 DSV4 / 2 GLM
+    v_has_rope: cutlass.Constexpr = True,  # True DSV4 / False GLM (V == nope only)
+    rope_tiles_per_warp: cutlass.Constexpr = 1,
+    epilogue_mode: cutlass.Constexpr = EPILOGUE_PARTIAL_WRITEBACK,
+    has_attn_sink: cutlass.Constexpr = False,  # FINAL_BF16 only: fold per-head sink
+    attn_sink=None,  # (heads,) f32 view (FINAL_BF16 + has_attn_sink)
+    head_base: Int32 = None,  # first head index of this CTA (sink indexing)
+    fast_rcp: cutlass.Constexpr = False,
+    staging_base_addr: Int32 = None,
+    d_v: cutlass.Constexpr = 0,
+    num_threads: cutlass.Constexpr = 0,
+    barrier_id: cutlass.Constexpr = 0,
+    coalesced_output: cutlass.Constexpr = False,
+    streaming_output: cutlass.Constexpr = False,
+    contiguous_warp_dims: cutlass.Constexpr = False,
+):
+    """S7: normalized O + base-2 LSE epilogue. ``epilogue_mode`` (const_expr)
+    selects the destination + normalizer convention; the (gid, d0) output-write
+    geometry is IDENTICAL for both, so only the per-row inverse-normalizer and the
+    LSE fold diverge.
+
+    PARTIAL_WRITEBACK (DEFAULT, decode/split): write normalized per-split output
+    and base-2 LSE for SparseMLASplitDecodeMergeKernel in merge.py.
+    The merge reduces over the split axis assuming each partial is the
+    PER-SPLIT-NORMALIZED output (acc / this split's softmax sum) tagged with the
+    split's base-2 LSE (log2(sum) + max). inv_g = 1/global_sum (0 if empty);
+    O[head][dim] = acc * inv_g; base-2 LSE = log2(global_sum) + global_max. Empty
+    split -> LSE = -inf sentinel (the merge's skip condition) and O = 0.
+    ``num_splits=1`` is the trivial 1-split merge (partial == final O).
+
+    FINAL_BF16 (prefill single-pass): the CTA processed ALL topk in one online
+    softmax, so ``global_sum``/``global_max`` are the FINAL row sum l / max m and
+    we write the FINAL normalized BF16 O directly into output[token,h,d] (this
+    out_o view), plus the FINAL base-2 LSE (NO merge). With ``has_attn_sink`` the
+    FlashMLA V4 sink folds into BOTH the normalizer and the LSE
+    (prefill_kernel.cuh:485-560, base-2 domain):
+        il  = 1 / (l + exp2(sink_log2 - m))          (vs 1/l without sink)
+        lse = log2(l) + m ; lse += log2(1 + exp2(sink_log2 - lse))  (empty -> sink_log2)
+    where sink_log2 = attn_sink[head] * LOG2E. This is algebraically the FlashMLA
+    ``out *= sigmoid(lse_e - sink)`` + log-sum-exp LSE fold the prefill reference
+    cross-checks."""
+    gid = lane >> Int32(2)
+    tid = lane & Int32(3)
+
+    # ── per-physical-row inverse normalizer (gid heads, gid+8 heads). ──
+    lo_valid = gid < Int32(valid_hpb) if cutlass.const_expr(valid_hpb < 8) else True
+    hi_valid = (
+        (gid + Int32(8)) < Int32(valid_hpb)
+        if cutlass.const_expr(8 < valid_hpb < 16)
+        else True
+    )
+    use_attn_sink = epilogue_mode == EPILOGUE_FINAL_BF16 and has_attn_sink
+    inv_g0, inv_g1 = s7_compute_inv_normalizers(
+        global_max,
+        global_sum,
+        gid,
+        valid_hpb=valid_hpb,
+        use_attn_sink=use_attn_sink,
+        attn_sink=attn_sink,
+        head_base=head_base,
+        fast_rcp=fast_rcp,
+    )
 
     if cutlass.const_expr(coalesced_output):
+        s7_stage_bf16_smem(
+            acc_nope,
+            acc_rope,
+            inv_g0,
+            inv_g1,
+            warp_id,
+            lane,
+            staging_base_addr,
+            n_v_chunks=n_v_chunks,
+            v_chunk=v_chunk,
+            d_nope=d_nope,
+            d_v=d_v,
+            n_warps=n_warps,
+            valid_hpb=valid_hpb,
+            nt_per_warp_xv=nt_per_warp_xv,
+            v_has_rope=v_has_rope,
+            rope_tiles_per_warp=rope_tiles_per_warp,
+            streaming_output=streaming_output,
+            bf16x2_rope=False,
+            contiguous_warp_dims=contiguous_warp_dims,
+        )
         cute.arch.barrier(barrier_id=barrier_id, number_of_threads=num_threads)
         stores_per_head = d_v // 8
         total_stores = valid_hpb * stores_per_head
@@ -4002,45 +4114,109 @@ def s7_epilogue(
                         v3,
                     )
                 store_idx += Int32(num_threads)
-
-    # Base-2 LSE: only zero sums denote empty splits; NaNs reach the split merge.
-    if warp_id == Int32(0) and tid == Int32(0):
-        lse0 = Float32(_NEG_INF)
-        lse1 = Float32(_NEG_INF)
-        if global_sum[0] != Float32(0.0):
-            lse0 = _log2_approx_ftz_f32(global_sum[0]) + global_max[0]
-        if global_sum[1] != Float32(0.0):
-            lse1 = _log2_approx_ftz_f32(global_sum[1]) + global_max[1]
-        if cutlass.const_expr(epilogue_mode == EPILOGUE_FINAL_BF16 and has_attn_sink):
-            # Overflow-safe FlashMLA sink fold in base-2 domain:
-            # lse = max(lse, sink) + log2(1 + exp2(min(lse, sink) - max(lse, sink)))
-            if lo_valid:
-                sink0 = Float32(attn_sink[head_base + gid]) * Float32(LOG2_E)
-                if lse0 != Float32(_NEG_INF):
-                    m0 = fmax_f32(lse0, sink0)
-                    lse0 = m0 + _log2_approx_ftz_f32(
-                        Float32(1.0) + _exp2_approx_ftz_f32(fmin_f32(lse0, sink0) - m0)
+    else:
+        # Direct global writeback (non-coalesced output strides or non-BF16 probe).
+        _ot = out_o.element_type
+        for vc in cutlass.range_constexpr(n_v_chunks):
+            for nt in cutlass.range_constexpr(nt_per_warp_xv):
+                at = vc * nt_per_warp_xv + nt
+                if cutlass.const_expr(contiguous_warp_dims):
+                    d0 = (
+                        Int32(vc) * Int32(v_chunk)
+                        + (warp_id * Int32(nt_per_warp_xv) + Int32(nt)) * Int32(8)
+                        + tid * Int32(2)
                     )
                 else:
-                    lse0 = sink0
-            if cutlass.const_expr(valid_hpb > 8):
-                if hi_valid:
-                    sink1 = Float32(attn_sink[head_base + gid + Int32(8)]) * Float32(
-                        LOG2_E
+                    d0 = (
+                        Int32(vc) * Int32(v_chunk)
+                        + (Int32(nt) * Int32(n_warps) + warp_id) * Int32(8)
+                        + tid * Int32(2)
                     )
-                    if lse1 != Float32(_NEG_INF):
-                        m1 = fmax_f32(lse1, sink1)
-                        lse1 = m1 + _log2_approx_ftz_f32(
-                            Float32(1.0)
-                            + _exp2_approx_ftz_f32(fmin_f32(lse1, sink1) - m1)
+                if cutlass.const_expr(_ot == cutlass.BFloat16):
+                    if lo_valid:
+                        store_bf16x2(
+                            get_ptr_as_int64(
+                                out_o, cute.crd2idx((gid, d0), out_o.layout)
+                            ),
+                            acc_nope[at][0] * inv_g0,
+                            acc_nope[at][1] * inv_g0,
                         )
-                    else:
-                        lse1 = sink1
-        if lo_valid:
-            out_lse[gid] = lse0
-        if cutlass.const_expr(valid_hpb > 8):
-            if hi_valid:
-                out_lse[gid + Int32(8)] = lse1
+                    if cutlass.const_expr(valid_hpb > 8):
+                        if hi_valid:
+                            store_bf16x2(
+                                get_ptr_as_int64(
+                                    out_o,
+                                    cute.crd2idx((gid + Int32(8), d0), out_o.layout),
+                                ),
+                                acc_nope[at][2] * inv_g1,
+                                acc_nope[at][3] * inv_g1,
+                            )
+                else:
+                    if lo_valid:
+                        out_o[gid, d0] = (acc_nope[at][0] * inv_g0).to(_ot)
+                        out_o[gid, d0 + Int32(1)] = (acc_nope[at][1] * inv_g0).to(_ot)
+                    if cutlass.const_expr(valid_hpb > 8):
+                        if hi_valid:
+                            out_o[gid + Int32(8), d0] = (acc_nope[at][2] * inv_g1).to(
+                                _ot
+                            )
+                            out_o[gid + Int32(8), d0 + Int32(1)] = (
+                                acc_nope[at][3] * inv_g1
+                            ).to(_ot)
+
+        # RoPE dims (DSV4 only: V_HAS_ROPE). GLM V == nope-only so this is elided.
+        if cutlass.const_expr(v_has_rope):
+            for nt in cutlass.range_constexpr(rope_tiles_per_warp):
+                r = nt * 4
+                rd0 = (
+                    Int32(d_nope)
+                    + (Int32(nt) * Int32(n_warps) + warp_id) * Int32(8)
+                    + tid * Int32(2)
+                )
+                if cutlass.const_expr(_ot == cutlass.BFloat16):
+                    if lo_valid:
+                        store_bf16x2(
+                            get_ptr_as_int64(
+                                out_o, cute.crd2idx((gid, rd0), out_o.layout)
+                            ),
+                            acc_rope[r + 0] * inv_g0,
+                            acc_rope[r + 1] * inv_g0,
+                        )
+                    if cutlass.const_expr(valid_hpb > 8):
+                        if hi_valid:
+                            store_bf16x2(
+                                get_ptr_as_int64(
+                                    out_o,
+                                    cute.crd2idx((gid + Int32(8), rd0), out_o.layout),
+                                ),
+                                acc_rope[r + 2] * inv_g1,
+                                acc_rope[r + 3] * inv_g1,
+                            )
+                else:
+                    if lo_valid:
+                        out_o[gid, rd0] = (acc_rope[r + 0] * inv_g0).to(_ot)
+                        out_o[gid, rd0 + Int32(1)] = (acc_rope[r + 1] * inv_g0).to(_ot)
+                    if cutlass.const_expr(valid_hpb > 8):
+                        if hi_valid:
+                            out_o[gid + Int32(8), rd0] = (acc_rope[r + 2] * inv_g1).to(
+                                _ot
+                            )
+                            out_o[gid + Int32(8), rd0 + Int32(1)] = (
+                                acc_rope[r + 3] * inv_g1
+                            ).to(_ot)
+
+    # Base-2 LSE: only zero sums denote empty splits; NaNs reach the split merge.
+    s7_write_base2_lse(
+        global_max,
+        global_sum,
+        out_lse,
+        warp_id,
+        lane,
+        valid_hpb=valid_hpb,
+        use_attn_sink=use_attn_sink,
+        attn_sink=attn_sink,
+        head_base=head_base,
+    )
 
 
 # ── extra typed helpers for the PV path ───────────────────────────────────────

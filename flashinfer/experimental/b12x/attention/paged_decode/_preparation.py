@@ -24,7 +24,7 @@ from ._tuning import TUNING, PagedDecodeConfig, PagedDecodeQuery, _consumer_warp
 _FORWARD_ID = "attention.paged_decode.forward"
 _MERGE_ID = "attention.paged_decode.merge"
 _KV_WRITE_ID = "attention.paged_decode.kv_write"
-_COMPILE_VERSION = 5
+_COMPILE_VERSION = 6
 _KV_CUTE_DTYPE = {"bfloat16": cutlass.BFloat16, "float8_e4m3fn": cutlass.Uint8}
 
 # (name, rank, cutlass dtype or kv marker, assumed alignment) in launch order.

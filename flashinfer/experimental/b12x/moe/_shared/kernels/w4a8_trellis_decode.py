@@ -122,14 +122,17 @@ def _w4a8_stage_trellis_b_tile_per_expert(
 
     Shared memory uses a fixed row stride of ``8 * max_tile_u32`` uint32 words
     per K16 row. Smaller rates populate their leading ``2 * task_tile_u32``
-    16-byte chunks per row and skip the unread suffix; copies past the carrier
-    stream are predicated out.
+    16-byte chunks per row and skip the unread suffix. Callers guarantee that
+    valid per-expert ``tile_base`` entries address in-bounds slabs of the
+    backing stream or external VRAM pool (which may exceed the single-layer
+    descriptor shape of ``tr_u32``) and that each non-negative ``tile_base`` is
+    a multiple of 4 uint32 words (16-byte aligned) for 16-byte ``cp.async.cg``
+    loads; negative addresses are predicated out.
     """
 
     span_chunks = 2 * int(max_tile_u32)
     valid_chunks = Int32(2) * task_tile_u32
     transfers = k16_rows * span_chunks
-    limit = Int64(tr_u32.shape[0]) - Int64(4)
     for i in cutlass.range_constexpr((transfers + tcnt - 1) // tcnt):
         idx = tidx + Int32(i * tcnt)
         if idx < Int32(transfers):
@@ -141,7 +144,7 @@ def _w4a8_stage_trellis_b_tile_per_expert(
                     + Int64(k16_local) * Int64(k16_stride_u32)
                     + Int64(chunk * Int32(4))
                 )
-                if src >= Int64(0) and src <= limit:
+                if src >= Int64(0):
                     cp_async4_shared_global(
                         smem_base + (idx << Int32(4)),
                         get_ptr_as_int64(tr_u32, src),

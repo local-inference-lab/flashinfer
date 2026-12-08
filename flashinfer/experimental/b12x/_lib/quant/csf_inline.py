@@ -36,6 +36,12 @@ class CsfInlineReader:
         self.plane.shared_exceptions = True
         self.expert_bytes = self.plane.rows * self.plane.columns
         self.coherent = bool(coherent)
+        self._fast_1bit_d3 = (
+            self.plane.destination == 3
+            and self.plane.storage.bits == 1
+            and self.plane.storage.rows % 128 == 0
+            and self.plane.columns % 4 == 0
+        )
 
     @cute.jit
     def _ld_u32(self, addr: Int64) -> Uint32:
@@ -1038,8 +1044,13 @@ class CsfInlineReader:
         Callers publish the asynchronous copies before reconstructing the slot.
         Dense exception tails remain in the resident payload. Optional coordinates
         contain the section, row group and column group matching ``group``.
+
+        When ``bounds is None``, lane 0 loads ``group_record_bounds`` and broadcasts
+        via ``shuffle_sync``; callers must enter with a full 32-lane convergent warp
+        and warp-uniform ``group``/``valid``.
         """
         storage = cute.recast_ptr(storage, dtype=cutlass.Uint8)
+        fast_1bit_d3 = self._fast_1bit_d3
         if cutlass.const_expr(coordinates is not None):
             section, row_group, column_group = coordinates
             source_expert = expert * Int32(self.plane.sections) + section
@@ -1053,19 +1064,28 @@ class CsfInlineReader:
             source_group = group % Int32(self.plane.storage.groups)
             row_group = source_group // Int32(self.plane.storage.column_groups)
             column_group = source_group % Int32(self.plane.storage.column_groups)
-        nr = cutlass.min(
-            Int32(128), Int32(self.plane.storage.rows) - row_group * Int32(128)
-        )
-        nc = cutlass.min(Int32(4), Int32(self.plane.columns) - column_group * Int32(4))
+        if cutlass.const_expr(fast_1bit_d3):
+            nr = Int32(128)
+            nc = Int32(4)
+        else:
+            nr = cutlass.min(
+                Int32(128), Int32(self.plane.storage.rows) - row_group * Int32(128)
+            )
+            nc = cutlass.min(
+                Int32(4), Int32(self.plane.columns) - column_group * Int32(4)
+            )
         valid = group < Int32(self.plane.storage.groups * self.plane.sections)
         first, end = Uint32(0), Uint32(0)
         if valid:
             if cutlass.const_expr(bounds is not None):
                 first, end = bounds
             else:
-                first, end = self.plane.group_record_bounds(
-                    storage, source_expert, source_group, coherent=self.coherent
-                )
+                if lane == Int32(0):
+                    first, end = self.plane.group_record_bounds(
+                        storage, source_expert, source_group, coherent=self.coherent
+                    )
+                first = Uint32(cute.arch.shuffle_sync(first, 0))
+                end = Uint32(cute.arch.shuffle_sync(end, 0))
         address = target.toint().to(Int32)
         if cutlass.const_expr(value_offset is None):
             value_offset = self.plane.group_value_offset(
@@ -1077,49 +1097,83 @@ class CsfInlineReader:
             st_shared_u32(address + Int32(388), end)
             st_shared_u32(address + Int32(496), (value_start & Int64(3)).to(Uint32))
             st_shared_u32(address + Int32(500), group.to(Uint32))
-        codes = (
-            Int64(self.plane.storage.codes)
-            + source_expert.to(Int64) * Int64(self.plane.storage.code_bytes)
-            + row_group.to(Int64)
-            * Int64(128 * self.plane.columns * self.plane.storage.bits // 8)
-            + (column_group * nr).to(Int64) * Int64(self.plane.storage.bits) // Int64(2)
-        )
+        if cutlass.const_expr(fast_1bit_d3):
+            codes = (
+                Int64(self.plane.storage.codes)
+                + source_expert.to(Int64) * Int64(self.plane.storage.code_bytes)
+                + row_group.to(Int64) * Int64(16 * self.plane.columns)
+                + column_group.to(Int64) * Int64(64)
+            )
+        else:
+            codes = (
+                Int64(self.plane.storage.codes)
+                + source_expert.to(Int64) * Int64(self.plane.storage.code_bytes)
+                + row_group.to(Int64)
+                * Int64(128 * self.plane.columns * self.plane.storage.bits // 8)
+                + (column_group * nr).to(Int64)
+                * Int64(self.plane.storage.bits)
+                // Int64(2)
+            )
         bases = Int64(self.plane.storage.bases) + (
             source_expert * Int32(self.plane.storage.rows) + row_group * Int32(128)
         ).to(Int64)
         if cutlass.const_expr(l2_policy is None):
             l2_policy = create_l2_evict_first_policy()
-        if lane < Int32(16):
-            if valid and lane * Int32(16) < nr * nc * Int32(
-                self.plane.storage.bits
-            ) // Int32(8):
-                cp_async4_shared_global_l2hint(
-                    address + lane * Int32(16),
-                    (storage + codes + lane.to(Int64) * Int64(16)).toint(),
-                    l2_policy,
-                )
-            else:
-                st_shared_v4_u32(
-                    address + lane * Int32(16),
-                    Uint32(0),
-                    Uint32(0),
-                    Uint32(0),
-                    Uint32(0),
-                )
+        if cutlass.const_expr(fast_1bit_d3):
+            if lane < Int32(4):
+                if valid:
+                    src_c = (storage + codes + (lane << Int32(4)).to(Int64)).toint()
+                    dst_c = address + (lane << Int32(4))
+                    cp_async4_shared_global_l2hint(dst_c, src_c, l2_policy)
+                else:
+                    st_shared_v4_u32(
+                        address + (lane << Int32(4)),
+                        Uint32(0),
+                        Uint32(0),
+                        Uint32(0),
+                        Uint32(0),
+                    )
+        else:
+            if lane < Int32(16):
+                if valid and lane * Int32(16) < nr * nc * Int32(
+                    self.plane.storage.bits
+                ) // Int32(8):
+                    src_c = (storage + codes + lane.to(Int64) * Int64(16)).toint()
+                    dst_c = address + lane * Int32(16)
+                    cp_async4_shared_global_l2hint(dst_c, src_c, l2_policy)
+                else:
+                    st_shared_v4_u32(
+                        address + lane * Int32(16),
+                        Uint32(0),
+                        Uint32(0),
+                        Uint32(0),
+                        Uint32(0),
+                    )
         if cutlass.const_expr(base_word is not None):
             if lane < Int32(32):
                 word = Uint32(0)
                 if valid:
                     word = base_word
-                st_shared_u32(address + Int32(256) + lane * Int32(4), word)
+                st_shared_u32(address + Int32(256) + (lane << Int32(2)), word)
         else:
             if lane < Int32(8):
-                if valid and lane * Int32(16) < nr:
-                    cp_async4_shared_global_l2hint(
-                        address + Int32(256) + lane * Int32(16),
-                        (storage + bases + lane.to(Int64) * Int64(16)).toint(),
-                        l2_policy,
-                    )
+                if cutlass.const_expr(fast_1bit_d3):
+                    if valid:
+                        src_b = (storage + bases + (lane << Int32(4)).to(Int64)).toint()
+                        dst_b = address + Int32(256) + (lane << Int32(4))
+                        cp_async4_shared_global_l2hint(dst_b, src_b, l2_policy)
+                    else:
+                        st_shared_v4_u32(
+                            address + Int32(256) + (lane << Int32(4)),
+                            Uint32(0),
+                            Uint32(0),
+                            Uint32(0),
+                            Uint32(0),
+                        )
+                elif valid and lane * Int32(16) < nr:
+                    src_b = (storage + bases + lane.to(Int64) * Int64(16)).toint()
+                    dst_b = address + Int32(256) + lane * Int32(16)
+                    cp_async4_shared_global_l2hint(dst_b, src_b, l2_policy)
                 else:
                     st_shared_v4_u32(
                         address + Int32(256) + lane * Int32(16),
@@ -1128,36 +1182,108 @@ class CsfInlineReader:
                         Uint32(0),
                         Uint32(0),
                     )
-        count = cutlass.min(end - first, Uint32(32))
-        if lane < Int32(17) and lane.to(Uint32) * Uint32(2) < count + (
-            first & Uint32(1)
-        ):
-            cp_async_u32_shared_global_l2hint(
-                address + Int32(392) + lane * Int32(4),
-                (
+        if first < end:
+            count = cutlass.min(end - first, Uint32(32))
+            if lane < Int32(17) and (lane.to(Uint32) << Uint32(1)) < count + (
+                first & Uint32(1)
+            ):
+                src_p = (
                     storage
                     + Int64(self.plane.storage.source_records)
-                    + (first & ~Uint32(1)).to(Int64) * Int64(2)
-                    + lane.to(Int64) * Int64(4)
-                ).toint(),
-                l2_policy,
-            )
-        if lane < Int32(9) and lane.to(Uint32) * Uint32(4) < count + (
-            value_start & Int64(3)
-        ):
-            cp_async_u32_shared_global_l2hint(
-                address + Int32(460) + lane * Int32(4),
-                (
-                    storage + (value_start & ~Int64(3)) + lane.to(Int64) * Int64(4)
-                ).toint(),
-                l2_policy,
-            )
+                    + ((first & ~Uint32(1)).to(Int64) << Int64(1))
+                    + (lane.to(Int64) << Int64(2))
+                ).toint()
+                dst_p = address + Int32(392) + (lane << Int32(2))
+                cp_async_u32_shared_global_l2hint(dst_p, src_p, l2_policy)
+            if lane < Int32(9) and (lane.to(Uint32) << Uint32(2)) < count + (
+                value_start & Int64(3)
+            ):
+                src_v = (
+                    storage + (value_start & ~Int64(3)) + (lane.to(Int64) << Int64(2))
+                ).toint()
+                dst_v = address + Int32(460) + (lane << Int32(2))
+                cp_async_u32_shared_global_l2hint(dst_v, src_v, l2_policy)
 
     @cute.jit
-    def expand_compressed(self, storage, group, target, lane):
+    def expand_compressed(
+        self, storage, group, target, lane, value_offset=None, base_word=None
+    ):
         """Reconstruct a ready compact slot and synchronize the decoding warp."""
         storage = cute.recast_ptr(storage, dtype=cutlass.Uint8)
         address = target.toint().to(Int32)
+        if cutlass.const_expr(self._fast_1bit_d3):
+            first = ld_shared_u32(address + Int32(384))
+            end = ld_shared_u32(address + Int32(388))
+            position, replacement = Int32(0), Uint32(0)
+            has_exc = first < end
+            if has_exc:
+                if first + lane.to(Uint32) < end:
+                    p = (first & Uint32(1)).to(Int32) + lane
+                    position = (
+                        (
+                            ld_shared_u32(
+                                address + Int32(392) + ((p >> Int32(1)) << Int32(2))
+                            )
+                            >> ((p & Int32(1)) << Int32(4)).to(Uint32)
+                        )
+                        & Uint32(65535)
+                    ).to(Int32)
+                    v = ld_shared_u32(address + Int32(496)).to(Int32) + lane
+                    replacement = (
+                        ld_shared_u32(
+                            address + Int32(460) + ((v >> Int32(2)) << Int32(2))
+                        )
+                        >> ((v & Int32(3)) << Int32(3)).to(Uint32)
+                    ) & Uint32(255)
+            code_u16 = ld_shared_u32(address + ((lane >> Int32(1)) << Int32(2))) >> (
+                (lane & Int32(1)) << Int32(4)
+            ).to(Uint32)
+            bw = (
+                base_word
+                if cutlass.const_expr(base_word is not None)
+                else ld_shared_u32(address + Int32(256) + (lane << Int32(2)))
+            )
+            v0 = byte_perm(bw, bw, Int32(0x0000)) + (
+                ((code_u16 & Uint32(15)) * Uint32(0x00204081)) & Uint32(0x01010101)
+            )
+            v1 = byte_perm(bw, bw, Int32(0x1111)) + (
+                (((code_u16 >> Uint32(4)) & Uint32(15)) * Uint32(0x00204081))
+                & Uint32(0x01010101)
+            )
+            v2 = byte_perm(bw, bw, Int32(0x2222)) + (
+                (((code_u16 >> Uint32(8)) & Uint32(15)) * Uint32(0x00204081))
+                & Uint32(0x01010101)
+            )
+            v3 = byte_perm(bw, bw, Int32(0x3333)) + (
+                (((code_u16 >> Uint32(12)) & Uint32(15)) * Uint32(0x00204081))
+                & Uint32(0x01010101)
+            )
+            cute.arch.sync_warp()
+            st_shared_v4_u32(address + (lane << Int32(4)), v0, v1, v2, v3)
+            if has_exc:
+                cute.arch.sync_warp()
+                if first + lane.to(Uint32) < end:
+                    st_shared_u8(
+                        address + position,
+                        replacement.to(cutlass.Uint8),
+                    )
+                if first + Uint32(32) < end:
+                    vo = (
+                        value_offset
+                        if cutlass.const_expr(value_offset is not None)
+                        else self.plane.group_value_offset(
+                            storage, coherent=self.coherent
+                        )
+                    )
+                    entry = first + Uint32(32) + lane.to(Uint32)
+                    while entry < end:
+                        epos, eval_u8 = self.plane.load_group_record(
+                            storage, entry, vo, coherent=self.coherent
+                        )
+                        st_shared_u8(address + epos, eval_u8)
+                        entry += Uint32(32)
+            cute.arch.sync_warp()
+            return
         first = ld_shared_u32(address + Int32(384))
         end = ld_shared_u32(address + Int32(388))
         position, replacement = Int32(0), Uint32(0)
@@ -1214,21 +1340,25 @@ class CsfInlineReader:
                     base = ld_shared_u32(address + Int32(256) + index % nr)
                 else:
                     row = code_index // nc
-                    base_word = ld_shared_u32(
+                    row_base_word = ld_shared_u32(
                         address + Int32(256) + row // Int32(4) * Int32(4)
                     )
                     if cutlass.const_expr(self.plane.destination == 0):
                         base = byte_perm(
-                            base_word, base_word, (row % Int32(4)) * Int32(0x1111)
+                            row_base_word,
+                            row_base_word,
+                            (row % Int32(4)) * Int32(0x1111),
                         )
                         if nc == Int32(2):
                             offsets &= Uint32(0x00000F0F)
                     elif nc == Int32(4):
                         base = byte_perm(
-                            base_word, base_word, (row % Int32(4)) * Int32(0x1111)
+                            row_base_word,
+                            row_base_word,
+                            (row % Int32(4)) * Int32(0x1111),
                         )
                     else:
-                        pair = base_word >> ((row % Int32(4)) * Int32(8)).to(Uint32)
+                        pair = row_base_word >> ((row % Int32(4)) * Int32(8)).to(Uint32)
                         base = (
                             (pair & Uint32(255))
                             | ((pair & Uint32(0xFF00)) << Uint32(8))

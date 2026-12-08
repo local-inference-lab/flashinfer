@@ -1197,18 +1197,28 @@ def test_w6a8_scale_validation_preserves_strided_input_support():
     torch.testing.assert_close(actual, scales, rtol=0, atol=0)
 
 
-def test_w8a8_prepared_capacity_reuses_launches_for_live_counts():
+@pytest.mark.parametrize(
+    ("capacity", "live_counts"),
+    [
+        (32, (1, 17, 32)),
+        (128, (1, 17, 127, 128)),
+    ],
+)
+def test_w8a8_prepared_capacity_reuses_launches_for_live_counts(
+    monkeypatch, capacity, live_counts
+):
     require_b12x()
     from b12x.moe import fused_moe as moe
     from b12x.moe._shared.kernels.reference import (
         compare_to_reference,
         moe_reference_w8a8_mx,
     )
+    from b12x.moe._shared.kernels.w4a16.kernel import sum_launch
     from b12x.preparation import PreparationSession, PreparedCall
     from b12x._lib.runtime_control import kernel_resolution_guard
 
     device = torch.device("cuda")
-    experts, hidden, intermediate, capacity, topk = 16, 2560, 320, 32, 10
+    experts, hidden, intermediate, topk = 16, 2560, 320, 10
     prepared, native = _prepare_experts(moe, experts, hidden, intermediate, device)
     plan = moe.plan_execution(
         experts=prepared,
@@ -1234,16 +1244,23 @@ def test_w8a8_prepared_capacity_reuses_launches_for_live_counts():
         )
         return PreparedCall(run=lambda: state.run(binding), owners=(scratch, binding))
 
+    # Isolate _SUM_CACHE so sub-capacity live counts must be warmed by preparation.
+    monkeypatch.setattr(sum_launch, "_SUM_CACHE", {})
     with PreparationSession(
         device=device, autotune=False, compile_workers=0
     ) as session:
         session.prepare((plan.request(name="w8a8-live-counts", prepare_call=primer),))
         session.freeze()
+        if capacity >= 128:
+            assert {entry.vec8_tiles_h for entry in sum_launch._SUM_CACHE.values()} == {
+                None,
+                2,
+            }
         scratch = tuple(
             torch.empty(spec.shape, dtype=spec.dtype, device=device)
             for spec in plan.scratch_specs()
         )
-        for rows in (1, 17, 32):
+        for rows in live_counts:
             reference = moe_reference_w8a8_mx(
                 x[:rows].float(),
                 native["w13"],

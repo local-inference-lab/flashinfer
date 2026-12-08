@@ -1,20 +1,28 @@
-"""Static AST lint: forbid bare cutlass.pipeline.Pipeline{Tma,}Async in b12x.
+"""Static AST lint: enforce SM12x async.shared proxy fencing and mbarrier init fences in b12x.
 
 On SM120/SM121, upstream ``cutlass.pipeline.PipelineTmaAsync.consumer_release()``
 and ``PipelineAsync.consumer_release()`` omit ``cute.arch.fence_view_async_shared()``,
 allowing ``ptxas`` to hoist ``SYNCS.ARRIVE`` ahead of in-flight ``LDSM``/``LDS``
 scoreboards.
 
-All b12x kernels must route TMA and async SMEM pipelines through the fenced
-wrappers in ``b12x._lib.pipeline``.  This stdlib-only AST check forbids:
-  - importing ``PipelineTmaAsync`` or ``PipelineAsync`` from ``cutlass.pipeline``
-    (or any ``cutlass.pipeline.*`` submodule) anywhere outside
-    ``flashinfer/experimental/b12x/_lib/pipeline.py``, and
-  - referencing ``PipelineTmaAsync`` or ``PipelineAsync`` on any module alias
-    imported from ``cutlass`` / ``cutlass.pipeline`` (including static
-    ``PipelineAsync.consumer_release(...)`` calls), and
-  - releasing hand-rolled empty mbarriers in ``UnifiedDecodeKernel`` without
-    an unconditional ``async.shared`` CTA fence before ``barrier(barrier_id=3)``.
+This stdlib-only AST check enforces across all of ``flashinfer/experimental/b12x``:
+  - No bare ``cutlass.pipeline.Pipeline{Tma,}Async`` imports or references outside
+    ``flashinfer/experimental/b12x/_lib/pipeline.py``.
+  - Every ``cute.arch.mbarrier_init(...)`` block is followed by
+    ``cute.arch.mbarrier_init_fence()`` before its synchronizing CTA barrier or
+    first mbarrier operation.
+  - Every warp-elected empty-mbarrier release (``with cute.arch.elect_one():``
+    wrapping ``cute.arch.mbarrier_arrive(...)``) is preceded by both an
+    unconditional ``async.shared`` CTA proxy fence and ``cute.arch.sync_warp()``.
+  - Every hand-rolled empty-mbarrier release (in ``UnifiedDecodeKernel``,
+    ``dense_mla``, ``delta_prefill``, ``paged_decode``, ``relative_decode``,
+    ``relative_prefill``, and any future kernel) emits an unconditional
+    ``async.shared`` CTA fence strictly before its synchronizing warp/CTA
+    barrier and release arrival.
+  - Every hand-rolled TMA consumer loop (pairing TMA / ``cp_async_bulk`` /
+    ``mbarrier_wait`` with cross-proxy release barriers rather than
+    ``b12x._lib.pipeline.PipelineTmaAsync``) emits an ``async.shared`` CTA
+    proxy fence immediately before a consumer release barrier inside the loop.
 """
 
 from __future__ import annotations
@@ -130,23 +138,32 @@ def test_no_bare_cutlass_tma_or_async_pipelines_in_b12x() -> None:
     )
 
 
-def test_unified_pipeline_wrapper_fences_before_arrive() -> None:
-    wrapper_path = REPO / WRAPPER_REL
-    tree = ast.parse(wrapper_path.read_text(), filename=str(WRAPPER_REL))
+def scan_unified_pipeline_wrapper(source: str, filename: str = "<string>") -> list[str]:
+    """Verify b12x._lib.pipeline consumer_release() fencing and warp sync order."""
+    tree = ast.parse(source, filename=filename)
     classes = {
         node.name: node
         for node in tree.body
         if isinstance(node, ast.ClassDef) and node.name in FORBIDDEN_PIPELINE_CLASSES
     }
-    assert set(classes) == FORBIDDEN_PIPELINE_CLASSES
+    violations: list[str] = []
+    missing_classes = sorted(FORBIDDEN_PIPELINE_CLASSES - set(classes))
+    if missing_classes:
+        violations.append(
+            f"{filename}: missing pipeline wrapper class(es): {', '.join(missing_classes)}"
+        )
+        return violations
 
     for cls_name, cls_node in classes.items():
         methods = {n.name: n for n in cls_node.body if isinstance(n, ast.FunctionDef)}
-        assert "consumer_release" in methods, (
-            f"{cls_name} must override consumer_release()"
-        )
+        if "consumer_release" not in methods:
+            violations.append(
+                f"{filename}: {cls_name} must override consumer_release()"
+            )
+            continue
         fn = methods["consumer_release"]
         fence_stmt_idx: int | None = None
+        sync_warp_stmt_idx: int | None = None
         arrive_stmt_idx: int | None = None
         for idx, stmt in enumerate(fn.body):
             for sub in ast.walk(stmt):
@@ -160,20 +177,117 @@ def test_unified_pipeline_wrapper_fences_before_arrive() -> None:
                             and fence_stmt_idx is None
                         ):
                             fence_stmt_idx = idx
+                    elif callee == "cute.arch.sync_warp":
+                        # Must be top-level unconditional statement across the full warp.
+                        if (
+                            isinstance(stmt, ast.Expr)
+                            and stmt.value is sub
+                            and sync_warp_stmt_idx is None
+                        ):
+                            sync_warp_stmt_idx = idx
                     elif callee == "self.sync_object_empty.arrive":
                         if arrive_stmt_idx is None:
                             arrive_stmt_idx = idx
-        assert fence_stmt_idx is not None, (
-            f"{cls_name}.consumer_release() must unconditionally call "
-            "cute.arch.fence_view_async_shared()"
-        )
-        assert arrive_stmt_idx is not None, (
-            f"{cls_name}.consumer_release() must call self.sync_object_empty.arrive(...)"
-        )
-        assert fence_stmt_idx < arrive_stmt_idx, (
-            f"{cls_name}.consumer_release() must emit fence_view_async_shared() "
-            "before sync_object_empty.arrive(...)"
-        )
+        if fence_stmt_idx is None:
+            violations.append(
+                f"{filename}: {cls_name}.consumer_release() must unconditionally call "
+                "cute.arch.fence_view_async_shared()"
+            )
+        if arrive_stmt_idx is None:
+            violations.append(
+                f"{filename}: {cls_name}.consumer_release() must call "
+                "self.sync_object_empty.arrive(...)"
+            )
+        if (
+            fence_stmt_idx is not None
+            and arrive_stmt_idx is not None
+            and not (fence_stmt_idx < arrive_stmt_idx)
+        ):
+            violations.append(
+                f"{filename}: {cls_name}.consumer_release() must emit "
+                "fence_view_async_shared() before sync_object_empty.arrive(...)"
+            )
+        if cls_name == "PipelineTmaAsync":
+            if sync_warp_stmt_idx is None:
+                violations.append(
+                    f"{filename}: {cls_name}.consumer_release() must unconditionally "
+                    "call cute.arch.sync_warp() before signaling-thread arrive"
+                )
+            elif (
+                fence_stmt_idx is not None
+                and arrive_stmt_idx is not None
+                and not (fence_stmt_idx < sync_warp_stmt_idx < arrive_stmt_idx)
+            ):
+                violations.append(
+                    f"{filename}: {cls_name}.consumer_release() must emit "
+                    "cute.arch.sync_warp() strictly between "
+                    "fence_view_async_shared() and sync_object_empty.arrive(...)"
+                )
+    return violations
+
+
+def test_unified_pipeline_wrapper_fences_before_arrive() -> None:
+    wrapper_path = REPO / WRAPPER_REL
+    violations = scan_unified_pipeline_wrapper(
+        wrapper_path.read_text(), filename=str(WRAPPER_REL)
+    )
+    assert not violations, "\n  ".join(violations)
+
+
+def test_unified_pipeline_wrapper_scanner_rejects_missing_or_misordered_sync_warp() -> (
+    None
+):
+    pipeline_async_ok = """
+class PipelineAsync:
+    def consumer_release(self, state, *, loc=None, ip=None):
+        cute.arch.fence_view_async_shared(loc=loc, ip=ip)
+        self.sync_object_empty.arrive(state.index, self.consumer_mask, loc=loc, ip=ip)
+"""
+    missing_sync_warp = (
+        pipeline_async_ok
+        + """
+class PipelineTmaAsync:
+    def consumer_release(self, state, *, loc=None, ip=None):
+        cute.arch.fence_view_async_shared(loc=loc, ip=ip)
+        if_generate(self.is_signaling_thread, lambda: self.sync_object_empty.arrive(state.index, self.consumer_mask))
+"""
+    )
+    assert scan_unified_pipeline_wrapper(missing_sync_warp)
+
+    misordered_sync_warp = (
+        pipeline_async_ok
+        + """
+class PipelineTmaAsync:
+    def consumer_release(self, state, *, loc=None, ip=None):
+        cute.arch.sync_warp(loc=loc, ip=ip)
+        cute.arch.fence_view_async_shared(loc=loc, ip=ip)
+        if_generate(self.is_signaling_thread, lambda: self.sync_object_empty.arrive(state.index, self.consumer_mask))
+"""
+    )
+    assert scan_unified_pipeline_wrapper(misordered_sync_warp)
+
+    conditional_sync_warp = (
+        pipeline_async_ok
+        + """
+class PipelineTmaAsync:
+    def consumer_release(self, state, *, loc=None, ip=None):
+        cute.arch.fence_view_async_shared(loc=loc, ip=ip)
+        if_generate(self.is_signaling_thread, lambda: (cute.arch.sync_warp(), self.sync_object_empty.arrive(state.index, self.consumer_mask)))
+"""
+    )
+    assert scan_unified_pipeline_wrapper(conditional_sync_warp)
+
+    good = (
+        pipeline_async_ok
+        + """
+class PipelineTmaAsync:
+    def consumer_release(self, state, *, loc=None, ip=None):
+        cute.arch.fence_view_async_shared(loc=loc, ip=ip)
+        cute.arch.sync_warp(loc=loc, ip=ip)
+        if_generate(self.is_signaling_thread, lambda: self.sync_object_empty.arrive(state.index, self.consumer_mask))
+"""
+    )
+    assert not scan_unified_pipeline_wrapper(good)
 
 
 def test_scanner_catches_bare_and_allows_fenced_patterns() -> None:
@@ -259,14 +373,6 @@ def _is_empty_mbarrier_arrive_call(node: ast.AST) -> bool:
     )
 
 
-def _direct_empty_mbarrier_arrives_in_stmts(stmts: list[ast.stmt]) -> list[ast.Call]:
-    return [
-        stmt.value
-        for stmt in stmts
-        if isinstance(stmt, ast.Expr) and _is_empty_mbarrier_arrive_call(stmt.value)
-    ]
-
-
 def _has_call_or_control_flow(stmt: ast.stmt) -> bool:
     return any(
         isinstance(
@@ -274,6 +380,163 @@ def _has_call_or_control_flow(stmt: ast.stmt) -> bool:
         )
         for sub in ast.walk(stmt)
     )
+
+
+def _is_tid_guard(test: ast.AST) -> bool:
+    return any(isinstance(sub, ast.Name) and sub.id == "tid" for sub in ast.walk(test))
+
+
+def _is_thread_or_lane_guard(test: ast.AST) -> bool:
+    names = {sub.id for sub in ast.walk(test) if isinstance(sub, ast.Name)}
+    return bool(names & {"tid", "lane", "local_tid", "tidx", "tx", "thread"})
+
+
+def _scan_empty_mbarrier_releases(
+    root_stmts: list[ast.stmt],
+    *,
+    filename: str,
+    arrive_pred,
+    sync_pred,
+    allow_elect_one: bool,
+    thread_guard_pred,
+    sync_desc: str,
+) -> tuple[int, list[str]]:
+    """Shared reverse-scan verifier for hand-rolled empty-mbarrier releases.
+
+    Validates that every empty-slot ``mbarrier_arrive`` statement (bare, inside
+    ``with cute.arch.elect_one():``, or inside a thread/lane guard ``if``) has:
+      1. no intervening calls or control flow before the arrive inside its guard,
+      2. a preceding unconditional sync barrier matching ``sync_pred`` in the
+         enclosing convergent block with no intervening calls or control flow,
+      3. a preceding unconditional async.shared CTA fence strictly before that
+         sync barrier with no intervening calls or control flow.
+    """
+    release_count = 0
+    violations: list[str] = []
+
+    def _direct_arrives(stmts: list[ast.stmt]) -> list[ast.Call]:
+        return [
+            stmt.value
+            for stmt in stmts
+            if isinstance(stmt, ast.Expr) and arrive_pred(stmt.value)
+        ]
+
+    def _validate_release(
+        stmts: list[ast.stmt], release_idx: int, arrives: list[ast.Call]
+    ) -> None:
+        nonlocal release_count
+        release_count += len(arrives)
+        line = arrives[0].lineno
+
+        sync_idx: int | None = None
+        for i in range(release_idx - 1, -1, -1):
+            candidate = stmts[i]
+            if isinstance(candidate, ast.Expr) and sync_pred(candidate.value):
+                sync_idx = i
+                break
+            if _has_call_or_control_flow(candidate):
+                break
+        if sync_idx is None:
+            # Distinguish "no sync at all" vs "intervening call/control flow".
+            earlier_sync = next(
+                (
+                    i
+                    for i in range(release_idx - 1, -1, -1)
+                    if isinstance(stmts[i], ast.Expr) and sync_pred(stmts[i].value)
+                ),
+                None,
+            )
+            if earlier_sync is not None:
+                violations.append(
+                    f"{filename}:{line}: unexpected call or control flow between "
+                    f"{sync_desc} and empty-mbarrier release"
+                )
+            else:
+                violations.append(
+                    f"{filename}:{line}: empty-mbarrier release lacks preceding "
+                    f"unconditional {sync_desc} in enclosing block"
+                )
+            return
+
+        fence_idx: int | None = None
+        for i in range(sync_idx - 1, -1, -1):
+            candidate = stmts[i]
+            if isinstance(candidate, ast.Expr) and _is_async_shared_cta_fence_call(
+                candidate.value
+            ):
+                fence_idx = i
+                break
+            if _has_call_or_control_flow(candidate):
+                break
+        if fence_idx is None:
+            earlier_fence = next(
+                (
+                    i
+                    for i in range(sync_idx - 1, -1, -1)
+                    if isinstance(stmts[i], ast.Expr)
+                    and _is_async_shared_cta_fence_call(stmts[i].value)
+                ),
+                None,
+            )
+            if earlier_fence is not None:
+                violations.append(
+                    f"{filename}:{line}: unexpected call or control flow between "
+                    f"async.shared CTA fence and {sync_desc}"
+                )
+            else:
+                violations.append(
+                    f"{filename}:{line}: empty-mbarrier release lacks unconditional "
+                    f"async.shared CTA fence before {sync_desc}"
+                )
+
+    def _check_branch_prefix(branch: list[ast.stmt]) -> None:
+        for b_idx, b_stmt in enumerate(branch):
+            if isinstance(b_stmt, ast.Expr) and arrive_pred(b_stmt.value):
+                if any(_has_call_or_control_flow(prev) for prev in branch[:b_idx]):
+                    violations.append(
+                        f"{filename}:{b_stmt.value.lineno}: unexpected call or "
+                        "control flow inside release guard before empty-mbarrier arrive"
+                    )
+
+    def _walk_stmts(stmts: list[ast.stmt]) -> None:
+        for idx, stmt in enumerate(stmts):
+            if isinstance(stmt, ast.Expr) and arrive_pred(stmt.value):
+                _validate_release(stmts, idx, [stmt.value])
+                continue
+
+            if allow_elect_one and _is_elect_one_with(stmt):
+                arrives = _direct_arrives(stmt.body)
+                if arrives:
+                    _check_branch_prefix(stmt.body)
+                    _validate_release(stmts, idx, arrives)
+                    continue
+
+            if isinstance(stmt, ast.If):
+                branch_arrives = _direct_arrives(stmt.body) + _direct_arrives(
+                    stmt.orelse
+                )
+                has_inner_sync = any(
+                    isinstance(s, ast.Expr) and sync_pred(s.value)
+                    for s in (*stmt.body, *stmt.orelse)
+                )
+                if branch_arrives and (
+                    thread_guard_pred(stmt.test) or not has_inner_sync
+                ):
+                    for branch in (stmt.body, stmt.orelse):
+                        _check_branch_prefix(branch)
+                    _validate_release(stmts, idx, branch_arrives)
+                    continue
+
+            for attr in ("body", "orelse", "finalbody"):
+                child_stmts = getattr(stmt, attr, None)
+                if isinstance(child_stmts, list):
+                    _walk_stmts(child_stmts)
+            if isinstance(stmt, ast.Try):
+                for handler in stmt.handlers:
+                    _walk_stmts(handler.body)
+
+    _walk_stmts(root_stmts)
+    return release_count, violations
 
 
 def scan_unified_decode_empty_mbarrier_fencing(
@@ -300,111 +563,15 @@ def scan_unified_decode_empty_mbarrier_fencing(
     if cls_node is None:
         return 0, [f"{filename}: UnifiedDecodeKernel class not found"]
 
-    release_count = 0
-    violations: list[str] = []
-
-    def _validate_release(
-        stmts: list[ast.stmt], release_idx: int, arrives: list[ast.Call]
-    ) -> None:
-        nonlocal release_count
-        release_count += len(arrives)
-        line = arrives[0].lineno
-
-        barrier_idx: int | None = None
-        for i in range(release_idx - 1, -1, -1):
-            candidate = stmts[i]
-            if isinstance(candidate, ast.Expr) and _is_math_barrier3_call(
-                candidate.value
-            ):
-                barrier_idx = i
-                break
-        if barrier_idx is None:
-            violations.append(
-                f"{filename}:{line}: empty-mbarrier release lacks preceding "
-                "unconditional cute.arch.barrier(barrier_id=3, ...) in enclosing block"
-            )
-            return
-
-        if any(
-            _has_call_or_control_flow(s) for s in stmts[barrier_idx + 1 : release_idx]
-        ):
-            violations.append(
-                f"{filename}:{line}: unexpected call or control flow between "
-                "barrier(barrier_id=3) and empty-mbarrier release"
-            )
-            return
-
-        fence_idx: int | None = None
-        for i in range(barrier_idx - 1, -1, -1):
-            candidate = stmts[i]
-            if isinstance(candidate, ast.Expr) and _is_async_shared_cta_fence_call(
-                candidate.value
-            ):
-                fence_idx = i
-                break
-        if fence_idx is None:
-            violations.append(
-                f"{filename}:{line}: empty-mbarrier release lacks unconditional "
-                "async.shared CTA fence before barrier(barrier_id=3)"
-            )
-            return
-
-        if any(
-            _has_call_or_control_flow(s) for s in stmts[fence_idx + 1 : barrier_idx]
-        ):
-            violations.append(
-                f"{filename}:{line}: unexpected call or control flow between "
-                "async.shared CTA fence and barrier(barrier_id=3)"
-            )
-
-    def _walk_stmts(stmts: list[ast.stmt]) -> None:
-        for idx, stmt in enumerate(stmts):
-            if isinstance(stmt, ast.Expr) and _is_empty_mbarrier_arrive_call(
-                stmt.value
-            ):
-                _validate_release(stmts, idx, [stmt.value])
-                continue
-
-            if isinstance(stmt, ast.If):
-                branch_arrives = _direct_empty_mbarrier_arrives_in_stmts(
-                    stmt.body
-                ) + _direct_empty_mbarrier_arrives_in_stmts(stmt.orelse)
-                has_tid_guard = any(
-                    isinstance(sub, ast.Name) and sub.id == "tid"
-                    for sub in ast.walk(stmt.test)
-                )
-                has_inner_barrier = any(
-                    isinstance(s, ast.Expr) and _is_math_barrier3_call(s.value)
-                    for s in (*stmt.body, *stmt.orelse)
-                )
-                if branch_arrives and (has_tid_guard or not has_inner_barrier):
-                    for branch in (stmt.body, stmt.orelse):
-                        for b_idx, b_stmt in enumerate(branch):
-                            if isinstance(
-                                b_stmt, ast.Expr
-                            ) and _is_empty_mbarrier_arrive_call(b_stmt.value):
-                                if any(
-                                    _has_call_or_control_flow(prev)
-                                    for prev in branch[:b_idx]
-                                ):
-                                    violations.append(
-                                        f"{filename}:{b_stmt.value.lineno}: unexpected "
-                                        "call or control flow inside release guard "
-                                        "before empty-mbarrier arrive"
-                                    )
-                    _validate_release(stmts, idx, branch_arrives)
-                    continue
-
-            for attr in ("body", "orelse", "finalbody"):
-                child_stmts = getattr(stmt, attr, None)
-                if isinstance(child_stmts, list):
-                    _walk_stmts(child_stmts)
-            if isinstance(stmt, ast.Try):
-                for handler in stmt.handlers:
-                    _walk_stmts(handler.body)
-
-    _walk_stmts(cls_node.body)
-    return release_count, violations
+    return _scan_empty_mbarrier_releases(
+        cls_node.body,
+        filename=filename,
+        arrive_pred=_is_empty_mbarrier_arrive_call,
+        sync_pred=_is_math_barrier3_call,
+        allow_elect_one=False,
+        thread_guard_pred=_is_tid_guard,
+        sync_desc="barrier(barrier_id=3)",
+    )
 
 
 def test_unified_decode_kernel_fences_empty_mbarrier_releases() -> None:
@@ -509,3 +676,1362 @@ def test_unified_decode_empty_mbarrier_scanner_catches_regressions() -> None:
     )
     count, violations = scan_unified_decode_empty_mbarrier_fencing(full_barrier_only)
     assert count == 0 and not violations
+
+
+def _is_mbarrier_init_call(node: ast.AST) -> bool:
+    return (
+        isinstance(node, ast.Call)
+        and _dotted_name(node.func) == "cute.arch.mbarrier_init"
+    )
+
+
+def _is_mbarrier_init_fence_call(node: ast.AST) -> bool:
+    return (
+        isinstance(node, ast.Call)
+        and _dotted_name(node.func) == "cute.arch.mbarrier_init_fence"
+    )
+
+
+def _is_cta_barrier_call(node: ast.AST) -> bool:
+    if not isinstance(node, ast.Call):
+        return False
+    return _dotted_name(node.func) in {
+        "cute.arch.sync_threads",
+        "cute.arch.barrier",
+    }
+
+
+def _is_mbarrier_use_call(node: ast.AST) -> bool:
+    if not isinstance(node, ast.Call):
+        return False
+    return _dotted_name(node.func) in {
+        "cute.arch.mbarrier_wait",
+        "cute.arch.mbarrier_arrive",
+        "cute.arch.mbarrier_arrive_and_expect_tx",
+        "cute.arch.mbarrier_expect_tx",
+    }
+
+
+def _is_sync_warp_call(node: ast.AST) -> bool:
+    return (
+        isinstance(node, ast.Call) and _dotted_name(node.func) == "cute.arch.sync_warp"
+    )
+
+
+def _is_elect_one_with(node: ast.AST) -> bool:
+    if not isinstance(node, ast.With):
+        return False
+    return any(
+        isinstance(item.context_expr, ast.Call)
+        and _dotted_name(item.context_expr.func) == "cute.arch.elect_one"
+        for item in node.items
+    )
+
+
+def _is_plain_mbarrier_arrive_call(node: ast.AST) -> bool:
+    return (
+        isinstance(node, ast.Call)
+        and _dotted_name(node.func) == "cute.arch.mbarrier_arrive"
+    )
+
+
+def _expr_references_empty_mbarrier(arg: ast.AST) -> bool:
+    names = {sub.id for sub in ast.walk(arg) if isinstance(sub, ast.Name)}
+    attrs = {sub.attr for sub in ast.walk(arg) if isinstance(sub, ast.Attribute)}
+    tokens = names | attrs
+    return bool(tokens & {"empty", "empty_bar", "n_buf", "kv_stages"})
+
+
+def _is_any_empty_mbarrier_arrive_call(node: ast.AST) -> bool:
+    if not _is_plain_mbarrier_arrive_call(node) or not node.args:
+        return False
+    return _expr_references_empty_mbarrier(node.args[0])
+
+
+def _is_empty_mbarrier_wait_call(node: ast.AST) -> bool:
+    if not isinstance(node, ast.Call):
+        return False
+    if _dotted_name(node.func) != "cute.arch.mbarrier_wait" or not node.args:
+        return False
+    return _expr_references_empty_mbarrier(node.args[0])
+
+
+def _is_full_mbarrier_wait_call(node: ast.AST) -> bool:
+    if not isinstance(node, ast.Call):
+        return False
+    if _dotted_name(node.func) != "cute.arch.mbarrier_wait" or not node.args:
+        return False
+    return not _expr_references_empty_mbarrier(node.args[0])
+
+
+def _stmt_contains(stmt: ast.stmt, predicate) -> bool:
+    return any(predicate(sub) for sub in ast.walk(stmt))
+
+
+def _is_direct_call_stmt(stmt: ast.stmt, predicate) -> bool:
+    return isinstance(stmt, ast.Expr) and predicate(stmt.value)
+
+
+def scan_source_for_mbarrier_init_fencing(
+    source: str, filename: str = "<string>"
+) -> tuple[int, list[str]]:
+    """Verify every ``cute.arch.mbarrier_init`` is followed by ``mbarrier_init_fence()``.
+
+    For each ``mbarrier_init`` call, walk outward through enclosing statement lists
+    within the same function and verify that an unconditional
+    ``cute.arch.mbarrier_init_fence()`` appears before any CTA barrier
+    (``sync_threads`` / ``barrier``) or any mbarrier wait/arrive/expect_tx call.
+    """
+    tree = ast.parse(source, filename=filename)
+    init_count = 0
+    violations: list[str] = []
+
+    def _walk(
+        stmts: list[ast.stmt],
+        enclosing_lists: list[tuple[list[ast.stmt], int]],
+    ) -> None:
+        nonlocal init_count
+        for idx, stmt in enumerate(stmts):
+            if _is_direct_call_stmt(stmt, _is_mbarrier_init_call):
+                init_count += 1
+                fenced = False
+                blocked_reason: str | None = None
+                chain = [(stmts, idx), *reversed(enclosing_lists)]
+                for block, pos in chain:
+                    for after in block[pos + 1 :]:
+                        if _is_direct_call_stmt(after, _is_mbarrier_init_fence_call):
+                            fenced = True
+                            break
+                        if _stmt_contains(after, _is_mbarrier_init_call):
+                            continue
+                        if _stmt_contains(after, _is_cta_barrier_call):
+                            blocked_reason = "CTA barrier reached before cute.arch.mbarrier_init_fence()"
+                            break
+                        if _stmt_contains(after, _is_mbarrier_use_call):
+                            blocked_reason = "mbarrier use reached before cute.arch.mbarrier_init_fence()"
+                            break
+                    if fenced or blocked_reason is not None:
+                        break
+                if not fenced:
+                    reason = blocked_reason or "missing cute.arch.mbarrier_init_fence()"
+                    violations.append(
+                        f"{filename}:{stmt.lineno}: mbarrier_init lacks fence ({reason})"
+                    )
+                continue
+
+            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                _walk(stmt.body, [])
+                continue
+
+            next_chain = [*enclosing_lists, (stmts, idx)]
+            for attr in ("body", "orelse", "finalbody"):
+                child = getattr(stmt, attr, None)
+                if isinstance(child, list):
+                    _walk(child, next_chain)
+            if isinstance(stmt, ast.Try):
+                for handler in stmt.handlers:
+                    _walk(handler.body, next_chain)
+
+    _walk(tree.body, [])
+    return init_count, violations
+
+
+def scan_source_for_elect_one_mbarrier_arrive(
+    source: str, filename: str = "<string>"
+) -> tuple[int, list[str]]:
+    """Verify every ``with cute.arch.elect_one(): mbarrier_arrive(...)`` has fence + sync_warp."""
+    tree = ast.parse(source, filename=filename)
+    site_count = 0
+    violations: list[str] = []
+
+    def _walk(stmts: list[ast.stmt]) -> None:
+        nonlocal site_count
+        for idx, stmt in enumerate(stmts):
+            if _is_elect_one_with(stmt) and any(
+                _is_direct_call_stmt(b, _is_plain_mbarrier_arrive_call)
+                for b in stmt.body
+            ):
+                site_count += 1
+                sync_idx: int | None = None
+                for i in range(idx - 1, -1, -1):
+                    if _is_direct_call_stmt(stmts[i], _is_sync_warp_call):
+                        sync_idx = i
+                        break
+                    if _has_call_or_control_flow(stmts[i]):
+                        break
+                if sync_idx is None:
+                    violations.append(
+                        f"{filename}:{stmt.lineno}: elect_one() mbarrier_arrive lacks "
+                        "immediately preceding cute.arch.sync_warp()"
+                    )
+                else:
+                    fence_idx: int | None = None
+                    for i in range(sync_idx - 1, -1, -1):
+                        if _is_direct_call_stmt(
+                            stmts[i], _is_async_shared_cta_fence_call
+                        ):
+                            fence_idx = i
+                            break
+                        if _has_call_or_control_flow(stmts[i]):
+                            break
+                    if fence_idx is None:
+                        violations.append(
+                            f"{filename}:{stmt.lineno}: elect_one() mbarrier_arrive lacks "
+                            "unconditional async.shared CTA fence before cute.arch.sync_warp()"
+                        )
+
+            for attr in ("body", "orelse", "finalbody"):
+                child = getattr(stmt, attr, None)
+                if isinstance(child, list):
+                    _walk(child)
+            if isinstance(stmt, ast.Try):
+                for handler in stmt.handlers:
+                    _walk(handler.body)
+
+    _walk(tree.body)
+    return site_count, violations
+
+
+def _is_warp_guard(test: ast.AST) -> bool:
+    names = {sub.id for sub in ast.walk(test) if isinstance(sub, ast.Name)}
+    return bool(
+        names & {"warp", "warp_id", "warp_idx", "warp_q_idx", "warp_linear_idx"}
+    )
+
+
+def _is_sync_for_empty_arrive(node: ast.AST) -> bool:
+    return _is_cta_barrier_call(node) or _is_sync_warp_call(node)
+
+
+def scan_source_for_empty_mbarrier_releases(
+    source: str, filename: str = "<string>"
+) -> tuple[int, list[str]]:
+    """Verify every hand-rolled empty-mbarrier release across b12x is fenced before sync."""
+    tree = ast.parse(source, filename=filename)
+    return _scan_empty_mbarrier_releases(
+        tree.body,
+        filename=filename,
+        arrive_pred=_is_any_empty_mbarrier_arrive_call,
+        sync_pred=_is_sync_for_empty_arrive,
+        allow_elect_one=True,
+        thread_guard_pred=_is_thread_or_lane_guard,
+        sync_desc="sync_warp()/barrier()/sync_threads()",
+    )
+
+
+def _expr_symbols(expr: ast.AST) -> set[str]:
+    symbols: set[str] = set()
+    for sub in ast.walk(expr):
+        if isinstance(sub, ast.Name):
+            symbols.add(sub.id)
+        elif isinstance(sub, ast.Attribute):
+            symbols.add(sub.attr)
+    return symbols
+
+
+def _is_tma_fill_call(node: ast.AST) -> bool:
+    if not isinstance(node, ast.Call):
+        return False
+    callee = _dotted_name(node.func) or ""
+    leaf = callee.rsplit(".", 1)[-1]
+    return (
+        leaf
+        in {
+            "cp_async_bulk_g2s_mbar",
+            "cp_async_bulk_g2s_mbar_l2hint",
+            "_issue_tma_copy",
+            "io_issue_gather_glm_mg",
+            "io_issue_gather_dsv4_nope",
+            "issue_dense_page_gather",
+        }
+        or "_cp_async_bulk" in leaf
+        or "tma_copy" in leaf
+    )
+
+
+def _collect_tma_guard_symbols(stmts: list[ast.stmt]) -> set[str]:
+    """Collect symbols referenced in const_expr guards around TMA loads or waits."""
+    symbols: set[str] = set()
+
+    def _walk(nodes: list[ast.stmt]) -> None:
+        for stmt in nodes:
+            if isinstance(stmt, ast.If) and isinstance(stmt.test, ast.Call):
+                callee = _dotted_name(stmt.test.func)
+                if callee in {"const_expr", "cutlass.const_expr"}:
+                    if any(
+                        _stmt_contains(child, _is_tma_fill_call)
+                        or _stmt_contains(child, _is_full_mbarrier_wait_call)
+                        for child in (*stmt.body, *stmt.orelse)
+                    ):
+                        symbols.update(_expr_symbols(stmt.test))
+            for attr in ("body", "orelse", "finalbody"):
+                child = getattr(stmt, attr, None)
+                if isinstance(child, list):
+                    _walk(child)
+            if isinstance(stmt, ast.Try):
+                for handler in stmt.handlers:
+                    _walk(handler.body)
+
+    _walk(stmts)
+    return symbols
+
+
+def _is_valid_tma_const_expr_guard(
+    test: ast.AST, allowed_guard_symbols: set[str] | None
+) -> bool:
+    """Accept `const_expr(...)` guards matching a TMA flag or enclosing TMA-issue symbol.
+
+    Uses symbol-name heuristics rather than full boolean dataflow analysis, while
+    rejecting direct negations of a TMA flag (e.g. `const_expr(not self.use_tma_b)`).
+    """
+    if not isinstance(test, ast.Call):
+        return False
+    callee = _dotted_name(test.func)
+    if callee not in {"const_expr", "cutlass.const_expr"} or not test.args:
+        return False
+    cond = test.args[0]
+    if isinstance(cond, ast.Constant):
+        return bool(cond.value)
+    syms = _expr_symbols(cond) - {"self", "const_expr", "cutlass"}
+    if not syms:
+        return False
+    is_negated = isinstance(cond, ast.UnaryOp) and isinstance(cond.op, ast.Not)
+    has_tma_sym = any("tma" in s.lower() for s in syms)
+    if is_negated and has_tma_sym:
+        return False
+    if has_tma_sym:
+        return True
+    if allowed_guard_symbols is not None and (syms & allowed_guard_symbols):
+        return True
+    return False
+
+
+def _eval_strict_const_expr_bool(
+    expr: ast.AST, const_bools: dict[str, bool]
+) -> bool | None:
+    """Strictly evaluate a boolean AST expression over statically known bool bindings."""
+    if isinstance(expr, ast.Constant) and isinstance(expr.value, bool):
+        return expr.value
+    if isinstance(expr, ast.Name):
+        return const_bools.get(expr.id)
+    if isinstance(expr, ast.UnaryOp) and isinstance(expr.op, ast.Not):
+        inner = _eval_strict_const_expr_bool(expr.operand, const_bools)
+        return None if inner is None else (not inner)
+    if isinstance(expr, ast.BoolOp):
+        vals = [_eval_strict_const_expr_bool(v, const_bools) for v in expr.values]
+        if isinstance(expr.op, ast.And):
+            if any(v is False for v in vals):
+                return False
+            return True if all(v is True for v in vals) else None
+        if isinstance(expr.op, ast.Or):
+            if any(v is True for v in vals):
+                return True
+            return False if all(v is False for v in vals) else None
+    return None
+
+
+def _bind_helper_const_bools(
+    callee_fn: ast.FunctionDef, call: ast.Call
+) -> dict[str, bool]:
+    """Bind literal bool parameter defaults and call-site arguments for a helper call."""
+    const_bools: dict[str, bool] = {}
+    pos_args = callee_fn.args.args
+    pos_defaults = callee_fn.args.defaults
+    default_offset = len(pos_args) - len(pos_defaults)
+    for idx, default in enumerate(pos_defaults):
+        if isinstance(default, ast.Constant) and isinstance(default.value, bool):
+            const_bools[pos_args[default_offset + idx].arg] = default.value
+    for arg, default in zip(callee_fn.args.kwonlyargs, callee_fn.args.kw_defaults):
+        if isinstance(default, ast.Constant) and isinstance(default.value, bool):
+            const_bools[arg.arg] = default.value
+    for idx, arg_val in enumerate(call.args):
+        if idx < len(pos_args):
+            name = pos_args[idx].arg
+            if isinstance(arg_val, ast.Constant) and isinstance(arg_val.value, bool):
+                const_bools[name] = arg_val.value
+            else:
+                const_bools.pop(name, None)
+    for kw in call.keywords:
+        if kw.arg is None:
+            continue
+        if isinstance(kw.value, ast.Constant) and isinstance(kw.value.value, bool):
+            const_bools[kw.arg] = kw.value.value
+        else:
+            const_bools.pop(kw.arg, None)
+    return const_bools
+
+
+def _is_range_constexpr_for(stmt: ast.stmt) -> str | None:
+    if (
+        isinstance(stmt, ast.For)
+        and isinstance(stmt.target, ast.Name)
+        and isinstance(stmt.iter, ast.Call)
+        and _dotted_name(stmt.iter.func) in {"range_constexpr", "cutlass.range_constexpr"}
+    ):
+        return stmt.target.id
+    return None
+
+
+def _stmt_is_unconditional_or_const_expr_fence(
+    stmt: ast.stmt,
+    *,
+    allowed_guard_symbols: set[str] | None = None,
+    const_bools: dict[str, bool] | None = None,
+) -> bool:
+    if _is_direct_call_stmt(stmt, _is_async_shared_cta_fence_call):
+        return True
+    if isinstance(stmt, ast.If):
+        if const_bools is not None:
+            if (
+                isinstance(stmt.test, ast.Call)
+                and _dotted_name(stmt.test.func) in {"const_expr", "cutlass.const_expr"}
+                and stmt.test.args
+                and _eval_strict_const_expr_bool(stmt.test.args[0], const_bools) is True
+            ):
+                return any(
+                    _is_direct_call_stmt(b, _is_async_shared_cta_fence_call)
+                    for b in stmt.body
+                )
+            return False
+        if _is_valid_tma_const_expr_guard(stmt.test, allowed_guard_symbols):
+            return any(
+                _is_direct_call_stmt(b, _is_async_shared_cta_fence_call) for b in stmt.body
+            )
+    return False
+
+
+def _is_consumer_release_barrier_stmt(
+    stmt: ast.stmt, *, const_bools: dict[str, bool] | None = None
+) -> bool:
+    if _is_direct_call_stmt(stmt, _is_cta_barrier_call):
+        return True
+    if _is_direct_call_stmt(stmt, _is_sync_warp_call):
+        return True
+    if _is_direct_call_stmt(stmt, _is_plain_mbarrier_arrive_call):
+        return True
+    if isinstance(stmt, ast.If) and isinstance(stmt.test, ast.Call):
+        callee = _dotted_name(stmt.test.func)
+        if callee in {"const_expr", "cutlass.const_expr"}:
+            if const_bools is not None:
+                if (
+                    not stmt.test.args
+                    or _eval_strict_const_expr_bool(stmt.test.args[0], const_bools)
+                    is not True
+                ):
+                    return False
+            return any(
+                _is_direct_call_stmt(b, _is_cta_barrier_call)
+                or _is_direct_call_stmt(b, _is_plain_mbarrier_arrive_call)
+                for b in stmt.body
+            )
+    return False
+
+
+def _stmt_has_fenced_consumer_release(
+    stmt: ast.stmt,
+    following: list[ast.stmt],
+    *,
+    allowed_guard_symbols: set[str] | None,
+    const_bools: dict[str, bool] | None = None,
+) -> bool:
+    if not _stmt_is_unconditional_or_const_expr_fence(
+        stmt, allowed_guard_symbols=allowed_guard_symbols, const_bools=const_bools
+    ):
+        return False
+    # A fence immediately followed by a release barrier or a compile-time-guarded
+    # release barrier (e.g. w4a8_phase2 no_tail_barrier or forward_paged
+    # num_stages == 1), or enclosing both the fence and barrier in the same
+    # const_expr block, is a valid consumer-side fence.
+    if isinstance(stmt, ast.If):
+        for idx, b in enumerate(stmt.body):
+            if _is_direct_call_stmt(b, _is_async_shared_cta_fence_call):
+                for inner_nxt in stmt.body[idx + 1 :]:
+                    if _is_consumer_release_barrier_stmt(
+                        inner_nxt, const_bools=const_bools
+                    ):
+                        return True
+                    if _has_call_or_control_flow(inner_nxt):
+                        break
+    for nxt in following:
+        if _is_consumer_release_barrier_stmt(nxt, const_bools=const_bools):
+            return True
+        if isinstance(nxt, ast.If):
+            if const_bools is not None:
+                break
+            if _stmt_contains(nxt, _is_cta_barrier_call) or _stmt_contains(
+                nxt,
+                lambda n: isinstance(n, ast.Call)
+                and _dotted_name(n.func)
+                in {
+                    "self._arrive_w4a8_stage_done",
+                    "cute.arch.mbarrier_arrive",
+                    "cute.arch.sync_warp",
+                },
+            ):
+                return True
+            break
+        if _has_call_or_control_flow(nxt):
+            break
+    return False
+
+
+def _stmt_direct_helper_call(stmt: ast.stmt) -> ast.Call | None:
+    if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call):
+        return stmt.value
+    if isinstance(stmt, ast.Assign) and isinstance(stmt.value, ast.Call):
+        return stmt.value
+    return None
+
+
+def _loop_has_fenced_consumer_release(
+    stmts: list[ast.stmt],
+    *,
+    allowed_guard_symbols: set[str] | None = None,
+    module_funcs: dict[str, ast.FunctionDef] | None = None,
+    const_bools: dict[str, bool] | None = None,
+    constexpr_loop_vars: set[str] | None = None,
+) -> bool:
+    """Return True if a consumer-side async.shared CTA fence precedes a release barrier."""
+    loop_vars = constexpr_loop_vars or set()
+    for idx, stmt in enumerate(stmts):
+        if _stmt_has_fenced_consumer_release(
+            stmt,
+            stmts[idx + 1 :],
+            allowed_guard_symbols=allowed_guard_symbols,
+            const_bools=const_bools,
+        ):
+            return True
+        if module_funcs is not None:
+            call = _stmt_direct_helper_call(stmt)
+            if call is not None and isinstance(call.func, ast.Name):
+                callee_fn = module_funcs.get(call.func.id)
+                if callee_fn is not None:
+                    bound_bools = _bind_helper_const_bools(callee_fn, call)
+                    if _loop_has_fenced_consumer_release(
+                        callee_fn.body,
+                        allowed_guard_symbols=None,
+                        module_funcs=None,
+                        const_bools=bound_bools,
+                        constexpr_loop_vars=set(),
+                    ):
+                        return True
+        # Do not credit a fence placed inside a producer-only warp, single-thread/lane,
+        # or elect_one guard after wait.
+        if isinstance(stmt, ast.If) and (
+            _is_warp_guard(stmt.test) or _is_thread_or_lane_guard(stmt.test)
+        ):
+            continue
+        if _is_elect_one_with(stmt):
+            continue
+        if const_bools is not None and isinstance(stmt, ast.If):
+            if (
+                isinstance(stmt.test, ast.Call)
+                and _dotted_name(stmt.test.func) in {"const_expr", "cutlass.const_expr"}
+                and stmt.test.args
+            ):
+                cond = stmt.test.args[0]
+                eval_val = _eval_strict_const_expr_bool(cond, const_bools)
+                if eval_val is True:
+                    branches = (stmt.body,)
+                elif eval_val is False:
+                    branches = (stmt.orelse,)
+                elif _expr_symbols(cond) & loop_vars:
+                    branches = (stmt.body, stmt.orelse)
+                else:
+                    branches = ()
+                for branch in branches:
+                    if branch and _loop_has_fenced_consumer_release(
+                        branch,
+                        allowed_guard_symbols=allowed_guard_symbols,
+                        module_funcs=module_funcs,
+                        const_bools=const_bools,
+                        constexpr_loop_vars=loop_vars,
+                    ):
+                        return True
+            continue
+        next_loop_vars = loop_vars
+        loop_var = _is_range_constexpr_for(stmt)
+        if loop_var is not None:
+            next_loop_vars = loop_vars | {loop_var}
+        for attr in ("body", "orelse", "finalbody"):
+            child = getattr(stmt, attr, None)
+            if isinstance(child, list) and _loop_has_fenced_consumer_release(
+                child,
+                allowed_guard_symbols=allowed_guard_symbols,
+                module_funcs=module_funcs,
+                const_bools=const_bools,
+                constexpr_loop_vars=next_loop_vars,
+            ):
+                return True
+        if isinstance(stmt, ast.Try):
+            for handler in stmt.handlers:
+                if _loop_has_fenced_consumer_release(
+                    handler.body,
+                    allowed_guard_symbols=allowed_guard_symbols,
+                    module_funcs=module_funcs,
+                    const_bools=const_bools,
+                    constexpr_loop_vars=next_loop_vars,
+                ):
+                    return True
+    return False
+
+
+def _find_unfenced_tma_refill_barriers(
+    stmts: list[ast.stmt],
+    *,
+    filename: str,
+    allowed_guard_symbols: set[str] | None,
+) -> list[str]:
+    """Check every CTA barrier immediately preceding an in-loop TMA refill."""
+    violations: list[str] = []
+
+    def _walk(
+        nodes: list[ast.stmt],
+        *,
+        seen_wait_in_scope: bool,
+        seen_consume_in_scope: bool,
+    ) -> tuple[bool, bool]:
+        seen_wait = seen_wait_in_scope
+        seen_consume = seen_consume_in_scope
+        for idx, stmt in enumerate(nodes):
+            # When a CTA barrier (or const_expr-guarded CTA barrier) follows
+            # post-wait SMEM consumption and is directly followed by an in-loop
+            # TMA refill (e.g., forward_paged K-expand, V-expand, or single-stage
+            # tail refill), require an immediately preceding async.shared CTA
+            # fence rather than stopping after the first fenced release.
+            if (
+                seen_wait
+                and seen_consume
+                and idx + 1 < len(nodes)
+                and _stmt_contains(nodes[idx + 1], _is_tma_fill_call)
+            ):
+                is_direct_barrier = _is_direct_call_stmt(stmt, _is_cta_barrier_call)
+                is_const_barrier = (
+                    isinstance(stmt, ast.If)
+                    and isinstance(stmt.test, ast.Call)
+                    and _dotted_name(stmt.test.func)
+                    in {"const_expr", "cutlass.const_expr"}
+                    and any(
+                        _is_direct_call_stmt(b, _is_cta_barrier_call)
+                        or (
+                            isinstance(b, ast.If)
+                            and _is_consumer_release_barrier_stmt(b)
+                        )
+                        for b in stmt.body
+                    )
+                )
+                if is_direct_barrier:
+                    fenced = idx > 0 and _stmt_is_unconditional_or_const_expr_fence(
+                        nodes[idx - 1], allowed_guard_symbols=allowed_guard_symbols
+                    )
+                    if not fenced:
+                        violations.append(
+                            f"{filename}:{stmt.lineno}: CTA barrier before in-loop TMA "
+                            "refill lacks immediately preceding async.shared CTA fence"
+                        )
+                elif is_const_barrier:
+                    fenced_inside = _stmt_has_fenced_consumer_release(
+                        stmt,
+                        [],
+                        allowed_guard_symbols=allowed_guard_symbols,
+                    )
+                    fenced_before = (
+                        idx > 0
+                        and _stmt_is_unconditional_or_const_expr_fence(
+                            nodes[idx - 1],
+                            allowed_guard_symbols=allowed_guard_symbols,
+                        )
+                    )
+                    if not (fenced_inside or fenced_before):
+                        violations.append(
+                            f"{filename}:{stmt.lineno}: guarded CTA barrier before "
+                            "in-loop TMA refill lacks preceding async.shared CTA fence"
+                        )
+
+            prev_wait = seen_wait
+            prev_consume = seen_consume
+            stmt_has_wait = _stmt_contains(stmt, _is_full_mbarrier_wait_call)
+            if stmt_has_wait:
+                seen_wait = True
+            elif seen_wait and not (
+                _is_direct_call_stmt(stmt, _is_cta_barrier_call)
+                or _stmt_is_unconditional_or_const_expr_fence(
+                    stmt, allowed_guard_symbols=allowed_guard_symbols
+                )
+            ):
+                # Any non-wait, non-barrier, non-fence call (e.g. expand/MMA)
+                # after mbarrier_wait may issue generic SMEM loads that must be
+                # fenced before a subsequent barrier + TMA refill.
+                if _stmt_contains(
+                    stmt,
+                    lambda n: isinstance(n, ast.Call)
+                    and not _is_cta_barrier_call(n)
+                    and not _is_async_shared_cta_fence_call(n)
+                    and not _is_tma_fill_call(n)
+                    and (_dotted_name(n.func) or "")
+                    not in {
+                        "const_expr",
+                        "cutlass.const_expr",
+                        "cute.arch.cp_async_wait_group",
+                        "cute.arch.mbarrier_wait",
+                        "Int32",
+                        "Float32",
+                        "cutlass.select_",
+                        "shared_ptr_to_u32",
+                    },
+                ):
+                    seen_consume = True
+
+            if isinstance(stmt, (ast.For, ast.While)):
+                # Nested loops are scanned independently by _walk_loops.
+                continue
+            for attr in ("body", "orelse", "finalbody"):
+                child = getattr(stmt, attr, None)
+                if isinstance(child, list):
+                    child_wait, child_consume = _walk(
+                        child,
+                        seen_wait_in_scope=prev_wait,
+                        seen_consume_in_scope=prev_consume,
+                    )
+                    seen_wait = seen_wait or child_wait
+                    seen_consume = seen_consume or child_consume
+            if isinstance(stmt, ast.Try):
+                for handler in stmt.handlers:
+                    child_wait, child_consume = _walk(
+                        handler.body,
+                        seen_wait_in_scope=prev_wait,
+                        seen_consume_in_scope=prev_consume,
+                    )
+                    seen_wait = seen_wait or child_wait
+                    seen_consume = seen_consume or child_consume
+        return seen_wait, seen_consume
+
+    _walk(stmts, seen_wait_in_scope=False, seen_consume_in_scope=False)
+    return violations
+
+
+def _uses_pipeline_consumer_release(node: ast.AST) -> bool:
+    for sub in ast.walk(node):
+        if isinstance(sub, ast.Call):
+            callee = _dotted_name(sub.func)
+            if callee is not None and callee.endswith(".consumer_release"):
+                return True
+    return False
+
+
+def _is_hand_rolled_tma_file(tree: ast.AST) -> bool:
+    tma_names = {
+        "cp_async_bulk_g2s_mbar",
+        "cp_async_bulk_g2s_mbar_l2hint",
+        "CopyBulkTensorTileG2SOp",
+        "make_tiled_tma_atom",
+        "tma_get_copy_fn",
+        "tma_partition",
+        "io_issue_gather_glm_mg",
+        "io_issue_gather_dsv4_nope",
+        "issue_dense_page_gather",
+    }
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name) and node.id in tma_names:
+            return True
+        if isinstance(node, ast.Attribute) and node.attr in tma_names:
+            return True
+        if isinstance(node, ast.Call):
+            callee = _dotted_name(node.func) or ""
+            if "_cp_async_bulk" in callee or "tma_copy" in callee:
+                return True
+    return False
+
+
+def scan_source_for_hand_rolled_tma_loops(
+    source: str, filename: str = "<string>"
+) -> tuple[int, list[str]]:
+    """Verify every hand-rolled TMA consumer loop fences async.shared before release.
+
+    A hand-rolled TMA consumer loop is either:
+      - a ``for`` or ``while`` loop inside a file that uses TMA / ``cp_async_bulk``
+        directly (not solely via ``PipelineTmaAsync.consumer_release()``) and
+        contains a full-barrier ``cute.arch.mbarrier_wait(...)``, or
+      - a chunk-step helper function in such a file that both releases via
+        ``cute.arch.barrier(barrier_id=1, ...)`` and waits via a full-barrier
+        ``cute.arch.mbarrier_wait(...)`` (such as ``_prefill_mg_chunk_body``).
+    """
+    tree = ast.parse(source, filename=filename)
+    if not _is_hand_rolled_tma_file(tree):
+        return 0, []
+
+    checked_loops = 0
+    violations: list[str] = []
+    module_funcs = {
+        node.name: node for node in tree.body if isinstance(node, ast.FunctionDef)
+    }
+
+    def _has_direct_full_wait(stmts: list[ast.stmt]) -> bool:
+        for stmt in stmts:
+            if isinstance(stmt, (ast.For, ast.While)):
+                continue
+            if isinstance(stmt, ast.Expr) and _is_full_mbarrier_wait_call(stmt.value):
+                return True
+            for attr in ("body", "orelse", "finalbody"):
+                child = getattr(stmt, attr, None)
+                if isinstance(child, list) and _has_direct_full_wait(child):
+                    return True
+            if isinstance(stmt, ast.Try):
+                for handler in stmt.handlers:
+                    if _has_direct_full_wait(handler.body):
+                        return True
+        return False
+
+    def _check_body(
+        stmts: list[ast.stmt],
+        line: int,
+        kind: str,
+        *,
+        allowed_guard_symbols: set[str],
+    ) -> None:
+        nonlocal checked_loops
+        checked_loops += 1
+        refill_errs = _find_unfenced_tma_refill_barriers(
+            stmts,
+            filename=filename,
+            allowed_guard_symbols=allowed_guard_symbols,
+        )
+        violations.extend(refill_errs)
+        if _loop_has_fenced_consumer_release(
+            stmts,
+            allowed_guard_symbols=allowed_guard_symbols,
+            module_funcs=module_funcs,
+        ):
+            return
+        # Allow producer-side DMA staging loops that emit
+        # fence_proxy("async.shared", space="cta") after mbarrier_wait
+        # (the consumer release lives in the peer MMA warp loop).
+        has_dma_publish_fence = any(
+            _is_async_shared_cta_fence_call(sub) for s in stmts for sub in ast.walk(s)
+        )
+        is_producer_branch = False
+        if has_dma_publish_fence:
+            for s in stmts:
+                for sub in ast.walk(s):
+                    if isinstance(sub, ast.Call):
+                        cname = _dotted_name(sub.func) or ""
+                        if cname in {
+                            "_st_shared_release_i32",
+                            "self._arrive_w4a8_stage_ready",
+                        }:
+                            is_producer_branch = True
+                            break
+                if is_producer_branch:
+                    break
+        if not is_producer_branch:
+            violations.append(
+                f"{filename}:{line}: {kind} waits on mbarrier without a consumer-side "
+                "async.shared CTA fence before its release barrier"
+            )
+
+    def _has_stage_release_or_refill(stmts: list[ast.stmt]) -> bool:
+        for stmt in stmts:
+            for sub in ast.walk(stmt):
+                if (
+                    _is_tma_fill_call(sub)
+                    or _is_cta_barrier_call(sub)
+                    or _is_sync_warp_call(sub)
+                    or _is_plain_mbarrier_arrive_call(sub)
+                    or (
+                        isinstance(sub, ast.Call)
+                        and _dotted_name(sub.func) == "self._arrive_w4a8_stage_done"
+                    )
+                ):
+                    return True
+        return False
+
+    def _visit_fn(fn_node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
+        found_loop_in_fn = False
+        fn_guard_symbols = _collect_tma_guard_symbols(fn_node.body)
+
+        def _walk_loops(stmts: list[ast.stmt], *, inside_tma_loop: bool) -> None:
+            nonlocal found_loop_in_fn
+            for stmt in stmts:
+                is_tma_stage_loop = False
+                if isinstance(stmt, (ast.For, ast.While)):
+                    has_direct_wait = _has_direct_full_wait(stmt.body)
+                    has_any_wait = any(
+                        _is_full_mbarrier_wait_call(sub) for sub in ast.walk(stmt)
+                    )
+                    # A nested sub-tile unroll loop (e.g. `for blk in range_constexpr(...)`
+                    # waiting on full_V at blk == 0 with no refill/release of its own)
+                    # belongs to its enclosing TMA stage loop; any standalone or
+                    # nested loop that owns its own refill/release is checked directly.
+                    owns_stage = (not inside_tma_loop and has_any_wait) or (
+                        has_direct_wait and _has_stage_release_or_refill(stmt.body)
+                    )
+                    if owns_stage and not _uses_pipeline_consumer_release(stmt):
+                        is_tma_stage_loop = True
+                        found_loop_in_fn = True
+                        _check_body(
+                            stmt.body,
+                            stmt.lineno,
+                            "hand-rolled TMA consumer loop",
+                            allowed_guard_symbols=fn_guard_symbols,
+                        )
+                next_inside = inside_tma_loop or is_tma_stage_loop
+                for attr in ("body", "orelse", "finalbody"):
+                    child = getattr(stmt, attr, None)
+                    if isinstance(child, list):
+                        _walk_loops(child, inside_tma_loop=next_inside)
+                if isinstance(stmt, ast.Try):
+                    for handler in stmt.handlers:
+                        _walk_loops(handler.body, inside_tma_loop=next_inside)
+
+        _walk_loops(fn_node.body, inside_tma_loop=False)
+        is_kernel = any(
+            isinstance(d, ast.Attribute) and d.attr == "kernel"
+            for d in fn_node.decorator_list
+        )
+        if not found_loop_in_fn and not is_kernel:
+            first_barrier_idx = next(
+                (
+                    i
+                    for i, s in enumerate(fn_node.body)
+                    if _is_direct_call_stmt(s, _is_cta_barrier_call)
+                ),
+                None,
+            )
+            has_wait_after_barrier = first_barrier_idx is not None and any(
+                _is_full_mbarrier_wait_call(sub)
+                for s in fn_node.body[first_barrier_idx + 1 :]
+                for sub in ast.walk(s)
+            )
+            if has_wait_after_barrier and not _uses_pipeline_consumer_release(fn_node):
+                _check_body(
+                    fn_node.body,
+                    fn_node.lineno,
+                    f"hand-rolled TMA chunk helper {fn_node.name}",
+                    allowed_guard_symbols=fn_guard_symbols,
+                )
+
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            _visit_fn(node)
+
+    return checked_loops, violations
+
+
+def scan_source_for_w4a8_tma_consumer_fencing(
+    source: str, filename: str = "<string>"
+) -> tuple[int, list[str]]:
+    """Verify W4A8 TMA consumer stage releases in dynamic MoE emit async.shared fence."""
+    tree = ast.parse(source, filename=filename)
+    if "w4a8_b_tma" not in source:
+        return 0, []
+    sites = 0
+    violations: list[str] = []
+
+    def _is_w4a8_done_call(node: ast.AST) -> bool:
+        return (
+            isinstance(node, ast.Call)
+            and _dotted_name(node.func) == "self._arrive_w4a8_stage_done"
+        )
+
+    def _walk(stmts: list[ast.stmt]) -> None:
+        nonlocal sites
+        for idx, stmt in enumerate(stmts):
+            if isinstance(stmt, ast.If) and any(
+                _is_direct_call_stmt(b, _is_w4a8_done_call)
+                for b in (*stmt.body, *stmt.orelse)
+            ):
+                sites += 1
+                prev = stmts[idx - 1] if idx > 0 else None
+                if prev is None or not _stmt_is_unconditional_or_const_expr_fence(prev):
+                    violations.append(
+                        f"{filename}:{stmt.lineno}: w4a8 stage consumer release lacks "
+                        "preceding async.shared CTA fence"
+                    )
+                continue
+            for attr in ("body", "orelse", "finalbody"):
+                child = getattr(stmt, attr, None)
+                if isinstance(child, list):
+                    _walk(child)
+            if isinstance(stmt, ast.Try):
+                for handler in stmt.handlers:
+                    _walk(handler.body)
+
+    _walk(tree.body)
+    return sites, violations
+
+
+def test_all_b12x_mbarrier_inits_have_init_fence() -> None:
+    total = 0
+    violations: list[str] = []
+    for path in sorted(EXP.rglob("*.py")):
+        if "__pycache__" in path.parts:
+            continue
+        rel = path.relative_to(REPO)
+        count, errs = scan_source_for_mbarrier_init_fencing(
+            path.read_text(encoding="utf-8"), filename=str(rel)
+        )
+        total += count
+        violations.extend(errs)
+    assert total >= 20, f"Expected >=20 mbarrier_init sites in b12x, found {total}"
+    assert not violations, (
+        "mbarrier_init site(s) missing cute.arch.mbarrier_init_fence():\n  "
+        + "\n  ".join(violations)
+    )
+
+
+def test_all_b12x_elect_one_mbarrier_arrives_sync_warp_and_fence() -> None:
+    total = 0
+    violations: list[str] = []
+    for path in sorted(EXP.rglob("*.py")):
+        if "__pycache__" in path.parts:
+            continue
+        rel = path.relative_to(REPO)
+        count, errs = scan_source_for_elect_one_mbarrier_arrive(
+            path.read_text(encoding="utf-8"), filename=str(rel)
+        )
+        total += count
+        violations.extend(errs)
+    assert total >= 4, (
+        f"Expected >=4 elect_one() mbarrier_arrive sites in b12x, found {total}"
+    )
+    assert not violations, (
+        "elect_one() mbarrier_arrive site(s) missing fence_view_async_shared() "
+        "and/or sync_warp():\n  " + "\n  ".join(violations)
+    )
+
+
+def test_all_b12x_empty_mbarrier_releases_are_fenced() -> None:
+    total = 0
+    violations: list[str] = []
+    for path in sorted(EXP.rglob("*.py")):
+        if "__pycache__" in path.parts:
+            continue
+        rel = path.relative_to(REPO)
+        count, errs = scan_source_for_empty_mbarrier_releases(
+            path.read_text(encoding="utf-8"), filename=str(rel)
+        )
+        total += count
+        violations.extend(errs)
+    assert total >= 8, (
+        f"Expected >=8 hand-rolled empty-mbarrier release sites in b12x, found {total}"
+    )
+    assert not violations, (
+        "Unfenced hand-rolled empty-mbarrier release(s) in b12x:\n  "
+        + "\n  ".join(violations)
+    )
+
+
+def test_all_b12x_hand_rolled_tma_loops_are_fenced() -> None:
+    total_loops = 0
+    total_w4a8 = 0
+    violations: list[str] = []
+    for path in sorted(EXP.rglob("*.py")):
+        if "__pycache__" in path.parts:
+            continue
+        rel = path.relative_to(REPO)
+        if rel == WRAPPER_REL:
+            continue
+        src = path.read_text(encoding="utf-8")
+        loops, errs = scan_source_for_hand_rolled_tma_loops(src, filename=str(rel))
+        total_loops += loops
+        violations.extend(errs)
+        w4a8_sites, w4a8_errs = scan_source_for_w4a8_tma_consumer_fencing(
+            src, filename=str(rel)
+        )
+        total_w4a8 += w4a8_sites
+        violations.extend(w4a8_errs)
+    assert total_loops >= 15, (
+        f"Expected >=15 hand-rolled TMA consumer loops across b12x, found {total_loops}"
+    )
+    assert total_w4a8 >= 2, (
+        f"Expected >=2 W4A8 TMA consumer release sites in dynamic MoE, found {total_w4a8}"
+    )
+    assert not violations, (
+        "Unfenced hand-rolled TMA consumer loop(s) in b12x:\n  "
+        + "\n  ".join(violations)
+    )
+
+
+def test_generalized_tma_scanners_catch_regressions() -> None:
+    # 1. mbarrier_init_fence scanner.
+    good_init = (
+        "def k():\n"
+        "    if tid == 0:\n"
+        "        cute.arch.mbarrier_init(mbar, 1)\n"
+        "    cute.arch.mbarrier_init_fence()\n"
+        "    cute.arch.sync_threads()\n"
+    )
+    cnt, errs = scan_source_for_mbarrier_init_fencing(good_init)
+    assert cnt == 1 and not errs
+
+    bad_inits = [
+        # Missing mbarrier_init_fence before sync_threads.
+        (
+            "def k():\n"
+            "    if tid == 0:\n"
+            "        cute.arch.mbarrier_init(mbar, 1)\n"
+            "    cute.arch.sync_threads()\n"
+        ),
+        # Fence placed after sync_threads.
+        (
+            "def k():\n"
+            "    if tid == 0:\n"
+            "        cute.arch.mbarrier_init(mbar, 1)\n"
+            "    cute.arch.sync_threads()\n"
+            "    cute.arch.mbarrier_init_fence()\n"
+        ),
+    ]
+    for sample in bad_inits:
+        cnt, errs = scan_source_for_mbarrier_init_fencing(sample)
+        assert cnt == 1 and errs, f"Expected violation for:\n{sample}"
+
+    # 2. elect_one() mbarrier_arrive scanner.
+    good_elect = (
+        "def k():\n"
+        "    cute.arch.fence_view_async_shared()\n"
+        "    cute.arch.sync_warp()\n"
+        "    with cute.arch.elect_one():\n"
+        "        cute.arch.mbarrier_arrive(empty + buf)\n"
+    )
+    cnt, errs = scan_source_for_elect_one_mbarrier_arrive(good_elect)
+    assert cnt == 1 and not errs
+
+    bad_elects = [
+        # Missing both fence and sync_warp.
+        (
+            "def k():\n"
+            "    with cute.arch.elect_one():\n"
+            "        cute.arch.mbarrier_arrive(empty + buf)\n"
+        ),
+        # Missing sync_warp between fence and elect_one.
+        (
+            "def k():\n"
+            "    cute.arch.fence_view_async_shared()\n"
+            "    with cute.arch.elect_one():\n"
+            "        cute.arch.mbarrier_arrive(empty + buf)\n"
+        ),
+        # Missing fence before sync_warp.
+        (
+            "def k():\n"
+            "    cute.arch.sync_warp()\n"
+            "    with cute.arch.elect_one():\n"
+            "        cute.arch.mbarrier_arrive(empty + buf)\n"
+        ),
+    ]
+    for sample in bad_elects:
+        cnt, errs = scan_source_for_elect_one_mbarrier_arrive(sample)
+        assert cnt == 1 and errs, f"Expected violation for:\n{sample}"
+
+    # 3. Hand-rolled TMA loop scanner (including misplaced producer-warp fence).
+    good_loop = (
+        "def k():\n"
+        "    for i in range(n):\n"
+        "        cp_async_bulk_g2s_mbar(dst, src, sz, mbar)\n"
+        "        cute.arch.mbarrier_wait(mbar, phase=0)\n"
+        "        consume()\n"
+        "        cute.arch.fence_view_async_shared()\n"
+        "        cute.arch.sync_threads()\n"
+    )
+    cnt, errs = scan_source_for_hand_rolled_tma_loops(good_loop)
+    assert cnt == 1 and not errs
+
+    good_helper_loop = (
+        "def _release_helper(empty_mbar_ptr, *, arrive_empty=False):\n"
+        "    if cutlass.const_expr(arrive_empty):\n"
+        "        cute.arch.fence_view_async_shared()\n"
+        "        cute.arch.mbarrier_arrive(empty_mbar_ptr)\n"
+        "\n"
+        "def k():\n"
+        "    for i in range(n):\n"
+        "        cp_async_bulk_g2s_mbar(dst, src, sz, mbar)\n"
+        "        _release_helper(empty_mbar_ptr, arrive_empty=True)\n"
+        "        cute.arch.mbarrier_wait(mbar, phase=0)\n"
+    )
+    cnt, errs = scan_source_for_hand_rolled_tma_loops(good_helper_loop)
+    assert cnt == 1 and not errs
+
+    bad_loops = [
+        # Cross-proxy sync_threads without async.shared fence.
+        (
+            "def k():\n"
+            "    for i in range(n):\n"
+            "        cp_async_bulk_g2s_mbar(dst, src, sz, mbar)\n"
+            "        cute.arch.mbarrier_wait(mbar, phase=0)\n"
+            "        consume()\n"
+            "        cute.arch.sync_threads()\n"
+        ),
+        # Misplaced fence inside producer-only warp guard after empty wait.
+        (
+            "def k():\n"
+            "    for i in range(n):\n"
+            "        tma_partition(a)\n"
+            "        cute.arch.mbarrier_wait(full_K + buf, phase=0)\n"
+            "        consume()\n"
+            "        with cute.arch.elect_one():\n"
+            "            cute.arch.mbarrier_arrive(empty + buf)\n"
+            "        if warp == Int32(0):\n"
+            "            cute.arch.mbarrier_wait(empty + buf, phase=0)\n"
+            "            cute.arch.fence_view_async_shared()\n"
+        ),
+        # Multi-release loop: second TMA refill barrier missing fence must be caught
+        # even when the first release is fenced (e.g. forward_paged K/V expand).
+        (
+            "def k():\n"
+            "    while tile_base < chunk_end:\n"
+            "        cute.arch.mbarrier_wait(mbar_ptr_K, phase=0)\n"
+            "        expand_k()\n"
+            "        cute.arch.fence_view_async_shared()\n"
+            "        cute.arch.sync_threads()\n"
+            "        if warp == 0:\n"
+            "            self._issue_tma_copy(load_K)\n"
+            "        cute.arch.mbarrier_wait(mbar_ptr_V, phase=0)\n"
+            "        expand_v()\n"
+            "        cute.arch.sync_threads()\n"
+            "        if warp == 0:\n"
+            "            self._issue_tma_copy(load_V)\n"
+        ),
+        # Nested TMA consumer loop inside an outer TMA loop: inner unfenced loop must be caught.
+        (
+            "def k():\n"
+            "    for outer in range(m):\n"
+            "        cp_async_bulk_g2s_mbar(dst, src, sz, mbar0)\n"
+            "        cute.arch.mbarrier_wait(mbar0, phase=0)\n"
+            "        for inner in range(n):\n"
+            "            cp_async_bulk_g2s_mbar(dst2, src2, sz, mbar1)\n"
+            "            cute.arch.mbarrier_wait(mbar1, phase=0)\n"
+            "            consume_inner()\n"
+            "            cute.arch.sync_threads()\n"
+            "        cute.arch.fence_view_async_shared()\n"
+            "        cute.arch.sync_threads()\n"
+        ),
+        # Bogus const_expr(False) fence guard must not satisfy TMA consumer fencing.
+        (
+            "def k():\n"
+            "    for i in range(n):\n"
+            "        cp_async_bulk_g2s_mbar(dst, src, sz, mbar)\n"
+            "        cute.arch.mbarrier_wait(mbar, phase=0)\n"
+            "        consume()\n"
+            "        if const_expr(False):\n"
+            "            cute.arch.fence_view_async_shared()\n"
+            "        cute.arch.sync_threads()\n"
+        ),
+        # Negated TMA flag guard must not satisfy TMA consumer fencing.
+        (
+            "def k():\n"
+            "    for i in range(n):\n"
+            "        if cutlass.const_expr(self.use_tma_b):\n"
+            "            cp_async_bulk_g2s_mbar(dst, src, sz, mbar)\n"
+            "        cute.arch.mbarrier_wait(mbar, phase=0)\n"
+            "        consume()\n"
+            "        if cutlass.const_expr(not self.use_tma_b):\n"
+            "            cute.arch.fence_view_async_shared()\n"
+            "        cute.arch.sync_threads()\n"
+        ),
+        # Helper called with arrive_empty=False must not satisfy TMA consumer fencing.
+        (
+            "def _release_helper(empty_mbar_ptr, *, arrive_empty=False):\n"
+            "    if cutlass.const_expr(arrive_empty):\n"
+            "        cute.arch.fence_view_async_shared()\n"
+            "        cute.arch.mbarrier_arrive(empty_mbar_ptr)\n"
+            "\n"
+            "def k():\n"
+            "    for i in range(n):\n"
+            "        cp_async_bulk_g2s_mbar(dst, src, sz, mbar)\n"
+            "        _release_helper(empty_mbar_ptr, arrive_empty=False)\n"
+            "        cute.arch.mbarrier_wait(mbar, phase=0)\n"
+        ),
+        # Helper omitting async.shared fence before mbarrier_arrive must fail.
+        (
+            "def _release_helper(empty_mbar_ptr, *, arrive_empty=False):\n"
+            "    if cutlass.const_expr(arrive_empty):\n"
+            "        cute.arch.mbarrier_arrive(empty_mbar_ptr)\n"
+            "\n"
+            "def k():\n"
+            "    for i in range(n):\n"
+            "        cp_async_bulk_g2s_mbar(dst, src, sz, mbar)\n"
+            "        _release_helper(empty_mbar_ptr, arrive_empty=True)\n"
+            "        cute.arch.mbarrier_wait(mbar, phase=0)\n"
+        ),
+        # Single-lane fenced mbarrier_arrive must not satisfy convergent consumer fencing.
+        (
+            "def k():\n"
+            "    for i in range(n):\n"
+            "        cp_async_bulk_g2s_mbar(dst, src, sz, mbar)\n"
+            "        cute.arch.mbarrier_wait(mbar, phase=0)\n"
+            "        if lane == 0:\n"
+            "            cute.arch.fence_view_async_shared()\n"
+            "            cute.arch.mbarrier_arrive(mbar_base + Int32(5))\n"
+        ),
+        # Dead else branch in helper when const_expr condition is True must fail.
+        (
+            "def _release_helper(empty_mbar_ptr, *, prefetch=False, arrive_empty=False):\n"
+            "    for k16 in cutlass.range_constexpr(4):\n"
+            "        if cutlass.const_expr(k16 + 1 < 4):\n"
+            "            pass\n"
+            "        elif cutlass.const_expr(prefetch):\n"
+            "            pass\n"
+            "        elif cutlass.const_expr(arrive_empty):\n"
+            "            cute.arch.fence_view_async_shared()\n"
+            "            cute.arch.mbarrier_arrive(empty_mbar_ptr)\n"
+            "\n"
+            "def k():\n"
+            "    for i in range(n):\n"
+            "        cp_async_bulk_g2s_mbar(dst, src, sz, mbar)\n"
+            "        _release_helper(empty_mbar_ptr, prefetch=True, arrive_empty=True)\n"
+            "        cute.arch.mbarrier_wait(mbar, phase=0)\n"
+        ),
+        # Negated helper kwarg must not satisfy consumer fencing.
+        (
+            "def _release_helper(empty_mbar_ptr, *, arrive_empty=False):\n"
+            "    if cutlass.const_expr(not arrive_empty):\n"
+            "        cute.arch.fence_view_async_shared()\n"
+            "        cute.arch.mbarrier_arrive(empty_mbar_ptr)\n"
+            "\n"
+            "def k():\n"
+            "    for i in range(n):\n"
+            "        cp_async_bulk_g2s_mbar(dst, src, sz, mbar)\n"
+            "        _release_helper(empty_mbar_ptr, arrive_empty=True)\n"
+            "        cute.arch.mbarrier_wait(mbar, phase=0)\n"
+        ),
+        # Compound and with false kwarg must not satisfy consumer fencing.
+        (
+            "def _release_helper(empty_mbar_ptr, *, arrive_empty=False, other=False):\n"
+            "    if cutlass.const_expr(arrive_empty and other):\n"
+            "        cute.arch.fence_view_async_shared()\n"
+            "        cute.arch.mbarrier_arrive(empty_mbar_ptr)\n"
+            "\n"
+            "def k():\n"
+            "    for i in range(n):\n"
+            "        cp_async_bulk_g2s_mbar(dst, src, sz, mbar)\n"
+            "        _release_helper(empty_mbar_ptr, arrive_empty=True, other=False)\n"
+            "        cute.arch.mbarrier_wait(mbar, phase=0)\n"
+        ),
+        # False use_tma kwarg in helper must not pass via tma substring heuristic.
+        (
+            "def _release_helper(empty_mbar_ptr, *, use_tma=False):\n"
+            "    if cutlass.const_expr(use_tma):\n"
+            "        cute.arch.fence_view_async_shared()\n"
+            "        cute.arch.mbarrier_arrive(empty_mbar_ptr)\n"
+            "\n"
+            "def k():\n"
+            "    for i in range(n):\n"
+            "        cp_async_bulk_g2s_mbar(dst, src, sz, mbar)\n"
+            "        _release_helper(empty_mbar_ptr, use_tma=False)\n"
+            "        cute.arch.mbarrier_wait(mbar, phase=0)\n"
+        ),
+    ]
+    for sample in bad_loops:
+        cnt, errs = scan_source_for_hand_rolled_tma_loops(sample)
+        assert cnt >= 1 and errs, f"Expected violation for:\n{sample}"
+
+    # 4. Generalized empty-mbarrier release scanner catches calls inside release guard.
+    bad_empty_release = (
+        "def k():\n"
+        "    cute.arch.fence_view_async_shared()\n"
+        "    cute.arch.sync_threads()\n"
+        "    if tid == Int32(0):\n"
+        "        x = ld_shared(ptr)\n"
+        "        cute.arch.mbarrier_arrive(empty_bar + stage)\n"
+    )
+    cnt, errs = scan_source_for_empty_mbarrier_releases(bad_empty_release)
+    assert cnt == 1 and errs, "Expected violation for call inside empty-mbarrier guard"

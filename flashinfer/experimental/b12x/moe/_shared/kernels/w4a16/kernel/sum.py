@@ -9,6 +9,8 @@ import cutlass.cute as cute
 import cutlass
 from b12x.moe._shared.kernels.routing_ids import local_expert_id
 from b12x.moe._shared.kernels.w4a16.kernel.config import (
+    _TOPK_SUM_PREFILL_MIN_M,
+    _TOPK_SUM_PREFILL_VEC8_TILES_H,
     _covering_count,
     _materialize_w4a16_topk_route_f32,
 )
@@ -23,6 +25,44 @@ from b12x.comm.pcie._cute_intrinsics import (
     unpack_bf16x2,
     unpack_f16x2,
 )
+
+
+def _w4a16_topk_sum_uses_vec8_fast_path(
+    *,
+    topk: int,
+    hidden_size: int,
+    full_rotation: bool = False,
+    float32_output: bool = False,
+) -> bool:
+    return bool(
+        not full_rotation
+        and not float32_output
+        and int(hidden_size) > 0
+        and int(hidden_size) % 8 == 0
+        and 0 < int(topk) <= 32
+    )
+
+
+def _select_w4a16_topk_sum_vec8_tiles_h(
+    *,
+    m: int,
+    topk: int,
+    hidden_size: int,
+    full_rotation: bool = False,
+    float32_output: bool = False,
+) -> int | None:
+    if (
+        int(m) >= _TOPK_SUM_PREFILL_MIN_M
+        and _w4a16_topk_sum_uses_vec8_fast_path(
+            topk=topk,
+            hidden_size=hidden_size,
+            full_rotation=full_rotation,
+            float32_output=float32_output,
+        )
+        and int(hidden_size) // 8 >= 256
+    ):
+        return _TOPK_SUM_PREFILL_VEC8_TILES_H
+    return None
 
 
 class W4A16TopKSumKernel:
@@ -40,6 +80,7 @@ class W4A16TopKSumKernel:
         broadcast_svh: bool = False,
         float32_output: bool = False,
         apply_topk_weights: bool = False,
+        vec8_tiles_h: int | None = None,
     ):
         if element_dtype not in {"bf16", "fp16"}:
             raise ValueError(f"unsupported element_dtype {element_dtype!r}")
@@ -88,14 +129,23 @@ class W4A16TopKSumKernel:
                 )
         self.route_warps = 8
         self.cta_threads = 256
-        self.vec8_fast_path = bool(
-            not self.full_rotation
-            and not self.float32_output
-            and self.hidden_size % 8 == 0
-            and self.topk <= 32
+        self.vec8_fast_path = _w4a16_topk_sum_uses_vec8_fast_path(
+            topk=self.topk,
+            hidden_size=self.hidden_size,
+            full_rotation=self.full_rotation,
+            float32_output=self.float32_output,
         )
         packs = self.hidden_size // 8
-        self.vec8_tiles_h = 14 if packs >= 256 else 4 if packs >= 128 else 1
+        if vec8_tiles_h is not None:
+            if isinstance(vec8_tiles_h, bool) or int(vec8_tiles_h) <= 0:
+                raise ValueError("vec8_tiles_h must be a positive integer")
+            self.vec8_tiles_h = int(vec8_tiles_h)
+            if self.vec8_fast_path and self.vec8_tiles_h > packs:
+                raise ValueError(
+                    f"vec8_tiles_h ({self.vec8_tiles_h}) cannot exceed vec8 packs ({packs})"
+                )
+        else:
+            self.vec8_tiles_h = 14 if packs >= 256 else 4 if packs >= 128 else 1
         self.vec8_packs_per_tile = (packs + self.vec8_tiles_h - 1) // self.vec8_tiles_h
         self.vec8_threads = (
             64

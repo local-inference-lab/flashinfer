@@ -60,6 +60,7 @@ class MoeDecodeQuery:
     split_fc1_scales: bool = False
     shared_input_scales: bool = False
     csf_inline_scales: bool = False
+    csf_inline_scales_versioned: bool = True
     swiglu_clamp_after_silu: bool = False
     a4_prefill: bool | None = None
     autotune_effort: str = "default"
@@ -107,6 +108,8 @@ class MoeDecodeQuery:
             d["prequantized_input"] = True
         if self.reserve_sms:
             d["reserve_sms"] = int(self.reserve_sms)
+        if not self.csf_inline_scales_versioned:
+            d["csf_inline_scales_versioned"] = False
         return d
 
 
@@ -425,6 +428,8 @@ def _validate_query(query: MoeDecodeQuery, _device: DeviceIdentity | None) -> No
         raise TypeError("shared_input_scales must be boolean")
     if type(query.csf_inline_scales) is not bool:
         raise TypeError("csf_inline_scales must be boolean")
+    if type(query.csf_inline_scales_versioned) is not bool:
+        raise TypeError("csf_inline_scales_versioned must be boolean")
     if not query.weight_layouts:
         raise ValueError("MoE query requires declared weight layouts")
     if (
@@ -489,6 +494,16 @@ def _csf_inline_eligible(query, config):
             and query.w4a16_weight_layout == "packed"
             and (not a4_active or query.w4a16_scale_format == "e4m3_k16")
         )
+    if query.csf_inline_scales and config.backend == "micro" and config.nvfp4_decode_tc:
+        return bool(
+            not config.nvfp4_materialize_intermediate
+            and config.dynamic_tile_m is None
+            and config.dynamic_route_mode is None
+            and config.route_planner == "internal"
+            and config.max_active_clusters is None
+            and query.csf_inline_scales_versioned
+            and _nvfp4_decode_tc_query_supported(query, None)
+        )
     tile = query.controls.get("dynamic_tile_mn")
     return bool(
         query.csf_inline_scales
@@ -502,13 +517,19 @@ def _csf_inline_eligible(query, config):
     )
 
 
-def _compact_w4a8_query(query):
+def _compact_n64_w4a8_query(query):
+    """All gated compact-N64 weight-repack shapes (intermediate_size % 128 == 64)."""
     return (
         query.quant_mode == "w4a8_mx"
         and query.source_format == "fp4_e8m0_k32"
         and query.intermediate_size % 128 == 64
-        and query.activation == "silu"
+        and is_gated_moe_activation(query.activation)
     )
+
+
+def _compact_w4a8_query(query):
+    """SiLU-only compact-N64 paths (compact micro, inline CSF, launch ladder)."""
+    return _compact_n64_w4a8_query(query) and query.activation == "silu"
 
 
 def _compact_input_quantization_eligible(query, config):
@@ -569,8 +590,8 @@ def _nvfp4_decode_tc_query_supported(
     from b12x.moe._shared.kernels.nvfp4_decode_tc import nvfp4_decode_tc_supported
 
     # query.csf_inline_scales indicates compressed CSF scale planes are available
-    # to race both expanded (config.csf_inline_scales=False) and inline candidates;
-    # nvfp4_decode_tc runs on expanded native F8_128x4 scales only.
+    # to race both expanded (config.csf_inline_scales=False) and inline
+    # (config.csf_inline_scales=True) nvfp4_decode_tc candidates.
     return nvfp4_decode_tc_supported(
         k=query.hidden_size,
         inter=query.intermediate_size,
@@ -581,7 +602,7 @@ def _nvfp4_decode_tc_query_supported(
         io_dtype=query.io_dtype,
         apply_router_weight_on_input=query.apply_router_weight_on_input,
         collect_activation_amax=query.collect_activation_amax,
-        csf_inline_scales=False,
+        csf_inline_scales=query.csf_inline_scales,
         split_fc1_scales=query.split_fc1_scales,
         output_layout=query.output_layout,
         deterministic_output=bool(query.deterministic_output),
@@ -726,23 +747,17 @@ def validate_moe_decode_config(
         raise TypeError("nvfp4_decode_tc must be a boolean")
     if config.nvfp4_decode_tc and not (
         config.backend == "micro"
-        and not config.csf_inline_scales
         and config.route_planner == "internal"
         and config.max_active_clusters is None
         and _nvfp4_decode_tc_query_supported(query, _device)
     ):
-        raise ValueError(
-            "nvfp4_decode_tc requires SM120+ NVFP4 SiLU micro execution without inline CSF scales"
-        )
+        raise ValueError("nvfp4_decode_tc requires SM120+ NVFP4 SiLU micro execution")
     if config.csf_inline_scales and not _csf_inline_eligible(query, config):
         raise ValueError(
             "Inline scales require prepared compressed planes and a compatible native FP4 kernel"
         )
     if (
-        query.quant_mode == "w4a8_mx"
-        and query.source_format == "fp4_e8m0_k32"
-        and query.intermediate_size % 128 == 64
-        and query.activation == "silu"
+        _compact_n64_w4a8_query(query)
         and config.backend == "dynamic"
         and (
             config.dynamic_tile_m not in {16, 64, 128}
@@ -761,7 +776,7 @@ def validate_moe_decode_config(
             and not config.compact_fuse_input_quantization
         )
         dynamic_tiles = (
-            {16, 32, 64, 128} if _compact_w4a8_query(query) else {32, 64, 128}
+            {16, 64, 128} if _compact_n64_w4a8_query(query) else {32, 64, 128}
         )
         dynamic_ok = (
             config.backend == "dynamic"
@@ -822,7 +837,7 @@ def validate_moe_decode_config(
             query.prequantized_input
             and query.quant_mode == "w4a8_mx"
             and config.dynamic_tile_m
-            in ({16, 32, 64, 128} if _compact_w4a8_query(query) else {32, 64, 128})
+            in ({16, 64, 128} if _compact_n64_w4a8_query(query) else {32, 64, 128})
             and not query.deterministic_output
             and query.activation in {"silu", "situ"}
             and 0 < query.routed_rows <= 131072
@@ -1008,7 +1023,11 @@ def _csf_default_config(query, config, device):
                 and query.controls.get("dynamic_nvfp4_materialized") is not False
             ):
                 config = materialized
-        elif query.quant_mode == "w4a8_mx" and config.dynamic_tile_m == 16:
+        elif (
+            query.quant_mode == "w4a8_mx"
+            and config.dynamic_tile_m == 16
+            and not _compact_n64_w4a8_query(query)
+        ):
             if rows >= 16 * experts:
                 planner = (
                     config.route_planner if query.prequantized_input else "internal"
@@ -1031,7 +1050,10 @@ def _csf_default_config(query, config, device):
             and query.routed_rows <= max_rows_per_expert * query.num_experts
             and (
                 config.backend == "w4a16"
-                or query.routed_rows <= config.dynamic_tile_m * query.num_experts
+                or (
+                    config.dynamic_tile_m is not None
+                    and query.routed_rows <= config.dynamic_tile_m * query.num_experts
+                )
             )
         ),
     )
@@ -1549,7 +1571,7 @@ TUNING = TuningContract(
     validate_query=_validate_query,
     validate_config=validate_moe_decode_config,
     default_config=_default_config,
-    candidate_contract_version=81,
+    candidate_contract_version=83,
     knobs=(
         Knob(
             name="backend",

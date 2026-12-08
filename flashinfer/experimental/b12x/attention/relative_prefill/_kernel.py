@@ -176,9 +176,22 @@ def _qk_fp8_multi(
             c0, c1 = fp8x4_e4m3_to_bfloat2x2_native_sm120(r2)
             c2, c3 = fp8x4_e4m3_to_bfloat2x2_native_sm120(r3)
             d0, d1, d2, d3, d4, d5, d6, d7 = _mma_m16n16k16_pure(
-                d0, d1, d2, d3, d4, d5, d6, d7,
-                a0_1, a1_1, a2_1, a3_1,
-                c0, c1, c2, c3,
+                d0,
+                d1,
+                d2,
+                d3,
+                d4,
+                d5,
+                d6,
+                d7,
+                a0_1,
+                a1_1,
+                a2_1,
+                a3_1,
+                c0,
+                c1,
+                c2,
+                c3,
             )
             s_frag[sub, 0] = d0
             s_frag[sub, 1] = d1
@@ -301,8 +314,14 @@ def _pv_fp8_unmasked_multi(
                 o_frag[mma_d, 5],
                 o_frag[mma_d, 6],
                 o_frag[mma_d, 7],
-                p0, p1, p2, p3,
-                b0, b1, b2, b3,
+                p0,
+                p1,
+                p2,
+                p3,
+                b0,
+                b1,
+                b2,
+                b3,
             )
             o_frag[mma_d, 0] = d0
             o_frag[mma_d, 1] = d1
@@ -345,12 +364,27 @@ def _online_softmax_biased_interior(
             d_base = causal_hi[row_slot] - (tile_sub_base + lane_pair_base)
             for sub in cutlass.range_constexpr(n_sub):
                 d0 = d_base - Int32(sub * 16)
-                b0 = u32_as_f32(ld_global_nc_u16_zext_u32(bptr + Int64(d0) * Int64(2)) << Uint32(16))
-                b1 = u32_as_f32(ld_global_nc_u16_zext_u32(bptr + Int64(d0 - Int32(1)) * Int64(2)) << Uint32(16))
-                b4 = u32_as_f32(ld_global_nc_u16_zext_u32(bptr + Int64(d0 - Int32(8)) * Int64(2)) << Uint32(16))
-                b5 = u32_as_f32(ld_global_nc_u16_zext_u32(bptr + Int64(d0 - Int32(9)) * Int64(2)) << Uint32(16))
-                x0, x1 = cute.arch.fma_packed_f32x2((s_frag[sub, r0], s_frag[sub, r1]), scale_pair, (b0, b1))
-                x4, x5 = cute.arch.fma_packed_f32x2((s_frag[sub, r4], s_frag[sub, r5]), scale_pair, (b4, b5))
+                b0 = u32_as_f32(
+                    ld_global_nc_u16_zext_u32(bptr + Int64(d0) * Int64(2)) << Uint32(16)
+                )
+                b1 = u32_as_f32(
+                    ld_global_nc_u16_zext_u32(bptr + Int64(d0 - Int32(1)) * Int64(2))
+                    << Uint32(16)
+                )
+                b4 = u32_as_f32(
+                    ld_global_nc_u16_zext_u32(bptr + Int64(d0 - Int32(8)) * Int64(2))
+                    << Uint32(16)
+                )
+                b5 = u32_as_f32(
+                    ld_global_nc_u16_zext_u32(bptr + Int64(d0 - Int32(9)) * Int64(2))
+                    << Uint32(16)
+                )
+                x0, x1 = cute.arch.fma_packed_f32x2(
+                    (s_frag[sub, r0], s_frag[sub, r1]), scale_pair, (b0, b1)
+                )
+                x4, x5 = cute.arch.fma_packed_f32x2(
+                    (s_frag[sub, r4], s_frag[sub, r5]), scale_pair, (b4, b5)
+                )
                 x0, x1 = cute.arch.mul_packed_f32x2((x0, x1), log2_pair)
                 x4, x5 = cute.arch.mul_packed_f32x2((x4, x5), log2_pair)
                 s_frag[sub, r0] = x0
@@ -445,8 +479,14 @@ def _pv_fp8_masked_one(
             o_frag[mma_d, 5],
             o_frag[mma_d, 6],
             o_frag[mma_d, 7],
-            p0, p1, p2, p3,
-            b0, b1, b2, b3,
+            p0,
+            p1,
+            p2,
+            p3,
+            b0,
+            b1,
+            b2,
+            b3,
         )
         o_frag[mma_d, 0] = d0
         o_frag[mma_d, 1] = d1
@@ -500,10 +540,21 @@ def _tail_scale_bias_mask_softmax(
             if row_valid[row_slot] != Int32(0):
                 bptr = bias_ptr[row_slot]
                 d0 = causal_hi[row_slot] - (sub_base + lane_pair_base)
-                b0 = u32_as_f32(ld_global_nc_u16_zext_u32(bptr + Int64(d0) * Int64(2)) << Uint32(16))
-                b1 = u32_as_f32(ld_global_nc_u16_zext_u32(bptr + Int64(d0 - Int32(1)) * Int64(2)) << Uint32(16))
-                b4 = u32_as_f32(ld_global_nc_u16_zext_u32(bptr + Int64(d0 - Int32(8)) * Int64(2)) << Uint32(16))
-                b5 = u32_as_f32(ld_global_nc_u16_zext_u32(bptr + Int64(d0 - Int32(9)) * Int64(2)) << Uint32(16))
+                b0 = u32_as_f32(
+                    ld_global_nc_u16_zext_u32(bptr + Int64(d0) * Int64(2)) << Uint32(16)
+                )
+                b1 = u32_as_f32(
+                    ld_global_nc_u16_zext_u32(bptr + Int64(d0 - Int32(1)) * Int64(2))
+                    << Uint32(16)
+                )
+                b4 = u32_as_f32(
+                    ld_global_nc_u16_zext_u32(bptr + Int64(d0 - Int32(8)) * Int64(2))
+                    << Uint32(16)
+                )
+                b5 = u32_as_f32(
+                    ld_global_nc_u16_zext_u32(bptr + Int64(d0 - Int32(9)) * Int64(2))
+                    << Uint32(16)
+                )
                 s_frag[0, r0] = (s_frag[0, r0] * sm_scale + b0) * log2_e
                 s_frag[0, r1] = (s_frag[0, r1] * sm_scale + b1) * log2_e
                 s_frag[0, r4] = (s_frag[0, r4] * sm_scale + b4) * log2_e
@@ -516,7 +567,9 @@ def _tail_scale_bias_mask_softmax(
     else:
         for reg_id in cutlass.range_constexpr(8):
             row_slot = (reg_id % 4) // 2
-            key_local = key_base + lane_pair_base + Int32(8 * (reg_id // 4) + (reg_id % 2))
+            key_local = (
+                key_base + lane_pair_base + Int32(8 * (reg_id // 4) + (reg_id % 2))
+            )
             key_abs = tile_base + key_local
             valid = (
                 (row_valid[row_slot] != Int32(0))
@@ -530,7 +583,9 @@ def _tail_scale_bias_mask_softmax(
                 if any_biased:
                     dist = causal_hi[row_slot] - key_abs
                     if dist < Int32(rel_extent):
-                        b_u32 = ld_global_nc_u16_zext_u32(bias_ptr[row_slot] + Int64(dist) * Int64(2))
+                        b_u32 = ld_global_nc_u16_zext_u32(
+                            bias_ptr[row_slot] + Int64(dist) * Int64(2)
+                        )
                         s = s + u32_as_f32(b_u32 << Uint32(16))
                 s_frag[0, reg_id] = s * log2_e
             else:
@@ -613,11 +668,15 @@ class RelativePrefillKernel:
         if q_tile_tokens < 16 or q_tile_tokens % 16 != 0:
             raise ValueError("q_tile_tokens must be a positive multiple of 16")
         if stage_rows not in (32, 64, 128) or page_size % stage_rows != 0:
-            raise ValueError(f"unsupported stage_rows={stage_rows} for page_size={page_size}")
+            raise ValueError(
+                f"unsupported stage_rows={stage_rows} for page_size={page_size}"
+            )
         if bn_sub not in (16, 32, 64) or stage_rows % bn_sub != 0:
             raise ValueError(f"bn_sub={bn_sub} must divide stage_rows={stage_rows}")
         if window_left < -1:
-            raise ValueError(f"window_left must be -1 or non-negative, got {window_left}")
+            raise ValueError(
+                f"window_left must be -1 or non-negative, got {window_left}"
+            )
         group_size = num_q_heads // num_kv_heads
         warps_per_head = q_tile_tokens // 16
         ncw = (group_size * warps_per_head) if grouped else warps_per_head
@@ -650,7 +709,9 @@ class RelativePrefillKernel:
         self.q_smem_bytes = (self.ncw * 4096) if self.q_in_smem else 0
         self.shared_storage_bytes = 2 * self.kv_plane_total_bytes + self.q_smem_bytes
         if self.shared_storage_bytes + 2048 > SMEM_LIMIT:
-            raise ValueError(f"shared storage {self.shared_storage_bytes} exceeds SM120 limit")
+            raise ValueError(
+                f"shared storage {self.shared_storage_bytes} exceeds SM120 limit"
+            )
 
     def _get_shared_storage_cls(self):
         class SharedStorage:
@@ -696,11 +757,19 @@ class RelativePrefillKernel:
         tma_atom_V, tma_tensor_V = cpasync.make_tiled_tma_atom(
             tma_op, mVCacheT, plane_layout, (self.stage_rows, 128), 1
         )
-        num_q_tiles = (mQ.shape[0] + Int32(self.q_tile_tokens - 1)) // Int32(self.q_tile_tokens)
-        head_grid = Int32(self.num_kv_heads) if const_expr(self.grouped) else Int32(self.num_q_heads)
+        num_q_tiles = (mQ.shape[0] + Int32(self.q_tile_tokens - 1)) // Int32(
+            self.q_tile_tokens
+        )
+        head_grid = (
+            Int32(self.num_kv_heads)
+            if const_expr(self.grouped)
+            else Int32(self.num_q_heads)
+        )
         num_splits = mLsePart.shape[2] if const_expr(self.split_kv) else Int32(1)
         num_reqs = mLengths.shape[0]
-        min_blocks = 2 if (self.num_warps <= 4 and self.shared_storage_bytes <= 49152) else 1
+        min_blocks = (
+            2 if (self.num_warps <= 4 and self.shared_storage_bytes <= 49152) else 1
+        )
         self.kernel(
             mQ,
             tma_tensor_K,
@@ -758,7 +827,9 @@ class RelativePrefillKernel:
 
         request_idx = bz // num_splits
         split_idx = bz - request_idx * num_splits
-        q_tile_idx = (num_q_tiles - Int32(1) - bx) if const_expr(self.reverse_q_tiles) else bx
+        q_tile_idx = (
+            (num_q_tiles - Int32(1) - bx) if const_expr(self.reverse_q_tiles) else bx
+        )
         kv_head_idx = by if const_expr(self.grouped) else (by // Int32(self.group_size))
 
         # Zero padded output rows once when split_kv=False.
@@ -768,7 +839,9 @@ class RelativePrefillKernel:
                 total_live = mCuSeqlensQ[num_reqs]
                 total_cap = mGated.shape[0]
                 if total_live < total_cap:
-                    mGatedBytes0 = cute.flatten(cute.recast_tensor(mGated, cutlass.Uint8))
+                    mGatedBytes0 = cute.flatten(
+                        cute.recast_tensor(mGated, cutlass.Uint8)
+                    )
                     g_t_s = Int64(mGated.stride[0]) * Int64(2)
                     g_h_s = Int64(mGated.stride[1]) * Int64(2)
                     rp = total_live + warp
@@ -779,7 +852,9 @@ class RelativePrefillKernel:
                                 st_global_v2_u32(
                                     get_ptr_as_int64(
                                         mGatedBytes0,
-                                        Int64(rp) * g_t_s + Int64(hd) * g_h_s + Int64(lane * 8),
+                                        Int64(rp) * g_t_s
+                                        + Int64(hd) * g_h_s
+                                        + Int64(lane * 8),
                                     ),
                                     Uint32(0),
                                     Uint32(0),
@@ -788,7 +863,9 @@ class RelativePrefillKernel:
                             st_global_v2_u32(
                                 get_ptr_as_int64(
                                     mGatedBytes0,
-                                    Int64(rp) * g_t_s + Int64(by) * g_h_s + Int64(lane * 8),
+                                    Int64(rp) * g_t_s
+                                    + Int64(by) * g_h_s
+                                    + Int64(lane * 8),
                                 ),
                                 Uint32(0),
                                 Uint32(0),
@@ -844,7 +921,9 @@ class RelativePrefillKernel:
                 Int32(self.min_stages_per_split),
                 tiles_per_split,
             )
-            active_splits = (total_tiles_all + tiles_per_split - Int32(1)) // tiles_per_split
+            active_splits = (
+                total_tiles_all + tiles_per_split - Int32(1)
+            ) // tiles_per_split
             if split_idx >= active_splits:
                 _exit_thread()
             my_tile_lo = tile_start_all + split_idx * tiles_per_split
@@ -875,7 +954,8 @@ class RelativePrefillKernel:
             cute.make_layout((self.shared_storage_bytes,), stride=(1,))
         )
         sKStageBytes = cute.make_tensor(
-            payload_u8.iterator, cute.make_layout((self.kv_plane_total_bytes,), stride=(1,))
+            payload_u8.iterator,
+            cute.make_layout((self.kv_plane_total_bytes,), stride=(1,)),
         )
         sVStageBytes = cute.make_tensor(
             payload_u8.iterator + Int32(self.kv_plane_total_bytes),
@@ -940,8 +1020,12 @@ class RelativePrefillKernel:
                     block_id = cute.arch.shuffle_sync(pid_lane, page_idx - pt_base)
                     tile_in_block = abs_tile - page_idx * stages_per_page
                 with cute.arch.elect_one():
-                    cute.arch.mbarrier_arrive_and_expect_tx(full_K + tp, self.kv_plane_stage_bytes)
-                    cute.arch.mbarrier_arrive_and_expect_tx(full_V + tp, self.kv_plane_stage_bytes)
+                    cute.arch.mbarrier_arrive_and_expect_tx(
+                        full_K + tp, self.kv_plane_stage_bytes
+                    )
+                    cute.arch.mbarrier_arrive_and_expect_tx(
+                        full_V + tp, self.kv_plane_stage_bytes
+                    )
                 cute.copy(
                     tma_atom_K,
                     gK_part[None, tile_in_block, block_id],
@@ -956,8 +1040,12 @@ class RelativePrefillKernel:
                 )
                 tp += Int32(1)
 
-        head_local = warp // Int32(self.warps_per_head) if const_expr(self.grouped) else Int32(0)
-        tok_group = warp % Int32(self.warps_per_head) if const_expr(self.grouped) else warp
+        head_local = (
+            warp // Int32(self.warps_per_head) if const_expr(self.grouped) else Int32(0)
+        )
+        tok_group = (
+            warp % Int32(self.warps_per_head) if const_expr(self.grouped) else warp
+        )
         q_head = (
             kv_head_idx * Int32(self.group_size) + head_local
             if const_expr(self.grouped)
@@ -971,11 +1059,17 @@ class RelativePrefillKernel:
         o_frag = cute.make_rmem_tensor(cute.make_layout((8, 8), stride=(8, 1)), Float32)
         m_frag = cute.make_rmem_tensor(cute.make_layout((2,), stride=(1,)), Float32)
         d_frag = cute.make_rmem_tensor(cute.make_layout((2,), stride=(1,)), Float32)
-        s_frag = cute.make_rmem_tensor(cute.make_layout((N_SUB, 8), stride=(8, 1)), Float32)
-        p_frag = cute.make_rmem_tensor(cute.make_layout((N_SUB, 4), stride=(4, 1)), Uint32)
+        s_frag = cute.make_rmem_tensor(
+            cute.make_layout((N_SUB, 8), stride=(8, 1)), Float32
+        )
+        p_frag = cute.make_rmem_tensor(
+            cute.make_layout((N_SUB, 4), stride=(4, 1)), Uint32
+        )
         q_regs_shape = (1, 1) if const_expr(self.q_in_smem) else (8, 4)
         q_regs_stride = (1, 1) if const_expr(self.q_in_smem) else (4, 1)
-        q_regs = cute.make_rmem_tensor(cute.make_layout(q_regs_shape, stride=q_regs_stride), Uint32)
+        q_regs = cute.make_rmem_tensor(
+            cute.make_layout(q_regs_shape, stride=q_regs_stride), Uint32
+        )
         row_valid = cute.make_rmem_tensor(cute.make_layout((2,), stride=(1,)), Int32)
         q_token = cute.make_rmem_tensor(cute.make_layout((2,), stride=(1,)), Int32)
 
@@ -987,7 +1081,9 @@ class RelativePrefillKernel:
         q_smem_warp = Int32(0)
         if const_expr(self.q_in_smem):
             q_smem_warp = shared_ptr_to_u32(
-                payload_u8.iterator + Int32(2 * self.kv_plane_total_bytes) + warp * Int32(4096)
+                payload_u8.iterator
+                + Int32(2 * self.kv_plane_total_bytes)
+                + warp * Int32(4096)
             )
 
         mQBytes = cute.flatten(cute.recast_tensor(mQ, cutlass.Uint8))
@@ -1050,18 +1146,34 @@ class RelativePrefillKernel:
                 cute.arch.mbarrier_wait(full_K + buf, phase=use & Int32(1))
                 if const_expr(BN_SUB == STAGE):
                     _qk_fp8_multi(
-                        s_frag, q_regs, q_smem_warp, k_smem, lane, Int32(0), N_SUB, self.q_in_smem
+                        s_frag,
+                        q_regs,
+                        q_smem_warp,
+                        k_smem,
+                        lane,
+                        Int32(0),
+                        N_SUB,
+                        self.q_in_smem,
                     )
                     _online_softmax_far_prefix(
                         s_frag, o_frag, m_frag, d_frag, p_frag, sm_scale_log2, N_SUB
                     )
                     cute.arch.mbarrier_wait(full_V + buf, phase=use & Int32(1))
-                    _pv_fp8_unmasked_multi(o_frag, p_frag, v_smem, lane, Int32(0), N_SUB)
+                    _pv_fp8_unmasked_multi(
+                        o_frag, p_frag, v_smem, lane, Int32(0), N_SUB
+                    )
                 else:
                     for blk in cutlass.range_constexpr(STAGE // BN_SUB):
                         kb = Int32(blk * BN_SUB)
                         _qk_fp8_multi(
-                            s_frag, q_regs, q_smem_warp, k_smem, lane, kb, N_SUB, self.q_in_smem
+                            s_frag,
+                            q_regs,
+                            q_smem_warp,
+                            k_smem,
+                            lane,
+                            kb,
+                            N_SUB,
+                            self.q_in_smem,
                         )
                         _online_softmax_far_prefix(
                             s_frag, o_frag, m_frag, d_frag, p_frag, sm_scale_log2, N_SUB
@@ -1069,13 +1181,14 @@ class RelativePrefillKernel:
                         if const_expr(blk == 0):
                             cute.arch.mbarrier_wait(full_V + buf, phase=use & Int32(1))
                         _pv_fp8_unmasked_multi(o_frag, p_frag, v_smem, lane, kb, N_SUB)
+                cute.arch.fence_view_async_shared()
+                cute.arch.sync_warp()
                 with cute.arch.elect_one():
                     cute.arch.mbarrier_arrive(empty + buf)
                 if warp == Int32(0):
                     t_next = t + Int32(S)
                     if t_next < ntiles:
                         cute.arch.mbarrier_wait(empty + buf, phase=use & Int32(1))
-                        cute.arch.fence_view_async_shared()
                         abs_tile = my_tile_lo + t_next
                         page_idx = abs_tile // stages_per_page
                         if page_idx - pt_base >= Int32(32):
@@ -1087,8 +1200,12 @@ class RelativePrefillKernel:
                         block_id = cute.arch.shuffle_sync(pid_lane, page_idx - pt_base)
                         tile_in_block = abs_tile - page_idx * stages_per_page
                         with cute.arch.elect_one():
-                            cute.arch.mbarrier_arrive_and_expect_tx(full_K + buf, self.kv_plane_stage_bytes)
-                            cute.arch.mbarrier_arrive_and_expect_tx(full_V + buf, self.kv_plane_stage_bytes)
+                            cute.arch.mbarrier_arrive_and_expect_tx(
+                                full_K + buf, self.kv_plane_stage_bytes
+                            )
+                            cute.arch.mbarrier_arrive_and_expect_tx(
+                                full_V + buf, self.kv_plane_stage_bytes
+                            )
                         cute.copy(
                             tma_atom_K,
                             gK_part[None, tile_in_block, block_id],
@@ -1113,7 +1230,9 @@ class RelativePrefillKernel:
         for row_slot in cutlass.range_constexpr(2):
             tok_loc = q_token[row_slot]
             pos = base_offset + tok_loc
-            causal_hi[row_slot] = cutlass.select_(row_valid[row_slot] != Int32(0), pos, Int32(-1))
+            causal_hi[row_slot] = cutlass.select_(
+                row_valid[row_slot] != Int32(0), pos, Int32(-1)
+            )
             if const_expr(self.is_window):
                 wlo = pos - Int32(self.window_left)
                 window_lo[row_slot] = cutlass.select_(wlo > valid_lo, wlo, valid_lo)
@@ -1162,13 +1281,22 @@ class RelativePrefillKernel:
                 and (tile_base >= bias_all_key)
             )
             if const_expr(self.is_window):
-                tile_interior_biased = tile_interior_biased and (tile_base >= warp_win_lo_max)
+                tile_interior_biased = tile_interior_biased and (
+                    tile_base >= warp_win_lo_max
+                )
 
             cute.arch.mbarrier_wait(full_K + buf, phase=use & Int32(1))
             if tile_interior_biased:
                 if const_expr(BN_SUB == STAGE):
                     _qk_fp8_multi(
-                        s_frag, q_regs, q_smem_warp, k_smem, lane, Int32(0), N_SUB, self.q_in_smem
+                        s_frag,
+                        q_regs,
+                        q_smem_warp,
+                        k_smem,
+                        lane,
+                        Int32(0),
+                        N_SUB,
+                        self.q_in_smem,
                     )
                     _online_softmax_biased_interior(
                         s_frag,
@@ -1185,12 +1313,21 @@ class RelativePrefillKernel:
                         N_SUB,
                     )
                     cute.arch.mbarrier_wait(full_V + buf, phase=use & Int32(1))
-                    _pv_fp8_unmasked_multi(o_frag, p_frag, v_smem, lane, Int32(0), N_SUB)
+                    _pv_fp8_unmasked_multi(
+                        o_frag, p_frag, v_smem, lane, Int32(0), N_SUB
+                    )
                 else:
                     for blk in cutlass.range_constexpr(STAGE // BN_SUB):
                         kb = Int32(blk * BN_SUB)
                         _qk_fp8_multi(
-                            s_frag, q_regs, q_smem_warp, k_smem, lane, kb, N_SUB, self.q_in_smem
+                            s_frag,
+                            q_regs,
+                            q_smem_warp,
+                            k_smem,
+                            lane,
+                            kb,
+                            N_SUB,
+                            self.q_in_smem,
                         )
                         _online_softmax_biased_interior(
                             s_frag,
@@ -1211,16 +1348,29 @@ class RelativePrefillKernel:
                         _pv_fp8_unmasked_multi(o_frag, p_frag, v_smem, lane, kb, N_SUB)
             else:
                 cute.arch.mbarrier_wait(full_V + buf, phase=use & Int32(1))
-                win_lo_rel = (warp_win_lo_min - tile_base) if const_expr(self.is_window) else Int32(0)
+                win_lo_rel = (
+                    (warp_win_lo_min - tile_base)
+                    if const_expr(self.is_window)
+                    else Int32(0)
+                )
                 for sub in cutlass.range_constexpr(STAGE // 16):
                     sub_key = Int32(sub * 16)
                     sub_base = tile_base + sub_key
                     sub_live = (sub_key < tile_tokens) and (sub_base <= causal_hi_max)
                     if const_expr(self.is_window):
-                        sub_live = sub_live and (sub_base + Int32(15) >= warp_win_lo_min)
+                        sub_live = sub_live and (
+                            sub_base + Int32(15) >= warp_win_lo_min
+                        )
                     if sub_live:
                         _qk_fp8_multi(
-                            s_frag, q_regs, q_smem_warp, k_smem, lane, sub_key, 1, self.q_in_smem
+                            s_frag,
+                            q_regs,
+                            q_smem_warp,
+                            k_smem,
+                            lane,
+                            sub_key,
+                            1,
+                            self.q_in_smem,
                         )
                         interior = (tile_tokens >= sub_key + Int32(16)) and (
                             sub_base + Int32(15) <= causal_hi_min
@@ -1251,18 +1401,27 @@ class RelativePrefillKernel:
                             self.rel_extent,
                         )
                         if interior:
-                            _pv_fp8_unmasked_multi(o_frag, p_frag, v_smem, lane, sub_key, 1)
+                            _pv_fp8_unmasked_multi(
+                                o_frag, p_frag, v_smem, lane, sub_key, 1
+                            )
                         else:
                             _pv_fp8_masked_one(
-                                o_frag, p_frag, v_smem, lane, sub_key, tile_tokens, win_lo_rel
+                                o_frag,
+                                p_frag,
+                                v_smem,
+                                lane,
+                                sub_key,
+                                tile_tokens,
+                                win_lo_rel,
                             )
+            cute.arch.fence_view_async_shared()
+            cute.arch.sync_warp()
             with cute.arch.elect_one():
                 cute.arch.mbarrier_arrive(empty + buf)
             if warp == Int32(0):
                 t_next = t + Int32(S)
                 if t_next < ntiles:
                     cute.arch.mbarrier_wait(empty + buf, phase=use & Int32(1))
-                    cute.arch.fence_view_async_shared()
                     abs_tile = my_tile_lo + t_next
                     if const_expr(self.is_window):
                         block_id = request_idx
@@ -1278,8 +1437,12 @@ class RelativePrefillKernel:
                         block_id = cute.arch.shuffle_sync(pid_lane, page_idx - pt_base)
                         tile_in_block = abs_tile - page_idx * stages_per_page
                     with cute.arch.elect_one():
-                        cute.arch.mbarrier_arrive_and_expect_tx(full_K + buf, self.kv_plane_stage_bytes)
-                        cute.arch.mbarrier_arrive_and_expect_tx(full_V + buf, self.kv_plane_stage_bytes)
+                        cute.arch.mbarrier_arrive_and_expect_tx(
+                            full_K + buf, self.kv_plane_stage_bytes
+                        )
+                        cute.arch.mbarrier_arrive_and_expect_tx(
+                            full_V + buf, self.kv_plane_stage_bytes
+                        )
                     cute.copy(
                         tma_atom_K,
                         gK_part[None, tile_in_block, block_id],
@@ -1308,10 +1471,14 @@ class RelativePrefillKernel:
                 lse_val = Float32(-Float32.inf)
                 if has_mass and d_star > Float32(0.0):
                     inv_d = Float32(1.0) / d_star
-                    lse_val = (m_log2 + cute.math.log2(d_star, fastmath=True)) * Float32(LN_2)
+                    lse_val = (
+                        m_log2 + cute.math.log2(d_star, fastmath=True)
+                    ) * Float32(LN_2)
                 q_row = q_start + q_token[row_slot]
                 if const_expr(self.split_kv):
-                    mOPartBytes = cute.flatten(cute.recast_tensor(mOPart, cutlass.Uint8))
+                    mOPartBytes = cute.flatten(
+                        cute.recast_tensor(mOPart, cutlass.Uint8)
+                    )
                     part_base = (
                         Int64(q_row) * Int64(mOPart.stride[0])
                         + Int64(q_head) * Int64(mOPart.stride[1])
@@ -1320,12 +1487,16 @@ class RelativePrefillKernel:
                     for mma_d in cutlass.range_constexpr(8):
                         dim_low = mma_d * 16 + lane_pair_base
                         st_global_v2_f32(
-                            get_ptr_as_int64(mOPartBytes, part_base + Int64(dim_low * 4)),
+                            get_ptr_as_int64(
+                                mOPartBytes, part_base + Int64(dim_low * 4)
+                            ),
                             o_frag[mma_d, r0] * inv_d,
                             o_frag[mma_d, r1] * inv_d,
                         )
                         st_global_v2_f32(
-                            get_ptr_as_int64(mOPartBytes, part_base + Int64((dim_low + 8) * 4)),
+                            get_ptr_as_int64(
+                                mOPartBytes, part_base + Int64((dim_low + 8) * 4)
+                            ),
                             o_frag[mma_d, r4] * inv_d,
                             o_frag[mma_d, r5] * inv_d,
                         )
@@ -1334,10 +1505,14 @@ class RelativePrefillKernel:
                 else:
                     mGateBytes = cute.flatten(cute.recast_tensor(mGate, cutlass.Uint8))
                     mSinkBytes = cute.flatten(cute.recast_tensor(mSink, cutlass.Uint8))
-                    mGatedBytes = cute.flatten(cute.recast_tensor(mGated, cutlass.Uint8))
+                    mGatedBytes = cute.flatten(
+                        cute.recast_tensor(mGated, cutlass.Uint8)
+                    )
                     sink_sig = Float32(0.0)
                     if has_mass and d_star > Float32(0.0):
-                        sink_row = cutlass.select_(mSink.shape[0] > Int32(1), q_row, Int32(0))
+                        sink_row = cutlass.select_(
+                            mSink.shape[0] > Int32(1), q_row, Int32(0)
+                        )
                         s_u32 = ld_global_nc_u16_zext_u32(
                             get_ptr_as_int64(
                                 mSinkBytes,
@@ -1345,7 +1520,9 @@ class RelativePrefillKernel:
                                 + Int64(q_head) * Int64(2),
                             )
                         )
-                        sink_sig = _sigmoid_f32(lse_val - u32_as_f32(s_u32 << Uint32(16)))
+                        sink_sig = _sigmoid_f32(
+                            lse_val - u32_as_f32(s_u32 << Uint32(16))
+                        )
                     gate_row = (
                         Int64(q_row) * Int64(mGate.stride[0])
                         + Int64(q_head) * Int64(mGate.stride[1])
@@ -1361,18 +1538,40 @@ class RelativePrefillKernel:
                             get_ptr_as_int64(mGateBytes, gate_row + Int64(dim_low * 2))
                         )
                         g89 = ld_global_nc_u32(
-                            get_ptr_as_int64(mGateBytes, gate_row + Int64((dim_low + 8) * 2))
+                            get_ptr_as_int64(
+                                mGateBytes, gate_row + Int64((dim_low + 8) * 2)
+                            )
                         )
-                        y0 = (o_frag[mma_d, r0] * inv_d) * _sigmoid_f32(u32_as_f32(g01 << Uint32(16))) * sink_sig
-                        y1 = (o_frag[mma_d, r1] * inv_d) * _sigmoid_f32(u32_as_f32(g01 & top_mask)) * sink_sig
-                        y2 = (o_frag[mma_d, r4] * inv_d) * _sigmoid_f32(u32_as_f32(g89 << Uint32(16))) * sink_sig
-                        y3 = (o_frag[mma_d, r5] * inv_d) * _sigmoid_f32(u32_as_f32(g89 & top_mask)) * sink_sig
+                        y0 = (
+                            (o_frag[mma_d, r0] * inv_d)
+                            * _sigmoid_f32(u32_as_f32(g01 << Uint32(16)))
+                            * sink_sig
+                        )
+                        y1 = (
+                            (o_frag[mma_d, r1] * inv_d)
+                            * _sigmoid_f32(u32_as_f32(g01 & top_mask))
+                            * sink_sig
+                        )
+                        y2 = (
+                            (o_frag[mma_d, r4] * inv_d)
+                            * _sigmoid_f32(u32_as_f32(g89 << Uint32(16)))
+                            * sink_sig
+                        )
+                        y3 = (
+                            (o_frag[mma_d, r5] * inv_d)
+                            * _sigmoid_f32(u32_as_f32(g89 & top_mask))
+                            * sink_sig
+                        )
                         st_global_u32(
-                            get_ptr_as_int64(mGatedBytes, gated_row + Int64(dim_low * 2)),
+                            get_ptr_as_int64(
+                                mGatedBytes, gated_row + Int64(dim_low * 2)
+                            ),
                             pack_f32x2_to_bfloat2(y0, y1),
                         )
                         st_global_u32(
-                            get_ptr_as_int64(mGatedBytes, gated_row + Int64((dim_low + 8) * 2)),
+                            get_ptr_as_int64(
+                                mGatedBytes, gated_row + Int64((dim_low + 8) * 2)
+                            ),
                             pack_f32x2_to_bfloat2(y2, y3),
                         )
 
@@ -1408,8 +1607,12 @@ class RelativePrefillMergeKernel:
         stream: cuda.CUstream,
     ):
         total_cap = mGated.shape[0]
-        grid_x = (total_cap + Int32(self.warps_per_cta - 1)) // Int32(self.warps_per_cta)
-        self.kernel(mOPart, mLsePart, mLengths, mCuSeqlensQ, mGate, mSink, mGated).launch(
+        grid_x = (total_cap + Int32(self.warps_per_cta - 1)) // Int32(
+            self.warps_per_cta
+        )
+        self.kernel(
+            mOPart, mLsePart, mLengths, mCuSeqlensQ, mGate, mSink, mGated
+        ).launch(
             grid=(grid_x, self.num_q_heads, 1),
             block=[32, self.warps_per_cta, 1],
             stream=stream,
@@ -1438,7 +1641,10 @@ class RelativePrefillMergeKernel:
         mGatedBytes = cute.flatten(cute.recast_tensor(mGated, cutlass.Uint8))
         gated_ptr = get_ptr_as_int64(
             mGatedBytes,
-            (Int64(q_row) * Int64(mGated.stride[0]) + Int64(head) * Int64(mGated.stride[1]))
+            (
+                Int64(q_row) * Int64(mGated.stride[0])
+                + Int64(head) * Int64(mGated.stride[1])
+            )
             * Int64(2)
             + Int64(lane * 8),
         )
@@ -1484,7 +1690,9 @@ class RelativePrefillMergeKernel:
             lv_lane = mLsePart[q_row, head, lane]
         m_row = lv_lane
         for offset in cutlass.range_constexpr(5):
-            m_row = _max_nan_f32(m_row, cute.arch.shuffle_sync_bfly(m_row, offset=1 << offset))
+            m_row = _max_nan_f32(
+                m_row, cute.arch.shuffle_sync_bfly(m_row, offset=1 << offset)
+            )
         w_lane = Float32(0.0)
         if m_row != -Float32.inf and lv_lane != -Float32.inf:
             w_lane = _exp2_approx_ftz_f32((lv_lane - m_row) * log2_e)
@@ -1492,7 +1700,8 @@ class RelativePrefillMergeKernel:
 
         mOPartBytes = cute.flatten(cute.recast_tensor(mOPart, cutlass.Uint8))
         row_base = (
-            Int64(q_row) * Int64(mOPart.stride[0]) + Int64(head) * Int64(mOPart.stride[1])
+            Int64(q_row) * Int64(mOPart.stride[0])
+            + Int64(head) * Int64(mOPart.stride[1])
         ) * Int64(4) + Int64(lane * 16)
         split_stride_bytes = Int64(mOPart.stride[2]) * Int64(4)
         acc0 = Float32(0.0)
@@ -1504,7 +1713,9 @@ class RelativePrefillMergeKernel:
             while sp < active:
                 w = cute.arch.shuffle_sync(w_lane, sp)
                 o0, o1, o2, o3 = ld_global_v4_f32(
-                    get_ptr_as_int64(mOPartBytes, row_base + Int64(sp) * split_stride_bytes)
+                    get_ptr_as_int64(
+                        mOPartBytes, row_base + Int64(sp) * split_stride_bytes
+                    )
                 )
                 acc0 += w * o0
                 acc1 += w * o1
@@ -1522,14 +1733,18 @@ class RelativePrefillMergeKernel:
             s_u32 = ld_global_nc_u16_zext_u32(
                 get_ptr_as_int64(
                     mSinkBytes,
-                    Int64(sink_row) * Int64(mSink.stride[0]) * Int64(2) + Int64(head) * Int64(2),
+                    Int64(sink_row) * Int64(mSink.stride[0]) * Int64(2)
+                    + Int64(head) * Int64(2),
                 )
             )
             sink_sig = _sigmoid_f32(lse - u32_as_f32(s_u32 << Uint32(16)))
         mGateBytes = cute.flatten(cute.recast_tensor(mGate, cutlass.Uint8))
         gate_ptr = get_ptr_as_int64(
             mGateBytes,
-            (Int64(q_row) * Int64(mGate.stride[0]) + Int64(head) * Int64(mGate.stride[1]))
+            (
+                Int64(q_row) * Int64(mGate.stride[0])
+                + Int64(head) * Int64(mGate.stride[1])
+            )
             * Int64(2)
             + Int64(lane * 8),
         )

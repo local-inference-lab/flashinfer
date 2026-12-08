@@ -464,6 +464,7 @@ def prepare_paged_indexer_metadata(
     schedule_metadata: torch.Tensor | None = None,
     schedule_out: torch.Tensor | None = None,
     schedule_num_sms: int | None = None,
+    reserve_sms: int = 0,
     build_schedule: bool | None = None,
     validate_raw_lengths: bool = True,
     shared_page_table: bool = False,
@@ -526,6 +527,7 @@ def prepare_paged_indexer_metadata(
                 page_size,
                 schedule_num_sms,
                 out=schedule_out,
+                reserve_sms=reserve_sms,
             )
         else:
             _validate_schedule_metadata(
@@ -875,6 +877,8 @@ def index_topk_fp8(
             ctas_per_group=int(scratch.fused_ctas_per_group),
             merge_threshold=int(scratch.fused_merge_threshold),
             output_physical_slots=output_physical_slots,
+            reserve_sms=scratch.reserve_sms,
+            available_sms=scratch.active_sm_count or None,
             launcher=None if launchers is None else launchers["fused"],
         )
         return idx

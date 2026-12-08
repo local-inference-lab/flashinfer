@@ -76,6 +76,7 @@ class P8RuntimeOptions:
     debug_capture: bool = False
     compact_scale_storage: bool = False
     compact_input_storage: bool = False
+    csf_inline_scales: bool = False
 
     def __post_init__(self) -> None:
         for name, allowed in _OPTION_FIELD_TYPES.items():
@@ -109,7 +110,8 @@ def _allowed_types(annotation: object) -> tuple[type, ...]:
 
 
 _OPTION_FIELD_TYPES: dict[str, tuple[type, ...]] = {
-    name: _allowed_types(hint) for name, hint in get_type_hints(P8RuntimeOptions).items()
+    name: _allowed_types(hint)
+    for name, hint in get_type_hints(P8RuntimeOptions).items()
 }
 
 
@@ -120,7 +122,7 @@ GLM53_SERVING_OPTIONS = P8RuntimeOptions()
 #: releases: RP2 direct small-M decode (M<=16) with compact scale/input storage
 #: and grouped M32/M64 owners above M=16.
 GLM53_PER_EXPERT_SERVING_OPTIONS = replace(
-    P8RuntimeOptions(),
+    GLM53_SERVING_OPTIONS,
     compact_scale_storage=True,
     compact_input_storage=True,
 )

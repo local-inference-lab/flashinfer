@@ -205,13 +205,13 @@ def test_swapped_token_tile_live_replay(
 
 
 def test_unplanned_nvfp4_n320_workspace_and_plan_agree_on_separate_w13_halves():
-    """Unplanned dynamic NVFP4 planning agrees on tile_m=64 vs 32 for N=320."""
+    """Unplanned dynamic NVFP4 planning agrees on tile_m=32 (32-aligned) vs 64 (16-mod-32)."""
     pytest.importorskip("cutlass")
     from b12x.moe.fused_moe import _impl, _tuning
 
     # M=2048, E=512, topk=10 -> 40 routed rows/expert (in the [36, 96) M64 band):
-    # - standard modelopt weights (csf_inline_scales=False) use separate w13 halves -> tile_m=64
-    # - csf_inline_scales=True keeps combined halves -> tile_m=32
+    # - 32-aligned widths (N=320) run swapped FC1 on the joint scale plane -> tile_m=32
+    # - 16-mod-32 widths (N=336) use independently aligned halves -> tile_m=64
     unplanned = _tuning.MoeDecodeConfig(
         backend="dynamic",
         route_planner="internal",
@@ -219,56 +219,60 @@ def test_unplanned_nvfp4_n320_workspace_and_plan_agree_on_separate_w13_halves():
         dynamic_tile_m=None,
         dynamic_route_mode="grouped",
     )
-    for csf_inline, expected_tile_m in ((False, 64), (True, 32)):
-        weight_plan = _impl.plan_b12x_fp4_moe_weights(
-            quant_modes="nvfp4",
-            source_format="modelopt_nvfp4",
-            activation="silu",
-            params_dtype=torch.bfloat16,
-            num_experts=512,
-            hidden_size=2560,
-            intermediate_size=320,
-            csf_inline_scales=csf_inline,
-        )
-        tp_plan = _impl.plan_tp_moe_execution(
-            num_tokens=2048,
-            num_topk=10,
-            device=torch.device("cpu"),
-            weight_plan=weight_plan,
-            quant_mode="nvfp4",
-            decode_config=unplanned,
-        )
-        assert tp_plan.execution.tile_m == expected_tile_m
-        assert tp_plan.max_rows == _impl.align_up(20480, expected_tile_m)
+    for intermediate, expected_sep, expected_tile_m in (
+        (320, False, 32),
+        (336, True, 64),
+    ):
+        for csf_inline in (False, True):
+            weight_plan = _impl.plan_b12x_fp4_moe_weights(
+                quant_modes="nvfp4",
+                source_format="modelopt_nvfp4",
+                activation="silu",
+                params_dtype=torch.bfloat16,
+                num_experts=512,
+                hidden_size=2560,
+                intermediate_size=intermediate,
+                csf_inline_scales=csf_inline,
+            )
+            tp_plan = _impl.plan_tp_moe_execution(
+                num_tokens=2048,
+                num_topk=10,
+                device=torch.device("cpu"),
+                weight_plan=weight_plan,
+                quant_mode="nvfp4",
+                decode_config=unplanned,
+            )
+            assert tp_plan.execution.tile_m == expected_tile_m
+            assert tp_plan.max_rows == _impl.align_up(20480, expected_tile_m)
 
-        sep = _impl._nvfp4_uses_separate_w13_halves(
-            "nvfp4", "silu", 320, csf_inline_scales=csf_inline
-        )
-        assert sep is (not csf_inline)
-        ws_plan = _impl._plan_core_workspace(
-            implementation="dynamic",
-            quant_mode="nvfp4",
-            state_E=512,
-            weight_E=512,
-            routed_rows=20480,
-            max_rows=tp_plan.max_rows,
-            k=2560,
-            n=320,
-            num_topk=10,
-            device=torch.device("cpu"),
-            dtype=torch.bfloat16,
-            separate_w13_halves=sep,
-        )
-        assert ws_plan.dynamic_tile_m == expected_tile_m
-        assert ws_plan.dynamic_physical_tiles == tp_plan.dynamic_physical_tiles
-        assert ws_plan.dynamic_task_capacity == tp_plan.dynamic_task_capacity
+            sep = _impl._nvfp4_uses_separate_w13_halves(
+                "nvfp4", "silu", intermediate, csf_inline_scales=csf_inline
+            )
+            assert sep is expected_sep
+            ws_plan = _impl._plan_core_workspace(
+                implementation="dynamic",
+                quant_mode="nvfp4",
+                state_E=512,
+                weight_E=512,
+                routed_rows=20480,
+                max_rows=tp_plan.max_rows,
+                k=2560,
+                n=intermediate,
+                num_topk=10,
+                device=torch.device("cpu"),
+                dtype=torch.bfloat16,
+                separate_w13_halves=sep,
+            )
+            assert ws_plan.dynamic_tile_m == expected_tile_m
+            assert ws_plan.dynamic_physical_tiles == tp_plan.dynamic_physical_tiles
+            assert ws_plan.dynamic_task_capacity == tp_plan.dynamic_task_capacity
 
 
-def test_nvfp4_n320_separate_w13_halves_m64_parity():
-    """Default heuristic selects tile_m=64 for N=320 separate_w13_halves at >=36 rows/expert."""
+def test_nvfp4_n336_separate_w13_halves_m64_parity():
+    """Default heuristic selects tile_m=64 for 16-mod-32 separate_w13_halves at >=36 rows/expert."""
     device = require_b12x()
     # 80 * 2 = 160 routed rows across 4 experts = 40 routed rows/expert in [36, 96).
-    capacity, hidden, intermediate, num_experts, topk = 80, 512, 320, 4, 2
+    capacity, hidden, intermediate, num_experts, topk = 80, 512, 336, 4, 2
     weights = _make_nvfp4_weights(
         device,
         seed=829,
@@ -342,7 +346,7 @@ def test_nvfp4_n320_separate_w13_halves_m64_parity():
     with PreparationSession(
         device=device, autotune=False, compile_workers=0
     ) as session:
-        session.prepare((plan.request(name="n320-m64", prepare_call=call),))
+        session.prepare((plan.request(name="n336-m64", prepare_call=call),))
         assert plan.prepared.state.scratch.launch_plan.execution.tile_m == 64
         scratch = tuple(
             torch.empty(spec.shape, dtype=spec.dtype, device=device)
@@ -395,7 +399,7 @@ def test_nvfp4_n320_separate_w13_halves_m64_parity():
                 _assert_oracle(
                     output,
                     reference,
-                    context="N320-M64-separate-w13-halves",
+                    context="N336-M64-separate-w13-halves",
                     min_cos=0.9999,
                     max_normalized_rmse=0.015,
                 )

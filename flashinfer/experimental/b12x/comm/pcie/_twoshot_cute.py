@@ -30,7 +30,7 @@ from b12x._lib.intrinsics.memory import (
     st_global_v4_u32,
 )
 from b12x._lib.runtime_control import raise_if_kernel_resolution_frozen
-from b12x._lib.utils.device import current_cuda_stream
+from b12x._lib.utils.device import current_cuda_stream, require_min_compute_sms
 from b12x._lib.utils.pointers import make_ptr
 
 from ._cute_intrinsics import (
@@ -811,6 +811,12 @@ def get_twoshot_launcher(
         """Launch the compiled two-shot collective with runtime arguments."""
         if len(staging_addresses) != 8 or len(signal_addresses) != 8:
             raise ValueError("two-shot scalar pointer ABI requires eight peers")
+        launch_stream = current_cuda_stream()
+        require_min_compute_sms(
+            int(grid_x),
+            stream=launch_stream,
+            owner=f"PCIe twoshot.{operation}",
+        )
         raw_args = (
             make_ptr(
                 cutlass.Uint32,
@@ -856,7 +862,7 @@ def get_twoshot_launcher(
             rows_per_rank,
             row_elems,
             grid_x,
-            current_cuda_stream(),
+            launch_stream,
         )
         raw(*raw_args)
 

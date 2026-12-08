@@ -19,6 +19,7 @@ import torch
 from cutlass.cutlass_dsl import Int32, Int64, Uint32, Uint64
 
 from b12x._lib.compiler import KernelCompileSpec, compile as b12x_compile
+from b12x._lib.device_constants import allocate_constant
 from b12x._lib.program_cache import program_cache
 from b12x._lib.runtime_control import raise_if_kernel_resolution_frozen
 from b12x._lib.utils.device import current_cuda_stream
@@ -368,8 +369,8 @@ class Mxfp4CsfDecoder:
                 for ids64 in (False, True)
             ),
             tuple(compile_csf_active_experts(ids64) for ids64 in (False, True)),
-            torch.empty(
-                first.num_experts, dtype=torch.int32, device=first.bases.device
+            allocate_constant(
+                (first.num_experts,), dtype=torch.int32, device=first.bases.device
             ),
         )
 

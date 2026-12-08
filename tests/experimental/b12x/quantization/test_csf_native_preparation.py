@@ -110,7 +110,10 @@ def test_nvfp4_packed_conversion_matches_native_preparation(factor, rotation, co
 def test_mxfp4_clamp_and_swizzle_match_native_preparation(
     destination, rows, columns, group_rows, rotate
 ):
-    from b12x.moe._shared.kernels.w4a16.prepare import _pack_e8m0_k32_scales
+    from b12x.moe._shared.kernels.w4a16.prepare import (
+        _E8M0_K32_BF16_MAX_SCALE_BYTE,
+        _pack_e8m0_k32_scales,
+    )
     from b12x.moe.fused_moe._impl import (
         _e8m0_scale_to_w4a8_n64_sfb_inplace,
         _e8m0_scale_to_w4a8_sfb_inplace,
@@ -122,7 +125,8 @@ def test_mxfp4_clamp_and_swizzle_match_native_preparation(
     )
     grid = logical_grid(swizzled, rows, columns).to(device)
     rotation = rows // 2 if rotate else 0
-    table = np.minimum(np.arange(256), 247).astype(np.uint8)
+    clamp = _E8M0_K32_BF16_MAX_SCALE_BYTE if destination == 1 else 247
+    table = np.minimum(np.arange(256), clamp).astype(np.uint8)
     converted = convert_sources(sources, table, rotation)
     if destination == 1:
         reference = _pack_e8m0_k32_scales(

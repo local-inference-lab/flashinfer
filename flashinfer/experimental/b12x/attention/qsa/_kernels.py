@@ -891,10 +891,13 @@ def _remap_topk_group_ids_kernel(
     BLOCK_K: tl.constexpr,
 ):
     row = tl.program_id(0)
+    merge_len = tl.load(merge_lengths + row)
+    if merge_len < 0:
+        return
     columns = tl.arange(0, BLOCK_K)
     eligible = tl.load(eligible_counts + row)
     carry_count = tl.minimum(tl.minimum(eligible, GROUP_OFFSET), GROUP_BUDGET)
-    output_count = tl.minimum(tl.load(merge_lengths + row), GROUP_BUDGET)
+    output_count = tl.minimum(merge_len, GROUP_BUDGET)
     local = tl.load(
         local_ids + row * GROUP_BUDGET + columns,
         mask=columns < GROUP_BUDGET,

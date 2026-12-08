@@ -1364,20 +1364,31 @@ def _scale_is_exact_ue8m0(scale: torch.Tensor) -> bool:
     """True if `scale` is already an exact UE8M0 scale (no re-quant needed).
 
     UE8M0-typed tensors (`float8_e8m0fnu`/`uint8`) qualify by construction. A
-    floating-point tensor qualifies only if every entry is a positive power of
-    two (zero mantissa) — e.g. a previously-UE8M0 scale widened to fp32. Genuine
-    checkpoint scales (`weight_scale_inv = block_amax / 448`) are not powers of
-    two and fail this test, so they get re-quantized. Runs once at weight load.
+    floating-point tensor qualifies only if every entry is an exact finite UE8M0
+    power of two in `[2**-127, 2**127]` (UE8M0 bytes `0..254`, including the
+    FP32 subnormal minimum `2**-127` and excluding `+inf`, NaN, zero, and
+    negative values). Genuine checkpoint scales (`weight_scale_inv =
+    block_amax / 448`) fail this test and get re-quantized. Runs once at weight
+    load.
     """
 
     if scale.dtype in (torch.uint8, torch.float8_e8m0fnu):
         return True
     if not scale.is_floating_point():
         return False
-    bits = scale.detach().to(torch.float32).view(torch.int32)
+    detached = scale.detach()
+    scale_f32 = detached.to(torch.float32).contiguous()
+    if detached.dtype == torch.float64 and not bool(
+        torch.equal(scale_f32.to(torch.float64), detached)
+    ):
+        return False
+    bits = scale_f32.view(torch.int32)
+    sign = bits < 0
+    exponent = (bits >> 23) & 0xFF
     mantissa = bits & 0x7FFFFF
-    positive = scale.detach().to(torch.float32) > 0
-    return bool(torch.all(positive & (mantissa == 0)).item())
+    is_normal_ue8m0 = (~sign) & (exponent >= 1) & (exponent <= 254) & (mantissa == 0)
+    is_min_ue8m0 = bits == 0x00400000
+    return bool(torch.all(is_normal_ue8m0 | is_min_ue8m0).item())
 
 
 def _requantize_block_fp8_to_ue8m0(
@@ -1502,10 +1513,12 @@ def pack_fp8_block_scaled_weight_mxfp8(
     if k % 64 != 0:
         _check_mxfp8_k(k)
     block_size = tuple(block_size)
-    if block_size not in ((128, 128), (32, 32)):
+    if block_size not in ((128, 128), (32, 32), (1, 32)):
         raise ValueError(f"unsupported FP8 weight block_size {block_size}")
-    if block_size == (32, 32) and not _scale_is_exact_ue8m0(scale):
-        raise ValueError("32x32 weight scales must be exact UE8M0")
+    if block_size in ((32, 32), (1, 32)) and not _scale_is_exact_ue8m0(scale):
+        raise ValueError(
+            f"{block_size[0]}x{block_size[1]} weight scales must be exact UE8M0"
+        )
 
     # Arbitrary fp32 checkpoint scales (e.g. DeepSeek `weight_scale_inv`) are not
     # powers of two; re-quantize onto exact UE8M0 instead of rounding the scale

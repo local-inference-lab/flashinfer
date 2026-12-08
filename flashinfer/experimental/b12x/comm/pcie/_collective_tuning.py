@@ -37,6 +37,39 @@ ISLAND_VARIANTS = {
     "island_allpush_rsag": (True, True, False, True),
 }
 
+_PAYLOAD_READY_TRANSPORTS = frozenset(
+    (
+        "remote_push_full",
+        "remote_push_rsag",
+        "tp8_island2_oneshot",
+        "tp8_island2_rsag",
+        "tp8_topo224_rsag",
+    )
+)
+_PLAIN_STAGED_TRANSPORTS = (
+    frozenset(
+        (
+            "pull",
+            "tp2_remote_push",
+            "tp2_remote_push_simple",
+            "remote_push_ll",
+            "remote_push_simple",
+        )
+    )
+    | _PAYLOAD_READY_TRANSPORTS
+)
+
+
+def _payload_ready_max_blocks(name: str, setup: dict) -> int:
+    from .pcie_oneshot import _MAX_BLOCKS
+
+    if name in _PAYLOAD_READY_TRANSPORTS:
+        return max(
+            _MAX_BLOCKS,
+            int(setup.get("payload_ready_max_blocks", _MAX_BLOCKS)),
+        )
+    return _MAX_BLOCKS
+
 
 @dataclass(frozen=True, kw_only=True)
 class CollectiveConfig:
@@ -109,6 +142,7 @@ def _configs(query, device=None):
             "dcp_phased_push",
             "dcp_ring",
             "dcp_switch_push",
+            "dcp_topo224_push",
             "dcp_recursive",
             "dcp_recursive_ready",
             "dcp_recursive_outer_first",
@@ -131,8 +165,8 @@ def _configs(query, device=None):
                 counts = (128,)
             else:
                 counts = (128, 256, 512)
-            is_dcp8_pix = (
-                name == "dcp_recursive_pix_last"
+            is_dcp8_selected = (
+                name in ("dcp_recursive_pix_last", "dcp_topo224_push")
                 and query.world_size == 8
                 and not payload["setup"].get("blocks_override", 0)
             )
@@ -141,9 +175,9 @@ def _configs(query, device=None):
                 and query.world_size == 16
                 and int(call.get("block_limit", 8)) == 16
             )
-            phys_blocks = 16 if (is_dcp8_pix or is_tp16_ring16) else 8
+            phys_blocks = 16 if (is_dcp8_selected or is_tp16_ring16) else 8
             active_choices = (
-                (8, 16) if is_dcp8_pix else ((16,) if is_tp16_ring16 else (8,))
+                (8, 16) if is_dcp8_selected else ((16,) if is_tp16_ring16 else (8,))
             )
             for active in active_choices:
                 for count in counts:
@@ -161,25 +195,11 @@ def _configs(query, device=None):
             and query.operation == "all_reduce"
             and call.get("stage_input")
             and call.get("dtype") in ("float16", "bfloat16")
-            and name
-            in (
-                "pull",
-                "tp2_remote_push",
-                "tp2_remote_push_simple",
-                "remote_push_ll",
-                "remote_push_simple",
-                "remote_push_full",
-                "remote_push_rsag",
-            )
+            and name in _PLAIN_STAGED_TRANSPORTS
         ):
             from .pcie_oneshot import _MAX_BLOCKS
 
-            max_blocks = _MAX_BLOCKS
-            if name in ("remote_push_full", "remote_push_rsag"):
-                max_blocks = max(
-                    _MAX_BLOCKS,
-                    int(payload["setup"].get("payload_ready_max_blocks", _MAX_BLOCKS)),
-                )
+            max_blocks = _payload_ready_max_blocks(name, payload["setup"])
             base_grids = (1, 2, 4, 8, 16, 32, _MAX_BLOCKS)
             if max_blocks > _MAX_BLOCKS:
                 base_grids = (*base_grids, max_blocks)
@@ -195,6 +215,7 @@ def _configs(query, device=None):
                     )
         elif name == "dcp_word":
             from math import prod
+            from ._word_exchange import MAX_BLOCKS as _WORD_MAX_BLOCKS
 
             element_bytes = 1 if call["dtype"] == "torch.float8_e4m3fn" else 2
             chunks = (prod(call["shape"]) * element_bytes // 4 + 63) // 64
@@ -209,7 +230,9 @@ def _configs(query, device=None):
                 grids = (
                     (blocks,)
                     if setup.get("blocks_override", 0)
-                    else sorted({1, (chunks + warps - 1) // warps})
+                    else sorted(
+                        {1, min(_WORD_MAX_BLOCKS, (chunks + warps - 1) // warps)}
+                    )
                 )
                 for count_blocks in grids:
                     yield CollectiveConfig(
@@ -257,31 +280,12 @@ def _configs(query, device=None):
 
 def _efficient_plain_grid(query, value):
     name = value["implementation"]
-    if query.operation != "all_reduce" or name not in (
-        "pull",
-        "tp2_remote_push",
-        "tp2_remote_push_simple",
-        "remote_push_ll",
-        "remote_push_simple",
-        "remote_push_full",
-        "remote_push_rsag",
-    ):
+    if query.operation != "all_reduce" or name not in _PLAIN_STAGED_TRANSPORTS:
         return True
     call = query.alternatives[name]["call"]
     if not call.get("stage_input") or call.get("dtype") not in ("float16", "bfloat16"):
         return True
-    from .pcie_oneshot import _MAX_BLOCKS
-
-    max_blocks = _MAX_BLOCKS
-    if name in ("remote_push_full", "remote_push_rsag"):
-        max_blocks = max(
-            _MAX_BLOCKS,
-            int(
-                query.alternatives[name]["setup"].get(
-                    "payload_ready_max_blocks", _MAX_BLOCKS
-                )
-            ),
-        )
+    max_blocks = _payload_ready_max_blocks(name, query.alternatives[name]["setup"])
     # Retain maximum grids at every thread count even for arbitrarily large payloads.
     if value["blocks"] == max_blocks:
         return True
@@ -406,6 +410,7 @@ def _validate_query(query, device):
             "dcp_phased_push",
             "dcp_ring",
             "dcp_switch_push",
+            "dcp_topo224_push",
             "dcp_recursive",
             "dcp_recursive_ready",
             "dcp_recursive_outer_first",
@@ -422,11 +427,13 @@ def _validate_query(query, device):
             )
             or (name == "dcp_recursive_outer_first" and query.world_size != 16)
             or (name == "dcp_switch_push" and query.world_size != 4)
+            or (name == "dcp_topo224_push" and query.world_size != 8)
             or not native.surface.endswith(".all_gather_heads")
             or native.call.get("gather_transport")
             != {
                 "dcp_ring": "selected_ring",
                 "dcp_switch_push": "selected_switch_push",
+                "dcp_topo224_push": "selected_topo224_push",
                 "dcp_recursive": "selected_recursive",
                 "dcp_recursive_ready": "selected_recursive_ready",
                 "dcp_recursive_outer_first": "selected_recursive_outer_first",
@@ -604,7 +611,7 @@ def _bucket(query):
 TUNING = TuningContract(
     component_id="comm.pcie",
     query_schema_version=8,
-    candidate_contract_version=14,
+    candidate_contract_version=15,
     config_schema_version=2,
     query_fields=frozenset(
         ("operation", "world_size", "rank", "alternatives", "default", "inplace")
@@ -680,6 +687,7 @@ def plan(
             "dcp_phased_push",
             "dcp_ring",
             "dcp_switch_push",
+            "dcp_topo224_push",
             "dcp_island",
             "dcp_island_pipe",
             "dcp_recursive",
@@ -770,6 +778,8 @@ def oneshot_alternatives(query, runtime):
             <= int(query.setup["eager_storage_shards"]) * capacity
         ):
             modes += ["remote_push_full", "remote_push_rsag"]
+            if query.world_size == 8:
+                modes += ["tp8_island2_oneshot", "tp8_island2_rsag", "tp8_topo224_rsag"]
     elif query.world_size == 4:
         modes += ["stage_remote_push"]
         # The payload-ready fused specialization uses an isolated incoming region.
@@ -786,7 +796,7 @@ def oneshot_alternatives(query, runtime):
             "remote_push_simple",
         ):
             call.update(threads=128, blocks=min(36, -(-call["size_packs"] // 128)))
-        if field == "transport" and mode in ("remote_push_full", "remote_push_rsag"):
+        if field == "transport" and mode in _PAYLOAD_READY_TRANSPORTS:
             call.update(threads=256, blocks=16)
         if mode not in alternatives:
             alternatives[mode] = (replace(query, call=FrozenMapping(call)), runtime)

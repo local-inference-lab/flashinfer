@@ -34,10 +34,12 @@ def _rank(rank, world, folder, dtype_name):
         world_size=world,
         timeout=timedelta(minutes=3),
     )
+    wide_rows = 256 if world == 8 else 128
+    wide_blocks = 64 if world == 8 else 32
     runtime = pcie.DcpAllToAll.from_exchange_group(
         exchange_group=dist.group.WORLD,
         device=device,
-        max_batch_size=128,
+        max_batch_size=wide_rows,
         total_heads=world,
         head_dim=64,
         stream_affine=False,
@@ -55,9 +57,9 @@ def _rank(rank, world, folder, dtype_name):
     try:
         for label, rows, threads, blocks in (
             ("small", 1, 32, 1),
-            ("wide", 128, 64, 32),
+            ("wide", wide_rows, 64, wide_blocks),
             ("grouped", 8, 128, 1),
-            ("strided", 128, 32, 1),
+            ("strided", wide_rows, 32, 1),
             ("barrier", 8, 128, 16),
         ):
             source = torch.zeros((rows, 1, 64), dtype=dtype, device=device)
@@ -256,7 +258,7 @@ def _rank(rank, world, folder, dtype_name):
         dist.destroy_process_group()
 
 
-@pytest.mark.parametrize("world", [2, 4])
+@pytest.mark.parametrize("world", [2, 4, 8])
 @pytest.mark.parametrize("dtype_name", ["bfloat16", "float16", "float8_e4m3fn"])
 def test_word_exchange_replay_and_counter_lifetimes(world, dtype_name):
     if torch.cuda.device_count() < world:

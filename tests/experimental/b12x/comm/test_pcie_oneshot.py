@@ -262,10 +262,12 @@ def test_parse_pcie_oneshot_max_size_accepts_auto_and_suffixes():
 def test_full_grid_residency_accepts_device_with_enough_visible_sms(
     monkeypatch,
 ):
+    from b12x.comm.pcie import pcie_oneshot as pcie_oneshot_mod
+
     monkeypatch.setattr(
-        torch.cuda,
-        "get_device_properties",
-        lambda device: SimpleNamespace(multi_processor_count=84),
+        pcie_oneshot_mod,
+        "get_visible_sm_count",
+        lambda device: 84,
     )
 
     _require_full_grid_residency(

@@ -20,7 +20,12 @@ from b12x._lib.compile_plan import attach_programs
 from b12x._lib.compiler import KernelCompileSpec, compile as b12x_compile
 from b12x._lib.intrinsics.memory import ld_global_v4_u32, st_global_v4_u32
 from b12x._lib.program_cache import program_cache
-from b12x._lib.utils.device import cuda_stream_from_int_or_current, cuda_stream_to_int, current_cuda_stream
+from b12x._lib.utils.device import (
+    cuda_stream_from_int_or_current,
+    cuda_stream_to_int,
+    current_cuda_stream,
+    require_min_compute_sms,
+)
 from b12x._lib.utils.pointers import make_ptr
 from ._cute_intrinsics import pack_f32x2_to_bf16x2, unpack_bf16x2
 from ._island_rs_cute import (
@@ -815,6 +820,12 @@ def get_island_mix7168_launcher(
         blocks,
         stream=None,
     ):
+        launch_stream = cuda_stream_from_int_or_current(cuda_stream_to_int(stream))
+        require_min_compute_sms(
+            int(blocks),
+            stream=launch_stream,
+            owner="PCIe island_v4_mix7168",
+        )
         raw(
             *(
                 make_ptr(
@@ -882,7 +893,7 @@ def get_island_mix7168_launcher(
             Float32(float(eps)),
             Float32(float(output_eps)),
             int(blocks),
-            cuda_stream_from_int_or_current(cuda_stream_to_int(stream)),
+            launch_stream,
         )
 
     return attach_programs(run, raw)

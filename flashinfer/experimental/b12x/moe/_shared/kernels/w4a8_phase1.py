@@ -222,10 +222,15 @@ class W4A8MaterializedPhase1Kernel:
                 if trellis_bits is not None
                 else None
             )
-        if rate is not None and rate != TRELLIS_RATE_P25 and rate.symbol_bits not in (
-            2,
-            3,
-            4,
+        if (
+            rate is not None
+            and rate != TRELLIS_RATE_P25
+            and rate.symbol_bits
+            not in (
+                2,
+                3,
+                4,
+            )
         ):
             raise ValueError(
                 f"materialized FC1 trellis rate must be K2, K3, K4 or p25; got {rate}"
@@ -237,13 +242,15 @@ class W4A8MaterializedPhase1Kernel:
         )
         self.trellis_tile_u32 = 0 if rate is None else rate.tile_u32
         self.b_payload_bytes = (
-            self.tile_n * self.tile_k // 2
-            if rate is None
-            else 128 * rate.tile_u32
+            self.tile_n * self.tile_k // 2 if rate is None else 128 * rate.tile_u32
         )
-        # Compact 1-bit inline CSF uses a 256 B aligned slot, which fits inside both
-        # 256 B (tile_n=64) and 512 B (tile_n=128) SFB stage buffers.
-        self.sfb_bytes = (self.tile_n // 8) * 8 * 4
+        # Compact 1-bit inline CSF uses a 256 B aligned slot for non-trellis tile_n=64;
+        # trellis kernels still reserve 512 B for 128-row inline CSF expansion.
+        self.sfb_bytes = (
+            512
+            if (self.tile_n == 64 and rate is not None)
+            else (self.tile_n // 8) * 8 * 4
+        )
         self.a_offset = 0
         self.sfa_offset = self.a_offset + self.a_payload_bytes
         self.gate_b_offset = self.sfa_offset + self.a_scale_bytes
@@ -1088,9 +1095,7 @@ class W4A8MaterializedPhase1Kernel:
             if cutlass.const_expr(self.trellis_operands_per_symbol == 2):
                 tr_ia, tr_ib, tr_s2 = trellis128_pair_lane_geom(lane, 0, 4)
             else:
-                tr_ia, tr_ib, tr_s2 = _w4a8_trellis_lane_geom(
-                    lane, self.trellis_bits
-                )
+                tr_ia, tr_ib, tr_s2 = _w4a8_trellis_lane_geom(lane, self.trellis_bits)
             trellis_lut_addr = Int64(smem_base + Int32(self.trellis_lut_offset))
             if cutlass.const_expr(self.trellis_direct_lut):
                 trellis_lut_addr = trellis_lut.iterator.toint()
