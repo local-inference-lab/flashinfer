@@ -307,8 +307,10 @@ def test_v41_heterogeneous_attention_replay_and_live_rows(
                 key_scales,
                 torch.cat((swa_valid, main_valid), dim=1),
                 _SM_SCALE,
-                qk_fp8=mode == "decode",
-                round_split_outputs=mode == "decode",
+                qk_fp8=mode == "decode" and not plan.selection.config.single_pass,
+                round_split_outputs=(
+                    mode == "decode" and not plan.selection.config.single_pass
+                ),
             )
         tolerance = 0.008 if fp8 else 0.035
         torch.testing.assert_close(actual, expected, atol=tolerance, rtol=tolerance)
@@ -1997,3 +1999,456 @@ def test_v41_bf16_decode_ragged_heads_single_launch_matches_split_groups(
         assert torch.equal(out_ragged.view(torch.uint16), expected_out.view(torch.uint16))
     finally:
         graph.reset()
+
+
+@pytest.mark.parametrize(
+    ("heads", "groups", "hpg", "swa_w", "idx_w", "pos_dtype", "cs_dtype"),
+    [
+        (64, 8, 8, 97, 211, torch.int64, torch.float32),
+        (64, 8, 8, 128, 0, torch.int32, torch.bfloat16),
+        (64, 1, 64, 64, 128, torch.int64, torch.float32),
+        (24, 3, 8, 64, 128, torch.int64, torch.float32),
+    ],
+)
+def test_dsv41_bf16_prefill_fused_mxfp8_wo_bit_exact(
+    heads: int,
+    groups: int,
+    hpg: int,
+    swa_w: int,
+    idx_w: int,
+    pos_dtype: torch.dtype,
+    cs_dtype: torch.dtype,
+) -> None:
+    """Fused inv-RoPE MXFP8 WO epilogue matches unfused MLA + quant bit-for-bit."""
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required")
+    from b12x.attention._shared.mla.compressed_reference import (
+        pack_deepseek_v41_cache_reference,
+    )
+    from b12x.attention._shared.mla.prefill import run_unified_prefill
+    from b12x.attention._shared.mla.traits import (
+        ComputeMode,
+        ModelType,
+        ScaleFormat,
+        make_unified_traits,
+    )
+    from b12x.gemm._shared.wo_mxfp8 import (
+        empty_mxfp8_rows_for_dense_gemm,
+        quantize_wo_a_input_inv_rope_mxfp8,
+    )
+
+    device = torch.device("cuda")
+    rows = 130
+    page_size = 64
+    gen = torch.Generator(device=device).manual_seed(4190 + heads + idx_w)
+    traits = make_unified_traits(
+        ModelType.DSV41, ComputeMode.BF16, ScaleFormat.NVFP4_E4M3, fp8_rope=False
+    )
+
+    n_swa = max(((swa_w + page_size - 1) // page_size) * page_size, 128)
+    swa_kv = (torch.randn((n_swa, 512), device=device, generator=gen) * 0.25).bfloat16()
+    swa_cache = pack_deepseek_v41_cache_reference(
+        swa_kv, page_size=page_size, cache_kind="swa"
+    )
+    swa_indices = (
+        torch.arange(swa_w, device=device, dtype=torch.int32)
+        .unsqueeze(0)
+        .expand(rows, -1)
+        .contiguous()
+    )
+    swa_lengths = torch.full((rows,), swa_w, device=device, dtype=torch.int32)
+    swa_lengths[0] = 0
+    swa_lengths[1] = min(17, swa_w)
+
+    extra_kwargs = {}
+    if idx_w > 0:
+        n_idx = max(((idx_w + page_size - 1) // page_size) * page_size, 128)
+        idx_kv = (
+            torch.randn((n_idx, 512), device=device, generator=gen) * 0.25
+        ).bfloat16()
+        idx_cache = pack_deepseek_v41_cache_reference(
+            idx_kv, page_size=page_size, cache_kind="indexed"
+        )
+        idx_indices = (
+            torch.arange(idx_w, device=device, dtype=torch.int32)
+            .unsqueeze(0)
+            .expand(rows, -1)
+            .contiguous()
+        )
+        idx_lengths = torch.full((rows,), idx_w, device=device, dtype=torch.int32)
+        idx_lengths[0] = 0
+        idx_lengths[1] = min(37, idx_w)
+        extra_kwargs = dict(
+            extra_kv_cache=idx_cache,
+            extra_indices=idx_indices,
+            extra_topk_length=idx_lengths,
+            extra_page_block_size=page_size,
+        )
+
+    q = (
+        torch.randn((rows, heads, 512), device=device, generator=gen) * 0.25
+    ).bfloat16()
+    sink = (
+        torch.randn((heads,), device=device, dtype=torch.float32, generator=gen) * 0.1
+    )
+    positions = torch.arange(rows, device=device, dtype=pos_dtype)
+    cos_sin = torch.randn(
+        (rows + 16, 64), device=device, dtype=torch.float32, generator=gen
+    ).to(cs_dtype)
+
+    out_ref = torch.empty_like(q)
+    lse_ref = torch.empty((rows, heads), dtype=torch.float32, device=device)
+    run_unified_prefill(
+        q=q,
+        kv_cache=swa_cache,
+        topk_indices=swa_indices,
+        sm_scale=_SM_SCALE,
+        page_block_size=page_size,
+        topk_length=swa_lengths,
+        attn_sink=sink,
+        output=out_ref,
+        lse_out=lse_ref,
+        traits_override=traits,
+        mg_enabled=True,
+        **extra_kwargs,
+    )
+    gw = hpg * 512
+    xq_ref = empty_mxfp8_rows_for_dense_gemm(rows, gw, num_groups=groups, device=device)
+    quantize_wo_a_input_inv_rope_mxfp8(
+        out_ref,
+        positions,
+        cos_sin,
+        groups=groups,
+        heads_per_group=hpg,
+        nope_dim=448,
+        rope_dim=64,
+        out=xq_ref,
+    )
+
+    xq_fused = empty_mxfp8_rows_for_dense_gemm(
+        rows, gw, num_groups=groups, device=device
+    )
+    lse_fused = torch.empty((rows, heads), dtype=torch.float32, device=device)
+    ret_out, ret_lse = run_unified_prefill(
+        q=q,
+        kv_cache=swa_cache,
+        topk_indices=swa_indices,
+        sm_scale=_SM_SCALE,
+        page_block_size=page_size,
+        topk_length=swa_lengths,
+        attn_sink=sink,
+        lse_out=lse_fused,
+        traits_override=traits,
+        mg_enabled=True,
+        mxfp8_wo_out=xq_fused,
+        positions=positions,
+        cos_sin_cache=cos_sin,
+        mxfp8_heads_per_group=hpg,
+        **extra_kwargs,
+    )
+    torch.cuda.synchronize(device)
+
+    assert ret_out is xq_fused
+    assert ret_lse is lse_fused
+    assert not torch.isnan(lse_fused).any()
+    assert torch.equal(
+        xq_fused.values.view(torch.uint8), xq_ref.values.view(torch.uint8)
+    )
+    assert torch.equal(
+        xq_fused.scale_rows.view(torch.uint8), xq_ref.scale_rows.view(torch.uint8)
+    )
+    assert torch.equal(
+        xq_fused.scale_mma.view(torch.uint8), xq_ref.scale_mma.view(torch.uint8)
+    )
+    assert torch.equal(lse_fused.view(torch.uint32), lse_ref.view(torch.uint32))
+
+
+@pytest.mark.parametrize("cs_dtype", [torch.float32, torch.bfloat16])
+def test_dsv41_bf16_prefill_fused_mxfp8_wo_column_sliced_cos_sin(
+    cs_dtype: torch.dtype,
+) -> None:
+    """Column-sliced cos_sin_cache with storage_offset > 0 works bit-for-bit."""
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required")
+    from b12x.attention._shared.mla.compressed_reference import (
+        pack_deepseek_v41_cache_reference,
+    )
+    from b12x.attention._shared.mla.prefill import run_unified_prefill
+    from b12x.attention._shared.mla.traits import (
+        ComputeMode,
+        ModelType,
+        ScaleFormat,
+        make_unified_traits,
+    )
+    from b12x.gemm._shared.wo_mxfp8 import (
+        empty_mxfp8_rows_for_dense_gemm,
+        quantize_wo_a_input_inv_rope_mxfp8,
+    )
+
+    device = torch.device("cuda")
+    rows, heads, groups, hpg, page_size = 64, 64, 8, 8, 64
+    gen = torch.Generator(device=device).manual_seed(4211)
+    traits = make_unified_traits(
+        ModelType.DSV41, ComputeMode.BF16, ScaleFormat.NVFP4_E4M3, fp8_rope=False
+    )
+    swa_kv = (torch.randn((128, 512), device=device, generator=gen) * 0.25).bfloat16()
+    swa_cache = pack_deepseek_v41_cache_reference(
+        swa_kv, page_size=page_size, cache_kind="swa"
+    )
+    swa_indices = (
+        torch.arange(64, device=device, dtype=torch.int32)
+        .unsqueeze(0)
+        .expand(rows, -1)
+        .contiguous()
+    )
+    swa_lengths = torch.full((rows,), 64, device=device, dtype=torch.int32)
+    q = (
+        torch.randn((rows, heads, 512), device=device, generator=gen) * 0.25
+    ).bfloat16()
+    sink = torch.zeros((heads,), device=device, dtype=torch.float32)
+    positions = torch.arange(rows, device=device, dtype=torch.int64)
+    # Column-sliced table with storage_offset=64 and stride=(128, 1).
+    full_table = torch.randn(
+        (rows, 128), device=device, dtype=torch.float32, generator=gen
+    ).to(cs_dtype)
+    cos_sin_slice = full_table[:, 64:128]
+    assert cos_sin_slice.storage_offset() == 64
+    assert cos_sin_slice.stride() == (128, 1)
+
+    out_ref = torch.empty_like(q)
+    lse_ref = torch.empty((rows, heads), dtype=torch.float32, device=device)
+    run_unified_prefill(
+        q=q,
+        kv_cache=swa_cache,
+        topk_indices=swa_indices,
+        sm_scale=_SM_SCALE,
+        page_block_size=page_size,
+        topk_length=swa_lengths,
+        attn_sink=sink,
+        output=out_ref,
+        lse_out=lse_ref,
+        traits_override=traits,
+        mg_enabled=True,
+    )
+    gw = hpg * 512
+    xq_ref = empty_mxfp8_rows_for_dense_gemm(rows, gw, num_groups=groups, device=device)
+    quantize_wo_a_input_inv_rope_mxfp8(
+        out_ref,
+        positions,
+        cos_sin_slice.contiguous(),
+        groups=groups,
+        heads_per_group=hpg,
+        nope_dim=448,
+        rope_dim=64,
+        out=xq_ref,
+    )
+
+    xq_fused = empty_mxfp8_rows_for_dense_gemm(
+        rows, gw, num_groups=groups, device=device
+    )
+    lse_fused = torch.empty((rows, heads), dtype=torch.float32, device=device)
+    run_unified_prefill(
+        q=q,
+        kv_cache=swa_cache,
+        topk_indices=swa_indices,
+        sm_scale=_SM_SCALE,
+        page_block_size=page_size,
+        topk_length=swa_lengths,
+        attn_sink=sink,
+        lse_out=lse_fused,
+        traits_override=traits,
+        mg_enabled=True,
+        mxfp8_wo_out=xq_fused,
+        positions=positions,
+        cos_sin_cache=cos_sin_slice,
+        mxfp8_heads_per_group=hpg,
+    )
+    torch.cuda.synchronize(device)
+    assert torch.equal(
+        xq_fused.values.view(torch.uint8), xq_ref.values.view(torch.uint8)
+    )
+    assert torch.equal(
+        xq_fused.scale_rows.view(torch.uint8), xq_ref.scale_rows.view(torch.uint8)
+    )
+    assert torch.equal(
+        xq_fused.scale_mma.view(torch.uint8), xq_ref.scale_mma.view(torch.uint8)
+    )
+    assert torch.equal(lse_fused.view(torch.uint32), lse_ref.view(torch.uint32))
+
+
+def test_dsv41_bf16_prefill_fused_mxfp8_wo_validation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Validate device, dtype, alignment, rank, model-type, output exclusivity, and spec keys."""
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required")
+    import json
+    from types import SimpleNamespace
+
+    from b12x.attention._shared.mla import prefill_mg
+    from b12x.attention._shared.mla.compressed_reference import (
+        pack_deepseek_v41_cache_reference,
+    )
+    from b12x.attention._shared.mla.prefill import run_unified_prefill
+    from b12x.attention._shared.mla.traits import (
+        ComputeMode,
+        ModelType,
+        ScaleFormat,
+        make_unified_traits,
+    )
+    from b12x.gemm._shared.wo_mxfp8 import empty_mxfp8_rows_for_dense_gemm
+
+    device = torch.device("cuda")
+    rows, heads, groups, hpg, page_size = 16, 64, 8, 8, 64
+    gw = hpg * 512
+    traits = make_unified_traits(
+        ModelType.DSV41, ComputeMode.BF16, ScaleFormat.NVFP4_E4M3, fp8_rope=False
+    )
+    swa_kv = torch.zeros((64, 512), device=device, dtype=torch.bfloat16)
+    swa_cache = pack_deepseek_v41_cache_reference(
+        swa_kv, page_size=page_size, cache_kind="swa"
+    )
+    swa_indices = torch.zeros((rows, 64), device=device, dtype=torch.int32)
+    swa_lengths = torch.full((rows,), 64, device=device, dtype=torch.int32)
+    q = torch.zeros((rows, heads, 512), device=device, dtype=torch.bfloat16)
+    positions = torch.arange(rows, device=device, dtype=torch.int64)
+    cos_sin = torch.zeros((rows, 64), device=device, dtype=torch.float32)
+    xq = empty_mxfp8_rows_for_dense_gemm(rows, gw, num_groups=groups, device=device)
+
+    base_kwargs = dict(
+        q=q,
+        kv_cache=swa_cache,
+        topk_indices=swa_indices,
+        sm_scale=_SM_SCALE,
+        page_block_size=page_size,
+        topk_length=swa_lengths,
+        traits_override=traits,
+        mg_enabled=True,
+        mxfp8_wo_out=xq,
+        positions=positions,
+        cos_sin_cache=cos_sin,
+        mxfp8_heads_per_group=hpg,
+    )
+
+    # 1. Passing both output and mxfp8_wo_out is rejected.
+    with pytest.raises(ValueError, match="mutually exclusive"):
+        run_unified_prefill(output=torch.empty_like(q), **base_kwargs)
+
+    # 2. CPU positions / cos_sin_cache / mxfp8_wo_out buffers are rejected.
+    with pytest.raises(ValueError, match="q.device"):
+        run_unified_prefill(**{**base_kwargs, "positions": positions.cpu()})
+    with pytest.raises(ValueError, match="q.device"):
+        run_unified_prefill(**{**base_kwargs, "cos_sin_cache": cos_sin.cpu()})
+    bad_dev_xq = SimpleNamespace(
+        values=xq.values.cpu(), scale_rows=xq.scale_rows, scale_mma=xq.scale_mma
+    )
+    with pytest.raises(ValueError, match="q.device"):
+        run_unified_prefill(**{**base_kwargs, "mxfp8_wo_out": bad_dev_xq})
+
+    # 3. Wrong dtypes and non-6D scale_mma are rejected.
+    bad_val_dtype = SimpleNamespace(
+        values=xq.values.view(torch.uint8),
+        scale_rows=xq.scale_rows,
+        scale_mma=xq.scale_mma,
+    )
+    with pytest.raises(ValueError, match="float8_e4m3fn"):
+        run_unified_prefill(**{**base_kwargs, "mxfp8_wo_out": bad_val_dtype})
+    bad_sr_dtype = SimpleNamespace(
+        values=xq.values,
+        scale_rows=torch.empty(xq.scale_rows.shape, dtype=torch.int16, device=device),
+        scale_mma=xq.scale_mma,
+    )
+    with pytest.raises(ValueError, match="scale_rows"):
+        run_unified_prefill(**{**base_kwargs, "mxfp8_wo_out": bad_sr_dtype})
+    bad_sm_ndim = SimpleNamespace(
+        values=xq.values,
+        scale_rows=xq.scale_rows,
+        scale_mma=xq.scale_mma.reshape(-1),
+    )
+    with pytest.raises(ValueError, match="6D"):
+        run_unified_prefill(**{**base_kwargs, "mxfp8_wo_out": bad_sm_ndim})
+
+    # 4. Misaligned (<4B) mxfp8_wo_out base pointers are rejected.
+    raw_u8 = torch.empty(xq.values.numel() + 16, dtype=torch.uint8, device=device)
+    misaligned_vals = (
+        raw_u8[1 : 1 + xq.values.numel()]
+        .view(torch.float8_e4m3fn)
+        .as_strided(xq.values.shape, xq.values.stride())
+    )
+    bad_align = SimpleNamespace(
+        values=misaligned_vals, scale_rows=xq.scale_rows, scale_mma=xq.scale_mma
+    )
+    with pytest.raises(ValueError, match="4-byte aligned"):
+        run_unified_prefill(**{**base_kwargs, "mxfp8_wo_out": bad_align})
+
+    # 5. Empty or stride(0)<64 cos_sin_cache rejected.
+    with pytest.raises(ValueError, match="rows>0"):
+        run_unified_prefill(
+            **{
+                **base_kwargs,
+                "cos_sin_cache": torch.empty(
+                    (0, 64), dtype=torch.float32, device=device
+                ),
+            }
+        )
+    with pytest.raises(ValueError, match="stride\\(0\\)>=64"):
+        run_unified_prefill(
+            **{
+                **base_kwargs,
+                "cos_sin_cache": cos_sin[:1].expand(rows, 64),
+            }
+        )
+
+    # 6. Pure-NoPE GLM models reject fused inv-RoPE MXFP8 output.
+    glm_indices = torch.zeros((rows, 512), device=device, dtype=torch.int32)
+    glm_lengths = torch.full((rows,), 512, device=device, dtype=torch.int32)
+    glm_next_traits = make_unified_traits(
+        ModelType.GLM_NEXT, ComputeMode.FP8, ScaleFormat.ARBITRARY_FP32, fp8_rope=False
+    )
+    glm_next_kv = torch.zeros((512, 528), device=device, dtype=torch.uint8)
+    with pytest.raises(ValueError, match="DSV4 or ModelType.DSV41"):
+        run_unified_prefill(
+            **{
+                **base_kwargs,
+                "kv_cache": glm_next_kv,
+                "topk_indices": glm_indices,
+                "topk_length": glm_lengths,
+                "traits_override": glm_next_traits,
+            }
+        )
+    glm_nsa_traits = make_unified_traits(
+        ModelType.GLM_NSA, ComputeMode.FP8, ScaleFormat.ARBITRARY_FP32, fp8_rope=False
+    )
+    glm_nsa_q = torch.zeros((rows, heads, 576), device=device, dtype=torch.bfloat16)
+    glm_nsa_kv = torch.zeros((512, 656), device=device, dtype=torch.uint8)
+    with pytest.raises(ValueError, match="DSV4 or ModelType.DSV41"):
+        run_unified_prefill(
+            **{
+                **base_kwargs,
+                "q": glm_nsa_q,
+                "kv_cache": glm_nsa_kv,
+                "topk_indices": glm_indices,
+                "topk_length": glm_lengths,
+                "traits_override": glm_nsa_traits,
+            }
+        )
+
+    # 7. Fused compile_spec does not include a dead "output" tensor field.
+    captured_specs = []
+    monkeypatch.setattr(
+        prefill_mg,
+        "b12x_launch",
+        lambda _entry, *, compile_spec, compile_args, runtime_args: (
+            captured_specs.append(compile_spec)
+        ),
+    )
+    run_unified_prefill(**base_kwargs)
+    assert len(captured_specs) >= 1
+    spec_doc = json.loads(captured_specs[0].json_key)
+    fact_names = (
+        {entry[0] for entry in spec_doc["facts"]}
+        if isinstance(spec_doc.get("facts"), list)
+        else set(spec_doc.get("facts", {}).keys())
+    )
+    assert "output" not in fact_names
+    assert "fuse_mxfp8_wo" in fact_names

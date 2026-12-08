@@ -293,4 +293,19 @@ TUNING = TuningContract(
 )
 
 
-__all__ = ["GdnConfig", "GdnQuery", "TUNING"]
+@dataclass(frozen=True)
+class KdaFusedVerifyQuery:
+    """Declarative geometry of a fused KDA or scalar-GDN speculative verify + short-conv plan."""
+
+    query_payload: tuple[tuple[str, object], ...]
+    cq_payload: tuple[tuple[str, object], ...]
+    block_v: int
+    conv_strides: tuple[int, int]
+    weight_dtype: str
+    norm_dtype: str
+    decay_mode: str = "kda"
+    round_normalized: bool = False
+    record_width: int = 0
+
+
+__all__ = ["GdnConfig", "GdnQuery", "KdaFusedVerifyQuery", "TUNING"]

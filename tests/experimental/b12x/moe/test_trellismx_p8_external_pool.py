@@ -1143,3 +1143,78 @@ def test_p8_external_pool_rebind_to_smaller_pool_resets_offsets_and_launches_saf
         rt(x, w, ids, out=out, scratch=scratch)
         torch.cuda.synchronize()
         assert torch.isfinite(out).all()
+
+
+def test_p8_cooperative_launch_clamps_to_green_context_and_replays_in_cuda_graph() -> None:
+    """Cooperative P8 frontend clamps launch_mac to visible SMs under Green Contexts and graphs."""
+    _require_sm120()
+    from flashinfer.green_ctx import split_device_green_ctx_by_sm_count
+
+    dev = torch.device("cuda", 0)
+    experts, hidden, intermediate, topk = 4, 512, 128, 2
+    tensors, metadata = _synthetic_per_expert_v2_sidecar(
+        experts=experts,
+        hidden=hidden,
+        intermediate=intermediate,
+        world_size=1,
+        alphabet="e4m3",
+        compander_scale=2.0,
+        seed=505,
+    )
+    opts = P8RuntimeOptions(
+        down_remainder="rp2",
+        compact_scale_storage=True,
+        compact_input_storage=True,
+        csf_inline_scales=False,
+    )
+    rt = P8NativeTPMoE(
+        P8TensorSource(tensors, metadata),
+        layer=0,
+        tp_rank=0,
+        world_size=1,
+        device=dev,
+        topk=topk,
+        hidden=hidden,
+        intermediate=intermediate,
+        options=opts,
+    )
+    launch_cfg = P8LaunchConfig(direct_tile_m=32)
+    rt.install_compiled_programs(
+        compile_p8_programs(rt.launch_spec(launch_cfg), 4, 0), 4, launch_cfg
+    )
+    (scratch_spec,) = rt.scratch_specs(dev, 4, launch_cfg)
+    scratch = torch.zeros(scratch_spec.nbytes, dtype=torch.uint8, device=dev)
+
+    torch.manual_seed(601)
+    x = (torch.randn(4, hidden, device=dev, dtype=torch.bfloat16) * 0.01).contiguous()
+    ids = torch.randint(0, experts, (4, topk), device=dev, dtype=torch.int32)
+    for row in range(4):
+        if ids[row, 0] == ids[row, 1]:
+            ids[row, 1] = (ids[row, 0] + 1) % experts
+    w = torch.softmax(torch.randn(4, topk, device=dev, dtype=torch.float32), dim=-1)
+
+    out_eager = torch.empty_like(x)
+    rt(x, w, ids, out=out_eager, scratch=scratch, config=launch_cfg)
+    torch.cuda.synchronize()
+    assert torch.isfinite(out_eager).all()
+    assert float(out_eager.float().pow(2).mean().sqrt().item()) > 1.0
+
+    streams, resources = split_device_green_ctx_by_sm_count(dev, [16])
+    assert 8 <= int(resources[0].sm.smCount) < 188
+    out_green = torch.empty_like(x)
+    with torch.cuda.stream(streams[0]):
+        rt(x, w, ids, out=out_green, scratch=scratch, config=launch_cfg)
+    streams[0].synchronize()
+    assert torch.equal(out_green, out_eager)
+
+    out_graph = torch.empty_like(x)
+    graph = torch.cuda.CUDAGraph()
+    try:
+        with torch.cuda.stream(streams[0]):
+            with torch.cuda.graph(graph, stream=streams[0]):
+                rt(x, w, ids, out=out_graph, scratch=scratch, config=launch_cfg)
+            graph.replay()
+        streams[0].synchronize()
+        assert torch.equal(out_graph, out_eager)
+    finally:
+        graph.reset()

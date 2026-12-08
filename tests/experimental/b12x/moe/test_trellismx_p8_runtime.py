@@ -658,6 +658,19 @@ def test_the_resident_grid_cap_has_one_owner_per_value() -> None:
     runtime = _stand_in_runtime(mac_override=96)
     assert runtime.mac_override == 96
     assert runtime.program_spec.mac_override == 96
+    # A device/green-context SM bound clamps every owner so cooperative launches
+    # stay resident on GPUs with fewer than 188 SMs (e.g. 48-SM GB10, 170-SM RTX 5090).
+    assert resolve_grid_cap(16, arm=192, config=64, policy=True, pin=96, max_clusters=48) == 48
+    assert resolve_grid_cap(16, arm=192, config=64, policy=True, pin=None, max_clusters=48) == 48
+    assert resolve_grid_cap(16, arm=192, config=0, policy=True, pin=None, max_clusters=48) == 48
+    assert resolve_grid_cap(32, arm=192, config=0, policy=True, pin=None, max_clusters=48) == 48
+    assert resolve_grid_cap(16, arm=64, config=0, policy=False, pin=None, max_clusters=48) == 48
+    # When the GPU has at least 188 SMs, the policy cap is preserved unchanged.
+    assert resolve_grid_cap(16, arm=64, config=0, policy=True, pin=None, max_clusters=188) == 188
+    assert resolve_grid_cap(32, arm=64, config=0, policy=True, pin=None, max_clusters=188) == 128
+    for bad_limit in (0, -1, True):
+        with pytest.raises(ValueError, match="max_clusters must be positive"):
+            resolve_grid_cap(16, arm=64, max_clusters=bad_limit)
 
 
 # --------------------------------------------------------------------------- #

@@ -686,8 +686,8 @@ def test_p8_native_compile_version_and_contract_pin(
     from b12x.moe._shared.p8.kernels import npk_decode, p8_small_m
     from b12x.moe.fused_moe import _tuning
 
-    # Candidate contract version stays aligned with fused_moe/_tuning.py (82 from #246).
-    assert _tuning.TUNING.candidate_contract_version == 82
+    # Candidate contract version stays aligned with fused_moe/_tuning.py (83 from #280).
+    assert _tuning.TUNING.candidate_contract_version == 83
 
     # Pruned P8 options are completely absent from P8RuntimeOptions and P8ProgramSpec.
     pruned = {

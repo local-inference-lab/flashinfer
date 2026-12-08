@@ -15,6 +15,7 @@ import triton
 import triton.language as tl
 
 from b12x._lib.compile_plan import launch_triton as _jit_launch
+from b12x._lib.utils.device import get_active_sm_count
 
 
 @triton.jit
@@ -551,6 +552,7 @@ def _score_representatives_kernel(
     CP_INTERLEAVE: tl.constexpr,
     BLOCK_G: tl.constexpr,
     BLOCK_D: tl.constexpr,
+    SKIP_EMPTY_MERGE: tl.constexpr = False,
 ):
     row = tl.program_id(0)
     group_block = tl.program_id(1)
@@ -585,7 +587,11 @@ def _score_representatives_kernel(
     chunk_eligible = tl.minimum(tl.maximum(eligible - GROUP_OFFSET, 0), GROUP_COUNT)
     if group_block == 0:
         tl.store(eligible_counts + row, eligible)
-        tl.store(merge_lengths + row, carry_count + chunk_eligible)
+        if SKIP_EMPTY_MERGE and GROUP_OFFSET != 0:
+            merge_len = tl.where(chunk_eligible > 0, carry_count + chunk_eligible, -1)
+        else:
+            merge_len = carry_count + chunk_eligible
+        tl.store(merge_lengths + row, merge_len)
     local_groups = group_block * BLOCK_G + tl.arange(0, BLOCK_G)
     groups = GROUP_OFFSET + local_groups
     group_mask = local_groups < GROUP_COUNT
@@ -661,133 +667,213 @@ def _score_representatives_tiled_kernel(
     TILE_ROWS: tl.constexpr,
     BLOCK_G: tl.constexpr,
     GROUP_TILES: tl.constexpr,
+    REUSE_ELIGIBLE: tl.constexpr = False,
+    SKIP_EMPTY_MERGE: tl.constexpr = False,
 ):
     # One tensor-core product scores a tile of groups for a tile of query rows,
     # so each key tile is read once per row tile instead of once per row.
     HEADS_PADDED: tl.constexpr = triton.next_power_of_2(INDEX_HEADS)
     BLOCK_D: tl.constexpr = max(16, triton.next_power_of_2(INDEX_HEAD_DIM))
-    rows = tl.program_id(0) * TILE_ROWS + tl.arange(0, TILE_ROWS)
-    row_mask = rows < num_rows
-    request = tl.load(request_ids + rows, mask=row_mask, other=-1).to(tl.int64)
-    position = tl.load(query_positions + rows, mask=row_mask, other=0).to(tl.int64)
-    real_request = request >= 0
-    sequence_length = tl.load(
-        sequence_lengths + request,
-        mask=real_request,
-        other=0,
-    ).to(tl.int64)
-    global_eligible = tl.minimum(
-        (position + 1) // COMPRESS_RATIO,
-        sequence_length // COMPRESS_RATIO,
-    )
-    if DCP_SIZE == 1:
-        eligible = global_eligible
-    else:
-        group_interleave = CP_INTERLEAVE // COMPRESS_RATIO
-        dcp_round = DCP_SIZE * group_interleave
-        complete_rounds = global_eligible // dcp_round
-        remainder = global_eligible - complete_rounds * dcp_round
-        rank_remainder = tl.minimum(
-            tl.maximum(remainder - DCP_RANK * group_interleave, 0),
-            group_interleave,
-        )
-        eligible = complete_rounds * group_interleave + rank_remainder
-    eligible = tl.minimum(eligible, MAX_GROUPS)
-    eligible = tl.where(real_request, eligible, 0)
-    carry_count = tl.minimum(tl.minimum(eligible, GROUP_OFFSET), GROUP_BUDGET)
-    chunk_eligible = tl.minimum(tl.maximum(eligible - GROUP_OFFSET, 0), GROUP_COUNT)
-    if tl.program_id(1) == 0:
-        tl.store(eligible_counts + rows, eligible, mask=row_mask)
-        tl.store(merge_lengths + rows, carry_count + chunk_eligible, mask=row_mask)
-    first_local = tl.program_id(1) * (BLOCK_G * GROUP_TILES)
-    # Selection reads only each row's first merge_lengths columns, so groups
-    # past a row's eligible count are neither scored nor stored.
-    remaining = row_mask & (chunk_eligible > first_local)
-    if tl.max(remaining.to(tl.int32), axis=0) == 0:
-        return
-    dims = tl.arange(0, BLOCK_D)
-    lanes = tl.arange(0, TILE_ROWS * HEADS_PADDED)
-    query_rows = tl.program_id(0) * TILE_ROWS + lanes // HEADS_PADDED
-    heads = lanes % HEADS_PADDED
-    query = tl.load(
-        prepared_query
-        + (query_rows[None, :].to(tl.int64) * INDEX_HEADS + heads[None, :])
-        * INDEX_HEAD_DIM
-        + dims[:, None],
-        mask=(heads[None, :] < INDEX_HEADS)
-        & (query_rows[None, :] < num_rows)
-        & (dims[:, None] < INDEX_HEAD_DIM),
-        other=0.0,
-    )
-    local_offsets = tl.arange(0, BLOCK_G)
-    score_rows = rows.to(tl.int64) * score_row_stride + carry_count
-    # Rows of one request are contiguous, so a tile usually holds one request;
-    # a tile spanning several scores each request's keys in turn.
-    while tl.max(remaining.to(tl.int32), axis=0) > 0:
-        current = tl.min(tl.where(remaining, request, 0x7FFFFFFFFFFFFFFF), axis=0)
-        member = remaining & (request == current)
-        limit = tl.max(tl.where(member, chunk_eligible, 0), axis=0)
-        tile_end = tl.minimum(first_local + BLOCK_G * GROUP_TILES, limit)
-        for tile_start in tl.range(first_local, tile_end, BLOCK_G, num_stages=2):
-            local_groups = tile_start + local_offsets
-            groups = GROUP_OFFSET + local_groups
-            physical_pages = tl.load(
-                compressed_block_table
-                + current * compressed_table_stride
-                + (groups // COMPRESSED_PAGE_SIZE).to(tl.int64),
-                mask=local_groups < limit,
-                other=-1,
+    num_row_tiles = tl.cdiv(num_rows, TILE_ROWS)
+    for row_tile in range(tl.program_id(0), num_row_tiles, tl.num_programs(0)):
+        rows = row_tile * TILE_ROWS + tl.arange(0, TILE_ROWS)
+        row_mask = rows < num_rows
+        if not REUSE_ELIGIBLE or GROUP_OFFSET == 0:
+            request = tl.load(request_ids + rows, mask=row_mask, other=-1).to(tl.int64)
+            position = tl.load(query_positions + rows, mask=row_mask, other=0).to(
+                tl.int64
+            )
+            real_request = request >= 0
+            sequence_length = tl.load(
+                sequence_lengths + request,
+                mask=real_request,
+                other=0,
             ).to(tl.int64)
-            valid = (local_groups < limit) & (physical_pages >= 0)
-            keys = tl.load(
-                compressed_cache
-                + physical_pages[:, None] * compressed_page_stride
-                + (groups % COMPRESSED_PAGE_SIZE)[:, None].to(tl.int64)
-                * compressed_token_stride
-                + dims[None, :],
-                mask=valid[:, None] & (dims[None, :] < INDEX_HEAD_DIM),
-                other=0.0,
+            global_eligible = tl.minimum(
+                (position + 1) // COMPRESS_RATIO,
+                sequence_length // COMPRESS_RATIO,
             )
-            dot = tl.dot(keys, query, out_dtype=tl.float32)
-            score = tl.sum(
-                tl.maximum(tl.reshape(dot, (BLOCK_G, TILE_ROWS, HEADS_PADDED)), 0.0),
-                axis=2,
+            if DCP_SIZE == 1:
+                eligible = global_eligible
+            else:
+                group_interleave = CP_INTERLEAVE // COMPRESS_RATIO
+                dcp_round = DCP_SIZE * group_interleave
+                complete_rounds = global_eligible // dcp_round
+                remainder = global_eligible - complete_rounds * dcp_round
+                rank_remainder = tl.minimum(
+                    tl.maximum(remainder - DCP_RANK * group_interleave, 0),
+                    group_interleave,
+                )
+                eligible = complete_rounds * group_interleave + rank_remainder
+            eligible = tl.minimum(eligible, MAX_GROUPS)
+            eligible = tl.where(real_request, eligible, 0)
+            carry_count = (
+                tl.zeros((TILE_ROWS,), dtype=tl.int64)
+                if GROUP_OFFSET == 0
+                else tl.minimum(tl.minimum(eligible, GROUP_OFFSET), GROUP_BUDGET)
             )
-            score *= 1.0 / math.sqrt(INDEX_HEAD_DIM)
-            score = tl.where(valid[:, None], score, -float("inf"))
-            tl.store(
-                scores + score_rows[None, :] + local_groups[:, None],
-                score,
-                mask=member[None, :]
-                & (local_groups[:, None] < chunk_eligible[None, :]),
+            chunk_eligible = tl.minimum(
+                tl.maximum(eligible - GROUP_OFFSET, 0), GROUP_COUNT
             )
-        remaining = remaining & ~member
+            if tl.program_id(1) == 0:
+                tl.store(eligible_counts + rows, eligible, mask=row_mask)
+                if SKIP_EMPTY_MERGE and GROUP_OFFSET != 0:
+                    # Sentinel: merge_lengths == -1 marks an empty group_offset > 0
+                    # row so downstream top-k/stabilize kernels leave carry intact.
+                    merge_len = tl.where(
+                        chunk_eligible > 0, carry_count + chunk_eligible, -1
+                    )
+                else:
+                    merge_len = carry_count + chunk_eligible
+                tl.store(merge_lengths + rows, merge_len, mask=row_mask)
+        else:
+            eligible = tl.load(eligible_counts + rows, mask=row_mask, other=0).to(
+                tl.int64
+            )
+            carry_count = tl.minimum(tl.minimum(eligible, GROUP_OFFSET), GROUP_BUDGET)
+            chunk_eligible = tl.minimum(
+                tl.maximum(eligible - GROUP_OFFSET, 0), GROUP_COUNT
+            )
+            if tl.program_id(1) == 0:
+                if SKIP_EMPTY_MERGE:
+                    # Sentinel: merge_lengths == -1 marks an empty group_offset > 0
+                    # row so downstream top-k/stabilize kernels leave carry intact.
+                    merge_len = tl.where(
+                        chunk_eligible > 0, carry_count + chunk_eligible, -1
+                    )
+                else:
+                    merge_len = carry_count + chunk_eligible
+                tl.store(merge_lengths + rows, merge_len, mask=row_mask)
+        first_local = tl.program_id(1) * (BLOCK_G * GROUP_TILES)
+        # Selection reads only each row's first merge_lengths columns, so groups
+        # past a row's eligible count are neither scored nor stored.
+        remaining = row_mask & (chunk_eligible > first_local)
+        if tl.max(remaining.to(tl.int32), axis=0) != 0:
+            if REUSE_ELIGIBLE and GROUP_OFFSET != 0:
+                request = tl.load(request_ids + rows, mask=row_mask, other=-1).to(
+                    tl.int64
+                )
+                remaining = remaining & (request >= 0)
+            if tl.max(remaining.to(tl.int32), axis=0) != 0:
+                dims = tl.arange(0, BLOCK_D)
+                lanes = tl.arange(0, TILE_ROWS * HEADS_PADDED)
+                query_rows = row_tile * TILE_ROWS + lanes // HEADS_PADDED
+                heads = lanes % HEADS_PADDED
+                query = tl.load(
+                    prepared_query
+                    + (query_rows[None, :].to(tl.int64) * INDEX_HEADS + heads[None, :])
+                    * INDEX_HEAD_DIM
+                    + dims[:, None],
+                    mask=(heads[None, :] < INDEX_HEADS)
+                    & (query_rows[None, :] < num_rows)
+                    & (dims[:, None] < INDEX_HEAD_DIM),
+                    other=0.0,
+                )
+                local_offsets = tl.arange(0, BLOCK_G)
+                score_rows = rows.to(tl.int64) * score_row_stride + carry_count
+                # Rows of one request are contiguous, so a tile usually holds one request;
+                # a tile spanning several scores each request's keys in turn.
+                while tl.max(remaining.to(tl.int32), axis=0) > 0:
+                    current = tl.min(
+                        tl.where(remaining, request, 0x7FFFFFFFFFFFFFFF), axis=0
+                    )
+                    member = remaining & (request == current)
+                    limit = tl.max(tl.where(member, chunk_eligible, 0), axis=0)
+                    tile_end = tl.minimum(first_local + BLOCK_G * GROUP_TILES, limit)
+                    for tile_start in tl.range(
+                        first_local, tile_end, BLOCK_G, num_stages=2
+                    ):
+                        local_groups = tile_start + local_offsets
+                        groups = GROUP_OFFSET + local_groups
+                        physical_pages = tl.load(
+                            compressed_block_table
+                            + current * compressed_table_stride
+                            + (groups // COMPRESSED_PAGE_SIZE).to(tl.int64),
+                            mask=local_groups < limit,
+                            other=-1,
+                        ).to(tl.int64)
+                        valid = (local_groups < limit) & (physical_pages >= 0)
+                        keys = tl.load(
+                            compressed_cache
+                            + physical_pages[:, None] * compressed_page_stride
+                            + (groups % COMPRESSED_PAGE_SIZE)[:, None].to(tl.int64)
+                            * compressed_token_stride
+                            + dims[None, :],
+                            mask=valid[:, None] & (dims[None, :] < INDEX_HEAD_DIM),
+                            other=0.0,
+                        )
+                        dot = tl.dot(keys, query, out_dtype=tl.float32)
+                        score = tl.sum(
+                            tl.maximum(
+                                tl.reshape(dot, (BLOCK_G, TILE_ROWS, HEADS_PADDED)), 0.0
+                            ),
+                            axis=2,
+                        )
+                        score *= 1.0 / math.sqrt(INDEX_HEAD_DIM)
+                        score = tl.where(valid[:, None], score, -float("inf"))
+                        tl.store(
+                            scores + score_rows[None, :] + local_groups[:, None],
+                            score,
+                            mask=member[None, :]
+                            & (local_groups[:, None] < chunk_eligible[None, :]),
+                        )
+                    remaining = remaining & ~member
 
 
 @triton.jit
+def _slice_has_gt(ptr, row_lo, row_hi, threshold, other, BLOCK_K: tl.constexpr):
+    columns = tl.arange(0, BLOCK_K)
+    has_work = 0
+    for base in range(row_lo, row_hi, BLOCK_K):
+        r = base + columns
+        v = tl.load(ptr + r, mask=r < row_hi, other=other)
+        has_work = has_work | tl.max((v > threshold).to(tl.int32), axis=0)
+    return has_work
+
+
+def _persistent_grid_x(rows: int, sm_count: int, *, min_ctas: int = 0) -> int:
+    return min(int(rows), max(int(min_ctas), 4 * max(1, int(sm_count))))
+
+
+@triton.jit(do_not_specialize=["num_rows"])
 def _stage_topk_carry_kernel(
     prior_values,
     eligible_counts,
     scores,
     score_row_stride,
+    num_rows,
     GROUP_OFFSET: tl.constexpr,
     GROUP_BUDGET: tl.constexpr,
     BLOCK_K: tl.constexpr,
+    SKIP_EMPTY_MERGE: tl.constexpr = False,
 ):
-    row = tl.program_id(0)
+    pid = tl.program_id(0)
+    nprog = tl.num_programs(0)
+    rows_per = tl.cdiv(num_rows, nprog)
+    row_lo = pid * rows_per
+    row_hi = tl.minimum(row_lo + rows_per, num_rows)
     columns = tl.arange(0, BLOCK_K)
-    eligible = tl.load(eligible_counts + row)
-    carry_count = tl.minimum(tl.minimum(eligible, GROUP_OFFSET), GROUP_BUDGET)
-    values = tl.load(
-        prior_values + row * GROUP_BUDGET + columns,
-        mask=columns < carry_count,
-        other=-float("inf"),
-    )
-    tl.store(
-        scores + row * score_row_stride + columns,
-        values,
-        mask=columns < carry_count,
-    )
+    min_eligible = GROUP_OFFSET if SKIP_EMPTY_MERGE else 0
+    if rows_per > 1:
+        if (
+            _slice_has_gt(eligible_counts, row_lo, row_hi, min_eligible, 0, BLOCK_K)
+            == 0
+        ):
+            return
+    for row in range(row_lo, row_hi):
+        eligible = tl.load(eligible_counts + row)
+        if eligible > min_eligible:
+            carry_count = tl.minimum(tl.minimum(eligible, GROUP_OFFSET), GROUP_BUDGET)
+            values = tl.load(
+                prior_values + row * GROUP_BUDGET + columns,
+                mask=columns < carry_count,
+                other=-float("inf"),
+            )
+            tl.store(
+                scores + row * score_row_stride + columns,
+                values,
+                mask=columns < carry_count,
+            )
 
 
 @triton.jit
@@ -801,10 +887,13 @@ def _remap_topk_group_ids_kernel(
     BLOCK_K: tl.constexpr,
 ):
     row = tl.program_id(0)
+    merge_len = tl.load(merge_lengths + row)
+    if merge_len < 0:
+        return
     columns = tl.arange(0, BLOCK_K)
     eligible = tl.load(eligible_counts + row)
     carry_count = tl.minimum(tl.minimum(eligible, GROUP_OFFSET), GROUP_BUDGET)
-    output_count = tl.minimum(tl.load(merge_lengths + row), GROUP_BUDGET)
+    output_count = tl.minimum(merge_len, GROUP_BUDGET)
     local = tl.load(
         local_ids + row * GROUP_BUDGET + columns,
         mask=columns < GROUP_BUDGET,
@@ -828,47 +917,58 @@ def _remap_topk_group_ids_kernel(
     )
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["num_rows"])
 def _copy_stable_topk_kernel(
     stable_values,
     stable_ids,
     topk_values,
     topk_ids,
+    merge_lengths,
+    num_rows,
     GROUP_BUDGET: tl.constexpr,
     BLOCK_K: tl.constexpr,
 ):
-    row = tl.program_id(0)
+    pid = tl.program_id(0)
+    nprog = tl.num_programs(0)
+    rows_per = tl.cdiv(num_rows, nprog)
+    row_lo = pid * rows_per
+    row_hi = tl.minimum(row_lo + rows_per, num_rows)
     columns = tl.arange(0, BLOCK_K)
     mask = columns < GROUP_BUDGET
-    values = tl.load(
-        stable_values + row * GROUP_BUDGET + columns,
-        mask=mask,
-        other=-float("inf"),
-    )
-    ids = tl.load(
-        stable_ids + row * GROUP_BUDGET + columns,
-        mask=mask,
-        other=-1,
-    )
-    score_bits = values.to(tl.uint32, bitcast=True).to(tl.uint64)
-    id_key = (0xFFFFFFFF - ids.to(tl.uint32)).to(tl.uint64)
-    keys = tl.where(
-        (columns < GROUP_BUDGET) & (ids >= 0), (score_bits << 32) | id_key, 0
-    )
-    keys = tl.sort(keys, dim=0, descending=True)
-    sorted_ids = (0xFFFFFFFF - (keys & 0xFFFFFFFF).to(tl.uint32)).to(tl.int32)
-    sorted_values = (keys >> 32).to(tl.uint32).to(tl.float32, bitcast=True)
-    valid = mask & (keys != 0)
-    tl.store(
-        topk_values + row * GROUP_BUDGET + columns,
-        tl.where(valid, sorted_values, -float("inf")),
-        mask=mask,
-    )
-    tl.store(
-        topk_ids + row * GROUP_BUDGET + columns,
-        tl.where(valid, sorted_ids, -1),
-        mask=mask,
-    )
+    if rows_per > 1:
+        if _slice_has_gt(merge_lengths, row_lo, row_hi, -1, -1, BLOCK_K) == 0:
+            return
+    for row in range(row_lo, row_hi):
+        if tl.load(merge_lengths + row) >= 0:
+            values = tl.load(
+                stable_values + row * GROUP_BUDGET + columns,
+                mask=mask,
+                other=-float("inf"),
+            )
+            ids = tl.load(
+                stable_ids + row * GROUP_BUDGET + columns,
+                mask=mask,
+                other=-1,
+            )
+            score_bits = values.to(tl.uint32, bitcast=True).to(tl.uint64)
+            id_key = (0xFFFFFFFF - ids.to(tl.uint32)).to(tl.uint64)
+            keys = tl.where(
+                (columns < GROUP_BUDGET) & (ids >= 0), (score_bits << 32) | id_key, 0
+            )
+            keys = tl.sort(keys, dim=0, descending=True)
+            sorted_ids = (0xFFFFFFFF - (keys & 0xFFFFFFFF).to(tl.uint32)).to(tl.int32)
+            sorted_values = (keys >> 32).to(tl.uint32).to(tl.float32, bitcast=True)
+            valid = mask & (keys != 0)
+            tl.store(
+                topk_values + row * GROUP_BUDGET + columns,
+                tl.where(valid, sorted_values, -float("inf")),
+                mask=mask,
+            )
+            tl.store(
+                topk_ids + row * GROUP_BUDGET + columns,
+                tl.where(valid, sorted_ids, -1),
+                mask=mask,
+            )
 
 
 @triton.jit
@@ -1028,6 +1128,10 @@ def _support_kernel_key(kernel: object, constexprs: Mapping[str, object]) -> str
         )
     if "GROUP_OFFSET" in constexprs:
         key = f"{key}/offset-{int(constexprs['GROUP_OFFSET'])}"
+    if "REUSE_ELIGIBLE" in constexprs:
+        key = f"{key}/reuse-{int(bool(constexprs['REUSE_ELIGIBLE']))}"
+    if "SKIP_EMPTY_MERGE" in constexprs:
+        key = f"{key}/skip-{int(bool(constexprs['SKIP_EMPTY_MERGE']))}"
     return key
 
 
@@ -1283,7 +1387,11 @@ def launch_score_representatives(
     group_offset: int,
     group_count: int,
     caps,
+    reuse_eligible: bool = False,
+    skip_empty_merge: bool = False,
+    sm_count: int | None = None,
 ) -> None:
+    del reuse_eligible, sm_count
     rows = int(prepared_query.shape[0])
     block_g = 32
     _launch_triton(
@@ -1315,6 +1423,7 @@ def launch_score_representatives(
         CP_INTERLEAVE=int(getattr(caps, "cp_kv_cache_interleave_size", 1)),
         BLOCK_G=block_g,
         BLOCK_D=triton.next_power_of_2(int(caps.index_head_dim)),
+        SKIP_EMPTY_MERGE=bool(skip_empty_merge),
         num_warps=4,
     )
 
@@ -1344,8 +1453,24 @@ def launch_score_representatives_tiled(
     group_offset: int,
     group_count: int,
     caps,
+    reuse_eligible: bool = False,
+    skip_empty_merge: bool = False,
+    sm_count: int | None = None,
 ) -> None:
     rows = int(prepared_query.shape[0])
+    bounded_grid = int(group_offset) != 0 and bool(reuse_eligible)
+    resolved_sm_count = (
+        max(
+            1,
+            int(
+                get_active_sm_count(prepared_query.device)
+                if sm_count is None
+                else sm_count
+            ),
+        )
+        if bounded_grid
+        else 0
+    )
     context = _support_launch_context.get()
     # Preparation compiles every configuration: one plan serves both decode
     # rows and prefill chunks.
@@ -1353,11 +1478,20 @@ def launch_score_representatives_tiled(
     for limit, tile_rows, block_g, group_tiles, warps in _TILED_SCORE_CONFIGS:
         selected = limit is None or rows <= limit
         if selected or compiling:
+            grid_y = triton.cdiv(int(group_count), block_g * group_tiles)
+            grid_x = (
+                min(
+                    triton.cdiv(rows, tile_rows),
+                    max(1, resolved_sm_count // max(1, grid_y)),
+                )
+                if bounded_grid
+                else triton.cdiv(rows, tile_rows)
+            )
             _launch_triton(
                 _score_representatives_tiled_kernel,
                 (
-                    triton.cdiv(rows, tile_rows),
-                    triton.cdiv(int(group_count), block_g * group_tiles),
+                    grid_x,
+                    grid_y,
                 ),
                 prepared_query,
                 query_positions,
@@ -1387,6 +1521,8 @@ def launch_score_representatives_tiled(
                 TILE_ROWS=tile_rows,
                 BLOCK_G=block_g,
                 GROUP_TILES=group_tiles,
+                REUSE_ELIGIBLE=bool(reuse_eligible),
+                SKIP_EMPTY_MERGE=bool(skip_empty_merge),
                 num_warps=warps,
             )
         if selected and not compiling:
@@ -1400,18 +1536,29 @@ def launch_stage_topk_carry(
     scores: torch.Tensor,
     group_offset: int,
     group_budget: int,
+    skip_empty_merge: bool = False,
+    sm_count: int | None = None,
 ) -> None:
     rows = int(scores.shape[0])
+    if rows <= 128:
+        grid_x = rows
+    else:
+        resolved_sm_count = max(
+            1, int(get_active_sm_count(scores.device) if sm_count is None else sm_count)
+        )
+        grid_x = _persistent_grid_x(rows, resolved_sm_count, min_ctas=128)
     _launch_triton(
         _stage_topk_carry_kernel,
-        (rows,),
+        (grid_x,),
         prior_values,
         eligible_counts,
         scores,
         int(scores.stride(0)),
+        rows,
         GROUP_OFFSET=int(group_offset),
         GROUP_BUDGET=int(group_budget),
         BLOCK_K=triton.next_power_of_2(int(group_budget)),
+        SKIP_EMPTY_MERGE=bool(skip_empty_merge),
         num_warps=8,
     )
 
@@ -1423,6 +1570,8 @@ def launch_topk_groups(
     topk_values: torch.Tensor,
     topk_group_ids: torch.Tensor,
     group_budget: int,
+    skip_negative_lengths: bool = False,
+    sm_count: int | None = None,
 ) -> None:
     # This is the exact single-row radix kernel, not the cooperative multi-CTA
     # persistent path.
@@ -1444,6 +1593,8 @@ def launch_topk_groups(
         topk=int(group_budget),
         output_values=topk_values,
         output_indices=topk_group_ids,
+        skip_negative_lengths=bool(skip_negative_lengths),
+        sm_count=sm_count,
         **options,
     )
 
@@ -1488,6 +1639,8 @@ def launch_stabilize_topk(
     greater_totals: torch.Tensor,
     group_offset: int,
     group_budget: int,
+    radix_topk_values: torch.Tensor | None = None,
+    sm_count: int | None = None,
 ) -> None:
     """Make threshold ties exact and stable by retaining lower group IDs."""
     rows = int(scores.shape[0])
@@ -1498,27 +1651,33 @@ def launch_stabilize_topk(
     prepared = None
     if context is not None and not context[1]:
         prepared = context[0]["stable_selection"]
+    resolved_sm_count = max(
+        1, int(get_active_sm_count(scores.device) if sm_count is None else sm_count)
+    )
     raw = launch_stable_selection(
         scores=scores,
         merge_lengths=merge_lengths,
         prior_ids=prior_ids,
         eligible_counts=eligible_counts,
-        topk_values=topk_values,
+        topk_values=topk_values if radix_topk_values is None else radix_topk_values,
         stable_values=stable_values,
         stable_ids=stable_ids,
         group_offset=group_offset,
         group_budget=group_budget,
         prepared=prepared,
+        sm_count=resolved_sm_count,
     )
     if context is not None and context[1]:
         context[0]["stable_selection"] = raw
     _launch_triton(
         _copy_stable_topk_kernel,
-        (rows,),
+        (_persistent_grid_x(rows, resolved_sm_count, min_ctas=128),),
         stable_values,
         stable_ids,
         topk_values,
         topk_group_ids,
+        merge_lengths,
+        rows,
         GROUP_BUDGET=int(group_budget),
         BLOCK_K=block_k,
         num_warps=8,

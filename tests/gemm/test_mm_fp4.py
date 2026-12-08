@@ -3,6 +3,10 @@
 # tests/gemm/test_unified_gemm_fuzz.py -- extend an adapter/axis there. Add cases
 # here only as deliberate regression anchors or for paths the fuzzer cannot express.
 
+import subprocess
+import sys
+from pathlib import Path
+
 import pytest
 import torch
 import torch.nn.functional as F
@@ -21,6 +25,67 @@ from flashinfer.utils import (
     LibraryError,
 )
 from flashinfer.gemm.gemm_base import CUDNN_FP4_MXFP4_SM120_CUDNN_VERSION_ERROR
+
+
+def test_cute_dsl_unit_alpha_without_b12x():
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            """
+import sys
+sys.modules["b12x"] = None
+
+import torch
+from flashinfer.gemm.gemm_mm_fp4_cute_dsl import _prepare_alpha_for_launch
+
+unit = _prepare_alpha_for_launch(None, "cpu")
+torch.testing.assert_close(unit, torch.ones(1, dtype=torch.float32))
+assert _prepare_alpha_for_launch(None, "cpu") is unit
+""",
+        ],
+        cwd=Path(__file__).resolve().parents[2],
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_cute_dsl_unit_alpha_uses_active_constant_allocator():
+    from flashinfer._device_constants import persistent_constant_allocator
+    from flashinfer.gemm.gemm_mm_fp4_cute_dsl import _prepare_alpha_for_launch
+
+    device = torch.device("cuda", torch.cuda.current_device())
+    allocations = []
+
+    def allocate(shape, *, dtype, device):
+        tensor = torch.empty(shape, dtype=dtype, device=device)
+        allocations.append(tensor)
+        return tensor
+
+    with persistent_constant_allocator(allocate):
+        unit = _prepare_alpha_for_launch(None, device)
+        assert (
+            allocations[0] is unit
+            and unit.shape == (1,)
+            and unit.dtype == torch.float32
+        )
+        explicit = torch.tensor(2.0, device=device)
+        assert (
+            _prepare_alpha_for_launch(explicit, device).data_ptr()
+            == explicit.data_ptr()
+        )
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            output = _prepare_alpha_for_launch(None, device) * 3
+        graph.replay()
+        assert output.item() == 3 and len(allocations) == 1
+    with persistent_constant_allocator(allocate):
+        other = _prepare_alpha_for_launch(None, device)
+        assert allocations[1] is other and other.data_ptr() != unit.data_ptr()
+        assert other.item() == 1 and len(allocations) == 2
 
 
 def _test_mm_fp4(

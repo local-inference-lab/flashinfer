@@ -74,9 +74,15 @@ def test_output_aware_twoshot_size_band(nbytes, payload_ready):
     )
     inp = torch.empty(nbytes // 2, dtype=torch.bfloat16)
     out = torch.empty_like(inp)
+    from b12x.comm.pcie._allreduce_policy import (
+        BF16_TWOSHOT_MAX_BYTES,
+        BF16_TWOSHOT_MIN_BYTES,
+        TP4_RSAG_MAX_BYTES,
+    )
+
     expected = (
-        nbytes > 640 << 10 if payload_ready else nbytes >= 65536
-    ) and nbytes <= 2 << 20
+        nbytes > TP4_RSAG_MAX_BYTES if payload_ready else nbytes >= BF16_TWOSHOT_MIN_BYTES
+    ) and nbytes <= BF16_TWOSHOT_MAX_BYTES
     assert manager._use_bf16_twoshot(inp, out) == expected
     assert manager._use_bf16_twoshot(inp, None) == expected
     assert not manager._use_bf16_twoshot(inp, inp)
@@ -120,12 +126,12 @@ def test_setup_failure_closes_existing_runtime(monkeypatch, failure):
         dispatch.PCIeAllReduce, "_maybe_island_rs", lambda **kwargs: None
     )
 
-    def properties(device):
+    def visible_sms(device):
         if failure == "local":
             raise RuntimeError("injected capability failure")
-        return SimpleNamespace(multi_processor_count=64)
+        return 64
 
-    monkeypatch.setattr(torch.cuda, "get_device_properties", properties)
+    monkeypatch.setattr(dispatch, "get_visible_sm_count", visible_sms)
 
     def exchange(local_error, **kwargs):
         if failure == "local":

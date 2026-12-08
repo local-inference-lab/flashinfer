@@ -103,6 +103,8 @@ class W4A16FusedMoeCompileResult:
     small_m_direct_launches: tuple[_W4A16SmallMDirectLaunch, ...] = ()
     trellis_direct_lut: bool = False
     reserve_sms: int = 0
+    # The kernel decodes compressed CSF scale planes inline.
+    csf_inline_scales: bool = False
 
 
 @dataclass(frozen=True)

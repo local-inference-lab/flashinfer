@@ -610,6 +610,19 @@ class MoEDynamicKernelBackend:
             or self.w4a8_m128_materialized
             or self.p8_grouped_m32
         )
+        if self.w4a8_n64_repacked and (
+            self.direct_routing
+            or self.w4a8_trellis
+            or not (
+                self.w4a8_m16_materialized
+                or self.w4a8_m64_materialized
+                or self.w4a8_m128_materialized
+            )
+        ):
+            raise ValueError(
+                "w4a8_n64_repacked requires grouped split-materialized "
+                "M16, M64, or M128 execution"
+            )
         if self.trellis_pre_quantized_a and not (
             self.w4a8_trellis
             and self.trellis_codebook == PROCEDURAL_NPK

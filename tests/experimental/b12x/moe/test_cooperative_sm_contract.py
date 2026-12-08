@@ -437,11 +437,15 @@ def test_sm120_m1_micro_moe_grid_stride_safe_under_clamped_grid_x() -> None:
     _require_sm120()
     device = torch.device("cuda", 0)
     full_sms = get_active_sm_count(device)
-    assert full_sms > 160, f"expected SM120 with >160 SMs, got {full_sms}"
+    assert full_sms >= 32, f"expected SM12x with >=32 SMs, got {full_sms}"
 
     torch.manual_seed(20261203)
-    m, k, n, num_experts, topk = 1, 5120, 1024, 16, 8
+    k = 5120 if full_sms >= 160 else ((full_sms * 32) // 512) * 512
+    reserve_sms = 40 if full_sms >= 160 else max(8, full_sms // 4)
+    clamped_grid_x = 96 if full_sms >= 160 else max(8, (k // 32) * 2 // 3)
+    m, n, num_experts, topk = 1, 1024, 16, 8
     assert k // 32 <= full_sms
+    assert clamped_grid_x < k // 32
 
     compiled, full_grid_x = fused_impl._get_micro_kernel(
         num_experts,
@@ -476,9 +480,9 @@ def test_sm120_m1_micro_moe_grid_stride_safe_under_clamped_grid_x() -> None:
         activation="silu",
         device=device,
         quant_mode="nvfp4",
-        reserve_sms=40,
+        reserve_sms=reserve_sms,
     )
-    assert reserved_grid_x == full_sms - 40
+    assert reserved_grid_x == full_sms - reserve_sms
 
     x = (torch.randn((m, k), dtype=torch.bfloat16, device=device) * 0.5).contiguous()
     w1_fp4 = torch.randint(
@@ -528,10 +532,9 @@ def test_sm120_m1_micro_moe_grid_stride_safe_under_clamped_grid_x() -> None:
     )
     torch.cuda.synchronize()
     assert torch.isfinite(out_full).all()
-    assert out_full[:, 3072:].abs().max().item() > 0.0
+    assert out_full[:, clamped_grid_x * 32 :].abs().max().item() > 0.0
 
-    # Launch the SAME compiled binary with grid_x=96 (< fc2_tasks=160), simulating Helios clamping.
-    clamped_grid_x = 96
+    # Launch the SAME compiled binary with clamped_grid_x (< fc2_tasks = k // 32), simulating Helios clamping.
     out_clamped = torch.full((m, k), float("nan"), dtype=torch.bfloat16, device=device)
     barrier_count.zero_()
     barrier_epoch.zero_()

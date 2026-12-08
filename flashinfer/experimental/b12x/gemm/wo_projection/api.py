@@ -242,14 +242,41 @@ def run(*, binding: Binding, plan: Plan, stream=None):
     return state.run(binding, stream=stream)
 
 
-def run_inv_rope(*, binding: InvRopeBinding, plan: Plan, stream=None):
+def run_inv_rope(
+    *, binding: InvRopeBinding, plan: Plan, stream=None, skip_quantize_a: bool = False
+):
     """Run a prepared inverse-RoPE WO projection."""
     state = require_prepared(plan, "gemm.wo_projection", binding.o.device)
     if binding.plan is not plan:
         raise ValueError(
             "WO projection inverse-RoPE binding belongs to a different prepared plan"
         )
-    return state.run_inv_rope(binding, stream=stream)
+    return state.run_inv_rope(binding, stream=stream, skip_quantize_a=skip_quantize_a)
+
+
+def run_prequantized(
+    *,
+    x_q: MXFP8Rows,
+    weights: Weights,
+    scratch,
+    plan: Plan,
+    out=None,
+    return_3d: bool = False,
+    stream=None,
+):
+    """Run a prepared WO projection directly from prequantized MXFP8Rows.
+
+    Caller must supply ``weights`` and ``scratch`` allocated for this ``plan``.
+    """
+    state = require_prepared(plan, "gemm.wo_projection", x_q.values.device)
+    return state.run_prequantized(
+        x_q=x_q,
+        weights=weights,
+        scratch=scratch,
+        out=out,
+        return_3d=return_3d,
+        stream=stream,
+    )
 
 
 def quantize_input(source_tgd, *, plan: Plan, out=None):
@@ -313,6 +340,7 @@ __all__ = [
     "run_out",
     "run_inv_rope",
     "run_inv_rope_out",
+    "run_prequantized",
     "pack_weights",
     "quantize_input",
     "quantize_input_inv_rope",

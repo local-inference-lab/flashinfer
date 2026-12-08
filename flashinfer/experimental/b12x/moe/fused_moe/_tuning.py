@@ -517,13 +517,19 @@ def _csf_inline_eligible(query, config):
     )
 
 
-def _compact_w4a8_query(query):
+def _compact_n64_w4a8_query(query):
+    """All gated compact-N64 weight-repack shapes (intermediate_size % 128 == 64)."""
     return (
         query.quant_mode == "w4a8_mx"
         and query.source_format == "fp4_e8m0_k32"
         and query.intermediate_size % 128 == 64
-        and query.activation == "silu"
+        and is_gated_moe_activation(query.activation)
     )
+
+
+def _compact_w4a8_query(query):
+    """SiLU-only compact-N64 paths (compact micro, inline CSF, launch ladder)."""
+    return _compact_n64_w4a8_query(query) and query.activation == "silu"
 
 
 def _compact_input_quantization_eligible(query, config):
@@ -751,10 +757,7 @@ def validate_moe_decode_config(
             "Inline scales require prepared compressed planes and a compatible native FP4 kernel"
         )
     if (
-        query.quant_mode == "w4a8_mx"
-        and query.source_format == "fp4_e8m0_k32"
-        and query.intermediate_size % 128 == 64
-        and query.activation == "silu"
+        _compact_n64_w4a8_query(query)
         and config.backend == "dynamic"
         and (
             config.dynamic_tile_m not in {16, 64, 128}
@@ -773,7 +776,7 @@ def validate_moe_decode_config(
             and not config.compact_fuse_input_quantization
         )
         dynamic_tiles = (
-            {16, 32, 64, 128} if _compact_w4a8_query(query) else {32, 64, 128}
+            {16, 64, 128} if _compact_n64_w4a8_query(query) else {32, 64, 128}
         )
         dynamic_ok = (
             config.backend == "dynamic"
@@ -834,7 +837,7 @@ def validate_moe_decode_config(
             query.prequantized_input
             and query.quant_mode == "w4a8_mx"
             and config.dynamic_tile_m
-            in ({16, 32, 64, 128} if _compact_w4a8_query(query) else {32, 64, 128})
+            in ({16, 64, 128} if _compact_n64_w4a8_query(query) else {32, 64, 128})
             and not query.deterministic_output
             and query.activation in {"silu", "situ"}
             and 0 < query.routed_rows <= 131072
@@ -1020,7 +1023,11 @@ def _csf_default_config(query, config, device):
                 and query.controls.get("dynamic_nvfp4_materialized") is not False
             ):
                 config = materialized
-        elif query.quant_mode == "w4a8_mx" and config.dynamic_tile_m == 16:
+        elif (
+            query.quant_mode == "w4a8_mx"
+            and config.dynamic_tile_m == 16
+            and not _compact_n64_w4a8_query(query)
+        ):
             if rows >= 16 * experts:
                 planner = (
                     config.route_planner if query.prequantized_input else "internal"
@@ -1564,7 +1571,7 @@ TUNING = TuningContract(
     validate_query=_validate_query,
     validate_config=validate_moe_decode_config,
     default_config=_default_config,
-    candidate_contract_version=82,
+    candidate_contract_version=83,
     knobs=(
         Knob(
             name="backend",

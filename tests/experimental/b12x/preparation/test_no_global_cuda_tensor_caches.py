@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import ast
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
 import torch
 
-B12X_ROOT = Path(__file__).resolve().parents[4] / "flashinfer/experimental/b12x"
+REPO_ROOT = Path(__file__).resolve().parents[4]
+B12X_ROOT = REPO_ROOT / "flashinfer/experimental/b12x"
 
 _CACHE_DECORATORS = frozenset({"lru_cache", "cache"})
 _TENSOR_FACTORIES = frozenset(
@@ -146,9 +149,6 @@ def _annotation_mentions_tensor(annotation: ast.expr | None) -> bool:
 def _find_unregistered_global_cuda_tensor_dicts(
     tree: ast.Module, label: str
 ) -> list[str]:
-    if label == "_lib/device_constants.py":
-        return []
-
     program_caches: set[str] = set()
     for node in ast.walk(tree):
         if isinstance(node, ast.Call):
@@ -452,6 +452,52 @@ def test_detector_rejects_unregistered_global_cuda_tensor_dicts():
     assert (
         len(_find_unregistered_global_cuda_tensor_dicts(bad_bitor, "synthetic.py")) == 1
     )
+
+
+def test_b12x_device_constants_without_flashinfer_init():
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            """
+import sys
+from b12x._lib.dense_gemm import buffers
+from b12x._lib.device_constants import persistent_constant_allocator
+
+with persistent_constant_allocator(None):
+    unit = buffers._cached_alpha_one("cpu")
+    assert unit.item() == 1.0
+    assert buffers.alpha_one_resident("cpu") is unit
+assert "flashinfer" not in sys.modules
+""",
+        ],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def test_b12x_allocator_owns_core_gemm_unit_scale():
+    from b12x._lib import device_constants
+    from flashinfer import _device_constants as core
+    from flashinfer.gemm.gemm_mm_fp4_cute_dsl import _prepare_alpha_for_launch
+
+    allocated = []
+
+    def allocate(shape, *, dtype, device):
+        tensor = torch.empty(shape, dtype=dtype, device=device)
+        allocated.append(tensor)
+        return tensor
+
+    with device_constants.persistent_constant_allocator(allocate) as scope:
+        assert core.active_scope() is scope
+        unit = _prepare_alpha_for_launch(None, "cpu")
+        assert _prepare_alpha_for_launch(None, "cpu") is unit
+        assert len(allocated) == 1 and allocated[0] is unit
+        torch.testing.assert_close(unit, torch.ones(1, dtype=torch.float32))
+    assert core.active_scope() is not scope
 
 
 def test_device_constants_allocator_calling_convention():

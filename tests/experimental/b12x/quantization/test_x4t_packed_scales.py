@@ -244,6 +244,108 @@ def test_csf_preparation_preserves_scale_batches_and_shared_scratch(
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
+@pytest.mark.parametrize("mode", ["a16", "a8"])
+def test_mxfp4_csf_e8m0_clamp_matches_activation_mode(mode):
+    from b12x.loader._csf_blocks import export_csf_blocks
+    from b12x.moe import fused_moe
+    from b12x.moe._shared.kernels.w4a16.prepare import _E8M0_K32_BF16_MAX_SCALE_BYTE
+    from b12x.moe.fused_moe._impl import _e8m0_scale_to_w4a8_n64_sfb_inplace
+
+    device = require_b12x()
+    e, h, n = 4, 512, 192
+    overrides = np.array([0, 183, 184, 247, 248, 255], dtype=np.uint32)
+
+    def make_raw(rows, columns):
+        planes, logical = [], []
+        positions = np.array([0, 1, 2, 3, 4, 5], dtype=np.uint32)
+        for expert in range(e):
+            bits = (np.arange(rows * columns).reshape(rows, columns) + expert) % 2
+            selectors = np.packbits(bits.astype(np.uint8), axis=1, bitorder="little")
+            base = 120 + expert
+            values = (bits + base).astype(np.uint8)
+            values.flat[positions] = overrides
+            words = positions | (overrides << 24)
+            bases = np.full((rows // 16, 16), base, dtype=np.uint8)
+            stream = np.concatenate((bases, selectors.reshape(rows // 16, -1)), axis=1)
+            planes.append(
+                export_csf_blocks(
+                    torch.from_numpy(stream),
+                    torch.from_numpy(words),
+                    rows=rows,
+                    columns=columns,
+                    quantization="mxfp4",
+                )
+            )
+            logical.append(torch.from_numpy(values))
+        return CsfBlockPlanes(tuple(planes)), torch.stack(logical).to(device)
+
+    fc1, logical1 = make_raw(2 * n, h // 32)
+    fc2, logical2 = make_raw(h, n // 32)
+    w13 = torch.zeros((e, 2 * n, h // 2), dtype=torch.uint8, device=device)
+    w2 = torch.zeros((e, h, n // 2), dtype=torch.uint8, device=device)
+    scales13 = torch.empty((e, 2 * n, h // 32), dtype=torch.uint8, device=device)
+    scales2 = torch.empty((e, h, n // 32), dtype=torch.uint8, device=device)
+    plan = fused_moe.plan_weights(
+        source=fused_moe.PackedSource(format="fp4_e8m0_k32", w13_layout="w31"),
+        activation=fused_moe.ActivationSpec(
+            mode=mode,
+            nonlinearity="silu",
+            io_dtype=torch.bfloat16,
+        ),
+        geometry=fused_moe.MoEGeometry(
+            num_experts=e, hidden_size=h, intermediate_size=n
+        ),
+    )
+    experts = fused_moe.prepare_weights(
+        plan=plan,
+        weights=fused_moe.Mxfp4CsfWeights(
+            w13=w13,
+            w2=w2,
+            w13_scales=fc1,
+            w2_scales=fc2,
+            w13_scale_scratch=scales13,
+            w2_scale_scratch=scales2,
+        ),
+    )
+    scales13.fill_(0xD6)
+    scales2.fill_(0xD6)
+    experts._impl.nvfp4_csf.decode_all(scales13, scales2)
+    expected_max = _E8M0_K32_BF16_MAX_SCALE_BYTE if mode == "a16" else 247
+    assert int(scales13.max().item()) == expected_max
+    assert int(scales2.max().item()) == expected_max
+    if mode == "a16":
+        ref13 = _pack_e8m0_k32_scales(
+            logical1, size_k=h, size_n=2 * n, row_rotation=0, allow_k_tail=True
+        )
+        ref2 = _pack_e8m0_k32_scales(
+            logical2, size_k=n, size_n=h, row_rotation=0, allow_k_tail=True
+        )
+    else:
+        ref13 = _e8m0_scale_to_w4a8_n64_sfb_inplace(
+            logical1.clone(),
+            weight_E=e,
+            rows=2 * n,
+            k_dim=h,
+            row_rotation=n,
+            group_rows=n,
+        )
+        ref2 = _e8m0_scale_to_w4a8_n64_sfb_inplace(
+            logical2.clone(),
+            weight_E=e,
+            rows=h,
+            k_dim=n,
+            row_rotation=0,
+            group_rows=h,
+        )
+    torch.testing.assert_close(
+        scales13.reshape(-1), ref13.view(torch.uint8).reshape(-1), rtol=0, atol=0
+    )
+    torch.testing.assert_close(
+        scales2.reshape(-1), ref2.view(torch.uint8).reshape(-1), rtol=0, atol=0
+    )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
 @pytest.mark.parametrize("tp", [1, 2, 4, 8])
 @pytest.mark.parametrize("ids_dtype", [torch.int32, torch.int64])
 @pytest.mark.parametrize("mode", ["direct", "sorted", "counts"])

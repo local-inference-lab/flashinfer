@@ -1409,3 +1409,122 @@ def test_fused_indexer_page_splits1_barrier_and_acquire_merge_state():
         g.replay()
     torch.cuda.synchronize(dev)
     _assert_varlen_topk_matches_golden(out_i, out_v, golden_p, topk, atol=2e-2)
+
+
+@pytest.mark.parametrize("initialize", [True, False])
+def test_paged_scratch_shared_arena_poisoned_merge_state_no_deadlock(initialize: bool):
+    """Shared scratch arenas and _initialize=False binds must zero merge_state per launch.
+
+    Regression test: _materialize_indexer_paged_scratch previously set
+    fused_indexer_merge_state_preinitialized=True whenever fused_merge_state existed,
+    skipping the per-launch state_need memset even when another operator overwrote
+    the shared scratch buffer (or _initialize=False bound uninitialized scratch)
+    and deadlocking the cross-CTA atomic merge counter.
+    """
+    from b12x.attention.dsa_indexer.paged import index_topk_fp8
+    from b12x.attention.dsa_indexer.reference import pack_index_k_cache_reference
+    from b12x.attention.dsa_indexer.scratch import (
+        B12XIndexerPagedScratchCaps,
+        plan_indexer_paged_scratch,
+    )
+
+    from ..conftest import require_b12x
+
+    dev = require_b12x()
+    torch.manual_seed(703)
+    rows, pages, heads, topk = 2, 32, 32, 512
+    q = (torch.randn((rows, heads, 128), device=dev) * 0.5).to(torch.float8_e4m3fn)
+    w = torch.randn((rows, heads), dtype=torch.float32, device=dev)
+    k_cache = pack_index_k_cache_reference(torch.randn((pages * _PS, 128), device=dev))
+    pt = (
+        torch.randperm(pages, dtype=torch.int32, device=dev)
+        .unsqueeze(0)
+        .expand(rows, -1)
+        .contiguous()
+    )
+    seqlens = torch.full((rows,), pages * _PS, dtype=torch.int32, device=dev)
+    active_width = torch.tensor([pages * _PS], dtype=torch.int32, device=dev)
+    out_i = torch.empty((rows, topk), dtype=torch.int32, device=dev)
+    out_v = torch.empty((rows, topk), dtype=torch.float32, device=dev)
+
+    caps = B12XIndexerPagedScratchCaps(
+        device=dev,
+        num_q_heads=heads,
+        max_q_rows=rows,
+        max_page_table_width=pages,
+        topk=topk,
+        page_size=_PS,
+        mode="decode",
+    )
+    plan = plan_indexer_paged_scratch(caps)
+    spec = plan.scratch_specs()[0]
+    shared_scratch = torch.full(spec.shape, 255, dtype=spec.dtype, device=dev)
+    binding = plan.bind(
+        scratch=shared_scratch,
+        real_page_table=pt,
+        cache_seqlens_int32=seqlens,
+        active_width=active_width,
+        _initialize=initialize,
+    )
+    assert binding.route == "paged_fused"
+    assert binding.scratch.fused_indexer_merge_state_preinitialized is False
+
+    # Poison shared scratch with 0xFF before eager call to simulate prior arena users.
+    shared_scratch.fill_(255)
+    index_topk_fp8(
+        q_fp8=q,
+        weights=w,
+        index_k_cache=k_cache,
+        binding=binding,
+        page_size=_PS,
+        topk=topk,
+        expected_num_q_heads=heads,
+        out_indices=out_i,
+        out_scores=out_v,
+        allow_transient_fold_buffers=False,
+    )
+    torch.cuda.synchronize(dev)
+
+    # Capture graph with subsequent scratch poisoning and replay repeatedly.
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        index_topk_fp8(
+            q_fp8=q,
+            weights=w,
+            index_k_cache=k_cache,
+            binding=binding,
+            page_size=_PS,
+            topk=topk,
+            expected_num_q_heads=heads,
+            out_indices=out_i,
+            out_scores=out_v,
+            allow_transient_fold_buffers=False,
+        )
+        shared_scratch.fill_(255)
+    for _ in range(5):
+        out_i.fill_(-1)
+        out_v.fill_(float("nan"))
+        graph.replay()
+    torch.cuda.synchronize(dev)
+
+    ref_i, ref_v = run_fused_paged_indexer(
+        q_bytes=q.view(torch.uint8),
+        weights=w,
+        k_quant_bytes=k_cache[:, : _PS * 128].view(pages, _PS, 128),
+        k_scales=k_cache[:, _PS * 128 :].view(torch.float32).view(pages, _PS),
+        real_page_table=pt,
+        seqlens=seqlens,
+        num_heads=heads,
+        topk=topk,
+        ctas_per_group=1,
+        merge_threshold=1 << 30,
+    )
+    torch.cuda.synchronize(dev)
+    for r in range(rows):
+        torch.testing.assert_close(
+            torch.sort(out_v[r], descending=True).values,
+            torch.sort(ref_v[r], descending=True).values,
+            rtol=0,
+            atol=0,
+        )
+        assert set(out_i[r].cpu().tolist()) == set(ref_i[r].cpu().tolist())

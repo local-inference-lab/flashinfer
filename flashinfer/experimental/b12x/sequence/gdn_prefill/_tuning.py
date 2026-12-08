@@ -111,15 +111,24 @@ class GdnPrefillConfig(PrefillConfig):
         }
 
 
+def _window_bytes_budget(device) -> int:
+    if device is not None and device.compute_capability == (12, 1):
+        # GB10 (SM121) has a 24 MiB L2 cache; keep two pipeline windows (~18 MiB) L2-resident.
+        return 9 << 20
+    return WINDOW_BYTES_BUDGET
+
+
 def _default_config(query: GdnPrefillQuery, device) -> GdnPrefillConfig:
-    del device
     return GdnPrefillConfig(
         backend=BACKEND,
         v_split=64,
         k_split=1,
         stages=3,
         window_tiles=default_window_tiles(
-            query.heads, query.max_tokens, query.max_seqs
+            query.heads,
+            query.max_tokens,
+            query.max_seqs,
+            window_bytes_budget=_window_bytes_budget(device),
         ),
     )
 
@@ -225,22 +234,22 @@ def _tuning_parameters(query: GdnPrefillQuery, device):
             },
             autotune_effort=query.autotune_effort,
         )
-    del device
     capacity = tiles_capacity(query.max_tokens, query.max_seqs)
+    l2_budget = _window_bytes_budget(device)
+    l2_default = default_window_tiles(
+        query.heads, query.max_tokens, query.max_seqs, window_bytes_budget=l2_budget
+    )
     # A window is the tile band the pipeline keeps prepared in L2; one, two and
     # four windows bracket the residency/overlap trade within a factor of two.
     # The widest window whose prepared tiles fit the L2 budget is the other end
     # of that trade and lies below the whole ladder once capacity exceeds it.
-    windows = tuple(
-        sorted(
-            {
-                capacity,
-                -(-capacity // 2),
-                -(-capacity // 4),
-                default_window_tiles(query.heads, query.max_tokens, query.max_seqs),
-            }
-        )
-    )
+    window_set = {
+        capacity,
+        -(-capacity // 2),
+        -(-capacity // 4),
+        l2_default,
+    }
+    windows = tuple(sorted(window_set))
     # Segments at or above max_tokens all plan one segment per sequence: the
     # same segment count, window and work, over a wider shared-memory band.
     covering = tuple(value for value in SEGMENT_CHOICES if value >= query.max_tokens)

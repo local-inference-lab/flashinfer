@@ -86,7 +86,11 @@ from b12x.moe.fused_moe._impl import (
     _e8m0_scale_to_w4a8_sfb_inplace,
     _launch_dynamic_topk_sum,
 )
-from b12x._lib.utils.device import current_cuda_stream, get_hardware_info
+from b12x._lib.utils.device import (
+    current_cuda_stream,
+    get_hardware_info,
+    get_visible_sm_count,
+)
 from b12x._lib.utils.pdl import sm120_consumer_pdl_enabled
 from b12x.moe._shared.p8.options import GLM53_SERVING_OPTIONS, P8RuntimeOptions
 
@@ -1800,6 +1804,7 @@ class P8NativeTPMoE:
             config=0 if config is None else config.mac,
             policy=self.grid_policy,
             pin=self.mac_override,
+            max_clusters=get_visible_sm_count(self.device),
         )
         for _tbl_name, _tbl, _expected_dtype in (
             ("expert_rate", self.expert_rate, torch.int32),

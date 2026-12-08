@@ -21,10 +21,12 @@ from b12x.moe.fused_moe._binding_ops import (
 )
 from b12x.norm import mhc
 from b12x.norm.mhc import _impl as mhc_impl
+from b12x.norm.mhc import _split_lagged as _split_lagged_mod
 from b12x.norm.mhc._split_lagged import (
     SPLIT_LAGGED_MAX_TOKENS,
     compile_cluster_post_y_norm,
     compile_readonly_fn_sinkhorn,
+    readonly_fn_wide_grid_ctas,
     split_lagged_cluster_size,
     split_lagged_partials_shape,
     supports_split_lagged,
@@ -235,10 +237,17 @@ def test_split_lagged_mhc_matches_reference_and_emits_bit_exact_mxfp8(
     assert torch.equal(a_scales, as_ref)
 
     # Feeding the exact reference residual_out proves ReadOnlyFnPartial + _SplitFinalize
-    # matches _FusedPartial + _FusedFinalize to 0 ULP for M > 8 (and <= 1e-5 for M <= 8 k-split).
+    # matches _FusedPartial + _FusedFinalize to 0 ULP when one CTA per K-tile is launched
+    # (M > 8 and wide_grid_ctas == hidden // 32), and within <= 1e-5 when CTAs fold multiple
+    # K-tiles (M <= 8 k-split or small-SM GPUs with sm_count <= 64).
+    sm_count = _split_lagged_mod._available_sm_count(ordinal)
+    if sm_count is None:
+        sm_count = int(torch.cuda.get_device_properties(device).multi_processor_count)
+    full_k_tiles = hidden // 32
+    uses_full_wide_grid = readonly_fn_wide_grid_ctas(hidden, sm_count) == full_k_tiles
     fn_sink_runner(out_ref, fn, scale, bias, partials, pre_new, post_new, comb_new)
     torch.cuda.synchronize()
-    if tokens > 8:
+    if tokens > 8 and uses_full_wide_grid:
         assert torch.equal(pre_new, pre_ref)
         assert torch.equal(post_new, post_ref)
         assert torch.equal(comb_new, comb_ref)
@@ -246,6 +255,24 @@ def test_split_lagged_mhc_matches_reference_and_emits_bit_exact_mxfp8(
         torch.testing.assert_close(pre_new, pre_ref, atol=1e-5, rtol=1e-5)
         torch.testing.assert_close(post_new, post_ref, atol=1e-5, rtol=1e-5)
         torch.testing.assert_close(comb_new, comb_ref, atol=1e-5, rtol=1e-5)
+        if tokens > 8:
+            full_grid_runner = compile_readonly_fn_sinkhorn(
+                ordinal,
+                hidden,
+                1e-20,
+                1e-6,
+                20,
+                max_tokens=SPLIT_LAGGED_MAX_TOKENS,
+                wide_grid_ctas=full_k_tiles,
+            )
+            load_programs(full_grid_runner)
+            full_grid_runner(
+                out_ref, fn, scale, bias, partials, pre_new, post_new, comb_new
+            )
+            torch.cuda.synchronize()
+            assert torch.equal(pre_new, pre_ref)
+            assert torch.equal(post_new, post_ref)
+            assert torch.equal(comb_new, comb_ref)
 
 
 @pytest.mark.parametrize("tokens", [1, 8, 16, 32, 64, 128])

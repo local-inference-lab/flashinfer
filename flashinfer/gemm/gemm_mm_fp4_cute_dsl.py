@@ -20,6 +20,7 @@ from typing import Optional
 
 import torch
 
+from .._device_constants import get_device_constant
 from ..utils import get_device_index
 
 logger = logging.getLogger(__name__)
@@ -250,21 +251,19 @@ def _make_blockscaled_gemm_compile_fn(
     return compile_kernel
 
 
-_CUTE_DSL_ALPHA_ONE_CACHE: dict = {}
+def _make_alpha_one(device, allocate):
+    return allocate((1,), dtype=torch.float32, device=device).fill_(1.0)
 
 
 def _prepare_alpha_for_launch(alpha_tensor, device):
-    """Prepare alpha as a 1-dim float32 device tensor with shape [1].
+    """Return the explicit scale or a unit scale owned by the active scope.
 
-    When *alpha_tensor* is ``None``, returns a cached ``tensor([1.0])``
-    on *device* (allocated once, reused forever).
+    Prewarm the implicit scale in that scope before CUDA graph capture.
     """
     if alpha_tensor is None:
-        cached = _CUTE_DSL_ALPHA_ONE_CACHE.get(device)
-        if cached is None:
-            cached = torch.tensor([1.0], dtype=torch.float32, device=device)
-            _CUTE_DSL_ALPHA_ONE_CACHE[device] = cached
-        return cached
+        return get_device_constant(
+            "flashinfer.cute_dsl_gemm.alpha_one", device, _make_alpha_one
+        )
     if alpha_tensor.dim() == 0:
         return alpha_tensor.unsqueeze(0)
     return alpha_tensor.reshape(1)

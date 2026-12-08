@@ -57,17 +57,20 @@ from b12x._lib.intrinsics.memory import (
     ld_global_v4_f32,
     ld_shared_u16_offset,
     ld_shared_u8_offset,
+    ld_shared_v2_u32,
     ld_shared_v4_u32,
     ldmatrix_m8n8x2_b16,
     ldmatrix_m8n8x4_b16,
     ldmatrix_m16n16x1_trans_b8,
     quantize_scaled_store_shared_v2_e4m3,
     shared_ptr_to_u32,
+    st_global_u32,
     st_shared_u8,
     st_shared_v4_u32,
 )
 from b12x._lib.intrinsics.conversion import (
     cvt_e4m3_to_f32_via_f16,
+    cvt_f32x4_to_e4m3x4,
     dequant_kv_e4m3_pair_to_bf16x2,
     f16x2_to_f32x2,
     fp4_decode_2,
@@ -101,7 +104,10 @@ from .decode_math import (
     s1_qk_nope_block_scaled,
     s6_xv_nope,
     st_shared_f32,
+    s7_compute_inv_normalizers,
     s7_epilogue,
+    s7_stage_bf16_smem,
+    s7_write_base2_lse,
 )
 from .io_mg import io_issue_gather_dsv4_nope, io_issue_gather_glm_mg
 from .smem_mg import (
@@ -2749,6 +2755,279 @@ def _run_dsv41_bf16_tile(
             acc1_frag[at * 4 + 1] = acc1[at][1]
             acc1_frag[at * 4 + 2] = acc1[at][2]
             acc1_frag[at * 4 + 3] = acc1[at][3]
+
+
+@dsl_user_op
+def _bf16x2_to_f32x2(packed: Uint32, *, loc=None, ip=None):
+    res = llvm.inline_asm(
+        llvm.StructType.get_literal([T.f32(), T.f32()]),
+        [Uint32(packed).ir_value(loc=loc, ip=ip)],
+        "{\n"
+        "  .reg .b16 h0, h1;\n"
+        "  mov.b32 {h0, h1}, $2;\n"
+        "  cvt.f32.bf16 $0, h0;\n"
+        "  cvt.f32.bf16 $1, h1;\n"
+        "}",
+        "=f,=f,r",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return (
+        Float32(llvm.extractvalue(T.f32(), res, [0], loc=loc, ip=ip)),
+        Float32(llvm.extractvalue(T.f32(), res, [1], loc=loc, ip=ip)),
+    )
+
+
+@dsl_user_op
+def _mxfp8_fast_b16_scale(amax: Float32, *, loc=None, ip=None):
+    """Exact bit-equivalent of wo_mxfp8.py FAST_B16_SCALE -> (scale_u8, inv_scale)."""
+    res = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32(), T.f32()]),
+        [Float32(amax).ir_value(loc=loc, ip=ip)],
+        "{\n"
+        "  .reg .u32 bits, bexp, mant, inv_bits;\n"
+        "  .reg .s32 sexp;\n"
+        "  .reg .pred p_round, p_pos, p_max;\n"
+        "  mov.b32 bits, $2;\n"
+        "  shr.b32 bexp, bits, 23;\n"
+        "  and.b32 bexp, bexp, 255;\n"
+        "  and.b32 mant, bits, 0x7fffff;\n"
+        "  sub.s32 sexp, bexp, 135;\n"
+        "  setp.gt.u32 p_round, mant, 0x600000;\n"
+        "  @p_round add.s32 sexp, sexp, 1;\n"
+        "  max.s32 sexp, sexp, -127;\n"
+        "  min.s32 sexp, sexp, 127;\n"
+        "  setp.gt.f32 p_pos, $2, 0f00000000;\n"
+        "  @!p_pos mov.s32 sexp, 0;\n"
+        "  add.s32 $0, sexp, 127;\n"
+        "  setp.eq.s32 p_max, sexp, 127;\n"
+        "  sub.u32 inv_bits, 127, sexp;\n"
+        "  shl.b32 inv_bits, inv_bits, 23;\n"
+        "  @p_max mov.u32 inv_bits, 0x00400000;\n"
+        "  mov.b32 $1, inv_bits;\n"
+        "}",
+        "=r,=f,f",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return (
+        Uint32(llvm.extractvalue(T.i32(), res, [0], loc=loc, ip=ip)),
+        Float32(llvm.extractvalue(T.f32(), res, [1], loc=loc, ip=ip)),
+    )
+
+
+@cute.jit
+def s7_epilogue_mxfp8_wo(
+    acc_nope,
+    acc_rope,
+    global_max,
+    global_sum,
+    out_lse: cute.Tensor,
+    positions: cute.Tensor,
+    cos_sin_cache: cute.Tensor,
+    mxfp8_values: cute.Tensor,
+    mxfp8_scale_rows: cute.Tensor,
+    mxfp8_scale_phys: cute.Tensor,
+    token_idx: Int32,
+    mxfp8_tokens: Int32,
+    mxfp8_m_tiles: Int32,
+    warp_id: Int32,
+    lane: Int32,
+    *,
+    n_v_chunks: cutlass.Constexpr,
+    v_chunk: cutlass.Constexpr,
+    d_nope: cutlass.Constexpr,
+    d_rope: cutlass.Constexpr,
+    n_warps: cutlass.Constexpr,
+    valid_hpb: cutlass.Constexpr,
+    nt_per_warp_xv: cutlass.Constexpr,
+    v_has_rope: cutlass.Constexpr,
+    has_attn_sink: cutlass.Constexpr,
+    attn_sink,
+    head_base: Int32,
+    staging_base_addr: Int32,
+    cos_sin_smem_addr: Int32,
+    d_v: cutlass.Constexpr,
+    num_threads: cutlass.Constexpr,
+    barrier_id: cutlass.Constexpr,
+    heads_per_group: cutlass.Constexpr,
+    cos_sin_stride: cutlass.Constexpr,
+    load_cos_sin: cutlass.Constexpr = True,
+    contiguous_warp_dims: cutlass.Constexpr = False,
+):
+    """Fused MLA epilogue: normalize -> SMEM BF16 stage -> inv-RoPE + MXFP8 WO quant.
+
+    Matches s7_epilogue (BF16 staging) followed by wo_mxfp8._quantize_attention_inv_rope_to_tdg_kernel
+    bit-for-bit on values, scale_rows, and MMA-swizzled scale_physical buffers, eliminating
+    the intermediate [M, H, 512] BF16 output tensor and standalone quant launch.
+    """
+    gid = lane >> Int32(2)
+    inv_g0, inv_g1 = s7_compute_inv_normalizers(
+        global_max,
+        global_sum,
+        gid,
+        valid_hpb=valid_hpb,
+        use_attn_sink=has_attn_sink,
+        attn_sink=attn_sink,
+        head_base=head_base,
+        fast_rcp=True,
+    )
+
+    # Stage [valid_hpb, d_v] BF16 into dead kv_fp8 SMEM (16 KiB max).
+    s7_stage_bf16_smem(
+        acc_nope,
+        acc_rope,
+        inv_g0,
+        inv_g1,
+        warp_id,
+        lane,
+        staging_base_addr,
+        n_v_chunks=n_v_chunks,
+        v_chunk=v_chunk,
+        d_nope=d_nope,
+        d_v=d_v,
+        n_warps=n_warps,
+        valid_hpb=valid_hpb,
+        nt_per_warp_xv=nt_per_warp_xv,
+        v_has_rope=v_has_rope,
+        rope_tiles_per_warp=d_rope // (n_warps * 8),
+        streaming_output=True,
+        bf16x2_rope=True,
+        contiguous_warp_dims=contiguous_warp_dims,
+    )
+
+    if cutlass.const_expr(load_cos_sin):
+        tid_flat = warp_id * Int32(32) + lane
+        if tid_flat < Int32(64):
+            pos = Int64(positions[token_idx])
+            cs_val = Float32(
+                cos_sin_cache[pos * Int64(cos_sin_stride) + Int64(tid_flat)]
+            )
+            st_shared_f32(cos_sin_smem_addr + tid_flat * Int32(4), cs_val)
+
+    cute.arch.barrier(barrier_id=barrier_id, number_of_threads=num_threads)
+
+    # 8 warps handle 2 heads/warp; 4 sub-groups of 8 lanes handle 4x32=128 cols/iter.
+    tile_m = token_idx >> Int32(7)
+    row4 = (token_idx >> Int32(5)) & Int32(3)
+    row32 = token_idx & Int32(31)
+    phys_row_off = Int64(row32 * Int32(16) + row4 * Int32(4))
+    sub = lane >> Int32(3)
+    sl = lane & Int32(7)
+    group_width = heads_per_group * 512
+    sf_cols = heads_per_group * 16
+    k_tiles = heads_per_group * 4
+
+    for hi in cutlass.range_constexpr(2):
+        h_local = warp_id * Int32(2) + Int32(hi)
+        if h_local < Int32(valid_hpb):
+            global_head = head_base + h_local
+            group = global_head // Int32(heads_per_group)
+            head_in_group = global_head - group * Int32(heads_per_group)
+            group_tok = group.to(Int64) * mxfp8_tokens.to(Int64) + token_idx.to(Int64)
+            val_head_off = group_tok * Int64(group_width) + head_in_group.to(
+                Int64
+            ) * Int64(512)
+            sr_head_off = group_tok * Int64(sf_cols) + head_in_group.to(Int64) * Int64(
+                16
+            )
+            sp_head_off = (
+                (group.to(Int64) * mxfp8_m_tiles.to(Int64) + tile_m.to(Int64))
+                * Int64(k_tiles * 512)
+                + head_in_group.to(Int64) * Int64(4 * 512)
+                + phys_row_off
+            )
+            smem_head_addr = staging_base_addr + h_local * Int32(512 * 2)
+
+            for block4 in cutlass.range_constexpr(4):
+                blk32 = Int32(block4 * 4) + sub
+                d0 = blk32 * Int32(32) + sl * Int32(4)
+                w0, w1 = ld_shared_v2_u32(smem_head_addr + d0 * Int32(2))
+                v0, v1 = _bf16x2_to_f32x2(w0)
+                v2, v3 = _bf16x2_to_f32x2(w1)
+                if cutlass.const_expr(block4 == 3):
+                    if sub >= Int32(2):
+                        p0 = (sub - Int32(2)) * Int32(16) + sl * Int32(2)
+                        p1 = p0 + Int32(1)
+                        c0 = ld_shared_f32(cos_sin_smem_addr + p0 * Int32(4))
+                        s0 = ld_shared_f32(
+                            cos_sin_smem_addr + (p0 + Int32(32)) * Int32(4)
+                        )
+                        c1 = ld_shared_f32(cos_sin_smem_addr + p1 * Int32(4))
+                        s1 = ld_shared_f32(
+                            cos_sin_smem_addr + (p1 + Int32(32)) * Int32(4)
+                        )
+                        r0 = v0 * c0 + v1 * s0
+                        r1 = v1 * c0 - v0 * s0
+                        r2 = v2 * c1 + v3 * s1
+                        r3 = v3 * c1 - v2 * s1
+                        v0, v1, v2, v3 = r0, r1, r2, r3
+                amax = fmax_f32(
+                    fmax_f32(fabs_f32(v0), fabs_f32(v1)),
+                    fmax_f32(fabs_f32(v2), fabs_f32(v3)),
+                )
+                amax = fmax_f32(
+                    amax,
+                    cute.arch.shuffle_sync_bfly(amax, offset=4, mask_and_clamp=0x1807),
+                )
+                amax = fmax_f32(
+                    amax,
+                    cute.arch.shuffle_sync_bfly(amax, offset=2, mask_and_clamp=0x1807),
+                )
+                amax = fmax_f32(
+                    amax,
+                    cute.arch.shuffle_sync_bfly(amax, offset=1, mask_and_clamp=0x1807),
+                )
+                scale_u8, inv_scale = _mxfp8_fast_b16_scale(amax)
+                packed_fp8 = cvt_f32x4_to_e4m3x4(
+                    v0 * inv_scale, v1 * inv_scale, v2 * inv_scale, v3 * inv_scale
+                )
+                st_global_u32(
+                    get_ptr_as_int64(mxfp8_values, val_head_off + d0.to(Int64)),
+                    packed_fp8,
+                )
+                sf0 = cute.arch.shuffle_sync(scale_u8, Int32(0))
+                sf1 = cute.arch.shuffle_sync(scale_u8, Int32(8))
+                sf2 = cute.arch.shuffle_sync(scale_u8, Int32(16))
+                sf3 = cute.arch.shuffle_sync(scale_u8, Int32(24))
+                if lane == Int32(0):
+                    packed_sf = (
+                        sf0
+                        | (sf1 << Uint32(8))
+                        | (sf2 << Uint32(16))
+                        | (sf3 << Uint32(24))
+                    )
+                    st_global_u32(
+                        get_ptr_as_int64(
+                            mxfp8_scale_rows, sr_head_off + Int64(block4 * 4)
+                        ),
+                        packed_sf,
+                    )
+                    st_global_u32(
+                        get_ptr_as_int64(
+                            mxfp8_scale_phys, sp_head_off + Int64(block4 * 512)
+                        ),
+                        packed_sf,
+                    )
+
+    # Base-2 LSE writeback (shared with s7_epilogue).
+    s7_write_base2_lse(
+        global_max,
+        global_sum,
+        out_lse,
+        warp_id,
+        lane,
+        valid_hpb=valid_hpb,
+        use_attn_sink=has_attn_sink,
+        attn_sink=attn_sink,
+        head_base=head_base,
+    )
 
 
 @cute.jit
@@ -5721,6 +6000,9 @@ class UnifiedPrefillMGKernel:
         head_offset=0,
         valid_hpb=None,
         pack_hilo_rows=False,
+        fuse_mxfp8_wo=False,
+        mxfp8_heads_per_group=0,
+        mxfp8_cos_sin_stride=64,
     ):
         self.traits = traits
         self.layout = layout
@@ -5732,9 +6014,14 @@ class UnifiedPrefillMGKernel:
         self.q_stride_head = int(q_stride[1])
         self.q_stride_dim = int(q_stride[2])
         self.indices_stride_row = int(indices_stride0)
-        self.output_stride_row = int(output_stride[0])
-        self.output_stride_head = int(output_stride[1])
-        self.output_stride_dim = int(output_stride[2])
+        if output_stride is None:
+            self.output_stride_row = 0
+            self.output_stride_head = 0
+            self.output_stride_dim = 0
+        else:
+            self.output_stride_row = int(output_stride[0])
+            self.output_stride_head = int(output_stride[1])
+            self.output_stride_dim = int(output_stride[2])
         self.out_lse_stride_row = int(out_lse_stride[0])
         self.out_lse_stride_head = int(out_lse_stride[1])
         self.has_sink = bool(has_sink)
@@ -5761,6 +6048,9 @@ class UnifiedPrefillMGKernel:
         self.head_offset = int(head_offset)
         self.valid_hpb = int(traits.hpb if valid_hpb is None else valid_hpb)
         self.pack_hilo_rows = bool(pack_hilo_rows)
+        self.fuse_mxfp8_wo = bool(fuse_mxfp8_wo)
+        self.mxfp8_heads_per_group = int(mxfp8_heads_per_group)
+        self.mxfp8_cos_sin_stride = int(mxfp8_cos_sin_stride)
         # MG head-group count (1 for heads==16, 2 for heads % 32 == 0). Derived
         # from the layout (heads_per_cta // hpb) and threaded as a compile-time
         # const so every group-1 op const_expr-elides for n_hg==1.
@@ -5801,6 +6091,7 @@ class UnifiedPrefillMGKernel:
             and not self.row_xor
             and self.head_offset == 0
             and not self.pack_hilo_rows
+            and not self.fuse_mxfp8_wo
         )
 
     @cute.jit
@@ -5892,6 +6183,106 @@ class UnifiedPrefillMGKernel:
             stream=stream,
         )
 
+    @cute.jit
+    def call_mxfp8(
+        self,
+        q_all: cute.Tensor,
+        kv_cache_u8: cute.Tensor,
+        indices: cute.Tensor,
+        topk_length: cute.Tensor,
+        attn_sink: cute.Tensor,
+        out_lse: cute.Tensor,
+        sm_scale_log2: Float32,
+        latent_scale: Float32,
+        stride_kv_block: Int64,
+        positions: cute.Tensor,
+        cos_sin_cache: cute.Tensor,
+        mxfp8_values: cute.Tensor,
+        mxfp8_scale_rows: cute.Tensor,
+        mxfp8_scale_phys: cute.Tensor,
+        mxfp8_tokens: Int32,
+        mxfp8_m_tiles: Int32,
+        num_tokens: Int32,
+        stream: cuda.CUstream,
+    ):
+        self.kernel_mxfp8(
+            q_all,
+            kv_cache_u8,
+            indices,
+            topk_length,
+            attn_sink,
+            out_lse,
+            sm_scale_log2,
+            latent_scale,
+            stride_kv_block,
+            positions,
+            cos_sin_cache,
+            mxfp8_values,
+            mxfp8_scale_rows,
+            mxfp8_scale_phys,
+            mxfp8_tokens,
+            mxfp8_m_tiles,
+        ).launch(
+            grid=(num_tokens * Int32(self.replicate_h), 1, 1),
+            block=[self.block_threads, 1, 1],
+            min_blocks_per_mp=1,
+            stream=stream,
+        )
+
+    @cute.jit
+    def call_dual_mxfp8(
+        self,
+        q_all: cute.Tensor,
+        kv_cache_u8: cute.Tensor,
+        indices: cute.Tensor,
+        topk_length: cute.Tensor,
+        attn_sink: cute.Tensor,
+        out_lse: cute.Tensor,
+        sm_scale_log2: Float32,
+        latent_scale: Float32,
+        stride_kv_block: Int64,
+        extra_kv_cache_u8: cute.Tensor,
+        extra_indices: cute.Tensor,
+        extra_topk_length: cute.Tensor,
+        stride_extra_kv_block: Int64,
+        positions: cute.Tensor,
+        cos_sin_cache: cute.Tensor,
+        mxfp8_values: cute.Tensor,
+        mxfp8_scale_rows: cute.Tensor,
+        mxfp8_scale_phys: cute.Tensor,
+        mxfp8_tokens: Int32,
+        mxfp8_m_tiles: Int32,
+        num_tokens: Int32,
+        stream: cuda.CUstream,
+    ):
+        self.kernel_dual_mxfp8(
+            q_all,
+            kv_cache_u8,
+            indices,
+            topk_length,
+            attn_sink,
+            out_lse,
+            sm_scale_log2,
+            latent_scale,
+            stride_kv_block,
+            extra_kv_cache_u8,
+            extra_indices,
+            extra_topk_length,
+            stride_extra_kv_block,
+            positions,
+            cos_sin_cache,
+            mxfp8_values,
+            mxfp8_scale_rows,
+            mxfp8_scale_phys,
+            mxfp8_tokens,
+            mxfp8_m_tiles,
+        ).launch(
+            grid=(num_tokens * Int32(self.replicate_h), 1, 1),
+            block=[self.block_threads, 1, 1],
+            min_blocks_per_mp=1,
+            stream=stream,
+        )
+
     @cute.kernel
     def kernel(
         self,
@@ -5968,6 +6359,104 @@ class UnifiedPrefillMGKernel:
             row_xor=cutlass.const_expr(self.row_xor),
         )
 
+    @cute.kernel
+    def kernel_mxfp8(
+        self,
+        q_all: cute.Tensor,
+        kv_cache_u8: cute.Tensor,
+        indices: cute.Tensor,
+        topk_length: cute.Tensor,
+        attn_sink: cute.Tensor,
+        out_lse: cute.Tensor,
+        sm_scale_log2: Float32,
+        latent_scale: Float32,
+        stride_kv_block: Int64,
+        positions: cute.Tensor,
+        cos_sin_cache: cute.Tensor,
+        mxfp8_values: cute.Tensor,
+        mxfp8_scale_rows: cute.Tensor,
+        mxfp8_scale_phys: cute.Tensor,
+        mxfp8_tokens: Int32,
+        mxfp8_m_tiles: Int32,
+    ):
+        self._body(
+            q_all,
+            kv_cache_u8,
+            indices,
+            topk_length,
+            attn_sink,
+            q_all,
+            out_lse,
+            sm_scale_log2,
+            latent_scale,
+            stride_kv_block,
+            kv_cache_u8,
+            indices,
+            topk_length,
+            stride_kv_block,
+            has_extra=False,
+            row_xor=False,
+            fuse_mxfp8_wo=True,
+            positions=positions,
+            cos_sin_cache=cos_sin_cache,
+            mxfp8_values=mxfp8_values,
+            mxfp8_scale_rows=mxfp8_scale_rows,
+            mxfp8_scale_phys=mxfp8_scale_phys,
+            mxfp8_tokens=mxfp8_tokens,
+            mxfp8_m_tiles=mxfp8_m_tiles,
+        )
+
+    @cute.kernel
+    def kernel_dual_mxfp8(
+        self,
+        q_all: cute.Tensor,
+        kv_cache_u8: cute.Tensor,
+        indices: cute.Tensor,
+        topk_length: cute.Tensor,
+        attn_sink: cute.Tensor,
+        out_lse: cute.Tensor,
+        sm_scale_log2: Float32,
+        latent_scale: Float32,
+        stride_kv_block: Int64,
+        extra_kv_cache_u8: cute.Tensor,
+        extra_indices: cute.Tensor,
+        extra_topk_length: cute.Tensor,
+        stride_extra_kv_block: Int64,
+        positions: cute.Tensor,
+        cos_sin_cache: cute.Tensor,
+        mxfp8_values: cute.Tensor,
+        mxfp8_scale_rows: cute.Tensor,
+        mxfp8_scale_phys: cute.Tensor,
+        mxfp8_tokens: Int32,
+        mxfp8_m_tiles: Int32,
+    ):
+        self._body(
+            q_all,
+            kv_cache_u8,
+            indices,
+            topk_length,
+            attn_sink,
+            q_all,
+            out_lse,
+            sm_scale_log2,
+            latent_scale,
+            stride_kv_block,
+            extra_kv_cache_u8,
+            extra_indices,
+            extra_topk_length,
+            stride_extra_kv_block,
+            has_extra=True,
+            row_xor=cutlass.const_expr(self.row_xor),
+            fuse_mxfp8_wo=True,
+            positions=positions,
+            cos_sin_cache=cos_sin_cache,
+            mxfp8_values=mxfp8_values,
+            mxfp8_scale_rows=mxfp8_scale_rows,
+            mxfp8_scale_phys=mxfp8_scale_phys,
+            mxfp8_tokens=mxfp8_tokens,
+            mxfp8_m_tiles=mxfp8_m_tiles,
+        )
+
     @cute.jit
     def _body(
         self,
@@ -5988,6 +6477,14 @@ class UnifiedPrefillMGKernel:
         *,
         has_extra: cutlass.Constexpr = False,
         row_xor: cutlass.Constexpr = False,
+        fuse_mxfp8_wo: cutlass.Constexpr = False,
+        positions=None,
+        cos_sin_cache=None,
+        mxfp8_values=None,
+        mxfp8_scale_rows=None,
+        mxfp8_scale_phys=None,
+        mxfp8_tokens=Int32(0),
+        mxfp8_m_tiles=Int32(0),
     ):
         t = self.traits
         L = self.layout
@@ -8350,53 +8847,92 @@ class UnifiedPrefillMGKernel:
                 for at in range(n_acc_tiles)
             ]
             rope0 = [rope0_frag[0], rope0_frag[1], rope0_frag[2], rope0_frag[3]]
-            out_o0 = cute.make_tensor(
-                output.iterator
-                + token_idx.to(Int64) * Int64(self.output_stride_row)
-                + head_base.to(Int64) * Int64(self.output_stride_head),
-                cute.make_layout(
-                    (self.valid_hpb, t.d_v),
-                    stride=(self.output_stride_head, self.output_stride_dim),
-                ),
-            )
             out_lse0 = cute.make_tensor(
                 out_lse.iterator
                 + token_idx.to(Int64) * Int64(self.out_lse_stride_row)
                 + head_base.to(Int64) * Int64(self.out_lse_stride_head),
                 cute.make_layout((self.valid_hpb,), stride=(self.out_lse_stride_head,)),
             )
-            s7_epilogue(
-                fin0,
-                rope0,
-                final_gmax0,
-                [gsum0_frag[0], gsum0_frag[1]],
-                out_o0,
-                out_lse0,
-                warp_id,
-                lane,
-                n_v_chunks=t.n_v_chunks,
-                v_chunk=t.quant_tile,
-                d_nope=t.d_nope,
-                d_rope=t.d_rope,
-                n_warps=8,
-                valid_hpb=self.valid_hpb,
-                nt_per_warp_xv=t.nt_per_warp_xv,
-                v_has_rope=t.v_has_rope,
-                epilogue_mode=EPILOGUE_FINAL_BF16,
-                has_attn_sink=self.has_sink,
-                attn_sink=attn_sink,
-                head_base=head_base,
-                fast_rcp=True,
-                staging_base_addr=kv_fp8_addr,
-                d_v=t.d_v,
-                num_threads=self.math_threads,
-                barrier_id=3,
-                coalesced_output=cutlass.const_expr(
-                    self.output_stride_dim == 1 and self.output_stride_head == t.d_v
-                ),
-                streaming_output=True,
-                contiguous_warp_dims=cutlass.const_expr(is_glm_next_fp8),
-            )
+            if cutlass.const_expr(fuse_mxfp8_wo):
+                s7_epilogue_mxfp8_wo(
+                    fin0,
+                    rope0,
+                    final_gmax0,
+                    [gsum0_frag[0], gsum0_frag[1]],
+                    out_lse0,
+                    positions,
+                    cos_sin_cache,
+                    mxfp8_values,
+                    mxfp8_scale_rows,
+                    mxfp8_scale_phys,
+                    token_idx,
+                    mxfp8_tokens,
+                    mxfp8_m_tiles,
+                    warp_id,
+                    lane,
+                    n_v_chunks=t.n_v_chunks,
+                    v_chunk=t.quant_tile,
+                    d_nope=t.d_nope,
+                    d_rope=t.d_rope,
+                    n_warps=8,
+                    valid_hpb=self.valid_hpb,
+                    nt_per_warp_xv=t.nt_per_warp_xv,
+                    v_has_rope=t.v_has_rope,
+                    has_attn_sink=self.has_sink,
+                    attn_sink=attn_sink,
+                    head_base=head_base,
+                    staging_base_addr=kv_fp8_addr,
+                    cos_sin_smem_addr=kv_fp8_addr + Int32(16384),
+                    d_v=t.d_v,
+                    num_threads=self.math_threads,
+                    barrier_id=3,
+                    heads_per_group=self.mxfp8_heads_per_group,
+                    cos_sin_stride=self.mxfp8_cos_sin_stride,
+                    load_cos_sin=True,
+                    contiguous_warp_dims=cutlass.const_expr(is_glm_next_fp8),
+                )
+            else:
+                out_o0 = cute.make_tensor(
+                    output.iterator
+                    + token_idx.to(Int64) * Int64(self.output_stride_row)
+                    + head_base.to(Int64) * Int64(self.output_stride_head),
+                    cute.make_layout(
+                        (self.valid_hpb, t.d_v),
+                        stride=(self.output_stride_head, self.output_stride_dim),
+                    ),
+                )
+                s7_epilogue(
+                    fin0,
+                    rope0,
+                    final_gmax0,
+                    [gsum0_frag[0], gsum0_frag[1]],
+                    out_o0,
+                    out_lse0,
+                    warp_id,
+                    lane,
+                    n_v_chunks=t.n_v_chunks,
+                    v_chunk=t.quant_tile,
+                    d_nope=t.d_nope,
+                    d_rope=t.d_rope,
+                    n_warps=8,
+                    valid_hpb=self.valid_hpb,
+                    nt_per_warp_xv=t.nt_per_warp_xv,
+                    v_has_rope=t.v_has_rope,
+                    epilogue_mode=EPILOGUE_FINAL_BF16,
+                    has_attn_sink=self.has_sink,
+                    attn_sink=attn_sink,
+                    head_base=head_base,
+                    fast_rcp=True,
+                    staging_base_addr=kv_fp8_addr,
+                    d_v=t.d_v,
+                    num_threads=self.math_threads,
+                    barrier_id=3,
+                    coalesced_output=cutlass.const_expr(
+                        self.output_stride_dim == 1 and self.output_stride_head == t.d_v
+                    ),
+                    streaming_output=True,
+                    contiguous_warp_dims=cutlass.const_expr(is_glm_next_fp8),
+                )
 
             # Group-1 epilogue: const_expr-elided for n_hg==1 (single-group MG ->
             # only group-0 output). The inter-group barrier (group-0 epilogue reads
@@ -8416,53 +8952,223 @@ class UnifiedPrefillMGKernel:
                 ]
                 rope1 = [rope1_frag[0], rope1_frag[1], rope1_frag[2], rope1_frag[3]]
                 head_base1 = head_base + Int32(t.hpb)
-                out_o1 = cute.make_tensor(
-                    output.iterator
-                    + token_idx.to(Int64) * Int64(self.output_stride_row)
-                    + head_base1.to(Int64) * Int64(self.output_stride_head),
-                    cute.make_layout(
-                        (t.hpb, t.d_v),
-                        stride=(self.output_stride_head, self.output_stride_dim),
-                    ),
-                )
                 out_lse1 = cute.make_tensor(
                     out_lse.iterator
                     + token_idx.to(Int64) * Int64(self.out_lse_stride_row)
                     + head_base1.to(Int64) * Int64(self.out_lse_stride_head),
                     cute.make_layout((t.hpb,), stride=(self.out_lse_stride_head,)),
                 )
-                s7_epilogue(
-                    fin1,
-                    rope1,
-                    final_gmax1,
-                    [gsum1_frag[0], gsum1_frag[1]],
-                    out_o1,
-                    out_lse1,
-                    warp_id,
-                    lane,
-                    n_v_chunks=t.n_v_chunks,
-                    v_chunk=t.quant_tile,
-                    d_nope=t.d_nope,
-                    d_rope=t.d_rope,
-                    n_warps=8,
-                    valid_hpb=t.hpb,
-                    nt_per_warp_xv=t.nt_per_warp_xv,
-                    v_has_rope=t.v_has_rope,
-                    epilogue_mode=EPILOGUE_FINAL_BF16,
-                    has_attn_sink=self.has_sink,
-                    attn_sink=attn_sink,
-                    head_base=head_base1,
-                    fast_rcp=True,
-                    staging_base_addr=kv_fp8_addr,
-                    d_v=t.d_v,
-                    num_threads=self.math_threads,
-                    barrier_id=3,
-                    coalesced_output=cutlass.const_expr(
-                        self.output_stride_dim == 1 and self.output_stride_head == t.d_v
-                    ),
-                    streaming_output=True,
-                    contiguous_warp_dims=cutlass.const_expr(is_glm_next_fp8),
-                )
+                if cutlass.const_expr(fuse_mxfp8_wo):
+                    s7_epilogue_mxfp8_wo(
+                        fin1,
+                        rope1,
+                        final_gmax1,
+                        [gsum1_frag[0], gsum1_frag[1]],
+                        out_lse1,
+                        positions,
+                        cos_sin_cache,
+                        mxfp8_values,
+                        mxfp8_scale_rows,
+                        mxfp8_scale_phys,
+                        token_idx,
+                        mxfp8_tokens,
+                        mxfp8_m_tiles,
+                        warp_id,
+                        lane,
+                        n_v_chunks=t.n_v_chunks,
+                        v_chunk=t.quant_tile,
+                        d_nope=t.d_nope,
+                        d_rope=t.d_rope,
+                        n_warps=8,
+                        valid_hpb=t.hpb,
+                        nt_per_warp_xv=t.nt_per_warp_xv,
+                        v_has_rope=t.v_has_rope,
+                        has_attn_sink=self.has_sink,
+                        attn_sink=attn_sink,
+                        head_base=head_base1,
+                        staging_base_addr=kv_fp8_addr,
+                        cos_sin_smem_addr=kv_fp8_addr + Int32(16384),
+                        d_v=t.d_v,
+                        num_threads=self.math_threads,
+                        barrier_id=3,
+                        heads_per_group=self.mxfp8_heads_per_group,
+                        cos_sin_stride=self.mxfp8_cos_sin_stride,
+                        load_cos_sin=False,
+                        contiguous_warp_dims=cutlass.const_expr(is_glm_next_fp8),
+                    )
+                else:
+                    out_o1 = cute.make_tensor(
+                        output.iterator
+                        + token_idx.to(Int64) * Int64(self.output_stride_row)
+                        + head_base1.to(Int64) * Int64(self.output_stride_head),
+                        cute.make_layout(
+                            (t.hpb, t.d_v),
+                            stride=(self.output_stride_head, self.output_stride_dim),
+                        ),
+                    )
+                    s7_epilogue(
+                        fin1,
+                        rope1,
+                        final_gmax1,
+                        [gsum1_frag[0], gsum1_frag[1]],
+                        out_o1,
+                        out_lse1,
+                        warp_id,
+                        lane,
+                        n_v_chunks=t.n_v_chunks,
+                        v_chunk=t.quant_tile,
+                        d_nope=t.d_nope,
+                        d_rope=t.d_rope,
+                        n_warps=8,
+                        valid_hpb=t.hpb,
+                        nt_per_warp_xv=t.nt_per_warp_xv,
+                        v_has_rope=t.v_has_rope,
+                        epilogue_mode=EPILOGUE_FINAL_BF16,
+                        has_attn_sink=self.has_sink,
+                        attn_sink=attn_sink,
+                        head_base=head_base1,
+                        fast_rcp=True,
+                        staging_base_addr=kv_fp8_addr,
+                        d_v=t.d_v,
+                        num_threads=self.math_threads,
+                        barrier_id=3,
+                        coalesced_output=cutlass.const_expr(
+                            self.output_stride_dim == 1
+                            and self.output_stride_head == t.d_v
+                        ),
+                        streaming_output=True,
+                        contiguous_warp_dims=cutlass.const_expr(is_glm_next_fp8),
+                    )
+
+
+def _require_mxfp8_buffer_aligned(
+    name: str, tensor: torch.Tensor, align: int = 4
+) -> None:
+    if (
+        tensor.device.type != "meta"
+        and not hasattr(tensor, "fake_mode")
+        and int(tensor.data_ptr()) % align != 0
+    ):
+        raise ValueError(
+            f"{name} base pointer must be {align}-byte aligned for st_global_u32"
+        )
+
+
+def _extract_mxfp8_wo_buffers(
+    mxfp8_wo_out: object,
+    *,
+    num_tokens: int,
+    total_heads: int,
+    device: torch.device,
+    heads_per_group: int | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, int, int]:
+    """Validate and zero-copy flatten MXFP8Rows bases for fused MLA->MXFP8 WO output."""
+    values = getattr(mxfp8_wo_out, "values", None)
+    scale_rows = getattr(mxfp8_wo_out, "scale_rows", None)
+    scale_mma = getattr(mxfp8_wo_out, "scale_mma", None)
+    if (
+        not isinstance(values, torch.Tensor)
+        or not isinstance(scale_rows, torch.Tensor)
+        or not isinstance(scale_mma, torch.Tensor)
+    ):
+        raise ValueError(
+            "mxfp8_wo_out must provide tensor fields values, scale_rows, and scale_mma"
+        )
+    if (
+        values.device != device
+        or scale_rows.device != device
+        or scale_mma.device != device
+    ):
+        raise ValueError(
+            f"mxfp8_wo_out buffers must reside on q.device ({device}), got "
+            f"values={values.device}, scale_rows={scale_rows.device}, "
+            f"scale_mma={scale_mma.device}"
+        )
+    if values.dtype != torch.float8_e4m3fn:
+        raise ValueError(
+            f"mxfp8_wo_out.values must have dtype torch.float8_e4m3fn, got {values.dtype}"
+        )
+    if scale_rows.dtype not in (torch.float8_e8m0fnu, torch.uint8):
+        raise ValueError(
+            "mxfp8_wo_out.scale_rows must have dtype float8_e8m0fnu or uint8, "
+            f"got {scale_rows.dtype}"
+        )
+    if scale_mma.dtype not in (torch.float8_e8m0fnu, torch.uint8):
+        raise ValueError(
+            "mxfp8_wo_out.scale_mma must have dtype float8_e8m0fnu or uint8, "
+            f"got {scale_mma.dtype}"
+        )
+    _require_mxfp8_buffer_aligned("mxfp8_wo_out.values", values, 4)
+    _require_mxfp8_buffer_aligned("mxfp8_wo_out.scale_rows", scale_rows, 4)
+    _require_mxfp8_buffer_aligned("mxfp8_wo_out.scale_mma", scale_mma, 4)
+    if values.ndim == 2:
+        m, gw = int(values.shape[0]), int(values.shape[1])
+        groups = 1
+        if not values.is_contiguous():
+            raise ValueError("mxfp8_wo_out.values (2D) must be contiguous")
+        values_u8 = values.view(torch.uint8).reshape(-1)
+    elif values.ndim == 3:
+        m, gw, groups = (
+            int(values.shape[0]),
+            int(values.shape[1]),
+            int(values.shape[2]),
+        )
+        if values.stride() != (gw, 1, m * gw):
+            raise ValueError(
+                f"mxfp8_wo_out.values must have dense-GEMM stride {(gw, 1, m * gw)}, "
+                f"got {tuple(values.stride())}"
+            )
+        values_phys = values.permute(2, 0, 1)
+        if not values_phys.is_contiguous():
+            raise ValueError(
+                "mxfp8_wo_out.values physical [G, M, K] view must be contiguous"
+            )
+        values_u8 = values_phys.view(torch.uint8).reshape(-1)
+    else:
+        raise ValueError(
+            f"mxfp8_wo_out.values must be 2D or 3D, got {tuple(values.shape)}"
+        )
+    if m != num_tokens:
+        raise ValueError(
+            f"mxfp8_wo_out token count mismatch: expected {num_tokens}, got {m}"
+        )
+    if gw % 512 != 0:
+        raise ValueError(
+            f"mxfp8_wo_out group_width must be a multiple of 512, got {gw}"
+        )
+    inferred_hpg = gw // 512
+    hpg = inferred_hpg if heads_per_group is None else int(heads_per_group)
+    if hpg != inferred_hpg or groups * hpg != total_heads:
+        raise ValueError(
+            f"mxfp8_wo_out heads mismatch: groups={groups}, heads_per_group={hpg}, "
+            f"group_width={gw}, total_heads={total_heads}"
+        )
+    expected_sr_shape = (groups, num_tokens, gw // 32)
+    if tuple(scale_rows.shape) != expected_sr_shape or not scale_rows.is_contiguous():
+        raise ValueError(
+            f"mxfp8_wo_out.scale_rows must be contiguous {expected_sr_shape}, "
+            f"got {tuple(scale_rows.shape)}"
+        )
+    scale_rows_u8 = scale_rows.view(torch.uint8).reshape(-1)
+    if scale_mma.ndim != 6:
+        raise ValueError(
+            f"mxfp8_wo_out.scale_mma must be 6D, got {scale_mma.ndim}D "
+            f"with shape {tuple(scale_mma.shape)}"
+        )
+    scale_phys_6d = scale_mma.permute(5, 2, 4, 0, 1, 3)
+    m_tiles = (num_tokens + 127) // 128
+    k_tiles = (gw // 32) // 4
+    expected_sp_shape = (groups, m_tiles, k_tiles, 32, 4, 4)
+    if (
+        tuple(scale_phys_6d.shape) != expected_sp_shape
+        or not scale_phys_6d.is_contiguous()
+    ):
+        raise ValueError(
+            f"mxfp8_wo_out.scale_mma physical layout must be contiguous "
+            f"{expected_sp_shape}, got {tuple(scale_phys_6d.shape)}"
+        )
+    scale_phys_u8 = scale_phys_6d.view(torch.uint8).reshape(-1)
+    return values_u8, scale_rows_u8, scale_phys_u8, hpg, m_tiles
 
 
 def _sparse_mla_prefill_mg_flat_launch(
@@ -8471,7 +9177,7 @@ def _sparse_mla_prefill_mg_flat_launch(
     topk_indices: torch.Tensor,
     topk_length: torch.Tensor,
     attn_sink_t: torch.Tensor,
-    output: torch.Tensor,
+    output: torch.Tensor | None,
     lse_out: torch.Tensor,
     extra_kv_flat: torch.Tensor,
     extra_indices_t: torch.Tensor,
@@ -8500,6 +9206,10 @@ def _sparse_mla_prefill_mg_flat_launch(
     latent_scale_per_token: bool = False,
     fp8_internal: bool = False,
     prepared: object | None = None,
+    mxfp8_wo_out: object | None = None,
+    positions: torch.Tensor | None = None,
+    cos_sin_cache: torch.Tensor | None = None,
+    mxfp8_heads_per_group: int | None = None,
 ) -> None:
     traits = make_unified_traits(
         int(model_type),
@@ -8554,6 +9264,92 @@ def _sparse_mla_prefill_mg_flat_launch(
             "SM120 sparse MLA MG dual-cache prefill requires num_main_tiles>=1 "
             f"(topk>=1); got num_main_tiles={num_main_tiles}"
         )
+    fuse_mxfp8_wo = mxfp8_wo_out is not None
+    mxfp8_hpg = 0
+    mxfp8_cs_stride = 64
+    mxfp8_m_tiles = 0
+    mxfp8_values_u8 = None
+    mxfp8_scale_rows_u8 = None
+    mxfp8_scale_phys_u8 = None
+    positions_t = None
+    cos_sin_flat = None
+    if fuse_mxfp8_wo:
+        if output is not None:
+            raise ValueError(
+                "output and mxfp8_wo_out are mutually exclusive; pass output=None "
+                "when using fused MLA->MXFP8 WO output"
+            )
+        if positions is None or cos_sin_cache is None:
+            raise ValueError(
+                "fused MLA->MXFP8 WO output requires positions and cos_sin_cache"
+            )
+        if int(model_type) not in (int(ModelType.DSV4), int(ModelType.DSV41)):
+            raise ValueError(
+                "fused MLA->MXFP8 WO output requires ModelType.DSV4 or ModelType.DSV41, "
+                f"got model_type={int(model_type)}"
+            )
+        if int(traits.d_v) != 512:
+            raise ValueError(
+                f"fused MLA->MXFP8 WO output requires d_v==512, got {int(traits.d_v)}"
+            )
+        if (
+            not isinstance(positions, torch.Tensor)
+            or positions.device != q.device
+            or positions.ndim != 1
+            or not positions.is_contiguous()
+            or positions.shape[0] < int(q.shape[0])
+            or positions.dtype not in (torch.int32, torch.int64)
+        ):
+            raise ValueError(
+                "fused MLA->MXFP8 positions must be contiguous 1D int32/int64 on "
+                "q.device with >= num_tokens entries"
+            )
+        if (
+            not isinstance(cos_sin_cache, torch.Tensor)
+            or cos_sin_cache.device != q.device
+            or cos_sin_cache.ndim != 2
+            or cos_sin_cache.shape[1] < 64
+            or cos_sin_cache.stride(1) != 1
+            or cos_sin_cache.dtype not in (torch.float32, torch.bfloat16)
+        ):
+            raise ValueError(
+                "fused MLA->MXFP8 cos_sin_cache must be 2D float32/bfloat16 on "
+                "q.device with stride(1)==1 and cols>=64"
+            )
+        cs_rows = int(cos_sin_cache.shape[0])
+        mxfp8_cs_stride = int(cos_sin_cache.stride(0))
+        if (cs_rows == 0 and int(q.shape[0]) > 0) or mxfp8_cs_stride < 64:
+            raise ValueError(
+                "fused MLA->MXFP8 cos_sin_cache requires rows>0 (when num_tokens>0) "
+                f"and stride(0)>=64, got shape={tuple(cos_sin_cache.shape)}, "
+                f"stride={tuple(cos_sin_cache.stride())}"
+            )
+        (
+            mxfp8_values_u8,
+            mxfp8_scale_rows_u8,
+            mxfp8_scale_phys_u8,
+            mxfp8_hpg,
+            mxfp8_m_tiles,
+        ) = _extract_mxfp8_wo_buffers(
+            mxfp8_wo_out,
+            num_tokens=int(q.shape[0]),
+            total_heads=total_heads,
+            device=q.device,
+            heads_per_group=mxfp8_heads_per_group,
+        )
+        positions_t = positions
+        flat_elems = (
+            0
+            if cs_rows == 0
+            else (cs_rows - 1) * mxfp8_cs_stride + int(cos_sin_cache.shape[1])
+        )
+        cos_sin_flat = torch.as_strided(
+            cos_sin_cache,
+            (flat_elems,),
+            (1,),
+        )
+    elif output is None:
+        raise ValueError("output must not be None when mxfp8_wo_out is None")
     kernel = UnifiedPrefillMGKernel(
         traits,
         layout,
@@ -8563,7 +9359,7 @@ def _sparse_mla_prefill_mg_flat_launch(
         num_heads=total_heads,
         q_stride=tuple(q.stride()),
         indices_stride0=int(topk_indices.stride(0)),
-        output_stride=tuple(output.stride()),
+        output_stride=None if fuse_mxfp8_wo else tuple(output.stride()),
         out_lse_stride=tuple(lse_out.stride()),
         has_sink=bool(has_sink),
         topk=int(topk),
@@ -8576,33 +9372,83 @@ def _sparse_mla_prefill_mg_flat_launch(
         head_offset=head_offset,
         valid_hpb=valid_hpb,
         pack_hilo_rows=pack_hilo_rows,
+        fuse_mxfp8_wo=fuse_mxfp8_wo,
+        mxfp8_heads_per_group=mxfp8_hpg,
+        mxfp8_cos_sin_stride=mxfp8_cs_stride,
     )
     stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
-    base_args = (
-        _to_cute(q, cutlass.BFloat16, dynamic_layout=True),
-        _to_cute(kv_flat, cutlass.Uint8, align=16),
-        _to_cute(topk_indices, cutlass.Int32, align=4, dynamic_layout=True),
-        _to_cute(topk_length, cutlass.Int32, align=4, dynamic_layout=True),
-        _to_cute(attn_sink_t, cutlass.Float32, align=4),
-        _to_cute(output, cutlass.BFloat16, align=16, dynamic_layout=True),
-        _to_cute(lse_out, cutlass.Float32, align=4, dynamic_layout=True),
-        Float32(float(sm_scale) * LOG2_E),
-        Float32(float(latent_scale)),
-        Int64(stride_kv_block),
-    )
-    if has_extra:
-        # call_dual signature: ... stride_kv_block, extra_kv, extra_indices,
-        # extra_topk_length, stride_extra_kv_block, num_tokens, stream.
-        args = base_args + (
-            _to_cute(extra_kv_flat, cutlass.Uint8, align=16),
-            _to_cute(extra_indices_t, cutlass.Int32, align=4, dynamic_layout=True),
-            _to_cute(extra_len_t, cutlass.Int32, align=4, dynamic_layout=True),
-            Int64(stride_extra_kv_block),
+    if fuse_mxfp8_wo:
+        pos_cute_dtype = (
+            cutlass.Int64 if positions_t.dtype == torch.int64 else cutlass.Int32
+        )
+        cs_cute_dtype = (
+            cutlass.BFloat16
+            if cos_sin_cache.dtype == torch.bfloat16
+            else cutlass.Float32
+        )
+        base_args = (
+            _to_cute(q, cutlass.BFloat16, dynamic_layout=True),
+            _to_cute(kv_flat, cutlass.Uint8, align=16),
+            _to_cute(topk_indices, cutlass.Int32, align=4, dynamic_layout=True),
+            _to_cute(topk_length, cutlass.Int32, align=4, dynamic_layout=True),
+            _to_cute(attn_sink_t, cutlass.Float32, align=4),
+            _to_cute(lse_out, cutlass.Float32, align=4, dynamic_layout=True),
+            Float32(float(sm_scale) * LOG2_E),
+            Float32(float(latent_scale)),
+            Int64(stride_kv_block),
+        )
+        mxfp8_tail = (
+            _to_cute(positions_t, pos_cute_dtype, align=4, dynamic_layout=True),
+            _to_cute(cos_sin_flat, cs_cute_dtype, align=cos_sin_cache.element_size()),
+            _to_cute(mxfp8_values_u8, cutlass.Uint8, align=4),
+            _to_cute(mxfp8_scale_rows_u8, cutlass.Uint8, align=4),
+            _to_cute(mxfp8_scale_phys_u8, cutlass.Uint8, align=4),
+            Int32(int(q.shape[0])),
+            Int32(mxfp8_m_tiles),
             Int32(int(q.shape[0])),
             stream,
         )
+        if has_extra:
+            args = (
+                base_args
+                + (
+                    _to_cute(extra_kv_flat, cutlass.Uint8, align=16),
+                    _to_cute(
+                        extra_indices_t, cutlass.Int32, align=4, dynamic_layout=True
+                    ),
+                    _to_cute(extra_len_t, cutlass.Int32, align=4, dynamic_layout=True),
+                    Int64(stride_extra_kv_block),
+                )
+                + mxfp8_tail
+            )
+        else:
+            args = base_args + mxfp8_tail
     else:
-        args = base_args + (Int32(int(q.shape[0])), stream)
+        base_args = (
+            _to_cute(q, cutlass.BFloat16, dynamic_layout=True),
+            _to_cute(kv_flat, cutlass.Uint8, align=16),
+            _to_cute(topk_indices, cutlass.Int32, align=4, dynamic_layout=True),
+            _to_cute(topk_length, cutlass.Int32, align=4, dynamic_layout=True),
+            _to_cute(attn_sink_t, cutlass.Float32, align=4),
+            _to_cute(output, cutlass.BFloat16, align=16, dynamic_layout=True),
+            _to_cute(lse_out, cutlass.Float32, align=4, dynamic_layout=True),
+            Float32(float(sm_scale) * LOG2_E),
+            Float32(float(latent_scale)),
+            Int64(stride_kv_block),
+        )
+        if has_extra:
+            # call_dual signature: ... stride_kv_block, extra_kv, extra_indices,
+            # extra_topk_length, stride_extra_kv_block, num_tokens, stream.
+            args = base_args + (
+                _to_cute(extra_kv_flat, cutlass.Uint8, align=16),
+                _to_cute(extra_indices_t, cutlass.Int32, align=4, dynamic_layout=True),
+                _to_cute(extra_len_t, cutlass.Int32, align=4, dynamic_layout=True),
+                Int64(stride_extra_kv_block),
+                Int32(int(q.shape[0])),
+                stream,
+            )
+        else:
+            args = base_args + (Int32(int(q.shape[0])), stream)
     spec_fields = [
         key_field("model_type", int(model_type)),
         key_field("compute_mode", int(compute_mode)),
@@ -8631,15 +9477,20 @@ def _sparse_mla_prefill_mg_flat_launch(
         tensor_key(
             "topk_indices", topk_indices, dims=(DimKey.dynamic(), DimKey.bucket(topk))
         ),
-        tensor_key(
-            "output",
-            output,
-            dims=(DimKey.dynamic(), DimKey.exact(total_heads), DimKey.exact(512)),
-        ),
+    ]
+    if not fuse_mxfp8_wo:
+        spec_fields.append(
+            tensor_key(
+                "output",
+                output,
+                dims=(DimKey.dynamic(), DimKey.exact(total_heads), DimKey.exact(512)),
+            )
+        )
+    spec_fields.append(
         tensor_key(
             "out_lse", lse_out, dims=(DimKey.dynamic(), DimKey.exact(total_heads))
-        ),
-    ]
+        )
+    )
     if active_heads != total_heads or head_offset != 0:
         spec_fields.extend(
             [
@@ -8665,42 +9516,33 @@ def _sparse_mla_prefill_mg_flat_launch(
                 ),
             ]
         )
+    if fuse_mxfp8_wo:
+        spec_fields.extend(
+            [
+                key_field("fuse_mxfp8_wo", 1),
+                key_field("mxfp8_heads_per_group", mxfp8_hpg),
+                key_field("mxfp8_cos_sin_stride", mxfp8_cs_stride),
+                key_field("mxfp8_pos_i64", int(positions_t.dtype == torch.int64)),
+                key_field("mxfp8_cs_bf16", int(cos_sin_cache.dtype == torch.bfloat16)),
+            ]
+        )
     compile_spec = KernelCompileSpec.from_fields(
         "attention.mla.sm120.prefill_mg",
-        # v4: latent_scale == 1.0 is folded out at trace time, producing a
-        # cubin without the outer-scale multiply; the identity and dynamic
-        # variants must not share a cache entry.
-        # v5: latent_scale_per_token joins the key (per-candidate fp32 scale
-        # read from kv_sc smem). In that mode the launch scalar is dead, so the
-        # identity fold is forced ON -- no per-scalar variants get compiled.
-        # v6: DSV4.1 BF16 s6_xv ks-outer loop interchange (8x fewer ldmatrix,
-        # direct acc accumulation) and 3-buffer hybrid KV SMEM pipeline.
-        # v7: GLM_NEXT FP8 path uses contiguous warp output dims (16 dims/warp
-        # via ldmatrix.m16n16.x1.trans.b8), lock-free BF16x2 absmax staging in
-        # w_head_sc, deferred quad row-sum reduction, and S0 sm_scale_log2 folding.
-        # v8: DSV4.1 BF16 path uses 3-stage indexed NVFP4 KV staging with
-        # lock-free empty-mbarrier pipelining, mid-PV next-tile wait, register-
-        # recycled interleaved PV(t)+QK(t+1), LDS.128 vectorized QK loads, batch
-        # 4-scale and fused pair08 scale unpacking, ks-outer/vc-inner direct-acc
-        # PV, register-only ballot S3 masking, and deferred quad row-sum;
-        # GLM_NEXT FP8 path uses register-recycled QK/PV staging (registerized Q
-        # block scales, hoisted K/V scales, prefetched candidate indices,
-        # pipelined QK ldmatrix, pre-packed Pair-1 weights on mg2, 8-slot
-        # simultaneous W staging (4 V-chunks x 2 buffers) with 3 BARs/tile on
-        # mg1, early empty-mbarrier release on final V unpack, and 240/24
-        # math/IO register budgets).
-        # v9: fence generic-proxy SMEM reads against async cp.async.bulk
-        # overwrites via fence_view_async_shared before every consumer release.
         # v10: emit mbarrier_init_fence after mbarrier_init and reuse shared
         # _lib/intrinsics packed/MMA helpers (satfinite BF16x2 scale packing).
-        10,
+        # v11: add fused inv-RoPE MXFP8 WO epilogue (call_mxfp8 / call_dual_mxfp8)
+        # writing quantized MXFP8 rows + block scales directly from MLA prefill.
+        11,
         key_field(
             "latent_scale_identity",
             int(float(latent_scale) == 1.0 or bool(latent_scale_per_token)),
         ),
         *spec_fields,
     )
-    entry = kernel.call_dual if has_extra else kernel
+    if fuse_mxfp8_wo:
+        entry = kernel.call_dual_mxfp8 if has_extra else kernel.call_mxfp8
+    else:
+        entry = kernel.call_dual if has_extra else kernel
     if prepared is not None:
         return run_compiled(prepared, args)
     return b12x_launch(
@@ -8923,6 +9765,10 @@ def run_unified_prefill_mg(
     head_offset: int = 0,
     traits_override: UnifiedMLATraits | None = None,
     prepared: object | None = None,
+    mxfp8_wo_out: object | None = None,
+    positions: torch.Tensor | None = None,
+    cos_sin_cache: torch.Tensor | None = None,
+    mxfp8_heads_per_group: int | None = None,
 ):
     if traits_override is not None:
         model_type = int(traits_override.model_type)
@@ -9043,9 +9889,17 @@ def run_unified_prefill_mg(
 
     q = q.contiguous()
     topk_indices = topk_indices.contiguous()
-    if output is None:
+    fuse_mxfp8_wo = mxfp8_wo_out is not None
+    if fuse_mxfp8_wo and output is not None:
+        raise ValueError(
+            "output and mxfp8_wo_out are mutually exclusive; pass output=None "
+            "when using fused MLA->MXFP8 WO output"
+        )
+    if output is None and not fuse_mxfp8_wo:
         output = torch.empty(
-            (num_tokens, heads, int(traits.d_v)), dtype=torch.bfloat16, device=device
+            (num_tokens, heads, int(traits.d_v)),
+            dtype=torch.bfloat16,
+            device=device,
         )
     if lse_out is None:
         lse_out = torch.empty((num_tokens, heads), dtype=torch.float32, device=device)
@@ -9084,6 +9938,7 @@ def run_unified_prefill_mg(
             and active_heads == total_heads
             and head_offset == 0
             and not traits.fp8_internal
+            and not fuse_mxfp8_wo
             and prepared is None
             and not compile_only_launches_enabled()
         ):
@@ -9149,16 +10004,21 @@ def run_unified_prefill_mg(
                 head_offset=head_offset,
                 fp8_internal=bool(traits.fp8_internal),
                 prepared=prepared,
+                mxfp8_wo_out=mxfp8_wo_out,
+                positions=positions,
+                cos_sin_cache=cos_sin_cache,
+                mxfp8_heads_per_group=mxfp8_heads_per_group,
             )
             if compile_only_launches_enabled():
                 return result
-        return output, lse_out
+        return (mxfp8_wo_out if fuse_mxfp8_wo else output), lse_out
 
     if (
         full_head_tile
         and active_heads == total_heads
         and head_offset == 0
         and not traits.fp8_internal
+        and not fuse_mxfp8_wo
         and prepared is None
         and not compile_only_launches_enabled()
     ):
@@ -9219,7 +10079,11 @@ def run_unified_prefill_mg(
             latent_scale_per_token=bool(latent_scale_per_token),
             fp8_internal=bool(traits.fp8_internal),
             prepared=prepared,
+            mxfp8_wo_out=mxfp8_wo_out,
+            positions=positions,
+            cos_sin_cache=cos_sin_cache,
+            mxfp8_heads_per_group=mxfp8_heads_per_group,
         )
         if compile_only_launches_enabled():
             return result
-    return output, lse_out
+    return (mxfp8_wo_out if fuse_mxfp8_wo else output), lse_out
