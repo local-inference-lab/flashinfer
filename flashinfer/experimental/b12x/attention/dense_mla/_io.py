@@ -46,6 +46,7 @@ def issue_dense_page_gather(
             full_mbar_ptr,
             Int32(CANDIDATES_PER_CHUNK * record_bytes),
         )
+    cute.arch.sync_warp()
 
     entry = io_lane
     for _ in cutlass.range_constexpr(CANDIDATES_PER_CHUNK // 32):

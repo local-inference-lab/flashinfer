@@ -1237,8 +1237,8 @@ def _issue_swa_stage(
                         if (w_tok < live_b) and (abs_pos >= lo_k) and (abs_pos <= hi_k):
                             m4 = m4 | Uint32(1 << ql)
             st_shared_u8(m_dst + lane, m4.to(Uint8))
-        cute.arch.sync_warp()
         cute.arch.fence_acq_rel_cta()
+        cute.arch.sync_warp()
         chunk_valid = swa_len - chunk_start
         if chunk_valid > Int32(_BI_SWA):
             chunk_valid = Int32(_BI_SWA)
@@ -1272,14 +1272,15 @@ def _issue_swa_stage(
             st_shared_u8(m_dst + lane, m4.to(Uint8))
         act = (lane < Int32(_BI_SWA)) and (m4 != Uint32(0))
         n_act = _popc_u32(cute.arch.vote_ballot_sync(Boolean(act)))
-        cute.arch.sync_warp()
         cute.arch.fence_acq_rel_cta()
+        cute.arch.sync_warp()
         if lane == Int32(0):
             cute.arch.mbarrier_arrive_and_expect_tx(
                 full_mbar, n_act * Int32(_SWA_RECORD_BYTES)
             )
         else:
             cute.arch.mbarrier_arrive(full_mbar)
+        cute.arch.sync_warp()
         if act:
             blk = key // Int32(swa_page_size)
             loc_k = key - blk * Int32(swa_page_size)
@@ -1348,14 +1349,15 @@ def _issue_idx_stage(
     st_shared_u8(m_dst + lane, m4.to(Uint8))
     act = m4 != Uint32(0)
     n_act = _popc_u32(cute.arch.vote_ballot_sync(Boolean(act)))
-    cute.arch.sync_warp()
     cute.arch.fence_acq_rel_cta()
+    cute.arch.sync_warp()
     if lane == Int32(0):
         cute.arch.mbarrier_arrive_and_expect_tx(
             full_mbar, n_act * Int32(_IDX_RECORD_BYTES)
         )
     else:
         cute.arch.mbarrier_arrive(full_mbar)
+    cute.arch.sync_warp()
     if act:
         blk = slot // Int32(indexed_page_size)
         loc_k = slot - blk * Int32(indexed_page_size)
@@ -2865,7 +2867,7 @@ def bitmask_union_verify_mla(
     )
     spec = KernelCompileSpec.from_key(
         "attention.mla.bitmask_union_verify_m64",
-        7,
+        8,
         cache_key,
         labels=(
             "num_heads",

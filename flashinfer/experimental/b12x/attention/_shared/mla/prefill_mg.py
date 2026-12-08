@@ -6637,10 +6637,11 @@ class UnifiedPrefillMGKernel:
 
         mbar_base = st.mbar.data_ptr()
         n_buf = int(L.kv_bufs)
+        active_io_warps = min(int(t.bi), _PREFILL_IO_THREADS) // 32
         mbar_arrive_count = (
             min(int(t.bi), _PREFILL_IO_THREADS)
             if (is_dsv41 and not dsv41_fp8_pv)
-            else 1
+            else active_io_warps
         )
         if tid == Int32(0):
             if cutlass.const_expr(is_dsv41 and not dsv41_fp8_pv):
@@ -9532,7 +9533,9 @@ def _sparse_mla_prefill_mg_flat_launch(
         # _lib/intrinsics packed/MMA helpers (satfinite BF16x2 scale packing).
         # v11: add fused inv-RoPE MXFP8 WO epilogue (call_mxfp8 / call_dual_mxfp8)
         # writing quantized MXFP8 rows + block scales directly from MLA prefill.
-        11,
+        # v12: synchronize active producer warps with sync_warp around
+        # per-warp leader mbarrier_arrive_and_expect_tx and bulk TMA copies.
+        12,
         key_field(
             "latent_scale_identity",
             int(float(latent_scale) == 1.0 or bool(latent_scale_per_token)),
