@@ -109,7 +109,11 @@ from .decode_math import (
     s7_stage_bf16_smem,
     s7_write_base2_lse,
 )
-from .io_mg import io_issue_gather_dsv4_nope, io_issue_gather_glm_mg
+from .io_mg import (
+    io_issue_gather_dsv4_nope,
+    io_issue_gather_glm_mg,
+    prefill_full_mbar_arrive_count,
+)
 from .smem_mg import (
     _MATH_WARPS,
     get_prefill_mg_shared_storage_cls,
@@ -6637,11 +6641,10 @@ class UnifiedPrefillMGKernel:
 
         mbar_base = st.mbar.data_ptr()
         n_buf = int(L.kv_bufs)
-        active_io_warps = min(int(t.bi), _PREFILL_IO_THREADS) // 32
-        mbar_arrive_count = (
-            min(int(t.bi), _PREFILL_IO_THREADS)
-            if (is_dsv41 and not dsv41_fp8_pv)
-            else active_io_warps
+        mbar_arrive_count = prefill_full_mbar_arrive_count(
+            int(t.bi),
+            _PREFILL_IO_THREADS,
+            dsv41_bf16=bool(is_dsv41 and not dsv41_fp8_pv),
         )
         if tid == Int32(0):
             if cutlass.const_expr(is_dsv41 and not dsv41_fp8_pv):

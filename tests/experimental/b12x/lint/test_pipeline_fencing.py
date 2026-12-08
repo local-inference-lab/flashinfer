@@ -2098,14 +2098,16 @@ def _collect_local_bulk_helpers(
 ) -> set[str]:
     """Collect nested helper function names inside ``fn_node`` that issue cp_async_bulk_g2s_mbar*."""
     helpers: set[str] = set()
-    for stmt in fn_node.body:
-        if isinstance(stmt, ast.FunctionDef) and any(
+    for node in ast.walk(fn_node):
+        if node is fn_node:
+            continue
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and any(
             isinstance(sub, ast.Call)
             and (_dotted_name(sub.func) or "").rsplit(".", 1)[-1]
             in {"cp_async_bulk_g2s_mbar", "cp_async_bulk_g2s_mbar_l2hint"}
-            for sub in ast.walk(stmt)
+            for sub in ast.walk(node)
         ):
-            helpers.add(stmt.name)
+            helpers.add(node.name)
     return helpers
 
 
@@ -2424,6 +2426,16 @@ def test_producer_warp_sync_scanner_catches_regressions() -> None:
             "    if io_lane == Int32(0):\n"
             "        cute.arch.mbarrier_expect_tx(full_mbar, tx)\n"
             "    _issue_payload()\n"
+        ),
+        # Missing sync_warp before nested helper defined inside a const_expr branch.
+        (
+            "def producer():\n"
+            "    if cutlass.const_expr(use_bulk):\n"
+            "        def _issue_payload():\n"
+            "            cp_async_bulk_g2s_mbar_l2hint(dst, src, sz, full_mbar_u32, pol)\n"
+            "        if io_lane == Int32(0):\n"
+            "            cute.arch.mbarrier_expect_tx(full_mbar, tx)\n"
+            "        _issue_payload()\n"
         ),
         # Missing sync_warp in conditionally fenced SMEM-store path (io_mg dsv41_fp8 pattern).
         (

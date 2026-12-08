@@ -305,6 +305,13 @@ def io_issue_gather(
         raise ValueError(
             "io_issue_gather requires split_mbar_arrival=True when overlap_footer_gather=True"
         )
+    if cutlass.const_expr(
+        (split_mbar_arrival or overlap_footer_gather) and io_threads != 64
+    ):
+        raise ValueError(
+            "io_issue_gather requires io_threads == 64 when split_mbar_arrival=True "
+            "or overlap_footer_gather=True"
+        )
     _section_kv = kv_cache_u8
     _section_idx = topk_indices
     _section_pbs = page_block_size
