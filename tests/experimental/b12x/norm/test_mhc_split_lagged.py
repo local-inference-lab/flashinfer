@@ -752,3 +752,96 @@ def test_readonly_fn_wide_capped_grid_matches_reference_and_replays_graph(
     torch.cuda.synchronize()
     for actual, expected in zip((pre_cap, post_cap, comb_cap), eager, strict=True):
         assert torch.equal(actual, expected)
+
+
+@pytest.mark.parametrize("hidden", [4096, 5120, 7168])
+@pytest.mark.parametrize("tokens", [1, 2, 4, 7, 8, 9, 16])
+def test_readonly_fn_fused_m18_matches_reference_and_replays_graph(
+    hidden: int, tokens: int
+):
+    from b12x.norm.mhc._split_lagged import (
+        SPLIT_LAGGED_FUSED_MAX_TOKENS,
+        readonly_fn_fused_m18_grid_ctas,
+    )
+
+    assert SPLIT_LAGGED_FUSED_MAX_TOKENS == 8
+    assert readonly_fn_fused_m18_grid_ctas(5120, 188) == 80
+    assert readonly_fn_fused_m18_grid_ctas(4096, 188) == 64
+    assert readonly_fn_fused_m18_grid_ctas(7168, 188) == 56
+    assert (hidden // 32) % readonly_fn_fused_m18_grid_ctas(hidden, 48) == 0
+
+    if hidden != 5120 and tokens not in (1, 8):
+        pytest.skip("reduced matrix for non-5120 hidden sizes")
+
+    _sm120_required()
+    device = torch.device("cuda", torch.cuda.current_device())
+    ordinal = int(device.index or 0)
+    torch.manual_seed(2400 + hidden + tokens)
+    residual_out = (
+        torch.randn(tokens, 4, hidden, dtype=torch.bfloat16, device=device) * 0.5
+    )
+    fn = torch.randn(24, 4 * hidden, dtype=torch.float32, device=device) * 0.02
+    scale = torch.tensor([0.1, 0.1, 0.1], dtype=torch.float32, device=device)
+    bias = torch.randn(24, dtype=torch.float32, device=device) * 0.1
+
+    partials = torch.empty(
+        split_lagged_partials_shape(tokens, hidden), dtype=torch.float32, device=device
+    )
+    arrive_counter = torch.zeros((1,), dtype=torch.int32, device=device)
+    pre_ref = torch.empty((tokens, 4), dtype=torch.float32, device=device)
+    post_ref = torch.empty((tokens, 4), dtype=torch.float32, device=device)
+    comb_ref = torch.empty((tokens, 4, 4), dtype=torch.float32, device=device)
+    pre_fused = torch.empty_like(pre_ref)
+    post_fused = torch.empty_like(post_ref)
+    comb_fused = torch.empty_like(comb_ref)
+
+    runner = compile_readonly_fn_sinkhorn(ordinal, hidden, 1e-20, 1e-6, 20)
+    load_programs(runner)
+
+    # 2-kernel baseline (arrive_counter=None) vs single-launch ReadOnlyFnFusedM18
+    runner(residual_out, fn, scale, bias, partials, pre_ref, post_ref, comb_ref)
+    runner(
+        residual_out,
+        fn,
+        scale,
+        bias,
+        partials,
+        pre_fused,
+        post_fused,
+        comb_fused,
+        arrive_counter=arrive_counter,
+    )
+    torch.cuda.synchronize()
+    assert int(arrive_counter.item()) == 0
+    torch.testing.assert_close(pre_fused, pre_ref, atol=2e-5, rtol=2e-5)
+    torch.testing.assert_close(post_fused, post_ref, atol=2e-5, rtol=2e-5)
+    torch.testing.assert_close(comb_fused, comb_ref, atol=2e-5, rtol=2e-5)
+
+    # 100 consecutive CUDA-graph replays verify counter reset and deterministic output
+    eager = (pre_fused.clone(), post_fused.clone(), comb_fused.clone())
+    pre_fused.zero_()
+    post_fused.zero_()
+    comb_fused.zero_()
+    stream = torch.cuda.Stream(device=device)
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=stream):
+        runner(
+            residual_out,
+            fn,
+            scale,
+            bias,
+            partials,
+            pre_fused,
+            post_fused,
+            comb_fused,
+            stream=stream,
+            arrive_counter=arrive_counter,
+        )
+    with torch.cuda.stream(stream):
+        for _ in range(100):
+            graph.replay()
+    torch.cuda.synchronize()
+    assert int(arrive_counter.item()) == 0
+    for actual, expected in zip((pre_fused, post_fused, comb_fused), eager, strict=True):
+        assert torch.equal(actual, expected)
