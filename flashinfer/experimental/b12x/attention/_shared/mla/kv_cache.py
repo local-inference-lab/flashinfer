@@ -536,9 +536,10 @@ class ConcatAndCacheGlmNextMlaKernel:
     per source token.
     """
 
-    def __init__(self, block_size: int, dsv41: bool = False):
+    def __init__(self, block_size: int, dsv41: bool = False, *, use_pdl: bool = True):
         self.block_size = int(block_size)
         self.dsv41 = bool(dsv41)
+        self.use_pdl = bool(use_pdl)
         self.snapshot_tokens = 0
         self.group_size = 32 if dsv41 else _GLM_NEXT_GROUP_SIZE
         self.lanes_per_group = self.group_size // 4
@@ -568,6 +569,7 @@ class ConcatAndCacheGlmNextMlaKernel:
             grid=(num_tokens, 1, 1),
             block=[_THREADS, 1, 1],
             stream=stream,
+            use_pdl=self.use_pdl,
         )
 
     @cute.kernel
@@ -582,6 +584,8 @@ class ConcatAndCacheGlmNextMlaKernel:
         slot_capacity: Int64,
     ):
         token_idx, _, _ = cute.arch.block_idx()
+        if cutlass.const_expr(self.use_pdl):
+            cute.arch.griddepcontrol_wait()
         self._write_record(
             kv_c,
             kv_cache,
@@ -592,6 +596,9 @@ class ConcatAndCacheGlmNextMlaKernel:
             slot_capacity,
             Int32(token_idx),
         )
+        if cutlass.const_expr(self.use_pdl):
+            cute.arch.sync_threads()
+            cute.arch.griddepcontrol_launch_dependents()
 
     @cute.jit
     def _write_record(
@@ -702,8 +709,8 @@ class ConcatAndCacheGlmNextMlaKernel:
 class SnapshotAndCacheDsv41SwaKernel(ConcatAndCacheGlmNextMlaKernel):
     """Copy immutable ring bytes and encode appended records into disjoint ranges."""
 
-    def __init__(self, block_size: int, snapshot_tokens: int):
-        super().__init__(block_size, dsv41=True)
+    def __init__(self, block_size: int, snapshot_tokens: int, *, use_pdl: bool = True):
+        super().__init__(block_size, dsv41=True, use_pdl=use_pdl)
         self.snapshot_tokens = snapshot_tokens
         total_bytes = snapshot_tokens * 528
         self.wide_copy = (total_bytes % 2048) == 0
@@ -742,6 +749,7 @@ class SnapshotAndCacheDsv41SwaKernel(ConcatAndCacheGlmNextMlaKernel):
             grid=(num_requests * Int32(self.copy_tiles) + num_tokens, 1, 1),
             block=[_THREADS, 1, 1],
             stream=stream,
+            use_pdl=self.use_pdl,
         )
 
     @cute.kernel
@@ -763,6 +771,7 @@ class SnapshotAndCacheDsv41SwaKernel(ConcatAndCacheGlmNextMlaKernel):
         tid, _, _ = cute.arch.thread_idx()
         copies = num_requests * Int32(self.copy_tiles)
         if task < copies:
+            # Immutable history ring copy overlaps preceding PDL producer (_q_kv_norm_rope).
             request = task // Int32(self.copy_tiles)
             tile = task % Int32(self.copy_tiles)
             state = Int64(history_rows[request])
@@ -795,6 +804,8 @@ class SnapshotAndCacheDsv41SwaKernel(ConcatAndCacheGlmNextMlaKernel):
                         v0, v1, v2, v3 = ld_global_nc_v4_u32(source)
                         st_global_v4_u32(destination, v0, v1, v2, v3)
         else:
+            if cutlass.const_expr(self.use_pdl):
+                cute.arch.griddepcontrol_wait()
             self._write_record(
                 kv_c,
                 cache,
@@ -805,6 +816,9 @@ class SnapshotAndCacheDsv41SwaKernel(ConcatAndCacheGlmNextMlaKernel):
                 slot_capacity,
                 Int32(task - copies),
             )
+        if cutlass.const_expr(self.use_pdl):
+            cute.arch.sync_threads()
+            cute.arch.griddepcontrol_launch_dependents()
 
 
 @lru_cache(maxsize=None)
@@ -1562,7 +1576,7 @@ def _compressed_cache_writer_launch(
     )
     spec = KernelCompileSpec.from_key(
         "attention.compressed_sparse_mla.kv_cache",
-        1,
+        2,
         (
             tensor_compile_fact("kv", kv, dynamic_dims=(0,), dynamic_strides=(0,)),
             tensor_compile_fact(
@@ -1677,7 +1691,7 @@ def _snapshot_cache_writer_launch(
     )
     spec = KernelCompileSpec.from_facts(
         "attention.compressed_sparse_mla.snapshot_cache",
-        2,
+        3,
         tensor_compile_fact("kv", kv, dynamic_dims=(0,), dynamic_strides=(0,)),
         tensor_compile_fact("cache", cache, dynamic_dims=(0, 1), dynamic_strides=(0,)),
         tensor_compile_fact("slots", slots, dynamic_dims=(0,)),

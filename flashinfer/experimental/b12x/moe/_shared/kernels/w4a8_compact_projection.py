@@ -1786,6 +1786,7 @@ class W4A8CompactCoalescedFC1Kernel:
         while task < total_tasks:
             group_idx = task // Int32(self.n_tiles)
             output_tile = task % Int32(self.n_tiles)
+            is_last_task = (task + Int32(gdimx)) >= total_tasks
             self._run_task(
                 a_source,
                 scale_words,
@@ -1810,11 +1811,12 @@ class W4A8CompactCoalescedFC1Kernel:
                 group_idx,
                 output_tile,
                 k128_tiles,
+                is_last_task,
             )
             task += Int32(gdimx)
         if cutlass.const_expr(self.use_pdl):
-            cute.arch.sync_threads()
-            cute.arch.griddepcontrol_launch_dependents()
+            if Int32(bidx) >= total_tasks:
+                cute.arch.griddepcontrol_launch_dependents()
 
     @cute.jit
     def _run_task(
@@ -1842,6 +1844,7 @@ class W4A8CompactCoalescedFC1Kernel:
         group_idx: Int32,
         output_tile: Int32,
         k128_tiles: Int32,
+        is_last_task: cutlass.Boolean,
     ):
         expert = coalesce_meta[Int64(1) + Int64(group_idx)]
         group_count = coalesce_meta[Int64(1 + self.max_pairs) + Int64(group_idx)]
@@ -1919,8 +1922,12 @@ class W4A8CompactCoalescedFC1Kernel:
         for nt in cutlass.range_constexpr(self.n_fragments):
             acc[nt].fill(0.0)
 
+        pdl_trigger_slice = Int32(0)
         k128_slice = Int32(0)
         while k128_slice < k128_tiles:
+            if cutlass.const_expr(self.use_pdl):
+                if is_last_task and k128_slice == pdl_trigger_slice:
+                    cute.arch.griddepcontrol_launch_dependents()
             stage_idx = Int32(0)
             if cutlass.const_expr(self.stages == 2):
                 stage_idx = k128_slice & Int32(1)
@@ -2451,35 +2458,19 @@ class W4A8CompactCoalescedFC2Kernel:
             st_shared_u32(dst_base + tid * Int32(4), value)
 
     @cute.jit
-    def _stage_slice(
+    def _stage_slice_inputs(
         self,
         intermediate_u32: cute.Tensor,
-        down_rp: cute.Tensor,
-        down_sfb_rp: cute.Tensor,
         smem_base: Int32,
         tid: Int32,
         my_stage_pair: Int32,
         my_scale_pair: Int32,
         group_count: Int32,
-        expert_idx: Int32,
-        output_tile: Int32,
         intermediate_slice: Int32,
-        l2_policy,
-        csf_bounds_smem=None,
-        prefetch_bounds: cutlass.Constexpr = False,
     ):
         stage = intermediate_slice & Int32(1)
         a_base = smem_base + stage * Int32(self.a_stage_bytes)
         sfa_base = a_base + Int32(self.a_payload_bytes)
-        b_base = (
-            smem_base + Int32(self.b_storage_offset) + stage * Int32(self.b_stage_bytes)
-        )
-        sfb_base = (
-            smem_base
-            + Int32(self.sfb_storage_offset)
-            + stage * Int32(self.sfb_stage_bytes)
-        )
-
         words_per_row = Int32(self.intermediate_tiles * 32)
         rows_capacity = Int32(self.max_pairs)
         if tid < Int32(64):
@@ -2505,6 +2496,29 @@ class W4A8CompactCoalescedFC2Kernel:
                 get_ptr_as_int64(intermediate_u32, sf_src),
             )
 
+    @cute.jit
+    def _stage_slice_weights(
+        self,
+        down_rp: cute.Tensor,
+        down_sfb_rp: cute.Tensor,
+        smem_base: Int32,
+        tid: Int32,
+        expert_idx: Int32,
+        output_tile: Int32,
+        intermediate_slice: Int32,
+        l2_policy,
+        csf_bounds_smem=None,
+        prefetch_bounds: cutlass.Constexpr = False,
+    ):
+        stage = intermediate_slice & Int32(1)
+        b_base = (
+            smem_base + Int32(self.b_storage_offset) + stage * Int32(self.b_stage_bytes)
+        )
+        sfb_base = (
+            smem_base
+            + Int32(self.sfb_storage_offset)
+            + stage * Int32(self.sfb_stage_bytes)
+        )
         if cutlass.const_expr(self.n64_tail):
             self._stage_n64_b(
                 down_rp,
@@ -2561,6 +2575,46 @@ class W4A8CompactCoalescedFC2Kernel:
                     l2_policy,
                 )
 
+    @cute.jit
+    def _stage_slice(
+        self,
+        intermediate_u32: cute.Tensor,
+        down_rp: cute.Tensor,
+        down_sfb_rp: cute.Tensor,
+        smem_base: Int32,
+        tid: Int32,
+        my_stage_pair: Int32,
+        my_scale_pair: Int32,
+        group_count: Int32,
+        expert_idx: Int32,
+        output_tile: Int32,
+        intermediate_slice: Int32,
+        l2_policy,
+        csf_bounds_smem=None,
+        prefetch_bounds: cutlass.Constexpr = False,
+    ):
+        self._stage_slice_inputs(
+            intermediate_u32,
+            smem_base,
+            tid,
+            my_stage_pair,
+            my_scale_pair,
+            group_count,
+            intermediate_slice,
+        )
+        self._stage_slice_weights(
+            down_rp,
+            down_sfb_rp,
+            smem_base,
+            tid,
+            expert_idx,
+            output_tile,
+            intermediate_slice,
+            l2_policy,
+            csf_bounds_smem,
+            prefetch_bounds=prefetch_bounds,
+        )
+
     @cute.kernel
     def kernel(
         self,
@@ -2598,16 +2652,43 @@ class W4A8CompactCoalescedFC2Kernel:
         dn_b0 = cute.make_rmem_tensor((4,), Uint32)
         dn_b1 = cute.make_rmem_tensor((4,), Uint32)
 
-        if cutlass.const_expr(self.use_pdl):
-            cute.arch.griddepcontrol_wait()
-
+        # coalesce_meta is produced by CoalesceRoutes BEFORE FC1 starts, and down_rp /
+        # down_sfb_rp are immutable weights. Under SM120 PDL, prefetch the first task's
+        # slice-0 weights directly into SMEM via cp.async BEFORE griddepcontrol_wait()
+        # so cold GDDR7 loads overlap FC1's tail wave and epilogue.
         num_groups = coalesce_meta[Int64(0)]
         total_tasks = num_groups * Int32(self.output_tiles)
         task = Int32(bidx)
 
+        if cutlass.const_expr(self.use_pdl):
+            if task < total_tasks:
+                first_group = task // Int32(self.output_tiles)
+                first_tile = task % Int32(self.output_tiles)
+                first_expert = coalesce_meta[Int64(1) + Int64(first_group)]
+                csf_bounds = (
+                    smem_base + Int32(self.csf_bounds_offset)
+                    if cutlass.const_expr(self.csf_inline and self.n64_tail)
+                    else None
+                )
+                self._stage_slice_weights(
+                    down_rp,
+                    down_sfb_rp,
+                    smem_base,
+                    tid,
+                    first_expert,
+                    first_tile,
+                    Int32(0),
+                    l2_policy,
+                    csf_bounds,
+                    prefetch_bounds=True,
+                )
+            cute.arch.griddepcontrol_wait()
+
+        is_first_task = cutlass.Boolean(True)
         while task < total_tasks:
             group_idx = task // Int32(self.output_tiles)
             output_tile = task % Int32(self.output_tiles)
+            is_last_task = (task + Int32(gdimx)) >= total_tasks
             self._run_task(
                 intermediate_u32,
                 down_rp,
@@ -2630,11 +2711,14 @@ class W4A8CompactCoalescedFC2Kernel:
                 c,
                 group_idx,
                 output_tile,
+                is_first_task,
+                is_last_task,
             )
+            is_first_task = cutlass.Boolean(False)
             task += Int32(gdimx)
         if cutlass.const_expr(self.use_pdl):
-            cute.arch.sync_threads()
-            cute.arch.griddepcontrol_launch_dependents()
+            if Int32(bidx) >= total_tasks:
+                cute.arch.griddepcontrol_launch_dependents()
 
     @cute.jit
     def _run_task(
@@ -2660,6 +2744,8 @@ class W4A8CompactCoalescedFC2Kernel:
         c: Int32,
         group_idx: Int32,
         output_tile: Int32,
+        is_first_task: cutlass.Boolean,
+        is_last_task: cutlass.Boolean,
     ):
         expert_idx = coalesce_meta[Int64(1) + Int64(group_idx)]
         group_count = coalesce_meta[Int64(1 + self.max_pairs) + Int64(group_idx)]
@@ -2675,24 +2761,56 @@ class W4A8CompactCoalescedFC2Kernel:
         if q_in >= group_count:
             q_in = Int32(0)
 
-        self._stage_slice(
-            intermediate_u32,
-            down_rp,
-            down_sfb_rp,
-            smem_base,
-            tid,
-            my_stage_pair,
-            my_scale_pair,
-            group_count,
-            expert_idx,
-            output_tile,
-            Int32(0),
-            l2_policy,
+        csf_bounds = (
             smem_base + Int32(self.csf_bounds_offset)
             if cutlass.const_expr(self.csf_inline and self.n64_tail)
-            else None,
-            prefetch_bounds=True,
+            else None
         )
+        if cutlass.const_expr(self.use_pdl):
+            if is_first_task:
+                self._stage_slice_inputs(
+                    intermediate_u32,
+                    smem_base,
+                    tid,
+                    my_stage_pair,
+                    my_scale_pair,
+                    group_count,
+                    Int32(0),
+                )
+            else:
+                self._stage_slice(
+                    intermediate_u32,
+                    down_rp,
+                    down_sfb_rp,
+                    smem_base,
+                    tid,
+                    my_stage_pair,
+                    my_scale_pair,
+                    group_count,
+                    expert_idx,
+                    output_tile,
+                    Int32(0),
+                    l2_policy,
+                    csf_bounds,
+                    prefetch_bounds=True,
+                )
+        else:
+            self._stage_slice(
+                intermediate_u32,
+                down_rp,
+                down_sfb_rp,
+                smem_base,
+                tid,
+                my_stage_pair,
+                my_scale_pair,
+                group_count,
+                expert_idx,
+                output_tile,
+                Int32(0),
+                l2_policy,
+                csf_bounds,
+                prefetch_bounds=True,
+            )
         cute.arch.cp_async_commit_group()
 
         csf_bases_packed = None
@@ -2741,9 +2859,7 @@ class W4A8CompactCoalescedFC2Kernel:
                     output_tile,
                     next_slice,
                     l2_policy,
-                    smem_base + Int32(self.csf_bounds_offset)
-                    if cutlass.const_expr(self.csf_inline and self.n64_tail)
-                    else None,
+                    csf_bounds,
                 )
             cute.arch.cp_async_commit_group()
             cute.arch.cp_async_wait_group(1)
@@ -2818,6 +2934,9 @@ class W4A8CompactCoalescedFC2Kernel:
             intermediate_slice += Int32(1)
 
         cute.arch.cp_async_wait_group(0)
+        if cutlass.const_expr(self.use_pdl):
+            if is_last_task:
+                cute.arch.griddepcontrol_launch_dependents()
         down_scale = down_alpha[expert_idx].to(cutlass.Float32) * global_scale[
             0 if cutlass.const_expr(global_scale.shape[0] == 1) else expert_idx
         ].to(cutlass.Float32)
@@ -2931,6 +3050,9 @@ class W4A8CompactTopkSumKernel:
                 get_ptr_as_int64(output, Int64(token) * Int64(self.k) + Int64(col)),
                 pack_f32x2_to_bfloat2(acc0, acc1),
             )
+        if cutlass.const_expr(self.use_pdl):
+            cute.arch.sync_threads()
+            cute.arch.griddepcontrol_launch_dependents()
 
 
 __all__ = [

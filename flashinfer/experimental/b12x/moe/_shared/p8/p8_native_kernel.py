@@ -137,7 +137,7 @@ P8_PROGRAM_FACTORY = __name__ + ":compile_p8_programs"
 
 
 #: Compile-cache version of ``glm53.p8.native.tp`` arm programs.
-P8_NATIVE_COMPILE_VERSION = 46
+P8_NATIVE_COMPILE_VERSION = 47
 
 #: Maximum expert count supported by the 388-entry cooperative prefill SMEM
 #: routing headers (indices ``0..experts`` inclusive).
@@ -494,7 +494,7 @@ def _build_coupled_reducer(spec: P8ProgramSpec):
         # a rank-local route output and receives no rank.
         compile_spec=KernelCompileSpec.from_fields(
             "glm53.p8.native.coupled_topk",
-            9,
+            10,
             ("topk", spec.topk),
             ("hidden", spec.hidden),
             ("experts", spec.experts),

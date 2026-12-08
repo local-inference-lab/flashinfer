@@ -529,7 +529,7 @@ def _compiled_direct_w4a8_compact_cached(
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
             "moe.w4a8.compact_micro",
-            44,
+            47,
             (
                 max_tokens,
                 num_topk,
@@ -577,7 +577,7 @@ def _compiled_direct_w4a8_compact(
         sm120_consumer_pdl_enabled(
             device_index,
             env_var="B12X_W4A8_COMPACT_PDL",
-            default=(get_sm_version(device_index) == 121),
+            default=(get_sm_version(device_index) >= 120),
         )
         if use_pdl is None
         else bool(use_pdl)
