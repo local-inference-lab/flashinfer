@@ -84,7 +84,6 @@ def test_fused_router_topk_ds41_parity(rows: int, score_func: str) -> None:
         renormalize=True,
         has_correction_bias=True,
         bias_dtype=torch.float32,
-        write_logits=True,
         use_pdl=True,
     )
     load_programs(runner)
@@ -167,7 +166,6 @@ def test_fused_router_topk_image_bias_and_valid_tokens(
         has_image_bias=True,
         has_valid_tokens=True,
         bias_dtype=bias_dtype,
-        write_logits=True,
         use_pdl=True,
     )
     load_programs(runner)
@@ -249,7 +247,6 @@ def test_fused_router_topk_ties_and_nan_handling() -> None:
         score_func="sigmoid",
         renormalize=True,
         has_correction_bias=False,
-        write_logits=True,
         use_pdl=True,
     )
     load_programs(runner)
@@ -308,7 +305,6 @@ def test_fused_router_topk_cuda_graph_100x_replay() -> None:
         renormalize=True,
         has_correction_bias=True,
         bias_dtype=torch.float32,
-        write_logits=True,
         use_pdl=True,
     )
     load_programs(runner)
@@ -389,7 +385,6 @@ def test_fused_router_topk_sass_prefetch_before_acqbulk_and_zero_spill() -> None
         renormalize=True,
         has_correction_bias=True,
         bias_dtype=torch.float32,
-        write_logits=True,
         use_pdl=True,
     )
     load_programs(runner)
@@ -450,3 +445,236 @@ def test_fused_router_topk_sass_prefetch_before_acqbulk_and_zero_spill() -> None
                     f"Expected >=8 prefetched weight LDGs before ACQBULK, got {ldg_before_acq}"
                 )
     assert inspected >= 1, "Expected at least one compiled kernel function in disk cache"
+
+
+class _HostCudaTensor(torch.Tensor):
+    """Host-only torch.Tensor subclass reporting CUDA device and aligned pointer."""
+
+    _fake_device = torch.device("cuda", 0)
+    _fake_ptr = 256
+
+    @staticmethod
+    def __new__(cls, data: torch.Tensor, *, device=None, ptr: int | None = None):
+        obj = torch.Tensor._make_subclass(cls, data, require_grad=False)
+        if device is not None:
+            obj._fake_device = torch.device(device)
+        if ptr is not None:
+            obj._fake_ptr = int(ptr)
+        return obj
+
+    @property
+    def device(self) -> torch.device:  # type: ignore[override]
+        return self._fake_device
+
+    def data_ptr(self) -> int:
+        return self._fake_ptr
+
+
+def test_fused_router_topk_host_validation_fail_closed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Host-only tests for fail-closed missing kwargs and tensor contract validation."""
+    from contextlib import nullcontext
+    from b12x.moe import _fused_router_topk as frt
+
+    launch_calls: list[tuple] = []
+    monkeypatch.setattr(torch.cuda, "device", lambda _ord: nullcontext())
+    monkeypatch.setattr(frt, "current_cuda_stream", lambda: None)
+    monkeypatch.setattr(frt, "cuda_stream_from_int_or_current", lambda _s: None)
+    monkeypatch.setattr(frt, "b12x_compile", lambda *_a, **_k: object())
+    monkeypatch.setattr(frt, "attach_programs", lambda fn, *_p: fn)
+    monkeypatch.setattr(
+        frt, "run_compiled", lambda raw, args: launch_calls.append((raw, args))
+    )
+    monkeypatch.setattr(frt, "get_active_sm_count", lambda _ord: 188)
+    monkeypatch.setattr("b12x._lib.utils.pdl.get_sm_version", lambda _dev: 120)
+
+    h, e, k, rows = 256, 64, 6, 4
+
+    def _cuda_stub(shape, dtype, *, ptr=256, contiguous=True, device="cuda:0"):
+        if contiguous:
+            base = torch.zeros(shape, dtype=dtype)
+        else:
+            # Build a non-contiguous view with the exact target shape.
+            wide = (shape[0], shape[1] * 2) if len(shape) == 2 else (shape[0] * 2,)
+            base = torch.zeros(wide, dtype=dtype)[..., ::2]
+            assert tuple(base.shape) == shape and not base.is_contiguous()
+        return _HostCudaTensor(base, device=device, ptr=ptr)
+
+    def _valid_args(split_k: int):
+        return dict(
+            x=_cuda_stub((rows, h), torch.bfloat16),
+            weight=_cuda_stub((e, h), torch.bfloat16),
+            partials=_cuda_stub(
+                frt.fused_router_topk_partials_shape(8, e, split_k), torch.float32
+            ),
+            arrive_counter=_cuda_stub(
+                frt.fused_router_topk_counter_shape(e), torch.int32
+            ),
+            topk_logits=_cuda_stub((rows, k), torch.float32),
+            topk_ids=_cuda_stub((rows, k), torch.int32),
+            topk_weights=_cuda_stub((rows, k), torch.float32),
+            router_logits=_cuda_stub((rows, e), torch.float32),
+            correction_bias=_cuda_stub((e,), torch.float32),
+            image_correction_bias=_cuda_stub((e,), torch.float32),
+            image_mask=_cuda_stub((rows,), torch.bool),
+            num_valid_tokens=_cuda_stub((1,), torch.int32),
+        )
+
+    runner = frt.compile_fused_router_topk.__wrapped__(
+        0,
+        h,
+        e,
+        k,
+        max_rows=8,
+        split_k=1,
+        has_correction_bias=True,
+        has_image_bias=True,
+        has_valid_tokens=True,
+        bias_dtype=torch.float32,
+        use_pdl=True,
+    )
+
+    # Valid call reaches run_compiled cleanly.
+    runner(**_valid_args(1))
+    assert len(launch_calls) == 1
+
+    # Omitting ANY compile-time enabled tensor must raise ValueError (never silently alias).
+    for kw in (
+        "router_logits",
+        "correction_bias",
+        "image_correction_bias",
+        "image_mask",
+        "num_valid_tokens",
+    ):
+        bad = _valid_args(1)
+        bad[kw] = None
+        with pytest.raises(ValueError, match=kw):
+            runner(**bad)
+
+    # Non-CUDA tensor rejected.
+    bad_cpu = _valid_args(1)
+    bad_cpu["x"] = torch.zeros((rows, h), dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match="CUDA"):
+        runner(**bad_cpu)
+
+    # Wrong device ordinal rejected.
+    bad_dev = _valid_args(1)
+    bad_dev["x"] = _cuda_stub((rows, h), torch.bfloat16, device="cuda:1")
+    with pytest.raises(ValueError, match="cuda:0"):
+        runner(**bad_dev)
+
+    # Wrong dtype rejected.
+    for name, bad_dt in (
+        ("x", torch.float32),
+        ("weight", torch.float16),
+        ("partials", torch.float16),
+        ("arrive_counter", torch.int64),
+        ("router_logits", torch.bfloat16),
+        ("topk_ids", torch.int64),
+        ("correction_bias", torch.bfloat16),
+        ("image_mask", torch.int32),
+        ("num_valid_tokens", torch.int64),
+    ):
+        bad = _valid_args(1)
+        bad[name] = _cuda_stub(tuple(bad[name].shape), bad_dt)
+        with pytest.raises(ValueError, match=name):
+            runner(**bad)
+
+    # Wrong shape rejected.
+    for name, bad_shape in (
+        ("x", (rows, h + 64)),
+        ("weight", (e + 16, h)),
+        ("router_logits", (rows, e + 16)),
+        ("topk_ids", (rows, k + 1)),
+        ("correction_bias", (e + 1,)),
+        ("image_mask", (rows + 1,)),
+    ):
+        bad = _valid_args(1)
+        bad[name] = _cuda_stub(bad_shape, bad[name].dtype)
+        with pytest.raises(ValueError, match=name):
+            runner(**bad)
+
+    # Non-contiguous and misaligned tensors rejected.
+    bad_nc = _valid_args(1)
+    bad_nc["x"] = _cuda_stub((rows, h), torch.bfloat16, contiguous=False)
+    with pytest.raises(ValueError, match="contiguous"):
+        runner(**bad_nc)
+
+    bad_align = _valid_args(1)
+    bad_align["weight"] = _cuda_stub((e, h), torch.bfloat16, ptr=258)
+    with pytest.raises(ValueError, match="16-byte aligned"):
+        runner(**bad_align)
+
+    # Undersized partials / arrive_counter / empty num_valid_tokens rejected.
+    bad_p = _valid_args(1)
+    bad_p["partials"] = _cuda_stub((1,), torch.float32)
+    with pytest.raises(ValueError, match="partials"):
+        runner(**bad_p)
+
+    bad_c = _valid_args(1)
+    bad_c["arrive_counter"] = _cuda_stub((1,), torch.int32)
+    with pytest.raises(ValueError, match="arrive_counter"):
+        runner(**bad_c)
+
+    bad_vt = _valid_args(1)
+    bad_vt["num_valid_tokens"] = _cuda_stub((0,), torch.int32)
+    with pytest.raises(ValueError, match="num_valid_tokens"):
+        runner(**bad_vt)
+
+    assert len(launch_calls) == 1
+
+
+def test_fused_router_topk_cache_context_key_and_reserve_sms(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Host-only test for Green Context SM-count cache isolation, PDL toggle, and reserve_sms."""
+    from contextlib import nullcontext
+    from b12x.moe import _fused_router_topk as frt
+
+    assert frt.fused_router_topk_split_k(5120, 384, 188) == 5
+    assert frt.fused_router_topk_split_k(5120, 384, 188, reserve_sms=100) == 2
+    assert frt.fused_router_topk_split_k(5120, 384, 48) == 1
+    with pytest.raises(ValueError, match="reserve_sms"):
+        frt.fused_router_topk_split_k(5120, 384, 48, reserve_sms=-1)
+    with pytest.raises(ValueError, match="reserve_sms"):
+        frt.fused_router_topk_split_k(5120, 384, 48, reserve_sms=48)
+    with pytest.raises(ValueError, match="reserve_sms"):
+        frt.fused_router_topk_split_k(5120, 384, 48, reserve_sms=True)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(torch.cuda, "device", lambda _ord: nullcontext())
+    monkeypatch.setattr(frt, "current_cuda_stream", lambda: None)
+    monkeypatch.setattr(frt, "attach_programs", lambda fn, *_p: fn)
+    monkeypatch.setattr("b12x._lib.utils.pdl.get_sm_version", lambda _dev: 120)
+    monkeypatch.delenv("B12X_SM120_CONSUMER_PDL", raising=False)
+
+    specs: list[object] = []
+    monkeypatch.setattr(
+        frt,
+        "b12x_compile",
+        lambda *_a, **kw: (specs.append(kw["compile_spec"]) or object()),
+    )
+
+    frt.compile_fused_router_topk.cache_clear()
+    try:
+        sm_state = {"sms": 188}
+        monkeypatch.setattr(frt, "get_active_sm_count", lambda _ord: sm_state["sms"])
+
+        r_188 = frt.compile_fused_router_topk(0, 5120, 384, 6, max_rows=16)
+        assert r_188.split_k == 5
+        assert r_188.use_pdl is True
+
+        # Simulating a smaller Green Context SM partition must NOT serve stale 188-SM runner.
+        sm_state["sms"] = 64
+        r_64 = frt.compile_fused_router_topk(0, 5120, 384, 6, max_rows=16)
+        assert r_64 is not r_188
+        assert r_64.split_k == 2
+
+        # Toggling B12X_SM120_CONSUMER_PDL=0 must produce a distinct non-PDL runner.
+        monkeypatch.setenv("B12X_SM120_CONSUMER_PDL", "0")
+        r_64_nopdl = frt.compile_fused_router_topk(0, 5120, 384, 6, max_rows=16)
+        assert r_64_nopdl is not r_64
+        assert r_64_nopdl.use_pdl is False
+        assert specs[-1].hash_key != specs[-2].hash_key
+    finally:
+        frt.compile_fused_router_topk.cache_clear()

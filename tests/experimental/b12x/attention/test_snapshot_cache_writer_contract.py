@@ -112,3 +112,75 @@ def test_snapshot_program_identity_ignores_layer_offsets_and_runtime_row_strides
         kv, cache, slots, history, rows, 135, 128
     )[2]
     assert first.hash_key != changed.hash_key
+
+
+def test_kv_cache_writers_gate_pdl_and_include_use_pdl_in_compile_specs(monkeypatch):
+    """KV-cache writers respect B12X_SM120_CONSUMER_PDL and isolate use_pdl in specs/caches."""
+    from b12x._lib.program_cache import PreparationProgramCache
+    from b12x.attention.compressed_sparse_mla import cache_writer as csm_cw
+    from b12x.attention.sparse_mla import _preparation as sm_prep
+
+    monkeypatch.setattr(writer, "_snapshot_cache_writer_args", lambda *args: ())
+    monkeypatch.setattr(writer, "_compressed_cache_writer_args", lambda *args: ())
+    monkeypatch.setattr(writer, "_to_kernel_tensor", lambda *args, **kwargs: None)
+    monkeypatch.setattr(writer, "current_cuda_stream", lambda: None)
+
+    history, rows, kv, cache, slots = operands()
+
+    # Explicit use_pdl=True vs False produces distinct KernelCompileSpec hash keys.
+    snap_off = writer._snapshot_cache_writer_launch(
+        kv, cache, slots, history, rows, 136, 128, use_pdl=False
+    )
+    snap_on = writer._snapshot_cache_writer_launch(
+        kv, cache, slots, history, rows, 136, 128, use_pdl=True
+    )
+    assert snap_off[0].use_pdl is False
+    assert snap_on[0].use_pdl is True
+    assert snap_off[2].hash_key != snap_on[2].hash_key
+
+    comp_off = writer._compressed_cache_writer_launch(
+        kv, cache, slots, 136, "swa", "deepseek_v41", use_pdl=False
+    )
+    comp_on = writer._compressed_cache_writer_launch(
+        kv, cache, slots, 136, "swa", "deepseek_v41", use_pdl=True
+    )
+    assert comp_off[0].use_pdl is False
+    assert comp_on[0].use_pdl is True
+    assert comp_off[2].hash_key != comp_on[2].hash_key
+
+    glm_cache = torch.empty((2, 64, 528), dtype=torch.uint8)
+    glm_off = writer._glm_next_cache_writer_launch(kv, glm_cache, slots, use_pdl=False)
+    glm_on = writer._glm_next_cache_writer_launch(kv, glm_cache, slots, use_pdl=True)
+    assert glm_off[0].use_pdl is False
+    assert glm_on[0].use_pdl is True
+    assert glm_off[2].version == 2
+    assert glm_off[2].hash_key != glm_on[2].hash_key
+
+    # Pre-SM120 and B12X_SM120_CONSUMER_PDL=0 disable PDL; SM120 defaults ON.
+    monkeypatch.delenv("B12X_SM120_CONSUMER_PDL", raising=False)
+    monkeypatch.setattr("b12x._lib.utils.pdl.get_sm_version", lambda _dev: 90)
+    assert writer._kv_cache_pdl_enabled(0) is False
+    monkeypatch.setattr("b12x._lib.utils.pdl.get_sm_version", lambda _dev: 120)
+    assert writer._kv_cache_pdl_enabled(0) is True
+    monkeypatch.setenv("B12X_SM120_CONSUMER_PDL", "0")
+    assert writer._kv_cache_pdl_enabled(0) is False
+
+    # Outer preparation caches isolate B12X_SM120_CONSUMER_PDL toggles.
+    for factory, args in (
+        (csm_cw.compile_cache_writer, ({"q": 1}, 0)),
+        (sm_prep.compile_cache_writer, ({"q": 1}, 0)),
+    ):
+        calls: list[object] = []
+        with monkeypatch.context() as mp:
+            mp.setattr(
+                factory,
+                "_function",
+                lambda *_a, _c=calls: (_c.append(object()) or _c[-1]),
+            )
+            with PreparationProgramCache().activate():
+                mp.setenv("B12X_SM120_CONSUMER_PDL", "0")
+                e_off = factory(*args)
+                mp.setenv("B12X_SM120_CONSUMER_PDL", "1")
+                e_on = factory(*args)
+                assert e_off is not e_on
+                assert len(calls) == 2

@@ -3971,9 +3971,13 @@ def s7_epilogue(
     if cutlass.const_expr(coalesced_output):
         cute.arch.barrier(barrier_id=barrier_id, number_of_threads=num_threads)
         stores_per_head = d_v // 8
-        total_stores = valid_hpb * stores_per_head
-        if cutlass.const_expr(streaming_output and total_stores % num_threads == 0):
-            store_steps = total_stores // num_threads
+        static_total_stores = valid_hpb * stores_per_head
+        if cutlass.const_expr(
+            runtime_valid_hpb is None
+            and streaming_output
+            and static_total_stores % num_threads == 0
+        ):
+            store_steps = static_total_stores // num_threads
             for step in cutlass.range_constexpr(store_steps):
                 store_idx = Int32(step * num_threads) + warp_id * Int32(32) + lane
                 h = store_idx // Int32(stores_per_head)
@@ -3989,8 +3993,13 @@ def s7_epilogue(
                     v3,
                 )
         else:
+            total_stores = (
+                runtime_valid_hpb * Int32(stores_per_head)
+                if cutlass.const_expr(runtime_valid_hpb is not None)
+                else Int32(static_total_stores)
+            )
             store_idx = warp_id * Int32(32) + lane
-            while store_idx < Int32(total_stores):
+            while store_idx < total_stores:
                 h = store_idx // Int32(stores_per_head)
                 d8 = (store_idx - h * Int32(stores_per_head)) * Int32(8)
                 v0, v1, v2, v3 = ld_shared_v4_u32(

@@ -240,7 +240,7 @@ class P8CoupledTopKSumKernel:
         topk: int = 8,
         hidden: int = 4096,
         experts: int = 288,
-        use_pdl: bool = True,
+        use_pdl: bool = False,
     ):
         if topk <= 0 or hidden <= 0 or hidden % 512 or experts <= 0:
             raise ValueError(

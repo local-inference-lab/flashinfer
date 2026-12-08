@@ -30,6 +30,10 @@ from cutlass.cutlass_dsl import T, dsl_user_op
 
 from b12x._lib.compile_plan import attach_programs
 from b12x._lib.compiler import KernelCompileSpec, compile as b12x_compile, run_compiled
+from b12x._lib.intrinsics.atomics import (
+    atomic_add_acq_rel_gpu_i32,
+    st_relaxed_gpu_i32,
+)
 from b12x._lib.intrinsics.constants import FLOAT8_E4M3_MAX
 from b12x._lib.intrinsics.conversion import (
     cvt_f32x4_to_e4m3x4,
@@ -58,6 +62,7 @@ from b12x._lib.utils.device import (
     get_active_sm_count,
     record_min_compute_sms,
 )
+from b12x._lib.utils.pdl import sm120_consumer_pdl_enabled
 from b12x._lib.utils.pointers import make_ptr
 from b12x.comm.pcie._cute_intrinsics import (
     add_bf16x2,
@@ -433,48 +438,6 @@ def readonly_fn_fused_m18_grid_ctas(hidden: int, sm_count: int) -> int:
 
 
 @dsl_user_op
-def _atomic_add_acq_rel_gpu_i32(
-    addr: Int64, val: Int32, *, loc=None, ip=None
-) -> Int32:
-    """GPU-scope release-acquire int32 atomic add; returns the previous value."""
-    return Int32(
-        llvm.inline_asm(
-            T.i32(),
-            [
-                Int64(addr).ir_value(loc=loc, ip=ip),
-                Int32(val).ir_value(loc=loc, ip=ip),
-            ],
-            "atom.acq_rel.gpu.global.add.s32 $0, [$1], $2;",
-            "=r,l,r",
-            has_side_effects=True,
-            is_align_stack=False,
-            asm_dialect=llvm.AsmDialect.AD_ATT,
-            loc=loc,
-            ip=ip,
-        )
-    )
-
-
-@dsl_user_op
-def _st_relaxed_gpu_i32(addr: Int64, val: Int32, *, loc=None, ip=None) -> None:
-    """GPU-scope relaxed int32 store (used by last CTA to reset arrival counter)."""
-    llvm.inline_asm(
-        None,
-        [
-            Int64(addr).ir_value(loc=loc, ip=ip),
-            Int32(val).ir_value(loc=loc, ip=ip),
-        ],
-        "st.relaxed.gpu.global.s32 [$0], $1;",
-        "l,r",
-        has_side_effects=True,
-        is_align_stack=False,
-        asm_dialect=llvm.AsmDialect.AD_ATT,
-        loc=loc,
-        ip=ip,
-    )
-
-
-@dsl_user_op
 def _st_shared_v4_u32(
     smem_u32: Uint32,
     v0: Uint32,
@@ -546,6 +509,8 @@ class ClusterMhcPostYNorm:
         norm_is_bf16: bool,
         cluster_size: int = 8,
         emit_mxfp8: bool = False,
+        *,
+        use_pdl: bool = False,
     ):
         self.hidden = int(hidden)
         self.pre_only = bool(pre_only)
@@ -575,7 +540,7 @@ class ClusterMhcPostYNorm:
                 f"ClusterMhcPostYNorm requires threads <= 1024, got {self.threads}"
             )
         self.emit_mxfp8 = bool(emit_mxfp8)
-        self.use_pdl = True
+        self.use_pdl = bool(use_pdl)
 
     @cute.jit
     def __call__(
@@ -1701,8 +1666,8 @@ class ReadOnlyFnFusedM18:
         hc_eps: float,
         sinkhorn_iters: int,
         *,
-        num_ctas: int | None = None,
-        use_pdl: bool = True,
+        num_ctas: int,
+        use_pdl: bool = False,
     ):
         self.hidden = int(hidden)
         self.k_total = 4 * self.hidden
@@ -1711,10 +1676,9 @@ class ReadOnlyFnFusedM18:
         self.hc_eps = float(hc_eps)
         self.sinkhorn_iters = int(sinkhorn_iters)
         self.use_pdl = bool(use_pdl)
-        if num_ctas is None:
-            self.num_ctas = readonly_fn_fused_m18_grid_ctas(self.hidden, 188)
-        else:
-            self.num_ctas = int(num_ctas)
+        if isinstance(num_ctas, bool) or not isinstance(num_ctas, int):
+            raise ValueError(f"ReadOnlyFnFusedM18 num_ctas must be an int, got {num_ctas!r}")
+        self.num_ctas = int(num_ctas)
         if (
             self.num_ctas < 1
             or self.num_ctas > self.total_splits
@@ -1982,9 +1946,9 @@ class ReadOnlyFnFusedM18:
         cute.arch.sync_threads()
         if tid == Int32(0):
             counter_addr = Int64(counter_ptr.toint())
-            prev = _atomic_add_acq_rel_gpu_i32(counter_addr, Int32(1))
+            prev = atomic_add_acq_rel_gpu_i32(counter_addr, Int32(1))
             if prev == Int32(self.num_ctas - 1):
-                _st_relaxed_gpu_i32(counter_addr, Int32(0))
+                st_relaxed_gpu_i32(counter_addr, Int32(0))
                 is_last_smem[0] = Int32(1)
             else:
                 is_last_smem[0] = Int32(0)
@@ -2281,10 +2245,20 @@ def _cluster_post_y_norm_context_key(
     *,
     cluster_size: int | None = None,
     emit_mxfp8: bool = False,
+    use_pdl: bool | None = None,
 ):
+    resolved_pdl = (
+        sm120_consumer_pdl_enabled(ordinal, default=True)
+        if use_pdl is None
+        else bool(use_pdl)
+    )
     if cluster_size is not None:
-        return ()
-    return (mhc_post_ynorm_cluster4_max_m(), mhc_post_ynorm_cluster2_max_m())
+        return (resolved_pdl,)
+    return (
+        mhc_post_ynorm_cluster4_max_m(),
+        mhc_post_ynorm_cluster2_max_m(),
+        resolved_pdl,
+    )
 
 
 @program_cache(context_key=_cluster_post_y_norm_context_key)
@@ -2297,12 +2271,18 @@ def compile_cluster_post_y_norm(
     *,
     cluster_size: int | None = None,
     emit_mxfp8: bool = False,
+    use_pdl: bool | None = None,
 ):
     hidden = int(hidden)
     pre_only = bool(pre_only)
     norm_eps = float(norm_eps)
     norm_is_bf16 = norm_dtype == torch.bfloat16
     emit_mxfp8 = bool(emit_mxfp8)
+    resolved_pdl = (
+        sm120_consumer_pdl_enabled(ordinal, default=True)
+        if use_pdl is None
+        else bool(use_pdl)
+    )
     norm_cute_dt = BFloat16 if norm_is_bf16 else Float32
     cluster_sizes = (8, 4, 2, 1) if cluster_size is None else (int(cluster_size),)
     cluster4_max_m = mhc_post_ynorm_cluster4_max_m() if cluster_size is None else 0
@@ -2330,6 +2310,7 @@ def compile_cluster_post_y_norm(
                 norm_is_bf16,
                 cluster_size=cs,
                 emit_mxfp8=emit_mxfp8,
+                use_pdl=resolved_pdl,
             )
             key = (
                 hidden,
@@ -2338,6 +2319,7 @@ def compile_cluster_post_y_norm(
                 "bf16" if norm_is_bf16 else "fp32",
                 cs,
                 emit_mxfp8,
+                resolved_pdl,
             )
             compiled_by_cluster[cs] = b12x_compile(
                 kernel,
@@ -2345,7 +2327,7 @@ def compile_cluster_post_y_norm(
                 Int32(1),
                 current_cuda_stream(),
                 compile_spec=KernelCompileSpec.from_key(
-                    "norm.mhc.cluster_post_y_norm", 4, key
+                    "norm.mhc.cluster_post_y_norm", 5, key
                 ),
             )
     fixed_raw = (
@@ -2445,8 +2427,17 @@ def _readonly_fn_cache_context_key(
     max_tokens: int | None = None,
     m8_grid_ctas: int | None = None,
     wide_grid_ctas: int | None = None,
+    use_pdl: bool | None = None,
 ):
-    return (None if m8_grid_ctas is not None else mhc_ro_m8_k_steps(hidden),)
+    resolved_pdl = (
+        sm120_consumer_pdl_enabled(ordinal, default=True)
+        if use_pdl is None
+        else bool(use_pdl)
+    )
+    return (
+        None if m8_grid_ctas is not None else mhc_ro_m8_k_steps(hidden),
+        resolved_pdl,
+    )
 
 
 @program_cache(context_key=_readonly_fn_cache_context_key)
@@ -2460,11 +2451,17 @@ def compile_readonly_fn_sinkhorn(
     max_tokens: int | None = None,
     m8_grid_ctas: int | None = None,
     wide_grid_ctas: int | None = None,
+    use_pdl: bool | None = None,
 ):
     hidden = int(hidden)
     rms_eps = float(rms_eps)
     hc_eps = float(hc_eps)
     sinkhorn_iters = int(sinkhorn_iters)
+    resolved_pdl = (
+        sm120_consumer_pdl_enabled(ordinal, default=True)
+        if use_pdl is None
+        else bool(use_pdl)
+    )
     if max_tokens is not None:
         max_tokens = int(max_tokens)
         if not 1 <= max_tokens <= SPLIT_LAGGED_MAX_TOKENS:
@@ -2600,7 +2597,7 @@ def compile_readonly_fn_sinkhorn(
                     hc_eps,
                     sinkhorn_iters,
                     num_ctas=fused_m18_ctas,
-                    use_pdl=True,
+                    use_pdl=resolved_pdl,
                 ),
                 *fake_fused,
                 Int32(1),
@@ -2608,7 +2605,14 @@ def compile_readonly_fn_sinkhorn(
                 compile_spec=KernelCompileSpec.from_key(
                     "norm.mhc.readonly_fn_fused_m18",
                     3,
-                    (hidden, fused_m18_ctas, rms_eps, hc_eps, sinkhorn_iters, True),
+                    (
+                        hidden,
+                        fused_m18_ctas,
+                        rms_eps,
+                        hc_eps,
+                        sinkhorn_iters,
+                        resolved_pdl,
+                    ),
                 ),
             )
             programs.append(raw_fused_m18)
@@ -2635,14 +2639,61 @@ def compile_readonly_fn_sinkhorn(
             )
         stream_int = stream.cuda_stream if hasattr(stream, "cuda_stream") else stream
         cs = cuda_stream_from_int_or_current(stream_int)
-        p_ptr = make_ptr(
-            Float32, partials.data_ptr(), cute.AddressSpace.gmem, assumed_align=16
-        )
         if (
             arrive_counter is not None
             and raw_fused_m18 is not None
             and tokens <= SPLIT_LAGGED_FUSED_MAX_TOKENS
         ):
+            if (
+                not isinstance(arrive_counter, torch.Tensor)
+                or arrive_counter.device.type != "cuda"
+            ):
+                raise ValueError(
+                    "arrive_counter must be a CUDA torch.int32 tensor with at least 1 element"
+                )
+            if arrive_counter.dtype != torch.int32:
+                raise ValueError(
+                    f"arrive_counter must have dtype torch.int32, got {arrive_counter.dtype}"
+                )
+            if (
+                not arrive_counter.is_contiguous()
+                or arrive_counter.data_ptr() % 4 != 0
+            ):
+                raise ValueError(
+                    "arrive_counter must be contiguous and 4-byte aligned"
+                )
+            if arrive_counter.numel() < 1:
+                raise ValueError(
+                    f"arrive_counter must contain at least 1 int32 element, got {arrive_counter.numel()}"
+                )
+            if (
+                not isinstance(partials, torch.Tensor)
+                or partials.device.type != "cuda"
+            ):
+                raise ValueError("partials must be a CUDA torch.float32 tensor")
+            if partials.dtype != torch.float32:
+                raise ValueError(
+                    f"partials must have dtype torch.float32, got {partials.dtype}"
+                )
+            if not partials.is_contiguous() or partials.data_ptr() % 16 != 0:
+                raise ValueError("partials must be contiguous and 16-byte aligned")
+            min_partials = tokens * fused_m18_ctas * _PARTIAL_STRIDE
+            if partials.numel() < min_partials:
+                raise ValueError(
+                    f"partials needs at least {min_partials} floats for tokens={tokens}, "
+                    f"num_ctas={fused_m18_ctas}, got {partials.numel()}"
+                )
+            if arrive_counter.device != partials.device or (
+                isinstance(residual_out, torch.Tensor)
+                and residual_out.device.type == "cuda"
+                and arrive_counter.device != residual_out.device
+            ):
+                raise ValueError(
+                    "arrive_counter, partials, and residual_out must be on the same CUDA device"
+                )
+            p_ptr = make_ptr(
+                Float32, partials.data_ptr(), cute.AddressSpace.gmem, assumed_align=16
+            )
             run_compiled(
                 raw_fused_m18,
                 (
@@ -2707,6 +2758,9 @@ def compile_readonly_fn_sinkhorn(
             raise ValueError(
                 f"split-lagged mHC runner was compiled for tokens <= 8, got {tokens}"
             )
+        p_ptr = make_ptr(
+            Float32, partials.data_ptr(), cute.AddressSpace.gmem, assumed_align=16
+        )
         run_compiled(
             raw_partial,
             (
@@ -2885,7 +2939,7 @@ class ClusterMhcAllReducePostYNorm:
         slot_bias: int = 0,
         release_dependents: bool = False,
         early_release_dependents: bool = False,
-        use_pdl: bool = True,
+        use_pdl: bool = False,
         transport: str = "oneshot",
     ):
         self.hidden = int(hidden)
@@ -3587,7 +3641,47 @@ class ClusterMhcAllReducePostYNorm:
                     ] = scale_byte.to(Uint8)
 
 
-@program_cache
+def _cluster_allreduce_post_y_norm_context_key(
+    ordinal: int,
+    hidden: int,
+    world_size: int,
+    rank: int,
+    norm_eps: float,
+    norm_dtype: torch.dtype,
+    *,
+    cluster_size: int | None = None,
+    emit_mxfp8: bool = False,
+    has_addend: bool = False,
+    device_slot_selection: bool = True,
+    slot_bias: int = 0,
+    release_dependents: bool = False,
+    early_release_dependents: bool = False,
+    use_pdl: bool | None = None,
+    transport: str = "auto",
+):
+    del (
+        hidden,
+        world_size,
+        rank,
+        norm_eps,
+        norm_dtype,
+        cluster_size,
+        emit_mxfp8,
+        has_addend,
+        device_slot_selection,
+        slot_bias,
+        release_dependents,
+        early_release_dependents,
+        transport,
+    )
+    return (
+        sm120_consumer_pdl_enabled(ordinal, default=True)
+        if use_pdl is None
+        else bool(use_pdl),
+    )
+
+
+@program_cache(context_key=_cluster_allreduce_post_y_norm_context_key)
 def compile_cluster_allreduce_post_y_norm(
     ordinal: int,
     hidden: int,
@@ -3603,7 +3697,7 @@ def compile_cluster_allreduce_post_y_norm(
     slot_bias: int = 0,
     release_dependents: bool = False,
     early_release_dependents: bool = False,
-    use_pdl: bool = True,
+    use_pdl: bool | None = None,
     transport: str = "auto",
 ):
     hidden = int(hidden)
@@ -3617,7 +3711,11 @@ def compile_cluster_allreduce_post_y_norm(
     slot_bias = int(slot_bias) & 1 if device_slot_selection else 0
     release_dependents = bool(release_dependents)
     early_release_dependents = bool(early_release_dependents)
-    use_pdl = bool(use_pdl)
+    use_pdl = (
+        sm120_consumer_pdl_enabled(ordinal, default=True)
+        if use_pdl is None
+        else bool(use_pdl)
+    )
     if transport not in ("auto", *_CLUSTER_AR_MHC_TRANSPORTS):
         raise ValueError(
             f"transport must be 'auto' or in {_CLUSTER_AR_MHC_TRANSPORTS}, got {transport!r}"

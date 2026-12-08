@@ -1922,11 +1922,10 @@ class W4A8CompactCoalescedFC1Kernel:
         for nt in cutlass.range_constexpr(self.n_fragments):
             acc[nt].fill(0.0)
 
-        pdl_trigger_slice = Int32(0)
         k128_slice = Int32(0)
         while k128_slice < k128_tiles:
             if cutlass.const_expr(self.use_pdl):
-                if is_last_task and k128_slice == pdl_trigger_slice:
+                if is_last_task and k128_slice == Int32(0):
                     cute.arch.griddepcontrol_launch_dependents()
             stage_idx = Int32(0)
             if cutlass.const_expr(self.stages == 2):

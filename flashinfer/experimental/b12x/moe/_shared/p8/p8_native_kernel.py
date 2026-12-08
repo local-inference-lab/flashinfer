@@ -87,6 +87,7 @@ from b12x.moe.fused_moe._impl import (
     _launch_dynamic_topk_sum,
 )
 from b12x._lib.utils.device import current_cuda_stream, get_hardware_info
+from b12x._lib.utils.pdl import sm120_consumer_pdl_enabled
 from b12x.moe._shared.p8.options import GLM53_SERVING_OPTIONS, P8RuntimeOptions
 
 _LOG = logging.getLogger(__name__)
@@ -170,10 +171,17 @@ def _validate_p8_program_swiglu_limit(
         )
 
 
-def _build_arm(spec: P8ProgramSpec, key: tuple) -> _CompiledArm:
+def _p8_pdl_enabled(device: int | torch.device | str | None = None) -> bool:
+    return sm120_consumer_pdl_enabled(device, default=True)
+
+
+def _build_arm(
+    spec: P8ProgramSpec, key: tuple, *, use_pdl: bool | None = None
+) -> _CompiledArm:
     """Compile (or, while b12x plans compilations, describe) one arm."""
 
     materialized, small_m, tile_m, rp2_stride, _, _ = key
+    resolved_pdl = _p8_pdl_enabled() if use_pdl is None else bool(use_pdl)
     _validate_p8_program_experts(spec, small_m=bool(small_m))
     _validate_p8_program_swiglu_limit(spec, small_m=bool(small_m))
     if not materialized and spec.alphabet != "e4m3":
@@ -315,7 +323,10 @@ def _build_arm(spec: P8ProgramSpec, key: tuple) -> _CompiledArm:
         from b12x.moe._shared.p8.kernels.p8_coupled_topk import P8CoupledTopKSumKernel
 
         launch._fp16_route_reducer = P8CoupledTopKSumKernel(
-            topk=spec.topk, hidden=spec.hidden, experts=spec.experts
+            topk=spec.topk,
+            hidden=spec.hidden,
+            experts=spec.experts,
+            use_pdl=resolved_pdl,
         )
 
     def ptr(dtype, address: int, align: int = 16):
@@ -460,6 +471,7 @@ def _build_arm(spec: P8ProgramSpec, key: tuple) -> _CompiledArm:
                 rp2_stride if spec.p8_input_rowpack and small_m else 0,
             ),
             ("epi_par", int(spec.p8_epi_par and small_m)),
+            ("use_pdl", int(resolved_pdl and fp16_route)),
         ),
         # Every arm is a pure function of this key.
     )
@@ -475,14 +487,18 @@ def _build_arm(spec: P8ProgramSpec, key: tuple) -> _CompiledArm:
     )
 
 
-def _build_coupled_reducer(spec: P8ProgramSpec):
+def _build_coupled_reducer(spec: P8ProgramSpec, *, use_pdl: bool | None = None):
     """Compile (or describe) the full-coupled deterministic top-k reducer."""
 
     from b12x.moe._shared.p8.kernels.p8_coupled_topk import P8CoupledTopKSumKernel
 
+    resolved_pdl = _p8_pdl_enabled() if use_pdl is None else bool(use_pdl)
     compiled = b12x_compile(
         P8CoupledTopKSumKernel(
-            topk=spec.topk, hidden=spec.hidden, experts=spec.experts
+            topk=spec.topk,
+            hidden=spec.hidden,
+            experts=spec.experts,
+            use_pdl=resolved_pdl,
         ),
         make_ptr(cutlass.Float32, 16, cute.AddressSpace.gmem, assumed_align=16),
         make_ptr(cutlass.Float32, 4, cute.AddressSpace.gmem, assumed_align=4),
@@ -499,12 +515,18 @@ def _build_coupled_reducer(spec: P8ProgramSpec):
             ("hidden", spec.hidden),
             ("experts", spec.experts),
             ("route_dtype", "fp32"),
+            ("use_pdl", int(resolved_pdl)),
         ),
     )
     return compiled
 
 
-@program_cache(scope="preparation")
+def _p8_programs_pdl_key(spec: P8ProgramSpec, tokens: int, ordinal: int) -> bool:
+    del spec, tokens
+    return _p8_pdl_enabled(ordinal)
+
+
+@program_cache(scope="preparation", context_key=_p8_programs_pdl_key)
 def compile_p8_programs(spec: P8ProgramSpec, tokens: int, ordinal: int):
     """Compile-job factory: the programs any runtime call with 1 to ``tokens`` rows launches.
 
@@ -525,13 +547,14 @@ def compile_p8_programs(spec: P8ProgramSpec, tokens: int, ordinal: int):
         )
     _validate_p8_program_experts(spec)
     _validate_p8_program_swiglu_limit(spec)
+    resolved_pdl = _p8_pdl_enabled(ordinal)
     with torch.cuda.device(int(ordinal)):
         arms = {}
         for rows in p8_capacity_launch_rows(spec, tokens):
             materialized, small_m = _select_arm(spec, rows)
             key = _arm_key(spec, materialized, small_m, rows)
-            arms[key] = _build_arm(spec, key)
-        reducer = _build_coupled_reducer(spec)
+            arms[key] = _build_arm(spec, key, use_pdl=resolved_pdl)
+        reducer = _build_coupled_reducer(spec, use_pdl=resolved_pdl)
     return attach_programs(
         _CompiledPrograms(tuple(arms.items()), reducer),
         *(arm for _, arm in arms.items()),

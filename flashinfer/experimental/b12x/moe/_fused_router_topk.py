@@ -21,7 +21,7 @@ single CUDA-graph-safe CuTe DSL launch:
    caller-owned ``arrive_counter`` (reset to 0 by the last CTA for CUDA-graph
    replay safety).
 3. The single last-arriving CTA reduces partials across all warps in parallel
-   (1 warp per token for ``M <= 8``), optionally writes ``router_logits``,
+   (1 warp per token for ``M <= 8``), writes ``router_logits``,
    computes bit-exact IEEE-754 descending-ID tie-broken Top-K (matching
    ``b12x.moe._shared.routing.route_topk``), and emits
    ``griddepcontrol_launch_dependents()`` directly into downstream MoE kernels.
@@ -39,6 +39,10 @@ from cutlass.cutlass_dsl import T, dsl_user_op
 
 from b12x._lib.compile_plan import attach_programs
 from b12x._lib.compiler import KernelCompileSpec, compile as b12x_compile, run_compiled
+from b12x._lib.intrinsics.atomics import (
+    atomic_add_acq_rel_gpu_i32,
+    st_relaxed_gpu_i32,
+)
 from b12x._lib.intrinsics.math import fabs_f32, fmax_f32
 from b12x._lib.intrinsics.memory import (
     get_ptr_as_int64,
@@ -54,8 +58,11 @@ from b12x._lib.utils.device import (
     cuda_stream_from_int_or_current,
     cuda_stream_to_int,
     current_cuda_stream,
+    effective_cooperative_sms,
     get_active_sm_count,
+    validate_reserve_sms,
 )
+from b12x._lib.utils.pdl import sm120_consumer_pdl_enabled
 from b12x._lib.utils.pointers import make_ptr
 
 FUSED_ROUTER_TOPK_MAX_ROWS = 32
@@ -156,48 +163,6 @@ def _pdl_wait_pinned(*, loc=None, ip=None) -> None:
         [],
         "bar.warp.sync 0xffffffff;\n\tgriddepcontrol.wait;",
         "~{memory}",
-        has_side_effects=True,
-        is_align_stack=False,
-        asm_dialect=llvm.AsmDialect.AD_ATT,
-        loc=loc,
-        ip=ip,
-    )
-
-
-@dsl_user_op
-def _atomic_add_acq_rel_gpu_i32(
-    addr: Int64, val: Int32, *, loc=None, ip=None
-) -> Int32:
-    """GPU-scope release-acquire int32 atomic add; returns previous value."""
-    return Int32(
-        llvm.inline_asm(
-            T.i32(),
-            [
-                Int64(addr).ir_value(loc=loc, ip=ip),
-                Int32(val).ir_value(loc=loc, ip=ip),
-            ],
-            "atom.acq_rel.gpu.global.add.s32 $0, [$1], $2;",
-            "=r,l,r",
-            has_side_effects=True,
-            is_align_stack=False,
-            asm_dialect=llvm.AsmDialect.AD_ATT,
-            loc=loc,
-            ip=ip,
-        )
-    )
-
-
-@dsl_user_op
-def _st_relaxed_gpu_i32(addr: Int64, val: Int32, *, loc=None, ip=None) -> None:
-    """GPU-scope relaxed int32 store (last CTA resets arrive_counter to 0)."""
-    llvm.inline_asm(
-        None,
-        [
-            Int64(addr).ir_value(loc=loc, ip=ip),
-            Int32(val).ir_value(loc=loc, ip=ip),
-        ],
-        "st.relaxed.gpu.global.s32 [$0], $1;",
-        "l,r",
         has_side_effects=True,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
@@ -326,21 +291,33 @@ def _flat(pointer: cute.Pointer):
     return cute.make_tensor(pointer, cute.make_layout((Int64(1) << Int64(40),)))
 
 
-def fused_router_topk_split_k(hidden: int, experts: int, sm_count: int) -> int:
+def fused_router_topk_split_k(
+    hidden: int,
+    experts: int,
+    sm_count: int,
+    *,
+    reserve_sms: int | None = None,
+) -> int:
     """Select split-K maximizing SM occupancy while keeping full single-wave co-residency.
 
-    Reserves 16 SMs on >=128-SM GPUs so ``FusedRouterTopKKernel`` co-resides 100%
-    simultaneously with ``ClusterMhcAllReducePostYNorm`` (4..16 CTAs) during PDL
-    weight prefetch. For ``H=5120, E=384`` on 188-SM SM120, selects ``split_k=5``
+    By default reserves 16 SMs on >=128-SM GPUs (and up to 8 SMs on smaller GPUs)
+    via :func:`effective_cooperative_sms` so ``FusedRouterTopKKernel`` co-resides
+    100% simultaneously with ``ClusterMhcAllReducePostYNorm`` (4..16 CTAs) during
+    PDL weight prefetch. For ``H=5120, E=384`` on 188-SM SM120, selects ``split_k=5``
     (``24 * 5 = 120`` CTAs, ``chunks_per_warp=2`` -> 100% of the 3.93 MB router
     weight matrix prefetched into registers before ``griddepcontrol_wait()``).
     """
     hidden = int(hidden)
     experts = int(experts)
     sm_count = int(sm_count)
+    if reserve_sms is None:
+        eff_reserve = 16 if sm_count >= 128 else min(8, max(0, sm_count - 1))
+    else:
+        eff_reserve = validate_reserve_sms(reserve_sms)
+    usable_sms = effective_cooperative_sms(None, eff_reserve, available_sms=sm_count)
     total_chunks = hidden // _CHUNK_K
     n_blocks = (experts + 15) // 16
-    sm_budget = max(n_blocks, sm_count - 16) if sm_count >= 128 else max(n_blocks, sm_count - 8)
+    sm_budget = max(n_blocks, usable_sms)
     max_split = max(1, sm_budget // n_blocks)
     best = 1
     for sk in range(min(max_split, total_chunks), 0, -1):
@@ -405,8 +382,7 @@ class FusedRouterTopKKernel:
         has_image_bias: bool = False,
         has_valid_tokens: bool = False,
         bias_is_bf16: bool = False,
-        write_logits: bool = True,
-        use_pdl: bool = True,
+        use_pdl: bool = False,
     ):
         self.hidden = int(hidden)
         self.experts = int(experts)
@@ -442,7 +418,6 @@ class FusedRouterTopKKernel:
         self.has_image_bias = bool(has_image_bias)
         self.has_valid_tokens = bool(has_valid_tokens)
         self.bias_is_bf16 = bool(bias_is_bf16)
-        self.write_logits = bool(write_logits)
         self.use_pdl = bool(use_pdl)
 
     def _shared_storage_cls(self):
@@ -704,9 +679,9 @@ class FusedRouterTopKKernel:
             cute.arch.sync_threads()
             if tid == Int32(0):
                 final_addr = counter_base + Int64(self.n_blocks) * Int64(4)
-                prev = _atomic_add_acq_rel_gpu_i32(final_addr, Int32(1))
+                prev = atomic_add_acq_rel_gpu_i32(final_addr, Int32(1))
                 if prev == Int32(self.n_blocks - 1):
-                    _st_relaxed_gpu_i32(final_addr, Int32(0))
+                    st_relaxed_gpu_i32(final_addr, Int32(0))
                     is_last[0] = Int32(1)
                 else:
                     is_last[0] = Int32(0)
@@ -736,9 +711,9 @@ class FusedRouterTopKKernel:
             cute.arch.sync_threads()
             if tid == Int32(0):
                 tile_addr = counter_base + Int64(n_tile) * Int64(4)
-                prev_k = _atomic_add_acq_rel_gpu_i32(tile_addr, Int32(1))
+                prev_k = atomic_add_acq_rel_gpu_i32(tile_addr, Int32(1))
                 if prev_k == Int32(self.split_k - 1):
-                    _st_relaxed_gpu_i32(tile_addr, Int32(0))
+                    st_relaxed_gpu_i32(tile_addr, Int32(0))
                     is_last[0] = Int32(1)
                 else:
                     is_last[0] = Int32(0)
@@ -771,9 +746,9 @@ class FusedRouterTopKKernel:
                 cute.arch.sync_threads()
                 if tid == Int32(0):
                     final_addr = counter_base + Int64(self.n_blocks) * Int64(4)
-                    prev_n = _atomic_add_acq_rel_gpu_i32(final_addr, Int32(1))
+                    prev_n = atomic_add_acq_rel_gpu_i32(final_addr, Int32(1))
                     if prev_n == Int32(self.n_blocks - 1):
-                        _st_relaxed_gpu_i32(final_addr, Int32(0))
+                        st_relaxed_gpu_i32(final_addr, Int32(0))
                         is_last[0] = Int32(2)
                     else:
                         is_last[0] = Int32(0)
@@ -1042,7 +1017,79 @@ class FusedRouterTopKKernel:
             cute.arch.griddepcontrol_launch_dependents()
 
 
-@program_cache
+def _fused_router_topk_context_key(
+    ordinal: int,
+    hidden: int,
+    experts: int,
+    top_k: int,
+    *,
+    max_rows: int = 16,
+    split_k: int | None = None,
+    reserve_sms: int | None = None,
+    score_func: str = "sigmoid",
+    renormalize: bool = True,
+    has_correction_bias: bool = True,
+    has_image_bias: bool = False,
+    has_valid_tokens: bool = False,
+    bias_dtype: torch.dtype = torch.float32,
+    use_pdl: bool | None = None,
+):
+    del (
+        hidden,
+        experts,
+        top_k,
+        max_rows,
+        reserve_sms,
+        score_func,
+        renormalize,
+        has_correction_bias,
+        has_image_bias,
+        has_valid_tokens,
+        bias_dtype,
+    )
+    return (
+        None if split_k is not None else int(get_active_sm_count(ordinal)),
+        sm120_consumer_pdl_enabled(ordinal, default=True)
+        if use_pdl is None
+        else bool(use_pdl),
+    )
+
+
+def _validate_router_tensor(
+    name: str,
+    tensor: object,
+    *,
+    expected_device: torch.device | None,
+    dtypes: tuple[torch.dtype, ...],
+    shape: tuple[int, ...] | None = None,
+    min_numel: int | None = None,
+    align: int | None = None,
+) -> torch.Tensor:
+    if not isinstance(tensor, torch.Tensor):
+        raise ValueError(f"{name} must be a CUDA torch.Tensor, got {type(tensor).__name__}")
+    if tensor.device.type != "cuda":
+        raise ValueError(f"{name} must be on CUDA, got device {tensor.device}")
+    if expected_device is not None and tensor.device != expected_device:
+        raise ValueError(
+            f"{name} must be on device {expected_device}, got {tensor.device}"
+        )
+    if tensor.dtype not in dtypes:
+        expected = "/".join(str(dt) for dt in dtypes)
+        raise ValueError(f"{name} must have dtype {expected}, got {tensor.dtype}")
+    if not tensor.is_contiguous():
+        raise ValueError(f"{name} must be contiguous")
+    if shape is not None and tuple(tensor.shape) != shape:
+        raise ValueError(f"{name} must have shape {shape}, got {tuple(tensor.shape)}")
+    if min_numel is not None and tensor.numel() < min_numel:
+        raise ValueError(
+            f"{name} needs at least {min_numel} elements, got {tensor.numel()}"
+        )
+    if align is not None and tensor.numel() > 0 and (tensor.data_ptr() % align) != 0:
+        raise ValueError(f"{name} must be {align}-byte aligned")
+    return tensor
+
+
+@program_cache(context_key=_fused_router_topk_context_key)
 def compile_fused_router_topk(
     ordinal: int,
     hidden: int,
@@ -1051,27 +1098,37 @@ def compile_fused_router_topk(
     *,
     max_rows: int = 16,
     split_k: int | None = None,
+    reserve_sms: int | None = None,
     score_func: str = "sigmoid",
     renormalize: bool = True,
     has_correction_bias: bool = True,
     has_image_bias: bool = False,
     has_valid_tokens: bool = False,
     bias_dtype: torch.dtype = torch.float32,
-    write_logits: bool = True,
-    use_pdl: bool = True,
+    use_pdl: bool | None = None,
 ):
     """Compile and cache a single-launch SM120 ``FusedRouterTopKKernel`` runner."""
+    ordinal = int(ordinal)
     hidden = int(hidden)
     experts = int(experts)
     top_k = int(top_k)
     max_rows = int(max_rows)
     if bias_dtype not in (torch.float32, torch.bfloat16):
         raise ValueError(f"correction bias dtype must be float32 or bfloat16, got {bias_dtype}")
+    if reserve_sms is not None:
+        validate_reserve_sms(reserve_sms)
     bias_is_bf16 = bias_dtype == torch.bfloat16
     bias_cute_dt = BFloat16 if bias_is_bf16 else Float32
+    resolved_pdl = (
+        sm120_consumer_pdl_enabled(ordinal, default=True)
+        if use_pdl is None
+        else bool(use_pdl)
+    )
     if split_k is None:
         sm_count = int(get_active_sm_count(ordinal))
-        eff_split_k = fused_router_topk_split_k(hidden, experts, sm_count)
+        eff_split_k = fused_router_topk_split_k(
+            hidden, experts, sm_count, reserve_sms=reserve_sms
+        )
     else:
         eff_split_k = int(split_k)
 
@@ -1087,20 +1144,22 @@ def compile_fused_router_topk(
         has_image_bias=has_image_bias,
         has_valid_tokens=has_valid_tokens,
         bias_is_bf16=bias_is_bf16,
-        write_logits=write_logits,
-        use_pdl=use_pdl,
+        use_pdl=resolved_pdl,
     )
+    vec4_e = (experts % 4 == 0) and (kernel.experts_per_lane % 4 == 0)
+    logits_align = 16 if vec4_e else 4
+    bias_align = 16 if (vec4_e and not bias_is_bf16) else 4
     fake = (
         make_ptr(BFloat16, 16, cute.AddressSpace.gmem, assumed_align=16),
         make_ptr(BFloat16, 16, cute.AddressSpace.gmem, assumed_align=16),
         make_ptr(Float32, 16, cute.AddressSpace.gmem, assumed_align=16),
         make_ptr(Int32, 16, cute.AddressSpace.gmem, assumed_align=4),
-        make_ptr(Float32, 16, cute.AddressSpace.gmem, assumed_align=4),
+        make_ptr(Float32, 16, cute.AddressSpace.gmem, assumed_align=logits_align),
         make_ptr(Float32, 16, cute.AddressSpace.gmem, assumed_align=4),
         make_ptr(Int32, 16, cute.AddressSpace.gmem, assumed_align=4),
         make_ptr(Float32, 16, cute.AddressSpace.gmem, assumed_align=4),
-        make_ptr(bias_cute_dt, 16, cute.AddressSpace.gmem, assumed_align=4),
-        make_ptr(bias_cute_dt, 16, cute.AddressSpace.gmem, assumed_align=4),
+        make_ptr(bias_cute_dt, 16, cute.AddressSpace.gmem, assumed_align=bias_align),
+        make_ptr(bias_cute_dt, 16, cute.AddressSpace.gmem, assumed_align=bias_align),
         make_ptr(Uint8, 16, cute.AddressSpace.gmem, assumed_align=1),
         make_ptr(Int32, 16, cute.AddressSpace.gmem, assumed_align=4),
         Float32(1.0),
@@ -1118,15 +1177,14 @@ def compile_fused_router_topk(
         bool(has_image_bias),
         bool(has_valid_tokens),
         "bf16" if bias_is_bf16 else "fp32",
-        bool(write_logits),
-        bool(use_pdl),
+        resolved_pdl,
     )
     with torch.cuda.device(ordinal):
         raw = b12x_compile(
             kernel,
             *fake,
             current_cuda_stream(),
-            compile_spec=KernelCompileSpec.from_key("moe.fused_router_topk", 6, key),
+            compile_spec=KernelCompileSpec.from_key("moe.fused_router_topk", 7, key),
         )
 
     def run(
@@ -1146,34 +1204,148 @@ def compile_fused_router_topk(
         routed_scaling_factor: float = 1.0,
         stream=None,
     ) -> None:
+        if router_logits is None:
+            raise ValueError("router_logits buffer [rows, experts] float32 is required")
+        if has_correction_bias and correction_bias is None:
+            raise ValueError(
+                "correction_bias tensor [experts] is required when compiled with has_correction_bias=True"
+            )
+        if has_image_bias and image_correction_bias is None:
+            raise ValueError(
+                "image_correction_bias tensor [experts] is required when compiled with has_image_bias=True"
+            )
+        if has_image_bias and image_mask is None:
+            raise ValueError(
+                "image_mask tensor [rows] bool/uint8 is required when compiled with has_image_bias=True"
+            )
+        if has_valid_tokens and num_valid_tokens is None:
+            raise ValueError(
+                "num_valid_tokens int32 tensor is required when compiled with has_valid_tokens=True"
+            )
+
+        if not isinstance(x, torch.Tensor) or x.ndim != 2 or int(x.shape[1]) != hidden:
+            shape_desc = tuple(x.shape) if isinstance(x, torch.Tensor) else type(x).__name__
+            raise ValueError(f"x must have shape (rows, {hidden}), got {shape_desc}")
         rows = int(x.shape[0])
-        if rows == 0:
-            return
         if rows > max_rows:
             raise ValueError(
                 f"FusedRouterTopK compiled for max_rows={max_rows}, got {rows}"
             )
-        min_partials = kernel.n_blocks * eff_split_k * rows * 16
-        if partials.numel() < min_partials:
-            raise ValueError(
-                f"partials needs at least {min_partials} floats, got {partials.numel()}"
-            )
-        min_counters = kernel.n_blocks + 1
-        if arrive_counter.numel() < min_counters:
-            raise ValueError(
-                f"arrive_counter needs at least {min_counters} int32 entries, got {arrive_counter.numel()}"
-            )
-        if router_logits is None:
-            raise ValueError("router_logits buffer [rows, experts] float32 is required")
-        rl_t = router_logits
-        cb_t = correction_bias if (has_correction_bias and correction_bias is not None) else partials
-        ib_t = (
-            image_correction_bias
-            if (has_image_bias and image_correction_bias is not None)
-            else partials
+        _validate_router_tensor(
+            "x",
+            x,
+            expected_device=None,
+            dtypes=(torch.bfloat16,),
+            shape=(rows, hidden),
+            align=16,
         )
-        im_t = image_mask if (has_image_bias and image_mask is not None) else arrive_counter
-        vt_t = num_valid_tokens if (has_valid_tokens and num_valid_tokens is not None) else arrive_counter
+        if x.device.index is not None and int(x.device.index) != ordinal:
+            raise ValueError(
+                f"FusedRouterTopK compiled for cuda:{ordinal}, got x on {x.device}"
+            )
+        if rows == 0:
+            return
+        dev = x.device
+        _validate_router_tensor(
+            "weight",
+            weight,
+            expected_device=dev,
+            dtypes=(torch.bfloat16,),
+            shape=(experts, hidden),
+            align=16,
+        )
+        min_partials = kernel.n_blocks * eff_split_k * rows * 16
+        _validate_router_tensor(
+            "partials",
+            partials,
+            expected_device=dev,
+            dtypes=(torch.float32,),
+            min_numel=min_partials,
+            align=16,
+        )
+        min_counters = kernel.n_blocks + 1
+        _validate_router_tensor(
+            "arrive_counter",
+            arrive_counter,
+            expected_device=dev,
+            dtypes=(torch.int32,),
+            min_numel=min_counters,
+            align=4,
+        )
+        rl_t = _validate_router_tensor(
+            "router_logits",
+            router_logits,
+            expected_device=dev,
+            dtypes=(torch.float32,),
+            shape=(rows, experts),
+            align=logits_align,
+        )
+        _validate_router_tensor(
+            "topk_logits",
+            topk_logits,
+            expected_device=dev,
+            dtypes=(torch.float32,),
+            shape=(rows, top_k),
+            align=4,
+        )
+        _validate_router_tensor(
+            "topk_ids",
+            topk_ids,
+            expected_device=dev,
+            dtypes=(torch.int32,),
+            shape=(rows, top_k),
+            align=4,
+        )
+        _validate_router_tensor(
+            "topk_weights",
+            topk_weights,
+            expected_device=dev,
+            dtypes=(torch.float32,),
+            shape=(rows, top_k),
+            align=4,
+        )
+        if has_correction_bias:
+            cb_t = _validate_router_tensor(
+                "correction_bias",
+                correction_bias,
+                expected_device=dev,
+                dtypes=(bias_dtype,),
+                shape=(experts,),
+                align=bias_align,
+            )
+        else:
+            cb_t = partials
+        if has_image_bias:
+            ib_t = _validate_router_tensor(
+                "image_correction_bias",
+                image_correction_bias,
+                expected_device=dev,
+                dtypes=(bias_dtype,),
+                shape=(experts,),
+                align=bias_align,
+            )
+            im_t = _validate_router_tensor(
+                "image_mask",
+                image_mask,
+                expected_device=dev,
+                dtypes=(torch.bool, torch.uint8),
+                shape=(rows,),
+            )
+        else:
+            ib_t = partials
+            im_t = arrive_counter
+        if has_valid_tokens:
+            vt_t = _validate_router_tensor(
+                "num_valid_tokens",
+                num_valid_tokens,
+                expected_device=dev,
+                dtypes=(torch.int32,),
+                min_numel=1,
+                align=4,
+            )
+        else:
+            vt_t = arrive_counter
+
         stream_int = cuda_stream_to_int(stream)
         cs = cuda_stream_from_int_or_current(stream_int)
         run_compiled(
@@ -1183,12 +1355,12 @@ def compile_fused_router_topk(
                 make_ptr(BFloat16, weight.data_ptr(), cute.AddressSpace.gmem, assumed_align=16),
                 make_ptr(Float32, partials.data_ptr(), cute.AddressSpace.gmem, assumed_align=16),
                 make_ptr(Int32, arrive_counter.data_ptr(), cute.AddressSpace.gmem, assumed_align=4),
-                make_ptr(Float32, rl_t.data_ptr(), cute.AddressSpace.gmem, assumed_align=4),
+                make_ptr(Float32, rl_t.data_ptr(), cute.AddressSpace.gmem, assumed_align=logits_align),
                 make_ptr(Float32, topk_logits.data_ptr(), cute.AddressSpace.gmem, assumed_align=4),
                 make_ptr(Int32, topk_ids.data_ptr(), cute.AddressSpace.gmem, assumed_align=4),
                 make_ptr(Float32, topk_weights.data_ptr(), cute.AddressSpace.gmem, assumed_align=4),
-                make_ptr(bias_cute_dt, cb_t.data_ptr(), cute.AddressSpace.gmem, assumed_align=4),
-                make_ptr(bias_cute_dt, ib_t.data_ptr(), cute.AddressSpace.gmem, assumed_align=4),
+                make_ptr(bias_cute_dt, cb_t.data_ptr(), cute.AddressSpace.gmem, assumed_align=bias_align),
+                make_ptr(bias_cute_dt, ib_t.data_ptr(), cute.AddressSpace.gmem, assumed_align=bias_align),
                 make_ptr(Uint8, im_t.data_ptr(), cute.AddressSpace.gmem, assumed_align=1),
                 make_ptr(Int32, vt_t.data_ptr(), cute.AddressSpace.gmem, assumed_align=4),
                 Float32(float(routed_scaling_factor)),
@@ -1200,6 +1372,7 @@ def compile_fused_router_topk(
     run.split_k = eff_split_k
     run.n_blocks = kernel.n_blocks
     run.total_ctas = kernel.total_ctas
+    run.use_pdl = resolved_pdl
     return attach_programs(run, raw)
 
 
