@@ -38,6 +38,7 @@ from ._sparse_gqa_cute_config import split_row_limit
 
 _ALIGN_BYTES = 256
 _SCORE_WORKSPACE_LIMIT_BYTES = 128 * 1024 * 1024
+_MAX_WORKSPACE_Q_ROWS = 2048
 _MIN_TOPK_WORKSPACE_BYTES = 1024 * 1024
 _STABLE_TOPK_BLOCK = 512
 _MAX_SCORE_CHUNK_GROUPS = 65536
@@ -860,7 +861,7 @@ def _target_splits(caps: Caps, rows: int) -> tuple[int, int]:
 def _scratch_layout(
     caps: Caps,
 ) -> tuple[_ScratchLayout, int, int, int, int, int]:
-    workspace_q_rows = int(caps.max_q_rows)
+    workspace_q_rows = min(int(caps.max_q_rows), _MAX_WORKSPACE_Q_ROWS)
     score_width_limit = max(
         1,
         int(caps.score_workspace_bytes or _SCORE_WORKSPACE_LIMIT_BYTES)
@@ -2719,18 +2720,18 @@ def _qsa_decode_impl(
             caps=caps,
             _prepared=None if programs is None else programs.support,
         )
-        prior_values = chunk_topk_values_b
-        prior_ids = chunk_topk_ids_b
-        final_ids = prior_ids
+        prior_values = chunk_topk_values
+        prior_ids = chunk_topk_ids
+        final_ids = chunk_topk_ids
         for score_chunk in range(int(num_score_chunks)):
             group_offset = score_chunk * int(score_chunk_groups)
             group_count = min(
                 int(score_chunk_groups), int(caps.max_groups) - group_offset
             )
-            output_values = (
-                chunk_topk_values if score_chunk % 2 == 0 else chunk_topk_values_b
+            scratch_values = (
+                chunk_topk_values if score_chunk == 0 else chunk_topk_values_b
             )
-            output_ids = chunk_topk_ids if score_chunk % 2 == 0 else chunk_topk_ids_b
+            scratch_ids = chunk_topk_ids if score_chunk == 0 else chunk_topk_ids_b
             if group_offset:
                 launch_stage_topk_carry(
                     prior_values=prior_values,
@@ -2753,14 +2754,16 @@ def _qsa_decode_impl(
                 group_offset=group_offset,
                 group_count=group_count,
                 caps=caps,
+                skip_empty_chunks=True,
                 _prepared=None if programs is None else programs.support,
             )
             launch_topk_groups(
                 scores=chunk_scores,
                 eligible_counts=chunk_merge_lengths,
-                topk_values=output_values,
-                topk_group_ids=output_ids,
+                topk_values=scratch_values,
+                topk_group_ids=scratch_ids,
                 group_budget=group_budget,
+                skip_leq_topk=True,
                 _prepared=None if programs is None else programs.support,
             )
             launch_stabilize_topk(
@@ -2768,8 +2771,8 @@ def _qsa_decode_impl(
                 merge_lengths=chunk_merge_lengths,
                 prior_ids=prior_ids,
                 eligible_counts=chunk_eligible,
-                topk_values=output_values,
-                topk_group_ids=output_ids,
+                topk_values=scratch_values,
+                topk_group_ids=scratch_ids,
                 tie_counts=chunk_tie_counts,
                 greater_counts=chunk_greater_counts,
                 stable_values=chunk_stable_values,
@@ -2778,10 +2781,11 @@ def _qsa_decode_impl(
                 greater_totals=chunk_greater_totals,
                 group_offset=group_offset,
                 group_budget=group_budget,
+                dest_values=chunk_topk_values,
+                dest_ids=chunk_topk_ids,
+                preserve_empty_carry=True,
                 _prepared=None if programs is None else programs.support,
             )
-            prior_values, prior_ids = output_values, output_ids
-            final_ids = output_ids
 
         selected = selected_positions[row_slice]
         if int(caps.dcp_size) == 1:

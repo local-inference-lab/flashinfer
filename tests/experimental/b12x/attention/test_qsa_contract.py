@@ -1973,17 +1973,22 @@ def test_qsa_paged_representative_scores_match_fp32_reference() -> None:
 
 
 @pytest.mark.parametrize(
-    ("score_workspace_bytes", "chunks", "width"),
-    [(None, 9, 8192), (512 * 1024 * 1024, 3, 32768), (1024 * 1024 * 1024, 1, 65536)],
+    ("max_q_rows", "score_workspace_bytes", "chunks", "width"),
+    [
+        (4096, None, 5, 16384),
+        (8192, None, 5, 16384),
+        (4096, 256 * 1024 * 1024, 3, 32768),
+        (4096, 512 * 1024 * 1024, 1, 65536),
+    ],
 )
 def test_qsa_score_workspace_bound_sets_selection_chunks(
-    score_workspace_bytes, chunks, width
+    max_q_rows, score_workspace_bytes, chunks, width
 ) -> None:
     from b12x.preparation.types import FrozenMapping
 
     caps = _caps(
         "cuda:0",
-        max_q_rows=4096,
+        max_q_rows=max_q_rows,
         max_seq_len=262144,
         main_page_size=64,
         compressed_page_size=16,
@@ -1993,7 +1998,10 @@ def test_qsa_score_workspace_bound_sets_selection_chunks(
     )
     query = qsa_contract._query_from_caps(caps, FrozenMapping())
     assert qsa_contract._caps_from_query(query, ordinal=0) == caps
-    _, chunk_groups, workspace_width, num_chunks, *_ = qsa_contract._scratch_layout(caps)
+    _, chunk_groups, workspace_width, num_chunks, _, workspace_q_rows = (
+        qsa_contract._scratch_layout(caps)
+    )
+    assert workspace_q_rows == min(max_q_rows, 2048)
     assert (num_chunks, workspace_width) == (chunks, width)
     assert chunk_groups * num_chunks >= caps.max_groups
 

@@ -551,6 +551,7 @@ def _score_representatives_kernel(
     CP_INTERLEAVE: tl.constexpr,
     BLOCK_G: tl.constexpr,
     BLOCK_D: tl.constexpr,
+    SKIP_EMPTY_CHUNKS: tl.constexpr = False,
 ):
     row = tl.program_id(0)
     group_block = tl.program_id(1)
@@ -585,7 +586,12 @@ def _score_representatives_kernel(
     chunk_eligible = tl.minimum(tl.maximum(eligible - GROUP_OFFSET, 0), GROUP_COUNT)
     if group_block == 0:
         tl.store(eligible_counts + row, eligible)
-        tl.store(merge_lengths + row, carry_count + chunk_eligible)
+        active_merge = carry_count + chunk_eligible
+        if SKIP_EMPTY_CHUNKS:
+            active_merge = tl.where(
+                (GROUP_OFFSET > 0) & (chunk_eligible == 0), 0, active_merge
+            )
+        tl.store(merge_lengths + row, active_merge)
     local_groups = group_block * BLOCK_G + tl.arange(0, BLOCK_G)
     groups = GROUP_OFFSET + local_groups
     group_mask = local_groups < GROUP_COUNT
@@ -661,6 +667,7 @@ def _score_representatives_tiled_kernel(
     TILE_ROWS: tl.constexpr,
     BLOCK_G: tl.constexpr,
     GROUP_TILES: tl.constexpr,
+    SKIP_EMPTY_CHUNKS: tl.constexpr = False,
 ):
     # One tensor-core product scores a tile of groups for a tile of query rows,
     # so each key tile is read once per row tile instead of once per row.
@@ -698,7 +705,12 @@ def _score_representatives_tiled_kernel(
     chunk_eligible = tl.minimum(tl.maximum(eligible - GROUP_OFFSET, 0), GROUP_COUNT)
     if tl.program_id(1) == 0:
         tl.store(eligible_counts + rows, eligible, mask=row_mask)
-        tl.store(merge_lengths + rows, carry_count + chunk_eligible, mask=row_mask)
+        active_merge = carry_count + chunk_eligible
+        if SKIP_EMPTY_CHUNKS:
+            active_merge = tl.where(
+                (GROUP_OFFSET > 0) & (chunk_eligible == 0), 0, active_merge
+            )
+        tl.store(merge_lengths + rows, active_merge, mask=row_mask)
     first_local = tl.program_id(1) * (BLOCK_G * GROUP_TILES)
     # Selection reads only each row's first merge_lengths columns, so groups
     # past a row's eligible count are neither scored nor stored.
@@ -775,8 +787,10 @@ def _stage_topk_carry_kernel(
     BLOCK_K: tl.constexpr,
 ):
     row = tl.program_id(0)
-    columns = tl.arange(0, BLOCK_K)
     eligible = tl.load(eligible_counts + row)
+    if eligible <= GROUP_OFFSET:
+        return
+    columns = tl.arange(0, BLOCK_K)
     carry_count = tl.minimum(tl.minimum(eligible, GROUP_OFFSET), GROUP_BUDGET)
     values = tl.load(
         prior_values + row * GROUP_BUDGET + columns,
@@ -834,10 +848,17 @@ def _copy_stable_topk_kernel(
     stable_ids,
     topk_values,
     topk_ids,
+    merge_lengths,
+    group_offset,
     GROUP_BUDGET: tl.constexpr,
     BLOCK_K: tl.constexpr,
+    PRESERVE_EMPTY_CARRY: tl.constexpr = False,
 ):
     row = tl.program_id(0)
+    if PRESERVE_EMPTY_CARRY:
+        if group_offset > 0:
+            if tl.load(merge_lengths + row) == 0:
+                return
     columns = tl.arange(0, BLOCK_K)
     mask = columns < GROUP_BUDGET
     values = tl.load(
@@ -1283,6 +1304,7 @@ def launch_score_representatives(
     group_offset: int,
     group_count: int,
     caps,
+    skip_empty_chunks: bool = False,
 ) -> None:
     rows = int(prepared_query.shape[0])
     block_g = 32
@@ -1315,6 +1337,7 @@ def launch_score_representatives(
         CP_INTERLEAVE=int(getattr(caps, "cp_kv_cache_interleave_size", 1)),
         BLOCK_G=block_g,
         BLOCK_D=triton.next_power_of_2(int(caps.index_head_dim)),
+        SKIP_EMPTY_CHUNKS=bool(skip_empty_chunks),
         num_warps=4,
     )
 
@@ -1344,6 +1367,7 @@ def launch_score_representatives_tiled(
     group_offset: int,
     group_count: int,
     caps,
+    skip_empty_chunks: bool = False,
 ) -> None:
     rows = int(prepared_query.shape[0])
     context = _support_launch_context.get()
@@ -1387,6 +1411,7 @@ def launch_score_representatives_tiled(
                 TILE_ROWS=tile_rows,
                 BLOCK_G=block_g,
                 GROUP_TILES=group_tiles,
+                SKIP_EMPTY_CHUNKS=bool(skip_empty_chunks),
                 num_warps=warps,
             )
         if selected and not compiling:
@@ -1423,6 +1448,7 @@ def launch_topk_groups(
     topk_values: torch.Tensor,
     topk_group_ids: torch.Tensor,
     group_budget: int,
+    skip_leq_topk: bool = False,
 ) -> None:
     # This is the exact single-row radix kernel, not the cooperative multi-CTA
     # persistent path.
@@ -1444,6 +1470,7 @@ def launch_topk_groups(
         topk=int(group_budget),
         output_values=topk_values,
         output_indices=topk_group_ids,
+        skip_leq_topk=bool(skip_leq_topk),
         **options,
     )
 
@@ -1488,6 +1515,9 @@ def launch_stabilize_topk(
     greater_totals: torch.Tensor,
     group_offset: int,
     group_budget: int,
+    dest_values: torch.Tensor | None = None,
+    dest_ids: torch.Tensor | None = None,
+    preserve_empty_carry: bool = False,
 ) -> None:
     """Make threshold ties exact and stable by retaining lower group IDs."""
     rows = int(scores.shape[0])
@@ -1509,18 +1539,24 @@ def launch_stabilize_topk(
         group_offset=group_offset,
         group_budget=group_budget,
         prepared=prepared,
+        preserve_empty_carry=bool(preserve_empty_carry),
     )
     if context is not None and context[1]:
         context[0]["stable_selection"] = raw
+    out_values = topk_values if dest_values is None else dest_values
+    out_ids = topk_group_ids if dest_ids is None else dest_ids
     _launch_triton(
         _copy_stable_topk_kernel,
         (rows,),
         stable_values,
         stable_ids,
-        topk_values,
-        topk_group_ids,
+        out_values,
+        out_ids,
+        merge_lengths,
+        int(group_offset),
         GROUP_BUDGET=int(group_budget),
         BLOCK_K=block_k,
+        PRESERVE_EMPTY_CARRY=bool(preserve_empty_carry),
         num_warps=8,
     )
 
