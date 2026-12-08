@@ -49,6 +49,15 @@ from ._token_outer import (
 )
 from .config import TrellisConfig
 from ._routing_ops import route_topk_out
+from .._fused_router_topk import (
+    FUSED_ROUTER_TOPK_MAX_ROWS,
+    FusedRouterTopKKernel,
+    compile_fused_router_topk,
+    fused_router_topk_counter_shape,
+    fused_router_topk_partials_shape,
+    fused_router_topk_split_k,
+    supports_fused_router_topk,
+)
 from ._tuning import (
     MoeDecodeConfig,
     MoeDecodeQuery,
@@ -629,4 +638,11 @@ __all__ = [
     "token_outer_tasks",
     "w4a8_rp_shape",
     "w4a8_sfb_shape",
+    "FUSED_ROUTER_TOPK_MAX_ROWS",
+    "FusedRouterTopKKernel",
+    "compile_fused_router_topk",
+    "fused_router_topk_counter_shape",
+    "fused_router_topk_partials_shape",
+    "fused_router_topk_split_k",
+    "supports_fused_router_topk",
 ]

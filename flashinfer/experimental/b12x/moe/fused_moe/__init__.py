@@ -146,6 +146,13 @@ META = OpMeta(
         "token_outer_tasks",
         "w4a8_rp_shape",
         "w4a8_sfb_shape",
+        "FUSED_ROUTER_TOPK_MAX_ROWS",
+        "FusedRouterTopKKernel",
+        "compile_fused_router_topk",
+        "fused_router_topk_counter_shape",
+        "fused_router_topk_partials_shape",
+        "fused_router_topk_split_k",
+        "supports_fused_router_topk",
     ),
     dtypes=("bf16", "fp16"),
     recipes=(
