@@ -697,11 +697,11 @@ class ConcatAndCacheGlmNextMlaKernel:
 class SnapshotAndCacheDsv41SwaKernel(ConcatAndCacheGlmNextMlaKernel):
     """Copy immutable ring bytes and encode appended records into disjoint ranges.
 
-    When ``use_pdl=True``, the copy CTAs (``task < copies``) execute
-    ``history -> cache`` transfers before any ``griddepcontrol_wait()`` so they
-    overlap with the preceding PDL producer (e.g. ``_q_kv_norm_rope``). Callers
-    must therefore ensure this kernel never directly follows a PDL-releasing
-    kernel that accesses ``history``, ``history_rows``, or ``cache``.
+    When ``use_pdl=True``, every CTA (both snapshot copy CTAs and token append
+    CTAs) executes ``griddepcontrol_wait()`` before reading ``history``,
+    ``history_rows``, ``kv_c``, or ``slots`` or writing ``cache``, preserving
+    CUDA stream ordering even when ``num_tokens == 0``, and signals
+    ``griddepcontrol_launch_dependents()`` upon completion.
     """
 
     def __init__(
@@ -767,8 +767,9 @@ class SnapshotAndCacheDsv41SwaKernel(ConcatAndCacheGlmNextMlaKernel):
         task, _, _ = cute.arch.block_idx()
         tid, _, _ = cute.arch.thread_idx()
         copies = num_requests * Int32(self.copy_tiles)
+        if cutlass.const_expr(self.use_pdl):
+            cute.arch.griddepcontrol_wait()
         if task < copies:
-            # Immutable history ring copy overlaps preceding PDL producer (_q_kv_norm_rope).
             request = task // Int32(self.copy_tiles)
             tile = task % Int32(self.copy_tiles)
             state = Int64(history_rows[request])
@@ -801,8 +802,6 @@ class SnapshotAndCacheDsv41SwaKernel(ConcatAndCacheGlmNextMlaKernel):
                         v0, v1, v2, v3 = ld_global_nc_v4_u32(source)
                         st_global_v4_u32(destination, v0, v1, v2, v3)
         else:
-            if cutlass.const_expr(self.use_pdl):
-                cute.arch.griddepcontrol_wait()
             self._write_record(
                 kv_c,
                 cache,

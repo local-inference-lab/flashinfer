@@ -934,7 +934,13 @@ class ReadOnlyFnPartialM8:
     launch through SM120 PDL.
     """
 
-    def __init__(self, hidden: int, num_partials: int | None = None):
+    def __init__(
+        self,
+        hidden: int,
+        num_partials: int | None = None,
+        *,
+        use_pdl: bool = False,
+    ):
         self.hidden = int(hidden)
         self.k_total = 4 * self.hidden
         self.k_tiles = self.hidden // 32
@@ -944,6 +950,7 @@ class ReadOnlyFnPartialM8:
                 f"ReadOnlyFnPartialM8 num_partials must be in [1, {self.k_tiles}], got {self.num_partials}"
             )
         self.max_iters = (self.k_tiles + self.num_partials - 1) // self.num_partials
+        self.use_pdl = bool(use_pdl)
 
     @cute.jit
     def __call__(
@@ -963,7 +970,7 @@ class ReadOnlyFnPartialM8:
             grid=(self.num_partials, 1, 1),
             block=(256, 1, 1),
             stream=stream,
-            use_pdl=True,
+            use_pdl=self.use_pdl,
         )
 
     @cute.kernel
@@ -1050,7 +1057,7 @@ class ReadOnlyFnPartialM8:
                     cute.arch.cp_async_commit_group()
                     cute.arch.cp_async_wait_group(0)
 
-                if const_expr(step == 0):
+                if const_expr(self.use_pdl and step == 0):
                     cute.arch.griddepcontrol_wait()
 
                 # 16 threads per token load 128 contiguous BF16 values (256B = 16 x 16B) into SMEM.
@@ -1156,8 +1163,9 @@ class ReadOnlyFnPartialM8:
                 _PARTIAL_STRIDE
             )
             partials[pbase] = sq_r
-        cute.arch.sync_threads()
-        cute.arch.griddepcontrol_launch_dependents()
+        if const_expr(self.use_pdl):
+            cute.arch.sync_threads()
+            cute.arch.griddepcontrol_launch_dependents()
 
 
 class ReadOnlyFnPartial:
@@ -1170,7 +1178,13 @@ class ReadOnlyFnPartial:
     low-SM GPUs retain free SMs for concurrent communication kernels.
     """
 
-    def __init__(self, hidden: int, num_partials: int | None = None):
+    def __init__(
+        self,
+        hidden: int,
+        num_partials: int | None = None,
+        *,
+        use_pdl: bool = False,
+    ):
         self.hidden = int(hidden)
         self.k_tiles = self.hidden // 32
         self.num_partials = self.k_tiles if num_partials is None else int(num_partials)
@@ -1180,6 +1194,7 @@ class ReadOnlyFnPartial:
             )
         self.splits = self.num_partials
         self.max_iters = (self.k_tiles + self.num_partials - 1) // self.num_partials
+        self.use_pdl = bool(use_pdl)
 
     @cute.jit
     def __call__(
@@ -1199,7 +1214,7 @@ class ReadOnlyFnPartial:
             grid=((tokens + Int32(31)) // Int32(32), self.num_partials, 1),
             block=(256, 1, 1),
             stream=stream,
-            use_pdl=True,
+            use_pdl=self.use_pdl,
         )
 
     @cute.kernel
@@ -1262,7 +1277,7 @@ class ReadOnlyFnPartial:
                             )
                 cute.arch.cp_async_commit_group()
 
-                if const_expr(step == 0):
+                if const_expr(self.use_pdl and step == 0):
                     cute.arch.griddepcontrol_wait()
 
                 h = hbase + lane
@@ -1356,8 +1371,9 @@ class ReadOnlyFnPartial:
                 ) * Int64(_PARTIAL_STRIDE)
                 partials[p1 + Int64(n0 + 1)] = total2
                 partials[p1 + Int64(n0 + 2)] = total3
-        cute.arch.sync_threads()
-        cute.arch.griddepcontrol_launch_dependents()
+        if const_expr(self.use_pdl):
+            cute.arch.sync_threads()
+            cute.arch.griddepcontrol_launch_dependents()
 
 
 class _SplitFinalize:
@@ -1370,6 +1386,8 @@ class _SplitFinalize:
         hc_eps: float,
         sinkhorn_iters: int,
         num_partials: int | None = None,
+        *,
+        use_pdl: bool = False,
     ):
         self.hidden = int(hidden)
         self.rms_eps = float(rms_eps)
@@ -1382,6 +1400,7 @@ class _SplitFinalize:
                 f"_SplitFinalize requires positive num_partials divisible by 8, got {self.splits}"
             )
         self.splits_per_warp = self.splits // self.num_warps
+        self.use_pdl = bool(use_pdl)
 
     @cute.jit
     def __call__(
@@ -1406,7 +1425,7 @@ class _SplitFinalize:
             grid=(tokens, 1, 1),
             block=(self.num_warps * 32, 1, 1),
             stream=stream,
-            use_pdl=True,
+            use_pdl=self.use_pdl,
         )
 
     @cute.kernel
@@ -1429,7 +1448,8 @@ class _SplitFinalize:
             Float32, cute.make_layout((self.num_warps, 32), stride=(32, 1)), 16
         )
 
-        cute.arch.griddepcontrol_wait()
+        if const_expr(self.use_pdl):
+            cute.arch.griddepcontrol_wait()
 
         if lane < 25:
             acc = Float32(0)
@@ -2417,6 +2437,27 @@ def compile_cluster_post_y_norm(
     return attach_programs(run, *compiled_by_cluster.values())
 
 
+def _resolve_readonly_fn_sm_count(
+    ordinal: int,
+    *,
+    need_m8: bool,
+    need_wide: bool,
+    need_fused_m18: bool,
+    m8_grid_ctas: int | None,
+    wide_grid_ctas: int | None,
+) -> int | None:
+    if not (
+        (need_m8 and m8_grid_ctas is None)
+        or (need_wide and wide_grid_ctas is None)
+        or need_fused_m18
+    ):
+        return None
+    sm_count = _available_sm_count(ordinal)
+    if sm_count is None:
+        sm_count = int(get_active_sm_count(ordinal))
+    return sm_count
+
+
 def _readonly_fn_cache_context_key(
     ordinal: int,
     hidden: int,
@@ -2434,8 +2475,22 @@ def _readonly_fn_cache_context_key(
         if use_pdl is None
         else bool(use_pdl)
     )
+    need_m8 = max_tokens is None or int(max_tokens) <= 8
+    need_wide = max_tokens is None or int(max_tokens) > 8
+    need_fused_m18 = (
+        max_tokens is None or int(max_tokens) <= SPLIT_LAGGED_FUSED_MAX_TOKENS
+    )
+    sm_count = _resolve_readonly_fn_sm_count(
+        ordinal,
+        need_m8=need_m8,
+        need_wide=need_wide,
+        need_fused_m18=need_fused_m18,
+        m8_grid_ctas=m8_grid_ctas,
+        wide_grid_ctas=wide_grid_ctas,
+    )
     return (
         None if m8_grid_ctas is not None else mhc_ro_m8_k_steps(hidden),
+        sm_count,
         resolved_pdl,
     )
 
@@ -2476,26 +2531,45 @@ def compile_readonly_fn_sinkhorn(
         need_wide = True
         need_fused_m18 = True
 
-    sm_count = None
-    if m8_grid_ctas is None or wide_grid_ctas is None or need_fused_m18:
-        sm_count = _available_sm_count(ordinal)
-        if sm_count is None:
-            sm_count = int(get_active_sm_count(ordinal))
+    if m8_grid_ctas is not None and int(m8_grid_ctas) <= 0:
+        raise ValueError(f"m8_grid_ctas must be positive, got {m8_grid_ctas}")
+    if wide_grid_ctas is not None and int(wide_grid_ctas) <= 0:
+        raise ValueError(f"wide_grid_ctas must be positive, got {wide_grid_ctas}")
+
+    sm_count = _resolve_readonly_fn_sm_count(
+        ordinal,
+        need_m8=need_m8,
+        need_wide=need_wide,
+        need_fused_m18=need_fused_m18,
+        m8_grid_ctas=m8_grid_ctas,
+        wide_grid_ctas=wide_grid_ctas,
+    )
     m8_num_partials = (
-        readonly_fn_m8_grid_ctas(hidden, sm_count)
-        if m8_grid_ctas is None
-        else int(m8_grid_ctas)
+        0
+        if not need_m8
+        else (
+            readonly_fn_m8_grid_ctas(hidden, sm_count)
+            if m8_grid_ctas is None
+            else int(m8_grid_ctas)
+        )
     )
     wide_num_partials = (
-        readonly_fn_wide_grid_ctas(hidden, sm_count)
-        if wide_grid_ctas is None
-        else int(wide_grid_ctas)
+        0
+        if not need_wide
+        else (
+            readonly_fn_wide_grid_ctas(hidden, sm_count)
+            if wide_grid_ctas is None
+            else int(wide_grid_ctas)
+        )
     )
-    total_splits = hidden // 32
-    if m8_grid_ctas is not None and total_splits % int(m8_grid_ctas) == 0:
-        fused_m18_ctas = int(m8_grid_ctas)
+    if need_fused_m18:
+        total_splits = hidden // 32
+        if m8_grid_ctas is not None and total_splits % int(m8_grid_ctas) == 0:
+            fused_m18_ctas = int(m8_grid_ctas)
+        else:
+            fused_m18_ctas = readonly_fn_fused_m18_grid_ctas(hidden, sm_count)
     else:
-        fused_m18_ctas = readonly_fn_fused_m18_grid_ctas(hidden, sm_count)
+        fused_m18_ctas = 0
 
     fake_p = (
         make_ptr(BFloat16, 16, cute.AddressSpace.gmem, assumed_align=16),
@@ -2530,12 +2604,16 @@ def compile_readonly_fn_sinkhorn(
     with torch.cuda.device(ordinal):
         if need_m8:
             raw_partial_m8 = b12x_compile(
-                ReadOnlyFnPartialM8(hidden, num_partials=m8_num_partials),
+                ReadOnlyFnPartialM8(
+                    hidden, num_partials=m8_num_partials, use_pdl=resolved_pdl
+                ),
                 *fake_p,
                 Int32(1),
                 current_cuda_stream(),
                 compile_spec=KernelCompileSpec.from_key(
-                    "norm.mhc.readonly_fn_partial_m8", 5, (hidden, m8_num_partials)
+                    "norm.mhc.readonly_fn_partial_m8",
+                    6,
+                    (hidden, m8_num_partials, resolved_pdl),
                 ),
             )
             programs.append(raw_partial_m8)
@@ -2546,25 +2624,37 @@ def compile_readonly_fn_sinkhorn(
                     hc_eps,
                     sinkhorn_iters,
                     num_partials=m8_num_partials,
+                    use_pdl=resolved_pdl,
                 ),
                 *fake_f,
                 Int32(1),
                 current_cuda_stream(),
                 compile_spec=KernelCompileSpec.from_key(
                     "norm.mhc.split_finalize",
-                    4,
-                    (hidden, m8_num_partials, rms_eps, hc_eps, sinkhorn_iters),
+                    5,
+                    (
+                        hidden,
+                        m8_num_partials,
+                        rms_eps,
+                        hc_eps,
+                        sinkhorn_iters,
+                        resolved_pdl,
+                    ),
                 ),
             )
             programs.append(raw_finalize_m8)
         if need_wide:
             raw_partial_wide = b12x_compile(
-                ReadOnlyFnPartial(hidden, num_partials=wide_num_partials),
+                ReadOnlyFnPartial(
+                    hidden, num_partials=wide_num_partials, use_pdl=resolved_pdl
+                ),
                 *fake_p,
                 Int32(1),
                 current_cuda_stream(),
                 compile_spec=KernelCompileSpec.from_key(
-                    "norm.mhc.readonly_fn_partial", 4, (hidden, wide_num_partials)
+                    "norm.mhc.readonly_fn_partial",
+                    5,
+                    (hidden, wide_num_partials, resolved_pdl),
                 ),
             )
             programs.append(raw_partial_wide)
@@ -2578,14 +2668,22 @@ def compile_readonly_fn_sinkhorn(
                         hc_eps,
                         sinkhorn_iters,
                         num_partials=wide_num_partials,
+                        use_pdl=resolved_pdl,
                     ),
                     *fake_f,
                     Int32(1),
                     current_cuda_stream(),
                     compile_spec=KernelCompileSpec.from_key(
                         "norm.mhc.split_finalize",
-                        4,
-                        (hidden, wide_num_partials, rms_eps, hc_eps, sinkhorn_iters),
+                        5,
+                        (
+                            hidden,
+                            wide_num_partials,
+                            rms_eps,
+                            hc_eps,
+                            sinkhorn_iters,
+                            resolved_pdl,
+                        ),
                     ),
                 )
                 programs.append(raw_finalize_wide)

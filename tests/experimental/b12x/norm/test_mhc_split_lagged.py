@@ -1034,14 +1034,84 @@ def test_readonly_fn_fused_m18_host_validation_and_pdl_gating(
             )
         assert len(launch_calls) == 1
 
-        # B12X_SM120_CONSUMER_PDL=0 isolates compile caches and specs across mHC kernels.
+        # B12X_SM120_CONSUMER_PDL=0 isolates compile caches and specs across all mHC kernels
+        # (including fallback ReadOnlyFnPartialM8, ReadOnlyFnPartial, and _SplitFinalize).
+        compiled_kernels: list[object] = []
+        monkeypatch.setattr(
+            sl,
+            "b12x_compile",
+            lambda kernel, *_a, **kw: (
+                compiled_kernels.append(kernel)
+                or specs.append(kw["compile_spec"])
+                or object()
+            ),
+        )
+        sl.compile_readonly_fn_sinkhorn.cache_clear()
+        specs.clear()
+        compiled_kernels.clear()
+        monkeypatch.delenv("B12X_SM120_CONSUMER_PDL", raising=False)
+        runner_all_on = sl.compile_readonly_fn_sinkhorn(0, 5120, 1e-20, 1e-6, 20)
+        specs_all_on = list(specs)
+        kernels_all_on = list(compiled_kernels)
+        assert len(kernels_all_on) >= 4
+        assert all(getattr(k, "use_pdl", None) is True for k in kernels_all_on)
+
+        specs.clear()
+        compiled_kernels.clear()
         monkeypatch.setenv("B12X_SM120_CONSUMER_PDL", "0")
-        runner_off = sl.compile_readonly_fn_sinkhorn(
+        runner_all_off = sl.compile_readonly_fn_sinkhorn(0, 5120, 1e-20, 1e-6, 20)
+        specs_all_off = list(specs)
+        kernels_all_off = list(compiled_kernels)
+        assert runner_all_off is not runner_all_on
+        assert len(kernels_all_off) == len(kernels_all_on)
+        assert all(getattr(k, "use_pdl", None) is False for k in kernels_all_off)
+        for spec_on, spec_off in zip(specs_all_on, specs_all_off, strict=True):
+            assert spec_on.hash_key != spec_off.hash_key
+
+        # Explicit use_pdl=False overrides SM120 default-ON across fallback kernels too.
+        specs.clear()
+        compiled_kernels.clear()
+        monkeypatch.delenv("B12X_SM120_CONSUMER_PDL", raising=False)
+        runner_explicit_off = sl.compile_readonly_fn_sinkhorn(
+            0, 5120, 1e-20, 1e-6, 20, use_pdl=False
+        )
+        assert runner_explicit_off is not runner_all_on
+        assert all(getattr(k, "use_pdl", None) is False for k in compiled_kernels)
+
+        # max_tokens > 8 with explicit m8_grid_ctas/wide_grid_ctas must not crash with TypeError,
+        # and non-positive grid CTAs must fail with ValueError (not ZeroDivisionError).
+        specs.clear()
+        compiled_kernels.clear()
+        runner_wide_explicit = sl.compile_readonly_fn_sinkhorn(
+            0, 5120, 1e-20, 1e-6, 20, max_tokens=16, m8_grid_ctas=48, wide_grid_ctas=48
+        )
+        assert runner_wide_explicit is not None
+        assert not any(isinstance(k, sl.ReadOnlyFnFusedM18) for k in compiled_kernels)
+        with pytest.raises(ValueError, match="m8_grid_ctas"):
+            sl.compile_readonly_fn_sinkhorn(
+                0, 5120, 1e-20, 1e-6, 20, max_tokens=16, m8_grid_ctas=0, wide_grid_ctas=48
+            )
+        with pytest.raises(ValueError, match="wide_grid_ctas"):
+            sl.compile_readonly_fn_sinkhorn(
+                0, 5120, 1e-20, 1e-6, 20, max_tokens=16, m8_grid_ctas=48, wide_grid_ctas=0
+            )
+
+        # Green Context SM-count switch on the same ordinal must isolate the program cache.
+        sl.compile_readonly_fn_sinkhorn.cache_clear()
+        specs.clear()
+        monkeypatch.setattr(sl, "_available_sm_count", lambda _ord: 188)
+        runner_sm188 = sl.compile_readonly_fn_sinkhorn(
             0, 5120, 1e-20, 1e-6, 20, max_tokens=8
         )
-        fused_spec_off = specs[-1]
-        assert runner_off is not runner_on
-        assert fused_spec_off.hash_key != fused_spec_on.hash_key
+        fused_spec_188 = specs[-1]
+        monkeypatch.setattr(sl, "_available_sm_count", lambda _ord: 64)
+        runner_sm64 = sl.compile_readonly_fn_sinkhorn(
+            0, 5120, 1e-20, 1e-6, 20, max_tokens=8
+        )
+        fused_spec_64 = specs[-1]
+        assert runner_sm64 is not runner_sm188
+        assert fused_spec_64.hash_key != fused_spec_188.hash_key
+        monkeypatch.setattr(sl, "_available_sm_count", lambda _ord: 188)
 
         monkeypatch.delenv("B12X_SM120_CONSUMER_PDL", raising=False)
         py_on = sl.compile_cluster_post_y_norm(
