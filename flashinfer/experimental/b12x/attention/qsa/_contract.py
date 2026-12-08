@@ -13,6 +13,7 @@ import torch
 from ..._lib.compile_plan import (
     attach_programs,
     compile_only_launches,
+    compile_only_launches_enabled,
     load_programs,
     program_keys,
 )
@@ -2744,53 +2745,120 @@ def _qsa_decode_impl(
                     sm_count=sm_count,
                     _prepared=None if programs is None else programs.support,
                 )
-            launch_score_representatives_tiled(
-                prepared_query=chunk_prepared,
-                query_positions=chunk_positions,
-                request_ids=chunk_request_ids,
-                sequence_lengths=sequence_lengths,
-                compressed_cache=compressed_k_cache,
-                compressed_block_table=compressed_block_table,
-                scores=chunk_scores,
-                eligible_counts=chunk_eligible,
-                merge_lengths=chunk_merge_lengths,
-                group_offset=group_offset,
-                group_count=group_count,
-                caps=caps,
-                reuse_eligible=bool(group_offset),
-                skip_empty_merge=bool(group_offset),
-                sm_count=sm_count,
-                _prepared=None if programs is None else programs.support,
+            stripe_chunk0_stable = (
+                group_offset == 0
+                and bool(groups_only)
+                and int(caps.dcp_size) == 1
+                and chunk_rows >= 2048
+                and int(group_count) >= 4096
             )
-            launch_topk_groups(
-                scores=chunk_scores,
-                eligible_counts=chunk_merge_lengths,
-                topk_values=chunk_topk_values_b,
-                topk_group_ids=chunk_topk_ids_b,
-                group_budget=group_budget,
-                skip_negative_lengths=bool(group_offset),
-                sm_count=sm_count,
-                _prepared=None if programs is None else programs.support,
-            )
-            launch_stabilize_topk(
-                scores=chunk_scores,
-                merge_lengths=chunk_merge_lengths,
-                prior_ids=chunk_topk_ids,
-                eligible_counts=chunk_eligible,
-                topk_values=chunk_topk_values,
-                topk_group_ids=chunk_topk_ids,
-                radix_topk_values=chunk_topk_values_b,
-                tie_counts=chunk_tie_counts,
-                greater_counts=chunk_greater_counts,
-                stable_values=chunk_stable_values,
-                stable_ids=chunk_stable_ids,
-                thresholds=chunk_thresholds,
-                greater_totals=chunk_greater_totals,
-                group_offset=group_offset,
-                group_budget=group_budget,
-                sm_count=sm_count,
-                _prepared=None if programs is None else programs.support,
-            )
+            if stripe_chunk0_stable:
+                # L2-striped chunk-0 scoring + stable-tie TopK: keep chunk_scores[:nr]
+                # L2-resident across score and top-k and avoid the separate stabilize pass.
+                stripe_rows = 288
+                for s0 in range(0, chunk_rows, stripe_rows):
+                    s1 = min(s0 + stripe_rows, chunk_rows)
+                    sr = slice(s0, s1)
+                    nr = s1 - s0
+                    launch_score_representatives_tiled(
+                        prepared_query=chunk_prepared[sr],
+                        query_positions=chunk_positions[sr],
+                        request_ids=chunk_request_ids[sr],
+                        sequence_lengths=sequence_lengths,
+                        compressed_cache=compressed_k_cache,
+                        compressed_block_table=compressed_block_table,
+                        scores=chunk_scores[:nr],
+                        eligible_counts=chunk_eligible[sr],
+                        merge_lengths=chunk_merge_lengths[sr],
+                        group_offset=group_offset,
+                        group_count=group_count,
+                        caps=caps,
+                        reuse_eligible=False,
+                        skip_empty_merge=False,
+                        sm_count=sm_count,
+                        _prepared=None if programs is None else programs.support,
+                    )
+                    launch_topk_groups(
+                        scores=chunk_scores[:nr],
+                        eligible_counts=chunk_merge_lengths[sr],
+                        topk_values=chunk_topk_values[sr],
+                        topk_group_ids=chunk_topk_ids[sr],
+                        group_budget=group_budget,
+                        skip_negative_lengths=False,
+                        stable_ties=True,
+                        sm_count=sm_count,
+                        _prepared=None if programs is None else programs.support,
+                    )
+                    if compile_only_launches_enabled():
+                        break
+            else:
+                launch_score_representatives_tiled(
+                    prepared_query=chunk_prepared,
+                    query_positions=chunk_positions,
+                    request_ids=chunk_request_ids,
+                    sequence_lengths=sequence_lengths,
+                    compressed_cache=compressed_k_cache,
+                    compressed_block_table=compressed_block_table,
+                    scores=chunk_scores,
+                    eligible_counts=chunk_eligible,
+                    merge_lengths=chunk_merge_lengths,
+                    group_offset=group_offset,
+                    group_count=group_count,
+                    caps=caps,
+                    reuse_eligible=bool(group_offset),
+                    skip_empty_merge=bool(group_offset),
+                    sm_count=sm_count,
+                    _prepared=None if programs is None else programs.support,
+                )
+                launch_topk_groups(
+                    scores=chunk_scores,
+                    eligible_counts=chunk_merge_lengths,
+                    topk_values=chunk_topk_values_b,
+                    topk_group_ids=chunk_topk_ids_b,
+                    group_budget=group_budget,
+                    skip_negative_lengths=bool(group_offset),
+                    sm_count=sm_count,
+                    _prepared=None if programs is None else programs.support,
+                )
+                if (
+                    compile_only_launches_enabled()
+                    and group_offset == 0
+                    and int(caps.dcp_size) == 1
+                    and chunk_rows >= 2048
+                    and int(group_count) >= 4096
+                ):
+                    # Also pre-compile the stable_ties=True row_topk carrier used by
+                    # L2-striped groups_only=True execution under frozen sessions.
+                    launch_topk_groups(
+                        scores=chunk_scores[:288],
+                        eligible_counts=chunk_merge_lengths[:288],
+                        topk_values=chunk_topk_values[:288],
+                        topk_group_ids=chunk_topk_ids[:288],
+                        group_budget=group_budget,
+                        skip_negative_lengths=False,
+                        stable_ties=True,
+                        sm_count=sm_count,
+                        _prepared=None if programs is None else programs.support,
+                    )
+                launch_stabilize_topk(
+                    scores=chunk_scores,
+                    merge_lengths=chunk_merge_lengths,
+                    prior_ids=chunk_topk_ids,
+                    eligible_counts=chunk_eligible,
+                    topk_values=chunk_topk_values,
+                    topk_group_ids=chunk_topk_ids,
+                    radix_topk_values=chunk_topk_values_b,
+                    tie_counts=chunk_tie_counts,
+                    greater_counts=chunk_greater_counts,
+                    stable_values=chunk_stable_values,
+                    stable_ids=chunk_stable_ids,
+                    thresholds=chunk_thresholds,
+                    greater_totals=chunk_greater_totals,
+                    group_offset=group_offset,
+                    group_budget=group_budget,
+                    sm_count=sm_count,
+                    _prepared=None if programs is None else programs.support,
+                )
 
         selected = selected_positions[row_slice]
         if int(caps.dcp_size) == 1 and not groups_only:

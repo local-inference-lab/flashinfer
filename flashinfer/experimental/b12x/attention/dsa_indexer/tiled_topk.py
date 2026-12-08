@@ -348,6 +348,7 @@ def _exact_overflow_fallback(
     is_tiled: cutlass.Constexpr[bool],
     is_first: cutlass.Constexpr[bool],
     threads: cutlass.Constexpr[int] = 1024,
+    stable_ties: cutlass.Constexpr[bool] = False,
 ):
     """Exact overflow fallback shared by the tiled and fused radix kernels.
 
@@ -463,31 +464,96 @@ def _exact_overflow_fallback(
                 s_out[ex_pos] = idx_base
         idx_base += Int32(threads)
     cute.arch.sync_threads()
-    idx_base = Int32(tx)
-    while idx_base < n_total:
-        ex_key = _convert_to_uint32(
-            _fallback_load_value(
-                flat,
-                idx_base,
-                flat_values,
-                input_tensor,
-                carry_values,
-                row_base,
-                row_start,
-                carry_base,
-                chunk_len,
-                block_q,
-                block_k,
-                is_tiled,
-                is_first,
+    if cutlass.const_expr(stable_ties):
+        cur_ctr = _smem_ld(ctr, Int32(0))
+        block_base = Int32(0)
+        while block_base < n_total and cur_ctr < topk_static:
+            idx_cur = block_base + Int32(tx)
+            is_tie = Int32(0)
+            if idx_cur < n_total:
+                ex_key = _convert_to_uint32(
+                    _fallback_load_value(
+                        flat,
+                        idx_cur,
+                        flat_values,
+                        input_tensor,
+                        carry_values,
+                        row_base,
+                        row_start,
+                        carry_base,
+                        chunk_len,
+                        block_q,
+                        block_k,
+                        is_tiled,
+                        is_first,
+                    )
+                )
+                if ex_key == ex_pivot:
+                    is_tie = Int32(1)
+            lane = tx & Int32(31)
+            warp = tx >> Int32(5)
+            val_w = is_tie
+            for sh in cutlass.range_constexpr(5):
+                dist = Int32(1 << sh)
+                other_w = cute.arch.shuffle_sync(
+                    val_w, cutlass.max(lane - dist, Int32(0))
+                )
+                if lane >= dist:
+                    val_w = val_w + other_w
+            if lane == Int32(31):
+                s_hist0[warp] = val_w
+            cute.arch.sync_threads()
+            if tx < Int32(32):
+                orig_w = (
+                    Int32(s_hist0[tx]) if tx < Int32(threads // 32) else Int32(0)
+                )
+                scan_w = orig_w
+                for sh in cutlass.range_constexpr(5):
+                    dist = Int32(1 << sh)
+                    other_s = cute.arch.shuffle_sync(
+                        scan_w, cutlass.max(tx - dist, Int32(0))
+                    )
+                    if tx >= dist:
+                        scan_w = scan_w + other_s
+                s_hist0[tx] = scan_w - orig_w
+                if tx == Int32(31):
+                    s_hist0[Int32(32)] = scan_w
+            cute.arch.sync_threads()
+            incl = Int32(s_hist0[warp]) + val_w
+            block_tot = Int32(s_hist0[Int32(32)])
+            if is_tie != Int32(0):
+                ex_pos = cur_ctr + incl - Int32(1)
+                if ex_pos < topk_static:
+                    s_out[ex_pos] = idx_cur
+            cur_ctr = cur_ctr + block_tot
+            block_base = block_base + Int32(threads)
+            cute.arch.sync_threads()
+    else:
+        idx_base = Int32(tx)
+        while idx_base < n_total:
+            ex_key = _convert_to_uint32(
+                _fallback_load_value(
+                    flat,
+                    idx_base,
+                    flat_values,
+                    input_tensor,
+                    carry_values,
+                    row_base,
+                    row_start,
+                    carry_base,
+                    chunk_len,
+                    block_q,
+                    block_k,
+                    is_tiled,
+                    is_first,
+                )
             )
-        )
-        if ex_key == ex_pivot:
-            ex_pos = _smem_xadd(ctr, Int32(0), Int32(1))
-            if ex_pos < topk_static:
-                s_out[ex_pos] = idx_base
-        idx_base += Int32(threads)
-    cute.arch.sync_threads()
+            if ex_key == ex_pivot:
+                ex_pos = _smem_xadd(ctr, Int32(0), Int32(1))
+                if ex_pos < topk_static:
+                    s_out[ex_pos] = idx_base
+            idx_base += Int32(threads)
+        cute.arch.sync_threads()
 
 
 def _to_kernel_tensor(tensor, dtype, *, assumed_align=16):
@@ -570,6 +636,7 @@ class DSATiledTopkKernel:
         smem_candidate_capacity: int = _DEFAULT_SMEM_CANDIDATES,
         write_values: bool = True,
         skip_negative_lengths: bool = False,
+        stable_ties: bool = False,
     ):
         self.extent_splits = int(extent_splits)
         self.is_tiled = is_tiled
@@ -587,6 +654,7 @@ class DSATiledTopkKernel:
         self.smem_candidate_capacity = int(smem_candidate_capacity)
         self.write_values = bool(write_values)
         self.skip_negative_lengths = bool(skip_negative_lengths)
+        self.stable_ties = bool(stable_ties)
         if self.skip_negative_lengths and self.extent_splits != 1:
             raise ValueError("skip_negative_lengths requires extent_splits == 1")
         if self.smem_candidate_capacity < self.topk:
@@ -1328,11 +1396,22 @@ class DSATiledTopkKernel:
                                 else:
                                     if Int32(bin) == sub_threshold:
                                         if cutlass.const_expr(round_idx == 3):
-                                            old_rem = _smem_xadd(
-                                                lr, Int32(0), Int32(-1)
-                                            )
-                                            if old_rem > Int32(0):
-                                                s_out[topk_static - old_rem] = c_idx
+                                            if cutlass.const_expr(self.stable_ties):
+                                                # Round 3 reads s_cand1 (r_idx_is_0=False);
+                                                # collect ties into unused, pre-zeroed s_cand0/ni0.
+                                                cand_pos = _smem_xadd(
+                                                    ni0, Int32(0), Int32(1)
+                                                )
+                                                if cand_pos < Int32(
+                                                    smem_candidate_capacity
+                                                ):
+                                                    s_cand0[cand_pos] = c_idx
+                                            else:
+                                                old_rem = _smem_xadd(
+                                                    lr, Int32(0), Int32(-1)
+                                                )
+                                                if old_rem > Int32(0):
+                                                    s_out[topk_static - old_rem] = c_idx
                                         else:
                                             cand_pos = (
                                                 _smem_xadd(ni0, Int32(0), Int32(1))
@@ -1357,6 +1436,38 @@ class DSATiledTopkKernel:
                                 i = i + Int32(_THREADS_PER_CTA)
 
                             cute.arch.sync_threads()
+                            if cutlass.const_expr(
+                                self.stable_ties and round_idx == 3
+                            ):
+                                tie_count = cutlass.min(
+                                    _smem_ld(ni0, Int32(0)),
+                                    Int32(smem_candidate_capacity),
+                                )
+                                rem_ties = _smem_ld(lr, Int32(0))
+                                if tie_count > Int32(0) and rem_ties > Int32(0):
+                                    if tie_count <= rem_ties:
+                                        ti = Int32(tx)
+                                        while ti < tie_count:
+                                            s_out[topk_static - rem_ties + ti] = Int32(
+                                                s_cand0[ti]
+                                            )
+                                            ti = ti + Int32(_THREADS_PER_CTA)
+                                    else:
+                                        ti = Int32(tx)
+                                        while ti < tie_count:
+                                            my_idx = Int32(s_cand0[ti])
+                                            rank = Int32(0)
+                                            j = Int32(0)
+                                            while j < tie_count:
+                                                if Int32(s_cand0[j]) < my_idx:
+                                                    rank = rank + Int32(1)
+                                                j = j + Int32(1)
+                                            if rank < rem_ties:
+                                                s_out[
+                                                    topk_static - rem_ties + rank
+                                                ] = my_idx
+                                            ti = ti + Int32(_THREADS_PER_CTA)
+                                cute.arch.sync_threads()
 
                 # Exact overflow fallback: the buffered refine above dropped
                 # winners when more candidates than the buffer shared the coarse
@@ -1396,6 +1507,7 @@ class DSATiledTopkKernel:
                         block_k=self.block_k,
                         is_tiled=self.is_tiled,
                         is_first=self.is_first,
+                        stable_ties=self.stable_ties,
                     )
 
             cute.arch.sync_threads()
@@ -1496,6 +1608,7 @@ def _build_row_topk_kernel(
     smem_candidate_capacity: int = _DEFAULT_SMEM_CANDIDATES,
     write_values: bool = True,
     skip_negative_lengths: bool = False,
+    stable_ties: bool = False,
 ):
     return DSATiledTopkKernel(
         is_tiled=False,
@@ -1507,6 +1620,7 @@ def _build_row_topk_kernel(
         smem_candidate_capacity=smem_candidate_capacity,
         write_values=write_values,
         skip_negative_lengths=skip_negative_lengths,
+        stable_ties=stable_ties,
     )
 
 
@@ -1884,6 +1998,7 @@ def run_row_topk(
     output_gather_table: torch.Tensor | None = None,
     write_values: bool = True,
     skip_negative_lengths: bool = False,
+    stable_ties: bool = False,
     sm_count: int | None = None,
     launcher=None,
     launcher_sink: dict[tuple[object, ...], object] | None = None,
@@ -2014,11 +2129,34 @@ def run_row_topk(
         max_ctas,
         current_cuda_stream(),
     )
-    launcher_key = (
-        ("row", bool(output_gather_table is not None), bool(write_values), True)
-        if skip_negative_lengths
-        else ("row", bool(output_gather_table is not None), bool(write_values))
-    )
+    if stable_ties and not skip_negative_lengths:
+        launcher_key = (
+            "row",
+            bool(output_gather_table is not None),
+            bool(write_values),
+            "stable_ties",
+        )
+    elif skip_negative_lengths and stable_ties:
+        launcher_key = (
+            "row",
+            bool(output_gather_table is not None),
+            bool(write_values),
+            True,
+            True,
+        )
+    elif skip_negative_lengths:
+        launcher_key = (
+            "row",
+            bool(output_gather_table is not None),
+            bool(write_values),
+            True,
+        )
+    else:
+        launcher_key = (
+            "row",
+            bool(output_gather_table is not None),
+            bool(write_values),
+        )
     if isinstance(launcher, Mapping):
         launcher = launcher[launcher_key]
     if launcher is not None:
@@ -2033,6 +2171,7 @@ def run_row_topk(
         smem_candidate_capacity,
         bool(write_values),
         bool(skip_negative_lengths),
+        bool(stable_ties),
     )
     input_key_tensor = row_logits
     lengths_key_tensor = lengths
@@ -2053,12 +2192,13 @@ def run_row_topk(
             "output_gather_table", output_gather_table_for_kernel, dynamic=True
         ),
         (
-            "row_topk_v10_initialized_overflow_output",
+            "row_topk_v11_stable_ties",
             topk,
             output_gather_table is not None,
             smem_candidate_capacity,
             bool(write_values),
             bool(skip_negative_lengths),
+            bool(stable_ties),
         ),
     )
     compile_spec = KernelCompileSpec.from_key(

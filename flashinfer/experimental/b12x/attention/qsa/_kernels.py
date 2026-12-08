@@ -1431,6 +1431,7 @@ _TILED_SCORE_CONFIGS = (
     (16, 8, 32, 1, 4),
     (64, 8, 32, 2, 4),
     (256, 8, 32, 8, 4),
+    (384, 16, 64, 6, 4),
     (None, 32, 64, 16, 4),
 )
 
@@ -1567,6 +1568,7 @@ def launch_topk_groups(
     topk_group_ids: torch.Tensor,
     group_budget: int,
     skip_negative_lengths: bool = False,
+    stable_ties: bool = False,
     sm_count: int | None = None,
 ) -> None:
     # This is the exact single-row radix kernel, not the cooperative multi-CTA
@@ -1590,6 +1592,7 @@ def launch_topk_groups(
         output_values=topk_values,
         output_indices=topk_group_ids,
         skip_negative_lengths=bool(skip_negative_lengths),
+        stable_ties=bool(stable_ties),
         sm_count=sm_count,
         **options,
     )
