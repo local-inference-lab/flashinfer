@@ -120,7 +120,12 @@ def compile_sparse_mla(caps, ordinal, prefill_mg_enabled=True):
     return state.prepared
 
 
-@program_cache(scope="preparation")
+def _cache_writer_pdl_key(payload, ordinal):
+    del payload
+    return sm120_consumer_pdl_enabled(ordinal, default=True)
+
+
+@program_cache(scope="preparation", context_key=_cache_writer_pdl_key)
 def compile_cache_writer(payload, ordinal):
     """Compile the exact cache writer from shape-faithful FakeTensor metadata."""
     from torch._subclasses.fake_tensor import FakeTensorMode

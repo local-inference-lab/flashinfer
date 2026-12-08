@@ -11,7 +11,6 @@ import torch
 from cutlass.cutlass_dsl import Int32
 
 from b12x._lib.compiler import KernelCompileSpec, compile as b12x_compile
-from b12x._lib.intrinsics.arch import get_sm_version
 from b12x._lib.quant.mxfp8_rows import quantize_mxfp8_rows_cute
 from b12x._lib.runtime_control import raise_if_kernel_resolution_frozen
 from b12x._lib.utils.device import current_cuda_stream
@@ -529,7 +528,7 @@ def _compiled_direct_w4a8_compact_cached(
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
             "moe.w4a8.compact_micro",
-            44,
+            47,
             (
                 max_tokens,
                 num_topk,
@@ -577,7 +576,7 @@ def _compiled_direct_w4a8_compact(
         sm120_consumer_pdl_enabled(
             device_index,
             env_var="B12X_W4A8_COMPACT_PDL",
-            default=(get_sm_version(device_index) == 121),
+            default=True,
         )
         if use_pdl is None
         else bool(use_pdl)

@@ -3712,14 +3712,19 @@ def s7_compute_inv_normalizers(
     attn_sink=None,
     head_base: Int32 = None,
     fast_rcp: cutlass.Constexpr = False,
+    runtime_valid_hpb: Int32 = None,
 ):
     """Compute per-physical-row inverse normalizers (gid and gid+8 heads)."""
-    lo_valid = gid < Int32(valid_hpb) if cutlass.const_expr(valid_hpb < 8) else True
-    hi_valid = (
-        (gid + Int32(8)) < Int32(valid_hpb)
-        if cutlass.const_expr(8 < valid_hpb < 16)
-        else True
-    )
+    if cutlass.const_expr(runtime_valid_hpb is not None):
+        lo_valid = gid < runtime_valid_hpb
+        hi_valid = (gid + Int32(8)) < runtime_valid_hpb
+    else:
+        lo_valid = gid < Int32(valid_hpb) if cutlass.const_expr(valid_hpb < 8) else True
+        hi_valid = (
+            (gid + Int32(8)) < Int32(valid_hpb)
+            if cutlass.const_expr(8 < valid_hpb < 16)
+            else True
+        )
     if cutlass.const_expr(use_attn_sink):
         # FINAL_BF16 + sink: overflow-safe normalizer matching merge.py:
         #   new_m = max(m, sink_log2); inv_g = exp2(m - new_m) / (l*exp2(m - new_m) + exp2(sink_log2 - new_m))
@@ -3789,16 +3794,21 @@ def s7_stage_bf16_smem(
     streaming_output: cutlass.Constexpr = True,
     bf16x2_rope: cutlass.Constexpr = False,
     contiguous_warp_dims: cutlass.Constexpr = False,
+    runtime_valid_hpb: Int32 = None,
 ):
     """Stage normalized [valid_hpb, d_v] BF16 outputs into shared memory."""
     gid = lane >> Int32(2)
     tid = lane & Int32(3)
-    lo_valid = gid < Int32(valid_hpb) if cutlass.const_expr(valid_hpb < 8) else True
-    hi_valid = (
-        (gid + Int32(8)) < Int32(valid_hpb)
-        if cutlass.const_expr(8 < valid_hpb < 16)
-        else True
-    )
+    if cutlass.const_expr(runtime_valid_hpb is not None):
+        lo_valid = gid < runtime_valid_hpb
+        hi_valid = (gid + Int32(8)) < runtime_valid_hpb
+    else:
+        lo_valid = gid < Int32(valid_hpb) if cutlass.const_expr(valid_hpb < 8) else True
+        hi_valid = (
+            (gid + Int32(8)) < Int32(valid_hpb)
+            if cutlass.const_expr(8 < valid_hpb < 16)
+            else True
+        )
     for vc in cutlass.range_constexpr(n_v_chunks):
         for nt in cutlass.range_constexpr(nt_per_warp_xv):
             at = vc * nt_per_warp_xv + nt
@@ -3915,16 +3925,21 @@ def s7_write_base2_lse(
     use_attn_sink: cutlass.Constexpr = False,
     attn_sink=None,
     head_base: Int32 = None,
+    runtime_valid_hpb: Int32 = None,
 ):
     """Write base-2 LSE (with optional overflow-safe attention-sink fold)."""
     gid = lane >> Int32(2)
     tid = lane & Int32(3)
-    lo_valid = gid < Int32(valid_hpb) if cutlass.const_expr(valid_hpb < 8) else True
-    hi_valid = (
-        (gid + Int32(8)) < Int32(valid_hpb)
-        if cutlass.const_expr(8 < valid_hpb < 16)
-        else True
-    )
+    if cutlass.const_expr(runtime_valid_hpb is not None):
+        lo_valid = gid < runtime_valid_hpb
+        hi_valid = (gid + Int32(8)) < runtime_valid_hpb
+    else:
+        lo_valid = gid < Int32(valid_hpb) if cutlass.const_expr(valid_hpb < 8) else True
+        hi_valid = (
+            (gid + Int32(8)) < Int32(valid_hpb)
+            if cutlass.const_expr(8 < valid_hpb < 16)
+            else True
+        )
     if warp_id == Int32(0) and tid == Int32(0):
         lse0 = Float32(_NEG_INF)
         lse1 = Float32(_NEG_INF)
@@ -3996,6 +4011,7 @@ def s7_epilogue(
     coalesced_output: cutlass.Constexpr = False,
     streaming_output: cutlass.Constexpr = False,
     contiguous_warp_dims: cutlass.Constexpr = False,
+    runtime_valid_hpb: Int32 | None = None,
 ):
     """S7: normalized O + base-2 LSE epilogue. ``epilogue_mode`` (const_expr)
     selects the destination + normalizer convention; the (gid, d0) output-write
@@ -4026,12 +4042,16 @@ def s7_epilogue(
     tid = lane & Int32(3)
 
     # ── per-physical-row inverse normalizer (gid heads, gid+8 heads). ──
-    lo_valid = gid < Int32(valid_hpb) if cutlass.const_expr(valid_hpb < 8) else True
-    hi_valid = (
-        (gid + Int32(8)) < Int32(valid_hpb)
-        if cutlass.const_expr(8 < valid_hpb < 16)
-        else True
-    )
+    if cutlass.const_expr(runtime_valid_hpb is not None):
+        lo_valid = gid < runtime_valid_hpb
+        hi_valid = (gid + Int32(8)) < runtime_valid_hpb
+    else:
+        lo_valid = gid < Int32(valid_hpb) if cutlass.const_expr(valid_hpb < 8) else True
+        hi_valid = (
+            (gid + Int32(8)) < Int32(valid_hpb)
+            if cutlass.const_expr(8 < valid_hpb < 16)
+            else True
+        )
     use_attn_sink = epilogue_mode == EPILOGUE_FINAL_BF16 and has_attn_sink
     inv_g0, inv_g1 = s7_compute_inv_normalizers(
         global_max,
@@ -4042,6 +4062,7 @@ def s7_epilogue(
         attn_sink=attn_sink,
         head_base=head_base,
         fast_rcp=fast_rcp,
+        runtime_valid_hpb=runtime_valid_hpb,
     )
 
     if cutlass.const_expr(coalesced_output):
@@ -4065,12 +4086,17 @@ def s7_epilogue(
             streaming_output=streaming_output,
             bf16x2_rope=False,
             contiguous_warp_dims=contiguous_warp_dims,
+            runtime_valid_hpb=runtime_valid_hpb,
         )
         cute.arch.barrier(barrier_id=barrier_id, number_of_threads=num_threads)
         stores_per_head = d_v // 8
-        total_stores = valid_hpb * stores_per_head
-        if cutlass.const_expr(streaming_output and total_stores % num_threads == 0):
-            store_steps = total_stores // num_threads
+        static_total_stores = valid_hpb * stores_per_head
+        if cutlass.const_expr(
+            runtime_valid_hpb is None
+            and streaming_output
+            and static_total_stores % num_threads == 0
+        ):
+            store_steps = static_total_stores // num_threads
             for step in cutlass.range_constexpr(store_steps):
                 store_idx = Int32(step * num_threads) + warp_id * Int32(32) + lane
                 h = store_idx // Int32(stores_per_head)
@@ -4086,8 +4112,13 @@ def s7_epilogue(
                     v3,
                 )
         else:
+            total_stores = (
+                runtime_valid_hpb * Int32(stores_per_head)
+                if cutlass.const_expr(runtime_valid_hpb is not None)
+                else Int32(static_total_stores)
+            )
             store_idx = warp_id * Int32(32) + lane
-            while store_idx < Int32(total_stores):
+            while store_idx < total_stores:
                 h = store_idx // Int32(stores_per_head)
                 d8 = (store_idx - h * Int32(stores_per_head)) * Int32(8)
                 v0, v1, v2, v3 = ld_shared_v4_u32(
@@ -4216,6 +4247,7 @@ def s7_epilogue(
         use_attn_sink=use_attn_sink,
         attn_sink=attn_sink,
         head_base=head_base,
+        runtime_valid_hpb=runtime_valid_hpb,
     )
 
 

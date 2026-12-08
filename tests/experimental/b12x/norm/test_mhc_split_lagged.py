@@ -779,3 +779,393 @@ def test_readonly_fn_wide_capped_grid_matches_reference_and_replays_graph(
     torch.cuda.synchronize()
     for actual, expected in zip((pre_cap, post_cap, comb_cap), eager, strict=True):
         assert torch.equal(actual, expected)
+
+
+@pytest.mark.parametrize("hidden", [4096, 5120, 7168])
+@pytest.mark.parametrize("tokens", [1, 2, 4, 7, 8, 9, 16])
+def test_readonly_fn_fused_m18_matches_reference_and_replays_graph(
+    hidden: int, tokens: int
+):
+    from b12x.norm.mhc._split_lagged import (
+        SPLIT_LAGGED_FUSED_MAX_TOKENS,
+        readonly_fn_fused_m18_grid_ctas,
+    )
+
+    assert SPLIT_LAGGED_FUSED_MAX_TOKENS == 8
+    assert readonly_fn_fused_m18_grid_ctas(5120, 188) == 80
+    assert readonly_fn_fused_m18_grid_ctas(4096, 188) == 64
+    assert readonly_fn_fused_m18_grid_ctas(7168, 188) == 56
+    assert (hidden // 32) % readonly_fn_fused_m18_grid_ctas(hidden, 48) == 0
+
+    if hidden != 5120 and tokens not in (1, 8):
+        pytest.skip("reduced matrix for non-5120 hidden sizes")
+
+    _sm120_required()
+    device = torch.device("cuda", torch.cuda.current_device())
+    ordinal = int(device.index or 0)
+    torch.manual_seed(2400 + hidden + tokens)
+    residual_out = (
+        torch.randn(tokens, 4, hidden, dtype=torch.bfloat16, device=device) * 0.5
+    )
+    fn = torch.randn(24, 4 * hidden, dtype=torch.float32, device=device) * 0.02
+    scale = torch.tensor([0.1, 0.1, 0.1], dtype=torch.float32, device=device)
+    bias = torch.randn(24, dtype=torch.float32, device=device) * 0.1
+
+    partials = torch.empty(
+        split_lagged_partials_shape(tokens, hidden), dtype=torch.float32, device=device
+    )
+    arrive_counter = torch.zeros((1,), dtype=torch.int32, device=device)
+    pre_ref = torch.empty((tokens, 4), dtype=torch.float32, device=device)
+    post_ref = torch.empty((tokens, 4), dtype=torch.float32, device=device)
+    comb_ref = torch.empty((tokens, 4, 4), dtype=torch.float32, device=device)
+    pre_fused = torch.empty_like(pre_ref)
+    post_fused = torch.empty_like(post_ref)
+    comb_fused = torch.empty_like(comb_ref)
+
+    runner = compile_readonly_fn_sinkhorn(ordinal, hidden, 1e-20, 1e-6, 20)
+    load_programs(runner)
+
+    # 2-kernel baseline (arrive_counter=None) vs single-launch ReadOnlyFnFusedM18
+    runner(residual_out, fn, scale, bias, partials, pre_ref, post_ref, comb_ref)
+    runner(
+        residual_out,
+        fn,
+        scale,
+        bias,
+        partials,
+        pre_fused,
+        post_fused,
+        comb_fused,
+        arrive_counter=arrive_counter,
+    )
+    torch.cuda.synchronize()
+    assert int(arrive_counter.item()) == 0
+    torch.testing.assert_close(pre_fused, pre_ref, atol=2e-5, rtol=2e-5)
+    torch.testing.assert_close(post_fused, post_ref, atol=2e-5, rtol=2e-5)
+    torch.testing.assert_close(comb_fused, comb_ref, atol=2e-5, rtol=2e-5)
+
+    # 100 consecutive CUDA-graph replays verify counter reset and deterministic output
+    eager = (pre_fused.clone(), post_fused.clone(), comb_fused.clone())
+    pre_fused.zero_()
+    post_fused.zero_()
+    comb_fused.zero_()
+    stream = torch.cuda.Stream(device=device)
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=stream):
+        runner(
+            residual_out,
+            fn,
+            scale,
+            bias,
+            partials,
+            pre_fused,
+            post_fused,
+            comb_fused,
+            stream=stream,
+            arrive_counter=arrive_counter,
+        )
+    with torch.cuda.stream(stream):
+        for _ in range(100):
+            graph.replay()
+    torch.cuda.synchronize()
+    assert int(arrive_counter.item()) == 0
+    for actual, expected in zip((pre_fused, post_fused, comb_fused), eager, strict=True):
+        assert torch.equal(actual, expected)
+
+
+class _MhcHostCudaTensor(torch.Tensor):
+    """Host-only torch.Tensor subclass reporting CUDA device and aligned pointer."""
+
+    _fake_device = torch.device("cuda", 0)
+    _fake_ptr = 256
+
+    @staticmethod
+    def __new__(cls, data: torch.Tensor, *, device=None, ptr: int | None = None):
+        obj = torch.Tensor._make_subclass(cls, data, require_grad=False)
+        if device is not None:
+            obj._fake_device = torch.device(device)
+        if ptr is not None:
+            obj._fake_ptr = int(ptr)
+        return obj
+
+    @property
+    def device(self) -> torch.device:  # type: ignore[override]
+        return self._fake_device
+
+    def data_ptr(self) -> int:
+        return self._fake_ptr
+
+
+def test_readonly_fn_fused_m18_host_validation_and_pdl_gating(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Host-only checks for arrive_counter/partials validation, explicit num_ctas, and PDL gating."""
+    from contextlib import nullcontext
+    from b12x.norm.mhc import _split_lagged as sl
+
+    # ReadOnlyFnFusedM18 requires explicit num_ctas (no hardcoded 188 fallback).
+    with pytest.raises(TypeError):
+        sl.ReadOnlyFnFusedM18(5120, 1e-20, 1e-6, 20)  # type: ignore[call-arg]
+    with pytest.raises(ValueError, match="num_ctas"):
+        sl.ReadOnlyFnFusedM18(5120, 1e-20, 1e-6, 20, num_ctas=None)  # type: ignore[arg-type]
+
+    launch_calls: list[tuple] = []
+    specs: list[object] = []
+    monkeypatch.setattr(torch.cuda, "device", lambda _ord: nullcontext())
+    monkeypatch.setattr(sl, "current_cuda_stream", lambda: None)
+    monkeypatch.setattr(sl, "cuda_stream_from_int_or_current", lambda _s: None)
+    monkeypatch.setattr(
+        sl,
+        "b12x_compile",
+        lambda *_a, **kw: (specs.append(kw["compile_spec"]) or object()),
+    )
+    monkeypatch.setattr(sl, "attach_programs", lambda fn, *_p: fn)
+    monkeypatch.setattr(
+        sl, "run_compiled", lambda raw, args: launch_calls.append((raw, args))
+    )
+    monkeypatch.setattr(sl, "_available_sm_count", lambda _ord: 188)
+    monkeypatch.setattr("b12x._lib.utils.pdl.get_sm_version", lambda _dev: 120)
+    monkeypatch.delenv("B12X_SM120_CONSUMER_PDL", raising=False)
+
+    def _cuda_stub(shape, dtype, *, ptr=256, contiguous=True, device="cuda:0"):
+        if contiguous:
+            base = torch.zeros(shape, dtype=dtype)
+        else:
+            wide = (shape[0] * 2,) if len(shape) == 1 else (shape[0], shape[1] * 2)
+            base = torch.zeros(wide, dtype=dtype)[..., ::2]
+        return _MhcHostCudaTensor(base, device=device, ptr=ptr)
+
+    sl.compile_readonly_fn_sinkhorn.cache_clear()
+    sl.compile_cluster_post_y_norm.cache_clear()
+    sl.compile_cluster_allreduce_post_y_norm.cache_clear()
+    try:
+        runner_on = sl.compile_readonly_fn_sinkhorn(
+            0, 5120, 1e-20, 1e-6, 20, max_tokens=8
+        )
+        fused_spec_on = specs[-1]
+
+        tokens = 4
+        res = _cuda_stub((tokens, 4, 5120), torch.bfloat16)
+        fn = _cuda_stub((24, 4 * 5120), torch.float32)
+        scale = _cuda_stub((3,), torch.float32)
+        bias = _cuda_stub((24,), torch.float32)
+        partials = _cuda_stub((tokens, 80, 32), torch.float32)
+        counter = _cuda_stub((1,), torch.int32)
+        pre = _cuda_stub((tokens, 4), torch.float32)
+        post = _cuda_stub((tokens, 4), torch.float32)
+        comb = _cuda_stub((tokens, 4, 4), torch.float32)
+
+        # Valid fused M1..8 call succeeds.
+        runner_on(res, fn, scale, bias, partials, pre, post, comb, arrive_counter=counter)
+        assert len(launch_calls) == 1
+
+        # Invalid arrive_counter rejected before launch.
+        with pytest.raises(ValueError, match="arrive_counter"):
+            runner_on(
+                res,
+                fn,
+                scale,
+                bias,
+                partials,
+                pre,
+                post,
+                comb,
+                arrive_counter=torch.zeros((1,), dtype=torch.int32),  # CPU
+            )
+        with pytest.raises(ValueError, match="arrive_counter"):
+            runner_on(
+                res,
+                fn,
+                scale,
+                bias,
+                partials,
+                pre,
+                post,
+                comb,
+                arrive_counter=_cuda_stub((1,), torch.int64),
+            )
+        with pytest.raises(ValueError, match="arrive_counter"):
+            runner_on(
+                res,
+                fn,
+                scale,
+                bias,
+                partials,
+                pre,
+                post,
+                comb,
+                arrive_counter=_cuda_stub((0,), torch.int32),
+            )
+        with pytest.raises(ValueError, match="arrive_counter"):
+            runner_on(
+                res,
+                fn,
+                scale,
+                bias,
+                partials,
+                pre,
+                post,
+                comb,
+                arrive_counter=_cuda_stub((1,), torch.int32, ptr=258),
+            )
+
+        # Invalid partials rejected before launch.
+        with pytest.raises(ValueError, match="partials"):
+            runner_on(
+                res,
+                fn,
+                scale,
+                bias,
+                torch.zeros((tokens, 80, 32), dtype=torch.float32),  # CPU
+                pre,
+                post,
+                comb,
+                arrive_counter=counter,
+            )
+        with pytest.raises(ValueError, match="partials"):
+            runner_on(
+                res,
+                fn,
+                scale,
+                bias,
+                _cuda_stub((tokens, 80, 32), torch.bfloat16),
+                pre,
+                post,
+                comb,
+                arrive_counter=counter,
+            )
+        with pytest.raises(ValueError, match="partials"):
+            runner_on(
+                res,
+                fn,
+                scale,
+                bias,
+                _cuda_stub((tokens * 80 * 32 - 1,), torch.float32),
+                pre,
+                post,
+                comb,
+                arrive_counter=counter,
+            )
+        with pytest.raises(ValueError, match="same CUDA device"):
+            runner_on(
+                res,
+                fn,
+                scale,
+                bias,
+                partials,
+                pre,
+                post,
+                comb,
+                arrive_counter=_cuda_stub((1,), torch.int32, device="cuda:1"),
+            )
+        assert len(launch_calls) == 1
+
+        # B12X_SM120_CONSUMER_PDL=0 isolates compile caches and specs across all mHC kernels
+        # (including fallback ReadOnlyFnPartialM8, ReadOnlyFnPartial, and _SplitFinalize).
+        compiled_kernels: list[object] = []
+        monkeypatch.setattr(
+            sl,
+            "b12x_compile",
+            lambda kernel, *_a, **kw: (
+                compiled_kernels.append(kernel)
+                or specs.append(kw["compile_spec"])
+                or object()
+            ),
+        )
+        sl.compile_readonly_fn_sinkhorn.cache_clear()
+        specs.clear()
+        compiled_kernels.clear()
+        monkeypatch.delenv("B12X_SM120_CONSUMER_PDL", raising=False)
+        runner_all_on = sl.compile_readonly_fn_sinkhorn(0, 5120, 1e-20, 1e-6, 20)
+        specs_all_on = list(specs)
+        kernels_all_on = list(compiled_kernels)
+        assert len(kernels_all_on) >= 4
+        assert all(getattr(k, "use_pdl", None) is True for k in kernels_all_on)
+
+        specs.clear()
+        compiled_kernels.clear()
+        monkeypatch.setenv("B12X_SM120_CONSUMER_PDL", "0")
+        runner_all_off = sl.compile_readonly_fn_sinkhorn(0, 5120, 1e-20, 1e-6, 20)
+        specs_all_off = list(specs)
+        kernels_all_off = list(compiled_kernels)
+        assert runner_all_off is not runner_all_on
+        assert len(kernels_all_off) == len(kernels_all_on)
+        assert all(getattr(k, "use_pdl", None) is False for k in kernels_all_off)
+        for spec_on, spec_off in zip(specs_all_on, specs_all_off, strict=True):
+            assert spec_on.hash_key != spec_off.hash_key
+
+        # Explicit use_pdl=False overrides SM120 default-ON across fallback kernels too.
+        specs.clear()
+        compiled_kernels.clear()
+        monkeypatch.delenv("B12X_SM120_CONSUMER_PDL", raising=False)
+        runner_explicit_off = sl.compile_readonly_fn_sinkhorn(
+            0, 5120, 1e-20, 1e-6, 20, use_pdl=False
+        )
+        assert runner_explicit_off is not runner_all_on
+        assert all(getattr(k, "use_pdl", None) is False for k in compiled_kernels)
+
+        # max_tokens > 8 with explicit m8_grid_ctas/wide_grid_ctas must not crash with TypeError,
+        # and non-positive grid CTAs must fail with ValueError (not ZeroDivisionError).
+        specs.clear()
+        compiled_kernels.clear()
+        runner_wide_explicit = sl.compile_readonly_fn_sinkhorn(
+            0, 5120, 1e-20, 1e-6, 20, max_tokens=16, m8_grid_ctas=48, wide_grid_ctas=48
+        )
+        assert runner_wide_explicit is not None
+        assert not any(isinstance(k, sl.ReadOnlyFnFusedM18) for k in compiled_kernels)
+        with pytest.raises(ValueError, match="m8_grid_ctas"):
+            sl.compile_readonly_fn_sinkhorn(
+                0, 5120, 1e-20, 1e-6, 20, max_tokens=16, m8_grid_ctas=0, wide_grid_ctas=48
+            )
+        with pytest.raises(ValueError, match="wide_grid_ctas"):
+            sl.compile_readonly_fn_sinkhorn(
+                0, 5120, 1e-20, 1e-6, 20, max_tokens=16, m8_grid_ctas=48, wide_grid_ctas=0
+            )
+
+        # Green Context SM-count switch on the same ordinal must isolate the program cache.
+        sl.compile_readonly_fn_sinkhorn.cache_clear()
+        specs.clear()
+        monkeypatch.setattr(sl, "_available_sm_count", lambda _ord: 188)
+        runner_sm188 = sl.compile_readonly_fn_sinkhorn(
+            0, 5120, 1e-20, 1e-6, 20, max_tokens=8
+        )
+        fused_spec_188 = specs[-1]
+        monkeypatch.setattr(sl, "_available_sm_count", lambda _ord: 64)
+        runner_sm64 = sl.compile_readonly_fn_sinkhorn(
+            0, 5120, 1e-20, 1e-6, 20, max_tokens=8
+        )
+        fused_spec_64 = specs[-1]
+        assert runner_sm64 is not runner_sm188
+        assert fused_spec_64.hash_key != fused_spec_188.hash_key
+        monkeypatch.setattr(sl, "_available_sm_count", lambda _ord: 188)
+
+        monkeypatch.delenv("B12X_SM120_CONSUMER_PDL", raising=False)
+        py_on = sl.compile_cluster_post_y_norm(
+            0, 5120, False, 1e-20, torch.bfloat16, cluster_size=8
+        )
+        py_spec_on = specs[-1]
+        monkeypatch.setenv("B12X_SM120_CONSUMER_PDL", "0")
+        py_off = sl.compile_cluster_post_y_norm(
+            0, 5120, False, 1e-20, torch.bfloat16, cluster_size=8
+        )
+        py_spec_off = specs[-1]
+        assert py_off is not py_on
+        assert py_spec_off.hash_key != py_spec_on.hash_key
+
+        monkeypatch.delenv("B12X_SM120_CONSUMER_PDL", raising=False)
+        ar_on = sl.compile_cluster_allreduce_post_y_norm(
+            0, 5120, 2, 0, 1e-20, torch.bfloat16, cluster_size=4, transport="oneshot"
+        )
+        ar_spec_on = specs[-1]
+        monkeypatch.setenv("B12X_SM120_CONSUMER_PDL", "0")
+        ar_off = sl.compile_cluster_allreduce_post_y_norm(
+            0, 5120, 2, 0, 1e-20, torch.bfloat16, cluster_size=4, transport="oneshot"
+        )
+        ar_spec_off = specs[-1]
+        assert ar_off is not ar_on
+        assert ar_spec_off.hash_key != ar_spec_on.hash_key
+    finally:
+        sl.compile_readonly_fn_sinkhorn.cache_clear()
+        sl.compile_cluster_post_y_norm.cache_clear()
+        sl.compile_cluster_allreduce_post_y_norm.cache_clear()

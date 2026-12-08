@@ -159,3 +159,86 @@ def test_prepared_glm_next_writer_retains_record_and_padding_arithmetic(
 
     monkeypatch.setattr(sparse_mla, "concat_and_cache_glm_next_mla", prepared)
     checks.test_glm_next_cache_writer_preserves_padded_tail_and_record_abi(slot_dtype)
+
+
+@torch.inference_mode()
+def test_snapshot_writer_zero_tokens_and_pdl_producer_stream_ordering():
+    """Verify SnapshotAndCacheDsv41SwaKernel honors PDL stream ordering on copy CTAs,
+    including num_tokens == 0 after a preceding PDL-releasing KV writer modifying history."""
+    require_b12x()
+    device = torch.device("cuda:0")
+    requests = 2
+    page = 136
+    prefix_bytes, payload_bytes = 128 * 528, page * 528
+    history = torch.zeros((requests, prefix_bytes), dtype=torch.uint8, device=device)
+    history_rows = torch.arange(requests, dtype=torch.int64, device=device)
+    cache = torch.zeros((requests, payload_bytes), dtype=torch.uint8, device=device)
+
+    # Producer writes into `history` using the PDL-releasing plain cache writer,
+    # followed immediately on the same stream by snapshot copy with num_tokens == 0.
+    producer_kv = torch.randn((requests * 128, 512), dtype=torch.bfloat16, device=device)
+    producer_slots = torch.arange(requests * 128, dtype=torch.int64, device=device)
+    empty_kv = torch.empty((0, 512), dtype=torch.bfloat16, device=device)
+    empty_slots = torch.empty((0,), dtype=torch.int64, device=device)
+
+    producer_plan = mla.plan_cache_writer(
+        mla.CacheWriterQuery(
+            max_rows=producer_kv.shape[0],
+            page_size=128,
+            cache_kind="swa",
+            slot_dtype="int64",
+        ),
+        device=device,
+    )
+    snapshot_plan = mla.plan_cache_writer(
+        mla.CacheWriterQuery(
+            max_rows=8,
+            page_size=page,
+            cache_kind="swa",
+            slot_dtype="int64",
+            snapshot_tokens=128,
+            max_requests=requests,
+        ),
+        device=device,
+    )
+    with PreparationSession(
+        device=device, autotune=False, compile_workers=2
+    ) as session:
+        session.prepare(
+            (
+                producer_plan.request(
+                    name="producer",
+                    prepare_call=lambda state: PreparedCall(
+                        run=lambda: state.run(producer_kv, history, producer_slots)
+                    ),
+                ),
+                snapshot_plan.request(
+                    name="snapshot",
+                    prepare_call=lambda state: PreparedCall(
+                        run=lambda: state.run(
+                            empty_kv,
+                            cache,
+                            empty_slots,
+                            history=history,
+                            history_rows=history_rows,
+                        )
+                    ),
+                ),
+            )
+        )
+        for step in range(16):
+            producer_kv.normal_(std=0.5)
+            history.zero_()
+            cache.fill_(step % 251)
+            mla.write_cache(producer_kv, history, producer_slots, plan=producer_plan)
+            mla.write_cache(
+                empty_kv,
+                cache,
+                empty_slots,
+                plan=snapshot_plan,
+                history=history,
+                history_rows=history_rows,
+            )
+            torch.cuda.synchronize()
+            assert torch.equal(cache[:, :prefix_bytes], history)
+

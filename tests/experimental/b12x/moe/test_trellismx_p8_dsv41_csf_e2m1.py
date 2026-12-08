@@ -686,8 +686,8 @@ def test_p8_native_compile_version_and_contract_pin(
     from b12x.moe._shared.p8.kernels import npk_decode, p8_small_m
     from b12x.moe.fused_moe import _tuning
 
-    # Candidate contract version stays aligned with #69 (81).
-    assert _tuning.TUNING.candidate_contract_version == 81
+    # Candidate contract version stays aligned with fused_moe/_tuning.py (83 from #280).
+    assert _tuning.TUNING.candidate_contract_version == 83
 
     # Pruned P8 options are completely absent from P8RuntimeOptions and P8ProgramSpec.
     pruned = {
@@ -760,8 +760,8 @@ def test_p8_native_compile_version_and_contract_pin(
     assert len(captured_specs) == 1
     compile_spec = captured_specs[0]
     assert compile_spec.kernel_id == "glm53.p8.native.tp"
-    assert p8_native_kernel.P8_NATIVE_COMPILE_VERSION == 46
-    assert compile_spec.version == 46
+    assert p8_native_kernel.P8_NATIVE_COMPILE_VERSION == 47
+    assert compile_spec.version == 47
     payload = json.loads(compile_spec.json_key)
     field_map = (
         dict(payload["facts"])
@@ -772,8 +772,23 @@ def test_p8_native_compile_version_and_contract_pin(
     assert field_map["alphabet"] == "e2m1"
     assert field_map["experts"] == 384
     assert "swiglu_limit" in field_map
+    assert "use_pdl" in field_map
     assert "strip_reduce" not in field_map
     assert pruned.isdisjoint(field_map)
+
+    # Verify B12X_SM120_CONSUMER_PDL gates P8CoupledTopKSumKernel and isolates specs.
+    captured_specs.clear()
+    monkeypatch.setattr("b12x._lib.utils.pdl.get_sm_version", lambda _dev: 120)
+    monkeypatch.setenv("B12X_SM120_CONSUMER_PDL", "0")
+    p8_native_kernel._build_coupled_reducer(spec)
+    monkeypatch.setenv("B12X_SM120_CONSUMER_PDL", "1")
+    p8_native_kernel._build_coupled_reducer(spec)
+    assert len(captured_specs) == 2
+    assert captured_specs[0].kernel_id == "glm53.p8.native.coupled_topk"
+    assert captured_specs[0].version == 10
+    assert captured_specs[0].hash_key != captured_specs[1].hash_key
+    assert ["use_pdl", 0] in json.loads(captured_specs[0].json_key)["facts"]
+    assert ["use_pdl", 1] in json.loads(captured_specs[1].json_key)["facts"]
 
 
 @pytest.mark.parametrize(
