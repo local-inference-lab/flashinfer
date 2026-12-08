@@ -1762,3 +1762,238 @@ def test_v41_bf16_extend_3buf_wraparound_and_partial_validity(mla_session) -> No
     torch.testing.assert_close(actual_lse, expected_lse, atol=0.025, rtol=0.01)
     assert torch.equal(actual[0], torch.zeros_like(actual[0]))
     assert torch.isneginf(actual_lse[0]).all()
+
+
+@pytest.mark.parametrize("heads", [20, 24, 28])
+@pytest.mark.parametrize("swa_width,indexed_width", [(128, 128), (512, 1536)])
+@torch.inference_mode()
+def test_v41_bf16_decode_ragged_heads_single_launch_matches_split_groups(
+    heads: int, swa_width: int, indexed_width: int, mla_session, monkeypatch
+) -> None:
+    """Verify TP=3 / ragged head counts (e.g. 24 = 16 + 8) execute as a single
+    concurrent UnifiedDecode launch bit-exact to separate 16-head + tail launches."""
+    from b12x._lib.compile_plan import observe_programs
+    from b12x.attention._shared.mla.compressed_reference import (
+        pack_deepseek_v41_cache_reference,
+    )
+
+    device = require_sm120()
+    # Fix num_splits for the multi-split case so 24-head (2 head blocks) and
+    # 16-head/tail (1 head block) use identical split boundaries for bit-exact check.
+    if (swa_width + indexed_width) > 512:
+        monkeypatch.setenv("B12X_MLA_SM120_NUM_SPLITS", "4")
+    rows = 4
+    page_size = 64
+    generator = torch.Generator(device=device).manual_seed(
+        7300 + heads * 17 + swa_width + indexed_width
+    )
+    q = (
+        torch.randn((rows, heads, 512), device=device, generator=generator) * 0.2
+    ).bfloat16()
+    sink = torch.linspace(-0.4, 0.35, heads, device=device, dtype=torch.float32)
+
+    swa_pages = max(4, (swa_width + page_size - 1) // page_size + 1)
+    idx_pages = max(4, (indexed_width + page_size - 1) // page_size + 1)
+    swa_vals = (
+        torch.randn((swa_pages * page_size, 512), device=device, generator=generator)
+        * 0.25
+    ).bfloat16()
+    idx_vals = (
+        torch.randn((idx_pages * page_size, 512), device=device, generator=generator)
+        * 0.25
+    ).bfloat16()
+    swa_cache = pack_deepseek_v41_cache_reference(
+        swa_vals, page_size=page_size, cache_kind="swa"
+    )
+    idx_cache = pack_deepseek_v41_cache_reference(
+        idx_vals, page_size=page_size, cache_kind="indexed"
+    )
+
+    swa_indices = (
+        torch.arange(swa_width, device=device, dtype=torch.int32)
+        .unsqueeze(0)
+        .repeat(rows, 1)
+    )
+    swa_indices[1, 3::11] = -1
+    swa_lengths = torch.tensor(
+        [0, min(65, swa_width), swa_width, max(1, swa_width - 7)],
+        device=device,
+        dtype=torch.int32,
+    )
+    idx_indices = (
+        (
+            (torch.arange(indexed_width, device=device, dtype=torch.int32) * 3)
+            % (idx_pages * page_size)
+        )
+        .unsqueeze(0)
+        .repeat(rows, 1)
+    )
+    idx_indices[2, 5::13] = -1
+    idx_lengths = torch.tensor(
+        [0, min(73, indexed_width), indexed_width, 0],
+        device=device,
+        dtype=torch.int32,
+    )
+
+    max_chunks = 4 if (swa_width + indexed_width) > 512 else 1
+    out_ragged = torch.empty_like(q)
+    plan_ragged = compressed_sparse_mla.plan(
+        compressed_sparse_mla.Caps(
+            device=device,
+            num_q_heads=heads,
+            max_q_rows=rows,
+            max_width=swa_width + indexed_width,
+            swa_width=swa_width,
+            indexed_width=indexed_width,
+            swa_page_size=page_size,
+            indexed_page_size=page_size,
+            cache_format="deepseek_v41",
+            compute_mode="bf16",
+            mode="decode",
+            max_chunks_per_row=max_chunks,
+        ),
+        invocation=compressed_sparse_mla.invocation_from_tensors(
+            q=q,
+            swa_k_cache=swa_cache,
+            indexed_k_cache=idx_cache,
+            attn_sink=sink,
+            out=out_ragged,
+            return_lse=True,
+            lse_scale="base2",
+        ),
+    )
+    bind_args = dict(
+        q=q,
+        swa_indices=swa_indices,
+        swa_lengths=swa_lengths,
+        indexed_indices=idx_indices,
+        indexed_lengths=idx_lengths,
+    )
+    run_args = dict(
+        swa_k_cache=swa_cache,
+        swa_page_size=page_size,
+        indexed_k_cache=idx_cache,
+        indexed_page_size=page_size,
+        attn_sink=sink,
+        sm_scale=_SM_SCALE,
+        return_lse=True,
+        lse_scale="base2",
+    )
+    binding_ragged, _ = _prepare_binding(
+        mla_session, plan_ragged, bind_args, run_args, out_ragged
+    )
+
+    # Separate 16-head + remainder-head plans to verify exact numerical identity.
+    rem = heads - 16
+    q_16 = q[:, :16].contiguous()
+    q_rem = q[:, 16:].contiguous()
+    out_16 = torch.empty_like(q_16)
+    out_rem = torch.empty_like(q_rem)
+    plan_16 = compressed_sparse_mla.plan(
+        compressed_sparse_mla.Caps(
+            device=device,
+            num_q_heads=16,
+            max_q_rows=rows,
+            max_width=swa_width + indexed_width,
+            swa_width=swa_width,
+            indexed_width=indexed_width,
+            swa_page_size=page_size,
+            indexed_page_size=page_size,
+            cache_format="deepseek_v41",
+            compute_mode="bf16",
+            mode="decode",
+            max_chunks_per_row=max_chunks,
+        ),
+        invocation=compressed_sparse_mla.invocation_from_tensors(
+            q=q_16,
+            swa_k_cache=swa_cache,
+            indexed_k_cache=idx_cache,
+            attn_sink=sink[:16].contiguous(),
+            out=out_16,
+            return_lse=True,
+            lse_scale="base2",
+        ),
+    )
+    plan_rem = compressed_sparse_mla.plan(
+        compressed_sparse_mla.Caps(
+            device=device,
+            num_q_heads=rem,
+            max_q_rows=rows,
+            max_width=swa_width + indexed_width,
+            swa_width=swa_width,
+            indexed_width=indexed_width,
+            swa_page_size=page_size,
+            indexed_page_size=page_size,
+            cache_format="deepseek_v41",
+            compute_mode="bf16",
+            mode="decode",
+            max_chunks_per_row=max_chunks,
+        ),
+        invocation=compressed_sparse_mla.invocation_from_tensors(
+            q=q_rem,
+            swa_k_cache=swa_cache,
+            indexed_k_cache=idx_cache,
+            attn_sink=sink[16:].contiguous(),
+            out=out_rem,
+            return_lse=True,
+            lse_scale="base2",
+        ),
+    )
+    binding_16, _ = _prepare_binding(
+        mla_session,
+        plan_16,
+        bind_args | {"q": q_16},
+        run_args | {"attn_sink": sink[:16].contiguous()},
+        out_16,
+    )
+    binding_rem, _ = _prepare_binding(
+        mla_session,
+        plan_rem,
+        bind_args | {"q": q_rem},
+        run_args | {"attn_sink": sink[16:].contiguous()},
+        out_rem,
+    )
+    mla_session.freeze()
+
+    # Single-launch ragged grid must launch only ONE UnifiedDecode grid program
+    # (no extra remainder-grid program compared to a single 16-head decode plan).
+    with observe_programs() as obs_ragged:
+        actual, actual_lse = compressed_sparse_mla.run(
+            binding=binding_ragged, out=out_ragged, **run_args
+        )
+    with observe_programs() as obs_16:
+        ref_16, ref_lse_16 = compressed_sparse_mla.run(
+            binding=binding_16,
+            out=out_16,
+            **(run_args | {"attn_sink": sink[:16].contiguous()}),
+        )
+    assert len(obs_ragged) <= len(obs_16), (
+        f"Expected single-launch ragged grid ({len(obs_ragged)} <= {len(obs_16)})"
+    )
+    ref_rem, ref_lse_rem = compressed_sparse_mla.run(
+        binding=binding_rem,
+        out=out_rem,
+        **(run_args | {"attn_sink": sink[16:].contiguous()}),
+    )
+    torch.cuda.synchronize(device)
+
+    expected_out = torch.cat([ref_16, ref_rem], dim=1)
+    expected_lse = torch.cat([ref_lse_16, ref_lse_rem], dim=1)
+    assert torch.equal(actual.view(torch.uint16), expected_out.view(torch.uint16))
+    assert torch.equal(actual_lse.view(torch.uint32), expected_lse.view(torch.uint32))
+
+    # Verify zero-allocation CUDA-graph replay.
+    graph = torch.cuda.CUDAGraph()
+    try:
+        with torch.cuda.graph(graph):
+            compressed_sparse_mla.run(
+                binding=binding_ragged, out=out_ragged, **run_args
+            )
+        out_ragged.fill_(float("nan"))
+        alloc_before = torch.cuda.memory_stats()["allocation.all.allocated"]
+        graph.replay()
+        torch.cuda.synchronize(device)
+        assert torch.cuda.memory_stats()["allocation.all.allocated"] == alloc_before
+        assert torch.equal(out_ragged.view(torch.uint16), expected_out.view(torch.uint16))
+    finally:
+        graph.reset()

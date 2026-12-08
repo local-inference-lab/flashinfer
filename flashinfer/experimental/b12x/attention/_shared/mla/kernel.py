@@ -548,6 +548,17 @@ class UnifiedDecodeKernel:
         self.valid_hpb = int(valid_hpb) if valid_hpb is not None else int(traits.hpb)
         # head_base computation is byte-identical to the pre-P10 kernel.
         self.head_block_offset = int(head_block_offset)
+        # Single-launch ragged-tail head grid (e.g. TP=3 24 heads = 16+8 in one launch):
+        # when multiple head blocks span a non-multiple-of-hpb head count, each CTA
+        # computes block_valid_hpb = min(valid_hpb, num_heads - head_base) so full
+        # and remainder head blocks execute concurrently in one grid without serializing.
+        self.has_ragged_tail = bool(
+            self.head_block_offset == 0
+            and not self.native_h16
+            and self.h_blocks > 1
+            and self.num_heads
+            < self.h_blocks * (8 if self.native_h8 else int(traits.hpb))
+        )
         self.math_threads = int(traits.math_threads)
         self.block_threads = 320 if self.native_h16 else int(traits.block_threads)
         self.io_threads = self.block_threads - self.math_threads
@@ -1049,6 +1060,12 @@ class UnifiedDecodeKernel:
         if cutlass.const_expr(self.head_block_offset != 0):
             head_block = head_block + Int32(self.head_block_offset)
         head_base = head_block * Int32(8 if self.native_h8 else t.hpb)
+        if cutlass.const_expr(self.has_ragged_tail):
+            block_valid_hpb = cutlass.min(
+                Int32(self.valid_hpb), Int32(self.num_heads) - head_base
+            )
+        else:
+            block_valid_hpb = Int32(self.valid_hpb)
 
         smem = cutlass_utils.SmemAllocator()
         SharedStorage = get_unified_shared_storage_cls(t)
@@ -1206,7 +1223,7 @@ class UnifiedDecodeKernel:
                         q_fp8_addr,
                         q_rope_addr,
                         head_base,
-                        Int32(self.valid_hpb),
+                        block_valid_hpb,
                         tid,
                         d_nope=t.d_nope,
                         d_rope=t.d_rope,
@@ -1224,7 +1241,7 @@ class UnifiedDecodeKernel:
                         q_sc_view,
                         q_rope_addr,
                         head_base,
-                        Int32(self.valid_hpb),
+                        block_valid_hpb,
                         tid,
                         d_nope=t.d_nope,
                         d_rope=t.d_rope,
@@ -1355,7 +1372,7 @@ class UnifiedDecodeKernel:
                     if cutlass.const_expr(self.mid_out_stride_dim == 1):
                         vecs_per_head = t.d_v // 8
                         z_idx = tid
-                        while z_idx < Int32(self.valid_hpb * vecs_per_head):
+                        while z_idx < block_valid_hpb * Int32(vecs_per_head):
                             zh = z_idx // Int32(vecs_per_head)
                             zd = (z_idx - zh * Int32(vecs_per_head)) * Int32(8)
                             st_global_v4_u32(
@@ -1374,7 +1391,7 @@ class UnifiedDecodeKernel:
                             z_idx += Int32(self.math_threads)
                     else:
                         z_idx = tid
-                        while z_idx < Int32(self.valid_hpb * t.d_v):
+                        while z_idx < block_valid_hpb * Int32(t.d_v):
                             zh = z_idx // Int32(t.d_v)
                             zd = z_idx - zh * Int32(t.d_v)
                             elem_off = (
@@ -1388,7 +1405,7 @@ class UnifiedDecodeKernel:
                                 cute.make_layout((1,), stride=(1,)),
                             )[Int32(0)] = Float32(0.0).to(mid_out.element_type)
                             z_idx += Int32(self.math_threads)
-                if tid < Int32(self.valid_hpb):
+                if tid < block_valid_hpb:
                     empty_lse = Float32(-Float32.inf)
                     if cutlass.const_expr(self.has_attn_sink):
                         empty_lse = Float32(attn_sink[head_base + tid]) * Float32(
@@ -1399,7 +1416,7 @@ class UnifiedDecodeKernel:
                     ).to(Int64) * Int64(self.mid_lse_stride_head)
                     st_global_f32(get_ptr_as_int64(mid_lse, lse_off), empty_lse)
             else:
-                if tid < Int32(self.valid_hpb):
+                if tid < block_valid_hpb:
                     lse_off = (
                         token_idx.to(Int64) * Int64(self.mid_lse_stride_row)
                         + (head_base + tid).to(Int64) * Int64(self.mid_lse_stride_head)
@@ -1682,7 +1699,7 @@ class UnifiedDecodeKernel:
                     q_fp8_stage,
                     q_rope_stage,
                     head_base_stage,
-                    Int32(self.valid_hpb),
+                    block_valid_hpb,
                     tid_sel,
                     d_nope=t.d_nope,
                     d_rope=t.d_rope,
@@ -1701,7 +1718,7 @@ class UnifiedDecodeKernel:
                     q_rope_stage,
                     amax_stage_view,
                     head_base_stage,
-                    Int32(8 if self.native_h16 else self.valid_hpb),
+                    Int32(8) if cutlass.const_expr(self.native_h16) else block_valid_hpb,
                     tid_sel,
                     d_nope=t.d_nope,
                     d_rope=t.d_rope,
@@ -2529,6 +2546,9 @@ class UnifiedDecodeKernel:
                     has_attn_sink=(self.direct_output and self.has_attn_sink),
                     attn_sink=attn_sink,
                     head_base=head_base_stage,
+                    runtime_valid_hpb=(
+                        block_valid_hpb if self.has_ragged_tail else None
+                    ),
                 )
             if cutlass.const_expr(self.use_pdl and not self.direct_output):
                 cute.arch.barrier(barrier_id=3, number_of_threads=self.math_threads)
@@ -2692,6 +2712,7 @@ def _sparse_mla_decode_grid_flat_launch(
         if native_dsv4_h16_override is not None
         else bool(
             int(model_type) == int(ModelType.DSV4)
+            and heads % 16 == 0
             and int(valid_hpb) == 16
             and int(head_block_offset) == 0
             and (int(topk) + _CAND_WINDOW - 1) // _CAND_WINDOW
@@ -2917,6 +2938,7 @@ def _sparse_mla_decode_grid_flat_launch(
         key_field("direct_output", int(direct_output)),
         key_field("has_attn_sink", int(has_attn_sink)),
         key_field("use_pdl", int(use_pdl)),
+        key_field("has_ragged_tail", int(kernel.has_ragged_tail)),
         tensor_key(
             "q_all",
             q_all,
@@ -3009,7 +3031,8 @@ def _sparse_mla_decode_grid_flat_launch(
         # v60: fence async.shared proxy before empty-mbarrier consumer release.
         # v61: emit mbarrier_init_fence before CTA barrier after mbarrier_init.
         # v62: use explicit Int64 element offsets in empty-split mid_out/mid_lse stores.
-        62,
+        # v63: single-launch ragged-tail head grid (e.g. TP=3 24 heads = 16+8 in one launch).
+        63,
         key_field(
             "latent_scale_identity",
             int(float(latent_scale) == 1.0 or bool(latent_scale_per_token)),
@@ -3358,6 +3381,23 @@ def prepare_unified_decode_launch(
     )
 
 
+def _unified_decode_single_launch_ragged(
+    *,
+    h_blocks_full: int,
+    rem_heads: int,
+    native_dsv4_h16: bool,
+    native_dsv41_fp8: bool,
+    hpb: int,
+) -> bool:
+    """True when full + remainder head blocks merge into one single-launch ragged grid."""
+    return bool(
+        h_blocks_full > 0
+        and rem_heads > 0
+        and not native_dsv4_h16
+        and not (native_dsv41_fp8 and hpb == 16)
+    )
+
+
 def compile_unified_decode_launch(
     *, prepared: UnifiedDecodeLaunch, **run_kwargs
 ) -> UnifiedDecodeLaunch:
@@ -3374,7 +3414,18 @@ def compile_unified_decode_launch(
     resolved: list[object] = []
     with compile_only_launches():
         run_unified_decode(prepared=prepared, resolved_programs=resolved, **run_kwargs)
-    grid_count = int(prepared.h_blocks_full > 0) + int(prepared.rem_heads > 0)
+    single_launch_ragged = _unified_decode_single_launch_ragged(
+        h_blocks_full=prepared.h_blocks_full,
+        rem_heads=prepared.rem_heads,
+        native_dsv4_h16=prepared.native_dsv4_h16,
+        native_dsv41_fp8=prepared.native_dsv41_fp8,
+        hpb=prepared.hpb,
+    )
+    grid_count = (
+        1
+        if single_launch_ragged
+        else int(prepared.h_blocks_full > 0) + int(prepared.rem_heads > 0)
+    )
     if prepared.direct_output:
         expected = grid_count
     else:
@@ -3571,8 +3622,16 @@ def run_unified_decode(
                 "runtime unified decode metadata differs from its prepared launch"
             )
         if not compile_only_launches_enabled():
-            expected_grids = int(prepared.h_blocks_full > 0) + int(
-                prepared.rem_heads > 0
+            expected_grids = (
+                1
+                if _unified_decode_single_launch_ragged(
+                    h_blocks_full=prepared.h_blocks_full,
+                    rem_heads=prepared.rem_heads,
+                    native_dsv4_h16=prepared.native_dsv4_h16,
+                    native_dsv41_fp8=prepared.native_dsv41_fp8,
+                    hpb=prepared.hpb,
+                )
+                else int(prepared.h_blocks_full > 0) + int(prepared.rem_heads > 0)
             )
             if len(prepared.grid_programs) != expected_grids:
                 raise RuntimeError(
@@ -3997,12 +4056,26 @@ def run_unified_decode(
             direct_output,
         )
 
-    if h_blocks_full > 0:
-        # FULL HPB head-blocks (the base path when heads is a multiple of HPB).
-        _launch_grid(h_blocks_full, hpb, 0)
-    if rem_heads:
-        # REMAINDER tail head-block: preserve the physical tail block offset.
-        _launch_grid(1, rem_heads, h_blocks_full)
+    single_launch_ragged = _unified_decode_single_launch_ragged(
+        h_blocks_full=h_blocks_full,
+        rem_heads=rem_heads,
+        native_dsv4_h16=native_dsv4_h16,
+        native_dsv41_fp8=bool(
+            prepared.native_dsv41_fp8 if prepared is not None else native_dsv41_fp8
+        ),
+        hpb=hpb,
+    )
+    if single_launch_ragged:
+        # Single-launch ragged-tail head grid (e.g. TP=3 24 heads = 16 + 8 in one launch):
+        # all head blocks execute concurrently with per-CTA block_valid_hpb clamping.
+        _launch_grid(h_blocks, hpb, 0)
+    else:
+        if h_blocks_full > 0:
+            # FULL HPB head-blocks (the base path when heads is a multiple of HPB).
+            _launch_grid(h_blocks_full, hpb, 0)
+        if rem_heads:
+            # REMAINDER tail head-block: preserve the physical tail block offset.
+            _launch_grid(1, rem_heads, h_blocks_full)
 
     if direct_output:
         if not return_lse:

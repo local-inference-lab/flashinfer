@@ -3733,6 +3733,7 @@ def s7_epilogue(
     coalesced_output: cutlass.Constexpr = False,
     streaming_output: cutlass.Constexpr = False,
     contiguous_warp_dims: cutlass.Constexpr = False,
+    runtime_valid_hpb: Int32 | None = None,
 ):
     """S7: normalized O + base-2 LSE epilogue. ``epilogue_mode`` (const_expr)
     selects the destination + normalizer convention; the (gid, d0) output-write
@@ -3763,12 +3764,16 @@ def s7_epilogue(
     tid = lane & Int32(3)
 
     # ── per-physical-row inverse normalizer (gid heads, gid+8 heads). ──
-    lo_valid = gid < Int32(valid_hpb) if cutlass.const_expr(valid_hpb < 8) else True
-    hi_valid = (
-        (gid + Int32(8)) < Int32(valid_hpb)
-        if cutlass.const_expr(8 < valid_hpb < 16)
-        else True
-    )
+    if cutlass.const_expr(runtime_valid_hpb is not None):
+        lo_valid = gid < runtime_valid_hpb
+        hi_valid = (gid + Int32(8)) < runtime_valid_hpb
+    else:
+        lo_valid = gid < Int32(valid_hpb) if cutlass.const_expr(valid_hpb < 8) else True
+        hi_valid = (
+            (gid + Int32(8)) < Int32(valid_hpb)
+            if cutlass.const_expr(8 < valid_hpb < 16)
+            else True
+        )
     if cutlass.const_expr(epilogue_mode == EPILOGUE_FINAL_BF16 and has_attn_sink):
         # FINAL_BF16 + sink: overflow-safe normalizer matching merge.py:
         #   new_m = max(m, sink_log2); inv_g = exp2(m - new_m) / (l*exp2(m - new_m) + exp2(sink_log2 - new_m))
