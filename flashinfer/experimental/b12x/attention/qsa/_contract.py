@@ -754,7 +754,9 @@ class Binding:
     scores: torch.Tensor
     eligible_group_counts: torch.Tensor
     # Per-row merge input count for the current score chunk; -1 marks an empty
-    # follow-up chunk whose carried top-k rows are preserved without re-sorting.
+    # follow-up chunk whose carried top-k rows are preserved without re-sorting
+    # (the standalone CuTe helper qsa.api.launch_score_representatives always
+    # writes nonnegative lengths).
     merge_lengths: torch.Tensor
     topk_values: torch.Tensor
     topk_group_ids: torch.Tensor

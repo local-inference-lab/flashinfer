@@ -1128,6 +1128,10 @@ def _support_kernel_key(kernel: object, constexprs: Mapping[str, object]) -> str
         )
     if "GROUP_OFFSET" in constexprs:
         key = f"{key}/offset-{int(constexprs['GROUP_OFFSET'])}"
+    if "REUSE_ELIGIBLE" in constexprs:
+        key = f"{key}/reuse-{int(bool(constexprs['REUSE_ELIGIBLE']))}"
+    if "SKIP_EMPTY_MERGE" in constexprs:
+        key = f"{key}/skip-{int(bool(constexprs['SKIP_EMPTY_MERGE']))}"
     return key
 
 
