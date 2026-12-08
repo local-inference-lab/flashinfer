@@ -1349,6 +1349,28 @@ def create_l2_evict_first_policy(*, loc=None, ip=None) -> Uint64:
 
 
 @dsl_user_op
+def cp_async4_shared_global_l2hint(
+    smem_addr: Int32, global_addr: Int64, cache_policy: Uint64, *, loc=None, ip=None
+):
+    """16-byte async global->shared copy with an explicit L2 cache policy."""
+    llvm.inline_asm(
+        None,
+        [
+            Int32(smem_addr).ir_value(loc=loc, ip=ip),
+            Int64(global_addr).ir_value(loc=loc, ip=ip),
+            Uint64(cache_policy).ir_value(loc=loc, ip=ip),
+        ],
+        "cp.async.cg.shared.global.L2::cache_hint [$0], [$1], 16, $2;",
+        "r,l,l",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
 def cp_async_bulk_g2s_mbar_l2hint(
     smem_dst_u32: Int32,
     gmem_src_i64: Int64,
