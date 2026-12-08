@@ -264,7 +264,10 @@ def run_prequantized(
     return_3d: bool = False,
     stream=None,
 ):
-    """Run a prepared WO projection directly from prequantized MXFP8Rows."""
+    """Run a prepared WO projection directly from prequantized MXFP8Rows.
+
+    Caller must supply ``weights`` and ``scratch`` allocated for this ``plan``.
+    """
     state = require_prepared(plan, "gemm.wo_projection", x_q.values.device)
     return state.run_prequantized(
         x_q=x_q,

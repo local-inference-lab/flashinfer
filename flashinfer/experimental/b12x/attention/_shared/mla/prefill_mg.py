@@ -92,7 +92,6 @@ from .decode_math import (
     _exp2_approx_ftz_f32,
     _fp32_to_ue8m0_byte,
     _ld_u8_zext,
-    _log2_approx_ftz_f32,
     _mixed_pairs_to_bf16x2_sm120,
     _nvfp4_pair_bfloat2,
     _u32_to_f32,
@@ -105,7 +104,10 @@ from .decode_math import (
     s1_qk_nope_block_scaled,
     s6_xv_nope,
     st_shared_f32,
+    s7_compute_inv_normalizers,
     s7_epilogue,
+    s7_stage_bf16_smem,
+    s7_write_base2_lse,
 )
 from .io_mg import io_issue_gather_dsv4_nope, io_issue_gather_glm_mg
 from .smem_mg import (
@@ -2866,92 +2868,39 @@ def s7_epilogue_mxfp8_wo(
     the intermediate [M, H, 512] BF16 output tensor and standalone quant launch.
     """
     gid = lane >> Int32(2)
-    tid = lane & Int32(3)
-    lo_valid = cutlass.const_expr(valid_hpb >= 8) or (gid < Int32(valid_hpb))
-    hi_valid = cutlass.const_expr(valid_hpb >= 16) or (
-        (gid + Int32(8)) < Int32(valid_hpb)
+    inv_g0, inv_g1 = s7_compute_inv_normalizers(
+        global_max,
+        global_sum,
+        gid,
+        valid_hpb=valid_hpb,
+        use_attn_sink=has_attn_sink,
+        attn_sink=attn_sink,
+        head_base=head_base,
+        fast_rcp=True,
     )
-    if cutlass.const_expr(has_attn_sink):
-        inv_g0 = Float32(0.0)
-        if lo_valid and global_sum[0] != Float32(0.0):
-            s0 = Float32(attn_sink[head_base + gid]) * Float32(LOG2_E)
-            new_m0 = fmax_f32(global_max[0], s0)
-            prev_s0 = _exp2_approx_ftz_f32(global_max[0] - new_m0)
-            sink_s0 = _exp2_approx_ftz_f32(s0 - new_m0)
-            denom0 = global_sum[0] * prev_s0 + sink_s0
-            if denom0 != Float32(0.0):
-                inv_g0 = prev_s0 * rcp_approx_ftz(denom0)
-        inv_g1 = Float32(0.0)
-        if cutlass.const_expr(valid_hpb > 8):
-            if hi_valid and global_sum[1] != Float32(0.0):
-                s1 = Float32(attn_sink[head_base + gid + Int32(8)]) * Float32(LOG2_E)
-                new_m1 = fmax_f32(global_max[1], s1)
-                prev_s1 = _exp2_approx_ftz_f32(global_max[1] - new_m1)
-                sink_s1 = _exp2_approx_ftz_f32(s1 - new_m1)
-                denom1 = global_sum[1] * prev_s1 + sink_s1
-                if denom1 != Float32(0.0):
-                    inv_g1 = prev_s1 * rcp_approx_ftz(denom1)
-    else:
-        inv_g0 = Float32(0.0)
-        inv_g1 = Float32(0.0)
-        if global_sum[0] != Float32(0.0):
-            inv_g0 = rcp_approx_ftz(global_sum[0])
-        if global_sum[1] != Float32(0.0):
-            inv_g1 = rcp_approx_ftz(global_sum[1])
 
     # Stage [valid_hpb, d_v] BF16 into dead kv_fp8 SMEM (16 KiB max).
-    for vc in cutlass.range_constexpr(n_v_chunks):
-        for nt in cutlass.range_constexpr(nt_per_warp_xv):
-            at = vc * nt_per_warp_xv + nt
-            if cutlass.const_expr(contiguous_warp_dims):
-                d0 = (
-                    Int32(vc) * Int32(v_chunk)
-                    + (warp_id * Int32(nt_per_warp_xv) + Int32(nt)) * Int32(8)
-                    + tid * Int32(2)
-                )
-            else:
-                d0 = (
-                    Int32(vc) * Int32(v_chunk)
-                    + (Int32(nt) * Int32(n_warps) + warp_id) * Int32(8)
-                    + tid * Int32(2)
-                )
-            if lo_valid:
-                st_shared_bf16x2_from_f32(
-                    staging_base_addr + (gid * Int32(d_v) + d0) * Int32(2),
-                    acc_nope[at][0] * inv_g0,
-                    acc_nope[at][1] * inv_g0,
-                )
-            if cutlass.const_expr(valid_hpb > 8):
-                if hi_valid:
-                    st_shared_bf16x2_from_f32(
-                        staging_base_addr
-                        + ((gid + Int32(8)) * Int32(d_v) + d0) * Int32(2),
-                        acc_nope[at][2] * inv_g1,
-                        acc_nope[at][3] * inv_g1,
-                    )
-    if cutlass.const_expr(v_has_rope):
-        rope_tiles_per_warp = d_rope // (n_warps * 8)
-        for nt in cutlass.range_constexpr(rope_tiles_per_warp):
-            r = nt * 4
-            rd0 = (
-                Int32(d_nope)
-                + (Int32(nt) * Int32(n_warps) + warp_id) * Int32(8)
-                + tid * Int32(2)
-            )
-            if lo_valid:
-                st_shared_bf16x2_from_f32(
-                    staging_base_addr + (gid * Int32(d_v) + rd0) * Int32(2),
-                    acc_rope[r + 0] * inv_g0,
-                    acc_rope[r + 1] * inv_g0,
-                )
-            if cutlass.const_expr(valid_hpb > 8):
-                if hi_valid:
-                    st_shared_bf16x2_from_f32(
-                        staging_base_addr
-                        + ((gid + Int32(8)) * Int32(d_v) + rd0) * Int32(2),
-                        acc_rope[r + 2] * inv_g1,
-                        acc_rope[r + 3] * inv_g1,
-                    )
+    s7_stage_bf16_smem(
+        acc_nope,
+        acc_rope,
+        inv_g0,
+        inv_g1,
+        warp_id,
+        lane,
+        staging_base_addr,
+        n_v_chunks=n_v_chunks,
+        v_chunk=v_chunk,
+        d_nope=d_nope,
+        d_v=d_v,
+        n_warps=n_warps,
+        valid_hpb=valid_hpb,
+        nt_per_warp_xv=nt_per_warp_xv,
+        v_has_rope=v_has_rope,
+        rope_tiles_per_warp=d_rope // (n_warps * 8),
+        streaming_output=True,
+        bf16x2_rope=True,
+        contiguous_warp_dims=contiguous_warp_dims,
+    )
 
     if cutlass.const_expr(load_cos_sin):
         tid_flat = warp_id * Int32(32) + lane
@@ -3067,42 +3016,18 @@ def s7_epilogue_mxfp8_wo(
                         packed_sf,
                     )
 
-    # Base-2 LSE writeback (identical to s7_epilogue).
-    if warp_id == Int32(0) and tid == Int32(0):
-        lse0 = Float32(float("-inf"))
-        lse1 = Float32(float("-inf"))
-        if global_sum[0] != Float32(0.0):
-            lse0 = _log2_approx_ftz_f32(global_sum[0]) + global_max[0]
-        if global_sum[1] != Float32(0.0):
-            lse1 = _log2_approx_ftz_f32(global_sum[1]) + global_max[1]
-        if cutlass.const_expr(has_attn_sink):
-            if lo_valid:
-                sink0 = Float32(attn_sink[head_base + gid]) * Float32(LOG2_E)
-                if lse0 != Float32(float("-inf")):
-                    m0 = fmax_f32(lse0, sink0)
-                    lse0 = m0 + _log2_approx_ftz_f32(
-                        Float32(1.0) + _exp2_approx_ftz_f32(fmin_f32(lse0, sink0) - m0)
-                    )
-                else:
-                    lse0 = sink0
-            if cutlass.const_expr(valid_hpb > 8):
-                if hi_valid:
-                    sink1 = Float32(attn_sink[head_base + gid + Int32(8)]) * Float32(
-                        LOG2_E
-                    )
-                    if lse1 != Float32(float("-inf")):
-                        m1 = fmax_f32(lse1, sink1)
-                        lse1 = m1 + _log2_approx_ftz_f32(
-                            Float32(1.0)
-                            + _exp2_approx_ftz_f32(fmin_f32(lse1, sink1) - m1)
-                        )
-                    else:
-                        lse1 = sink1
-        if lo_valid:
-            out_lse[gid] = lse0
-        if cutlass.const_expr(valid_hpb > 8):
-            if hi_valid:
-                out_lse[gid + Int32(8)] = lse1
+    # Base-2 LSE writeback (shared with s7_epilogue).
+    s7_write_base2_lse(
+        global_max,
+        global_sum,
+        out_lse,
+        warp_id,
+        lane,
+        valid_hpb=valid_hpb,
+        use_attn_sink=has_attn_sink,
+        attn_sink=attn_sink,
+        head_base=head_base,
+    )
 
 
 @cute.jit
@@ -6089,9 +6014,14 @@ class UnifiedPrefillMGKernel:
         self.q_stride_head = int(q_stride[1])
         self.q_stride_dim = int(q_stride[2])
         self.indices_stride_row = int(indices_stride0)
-        self.output_stride_row = int(output_stride[0])
-        self.output_stride_head = int(output_stride[1])
-        self.output_stride_dim = int(output_stride[2])
+        if output_stride is None:
+            self.output_stride_row = 0
+            self.output_stride_head = 0
+            self.output_stride_dim = 0
+        else:
+            self.output_stride_row = int(output_stride[0])
+            self.output_stride_head = int(output_stride[1])
+            self.output_stride_dim = int(output_stride[2])
         self.out_lse_stride_row = int(out_lse_stride[0])
         self.out_lse_stride_head = int(out_lse_stride[1])
         self.has_sink = bool(has_sink)
@@ -6161,6 +6091,7 @@ class UnifiedPrefillMGKernel:
             and not self.row_xor
             and self.head_offset == 0
             and not self.pack_hilo_rows
+            and not self.fuse_mxfp8_wo
         )
 
     @cute.jit
@@ -9110,17 +9041,66 @@ class UnifiedPrefillMGKernel:
                     )
 
 
+def _require_mxfp8_buffer_aligned(
+    name: str, tensor: torch.Tensor, align: int = 4
+) -> None:
+    if (
+        tensor.device.type != "meta"
+        and not hasattr(tensor, "fake_mode")
+        and int(tensor.data_ptr()) % align != 0
+    ):
+        raise ValueError(
+            f"{name} base pointer must be {align}-byte aligned for st_global_u32"
+        )
+
+
 def _extract_mxfp8_wo_buffers(
     mxfp8_wo_out: object,
     *,
     num_tokens: int,
     total_heads: int,
+    device: torch.device,
     heads_per_group: int | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, int, int]:
     """Validate and zero-copy flatten MXFP8Rows bases for fused MLA->MXFP8 WO output."""
-    values = mxfp8_wo_out.values
-    scale_rows = mxfp8_wo_out.scale_rows
-    scale_mma = mxfp8_wo_out.scale_mma
+    values = getattr(mxfp8_wo_out, "values", None)
+    scale_rows = getattr(mxfp8_wo_out, "scale_rows", None)
+    scale_mma = getattr(mxfp8_wo_out, "scale_mma", None)
+    if (
+        not isinstance(values, torch.Tensor)
+        or not isinstance(scale_rows, torch.Tensor)
+        or not isinstance(scale_mma, torch.Tensor)
+    ):
+        raise ValueError(
+            "mxfp8_wo_out must provide tensor fields values, scale_rows, and scale_mma"
+        )
+    if (
+        values.device != device
+        or scale_rows.device != device
+        or scale_mma.device != device
+    ):
+        raise ValueError(
+            f"mxfp8_wo_out buffers must reside on q.device ({device}), got "
+            f"values={values.device}, scale_rows={scale_rows.device}, "
+            f"scale_mma={scale_mma.device}"
+        )
+    if values.dtype != torch.float8_e4m3fn:
+        raise ValueError(
+            f"mxfp8_wo_out.values must have dtype torch.float8_e4m3fn, got {values.dtype}"
+        )
+    if scale_rows.dtype not in (torch.float8_e8m0fnu, torch.uint8):
+        raise ValueError(
+            "mxfp8_wo_out.scale_rows must have dtype float8_e8m0fnu or uint8, "
+            f"got {scale_rows.dtype}"
+        )
+    if scale_mma.dtype not in (torch.float8_e8m0fnu, torch.uint8):
+        raise ValueError(
+            "mxfp8_wo_out.scale_mma must have dtype float8_e8m0fnu or uint8, "
+            f"got {scale_mma.dtype}"
+        )
+    _require_mxfp8_buffer_aligned("mxfp8_wo_out.values", values, 4)
+    _require_mxfp8_buffer_aligned("mxfp8_wo_out.scale_rows", scale_rows, 4)
+    _require_mxfp8_buffer_aligned("mxfp8_wo_out.scale_mma", scale_mma, 4)
     if values.ndim == 2:
         m, gw = int(values.shape[0]), int(values.shape[1])
         groups = 1
@@ -9164,16 +9144,17 @@ def _extract_mxfp8_wo_buffers(
             f"group_width={gw}, total_heads={total_heads}"
         )
     expected_sr_shape = (groups, num_tokens, gw // 32)
-    if (
-        scale_rows is None
-        or tuple(scale_rows.shape) != expected_sr_shape
-        or not scale_rows.is_contiguous()
-    ):
+    if tuple(scale_rows.shape) != expected_sr_shape or not scale_rows.is_contiguous():
         raise ValueError(
             f"mxfp8_wo_out.scale_rows must be contiguous {expected_sr_shape}, "
-            f"got {None if scale_rows is None else tuple(scale_rows.shape)}"
+            f"got {tuple(scale_rows.shape)}"
         )
     scale_rows_u8 = scale_rows.view(torch.uint8).reshape(-1)
+    if scale_mma.ndim != 6:
+        raise ValueError(
+            f"mxfp8_wo_out.scale_mma must be 6D, got {scale_mma.ndim}D "
+            f"with shape {tuple(scale_mma.shape)}"
+        )
     scale_phys_6d = scale_mma.permute(5, 2, 4, 0, 1, 3)
     m_tiles = (num_tokens + 127) // 128
     k_tiles = (gw // 32) // 4
@@ -9196,7 +9177,7 @@ def _sparse_mla_prefill_mg_flat_launch(
     topk_indices: torch.Tensor,
     topk_length: torch.Tensor,
     attn_sink_t: torch.Tensor,
-    output: torch.Tensor,
+    output: torch.Tensor | None,
     lse_out: torch.Tensor,
     extra_kv_flat: torch.Tensor,
     extra_indices_t: torch.Tensor,
@@ -9293,31 +9274,55 @@ def _sparse_mla_prefill_mg_flat_launch(
     positions_t = None
     cos_sin_flat = None
     if fuse_mxfp8_wo:
+        if output is not None:
+            raise ValueError(
+                "output and mxfp8_wo_out are mutually exclusive; pass output=None "
+                "when using fused MLA->MXFP8 WO output"
+            )
         if positions is None or cos_sin_cache is None:
             raise ValueError(
                 "fused MLA->MXFP8 WO output requires positions and cos_sin_cache"
+            )
+        if int(model_type) not in (int(ModelType.DSV4), int(ModelType.DSV41)):
+            raise ValueError(
+                "fused MLA->MXFP8 WO output requires ModelType.DSV4 or ModelType.DSV41, "
+                f"got model_type={int(model_type)}"
             )
         if int(traits.d_v) != 512:
             raise ValueError(
                 f"fused MLA->MXFP8 WO output requires d_v==512, got {int(traits.d_v)}"
             )
         if (
-            positions.ndim != 1
+            not isinstance(positions, torch.Tensor)
+            or positions.device != q.device
+            or positions.ndim != 1
             or not positions.is_contiguous()
             or positions.shape[0] < int(q.shape[0])
             or positions.dtype not in (torch.int32, torch.int64)
         ):
             raise ValueError(
-                "fused MLA->MXFP8 positions must be contiguous 1D int32/int64 with >= num_tokens entries"
+                "fused MLA->MXFP8 positions must be contiguous 1D int32/int64 on "
+                "q.device with >= num_tokens entries"
             )
         if (
-            cos_sin_cache.ndim != 2
+            not isinstance(cos_sin_cache, torch.Tensor)
+            or cos_sin_cache.device != q.device
+            or cos_sin_cache.ndim != 2
             or cos_sin_cache.shape[1] < 64
             or cos_sin_cache.stride(1) != 1
             or cos_sin_cache.dtype not in (torch.float32, torch.bfloat16)
         ):
             raise ValueError(
-                "fused MLA->MXFP8 cos_sin_cache must be 2D float32/bfloat16 with stride(1)==1 and cols>=64"
+                "fused MLA->MXFP8 cos_sin_cache must be 2D float32/bfloat16 on "
+                "q.device with stride(1)==1 and cols>=64"
+            )
+        cs_rows = int(cos_sin_cache.shape[0])
+        mxfp8_cs_stride = int(cos_sin_cache.stride(0))
+        if (cs_rows == 0 and int(q.shape[0]) > 0) or mxfp8_cs_stride < 64:
+            raise ValueError(
+                "fused MLA->MXFP8 cos_sin_cache requires rows>0 (when num_tokens>0) "
+                f"and stride(0)>=64, got shape={tuple(cos_sin_cache.shape)}, "
+                f"stride={tuple(cos_sin_cache.stride())}"
             )
         (
             mxfp8_values_u8,
@@ -9329,15 +9334,22 @@ def _sparse_mla_prefill_mg_flat_launch(
             mxfp8_wo_out,
             num_tokens=int(q.shape[0]),
             total_heads=total_heads,
+            device=q.device,
             heads_per_group=mxfp8_heads_per_group,
         )
         positions_t = positions
-        mxfp8_cs_stride = int(cos_sin_cache.stride(0))
+        flat_elems = (
+            0
+            if cs_rows == 0
+            else (cs_rows - 1) * mxfp8_cs_stride + int(cos_sin_cache.shape[1])
+        )
         cos_sin_flat = torch.as_strided(
             cos_sin_cache,
-            (int(cos_sin_cache.shape[0]) * mxfp8_cs_stride,),
+            (flat_elems,),
             (1,),
         )
+    elif output is None:
+        raise ValueError("output must not be None when mxfp8_wo_out is None")
     kernel = UnifiedPrefillMGKernel(
         traits,
         layout,
@@ -9347,7 +9359,7 @@ def _sparse_mla_prefill_mg_flat_launch(
         num_heads=total_heads,
         q_stride=tuple(q.stride()),
         indices_stride0=int(topk_indices.stride(0)),
-        output_stride=tuple(output.stride()),
+        output_stride=None if fuse_mxfp8_wo else tuple(output.stride()),
         out_lse_stride=tuple(lse_out.stride()),
         has_sink=bool(has_sink),
         topk=int(topk),
@@ -9387,7 +9399,7 @@ def _sparse_mla_prefill_mg_flat_launch(
         )
         mxfp8_tail = (
             _to_cute(positions_t, pos_cute_dtype, align=4, dynamic_layout=True),
-            _to_cute(cos_sin_flat, cs_cute_dtype, align=4),
+            _to_cute(cos_sin_flat, cs_cute_dtype, align=cos_sin_cache.element_size()),
             _to_cute(mxfp8_values_u8, cutlass.Uint8, align=4),
             _to_cute(mxfp8_scale_rows_u8, cutlass.Uint8, align=4),
             _to_cute(mxfp8_scale_phys_u8, cutlass.Uint8, align=4),
@@ -9465,15 +9477,20 @@ def _sparse_mla_prefill_mg_flat_launch(
         tensor_key(
             "topk_indices", topk_indices, dims=(DimKey.dynamic(), DimKey.bucket(topk))
         ),
-        tensor_key(
-            "output",
-            output,
-            dims=(DimKey.dynamic(), DimKey.exact(total_heads), DimKey.exact(512)),
-        ),
+    ]
+    if not fuse_mxfp8_wo:
+        spec_fields.append(
+            tensor_key(
+                "output",
+                output,
+                dims=(DimKey.dynamic(), DimKey.exact(total_heads), DimKey.exact(512)),
+            )
+        )
+    spec_fields.append(
         tensor_key(
             "out_lse", lse_out, dims=(DimKey.dynamic(), DimKey.exact(total_heads))
-        ),
-    ]
+        )
+    )
     if active_heads != total_heads or head_offset != 0:
         spec_fields.extend(
             [
@@ -9873,19 +9890,17 @@ def run_unified_prefill_mg(
     q = q.contiguous()
     topk_indices = topk_indices.contiguous()
     fuse_mxfp8_wo = mxfp8_wo_out is not None
-    if output is None:
-        if fuse_mxfp8_wo:
-            # Fused MXFP8 epilogue never touches the BF16 output tensor; reuse a
-            # zero-allocation placeholder view of q instead of allocating [M, H, D].
-            output = q.as_strided(
-                (1, 1, int(traits.d_v)), (int(traits.d_v), int(traits.d_v), 1)
-            )
-        else:
-            output = torch.empty(
-                (num_tokens, heads, int(traits.d_v)),
-                dtype=torch.bfloat16,
-                device=device,
-            )
+    if fuse_mxfp8_wo and output is not None:
+        raise ValueError(
+            "output and mxfp8_wo_out are mutually exclusive; pass output=None "
+            "when using fused MLA->MXFP8 WO output"
+        )
+    if output is None and not fuse_mxfp8_wo:
+        output = torch.empty(
+            (num_tokens, heads, int(traits.d_v)),
+            dtype=torch.bfloat16,
+            device=device,
+        )
     if lse_out is None:
         lse_out = torch.empty((num_tokens, heads), dtype=torch.float32, device=device)
 

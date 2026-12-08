@@ -1046,16 +1046,36 @@ class _PreparedWO:
         return_3d: bool = False,
         stream=None,
     ):
-        """Run WO_a + WO_b directly from prequantized MXFP8Rows (e.g. fused MLA epilogue)."""
+        """Run WO_a + WO_b directly from prequantized MXFP8Rows (e.g. fused MLA epilogue).
+
+        Caller owns ``weights`` and ``scratch`` matching this prepared ``plan``.
+        """
         if self.a16_wo_a is not None:
             raise ValueError(
                 "run_prequantized requires an MXFP8-input WO plan (not A16)"
             )
         if return_3d != self.query.return_3d:
             raise ValueError("WO output form differs from declaration")
-        tokens = int(x_q.values.shape[0])
+        values = x_q.values
+        if values.ndim not in (2, 3):
+            raise ValueError(
+                f"WO prequantized x_q.values must be 2D or 3D, got shape {tuple(values.shape)}"
+            )
+        tokens = int(values.shape[0])
+        expected_shapes = (
+            ((tokens, self.query.group_width), (tokens, self.query.group_width, 1))
+            if self.query.groups == 1
+            else ((tokens, self.query.group_width, self.query.groups),)
+        )
+        if tuple(values.shape) not in expected_shapes:
+            raise ValueError(
+                f"WO prequantized x_q.values shape {tuple(values.shape)} does not match "
+                f"plan (tokens={tokens}, group_width={self.query.group_width}, "
+                f"groups={self.query.groups})"
+            )
         self._check_tokens(tokens)
         self._check_weights(weights)
+        self._scratch_state._check_live_capacity(tokens=tokens, weights=weights)
         views = self._scratch_state._views_from_scratch(
             scratch=scratch, tokens=tokens, out=out
         )

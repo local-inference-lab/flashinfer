@@ -293,13 +293,15 @@ def run_unified_prefill(
     q = q.contiguous()
     topk_indices = topk_indices.contiguous()
     fuse_mxfp8_wo = mxfp8_wo_out is not None
-    if output is None:
-        if fuse_mxfp8_wo:
-            output = q.as_strided((1, 1, d_v), (d_v, d_v, 1))
-        else:
-            output = torch.empty(
-                (num_tokens, heads, d_v), dtype=torch.bfloat16, device=device
-            )
+    if fuse_mxfp8_wo and output is not None:
+        raise ValueError(
+            "output and mxfp8_wo_out are mutually exclusive; pass output=None "
+            "when using fused MLA->MXFP8 WO output"
+        )
+    if output is None and not fuse_mxfp8_wo:
+        output = torch.empty(
+            (num_tokens, heads, d_v), dtype=torch.bfloat16, device=device
+        )
     if lse_out is None:
         lse_out = torch.empty((num_tokens, heads), dtype=torch.float32, device=device)
 

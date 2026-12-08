@@ -962,3 +962,34 @@ def test_wo_projection_run_prequantized_matches_inv_rope_and_cuda_graph() -> Non
             assert torch.equal(graphed_out, expected)
         finally:
             graph.reset()
+
+        # Verify upfront shape and weight-geometry validation on run_prequantized.
+        from types import SimpleNamespace
+
+        wrong_factor_xq = SimpleNamespace(
+            values=binding_skip.x_q.values.reshape(
+                m_rows, group_width // 2, groups * 2
+            ),
+            scale_rows=binding_skip.x_q.scale_rows,
+            scale_mma=binding_skip.x_q.scale_mma,
+        )
+        with pytest.raises(ValueError, match="x_q.values shape"):
+            wo.run_prequantized(
+                x_q=wrong_factor_xq,
+                weights=weights,
+                scratch=scratch_preq,
+                plan=plan,
+                out=out_preq,
+            )
+        wrong_weights = quantize_wo_projection_weights_mxfp8_torch(
+            wo_a[:, : rank // 2, :].contiguous(),
+            wo_b[:, : groups * (rank // 2)].contiguous(),
+        )
+        with pytest.raises(ValueError, match="scratch caps"):
+            wo.run_prequantized(
+                x_q=binding_skip.x_q,
+                weights=wrong_weights,
+                scratch=scratch_preq,
+                plan=plan,
+                out=out_preq,
+            )
