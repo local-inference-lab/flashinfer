@@ -30,6 +30,11 @@ from b12x.comm.pcie.pcie_dma import (
     _A2A_DATA_FLAG_BASE,
     _A2A_DONE_FLAG_BASE,
     _A2A_READY_FLAG_BASE,
+    _AG_PL_BARRIER_SLOT,
+    _AG_PL_DONE0_SLOT,
+    _AG_PL_DONE1_SLOT,
+    _AG_PL_P0_SLOT,
+    _AG_PL_P1_SLOT,
 )
 from b12x.preparation import FrozenMapping, Plan, PreparationSession
 
@@ -239,10 +244,17 @@ def test_all_to_all_flag_slots_disjoint_from_ring_and_prime() -> None:
     }
     a2a_ready = {_A2A_READY_FLAG_BASE + step for step in range(max_steps)}
     a2a_done = {_A2A_DONE_FLAG_BASE + step for step in range(max_steps)}
+    ag_pl = {
+        _AG_PL_P0_SLOT,
+        _AG_PL_P1_SLOT,
+        _AG_PL_BARRIER_SLOT,
+        _AG_PL_DONE0_SLOT,
+        _AG_PL_DONE1_SLOT,
+    }
     ring_done = {FLAG_SLOTS - 2}
     prime_slot = {FLAG_SLOTS - 1}
 
-    groups = (ring_data, a2a_data, a2a_ready, a2a_done, ring_done, prime_slot)
+    groups = (ring_data, a2a_data, ag_pl, a2a_ready, a2a_done, ring_done, prime_slot)
     all_slots = set().union(*groups)
     assert len(all_slots) == sum(len(g) for g in groups)
     assert max(all_slots) < FLAG_SLOTS
@@ -281,6 +293,9 @@ class _RecordedDmaKernels:
 
     def dma_copy(self, dst: int, src: int, nbytes: int) -> None:
         self._ops.append(("copy", self._current_stream().name, dst, src, nbytes))
+
+    def dma_sm_copy(self, dst: int, src: int, nbytes: int) -> None:
+        self._ops.append(("sm_copy", self._current_stream().name, dst, src, nbytes))
 
     def dma_set_flag(self, flag_ptr: int, counter_ptr: int) -> None:
         self._ops.append(
@@ -412,7 +427,9 @@ def _execute_simulated_all_to_all(
                 idx += 1
             if not in_place:
                 op, stream_name, dst, src, nbytes = ops[idx]
-                assert op == "copy" and stream_name == "main" and nbytes == slice_bytes
+                assert (
+                    op == "sm_copy" and stream_name == "main" and nbytes == slice_bytes
+                )
                 ctypes.memmove(dst, src, nbytes)
                 idx += 1
 
@@ -472,7 +489,7 @@ def _execute_simulated_all_to_all(
                 w_op, w_stream, flag_ptr, counter_ptr = ops[k]
                 c_op, c_stream, dst, src, nbytes = ops[k + 1]
                 assert w_op == "wait_flag" and w_stream == "main"
-                assert c_op == "copy" and c_stream == "main"
+                assert c_op == "sm_copy" and c_stream == "main"
                 _run_u32_wait(flag_ptr, counter_ptr)
                 ctypes.memmove(dst, src, nbytes)
 
