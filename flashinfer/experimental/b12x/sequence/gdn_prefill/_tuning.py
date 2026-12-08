@@ -112,7 +112,7 @@ class GdnPrefillConfig(PrefillConfig):
 
 
 def _window_bytes_budget(device) -> int:
-    if device is not None and getattr(device, "compute_capability", None) == (12, 1):
+    if device is not None and device.compute_capability == (12, 1):
         # GB10 (SM121) has a 24 MiB L2 cache; keep two pipeline windows (~18 MiB) L2-resident.
         return 9 << 20
     return WINDOW_BYTES_BUDGET

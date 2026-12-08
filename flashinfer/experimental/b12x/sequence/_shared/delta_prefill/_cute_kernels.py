@@ -2872,6 +2872,15 @@ def _side_resources(device: torch.device | str, windows: int) -> _SideResources:
     return resources
 
 
+def _validate_side_resources(
+    resources: _SideResources, launched: int, *, require_output_events: bool
+) -> None:
+    if len(resources.events) < 2 * launched + 1:
+        raise ValueError("prepared prefill event capacity is insufficient")
+    if require_output_events and len(resources.out_events) < launched:
+        raise ValueError("prepared prefill output event capacity is insufficient")
+
+
 def run_prefill(
     binding: Binding,
     *,
@@ -2894,10 +2903,11 @@ def run_prefill(
     dependencies.
 
     When ``programs`` are compiled with ``ring_qkv=True``, ``q``, ``k``, and
-    ``v`` are ring-indexed across ``2 * window_tiles * 16`` rows while
-    ``raw_g`` (``a``) and ``raw_beta`` (``b``) remain linearly indexed
-    ``[>= token_capacity, heads]``. When ``ring_out=True``, ``output`` is
-    ring-indexed across ``2 * window_tiles * 16`` rows. If ``resources`` is
+    ``v`` are ring-indexed across ``min(2, max_windows) * window_tiles * 16``
+    rows (or ``2 * window_tiles * 16`` rows) while ``raw_g`` (``a``) and
+    ``raw_beta`` (``b``) remain linearly indexed ``[>= token_capacity, heads]``.
+    When ``ring_out=True``, ``output`` is ring-indexed across
+    ``min(2, max_windows) * window_tiles * 16`` rows. If ``resources`` is
     omitted, prewarmed per-device resources are resolved automatically.
     """
     device = binding.output.device
@@ -2906,21 +2916,17 @@ def run_prefill(
     if launched < 1 or launched > plan.max_windows:
         raise ValueError(f"windows must be in 1..{plan.max_windows}, got {launched}")
     if resources is not None:
-        if len(resources.events) < 2 * launched + 1:
-            raise ValueError("prepared prefill event capacity is insufficient")
-        if on_window_output is not None and len(resources.out_events) < launched:
-            raise ValueError("prepared prefill output event capacity is insufficient")
+        _validate_side_resources(
+            resources, launched, require_output_events=on_window_output is not None
+        )
     prologue, prepare, recurrence = programs
     gate_scale = float(lower_bound) * _LOG2E
     with torch.cuda.device(device):
         if resources is None:
             resources = _side_resources(device, launched)
-            if len(resources.events) < 2 * launched + 1:
-                raise ValueError("prepared prefill event capacity is insufficient")
-            if on_window_output is not None and len(resources.out_events) < launched:
-                raise ValueError(
-                    "prepared prefill output event capacity is insufficient"
-                )
+            _validate_side_resources(
+                resources, launched, require_output_events=on_window_output is not None
+            )
         main = torch.cuda.current_stream(device)
         side = resources.stream
         fork = resources.events[2 * launched]
@@ -2961,9 +2967,10 @@ def compile_binding(
     """Return all stage programs without creating pipeline resources or launching.
 
     With ``ring_qkv=True`` (GDN only), ``q``, ``k``, and ``v`` are ring-indexed
-    over ``2 * window_tiles * 16`` rows while ``raw_g`` and ``raw_beta`` remain
-    linearly indexed ``[>= token_capacity, heads]``. With ``ring_out=True``,
-    ``output`` is ring-indexed over ``2 * window_tiles * 16`` rows.
+    over ``min(2, max_windows) * window_tiles * 16`` rows while ``raw_g`` and
+    ``raw_beta`` remain linearly indexed ``[>= token_capacity, heads]``. With
+    ``ring_out=True``, ``output`` is ring-indexed over
+    ``min(2, max_windows) * window_tiles * 16`` rows.
     """
     with torch.cuda.device(binding.output.device):
         if torch.cuda.is_current_stream_capturing():
