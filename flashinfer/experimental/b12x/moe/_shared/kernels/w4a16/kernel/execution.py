@@ -27,6 +27,7 @@ from b12x.moe._shared.kernels.w4a16.kernel.activation_launch import (
 )
 from b12x.moe._shared.kernels.w4a16.kernel.buffers import _get_c_tmp
 from b12x.moe._shared.kernels.w4a16.kernel.config import (
+    _COMPACT_BLOCK_LAYOUTS,
     _ALLOWED_ROUTED_SIZES,
     _DEFAULT_MAX_SHARED_MEM,
     _FP32_TOPK_WEIGHTS,
@@ -1040,6 +1041,7 @@ def run_w4a16_moe(
     preplanned_prefill_fused_sum = bool(
         getattr(fused_launch, "prefill_fused_sum_fp32", False)
     )
+    preplanned_split_fused_sum = bool(getattr(fused_launch, "split_fused_sum", False))
     prefer_tc_decode = route_mode == "direct" or (
         route_mode == "auto"
         and _w4a16_tc_decode_preferred(
@@ -1053,8 +1055,11 @@ def run_w4a16_moe(
         (not collect_activation_amax)
         and route_mode != "packed"
         and (fused_launch is None or preplanned_tc_decode)
-        and weight_layout in {"packed", "iq2_xs", "iq2_xxs", "q8_0"}
-        and (is_gated or (weight_layout in BLOCK_CODECS and activation == "relu2"))
+        and weight_layout in {"packed", "iq2_xs", "iq2_xxs", "q8_0", "nrv1", "nrv2"}
+        and (
+            is_gated
+            or (weight_layout in _COMPACT_BLOCK_LAYOUTS and activation == "relu2")
+        )
         and element_dtype == "bf16"
         and topk_ids.dtype in (torch.int32, torch.int64)
         and topk_ids.is_cuda
@@ -1074,9 +1079,14 @@ def run_w4a16_moe(
     direct_m_cap = (
         _W4A16_SMALL_M_DIRECT_MAX_M if mapped_direct else _MAX_DIRECT_TOPK_ROUTE_M
     )
-    direct_layout_ok = weight_layout in {"packed", "iq2_xs", "iq2_xxs", "q8_0"} or (
-        mapped_direct and full_rotation and weight_layout == "trellis_t256"
-    )
+    direct_layout_ok = weight_layout in {
+        "packed",
+        "iq2_xs",
+        "iq2_xxs",
+        "q8_0",
+        "nrv1",
+        "nrv2",
+    } or (mapped_direct and full_rotation and weight_layout == "trellis_t256")
     direct_topk_eligible = (
         (not collect_activation_amax)
         and route_mode != "packed"
@@ -1126,7 +1136,22 @@ def run_w4a16_moe(
         collect_activation_amax=collect_activation_amax,
         enabled=prefill_fused_sum_requested,
     )
-    use_fused_topk_sum = bool(use_tc_decode or use_prefill_fused_sum)
+    use_split_fused_sum = bool(
+        preplanned_split_fused_sum
+        and expert_map is None
+        and output_expert_map is None
+        and not full_rotation
+        and not collect_activation_amax
+        and not use_tc_decode
+        and not use_prefill_fused_sum
+    )
+    if preplanned_split_fused_sum and not use_split_fused_sum:
+        raise RuntimeError(
+            "preplanned split_fused_sum launch requires unmapped packed execution without rotation or amax"
+        )
+    use_fused_topk_sum = bool(
+        use_tc_decode or use_prefill_fused_sum or use_split_fused_sum
+    )
 
     if use_prefill_fused_sum:
         required_accum_elements = (
@@ -1441,7 +1466,7 @@ def run_w4a16_moe(
         )
     fc1_store_cols = (
         max(fc1_cols, hidden_size)
-        if use_tc_decode and weight_layout in BLOCK_CODECS
+        if use_tc_decode and weight_layout in _COMPACT_BLOCK_LAYOUTS
         else fc1_cols
     )
     fc1_out = intermediate_cache13_flat[: capacity_routed_rows * fc1_store_cols]
@@ -1449,7 +1474,7 @@ def run_w4a16_moe(
     if use_prefill_fused_sum:
         assert prefill_sum_accum is not None
         fc2_out = prefill_sum_accum[: capacity_m * hidden_size]
-    elif use_tc_decode:
+    elif use_tc_decode or use_split_fused_sum:
         # The fused kernel owns per-token reduction and output initialization.
         fc2_out = output.view(-1)
     else:
@@ -1485,12 +1510,12 @@ def run_w4a16_moe(
     w13_scale_or_pair_modes = (
         fc1_trellis_pair_modes
         if fc1_trellis_pair_kind in {"PDYNAMIC", "P33_P43"}
-        else prepared.w13_scale.view(torch.uint8).view(torch.int32).view(-1)
+        else prepared.w13_scale.view(torch.uint8).view(-1).view(torch.int32)
     )
     w2_scale_or_pair_modes = (
         fc2_trellis_pair_modes
         if fc2_trellis_pair_kind in {"PDYNAMIC", "P33_P43"}
-        else prepared.w2_scale.view(torch.uint8).view(torch.int32).view(-1)
+        else prepared.w2_scale.view(torch.uint8).view(-1).view(torch.int32)
     )
     assert w13_scale_or_pair_modes is not None
     assert w2_scale_or_pair_modes is not None
@@ -1585,7 +1610,8 @@ def run_w4a16_moe(
     elif (
         fused_launch is not None
         or _intermediate_rotation
-        or weight_layout in {"trellis_t256", "iq2_xs", "iq2_xxs", "q8_0"}
+        or weight_layout
+        in {"trellis_t256", "iq2_xs", "iq2_xxs", "q8_0", "nrv1", "nrv2"}
         or (mapped_direct and use_direct_topk_routes)
         or use_prefill_fused_sum
     ):
@@ -1732,7 +1758,7 @@ def run_w4a16_moe(
         assert prefill_sum_accum is not None
         output.copy_(prefill_sum_accum[: m * hidden_size].view(m, hidden_size))
         return output
-    if use_tc_decode:
+    if use_tc_decode or use_split_fused_sum:
         # FC2 already wrote the top-k-summed result into `output`.
         return output
 

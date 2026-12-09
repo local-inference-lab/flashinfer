@@ -80,12 +80,14 @@ class W4A16FusedMoeCompileResult:
     max_m_blocks: int
     blocks_per_sm: int
     weight_layout: str = "packed"
+    nrv2_native_bf16_cvt: bool = False
     w13_layout: str = "w13"
     direct_topk_routes: bool = False
     use_expert_map: bool = False
     scale_format: str = "e4m3_k16"
     tc_decode_fused_sum: bool = False
     prefill_fused_sum_fp32: bool = False
+    split_fused_sum: bool = False
     collect_activation_amax: bool = False
     schedule_whole_tiles: bool = False
     intermediate_rotation: bool = False
@@ -105,6 +107,8 @@ class W4A16FusedMoeCompileResult:
     reserve_sms: int = 0
     # The kernel decodes compressed CSF scale planes inline.
     csf_inline_scales: bool = False
+    fc1_pipeline_stages: int = -1
+    fc2_pipeline_stages: int = -1
 
 
 @dataclass(frozen=True)

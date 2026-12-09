@@ -780,3 +780,187 @@ def test_w4a16_fused_launch_records_inline_csf_scales(monkeypatch, inline):
         csf_inline_scales=inline,
     )
     assert launch.csf_inline_scales is inline
+
+
+def test_bolt_relu2_direct_requires_explicit_supported_plan(monkeypatch):
+    from b12x.moe.fused_moe import _impl
+
+    monkeypatch.delenv("B12X_DYNAMIC_TILE_MN", raising=False)
+    monkeypatch.setenv("B12X_DYNAMIC_WORK_SOURCE", "materialized_queue")
+    query = dict(
+        quant_mode="nvfp4",
+        activation="relu2",
+        routed_rows=9,
+        num_experts=240,
+        n=2048,
+        deterministic_output=False,
+        planned_tile_m=16,
+    )
+    assert not _impl._dynamic_direct_routing_candidate(**query)
+    assert not _impl._dynamic_direct_routing_selected(route_mode="grouped", **query)
+    assert _impl._dynamic_direct_routing_selected(route_mode="direct", **query)
+    for change in (
+        {"routed_rows": 18},
+        {"num_experts": 2},
+        {"n": 1024},
+        {"planned_tile_m": 32},
+        {"deterministic_output": True},
+    ):
+        with pytest.raises(RuntimeError, match="unsupported"):
+            _impl._dynamic_direct_routing_selected(
+                route_mode="direct", **{**query, **change}
+            )
+    monkeypatch.setenv("B12X_DYNAMIC_WORK_SOURCE", "ready_queue")
+    with pytest.raises(RuntimeError, match="unsupported"):
+        _impl._dynamic_direct_routing_selected(route_mode="direct", **query)
+    monkeypatch.setenv("B12X_DYNAMIC_WORK_SOURCE", "materialized_queue")
+    monkeypatch.setenv("B12X_DYNAMIC_TILE_MN", "32x128")
+    with pytest.raises(RuntimeError, match="unsupported"):
+        _impl._dynamic_direct_routing_selected(route_mode="direct", **query)
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"num_tokens": 3, "top_k": 3},
+        {"num_tokens": 9, "top_k": 1},
+        {"hidden_size": 2048},
+        {"source_format": "fp4_e8m0_k32"},
+    ],
+)
+def test_relu2_direct_query_rejects_unvalidated_scope(change):
+    from b12x.moe.fused_moe._tuning import MoeDecodeConfig, validate_moe_decode_config
+
+    query = SimpleNamespace(
+        **{
+            "activation": "relu2",
+            "quant_mode": "nvfp4",
+            "source_format": "nrv2",
+            "io_dtype": "bfloat16",
+            "num_tokens": 1,
+            "top_k": 9,
+            "routed_rows": 9,
+            "num_experts": 240,
+            "hidden_size": 1024,
+            "intermediate_size": 2048,
+            "deterministic_output": False,
+            "output_layout": "token",
+            "split_fc1_scales": False,
+            **change,
+        }
+    )
+    config = MoeDecodeConfig(
+        backend="dynamic",
+        route_planner="internal",
+        max_active_clusters=None,
+        dynamic_tile_m=16,
+        dynamic_route_mode="direct",
+        nvfp4_share_input=True,
+    )
+    with pytest.raises(ValueError, match="requires Bolt M1"):
+        validate_moe_decode_config(query, config, None)
+
+
+@pytest.mark.parametrize(
+    "tokens,topk,hidden", [(3, 3, 1024), (9, 1, 1024), (1, 9, 2048)]
+)
+def test_legacy_explicit_relu2_direct_validates_full_query(
+    monkeypatch, tokens, topk, hidden
+):
+    from b12x.moe import fused_moe as moe
+    from b12x.moe.fused_moe import _impl
+
+    weight_plan = moe.plan_weights(
+        quant_modes=("nvfp4",),
+        source_format="nrv2",
+        activation="relu2",
+        params_dtype=torch.bfloat16,
+        num_experts=240,
+        hidden_size=hidden,
+        intermediate_size=2048,
+        nrv2_group_size=128,
+    )
+    config = moe.MoeDecodeConfig(
+        backend="dynamic",
+        route_planner="internal",
+        max_active_clusters=None,
+        dynamic_tile_m=16,
+        dynamic_route_mode="direct",
+        nvfp4_share_input=True,
+    )
+
+    def unexpected_lowering(**kwargs):
+        pytest.fail("Invalid legacy direct query reached execution lowering")
+
+    monkeypatch.setattr(_impl, "plan_tp_moe_execution", unexpected_lowering)
+    with pytest.raises(ValueError, match="requires Bolt M1"):
+        moe.plan_execution(
+            num_tokens=tokens,
+            num_topk=topk,
+            device="cpu",
+            weight_plan=weight_plan,
+            quant_mode="nvfp4",
+            decode_config=config,
+            deterministic_output=False,
+        )
+
+
+def test_bolt_direct_candidate_shapes_share_one_scope(monkeypatch):
+    from b12x.moe.fused_moe import _impl
+    from b12x.moe.fused_moe._tuning import (
+        MoeDecodeConfig,
+        _NRV2_M1_DIRECT_SHAPES,
+        _validate_relu2_direct_scope,
+    )
+
+    monkeypatch.delenv("B12X_DYNAMIC_TILE_MN", raising=False)
+    monkeypatch.setenv("B12X_DYNAMIC_WORK_SOURCE", "materialized_queue")
+    config = MoeDecodeConfig(
+        backend="dynamic",
+        route_planner="internal",
+        max_active_clusters=None,
+        dynamic_tile_m=16,
+        dynamic_route_mode="direct",
+        nvfp4_share_input=True,
+    )
+    for experts, intermediate in _NRV2_M1_DIRECT_SHAPES:
+        query = SimpleNamespace(
+            activation="relu2",
+            quant_mode="nvfp4",
+            source_format="nrv2",
+            io_dtype="bfloat16",
+            num_tokens=1,
+            top_k=9,
+            routed_rows=9,
+            num_experts=experts,
+            hidden_size=1024,
+            intermediate_size=intermediate,
+            deterministic_output=False,
+        )
+        _validate_relu2_direct_scope(query, config)
+        query.source_format = "modelopt_nvfp4"
+        _validate_relu2_direct_scope(query, config)
+        args = dict(
+            quant_mode="nvfp4",
+            activation="relu2",
+            routed_rows=9,
+            num_experts=experts,
+            n=intermediate,
+            deterministic_output=False,
+            planned_tile_m=16,
+        )
+        assert not _impl._dynamic_direct_routing_candidate(**args)
+        assert _impl._dynamic_direct_routing_selected(route_mode="direct", **args)
+    for experts, intermediate in ((304, 1536), (496, 2304), (240, 2560)):
+        query.num_experts, query.intermediate_size = experts, intermediate
+        with pytest.raises(ValueError, match="requires Bolt M1"):
+            _validate_relu2_direct_scope(query, config)
+        with pytest.raises(RuntimeError, match="unsupported"):
+            _impl._dynamic_direct_routing_selected(
+                route_mode="direct",
+                **{
+                    **args,
+                    "num_experts": experts,
+                    "n": intermediate,
+                },
+            )

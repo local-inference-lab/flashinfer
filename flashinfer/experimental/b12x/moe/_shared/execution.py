@@ -58,6 +58,8 @@ class OperandEncoding(_StringEnum):
     IQ2_XS = "iq2_xs"
     IQ2_XXS = "iq2_xxs"
     Q8_0 = "q8_0"
+    NRV1 = "nrv1"
+    NRV2 = "nrv2"
     MXFP8_E4M3 = "mxfp8_e4m3"
 
 
@@ -66,6 +68,11 @@ class ScaleEncoding(_StringEnum):
     IQ2_XS = "iq2_xs"
     IQ2_XXS = "iq2_xxs"
     Q8_0 = "q8_0"
+    NRV1_G128 = "nrv1_g128"
+    NRV2_G16 = "nrv2_g16"
+    NRV2_G32 = "nrv2_g32"
+    NRV2_G64 = "nrv2_g64"
+    NRV2_G128 = "nrv2_g128"
     E4M3_K32 = "e4m3_k32"
     E8M0_K32 = "e8m0_k32"
     E8M0_K32_X_E4M3_K16_RESIDUAL = "e8m0_k32_x_e4m3_k16_residual"
@@ -123,6 +130,8 @@ class PreparedWeightLayout(_StringEnum):
     IQ2_XS_COMPACT = "iq2_xs_compact"
     IQ2_XXS_COMPACT = "iq2_xxs_compact"
     Q8_0_COMPACT = "q8_0_compact"
+    NRV1_COMPACT = "nrv1_compact"
+    NRV2_COMPACT = "nrv2_compact"
     MMA_VIEW = "mma_view"
     MMA_PACKED = "mma_packed"
     QMMA_REPACKED = "qmma_repacked"
@@ -147,6 +156,8 @@ class WeightPreparationTransform(_StringEnum):
     W4A16_IQ2_XS = "w4a16_iq2_xs"
     W4A16_IQ2_XXS = "w4a16_iq2_xxs"
     W4A16_Q8_0 = "w4a16_q8_0"
+    W4A16_NRV1 = "w4a16_nrv1"
+    W4A16_NRV2 = "w4a16_nrv2"
     W4A8_QMMA = "w4a8_qmma"
     W4A8_TRELLIS = "w4a8_trellis"
     W6A8_MXFP6 = "w6a8_mxfp6"
@@ -189,6 +200,8 @@ _SOURCE_FORMATS = {
     "iq2_xs",
     "iq2_xxs",
     "q8_0",
+    "nrv1",
+    "nrv2",
     "exl3",
 }
 # ``trellismx`` is a trellis container like ``b12x_trellis``/``exl3``, but its
@@ -196,7 +209,7 @@ _SOURCE_FORMATS = {
 # the W4A8 trellis recipe.
 _TRELLIS_SOURCE_FORMATS = frozenset({"b12x_trellis", "exl3", "trellismx"})
 _SOURCES_BY_QUANT_MODE = {
-    "nvfp4": frozenset({"modelopt_nvfp4"}),
+    "nvfp4": frozenset({"modelopt_nvfp4", "nrv2"}),
     "w4a8_nvfp4": frozenset({"modelopt_nvfp4"}),
     "w4a8_mx": frozenset({"fp4_e8m0_k32", "exl3", "trellismx"}),
     # The packed MX-FP6 source is exclusive to the w6a8_mx recipe.
@@ -209,6 +222,8 @@ _SOURCES_BY_QUANT_MODE = {
             "iq2_xs",
             "iq2_xxs",
             "q8_0",
+            "nrv1",
+            "nrv2",
             "exl3",
         }
     ),
@@ -581,7 +596,7 @@ class MoEWeightPreparationPlan:
     def w4a16_weight_layout(self) -> str | None:
         if any(
             WeightPreparationTransform("w4a16_" + codec) in self.transforms
-            for codec in BLOCK_CODECS
+            for codec in (*BLOCK_CODECS, "nrv1", "nrv2")
         ):
             return self.specs[0].source_format
         if WeightPreparationTransform.W4A16_TRELLIS in self.transforms:
@@ -606,6 +621,11 @@ class MoEWeightPreparationPlan:
     def w4a16_scale_format(self) -> str | None:
         if self.w4a16_weight_layout is None:
             return None
+        if self.specs[0].source_format == "nrv2" and {"nvfp4", "w4a16"} <= set(
+            self.quant_modes
+        ):
+            # A16 runs on the row-major A4 planes; no paired-row copy exists.
+            return "nrv2_r128"
         return self.specs[0].source_weight_scale.value
 
     def required_weight_layout(self, quant_mode: str) -> PreparedWeightLayout | None:
@@ -621,10 +641,12 @@ class MoEWeightPreparationPlan:
             raise ValueError(
                 f"quant_mode={quant_mode!r} is absent from this preparation plan"
             )
+        if quant_mode == "nvfp4" and self.specs[0].source_format == "nrv2":
+            return PreparedWeightLayout.NRV2_COMPACT
         if quant_mode == "w4a16":
             if any(
                 WeightPreparationTransform("w4a16_" + codec) in self.transforms
-                for codec in BLOCK_CODECS
+                for codec in (*BLOCK_CODECS, "nrv1", "nrv2")
             ):
                 return PreparedWeightLayout(self.specs[0].source_format + "_compact")
             if WeightPreparationTransform.W4A16_TRELLIS in self.transforms:
@@ -752,6 +774,7 @@ def make_moe_spec(
     io_dtype: str,
     w13_layout: str,
     apply_router_weight_on_input: bool = False,
+    nrv2_group_size: int | None = None,
 ) -> MoESpec:
     """Build the canonical numeric contract for a normalized public request."""
 
@@ -762,7 +785,17 @@ def make_moe_spec(
         quant_mode=quant_mode,
     )
 
-    if source_format in BLOCK_CODECS:
+    if source_format == "nrv2":
+        group = 128 if nrv2_group_size is None else nrv2_group_size
+        if type(group) is not int or group not in (16, 32, 64, 128):
+            raise ValueError("NRV2 scale group must be 16, 32, 64, or 128")
+        source_scale = ScaleEncoding(f"nrv2_g{group}")
+    elif source_format == "nrv1":
+        group = 128 if nrv2_group_size is None else nrv2_group_size
+        if type(group) is not int or group != 128:
+            raise ValueError("NRV1 scale group must be 128")
+        source_scale = ScaleEncoding.NRV1_G128
+    elif source_format in BLOCK_CODECS:
         source_scale = ScaleEncoding(source_format)
     elif source_format == _TRELLISMX_SOURCE_FORMAT:
         # TrellisMX carries real UE8M0 K32 weight scales next to the codes;
@@ -802,7 +835,7 @@ def make_moe_spec(
         activation_scale=activation_scale,
         weight_encoding=(
             OperandEncoding(source_format)
-            if source_format in BLOCK_CODECS
+            if source_format in (*BLOCK_CODECS, "nrv1", "nrv2")
             else OperandEncoding.FP6_E2M3
             if quant_mode == "w6a8_mx"
             else OperandEncoding.MXFP8_E4M3
@@ -875,6 +908,8 @@ def plan_moe_weight_preparation(
         PreparedWeightLayout.IQ2_XS_COMPACT,
         PreparedWeightLayout.IQ2_XXS_COMPACT,
         PreparedWeightLayout.Q8_0_COMPACT,
+        PreparedWeightLayout.NRV1_COMPACT,
+        PreparedWeightLayout.NRV2_COMPACT,
     }:
         raise ValueError(
             "W4A16 preparation requires source_native, mma_packed, or "
@@ -886,7 +921,7 @@ def plan_moe_weight_preparation(
     ):
         raise ValueError("trellis_native layout requires a trellis source format")
 
-    for codec in BLOCK_CODECS:
+    for codec in (*BLOCK_CODECS, "nrv1", "nrv2"):
         if (
             requested_w4a16_layout is PreparedWeightLayout(codec + "_compact")
             and source_format != codec
@@ -898,12 +933,25 @@ def plan_moe_weight_preparation(
     transforms: set[WeightPreparationTransform] = set()
     weight_layouts: set[PreparedWeightLayout] = set()
     scale_layouts: set[PreparedScaleLayout] = set()
-    source_recipe_selected = bool(
+    source_recipe_selected = source_format != "nrv2" and bool(
         {"nvfp4", "w4a8_nvfp4"} & {spec.quant_mode for spec in normalized_specs}
     )
     for spec in normalized_specs:
         if spec.source_format != source_format:
             raise ValueError("all preparation specs must share one source format")
+        if spec.quant_mode == "nvfp4" and source_format == "nrv2":
+            if (
+                spec.io_dtype != "bfloat16"
+                or spec.activation != "relu2"
+                or spec.source_weight_scale is not ScaleEncoding.NRV2_G128
+            ):
+                raise ValueError("NRV2 A4 requires BF16 I/O, ReLU², and G128")
+            if hidden_size % 128 or intermediate_size % 128:
+                raise ValueError("NRV2 requires H/I divisible by 128")
+            transforms.add(WeightPreparationTransform.W4A16_NRV2)
+            weight_layouts.add(PreparedWeightLayout.NRV2_COMPACT)
+            scale_layouts.add(PreparedScaleLayout.RUNTIME_ALPHA)
+            continue
         if spec.quant_mode in {"nvfp4", "w4a8_nvfp4"}:
             transforms.add(WeightPreparationTransform.RUNTIME_ALPHAS)
             # One source allocation supplies both direct-micro and dynamic MMA
@@ -1001,9 +1049,7 @@ def plan_moe_weight_preparation(
             continue
         if spec.quant_mode == "w8a8_mx":
             if spec.activation not in {"silu", "situ", "relu2"}:
-                raise ValueError(
-                    "W8A8-MXFP8 preparation requires silu, situ, or relu2"
-                )
+                raise ValueError("W8A8-MXFP8 preparation requires silu, situ, or relu2")
             # FC1 streams 128-wide K tiles over hidden (one E4M3 byte per
             # element), so hidden must be 128-aligned.  The intermediate is
             # the FC2 K extent and the FC1 N extent: FC2 needs whole UE8M0
@@ -1028,6 +1074,34 @@ def plan_moe_weight_preparation(
             )
             continue
         if spec.quant_mode == "w4a16":
+            if source_format == "nrv1":
+                if spec.io_dtype != "bfloat16" or spec.activation != "relu2":
+                    raise ValueError("NRV1 requires BF16 A16 with ReLU²")
+                if hidden_size % 128 or intermediate_size % 128:
+                    raise ValueError("NRV1 requires H/I divisible by 128")
+                if requested_w4a16_layout not in {
+                    None,
+                    PreparedWeightLayout.NRV1_COMPACT,
+                }:
+                    raise ValueError("NRV1 requires nrv1_compact packing")
+                transforms.add(WeightPreparationTransform.W4A16_NRV1)
+                weight_layouts.add(PreparedWeightLayout.NRV1_COMPACT)
+                scale_layouts.add(PreparedScaleLayout.MMA_PACKED)
+                continue
+            if source_format == "nrv2":
+                if spec.io_dtype != "bfloat16" or spec.activation != "relu2":
+                    raise ValueError("NRV2 requires BF16 A16 with ReLU²")
+                if hidden_size % 128 or intermediate_size % 128:
+                    raise ValueError("NRV2 requires H/I divisible by 128")
+                if requested_w4a16_layout not in {
+                    None,
+                    PreparedWeightLayout.NRV2_COMPACT,
+                }:
+                    raise ValueError("NRV2 requires nrv2_compact packing")
+                transforms.add(WeightPreparationTransform.W4A16_NRV2)
+                weight_layouts.add(PreparedWeightLayout.NRV2_COMPACT)
+                scale_layouts.add(PreparedScaleLayout.MMA_PACKED)
+                continue
             if source_format in BLOCK_CODECS:
                 if spec.io_dtype != "bfloat16" or spec.activation not in {
                     "silu",
@@ -1119,7 +1193,7 @@ def plan_moe_weight_preparation(
         WeightPreparationTransform.W4A16_NATIVE in transforms
         or any(
             WeightPreparationTransform("w4a16_" + codec) in transforms
-            for codec in BLOCK_CODECS
+            for codec in (*BLOCK_CODECS, "nrv1", "nrv2")
         )
         or WeightPreparationTransform.W4A16_TRELLIS in transforms
         or WeightPreparationTransform.W4A8_TRELLIS in transforms

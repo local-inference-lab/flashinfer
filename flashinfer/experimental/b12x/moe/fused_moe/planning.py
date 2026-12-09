@@ -21,6 +21,8 @@ from ._impl import (
     prepare_b12x_trellis_v2_weights,
     prepare_b12x_trellis_w4a8_weights,
     prepare_b12x_iq2_xs_weights,
+    prepare_b12x_nrv1_weights,
+    prepare_b12x_nrv2_weights,
 )
 from .config import TrellisConfig
 from .source import PackedSource, TrellisSource, WeightSource
@@ -31,6 +33,8 @@ from .weights import (
     PackedWeights,
     Mxfp4CsfWeights,
     IQ2XSWeights,
+    NRV1Weights,
+    NRV2Weights,
     PreparedExperts,
     PreparedWeightFormat,
     ScaleEncoding,
@@ -180,8 +184,8 @@ def _packed_recipe(source: PackedSource, mode: ActivationMode) -> str:
             raise ValueError(f"{source_format} weights require A8 activations")
         return "w4a16"
     if mode is ActivationMode.A4:
-        if source_format != "modelopt_nvfp4":
-            raise ValueError("A4 activations require ModelOpt NVFP4 weights")
+        if source_format not in {"modelopt_nvfp4", "nrv2"}:
+            raise ValueError("A4 activations require ModelOpt NVFP4 or NRV2 weights")
         return "nvfp4"
     try:
         return {
@@ -348,14 +352,18 @@ def _prepared_format(
     else:
         weights = (
             WeightEncoding(source.format.value)
-            if source.format.value in BLOCK_CODECS
+            if source.format.value in (*BLOCK_CODECS, "nrv1", "nrv2")
             else WeightEncoding.FP6_E2M3
             if source.format.value == "mxfp6_e2m3"
             else WeightEncoding.FP8_E4M3
             if source.format.value == "mxfp8_e8m0_k32"
             else WeightEncoding.FP4_E2M1
         )
-        scales = ScaleEncoding(plan.specs[0].weight_scale.value)
+        scales = ScaleEncoding(
+            plan.specs[0].source_weight_scale.value
+            if source.format.value in ("nrv1", "nrv2")
+            else plan.specs[0].weight_scale.value
+        )
     return PreparedWeightFormat(
         weights=weights,
         scales=scales,
@@ -415,12 +423,35 @@ def plan_weights(
         )
 
     if isinstance(source, PackedSource):
-        if activation.a16_max_tokens and (
-            source.format.value != "modelopt_nvfp4"
+        if source.format.value == "nrv1" and (
+            activation.mode is not ActivationMode.A16
             or activation.io_dtype is not torch.bfloat16
+            or activation.nonlinearity != "relu2"
+        ):
+            raise ValueError("NRV1 requires explicit A16 with BF16 I/O and ReLU²")
+        if source.format.value == "nrv2" and (
+            activation.mode not in {ActivationMode.A16, ActivationMode.A4}
+            or activation.io_dtype is not torch.bfloat16
+            or activation.nonlinearity != "relu2"
+        ):
+            raise ValueError("NRV2 requires explicit A16/A4 with BF16 I/O and ReLU²")
+        if (
+            source.format.value == "nrv2"
+            and activation.mode is ActivationMode.A4
+            and source.nrv2_group_size != 128
+        ):
+            raise ValueError("NRV2 A4 requires G128")
+        if activation.a16_max_tokens and (
+            source.format.value not in {"modelopt_nvfp4", "nrv2"}
+            or activation.io_dtype is not torch.bfloat16
+            or (
+                source.format.value == "nrv2"
+                and activation.mode is not ActivationMode.A4
+            )
         ):
             raise ValueError(
-                "A16 token cutoff requires BF16 inputs and ModelOpt NVFP4 weights"
+                "A16 token cutoff requires BF16 inputs and ModelOpt NVFP4 "
+                "or NRV2 A4 weights"
             )
         recipe = _packed_recipe(source, activation.mode)
         shared_a16 = activation.a16_max_tokens > 0 and recipe != "w4a16"
@@ -432,6 +463,8 @@ def plan_weights(
                 WeightPacking.IQ2_XS_COMPACT,
                 WeightPacking.IQ2_XXS_COMPACT,
                 WeightPacking.Q8_0_COMPACT,
+                WeightPacking.NRV1_COMPACT,
+                WeightPacking.NRV2_COMPACT,
             }:
                 raise ValueError(
                     "A16 preparation requires source_native or mma_packed packing"
@@ -445,8 +478,13 @@ def plan_weights(
             num_experts=geometry.num_experts,
             hidden_size=geometry.hidden_size,
             intermediate_size=geometry.intermediate_size,
-            w13_layout="w13" if shared_a16 else source.w13_layout.value,
+            w13_layout=(
+                "w13"
+                if shared_a16 and source.format.value != "nrv2"
+                else source.w13_layout.value
+            ),
             w4a16_layout=requested_layout,
+            nrv2_group_size=source.nrv2_group_size,
         )
     elif isinstance(source, TrellisSource):
         config = source.config
@@ -569,6 +607,8 @@ def prepare_weights(
     weights: PackedWeights
     | TrellisWeights
     | IQ2XSWeights
+    | NRV1Weights
+    | NRV2Weights
     | Mxfp4CsfWeights
     | Nvfp4CsfWeights
     | "TrellisMxWeights",
@@ -632,7 +672,25 @@ def _prepare_weights(
         from ._csf_preparation import prepare_csf_block_weights
 
         return prepare_csf_block_weights(plan, weights, allocate=allocate)
-    if (
+    if isinstance(plan.source, PackedSource) and plan.source.format.value == "nrv1":
+        if not isinstance(weights, NRV1Weights):
+            raise TypeError("NRV1 preparation requires NRV1Weights")
+        prepared = prepare_b12x_nrv1_weights(
+            plan=plan._impl,
+            weights=weights,
+            group_size=plan.source.nrv2_group_size,
+            allocate=allocate,
+        )
+    elif isinstance(plan.source, PackedSource) and plan.source.format.value == "nrv2":
+        if not isinstance(weights, NRV2Weights):
+            raise TypeError("NRV2 preparation requires NRV2Weights")
+        prepared = prepare_b12x_nrv2_weights(
+            plan=plan._impl,
+            weights=weights,
+            group_size=plan.source.nrv2_group_size,
+            allocate=allocate,
+        )
+    elif (
         isinstance(plan.source, PackedSource)
         and plan.source.format.value in BLOCK_CODECS
     ):

@@ -29,6 +29,7 @@ import torch
 from b12x.moe._shared.kernels.w4a16.host import validate_activation
 from b12x.moe._shared.kernels.w4a16.kernel.buffers import _rot_scales_dummy
 from b12x.moe._shared.kernels.w4a16.kernel.config import (
+    _COMPACT_BLOCK_LAYOUTS,
     _MAX_DIRECT_TOPK_ROUTE_M,
     _MODEL_OPT_W13_LAYOUTS,
     _TC_DECODE_MAX_M,
@@ -111,6 +112,7 @@ def compile_w4a16_fused_moe(
     csf_inline_scales: bool = False,
     split_projections: bool = False,
     reserve_sms: int = 0,
+    split_fused_sum: bool = False,
 ) -> W4A16FusedMoeCompileResult:
     effective_cooperative_sms(None, reserve_sms, available_sms=int(sms))
     if small_m_occupancy is None:
@@ -216,6 +218,8 @@ def compile_w4a16_fused_moe(
         "iq2_xs",
         "iq2_xxs",
         "q8_0",
+        "nrv1",
+        "nrv2",
     } or (full_rotation and weight_layout == "trellis_t256")
     if direct_topk_routes and (
         int(size_m) > direct_topk_m_cap
@@ -324,7 +328,7 @@ def compile_w4a16_fused_moe(
     )
     if (
         bool(tc_decode_fused_sum)
-        and weight_layout not in BLOCK_CODECS
+        and weight_layout not in _COMPACT_BLOCK_LAYOUTS
         and int(fc1_cols) % 256 == 0
         and fc1_tile_n == 128
         and (fc1_tile_n * fc1_tile_k) // 64 == 256
@@ -530,10 +534,13 @@ def compile_w4a16_fused_moe(
         small_m_occupancy=small_m_occupancy,
         csf_inline_scales=csf_inline_scales,
         split_projections=split_projections,
+        split_fused_sum=split_fused_sum,
     )
     compile_key = ("w4a16_fused_moe", kernel.__cache_key__)
     if split_projections:
         compile_key += ("split_projections",)
+    if split_fused_sum:
+        compile_key += ("split_fused_sum",)
     cache_key = (device, compile_key)
     cached = _FUSED_CACHE.get(cache_key)
     if cached is None and _require_cached:
@@ -801,6 +808,7 @@ def compile_w4a16_fused_moe(
         scale_format=scale_format,
         tc_decode_fused_sum=bool(tc_decode_fused_sum),
         prefill_fused_sum_fp32=bool(prefill_fused_sum_fp32),
+        split_fused_sum=bool(split_fused_sum),
         collect_activation_amax=collect_activation_amax,
         schedule_whole_tiles=kernel.schedule_whole_tiles,
         intermediate_rotation=intermediate_rotation,
@@ -814,11 +822,14 @@ def compile_w4a16_fused_moe(
         rotation_input_dtype=rotation_input_dtype,
         cta_threads=kernel.cta_threads,
         shared_memory_bytes=kernel.shared_words * 4,
+        nrv2_native_bf16_cvt=kernel.fc1.nrv2_native_bf16_cvt,
         broadcast_suh=bool(broadcast_suh),
         small_m_direct_launches=tuple(small_m_direct_launches),
         trellis_direct_lut=kernel.trellis_direct_lut,
         reserve_sms=reserve_sms,
         csf_inline_scales=bool(csf_inline_scales),
+        fc1_pipeline_stages=kernel.fc1.stages,
+        fc2_pipeline_stages=kernel.fc2.stages,
     )
     attach_programs(
         result, compiled, *(launch.compiled for launch in small_m_direct_launches)
@@ -1182,7 +1193,7 @@ def _w4a16_fused_persistent_grid_x(
     eff_sms = effective_cooperative_sms(None, reserve_sms, available_sms=int(sms))
     cap = eff_sms * int(fused.blocks_per_sm)
     if (
-        fused.weight_layout in BLOCK_CODECS and fused.moe_block_size == 8
+        fused.weight_layout in _COMPACT_BLOCK_LAYOUTS and fused.moe_block_size == 8
     ) or _w4a16_small_m_splitk_enabled():
         # Stripe split-K wants the full persistent grid: each small-M FC1
         # column's K range is fanned across many CTAs, so right-sizing the

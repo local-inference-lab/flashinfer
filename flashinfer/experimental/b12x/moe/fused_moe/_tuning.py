@@ -66,6 +66,7 @@ class MoeDecodeQuery:
     autotune_effort: str = "default"
     prequantized_input: bool = False
     reserve_sms: int = 0
+    nrv2_rescale_scales: bool = False
 
     def to_dict(self) -> dict[str, object]:
         d = {
@@ -110,6 +111,8 @@ class MoeDecodeQuery:
             d["reserve_sms"] = int(self.reserve_sms)
         if not self.csf_inline_scales_versioned:
             d["csf_inline_scales_versioned"] = False
+        if self.nrv2_rescale_scales:
+            d["nrv2_rescale_scales"] = True
         return d
 
 
@@ -294,10 +297,20 @@ _W4A16_MOE_TILES = ((128, 64), (64, 128), (128, 128), (64, 256))
 
 def _split_packed_projections_supported(query):
     return (
-        query.w4a16_weight_layout == "packed"
-        and query.w4a16_scale_format == "e8m0_k32"
+        (
+            (
+                query.w4a16_weight_layout == "packed"
+                and query.w4a16_scale_format == "e8m0_k32"
+                and query.activation in {"silu", "situ", "swigluoai_uninterleave"}
+            )
+            or (
+                query.source_format in {"nrv1", "nrv2"}
+                and query.activation == "relu2"
+                # Non-cooperative split launches place routed rows on grid.y.
+                and query.routed_rows <= 65535
+            )
+        )
         and query.io_dtype == "bfloat16"
-        and query.activation in {"silu", "situ", "swigluoai_uninterleave"}
         and not query.collect_activation_amax
         and not query.controls.get("w4a16_prefill_fused_sum", False)
     )
@@ -314,7 +327,7 @@ def _validate_w4a16_launch(query, config):
         and config.w4a16_fc1_pipeline_stages is None
     ):
         return
-    is_block_codec = query.source_format in BLOCK_CODECS
+    is_block_codec = query.source_format in (*BLOCK_CODECS, "nrv1", "nrv2")
     if config.backend != "w4a16" or not (
         is_block_codec or query.source_format in ("modelopt_nvfp4", "fp4_e8m0_k32")
     ):
@@ -559,6 +572,63 @@ def _repacked_w4a8_decode_query(query):
     )
 
 
+# Staged prefill accepts any engine prefill chunk from 8 to 131072 tokens.
+_NRV2_STAGED_PREFILL_MAX_TOKENS = 131072
+
+
+def _nrv2_staged_prefill_tokens(num_tokens) -> bool:
+    return 8 <= int(num_tokens) <= _NRV2_STAGED_PREFILL_MAX_TOKENS
+
+
+def _nrv2_staged_prefill_geometry(
+    num_experts, hidden_size, intermediate_size, top_k
+) -> bool:
+    """True for a Bolt MoE geometry that the staged ReLU2 prefill admits."""
+    return (
+        int(hidden_size) == 1024
+        and int(top_k) in _NRV2_STAGED_PREFILL_TOP_K
+        and (int(num_experts), int(intermediate_size)) in _NRV2_STAGED_PREFILL_SHAPES
+    )
+
+
+# Explicit staged-prefill candidate shapes (num_experts, intermediate) from the Bolt
+# checkpoints: A9B (top-k 9) and A12B (top-k 22), both with a 1024-wide MoE latent.
+# The staged kernels do not specialize on top-k (a launch argument), so a shape that
+# passes parity at one top-k uses the same compiled program at the other.
+_NRV2_STAGED_PREFILL_TOP_K = frozenset({9, 22})
+_NRV2_STAGED_PREFILL_SHAPES = frozenset(
+    {
+        (256, 1280),
+        (256, 1536),
+        (256, 2048),
+        (256, 2304),
+        (256, 2560),
+        (320, 2048),
+        (320, 2304),
+        (320, 2560),
+        (384, 2048),
+        (384, 2304),
+        (384, 2560),
+        (448, 2304),
+        (448, 2560),
+        (512, 2304),
+        (512, 2560),
+        (240, 1536),
+        (240, 2048),
+        (240, 2304),
+        (304, 2048),
+        (304, 2304),
+        (304, 2560),
+        (368, 2048),
+        (368, 2304),
+        (368, 2560),
+        (432, 2304),
+        (432, 2560),
+        (496, 2560),
+    }
+)
+
+
 def _nvfp4_materialization_eligible(query, config):
     tile = query.controls.get("dynamic_tile_mn")
     return bool(
@@ -566,16 +636,36 @@ def _nvfp4_materialization_eligible(query, config):
         and config.backend == "dynamic"
         and config.dynamic_tile_m == 128
         and (tile is None or tuple(tile) == (128, 128))
-        and query.activation == "silu"
-        and not query.deterministic_output
+        and (
+            (
+                query.activation == "silu"
+                and not query.deterministic_output
+                and query.shared_input_scales
+                and config.nvfp4_share_input
+            )
+            or (
+                config.nvfp4_materialize_intermediate
+                and query.activation == "relu2"
+                and query.deterministic_output
+                and query.source_format in {"nrv2", "modelopt_nvfp4"}
+                and query.io_dtype == "bfloat16"
+                and _nrv2_staged_prefill_tokens(query.num_tokens)
+                and _nrv2_staged_prefill_geometry(
+                    query.num_experts,
+                    query.hidden_size,
+                    query.intermediate_size,
+                    query.top_k,
+                )
+                and config.dynamic_route_mode in {None, "grouped"}
+                and config.route_planner == "internal"
+            )
+        )
         and query.hidden_size % 128 == 0
         and query.intermediate_size % 128 == 0
         and query.controls.get("dynamic_work_source", "materialized_queue")
         != "ready_queue"
         and not query.controls.get("dynamic_down_scale", False)
         and query.controls.get("dynamic_swap_ab") in (None, "0")
-        and query.shared_input_scales
-        and config.nvfp4_share_input
     )
 
 
@@ -611,6 +701,49 @@ def _nvfp4_decode_tc_query_supported(
     )
 
 
+# Candidate coverage from the Bolt checkpoint; engine policy awaits shape timings.
+_NRV2_M1_DIRECT_SHAPES = frozenset(
+    {
+        (368, 2048),
+        (304, 2048),
+        (432, 2560),
+        (240, 2048),
+        (368, 2304),
+        (304, 2304),
+        (240, 2304),
+        (240, 1536),
+        (432, 2304),
+        (368, 2560),
+        (496, 2560),
+        (304, 2560),
+    }
+)
+
+
+def _validate_relu2_direct_scope(query, config):
+    """Limit explicit ReLU2 direct routing across both public planning APIs."""
+    if (
+        config.backend == "dynamic"
+        and config.dynamic_route_mode == "direct"
+        and query.activation == "relu2"
+        and not (
+            query.quant_mode == "nvfp4"
+            and query.source_format in {"nrv2", "modelopt_nvfp4"}
+            and query.io_dtype == "bfloat16"
+            and (
+                query.num_tokens,
+                query.top_k,
+                query.routed_rows,
+                query.hidden_size,
+            )
+            == (1, 9, 9, 1024)
+            and (query.num_experts, query.intermediate_size) in _NRV2_M1_DIRECT_SHAPES
+            and not query.deterministic_output
+        )
+    ):
+        raise ValueError("ReLU2 direct routing requires Bolt M1 NRV2 or expanded NVFP4")
+
+
 def validate_moe_decode_config(
     query: MoeDecodeQuery,
     config: MoeDecodeConfig,
@@ -623,6 +756,7 @@ def validate_moe_decode_config(
         raise ValueError(
             "route outputs and split FC1 gains require the monolithic dynamic backend"
         )
+    _validate_relu2_direct_scope(query, config)
     _validate_w4a16_launch(query, config)
     if type(config.micro_fc1_tile_n) is not int:
         raise TypeError("micro_fc1_tile_n must be an integer")
@@ -636,6 +770,36 @@ def validate_moe_decode_config(
         raise TypeError("micro_fc1_pipeline_stages must be an integer")
     if config.micro_fc1_pipeline_stages not in (1, 2):
         raise ValueError("micro_fc1_pipeline_stages must be one or two")
+    if query.source_format == "nrv1":
+        if (
+            query.quant_mode != "w4a16"
+            or query.io_dtype != "bfloat16"
+            or query.activation != "relu2"
+            or query.hidden_size % 128
+            or query.intermediate_size % 128
+        ):
+            raise ValueError("NRV1 requires BF16 A16, ReLU², and H/I divisible by 128")
+        if config.w4a16_route_mode == "direct":
+            from ._impl import _w4a16_direct_routing_supported
+
+            if not _w4a16_direct_routing_supported(query):
+                raise ValueError("NRV1 direct routing is unsupported for this query")
+    if query.source_format == "nrv2":
+        if (
+            query.quant_mode not in {"w4a16", "nvfp4"}
+            or query.io_dtype != "bfloat16"
+            or query.activation != "relu2"
+            or query.hidden_size % 128
+            or query.intermediate_size % 128
+        ):
+            raise ValueError(
+                "NRV2 requires BF16 A16/A4, ReLU², and H/I divisible by 128"
+            )
+        if config.w4a16_route_mode == "direct":
+            from ._impl import _w4a16_direct_routing_supported
+
+            if not _w4a16_direct_routing_supported(query):
+                raise ValueError("NRV2 direct routing is unsupported for this query")
     if query.source_format in BLOCK_CODECS:
         if query.quant_mode != "w4a16" or query.io_dtype != "bfloat16":
             raise ValueError("IQ2_XS requires BF16 W4A16 execution")
@@ -741,7 +905,7 @@ def validate_moe_decode_config(
         query, config
     ):
         raise ValueError(
-            "NVFP4 split materialization requires shared input and the nondeterministic SiLU M128 contract"
+            "NVFP4 split materialization requires shared-input SiLU M128 or explicit staged Bolt ReLU2 prefill"
         )
     if type(config.nvfp4_decode_tc) is not bool:
         raise TypeError("nvfp4_decode_tc must be a boolean")
@@ -1175,6 +1339,41 @@ def _materialize_tuning(query, device, choice):
 def _launch_parameter_space(query, device):
     if device is None or device.sm_count <= 0:
         raise ValueError("MoE launch tuning requires the device SM count")
+    if query.source_format in {"nrv1", "nrv2"}:
+        if query.quant_mode != "w4a16":
+            return {"max_active_clusters": (None,)}
+        from itertools import product
+        from b12x.moe._shared.kernels.w4a16.kernel.config import _nrv2_tile_supported
+
+        scale_fmt = query.w4a16_scale_format or (
+            "nrv1_g128" if query.source_format == "nrv1" else "nrv2_g128"
+        )
+        nrv2_tiles = tuple(
+            tile
+            for tile in _W4A16_MOE_TILES
+            if _nrv2_tile_supported(tile[0], tile[1], scale_fmt)
+            and (query.num_tokens > 8 or tile[0] >= 128)
+        )
+        tiles = tuple(
+            a + b
+            for a, b in product(nrv2_tiles, repeat=2)
+            if a[0] * a[1] == b[0] * b[1]
+        )
+        blocks = (
+            (query.w4a16_block_size_m,)
+            if query.w4a16_block_size_m is not None
+            else (8,)
+            if query.num_tokens <= 8
+            else (8, 16)
+            if query.num_tokens <= 16
+            else (8, 16, 32, 48, 64)
+        )
+        return {
+            "max_active_clusters": (None,),
+            "w4a16_tile_config": (None, *tiles),
+            "w4a16_block_size_m": (None, *blocks),
+            "w4a16_pipeline_stages": (None, 2, 3, 4, 5),
+        }
     if query.source_format in BLOCK_CODECS:
         from itertools import product
 
@@ -1286,7 +1485,41 @@ def _tuning_parameters(query, device):
     if not isinstance(space, ParameterSpace):
         space = ParameterSpace.create(TUNING.knobs, values=space)
     w4a16_values = {}
-    if query.source_format in ("modelopt_nvfp4", "fp4_e8m0_k32") and (
+    if (
+        query.source_format == "nrv2"
+        and query.quant_mode == "multi"
+        and "w4a16" in query.quant_modes
+    ):
+        from itertools import product
+        from b12x.moe._shared.kernels.w4a16.kernel.config import _nrv2_tile_supported
+
+        scale_fmt = query.w4a16_scale_format or "nrv2_g128"
+        nrv2_tiles = tuple(
+            tile
+            for tile in _W4A16_MOE_TILES
+            if _nrv2_tile_supported(tile[0], tile[1], scale_fmt)
+            and (query.num_tokens > 8 or tile[0] >= 128)
+        )
+        tiles = tuple(
+            a + b
+            for a, b in product(nrv2_tiles, repeat=2)
+            if a[0] * a[1] == b[0] * b[1]
+        )
+        blocks = (
+            (query.w4a16_block_size_m,)
+            if query.w4a16_block_size_m is not None
+            else (8,)
+            if query.num_tokens <= 8
+            else (8, 16)
+            if query.num_tokens <= 16
+            else (8, 16, 32, 48, 64)
+        )
+        w4a16_values = {
+            "w4a16_tile_config": (None, *tiles),
+            "w4a16_block_size_m": (None, *blocks),
+            "w4a16_pipeline_stages": (None, 2, 3, 4, 5),
+        }
+    elif query.source_format in ("modelopt_nvfp4", "fp4_e8m0_k32") and (
         query.quant_mode == "w4a16" or "w4a16" in query.quant_modes
     ):
         from itertools import product
@@ -1366,6 +1599,8 @@ def _tuning_parameters(query, device):
                 and choice["w4a16_packed_schedule"] == "fused"
             )
         if choice["w4a16_packed_schedule"] == "split":
+            if query.source_format in {"nrv1", "nrv2"}:
+                return query.num_tokens <= 64
             # Ordered launches primarily reduce grid rendezvous cost when the
             # intermediate activation fits in one vectorized CTA wave.
             elements = query.routed_rows * query.intermediate_size

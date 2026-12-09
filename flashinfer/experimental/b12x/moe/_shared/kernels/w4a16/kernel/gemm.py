@@ -23,7 +23,15 @@ from b12x._lib.quant.block_codec import block_codec
 from b12x._lib.intrinsics.packed import broadcast_f32_to_bfloat2
 from b12x._lib.intrinsics.packed import broadcast_f32_to_half2
 from b12x._lib.intrinsics.memory import cp_async4_shared_global
-from b12x._lib.intrinsics.memory import cp_async4_shared_global_pred
+from b12x._lib.intrinsics.memory import cp_async4_shared_global_l2hint
+from b12x._lib.intrinsics.memory import (
+    cp_async4_shared_global_pred,
+    cp_async4_shared_global_pred_l2_256b,
+    create_l2_evict_first_policy,
+    ld_global_nc_noalloc_evict_first_v4_u32,
+    ld_global_nc_noalloc_evict_first_v8_b32,
+)
+from b12x._lib.intrinsics.memory import cp_async_u32_shared_global
 from b12x._lib.intrinsics.memory import cp_async_u64_shared_global
 import cuda.bindings.driver as cuda
 import cutlass.cute as cute
@@ -41,13 +49,16 @@ from b12x._lib.intrinsics.memory import ld_global_nc_u32
 from b12x._lib.intrinsics.memory import ld_global_v4_f32
 from b12x._lib.intrinsics.atomics import ld_shared_f32
 from b12x._lib.intrinsics.atomics import ld_shared_i32_relaxed
+from b12x._lib.intrinsics.memory import ld_shared_u8_offset
 from b12x._lib.intrinsics.memory import ld_shared_u16_offset
+from b12x._lib.intrinsics.memory import ld_shared_u16_zx
 from b12x._lib.intrinsics.atomics import ld_shared_u32
 from b12x._lib.intrinsics.memory import ld_shared_v2_u32
 from b12x._lib.intrinsics.atomics import ld_shared_v4_f32
 from b12x._lib.intrinsics.memory import ld_shared_v4_u32
 from b12x._lib.intrinsics.memory import ldmatrix_m8n8x2_b16
 from b12x._lib.intrinsics.memory import ldmatrix_m8n8x4_b16
+from b12x._lib.intrinsics.quantization import nrv1_fp4_word_sel
 import os
 from b12x._lib.intrinsics.packed import pack_f32x2_to_bfloat2
 from b12x._lib.intrinsics.conversion import pack_f32x2_to_f16x2
@@ -78,6 +89,7 @@ from b12x._lib.intrinsics.atomics import st_shared_bf16_from_f32
 from b12x._lib.intrinsics.atomics import st_shared_f16_from_f32
 from b12x._lib.intrinsics.atomics import st_shared_f32
 from b12x._lib.intrinsics.atomics import st_shared_i32
+from b12x._lib.intrinsics.memory import st_shared_u8
 from b12x._lib.intrinsics.atomics import st_shared_u32
 from b12x._lib.intrinsics.atomics import st_shared_v4_f32
 from b12x._lib.intrinsics.memory import st_shared_v4_u32
@@ -86,8 +98,12 @@ from b12x._lib.intrinsics.trellis import trellis_align_stream_u32x2
 from b12x.moe._shared.trellis_codebooks import PROCEDURAL_NPK
 from b12x.moe._shared.trellis_codebooks import validate_codebook_bits
 from b12x.moe._shared.kernels.w4a8_npk_decode import packed_decode_npk_to_e4m3x8
+from b12x.moe._shared.kernels.w4a16.host import prefill_whole_tiles_enabled
 from b12x.moe._shared.kernels.w4a16.kernel.config import (
     _ALLOWED_ROUTED_SIZES,
+    _COMPACT_BLOCK_LAYOUTS,
+    _NRV2_ROWS_SCALE_FORMAT,
+    _NRV2_ROWS_SLOT_BYTES,
     _DEFAULT_MAX_SHARED_MEM,
     _E8M0_K32_BF16_GLOBAL_COMPENSATION,
     _E8M0_K32_FP16_GLOBAL_COMPENSATION,
@@ -108,6 +124,11 @@ from b12x.moe._shared.kernels.w4a16.kernel.config import (
     _gather_native_scale_bytes,
     _iq2_xs_stage_bytes,
     _normalize_scale_format,
+    _nrv1_stage_bytes,
+    _nrv2_rows_seed_pool_bytes,
+    _nrv2_rows_smem_bytes,
+    _nrv2_stage_bytes,
+    _nrv2_tile_supported,
     _pack_modelopt_words,
     _reduction_shared_bytes,
     _resident_cta_shared_bytes,
@@ -256,6 +277,31 @@ class W4A16GemmKernel:
                     f"codebooks {sorted(TRELLIS256_BLOCK_SCALE_CODEBOOKS)}; got "
                     f"{trellis_codebook!r}"
                 )
+        elif weight_layout == "nrv1":
+            if element_dtype != "bf16" or scale_format != "nrv1_g128":
+                raise ValueError(
+                    "NRV1 requires BF16 activations and signed NRV1 G128 scales"
+                )
+            if (
+                size_k % 128
+                or size_n % 64
+                or not _nrv2_tile_supported(tile_k, tile_n, scale_format)
+            ):
+                raise ValueError("NRV1 requires K128/N64 geometry and supported tiles")
+        elif weight_layout == "nrv2":
+            if element_dtype != "bf16" or not (
+                scale_format.startswith("nrv2_g")
+                or scale_format == _NRV2_ROWS_SCALE_FORMAT
+            ):
+                raise ValueError(
+                    "NRV2 requires BF16 activations and signed NRV2 scales"
+                )
+            if (
+                size_k % 128
+                or size_n % 64
+                or not _nrv2_tile_supported(tile_k, tile_n, scale_format)
+            ):
+                raise ValueError("NRV2 requires K128/N64 geometry and supported tiles")
         elif weight_layout in BLOCK_CODECS:
             if element_dtype != "bf16":
                 raise ValueError("IQ2_XS W4A16 requires BF16 activations")
@@ -310,7 +356,7 @@ class W4A16GemmKernel:
             )
         if tile_n % 16 != 0 or tile_k % 16 != 0:
             raise ValueError("tile_n/tile_k must be multiples of 16")
-        if weight_layout in BLOCK_CODECS and tile_k > 128:
+        if weight_layout in _COMPACT_BLOCK_LAYOUTS and tile_k > 128:
             raise ValueError("IQ2_XS warp reduction requires tile_k <= 128")
         if trellis_rate_axis == "n" and (size_n % 256 or tile_n != 256):
             raise ValueError(
@@ -374,6 +420,8 @@ class W4A16GemmKernel:
             "iq2_xs",
             "iq2_xxs",
             "q8_0",
+            "nrv1",
+            "nrv2",
         }:
             raise ValueError(
                 "dynamic_num_experts is only supported for packed and "
@@ -432,23 +480,45 @@ class W4A16GemmKernel:
         # Small-M stripe split-K: opt out of the one-tile-per-CTA fast path
         # so decode-heavy small-M phases spread each mn-tile's K range across
         # multiple CTAs (existing tail scheduling plus cross-CTA finalize).
-        self.small_m_splitk = (
-            weight_layout in BLOCK_CODECS and moe_block_size == 8
-        ) or _w4a16_small_m_splitk_enabled()
+        self.small_m_splitk = (not bool(schedule_whole_tiles)) and (
+            (weight_layout in _COMPACT_BLOCK_LAYOUTS and moe_block_size == 8)
+            or _w4a16_small_m_splitk_enabled()
+        )
         self.weight_layout_trellis256 = weight_layout == "trellis_t256"
-        self.weight_layout_block = weight_layout in BLOCK_CODECS
+        self.nrv1 = weight_layout == "nrv1"
+        self.nrv2 = weight_layout == "nrv2"
+        # Read the row-major A4 planes instead of the A16 paired-row planes.
+        self.nrv2_rows = self.nrv2 and scale_format == _NRV2_ROWS_SCALE_FORMAT
+        # Match Ganesh's NRV2 consumer; older toolchains retain byte expansion.
+        self.nrv2_native_bf16_cvt = (self.nrv1 or self.nrv2) and (
+            cutlass.CUDA_VERSION.major,
+            cutlass.CUDA_VERSION.minor,
+        ) >= (13, 2)
+        self.weight_layout_block = weight_layout in _COMPACT_BLOCK_LAYOUTS
         self.iq2_xxs = weight_layout == "iq2_xxs"
         self.q8 = weight_layout == "q8_0"
         self.block_pack_factor = (
-            block_codec(weight_layout).pack_factor if self.weight_layout_block else 1
+            8
+            if self.nrv1
+            else 4
+            if self.nrv2
+            else block_codec(weight_layout).pack_factor
+            if self.weight_layout_block
+            else 1
         )
         self.block_k = (
-            block_codec(weight_layout).block_weights
+            _scale_group_size(scale_format)
+            if (self.nrv1 or self.nrv2)
+            else block_codec(weight_layout).block_weights
             if self.weight_layout_block
             else 256
         )
         self.block_metadata_bytes = (
-            block_codec(weight_layout).metadata_bytes if self.weight_layout_block else 0
+            1
+            if (self.nrv1 or self.nrv2)
+            else block_codec(weight_layout).metadata_bytes
+            if self.weight_layout_block
+            else 0
         )
         self.block_tile_bytes = 256 // self.block_pack_factor
         self.iq2_xs_smem_lut = False
@@ -533,6 +603,15 @@ class W4A16GemmKernel:
         # wave count; used by the exact-geometry hybrid decode schedule.
         self.schedule_whole_tiles = bool(schedule_whole_tiles)
         self.schedule_route_block_factor = int(schedule_route_block_factor)
+        # Opt-in (B12X_W4A16_PREFILL_WHOLE_TILES=1): route-packed large-M compact-codec
+        # GEMMs run every mn-tile over the full K in one CTA (no cross-CTA split-K tail).
+        self.prefill_whole_tiles = bool(
+            prefill_whole_tiles_enabled()
+            and weight_layout in _COMPACT_BLOCK_LAYOUTS
+            and int(moe_block_size) > 8
+            and not self.direct_topk_routes
+            and not self.dense_route_fast_path
+        )
         if self.schedule_route_block_factor < 1:
             raise ValueError("schedule_route_block_factor must be >= 1")
         if self.schedule_route_block_factor != 1 and (
@@ -548,6 +627,7 @@ class W4A16GemmKernel:
             self.schedule_whole_tiles
             and not self.direct_topk_routes
             and not self.weight_layout_trellis256
+            and not (self.nrv1 or self.nrv2)
         ):
             raise ValueError(
                 "schedule_whole_tiles requires direct_topk_routes or trellis_t256"
@@ -608,7 +688,9 @@ class W4A16GemmKernel:
         # W4A16 shared-memory geometry, in int4 units unless noted.
         self.a_sh_stride = 16 * self.cta_k_blocks // 8
         self.a_sh_stage = self.a_sh_stride * (
-            8 if self.uses_m_block_8 and self.stages == 3 else 16 * self.cta_m_blocks
+            8
+            if self.uses_m_block_8 and (self.stages == 3 or self.nrv1 or self.nrv2)
+            else 16 * self.cta_m_blocks
         )
         self.a_gl_rd_delta_o = 16 * self.cta_k_blocks // 8
         self.a_sh_wr_delta = self.a_sh_stride * (
@@ -622,6 +704,12 @@ class W4A16GemmKernel:
         self.b_sh_stride_threads = self.b_sh_stride
         self.b_sh_stage = self.b_sh_stride * self.cta_k_blocks
         self.b_sh_wr_iters = self.b_sh_stage // self.cta_threads
+        # PRQ1 A16 M8 K-permuted fragment: each lane expands one E2M1 word of
+        # one seed once per K32 stage (1 IMAD vs 4 IMADs) and caches it across
+        # kk = 0, 1; A loads take the matching K permutation.
+        self.nrv1_a16_perm = bool(
+            self.nrv1 and self.uses_m_block_8 and self.b_sh_wr_iters == 2
+        )
         self.paired_native_weights = (
             weight_layout == "modelopt"
             and self.scale_format_e8m0_k32
@@ -644,7 +732,15 @@ class W4A16GemmKernel:
                         self.trellis_pair_low_bits + self.trellis_pair_high_bits
                     )
         self.b_sh_stage_bytes = self.b_sh_stage * self.b_unit_bytes
-        if self.weight_layout_block:
+        if self.nrv1:
+            self.b_sh_stage_bytes = _nrv1_stage_bytes(
+                self.tile_k, self.tile_n, scale_format
+            )
+        elif self.nrv2:
+            self.b_sh_stage_bytes = _nrv2_stage_bytes(
+                self.tile_k, self.tile_n, scale_format
+            )
+        elif self.weight_layout_block:
             self.b_sh_stage_bytes = _iq2_xs_stage_bytes(
                 self.tile_k, self.tile_n, weight_layout
             )
@@ -683,7 +779,15 @@ class W4A16GemmKernel:
         # B region size in int4 (16-byte) units, rounded up to a 16-byte
         # multiple so the following SMEM regions keep their 16-byte alignment
         # (exact for all supported tiles since b_sh_stage is a multiple of 4).
-        sh_b_size = _covering_count(self.stages * self.b_sh_stage_bytes, 16)
+        self.nrv2_rows_seed_pool_bytes = (
+            _nrv2_rows_seed_pool_bytes(self.tile_n) if self.nrv2_rows else 0
+        )
+        sh_b_bytes = (
+            _nrv2_rows_smem_bytes(self.tile_k, self.tile_n, self.size_k)
+            if self.nrv2_rows
+            else self.stages * self.b_sh_stage_bytes
+        )
+        sh_b_size = _covering_count(sh_b_bytes, 16)
         sh_size_min = min(sh_red_size, sh_b_size)
         sh_size_max = max(sh_red_size, sh_b_size)
         sh_bias_size = self.cta_n_blocks * 16 // 8
@@ -762,6 +866,8 @@ class W4A16GemmKernel:
             self.csf_block_inline,
             self.num_experts if self.csf_block_inline else None,
             self.native_nvfp4_scales,
+            self.nrv2_native_bf16_cvt,
+            self.nrv1_a16_perm,
             self.w13_layout,
             self.source_n_rotation,
             self.single_token_route_fast_path,
@@ -787,7 +893,7 @@ class W4A16GemmKernel:
             self.trellis_direct_lut,
             self.small_m_splitk,
             self.skip_empty_m_blocks,
-        )
+        ) + (("prefill_whole_tiles",) if self.prefill_whole_tiles else ())
 
     @cute.jit
     def _activation_smem_permuted_offset(self, i: Int32) -> Int32:
@@ -1164,6 +1270,258 @@ class W4A16GemmKernel:
             )
 
     @cute.jit
+    def _run_direct_tile_kslice_f32(
+        self,
+        a_bf16_flat: cute.Tensor,
+        a_alt_bf16_flat: cute.Tensor,
+        b_i32_flat: cute.Tensor,
+        c_f32_flat: cute.Tensor,
+        scales_i32_flat: cute.Tensor,
+        global_scale: cute.Tensor,
+        packed_route_indices: cute.Tensor,
+        block_expert_ids: cute.Tensor,
+        packed_route_count: cute.Tensor,
+        topk_weights_flat: cute.Tensor,
+        c_tmp_f32_flat: cute.Tensor,
+        locks_i32_flat: cute.Tensor,
+        trellis_lut_addr: Int64,
+        smem_base: Int32,
+        tid: Int32,
+        output_n_tile: Int32,
+        route_block_idx: Int32,
+        k_start: Int32,
+        k_len: Int32,
+        active_size_m: Int32,
+    ):
+        route_blocks = packed_route_count[Int32(0)].to(Int32) // Int32(
+            self.moe_block_size
+        )
+        if route_block_idx < route_blocks:
+            expert_idx = block_expert_ids[route_block_idx].to(Int32)
+            if expert_idx >= Int32(0):
+                self._run_tile_m8_f32_out(
+                    a_bf16_flat,
+                    a_alt_bf16_flat,
+                    b_i32_flat,
+                    c_f32_flat,
+                    scales_i32_flat,
+                    global_scale,
+                    packed_route_indices,
+                    topk_weights_flat,
+                    trellis_lut_addr,
+                    smem_base,
+                    tid,
+                    route_block_idx,
+                    expert_idx,
+                    output_n_tile,
+                    k_start,
+                    k_len,
+                    active_size_m,
+                )
+
+    @cute.jit
+    def _run_tile_m8_f32_out(
+        self,
+        a_bf16_flat: cute.Tensor,
+        a_alt_bf16_flat: cute.Tensor,
+        b_i32_flat: cute.Tensor,
+        c_f32_flat: cute.Tensor,
+        scales_i32_flat: cute.Tensor,
+        global_scale: cute.Tensor,
+        packed_route_indices: cute.Tensor,
+        topk_weights_flat: cute.Tensor,
+        trellis_lut_addr: Int64,
+        smem_base: Int32,
+        tid: Int32,
+        route_block_idx: Int32,
+        expert_idx: Int32,
+        output_n_tile: Int32,
+        reduce_k_tile: Int32,
+        reduce_tile_count: Int32,
+        active_size_m: Int32,
+    ):
+        (
+            global_scale_f32,
+            block_valid_rows,
+            a_gl_stride,
+            b_gl_stride,
+            s_gl_stride,
+            scales_expert_off,
+            b_gl_rd_base,
+            a_gl_rd_row,
+            a_gl_rd_col0,
+            a_sh_wr,
+            a_rows_per_iter,
+            b_sh_rd,
+            s_sh_rd,
+        ) = self._tile_common_prologue(
+            global_scale,
+            packed_route_indices,
+            topk_weights_flat,
+            smem_base,
+            tid,
+            route_block_idx,
+            expert_idx,
+            output_n_tile,
+            active_size_m,
+        )
+        a_sh_rd = self._a_shared_read_offset(tid, 8)
+        acc = [
+            cute.make_rmem_tensor((_SCALAR_ACC_FRAGMENT_WIDTH,), cutlass.Float32)
+            for _ in range(16 // _SCALAR_ACC_FRAGMENT_WIDTH)
+        ]
+        for frag in cutlass.range_constexpr(16 // _SCALAR_ACC_FRAGMENT_WIDTH):
+            acc[frag].fill(0.0)
+
+        k_tiles = reduce_tile_count
+        self._prefetch_initial_tiles(
+            a_bf16_flat,
+            a_alt_bf16_flat,
+            b_i32_flat,
+            scales_i32_flat,
+            smem_base,
+            tid,
+            k_tiles,
+            reduce_k_tile,
+            block_valid_rows,
+            a_gl_stride,
+            b_gl_stride,
+            s_gl_stride,
+            scales_expert_off,
+            b_gl_rd_base,
+            a_gl_rd_row,
+            a_gl_rd_col0,
+            a_sh_wr,
+            a_rows_per_iter,
+            output_n_tile,
+            expert_idx,
+            -1,
+        )
+
+        b_scale_cur = cute.make_rmem_tensor((self.b_bundle_rows, 4), Uint32)
+        b_scale_next = cute.make_rmem_tensor((self.b_bundle_rows, 4), Uint32)
+        self._load_b_scale_register_bundle(
+            b_scale_cur,
+            smem_base,
+            tid,
+            b_sh_rd,
+            s_sh_rd,
+            Int32(0),
+            Int32(0),
+            reduce_k_tile,
+            -1,
+        )
+        a_regs_cur = cute.make_rmem_tensor((2,), Uint32)
+        a_regs_next = cute.make_rmem_tensor((2,), Uint32)
+        self._load_a_register_bundle(
+            a_regs_cur,
+            smem_base,
+            a_sh_rd,
+            Int32(0),
+            Int32(0),
+            True,
+        )
+        self._run_mma_pipeline(
+            a_bf16_flat,
+            a_alt_bf16_flat,
+            b_i32_flat,
+            scales_i32_flat,
+            trellis_lut_addr,
+            smem_base,
+            tid,
+            acc,
+            acc,
+            acc,
+            acc,
+            b_scale_cur,
+            b_scale_next,
+            a_regs_cur,
+            a_regs_next,
+            b_sh_rd,
+            s_sh_rd,
+            a_sh_rd,
+            k_tiles,
+            reduce_k_tile,
+            block_valid_rows,
+            a_gl_stride,
+            b_gl_stride,
+            s_gl_stride,
+            scales_expert_off,
+            b_gl_rd_base,
+            a_gl_rd_row,
+            a_gl_rd_col0,
+            a_sh_wr,
+            a_rows_per_iter,
+            output_n_tile,
+            expert_idx,
+            -1,
+            True,
+        )
+        self._fold_cta_partials_m8(acc, smem_base, tid)
+        self._store_tile_m8_f32(
+            acc,
+            c_f32_flat,
+            smem_base,
+            tid,
+            output_n_tile,
+            block_valid_rows,
+            global_scale_f32,
+        )
+
+    @cute.jit
+    def _run_direct_tile(
+        self,
+        a_bf16_flat: cute.Tensor,
+        a_alt_bf16_flat: cute.Tensor,
+        b_i32_flat: cute.Tensor,
+        c_bf16_flat: cute.Tensor,
+        scales_i32_flat: cute.Tensor,
+        global_scale: cute.Tensor,
+        packed_route_indices: cute.Tensor,
+        block_expert_ids: cute.Tensor,
+        packed_route_count: cute.Tensor,
+        topk_weights_flat: cute.Tensor,
+        c_tmp_f32_flat: cute.Tensor,
+        locks_i32_flat: cute.Tensor,
+        trellis_lut_addr: Int64,
+        smem_base: Int32,
+        tid: Int32,
+        output_n_tile: Int32,
+        route_block_idx: Int32,
+        active_size_m: Int32,
+    ):
+        route_blocks = packed_route_count[Int32(0)].to(Int32) // Int32(
+            self.moe_block_size
+        )
+        if route_block_idx < route_blocks:
+            expert_idx = block_expert_ids[route_block_idx].to(Int32)
+            if expert_idx >= Int32(0):
+                self._run_tile(
+                    a_bf16_flat,
+                    a_alt_bf16_flat,
+                    b_i32_flat,
+                    c_bf16_flat,
+                    scales_i32_flat,
+                    global_scale,
+                    packed_route_indices,
+                    topk_weights_flat,
+                    c_tmp_f32_flat,
+                    locks_i32_flat,
+                    trellis_lut_addr,
+                    smem_base,
+                    tid,
+                    route_block_idx,
+                    expert_idx,
+                    output_n_tile,
+                    Int32(0),
+                    Int32(self.k_tiles),
+                    Int32(1),
+                    Int32(0),
+                    Int32(0),
+                    active_size_m,
+                )
+
+    @cute.jit
     def _run_persistent_gemm_general(
         self,
         a_bf16_flat: cute.Tensor,
@@ -1202,13 +1560,15 @@ class W4A16GemmKernel:
         tail_mn_tiles = global_mn_tiles
         full_grid_mn_iters = Int32(0)
         force_one_tile_per_cta = Int32(0)
-        if cutlass.const_expr(self.schedule_whole_tiles):
+        if cutlass.const_expr(self.schedule_whole_tiles or self.prefill_whole_tiles):
             # Whole-tile waves: one CTA computes each mn-tile over the full K,
             # task = cta + wave * grid_x, ragged last wave skipped through the
             # route_block_idx bound below. No split-K tail, no lock traffic.
             tail_mn_tiles = Int32(0)
             full_grid_mn_iters = (global_mn_tiles + grid_x - Int32(1)) // grid_x
-        if cutlass.const_expr(not self.schedule_whole_tiles):
+        if cutlass.const_expr(
+            not (self.schedule_whole_tiles or self.prefill_whole_tiles)
+        ):
             if cutlass.const_expr(self.uses_m_block_8 and not self.small_m_splitk):
                 # TC-decode small-M: when every mn-tile fits inside the launched grid
                 # (FC1 has only route_blocks*n_tiles tiles, far fewer than grid_x),
@@ -1231,7 +1591,10 @@ class W4A16GemmKernel:
                 ):
                     force_one_tile_per_cta = Int32(1)
             whole_k_waves = Int32(0)
-            if cutlass.const_expr(self.weight_layout_block and self.direct_topk_routes):
+            if cutlass.const_expr(
+                self.weight_layout_block
+                and (self.direct_topk_routes or self.nrv1 or self.nrv2)
+            ):
                 if global_mn_tiles >= grid_x:
                     whole_k_waves = Int32(1)
             if cutlass.const_expr(
@@ -1871,9 +2234,16 @@ class W4A16GemmKernel:
 
     @cute.jit
     def _a_shared_read_offset(self, tid: Int32, lanes_per_row: cutlass.Constexpr[int]):
-        a_sh_rd = Int32(self.a_sh_stride) * (
-            (tid & Int32(31)) % Int32(lanes_per_row)
-        ) + (tid & Int32(31)) // Int32(lanes_per_row)
+        if cutlass.const_expr(self.nrv1_a16_perm and lanes_per_row == 8):
+            # PRQ1 A16 M8: lane (token g = lane // 4, q = lane % 4) reads
+            # 16-byte chunk q (K 8q..8q+7) of the warp's K32 in token row g.
+            a_sh_rd = Int32(self.a_sh_stride) * ((tid & Int32(31)) >> Int32(2)) + (
+                tid & Int32(3)
+            )
+        else:
+            a_sh_rd = Int32(self.a_sh_stride) * (
+                (tid & Int32(31)) % Int32(lanes_per_row)
+            ) + (tid & Int32(31)) // Int32(lanes_per_row)
         a_sh_rd += (
             Int32(2)
             * ((tid // Int32(32)) // Int32(self.tb_n_warps))
@@ -2278,8 +2648,424 @@ class W4A16GemmKernel:
         dynamic_pair_override: cutlass.Constexpr[int],
         uses_m_block_8: cutlass.Constexpr[bool],
     ):
-        b_frag = cute.make_rmem_tensor((2, 2), Uint32)
+        # PRQ1 A16 permuted decode caches per-stage words and scales in cols 2..9.
+        b_frag = cute.make_rmem_tensor((2, 10 if self.nrv1_a16_perm else 2), Uint32)
         live_m_blocks = (block_valid_rows + Int32(15)) // Int32(16)
+        if cutlass.const_expr(
+            self.nrv2_rows and self.b_sh_wr_iters == 2 and uses_m_block_8
+        ):
+            # Software-pipeline 256-bit seed loads for the next 4-tile block into
+            # the inactive double-buffer slot: issue half 0 (rows 0..31) at phase
+            # 0 and retire to SMEM after phase 1 MMA; issue half 1 (rows 32..63)
+            # at phase 2 and retire after phase 3 MMA. Each load overlaps two full
+            # K-tiles of MMA while carrying one 8-register vector across iterations.
+            use_2tile_ovl = cutlass.const_expr(
+                not self.preload_all_tiles
+                and self.stages in (2, 3, 4, 5)
+                and self.tile_k == 128
+                and self.size_k % 128 == 0
+                and self.tile_n * (_NRV2_ROWS_SLOT_BYTES // 32) == self.cta_threads * 2
+            )
+            if cutlass.const_expr(use_2tile_ovl and self.stages in (2, 4)):
+                if (reduce_k_tile & Int32(3)) == Int32(0):
+                    f0_n_local = tid >> Int32(2)
+                    f0_chunk = (tid & Int32(3)) << Int32(1)
+                    f1_chunk_id = Int32(self.cta_threads) + tid
+                    f1_n_local = f1_chunk_id >> Int32(2)
+                    f1_chunk = (f1_chunk_id & Int32(3)) << Int32(1)
+                    row_base = Int64(expert_idx) * Int64(self.size_n) + Int64(
+                        output_n_tile
+                    ) * Int64(self.tile_n)
+                    f0_row_off = (row_base + Int64(f0_n_local)) * Int64(
+                        self.size_k // 16
+                    ) + Int64(f0_chunk) * Int64(4)
+                    f1_row_off = (row_base + Int64(f1_n_local)) * Int64(
+                        self.size_k // 16
+                    ) + Int64(f1_chunk) * Int64(4)
+                    w0_off = self._nrv2_rows_word_offset(f0_n_local, f0_chunk, Int32(0))
+                    w1_off = self._nrv2_rows_word_offset(f1_n_local, f1_chunk, Int32(0))
+                    f0_tile_delta = f0_chunk >> Int32(1)
+                    f1_tile_delta = f1_chunk >> Int32(1)
+                    range_end = reduce_k_tile + k_tiles
+                    tile_idx = Int32(0)
+                    while tile_idx < k_tiles:
+                        p_valid0 = Int32(0)
+                        p_addr00 = Int32(0)
+                        p_addr01 = Int32(0)
+                        pv0 = Uint32(0)
+                        pv1 = Uint32(0)
+                        pv2 = Uint32(0)
+                        pv3 = Uint32(0)
+                        pv4 = Uint32(0)
+                        pv5 = Uint32(0)
+                        pv6 = Uint32(0)
+                        pv7 = Uint32(0)
+                        for pipe in cutlass.range_constexpr(4):
+                            if tile_idx < k_tiles:
+                                self._load_a_register_bundle(
+                                    a_regs_next,
+                                    smem_base,
+                                    a_sh_rd,
+                                    Int32(pipe % self.stages),
+                                    Int32(1),
+                                    True,
+                                )
+                                self._prefetch_lookahead_tile(
+                                    a_bf16_flat,
+                                    a_alt_bf16_flat,
+                                    b_i32_flat,
+                                    scales_i32_flat,
+                                    smem_base,
+                                    tid,
+                                    Int32(pipe % self.stages),
+                                    tile_idx,
+                                    k_tiles,
+                                    reduce_k_tile,
+                                    block_valid_rows,
+                                    a_gl_stride,
+                                    b_gl_stride,
+                                    s_gl_stride,
+                                    scales_expert_off,
+                                    b_gl_rd_base,
+                                    a_gl_rd_row,
+                                    a_gl_rd_col0,
+                                    a_sh_wr,
+                                    a_rows_per_iter,
+                                    output_n_tile,
+                                    expert_idx,
+                                    dynamic_pair_override,
+                                    True,
+                                )
+                                cur_abs = reduce_k_tile + tile_idx
+                                if cutlass.const_expr(pipe == 0 or pipe == 2):
+                                    next_block = (cur_abs >> Int32(2)) + Int32(1)
+                                    next_block_tile0 = next_block << Int32(2)
+                                    f_tile = next_block_tile0 + (
+                                        f0_tile_delta
+                                        if cutlass.const_expr(pipe == 0)
+                                        else f1_tile_delta
+                                    )
+                                    if f_tile < range_end:
+                                        f_off = (
+                                            f0_row_off
+                                            if cutlass.const_expr(pipe == 0)
+                                            else f1_row_off
+                                        ) + Int64(next_block_tile0) * Int64(
+                                            self.tile_k // 16
+                                        )
+                                        pv0, pv1, pv2, pv3, pv4, pv5, pv6, pv7 = (
+                                            ld_global_nc_noalloc_evict_first_v8_b32(
+                                                get_ptr_as_int64(b_i32_flat, f_off)
+                                            )
+                                        )
+                                        n_slot_region = (
+                                            smem_base
+                                            + Int32(self.sh_b_off * 16)
+                                            + (next_block & Int32(1))
+                                            * Int32(_NRV2_ROWS_SLOT_BYTES * self.tile_n)
+                                        )
+                                        w_off_p = (
+                                            w0_off
+                                            if cutlass.const_expr(pipe == 0)
+                                            else w1_off
+                                        )
+                                        p_addr00 = n_slot_region + w_off_p
+                                        p_addr01 = n_slot_region + (w_off_p ^ Int32(16))
+                                        p_valid0 = Int32(1)
+                                self._dequant_and_accumulate_nrv2_rows_kpair_m8(
+                                    acc0,
+                                    b_frag,
+                                    a_regs_cur,
+                                    a_regs_next,
+                                    tid,
+                                    smem_base,
+                                    cur_abs,
+                                )
+                                if cutlass.const_expr(pipe == 1 or pipe == 3):
+                                    if p_valid0 != Int32(0):
+                                        st_shared_v4_u32(p_addr00, pv0, pv1, pv2, pv3)
+                                        st_shared_v4_u32(p_addr01, pv4, pv5, pv6, pv7)
+                                        p_valid0 = Int32(0)
+                                cute.arch.cp_async_wait_group(self.stages - 2)
+                                cute.arch.sync_threads()
+                                next_tile = tile_idx + Int32(1)
+                                if next_tile < k_tiles:
+                                    self._load_a_register_bundle(
+                                        a_regs_cur,
+                                        smem_base,
+                                        a_sh_rd,
+                                        Int32((pipe + 1) % self.stages),
+                                        Int32(0),
+                                        True,
+                                    )
+                                tile_idx = next_tile
+                else:
+                    p_valid = Int32(0)
+                    p_addr0 = Int32(0)
+                    p_addr1 = Int32(0)
+                    p_v0 = Uint32(0)
+                    p_v1 = Uint32(0)
+                    p_v2 = Uint32(0)
+                    p_v3 = Uint32(0)
+                    p_v4 = Uint32(0)
+                    p_v5 = Uint32(0)
+                    p_v6 = Uint32(0)
+                    p_v7 = Uint32(0)
+                    tile_idx = Int32(0)
+                    while tile_idx < k_tiles:
+                        for pipe in cutlass.range(
+                            self.stages, unroll=0, unroll_full=True
+                        ):
+                            if tile_idx < k_tiles:
+                                self._load_a_register_bundle(
+                                    a_regs_next,
+                                    smem_base,
+                                    a_sh_rd,
+                                    Int32(pipe),
+                                    Int32(1),
+                                    True,
+                                )
+                                self._prefetch_lookahead_tile(
+                                    a_bf16_flat,
+                                    a_alt_bf16_flat,
+                                    b_i32_flat,
+                                    scales_i32_flat,
+                                    smem_base,
+                                    tid,
+                                    Int32(pipe),
+                                    tile_idx,
+                                    k_tiles,
+                                    reduce_k_tile,
+                                    block_valid_rows,
+                                    a_gl_stride,
+                                    b_gl_stride,
+                                    s_gl_stride,
+                                    scales_expert_off,
+                                    b_gl_rd_base,
+                                    a_gl_rd_row,
+                                    a_gl_rd_col0,
+                                    a_sh_wr,
+                                    a_rows_per_iter,
+                                    output_n_tile,
+                                    expert_idx,
+                                    dynamic_pair_override,
+                                    use_2tile_ovl,
+                                )
+                                cur_abs = reduce_k_tile + tile_idx
+                                cur_block = cur_abs >> Int32(2)
+                                cur_block_tile0 = cur_block << Int32(2)
+                                next_block = cur_block + Int32(1)
+                                next_block_tile0 = next_block << Int32(2)
+                                range_end = reduce_k_tile + k_tiles
+                                if (
+                                    (cur_abs & Int32(1)) == Int32(0)
+                                    and cur_block_tile0 >= reduce_k_tile
+                                    and next_block_tile0 < range_end
+                                ):
+                                    half = (cur_abs >> Int32(1)) & Int32(1)
+                                    f_chunk_id = half * Int32(self.cta_threads) + tid
+                                    f_n_local = f_chunk_id >> Int32(2)
+                                    f_chunk = (f_chunk_id & Int32(3)) << Int32(1)
+                                    f_chunk_tile = next_block_tile0 + (
+                                        f_chunk >> Int32(1)
+                                    )
+                                    if f_chunk_tile < range_end:
+                                        f_off = (
+                                            Int64(expert_idx) * Int64(self.size_n)
+                                            + Int64(output_n_tile) * Int64(self.tile_n)
+                                            + Int64(f_n_local)
+                                        ) * Int64(self.size_k // 16) + (
+                                            Int64(next_block_tile0)
+                                            * Int64(self.tile_k // 16)
+                                            + Int64(f_chunk) * Int64(4)
+                                        )
+                                        (
+                                            p_v0,
+                                            p_v1,
+                                            p_v2,
+                                            p_v3,
+                                            p_v4,
+                                            p_v5,
+                                            p_v6,
+                                            p_v7,
+                                        ) = ld_global_nc_noalloc_evict_first_v8_b32(
+                                            get_ptr_as_int64(b_i32_flat, f_off)
+                                        )
+                                        n_slot_region = (
+                                            smem_base
+                                            + Int32(self.sh_b_off * 16)
+                                            + (next_block & Int32(1))
+                                            * Int32(_NRV2_ROWS_SLOT_BYTES * self.tile_n)
+                                        )
+                                        w_off = self._nrv2_rows_word_offset(
+                                            f_n_local, f_chunk, Int32(0)
+                                        )
+                                        p_addr0 = n_slot_region + w_off
+                                        p_addr1 = n_slot_region + (w_off ^ Int32(16))
+                                        p_valid = Int32(1)
+                                self._dequant_and_accumulate_nrv2_rows_kpair_m8(
+                                    acc0,
+                                    b_frag,
+                                    a_regs_cur,
+                                    a_regs_next,
+                                    tid,
+                                    smem_base,
+                                    cur_abs,
+                                )
+                                if (cur_abs & Int32(1)) != Int32(
+                                    0
+                                ) and p_valid != Int32(0):
+                                    st_shared_v4_u32(p_addr0, p_v0, p_v1, p_v2, p_v3)
+                                    st_shared_v4_u32(p_addr1, p_v4, p_v5, p_v6, p_v7)
+                                    p_valid = Int32(0)
+                                cute.arch.cp_async_wait_group(self.stages - 2)
+                                cute.arch.sync_threads()
+                                next_tile = tile_idx + Int32(1)
+                                if next_tile < k_tiles:
+                                    self._load_a_register_bundle(
+                                        a_regs_cur,
+                                        smem_base,
+                                        a_sh_rd,
+                                        Int32((pipe + 1) % self.stages),
+                                        Int32(0),
+                                        True,
+                                    )
+                                tile_idx = next_tile
+                return
+            p_valid = Int32(0)
+            p_addr0 = Int32(0)
+            p_addr1 = Int32(0)
+            p_v0 = Uint32(0)
+            p_v1 = Uint32(0)
+            p_v2 = Uint32(0)
+            p_v3 = Uint32(0)
+            p_v4 = Uint32(0)
+            p_v5 = Uint32(0)
+            p_v6 = Uint32(0)
+            p_v7 = Uint32(0)
+            tile_idx = Int32(0)
+            while tile_idx < k_tiles:
+                for pipe in cutlass.range(
+                    self.stages,
+                    unroll=0,
+                    unroll_full=True,
+                ):
+                    if tile_idx < k_tiles:
+                        self._load_a_register_bundle(
+                            a_regs_next,
+                            smem_base,
+                            a_sh_rd,
+                            Int32(pipe),
+                            Int32(1),
+                            True,
+                        )
+                        if cutlass.const_expr(not self.preload_all_tiles):
+                            self._prefetch_lookahead_tile(
+                                a_bf16_flat,
+                                a_alt_bf16_flat,
+                                b_i32_flat,
+                                scales_i32_flat,
+                                smem_base,
+                                tid,
+                                Int32(pipe),
+                                tile_idx,
+                                k_tiles,
+                                reduce_k_tile,
+                                block_valid_rows,
+                                a_gl_stride,
+                                b_gl_stride,
+                                s_gl_stride,
+                                scales_expert_off,
+                                b_gl_rd_base,
+                                a_gl_rd_row,
+                                a_gl_rd_col0,
+                                a_sh_wr,
+                                a_rows_per_iter,
+                                output_n_tile,
+                                expert_idx,
+                                dynamic_pair_override,
+                                use_2tile_ovl,
+                            )
+                        cur_abs = reduce_k_tile + tile_idx
+                        if cutlass.const_expr(use_2tile_ovl):
+                            cur_block = cur_abs >> Int32(2)
+                            cur_block_tile0 = cur_block << Int32(2)
+                            next_block = cur_block + Int32(1)
+                            next_block_tile0 = next_block << Int32(2)
+                            range_end = reduce_k_tile + k_tiles
+                            if (
+                                (cur_abs & Int32(1)) == Int32(0)
+                                and cur_block_tile0 >= reduce_k_tile
+                                and next_block_tile0 < range_end
+                            ):
+                                half = (cur_abs >> Int32(1)) & Int32(1)
+                                f_chunk_id = half * Int32(self.cta_threads) + tid
+                                f_n_local = f_chunk_id >> Int32(2)
+                                f_chunk = (f_chunk_id & Int32(3)) << Int32(1)
+                                f_chunk_tile = next_block_tile0 + (f_chunk >> Int32(1))
+                                if f_chunk_tile < range_end:
+                                    f_off = (
+                                        Int64(expert_idx) * Int64(self.size_n)
+                                        + Int64(output_n_tile) * Int64(self.tile_n)
+                                        + Int64(f_n_local)
+                                    ) * Int64(self.size_k // 16) + (
+                                        Int64(next_block_tile0)
+                                        * Int64(self.tile_k // 16)
+                                        + Int64(f_chunk) * Int64(4)
+                                    )
+                                    (
+                                        p_v0,
+                                        p_v1,
+                                        p_v2,
+                                        p_v3,
+                                        p_v4,
+                                        p_v5,
+                                        p_v6,
+                                        p_v7,
+                                    ) = ld_global_nc_noalloc_evict_first_v8_b32(
+                                        get_ptr_as_int64(b_i32_flat, f_off)
+                                    )
+                                    n_slot_region = (
+                                        smem_base
+                                        + Int32(self.sh_b_off * 16)
+                                        + (next_block & Int32(1))
+                                        * Int32(_NRV2_ROWS_SLOT_BYTES * self.tile_n)
+                                    )
+                                    w_off = self._nrv2_rows_word_offset(
+                                        f_n_local, f_chunk, Int32(0)
+                                    )
+                                    p_addr0 = n_slot_region + w_off
+                                    p_addr1 = n_slot_region + (w_off ^ Int32(16))
+                                    p_valid = Int32(1)
+                        self._dequant_and_accumulate_nrv2_rows_kpair_m8(
+                            acc0,
+                            b_frag,
+                            a_regs_cur,
+                            a_regs_next,
+                            tid,
+                            smem_base,
+                            cur_abs,
+                        )
+                        if cutlass.const_expr(use_2tile_ovl):
+                            if (cur_abs & Int32(1)) != Int32(0) and p_valid != Int32(0):
+                                st_shared_v4_u32(p_addr0, p_v0, p_v1, p_v2, p_v3)
+                                st_shared_v4_u32(p_addr1, p_v4, p_v5, p_v6, p_v7)
+                                p_valid = Int32(0)
+                        cute.arch.cp_async_wait_group(self.stages - 2)
+                        cute.arch.sync_threads()
+                        next_tile = tile_idx + Int32(1)
+                        if next_tile < k_tiles:
+                            self._load_a_register_bundle(
+                                a_regs_cur,
+                                smem_base,
+                                a_sh_rd,
+                                Int32((pipe + 1) % self.stages),
+                                Int32(0),
+                                True,
+                            )
+                        tile_idx = next_tile
+            return
+
         tile_idx = Int32(0)
         while tile_idx < k_tiles:
             for pipe in cutlass.range(
@@ -2545,7 +3331,25 @@ class W4A16GemmKernel:
             return
 
         for jj in cutlass.range_constexpr(4):
-            if cutlass.const_expr(self.weight_layout_block):
+            if cutlass.const_expr(self.nrv2_rows):
+                self._load_decode_nrv2_rows_fragment(
+                    b_frag, smem_base, tid, tile_idx, Int32(kk), jj
+                )
+            elif cutlass.const_expr(
+                self.nrv1 and self.nrv1_a16_perm and uses_m_block_8
+            ):
+                self._load_decode_nrv1_perm_fragment(
+                    b_frag, smem_base, tid, pipe, kk, jj
+                )
+            elif cutlass.const_expr(self.nrv1):
+                self._load_decode_nrv1_fragment(
+                    b_frag, smem_base, tid, pipe, Int32(kk), jj
+                )
+            elif cutlass.const_expr(self.nrv2):
+                self._load_decode_nrv2_fragment(
+                    b_frag, smem_base, tid, pipe, Int32(kk), jj
+                )
+            elif cutlass.const_expr(self.weight_layout_block):
                 q0, q1, base_pair, subscale_pair, signs_row1, half = (
                     self._load_iq2_xs_fragment(smem_base, tid, pipe, Int32(kk), jj)
                 )
@@ -2682,42 +3486,47 @@ class W4A16GemmKernel:
                 tid,
             )
 
-        if reduce_slice_count > Int32(1):
-            if cutlass.const_expr(self.weight_layout_block and uses_m_block_8):
-                self._combine_iq2_xs_splitk_partials(
-                    acc0,
-                    c_tmp_f32_flat,
-                    locks_i32_flat,
-                    lock_slot,
-                    reduce_slice_idx,
-                    reduce_slice_count,
-                    tid,
-                )
-            else:
-                self._wait_for_reduction_turn(
-                    locks_i32_flat, lock_slot, reduce_slice_idx, tid
-                )
-                self._combine_splitk_accumulators(
-                    acc0,
-                    acc1,
-                    acc2,
-                    acc3,
-                    c_tmp_f32_flat,
-                    block_valid_rows,
-                    lock_slot,
-                    reduce_slice_idx,
-                    reduce_slice_count,
-                    tid,
-                    uses_m_block_8,
-                )
-                self._publish_reduction_turn(
-                    locks_i32_flat,
-                    lock_slot,
-                    reduce_slice_idx == reduce_slice_count - Int32(1),
-                    tid,
-                )
+        if cutlass.const_expr(
+            not (self.schedule_whole_tiles or self.prefill_whole_tiles)
+        ):
+            if reduce_slice_count > Int32(1):
+                if cutlass.const_expr(self.weight_layout_block and uses_m_block_8):
+                    self._combine_iq2_xs_splitk_partials(
+                        acc0,
+                        c_tmp_f32_flat,
+                        locks_i32_flat,
+                        lock_slot,
+                        reduce_slice_idx,
+                        reduce_slice_count,
+                        tid,
+                    )
+                else:
+                    self._wait_for_reduction_turn(
+                        locks_i32_flat, lock_slot, reduce_slice_idx, tid
+                    )
+                    self._combine_splitk_accumulators(
+                        acc0,
+                        acc1,
+                        acc2,
+                        acc3,
+                        c_tmp_f32_flat,
+                        block_valid_rows,
+                        lock_slot,
+                        reduce_slice_idx,
+                        reduce_slice_count,
+                        tid,
+                        uses_m_block_8,
+                    )
+                    self._publish_reduction_turn(
+                        locks_i32_flat,
+                        lock_slot,
+                        reduce_slice_idx == reduce_slice_count - Int32(1),
+                        tid,
+                    )
 
-        if reduce_slice_idx == reduce_slice_count - Int32(1):
+        if cutlass.const_expr(
+            self.schedule_whole_tiles or self.prefill_whole_tiles
+        ) or (reduce_slice_idx == reduce_slice_count - Int32(1)):
             if cutlass.const_expr(uses_m_block_8):
                 self._store_tile_m8(
                     acc0,
@@ -3103,6 +3912,20 @@ class W4A16GemmKernel:
         pipe: Int32,
         kk: Int32,
     ):
+        if cutlass.const_expr(self.nrv1_a16_perm):
+            # K-permuted fragment matching _load_decode_nrv1_perm_fragment:
+            # step kk reads BF16 pairs (4*kk, 4*kk+1) and (4*kk+2, 4*kk+3)
+            # from the lane's 16-byte chunk.
+            a_addr = (
+                self._int4_addr(
+                    smem_base,
+                    Int32(self.sh_a_off)
+                    + pipe * Int32(self.a_sh_stage)
+                    + self._activation_smem_permuted_offset(a_sh_rd),
+                )
+                + Int32(8) * kk
+            )
+            return ld_shared_u32(a_addr), ld_shared_u32(a_addr + Int32(4))
         a_addr = self._int4_addr(
             smem_base,
             Int32(self.sh_a_off)
@@ -3205,6 +4028,649 @@ class W4A16GemmKernel:
             self._copy_a_register_bundle_m8(dst, src)
         else:
             self._copy_a_register_bundle_large_m(dst, src)
+
+    @cute.jit
+    def _stage_nrv1(
+        self, weights, scales, smem_base, tid, pipe, tile_idx, expert_idx, output_n_tile
+    ):
+        # Seeds: [E,K/16,N/16,8] uint32 (lo16 = row r, hi16 = row r+8).
+        # Scales: [E,K/128,N/16,8,2] uint8.
+        region = (
+            smem_base + Int32(self.sh_b_off * 16) + pipe * Int32(self.b_sh_stage_bytes)
+        )
+        evict_policy = create_l2_evict_first_policy()
+        seed_chunks = self.tile_k * self.tile_n // (8 * 16)
+        for i in cutlass.range_constexpr(
+            _covering_count(seed_chunks, self.cta_threads)
+        ):
+            chunk = Int32(i * self.cta_threads) + tid
+            if cutlass.const_expr(seed_chunks % self.cta_threads == 0) or chunk < Int32(
+                seed_chunks
+            ):
+                kt = chunk // Int32(self.cta_n_blocks * 2)
+                nt = (chunk // Int32(2)) % Int32(self.cta_n_blocks)
+                part = chunk % Int32(2)
+                offset = (
+                    (
+                        Int64(expert_idx) * Int64(self.size_k // 16)
+                        + Int64(tile_idx) * Int64(self.cta_k_blocks)
+                        + Int64(kt)
+                    )
+                    * Int64(self.size_n // 16)
+                    + Int64(output_n_tile) * Int64(self.cta_n_blocks)
+                    + Int64(nt)
+                ) * Int64(8) + Int64(part) * Int64(4)
+                if cutlass.const_expr(self.uses_m_block_8):
+                    cp_async4_shared_global_l2hint(
+                        region + chunk * Int32(16),
+                        get_ptr_as_int64(weights, offset),
+                        evict_policy,
+                    )
+                else:
+                    cp_async4_shared_global(
+                        region + chunk * Int32(16),
+                        get_ptr_as_int64(weights, offset),
+                    )
+        scale_chunks = _covering_count(self.tile_k, self.block_k) * self.cta_n_blocks
+        for i in cutlass.range_constexpr(
+            _covering_count(scale_chunks, self.cta_threads)
+        ):
+            chunk = Int32(i * self.cta_threads) + tid
+            if chunk < Int32(scale_chunks):
+                group = tile_idx * Int32(self.tile_k) // Int32(
+                    self.block_k
+                ) + chunk // Int32(self.cta_n_blocks)
+                nt = output_n_tile * Int32(self.cta_n_blocks) + chunk % Int32(
+                    self.cta_n_blocks
+                )
+                offset = (
+                    (
+                        Int64(expert_idx) * Int64(self.size_k // self.block_k)
+                        + Int64(group)
+                    )
+                    * Int64(self.size_n // 16)
+                    + Int64(nt)
+                ) * Int64(4)
+                if cutlass.const_expr(self.uses_m_block_8):
+                    cp_async4_shared_global_l2hint(
+                        region
+                        + Int32(self.tile_k * self.tile_n // 8)
+                        + chunk * Int32(16),
+                        get_ptr_as_int64(scales, offset),
+                        evict_policy,
+                    )
+                else:
+                    cp_async4_shared_global(
+                        region
+                        + Int32(self.tile_k * self.tile_n // 8)
+                        + chunk * Int32(16),
+                        get_ptr_as_int64(scales, offset),
+                    )
+
+    @cute.jit
+    def _stage_nrv2(
+        self, weights, scales, smem_base, tid, pipe, tile_idx, expert_idx, output_n_tile
+    ):
+        # Seeds: [E,K/16,N/16,8,2] uint32. Scales: [E,K/G,N/16,8,2] uint8.
+        region = (
+            smem_base + Int32(self.sh_b_off * 16) + pipe * Int32(self.b_sh_stage_bytes)
+        )
+        evict_policy = create_l2_evict_first_policy()
+        for i in cutlass.range_constexpr(
+            self.tile_k * self.tile_n // (4 * 16 * self.cta_threads)
+        ):
+            chunk = Int32(i * self.cta_threads) + tid
+            kt = chunk // Int32(self.cta_n_blocks * 4)
+            nt = chunk // Int32(4) % Int32(self.cta_n_blocks)
+            part = chunk % Int32(4)
+            offset = (
+                (
+                    Int64(expert_idx) * Int64(self.size_k // 16)
+                    + Int64(tile_idx) * Int64(self.cta_k_blocks)
+                    + Int64(kt)
+                )
+                * Int64(self.size_n // 16)
+                + Int64(output_n_tile) * Int64(self.cta_n_blocks)
+                + Int64(nt)
+            ) * Int64(16) + Int64(part) * Int64(4)
+            if cutlass.const_expr(self.uses_m_block_8):
+                cp_async4_shared_global_l2hint(
+                    region + chunk * Int32(16),
+                    get_ptr_as_int64(weights, offset),
+                    evict_policy,
+                )
+            else:
+                cp_async4_shared_global(
+                    region + chunk * Int32(16),
+                    get_ptr_as_int64(weights, offset),
+                )
+        scale_chunks = _covering_count(self.tile_k, self.block_k) * self.cta_n_blocks
+        for i in cutlass.range_constexpr(
+            _covering_count(scale_chunks, self.cta_threads)
+        ):
+            chunk = Int32(i * self.cta_threads) + tid
+            if chunk < Int32(scale_chunks):
+                # Two consecutive K64 tiles share one G128 scale group.
+                group = tile_idx * Int32(self.tile_k) // Int32(
+                    self.block_k
+                ) + chunk // Int32(self.cta_n_blocks)
+                nt = output_n_tile * Int32(self.cta_n_blocks) + chunk % Int32(
+                    self.cta_n_blocks
+                )
+                offset = (
+                    (
+                        Int64(expert_idx) * Int64(self.size_k // self.block_k)
+                        + Int64(group)
+                    )
+                    * Int64(self.size_n // 16)
+                    + Int64(nt)
+                ) * Int64(4)
+                if cutlass.const_expr(self.uses_m_block_8):
+                    cp_async4_shared_global_l2hint(
+                        region
+                        + Int32(self.tile_k * self.tile_n // 4)
+                        + chunk * Int32(16),
+                        get_ptr_as_int64(scales, offset),
+                        evict_policy,
+                    )
+                else:
+                    cp_async4_shared_global(
+                        region
+                        + Int32(self.tile_k * self.tile_n // 4)
+                        + chunk * Int32(16),
+                        get_ptr_as_int64(scales, offset),
+                    )
+
+    @cute.jit
+    def _nrv2_rows_word_offset(self, n_local, chunk, word):
+        # A slot row holds one 128-byte block of the seed row (eight 16-byte
+        # chunks). Chunks are XOR-swizzled by (n & 7) so that rows r = 0..7 of
+        # one fragment load hit distinct banks.
+        return (
+            n_local * Int32(_NRV2_ROWS_SLOT_BYTES)
+            + (chunk ^ (n_local & Int32(7))) * Int32(16)
+            + word * Int32(4)
+        )
+
+    @cute.jit
+    def _stage_nrv2_rows_scales(
+        self,
+        scales,
+        smem_base,
+        tid,
+        expert_idx,
+        output_n_tile,
+    ):
+        # Stage the full contiguous [tile_n, K/128] scale slice for this N tile
+        # once per mn-tile via 16-byte coalesced read-only streaming loads
+        # (L1::no_allocate, L2::evict_first). Because tile_n is a multiple of 64
+        # and size_n is divisible by 128, both starting offsets and valid byte
+        # spans are always multiples of 16 bytes.
+        scale_region = (
+            smem_base
+            + Int32(self.sh_b_off * 16)
+            + Int32(self.nrv2_rows_seed_pool_bytes)
+        )
+        scale_chunks = self.tile_n * self.scale_k_groups // 16
+        base_i32 = (
+            Int64(expert_idx) * Int64(self.size_n // 4)
+            + Int64(output_n_tile) * Int64(self.tile_n // 4)
+        ) * Int64(self.scale_k_groups)
+        expert_end_i32 = (
+            Int64(expert_idx + Int32(1))
+            * Int64(self.size_n // 4)
+            * Int64(self.scale_k_groups)
+        )
+        evict_policy = create_l2_evict_first_policy()
+        for i in cutlass.range_constexpr(
+            _covering_count(scale_chunks, self.cta_threads)
+        ):
+            chunk = Int32(i * self.cta_threads) + tid
+            if cutlass.const_expr(
+                scale_chunks % self.cta_threads == 0
+            ) or chunk < Int32(scale_chunks):
+                src_i32 = base_i32 + Int64(chunk) * Int64(4)
+                if (
+                    cutlass.const_expr(not self.has_n_tile_tail)
+                    or src_i32 < expert_end_i32
+                ):
+                    cp_async4_shared_global_l2hint(
+                        scale_region + chunk * Int32(16),
+                        get_ptr_as_int64(scales, src_i32),
+                        evict_policy,
+                    )
+
+    @cute.jit
+    def _stage_nrv2_rows(
+        self,
+        weights,
+        scales,
+        smem_base,
+        tid,
+        pipe,
+        tile_idx,
+        expert_idx,
+        output_n_tile,
+        range_start,
+        range_end,
+        midblock_only_seeds: cutlass.Constexpr[bool] = False,
+    ):
+        seed_pool = smem_base + Int32(self.sh_b_off * 16)
+        # Row-major A4 planes: seeds [E,N,K/16] int32, scales [E,N,K/128] uint8.
+        # Stage one 128-byte seed block per row into a fixed two-slot seed pool
+        # shared across all pipeline stages using non-allocating L2::evict_first
+        # streaming loads. When midblock_only_seeds is set, the MMA loop
+        # software-pipelines full-block transitions and this path handles only
+        # the first transition after a mid-block split-K entry.
+        tiles_per_block = _NRV2_ROWS_SLOT_BYTES * 4 // self.tile_k
+        tiles_per_block_shift = tiles_per_block.bit_length() - 1
+        chunks_per_tile = self.tile_k // 64
+        chunks_per_tile_shift = chunks_per_tile.bit_length() - 1
+        block = tile_idx >> Int32(tiles_per_block_shift)
+        block_tile0 = block << Int32(tiles_per_block_shift)
+        slot = block & Int32(1)
+        slot_region = seed_pool + slot * Int32(_NRV2_ROWS_SLOT_BYTES * self.tile_n)
+        stage_block = (
+            (
+                tile_idx == block_tile0
+                and (block_tile0 - Int32(tiles_per_block)) < range_start
+            )
+            if cutlass.const_expr(midblock_only_seeds)
+            else (tile_idx == block_tile0 or tile_idx == range_start)  # noqa: SIM109
+        )
+        if stage_block:
+            if cutlass.const_expr(
+                self.tile_k >= 128
+                and self.size_k % 128 == 0
+                and self.tile_n * (_NRV2_ROWS_SLOT_BYTES // 32) == self.cta_threads * 2
+            ):
+                # Each 32-byte load covers one K=128 chunk pair (2 x 16B) within
+                # a single K-tile. Issue both row halves before writing SMEM so
+                # the two 256-bit global loads overlap in flight.
+                chunk_id0 = tid
+                n_local0 = chunk_id0 >> Int32(2)
+                chunk0 = (chunk_id0 & Int32(3)) << Int32(1)
+                chunk_tile0 = block_tile0 + (chunk0 >> Int32(chunks_per_tile_shift))
+                chunk_id1 = Int32(self.cta_threads) + tid
+                n_local1 = chunk_id1 >> Int32(2)
+                chunk1 = (chunk_id1 & Int32(3)) << Int32(1)
+                if chunk_tile0 >= tile_idx and chunk_tile0 < range_end:
+                    row_base = Int64(expert_idx) * Int64(self.size_n) + Int64(
+                        output_n_tile
+                    ) * Int64(self.tile_n)
+                    col_off = Int64(block_tile0) * Int64(self.tile_k // 16) + Int64(
+                        chunk0
+                    ) * Int64(4)
+                    off0 = (row_base + Int64(n_local0)) * Int64(
+                        self.size_k // 16
+                    ) + col_off
+                    off1 = (row_base + Int64(n_local1)) * Int64(
+                        self.size_k // 16
+                    ) + col_off
+                    a0, a1, a2, a3, a4, a5, a6, a7 = (
+                        ld_global_nc_noalloc_evict_first_v8_b32(
+                            get_ptr_as_int64(weights, off0)
+                        )
+                    )
+                    b0, b1, b2, b3, b4, b5, b6, b7 = (
+                        ld_global_nc_noalloc_evict_first_v8_b32(
+                            get_ptr_as_int64(weights, off1)
+                        )
+                    )
+                    w_off0 = self._nrv2_rows_word_offset(n_local0, chunk0, Int32(0))
+                    w_off1 = self._nrv2_rows_word_offset(n_local1, chunk1, Int32(0))
+                    st_shared_v4_u32(slot_region + w_off0, a0, a1, a2, a3)
+                    st_shared_v4_u32(slot_region + (w_off0 ^ Int32(16)), a4, a5, a6, a7)
+                    st_shared_v4_u32(slot_region + w_off1, b0, b1, b2, b3)
+                    st_shared_v4_u32(slot_region + (w_off1 ^ Int32(16)), b4, b5, b6, b7)
+            else:
+                evict_policy = create_l2_evict_first_policy()
+                for i in cutlass.range_constexpr(
+                    self.tile_n * (_NRV2_ROWS_SLOT_BYTES // 16) // self.cta_threads
+                ):
+                    chunk_id = Int32(i * self.cta_threads) + tid
+                    n_local = chunk_id >> Int32(3)
+                    chunk = chunk_id & Int32(7)
+                    chunk_tile = block_tile0 + (chunk >> Int32(chunks_per_tile_shift))
+                    if chunk_tile >= tile_idx and chunk_tile < range_end:
+                        offset = (
+                            Int64(expert_idx) * Int64(self.size_n)
+                            + Int64(output_n_tile) * Int64(self.tile_n)
+                            + Int64(n_local)
+                        ) * Int64(self.size_k // 16) + (
+                            Int64(block_tile0) * Int64(self.tile_k // 16)
+                            + Int64(chunk) * Int64(4)
+                        )
+                        v0, v1, v2, v3 = ld_global_nc_noalloc_evict_first_v4_u32(
+                            get_ptr_as_int64(weights, offset), evict_policy
+                        )
+                        st_shared_v4_u32(
+                            slot_region
+                            + self._nrv2_rows_word_offset(n_local, chunk, Int32(0)),
+                            v0,
+                            v1,
+                            v2,
+                            v3,
+                        )
+
+    @cute.jit
+    def _nrv2_scale_pair(self, byte):
+        if cutlass.const_expr(self.nrv2_native_bf16_cvt):
+            pair = (byte & Uint32(255)) * Uint32(0x0101)
+            return Uint32(
+                llvm.inline_asm(
+                    T.i32(),
+                    [pair.ir_value()],
+                    "{ .reg .b16 sf; mov.b32 {sf, _}, $1; "
+                    "cvt.rn.bf16x2.e4m3x2 $0, sf; }",
+                    "=r,r",
+                    has_side_effects=False,
+                    is_align_stack=False,
+                    asm_dialect=llvm.AsmDialect.AD_ATT,
+                )
+            )
+        # Exact E4M3 -> BF16 conversion, including signed zeros and subnormals.
+        normal = ((byte & Uint32(127)) << 4) + Uint32(0x3C00)
+        selector = byte & Uint32(7)
+        low = cute.arch.prmt(Uint32(0xC0800000), Uint32(0x60402000), selector) & Uint32(
+            255
+        )
+        high = cute.arch.prmt(
+            Uint32(0x3B3B3B00), Uint32(0x3C3C3C3C), selector
+        ) & Uint32(255)
+        subnormal = low | (high << 8)
+        mask = Uint32(0) - Uint32((byte & Uint32(0x78)) != 0)
+        bits = (subnormal ^ ((normal ^ subnormal) & mask)) | ((byte & Uint32(128)) << 8)
+        return bits * Uint32(0x00010001)
+
+    @cute.jit
+    def _nrv2_e2m1_pair(self, byte):
+        if cutlass.const_expr(self.nrv2_native_bf16_cvt):
+            return Uint32(
+                llvm.inline_asm(
+                    T.i32(),
+                    [Uint32(byte).ir_value()],
+                    "{ .reg .b8 packed; mov.b32 {packed, _, _, _}, $1; "
+                    "cvt.rn.bf16x2.e2m1x2 $0, packed; }",
+                    "=r,r",
+                    has_side_effects=False,
+                    is_align_stack=False,
+                    asm_dialect=llvm.AsmDialect.AD_ATT,
+                )
+            )
+        selector = (byte & Uint32(7)) | ((byte & Uint32(0x70)) << 4)
+        low = cute.arch.prmt(Uint32(0xC0800000), Uint32(0xC0804000), selector)
+        high = cute.arch.prmt(Uint32(0x3F3F3F00), Uint32(0x40404040), selector)
+        signs = ((byte & Uint32(8)) << 12) | ((byte & Uint32(128)) << 24)
+        return Uint32(low | (high << 8) | signs)
+
+    @cute.jit
+    def _nrv1_pair_hi(self, seed, shift, scale):
+        # PRQ1 dual32 high-half LCG wraps in uint32 (nibbles 8..15).
+        word = Uint32(1103515245) * seed + Uint32(12345)
+        return bfloat2_mul(self._nrv2_e2m1_pair(word >> shift), scale)
+
+    @cute.jit
+    def _nrv2_pair(self, seed, shift, scale):
+        # LCG wraps in uint32. Each seed defines eight E2M1 nibbles.
+        word = Uint32(1664525) * seed + Uint32(1013904223)
+        return bfloat2_mul(self._nrv2_e2m1_pair(word >> shift), scale)
+
+    @cute.jit
+    def _dequant_and_accumulate_nrv2_rows_kpair_m8(
+        self,
+        acc,
+        b_frag: cute.Tensor,
+        a_regs_k0: cute.Tensor,
+        a_regs_k1: cute.Tensor,
+        tid: Int32,
+        smem_base: Int32,
+        abs_tile_idx: Int32,
+    ):
+        tiles_per_block = _NRV2_ROWS_SLOT_BYTES * 4 // self.tile_k
+        tiles_per_block_shift = tiles_per_block.bit_length() - 1
+        chunks_per_tile = self.tile_k // 64
+
+        lane = tid & Int32(31)
+        warp = tid >> Int32(5)
+        warp_row = warp // Int32(self.tb_n_warps)
+        warp_n = warp % Int32(self.tb_n_warps)
+        row = lane >> Int32(2)
+        shift = (lane & Int32(3)) << Int32(3)
+
+        slot = (abs_tile_idx >> Int32(tiles_per_block_shift)) & Int32(1)
+        first_chunk = (abs_tile_idx & Int32(tiles_per_block - 1)) * Int32(
+            chunks_per_tile
+        )
+        kt0 = Int32(2) * warp_row
+        chunk = first_chunk + (kt0 >> Int32(2))
+        word0 = kt0 & Int32(3)
+
+        seed_pool = smem_base + Int32(self.sh_b_off * 16)
+        slot_region = seed_pool + slot * Int32(_NRV2_ROWS_SLOT_BYTES * self.tile_n)
+        base_n = Int32(4) * warp_n * Int32(16) + row
+        swizzled_col = (chunk ^ row) * Int32(16) + word0 * Int32(4)
+        base_seed_addr = (
+            slot_region + base_n * Int32(_NRV2_ROWS_SLOT_BYTES) + swizzled_col
+        )
+
+        if cutlass.const_expr(self.tile_k == self.block_k):
+            group = abs_tile_idx
+        elif cutlass.const_expr(self.tile_k * 2 == self.block_k):
+            group = abs_tile_idx >> Int32(1)
+        else:
+            group = abs_tile_idx * Int32(self.tile_k) // Int32(self.block_k)
+        scale_base = (
+            seed_pool
+            + Int32(self.nrv2_rows_seed_pool_bytes)
+            + base_n * Int32(self.scale_k_groups)
+            + group
+        )
+
+        for jj in cutlass.range_constexpr(4):
+            q0_k0, q0_k1 = ld_shared_v2_u32(
+                base_seed_addr + Int32(jj * 16 * _NRV2_ROWS_SLOT_BYTES)
+            )
+            q1_k0, q1_k1 = ld_shared_v2_u32(
+                base_seed_addr + Int32((jj * 16 + 8) * _NRV2_ROWS_SLOT_BYTES)
+            )
+            s_addr = scale_base + Int32(jj * 16 * self.scale_k_groups)
+            b0 = ld_shared_u8_offset(s_addr, 0)
+            b1 = ld_shared_u8_offset(s_addr, 8 * self.scale_k_groups)
+            s0 = self._nrv2_scale_pair(b0)
+            s1 = self._nrv2_scale_pair(b1)
+
+            b_frag[0, 0] = self._nrv2_pair(q0_k0 & Uint32(65535), shift, s0)
+            b_frag[0, 1] = self._nrv2_pair(q0_k0 >> 16, shift, s0)
+            b_frag[1, 0] = self._nrv2_pair(q1_k0 & Uint32(65535), shift, s1)
+            b_frag[1, 1] = self._nrv2_pair(q1_k0 >> 16, shift, s1)
+            self._mma_accumulate_m8(acc, jj, a_regs_k0, b_frag)
+
+            b_frag[0, 0] = self._nrv2_pair(q0_k1 & Uint32(65535), shift, s0)
+            b_frag[0, 1] = self._nrv2_pair(q0_k1 >> 16, shift, s0)
+            b_frag[1, 0] = self._nrv2_pair(q1_k1 & Uint32(65535), shift, s1)
+            b_frag[1, 1] = self._nrv2_pair(q1_k1 >> 16, shift, s1)
+            self._mma_accumulate_m8(acc, jj, a_regs_k1, b_frag)
+
+    @cute.jit
+    def _load_decode_nrv2_rows_fragment(
+        self, frag, smem_base, tid, abs_tile_idx, kk, jj: cutlass.Constexpr[int]
+    ):
+        tiles_per_block = _NRV2_ROWS_SLOT_BYTES * 4 // self.tile_k
+        tiles_per_block_shift = tiles_per_block.bit_length() - 1
+        chunks_per_tile = self.tile_k // 64
+        lane = tid & Int32(31)
+        warp = tid >> Int32(5)
+        kt = Int32(self.b_sh_wr_iters) * (warp // Int32(self.tb_n_warps)) + kk
+        nt = Int32(4) * (warp % Int32(self.tb_n_warps)) + Int32(jj)
+        row = lane >> Int32(2)
+        n0 = nt * Int32(16) + row
+        slot = (abs_tile_idx >> Int32(tiles_per_block_shift)) & Int32(1)
+        seed_pool = smem_base + Int32(self.sh_b_off * 16)
+        slot_region = seed_pool + slot * Int32(_NRV2_ROWS_SLOT_BYTES * self.tile_n)
+        chunk = (abs_tile_idx & Int32(tiles_per_block - 1)) * Int32(chunks_per_tile) + (
+            kt >> Int32(2)
+        )
+        word = kt & Int32(3)
+        q0_addr = slot_region + self._nrv2_rows_word_offset(n0, chunk, word)
+        q0 = ld_shared_u32(q0_addr)
+        q1 = ld_shared_u32(q0_addr + Int32(8 * _NRV2_ROWS_SLOT_BYTES))
+        if cutlass.const_expr(self.tile_k == self.block_k):
+            group = abs_tile_idx
+        elif cutlass.const_expr(self.tile_k * 2 == self.block_k):
+            group = abs_tile_idx >> Int32(1)
+        else:
+            group = abs_tile_idx * Int32(self.tile_k) // Int32(self.block_k)
+        scale_addr = (
+            seed_pool
+            + Int32(self.nrv2_rows_seed_pool_bytes)
+            + n0 * Int32(self.scale_k_groups)
+            + group
+        )
+        b0 = ld_shared_u8_offset(scale_addr, 0)
+        b1 = ld_shared_u8_offset(scale_addr, 8 * self.scale_k_groups)
+        s0 = self._nrv2_scale_pair(b0)
+        s1 = self._nrv2_scale_pair(b1)
+        shift = (lane & Int32(3)) << Int32(3)
+        frag[0, 0] = self._nrv2_pair(q0 & Uint32(65535), shift, s0)
+        frag[0, 1] = self._nrv2_pair(q0 >> 16, shift, s0)
+        frag[1, 0] = self._nrv2_pair(q1 & Uint32(65535), shift, s1)
+        frag[1, 1] = self._nrv2_pair(q1 >> 16, shift, s1)
+
+    @cute.jit
+    def _load_decode_nrv1_perm_fragment(
+        self,
+        frag,
+        smem_base,
+        tid,
+        pipe,
+        kk: cutlass.Constexpr[int],
+        jj: cutlass.Constexpr[int],
+    ):
+        """PRQ1 A16 M8 fragment with the K permutation of _load_a_registers_m8.
+
+        Each warp owns K32 (two K16 seeds). Lane q of a quad expands word
+        q % 2 of seed q // 2 once at kk == 0 (one IMAD for dual32) and caches
+        the expanded word and BF16x2 scale in frag[r, 2 + jj] and
+        frag[r, 6 + jj] for kk == 1.
+        """
+        if cutlass.const_expr(kk == 0):
+            lane = tid & Int32(31)
+            warp = tid >> Int32(5)
+            kt = Int32(self.b_sh_wr_iters) * (warp // Int32(self.tb_n_warps)) + (
+                (lane >> Int32(1)) & Int32(1)
+            )
+            nt = Int32(4) * (warp % Int32(self.tb_n_warps)) + Int32(jj)
+            row = lane >> Int32(2)
+            region = (
+                smem_base
+                + Int32(self.sh_b_off * 16)
+                + pipe * Int32(self.b_sh_stage_bytes)
+            )
+            q = ld_shared_u32(
+                region
+                + ((kt * Int32(self.cta_n_blocks) + nt) * Int32(8) + row) * Int32(4)
+            )
+            scale_addr = (
+                region
+                + Int32(self.tile_k * self.tile_n // 8)
+                + (
+                    (kt // Int32(self.block_k // 16) * Int32(self.cta_n_blocks) + nt)
+                    * Int32(16)
+                    + row * Int32(2)
+                )
+            )
+            scale_bytes = Uint32(ld_shared_u16_zx(scale_addr))
+            s0 = self._nrv2_scale_pair(scale_bytes & Uint32(255))
+            s1 = self._nrv2_scale_pair(scale_bytes >> 8)
+            odd = Uint32(0) - (Uint32(lane) & Uint32(1))
+            frag[0, 2 + jj] = nrv1_fp4_word_sel(
+                q & Uint32(65535), Uint32(0), odd, "dual32"
+            )
+            frag[1, 2 + jj] = nrv1_fp4_word_sel(
+                q >> Uint32(16), Uint32(0), odd, "dual32"
+            )
+            frag[0, 6 + jj] = s0
+            frag[1, 6 + jj] = s1
+        for r in cutlass.range_constexpr(2):
+            frag[r, 0] = bfloat2_mul(
+                self._nrv2_e2m1_pair(frag[r, 2 + jj] >> Uint32(16 * kk)),
+                frag[r, 6 + jj],
+            )
+            frag[r, 1] = bfloat2_mul(
+                self._nrv2_e2m1_pair(frag[r, 2 + jj] >> Uint32(16 * kk + 8)),
+                frag[r, 6 + jj],
+            )
+
+    @cute.jit
+    def _load_decode_nrv1_fragment(
+        self, frag, smem_base, tid, pipe, kk, jj: cutlass.Constexpr[int]
+    ):
+        lane = tid & Int32(31)
+        warp = tid >> Int32(5)
+        kt = Int32(self.b_sh_wr_iters) * (warp // Int32(self.tb_n_warps)) + kk
+        nt = Int32(4) * (warp % Int32(self.tb_n_warps)) + Int32(jj)
+        row = lane // Int32(4)
+        region = (
+            smem_base + Int32(self.sh_b_off * 16) + pipe * Int32(self.b_sh_stage_bytes)
+        )
+        q = ld_shared_u32(
+            region + ((kt * Int32(self.cta_n_blocks) + nt) * Int32(8) + row) * Int32(4)
+        )
+        scale_addr = (
+            region
+            + Int32(self.tile_k * self.tile_n // 8)
+            + (
+                (kt // Int32(self.block_k // 16) * Int32(self.cta_n_blocks) + nt)
+                * Int32(16)
+                + row * Int32(2)
+            )
+        )
+        scale_bytes = Uint32(ld_shared_u16_zx(scale_addr))
+        s0 = self._nrv2_scale_pair(scale_bytes & Uint32(255))
+        s1 = self._nrv2_scale_pair(scale_bytes >> 8)
+        shift = (lane & Int32(3)) * Int32(8)
+        seed0 = q & Uint32(65535)
+        seed1 = q >> Uint32(16)
+        frag[0, 0] = self._nrv2_pair(seed0, shift, s0)
+        frag[0, 1] = self._nrv1_pair_hi(seed0, shift, s0)
+        frag[1, 0] = self._nrv2_pair(seed1, shift, s1)
+        frag[1, 1] = self._nrv1_pair_hi(seed1, shift, s1)
+
+    @cute.jit
+    def _load_decode_nrv2_fragment(
+        self, frag, smem_base, tid, pipe, kk, jj: cutlass.Constexpr[int]
+    ):
+        lane = tid & Int32(31)
+        warp = tid >> Int32(5)
+        kt = Int32(self.b_sh_wr_iters) * (warp // Int32(self.tb_n_warps)) + kk
+        nt = Int32(4) * (warp % Int32(self.tb_n_warps)) + Int32(jj)
+        row = lane // Int32(4)
+        region = (
+            smem_base + Int32(self.sh_b_off * 16) + pipe * Int32(self.b_sh_stage_bytes)
+        )
+        q0, q1 = ld_shared_v2_u32(
+            region
+            + ((kt * Int32(self.cta_n_blocks) + nt) * Int32(16) + row * Int32(2))
+            * Int32(4)
+        )
+        scale_addr = (
+            region
+            + Int32(self.tile_k * self.tile_n // 4)
+            + (
+                (kt // Int32(self.block_k // 16) * Int32(self.cta_n_blocks) + nt)
+                * Int32(16)
+                + row * Int32(2)
+            )
+        )
+        scale_bytes = Uint32(ld_shared_u16_zx(scale_addr))
+        s0 = self._nrv2_scale_pair(scale_bytes & Uint32(255))
+        s1 = self._nrv2_scale_pair(scale_bytes >> 8)
+        shift = (lane & Int32(3)) * Int32(8)
+        frag[0, 0] = self._nrv2_pair(q0 & Uint32(65535), shift, s0)
+        frag[0, 1] = self._nrv2_pair(q0 >> 16, shift, s0)
+        frag[1, 0] = self._nrv2_pair(q1 & Uint32(65535), shift, s1)
+        frag[1, 1] = self._nrv2_pair(q1 >> 16, shift, s1)
 
     @cute.jit
     def _load_iq2_xs_fragment(
@@ -4489,7 +5955,12 @@ class W4A16GemmKernel:
         output_n_tile: Int32,
         expert_idx: Int32,
         dynamic_pair_override: cutlass.Constexpr[int],
+        range_start: Int32,
+        range_end: Int32,
+        midblock_only_seeds: cutlass.Constexpr[bool] = False,
     ):
+        # range_start/range_end: the absolute K tiles [start, end) of this CTA's
+        # current mn-tile (used by the NRV2 row-major staging only).
         for i in cutlass.range_constexpr(self.a_sh_wr_iters):
             row = a_rows_per_iter * Int32(i) + a_gl_rd_row
             route_index = Int32(0)
@@ -4532,13 +6003,79 @@ class W4A16GemmKernel:
                             a_dst, Uint32(0), Uint32(0), Uint32(0), Uint32(0)
                         )
             else:
-                cp_async4_shared_global_pred(
-                    a_dst,
-                    a_src,
-                    (row < block_valid_rows).to(Int32),
-                )
+                if cutlass.const_expr(
+                    self.a_sh_wr_iters * self.a_sh_wr_delta > self.a_sh_stage
+                ):
+                    if row < Int32(self.a_sh_stage // self.a_sh_stride):
+                        if cutlass.const_expr(
+                            self.nrv2_rows
+                            or ((self.nrv1 or self.nrv2) and self.uses_m_block_8)
+                        ):
+                            cp_async4_shared_global_pred_l2_256b(
+                                a_dst,
+                                a_src,
+                                (row < block_valid_rows).to(Int32),
+                            )
+                        else:
+                            cp_async4_shared_global_pred(
+                                a_dst,
+                                a_src,
+                                (row < block_valid_rows).to(Int32),
+                            )
+                else:
+                    if cutlass.const_expr(
+                        self.nrv2_rows
+                        or ((self.nrv1 or self.nrv2) and self.uses_m_block_8)
+                    ):
+                        cp_async4_shared_global_pred_l2_256b(
+                            a_dst,
+                            a_src,
+                            (row < block_valid_rows).to(Int32),
+                        )
+                    else:
+                        cp_async4_shared_global_pred(
+                            a_dst,
+                            a_src,
+                            (row < block_valid_rows).to(Int32),
+                        )
 
-        if cutlass.const_expr(self.weight_layout_block):
+        if cutlass.const_expr(self.nrv2_rows):
+            self._stage_nrv2_rows(
+                b_i32_flat,
+                scales_i32_flat,
+                smem_base,
+                tid,
+                pipe,
+                tile_idx,
+                expert_idx,
+                output_n_tile,
+                range_start,
+                range_end,
+                midblock_only_seeds,
+            )
+        elif cutlass.const_expr(self.nrv1):
+            self._stage_nrv1(
+                b_i32_flat,
+                scales_i32_flat,
+                smem_base,
+                tid,
+                pipe,
+                tile_idx,
+                expert_idx,
+                output_n_tile,
+            )
+        elif cutlass.const_expr(self.nrv2):
+            self._stage_nrv2(
+                b_i32_flat,
+                scales_i32_flat,
+                smem_base,
+                tid,
+                pipe,
+                tile_idx,
+                expert_idx,
+                output_n_tile,
+            )
+        elif cutlass.const_expr(self.weight_layout_block):
             n16_total = self.size_n // 16
             chunks_per_k16 = self.cta_n_blocks * (self.block_tile_bytes // 16)
             total_chunks = self.cta_k_blocks * chunks_per_k16
@@ -5141,6 +6678,15 @@ class W4A16GemmKernel:
                     st_shared_u32(addr, first)
                     st_shared_u32(addr + Int32(4), end)
             cute.arch.sync_threads()
+        if cutlass.const_expr(self.nrv2_rows):
+            if k_tiles > Int32(0):
+                self._stage_nrv2_rows_scales(
+                    scales_i32_flat,
+                    smem_base,
+                    tid,
+                    expert_idx,
+                    output_n_tile,
+                )
         for pipe in cutlass.range_constexpr(
             self.k_tiles if self.preload_all_tiles else self.stages - 1
         ):
@@ -5167,6 +6713,8 @@ class W4A16GemmKernel:
                     output_n_tile,
                     expert_idx,
                     dynamic_pair_override,
+                    reduce_k_tile,
+                    reduce_k_tile + k_tiles,
                 )
             elif cutlass.const_expr(not self.preload_all_tiles):
                 cute.arch.cp_async_commit_group()
@@ -5211,6 +6759,7 @@ class W4A16GemmKernel:
         output_n_tile: Int32,
         expert_idx: Int32,
         dynamic_pair_override: cutlass.Constexpr[int],
+        midblock_only_seeds: cutlass.Constexpr[bool] = False,
     ):
         fetch_tile = tile_idx + Int32(self.stages - 1)
         if fetch_tile < k_tiles:
@@ -5236,6 +6785,9 @@ class W4A16GemmKernel:
                 output_n_tile,
                 expert_idx,
                 dynamic_pair_override,
+                reduce_k_tile,
+                reduce_k_tile + k_tiles,
+                midblock_only_seeds,
             )
         else:
             cute.arch.cp_async_commit_group()
@@ -5619,6 +7171,88 @@ class W4A16GemmKernel:
                     )
             c_gl_wr += c_gl_wr_delta
             c_sh_rd += c_sh_rd_delta
+        cute.arch.sync_threads()
+
+    @cute.jit
+    def _store_tile_m8_f32(
+        self,
+        acc,
+        c_f32_flat: cute.Tensor,
+        smem_base: Int32,
+        tid: Int32,
+        output_n_tile: Int32,
+        block_valid_rows: Int32,
+        global_scale_f32: cutlass.Float32,
+    ):
+        c_sh_stride = Int32(2 * self.cta_n_blocks + 1)
+        row_elems = Int32(8) * c_sh_stride
+        c_sh_wr = (
+            row_elems * (((tid & Int32(31)) % Int32(4)) * Int32(2))
+            + (tid & Int32(31)) // Int32(4)
+            + Int32(64) * (tid // Int32(32))
+        )
+        if tid // Int32(32) < Int32(self.tb_n_warps):
+            for jj in cutlass.range_constexpr(4):
+                wr = c_sh_wr + Int32(16 * jj)
+                st_shared_f32(
+                    smem_base + Int32(self.sh_red_off * 16) + (wr * Int32(4)),
+                    acc[(jj * 4) // _SCALAR_ACC_FRAGMENT_WIDTH][
+                        (jj * 4) % _SCALAR_ACC_FRAGMENT_WIDTH
+                    ]
+                    * global_scale_f32,
+                )
+                st_shared_f32(
+                    smem_base
+                    + Int32(self.sh_red_off * 16)
+                    + ((wr + row_elems) * Int32(4)),
+                    acc[(jj * 4 + 1) // _SCALAR_ACC_FRAGMENT_WIDTH][
+                        (jj * 4 + 1) % _SCALAR_ACC_FRAGMENT_WIDTH
+                    ]
+                    * global_scale_f32,
+                )
+                st_shared_f32(
+                    smem_base
+                    + Int32(self.sh_red_off * 16)
+                    + ((wr + Int32(8)) * Int32(4)),
+                    acc[(jj * 4 + 2) // _SCALAR_ACC_FRAGMENT_WIDTH][
+                        (jj * 4 + 2) % _SCALAR_ACC_FRAGMENT_WIDTH
+                    ]
+                    * global_scale_f32,
+                )
+                st_shared_f32(
+                    smem_base
+                    + Int32(self.sh_red_off * 16)
+                    + ((wr + Int32(8) + row_elems) * Int32(4)),
+                    acc[(jj * 4 + 3) // _SCALAR_ACC_FRAGMENT_WIDTH][
+                        (jj * 4 + 3) % _SCALAR_ACC_FRAGMENT_WIDTH
+                    ]
+                    * global_scale_f32,
+                )
+        cute.arch.sync_threads()
+
+        vec4s_per_row = self.tile_n // 4
+        total_vec4s = 8 * vec4s_per_row
+        iters = _covering_count(total_vec4s, self.cta_threads)
+        for it in cutlass.range_constexpr(iters):
+            idx = Int32(it * self.cta_threads) + tid
+            if idx < Int32(total_vec4s):
+                row = idx // Int32(vec4s_per_row)
+                col_v4 = idx - row * Int32(vec4s_per_row)
+                if row < block_valid_rows:
+                    route_index = ld_shared_i32_relaxed(
+                        smem_base + Int32(self.sh_route_off * 16) + row * Int32(4)
+                    )
+                    v0, v1, v2, v3 = ld_shared_v4_f32(
+                        smem_base
+                        + Int32(self.sh_red_off * 16)
+                        + (row * row_elems + col_v4 * Int32(4)) * Int32(4)
+                    )
+                    dst_elem = Int64(route_index) * Int64(self.size_n) + Int64(
+                        output_n_tile * Int32(self.tile_n) + col_v4 * Int32(4)
+                    )
+                    st_global_v4_f32(
+                        get_ptr_as_int64(c_f32_flat, dst_elem), v0, v1, v2, v3
+                    )
         cute.arch.sync_threads()
 
     @cute.jit

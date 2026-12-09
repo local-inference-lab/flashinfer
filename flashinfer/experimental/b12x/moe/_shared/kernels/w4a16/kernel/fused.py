@@ -26,6 +26,7 @@ from b12x._lib.intrinsics.math import fmax_f32
 from b12x._lib.intrinsics.memory import get_ptr_as_int64
 from b12x._lib.intrinsics.sync import ld_global_acquire_i32
 from b12x._lib.intrinsics.memory import ld_global_nc_v4_u32
+from b12x._lib.intrinsics.memory import ld_global_v4_f32
 from b12x._lib.intrinsics.memory import ld_global_v4_u32
 from b12x._lib.intrinsics.atomics import ld_shared_f32
 from b12x.moe._shared.kernels.activations import normalize_moe_activation
@@ -43,6 +44,7 @@ from b12x.moe._shared.kernels.w4a16.host import validate_activation
 from b12x._lib.intrinsics.reduction import warp_reduce
 from b12x.moe._shared.kernels.w4a16.kernel.config import (
     _ALLOWED_ROUTED_SIZES,
+    _COMPACT_BLOCK_LAYOUTS,
     _FP32_TOPK_WEIGHTS,
     _LUT_E4M3_SMEM_REGION_BYTES,
     _LUT_E4M3_VALUE_TABLE_ENTRIES,
@@ -118,6 +120,7 @@ class W4A16FusedMoeKernel:
         small_m_occupancy: int | None = None,
         csf_inline_scales: bool = False,
         split_projections: bool = False,
+        split_fused_sum: bool = False,
     ):
         activation = normalize_moe_activation(activation)
         is_gated = validate_activation(activation)
@@ -184,15 +187,24 @@ class W4A16FusedMoeKernel:
             "iq2_xs",
             "iq2_xxs",
             "q8_0",
+            "nrv1",
+            "nrv2",
         }
         self.top_k = int(top_k)
         self.moe_block_size = int(moe_block_size)
         # Stripe split-K spreads each mn-tile's K range across many CTAs for
         # decode-heavy small-M phases. It is incompatible with whole-tile
         # scheduling and grouped FC2 route subtiles.
-        self.small_m_splitk = (
-            weight_layout in BLOCK_CODECS and moe_block_size == 8
-        ) or _w4a16_small_m_splitk_enabled()
+        self.split_noncoop_tiles = bool(
+            split_projections and weight_layout in {"nrv1", "nrv2"}
+        )
+        self.split_fused_sum = bool(split_fused_sum)
+        self.small_m_splitk = (not self.split_noncoop_tiles) and (
+            (weight_layout in _COMPACT_BLOCK_LAYOUTS and moe_block_size == 8)
+            or _w4a16_small_m_splitk_enabled()
+        )
+        if self.split_noncoop_tiles:
+            schedule_whole_tiles = True
         if self.small_m_splitk:
             schedule_whole_tiles = False
             fc2_schedule_route_block_factor = 1
@@ -221,10 +233,11 @@ class W4A16FusedMoeKernel:
             )
         self.split_projections = split_projections
         if split_projections and not (
-            is_gated
+            (
+                (is_gated and weight_layout == "packed" and scale_format == "e8m0_k32")
+                or (not is_gated and weight_layout in {"nrv1", "nrv2"})
+            )
             and element_dtype == "bf16"
-            and weight_layout == "packed"
-            and scale_format == "e8m0_k32"
             and not direct_topk_routes
             and not use_expert_map
             and not full_rotation
@@ -235,7 +248,7 @@ class W4A16FusedMoeKernel:
             and not csf_inline_scales
         ):
             raise ValueError(
-                "split projections require packed BF16 gated MXFP4 experts with separate route reduction"
+                "split projections require packed BF16 gated MXFP4 or NRV2 experts with separate route reduction"
             )
         self.activation = activation
         self.activation_is_gated = is_gated
@@ -466,7 +479,10 @@ class W4A16FusedMoeKernel:
             single_token_route_fast_path=size_m == 1 and not self.direct_topk_routes,
             direct_topk_routes=self.direct_topk_routes,
             fused_topk_sum=(
-                (self.tc_decode_fused_sum and weight_layout not in BLOCK_CODECS)
+                (
+                    self.tc_decode_fused_sum
+                    and weight_layout not in _COMPACT_BLOCK_LAYOUTS
+                )
                 or self.prefill_fused_sum_fp32
             ),
             fused_sum_fp32=self.prefill_fused_sum_fp32,
@@ -486,6 +502,20 @@ class W4A16FusedMoeKernel:
             small_m_occupancy=small_m_occupancy,
             csf_inline_scales=csf_inline_scales,
         )
+        if self.split_fused_sum and not (
+            self.split_noncoop_tiles
+            and self.fc2.uses_m_block_8
+            and self.fc2.k_tiles >= 8
+            and self.fc2.k_tiles % 2 == 0
+            and not self.zero_fc2_output
+            and not self.fc2.has_n_tile_tail
+            and not self.tc_decode_fused_sum
+            and not self.prefill_fused_sum_fp32
+            and not self.collect_activation_amax
+        ):
+            raise ValueError(
+                "split_fused_sum requires split non-cooperative m-block-8 NRV2 FC2 split-K=2"
+            )
         self.cta_threads = max(self.fc1.cta_threads, self.fc2.cta_threads)
         if self.fc1.cta_threads != self.fc2.cta_threads:
             raise ValueError(
@@ -635,6 +665,8 @@ class W4A16FusedMoeKernel:
             self.sms,
             self.shared_words,
             self.blocks_per_sm,
+            self.split_noncoop_tiles,
+            self.split_fused_sum,
         )
 
     @cute.jit
@@ -936,7 +968,13 @@ class W4A16FusedMoeKernel:
             # leaving the GEMM work partition and accumulation order intact.
             for phase in cutlass.range_constexpr(2):
                 if cutlass.const_expr(phase == 0):
-                    inputs, weights, output = a_bf16_flat, w13_i32_flat, fc1_bf16_flat
+                    inputs = a_bf16_flat
+                    weights = w13_i32_flat
+                    output = (
+                        fc1_bf16_flat
+                        if cutlass.const_expr(self.activation_is_gated)
+                        else activated_bf16_flat
+                    )
                     scales, gains, partials = (
                         w13_scales_i32_flat,
                         w13_global_scale,
@@ -944,32 +982,33 @@ class W4A16FusedMoeKernel:
                     )
                     rows = active_m
                 else:
-                    elems = (
-                        self.top_k
-                        * self.intermediate_size
-                        // self.activation_vector_elements
-                    )
-                    blocks = cutlass.max(
-                        Int32(1),
-                        cutlass.min(
-                            grid_x,
-                            (active_m * elems + self.cta_threads - 1)
-                            // self.cta_threads,
-                        ),
-                    )
-                    self.pointwise_phase(
-                        fc1_bf16_flat,
-                        activated_bf16_flat,
-                        fc2_bf16_flat,
-                        rot_scales_flat,
-                        locks_i32_flat,
-                        active_m,
-                        False,
-                    ).launch(
-                        grid=(blocks, 1, 1),
-                        block=(self.cta_threads, 1, 1),
-                        stream=stream,
-                    )
+                    if cutlass.const_expr(self.activation_is_gated):
+                        elems = (
+                            self.top_k
+                            * self.intermediate_size
+                            // self.activation_vector_elements
+                        )
+                        blocks = cutlass.max(
+                            Int32(1),
+                            cutlass.min(
+                                grid_x,
+                                (active_m * elems + self.cta_threads - 1)
+                                // self.cta_threads,
+                            ),
+                        )
+                        self.pointwise_phase(
+                            fc1_bf16_flat,
+                            activated_bf16_flat,
+                            fc2_bf16_flat,
+                            rot_scales_flat,
+                            locks_i32_flat,
+                            active_m,
+                            False,
+                        ).launch(
+                            grid=(blocks, 1, 1),
+                            block=(self.cta_threads, 1, 1),
+                            stream=stream,
+                        )
                     if cutlass.const_expr(self.zero_fc2_output):
                         # FC1 and FC2 may alias, so clearing FC2 follows activation.
                         self.pointwise_phase(
@@ -996,28 +1035,242 @@ class W4A16FusedMoeKernel:
                         fc2_c_tmp_f32_flat,
                     )
                     rows = active_m * Int32(self.top_k)
-                self.projection_phase(
-                    inputs,
-                    weights,
-                    output,
-                    scales,
-                    gains,
-                    packed_route_indices,
-                    block_expert_ids,
-                    packed_route_count,
-                    topk_weights_flat,
-                    partials,
-                    locks_i32_flat,
-                    rows,
-                    phase,
-                ).launch(
-                    grid=(grid_x, 1, 1),
-                    block=(self.cta_threads, 1, 1),
-                    min_blocks_per_mp=self.blocks_per_sm,
-                    cooperative=True,
-                    preferred_smem_carveout=self.smem_carveout,
-                    stream=stream,
-                )
+                if cutlass.const_expr(self.split_noncoop_tiles):
+                    phase_gemm = (
+                        self.fc1 if cutlass.const_expr(phase == 0) else self.fc2
+                    )
+                    fc2_splitk2_eligible = (
+                        phase == 1
+                        and self.fc2.uses_m_block_8
+                        and self.fc2.k_tiles >= 8
+                        and self.fc2.k_tiles % 2 == 0
+                        and not self.zero_fc2_output
+                        and not self.fc2.has_n_tile_tail
+                    )
+                    # Split-K=2 improves SM utilization at tiny M (e.g., M=1),
+                    # but at larger M*top_k (e.g., M=8, top_k=22) the direct
+                    # grid already saturates all SMs; avoiding split-K=2 skips
+                    # duplicate scale staging, mid-block nrv2_rows splits, and
+                    # 4x larger FP32 partial traffic.
+                    fc2_use_splitk2 = (
+                        fc2_splitk2_eligible
+                        and self.fc2.n_tiles * self.size_m * self.top_k < self.sms * 16
+                    )
+                    if cutlass.const_expr(
+                        phase == 1 and self.split_fused_sum and not fc2_use_splitk2
+                    ):
+                        partials_bf16 = cute.make_tensor(
+                            cute.recast_ptr(
+                                partials.iterator,
+                                dtype=(
+                                    cutlass.Float16
+                                    if self.fc2.is_fp16
+                                    else cutlass.BFloat16
+                                ),
+                            ),
+                            layout=cute.make_layout(
+                                (Int64(rows) * Int64(self.hidden_size),), stride=(1,)
+                            ),
+                        )
+                        phase_grid = (
+                            Int32(phase_gemm.n_tiles),
+                            active_m * Int32(self.top_k),
+                            1,
+                        )
+                        self.projection_phase_direct(
+                            inputs,
+                            weights,
+                            partials_bf16,
+                            scales,
+                            gains,
+                            packed_route_indices,
+                            block_expert_ids,
+                            packed_route_count,
+                            topk_weights_flat,
+                            partials,
+                            locks_i32_flat,
+                            rows,
+                            phase,
+                        ).launch(
+                            grid=phase_grid,
+                            block=(phase_gemm.cta_threads, 1, 1),
+                            min_blocks_per_mp=1,
+                            cooperative=False,
+                            preferred_smem_carveout=self.smem_carveout,
+                            stream=stream,
+                        )
+                        vec8_total = active_m * Int32(self.hidden_size // 8)
+                        red_blocks = (vec8_total + Int32(31)) // Int32(32)
+                        self.reduce_direct_topk_sum(
+                            partials_bf16,
+                            topk_weights_flat,
+                            fc2_bf16_flat,
+                            active_m,
+                        ).launch(
+                            grid=(red_blocks, 1, 1),
+                            block=(32, 1, 1),
+                            stream=stream,
+                        )
+                    elif cutlass.const_expr(fc2_use_splitk2 and self.split_fused_sum):
+                        phase_grid = (
+                            Int32(phase_gemm.n_tiles * 2),
+                            active_m * Int32(self.top_k),
+                            1,
+                        )
+                        self.projection_phase_direct_splitk2_f32(
+                            inputs,
+                            weights,
+                            partials,
+                            scales,
+                            gains,
+                            packed_route_indices,
+                            block_expert_ids,
+                            packed_route_count,
+                            topk_weights_flat,
+                            partials,
+                            locks_i32_flat,
+                            rows,
+                        ).launch(
+                            grid=phase_grid,
+                            block=(phase_gemm.cta_threads, 1, 1),
+                            min_blocks_per_mp=1,
+                            cooperative=False,
+                            preferred_smem_carveout=self.smem_carveout,
+                            stream=stream,
+                        )
+                        vec8_total = active_m * Int32(self.hidden_size // 8)
+                        red_blocks = (vec8_total + Int32(31)) // Int32(32)
+                        self.reduce_splitk2_topk_sum(
+                            partials,
+                            topk_weights_flat,
+                            fc2_bf16_flat,
+                            active_m,
+                        ).launch(
+                            grid=(red_blocks, 1, 1),
+                            block=(32, 1, 1),
+                            stream=stream,
+                        )
+                    elif cutlass.const_expr(fc2_use_splitk2):
+                        if rows * Int32(self.hidden_size) <= Int32(
+                            self.sms * 4 * 8 * 256
+                        ):
+                            phase_grid = (
+                                Int32(phase_gemm.n_tiles * 2),
+                                active_m * Int32(self.top_k),
+                                1,
+                            )
+                            self.projection_phase_direct_splitk2_f32(
+                                inputs,
+                                weights,
+                                partials,
+                                scales,
+                                gains,
+                                packed_route_indices,
+                                block_expert_ids,
+                                packed_route_count,
+                                topk_weights_flat,
+                                partials,
+                                locks_i32_flat,
+                                rows,
+                            ).launch(
+                                grid=phase_grid,
+                                block=(phase_gemm.cta_threads, 1, 1),
+                                min_blocks_per_mp=1,
+                                cooperative=False,
+                                preferred_smem_carveout=self.smem_carveout,
+                                stream=stream,
+                            )
+                            vec4_total = rows * Int32(self.hidden_size // 8)
+                            red_blocks = (vec4_total + Int32(127)) // Int32(128)
+                            self.reduce_splitk2_f32_to_bf16(
+                                partials,
+                                topk_weights_flat,
+                                fc2_bf16_flat,
+                                rows,
+                            ).launch(
+                                grid=(red_blocks, 1, 1),
+                                block=(128, 1, 1),
+                                stream=stream,
+                            )
+                        else:
+                            phase_grid = (
+                                Int32(phase_gemm.n_tiles),
+                                active_m * Int32(self.top_k),
+                                1,
+                            )
+                            self.projection_phase_direct(
+                                inputs,
+                                weights,
+                                output,
+                                scales,
+                                gains,
+                                packed_route_indices,
+                                block_expert_ids,
+                                packed_route_count,
+                                topk_weights_flat,
+                                partials,
+                                locks_i32_flat,
+                                rows,
+                                phase,
+                            ).launch(
+                                grid=phase_grid,
+                                block=(phase_gemm.cta_threads, 1, 1),
+                                min_blocks_per_mp=1,
+                                cooperative=False,
+                                preferred_smem_carveout=self.smem_carveout,
+                                stream=stream,
+                            )
+                    else:
+                        phase_grid = (
+                            Int32(phase_gemm.n_tiles),
+                            active_m * Int32(self.top_k),
+                            1,
+                        )
+                        self.projection_phase_direct(
+                            inputs,
+                            weights,
+                            output,
+                            scales,
+                            gains,
+                            packed_route_indices,
+                            block_expert_ids,
+                            packed_route_count,
+                            topk_weights_flat,
+                            partials,
+                            locks_i32_flat,
+                            rows,
+                            phase,
+                        ).launch(
+                            grid=phase_grid,
+                            block=(phase_gemm.cta_threads, 1, 1),
+                            min_blocks_per_mp=1,
+                            cooperative=False,
+                            preferred_smem_carveout=self.smem_carveout,
+                            stream=stream,
+                        )
+                else:
+                    self.projection_phase(
+                        inputs,
+                        weights,
+                        output,
+                        scales,
+                        gains,
+                        packed_route_indices,
+                        block_expert_ids,
+                        packed_route_count,
+                        topk_weights_flat,
+                        partials,
+                        locks_i32_flat,
+                        rows,
+                        phase,
+                    ).launch(
+                        grid=(grid_x, 1, 1),
+                        block=(self.cta_threads, 1, 1),
+                        min_blocks_per_mp=self.blocks_per_sm,
+                        cooperative=True,
+                        preferred_smem_carveout=self.smem_carveout,
+                        stream=stream,
+                    )
             return
         grid = (grid_x, 1, 1)
         self.kernel(
@@ -1067,6 +1320,302 @@ class W4A16FusedMoeKernel:
             # layouts the smallest carveout that admits their planned CTAs.
             preferred_smem_carveout=self.smem_carveout,
             stream=stream,
+        )
+
+    @cute.kernel
+    def projection_phase_direct_splitk2_f32(
+        self,
+        inputs: cute.Tensor,
+        weights: cute.Tensor,
+        slice_f32_buf: cute.Tensor,
+        scales: cute.Tensor,
+        gains: cute.Tensor,
+        routes: cute.Tensor,
+        experts: cute.Tensor,
+        count: cute.Tensor,
+        route_weights: cute.Tensor,
+        partials: cute.Tensor,
+        locks: cute.Tensor,
+        rows: Int32,
+    ):
+        tid, _, _ = cute.arch.thread_idx()
+        bidx, route_block_idx, _ = cute.arch.block_idx()
+        output_n_tile = Int32(bidx) // Int32(2)
+        k_slice = Int32(bidx) & Int32(1)
+        half_k = Int32(self.fc2.k_tiles // 2)
+        k_start = k_slice * half_k
+        smem = cutlass.utils.SmemAllocator()
+
+        @cute.struct
+        class Storage:
+            words: cute.struct.Align[
+                cute.struct.MemRange[cutlass.Uint32, self.fc2.shared_words], 1024
+            ]
+
+        storage = smem.allocate(Storage)
+        slice_elem_off = Int64(k_slice) * Int64(rows) * Int64(self.hidden_size)
+        slice_out = cute.make_tensor(
+            slice_f32_buf.iterator + slice_elem_off,
+            layout=cute.make_layout(
+                (Int64(rows) * Int64(self.hidden_size),), stride=(1,)
+            ),
+        )
+        self.fc2._run_direct_tile_kslice_f32(
+            inputs,
+            inputs,
+            weights,
+            slice_out,
+            scales,
+            gains,
+            routes,
+            experts,
+            count,
+            route_weights,
+            partials,
+            locks,
+            Int64(0),
+            shared_ptr_to_u32(storage.words.data_ptr()),
+            Int32(tid),
+            output_n_tile,
+            Int32(route_block_idx),
+            k_start,
+            half_k,
+            rows,
+        )
+
+    @cute.kernel
+    def reduce_direct_topk_sum(
+        self,
+        routes_bf16_buf: cute.Tensor,
+        topk_weights_flat: cute.Tensor,
+        output: cute.Tensor,
+        active_m: Int32,
+    ):
+        tid, _, _ = cute.arch.thread_idx()
+        cta, _, _ = cute.arch.block_idx()
+        vec8_idx = Int64(cta) * Int64(32) + Int64(tid)
+        cols_v8 = Int64(self.hidden_size // 8)
+        total_v8 = Int64(active_m) * cols_v8
+        if vec8_idx < total_v8:
+            token = vec8_idx // cols_v8
+            col8 = (vec8_idx - token * cols_v8) * Int64(8)
+            s0 = cutlass.Float32(0.0)
+            s1 = cutlass.Float32(0.0)
+            s2 = cutlass.Float32(0.0)
+            s3 = cutlass.Float32(0.0)
+            s4 = cutlass.Float32(0.0)
+            s5 = cutlass.Float32(0.0)
+            s6 = cutlass.Float32(0.0)
+            s7 = cutlass.Float32(0.0)
+            base_route = token * Int64(self.top_k)
+            apply_fp32_w = (
+                _FP32_TOPK_WEIGHTS
+                and not self.apply_router_weight_on_input
+                and not self.full_rotation
+            )
+            for k in cutlass.range_constexpr(self.top_k):
+                route = base_route + Int64(k)
+                elem_off = route * Int64(self.hidden_size) + col8
+                q0, q1, q2, q3 = ld_global_v4_u32(
+                    get_ptr_as_int64(routes_bf16_buf, elem_off)
+                )
+                f0, f1 = self.fc2._elem2_to_f32x2(q0)
+                f2, f3 = self.fc2._elem2_to_f32x2(q1)
+                f4, f5 = self.fc2._elem2_to_f32x2(q2)
+                f6, f7 = self.fc2._elem2_to_f32x2(q3)
+                if cutlass.const_expr(apply_fp32_w):
+                    w = topk_weights_flat[route].to(cutlass.Float32)
+                    s0 = s0 + f0 * w
+                    s1 = s1 + f1 * w
+                    s2 = s2 + f2 * w
+                    s3 = s3 + f3 * w
+                    s4 = s4 + f4 * w
+                    s5 = s5 + f5 * w
+                    s6 = s6 + f6 * w
+                    s7 = s7 + f7 * w
+                else:
+                    s0 = s0 + f0
+                    s1 = s1 + f1
+                    s2 = s2 + f2
+                    s3 = s3 + f3
+                    s4 = s4 + f4
+                    s5 = s5 + f5
+                    s6 = s6 + f6
+                    s7 = s7 + f7
+            o0 = _pack_f32x2_to_bf16x2_rn(s0, s1)
+            o1 = _pack_f32x2_to_bf16x2_rn(s2, s3)
+            o2 = _pack_f32x2_to_bf16x2_rn(s4, s5)
+            o3 = _pack_f32x2_to_bf16x2_rn(s6, s7)
+            st_global_v4_u32(
+                get_ptr_as_int64(output, token * Int64(self.hidden_size) + col8),
+                o0,
+                o1,
+                o2,
+                o3,
+            )
+
+    @cute.kernel
+    def reduce_splitk2_topk_sum(
+        self,
+        slice_f32_buf: cute.Tensor,
+        topk_weights_flat: cute.Tensor,
+        output: cute.Tensor,
+        active_m: Int32,
+    ):
+        tid, _, _ = cute.arch.thread_idx()
+        cta, _, _ = cute.arch.block_idx()
+        vec8_idx = Int64(cta) * Int64(32) + Int64(tid)
+        cols_v8 = Int64(self.hidden_size // 8)
+        total_v8 = Int64(active_m) * cols_v8
+        if vec8_idx < total_v8:
+            token = vec8_idx // cols_v8
+            col8 = (vec8_idx - token * cols_v8) * Int64(8)
+            slice_stride = Int64(active_m) * Int64(self.top_k) * Int64(self.hidden_size)
+            s0 = cutlass.Float32(0.0)
+            s1 = cutlass.Float32(0.0)
+            s2 = cutlass.Float32(0.0)
+            s3 = cutlass.Float32(0.0)
+            s4 = cutlass.Float32(0.0)
+            s5 = cutlass.Float32(0.0)
+            s6 = cutlass.Float32(0.0)
+            s7 = cutlass.Float32(0.0)
+            base_route = token * Int64(self.top_k)
+            for k in cutlass.range_constexpr(self.top_k):
+                route = base_route + Int64(k)
+                elem_off = route * Int64(self.hidden_size) + col8
+                a0, a1, a2, a3 = ld_global_v4_f32(
+                    get_ptr_as_int64(slice_f32_buf, elem_off)
+                )
+                a4, a5, a6, a7 = ld_global_v4_f32(
+                    get_ptr_as_int64(slice_f32_buf, elem_off + Int64(4))
+                )
+                b0, b1, b2, b3 = ld_global_v4_f32(
+                    get_ptr_as_int64(slice_f32_buf, elem_off + slice_stride)
+                )
+                b4, b5, b6, b7 = ld_global_v4_f32(
+                    get_ptr_as_int64(slice_f32_buf, elem_off + slice_stride + Int64(4))
+                )
+                q0 = _pack_f32x2_to_bf16x2_rn(a0 + b0, a1 + b1)
+                q1 = _pack_f32x2_to_bf16x2_rn(a2 + b2, a3 + b3)
+                q2 = _pack_f32x2_to_bf16x2_rn(a4 + b4, a5 + b5)
+                q3 = _pack_f32x2_to_bf16x2_rn(a6 + b6, a7 + b7)
+                if cutlass.const_expr(self.fc2.mul_topk_weights):
+                    w = topk_weights_flat[route].to(cutlass.Float32)
+                    w_bf2 = _pack_f32x2_to_bf16x2_rn(w, w)
+                    q0 = self.fc2._elem2_mul(q0, w_bf2)
+                    q1 = self.fc2._elem2_mul(q1, w_bf2)
+                    q2 = self.fc2._elem2_mul(q2, w_bf2)
+                    q3 = self.fc2._elem2_mul(q3, w_bf2)
+                f0, f1 = self.fc2._elem2_to_f32x2(q0)
+                f2, f3 = self.fc2._elem2_to_f32x2(q1)
+                f4, f5 = self.fc2._elem2_to_f32x2(q2)
+                f6, f7 = self.fc2._elem2_to_f32x2(q3)
+                s0 = s0 + f0
+                s1 = s1 + f1
+                s2 = s2 + f2
+                s3 = s3 + f3
+                s4 = s4 + f4
+                s5 = s5 + f5
+                s6 = s6 + f6
+                s7 = s7 + f7
+            o0 = _pack_f32x2_to_bf16x2_rn(s0, s1)
+            o1 = _pack_f32x2_to_bf16x2_rn(s2, s3)
+            o2 = _pack_f32x2_to_bf16x2_rn(s4, s5)
+            o3 = _pack_f32x2_to_bf16x2_rn(s6, s7)
+            st_global_v4_u32(
+                get_ptr_as_int64(output, token * Int64(self.hidden_size) + col8),
+                o0,
+                o1,
+                o2,
+                o3,
+            )
+
+    @cute.kernel
+    def reduce_splitk2_f32_to_bf16(
+        self,
+        slice_f32_buf: cute.Tensor,
+        topk_weights_flat: cute.Tensor,
+        output: cute.Tensor,
+        rows: Int32,
+    ):
+        tid, _, _ = cute.arch.thread_idx()
+        cta, _, _ = cute.arch.block_idx()
+        vec8_idx = Int64(cta) * Int64(128) + Int64(tid)
+        total_elems = Int64(rows) * Int64(self.hidden_size)
+        elem_idx = vec8_idx * Int64(8)
+        if elem_idx < total_elems:
+            a0, a1, a2, a3 = ld_global_v4_f32(get_ptr_as_int64(slice_f32_buf, elem_idx))
+            a4, a5, a6, a7 = ld_global_v4_f32(
+                get_ptr_as_int64(slice_f32_buf, elem_idx + Int64(4))
+            )
+            b0, b1, b2, b3 = ld_global_v4_f32(
+                get_ptr_as_int64(slice_f32_buf, elem_idx + total_elems)
+            )
+            b4, b5, b6, b7 = ld_global_v4_f32(
+                get_ptr_as_int64(slice_f32_buf, elem_idx + total_elems + Int64(4))
+            )
+            q0 = _pack_f32x2_to_bf16x2_rn(a0 + b0, a1 + b1)
+            q1 = _pack_f32x2_to_bf16x2_rn(a2 + b2, a3 + b3)
+            q2 = _pack_f32x2_to_bf16x2_rn(a4 + b4, a5 + b5)
+            q3 = _pack_f32x2_to_bf16x2_rn(a6 + b6, a7 + b7)
+            if cutlass.const_expr(self.fc2.mul_topk_weights):
+                route_idx = elem_idx // Int64(self.hidden_size)
+                w = topk_weights_flat[route_idx].to(cutlass.Float32)
+                w_bf2 = _pack_f32x2_to_bf16x2_rn(w, w)
+                q0 = self.fc2._elem2_mul(q0, w_bf2)
+                q1 = self.fc2._elem2_mul(q1, w_bf2)
+                q2 = self.fc2._elem2_mul(q2, w_bf2)
+                q3 = self.fc2._elem2_mul(q3, w_bf2)
+            st_global_v4_u32(get_ptr_as_int64(output, elem_idx), q0, q1, q2, q3)
+
+    @cute.kernel
+    def projection_phase_direct(
+        self,
+        inputs: cute.Tensor,
+        weights: cute.Tensor,
+        output: cute.Tensor,
+        scales: cute.Tensor,
+        gains: cute.Tensor,
+        routes: cute.Tensor,
+        experts: cute.Tensor,
+        count: cute.Tensor,
+        route_weights: cute.Tensor,
+        partials: cute.Tensor,
+        locks: cute.Tensor,
+        rows: Int32,
+        phase: cutlass.Constexpr,
+    ):
+        tid, _, _ = cute.arch.thread_idx()
+        output_n_tile, route_block_idx, _ = cute.arch.block_idx()
+        gemm = self.fc1 if cutlass.const_expr(phase == 0) else self.fc2
+        smem = cutlass.utils.SmemAllocator()
+
+        @cute.struct
+        class Storage:
+            words: cute.struct.Align[
+                cute.struct.MemRange[cutlass.Uint32, gemm.shared_words], 1024
+            ]
+
+        storage = smem.allocate(Storage)
+        gemm._run_direct_tile(
+            inputs,
+            inputs,
+            weights,
+            output,
+            scales,
+            gains,
+            routes,
+            experts,
+            count,
+            route_weights,
+            partials,
+            locks,
+            Int64(0),
+            shared_ptr_to_u32(storage.words.data_ptr()),
+            Int32(tid),
+            Int32(output_n_tile),
+            Int32(route_block_idx),
+            rows,
         )
 
     @cute.kernel
@@ -1269,7 +1818,8 @@ class W4A16FusedMoeKernel:
                 (
                     fc1_bf16_flat
                     if cutlass.const_expr(
-                        self.tc_decode_fused_sum and self.weight_layout in BLOCK_CODECS
+                        self.tc_decode_fused_sum
+                        and self.weight_layout in _COMPACT_BLOCK_LAYOUTS
                     )
                     else fc2_bf16_flat
                 ),
@@ -1420,7 +1970,10 @@ class W4A16FusedMoeKernel:
                 )
             self._grid_barrier(locks_i32_flat, tid, grid_x)
         if cutlass.const_expr(
-            (self.tc_decode_fused_sum and self.weight_layout not in BLOCK_CODECS)
+            (
+                self.tc_decode_fused_sum
+                and self.weight_layout not in _COMPACT_BLOCK_LAYOUTS
+            )
             or self.prefill_fused_sum_fp32
         ):
             # FC2 route reduction atomically accumulates into one row per token.
@@ -1558,7 +2111,7 @@ class W4A16FusedMoeKernel:
             self._grid_barrier(locks_i32_flat, tid, grid_x)
         fc2_store = fc2_bf16_flat
         if cutlass.const_expr(
-            self.tc_decode_fused_sum and self.weight_layout in BLOCK_CODECS
+            self.tc_decode_fused_sum and self.weight_layout in _COMPACT_BLOCK_LAYOUTS
         ):
             # FC1 storage is reusable after the activation handoff.
             fc2_store = fc1_bf16_flat
@@ -1584,7 +2137,7 @@ class W4A16FusedMoeKernel:
             fc2_emit_tile,
         )
         if cutlass.const_expr(
-            self.tc_decode_fused_sum and self.weight_layout in BLOCK_CODECS
+            self.tc_decode_fused_sum and self.weight_layout in _COMPACT_BLOCK_LAYOUTS
         ):
             self._grid_barrier(locks_i32_flat, tid, grid_x)
             self._sum_iq2_xs_routes(

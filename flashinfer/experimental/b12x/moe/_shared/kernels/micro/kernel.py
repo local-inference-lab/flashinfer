@@ -15,7 +15,9 @@ from b12x.moe._shared.kernels.activations import SITU_DEFAULT_LINEAR_BETA
 from b12x.moe._shared.kernels.activations import SWIGLUOAI_UNINTERLEAVE
 from typing import Tuple
 from cutlass import Uint32
+from cutlass import Uint64
 from b12x._lib.intrinsics.dot import _f16x2_dot_sum_f32acc
+from b12x._lib.intrinsics.dot import _f16x2_dot_sum_f32acc_packed
 from b12x.moe._shared.kernels.w4a8_trellis_decode import _w4a8_had128_quad
 from b12x.moe._shared.kernels.w4a8_trellis_decode import _w4a8_trellis_lane_geom
 from b12x._lib.intrinsics.atomics import atomic_add_global_i32
@@ -64,6 +66,14 @@ from b12x._lib.intrinsics.atomics import st_global_i32
 from b12x._lib.intrinsics.sync import st_global_release_i32
 from b12x._lib.intrinsics.sync import threadfence
 import torch
+from b12x._lib.intrinsics.packed import f32_to_raw_bits
+from b12x._lib.intrinsics.packed import pack_f32x2_to_bfloat2
+from b12x._lib.intrinsics.memory import u32_as_f32
+from b12x._lib.intrinsics.quantization import (
+    nrv2_fp4_word,
+    nrv2_rescale_e4m3_mag,
+    quantize_block_fp4,
+)
 from b12x._lib.intrinsics.reduction import warp_reduce
 from b12x.moe._shared.kernels.micro.arithmetic import (
     _block_dot4_f32acc,
@@ -122,8 +132,10 @@ class MoEMicroKernelBackend:
         swiglu_beta: float | None = None,
         w13_layout: str = "w13",
         weight_layout: str = "modelopt",
+        nrv2_rescale_scales: bool = False,
         trellis_bits: int | None = None,
         trellis_intermediate_hadamard: bool = False,
+        _native_packed_m1: bool = False,
     ):
         activation = normalize_moe_activation(activation)
         if int(compile_time_phase) not in {0, 1, 2, 3}:
@@ -149,8 +161,12 @@ class MoEMicroKernelBackend:
         swiglu_beta = normalize_swiglu_beta_for_activation(activation, swiglu_beta)
         if w13_layout not in {"w13", "w31"}:
             raise ValueError(f"unsupported micro w13_layout {w13_layout!r}")
-        if weight_layout not in {"modelopt", "trellis_t256"}:
+        if weight_layout not in {"modelopt", "trellis_t256", "nrv2"}:
             raise ValueError(f"unsupported micro weight_layout {weight_layout!r}")
+        if weight_layout == "nrv2" and (
+            activation != "relu2" or w4a16_mode or a8_mx_mode
+        ):
+            raise ValueError("NRV2 micro weights require A4 with ReLU²")
         if weight_layout == "trellis_t256":
             if trellis_bits not in (2, 3, 4):
                 raise ValueError(
@@ -195,12 +211,30 @@ class MoEMicroKernelBackend:
         # UE8M0 block scales (no global scale) so decode numerics track the
         # w4a8 prefill recipe. Same f16 dot-product math and weights.
         self.a8_mx_mode = a8_mx_mode
+        self.nrv2 = weight_layout == "nrv2"
+        self.nrv2_rescale_scales = bool(nrv2_rescale_scales)
+        if self.nrv2_rescale_scales and not self.nrv2:
+            raise ValueError("NRV2 scale rescaling requires NRV2 micro weights")
         self.weight_layout = weight_layout
         self.weight_layout_trellis256 = weight_layout == "trellis_t256"
         self.trellis_bits = 0 if trellis_bits is None else int(trellis_bits)
         self.trellis_intermediate_hadamard = bool(trellis_intermediate_hadamard)
         self.trellis_ksplit = 1
         self.trellis_scratch_u32 = 0
+        self._native_packed_m1 = bool(_native_packed_m1)
+        if self._native_packed_m1 and not (
+            self.nrv2
+            and activation == "relu2"
+            and single_token
+            and share_input_across_experts
+            and not dynamic_down_scale
+            and compile_time_phase == 0
+            and not w4a16_mode
+            and not a8_mx_mode
+        ):
+            raise ValueError(
+                "Experimental packed micro requires shared-input NRV2 A4 M1 ReLU2"
+            )
         self._cfg = None
         self.m_const = 0
         self.m1_fc2_rows_per_cta = _K_PER_CTA * 2
@@ -211,34 +245,38 @@ class MoEMicroKernelBackend:
     @property
     def __cache_key__(self):
         return (
-            self.sf_vec_size,
-            self.activation,
-            self.share_input_across_experts,
-            self.share_expert_scales,
-            self.single_token,
-            self.dynamic_down_scale,
-            self.compile_time_phase,
-            self.w4a16_mode,
-            self.w4a16_packed_scales,
-            self.a8_mx_mode,
-            self.weight_layout,
-            self.trellis_bits,
-            self.trellis_intermediate_hadamard,
-            self.trellis_ksplit,
-            self.scale_format,
-            self.e8m0_scale_layout,
-            self.w13_layout,
-            self.has_swiglu_limit,
-            self.swiglu_limit,
-            self.swiglu_clamp_after_silu,
-            self.swiglu_alpha,
-            self.swiglu_beta,
-            _W4A16_PACKED_E4M3_SCALE_CACHE_VERSION,
-            self._cfg,
-            self.m_const,
-            self.m1_fc2_rows_per_cta,
-            self.launch_block_dim,
-            self.fc1_two_ctas,
+            (
+                self.sf_vec_size,
+                self.activation,
+                self.share_input_across_experts,
+                self.share_expert_scales,
+                self.single_token,
+                self.dynamic_down_scale,
+                self.compile_time_phase,
+                self.w4a16_mode,
+                self.w4a16_packed_scales,
+                self.a8_mx_mode,
+                self.weight_layout,
+                self.trellis_bits,
+                self.trellis_intermediate_hadamard,
+                self.trellis_ksplit,
+                self.scale_format,
+                self.e8m0_scale_layout,
+                self.w13_layout,
+                self.has_swiglu_limit,
+                self.swiglu_limit,
+                self.swiglu_clamp_after_silu,
+                self.swiglu_alpha,
+                self.swiglu_beta,
+                _W4A16_PACKED_E4M3_SCALE_CACHE_VERSION,
+                self._cfg,
+                self.m_const,
+                self.m1_fc2_rows_per_cta,
+                self.launch_block_dim,
+                self.fc1_two_ctas,
+            )
+            + (("native_packed_m1_balanced_fc1_v1",) if self._native_packed_m1 else ())
+            + (("nrv2_rescale_scales_v1",) if self.nrv2_rescale_scales else ())
         )
 
     @cute.jit
@@ -273,6 +311,16 @@ class MoEMicroKernelBackend:
                 + w21 * x21
                 + w30 * x30
                 + w31 * x31
+            )
+        if cutlass.const_expr(
+            self.nrv2 and self.compile_time_phase == 0 and not self.dynamic_down_scale
+        ):
+            h0, h1, h2, h3 = fp4_decode_4bytes(u_packed)
+            return (
+                _f16x2_dot_sum_f32acc_packed(h0, x0)
+                + _f16x2_dot_sum_f32acc_packed(h1, x1)
+                + _f16x2_dot_sum_f32acc_packed(h2, x2)
+                + _f16x2_dot_sum_f32acc_packed(h3, x3)
             )
         return fp4_dot4_sum_f32acc(u_packed, x0, x1, x2, x3)
 
@@ -312,6 +360,90 @@ class MoEMicroKernelBackend:
         if cutlass.const_expr(self.w4a16_packed_scales):
             return cvt_w4a16_packed_e4m3_scale_to_f32(byte)
         return cvt_e4m3_to_f32_via_f16(byte)
+
+    @cute.jit
+    def _load_nrv2_word_scale(
+        self, address: Int64, base: Int64, scales: Int64
+    ) -> Tuple[Uint32, Uint32]:
+        """Return the decoded FP4 word and its signed G128 scale byte."""
+        word_index = (address - base) // Int64(4)
+        pair = ld_global_nc_u32(base + (word_index // Int64(2)) * Int64(4))
+        seed = (pair >> Uint32((word_index & Int64(1)) * Int64(16))) & Uint32(65535)
+        scale_address = scales + word_index // Int64(16)
+        scale_word = ld_global_nc_u32(scale_address & ~Int64(3))
+        scale = (scale_word >> Uint32((scale_address & Int64(3)) * Int64(8))) & Uint32(
+            255
+        )
+        return nrv2_fp4_word(seed, scale), scale
+
+    @cute.jit
+    def _load_weight_word(self, address: Int64, base: Int64, scales: Int64) -> Uint32:
+        if cutlass.const_expr(self.nrv2):
+            word, _ = self._load_nrv2_word_scale(address, base, scales)
+            return word
+        return ld_global_nc_u32(address)
+
+    @cute.jit
+    def _load_nrv2_v4_scale(self, address: Int64, base: Int64, scales: Int64):
+        # The ordinary v4 load requires 16-byte alignment. Its four
+        # decoded words map to two aligned seed pairs within one G128.
+        word_index = (address - base) // Int64(4)
+        pair0, pair1 = ld_global_nc_v2_u32(base + (word_index // Int64(2)) * Int64(4))
+        scale_address = scales + word_index // Int64(16)
+        scale_word = ld_global_nc_u32(scale_address & ~Int64(3))
+        scale = (scale_word >> Uint32((scale_address & Int64(3)) * Int64(8))) & Uint32(
+            255
+        )
+        return (
+            nrv2_fp4_word(pair0 & Uint32(65535), scale),
+            nrv2_fp4_word(pair0 >> Uint32(16), scale),
+            nrv2_fp4_word(pair1 & Uint32(65535), scale),
+            nrv2_fp4_word(pair1 >> Uint32(16), scale),
+            scale,
+        )
+
+    @cute.jit
+    def _load_weight_v4(self, address: Int64, base: Int64, scales: Int64):
+        if cutlass.const_expr(self.nrv2):
+            w0, w1, w2, w3, _ = self._load_nrv2_v4_scale(address, base, scales)
+            return w0, w1, w2, w3
+        return ld_global_nc_v4_u32(address)
+
+    @cute.jit
+    def _load_scale_word(
+        self,
+        address: Int64,
+        base: Int64,
+        logical_k: Int32,
+        logical_n: Int32,
+        prefill_globals=None,
+    ) -> Uint32:
+        if cutlass.const_expr(self.nrv2):
+            offset = address - base
+            expert_stride = Int64(logical_n) * Int64(logical_k // Int32(16))
+            expert = offset // expert_stride
+            within = offset % expert_stride
+            slab = within // (Int64(logical_k // Int32(16)) * Int64(128))
+            atom = within % (Int64(logical_k // Int32(16)) * Int64(128))
+            kgroup = atom // Int64(512) * Int64(4)
+            row_fragment = atom % Int64(512)
+            row = (
+                slab * Int64(128)
+                + (row_fragment % Int64(16) // Int64(4)) * Int64(32)
+                + row_fragment // Int64(16)
+            )
+            scale_offset = (expert * Int64(logical_n) + row) * Int64(
+                logical_k // Int32(128)
+            ) + kgroup // Int64(8)
+            scale_address = base + scale_offset
+            word = ld_global_nc_u32(scale_address & ~Int64(3))
+            byte = (word >> Uint32((scale_address & Int64(3)) * Int64(8))) & Uint32(127)
+            if cutlass.const_expr(self.nrv2_rescale_scales):
+                byte = nrv2_rescale_e4m3_mag(
+                    byte, prefill_globals[Int32(expert)].to(Float32)
+                )
+            return byte * Uint32(0x01010101)
+        return ld_global_nc_u32(address)
 
     @cute.jit
     def _scale_word_to_f32x4(
@@ -399,6 +531,147 @@ class MoEMicroKernelBackend:
         return cvt_w4a16_packed_e4m3_scale_to_f32(byte)
 
     @cute.jit
+    def _native_quantize_g16(
+        self,
+        source: cute.Tensor,
+        start: Int32,
+        gs: Float32,
+        target: cute.Tensor,
+        offset: Int32,
+    ):
+        values = cute.make_rmem_tensor((16,), Float32)
+        peak = Float32(0.0)
+        for i in cutlass.range_constexpr(16):
+            value = Float32(source[start + Int32(i)])
+            values[i] = value
+            peak = fmax_f32(peak, fmax_f32(value, -value))
+        packed, scale = quantize_block_fp4(values, peak, gs)
+        effective = Float32(0.0)
+        if gs != Float32(0.0):
+            effective = self._scale_byte_to_f32(Uint32(scale)) / gs
+        target[offset] = Uint32(packed & Uint64(0xFFFFFFFF))
+        target[offset + Int32(1)] = Uint32(packed >> Uint64(32))
+        target[offset + Int32(2)] = f32_to_raw_bits(effective)
+
+    @cute.jit
+    def _native_dot_g16(
+        self, a0: Uint32, a1: Uint32, b0: Uint32, b1: Uint32
+    ) -> Float32:
+        x0, x1, x2, x3 = fp4_decode_4bytes(a0)
+        x4, x5, x6, x7 = fp4_decode_4bytes(a1)
+        w0, w1, w2, w3 = fp4_decode_4bytes(b0)
+        w4, w5, w6, w7 = fp4_decode_4bytes(b1)
+        return (
+            _f16x2_dot_sum_f32acc_packed(x0, w0)
+            + _f16x2_dot_sum_f32acc_packed(x1, w1)
+            + _f16x2_dot_sum_f32acc_packed(x2, w2)
+            + _f16x2_dot_sum_f32acc_packed(x3, w3)
+            + _f16x2_dot_sum_f32acc_packed(x4, w4)
+            + _f16x2_dot_sum_f32acc_packed(x5, w5)
+            + _f16x2_dot_sum_f32acc_packed(x6, w6)
+            + _f16x2_dot_sum_f32acc_packed(x7, w7)
+        )
+
+    @cute.jit
+    def _native_weight_g16(
+        self,
+        base: Int64,
+        scales: Int64,
+        logical: Int64,
+        prefill_global: Float32 = Float32(1.0),
+    ):
+        # Canonical compact storage: one seed pair per sixteen weights.
+        pair = ld_global_nc_u32(base + logical // Int64(16) * Int64(4))
+        address = scales + logical // Int64(128)
+        word = ld_global_nc_u32(address & ~Int64(3))
+        scale = (word >> Uint32((address & Int64(3)) * Int64(8))) & Uint32(255)
+        mag = scale & Uint32(127)
+        if cutlass.const_expr(self.nrv2_rescale_scales):
+            mag = nrv2_rescale_e4m3_mag(mag, prefill_global)
+        return (
+            nrv2_fp4_word(pair & Uint32(65535), scale),
+            nrv2_fp4_word(pair >> Uint32(16), scale),
+            self._scale_byte_to_f32(mag),
+        )
+
+    @cute.jit
+    def _native_m1_fc2(
+        self,
+        task: Int32,
+        warp: Int32,
+        lane: Int32,
+        weights: Int64,
+        scales: Int64,
+        intermediate: cute.Tensor,
+        alphas: cute.Tensor,
+        ids: cute.Tensor,
+        probabilities: cute.Tensor,
+        expert_limit: Int32,
+        output: cute.Tensor,
+        w2_prefill_global: cute.Tensor,
+    ):
+        cfg = self._cfg
+        row0 = task * Int32(24) + warp * Int32(2)
+        row1 = row0 + Int32(1)
+        if warp < Int32(12) and row1 < Int32(1024):
+            total0 = Float32(0.0)
+            total1 = Float32(0.0)
+            slot = Int32(0)
+            while slot < Int32(9):
+                expert, probability, active = self._fc2_route(
+                    ids, probabilities, Int32(slot), expert_limit
+                )
+                expert_pg = (
+                    w2_prefill_global[expert].to(Float32)
+                    if cutlass.const_expr(self.nrv2_rescale_scales)
+                    else Float32(1.0)
+                )
+                partial0 = Float32(0.0)
+                partial1 = Float32(0.0)
+                for step in cutlass.range_constexpr((cfg.n + 511) // 512):
+                    group = lane + Int32(step * 32)
+                    if group < Int32(cfg.n // 16):
+                        offset = slot * Int32(cfg.fc2_n_chunks * 128) + group * Int32(3)
+                        a0 = Uint32(intermediate[offset])
+                        a1 = Uint32(intermediate[offset + Int32(1)])
+                        activation_scale = u32_as_f32(
+                            Uint32(intermediate[offset + Int32(2)])
+                        )
+                        logical0 = (Int64(expert) * Int64(1024) + Int64(row0)) * Int64(
+                            cfg.n
+                        ) + Int64(group * Int32(16))
+                        logical1 = logical0 + Int64(cfg.n)
+                        w00, w01, scale0 = self._native_weight_g16(
+                            weights, scales, logical0, expert_pg
+                        )
+                        w10, w11, scale1 = self._native_weight_g16(
+                            weights, scales, logical1, expert_pg
+                        )
+                        if active > Int32(0):
+                            partial0 += (
+                                self._native_dot_g16(a0, a1, w00, w01)
+                                * activation_scale
+                                * scale0
+                            )
+                            partial1 += (
+                                self._native_dot_g16(a0, a1, w10, w11)
+                                * activation_scale
+                                * scale1
+                            )
+                sum0 = cute.arch.warp_reduction_sum(partial0)
+                sum1 = cute.arch.warp_reduction_sum(partial1)
+                if lane == Int32(0):
+                    factor = alphas[expert] * probability
+                    rounded = pack_f32x2_to_bfloat2(sum0 * factor, sum1 * factor)
+                    route0, route1 = bfloat2_to_float2_scaled(rounded, Float32(1.0))
+                    total0 += route0
+                    total1 += route1
+                slot += Int32(1)
+            if lane == Int32(0):
+                output[row0] = BFloat16(total0)
+                output[row1] = BFloat16(total1)
+
+    @cute.jit
     def _block_dot_hfma2_for_math(
         self,
         u_a: Uint32,
@@ -406,13 +679,32 @@ class MoEMicroKernelBackend:
         smem_xh: cute.Tensor,
         xh_base: Int32,
     ) -> Float32:
+        if cutlass.const_expr(self._native_packed_m1):
+            a0 = Uint32(smem_xh[xh_base])
+            a1 = Uint32(smem_xh[xh_base + Int32(1)])
+            scale = u32_as_f32(Uint32(smem_xh[xh_base + Int32(2)]))
+            return self._native_dot_g16(a0, a1, u_a, u_b) * scale
+        if cutlass.const_expr(
+            self.nrv2 and self.compile_time_phase == 0 and not self.dynamic_down_scale
+        ):
+            h0, h1, h2, h3 = fp4_decode_4bytes(u_a)
+            h4, h5, h6, h7 = fp4_decode_4bytes(u_b)
+            return (
+                _f16x2_dot_sum_f32acc_packed(h0, Uint32(smem_xh[xh_base + Int32(0)]))
+                + _f16x2_dot_sum_f32acc_packed(h1, Uint32(smem_xh[xh_base + Int32(1)]))
+                + _f16x2_dot_sum_f32acc_packed(h2, Uint32(smem_xh[xh_base + Int32(2)]))
+                + _f16x2_dot_sum_f32acc_packed(h3, Uint32(smem_xh[xh_base + Int32(3)]))
+                + _f16x2_dot_sum_f32acc_packed(h4, Uint32(smem_xh[xh_base + Int32(4)]))
+                + _f16x2_dot_sum_f32acc_packed(h5, Uint32(smem_xh[xh_base + Int32(5)]))
+                + _f16x2_dot_sum_f32acc_packed(h6, Uint32(smem_xh[xh_base + Int32(6)]))
+                + _f16x2_dot_sum_f32acc_packed(h7, Uint32(smem_xh[xh_base + Int32(7)]))
+            )
         if cutlass.const_expr(self.fc1_two_ctas):
             addr = Int32(smem_xh.iterator.toint()) + xh_base * Int32(4)
             xh0, xh1, xh2, xh3 = ld_shared_v4_u32(addr)
             xh4, xh5, xh6, xh7 = ld_shared_v4_u32(addr + Int32(16))
             return fp4_dot8_sum_f32acc(u_a, u_b, xh0, xh1, xh2, xh3, xh4, xh5, xh6, xh7)
-        else:
-            return _block_dot_hfma2_f32acc(u_a, u_b, smem_xh, xh_base)
+        return _block_dot_hfma2_f32acc(u_a, u_b, smem_xh, xh_base)
 
     @cute.jit
     def _block_dot_hfma2_pair_for_math(
@@ -542,6 +834,27 @@ class MoEMicroKernelBackend:
         max_active_ctas: int | None = None,
         device: torch.device | None = None,
     ):
+        if self._native_packed_m1 and (
+            (m, k, num_topk) != (1, 1024, 9)
+            or (weight_E, n)
+            not in (
+                (240, 1536),
+                (240, 2048),
+                (240, 2304),
+                (304, 2048),
+                (304, 2304),
+                (304, 2560),
+                (368, 2048),
+                (368, 2304),
+                (368, 2560),
+                (432, 2304),
+                (432, 2560),
+                (496, 2560),
+            )
+        ):
+            raise ValueError(
+                "Experimental packed micro requires a known Bolt M1 geometry"
+            )
         cfg = _make_shape_config(
             m=m, k=k, n=n, num_topk=num_topk, weight_E=weight_E, is_gated=self.is_gated
         )
@@ -626,6 +939,8 @@ class MoEMicroKernelBackend:
             num_fc1_chunks = a8_chunks
         if self.fc1_two_ctas:
             num_fc1_chunks = n // _BLOCK_SIZE
+        if self._native_packed_m1:
+            num_fc1_chunks = n // {1536: 96, 2048: 128, 2304: 64, 2560: 160}[n]
         cfg = _remake_shape_config_fc1(cfg, num_fc1_chunks)
 
         fc1_tasks = m * cfg.num_topk * cfg.fc1_chunks
@@ -635,10 +950,16 @@ class MoEMicroKernelBackend:
             or (self.compile_time_phase == 3 and cfg.fc2_n_chunks == 1)
         )
         m1_fc2_rows = _K_PER_CTA if half_cta_fc2 else _K_PER_CTA * 2
+        if self._native_packed_m1:
+            m1_fc2_rows = 24
         if self.weight_layout_trellis256:
             fc2_tasks = (m * cfg.k_dim) // 16
         elif m == 1:
-            fc2_tasks = cfg.k_dim // m1_fc2_rows
+            fc2_tasks = (
+                (cfg.k_dim + m1_fc2_rows - 1) // m1_fc2_rows
+                if self._native_packed_m1
+                else cfg.k_dim // m1_fc2_rows
+            )
         elif w4a16_rowpair_fc2:
             fc2_tasks = (m * cfg.k_dim) // m1_fc2_rows
         else:
@@ -740,6 +1061,7 @@ class MoEMicroKernelBackend:
         topk_weights: cute.Tensor,
         route_expert_limit: Int32,
         scatter_output: cute.Tensor,
+        w2_prefill_global: cute.Tensor,
     ):
         cfg = self._cfg
         k_chunk_off = fc2_task * Int32(self.m1_fc2_rows_per_cta)
@@ -829,11 +1151,13 @@ class MoEMicroKernelBackend:
                 xh3 = Uint32(intermediate[kk_off + Int32(3 * 32) + lane])
 
             u_packed0 = (
-                ld_global_nc_u32(
+                self._load_weight_word(
                     w2_base_addr
                     + ebase_w
                     + Int64(k_row0) * Int64(cfg.n_half)
-                    + lane_byte_off
+                    + lane_byte_off,
+                    w2_base_addr,
+                    w2s_base_addr,
                 )
                 if w_valid > Int32(0)
                 else Uint32(0)
@@ -874,7 +1198,13 @@ class MoEMicroKernelBackend:
                     + Int64(row_mode_a0) * Int64(4)
                 )
                 sf_word0 = (
-                    ld_global_nc_u32(w2s_base_addr + ebase_sf + bsf_off0)
+                    self._load_scale_word(
+                        w2s_base_addr + ebase_sf + bsf_off0,
+                        w2s_base_addr,
+                        cfg.n,
+                        cfg.k_dim,
+                        w2_prefill_global,
+                    )
                     if w_valid > Int32(0)
                     else Uint32(0)
                 )
@@ -893,11 +1223,13 @@ class MoEMicroKernelBackend:
                 )
 
             u_packed1 = (
-                ld_global_nc_u32(
+                self._load_weight_word(
                     w2_base_addr
                     + ebase_w
                     + Int64(k_row1) * Int64(cfg.n_half)
-                    + lane_byte_off
+                    + lane_byte_off,
+                    w2_base_addr,
+                    w2s_base_addr,
                 )
                 if w_valid > Int32(0)
                 else Uint32(0)
@@ -936,7 +1268,13 @@ class MoEMicroKernelBackend:
                     + Int64(row_mode_a1) * Int64(4)
                 )
                 sf_word1 = (
-                    ld_global_nc_u32(w2s_base_addr + ebase_sf + bsf_off1)
+                    self._load_scale_word(
+                        w2s_base_addr + ebase_sf + bsf_off1,
+                        w2s_base_addr,
+                        cfg.n,
+                        cfg.k_dim,
+                        w2_prefill_global,
+                    )
                     if w_valid > Int32(0)
                     else Uint32(0)
                 )
@@ -974,6 +1312,7 @@ class MoEMicroKernelBackend:
         topk_weights: cute.Tensor,
         route_expert_limit: Int32,
         scatter_output: cute.Tensor,
+        w2_prefill_global: cute.Tensor,
     ):
         cfg = self._cfg
         k_chunk_off = fc2_task * Int32(self.m1_fc2_rows_per_cta)
@@ -1062,18 +1401,32 @@ class MoEMicroKernelBackend:
                     xh1 = Uint32(intermediate[kk_off + Int32(1 * 32) + lane])
                     xh2 = Uint32(intermediate[kk_off + Int32(2 * 32) + lane])
                     xh3 = Uint32(intermediate[kk_off + Int32(3 * 32) + lane])
-                u_packed0 = (
-                    ld_global_nc_u32(
+                u_packed0, nrv2_scale0 = Uint32(0), Uint32(0)
+                if w_valid > Int32(0):
+                    weight_address0 = (
                         w2_base_addr
                         + ebase_w
                         + Int64(k_row0) * Int64(cfg.n_half)
                         + Int64(chunk_base)
                         + lane_byte_off
                     )
-                    if w_valid > Int32(0)
-                    else Uint32(0)
-                )
-                if cutlass.const_expr(self.scale_format_e8m0_k32):
+                    if cutlass.const_expr(self.nrv2):
+                        u_packed0, nrv2_scale0 = self._load_nrv2_word_scale(
+                            weight_address0, w2_base_addr, w2s_base_addr
+                        )
+                    else:
+                        u_packed0 = self._load_weight_word(
+                            weight_address0, w2_base_addr, w2s_base_addr
+                        )
+                if cutlass.const_expr(self.nrv2):
+                    # The decoder already loaded this scale for sign folding.
+                    mag0 = nrv2_scale0 & Uint32(127)
+                    if cutlass.const_expr(self.nrv2_rescale_scales):
+                        mag0 = nrv2_rescale_e4m3_mag(
+                            mag0, w2_prefill_global[eid].to(Float32)
+                        )
+                    bsf_f0 = self._scale_byte_to_f32(mag0)
+                elif cutlass.const_expr(self.scale_format_e8m0_k32):
                     ebase_w2p = Int64(eid) * Int64((cfg.n // 32) * cfg.k_dim)
                     kb32_i = (chunk_base + lane * Int32(4)) >> Int32(4)
                     bsf_f0 = (
@@ -1109,7 +1462,13 @@ class MoEMicroKernelBackend:
                         + Int64(row_mode_a0) * Int64(4)
                     )
                     sf_word0 = (
-                        ld_global_nc_u32(w2s_base_addr + ebase_sf + bsf_off0)
+                        self._load_scale_word(
+                            w2s_base_addr + ebase_sf + bsf_off0,
+                            w2s_base_addr,
+                            cfg.n,
+                            cfg.k_dim,
+                            w2_prefill_global,
+                        )
                         if w_valid > Int32(0)
                         else Uint32(0)
                     )
@@ -1119,18 +1478,31 @@ class MoEMicroKernelBackend:
                         if w_valid > Int32(0)
                         else Float32(0.0)
                     )
-                u_packed1 = (
-                    ld_global_nc_u32(
+                u_packed1, nrv2_scale1 = Uint32(0), Uint32(0)
+                if w_valid > Int32(0):
+                    weight_address1 = (
                         w2_base_addr
                         + ebase_w
                         + Int64(k_row1) * Int64(cfg.n_half)
                         + Int64(chunk_base)
                         + lane_byte_off
                     )
-                    if w_valid > Int32(0)
-                    else Uint32(0)
-                )
-                if cutlass.const_expr(self.scale_format_e8m0_k32):
+                    if cutlass.const_expr(self.nrv2):
+                        u_packed1, nrv2_scale1 = self._load_nrv2_word_scale(
+                            weight_address1, w2_base_addr, w2s_base_addr
+                        )
+                    else:
+                        u_packed1 = self._load_weight_word(
+                            weight_address1, w2_base_addr, w2s_base_addr
+                        )
+                if cutlass.const_expr(self.nrv2):
+                    mag1 = nrv2_scale1 & Uint32(127)
+                    if cutlass.const_expr(self.nrv2_rescale_scales):
+                        mag1 = nrv2_rescale_e4m3_mag(
+                            mag1, w2_prefill_global[eid].to(Float32)
+                        )
+                    bsf_f1 = self._scale_byte_to_f32(mag1)
+                elif cutlass.const_expr(self.scale_format_e8m0_k32):
                     bsf_f1 = (
                         self._ld_e8m0_scale(
                             w2s_base_addr,
@@ -1164,7 +1536,13 @@ class MoEMicroKernelBackend:
                         + Int64(row_mode_a1) * Int64(4)
                     )
                     sf_word1 = (
-                        ld_global_nc_u32(w2s_base_addr + ebase_sf + bsf_off1)
+                        self._load_scale_word(
+                            w2s_base_addr + ebase_sf + bsf_off1,
+                            w2s_base_addr,
+                            cfg.n,
+                            cfg.k_dim,
+                            w2_prefill_global,
+                        )
                         if w_valid > Int32(0)
                         else Uint32(0)
                     )
@@ -1212,6 +1590,7 @@ class MoEMicroKernelBackend:
         topk_weights: cute.Tensor,
         route_expert_limit: Int32,
         scatter_output: cute.Tensor,
+        w2_prefill_global: cute.Tensor,
     ):
         cfg = self._cfg
         rows_per_cta = Int32(_K_PER_CTA * 4)
@@ -1329,11 +1708,13 @@ class MoEMicroKernelBackend:
                 xh3 = Uint32(intermediate[kk_off + Int32(3 * 32) + lane])
 
             u_packed0 = (
-                ld_global_nc_u32(
+                self._load_weight_word(
                     w2_base_addr
                     + ebase_w
                     + Int64(k_row0) * Int64(cfg.n_half)
-                    + lane_byte_off
+                    + lane_byte_off,
+                    w2_base_addr,
+                    w2s_base_addr,
                 )
                 if w_valid > Int32(0)
                 else Uint32(0)
@@ -1345,7 +1726,13 @@ class MoEMicroKernelBackend:
                 + Int64(row_mode_a0) * Int64(4)
             )
             sf_word0 = (
-                ld_global_nc_u32(w2s_base_addr + ebase_sf + bsf_off0)
+                self._load_scale_word(
+                    w2s_base_addr + ebase_sf + bsf_off0,
+                    w2s_base_addr,
+                    cfg.n,
+                    cfg.k_dim,
+                    w2_prefill_global,
+                )
                 if w_valid > Int32(0)
                 else Uint32(0)
             )
@@ -1364,11 +1751,13 @@ class MoEMicroKernelBackend:
                 )
 
             u_packed1 = (
-                ld_global_nc_u32(
+                self._load_weight_word(
                     w2_base_addr
                     + ebase_w
                     + Int64(k_row1) * Int64(cfg.n_half)
-                    + lane_byte_off
+                    + lane_byte_off,
+                    w2_base_addr,
+                    w2s_base_addr,
                 )
                 if w_valid > Int32(0)
                 else Uint32(0)
@@ -1380,7 +1769,13 @@ class MoEMicroKernelBackend:
                 + Int64(row_mode_a1) * Int64(4)
             )
             sf_word1 = (
-                ld_global_nc_u32(w2s_base_addr + ebase_sf + bsf_off1)
+                self._load_scale_word(
+                    w2s_base_addr + ebase_sf + bsf_off1,
+                    w2s_base_addr,
+                    cfg.n,
+                    cfg.k_dim,
+                    w2_prefill_global,
+                )
                 if w_valid > Int32(0)
                 else Uint32(0)
             )
@@ -1399,11 +1794,13 @@ class MoEMicroKernelBackend:
                 )
 
             u_packed2 = (
-                ld_global_nc_u32(
+                self._load_weight_word(
                     w2_base_addr
                     + ebase_w
                     + Int64(k_row2) * Int64(cfg.n_half)
-                    + lane_byte_off
+                    + lane_byte_off,
+                    w2_base_addr,
+                    w2s_base_addr,
                 )
                 if w_valid > Int32(0)
                 else Uint32(0)
@@ -1415,7 +1812,13 @@ class MoEMicroKernelBackend:
                 + Int64(row_mode_a2) * Int64(4)
             )
             sf_word2 = (
-                ld_global_nc_u32(w2s_base_addr + ebase_sf + bsf_off2)
+                self._load_scale_word(
+                    w2s_base_addr + ebase_sf + bsf_off2,
+                    w2s_base_addr,
+                    cfg.n,
+                    cfg.k_dim,
+                    w2_prefill_global,
+                )
                 if w_valid > Int32(0)
                 else Uint32(0)
             )
@@ -1434,11 +1837,13 @@ class MoEMicroKernelBackend:
                 )
 
             u_packed3 = (
-                ld_global_nc_u32(
+                self._load_weight_word(
                     w2_base_addr
                     + ebase_w
                     + Int64(k_row3) * Int64(cfg.n_half)
-                    + lane_byte_off
+                    + lane_byte_off,
+                    w2_base_addr,
+                    w2s_base_addr,
                 )
                 if w_valid > Int32(0)
                 else Uint32(0)
@@ -1450,7 +1855,13 @@ class MoEMicroKernelBackend:
                 + Int64(row_mode_a3) * Int64(4)
             )
             sf_word3 = (
-                ld_global_nc_u32(w2s_base_addr + ebase_sf + bsf_off3)
+                self._load_scale_word(
+                    w2s_base_addr + ebase_sf + bsf_off3,
+                    w2s_base_addr,
+                    cfg.n,
+                    cfg.k_dim,
+                    w2_prefill_global,
+                )
                 if w_valid > Int32(0)
                 else Uint32(0)
             )
@@ -1493,6 +1904,7 @@ class MoEMicroKernelBackend:
         topk_weights: cute.Tensor,
         route_expert_limit: Int32,
         scatter_output: cute.Tensor,
+        w2_prefill_global: cute.Tensor,
     ):
         cfg = self._cfg
         rows_per_cta = Int32(self.launch_block_dim // 16)
@@ -1585,11 +1997,13 @@ class MoEMicroKernelBackend:
                 xh3 = Uint32(intermediate[kk_off + Int32(3 * 32) + lane])
 
             u_packed0 = (
-                ld_global_nc_u32(
+                self._load_weight_word(
                     w2_base_addr
                     + ebase_w
                     + Int64(k_row0) * Int64(cfg.n_half)
-                    + lane_byte_off
+                    + lane_byte_off,
+                    w2_base_addr,
+                    w2s_base_addr,
                 )
                 if w_valid > Int32(0)
                 else Uint32(0)
@@ -1630,7 +2044,13 @@ class MoEMicroKernelBackend:
                     + Int64(row_mode_a0) * Int64(4)
                 )
                 sf_word0 = (
-                    ld_global_nc_u32(w2s_base_addr + ebase_sf + bsf_off0)
+                    self._load_scale_word(
+                        w2s_base_addr + ebase_sf + bsf_off0,
+                        w2s_base_addr,
+                        cfg.n,
+                        cfg.k_dim,
+                        w2_prefill_global,
+                    )
                     if w_valid > Int32(0)
                     else Uint32(0)
                 )
@@ -1649,11 +2069,13 @@ class MoEMicroKernelBackend:
                 )
 
             u_packed1 = (
-                ld_global_nc_u32(
+                self._load_weight_word(
                     w2_base_addr
                     + ebase_w
                     + Int64(k_row1) * Int64(cfg.n_half)
-                    + lane_byte_off
+                    + lane_byte_off,
+                    w2_base_addr,
+                    w2s_base_addr,
                 )
                 if w_valid > Int32(0)
                 else Uint32(0)
@@ -1692,7 +2114,13 @@ class MoEMicroKernelBackend:
                     + Int64(row_mode_a1) * Int64(4)
                 )
                 sf_word1 = (
-                    ld_global_nc_u32(w2s_base_addr + ebase_sf + bsf_off1)
+                    self._load_scale_word(
+                        w2s_base_addr + ebase_sf + bsf_off1,
+                        w2s_base_addr,
+                        cfg.n,
+                        cfg.k_dim,
+                        w2_prefill_global,
+                    )
                     if w_valid > Int32(0)
                     else Uint32(0)
                 )
@@ -1731,6 +2159,7 @@ class MoEMicroKernelBackend:
         topk_weights: cute.Tensor,
         route_expert_limit: Int32,
         scatter_output: cute.Tensor,
+        w2_prefill_global: cute.Tensor,
     ):
         cfg = self._cfg
         rows_per_cta = Int32(_K_PER_CTA * 4)
@@ -1804,7 +2233,7 @@ class MoEMicroKernelBackend:
                 if cutlass.const_expr(cfg.n % 64 != 0):
                     packed_u32 = Int32(nc * 32) + lane
                     w_valid = Int32(1) if packed_u32 < Int32(cfg.n // 8) else Int32(0)
-                if cutlass.const_expr(nc + 1 < cfg.fc2_n_chunks):
+                if cutlass.const_expr(not self.nrv2 and nc + 1 < cfg.fc2_n_chunks):
                     next_cb_idx = Int32(nc + 1) * Int32(4) + lane_cb
                     next_w_valid = Int32(1) if next_cb_idx < num_cb else Int32(0)
                     if cutlass.const_expr(cfg.n % 64 != 0):
@@ -1844,7 +2273,7 @@ class MoEMicroKernelBackend:
                             + Int64(next_chunk_base)
                             + lane_byte_off,
                         )
-                elif cutlass.const_expr(kk + 1 < cfg.num_topk):
+                elif cutlass.const_expr(not self.nrv2 and kk + 1 < cfg.num_topk):
                     next_eid_addr = t * Int32(cfg.num_topk) + Int32(kk + 1)
                     next_route_eid = Int64(topk_ids[next_eid_addr])
                     next_eid, _ = self._resolve_route_expert(next_route_eid)
@@ -1952,12 +2381,14 @@ class MoEMicroKernelBackend:
                     xh2 = Uint32(intermediate[kk_off + Int32(2 * 32) + lane])
                     xh3 = Uint32(intermediate[kk_off + Int32(3 * 32) + lane])
                 u_packed0 = (
-                    ld_global_nc_u32(
+                    self._load_weight_word(
                         w2_base_addr
                         + ebase_w
                         + Int64(k_row0) * Int64(cfg.n_half)
                         + Int64(chunk_base)
-                        + lane_byte_off
+                        + lane_byte_off,
+                        w2_base_addr,
+                        w2s_base_addr,
                     )
                     if w_valid > Int32(0)
                     else Uint32(0)
@@ -1998,7 +2429,13 @@ class MoEMicroKernelBackend:
                         + Int64(row_mode_a0) * Int64(4)
                     )
                     sf_word0 = (
-                        ld_global_nc_u32(w2s_base_addr + ebase_sf + bsf_off0)
+                        self._load_scale_word(
+                            w2s_base_addr + ebase_sf + bsf_off0,
+                            w2s_base_addr,
+                            cfg.n,
+                            cfg.k_dim,
+                            w2_prefill_global,
+                        )
                         if w_valid > Int32(0)
                         else Uint32(0)
                     )
@@ -2017,12 +2454,14 @@ class MoEMicroKernelBackend:
                     )
 
                 u_packed1 = (
-                    ld_global_nc_u32(
+                    self._load_weight_word(
                         w2_base_addr
                         + ebase_w
                         + Int64(k_row1) * Int64(cfg.n_half)
                         + Int64(chunk_base)
-                        + lane_byte_off
+                        + lane_byte_off,
+                        w2_base_addr,
+                        w2s_base_addr,
                     )
                     if w_valid > Int32(0)
                     else Uint32(0)
@@ -2061,7 +2500,13 @@ class MoEMicroKernelBackend:
                         + Int64(row_mode_a1) * Int64(4)
                     )
                     sf_word1 = (
-                        ld_global_nc_u32(w2s_base_addr + ebase_sf + bsf_off1)
+                        self._load_scale_word(
+                            w2s_base_addr + ebase_sf + bsf_off1,
+                            w2s_base_addr,
+                            cfg.n,
+                            cfg.k_dim,
+                            w2_prefill_global,
+                        )
                         if w_valid > Int32(0)
                         else Uint32(0)
                     )
@@ -2080,12 +2525,14 @@ class MoEMicroKernelBackend:
                     )
 
                 u_packed2 = (
-                    ld_global_nc_u32(
+                    self._load_weight_word(
                         w2_base_addr
                         + ebase_w
                         + Int64(k_row2) * Int64(cfg.n_half)
                         + Int64(chunk_base)
-                        + lane_byte_off
+                        + lane_byte_off,
+                        w2_base_addr,
+                        w2s_base_addr,
                     )
                     if w_valid > Int32(0)
                     else Uint32(0)
@@ -2124,7 +2571,13 @@ class MoEMicroKernelBackend:
                         + Int64(row_mode_a2) * Int64(4)
                     )
                     sf_word2 = (
-                        ld_global_nc_u32(w2s_base_addr + ebase_sf + bsf_off2)
+                        self._load_scale_word(
+                            w2s_base_addr + ebase_sf + bsf_off2,
+                            w2s_base_addr,
+                            cfg.n,
+                            cfg.k_dim,
+                            w2_prefill_global,
+                        )
                         if w_valid > Int32(0)
                         else Uint32(0)
                     )
@@ -2143,12 +2596,14 @@ class MoEMicroKernelBackend:
                     )
 
                 u_packed3 = (
-                    ld_global_nc_u32(
+                    self._load_weight_word(
                         w2_base_addr
                         + ebase_w
                         + Int64(k_row3) * Int64(cfg.n_half)
                         + Int64(chunk_base)
-                        + lane_byte_off
+                        + lane_byte_off,
+                        w2_base_addr,
+                        w2s_base_addr,
                     )
                     if w_valid > Int32(0)
                     else Uint32(0)
@@ -2187,7 +2642,13 @@ class MoEMicroKernelBackend:
                         + Int64(row_mode_a3) * Int64(4)
                     )
                     sf_word3 = (
-                        ld_global_nc_u32(w2s_base_addr + ebase_sf + bsf_off3)
+                        self._load_scale_word(
+                            w2s_base_addr + ebase_sf + bsf_off3,
+                            w2s_base_addr,
+                            cfg.n,
+                            cfg.k_dim,
+                            w2_prefill_global,
+                        )
                         if w_valid > Int32(0)
                         else Uint32(0)
                     )
@@ -2256,6 +2717,8 @@ class MoEMicroKernelBackend:
         barrier_epoch: cute.Tensor,
         trellis_lut: cute.Tensor,
         trellis_rotations: cute.Tensor,
+        w1_prefill_global: cute.Tensor,
+        w2_prefill_global: cute.Tensor,
         route_expert_limit: Int32,
         m_val: Int32,
     ):
@@ -2279,6 +2742,7 @@ class MoEMicroKernelBackend:
                 route_expert_limit,
                 scatter_output,
                 trellis_lut,
+                w2_prefill_global,
             )
             return
         is_cta_leader = Int32(1) if Int32(tidx) == Int32(0) else Int32(0)
@@ -2383,31 +2847,38 @@ class MoEMicroKernelBackend:
                             v1 = Float32(a_input[x_base + Int32(i * 2 + 1)])
                             f0, f1 = quant_dequant_e4m3_2(v0, v1, inv32, scale32)
                             smem_xh[phys_base + Int32(i)] = pack_f32x2_to_f16x2(f0, f1)
-                    if cutlass.const_expr(
-                        (not self.w4a16_mode) and (not self.a8_mx_mode)
-                    ):
-                        blk_peak = Float32(0.0)
-                        for i in cutlass.range_constexpr(_BLOCK_SIZE):
-                            v = Float32(a_input[x_base + Int32(i)])
-                            abs_v = v
-                            if v < Float32(0.0):
-                                abs_v = -v
-                            if abs_v > blk_peak:
-                                blk_peak = abs_v
-                        q_scale = nvfp4_scale_from_amax(blk_peak, gs_fc1_0)
-                        if q_scale > Float32(_FP8_E4M3_MAX):
-                            q_scale = Float32(_FP8_E4M3_MAX)
-                        sf_val = self._scale_byte_to_f32(cvt_f32_to_e4m3(q_scale))
-                        eff_scale = Float32(0.0)
-                        if gs_fc1_0 != Float32(0.0):
-                            eff_scale = sf_val / gs_fc1_0
-                        if eff_scale < Float32(1e-30):
-                            eff_scale = Float32(1e-30)
-                        for i in cutlass.range_constexpr(_BLOCK_SIZE // 2):
-                            v0 = Float32(a_input[x_base + Int32(i * 2)])
-                            v1 = Float32(a_input[x_base + Int32(i * 2 + 1)])
-                            f0, f1 = quant_dequant_2(v0, v1, sf_val, eff_scale)
-                            smem_xh[phys_base + Int32(i)] = pack_f32x2_to_f16x2(f0, f1)
+                    if cutlass.const_expr(self._native_packed_m1):
+                        self._native_quantize_g16(
+                            a_input, x_base, gs_fc1_0, smem_xh, phys_base
+                        )
+                    else:
+                        if cutlass.const_expr(
+                            (not self.w4a16_mode) and (not self.a8_mx_mode)
+                        ):
+                            blk_peak = Float32(0.0)
+                            for i in cutlass.range_constexpr(_BLOCK_SIZE):
+                                v = Float32(a_input[x_base + Int32(i)])
+                                abs_v = v
+                                if v < Float32(0.0):
+                                    abs_v = -v
+                                if abs_v > blk_peak:
+                                    blk_peak = abs_v
+                            q_scale = nvfp4_scale_from_amax(blk_peak, gs_fc1_0)
+                            if q_scale > Float32(_FP8_E4M3_MAX):
+                                q_scale = Float32(_FP8_E4M3_MAX)
+                            sf_val = self._scale_byte_to_f32(cvt_f32_to_e4m3(q_scale))
+                            eff_scale = Float32(0.0)
+                            if gs_fc1_0 != Float32(0.0):
+                                eff_scale = sf_val / gs_fc1_0
+                            if eff_scale < Float32(1e-30):
+                                eff_scale = Float32(1e-30)
+                            for i in cutlass.range_constexpr(_BLOCK_SIZE // 2):
+                                v0 = Float32(a_input[x_base + Int32(i * 2)])
+                                v1 = Float32(a_input[x_base + Int32(i * 2 + 1)])
+                                f0, f1 = quant_dequant_2(v0, v1, sf_val, eff_scale)
+                                smem_xh[phys_base + Int32(i)] = pack_f32x2_to_f16x2(
+                                    f0, f1
+                                )
                     in_blk += Int32(_BLOCK_DIM)
                 cute.arch.sync_threads()
         else:
@@ -2569,17 +3040,25 @@ class MoEMicroKernelBackend:
                     tr_xb = tr_k16 * Int32(8) + tr_k16 // Int32(8)
                     tr_off_g = tr_base_g + Int64(tr_k16) * Int64(tr_row_stride)
                     tr_off_u = tr_base_u + Int64(tr_k16) * Int64(tr_row_stride)
-                    ga = ld_global_nc_u32(
-                        w1_base_addr + ((tr_off_g + Int64(tr_ia)) << Int64(2))
+                    ga = self._load_weight_word(
+                        w1_base_addr + ((tr_off_g + Int64(tr_ia)) << Int64(2)),
+                        w1_base_addr,
+                        w1s_base_addr,
                     )
-                    gb = ld_global_nc_u32(
-                        w1_base_addr + ((tr_off_g + Int64(tr_ib)) << Int64(2))
+                    gb = self._load_weight_word(
+                        w1_base_addr + ((tr_off_g + Int64(tr_ib)) << Int64(2)),
+                        w1_base_addr,
+                        w1s_base_addr,
                     )
-                    ua = ld_global_nc_u32(
-                        w1_base_addr + ((tr_off_u + Int64(tr_ia)) << Int64(2))
+                    ua = self._load_weight_word(
+                        w1_base_addr + ((tr_off_u + Int64(tr_ia)) << Int64(2)),
+                        w1_base_addr,
+                        w1s_base_addr,
                     )
-                    ub = ld_global_nc_u32(
-                        w1_base_addr + ((tr_off_u + Int64(tr_ib)) << Int64(2))
+                    ub = self._load_weight_word(
+                        w1_base_addr + ((tr_off_u + Int64(tr_ib)) << Int64(2)),
+                        w1_base_addr,
+                        w1s_base_addr,
                     )
                     x01 = Uint32(smem_xh[tr_xb + tr_r])
                     x89 = Uint32(smem_xh[tr_xb + tr_r + Int32(4)])
@@ -3167,15 +3646,17 @@ class MoEMicroKernelBackend:
                                     ld_global_nc_u32(bsf_addr_u_b)
                                 )
 
-                        gw_a0, gw_a1, gw_a2, gw_a3 = ld_global_nc_v4_u32(gate_byte_addr)
-                        gw_b0, gw_b1, gw_b2, gw_b3 = ld_global_nc_v4_u32(
-                            gate_byte_addr + Int64(16)
+                        gw_a0, gw_a1, gw_a2, gw_a3 = self._load_weight_v4(
+                            gate_byte_addr, w1_base_addr, w1s_base_addr
                         )
-                        gw_c0, gw_c1, gw_c2, gw_c3 = ld_global_nc_v4_u32(
-                            gate_byte_addr + Int64(32)
+                        gw_b0, gw_b1, gw_b2, gw_b3 = self._load_weight_v4(
+                            gate_byte_addr + Int64(16), w1_base_addr, w1s_base_addr
                         )
-                        gw_d0, gw_d1, gw_d2, gw_d3 = ld_global_nc_v4_u32(
-                            gate_byte_addr + Int64(48)
+                        gw_c0, gw_c1, gw_c2, gw_c3 = self._load_weight_v4(
+                            gate_byte_addr + Int64(32), w1_base_addr, w1s_base_addr
+                        )
+                        gw_d0, gw_d1, gw_d2, gw_d3 = self._load_weight_v4(
+                            gate_byte_addr + Int64(48), w1_base_addr, w1s_base_addr
                         )
 
                         if cutlass.const_expr(self.scale_format_e8m0_k32):
@@ -3285,10 +3766,22 @@ class MoEMicroKernelBackend:
                             )
                             bsf_addr_g_b = bsf_addr_g_a + Int64(512)
                             sf_g0, sf_g1, sf_g2, sf_g3 = self._scale_word_to_f32x4(
-                                ld_global_nc_u32(bsf_addr_g_a)
+                                self._load_scale_word(
+                                    bsf_addr_g_a,
+                                    w1s_base_addr,
+                                    cfg.k_dim,
+                                    cfg.n,
+                                    w1_prefill_global,
+                                )
                             )
                             sf_g4, sf_g5, sf_g6, sf_g7 = self._scale_word_to_f32x4(
-                                ld_global_nc_u32(bsf_addr_g_b)
+                                self._load_scale_word(
+                                    bsf_addr_g_b,
+                                    w1s_base_addr,
+                                    cfg.k_dim,
+                                    cfg.n,
+                                    w1_prefill_global,
+                                )
                             )
 
                         if cutlass.const_expr(not self.is_gated):
@@ -3628,12 +4121,14 @@ class MoEMicroKernelBackend:
                                         (sf_word_u_b >> Uint32(24)) & Uint32(0xFF)
                                     )
 
-                        gw_a0, gw_a1, gw_a2, gw_a3 = ld_global_nc_v4_u32(gate_byte_addr)
-                        gw_b0, gw_b1, gw_b2, gw_b3 = ld_global_nc_v4_u32(
-                            gate_byte_addr + Int64(16)
+                        gw_a0, gw_a1, gw_a2, gw_a3 = self._load_weight_v4(
+                            gate_byte_addr, w1_base_addr, w1s_base_addr
                         )
-                        gw_c0, gw_c1, gw_c2, gw_c3 = ld_global_nc_v4_u32(
-                            gate_byte_addr + Int64(32)
+                        gw_b0, gw_b1, gw_b2, gw_b3 = self._load_weight_v4(
+                            gate_byte_addr + Int64(16), w1_base_addr, w1s_base_addr
+                        )
+                        gw_c0, gw_c1, gw_c2, gw_c3 = self._load_weight_v4(
+                            gate_byte_addr + Int64(32), w1_base_addr, w1s_base_addr
                         )
 
                         sf_g0 = Float32(0.0)
@@ -3719,15 +4214,23 @@ class MoEMicroKernelBackend:
                                 Int32(cfg.two_n),
                             )
                         else:
-                            sf_word_g_a = ld_global_nc_u32(
-                                w1s_base_addr + ebase_sf + bsf_base_g + scale_pair_off
+                            sf_word_g_a = self._load_scale_word(
+                                w1s_base_addr + ebase_sf + bsf_base_g + scale_pair_off,
+                                w1s_base_addr,
+                                cfg.k_dim,
+                                cfg.n,
+                                w1_prefill_global,
                             )
-                            sf_word_g_b = ld_global_nc_u32(
+                            sf_word_g_b = self._load_scale_word(
                                 w1s_base_addr
                                 + ebase_sf
                                 + bsf_base_g
                                 + scale_pair_off
-                                + Int64(512)
+                                + Int64(512),
+                                w1s_base_addr,
+                                cfg.k_dim,
+                                cfg.n,
+                                w1_prefill_global,
                             )
                             if scale_lane_mod == Int32(0):
                                 sf_g0 = self._scale_byte_to_f32(
@@ -4055,21 +4558,23 @@ class MoEMicroKernelBackend:
                                     )
                                 )
 
-                        gw_a0, gw_a1, gw_a2, gw_a3 = ld_global_nc_v4_u32(gate_byte_addr)
-                        gw_b0, gw_b1, gw_b2, gw_b3 = ld_global_nc_v4_u32(
-                            gate_byte_addr + Int64(16)
+                        gw_a0, gw_a1, gw_a2, gw_a3 = self._load_weight_v4(
+                            gate_byte_addr, w1_base_addr, w1s_base_addr
                         )
-                        gw_c0, gw_c1, gw_c2, gw_c3 = ld_global_nc_v4_u32(
-                            gate_byte_addr + Int64(32)
+                        gw_b0, gw_b1, gw_b2, gw_b3 = self._load_weight_v4(
+                            gate_byte_addr + Int64(16), w1_base_addr, w1s_base_addr
                         )
-                        gw_d0, gw_d1, gw_d2, gw_d3 = ld_global_nc_v4_u32(
-                            gate_byte_addr + Int64(48)
+                        gw_c0, gw_c1, gw_c2, gw_c3 = self._load_weight_v4(
+                            gate_byte_addr + Int64(32), w1_base_addr, w1s_base_addr
                         )
-                        gw_e0, gw_e1, gw_e2, gw_e3 = ld_global_nc_v4_u32(
-                            gate_byte_addr + Int64(64)
+                        gw_d0, gw_d1, gw_d2, gw_d3 = self._load_weight_v4(
+                            gate_byte_addr + Int64(48), w1_base_addr, w1s_base_addr
                         )
-                        gw_f0, gw_f1, gw_f2, gw_f3 = ld_global_nc_v4_u32(
-                            gate_byte_addr + Int64(80)
+                        gw_e0, gw_e1, gw_e2, gw_e3 = self._load_weight_v4(
+                            gate_byte_addr + Int64(64), w1_base_addr, w1s_base_addr
+                        )
+                        gw_f0, gw_f1, gw_f2, gw_f3 = self._load_weight_v4(
+                            gate_byte_addr + Int64(80), w1_base_addr, w1s_base_addr
                         )
 
                         if cutlass.const_expr(self.scale_format_e8m0_k32):
@@ -4228,13 +4733,31 @@ class MoEMicroKernelBackend:
                             bsf_addr_g_b = bsf_addr_g_a + Int64(512)
                             bsf_addr_g_c = bsf_addr_g_a + Int64(1024)
                             sf_g0, sf_g1, sf_g2, sf_g3 = self._scale_word_to_f32x4(
-                                ld_global_nc_u32(bsf_addr_g_a)
+                                self._load_scale_word(
+                                    bsf_addr_g_a,
+                                    w1s_base_addr,
+                                    cfg.k_dim,
+                                    cfg.n,
+                                    w1_prefill_global,
+                                )
                             )
                             sf_g4, sf_g5, sf_g6, sf_g7 = self._scale_word_to_f32x4(
-                                ld_global_nc_u32(bsf_addr_g_b)
+                                self._load_scale_word(
+                                    bsf_addr_g_b,
+                                    w1s_base_addr,
+                                    cfg.k_dim,
+                                    cfg.n,
+                                    w1_prefill_global,
+                                )
                             )
                             sf_g8, sf_g9, sf_g10, sf_g11 = self._scale_word_to_f32x4(
-                                ld_global_nc_u32(bsf_addr_g_c)
+                                self._load_scale_word(
+                                    bsf_addr_g_c,
+                                    w1s_base_addr,
+                                    cfg.k_dim,
+                                    cfg.n,
+                                    w1_prefill_global,
+                                )
                             )
 
                         if cutlass.const_expr(not self.is_gated):
@@ -4370,7 +4893,14 @@ class MoEMicroKernelBackend:
                             uw_a0, uw_a1, uw_a2, uw_a3 = ld_global_nc_v4_u32(
                                 up_byte_addr
                             )
-                        gw_a0, gw_a1, gw_a2, gw_a3 = ld_global_nc_v4_u32(gate_byte_addr)
+                        if cutlass.const_expr(self.nrv2):
+                            gw_a0, gw_a1, gw_a2, gw_a3, sf_g = self._load_nrv2_v4_scale(
+                                gate_byte_addr, w1_base_addr, w1s_base_addr
+                            )
+                        else:
+                            gw_a0, gw_a1, gw_a2, gw_a3 = self._load_weight_v4(
+                                gate_byte_addr, w1_base_addr, w1s_base_addr
+                            )
 
                         col_blk_off_2 = Int64(lane // Int32(2)) * Int64(512)
                         sf_shift0 = Uint32((lane % Int32(2)) * Int32(16))
@@ -4416,7 +4946,16 @@ class MoEMicroKernelBackend:
                                 sf_u1 = self._scale_byte_to_f32(
                                     (sf_word_u >> sf_shift1) & Uint32(0xFF)
                                 )
-                        if cutlass.const_expr(self.scale_format_e8m0_k32):
+                        if cutlass.const_expr(self.nrv2):
+                            # Both G16 blocks use the same signed G128 scale.
+                            mag_g = sf_g & Uint32(127)
+                            if cutlass.const_expr(self.nrv2_rescale_scales):
+                                mag_g = nrv2_rescale_e4m3_mag(
+                                    mag_g, w1_prefill_global[eid].to(Float32)
+                                )
+                            sf_g0 = self._scale_byte_to_f32(mag_g)
+                            sf_g1 = sf_g0
+                        elif cutlass.const_expr(self.scale_format_e8m0_k32):
                             sf_g0 = self._ld_e8m0_scale(
                                 w1s_base_addr,
                                 ebase_sf_packed,
@@ -4443,8 +4982,12 @@ class MoEMicroKernelBackend:
                                 Int32(cfg.two_n),
                             )
                         else:
-                            sf_word_g = ld_global_nc_u32(
-                                w1s_base_addr + ebase_sf + bsf_base_g + col_blk_off_2
+                            sf_word_g = self._load_scale_word(
+                                w1s_base_addr + ebase_sf + bsf_base_g + col_blk_off_2,
+                                w1s_base_addr,
+                                cfg.k_dim,
+                                cfg.n,
+                                w1_prefill_global,
                             )
                             sf_g0 = self._scale_byte_to_f32(
                                 (sf_word_g >> sf_shift0) & Uint32(0xFF)
@@ -4555,44 +5098,72 @@ class MoEMicroKernelBackend:
                         gw_c2 = Uint32(0)
                         gw_c3 = Uint32(0)
                         if tail_seg_count == Int32(5):
-                            gw_a0 = ld_global_nc_u32(gate_row_addr_u6 + lane_byte_base)
-                            gw_a1 = ld_global_nc_u32(
-                                gate_row_addr_u6 + lane_byte_base + Int64(4)
+                            gw_a0 = self._load_weight_word(
+                                gate_row_addr_u6 + lane_byte_base,
+                                w1_base_addr,
+                                w1s_base_addr,
                             )
-                            gw_a2 = ld_global_nc_u32(
-                                gate_row_addr_u6 + lane_byte_base + Int64(8)
+                            gw_a1 = self._load_weight_word(
+                                gate_row_addr_u6 + lane_byte_base + Int64(4),
+                                w1_base_addr,
+                                w1s_base_addr,
                             )
-                            gw_a3 = ld_global_nc_u32(
-                                gate_row_addr_u6 + lane_byte_base + Int64(12)
+                            gw_a2 = self._load_weight_word(
+                                gate_row_addr_u6 + lane_byte_base + Int64(8),
+                                w1_base_addr,
+                                w1s_base_addr,
                             )
-                            gw_b0 = ld_global_nc_u32(
-                                gate_row_addr_u6 + lane_byte_base + Int64(16)
+                            gw_a3 = self._load_weight_word(
+                                gate_row_addr_u6 + lane_byte_base + Int64(12),
+                                w1_base_addr,
+                                w1s_base_addr,
                             )
-                            gw_b1 = ld_global_nc_u32(
-                                gate_row_addr_u6 + lane_byte_base + Int64(20)
+                            gw_b0 = self._load_weight_word(
+                                gate_row_addr_u6 + lane_byte_base + Int64(16),
+                                w1_base_addr,
+                                w1s_base_addr,
                             )
-                            gw_b2 = ld_global_nc_u32(
-                                gate_row_addr_u6 + lane_byte_base + Int64(24)
+                            gw_b1 = self._load_weight_word(
+                                gate_row_addr_u6 + lane_byte_base + Int64(20),
+                                w1_base_addr,
+                                w1s_base_addr,
                             )
-                            gw_b3 = ld_global_nc_u32(
-                                gate_row_addr_u6 + lane_byte_base + Int64(28)
+                            gw_b2 = self._load_weight_word(
+                                gate_row_addr_u6 + lane_byte_base + Int64(24),
+                                w1_base_addr,
+                                w1s_base_addr,
                             )
-                            gw_c0 = ld_global_nc_u32(
-                                gate_row_addr_u6 + lane_byte_base + Int64(32)
+                            gw_b3 = self._load_weight_word(
+                                gate_row_addr_u6 + lane_byte_base + Int64(28),
+                                w1_base_addr,
+                                w1s_base_addr,
                             )
-                            gw_c1 = ld_global_nc_u32(
-                                gate_row_addr_u6 + lane_byte_base + Int64(36)
+                            gw_c0 = self._load_weight_word(
+                                gate_row_addr_u6 + lane_byte_base + Int64(32),
+                                w1_base_addr,
+                                w1s_base_addr,
+                            )
+                            gw_c1 = self._load_weight_word(
+                                gate_row_addr_u6 + lane_byte_base + Int64(36),
+                                w1_base_addr,
+                                w1s_base_addr,
                             )
                         else:
-                            gw_a0, gw_a1, gw_a2, gw_a3 = ld_global_nc_v4_u32(
-                                gate_row_addr_u6 + lane_byte_base
+                            gw_a0, gw_a1, gw_a2, gw_a3 = self._load_weight_v4(
+                                gate_row_addr_u6 + lane_byte_base,
+                                w1_base_addr,
+                                w1s_base_addr,
                             )
-                            gw_b0, gw_b1, gw_b2, gw_b3 = ld_global_nc_v4_u32(
-                                gate_row_addr_u6 + lane_byte_base + Int64(16)
+                            gw_b0, gw_b1, gw_b2, gw_b3 = self._load_weight_v4(
+                                gate_row_addr_u6 + lane_byte_base + Int64(16),
+                                w1_base_addr,
+                                w1s_base_addr,
                             )
                         if tail_seg_count == Int32(6):
-                            gw_c0, gw_c1, gw_c2, gw_c3 = ld_global_nc_v4_u32(
-                                gate_row_addr_u6 + lane_byte_base + Int64(32)
+                            gw_c0, gw_c1, gw_c2, gw_c3 = self._load_weight_v4(
+                                gate_row_addr_u6 + lane_byte_base + Int64(32),
+                                w1_base_addr,
+                                w1s_base_addr,
                             )
 
                         scale_pair_off = Int64(lane_seg_base_tail // Int32(4)) * Int64(
@@ -4673,16 +5244,24 @@ class MoEMicroKernelBackend:
                                 else Float32(0.0)
                             )
                         else:
-                            sf_word_g_a = ld_global_nc_u32(
-                                w1s_base_addr + ebase_sf + bsf_base_g + scale_pair_off
+                            sf_word_g_a = self._load_scale_word(
+                                w1s_base_addr + ebase_sf + bsf_base_g + scale_pair_off,
+                                w1s_base_addr,
+                                cfg.k_dim,
+                                cfg.n,
+                                w1_prefill_global,
                             )
                             sf_word_g_b = (
-                                ld_global_nc_u32(
+                                self._load_scale_word(
                                     w1s_base_addr
                                     + ebase_sf
                                     + bsf_base_g
                                     + scale_pair_off
-                                    + Int64(512)
+                                    + Int64(512),
+                                    w1s_base_addr,
+                                    cfg.k_dim,
+                                    cfg.n,
+                                    w1_prefill_global,
                                 )
                                 if tail_seg_count > Int32(4)
                                 else Uint32(0)
@@ -4828,16 +5407,22 @@ class MoEMicroKernelBackend:
                                     * Int32(4 if self.fc1_two_ctas else 1)
                                 )
 
-                                if cutlass.const_expr(self.fc1_two_ctas):
+                                if cutlass.const_expr(
+                                    self.fc1_two_ctas and not self.nrv2
+                                ):
                                     gw0, gw1 = ld_global_nc_v2_u32(
                                         gate_byte_addr + seg_byte_off
                                     )
                                 else:
-                                    gw0 = ld_global_nc_u32(
-                                        gate_byte_addr + seg_byte_off
+                                    gw0 = self._load_weight_word(
+                                        gate_byte_addr + seg_byte_off,
+                                        w1_base_addr,
+                                        w1s_base_addr,
                                     )
-                                    gw1 = ld_global_nc_u32(
-                                        gate_byte_addr + seg_byte_off + Int64(4)
+                                    gw1 = self._load_weight_word(
+                                        gate_byte_addr + seg_byte_off + Int64(4),
+                                        w1_base_addr,
+                                        w1s_base_addr,
                                     )
                                 if cutlass.const_expr(self.scale_format_e8m0_k32):
                                     sf_g = self._ld_e8m0_scale(
@@ -4857,11 +5442,15 @@ class MoEMicroKernelBackend:
                                         Int32(cfg.two_n),
                                     )
                                 else:
-                                    sf_word_g = ld_global_nc_u32(
+                                    sf_word_g = self._load_scale_word(
                                         w1s_base_addr
                                         + ebase_sf
                                         + bsf_base_g
-                                        + sf_group_off
+                                        + sf_group_off,
+                                        w1s_base_addr,
+                                        cfg.k_dim,
+                                        cfg.n,
+                                        w1_prefill_global,
                                     )
                                     sf_g = self._scale_byte_to_f32(
                                         (sf_word_g >> sf_shift) & Uint32(0xFF)
@@ -4956,13 +5545,19 @@ class MoEMicroKernelBackend:
                                 )
 
                                 gw0 = (
-                                    ld_global_nc_u32(gate_row_addr + seg_byte_off)
+                                    self._load_weight_word(
+                                        gate_row_addr + seg_byte_off,
+                                        w1_base_addr,
+                                        w1s_base_addr,
+                                    )
                                     if valid_seg > Int32(0)
                                     else Uint32(0)
                                 )
                                 gw1 = (
-                                    ld_global_nc_u32(
-                                        gate_row_addr + seg_byte_off + Int64(4)
+                                    self._load_weight_word(
+                                        gate_row_addr + seg_byte_off + Int64(4),
+                                        w1_base_addr,
+                                        w1s_base_addr,
                                     )
                                     if valid_seg > Int32(0)
                                     else Uint32(0)
@@ -4994,11 +5589,15 @@ class MoEMicroKernelBackend:
                                     )
                                 else:
                                     sf_word_g = (
-                                        ld_global_nc_u32(
+                                        self._load_scale_word(
                                             w1s_base_addr
                                             + ebase_sf
                                             + bsf_base_g
-                                            + sf_group_off
+                                            + sf_group_off,
+                                            w1s_base_addr,
+                                            cfg.k_dim,
+                                            cfg.n,
+                                            w1_prefill_global,
                                         )
                                         if valid_seg > Int32(0)
                                         else Uint32(0)
@@ -5212,35 +5811,48 @@ class MoEMicroKernelBackend:
                                     smem_xh[next_buf_base + phys_base + Int32(i)] = (
                                         pack_f32x2_to_f16x2(f0, f1)
                                     )
-                            if cutlass.const_expr(
-                                (not self.w4a16_mode) and (not self.a8_mx_mode)
-                            ):
-                                blk_peak = Float32(0.0)
-                                for i in cutlass.range_constexpr(_BLOCK_SIZE):
-                                    v = Float32(a_input[x_base + Int32(i)])
-                                    abs_v = v
-                                    if v < Float32(0.0):
-                                        abs_v = -v
-                                    if abs_v > blk_peak:
-                                        blk_peak = abs_v
-                                q_scale = nvfp4_scale_from_amax(blk_peak, gs_fc1_next)
-                                if q_scale > Float32(_FP8_E4M3_MAX):
-                                    q_scale = Float32(_FP8_E4M3_MAX)
-                                sf_val = self._scale_byte_to_f32(
-                                    cvt_f32_to_e4m3(q_scale)
+                            if cutlass.const_expr(self._native_packed_m1):
+                                self._native_quantize_g16(
+                                    a_input,
+                                    x_base,
+                                    gs_fc1_next,
+                                    smem_xh,
+                                    next_buf_base + phys_base,
                                 )
-                                eff_scale = Float32(0.0)
-                                if gs_fc1_next != Float32(0.0):
-                                    eff_scale = sf_val / gs_fc1_next
-                                if eff_scale < Float32(1e-30):
-                                    eff_scale = Float32(1e-30)
-                                for i in cutlass.range_constexpr(_BLOCK_SIZE // 2):
-                                    v0 = Float32(a_input[x_base + Int32(i * 2)])
-                                    v1 = Float32(a_input[x_base + Int32(i * 2 + 1)])
-                                    f0, f1 = quant_dequant_2(v0, v1, sf_val, eff_scale)
-                                    smem_xh[next_buf_base + phys_base + Int32(i)] = (
-                                        pack_f32x2_to_f16x2(f0, f1)
+                            else:
+                                if cutlass.const_expr(
+                                    (not self.w4a16_mode) and (not self.a8_mx_mode)
+                                ):
+                                    blk_peak = Float32(0.0)
+                                    for i in cutlass.range_constexpr(_BLOCK_SIZE):
+                                        v = Float32(a_input[x_base + Int32(i)])
+                                        abs_v = v
+                                        if v < Float32(0.0):
+                                            abs_v = -v
+                                        if abs_v > blk_peak:
+                                            blk_peak = abs_v
+                                    q_scale = nvfp4_scale_from_amax(
+                                        blk_peak, gs_fc1_next
                                     )
+                                    if q_scale > Float32(_FP8_E4M3_MAX):
+                                        q_scale = Float32(_FP8_E4M3_MAX)
+                                    sf_val = self._scale_byte_to_f32(
+                                        cvt_f32_to_e4m3(q_scale)
+                                    )
+                                    eff_scale = Float32(0.0)
+                                    if gs_fc1_next != Float32(0.0):
+                                        eff_scale = sf_val / gs_fc1_next
+                                    if eff_scale < Float32(1e-30):
+                                        eff_scale = Float32(1e-30)
+                                    for i in cutlass.range_constexpr(_BLOCK_SIZE // 2):
+                                        v0 = Float32(a_input[x_base + Int32(i * 2)])
+                                        v1 = Float32(a_input[x_base + Int32(i * 2 + 1)])
+                                        f0, f1 = quant_dequant_2(
+                                            v0, v1, sf_val, eff_scale
+                                        )
+                                        smem_xh[
+                                            next_buf_base + phys_base + Int32(i)
+                                        ] = pack_f32x2_to_f16x2(f0, f1)
                             in_blk += Int32(_BLOCK_DIM)
 
                 cute.arch.sync_threads()
@@ -5342,48 +5954,61 @@ class MoEMicroKernelBackend:
                                 + (h_i // Int32(4))
                             )
                             intermediate[packed_idx] = pack_f32x2_to_f16x2(v0, v1)
-                    if cutlass.const_expr(
-                        (not self.w4a16_mode) and (not self.a8_mx_mode)
-                    ):
-                        blk_peak = Float32(0.0)
-                        for i in cutlass.range_constexpr(_BLOCK_SIZE):
-                            v = smem_int[mid_blk * Int32(_BLOCK_SIZE) + Int32(i)]
-                            abs_v = v
-                            if v < Float32(0.0):
-                                abs_v = -v
-                            if abs_v > blk_peak:
-                                blk_peak = abs_v
-                        q_scale = nvfp4_scale_from_amax(blk_peak, gs_fc2_eff)
-                        if q_scale > Float32(_FP8_E4M3_MAX):
-                            q_scale = Float32(_FP8_E4M3_MAX)
-                        sf_val = self._scale_byte_to_f32(cvt_f32_to_e4m3(q_scale))
-                        eff_scale = Float32(0.0)
-                        if gs_fc2_eff != Float32(0.0):
-                            eff_scale = sf_val / gs_fc2_eff
-                        if eff_scale < Float32(1e-30):
-                            eff_scale = Float32(1e-30)
-                        for i in cutlass.range_constexpr(_BLOCK_SIZE // 2):
-                            v0 = smem_int[mid_blk * Int32(_BLOCK_SIZE) + Int32(i * 2)]
-                            v1 = smem_int[
-                                mid_blk * Int32(_BLOCK_SIZE) + Int32(i * 2 + 1)
-                            ]
-                            f0, f1 = quant_dequant_2(v0, v1, sf_val, eff_scale)
-                            f0 = f0 * fc2_rescale
-                            f1 = f1 * fc2_rescale
-                            half_base = chunk_idx * Int32(
-                                cfg.i_chunk // 2
-                            ) + mid_blk * Int32(_BLOCK_SIZE // 2)
-                            n_blk = half_base // Int32(128)
-                            h_local = half_base - n_blk * Int32(128)
-                            h_i = h_local + Int32(i)
-                            packed_idx = (
-                                t * Int32(cfg.inter_u32)
-                                + k_idx * Int32(cfg.fc2_n_chunks * 128)
-                                + n_blk * Int32(128)
-                                + (h_i % Int32(4)) * Int32(32)
-                                + (h_i // Int32(4))
-                            )
-                            intermediate[packed_idx] = pack_f32x2_to_f16x2(f0, f1)
+                    if cutlass.const_expr(self._native_packed_m1):
+                        self._native_quantize_g16(
+                            smem_int,
+                            mid_blk * Int32(16),
+                            gs_fc2_eff,
+                            intermediate,
+                            k_idx * Int32(cfg.fc2_n_chunks * 128)
+                            + (chunk_idx * Int32(cfg.i_chunk // 16) + mid_blk)
+                            * Int32(3),
+                        )
+                    else:
+                        if cutlass.const_expr(
+                            (not self.w4a16_mode) and (not self.a8_mx_mode)
+                        ):
+                            blk_peak = Float32(0.0)
+                            for i in cutlass.range_constexpr(_BLOCK_SIZE):
+                                v = smem_int[mid_blk * Int32(_BLOCK_SIZE) + Int32(i)]
+                                abs_v = v
+                                if v < Float32(0.0):
+                                    abs_v = -v
+                                if abs_v > blk_peak:
+                                    blk_peak = abs_v
+                            q_scale = nvfp4_scale_from_amax(blk_peak, gs_fc2_eff)
+                            if q_scale > Float32(_FP8_E4M3_MAX):
+                                q_scale = Float32(_FP8_E4M3_MAX)
+                            sf_val = self._scale_byte_to_f32(cvt_f32_to_e4m3(q_scale))
+                            eff_scale = Float32(0.0)
+                            if gs_fc2_eff != Float32(0.0):
+                                eff_scale = sf_val / gs_fc2_eff
+                            if eff_scale < Float32(1e-30):
+                                eff_scale = Float32(1e-30)
+                            for i in cutlass.range_constexpr(_BLOCK_SIZE // 2):
+                                v0 = smem_int[
+                                    mid_blk * Int32(_BLOCK_SIZE) + Int32(i * 2)
+                                ]
+                                v1 = smem_int[
+                                    mid_blk * Int32(_BLOCK_SIZE) + Int32(i * 2 + 1)
+                                ]
+                                f0, f1 = quant_dequant_2(v0, v1, sf_val, eff_scale)
+                                f0 = f0 * fc2_rescale
+                                f1 = f1 * fc2_rescale
+                                half_base = chunk_idx * Int32(
+                                    cfg.i_chunk // 2
+                                ) + mid_blk * Int32(_BLOCK_SIZE // 2)
+                                n_blk = half_base // Int32(128)
+                                h_local = half_base - n_blk * Int32(128)
+                                h_i = h_local + Int32(i)
+                                packed_idx = (
+                                    t * Int32(cfg.inter_u32)
+                                    + k_idx * Int32(cfg.fc2_n_chunks * 128)
+                                    + n_blk * Int32(128)
+                                    + (h_i % Int32(4)) * Int32(32)
+                                    + (h_i // Int32(4))
+                                )
+                                intermediate[packed_idx] = pack_f32x2_to_f16x2(f0, f1)
 
             cute.arch.sync_threads()
             if cutlass.const_expr(
@@ -5426,6 +6051,7 @@ class MoEMicroKernelBackend:
             route_expert_limit,
             scatter_output,
             trellis_lut,
+            w2_prefill_global,
         )
 
     @cute.jit
@@ -5550,6 +6176,7 @@ class MoEMicroKernelBackend:
         route_expert_limit: Int32,
         scatter_output: cute.Tensor,
         trellis_lut: cute.Tensor,
+        w2_prefill_global: cute.Tensor,
     ):
         # FC2 is intentionally factored out so native NVFP4 decode can run it
         # in a second, non-cooperative launch after FC1 has materialized the
@@ -5576,10 +6203,31 @@ class MoEMicroKernelBackend:
         if cutlass.const_expr(
             (not self.weight_layout_trellis256) and self.m_const == 1
         ):
-            fc2_chunks_m1 = Int32(cfg.k_dim // self.m1_fc2_rows_per_cta)
+            if cutlass.const_expr(self._native_packed_m1):
+                fc2_chunks_m1 = Int32(
+                    (cfg.k_dim + self.m1_fc2_rows_per_cta - 1)
+                    // self.m1_fc2_rows_per_cta
+                )
+            else:
+                fc2_chunks_m1 = Int32(cfg.k_dim // self.m1_fc2_rows_per_cta)
             fc2_task = Int32(bidx_x)
             while fc2_task < fc2_chunks_m1:
-                if cutlass.const_expr(cfg.fc2_n_chunks > 1):
+                if cutlass.const_expr(self._native_packed_m1):
+                    self._native_m1_fc2(
+                        fc2_task,
+                        warp_id,
+                        lane,
+                        w2_base_addr,
+                        w2s_base_addr,
+                        intermediate,
+                        w2_alphas,
+                        topk_ids,
+                        topk_weights,
+                        route_expert_limit,
+                        scatter_output,
+                        w2_prefill_global,
+                    )
+                elif cutlass.const_expr(cfg.fc2_n_chunks > 1):
                     self._m1_fc2_rowpair_wide(
                         fc2_task,
                         warp_id,
@@ -5592,6 +6240,7 @@ class MoEMicroKernelBackend:
                         topk_weights,
                         route_expert_limit,
                         scatter_output,
+                        w2_prefill_global,
                     )
                 else:
                     self._m1_fc2_rowpair_narrow(
@@ -5606,6 +6255,7 @@ class MoEMicroKernelBackend:
                         topk_weights,
                         route_expert_limit,
                         scatter_output,
+                        w2_prefill_global,
                     )
                 fc2_task += Int32(gdim_x)
 
@@ -5633,6 +6283,7 @@ class MoEMicroKernelBackend:
                         topk_weights,
                         route_expert_limit,
                         scatter_output,
+                        w2_prefill_global,
                     )
                 elif cutlass.const_expr(cfg.fc2_n_chunks > 1):
                     self._m2_fc2_rowquad_wide(
@@ -5647,6 +6298,7 @@ class MoEMicroKernelBackend:
                         topk_weights,
                         route_expert_limit,
                         scatter_output,
+                        w2_prefill_global,
                     )
                 else:
                     self._m2_fc2_rowquad_narrow(
@@ -5661,6 +6313,7 @@ class MoEMicroKernelBackend:
                         topk_weights,
                         route_expert_limit,
                         scatter_output,
+                        w2_prefill_global,
                     )
                 fc2_task += Int32(gdim_x)
 
@@ -5764,7 +6417,9 @@ class MoEMicroKernelBackend:
             barrier_epoch,
             (
                 cute.make_tensor(trellis_lut_ptr, cute.make_layout(Int32(4096)))
-                if cutlass.const_expr(trellis_lut_ptr is not None)
+                if cutlass.const_expr(
+                    self.weight_layout_trellis256 and trellis_lut_ptr is not None
+                )
                 else barrier_count
             ),
             (
@@ -5778,8 +6433,24 @@ class MoEMicroKernelBackend:
                         )
                     ),
                 )
-                if cutlass.const_expr(trellis_rot_ptr is not None)
+                if cutlass.const_expr(
+                    self.weight_layout_trellis256 and trellis_rot_ptr is not None
+                )
                 else barrier_count
+            ),
+            (
+                cute.make_tensor(trellis_lut_ptr, cute.make_layout(Int32(cfg.weight_E)))
+                if cutlass.const_expr(
+                    self.nrv2_rescale_scales and trellis_lut_ptr is not None
+                )
+                else w1_alphas
+            ),
+            (
+                cute.make_tensor(trellis_rot_ptr, cute.make_layout(Int32(cfg.weight_E)))
+                if cutlass.const_expr(
+                    self.nrv2_rescale_scales and trellis_rot_ptr is not None
+                )
+                else w2_alphas
             ),
             route_expert_limit,
             m_val,
@@ -5821,12 +6492,30 @@ class MoEMicroKernelBackend:
         grid_x: int,
         trellis_lut: torch.Tensor | None = None,
         trellis_rotations: torch.Tensor | None = None,
+        w1_prefill_global: torch.Tensor | None = None,
+        w2_prefill_global: torch.Tensor | None = None,
     ):
         def ptr(dt, t):
             return make_ptr(dt, t.data_ptr(), cute.AddressSpace.gmem, assumed_align=16)
 
         ids_dtype = cutlass.Int64 if topk_ids.dtype == torch.int64 else cutlass.Int32
         stream = current_cuda_stream()
+        extra_args = ()
+        if trellis_lut is not None:
+            extra_args = (
+                ptr(cutlass.Uint8, trellis_lut),
+                make_ptr(
+                    cutlass.Float16,
+                    trellis_rotations.data_ptr(),
+                    cute.AddressSpace.gmem,
+                    assumed_align=16,
+                ),
+            )
+        elif w1_prefill_global is not None:
+            extra_args = (
+                ptr(cutlass.Float32, w1_prefill_global),
+                ptr(cutlass.Float32, w2_prefill_global),
+            )
 
         compiled_fn(
             ptr(cutlass.BFloat16, x),
@@ -5848,17 +6537,5 @@ class MoEMicroKernelBackend:
             Int32(m),
             Int32(grid_x),
             stream,
-            *(
-                (
-                    ptr(cutlass.Uint8, trellis_lut),
-                    make_ptr(
-                        cutlass.Float16,
-                        trellis_rotations.data_ptr(),
-                        cute.AddressSpace.gmem,
-                        assumed_align=16,
-                    ),
-                )
-                if trellis_lut is not None
-                else ()
-            ),
+            *extra_args,
         )

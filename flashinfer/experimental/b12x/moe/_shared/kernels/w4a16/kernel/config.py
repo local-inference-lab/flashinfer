@@ -143,7 +143,17 @@ def _cooperative_smem_carveout(
 
 _SCALAR_ACC_FRAGMENT_WIDTH = 1
 
-_WEIGHT_LAYOUTS = {"packed", "modelopt", "trellis_t256", "iq2_xs", "iq2_xxs", "q8_0"}
+_WEIGHT_LAYOUTS = {
+    "packed",
+    "modelopt",
+    "trellis_t256",
+    "iq2_xs",
+    "iq2_xxs",
+    "q8_0",
+    "nrv1",
+    "nrv2",
+}
+_COMPACT_BLOCK_LAYOUTS = (*BLOCK_CODECS, "nrv1", "nrv2")
 
 _MODEL_OPT_W13_LAYOUTS = {"w13", "w31"}
 
@@ -169,6 +179,9 @@ _LUT_E4M3_VALUE_TABLE_ENTRIES = 1 << 12
 
 _LUT_E4M3_SMEM_REGION_BYTES = _LUT_E4M3_VALUE_TABLE_ENTRIES
 
+_NRV2_ROWS_SCALE_FORMAT = "nrv2_r128"
+_NRV2_ROWS_SLOT_BYTES = 128
+
 _SCALE_FORMATS = {
     "e4m3_k16": "e4m3_k16",
     "e8m0_k32": "e8m0_k32",
@@ -176,6 +189,10 @@ _SCALE_FORMATS = {
     "iq2_xs": "iq2_xs",
     "iq2_xxs": "iq2_xxs",
     "q8_0": "q8_0",
+    "nrv1_g128": "nrv1_g128",
+    **{f"nrv2_g{g}": f"nrv2_g{g}" for g in (16, 32, 64, 128)},
+    # Row-major A4 planes ([E,N,K/16] seeds, [E,N,K/128] scales) read in place.
+    _NRV2_ROWS_SCALE_FORMAT: _NRV2_ROWS_SCALE_FORMAT,
 }
 
 _E8M0_K32_FP16_GLOBAL_COMPENSATION = float(2.0**7)
@@ -543,6 +560,8 @@ def _w4a16_num_regs(
     cta_k_blocks: int,
     uses_m_block_8: bool,
     weight_layout: str = "packed",
+    scale_format: str = "e4m3_k16",
+    pipeline_stages: int | None = None,
 ) -> int:
     key = (
         int(cta_threads),
@@ -551,7 +570,17 @@ def _w4a16_num_regs(
         int(cta_k_blocks),
         bool(uses_m_block_8),
     )
-    if weight_layout in BLOCK_CODECS:
+    if weight_layout in ("nrv1", "nrv2"):
+        # GB10 G128 M1/M8 kernels use 96-102 registers with this two-stage tile.
+        # Keep the existing 128-register compact-codec budget for this case.
+        if key == (256, 1, 8, 8, True) and pipeline_stages in (None, 2):
+            return 128
+        # Small-M NRV1/NRV2 decode compiles within 128 registers/thread
+        # with zero spills, supporting 3-4 resident blocks/SM on GB10.
+        if key == (128, 1, 4, 8, True) and pipeline_stages in (None, 2, 3, 4, 5):
+            return 128
+        return 255
+    if weight_layout in _COMPACT_BLOCK_LAYOUTS:
         if uses_m_block_8 and (
             cta_threads == 256 or (cta_n_blocks == 4 and cta_k_blocks == 8)
         ):
@@ -587,10 +616,10 @@ def _w4a16_pipeline_stages(
         if type(pipeline_stages) is not int or pipeline_stages not in (2, 3, 4, 5):
             raise ValueError("W4A16 pipeline_stages must be 2, 3, 4 or 5")
         return pipeline_stages
-    if weight_layout in BLOCK_CODECS and tile_n == 128 and tile_k == 128:
+    if weight_layout in _COMPACT_BLOCK_LAYOUTS and tile_n == 128 and tile_k == 128:
         return 2
     if (
-        weight_layout in BLOCK_CODECS
+        weight_layout in _COMPACT_BLOCK_LAYOUTS
         and uses_m_block_8
         and tile_n == 64
         and tile_k == 128
@@ -648,19 +677,30 @@ def _shared_memory_footprint(
         scale_format=scale_format,
         small_m_occupancy=small_m_occupancy,
     )
-    activation_rows = 8 if uses_m_block_8 and stages == 3 else cta_m
+    activation_rows = (
+        8
+        if uses_m_block_8 and (stages == 3 or weight_layout in ("nrv1", "nrv2"))
+        else cta_m
+    )
     sh_block_meta_size = activation_rows * 16
     sh_a_size = stages * (activation_rows * cta_k) * 2
     staged_weight_bits = int(weight_bits)
     sh_b_size = stages * (cta_k * cta_n * staged_weight_bits // 8)
-    if weight_layout in BLOCK_CODECS:
+    if weight_layout == "nrv1":
+        sh_b_size = stages * _nrv1_stage_bytes(cta_k, cta_n, scale_format)
+    elif weight_layout == "nrv2":
+        if scale_format == _NRV2_ROWS_SCALE_FORMAT:
+            sh_b_size = _nrv2_rows_smem_bytes(cta_k, cta_n, problem_k)
+        else:
+            sh_b_size = stages * _nrv2_stage_bytes(cta_k, cta_n, scale_format)
+    elif weight_layout in BLOCK_CODECS:
         sh_b_size = stages * _iq2_xs_stage_bytes(cta_k, cta_n, weight_layout)
     sh_red_size = cta_m * (cta_n + 8) * 2
     sh_bias_size = cta_n * 2
     tmp_size = min(sh_b_size, sh_red_size) + sh_bias_size
     tmp_size = max(max(sh_b_size, sh_red_size), tmp_size)
     sh_s_size = 0
-    if weight_layout not in BLOCK_CODECS:
+    if weight_layout not in _COMPACT_BLOCK_LAYOUTS:
         sh_s_size = (
             _covering_count(cta_k, _scale_group_size(scale_format)) * cta_n * 2 * stages
         )
@@ -704,6 +744,8 @@ def _determine_blocks_per_sm(
         cta_k_blocks=tile_k // 16,
         uses_m_block_8=uses_m_block_8,
         weight_layout=weight_layout,
+        scale_format=scale_format,
+        pipeline_stages=pipeline_stages,
     )
     register_bytes = max(num_regs, 1) * int(cta_threads) * 4
     smem_bytes = _shared_memory_footprint(
@@ -724,7 +766,7 @@ def _determine_blocks_per_sm(
     )
     if uses_m_block_8 and weight_layout == "modelopt" and scale_format == "e8m0_k32":
         blocks_per_sm_limit = max(min(blocks_per_sm_limit, 2), 1)
-    elif uses_m_block_8 and weight_layout not in BLOCK_CODECS:
+    elif uses_m_block_8 and weight_layout not in _COMPACT_BLOCK_LAYOUTS:
         # Small-M (moe_block_size==8) TC-decode is weight-bandwidth/overhead
         # bound, not parallelism bound (only m*top_k route-blocks of GEMM work).
         # The fused FC1->activation->FC2 path crosses several grid barriers whose
@@ -755,11 +797,44 @@ def _determine_blocks_per_sm(
 
     work_cta_count = (int(problem_n) // int(tile_n)) * int(problem_m) * int(top_k) * 4
     if (
-        not (weight_layout in BLOCK_CODECS and uses_m_block_8)
+        not (weight_layout in _COMPACT_BLOCK_LAYOUTS and uses_m_block_8)
         and work_cta_count < int(sms) * blocks_per_sm_limit
     ):
         blocks_per_sm_limit = max(work_cta_count // int(sms), 1)
     return int(blocks_per_sm_limit)
+
+
+def _nrv2_tile_supported(tile_k: int, tile_n: int, scale_format: str) -> bool:
+    return (int(tile_k), int(tile_n)) in ((128, 64), (128, 128), (64, 256))
+
+
+def _nrv2_rows_seed_pool_bytes(tile_n: int) -> int:
+    # Two alternating 128-byte-per-row seed slots shared across all pipeline stages.
+    return 2 * _NRV2_ROWS_SLOT_BYTES * int(tile_n)
+
+
+def _nrv2_rows_scale_bytes(tile_k: int, tile_n: int, problem_k: int = 0) -> int:
+    # Full [tile_n, K/128] scale slice for one output N tile, staged once per mn-tile.
+    scale_groups = max(int(problem_k), int(tile_k)) // 128
+    return int(tile_n) * scale_groups
+
+
+def _nrv2_rows_smem_bytes(tile_k: int, tile_n: int, problem_k: int = 0) -> int:
+    return _nrv2_rows_seed_pool_bytes(tile_n) + _nrv2_rows_scale_bytes(
+        tile_k, tile_n, problem_k
+    )
+
+
+def _nrv1_stage_bytes(tile_k: int, tile_n: int, scale_format: str) -> int:
+    groups = _covering_count(int(tile_k), _scale_group_size(scale_format))
+    return int(tile_k) * int(tile_n) // 8 + groups * int(tile_n)
+
+
+def _nrv2_stage_bytes(tile_k: int, tile_n: int, scale_format: str) -> int:
+    groups = _covering_count(int(tile_k), _scale_group_size(scale_format))
+    if scale_format == _NRV2_ROWS_SCALE_FORMAT:
+        return 0
+    return int(tile_k) * int(tile_n) // 4 + groups * int(tile_n)
 
 
 def _candidate_tile_fits(
@@ -783,7 +858,11 @@ def _candidate_tile_fits(
 ) -> bool:
     if int(tile_k) == -1 or int(tile_n) == -1 or int(cta_threads) == -1:
         return False
-    if weight_layout in BLOCK_CODECS and int(tile_k) > 128:
+    if weight_layout in _COMPACT_BLOCK_LAYOUTS and int(tile_k) > 128:
+        return False
+    if weight_layout in ("nrv1", "nrv2") and not _nrv2_tile_supported(
+        tile_k, tile_n, scale_format
+    ):
         return False
     scale_group_size = _scale_group_size(scale_format)
     exact_n = int(problem_n) % int(tile_n) == 0
@@ -792,7 +871,10 @@ def _candidate_tile_fits(
     if not allow_logical_tail:
         if not exact_n or not exact_k:
             return False
-        if not exact_scale_k or int(tile_k) % scale_group_size != 0:
+        if not exact_scale_k or (
+            int(tile_k) % scale_group_size != 0
+            and weight_layout not in ("nrv1", "nrv2")
+        ):
             return False
     elif (
         _normalize_scale_format(scale_format) != "e8m0_k32"
@@ -916,7 +998,7 @@ def _select_tile_config(
             problem_k=problem_k,
         )
         occupancy = blocks_per_sm_limit * (
-            cta_threads if weight_layout in BLOCK_CODECS else 1
+            cta_threads if weight_layout in _COMPACT_BLOCK_LAYOUTS else 1
         )
         if occupancy > best_occupancy:
             best_occupancy = occupancy
@@ -955,9 +1037,16 @@ def _normalize_scale_format(scale_format: str) -> str:
 
 
 def _scale_group_size(scale_format: str) -> int:
+    scale_format = _normalize_scale_format(scale_format)
+    if scale_format == _NRV2_ROWS_SCALE_FORMAT:
+        return 128
+    if scale_format == "nrv1_g128":
+        return 128
+    if scale_format.startswith("nrv2_g"):
+        return int(scale_format.removeprefix("nrv2_g"))
     return (
         32
-        if _normalize_scale_format(scale_format)
+        if scale_format
         in (
             "e8m0_k32",
             "e4m3_k32",
