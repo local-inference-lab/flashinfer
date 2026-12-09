@@ -35,6 +35,9 @@ from ..._lib.scratch_layout import (
     materialize_scratch_view as _materialize_arena_view,
 )
 from ..._lib.scratch_layout import (
+    wo_mxfp8_row_views_from_bases as _wo_mxfp8_row_views_from_bases,
+)
+from ..._lib.scratch_layout import (
     wo_mxfp8_scale_physical_shape as _wo_mxfp8_scale_physical_shape,
 )
 
@@ -53,8 +56,10 @@ if _WO_QUANT_CHUNKS_PER_PROGRAM not in (1, 2, 4, 8, 16, 32, 64):
     )
 
 _WO_QUANTIZER_CACHE: dict[tuple[object, ...], "_WOQuantizers"] = {}
+_WO_GROUP_MAJOR_CACHE: dict[tuple[object, ...], object] = {}
 _WO_QUANTIZER_CACHE_LOCK = RLock()
 register_program_cache(_WO_QUANTIZER_CACHE, lock=_WO_QUANTIZER_CACHE_LOCK)
+register_program_cache(_WO_GROUP_MAJOR_CACHE, lock=_WO_QUANTIZER_CACHE_LOCK)
 
 
 def _should_use_exact_b16_wo(*, tokens: int, sm_count: int) -> bool:
@@ -1006,31 +1011,46 @@ def compile_wo_quantizers(query_payload, ordinal: int) -> _WOQuantizers:
             )
         group_major_width = int(query["rank"]) * groups
         b_chunks = _wo_quant_chunks_per_program(group_major_width, maximum=maximum)
-        group_major_scale = _wo_mxfp8_scale_physical_shape(
-            m=tokens, k=group_major_width, num_groups=1
-        )
-        group_major_strides = (
-            torch.empty(group_major_scale, device="meta", dtype=torch.uint8)
-            .view(torch.float8_e8m0fnu)
-            .permute(3, 4, 1, 5, 2, 0)
-            .stride()
-        )
-        group_major = group_major_kernel.warmup(
-            torch.bfloat16,
-            torch.float8_e4m3fn,
-            torch.uint8,
-            torch.uint8,
+        group_major_key = (
+            dynamic_tokens,
             tokens,
             int(query["rank"]),
             groups,
-            int(query["rank"]),
-            1,
-            1 if groups == 1 else tokens * int(query["rank"]),
-            *group_major_strides,
-            CHUNKS_PER_PROGRAM=b_chunks,
-            num_warps=8 if b_chunks >= 32 else 4,
-            grid=(tokens, group_major_width // 32 // b_chunks, 1),
+            b_chunks,
+            int(ordinal),
         )
+        with _WO_QUANTIZER_CACHE_LOCK:
+            group_major = _WO_GROUP_MAJOR_CACHE.get(group_major_key)
+        if group_major is None:
+            group_major_scale = _wo_mxfp8_scale_physical_shape(
+                m=tokens, k=group_major_width, num_groups=1
+            )
+            group_major_strides = (
+                torch.empty(group_major_scale, device="meta", dtype=torch.uint8)
+                .view(torch.float8_e8m0fnu)
+                .permute(3, 4, 1, 5, 2, 0)
+                .stride()
+            )
+            compiled_group_major = group_major_kernel.warmup(
+                torch.bfloat16,
+                torch.float8_e4m3fn,
+                torch.uint8,
+                torch.uint8,
+                tokens,
+                int(query["rank"]),
+                groups,
+                int(query["rank"]),
+                1,
+                1 if groups == 1 else tokens * int(query["rank"]),
+                *group_major_strides,
+                CHUNKS_PER_PROGRAM=b_chunks,
+                num_warps=8 if b_chunks >= 32 else 4,
+                grid=(tokens, group_major_width // 32 // b_chunks, 1),
+            )
+            with _WO_QUANTIZER_CACHE_LOCK:
+                group_major = _WO_GROUP_MAJOR_CACHE.setdefault(
+                    group_major_key, compiled_group_major
+                )
         inv_rope = None
         if operation == "inv_rope":
             inv_rope = inv_rope_kernel.warmup(
@@ -1169,12 +1189,14 @@ def mxfp8_rows_from_bases(
     num_groups: int,
 ) -> MXFP8Rows:
     """Rebuild the dense-GEMM MXFP8Rows views over contiguous bases (pure views)."""
-    if num_groups == 1:
-        values = values_base
-    else:
-        values = values_base.as_strided((m, k, num_groups), (k, 1, m * k))
-    scale_rows = scale_rows_base.view(torch.float8_e8m0fnu)
-    scale_mma = scale_physical_base.view(torch.float8_e8m0fnu).permute(3, 4, 1, 5, 2, 0)
+    values, scale_rows, scale_mma = _wo_mxfp8_row_views_from_bases(
+        values_base,
+        scale_rows_base,
+        scale_physical_base,
+        m=m,
+        k=k,
+        num_groups=num_groups,
+    )
     return MXFP8Rows(values=values, scale_rows=scale_rows, scale_mma=scale_mma)
 
 

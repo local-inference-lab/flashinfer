@@ -454,15 +454,19 @@ def plan(caps: WOProjectionScratchCaps, *, invocation=FrozenMapping(), override=
                     *_a16_wob_args(config, device),
                 ),
             )
+        a_lowering, b_lowering = ordinary_states(config, device)
+        need_quantizers = query.operation != "prequantized" or (
+            not use_fused_b and not a_lowering.quantize_c
+        )
         return (
             CompileJob.create(
                 "b12x._lib.dense_gemm.preparation:_compile_dense_lowering",
-                ordinary_states(config, device)[0].to_dict(),
+                a_lowering.to_dict(),
                 CompileJob.DEVICE_ORDINAL,
             ),
             CompileJob.create(
                 "b12x._lib.dense_gemm.preparation:_compile_dense_lowering",
-                ordinary_states(config, device)[1].to_dict(),
+                b_lowering.to_dict(),
                 CompileJob.DEVICE_ORDINAL,
             ),
             *(
@@ -476,10 +480,16 @@ def plan(caps: WOProjectionScratchCaps, *, invocation=FrozenMapping(), override=
                 if use_fused_b
                 else ()
             ),
-            CompileJob.create(
-                "b12x.gemm._shared.wo_mxfp8:compile_wo_quantizers",
-                _compile_query_payload(query),
-                CompileJob.DEVICE_ORDINAL,
+            *(
+                (
+                    CompileJob.create(
+                        "b12x.gemm._shared.wo_mxfp8:compile_wo_quantizers",
+                        _compile_query_payload(query),
+                        CompileJob.DEVICE_ORDINAL,
+                    ),
+                )
+                if need_quantizers
+                else ()
             ),
         )
 
@@ -511,6 +521,9 @@ def plan(caps: WOProjectionScratchCaps, *, invocation=FrozenMapping(), override=
         from .._shared.wo_mxfp8 import compile_wo_quantizers
 
         a_lowering, b_lowering = ordinary_states(config, device)
+        need_quantizers = query.operation != "prequantized" or (
+            not use_fused_b and not a_lowering.quantize_c
+        )
         return _PreparedWO(
             _materialize_wo_projection_scratch(
                 caps, config=config, include_x_q=query.operation != "prequantized"
@@ -526,7 +539,11 @@ def plan(caps: WOProjectionScratchCaps, *, invocation=FrozenMapping(), override=
                 if use_fused_b
                 else None
             ),
-            compile_wo_quantizers(_compile_query_payload(query), device.ordinal),
+            (
+                compile_wo_quantizers(_compile_query_payload(query), device.ordinal)
+                if need_quantizers
+                else None
+            ),
         )
 
     return Plan(
@@ -831,6 +848,8 @@ class _PreparedWO:
         return compile_wo_quantizers(_compile_query_payload(self.query), device.index)
 
     def quantize_a(self, source_tgd, *, out=None):
+        if self.query.operation == "prequantized":
+            raise ValueError("prequantized WO plan does not compile quantize_a")
         from .._shared.wo_mxfp8 import empty_mxfp8_rows_for_dense_gemm
 
         self._check_tokens(source_tgd.shape[0])

@@ -283,7 +283,12 @@ def compressed_sparse_mla_decode_forward(
     if rows == 0:
         if mxfp8_wo_out is not None:
             return (mxfp8_wo_out, scratch.final_lse[:0]) if return_lse else mxfp8_wo_out
-        output = out if out is not None else scratch.output_buffer[:0]
+        if out is not None:
+            output = out
+        else:
+            if scratch.output_buffer is None:
+                raise RuntimeError("workspace is missing MLA output buffer")
+            output = scratch.output_buffer[:0]
         return (output, scratch.final_lse[:0]) if return_lse else output
 
     # A prepared compressed execution owns one exact route.  In particular,

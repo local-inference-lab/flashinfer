@@ -2303,8 +2303,8 @@ def test_compressed_sparse_mla_prepared_fused_mxfp8_wo_e2e_parity_and_graph(
     sink = (
         torch.randn((heads,), device=device, dtype=torch.float32, generator=gen) * 0.1
     )
-    positions = torch.arange(m_rows, device=device, dtype=torch.int64)
-    angles = torch.randn((m_rows, 32), device=device, generator=gen)
+    positions = torch.arange(32, 32 + m_rows, device=device, dtype=torch.int64)
+    angles = torch.randn((m_rows + 128, 32), device=device, generator=gen)
     cos_sin = torch.cat((angles.cos(), angles.sin()), dim=-1).float().contiguous()
 
     wo_a = (
@@ -2589,8 +2589,54 @@ def test_compressed_sparse_mla_prepared_fused_mxfp8_wo_e2e_parity_and_graph(
         finally:
             graph.reset()
 
+        # Verify live_rows < max_q_rows replay with cos_sin.shape[0] > max_q_rows.
+        if m_rows == 128 and compute_mode == "bf16":
+            live_rows = 64
+            live_val_shape, live_sr_shape, live_sm_shape = wo.input_storage_shapes(
+                live_rows, groups, group_width
+            )
+            live_bases = (
+                torch.empty(live_val_shape, dtype=torch.float8_e4m3fn, device=device),
+                torch.empty(live_sr_shape, dtype=torch.uint8, device=device),
+                torch.empty(live_sm_shape, dtype=torch.uint8, device=device),
+            )
+            live_bases[0].view(torch.uint8).fill_(255)
+            live_bases[1].fill_(255)
+            live_bases[2].fill_(255)
+            live_rows_view = wo.input_rows_from_bases(*live_bases, groups=groups)
+            live_binding = mla.bind(
+                mla_fused_plan,
+                scratch=mla_fused_scr,
+                q=q[:live_rows],
+                swa_indices=swa_indices[:live_rows],
+                swa_lengths=swa_lengths[:live_rows],
+                indexed_indices=idx_indices[:live_rows] if has_indexed else None,
+                indexed_lengths=idx_lengths[:live_rows] if has_indexed else None,
+                indexed_page_table=page_table[:live_rows] if has_indexed else None,
+            )
+            mla.run(
+                binding=live_binding,
+                swa_k_cache=swa_cache,
+                indexed_k_cache=idx_cache,
+                attn_sink=sink,
+                sm_scale=_SM_SCALE,
+                mxfp8_wo_out=live_rows_view,
+                positions=positions[:live_rows],
+                cos_sin_cache=cos_sin,
+                mxfp8_heads_per_group=hpg,
+            )
+            torch.cuda.synchronize(device)
+            assert torch.equal(
+                live_rows_view.values.view(torch.uint8),
+                mxfp8_rows.values[:live_rows].view(torch.uint8),
+            )
+            assert torch.equal(
+                live_rows_view.scale_rows.view(torch.uint8),
+                mxfp8_rows.scale_rows[:, :live_rows, :].view(torch.uint8),
+            )
 
-def test_compressed_sparse_mla_fused_mxfp8_wo_validation():
+
+def test_compressed_sparse_mla_fused_mxfp8_wo_validation(monkeypatch):
     from b12x.attention import compressed_sparse_mla as mla
     from b12x.attention.compressed_sparse_mla import _tuning as mla_tuning
     from b12x.gemm import wo_projection as wo
@@ -2733,6 +2779,14 @@ def test_compressed_sparse_mla_fused_mxfp8_wo_validation():
             positions=pos_cpu,
             cos_sin_cache=cs_cpu.t(),
         )
+    with pytest.raises(ValueError, match="width >= 64"):
+        mla.invocation_from_tensors(
+            q=q_cpu,
+            swa_k_cache=swa_cpu,
+            mxfp8_wo_out=rows_cpu,
+            positions=pos_cpu,
+            cos_sin_cache=torch.zeros((128, 32), dtype=torch.float32),
+        )
     with pytest.raises(ValueError, match="require mxfp8_wo_out"):
         mla.invocation_from_tensors(
             q=q_cpu,
@@ -2809,4 +2863,41 @@ def test_compressed_sparse_mla_fused_mxfp8_wo_validation():
             _query(fused_caps, fused_inv)
         ).query_schema_version
         == 27
+    )
+
+    # rows == 0 with fused scratch (output_buffer=None) raises structured RuntimeError when out=None.
+    from b12x.attention._shared.mla import compressed_api
+    from b12x.attention.compressed_sparse_mla._scratch import (
+        plan_compressed_sparse_mla_scratch,
+    )
+
+    monkeypatch.setattr(compressed_api, "_use_sm120_sparse_mla", lambda **_: True)
+    fused_scratch_plan = plan_compressed_sparse_mla_scratch(fused_caps)
+    (fused_spec,) = fused_scratch_plan.scratch_specs()
+    fused_scr = torch.empty(fused_spec.shape, dtype=fused_spec.dtype)
+    empty_binding = fused_scratch_plan.bind(
+        scratch=fused_scr,
+        q=torch.empty((0, 16, 512), dtype=torch.bfloat16),
+        swa_indices=torch.empty((0, 128), dtype=torch.int32),
+        swa_lengths=torch.empty((0,), dtype=torch.int32),
+    )
+    assert empty_binding.scratch.output_buffer is None
+    with pytest.raises(RuntimeError, match="workspace is missing MLA output buffer"):
+        compressed_api.compressed_sparse_mla_decode_forward(
+            binding=empty_binding,
+            swa_k_cache=swa_cpu,
+            sm_scale=1.0,
+            swa_page_size=128,
+            cache_format="deepseek_v41",
+        )
+    assert (
+        compressed_api.compressed_sparse_mla_decode_forward(
+            binding=empty_binding,
+            swa_k_cache=swa_cpu,
+            sm_scale=1.0,
+            swa_page_size=128,
+            cache_format="deepseek_v41",
+            mxfp8_wo_out=rows_cpu,
+        )
+        is rows_cpu
     )

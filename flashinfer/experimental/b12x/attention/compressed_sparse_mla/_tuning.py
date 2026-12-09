@@ -230,15 +230,22 @@ def _validate_query(query: SparseMlaQuery, _device: DeviceIdentity | None) -> No
     ):
         raise ValueError("invalid compressed MLA numerical/output contract")
     if query.fused_mxfp8_wo:
+        from b12x.attention._shared.mla.compressed_reference import (
+            COMPRESSED_SPARSE_MLA_HEAD_DIM,
+        )
+
         if query.output_mode != "mxfp8_wo":
             raise ValueError("fused_mxfp8_wo requires output_mode='mxfp8_wo'")
         if query.mode not in ("extend", "verify", "draft_extend"):
             raise ValueError(
                 "fused_mxfp8_wo requires single-pass prefill mode ('extend', 'verify', or 'draft_extend')"
             )
-        if query.v_head_dim != 512 or query.num_q_heads % 8 != 0:
+        if (
+            query.v_head_dim != COMPRESSED_SPARSE_MLA_HEAD_DIM
+            or query.num_q_heads % 8 != 0
+        ):
             raise ValueError(
-                "fused_mxfp8_wo requires v_head_dim==512 and num_q_heads divisible by 8"
+                f"fused_mxfp8_wo requires v_head_dim=={COMPRESSED_SPARSE_MLA_HEAD_DIM} and num_q_heads divisible by 8"
             )
         if (
             type(query.mxfp8_heads_per_group) is not int

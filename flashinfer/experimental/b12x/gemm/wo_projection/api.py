@@ -17,11 +17,7 @@ from .._shared.wo_mxfp8 import (
     mxfp8_rows_from_bases,
     pack_wo_projection_fp8_block_scaled_weights_mxfp8 as pack_weights,
 )
-from ..._lib.scratch_layout import (
-    WO_MXFP8_SCALE_VEC_SIZE,
-    check_wo_mxfp8_k,
-    wo_mxfp8_scale_physical_shape,
-)
+from ..._lib.scratch_layout import wo_mxfp8_row_storage_shapes
 from .._shared import wo_mxfp8 as _shared
 from ._preparation import plan
 from ._tuning import WoProjectionConfig, WoProjectionQuery
@@ -226,20 +222,9 @@ def input_storage_shapes(
     tokens: int, groups: int, group_width: int
 ) -> tuple[tuple[int, ...], tuple[int, ...], tuple[int, ...]]:
     """Return contiguous base shapes ``(values, scale_rows, scale_mma)`` for WO-A MXFP8 inputs."""
-    tokens, groups, group_width = int(tokens), int(groups), int(group_width)
-    if tokens <= 0 or groups <= 0 or group_width <= 0:
-        raise ValueError(
-            "WO MXFP8 input storage requires positive tokens, groups, and group_width"
-        )
-    check_wo_mxfp8_k(group_width)
-    values_shape = (
-        (tokens, group_width) if groups == 1 else (groups, tokens, group_width)
+    return wo_mxfp8_row_storage_shapes(
+        tokens=tokens, groups=groups, group_width=group_width
     )
-    scale_rows_shape = (groups, tokens, group_width // WO_MXFP8_SCALE_VEC_SIZE)
-    scale_mma_shape = wo_mxfp8_scale_physical_shape(
-        m=tokens, k=group_width, num_groups=groups
-    )
-    return values_shape, scale_rows_shape, scale_mma_shape
 
 
 def input_rows_from_bases(
@@ -368,18 +353,18 @@ def _run_prequantized_out(
 
 @_run_prequantized_out.register_fake
 def _run_prequantized_out_fake(
-    x_q_values,
-    x_q_scale_rows,
-    x_q_scale_mma,
-    weights,
-    scale_rows_a,
-    scale_rows_b,
-    tiled_a,
-    tiled_b,
-    out,
-    scratch,
-    handle,
-    is_bases=False,
+    x_q_values: torch.Tensor,
+    x_q_scale_rows: torch.Tensor | None,
+    x_q_scale_mma: torch.Tensor,
+    weights: list[torch.Tensor],
+    scale_rows_a: torch.Tensor | None,
+    scale_rows_b: torch.Tensor | None,
+    tiled_a: torch.Tensor | None,
+    tiled_b: torch.Tensor | None,
+    out: torch.Tensor,
+    scratch: torch.Tensor,
+    handle: int,
+    is_bases: bool = False,
 ) -> None:
     pass
 

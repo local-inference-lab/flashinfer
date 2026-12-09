@@ -1045,6 +1045,11 @@ def test_wo_projection_prequantized_operation_omits_x_q_and_skips_a16() -> None:
         inv_bytes = inv_rope_plan._memory_requirements(mxfp8_cfg, device).scratch_nbytes
         preq_bytes = preq_plan._memory_requirements(mxfp8_cfg, device).scratch_nbytes
         assert inv_bytes - preq_bytes >= tokens * 8 * 4096
+        if tokens == 1:
+            factories = {
+                job.factory for job in preq_plan._compile_jobs(mxfp8_cfg, device)
+            }
+            assert "b12x.gemm._shared.wo_mxfp8:compile_wo_quantizers" not in factories
 
 
 @pytest.mark.parametrize("use_bases", [False, True])
@@ -1188,7 +1193,7 @@ def test_wo_projection_run_prequantized_out_compiled_and_cuda_graph(
                 operand, weights, out=out_actual, scratch=preq_scratch, plan=preq_plan
             )
 
-        compiled = torch.compile(forward, fullgraph=True)
+        compiled = torch.compile(forward, fullgraph=True, dynamic=use_bases)
         out_actual.fill_(float("nan"))
         compiled(*x_bases)
         torch.cuda.synchronize(device)

@@ -17,10 +17,13 @@ from b12x._lib.compiler import observe_launchers
 from b12x._lib.compile_pool import CompileJob
 from b12x._lib.program_cache import program_cache
 from b12x._lib.scratch_layout import (
-    WO_MXFP8_SCALE_VEC_SIZE,
-    wo_mxfp8_scale_physical_shape,
+    wo_mxfp8_row_storage_shapes,
+    wo_mxfp8_row_views_from_bases,
 )
 from b12x._lib.utils.pdl import sm120_consumer_pdl_enabled
+from b12x.attention._shared.mla.compressed_reference import (
+    COMPRESSED_SPARSE_MLA_HEAD_DIM,
+)
 from b12x.preparation import FrozenMapping, MemoryRequirements, Plan
 from b12x.preparation.types import require_prepared
 
@@ -169,11 +172,12 @@ def invocation_from_tensors(
         if not isinstance(values, torch.Tensor) or values.ndim not in (2, 3):
             raise ValueError("mxfp8_wo_out must provide a 2D or 3D values tensor")
         group_width = int(values.shape[1])
-        if group_width <= 0 or group_width % 512 != 0:
+        if group_width <= 0 or group_width % COMPRESSED_SPARSE_MLA_HEAD_DIM != 0:
             raise ValueError(
-                f"mxfp8_wo_out group_width must be a positive multiple of 512, got {group_width}"
+                f"mxfp8_wo_out group_width must be a positive multiple of "
+                f"{COMPRESSED_SPARSE_MLA_HEAD_DIM}, got {group_width}"
             )
-        inferred_hpg = group_width // 512
+        inferred_hpg = group_width // COMPRESSED_SPARSE_MLA_HEAD_DIM
         hpg = (
             inferred_hpg
             if mxfp8_heads_per_group is None
@@ -183,9 +187,13 @@ def invocation_from_tensors(
             raise ValueError(
                 f"mxfp8_heads_per_group ({hpg}) does not match mxfp8_wo_out group_width ({group_width})"
             )
-        if cos_sin_cache.ndim != 2 or cos_sin_cache.stride(1) != 1:
+        if (
+            cos_sin_cache.ndim != 2
+            or int(cos_sin_cache.shape[1]) < 64
+            or cos_sin_cache.stride(1) != 1
+        ):
             raise ValueError(
-                "fused MLA->MXFP8 cos_sin_cache must be 2D with unit inner stride"
+                "fused MLA->MXFP8 cos_sin_cache must be 2D with width >= 64 and unit inner stride"
             )
         output_mode = "mxfp8_wo"
         mxfp8_kwargs = {
@@ -549,28 +557,22 @@ class _FakeMxfp8WoOut:
 def _fake_mxfp8_wo_out(query: SparseMlaQuery, device: torch.device) -> _FakeMxfp8WoOut:
     hpg = int(query.mxfp8_heads_per_group)
     groups = int(query.num_q_heads) // hpg
-    group_width = hpg * 512
+    group_width = hpg * COMPRESSED_SPARSE_MLA_HEAD_DIM
     tokens = int(query.query_rows)
-    if groups == 1:
-        values = _fake((tokens, group_width), dtype=torch.float8_e4m3fn, device=device)
-    else:
-        values_base = _fake(
-            (groups, tokens, group_width), dtype=torch.float8_e4m3fn, device=device
-        )
-        values = values_base.as_strided(
-            (tokens, group_width, groups), (group_width, 1, tokens * group_width)
-        )
-    scale_rows = _fake(
-        (groups, tokens, group_width // WO_MXFP8_SCALE_VEC_SIZE),
-        dtype=torch.uint8,
-        device=device,
-    ).view(torch.float8_e8m0fnu)
-    scale_phys = _fake(
-        wo_mxfp8_scale_physical_shape(m=tokens, k=group_width, num_groups=groups),
-        dtype=torch.uint8,
-        device=device,
+    values_shape, scale_rows_shape, scale_mma_shape = wo_mxfp8_row_storage_shapes(
+        tokens=tokens, groups=groups, group_width=group_width
     )
-    scale_mma = scale_phys.view(torch.float8_e8m0fnu).permute(3, 4, 1, 5, 2, 0)
+    values_base = _fake(values_shape, dtype=torch.float8_e4m3fn, device=device)
+    scale_rows_base = _fake(scale_rows_shape, dtype=torch.uint8, device=device)
+    scale_phys = _fake(scale_mma_shape, dtype=torch.uint8, device=device)
+    values, scale_rows, scale_mma = wo_mxfp8_row_views_from_bases(
+        values_base,
+        scale_rows_base,
+        scale_phys,
+        m=tokens,
+        k=group_width,
+        num_groups=groups,
+    )
     return _FakeMxfp8WoOut(values=values, scale_rows=scale_rows, scale_mma=scale_mma)
 
 
@@ -927,13 +929,13 @@ def plan(
         )
 
     def compile_jobs(config, device):
-        payload = TUNING.encode_query(query)
+        payload = contract.encode_query(query)
         del payload["autotune_effort"]
         return (
             CompileJob.create(
                 "b12x.attention.compressed_sparse_mla._preparation:compile_compressed_sparse_mla",
                 payload,
-                TUNING.encode_config(config),
+                contract.encode_config(config),
                 CompileJob.DEVICE_ORDINAL,
             ),
         )
@@ -945,11 +947,11 @@ def plan(
         # Resolve process-local executable owners only after the pool has made
         # their artifacts available.  The returned launch is the sole runtime
         # dispatcher; program keys are never used as an execution surrogate.
-        payload = TUNING.encode_query(query)
+        payload = contract.encode_query(query)
         del payload["autotune_effort"]
         programs = compile_compressed_sparse_mla(
             payload,
-            TUNING.encode_config(selection.config),
+            contract.encode_config(selection.config),
             device.ordinal,
         )
         load_programs(programs)

@@ -113,6 +113,48 @@ def wo_mxfp8_scale_physical_shape(
     )
 
 
+def wo_mxfp8_row_storage_shapes(
+    *,
+    tokens: int,
+    groups: int,
+    group_width: int,
+) -> tuple[tuple[int, ...], tuple[int, ...], tuple[int, int, int, int, int, int]]:
+    """Return contiguous base shapes ``(values, scale_rows, scale_mma)`` for WO MXFP8 rows."""
+    tokens, groups, group_width = int(tokens), int(groups), int(group_width)
+    if tokens <= 0 or groups <= 0 or group_width <= 0:
+        raise ValueError(
+            "WO MXFP8 input storage requires positive tokens, groups, and group_width"
+        )
+    check_wo_mxfp8_k(group_width)
+    values_shape = (
+        (tokens, group_width) if groups == 1 else (groups, tokens, group_width)
+    )
+    scale_rows_shape = (groups, tokens, group_width // WO_MXFP8_SCALE_VEC_SIZE)
+    scale_mma_shape = wo_mxfp8_scale_physical_shape(
+        m=tokens, k=group_width, num_groups=groups
+    )
+    return values_shape, scale_rows_shape, scale_mma_shape
+
+
+def wo_mxfp8_row_views_from_bases(
+    values_base: torch.Tensor,
+    scale_rows_base: torch.Tensor,
+    scale_physical_base: torch.Tensor,
+    *,
+    m: int,
+    k: int,
+    num_groups: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Rebuild canonical dense-GEMM MXFP8 views ``(values, scale_rows, scale_mma)`` from contiguous bases."""
+    if num_groups == 1:
+        values = values_base
+    else:
+        values = values_base.as_strided((m, k, num_groups), (k, 1, m * k))
+    scale_rows = scale_rows_base.view(torch.float8_e8m0fnu)
+    scale_mma = scale_physical_base.view(torch.float8_e8m0fnu).permute(3, 4, 1, 5, 2, 0)
+    return values, scale_rows, scale_mma
+
+
 def layout_wo_projection(
     *,
     offset_bytes: int,
