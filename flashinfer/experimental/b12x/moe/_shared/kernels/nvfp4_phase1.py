@@ -35,7 +35,7 @@ import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
 
-from cutlass.cutlass_dsl import Int32, Int64, Uint8, Uint32
+from cutlass.cutlass_dsl import Int32, Int64, Uint32
 
 from b12x._lib.intrinsics.memory import (
     cp_async4_shared_global,
@@ -43,7 +43,6 @@ from b12x._lib.intrinsics.memory import (
     get_ptr_as_int64,
     ld_global_nc_u8,
     ld_global_nc_u16,
-    ld_global_nc_u32,
     ld_global_nc_u64,
     shared_ptr_to_u32,
     st_global_u64,
@@ -62,38 +61,7 @@ from b12x._lib.intrinsics.quantization import (
     quantize_block_fp4,
     quantize_block_fp4_fast,
 )
-from b12x._lib.quant.csf_blocks import BlockStorageLayout
-
-
-@cute.jit
-def _csf_group_bounds_nc(
-    csf_base: Int64,
-    eid: Int32,
-    group: Int32,
-    *,
-    page_bases_off: cutlass.Constexpr,
-    offsets_off: cutlass.Constexpr,
-    pages: cutlass.Constexpr,
-    prefixes: cutlass.Constexpr,
-) -> tuple[Uint32, Uint32]:
-    page = group >> Int32(5)
-    origin = ld_global_nc_u32(
-        csf_base
-        + Int64(page_bases_off)
-        + (Int64(eid) * Int64(pages) + Int64(page)) * Int64(4)
-    )
-    prefix_idx = Int64(eid) * Int64(prefixes) + Int64(group) + Int64(page)
-    pair_addr = csf_base + Int64(offsets_off) + prefix_idx * Int64(2)
-    first = Uint32(0)
-    end = Uint32(0)
-    if (pair_addr & Int64(3)) == Int64(0):
-        pair = ld_global_nc_u32(pair_addr)
-        first = origin + (pair & Uint32(0xFFFF))
-        end = origin + (pair >> Uint32(16))
-    else:
-        first = origin + ld_global_nc_u16(pair_addr).to(Uint32)
-        end = origin + ld_global_nc_u16(pair_addr + Int64(2)).to(Uint32)
-    return first, end
+from b12x._lib.quant.csf_blocks import BlockStorageLayout, csf_group_bounds_nc
 
 
 class Nvfp4MaterializedPhase1Kernel:
@@ -171,6 +139,11 @@ class Nvfp4MaterializedPhase1Kernel:
         self.per_expert_a2 = bool(per_expert_a2)
         self.csf_inline_scales = bool(csf_inline_scales)
         if self.csf_inline_scales:
+            if self.threads_per_cta != self.tile_n or self.tile_n != 128:
+                raise ValueError(
+                    "materialized NVFP4 phase 1 inline CSF scales require "
+                    f"threads_per_cta == tile_n == 128, got {self.threads_per_cta} and {self.tile_n}"
+                )
             csf13 = BlockStorageLayout(
                 2 * int(inter),
                 int(k) // 16,
@@ -419,7 +392,7 @@ class Nvfp4MaterializedPhase1Kernel:
             )
             st_shared_u32(up_sfb_base + (tid << Int32(2)), up_sfa)
             st_shared_u32(gate_sfb_base + (tid << Int32(2)), gt_sfa)
-            up_first, up_end = _csf_group_bounds_nc(
+            up_first, up_end = csf_group_bounds_nc(
                 csf_base,
                 expert_idx,
                 up_group,
@@ -428,7 +401,7 @@ class Nvfp4MaterializedPhase1Kernel:
                 pages=self.csf13_pages,
                 prefixes=self.csf13_prefixes,
             )
-            gt_first, gt_end = _csf_group_bounds_nc(
+            gt_first, gt_end = csf_group_bounds_nc(
                 csf_base,
                 expert_idx,
                 gt_group,
@@ -445,16 +418,18 @@ class Nvfp4MaterializedPhase1Kernel:
                 end_i64 = up_end.to(Int64)
                 while entry < end_i64:
                     p_u32 = ld_global_nc_u16(pos_base + entry * Int64(2)).to(Uint32)
-                    v_u8 = ld_global_nc_u8(val_base + entry)
-                    st_shared_u8(up_sfb_base + p_u32.to(Int32), v_u8)
-                    entry = entry + Int64(128)
+                    if p_u32 < Uint32(self.sfb_bytes):
+                        v_u8 = ld_global_nc_u8(val_base + entry)
+                        st_shared_u8(up_sfb_base + p_u32.to(Int32), v_u8)
+                    entry = entry + Int64(self.threads_per_cta)
                 entry = gt_first.to(Int64) + Int64(tid)
                 end_i64 = gt_end.to(Int64)
                 while entry < end_i64:
                     p_u32 = ld_global_nc_u16(pos_base + entry * Int64(2)).to(Uint32)
-                    v_u8 = ld_global_nc_u8(val_base + entry)
-                    st_shared_u8(gate_sfb_base + p_u32.to(Int32), v_u8)
-                    entry = entry + Int64(128)
+                    if p_u32 < Uint32(self.sfb_bytes):
+                        v_u8 = ld_global_nc_u8(val_base + entry)
+                        st_shared_u8(gate_sfb_base + p_u32.to(Int32), v_u8)
+                    entry = entry + Int64(self.threads_per_cta)
         else:
             sfb_atom_bytes = Int64(input_k128_tiles * Int32(2)) * Int64(512)
             if cutlass.const_expr(self.use_slot_map):

@@ -55,7 +55,7 @@ from b12x._lib.intrinsics.quantization import (
     quantize_lane_fp4_fast,
 )
 from b12x._lib.program_cache import register_program_cache
-from b12x._lib.quant.csf_blocks import BlockStorageLayout
+from b12x._lib.quant.csf_blocks import BlockStorageLayout, csf_group_bounds_nc
 from b12x._lib.utils.device import current_cuda_stream
 from b12x._lib.utils.pdl import sm120_consumer_pdl_enabled
 from b12x._lib.utils.pointers import make_ptr
@@ -315,37 +315,6 @@ def _sfb_addr_f8_128x4(
 
 
 @cute.jit
-def _csf_group_bounds_nc(
-    csf_base: Int64,
-    eid: Int32,
-    group: Int32,
-    *,
-    page_bases_off: cutlass.Constexpr,
-    offsets_off: cutlass.Constexpr,
-    pages: cutlass.Constexpr,
-    prefixes: cutlass.Constexpr,
-) -> tuple[Uint32, Uint32]:
-    page = group >> Int32(5)
-    origin = ld_global_nc_u32(
-        csf_base
-        + Int64(page_bases_off)
-        + (Int64(eid) * Int64(pages) + Int64(page)) * Int64(4)
-    )
-    prefix_idx = Int64(eid) * Int64(prefixes) + Int64(group) + Int64(page)
-    pair_addr = csf_base + Int64(offsets_off) + prefix_idx * Int64(2)
-    first = Uint32(0)
-    end = Uint32(0)
-    if (pair_addr & Int64(3)) == Int64(0):
-        pair = ld_global_nc_u32(pair_addr)
-        first = origin + (pair & Uint32(0xFFFF))
-        end = origin + (pair >> Uint32(16))
-    else:
-        first = origin + ld_global_nc_u16(pair_addr).to(Uint32)
-        end = origin + ld_global_nc_u16(pair_addr + Int64(2)).to(Uint32)
-    return first, end
-
-
-@cute.jit
 def _csf_quad_bounds_same_page_nc(
     csf_base: Int64,
     eid: Int32,
@@ -472,7 +441,7 @@ def _load_csf_inline_sfa(
 ) -> Uint32:
     code16 = ld_global_nc_u16(code_row_base + Int64(ks) * Int64(256)).to(Uint32)
     group = row_group * Int32(col_groups) + ks
-    first, end = _csf_group_bounds_nc(
+    first, end = csf_group_bounds_nc(
         csf_base,
         eid,
         group,
@@ -1737,7 +1706,7 @@ class Nvfp4DecodeTcFc2:
                                 )
                             else:
                                 grp = csf_rg * Int32(self.csf2_col_groups) + ks
-                                f_s, e_s = _csf_group_bounds_nc(
+                                f_s, e_s = csf_group_bounds_nc(
                                     sfb_base,
                                     eid,
                                     grp,
@@ -2098,13 +2067,87 @@ def validate_nvfp4_decode_tc_csf_storage(
         origins = page_bases.index_select(1, group_pages)
         first_rel = offsets.index_select(1, prefix_idx)
         end_rel = offsets.index_select(1, prefix_idx + 1)
-        if bool(
-            ((first_rel > end_rel) | ((origins + end_rel) > record_count)).any().item()
-        ):
+        bad_bounds = (
+            (first_rel > end_rel) | ((origins + end_rel) > record_count)
+        ).any()
+        if record_count > 0:
+            positions = (
+                buf[layout.source_records : val_off].view(torch.int16).to(torch.int32)
+                & 0xFFFF
+            )
+            bad_pos = (positions >= 512).any()
+            has_bad_bounds, has_bad_pos = torch.stack((bad_bounds, bad_pos)).tolist()
+            if has_bad_bounds:
+                raise ValueError(
+                    f"NVFP4 decode TC inline CSF {name} has out-of-bounds or "
+                    f"non-monotonic group exception bounds (record_count={record_count})"
+                )
+            if has_bad_pos:
+                raise ValueError(
+                    f"NVFP4 decode TC inline CSF {name} has out-of-bounds "
+                    "exception position (>= 512)"
+                )
+        elif bool(bad_bounds.item()):
             raise ValueError(
                 f"NVFP4 decode TC inline CSF {name} has out-of-bounds or "
                 f"non-monotonic group exception bounds (record_count={record_count})"
             )
+
+
+def _validate_csf_tensor_pair(
+    csf_w1s: torch.Tensor | None,
+    csf_w2s: torch.Tensor | None,
+) -> bool:
+    if (csf_w1s is None) != (csf_w2s is None):
+        raise ValueError("csf_w1s and csf_w2s must both be provided or both omitted")
+    return csf_w1s is not None
+
+
+def validate_nvfp4_csf_inline_pair(
+    csf_w1s: torch.Tensor | None,
+    csf_w2s: torch.Tensor | None,
+    *,
+    k: int,
+    inter: int,
+    num_experts: int,
+    device: torch.device,
+    csf_scales_validated: bool = False,
+    caller_name: str = "NVFP4 decode TC",
+    w1s_name: str = "csf_w1s",
+    w2s_name: str = "csf_w2s",
+) -> bool:
+    """Validate optional paired resident destination=0 NVFP4 CSF scale buffers.
+
+    Returns True when resident CSF planes were provided and validated, and False
+    when both planes were omitted.
+    """
+    if not _validate_csf_tensor_pair(csf_w1s, csf_w2s):
+        return False
+    assert csf_w1s is not None and csf_w2s is not None
+    if not csf_scales_validated and _is_cuda_stream_capturing(device):
+        raise ValueError(
+            f"{caller_name} inline CSF scales must be validated before CUDA graph capture"
+        )
+    check_hdr = not csf_scales_validated
+    validate_nvfp4_decode_tc_csf_storage(
+        csf_w1s,
+        rows=2 * int(inter),
+        columns=int(k) // 16,
+        num_experts=int(num_experts),
+        device=device,
+        name=w1s_name,
+        check_header=check_hdr,
+    )
+    validate_nvfp4_decode_tc_csf_storage(
+        csf_w2s,
+        rows=int(k),
+        columns=int(inter) // 16,
+        num_experts=int(num_experts),
+        device=device,
+        name=w2s_name,
+        check_header=check_hdr,
+    )
+    return True
 
 
 def validate_nvfp4_decode_tc_csf_plane(
@@ -2788,28 +2831,17 @@ def launch_nvfp4_decode_tc(
                 raise ValueError(
                     "NVFP4 decode TC inline CSF scales require zero scale base offsets"
                 )
-            if not csf_scales_validated and _is_cuda_stream_capturing(a.device):
-                raise ValueError(
-                    "NVFP4 decode TC inline CSF scales must be validated before CUDA graph capture"
-                )
-            check_hdr = not csf_scales_validated
-            validate_nvfp4_decode_tc_csf_storage(
+            validate_nvfp4_csf_inline_pair(
                 w1s_base,
-                rows=2 * int(inter),
-                columns=k // 16,
-                num_experts=int(num_experts),
-                device=a.device,
-                name="w1s_base",
-                check_header=check_hdr,
-            )
-            validate_nvfp4_decode_tc_csf_storage(
                 w2s_base,
-                rows=k,
-                columns=int(inter) // 16,
+                k=k,
+                inter=int(inter),
                 num_experts=int(num_experts),
                 device=a.device,
-                name="w2s_base",
-                check_header=check_hdr,
+                csf_scales_validated=bool(csf_scales_validated),
+                caller_name="NVFP4 decode TC",
+                w1s_name="w1s_base",
+                w2s_name="w2s_base",
             )
         w1_expert_bytes = 2 * int(inter) * (k // 2)
         w2_expert_bytes = k * (int(inter) // 2)
@@ -3111,16 +3143,21 @@ def nvfp4_decode_tc_direct_pool(
     fast_math: bool = True,
     csf_w1s: torch.Tensor | None = None,
     csf_w2s: torch.Tensor | None = None,
+    csf_scales_validated: bool = False,
 ) -> None:
     """Legacy un-planned direct-pool custom op (deprecated).
 
     Prefer ``b12x.moe.fused_moe.plan_nvfp4_decode_tc_direct_pool`` with
     ``b12x::prepared_nvfp4_decode_tc_direct_pool`` so kernel compilation stays
     inside ``PreparationSession`` instead of lazily compiling on invocation.
+
+    When resident destination=0 CSF scale planes ``csf_w1s`` and ``csf_w2s``
+    are supplied, slab scale offsets ``off_w1s`` and ``off_w2s`` are ignored.
+    ``csf_scales_validated`` defaults to False (fail-closed outside and during
+    CUDA graph capture); callers that pre-validate immutable CSF buffers once
+    before capture/hot decode may pass ``csf_scales_validated=True``.
     """
-    if (csf_w1s is None) != (csf_w2s is None):
-        raise ValueError("csf_w1s and csf_w2s must both be provided or both omitted")
-    use_csf = csf_w1s is not None
+    use_csf = _validate_csf_tensor_pair(csf_w1s, csf_w2s)
     lim = None if swiglu_limit >= 1.0e30 else float(swiglu_limit)
     launch_nvfp4_decode_tc(
         a=a,
@@ -3154,7 +3191,7 @@ def nvfp4_decode_tc_direct_pool(
         active_expert_ids=active_expert_ids,
         gather_src_slots=gather_src_slots,
         csf_inline_scales=use_csf,
-        csf_scales_validated=use_csf,
+        csf_scales_validated=bool(csf_scales_validated),
     )
 
 
@@ -3186,5 +3223,6 @@ def _fake_nvfp4_decode_tc_direct_pool(
     fast_math=True,
     csf_w1s=None,
     csf_w2s=None,
+    csf_scales_validated=False,
 ):
     pass

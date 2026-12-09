@@ -50,7 +50,10 @@ from b12x._lib.intrinsics.quantization import (
 from b12x._lib.program_cache import register_program_cache
 from b12x._lib.utils.device import current_cuda_stream, get_max_active_clusters
 from b12x._lib.utils.pointers import make_ptr
-from b12x.moe._shared.kernels.nvfp4_decode_tc import _shfl_xor_u32
+from b12x.moe._shared.kernels.nvfp4_decode_tc import (
+    _shfl_xor_u32,
+    validate_nvfp4_csf_inline_pair,
+)
 from b12x.moe._shared.kernels.nvfp4_phase1 import Nvfp4MaterializedPhase1Kernel
 from b12x.moe._shared.kernels.nvfp4_phase2 import Nvfp4MaterializedPhase2Kernel
 
@@ -112,7 +115,6 @@ def nvfp4_prefill_direct_pool_supported(
         and int(inter) % 128 == 0
         and not apply_router_weight_on_input
         and not collect_activation_amax
-        and ((not csf_inline_scales) or (int(k) % 256 == 0 and int(inter) % 128 == 0))
         and not split_fc1_scales
         and output_layout == "token"
         and not deterministic_output
@@ -1385,10 +1387,20 @@ def launch_nvfp4_prefill_direct_pool_wave(
     fast_math: bool = True,
     csf_w1s: torch.Tensor | None = None,
     csf_w2s: torch.Tensor | None = None,
+    csf_scales_validated: bool = False,
 ) -> None:
-    if (csf_w1s is None) != (csf_w2s is None):
-        raise ValueError("csf_w1s and csf_w2s must both be provided or both omitted")
-    use_csf = csf_w1s is not None
+    use_csf = validate_nvfp4_csf_inline_pair(
+        csf_w1s,
+        csf_w2s,
+        k=int(k),
+        inter=int(inter),
+        num_experts=int(num_experts),
+        device=output.device,
+        csf_scales_validated=bool(csf_scales_validated),
+        caller_name="NVFP4 prefill direct-pool",
+        w1s_name="csf_w1s",
+        w2s_name="csf_w2s",
+    )
     layout, req_bytes, _, _ = nvfp4_prefill_direct_pool_scratch_layout(
         m, k, inter, top_k, num_experts, source_tile_m
     )
@@ -1573,8 +1585,16 @@ def nvfp4_prefill_direct_pool_wave(
     fast_math: bool = True,
     csf_w1s: torch.Tensor | None = None,
     csf_w2s: torch.Tensor | None = None,
+    csf_scales_validated: bool = False,
 ) -> None:
-    """Execute one direct-pool NVFP4 prefill wave for experts with ``slot_map[e] >= 0``."""
+    """Execute one direct-pool NVFP4 prefill wave for experts with ``slot_map[e] >= 0``.
+
+    When resident destination=0 CSF scale planes ``csf_w1s`` and ``csf_w2s``
+    are supplied, slab scale offsets ``off_w1s`` and ``off_w2s`` are ignored.
+    ``csf_scales_validated`` defaults to False (fail-closed outside and during
+    CUDA graph capture); callers that pre-validate immutable CSF buffers once
+    before capture/hot prefill may pass ``csf_scales_validated=True``.
+    """
     lim = None if float(swiglu_limit) >= 1.0e30 else float(swiglu_limit)
     launch_nvfp4_prefill_direct_pool_wave(
         device_pool=device_pool,
@@ -1603,6 +1623,7 @@ def nvfp4_prefill_direct_pool_wave(
         fast_math=bool(fast_math),
         csf_w1s=csf_w1s,
         csf_w2s=csf_w2s,
+        csf_scales_validated=bool(csf_scales_validated),
     )
 
 
@@ -1634,6 +1655,7 @@ def _fake_nvfp4_prefill_direct_pool_wave(
     fast_math=True,
     csf_w1s=None,
     csf_w2s=None,
+    csf_scales_validated=False,
 ):
     pass
 
