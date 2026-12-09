@@ -886,12 +886,14 @@ class TPMoEScratchCaps:
     w4a16_block_size_m: int | None = None
     w4a16_fast_math: bool = True
     w4a16_prefill_fused_sum: bool | None = None
+    w4a16_fp32_topk_weights: bool | None = None
     trellis_decode_table: str = "auto"
     w4a16_skip_empty_m_blocks: bool = True
     w4a16_small_m_occupancy: int = 1
     w4a16_a4_prefill_enabled: bool = False
     w4a16_a4_prefill_terms: int = 1
     w4a16_a4_prefill_warps: int = 8
+    w4a16_a4_prefill_fused_sum: bool | None = None
     prequantized_input: bool = False
     reserve_sms: int = 0
     exl3_roofline: bool | None = None
@@ -975,6 +977,36 @@ class TPMoEScratchCaps:
 
             object.__setattr__(
                 self, "w4a16_prefill_fused_sum", prefill_fused_sum_enabled()
+            )
+        else:
+            object.__setattr__(
+                self, "w4a16_prefill_fused_sum", bool(self.w4a16_prefill_fused_sum)
+            )
+        if self.w4a16_fp32_topk_weights is None:
+            from b12x.moe._shared.kernels.w4a16.kernel.config import _FP32_TOPK_WEIGHTS
+
+            object.__setattr__(
+                self, "w4a16_fp32_topk_weights", bool(_FP32_TOPK_WEIGHTS)
+            )
+        else:
+            object.__setattr__(
+                self, "w4a16_fp32_topk_weights", bool(self.w4a16_fp32_topk_weights)
+            )
+        if self.w4a16_a4_prefill_fused_sum is None:
+            from b12x.moe._shared.kernels.w4a16.prefill_a4_config import (
+                a4_prefill_fused_sum_enabled,
+            )
+
+            object.__setattr__(
+                self,
+                "w4a16_a4_prefill_fused_sum",
+                a4_prefill_fused_sum_enabled(),
+            )
+        else:
+            object.__setattr__(
+                self,
+                "w4a16_a4_prefill_fused_sum",
+                bool(self.w4a16_a4_prefill_fused_sum),
             )
         if self.exl3_roofline is None:
             from b12x.moe._shared.kernels.exl3_roofline_launch import (

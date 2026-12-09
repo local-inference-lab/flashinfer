@@ -168,8 +168,9 @@ def _control_snapshot(
         exl3_roofline_enabled,
         exl3_roofline_prefill_mode,
     )
-    from b12x.moe._shared.kernels.w4a16.prefill_a4 import (
+    from b12x.moe._shared.kernels.w4a16.prefill_a4_config import (
         a4_prefill_enabled,
+        a4_prefill_fused_sum_enabled,
         a4_prefill_terms,
         a4_prefill_warps,
     )
@@ -200,6 +201,9 @@ def _control_snapshot(
             "w4a16_a4_prefill_terms": resolved_a4_terms,
             "w4a16_a4_prefill_warps": (
                 a4_prefill_warps() if a4_enabled and a4_prefill is None else 8
+            ),
+            "w4a16_a4_prefill_fused_sum": (
+                a4_prefill_fused_sum_enabled() if a4_enabled else False
             ),
             "w4a16_prefill_fused_sum": prefill_fused_sum_enabled(),
             "w4a16_skip_empty_m_blocks": _impl.os.environ.get(
@@ -434,6 +438,9 @@ def _lower_caps(
         w4a16_prefill_fused_sum=bool(
             query.controls.get("w4a16_prefill_fused_sum", False)
         ),
+        w4a16_fp32_topk_weights=bool(
+            query.controls.get("w4a16_fp32_topk_weights", False)
+        ),
         trellis_decode_table=str(query.controls.get("trellis_decode_table", "auto")),
         w4a16_small_m_occupancy=int(query.controls.get("w4a16_small_m_occupancy", 1)),
         w4a16_a4_prefill_enabled=bool(
@@ -442,6 +449,10 @@ def _lower_caps(
         ),
         w4a16_a4_prefill_terms=int(query.controls.get("w4a16_a4_prefill_terms", 1)),
         w4a16_a4_prefill_warps=int(query.controls.get("w4a16_a4_prefill_warps", 8)),
+        w4a16_a4_prefill_fused_sum=bool(
+            query.controls.get("w4a16_a4_prefill_fused_sum", False)
+            and query.a4_prefill is not False
+        ),
         w4a16_skip_empty_m_blocks=bool(
             query.controls.get("w4a16_skip_empty_m_blocks", True)
         ),
@@ -631,6 +642,15 @@ class _W4A16PrimaryLaunches:
             )
             if launcher is not None
         )
+
+
+def _w4a16_a4_prefill_fused_topk_sum(caps) -> bool:
+    """Resolve whether A4 prefill FC2 fuses weighted BF16x2 scatter-add."""
+    return bool(
+        caps.w4a16_a4_prefill_fused_sum
+        and caps.deterministic_output is False
+        and not caps.w4a16_fp32_topk_weights
+    )
 
 
 def _w4a16_primary_launches(scratch, caps) -> _W4A16PrimaryLaunches:
@@ -976,6 +996,7 @@ def _w4a16_primary_launches(scratch, caps) -> _W4A16PrimaryLaunches:
                         props, "shared_memory_per_block_optin", _DEFAULT_MAX_SHARED_MEM
                     )
                 ),
+                fused_topk_sum=_w4a16_a4_prefill_fused_topk_sum(caps),
             )
             a4_prefill = compile_w4a16_a4_prefill(
                 **a4_args,

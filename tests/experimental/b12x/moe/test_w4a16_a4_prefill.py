@@ -424,6 +424,7 @@ def test_a4_prefill_matches_float64_emulation(
     binding = _bind(xp, x, ids, wts, out, scratch, a4_prefill=True)
     launches = getattr(binding, "_impl", binding).a4_prefill_launches
     assert launches is not None and launches.terms == terms
+    assert not launches.fused_topk_sum
     from b12x.moe import fused_moe as moe
 
     moe.run(binding=binding)
@@ -437,8 +438,779 @@ def test_a4_prefill_matches_float64_emulation(
         assert not torch.equal(ref, _emulate(unclamped, x, ids, wts, a1g, a2g, terms))
     assert torch.isfinite(out.float()).all() and out.float().abs().max() > 0
     rel = ((out.double() - ref).norm() / ref.norm()).item()
-    # BF16 output rounding plus the BF16 top-k sum bound the difference.
+    # BF16 output rounding plus the FP32 top-k sum bound the difference.
     assert rel < 4e-3, rel
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_a4_prefill_deterministic_uses_fp32_topk_sum(monkeypatch):
+    require_b12x()
+    _env(monkeypatch, True, 1)
+    monkeypatch.delenv("B12X_W4A16_PREFILL_FUSED_SUM", raising=False)
+    monkeypatch.setenv("B12X_W4A16_A4_PREFILL_FUSED_SUM", "1")
+    case = _make_case(11, 320, 2560, 16, 10)
+    a1g, a2g = _scales(case)
+    experts = _prepare(case, a1g, a2g)
+    from b12x.moe import fused_moe as moe
+    from b12x.moe._shared.kernels.w4a16.kernel import config as w4a16_config
+
+    xp_det = moe.plan_execution(
+        experts=experts,
+        capacity=moe.ExecutionCapacity(max_tokens=192, top_k=10),
+        routing=moe.RoutingSpec(deterministic_output=True),
+        invocation={"fast_math": True},
+    )
+    # Default RoutingSpec() resolves deterministic_output=None -> False for pure W4A16.
+    xp_fused = moe.plan_execution(
+        experts=experts,
+        capacity=moe.ExecutionCapacity(max_tokens=192, top_k=10),
+        routing=moe.RoutingSpec(),
+        invocation={"fast_math": True},
+    )
+    # Dedicated A4 control must not allocate non-A4 FP32 prefill_sum_accum scratch.
+    assert "prefill_sum_accum" not in {s.name for s in xp_fused.scratch_specs()}
+    x, ids, wts = _inputs(16, 5, 2560, 16, 10)
+    scratch_det = tuple(
+        torch.empty(s.shape, dtype=s.dtype, device=x.device)
+        for s in xp_det.scratch_specs()
+    )
+    scratch_fused = tuple(
+        torch.empty(s.shape, dtype=s.dtype, device=x.device)
+        for s in xp_fused.scratch_specs()
+    )
+    out_det = torch.empty_like(x)
+    out_det_repeat = torch.empty_like(x)
+    out_fused = torch.empty_like(x)
+
+    binding_det = _bind(xp_det, x, ids, wts, out_det, scratch_det, a4_prefill=True)
+    launches_det = getattr(binding_det, "_impl", binding_det).a4_prefill_launches
+    assert launches_det is not None and not launches_det.fused_topk_sum
+
+    binding_fused = _bind(
+        xp_fused, x, ids, wts, out_fused, scratch_fused, a4_prefill=True
+    )
+    launches_fused = getattr(binding_fused, "_impl", binding_fused).a4_prefill_launches
+    assert launches_fused is not None and launches_fused.fused_topk_sum
+
+    # B12X_W4A16_FP32_TOPK_WEIGHTS=1 must disable fused BF16x2 scatter-add.
+    with monkeypatch.context() as mp:
+        mp.setattr(w4a16_config, "_FP32_TOPK_WEIGHTS", True)
+        xp_fp32 = moe.plan_execution(
+            experts=experts,
+            capacity=moe.ExecutionCapacity(max_tokens=192, top_k=10),
+            routing=moe.RoutingSpec(deterministic_output=False),
+            invocation={"fast_math": True},
+        )
+        scratch_fp32 = tuple(
+            torch.empty(s.shape, dtype=s.dtype, device=x.device)
+            for s in xp_fp32.scratch_specs()
+        )
+        out_fp32 = torch.empty_like(x)
+        binding_fp32 = _bind(
+            xp_fp32, x, ids, wts, out_fp32, scratch_fp32, a4_prefill=True
+        )
+        launches_fp32 = getattr(binding_fp32, "_impl", binding_fp32).a4_prefill_launches
+        assert launches_fp32 is not None and not launches_fp32.fused_topk_sum
+
+    out_det.fill_(float("nan"))
+    moe.run(binding=binding_det)
+    torch.cuda.synchronize()
+    first_det = out_det.clone()
+
+    out_det.fill_(float("nan"))
+    moe.run(binding=binding_det)
+    torch.cuda.synchronize()
+    out_det_repeat.copy_(out_det)
+    assert torch.equal(first_det, out_det_repeat)
+
+    out_fused.fill_(float("nan"))
+    moe.run(binding=binding_fused)
+    torch.cuda.synchronize()
+
+    ref = _emulate(case, x, ids, wts, a1g, a2g, 1)
+    rel_det = ((first_det.double() - ref).norm() / ref.norm()).item()
+    assert rel_det < 4e-3, rel_det
+
+    assert torch.isfinite(out_fused.float()).all() and out_fused.float().abs().max() > 0
+    rel_fused_ref = ((out_fused.double() - ref).norm() / ref.norm()).item()
+    assert rel_fused_ref < 6e-3, rel_fused_ref
+
+    rel_fused_det = (
+        (out_fused.double() - first_det.double()).norm() / first_det.double().norm()
+    ).item()
+    max_abs = (out_fused.float() - first_det.float()).abs().max().item()
+    scale = first_det.float().abs().max().item()
+    assert rel_fused_det < 6e-3, rel_fused_det
+    assert max_abs < 0.03 * scale, (max_abs, scale)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_a4_prefill_fused_topk_sum_misaligned_and_narrow_zero():
+    """Fused FC2 scatter-add supports 4-byte-aligned output slices via 4x bf16x2
+    fallback, zeroes only tokens * hidden_size elements, and rejects 2-byte alignment.
+    """
+    pytest.importorskip("cutlass")
+    pytest.importorskip("cuda.bindings.driver")
+    device = require_b12x()
+    from b12x.moe._shared.kernels.w4a16.prefill_a4 import (
+        a4_prefill_scratch_bytes,
+        compile_w4a16_a4_prefill,
+        run_w4a16_a4_prefill,
+    )
+
+    tokens, hidden_size, intermediate_size, num_experts, top_k = 64, 512, 320, 16, 8
+    case = _make_case(73, intermediate_size, hidden_size, num_experts, top_k)
+    a1g, a2g = _scales(case)
+    experts = _prepare(case, a1g, a2g, csf=False)
+    prepared = experts._impl.representation.value
+    x, ids, wts = _inputs(tokens, 74, hidden_size, num_experts, top_k)
+    props = torch.cuda.get_device_properties(device)
+    sms = int(props.multi_processor_count)
+    ordinal = device.index if device.index is not None else torch.cuda.current_device()
+    max_smem = int(getattr(props, "shared_memory_per_block_optin", 101376))
+
+    common = dict(
+        tokens=tokens,
+        topk=top_k,
+        hidden_size=hidden_size,
+        intermediate_size=intermediate_size,
+        num_experts=num_experts,
+        sms=sms,
+        ordinal=ordinal,
+        fast_math=True,
+        terms=1,
+        block_m=64,
+        csf_inline_scales=False,
+        max_shared_mem=max_smem,
+    )
+    launches_det = compile_w4a16_a4_prefill(**common, fused_topk_sum=False)
+    launches_fused = compile_w4a16_a4_prefill(**common, fused_topk_sum=True)
+
+    scratch_bytes = a4_prefill_scratch_bytes(
+        tokens=tokens,
+        topk=top_k,
+        hidden_size=hidden_size,
+        intermediate_size=intermediate_size,
+        num_experts=num_experts,
+        terms=1,
+        block_m=64,
+    )
+    cache13 = torch.empty(
+        tokens * top_k * hidden_size, dtype=torch.bfloat16, device=device
+    )
+    cache2 = torch.empty(scratch_bytes, dtype=torch.uint8, device=device)
+
+    out_det = torch.empty_like(x)
+    out_16b = torch.empty_like(x)
+    run_w4a16_a4_prefill(
+        x,
+        prepared,
+        wts,
+        ids,
+        a1_gscale=a1g,
+        a2_gscale=a2g,
+        intermediate_cache13=cache13,
+        intermediate_cache2=cache2,
+        output=out_det,
+        launches=launches_det,
+    )
+    run_w4a16_a4_prefill(
+        x,
+        prepared,
+        wts,
+        ids,
+        a1_gscale=a1g,
+        a2_gscale=a2g,
+        intermediate_cache13=torch.empty((0,), dtype=torch.bfloat16, device=device),
+        intermediate_cache2=cache2,
+        output=out_16b,
+        launches=launches_fused,
+    )
+
+    sentinel = torch.tensor(3.5, dtype=torch.bfloat16, device=device)
+    buf = torch.full(
+        ((tokens + 1) * hidden_size + 16,),
+        3.5,
+        dtype=torch.bfloat16,
+        device=device,
+    )
+    out_4b_oversized = buf[2 : 2 + (tokens + 1) * hidden_size].view(
+        tokens + 1, hidden_size
+    )
+    assert out_4b_oversized.data_ptr() % 16 == 4
+    assert out_4b_oversized.data_ptr() % 4 == 0
+    run_w4a16_a4_prefill(
+        x,
+        prepared,
+        wts,
+        ids,
+        a1_gscale=a1g,
+        a2_gscale=a2g,
+        intermediate_cache13=torch.empty((0,), dtype=torch.bfloat16, device=device),
+        intermediate_cache2=cache2,
+        output=out_4b_oversized,
+        launches=launches_fused,
+    )
+    torch.cuda.synchronize(device)
+
+    # Leading, oversized trailing row, and post-slice sentinels must stay intact.
+    assert torch.equal(buf[:2], sentinel.expand(2))
+    assert torch.equal(out_4b_oversized[tokens:], sentinel.expand(1, hidden_size))
+    assert torch.equal(
+        buf[2 + (tokens + 1) * hidden_size :],
+        sentinel.expand(14),
+    )
+
+    out_4b = out_4b_oversized[:tokens]
+    assert torch.isfinite(out_4b.float()).all() and out_4b.float().abs().max() > 0
+    scale = out_det.float().abs().max().item()
+    rel_4b_det = (
+        (out_4b.double() - out_det.double()).norm() / out_det.double().norm()
+    ).item()
+    max_abs_4b = (out_4b.float() - out_det.float()).abs().max().item()
+    rel_4b_16b = (
+        (out_4b.double() - out_16b.double()).norm() / out_16b.double().norm()
+    ).item()
+    assert rel_4b_det < 6e-3, rel_4b_det
+    assert max_abs_4b < 0.03 * scale, (max_abs_4b, scale)
+    assert rel_4b_16b < 6e-3, rel_4b_16b
+
+    out_2b = buf[1 : 1 + tokens * hidden_size].view(tokens, hidden_size)
+    assert out_2b.data_ptr() % 4 == 2
+    with pytest.raises(ValueError, match="4-byte-aligned"):
+        run_w4a16_a4_prefill(
+            x,
+            prepared,
+            wts,
+            ids,
+            a1_gscale=a1g,
+            a2_gscale=a2g,
+            intermediate_cache13=torch.empty((0,), dtype=torch.bfloat16, device=device),
+            intermediate_cache2=cache2,
+            output=out_2b,
+            launches=launches_fused,
+        )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_a4_prefill_fused_topk_sum_block_m64_inline_csf_and_graph_replay(
+    monkeypatch, tmp_path
+):
+    """Fused FC2 scatter-add works end-to-end with block_m=64, csf_inline_scales=True,
+    half-slab I=320, top_k=8, and CUDA graph capture/replay.
+    """
+    pytest.importorskip("cutlass")
+    pytest.importorskip("cuda.bindings.driver")
+    device = require_b12x()
+    from b12x._lib.runtime_control import kernel_resolution_guard
+    from b12x.moe import fused_moe as moe
+    from b12x.moe.fused_moe._tuning import MoeDecodeConfig
+    from b12x.preparation import PreparationSession, PreparedCall
+
+    monkeypatch.delenv("B12X_W4A16_PREFILL_FUSED_SUM", raising=False)
+    monkeypatch.setenv("B12X_W4A16_A4_PREFILL_FUSED_SUM", "1")
+    num_experts, hidden_size, intermediate_size, top_k = 16, 512, 320, 8
+    capacity, tokens = 128, 96
+    case = _make_case(81, intermediate_size, hidden_size, num_experts, top_k)
+    case["plan"] = moe.plan_weights(
+        source=case["plan"].source,
+        activation=replace(case["plan"].activation, a4_prefill=True),
+        geometry=case["plan"].geometry,
+    )
+    a1g, a2g = _scales(case)
+    csf_experts = _prepare(case, a1g, a2g, csf=True)
+    x, ids, wts = _inputs(tokens, 82, hidden_size, num_experts, top_k)
+
+    inline_override = MoeDecodeConfig(
+        backend="w4a16",
+        route_planner="internal",
+        max_active_clusters=None,
+        w4a16_route_mode="packed",
+        csf_inline_scales=True,
+    )
+    plan_fused = moe.plan_execution(
+        experts=csf_experts,
+        capacity=moe.ExecutionCapacity(max_tokens=capacity, top_k=top_k),
+        routing=moe.RoutingSpec(deterministic_output=False),
+        invocation={"fast_math": True, "a4_prefill": True, "a4_prefill_terms": 1},
+        override=inline_override,
+    )
+    plan_det = moe.plan_execution(
+        experts=csf_experts,
+        capacity=moe.ExecutionCapacity(max_tokens=capacity, top_k=top_k),
+        routing=moe.RoutingSpec(deterministic_output=True),
+        invocation={"fast_math": True, "a4_prefill": True, "a4_prefill_terms": 1},
+        override=inline_override,
+    )
+
+    def make_prepare():
+        def _prep(state):
+            sc = tuple(
+                torch.empty(s.shape, dtype=s.dtype, device=device)
+                for s in state.scratch.scratch_specs()
+            )
+            out = torch.empty_like(x)
+            b = state.bind(
+                a=x,
+                topk_ids=ids,
+                topk_weights=wts,
+                output=out,
+                scratch=sc,
+                input_scales_static=True,
+                a4_prefill=True,
+            )
+            return PreparedCall(run=lambda: state.run(b), output=out, owners=(sc, b))
+
+        return _prep
+
+    with PreparationSession(
+        device=device, autotune=False, compile_workers=1, cache_dir=tmp_path
+    ) as session:
+        session.prepare(
+            (
+                plan_fused.request(name="fused_csf_m64", prepare_call=make_prepare()),
+                plan_det.request(name="det_csf_m64", prepare_call=make_prepare()),
+            )
+        )
+        fused_launches = plan_fused._prepared.state.w4a16_launches.a4_prefill
+        det_launches = plan_det._prepared.state.w4a16_launches.a4_prefill
+        assert fused_launches is not None
+        assert fused_launches.block_m == 64
+        assert fused_launches.csf_inline_scales is True
+        assert fused_launches.fused_topk_sum is True
+        assert det_launches is not None
+        assert det_launches.block_m == 64
+        assert det_launches.csf_inline_scales is True
+        assert det_launches.fused_topk_sum is False
+
+        sc_fused = tuple(
+            torch.empty(s.shape, dtype=s.dtype, device=device)
+            for s in plan_fused.scratch_specs()
+        )
+        sc_det = tuple(
+            torch.empty(s.shape, dtype=s.dtype, device=device)
+            for s in plan_det.scratch_specs()
+        )
+        out_fused = torch.empty_like(x)
+        out_det = torch.empty_like(x)
+        b_fused = _bind(plan_fused, x, ids, wts, out_fused, sc_fused, a4_prefill=True)
+        b_det = _bind(plan_det, x, ids, wts, out_det, sc_det, a4_prefill=True)
+
+        moe.run(binding=b_det)
+        moe.run(binding=b_fused)
+        torch.cuda.synchronize(device)
+
+        scale = out_det.float().abs().max().item()
+        rel = (
+            (out_fused.double() - out_det.double()).norm() / out_det.double().norm()
+        ).item()
+        max_abs = (out_fused.float() - out_det.float()).abs().max().item()
+        assert rel < 6e-3, rel
+        assert max_abs < 0.03 * scale, (max_abs, scale)
+
+        graph = torch.cuda.CUDAGraph()
+        pointers = tuple(t.data_ptr() for t in (*sc_fused, out_fused))
+        try:
+            with kernel_resolution_guard("A4 fused CSF graph replay"):
+                with torch.cuda.graph(graph):
+                    moe.run(binding=b_fused)
+                out_fused.fill_(float("nan"))
+                torch.cuda.synchronize(device)
+                allocated = torch.cuda.memory_allocated(device)
+                torch.cuda.reset_peak_memory_stats(device)
+                graph.replay()
+                torch.cuda.synchronize(device)
+                assert torch.cuda.memory_allocated(device) == allocated
+                assert torch.cuda.max_memory_allocated(device) == allocated
+                assert pointers == tuple(t.data_ptr() for t in (*sc_fused, out_fused))
+        finally:
+            graph.reset()
+
+        rel_graph = (
+            (out_fused.double() - out_det.double()).norm() / out_det.double().norm()
+        ).item()
+        max_abs_graph = (out_fused.float() - out_det.float()).abs().max().item()
+        assert rel_graph < 6e-3, rel_graph
+        assert max_abs_graph < 0.03 * scale, (max_abs_graph, scale)
+
+
+def test_a4_prefill_fused_topk_sum_policy_gating(monkeypatch):
+    """A4 fused scatter-add is opt-in via dedicated B12X_W4A16_A4_PREFILL_FUSED_SUM,
+    depends purely on frozen caps, and never triggers non-A4 prefill_sum_accum.
+    """
+    from types import SimpleNamespace
+
+    from b12x.moe._shared.kernels.w4a16.host import prefill_fused_sum_eligible
+    from b12x.moe._shared.kernels.w4a16.kernel import config as w4a16_config
+    from b12x.moe._shared.kernels.w4a16.prefill_a4_config import (
+        a4_prefill_fused_sum_enabled,
+    )
+    from b12x.moe.fused_moe import _impl, _preparation
+
+    monkeypatch.delenv("B12X_W4A16_A4_PREFILL_FUSED_SUM", raising=False)
+    monkeypatch.delenv("B12X_W4A16_PREFILL_FUSED_SUM", raising=False)
+    assert a4_prefill_fused_sum_enabled() is False
+    monkeypatch.setenv("B12X_W4A16_A4_PREFILL_FUSED_SUM", "1")
+    assert a4_prefill_fused_sum_enabled() is True
+    monkeypatch.setenv("B12X_W4A16_A4_PREFILL_FUSED_SUM", "2")
+    with pytest.raises(ValueError, match="B12X_W4A16_A4_PREFILL_FUSED_SUM"):
+        a4_prefill_fused_sum_enabled()
+
+    # Purely frozen-caps gating: mutating module global must not affect already-frozen caps.
+    monkeypatch.setattr(w4a16_config, "_FP32_TOPK_WEIGHTS", True)
+    assert (
+        _preparation._w4a16_a4_prefill_fused_topk_sum(
+            SimpleNamespace(
+                w4a16_a4_prefill_fused_sum=True,
+                deterministic_output=False,
+                w4a16_fp32_topk_weights=False,
+            )
+        )
+        is True
+    )
+    monkeypatch.setattr(w4a16_config, "_FP32_TOPK_WEIGHTS", False)
+    assert (
+        _preparation._w4a16_a4_prefill_fused_topk_sum(
+            SimpleNamespace(
+                w4a16_a4_prefill_fused_sum=False,
+                deterministic_output=False,
+                w4a16_fp32_topk_weights=False,
+            )
+        )
+        is False
+    )
+    assert (
+        _preparation._w4a16_a4_prefill_fused_topk_sum(
+            SimpleNamespace(
+                w4a16_a4_prefill_fused_sum=True,
+                deterministic_output=True,
+                w4a16_fp32_topk_weights=False,
+            )
+        )
+        is False
+    )
+    assert (
+        _preparation._w4a16_a4_prefill_fused_topk_sum(
+            SimpleNamespace(
+                w4a16_a4_prefill_fused_sum=True,
+                deterministic_output=None,
+                w4a16_fp32_topk_weights=False,
+            )
+        )
+        is False
+    )
+    assert (
+        _preparation._w4a16_a4_prefill_fused_topk_sum(
+            SimpleNamespace(
+                w4a16_a4_prefill_fused_sum=True,
+                deterministic_output=False,
+                w4a16_fp32_topk_weights=True,
+            )
+        )
+        is False
+    )
+
+    # Setting only B12X_W4A16_A4_PREFILL_FUSED_SUM=1 snapshots A4 fused sum while
+    # leaving w4a16_prefill_fused_sum False (zero prefill_sum_accum allocation and
+    # zero cross-talk with non-A4 W4A16 plans).
+    monkeypatch.setenv("B12X_W4A16_A4_PREFILL", "1")
+    monkeypatch.setenv("B12X_W4A16_A4_PREFILL_FUSED_SUM", "1")
+    monkeypatch.delenv("B12X_W4A16_PREFILL_FUSED_SUM", raising=False)
+    controls_a4 = _preparation._control_snapshot()
+    assert controls_a4["w4a16_a4_prefill_fused_sum"] is True
+    assert controls_a4["w4a16_prefill_fused_sum"] is False
+    assert (
+        prefill_fused_sum_eligible(
+            dtype=torch.bfloat16,
+            m=1024,
+            full_rotation=False,
+            weight_layout="packed",
+            collect_activation_amax=False,
+            enabled=controls_a4["w4a16_prefill_fused_sum"],
+        )
+        is False
+    )
+    # Core workspace plan must NOT allocate prefill_sum_accum.
+    ws_plan = _impl._plan_core_workspace(
+        "w4a16",
+        "w4a16",
+        256,
+        256,
+        2048,
+        512,
+        8,
+        torch.device("cpu"),
+        torch.bfloat16,
+        routed_rows=1024 * 8,
+        max_rows=1024,
+        w4a16_weight_layout="packed",
+        w4a16_scale_format="e4m3_k16",
+        w4a16_prefill_fused_sum=controls_a4["w4a16_prefill_fused_sum"],
+        w4a16_a4_prefill_terms=1,
+    )
+    assert ws_plan.prefill_fused_sum_fp32 is False
+    assert "prefill_sum_accum" not in {s.name for s in ws_plan.tensor_specs}
+
+    # Setting only B12X_W4A16_PREFILL_FUSED_SUM=1 must NOT enable A4 fused scatter-add.
+    monkeypatch.setenv("B12X_W4A16_A4_PREFILL_FUSED_SUM", "0")
+    monkeypatch.setenv("B12X_W4A16_PREFILL_FUSED_SUM", "1")
+    controls_non_a4 = _preparation._control_snapshot()
+    assert controls_non_a4["w4a16_prefill_fused_sum"] is True
+    assert controls_non_a4["w4a16_a4_prefill_fused_sum"] is False
+
+    # TPMoEScratchCaps.__post_init__ resolves None from current env/module defaults
+    # while explicit booleans remain frozen against later env/global mutations.
+    from b12x.moe import fused_moe as moe
+    from b12x.moe.fused_moe._tuning import MoeDecodeConfig
+
+    wp = moe.plan_weights(
+        source=moe.PackedSource(format="modelopt_nvfp4", w13_layout="w13"),
+        activation=moe.ActivationSpec(
+            mode="a16", nonlinearity="silu", io_dtype=torch.bfloat16
+        ),
+        geometry=moe.MoEGeometry(
+            num_experts=32, hidden_size=512, intermediate_size=512
+        ),
+    )._impl
+    decode_cfg = MoeDecodeConfig(
+        backend="w4a16", route_planner="internal", max_active_clusters=None
+    )
+    monkeypatch.setenv("B12X_W4A16_A4_PREFILL_FUSED_SUM", "1")
+    monkeypatch.setattr(w4a16_config, "_FP32_TOPK_WEIGHTS", True)
+    caps_resolved = _impl.TPMoEScratchCaps(
+        max_tokens=64,
+        num_topk=8,
+        device=torch.device("cpu"),
+        weight_plan=wp,
+        quant_mode="w4a16",
+        decode_config=decode_cfg,
+        deterministic_output=False,
+    )
+    assert caps_resolved.w4a16_a4_prefill_fused_sum is True
+    assert caps_resolved.w4a16_fp32_topk_weights is True
+    assert _preparation._w4a16_a4_prefill_fused_topk_sum(caps_resolved) is False
+
+    caps_explicit = _impl.TPMoEScratchCaps(
+        max_tokens=64,
+        num_topk=8,
+        device=torch.device("cpu"),
+        weight_plan=wp,
+        quant_mode="w4a16",
+        decode_config=decode_cfg,
+        deterministic_output=False,
+        w4a16_a4_prefill_fused_sum=True,
+        w4a16_fp32_topk_weights=False,
+    )
+    assert _preparation._w4a16_a4_prefill_fused_topk_sum(caps_explicit) is True
+
+    # Disabled A4 ignores B12X_W4A16_A4_PREFILL_FUSED_SUM completely.
+    monkeypatch.setenv("B12X_W4A16_A4_PREFILL", "0")
+    monkeypatch.setenv("B12X_W4A16_A4_PREFILL_FUSED_SUM", "invalid")
+    assert _preparation._control_snapshot()["w4a16_a4_prefill_fused_sum"] is False
+    assert _preparation._control_snapshot(False)["w4a16_a4_prefill_fused_sum"] is False
+
+
+@pytest.mark.parametrize("block_m", [64, 128])
+@pytest.mark.parametrize("csf_inline_scales", [False, True])
+def test_a4_prefill_fused_topk_sum_smem_layout_and_guards(block_m, csf_inline_scales):
+    prefill_a4 = pytest.importorskip("b12x.moe._shared.kernels.w4a16.prefill_a4")
+    gemm_cls = prefill_a4.A4PackedPrefillGemm
+
+    with pytest.raises(ValueError, match="FC2"):
+        gemm_cls(
+            phase="fc1",
+            hidden_size=2560,
+            intermediate_size=640,
+            top_k=10,
+            block_m=block_m,
+            csf_inline_scales=csf_inline_scales,
+            num_experts=512 if csf_inline_scales else 0,
+            fused_topk_sum=True,
+        )
+
+    unfused = gemm_cls(
+        phase="fc2",
+        hidden_size=2560,
+        intermediate_size=640,
+        top_k=10,
+        block_m=block_m,
+        csf_inline_scales=csf_inline_scales,
+        num_experts=512 if csf_inline_scales else 0,
+        fused_topk_sum=False,
+    )
+    fused = gemm_cls(
+        phase="fc2",
+        hidden_size=2560,
+        intermediate_size=640,
+        top_k=10,
+        block_m=block_m,
+        csf_inline_scales=csf_inline_scales,
+        num_experts=512 if csf_inline_scales else 0,
+        fused_topk_sum=True,
+    )
+    assert fused.weight_off == unfused.route_off
+    assert fused.route_off == fused.weight_off + block_m * 4
+    assert fused.csf_bounds_off == fused.route_off + block_m * 4
+    assert fused.shared_bytes == unfused.shared_bytes + block_m * 4
+    assert fused.__cache_key__ != unfused.__cache_key__
+    if block_m == 64:
+        unfused_aligned = ((unfused.shared_bytes + 1023) // 1024) * 1024 + 1024
+        fused_aligned = ((fused.shared_bytes + 1023) // 1024) * 1024 + 1024
+        assert fused_aligned == unfused_aligned == 48128
+        assert fused_aligned * 2 <= 101376
+
+    from types import SimpleNamespace
+
+    max_packed_routes = 128 * 10 + 512 * block_m
+    route_pack = SimpleNamespace(
+        max_packed_routes=max_packed_routes,
+        max_route_blocks=max_packed_routes // block_m,
+    )
+    launches_unfused = prefill_a4.W4A16A4PrefillLaunches(
+        tokens=128,
+        hidden_size=2560,
+        intermediate_size=640,
+        num_experts=512,
+        topk=10,
+        grid=48,
+        terms=1,
+        quant=None,
+        fc1=None,
+        fc2=None,
+        topk_sum={},
+        route_pack=route_pack,
+        block_m=block_m,
+        csf_inline_scales=csf_inline_scales,
+        fused_topk_sum=False,
+    )
+    launches_fused = prefill_a4.W4A16A4PrefillLaunches(
+        tokens=128,
+        hidden_size=2560,
+        intermediate_size=640,
+        num_experts=512,
+        topk=10,
+        grid=48,
+        terms=1,
+        quant=None,
+        fc1=None,
+        fc2=None,
+        topk_sum={},
+        route_pack=route_pack,
+        block_m=block_m,
+        csf_inline_scales=csf_inline_scales,
+        fused_topk_sum=True,
+    )
+    need_c2 = launches_fused.scratch_bytes(64)
+    assert not launches_unfused.fits_buffers(64, 0, need_c2)
+    assert launches_fused.fits_buffers(64, 0, need_c2)
+    assert not launches_fused.fits_buffers(64, 0, need_c2 - 1)
+
+    dummy_x = torch.empty((4, 2560), dtype=torch.bfloat16)
+    dummy_ids = torch.zeros((4, 10), dtype=torch.int32)
+    good_wts = torch.ones((4, 10), dtype=torch.float32)
+    bad_wts = torch.ones((4, 10), dtype=torch.bfloat16)
+    dummy_c13 = torch.empty((0,), dtype=torch.bfloat16)
+    dummy_c2 = torch.empty((4 * 2560 * 2,), dtype=torch.uint8)
+    dummy_out = torch.empty((4, 2560), dtype=torch.bfloat16)
+    ones_f32 = torch.ones((1,), dtype=torch.float32)
+
+    with pytest.raises(ValueError, match="FP32 topk_weights"):
+        prefill_a4.run_w4a16_a4_prefill(
+            dummy_x,
+            None,
+            bad_wts,
+            dummy_ids,
+            a1_gscale=ones_f32,
+            a2_gscale=ones_f32,
+            intermediate_cache13=dummy_c13,
+            intermediate_cache2=dummy_c2,
+            output=dummy_out,
+            launches=launches_fused,
+        )
+
+    noncontig_wts = torch.ones((10, 4), dtype=torch.float32).t()
+    assert not noncontig_wts.is_contiguous()
+    with pytest.raises(ValueError, match="contiguous topk_weights"):
+        prefill_a4.run_w4a16_a4_prefill(
+            dummy_x,
+            None,
+            noncontig_wts,
+            dummy_ids,
+            a1_gscale=ones_f32,
+            a2_gscale=ones_f32,
+            intermediate_cache13=dummy_c13,
+            intermediate_cache2=dummy_c2,
+            output=dummy_out,
+            launches=launches_fused,
+        )
+
+    # 2-byte-aligned output must fail closed.
+    out_buf = torch.empty((4 * 2560 + 8,), dtype=torch.bfloat16)
+    out_2b = out_buf[1 : 1 + 4 * 2560].view(4, 2560)
+    assert out_2b.data_ptr() % 4 == 2
+    with pytest.raises(ValueError, match="4-byte-aligned"):
+        prefill_a4.run_w4a16_a4_prefill(
+            dummy_x,
+            None,
+            good_wts,
+            dummy_ids,
+            a1_gscale=ones_f32,
+            a2_gscale=ones_f32,
+            intermediate_cache13=dummy_c13,
+            intermediate_cache2=dummy_c2,
+            output=out_2b,
+            launches=launches_fused,
+        )
+
+    # Aliasing output with intermediate_cache2 or topk_weights must fail closed.
+    alias_c2_out = dummy_c2.view(torch.bfloat16).view(4, 2560)
+    with pytest.raises(ValueError, match="intermediate_cache2"):
+        prefill_a4.run_w4a16_a4_prefill(
+            dummy_x,
+            None,
+            good_wts,
+            dummy_ids,
+            a1_gscale=ones_f32,
+            a2_gscale=ones_f32,
+            intermediate_cache13=dummy_c13,
+            intermediate_cache2=dummy_c2,
+            output=alias_c2_out,
+            launches=launches_fused,
+        )
+
+    alias_wts = dummy_out.view(-1)[: 4 * 10 * 2].view(torch.float32).view(4, 10)
+    with pytest.raises(ValueError, match="topk_weights"):
+        prefill_a4.run_w4a16_a4_prefill(
+            dummy_x,
+            None,
+            alias_wts,
+            dummy_ids,
+            a1_gscale=ones_f32,
+            a2_gscale=ones_f32,
+            intermediate_cache13=dummy_c13,
+            intermediate_cache2=dummy_c2,
+            output=dummy_out,
+            launches=launches_fused,
+        )
+
+    # tokens == 0 returns output early cleanly.
+    empty_x = torch.empty((0, 2560), dtype=torch.bfloat16)
+    empty_ids = torch.empty((0, 10), dtype=torch.int32)
+    empty_wts = torch.empty((0, 10), dtype=torch.float32)
+    empty_out = torch.empty((0, 2560), dtype=torch.bfloat16)
+    res = prefill_a4.run_w4a16_a4_prefill(
+        empty_x,
+        None,
+        empty_wts,
+        empty_ids,
+        a1_gscale=ones_f32,
+        a2_gscale=ones_f32,
+        intermediate_cache13=dummy_c13,
+        intermediate_cache2=dummy_c2,
+        output=empty_out,
+        launches=launches_fused,
+    )
+    assert res is empty_out
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
