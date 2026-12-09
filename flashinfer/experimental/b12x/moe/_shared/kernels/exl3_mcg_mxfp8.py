@@ -203,7 +203,6 @@ class Exl3McgMxfp8Launches:
     broadcast_svh: bool
     ids_dtype: torch.dtype
     tile_m: int = EXL3_MCG_MXFP8_TILE_M
-    mac: int = 48
     reserve_sms: int = 0
     fast_math: bool = False
 
@@ -470,9 +469,6 @@ def compile_exl3_mcg_mxfp8_prefill(
             if target_device.type == "cuda"
             else current_cuda_stream()
         )
-        mac = effective_cooperative_sms(
-            target_device, reserve_sms=int(reserve_sms), stream=compile_stream
-        )
         E, K, n = int(num_experts), int(hidden_size), int(intermediate_size)
         w1_n = 2 * n
         ids_cutlass = cutlass.Int32 if ids_dtype == torch.int32 else cutlass.Int64
@@ -615,7 +611,6 @@ def compile_exl3_mcg_mxfp8_prefill(
         broadcast_svh=bool(broadcast_svh),
         ids_dtype=ids_dtype,
         tile_m=int(tile_m),
-        mac=mac,
         reserve_sms=int(reserve_sms),
         fast_math=bool(fast_math),
     )
@@ -771,6 +766,27 @@ def run_exl3_mcg_mxfp8_prefill(
         raise ValueError(
             f"EXL3 MCG MXFP8 w2 payload has {w2_flat.numel()} i32 words, "
             f"expected {expected_w2_u32} for fc2_bits={launches.fc2_bits}"
+        )
+    if int(gate_suh.numel()) != launches.hidden_size:
+        raise ValueError(
+            f"EXL3 MCG MXFP8 gate_suh has {gate_suh.numel()} elements, "
+            f"expected {launches.hidden_size}"
+        )
+    expected_down_svh = (
+        launches.hidden_size
+        if launches.broadcast_svh
+        else launches.num_experts * launches.hidden_size
+    )
+    if int(down_svh.numel()) != expected_down_svh:
+        raise ValueError(
+            f"EXL3 MCG MXFP8 down_svh has {down_svh.numel()} elements, "
+            f"expected {expected_down_svh} (broadcast_svh={launches.broadcast_svh})"
+        )
+    expected_inter_rot = launches.num_experts * 3 * launches.intermediate_size
+    if int(intermediate_rotations.numel()) != expected_inter_rot:
+        raise ValueError(
+            f"EXL3 MCG MXFP8 intermediate_rotations has {intermediate_rotations.numel()} elements, "
+            f"expected {expected_inter_rot}"
         )
     cu_stream, torch_stream = _resolve_stream(stream, x.device)
     active_mac = effective_cooperative_sms(

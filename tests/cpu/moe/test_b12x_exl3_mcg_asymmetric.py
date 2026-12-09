@@ -234,6 +234,7 @@ def test_query_propagates_trellis_programs_and_lower_caps_w4a16_cap_guard(
         3,
         "mcg",
         shared_plan._impl.trellis_tile_config,
+        "uniform",
     )
     cfg = MoeDecodeConfig(
         backend="w4a16",
@@ -814,7 +815,6 @@ def test_exl3_mcg_mxfp8_bind_validation_and_w4a16_fallback_across_255_256() -> N
         activation="situ",
         broadcast_svh=True,
         ids_dtype=torch.int32,
-        mac=16,
         reserve_sms=0,
     )
     scratch_plan = replace(
@@ -1130,7 +1130,6 @@ def test_exl3_mcg_mxfp8_respects_green_context_sm_partition_explicit_stream_and_
         activation="situ",
         broadcast_svh=True,
         ids_dtype=torch.int32,
-        mac=48,  # compiled on full 48-SM device
         reserve_sms=4,
     )
     w13_u32 = E * 2 * (H // 16) * (I // 16) * 8 * 2
@@ -1142,7 +1141,7 @@ def test_exl3_mcg_mxfp8_respects_green_context_sm_partition_explicit_stream_and_
         w13_flat=torch.zeros(w13_u32, dtype=torch.int32),
         w2_flat=torch.zeros(w2_u32, dtype=torch.int32),
         gate_suh=torch.zeros(H, dtype=torch.float16),
-        intermediate_rotations=torch.zeros(16, dtype=torch.float16),
+        intermediate_rotations=torch.zeros((E, 3 * I), dtype=torch.float16),
         down_svh=torch.zeros(H, dtype=torch.float16),
         topk_ids=torch.zeros(M * top_k, dtype=torch.int32),
         topk_weights=torch.ones(M * top_k, dtype=torch.float32),
@@ -1385,6 +1384,141 @@ def test_exl3_mcg_round2_blockers_and_should_fixes(
             FrozenMapping({}),
         )
         assert q.controls["exl3_mcg_mxfp8_cap_w4a16"] is False
+        assert q.controls["trellis_programs"][4] == "per_expert_projection"
+        assert q.controls["exl3_mcg_mxfp8_active"] is False
+        dev = DeviceIdentity("nvidia", (12, 1), 48, "NVIDIA GB10")
+        eligible = TUNING.eligible_plan(q, dev)
+        assert len(eligible.candidates) >= 1
+        assert all(
+            cfg.w4a16_tile_config is None and cfg.w4a16_pipeline_stages is None
+            for _params, cfg in eligible.candidates
+        )
+        with pytest.raises(ValueError, match="projection-mixed"):
+            TUNING.materialize(
+                q,
+                dev,
+                {
+                    **eligible.candidates[0][0].to_dict(),
+                    "w4a16_tile_config": (64, 256, 64, 256),
+                    "w4a16_block_size_m": 64,
+                    "w4a16_pipeline_stages": 3,
+                },
+            )
+
+    # Round-3 Should-Fix: skip W4A16 tile/block/stage search at M >= 256 when exl3_mcg_mxfp8
+    # owns prefill execution, while preserving search at M < 256, when disabled, or with
+    # per-expert gate_suh.
+    dev_gb10 = DeviceIdentity("nvidia", (12, 1), 48, "NVIDIA GB10")
+    shared_suh = torch.ones(H, dtype=torch.float16)
+    per_expert_suh = torch.ones((E, H), dtype=torch.float16)
+    uni_plan = moe.plan_weights(
+        source=moe.TrellisSource(config=_make_mcg_config(), uniform_bits=2, fc2_uniform_bits=3),
+        activation=moe.ActivationSpec(mode="a16", nonlinearity="situ", io_dtype=torch.bfloat16),
+        geometry=moe.MoEGeometry(num_experts=E, hidden_size=H, intermediate_size=I),
+    )
+
+    def _make_uni_experts(gate_suh_tensor, up_suh_tensor):
+        rep = SimpleNamespace(
+            gate_suh=gate_suh_tensor,
+            up_suh=up_suh_tensor,
+            trellis=SimpleNamespace(shared_gate_up_suh=gate_suh_tensor.numel() == H),
+        )
+        return SimpleNamespace(
+            plan=uni_plan,
+            _impl=SimpleNamespace(
+                representation_for=lambda _mode: rep,
+                can_share_input=lambda **_kw: False,
+            ),
+            num_experts=E,
+            hidden_size=H,
+            intermediate_size=I,
+            device=torch.device("cpu"),
+        )
+
+    uni_shared = _make_uni_experts(shared_suh, shared_suh)
+    uni_per_expert = _make_uni_experts(per_expert_suh, per_expert_suh)
+
+    q_m256_on = _query(
+        uni_shared,  # type: ignore[arg-type]
+        ExecutionCapacity(max_tokens=2048, top_k=top_k),
+        256,
+        RoutingSpec(),
+        FrozenMapping({"exl3_mcg_mxfp8_prefill": True}),
+        FrozenMapping({}),
+    )
+    assert q_m256_on.controls["exl3_mcg_mxfp8_active"] is True
+    assert all(
+        cfg.w4a16_tile_config is None and cfg.w4a16_pipeline_stages is None
+        for _params, cfg in TUNING.eligible_plan(q_m256_on, dev_gb10).candidates
+    )
+
+    for label, exp_obj, tok, ctrl in (
+        ("m255", uni_shared, 255, {"exl3_mcg_mxfp8_prefill": True}),
+        ("disabled", uni_shared, 256, {"exl3_mcg_mxfp8_prefill": False}),
+        ("per_expert_suh", uni_per_expert, 256, {"exl3_mcg_mxfp8_prefill": True}),
+    ):
+        q_w4a16 = _query(
+            exp_obj,  # type: ignore[arg-type]
+            ExecutionCapacity(max_tokens=2048, top_k=top_k),
+            tok,
+            RoutingSpec(),
+            FrozenMapping(ctrl),
+            FrozenMapping({}),
+        )
+        assert q_w4a16.controls["exl3_mcg_mxfp8_active"] is False, label
+        assert any(
+            cfg.w4a16_tile_config is not None
+            for _params, cfg in TUNING.eligible_plan(q_w4a16, dev_gb10).candidates
+        ), label
+
+    # Round-3 Nit: direct run_exl3_mcg_mxfp8_prefill validates gate_suh, down_svh,
+    # and intermediate_rotations element counts before make_ptr.
+    valid_w13 = torch.zeros(E * 2 * (H // 16) * (I // 16) * 8 * 3, dtype=torch.int32)
+    valid_w2 = torch.zeros(E * (I // 16) * (H // 16) * 8 * 4, dtype=torch.int32)
+    valid_inter = torch.zeros((E, 3 * I), dtype=torch.float16)
+    valid_svh = torch.zeros(H, dtype=torch.float16)
+    with pytest.raises(ValueError, match="gate_suh"):
+        mxfp8_mod.run_exl3_mcg_mxfp8_prefill(
+            launches_3_4,
+            bufs,
+            x=torch.zeros((M, H), dtype=torch.bfloat16),
+            w13_flat=valid_w13,
+            w2_flat=valid_w2,
+            gate_suh=torch.zeros(H // 2, dtype=torch.float16),
+            intermediate_rotations=valid_inter,
+            down_svh=valid_svh,
+            topk_ids=torch.zeros(M * top_k, dtype=torch.int32),
+            topk_weights=torch.ones(M * top_k, dtype=torch.float32),
+            output=torch.zeros((M, H), dtype=torch.bfloat16),
+        )
+    with pytest.raises(ValueError, match="down_svh"):
+        mxfp8_mod.run_exl3_mcg_mxfp8_prefill(
+            launches_3_4,
+            bufs,
+            x=torch.zeros((M, H), dtype=torch.bfloat16),
+            w13_flat=valid_w13,
+            w2_flat=valid_w2,
+            gate_suh=shared_suh,
+            intermediate_rotations=valid_inter,
+            down_svh=torch.zeros(H // 2, dtype=torch.float16),
+            topk_ids=torch.zeros(M * top_k, dtype=torch.int32),
+            topk_weights=torch.ones(M * top_k, dtype=torch.float32),
+            output=torch.zeros((M, H), dtype=torch.bfloat16),
+        )
+    with pytest.raises(ValueError, match="intermediate_rotations"):
+        mxfp8_mod.run_exl3_mcg_mxfp8_prefill(
+            launches_3_4,
+            bufs,
+            x=torch.zeros((M, H), dtype=torch.bfloat16),
+            w13_flat=valid_w13,
+            w2_flat=valid_w2,
+            gate_suh=shared_suh,
+            intermediate_rotations=torch.zeros((E, I), dtype=torch.float16),
+            down_svh=valid_svh,
+            topk_ids=torch.zeros(M * top_k, dtype=torch.int32),
+            topk_weights=torch.ones(M * top_k, dtype=torch.float32),
+            output=torch.zeros((M, H), dtype=torch.bfloat16),
+        )
 
     # Blocker 3: _resolve_stream resolves implicit stream on target device & rejects cross-device explicit stream.
     seen_stream_devices: list[torch.device] = []

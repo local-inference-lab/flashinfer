@@ -316,6 +316,16 @@ def _validate_w4a16_launch(query, config):
         return
     is_block_codec = query.source_format in BLOCK_CODECS
     is_trellis = query.source_format == "b12x_trellis"
+    trellis_prog = query.controls.get("trellis_programs")
+    if (
+        is_trellis
+        and isinstance(trellis_prog, tuple)
+        and len(trellis_prog) >= 5
+        and trellis_prog[4] == "per_expert_projection"
+    ):
+        raise ValueError(
+            "W4A16 tile/pipeline tuning is not supported for projection-mixed Trellis plans"
+        )
     if config.backend != "w4a16" or not (
         is_block_codec
         or is_trellis
@@ -361,7 +371,6 @@ def _validate_w4a16_launch(query, config):
         _DEFAULT_MAX_SHARED_MEM,
     )
 
-    trellis_prog = query.controls.get("trellis_programs")
     trellis_weight_bits = (
         max(4, int(trellis_prog[0] or 3), int(trellis_prog[1] or 3))
         if is_trellis and isinstance(trellis_prog, tuple) and len(trellis_prog) >= 2
@@ -1211,7 +1220,15 @@ def _launch_parameter_space(query, device):
             and tp[2] == "lut_e4m3"
             and 2 in (tp[0], tp[1] if tp[1] is not None else tp[0])
         )
-        if not is_roofline_2b:
+        is_projection_mixed = (
+            isinstance(tp, tuple)
+            and len(tp) >= 5
+            and tp[4] == "per_expert_projection"
+        )
+        mcg_mxfp8_owns_prefill = bool(
+            query.controls.get("exl3_mcg_mxfp8_active", False)
+        )
+        if not is_roofline_2b and not is_projection_mixed and not mcg_mxfp8_owns_prefill:
             tiles = tuple(
                 t
                 for t in (

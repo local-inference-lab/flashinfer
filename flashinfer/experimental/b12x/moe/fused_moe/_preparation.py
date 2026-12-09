@@ -275,43 +275,78 @@ def _query(
     has_dynamic = any(mode != "w4a16" for mode in quant_modes)
     query_controls = controls
     if plan.source_format == "b12x_trellis":
+        from b12x.moe._shared.kernels.exl3_mcg_mxfp8 import exl3_mcg_mxfp8_eligible
+
         _cap_requested = bool(controls.get("exl3_mcg_mxfp8_cap_w4a16", False))
-        _prepared_shared_suh = False
-        if _cap_requested:
-            _prep_w4a16 = (
-                experts._impl.representation_for("w4a16")
-                if hasattr(experts._impl, "representation_for")
-                else None
-            )
-            _gate_suh = getattr(_prep_w4a16, "gate_suh", None)
-            _up_suh = getattr(_prep_w4a16, "up_suh", None)
-            _prepared_shared_suh = bool(
-                _prep_w4a16 is not None
-                and _gate_suh is not None
-                and _up_suh is not None
-                and _gate_suh.numel() == experts.hidden_size
-                and (
-                    _up_suh.data_ptr() == _gate_suh.data_ptr()
-                    or bool(
-                        getattr(
-                            getattr(_prep_w4a16, "trellis", None),
-                            "shared_gate_up_suh",
-                            False,
-                        )
+        _prep_w4a16 = (
+            experts._impl.representation_for("w4a16")
+            if hasattr(experts._impl, "representation_for")
+            else None
+        )
+        _gate_suh = getattr(_prep_w4a16, "gate_suh", None)
+        _up_suh = getattr(_prep_w4a16, "up_suh", None)
+        _prepared_shared_suh = bool(
+            _prep_w4a16 is not None
+            and _gate_suh is not None
+            and _up_suh is not None
+            and _gate_suh.numel() == experts.hidden_size
+            and (
+                _up_suh.data_ptr() == _gate_suh.data_ptr()
+                or bool(
+                    getattr(
+                        getattr(_prep_w4a16, "trellis", None),
+                        "shared_gate_up_suh",
+                        False,
                     )
                 )
             )
+        )
+        _route_experts_match = (
+            capacity.route_num_experts is None
+            or capacity.route_num_experts == 0
+            or capacity.route_num_experts == experts.num_experts
+        )
+        _mcg_mxfp8_active = bool(
+            _route_experts_match
+            and exl3_mcg_mxfp8_eligible(
+                quant_mode="w4a16"
+                if (quant_mode == "w4a16" or "w4a16" in quant_modes)
+                else quant_mode,
+                full_rotation=plan.w4a16_weight_layout in (None, "trellis_t256"),
+                trellis_codebook=plan.trellis_codebook,
+                intermediate_hadamard=bool(plan.intermediate_hadamard),
+                projection_mixed_trellis=(
+                    plan.trellis_rate_granularity == "per_expert_projection"
+                ),
+                trellis_pair_kinds=plan.trellis_pair_kinds,
+                trellis_bits=plan.trellis_bits,
+                fc2_trellis_bits=plan.fc2_trellis_bits,
+                activation=plan.activation,
+                hidden_size=experts.hidden_size,
+                intermediate_size=experts.intermediate_size,
+                capacity_tokens=tokens,
+                raw_routes=capacity.output_layout == "routes",
+                apply_router_weight_on_input=bool(routing.apply_router_weight_on_input),
+                collect_activation_amax=bool(routing.collect_activation_amax),
+                deterministic_output=bool(deterministic_output),
+                dtype=experts.plan.activation.io_dtype,
+                enabled=bool(controls.get("exl3_mcg_mxfp8_prefill", False))
+                and _prepared_shared_suh,
+            )
+        )
         query_controls = FrozenMapping(
             {
                 **controls.to_dict(),
                 "exl3_mcg_mxfp8_cap_w4a16": bool(
                     _cap_requested and _prepared_shared_suh
                 ),
+                "exl3_mcg_mxfp8_active": _mcg_mxfp8_active,
                 "trellis_programs": (
                     plan.trellis_bits,
                     plan.fc2_trellis_bits,
                     plan.trellis_codebook,
                     plan.trellis_tile_config,
+                    plan.trellis_rate_granularity,
                 ),
             }
         )

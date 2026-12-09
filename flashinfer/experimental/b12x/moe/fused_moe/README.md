@@ -339,3 +339,18 @@ PYTHONPATH="$PWD:$PWD/flashinfer/experimental/b12x/_compat" \
   tests/experimental/b12x/moe/test_trellismx_p8_runtime.py \
   tests/experimental/b12x/moe/test_trellismx_source.py -v
 ```
+
+# EXL3 MCG MXFP8 large-M prefill
+
+Uniform or asymmetric (`fc1_bits`, `fc2_bits` in `{2, 3, 4}`) full-rotation
+EXL3 MCG weights with shared per-layer `gate_suh` (`[H]`) can reuse canonical
+W4A16 weight storage for native SM120/SM121 MXFP8 prefill at `M >= 256` tokens
+while keeping W4A16 decode for `M < 256`:
+
+- `B12X_EXL3_MCG_MXFP8_PREFILL` (default `1`, set `0` to disable): enables the
+  `M >= 256` MXFP8 prefill path; snapshotted into preparation controls during
+  `PreparationSession` tuning.
+- `B12X_EXL3_MCG_MXFP8_CAP_W4A16` (default `0`, set `1` to enable): opt-in
+  scratch reduction capping the W4A16 fallback arena at `255` tokens when
+  EXL3 MCG MXFP8 handles `M >= 256` (requires caller-owned BF16 output,
+  unmapped routing, and no `activation_amax` at `M >= 256`).

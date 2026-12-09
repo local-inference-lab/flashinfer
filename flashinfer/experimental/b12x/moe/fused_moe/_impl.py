@@ -1003,6 +1003,16 @@ class TPMoEScratchCaps:
                     f"exl3_prefill_mode must be 'w2a16' or 'mxfp8', got {mode!r}"
                 )
             object.__setattr__(self, "exl3_prefill_mode", mode)
+        if self.exl3_mcg_mxfp8_prefill is None:
+            from b12x.moe._shared.kernels.exl3_mcg_mxfp8 import exl3_mcg_mxfp8_enabled
+
+            object.__setattr__(
+                self, "exl3_mcg_mxfp8_prefill", exl3_mcg_mxfp8_enabled()
+            )
+        else:
+            object.__setattr__(
+                self, "exl3_mcg_mxfp8_prefill", bool(self.exl3_mcg_mxfp8_prefill)
+            )
         object.__setattr__(self, "frozen", bool(self.frozen))
 
     @property
@@ -1196,9 +1206,11 @@ class TPMoEScratchPlan:
         # (volatile_launch_state=True on the reconstructed workspaces below). This
         # keeps bind allocation-free / CUDA-graph-capturable, matching the
         # compressed-MLA views-container discipline.
+        from b12x.moe._shared.kernels.exl3_mcg_mxfp8 import EXL3_MCG_MXFP8_MIN_TOKENS
+
         if (
             self._exl3_mcg_mxfp8_launches
-            and int(a.shape[0]) >= 256
+            and int(a.shape[0]) >= EXL3_MCG_MXFP8_MIN_TOKENS
             and self.caps.exl3_mcg_mxfp8_cap_w4a16
             and (
                 route_expert_map is not None
@@ -1209,14 +1221,14 @@ class TPMoEScratchPlan:
             )
         ):
             raise ValueError(
-                "exl3_mcg_mxfp8_cap_w4a16=True caps W4A16 fallback at 255 tokens and "
+                f"exl3_mcg_mxfp8_cap_w4a16=True caps W4A16 fallback at {EXL3_MCG_MXFP8_MIN_TOKENS - 1} tokens and "
                 "requires a caller-owned bfloat16 output tensor with unmapped routing "
-                "and no activation_amax for M >= 256; disable exl3_mcg_mxfp8_cap_w4a16 "
+                f"and no activation_amax for M >= {EXL3_MCG_MXFP8_MIN_TOKENS}; disable exl3_mcg_mxfp8_cap_w4a16 "
                 "to retain full W4A16 fallback capacity"
             )
         if (
             self._exl3_mcg_mxfp8_launches
-            and int(a.shape[0]) >= 256
+            and int(a.shape[0]) >= EXL3_MCG_MXFP8_MIN_TOKENS
             and route_expert_map is None
             and output_expert_map is None
             and activation_amax is None
@@ -11324,20 +11336,23 @@ def plan_tp_moe_scratch(
         activation=launch_plan.activation,
         full_capacity_tokens=full_capacity_tokens,
     )
+    from b12x.moe._shared.kernels.exl3_mcg_mxfp8 import EXL3_MCG_MXFP8_MIN_TOKENS
+
+    _w4a16_cap_max_tokens = EXL3_MCG_MXFP8_MIN_TOKENS - 1
     if (
         mcg_prefill_eligible
-        and full_capacity_tokens >= 256
+        and full_capacity_tokens >= EXL3_MCG_MXFP8_MIN_TOKENS
         and caps.exl3_mcg_mxfp8_cap_w4a16
         and caps.weight_plan.trellis_shared_input_scales
     ):
         capped_counts = (
-            tuple(min(int(c), 255) for c in caps.core_token_counts)
+            tuple(min(int(c), _w4a16_cap_max_tokens) for c in caps.core_token_counts)
             if caps.core_token_counts is not None
             else None
         )
         w4a16_caps = replace(
             caps,
-            max_tokens=min(int(caps.max_tokens), 255),
+            max_tokens=min(int(caps.max_tokens), _w4a16_cap_max_tokens),
             core_token_counts=capped_counts,
         )
         (
