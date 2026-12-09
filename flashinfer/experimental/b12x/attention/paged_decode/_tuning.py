@@ -159,7 +159,7 @@ def _split_budget(query: PagedDecodeQuery, head_splits: int) -> int:
         query.num_kv_heads,
         query.sm_count,
         MAX_SPLITS,
-        head_splits=head_splits if query.head_dim_vo == 256 else 1,
+        head_splits=head_splits,
     )
 
 
@@ -182,6 +182,19 @@ def default_config(query: PagedDecodeQuery, device=None) -> PagedDecodeConfig:
         query.window_left >= 1024 and query.max_batch * query.num_kv_heads <= 8
     ):
         split, hs = True, 1
+        # For high-row-count FP8 full-context decode/verify (e.g. speculative M>=4
+        # with wide GQA), slicing the query group into <=32 packed rows per CTA
+        # increases consumer key-group parallelism and shrinks split partials
+        # while staying in one SM wave when enough splits remain.
+        if query.kv_dtype == "float8_e4m3fn" and query.head_dim_vo <= 128:
+            for cand in hs_choices:
+                if cand > 4:
+                    break
+                rows = (query.group_size // cand) * query.max_q_per_req
+                if _split_budget(query, cand) >= 4:
+                    hs = cand
+                    if rows <= 32:
+                        break
     else:
         split, hs = False, 4
     if hs not in hs_choices:
@@ -250,7 +263,7 @@ def _parameters(query, device):
 def _materialize(query, device, choice):
     base = default_config(query, device)
     config = {**base.to_dict(), **dict(choice)}
-    if query.head_dim_vo == 256 and config["split_kv"]:
+    if config["split_kv"]:
         config["max_splits"] = _split_budget(query, config["head_splits"])
     return PagedDecodeConfig(**config)
 

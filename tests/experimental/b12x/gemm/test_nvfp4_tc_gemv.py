@@ -217,6 +217,8 @@ def test_nvfp4_tc_gemv_parity_rows_and_splits(m, tile_n, split_k):
         (1, 38720, 4096),
         (8, 38720, 4096),
         (16, 2048, 2560),
+        (8, 4096, 1344),
+        (16, 1024, 1344),
         (4, 5120, 5120),
         (13, 136, 192),
         (3, 40, 64),
@@ -453,3 +455,41 @@ def test_nvfp4_tc_gemv_swiglu_bf16():
     ) as (_, plan):
         blockscaled.mm(source, weight, out=out, workspace=ws, plan=plan)
         assert_close(out, expected)
+
+
+@pytest.mark.parametrize("tile_n", [16, 64])
+def test_nvfp4_tc_gemv_16byte_aligned_weight_fallback(tile_n):
+    """Verify 256-bit evict-first loads fall back cleanly to 2x128-bit when values is 16B aligned."""
+    require_b12x()
+    torch.manual_seed(8813 + tile_n)
+    m, n, k = 24, 256, 1024
+    weight, decoded, _ = make_weight("nvfp4", n, k)
+    raw_bytes = weight.values.numel()
+    storage = torch.empty(raw_bytes + 32, device="cuda", dtype=torch.uint8)
+    offset = 16 if (storage.data_ptr() % 32 == 0) else 0
+    shifted = storage[offset : offset + raw_bytes].view(n, k // 2)
+    assert shifted.data_ptr() % 32 == 16
+    shifted.copy_(weight.values)
+    shifted_weight = blockscaled.pack_weight(
+        shifted,
+        weight.scale_mma,
+        recipe="nvfp4",
+        global_scale=weight.global_scale,
+        global_scale_kind=weight.global_scale_kind,
+    )
+    source = torch.randn(m, k, device="cuda", dtype=torch.bfloat16) * 0.25
+    expected = source.float() @ decoded.T
+    cfg = BlockscaledConfig(
+        mode="a16",
+        tile_m=16,
+        tile_n=tile_n,
+        tile_k=64,
+        split_k=1,
+        mma_warps=4,
+        a16_backend="tc_gemv",
+    )
+    with prepared_execution(
+        source, shifted_weight, activation_mode="a16", expected_m=m, config=cfg
+    ) as (_, plan):
+        actual = blockscaled.mm(source, shifted_weight, plan=plan)
+        assert_close(actual, expected)

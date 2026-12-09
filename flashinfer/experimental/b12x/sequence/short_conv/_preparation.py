@@ -3,9 +3,15 @@
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
+import cutlass
+import cutlass.cute as cute
 import torch
 import triton
+from b12x._lib.compile_plan import attach_programs, load_programs
 from b12x._lib.compile_pool import CompileJob
+from b12x._lib.compiler import KernelCompileSpec, compile as b12x_compile, run_compiled
+from b12x._lib.utils.device import current_cuda_stream
+from b12x._lib.utils.pointers import make_ptr
 from b12x._lib.program_cache import program_cache
 from b12x._lib.scratch import scratch_buffer_spec, scratch_tensor
 from b12x._lib.scratch_layout import (
@@ -107,6 +113,46 @@ def _speculative_args(q):
     )
 
 
+_CUTE_SPEC_ID = "sequence.short_conv.speculative_decode"
+_CUTE_SPEC_VERSION = 3
+
+
+def _cute_spec_block_c(q: ShortConvQuery) -> int:
+    return 32
+
+
+def _uses_cute_speculative(q: ShortConvQuery) -> bool:
+    return (
+        q.mode == "decode"
+        and q.max_speculative_tokens > 0
+        and q.max_tokens > 0
+        and q.state_capacity * _cute_spec_block_c(q) * 2 <= 48 * 1024
+    )
+
+
+def _cute_spec_ptr_specs(q: ShortConvQuery):
+    align_map = dict(zip(OPERANDS, q.input_alignments))
+    w_type = cutlass.Float32 if q.weight_dtype == "float32" else cutlass.BFloat16
+    b_type = cutlass.Float32 if q.bias_dtype == "float32" else cutlass.BFloat16
+    return (
+        ("x", cutlass.BFloat16, align_map["x"]),
+        ("conv_weight", w_type, align_map["conv_weight"]),
+        ("query_start_loc", cutlass.Int32, align_map["query_start_loc"]),
+        ("state_slot_ids", cutlass.Int64, align_map["state_slot_ids"]),
+        ("state_is_fresh", cutlass.Uint8, 1),
+        ("num_accepted_tokens", cutlass.Int32, align_map["num_accepted_tokens"]),
+        ("num_seqs", cutlass.Int32, align_map["num_seqs"]),
+        ("num_tokens", cutlass.Int32, align_map["num_tokens"]),
+        ("conv_state", cutlass.BFloat16, align_map["conv_state"]),
+        ("out", cutlass.BFloat16, align_map["out"]),
+        (
+            "conv_bias",
+            b_type,
+            align_map["conv_bias"] if q.bias_dtype is not None else 16,
+        ),
+    )
+
+
 def _token_block(q) -> int:
     """Tokens per convolution program: tiles amortize row loads in prefill."""
     return 32 if q.max_tokens >= 256 else 1
@@ -139,6 +185,61 @@ def compile_pipeline(payload, ordinal):
     channel_grid = triton.cdiv(q.channels, 128)
     token_tiles = triton.cdiv(q.max_tokens, _token_block(q))
     with torch.cuda.device(ordinal):
+        if _uses_cute_speculative(q):
+            from ._cute_kernel import SpeculativeDecodeShortConvKernel
+
+            align_map = dict(zip(OPERANDS, q.input_alignments))
+            block_c = _cute_spec_block_c(q)
+            kernel = SpeculativeDecodeShortConvKernel(
+                channels=q.channels,
+                kernel_size=q.kernel_size,
+                dilation=q.dilation,
+                state_length=q.state_length,
+                state_capacity=q.state_capacity,
+                stride_state_slot=q.state_strides[0],
+                max_speculative=q.max_speculative_tokens,
+                input_row_stride=q.input_row_stride,
+                max_seqs=q.max_seqs,
+                max_tokens=q.max_tokens,
+                round_before_silu=q.round_before_silu,
+                weight_is_fp32=q.weight_dtype == "float32",
+                has_bias=q.bias_dtype is not None,
+                bias_is_fp32=q.bias_dtype == "float32",
+                state_align16=align_map["conv_state"] >= 16,
+                w_align16=align_map["conv_weight"] >= 16,
+                qsl_align8=align_map["query_start_loc"] >= 8,
+                block_c=block_c,
+            )
+            fake_ptrs = tuple(
+                make_ptr(dt, 16, cute.AddressSpace.gmem, assumed_align=align)
+                for _, dt, align in _cute_spec_ptr_specs(q)
+            )
+            key = (
+                q.channels,
+                q.kernel_size,
+                q.dilation,
+                q.state_strides[0],
+                q.max_speculative_tokens,
+                q.input_row_stride,
+                q.max_seqs,
+                q.max_tokens,
+                q.round_before_silu,
+                q.weight_dtype,
+                q.bias_dtype,
+                align_map["conv_state"] >= 16,
+                align_map["conv_weight"] >= 16,
+                align_map["query_start_loc"] >= 8,
+                block_c,
+            )
+            compiled = b12x_compile(
+                kernel,
+                *fake_ptrs,
+                current_cuda_stream(),
+                compile_spec=KernelCompileSpec.from_key(
+                    _CUTE_SPEC_ID, _CUTE_SPEC_VERSION, key
+                ),
+            )
+            return (compiled,)
         if q.mode == "decode" and q.max_speculative_tokens > 0:
             return (
                 kernels._speculative_decode_short_conv_kernel.warmup(
@@ -485,6 +586,31 @@ class PreparedShortConv:
         q, p = self.query, self.programs
         channels = triton.cdiv(q.channels, 128)
         with torch.cuda.device(self.device):
+            if _uses_cute_speculative(q):
+                tensor_map = {
+                    "x": x,
+                    "conv_weight": conv_weight,
+                    "query_start_loc": query_start_loc,
+                    "state_slot_ids": state_slot_ids,
+                    "state_is_fresh": state_is_fresh,
+                    "num_accepted_tokens": num_accepted_tokens,
+                    "num_seqs": num_seqs,
+                    "num_tokens": num_tokens,
+                    "conv_state": conv_state,
+                    "out": out,
+                    "conv_bias": x if conv_bias is None else conv_bias,
+                }
+                ptrs = tuple(
+                    make_ptr(
+                        dt,
+                        tensor_map[name].data_ptr(),
+                        cute.AddressSpace.gmem,
+                        assumed_align=align,
+                    )
+                    for name, dt, align in _cute_spec_ptr_specs(q)
+                )
+                run_compiled(p[0], (*ptrs, current_cuda_stream()))
+                return
             if q.mode == "decode" and q.max_speculative_tokens > 0:
                 p[0][(q.max_seqs + 1, channels, 1)](
                     x,
@@ -635,10 +761,19 @@ def make_plan(caps, *, invocation=None, override=None):
         return MemoryRequirements(scratch=(spec,))
 
     def materialize(selection, detected):
+        programs = compile_pipeline(TUNING.encode_query(query), detected.ordinal)
+        if _uses_cute_speculative(query):
+            load_programs(programs)
+            state = PreparedShortConv(
+                query,
+                torch.device("cuda", detected.ordinal),
+                programs,
+            )
+            return attach_programs(state, *programs)
         return PreparedShortConv(
             query,
             torch.device("cuda", detected.ordinal),
-            compile_pipeline(TUNING.encode_query(query), detected.ordinal),
+            programs,
         )
 
     return Plan(

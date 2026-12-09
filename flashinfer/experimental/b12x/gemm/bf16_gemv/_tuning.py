@@ -276,7 +276,12 @@ def default_config(query, device):
 
 
 def _tc_split_k_candidates(query, device=None):
-    from ._tensor_core import TC_SMALL_K, TC_SPLIT_K_VALUES, tc_chunk_k
+    from ._tensor_core import (
+        TC_SMALL_K,
+        TC_SPLIT_K_VALUES,
+        tc_chunk_k,
+        tc_warp_contig_eligible,
+    )
 
     if query.in_features == TC_SMALL_K:
         return (1,)
@@ -286,8 +291,10 @@ def _tc_split_k_candidates(query, device=None):
     # Allow up to 3*SM CTAs (min 128) on <=64-SM GPUs so 32-block narrow-N shapes
     # (e.g., N=512, K=2048 on 48-SM GB10) can race 4-way split-K while sk=8/16 stay pruned.
     max_ctas = 1024 if sm_count is None or sm_count > 64 else max(128, 3 * sm_count)
-    cands = []
-    if n_blocks >= 32:
+    cands = (
+        [1] if tc_warp_contig_eligible(query.out_features, query.in_features) else []
+    )
+    if n_blocks >= 32 and 1 not in cands:
         cands.append(1)
     min_ctas = 16 if n_blocks < 8 else 32
     if n_blocks < 256:
@@ -484,6 +491,12 @@ def _parameters(query, device):
                     and min_dram_ctas > 0
                     and n_blocks * choice["split_k"] < min_dram_ctas
                 )
+                and not (
+                    choice["backend"] == "mixed_vector"
+                    and query.max_rows <= 8
+                    and weight_bytes >= (1 << 20)
+                    and choice["rows_per_tile"] < min(8, query.max_rows)
+                )
             ),
         ),
         autotune_effort=query.autotune_effort,
@@ -520,7 +533,7 @@ TUNING = TuningContract(
             when=FrozenMapping({"backend": "prefill"}),
         ),
     ),
-    candidate_contract_version=24,
+    candidate_contract_version=27,
     parameters=_parameters,
     materialize=lambda query, device, choice: GemvConfig(**dict(choice)),
 )
