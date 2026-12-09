@@ -2855,9 +2855,7 @@ def _sparse_mla_decode_grid_flat_launch(
     use_pdl = (
         bool(use_pdl_override)
         if use_pdl_override is not None
-        else sm120_consumer_pdl_enabled(
-            q_all.device, env_var="B12X_MLA_DECODE_PDL", default=True
-        )
+        else sm120_consumer_pdl_enabled(q_all.device, env_var="B12X_MLA_DECODE_PDL")
     )
     kernel = UnifiedDecodeKernel(
         traits,

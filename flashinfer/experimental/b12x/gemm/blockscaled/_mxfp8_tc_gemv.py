@@ -1379,9 +1379,7 @@ def compile_mxfp8_tc_gemv(
     use_dsmem: bool | None = None,
 ):
     resolved_pdl = (
-        sm120_consumer_pdl_enabled(
-            ordinal, env_var="B12X_MXFP8_TC_GEMV_PDL", default=True
-        )
+        sm120_consumer_pdl_enabled(ordinal, env_var="B12X_MXFP8_TC_GEMV_PDL")
         if use_pdl is None
         else bool(use_pdl)
     )
@@ -1626,9 +1624,7 @@ def compile_mxfp8_tc_gemv_rope(
     use_dsmem: bool | None = None,
 ):
     resolved_pdl = (
-        sm120_consumer_pdl_enabled(
-            ordinal, env_var="B12X_MXFP8_TC_GEMV_PDL", default=True
-        )
+        sm120_consumer_pdl_enabled(ordinal, env_var="B12X_MXFP8_TC_GEMV_PDL")
         if use_pdl is None
         else bool(use_pdl)
     )

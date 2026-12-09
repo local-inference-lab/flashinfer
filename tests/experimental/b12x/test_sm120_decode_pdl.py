@@ -341,31 +341,28 @@ def test_preparation_program_cache_isolates_pdl_env_toggles(
                 assert len(calls) == 2
 
                 # Verify global B12X_SM120_CONSUMER_PDL toggle also isolates entries.
-                # All promoted callers default ON, so single-op env_var=1 matches
-                # global PDL=1 while global PDL=0 differs from single-op env_var=0
-                # on multi-key context factories.
                 mp.delenv(env_var, raising=False)
-                mp.setenv("B12X_SM120_CONSUMER_PDL", "1")
-                entry_global_on = factory(*args)
-                assert entry_global_on is entry_on, (
-                    f"{label}: global B12X_SM120_CONSUMER_PDL=1 should match all-on entry"
-                )
                 mp.setenv("B12X_SM120_CONSUMER_PDL", "0")
                 entry_global_off = factory(*args)
-                assert entry_global_off is not entry_on, (
-                    f"{label}: global B12X_SM120_CONSUMER_PDL=0 served stale PDL=1 entry"
+                assert entry_global_off is entry_off, (
+                    f"{label}: global B12X_SM120_CONSUMER_PDL=0 should match all-off entry"
                 )
-                assert factory(*args) is entry_global_off
+                mp.setenv("B12X_SM120_CONSUMER_PDL", "1")
+                entry_global_on = factory(*args)
+                assert entry_global_on is not entry_off, (
+                    f"{label}: global B12X_SM120_CONSUMER_PDL=1 served stale PDL=0 entry"
+                )
+                assert factory(*args) is entry_global_on
                 if multi_key:
-                    assert entry_global_off is not entry_off, (
-                        f"{label}: global PDL=0 should be distinct from single-op PDL=0"
+                    assert entry_global_on is not entry_on, (
+                        f"{label}: global PDL=1 should be distinct from single-op PDL=1"
                     )
                     assert len(calls) == 3
                 else:
-                    assert entry_global_off is entry_off
+                    assert entry_global_on is entry_on
                     assert len(calls) == 2
 
-    # compile_fused_moe combines default-ON B12X_W4A8_COMPACT_PDL (default=True)
+    # compile_fused_moe combines opt-in B12X_W4A8_COMPACT_PDL (default=False)
     # with default-ON SM120 consumer PDL (default=True).
     moe_calls: list[object] = []
     moe_args = ({"q": 1}, {"c": 1}, {"w": 1}, (1, 1), 0)
@@ -378,26 +375,26 @@ def test_preparation_program_cache_isolates_pdl_env_toggles(
         with PreparationProgramCache().activate():
             entry_default = compile_fused_moe(*moe_args)
             assert compile_fused_moe(*moe_args) is entry_default
-            mp.setenv("B12X_W4A8_COMPACT_PDL", "1")
+            mp.setenv("B12X_W4A8_COMPACT_PDL", "0")
             assert compile_fused_moe(*moe_args) is entry_default
             assert len(moe_calls) == 1
 
-            mp.setenv("B12X_W4A8_COMPACT_PDL", "0")
-            entry_compact_off = compile_fused_moe(*moe_args)
-            assert entry_compact_off is not entry_default
-            assert compile_fused_moe(*moe_args) is entry_compact_off
+            mp.setenv("B12X_W4A8_COMPACT_PDL", "1")
+            entry_compact_on = compile_fused_moe(*moe_args)
+            assert entry_compact_on is not entry_default
+            assert compile_fused_moe(*moe_args) is entry_compact_on
             assert len(moe_calls) == 2
 
             mp.delenv("B12X_W4A8_COMPACT_PDL", raising=False)
             mp.setenv("B12X_SM120_CONSUMER_PDL", "0")
             entry_global_off = compile_fused_moe(*moe_args)
             assert entry_global_off is not entry_default
-            assert entry_global_off is not entry_compact_off
+            assert entry_global_off is not entry_compact_on
             assert compile_fused_moe(*moe_args) is entry_global_off
             assert len(moe_calls) == 3
 
             mp.setenv("B12X_SM120_CONSUMER_PDL", "1")
-            assert compile_fused_moe(*moe_args) is entry_default
+            assert compile_fused_moe(*moe_args) is entry_compact_on
             mp.delenv("B12X_SM120_CONSUMER_PDL", raising=False)
             assert compile_fused_moe(*moe_args) is entry_default
             assert len(moe_calls) == 3

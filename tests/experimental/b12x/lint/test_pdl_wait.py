@@ -18,7 +18,9 @@ This stdlib-only AST check enforces across ``flashinfer/experimental/b12x``:
     ``griddepcontrol_launch_dependents`` before its PDL wait.
   - No CuTe-DSL or Triton PDL consumer kernel executes global stores before its
     PDL wait (outside an explicit allowlist of internal same-op disjoint-scratch
-    pipelines).
+    pipelines). Pre-wait global reads (such as immutable weight or parameter
+    prefetches) are intentionally allowed because static alias/mutability
+    analysis is out of scope for this AST check.
 """
 
 from __future__ import annotations
@@ -40,7 +42,7 @@ LAUNCH_DEP_CALL_NAMES = frozenset(
         "pdl_launch",
     }
 )
-GLOBAL_STORE_PREFIXES = ("st_global",)
+GLOBAL_STORE_PREFIXES = ("st_global", "_st_global")
 GLOBAL_STORE_CALL_NAMES = frozenset({"store", "atomic_add", "atomic_cas"})
 
 # Internal same-op pipelines where a preceding kernel is launched inside the
@@ -197,11 +199,15 @@ def _scan_stmts_before_wait(
     for st in stmts:
         if reached_wait:
             break
+        if isinstance(st, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            continue
         if not _stmt_has_wait(st):
             _record_non_wait_stmt(st)
             continue
 
-        if isinstance(st, ast.Expr):
+        if isinstance(
+            st, (ast.Expr, ast.Assign, ast.AugAssign, ast.AnnAssign, ast.Return)
+        ):
             reached_wait = True
             break
 
@@ -242,8 +248,25 @@ def _scan_stmts_before_wait(
                 break
             continue
 
-        reached_wait = True
-        break
+        if isinstance(st, ast.Try):
+            s1, l1, w1 = _scan_stmts_before_wait(st.body, param_names, methods)
+            early_stores.extend(s1)
+            early_launches.extend(l1)
+            if w1:
+                reached_wait = True
+                break
+            if st.finalbody:
+                s2, l2, w2 = _scan_stmts_before_wait(st.finalbody, param_names, methods)
+                early_stores.extend(s2)
+                early_launches.extend(l2)
+                if w2:
+                    reached_wait = True
+                    break
+            continue
+
+        # Leave `reached_wait` False on unmodelled statement types (e.g. Match)
+        # so subsequent statements are still checked.
+        continue
 
     return early_stores, early_launches, reached_wait
 
@@ -266,18 +289,76 @@ def _resolve_launched_kernel_name(
     return None
 
 
+def _collect_expr_names(expr: ast.AST) -> set[str]:
+    if isinstance(expr, ast.Name):
+        return {expr.id}
+    if isinstance(expr, ast.Attribute):
+        return {expr.attr}
+    if isinstance(expr, ast.IfExp):
+        return _collect_expr_names(expr.body) | _collect_expr_names(expr.orelse)
+    if isinstance(expr, (ast.Tuple, ast.List)):
+        names: set[str] = set()
+        for elt in expr.elts:
+            names |= _collect_expr_names(elt)
+        return names
+    return set()
+
+
+def _extract_triton_pdl_targets(tree: ast.AST) -> set[str]:
+    """Return kernel symbol names launched with ``launch_pdl != False``."""
+    targets: set[str] = set()
+    scopes: list[ast.AST] = [tree]
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            scopes.append(node)
+
+    for scope in scopes:
+        assigns: dict[str, set[str]] = {}
+        for node in ast.walk(scope):
+            if isinstance(node, ast.Assign):
+                rhs_names = _collect_expr_names(node.value)
+                for lhs in node.targets:
+                    if isinstance(lhs, ast.Name):
+                        assigns.setdefault(lhs.id, set()).update(rhs_names)
+
+        for node in ast.walk(scope):
+            if not isinstance(node, ast.Call):
+                continue
+            kw = next((k for k in node.keywords if k.arg == "launch_pdl"), None)
+            if kw is None or _is_literal_false(kw.value):
+                continue
+
+            if _call_attr_name(node) == "launch_triton" and node.args:
+                raw_names = _collect_expr_names(node.args[0])
+            else:
+                callee: ast.AST = node.func
+                while isinstance(callee, ast.Subscript):
+                    callee = callee.value
+                if isinstance(callee, ast.Attribute) and callee.attr == "warmup":
+                    callee = callee.value
+                raw_names = _collect_expr_names(callee)
+
+            for name in raw_names:
+                targets.add(name)
+                targets.update(assigns.get(name, ()))
+
+    return targets
+
+
 def scan_source_for_pdl_wait_violations(
     source: str,
     filename: str = "<string>",
     *,
     allow_store_before_wait: frozenset[tuple[str, str]] = frozenset(),
+    extra_launched_triton_pdl: frozenset[str] = frozenset(),
+    _tree: ast.AST | None = None,
 ) -> tuple[int, list[tuple[str, str, str]]]:
     """Scan Python source for PDL wait contract violations.
 
     Returns ``(checked_kernels, violations)`` where each violation is
     ``(filename, symbol_name, message)``.
     """
-    tree = ast.parse(source, filename=filename)
+    tree = ast.parse(source, filename=filename) if _tree is None else _tree
     checked = 0
     violations: list[tuple[str, str, str]] = []
 
@@ -356,15 +437,9 @@ def scan_source_for_pdl_wait_violations(
             if any("triton.jit" in d or "triton.autotune" in d for d in decs):
                 triton_kernels[node.name] = node
 
-    launched_triton_pdl: set[str] = set()
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Call):
-            kw = next((k for k in node.keywords if k.arg == "launch_pdl"), None)
-            if kw is not None and not _is_literal_false(kw.value):
-                callee = ast.unparse(node.func)
-                kname = callee.split("[")[0].split(".")[-1]
-                if kname in triton_kernels:
-                    launched_triton_pdl.add(kname)
+    launched_triton_pdl = _extract_triton_pdl_targets(tree) | set(
+        extra_launched_triton_pdl
+    )
 
     for kname, knode in triton_kernels.items():
         arg_names = {a.arg for a in knode.args.args}
@@ -397,23 +472,51 @@ def scan_source_for_pdl_wait_violations(
     return checked, violations
 
 
+def scan_sources_for_pdl_wait_violations(
+    sources: dict[str, str],
+    *,
+    allow_store_before_wait: frozenset[tuple[str, str]] = frozenset(),
+) -> tuple[int, list[tuple[str, str, str]]]:
+    """Scan multiple Python sources with cross-file Triton ``launch_pdl`` linking."""
+    parsed = {
+        filename: ast.parse(source, filename=filename)
+        for filename, source in sources.items()
+    }
+    repo_launched_triton_pdl: set[str] = set()
+    for tree in parsed.values():
+        repo_launched_triton_pdl.update(_extract_triton_pdl_targets(tree))
+    extra_triton = frozenset(repo_launched_triton_pdl)
+
+    total_checked = 0
+    all_violations: list[tuple[str, str, str]] = []
+    for filename, source in sources.items():
+        checked, errs = scan_source_for_pdl_wait_violations(
+            source,
+            filename=filename,
+            allow_store_before_wait=allow_store_before_wait,
+            extra_launched_triton_pdl=extra_triton,
+            _tree=parsed[filename],
+        )
+        total_checked += checked
+        all_violations.extend(errs)
+    return total_checked, all_violations
+
+
 def test_all_b12x_pdl_kernels_wait_before_global_stores_and_dependent_launches() -> (
     None
 ):
-    total_checked = 0
-    violations: list[str] = []
+    sources: dict[str, str] = {}
     for path in sorted(EXP.rglob("*.py")):
         if "__pycache__" in path.parts:
             continue
         rel = str(path.relative_to(REPO))
-        checked, errs = scan_source_for_pdl_wait_violations(
-            path.read_text(encoding="utf-8"),
-            filename=rel,
-            allow_store_before_wait=INTERNAL_DISJOINT_STORE_BEFORE_WAIT_ALLOWLIST,
-        )
-        total_checked += checked
-        for _fname, _symbol, msg in errs:
-            violations.append(msg)
+        sources[rel] = path.read_text(encoding="utf-8")
+
+    total_checked, errs = scan_sources_for_pdl_wait_violations(
+        sources,
+        allow_store_before_wait=INTERNAL_DISJOINT_STORE_BEFORE_WAIT_ALLOWLIST,
+    )
+    violations = [msg for _fname, _symbol, msg in errs]
 
     assert total_checked >= 30, (
         f"Expected >=30 PDL-launched kernels in b12x, found {total_checked}"
@@ -474,6 +577,39 @@ def test_pdl_wait_scanner_catches_regressions_and_allows_valid_patterns() -> Non
             "        cute.arch.griddepcontrol_wait()\n",
             "issues global store",
         ),
+        # Private _st_global_* helper before wait.
+        (
+            "class BadPrivateStGlobalBeforeWait:\n"
+            "    def __call__(self, out_ptr, stream):\n"
+            "        self.kernel(out_ptr).launch(grid=(1, 1, 1), block=(32, 1, 1), use_pdl=True, stream=stream)\n"
+            "    @cute.kernel\n"
+            "    def kernel(self, out_ptr):\n"
+            "        _st_global_release_u32(out_ptr, 1)\n"
+            "        cute.arch.griddepcontrol_wait()\n",
+            "issues global store",
+        ),
+        # Nested uncalled def containing wait must not mask a following store.
+        (
+            "class BadNestedDefWait:\n"
+            "    def __call__(self, x, out, stream):\n"
+            "        self.kernel(x, out).launch(grid=(1, 1, 1), block=(32, 1, 1), use_pdl=True, stream=stream)\n"
+            "    @cute.kernel\n"
+            "    def kernel(self, x, out):\n"
+            "        def _unused():\n"
+            "            cute.arch.griddepcontrol_wait()\n"
+            "        out[0] = x[0]\n"
+            "        cute.arch.griddepcontrol_wait()\n",
+            "issues global store",
+        ),
+        # Triton .warmup(..., launch_pdl=True) with no gdc_wait().
+        (
+            "@triton.jit\n"
+            "def bad_triton_warmup(out_ptr):\n"
+            "    tl.store(out_ptr, 0)\n"
+            "def prep():\n"
+            "    bad_triton_warmup.warmup(grid=(1,), launch_pdl=True)\n",
+            "emits no tl.extra.cuda.gdc_wait()",
+        ),
         # Triton tl.store before gdc_wait (mirrors _dynamic_route_plan_kernel).
         (
             "@triton.jit\n"
@@ -490,6 +626,28 @@ def test_pdl_wait_scanner_catches_regressions_and_allows_valid_patterns() -> Non
         assert any(expected in msg for _, _, msg in errs), (
             f"Expected {expected!r} in {errs}"
         )
+
+    # Cross-file Triton .warmup(..., launch_pdl=...) including conditional aliases.
+    cross_checked, cross_errs = scan_sources_for_pdl_wait_violations(
+        {
+            "kernels.py": (
+                "@triton.jit\n"
+                "def remote_k1(out_ptr):\n"
+                "    tl.store(out_ptr, 1)\n"
+                "@triton.jit\n"
+                "def remote_k2(out_ptr):\n"
+                "    tl.store(out_ptr, 2)\n"
+            ),
+            "prep.py": (
+                "def compile_it(flag, pdl):\n"
+                "    reducer = remote_k1 if flag else remote_k2\n"
+                "    reducer.warmup(grid=(1,), launch_pdl=pdl)\n"
+            ),
+        }
+    )
+    assert cross_checked == 2
+    assert {sym for _, sym, _ in cross_errs} == {"remote_k1", "remote_k2"}
+    assert all("emits no tl.extra.cuda.gdc_wait()" in msg for _, _, msg in cross_errs)
 
     good_samples = [
         # Entry wait before launch_dependents and stores.

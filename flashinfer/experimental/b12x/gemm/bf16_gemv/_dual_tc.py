@@ -700,7 +700,7 @@ def compile_dual_tc_projection(
     use_dsmem: bool | None = None,
 ):
     resolved_pdl = (
-        sm120_consumer_pdl_enabled(ordinal, env_var="B12X_BF16_GEMV_PDL", default=True)
+        sm120_consumer_pdl_enabled(ordinal, env_var="B12X_BF16_GEMV_PDL")
         if use_pdl is None
         else bool(use_pdl)
     )

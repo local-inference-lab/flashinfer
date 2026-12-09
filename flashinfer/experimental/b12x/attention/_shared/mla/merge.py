@@ -671,9 +671,7 @@ def _sparse_mla_split_decode_merge_flat_launch(
     )
     vector_output = _merge_vector_tensor(output)
     vector_partials = _merge_vector_tensor(tmp_output)
-    use_pdl = sm120_consumer_pdl_enabled(
-        output.device, env_var="B12X_MLA_MERGE_PDL", default=True
-    )
+    use_pdl = sm120_consumer_pdl_enabled(output.device, env_var="B12X_MLA_MERGE_PDL")
     if not has_attn_sink:
         merge_args = (
             _to_kernel_tensor(tmp_output, _torch_to_cutlass_dtype(tmp_output.dtype)),

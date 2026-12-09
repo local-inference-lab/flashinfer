@@ -1870,7 +1870,7 @@ def paged_attention_forward(
             )
             merge_spec = KernelCompileSpec.from_key(
                 "attention.paged.laguna_verify_merge",
-                4,
+                5,
                 (
                     _tensor_meta_key(forward_output),
                     _tensor_meta_key(forward_lse),
@@ -1950,7 +1950,7 @@ def paged_attention_forward(
             )
             merge_spec = KernelCompileSpec.from_key(
                 "attention.paged.merge",
-                10,
+                11,
                 merge_cache_key,
                 labels=(
                     "tmp_output",

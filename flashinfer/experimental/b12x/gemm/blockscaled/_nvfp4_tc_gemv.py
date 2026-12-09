@@ -1697,9 +1697,7 @@ def compile_nvfp4_tc_gemv(
     use_pdl: bool | None = None,
 ):
     resolved_pdl = (
-        sm120_consumer_pdl_enabled(
-            ordinal, env_var="B12X_NVFP4_TC_GEMV_PDL", default=True
-        )
+        sm120_consumer_pdl_enabled(ordinal, env_var="B12X_NVFP4_TC_GEMV_PDL")
         if use_pdl is None
         else bool(use_pdl)
     )

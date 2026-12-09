@@ -1536,9 +1536,7 @@ def _fused_moe_pdl_key(
 ):
     del query_payload, config_payload, weight_payload, scale_counts
     return (
-        sm120_consumer_pdl_enabled(
-            ordinal, env_var="B12X_W4A8_COMPACT_PDL", default=True
-        ),
+        sm120_consumer_pdl_enabled(ordinal, env_var="B12X_W4A8_COMPACT_PDL"),
         sm120_consumer_pdl_enabled(ordinal, default=True),
     )
 

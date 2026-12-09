@@ -24,7 +24,7 @@ from ._tuning import TUNING, WoProjectionQuery
 def _wo_a16_context_key(ordinal, *, pdl_env_var):
     dsmem_key = sm120_dsmem_context_key(ordinal, env_var="B12X_TC_GEMV_DSMEM_SPLIT")
     return (
-        sm120_consumer_pdl_enabled(ordinal, env_var=pdl_env_var, default=True),
+        sm120_consumer_pdl_enabled(ordinal, env_var=pdl_env_var),
         dsmem_key,
         _is_no_compile_phase() if dsmem_key[0] else False,
     )

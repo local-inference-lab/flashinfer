@@ -508,6 +508,11 @@ class PagedPersistentMergeKernel:
         self.direct_grid = bool(direct_grid)
         self.regular_decode_graph = bool(regular_decode_graph)
         self.analytic_laguna_verify_graph = bool(analytic_laguna_verify_graph)
+        if self.direct_grid and self.analytic_laguna_verify_graph:
+            raise ValueError(
+                "PagedPersistentMergeKernel cannot combine direct_grid with "
+                "analytic_laguna_verify_graph"
+            )
         self.analytic_laguna_decode_graph = bool(analytic_laguna_decode_graph)
         self.pair_bf16_partial_loads = bool(pair_bf16_partial_loads)
         self.finite_bf16_decode_graph = bool(
@@ -686,11 +691,6 @@ class PagedPersistentMergeKernel:
         max_total_rows = mO.shape[0]
         num_heads = mO.shape[1]
         head_dim = self.head_dim
-        total_rows = (
-            mTotalRowsPtr[0]
-            if const_expr(mTotalRowsPtr is not None)
-            else max_total_rows
-        )
 
         smem = cutlass.utils.SmemAllocator()
         SharedStorage = self._get_shared_storage_cls()
@@ -728,6 +728,11 @@ class PagedPersistentMergeKernel:
         if const_expr(not self.direct_grid):
             cute.arch.griddepcontrol_wait()
 
+        total_rows = (
+            mTotalRowsPtr[0]
+            if const_expr(mTotalRowsPtr is not None)
+            else max_total_rows
+        )
         total_work = total_rows * num_heads
         base_k = tx * self.vec_size
         work_linear_idx = (
@@ -1199,20 +1204,6 @@ class LagunaVerifierMergeKernel:
         base_k = tx * Int32(self.vec_size)
         max_chunks_per_row = Int32(mV_partial.shape[0] // mO.shape[0])
         request_idx = row_idx // Int32(8)
-        live_stage_tiles = (mCacheSeqlens[request_idx] + Int32(63)) // Int32(64)
-        live_chunk_cap = max_chunks_per_row
-        if const_expr(self.two_wave_b1):
-            one_wave_chunks = max_chunks_per_row // Int32(2)
-            live_chunk_cap = cutlass.select_(
-                live_stage_tiles <= Int32(1024),
-                one_wave_chunks,
-                max_chunks_per_row,
-            )
-        num_index_sets = cutlass.select_(
-            live_stage_tiles < live_chunk_cap,
-            live_stage_tiles,
-            live_chunk_cap,
-        )
         start_idx = row_idx * max_chunks_per_row
 
         smem = cutlass.utils.SmemAllocator()
@@ -1235,6 +1226,21 @@ class LagunaVerifierMergeKernel:
             cute.make_layout((self.bdy,), stride=(1,)),
         )
         cute.arch.griddepcontrol_wait()
+
+        live_stage_tiles = (mCacheSeqlens[request_idx] + Int32(63)) // Int32(64)
+        live_chunk_cap = max_chunks_per_row
+        if const_expr(self.two_wave_b1):
+            one_wave_chunks = max_chunks_per_row // Int32(2)
+            live_chunk_cap = cutlass.select_(
+                live_stage_tiles <= Int32(1024),
+                one_wave_chunks,
+                max_chunks_per_row,
+            )
+        num_index_sets = cutlass.select_(
+            live_stage_tiles < live_chunk_cap,
+            live_stage_tiles,
+            live_chunk_cap,
+        )
         if num_index_sets == Int32(0):
             out_vec = cute.make_tensor(
                 mO.iterator + elem_offset_3d_i64(mO, row_idx, head_idx, base_k),
