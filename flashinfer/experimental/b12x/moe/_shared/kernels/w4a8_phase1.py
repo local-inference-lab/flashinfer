@@ -154,6 +154,7 @@ class W4A8MaterializedPhase1Kernel:
     trellis_codebook = LUT_E4M3
     trellis_scaled = False
     trellis_identity_boundary = False
+    trellis_mcg = False
     w4a8_trellis_lut = False
 
     def __init__(

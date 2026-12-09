@@ -302,7 +302,8 @@ def test_exl3_mcg_mxfp8_e2e_boundary_parity_shared_scratch_and_stream(
 
 def test_exl3_mcg_mxfp8_capped_w4a16_arena_m255_and_m512() -> None:
     """Exercise opt-in exl3_mcg_mxfp8_cap_w4a16=True with max_tokens=512 across M=255 and M=512."""
-    device = torch.device("cuda")
+    require_b12x()
+    device = torch.device("cuda", torch.cuda.current_device())
     num_experts = 8
     hidden_size = 512
     intermediate_size = 256
@@ -311,7 +312,7 @@ def test_exl3_mcg_mxfp8_capped_w4a16_arena_m255_and_m512() -> None:
     fc2_bits = 3
 
     torch.manual_seed(20261209)
-    plan, experts = _build_synthetic_mcg_experts(
+    plan, experts = _build_asymmetric_mcg_layer(
         num_experts=num_experts,
         hidden_size=hidden_size,
         intermediate_size=intermediate_size,

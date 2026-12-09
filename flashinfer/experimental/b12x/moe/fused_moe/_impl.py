@@ -11341,12 +11341,7 @@ def plan_tp_moe_scratch(
     from b12x.moe._shared.kernels.exl3_mcg_mxfp8 import EXL3_MCG_MXFP8_MIN_TOKENS
 
     _w4a16_cap_max_tokens = EXL3_MCG_MXFP8_MIN_TOKENS - 1
-    if (
-        mcg_prefill_eligible
-        and full_capacity_tokens >= EXL3_MCG_MXFP8_MIN_TOKENS
-        and caps.exl3_mcg_mxfp8_cap_w4a16
-        and caps.weight_plan.trellis_shared_input_scales
-    ):
+    if mcg_prefill_eligible and caps.exl3_mcg_mxfp8_cap_w4a16:
         capped_counts = (
             tuple(min(int(c), _w4a16_cap_max_tokens) for c in caps.core_token_counts)
             if caps.core_token_counts is not None
