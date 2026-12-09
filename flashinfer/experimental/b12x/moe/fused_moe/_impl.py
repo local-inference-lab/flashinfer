@@ -2334,6 +2334,12 @@ def _dynamic_route_plan_kernel(
     USE_PDL: tl.constexpr = False,
 ):
     """Initialize grouped routing and its resident-grid barrier in one CTA."""
+    # Wait for the preceding kernel before zeroing workspace buffers because
+    # graph memory planners may alias dead producer outputs (such as router
+    # topk_logits) with row_counts or control scalars.
+    if USE_PDL:
+        tl.extra.cuda.gdc_wait()
+
     tl.store(barrier_count, 0)
     tl.store(barrier_epoch, 0)
     tl.store(task_head, 0)
@@ -2342,9 +2348,6 @@ def _dynamic_route_plan_kernel(
     expert_mask = experts < NUM_EXPERTS
     tl.store(row_counts + experts, 0, mask=expert_mask)
     tl.debug_barrier()
-
-    if USE_PDL:
-        tl.extra.cuda.gdc_wait()
 
     offs = tl.arange(0, BLOCK_ROUTES)
     base = 0

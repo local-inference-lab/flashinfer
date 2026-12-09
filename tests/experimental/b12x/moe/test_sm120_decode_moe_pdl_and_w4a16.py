@@ -1513,3 +1513,234 @@ def test_legacy_caps_w4a16_inline_csf_matches_expanded(tokens: int) -> None:
     torch.cuda.synchronize()
     assert torch.isfinite(outputs[0]).all() and torch.count_nonzero(outputs[0])
     assert torch.equal(outputs[0].view(torch.int16), outputs[1].view(torch.int16))
+
+
+def test_dynamic_route_plan_pdl_wait_precedes_scratch_zeroing() -> None:
+    """``_dynamic_route_plan_kernel`` must wait on PDL before zeroing workspace buffers.
+
+    Graph memory planners can alias dead producer outputs (such as router
+    ``topk_logits``) with ``row_counts`` or control scalars. Zeroing those
+    buffers before ``griddepcontrol.wait`` races with in-flight global stores
+    from ``_route_topk_kernel``.
+    """
+    from b12x.moe._shared.routing import route_topk
+
+    require_b12x()
+    device = torch.device("cuda", torch.cuda.current_device())
+    m, num_experts, top_k, tile_m = 8, 512, 10, 16
+
+    compiled = _impl._dynamic_route_plan_kernel.warmup(
+        torch.empty((m * top_k,), dtype=torch.int32, device=device),
+        torch.empty((num_experts,), dtype=torch.int32, device=device),
+        torch.empty((num_experts + 1,), dtype=torch.int32, device=device),
+        torch.empty((1,), dtype=torch.int32, device=device),
+        torch.empty((1,), dtype=torch.int32, device=device),
+        torch.empty((1,), dtype=torch.int32, device=device),
+        torch.empty((1,), dtype=torch.int32, device=device),
+        m * top_k,
+        NUM_EXPERTS=num_experts,
+        TILE_M=tile_m,
+        BLOCK_E=512,
+        BLOCK_ROUTES=64,
+        USE_PDL=True,
+        num_warps=8,
+        launch_pdl=True,
+        grid=(1,),
+    )
+    ptx_lines = compiled.asm["ptx"].splitlines()
+    wait_lines = [
+        i for i, line in enumerate(ptx_lines) if "griddepcontrol.wait;" in line
+    ]
+    store_lines = [i for i, line in enumerate(ptx_lines) if "st.global" in line]
+    assert wait_lines, "expected griddepcontrol.wait in _dynamic_route_plan_kernel PTX"
+    assert store_lines, "expected st.global stores in _dynamic_route_plan_kernel PTX"
+    assert wait_lines[0] < store_lines[0], (
+        f"griddepcontrol.wait (line {wait_lines[0]}) must precede first st.global (line {store_lines[0]})"
+    )
+
+    gen = torch.Generator(device="cpu").manual_seed(0)
+    logits = (torch.randn((m, num_experts), generator=gen) * 10.0 + 5.0).to(
+        device=device, dtype=torch.bfloat16
+    )
+    shared = torch.empty((num_experts,), dtype=torch.int32, device=device)
+    topk_logits = shared[: m * top_k].view(torch.float32).view(m, top_k)
+    topk_ids = torch.empty((m, top_k), dtype=torch.int32, device=device)
+    topk_weights = torch.empty((m, top_k), dtype=torch.float32, device=device)
+    expert_tile_base = torch.empty((num_experts + 1,), dtype=torch.int32, device=device)
+    barrier_count = torch.empty((1,), dtype=torch.int32, device=device)
+    barrier_epoch = torch.empty((1,), dtype=torch.int32, device=device)
+    task_head = torch.empty((1,), dtype=torch.int32, device=device)
+    p2_task_head = torch.empty((1,), dtype=torch.int32, device=device)
+    totals = torch.empty((48,), dtype=torch.int32, device=device)
+    big = torch.randn((64, 2560), dtype=torch.bfloat16, device=device)
+    w = torch.randn((2560, 2560), dtype=torch.bfloat16, device=device)
+    side = torch.cuda.Stream(device=device)
+
+    def run_pair() -> None:
+        route_topk(
+            logits,
+            topk_logits,
+            topk_ids,
+            topk_weights,
+            renormalize=True,
+            score_func="softmax",
+        )
+        _impl.launch_triton(
+            _impl._dynamic_route_plan_kernel,
+            (1,),
+            topk_ids.view(-1),
+            shared,
+            expert_tile_base,
+            barrier_count,
+            barrier_epoch,
+            task_head,
+            p2_task_head,
+            m * top_k,
+            NUM_EXPERTS=num_experts,
+            TILE_M=tile_m,
+            BLOCK_E=512,
+            BLOCK_ROUTES=64,
+            USE_PDL=True,
+            num_warps=8,
+            launch_pdl=True,
+        )
+
+    with torch.cuda.stream(side):
+        _ = big @ w
+    run_pair()
+    torch.cuda.synchronize()
+    expected_total = int(expert_tile_base[num_experts].item())
+    assert 0 < expected_total <= m * top_k
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        for i in range(48):
+            ev = torch.cuda.Event()
+            ev.record()
+            with torch.cuda.stream(side):
+                side.wait_event(ev)
+                _ = big @ w
+            run_pair()
+            totals[i].copy_(expert_tile_base[num_experts])
+            ev2 = torch.cuda.Event()
+            ev2.record(side)
+            torch.cuda.current_stream(device).wait_event(ev2)
+
+    for _ in range(200):
+        graph.replay()
+        torch.cuda.synchronize()
+        assert torch.all(totals == expected_total), (
+            f"expected {expected_total}, got range [{int(totals.min())}, {int(totals.max())}]"
+        )
+
+
+def test_nvfp4_decode_route_group_and_zero_pdl_wait_precedes_global_access() -> None:
+    """``Nvfp4DecodeRouteGroupAndZero`` must wait on PDL before reading routes or zeroing output."""
+    import cutlass.cute as cute
+    from cutlass import Float32, Int32, Uint32
+    from cutlass.cute.runtime import make_ptr
+
+    from b12x._lib.utils.device import current_cuda_stream
+    from b12x.moe._shared.kernels.nvfp4_decode_tc import compile_nvfp4_decode_tc
+    from b12x.moe._shared.routing import route_topk
+
+    require_b12x()
+    device = torch.device("cuda", torch.cuda.current_device())
+    m, k, inter, num_experts, top_k = 8, 2560, 640, 512, 10
+    k_grp = compile_nvfp4_decode_tc(
+        m=m,
+        k=k,
+        inter=inter,
+        top_k=top_k,
+        num_experts=num_experts,
+        device_ordinal=device.index,
+    )[0]
+
+    gen = torch.Generator(device="cpu").manual_seed(1)
+    logits = (torch.randn((m, num_experts), generator=gen) * 10.0 + 5.0).to(
+        device=device, dtype=torch.bfloat16
+    )
+    output = torch.empty((m, k), dtype=torch.bfloat16, device=device)
+    topk_logits = output.view(torch.float32).reshape(-1)[: m * top_k].view(m, top_k)
+    topk_ids = torch.empty((m, top_k), dtype=torch.int32, device=device)
+    topk_weights = torch.empty((m, top_k), dtype=torch.float32, device=device)
+    u_expert = torch.empty((m * top_k,), dtype=torch.int32, device=device)
+    u_slot = torch.empty((m * top_k,), dtype=torch.int32, device=device)
+    u_count = torch.empty((m * top_k,), dtype=torch.int32, device=device)
+    u_tok = torch.empty((m * top_k * 8,), dtype=torch.int32, device=device)
+    u_wt = torch.empty((m * top_k * 8,), dtype=torch.float32, device=device)
+    u_num = torch.empty((1,), dtype=torch.int32, device=device)
+    dummy_i32 = torch.empty((1,), dtype=torch.int32, device=device)
+    u_nums = torch.empty((48,), dtype=torch.int32, device=device)
+    out_nz = torch.empty((48,), dtype=torch.int32, device=device)
+    big = torch.randn((64, 2560), dtype=torch.bfloat16, device=device)
+    w = torch.randn((2560, 2560), dtype=torch.bfloat16, device=device)
+    side = torch.cuda.Stream(device=device)
+
+    gmem = cute.AddressSpace.gmem
+    p_ids = make_ptr(Int32, topk_ids.data_ptr(), gmem, assumed_align=4)
+    p_wts = make_ptr(Float32, topk_weights.data_ptr(), gmem, assumed_align=4)
+    p_dum = make_ptr(Int32, dummy_i32.data_ptr(), gmem, assumed_align=4)
+    p_ue = make_ptr(Int32, u_expert.data_ptr(), gmem, assumed_align=4)
+    p_us = make_ptr(Int32, u_slot.data_ptr(), gmem, assumed_align=4)
+    p_uc = make_ptr(Int32, u_count.data_ptr(), gmem, assumed_align=4)
+    p_ut = make_ptr(Int32, u_tok.data_ptr(), gmem, assumed_align=4)
+    p_uw = make_ptr(Float32, u_wt.data_ptr(), gmem, assumed_align=4)
+    p_un = make_ptr(Int32, u_num.data_ptr(), gmem, assumed_align=4)
+    p_out = make_ptr(Uint32, output.data_ptr(), gmem, assumed_align=16)
+
+    def run_pair() -> None:
+        route_topk(
+            logits,
+            topk_logits,
+            topk_ids,
+            topk_weights,
+            renormalize=True,
+            score_func="softmax",
+        )
+        k_grp(
+            p_ids,
+            p_wts,
+            p_dum,
+            p_dum,
+            p_dum,
+            p_ue,
+            p_us,
+            p_uc,
+            p_ut,
+            p_uw,
+            p_un,
+            p_out,
+            Int32(m),
+            Int32(m * top_k),
+            current_cuda_stream(),
+        )
+
+    with torch.cuda.stream(side):
+        _ = big @ w
+    run_pair()
+    torch.cuda.synchronize()
+    expected_u = int(u_num.item())
+    assert 0 < expected_u <= m * top_k
+    assert int(torch.count_nonzero(output).item()) == 0
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        for i in range(48):
+            ev = torch.cuda.Event()
+            ev.record()
+            with torch.cuda.stream(side):
+                side.wait_event(ev)
+                _ = big @ w
+            run_pair()
+            u_nums[i].copy_(u_num[0])
+            out_nz[i].copy_(output.view(torch.int16).abs().amax())
+            ev2 = torch.cuda.Event()
+            ev2.record(side)
+            torch.cuda.current_stream(device).wait_event(ev2)
+
+    for _ in range(200):
+        graph.replay()
+        torch.cuda.synchronize()
+        assert torch.all(u_nums == expected_u)
+        assert torch.all(out_nz == 0)

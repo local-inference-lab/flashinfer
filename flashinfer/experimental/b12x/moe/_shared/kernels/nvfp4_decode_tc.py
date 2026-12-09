@@ -684,6 +684,10 @@ class Nvfp4DecodeRouteGroupAndZero:
         tid_x, _, _ = cute.arch.thread_idx()
         cta = Int32(cta_x)
         tid = Int32(tid_x)
+        # Wait for the preceding router kernel before reading topk_ids/topk_weights
+        # or zeroing out_u32 (which may alias dead producer outputs under graph capture).
+        if cutlass.const_expr(self.use_pdl):
+            _pdl_wait()
         if cta > Int32(0):
             idx = (cta - Int32(1)) * Int32(256) + tid
             if idx < runtime_m * Int32(self.k // 2):
@@ -2387,7 +2391,7 @@ def compile_nvfp4_decode_tc(
             Int32(r_max),
             st,
             compile_spec=KernelCompileSpec.from_key(
-                "moe.nvfp4_decode_tc.group", 2, key
+                "moe.nvfp4_decode_tc.group", 3, key
             ),
         )
         k_qa = b12x_compile(
