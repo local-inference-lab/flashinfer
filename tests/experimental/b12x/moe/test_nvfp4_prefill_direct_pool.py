@@ -1265,3 +1265,299 @@ def test_nvfp4_prefill_direct_pool_csf_inline_parity_and_graph(
         assert _cos(out_graph[:live_m], out_exp[:live_m]) >= 0.99999
         assert float(out_graph[live_m:].abs().max().item()) == 0.0
         del graph
+
+
+def test_nvfp4_prefill_direct_pool_plan_contract_registers_jobs_and_scratch() -> None:
+    from b12x.preparation import CompileJob, Plan, plan_compile_jobs
+
+    assert fused_moe.nvfp4_prefill_direct_pool_supported(
+        k=2560,
+        inter=640,
+        m=256,
+        top_k=8,
+        source_tile_m=64,
+    )
+    invocation = fused_moe.Nvfp4PrefillDirectPoolInvocation(
+        max_tokens=256,
+        hidden_size=2560,
+        intermediate_size=640,
+        top_k=8,
+        num_experts=64,
+        ids_dtype=torch.int32,
+        weights_dtype=torch.float32,
+        w13_layout="w13",
+        source_tile_m=64,
+        share_a1_gscale=True,
+        per_expert_a2=True,
+        fast_math=True,
+        reserve_sms=8,
+    )
+    plan = fused_moe.plan_nvfp4_prefill_direct_pool(
+        invocation, device=torch.device("cpu")
+    )
+    assert isinstance(plan, Plan)
+    assert plan.component_id == "moe.nvfp4_prefill_direct_pool"
+    assert plan.query.reserve_sms == 8
+
+    jobs = plan_compile_jobs(plan, {}, None)
+    assert len(jobs) == 1
+    assert jobs[0].args[-1] == CompileJob.DEVICE_ORDINAL
+
+    specs = plan.scratch_specs()
+    assert len(specs) == 1
+    assert specs[0].name == "nvfp4_prefill_direct_pool"
+    assert specs[0].dtype == torch.uint8
+    assert specs[0].nbytes == nvfp4_prefill_direct_pool_scratch_nbytes(
+        256, 2560, 640, 8, 64, 64
+    )
+
+    with pytest.raises(ValueError, match="reserve_sms"):
+        fused_moe.plan_nvfp4_prefill_direct_pool(
+            fused_moe.Nvfp4PrefillDirectPoolInvocation(
+                max_tokens=256,
+                hidden_size=2560,
+                intermediate_size=640,
+                top_k=8,
+                num_experts=64,
+                reserve_sms=-2,
+            ),
+            device=torch.device("cpu"),
+        )
+
+    assert (
+        fused_moe.nvfp4_decode_tc_direct_pool_supported(
+            k=2560, inter=640, m=8, top_k=8, csf_inline_scales=True
+        )
+        is True
+    )
+    assert (
+        fused_moe.nvfp4_prefill_direct_pool_supported(
+            k=2560, inter=640, m=128, top_k=8, csf_inline_scales=True
+        )
+        is True
+    )
+    csf_plan = fused_moe.plan_nvfp4_prefill_direct_pool(
+        fused_moe.Nvfp4PrefillDirectPoolInvocation(
+            max_tokens=256,
+            hidden_size=2560,
+            intermediate_size=640,
+            top_k=8,
+            num_experts=64,
+            csf_inline_scales=True,
+            reserve_sms=4,
+        ),
+        device=torch.device("cpu"),
+    )
+    assert csf_plan.query.csf_inline_scales is True
+    assert csf_plan.query.reserve_sms == 4
+
+    from b12x.moe._shared.kernels.nvfp4_decode_tc import _tensors_overlap_bytes
+
+    slab = torch.zeros((4096,), dtype=torch.uint8)
+    other = torch.zeros((4096,), dtype=torch.uint8)
+    assert _tensors_overlap_bytes(slab, slab[128:256]) is True
+    assert _tensors_overlap_bytes(slab[128:256], slab) is True
+    assert _tensors_overlap_bytes(slab[:128], slab[128:256]) is False
+    assert _tensors_overlap_bytes(slab, other) is False
+
+
+def test_nvfp4_prefill_direct_pool_plan_session_reserve_sms_and_graph_replay() -> None:
+    require_b12x()
+    device = torch.device("cuda:0")
+    m, hidden_size, intermediate_size, top_k, num_experts = 128, 2560, 640, 4, 16
+    source_tile_m = 64
+    if not fused_moe.nvfp4_prefill_direct_pool_supported(
+        k=hidden_size,
+        inter=intermediate_size,
+        m=m,
+        top_k=top_k,
+        source_tile_m=source_tile_m,
+    ):
+        pytest.skip("SM120+ NVFP4 prefill direct-pool not supported for this geometry")
+
+    w1_fp4, w1_s, w1_alpha, a1_gs, w2_fp4, w2_s, w2_alpha, a2_gs = _make_nvfp4_weights(
+        num_experts, hidden_size, intermediate_size, device, seed=5151
+    )
+    torch.manual_seed(6161)
+    x = torch.randn((m, hidden_size), dtype=torch.bfloat16, device=device) * 0.25
+    topk_ids = torch.randint(
+        0, num_experts, (m, top_k), dtype=torch.int32, device=device
+    )
+    topk_weights = torch.softmax(
+        torch.randn((m, top_k), dtype=torch.float32, device=device), dim=-1
+    ).contiguous()
+    slabs, slab_bytes, off_w1, off_w2, off_w1s, off_w2s = _pack_slabs(
+        w1_fp4, w2_fp4, w1_s, w2_s
+    )
+    full_map = torch.arange(num_experts, dtype=torch.int32, device=device)
+    flag_one = torch.ones((1,), dtype=torch.int32, device=device)
+    expert_tile_base = torch.zeros((num_experts + 1,), dtype=torch.int32, device=device)
+    experts = prepare_tp_moe_fp4_experts(
+        a=x,
+        a1_gscale=a1_gs,
+        w1_fp4=w1_fp4,
+        w1_blockscale=w1_s,
+        w1_alphas=w1_alpha,
+        a2_gscale=a2_gs,
+        w2_fp4=w2_fp4,
+        w2_blockscale=w2_s,
+        w2_alphas=w2_alpha,
+        activation="silu",
+        quant_mode="nvfp4",
+    )
+    out_ref = torch.empty((m, hidden_size), dtype=torch.bfloat16, device=device)
+    with _prepare_ref_binding(
+        a=x,
+        experts=experts,
+        topk_weights=topk_weights,
+        topk_ids=topk_ids,
+        output=out_ref,
+        fast_math=True,
+    ) as ref_binding:
+        fused_moe.run(binding=ref_binding)
+        torch.cuda.synchronize(device)
+
+    dp_plan = fused_moe.plan_nvfp4_prefill_direct_pool(
+        fused_moe.Nvfp4PrefillDirectPoolInvocation(
+            max_tokens=m,
+            hidden_size=hidden_size,
+            intermediate_size=intermediate_size,
+            top_k=top_k,
+            num_experts=num_experts,
+            ids_dtype=topk_ids.dtype,
+            weights_dtype=topk_weights.dtype,
+            w13_layout="w13",
+            source_tile_m=source_tile_m,
+            share_a1_gscale=True,
+            per_expert_a2=True,
+            fast_math=True,
+            reserve_sms=8,
+        ),
+        device=device,
+    )
+    out_prime = torch.empty((m, hidden_size), dtype=torch.bfloat16, device=device)
+
+    def prepare_call(state):
+        (spec,) = dp_plan.scratch_specs()
+        scratch = torch.empty(spec.shape, dtype=spec.dtype, device=spec.device)
+
+        def run():
+            state.run_prepare(
+                a=x,
+                topk_ids=topk_ids,
+                topk_weights=topk_weights,
+                a1_gscale=a1_gs,
+                scratch=scratch,
+                expert_tile_base=expert_tile_base,
+                output=out_prime,
+            )
+            state.run_wave(
+                device_pool=slabs,
+                expert_tile_base=expert_tile_base,
+                slot_map=full_map,
+                active_flag=flag_one,
+                w1_alphas=w1_alpha,
+                a2_gscale=a2_gs,
+                w2_alphas=w2_alpha,
+                scratch=scratch,
+                output=out_prime,
+                slab_bytes=slab_bytes,
+                off_w1=off_w1,
+                off_w2=off_w2,
+                off_w1s=off_w1s,
+                off_w2s=off_w2s,
+            )
+
+        return PreparedCall(run=run, owners=(scratch,))
+
+    session = PreparationSession(device=device, autotune=False, compile_workers=2)
+    result = session.prepare(
+        (dp_plan.request(name="nvfp4-prefill-direct-pool", prepare_call=prepare_call),)
+    )
+    try:
+        (spec,) = dp_plan.scratch_specs()
+        scratch = torch.full(spec.shape, 0xA5, dtype=spec.dtype, device=spec.device)
+        session.freeze()
+        misses_before = compile_cache_info()["compile_misses"]
+
+        out_eager = torch.full(
+            (m, hidden_size), 5.0, dtype=torch.bfloat16, device=device
+        )
+        with kernel_resolution_guard("nvfp4_prefill_direct_pool prepared eager"):
+            fused_moe.run_nvfp4_prefill_direct_pool_prepare(
+                dp_plan,
+                a=x,
+                topk_ids=topk_ids,
+                topk_weights=topk_weights,
+                a1_gscale=a1_gs,
+                scratch=scratch,
+                expert_tile_base=expert_tile_base,
+                output=out_eager,
+            )
+            fused_moe.run_nvfp4_prefill_direct_pool_wave(
+                dp_plan,
+                device_pool=slabs,
+                expert_tile_base=expert_tile_base,
+                slot_map=full_map,
+                active_flag=flag_one,
+                w1_alphas=w1_alpha,
+                a2_gscale=a2_gs,
+                w2_alphas=w2_alpha,
+                scratch=scratch,
+                output=out_eager,
+                slab_bytes=slab_bytes,
+                off_w1=off_w1,
+                off_w2=off_w2,
+                off_w1s=off_w1s,
+                off_w2s=off_w2s,
+            )
+        torch.cuda.synchronize(device)
+        assert _cos(out_eager, out_ref) >= 0.999
+
+        live_n = 73
+        nv_tensor = torch.tensor([live_n], dtype=torch.int32, device=device)
+        out_graph = torch.full(
+            (m, hidden_size), 9.0, dtype=torch.bfloat16, device=device
+        )
+        scratch.fill_(0x5A)
+        with kernel_resolution_guard("nvfp4_prefill_direct_pool prepared graph"):
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                torch.ops.b12x.prepared_nvfp4_prefill_direct_pool_prepare(
+                    x,
+                    topk_ids,
+                    topk_weights,
+                    a1_gs,
+                    scratch,
+                    expert_tile_base,
+                    out_graph,
+                    dp_plan.handle,
+                    nv_tensor,
+                )
+                torch.ops.b12x.prepared_nvfp4_prefill_direct_pool_wave(
+                    slabs,
+                    expert_tile_base,
+                    full_map,
+                    flag_one,
+                    w1_alpha,
+                    a2_gs,
+                    w2_alpha,
+                    scratch,
+                    out_graph,
+                    slab_bytes,
+                    off_w1,
+                    off_w2,
+                    off_w1s,
+                    off_w2s,
+                    dp_plan.handle,
+                )
+            for _ in range(3):
+                graph.replay()
+            torch.cuda.synchronize(device)
+        assert compile_cache_info()["compile_misses"] == misses_before
+        assert _cos(out_graph[:live_n], out_ref[:live_n]) >= 0.999
+        assert float(out_graph[live_n:].abs().max().item()) == 0.0
+        del graph
+    finally:
+        result.close()
+        session.close()

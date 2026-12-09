@@ -2094,6 +2094,30 @@ def validate_nvfp4_decode_tc_csf_storage(
             )
 
 
+def _tensor_byte_span(t: torch.Tensor) -> tuple[int, int]:
+    if t.numel() == 0:
+        return (0, 0)
+    start = int(t.data_ptr())
+    if t.is_contiguous():
+        nbytes = int(t.numel()) * int(t.element_size())
+    else:
+        max_elem = sum(
+            (size - 1) * stride
+            for size, stride in zip(t.shape, t.stride())
+            if size > 0 and stride > 0
+        )
+        nbytes = (max_elem + 1) * int(t.element_size())
+    return (start, start + nbytes)
+
+
+def _tensors_overlap_bytes(lhs: torch.Tensor, rhs: torch.Tensor) -> bool:
+    lhs_start, lhs_end = _tensor_byte_span(lhs)
+    rhs_start, rhs_end = _tensor_byte_span(rhs)
+    if lhs_start == lhs_end or rhs_start == rhs_end:
+        return False
+    return lhs_start < rhs_end and rhs_start < lhs_end
+
+
 def _validate_csf_tensor_pair(
     csf_w1s: torch.Tensor | None,
     csf_w2s: torch.Tensor | None,
@@ -2430,7 +2454,7 @@ def compile_nvfp4_decode_tc(
             Int32(r_max),
             st,
             compile_spec=KernelCompileSpec.from_key(
-                "moe.nvfp4_decode_tc.group", 3, spec_key
+                "moe.nvfp4_decode_tc.group", 4, spec_key
             ),
         )
         k_qa = b12x_compile(
@@ -2452,7 +2476,7 @@ def compile_nvfp4_decode_tc(
             st,
             compile_spec=KernelCompileSpec.from_key(
                 "moe.nvfp4_decode_tc.quanta",
-                2,
+                3,
                 (
                     int(k),
                     r_max,
@@ -2495,7 +2519,7 @@ def compile_nvfp4_decode_tc(
             st,
             compile_spec=KernelCompileSpec.from_key(
                 "moe.nvfp4_decode_tc.fc1",
-                2,
+                3,
                 (
                     int(k),
                     int(inter),
@@ -2543,7 +2567,7 @@ def compile_nvfp4_decode_tc(
             st,
             compile_spec=KernelCompileSpec.from_key(
                 "moe.nvfp4_decode_tc.fc2",
-                1,
+                2,
                 (
                     int(k),
                     int(inter),
@@ -2827,6 +2851,15 @@ def launch_nvfp4_decode_tc(
     )
     with device_ctx:
         if csf_inline_scales:
+            if use_slot_map and any(
+                _tensors_overlap_bytes(s_buf, w_buf)
+                for s_buf in (w1s_base, w2s_base)
+                for w_buf in (w1_base, w2_base)
+            ):
+                raise ValueError(
+                    "NVFP4 decode TC direct-pool inline CSF scales require dedicated "
+                    "CSF scale planes separate from weight slab storage"
+                )
             if off_w1s != 0 or off_w2s != 0:
                 raise ValueError(
                     "NVFP4 decode TC inline CSF scales require zero scale base offsets"

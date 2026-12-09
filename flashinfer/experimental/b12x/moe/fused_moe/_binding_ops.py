@@ -892,6 +892,9 @@ def prepared_nvfp4_decode_tc_direct_pool(
     off_w1s: int,
     off_w2s: int,
     plan_handle: int,
+    w1s_csf: torch.Tensor | None = None,
+    w2s_csf: torch.Tensor | None = None,
+    csf_scales_validated: bool = False,
 ) -> None:
     """Execute prepared NVFP4 decode TC direct-pool MoE over caller-owned slab storage."""
     state = require_prepared(
@@ -918,6 +921,9 @@ def prepared_nvfp4_decode_tc_direct_pool(
         off_w2=int(off_w2),
         off_w1s=int(off_w1s),
         off_w2s=int(off_w2s),
+        w1s_csf=w1s_csf,
+        w2s_csf=w2s_csf,
+        csf_scales_validated=bool(csf_scales_validated),
     )
 
 
@@ -942,5 +948,131 @@ def _fake_prepared_nvfp4_decode_tc_direct_pool(
     off_w1s,
     off_w2s,
     plan_handle,
+    w1s_csf=None,
+    w2s_csf=None,
+    csf_scales_validated=False,
+) -> None:
+    pass
+
+
+@torch.library.custom_op(
+    "b12x::prepared_nvfp4_prefill_direct_pool_prepare",
+    mutates_args=("scratch", "expert_tile_base", "output"),
+)
+def prepared_nvfp4_prefill_direct_pool_prepare(
+    a: torch.Tensor,
+    topk_ids: torch.Tensor,
+    topk_weights: torch.Tensor,
+    a1_gscale: torch.Tensor,
+    scratch: torch.Tensor,
+    expert_tile_base: torch.Tensor,
+    output: torch.Tensor,
+    plan_handle: int,
+    num_valid_tokens: torch.Tensor | None = None,
+) -> None:
+    """Prepare expert-major NVFP4 prefill tiles through a prepared Plan."""
+    state = require_prepared(
+        plan_from_handle(plan_handle),
+        "moe.nvfp4_prefill_direct_pool",
+        a.device,
+    )
+    state.run_prepare(
+        a=a,
+        topk_ids=topk_ids,
+        topk_weights=topk_weights,
+        a1_gscale=a1_gscale,
+        scratch=scratch,
+        expert_tile_base=expert_tile_base,
+        output=output,
+        num_valid_tokens=num_valid_tokens,
+    )
+
+
+@prepared_nvfp4_prefill_direct_pool_prepare.register_fake
+def _fake_prepared_nvfp4_prefill_direct_pool_prepare(
+    a,
+    topk_ids,
+    topk_weights,
+    a1_gscale,
+    scratch,
+    expert_tile_base,
+    output,
+    plan_handle,
+    num_valid_tokens=None,
+) -> None:
+    pass
+
+
+@torch.library.custom_op(
+    "b12x::prepared_nvfp4_prefill_direct_pool_wave",
+    mutates_args=("scratch", "output"),
+)
+def prepared_nvfp4_prefill_direct_pool_wave(
+    device_pool: torch.Tensor,
+    expert_tile_base: torch.Tensor,
+    slot_map: torch.Tensor,
+    active_flag: torch.Tensor,
+    w1_alphas: torch.Tensor,
+    a2_gscale: torch.Tensor,
+    w2_alphas: torch.Tensor,
+    scratch: torch.Tensor,
+    output: torch.Tensor,
+    slab_bytes: int,
+    off_w1: int,
+    off_w2: int,
+    off_w1s: int,
+    off_w2s: int,
+    plan_handle: int,
+    w1s_csf: torch.Tensor | None = None,
+    w2s_csf: torch.Tensor | None = None,
+    csf_scales_validated: bool = False,
+) -> None:
+    """Execute one direct-pool NVFP4 prefill wave through a prepared Plan."""
+    state = require_prepared(
+        plan_from_handle(plan_handle),
+        "moe.nvfp4_prefill_direct_pool",
+        output.device,
+    )
+    state.run_wave(
+        device_pool=device_pool,
+        expert_tile_base=expert_tile_base,
+        slot_map=slot_map,
+        active_flag=active_flag,
+        w1_alphas=w1_alphas,
+        a2_gscale=a2_gscale,
+        w2_alphas=w2_alphas,
+        scratch=scratch,
+        output=output,
+        slab_bytes=int(slab_bytes),
+        off_w1=int(off_w1),
+        off_w2=int(off_w2),
+        off_w1s=int(off_w1s),
+        off_w2s=int(off_w2s),
+        w1s_csf=w1s_csf,
+        w2s_csf=w2s_csf,
+        csf_scales_validated=bool(csf_scales_validated),
+    )
+
+
+@prepared_nvfp4_prefill_direct_pool_wave.register_fake
+def _fake_prepared_nvfp4_prefill_direct_pool_wave(
+    device_pool,
+    expert_tile_base,
+    slot_map,
+    active_flag,
+    w1_alphas,
+    a2_gscale,
+    w2_alphas,
+    scratch,
+    output,
+    slab_bytes,
+    off_w1,
+    off_w2,
+    off_w1s,
+    off_w2s,
+    plan_handle,
+    w1s_csf=None,
+    w2s_csf=None,
+    csf_scales_validated=False,
 ) -> None:
     pass

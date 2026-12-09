@@ -48,10 +48,16 @@ from b12x._lib.intrinsics.quantization import (
     quantize_block_fp4_fast,
 )
 from b12x._lib.program_cache import register_program_cache
-from b12x._lib.utils.device import current_cuda_stream, get_max_active_clusters
+from b12x._lib.utils.device import (
+    current_cuda_stream,
+    effective_cooperative_sms,
+    get_num_sm,
+    validate_reserve_sms,
+)
 from b12x._lib.utils.pointers import make_ptr
 from b12x.moe._shared.kernels.nvfp4_decode_tc import (
     _shfl_xor_u32,
+    _tensors_overlap_bytes,
     validate_nvfp4_csf_inline_pair,
 )
 from b12x.moe._shared.kernels.nvfp4_phase1 import Nvfp4MaterializedPhase1Kernel
@@ -1028,7 +1034,7 @@ def compile_nvfp4_prefill_direct_pool_prepare(
             st,
             compile_spec=KernelCompileSpec.from_key(
                 "moe.nvfp4_prefill_direct_pool.zero",
-                1,
+                2,
                 (int(m), int(k), int(num_experts)),
             ),
         )
@@ -1041,7 +1047,7 @@ def compile_nvfp4_prefill_direct_pool_prepare(
             st,
             compile_spec=KernelCompileSpec.from_key(
                 "moe.nvfp4_prefill_direct_pool.count",
-                2,
+                3,
                 (
                     int(m),
                     int(top_k),
@@ -1059,7 +1065,7 @@ def compile_nvfp4_prefill_direct_pool_prepare(
             st,
             compile_spec=KernelCompileSpec.from_key(
                 "moe.nvfp4_prefill_direct_pool.prefix",
-                1,
+                2,
                 (int(num_experts), int(source_tile_m)),
             ),
         )
@@ -1074,7 +1080,7 @@ def compile_nvfp4_prefill_direct_pool_prepare(
             st,
             compile_spec=KernelCompileSpec.from_key(
                 "moe.nvfp4_prefill_direct_pool.tasks_and_tails",
-                1,
+                2,
                 (int(k), int(inter), int(num_experts), int(source_tile_m)),
             ),
         )
@@ -1103,7 +1109,7 @@ def compile_nvfp4_prefill_direct_pool_prepare(
             st,
             compile_spec=KernelCompileSpec.from_key(
                 "moe.nvfp4_prefill_direct_pool.quant_pack",
-                2,
+                3,
                 spec_key,
             ),
         )
@@ -1126,8 +1132,10 @@ def compile_nvfp4_prefill_direct_pool_wave(
     swiglu_clamp_after_silu: bool = False,
     fast_math: bool = True,
     csf_inline_scales: bool = False,
+    reserve_sms: int = 0,
     device_ordinal: int | None = None,
 ) -> tuple[object, object]:
+    reserve_sms = validate_reserve_sms(reserve_sms)
     dev_idx = (
         torch.cuda.current_device() if device_ordinal is None else int(device_ordinal)
     )
@@ -1139,8 +1147,11 @@ def compile_nvfp4_prefill_direct_pool_wave(
         if (swiglu_limit is None or float(swiglu_limit) >= 1.0e30)
         else float(swiglu_limit)
     )
+    target_device = torch.device("cuda", dev_idx)
     with torch.cuda.device(dev_idx):
-        max_active_clusters = int(get_max_active_clusters(1))
+        hw_sms = int(get_num_sm(target_device))
+        eff_sms = int(effective_cooperative_sms(target_device, reserve_sms))
+        max_active_clusters = max(1, min(hw_sms, eff_sms))
     spec_key = (
         int(m),
         int(k),
@@ -1205,7 +1216,7 @@ def compile_nvfp4_prefill_direct_pool_wave(
             st,
             compile_spec=KernelCompileSpec.from_key(
                 "moe.nvfp4_prefill_direct_pool.phase1",
-                1,
+                2,
                 spec_key,
             ),
         )
@@ -1239,7 +1250,7 @@ def compile_nvfp4_prefill_direct_pool_wave(
             st,
             compile_spec=KernelCompileSpec.from_key(
                 "moe.nvfp4_prefill_direct_pool.phase2",
-                1,
+                2,
                 (
                     int(m),
                     int(k),
@@ -1273,36 +1284,116 @@ def launch_nvfp4_prefill_direct_pool_prepare(
     share_a1_gscale: bool = False,
     fast_math: bool = True,
     num_valid_tokens: torch.Tensor | None = None,
+    compiled: tuple[object, object, object, object, object] | None = None,
 ) -> None:
+    if a.ndim != 2 or a.dtype != torch.bfloat16 or not a.is_contiguous():
+        raise ValueError(
+            "NVFP4 prefill direct-pool requires contiguous 2D bfloat16 activations a"
+        )
+    if a.device.type != "cuda" or int(a.data_ptr()) % 16 != 0:
+        raise ValueError("NVFP4 prefill direct-pool requires 16-byte aligned CUDA a")
     m, k = int(a.shape[0]), int(a.shape[1])
+    if (
+        topk_ids.ndim != 2
+        or int(topk_ids.shape[0]) != m
+        or topk_ids.dtype not in (torch.int32, torch.int64)
+        or not topk_ids.is_contiguous()
+        or topk_ids.device != a.device
+    ):
+        raise ValueError(
+            "NVFP4 prefill direct-pool topk_ids must be contiguous 2D int32/int64 on a.device"
+        )
     top_k = int(topk_ids.shape[1])
+    if (
+        topk_weights.shape != (m, top_k)
+        or topk_weights.dtype not in (torch.float32, torch.bfloat16)
+        or not topk_weights.is_contiguous()
+        or topk_weights.device != a.device
+    ):
+        raise ValueError(
+            "NVFP4 prefill direct-pool topk_weights must be contiguous float32/bfloat16 "
+            f"of shape {(m, top_k)} on a.device"
+        )
+    if (
+        output.shape != (m, k)
+        or output.dtype != torch.bfloat16
+        or not output.is_contiguous()
+        or int(output.data_ptr()) % 4 != 0
+        or output.device != a.device
+    ):
+        raise ValueError(
+            "NVFP4 prefill direct-pool output must be 4-byte aligned contiguous bfloat16 "
+            f"of shape {(m, k)} on a.device"
+        )
     layout, req_bytes, _, _ = nvfp4_prefill_direct_pool_scratch_layout(
         m, k, inter, top_k, num_experts, source_tile_m
     )
+    if (
+        not scratch.is_contiguous()
+        or int(scratch.data_ptr()) % 16 != 0
+        or scratch.device != a.device
+    ):
+        raise ValueError(
+            "NVFP4 prefill direct-pool scratch must be 16-byte aligned contiguous on a.device"
+        )
     if scratch.nbytes < req_bytes:
         raise ValueError(
             f"NVFP4 prefill direct-pool scratch requires {req_bytes} bytes, got {scratch.nbytes}"
         )
-    if expert_tile_base.numel() < int(num_experts) + 1:
+    if (
+        expert_tile_base.dtype != torch.int32
+        or not expert_tile_base.is_contiguous()
+        or expert_tile_base.device != a.device
+        or expert_tile_base.numel() < int(num_experts) + 1
+    ):
         raise ValueError(
-            f"expert_tile_base requires {int(num_experts) + 1} entries, got {expert_tile_base.numel()}"
+            f"expert_tile_base must be contiguous int32 on a.device with >= {int(num_experts) + 1} "
+            f"entries, got {expert_tile_base.dtype} numel={expert_tile_base.numel()}"
+        )
+    if (
+        a1_gscale.dtype != torch.float32
+        or not a1_gscale.is_contiguous()
+        or a1_gscale.device != a.device
+        or int(a1_gscale.numel()) < 1
+    ):
+        raise ValueError(
+            "NVFP4 prefill direct-pool a1_gscale must be non-empty contiguous float32 on a.device"
         )
     effective_share_a1 = bool(share_a1_gscale or int(a1_gscale.numel()) == 1)
+    if not effective_share_a1 and int(a1_gscale.numel()) < int(num_experts):
+        raise ValueError(
+            f"NVFP4 prefill direct-pool per-expert a1_gscale requires >= {int(num_experts)} "
+            f"entries, got {int(a1_gscale.numel())}"
+        )
+    if num_valid_tokens is not None and (
+        num_valid_tokens.dtype != torch.int32
+        or not num_valid_tokens.is_contiguous()
+        or num_valid_tokens.device != a.device
+        or int(num_valid_tokens.numel()) < 1
+    ):
+        raise ValueError(
+            "NVFP4 prefill direct-pool num_valid_tokens must be non-empty contiguous int32 on a.device"
+        )
     has_valid_tokens = num_valid_tokens is not None
-    k_zero, k_cnt, k_pfx, k_tasks, k_pack = compile_nvfp4_prefill_direct_pool_prepare(
-        m=m,
-        k=k,
-        inter=inter,
-        top_k=top_k,
-        num_experts=num_experts,
-        ids_dtype=topk_ids.dtype,
-        weights_dtype=topk_weights.dtype,
-        source_tile_m=source_tile_m,
-        share_a1_gscale=effective_share_a1,
-        fast_math=fast_math,
-        has_valid_tokens=has_valid_tokens,
-        device_ordinal=a.device.index,
-    )
+    if compiled is None:
+        k_zero, k_cnt, k_pfx, k_tasks, k_pack = (
+            compile_nvfp4_prefill_direct_pool_prepare(
+                m=m,
+                k=k,
+                inter=inter,
+                top_k=top_k,
+                num_experts=num_experts,
+                ids_dtype=topk_ids.dtype,
+                weights_dtype=topk_weights.dtype,
+                source_tile_m=source_tile_m,
+                share_a1_gscale=effective_share_a1,
+                fast_math=fast_math,
+                has_valid_tokens=has_valid_tokens,
+                device_ordinal=a.device.index,
+            )
+        )
+    else:
+        k_zero, k_cnt, k_pfx, k_tasks, k_pack = compiled
     sb = int(scratch.data_ptr())
     gmem = cute.AddressSpace.gmem
     c_id = _dtype_to_cute(topk_ids.dtype)
@@ -1388,19 +1479,109 @@ def launch_nvfp4_prefill_direct_pool_wave(
     csf_w1s: torch.Tensor | None = None,
     csf_w2s: torch.Tensor | None = None,
     csf_scales_validated: bool = False,
+    reserve_sms: int = 0,
+    compiled: tuple[object, object] | None = None,
 ) -> None:
+    dev = output.device
     use_csf = validate_nvfp4_csf_inline_pair(
         csf_w1s,
         csf_w2s,
         k=int(k),
         inter=int(inter),
         num_experts=int(num_experts),
-        device=output.device,
+        device=dev,
         csf_scales_validated=bool(csf_scales_validated),
         caller_name="NVFP4 prefill direct-pool",
         w1s_name="csf_w1s",
         w2s_name="csf_w2s",
     )
+    if use_csf:
+        assert csf_w1s is not None and csf_w2s is not None
+        if _tensors_overlap_bytes(csf_w1s, device_pool) or _tensors_overlap_bytes(
+            csf_w2s, device_pool
+        ):
+            raise ValueError(
+                "NVFP4 prefill direct-pool inline CSF scales require dedicated "
+                "CSF scale planes separate from weight slab storage"
+            )
+    if (
+        output.shape != (int(m), int(k))
+        or output.dtype != torch.bfloat16
+        or not output.is_contiguous()
+        or dev.type != "cuda"
+        or int(output.data_ptr()) % 16 != 0
+    ):
+        raise ValueError(
+            "NVFP4 prefill direct-pool output must be 16-byte aligned contiguous CUDA bfloat16 "
+            f"of shape {(int(m), int(k))}"
+        )
+    if (
+        not device_pool.is_contiguous()
+        or int(device_pool.data_ptr()) % 16 != 0
+        or device_pool.device != dev
+    ):
+        raise ValueError(
+            "NVFP4 prefill direct-pool device_pool must be 16-byte aligned contiguous on output.device"
+        )
+    if (
+        not scratch.is_contiguous()
+        or int(scratch.data_ptr()) % 16 != 0
+        or scratch.device != dev
+    ):
+        raise ValueError(
+            "NVFP4 prefill direct-pool scratch must be 16-byte aligned contiguous on output.device"
+        )
+    if (
+        expert_tile_base.dtype != torch.int32
+        or not expert_tile_base.is_contiguous()
+        or expert_tile_base.device != dev
+        or int(expert_tile_base.numel()) < int(num_experts) + 1
+    ):
+        raise ValueError(
+            f"expert_tile_base must be contiguous int32 on output.device with >= {int(num_experts) + 1} entries"
+        )
+    if (
+        slot_map.dtype != torch.int32
+        or not slot_map.is_contiguous()
+        or slot_map.device != dev
+        or int(slot_map.numel()) < int(num_experts)
+    ):
+        raise ValueError(
+            f"slot_map must be contiguous int32 on output.device with >= {int(num_experts)} entries"
+        )
+    if (
+        active_flag.dtype != torch.int32
+        or not active_flag.is_contiguous()
+        or active_flag.device != dev
+        or int(active_flag.numel()) < 1
+    ):
+        raise ValueError(
+            "active_flag must be non-empty contiguous int32 on output.device"
+        )
+    for alpha_name, alpha_t in (("w1_alphas", w1_alphas), ("w2_alphas", w2_alphas)):
+        if (
+            alpha_t.dtype != torch.float32
+            or not alpha_t.is_contiguous()
+            or alpha_t.device != dev
+            or int(alpha_t.numel()) < int(num_experts)
+        ):
+            raise ValueError(
+                f"{alpha_name} must be contiguous float32 on output.device with >= {int(num_experts)} entries"
+            )
+    if (
+        a2_gscale.dtype != torch.float32
+        or not a2_gscale.is_contiguous()
+        or a2_gscale.device != dev
+        or int(a2_gscale.numel()) < 1
+    ):
+        raise ValueError(
+            "a2_gscale must be non-empty contiguous float32 on output.device"
+        )
+    per_expert_a2 = int(a2_gscale.numel()) > 1
+    if per_expert_a2 and int(a2_gscale.numel()) < int(num_experts):
+        raise ValueError(
+            f"per-expert a2_gscale requires >= {int(num_experts)} entries, got {int(a2_gscale.numel())}"
+        )
     layout, req_bytes, _, _ = nvfp4_prefill_direct_pool_scratch_layout(
         m, k, inter, top_k, num_experts, source_tile_m
     )
@@ -1408,22 +1589,25 @@ def launch_nvfp4_prefill_direct_pool_wave(
         raise ValueError(
             f"NVFP4 prefill direct-pool scratch requires {req_bytes} bytes, got {scratch.nbytes}"
         )
-    per_expert_a2 = int(a2_gscale.numel()) > 1
-    k_p1, k_p2 = compile_nvfp4_prefill_direct_pool_wave(
-        m=m,
-        k=k,
-        inter=inter,
-        top_k=top_k,
-        num_experts=num_experts,
-        w13_layout=w13_layout,
-        source_tile_m=source_tile_m,
-        per_expert_a2=per_expert_a2,
-        swiglu_limit=swiglu_limit,
-        swiglu_clamp_after_silu=swiglu_clamp_after_silu,
-        fast_math=fast_math,
-        csf_inline_scales=use_csf,
-        device_ordinal=output.device.index,
-    )
+    if compiled is None:
+        k_p1, k_p2 = compile_nvfp4_prefill_direct_pool_wave(
+            m=m,
+            k=k,
+            inter=inter,
+            top_k=top_k,
+            num_experts=num_experts,
+            w13_layout=w13_layout,
+            source_tile_m=source_tile_m,
+            per_expert_a2=per_expert_a2,
+            swiglu_limit=swiglu_limit,
+            swiglu_clamp_after_silu=swiglu_clamp_after_silu,
+            fast_math=fast_math,
+            csf_inline_scales=use_csf,
+            reserve_sms=reserve_sms,
+            device_ordinal=output.device.index,
+        )
+    else:
+        k_p1, k_p2 = compiled
     sb = int(scratch.data_ptr())
     gmem = cute.AddressSpace.gmem
     p_te = make_ptr(Int32, sb + layout["task_expert"][0], gmem, assumed_align=16)

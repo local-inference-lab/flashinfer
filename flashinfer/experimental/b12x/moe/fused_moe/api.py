@@ -19,6 +19,8 @@ from ._binding_ops import (
     prepared_moe_out,
     prepared_moe_prequant_out,
     prepared_nvfp4_decode_tc_direct_pool,
+    prepared_nvfp4_prefill_direct_pool_prepare,
+    prepared_nvfp4_prefill_direct_pool_wave,
     prepared_routed_moe_out,
     release_scale_templates,
     release_weight_views,
@@ -54,13 +56,16 @@ from ._tuning import (
     MoeDecodeConfig,
     MoeDecodeQuery,
     MoeNvfp4DecodeTcDirectPoolQuery,
+    MoeNvfp4PrefillDirectPoolQuery,
 )
 from ._preparation import (
     FC2Invocation,
     Nvfp4DecodeTcDirectPoolInvocation,
+    Nvfp4PrefillDirectPoolInvocation,
     RouteTopKInvocation,
     plan_fc2 as _plan_fc2,
     plan_nvfp4_decode_tc_direct_pool,
+    plan_nvfp4_prefill_direct_pool,
     plan_route_topk as _plan_route_topk,
 )
 from .execution import (
@@ -501,6 +506,62 @@ def run_sparse(plan: Plan, *, binding: SparseBinding):
     return _state_for(plan, binding.hidden_states).run_sparse(binding)
 
 
+def nvfp4_decode_tc_direct_pool_supported(
+    *,
+    k: int,
+    inter: int,
+    m: int,
+    top_k: int,
+    activation: str = "silu",
+    w13_layout: str = "w13",
+    **kwargs,
+) -> bool:
+    """Return whether NVFP4 decode TC direct-pool supports the given geometry."""
+    from b12x.moe._shared.kernels.nvfp4_decode_tc import nvfp4_decode_tc_supported
+
+    return bool(
+        nvfp4_decode_tc_supported(
+            k=k,
+            inter=inter,
+            m=m,
+            top_k=top_k,
+            activation=activation,
+            w13_layout=w13_layout,
+            **kwargs,
+        )
+    )
+
+
+def nvfp4_prefill_direct_pool_supported(
+    *,
+    k: int,
+    inter: int,
+    m: int,
+    top_k: int,
+    source_tile_m: int = 64,
+    activation: str = "silu",
+    w13_layout: str = "w13",
+    **kwargs,
+) -> bool:
+    """Return whether NVFP4 prefill direct-pool supports the given geometry."""
+    from b12x.moe._shared.kernels.nvfp4_prefill_direct_pool import (
+        nvfp4_prefill_direct_pool_supported as _supported,
+    )
+
+    return bool(
+        _supported(
+            k=k,
+            inter=inter,
+            m=m,
+            top_k=top_k,
+            source_tile_m=source_tile_m,
+            activation=activation,
+            w13_layout=w13_layout,
+            **kwargs,
+        )
+    )
+
+
 def run_nvfp4_decode_tc_direct_pool(
     plan: Plan,
     *,
@@ -522,6 +583,9 @@ def run_nvfp4_decode_tc_direct_pool(
     off_w2: int,
     off_w1s: int,
     off_w2s: int,
+    w1s_csf: torch.Tensor | None = None,
+    w2s_csf: torch.Tensor | None = None,
+    csf_scales_validated: bool = False,
 ) -> torch.Tensor:
     """Run NVFP4 decode TC direct-pool MoE through its prepared Plan without lazy compilation."""
     state = require_prepared(plan, "moe.nvfp4_decode_tc_direct_pool", a.device)
@@ -544,6 +608,79 @@ def run_nvfp4_decode_tc_direct_pool(
         off_w2=off_w2,
         off_w1s=off_w1s,
         off_w2s=off_w2s,
+        w1s_csf=w1s_csf,
+        w2s_csf=w2s_csf,
+        csf_scales_validated=csf_scales_validated,
+    )
+
+
+def run_nvfp4_prefill_direct_pool_prepare(
+    plan: Plan,
+    *,
+    a: torch.Tensor,
+    topk_ids: torch.Tensor,
+    topk_weights: torch.Tensor,
+    a1_gscale: torch.Tensor,
+    scratch: torch.Tensor,
+    expert_tile_base: torch.Tensor,
+    output: torch.Tensor,
+    num_valid_tokens: torch.Tensor | None = None,
+) -> None:
+    """Prepare NVFP4 prefill direct-pool tiles through a prepared Plan."""
+    state = require_prepared(plan, "moe.nvfp4_prefill_direct_pool", a.device)
+    state.run_prepare(
+        a=a,
+        topk_ids=topk_ids,
+        topk_weights=topk_weights,
+        a1_gscale=a1_gscale,
+        scratch=scratch,
+        expert_tile_base=expert_tile_base,
+        output=output,
+        num_valid_tokens=num_valid_tokens,
+    )
+
+
+def run_nvfp4_prefill_direct_pool_wave(
+    plan: Plan,
+    *,
+    device_pool: torch.Tensor,
+    expert_tile_base: torch.Tensor,
+    slot_map: torch.Tensor,
+    active_flag: torch.Tensor,
+    w1_alphas: torch.Tensor,
+    a2_gscale: torch.Tensor,
+    w2_alphas: torch.Tensor,
+    scratch: torch.Tensor,
+    output: torch.Tensor,
+    slab_bytes: int,
+    off_w1: int,
+    off_w2: int,
+    off_w1s: int,
+    off_w2s: int,
+    w1s_csf: torch.Tensor | None = None,
+    w2s_csf: torch.Tensor | None = None,
+    csf_scales_validated: bool = False,
+) -> None:
+    """Execute one NVFP4 prefill direct-pool wave through a prepared Plan."""
+    state = require_prepared(plan, "moe.nvfp4_prefill_direct_pool", output.device)
+    state.run_wave(
+        device_pool=device_pool,
+        expert_tile_base=expert_tile_base,
+        slot_map=slot_map,
+        active_flag=active_flag,
+        w1_alphas=w1_alphas,
+        a2_gscale=a2_gscale,
+        w2_alphas=w2_alphas,
+        scratch=scratch,
+        output=output,
+        slab_bytes=slab_bytes,
+        off_w1=off_w1,
+        off_w2=off_w2,
+        off_w1s=off_w1s,
+        off_w2s=off_w2s,
+        w1s_csf=w1s_csf,
+        w2s_csf=w2s_csf,
+        csf_scales_validated=csf_scales_validated,
     )
 
 
@@ -579,11 +716,13 @@ __all__ = [
     "RouteTopKInvocation",
     "FC2Invocation",
     "Nvfp4DecodeTcDirectPoolInvocation",
+    "Nvfp4PrefillDirectPoolInvocation",
     "SparseBinding",
     "MoEGeometry",
     "MoeDecodeConfig",
     "MoeDecodeQuery",
     "MoeNvfp4DecodeTcDirectPoolQuery",
+    "MoeNvfp4PrefillDirectPoolQuery",
     "PackedSource",
     "PackedSourceFormat",
     "PackedWeights",
@@ -611,17 +750,22 @@ __all__ = [
     "expand_scales",
     "uses_expanded_nvfp4_scales",
     "is_supported",
+    "nvfp4_decode_tc_direct_pool_supported",
+    "nvfp4_prefill_direct_pool_supported",
     "plan_execution",
     "plan_scale_expansion",
     "plan_route_topk",
     "plan_fc2",
     "plan_nvfp4_decode_tc_direct_pool",
+    "plan_nvfp4_prefill_direct_pool",
     "plan_weights",
     "prepare_weights",
     "route_topk",
     "route",
     "run_fc2",
     "run_nvfp4_decode_tc_direct_pool",
+    "run_nvfp4_prefill_direct_pool_prepare",
+    "run_nvfp4_prefill_direct_pool_wave",
     "run_sparse",
     "run",
     "B12XFP4ExpertWeights",
@@ -633,6 +777,8 @@ __all__ = [
     "prepared_moe_out",
     "prepared_moe_prequant_out",
     "prepared_nvfp4_decode_tc_direct_pool",
+    "prepared_nvfp4_prefill_direct_pool_prepare",
+    "prepared_nvfp4_prefill_direct_pool_wave",
     "prepared_routed_moe_out",
     "release_scale_templates",
     "release_weight_views",
