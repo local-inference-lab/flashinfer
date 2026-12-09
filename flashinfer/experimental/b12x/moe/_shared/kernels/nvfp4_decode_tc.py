@@ -2454,7 +2454,7 @@ def compile_nvfp4_decode_tc(
             Int32(r_max),
             st,
             compile_spec=KernelCompileSpec.from_key(
-                "moe.nvfp4_decode_tc.group", 4, spec_key
+                "moe.nvfp4_decode_tc.group", 3, spec_key
             ),
         )
         k_qa = b12x_compile(
@@ -2476,7 +2476,7 @@ def compile_nvfp4_decode_tc(
             st,
             compile_spec=KernelCompileSpec.from_key(
                 "moe.nvfp4_decode_tc.quanta",
-                3,
+                2,
                 (
                     int(k),
                     r_max,
@@ -2519,7 +2519,7 @@ def compile_nvfp4_decode_tc(
             st,
             compile_spec=KernelCompileSpec.from_key(
                 "moe.nvfp4_decode_tc.fc1",
-                3,
+                2,
                 (
                     int(k),
                     int(inter),
@@ -2567,7 +2567,7 @@ def compile_nvfp4_decode_tc(
             st,
             compile_spec=KernelCompileSpec.from_key(
                 "moe.nvfp4_decode_tc.fc2",
-                2,
+                1,
                 (
                     int(k),
                     int(inter),

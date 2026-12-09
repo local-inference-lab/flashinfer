@@ -3574,6 +3574,7 @@ class _Nvfp4PrefillDirectPoolState:
     prepare_masked: tuple[object, object, object, object, object]
     wave: tuple[object, object]
     device: torch.device
+    max_active_clusters: int
 
     def run_prepare(
         self,
@@ -3672,9 +3673,9 @@ class _Nvfp4PrefillDirectPoolState:
 
         query = self.query
         min_a2 = query.num_experts if query.per_expert_a2 else 1
-        if (
-            int(a2_gscale.numel()) < min_a2
-            or (int(a2_gscale.numel()) > 1) != query.per_expert_a2
+        if int(a2_gscale.numel()) < min_a2 or (
+            query.num_experts > 1
+            and (int(a2_gscale.numel()) > 1) != query.per_expert_a2
         ):
             raise ValueError(
                 "NVFP4 prefill direct-pool a2_gscale granularity differs from prepared plan"
@@ -3723,7 +3724,7 @@ class _Nvfp4PrefillDirectPoolState:
             csf_w1s=w1s_csf,
             csf_w2s=w2s_csf,
             csf_scales_validated=bool(csf_scales_validated),
-            reserve_sms=query.reserve_sms,
+            max_active_clusters=self.max_active_clusters,
             compiled=self.wave,
         )
 
@@ -3780,7 +3781,6 @@ def compile_nvfp4_prefill_direct_pool(query_payload, ordinal):
         swiglu_clamp_after_silu=query.swiglu_clamp_after_silu,
         fast_math=query.fast_math,
         csf_inline_scales=query.csf_inline_scales,
-        reserve_sms=query.reserve_sms,
         device_ordinal=dev_idx,
     )
     return (prepare_unmasked, prepare_masked, wave)
@@ -3847,12 +3847,23 @@ def plan_nvfp4_prefill_direct_pool(
         )
         all_kernels = (*prepare_unmasked, *prepare_masked, *wave)
         load_programs(all_kernels)
+        target_device = torch.device("cuda", detected_device.ordinal)
+        with torch.cuda.device(detected_device.ordinal):
+            active_sms = get_active_sm_count(target_device)
+            max_active_clusters = int(
+                effective_cooperative_sms(
+                    target_device,
+                    query.reserve_sms,
+                    available_sms=active_sms,
+                )
+            )
         state = _Nvfp4PrefillDirectPoolState(
             query=query,
             prepare_unmasked=prepare_unmasked,
             prepare_masked=prepare_masked,
             wave=wave,
-            device=torch.device("cuda", detected_device.ordinal),
+            device=target_device,
+            max_active_clusters=max_active_clusters,
         )
         return attach_programs(state, *all_kernels)
 

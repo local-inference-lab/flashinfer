@@ -1561,3 +1561,958 @@ def test_nvfp4_prefill_direct_pool_plan_session_reserve_sms_and_graph_replay() -
     finally:
         result.close()
         session.close()
+
+
+def test_nvfp4_prefill_direct_pool_green_context_compile_pool_and_partition_isolation(
+    monkeypatch,
+) -> None:
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+
+    from b12x._lib import compile_plan, program_cache
+    from b12x._lib.compile_plan import ProgramKey, observe_programs
+    from b12x.moe._shared.kernels import nvfp4_prefill_direct_pool as dp_mod
+    from b12x.moe.fused_moe import _preparation as moe_prep
+    from b12x.moe.fused_moe._tuning import NVFP4_PREFILL_DIRECT_POOL_TUNING
+    from b12x.preparation import DetectedDevice, DeviceIdentity
+
+    device = DetectedDevice(
+        0, DeviceIdentity("nvidia", (12, 0), 170, "synthetic SM120")
+    )
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(torch.cuda, "device", lambda _ordinal: nullcontext())
+    monkeypatch.setattr(dp_mod, "current_cuda_stream", lambda: object())
+    monkeypatch.setattr(dp_mod, "make_ptr", lambda *_args, **_kwargs: object())
+    monkeypatch.setattr(dp_mod, "_PREPARE_CACHE", {})
+    monkeypatch.setattr(dp_mod, "_WAVE_CACHE", {})
+
+    # reserve_sms >= physical device SM count fails fast during query validation.
+    with pytest.raises(ValueError, match="reserve_sms"):
+        NVFP4_PREFILL_DIRECT_POOL_TUNING.validate_query(
+            fused_moe.Nvfp4PrefillDirectPoolInvocation(
+                max_tokens=128,
+                hidden_size=2560,
+                intermediate_size=640,
+                top_k=4,
+                num_experts=16,
+                reserve_sms=170,
+            ).query(),
+            device.identity,
+        )
+
+    compiled_specs: list[tuple[str, str]] = []
+    programs_by_key: dict[tuple[str, str], compile_plan.CompiledCuTeProgram] = {}
+    forbid_new_compile = False
+
+    def fake_b12x_compile(*_args, compile_spec=None, **_kwargs):
+        assert compile_spec is not None
+        spec_id = (compile_spec.kernel_id, compile_spec.hash_key)
+        program = programs_by_key.get(spec_id)
+        if program is None:
+            if forbid_new_compile:
+                raise RuntimeError(
+                    "no-compilation phase encountered an unplanned CuTe program: "
+                    f"{compile_spec.kernel_id}"
+                )
+            program = compile_plan.CompiledCuTeProgram(
+                lambda: None,
+                ProgramKey(
+                    "cute",
+                    f"{len(programs_by_key) + 1:064x}",
+                    compile_spec.kernel_id,
+                ),
+            )
+            programs_by_key[spec_id] = program
+            compiled_specs.append(spec_id)
+        compile_plan.record_program(program.__b12x_programs__[0], program)
+        return program
+
+    monkeypatch.setattr(dp_mod, "b12x_compile", fake_b12x_compile)
+    monkeypatch.setattr(moe_prep, "load_programs", lambda _programs: None)
+
+    inv_r4 = fused_moe.Nvfp4PrefillDirectPoolInvocation(
+        max_tokens=128,
+        hidden_size=2560,
+        intermediate_size=640,
+        top_k=4,
+        num_experts=16,
+        reserve_sms=4,
+    )
+    inv_r0 = fused_moe.Nvfp4PrefillDirectPoolInvocation(
+        max_tokens=128,
+        hidden_size=2560,
+        intermediate_size=640,
+        top_k=4,
+        num_experts=16,
+        reserve_sms=0,
+    )
+    plan_r4 = fused_moe.plan_nvfp4_prefill_direct_pool(inv_r4, device="cuda:0")
+    plan_r0 = fused_moe.plan_nvfp4_prefill_direct_pool(inv_r0, device="cuda:0")
+    (job_r4,) = plan_r4._compile_jobs(None, device)
+    (job_r0,) = plan_r0._compile_jobs(None, device)
+
+    cache_scope = program_cache.PreparationProgramCache()
+    try:
+        with cache_scope.activate():
+            # Simulate offline CompilePool worker compiling with physical SM count.
+            monkeypatch.setenv("B12X_OFFLINE_COMPILE_DEVICE_ORDINAL", "0")
+            with (
+                compile_plan.retain_compiled_programs(),
+                observe_programs() as expected_programs,
+            ):
+                worker_bundle = job_r4.invoke()
+                worker_specs = list(compiled_specs)
+                assert len(worker_specs) > 0
+                # Wave compile specs are invariant across reserve_sms.
+                job_r0.invoke()
+                assert len(compiled_specs) == len(worker_specs)
+
+            # Parent process enters a 32-SM Green Context and materializes with
+            # no new compilation permitted (mirroring PreparationSession._instantiate).
+            monkeypatch.delenv("B12X_OFFLINE_COMPILE_DEVICE_ORDINAL", raising=False)
+            monkeypatch.setattr(moe_prep, "get_active_sm_count", lambda _dev: 32)
+            forbid_new_compile = True
+            with observe_programs() as used_32:
+                state_32 = plan_r4._materialize(SimpleNamespace(config=None), device)
+            assert used_32 - expected_programs == set()
+            assert state_32.max_active_clusters == 28
+            assert state_32.wave is worker_bundle[2]
+            assert len(compiled_specs) == len(worker_specs)
+
+            # Switching to a 64-SM Green Context in the same PreparationProgramCache
+            # reuses the compiled wave bundle while updating max_active_clusters.
+            monkeypatch.setattr(moe_prep, "get_active_sm_count", lambda _dev: 64)
+            with observe_programs() as used_64:
+                state_64 = plan_r4._materialize(SimpleNamespace(config=None), device)
+            assert used_64 - expected_programs == set()
+            assert state_64.max_active_clusters == 60
+            assert state_64.wave is worker_bundle[2]
+            assert len(compiled_specs) == len(worker_specs)
+
+            # reserve_sms >= active Green Context SMs is rejected at materialize.
+            plan_r32 = fused_moe.plan_nvfp4_prefill_direct_pool(
+                fused_moe.Nvfp4PrefillDirectPoolInvocation(
+                    max_tokens=128,
+                    hidden_size=2560,
+                    intermediate_size=640,
+                    top_k=4,
+                    num_experts=16,
+                    reserve_sms=32,
+                ),
+                device="cuda:0",
+            )
+            monkeypatch.setattr(moe_prep, "get_active_sm_count", lambda _dev: 32)
+            with pytest.raises(ValueError, match=r"reserve_sms must be in \[0, 32\)"):
+                plan_r32._materialize(SimpleNamespace(config=None), device)
+    finally:
+        cache_scope.clear()
+
+
+def test_nvfp4_prefill_direct_pool_bundle_validation_and_single_expert_a2_guard(
+    monkeypatch,
+) -> None:
+    import pickle
+
+    from b12x.moe._shared.kernels import nvfp4_prefill_direct_pool as dp_mod
+    from b12x.moe.fused_moe._preparation import (
+        Nvfp4PrefillDirectPoolInvocation,
+        _Nvfp4PrefillDirectPoolState,
+    )
+
+    prep_bundle = dp_mod._Nvfp4PrefillDirectPoolPrepareBundle(
+        ("k0", "k1", "k2", "k3", "k4"),
+        m=64,
+        k=256,
+        inter=128,
+        top_k=2,
+        num_experts=4,
+        ids_dtype=torch.int32,
+        weights_dtype=torch.float32,
+        source_tile_m=64,
+        share_a1_gscale=False,
+        fast_math=True,
+        has_valid_tokens=True,
+        device_ordinal=0,
+    )
+    wave_bundle = dp_mod._Nvfp4PrefillDirectPoolWaveBundle(
+        ("kp1", "kp2"),
+        m=64,
+        k=256,
+        inter=128,
+        top_k=2,
+        num_experts=4,
+        w13_layout="w13",
+        source_tile_m=64,
+        per_expert_a2=True,
+        swiglu_limit=None,
+        swiglu_clamp_after_silu=False,
+        fast_math=True,
+        csf_inline_scales=False,
+        device_ordinal=0,
+    )
+    for protocol in range(pickle.HIGHEST_PROTOCOL + 1):
+        restored_prep = pickle.loads(pickle.dumps(prep_bundle, protocol=protocol))
+        assert isinstance(restored_prep, dp_mod._Nvfp4PrefillDirectPoolPrepareBundle)
+        assert tuple(restored_prep) == ("k0", "k1", "k2", "k3", "k4")
+        assert restored_prep.has_valid_tokens is True
+        restored_wave = pickle.loads(pickle.dumps(wave_bundle, protocol=protocol))
+        assert isinstance(restored_wave, dp_mod._Nvfp4PrefillDirectPoolWaveBundle)
+        assert tuple(restored_wave) == ("kp1", "kp2")
+        assert restored_wave.per_expert_a2 is True
+
+    # Verify _Nvfp4PrefillDirectPoolState.run_wave accepts num_experts == 1 with
+    # per_expert_a2=True and a 1-element a2_gscale, forwarding max_active_clusters.
+    captured_wave_kwargs: dict[str, object] = {}
+
+    def fake_launch_wave(**kwargs):
+        captured_wave_kwargs.update(kwargs)
+
+    monkeypatch.setattr(
+        dp_mod, "launch_nvfp4_prefill_direct_pool_wave", fake_launch_wave
+    )
+    single_expert_query = Nvfp4PrefillDirectPoolInvocation(
+        max_tokens=64,
+        hidden_size=256,
+        intermediate_size=128,
+        top_k=1,
+        num_experts=1,
+        per_expert_a2=True,
+        reserve_sms=4,
+    ).query()
+    single_expert_wave = dp_mod._Nvfp4PrefillDirectPoolWaveBundle(
+        ("kp1", "kp2"),
+        m=64,
+        k=256,
+        inter=128,
+        top_k=1,
+        num_experts=1,
+        w13_layout="w13",
+        source_tile_m=64,
+        per_expert_a2=True,
+        swiglu_limit=None,
+        swiglu_clamp_after_silu=False,
+        fast_math=True,
+        csf_inline_scales=False,
+        device_ordinal=0,
+    )
+    state = _Nvfp4PrefillDirectPoolState(
+        query=single_expert_query,
+        prepare_unmasked=prep_bundle,
+        prepare_masked=prep_bundle,
+        wave=single_expert_wave,
+        device=torch.device("cpu"),
+        max_active_clusters=28,
+    )
+    dummy = torch.zeros((1,), dtype=torch.int32)
+    dummy_f32 = torch.ones((1,), dtype=torch.float32)
+    state.run_wave(
+        device_pool=torch.zeros((16,), dtype=torch.uint8),
+        expert_tile_base=torch.zeros((2,), dtype=torch.int32),
+        slot_map=dummy,
+        active_flag=dummy,
+        w1_alphas=dummy_f32,
+        a2_gscale=dummy_f32,
+        w2_alphas=dummy_f32,
+        scratch=torch.zeros((16,), dtype=torch.uint8),
+        output=torch.zeros((64, 256), dtype=torch.bfloat16),
+        slab_bytes=16,
+        off_w1=0,
+        off_w2=0,
+        off_w1s=0,
+        off_w2s=0,
+    )
+    assert captured_wave_kwargs["max_active_clusters"] == 28
+    assert captured_wave_kwargs["compiled"] is single_expert_wave
+
+    # When num_experts > 1, mismatched a2_gscale granularity is still rejected.
+    multi_expert_state = _Nvfp4PrefillDirectPoolState(
+        query=Nvfp4PrefillDirectPoolInvocation(
+            max_tokens=64,
+            hidden_size=256,
+            intermediate_size=128,
+            top_k=2,
+            num_experts=4,
+            per_expert_a2=False,
+        ).query(),
+        prepare_unmasked=prep_bundle,
+        prepare_masked=prep_bundle,
+        wave=wave_bundle,
+        device=torch.device("cpu"),
+        max_active_clusters=28,
+    )
+    with pytest.raises(ValueError, match="a2_gscale granularity differs"):
+        multi_expert_state.run_wave(
+            device_pool=torch.zeros((16,), dtype=torch.uint8),
+            expert_tile_base=torch.zeros((5,), dtype=torch.int32),
+            slot_map=torch.zeros((4,), dtype=torch.int32),
+            active_flag=dummy,
+            w1_alphas=torch.ones((4,), dtype=torch.float32),
+            a2_gscale=torch.ones((4,), dtype=torch.float32),
+            w2_alphas=torch.ones((4,), dtype=torch.float32),
+            scratch=torch.zeros((16,), dtype=torch.uint8),
+            output=torch.zeros((64, 256), dtype=torch.bfloat16),
+            slab_bytes=16,
+            off_w1=0,
+            off_w2=0,
+            off_w1s=0,
+            off_w2s=0,
+        )
+
+
+def test_nvfp4_prefill_direct_pool_launch_bundle_validation_gpu() -> None:
+    require_b12x()
+    device = torch.device("cuda:0")
+    from b12x.moe._shared.kernels.nvfp4_prefill_direct_pool import (
+        _Nvfp4PrefillDirectPoolPrepareBundle,
+        _Nvfp4PrefillDirectPoolWaveBundle,
+        launch_nvfp4_prefill_direct_pool_prepare,
+        launch_nvfp4_prefill_direct_pool_wave,
+    )
+
+    m, k, inter, top_k, num_experts = 64, 256, 128, 2, 4
+    scratch_bytes = nvfp4_prefill_direct_pool_scratch_nbytes(
+        m, k, inter, top_k, num_experts, 64
+    )
+    a = torch.zeros((m, k), dtype=torch.bfloat16, device=device)
+    topk_ids = torch.zeros((m, top_k), dtype=torch.int32, device=device)
+    topk_weights = torch.ones((m, top_k), dtype=torch.float32, device=device)
+    a1_gscale = torch.ones((num_experts,), dtype=torch.float32, device=device)
+    scratch = torch.zeros((scratch_bytes,), dtype=torch.uint8, device=device)
+    expert_tile_base = torch.zeros((num_experts + 1,), dtype=torch.int32, device=device)
+    output = torch.zeros((m, k), dtype=torch.bfloat16, device=device)
+
+    # Raw tuple must be rejected on prepare.
+    with pytest.raises(TypeError, match="bundle returned by"):
+        launch_nvfp4_prefill_direct_pool_prepare(
+            a=a,
+            topk_ids=topk_ids,
+            topk_weights=topk_weights,
+            a1_gscale=a1_gscale,
+            scratch=scratch,
+            expert_tile_base=expert_tile_base,
+            output=output,
+            num_experts=num_experts,
+            inter=inter,
+            compiled=("k0", "k1", "k2", "k3", "k4"),  # type: ignore[arg-type]
+        )
+
+    # Masked bundle with num_valid_tokens=None must be rejected.
+    masked_bundle = _Nvfp4PrefillDirectPoolPrepareBundle(
+        ("k0", "k1", "k2", "k3", "k4"),
+        m=m,
+        k=k,
+        inter=inter,
+        top_k=top_k,
+        num_experts=num_experts,
+        ids_dtype=torch.int32,
+        weights_dtype=torch.float32,
+        source_tile_m=64,
+        share_a1_gscale=False,
+        fast_math=True,
+        has_valid_tokens=True,
+        device_ordinal=0,
+    )
+    with pytest.raises(ValueError, match="has_valid_tokens"):
+        launch_nvfp4_prefill_direct_pool_prepare(
+            a=a,
+            topk_ids=topk_ids,
+            topk_weights=topk_weights,
+            a1_gscale=a1_gscale,
+            scratch=scratch,
+            expert_tile_base=expert_tile_base,
+            output=output,
+            num_experts=num_experts,
+            inter=inter,
+            num_valid_tokens=None,
+            compiled=masked_bundle,
+        )
+
+    pool = torch.zeros((4096,), dtype=torch.uint8, device=device)
+    slot_map = torch.arange(num_experts, dtype=torch.int32, device=device)
+    active_flag = torch.ones((1,), dtype=torch.int32, device=device)
+    alphas = torch.ones((num_experts,), dtype=torch.float32, device=device)
+    a2_gscale = torch.ones((num_experts,), dtype=torch.float32, device=device)
+
+    # Raw tuple must be rejected on wave.
+    with pytest.raises(TypeError, match="bundle returned by"):
+        launch_nvfp4_prefill_direct_pool_wave(
+            device_pool=pool,
+            expert_tile_base=expert_tile_base,
+            slot_map=slot_map,
+            active_flag=active_flag,
+            w1_alphas=alphas,
+            a2_gscale=a2_gscale,
+            w2_alphas=alphas,
+            scratch=scratch,
+            output=output,
+            m=m,
+            k=k,
+            inter=inter,
+            top_k=top_k,
+            num_experts=num_experts,
+            slab_bytes=1024,
+            off_w1=0,
+            off_w2=0,
+            off_w1s=0,
+            off_w2s=0,
+            compiled=("kp1", "kp2"),  # type: ignore[arg-type]
+        )
+
+    # Wave bundle with mismatched csf_inline_scales must be rejected.
+    csf_wave_bundle = _Nvfp4PrefillDirectPoolWaveBundle(
+        ("kp1", "kp2"),
+        m=m,
+        k=k,
+        inter=inter,
+        top_k=top_k,
+        num_experts=num_experts,
+        w13_layout="w13",
+        source_tile_m=64,
+        per_expert_a2=True,
+        swiglu_limit=None,
+        swiglu_clamp_after_silu=False,
+        fast_math=True,
+        csf_inline_scales=True,
+        device_ordinal=0,
+    )
+    with pytest.raises(ValueError, match="csf_inline_scales"):
+        launch_nvfp4_prefill_direct_pool_wave(
+            device_pool=pool,
+            expert_tile_base=expert_tile_base,
+            slot_map=slot_map,
+            active_flag=active_flag,
+            w1_alphas=alphas,
+            a2_gscale=a2_gscale,
+            w2_alphas=alphas,
+            scratch=scratch,
+            output=output,
+            m=m,
+            k=k,
+            inter=inter,
+            top_k=top_k,
+            num_experts=num_experts,
+            slab_bytes=1024,
+            off_w1=0,
+            off_w2=0,
+            off_w1s=0,
+            off_w2s=0,
+            compiled=csf_wave_bundle,
+        )
+
+    # Passing both reserve_sms > 0 and max_active_clusters must be rejected.
+    with pytest.raises(ValueError, match="cannot specify both"):
+        launch_nvfp4_prefill_direct_pool_wave(
+            device_pool=pool,
+            expert_tile_base=expert_tile_base,
+            slot_map=slot_map,
+            active_flag=active_flag,
+            w1_alphas=alphas,
+            a2_gscale=a2_gscale,
+            w2_alphas=alphas,
+            scratch=scratch,
+            output=output,
+            m=m,
+            k=k,
+            inter=inter,
+            top_k=top_k,
+            num_experts=num_experts,
+            slab_bytes=1024,
+            off_w1=0,
+            off_w2=0,
+            off_w1s=0,
+            off_w2s=0,
+            reserve_sms=4,
+            max_active_clusters=16,
+            compiled=csf_wave_bundle,
+        )
+
+
+def test_nvfp4_prefill_direct_pool_plan_session_csf_inline_scales_and_graph_replay() -> (
+    None
+):
+    require_b12x()
+    device = torch.device("cuda:0")
+    m, hidden_size, intermediate_size, top_k, num_experts = 128, 2560, 640, 4, 16
+    source_tile_m = 64
+    if not fused_moe.nvfp4_prefill_direct_pool_supported(
+        k=hidden_size,
+        inter=intermediate_size,
+        m=m,
+        top_k=top_k,
+        source_tile_m=source_tile_m,
+        csf_inline_scales=True,
+    ):
+        pytest.skip(
+            "SM120+ NVFP4 prefill direct-pool CSF not supported for this geometry"
+        )
+
+    from b12x._lib.quant._csf_prepare import prepare_csf_payload
+    from b12x.loader._csf_source import upload_csf_planes
+
+    from .test_nvfp4_csf import compress_fixture
+    from .test_nvfp4_decode_tc import _inject_csf_exception_regimes
+
+    w1_fp4, w1_s, w1_alpha, a1_gs, w2_fp4, w2_s, w2_alpha, a2_gs = _make_nvfp4_weights(
+        num_experts, hidden_size, intermediate_size, device, seed=7171
+    )
+    w1_s = _inject_csf_exception_regimes(w1_s, 2 * intermediate_size, hidden_size // 16)
+    w2_s = _inject_csf_exception_regimes(w2_s, hidden_size, intermediate_size // 16)
+    p13 = prepare_csf_payload(
+        upload_csf_planes(
+            compress_fixture(w1_s, 2 * intermediate_size, hidden_size // 16).planes,
+            device=device,
+        )
+    )
+    p2 = prepare_csf_payload(
+        upload_csf_planes(
+            compress_fixture(w2_s, hidden_size, intermediate_size // 16).planes,
+            device=device,
+        )
+    )
+    w1s_csf_storage = p13.storage
+    w2s_csf_storage = p2.storage
+
+    # Weight-only direct-pool slabs (no uncompressed block scales in pool slabs).
+    b_w1 = w1_fp4[0].nbytes
+    b_w2 = w2_fp4[0].nbytes
+    slab_bytes = ((b_w1 + b_w2 + 4095) // 4096) * 4096
+    slabs = torch.zeros((num_experts, slab_bytes), dtype=torch.uint8, device=device)
+    off_w1, off_w2 = 0, b_w1
+    for e in range(num_experts):
+        slabs[e, off_w1 : off_w1 + b_w1].copy_(w1_fp4[e].contiguous().view(-1))
+        slabs[e, off_w2 : off_w2 + b_w2].copy_(w2_fp4[e].contiguous().view(-1))
+
+    torch.manual_seed(8181)
+    x = torch.randn((m, hidden_size), dtype=torch.bfloat16, device=device) * 0.25
+    topk_ids = torch.randint(
+        0, num_experts, (m, top_k), dtype=torch.int32, device=device
+    )
+    topk_weights = torch.softmax(
+        torch.randn((m, top_k), dtype=torch.float32, device=device), dim=-1
+    ).contiguous()
+    full_map = torch.arange(num_experts, dtype=torch.int32, device=device)
+    flag_one = torch.ones((1,), dtype=torch.int32, device=device)
+    expert_tile_base = torch.zeros((num_experts + 1,), dtype=torch.int32, device=device)
+
+    experts = prepare_tp_moe_fp4_experts(
+        a=x,
+        a1_gscale=a1_gs,
+        w1_fp4=w1_fp4,
+        w1_blockscale=w1_s,
+        w1_alphas=w1_alpha,
+        a2_gscale=a2_gs,
+        w2_fp4=w2_fp4,
+        w2_blockscale=w2_s,
+        w2_alphas=w2_alpha,
+        activation="silu",
+        quant_mode="nvfp4",
+    )
+    out_ref = torch.empty((m, hidden_size), dtype=torch.bfloat16, device=device)
+    with _prepare_ref_binding(
+        a=x,
+        experts=experts,
+        topk_weights=topk_weights,
+        topk_ids=topk_ids,
+        output=out_ref,
+        fast_math=True,
+    ) as ref_binding:
+        fused_moe.run(binding=ref_binding)
+        torch.cuda.synchronize(device)
+
+    dp_plan = fused_moe.plan_nvfp4_prefill_direct_pool(
+        fused_moe.Nvfp4PrefillDirectPoolInvocation(
+            max_tokens=m,
+            hidden_size=hidden_size,
+            intermediate_size=intermediate_size,
+            top_k=top_k,
+            num_experts=num_experts,
+            ids_dtype=topk_ids.dtype,
+            weights_dtype=topk_weights.dtype,
+            w13_layout="w13",
+            source_tile_m=source_tile_m,
+            share_a1_gscale=True,
+            per_expert_a2=True,
+            fast_math=True,
+            csf_inline_scales=True,
+            reserve_sms=4,
+        ),
+        device=device,
+    )
+    out_prime = torch.empty((m, hidden_size), dtype=torch.bfloat16, device=device)
+
+    def prepare_call(state):
+        (spec,) = dp_plan.scratch_specs()
+        scratch = torch.empty(spec.shape, dtype=spec.dtype, device=spec.device)
+
+        def run():
+            state.run_prepare(
+                a=x,
+                topk_ids=topk_ids,
+                topk_weights=topk_weights,
+                a1_gscale=a1_gs,
+                scratch=scratch,
+                expert_tile_base=expert_tile_base,
+                output=out_prime,
+            )
+            state.run_wave(
+                device_pool=slabs,
+                expert_tile_base=expert_tile_base,
+                slot_map=full_map,
+                active_flag=flag_one,
+                w1_alphas=w1_alpha,
+                a2_gscale=a2_gs,
+                w2_alphas=w2_alpha,
+                scratch=scratch,
+                output=out_prime,
+                slab_bytes=slab_bytes,
+                off_w1=off_w1,
+                off_w2=off_w2,
+                off_w1s=0,
+                off_w2s=0,
+                w1s_csf=w1s_csf_storage,
+                w2s_csf=w2s_csf_storage,
+            )
+
+        return PreparedCall(run=run, owners=(scratch,))
+
+    session = PreparationSession(device=device, autotune=False, compile_workers=2)
+    result = session.prepare(
+        (
+            dp_plan.request(
+                name="nvfp4-prefill-direct-pool-csf", prepare_call=prepare_call
+            ),
+        )
+    )
+    try:
+        (spec,) = dp_plan.scratch_specs()
+        scratch = torch.full(spec.shape, 0xA5, dtype=spec.dtype, device=spec.device)
+        session.freeze()
+
+        # Missing CSF scale planes must be rejected.
+        with pytest.raises(ValueError, match="w1s_csf and w2s_csf"):
+            fused_moe.run_nvfp4_prefill_direct_pool_wave(
+                dp_plan,
+                device_pool=slabs,
+                expert_tile_base=expert_tile_base,
+                slot_map=full_map,
+                active_flag=flag_one,
+                w1_alphas=w1_alpha,
+                a2_gscale=a2_gs,
+                w2_alphas=w2_alpha,
+                scratch=scratch,
+                output=out_prime,
+                slab_bytes=slab_bytes,
+                off_w1=off_w1,
+                off_w2=off_w2,
+                off_w1s=0,
+                off_w2s=0,
+            )
+
+        # Aliasing CSF scale planes into device_pool (full slab or slice) must be rejected.
+        slab_alias = slabs.view(-1)[: w1s_csf_storage.numel()]
+        with pytest.raises(ValueError, match="separate from weight slab storage"):
+            fused_moe.run_nvfp4_prefill_direct_pool_wave(
+                dp_plan,
+                device_pool=slabs,
+                expert_tile_base=expert_tile_base,
+                slot_map=full_map,
+                active_flag=flag_one,
+                w1_alphas=w1_alpha,
+                a2_gscale=a2_gs,
+                w2_alphas=w2_alpha,
+                scratch=scratch,
+                output=out_prime,
+                slab_bytes=slab_bytes,
+                off_w1=off_w1,
+                off_w2=off_w2,
+                off_w1s=0,
+                off_w2s=0,
+                w1s_csf=slab_alias,
+                w2s_csf=w2s_csf_storage,
+                csf_scales_validated=True,
+            )
+
+        misses_before = compile_cache_info()["compile_misses"]
+        out_eager = torch.full(
+            (m, hidden_size), 5.0, dtype=torch.bfloat16, device=device
+        )
+        with kernel_resolution_guard("nvfp4_prefill_direct_pool csf prepared eager"):
+            fused_moe.run_nvfp4_prefill_direct_pool_prepare(
+                dp_plan,
+                a=x,
+                topk_ids=topk_ids,
+                topk_weights=topk_weights,
+                a1_gscale=a1_gs,
+                scratch=scratch,
+                expert_tile_base=expert_tile_base,
+                output=out_eager,
+            )
+            fused_moe.run_nvfp4_prefill_direct_pool_wave(
+                dp_plan,
+                device_pool=slabs,
+                expert_tile_base=expert_tile_base,
+                slot_map=full_map,
+                active_flag=flag_one,
+                w1_alphas=w1_alpha,
+                a2_gscale=a2_gs,
+                w2_alphas=w2_alpha,
+                scratch=scratch,
+                output=out_eager,
+                slab_bytes=slab_bytes,
+                off_w1=off_w1,
+                off_w2=off_w2,
+                off_w1s=0,
+                off_w2s=0,
+                w1s_csf=w1s_csf_storage,
+                w2s_csf=w2s_csf_storage,
+            )
+        torch.cuda.synchronize(device)
+        assert _cos(out_eager, out_ref) >= 0.999
+
+        live_n = 73
+        nv_tensor = torch.tensor([live_n], dtype=torch.int32, device=device)
+        out_graph = torch.full(
+            (m, hidden_size), 9.0, dtype=torch.bfloat16, device=device
+        )
+        scratch.fill_(0x5A)
+        with kernel_resolution_guard("nvfp4_prefill_direct_pool csf prepared graph"):
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                torch.ops.b12x.prepared_nvfp4_prefill_direct_pool_prepare(
+                    x,
+                    topk_ids,
+                    topk_weights,
+                    a1_gs,
+                    scratch,
+                    expert_tile_base,
+                    out_graph,
+                    dp_plan.handle,
+                    nv_tensor,
+                )
+                torch.ops.b12x.prepared_nvfp4_prefill_direct_pool_wave(
+                    slabs,
+                    expert_tile_base,
+                    full_map,
+                    flag_one,
+                    w1_alpha,
+                    a2_gs,
+                    w2_alpha,
+                    scratch,
+                    out_graph,
+                    slab_bytes,
+                    off_w1,
+                    off_w2,
+                    0,
+                    0,
+                    dp_plan.handle,
+                    w1s_csf_storage,
+                    w2s_csf_storage,
+                    True,
+                )
+            for _ in range(3):
+                graph.replay()
+            torch.cuda.synchronize(device)
+        assert compile_cache_info()["compile_misses"] == misses_before
+        assert _cos(out_graph[:live_n], out_ref[:live_n]) >= 0.999
+        assert float(out_graph[live_n:].abs().max().item()) == 0.0
+        del graph
+    finally:
+        torch.cuda.synchronize(device)
+        result.close()
+        session.close()
+
+
+def test_nvfp4_prefill_direct_pool_green_context_preparation_session() -> None:
+    require_b12x()
+    import cuda.bindings.driver as cu
+    from flashinfer.green_ctx import split_device_green_ctx_by_sm_count
+    from b12x._lib.utils.device import get_num_sm
+
+    device = torch.device("cuda:0")
+    total_sms = get_num_sm(device)
+    if total_sms < 64:
+        pytest.skip(
+            f"requires >= 64 SMs to partition a 32-SM Green Context, got {total_sms}"
+        )
+
+    m, hidden_size, intermediate_size, top_k, num_experts = 128, 2560, 640, 4, 16
+    source_tile_m = 64
+    if not fused_moe.nvfp4_prefill_direct_pool_supported(
+        k=hidden_size,
+        inter=intermediate_size,
+        m=m,
+        top_k=top_k,
+        source_tile_m=source_tile_m,
+    ):
+        pytest.skip("SM120+ NVFP4 prefill direct-pool not supported for this geometry")
+
+    streams, resources = split_device_green_ctx_by_sm_count(device, [32])
+    small_stream = streams[0]
+    small_sms = int(resources[0].sm.smCount)
+    assert 8 <= small_sms < total_sms
+
+    st, gctx = cu.cuStreamGetGreenCtx(cu.CUstream(small_stream.cuda_stream))
+    assert st == cu.CUresult.CUDA_SUCCESS
+    st, green_cu_ctx = cu.cuCtxFromGreenCtx(gctx)
+    assert st == cu.CUresult.CUDA_SUCCESS
+
+    w1_fp4, w1_s, w1_alpha, a1_gs, w2_fp4, w2_s, w2_alpha, a2_gs = _make_nvfp4_weights(
+        num_experts, hidden_size, intermediate_size, device, seed=9191
+    )
+    torch.manual_seed(9292)
+    x = torch.randn((m, hidden_size), dtype=torch.bfloat16, device=device) * 0.25
+    topk_ids = torch.randint(
+        0, num_experts, (m, top_k), dtype=torch.int32, device=device
+    )
+    topk_weights = torch.softmax(
+        torch.randn((m, top_k), dtype=torch.float32, device=device), dim=-1
+    ).contiguous()
+    slabs, slab_bytes, off_w1, off_w2, off_w1s, off_w2s = _pack_slabs(
+        w1_fp4, w2_fp4, w1_s, w2_s
+    )
+    full_map = torch.arange(num_experts, dtype=torch.int32, device=device)
+    flag_one = torch.ones((1,), dtype=torch.int32, device=device)
+    expert_tile_base = torch.zeros((num_experts + 1,), dtype=torch.int32, device=device)
+
+    experts = prepare_tp_moe_fp4_experts(
+        a=x,
+        a1_gscale=a1_gs,
+        w1_fp4=w1_fp4,
+        w1_blockscale=w1_s,
+        w1_alphas=w1_alpha,
+        a2_gscale=a2_gs,
+        w2_fp4=w2_fp4,
+        w2_blockscale=w2_s,
+        w2_alphas=w2_alpha,
+        activation="silu",
+        quant_mode="nvfp4",
+    )
+    out_ref = torch.empty((m, hidden_size), dtype=torch.bfloat16, device=device)
+    with _prepare_ref_binding(
+        a=x,
+        experts=experts,
+        topk_weights=topk_weights,
+        topk_ids=topk_ids,
+        output=out_ref,
+        fast_math=True,
+    ) as ref_binding:
+        fused_moe.run(binding=ref_binding)
+        torch.cuda.synchronize(device)
+
+    reserve_sms = 4
+    st = cu.cuCtxPushCurrent(green_cu_ctx)[0]
+    assert st == cu.CUresult.CUDA_SUCCESS
+    try:
+        with torch.cuda.stream(small_stream):
+            dp_plan = fused_moe.plan_nvfp4_prefill_direct_pool(
+                fused_moe.Nvfp4PrefillDirectPoolInvocation(
+                    max_tokens=m,
+                    hidden_size=hidden_size,
+                    intermediate_size=intermediate_size,
+                    top_k=top_k,
+                    num_experts=num_experts,
+                    ids_dtype=topk_ids.dtype,
+                    weights_dtype=topk_weights.dtype,
+                    w13_layout="w13",
+                    source_tile_m=source_tile_m,
+                    share_a1_gscale=True,
+                    per_expert_a2=True,
+                    fast_math=True,
+                    reserve_sms=reserve_sms,
+                ),
+                device=device,
+            )
+            out_green = torch.full(
+                (m, hidden_size), 3.0, dtype=torch.bfloat16, device=device
+            )
+
+            def prepare_call(state):
+                (spec,) = dp_plan.scratch_specs()
+                scratch = torch.empty(spec.shape, dtype=spec.dtype, device=spec.device)
+
+                def run():
+                    state.run_prepare(
+                        a=x,
+                        topk_ids=topk_ids,
+                        topk_weights=topk_weights,
+                        a1_gscale=a1_gs,
+                        scratch=scratch,
+                        expert_tile_base=expert_tile_base,
+                        output=out_green,
+                    )
+                    state.run_wave(
+                        device_pool=slabs,
+                        expert_tile_base=expert_tile_base,
+                        slot_map=full_map,
+                        active_flag=flag_one,
+                        w1_alphas=w1_alpha,
+                        a2_gscale=a2_gs,
+                        w2_alphas=w2_alpha,
+                        scratch=scratch,
+                        output=out_green,
+                        slab_bytes=slab_bytes,
+                        off_w1=off_w1,
+                        off_w2=off_w2,
+                        off_w1s=off_w1s,
+                        off_w2s=off_w2s,
+                    )
+
+                return PreparedCall(run=run, owners=(scratch,))
+
+            session = PreparationSession(
+                device=device, autotune=False, compile_workers=2
+            )
+            result = session.prepare(
+                (
+                    dp_plan.request(
+                        name="nvfp4-prefill-direct-pool-green",
+                        prepare_call=prepare_call,
+                    ),
+                )
+            )
+            try:
+                state = require_prepared(
+                    dp_plan, "moe.nvfp4_prefill_direct_pool", device
+                )
+                assert state.max_active_clusters == small_sms - reserve_sms
+                (spec,) = dp_plan.scratch_specs()
+                scratch = torch.empty(spec.shape, dtype=spec.dtype, device=spec.device)
+                session.freeze()
+                with kernel_resolution_guard(
+                    "nvfp4_prefill_direct_pool green context eager"
+                ):
+                    fused_moe.run_nvfp4_prefill_direct_pool_prepare(
+                        dp_plan,
+                        a=x,
+                        topk_ids=topk_ids,
+                        topk_weights=topk_weights,
+                        a1_gscale=a1_gs,
+                        scratch=scratch,
+                        expert_tile_base=expert_tile_base,
+                        output=out_green,
+                    )
+                    fused_moe.run_nvfp4_prefill_direct_pool_wave(
+                        dp_plan,
+                        device_pool=slabs,
+                        expert_tile_base=expert_tile_base,
+                        slot_map=full_map,
+                        active_flag=flag_one,
+                        w1_alphas=w1_alpha,
+                        a2_gscale=a2_gs,
+                        w2_alphas=w2_alpha,
+                        scratch=scratch,
+                        output=out_green,
+                        slab_bytes=slab_bytes,
+                        off_w1=off_w1,
+                        off_w2=off_w2,
+                        off_w1s=off_w1s,
+                        off_w2s=off_w2s,
+                    )
+                small_stream.synchronize()
+                assert _cos(out_green, out_ref) >= 0.999
+            finally:
+                small_stream.synchronize()
+                result.close()
+                session.close()
+    finally:
+        cu.cuCtxPopCurrent()

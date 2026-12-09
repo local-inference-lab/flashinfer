@@ -51,7 +51,6 @@ from b12x._lib.program_cache import register_program_cache
 from b12x._lib.utils.device import (
     current_cuda_stream,
     effective_cooperative_sms,
-    get_num_sm,
     validate_reserve_sms,
 )
 from b12x._lib.utils.pointers import make_ptr
@@ -793,7 +792,6 @@ class _DirectPoolPhase1Launcher:
         swiglu_limit: float | None,
         swiglu_clamp_after_silu: bool,
         fast_math: bool,
-        max_active_clusters: int,
         csf_inline_scales: bool = False,
     ):
         self.k = int(k)
@@ -804,7 +802,6 @@ class _DirectPoolPhase1Launcher:
         self.inter_tiles = self.inter // 128
         self.k128_tiles = self.k // 128
         self.w13_n128_tiles = (2 * self.inter) // 128
-        self.max_active_clusters = int(max_active_clusters)
         self.phase1 = Nvfp4MaterializedPhase1Kernel(
             fast_math=fast_math,
             source_tile_m=source_tile_m,
@@ -839,6 +836,7 @@ class _DirectPoolPhase1Launcher:
         w_base_off: Int64,
         sfb_base_off: Int64,
         slab_bytes: Int64,
+        max_active_clusters: Int32,
         stream: cuda.CUstream,
     ):
         self.phase1.launch_direct_pool(
@@ -876,7 +874,7 @@ class _DirectPoolPhase1Launcher:
             w_base_off,
             sfb_base_off,
             slab_bytes,
-            Int32(self.max_active_clusters),
+            max_active_clusters,
             stream,
         )
 
@@ -894,7 +892,6 @@ class _DirectPoolPhase2Launcher:
         max_tiles: int,
         rows_capacity: int,
         source_tile_m: int,
-        max_active_clusters: int,
         csf_inline_scales: bool = False,
     ):
         self.m = int(m)
@@ -905,7 +902,6 @@ class _DirectPoolPhase2Launcher:
         self.rows_capacity = int(rows_capacity)
         self.inter_tiles = self.inter // 128
         self.output_n128_tiles = self.k // 128
-        self.max_active_clusters = int(max_active_clusters)
         self.phase2 = Nvfp4MaterializedPhase2Kernel(
             source_tile_m=source_tile_m,
             deterministic_output=False,
@@ -934,6 +930,7 @@ class _DirectPoolPhase2Launcher:
         w_base_off: Int64,
         sfb_base_off: Int64,
         slab_bytes: Int64,
+        max_active_clusters: Int32,
         stream: cuda.CUstream,
     ):
         self.phase2.launch_direct_pool(
@@ -966,13 +963,192 @@ class _DirectPoolPhase2Launcher:
             w_base_off,
             sfb_base_off,
             slab_bytes,
-            Int32(self.max_active_clusters),
+            max_active_clusters,
             stream,
         )
 
 
-_PREPARE_CACHE: dict[tuple, tuple[object, object, object, object, object]] = {}
-_WAVE_CACHE: dict[tuple, tuple[object, object]] = {}
+def _restore_nvfp4_prefill_direct_pool_prepare_bundle(
+    kernels,
+    m: int,
+    k: int,
+    inter: int,
+    top_k: int,
+    num_experts: int,
+    ids_dtype: torch.dtype,
+    weights_dtype: torch.dtype,
+    source_tile_m: int,
+    share_a1_gscale: bool,
+    fast_math: bool,
+    has_valid_tokens: bool,
+    device_ordinal: int,
+) -> "_Nvfp4PrefillDirectPoolPrepareBundle":
+    return _Nvfp4PrefillDirectPoolPrepareBundle(
+        kernels,
+        m=m,
+        k=k,
+        inter=inter,
+        top_k=top_k,
+        num_experts=num_experts,
+        ids_dtype=ids_dtype,
+        weights_dtype=weights_dtype,
+        source_tile_m=source_tile_m,
+        share_a1_gscale=share_a1_gscale,
+        fast_math=fast_math,
+        has_valid_tokens=has_valid_tokens,
+        device_ordinal=device_ordinal,
+    )
+
+
+class _Nvfp4PrefillDirectPoolPrepareBundle(tuple):
+    """Compiled 5-kernel NVFP4 prefill direct-pool prepare bundle with metadata."""
+
+    def __new__(
+        cls,
+        kernels,
+        *,
+        m: int,
+        k: int,
+        inter: int,
+        top_k: int,
+        num_experts: int,
+        ids_dtype: torch.dtype,
+        weights_dtype: torch.dtype,
+        source_tile_m: int,
+        share_a1_gscale: bool,
+        fast_math: bool,
+        has_valid_tokens: bool,
+        device_ordinal: int,
+    ):
+        obj = super().__new__(cls, kernels)
+        obj.m = int(m)
+        obj.k = int(k)
+        obj.inter = int(inter)
+        obj.top_k = int(top_k)
+        obj.num_experts = int(num_experts)
+        obj.ids_dtype = ids_dtype
+        obj.weights_dtype = weights_dtype
+        obj.source_tile_m = int(source_tile_m)
+        obj.share_a1_gscale = bool(share_a1_gscale)
+        obj.fast_math = bool(fast_math)
+        obj.has_valid_tokens = bool(has_valid_tokens)
+        obj.device_ordinal = int(device_ordinal)
+        return obj
+
+    def __reduce__(self):
+        return _restore_nvfp4_prefill_direct_pool_prepare_bundle, (
+            tuple(self),
+            self.m,
+            self.k,
+            self.inter,
+            self.top_k,
+            self.num_experts,
+            self.ids_dtype,
+            self.weights_dtype,
+            self.source_tile_m,
+            self.share_a1_gscale,
+            self.fast_math,
+            self.has_valid_tokens,
+            self.device_ordinal,
+        )
+
+
+def _restore_nvfp4_prefill_direct_pool_wave_bundle(
+    kernels,
+    m: int,
+    k: int,
+    inter: int,
+    top_k: int,
+    num_experts: int,
+    w13_layout: str,
+    source_tile_m: int,
+    per_expert_a2: bool,
+    swiglu_limit: float | None,
+    swiglu_clamp_after_silu: bool,
+    fast_math: bool,
+    csf_inline_scales: bool,
+    device_ordinal: int,
+) -> "_Nvfp4PrefillDirectPoolWaveBundle":
+    return _Nvfp4PrefillDirectPoolWaveBundle(
+        kernels,
+        m=m,
+        k=k,
+        inter=inter,
+        top_k=top_k,
+        num_experts=num_experts,
+        w13_layout=w13_layout,
+        source_tile_m=source_tile_m,
+        per_expert_a2=per_expert_a2,
+        swiglu_limit=swiglu_limit,
+        swiglu_clamp_after_silu=swiglu_clamp_after_silu,
+        fast_math=fast_math,
+        csf_inline_scales=csf_inline_scales,
+        device_ordinal=device_ordinal,
+    )
+
+
+class _Nvfp4PrefillDirectPoolWaveBundle(tuple):
+    """Compiled 2-kernel NVFP4 prefill direct-pool wave bundle with metadata."""
+
+    def __new__(
+        cls,
+        kernels,
+        *,
+        m: int,
+        k: int,
+        inter: int,
+        top_k: int,
+        num_experts: int,
+        w13_layout: str,
+        source_tile_m: int,
+        per_expert_a2: bool,
+        swiglu_limit: float | None,
+        swiglu_clamp_after_silu: bool,
+        fast_math: bool,
+        csf_inline_scales: bool,
+        device_ordinal: int,
+    ):
+        obj = super().__new__(cls, kernels)
+        obj.m = int(m)
+        obj.k = int(k)
+        obj.inter = int(inter)
+        obj.top_k = int(top_k)
+        obj.num_experts = int(num_experts)
+        obj.w13_layout = str(w13_layout)
+        obj.source_tile_m = int(source_tile_m)
+        obj.per_expert_a2 = bool(per_expert_a2)
+        obj.swiglu_limit = (
+            None
+            if (swiglu_limit is None or float(swiglu_limit) >= 1.0e30)
+            else float(swiglu_limit)
+        )
+        obj.swiglu_clamp_after_silu = bool(swiglu_clamp_after_silu)
+        obj.fast_math = bool(fast_math)
+        obj.csf_inline_scales = bool(csf_inline_scales)
+        obj.device_ordinal = int(device_ordinal)
+        return obj
+
+    def __reduce__(self):
+        return _restore_nvfp4_prefill_direct_pool_wave_bundle, (
+            tuple(self),
+            self.m,
+            self.k,
+            self.inter,
+            self.top_k,
+            self.num_experts,
+            self.w13_layout,
+            self.source_tile_m,
+            self.per_expert_a2,
+            self.swiglu_limit,
+            self.swiglu_clamp_after_silu,
+            self.fast_math,
+            self.csf_inline_scales,
+            self.device_ordinal,
+        )
+
+
+_PREPARE_CACHE: dict[tuple, _Nvfp4PrefillDirectPoolPrepareBundle] = {}
+_WAVE_CACHE: dict[tuple, _Nvfp4PrefillDirectPoolWaveBundle] = {}
 register_program_cache(_PREPARE_CACHE)
 register_program_cache(_WAVE_CACHE)
 
@@ -991,7 +1167,7 @@ def compile_nvfp4_prefill_direct_pool_prepare(
     fast_math: bool = True,
     has_valid_tokens: bool = False,
     device_ordinal: int | None = None,
-) -> tuple[object, object, object, object, object]:
+) -> _Nvfp4PrefillDirectPoolPrepareBundle:
     dev_idx = (
         torch.cuda.current_device() if device_ordinal is None else int(device_ordinal)
     )
@@ -1034,7 +1210,7 @@ def compile_nvfp4_prefill_direct_pool_prepare(
             st,
             compile_spec=KernelCompileSpec.from_key(
                 "moe.nvfp4_prefill_direct_pool.zero",
-                2,
+                1,
                 (int(m), int(k), int(num_experts)),
             ),
         )
@@ -1047,7 +1223,7 @@ def compile_nvfp4_prefill_direct_pool_prepare(
             st,
             compile_spec=KernelCompileSpec.from_key(
                 "moe.nvfp4_prefill_direct_pool.count",
-                3,
+                2,
                 (
                     int(m),
                     int(top_k),
@@ -1065,7 +1241,7 @@ def compile_nvfp4_prefill_direct_pool_prepare(
             st,
             compile_spec=KernelCompileSpec.from_key(
                 "moe.nvfp4_prefill_direct_pool.prefix",
-                2,
+                1,
                 (int(num_experts), int(source_tile_m)),
             ),
         )
@@ -1080,7 +1256,7 @@ def compile_nvfp4_prefill_direct_pool_prepare(
             st,
             compile_spec=KernelCompileSpec.from_key(
                 "moe.nvfp4_prefill_direct_pool.tasks_and_tails",
-                2,
+                1,
                 (int(k), int(inter), int(num_experts), int(source_tile_m)),
             ),
         )
@@ -1109,11 +1285,25 @@ def compile_nvfp4_prefill_direct_pool_prepare(
             st,
             compile_spec=KernelCompileSpec.from_key(
                 "moe.nvfp4_prefill_direct_pool.quant_pack",
-                3,
+                2,
                 spec_key,
             ),
         )
-    bundle = (k_zero, k_cnt, k_pfx, k_tasks, k_pack)
+    bundle = _Nvfp4PrefillDirectPoolPrepareBundle(
+        (k_zero, k_cnt, k_pfx, k_tasks, k_pack),
+        m=m,
+        k=k,
+        inter=inter,
+        top_k=top_k,
+        num_experts=num_experts,
+        ids_dtype=ids_dtype,
+        weights_dtype=weights_dtype,
+        source_tile_m=source_tile_m,
+        share_a1_gscale=share_a1_gscale,
+        fast_math=fast_math,
+        has_valid_tokens=has_valid_tokens,
+        device_ordinal=dev_idx,
+    )
     _PREPARE_CACHE[key] = bundle
     return bundle
 
@@ -1132,10 +1322,8 @@ def compile_nvfp4_prefill_direct_pool_wave(
     swiglu_clamp_after_silu: bool = False,
     fast_math: bool = True,
     csf_inline_scales: bool = False,
-    reserve_sms: int = 0,
     device_ordinal: int | None = None,
-) -> tuple[object, object]:
-    reserve_sms = validate_reserve_sms(reserve_sms)
+) -> _Nvfp4PrefillDirectPoolWaveBundle:
     dev_idx = (
         torch.cuda.current_device() if device_ordinal is None else int(device_ordinal)
     )
@@ -1147,11 +1335,6 @@ def compile_nvfp4_prefill_direct_pool_wave(
         if (swiglu_limit is None or float(swiglu_limit) >= 1.0e30)
         else float(swiglu_limit)
     )
-    target_device = torch.device("cuda", dev_idx)
-    with torch.cuda.device(dev_idx):
-        hw_sms = int(get_num_sm(target_device))
-        eff_sms = int(effective_cooperative_sms(target_device, reserve_sms))
-        max_active_clusters = max(1, min(hw_sms, eff_sms))
     spec_key = (
         int(m),
         int(k),
@@ -1166,7 +1349,6 @@ def compile_nvfp4_prefill_direct_pool_wave(
         lim_key,
         bool(swiglu_clamp_after_silu),
         bool(fast_math),
-        max_active_clusters,
         *(("csf_inline_scales",) if csf_inline_scales else ()),
     )
     key = (dev_idx, *spec_key)
@@ -1194,7 +1376,6 @@ def compile_nvfp4_prefill_direct_pool_wave(
                 swiglu_limit=lim_key,
                 swiglu_clamp_after_silu=swiglu_clamp_after_silu,
                 fast_math=fast_math,
-                max_active_clusters=max_active_clusters,
                 csf_inline_scales=csf_inline_scales,
             ),
             p_u32,
@@ -1213,6 +1394,7 @@ def compile_nvfp4_prefill_direct_pool_wave(
             Int64(0),
             Int64(0),
             Int64(0),
+            Int32(1),
             st,
             compile_spec=KernelCompileSpec.from_key(
                 "moe.nvfp4_prefill_direct_pool.phase1",
@@ -1229,7 +1411,6 @@ def compile_nvfp4_prefill_direct_pool_wave(
                 max_tiles=max_tiles,
                 rows_capacity=rows_capacity,
                 source_tile_m=source_tile_m,
-                max_active_clusters=max_active_clusters,
                 csf_inline_scales=csf_inline_scales,
             ),
             p_u32,
@@ -1247,6 +1428,7 @@ def compile_nvfp4_prefill_direct_pool_wave(
             Int64(0),
             Int64(0),
             Int64(0),
+            Int32(1),
             st,
             compile_spec=KernelCompileSpec.from_key(
                 "moe.nvfp4_prefill_direct_pool.phase2",
@@ -1259,12 +1441,26 @@ def compile_nvfp4_prefill_direct_pool_wave(
                     int(max_tiles),
                     int(rows_capacity),
                     int(source_tile_m),
-                    max_active_clusters,
                     *(("csf_inline_scales",) if csf_inline_scales else ()),
                 ),
             ),
         )
-    bundle = (k_p1, k_p2)
+    bundle = _Nvfp4PrefillDirectPoolWaveBundle(
+        (k_p1, k_p2),
+        m=m,
+        k=k,
+        inter=inter,
+        top_k=top_k,
+        num_experts=num_experts,
+        w13_layout=w13_layout,
+        source_tile_m=source_tile_m,
+        per_expert_a2=per_expert_a2,
+        swiglu_limit=lim_key,
+        swiglu_clamp_after_silu=swiglu_clamp_after_silu,
+        fast_math=fast_math,
+        csf_inline_scales=csf_inline_scales,
+        device_ordinal=dev_idx,
+    )
     _WAVE_CACHE[key] = bundle
     return bundle
 
@@ -1284,7 +1480,7 @@ def launch_nvfp4_prefill_direct_pool_prepare(
     share_a1_gscale: bool = False,
     fast_math: bool = True,
     num_valid_tokens: torch.Tensor | None = None,
-    compiled: tuple[object, object, object, object, object] | None = None,
+    compiled: _Nvfp4PrefillDirectPoolPrepareBundle | None = None,
 ) -> None:
     if a.ndim != 2 or a.dtype != torch.bfloat16 or not a.is_contiguous():
         raise ValueError(
@@ -1393,6 +1589,66 @@ def launch_nvfp4_prefill_direct_pool_prepare(
             )
         )
     else:
+        if not isinstance(compiled, _Nvfp4PrefillDirectPoolPrepareBundle):
+            raise TypeError(
+                "NVFP4 prefill direct-pool prepare compiled must be a bundle returned by "
+                "compile_nvfp4_prefill_direct_pool_prepare()"
+            )
+        if len(compiled) != 5:
+            raise ValueError(
+                f"NVFP4 prefill direct-pool prepare bundle must contain 5 kernels, got {len(compiled)}"
+            )
+        if (
+            int(compiled.m) != m
+            or int(compiled.k) != k
+            or int(compiled.inter) != int(inter)
+            or int(compiled.top_k) != top_k
+            or int(compiled.num_experts) != int(num_experts)
+            or int(compiled.source_tile_m) != int(source_tile_m)
+        ):
+            raise ValueError(
+                "NVFP4 prefill direct-pool prepare bundle geometry "
+                f"(m={compiled.m}, k={compiled.k}, inter={compiled.inter}, "
+                f"top_k={compiled.top_k}, num_experts={compiled.num_experts}, "
+                f"source_tile_m={compiled.source_tile_m}) does not match invocation "
+                f"(m={m}, k={k}, inter={int(inter)}, top_k={top_k}, "
+                f"num_experts={int(num_experts)}, source_tile_m={int(source_tile_m)})"
+            )
+        if compiled.ids_dtype != topk_ids.dtype:
+            raise TypeError(
+                f"NVFP4 prefill direct-pool prepare bundle ids_dtype={compiled.ids_dtype} "
+                f"does not match invocation topk_ids.dtype={topk_ids.dtype}"
+            )
+        if compiled.weights_dtype != topk_weights.dtype:
+            raise TypeError(
+                f"NVFP4 prefill direct-pool prepare bundle weights_dtype={compiled.weights_dtype} "
+                f"does not match invocation topk_weights.dtype={topk_weights.dtype}"
+            )
+        if bool(compiled.share_a1_gscale) != bool(share_a1_gscale) or (
+            int(num_experts) > 1
+            and bool(compiled.share_a1_gscale) != effective_share_a1
+        ):
+            raise ValueError(
+                "NVFP4 prefill direct-pool prepare bundle "
+                f"share_a1_gscale={compiled.share_a1_gscale} does not match invocation "
+                f"(share_a1_gscale={bool(share_a1_gscale)}, a1_gscale_numel={int(a1_gscale.numel())})"
+            )
+        if bool(compiled.fast_math) != bool(fast_math):
+            raise ValueError(
+                f"NVFP4 prefill direct-pool prepare bundle fast_math={compiled.fast_math} "
+                f"does not match invocation fast_math={bool(fast_math)}"
+            )
+        if bool(compiled.has_valid_tokens) != has_valid_tokens:
+            raise ValueError(
+                "NVFP4 prefill direct-pool prepare bundle "
+                f"has_valid_tokens={compiled.has_valid_tokens} does not match invocation "
+                f"has_valid_tokens={has_valid_tokens}"
+            )
+        if int(compiled.device_ordinal) != int(a.device.index):
+            raise ValueError(
+                "NVFP4 prefill direct-pool prepare bundle "
+                f"device_ordinal={compiled.device_ordinal} does not match invocation device {a.device}"
+            )
         k_zero, k_cnt, k_pfx, k_tasks, k_pack = compiled
     sb = int(scratch.data_ptr())
     gmem = cute.AddressSpace.gmem
@@ -1480,7 +1736,8 @@ def launch_nvfp4_prefill_direct_pool_wave(
     csf_w2s: torch.Tensor | None = None,
     csf_scales_validated: bool = False,
     reserve_sms: int = 0,
-    compiled: tuple[object, object] | None = None,
+    max_active_clusters: int | None = None,
+    compiled: _Nvfp4PrefillDirectPoolWaveBundle | None = None,
 ) -> None:
     dev = output.device
     use_csf = validate_nvfp4_csf_inline_pair(
@@ -1589,6 +1846,29 @@ def launch_nvfp4_prefill_direct_pool_wave(
         raise ValueError(
             f"NVFP4 prefill direct-pool scratch requires {req_bytes} bytes, got {scratch.nbytes}"
         )
+    reserve_sms = validate_reserve_sms(reserve_sms)
+    if max_active_clusters is not None:
+        if (
+            isinstance(max_active_clusters, bool)
+            or not isinstance(max_active_clusters, int)
+            or max_active_clusters <= 0
+        ):
+            raise ValueError(
+                "NVFP4 prefill direct-pool max_active_clusters must be a positive integer, "
+                f"got {max_active_clusters!r}"
+            )
+        if reserve_sms != 0:
+            raise ValueError(
+                "NVFP4 prefill direct-pool cannot specify both reserve_sms and max_active_clusters"
+            )
+        eff_clusters = int(max_active_clusters)
+    else:
+        eff_clusters = int(effective_cooperative_sms(dev, reserve_sms))
+    lim_key = (
+        None
+        if (swiglu_limit is None or float(swiglu_limit) >= 1.0e30)
+        else float(swiglu_limit)
+    )
     if compiled is None:
         k_p1, k_p2 = compile_nvfp4_prefill_direct_pool_wave(
             m=m,
@@ -1599,14 +1879,75 @@ def launch_nvfp4_prefill_direct_pool_wave(
             w13_layout=w13_layout,
             source_tile_m=source_tile_m,
             per_expert_a2=per_expert_a2,
-            swiglu_limit=swiglu_limit,
+            swiglu_limit=lim_key,
             swiglu_clamp_after_silu=swiglu_clamp_after_silu,
             fast_math=fast_math,
             csf_inline_scales=use_csf,
-            reserve_sms=reserve_sms,
             device_ordinal=output.device.index,
         )
     else:
+        if not isinstance(compiled, _Nvfp4PrefillDirectPoolWaveBundle):
+            raise TypeError(
+                "NVFP4 prefill direct-pool wave compiled must be a bundle returned by "
+                "compile_nvfp4_prefill_direct_pool_wave()"
+            )
+        if len(compiled) != 2:
+            raise ValueError(
+                f"NVFP4 prefill direct-pool wave bundle must contain 2 kernels, got {len(compiled)}"
+            )
+        if (
+            int(compiled.m) != int(m)
+            or int(compiled.k) != int(k)
+            or int(compiled.inter) != int(inter)
+            or int(compiled.top_k) != int(top_k)
+            or int(compiled.num_experts) != int(num_experts)
+            or int(compiled.source_tile_m) != int(source_tile_m)
+        ):
+            raise ValueError(
+                "NVFP4 prefill direct-pool wave bundle geometry "
+                f"(m={compiled.m}, k={compiled.k}, inter={compiled.inter}, "
+                f"top_k={compiled.top_k}, num_experts={compiled.num_experts}, "
+                f"source_tile_m={compiled.source_tile_m}) does not match invocation "
+                f"(m={int(m)}, k={int(k)}, inter={int(inter)}, top_k={int(top_k)}, "
+                f"num_experts={int(num_experts)}, source_tile_m={int(source_tile_m)})"
+            )
+        if str(compiled.w13_layout) != str(w13_layout):
+            raise ValueError(
+                f"NVFP4 prefill direct-pool wave bundle w13_layout={compiled.w13_layout!r} "
+                f"does not match invocation w13_layout={str(w13_layout)!r}"
+            )
+        if int(num_experts) > 1 and bool(compiled.per_expert_a2) != per_expert_a2:
+            raise ValueError(
+                f"NVFP4 prefill direct-pool wave bundle per_expert_a2={compiled.per_expert_a2} "
+                f"does not match a2_gscale numel={int(a2_gscale.numel())}"
+            )
+        if compiled.swiglu_limit != lim_key:
+            raise ValueError(
+                f"NVFP4 prefill direct-pool wave bundle swiglu_limit={compiled.swiglu_limit} "
+                f"does not match invocation swiglu_limit={lim_key}"
+            )
+        if bool(compiled.swiglu_clamp_after_silu) != bool(swiglu_clamp_after_silu):
+            raise ValueError(
+                "NVFP4 prefill direct-pool wave bundle "
+                f"swiglu_clamp_after_silu={compiled.swiglu_clamp_after_silu} "
+                f"does not match invocation swiglu_clamp_after_silu={bool(swiglu_clamp_after_silu)}"
+            )
+        if bool(compiled.fast_math) != bool(fast_math):
+            raise ValueError(
+                f"NVFP4 prefill direct-pool wave bundle fast_math={compiled.fast_math} "
+                f"does not match invocation fast_math={bool(fast_math)}"
+            )
+        if bool(compiled.csf_inline_scales) != bool(use_csf):
+            raise ValueError(
+                "NVFP4 prefill direct-pool wave bundle "
+                f"csf_inline_scales={compiled.csf_inline_scales} "
+                f"does not match invocation csf_inline_scales={bool(use_csf)}"
+            )
+        if int(compiled.device_ordinal) != int(dev.index):
+            raise ValueError(
+                "NVFP4 prefill direct-pool wave bundle "
+                f"device_ordinal={compiled.device_ordinal} does not match invocation device {dev}"
+            )
         k_p1, k_p2 = compiled
     sb = int(scratch.data_ptr())
     gmem = cute.AddressSpace.gmem
@@ -1656,6 +1997,7 @@ def launch_nvfp4_prefill_direct_pool_wave(
             Int64(off_w1),
             Int64(0 if use_csf else off_w1s),
             Int64(slab_bytes),
+            Int32(eff_clusters),
             st,
         ),
     )
@@ -1677,6 +2019,7 @@ def launch_nvfp4_prefill_direct_pool_wave(
             Int64(off_w2),
             Int64(0 if use_csf else off_w2s),
             Int64(slab_bytes),
+            Int32(eff_clusters),
             st,
         ),
     )

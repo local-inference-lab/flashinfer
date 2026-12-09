@@ -1594,6 +1594,10 @@ def _validate_nvfp4_prefill_direct_pool_query(
     from b12x._lib.utils.device import validate_reserve_sms
 
     validate_reserve_sms(query.reserve_sms)
+    if device is not None and query.reserve_sms >= int(device.sm_count):
+        raise ValueError(
+            f"reserve_sms must be in [0, {int(device.sm_count)}), got {query.reserve_sms}"
+        )
     from b12x.moe._shared.kernels.nvfp4_prefill_direct_pool import (
         nvfp4_prefill_direct_pool_supported,
     )
