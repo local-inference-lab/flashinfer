@@ -1816,3 +1816,94 @@ def test_exl3_mcg_round2_blockers_and_should_fixes(
     assert seen_dyn_fast_math == [False, True]
     assert len(seen_spec_fast_math) == 2
     assert seen_spec_fast_math[0][1] != seen_spec_fast_math[1][1]
+
+
+def test_prewarm_w4a16_planned_launches_forwards_codebook_and_stages_to_mapped_direct(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+
+    from b12x.moe.fused_moe import _impl as tp_moe_impl
+    import b12x.moe._shared.kernels.w4a16.kernel.buffers as w4a16_buffers
+    from b12x.moe._shared.kernels.w4a16.kernel.config import _W4A16_SMALL_M_DIRECT_MAX_M
+    import b12x.moe._shared.kernels.w4a16.kernel.fused_launch as w4a16_fused_launch
+    import b12x.moe._shared.kernels.w4a16.kernel.sum_launch as w4a16_sum_launch
+
+    workspace = SimpleNamespace(
+        device=torch.device("cuda"),
+        dtype=torch.bfloat16,
+        full_rotation=True,
+        route_block_size_m=64,
+        num_topk=8,
+        route_E=160,
+        weight_E=160,
+        k=6144,
+        n=2048,
+        activation="silu",
+        trellis_bits=3,
+        fc2_trellis_bits=4,
+        trellis_codebook="mcg",
+        trellis_pair_kinds=None,
+        trellis_tile_config=(64, 256, 64, 256),
+        intermediate_hadamard=False,
+    )
+    fused_calls: list[dict[str, object]] = []
+    monkeypatch.setattr(tp_moe_impl.torch.cuda, "device", lambda _device: nullcontext())
+    monkeypatch.setattr(
+        tp_moe_impl.torch.cuda,
+        "is_current_stream_capturing",
+        lambda: True,
+    )
+    monkeypatch.setattr(
+        tp_moe_impl.torch.cuda,
+        "get_device_properties",
+        lambda _device: SimpleNamespace(
+            multi_processor_count=188,
+            shared_memory_per_block_optin=227 * 1024,
+        ),
+    )
+    monkeypatch.setattr(tp_moe_impl, "get_active_sm_count", lambda _device: 188)
+    monkeypatch.setattr(
+        tp_moe_impl,
+        "effective_cooperative_sms",
+        lambda _device, reserve_sms=0, available_sms=None: (available_sms or 188) - reserve_sms,
+    )
+    monkeypatch.setattr(w4a16_buffers, "_rot_scales_dummy", lambda _device: None)
+    monkeypatch.setattr(
+        w4a16_fused_launch,
+        "compile_w4a16_fused_moe",
+        lambda **kwargs: fused_calls.append(kwargs) or object(),
+    )
+    monkeypatch.setattr(
+        w4a16_sum_launch,
+        "compile_w4a16_topk_sum",
+        lambda **_kwargs: object(),
+    )
+
+    tp_moe_impl._prewarm_w4a16_planned_launches(
+        workspace,
+        token_counts=(256,),
+        apply_router_weight_on_input=False,
+        swiglu_limit=None,
+        swiglu_alpha=1.0,
+        swiglu_beta=1.0,
+        swiglu_clamp_after_silu=False,
+        scale_format="e4m3_k32",
+        weight_layout="trellis_t256",
+        w13_layout="trellis_t256_proj",
+        collect_activation_amax=False,
+        pipeline_stages=4,
+        fc1_pipeline_stages=3,
+    )
+
+    main_calls = [c for c in fused_calls if not c.get("direct_topk_routes", False)]
+    direct_calls = [c for c in fused_calls if c.get("direct_topk_routes", False)]
+    assert len(main_calls) == 2
+    assert len(direct_calls) == 2 * _W4A16_SMALL_M_DIRECT_MAX_M
+    for call in main_calls + direct_calls:
+        assert call["trellis_codebook"] == "mcg"
+        assert call["fc2_trellis_bits"] == 4
+        assert call["pipeline_stages"] == 4
+        assert call["fc1_pipeline_stages"] == 3
+

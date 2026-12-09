@@ -278,9 +278,11 @@ def _query(
         from b12x.moe._shared.kernels.exl3_mcg_mxfp8 import exl3_mcg_mxfp8_eligible
 
         _cap_requested = bool(controls.get("exl3_mcg_mxfp8_cap_w4a16", False))
+        _prefill_requested = bool(controls.get("exl3_mcg_mxfp8_prefill", False))
         _prep_w4a16 = (
             experts._impl.representation_for("w4a16")
-            if hasattr(experts._impl, "representation_for")
+            if (_cap_requested or _prefill_requested)
+            and hasattr(experts._impl, "representation_for")
             else None
         )
         _gate_suh = getattr(_prep_w4a16, "gate_suh", None)

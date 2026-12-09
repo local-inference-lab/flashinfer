@@ -353,7 +353,7 @@ def test_exl3_mcg_mxfp8_capped_w4a16_arena_m255_and_m512() -> None:
     )
     capped_nbytes = capped_plan.scratch_specs()[0].nbytes
     ref_nbytes = ref_plan.scratch_specs()[0].nbytes
-    assert capped_nbytes <= ref_nbytes
+    assert capped_nbytes < ref_nbytes
 
     capped_scratch = {"tp_moe.scratch": torch.empty(capped_nbytes, dtype=torch.uint8, device=device)}
     ref_scratch = {"tp_moe.scratch": torch.empty(ref_nbytes, dtype=torch.uint8, device=device)}
