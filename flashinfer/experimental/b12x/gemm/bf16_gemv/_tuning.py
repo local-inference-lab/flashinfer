@@ -148,9 +148,11 @@ def _torch_eligible(query):
     )
 
 
-def _prefill_eligible(query):
+def _prefill_eligible(query, device):
+    capability = _device_compute_capability(device)
     return (
-        query.bias_dtype is None
+        (capability is None or capability >= (9, 0))
+        and query.bias_dtype is None
         and query.source_dtype == query.weight_dtype == "bfloat16"
         and query.in_features % 64 == 0
         and query.source_contiguous
@@ -199,12 +201,13 @@ def _weight_bytes(query) -> int:
     return query.in_features * query.out_features * elem_bytes
 
 
-def _wide_lm_head_excludes_torch(query, sm_count: int | None) -> bool:
+def _wide_lm_head_excludes_torch(query, device) -> bool:
     """Prune cuBLASLt Kernel2 for wide-N LM head M=17..64 when Bf16PrefillKernel is eligible (SM120 >=128 SMs, DN27-8)."""
+    sm_count = _device_sm_count(device)
     return (
         sm_count is not None
         and sm_count >= 128
-        and _prefill_eligible(query)
+        and _prefill_eligible(query, device)
         and query.out_features >= 32768
         and 17 <= query.max_rows <= 64
         and query.in_features >= 1024
@@ -216,7 +219,7 @@ def default_config(query, device):
     sm121 = _device_compute_capability(device) == (12, 1)
     k5120_router = query.in_features == 5120 and query.out_features in (32, 384, 512)
     weight_bytes = _weight_bytes(query)
-    wide_lm_no_torch = _wide_lm_head_excludes_torch(query, sm_count)
+    wide_lm_no_torch = _wide_lm_head_excludes_torch(query, device)
     tc_excludes_torch = (
         _tc_eligible(query) and query.max_rows <= 16 and query.out_features <= 4096
     )
@@ -406,7 +409,7 @@ def validate_config(query, config, device):
         return
     if config.backend == "torch" and _torch_eligible(query):
         return
-    if config.backend == "prefill" and _prefill_eligible(query):
+    if config.backend == "prefill" and _prefill_eligible(query, device):
         if config.prefill_tile is not None and (
             config.prefill_tile not in _PREFILL_TK128_TILES
             or query.in_features % config.prefill_tile[2] != 0
@@ -428,7 +431,7 @@ def _parameters(query, device):
     if _tc_eligible(query):
         backends.append("tc")
         tc_splits = _tc_split_k_candidates(query, device)
-    if _prefill_eligible(query):
+    if _prefill_eligible(query, device):
         backends.append("prefill")
     if _torch_eligible(query):
         backends.append("torch")
@@ -463,7 +466,7 @@ def _parameters(query, device):
         else 0
     )
 
-    wide_lm_no_torch = _wide_lm_head_excludes_torch(query, sm_count)
+    wide_lm_no_torch = _wide_lm_head_excludes_torch(query, device)
     prefill_large = (
         query.max_rows >= 17
         and query.out_features >= 8192

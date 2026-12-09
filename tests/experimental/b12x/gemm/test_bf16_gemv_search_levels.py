@@ -897,6 +897,17 @@ def test_small_k16_default_membership_across_devices():
                     assert default == GemvConfig(backend="tc", split_k=1)
 
 
+def test_ada_wide_lm_head_excludes_tma_prefill():
+    device = DeviceIdentity("nvidia", (8, 9), 128, "RTX 4090")
+    q = replace(query(), max_rows=48, in_features=2048, out_features=32768)
+    assert TUNING.default_config(q, device) == GemvConfig(backend="torch")
+    choices = {config.backend for _, config in TUNING.choices(replace(q, autotune_effort="audit"), device)}
+    assert "torch" in choices
+    assert "prefill" not in choices
+    with pytest.raises(ValueError, match="ineligible"):
+        TUNING.validate_config(q, GemvConfig(backend="prefill"), device)
+
+
 def test_wide_lm_head_and_small_n_exclude_cublaslt():
     sm120 = DeviceIdentity("nvidia", (12, 0), 188, "RTX PRO 6000 Blackwell")
     sm121 = DeviceIdentity("nvidia", (12, 1), 48, "DGX Spark GB10")
