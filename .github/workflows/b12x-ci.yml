@@ -117,6 +117,12 @@ jobs:
           version: "0.11.28"
           enable-cache: false
 
+      - name: Install Linux C headers for RoCE proxy tests
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libibverbs-dev
+
       - name: Create CPU-only test environment
         run: |
           set -euo pipefail
@@ -227,6 +233,7 @@ jobs:
             --ignore=tests/experimental/b12x/gemm/test_wo_projection_search_levels.py \
             --ignore=tests/experimental/b12x/loader/test_direct.py \
             --ignore=tests/experimental/b12x/loader/test_gds_checkpoint.py \
+            --ignore=tests/experimental/b12x/loader/test_ple_reader.py \
             --ignore=tests/experimental/b12x/loader/test_progress_display.py \
             --ignore=tests/experimental/b12x/moe/test_dynamic_kernel_fc1_shape.py \
             --ignore=tests/experimental/b12x/moe/test_fused_moe_variant_selection.py \
