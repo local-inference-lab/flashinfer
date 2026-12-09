@@ -259,7 +259,9 @@ def plan(query, *, runtime, invocation, override):
                 PersistentMemory(
                     ("pcie-gather-selector", current_plan(), config),
                     4,
-                    4 if isinstance(current_prepared_state(), SelectedGatherState) else 0,
+                    4
+                    if isinstance(current_prepared_state(), SelectedGatherState)
+                    else 0,
                 ),
             )
         ),

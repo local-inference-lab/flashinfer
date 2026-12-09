@@ -37,7 +37,11 @@ from b12x.preparation import (
     current_plan,
     current_prepared_state,
 )
-from b12x.preparation.types import plan_from_handle, require_prepared
+from b12x.preparation.types import (
+    _owned_tensor_nbytes,
+    plan_from_handle,
+    require_prepared,
+)
 import math
 from .._shared.delta_prefill.contract import materialize_layout
 
@@ -384,9 +388,8 @@ def segment_plan(
         required = m * (6 * idx_dtype.itemsize + torch.int32.itemsize)
         state = current_prepared_state()
         resident = (
-            sum(
-                t.nbytes
-                for t in (
+            _owned_tensor_nbytes(
+                (
                     state.zero_indices,
                     state.identity_indices,
                     state.transfer_indices,
@@ -429,9 +432,9 @@ def segment_plan(
                 idx_dtype,
             ),
             zero_indices=allocate_constant((m,), dtype=idx_dtype, device=dev).zero_(),
-            identity_indices=allocate_constant(
-                (m,), dtype=idx_dtype, device=dev
-            ).fill_(1),
+            identity_indices=allocate_constant((m,), dtype=idx_dtype, device=dev).fill_(
+                1
+            ),
             transfer_indices=copy_to_device_constant((2 + arange).to(idx_dtype), dev),
             local_indices=copy_to_device_constant((2 + m + arange).to(idx_dtype), dev),
             output_indices=copy_to_device_constant(

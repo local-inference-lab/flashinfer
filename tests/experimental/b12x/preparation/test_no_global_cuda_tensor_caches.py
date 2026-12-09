@@ -14,27 +14,32 @@ REPO_ROOT = Path(__file__).resolve().parents[4]
 B12X_ROOT = REPO_ROOT / "flashinfer/experimental/b12x"
 
 _CACHE_DECORATORS = frozenset({"lru_cache", "cache"})
+_LIKE_TENSOR_FACTORIES = frozenset(
+    {
+        "empty_like",
+        "full_like",
+        "ones_like",
+        "zeros_like",
+    }
+)
+
 _TENSOR_FACTORIES = frozenset(
     {
         "arange",
         "as_tensor",
         "empty",
-        "empty_like",
         "empty_strided",
         "eye",
         "from_numpy",
         "full",
-        "full_like",
         "linspace",
         "ones",
-        "ones_like",
         "rand",
         "randint",
         "randn",
         "scalar_tensor",
         "tensor",
         "zeros",
-        "zeros_like",
     }
 )
 
@@ -78,12 +83,25 @@ def _is_literal_cpu(expr: ast.expr) -> bool:
     return False
 
 
-def _call_allocates_non_cpu_tensor(sub: ast.Call) -> str | None:
+def _call_allocates_non_cpu_tensor(
+    sub: ast.Call, *, flag_like_factories: bool = False
+) -> str | None:
     if not isinstance(sub.func, ast.Attribute):
         return None
     attr = sub.func.attr
     if attr == "cuda":
         return ".cuda()"
+    if attr in _LIKE_TENSOR_FACTORIES:
+        for kw in sub.keywords:
+            if kw.arg == "device":
+                return None if _is_literal_cpu(kw.value) else ast.unparse(sub)
+        if (
+            flag_like_factories
+            and isinstance(sub.func.value, ast.Name)
+            and sub.func.value.id == "torch"
+        ):
+            return ast.unparse(sub)
+        return None
     if attr in _TENSOR_FACTORIES:
         for kw in sub.keywords:
             if kw.arg == "device" and not _is_literal_cpu(kw.value):
@@ -803,48 +821,210 @@ def test_csf_decoder_prepare_routes_active_table_through_persistent_allocator(
 # Plan._materialize functions allowed to allocate mutable owned workspaces (not immutable constants).
 _ALLOWED_MATERIALIZE_MUTABLE_SCRATCH = frozenset(
     {
-        ("gemm/_preparation.py", "materialize"),
-        ("gemm/bf16_vocab_projection/_preparation.py", "materialize"),
-        ("gemm/blockscaled/_preparation.py", "materialize"),
-        ("gemm/trellis_linear/_preparation.py", "materialize"),
-        ("quantization/mxfp6/_preparation.py", "materialize"),
+        ("gemm/_preparation.py", "plan.materialize"),
+        ("gemm/blockscaled/_preparation.py", "_plan_bf16.materialize"),
+        ("gemm/trellis_linear/_preparation.py", "plan.materialize"),
+        ("quantization/mxfp6/_preparation.py", "plan.materialize"),
     }
 )
+
+
+def _iter_direct_calls(node: ast.AST):
+    """Yield ast.Call nodes directly inside ``node``, skipping nested defs/classes/lambdas."""
+    if isinstance(node, ast.Call):
+        yield node
+    for child in ast.iter_child_nodes(node):
+        if isinstance(
+            child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)
+        ):
+            continue
+        yield from _iter_direct_calls(child)
+
+
+def _callee_name(callee: ast.expr) -> str | None:
+    if isinstance(callee, ast.Name):
+        return callee.id
+    if isinstance(callee, ast.Attribute):
+        return callee.attr
+    return None
 
 
 def _find_raw_device_allocations_in_plan_materialize(
     tree: ast.AST, label: str
 ) -> list[str]:
     """Find raw non-CPU tensor allocations inside Plan._materialize callbacks and constant helpers."""
-    materialize_names: set[str] = {"make_dummy_part"}
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Call):
-            callee = node.func
-            is_plan = (isinstance(callee, ast.Name) and callee.id == "Plan") or (
-                isinstance(callee, ast.Attribute) and callee.attr == "Plan"
-            )
-            if is_plan:
-                for kw in node.keywords:
-                    if kw.arg == "_materialize" and isinstance(kw.value, ast.Name):
-                        materialize_names.add(kw.value.id)
-    if label == "sequence/ple_hash/geometry.py":
-        materialize_names.add("materialize")
+    by_scope: dict[tuple[tuple[str, ...], str], tuple[str, ast.AST]] = {}
+    by_name: dict[str, list[tuple[str, ast.AST]]] = {}
+    enclosing_params: dict[tuple[str, ...], set[str]] = {}
+    registrations: list[tuple[tuple[str, ...], ast.Call, str, ast.expr]] = []
 
+    def _collect(node: ast.AST, scope: tuple[str, ...]) -> None:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            qualname = ".".join((*scope, node.name))
+            by_scope[(scope, node.name)] = (qualname, node)
+            by_name.setdefault(node.name, []).append((qualname, node))
+            next_scope = (*scope, node.name)
+            params = {
+                arg.arg
+                for arg in (
+                    *node.args.posonlyargs,
+                    *node.args.args,
+                    *node.args.kwonlyargs,
+                )
+            }
+            if node.args.vararg is not None:
+                params.add(node.args.vararg.arg)
+            if node.args.kwarg is not None:
+                params.add(node.args.kwarg.arg)
+            enclosing_params[next_scope] = enclosing_params.get(scope, set()) | params
+            for child in ast.iter_child_nodes(node):
+                _collect(child, next_scope)
+            return
+        if isinstance(node, ast.ClassDef):
+            next_scope = (*scope, node.name)
+            for child in ast.iter_child_nodes(node):
+                _collect(child, next_scope)
+            return
+        if isinstance(node, ast.Call):
+            cname = _callee_name(node.func)
+            kw_arg = (
+                "_materialize"
+                if cname in ("Plan", "PreparationPlan")
+                else ("materialize" if cname == "custom_plan" else None)
+            )
+            if kw_arg is not None:
+                for kw in node.keywords:
+                    if kw.arg == kw_arg:
+                        registrations.append((scope, node, kw_arg, kw.value))
+        for child in ast.iter_child_nodes(node):
+            _collect(child, scope)
+
+    _collect(tree, ())
+
+    def _resolve_fn(scope: tuple[str, ...], name: str) -> list[tuple[str, ast.AST]]:
+        cur = scope
+        while True:
+            hit = by_scope.get((cur, name))
+            if hit is not None:
+                return [hit]
+            if not cur:
+                break
+            cur = cur[:-1]
+        return by_name.get(name, [])
+
+    fn_targets: dict[int, tuple[str, ast.AST]] = {}
+    lambda_targets: list[tuple[str, ast.Lambda]] = []
     violations: list[str] = []
-    for node in ast.walk(tree):
-        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            continue
-        if node.name not in materialize_names:
-            continue
-        if (label, node.name) in _ALLOWED_MATERIALIZE_MUTABLE_SCRATCH:
-            continue
-        for sub in ast.walk(node):
-            if not isinstance(sub, ast.Call):
+
+    for fn_entry in by_name.get("make_dummy_part", []):
+        fn_targets[id(fn_entry[1])] = fn_entry
+    if label == "sequence/ple_hash/geometry.py":
+        for fn_entry in by_name.get("materialize", []):
+            fn_targets[id(fn_entry[1])] = fn_entry
+
+    for scope, call_node, kw_arg, expr in registrations:
+        unwrapped = expr
+        if (
+            isinstance(unwrapped, ast.Call)
+            and _callee_name(unwrapped.func) == "partial"
+        ):
+            if unwrapped.args:
+                unwrapped = unwrapped.args[0]
+            else:
+                violations.append(
+                    f"{label}:{call_node.lineno}: unrecognized {kw_arg} callback "
+                    f"{ast.unparse(expr)}"
+                )
                 continue
-            detail = _call_allocates_non_cpu_tensor(sub)
+
+        if isinstance(unwrapped, ast.Name):
+            resolved = _resolve_fn(scope, unwrapped.id)
+            if resolved:
+                for entry in resolved:
+                    fn_targets[id(entry[1])] = entry
+            elif unwrapped.id not in enclosing_params.get(scope, set()):
+                violations.append(
+                    f"{label}:{call_node.lineno}: unresolved {kw_arg} callback "
+                    f"{ast.unparse(expr)}"
+                )
+        elif isinstance(unwrapped, ast.Lambda):
+            prefix = f"{'.'.join(scope)}." if scope else ""
+            lambda_targets.append((f"{prefix}<lambda>@{unwrapped.lineno}", unwrapped))
+            for sub in _iter_direct_calls(unwrapped.body):
+                if isinstance(sub.func, ast.Name):
+                    for entry in _resolve_fn(scope, sub.func.id):
+                        fn_targets[id(entry[1])] = entry
+        else:
+            violations.append(
+                f"{label}:{call_node.lineno}: unrecognized {kw_arg} callback "
+                f"{ast.unparse(expr)}"
+            )
+
+    for qualname, fn_node in fn_targets.values():
+        if (label, qualname) in _ALLOWED_MATERIALIZE_MUTABLE_SCRATCH:
+            continue
+        for sub in _iter_direct_calls(fn_node):
+            detail = _call_allocates_non_cpu_tensor(sub, flag_like_factories=True)
             if detail is not None:
-                violations.append(f"{label}:{sub.lineno} ({node.name}): {detail}")
+                violations.append(f"{label}:{sub.lineno} ({qualname}): {detail}")
+
+    for lambda_label, lambda_node in lambda_targets:
+        for sub in _iter_direct_calls(lambda_node.body):
+            detail = _call_allocates_non_cpu_tensor(sub, flag_like_factories=True)
+            if detail is not None:
+                violations.append(f"{label}:{sub.lineno} ({lambda_label}): {detail}")
+
     return violations
+
+
+def test_detector_rejects_raw_cuda_allocations_in_plan_materialize():
+    """AST guard covers Plan, PreparationPlan, custom_plan, partial, lambda, and *_like."""
+    bad = ast.parse(
+        "from functools import partial\n"
+        "import torch\n"
+        "def make_plan_named(dev):\n"
+        "    def materialize(sel, d):\n"
+        "        return torch.zeros((1,), device=dev)\n"
+        "    return Plan(_materialize=materialize)\n"
+        "def make_custom(dev):\n"
+        "    def materialize(sel, d):\n"
+        "        return torch.ones((1,), device=dev)\n"
+        "    return custom_plan(materialize=materialize)\n"
+        "def _partial_mat(caps, sel, dev):\n"
+        "    return torch.empty((1,), device=dev)\n"
+        "def make_partial(caps):\n"
+        "    return Plan(_materialize=partial(_partial_mat, caps))\n"
+        "def _lambda_helper(dev):\n"
+        "    return torch.zeros_like(dev)\n"
+        "def make_lambdas(x):\n"
+        "    p1 = PreparationPlan(_materialize=lambda s, d: torch.zeros((1,), device=d))\n"
+        "    p2 = Plan(_materialize=lambda s, d: _lambda_helper(x))\n"
+        "    p3 = Plan(_materialize=callbacks[0])\n"
+        "    return p1, p2, p3\n"
+    )
+    violations = _find_raw_device_allocations_in_plan_materialize(bad, "synthetic.py")
+    assert len(violations) == 6
+    assert any("make_plan_named.materialize" in v for v in violations)
+    assert any("make_custom.materialize" in v for v in violations)
+    assert any("_partial_mat" in v for v in violations)
+    assert any("<lambda>" in v for v in violations)
+    assert any("_lambda_helper" in v for v in violations)
+    assert any(
+        "unrecognized _materialize callback callbacks[0]" in v for v in violations
+    )
+
+    good = ast.parse(
+        "import torch\n"
+        "def make_good(dev):\n"
+        "    def materialize(sel, d):\n"
+        "        cpu_tbl = (2 + torch.arange(4, dtype=torch.int32)).to(torch.int32)\n"
+        "        const = copy_to_device_constant(cpu_tbl, dev)\n"
+        "        def runner(x):\n"
+        "            return torch.empty((1,), device=x.device)\n"
+        "        return const, runner\n"
+        "    return Plan(_materialize=materialize)\n"
+    )
+    assert _find_raw_device_allocations_in_plan_materialize(good, "synthetic.py") == []
 
 
 def test_b12x_plan_materialize_has_no_raw_device_constant_allocations():
@@ -876,16 +1056,19 @@ def test_b12x_plan_materialize_routes_constants_through_persistent_allocator(
     from b12x.attention._shared import _relative_prep
     from b12x.attention.paged_decode import _preparation as paged_decode_prep
     from b12x.attention.paged_kv_write import _preparation as paged_kv_write_prep
+    from b12x.attention.paged_nvfp4 import _preparation as paged_nvfp4_prep
     from b12x.attention.relative_decode import _preparation as relative_decode_prep
     from b12x.comm.pcie import _gather_preparation as pcie_gather_prep
     from b12x.moe.situ_moe import _preparation as situ_moe_prep
     from b12x.preparation import FrozenMapping
-    from b12x.preparation.types import _plan_scope
+    from b12x.preparation.types import Selection, _plan_scope, _Prepared
     from b12x.sequence.engram import _preparation as engram_prep
     from b12x.sequence.kda_prefill import _impl as kda_impl, _segment as kda_segment
     from b12x.sequence.ple_hash import geometry as ple_geometry
 
-    device = torch.device("cuda", 0) if torch.cuda.is_available() else torch.device("cpu")
+    device = (
+        torch.device("cuda", 0) if torch.cuda.is_available() else torch.device("cpu")
+    )
     detected = SimpleNamespace(
         ordinal=0 if device.type == "cuda" else 0,
         identity=SimpleNamespace(sm_count=128, compute_capability=(12, 0)),
@@ -924,6 +1107,8 @@ def test_b12x_plan_materialize_routes_constants_through_persistent_allocator(
     monkeypatch.setattr(paged_decode_prep, "load_programs", lambda p: p)
     monkeypatch.setattr(paged_kv_write_prep, "compile_writer", lambda *a, **k: "p")
     monkeypatch.setattr(paged_kv_write_prep, "load_programs", lambda p: p)
+    monkeypatch.setattr(paged_nvfp4_prep, "compile_paged_nvfp4", lambda *a, **k: {})
+    monkeypatch.setattr(paged_nvfp4_prep, "load_programs", lambda p: p)
     monkeypatch.setattr(
         relative_decode_prep, "compile_relative_decode", lambda *a, **k: {}
     )
@@ -937,9 +1122,31 @@ def test_b12x_plan_materialize_routes_constants_through_persistent_allocator(
         paged_kv_write_prep, "attach_programs", lambda state, *a, **k: state
     )
     monkeypatch.setattr(
+        paged_nvfp4_prep, "attach_programs", lambda state, *a, **k: state
+    )
+    monkeypatch.setattr(
         relative_decode_prep, "attach_programs", lambda state, *a, **k: state
     )
     monkeypatch.setattr(situ_moe_prep, "attach_programs", lambda state, *a, **k: state)
+
+    def _install_prepared(plan, state, config):
+        plan._install(
+            _Prepared(
+                state=state,
+                selection=Selection(
+                    component_id=plan.component_id,
+                    query=FrozenMapping(),
+                    config=config,
+                    source="default",
+                ),
+                programs=frozenset(),
+                retained=(),
+                owners=(),
+                closers=(),
+                device=detected,
+                scratch=(),
+            )
+        )
 
     from contextlib import nullcontext
 
@@ -980,10 +1187,28 @@ def test_b12x_plan_materialize_routes_constants_through_persistent_allocator(
                 if e.key[0] == "pcie-gather-selector"
             )
             assert sel_entry.required_nbytes == 4 and sel_entry.resident_nbytes == 0
-            gather_state = gather_plan._materialize(
-                SimpleNamespace(config=gather_cfg), detected
-            )
+            with _plan_scope(gather_plan):
+                gather_state = gather_plan._materialize(
+                    SimpleNamespace(config=gather_cfg), detected
+                )
             assert gather_state.selector.data_ptr() in allocated_ptrs
+            _install_prepared(gather_plan, gather_state, gather_cfg)
+            try:
+                with _plan_scope(gather_plan):
+                    gather_mem_after = gather_plan._memory_requirements(
+                        gather_cfg, detected
+                    )
+            finally:
+                gather_plan._clear()
+            sel_entry_after = next(
+                e
+                for e in gather_mem_after.persistent
+                if e.key[0] == "pcie-gather-selector"
+            )
+            assert (
+                sel_entry_after.required_nbytes == 4
+                and sel_entry_after.resident_nbytes == 4
+            )
 
             # 2. Relative prep helper (shared by relative_decode and relative_prefill).
             o_part, lse_part = _relative_prep.make_dummy_part(4, 64, device)
@@ -1017,6 +1242,7 @@ def test_b12x_plan_materialize_routes_constants_through_persistent_allocator(
             if device.type == "cuda":
                 from b12x.attention.paged_decode import Caps as PagedDecodeCaps
                 from b12x.attention.paged_kv_write import Caps as PagedKVWriteCaps
+                from b12x.attention.paged_nvfp4 import Caps as PagedNVFP4Caps
                 from b12x.attention.relative_decode import Caps as RelDecodeCaps
                 from b12x.moe.situ_moe import Caps as SituCaps
 
@@ -1039,9 +1265,10 @@ def test_b12x_plan_materialize_routes_constants_through_persistent_allocator(
                 assert len(kda_mem_before.persistent) == 1
                 assert kda_mem_before.persistent[0].required_nbytes > 0
                 assert kda_mem_before.persistent[0].resident_nbytes == 0
-                kda_state = kda_plan._materialize(
-                    SimpleNamespace(config=kda_cfg), detected
-                )
+                with _plan_scope(kda_plan):
+                    kda_state = kda_plan._materialize(
+                        SimpleNamespace(config=kda_cfg), detected
+                    )
                 for tensor in (
                     kda_state.zero_indices,
                     kda_state.identity_indices,
@@ -1057,6 +1284,21 @@ def test_b12x_plan_materialize_routes_constants_through_persistent_allocator(
                 assert kda_state.transfer_indices.tolist() == [2, 3, 4, 5]
                 assert kda_state.local_indices.tolist() == [6, 7, 8, 9]
                 assert kda_state.output_indices.tolist() == [10, 11, 12, 13]
+                _install_prepared(kda_plan, kda_state, kda_cfg)
+                try:
+                    with _plan_scope(kda_plan):
+                        kda_mem_after = kda_plan._memory_requirements(kda_cfg, detected)
+                finally:
+                    kda_plan._clear()
+                assert len(kda_mem_after.persistent) == 1
+                assert (
+                    kda_mem_after.persistent[0].required_nbytes
+                    == kda_mem_before.persistent[0].required_nbytes
+                )
+                assert (
+                    kda_mem_after.persistent[0].resident_nbytes
+                    == kda_mem_before.persistent[0].required_nbytes
+                )
 
                 # Engram hash geometry materialization.
                 engram_geom = engram_prep.build_geometry(
@@ -1108,9 +1350,10 @@ def test_b12x_plan_materialize_routes_constants_through_persistent_allocator(
                 pd_cfg = pd_plan.contract.default_config(
                     pd_plan.query, detected.identity
                 )
-                pd_state = pd_plan._materialize(
-                    SimpleNamespace(config=pd_cfg), detected
-                )
+                with _plan_scope(pd_plan):
+                    pd_state = pd_plan._materialize(
+                        SimpleNamespace(config=pd_cfg), detected
+                    )
                 for tensor in (
                     *pd_state.dummy_part,
                     pd_state.dummy_sinks,
@@ -1131,10 +1374,32 @@ def test_b12x_plan_materialize_routes_constants_through_persistent_allocator(
                 pkw_cfg = pkw_plan.contract.default_config(
                     pkw_plan.query, detected.identity
                 )
-                pkw_state = pkw_plan._materialize(
-                    SimpleNamespace(config=pkw_cfg), detected
-                )
+                with _plan_scope(pkw_plan):
+                    pkw_state = pkw_plan._materialize(
+                        SimpleNamespace(config=pkw_cfg), detected
+                    )
                 assert pkw_state.dummy_scale.data_ptr() in allocated_ptrs
+
+                pn_plan = paged_nvfp4_prep.make_plan(
+                    PagedNVFP4Caps(
+                        device=device,
+                        num_q_heads=4,
+                        num_kv_heads=2,
+                        head_dim_qk=128,
+                        head_dim_vo=128,
+                        page_size=128,
+                        max_batch=4,
+                    )
+                )
+                pn_cfg = pn_plan.contract.default_config(
+                    pn_plan.query, detected.identity
+                )
+                with _plan_scope(pn_plan):
+                    pn_state = pn_plan._materialize(
+                        SimpleNamespace(config=pn_cfg), detected
+                    )
+                assert pn_state.dummy_sinks.data_ptr() in allocated_ptrs
+                assert pn_state.dummy_rel_proj.data_ptr() in allocated_ptrs
 
                 rd_plan = relative_decode_prep.make_plan(
                     RelDecodeCaps(
@@ -1153,9 +1418,10 @@ def test_b12x_plan_materialize_routes_constants_through_persistent_allocator(
                 rd_cfg = rd_plan.contract.default_config(
                     rd_plan.query, detected.identity
                 )
-                rd_state = rd_plan._materialize(
-                    SimpleNamespace(config=rd_cfg), detected
-                )
+                with _plan_scope(rd_plan):
+                    rd_state = rd_plan._materialize(
+                        SimpleNamespace(config=rd_cfg), detected
+                    )
                 for tensor in (
                     *rd_state.dummy_part,
                     rd_state.dummy_staged,
@@ -1178,9 +1444,10 @@ def test_b12x_plan_materialize_routes_constants_through_persistent_allocator(
                 sm_cfg = sm_plan.contract.default_config(
                     sm_plan.query, detected.identity
                 )
-                sm_state = sm_plan._materialize(
-                    SimpleNamespace(config=sm_cfg), detected
-                )
+                with _plan_scope(sm_plan):
+                    sm_state = sm_plan._materialize(
+                        SimpleNamespace(config=sm_cfg), detected
+                    )
                 assert sm_state.dummy_u32.data_ptr() in allocated_ptrs
                 assert sm_state.dummy_i32.data_ptr() in allocated_ptrs
 
@@ -1197,3 +1464,211 @@ def test_b12x_plan_materialize_routes_constants_through_persistent_allocator(
             assert active_transient == []
             del transient_pool
             torch.cuda.empty_cache()
+
+
+@pytest.mark.parametrize("device_type", ["cpu", "cuda"])
+def test_p8_native_tp_moe_routes_immutable_constants_through_persistent_allocator(
+    device_type: str,
+):
+    """P8NativeTPMoE routes immutable tables through persistent_constant_allocator across all 3 modes."""
+    if device_type == "cuda" and not torch.cuda.is_available():
+        pytest.skip("requires CUDA")
+
+    from contextlib import nullcontext
+
+    from b12x._lib import device_constants
+    from b12x.moe._shared.p8.options import P8RuntimeOptions
+    from b12x.moe._shared.p8.p8_native_kernel import P8NativeTPMoE, P8TensorSource
+    from b12x.moe._shared.p8.rates import RATE_CODE, RATE_TILE_U32
+
+    from ..moe.test_trellismx_p8_dsv41_csf_e2m1 import (
+        _synthetic_uniform_coupled_csf_sidecar,
+    )
+    from ..moe.test_trellismx_p8_external_pool import (
+        _min_external_pool_bytes,
+        _synthetic_per_expert_v2_sidecar,
+    )
+
+    device = torch.device("cuda", 0) if device_type == "cuda" else torch.device("cpu")
+    persistent_pool = torch.cuda.MemPool() if device.type == "cuda" else None
+    transient_pool = torch.cuda.MemPool() if device.type == "cuda" else None
+
+    allocated_ptrs: set[int] = set()
+    allocated_tensors: list[torch.Tensor] = []
+
+    def persistent_alloc(shape, *, dtype, device):
+        if persistent_pool is not None and torch.device(device).type == "cuda":
+            with torch.cuda.use_mem_pool(persistent_pool, device=device):
+                t = torch.empty(shape, dtype=dtype, device=device)
+        else:
+            t = torch.empty(shape, dtype=dtype, device=device)
+        allocated_ptrs.add(t.data_ptr())
+        allocated_tensors.append(t)
+        return t
+
+    experts, hidden, intermediate = 4, 512, 128
+    opts = P8RuntimeOptions(
+        compact_scale_storage=True,
+        compact_input_storage=True,
+        csf_inline_scales=True,
+    )
+    per_expert_tensors, per_expert_meta = _synthetic_per_expert_v2_sidecar(
+        experts=experts, hidden=hidden, intermediate=intermediate, world_size=1
+    )
+    uniform_tensors, uniform_meta = _synthetic_uniform_coupled_csf_sidecar(
+        bits=4,
+        experts=experts,
+        hidden=hidden,
+        intermediate=256,
+        world_size=2,
+        rank=0,
+    )
+    min_bytes = _min_external_pool_bytes(
+        experts=experts, hidden=hidden, intermediate=intermediate
+    )
+    ext_pool = torch.zeros(min_bytes, dtype=torch.uint8, device=device)
+
+    transient_cm = (
+        torch.cuda.use_mem_pool(transient_pool, device=device)
+        if transient_pool is not None
+        else nullcontext()
+    )
+
+    immutable_constants: list[torch.Tensor] = []
+    with device_constants.persistent_constant_allocator(persistent_alloc):
+        with transient_cm:
+            # 1. Uniform-rate coupled branch.
+            uniform_rt = P8NativeTPMoE(
+                P8TensorSource(uniform_tensors, uniform_meta),
+                layer=0,
+                tp_rank=0,
+                world_size=2,
+                device=device,
+                topk=2,
+                hidden=hidden,
+                intermediate=256,
+                options=opts,
+                expected_transform_sha256="c" * 64,
+            )
+            uniform_constants = (
+                uniform_rt.expert_rate,
+                uniform_rt.w13_expert_base,
+                uniform_rt.w13_expert_base_upload,
+                uniform_rt.w2_expert_base,
+                uniform_rt.sentinel,
+                uniform_rt.zero_lut,
+                uniform_rt.zero_rotation,
+                uniform_rt.scale_component_packed,
+                uniform_rt.ones,
+            )
+            for tensor in uniform_constants:
+                assert tensor.data_ptr() in allocated_ptrs
+                assert tensor.device == device
+            immutable_constants.extend(uniform_constants)
+
+            assert uniform_rt.expert_rate.tolist() == [RATE_CODE["k4"]] * experts
+            w13_half_expert = (hidden // 16) * (256 // 16) * RATE_TILE_U32["k4"]
+            expected_w13_base = torch.stack(
+                [
+                    torch.arange(experts, dtype=torch.int64) * w13_half_expert,
+                    torch.arange(experts, dtype=torch.int64) * w13_half_expert
+                    + experts * w13_half_expert,
+                ]
+            )
+            assert torch.equal(uniform_rt.w13_expert_base.cpu(), expected_w13_base)
+            assert torch.equal(
+                uniform_rt.w13_expert_base_upload.cpu(),
+                expected_w13_base.transpose(0, 1).reshape(-1),
+            )
+            assert torch.equal(
+                uniform_rt.w2_expert_base.cpu(),
+                torch.arange(experts, dtype=torch.int64) * w13_half_expert,
+            )
+            assert uniform_rt.ones.cpu().tolist() == [1.0] * experts
+
+            # 2. Per-expert resident branch.
+            per_expert_rt = P8NativeTPMoE(
+                P8TensorSource(per_expert_tensors, per_expert_meta),
+                layer=0,
+                tp_rank=0,
+                world_size=1,
+                device=device,
+                topk=2,
+                hidden=hidden,
+                intermediate=intermediate,
+                options=opts,
+            )
+            per_expert_constants = (
+                per_expert_rt.expert_rate,
+                per_expert_rt.w13_expert_base,
+                per_expert_rt.w13_expert_base_upload,
+                per_expert_rt.w2_expert_base,
+                per_expert_rt.sentinel,
+                per_expert_rt.zero_lut,
+                per_expert_rt.zero_rotation,
+                per_expert_rt.scale_component_packed,
+                per_expert_rt.ones,
+            )
+            for tensor in per_expert_constants:
+                assert tensor.data_ptr() in allocated_ptrs
+                assert tensor.device == device
+            immutable_constants.extend(per_expert_constants)
+            assert torch.equal(
+                per_expert_rt.w13_expert_base_upload.cpu(),
+                per_expert_rt.w13_expert_base.cpu().transpose(0, 1).reshape(-1),
+            )
+
+            # 3. External stream pool branch: immutable tables route through the
+            # persistent allocator; mutable offset tables stay caller-owned and aliased.
+            ext_rt = P8NativeTPMoE(
+                P8TensorSource(per_expert_tensors, per_expert_meta),
+                layer=0,
+                tp_rank=0,
+                world_size=1,
+                device=device,
+                topk=2,
+                hidden=hidden,
+                intermediate=intermediate,
+                options=opts,
+                external_stream_pool=ext_pool,
+            )
+            ext_constants = (
+                ext_rt.expert_rate,
+                ext_rt.sentinel,
+                ext_rt.zero_lut,
+                ext_rt.zero_rotation,
+                ext_rt.scale_component_packed,
+                ext_rt.ones,
+            )
+            for tensor in ext_constants:
+                assert tensor.data_ptr() in allocated_ptrs
+                assert tensor.device == device
+            immutable_constants.extend(ext_constants)
+            assert ext_rt.w13_expert_base_upload.data_ptr() not in allocated_ptrs
+            assert ext_rt.w2_expert_base.data_ptr() not in allocated_ptrs
+            assert (
+                ext_rt.w13_expert_base.untyped_storage().data_ptr()
+                == ext_rt.w13_expert_base_upload.untyped_storage().data_ptr()
+            )
+
+    if transient_pool is not None and persistent_pool is not None:
+        torch.cuda.synchronize(device)
+        snapshot = torch.cuda.memory_snapshot(include_traces=False)
+        transient_ranges = [
+            (seg["address"], seg["address"] + seg["total_size"])
+            for seg in snapshot
+            if seg["device"] == device.index
+            and tuple(seg["segment_pool_id"]) == tuple(transient_pool.id)
+        ]
+        persistent_ranges = [
+            (seg["address"], seg["address"] + seg["total_size"])
+            for seg in snapshot
+            if seg["device"] == device.index
+            and tuple(seg["segment_pool_id"]) == tuple(persistent_pool.id)
+        ]
+        for tensor in immutable_constants:
+            ptr = tensor.data_ptr()
+            assert any(lo <= ptr < hi for lo, hi in persistent_ranges)
+            assert not any(lo <= ptr < hi for lo, hi in transient_ranges)
+        del uniform_rt, per_expert_rt, ext_rt, ext_pool, transient_pool
+        torch.cuda.empty_cache()

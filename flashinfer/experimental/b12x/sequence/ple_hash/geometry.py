@@ -245,9 +245,7 @@ class _GeometryInputs:
             return cached
         tensors = tuple(
             source
-            if source is not None
-            and source.device == device
-            and source.is_contiguous()
+            if source is not None and source.device == device and source.is_contiguous()
             else copy_to_device_constant(
                 source
                 if source is not None

@@ -237,9 +237,7 @@ def make_plan(caps, *, invocation=None, override=None):
                 query,
                 device,
                 program,
-                allocate_constant(
-                    (1,), dtype=torch.float32, device=device
-                ).fill_(1.0)
+                allocate_constant((1,), dtype=torch.float32, device=device).fill_(1.0)
                 if needs_dummy
                 else None,
             ),
