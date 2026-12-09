@@ -13,6 +13,7 @@ from b12x._lib.intrinsics.memory import (
     get_ptr_as_int64,
     ld_global_nc_v4_f32,
     ld_global_nc_v4_u32_pure,
+    st_global_v4_f32,
     st_global_v4_u32,
     u32_as_f32,
 )
@@ -68,7 +69,16 @@ class VecResidualMixKernel:
     cache path (``ld.global.nc``).
     """
 
-    def __init__(self, d: int, s: int, has_addend: bool, normalize: bool, eps: float, norm_eps: float):
+    def __init__(
+        self,
+        d: int,
+        s: int,
+        has_addend: bool,
+        normalize: bool,
+        eps: float,
+        norm_eps: float,
+        output_fp32: bool = False,
+    ):
         self.d = int(d)
         self.s = int(s)
         if self.d <= 0 or self.d % 256 != 0 or self.d > 8192:
@@ -85,6 +95,7 @@ class VecResidualMixKernel:
         self.normalize = bool(normalize)
         self.eps = float(eps)
         self.norm_eps = float(norm_eps)
+        self.output_fp32 = bool(output_fp32)
 
     def _smem_cls(self):
         red_elems = self.red_elems
@@ -129,7 +140,9 @@ class VecResidualMixKernel:
             addend_stride,
             out_stride,
             out_row_stride,
-        ).launch(grid=(tokens, query_rows, 1), block=(self.n_threads, 1, 1), stream=stream)
+        ).launch(
+            grid=(tokens, query_rows, 1), block=(self.n_threads, 1, 1), stream=stream
+        )
 
     @cute.kernel
     def kernel(
@@ -158,7 +171,11 @@ class VecResidualMixKernel:
         col_b_bf16 = Int64(tid) * Int64(16)
         col_b_f32 = Int64(tid) * Int64(32)
 
-        q_base = get_ptr_as_int64(queries, Int64(0)) + Int64(query) * Int64(self.d * 4) + col_b_f32
+        q_base = (
+            get_ptr_as_int64(queries, Int64(0))
+            + Int64(query) * Int64(self.d * 4)
+            + col_b_f32
+        )
         qs = (*ld_global_nc_v4_f32(q_base), *ld_global_nc_v4_f32(q_base + Int64(16)))
         b_base = get_ptr_as_int64(blocks, Int64(0))
         l_base = get_ptr_as_int64(last, Int64(0))
@@ -171,18 +188,23 @@ class VecResidualMixKernel:
                 vs = _unpack8(
                     *ld_global_nc_v4_u32_pure(
                         b_base
-                        + (Int64(s) * block_stride + Int64(token) * row_stride) * Int64(2)
+                        + (Int64(s) * block_stride + Int64(token) * row_stride)
+                        * Int64(2)
                         + col_b_bf16
                     )
                 )
             else:
                 vs = _unpack8(
-                    *ld_global_nc_v4_u32_pure(l_base + Int64(token) * last_stride * Int64(2) + col_b_bf16)
+                    *ld_global_nc_v4_u32_pure(
+                        l_base + Int64(token) * last_stride * Int64(2) + col_b_bf16
+                    )
                 )
                 if cutlass.const_expr(self.has_addend):
                     avs = _unpack8(
                         *ld_global_nc_v4_u32_pure(
-                            a_base + Int64(token) * addend_stride * Int64(2) + col_b_bf16
+                            a_base
+                            + Int64(token) * addend_stride * Int64(2)
+                            + col_b_bf16
                         )
                     )
                     vs = tuple(vs[i] + avs[i] for i in range(8))
@@ -234,28 +256,46 @@ class VecResidualMixKernel:
                 a = a + probs[s] * vals[s, i]
             a = a * inv_sum
             acc[i] = a
-            acc_ss = acc_ss + a * a
-        wass = warp_reduce(acc_ss, _fadd)
-        cute.arch.sync_threads()
-        if lane == Int32(0):
-            red[warp] = wass
-        cute.arch.sync_threads()
-        tass = Float32(0.0)
-        for w in cutlass.range_constexpr(self.warps):
-            tass = tass + red[Int32(w)]
-        scale = cute.math.rsqrt(tass / Float32(self.d) + Float32(self.norm_eps))
+            if cutlass.const_expr(not self.output_fp32):
+                acc_ss = acc_ss + a * a
 
-        wt_base = get_ptr_as_int64(weight, Int64(0)) + Int64(query) * Int64(self.d * 4) + col_b_f32
-        wt = (*ld_global_nc_v4_f32(wt_base), *ld_global_nc_v4_f32(wt_base + Int64(16)))
-        o_addr = (
-            get_ptr_as_int64(output, Int64(0))
-            + (Int64(query) * out_stride + Int64(token) * out_row_stride) * Int64(2)
-            + col_b_bf16
-        )
-        st_global_v4_u32(
-            o_addr,
-            _pack_bf16x2(acc[0] * scale * wt[0], acc[1] * scale * wt[1]),
-            _pack_bf16x2(acc[2] * scale * wt[2], acc[3] * scale * wt[3]),
-            _pack_bf16x2(acc[4] * scale * wt[4], acc[5] * scale * wt[5]),
-            _pack_bf16x2(acc[6] * scale * wt[6], acc[7] * scale * wt[7]),
-        )
+        if cutlass.const_expr(self.output_fp32):
+            o_addr = (
+                get_ptr_as_int64(output, Int64(0))
+                + (Int64(query) * out_stride + Int64(token) * out_row_stride) * Int64(4)
+                + col_b_f32
+            )
+            st_global_v4_f32(o_addr, acc[0], acc[1], acc[2], acc[3])
+            st_global_v4_f32(o_addr + Int64(16), acc[4], acc[5], acc[6], acc[7])
+        else:
+            wass = warp_reduce(acc_ss, _fadd)
+            cute.arch.sync_threads()
+            if lane == Int32(0):
+                red[warp] = wass
+            cute.arch.sync_threads()
+            tass = Float32(0.0)
+            for w in cutlass.range_constexpr(self.warps):
+                tass = tass + red[Int32(w)]
+            scale = cute.math.rsqrt(tass / Float32(self.d) + Float32(self.norm_eps))
+
+            wt_base = (
+                get_ptr_as_int64(weight, Int64(0))
+                + Int64(query) * Int64(self.d * 4)
+                + col_b_f32
+            )
+            wt = (
+                *ld_global_nc_v4_f32(wt_base),
+                *ld_global_nc_v4_f32(wt_base + Int64(16)),
+            )
+            o_addr = (
+                get_ptr_as_int64(output, Int64(0))
+                + (Int64(query) * out_stride + Int64(token) * out_row_stride) * Int64(2)
+                + col_b_bf16
+            )
+            st_global_v4_u32(
+                o_addr,
+                _pack_bf16x2(acc[0] * scale * wt[0], acc[1] * scale * wt[1]),
+                _pack_bf16x2(acc[2] * scale * wt[2], acc[3] * scale * wt[3]),
+                _pack_bf16x2(acc[4] * scale * wt[4], acc[5] * scale * wt[5]),
+                _pack_bf16x2(acc[6] * scale * wt[6], acc[7] * scale * wt[7]),
+            )
