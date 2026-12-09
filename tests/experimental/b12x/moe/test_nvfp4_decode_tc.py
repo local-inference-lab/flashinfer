@@ -721,20 +721,20 @@ def test_nvfp4_decode_tc_csf_inline_scales_gating() -> None:
     assert _nvfp4_decode_tc_query_supported(csf_query, sm100) is False
     with pytest.raises(ValueError, match="nvfp4_decode_tc"):
         TUNING.configure(csf_query, device=sm100, override=tc_inline)
-    # Direct-pool slot-map mode rejects inline CSF scales at compile time.
+    # Direct-pool slot-map mode accepts inline CSF scales with resident CSF planes.
     from b12x.moe._shared.kernels.nvfp4_decode_tc import compile_nvfp4_decode_tc
 
-    with pytest.raises(ValueError, match="slot-map"):
-        compile_nvfp4_decode_tc(
-            m=4,
-            k=2560,
-            inter=640,
-            top_k=4,
-            num_experts=8,
-            use_slot_map=True,
-            csf_inline_scales=True,
-            device_ordinal=0,
-        )
+    compiled_slot_csf = compile_nvfp4_decode_tc(
+        m=4,
+        k=2560,
+        inter=640,
+        top_k=4,
+        num_experts=8,
+        use_slot_map=True,
+        csf_inline_scales=True,
+        device_ordinal=0,
+    )
+    assert compiled_slot_csf is not None
 
 
 def test_nvfp4_decode_tc_direct_pool_plan_contract_registers_jobs_and_scratch() -> None:

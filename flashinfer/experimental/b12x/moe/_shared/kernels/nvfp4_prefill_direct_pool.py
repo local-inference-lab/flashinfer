@@ -112,7 +112,7 @@ def nvfp4_prefill_direct_pool_supported(
         and int(inter) % 128 == 0
         and not apply_router_weight_on_input
         and not collect_activation_amax
-        and not csf_inline_scales
+        and ((not csf_inline_scales) or (int(k) % 256 == 0 and int(inter) % 128 == 0))
         and not split_fc1_scales
         and output_layout == "token"
         and not deterministic_output
@@ -786,6 +786,7 @@ class _DirectPoolPhase1Launcher:
         swiglu_clamp_after_silu: bool,
         fast_math: bool,
         max_active_clusters: int,
+        csf_inline_scales: bool = False,
     ):
         self.k = int(k)
         self.inter = int(inter)
@@ -805,6 +806,10 @@ class _DirectPoolPhase1Launcher:
             swiglu_clamp_after_silu=swiglu_clamp_after_silu,
             use_slot_map=True,
             per_expert_a2=per_expert_a2,
+            csf_inline_scales=csf_inline_scales,
+            k=k,
+            inter=inter,
+            num_experts=num_experts,
         )
 
     @cute.jit
@@ -882,6 +887,7 @@ class _DirectPoolPhase2Launcher:
         rows_capacity: int,
         source_tile_m: int,
         max_active_clusters: int,
+        csf_inline_scales: bool = False,
     ):
         self.m = int(m)
         self.k = int(k)
@@ -896,6 +902,10 @@ class _DirectPoolPhase2Launcher:
             source_tile_m=source_tile_m,
             deterministic_output=False,
             use_slot_map=True,
+            csf_inline_scales=csf_inline_scales,
+            k=k,
+            inter=inter,
+            num_experts=num_experts,
         )
 
     @cute.jit
@@ -977,8 +987,7 @@ def compile_nvfp4_prefill_direct_pool_prepare(
     dev_idx = (
         torch.cuda.current_device() if device_ordinal is None else int(device_ordinal)
     )
-    key = (
-        dev_idx,
+    spec_key = (
         int(m),
         int(k),
         int(inter),
@@ -991,6 +1000,7 @@ def compile_nvfp4_prefill_direct_pool_prepare(
         bool(fast_math),
         bool(has_valid_tokens),
     )
+    key = (dev_idx, *spec_key)
     cached = _PREPARE_CACHE.get(key)
     if cached is not None:
         return cached
@@ -1017,7 +1027,7 @@ def compile_nvfp4_prefill_direct_pool_prepare(
             compile_spec=KernelCompileSpec.from_key(
                 "moe.nvfp4_prefill_direct_pool.zero",
                 1,
-                (dev_idx, int(m), int(k), int(num_experts)),
+                (int(m), int(k), int(num_experts)),
             ),
         )
         k_cnt = b12x_compile(
@@ -1031,7 +1041,6 @@ def compile_nvfp4_prefill_direct_pool_prepare(
                 "moe.nvfp4_prefill_direct_pool.count",
                 2,
                 (
-                    dev_idx,
                     int(m),
                     int(top_k),
                     int(num_experts),
@@ -1049,7 +1058,7 @@ def compile_nvfp4_prefill_direct_pool_prepare(
             compile_spec=KernelCompileSpec.from_key(
                 "moe.nvfp4_prefill_direct_pool.prefix",
                 1,
-                (dev_idx, int(num_experts), int(source_tile_m)),
+                (int(num_experts), int(source_tile_m)),
             ),
         )
         k_tasks = b12x_compile(
@@ -1064,7 +1073,7 @@ def compile_nvfp4_prefill_direct_pool_prepare(
             compile_spec=KernelCompileSpec.from_key(
                 "moe.nvfp4_prefill_direct_pool.tasks_and_tails",
                 1,
-                (dev_idx, int(k), int(inter), int(num_experts), int(source_tile_m)),
+                (int(k), int(inter), int(num_experts), int(source_tile_m)),
             ),
         )
         k_pack = b12x_compile(
@@ -1093,7 +1102,7 @@ def compile_nvfp4_prefill_direct_pool_prepare(
             compile_spec=KernelCompileSpec.from_key(
                 "moe.nvfp4_prefill_direct_pool.quant_pack",
                 2,
-                key,
+                spec_key,
             ),
         )
     bundle = (k_zero, k_cnt, k_pfx, k_tasks, k_pack)
@@ -1114,6 +1123,7 @@ def compile_nvfp4_prefill_direct_pool_wave(
     swiglu_limit: float | None = None,
     swiglu_clamp_after_silu: bool = False,
     fast_math: bool = True,
+    csf_inline_scales: bool = False,
     device_ordinal: int | None = None,
 ) -> tuple[object, object]:
     dev_idx = (
@@ -1129,8 +1139,7 @@ def compile_nvfp4_prefill_direct_pool_wave(
     )
     with torch.cuda.device(dev_idx):
         max_active_clusters = int(get_max_active_clusters(1))
-    key = (
-        dev_idx,
+    spec_key = (
         int(m),
         int(k),
         int(inter),
@@ -1145,7 +1154,9 @@ def compile_nvfp4_prefill_direct_pool_wave(
         bool(swiglu_clamp_after_silu),
         bool(fast_math),
         max_active_clusters,
+        *(("csf_inline_scales",) if csf_inline_scales else ()),
     )
+    key = (dev_idx, *spec_key)
     cached = _WAVE_CACHE.get(key)
     if cached is not None:
         return cached
@@ -1171,6 +1182,7 @@ def compile_nvfp4_prefill_direct_pool_wave(
                 swiglu_clamp_after_silu=swiglu_clamp_after_silu,
                 fast_math=fast_math,
                 max_active_clusters=max_active_clusters,
+                csf_inline_scales=csf_inline_scales,
             ),
             p_u32,
             p_u8,
@@ -1192,7 +1204,7 @@ def compile_nvfp4_prefill_direct_pool_wave(
             compile_spec=KernelCompileSpec.from_key(
                 "moe.nvfp4_prefill_direct_pool.phase1",
                 1,
-                key,
+                spec_key,
             ),
         )
         k_p2 = b12x_compile(
@@ -1205,6 +1217,7 @@ def compile_nvfp4_prefill_direct_pool_wave(
                 rows_capacity=rows_capacity,
                 source_tile_m=source_tile_m,
                 max_active_clusters=max_active_clusters,
+                csf_inline_scales=csf_inline_scales,
             ),
             p_u32,
             p_u32,
@@ -1226,7 +1239,6 @@ def compile_nvfp4_prefill_direct_pool_wave(
                 "moe.nvfp4_prefill_direct_pool.phase2",
                 1,
                 (
-                    dev_idx,
                     int(m),
                     int(k),
                     int(inter),
@@ -1235,6 +1247,7 @@ def compile_nvfp4_prefill_direct_pool_wave(
                     int(rows_capacity),
                     int(source_tile_m),
                     max_active_clusters,
+                    *(("csf_inline_scales",) if csf_inline_scales else ()),
                 ),
             ),
         )
@@ -1370,7 +1383,12 @@ def launch_nvfp4_prefill_direct_pool_wave(
     swiglu_limit: float | None = None,
     swiglu_clamp_after_silu: bool = False,
     fast_math: bool = True,
+    csf_w1s: torch.Tensor | None = None,
+    csf_w2s: torch.Tensor | None = None,
 ) -> None:
+    if (csf_w1s is None) != (csf_w2s is None):
+        raise ValueError("csf_w1s and csf_w2s must both be provided or both omitted")
+    use_csf = csf_w1s is not None
     layout, req_bytes, _, _ = nvfp4_prefill_direct_pool_scratch_layout(
         m, k, inter, top_k, num_experts, source_tile_m
     )
@@ -1391,6 +1409,7 @@ def launch_nvfp4_prefill_direct_pool_wave(
         swiglu_limit=swiglu_limit,
         swiglu_clamp_after_silu=swiglu_clamp_after_silu,
         fast_math=fast_math,
+        csf_inline_scales=use_csf,
         device_ordinal=output.device.index,
     )
     sb = int(scratch.data_ptr())
@@ -1405,7 +1424,18 @@ def launch_nvfp4_prefill_direct_pool_wave(
         Uint32, sb + layout["intermediate_u32"][0], gmem, assumed_align=16
     )
     p_pool_u32 = make_ptr(Uint32, device_pool.data_ptr(), gmem, assumed_align=16)
-    p_pool_u8 = make_ptr(Uint8, device_pool.data_ptr(), gmem, assumed_align=16)
+    p_sfb1_u8 = make_ptr(
+        Uint8,
+        csf_w1s.data_ptr() if use_csf else device_pool.data_ptr(),
+        gmem,
+        assumed_align=16,
+    )
+    p_sfb2_u8 = make_ptr(
+        Uint8,
+        csf_w2s.data_ptr() if use_csf else device_pool.data_ptr(),
+        gmem,
+        assumed_align=16,
+    )
     p_base = make_ptr(Int32, expert_tile_base.data_ptr(), gmem, assumed_align=4)
     p_smap = make_ptr(Int32, slot_map.data_ptr(), gmem, assumed_align=4)
     p_flag = make_ptr(Int32, active_flag.data_ptr(), gmem, assumed_align=4)
@@ -1417,7 +1447,7 @@ def launch_nvfp4_prefill_direct_pool_wave(
             p_pa,
             p_sc,
             p_pool_u32,
-            p_pool_u8,
+            p_sfb1_u8,
             p_inter,
             p_tm,
             p_te,
@@ -1428,7 +1458,7 @@ def launch_nvfp4_prefill_direct_pool_wave(
             make_ptr(Float32, w1_alphas.data_ptr(), gmem, assumed_align=4),
             make_ptr(Float32, a2_gscale.data_ptr(), gmem, assumed_align=4),
             Int64(off_w1),
-            Int64(off_w1s),
+            Int64(0 if use_csf else off_w1s),
             Int64(slab_bytes),
             st,
         ),
@@ -1438,7 +1468,7 @@ def launch_nvfp4_prefill_direct_pool_wave(
         (
             p_inter,
             p_pool_u32,
-            p_pool_u8,
+            p_sfb2_u8,
             make_ptr(BFloat16, output.data_ptr(), gmem, assumed_align=16),
             p_tm,
             p_tw,
@@ -1449,7 +1479,7 @@ def launch_nvfp4_prefill_direct_pool_wave(
             p_flag,
             make_ptr(Float32, w2_alphas.data_ptr(), gmem, assumed_align=4),
             Int64(off_w2),
-            Int64(off_w2s),
+            Int64(0 if use_csf else off_w2s),
             Int64(slab_bytes),
             st,
         ),
@@ -1541,6 +1571,8 @@ def nvfp4_prefill_direct_pool_wave(
     swiglu_limit: float = 1.0e38,
     swiglu_clamp_after_silu: bool = False,
     fast_math: bool = True,
+    csf_w1s: torch.Tensor | None = None,
+    csf_w2s: torch.Tensor | None = None,
 ) -> None:
     """Execute one direct-pool NVFP4 prefill wave for experts with ``slot_map[e] >= 0``."""
     lim = None if float(swiglu_limit) >= 1.0e30 else float(swiglu_limit)
@@ -1569,6 +1601,8 @@ def nvfp4_prefill_direct_pool_wave(
         swiglu_limit=lim,
         swiglu_clamp_after_silu=bool(swiglu_clamp_after_silu),
         fast_math=bool(fast_math),
+        csf_w1s=csf_w1s,
+        csf_w2s=csf_w2s,
     )
 
 
@@ -1598,6 +1632,8 @@ def _fake_nvfp4_prefill_direct_pool_wave(
     swiglu_limit=1.0e38,
     swiglu_clamp_after_silu=False,
     fast_math=True,
+    csf_w1s=None,
+    csf_w2s=None,
 ):
     pass
 

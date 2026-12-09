@@ -2321,10 +2321,6 @@ def compile_nvfp4_decode_tc(
             f"got m={m}, top_k={top_k}"
         )
     _validate_nvfp4_decode_tc_routing_dtypes(ids_dtype, weights_dtype)
-    if csf_inline_scales and use_slot_map:
-        raise ValueError(
-            "NVFP4 decode TC inline CSF scales do not support indirect slot-map storage"
-        )
     dev_idx = (
         torch.cuda.current_device() if device_ordinal is None else int(device_ordinal)
     )
@@ -2334,8 +2330,7 @@ def compile_nvfp4_decode_tc(
         if (swiglu_limit is None or float(swiglu_limit) >= 1.0e30)
         else float(swiglu_limit)
     )
-    key = (
-        dev_idx,
+    spec_key = (
         int(m),
         int(k),
         int(inter),
@@ -2353,6 +2348,7 @@ def compile_nvfp4_decode_tc(
         bool(use_pdl),
         *(("csf_inline_scales",) if csf_inline_scales else ()),
     )
+    key = (dev_idx, *spec_key)
     cached = _COMPILED_CACHE.get(key)
     if cached is not None:
         return cached
@@ -2391,7 +2387,7 @@ def compile_nvfp4_decode_tc(
             Int32(r_max),
             st,
             compile_spec=KernelCompileSpec.from_key(
-                "moe.nvfp4_decode_tc.group", 3, key
+                "moe.nvfp4_decode_tc.group", 3, spec_key
             ),
         )
         k_qa = b12x_compile(
@@ -2415,7 +2411,6 @@ def compile_nvfp4_decode_tc(
                 "moe.nvfp4_decode_tc.quanta",
                 2,
                 (
-                    dev_idx,
                     int(k),
                     r_max,
                     bool(per_expert_a1),
@@ -2459,7 +2454,6 @@ def compile_nvfp4_decode_tc(
                 "moe.nvfp4_decode_tc.fc1",
                 2,
                 (
-                    dev_idx,
                     int(k),
                     int(inter),
                     r_max,
@@ -2508,7 +2502,6 @@ def compile_nvfp4_decode_tc(
                 "moe.nvfp4_decode_tc.fc2",
                 1,
                 (
-                    dev_idx,
                     int(k),
                     int(inter),
                     r_max,
@@ -2791,10 +2784,6 @@ def launch_nvfp4_decode_tc(
     )
     with device_ctx:
         if csf_inline_scales:
-            if use_slot_map:
-                raise ValueError(
-                    "NVFP4 decode TC inline CSF scales do not support indirect slot-map storage"
-                )
             if off_w1s != 0 or off_w2s != 0:
                 raise ValueError(
                     "NVFP4 decode TC inline CSF scales require zero scale base offsets"
@@ -3120,6 +3109,8 @@ def nvfp4_decode_tc_direct_pool(
     swiglu_limit: float,
     swiglu_clamp_after_silu: bool,
     fast_math: bool = True,
+    csf_w1s: torch.Tensor | None = None,
+    csf_w2s: torch.Tensor | None = None,
 ) -> None:
     """Legacy un-planned direct-pool custom op (deprecated).
 
@@ -3127,15 +3118,18 @@ def nvfp4_decode_tc_direct_pool(
     ``b12x::prepared_nvfp4_decode_tc_direct_pool`` so kernel compilation stays
     inside ``PreparationSession`` instead of lazily compiling on invocation.
     """
+    if (csf_w1s is None) != (csf_w2s is None):
+        raise ValueError("csf_w1s and csf_w2s must both be provided or both omitted")
+    use_csf = csf_w1s is not None
     lim = None if swiglu_limit >= 1.0e30 else float(swiglu_limit)
     launch_nvfp4_decode_tc(
         a=a,
         topk_ids=local_ids,
         topk_weights=local_weights,
         w1_base=device_pool,
-        w1s_base=device_pool,
+        w1s_base=csf_w1s if use_csf else device_pool,
         w2_base=device_pool,
-        w2s_base=device_pool,
+        w2s_base=csf_w2s if use_csf else device_pool,
         w1_alphas=w1_alphas,
         w2_alphas=w2_alphas,
         a1_gscale=a1_gscale,
@@ -3149,16 +3143,18 @@ def nvfp4_decode_tc_direct_pool(
         swiglu_clamp_after_silu=bool(swiglu_clamp_after_silu),
         fast_math=bool(fast_math),
         off_w1=int(off_w1),
-        off_w1s=int(off_w1s),
+        off_w1s=0 if use_csf else int(off_w1s),
         off_w2=int(off_w2),
-        off_w2s=int(off_w2s),
+        off_w2s=0 if use_csf else int(off_w2s),
         w1_expert_stride=int(slab_bytes),
-        w1s_expert_stride=int(slab_bytes),
+        w1s_expert_stride=0 if use_csf else int(slab_bytes),
         w2_expert_stride=int(slab_bytes),
-        w2s_expert_stride=int(slab_bytes),
+        w2s_expert_stride=0 if use_csf else int(slab_bytes),
         active_count=active_count,
         active_expert_ids=active_expert_ids,
         gather_src_slots=gather_src_slots,
+        csf_inline_scales=use_csf,
+        csf_scales_validated=use_csf,
     )
 
 
@@ -3188,5 +3184,7 @@ def _fake_nvfp4_decode_tc_direct_pool(
     swiglu_limit,
     swiglu_clamp_after_silu,
     fast_math=True,
+    csf_w1s=None,
+    csf_w2s=None,
 ):
     pass
