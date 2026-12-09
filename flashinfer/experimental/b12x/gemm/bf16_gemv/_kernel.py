@@ -26,14 +26,18 @@ from b12x._lib.intrinsics.memory import (
     ld_global_nc_evict_v4_u32,
     ld_global_nc_evict_v8_u32,
     ld_global_nc_f32,
+    ld_global_nc_noalloc_evict_first_v8_b32,
     ld_global_nc_v2_u32,
     ld_global_nc_v4_u32,
+    ld_global_nc_v4_u32_pure,
     ld_global_v2_u32,
     ld_global_v4_u32,
     shared_ptr_to_u32,
     st_shared_v4_u32,
     u32_as_f32,
 )
+from cutlass._mlir.dialects import llvm
+from cutlass.cutlass_dsl import T, dsl_user_op
 from b12x._lib.intrinsics.reduction import warp_reduce
 from b12x._lib.program_cache import program_cache
 from b12x._lib.runtime_control import raise_if_kernel_resolution_frozen
@@ -57,6 +61,60 @@ def _fadd(a, b):
 @cute.jit
 def _flat(pointer: cute.Pointer):
     return cute.make_tensor(pointer, cute.make_layout((Int64(1) << Int64(50),)))
+
+
+@dsl_user_op
+def _ld_global_v8_b32(ptr: Int64, *, loc=None, ip=None):
+    res = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32()] * 8),
+        [Int64(ptr).ir_value(loc=loc, ip=ip)],
+        "ld.global.v8.b32 {$0, $1, $2, $3, $4, $5, $6, $7}, [$8];",
+        "=r,=r,=r,=r,=r,=r,=r,=r,l",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return tuple(
+        Uint32(llvm.extractvalue(T.i32(), res, [i], loc=loc, ip=ip)) for i in range(8)
+    )
+
+
+@dsl_user_op
+def _ld_global_nc_v8_b32(ptr: Int64, *, loc=None, ip=None):
+    res = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32()] * 8),
+        [Int64(ptr).ir_value(loc=loc, ip=ip)],
+        "ld.global.nc.v8.b32 {$0, $1, $2, $3, $4, $5, $6, $7}, [$8];",
+        "=r,=r,=r,=r,=r,=r,=r,=r,l",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return tuple(
+        Uint32(llvm.extractvalue(T.i32(), res, [i], loc=loc, ip=ip)) for i in range(8)
+    )
+
+
+@dsl_user_op
+def _ld_global_nc_noalloc_evict_first_v8_f32(ptr: Int64, *, loc=None, ip=None):
+    res = llvm.inline_asm(
+        llvm.StructType.get_literal([T.f32()] * 8),
+        [Int64(ptr).ir_value(loc=loc, ip=ip)],
+        "ld.global.nc.L1::no_allocate.L2::evict_first.v8.f32 {$0, $1, $2, $3, $4, $5, $6, $7}, [$8];",
+        "=f,=f,=f,=f,=f,=f,=f,=f,l",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return tuple(
+        Float32(llvm.extractvalue(T.f32(), res, [i], loc=loc, ip=ip)) for i in range(8)
+    )
 
 
 @cute.jit
@@ -151,6 +209,118 @@ class SmallNGemvKernel:
             use_pdl=self.use_pdl,
         )
 
+    @cute.jit
+    def _bf16_v8_step(
+        self,
+        source: cute.Tensor,
+        weight: cute.Tensor,
+        acc: cute.Tensor,
+        first_row: Int64,
+        w_base: Int64,
+        rows: Int32,
+        x_stride: Int64,
+        offset: Int64,
+        *,
+        full_tile: cutlass.Constexpr,
+        evict_weights: cutlass.Constexpr,
+    ):
+        w_addr = get_ptr_as_int64(weight, w_base + offset)
+        if cutlass.const_expr(self.use_pdl):
+            wv = (
+                ld_global_evict_v8_u32(w_addr)
+                if cutlass.const_expr(evict_weights)
+                else _ld_global_v8_b32(w_addr)
+            )
+        elif cutlass.const_expr(evict_weights):
+            wv = ld_global_nc_noalloc_evict_first_v8_b32(w_addr)
+        else:
+            wv = _ld_global_nc_v8_b32(w_addr)
+        for r in cutlass.range_constexpr(self.rows_per_tile):
+            row = first_row + Int64(r)
+            if cutlass.const_expr(full_tile) or row < Int64(rows):
+                x_addr = get_ptr_as_int64(source, row * x_stride + offset)
+                if cutlass.const_expr(self.use_pdl):
+                    xv = _ld_global_v8_b32(x_addr)
+                else:
+                    xv = _ld_global_nc_v8_b32(x_addr)
+                a = acc[r]
+                for i in cutlass.range_constexpr(8):
+                    a += u32_as_f32(wv[i] << Uint32(16)) * u32_as_f32(
+                        xv[i] << Uint32(16)
+                    )
+                    a += u32_as_f32(wv[i] & Uint32(0xFFFF0000)) * u32_as_f32(
+                        xv[i] & Uint32(0xFFFF0000)
+                    )
+                acc[r] = a
+
+    @cute.jit
+    def _bf16_v8_loop(
+        self,
+        source: cute.Tensor,
+        weight: cute.Tensor,
+        acc: cute.Tensor,
+        first_row: Int64,
+        w_base: Int64,
+        rows: Int32,
+        x_stride: Int64,
+        tid: Int32,
+        *,
+        evict_weights: cutlass.Constexpr,
+    ):
+        if first_row + Int64(self.rows_per_tile) <= Int64(rows):
+            if cutlass.const_expr(
+                self.k % (self.block_threads * 16) == 0
+                and self.k // (self.block_threads * 16) <= 4
+            ):
+                for it in cutlass.range_constexpr(self.k // (self.block_threads * 16)):
+                    offset = Int64((Int32(it * self.block_threads) + tid) * Int32(16))
+                    self._bf16_v8_step(
+                        source,
+                        weight,
+                        acc,
+                        first_row,
+                        w_base,
+                        rows,
+                        x_stride,
+                        offset,
+                        full_tile=True,
+                        evict_weights=evict_weights,
+                    )
+            else:
+                index = tid
+                while index < Int32(self.k // 16):
+                    offset = Int64(index) * Int64(16)
+                    self._bf16_v8_step(
+                        source,
+                        weight,
+                        acc,
+                        first_row,
+                        w_base,
+                        rows,
+                        x_stride,
+                        offset,
+                        full_tile=True,
+                        evict_weights=evict_weights,
+                    )
+                    index += Int32(self.block_threads)
+        else:
+            index = tid
+            while index < Int32(self.k // 16):
+                offset = Int64(index) * Int64(16)
+                self._bf16_v8_step(
+                    source,
+                    weight,
+                    acc,
+                    first_row,
+                    w_base,
+                    rows,
+                    x_stride,
+                    offset,
+                    full_tile=False,
+                    evict_weights=evict_weights,
+                )
+                index += Int32(self.block_threads)
+
     @cute.kernel
     def kernel(
         self,
@@ -184,7 +354,92 @@ class SmallNGemvKernel:
             and weight.element_type == BFloat16
             and self.k % 8 == 0
         ):
-            if vector_loads != Int32(0):
+            if cutlass.const_expr(
+                self.rows_per_tile == 1
+                and self.k % (self.block_threads * 16) == 0
+                and self.k // (self.block_threads * 16) <= 2
+            ) and vector_loads == Int32(2):
+                row = first_row
+                if row < Int64(rows):
+                    wb_ptr = get_ptr_as_int64(weight, w_base)
+                    xb_ptr = get_ptr_as_int64(source, row * x_stride)
+                    a = acc[0]
+                    for it in cutlass.range_constexpr(
+                        self.k // (self.block_threads * 16)
+                    ):
+                        off_bytes = Int64(
+                            (Int32(it * self.block_threads) + tid) * Int32(32)
+                        )
+                        if cutlass.const_expr(self.use_pdl):
+                            wv = ld_global_evict_v8_u32(wb_ptr + off_bytes)
+                            xv = _ld_global_v8_b32(xb_ptr + off_bytes)
+                        else:
+                            wv = ld_global_nc_noalloc_evict_first_v8_b32(
+                                wb_ptr + off_bytes
+                            )
+                            xv = _ld_global_nc_v8_b32(xb_ptr + off_bytes)
+                        for i in cutlass.range_constexpr(8):
+                            a += u32_as_f32(wv[i] << Uint32(16)) * u32_as_f32(
+                                xv[i] << Uint32(16)
+                            )
+                            a += u32_as_f32(wv[i] & Uint32(0xFFFF0000)) * u32_as_f32(
+                                xv[i] & Uint32(0xFFFF0000)
+                            )
+                    acc[0] = a
+            elif cutlass.const_expr(
+                self.rows_per_tile == 1 and self.k % 16 == 0
+            ) and vector_loads == Int32(2):
+                row = first_row
+                if row < Int64(rows):
+                    wb_ptr = get_ptr_as_int64(weight, w_base)
+                    xb_ptr = get_ptr_as_int64(source, row * x_stride)
+                    index = tid
+                    a = acc[0]
+                    while index < Int32(self.k // 16):
+                        off_bytes = Int64(index) * Int64(32)
+                        if cutlass.const_expr(self.use_pdl):
+                            wv = ld_global_evict_v8_u32(wb_ptr + off_bytes)
+                            xv = _ld_global_v8_b32(xb_ptr + off_bytes)
+                        else:
+                            wv = ld_global_nc_noalloc_evict_first_v8_b32(
+                                wb_ptr + off_bytes
+                            )
+                            xv = _ld_global_nc_v8_b32(xb_ptr + off_bytes)
+                        for i in cutlass.range_constexpr(8):
+                            a += u32_as_f32(wv[i] << Uint32(16)) * u32_as_f32(
+                                xv[i] << Uint32(16)
+                            )
+                            a += u32_as_f32(wv[i] & Uint32(0xFFFF0000)) * u32_as_f32(
+                                xv[i] & Uint32(0xFFFF0000)
+                            )
+                        index += Int32(self.block_threads)
+                    acc[0] = a
+            elif cutlass.const_expr(self.k % 16 == 0) and vector_loads == Int32(2):
+                if rows <= Int32(self.rows_per_tile):
+                    self._bf16_v8_loop(
+                        source,
+                        weight,
+                        acc,
+                        first_row,
+                        w_base,
+                        rows,
+                        x_stride,
+                        tid,
+                        evict_weights=True,
+                    )
+                else:
+                    self._bf16_v8_loop(
+                        source,
+                        weight,
+                        acc,
+                        first_row,
+                        w_base,
+                        rows,
+                        x_stride,
+                        tid,
+                        evict_weights=False,
+                    )
+            elif vector_loads != Int32(0):
                 w_col_addr = get_ptr_as_int64(weight, w_base)
                 if (w_col_addr & Int64(31)) == Int64(0):
                     index = tid
@@ -251,9 +506,17 @@ class SmallNGemvKernel:
                         offset = Int64(index) * Int64(8)
                         w_addr = get_ptr_as_int64(weight, w_base + offset)
                         if cutlass.const_expr(self.use_pdl):
-                            w0, w1, w2, w3 = ld_global_evict_v4_u32(w_addr)
+                            w0, w1, w2, w3 = (
+                                ld_global_evict_v4_u32(w_addr)
+                                if rows <= Int32(self.rows_per_tile)
+                                else ld_global_v4_u32(w_addr)
+                            )
                         else:
-                            w0, w1, w2, w3 = ld_global_nc_evict_v4_u32(w_addr)
+                            w0, w1, w2, w3 = (
+                                ld_global_nc_evict_v4_u32(w_addr)
+                                if rows <= Int32(self.rows_per_tile)
+                                else ld_global_nc_v4_u32(w_addr)
+                            )
                         for r in cutlass.range_constexpr(self.rows_per_tile):
                             row = first_row + Int64(r)
                             if row < Int64(rows):
@@ -308,20 +571,17 @@ class SmallNGemvKernel:
             if lane == 0:
                 reduction[r, warp] = total
         cute.arch.barrier()
-        if warp == 0:
-            for r in cutlass.range_constexpr(self.rows_per_tile):
-                row = first_row + Int64(r)
-                if row < Int64(rows):
-                    partial = Float32(0.0)
-                    if lane < warps:
-                        partial = reduction[r, lane]
-                    total = warp_reduce(partial, _fadd)
-                    if lane == 0:
-                        if cutlass.const_expr(self.has_bias):
-                            total += Float32(bias[Int32(column)])
-                        output[row * output_stride + Int64(column)] = total.to(
-                            output.element_type
-                        )
+        if tid < Int32(self.rows_per_tile):
+            row = first_row + Int64(tid)
+            if row < Int64(rows):
+                total = Float32(0.0)
+                for w_i in cutlass.range_constexpr(warps):
+                    total += reduction[tid, w_i]
+                if cutlass.const_expr(self.has_bias):
+                    total += Float32(bias[Int32(column)])
+                output[row * output_stride + Int64(column)] = total.to(
+                    output.element_type
+                )
 
     @cute.jit
     def scalar_dot(
@@ -375,6 +635,77 @@ class MixedVectorGemvKernel(SmallNGemvKernel):
     """Load packed BF16 source and full-bit FP32 weights before scalar FMAs."""
 
     @cute.jit
+    def _mixed_v8_step(
+        self,
+        source: cute.Tensor,
+        weight: cute.Tensor,
+        acc: cute.Tensor,
+        first_row: Int64,
+        w_base: Int64,
+        rows: Int32,
+        x_stride: Int64,
+        offset: Int64,
+        *,
+        full_tile: cutlass.Constexpr,
+        evict_weights: cutlass.Constexpr = True,
+    ):
+        w_addr = get_ptr_as_int64(weight, w_base + offset)
+        if cutlass.const_expr(self.use_pdl):
+            wu = (
+                ld_global_evict_v8_u32(w_addr)
+                if cutlass.const_expr(evict_weights)
+                else _ld_global_v8_b32(w_addr)
+            )
+            w0, w1, w2, w3 = (
+                u32_as_f32(wu[0]),
+                u32_as_f32(wu[1]),
+                u32_as_f32(wu[2]),
+                u32_as_f32(wu[3]),
+            )
+            w4, w5, w6, w7 = (
+                u32_as_f32(wu[4]),
+                u32_as_f32(wu[5]),
+                u32_as_f32(wu[6]),
+                u32_as_f32(wu[7]),
+            )
+        elif cutlass.const_expr(evict_weights):
+            w0, w1, w2, w3, w4, w5, w6, w7 = _ld_global_nc_noalloc_evict_first_v8_f32(
+                w_addr
+            )
+        else:
+            wu = _ld_global_nc_v8_b32(w_addr)
+            w0, w1, w2, w3 = (
+                u32_as_f32(wu[0]),
+                u32_as_f32(wu[1]),
+                u32_as_f32(wu[2]),
+                u32_as_f32(wu[3]),
+            )
+            w4, w5, w6, w7 = (
+                u32_as_f32(wu[4]),
+                u32_as_f32(wu[5]),
+                u32_as_f32(wu[6]),
+                u32_as_f32(wu[7]),
+            )
+        for r in cutlass.range_constexpr(self.rows_per_tile):
+            row = first_row + Int64(r)
+            if cutlass.const_expr(full_tile) or row < Int64(rows):
+                src_addr = get_ptr_as_int64(source, row * x_stride + offset)
+                if cutlass.const_expr(self.use_pdl):
+                    x0, x1, x2, x3 = ld_global_v4_u32(src_addr)
+                else:
+                    x0, x1, x2, x3 = ld_global_nc_v4_u32_pure(src_addr)
+                a = acc[r]
+                a += u32_as_f32(x0 << Uint32(16)) * w0
+                a += u32_as_f32(x0 & Uint32(0xFFFF0000)) * w1
+                a += u32_as_f32(x1 << Uint32(16)) * w2
+                a += u32_as_f32(x1 & Uint32(0xFFFF0000)) * w3
+                a += u32_as_f32(x2 << Uint32(16)) * w4
+                a += u32_as_f32(x2 & Uint32(0xFFFF0000)) * w5
+                a += u32_as_f32(x3 << Uint32(16)) * w6
+                a += u32_as_f32(x3 & Uint32(0xFFFF0000)) * w7
+                acc[r] = a
+
+    @cute.jit
     def scalar_dot(
         self,
         source: cute.Tensor,
@@ -391,31 +722,207 @@ class MixedVectorGemvKernel(SmallNGemvKernel):
     ):
         if cutlass.const_expr(self.k % 8 == 0):
             if vector_loads != Int32(0):
-                index = tid
-                while index < Int32(self.k // 4):
-                    offset = Int64(index) * Int64(4)
-                    w_addr = get_ptr_as_int64(weight, w_base + offset)
-                    if cutlass.const_expr(self.use_pdl):
-                        w0, w1, w2, w3 = ld_global_v4_u32(w_addr)
-                    else:
-                        w0, w1, w2, w3 = ld_global_nc_v4_u32(w_addr)
-                    for r in cutlass.range_constexpr(self.rows_per_tile):
-                        row = first_row + Int64(r)
-                        if row < Int64(rows):
-                            src_addr = get_ptr_as_int64(source, row * x_stride + offset)
-                            if cutlass.const_expr(self.use_pdl):
-                                x0, x1 = ld_global_v2_u32(src_addr)
+                w_col_addr = get_ptr_as_int64(weight, w_base)
+                if (w_col_addr & Int64(31)) == Int64(0):
+                    if rows <= Int32(self.rows_per_tile):
+                        if first_row + Int64(self.rows_per_tile) <= Int64(rows):
+                            if cutlass.const_expr(
+                                self.k % (self.block_threads * 8) == 0
+                                and self.k // (self.block_threads * 8) <= 4
+                            ):
+                                for it in cutlass.range_constexpr(
+                                    self.k // (self.block_threads * 8)
+                                ):
+                                    offset = Int64(
+                                        (Int32(it * self.block_threads) + tid)
+                                        * Int32(8)
+                                    )
+                                    self._mixed_v8_step(
+                                        source,
+                                        weight,
+                                        acc,
+                                        first_row,
+                                        w_base,
+                                        rows,
+                                        x_stride,
+                                        offset,
+                                        full_tile=True,
+                                        evict_weights=True,
+                                    )
                             else:
-                                x0, x1 = ld_global_nc_v2_u32(src_addr)
-                            acc[r] += u32_as_f32(x0 << Uint32(16)) * u32_as_f32(w0)
-                            acc[r] += u32_as_f32(x0 & Uint32(0xFFFF0000)) * u32_as_f32(
-                                w1
+                                index = tid
+                                while index < Int32(self.k // 8):
+                                    offset = Int64(index) * Int64(8)
+                                    self._mixed_v8_step(
+                                        source,
+                                        weight,
+                                        acc,
+                                        first_row,
+                                        w_base,
+                                        rows,
+                                        x_stride,
+                                        offset,
+                                        full_tile=True,
+                                        evict_weights=True,
+                                    )
+                                    index += Int32(self.block_threads)
+                        else:
+                            if cutlass.const_expr(
+                                self.k % (self.block_threads * 8) == 0
+                                and self.k // (self.block_threads * 8) <= 4
+                            ):
+                                for it in cutlass.range_constexpr(
+                                    self.k // (self.block_threads * 8)
+                                ):
+                                    offset = Int64(
+                                        (Int32(it * self.block_threads) + tid)
+                                        * Int32(8)
+                                    )
+                                    self._mixed_v8_step(
+                                        source,
+                                        weight,
+                                        acc,
+                                        first_row,
+                                        w_base,
+                                        rows,
+                                        x_stride,
+                                        offset,
+                                        full_tile=False,
+                                        evict_weights=True,
+                                    )
+                            else:
+                                index = tid
+                                while index < Int32(self.k // 8):
+                                    offset = Int64(index) * Int64(8)
+                                    self._mixed_v8_step(
+                                        source,
+                                        weight,
+                                        acc,
+                                        first_row,
+                                        w_base,
+                                        rows,
+                                        x_stride,
+                                        offset,
+                                        full_tile=False,
+                                        evict_weights=True,
+                                    )
+                                    index += Int32(self.block_threads)
+                    elif first_row + Int64(self.rows_per_tile) <= Int64(rows):
+                        if cutlass.const_expr(
+                            self.k % (self.block_threads * 8) == 0
+                            and self.k // (self.block_threads * 8) <= 4
+                        ):
+                            for it in cutlass.range_constexpr(
+                                self.k // (self.block_threads * 8)
+                            ):
+                                offset = Int64(
+                                    (Int32(it * self.block_threads) + tid) * Int32(8)
+                                )
+                                self._mixed_v8_step(
+                                    source,
+                                    weight,
+                                    acc,
+                                    first_row,
+                                    w_base,
+                                    rows,
+                                    x_stride,
+                                    offset,
+                                    full_tile=True,
+                                    evict_weights=False,
+                                )
+                        else:
+                            index = tid
+                            while index < Int32(self.k // 8):
+                                offset = Int64(index) * Int64(8)
+                                self._mixed_v8_step(
+                                    source,
+                                    weight,
+                                    acc,
+                                    first_row,
+                                    w_base,
+                                    rows,
+                                    x_stride,
+                                    offset,
+                                    full_tile=True,
+                                    evict_weights=False,
+                                )
+                                index += Int32(self.block_threads)
+                    else:
+                        if cutlass.const_expr(
+                            self.k % (self.block_threads * 8) == 0
+                            and self.k // (self.block_threads * 8) <= 4
+                        ):
+                            for it in cutlass.range_constexpr(
+                                self.k // (self.block_threads * 8)
+                            ):
+                                offset = Int64(
+                                    (Int32(it * self.block_threads) + tid) * Int32(8)
+                                )
+                                self._mixed_v8_step(
+                                    source,
+                                    weight,
+                                    acc,
+                                    first_row,
+                                    w_base,
+                                    rows,
+                                    x_stride,
+                                    offset,
+                                    full_tile=False,
+                                    evict_weights=False,
+                                )
+                        else:
+                            index = tid
+                            while index < Int32(self.k // 8):
+                                offset = Int64(index) * Int64(8)
+                                self._mixed_v8_step(
+                                    source,
+                                    weight,
+                                    acc,
+                                    first_row,
+                                    w_base,
+                                    rows,
+                                    x_stride,
+                                    offset,
+                                    full_tile=False,
+                                    evict_weights=False,
+                                )
+                                index += Int32(self.block_threads)
+                else:
+                    index = tid
+                    while index < Int32(self.k // 4):
+                        offset = Int64(index) * Int64(4)
+                        w_addr = get_ptr_as_int64(weight, w_base + offset)
+                        if cutlass.const_expr(self.use_pdl):
+                            w0, w1, w2, w3 = (
+                                ld_global_evict_v4_u32(w_addr)
+                                if rows <= Int32(self.rows_per_tile)
+                                else ld_global_v4_u32(w_addr)
                             )
-                            acc[r] += u32_as_f32(x1 << Uint32(16)) * u32_as_f32(w2)
-                            acc[r] += u32_as_f32(x1 & Uint32(0xFFFF0000)) * u32_as_f32(
-                                w3
+                        else:
+                            w0, w1, w2, w3 = (
+                                ld_global_nc_evict_v4_u32(w_addr)
+                                if rows <= Int32(self.rows_per_tile)
+                                else ld_global_nc_v4_u32(w_addr)
                             )
-                    index += Int32(self.block_threads)
+                        for r in cutlass.range_constexpr(self.rows_per_tile):
+                            row = first_row + Int64(r)
+                            if row < Int64(rows):
+                                src_addr = get_ptr_as_int64(
+                                    source, row * x_stride + offset
+                                )
+                                if cutlass.const_expr(self.use_pdl):
+                                    x0, x1 = ld_global_v2_u32(src_addr)
+                                else:
+                                    x0, x1 = ld_global_nc_v2_u32(src_addr)
+                                acc[r] += u32_as_f32(x0 << Uint32(16)) * u32_as_f32(w0)
+                                acc[r] += u32_as_f32(
+                                    x0 & Uint32(0xFFFF0000)
+                                ) * u32_as_f32(w1)
+                                acc[r] += u32_as_f32(x1 << Uint32(16)) * u32_as_f32(w2)
+                                acc[r] += u32_as_f32(
+                                    x1 & Uint32(0xFFFF0000)
+                                ) * u32_as_f32(w3)
+                        index += Int32(self.block_threads)
             else:
                 self._mixed_scalar_fallback(
                     source,
@@ -593,6 +1100,118 @@ class Bf16GemmKernel:
                         + Int64(k_base + column) * column_stride
                     ]
                 shared[row, column] = value
+
+    @cute.jit
+    def _bf16_v8_step(
+        self,
+        source: cute.Tensor,
+        weight: cute.Tensor,
+        acc: cute.Tensor,
+        first_row: Int64,
+        w_base: Int64,
+        rows: Int32,
+        x_stride: Int64,
+        offset: Int64,
+        *,
+        full_tile: cutlass.Constexpr,
+        evict_weights: cutlass.Constexpr,
+    ):
+        w_addr = get_ptr_as_int64(weight, w_base + offset)
+        if cutlass.const_expr(self.use_pdl):
+            wv = (
+                ld_global_evict_v8_u32(w_addr)
+                if cutlass.const_expr(evict_weights)
+                else _ld_global_v8_b32(w_addr)
+            )
+        elif cutlass.const_expr(evict_weights):
+            wv = ld_global_nc_noalloc_evict_first_v8_b32(w_addr)
+        else:
+            wv = _ld_global_nc_v8_b32(w_addr)
+        for r in cutlass.range_constexpr(self.rows_per_tile):
+            row = first_row + Int64(r)
+            if cutlass.const_expr(full_tile) or row < Int64(rows):
+                x_addr = get_ptr_as_int64(source, row * x_stride + offset)
+                if cutlass.const_expr(self.use_pdl):
+                    xv = _ld_global_v8_b32(x_addr)
+                else:
+                    xv = _ld_global_nc_v8_b32(x_addr)
+                a = acc[r]
+                for i in cutlass.range_constexpr(8):
+                    a += u32_as_f32(wv[i] << Uint32(16)) * u32_as_f32(
+                        xv[i] << Uint32(16)
+                    )
+                    a += u32_as_f32(wv[i] & Uint32(0xFFFF0000)) * u32_as_f32(
+                        xv[i] & Uint32(0xFFFF0000)
+                    )
+                acc[r] = a
+
+    @cute.jit
+    def _bf16_v8_loop(
+        self,
+        source: cute.Tensor,
+        weight: cute.Tensor,
+        acc: cute.Tensor,
+        first_row: Int64,
+        w_base: Int64,
+        rows: Int32,
+        x_stride: Int64,
+        tid: Int32,
+        *,
+        evict_weights: cutlass.Constexpr,
+    ):
+        if first_row + Int64(self.rows_per_tile) <= Int64(rows):
+            if cutlass.const_expr(
+                self.k % (self.block_threads * 16) == 0
+                and self.k // (self.block_threads * 16) <= 4
+            ):
+                for it in cutlass.range_constexpr(self.k // (self.block_threads * 16)):
+                    offset = Int64((Int32(it * self.block_threads) + tid) * Int32(16))
+                    self._bf16_v8_step(
+                        source,
+                        weight,
+                        acc,
+                        first_row,
+                        w_base,
+                        rows,
+                        x_stride,
+                        offset,
+                        full_tile=True,
+                        evict_weights=evict_weights,
+                    )
+            else:
+                index = tid
+                while index < Int32(self.k // 16):
+                    offset = Int64(index) * Int64(16)
+                    self._bf16_v8_step(
+                        source,
+                        weight,
+                        acc,
+                        first_row,
+                        w_base,
+                        rows,
+                        x_stride,
+                        offset,
+                        full_tile=True,
+                        evict_weights=evict_weights,
+                    )
+                    index += Int32(self.block_threads)
+        else:
+            index = tid
+            while index < Int32(self.k // 16):
+                offset = Int64(index) * Int64(16)
+                self._bf16_v8_step(
+                    source,
+                    weight,
+                    acc,
+                    first_row,
+                    w_base,
+                    rows,
+                    x_stride,
+                    offset,
+                    full_tile=False,
+                    evict_weights=evict_weights,
+                )
+                index += Int32(self.block_threads)
 
     @cute.kernel
     def kernel(
@@ -852,12 +1471,12 @@ def _compile_projection_cached(
             Int32(0),
             current_cuda_stream(),
             compile_spec=KernelCompileSpec.from_key(
-                "gemm.bf16_projection.selected", 7, key
+                "gemm.bf16_projection.selected", 11, key
             ),
         )
 
     def run(x, weight, out, bias=None):
-        vector_loads = int(
+        vec16 = (
             x.data_ptr() % 16 == 0
             and weight.data_ptr() % 16 == 0
             and x.stride(0) % 8 == 0
@@ -866,6 +1485,15 @@ def _compile_projection_cached(
             and weight.stride(1) == 1
             and k % 8 == 0
         )
+        vec32 = (
+            vec16
+            and x.data_ptr() % 32 == 0
+            and weight.data_ptr() % 32 == 0
+            and x.stride(0) % 16 == 0
+            and weight.stride(0) % 16 == 0
+            and k % 16 == 0
+        )
+        vector_loads = 2 if vec32 else (1 if vec16 else 0)
         with torch.cuda.device(ordinal):
             run_compiled(
                 raw,

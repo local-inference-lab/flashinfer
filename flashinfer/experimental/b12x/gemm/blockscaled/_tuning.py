@@ -540,12 +540,15 @@ def nvfp4_a16_tc_gemv_eligible(query, device):
     )
 
 
-def nvfp4_a16_tc_gemv_splits(query, n_per_cta: int = 16):
+def nvfp4_a16_tc_gemv_splits(query, n_per_cta: int = 16, device=None):
     from ._nvfp4_tc_gemv import nvfp4_tc_gemv_workspace_bytes
 
     n_per_cta = int(n_per_cta)
     n_blocks = (query.out_features + n_per_cta - 1) // n_per_cta
     chunks = query.padded_in_features // 64
+    chunks_256 = query.padded_in_features // 256
+    allow_uneven_256 = n_per_cta in (16, 32) and query.padded_in_features % 256 == 0
+    small_sm = device is not None and device.sm_count <= 64
     activation_bytes = (
         ((query.num_tokens * query.in_features * 2 + 255) // 256) * 256
         if query.source_activation == "swiglu_bf16"
@@ -555,7 +558,7 @@ def nvfp4_a16_tc_gemv_splits(query, n_per_cta: int = 16):
     if n_blocks >= 48 or chunks <= 2:
         cands.append(1)
     for sk in (2, 4, 7, 8, 16):
-        if chunks % sk != 0:
+        if chunks % sk != 0 and not (allow_uneven_256 and chunks_256 >= sk):
             continue
         if query.workspace_nbytes is not None:
             needed = activation_bytes + nvfp4_tc_gemv_workspace_bytes(
@@ -563,6 +566,28 @@ def nvfp4_a16_tc_gemv_splits(query, n_per_cta: int = 16):
             )
             if query.workspace_nbytes < needed:
                 continue
+        if small_sm and query.num_tokens <= 8:
+            # On small-SM LPDDR5X GPUs (such as GB10), global-memory split-K
+            # partials cause dirty L2 writebacks across layers. Restrict
+            # split-K to DSMEM-reduced cluster sizes (zero global partials),
+            # and keep huge-N projections (n_blocks >= 4096) on tile_n=32 to
+            # avoid excess cluster launch overhead.
+            dsmem_ok = (
+                allow_uneven_256
+                and chunks_256 >= sk
+                and not (n_per_cta == 16 and n_blocks >= 4096)
+                and (
+                    sk in (2, 4)
+                    or (
+                        sk == 8
+                        and n_per_cta == 16
+                        and query.padded_in_features >= 12288
+                    )
+                )
+            )
+            if dsmem_ok:
+                cands.append(sk)
+            continue
         if (
             64 <= n_blocks * sk <= 512
             or (sk == 2 and n_blocks <= 384)
@@ -628,19 +653,30 @@ def _validate_config(query, config, device):
                 query.in_features, query.padded_in_features
             )
         valid_tile_n = (16, 32, 64) if query.recipe == "nvfp4" else (16, 32)
+        nvfp4_uneven_ok = (
+            query.recipe == "nvfp4"
+            and config.tile_n in (16, 32)
+            and active_k % 256 == 0
+            and type(config.split_k) is int
+            and config.split_k >= 1
+            and (active_k // 256) >= config.split_k
+        )
+        valid_warps = (
+            (4,)
+            if config.tile_n == 64
+            else (2, 4, 8, 16)
+            if (query.recipe == "nvfp4" and config.tile_n == 16)
+            else (2, 4, 8)
+        )
         if (
             config.tile_m not in (None, 16)
             or config.tile_n not in valid_tile_n
             or config.tile_k != 64
             or type(config.split_k) is not int
             or config.split_k not in (1, 2, 3, 4, 7, 8, 16)
-            or (active_k // 64) % config.split_k != 0
+            or ((active_k // 64) % config.split_k != 0 and not nvfp4_uneven_ok)
             or type(config.mma_warps) is not int
-            or (
-                config.mma_warps != 4
-                if config.tile_n == 64
-                else config.mma_warps not in (2, 4, 8)
-            )
+            or config.mma_warps not in valid_warps
             or config.dense_config is not None
         ):
             raise ValueError(
@@ -827,11 +863,15 @@ def _tuning_parameters(query, device):
             query.in_features, query.padded_in_features
         )
     elif nvfp4_tc_gemv:
-        tc_splits_16 = nvfp4_a16_tc_gemv_splits(query, 16)
+        tc_splits_16 = nvfp4_a16_tc_gemv_splits(query, 16, device)
         tc_n32_ok = query.out_features >= 512
-        tc_splits_32 = nvfp4_a16_tc_gemv_splits(query, 32) if tc_n32_ok else ()
-        tc_n64_ok = query.out_features >= 1024
-        tc_splits_64 = nvfp4_a16_tc_gemv_splits(query, 64) if tc_n64_ok else ()
+        tc_splits_32 = nvfp4_a16_tc_gemv_splits(query, 32, device) if tc_n32_ok else ()
+        # At M <= 8 on small-SM GPUs, the 4-N-warp SMEM-staged tile_n=64 kernel
+        # launches low-wave grids that regress under multi-stream concurrency.
+        tc_n64_ok = query.out_features >= 1024 and not (
+            device.sm_count <= 64 and query.num_tokens <= 8
+        )
+        tc_splits_64 = nvfp4_a16_tc_gemv_splits(query, 64, device) if tc_n64_ok else ()
         tc_active_k = query.padded_in_features
     else:
         tc_splits_16 = ()
@@ -876,7 +916,15 @@ def _tuning_parameters(query, device):
             chunks_per_split = (tc_active_k // 64) // parameters["split_k"]
             if nvfp4_tc_gemv:
                 if chunks_per_split <= 8:
-                    return parameters["mma_warps"] in (2, 4)
+                    return parameters["mma_warps"] in (2, 4, 8)
+                if (
+                    parameters["tile_n"] == 16
+                    and tc_active_k % 256 == 0
+                    and (tc_active_k // 256) >= 16
+                ):
+                    if parameters["split_k"] == 1:
+                        return parameters["mma_warps"] in (8, 16)
+                    return parameters["mma_warps"] in (4, 8, 16)
                 return parameters["mma_warps"] in (4, 8)
             if chunks_per_split <= 4:
                 return parameters["mma_warps"] in (2, 4)
@@ -1018,7 +1066,7 @@ def _tuning_parameters(query, device):
             else (query.activation_mode,),
             "mma_warps": ((2, 4, 8) if mxfp8_tc_gemv else (2, 4))
             if query.recipe == "mxfp8"
-            else (None, 2, 4, 8)
+            else (None, 2, 4, 8, 16)
             if nvfp4_tc_gemv
             else (None,),
             "dense_config": dense_configs,
