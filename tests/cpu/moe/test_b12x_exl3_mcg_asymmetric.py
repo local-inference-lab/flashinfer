@@ -502,8 +502,25 @@ def test_exl3_mcg_mxfp8_eligibility_and_buffer_carving():
     assert exl3_mcg_mxfp8_eligible(**{**base, "fc2_trellis_bits": 5}) is False
     assert exl3_mcg_mxfp8_eligible(**{**base, "dtype": torch.float16}) is False
     assert exl3_mcg_mxfp8_eligible(**{**base, "hidden_size": 4000}) is False
+    # Odd multiples of 128 (H % 256 == 128) must fall back to W4A16 to avoid Phase-2 floor(H/256) truncation.
+    assert exl3_mcg_mxfp8_eligible(**{**base, "hidden_size": 384, "intermediate_size": 384}) is False
     assert exl3_mcg_mxfp8_eligible(**{**base, "capacity_tokens": 255}) is False
     assert exl3_mcg_mxfp8_eligible(**{**base, "capacity_tokens": 256}) is True
+    from b12x.moe._shared.kernels.exl3_mcg_mxfp8 import compile_exl3_mcg_mxfp8_prefill
+
+    with pytest.raises(ValueError, match="divisible by 256"):
+        compile_exl3_mcg_mxfp8_prefill(
+            num_experts=4,
+            hidden_size=384,
+            intermediate_size=384,
+            top_k=2,
+            fc1_bits=2,
+            fc2_bits=3,
+            activation="situ",
+            broadcast_svh=True,
+            ids_dtype=torch.int32,
+            device=torch.device("cpu"),
+        )
 
     phys_tiles, rows_padded, max_tasks = exl3_mcg_mxfp8_geometry(
         max_tokens=256,
@@ -1470,6 +1487,101 @@ def test_exl3_mcg_round2_blockers_and_should_fixes(
             cfg.w4a16_tile_config is not None
             for _params, cfg in TUNING.eligible_plan(q_w4a16, dev_gb10).candidates
         ), label
+
+    # Round-4 Blocker 1: H % 256 == 128 (H=384, I=384) falls back to W4A16 tuning cleanly.
+    h384_plan = moe.plan_weights(
+        source=moe.TrellisSource(config=_make_mcg_config(), uniform_bits=2, fc2_uniform_bits=3),
+        activation=moe.ActivationSpec(mode="a16", nonlinearity="situ", io_dtype=torch.bfloat16),
+        geometry=moe.MoEGeometry(num_experts=E, hidden_size=384, intermediate_size=384),
+    )
+    suh_384 = torch.ones(384, dtype=torch.float16)
+    rep_384 = SimpleNamespace(
+        gate_suh=suh_384,
+        up_suh=suh_384,
+        trellis=SimpleNamespace(shared_gate_up_suh=True),
+    )
+    exp_384 = SimpleNamespace(
+        plan=h384_plan,
+        _impl=SimpleNamespace(
+            representation_for=lambda _mode: rep_384,
+            can_share_input=lambda **_kw: False,
+        ),
+        num_experts=E,
+        hidden_size=384,
+        intermediate_size=384,
+        device=torch.device("cpu"),
+    )
+    q_h384 = _query(
+        exp_384,  # type: ignore[arg-type]
+        ExecutionCapacity(max_tokens=512, top_k=top_k),
+        512,
+        RoutingSpec(),
+        FrozenMapping({"exl3_mcg_mxfp8_prefill": True}),
+        FrozenMapping({}),
+    )
+    assert q_h384.controls["exl3_mcg_mxfp8_active"] is False
+    assert any(
+        cfg.w4a16_tile_config is not None
+        for _params, cfg in TUNING.eligible_plan(q_h384, dev_gb10).candidates
+    )
+
+    # Round-4 Should-Fix 1: PER_EXPERT input scales never mark _exl3_mcg_mxfp8_plan_eligible True.
+    per_exp_cfg = _make_mcg_config()
+    per_exp_cfg = replace(
+        per_exp_cfg,
+        scale=TrellisScaleConfig(
+            input_scales=TrellisScaleFactorsConfig(
+                vectors=ScaleGranularity.PER_EXPERT, gains=ScaleGranularity.NONE
+            ),
+            intermediate_scales=per_exp_cfg.scale.intermediate_scales,
+            output_scales=per_exp_cfg.scale.output_scales,
+        ),
+    )
+    per_exp_plan = moe.plan_weights(
+        source=moe.TrellisSource(config=per_exp_cfg, uniform_bits=2, fc2_uniform_bits=3),
+        activation=moe.ActivationSpec(mode="a16", nonlinearity="situ", io_dtype=torch.bfloat16),
+        geometry=moe.MoEGeometry(num_experts=E, hidden_size=H, intermediate_size=I),
+    )
+    assert per_exp_plan._impl.trellis_shared_input_scales is False
+    fake_core_plan = SimpleNamespace(
+        device=torch.device("cuda", 0),
+        weight_E=E,
+        full_rotation=True,
+        trellis_codebook="mcg",
+        intermediate_hadamard=False,
+        projection_mixed_trellis=False,
+        trellis_pair_kinds=None,
+        trellis_bits=2,
+        fc2_trellis_bits=3,
+        k=H,
+        n=I,
+        deterministic_output=False,
+        dtype=torch.bfloat16,
+    )
+    per_exp_caps = TPMoEScratchCaps(
+        max_tokens=512,
+        num_topk=top_k,
+        device=torch.device("cuda", 0),
+        weight_plan=per_exp_plan._impl,
+        quant_mode="w4a16",
+        decode_config=MoeDecodeConfig(
+            backend="w4a16", route_planner="packed", max_active_clusters=None
+        ),
+        exl3_mcg_mxfp8_prefill=True,
+    )
+    assert (
+        impl_mod._exl3_mcg_mxfp8_plan_eligible(
+            per_exp_caps, fake_core_plan, activation="situ", full_capacity_tokens=512
+        )
+        is False
+    )
+    shared_caps = replace(per_exp_caps, weight_plan=uni_plan._impl)
+    assert (
+        impl_mod._exl3_mcg_mxfp8_plan_eligible(
+            shared_caps, fake_core_plan, activation="situ", full_capacity_tokens=512
+        )
+        is True
+    )
 
     # Round-3 Nit: direct run_exl3_mcg_mxfp8_prefill validates gate_suh, down_svh,
     # and intermediate_rotations element counts before make_ptr.

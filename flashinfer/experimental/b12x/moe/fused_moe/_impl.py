@@ -11183,6 +11183,8 @@ def _exl3_mcg_mxfp8_plan_eligible(
 ) -> bool:
     if core_plan.device.type != "cuda":
         return False
+    if not caps.weight_plan.trellis_shared_input_scales:
+        return False
     if (
         caps.route_num_experts is not None
         and caps.route_num_experts != 0
@@ -11209,7 +11211,7 @@ def _exl3_mcg_mxfp8_plan_eligible(
         collect_activation_amax=caps.collect_activation_amax,
         deterministic_output=core_plan.deterministic_output,
         dtype=core_plan.dtype,
-        enabled=caps.exl3_mcg_mxfp8_prefill,
+        enabled=bool(caps.exl3_mcg_mxfp8_prefill),
     )
 
 

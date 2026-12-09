@@ -1990,30 +1990,6 @@ class W4A8MaterializedPhase2Kernel:
         out_col_base = output_tile * Int32(self.tile_n)
         assert compute_m % 8 == 0
         rows_per_warp = compute_m // 4
-        if cutlass.const_expr(self.trellis_output_svh):
-            down_svh_f16 = cute.recast_tensor(trellis_lut, cutlass.Float16)
-            svh_expert = (
-                Int32(0) if cutlass.const_expr(self.trellis_broadcast_svh) else expert_idx
-            )
-            svh_base = svh_expert * scatter_n + out_col_base + lane * Int32(4)
-            sv0 = cutlass.Float32(down_svh_f16[svh_base + Int32(0)])
-            sv1 = cutlass.Float32(down_svh_f16[svh_base + Int32(1)])
-            sv2 = cutlass.Float32(down_svh_f16[svh_base + Int32(2)])
-            sv3 = cutlass.Float32(down_svh_f16[svh_base + Int32(3)])
-            for r_it in cutlass.range_constexpr(rows_per_warp):
-                row = warp_idx * Int32(rows_per_warp) + Int32(r_it)
-                if row < valid_rows:
-                    row_smem = smem_base + row * epi_row_bytes + (lane << Int32(3))
-                    v0 = ld_shared_bf16_to_f32(row_smem)
-                    v1 = ld_shared_bf16_to_f32(row_smem + Int32(2))
-                    v2 = ld_shared_bf16_to_f32(row_smem + Int32(4))
-                    v3 = ld_shared_bf16_to_f32(row_smem + Int32(6))
-                    h0, h1, h2, h3 = _w4a8_had128_quad(v0, v1, v2, v3, lane)
-                    st_shared_u32(row_smem, pack_f32x2_to_bfloat2(h0 * sv0, h1 * sv1))
-                    st_shared_u32(
-                        row_smem + Int32(4), pack_f32x2_to_bfloat2(h2 * sv2, h3 * sv3)
-                    )
-            cute.arch.sync_threads()
         sub_lane = lane & Int32(15)
         lane_row_off = lane >> Int32(4)
         scatter_base_ptr = get_ptr_as_int64(scatter_output, Int64(0))

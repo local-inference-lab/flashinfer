@@ -2067,7 +2067,7 @@ def prepare_trellis256_moe_weights(
                 and up_suh is not None
                 and gate_suh.shape[0] == 1
                 and up_suh.shape[0] == 1
-                and (gate_suh.data_ptr() == up_suh.data_ptr() or bool(torch.equal(gate_suh, up_suh)))
+                and gate_suh.data_ptr() == up_suh.data_ptr()
             ),
         ),
     )

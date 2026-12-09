@@ -298,3 +298,108 @@ def test_exl3_mcg_mxfp8_e2e_boundary_parity_shared_scratch_and_stream(
             aux_out.float().reshape(-1), y_ref.reshape(-1), dim=0
         ).item()
         assert cos_stream >= 0.99, f"explicit-stream cosine {cos_stream:.5f} < 0.99"
+
+
+def test_exl3_mcg_mxfp8_capped_w4a16_arena_m255_and_m512() -> None:
+    """Exercise opt-in exl3_mcg_mxfp8_cap_w4a16=True with max_tokens=512 across M=255 and M=512."""
+    device = torch.device("cuda")
+    num_experts = 8
+    hidden_size = 512
+    intermediate_size = 256
+    top_k = 2
+    fc1_bits = 2
+    fc2_bits = 3
+
+    torch.manual_seed(20261209)
+    plan, experts = _build_synthetic_mcg_experts(
+        num_experts=num_experts,
+        hidden_size=hidden_size,
+        intermediate_size=intermediate_size,
+        fc1_bits=fc1_bits,
+        fc2_bits=fc2_bits,
+        broadcast_svh=True,
+        device=device,
+    )
+    decode_cfg = MoeDecodeConfig(
+        backend="w4a16",
+        route_planner="packed",
+        max_active_clusters=None,
+    )
+    capped_plan = plan_tp_moe_scratch(
+        TPMoEScratchCaps(
+            max_tokens=512,
+            num_topk=top_k,
+            device=device,
+            weight_plan=plan._impl,
+            quant_mode="w4a16",
+            decode_config=decode_cfg,
+            exl3_mcg_mxfp8_prefill=True,
+            exl3_mcg_mxfp8_cap_w4a16=True,
+        ),
+        prewarm_launches=True,
+    )
+    ref_plan = plan_tp_moe_scratch(
+        TPMoEScratchCaps(
+            max_tokens=512,
+            num_topk=top_k,
+            device=device,
+            weight_plan=plan._impl,
+            quant_mode="w4a16",
+            decode_config=decode_cfg,
+            exl3_mcg_mxfp8_prefill=False,
+        ),
+        prewarm_launches=True,
+    )
+    capped_nbytes = capped_plan.scratch_specs()[0].nbytes
+    ref_nbytes = ref_plan.scratch_specs()[0].nbytes
+    assert capped_nbytes <= ref_nbytes
+
+    capped_scratch = {"tp_moe.scratch": torch.empty(capped_nbytes, dtype=torch.uint8, device=device)}
+    ref_scratch = {"tp_moe.scratch": torch.empty(ref_nbytes, dtype=torch.uint8, device=device)}
+
+    a512 = torch.randn((512, hidden_size), dtype=torch.bfloat16, device=device) * 0.25
+    logits512 = torch.randn((512, num_experts), dtype=torch.float32, device=device)
+    topk_vals, topk_idx = torch.topk(logits512, k=top_k, dim=-1)
+    topk_weights512 = torch.softmax(topk_vals, dim=-1).to(torch.float32).contiguous()
+    topk_ids512 = topk_idx.to(torch.int32).contiguous()
+
+    b_255 = capped_plan.bind(
+        a=a512[:255],
+        experts=experts._impl,
+        topk_weights=topk_weights512[:255],
+        topk_ids=topk_ids512[:255],
+        scratch=capped_scratch,
+        output=torch.empty((255, hidden_size), dtype=torch.bfloat16, device=device),
+    )
+    assert b_255.implementation == "w4a16"
+    y_255 = b_255.run()
+    assert torch.isfinite(y_255).all()
+
+    b_512 = capped_plan.bind(
+        a=a512,
+        experts=experts._impl,
+        topk_weights=topk_weights512,
+        topk_ids=topk_ids512,
+        scratch=capped_scratch,
+        output=torch.full((512, hidden_size), float("nan"), dtype=torch.bfloat16, device=device),
+    )
+    assert b_512.implementation == "exl3_mcg_mxfp8"
+    y_512 = b_512.run().float()
+    assert torch.isfinite(y_512).all()
+
+    b_ref = ref_plan.bind(
+        a=a512,
+        experts=experts._impl,
+        topk_weights=topk_weights512,
+        topk_ids=topk_ids512,
+        scratch=ref_scratch,
+        output=torch.empty((512, hidden_size), dtype=torch.bfloat16, device=device),
+    )
+    assert b_ref.implementation == "w4a16"
+    y_ref = b_ref.run().float()
+    cos = torch.nn.functional.cosine_similarity(
+        y_512.reshape(-1), y_ref.reshape(-1), dim=0
+    ).item()
+    rel_l2 = (torch.linalg.norm(y_512 - y_ref) / torch.linalg.norm(y_ref)).item()
+    assert cos >= 0.99, f"capped M=512 MXFP8 vs W4A16 cosine {cos:.5f} < 0.99"
+    assert rel_l2 <= 0.12, f"capped M=512 MXFP8 vs W4A16 rel_l2 {rel_l2:.5f} > 0.12"

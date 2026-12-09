@@ -66,10 +66,8 @@ def exl3_mcg_mxfp8_eligible(
     collect_activation_amax: bool,
     deterministic_output: bool,
     dtype: torch.dtype,
-    enabled: bool | None = None,
+    enabled: bool,
 ) -> bool:
-    if enabled is None:
-        enabled = exl3_mcg_mxfp8_enabled()
     if not enabled:
         return False
     fc2 = trellis_bits if fc2_trellis_bits is None else fc2_trellis_bits
@@ -84,7 +82,7 @@ def exl3_mcg_mxfp8_eligible(
         and fc2 in (2, 3, 4)
         and activation in ("silu", "situ")
         and hidden_size > 0
-        and hidden_size % 128 == 0
+        and hidden_size % 256 == 0
         and intermediate_size > 0
         and intermediate_size % 128 == 0
         and int(capacity_tokens) >= EXL3_MCG_MXFP8_MIN_TOKENS
@@ -457,6 +455,15 @@ def compile_exl3_mcg_mxfp8_prefill(
     from cutlass.base_dsl.compiler import OptLevel
     from b12x.moe.fused_moe._impl import _DynamicMoEW4A8Launch
 
+    E, K, n = int(num_experts), int(hidden_size), int(intermediate_size)
+    if K <= 0 or K % 256 != 0:
+        raise ValueError(
+            f"EXL3 MCG MXFP8 prefill requires hidden_size divisible by 256, got {K}"
+        )
+    if n <= 0 or n % 128 != 0:
+        raise ValueError(
+            f"EXL3 MCG MXFP8 prefill requires intermediate_size divisible by 128, got {n}"
+        )
     target_device = torch.device(device)
     dev_ctx = (
         torch.cuda.device(target_device)
@@ -469,7 +476,6 @@ def compile_exl3_mcg_mxfp8_prefill(
             if target_device.type == "cuda"
             else current_cuda_stream()
         )
-        E, K, n = int(num_experts), int(hidden_size), int(intermediate_size)
         w1_n = 2 * n
         ids_cutlass = cutlass.Int32 if ids_dtype == torch.int32 else cutlass.Int64
         ids_align = 4 if ids_dtype == torch.int32 else 8
