@@ -744,10 +744,12 @@ class PreparationSession:
     ):
         """Initialize planning resources and an optional collective entry barrier.
 
-        ``reclaim_programs=False`` keeps every compiled program after a
-        preparation: a first-use (lazy) preparation can run after CUDA graph
-        capture, and evicting then unloads executables that captured graphs
-        still launch.
+        ``reclaim_programs=False`` disables global program-cache reclamation
+        across job completion, autotuning races, pressure/OOM recovery, and
+        ``release()``/``close()`` (failed jobs still roll back newly added
+        programs via snapshot discard): a first-use (lazy) preparation can run
+        after CUDA graph capture, and evicting then unloads executables that
+        captured graphs still launch.
 
         ``collective_barrier(key, ranks)`` runs in a daemon thread and must be
         safe to call there. A timeout does not cancel that callback; another
@@ -788,7 +790,9 @@ class PreparationSession:
             raise ValueError("race_budget must be a positive byte count or None")
         if type(autotune) is not bool or type(cache_only) is not bool:
             raise TypeError("autotune and cache_only must be boolean")
-        self.reclaim_programs_enabled = bool(reclaim_programs)
+        if type(reclaim_programs) is not bool:
+            raise TypeError("reclaim_programs must be a bool")
+        self.reclaim_programs_enabled = reclaim_programs
         self._autotune_effort = capture_autotune_effort()
         self.autotune = autotune and self._autotune_effort is not AutotuneEffort.OFF
         self.cache_only = cache_only and self._autotune_effort is not AutotuneEffort.OFF
@@ -1235,7 +1239,10 @@ class PreparationSession:
         self.release_many((plan,))
 
     def release_many(self, plans) -> None:
-        """Release a batch after graph teardown, then reclaim unused programs once."""
+        """Release a batch after graph teardown, then reclaim unused programs once.
+
+        Global program-cache reclamation is skipped when ``reclaim_programs=False``.
+        """
         self._check_thread()
         if self._job is not None:
             raise RuntimeError("cannot release resources during preparation")
@@ -1275,7 +1282,11 @@ class PreparationSession:
         gc.collect()
 
     def reclaim_programs(self):
-        """Evict unretained compiled programs while keeping live session plans."""
+        """Evict unretained compiled programs while keeping live session plans.
+
+        No-op when ``reclaim_programs=False`` (including during ``release()``
+        and ``close()``).
+        """
         if not self.reclaim_programs_enabled:
             return
         timing = PreparationTiming("cleanup", rank=self._tuning_rank)
@@ -2574,6 +2585,8 @@ class PreparationJob:
         extra_keep: frozenset = frozenset(),
         clear_cache: bool = True,
     ) -> None:
+        if not self.session.reclaim_programs_enabled:
+            return
         from b12x._lib.program_cache import reclaim_device_memory
 
         if release_eviction:
@@ -2591,7 +2604,11 @@ class PreparationJob:
 
     def _maybe_reclaim_device_pressure(self) -> bool:
         ordinal = self.session.device.ordinal
-        if ordinal is None or not self._benchmarked:
+        if (
+            not self.session.reclaim_programs_enabled
+            or ordinal is None
+            or not self._benchmarked
+        ):
             return False
         try:
             import torch
@@ -2683,7 +2700,6 @@ class PreparationJob:
                 except _CandidateLaunchRejected:
                     raise
                 except Exception as error:
-                    self._all_programs.update(used)
                     if (
                         attempt == 0
                         and self.session.reclaim_programs_enabled
@@ -2693,6 +2709,8 @@ class PreparationJob:
                         reclaim_retry = True
                     else:
                         raise _wrap_error(error) from error
+                finally:
+                    self._all_programs.update(used)
                 if rejected is not None:
                     # Drain preceding launches before restoring scratch. Cleanup
                     # runs outside the retriable handler so its failures stay fatal
@@ -3251,7 +3269,8 @@ class PreparationJob:
                 champion.latency_us = float(measurement.latencies_us[best])
                 with self._timing.span("trial_reclamation"):
                     self._program_cache.clear()
-                    evict_unretained(())
+                    if self.session.reclaim_programs_enabled:
+                        evict_unretained(())
                 self._timing.record(
                     "batch_end",
                     request=request.name,

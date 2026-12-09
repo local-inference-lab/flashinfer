@@ -538,40 +538,6 @@ def _f16x2_dot_sum_f32acc(a_h2: Uint32, b_h2: Uint32) -> Float32:
     return a0 * b0 + a1 * b1
 
 
-@dsl_user_op
-def _f16x2_dot_sum_f32acc_packed(
-    a_h2: Uint32, b_h2: Uint32, *, loc=None, ip=None
-) -> Float32:
-    """Multiply in FP16, then add the two products in FP32."""
-    return Float32(
-        llvm.inline_asm(
-            T.f32(),
-            [
-                Uint32(a_h2).ir_value(loc=loc, ip=ip),
-                Uint32(b_h2).ir_value(loc=loc, ip=ip),
-            ],
-            """
-            {
-                .reg .b32 products;
-                .reg .b16 lo, hi;
-                .reg .f32 p0, p1;
-                mul.rn.f16x2 products, $1, $2;
-                mov.b32 {lo, hi}, products;
-                cvt.f32.f16 p0, lo;
-                cvt.f32.f16 p1, hi;
-                add.f32 $0, p0, p1;
-            }
-            """,
-            "=f,r,r",
-            has_side_effects=False,
-            is_align_stack=False,
-            asm_dialect=llvm.AsmDialect.AD_ATT,
-            loc=loc,
-            ip=ip,
-        )
-    )
-
-
 @cute.jit
 def fp4_dot4_sum_f32acc(
     u_packed: Uint32,

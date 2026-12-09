@@ -544,6 +544,7 @@ def evict_unretained(keep):
 
 def _cache_containers():
     """Yield (entries, mirrors, lock, key_cache) of every process-wide program cache."""
+    # Function-local import avoids a module-init cycle with compile_plan.
     from .compile_plan import triton_kernel_caches
 
     for cache in tuple(_CACHES):
@@ -574,7 +575,14 @@ def discard_added_programs(snapshot, owned, keep=frozenset()):
     removed = 0
     for entries, mirrors, lock, key_cache in _cache_containers():
         known = snapshot.get(id(entries))
-        before = known[1] if known is not None and known[0] is entries else frozenset()
+        if known is not None and known[0] is entries:
+            before = known[1]
+        elif key_cache is not None:
+            # Lazily discovered Triton JITs can hold pre-snapshot kernels that
+            # captured CUDA graphs still launch; never evict from them.
+            continue
+        else:
+            before = frozenset()
         with lock if lock is not None else nullcontext():
             added = []
             for key, value in entries.items():

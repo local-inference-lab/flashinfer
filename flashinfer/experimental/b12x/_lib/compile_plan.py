@@ -158,19 +158,18 @@ def triton_kernel_caches():
 
 def evict_unretained_triton(keep):
     removed = 0
-    for jit in tuple(_NATIVE_JITS):
-        for kernel_cache, key_cache, *_ in jit.device_caches.values():
-            obsolete = {
-                key
-                for key, kernel in kernel_cache.items()
-                if not frozenset(program_keys(kernel)) <= keep
-            }
-            for key in obsolete:
-                del kernel_cache[key]
-            for key, value in tuple(key_cache.items()):
-                if value in obsolete:
-                    del key_cache[key]
-            removed += len(obsolete)
+    for kernel_cache, key_cache in triton_kernel_caches():
+        obsolete = {
+            key
+            for key, kernel in kernel_cache.items()
+            if not frozenset(program_keys(kernel)) <= keep
+        }
+        for key in obsolete:
+            del kernel_cache[key]
+        for key, value in tuple(key_cache.items()):
+            if value in obsolete:
+                del key_cache[key]
+        removed += len(obsolete)
     return removed
 
 
@@ -641,6 +640,7 @@ def _ensure_triton_hook():
         ):
             module = getattr(self.fn, "__module__", "")
             if module == "b12x" or module.startswith("b12x."):
+                _NATIVE_JITS.add(self)
                 from .runtime_control import raise_if_kernel_resolution_frozen
 
                 raise_if_kernel_resolution_frozen(

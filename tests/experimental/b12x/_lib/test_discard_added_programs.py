@@ -56,6 +56,133 @@ def test_discard_removes_only_entries_added_after_the_snapshot():
     assert later("late") is not stale
 
 
+def test_discard_preserves_triton_jit_registered_after_snapshot(monkeypatch):
+    """Lazily discovered Triton JITs absent from snapshot are never evicted."""
+    from b12x._lib import compile_plan
+
+    preexisting_prog = _Program("captured-triton")
+    known_old = _Program("known-old")
+    known_new = _Program("known-new")
+
+    class _FakeTritonJIT:
+        def __init__(self, kernel_cache, key_cache):
+            self.device_caches = {0: (kernel_cache, key_cache, None, None)}
+
+    known_kernels = {"k_old": known_old}
+    known_keys = {("sig_old",): "k_old"}
+    known_jit = _FakeTritonJIT(known_kernels, known_keys)
+
+    late_kernels = {"k_cap": preexisting_prog}
+    late_keys = {("sig_cap",): "k_cap"}
+    late_jit = _FakeTritonJIT(late_kernels, late_keys)
+
+    native_jits = {known_jit}
+    monkeypatch.setattr(compile_plan, "_NATIVE_JITS", native_jits)
+
+    snapshot = program_cache_snapshot()
+
+    # Known JIT gains a new entry; an untracked JIT with a pre-existing kernel
+    # enters _NATIVE_JITS only after the snapshot.
+    known_kernels["k_new"] = known_new
+    known_keys[("sig_new",)] = "k_new"
+    native_jits.add(late_jit)
+
+    owned = known_new.__b12x_programs__ + preexisting_prog.__b12x_programs__
+    removed = discard_added_programs(snapshot, owned)
+
+    assert removed == 1
+    assert known_kernels == {"k_old": known_old}
+    assert known_keys == {("sig_old",): "k_old"}
+    assert late_kernels == {"k_cap": preexisting_prog}
+    assert late_keys == {("sig_cap",): "k_cap"}
+
+
+def test_reclaim_programs_validation_and_autotune_guards(tmp_path, monkeypatch):
+    """reclaim_programs requires bool and disables pressure/OOM eviction."""
+    from contextlib import nullcontext
+    from dataclasses import replace
+
+    from b12x._lib import program_cache
+    from b12x.preparation import PreparationSession, PreparedCall
+    from b12x.preparation.device import DetectedDevice
+    from b12x.preparation import session as session_mod
+    from tests.experimental.b12x.preparation.test_device_reclaim import (
+        contract,
+        declaration,
+        request,
+    )
+
+    with pytest.raises(TypeError, match="reclaim_programs must be a bool"):
+        PreparationSession(
+            device=DetectedDevice(None, None),
+            cache_dir=tmp_path,
+            autotune=False,
+            compile_workers=0,
+            reclaim_programs="false",
+        )
+
+    evicted = []
+    reclaimed = []
+    monkeypatch.setattr(
+        session_mod,
+        "evict_unretained",
+        lambda keep: evicted.append(frozenset(keep)) or 0,
+    )
+    monkeypatch.setattr(
+        program_cache,
+        "reclaim_device_memory",
+        lambda keep, *, stack_limit: reclaimed.append((frozenset(keep), stack_limit)),
+    )
+    monkeypatch.setattr(
+        torch.cuda, "mem_get_info", lambda ordinal: (256 << 20, 96 << 30)
+    )
+
+    with PreparationSession(
+        device=DetectedDevice(None, None),
+        cache_dir=tmp_path,
+        autotune=True,
+        compile_workers=0,
+        reclaim_programs=False,
+    ) as engine:
+        job = engine.begin((request(name="no_reclaim", tuning=contract()),))
+        job._benchmarked = 2
+        monkeypatch.setattr(engine, "device", DetectedDevice(0, None))
+        monkeypatch.setattr(engine, "_synchronize", lambda: None)
+        monkeypatch.setattr(engine, "_gpu_scope", nullcontext)
+        assert job._maybe_reclaim_device_pressure() is False
+        job._reclaim_device_pressure(release_eviction=True)
+        assert evicted == []
+        assert reclaimed == []
+
+    # OOM during _instantiate does not reclaim or retry when reclaim_programs=False.
+    attempts = []
+
+    def always_oom(selection, device):
+        attempts.append(1)
+        raise torch.OutOfMemoryError("CUDA out of memory")
+
+    plan = replace(
+        declaration(tuning=contract(values=(2,))),
+        _materialize=always_oom,
+    )
+    item = plan.request(
+        name="lazy_oom",
+        prepare_call=lambda state: PreparedCall(run=lambda: state),
+    )
+    with PreparationSession(
+        device=DetectedDevice(None, None),
+        cache_dir=tmp_path,
+        autotune=False,
+        compile_workers=0,
+        reclaim_programs=False,
+    ) as engine:
+        with pytest.raises(torch.OutOfMemoryError, match="lazy_oom failed to prepare"):
+            engine.prepare((item,))
+        assert len(attempts) == 1
+        assert evicted == []
+        assert reclaimed == []
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 def test_failed_first_use_preparation_keeps_earlier_programs_and_graphs():
     """Failed lazy preparation drops only newly compiled programs and keeps live graphs valid."""

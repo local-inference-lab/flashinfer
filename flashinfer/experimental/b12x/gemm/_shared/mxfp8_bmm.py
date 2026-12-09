@@ -897,16 +897,22 @@ class _Mxfp8Kernel:
                 # 32-wide N window).  k rows: kk*16 + {2t, 2t+1, 2t+8, 2t+9}.
                 kd0 = Int32(16 * kk) + t2
                 s0 = ld_shared_u8_offset(
-                    s_base + kd0 * Int32(self.s_row_bytes) + warp, 0
+                    s_base + kd0 * Int32(self.s_row_bytes) + warp, 0, ordered=True
                 )
                 s1 = ld_shared_u8_offset(
-                    s_base + (kd0 + Int32(1)) * Int32(self.s_row_bytes) + warp, 0
+                    s_base + (kd0 + Int32(1)) * Int32(self.s_row_bytes) + warp,
+                    0,
+                    ordered=True,
                 )
                 s2 = ld_shared_u8_offset(
-                    s_base + (kd0 + Int32(8)) * Int32(self.s_row_bytes) + warp, 0
+                    s_base + (kd0 + Int32(8)) * Int32(self.s_row_bytes) + warp,
+                    0,
+                    ordered=True,
                 )
                 s3 = ld_shared_u8_offset(
-                    s_base + (kd0 + Int32(9)) * Int32(self.s_row_bytes) + warp, 0
+                    s_base + (kd0 + Int32(9)) * Int32(self.s_row_bytes) + warp,
+                    0,
+                    ordered=True,
                 )
                 s_word = (
                     s0 + (s1 << Uint32(8)) + (s2 << Uint32(16)) + (s3 << Uint32(24))
@@ -931,7 +937,9 @@ class _Mxfp8Kernel:
                     # One e8m0 group covers the whole k16 step: byte kk>>1 of
                     # this row's staged u16.
                     s_byte = ld_shared_u8_offset(
-                        s_base + n_local * Int32(2) + Int32(kk // 2), 0
+                        s_base + n_local * Int32(2) + Int32(kk // 2),
+                        0,
+                        ordered=True,
                     )
                     sc = cvt_e8m0_byte_to_bfloat2_exact(s_byte)
                     b0 = bfloat2_mul(v_lo, sc)
@@ -984,7 +992,7 @@ class _Mxfp8Kernel:
             + (kd * Int32(self.b_units_per_row) + unit_sw) * Int32(16)
             + n_in_unit
         )
-        return ld_shared_u8_offset(addr, 0)
+        return ld_shared_u8_offset(addr, 0, ordered=True)
 
     @cute.jit
     def _store_output(

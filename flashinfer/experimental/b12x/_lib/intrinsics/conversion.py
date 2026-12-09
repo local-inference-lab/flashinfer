@@ -668,8 +668,11 @@ def quotient_fixup_f32(
     """Compute v / d from the reciprocal product plus one FMA residual correction.
 
     ``v * inv_d`` alone can miss an exact quotient (such as an E2M1 midpoint
-    like 5.0) by one ULP. The residual ``v - q * d`` is exact in one FMA, so
-    ``q + r * inv_d`` lands on exact quotients before round-to-nearest-even.
+    like 5.0) by one ULP. For finite products ``q = v * inv_d``, the residual
+    ``v - q * d`` is exact in one FMA, so ``q + r * inv_d`` lands on exact
+    quotients before round-to-nearest-even. Non-finite products (e.g. ``+-inf``
+    or overflowing ``v * inv_d``) keep ``q`` directly instead of forming NaN
+    from ``+-inf + (-+inf)``.
     """
     return Float32(
         llvm.inline_asm(
@@ -681,11 +684,14 @@ def quotient_fixup_f32(
             ],
             """
             {
-                .reg .f32 q, nq, r;
+                .reg .f32 q, nq, r, fixed;
+                .reg .pred is_fin;
                 mul.rn.f32 q, $1, $3;
                 neg.f32 nq, q;
                 fma.rn.f32 r, nq, $2, $1;
-                fma.rn.f32 $0, r, $3, q;
+                fma.rn.f32 fixed, r, $3, q;
+                testp.finite.f32 is_fin, q;
+                selp.f32 $0, fixed, q, is_fin;
             }
             """,
             "=f,f,f,f",
@@ -716,26 +722,6 @@ def quant_dequant_2(
 # =============================================================================
 # Pack Intrinsics
 # =============================================================================
-
-
-@dsl_user_op
-def round_satfinite_bf16_f32(value: Float32, *, loc=None, ip=None) -> Float32:
-    """Round a weighted contribution exactly as the BF16 scatter does."""
-    return Float32(
-        llvm.inline_asm(
-            T.f32(),
-            [Float32(value).ir_value(loc=loc, ip=ip)],
-            "{ .reg .b32 p; .reg .b16 lo, hi; "
-            "cvt.rn.satfinite.bf16x2.f32 p, $1, $1; "
-            "mov.b32 {lo, hi}, p; cvt.f32.bf16 $0, lo; }",
-            "=f,f",
-            has_side_effects=False,
-            is_align_stack=False,
-            asm_dialect=llvm.AsmDialect.AD_ATT,
-            loc=loc,
-            ip=ip,
-        )
-    )
 
 
 @dsl_user_op
