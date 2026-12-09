@@ -2217,3 +2217,596 @@ def test_dsv41_bf16_prefill_fused_mxfp8_wo_validation(
     )
     assert "output" not in fact_names
     assert "fuse_mxfp8_wo" in fact_names
+
+
+@pytest.mark.parametrize(
+    ("compute_mode", "heads", "groups", "hpg", "m_rows", "has_indexed"),
+    [
+        ("bf16", 64, 8, 8, 128, True),
+        ("auto", 64, 8, 8, 128, True),
+        ("bf16", 16, 2, 8, 64, True),
+        ("bf16", 24, 3, 8, 129, False),
+    ],
+)
+def test_compressed_sparse_mla_prepared_fused_mxfp8_wo_e2e_parity_and_graph(
+    compute_mode: str,
+    heads: int,
+    groups: int,
+    hpg: int,
+    m_rows: int,
+    has_indexed: bool,
+) -> None:
+    """Prepared compressed_sparse_mla(fused_mxfp8_wo=True) + wo.run_prequantized_out achieves 0-ULP parity."""
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required")
+    if torch.cuda.get_device_capability() < (12, 0):
+        pytest.skip("SM120+ required")
+
+    from b12x.attention import compressed_sparse_mla as mla
+    from b12x.attention._shared.mla.compressed_reference import (
+        pack_deepseek_v41_cache_reference,
+    )
+    from b12x.gemm import wo_projection as wo
+    from b12x.gemm._shared.wo_mxfp8 import quantize_wo_projection_weights_mxfp8_torch
+    from b12x.preparation import PreparedCall, PreparationSession
+
+    device = torch.device("cuda")
+    group_width = hpg * 512
+    rank = 128
+    hidden = 256
+    swa_page_size = 128
+    idx_page_size = 64
+    swa_w = 128
+    idx_w = 128 if has_indexed else 0
+
+    gen = torch.Generator(device=device).manual_seed(9101 + m_rows + heads)
+    swa_kv = (
+        torch.randn((swa_page_size, 512), device=device, generator=gen) * 0.25
+    ).bfloat16()
+    swa_cache = pack_deepseek_v41_cache_reference(
+        swa_kv, page_size=swa_page_size, cache_kind="swa"
+    )
+    swa_indices = (
+        torch.arange(swa_w, device=device, dtype=torch.int32)
+        .unsqueeze(0)
+        .expand(m_rows, -1)
+        .contiguous()
+    )
+    swa_lengths = torch.full((m_rows,), swa_w, device=device, dtype=torch.int32)
+
+    if has_indexed:
+        idx_kv = (
+            torch.randn((idx_page_size * 2, 512), device=device, generator=gen) * 0.25
+        ).bfloat16()
+        idx_cache = pack_deepseek_v41_cache_reference(
+            idx_kv, page_size=idx_page_size, cache_kind="indexed"
+        )
+        idx_indices = (
+            torch.arange(idx_w, device=device, dtype=torch.int32)
+            .unsqueeze(0)
+            .expand(m_rows, -1)
+            .contiguous()
+        )
+        idx_lengths = torch.full((m_rows,), idx_w, device=device, dtype=torch.int32)
+        page_table = (
+            torch.arange(2, device=device, dtype=torch.int32)
+            .unsqueeze(0)
+            .expand(m_rows, -1)
+            .contiguous()
+        )
+    else:
+        idx_cache = idx_indices = idx_lengths = page_table = None
+
+    q = (
+        torch.randn((m_rows, heads, 512), device=device, generator=gen) * 0.25
+    ).bfloat16()
+    sink = (
+        torch.randn((heads,), device=device, dtype=torch.float32, generator=gen) * 0.1
+    )
+    positions = torch.arange(m_rows, device=device, dtype=torch.int64)
+    angles = torch.randn((m_rows, 32), device=device, generator=gen)
+    cos_sin = torch.cat((angles.cos(), angles.sin()), dim=-1).float().contiguous()
+
+    wo_a = (
+        torch.randn(
+            (groups, rank, group_width),
+            device=device,
+            dtype=torch.bfloat16,
+            generator=gen,
+        )
+        / group_width**0.5
+    )
+    wo_b = (
+        torch.randn(
+            (hidden, groups * rank), device=device, dtype=torch.bfloat16, generator=gen
+        )
+        / (groups * rank) ** 0.5
+    )
+    weights = quantize_wo_projection_weights_mxfp8_torch(wo_a, wo_b)
+
+    bf16_attended = torch.empty(
+        (m_rows, heads, 512), dtype=torch.bfloat16, device=device
+    )
+    val_shape, sr_shape, sm_shape = wo.input_storage_shapes(m_rows, groups, group_width)
+    mxfp8_bases = (
+        torch.empty(val_shape, dtype=torch.float8_e4m3fn, device=device),
+        torch.empty(sr_shape, dtype=torch.uint8, device=device),
+        torch.empty(sm_shape, dtype=torch.uint8, device=device),
+    )
+    mxfp8_rows = wo.input_rows_from_bases(*mxfp8_bases, groups=groups)
+
+    mla_base_caps = dict(
+        device=device,
+        num_q_heads=heads,
+        max_q_rows=m_rows,
+        max_width=swa_w + idx_w,
+        swa_width=swa_w,
+        indexed_width=idx_w,
+        max_page_table_width=2 if has_indexed else 1,
+        swa_page_size=swa_page_size,
+        indexed_page_size=idx_page_size,
+        cache_format="deepseek_v41",
+        mode="extend",
+        compute_mode=compute_mode,
+    )
+    mla_ref_plan = mla.plan(
+        mla.Caps(**mla_base_caps, fused_mxfp8_wo=False),
+        invocation=mla.invocation_from_tensors(
+            q=q,
+            swa_k_cache=swa_cache,
+            indexed_k_cache=idx_cache,
+            attn_sink=sink,
+            out=bf16_attended,
+        ),
+    )
+    mla_fused_plan = mla.plan(
+        mla.Caps(**mla_base_caps, fused_mxfp8_wo=True),
+        invocation=mla.invocation_from_tensors(
+            q=q,
+            swa_k_cache=swa_cache,
+            indexed_k_cache=idx_cache,
+            attn_sink=sink,
+            mxfp8_wo_out=mxfp8_rows,
+            positions=positions,
+            cos_sin_cache=cos_sin,
+            mxfp8_heads_per_group=hpg,
+        ),
+    )
+
+    wo_caps = wo.Caps(
+        device=device,
+        max_tokens=m_rows,
+        groups=groups,
+        group_width=group_width,
+        rank=rank,
+        hidden=hidden,
+    )
+    wo_ref_plan = wo.plan(
+        wo_caps,
+        invocation={
+            "operation": "inv_rope",
+            "heads_per_group": hpg,
+            "nope_dim": 448,
+            "rope_dim": 64,
+            "positions_dtype": "int64",
+            "cos_sin_dtype": "float32",
+        },
+    )
+    wo_preq_plan = wo.plan(wo_caps, invocation={"operation": "prequantized"})
+
+    def prep_mla_ref(state):
+        (spec,) = state.scratch_specs()
+        scr = torch.empty(spec.shape, dtype=spec.dtype, device=device)
+        b = state.bind_for_preparation(
+            scratch=scr,
+            q=q,
+            swa_indices=swa_indices,
+            swa_lengths=swa_lengths,
+            indexed_indices=idx_indices,
+            indexed_lengths=idx_lengths,
+            indexed_page_table=page_table,
+        )
+        return PreparedCall(
+            run=lambda: state.run(
+                b,
+                swa_k_cache=swa_cache,
+                indexed_k_cache=idx_cache,
+                attn_sink=sink,
+                sm_scale=_SM_SCALE,
+                out=bf16_attended,
+            )
+        )
+
+    def prep_mla_fused(state):
+        (spec,) = state.scratch_specs()
+        scr = torch.empty(spec.shape, dtype=spec.dtype, device=device)
+        b = state.bind_for_preparation(
+            scratch=scr,
+            q=q,
+            swa_indices=swa_indices,
+            swa_lengths=swa_lengths,
+            indexed_indices=idx_indices,
+            indexed_lengths=idx_lengths,
+            indexed_page_table=page_table,
+        )
+        return PreparedCall(
+            run=lambda: state.run(
+                b,
+                swa_k_cache=swa_cache,
+                indexed_k_cache=idx_cache,
+                attn_sink=sink,
+                sm_scale=_SM_SCALE,
+                mxfp8_wo_out=mxfp8_rows,
+                positions=positions,
+                cos_sin_cache=cos_sin,
+                mxfp8_heads_per_group=hpg,
+            )
+        )
+
+    def prep_wo_ref(state):
+        (spec,) = state.scratch_specs()
+        scr = torch.empty(spec.shape, dtype=spec.dtype, device=device)
+        b = state.bind_inv_rope(
+            scratch=scr,
+            o=bf16_attended,
+            positions=positions,
+            cos_sin_cache=cos_sin,
+            weights=weights,
+            heads_per_group=hpg,
+            nope_dim=448,
+            rope_dim=64,
+        )
+        return PreparedCall(run=lambda: state.run_inv_rope(b))
+
+    def prep_wo_preq(state):
+        (spec,) = state.scratch_specs()
+        scr = torch.empty(spec.shape, dtype=spec.dtype, device=device)
+        out = torch.empty((m_rows, hidden), dtype=torch.bfloat16, device=device)
+        return PreparedCall(
+            run=lambda: state.run_prequantized(
+                x_q=mxfp8_rows, weights=weights, scratch=scr, out=out
+            )
+        )
+
+    with PreparationSession(
+        device=device, autotune=False, compile_workers=2
+    ) as session:
+        session.prepare(
+            (
+                mla_ref_plan.request(name="mla_ref", prepare_call=prep_mla_ref),
+                mla_fused_plan.request(name="mla_fused", prepare_call=prep_mla_fused),
+                wo_ref_plan.request(name="wo_ref", prepare_call=prep_wo_ref),
+                wo_preq_plan.request(name="wo_preq", prepare_call=prep_wo_preq),
+            )
+        )
+        (mla_ref_spec,) = mla_ref_plan.scratch_specs()
+        (mla_fused_spec,) = mla_fused_plan.scratch_specs()
+        (wo_ref_spec,) = wo_ref_plan.scratch_specs()
+        (wo_preq_spec,) = wo_preq_plan.scratch_specs()
+
+        # Fused MLA omits tmp_output/tmp_lse; prequantized WO omits x_q.
+        assert mla_ref_spec.nbytes - mla_fused_spec.nbytes >= m_rows * heads * 512 * 2
+        assert wo_ref_spec.nbytes - wo_preq_spec.nbytes >= m_rows * heads * 512
+
+        mla_ref_scr = torch.empty(
+            mla_ref_spec.shape, dtype=mla_ref_spec.dtype, device=device
+        )
+        mla_fused_scr = torch.empty(
+            mla_fused_spec.shape, dtype=mla_fused_spec.dtype, device=device
+        )
+        wo_ref_scr = torch.empty(
+            wo_ref_spec.shape, dtype=wo_ref_spec.dtype, device=device
+        )
+        wo_preq_scr = torch.empty(
+            wo_preq_spec.shape, dtype=wo_preq_spec.dtype, device=device
+        )
+        out_ref = torch.empty((m_rows, hidden), dtype=torch.bfloat16, device=device)
+        out_fused = torch.empty((m_rows, hidden), dtype=torch.bfloat16, device=device)
+
+        ref_binding = mla.bind(
+            mla_ref_plan,
+            scratch=mla_ref_scr,
+            q=q,
+            swa_indices=swa_indices,
+            swa_lengths=swa_lengths,
+            indexed_indices=idx_indices,
+            indexed_lengths=idx_lengths,
+            indexed_page_table=page_table,
+        )
+        mla.run(
+            binding=ref_binding,
+            swa_k_cache=swa_cache,
+            indexed_k_cache=idx_cache,
+            attn_sink=sink,
+            sm_scale=_SM_SCALE,
+            out=bf16_attended,
+        )
+        wo.run_inv_rope_out(
+            bf16_attended,
+            positions,
+            cos_sin,
+            weights,
+            out=out_ref,
+            scratch=wo_ref_scr,
+            plan=wo_ref_plan,
+        )
+
+        # Poison fused scratch + MXFP8 output bases (including padding rows) to verify no stale reads.
+        mla_fused_scr.fill_(255)
+        wo_preq_scr.fill_(255)
+        mxfp8_bases[0].view(torch.uint8).fill_(255)
+        mxfp8_bases[1].fill_(255)
+        mxfp8_bases[2].fill_(255)
+
+        def run_fused():
+            fused_binding = mla.bind(
+                mla_fused_plan,
+                scratch=mla_fused_scr,
+                q=q,
+                swa_indices=swa_indices,
+                swa_lengths=swa_lengths,
+                indexed_indices=idx_indices,
+                indexed_lengths=idx_lengths,
+                indexed_page_table=page_table,
+            )
+            mla.run(
+                binding=fused_binding,
+                swa_k_cache=swa_cache,
+                indexed_k_cache=idx_cache,
+                attn_sink=sink,
+                sm_scale=_SM_SCALE,
+                mxfp8_wo_out=mxfp8_rows,
+                positions=positions,
+                cos_sin_cache=cos_sin,
+                mxfp8_heads_per_group=hpg,
+            )
+            wo.run_prequantized_out(
+                mxfp8_bases,
+                weights,
+                out=out_fused,
+                scratch=wo_preq_scr,
+                plan=wo_preq_plan,
+            )
+
+        run_fused()
+        torch.cuda.synchronize(device)
+        assert torch.isfinite(out_fused).all()
+        assert torch.equal(out_fused, out_ref)
+
+        # Verify CUDA graph capture + replay with zero extra allocations.
+        graph = torch.cuda.CUDAGraph()
+        try:
+            out_fused.fill_(float("nan"))
+            mla_fused_scr.fill_(255)
+            wo_preq_scr.fill_(255)
+            allocated = torch.cuda.memory_allocated(device)
+            with torch.cuda.graph(graph):
+                run_fused()
+            graph.replay()
+            torch.cuda.synchronize(device)
+            assert torch.cuda.memory_allocated(device) == allocated
+            assert torch.equal(out_fused, out_ref)
+        finally:
+            graph.reset()
+
+
+def test_compressed_sparse_mla_fused_mxfp8_wo_validation():
+    from b12x.attention import compressed_sparse_mla as mla
+    from b12x.attention.compressed_sparse_mla import _tuning as mla_tuning
+    from b12x.gemm import wo_projection as wo
+
+    # Caps validation guards.
+    with pytest.raises(ValueError, match="single-pass prefill"):
+        mla.Caps(
+            device=torch.device("cpu"),
+            num_q_heads=16,
+            max_q_rows=64,
+            max_width=128,
+            swa_width=128,
+            indexed_width=0,
+            mode="decode",
+            fused_mxfp8_wo=True,
+        )
+    with pytest.raises(ValueError, match="v_head_dim"):
+        mla.Caps(
+            device=torch.device("cpu"),
+            num_q_heads=16,
+            max_q_rows=64,
+            max_width=128,
+            swa_width=128,
+            indexed_width=0,
+            v_head_dim=256,
+            mode="extend",
+            fused_mxfp8_wo=True,
+        )
+    with pytest.raises(ValueError, match="divisible by 8"):
+        mla.Caps(
+            device=torch.device("cpu"),
+            num_q_heads=12,
+            max_q_rows=64,
+            max_width=128,
+            swa_width=128,
+            indexed_width=0,
+            mode="extend",
+            fused_mxfp8_wo=True,
+        )
+
+    q_desc = {
+        "shape": (64, 16, 512),
+        "stride": (16 * 512, 512, 1),
+        "alignment": 16,
+        "dtype": "bfloat16",
+    }
+    swa_desc = {
+        "shape": (2, 128 * 528),
+        "stride": (128 * 528, 1),
+        "alignment": 16,
+        "dtype": "uint8",
+    }
+
+    # invocation_from_descriptors guards.
+    with pytest.raises(ValueError, match="output_mode='mxfp8_wo' requires"):
+        mla.invocation_from_descriptors(
+            q=q_desc, swa_cache=swa_desc, output_mode="mxfp8_wo"
+        )
+    with pytest.raises(ValueError, match="require output_mode='mxfp8_wo'"):
+        mla.invocation_from_descriptors(
+            q=q_desc,
+            swa_cache=swa_desc,
+            output_mode="provided",
+            mxfp8_heads_per_group=8,
+        )
+    with pytest.raises(ValueError, match="positions_dtype"):
+        mla.invocation_from_descriptors(
+            q=q_desc,
+            swa_cache=swa_desc,
+            output_mode="mxfp8_wo",
+            mxfp8_heads_per_group=8,
+            positions_dtype="float32",
+            cos_sin_dtype="float32",
+            cos_sin_stride=64,
+        )
+    with pytest.raises(ValueError, match="cos_sin_dtype"):
+        mla.invocation_from_descriptors(
+            q=q_desc,
+            swa_cache=swa_desc,
+            output_mode="mxfp8_wo",
+            mxfp8_heads_per_group=8,
+            positions_dtype="int32",
+            cos_sin_dtype="float16",
+            cos_sin_stride=64,
+        )
+    with pytest.raises(ValueError, match="cos_sin_stride"):
+        mla.invocation_from_descriptors(
+            q=q_desc,
+            swa_cache=swa_desc,
+            output_mode="mxfp8_wo",
+            mxfp8_heads_per_group=8,
+            positions_dtype="int32",
+            cos_sin_dtype="float32",
+            cos_sin_stride=32,
+        )
+
+    # invocation_from_tensors guards (CPU tensors suffice for metadata capture).
+    q_cpu = torch.empty((64, 16, 512), dtype=torch.bfloat16)
+    swa_cpu = torch.empty((2, 128 * 528), dtype=torch.uint8)
+    out_cpu = torch.empty_like(q_cpu)
+    pos_cpu = torch.zeros((64,), dtype=torch.int32)
+    cs_cpu = torch.zeros((128, 64), dtype=torch.float32)
+    val_shape, srows_shape, smma_shape = wo.input_storage_shapes(64, 2, 4096)
+    rows_cpu = wo.input_rows_from_bases(
+        torch.empty(val_shape, dtype=torch.float8_e4m3fn),
+        torch.empty(srows_shape, dtype=torch.uint8),
+        torch.empty(smma_shape, dtype=torch.uint8),
+        groups=2,
+    )
+
+    with pytest.raises(ValueError, match="mutually exclusive"):
+        mla.invocation_from_tensors(
+            q=q_cpu,
+            swa_k_cache=swa_cpu,
+            out=out_cpu,
+            mxfp8_wo_out=rows_cpu,
+            positions=pos_cpu,
+            cos_sin_cache=cs_cpu,
+        )
+    with pytest.raises(ValueError, match="requires positions and cos_sin_cache"):
+        mla.invocation_from_tensors(
+            q=q_cpu,
+            swa_k_cache=swa_cpu,
+            mxfp8_wo_out=rows_cpu,
+        )
+    with pytest.raises(ValueError, match="does not match"):
+        mla.invocation_from_tensors(
+            q=q_cpu,
+            swa_k_cache=swa_cpu,
+            mxfp8_wo_out=rows_cpu,
+            positions=pos_cpu,
+            cos_sin_cache=cs_cpu,
+            mxfp8_heads_per_group=4,
+        )
+    with pytest.raises(ValueError, match="unit inner stride"):
+        mla.invocation_from_tensors(
+            q=q_cpu,
+            swa_k_cache=swa_cpu,
+            mxfp8_wo_out=rows_cpu,
+            positions=pos_cpu,
+            cos_sin_cache=cs_cpu.t(),
+        )
+    with pytest.raises(ValueError, match="require mxfp8_wo_out"):
+        mla.invocation_from_tensors(
+            q=q_cpu,
+            swa_k_cache=swa_cpu,
+            out=out_cpu,
+            positions=pos_cpu,
+        )
+
+    # Tuning schema stability: non-fused stays on v25; fused selects v27.
+    fused_inv = mla.invocation_from_tensors(
+        q=q_cpu,
+        swa_k_cache=swa_cpu,
+        mxfp8_wo_out=rows_cpu,
+        positions=pos_cpu,
+        cos_sin_cache=cs_cpu,
+    )
+    ref_inv = mla.invocation_from_tensors(q=q_cpu, swa_k_cache=swa_cpu, out=out_cpu)
+    fused_caps = mla.Caps(
+        device=torch.device("cpu"),
+        num_q_heads=16,
+        max_q_rows=64,
+        max_width=128,
+        swa_width=128,
+        indexed_width=0,
+        swa_page_size=128,
+        cache_format="deepseek_v41",
+        compute_mode="bf16",
+        mode="extend",
+        fused_mxfp8_wo=True,
+    )
+    ref_caps = mla.Caps(
+        device=torch.device("cpu"),
+        num_q_heads=16,
+        max_q_rows=64,
+        max_width=128,
+        swa_width=128,
+        indexed_width=0,
+        swa_page_size=128,
+        cache_format="deepseek_v41",
+        compute_mode="bf16",
+        mode="extend",
+        fused_mxfp8_wo=False,
+    )
+    from b12x.attention.compressed_sparse_mla._preparation import _query
+
+    with pytest.raises(ValueError, match="invocation_from_descriptors metadata"):
+        _query(fused_caps, ref_inv)
+    with pytest.raises(ValueError, match="invocation_from_descriptors metadata"):
+        _query(ref_caps, fused_inv)
+
+    auto_caps = mla.Caps(
+        device=torch.device("cpu"),
+        num_q_heads=16,
+        max_q_rows=64,
+        max_width=128,
+        swa_width=128,
+        indexed_width=0,
+        swa_page_size=128,
+        cache_format="deepseek_v41",
+        compute_mode="auto",
+        mode="extend",
+        fused_mxfp8_wo=False,
+    )
+    assert (
+        mla_tuning.contract_for_query(_query(auto_caps, ref_inv)).query_schema_version
+        == 25
+    )
+    assert (
+        mla_tuning.contract_for_query(_query(ref_caps, ref_inv)).query_schema_version
+        == 26
+    )
+    assert (
+        mla_tuning.contract_for_query(
+            _query(fused_caps, fused_inv)
+        ).query_schema_version
+        == 27
+    )

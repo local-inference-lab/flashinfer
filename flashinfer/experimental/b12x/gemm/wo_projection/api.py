@@ -14,7 +14,13 @@ from .._shared.wo_mxfp8 import WOProjectionInvRopeBinding as InvRopeBinding
 from .._shared.wo_mxfp8 import WOProjectionMXFP8Weights as Weights
 from .._shared.wo_mxfp8 import WOProjectionScratchCaps as Caps
 from .._shared.wo_mxfp8 import (
+    mxfp8_rows_from_bases,
     pack_wo_projection_fp8_block_scaled_weights_mxfp8 as pack_weights,
+)
+from ..._lib.scratch_layout import (
+    WO_MXFP8_SCALE_VEC_SIZE,
+    check_wo_mxfp8_k,
+    wo_mxfp8_scale_physical_shape,
 )
 from .._shared import wo_mxfp8 as _shared
 from ._preparation import plan
@@ -216,6 +222,235 @@ def run_inv_rope_out(
     return out
 
 
+def input_storage_shapes(
+    tokens: int, groups: int, group_width: int
+) -> tuple[tuple[int, ...], tuple[int, ...], tuple[int, ...]]:
+    """Return contiguous base shapes ``(values, scale_rows, scale_mma)`` for WO-A MXFP8 inputs."""
+    tokens, groups, group_width = int(tokens), int(groups), int(group_width)
+    if tokens <= 0 or groups <= 0 or group_width <= 0:
+        raise ValueError(
+            "WO MXFP8 input storage requires positive tokens, groups, and group_width"
+        )
+    check_wo_mxfp8_k(group_width)
+    values_shape = (
+        (tokens, group_width) if groups == 1 else (groups, tokens, group_width)
+    )
+    scale_rows_shape = (groups, tokens, group_width // WO_MXFP8_SCALE_VEC_SIZE)
+    scale_mma_shape = wo_mxfp8_scale_physical_shape(
+        m=tokens, k=group_width, num_groups=groups
+    )
+    return values_shape, scale_rows_shape, scale_mma_shape
+
+
+def input_rows_from_bases(
+    values_base: torch.Tensor,
+    scale_rows_base: torch.Tensor,
+    scale_mma_base: torch.Tensor,
+    *,
+    groups: int,
+) -> MXFP8Rows:
+    """Build canonical dense-GEMM ``MXFP8Rows`` views over contiguous WO-A input bases."""
+    groups = int(groups)
+    if groups <= 0:
+        raise ValueError(f"groups must be positive, got {groups}")
+    if groups == 1:
+        if values_base.ndim != 2:
+            raise ValueError(
+                f"singleton-group WO MXFP8 values base must be 2D [M, K], got {tuple(values_base.shape)}"
+            )
+        tokens, group_width = int(values_base.shape[0]), int(values_base.shape[1])
+    else:
+        if values_base.ndim != 3 or int(values_base.shape[0]) != groups:
+            raise ValueError(
+                f"grouped WO MXFP8 values base must have shape [{groups}, M, K], got {tuple(values_base.shape)}"
+            )
+        tokens, group_width = int(values_base.shape[1]), int(values_base.shape[2])
+    expected = input_storage_shapes(tokens, groups, group_width)
+    for name, tensor, shape, dtype in (
+        ("values", values_base, expected[0], torch.float8_e4m3fn),
+        ("scale_rows", scale_rows_base, expected[1], torch.uint8),
+        ("scale_mma", scale_mma_base, expected[2], torch.uint8),
+    ):
+        if tensor.shape != shape or tensor.dtype != dtype or not tensor.is_contiguous():
+            raise ValueError(
+                f"WO MXFP8 {name} base differs from storage contract {shape} ({dtype}), "
+                f"got {tuple(tensor.shape)} ({tensor.dtype})"
+            )
+        if tensor.device != values_base.device:
+            raise ValueError("WO MXFP8 input bases must share one device")
+    return mxfp8_rows_from_bases(
+        values_base,
+        scale_rows_base,
+        scale_mma_base,
+        tokens,
+        group_width,
+        num_groups=groups,
+    )
+
+
+@torch.library.custom_op(
+    "b12x::wo_projection_prequantized_out", mutates_args=("out", "scratch")
+)
+def _run_prequantized_out(
+    x_q_values: torch.Tensor,
+    x_q_scale_rows: torch.Tensor | None,
+    x_q_scale_mma: torch.Tensor,
+    weights: list[torch.Tensor],
+    scale_rows_a: torch.Tensor | None,
+    scale_rows_b: torch.Tensor | None,
+    tiled_a: torch.Tensor | None,
+    tiled_b: torch.Tensor | None,
+    out: torch.Tensor,
+    scratch: torch.Tensor,
+    handle: int,
+    is_bases: bool = False,
+) -> None:
+    require_disjoint(
+        out,
+        (
+            x_q_values,
+            x_q_scale_rows,
+            x_q_scale_mma,
+            scratch,
+            *weights,
+            scale_rows_a,
+            scale_rows_b,
+            tiled_a,
+            tiled_b,
+        ),
+        owner="WO prequantized output",
+    )
+    plan = plan_from_handle(handle)
+    state = require_prepared(plan, "gemm.wo_projection", x_q_values.device)
+    q = plan.query
+
+    def matrix(parts, scale_rows, tiled):
+        return MXFP8Rows(
+            parts[0],
+            None if scale_rows is None else scale_rows.view(torch.float8_e8m0fnu),
+            parts[1].view(torch.float8_e8m0fnu),
+            tiled,
+        )
+
+    packed = Weights(
+        matrix(weights[:2], scale_rows_a, tiled_a),
+        matrix(weights[2:], scale_rows_b, tiled_b),
+        q.groups,
+        q.group_width,
+        q.rank,
+        q.hidden,
+        q.sfb_k_replicated,
+    )
+    if is_bases:
+        if x_q_scale_rows is None:
+            raise ValueError(
+                "prequantized WO base invocation requires values, scale_rows, and scale_mma"
+            )
+        x_q = input_rows_from_bases(
+            x_q_values, x_q_scale_rows, x_q_scale_mma, groups=q.groups
+        )
+    else:
+        x_q = MXFP8Rows(
+            x_q_values,
+            None
+            if x_q_scale_rows is None
+            else x_q_scale_rows.view(torch.float8_e8m0fnu),
+            x_q_scale_mma.view(torch.float8_e8m0fnu),
+        )
+    state.run_prequantized(
+        x_q=x_q,
+        weights=packed,
+        scratch=scratch,
+        out=out,
+        return_3d=q.return_3d,
+    )
+
+
+@_run_prequantized_out.register_fake
+def _run_prequantized_out_fake(
+    x_q_values,
+    x_q_scale_rows,
+    x_q_scale_mma,
+    weights,
+    scale_rows_a,
+    scale_rows_b,
+    tiled_a,
+    tiled_b,
+    out,
+    scratch,
+    handle,
+    is_bases=False,
+) -> None:
+    pass
+
+
+def run_prequantized_out(
+    x_q: MXFP8Rows | tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+    weights: Weights,
+    *,
+    out,
+    scratch,
+    plan: Plan,
+):
+    """Write a prepared prequantized WO projection into output with caller-owned scratch.
+
+    ``x_q`` may be either an ``MXFP8Rows`` view bundle or a 3-tuple of contiguous
+    base tensors ``(values_base, scale_rows_base, scale_mma_base)`` matching
+    ``input_storage_shapes(tokens, weights.groups, weights.group_width)``.
+    """
+    operands = [
+        tensor
+        for packed in (weights.wo_a, weights.wo_b)
+        for tensor in (
+            packed.values,
+            packed.scale_mma.view(torch.uint8),
+        )
+    ]
+    scale_rows_a = (
+        None
+        if weights.wo_a.scale_rows is None
+        else weights.wo_a.scale_rows.view(torch.uint8)
+    )
+    scale_rows_b = (
+        None
+        if weights.wo_b.scale_rows is None
+        else weights.wo_b.scale_rows.view(torch.uint8)
+    )
+    if isinstance(x_q, tuple):
+        if len(x_q) != 3:
+            raise ValueError(
+                "prequantized WO base tuple must contain (values_base, scale_rows_base, scale_mma_base)"
+            )
+        x_q_values, x_q_scale_rows, x_q_scale_mma = x_q
+        if x_q_scale_rows.dtype == torch.float8_e8m0fnu:
+            x_q_scale_rows = x_q_scale_rows.view(torch.uint8)
+        if x_q_scale_mma.dtype == torch.float8_e8m0fnu:
+            x_q_scale_mma = x_q_scale_mma.view(torch.uint8)
+        is_bases = True
+    else:
+        x_q_values = x_q.values
+        x_q_scale_rows = (
+            None if x_q.scale_rows is None else x_q.scale_rows.view(torch.uint8)
+        )
+        x_q_scale_mma = x_q.scale_mma.view(torch.uint8)
+        is_bases = False
+    _run_prequantized_out(
+        x_q_values,
+        x_q_scale_rows,
+        x_q_scale_mma,
+        operands,
+        scale_rows_a,
+        scale_rows_b,
+        weights.wo_a.values_tiled,
+        weights.wo_b.values_tiled,
+        out,
+        scratch,
+        plan.handle,
+        is_bases,
+    )
+    return out
+
+
 def bind(plan: Plan, **kwargs) -> Binding:
     """Bind caller-owned WO tensors and scratch to a ready plan."""
     source = kwargs.get("source_tgd")
@@ -341,6 +576,9 @@ __all__ = [
     "run_inv_rope",
     "run_inv_rope_out",
     "run_prequantized",
+    "run_prequantized_out",
+    "input_storage_shapes",
+    "input_rows_from_bases",
     "pack_weights",
     "quantize_input",
     "quantize_input_inv_rope",

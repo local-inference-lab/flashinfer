@@ -121,6 +121,7 @@ def layout_wo_projection(
     group_width: int,
     rank: int,
     hidden: int,
+    include_x_q: bool = True,
 ) -> WOProjectionArenaLayout:
     tokens = max(int(tokens), 1)
     groups = int(groups)
@@ -137,28 +138,33 @@ def layout_wo_projection(
     start = int(offset_bytes)
     cursor = align_up(start, SCRATCH_ALIGN_BYTES)
 
-    x_q_values_offset_bytes = cursor
-    cursor += tokens * group_width * groups * dtype_nbytes(torch.float8_e4m3fn)
-    cursor = align_up(cursor, SCRATCH_ALIGN_BYTES)
+    if include_x_q:
+        x_q_values_offset_bytes = cursor
+        cursor += tokens * group_width * groups * dtype_nbytes(torch.float8_e4m3fn)
+        cursor = align_up(cursor, SCRATCH_ALIGN_BYTES)
 
-    x_q_scale_rows_offset_bytes = cursor
-    cursor += (
-        groups
-        * tokens
-        * (group_width // WO_MXFP8_SCALE_VEC_SIZE)
-        * dtype_nbytes(torch.float8_e8m0fnu)
-    )
-    cursor = align_up(cursor, SCRATCH_ALIGN_BYTES)
-
-    x_q_scale_mma_offset_bytes = cursor
-    cursor += shape_numel(
-        wo_mxfp8_scale_physical_shape(
-            m=tokens,
-            k=group_width,
-            num_groups=groups,
+        x_q_scale_rows_offset_bytes = cursor
+        cursor += (
+            groups
+            * tokens
+            * (group_width // WO_MXFP8_SCALE_VEC_SIZE)
+            * dtype_nbytes(torch.float8_e8m0fnu)
         )
-    ) * dtype_nbytes(torch.uint8)
-    cursor = align_up(cursor, SCRATCH_ALIGN_BYTES)
+        cursor = align_up(cursor, SCRATCH_ALIGN_BYTES)
+
+        x_q_scale_mma_offset_bytes = cursor
+        cursor += shape_numel(
+            wo_mxfp8_scale_physical_shape(
+                m=tokens,
+                k=group_width,
+                num_groups=groups,
+            )
+        ) * dtype_nbytes(torch.uint8)
+        cursor = align_up(cursor, SCRATCH_ALIGN_BYTES)
+    else:
+        x_q_values_offset_bytes = 0
+        x_q_scale_rows_offset_bytes = 0
+        x_q_scale_mma_offset_bytes = 0
 
     tmp_offset_bytes = cursor
     cursor += tokens * rank * groups * dtype_nbytes(torch.bfloat16)

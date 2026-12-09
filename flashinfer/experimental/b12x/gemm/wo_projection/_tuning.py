@@ -71,7 +71,8 @@ def _a16_tc_gemv_eligible(query, device):
         and (
             query.operation == "plain"
             or (
-                query.nope_dim % 16 == 0
+                query.operation == "inv_rope"
+                and query.nope_dim % 16 == 0
                 and query.rope_dim % 16 == 0
                 and query.cos_sin_dtype == "float32"
             )
@@ -129,8 +130,8 @@ def _validate_query(query, device):
         raise ValueError("tiled WO-A requires four packed 1024-by-4096 weight groups")
     if query.wo_b_tiled and (query.hidden, query.groups * query.rank) != (4096, 4096):
         raise ValueError("tiled WO-B requires the packed 4096-by-4096 weight layout")
-    if query.operation not in ("plain", "inv_rope"):
-        raise ValueError("WO operation must be plain or inv_rope")
+    if query.operation not in ("plain", "inv_rope", "prequantized"):
+        raise ValueError("WO operation must be plain, inv_rope, or prequantized")
     if query.operation == "inv_rope" and (
         any(
             type(value) is not int or value <= 0

@@ -106,7 +106,7 @@ class WOProjectionMXFP8Weights:
 
 @dataclass(frozen=True)
 class _WOProjectionScratchViews:
-    x_q: MXFP8Rows
+    x_q: MXFP8Rows | None
     tmp: torch.Tensor
     tmp_q: MXFP8Rows
     output: torch.Tensor
@@ -197,6 +197,7 @@ class _WOProjectionState:
     layout: object
     _scratch_specs: tuple[ScratchBufferSpec, ...]
     config: WoProjectionConfig
+    include_x_q: bool = True
 
     def scratch_specs(self) -> tuple[ScratchBufferSpec, ...]:
         return self._scratch_specs
@@ -214,6 +215,10 @@ class _WOProjectionState:
         return_3d: bool = False,
         expected_m: int | None = None,
     ) -> WOProjectionBinding:
+        if not self.include_x_q:
+            raise ValueError(
+                "prequantized WO scratch plan omits x_q storage and cannot bind raw inputs"
+            )
         tokens = _validate_wo_projection_inputs(source_tgd, weights)
         self._check_live_capacity(tokens=tokens, weights=weights)
         views = self._views_from_scratch(scratch=scratch, tokens=tokens, out=out)
@@ -243,6 +248,10 @@ class _WOProjectionState:
         return_3d: bool = False,
         expected_m: int | None = None,
     ) -> WOProjectionInvRopeBinding:
+        if not self.include_x_q:
+            raise ValueError(
+                "prequantized WO scratch plan omits x_q storage and cannot bind inverse-RoPE inputs"
+            )
         tokens = _validate_wo_projection_inv_rope_inputs(
             o=o,
             weights=weights,
@@ -297,6 +306,7 @@ class _WOProjectionState:
             group_width=group_width,
             rank=rank,
             hidden=hidden,
+            include_x_q=self.include_x_q,
         )
         if int(layout.nbytes) > int(self.layout.nbytes):
             raise RuntimeError(
@@ -360,13 +370,17 @@ class _WOProjectionState:
                 scale_mma=scale_mma,
             )
 
-        x_q = mxfp8_rows(
-            values_offset_bytes=layout.x_q_values_offset_bytes,
-            scale_rows_offset_bytes=layout.x_q_scale_rows_offset_bytes,
-            scale_mma_offset_bytes=layout.x_q_scale_mma_offset_bytes,
-            m=tokens,
-            k=group_width,
-            num_groups=groups,
+        x_q = (
+            mxfp8_rows(
+                values_offset_bytes=layout.x_q_values_offset_bytes,
+                scale_rows_offset_bytes=layout.x_q_scale_rows_offset_bytes,
+                scale_mma_offset_bytes=layout.x_q_scale_mma_offset_bytes,
+                m=tokens,
+                k=group_width,
+                num_groups=groups,
+            )
+            if self.include_x_q
+            else None
         )
         tmp, _ = _materialize_arena_strided_view(
             scratch_storage,
@@ -790,6 +804,8 @@ class _WOQuantizers:
     fast_b16_scale: bool
 
     def quantize_a(self, source_tgd: torch.Tensor, out: MXFP8Rows) -> None:
+        if self.grouped is None:
+            raise ValueError("prequantized WO plan does not compile quantize_a")
         chunks = self.a_chunks
         self.grouped[
             (
@@ -967,25 +983,27 @@ def compile_wo_quantizers(query_payload, ordinal: int) -> _WOQuantizers:
         else _quantize_attention_inv_rope_to_tdg_kernel
     )
     with torch.cuda.device(ordinal):
-        grouped = grouped_kernel.warmup(
-            source_dtype,
-            torch.float8_e4m3fn,
-            torch.uint8,
-            torch.uint8,
-            tokens,
-            groups,
-            group_width,
-            groups * group_width,
-            group_width,
-            1,
-            group_width,
-            1,
-            0 if groups == 1 else tokens * group_width,
-            *scale_strides,
-            CHUNKS_PER_PROGRAM=chunks,
-            num_warps=8 if chunks >= 32 else 4,
-            grid=(tokens, groups, group_width // 32 // chunks),
-        )
+        grouped = None
+        if operation != "prequantized":
+            grouped = grouped_kernel.warmup(
+                source_dtype,
+                torch.float8_e4m3fn,
+                torch.uint8,
+                torch.uint8,
+                tokens,
+                groups,
+                group_width,
+                groups * group_width,
+                group_width,
+                1,
+                group_width,
+                1,
+                0 if groups == 1 else tokens * group_width,
+                *scale_strides,
+                CHUNKS_PER_PROGRAM=chunks,
+                num_warps=8 if chunks >= 32 else 4,
+                grid=(tokens, groups, group_width // 32 // chunks),
+            )
         group_major_width = int(query["rank"]) * groups
         b_chunks = _wo_quant_chunks_per_program(group_major_width, maximum=maximum)
         group_major_scale = _wo_mxfp8_scale_physical_shape(
@@ -2766,6 +2784,7 @@ def _materialize_wo_projection_scratch(
     caps: WOProjectionScratchCaps,
     *,
     config: WoProjectionConfig,
+    include_x_q: bool = True,
 ) -> _WOProjectionState:
     if not isinstance(caps, WOProjectionScratchCaps):
         raise TypeError("caps must be WOProjectionScratchCaps")
@@ -2778,6 +2797,7 @@ def _materialize_wo_projection_scratch(
         group_width=caps.group_width,
         rank=caps.rank,
         hidden=caps.hidden,
+        include_x_q=include_x_q,
     )
     return _WOProjectionState(
         caps=caps,
@@ -2790,6 +2810,7 @@ def _materialize_wo_projection_scratch(
             ),
         ),
         config=config,
+        include_x_q=include_x_q,
     )
 
 
