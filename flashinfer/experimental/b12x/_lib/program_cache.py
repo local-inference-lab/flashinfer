@@ -542,6 +542,63 @@ def evict_unretained(keep):
     return removed + evict_unretained_triton(keep)
 
 
+def _cache_containers():
+    """Yield (entries, mirrors, lock, key_cache) of every process-wide program cache."""
+    from .compile_plan import triton_kernel_caches
+
+    for cache in tuple(_CACHES):
+        yield cache._values, (), cache._lock, None
+    for cache, mirrors, lock in _MAPPING_CACHES:
+        yield cache, mirrors, lock, None
+    for kernel_cache, key_cache in triton_kernel_caches():
+        yield kernel_cache, (), None, key_cache
+
+
+def program_cache_snapshot():
+    """Record the keys currently held by every process-wide program cache."""
+    snapshot = {}
+    for entries, _, lock, _ in _cache_containers():
+        with lock if lock is not None else nullcontext():
+            snapshot[id(entries)] = (entries, frozenset(entries))
+    return snapshot
+
+
+def discard_added_programs(snapshot, owned, keep=frozenset()):
+    """Drop cache entries added since ``snapshot`` whose programs belong to ``owned``.
+
+    Entries present at ``snapshot`` or retained by live plans/captured graphs
+    are preserved. Returns the number of dropped entries.
+    """
+    owned = frozenset(owned)
+    keep = frozenset(keep) | retained_program_keys()
+    removed = 0
+    for entries, mirrors, lock, key_cache in _cache_containers():
+        known = snapshot.get(id(entries))
+        before = known[1] if known is not None and known[0] is entries else frozenset()
+        with lock if lock is not None else nullcontext():
+            added = []
+            for key, value in entries.items():
+                programs = frozenset(program_keys(value))
+                if (
+                    key not in before
+                    and programs
+                    and programs <= owned
+                    and not programs <= keep
+                ):
+                    added.append(key)
+            for key in added:
+                del entries[key]
+                for mirror in mirrors:
+                    mirror.pop(key, None)
+            if key_cache is not None and added:
+                dropped = set(added)
+                for key, value in tuple(key_cache.items()):
+                    if value in dropped:
+                        del key_cache[key]
+        removed += len(added)
+    return removed
+
+
 def _check(result):
     error, *values = result
     if int(error):

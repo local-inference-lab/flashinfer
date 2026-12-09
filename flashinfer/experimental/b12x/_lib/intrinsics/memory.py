@@ -82,6 +82,26 @@ def store_shared_remote(
 
 
 @dsl_user_op
+def store_shared_u32_complete(
+    val: Uint32, smem_addr: Int32, mbar_ptr: cute.Pointer, *, loc=None, ip=None
+) -> None:
+    """Store one shared word and complete four pipeline transaction bytes."""
+    llvm.inline_asm(
+        None,
+        [
+            smem_addr.ir_value(loc=loc, ip=ip),
+            val.ir_value(loc=loc, ip=ip),
+            shared_ptr_to_u32(mbar_ptr, loc=loc, ip=ip).ir_value(loc=loc, ip=ip),
+        ],
+        "st.async.shared::cluster.mbarrier::complete_tx::bytes.b32 [$0], $1, [$2];",
+        "r,r,r",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+    )
+
+
+@dsl_user_op
 def elem_pointer(x: cute.Tensor, coord, *, loc=None, ip=None) -> cute.Pointer:
     """Get pointer to element at coordinate in tensor."""
     return x.iterator + cute.crd2idx(coord, x.layout, loc=loc, ip=ip)
@@ -1424,7 +1444,8 @@ def ld_shared_u16_zx(smem_addr: Int32, *, loc=None, ip=None) -> Uint32:
             [Int32(smem_addr).ir_value(loc=loc, ip=ip)],
             "ld.shared.u16 $0, [$1];",
             "=r,r",
-            has_side_effects=False,
+            # Ordered against barriers, proxy fences, and pipelined slot reuse.
+            has_side_effects=True,
             is_align_stack=False,
             asm_dialect=llvm.AsmDialect.AD_ATT,
             loc=loc,
@@ -1757,4 +1778,74 @@ def elem_offset_4d_i64(tensor: cute.Tensor, i0, i1, i2, i3) -> Int64:
         + Int64(i1) * Int64(tensor.stride[1])
         + Int64(i2) * Int64(tensor.stride[2])
         + Int64(i3) * Int64(tensor.stride[3])
+    )
+
+
+@dsl_user_op
+def ld_global_nc_noalloc_evict_first_v4_u32(
+    base_ptr: Int64, cache_policy: Uint64, *, loc=None, ip=None
+) -> Tuple[Uint32, Uint32, Uint32, Uint32]:
+    """Load 128 bits via the read-only path with L1::no_allocate and L2 cache policy."""
+    res = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32(), T.i32(), T.i32(), T.i32()]),
+        [
+            Int64(base_ptr).ir_value(loc=loc, ip=ip),
+            Uint64(cache_policy).ir_value(loc=loc, ip=ip),
+        ],
+        "ld.global.nc.L1::no_allocate.L2::cache_hint.v4.u32 {$0, $1, $2, $3}, [$4], $5;",
+        "=r,=r,=r,=r,l,l",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return (
+        Uint32(llvm.extractvalue(T.i32(), res, [0], loc=loc, ip=ip)),
+        Uint32(llvm.extractvalue(T.i32(), res, [1], loc=loc, ip=ip)),
+        Uint32(llvm.extractvalue(T.i32(), res, [2], loc=loc, ip=ip)),
+        Uint32(llvm.extractvalue(T.i32(), res, [3], loc=loc, ip=ip)),
+    )
+
+
+@dsl_user_op
+def ld_global_nc_noalloc_evict_first_v8_b32(
+    base_ptr: Int64, *, loc=None, ip=None
+) -> Tuple[Uint32, Uint32, Uint32, Uint32, Uint32, Uint32, Uint32, Uint32]:
+    """Load 256 bits via the read-only path with L1::no_allocate and L2::evict_first."""
+    res = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32()] * 8),
+        [Int64(base_ptr).ir_value(loc=loc, ip=ip)],
+        "ld.global.nc.L1::no_allocate.L2::evict_first.v8.b32 {$0, $1, $2, $3, $4, $5, $6, $7}, [$8];",
+        "=r,=r,=r,=r,=r,=r,=r,=r,l",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return tuple(
+        Uint32(llvm.extractvalue(T.i32(), res, [i], loc=loc, ip=ip)) for i in range(8)
+    )
+
+
+@dsl_user_op
+def cp_async4_shared_global_pred_l2_256b(
+    smem_addr: Int32, gmem_addr: Int64, pred: Int32, *, loc=None, ip=None
+):
+    """Predicated 16-byte `cp.async.cg.shared.global.L2::256B` copy."""
+    llvm.inline_asm(
+        None,
+        [
+            Int32(pred).ir_value(loc=loc, ip=ip),
+            Int32(smem_addr).ir_value(loc=loc, ip=ip),
+            Int64(gmem_addr).ir_value(loc=loc, ip=ip),
+        ],
+        "{ .reg .pred p; setp.ne.b32 p, $0, 0; @p cp.async.cg.shared.global.L2::256B [$1], [$2], 16; }",
+        "r,r,l",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
     )

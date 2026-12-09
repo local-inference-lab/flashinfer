@@ -661,13 +661,53 @@ def cvt_fp32x2_to_e2m1x2(v0: Float32, v1: Float32, *, loc=None, ip=None) -> Uint
     )
 
 
+@dsl_user_op
+def quotient_fixup_f32(
+    v: Float32, d: Float32, inv_d: Float32, *, loc=None, ip=None
+) -> Float32:
+    """Compute v / d from the reciprocal product plus one FMA residual correction.
+
+    ``v * inv_d`` alone can miss an exact quotient (such as an E2M1 midpoint
+    like 5.0) by one ULP. The residual ``v - q * d`` is exact in one FMA, so
+    ``q + r * inv_d`` lands on exact quotients before round-to-nearest-even.
+    """
+    return Float32(
+        llvm.inline_asm(
+            T.f32(),
+            [
+                Float32(v).ir_value(loc=loc, ip=ip),
+                Float32(d).ir_value(loc=loc, ip=ip),
+                Float32(inv_d).ir_value(loc=loc, ip=ip),
+            ],
+            """
+            {
+                .reg .f32 q, nq, r;
+                mul.rn.f32 q, $1, $3;
+                neg.f32 nq, q;
+                fma.rn.f32 r, nq, $2, $1;
+                fma.rn.f32 $0, r, $3, q;
+            }
+            """,
+            "=f,f,f,f",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
 @cute.jit
 def quant_dequant_2(
     v0: Float32, v1: Float32, sf_f32: Float32, eff_scale: Float32
 ) -> Tuple[Float32, Float32]:
-    """Quantize-dequantize pair roundtrip through FP4."""
+    """Quantize-dequantize pair roundtrip through FP4 with exact midpoint ties."""
     inv_scale = Float32(1.0) / eff_scale
-    fp4_byte = cvt_fp32x2_to_e2m1x2(v0 * inv_scale, v1 * inv_scale)
+    fp4_byte = cvt_fp32x2_to_e2m1x2(
+        quotient_fixup_f32(v0, eff_scale, inv_scale),
+        quotient_fixup_f32(v1, eff_scale, inv_scale),
+    )
     h2 = fp4_decode_2(fp4_byte)
     f0, f1 = f16x2_to_f32x2(h2)
     return f0 * sf_f32, f1 * sf_f32
@@ -676,6 +716,26 @@ def quant_dequant_2(
 # =============================================================================
 # Pack Intrinsics
 # =============================================================================
+
+
+@dsl_user_op
+def round_satfinite_bf16_f32(value: Float32, *, loc=None, ip=None) -> Float32:
+    """Round a weighted contribution exactly as the BF16 scatter does."""
+    return Float32(
+        llvm.inline_asm(
+            T.f32(),
+            [Float32(value).ir_value(loc=loc, ip=ip)],
+            "{ .reg .b32 p; .reg .b16 lo, hi; "
+            "cvt.rn.satfinite.bf16x2.f32 p, $1, $1; "
+            "mov.b32 {lo, hi}, p; cvt.f32.bf16 $0, lo; }",
+            "=f,f",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
 
 
 @dsl_user_op
