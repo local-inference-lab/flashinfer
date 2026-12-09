@@ -12,6 +12,7 @@ from b12x._lib.compile_plan import attach_programs, load_programs
 from b12x._lib.compile_pool import CompileJob
 from b12x._lib.compiler import KernelCompileSpec, run_compiled
 from b12x._lib.compiler import compile as b12x_compile
+from b12x._lib.device_constants import allocate_constant
 from b12x._lib.program_cache import program_cache
 from b12x._lib.utils.device import current_cuda_stream
 from b12x.preparation import FrozenMapping, MemoryRequirements, Plan
@@ -469,13 +470,17 @@ def make_plan(caps, *, invocation=None, override=None) -> Plan:
             device=dev,
             programs=programs,
             dummy_part=make_dummy_part(query.num_q_heads, query.head_dim, dev),
-            dummy_staged=torch.zeros(
+            dummy_staged=allocate_constant(
                 (1, 1, query.num_kv_heads, query.head_dim),
                 dtype=torch.uint8,
                 device=dev,
-            ),
-            dummy_page_table=torch.zeros((1, 1), dtype=torch.int32, device=dev),
-            dummy_state_rows=torch.zeros((1,), dtype=torch.int64, device=dev),
+            ).zero_(),
+            dummy_page_table=allocate_constant(
+                (1, 1), dtype=torch.int32, device=dev
+            ).zero_(),
+            dummy_state_rows=allocate_constant(
+                (1,), dtype=torch.int64, device=dev
+            ).zero_(),
         )
         return attach_programs(state, *programs.values())
 

@@ -673,9 +673,9 @@ def test_device_constants_allocator_hook_keeps_transient_mempool_clean():
         # Transient pool must contain zero pinned active blocks.
         active_transient = [
             blk
-            for seg in torch.cuda.memory_snapshot(
-                transient_pool.id, include_traces=False
-            )
+            for seg in torch.cuda.memory_snapshot(include_traces=False)
+            if seg["device"] == device.index
+            and tuple(seg["segment_pool_id"]) == tuple(transient_pool.id)
             for blk in seg["blocks"]
             if blk["state"] != "inactive"
         ]
@@ -798,3 +798,402 @@ def test_csf_decoder_prepare_routes_active_table_through_persistent_allocator(
     )
     assert fallback_nv.active.shape == (16,) and fallback_nv.active.dtype == torch.int32
     assert fallback_mx.active.shape == (12,) and fallback_mx.active.dtype == torch.int32
+
+
+# Plan._materialize functions allowed to allocate mutable owned workspaces (not immutable constants).
+_ALLOWED_MATERIALIZE_MUTABLE_SCRATCH = frozenset(
+    {
+        ("gemm/_preparation.py", "materialize"),
+        ("gemm/bf16_vocab_projection/_preparation.py", "materialize"),
+        ("gemm/blockscaled/_preparation.py", "materialize"),
+        ("gemm/trellis_linear/_preparation.py", "materialize"),
+        ("quantization/mxfp6/_preparation.py", "materialize"),
+    }
+)
+
+
+def _find_raw_device_allocations_in_plan_materialize(
+    tree: ast.AST, label: str
+) -> list[str]:
+    """Find raw non-CPU tensor allocations inside Plan._materialize callbacks and constant helpers."""
+    materialize_names: set[str] = {"make_dummy_part"}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call):
+            callee = node.func
+            is_plan = (isinstance(callee, ast.Name) and callee.id == "Plan") or (
+                isinstance(callee, ast.Attribute) and callee.attr == "Plan"
+            )
+            if is_plan:
+                for kw in node.keywords:
+                    if kw.arg == "_materialize" and isinstance(kw.value, ast.Name):
+                        materialize_names.add(kw.value.id)
+    if label == "sequence/ple_hash/geometry.py":
+        materialize_names.add("materialize")
+
+    violations: list[str] = []
+    for node in ast.walk(tree):
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        if node.name not in materialize_names:
+            continue
+        if (label, node.name) in _ALLOWED_MATERIALIZE_MUTABLE_SCRATCH:
+            continue
+        for sub in ast.walk(node):
+            if not isinstance(sub, ast.Call):
+                continue
+            detail = _call_allocates_non_cpu_tensor(sub)
+            if detail is not None:
+                violations.append(f"{label}:{sub.lineno} ({node.name}): {detail}")
+    return violations
+
+
+def test_b12x_plan_materialize_has_no_raw_device_constant_allocations():
+    """Plan._materialize callbacks must route constants through b12x._lib.device_constants."""
+    violations: list[str] = []
+    checked = 0
+    for path in sorted(B12X_ROOT.rglob("*.py")):
+        checked += 1
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        violations.extend(
+            _find_raw_device_allocations_in_plan_materialize(
+                tree, str(path.relative_to(B12X_ROOT))
+            )
+        )
+    assert checked > 100
+    assert violations == [], (
+        "Plan._materialize() raw CUDA allocations bypass persistent_constant_allocator "
+        "and pin transient MemPool segments:\n" + "\n".join(violations)
+    )
+
+
+def test_b12x_plan_materialize_routes_constants_through_persistent_allocator(
+    monkeypatch,
+):
+    """Materializing plans routes constant tensors through persistent_constant_allocator."""
+    from types import SimpleNamespace
+
+    from b12x._lib import device_constants
+    from b12x.attention._shared import _relative_prep
+    from b12x.attention.paged_decode import _preparation as paged_decode_prep
+    from b12x.attention.paged_kv_write import _preparation as paged_kv_write_prep
+    from b12x.attention.relative_decode import _preparation as relative_decode_prep
+    from b12x.comm.pcie import _gather_preparation as pcie_gather_prep
+    from b12x.moe.situ_moe import _preparation as situ_moe_prep
+    from b12x.preparation import FrozenMapping
+    from b12x.preparation.types import _plan_scope
+    from b12x.sequence.engram import _preparation as engram_prep
+    from b12x.sequence.kda_prefill import _impl as kda_impl, _segment as kda_segment
+    from b12x.sequence.ple_hash import geometry as ple_geometry
+
+    device = torch.device("cuda", 0) if torch.cuda.is_available() else torch.device("cpu")
+    detected = SimpleNamespace(
+        ordinal=0 if device.type == "cuda" else 0,
+        identity=SimpleNamespace(sm_count=128, compute_capability=(12, 0)),
+    )
+
+    if device.type == "cuda":
+        persistent_pool = torch.cuda.MemPool()
+        transient_pool = torch.cuda.MemPool()
+    else:
+        persistent_pool = None
+        transient_pool = None
+
+    allocated_ptrs: set[int] = set()
+    allocated_tensors: list[torch.Tensor] = []
+
+    def persistent_alloc(shape, *, dtype, device):
+        if persistent_pool is not None and torch.device(device).type == "cuda":
+            with torch.cuda.use_mem_pool(persistent_pool, device=device):
+                t = torch.empty(shape, dtype=dtype, device=device)
+        else:
+            t = torch.empty(shape, dtype=dtype, device=device)
+        allocated_ptrs.add(t.data_ptr())
+        allocated_tensors.append(t)
+        return t
+
+    # Stub kernel compilation/loading so materialize() runs without compiling CUDA kernels.
+    from b12x.comm.pcie import _runtime_gather_cute
+
+    monkeypatch.setattr(
+        _runtime_gather_cute, "compile_selected_gather", lambda *a, **k: "p"
+    )
+    monkeypatch.setattr(pcie_gather_prep, "load_programs", lambda p: p)
+    monkeypatch.setattr(kda_segment, "compile_segment", lambda *a, **k: ("p",))
+    monkeypatch.setattr(engram_prep, "compile_engram", lambda *a, **k: "p")
+    monkeypatch.setattr(paged_decode_prep, "compile_paged_decode", lambda *a, **k: {})
+    monkeypatch.setattr(paged_decode_prep, "load_programs", lambda p: p)
+    monkeypatch.setattr(paged_kv_write_prep, "compile_writer", lambda *a, **k: "p")
+    monkeypatch.setattr(paged_kv_write_prep, "load_programs", lambda p: p)
+    monkeypatch.setattr(
+        relative_decode_prep, "compile_relative_decode", lambda *a, **k: {}
+    )
+    monkeypatch.setattr(relative_decode_prep, "load_programs", lambda p: p)
+    monkeypatch.setattr(situ_moe_prep, "compile_situ_moe", lambda *a, **k: {})
+    monkeypatch.setattr(situ_moe_prep, "load_programs", lambda p: p)
+    monkeypatch.setattr(
+        paged_decode_prep, "attach_programs", lambda state, *a, **k: state
+    )
+    monkeypatch.setattr(
+        paged_kv_write_prep, "attach_programs", lambda state, *a, **k: state
+    )
+    monkeypatch.setattr(
+        relative_decode_prep, "attach_programs", lambda state, *a, **k: state
+    )
+    monkeypatch.setattr(situ_moe_prep, "attach_programs", lambda state, *a, **k: state)
+
+    from contextlib import nullcontext
+
+    transient_cm = (
+        torch.cuda.use_mem_pool(transient_pool, device=device)
+        if transient_pool is not None
+        else nullcontext()
+    )
+
+    with device_constants.persistent_constant_allocator(persistent_alloc):
+        with transient_cm:
+            # 1. PCIe selected gather.
+            from b12x.comm.pcie import _preparation as pcie_prep
+
+            from .test_static_gather import native_query as gather_query
+
+            base_query, runtime = gather_query()
+            runtime.device = device
+            selected_query = pcie_prep._selected_gather_query(
+                base_query, "selected_ring", (128,)
+            )
+            gather_plan = pcie_gather_prep.plan(
+                selected_query,
+                runtime=runtime,
+                invocation=FrozenMapping(),
+                override=None,
+            )
+            gather_cfg = gather_plan.contract.default_config(
+                selected_query, detected.identity
+            )
+            with _plan_scope(gather_plan):
+                gather_mem_before = gather_plan._memory_requirements(
+                    gather_cfg, detected
+                )
+            sel_entry = next(
+                e
+                for e in gather_mem_before.persistent
+                if e.key[0] == "pcie-gather-selector"
+            )
+            assert sel_entry.required_nbytes == 4 and sel_entry.resident_nbytes == 0
+            gather_state = gather_plan._materialize(
+                SimpleNamespace(config=gather_cfg), detected
+            )
+            assert gather_state.selector.data_ptr() in allocated_ptrs
+
+            # 2. Relative prep helper (shared by relative_decode and relative_prefill).
+            o_part, lse_part = _relative_prep.make_dummy_part(4, 64, device)
+            assert o_part.data_ptr() in allocated_ptrs
+            assert lse_part.data_ptr() in allocated_ptrs
+
+            # 3. PLE geometry materialization.
+            geom = ple_geometry.Geometry(
+                prime_sizes=(7, 11),
+                table_offsets=(0, 7),
+                multipliers=(3, 5),
+                table_vocab_size=256,
+                padded_vocab_size=256,
+            )
+            owner = object.__new__(ple_geometry._GeometryInputs)
+            owner.caps = SimpleNamespace()
+            owner.geometry = geom
+            owner.sources = (None, None, None)
+            owner.key = ("ple-test",)
+            owner._storage = None
+            owner._validated = True
+            ple_tensors = owner.materialize(device)
+            for tensor in (
+                ple_tensors.prime_sizes,
+                ple_tensors.table_offsets,
+                ple_tensors.multipliers,
+            ):
+                assert tensor.data_ptr() in allocated_ptrs
+
+            # 4. CUDA-only Plan._materialize checks.
+            if device.type == "cuda":
+                from b12x.attention.paged_decode import Caps as PagedDecodeCaps
+                from b12x.attention.paged_kv_write import Caps as PagedKVWriteCaps
+                from b12x.attention.relative_decode import Caps as RelDecodeCaps
+                from b12x.moe.situ_moe import Caps as SituCaps
+
+                # KDA segment prefill.
+                kda_caps = kda_impl.Caps(
+                    device=device,
+                    max_tokens=128,
+                    max_seqs=4,
+                    max_state_slots=32,
+                    heads=4,
+                    head_dim=128,
+                    null_state_index=0,
+                )
+                kda_plan = kda_segment.segment_plan(kda_caps, invocation={})
+                kda_cfg = kda_plan.contract.default_config(
+                    kda_plan.query, detected.identity
+                )
+                with _plan_scope(kda_plan):
+                    kda_mem_before = kda_plan._memory_requirements(kda_cfg, detected)
+                assert len(kda_mem_before.persistent) == 1
+                assert kda_mem_before.persistent[0].required_nbytes > 0
+                assert kda_mem_before.persistent[0].resident_nbytes == 0
+                kda_state = kda_plan._materialize(
+                    SimpleNamespace(config=kda_cfg), detected
+                )
+                for tensor in (
+                    kda_state.zero_indices,
+                    kda_state.identity_indices,
+                    kda_state.transfer_indices,
+                    kda_state.local_indices,
+                    kda_state.output_indices,
+                    kda_state.no_checkpoint_indices,
+                    kda_state.no_checkpoint_offsets,
+                ):
+                    assert tensor.data_ptr() in allocated_ptrs
+                assert kda_state.zero_indices.tolist() == [0, 0, 0, 0]
+                assert kda_state.identity_indices.tolist() == [1, 1, 1, 1]
+                assert kda_state.transfer_indices.tolist() == [2, 3, 4, 5]
+                assert kda_state.local_indices.tolist() == [6, 7, 8, 9]
+                assert kda_state.output_indices.tolist() == [10, 11, 12, 13]
+
+                # Engram hash geometry materialization.
+                engram_geom = engram_prep.build_geometry(
+                    layer_ids=(1,), base_table_size=101, compressed_vocab_size=8
+                )
+                engram_caps = engram_prep.Caps(
+                    max_tokens=16,
+                    max_seqs=4,
+                    max_requests=4,
+                    vocab_size=8,
+                    layer_id=1,
+                    tp_size=1,
+                    tp_rank=0,
+                    device=device,
+                )
+                engram_plan = engram_prep.make_plan(
+                    engram_caps,
+                    token_map=tuple(range(8)),
+                    geometry=engram_geom,
+                    invocation=FrozenMapping({"operation": "hash"}),
+                )
+                engram_cfg = engram_plan.contract.default_config(
+                    engram_plan.query, detected.identity
+                )
+                with _plan_scope(engram_plan):
+                    engram_state = engram_plan._materialize(
+                        SimpleNamespace(config=engram_cfg), detected
+                    )
+                for tensor in (
+                    engram_state.token_map,
+                    engram_state.multipliers,
+                    engram_state.primes,
+                    engram_state.offsets,
+                ):
+                    assert tensor.data_ptr() in allocated_ptrs
+
+                pd_plan = paged_decode_prep.make_plan(
+                    PagedDecodeCaps(
+                        device=device,
+                        num_q_heads=4,
+                        num_kv_heads=2,
+                        head_dim_qk=128,
+                        head_dim_vo=128,
+                        page_size=64,
+                        max_batch=4,
+                        kv_dtype=torch.bfloat16,
+                    )
+                )
+                pd_cfg = pd_plan.contract.default_config(
+                    pd_plan.query, detected.identity
+                )
+                pd_state = pd_plan._materialize(
+                    SimpleNamespace(config=pd_cfg), detected
+                )
+                for tensor in (
+                    *pd_state.dummy_part,
+                    pd_state.dummy_sinks,
+                    pd_state.dummy_descale,
+                ):
+                    assert tensor.data_ptr() in allocated_ptrs
+
+                pkw_plan = paged_kv_write_prep.make_plan(
+                    PagedKVWriteCaps(
+                        device=device,
+                        num_kv_heads=2,
+                        head_dim_k=128,
+                        head_dim_v=128,
+                        page_size=64,
+                        kv_dtype=torch.bfloat16,
+                    )
+                )
+                pkw_cfg = pkw_plan.contract.default_config(
+                    pkw_plan.query, detected.identity
+                )
+                pkw_state = pkw_plan._materialize(
+                    SimpleNamespace(config=pkw_cfg), detected
+                )
+                assert pkw_state.dummy_scale.data_ptr() in allocated_ptrs
+
+                rd_plan = relative_decode_prep.make_plan(
+                    RelDecodeCaps(
+                        device=device,
+                        num_q_heads=4,
+                        num_kv_heads=2,
+                        head_dim=128,
+                        is_window=False,
+                        commit_ring=False,
+                        page_or_window=64,
+                        window_left=-1,
+                        rel_extent=64,
+                        max_batch=4,
+                    )
+                )
+                rd_cfg = rd_plan.contract.default_config(
+                    rd_plan.query, detected.identity
+                )
+                rd_state = rd_plan._materialize(
+                    SimpleNamespace(config=rd_cfg), detected
+                )
+                for tensor in (
+                    *rd_state.dummy_part,
+                    rd_state.dummy_staged,
+                    rd_state.dummy_page_table,
+                    rd_state.dummy_state_rows,
+                ):
+                    assert tensor.data_ptr() in allocated_ptrs
+
+                sm_plan = situ_moe_prep.make_plan(
+                    SituCaps(
+                        device=device,
+                        weight_format="mxfp8",
+                        hidden=128,
+                        intermediate=128,
+                        num_experts=8,
+                        top_k=2,
+                        max_tokens=16,
+                    )
+                )
+                sm_cfg = sm_plan.contract.default_config(
+                    sm_plan.query, detected.identity
+                )
+                sm_state = sm_plan._materialize(
+                    SimpleNamespace(config=sm_cfg), detected
+                )
+                assert sm_state.dummy_u32.data_ptr() in allocated_ptrs
+                assert sm_state.dummy_i32.data_ptr() in allocated_ptrs
+
+        if transient_pool is not None:
+            torch.cuda.synchronize(device)
+            active_transient = [
+                blk
+                for seg in torch.cuda.memory_snapshot(include_traces=False)
+                if seg["device"] == device.index
+                and tuple(seg["segment_pool_id"]) == tuple(transient_pool.id)
+                for blk in seg["blocks"]
+                if blk["state"] != "inactive"
+            ]
+            assert active_transient == []
+            del transient_pool
+            torch.cuda.empty_cache()

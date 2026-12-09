@@ -7,6 +7,7 @@ from dataclasses import dataclass
 import torch
 
 from b12x._lib.compile_pool import CompileJob
+from b12x._lib.device_constants import copy_to_device_constant
 from b12x._lib.program_cache import program_cache
 from b12x._lib.scratch import scratch_buffer_spec
 from b12x._lib.scratch_layout import SCRATCH_ALIGN_BYTES, align_up
@@ -237,15 +238,20 @@ def make_plan(
         spec = memory(selection.config, None).scratch
         geometry_tensors = (
             (
-                torch.tensor(token_map, dtype=torch.int64, device=caps.device),
-                torch.tensor(
-                    geometry.multipliers[index], dtype=torch.int64, device=caps.device
+                copy_to_device_constant(
+                    torch.tensor(token_map, dtype=torch.int64), caps.device
                 ),
-                torch.tensor(
-                    geometry.primes[index], dtype=torch.int64, device=caps.device
+                copy_to_device_constant(
+                    torch.tensor(geometry.multipliers[index], dtype=torch.int64),
+                    caps.device,
                 ),
-                torch.tensor(
-                    geometry.offsets[index], dtype=torch.int64, device=caps.device
+                copy_to_device_constant(
+                    torch.tensor(geometry.primes[index], dtype=torch.int64),
+                    caps.device,
+                ),
+                copy_to_device_constant(
+                    torch.tensor(geometry.offsets[index], dtype=torch.int64),
+                    caps.device,
                 ),
             )
             if operation == "hash"

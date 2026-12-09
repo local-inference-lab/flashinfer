@@ -26,6 +26,7 @@ import torch
 from cutlass.base_dsl.compiler import OptLevel
 from cutlass.cute.runtime import make_ptr
 from safetensors import safe_open
+from b12x._lib.device_constants import allocate_constant, copy_to_device_constant
 from .launch import P8LaunchConfig
 from .plan import (
     P8ProgramSpec,
@@ -1185,10 +1186,8 @@ class P8NativeTPMoE:
                 )
             self.w13_stream = self._validate_external_stream_pool(external_stream_pool)
             self.w2_stream = self.w13_stream
-            self.expert_rate = (
-                expert_rate_u8.detach()
-                .to(device=self.device, dtype=torch.int32)
-                .contiguous()
+            self.expert_rate = copy_to_device_constant(
+                expert_rate_u8.detach().to(dtype=torch.int32), self.device
             )
             # Dynamic 16-byte-aligned 64-bit uint32-word offset tables (multiples
             # of 4 uint32 words, required by 16-byte cp.async.cg loads) updated
@@ -1220,11 +1219,11 @@ class P8NativeTPMoE:
             )
             self.w13_stream = w13_cpu.to(device=self.device).reshape(-1).contiguous()
             self.w2_stream = w2_cpu.to(device=self.device).reshape(-1).contiguous()
-            self.expert_rate = rates_cpu.to(self.device)
-            self.w13_expert_base = w13_base_cpu.to(self.device)
-            self.w2_expert_base = w2_base_cpu.to(self.device)
-            self.w13_expert_base_upload = (
-                self.w13_expert_base.transpose(0, 1).reshape(-1).contiguous()
+            self.expert_rate = copy_to_device_constant(rates_cpu, self.device)
+            self.w13_expert_base = copy_to_device_constant(w13_base_cpu, self.device)
+            self.w2_expert_base = copy_to_device_constant(w2_base_cpu, self.device)
+            self.w13_expert_base_upload = copy_to_device_constant(
+                w13_base_cpu.transpose(0, 1).reshape(-1), self.device
             )
         else:
             w13_stream_storage = w13.to(device=self.device).contiguous()
@@ -1232,29 +1231,26 @@ class P8NativeTPMoE:
             self.w13_stream = w13_stream_storage.view(torch.int32).reshape(-1)
             self.w2_stream = w2_stream_storage.view(torch.int32).reshape(-1)
             uniform_name = f"k{self.trellis_bits}"
-            self.expert_rate = torch.full(
+            self.expert_rate = allocate_constant(
                 (experts,),
-                RATE_CODE[uniform_name],
                 dtype=torch.int32,
                 device=self.device,
-            )
+            ).fill_(RATE_CODE[uniform_name])
             uniform_tile = RATE_TILE_U32[uniform_name]
             w13_half_expert = (hidden // 16) * (intermediate // 16) * uniform_tile
             w13_half = experts * w13_half_expert
-            self.w13_expert_base = torch.empty(
-                (2, experts), dtype=torch.int64, device=self.device
+            w13_base_cpu = torch.empty((2, experts), dtype=torch.int64)
+            w13_base_cpu[0] = torch.arange(experts, dtype=torch.int64) * w13_half_expert
+            w13_base_cpu[1] = w13_base_cpu[0] + w13_half
+            self.w13_expert_base = copy_to_device_constant(w13_base_cpu, self.device)
+            self.w13_expert_base_upload = copy_to_device_constant(
+                w13_base_cpu.transpose(0, 1).reshape(-1), self.device
             )
-            self.w13_expert_base[0] = (
-                torch.arange(experts, device=self.device, dtype=torch.int64)
-                * w13_half_expert
+            self.w2_expert_base = copy_to_device_constant(
+                torch.arange(experts, dtype=torch.int64)
+                * ((intermediate // 16) * (hidden // 16) * uniform_tile),
+                self.device,
             )
-            self.w13_expert_base[1] = self.w13_expert_base[0] + w13_half
-            self.w13_expert_base_upload = (
-                self.w13_expert_base.transpose(0, 1).reshape(-1).contiguous()
-            )
-            self.w2_expert_base = torch.arange(
-                experts, device=self.device, dtype=torch.int64
-            ) * ((intermediate // 16) * (hidden // 16) * uniform_tile)
         if self.csf_inline_scales:
             assert w13_csf_raw is not None and w2_csf_raw is not None
             self.w13_csf_payload = pack_row_base_csf_to_block_payload(
@@ -1317,16 +1313,24 @@ class P8NativeTPMoE:
         self.w13_dummy, self.w2_dummy = self._build_dummy_descriptors(
             self.w13_stream, self.w2_stream
         )
-        self.sentinel = torch.zeros(1, dtype=torch.uint8, device=self.device)
+        self.sentinel = allocate_constant(
+            (1,), dtype=torch.uint8, device=self.device
+        ).zero_()
         # NPK never dereferences the LUT pointer; one zero byte stands in for it.
-        self.zero_lut = torch.zeros(1, dtype=torch.uint8, device=self.device)
-        self.zero_rotation = torch.zeros(1, dtype=torch.float16, device=self.device)
+        self.zero_lut = allocate_constant(
+            (1,), dtype=torch.uint8, device=self.device
+        ).zero_()
+        self.zero_rotation = allocate_constant(
+            (1,), dtype=torch.float16, device=self.device
+        ).zero_()
         self.scale_component_packed = (
-            self.scale_component.packed.to(device=self.device)
+            copy_to_device_constant(self.scale_component.packed, self.device)
             if self.scale_component is not None
             else self.zero_rotation
         )
-        self.ones = torch.ones(experts, dtype=torch.float32, device=self.device)
+        self.ones = allocate_constant(
+            (experts,), dtype=torch.float32, device=self.device
+        ).fill_(1.0)
         if (
             self.small_m_scheduler
             or self.full_coupled

@@ -17,6 +17,7 @@ from b12x._lib.compile_plan import attach_programs, load_programs
 from b12x._lib.compile_pool import CompileJob
 from b12x._lib.compiler import KernelCompileSpec, run_compiled
 from b12x._lib.compiler import compile as b12x_compile
+from b12x._lib.device_constants import allocate_constant
 from b12x._lib.program_cache import program_cache
 from b12x._lib.scratch import ScratchBufferSpec
 from b12x._lib.utils.device import current_cuda_stream
@@ -550,12 +551,14 @@ def make_plan(caps, *, invocation=None, override=None) -> Plan:
                 else (query.num_q_heads,)
             )
             d_sinks = (
-                torch.zeros(s_shape, dtype=torch.float32, device=dev)
+                allocate_constant(s_shape, dtype=torch.float32, device=dev).zero_()
                 if not query.has_sinks
                 else None
             )
             d_rel_proj = (
-                torch.zeros((1, REL_RANK), dtype=torch.bfloat16, device=dev)
+                allocate_constant(
+                    (1, REL_RANK), dtype=torch.bfloat16, device=dev
+                ).zero_()
                 if not query.has_factored_relative_bias
                 else None
             )
