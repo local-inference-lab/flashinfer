@@ -23,6 +23,9 @@ class MoEMicroKernelRelu2(MoEMicroKernelBackend):
         a8_mx_mode: bool = False,
         scale_format: str = "e4m3_k16",
         e8m0_scale_layout: str = "packed",
+        weight_layout: str = "modelopt",
+        nrv2_rescale_scales: bool = False,
+        _native_packed_m1: bool = False,
     ):
         super().__init__(
             sf_vec_size,
@@ -37,6 +40,9 @@ class MoEMicroKernelRelu2(MoEMicroKernelBackend):
             a8_mx_mode=a8_mx_mode,
             scale_format=scale_format,
             e8m0_scale_layout=e8m0_scale_layout,
+            weight_layout=weight_layout,
+            nrv2_rescale_scales=nrv2_rescale_scales,
+            _native_packed_m1=_native_packed_m1,
         )
 
     @classmethod
@@ -69,6 +75,9 @@ class MoEDynamicKernelRelu2(MoEDynamicKernelBackend):
         swap_ab: bool = False,
         separate_w13_halves: bool = False,
         quant_recipe: str = "nvfp4",
+        nrv2: bool = False,
+        nrv2_rescale_scales: bool = False,
+        fp32_atomic_output: bool = False,
         w4a8_repacked: bool = False,
         w4a8_n64_repacked: bool = False,
         w4a8_n64_tail: bool = False,
@@ -97,6 +106,9 @@ class MoEDynamicKernelRelu2(MoEDynamicKernelBackend):
             swap_ab=swap_ab,
             separate_w13_halves=separate_w13_halves,
             quant_recipe=quant_recipe,
+            nrv2=nrv2,
+            nrv2_rescale_scales=nrv2_rescale_scales,
+            fp32_atomic_output=fp32_atomic_output,
             w4a8_repacked=w4a8_repacked,
             w4a8_n64_repacked=w4a8_n64_repacked,
             w4a8_n64_tail=w4a8_n64_tail,

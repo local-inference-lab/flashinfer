@@ -32,7 +32,12 @@ from ._a16 import (
     pack_mxfp4_weight,
     pack_nvfp4_weight,
 )
-from ._iq2_xs import IQ2XSLinearWeight, pack_iq2_xs_weight
+from ._iq2_xs import (
+    IQ2XSLinearWeight,
+    pack_iq2_xs_weight,
+    pack_nrv2_weight,
+    pack_nrv3_weight,
+)
 
 
 @dataclass(frozen=True)
@@ -500,11 +505,54 @@ def pack_tensor_fp8_linear_weight(
     )
 
 
+def _resolve_prq_recipe(
+    recipe: str | None, group_size: int | None
+) -> tuple[str, int] | None:
+    if recipe in ("nrv2", "prq2"):
+        resolved = 128 if group_size is None else group_size
+        if type(resolved) is not int or resolved not in (16, 32, 64, 128):
+            raise ValueError(
+                f"NRV2 group_size must be one of (16, 32, 64, 128), got {group_size!r}"
+            )
+        return "nrv2", resolved
+    if recipe in ("nrv3", "prq3"):
+        resolved = 128 if group_size is None else group_size
+        if type(resolved) is not int or resolved not in (16, 32, 64, 128):
+            raise ValueError(
+                f"NRV3 group_size must be one of (16, 32, 64, 128), got {group_size!r}"
+            )
+        return "nrv3", resolved
+    if recipe in ("nrv2_g16", "nrv2_g32", "nrv2_g64", "nrv2_g128"):
+        explicit = int(recipe.split("_g")[1])
+        if group_size is not None and (
+            type(group_size) is not int or group_size != explicit
+        ):
+            raise ValueError(
+                f"recipe={recipe!r} conflicts with group_size={group_size!r}"
+            )
+        return "nrv2", explicit
+    if recipe in ("nrv3_g16", "nrv3_g32", "nrv3_g64", "nrv3_g128"):
+        explicit = int(recipe.split("_g")[1])
+        if group_size is not None and (
+            type(group_size) is not int or group_size != explicit
+        ):
+            raise ValueError(
+                f"recipe={recipe!r} conflicts with group_size={group_size!r}"
+            )
+        return "nrv3", explicit
+    if group_size is not None:
+        raise ValueError(
+            "group_size is only supported for NRV2/NRV3 (PRQ2/PRQ3) recipes"
+        )
+    return None
+
+
 def pack_weight(
     weight: torch.Tensor,
     scale: torch.Tensor | None = None,
     *,
     recipe: str | None = None,
+    group_size: int | None = None,
     global_scale: torch.Tensor | None = None,
     global_scale_kind: str = "multiplier",
     activation_global_scale: torch.Tensor | None = None,
@@ -531,10 +579,33 @@ def pack_weight(
     Preparation losslessly rearranges descriptors and metadata for A16 GEMM.
     ``allocate`` can supply newly created output storage as
     ``allocate(shape, dtype=..., device=...)``. Compatible input storage is borrowed.
+
+    ``recipe='nrv2'`` (or ``'prq2'``) takes uint16 seeds ``[N,K/8]`` and signed
+    E4M3 ``scale`` values ``[N,K/G]`` for ``group_size`` G in ``(16, 32, 64, 128)``
+    (default 128). Explicit strings ``'nrv2_g16'``, ``'nrv2_g32'``, ``'nrv2_g64'``
+    select the corresponding group size. K must be divisible by 256.
+
+    ``recipe='nrv3'`` (or ``'prq3'``) takes int32/uint32 packed 12-bit seeds
+    ``[N,3*K/32]`` and signed E4M3 ``scale`` values ``[N,K/G]`` for
+    ``group_size`` G in ``(16, 32, 64, 128)`` (default 128). Explicit strings
+    ``'nrv3_g16'``, ``'nrv3_g32'``, ``'nrv3_g64'``, ``'nrv3_g128'`` select the
+    corresponding group size. K must be divisible by 256.
     """
 
     if activation_global_scale is not None and recipe != "nvfp4":
         raise ValueError("only NVFP4 accepts an activation global scale")
+    prq = _resolve_prq_recipe(recipe, group_size)
+    if prq is not None:
+        family, resolved_group = prq
+        if global_scale is not None or global_scale_kind != "multiplier":
+            raise ValueError(f"{family.upper()} has no global scale")
+        if family == "nrv2":
+            return pack_nrv2_weight(
+                weight, scale, group_size=resolved_group, allocate=allocate
+            )
+        return pack_nrv3_weight(
+            weight, scale, group_size=resolved_group, allocate=allocate
+        )
     if recipe in BLOCK_CODECS:
         if (
             scale is not None

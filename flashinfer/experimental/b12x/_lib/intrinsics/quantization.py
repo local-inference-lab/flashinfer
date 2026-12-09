@@ -16,6 +16,8 @@
 
 from cutlass import Float32
 from cutlass import Int32
+from cutlass.cutlass_dsl import T, dsl_user_op
+from cutlass._mlir.dialects import llvm
 from typing import Tuple
 from cutlass import Uint32
 from cutlass import Uint64
@@ -254,6 +256,150 @@ def quantize_and_pack_16_div_rn(y_f32: cute.Tensor, scale: Float32) -> Uint64:
     packed_lo = cvt_e2m1x8_f32(q[0], q[1], q[2], q[3], q[4], q[5], q[6], q[7])
     packed_hi = cvt_e2m1x8_f32(q[8], q[9], q[10], q[11], q[12], q[13], q[14], q[15])
     return (Uint64(packed_hi) << Uint64(32)) | Uint64(packed_lo)
+
+
+@dsl_user_op
+def _mul_rn_f32(a: Float32, b: Float32, *, loc=None, ip=None) -> Float32:
+    """IEEE round-to-nearest f32 multiply (mul.rn.f32)."""
+    return Float32(
+        llvm.inline_asm(
+            T.f32(),
+            [Float32(a).ir_value(loc=loc, ip=ip), Float32(b).ir_value(loc=loc, ip=ip)],
+            "mul.rn.f32 $0, $1, $2;",
+            "=f,f,f",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@cute.jit
+def nrv2_fp4_word(seed: Uint32, signed_scale: Uint32) -> Uint32:
+    """Expand one seed and fold its signed scale into eight FP4 sign bits."""
+    word = seed * Uint32(1664525) + Uint32(1013904223)
+    sign = ((signed_scale >> Uint32(7)) & Uint32(1)) * Uint32(0x88888888)
+    return word ^ sign
+
+
+# (MUL, ADD) constants for 64-bit PRQ1 LCG expanders.
+NRV1_LCG64 = {
+    "lcg64": (16645251664525, 10139042231013904223),
+    "knuth64": (6364136223846793005, 1442695040888963407),
+}
+
+
+@dsl_user_op
+def nrv1_lcg64(
+    seed: Uint32, codebook: str, *, loc=None, ip=None
+) -> Tuple[Uint32, Uint32]:
+    """Expand a PRQ1 uint16 seed with a 64-bit LCG into (low, high) words in 2 IMADs."""
+    mul, add = NRV1_LCG64[codebook]
+    res = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32(), T.i32()]),
+        [Uint32(seed).ir_value(loc=loc, ip=ip)],
+        f"""
+        {{
+            .reg .b64 w;
+            .reg .b32 h;
+            mad.wide.u32 w, $2, 0x{mul & 0xFFFFFFFF:08X}, 0x{add:016X}U;
+            mov.b64 {{$0, h}}, w;
+            mad.lo.u32 $1, $2, {mul >> 32}, h;
+        }}
+        """,
+        "=&r,=r,r",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    lo = llvm.extractvalue(T.i32(), res, [0], loc=loc, ip=ip)
+    hi = llvm.extractvalue(T.i32(), res, [1], loc=loc, ip=ip)
+    return Uint32(lo), Uint32(hi)
+
+
+@cute.jit
+def nrv1_dual32(seed: Uint32) -> Tuple[Uint32, Uint32]:
+    """Expand a PRQ1 dual32 uint16 seed into (low, high) E2M1 words."""
+    lo = seed * Uint32(1664525) + Uint32(1013904223)
+    hi = seed * Uint32(1103515245) + Uint32(12345)
+    return lo, hi
+
+
+@cute.jit
+def nrv1_seed_words(
+    seed: Uint32, codebook: cutlass.Constexpr[str] = "dual32"
+) -> Tuple[Uint32, Uint32]:
+    """Expand a PRQ1 uint16 seed into (low, high) E2M1 words for ``codebook``."""
+    if cutlass.const_expr(codebook == "dual32"):
+        lo, hi = nrv1_dual32(seed)
+    else:
+        lo, hi = nrv1_lcg64(seed, codebook)
+    return lo, hi
+
+
+@cute.jit
+def nrv1_fp4_words(
+    seed: Uint32,
+    signed_scale: Uint32,
+    codebook: cutlass.Constexpr[str] = "dual32",
+) -> Tuple[Uint32, Uint32]:
+    """Expand one PRQ1 seed into 16 FP4 nibbles with scale sign folding."""
+    w_lo, w_hi = nrv1_seed_words(seed, codebook)
+    sign = ((signed_scale >> Uint32(7)) & Uint32(1)) * Uint32(0x88888888)
+    return w_lo ^ sign, w_hi ^ sign
+
+
+@cute.jit
+def nrv1_fp4_word_sel(
+    seed: Uint32,
+    signed_scale: Uint32,
+    odd: Uint32,
+    codebook: cutlass.Constexpr[str] = "dual32",
+) -> Uint32:
+    """Expand one sign-folded E2M1 word of a PRQ1 seed (odd=0 low, odd=0xFFFFFFFF high).
+
+    For dual32 each word has an independent 32-bit LCG, so a lane that consumes
+    only one half computes a single IMAD with branchless constant selection.
+    """
+    sign = ((signed_scale >> Uint32(7)) & Uint32(1)) * Uint32(0x88888888)
+    if cutlass.const_expr(codebook == "dual32"):
+        mul = Uint32(1664525) ^ (Uint32(1664525 ^ 1103515245) & odd)
+        add = Uint32(1013904223) ^ (Uint32(1013904223 ^ 12345) & odd)
+        word = seed * mul + add
+    else:
+        lo, hi = nrv1_lcg64(seed, codebook)
+        word = lo ^ ((lo ^ hi) & odd)
+    return word ^ sign
+
+
+@cute.jit
+def nrv2_rescale_e4m3_mag(b_mag: Uint32, prefill_global: Float32) -> Uint32:
+    """Rescale an unsigned 7-bit E4M3 magnitude byte under PRQ2 W2-s.
+
+    Computes ``E4M3_RNE(min((6.0 * float32(E4M3(b_mag))) / (6.0 * G_wt), 448.0))``
+    with ``b_mag == 0 -> 0x00`` using IEEE RN multiply/divide and saturating
+    E4M3 conversion.
+    """
+    mag = b_mag & Uint32(0x7F)
+    out = Uint32(0)
+    if mag != Uint32(0):
+        val = fp8_e4m3_to_f32(mag)
+        num = _mul_rn_f32(Float32(FLOAT4_E2M1_MAX), val)
+        denom = _mul_rn_f32(Float32(FLOAT4_E2M1_MAX), prefill_global)
+        scaled = fmin_f32(div_rn_f32(num, denom), Float32(FLOAT8_E4M3_MAX))
+        out = cvt_f32_to_e4m3(scaled) & Uint32(0x7F)
+    return out
+
+
+@cute.jit
+def nrv2_rescale_signed_e4m3(signed_scale: Uint32, prefill_global: Float32) -> Uint32:
+    """Preserve bit 7 sign and rescale bits [6:0] under PRQ2 W2-s."""
+    sign = signed_scale & Uint32(0x80)
+    return sign | nrv2_rescale_e4m3_mag(signed_scale, prefill_global)
 
 
 @cute.jit

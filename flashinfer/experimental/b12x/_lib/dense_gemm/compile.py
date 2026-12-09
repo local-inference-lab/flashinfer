@@ -28,7 +28,7 @@
 
 """Dense GEMM launch wrappers and compilation factories."""
 
-from b12x._lib.quant.block_codec import BLOCK_CODECS
+from b12x._lib.quant.block_codec import DENSE_BLOCK_CODECS
 from typing import Callable
 from cutlass import Int32
 from b12x._lib.compiler import KernelCompileSpec
@@ -38,7 +38,7 @@ from typing import Tuple
 from typing import Type
 from b12x._lib.compile_plan import attach_programs
 from b12x._lib.compiler import compile as b12x_compile
-from b12x._lib.quant.block_codec import block_codec
+from b12x._lib.quant.block_codec import dense_block_codec
 import cuda.bindings.driver as cuda
 from b12x._lib.utils.device import cuda_stream_from_int_or_current
 from b12x._lib.utils.device import cuda_stream_to_int
@@ -63,6 +63,30 @@ from b12x._lib.dense_gemm.config import (
 )
 from b12x._lib.dense_gemm.kernel import DenseGemmKernel
 from b12x._lib.dense_gemm.policy import _select_default_dense_gemm_plan
+
+
+def _nrv_raster_swizzle(weight_codec, mma_tiler_mn, tile_k, n, k) -> int:
+    """Return L2-friendly N-tile raster swizzle for NRV2 A4 prefill."""
+    if weight_codec != "nrv2" or tuple(mma_tiler_mn) != (128, 128) or tile_k != 128:
+        return 1
+    n_tiles = (n + 127) // 128
+    for swizzle in (8, 4, 2) if k >= 8192 else (4, 2):
+        if n_tiles % swizzle == 0:
+            return swizzle
+    return 1
+
+
+def _launch_raster_swizzle(launch) -> int:
+    policy = launch._policy
+    if policy.split_k_slices > 1 or policy.large_m_unroll:
+        return 1
+    return _nrv_raster_swizzle(
+        launch._weight_codec,
+        launch._mma_tiler_mn,
+        launch._tile_k,
+        launch._n,
+        launch._k,
+    )
 
 
 class _DenseGemmLaunch:
@@ -99,6 +123,7 @@ class _DenseGemmLaunch:
         plain_fp8: bool = False,
         block_fp8: bool = False,
         weight_only: Optional[str] = None,
+        weight_codec: Optional[str] = None,
         mma_warps: Optional[int] = None,
         alpha_reciprocal: bool = False,
         input_k: Optional[int] = None,
@@ -111,6 +136,10 @@ class _DenseGemmLaunch:
         rope_inverse: bool = False,
     ):
         self._weight_only = weight_only
+        self._weight_codec = weight_codec
+        self._descriptor_codec = (
+            weight_codec if weight_codec is not None else weight_only
+        )
         self._mma_warps = mma_warps
         self._alpha_reciprocal = alpha_reciprocal
         self._input_k = k if input_k is None else input_k
@@ -121,12 +150,14 @@ class _DenseGemmLaunch:
         self._rope_dim = int(rope_dim)
         self._rope_split = bool(rope_split)
         self._rope_inverse = bool(rope_inverse)
-        self._storage_k = k // (
-            block_codec(weight_only).pack_factor
-            if weight_only in BLOCK_CODECS
-            else 2
+        self._storage_k = (
+            k // 4
+            if weight_codec == "nrv2"
+            else dense_block_codec(weight_only).storage_bytes(k)
+            if weight_only in DENSE_BLOCK_CODECS
+            else k // 2
             if weight_only == "nvfp4"
-            else 1
+            else k
         )
         self._n = n
         self._k = k
@@ -258,7 +289,12 @@ class _DenseGemmLaunch:
             self._evict_first,
         )
 
-        if self._weight_only is not None:
+        if self._weight_codec is not None:
+            key = key + (
+                self._weight_codec,
+                ("raster_swizzle", _launch_raster_swizzle(self)),
+            )
+        elif self._weight_only is not None:
             key = key + (
                 self._weight_only,
                 self._mma_warps,
@@ -300,9 +336,9 @@ class _DenseGemmLaunch:
                 order=(0, 1, 2) if self._a_major == "m" else (1, 0, 2),
             ),
         )
-        if cutlass.const_expr(self._weight_only in BLOCK_CODECS):
+        if cutlass.const_expr(self._descriptor_codec in DENSE_BLOCK_CODECS):
             descriptor_tile_n = 128 if self._n % 128 == 0 else 8
-            spec = block_codec(self._weight_only)
+            spec = dense_block_codec(self._descriptor_codec)
             b_layout = cute.make_layout(
                 (
                     (descriptor_tile_n, self._n // descriptor_tile_n),
@@ -390,11 +426,10 @@ class _DenseGemmLaunch:
                 * ((self._k // self._sf_vec_size + 3) // 4)
                 * 512
             )
-            if cutlass.const_expr(self._weight_only in BLOCK_CODECS):
+            if cutlass.const_expr(self._weight_only in DENSE_BLOCK_CODECS):
+                spec = dense_block_codec(self._weight_only)
                 scale_bytes = (
-                    self._n
-                    * (self._k // block_codec(self._weight_only).block_weights)
-                    * 2
+                    self._n * (self._k // spec.block_weights) * spec.metadata_bytes
                     if self._weight_only != "iq2_xs"
                     else ((self._n + 127) // 128) * (self._k // 256) * 1280
                 )
@@ -402,14 +437,19 @@ class _DenseGemmLaunch:
                 sfa_ptr,
                 layout=cute.make_layout(
                     (
-                        max(1, block_codec(self._weight_only).lut_bytes())
-                        if self._weight_only in BLOCK_CODECS
+                        max(1, dense_block_codec(self._weight_only).lut_bytes())
+                        if self._weight_only in DENSE_BLOCK_CODECS
                         else 1,
                     )
                 ),
             )
             sfb_tensor = cute.make_tensor(
                 sfb_ptr, layout=cute.make_layout((scale_bytes,))
+            )
+        elif cutlass.const_expr(self._weight_codec == "nrv2"):
+            sfa_tensor = cute.make_tensor(sfa_ptr, layout=cute.make_layout((1,)))
+            sfb_tensor = cute.make_tensor(
+                sfb_ptr, layout=cute.make_layout((self._n * self._k // 128,))
             )
         elif cutlass.const_expr(self._block_fp8):
             sfa_tensor = cute.make_tensor(
@@ -460,8 +500,10 @@ class _DenseGemmLaunch:
             plain_fp8=self._plain_fp8,
             block_fp8=self._block_fp8,
             weight_only=self._weight_only,
+            weight_codec=self._weight_codec,
             mma_warps=self._mma_warps,
             alpha_reciprocal=self._alpha_reciprocal,
+            raster_swizzle=_launch_raster_swizzle(self),
             programmatic_serialization=self._programmatic_serialization,
             evict_first=self._evict_first,
             has_residual=self._has_residual,
@@ -1720,6 +1762,7 @@ def _get_compiled_dense_gemm(
     block_fp8: bool = False,
     target_occupancy_override: Optional[int] = None,
     weight_only: Optional[str] = None,
+    weight_codec: Optional[str] = None,
     mma_warps: Optional[int] = None,
     alpha_reciprocal: bool = False,
     input_k: Optional[int] = None,
@@ -1792,13 +1835,18 @@ def _get_compiled_dense_gemm(
         return [
             make_ptr(ab_dtype, a_data_ptr, cute.AddressSpace.gmem, assumed_align=16),
             make_ptr(
-                cutlass.Uint8 if weight_only else ab_dtype,
+                cutlass.Uint8 if weight_only or weight_codec else ab_dtype,
                 b_data_ptr,
                 cute.AddressSpace.gmem,
                 assumed_align=16,
             ),
             make_ptr(sf_dtype, sfa_data_ptr, cute.AddressSpace.gmem, assumed_align=16),
-            make_ptr(sf_dtype, sfb_data_ptr, cute.AddressSpace.gmem, assumed_align=16),
+            make_ptr(
+                cutlass.Uint8 if weight_codec else sf_dtype,
+                sfb_data_ptr,
+                cute.AddressSpace.gmem,
+                assumed_align=16,
+            ),
             make_ptr(c_dtype, c_data_ptr, cute.AddressSpace.gmem, assumed_align=16),
             make_ptr(
                 cutlass.Float8E4M3FN,
@@ -1861,6 +1909,7 @@ def _get_compiled_dense_gemm(
         plain_fp8=plain_fp8,
         block_fp8=block_fp8,
         weight_only=weight_only,
+        weight_codec=weight_codec,
         mma_warps=mma_warps,
         alpha_reciprocal=alpha_reciprocal,
         input_k=input_k,
@@ -1890,7 +1939,9 @@ def _get_compiled_dense_gemm(
         rope_split=rope_split,
         rope_inverse=rope_inverse,
     )
-    if weight_only is not None and torch.cuda.is_current_stream_capturing():
+    if (
+        weight_only is not None or weight_codec is not None
+    ) and torch.cuda.is_current_stream_capturing():
         raise RuntimeError("A16 dense GEMM must be prewarmed before CUDA graph capture")
     compile_key = launch.compile_key()
     raise_if_kernel_resolution_frozen(

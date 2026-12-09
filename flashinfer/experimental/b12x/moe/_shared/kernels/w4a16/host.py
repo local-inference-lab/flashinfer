@@ -39,6 +39,18 @@ def prefill_fused_sum_enabled() -> bool:
     return env_flag("W4A16_PREFILL_FUSED_SUM")
 
 
+def prefill_whole_tiles_enabled() -> bool:
+    """Opt-in, off by default: B12X_W4A16_PREFILL_WHOLE_TILES=1 (set before planning).
+
+    Route-packed large-M compact-codec GEMMs then use whole-tile waves only. Each
+    route value then does not depend on the route order inside an expert. The call
+    output is bit-equal from call to call only with the separate top-k sum kernel:
+    the fused FP32 route sum (B12X_W4A16_PREFILL_FUSED_SUM=1) adds routes in CTA
+    timing order and stays unordered.
+    """
+    return env_flag("W4A16_PREFILL_WHOLE_TILES")
+
+
 def prefill_fused_sum_eligible(
     *,
     dtype: torch.dtype | str,
@@ -328,7 +340,7 @@ def packed_gemm_scratch_elements(
     )
     if moe_block_size == 8:
         elements *= 2
-        if weight_layout in BLOCK_CODECS:
+        if weight_layout in (*BLOCK_CODECS, "nrv1", "nrv2"):
             # Parallel split-K retains one M8 partial per resident CTA.
             elements = max(elements, int(sms) * 2 * 8 * 256)
     return max(elements, 1)
@@ -375,7 +387,8 @@ def plan_w4a16_buffers(
     # helper graph-safe for every currently supported TC-decode shape.
     gemm_route_slots = route_slots
     if int(m) <= 8 and (
-        bool(prepared.is_gated) or prepared.weight_layout in BLOCK_CODECS
+        bool(prepared.is_gated)
+        or prepared.weight_layout in (*BLOCK_CODECS, "nrv1", "nrv2")
     ):
         gemm_route_slots = max(gemm_route_slots, routed_rows * block_size_m)
     scratch_sms = int(sms)

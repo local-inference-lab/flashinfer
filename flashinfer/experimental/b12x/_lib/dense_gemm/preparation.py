@@ -116,6 +116,7 @@ class _DenseLowering:
     direct_m1_wo_a_inputs: bool
     programmatic_serialization: bool
     evict_first: bool
+    weight_codec: str | None = None
 
     def to_dict(self):
         from dataclasses import asdict
@@ -455,7 +456,10 @@ def _lower_dense_gemm(
             is_mxfp8=is_mxfp8,
             is_mxfp6=is_mxfp6,
             block_fp8=block_fp8,
-            allow_fp4_swap=ab_dtype != "float4_e2m1fn" or sf_vec_size == 16,
+            allow_fp4_swap=(
+                swap_ab is not False
+                and (ab_dtype != "float4_e2m1fn" or sf_vec_size == 16)
+            ),
             expected_m=expected_m,
             select_swapped_output_storage=(
                 use_default_output_storage
@@ -813,6 +817,7 @@ def _compile_dense_lowering(payload, device_ordinal):
                 target_occupancy_override=p.target_occupancy_override,
                 programmatic_serialization=p.programmatic_serialization,
                 evict_first=p.evict_first,
+                weight_codec=p.weight_codec,
             )
         programs = {"gemm": gemm}
         if split and not atomic:
@@ -892,7 +897,12 @@ class _DenseExecutionState:
             b, (p.n, p.b_storage_k, p.l), value_dtype, self.device, "B"
         )
         for name, scale in (("SFA", sfa), ("SFB", sfb)):
-            if scale.device != self.device or scale.dtype != getattr(torch, p.sf_dtype):
+            scale_dtype = (
+                torch.uint8
+                if name == "SFB" and p.weight_codec
+                else getattr(torch, p.sf_dtype)
+            )
+            if scale.device != self.device or scale.dtype != scale_dtype:
                 raise ValueError(f"{name} differs from prepared dense dtype/device")
         if (alpha is None) != p.alpha_is_one:
             raise ValueError("dense scalar-alpha presence differs from preparation")

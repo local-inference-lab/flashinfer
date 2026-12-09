@@ -7,8 +7,14 @@ import b12x._lib.dense_gemm.compile as _module__lib_dense_gemm_compile
 import b12x._lib.dense_gemm.config as _module__lib_dense_gemm_config
 import b12x._lib.dense_gemm.preparation as _module__lib_dense_gemm_preparation
 
-
-from b12x._lib.quant.block_codec import BLOCK_CODECS, IQ2_CODECS, block_codec
+from b12x._lib.quant.block_codec import (
+    DENSE_BLOCK_CODECS,
+    IQ2_CODECS,
+    NRV2_DENSE_CODECS,
+    NRV3_DENSE_CODECS,
+    dense_block_codec,
+    prq_group_size,
+)
 
 from dataclasses import dataclass, replace
 from types import MappingProxyType
@@ -60,10 +66,21 @@ def _lower_dense_with_hint(query, config, device, expected_m):
 
     inner = quantized_query(query, expected_m=expected_m)
     if config.dense_config is not None:
-        return _configured_lowering(
+        lowered = _configured_lowering(
             inner, DENSE_TUNING.decode_config(config.dense_config), device.identity
         )
-    return _default_lowering(inner, device.identity)
+    else:
+        lowered = _default_lowering(inner, device.identity)
+    if query.recipe == "nrv2":
+        lowered = replace(
+            lowered,
+            b_storage_k=query.padded_in_features // 4,
+            weight_codec="nrv2",
+            sfb_k_reuse=False,
+            direct_sfa_live16=False,
+            direct_m1_wo_a_inputs=False,
+        )
+    return lowered
 
 
 def _has_mxfp8_prefill_regime(query):
@@ -145,8 +162,9 @@ def compile_packed(
 
     query = _decode_query(query_payload)
     config = BlockscaledConfig.from_config(FrozenMapping(config_payload))
-    fp4 = query.recipe in ("nvfp4", "mxfp4")
-    group = 16 if query.recipe == "nvfp4" else 32
+    fp4 = query.recipe in ("nvfp4", "mxfp4", "nrv2")
+    nvfp4_weight = query.recipe == "nvfp4"
+    group = 16 if query.recipe in ("nvfp4", "nrv2") else 32
     with torch.cuda.device(ordinal):
         activation_program = {}
         if query.source_activation == "swiglu_bf16" and not config.fuse_swiglu:
@@ -166,24 +184,60 @@ def compile_packed(
                 if query.recipe == "nvfp4":
                     from ._nvfp4_tc_gemv import compile_nvfp4_tc_gemv
 
-                    return {
-                        "gemm": compile_nvfp4_tc_gemv(
-                            ordinal,
-                            query.out_features,
-                            query.in_features,
-                            query.padded_in_features,
-                            query.num_tokens,
-                            config.split_k,
-                            config.mma_warps or 4,
-                            config.tile_n or 16,
-                            alpha_reciprocal=query.global_scale_kind == "reciprocal",
-                        ),
-                        **activation_program,
-                    }
-                from ._mxfp8_tc_gemv import compile_mxfp8_tc_gemv
+                    gemm = compile_nvfp4_tc_gemv(
+                        ordinal,
+                        query.out_features,
+                        query.in_features,
+                        query.padded_in_features,
+                        query.num_tokens,
+                        config.split_k,
+                        config.mma_warps or 4,
+                        config.tile_n or 16,
+                        alpha_reciprocal=query.global_scale_kind == "reciprocal",
+                    )
+                elif query.recipe == "q8_0":
+                    from ._q8_0_tc_gemv import compile_q8_0_tc_gemv
 
-                return {
-                    "gemm": compile_mxfp8_tc_gemv(
+                    gemm = compile_q8_0_tc_gemv(
+                        ordinal,
+                        query.out_features,
+                        query.in_features,
+                        query.num_tokens,
+                        config.split_k,
+                        config.mma_warps or 8,
+                    )
+                elif query.recipe in NRV2_DENSE_CODECS:
+                    from ._nrv2_tc_gemv import compile_nrv2_tc_gemv
+
+                    gemm = compile_nrv2_tc_gemv(
+                        ordinal,
+                        query.out_features,
+                        query.padded_in_features,
+                        query.num_tokens,
+                        config.tile_n,
+                        config.split_k,
+                        config.mma_warps or 8,
+                        query.source_contiguous,
+                        group_size=prq_group_size(query.recipe),
+                    )
+                elif query.recipe in NRV3_DENSE_CODECS:
+                    from ._nrv3_tc_gemv import compile_nrv3_tc_gemv
+
+                    gemm = compile_nrv3_tc_gemv(
+                        ordinal,
+                        query.out_features,
+                        query.padded_in_features,
+                        query.num_tokens,
+                        config.tile_n,
+                        config.split_k,
+                        config.mma_warps or 8,
+                        query.source_contiguous,
+                        group_size=prq_group_size(query.recipe),
+                    )
+                else:
+                    from ._mxfp8_tc_gemv import compile_mxfp8_tc_gemv
+
+                    gemm = compile_mxfp8_tc_gemv(
                         ordinal,
                         query.out_features,
                         query.in_features,
@@ -192,7 +246,9 @@ def compile_packed(
                         config.split_k,
                         config.mma_warps or 8,
                         config.tile_n or 16,
-                    ),
+                    )
+                return {
+                    "gemm": gemm,
                     **activation_program,
                 }
             if config.tile_n == 4:
@@ -220,7 +276,7 @@ def compile_packed(
                 cutlass.Uint8,
                 cutlass.Float32 if slices > 1 else cutlass.BFloat16,
                 cutlass.Float32,
-                16 if fp4 else 32,
+                16 if nvfp4_weight else 32,
                 16,
                 bk,
                 (config.tile_m or 16, bn),
@@ -231,10 +287,10 @@ def compile_packed(
                 sm_count,
                 f"sm_{capability[0]}{capability[1]}a",
                 "tma",
-                query.recipe in BLOCK_CODECS and config.tile_m == 8,
+                query.recipe in DENSE_BLOCK_CODECS and config.tile_m == 8,
                 False,
                 False,
-                alpha_is_one=not fp4,
+                alpha_is_one=not nvfp4_weight,
                 target_occupancy_override=1,
                 weight_only=query.recipe,
                 mma_warps=config.mma_warps,
@@ -384,6 +440,30 @@ def _projection_workspace_bytes(query, config, device):
                     config.split_k,
                     config.tile_n or 16,
                 )
+            if query.recipe == "q8_0":
+                from ._q8_0_tc_gemv import q8_0_tc_gemv_workspace_bytes
+
+                return q8_0_tc_gemv_workspace_bytes(
+                    query.num_tokens, query.out_features, config.split_k
+                )
+            if query.recipe in NRV2_DENSE_CODECS:
+                from ._nrv2_tc_gemv import nrv2_tc_gemv_workspace_bytes
+
+                return nrv2_tc_gemv_workspace_bytes(
+                    query.num_tokens,
+                    query.out_features,
+                    config.tile_n,
+                    config.split_k,
+                )
+            if query.recipe in NRV3_DENSE_CODECS:
+                from ._nrv3_tc_gemv import nrv3_tc_gemv_workspace_bytes
+
+                return nrv3_tc_gemv_workspace_bytes(
+                    query.num_tokens,
+                    query.out_features,
+                    config.tile_n,
+                    config.split_k,
+                )
             from ._mxfp8_tc_gemv import mxfp8_tc_gemv_workspace_bytes
 
             return mxfp8_tc_gemv_workspace_bytes(
@@ -426,9 +506,9 @@ def _quantized_layout(query, config, device):
         query.num_tokens,
         query.out_features,
         query.padded_in_features,
-        query.recipe in ("nvfp4", "mxfp4"),
+        query.recipe in ("nvfp4", "mxfp4", "nrv2"),
         (64, 64, _quantized_workspace_slices(query, config, device)),
-        group=16 if query.recipe == "nvfp4" else 32,
+        group=16 if query.recipe in ("nvfp4", "nrv2") else 32,
     )
 
 
@@ -496,10 +576,11 @@ class _PackedExecutionState:
         from ._linear import _source_2d, _pad_k
 
         q, config = self.query, self.config
-        nvfp4 = q.recipe == "nvfp4"
-        fp4 = q.recipe in ("nvfp4", "mxfp4")
-        group = 16 if nvfp4 else 32
-        iq2 = q.recipe in BLOCK_CODECS
+        nvfp4_weight = q.recipe == "nvfp4"
+        nvfp4_act = q.recipe in ("nvfp4", "nrv2")
+        fp4 = q.recipe in ("nvfp4", "mxfp4", "nrv2")
+        group = 16 if nvfp4_act else 32
+        iq2 = q.recipe in DENSE_BLOCK_CODECS
         if source.device != self.device or source.dtype != torch.bfloat16:
             raise ValueError("packed source differs from prepared dtype/device")
         source_width = q.in_features * (
@@ -544,8 +625,10 @@ class _PackedExecutionState:
             workspace = self.workspace
         if (activation_scale is not None) != q.activation_scale_available:
             raise ValueError("activation-scale presence differs from preparation")
-        stored_k = q.padded_in_features // (
-            block_codec(q.recipe).pack_factor if iq2 else 2 if fp4 else 1
+        stored_k = (
+            dense_block_codec(q.recipe).storage_bytes(q.padded_in_features)
+            if iq2
+            else q.padded_in_features // (2 if fp4 else 1)
         )
         _check_tensor(
             "weight",
@@ -556,23 +639,26 @@ class _PackedExecutionState:
         if values.shape != (q.out_features, stored_k):
             raise ValueError("packed weight geometry differs from preparation")
         if iq2:
+            spec = dense_block_codec(q.recipe)
             if tuple(scales.shape) != (
                 ((q.out_features + 127) // 128, q.in_features // 256, 1280)
                 if q.recipe == "iq2_xs"
                 else (
-                    q.in_features // block_codec(q.recipe).block_weights,
+                    q.in_features // spec.block_weights,
                     q.out_features,
-                    2,
+                    spec.metadata_bytes,
                 )
             ):
-                raise ValueError("IQ2_XS metadata geometry differs from preparation")
+                raise ValueError(
+                    f"{q.recipe.upper()} metadata geometry differs from preparation"
+                )
             scale_bytes = scales
         else:
             scale_bytes = scale_storage(
                 scales, q.out_features, q.padded_in_features, group
             )
         _check_tensor("weight scale", scale_bytes, self.device, torch.uint8)
-        if nvfp4:
+        if nvfp4_weight:
             _check_tensor(
                 "weight global scale", global_scale, self.device, torch.float32
             )
@@ -614,7 +700,9 @@ class _PackedExecutionState:
             elif source.numel() and source.data_ptr() % 16:
                 raise ValueError("source must be 16-byte aligned")
             out = _validate_output(source, out, q.out_features)
-            reads = (source, values, scale_bytes) + ((global_scale,) if nvfp4 else ())
+            reads = (source, values, scale_bytes) + (
+                (global_scale,) if nvfp4_weight else ()
+            )
             if q.recipe in IQ2_CODECS:
                 reads += (self.iq2_lut,)
             if any(_overlap(out, tensor) for tensor in reads):
@@ -629,7 +717,7 @@ class _PackedExecutionState:
                     raise ValueError(
                         "workspace must not overlap packed operands/output"
                     )
-            if nvfp4 and config.mode == "quantized":
+            if nvfp4_act and config.mode == "quantized":
                 _check_tensor(
                     "activation scale", activation_scale, self.device, torch.float32
                 )
@@ -696,7 +784,7 @@ class _PackedExecutionState:
                 return out
             if config.mode == "a16" and config.a16_backend == "tc_gemv":
                 src_2d = source if source.ndim == 2 else source.view(m, q.in_features)
-                if nvfp4:
+                if nvfp4_weight:
                     self.programs["gemm"](
                         src_2d,
                         values,
@@ -735,7 +823,7 @@ class _PackedExecutionState:
                     self.iq2_lut if q.recipe in IQ2_CODECS else scale_bytes,
                     scale_bytes,
                     target,
-                    global_scale if fp4 else self.alpha_one,
+                    global_scale if nvfp4_weight else self.alpha_one,
                     cuda_stream_to_int(stream),
                 )
                 if slices > 1:
@@ -757,7 +845,8 @@ class _PackedExecutionState:
                     )
                 return out
             sf_start, alpha_start, partial_start, needed = self.offsets
-            packed_values = workspace[: m * stored_k].view(
+            activation_k = q.padded_in_features // (2 if fp4 else 1)
+            packed_values = workspace[: m * activation_k].view(
                 torch.uint8 if fp4 else torch.float8_e4m3fn
             )
             scale_size = (
@@ -783,8 +872,12 @@ class _PackedExecutionState:
                 source,
                 packed_values,
                 packed_scales,
-                activation_scale if nvfp4 else alpha,
-                global_scale if nvfp4 else alpha,
+                activation_scale if nvfp4_act else alpha,
+                global_scale
+                if nvfp4_weight
+                else self.alpha_one
+                if nvfp4_act
+                else alpha,
                 alpha,
                 m,
                 *constants,
@@ -794,11 +887,11 @@ class _PackedExecutionState:
                 as_grouped_scale_view_mx,
             )
 
-            scale_view = (as_grouped_scale_view if nvfp4 else as_grouped_scale_view_mx)(
-                packed_scales.view(1, -1), m, q.padded_in_features
-            )
+            scale_view = (
+                as_grouped_scale_view if nvfp4_act else as_grouped_scale_view_mx
+            )(packed_scales.view(1, -1), m, q.padded_in_features)
             core.run(
-                (packed_values.view(m, stored_k, 1), scale_view),
+                (packed_values.view(m, activation_k, 1), scale_view),
                 (values.view(q.out_features, stored_k, 1), scales),
                 out=out.view(m, q.out_features, 1),
                 alpha=alpha,
@@ -848,7 +941,7 @@ def _plan_bf16(query: BlockscaledQuery, *, invocation=FrozenMapping(), override=
         if (
             config.mode != "a16"
             or config.a16_backend != "tc_gemv"
-            or query.recipe == "nvfp4"
+            or query.recipe != "mxfp8"
             or config.split_k <= 1
         ):
             return False
@@ -897,8 +990,10 @@ def _plan_bf16(query: BlockscaledQuery, *, invocation=FrozenMapping(), override=
             persistent.append(
                 PersistentMemory(("blockscaled.owned", current_plan()), owned, resident)
             )
-        if query.recipe in ("mxfp8", "iq2_xs", "iq2_xxs", "q8_0") and (
-            config.mode == "a16" or functional_mxfp8_quantization(query, config)
+        if (query.recipe == "mxfp8" or query.recipe in DENSE_BLOCK_CODECS) and (
+            config.mode == "a16"
+            or query.recipe == "nrv2"
+            or functional_mxfp8_quantization(query, config)
         ):
             resident = _module__lib_dense_gemm_buffers.alpha_one_resident(
                 torch.device("cuda", device.ordinal)
@@ -924,7 +1019,7 @@ def _plan_bf16(query: BlockscaledQuery, *, invocation=FrozenMapping(), override=
             persistent.append(
                 PersistentMemory(
                     ("iq2.execution_lut", device.ordinal, query.recipe, selectors),
-                    block_codec(query.recipe).lut_bytes(selectors=selectors),
+                    dense_block_codec(query.recipe).lut_bytes(selectors=selectors),
                     0
                     if resident is None
                     else resident.numel() * resident.element_size(),
@@ -979,7 +1074,7 @@ def _plan_bf16(query: BlockscaledQuery, *, invocation=FrozenMapping(), override=
         gemm_uses_dsmem = bool(
             config.mode == "a16"
             and config.a16_backend == "tc_gemv"
-            and query.recipe != "nvfp4"
+            and query.recipe == "mxfp8"
             and config.split_k > 1
             and getattr(programs.get("gemm"), "use_dsmem", False)
         )
@@ -1046,8 +1141,8 @@ def _plan_bf16(query: BlockscaledQuery, *, invocation=FrozenMapping(), override=
             programs,
             core,
             _module__lib_dense_gemm_buffers._cached_alpha_one(resolved_device)
-            if query.recipe in ("mxfp8", "iq2_xs", "iq2_xxs", "q8_0")
-            and config.mode == "a16"
+            if (query.recipe == "mxfp8" or query.recipe in DENSE_BLOCK_CODECS)
+            and (config.mode == "a16" or query.recipe == "nrv2")
             else None,
             offsets,
             needed,

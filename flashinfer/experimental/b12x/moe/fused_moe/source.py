@@ -21,6 +21,8 @@ class PackedSourceFormat(str, Enum):
     IQ2_XS = "iq2_xs"
     IQ2_XXS = "iq2_xxs"
     Q8_0 = "q8_0"
+    NRV1 = "nrv1"
+    NRV2 = "nrv2"
 
 
 class W13Layout(str, Enum):
@@ -36,10 +38,39 @@ class PackedSource:
 
     format: PackedSourceFormat
     w13_layout: W13Layout = W13Layout.W13
+    nrv2_group_size: int | None = None
+    nrv1_codebook: str | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "format", PackedSourceFormat(self.format))
         object.__setattr__(self, "w13_layout", W13Layout(self.w13_layout))
+        if self.format is PackedSourceFormat.NRV2:
+            group = 128 if self.nrv2_group_size is None else self.nrv2_group_size
+            if type(group) is not int or group not in (16, 32, 64, 128):
+                raise ValueError("NRV2 scale group must be 16, 32, 64, or 128")
+            object.__setattr__(self, "nrv2_group_size", group)
+            if self.nrv1_codebook is not None:
+                raise ValueError("nrv1_codebook requires NRV1 weights")
+        elif self.format is PackedSourceFormat.NRV1:
+            group = 128 if self.nrv2_group_size is None else self.nrv2_group_size
+            if type(group) is not int or group != 128:
+                raise ValueError("NRV1 scale group must be 128")
+            object.__setattr__(self, "nrv2_group_size", group)
+            codebook = (
+                "dual32"
+                if self.nrv1_codebook is None
+                else str(self.nrv1_codebook).lower()
+            )
+            if codebook != "dual32":
+                raise ValueError(
+                    f"NRV1 codebook must be 'dual32'; got {self.nrv1_codebook!r}"
+                )
+            object.__setattr__(self, "nrv1_codebook", codebook)
+        else:
+            if self.nrv2_group_size is not None:
+                raise ValueError("nrv2_group_size requires NRV2 or NRV1 weights")
+            if self.nrv1_codebook is not None:
+                raise ValueError("nrv1_codebook requires NRV1 weights")
 
 
 @dataclass(frozen=True, kw_only=True)
