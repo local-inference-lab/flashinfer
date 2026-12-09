@@ -3,10 +3,16 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from pathlib import Path
+import re
+import subprocess
+import tempfile
 
 import numpy as np
 import pytest
 import torch
+import triton
+import triton.language as tl
 
 from b12x._lib.compile_plan import load_programs, program_keys
 from b12x._lib.program_cache import PreparationProgramCache
@@ -1552,10 +1558,15 @@ def test_dynamic_route_plan_pdl_wait_precedes_scratch_zeroing() -> None:
         i for i, line in enumerate(ptx_lines) if "griddepcontrol.wait;" in line
     ]
     store_lines = [i for i, line in enumerate(ptx_lines) if "st.global" in line]
+    load_lines = [i for i, line in enumerate(ptx_lines) if "ld.global" in line]
     assert wait_lines, "expected griddepcontrol.wait in _dynamic_route_plan_kernel PTX"
     assert store_lines, "expected st.global stores in _dynamic_route_plan_kernel PTX"
+    assert load_lines, "expected ld.global loads in _dynamic_route_plan_kernel PTX"
     assert wait_lines[0] < store_lines[0], (
         f"griddepcontrol.wait (line {wait_lines[0]}) must precede first st.global (line {store_lines[0]})"
+    )
+    assert wait_lines[0] < load_lines[0], (
+        f"griddepcontrol.wait (line {wait_lines[0]}) must precede first ld.global (line {load_lines[0]})"
     )
 
     gen = torch.Generator(device="cpu").manual_seed(0)
@@ -1613,134 +1624,330 @@ def test_dynamic_route_plan_pdl_wait_precedes_scratch_zeroing() -> None:
     assert 0 < expected_total <= m * top_k
 
     graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        for i in range(48):
-            ev = torch.cuda.Event()
-            ev.record()
-            with torch.cuda.stream(side):
-                side.wait_event(ev)
-                _ = big @ w
-            run_pair()
-            totals[i].copy_(expert_tile_base[num_experts])
-            ev2 = torch.cuda.Event()
-            ev2.record(side)
-            torch.cuda.current_stream(device).wait_event(ev2)
+    try:
+        with torch.cuda.graph(graph):
+            for i in range(48):
+                ev = torch.cuda.Event()
+                ev.record()
+                with torch.cuda.stream(side):
+                    side.wait_event(ev)
+                    _ = big @ w
+                run_pair()
+                totals[i].copy_(expert_tile_base[num_experts])
+                ev2 = torch.cuda.Event()
+                ev2.record(side)
+                torch.cuda.current_stream(device).wait_event(ev2)
 
-    for _ in range(200):
-        graph.replay()
-        torch.cuda.synchronize()
-        assert torch.all(totals == expected_total), (
-            f"expected {expected_total}, got range [{int(totals.min())}, {int(totals.max())}]"
-        )
+        for _ in range(200):
+            graph.replay()
+            torch.cuda.synchronize()
+            assert torch.all(totals == expected_total), (
+                f"expected {expected_total}, got range [{int(totals.min())}, {int(totals.max())}]"
+            )
+    finally:
+        graph.reset()
 
 
-def test_nvfp4_decode_route_group_and_zero_pdl_wait_precedes_global_access() -> None:
+@triton.jit
+def _pdl_globaltimer_ns():
+    return tl.inline_asm_elementwise(
+        "mov.u64 $0, %globaltimer;",
+        constraints="=l",
+        args=[],
+        dtype=tl.int64,
+        is_pure=False,
+        pack=1,
+    )
+
+
+@triton.jit
+def _delayed_route_pdl_producer_kernel(
+    dst_logits_ptr,
+    dst_ids_ptr,
+    dst_wts_ptr,
+    src_logits_ptr,
+    src_ids_ptr,
+    src_wts_ptr,
+    n_routes,
+    BLOCK_N: tl.constexpr,
+    DELAY_NS: tl.constexpr,
+):
+    tl.extra.cuda.gdc_launch_dependents()
+    started = _pdl_globaltimer_ns()
+    now = started
+    while now - started < DELAY_NS:
+        now = _pdl_globaltimer_ns()
+    offs = tl.arange(0, BLOCK_N)
+    mask = offs < n_routes
+    tl.store(
+        dst_logits_ptr + offs, tl.load(src_logits_ptr + offs, mask=mask), mask=mask
+    )
+    tl.store(dst_ids_ptr + offs, tl.load(src_ids_ptr + offs, mask=mask), mask=mask)
+    tl.store(dst_wts_ptr + offs, tl.load(src_wts_ptr + offs, mask=mask), mask=mask)
+
+
+def test_nvfp4_decode_route_group_and_zero_pdl_wait_precedes_global_access(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """``Nvfp4DecodeRouteGroupAndZero`` must wait on PDL before reading routes or zeroing output."""
     import cutlass.cute as cute
     from cutlass import Float32, Int32, Uint32
     from cutlass.cute.runtime import make_ptr
 
+    from b12x._lib.compiler import clear_compile_cache
     from b12x._lib.utils.device import current_cuda_stream
-    from b12x.moe._shared.kernels.nvfp4_decode_tc import compile_nvfp4_decode_tc
+    from b12x.moe._shared.kernels import nvfp4_decode_tc as nvfp4_decode_tc_mod
     from b12x.moe._shared.routing import route_topk
+
+    from ..test_sm120_decode_pdl import _extract_em_cuda_cubins, _find_cuobjdump
 
     require_b12x()
     device = torch.device("cuda", torch.cuda.current_device())
     m, k, inter, num_experts, top_k = 8, 2560, 640, 512, 10
-    k_grp = compile_nvfp4_decode_tc(
-        m=m,
-        k=k,
-        inter=inter,
-        top_k=top_k,
-        num_experts=num_experts,
-        device_ordinal=device.index,
-    )[0]
 
-    gen = torch.Generator(device="cpu").manual_seed(1)
-    logits = (torch.randn((m, num_experts), generator=gen) * 10.0 + 5.0).to(
-        device=device, dtype=torch.bfloat16
-    )
-    output = torch.empty((m, k), dtype=torch.bfloat16, device=device)
-    topk_logits = output.view(torch.float32).reshape(-1)[: m * top_k].view(m, top_k)
-    topk_ids = torch.empty((m, top_k), dtype=torch.int32, device=device)
-    topk_weights = torch.empty((m, top_k), dtype=torch.float32, device=device)
-    u_expert = torch.empty((m * top_k,), dtype=torch.int32, device=device)
-    u_slot = torch.empty((m * top_k,), dtype=torch.int32, device=device)
-    u_count = torch.empty((m * top_k,), dtype=torch.int32, device=device)
-    u_tok = torch.empty((m * top_k * 8,), dtype=torch.int32, device=device)
-    u_wt = torch.empty((m * top_k * 8,), dtype=torch.float32, device=device)
-    u_num = torch.empty((1,), dtype=torch.int32, device=device)
-    dummy_i32 = torch.empty((1,), dtype=torch.int32, device=device)
-    u_nums = torch.empty((48,), dtype=torch.int32, device=device)
-    out_nz = torch.empty((48,), dtype=torch.int32, device=device)
-    big = torch.randn((64, 2560), dtype=torch.bfloat16, device=device)
-    w = torch.randn((2560, 2560), dtype=torch.bfloat16, device=device)
-    side = torch.cuda.Stream(device=device)
+    cache_dir = tmp_path / "pdl_group_sass_cache"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("B12X_SM120_CONSUMER_PDL", "1")
+    monkeypatch.setenv("B12X_COMPILE_CACHE_DIR", str(cache_dir))
 
-    gmem = cute.AddressSpace.gmem
-    p_ids = make_ptr(Int32, topk_ids.data_ptr(), gmem, assumed_align=4)
-    p_wts = make_ptr(Float32, topk_weights.data_ptr(), gmem, assumed_align=4)
-    p_dum = make_ptr(Int32, dummy_i32.data_ptr(), gmem, assumed_align=4)
-    p_ue = make_ptr(Int32, u_expert.data_ptr(), gmem, assumed_align=4)
-    p_us = make_ptr(Int32, u_slot.data_ptr(), gmem, assumed_align=4)
-    p_uc = make_ptr(Int32, u_count.data_ptr(), gmem, assumed_align=4)
-    p_ut = make_ptr(Int32, u_tok.data_ptr(), gmem, assumed_align=4)
-    p_uw = make_ptr(Float32, u_wt.data_ptr(), gmem, assumed_align=4)
-    p_un = make_ptr(Int32, u_num.data_ptr(), gmem, assumed_align=4)
-    p_out = make_ptr(Uint32, output.data_ptr(), gmem, assumed_align=16)
+    clear_compile_cache()
+    nvfp4_decode_tc_mod._COMPILED_CACHE.clear()
+    try:
+        k_grp = nvfp4_decode_tc_mod.compile_nvfp4_decode_tc(
+            m=m,
+            k=k,
+            inter=inter,
+            top_k=top_k,
+            num_experts=num_experts,
+            device_ordinal=device.index,
+        )[0]
 
-    def run_pair() -> None:
-        route_topk(
-            logits,
-            topk_logits,
-            topk_ids,
-            topk_weights,
-            renormalize=True,
-            score_func="softmax",
+        # 1. Deterministic SASS audit: ACQBULK must appear in the entry block
+        # before any branch or global load/store across both CTA roles.
+        cuobjdump = _find_cuobjdump()
+        if cuobjdump is not None:
+            objs = sorted(cache_dir.rglob("*.o"))
+            assert objs, f"expected compiled objects under {cache_dir}"
+            gmem_re = re.compile(r"\b(LDG|STG|UTMALDG|LDGSTS|ATOM|RED)\b")
+            bra_re = re.compile(r"\bBRA\b")
+            audited_group_funcs = 0
+            for obj in objs:
+                for cubin in _extract_em_cuda_cubins(obj):
+                    with tempfile.NamedTemporaryFile(suffix=".cubin") as tf:
+                        tf.write(cubin)
+                        tf.flush()
+                        sass = subprocess.check_output(
+                            [cuobjdump, "-sass", tf.name], text=True
+                        )
+                    for block in re.split(r"(?=Function\s*:\s*)", sass):
+                        m_fn = re.search(r"Function\s*:\s*(\S+)", block)
+                        if not m_fn or "Nvfp4DecodeRouteGroupAndZero" not in m_fn.group(
+                            1
+                        ):
+                            continue
+                        audited_group_funcs += 1
+                        fname = m_fn.group(1)
+                        acq_seen = False
+                        gmem_before_acq: list[str] = []
+                        bra_before_acq: list[str] = []
+                        ldg_after_acq = False
+                        stg_after_acq = False
+                        ldg_const: list[str] = []
+                        for line in block.splitlines():
+                            if "ACQBULK" in line:
+                                acq_seen = True
+                                continue
+                            if not acq_seen and bra_re.search(line):
+                                bra_before_acq.append(line.strip())
+                            if gmem_re.search(line):
+                                if not acq_seen:
+                                    gmem_before_acq.append(line.strip())
+                                else:
+                                    if "LDG" in line:
+                                        ldg_after_acq = True
+                                    if "STG" in line:
+                                        stg_after_acq = True
+                                if "LDG" in line and "CONSTANT" in line:
+                                    ldg_const.append(line.strip())
+                        assert acq_seen, f"{fname}: missing ACQBULK in SASS"
+                        assert not bra_before_acq, (
+                            f"{fname}: branch precedes ACQBULK: {bra_before_acq[:3]}"
+                        )
+                        assert not gmem_before_acq, (
+                            f"{fname}: global access precedes ACQBULK: {gmem_before_acq[:3]}"
+                        )
+                        assert ldg_after_acq and stg_after_acq, (
+                            f"{fname}: expected both LDG and STG after ACQBULK"
+                        )
+                        assert not ldg_const, (
+                            f"{fname}: non-coherent LDG.E.CONSTANT in consumer-PDL SASS: {ldg_const[:3]}"
+                        )
+            assert audited_group_funcs == 1, (
+                f"expected 1 audited Nvfp4DecodeRouteGroupAndZero kernel, got {audited_group_funcs}"
+            )
+
+        gen = torch.Generator(device="cpu").manual_seed(1)
+        logits = (torch.randn((m, num_experts), generator=gen) * 10.0 + 5.0).to(
+            device=device, dtype=torch.bfloat16
         )
-        k_grp(
-            p_ids,
-            p_wts,
-            p_dum,
-            p_dum,
-            p_dum,
-            p_ue,
-            p_us,
-            p_uc,
-            p_ut,
-            p_uw,
-            p_un,
-            p_out,
-            Int32(m),
-            Int32(m * top_k),
-            current_cuda_stream(),
-        )
+        output = torch.empty((m, k), dtype=torch.bfloat16, device=device)
+        topk_logits = output.view(torch.float32).reshape(-1)[: m * top_k].view(m, top_k)
+        topk_ids = torch.empty((m, top_k), dtype=torch.int32, device=device)
+        topk_weights = torch.empty((m, top_k), dtype=torch.float32, device=device)
+        u_expert = torch.empty((m * top_k,), dtype=torch.int32, device=device)
+        u_slot = torch.empty((m * top_k,), dtype=torch.int32, device=device)
+        u_count = torch.empty((m * top_k,), dtype=torch.int32, device=device)
+        u_tok = torch.empty((m * top_k * 8,), dtype=torch.int32, device=device)
+        u_wt = torch.empty((m * top_k * 8,), dtype=torch.float32, device=device)
+        u_num = torch.empty((1,), dtype=torch.int32, device=device)
+        dummy_i32 = torch.empty((1,), dtype=torch.int32, device=device)
+        u_nums = torch.empty((48,), dtype=torch.int32, device=device)
+        out_nz = torch.empty((48,), dtype=torch.int32, device=device)
+        big = torch.randn((64, 2560), dtype=torch.bfloat16, device=device)
+        w = torch.randn((2560, 2560), dtype=torch.bfloat16, device=device)
+        side = torch.cuda.Stream(device=device)
 
-    with torch.cuda.stream(side):
-        _ = big @ w
-    run_pair()
-    torch.cuda.synchronize()
-    expected_u = int(u_num.item())
-    assert 0 < expected_u <= m * top_k
-    assert int(torch.count_nonzero(output).item()) == 0
+        gmem = cute.AddressSpace.gmem
+        p_ids = make_ptr(Int32, topk_ids.data_ptr(), gmem, assumed_align=4)
+        p_wts = make_ptr(Float32, topk_weights.data_ptr(), gmem, assumed_align=4)
+        p_dum = make_ptr(Int32, dummy_i32.data_ptr(), gmem, assumed_align=4)
+        p_ue = make_ptr(Int32, u_expert.data_ptr(), gmem, assumed_align=4)
+        p_us = make_ptr(Int32, u_slot.data_ptr(), gmem, assumed_align=4)
+        p_uc = make_ptr(Int32, u_count.data_ptr(), gmem, assumed_align=4)
+        p_ut = make_ptr(Int32, u_tok.data_ptr(), gmem, assumed_align=4)
+        p_uw = make_ptr(Float32, u_wt.data_ptr(), gmem, assumed_align=4)
+        p_un = make_ptr(Int32, u_num.data_ptr(), gmem, assumed_align=4)
+        p_out = make_ptr(Uint32, output.data_ptr(), gmem, assumed_align=16)
 
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        for i in range(48):
-            ev = torch.cuda.Event()
-            ev.record()
-            with torch.cuda.stream(side):
-                side.wait_event(ev)
-                _ = big @ w
-            run_pair()
-            u_nums[i].copy_(u_num[0])
-            out_nz[i].copy_(output.view(torch.int16).abs().amax())
-            ev2 = torch.cuda.Event()
-            ev2.record(side)
-            torch.cuda.current_stream(device).wait_event(ev2)
+        def launch_group() -> None:
+            k_grp(
+                p_ids,
+                p_wts,
+                p_dum,
+                p_dum,
+                p_dum,
+                p_ue,
+                p_us,
+                p_uc,
+                p_ut,
+                p_uw,
+                p_un,
+                p_out,
+                Int32(m),
+                Int32(m * top_k),
+                current_cuda_stream(),
+            )
 
-    for _ in range(200):
-        graph.replay()
+        def run_pair() -> None:
+            topk_ids.fill_(-1)
+            topk_weights.zero_()
+            route_topk(
+                logits,
+                topk_logits,
+                topk_ids,
+                topk_weights,
+                renormalize=True,
+                score_func="softmax",
+            )
+            launch_group()
+
+        with torch.cuda.stream(side):
+            _ = big @ w
+        run_pair()
         torch.cuda.synchronize()
-        assert torch.all(u_nums == expected_u)
-        assert torch.all(out_nz == 0)
+        expected_u = int(u_num.item())
+        assert 0 < expected_u <= m * top_k
+        assert not bool(output.view(torch.int16).ne(0).any().item())
+        ref_ids = topk_ids.clone()
+        ref_wts = topk_weights.clone()
+        # Include -0.0 (0x80000000 -> BF16 int16(-32768)) alongside non-zero floats
+        # to catch both signed-min bit patterns and regular float writes on WAW races.
+        ref_logits = torch.full((m * top_k,), 1.0, dtype=torch.float32, device=device)
+        ref_logits[0::2] = -0.0
+        ref_u_expert = u_expert[:expected_u].clone()
+        ref_u_count = u_count[:expected_u].clone()
+        ref_u_tok = u_tok[: expected_u * 8].clone()
+        ref_u_wt = u_wt[: expected_u * 8].clone()
+
+        # 2. Deterministic early-release delayed PDL producer -> Nvfp4DecodeRouteGroupAndZero:
+        # verifies CTA 0 RAW safety against poisoned topk_ids/topk_weights and
+        # CTAs > 0 WAW safety against late aliased topk_logits writes.
+        def run_delayed_pair() -> None:
+            _impl.launch_triton(
+                _delayed_route_pdl_producer_kernel,
+                (1,),
+                topk_logits.view(-1),
+                topk_ids.view(-1),
+                topk_weights.view(-1),
+                ref_logits,
+                ref_ids.view(-1),
+                ref_wts.view(-1),
+                m * top_k,
+                BLOCK_N=128,
+                DELAY_NS=500_000,
+                launch_pdl=False,
+            )
+            launch_group()
+
+        run_delayed_pair()
+        torch.cuda.synchronize()
+
+        delayed_graph = torch.cuda.CUDAGraph()
+        try:
+            with torch.cuda.graph(delayed_graph):
+                run_delayed_pair()
+            for _ in range(3):
+                topk_ids.fill_(-1)
+                topk_weights.zero_()
+                u_num.fill_(-1)
+                u_expert.fill_(-1)
+                u_count.zero_()
+                u_tok.fill_(-1)
+                u_wt.zero_()
+                output.fill_(1.0)
+                torch.cuda.synchronize()
+                delayed_graph.replay()
+                torch.cuda.synchronize()
+                assert int(u_num.item()) == expected_u
+                assert torch.equal(u_expert[:expected_u], ref_u_expert)
+                assert torch.equal(u_count[:expected_u], ref_u_count)
+                for u_idx in range(expected_u):
+                    cnt = int(ref_u_count[u_idx].item())
+                    lo = u_idx * 8
+                    hi = lo + cnt
+                    assert torch.equal(u_tok[lo:hi], ref_u_tok[lo:hi])
+                    assert torch.equal(u_wt[lo:hi], ref_u_wt[lo:hi])
+                assert not bool(output.view(torch.int16).ne(0).any().item())
+        finally:
+            delayed_graph.reset()
+
+        # 3. 48-layer aliased-buffer route_topk -> Nvfp4DecodeRouteGroupAndZero
+        # CUDA-graph replay under concurrent side-stream GEMM load.
+        graph = torch.cuda.CUDAGraph()
+        try:
+            with torch.cuda.graph(graph):
+                for i in range(48):
+                    ev = torch.cuda.Event()
+                    ev.record()
+                    with torch.cuda.stream(side):
+                        side.wait_event(ev)
+                        _ = big @ w
+                    run_pair()
+                    u_nums[i].copy_(u_num[0])
+                    out_nz[i].copy_(
+                        output.view(torch.int16).ne(0).any().to(torch.int32)
+                    )
+                    ev2 = torch.cuda.Event()
+                    ev2.record(side)
+                    torch.cuda.current_stream(device).wait_event(ev2)
+
+            for _ in range(200):
+                graph.replay()
+                torch.cuda.synchronize()
+                assert torch.all(u_nums == expected_u)
+                assert torch.all(out_nz == 0)
+        finally:
+            graph.reset()
+    finally:
+        clear_compile_cache()
+        nvfp4_decode_tc_mod._COMPILED_CACHE.clear()
