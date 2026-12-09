@@ -76,7 +76,11 @@ def compressed_sparse_mla_decode_forward(
     cache_format: Literal["deepseek_v4", "deepseek_v41"] | None = None,
     mapper_launcher: object | None = None,
     prepared=None,
-) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+    mxfp8_wo_out: object | None = None,
+    positions: torch.Tensor | None = None,
+    cos_sin_cache: torch.Tensor | None = None,
+    mxfp8_heads_per_group: int | None = None,
+) -> torch.Tensor | object | tuple[torch.Tensor | object, torch.Tensor]:
     """Run compressed sparse MLA decode directly from compressed KV pages.
 
     ``out``, when given, is the final O destination: the kernel/merge writes it
@@ -269,10 +273,22 @@ def compressed_sparse_mla_decode_forward(
         + (indexed_indices_2d.shape[1] if has_indexed else 0),
     )
 
+    if mxfp8_wo_out is not None and out is not None:
+        raise ValueError(
+            "output and mxfp8_wo_out are mutually exclusive; pass out=None "
+            "when using fused MLA->MXFP8 WO output"
+        )
     if out is not None:
         _validate_compressed_sparse_mla_out(out, q3=q3)
     if rows == 0:
-        output = out if out is not None else scratch.output_buffer[:0]
+        if mxfp8_wo_out is not None:
+            return (mxfp8_wo_out, scratch.final_lse[:0]) if return_lse else mxfp8_wo_out
+        if out is not None:
+            output = out
+        else:
+            if scratch.output_buffer is None:
+                raise RuntimeError("workspace is missing MLA output buffer")
+            output = scratch.output_buffer[:0]
         return (output, scratch.final_lse[:0]) if return_lse else output
 
     # A prepared compressed execution owns one exact route.  In particular,
@@ -302,6 +318,15 @@ def compressed_sparse_mla_decode_forward(
             lse_scale=lse_scale,
             out=out,
             prepared=prepared,
+            mxfp8_wo_out=mxfp8_wo_out,
+            positions=positions,
+            cos_sin_cache=cos_sin_cache,
+            mxfp8_heads_per_group=mxfp8_heads_per_group,
+        )
+
+    if mxfp8_wo_out is not None:
+        raise ValueError(
+            "fused MLA->MXFP8 WO output is only supported on the single-pass prefill route"
         )
 
     if prepared is None:
@@ -375,7 +400,11 @@ def _run_sm120_compressed_prefill(
     lse_scale: Literal["base2", "natural"],
     out: torch.Tensor | None = None,
     prepared: object | None = None,
-) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+    mxfp8_wo_out: object | None = None,
+    positions: torch.Tensor | None = None,
+    cos_sin_cache: torch.Tensor | None = None,
+    mxfp8_heads_per_group: int | None = None,
+) -> torch.Tensor | object | tuple[torch.Tensor | object, torch.Tensor]:
     """Route a DSV4 prefill-like (extend/verify/draft_extend) compressed call to the
     active SM120 single-pass prefill.
 
@@ -407,7 +436,15 @@ def _run_sm120_compressed_prefill(
     )
 
     swa_indices_2d = _normalize_index_matrix(swa_indices, name="swa_indices")
-    if out is not None:
+    fuse_mxfp8_wo = mxfp8_wo_out is not None
+    if fuse_mxfp8_wo:
+        if out is not None:
+            raise ValueError(
+                "output and mxfp8_wo_out are mutually exclusive; pass out=None "
+                "when using fused MLA->MXFP8 WO output"
+            )
+        output = None
+    elif out is not None:
         output = out
     else:
         output = _get_mla_output_view(
@@ -442,15 +479,20 @@ def _run_sm120_compressed_prefill(
         # Compressed DSV4's single-pass route is always the selected MG route.
         # Runtime must not reread the legacy environment control.
         mg_enabled=True,
+        mxfp8_wo_out=mxfp8_wo_out,
+        positions=positions,
+        cos_sin_cache=cos_sin_cache,
+        mxfp8_heads_per_group=mxfp8_heads_per_group,
         **extra_kwargs,
     )
     if isinstance(result, tuple) and result and not isinstance(result[0], torch.Tensor):
-        return result
-    _, lse_base2 = result
+        if not fuse_mxfp8_wo or result[0] is not mxfp8_wo_out:
+            return result
+    primary_out, lse_base2 = result
     if not return_lse:
-        return output
+        return primary_out
     lse = lse_base2 if lse_scale == "base2" else (lse_base2.mul_(_LN2))
-    return output, lse
+    return primary_out, lse
 
 
 def _stage_fixed_compressed_sparse_mla_inputs(

@@ -438,6 +438,20 @@ def test_cluster_allreduce_post_y_norm_bit_exact_simulation(
     assert CLUSTER_AR_MHC_MAX_TOKENS == 256
     assert _split_lagged_mod._CLUSTER_AR_MHC_MAX_ROW_BLOCKS == 128
     assert CLUSTER_AR_MHC_ONESHOT_MAX_TOKENS == 1
+    required_sms = max(
+        36,
+        min(tokens, _split_lagged_mod._CLUSTER_AR_MHC_MAX_ROW_BLOCKS)
+        * cluster_allreduce_cluster_size(tokens),
+    )
+    visible_sms = _split_lagged_mod._available_sm_count(device)
+    if visible_sms is not None and visible_sms < required_sms:
+        assert not supports_cluster_allreduce_post_y_norm(
+            device, tokens, hidden, torch.bfloat16, world_size
+        )
+        pytest.skip(
+            f"requires >= {required_sms} SMs for full-grid Lamport co-residency, "
+            f"device has {visible_sms}"
+        )
     assert supports_cluster_allreduce_post_y_norm(
         device, tokens, hidden, torch.bfloat16, world_size
     )
@@ -687,10 +701,13 @@ def test_cluster_allreduce_sizing_and_transport_policy():
     for m in (5, 8, 16):
         assert cluster_allreduce_cluster_size(m) == 1
         assert split_lagged_cluster_size(m) == 8
-    for m in (17, 32, 48):
+    for m in (17, 32, 41):
         assert cluster_allreduce_cluster_size(m) == 1
         assert split_lagged_cluster_size(m) == 4
-    for m in (49, 64, 128):
+    for m in (42, 48, 64):
+        assert cluster_allreduce_cluster_size(m) == 1
+        assert split_lagged_cluster_size(m) == 2
+    for m in (65, 128):
         assert cluster_allreduce_cluster_size(m) == 1
         assert split_lagged_cluster_size(m) == 1
 
@@ -970,6 +987,11 @@ def test_compile_cluster_allreduce_post_y_norm_no_unreachable_cs8(monkeypatch):
             "get_device_properties",
             lambda _dev=None: SimpleNamespace(multi_processor_count=188),
         )
+        monkeypatch.setattr(
+            _split_lagged_mod,
+            "_stream_green_ctx_sm_count",
+            lambda *_args, **_kwargs: None,
+        )
         monkeypatch.setattr(_split_lagged_mod, "current_cuda_stream", lambda: None)
         monkeypatch.setattr(
             _split_lagged_mod, "cuda_stream_from_int_or_current", lambda _s: None
@@ -1086,6 +1108,7 @@ def test_green_context_and_available_sms_sm_guard(monkeypatch):
             "get_device_properties",
             lambda _dev=None: SimpleNamespace(multi_processor_count=188),
         )
+        monkeypatch.setattr(torch.cuda, "is_initialized", lambda: True)
         monkeypatch.setattr(
             torch.cuda, "current_stream", lambda _dev=None: active_stream["cur"]
         )
@@ -1111,6 +1134,12 @@ def test_green_context_and_available_sms_sm_guard(monkeypatch):
             _split_lagged_mod.cuda,
             "cuGreenCtxGetDevResource",
             fake_cu_green_ctx_get_dev_resource,
+            raising=False,
+        )
+        monkeypatch.setattr(
+            _split_lagged_mod.cuda,
+            "cuCtxGetCurrent",
+            lambda: (cuda.CUresult.CUDA_SUCCESS, 0),
             raising=False,
         )
         monkeypatch.setattr(_split_lagged_mod, "b12x_compile", fake_compile)
@@ -1785,6 +1814,20 @@ def test_cluster_allreduce_post_y_norm_50_iter_zero_alloc_cuda_graph(tokens: int
     device = torch.device("cuda", torch.cuda.current_device())
     ordinal = int(device.index or 0)
     hidden, world_size = 5120, 4
+    required_sms = max(
+        36,
+        min(tokens, _split_lagged_mod._CLUSTER_AR_MHC_MAX_ROW_BLOCKS)
+        * cluster_allreduce_cluster_size(tokens),
+    )
+    visible_sms = _split_lagged_mod._available_sm_count(device)
+    if visible_sms is not None and visible_sms < required_sms:
+        assert not supports_cluster_allreduce_post_y_norm(
+            device, tokens, hidden, torch.bfloat16, world_size
+        )
+        pytest.skip(
+            f"requires >= {required_sms} SMs for full-grid Lamport co-residency, "
+            f"device has {visible_sms}"
+        )
     transport = cluster_allreduce_transport(tokens, world_size)
 
     shard_packs = tokens * (hidden // 8)

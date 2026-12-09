@@ -1006,6 +1006,7 @@ def ld_shared_u16_offset(
     smem_addr: Int32,
     byte_offset: int,
     *,
+    ordered: bool = False,
     loc=None,
     ip=None,
 ) -> Uint16:
@@ -1014,7 +1015,8 @@ def ld_shared_u16_offset(
     Keeping the result as i16 lets NVVM select a PTX ``%rs`` operand and
     avoids a redundant ``cvt.u16.u32`` before packed FP8 decode. Embedding the
     displacement also avoids materializing one address register per unrolled
-    K step.
+    K step. Pass ``ordered=True`` in pipelined loops that reuse shared-memory
+    slots across stages so LLVM cannot hoist or CSE the load.
     """
     offset = int(byte_offset)
     address = f"[$1+{offset}]" if offset else "[$1]"
@@ -1024,7 +1026,7 @@ def ld_shared_u16_offset(
             [Int32(smem_addr).ir_value(loc=loc, ip=ip)],
             f"ld.shared.u16 $0, {address};",
             "=h,r",
-            has_side_effects=False,
+            has_side_effects=bool(ordered),
             is_align_stack=False,
             asm_dialect=llvm.AsmDialect.AD_ATT,
             loc=loc,
@@ -1038,6 +1040,7 @@ def ld_shared_u8_offset(
     smem_addr: Int32,
     byte_offset: int,
     *,
+    ordered: bool = False,
     loc=None,
     ip=None,
 ) -> Uint32:
@@ -1045,7 +1048,9 @@ def ld_shared_u8_offset(
 
     This is the native ``ld.shared.u8`` form used for UE8M0 scale tables.  A
     common row base plus an immediate displacement keeps the unrolled scale
-    cache free of word-alignment, shift, and mask instructions.
+    cache free of word-alignment, shift, and mask instructions. Pass
+    ``ordered=True`` in pipelined loops that reuse shared-memory slots across
+    stages so LLVM cannot hoist or CSE the load.
     """
     offset = int(byte_offset)
     address = f"[$1+{offset}]" if offset else "[$1]"
@@ -1055,7 +1060,7 @@ def ld_shared_u8_offset(
             [Int32(smem_addr).ir_value(loc=loc, ip=ip)],
             f"ld.shared.u8 $0, {address};",
             "=r,r",
-            has_side_effects=False,
+            has_side_effects=bool(ordered),
             is_align_stack=False,
             asm_dialect=llvm.AsmDialect.AD_ATT,
             loc=loc,
@@ -1427,29 +1432,10 @@ def ld_shared_u8(smem_addr: Int32, *, loc=None, ip=None) -> Uint8:
 
 @dsl_user_op
 def ld_shared_u16_zx(smem_addr: Int32, *, loc=None, ip=None) -> Uint32:
-    """Load a shared halfword zero-extended into a 32-bit register."""
-    return Uint32(
-        llvm.inline_asm(
-            T.i32(),
-            [Int32(smem_addr).ir_value(loc=loc, ip=ip)],
-            "ld.shared.u16 $0, [$1];",
-            "=r,r",
-            has_side_effects=False,
-            is_align_stack=False,
-            asm_dialect=llvm.AsmDialect.AD_ATT,
-            loc=loc,
-            ip=ip,
-        )
-    )
+    """Load a shared halfword zero-extended into a 32-bit register.
 
-
-@dsl_user_op
-def ld_shared_u16_zx_ordered(smem_addr: Int32, *, loc=None, ip=None) -> Uint32:
-    """Load a shared halfword zero-extended, ordered with other shared accesses.
-
-    Unlike ``ld_shared_u16_zx`` the load is not CSE-able: pipelined stages
-    reuse the same shared address for new data, which a pure load would read
-    once and keep.
+    Ordered against barriers, proxy fences, and pipelined shared-memory slot
+    reuse so LLVM cannot hoist or CSE loads across stages.
     """
     return Uint32(
         llvm.inline_asm(

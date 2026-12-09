@@ -7,6 +7,7 @@ Hierarchical block selection retains its mandatory newest scored block.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import os
 
 import cuda.bindings.driver as cuda
 import cutlass
@@ -36,12 +37,14 @@ from b12x._lib.intrinsics.memory import (
     u32_as_f32,
 )
 from b12x._lib.intrinsics.atomics import (
+    atomic_add_global_i32,
     atomic_add_shared_i32,
     ld_shared_i32,
     ld_shared_u32,
     red_add_shared_i32,
     st_shared_i32,
 )
+from b12x._lib.intrinsics.sync import threadfence
 from ..._lib.runtime_control import raise_if_kernel_resolution_frozen
 from b12x._lib.utils.device import current_cuda_stream, effective_cooperative_sms
 from b12x._lib.utils.pointers import make_ptr
@@ -1890,12 +1893,98 @@ def _resolve_request_row(
     return res
 
 
-def multiquery_scratch_shapes(rows: int, ctas: int) -> dict:
+@dsl_user_op
+def _ld_global_cg_i32(addr: Int64, *, loc=None, ip=None) -> Int32:
+    return Int32(
+        llvm.inline_asm(
+            T.i32(),
+            [Int64(addr).ir_value(loc=loc, ip=ip)],
+            "ld.global.cg.s32 $0, [$1];",
+            "=r,l",
+            has_side_effects=True,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def _ld_global_cg_u16(addr: Int64, *, loc=None, ip=None) -> Uint16:
+    return Uint16(
+        llvm.inline_asm(
+            T.i16(),
+            [Int64(addr).ir_value(loc=loc, ip=ip)],
+            "ld.global.cg.u16 $0, [$1];",
+            "=h,l",
+            has_side_effects=True,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+def _parse_bool_env(name: str, default: bool) -> bool:
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    norm = raw.strip().lower()
+    if norm in ("1", "true", "on", "yes"):
+        return True
+    if norm in ("0", "false", "off", "no"):
+        return False
+    raise ValueError(f"unrecognized {name} value: {raw!r}")
+
+
+def dsa_hier_prefilter_enabled() -> bool:
+    """Return True when MultiQuery merge filters partitions against cutoff before trimming.
+
+    Guarded by ``B12X_DSA_HIER_PREFILTER`` (default ``"1"``). Filtering
+    candidates against ``cutoff`` in registers before checking the 2048-slot
+    carry overflow avoids redundant serial ``_trim_smem_u16_512`` calls.
+    """
+    return _parse_bool_env("B12X_DSA_HIER_PREFILTER", True)
+
+
+def dsa_mq_merge_split_enabled() -> bool:
+    """Return True when MultiQueryFusedMXFP4 uses parallel split-merge for rows <= 64.
+
+    Guarded by ``B12X_DSA_MQ_MERGE_SPLIT`` (default ``"1"``). Splits each row's
+    partition merge across ``2..4`` CTAs (``grid=(rows, merge_splits, 1)``) so
+    mid-batch decode fills SM120 and cuts merge latency.
+    """
+    return _parse_bool_env("B12X_DSA_MQ_MERGE_SPLIT", True)
+
+
+def multiquery_merge_splits(rows: int, ctas: int, sms: int) -> int:
+    """Return parallel split-merge CTA count per row in ``{1, 2, 4}`` for dense MultiQuery."""
+    rows = int(rows)
+    ctas = int(ctas)
+    sms = max(1, int(sms))
+    if not dsa_mq_merge_split_enabled() or rows < 1 or rows > 64 or ctas < 16:
+        return 1
+    if rows * 4 <= sms:
+        return 4
+    if rows * 2 <= sms:
+        return 2
+    return 1
+
+
+def multiquery_scratch_shapes(rows: int, ctas: int, *, merge_splits: int = 1) -> dict:
     """Return dtype/shape pairs for bounded multi-query dense MXFP4 scratch."""
     if rows < 1 or ctas < 1:
         raise ValueError("multiquery rows and CTA count must be positive")
-    partial_shape = (rows, ctas, 512) if ctas > 1 else (1,)
-    count_shape = (rows, ctas) if ctas > 1 else (1,)
+    ms = int(merge_splits)
+    if ms not in (1, 2, 4):
+        raise ValueError(f"multiquery merge_splits must be in (1, 2, 4), got {ms}")
+    eff_ms = ms if (ctas > 1 and ms > 1) else 1
+    partial_stride = ctas + (eff_ms if eff_ms > 1 else 0)
+    count_stride = ctas + (eff_ms + 1 if eff_ms > 1 else 0)
+    partial_shape = (rows, partial_stride, 512) if ctas > 1 else (1,)
+    count_shape = (rows, count_stride) if ctas > 1 else (1,)
     return {
         "selected_values": (torch.float32, (rows, 512)),
         "partial_indices": (torch.int32, partial_shape),
@@ -1908,7 +1997,7 @@ def multiquery_scratch_shapes(rows: int, ctas: int) -> dict:
 class MultiQueryFusedMXFP4:
     """Request-grouped multi-query MXFP4 dense scorer and exact top-512 selector.
 
-    Groups up to ``q_tile`` queries in one 512-thread CTA so queries sharing
+    Groups up to ``q_tile`` queries in one 1024-thread CTA so queries sharing
     physical pages load each 68-byte MXFP4 key once into registers and multiply
     against all grouped queries' staged SMEM heads via ``m16n8k64``.
     """
@@ -1919,6 +2008,9 @@ class MultiQueryFusedMXFP4:
         page_size: int,
         ctas: int = 1,
         q_tile: int = 8,
+        *,
+        prefilter: bool | None = None,
+        merge_splits: int = 1,
     ):
         if heads < 1 or heads > 64 or 64 % heads:
             raise ValueError("MXFP4 heads must divide 64")
@@ -1928,10 +2020,26 @@ class MultiQueryFusedMXFP4:
             raise ValueError("invalid multiquery CTA count")
         if q_tile not in (2, 4, 8):
             raise ValueError("multiquery q_tile must be 2, 4, or 8")
+        if int(merge_splits) not in (1, 2, 4):
+            raise ValueError(
+                f"multiquery merge_splits must be in (1, 2, 4), got {merge_splits}"
+            )
         self.heads = int(heads)
         self.page_size = int(page_size)
         self.ctas = int(ctas)
         self.q_tile = int(q_tile)
+        self.prefilter = (
+            dsa_hier_prefilter_enabled() if prefilter is None else bool(prefilter)
+        )
+        self.merge_splits_active = (
+            int(merge_splits) if (int(merge_splits) > 1 and self.ctas > 1) else 1
+        )
+        self.partial_stride = self.ctas + (
+            self.merge_splits_active if self.merge_splits_active > 1 else 0
+        )
+        self.count_stride = self.ctas + (
+            self.merge_splits_active + 1 if self.merge_splits_active > 1 else 0
+        )
 
     @cute.jit
     def local(
@@ -2009,8 +2117,8 @@ class MultiQueryFusedMXFP4:
             _flat(partial_counts),
             rows,
         ).launch(
-            grid=(Int64(rows), 1, 1),
-            block=(512, 1, 1),
+            grid=(Int64(rows), Int64(self.merge_splits_active), 1),
+            block=(1024, 1, 1),
             stream=stream,
         )
 
@@ -2052,6 +2160,15 @@ class MultiQueryFusedMXFP4:
 
         if (block == Int32(0)) & (tx < Int32(2)):
             merge_state[tx] = Int32(0)
+        if cutlass.const_expr(self.merge_splits_active > 1):
+            if block == Int32(0):
+                z = tx
+                while z < rows:
+                    partial_counts[
+                        Int64(z) * Int64(self.count_stride)
+                        + Int64(self.ctas + self.merge_splits_active)
+                    ] = Int32(0)
+                    z += Int32(1024)
 
         smem = cutlass.utils.SmemAllocator()
         num_ht = (self.heads + 7) // 8
@@ -2479,9 +2596,9 @@ class MultiQueryFusedMXFP4:
                         threads=1024,
                     )
                 if cutlass.const_expr(self.ctas > 1):
-                    pbase = (Int64(r) * Int64(self.ctas) + Int64(partition)) * Int64(
-                        512
-                    )
+                    pbase = (
+                        Int64(r) * Int64(self.partial_stride) + Int64(partition)
+                    ) * Int64(512)
                     if tx < cnt:
                         partial_values[pbase + Int64(tx)] = Uint16(
                             carry_val[ql * Int32(carry_cap) + tx]
@@ -2491,7 +2608,7 @@ class MultiQueryFusedMXFP4:
                         )
                     if tx == Int32(0):
                         partial_counts[
-                            Int64(r) * Int64(self.ctas) + Int64(partition)
+                            Int64(r) * Int64(self.count_stride) + Int64(partition)
                         ] = cnt
                 else:
                     _bitonic_sort_512_u16_to_out(
@@ -2506,6 +2623,183 @@ class MultiQueryFusedMXFP4:
                     )
                     cute.arch.sync_threads()
 
+    @cute.jit
+    def _merge_partition_range(
+        self,
+        partial_indices,
+        partial_values,
+        partial_counts,
+        carry_val,
+        carry_idx,
+        hist,
+        out_slots,
+        scalars,
+        scalars_addr: Uint32,
+        row: Int32,
+        p_start: Int32,
+        p_end: Int32,
+        tx: Int32,
+        lane: Int32,
+        lt_mask: Uint32,
+    ) -> Int32:
+        if tx == Int32(0):
+            _smem_st_i32(scalars_addr, Int32(4), Int32(0))
+            if cutlass.const_expr(self.prefilter):
+                _smem_st_i32(scalars_addr, Int32(5), Int32(0))
+                _smem_st_i32(scalars_addr, Int32(6), Int32(0))
+                _smem_st_i32(scalars_addr, Int32(7), Int32(0))
+        cute.arch.sync_threads()
+
+        cutoff = Uint32(0x007F)
+        half = tx >> Int32(9)
+        t512 = tx & Int32(511)
+        on = Int32(0)
+        acc_slot = Int32(5)
+        n_parts = cutlass.max(Int32(0), p_end - p_start)
+        num_pairs = (n_parts + Int32(1)) // Int32(2)
+        pair = Int32(0)
+        while pair < num_pairs:
+            part0 = p_start + pair * Int32(2)
+            part1 = part0 + Int32(1)
+            cnt0 = Int32(
+                partial_counts[Int64(row) * Int64(self.count_stride) + Int64(part0)]
+            )
+            cnt1 = Int32(0)
+            if part1 < p_end:
+                cnt1 = Int32(
+                    partial_counts[Int64(row) * Int64(self.count_stride) + Int64(part1)]
+                )
+            if cnt0 + cnt1 > Int32(0):
+                if cutlass.const_expr(self.prefilter):
+                    next_acc_slot = (
+                        acc_slot + Int32(1) if acc_slot < Int32(7) else Int32(5)
+                    )
+                    my_part = part0 + half
+                    my_cnt = cnt0 if half == Int32(0) else cnt1
+                    u = Uint32(0xFF80)
+                    idx_v = Int32(-1)
+                    acc = cutlass.Boolean(False)
+                    if t512 < my_cnt:
+                        pbase = (
+                            Int64(row) * Int64(self.partial_stride) + Int64(my_part)
+                        ) * Int64(512)
+                        u = Uint32(partial_values[pbase + Int64(t512)])
+                        idx_v = Int32(partial_indices[pbase + Int64(t512)])
+                        acc = _bf16_bits_to_ordered(u) > cutoff
+                    mask = cute.arch.vote_ballot_sync(acc)
+                    wn = Int32(cute.arch.popc(mask))
+                    rel_base = Int32(0)
+                    if (lane == Int32(0)) & (wn > Int32(0)):
+                        rel_base = _smem_xadd_i32(scalars_addr, acc_slot, wn)
+                    rel_base = cute.arch.shuffle_sync(rel_base, Int32(0))
+                    if tx == Int32(0):
+                        _smem_st_i32(scalars_addr, next_acc_slot, Int32(0))
+                    cute.arch.sync_threads()
+                    accepted = _smem_ld_i32(scalars_addr, acc_slot)
+                    acc_slot = next_acc_slot
+                    if accepted > Int32(0):
+                        if on + accepted > Int32(2048):
+                            on, cutoff = _trim_smem_u16_512(
+                                carry_val,
+                                carry_idx,
+                                Int32(0),
+                                on,
+                                tx,
+                                hist,
+                                out_slots,
+                                scalars,
+                                threads=1024,
+                            )
+                            if tx == Int32(0):
+                                _smem_st_i32(scalars_addr, Int32(4), on)
+                            cute.arch.sync_threads()
+                            acc2 = acc & (_bf16_bits_to_ordered(u) > cutoff)
+                            mask2 = cute.arch.vote_ballot_sync(acc2)
+                            wn2 = Int32(cute.arch.popc(mask2))
+                            if wn2 > Int32(0):
+                                wbase = Int32(0)
+                                if lane == Int32(0):
+                                    wbase = _smem_xadd_i32(scalars_addr, Int32(4), wn2)
+                                wbase = cute.arch.shuffle_sync(wbase, Int32(0))
+                                if acc2:
+                                    slot = wbase + Int32(
+                                        cute.arch.popc(mask2 & lt_mask)
+                                    )
+                                    carry_val[slot] = Uint16(u)
+                                    carry_idx[slot] = idx_v
+                            cute.arch.sync_threads()
+                            on = _smem_ld_i32(scalars_addr, Int32(4))
+                        else:
+                            if acc:
+                                slot = (
+                                    on
+                                    + rel_base
+                                    + Int32(cute.arch.popc(mask & lt_mask))
+                                )
+                                carry_val[slot] = Uint16(u)
+                                carry_idx[slot] = idx_v
+                            on = on + accepted
+                else:
+                    on = _smem_ld_i32(scalars_addr, Int32(4))
+                    if on + cnt0 + cnt1 > Int32(2048):
+                        on, cutoff = _trim_smem_u16_512(
+                            carry_val,
+                            carry_idx,
+                            Int32(0),
+                            on,
+                            tx,
+                            hist,
+                            out_slots,
+                            scalars,
+                            threads=1024,
+                        )
+                        if tx == Int32(0):
+                            _smem_st_i32(scalars_addr, Int32(4), on)
+                    cute.arch.sync_threads()
+                    my_part = part0 + half
+                    my_cnt = cnt0 if half == Int32(0) else cnt1
+                    u = Uint32(0xFF80)
+                    idx_v = Int32(-1)
+                    acc = False
+                    if t512 < my_cnt:
+                        pbase = (
+                            Int64(row) * Int64(self.partial_stride) + Int64(my_part)
+                        ) * Int64(512)
+                        u = Uint32(partial_values[pbase + Int64(t512)])
+                        idx_v = Int32(partial_indices[pbase + Int64(t512)])
+                        acc = _bf16_bits_to_ordered(u) > cutoff
+                    mask = cute.arch.vote_ballot_sync(acc)
+                    wn = Int32(cute.arch.popc(mask))
+                    if wn > Int32(0):
+                        wbase = Int32(0)
+                        if lane == Int32(0):
+                            wbase = _smem_xadd_i32(scalars_addr, Int32(4), wn)
+                        wbase = cute.arch.shuffle_sync(wbase, Int32(0))
+                        if acc:
+                            slot = wbase + Int32(cute.arch.popc(mask & lt_mask))
+                            carry_val[slot] = Uint16(u)
+                            carry_idx[slot] = idx_v
+                    cute.arch.sync_threads()
+            pair += Int32(1)
+
+        if cutlass.const_expr(self.prefilter):
+            cute.arch.sync_threads()
+        else:
+            on = _smem_ld_i32(scalars_addr, Int32(4))
+        if on > Int32(512):
+            on, _ = _trim_smem_u16_512(
+                carry_val,
+                carry_idx,
+                Int32(0),
+                on,
+                tx,
+                hist,
+                out_slots,
+                scalars,
+                threads=1024,
+            )
+        return on
+
     @cute.kernel
     def merge_kernel(
         self,
@@ -2517,9 +2811,10 @@ class MultiQueryFusedMXFP4:
         rows: Int32,
     ):
         tx_u, _, _ = cute.arch.thread_idx()
-        bx_u, _, _ = cute.arch.block_idx()
+        bx_u, by_u, _ = cute.arch.block_idx()
         tx = Int32(tx_u)
         row = Int32(bx_u)
+        by = Int32(by_u)
         lane = tx % Int32(32)
         lt_mask = (Uint32(1) << Uint32(lane)) - Uint32(1)
 
@@ -2537,63 +2832,110 @@ class MultiQueryFusedMXFP4:
         scalars = smem.allocate_tensor(Int32, cute.make_layout((8,)), byte_alignment=16)
         scalars_addr = shared_ptr_to_u32(scalars.iterator)
 
-        if tx == Int32(0):
-            _smem_st_i32(scalars_addr, Int32(4), Int32(0))
-        cute.arch.sync_threads()
-        cutoff = Uint32(0x007F)
-
-        for part in cutlass.range(self.ctas):
-            pbase = (Int64(row) * Int64(self.ctas) + Int64(part)) * Int64(512)
-            cnt = Int32(partial_counts[Int64(row) * Int64(self.ctas) + Int64(part)])
-            on = _smem_ld_i32(scalars_addr, Int32(4))
-            if on + cnt > Int32(2048):
-                on, cutoff = _trim_smem_u16_512(
-                    carry_val,
-                    carry_idx,
-                    Int32(0),
-                    on,
-                    tx,
-                    hist,
-                    out_slots,
-                    scalars,
-                    threads=512,
-                )
-                if tx == Int32(0):
-                    _smem_st_i32(scalars_addr, Int32(4), on)
-            cute.arch.sync_threads()
-            if cnt > Int32(0):
-                u = Uint32(0xFF80)
-                idx_v = Int32(-1)
-                acc = False
-                if tx < cnt:
-                    u = Uint32(partial_values[pbase + Int64(tx)])
-                    idx_v = Int32(partial_indices[pbase + Int64(tx)])
-                    acc = _bf16_bits_to_ordered(u) > cutoff
-                mask = cute.arch.vote_ballot_sync(acc)
-                wn = Int32(cute.arch.popc(mask))
-                wbase = Int32(0)
-                if (lane == Int32(0)) & (wn > Int32(0)):
-                    wbase = _smem_xadd_i32(scalars_addr, Int32(4), wn)
-                wbase = cute.arch.shuffle_sync(wbase, Int32(0))
-                if acc:
-                    slot = wbase + Int32(cute.arch.popc(mask & lt_mask))
-                    carry_val[slot] = Uint16(u)
-                    carry_idx[slot] = idx_v
-                cute.arch.sync_threads()
-
-        on = _smem_ld_i32(scalars_addr, Int32(4))
-        if on > Int32(512):
-            on, _ = _trim_smem_u16_512(
+        eff_ctas = Int32(self.ctas)
+        if cutlass.const_expr(self.merge_splits_active == 1):
+            on = self._merge_partition_range(
+                partial_indices,
+                partial_values,
+                partial_counts,
                 carry_val,
                 carry_idx,
-                Int32(0),
-                on,
-                tx,
                 hist,
                 out_slots,
                 scalars,
-                threads=512,
+                scalars_addr,
+                row,
+                Int32(0),
+                eff_ctas,
+                tx,
+                lane,
+                lt_mask,
             )
-        _bitonic_sort_512_u16_to_out(
-            out_indices, out_values, row, carry_idx, carry_val, Int32(0), on, tx
-        )
+            _bitonic_sort_512_u16_to_out(
+                out_indices, out_values, row, carry_idx, carry_val, Int32(0), on, tx
+            )
+        else:
+            p_start = (eff_ctas * by) // Int32(self.merge_splits_active)
+            p_end = (eff_ctas * (by + Int32(1))) // Int32(self.merge_splits_active)
+            sub_n = self._merge_partition_range(
+                partial_indices,
+                partial_values,
+                partial_counts,
+                carry_val,
+                carry_idx,
+                hist,
+                out_slots,
+                scalars,
+                scalars_addr,
+                row,
+                p_start,
+                p_end,
+                tx,
+                lane,
+                lt_mask,
+            )
+            dst_slot = Int32(self.ctas) + by
+            pbase = (Int64(row) * Int64(self.partial_stride) + Int64(dst_slot)) * Int64(
+                512
+            )
+            if tx < sub_n:
+                partial_values[pbase + Int64(tx)] = Uint16(carry_val[tx])
+                partial_indices[pbase + Int64(tx)] = Int32(carry_idx[tx])
+            if tx == Int32(0):
+                partial_counts[
+                    Int64(row) * Int64(self.count_stride) + Int64(dst_slot)
+                ] = sub_n
+            threadfence()
+            cute.arch.sync_threads()
+            counter_idx = Int64(row) * Int64(self.count_stride) + Int64(
+                self.ctas + self.merge_splits_active
+            )
+            if tx == Int32(0):
+                counter_addr = get_ptr_as_int64(partial_counts, counter_idx)
+                arrived = atomic_add_global_i32(counter_addr, Int32(1)) + Int32(1)
+                _smem_st_i32(scalars_addr, Int32(0), arrived)
+            cute.arch.sync_threads()
+            if _smem_ld_i32(scalars_addr, Int32(0)) == Int32(self.merge_splits_active):
+                threadfence()
+                if tx == Int32(0):
+                    partial_counts[counter_idx] = Int32(0)
+                # Direct L2-coherent (.cg) gather of 2 or 4 sub-merger outputs
+                # (total <= 4 * 512 = 2048 = carry_val capacity).
+                c_row_base = Int64(row) * Int64(self.count_stride) + Int64(self.ctas)
+                total_n = Int32(0)
+                for sp in cutlass.range_constexpr(self.merge_splits_active):
+                    c_addr = get_ptr_as_int64(partial_counts, c_row_base + Int64(sp))
+                    c_sp = _ld_global_cg_i32(c_addr)
+                    if tx < c_sp:
+                        src_off = (
+                            Int64(row) * Int64(self.partial_stride)
+                            + Int64(self.ctas + sp)
+                        ) * Int64(512) + Int64(tx)
+                        v_addr = get_ptr_as_int64(partial_values, src_off)
+                        i_addr = get_ptr_as_int64(partial_indices, src_off)
+                        carry_val[total_n + tx] = _ld_global_cg_u16(v_addr)
+                        carry_idx[total_n + tx] = _ld_global_cg_i32(i_addr)
+                    total_n += c_sp
+                cute.arch.sync_threads()
+                if total_n > Int32(512):
+                    total_n, _ = _trim_smem_u16_512(
+                        carry_val,
+                        carry_idx,
+                        Int32(0),
+                        total_n,
+                        tx,
+                        hist,
+                        out_slots,
+                        scalars,
+                        threads=1024,
+                    )
+                _bitonic_sort_512_u16_to_out(
+                    out_indices,
+                    out_values,
+                    row,
+                    carry_idx,
+                    carry_val,
+                    Int32(0),
+                    total_n,
+                    tx,
+                )

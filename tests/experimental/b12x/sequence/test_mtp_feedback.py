@@ -196,7 +196,7 @@ def test_state_norm_uses_one_flattened_stream_group() -> None:
 def test_bind_rejects_bad_shapes_dtypes_and_mutable_aliases() -> None:
     device = require_sm120()
     binding, tensors = _make_case(device=device, max_tokens=2)
-    planned = binding.execution
+    planned = binding.plan
     bad = dict(tensors)
     bad["token_norm_weight"] = torch.empty((2559,), dtype=torch.bfloat16, device=device)
     with pytest.raises(ValueError, match="token_norm_weight must have shape"):
@@ -249,7 +249,7 @@ def test_zero_tokens_is_a_noop_and_live_count_is_capacity_checked() -> None:
     torch.testing.assert_close(tensors["output"], output_before, rtol=0, atol=0)
     for tokens in (-1, 4):
         with pytest.raises(ValueError, match="tokens="):
-            mtp.bind(binding.execution, **tensors, tokens=tokens)
+            mtp.bind(binding.plan, **tensors, tokens=tokens)
 
 
 @pytest.mark.parametrize("hidden_size", (2048, 2560))
@@ -335,7 +335,7 @@ def test_capacity_specialization_is_reused_for_distinct_live_counts_when_frozen(
     one_token, tensors = _make_case(device=device, max_tokens=17, tokens=1)
     with kernel_resolution_guard("MTP live rows reuse prepared capacity kernels"):
         for tokens in (1, 17, 0, 3):
-            binding = mtp.bind(one_token.execution, **tensors, tokens=tokens)
+            binding = mtp.bind(one_token.plan, **tensors, tokens=tokens)
             expected = _reference(binding)
             actual = mtp.run(binding)
             torch.cuda.synchronize(device)
@@ -352,7 +352,7 @@ def test_target_geometry_cuda_graph_replay_uses_bound_storage() -> None:
         hidden_size=2560,
     )
     _parameterize_weights(tensors)
-    binding = mtp.bind(binding.execution, **tensors, tokens=3)
+    binding = mtp.bind(binding.plan, **tensors, tokens=3)
     mtp.run(binding)
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
@@ -592,7 +592,7 @@ def test_target_torch_compile_accepts_parameter_weights() -> None:
         hidden_size=2560,
     )
     _parameterize_weights(tensors)
-    binding = mtp.bind(binding.execution, **tensors, tokens=1)
+    binding = mtp.bind(binding.plan, **tensors, tokens=1)
 
     def launch() -> torch.Tensor:
         return mtp.run(binding)

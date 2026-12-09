@@ -16,6 +16,7 @@ from b12x._lib.compile_plan import attach_programs, load_programs
 from b12x._lib.compile_pool import CompileJob
 from b12x._lib.compiler import KernelCompileSpec, run_compiled
 from b12x._lib.compiler import compile as b12x_compile
+from b12x._lib.device_constants import allocate_constant
 from b12x._lib.program_cache import program_cache
 from b12x._lib.scratch import (
     ScratchBufferSpec,
@@ -1212,8 +1213,8 @@ def make_plan(caps, *, invocation=None, override=None) -> Plan:
             config=cfg,
             device=dev,
             programs=programs,
-            dummy_u32=torch.zeros((1,), dtype=torch.uint32, device=dev),
-            dummy_i32=torch.zeros((1,), dtype=torch.int32, device=dev),
+            dummy_u32=allocate_constant((1,), dtype=torch.uint32, device=dev).zero_(),
+            dummy_i32=allocate_constant((1,), dtype=torch.int32, device=dev).zero_(),
         )
         return attach_programs(state, *programs.values())
 

@@ -1519,6 +1519,10 @@ def paged_attention_forward(
             bool(single_qtile_decode_graph),
             bool(regularized_decode_graph),
             bool(use_laguna_decode_analytic_kernel),
+            int(plan.page_table_shape[0]) if use_laguna_decode_analytic_kernel else 0,
+            int(plan.total_num_partial_rows)
+            if use_laguna_decode_analytic_kernel
+            else 0,
             bool(plan.mode == "decode"),
             bool(use_native_fp8_qk),
             bool(use_native_fp8_pv),
@@ -1530,6 +1534,8 @@ def paged_attention_forward(
             bool(plan.msa_block_sparse),
             bool(getattr(plan, "msa_union_tile", False)),
             bool(use_laguna_verify_kernel),
+            int(plan.page_table_shape[0]) if use_laguna_verify_kernel else 0,
+            int(laguna_verify_max_chunks),
             bool(laguna_verify_two_wave_b1),
             bool(laguna_verify_use_tma),
             int(page_size),
@@ -1713,7 +1719,7 @@ def paged_attention_forward(
         forward_args.extend((relative_bias_factors_arg, relative_bias_projection_arg))
     forward_spec = KernelCompileSpec.from_key(
         "attention.paged.forward",
-        31,
+        32,
         tuple(forward_cache_key),
         labels=tuple(cache_key_labels),
     )
@@ -1870,7 +1876,7 @@ def paged_attention_forward(
             )
             merge_spec = KernelCompileSpec.from_key(
                 "attention.paged.laguna_verify_merge",
-                4,
+                5,
                 (
                     _tensor_meta_key(forward_output),
                     _tensor_meta_key(forward_lse),
@@ -1950,7 +1956,7 @@ def paged_attention_forward(
             )
             merge_spec = KernelCompileSpec.from_key(
                 "attention.paged.merge",
-                10,
+                11,
                 merge_cache_key,
                 labels=(
                     "tmp_output",

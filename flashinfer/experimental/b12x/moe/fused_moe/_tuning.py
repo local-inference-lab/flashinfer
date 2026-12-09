@@ -517,13 +517,19 @@ def _csf_inline_eligible(query, config):
     )
 
 
-def _compact_w4a8_query(query):
+def _compact_n64_w4a8_query(query):
+    """All gated compact-N64 weight-repack shapes (intermediate_size % 128 == 64)."""
     return (
         query.quant_mode == "w4a8_mx"
         and query.source_format == "fp4_e8m0_k32"
         and query.intermediate_size % 128 == 64
-        and query.activation == "silu"
+        and is_gated_moe_activation(query.activation)
     )
+
+
+def _compact_w4a8_query(query):
+    """SiLU-only compact-N64 paths (compact micro, inline CSF, launch ladder)."""
+    return _compact_n64_w4a8_query(query) and query.activation == "silu"
 
 
 def _compact_input_quantization_eligible(query, config):
@@ -579,7 +585,11 @@ def _nvfp4_decode_tc_query_supported(
 ) -> bool:
     if device is not None and device.compute_capability[0] < 12:
         return False
-    if query.quant_mode != "nvfp4" or query.prequantized_input:
+    if (
+        query.quant_mode != "nvfp4"
+        or query.prequantized_input
+        or query.controls.get("dynamic_down_scale", False)
+    ):
         return False
     from b12x.moe._shared.kernels.nvfp4_decode_tc import nvfp4_decode_tc_supported
 
@@ -751,10 +761,7 @@ def validate_moe_decode_config(
             "Inline scales require prepared compressed planes and a compatible native FP4 kernel"
         )
     if (
-        query.quant_mode == "w4a8_mx"
-        and query.source_format == "fp4_e8m0_k32"
-        and query.intermediate_size % 128 == 64
-        and query.activation == "silu"
+        _compact_n64_w4a8_query(query)
         and config.backend == "dynamic"
         and (
             config.dynamic_tile_m not in {16, 64, 128}
@@ -773,7 +780,7 @@ def validate_moe_decode_config(
             and not config.compact_fuse_input_quantization
         )
         dynamic_tiles = (
-            {16, 32, 64, 128} if _compact_w4a8_query(query) else {32, 64, 128}
+            {16, 64, 128} if _compact_n64_w4a8_query(query) else {32, 64, 128}
         )
         dynamic_ok = (
             config.backend == "dynamic"
@@ -834,7 +841,7 @@ def validate_moe_decode_config(
             query.prequantized_input
             and query.quant_mode == "w4a8_mx"
             and config.dynamic_tile_m
-            in ({16, 32, 64, 128} if _compact_w4a8_query(query) else {32, 64, 128})
+            in ({16, 64, 128} if _compact_n64_w4a8_query(query) else {32, 64, 128})
             and not query.deterministic_output
             and query.activation in {"silu", "situ"}
             and 0 < query.routed_rows <= 131072
@@ -1020,7 +1027,11 @@ def _csf_default_config(query, config, device):
                 and query.controls.get("dynamic_nvfp4_materialized") is not False
             ):
                 config = materialized
-        elif query.quant_mode == "w4a8_mx" and config.dynamic_tile_m == 16:
+        elif (
+            query.quant_mode == "w4a8_mx"
+            and config.dynamic_tile_m == 16
+            and not _compact_n64_w4a8_query(query)
+        ):
             if rows >= 16 * experts:
                 planner = (
                     config.route_planner if query.prequantized_input else "internal"
@@ -1446,6 +1457,29 @@ class MoeNvfp4DecodeTcDirectPoolQuery:
     swiglu_limit: float | None = None
     swiglu_clamp_after_silu: bool = False
     fast_math: bool = True
+    csf_inline_scales: bool = False
+
+
+@dataclass(frozen=True, kw_only=True)
+class MoeNvfp4PrefillDirectPoolQuery:
+    """Immutable ABI for the prepared NVFP4 prefill direct-pool launch."""
+
+    max_tokens: int
+    hidden_size: int
+    intermediate_size: int
+    top_k: int
+    num_experts: int
+    ids_dtype: str = "int32"
+    weights_dtype: str = "float32"
+    w13_layout: str = "w13"
+    source_tile_m: int = 64
+    share_a1_gscale: bool = False
+    per_expert_a2: bool = True
+    swiglu_limit: float | None = None
+    swiglu_clamp_after_silu: bool = False
+    fast_math: bool = True
+    csf_inline_scales: bool = False
+    reserve_sms: int = 0
 
 
 def _validate_route_query(query: MoeRouteQuery, _device) -> None:
@@ -1511,6 +1545,8 @@ def _validate_nvfp4_decode_tc_direct_pool_query(
             raise ValueError(
                 "NVFP4 decode TC direct-pool swiglu_limit must be a positive finite float or None"
             )
+    if type(query.csf_inline_scales) is not bool:
+        raise TypeError("NVFP4 decode TC direct-pool csf_inline_scales must be boolean")
     from b12x.moe._shared.kernels.nvfp4_decode_tc import nvfp4_decode_tc_supported
 
     if not nvfp4_decode_tc_supported(
@@ -1520,11 +1556,67 @@ def _validate_nvfp4_decode_tc_direct_pool_query(
         top_k=query.top_k,
         activation="silu",
         w13_layout=query.w13_layout,
+        csf_inline_scales=query.csf_inline_scales,
     ):
         raise ValueError(
             "unsupported NVFP4 decode TC direct-pool geometry "
             f"(max_tokens={query.max_tokens}, hidden_size={query.hidden_size}, "
             f"intermediate_size={query.intermediate_size}, top_k={query.top_k}, "
+            f"w13_layout={query.w13_layout!r})"
+        )
+
+
+def _validate_nvfp4_prefill_direct_pool_query(
+    query: MoeNvfp4PrefillDirectPoolQuery, device
+) -> None:
+    if device is not None and device.compute_capability[0] < 12:
+        raise ValueError("NVFP4 prefill direct-pool requires SM120+ hardware")
+    if query.num_experts <= 0:
+        raise ValueError("NVFP4 prefill direct-pool requires positive num_experts")
+    if query.ids_dtype not in {"int32", "int64"}:
+        raise TypeError("NVFP4 prefill direct-pool ids_dtype must be int32 or int64")
+    if query.weights_dtype not in {"float32", "bfloat16"}:
+        raise TypeError(
+            "NVFP4 prefill direct-pool weights_dtype must be float32 or bfloat16"
+        )
+    if query.swiglu_limit is not None:
+        if (
+            not isinstance(query.swiglu_limit, (int, float))
+            or isinstance(query.swiglu_limit, bool)
+            or not math.isfinite(float(query.swiglu_limit))
+            or float(query.swiglu_limit) <= 0.0
+        ):
+            raise ValueError(
+                "NVFP4 prefill direct-pool swiglu_limit must be a positive finite float or None"
+            )
+    if type(query.csf_inline_scales) is not bool:
+        raise TypeError("NVFP4 prefill direct-pool csf_inline_scales must be boolean")
+    from b12x._lib.utils.device import validate_reserve_sms
+
+    validate_reserve_sms(query.reserve_sms)
+    if device is not None and query.reserve_sms >= int(device.sm_count):
+        raise ValueError(
+            f"reserve_sms must be in [0, {int(device.sm_count)}), got {query.reserve_sms}"
+        )
+    from b12x.moe._shared.kernels.nvfp4_prefill_direct_pool import (
+        nvfp4_prefill_direct_pool_supported,
+    )
+
+    if not nvfp4_prefill_direct_pool_supported(
+        k=query.hidden_size,
+        inter=query.intermediate_size,
+        m=query.max_tokens,
+        top_k=query.top_k,
+        source_tile_m=query.source_tile_m,
+        activation="silu",
+        w13_layout=query.w13_layout,
+        csf_inline_scales=query.csf_inline_scales,
+    ):
+        raise ValueError(
+            "unsupported NVFP4 prefill direct-pool geometry "
+            f"(max_tokens={query.max_tokens}, hidden_size={query.hidden_size}, "
+            f"intermediate_size={query.intermediate_size}, top_k={query.top_k}, "
+            f"num_experts={query.num_experts}, source_tile_m={query.source_tile_m}, "
             f"w13_layout={query.w13_layout!r})"
         )
 
@@ -1548,7 +1640,18 @@ NVFP4_DECODE_TC_DIRECT_POOL_TUNING = make_fixed_contract(
 )
 NVFP4_DECODE_TC_DIRECT_POOL_TUNING = replace(
     NVFP4_DECODE_TC_DIRECT_POOL_TUNING,
+    query_schema_version=23,
     validate_query=_validate_nvfp4_decode_tc_direct_pool_query,
+)
+
+NVFP4_PREFILL_DIRECT_POOL_TUNING = make_fixed_contract(
+    component_id="moe.nvfp4_prefill_direct_pool",
+    query_type=MoeNvfp4PrefillDirectPoolQuery,
+    backend="cutedsl",
+)
+NVFP4_PREFILL_DIRECT_POOL_TUNING = replace(
+    NVFP4_PREFILL_DIRECT_POOL_TUNING,
+    validate_query=_validate_nvfp4_prefill_direct_pool_query,
 )
 
 
@@ -1564,7 +1667,7 @@ TUNING = TuningContract(
     validate_query=_validate_query,
     validate_config=validate_moe_decode_config,
     default_config=_default_config,
-    candidate_contract_version=82,
+    candidate_contract_version=84,
     knobs=(
         Knob(
             name="backend",
@@ -1718,10 +1821,12 @@ __all__ = [
     "ROUTE_TUNING",
     "FC2_TUNING",
     "NVFP4_DECODE_TC_DIRECT_POOL_TUNING",
+    "NVFP4_PREFILL_DIRECT_POOL_TUNING",
     "MoeDecodeConfig",
     "MoeDecodeQuery",
     "MoeRouteQuery",
     "MoeFC2Query",
     "MoeNvfp4DecodeTcDirectPoolQuery",
+    "MoeNvfp4PrefillDirectPoolQuery",
     "validate_moe_decode_config",
 ]

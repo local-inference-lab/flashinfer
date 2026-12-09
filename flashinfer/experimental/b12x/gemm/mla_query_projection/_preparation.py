@@ -6,6 +6,7 @@ from b12x._lib.program_cache import program_cache
 from dataclasses import dataclass
 import torch
 from b12x._lib.compile_pool import CompileJob
+from b12x._lib.compile_plan import load_programs
 from b12x.preparation import FrozenMapping, MemoryRequirements, Plan
 from ._tuning import ProjectionQuery, TUNING
 
@@ -127,10 +128,12 @@ def plan(query: ProjectionQuery, *, invocation=FrozenMapping(), override=None) -
 
     def materialize(selection, device):
         compiler = compile_bf16 if query.weight_format == "bf16" else compile_mxfp8
+        compiled = compiler(TUNING.encode_query(query), device.ordinal)
+        load_programs(compiled)
         return _ProjectionExecutionState(
             query,
             torch.device("cuda", device.ordinal),
-            compiler(TUNING.encode_query(query), device.ordinal),
+            compiled,
         )
 
     return Plan(

@@ -239,10 +239,13 @@ def sm120_dsmem_split_enabled(
     Requires ``num_splits in (2, 4, 8)``, SM120+ capability, driver support for
     ``CU_DEVICE_ATTRIBUTE_CLUSTER_LAUNCH``, and an active SM partition (including
     any active green context) with at least ``num_splits`` SMs.  Without an
-    explicit environment override, SM120 ``(12, 0)`` follows ``default``, while
-    SM121 ``(12, 1)`` enables ``SM120_DSMEM_AUTO_CLUSTER_SIZES`` ``(2, 4)`` by
-    default.  Callers MUST fold the returned boolean into both the kernel
-    constructor and its ``KernelCompileSpec`` / ``@program_cache`` key.
+    explicit environment override, SM120 ``(12, 0)`` and SM121 ``(12, 1)`` both
+    enable ``SM120_DSMEM_AUTO_CLUSTER_SIZES`` ``(2, 4)`` by default — passing
+    ``default=False`` does not opt out of ``(2, 4)`` on SM120/SM121 (use
+    ``env_var`` or ``B12X_SM120_DSMEM_SPLIT=0`` to disable), while larger
+    cluster sizes (e.g. ``8``) and newer SM122+ architectures follow ``default``.
+    Callers MUST fold the returned boolean into both the kernel constructor and
+    its ``KernelCompileSpec`` / ``@program_cache`` key.
     """
     if not sm120_dsmem_cluster_feasible(device, num_splits=num_splits, stream=stream):
         return False
@@ -254,9 +257,9 @@ def sm120_dsmem_split_enabled(
     if global_override is not None:
         return global_override
     sm = get_sm_version(device)
-    if sm == 121:
-        return int(num_splits) in SM120_DSMEM_AUTO_CLUSTER_SIZES
-    return bool(default) and sm == 120
+    if sm in (120, 121):
+        return (int(num_splits) in SM120_DSMEM_AUTO_CLUSTER_SIZES) or bool(default)
+    return bool(default) and sm >= 120
 
 
 def sm120_dsmem_occupancy_ok(

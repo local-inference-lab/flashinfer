@@ -740,3 +740,61 @@ def test_packed_mxfp4_bf16_compiled_replay(rows):
                     torch.cuda.memory_stats()["allocation.all.allocated"] == allocated
                 )
                 torch.testing.assert_close(output, expected, rtol=0.015, atol=0.015)
+
+
+@pytest.mark.parametrize("rows", [1, 8])
+def test_blockscaled_quantized_mxfp8_frozen_capture_without_prime(rows):
+    """Materializing quantized MXFP8 loads Triton _quantize handles before freeze/capture."""
+    from b12x.gemm import blockscaled
+    from b12x.gemm.blockscaled._tuning import BlockscaledConfig
+    from b12x.preparation import PreparationSession, PreparedCall
+
+    device = require_b12x()
+    n, k = 256, 512
+    x = torch.randn((rows, k), dtype=torch.bfloat16, device=device) * 0.25
+    w_q = torch.randint(0, 120, (n, k), dtype=torch.uint8, device=device).view(
+        torch.float8_e4m3fn
+    )
+    w_sf = torch.full(
+        (n, k // 32),
+        127,
+        dtype=torch.uint8,
+        device=device,
+    )
+    weight = blockscaled.pack_weight(w_q, w_sf, recipe="mxfp8")
+    out = torch.empty((rows, n), dtype=torch.bfloat16, device=device)
+    ws = torch.empty(1 << 20, dtype=torch.uint8, device=device)
+    query = blockscaled.query_from_call(
+        x,
+        weight,
+        out=out,
+        workspace=ws,
+        activation_mode="quantized",
+    )
+    decl = blockscaled.plan(query, override=BlockscaledConfig(mode="quantized"))
+
+    def prepare_call(state):
+        return PreparedCall(
+            run=lambda: blockscaled.mm(x, weight, plan=decl, out=out, workspace=ws),
+            produce=lambda: None,
+        )
+
+    req = decl.request(name="frozen-mxfp8", prepare_call=prepare_call)
+    with PreparationSession(
+        device=device, autotune=False, compile_workers=0, prime=False
+    ) as session:
+        session.prepare((req,))
+        session.freeze()
+        # Capture directly under session.freeze() / session.capture() without priming.
+        graph = torch.cuda.CUDAGraph()
+        with session.capture(), torch.cuda.graph(graph):
+            blockscaled.mm(x, weight, plan=decl, out=out, workspace=ws)
+        out.fill_(float("nan"))
+        graph.replay()
+        torch.cuda.synchronize(device)
+        x_q = quantize_mxfp8_rows_torch(x)
+        expected = (
+            dequantize_mxfp8_rows_torch(x_q.values, x_q.scale_rows)
+            @ dequantize_mxfp8_rows_torch(w_q, w_sf.unsqueeze(0)).T
+        ).to(torch.bfloat16)
+        torch.testing.assert_close(out, expected, rtol=0.025, atol=0.025)

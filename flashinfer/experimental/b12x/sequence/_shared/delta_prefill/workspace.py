@@ -94,9 +94,16 @@ def tiles_capacity(max_tokens: int, max_seqs: int) -> int:
     return -(-int(max_tokens) // CHUNK_TOKENS) + int(max_seqs)
 
 
-def default_window_tiles(heads: int, max_tokens: int, max_seqs: int) -> int:
+def default_window_tiles(
+    heads: int,
+    max_tokens: int,
+    max_seqs: int,
+    *,
+    window_bytes_budget: int = WINDOW_BYTES_BUDGET,
+) -> int:
     """Tiles per pipeline window so a window's prepared tiles fit the L2 budget."""
     per_row = int(heads) * WORKSPACE_RECORD_BYTES
     return max(
-        1, min(tiles_capacity(max_tokens, max_seqs), WINDOW_BYTES_BUDGET // per_row)
+        1,
+        min(tiles_capacity(max_tokens, max_seqs), int(window_bytes_budget) // per_row),
     )

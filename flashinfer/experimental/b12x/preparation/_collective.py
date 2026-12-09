@@ -676,10 +676,11 @@ def race(job, obligation, *, bucket=None):
             champion = trials[best]
             champion.latency_us = measurement.latencies_us[best]
             with job._timing.span("trial_reclamation"):
-                from b12x._lib.program_cache import evict_unretained
-
                 job._program_cache.clear()
-                evict_unretained(())
+                if job.session.reclaim_programs_enabled:
+                    from b12x._lib.program_cache import evict_unretained
+
+                    evict_unretained(())
             job._benchmarked += 1
             job._timing.record(
                 "collective_batch_end",

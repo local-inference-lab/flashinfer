@@ -34,6 +34,10 @@ META = OpMeta(
         "run_out",
         "run_inv_rope",
         "run_inv_rope_out",
+        "run_prequantized",
+        "run_prequantized_out",
+        "input_storage_shapes",
+        "input_rows_from_bases",
         "pack_weights",
         "quantize_input",
         "quantize_input_inv_rope",
@@ -78,6 +82,10 @@ if TYPE_CHECKING:  # static analysis only; runtime resolution is lazy
         run_out,
         run_inv_rope,
         run_inv_rope_out,
+        run_prequantized,
+        run_prequantized_out,
+        input_storage_shapes,
+        input_rows_from_bases,
     )
 
 install_lazy_api(globals(), META)

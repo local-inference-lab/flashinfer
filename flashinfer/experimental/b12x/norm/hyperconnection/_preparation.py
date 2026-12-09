@@ -6,7 +6,7 @@ from functools import partial
 
 import torch
 
-from b12x._lib.compile_plan import attach_programs
+from b12x._lib.compile_plan import attach_programs, load_programs
 from b12x._lib.compile_pool import CompileJob
 from b12x._lib.program_cache import program_cache
 from b12x._lib.compiler import run_compiled
@@ -269,6 +269,7 @@ def _materialize(caps, query, selection, device):
     compiled = compile_hyperconnection(
         TUNING.encode_query(query), selection.config.to_dict(), device.ordinal
     )
+    load_programs(compiled)
     return _HyperConnectionState(
         caps=caps,
         query=query,

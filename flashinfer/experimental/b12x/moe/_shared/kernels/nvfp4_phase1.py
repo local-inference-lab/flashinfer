@@ -41,9 +41,13 @@ from b12x._lib.intrinsics.memory import (
     cp_async4_shared_global,
     cp_async_u32_shared_global,
     get_ptr_as_int64,
+    ld_global_nc_u8,
+    ld_global_nc_u16,
+    ld_global_nc_u64,
     shared_ptr_to_u32,
     st_global_u64,
     st_global_u32,
+    st_shared_u8,
 )
 from b12x._lib.intrinsics.math import fabs_f32
 from b12x._lib.intrinsics.atomics import (
@@ -52,11 +56,12 @@ from b12x._lib.intrinsics.atomics import (
     st_shared_u32,
 )
 from b12x._lib.intrinsics.mma import nvfp4_mma_m16n8k64_f32_e2m1
-from b12x._lib.intrinsics.packed import pack_f32x2_to_bfloat2
+from b12x._lib.intrinsics.packed import byte_perm, pack_f32x2_to_bfloat2
 from b12x._lib.intrinsics.quantization import (
     quantize_block_fp4,
     quantize_block_fp4_fast,
 )
+from b12x._lib.quant.csf_blocks import BlockStorageLayout, csf_group_bounds_nc
 
 
 class Nvfp4MaterializedPhase1Kernel:
@@ -106,6 +111,10 @@ class Nvfp4MaterializedPhase1Kernel:
         swiglu_clamp_after_silu: bool = False,
         use_slot_map: bool = False,
         per_expert_a2: bool = True,
+        csf_inline_scales: bool = False,
+        k: int = 0,
+        inter: int = 0,
+        num_experts: int = 0,
     ):
         if source_tile_m not in (64, 128):
             raise ValueError(
@@ -128,6 +137,41 @@ class Nvfp4MaterializedPhase1Kernel:
         self.swiglu_limit = 0.0 if swiglu_limit is None else float(swiglu_limit)
         self.use_slot_map = bool(use_slot_map)
         self.per_expert_a2 = bool(per_expert_a2)
+        self.csf_inline_scales = bool(csf_inline_scales)
+        if self.csf_inline_scales:
+            if self.threads_per_cta != self.tile_n or self.tile_n != 128:
+                raise ValueError(
+                    "materialized NVFP4 phase 1 inline CSF scales require "
+                    f"threads_per_cta == tile_n == 128, got {self.threads_per_cta} and {self.tile_n}"
+                )
+            csf13 = BlockStorageLayout(
+                2 * int(inter),
+                int(k) // 16,
+                int(num_experts),
+                "nvfp4",
+                group_records=True,
+            )
+            self.csf13_rows = csf13.rows
+            self.csf13_col_groups = csf13.column_groups
+            self.csf13_code_bytes = csf13.code_bytes
+            self.csf13_bases = csf13.bases
+            self.csf13_codes = csf13.codes
+            self.csf13_page_bases = csf13.page_bases
+            self.csf13_offsets = csf13.offsets
+            self.csf13_source_records = csf13.source_records
+            self.csf13_pages = csf13.pages
+            self.csf13_prefixes = csf13.prefixes
+        else:
+            self.csf13_rows = 0
+            self.csf13_col_groups = 0
+            self.csf13_code_bytes = 0
+            self.csf13_bases = 0
+            self.csf13_codes = 0
+            self.csf13_page_bases = 0
+            self.csf13_offsets = 0
+            self.csf13_source_records = 0
+            self.csf13_pages = 0
+            self.csf13_prefixes = 0
 
     @cute.jit
     def __call__(
@@ -302,35 +346,119 @@ class Nvfp4MaterializedPhase1Kernel:
                         get_ptr_as_int64(w13_b_u32, src_word),
                     )
 
-        # One packed K64 scale word per weight row, gathered from the
-        # published F8_128x4-swizzled sfb_w13 plane (one padded plane per
-        # expert, byte offsets; the expert stride is the padded plane size).
-        sfb_atom_bytes = Int64(input_k128_tiles * Int32(2)) * Int64(512)
-        if cutlass.const_expr(self.use_slot_map):
-            sfb_slot_base = sfb_base_off + Int64(slot_idx) * slab_bytes
+        # One packed K64 scale word per weight row, either decoded inline from
+        # resident destination=0 NVFP4 CSF storage (indexed by logical expert)
+        # or gathered from the published F8_128x4-swizzled sfb_w13 plane.
+        if cutlass.const_expr(self.csf_inline_scales):
+            csf_base = get_ptr_as_int64(sfb_w13, Int64(0))
+            val_off = ld_global_nc_u64(csf_base).to(Int64)
+            lane32 = tid & Int32(31)
+            quarter = tid >> Int32(5)
+            eid_bases = (
+                csf_base
+                + Int64(self.csf13_bases)
+                + Int64(expert_idx) * Int64(self.csf13_rows)
+            )
+            eid_codes = (
+                csf_base
+                + Int64(self.csf13_codes)
+                + Int64(expert_idx) * Int64(self.csf13_code_bytes)
+            )
+            up_group = up_tile * Int32(self.csf13_col_groups) + k64_slice
+            gt_group = gate_tile * Int32(self.csf13_col_groups) + k64_slice
+            up_base_u32 = ld_global_nc_u8(
+                eid_bases + Int64(up_tile * Int32(128) + lane32 * Int32(4) + quarter)
+            ).to(Uint32) * Uint32(0x01010101)
+            gt_base_u32 = ld_global_nc_u8(
+                eid_bases + Int64(gate_tile * Int32(128) + lane32 * Int32(4) + quarter)
+            ).to(Uint32) * Uint32(0x01010101)
+            up_code16 = ld_global_nc_u16(
+                eid_codes
+                + Int64(up_group) * Int64(256)
+                + Int64(lane32 * Int32(8) + quarter * Int32(2))
+            ).to(Uint32)
+            gt_code16 = ld_global_nc_u16(
+                eid_codes
+                + Int64(gt_group) * Int64(256)
+                + Int64(lane32 * Int32(8) + quarter * Int32(2))
+            ).to(Uint32)
+            up_sfa = up_base_u32 + (
+                byte_perm(up_code16, up_code16 >> Uint32(4), Int32(0x5140))
+                & Uint32(0x0F0F0F0F)
+            )
+            gt_sfa = gt_base_u32 + (
+                byte_perm(gt_code16, gt_code16 >> Uint32(4), Int32(0x5140))
+                & Uint32(0x0F0F0F0F)
+            )
+            st_shared_u32(up_sfb_base + (tid << Int32(2)), up_sfa)
+            st_shared_u32(gate_sfb_base + (tid << Int32(2)), gt_sfa)
+            up_first, up_end = csf_group_bounds_nc(
+                csf_base,
+                expert_idx,
+                up_group,
+                page_bases_off=self.csf13_page_bases,
+                offsets_off=self.csf13_offsets,
+                pages=self.csf13_pages,
+                prefixes=self.csf13_prefixes,
+            )
+            gt_first, gt_end = csf_group_bounds_nc(
+                csf_base,
+                expert_idx,
+                gt_group,
+                page_bases_off=self.csf13_page_bases,
+                offsets_off=self.csf13_offsets,
+                pages=self.csf13_pages,
+                prefixes=self.csf13_prefixes,
+            )
+            if up_first < up_end or gt_first < gt_end:
+                cute.arch.sync_threads()
+                pos_base = csf_base + Int64(self.csf13_source_records)
+                val_base = csf_base + val_off
+                entry = up_first.to(Int64) + Int64(tid)
+                end_i64 = up_end.to(Int64)
+                while entry < end_i64:
+                    p_u32 = ld_global_nc_u16(pos_base + entry * Int64(2)).to(Uint32)
+                    if p_u32 < Uint32(self.sfb_bytes):
+                        v_u8 = ld_global_nc_u8(val_base + entry)
+                        st_shared_u8(up_sfb_base + p_u32.to(Int32), v_u8)
+                    entry = entry + Int64(self.threads_per_cta)
+                entry = gt_first.to(Int64) + Int64(tid)
+                end_i64 = gt_end.to(Int64)
+                while entry < end_i64:
+                    p_u32 = ld_global_nc_u16(pos_base + entry * Int64(2)).to(Uint32)
+                    if p_u32 < Uint32(self.sfb_bytes):
+                        v_u8 = ld_global_nc_u8(val_base + entry)
+                        st_shared_u8(gate_sfb_base + p_u32.to(Int32), v_u8)
+                    entry = entry + Int64(self.threads_per_cta)
         else:
-            # Publisher planes are compact: one padded 128-row atom contributes
-            # k4*512 bytes, and each expert holds w13_n128_tiles atoms.
-            sfb_slot_base = Int64(expert_idx) * Int64(w13_n128_tiles) * sfb_atom_bytes
-        for half in cutlass.range_constexpr(2):
-            if cutlass.const_expr(half == 0):
-                sfb_base = up_sfb_base
-                n_local = up_tile * Int32(self.tile_n) + tid
+            sfb_atom_bytes = Int64(input_k128_tiles * Int32(2)) * Int64(512)
+            if cutlass.const_expr(self.use_slot_map):
+                sfb_slot_base = sfb_base_off + Int64(slot_idx) * slab_bytes
             else:
-                sfb_base = gate_sfb_base
-                n_local = gate_tile * Int32(self.tile_n) + tid
-            if tid < Int32(self.tile_n):
-                sf_src = (
-                    sfb_slot_base
-                    + Int64(n_local >> Int32(7)) * sfb_atom_bytes
-                    + Int64(k64_slice * Int32(512))
-                    + Int64(((n_local & Int32(127)) % Int32(32)) * Int32(16))
-                    + Int64(((n_local & Int32(127)) >> Int32(5)) * Int32(4))
+                # Publisher planes are compact: one padded 128-row atom contributes
+                # k4*512 bytes, and each expert holds w13_n128_tiles atoms.
+                sfb_slot_base = (
+                    Int64(expert_idx) * Int64(w13_n128_tiles) * sfb_atom_bytes
                 )
-                cp_async_u32_shared_global(
-                    sfb_base + (tid << Int32(2)),
-                    get_ptr_as_int64(sfb_w13, sf_src),
-                )
+            for half in cutlass.range_constexpr(2):
+                if cutlass.const_expr(half == 0):
+                    sfb_base = up_sfb_base
+                    n_local = up_tile * Int32(self.tile_n) + tid
+                else:
+                    sfb_base = gate_sfb_base
+                    n_local = gate_tile * Int32(self.tile_n) + tid
+                if tid < Int32(self.tile_n):
+                    sf_src = (
+                        sfb_slot_base
+                        + Int64(n_local >> Int32(7)) * sfb_atom_bytes
+                        + Int64(k64_slice * Int32(512))
+                        + Int64(((n_local & Int32(127)) % Int32(32)) * Int32(16))
+                        + Int64(((n_local & Int32(127)) >> Int32(5)) * Int32(4))
+                    )
+                    cp_async_u32_shared_global(
+                        sfb_base + (tid << Int32(2)),
+                        get_ptr_as_int64(sfb_w13, sf_src),
+                    )
 
     @cute.jit
     def _activated_value(

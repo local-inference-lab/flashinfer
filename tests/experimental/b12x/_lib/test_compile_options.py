@@ -57,6 +57,8 @@ def test_effective_codegen_settings_change_identity(dsl, monkeypatch, name, valu
     import cutlass.cute as cute
 
     before = resolve_compile_options(cute.compile)._b12x_options_key
+    if name == "arch" and f"GPUArch={value}" in before:
+        value = "sm_120a"
     monkeypatch.setattr(dsl.envar, name, value)
     clear_options_cache()
     assert before != resolve_compile_options(cute.compile)._b12x_options_key

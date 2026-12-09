@@ -262,3 +262,95 @@ def test_a16_split_k_flags_zeroed_on_current_stream_when_stream_none(
     assert calls[0][0] == "a" and calls[0][2] is None
     assert torch.equal(calls[0][1], torch.zeros_like(flags))
     assert calls[1] == ("b", None)
+
+
+def test_sm121_a16_tc_gemv_defaults_and_sm120_preservation():
+    gb10 = DeviceIdentity("nvidia", (12, 1), 48, "NVIDIA GB10")
+    rtx_5080 = DeviceIdentity("nvidia", (12, 0), 84, "NVIDIA GeForce RTX 5080")
+
+    def inv_q(groups, rank, hidden, max_tokens, group_width=4096):
+        return WoProjectionQuery(
+            dtype="bfloat16",
+            max_tokens=max_tokens,
+            groups=groups,
+            group_width=group_width,
+            rank=rank,
+            hidden=hidden,
+            operation="inv_rope",
+            heads_per_group=group_width // 512,
+            nope_dim=448,
+            rope_dim=64,
+            cos_sin_dtype="float32",
+            autotune_effort="default",
+        )
+
+    # M <= 8 stays (16, 1, 8, 8) on both SM121 and SM120.
+    q8 = inv_q(2, 1024, 5120, 8)
+    assert TUNING.default_config(q8, gb10) == WoProjectionConfig(
+        backend="a16_tc_gemv", decode_tile_n=16, wo_a_split_k=1, wo_a_warps=8, wo_b_warps=8
+    )
+
+    # M = 9..24 keeps wo_a_warps=8 and wo_b_warps=4 on SM121; SM120 uses (4, 4).
+    for tokens in (9, 12, 16, 20, 24):
+        q_mid = inv_q(2, 1024, 5120, tokens)
+        assert TUNING.default_config(q_mid, gb10) == WoProjectionConfig(
+            backend="a16_tc_gemv",
+            decode_tile_n=16,
+            wo_a_split_k=1,
+            wo_a_warps=8,
+            wo_b_warps=4,
+        )
+        for sm120 in (DEVICE, rtx_5080):
+            assert TUNING.default_config(q_mid, sm120) == WoProjectionConfig(
+                backend="a16_tc_gemv",
+                decode_tile_n=16,
+                wo_a_split_k=1,
+                wo_a_warps=4,
+                wo_b_warps=4,
+            )
+
+    # M = 25..32 keeps decode_tile_n=16 on SM121 (SM120 switches to 32).
+    # Low-CTA WO-A (groups * (rank // 16) <= 64) retains wo_a_warps=8; larger grids use 4.
+    for tokens in (25, 28, 32):
+        q_g1 = inv_q(1, 1024, 5120, tokens)
+        assert TUNING.default_config(q_g1, gb10) == WoProjectionConfig(
+            backend="a16_tc_gemv",
+            decode_tile_n=16,
+            wo_a_split_k=1,
+            wo_a_warps=8,
+            wo_b_warps=4,
+        )
+        q_g2 = inv_q(2, 1024, 5120, tokens)
+        assert TUNING.default_config(q_g2, gb10) == WoProjectionConfig(
+            backend="a16_tc_gemv",
+            decode_tile_n=16,
+            wo_a_split_k=1,
+            wo_a_warps=4,
+            wo_b_warps=4,
+        )
+        for sm120 in (DEVICE, rtx_5080):
+            assert TUNING.default_config(q_g2, sm120) == WoProjectionConfig(
+                backend="a16_tc_gemv",
+                decode_tile_n=32,
+                wo_a_split_k=1,
+                wo_a_warps=4,
+                wo_b_warps=4,
+            )
+
+    # Full boundary sweep: SM121 default is valid and nested in off/default/audit choices.
+    for groups, rank, hidden, width in (
+        (1, 512, 2560, 2048),
+        (1, 1024, 5120, 4096),
+        (2, 1024, 5120, 4096),
+        (4, 1024, 4096, 4096),
+    ):
+        for tokens in (1, 8, 9, 16, 24, 25, 32):
+            q_b = inv_q(groups, rank, hidden, tokens, group_width=width)
+            default = TUNING.default_config(q_b, gb10)
+            TUNING.validate_config(q_b, default, gb10)
+            off_set = {c for _, c in TUNING.choices(replace(q_b, autotune_effort="off"), gb10)}
+            def_set = {c for _, c in TUNING.choices(q_b, gb10)}
+            audit_set = {c for _, c in TUNING.choices(replace(q_b, autotune_effort="audit"), gb10)}
+            assert off_set == {default}
+            assert default in def_set
+            assert def_set <= audit_set

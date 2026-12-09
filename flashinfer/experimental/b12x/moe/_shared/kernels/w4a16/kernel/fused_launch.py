@@ -818,6 +818,7 @@ def compile_w4a16_fused_moe(
         small_m_direct_launches=tuple(small_m_direct_launches),
         trellis_direct_lut=kernel.trellis_direct_lut,
         reserve_sms=reserve_sms,
+        csf_inline_scales=bool(csf_inline_scales),
     )
     attach_programs(
         result, compiled, *(launch.compiled for launch in small_m_direct_launches)

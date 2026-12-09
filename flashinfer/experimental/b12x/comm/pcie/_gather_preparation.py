@@ -7,7 +7,14 @@ import torch
 
 from b12x._lib.compile_plan import load_programs
 from b12x._lib.compile_pool import CompileJob
-from b12x.preparation import MemoryRequirements, PersistentMemory, Plan, current_plan
+from b12x._lib.device_constants import copy_to_device_constant
+from b12x.preparation import (
+    MemoryRequirements,
+    PersistentMemory,
+    Plan,
+    current_plan,
+    current_prepared_state,
+)
 from ._tuning import TUNING
 
 GATHER_MODES = {
@@ -230,7 +237,9 @@ def plan(query, *, runtime, invocation, override):
         value = selected_gather_profile(
             c["gather_transport"], c["block_limit"], c["submode"], c["active_blocks"]
         )
-        selector = torch.tensor([value], dtype=torch.uint32, device=runtime.device)
+        selector = copy_to_device_constant(
+            torch.tensor([value], dtype=torch.uint32), runtime.device
+        )
         return SelectedGatherState(query, runtime, launcher, selector)
 
     resident = sum(buffer.nbytes for buffer in runtime._owned_buffers)
@@ -248,7 +257,11 @@ def plan(query, *, runtime, invocation, override):
             persistent=(
                 PersistentMemory(("pcie-dcp-runtime", id(runtime)), resident, resident),
                 PersistentMemory(
-                    ("pcie-gather-selector", current_plan(), config), 4, 4
+                    ("pcie-gather-selector", current_plan(), config),
+                    4,
+                    4
+                    if isinstance(current_prepared_state(), SelectedGatherState)
+                    else 0,
                 ),
             )
         ),

@@ -11,7 +11,7 @@ from b12x._lib.intrinsics.memory import (
     cp_async_u32_shared_global,
     cp_async_u32_shared_global_l2hint,
     create_l2_evict_first_policy,
-    ld_shared_u16_zx_ordered,
+    ld_shared_u16_zx,
     ld_shared_v2_u32,
     ld_shared_v4_u32,
     st_shared_u8,
@@ -444,7 +444,7 @@ class CsfInlineReader:
         pos_align = (first & Uint32(1)).to(Int32)
         match_mask = (n_fragments - 1) * row_stride
         for idx in cutlass.range(staged_count, unroll=1):
-            pos = ld_shared_u16_zx_ordered(
+            pos = ld_shared_u16_zx(
                 slot + Int32(64) + ((pos_align + idx) << Int32(1))
             ).to(Int32)
             if cutlass.const_expr(nc_always_4):

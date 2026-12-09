@@ -33,6 +33,7 @@ def resolve_grid_cap(
     config: int = 0,
     policy: bool = True,
     pin: int | None = None,
+    max_clusters: int | None = None,
 ) -> int:
     """The resident-grid cap one launch uses.
 
@@ -40,12 +41,24 @@ def resolve_grid_cap(
     change it. Otherwise a nonzero cap from the launch configuration (``config``,
     the race's winner) wins, and ``mac=0`` falls back to the runtime's grid
     policy (``policy``) or, with the policy off, to the arm's own cap (``arm``).
+    When ``max_clusters`` is given, the resolved cap is clamped to the active
+    device or green-context SM limit so cooperative launches stay resident.
     """
 
     if pin is not None:
-        return int(pin)
-    if config:
-        return int(config)
-    if policy:
-        return direct_grid_capacity(int(m), int(arm))
-    return int(arm)
+        cap = int(pin)
+    elif config:
+        cap = int(config)
+    elif policy:
+        cap = direct_grid_capacity(int(m), int(arm))
+    else:
+        cap = int(arm)
+    if max_clusters is not None:
+        if (
+            isinstance(max_clusters, bool)
+            or not isinstance(max_clusters, int)
+            or max_clusters < 1
+        ):
+            raise ValueError(f"max_clusters must be positive, got {max_clusters!r}")
+        cap = min(cap, max_clusters)
+    return cap

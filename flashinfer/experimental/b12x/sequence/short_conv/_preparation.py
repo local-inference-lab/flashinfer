@@ -5,6 +5,7 @@ from dataclasses import dataclass
 
 import torch
 import triton
+from b12x._lib.compile_plan import load_programs
 from b12x._lib.compile_pool import CompileJob
 from b12x._lib.program_cache import program_cache
 from b12x._lib.scratch import scratch_buffer_spec, scratch_tensor
@@ -635,10 +636,12 @@ def make_plan(caps, *, invocation=None, override=None):
         return MemoryRequirements(scratch=(spec,))
 
     def materialize(selection, detected):
+        programs = compile_pipeline(TUNING.encode_query(query), detected.ordinal)
+        load_programs(programs)
         return PreparedShortConv(
             query,
             torch.device("cuda", detected.ordinal),
-            compile_pipeline(TUNING.encode_query(query), detected.ordinal),
+            programs,
         )
 
     return Plan(

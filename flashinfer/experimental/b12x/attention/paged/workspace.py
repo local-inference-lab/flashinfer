@@ -10,6 +10,7 @@ from torch.profiler import record_function
 
 from .planner import (
     PagedPlan,
+    _is_sm12x_capability,
     PagedPlanBudget,
     create_paged_plan,
     infer_paged_mode,
@@ -1026,7 +1027,9 @@ class PagedAttentionWorkspace:
             plan is not None
             and self.mode == "verify"
             and self.use_cuda_graph
-            and tuple(torch.cuda.get_device_capability(self.device)) == (12, 0)
+            and _is_sm12x_capability(
+                tuple(torch.cuda.get_device_capability(self.device))
+            )
             and plan.split_kv
             and not plan.msa_block_sparse
             and plan.window_left < 0

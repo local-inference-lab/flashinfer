@@ -11,6 +11,7 @@ import weakref
 
 import torch
 
+from b12x._lib.device_constants import copy_to_device_constant
 from b12x._lib.scratch_layout import align_up
 from b12x.preparation import PersistentMemory
 from .reference import is_prime_64, ple_multipliers, ple_table_geometry
@@ -243,9 +244,14 @@ class _GeometryInputs:
         if cached is not None and cached.prime_sizes.device == device:
             return cached
         tensors = tuple(
-            source.to(device=device).contiguous()
-            if source is not None
-            else torch.tensor(values, dtype=torch.int64, device=device)
+            source
+            if source is not None and source.device == device and source.is_contiguous()
+            else copy_to_device_constant(
+                source
+                if source is not None
+                else torch.tensor(values, dtype=torch.int64),
+                device,
+            )
             for source, values in zip(
                 self.sources,
                 (

@@ -40,6 +40,7 @@ class GemvQuery:
 
 _PREFILL_TK128_TILES = (
     (16, 64, 128, 1, 2),
+    (48, 64, 128, 3, 2),
     (64, 64, 128, 4, 2),
     (128, 64, 128, 4, 2),
 )
@@ -173,14 +174,53 @@ def _device_sm_count(device) -> int | None:
     return sm_count
 
 
+def _device_compute_capability(device) -> tuple[int, int] | None:
+    if device is None:
+        return None
+    cap = getattr(device, "compute_capability", None)
+    if cap is None:
+        identity = getattr(device, "identity", None)
+        cap = getattr(identity, "compute_capability", None)
+    if (
+        isinstance(cap, (tuple, list))
+        and len(cap) == 2
+        and all(type(v) is int and v >= 0 for v in cap)
+    ):
+        return (cap[0], cap[1])
+    return None
+
+
+def _preferred_split(tc_splits: tuple[int, ...], *preferred: int) -> int:
+    return next((sk for sk in preferred if sk in tc_splits), tc_splits[0])
+
+
 def _weight_bytes(query) -> int:
     elem_bytes = 4 if query.weight_dtype == "float32" else 2
     return query.in_features * query.out_features * elem_bytes
 
 
+def _wide_lm_head_excludes_torch(query, sm_count: int | None) -> bool:
+    """Prune cuBLASLt Kernel2 for wide-N LM head M=17..64 when Bf16PrefillKernel is eligible (SM120 >=128 SMs, DN27-8)."""
+    return (
+        sm_count is not None
+        and sm_count >= 128
+        and _prefill_eligible(query)
+        and query.out_features >= 32768
+        and 17 <= query.max_rows <= 64
+        and query.in_features >= 1024
+    )
+
+
 def default_config(query, device):
     sm_count = _device_sm_count(device)
-    if _tc_eligible(query) and query.max_rows <= 16 and query.out_features <= 4096:
+    sm121 = _device_compute_capability(device) == (12, 1)
+    k5120_router = query.in_features == 5120 and query.out_features in (32, 384, 512)
+    weight_bytes = _weight_bytes(query)
+    wide_lm_no_torch = _wide_lm_head_excludes_torch(query, sm_count)
+    tc_excludes_torch = (
+        _tc_eligible(query) and query.max_rows <= 16 and query.out_features <= 4096
+    )
+    if tc_excludes_torch:
         n_blocks = (query.out_features + 15) // 16
         tc_splits = _tc_split_k_candidates(query, device)
         if (
@@ -192,7 +232,7 @@ def default_config(query, device):
             dram_floor = (
                 96
                 if (
-                    _weight_bytes(query) >= (1 << 20)
+                    weight_bytes >= (1 << 20)
                     and any(n_blocks * sk >= 96 for sk in tc_splits if sk > 1)
                 )
                 else 0
@@ -203,16 +243,36 @@ def default_config(query, device):
                 tc_splits[-1],
             )
             return GemvConfig(backend="tc", split_k=best_sk)
+        if sm121 and not k5120_router:
+            if 32 <= query.out_features <= 128 and 4 <= query.max_rows <= 8:
+                return GemvConfig(backend="tc", split_k=_preferred_split(tc_splits, 4))
+            if 129 <= query.out_features <= 4096 and 6 <= query.max_rows <= 8:
+                order = (
+                    (4, 2, 1)
+                    if query.in_features >= 2048
+                    else ((2, 1) if query.in_features >= 1024 else (1,))
+                )
+                return GemvConfig(
+                    backend="tc", split_k=_preferred_split(tc_splits, *order)
+                )
         if query.max_rows > 8:
             # efficiency_predicates prunes backend="torch" whenever _tc_eligible,
-            # max_rows <= 16, and out_features <= 4096 regardless of sm_count.
-            # _tc_split_k_candidates returns a non-empty ascending tuple with 1
-            # first whenever present (out_features >= 497 / n_blocks >= 32 or no
-            # legal split_k > 1), so tc_splits[0] yields split_k=1 when legal and
-            # otherwise the smallest legal split_k > 1 (e.g., out_features <= 496
-            # on <96-SM / device=None).
+            # max_rows <= 16, and out_features <= 4096 regardless of sm_count
+            # (or for small-N shapes with M <= 32). _tc_split_k_candidates
+            # returns a non-empty ascending tuple with 1 first whenever present
+            # (out_features >= 497 / n_blocks >= 32 or no legal split_k > 1), so
+            # tc_splits[0] yields split_k=1 when legal and otherwise the
+            # smallest legal split_k > 1 (e.g., out_features <= 496 on <96-SM /
+            # device=None).
             return GemvConfig(backend="tc", split_k=tc_splits[0])
-    if _torch_eligible(query) and query.max_rows > 8:
+    if wide_lm_no_torch:
+        if query.in_features % 128 == 0:
+            opt_tile = (
+                (48, 64, 128, 3, 2) if query.max_rows <= 48 else (64, 64, 128, 4, 2)
+            )
+            return GemvConfig(backend="prefill", prefill_tile=opt_tile)
+        return GemvConfig(backend="prefill", prefill_tile=None)
+    if _torch_eligible(query) and query.max_rows > 8 and not tc_excludes_torch:
         return GemvConfig(backend="torch")
     n_tiles = (query.out_features + 63) // 64
     minimum_mma_rows = 24 if n_tiles >= 64 else ((64 + n_tiles - 1) // n_tiles) * 32
@@ -225,8 +285,7 @@ def default_config(query, device):
     rows_per_tile = 8
     if (
         query.source_dtype == query.weight_dtype == "bfloat16"
-        and query.in_features == 5120
-        and query.out_features in (32, 384, 512)
+        and k5120_router
         and query.max_rows <= 8
         and query.source_contiguous
         and query.source_aligned
@@ -234,6 +293,20 @@ def default_config(query, device):
         and query.weight_aligned
     ):
         rows_per_tile = 2 if query.out_features == 32 else 4
+    elif (
+        sm121
+        and query.source_dtype == query.weight_dtype == "bfloat16"
+        and query.max_rows <= 8
+        and query.source_contiguous
+        and query.source_aligned
+        and query.weight_contiguous
+        and query.weight_aligned
+        and (
+            query.out_features <= 16
+            or (17 <= query.out_features <= 128 and query.max_rows <= 2)
+        )
+    ):
+        rows_per_tile = 1
     block_threads = 128
     if (
         rows_per_tile == 8
@@ -390,8 +463,9 @@ def _parameters(query, device):
         else 0
     )
 
+    wide_lm_no_torch = _wide_lm_head_excludes_torch(query, sm_count)
     prefill_large = (
-        query.max_rows >= 24
+        query.max_rows >= 17
         and query.out_features >= 8192
         and query.in_features >= 1024
     )
@@ -409,13 +483,16 @@ def _parameters(query, device):
             "prefill_tile": prefill_tiles,
         },
         predicates=(eligible,),
-        # Large-N prefill projections (M >= 24, N >= 8192, K >= 1024) expose
+        # Large-N prefill projections (M >= 17, N >= 8192, K >= 1024) expose
         # compact tk=128 TMA configs alongside torch; smaller shapes prune the
         # legacy tk=64 prefill kernel outside audit. Likewise, for
         # small-M decode shapes (M <= 16, N <= 4096) where single-launch
         # TC-GEMV is eligible, hot-L2 benchmarking over-favors cuBLASLt
         # two-kernel split-K which is slower in cold DRAM across 93 layers.
-        # At M >= 17 cuBLASLt TMA beats TC-GEMV even in cold DRAM.
+        # Small-N shapes (N <= 512, M <= 32, weight <= 16 MiB) also block
+        # cuBLASLt 2-kernel split-K (DN27-7). For wide LM head shapes
+        # (N >= 32768, 17 <= M <= 64) when Bf16PrefillKernel is eligible,
+        # cuBLASLt Kernel2 is pruned (DN27-8).
         # Similarly, on >=96-SM GPUs (e.g. RTX PRO 5000 110 SMs, RTX PRO 6000
         # 188 SMs), DRAM-bound weights (>=1 MiB) need at least 96 CTAs when
         # using split-K (`split_k > 1`) to hide GDDR7 latency; hot-L2 tuning
@@ -439,9 +516,14 @@ def _parameters(query, device):
                 )
                 and not (
                     choice["backend"] == "torch"
-                    and _tc_eligible(query)
-                    and query.max_rows <= 16
-                    and query.out_features <= 4096
+                    and (
+                        (
+                            _tc_eligible(query)
+                            and query.max_rows <= 16
+                            and query.out_features <= 4096
+                        )
+                        or wide_lm_no_torch
+                    )
                 )
                 and not (
                     choice["backend"] == "tc"
@@ -485,7 +567,7 @@ TUNING = TuningContract(
             when=FrozenMapping({"backend": "prefill"}),
         ),
     ),
-    candidate_contract_version=23,
+    candidate_contract_version=25,
     parameters=_parameters,
     materialize=lambda query, device, choice: GemvConfig(**dict(choice)),
 )

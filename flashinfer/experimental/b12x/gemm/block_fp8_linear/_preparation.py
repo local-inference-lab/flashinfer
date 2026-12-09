@@ -10,7 +10,7 @@ from dataclasses import dataclass, replace
 
 import torch
 
-from b12x._lib.compile_plan import attach_programs
+from b12x._lib.compile_plan import attach_programs, load_programs
 from b12x._lib.compile_pool import CompileJob
 from b12x._lib.program_cache import program_cache
 from b12x.preparation import FrozenMapping, MemoryRequirements, PersistentMemory, Plan
@@ -288,6 +288,7 @@ def plan(
             device.ordinal,
             device.identity.sm_count,
         )
+        load_programs(programs)
         resolved_device = torch.device("cuda", device.ordinal)
         lowering = programs.lowering
         core = _module__lib_dense_gemm_preparation._DenseExecutionState(

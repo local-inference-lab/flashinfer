@@ -440,7 +440,9 @@ def test_paged_decode_resolves_stream_on_the_prepared_device(monkeypatch):
 
 @pytest.mark.parametrize("name", sorted(CASES))
 def test_paged_decode_matches_reference(name):
-    require_b12x()
+    ada_cases = ("global_head256_batch1_bf16", "global_head256_batch1_fp8", "draft_fp8_split")
+    if name not in ada_cases or not torch.cuda.is_available() or torch.cuda.get_device_capability() != (8, 9):
+        require_b12x()
     case = _Case(name, seed=1)
     inputs = case.draw()
     with PreparationSession(device=torch.device("cuda"), autotune=False) as session:

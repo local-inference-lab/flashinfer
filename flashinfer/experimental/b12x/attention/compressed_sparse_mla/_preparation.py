@@ -16,7 +16,14 @@ from b12x._lib.compile_plan import (
 from b12x._lib.compiler import observe_launchers
 from b12x._lib.compile_pool import CompileJob
 from b12x._lib.program_cache import program_cache
+from b12x._lib.scratch_layout import (
+    wo_mxfp8_row_storage_shapes,
+    wo_mxfp8_row_views_from_bases,
+)
 from b12x._lib.utils.pdl import sm120_consumer_pdl_enabled
+from b12x.attention._shared.mla.compressed_reference import (
+    COMPRESSED_SPARSE_MLA_HEAD_DIM,
+)
 from b12x.preparation import FrozenMapping, MemoryRequirements, Plan
 from b12x.preparation.types import require_prepared
 
@@ -51,12 +58,43 @@ def invocation_from_descriptors(
     return_lse: bool = False,
     lse_scale: str = "base2",
     output_mode: str = "internal",
+    mxfp8_heads_per_group: int | None = None,
+    positions_dtype: str | None = None,
+    cos_sin_dtype: str | None = None,
+    cos_sin_stride: int | None = None,
 ) -> FrozenMapping:
     """Freeze the complete caller-owned storage ABI without allocating tensors."""
     if lse_scale not in ("base2", "natural"):
         raise ValueError("lse_scale must be 'base2' or 'natural'")
-    if output_mode not in ("internal", "provided"):
-        raise ValueError("output_mode must be 'internal' or 'provided'")
+    if output_mode not in ("internal", "provided", "mxfp8_wo"):
+        raise ValueError("output_mode must be 'internal', 'provided', or 'mxfp8_wo'")
+    mxfp8_fields = (
+        mxfp8_heads_per_group,
+        positions_dtype,
+        cos_sin_dtype,
+        cos_sin_stride,
+    )
+    if output_mode == "mxfp8_wo":
+        if any(value is None for value in mxfp8_fields):
+            raise ValueError(
+                "output_mode='mxfp8_wo' requires mxfp8_heads_per_group, positions_dtype, "
+                "cos_sin_dtype, and cos_sin_stride"
+            )
+        if type(mxfp8_heads_per_group) is not int or mxfp8_heads_per_group <= 0:
+            raise ValueError("mxfp8_heads_per_group must be a positive integer")
+        positions_dtype = str(positions_dtype).removeprefix("torch.")
+        cos_sin_dtype = str(cos_sin_dtype).removeprefix("torch.")
+        if positions_dtype not in ("int32", "int64"):
+            raise ValueError("mxfp8_wo positions_dtype must be 'int32' or 'int64'")
+        if cos_sin_dtype not in ("float32", "bfloat16"):
+            raise ValueError("mxfp8_wo cos_sin_dtype must be 'float32' or 'bfloat16'")
+        if type(cos_sin_stride) is not int or cos_sin_stride < 64:
+            raise ValueError("mxfp8_wo cos_sin_stride must be an integer >= 64")
+    elif any(value is not None for value in mxfp8_fields):
+        raise ValueError(
+            "mxfp8_heads_per_group, positions_dtype, cos_sin_dtype, and cos_sin_stride "
+            "require output_mode='mxfp8_wo'"
+        )
 
     def descriptor(value: FrozenMapping, name: str) -> FrozenMapping:
         value = FrozenMapping(value)
@@ -79,21 +117,29 @@ def invocation_from_descriptors(
             raise TypeError(f"compressed MLA {name} descriptor has invalid metadata")
         return value
 
-    return FrozenMapping(
-        {
-            "q": descriptor(q, "q"),
-            "swa_k_cache": descriptor(swa_cache, "swa_cache"),
-            "indexed_k_cache": (
-                None
-                if indexed_cache is None
-                else descriptor(indexed_cache, "indexed_cache")
-            ),
-            "attn_sink_present": bool(attn_sink_present),
-            "return_lse": bool(return_lse),
-            "lse_scale": lse_scale,
-            "output_mode": output_mode,
-        }
-    )
+    payload: dict[str, object] = {
+        "q": descriptor(q, "q"),
+        "swa_k_cache": descriptor(swa_cache, "swa_cache"),
+        "indexed_k_cache": (
+            None
+            if indexed_cache is None
+            else descriptor(indexed_cache, "indexed_cache")
+        ),
+        "attn_sink_present": bool(attn_sink_present),
+        "return_lse": bool(return_lse),
+        "lse_scale": lse_scale,
+        "output_mode": output_mode,
+    }
+    if output_mode == "mxfp8_wo":
+        payload.update(
+            {
+                "mxfp8_heads_per_group": mxfp8_heads_per_group,
+                "mxfp8_positions_dtype": positions_dtype,
+                "mxfp8_cos_sin_dtype": cos_sin_dtype,
+                "mxfp8_cos_sin_stride": cos_sin_stride,
+            }
+        )
+    return FrozenMapping(payload)
 
 
 def invocation_from_tensors(
@@ -105,8 +151,67 @@ def invocation_from_tensors(
     out: torch.Tensor | None = None,
     return_lse: bool = False,
     lse_scale: str = "base2",
+    mxfp8_wo_out: object | None = None,
+    positions: torch.Tensor | None = None,
+    cos_sin_cache: torch.Tensor | None = None,
+    mxfp8_heads_per_group: int | None = None,
 ) -> FrozenMapping:
     """Capture storage ABI from the actual caller-owned tensor owners."""
+    mxfp8_kwargs: dict[str, object] = {}
+    if mxfp8_wo_out is not None:
+        if out is not None:
+            raise ValueError(
+                "output and mxfp8_wo_out are mutually exclusive; pass out=None "
+                "when using fused MLA->MXFP8 WO output"
+            )
+        if positions is None or cos_sin_cache is None:
+            raise ValueError(
+                "fused MLA->MXFP8 WO invocation requires positions and cos_sin_cache"
+            )
+        values = getattr(mxfp8_wo_out, "values", None)
+        if not isinstance(values, torch.Tensor) or values.ndim not in (2, 3):
+            raise ValueError("mxfp8_wo_out must provide a 2D or 3D values tensor")
+        group_width = int(values.shape[1])
+        if group_width <= 0 or group_width % COMPRESSED_SPARSE_MLA_HEAD_DIM != 0:
+            raise ValueError(
+                f"mxfp8_wo_out group_width must be a positive multiple of "
+                f"{COMPRESSED_SPARSE_MLA_HEAD_DIM}, got {group_width}"
+            )
+        inferred_hpg = group_width // COMPRESSED_SPARSE_MLA_HEAD_DIM
+        hpg = (
+            inferred_hpg
+            if mxfp8_heads_per_group is None
+            else int(mxfp8_heads_per_group)
+        )
+        if hpg != inferred_hpg:
+            raise ValueError(
+                f"mxfp8_heads_per_group ({hpg}) does not match mxfp8_wo_out group_width ({group_width})"
+            )
+        if (
+            cos_sin_cache.ndim != 2
+            or int(cos_sin_cache.shape[1]) < 64
+            or cos_sin_cache.stride(1) != 1
+        ):
+            raise ValueError(
+                "fused MLA->MXFP8 cos_sin_cache must be 2D with width >= 64 and unit inner stride"
+            )
+        output_mode = "mxfp8_wo"
+        mxfp8_kwargs = {
+            "mxfp8_heads_per_group": hpg,
+            "positions_dtype": str(positions.dtype).removeprefix("torch."),
+            "cos_sin_dtype": str(cos_sin_cache.dtype).removeprefix("torch."),
+            "cos_sin_stride": int(cos_sin_cache.stride(0)),
+        }
+    else:
+        if (
+            positions is not None
+            or cos_sin_cache is not None
+            or mxfp8_heads_per_group is not None
+        ):
+            raise ValueError(
+                "positions, cos_sin_cache, and mxfp8_heads_per_group require mxfp8_wo_out"
+            )
+        output_mode = "provided" if out is not None else "internal"
     return invocation_from_descriptors(
         q=FrozenMapping(_tensor_metadata(q)),
         swa_cache=FrozenMapping(_tensor_metadata(swa_k_cache)),
@@ -118,7 +223,8 @@ def invocation_from_tensors(
         attn_sink_present=attn_sink is not None,
         return_lse=return_lse,
         lse_scale=lse_scale,
-        output_mode="provided" if out is not None else "internal",
+        output_mode=output_mode,
+        **mxfp8_kwargs,
     )
 
 
@@ -139,7 +245,7 @@ def _metadata(invocation: FrozenMapping, name: str) -> FrozenMapping:
 def _query(
     caps: B12XCompressedSparseMLAScratchCaps, invocation: FrozenMapping
 ) -> SparseMlaQuery:
-    expected = {
+    base_expected = {
         "q",
         "swa_k_cache",
         "indexed_k_cache",
@@ -148,9 +254,20 @@ def _query(
         "lse_scale",
         "output_mode",
     }
+    mxfp8_expected = {
+        "mxfp8_heads_per_group",
+        "mxfp8_positions_dtype",
+        "mxfp8_cos_sin_dtype",
+        "mxfp8_cos_sin_stride",
+    }
+    expected = base_expected | mxfp8_expected if caps.fused_mxfp8_wo else base_expected
     if set(invocation) != expected:
         raise ValueError(
             "compressed MLA plan requires invocation_from_descriptors metadata"
+        )
+    if bool(invocation["output_mode"] == "mxfp8_wo") != bool(caps.fused_mxfp8_wo):
+        raise ValueError(
+            "compressed MLA fused_mxfp8_wo capability differs from invocation output_mode"
         )
     q = _metadata(invocation, "q")
     swa = _metadata(invocation, "swa_k_cache")
@@ -217,6 +334,19 @@ def _query(
         lse_scale=str(invocation["lse_scale"]),
         output_mode=str(invocation["output_mode"]),
         compute_mode=caps.compute_mode,
+        fused_mxfp8_wo=caps.fused_mxfp8_wo,
+        mxfp8_heads_per_group=(
+            int(invocation["mxfp8_heads_per_group"]) if caps.fused_mxfp8_wo else None
+        ),
+        mxfp8_positions_dtype=(
+            str(invocation["mxfp8_positions_dtype"]) if caps.fused_mxfp8_wo else None
+        ),
+        mxfp8_cos_sin_dtype=(
+            str(invocation["mxfp8_cos_sin_dtype"]) if caps.fused_mxfp8_wo else None
+        ),
+        mxfp8_cos_sin_stride=(
+            int(invocation["mxfp8_cos_sin_stride"]) if caps.fused_mxfp8_wo else None
+        ),
     )
 
 
@@ -248,6 +378,7 @@ def _caps(
         indexed_page_size=query.indexed_page_size,
         use_cuda_graph=query.use_cuda_graph,
         compute_mode=query.compute_mode,
+        fused_mxfp8_wo=query.fused_mxfp8_wo,
     )
 
 
@@ -416,6 +547,35 @@ def _lower_launch(
         )
 
 
+@dataclass(frozen=True)
+class _FakeMxfp8WoOut:
+    values: torch.Tensor
+    scale_rows: torch.Tensor
+    scale_mma: torch.Tensor
+
+
+def _fake_mxfp8_wo_out(query: SparseMlaQuery, device: torch.device) -> _FakeMxfp8WoOut:
+    hpg = int(query.mxfp8_heads_per_group)
+    groups = int(query.num_q_heads) // hpg
+    group_width = hpg * COMPRESSED_SPARSE_MLA_HEAD_DIM
+    tokens = int(query.query_rows)
+    values_shape, scale_rows_shape, scale_mma_shape = wo_mxfp8_row_storage_shapes(
+        tokens=tokens, groups=groups, group_width=group_width
+    )
+    values_base = _fake(values_shape, dtype=torch.float8_e4m3fn, device=device)
+    scale_rows_base = _fake(scale_rows_shape, dtype=torch.uint8, device=device)
+    scale_phys = _fake(scale_mma_shape, dtype=torch.uint8, device=device)
+    values, scale_rows, scale_mma = wo_mxfp8_row_views_from_bases(
+        values_base,
+        scale_rows_base,
+        scale_phys,
+        m=tokens,
+        k=group_width,
+        num_groups=groups,
+    )
+    return _FakeMxfp8WoOut(values=values, scale_rows=scale_rows, scale_mma=scale_mma)
+
+
 def _lower_prefill_launch(
     query: SparseMlaQuery, config: SparseMlaConfig, ordinal: int
 ) -> tuple[object, ...]:
@@ -449,15 +609,39 @@ def _lower_prefill_launch(
             if query.attn_sink_present
             else None
         )
-        out = (
-            _fake(
-                (query.query_rows, query.num_q_heads, query.v_head_dim),
-                dtype=torch.bfloat16,
-                device=device,
+        if query.fused_mxfp8_wo:
+            out = None
+            mxfp8_wo_out = _fake_mxfp8_wo_out(query, device)
+            pos_dtype = (
+                torch.int64 if query.mxfp8_positions_dtype == "int64" else torch.int32
             )
-            if query.output_mode == "provided"
-            else None
-        )
+            cs_dtype = (
+                torch.bfloat16
+                if query.mxfp8_cos_sin_dtype == "bfloat16"
+                else torch.float32
+            )
+            positions = _fake((query.query_rows,), dtype=pos_dtype, device=device)
+            cos_sin_cache = _fake(
+                (query.query_rows, 64),
+                dtype=cs_dtype,
+                device=device,
+                stride=(int(query.mxfp8_cos_sin_stride), 1),
+            )
+            mxfp8_heads_per_group = int(query.mxfp8_heads_per_group)
+        else:
+            out = (
+                _fake(
+                    (query.query_rows, query.num_q_heads, query.v_head_dim),
+                    dtype=torch.bfloat16,
+                    device=device,
+                )
+                if query.output_mode == "provided"
+                else None
+            )
+            mxfp8_wo_out = None
+            positions = None
+            cos_sin_cache = None
+            mxfp8_heads_per_group = None
         retained = run_unified_prefill(
             q=binding.q,
             kv_cache=swa,
@@ -475,6 +659,10 @@ def _lower_prefill_launch(
             ),
             mg_enabled=True,
             traits_override=traits,
+            mxfp8_wo_out=mxfp8_wo_out,
+            positions=positions,
+            cos_sin_cache=cos_sin_cache,
+            mxfp8_heads_per_group=mxfp8_heads_per_group,
         )
     if not isinstance(retained, tuple) or any(
         isinstance(value, torch.Tensor) for value in retained
@@ -626,10 +814,66 @@ class _PreparedCompressedSparseMla:
             raise ValueError("compressed MLA return_lse differs from the prepared plan")
         if kwargs.get("lse_scale", "base2") != self.query.lse_scale:
             raise ValueError("compressed MLA lse_scale differs from the prepared plan")
-        if (kwargs.get("out") is not None) != (self.query.output_mode == "provided"):
+        mxfp8_wo_out = kwargs.get("mxfp8_wo_out")
+        if (mxfp8_wo_out is not None) != self.query.fused_mxfp8_wo:
             raise ValueError(
-                "compressed MLA output ownership differs from the prepared plan"
+                "compressed MLA fused MXFP8 WO route differs from the prepared plan"
             )
+        if self.query.fused_mxfp8_wo:
+            if kwargs.get("out") is not None:
+                raise ValueError(
+                    "output and mxfp8_wo_out are mutually exclusive; pass out=None "
+                    "for fused MLA->MXFP8 WO plans"
+                )
+            positions = kwargs.get("positions")
+            cos_sin_cache = kwargs.get("cos_sin_cache")
+            if positions is None or cos_sin_cache is None:
+                raise ValueError(
+                    "fused MLA->MXFP8 WO execution requires positions and cos_sin_cache"
+                )
+            if (
+                str(positions.dtype).removeprefix("torch.")
+                != self.query.mxfp8_positions_dtype
+            ):
+                raise ValueError(
+                    "compressed MLA fused MXFP8 positions dtype differs from the prepared plan"
+                )
+            if (
+                str(cos_sin_cache.dtype).removeprefix("torch.")
+                != self.query.mxfp8_cos_sin_dtype
+            ):
+                raise ValueError(
+                    "compressed MLA fused MXFP8 cos_sin_cache dtype differs from the prepared plan"
+                )
+            if (
+                cos_sin_cache.ndim != 2
+                or int(cos_sin_cache.stride(0)) != self.query.mxfp8_cos_sin_stride
+            ):
+                raise ValueError(
+                    "compressed MLA fused MXFP8 cos_sin_cache stride differs from the prepared plan"
+                )
+            hpg = kwargs.get("mxfp8_heads_per_group")
+            if hpg is None:
+                kwargs["mxfp8_heads_per_group"] = self.query.mxfp8_heads_per_group
+            elif int(hpg) != self.query.mxfp8_heads_per_group:
+                raise ValueError(
+                    "compressed MLA fused MXFP8 heads_per_group differs from the prepared plan"
+                )
+        else:
+            if (
+                kwargs.get("positions") is not None
+                or kwargs.get("cos_sin_cache") is not None
+                or kwargs.get("mxfp8_heads_per_group") is not None
+            ):
+                raise ValueError(
+                    "positions, cos_sin_cache, and mxfp8_heads_per_group require a fused_mxfp8_wo plan"
+                )
+            if (kwargs.get("out") is not None) != (
+                self.query.output_mode == "provided"
+            ):
+                raise ValueError(
+                    "compressed MLA output ownership differs from the prepared plan"
+                )
         if (kwargs.get("attn_sink") is not None) != self.query.attn_sink_present:
             raise ValueError(
                 "compressed MLA attention-sink route differs from the prepared plan"
@@ -685,13 +929,13 @@ def plan(
         )
 
     def compile_jobs(config, device):
-        payload = TUNING.encode_query(query)
+        payload = contract.encode_query(query)
         del payload["autotune_effort"]
         return (
             CompileJob.create(
                 "b12x.attention.compressed_sparse_mla._preparation:compile_compressed_sparse_mla",
                 payload,
-                TUNING.encode_config(config),
+                contract.encode_config(config),
                 CompileJob.DEVICE_ORDINAL,
             ),
         )
@@ -703,11 +947,11 @@ def plan(
         # Resolve process-local executable owners only after the pool has made
         # their artifacts available.  The returned launch is the sole runtime
         # dispatcher; program keys are never used as an execution surrogate.
-        payload = TUNING.encode_query(query)
+        payload = contract.encode_query(query)
         del payload["autotune_effort"]
         programs = compile_compressed_sparse_mla(
             payload,
-            TUNING.encode_config(selection.config),
+            contract.encode_config(selection.config),
             device.ordinal,
         )
         load_programs(programs)

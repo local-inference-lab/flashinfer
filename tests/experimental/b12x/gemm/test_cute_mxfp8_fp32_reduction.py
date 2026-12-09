@@ -9,7 +9,7 @@ import torch
 from b12x import gemm
 from b12x.preparation import PreparationSession, PreparedCall
 from b12x.quantization import mxfp8
-from flashinfer.experimental.b12x.gemm._tuning import TUNING
+from b12x.gemm._tuning import TUNING
 from ..conftest import require_b12x
 from ._mxfp8_rows_fixture import rows_and_bases
 
@@ -398,3 +398,91 @@ def test_qkv_geometry_fp32_s4_oracle_and_native_replay(rows):
                 assert before[key] == after[key]
             torch.testing.assert_close(outputs[1], expected, rtol=0, atol=0)
         graph.reset()
+
+
+
+@pytest.mark.parametrize("slices", [2, 4])
+def test_dense_split_k_frozen_capture_without_prime(slices):
+    """Materializing split-K dense GEMM loads Triton reducer handles before freeze/capture."""
+    device = require_b12x()
+    m, n, k = 1, 128, 5120
+    a, (a_values, a_rows, a_scales) = rows_and_bases(m, k, device=device)
+    a_values.zero_()
+    weight = torch.zeros((n, k), dtype=torch.float8_e4m3fn, device=device)
+    weight_scales = torch.full((n, k // 32), 127, dtype=torch.uint8, device=device)
+    a_values[:, 0] = 1
+    weight[:, 0] = 1
+    packed = gemm.blockscaled.pack_weight(weight, weight_scales)
+    output = torch.empty((m, n), dtype=torch.bfloat16, device=device)
+    workspace_nbytes = slices * m * n * 4
+    workspace = torch.empty(
+        (workspace_nbytes // 4,), dtype=torch.float32, device=device
+    )
+    query = gemm.DenseGemmQuery(
+        recipe="mxfp8",
+        entry_point="gemm.mm",
+        weight_storage="native",
+        output_dtype="bfloat16",
+        batch=1,
+        max_rows=m,
+        in_features=k,
+        out_features=n,
+        output_mode="provided",
+        alpha_mode="unit",
+        workspace_form="provided",
+        workspace_nbytes=workspace_nbytes,
+        allow_bf16_atomic_reduction=False,
+    )
+    config = gemm.DenseGemmConfig(
+        backend="cutedsl",
+        tile_m=16,
+        tile_n=64,
+        tile_k=128,
+        load_path="tma",
+        swap_ab=False,
+        split_k_slices=slices,
+        large_m_unroll=False,
+        target_occupancy=None,
+    )
+    plan = gemm.plan(query, override=config)
+    req = plan.request(
+        name=f"frozen-splitk-{slices}",
+        prepare_call=lambda state: PreparedCall(
+            run=lambda: state.run(
+                a.values.view(m, k, 1),
+                a.scale_mma,
+                packed.weight.values.view(n, k, 1),
+                packed.weight.scale_mma,
+                None,
+                output.view(m, n, 1),
+                workspace,
+                torch.bfloat16,
+                None,
+            ),
+            owners=(a_values, a_rows, a_scales, packed, output, workspace),
+        ),
+    )
+    with PreparationSession(
+        device=device, autotune=False, compile_workers=0, prime=False
+    ) as session:
+        session.prepare((req,))
+        session.freeze()
+        graph = torch.cuda.CUDAGraph()
+        with session.capture(), torch.cuda.graph(graph):
+            plan.prepared.state.run(
+                a.values.view(m, k, 1),
+                a.scale_mma,
+                packed.weight.values.view(n, k, 1),
+                packed.weight.scale_mma,
+                None,
+                output.view(m, n, 1),
+                workspace,
+                torch.bfloat16,
+                None,
+            )
+        output.fill_(float("nan"))
+        graph.replay()
+        torch.cuda.synchronize(device)
+        torch.testing.assert_close(
+            output, torch.ones_like(output), rtol=0.0, atol=0.0
+        )

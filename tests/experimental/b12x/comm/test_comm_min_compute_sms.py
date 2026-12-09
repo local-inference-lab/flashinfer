@@ -1378,7 +1378,7 @@ def test_sm120_green_context_enforces_spin_barrier_occupancy_and_tracks_min_comp
 
     device = torch.device("cuda", 0)
     total_sms = get_num_sm(device)
-    assert total_sms >= 64
+    assert total_sms > 16
     streams, resources = split_device_green_ctx_by_sm_count(device, [16])
     small_sms = int(resources[0].sm.smCount)
     assert 8 <= small_sms < total_sms

@@ -42,6 +42,8 @@ from b12x._lib.utils.fp6_geometry import mxfp6_tile_k
 from b12x._lib.program_cache import program_cache
 import torch
 import triton
+
+from b12x._lib.compile_plan import load_programs
 from b12x._lib.dense_gemm.buffers import _cached_alpha_one, _empty_dense_gemm_output
 from b12x._lib.dense_gemm.compile import (
     _cutlass_cos_sin_dtype,
@@ -999,6 +1001,7 @@ class _DenseExecutionState:
 
 def _materialize_dense(lowering, device):
     programs = _compile_dense_lowering(lowering.to_dict(), device.index)
+    load_programs(programs)
     return _DenseExecutionState(
         lowering,
         device,
@@ -1404,6 +1407,7 @@ class _DenseFusedQuantState:
 
 def _materialize_dense_fused_quant(lowering, device):
     programs = _compile_dense_fused_quant_lowering(lowering.to_dict(), device.index)
+    load_programs(programs)
     return _DenseFusedQuantState(
         lowering,
         device,

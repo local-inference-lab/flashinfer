@@ -297,6 +297,21 @@ def io_issue_gather(
     # ``page_block_size`` / ``stride_kv_block`` are THIS section's pool (the caller
     # selects main vs extra). Aliased to the historical ``_section_*`` names used
     # by the per-entry addressing below.
+    if cutlass.const_expr(io_threads > 32 and not split_mbar_arrival):
+        raise ValueError(
+            "io_issue_gather requires split_mbar_arrival=True when io_threads > 32"
+        )
+    if cutlass.const_expr(overlap_footer_gather and not split_mbar_arrival):
+        raise ValueError(
+            "io_issue_gather requires split_mbar_arrival=True when overlap_footer_gather=True"
+        )
+    if cutlass.const_expr(
+        (split_mbar_arrival or overlap_footer_gather) and io_threads != 64
+    ):
+        raise ValueError(
+            "io_issue_gather requires io_threads == 64 when split_mbar_arrival=True "
+            "or overlap_footer_gather=True"
+        )
     _section_kv = kv_cache_u8
     _section_idx = topk_indices
     _section_pbs = page_block_size
@@ -446,6 +461,7 @@ def io_issue_gather(
     if cutlass.const_expr(overlap_footer_gather):
         if (io_lane & Int32(31)) == Int32(0):
             cute.arch.mbarrier_expect_tx(full_mbar_ptr, Int32(bulk_tx_bytes // 2))
+        cute.arch.sync_warp()
         # H16 has exactly one row per IO thread. Start the random footer load,
         # launch the independent payload copy, and only then consume the footer
         # result in shared stores so the two memory operations overlap.
@@ -480,6 +496,7 @@ def io_issue_gather(
         st_shared_u32(kv_sc_dst_addr + overlap_s_byte, overlap_f0)
         st_shared_u32(kv_sc_dst_addr + overlap_s_byte + Int32(4), overlap_f1)
         cute.arch.fence_acq_rel_cta()
+        cute.arch.sync_warp()
         if (io_lane & Int32(31)) == Int32(0):
             cute.arch.mbarrier_arrive(full_mbar_ptr)
         return
@@ -618,6 +635,7 @@ def io_issue_gather(
     # == FlashInfer __threadfence_block() (issue_gather :281). try_wait.parity
     # has no implicit memory fence so this acq-rel is load-bearing.
     cute.arch.fence_acq_rel_cta()
+    cute.arch.sync_warp()
 
     # --- (3) Publish the footer stores, or start the conventional payload. ---
     if cutlass.const_expr(overlap_footer_gather):
@@ -649,6 +667,7 @@ def io_issue_gather(
                     if cutlass.const_expr(dsv41)
                     else Int32(bulk_tx_bytes),
                 )
+        cute.arch.sync_warp()
         _issue_payload()
 
 
@@ -678,6 +697,7 @@ def io_issue_packed_payload(
     full_mbar_u32 = shared_ptr_to_u32(full_mbar_ptr)
     if io_lane == Int32(0):
         cute.arch.mbarrier_expect_tx(full_mbar_ptr, Int32(bulk_tx_bytes))
+    cute.arch.sync_warp()
     clamped0 = idx0
     if clamped0 < Int32(0):
         clamped0 = Int32(0)
@@ -833,5 +853,6 @@ def io_issue_gather_packed(
     token_idx_view[entry0] = idx0
     token_idx_view[entry1] = idx1
     cute.arch.fence_acq_rel_cta()
+    cute.arch.sync_warp()
     if io_lane == Int32(0):
         cute.arch.mbarrier_arrive(full_mbar_ptr)

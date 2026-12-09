@@ -565,6 +565,7 @@ def test_standard_moe_micro_live_graph_oracle(
         initial,
         quant_mode="nvfp4",
         source_format="modelopt_nvfp4",
+        decode_config=MoeDecodeConfig(backend="micro", route_planner="internal", max_active_clusters=None, nvfp4_decode_tc=False),
     )
     assert case.scratch_plan.caps.frozen
     assert case.scratch_plan.launch_plan.implementation == "micro"
@@ -640,6 +641,7 @@ def test_standard_moe_glm53_m1_rowpair_live_graph_oracle(
         quant_mode="nvfp4",
         source_format="modelopt_nvfp4",
         num_topk=topk,
+        decode_config=MoeDecodeConfig(backend="micro", route_planner="internal", max_active_clusters=None, nvfp4_decode_tc=False),
     )
     assert case.scratch_plan.launch_plan.implementation == "micro"
     assert case.binding.implementation == "micro"

@@ -639,6 +639,29 @@ def test_paged_host_helpers_and_rejections():
             )
 
 
+@pytest.mark.parametrize("heads,batch", [(32, 1), (64, 8)])
+def test_functional_paged_graph_replays_live_operands(heads, batch):
+    _skip_unless_route(heads, 64, 1)
+    q, kv, quant, scales, weights, lengths, pages, width = _inputs(
+        heads, 64, 1, batch, 8192, uniform=True
+    )
+    plan = _validation_plan(q, kv, weights, lengths, pages, width)
+    if batch == 1:
+        # 8,192 tokens occupy 32 KV splits on the rectangle-scheduled route.
+        assert plan.grid_x == min(32, plan.num_sms)
+    output = torch.empty_like(plan.output)
+    plan.functional()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        result = plan.run(q, kv, weights, lengths, pages, output=output)
+    for factor in (0.5, 2.0):
+        weights.mul_(factor)
+        output.fill_(float("-inf"))
+        graph.replay()
+        reference = _reference(q, quant, scales, weights, lengths, pages, width, 64)
+        _check(result, reference, lengths, width, output)
+
+
 @pytest.mark.parametrize("heads,page,next_n,batch,avg_ctx", CASES[:1])
 def test_paged_one_shot_graph_replay(heads, page, next_n, batch, avg_ctx):
     """``fp8_paged_mqa_logits`` (the engine's decode call, one launch) captured in

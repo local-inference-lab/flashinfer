@@ -35,12 +35,21 @@ from b12x._lib.intrinsics.memory import (
     cp_async4_shared_global,
     cp_async_u32_shared_global,
     get_ptr_as_int64,
+    ld_global_nc_u8,
+    ld_global_nc_u16,
+    ld_global_nc_u64,
     shared_ptr_to_u32,
     st_global_u32,
+    st_shared_u8,
 )
-from b12x._lib.intrinsics.atomics import ld_shared_u32, scatter_add_bf16x2
+from b12x._lib.intrinsics.atomics import (
+    ld_shared_u32,
+    scatter_add_bf16x2,
+    st_shared_u32,
+)
 from b12x._lib.intrinsics.mma import nvfp4_mma_m16n8k64_f32_e2m1
-from b12x._lib.intrinsics.packed import pack_f32x2_to_bfloat2
+from b12x._lib.intrinsics.packed import byte_perm, pack_f32x2_to_bfloat2
+from b12x._lib.quant.csf_blocks import BlockStorageLayout, csf_group_bounds_nc
 
 
 class Nvfp4MaterializedPhase2Kernel:
@@ -76,6 +85,10 @@ class Nvfp4MaterializedPhase2Kernel:
         source_tile_m: int = 128,
         deterministic_output: bool = False,
         use_slot_map: bool = False,
+        csf_inline_scales: bool = False,
+        k: int = 0,
+        inter: int = 0,
+        num_experts: int = 0,
     ):
         if source_tile_m not in (64, 128):
             raise ValueError(
@@ -85,6 +98,41 @@ class Nvfp4MaterializedPhase2Kernel:
         self.source_halves = self.source_tile_m // self.tile_m
         self.deterministic_output = bool(deterministic_output)
         self.use_slot_map = bool(use_slot_map)
+        self.csf_inline_scales = bool(csf_inline_scales)
+        if self.csf_inline_scales:
+            if self.threads_per_cta != self.tile_n or self.tile_n != 128:
+                raise ValueError(
+                    "materialized NVFP4 phase 2 inline CSF scales require "
+                    f"threads_per_cta == tile_n == 128, got {self.threads_per_cta} and {self.tile_n}"
+                )
+            csf2 = BlockStorageLayout(
+                int(k),
+                int(inter) // 16,
+                int(num_experts),
+                "nvfp4",
+                group_records=True,
+            )
+            self.csf2_rows = csf2.rows
+            self.csf2_col_groups = csf2.column_groups
+            self.csf2_code_bytes = csf2.code_bytes
+            self.csf2_bases = csf2.bases
+            self.csf2_codes = csf2.codes
+            self.csf2_page_bases = csf2.page_bases
+            self.csf2_offsets = csf2.offsets
+            self.csf2_source_records = csf2.source_records
+            self.csf2_pages = csf2.pages
+            self.csf2_prefixes = csf2.prefixes
+        else:
+            self.csf2_rows = 0
+            self.csf2_col_groups = 0
+            self.csf2_code_bytes = 0
+            self.csf2_bases = 0
+            self.csf2_codes = 0
+            self.csf2_page_bases = 0
+            self.csf2_offsets = 0
+            self.csf2_source_records = 0
+            self.csf2_pages = 0
+            self.csf2_prefixes = 0
 
     @cute.jit
     def __call__(
@@ -228,10 +276,55 @@ class Nvfp4MaterializedPhase2Kernel:
                     get_ptr_as_int64(down_b_u32, src_word),
                 )
 
-        # One packed K64 scale word per hidden row, gathered from the
-        # published F8_128x4-swizzled sfb_down plane (one padded plane per
-        # expert; the expert stride is the padded plane size).
-        if tid < Int32(self.tile_n):
+        # One packed K64 scale word per hidden row, either decoded inline from
+        # resident destination=0 NVFP4 CSF storage (indexed by logical expert)
+        # or gathered from the published F8_128x4-swizzled sfb_down plane.
+        if cutlass.const_expr(self.csf_inline_scales):
+            csf_base = get_ptr_as_int64(sfb_down, Int64(0))
+            val_off = ld_global_nc_u64(csf_base).to(Int64)
+            lane32 = tid & Int32(31)
+            quarter = tid >> Int32(5)
+            group = output_tile * Int32(self.csf2_col_groups) + k64_slice
+            base_u32 = ld_global_nc_u8(
+                csf_base
+                + Int64(self.csf2_bases)
+                + Int64(expert_idx) * Int64(self.csf2_rows)
+                + Int64(output_tile * Int32(128) + lane32 * Int32(4) + quarter)
+            ).to(Uint32) * Uint32(0x01010101)
+            code16 = ld_global_nc_u16(
+                csf_base
+                + Int64(self.csf2_codes)
+                + Int64(expert_idx) * Int64(self.csf2_code_bytes)
+                + Int64(group) * Int64(256)
+                + Int64(lane32 * Int32(8) + quarter * Int32(2))
+            ).to(Uint32)
+            sfa = base_u32 + (
+                byte_perm(code16, code16 >> Uint32(4), Int32(0x5140))
+                & Uint32(0x0F0F0F0F)
+            )
+            st_shared_u32(sfb_base + (tid << Int32(2)), sfa)
+            first, end = csf_group_bounds_nc(
+                csf_base,
+                expert_idx,
+                group,
+                page_bases_off=self.csf2_page_bases,
+                offsets_off=self.csf2_offsets,
+                pages=self.csf2_pages,
+                prefixes=self.csf2_prefixes,
+            )
+            if first < end:
+                cute.arch.sync_threads()
+                pos_base = csf_base + Int64(self.csf2_source_records)
+                val_base = csf_base + val_off
+                entry = first.to(Int64) + Int64(tid)
+                end_i64 = end.to(Int64)
+                while entry < end_i64:
+                    p_u32 = ld_global_nc_u16(pos_base + entry * Int64(2)).to(Uint32)
+                    if p_u32 < Uint32(self.sfb_bytes):
+                        v_u8 = ld_global_nc_u8(val_base + entry)
+                        st_shared_u8(sfb_base + p_u32.to(Int32), v_u8)
+                    entry = entry + Int64(self.threads_per_cta)
+        elif tid < Int32(self.tile_n):
             sfb_atom_bytes = Int64(intermediate_tiles * Int32(2)) * Int64(512)
             if cutlass.const_expr(self.use_slot_map):
                 sfb_slot_base = sfb_base_off + Int64(slot_idx) * slab_bytes

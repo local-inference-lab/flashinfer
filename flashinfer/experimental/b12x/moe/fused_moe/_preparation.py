@@ -35,10 +35,12 @@ from ._impl import (
 from ._tuning import (
     FC2_TUNING,
     NVFP4_DECODE_TC_DIRECT_POOL_TUNING,
+    NVFP4_PREFILL_DIRECT_POOL_TUNING,
     ROUTE_TUNING,
     MoeDecodeConfig,
     MoeDecodeQuery,
     MoeNvfp4DecodeTcDirectPoolQuery,
+    MoeNvfp4PrefillDirectPoolQuery,
     TUNING,
 )
 from b12x.moe._shared.trellis_codebooks import LUT_E4M3, PROCEDURAL_NPK
@@ -2139,8 +2141,59 @@ class _FusedMoeState:
         )
 
     def run_sparse(self, binding):
-        from ._impl import b12x_sparse_moe_fp4
+        """Prepared routing plus this state's dense prepared expert bind."""
+        import torch
 
+        from ._impl import (
+            TPMoEWorkspacePool,
+            _normalize_quant_mode_requested,
+            _normalize_swiglu_params,
+            _select_sparse_routing,
+        )
+
+        caps = self.scratch.caps
+        if binding.decode_config is not None and binding.decode_config != self.config:
+            raise ValueError("decode_config differs from the prepared plan's config")
+        fast_math = caps.w4a16_fast_math
+        if binding.fast_math is not None and bool(binding.fast_math) != fast_math:
+            raise ValueError("fast_math differs from the prepared numerical contract")
+        if (
+            binding.quant_mode is not None
+            and _normalize_quant_mode_requested(binding.quant_mode) != caps.quant_mode
+        ):
+            raise ValueError("quant_mode differs from the prepared plan")
+        # The sparse binding stores swiglu parameters already normalized, so a
+        # caller default is the normalized default; only a non-default value
+        # that conflicts with the plan is rejected.
+        default_swiglu = _normalize_swiglu_params(
+            self.experts._impl.activation, None, None, None
+        )
+        plan_swiglu = _normalize_swiglu_params(
+            self.experts._impl.activation,
+            caps.swiglu_limit,
+            caps.swiglu_alpha,
+            caps.swiglu_beta,
+        )
+        for name, got, default, planned in zip(
+            ("swiglu_limit", "swiglu_alpha", "swiglu_beta"),
+            (binding.swiglu_limit, binding.swiglu_alpha, binding.swiglu_beta),
+            default_swiglu,
+            plan_swiglu,
+        ):
+            if got is not None and got != default and got != planned:
+                raise ValueError(f"{name} differs from the prepared plan")
+        # The plan compiles one clamp order; the binding default is False.
+        if binding.swiglu_clamp_after_silu and not caps.swiglu_clamp_after_silu:
+            raise ValueError("swiglu_clamp_after_silu differs from the prepared plan")
+        if int(binding.hidden_states.shape[1]) != int(caps.k):
+            raise ValueError("hidden size differs from the prepared plan")
+        top_k = (
+            int(binding.routing.topk_ids.shape[1])
+            if binding.routing is not None
+            else binding.top_k
+        )
+        if top_k is not None and int(top_k) != int(caps.num_topk):
+            raise ValueError("top_k differs from the prepared plan")
         if binding.routing is None:
             route = type(
                 "_Route",
@@ -2156,9 +2209,67 @@ class _FusedMoeState:
                 },
             )()
             self._check_route(route)
-        return b12x_sparse_moe_fp4(
-            binding=binding, route_topk_launcher=self.route_launcher
+        if (
+            binding.routing is not None
+            and binding.routed_scaling_factor != 1.0
+            and caps.apply_router_weight_on_input
+        ):
+            raise ValueError(
+                "routed_scaling_factor with caller routing is not supported when "
+                "the plan applies router weights on input"
+            )
+        # Resolve every failure before the route kernel launches.
+        pool = binding.scratch
+        if not isinstance(pool, TPMoEWorkspacePool):
+            raise TypeError(
+                "run_sparse requires a TPMoEWorkspacePool scratch; it caches the "
+                "prepared scratch buffers on the pool"
+            )
+        specs = self.scratch.scratch_specs()
+        device = binding.hidden_states.device
+        # Keyed by layout, so layers and variants with identical scratch share
+        # one buffer set (callers run one pool lane in stream order).
+        key = ("prepared_sparse", device, self.scratch.shapes_and_dtypes())
+        buffers = pool.workspaces.get(key)
+        if buffers is None:
+            if pool.frozen:
+                raise RuntimeError(
+                    "prepared sparse needs a non-frozen TPMoEWorkspacePool for its "
+                    "first call per scratch layout (pools with a shared arena are "
+                    "frozen at creation and are not supported by prepared sparse)"
+                )
+            if torch.cuda.is_current_stream_capturing():
+                raise RuntimeError(
+                    "prepared sparse scratch buffers are not allocated for CUDA "
+                    "graph capture; make one call with this pool before capture"
+                )
+            # The kernels own their per-call state, as on the dense prepared
+            # path. The buffers are zeroed once at allocation, outside capture.
+            buffers = tuple(
+                torch.zeros(spec.shape, dtype=spec.dtype, device=device)
+                for spec in specs
+            )
+            pool.workspaces[key] = buffers
+        selected = _select_sparse_routing(binding, self.route_launcher)
+        # A missing output is allocated by the expert launch, which knows the
+        # output layout and rejects allocation during graph capture.
+        dense = self.bind(
+            a=binding.hidden_states,
+            topk_ids=selected.topk_ids,
+            topk_weights=selected.topk_weights,
+            output=binding.output,
+            scratch=buffers,
+            input_scales_static=binding.input_scales_static,
+            fast_math=fast_math,
+            activation_amax=binding.activation_amax,
+            layer_idx=binding.layer_idx,
         )
+        result = self.run(dense)
+        if binding.routing is not None and binding.routed_scaling_factor != 1.0:
+            result.mul_(binding.routed_scaling_factor)
+        if binding.return_routing:
+            return result, selected
+        return result
 
 
 def variant_for(variants: Mapping[int, object], tokens: int):
@@ -3165,6 +3276,7 @@ class Nvfp4DecodeTcDirectPoolInvocation:
     swiglu_limit: float | None = None
     swiglu_clamp_after_silu: bool = False
     fast_math: bool = True
+    csf_inline_scales: bool = False
 
     def query(self) -> MoeNvfp4DecodeTcDirectPoolQuery:
         lim = (
@@ -3186,6 +3298,7 @@ class Nvfp4DecodeTcDirectPoolInvocation:
             swiglu_limit=lim,
             swiglu_clamp_after_silu=bool(self.swiglu_clamp_after_silu),
             fast_math=bool(self.fast_math),
+            csf_inline_scales=bool(self.csf_inline_scales),
         )
 
 
@@ -3216,6 +3329,9 @@ class _Nvfp4DecodeTcDirectPoolState:
         off_w2: int,
         off_w1s: int,
         off_w2s: int,
+        w1s_csf: torch.Tensor | None = None,
+        w2s_csf: torch.Tensor | None = None,
+        csf_scales_validated: bool = False,
     ) -> torch.Tensor:
         from b12x.moe._shared.kernels.nvfp4_decode_tc import launch_nvfp4_decode_tc
 
@@ -3238,14 +3354,38 @@ class _Nvfp4DecodeTcDirectPoolState:
             raise ValueError(
                 "NVFP4 decode TC direct-pool a2_gscale granularity differs from prepared plan"
             )
+        if query.csf_inline_scales:
+            if w1s_csf is None or w2s_csf is None:
+                raise ValueError(
+                    "NVFP4 decode TC direct-pool plan prepared with csf_inline_scales=True "
+                    "requires w1s_csf and w2s_csf scale planes"
+                )
+            w1s_base = w1s_csf
+            w2s_base = w2s_csf
+            eff_off_w1s = 0
+            eff_off_w2s = 0
+            eff_w1s_stride = 0
+            eff_w2s_stride = 0
+        else:
+            if w1s_csf is not None or w2s_csf is not None:
+                raise ValueError(
+                    "NVFP4 decode TC direct-pool plan was prepared with csf_inline_scales=False "
+                    "and does not accept external CSF scale planes"
+                )
+            w1s_base = device_pool
+            w2s_base = device_pool
+            eff_off_w1s = int(off_w1s)
+            eff_off_w2s = int(off_w2s)
+            eff_w1s_stride = int(slab_bytes)
+            eff_w2s_stride = int(slab_bytes)
         return launch_nvfp4_decode_tc(
             a=a,
             topk_ids=local_ids,
             topk_weights=local_weights,
             w1_base=device_pool,
-            w1s_base=device_pool,
+            w1s_base=w1s_base,
             w2_base=device_pool,
-            w2s_base=device_pool,
+            w2s_base=w2s_base,
             w1_alphas=w1_alphas,
             w2_alphas=w2_alphas,
             a1_gscale=a1_gscale,
@@ -3259,16 +3399,18 @@ class _Nvfp4DecodeTcDirectPoolState:
             swiglu_clamp_after_silu=query.swiglu_clamp_after_silu,
             fast_math=query.fast_math,
             off_w1=int(off_w1),
-            off_w1s=int(off_w1s),
+            off_w1s=eff_off_w1s,
             off_w2=int(off_w2),
-            off_w2s=int(off_w2s),
+            off_w2s=eff_off_w2s,
             w1_expert_stride=int(slab_bytes),
-            w1s_expert_stride=int(slab_bytes),
+            w1s_expert_stride=eff_w1s_stride,
             w2_expert_stride=int(slab_bytes),
-            w2s_expert_stride=int(slab_bytes),
+            w2s_expert_stride=eff_w2s_stride,
             active_count=active_count,
             active_expert_ids=active_expert_ids,
             gather_src_slots=gather_src_slots,
+            csf_inline_scales=query.csf_inline_scales,
+            csf_scales_validated=bool(csf_scales_validated),
             compiled=self.compiled,
             max_tokens=query.max_tokens,
         )
@@ -3296,6 +3438,7 @@ def compile_nvfp4_decode_tc_direct_pool(query_payload, ordinal):
         swiglu_clamp_after_silu=query.swiglu_clamp_after_silu,
         fast_math=query.fast_math,
         use_slot_map=True,
+        csf_inline_scales=query.csf_inline_scales,
         device_ordinal=int(ordinal),
     )
 
@@ -3367,6 +3510,365 @@ def plan_nvfp4_decode_tc_direct_pool(
 
     return Plan(
         contract=NVFP4_DECODE_TC_DIRECT_POOL_TUNING,
+        query=query,
+        invocation=declaration_invocation,
+        override=override,
+        _compile_jobs=jobs,
+        _memory_requirements=memory_requirements,
+        _materialize=materialize,
+        _device=plan_device,
+    )
+
+
+@dataclass(frozen=True, kw_only=True)
+class Nvfp4PrefillDirectPoolInvocation:
+    """Immutable declaration for a prepared NVFP4 prefill direct-pool MoE plan."""
+
+    max_tokens: int
+    hidden_size: int
+    intermediate_size: int
+    top_k: int
+    num_experts: int
+    ids_dtype: torch.dtype | str = torch.int32
+    weights_dtype: torch.dtype | str = torch.float32
+    w13_layout: str = "w13"
+    source_tile_m: int = 64
+    share_a1_gscale: bool = False
+    per_expert_a2: bool = True
+    swiglu_limit: float | None = None
+    swiglu_clamp_after_silu: bool = False
+    fast_math: bool = True
+    csf_inline_scales: bool = False
+    reserve_sms: int = 0
+
+    def query(self) -> MoeNvfp4PrefillDirectPoolQuery:
+        lim = (
+            None
+            if (self.swiglu_limit is None or float(self.swiglu_limit) >= 1.0e30)
+            else float(self.swiglu_limit)
+        )
+        return MoeNvfp4PrefillDirectPoolQuery(
+            max_tokens=int(self.max_tokens),
+            hidden_size=int(self.hidden_size),
+            intermediate_size=int(self.intermediate_size),
+            top_k=int(self.top_k),
+            num_experts=int(self.num_experts),
+            ids_dtype=_normalize_dtype_name(self.ids_dtype),
+            weights_dtype=_normalize_dtype_name(self.weights_dtype),
+            w13_layout=str(self.w13_layout),
+            source_tile_m=int(self.source_tile_m),
+            share_a1_gscale=bool(self.share_a1_gscale),
+            per_expert_a2=bool(self.per_expert_a2),
+            swiglu_limit=lim,
+            swiglu_clamp_after_silu=bool(self.swiglu_clamp_after_silu),
+            fast_math=bool(self.fast_math),
+            csf_inline_scales=bool(self.csf_inline_scales),
+            reserve_sms=self.reserve_sms,
+        )
+
+
+@dataclass(frozen=True)
+class _Nvfp4PrefillDirectPoolState:
+    query: MoeNvfp4PrefillDirectPoolQuery
+    prepare_unmasked: tuple[object, object, object, object, object]
+    prepare_masked: tuple[object, object, object, object, object]
+    wave: tuple[object, object]
+    device: torch.device
+    max_active_clusters: int
+
+    def run_prepare(
+        self,
+        *,
+        a: torch.Tensor,
+        topk_ids: torch.Tensor,
+        topk_weights: torch.Tensor,
+        a1_gscale: torch.Tensor,
+        scratch: torch.Tensor,
+        expert_tile_base: torch.Tensor,
+        output: torch.Tensor,
+        num_valid_tokens: torch.Tensor | None = None,
+    ) -> None:
+        from b12x.moe._shared.kernels.nvfp4_prefill_direct_pool import (
+            launch_nvfp4_prefill_direct_pool_prepare,
+        )
+
+        query = self.query
+        if a.ndim != 2 or tuple(a.shape) != (query.max_tokens, query.hidden_size):
+            raise ValueError(
+                f"NVFP4 prefill direct-pool input shape {tuple(a.shape)} "
+                f"differs from prepared ({query.max_tokens}, {query.hidden_size})"
+            )
+        if tuple(topk_ids.shape) != (query.max_tokens, query.top_k):
+            raise ValueError(
+                f"NVFP4 prefill direct-pool topk_ids shape {tuple(topk_ids.shape)} "
+                f"differs from prepared ({query.max_tokens}, {query.top_k})"
+            )
+        if tuple(topk_weights.shape) != (query.max_tokens, query.top_k):
+            raise ValueError(
+                f"NVFP4 prefill direct-pool topk_weights shape {tuple(topk_weights.shape)} "
+                f"differs from prepared ({query.max_tokens}, {query.top_k})"
+            )
+        if _normalize_dtype_name(topk_ids.dtype) != query.ids_dtype:
+            raise TypeError(
+                f"NVFP4 prefill direct-pool ids dtype {topk_ids.dtype} "
+                f"differs from prepared {query.ids_dtype}"
+            )
+        if _normalize_dtype_name(topk_weights.dtype) != query.weights_dtype:
+            raise TypeError(
+                f"NVFP4 prefill direct-pool weights dtype {topk_weights.dtype} "
+                f"differs from prepared {query.weights_dtype}"
+            )
+        min_a1 = 1 if query.share_a1_gscale else query.num_experts
+        if int(a1_gscale.numel()) < min_a1:
+            raise ValueError(
+                f"NVFP4 prefill direct-pool a1_gscale requires >= {min_a1} entries, "
+                f"got {int(a1_gscale.numel())}"
+            )
+        compiled = (
+            self.prepare_masked
+            if num_valid_tokens is not None
+            else self.prepare_unmasked
+        )
+        launch_nvfp4_prefill_direct_pool_prepare(
+            a=a,
+            topk_ids=topk_ids,
+            topk_weights=topk_weights,
+            a1_gscale=a1_gscale,
+            scratch=scratch,
+            expert_tile_base=expert_tile_base,
+            output=output,
+            num_experts=query.num_experts,
+            inter=query.intermediate_size,
+            source_tile_m=query.source_tile_m,
+            share_a1_gscale=query.share_a1_gscale,
+            fast_math=query.fast_math,
+            num_valid_tokens=num_valid_tokens,
+            compiled=compiled,
+        )
+
+    def run_wave(
+        self,
+        *,
+        device_pool: torch.Tensor,
+        expert_tile_base: torch.Tensor,
+        slot_map: torch.Tensor,
+        active_flag: torch.Tensor,
+        w1_alphas: torch.Tensor,
+        a2_gscale: torch.Tensor,
+        w2_alphas: torch.Tensor,
+        scratch: torch.Tensor,
+        output: torch.Tensor,
+        slab_bytes: int,
+        off_w1: int,
+        off_w2: int,
+        off_w1s: int,
+        off_w2s: int,
+        w1s_csf: torch.Tensor | None = None,
+        w2s_csf: torch.Tensor | None = None,
+        csf_scales_validated: bool = False,
+    ) -> None:
+        from b12x.moe._shared.kernels.nvfp4_prefill_direct_pool import (
+            launch_nvfp4_prefill_direct_pool_wave,
+        )
+
+        query = self.query
+        min_a2 = query.num_experts if query.per_expert_a2 else 1
+        if int(a2_gscale.numel()) < min_a2 or (
+            query.num_experts > 1
+            and (int(a2_gscale.numel()) > 1) != query.per_expert_a2
+        ):
+            raise ValueError(
+                "NVFP4 prefill direct-pool a2_gscale granularity differs from prepared plan"
+            )
+        if query.csf_inline_scales:
+            if w1s_csf is None or w2s_csf is None:
+                raise ValueError(
+                    "NVFP4 prefill direct-pool plan prepared with csf_inline_scales=True "
+                    "requires w1s_csf and w2s_csf scale planes"
+                )
+            eff_off_w1s = 0
+            eff_off_w2s = 0
+        else:
+            if w1s_csf is not None or w2s_csf is not None:
+                raise ValueError(
+                    "NVFP4 prefill direct-pool plan was prepared with csf_inline_scales=False "
+                    "and does not accept external CSF scale planes"
+                )
+            eff_off_w1s = int(off_w1s)
+            eff_off_w2s = int(off_w2s)
+        launch_nvfp4_prefill_direct_pool_wave(
+            device_pool=device_pool,
+            expert_tile_base=expert_tile_base,
+            slot_map=slot_map,
+            active_flag=active_flag,
+            w1_alphas=w1_alphas,
+            a2_gscale=a2_gscale,
+            w2_alphas=w2_alphas,
+            scratch=scratch,
+            output=output,
+            m=query.max_tokens,
+            k=query.hidden_size,
+            inter=query.intermediate_size,
+            top_k=query.top_k,
+            num_experts=query.num_experts,
+            slab_bytes=int(slab_bytes),
+            off_w1=int(off_w1),
+            off_w2=int(off_w2),
+            off_w1s=eff_off_w1s,
+            off_w2s=eff_off_w2s,
+            w13_layout=query.w13_layout,
+            source_tile_m=query.source_tile_m,
+            swiglu_limit=query.swiglu_limit,
+            swiglu_clamp_after_silu=query.swiglu_clamp_after_silu,
+            fast_math=query.fast_math,
+            csf_w1s=w1s_csf,
+            csf_w2s=w2s_csf,
+            csf_scales_validated=bool(csf_scales_validated),
+            max_active_clusters=self.max_active_clusters,
+            compiled=self.wave,
+        )
+
+
+@program_cache(scope="preparation")
+def compile_nvfp4_prefill_direct_pool(query_payload, ordinal):
+    """Compile the NVFP4 prefill direct-pool prepare (unmasked/masked) and wave bundles."""
+    from b12x.moe._shared.kernels.nvfp4_prefill_direct_pool import (
+        compile_nvfp4_prefill_direct_pool_prepare,
+        compile_nvfp4_prefill_direct_pool_wave,
+    )
+
+    query = MoeNvfp4PrefillDirectPoolQuery(**dict(query_payload))
+    NVFP4_PREFILL_DIRECT_POOL_TUNING.validate_query(query, None)
+    dev_idx = int(ordinal)
+    prepare_unmasked = compile_nvfp4_prefill_direct_pool_prepare(
+        m=query.max_tokens,
+        k=query.hidden_size,
+        inter=query.intermediate_size,
+        top_k=query.top_k,
+        num_experts=query.num_experts,
+        ids_dtype=getattr(torch, query.ids_dtype),
+        weights_dtype=getattr(torch, query.weights_dtype),
+        source_tile_m=query.source_tile_m,
+        share_a1_gscale=query.share_a1_gscale,
+        fast_math=query.fast_math,
+        has_valid_tokens=False,
+        device_ordinal=dev_idx,
+    )
+    prepare_masked = compile_nvfp4_prefill_direct_pool_prepare(
+        m=query.max_tokens,
+        k=query.hidden_size,
+        inter=query.intermediate_size,
+        top_k=query.top_k,
+        num_experts=query.num_experts,
+        ids_dtype=getattr(torch, query.ids_dtype),
+        weights_dtype=getattr(torch, query.weights_dtype),
+        source_tile_m=query.source_tile_m,
+        share_a1_gscale=query.share_a1_gscale,
+        fast_math=query.fast_math,
+        has_valid_tokens=True,
+        device_ordinal=dev_idx,
+    )
+    wave = compile_nvfp4_prefill_direct_pool_wave(
+        m=query.max_tokens,
+        k=query.hidden_size,
+        inter=query.intermediate_size,
+        top_k=query.top_k,
+        num_experts=query.num_experts,
+        w13_layout=query.w13_layout,
+        source_tile_m=query.source_tile_m,
+        per_expert_a2=query.per_expert_a2,
+        swiglu_limit=query.swiglu_limit,
+        swiglu_clamp_after_silu=query.swiglu_clamp_after_silu,
+        fast_math=query.fast_math,
+        csf_inline_scales=query.csf_inline_scales,
+        device_ordinal=dev_idx,
+    )
+    return (prepare_unmasked, prepare_masked, wave)
+
+
+def plan_nvfp4_prefill_direct_pool(
+    invocation: Nvfp4PrefillDirectPoolInvocation,
+    *,
+    device: torch.device | str | None = None,
+    override=None,
+    declaration_invocation: FrozenMapping = FrozenMapping(),
+) -> Plan:
+    """Declare a first-class PreparationSession Plan for NVFP4 prefill direct-pool MoE."""
+    if not isinstance(invocation, Nvfp4PrefillDirectPoolInvocation):
+        raise TypeError(
+            "NVFP4 prefill direct-pool preparation requires Nvfp4PrefillDirectPoolInvocation"
+        )
+    query = invocation.query()
+    NVFP4_PREFILL_DIRECT_POOL_TUNING.validate_query(query, None)
+    declaration_invocation = FrozenMapping(declaration_invocation)
+    plan_device = None if device is None else torch.device(device)
+
+    def jobs(config, detected_device):
+        return (
+            CompileJob.create(
+                "b12x.moe.fused_moe._preparation:compile_nvfp4_prefill_direct_pool",
+                NVFP4_PREFILL_DIRECT_POOL_TUNING.encode_query(query),
+                CompileJob.DEVICE_ORDINAL,
+            ),
+        )
+
+    def memory_requirements(config, detected_device):
+        from b12x.moe._shared.kernels.nvfp4_prefill_direct_pool import (
+            nvfp4_prefill_direct_pool_scratch_nbytes,
+        )
+
+        target_device = (
+            torch.device("cuda", detected_device.ordinal)
+            if detected_device is not None and detected_device.ordinal is not None
+            else (plan_device if plan_device is not None else torch.device("cpu"))
+        )
+        nbytes = nvfp4_prefill_direct_pool_scratch_nbytes(
+            query.max_tokens,
+            query.hidden_size,
+            query.intermediate_size,
+            query.top_k,
+            query.num_experts,
+            query.source_tile_m,
+        )
+        return MemoryRequirements(
+            scratch=(
+                scratch_buffer_spec(
+                    "nvfp4_prefill_direct_pool",
+                    nbytes=nbytes,
+                    device=target_device,
+                ),
+            )
+        )
+
+    def materialize(selection, detected_device):
+        prepare_unmasked, prepare_masked, wave = compile_nvfp4_prefill_direct_pool(
+            NVFP4_PREFILL_DIRECT_POOL_TUNING.encode_query(query),
+            detected_device.ordinal,
+        )
+        all_kernels = (*prepare_unmasked, *prepare_masked, *wave)
+        load_programs(all_kernels)
+        target_device = torch.device("cuda", detected_device.ordinal)
+        with torch.cuda.device(detected_device.ordinal):
+            active_sms = get_active_sm_count(target_device)
+            max_active_clusters = int(
+                effective_cooperative_sms(
+                    target_device,
+                    query.reserve_sms,
+                    available_sms=active_sms,
+                )
+            )
+        state = _Nvfp4PrefillDirectPoolState(
+            query=query,
+            prepare_unmasked=prepare_unmasked,
+            prepare_masked=prepare_masked,
+            wave=wave,
+            device=target_device,
+            max_active_clusters=max_active_clusters,
+        )
+        return attach_programs(state, *all_kernels)
+
+    return Plan(
+        contract=NVFP4_PREFILL_DIRECT_POOL_TUNING,
         query=query,
         invocation=declaration_invocation,
         override=override,

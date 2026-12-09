@@ -1,0 +1,341 @@
+# b12x CPU CI for local-inference-lab/flashinfer.
+#
+# Runs three parallel jobs on GitHub-hosted ubuntu-24.04 runners:
+# 1. lint: Python syntax and fatal ruff checks across b12x, ruff lint/format on
+#    PR-modified Python files, and stdlib architecture/pipeline-fencing tests.
+# 2. cpu-contracts-and-ops: Experimental containment, CSF encoder, and b12x CPU
+#    contracts, cache, registry, reference, and op tests under CUDA_VISIBLE_DEVICES="".
+# 3. cpu-preparation: b12x preparation, compile-key, discovery, and tuning-policy
+#    tests under CUDA_VISIBLE_DEVICES="".
+#
+# SM120/SM121 GPU tests are not executed in GitHub Actions: GitHub-hosted runners
+# lack CUDA GPUs, and the repository's self-hosted runner (label lil-wheel-builder)
+# is reserved for wheel release builds rather than public pull-request execution.
+# Run GPU kernel verification locally on SM120/SM121 hardware or through downstream
+# hyperflare-recipes qualification.
+
+name: b12x CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  merge_group:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  lint:
+    name: b12x lint & syntax
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+          fetch-depth: ${{ github.event_name == 'pull_request' && 2 || 1 }}
+
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.12"
+
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6.8.0
+        with:
+          version: "0.11.28"
+          enable-cache: false
+
+      - name: Check Python syntax across b12x
+        run: |
+          set -euo pipefail
+          git ls-files -z "flashinfer/experimental/b12x/*.py" "tests/experimental/b12x/*.py" \
+            | xargs -0 -r python3 -m py_compile
+
+      - name: Check fatal ruff rules across b12x
+        run: |
+          set -euo pipefail
+          uvx ruff@0.12.8 check --select E9,F63,F7,F82 \
+            flashinfer/experimental/b12x \
+            tests/experimental/b12x
+
+      - name: Check ruff lint and formatting on PR-changed Python files
+        if: github.event_name == 'pull_request'
+        run: |
+          set -euo pipefail
+          if git rev-parse --verify -q HEAD^2 >/dev/null; then
+            base_ref="HEAD^1"
+          else
+            git fetch --no-tags --depth=1 origin "${{ github.event.pull_request.base.sha }}"
+            base_ref="FETCH_HEAD"
+          fi
+          mapfile -d '' -t changed_py < <(
+            git diff -z --name-only --diff-filter=ACMR "${base_ref}" HEAD -- '*.py' '*.pyi'
+          )
+          if (( ${#changed_py[@]} == 0 )); then
+            echo "No added or modified Python files in this pull request."
+            exit 0
+          fi
+          echo "Checking ${#changed_py[@]} changed Python file(s) with ruff 0.12.8:"
+          printf '  %s\n' "${changed_py[@]}"
+          uvx ruff@0.12.8 check "${changed_py[@]}"
+          uvx ruff@0.12.8 format --check "${changed_py[@]}"
+
+      - name: Run stdlib b12x architecture and pipeline-fencing lint tests
+        env:
+          CUDA_VISIBLE_DEVICES: ""
+        run: |
+          set -euo pipefail
+          uvx --with pytest pytest \
+            --confcutdir=tests/experimental/b12x \
+            tests/experimental/b12x/lint/ \
+            -v
+
+  cpu-contracts-and-ops:
+    name: b12x CPU contracts & ops
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.12"
+
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6.8.0
+        with:
+          version: "0.11.28"
+          enable-cache: false
+
+      - name: Install Linux C headers for RoCE proxy tests
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libibverbs-dev
+
+      - name: Create CPU-only test environment
+        run: |
+          set -euo pipefail
+          uv venv --python 3.12 .venv-b12x-cpu
+          uv pip install --python .venv-b12x-cpu/bin/python \
+            --index-url https://download.pytorch.org/whl/cpu \
+            torch
+          uv pip install --python .venv-b12x-cpu/bin/python \
+            pytest \
+            pytest-xdist \
+            numpy \
+            safetensors \
+            rich \
+            packaging \
+            filelock \
+            einops \
+            portalocker \
+            click \
+            tabulate \
+            tqdm \
+            requests \
+            ninja \
+            nvidia-ml-py \
+            "apache-tvm-ffi>=0.1.11,<0.2" \
+            "nvidia-cutlass-dsl>=4.8.0" \
+            "cuda-python>=12.0" \
+            triton
+          .venv-b12x-cpu/bin/python -c "import torch, cutlass, triton, cuda.bindings, tvm_ffi; assert not torch.cuda.is_available(); print('CPU env ready:', torch.__version__, 'cutlass:', cutlass.__version__, 'triton:', triton.__version__)"
+
+      - name: Run experimental containment and CSF encoder CPU tests
+        env:
+          CUDA_VISIBLE_DEVICES: ""
+          HF_HUB_OFFLINE: "1"
+          PYTHONPATH: "${{ github.workspace }}:${{ github.workspace }}/flashinfer/experimental/b12x/_compat"
+        run: |
+          set -euo pipefail
+          test_home="$(mktemp -d "${RUNNER_TEMP:-/tmp}/b12x-containment-home.XXXXXX")"
+          trap 'rm -rf "$test_home"' EXIT
+          export HOME="$test_home"
+          export XDG_CACHE_HOME="$test_home/cache"
+          export B12X_COMPILE_CACHE_DIR="$test_home/b12x-compile"
+          export FLASHINFER_WORKSPACE_BASE="$test_home/flashinfer"
+          export HF_HOME="$test_home/hf"
+          .venv-b12x-cpu/bin/python -m pytest \
+            --confcutdir=tests/experimental/b12x \
+            tests/experimental/test_containment.py \
+            scripts/tests/test_encode_csf.py \
+            -v
+
+      - name: Run b12x CPU contracts, cache, reference, and ops pytest suite
+        env:
+          CUDA_VISIBLE_DEVICES: ""
+          HF_HUB_OFFLINE: "1"
+          OMP_NUM_THREADS: "1"
+          PYTHONPATH: "${{ github.workspace }}:${{ github.workspace }}/flashinfer/experimental/b12x/_compat"
+        run: |
+          set -euo pipefail
+          test_home="$(mktemp -d "${RUNNER_TEMP:-/tmp}/b12x-ops-home.XXXXXX")"
+          trap 'rm -rf "$test_home"' EXIT
+          export HOME="$test_home"
+          export XDG_CACHE_HOME="$test_home/cache"
+          export B12X_COMPILE_CACHE_DIR="$test_home/b12x-compile"
+          export FLASHINFER_WORKSPACE_BASE="$test_home/flashinfer"
+          export HF_HOME="$test_home/hf"
+          # lint/ runs in the lint job, preparation/ runs in cpu-preparation, and race/ is GPU-only.
+          # Individual ignored modules either require CUDA/SM12x runtime execution or have
+          # known CPU-only incompatibilities tracked separately from this workflow.
+          .venv-b12x-cpu/bin/python -m pytest \
+            --confcutdir=tests/experimental/b12x \
+            -n auto --dist loadfile \
+            tests/experimental/b12x \
+            --ignore=tests/experimental/b12x/lint \
+            --ignore=tests/experimental/b12x/preparation \
+            --ignore=tests/experimental/b12x/race \
+            --ignore=tests/experimental/b12x/_lib/test_compile_options.py \
+            --ignore=tests/experimental/b12x/_lib/test_cutlass_runtime_patches.py \
+            --ignore=tests/experimental/b12x/attention/test_attention_mla_kv_cache.py \
+            --ignore=tests/experimental/b12x/attention/test_attention_paged_planner.py \
+            --ignore=tests/experimental/b12x/attention/test_attention_paged_traits.py \
+            --ignore=tests/experimental/b12x/attention/test_compressed_sparse_scratch_bindings.py \
+            --ignore=tests/experimental/b12x/attention/test_dsa_indexer_green_ctx.py \
+            --ignore=tests/experimental/b12x/attention/test_fused_indexer.py \
+            --ignore=tests/experimental/b12x/attention/test_glm_next_mla.py \
+            --ignore=tests/experimental/b12x/attention/test_mla_int64_split_offsets.py \
+            --ignore=tests/experimental/b12x/attention/test_mla_kernel_bindings.py \
+            --ignore=tests/experimental/b12x/attention/test_mla_prefill_topk_container.py \
+            --ignore=tests/experimental/b12x/attention/test_paged_prefill_topk_long_context.py \
+            --ignore=tests/experimental/b12x/attention/test_qsa_fixed_splits.py \
+            --ignore=tests/experimental/b12x/attention/test_selected_paged_geometry.py \
+            --ignore=tests/experimental/b12x/attention/test_weighted_representative_score.py \
+            --ignore=tests/experimental/b12x/comm/test_island_rs_owner_contract.py \
+            --ignore=tests/experimental/b12x/comm/test_pcie.py \
+            --ignore=tests/experimental/b12x/comm/test_pcie_dcp_a2a.py \
+            --ignore=tests/experimental/b12x/comm/test_pcie_hierarchical.py \
+            --ignore=tests/experimental/b12x/comm/test_pcie_preallocation_setup.py \
+            --ignore=tests/experimental/b12x/comm/test_pcie_twoshot_unit.py \
+            --ignore=tests/experimental/b12x/comm/test_pcie_vocab_argmax.py \
+            --ignore=tests/experimental/b12x/comm/test_roce_gid_discovery.py \
+            --ignore=tests/experimental/b12x/comm/test_roce_preparation_compile.py \
+            --ignore=tests/experimental/b12x/comm/test_runtime_gather_preparation.py \
+            --ignore=tests/experimental/b12x/comm/test_tp4_owner_plan_policy.py \
+            --ignore=tests/experimental/b12x/gemm/test_autotune_dense_block_fp8_plan.py \
+            --ignore=tests/experimental/b12x/gemm/test_block_fp8_dense_search.py \
+            --ignore=tests/experimental/b12x/gemm/test_block_fp8_linear_capacity.py \
+            --ignore=tests/experimental/b12x/gemm/test_dense_gemm_expected_m.py \
+            --ignore=tests/experimental/b12x/gemm/test_gemm_stack.py \
+            --ignore=tests/experimental/b12x/gemm/test_launch_custom_ops.py \
+            --ignore=tests/experimental/b12x/gemm/test_wo_projection_search_levels.py \
+            --ignore=tests/experimental/b12x/loader/test_direct.py \
+            --ignore=tests/experimental/b12x/loader/test_gds_checkpoint.py \
+            --ignore=tests/experimental/b12x/loader/test_ple_reader.py \
+            --ignore=tests/experimental/b12x/loader/test_progress_display.py \
+            --ignore=tests/experimental/b12x/moe/test_dynamic_kernel_fc1_shape.py \
+            --ignore=tests/experimental/b12x/moe/test_fused_moe_variant_selection.py \
+            --ignore=tests/experimental/b12x/moe/test_mx_relu2_routes.py \
+            --ignore=tests/experimental/b12x/moe/test_nvfp4_split_dispatch_policy.py \
+            --ignore=tests/experimental/b12x/moe/test_router_projection.py \
+            --ignore=tests/experimental/b12x/moe/test_sparse_moe_api.py \
+            --ignore=tests/experimental/b12x/moe/test_tp_moe_scratch_bindings.py \
+            --ignore=tests/experimental/b12x/moe/test_trellismx_p8_dsv41_csf_e2m1.py \
+            --ignore=tests/experimental/b12x/moe/test_w4a16_e2e.py \
+            --ignore=tests/experimental/b12x/moe/test_w4a8_prefill_m128.py \
+            --ignore=tests/experimental/b12x/moe/test_w4a8_rp_inverse_mapping.py \
+            --ignore=tests/experimental/b12x/norm/test_hyperconnection.py \
+            --ignore=tests/experimental/b12x/quantization/test_csf_blocks_tuning.py \
+            --ignore=tests/experimental/b12x/quantization/test_nvfp4_csf_indexed.py \
+            --ignore=tests/experimental/b12x/sequence/test_pool_geometry_outside_program_keys.py \
+            --ignore=tests/experimental/b12x/test_mxfp4_position_sort.py \
+            -q --tb=short -o filterwarnings=ignore
+
+  cpu-preparation:
+    name: b12x CPU preparation
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.12"
+
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6.8.0
+        with:
+          version: "0.11.28"
+          enable-cache: false
+
+      - name: Create CPU-only test environment
+        run: |
+          set -euo pipefail
+          uv venv --python 3.12 .venv-b12x-cpu
+          uv pip install --python .venv-b12x-cpu/bin/python \
+            --index-url https://download.pytorch.org/whl/cpu \
+            torch
+          uv pip install --python .venv-b12x-cpu/bin/python \
+            pytest \
+            pytest-xdist \
+            numpy \
+            safetensors \
+            rich \
+            packaging \
+            filelock \
+            einops \
+            portalocker \
+            click \
+            tabulate \
+            tqdm \
+            requests \
+            ninja \
+            nvidia-ml-py \
+            "apache-tvm-ffi>=0.1.11,<0.2" \
+            "nvidia-cutlass-dsl>=4.8.0" \
+            "cuda-python>=12.0" \
+            triton
+          .venv-b12x-cpu/bin/python -c "import torch, cutlass, triton, cuda.bindings, tvm_ffi; assert not torch.cuda.is_available(); print('CPU env ready:', torch.__version__, 'cutlass:', cutlass.__version__, 'triton:', triton.__version__)"
+
+      - name: Run b12x CPU preparation pytest suite
+        env:
+          CUDA_VISIBLE_DEVICES: ""
+          HF_HUB_OFFLINE: "1"
+          OMP_NUM_THREADS: "1"
+          PYTHONPATH: "${{ github.workspace }}:${{ github.workspace }}/flashinfer/experimental/b12x/_compat"
+        run: |
+          set -euo pipefail
+          test_home="$(mktemp -d "${RUNNER_TEMP:-/tmp}/b12x-prep-home.XXXXXX")"
+          trap 'rm -rf "$test_home"' EXIT
+          export HOME="$test_home"
+          export XDG_CACHE_HOME="$test_home/cache"
+          export B12X_COMPILE_CACHE_DIR="$test_home/b12x-compile"
+          export FLASHINFER_WORKSPACE_BASE="$test_home/flashinfer"
+          export HF_HOME="$test_home/hf"
+          # Individual ignored modules either require CUDA/SM12x runtime queries or have
+          # known CPU-only incompatibilities tracked separately from this workflow.
+          .venv-b12x-cpu/bin/python -m pytest \
+            --confcutdir=tests/experimental/b12x \
+            -n auto --dist loadfile \
+            tests/experimental/b12x/preparation \
+            --ignore=tests/experimental/b12x/preparation/test_blockscaled_effort.py \
+            --ignore=tests/experimental/b12x/preparation/test_collective_tuning.py \
+            --ignore=tests/experimental/b12x/preparation/test_compact_moe_geometry.py \
+            --ignore=tests/experimental/b12x/preparation/test_csf_expansion_effort.py \
+            --ignore=tests/experimental/b12x/preparation/test_defaults.py \
+            --ignore=tests/experimental/b12x/preparation/test_efficiency_predicates.py \
+            --ignore=tests/experimental/b12x/preparation/test_fused_moe_effort.py \
+            --ignore=tests/experimental/b12x/preparation/test_gdn_recurrence_policy.py \
+            --ignore=tests/experimental/b12x/preparation/test_kimi_row_route.py \
+            --ignore=tests/experimental/b12x/preparation/test_memory_envelope.py \
+            --ignore=tests/experimental/b12x/preparation/test_moe_grid_traversal.py \
+            --ignore=tests/experimental/b12x/preparation/test_mxfp8_precision_search.py \
+            --ignore=tests/experimental/b12x/preparation/test_op_boundary.py \
+            --ignore=tests/experimental/b12x/preparation/test_precision_choices.py \
+            --ignore=tests/experimental/b12x/preparation/test_progress_display.py \
+            --ignore=tests/experimental/b12x/preparation/test_static_gather.py \
+            --ignore=tests/experimental/b12x/preparation/test_tuning_predicates.py \
+            -q --tb=short -o filterwarnings=ignore

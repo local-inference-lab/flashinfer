@@ -16,6 +16,7 @@ from types import MappingProxyType
 import torch
 import triton
 
+from b12x._lib.compile_plan import load_programs
 from b12x._lib.compile_pool import CompileJob
 from b12x._lib.program_cache import program_cache
 from b12x._lib.scratch import scratch_buffer_spec
@@ -944,6 +945,7 @@ def _plan_bf16(query: BlockscaledQuery, *, invocation=FrozenMapping(), override=
             device.identity.sm_count,
             device.identity.compute_capability,
         )
+        load_programs(programs)
         resolved_device = torch.device("cuda", device.ordinal)
         core = (
             None
@@ -1504,6 +1506,7 @@ def _plan_fixed_block_fp8_gemv(query, *, invocation, override):
         program = compile_block_fp8_gemv(
             device.ordinal, query.out_features, query.in_features
         )
+        load_programs(program)
         target = torch.device("cuda", device.ordinal)
         return _FixedExecutionState(query, target, None, None, None, True, gemv=program)
 
@@ -1595,6 +1598,7 @@ def _plan_fixed(query, *, invocation=FrozenMapping(), override=None):
             device.ordinal,
             device.identity.sm_count,
         )
+        load_programs(programs)
         target = torch.device("cuda", device.ordinal)
         core = _module__lib_dense_gemm_preparation._DenseExecutionState(
             p,

@@ -8,7 +8,7 @@ import torch
 
 from b12x._lib.smem import make_tma_aligned_payload_storage
 
-from .planner import PagedPlan
+from .planner import PagedPlan, _is_sm12x_capability
 from ._controls import paged_control
 
 _FP8_KV_DTYPE = torch.float8_e4m3fn
@@ -383,7 +383,7 @@ def select_paged_forward_traits_from_plan(
     compact_sync_rows = 0
     if (
         plan.mode == "extend"
-        and device_capability == (12, 0)
+        and _is_sm12x_capability(device_capability)
         and plan.enable_cuda_graph
         and not plan.msa_block_sparse
         and not plan.split_kv
@@ -402,7 +402,7 @@ def select_paged_forward_traits_from_plan(
         # Match the instruction-efficient verifier pipeline: one cooperative
         # FP8->BF16 widening pass per CTA, then reuse the widened N32 tile
         # across all four query warps.  N32 keeps Q + raw K/V + the reusable
-        # widened K-or-V tile at two resident CTAs/SM on SM120.
+        # widened K-or-V tile at two resident CTAs/SM on SM120/SM121.
         exact_num_mma_kv = 2
         minimum_shared_storage_bytes = (
             plan.cta_tile_q * plan.head_dim_qk * 2
@@ -411,7 +411,7 @@ def select_paged_forward_traits_from_plan(
         )
     elif (
         plan.mode == "extend"
-        and device_capability == (12, 0)
+        and _is_sm12x_capability(device_capability)
         and plan.enable_cuda_graph
         and not plan.msa_block_sparse
         and not plan.split_kv
@@ -459,7 +459,7 @@ def select_paged_forward_traits_from_plan(
         # static contract for both H128 and H256 instead of keying residency
         # to a model name or exact head count.
         if (
-            device_capability == (12, 0)
+            _is_sm12x_capability(device_capability)
             and plan.page_size == 128
             and plan.head_dim_qk == 128
             and paged_control("B12X_PAGED_LAGUNA_DECODE_N128", "0") == "1"
@@ -468,7 +468,7 @@ def select_paged_forward_traits_from_plan(
         compact_sync_rows = plan.gqa_group_size
     elif (
         plan.mode == "decode"
-        and device_capability == (12, 0)
+        and _is_sm12x_capability(device_capability)
         and plan.enable_cuda_graph
         and plan.split_kv
         and not plan.msa_block_sparse
@@ -486,7 +486,7 @@ def select_paged_forward_traits_from_plan(
         exact_num_mma_kv = 2
     elif (
         plan.mode == "verify"
-        and device_capability == (12, 0)
+        and _is_sm12x_capability(device_capability)
         and plan.enable_cuda_graph
         and plan.split_kv
         and not plan.msa_block_sparse
@@ -503,7 +503,7 @@ def select_paged_forward_traits_from_plan(
         and resolved_o_dtype == torch.bfloat16
     ):
         # A 64-row KV stage halves the verifier's live probability fragment
-        # relative to the original 128-row stage.  On SM120 this trades one
+        # relative to the original 128-row stage.  On SM120/SM121 this trades one
         # extra loop iteration per physical page for substantially lower
         # register and shared-memory pressure.
         exact_num_mma_kv = 4

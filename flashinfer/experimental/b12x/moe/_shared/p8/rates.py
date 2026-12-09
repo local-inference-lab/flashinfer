@@ -279,8 +279,8 @@ def pack_per_expert_streams_cpu(
     w13_stream = torch.cat(w13_parts).contiguous()
     w2_stream = torch.cat(w2_parts).contiguous()
 
-    w13_base = torch.empty((2, experts), dtype=torch.int32)
-    w2_base = torch.empty((experts,), dtype=torch.int32)
+    w13_base = torch.empty((2, experts), dtype=torch.int64)
+    w2_base = torch.empty((experts,), dtype=torch.int64)
 
     w13_bank_start = 0
     w2_bank_start = 0
@@ -362,6 +362,19 @@ def per_expert_assignment_sha256(
     hasher.update(memoryview(rate_cpu.numpy().astype("<i4", copy=False)))
     hasher.update(memoryview(w13_flat.numpy().astype("<i8", copy=False)))
     hasher.update(memoryview(w2_cpu.numpy().astype("<i8", copy=False)))
+    return hasher.hexdigest()
+
+
+def expert_rate_sha256(expert_rate: torch.Tensor) -> str:
+    """Canonical SHA-256 digest of an immutable per-expert rate-code table."""
+    if expert_rate.ndim != 1 or expert_rate.is_floating_point():
+        raise ValueError(
+            f"expert_rate must be a 1-D integer tensor; got {expert_rate.dtype} {tuple(expert_rate.shape)}"
+        )
+    rate_cpu = expert_rate.detach().to(device="cpu", dtype=torch.int32).contiguous()
+    hasher = hashlib.sha256()
+    hasher.update(f"p8-expert-rate-v1:{int(rate_cpu.shape[0])}:".encode())
+    hasher.update(memoryview(rate_cpu.numpy().astype("<i4", copy=False)))
     return hasher.hexdigest()
 
 
@@ -852,6 +865,7 @@ __all__ = [
     "decode_csf_block_payload_expert_chunk",
     "decode_csf_block_payload_storage",
     "decode_row_base_csf_plane",
+    "expert_rate_sha256",
     "max_tile_u32",
     "normalize_rate_set",
     "pack_per_expert_streams_cpu",

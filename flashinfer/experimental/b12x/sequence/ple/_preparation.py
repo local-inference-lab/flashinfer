@@ -11,6 +11,7 @@ import triton
 
 from b12x._lib.compile_pool import CompileJob
 from b12x._lib.program_cache import program_cache
+from b12x._lib.compile_plan import load_programs
 from b12x.preparation import FrozenMapping, MemoryRequirements, Plan
 from ._contracts import LayerCaps, _bind_layer, _materialize_layout
 from ._tuning import OPERANDS, PleConfig, PleQuery, TUNING
@@ -435,10 +436,14 @@ def make_plan(caps: LayerCaps, *, invocation, override):
         )
 
     def materialize(selection, device):
+        programs = compile_layer(
+            query_payload, selection.config.to_dict(), device.ordinal
+        )
+        load_programs(programs)
         return _PleState(
             query,
             _materialize_layout(caps, selection.config),
-            compile_layer(query_payload, selection.config.to_dict(), device.ordinal),
+            programs,
         )
 
     return Plan(

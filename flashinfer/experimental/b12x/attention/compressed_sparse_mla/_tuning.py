@@ -62,14 +62,33 @@ class SparseMlaQuery:
     lse_scale: str
     output_mode: str
     compute_mode: str = "auto"
+    fused_mxfp8_wo: bool = False
+    mxfp8_heads_per_group: int | None = None
+    mxfp8_positions_dtype: str | None = None
+    mxfp8_cos_sin_dtype: str | None = None
+    mxfp8_cos_sin_stride: int | None = None
     autotune_effort: AutotuneEffort = field(default_factory=capture_autotune_effort)
 
     def to_dict(self) -> dict[str, object]:
         payload = asdict(self)
-        if self.compute_mode == "auto":
+        if self.compute_mode == "auto" and not self.fused_mxfp8_wo:
             # Unconstrained declarations retain their query codec and cache identity.
             del payload["compute_mode"]
+        if not self.fused_mxfp8_wo:
+            for field_name in _FUSED_MXFP8_WO_QUERY_FIELDS:
+                del payload[field_name]
         return payload
+
+
+_FUSED_MXFP8_WO_QUERY_FIELDS = frozenset(
+    {
+        "fused_mxfp8_wo",
+        "mxfp8_heads_per_group",
+        "mxfp8_positions_dtype",
+        "mxfp8_cos_sin_dtype",
+        "mxfp8_cos_sin_stride",
+    }
+)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -207,8 +226,59 @@ def _validate_query(query: SparseMlaQuery, _device: DeviceIdentity | None) -> No
     if query.lse_scale not in ("base2", "natural") or query.output_mode not in (
         "internal",
         "provided",
+        "mxfp8_wo",
     ):
         raise ValueError("invalid compressed MLA numerical/output contract")
+    if query.fused_mxfp8_wo:
+        from b12x.attention._shared.mla.compressed_reference import (
+            COMPRESSED_SPARSE_MLA_HEAD_DIM,
+        )
+
+        if query.output_mode != "mxfp8_wo":
+            raise ValueError("fused_mxfp8_wo requires output_mode='mxfp8_wo'")
+        if query.mode not in ("extend", "verify", "draft_extend"):
+            raise ValueError(
+                "fused_mxfp8_wo requires single-pass prefill mode ('extend', 'verify', or 'draft_extend')"
+            )
+        if (
+            query.v_head_dim != COMPRESSED_SPARSE_MLA_HEAD_DIM
+            or query.num_q_heads % 8 != 0
+        ):
+            raise ValueError(
+                f"fused_mxfp8_wo requires v_head_dim=={COMPRESSED_SPARSE_MLA_HEAD_DIM} and num_q_heads divisible by 8"
+            )
+        if (
+            type(query.mxfp8_heads_per_group) is not int
+            or query.mxfp8_heads_per_group <= 0
+            or query.num_q_heads % query.mxfp8_heads_per_group != 0
+        ):
+            raise ValueError(
+                "fused_mxfp8_wo requires positive mxfp8_heads_per_group dividing num_q_heads"
+            )
+        if query.mxfp8_positions_dtype not in ("int32", "int64"):
+            raise ValueError("fused_mxfp8_wo requires int32 or int64 positions dtype")
+        if query.mxfp8_cos_sin_dtype not in ("float32", "bfloat16"):
+            raise ValueError(
+                "fused_mxfp8_wo requires float32 or bfloat16 cos_sin_cache dtype"
+            )
+        if (
+            type(query.mxfp8_cos_sin_stride) is not int
+            or query.mxfp8_cos_sin_stride < 64
+        ):
+            raise ValueError("fused_mxfp8_wo requires mxfp8_cos_sin_stride >= 64")
+    else:
+        if query.output_mode == "mxfp8_wo":
+            raise ValueError("output_mode='mxfp8_wo' requires fused_mxfp8_wo=True")
+        if any(
+            getattr(query, name) is not None
+            for name in (
+                "mxfp8_heads_per_group",
+                "mxfp8_positions_dtype",
+                "mxfp8_cos_sin_dtype",
+                "mxfp8_cos_sin_stride",
+            )
+        ):
+            raise ValueError("MXFP8 WO query metadata requires fused_mxfp8_wo=True")
     if len(query.q_shape) not in (3, 4) or len(query.q_shape) != len(query.q_stride):
         raise ValueError("q metadata must retain its rank and strides")
     if query.q_alignment <= 0 or query.swa_cache_alignment <= 0:
@@ -318,7 +388,9 @@ TUNING = TuningContract(
     component_id="attention.compressed_sparse_mla",
     query_schema_version=25,
     config_schema_version=22,
-    query_fields=frozenset(SparseMlaQuery.__dataclass_fields__) - {"compute_mode"},
+    query_fields=frozenset(SparseMlaQuery.__dataclass_fields__)
+    - {"compute_mode"}
+    - _FUSED_MXFP8_WO_QUERY_FIELDS,
     config_fields=frozenset(SparseMlaConfig.__dataclass_fields__),
     encode_query=SparseMlaQuery.to_dict,
     encode_config=asdict,
@@ -350,12 +422,21 @@ TUNING = TuningContract(
 _ARITHMETIC_TUNING = replace(
     TUNING,
     query_schema_version=26,
+    query_fields=frozenset(SparseMlaQuery.__dataclass_fields__)
+    - _FUSED_MXFP8_WO_QUERY_FIELDS,
+)
+
+_FUSED_MXFP8_WO_TUNING = replace(
+    TUNING,
+    query_schema_version=27,
     query_fields=frozenset(SparseMlaQuery.__dataclass_fields__),
 )
 
 
 def contract_for_query(query: SparseMlaQuery) -> TuningContract:
     """Select the constrained query codec without changing unconstrained cache keys."""
+    if query.fused_mxfp8_wo:
+        return _FUSED_MXFP8_WO_TUNING
     return TUNING if query.compute_mode == "auto" else _ARITHMETIC_TUNING
 
 

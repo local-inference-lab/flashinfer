@@ -227,7 +227,23 @@ def test_fused_moe_nvfp4_decode_tc_parity_and_inactive_rows(
             topk_weights=topk_weights,
             topk_ids=topk_ids,
             output=out_ref,
-            decode_config=None,
+            decode_config=(
+                MoeDecodeConfig(
+                    backend="micro",
+                    route_planner="internal",
+                    max_active_clusters=None,
+                    nvfp4_decode_tc=False,
+                )
+                if m <= 8
+                else MoeDecodeConfig(
+                    backend="dynamic",
+                    route_planner="internal",
+                    max_active_clusters=None,
+                    dynamic_tile_m=16,
+                    dynamic_route_mode="grouped",
+                    nvfp4_decode_tc=False,
+                )
+            ),
         ) as (b_ref, ref_state),
         _prepare_nvfp4_binding(
             a=x,
@@ -705,20 +721,19 @@ def test_nvfp4_decode_tc_csf_inline_scales_gating() -> None:
     assert _nvfp4_decode_tc_query_supported(csf_query, sm100) is False
     with pytest.raises(ValueError, match="nvfp4_decode_tc"):
         TUNING.configure(csf_query, device=sm100, override=tc_inline)
-    # Direct-pool slot-map mode rejects inline CSF scales at compile time.
-    from b12x.moe._shared.kernels.nvfp4_decode_tc import compile_nvfp4_decode_tc
-
-    with pytest.raises(ValueError, match="slot-map"):
-        compile_nvfp4_decode_tc(
-            m=4,
-            k=2560,
-            inter=640,
+    # Direct-pool slot-map mode accepts inline CSF scales with dedicated scale planes.
+    dp_csf_plan = fused_moe.plan_nvfp4_decode_tc_direct_pool(
+        fused_moe.Nvfp4DecodeTcDirectPoolInvocation(
+            max_tokens=4,
+            hidden_size=2560,
+            intermediate_size=640,
             top_k=4,
             num_experts=8,
-            use_slot_map=True,
             csf_inline_scales=True,
-            device_ordinal=0,
-        )
+        ),
+        device=torch.device("cpu"),
+    )
+    assert dp_csf_plan.query.csf_inline_scales is True
 
 
 def test_nvfp4_decode_tc_direct_pool_plan_contract_registers_jobs_and_scratch() -> None:
@@ -963,7 +978,12 @@ def test_fused_moe_nvfp4_decode_tc_sub_capacity_canary() -> None:
             topk_weights=wts_sub,
             topk_ids=ids_sub,
             output=out_ref,
-            decode_config=None,
+            decode_config=MoeDecodeConfig(
+                backend="micro",
+                route_planner="internal",
+                max_active_clusters=None,
+                nvfp4_decode_tc=False,
+            ),
         ) as (b_ref, ref_state):
             assert ref_state.config.nvfp4_decode_tc is False
             fused_moe.run(binding=b_ref)
@@ -1318,6 +1338,288 @@ def test_nvfp4_decode_tc_direct_pool_plan_session_sub_capacity_and_graph_replay(
             torch.cuda.synchronize(device)
         assert compile_cache_info()["compile_misses"] == misses_before
         assert _cos(out_cap, out_cap_ref) >= 0.9999
+        del graph
+    finally:
+        torch.cuda.synchronize(device)
+        result.close()
+        session.close()
+
+
+def test_nvfp4_decode_tc_direct_pool_plan_csf_inline_scales_and_graph_replay() -> None:
+    require_b12x()
+    device = torch.device("cuda:0")
+    num_experts, hidden_size, intermediate_size, top_k, plan_m = 16, 2560, 640, 8, 8
+    if not fused_moe.nvfp4_decode_tc_direct_pool_supported(
+        k=hidden_size,
+        inter=intermediate_size,
+        m=plan_m,
+        top_k=top_k,
+        activation="silu",
+    ):
+        pytest.skip(
+            "SM120+ NVFP4 decode TC direct-pool not supported for this geometry"
+        )
+
+    from .test_nvfp4_csf import compress_fixture
+
+    w1_fp4, w1_s, w1_alpha, a1_gs, w2_fp4, w2_s, w2_alpha, a2_gs = _make_nvfp4_weights(
+        num_experts, hidden_size, intermediate_size, device, seed=1919
+    )
+    w1_s = _inject_csf_exception_regimes(w1_s, 2 * intermediate_size, hidden_size // 16)
+    w2_s = _inject_csf_exception_regimes(w2_s, hidden_size, intermediate_size // 16)
+
+    weight_plan = fused_moe.plan_weights(
+        source=fused_moe.PackedSource(format="modelopt_nvfp4", w13_layout="w13"),
+        activation=fused_moe.ActivationSpec(
+            mode="a4",
+            nonlinearity="silu",
+            io_dtype=torch.bfloat16,
+        ),
+        geometry=fused_moe.MoEGeometry(
+            num_experts=num_experts,
+            hidden_size=hidden_size,
+            intermediate_size=intermediate_size,
+        ),
+    )
+    packed = fused_moe.PackedWeights(
+        w13=w1_fp4.clone(),
+        w2=w2_fp4.clone(),
+        w13_block_scales=w1_s.clone(),
+        w2_block_scales=w2_s.clone(),
+        w13_global_scales=w1_alpha.clone(),
+        w2_global_scales=w2_alpha.clone(),
+        input_scale=a1_gs.clone(),
+        intermediate_scale=a2_gs.clone(),
+        immutable_input_scales=True,
+    )
+    exp_native = fused_moe.prepare_weights(plan=weight_plan, weights=packed)
+    w1s_csf_plane = compress_fixture(w1_s, 2 * intermediate_size, hidden_size // 16)
+    w2s_csf_plane = compress_fixture(w2_s, hidden_size, intermediate_size // 16)
+    compressed = fused_moe.Nvfp4CsfWeights(
+        packed=fused_moe.PackedWeights(
+            w13=w1_fp4.clone(),
+            w2=w2_fp4.clone(),
+            w13_block_scales=torch.empty_like(w1_s),
+            w2_block_scales=torch.empty_like(w2_s),
+            w13_global_scales=w1_alpha.clone(),
+            w2_global_scales=w2_alpha.clone(),
+            input_scale=a1_gs.clone(),
+            intermediate_scale=a2_gs.clone(),
+            immutable_input_scales=True,
+        ),
+        w13_scales=w1s_csf_plane,
+        w2_scales=w2s_csf_plane,
+    )
+    exp_csf = fused_moe.prepare_weights(plan=weight_plan, weights=compressed)
+    w1s_csf_storage = exp_csf._impl.nvfp4_csf.first.scales.storage
+    w2s_csf_storage = exp_csf._impl.nvfp4_csf.second.scales.storage
+
+    # Weight-only direct-pool slabs (no uncompressed block scales in pool slabs).
+    b_w1 = w1_fp4[0].nbytes
+    b_w2 = w2_fp4[0].nbytes
+    slab_bytes = ((b_w1 + b_w2 + 4095) // 4096) * 4096
+    pool_slots = num_experts + 4
+    pool = torch.zeros((pool_slots, slab_bytes), dtype=torch.uint8, device=device)
+    perm = torch.randperm(pool_slots, device=device)[:num_experts].to(torch.int32)
+    off_w1, off_w2 = 0, b_w1
+    for e in range(num_experts):
+        s = int(perm[e].item())
+        pool[s, off_w1 : off_w1 + b_w1].copy_(w1_fp4[e].contiguous().view(-1))
+        pool[s, off_w2 : off_w2 + b_w2].copy_(w2_fp4[e].contiguous().view(-1))
+
+    torch.manual_seed(2020)
+    x_full = (
+        torch.randn((plan_m, hidden_size), dtype=torch.bfloat16, device=device) * 0.25
+    )
+    topk_ids_full = torch.randint(
+        0, num_experts, (plan_m, top_k), dtype=torch.int32, device=device
+    )
+    topk_weights_full = torch.softmax(
+        torch.randn((plan_m, top_k), dtype=torch.float32, device=device), dim=-1
+    ).contiguous()
+    active_count = torch.tensor([num_experts], dtype=torch.int32, device=device)
+    active_global = torch.arange(num_experts, dtype=torch.int32, device=device)
+
+    out_ref = torch.empty((plan_m, hidden_size), dtype=torch.bfloat16, device=device)
+    with _prepare_nvfp4_binding(
+        a=x_full,
+        experts=exp_native,
+        topk_weights=topk_weights_full,
+        topk_ids=topk_ids_full,
+        output=out_ref,
+        decode_config=None,
+    ) as (b_ref, _):
+        fused_moe.run(binding=b_ref)
+        torch.cuda.synchronize(device)
+
+    dp_plan = fused_moe.plan_nvfp4_decode_tc_direct_pool(
+        fused_moe.Nvfp4DecodeTcDirectPoolInvocation(
+            max_tokens=plan_m,
+            hidden_size=hidden_size,
+            intermediate_size=intermediate_size,
+            top_k=top_k,
+            num_experts=num_experts,
+            csf_inline_scales=True,
+            fast_math=True,
+        ),
+        device=device,
+    )
+    out_prime = torch.empty((plan_m, hidden_size), dtype=torch.bfloat16, device=device)
+
+    def prepare_call(state):
+        (spec,) = dp_plan.scratch_specs()
+        scratch = torch.empty(spec.shape, dtype=spec.dtype, device=spec.device)
+        return PreparedCall(
+            run=lambda: state.run(
+                a=x_full,
+                local_ids=topk_ids_full,
+                local_weights=topk_weights_full,
+                device_pool=pool,
+                active_count=active_count,
+                active_expert_ids=active_global,
+                gather_src_slots=perm,
+                a1_gscale=a1_gs,
+                w1_alphas=w1_alpha,
+                a2_gscale=a2_gs,
+                w2_alphas=w2_alpha,
+                scratch=scratch,
+                output=out_prime,
+                slab_bytes=slab_bytes,
+                off_w1=off_w1,
+                off_w2=off_w2,
+                off_w1s=0,
+                off_w2s=0,
+                w1s_csf=w1s_csf_storage,
+                w2s_csf=w2s_csf_storage,
+            ),
+            owners=(scratch,),
+        )
+
+    session = PreparationSession(device=device, autotune=False, compile_workers=2)
+    result = session.prepare(
+        (dp_plan.request(name="nvfp4-direct-pool-csf", prepare_call=prepare_call),)
+    )
+    try:
+        (spec,) = dp_plan.scratch_specs()
+        scratch = torch.empty(spec.shape, dtype=spec.dtype, device=spec.device)
+        session.freeze()
+
+        # Missing CSF planes must be rejected.
+        with pytest.raises(ValueError, match="w1s_csf and w2s_csf"):
+            fused_moe.run_nvfp4_decode_tc_direct_pool(
+                dp_plan,
+                a=x_full,
+                local_ids=topk_ids_full,
+                local_weights=topk_weights_full,
+                device_pool=pool,
+                active_count=active_count,
+                active_expert_ids=active_global,
+                gather_src_slots=perm,
+                a1_gscale=a1_gs,
+                w1_alphas=w1_alpha,
+                a2_gscale=a2_gs,
+                w2_alphas=w2_alpha,
+                scratch=scratch,
+                output=out_prime,
+                slab_bytes=slab_bytes,
+                off_w1=off_w1,
+                off_w2=off_w2,
+                off_w1s=0,
+                off_w2s=0,
+            )
+
+        # Aliasing CSF scale planes to device_pool must be rejected.
+        with pytest.raises(ValueError, match="separate from weight slab storage"):
+            fused_moe.run_nvfp4_decode_tc_direct_pool(
+                dp_plan,
+                a=x_full,
+                local_ids=topk_ids_full,
+                local_weights=topk_weights_full,
+                device_pool=pool,
+                active_count=active_count,
+                active_expert_ids=active_global,
+                gather_src_slots=perm,
+                a1_gscale=a1_gs,
+                w1_alphas=w1_alpha,
+                a2_gscale=a2_gs,
+                w2_alphas=w2_alpha,
+                scratch=scratch,
+                output=out_prime,
+                slab_bytes=slab_bytes,
+                off_w1=off_w1,
+                off_w2=off_w2,
+                off_w1s=0,
+                off_w2s=0,
+                w1s_csf=pool,
+                w2s_csf=w2s_csf_storage,
+            )
+
+        out_eager = torch.full(
+            (plan_m, hidden_size), 7.0, dtype=torch.bfloat16, device=device
+        )
+        misses_before = compile_cache_info()["compile_misses"]
+        with kernel_resolution_guard("nvfp4_decode_tc direct_pool csf eager"):
+            fused_moe.run_nvfp4_decode_tc_direct_pool(
+                dp_plan,
+                a=x_full,
+                local_ids=topk_ids_full,
+                local_weights=topk_weights_full,
+                device_pool=pool,
+                active_count=active_count,
+                active_expert_ids=active_global,
+                gather_src_slots=perm,
+                a1_gscale=a1_gs,
+                w1_alphas=w1_alpha,
+                a2_gscale=a2_gs,
+                w2_alphas=w2_alpha,
+                scratch=scratch,
+                output=out_eager,
+                slab_bytes=slab_bytes,
+                off_w1=off_w1,
+                off_w2=off_w2,
+                off_w1s=0,
+                off_w2s=0,
+                w1s_csf=w1s_csf_storage,
+                w2s_csf=w2s_csf_storage,
+            )
+        torch.cuda.synchronize(device)
+        assert _cos(out_eager, out_ref) >= 0.9999
+
+        out_graph = torch.full(
+            (plan_m, hidden_size), 11.0, dtype=torch.bfloat16, device=device
+        )
+        with kernel_resolution_guard("nvfp4_decode_tc direct_pool csf graph"):
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                torch.ops.b12x.prepared_nvfp4_decode_tc_direct_pool(
+                    x_full,
+                    topk_ids_full,
+                    topk_weights_full,
+                    pool,
+                    active_count,
+                    active_global,
+                    perm,
+                    a1_gs,
+                    w1_alpha,
+                    a2_gs,
+                    w2_alpha,
+                    scratch,
+                    out_graph,
+                    slab_bytes,
+                    off_w1,
+                    off_w2,
+                    0,
+                    0,
+                    dp_plan.handle,
+                    w1s_csf_storage,
+                    w2s_csf_storage,
+                    True,
+                )
+            for _ in range(3):
+                graph.replay()
+            torch.cuda.synchronize(device)
+        assert compile_cache_info()["compile_misses"] == misses_before
+        assert _cos(out_graph, out_ref) >= 0.9999
         del graph
     finally:
         torch.cuda.synchronize(device)
@@ -1716,6 +2018,21 @@ def test_nvfp4_decode_tc_csf_storage_and_header_bounds() -> None:
                 name="w1s_base",
             )
 
+    # Out-of-bounds exception position (>= 512) must fail closed ahead of SMEM scatter.
+    bad_pos_13 = valid_one_13.clone()
+    bad_pos_13[layout13.source_records : layout13.source_records + 2].view(
+        torch.uint16
+    ).fill_(512)
+    with pytest.raises(ValueError, match="out-of-bounds exception position"):
+        validate_nvfp4_decode_tc_csf_storage(
+            bad_pos_13,
+            rows=2 * inter,
+            columns=k // 16,
+            num_experts=num_experts,
+            device=torch.device("cpu"),
+            name="w1s_base",
+        )
+
     # Multi-page (groups=64, pages=2) bounds check validates page > 0 offsets cleanly.
     mp_layout = BlockStorageLayout(512, 64, 2, "nvfp4", group_records=True)
     assert mp_layout.pages == 2
@@ -2026,7 +2343,13 @@ def test_nvfp4_decode_tc_csf_plane_and_capture_contracts() -> None:
             csf_inline_scales=True,
             compiled=csf_bundle,
         )
-    with pytest.raises(ValueError, match="slot-map"):
+    # Slot-map mode with separate resident CSF planes passes host validation
+    # (reaching the CUDA-device check on this CPU fixture) while still enforcing
+    # zero scale offsets, CSF header bounds, and fail-closed graph capture.
+    slot_active_count = torch.tensor([num_experts], dtype=torch.int32)
+    slot_active_ids = torch.arange(num_experts, dtype=torch.int32)
+    slot_gather = torch.arange(num_experts, dtype=torch.int32)
+    with pytest.raises(ValueError, match="requires CUDA tensors"):
         launch_nvfp4_decode_tc(
             a=a,
             topk_ids=ids,
@@ -2043,10 +2366,162 @@ def test_nvfp4_decode_tc_csf_plane_and_capture_contracts() -> None:
             output=out,
             num_experts=num_experts,
             inter=inter,
-            gather_src_slots=torch.zeros(num_experts, dtype=torch.int32),
+            active_count=slot_active_count,
+            active_expert_ids=slot_active_ids,
+            gather_src_slots=slot_gather,
             csf_inline_scales=True,
             compiled=None,
         )
+    for off_kwargs in ({"off_w1s": 16}, {"off_w2s": 16}):
+        with pytest.raises(ValueError, match="zero scale base offsets"):
+            launch_nvfp4_decode_tc(
+                a=a,
+                topk_ids=ids,
+                topk_weights=wts,
+                w1_base=w1,
+                w1s_base=valid_zero_13,
+                w2_base=w2,
+                w2s_base=valid_zero_2,
+                w1_alphas=ones,
+                w2_alphas=ones,
+                a1_gscale=ones,
+                a2_gscale=ones,
+                scratch=scratch,
+                output=out,
+                num_experts=num_experts,
+                inter=inter,
+                active_count=slot_active_count,
+                active_expert_ids=slot_active_ids,
+                gather_src_slots=slot_gather,
+                csf_inline_scales=True,
+                compiled=None,
+                **off_kwargs,
+            )
+    with pytest.raises(ValueError, match="truncated"):
+        launch_nvfp4_decode_tc(
+            a=a,
+            topk_ids=ids,
+            topk_weights=wts,
+            w1_base=w1,
+            w1s_base=truncated_13,
+            w2_base=w2,
+            w2s_base=valid_zero_2,
+            w1_alphas=ones,
+            w2_alphas=ones,
+            a1_gscale=ones,
+            a2_gscale=ones,
+            scratch=scratch,
+            output=out,
+            num_experts=num_experts,
+            inter=inter,
+            active_count=slot_active_count,
+            active_expert_ids=slot_active_ids,
+            gather_src_slots=slot_gather,
+            csf_inline_scales=True,
+            compiled=None,
+        )
+
+    # b12x::nvfp4_decode_tc_direct_pool must validate CSF pairing and default
+    # fail-closed (csf_scales_validated=False) for headers and graph capture.
+    b_w1 = 2 * inter * (k // 2)
+    b_w2 = k * (inter // 2)
+    slab_bytes = ((b_w1 + b_w2 + 4095) // 4096) * 4096
+    pool_cpu = torch.zeros((num_experts, slab_bytes), dtype=torch.uint8)
+    for bad_pair in ((valid_zero_13, None), (None, valid_zero_2)):
+        with pytest.raises(ValueError, match="both be provided or both omitted"):
+            torch.ops.b12x.nvfp4_decode_tc_direct_pool(
+                a,
+                ids,
+                wts,
+                pool_cpu,
+                slot_active_count,
+                slot_active_ids,
+                slot_gather,
+                ones,
+                ones,
+                ones,
+                ones,
+                scratch,
+                out,
+                num_experts,
+                inter,
+                slab_bytes,
+                0,
+                b_w1,
+                0,
+                0,
+                "w13",
+                1.0e38,
+                False,
+                True,
+                bad_pair[0],
+                bad_pair[1],
+            )
+    with pytest.raises(ValueError, match="truncated"):
+        torch.ops.b12x.nvfp4_decode_tc_direct_pool(
+            a,
+            ids,
+            wts,
+            pool_cpu,
+            slot_active_count,
+            slot_active_ids,
+            slot_gather,
+            ones,
+            ones,
+            ones,
+            ones,
+            scratch,
+            out,
+            num_experts,
+            inter,
+            slab_bytes,
+            0,
+            b_w1,
+            0,
+            0,
+            "w13",
+            1.0e38,
+            False,
+            True,
+            truncated_13,
+            valid_zero_2,
+        )
+    orig_cap_dp = tc_mod._is_cuda_stream_capturing
+    try:
+        tc_mod._is_cuda_stream_capturing = lambda _dev: True
+        with pytest.raises(
+            ValueError, match="must be validated before CUDA graph capture"
+        ):
+            torch.ops.b12x.nvfp4_decode_tc_direct_pool(
+                a,
+                ids,
+                wts,
+                pool_cpu,
+                slot_active_count,
+                slot_active_ids,
+                slot_gather,
+                ones,
+                ones,
+                ones,
+                ones,
+                scratch,
+                out,
+                num_experts,
+                inter,
+                slab_bytes,
+                0,
+                b_w1,
+                0,
+                0,
+                "w13",
+                1.0e38,
+                False,
+                True,
+                valid_zero_13,
+                valid_zero_2,
+            )
+    finally:
+        tc_mod._is_cuda_stream_capturing = orig_cap_dp
 
     # Launching unvalidated inline CSF scales during CUDA graph capture must fail closed.
     orig_cap = tc_mod._is_cuda_stream_capturing
@@ -3926,3 +4401,453 @@ def test_nvfp4_decode_tc_narrow_k_scalar_epilogue_fallback(
     assert _cos(out_pdl1[:-1], out_pdl0[:-1]) >= 0.9999
     assert _cos(out_pdl1[:-1], out_ref[:-1]) >= 0.9999
     assert _cos(out_pdl0[:-1], out_ref[:-1]) >= 0.9999
+
+
+def test_nvfp4_decode_tc_default_on_sm121(monkeypatch) -> None:
+    from dataclasses import replace
+
+    from b12x.moe.fused_moe._tuning import TUNING, MoeDecodeQuery
+    from b12x.preparation import DeviceIdentity
+
+    gb10 = DeviceIdentity("nvidia", (12, 1), 48, "NVIDIA GB10")
+    rtx = DeviceIdentity("nvidia", (12, 0), 188, "RTX PRO 6000")
+
+    base_query = MoeDecodeQuery(
+        quant_mode="nvfp4",
+        quant_modes=("nvfp4",),
+        source_format="modelopt_nvfp4",
+        activation="silu",
+        io_dtype="bfloat16",
+        num_experts=256,
+        hidden_size=2048,
+        intermediate_size=512,
+        top_k=8,
+        num_tokens=6,
+        routed_rows=48,
+        route_num_experts=256,
+        route_logits_dtype=None,
+        apply_router_weight_on_input=False,
+        collect_activation_amax=False,
+        deterministic_output=False,
+        swiglu_limit=None,
+        swiglu_alpha=None,
+        swiglu_beta=None,
+        w13_layout="w13",
+        weight_layouts=("w13",),
+        w4a16_weight_layout=None,
+        w4a16_scale_format=None,
+        w4a16_block_size_m=None,
+        fast_math=True,
+        numerical_recipe="nvfp4",
+        controls=FrozenMapping({}),
+    )
+
+    # Eligible SM121 NVFP4 SiLU decode queries (M <= 32, routed_rows <= 256) default to nvfp4_decode_tc.
+    for m in (1, 6, 16, 32):
+        q = replace(base_query, num_tokens=m, routed_rows=m * 8)
+        cfg_gb10 = TUNING.default_config(q, gb10)
+        assert cfg_gb10.backend == "micro"
+        assert cfg_gb10.route_planner == "internal"
+        assert cfg_gb10.nvfp4_decode_tc is True
+        assert cfg_gb10.csf_inline_scales is False
+        assert cfg_gb10 in {c for _, c in TUNING.choices(q, gb10)}
+        TUNING.validate_config(q, cfg_gb10, gb10)
+        assert TUNING.lower(q, gb10, TUNING.config_payload(cfg_gb10)) == cfg_gb10
+
+        # SM120 default remains unchanged.
+        cfg_rtx = TUNING.default_config(q, rtx)
+        assert cfg_rtx.nvfp4_decode_tc is False
+
+    # CSF-capable checkpoints on SM121 keep expanded scales and also select nvfp4_decode_tc.
+    q_csf = replace(base_query, csf_inline_scales=True)
+    cfg_csf = TUNING.default_config(q_csf, gb10)
+    assert cfg_csf.nvfp4_decode_tc is True
+    assert cfg_csf.csf_inline_scales is False
+    assert cfg_csf in {c for _, c in TUNING.choices(q_csf, gb10)}
+    TUNING.validate_config(q_csf, cfg_csf, gb10)
+
+    # Prefill-sized M > 32 (even with routed_rows <= 256) stays on dynamic.
+    q_prefill = replace(base_query, num_tokens=40, top_k=2, routed_rows=80)
+    cfg_prefill = TUNING.default_config(q_prefill, gb10)
+    assert cfg_prefill.backend == "dynamic"
+    assert cfg_prefill.nvfp4_decode_tc is False
+
+    # Ineligible queries (deterministic_output, apply_router_weight_on_input, routed_rows > 256,
+    # dynamic_down_scale, dynamic_tile_mn, prequantized_input, or cutover=0) fall back cleanly.
+    from b12x.moe.fused_moe._tuning import _nvfp4_decode_tc_query_supported
+
+    assert (
+        _nvfp4_decode_tc_query_supported(
+            replace(base_query, prequantized_input=True), gb10
+        )
+        is False
+    )
+    for ineligible in (
+        replace(base_query, deterministic_output=True),
+        replace(base_query, apply_router_weight_on_input=True),
+        replace(base_query, num_tokens=64, routed_rows=512),
+        replace(base_query, controls=FrozenMapping({"dynamic_down_scale": True})),
+        replace(base_query, controls=FrozenMapping({"dynamic_tile_mn": (16, 128)})),
+    ):
+        cfg = TUNING.default_config(ineligible, gb10)
+        assert cfg.nvfp4_decode_tc is False
+        TUNING.validate_config(ineligible, cfg, gb10)
+
+    from b12x.moe.fused_moe import _impl as fused_moe_impl
+
+    monkeypatch.setattr(fused_moe_impl, "_MICRO_DYNAMIC_CUTOVER_PAIRS_CACHE", {})
+    monkeypatch.setenv("B12X_MICRO_DYNAMIC_CUTOVER_PAIRS", "0")
+    cfg_cutover = TUNING.default_config(base_query, gb10)
+    assert cfg_cutover.backend == "dynamic"
+    assert cfg_cutover.nvfp4_decode_tc is False
+
+
+@pytest.mark.parametrize("w13_layout", ["w13", "w31"])
+def test_nvfp4_decode_tc_direct_pool_csf_inline_parity_and_capture(
+    w13_layout: str,
+) -> None:
+    """Verify slot-map direct-pool decode over 2-tensor [w1|w2] slabs + resident CSF planes."""
+    require_b12x()
+    from b12x._lib.compiler import compile_cache_info
+    from b12x._lib.quant._csf_prepare import prepare_csf_payload
+    from b12x._lib.runtime_control import kernel_resolution_guard
+    from b12x.loader._csf_source import upload_csf_planes
+    from b12x.moe._shared.kernels.nvfp4_decode_tc import (
+        compile_nvfp4_decode_tc,
+        launch_nvfp4_decode_tc,
+        validate_nvfp4_csf_inline_pair,
+    )
+    from .test_nvfp4_csf import compress_fixture
+
+    device = torch.device("cuda", torch.cuda.current_device())
+    num_experts, hidden_size, intermediate_size, top_k, m = 16, 2560, 640, 8, 6
+    if not nvfp4_decode_tc_supported(
+        k=hidden_size,
+        inter=intermediate_size,
+        m=m,
+        top_k=top_k,
+        activation="silu",
+        w13_layout=w13_layout,
+        csf_inline_scales=True,
+    ):
+        pytest.skip("SM120+ NVFP4 decode TC inline CSF not supported for this geometry")
+
+    compiled_slot_csf = compile_nvfp4_decode_tc(
+        m=m,
+        k=hidden_size,
+        inter=intermediate_size,
+        top_k=top_k,
+        num_experts=num_experts,
+        w13_layout=w13_layout,
+        fast_math=True,
+        use_slot_map=True,
+        csf_inline_scales=True,
+        device_ordinal=device.index,
+    )
+    assert compiled_slot_csf.use_slot_map is True
+    assert compiled_slot_csf.csf_inline_scales is True
+
+    w1_fp4, w1_s, w1_alpha, a1_gs, w2_fp4, w2_s, w2_alpha, a2_gs = _make_nvfp4_weights(
+        num_experts,
+        hidden_size,
+        intermediate_size,
+        device,
+        seed=517 + (11 if w13_layout == "w31" else 0),
+    )
+    w1_s = _inject_csf_exception_regimes(w1_s, 2 * intermediate_size, hidden_size // 16)
+    w2_s = _inject_csf_exception_regimes(w2_s, hidden_size, intermediate_size // 16)
+
+    p13 = prepare_csf_payload(
+        upload_csf_planes(
+            compress_fixture(w1_s, 2 * intermediate_size, hidden_size // 16).planes,
+            device,
+        ),
+        destination=0,
+        rotation=0,
+    )
+    p2 = prepare_csf_payload(
+        upload_csf_planes(
+            compress_fixture(w2_s, hidden_size, intermediate_size // 16).planes,
+            device,
+        ),
+        destination=0,
+        rotation=0,
+    )
+    assert _csf_group_record_count(p13, 0, 0) == 0
+    assert _csf_group_record_count(p13, 1, 0) > 32
+    assert _csf_group_record_count(p13, 2, 0) == 1
+    assert any(
+        _csf_group_record_count(p13, 1, g) > 0 for g in range(32, p13.geometry.groups)
+    )
+    assert _csf_group_record_count(p2, 0, 0) == 0
+    assert _csf_group_record_count(p2, 1, 0) > 32
+    assert _csf_group_record_count(p2, 2, 0) == 1
+
+    # 4-tensor expanded direct-pool reference slabs.
+    b_w1 = w1_fp4[0].nbytes
+    b_w2 = w2_fp4[0].nbytes
+    b_w1s = w1_s[0].nbytes
+    b_w2s = w2_s[0].nbytes
+    slab4_bytes = ((b_w1 + b_w2 + b_w1s + b_w2s + 4095) // 4096) * 4096
+    off4_w1, off4_w2 = 0, b_w1
+    off4_w1s = off4_w2 + b_w2
+    off4_w2s = off4_w1s + b_w1s
+
+    # 2-tensor [w1 | w2] offload slabs without any scale bytes.
+    slab2_bytes = ((b_w1 + b_w2 + 4095) // 4096) * 4096
+    off2_w1, off2_w2 = 0, b_w1
+
+    pool_slots = num_experts + 4
+    pool4 = torch.zeros((pool_slots, slab4_bytes), dtype=torch.uint8, device=device)
+    pool2 = torch.zeros((pool_slots, slab2_bytes), dtype=torch.uint8, device=device)
+    perm = torch.randperm(pool_slots, device=device)[:num_experts].to(torch.int32)
+    for e in range(num_experts):
+        s = int(perm[e].item())
+        pool4[s, off4_w1 : off4_w1 + b_w1].copy_(w1_fp4[e].contiguous().view(-1))
+        pool4[s, off4_w2 : off4_w2 + b_w2].copy_(w2_fp4[e].contiguous().view(-1))
+        pool4[s, off4_w1s : off4_w1s + b_w1s].copy_(
+            w1_s[e].contiguous().view(torch.uint8).view(-1)
+        )
+        pool4[s, off4_w2s : off4_w2s + b_w2s].copy_(
+            w2_s[e].contiguous().view(torch.uint8).view(-1)
+        )
+        pool2[s, off2_w1 : off2_w1 + b_w1].copy_(w1_fp4[e].contiguous().view(-1))
+        pool2[s, off2_w2 : off2_w2 + b_w2].copy_(w2_fp4[e].contiguous().view(-1))
+
+    torch.manual_seed(619)
+    x = torch.randn((m, hidden_size), dtype=torch.bfloat16, device=device) * 0.25
+    topk_ids = torch.randint(
+        0, num_experts, (m, top_k), dtype=torch.int32, device=device
+    )
+    # Guarantee experts 0, 1, 2 (zero/multi-chunk/sparse exceptions) are routed.
+    topk_ids[0, 0] = 0
+    topk_ids[0, 1] = 1
+    topk_ids[0, 2] = 2
+    topk_weights = torch.softmax(
+        torch.randn((m, top_k), dtype=torch.float32, device=device), dim=-1
+    ).contiguous()
+
+    scratch = torch.empty(
+        (nvfp4_decode_tc_scratch_nbytes(m, hidden_size, intermediate_size, top_k),),
+        dtype=torch.uint8,
+        device=device,
+    )
+    active_count = torch.tensor([num_experts], dtype=torch.int32, device=device)
+    active_global = torch.arange(num_experts, dtype=torch.int32, device=device)
+
+    out_exp = torch.empty((m, hidden_size), dtype=torch.bfloat16, device=device)
+    torch.ops.b12x.nvfp4_decode_tc_direct_pool(
+        x,
+        topk_ids,
+        topk_weights,
+        pool4,
+        active_count,
+        active_global,
+        perm,
+        a1_gs,
+        w1_alpha,
+        a2_gs,
+        w2_alpha,
+        scratch,
+        out_exp,
+        num_experts,
+        intermediate_size,
+        slab4_bytes,
+        off4_w1,
+        off4_w2,
+        off4_w1s,
+        off4_w2s,
+        w13_layout,
+        1.0e38,
+        False,
+        True,
+    )
+
+    # 1. Direct launch_nvfp4_decode_tc with use_slot_map=True + resident CSF planes.
+    out_launch = torch.empty((m, hidden_size), dtype=torch.bfloat16, device=device)
+    launch_nvfp4_decode_tc(
+        a=x,
+        topk_ids=topk_ids,
+        topk_weights=topk_weights,
+        w1_base=pool2,
+        w1s_base=p13.storage,
+        w2_base=pool2,
+        w2s_base=p2.storage,
+        w1_alphas=w1_alpha,
+        w2_alphas=w2_alpha,
+        a1_gscale=a1_gs,
+        a2_gscale=a2_gs,
+        scratch=scratch,
+        output=out_launch,
+        num_experts=num_experts,
+        inter=intermediate_size,
+        w13_layout=w13_layout,
+        fast_math=True,
+        off_w1=off2_w1,
+        off_w1s=0,
+        off_w2=off2_w2,
+        off_w2s=0,
+        w1_expert_stride=slab2_bytes,
+        w1s_expert_stride=0,
+        w2_expert_stride=slab2_bytes,
+        w2s_expert_stride=0,
+        active_count=active_count,
+        active_expert_ids=active_global,
+        gather_src_slots=perm,
+        csf_inline_scales=True,
+        csf_scales_validated=False,
+        compiled=compiled_slot_csf,
+    )
+
+    # 2. Custom op b12x::nvfp4_decode_tc_direct_pool with 2-tensor slabs + CSF planes
+    # (passing nonzero dummy off_w1s/off_w2s confirms they are ignored in CSF mode).
+    out_op = torch.empty((m, hidden_size), dtype=torch.bfloat16, device=device)
+    torch.ops.b12x.nvfp4_decode_tc_direct_pool(
+        x,
+        topk_ids,
+        topk_weights,
+        pool2,
+        active_count,
+        active_global,
+        perm,
+        a1_gs,
+        w1_alpha,
+        a2_gs,
+        w2_alpha,
+        scratch,
+        out_op,
+        num_experts,
+        intermediate_size,
+        slab2_bytes,
+        off2_w1,
+        off2_w2,
+        123456,
+        654321,
+        w13_layout,
+        1.0e38,
+        False,
+        True,
+        p13.storage,
+        p2.storage,
+    )
+    torch.cuda.synchronize(device)
+    assert _cos(out_launch, out_exp) >= 0.99998
+    assert _cos(out_op, out_exp) >= 0.99998
+
+    # 3. Zero-active dry-run with sentinel slots produces exact zeros.
+    out_zero = torch.full((m, hidden_size), 3.0, dtype=torch.bfloat16, device=device)
+    zero_count = torch.tensor([0], dtype=torch.int32, device=device)
+    bad_slots = torch.full((num_experts,), -999, dtype=torch.int32, device=device)
+    torch.ops.b12x.nvfp4_decode_tc_direct_pool(
+        x,
+        torch.zeros_like(topk_ids),
+        torch.zeros_like(topk_weights),
+        pool2,
+        zero_count,
+        bad_slots,
+        bad_slots,
+        a1_gs,
+        w1_alpha,
+        a2_gs,
+        w2_alpha,
+        scratch,
+        out_zero,
+        num_experts,
+        intermediate_size,
+        slab2_bytes,
+        off2_w1,
+        off2_w2,
+        0,
+        0,
+        w13_layout,
+        1.0e38,
+        False,
+        True,
+        p13.storage,
+        p2.storage,
+    )
+    torch.cuda.synchronize(device)
+    assert float(out_zero.abs().max().item()) == 0.0
+
+    # 4. CUDA graph capture: unvalidated fails closed; pre-validated replays cleanly.
+    out_graph = torch.empty((m, hidden_size), dtype=torch.bfloat16, device=device)
+    with pytest.raises(ValueError, match="must be validated before CUDA graph capture"):
+        bad_graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(bad_graph):
+            torch.ops.b12x.nvfp4_decode_tc_direct_pool(
+                x,
+                topk_ids,
+                topk_weights,
+                pool2,
+                active_count,
+                active_global,
+                perm,
+                a1_gs,
+                w1_alpha,
+                a2_gs,
+                w2_alpha,
+                scratch,
+                out_graph,
+                num_experts,
+                intermediate_size,
+                slab2_bytes,
+                off2_w1,
+                off2_w2,
+                0,
+                0,
+                w13_layout,
+                1.0e38,
+                False,
+                True,
+                p13.storage,
+                p2.storage,
+            )
+
+    assert validate_nvfp4_csf_inline_pair(
+        p13.storage,
+        p2.storage,
+        k=hidden_size,
+        inter=intermediate_size,
+        num_experts=num_experts,
+        device=device,
+        csf_scales_validated=False,
+    )
+    misses_before = compile_cache_info()["compile_misses"]
+    with kernel_resolution_guard("nvfp4_decode_tc_direct_pool csf graph replay"):
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            torch.ops.b12x.nvfp4_decode_tc_direct_pool(
+                x,
+                topk_ids,
+                topk_weights,
+                pool2,
+                active_count,
+                active_global,
+                perm,
+                a1_gs,
+                w1_alpha,
+                a2_gs,
+                w2_alpha,
+                scratch,
+                out_graph,
+                num_experts,
+                intermediate_size,
+                slab2_bytes,
+                off2_w1,
+                off2_w2,
+                0,
+                0,
+                w13_layout,
+                1.0e38,
+                False,
+                True,
+                p13.storage,
+                p2.storage,
+                True,
+            )
+        for _ in range(3):
+            graph.replay()
+        torch.cuda.synchronize(device)
+    assert compile_cache_info()["compile_misses"] == misses_before
+    assert _cos(out_graph, out_exp) >= 0.99998
+    del graph

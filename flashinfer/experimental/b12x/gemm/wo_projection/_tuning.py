@@ -71,7 +71,8 @@ def _a16_tc_gemv_eligible(query, device):
         and (
             query.operation == "plain"
             or (
-                query.nope_dim % 16 == 0
+                query.operation == "inv_rope"
+                and query.nope_dim % 16 == 0
                 and query.rope_dim % 16 == 0
                 and query.cos_sin_dtype == "float32"
             )
@@ -129,8 +130,8 @@ def _validate_query(query, device):
         raise ValueError("tiled WO-A requires four packed 1024-by-4096 weight groups")
     if query.wo_b_tiled and (query.hidden, query.groups * query.rank) != (4096, 4096):
         raise ValueError("tiled WO-B requires the packed 4096-by-4096 weight layout")
-    if query.operation not in ("plain", "inv_rope"):
-        raise ValueError("WO operation must be plain or inv_rope")
+    if query.operation not in ("plain", "inv_rope", "prequantized"):
+        raise ValueError("WO operation must be plain, inv_rope, or prequantized")
     if query.operation == "inv_rope" and (
         any(
             type(value) is not int or value <= 0
@@ -182,6 +183,21 @@ def _validate(query, config, device):
         raise ValueError("WO decode tile conflicts with the captured tile control")
 
 
+def _is_sm121(device) -> bool:
+    if device is None:
+        return False
+    cap = getattr(device, "compute_capability", None)
+    if cap is None:
+        identity = getattr(device, "identity", None)
+        cap = getattr(identity, "compute_capability", None)
+    return (
+        isinstance(cap, (tuple, list))
+        and len(cap) == 2
+        and all(type(v) is int and v >= 0 for v in cap)
+        and (cap[0], cap[1]) == (12, 1)
+    )
+
+
 def _default(query, device):
     if (
         _a16_tc_gemv_eligible(query, device)
@@ -189,6 +205,18 @@ def _default(query, device):
         and query.operation == "inv_rope"
         and query.cos_sin_dtype == "float32"
     ):
+        if _is_sm121(device):
+            # On 48-SM SM121 (GB10), decode_tile_n=16 avoids halving WO-B CTA count
+            # at M >= 25, and keeping wo_a_warps=8 up to M=24 (or when WO-A has
+            # <= 64 CTAs and cannot fill 2 CTAs/SM across 48 SMs) hides LPDDR5x latency.
+            wo_a_ctas = query.groups * (query.rank // 16)
+            return WoProjectionConfig(
+                backend="a16_tc_gemv",
+                decode_tile_n=16,
+                wo_a_split_k=1,
+                wo_a_warps=8 if (query.max_tokens <= 24 or wo_a_ctas <= 64) else 4,
+                wo_b_warps=8 if query.max_tokens <= 8 else 4,
+            )
         wo_b_tn = 32 if query.max_tokens >= 25 else 16
         warps = 8 if query.max_tokens <= 8 else 4
         return WoProjectionConfig(
@@ -292,7 +320,7 @@ TUNING = TuningContract(
         Knob(name="wo_a_warps", values=(4, 8), binding=ParameterBinding.COMPILE),
         Knob(name="wo_b_warps", values=(4, 8), binding=ParameterBinding.COMPILE),
     ),
-    candidate_contract_version=8,
+    candidate_contract_version=9,
     parameters=_parameters,
     materialize=lambda query, device, choice: WoProjectionConfig(**dict(choice)),
 )

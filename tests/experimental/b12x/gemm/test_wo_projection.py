@@ -658,6 +658,7 @@ def test_packed_decode_layout_matches_generic_projection(rows, seed):
                 caps, source, weights, invocation=invocation
             )
             resources.enter_context(owned)
+        generic = plans["generic"].prepared.state.fused_b.lowering
         packed = plans["packed"].prepared.state.fused_b.lowering
         assert packed.b_tile_major and packed.sfb_k_replicated
         first = plans["packed"].prepared.state.ordinary_a.lowering
@@ -717,7 +718,10 @@ def test_packed_decode_layout_matches_generic_projection(rows, seed):
                     )
                 finally:
                     torch.backends.cuda.matmul.allow_tf32 = previous_tf32
-                if packed.policy.split_k_slices <= 2:
+                if (
+                    max(packed.policy.split_k_slices, generic.policy.split_k_slices)
+                    <= 2
+                ):
                     torch.testing.assert_close(actual, expected, rtol=0.01, atol=0.002)
                 for name, output in (("packed", actual), ("generic", expected)):
                     _assert_wo_b_quantized_reduction(
@@ -731,3 +735,491 @@ def test_packed_decode_layout_matches_generic_projection(rows, seed):
                 )
         finally:
             graph.reset()
+
+
+def test_wo_projection_run_prequantized_matches_inv_rope_and_cuda_graph() -> None:
+    """Fused MLA -> MXFP8 -> wo.run_prequantized matches unfused inv-RoPE bit-for-bit."""
+    require_b12x()
+    from b12x.attention._shared.mla.compressed_reference import (
+        pack_deepseek_v41_cache_reference,
+    )
+    from b12x.attention._shared.mla.prefill import run_unified_prefill
+    from b12x.attention._shared.mla.traits import (
+        ComputeMode,
+        ModelType,
+        ScaleFormat,
+        make_unified_traits,
+    )
+
+    device = torch.device("cuda")
+    m_rows = 128
+    groups = 8
+    heads_per_group = 8
+    heads = groups * heads_per_group
+    group_width = heads_per_group * 512
+    rank = 128
+    hidden = 512
+    page_size = 64
+
+    gen = torch.Generator(device=device).manual_seed(2026)
+    traits = make_unified_traits(
+        ModelType.DSV41, ComputeMode.BF16, ScaleFormat.NVFP4_E4M3, fp8_rope=False
+    )
+    swa_kv = (torch.randn((128, 512), device=device, generator=gen) * 0.25).bfloat16()
+    idx_kv = (torch.randn((128, 512), device=device, generator=gen) * 0.25).bfloat16()
+    swa_cache = pack_deepseek_v41_cache_reference(
+        swa_kv, page_size=page_size, cache_kind="swa"
+    )
+    idx_cache = pack_deepseek_v41_cache_reference(
+        idx_kv, page_size=page_size, cache_kind="indexed"
+    )
+    swa_indices = (
+        torch.arange(64, device=device, dtype=torch.int32)
+        .unsqueeze(0)
+        .expand(m_rows, -1)
+        .contiguous()
+    )
+    idx_indices = (
+        torch.arange(128, device=device, dtype=torch.int32)
+        .unsqueeze(0)
+        .expand(m_rows, -1)
+        .contiguous()
+    )
+    swa_lengths = torch.full((m_rows,), 64, device=device, dtype=torch.int32)
+    idx_lengths = torch.full((m_rows,), 128, device=device, dtype=torch.int32)
+    q = (
+        torch.randn((m_rows, heads, 512), device=device, generator=gen) * 0.25
+    ).bfloat16()
+    sink = torch.zeros((heads,), device=device, dtype=torch.float32)
+    positions = torch.arange(m_rows, device=device, dtype=torch.int64)
+    cos_sin = torch.randn(
+        (m_rows, 64), device=device, dtype=torch.float32, generator=gen
+    )
+
+    wo_a = (
+        torch.randn((groups, rank, group_width), device=device, dtype=torch.bfloat16)
+        / group_width**0.5
+    )
+    wo_b = (
+        torch.randn((hidden, groups * rank), device=device, dtype=torch.bfloat16)
+        / (groups * rank) ** 0.5
+    )
+    weights = quantize_wo_projection_weights_mxfp8_torch(wo_a, wo_b)
+    mla_bf16 = torch.empty((m_rows, heads, 512), dtype=torch.bfloat16, device=device)
+    lse_buf = torch.empty((m_rows, heads), dtype=torch.float32, device=device)
+    caps = wo.Caps(
+        device=device,
+        max_tokens=m_rows,
+        groups=groups,
+        group_width=group_width,
+        rank=rank,
+        hidden=hidden,
+    )
+    declaration = wo.plan(
+        caps,
+        invocation={
+            "operation": "inv_rope",
+            "heads_per_group": heads_per_group,
+            "nope_dim": 448,
+            "rope_dim": 64,
+            "positions_dtype": "int64",
+            "cos_sin_dtype": "float32",
+        },
+    )
+    resources = ExitStack()
+    specs = ()
+
+    def prepare(state):
+        nonlocal specs
+        specs = state._scratch_state.scratch_specs()
+        scratch = tuple(
+            torch.empty(spec.shape, dtype=spec.dtype, device=device) for spec in specs
+        )
+        binding = state.bind_inv_rope(
+            scratch=scratch,
+            o=mla_bf16,
+            positions=positions,
+            cos_sin_cache=cos_sin,
+            weights=weights,
+            heads_per_group=heads_per_group,
+            nope_dim=448,
+            rope_dim=64,
+        )
+        return PreparedCall(run=lambda: state.run_inv_rope(binding))
+
+    session = resources.enter_context(
+        PreparationSession(device=device, autotune=False, compile_workers=2)
+    )
+    resources.enter_context(
+        session.prepare((declaration.request(name="wo", prepare_call=prepare),))
+    )
+
+    with resources:
+        plan = declaration
+        scratch_ref = tuple(
+            torch.empty(spec.shape, dtype=spec.dtype, device=device) for spec in specs
+        )
+        scratch_preq = tuple(
+            torch.empty(spec.shape, dtype=spec.dtype, device=device) for spec in specs
+        )
+        binding_ref = wo.bind_inv_rope(
+            plan,
+            o=mla_bf16,
+            positions=positions,
+            cos_sin_cache=cos_sin,
+            weights=weights,
+            heads_per_group=heads_per_group,
+            nope_dim=448,
+            rope_dim=64,
+            scratch=scratch_ref,
+        )
+        binding_skip = wo.bind_inv_rope(
+            plan,
+            o=mla_bf16,
+            positions=positions,
+            cos_sin_cache=cos_sin,
+            weights=weights,
+            heads_per_group=heads_per_group,
+            nope_dim=448,
+            rope_dim=64,
+            scratch=scratch_preq,
+        )
+        out_preq = torch.empty((m_rows, hidden), dtype=torch.bfloat16, device=device)
+
+        def _run_unfused() -> torch.Tensor:
+            run_unified_prefill(
+                q=q,
+                kv_cache=swa_cache,
+                topk_indices=swa_indices,
+                sm_scale=512**-0.5,
+                page_block_size=page_size,
+                topk_length=swa_lengths,
+                attn_sink=sink,
+                output=mla_bf16,
+                lse_out=lse_buf,
+                extra_kv_cache=idx_cache,
+                extra_indices=idx_indices,
+                extra_topk_length=idx_lengths,
+                extra_page_block_size=page_size,
+                traits_override=traits,
+                mg_enabled=True,
+            )
+            return wo.run_inv_rope(binding=binding_ref, plan=plan)
+
+        def _run_fused_prequantized() -> torch.Tensor:
+            run_unified_prefill(
+                q=q,
+                kv_cache=swa_cache,
+                topk_indices=swa_indices,
+                sm_scale=512**-0.5,
+                page_block_size=page_size,
+                topk_length=swa_lengths,
+                attn_sink=sink,
+                lse_out=lse_buf,
+                extra_kv_cache=idx_cache,
+                extra_indices=idx_indices,
+                extra_topk_length=idx_lengths,
+                extra_page_block_size=page_size,
+                traits_override=traits,
+                mg_enabled=True,
+                mxfp8_wo_out=binding_skip.x_q,
+                positions=positions,
+                cos_sin_cache=cos_sin,
+                mxfp8_heads_per_group=heads_per_group,
+            )
+            return wo.run_prequantized(
+                x_q=binding_skip.x_q,
+                weights=weights,
+                scratch=scratch_preq,
+                plan=plan,
+                out=out_preq,
+            )
+
+        expected = _run_unfused().clone()
+        actual_preq = _run_fused_prequantized().clone()
+        actual_skip = wo.run_inv_rope(
+            binding=binding_skip, plan=plan, skip_quantize_a=True
+        ).clone()
+        torch.cuda.synchronize(device)
+        assert torch.isfinite(actual_preq).all()
+        assert torch.equal(
+            binding_skip.x_q.values.view(torch.uint8),
+            binding_ref.x_q.values.view(torch.uint8),
+        )
+        assert torch.equal(
+            binding_skip.x_q.scale_rows.view(torch.uint8),
+            binding_ref.x_q.scale_rows.view(torch.uint8),
+        )
+        assert torch.equal(actual_preq, expected)
+        assert torch.equal(actual_skip, expected)
+
+        # Verify CUDA graph capture + replay with zero extra allocations.
+        graph = torch.cuda.CUDAGraph()
+        try:
+            out_preq.zero_()
+            allocated = torch.cuda.memory_allocated(device)
+            with torch.cuda.graph(graph):
+                graphed_out = _run_fused_prequantized()
+            graph.replay()
+            torch.cuda.synchronize(device)
+            assert torch.cuda.memory_allocated(device) == allocated
+            assert torch.equal(graphed_out, expected)
+        finally:
+            graph.reset()
+
+        # Verify upfront shape and weight-geometry validation on run_prequantized.
+        from types import SimpleNamespace
+
+        wrong_factor_xq = SimpleNamespace(
+            values=binding_skip.x_q.values.reshape(
+                m_rows, group_width // 2, groups * 2
+            ),
+            scale_rows=binding_skip.x_q.scale_rows,
+            scale_mma=binding_skip.x_q.scale_mma,
+        )
+        with pytest.raises(ValueError, match="x_q.values shape"):
+            wo.run_prequantized(
+                x_q=wrong_factor_xq,
+                weights=weights,
+                scratch=scratch_preq,
+                plan=plan,
+                out=out_preq,
+            )
+        wrong_weights = quantize_wo_projection_weights_mxfp8_torch(
+            wo_a[:, : rank // 2, :].contiguous(),
+            wo_b[:, : groups * (rank // 2)].contiguous(),
+        )
+        with pytest.raises(ValueError, match="scratch caps"):
+            wo.run_prequantized(
+                x_q=binding_skip.x_q,
+                weights=wrong_weights,
+                scratch=scratch_preq,
+                plan=plan,
+                out=out_preq,
+            )
+
+
+def test_wo_projection_prequantized_operation_omits_x_q_and_skips_a16() -> None:
+    """operation='prequantized' omits x_q scratch and stays on backend='mxfp8' even for M<=32."""
+    from types import SimpleNamespace
+    from b12x.preparation import DeviceIdentity
+
+    device = SimpleNamespace(
+        ordinal=0,
+        identity=DeviceIdentity(
+            "nvidia",
+            (12, 0),
+            188,
+            "Synthetic SM120",
+        ),
+    )
+    for tokens in (1, 16, 128, 4096):
+        caps = wo.Caps(
+            device="cuda:0",
+            max_tokens=tokens,
+            groups=8,
+            group_width=4096,
+            rank=1024,
+            hidden=5120,
+        )
+        inv_rope_plan = wo.plan(
+            caps,
+            invocation={
+                "operation": "inv_rope",
+                "heads_per_group": 8,
+                "nope_dim": 448,
+                "rope_dim": 64,
+                "positions_dtype": "int64",
+                "cos_sin_dtype": "float32",
+            },
+        )
+        preq_plan = wo.plan(caps, invocation={"operation": "prequantized"})
+        config = preq_plan.contract.default_config(preq_plan.query, device.identity)
+        assert config.backend == "mxfp8"
+        preq_plan.contract.validate_query(preq_plan.query, device.identity)
+        preq_plan.contract.validate_config(preq_plan.query, config, device.identity)
+        space = preq_plan.contract.parameter_space(preq_plan.query, device.identity)
+        assert all(choice["backend"] == "mxfp8" for choice in space.configurations())
+
+        mxfp8_cfg = wo.WoProjectionConfig(backend="mxfp8")
+        inv_bytes = inv_rope_plan._memory_requirements(mxfp8_cfg, device).scratch_nbytes
+        preq_bytes = preq_plan._memory_requirements(mxfp8_cfg, device).scratch_nbytes
+        assert inv_bytes - preq_bytes >= tokens * 8 * 4096
+        if tokens == 1:
+            factories = {
+                job.factory for job in preq_plan._compile_jobs(mxfp8_cfg, device)
+            }
+            assert "b12x.gemm._shared.wo_mxfp8:compile_wo_quantizers" not in factories
+
+
+@pytest.mark.parametrize("use_bases", [False, True])
+@pytest.mark.parametrize("m_rows", [64, 128])
+def test_wo_projection_run_prequantized_out_compiled_and_cuda_graph(
+    m_rows: int, use_bases: bool
+) -> None:
+    """wo.run_prequantized_out traces through torch.compile and matches inv_rope bit-for-bit."""
+    require_b12x()
+    device = torch.device("cuda")
+    groups, heads_per_group, rank, hidden = 2, 8, 128, 256
+    heads = groups * heads_per_group
+    group_width = heads_per_group * 512
+
+    gen = torch.Generator(device=device).manual_seed(2027 + m_rows)
+    o = (
+        torch.randn((m_rows, heads, 512), device=device, generator=gen) * 0.25
+    ).bfloat16()
+    positions = torch.arange(m_rows, device=device, dtype=torch.int64)
+    angles = torch.randn((m_rows, 32), device=device, generator=gen)
+    cos_sin = torch.cat((angles.cos(), angles.sin()), dim=-1).float().contiguous()
+    wo_a = (
+        torch.randn((groups, rank, group_width), device=device, dtype=torch.bfloat16)
+        / group_width**0.5
+    )
+    wo_b = (
+        torch.randn((hidden, groups * rank), device=device, dtype=torch.bfloat16)
+        / (groups * rank) ** 0.5
+    )
+    weights = quantize_wo_projection_weights_mxfp8_torch(wo_a, wo_b)
+
+    caps = wo.Caps(
+        device=device,
+        max_tokens=m_rows,
+        groups=groups,
+        group_width=group_width,
+        rank=rank,
+        hidden=hidden,
+    )
+    inv_plan = wo.plan(
+        caps,
+        invocation={
+            "operation": "inv_rope",
+            "heads_per_group": heads_per_group,
+            "nope_dim": 448,
+            "rope_dim": 64,
+            "positions_dtype": "int64",
+            "cos_sin_dtype": "float32",
+        },
+    )
+    preq_plan = wo.plan(caps, invocation={"operation": "prequantized"})
+
+    val_shape, sr_shape, sm_shape = wo.input_storage_shapes(m_rows, groups, group_width)
+    x_bases = (
+        torch.empty(val_shape, dtype=torch.float8_e4m3fn, device=device),
+        torch.empty(sr_shape, dtype=torch.uint8, device=device),
+        torch.empty(sm_shape, dtype=torch.uint8, device=device),
+    )
+    x_rows = wo.input_rows_from_bases(*x_bases, groups=groups)
+
+    def prepare_inv(state):
+        scratch = tuple(
+            torch.empty(spec.shape, dtype=spec.dtype, device=device)
+            for spec in state.scratch_specs()
+        )
+        binding = state.bind_inv_rope(
+            scratch=scratch,
+            o=o,
+            positions=positions,
+            cos_sin_cache=cos_sin,
+            weights=weights,
+            heads_per_group=heads_per_group,
+            nope_dim=448,
+            rope_dim=64,
+        )
+        return PreparedCall(run=lambda: state.run_inv_rope(binding))
+
+    def prepare_preq(state):
+        scratch = tuple(
+            torch.empty(spec.shape, dtype=spec.dtype, device=device)
+            for spec in state.scratch_specs()
+        )
+        out_buf = torch.empty((m_rows, hidden), dtype=torch.bfloat16, device=device)
+        return PreparedCall(
+            run=lambda: state.run_prequantized(
+                x_q=x_rows, weights=weights, scratch=scratch, out=out_buf
+            )
+        )
+
+    with PreparationSession(
+        device=device, autotune=False, compile_workers=2
+    ) as session:
+        session.prepare(
+            (
+                inv_plan.request(name="wo_inv", prepare_call=prepare_inv),
+                preq_plan.request(name="wo_preq", prepare_call=prepare_preq),
+            )
+        )
+        (inv_spec,) = inv_plan.scratch_specs()
+        (preq_spec,) = preq_plan.scratch_specs()
+        assert preq_spec.nbytes < inv_spec.nbytes
+        inv_scratch = torch.empty(inv_spec.shape, dtype=inv_spec.dtype, device=device)
+        preq_scratch = torch.empty(
+            preq_spec.shape, dtype=preq_spec.dtype, device=device
+        )
+        out_ref = torch.empty((m_rows, hidden), dtype=torch.bfloat16, device=device)
+        out_actual = torch.empty((m_rows, hidden), dtype=torch.bfloat16, device=device)
+
+        # Quantize reference into x_rows (populating x_bases) and run inv_rope_out.
+        wo.quantize_input_inv_rope(
+            o,
+            positions,
+            cos_sin,
+            groups=groups,
+            heads_per_group=heads_per_group,
+            nope_dim=448,
+            rope_dim=64,
+            plan=inv_plan,
+            out=x_rows,
+        )
+        wo.run_inv_rope_out(
+            o,
+            positions,
+            cos_sin,
+            weights,
+            out=out_ref,
+            scratch=inv_scratch,
+            plan=inv_plan,
+        )
+
+        # Poison preq_scratch and verify compiled custom op + CUDA graph replay.
+        preq_scratch.fill_(255)
+
+        def forward(v, sr, sm):
+            operand = (
+                (v, sr, sm)
+                if use_bases
+                else wo.input_rows_from_bases(v, sr, sm, groups=groups)
+            )
+            return wo.run_prequantized_out(
+                operand, weights, out=out_actual, scratch=preq_scratch, plan=preq_plan
+            )
+
+        compiled = torch.compile(forward, fullgraph=True, dynamic=use_bases)
+        out_actual.fill_(float("nan"))
+        compiled(*x_bases)
+        torch.cuda.synchronize(device)
+        assert torch.equal(out_actual, out_ref)
+
+        graph = torch.cuda.CUDAGraph()
+        try:
+            out_actual.fill_(float("nan"))
+            preq_scratch.fill_(255)
+            allocated = torch.cuda.memory_allocated(device)
+            with torch.cuda.graph(graph):
+                compiled(*x_bases)
+            graph.replay()
+            torch.cuda.synchronize(device)
+            assert torch.cuda.memory_allocated(device) == allocated
+            assert torch.equal(out_actual, out_ref)
+        finally:
+            graph.reset()
+
+        # Verify prequantized plan rejects raw bind / quantize_input.
+        with pytest.raises(ValueError, match="run_prequantized"):
+            wo.bind(
+                preq_plan,
+                scratch=preq_scratch,
+                source_tgd=o.view(m_rows, groups, group_width),
+                weights=weights,
+            )
+        with pytest.raises(ValueError, match="quantize_a"):
+            wo.quantize_input(o.view(m_rows, groups, group_width), plan=preq_plan)

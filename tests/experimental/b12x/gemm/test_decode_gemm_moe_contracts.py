@@ -933,3 +933,141 @@ def test_mxfp8_wide_n_quantized_m64_n64_gate_starts_at_m6(device):
         and cfg.dense_config["tile_n"] == 64
         for cfg in m6_quant
     )
+
+
+def test_sm121_mxfp8_and_nvfp4_tc_gemv_defaults_and_splits():
+    from b12x.gemm.blockscaled._tuning import (
+        BlockscaledQuery,
+        TUNING as BLOCKSCALED_TUNING,
+        mxfp8_a16_tc_gemv_splits,
+    )
+
+    def _assert_valid_choice(q, cfg, device):
+        BLOCKSCALED_TUNING.validate_config(q, cfg, device)
+        assert cfg in {c for _, c in BLOCKSCALED_TUNING.choices(q, device)}
+
+    # Wide Qwen4 MXFP8 projections unblock multi-wave DSMEM split-K (2, 4) on SM121
+    # while preserving SM120 single-split behavior.
+    q_qkvz_m6 = BlockscaledQuery(
+        recipe="mxfp8",
+        num_tokens=6,
+        in_features=2048,
+        padded_in_features=2048,
+        out_features=12288,
+        output_mode="provided",
+        workspace_form="provided",
+    )
+    assert mxfp8_a16_tc_gemv_splits(q_qkvz_m6, 16, device=RTX) == (1,)
+    assert mxfp8_a16_tc_gemv_splits(q_qkvz_m6, 16, device=GB10) == (1, 2, 4)
+    def_gb10_m6 = BLOCKSCALED_TUNING.default_config(q_qkvz_m6, GB10)
+    assert (
+        def_gb10_m6.a16_backend,
+        def_gb10_m6.tile_n,
+        def_gb10_m6.split_k,
+        def_gb10_m6.mma_warps,
+    ) == ("tc_gemv", 16, 4, 4)
+    _assert_valid_choice(q_qkvz_m6, def_gb10_m6, GB10)
+    def_rtx_m6 = BLOCKSCALED_TUNING.default_config(q_qkvz_m6, RTX)
+    assert (
+        def_rtx_m6.a16_backend,
+        def_rtx_m6.tile_n,
+        def_rtx_m6.split_k,
+        def_rtx_m6.mma_warps,
+    ) == ("tc_gemv", 16, 1, 8)
+
+    # M=1 at K=2048 defaults to split_k=2, warps=4 on SM121.
+    q_qkvz_m1 = replace(q_qkvz_m6, num_tokens=1)
+    def_gb10_m1 = BLOCKSCALED_TUNING.default_config(q_qkvz_m1, GB10)
+    assert (
+        def_gb10_m1.a16_backend,
+        def_gb10_m1.tile_n,
+        def_gb10_m1.split_k,
+        def_gb10_m1.mma_warps,
+    ) == ("tc_gemv", 16, 2, 4)
+    _assert_valid_choice(q_qkvz_m1, def_gb10_m1, GB10)
+
+    # K=4096 output projection [2048, 4096] defaults to split_k=4, warps=8 on SM121.
+    q_oproj_m6 = BlockscaledQuery(
+        recipe="mxfp8",
+        num_tokens=6,
+        in_features=4096,
+        padded_in_features=4096,
+        out_features=2048,
+        output_mode="provided",
+        workspace_form="provided",
+    )
+    assert 4 in mxfp8_a16_tc_gemv_splits(q_oproj_m6, 16, device=GB10)
+    assert 4 not in mxfp8_a16_tc_gemv_splits(q_oproj_m6, 16, device=RTX)
+    def_oproj = BLOCKSCALED_TUNING.default_config(q_oproj_m6, GB10)
+    assert (
+        def_oproj.a16_backend,
+        def_oproj.tile_n,
+        def_oproj.split_k,
+        def_oproj.mma_warps,
+    ) == ("tc_gemv", 16, 4, 8)
+    _assert_valid_choice(q_oproj_m6, def_oproj, GB10)
+
+    # Vocab-scale MXFP8 widths exceed n_blocks=1024 (N=16384) and stay at split_k=1 on SM121.
+    for n_vocab, k_vocab in ((77440, 4096), (248320, 2048)):
+        q_mxfp8_vocab = BlockscaledQuery(
+            recipe="mxfp8",
+            num_tokens=6,
+            in_features=k_vocab,
+            padded_in_features=k_vocab,
+            out_features=n_vocab,
+            output_mode="provided",
+            workspace_form="provided",
+        )
+        assert mxfp8_a16_tc_gemv_splits(q_mxfp8_vocab, 16, device=GB10) == (1,)
+        def_vocab = BLOCKSCALED_TUNING.default_config(q_mxfp8_vocab, GB10)
+        assert (def_vocab.a16_backend, def_vocab.split_k) == ("tc_gemv", 1)
+        _assert_valid_choice(q_mxfp8_vocab, def_vocab, GB10)
+
+    # Tight workspace cap still suppresses split_k > 1 on SM121.
+    q_tight = replace(q_qkvz_m6, workspace_nbytes=0)
+    assert mxfp8_a16_tc_gemv_splits(q_tight, 16, device=GB10) == (1,)
+
+    # Wide-N NVFP4 vocab projections prefer N32/8-warp on SM121 when K % 2048 == 0.
+    q_vocab_m6 = BlockscaledQuery(
+        recipe="nvfp4",
+        num_tokens=6,
+        in_features=2048,
+        padded_in_features=2048,
+        out_features=248320,
+        activation_mode="a16",
+        output_mode="provided",
+        workspace_form="provided",
+    )
+    nv_gb10_m6 = BLOCKSCALED_TUNING.default_config(q_vocab_m6, GB10)
+    assert (
+        nv_gb10_m6.a16_backend,
+        nv_gb10_m6.tile_n,
+        nv_gb10_m6.split_k,
+        nv_gb10_m6.mma_warps,
+    ) == ("tc_gemv", 32, 1, 8)
+    _assert_valid_choice(q_vocab_m6, nv_gb10_m6, GB10)
+    nv_rtx_m6 = BLOCKSCALED_TUNING.default_config(q_vocab_m6, RTX)
+    assert (
+        nv_rtx_m6.a16_backend,
+        nv_rtx_m6.tile_n,
+        nv_rtx_m6.split_k,
+        nv_rtx_m6.mma_warps,
+    ) == ("tc_gemv", 64, 1, 4)
+
+    # Wide-N NVFP4 with K % 2048 != 0 (e.g. K=5120) stays at mma_warps=4 to preserve chunk_k=256/evict_first.
+    q_vocab_k5120 = replace(
+        q_vocab_m6, in_features=5120, padded_in_features=5120, out_features=32320
+    )
+    nv_gb10_k5120 = BLOCKSCALED_TUNING.default_config(q_vocab_k5120, GB10)
+    assert (nv_gb10_k5120.tile_n, nv_gb10_k5120.mma_warps) == (32, 4)
+    _assert_valid_choice(q_vocab_k5120, nv_gb10_k5120, GB10)
+
+    # At K=2048, M=16 stays at N32/4-warp on SM121; K=4096 keeps N32/8-warp through M=16.
+    q_vocab_m16 = replace(q_vocab_m6, num_tokens=16)
+    nv_gb10_m16 = BLOCKSCALED_TUNING.default_config(q_vocab_m16, GB10)
+    assert (nv_gb10_m16.tile_n, nv_gb10_m16.mma_warps) == (32, 4)
+    q_vocab_k4096_m16 = replace(
+        q_vocab_m16, in_features=4096, padded_in_features=4096, out_features=151936
+    )
+    nv_gb10_k4096 = BLOCKSCALED_TUNING.default_config(q_vocab_k4096_m16, GB10)
+    assert (nv_gb10_k4096.tile_n, nv_gb10_k4096.mma_warps) == (32, 8)

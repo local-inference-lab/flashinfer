@@ -215,7 +215,15 @@ def _scratch_caps(query, *, device, config):
     )
 
 
-@program_cache(scope="preparation")
+def _compile_indexer_context_key(query_payload, config_payload, ordinal):
+    if dict(query_payload).get("cache_format") == "mxfp4":
+        from ._mxfp4_preparation import _fused_mxfp4_env_key
+
+        return _fused_mxfp4_env_key(query_payload, config_payload, ordinal)
+    return ()
+
+
+@program_cache(scope="preparation", context_key=_compile_indexer_context_key)
 def compile_indexer(query_payload, config_payload, ordinal):
     """Return retained concrete launchers for one selected native route.
 

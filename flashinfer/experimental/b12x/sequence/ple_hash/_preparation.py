@@ -9,6 +9,7 @@ import torch
 
 from b12x._lib.compile_pool import CompileJob
 from b12x._lib.program_cache import program_cache
+from b12x._lib.compile_plan import load_programs
 from b12x.preparation import FrozenMapping, MemoryRequirements, Plan
 from ._contracts import Caps, _bind, _materialize_layout
 from ._tuning import OPERANDS, PleHashConfig, PleHashQuery, TUNING
@@ -294,13 +295,15 @@ def make_plan(
         )
 
     def materialize(selection, device):
+        programs = compile_hash(
+            TUNING.encode_query(query), selection.config.to_dict(), device.ordinal
+        )
+        load_programs(programs)
         return _HashState(
             query,
             _materialize_layout(caps, inputs.geometry, selection.config),
             inputs.materialize(caps.device),
-            compile_hash(
-                TUNING.encode_query(query), selection.config.to_dict(), device.ordinal
-            ),
+            programs,
         )
 
     return Plan(

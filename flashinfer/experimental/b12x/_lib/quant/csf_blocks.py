@@ -71,6 +71,38 @@ class BlockStorageLayout:
         self.records = self.metadata + experts * self.groups * 32
 
 
+@cute.jit
+def csf_group_bounds_nc(
+    csf_base: Int64,
+    eid: Int32,
+    group: Int32,
+    *,
+    page_bases_off: cutlass.Constexpr,
+    offsets_off: cutlass.Constexpr,
+    pages: cutlass.Constexpr,
+    prefixes: cutlass.Constexpr,
+) -> tuple[Uint32, Uint32]:
+    """Load half-open ``[first, end)`` exception record bounds for one CSF group."""
+    page = group >> Int32(5)
+    origin = ld_global_nc_u32(
+        csf_base
+        + Int64(page_bases_off)
+        + (Int64(eid) * Int64(pages) + Int64(page)) * Int64(4)
+    )
+    prefix_idx = Int64(eid) * Int64(prefixes) + Int64(group) + Int64(page)
+    pair_addr = csf_base + Int64(offsets_off) + prefix_idx * Int64(2)
+    first = Uint32(0)
+    end = Uint32(0)
+    if (pair_addr & Int64(3)) == Int64(0):
+        pair = ld_global_nc_u32(pair_addr)
+        first = origin + (pair & Uint32(0xFFFF))
+        end = origin + (pair >> Uint32(16))
+    else:
+        first = origin + ld_global_nc_u16(pair_addr).to(Uint32)
+        end = origin + ld_global_nc_u16(pair_addr + Int64(2)).to(Uint32)
+    return first, end
+
+
 @dataclass(frozen=True)
 class CsfBlockScales:
     storage: torch.Tensor

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import torch
+
 from dataclasses import dataclass
 
 from b12x.preparation import detect_device
@@ -45,9 +47,19 @@ class Caps(_impl.TPMoEScratchCaps):
                 route_logits_dtype=None
                 if self.route_logits_dtype is None
                 else str(self.route_logits_dtype).removeprefix("torch."),
+                output_layout=self.output_layout,
+                split_fc1_scales=self.split_fc1_scales,
+                prequantized_input=self.prequantized_input,
                 apply_router_weight_on_input=self.apply_router_weight_on_input,
                 collect_activation_amax=self.collect_activation_amax,
-                deterministic_output=self.deterministic_output,
+                deterministic_output=(
+                    _impl._dynamic_deterministic_output_enabled(
+                        quant_mode=quant_mode,
+                        device=torch.device(self.device),
+                    )
+                    if self.deterministic_output is None
+                    else self.deterministic_output
+                ),
                 swiglu_limit=_codec_scalar(limit),
                 swiglu_clamp_after_silu=self.swiglu_clamp_after_silu,
                 swiglu_alpha=_codec_scalar(alpha),
@@ -62,6 +74,7 @@ class Caps(_impl.TPMoEScratchCaps):
                 fast_math=self.w4a16_fast_math,
                 numerical_recipe=None,
                 controls=_control_snapshot(),
+                csf_inline_scales=weight.csf_inline_scales,
             )
             configured = TUNING.configure(
                 query, device=detect_device(self.device).identity, search=False

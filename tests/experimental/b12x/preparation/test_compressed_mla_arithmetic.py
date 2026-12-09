@@ -10,7 +10,11 @@ import torch
 
 from b12x.attention import compressed_sparse_mla as mla
 from b12x.attention.compressed_sparse_mla._preparation import _caps
-from b12x.attention.compressed_sparse_mla._tuning import SparseMlaQuery, TUNING
+from b12x.attention.compressed_sparse_mla._tuning import (
+    _FUSED_MXFP8_WO_QUERY_FIELDS,
+    SparseMlaQuery,
+    TUNING,
+)
 from b12x.preparation import DeviceIdentity, FrozenMapping
 from b12x.preparation.session import PreparationJob, _declaration_key
 
@@ -98,7 +102,8 @@ def test_auto_retains_default_candidates_and_query_cache_identity(heads, mode):
     assert implicit.contract is TUNING and explicit.contract is TUNING
     assert TUNING.query_schema_version == 25
     legacy_payload = asdict(implicit.query)
-    del legacy_payload["compute_mode"]
+    for field_name in ("compute_mode", *_FUSED_MXFP8_WO_QUERY_FIELDS):
+        del legacy_payload[field_name]
     assert implicit.contract.encode_query(implicit.query) == legacy_payload
     legacy = replace(implicit, query=SparseMlaQuery(**legacy_payload))
     assert _declaration_key(implicit) == _declaration_key(legacy)

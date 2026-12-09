@@ -4412,12 +4412,12 @@ class DenseGemmKernel:
                                 ]
                     elif cutlass.const_expr(self.direct_m1_wo_a_inputs):
                         lane = Int32(tidx % self.num_threads_per_warp)
+                        a_offset = tile_coord_mnl[2] * Int32(
+                            directA_mkl.shape[0]
+                        ) * Int32(directA_mkl.shape[1]) + k_tile_global * Int32(
+                            self.tile_shape_mnk[2]
+                        )
                         if lane == Int32(0):
-                            a_offset = tile_coord_mnl[2] * Int32(
-                                directA_mkl.shape[0]
-                            ) * Int32(directA_mkl.shape[1]) + k_tile_global * Int32(
-                                self.tile_shape_mnk[2]
-                            )
                             cp_async_bulk_g2s_mbar(
                                 shared_ptr_to_u32(
                                     elem_pointer(
@@ -4765,13 +4765,13 @@ class DenseGemmKernel:
                         cute.arch.fence_proxy("async.shared", space="cta")
                     elif cutlass.const_expr(self.direct_sfa_prefix):
                         lane = Int32(tidx % self.num_threads_per_warp)
+                        scale_k_tiles = (
+                            Int32(directA_mkl.shape[1]) + Int32(127)
+                        ) // Int32(128)
+                        scale_offset = (
+                            tile_coord_mnl[2] * scale_k_tiles + k_tile_global
+                        ) * Int32(512)
                         if lane == Int32(0):
-                            scale_k_tiles = (
-                                Int32(directA_mkl.shape[1]) + Int32(127)
-                            ) // Int32(128)
-                            scale_offset = (
-                                tile_coord_mnl[2] * scale_k_tiles + k_tile_global
-                            ) * Int32(512)
                             cp_async_bulk_g2s_mbar(
                                 shared_ptr_to_u32(
                                     elem_pointer(
@@ -4837,21 +4837,21 @@ class DenseGemmKernel:
                         )
                     if cutlass.const_expr(self.direct_sfb_representative):
                         lane = Int32(tidx % self.num_threads_per_warp)
+                        scale_n_tiles = (
+                            Int32(directC_mnl.shape[1]) + Int32(127)
+                        ) // Int32(128)
+                        scale_k_tiles = (
+                            Int32(directA_mkl.shape[1]) + Int32(127)
+                        ) // Int32(128)
+                        scale_n_tile = (
+                            tile_coord_mnl[1] * Int32(self.tile_shape_mnk[1])
+                        ) // Int32(128)
+                        scale_offset = (
+                            (tile_coord_mnl[2] * scale_n_tiles + scale_n_tile)
+                            * scale_k_tiles
+                            + k_tile_global
+                        ) * Int32(512)
                         if lane == Int32(0):
-                            scale_n_tiles = (
-                                Int32(directC_mnl.shape[1]) + Int32(127)
-                            ) // Int32(128)
-                            scale_k_tiles = (
-                                Int32(directA_mkl.shape[1]) + Int32(127)
-                            ) // Int32(128)
-                            scale_n_tile = (
-                                tile_coord_mnl[1] * Int32(self.tile_shape_mnk[1])
-                            ) // Int32(128)
-                            scale_offset = (
-                                (tile_coord_mnl[2] * scale_n_tiles + scale_n_tile)
-                                * scale_k_tiles
-                                + k_tile_global
-                            ) * Int32(512)
                             if cutlass.const_expr(self.evict_first):
                                 cp_async_bulk_g2s_mbar_l2hint(
                                     shared_ptr_to_u32(

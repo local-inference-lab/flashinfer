@@ -8,6 +8,7 @@ import torch
 
 from b12x._lib.compile_pool import CompileJob
 from b12x._lib.program_cache import program_cache
+from b12x._lib.compile_plan import load_programs
 from b12x.preparation import FrozenMapping, MemoryRequirements, Plan
 from b12x.sequence.ple_hash._preparation import (
     _CompilePointer,
@@ -320,6 +321,7 @@ def make_plan(
         hash_programs, lookup, gather = compile_embedding(
             TUNING.encode_query(query), selection.config.to_dict(), device.ordinal
         )
+        load_programs((hash_programs, lookup, gather))
         hash_state = _HashState(
             hash_query,
             layout._hash_layout,

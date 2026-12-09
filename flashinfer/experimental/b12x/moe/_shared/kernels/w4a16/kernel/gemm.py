@@ -3250,11 +3250,11 @@ class W4A16GemmKernel:
                 + (tile_base + tc_col * Int32(2)) * Int32(16)
                 + (tid & Int32(3)) * Int32(2)
             )
-            q0 = Uint32(ld_shared_u16_offset(addr, 0)) | (
-                Uint32(ld_shared_u16_offset(addr, 8)) << 16
+            q0 = Uint32(ld_shared_u16_offset(addr, 0, ordered=True)) | (
+                Uint32(ld_shared_u16_offset(addr, 8, ordered=True)) << 16
             )
-            q1 = Uint32(ld_shared_u16_offset(addr, 16)) | (
-                Uint32(ld_shared_u16_offset(addr, 24)) << 16
+            q1 = Uint32(ld_shared_u16_offset(addr, 16, ordered=True)) | (
+                Uint32(ld_shared_u16_offset(addr, 24, ordered=True)) << 16
             )
             subscale_pair = Uint32(0)
         elif cutlass.const_expr(self.iq2_xxs):

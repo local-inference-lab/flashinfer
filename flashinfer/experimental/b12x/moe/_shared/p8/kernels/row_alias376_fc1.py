@@ -374,8 +374,8 @@ class P8H128NarrowFC1Kernel(P8W4A8MaterializedPhase1Kernel):
         subtile: Int32,
         task_rate: Int32 | None = None,
         task_tile: Int32 | None = None,
-        task_gate_base: Int32 | None = None,
-        task_up_base: Int32 | None = None,
+        task_gate_base: Int64 | None = None,
+        task_up_base: Int64 | None = None,
         task_gate_sfb_base: Int32 | None = None,
         task_up_sfb_base: Int32 | None = None,
     ):
@@ -595,8 +595,8 @@ class P8H128NarrowFC1Kernel(P8W4A8MaterializedPhase1Kernel):
         intermediate_tiles: Int32,
         packed_w13_tiles: Int32,
         subtile: Int32,
-        task_gate_base: Int32,
-        task_up_base: Int32,
+        task_gate_base: Int64,
+        task_up_base: Int64,
         task_gate_sfb_base: Int32,
         task_up_sfb_base: Int32,
         rate_tile_u32: cutlass.Constexpr[int],
@@ -724,8 +724,8 @@ class P8H128NarrowFC1Kernel(P8W4A8MaterializedPhase1Kernel):
         intermediate_tiles: Int32,
         packed_w13_tiles: Int32,
         subtile: Int32,
-        task_gate_base: Int32,
-        task_up_base: Int32,
+        task_gate_base: Int64,
+        task_up_base: Int64,
         task_gate_sfb_base: Int32,
         task_up_sfb_base: Int32,
         rate_code_const: cutlass.Constexpr[int],
@@ -1127,8 +1127,8 @@ class P8H128NarrowFC1Kernel(P8W4A8MaterializedPhase1Kernel):
         c = lane & Int32(3)
         rate_code = Int32(0)
         task_tile_u32 = Int32(max(1, self.trellis_tile_u32))
-        task_gate_base = Int32(0)
-        task_up_base = Int32(0)
+        task_gate_base = Int64(0)
+        task_up_base = Int64(0)
         task_gate_sfb_base = Int32(0)
         task_up_sfb_base = Int32(0)
         if cutlass.const_expr(self.w4a8_trellis):
@@ -1138,8 +1138,8 @@ class P8H128NarrowFC1Kernel(P8W4A8MaterializedPhase1Kernel):
                 staged_tile_u32 = task_tile_u32
                 tr_ia, tr_ib, tr_s2 = w4a8_trellis_task_lane_geom(lane, rate_code)
                 gate_table_index = Int32(2) * expert_idx
-                task_gate_base = expert_base[gate_table_index].to(Int32)
-                task_up_base = expert_base[gate_table_index + Int32(1)].to(Int32)
+                task_gate_base = expert_base[gate_table_index].to(Int64)
+                task_up_base = expert_base[gate_table_index + Int32(1)].to(Int64)
             else:
                 staged_tile_u32 = Int32(self.trellis_tile_u32)
                 tr_ia, tr_ib, tr_s2 = _w4a8_trellis_lane_geom(lane, self.trellis_bits)
@@ -1355,8 +1355,8 @@ class P8H128NarrowFC1Kernel(P8W4A8MaterializedPhase1Kernel):
                     subtile,
                     rate_code,
                     task_tile_u32,
-                    task_gate_base + Int32(4) * prefetch_slice_stride,
-                    task_up_base + Int32(4) * prefetch_slice_stride,
+                    task_gate_base + Int64(4) * Int64(prefetch_slice_stride),
+                    task_up_base + Int64(4) * Int64(prefetch_slice_stride),
                     task_gate_sfb_base,
                     task_up_sfb_base,
                 )
@@ -1399,9 +1399,9 @@ class P8H128NarrowFC1Kernel(P8W4A8MaterializedPhase1Kernel):
                         rate_code,
                         task_tile_u32,
                         task_gate_base
-                        + Int32(next_slice * Int32(4)) * prefetch_slice_stride,
+                        + Int64(next_slice * Int32(4)) * Int64(prefetch_slice_stride),
                         task_up_base
-                        + Int32(next_slice * Int32(4)) * prefetch_slice_stride,
+                        + Int64(next_slice * Int32(4)) * Int64(prefetch_slice_stride),
                         task_gate_sfb_base
                         + Int32((next_slice >> Int32(1)) * Int32(256)),
                         task_up_sfb_base + Int32((next_slice >> Int32(1)) * Int32(256)),

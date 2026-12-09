@@ -1553,6 +1553,7 @@ class TPMoESparseFP4Binding:
     activation_amax: torch.Tensor | None = None
     layer_idx: int | None = None
     plan: object | None = None
+    decode_config: MoeDecodeConfig | None = None
 
     def run(self) -> torch.Tensor | tuple[torch.Tensor, B12XTopKRouting]:
         return b12x_sparse_moe_fp4(binding=self)
@@ -2333,6 +2334,12 @@ def _dynamic_route_plan_kernel(
     USE_PDL: tl.constexpr = False,
 ):
     """Initialize grouped routing and its resident-grid barrier in one CTA."""
+    # Wait for the preceding kernel before zeroing workspace buffers because
+    # graph memory planners may alias dead producer outputs (such as router
+    # topk_logits) with row_counts or control scalars.
+    if USE_PDL:
+        tl.extra.cuda.gdc_wait()
+
     tl.store(barrier_count, 0)
     tl.store(barrier_epoch, 0)
     tl.store(task_head, 0)
@@ -2341,9 +2348,6 @@ def _dynamic_route_plan_kernel(
     expert_mask = experts < NUM_EXPERTS
     tl.store(row_counts + experts, 0, mask=expert_mask)
     tl.debug_barrier()
-
-    if USE_PDL:
-        tl.extra.cuda.gdc_wait()
 
     offs = tl.arange(0, BLOCK_ROUTES)
     base = 0
@@ -3383,6 +3387,23 @@ def _heuristic_moe_decode_config(
         else _current_compute_capability()
     )
     if (
+        capability == (12, 1)
+        and query.num_tokens <= 32
+        and _get_micro_dynamic_cutover_pairs(query.quant_mode) != 0
+        and query.controls.get("dynamic_tile_mn") is None
+    ):
+        from ._tuning import _nvfp4_decode_tc_query_supported
+
+        if _nvfp4_decode_tc_query_supported(query, device):
+            return MoeDecodeConfig(
+                backend="micro",
+                route_planner="internal",
+                max_active_clusters=None,
+                dynamic_tile_m=None,
+                dynamic_route_mode=None,
+                nvfp4_decode_tc=True,
+            )
+    if (
         backend == "micro"
         and capability == (12, 0)
         and query.quant_mode == "nvfp4"
@@ -3401,7 +3422,7 @@ def _heuristic_moe_decode_config(
             query.quant_mode == "w4a8_mx"
             and query.source_format == "fp4_e8m0_k32"
             and query.intermediate_size % 128 == 64
-            and query.activation == "silu"
+            and is_gated_moe_activation(query.activation)
         )
         if compact_n64_pipeline:
             # Larger compact launches use the split-materialized M16 kernels
@@ -5292,6 +5313,7 @@ def _alloc_workspace(
     separate_w13_halves: bool | None = None,
     nvfp4_materialize_intermediate: bool = False,
     nvfp4_decode_tc: bool = False,
+    source_format: str = "modelopt_nvfp4",
     pool: TPMoEWorkspacePool | None = None,
     storage_key: tuple | None = None,
 ) -> TPMoEWorkspace | TPW4A16Workspace:
@@ -5321,6 +5343,7 @@ def _alloc_workspace(
         separate_w13_halves=separate_w13_halves,
         nvfp4_materialize_intermediate=nvfp4_materialize_intermediate,
         nvfp4_decode_tc=nvfp4_decode_tc,
+        source_format=source_format,
     )
     if pool is not None:
         if storage_key is None:
@@ -9281,6 +9304,7 @@ def _workspace_pool_key(
     num_topk: int,
     device: torch.device,
     dtype: torch.dtype,
+    source_format: str = "modelopt_nvfp4",
 ) -> tuple:
     # Pool-backed workspaces are capacity-based. Avoid
     # exact-shape keys here or long-tail prompt lengths will accumulate one
@@ -9300,6 +9324,8 @@ def _workspace_pool_key(
         num_topk,
         device.index or 0,
         dtype,
+        # Scratch buffer sets and sizes depend on the source format.
+        source_format,
     )
 
 
@@ -9582,6 +9608,7 @@ def _resolve_workspace(
         dtype=plan.dtype,
         quant_mode=plan.quant_mode,
         activation=plan.activation,
+        source_format=plan.spec.source_format,
     )
     resolved = workspace.workspaces.get(key)
     if resolved is None and torch.cuda.is_current_stream_capturing():
@@ -9628,6 +9655,7 @@ def _resolve_workspace(
             dynamic_route_mode=plan.decode_config.dynamic_route_mode,
             nvfp4_materialize_intermediate=plan.decode_config.nvfp4_materialize_intermediate,
             nvfp4_decode_tc=plan.decode_config.nvfp4_decode_tc,
+            source_format=plan.spec.source_format,
             pool=workspace,
             storage_key=key,
         )
@@ -9724,6 +9752,7 @@ def _resolve_workspace(
             dynamic_route_mode=plan.decode_config.dynamic_route_mode,
             nvfp4_materialize_intermediate=plan.decode_config.nvfp4_materialize_intermediate,
             nvfp4_decode_tc=plan.decode_config.nvfp4_decode_tc,
+            source_format=plan.spec.source_format,
             pool=workspace,
             storage_key=key,
         )
@@ -11576,6 +11605,7 @@ def materialize_tp_moe_arena_workspaces(
             num_topk=plan.num_topk,
             device=plan.device,
             dtype=plan.dtype,
+            source_format=plan.spec.source_format,
         )
         existing_selection = selected.get(key)
         if existing_selection is None or required_nbytes > existing_selection[2]:
@@ -12183,6 +12213,7 @@ def build_tp_moe_sparse_fp4_binding(
     swiglu_beta: float | None = None,
     activation_amax: torch.Tensor | None = None,
     layer_idx: int | None = None,
+    decode_config: MoeDecodeConfig | None = None,
 ) -> TPMoESparseFP4Binding:
     if not isinstance(scratch, (TPMoEWorkspace, TPW4A16Workspace, TPMoEWorkspacePool)):
         raise TypeError("scratch must be a TP MoE scratch object")
@@ -12244,6 +12275,7 @@ def build_tp_moe_sparse_fp4_binding(
         swiglu_beta=swiglu_beta,
         activation_amax=activation_amax,
         layer_idx=layer_idx,
+        decode_config=decode_config,
     )
 
 
@@ -16244,7 +16276,19 @@ def b12x_moe_fp4(*, binding: TPMoEFP4Binding) -> torch.Tensor:
     )
     inline_scales = None
     routes_packed = False
-    if experts.nvfp4_csf is not None and plan.decode_config.csf_inline_scales:
+    # A W4A16 kernel reads compressed scales only when its launch was compiled
+    # for inline CSF. The eager fallback in run_w4a16_moe and prewarmed pool
+    # launches use expanded scales, so those bindings expand them. A4 prefill
+    # launches carry their own flag, checked against inline_scales below.
+    if (
+        experts.nvfp4_csf is not None
+        and plan.decode_config.csf_inline_scales
+        and not (
+            plan.quant_mode == "w4a16"
+            and binding.a4_prefill_launches is None
+            and not getattr(binding.fused_launch, "csf_inline_scales", False)
+        )
+    ):
         inline_scales = (
             experts.nvfp4_csf.first.scales,
             experts.nvfp4_csf.second.scales,
@@ -17362,6 +17406,12 @@ def _get_route_workspace(
         )
         if needs_growth:
             if workspace.shared_arena is None:
+                if torch.cuda.is_current_stream_capturing():
+                    raise RuntimeError(
+                        "the sparse route workspace is not allocated for CUDA graph "
+                        "capture; make one call with this pool and at least this "
+                        "token count before capture"
+                    )
                 route_workspace = _alloc_route_workspace(
                     num_tokens=m,
                     num_experts=num_experts,
@@ -17651,14 +17701,11 @@ def b12x_route_experts_fast(
     )
 
 
-def b12x_sparse_moe_fp4(
-    *, binding: TPMoESparseFP4Binding, route_topk_launcher=None
-) -> torch.Tensor | tuple[torch.Tensor, B12XTopKRouting]:
-    """Execute a fully bound ``gate -> top-k -> routed experts`` block."""
-    if not isinstance(binding, TPMoESparseFP4Binding):
-        raise TypeError("binding must be a TPMoESparseFP4Binding")
+def _select_sparse_routing(
+    binding: TPMoESparseFP4Binding, route_topk_launcher=None
+) -> B12XTopKRouting:
+    """Validate the sparse routing arguments and select the top-k routing."""
     hidden_states = binding.hidden_states
-    experts = binding.experts
     workspace = binding.scratch
     routing = binding.routing
     top_k = binding.top_k
@@ -17672,22 +17719,6 @@ def b12x_sparse_moe_fp4(
     image_mask = binding.image_mask
     num_valid_tokens = binding.num_valid_tokens
     routed_scaling_factor = binding.routed_scaling_factor
-    output = binding.output
-    return_routing = binding.return_routing
-    input_scales_static = binding.input_scales_static
-    fast_math = binding.fast_math
-    quant_mode = binding.quant_mode
-    swiglu_limit = binding.swiglu_limit
-    swiglu_clamp_after_silu = binding.swiglu_clamp_after_silu
-    swiglu_alpha = binding.swiglu_alpha
-    swiglu_beta = binding.swiglu_beta
-    activation_amax = binding.activation_amax
-    layer_idx = binding.layer_idx
-
-    quant_mode_normalized = _select_prepared_quant_mode(
-        experts,
-        quant_mode,
-    )
 
     if routing is not None:
         if (
@@ -17729,6 +17760,53 @@ def b12x_sparse_moe_fp4(
         )
 
     _validate_sparse_routing(hidden_states, selected)
+    return selected
+
+
+def b12x_sparse_moe_fp4(
+    *,
+    binding: TPMoESparseFP4Binding,
+    route_topk_launcher=None,
+    decode_config: MoeDecodeConfig | None = None,
+) -> torch.Tensor | tuple[torch.Tensor, B12XTopKRouting]:
+    """Execute a fully bound ``gate -> top-k -> routed experts`` block.
+
+    ``routed_scaling_factor`` scales gate-derived routing weights inside the
+    top-k route kernel. Caller-supplied ``routing`` weights are not scaled by
+    the kernel, so the factor is applied to their output instead.
+    """
+    if not isinstance(binding, TPMoESparseFP4Binding):
+        raise TypeError("binding must be a TPMoESparseFP4Binding")
+    config = decode_config if decode_config is not None else binding.decode_config
+    if config is None:
+        raise ValueError(
+            "b12x_sparse_moe_fp4 requires a decode_config. Declare the MoE with "
+            "fused_moe.plan_execution() and run it with fused_moe.run_sparse(), "
+            "or pass decode_config to build_tp_moe_sparse_fp4_binding()."
+        )
+    hidden_states = binding.hidden_states
+    experts = binding.experts
+    workspace = binding.scratch
+    routing = binding.routing
+    routed_scaling_factor = binding.routed_scaling_factor
+    output = binding.output
+    return_routing = binding.return_routing
+    input_scales_static = binding.input_scales_static
+    fast_math = binding.fast_math
+    quant_mode = binding.quant_mode
+    swiglu_limit = binding.swiglu_limit
+    swiglu_clamp_after_silu = binding.swiglu_clamp_after_silu
+    swiglu_alpha = binding.swiglu_alpha
+    swiglu_beta = binding.swiglu_beta
+    activation_amax = binding.activation_amax
+    layer_idx = binding.layer_idx
+
+    quant_mode_normalized = _select_prepared_quant_mode(
+        experts,
+        quant_mode,
+    )
+
+    selected = _select_sparse_routing(binding, route_topk_launcher)
 
     moe_binding = build_tp_moe_fp4_binding(
         scratch=workspace,
@@ -17746,9 +17824,10 @@ def b12x_sparse_moe_fp4(
         swiglu_beta=swiglu_beta,
         activation_amax=activation_amax,
         layer_idx=layer_idx,
+        decode_config=config,
     )
     routed_output = b12x_moe_fp4(binding=moe_binding)
-    if routed_scaling_factor != 1.0:
+    if routing is not None and routed_scaling_factor != 1.0:
         routed_output.mul_(routed_scaling_factor)
     if return_routing:
         return routed_output, selected

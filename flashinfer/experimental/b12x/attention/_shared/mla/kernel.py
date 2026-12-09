@@ -3009,7 +3009,8 @@ def _sparse_mla_decode_grid_flat_launch(
         # v60: fence async.shared proxy before empty-mbarrier consumer release.
         # v61: emit mbarrier_init_fence before CTA barrier after mbarrier_init.
         # v62: use explicit Int64 element offsets in empty-split mid_out/mid_lse stores.
-        62,
+        # v63: emit producer-warp sync_warp around SMEM-write arrives and expect_tx.
+        63,
         key_field(
             "latent_scale_identity",
             int(float(latent_scale) == 1.0 or bool(latent_scale_per_token)),

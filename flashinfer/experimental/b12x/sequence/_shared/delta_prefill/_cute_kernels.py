@@ -51,6 +51,7 @@ from b12x._lib.utils.device import current_cuda_stream
 from b12x._lib.utils.pointers import make_ptr
 from b12x._lib.program_cache import register_program_cache
 
+from ..tensors import canonical_device
 from .contract import Binding
 from .workspace import WorkspaceRecord as REC
 
@@ -571,7 +572,9 @@ class _PrepareKernel:
         qk_l2norm: bool,
         a_log_type: type[cutlass.Numeric],
         dt_bias_type: type[cutlass.Numeric],
+        ring_qkv: bool = False,
     ) -> None:
+        self.ring_qkv = bool(ring_qkv)
         self.heads = int(heads)
         self.head_ratio = int(heads) // int(key_heads)
         self.is_gdn = bool(is_gdn)
@@ -741,7 +744,13 @@ class _PrepareKernel:
                 row = local_chunk // Int32(16)
                 col_chunk = local_chunk % Int32(16)
                 live_row = cutlass.min(row, cutlass.max(rows - Int32(1), Int32(0)))
-                token = (start + live_row).to(Int64)
+                if cutlass.const_expr(self.ring_qkv):
+                    prep_ring = (window & Int32(1)) * Int32(
+                        self.window_tiles
+                    ) + local_tile
+                    token = (prep_ring * Int32(_CHUNK) + live_row).to(Int64)
+                else:
+                    token = (start + live_row).to(Int64)
                 src_bytes = Int32(16)
                 if row >= rows:
                     src_bytes = Int32(0)
@@ -1170,7 +1179,11 @@ class _RecurrenceKernel:
         summary_mode: int = 0,
         max_sequence_tiles: int = 0,
         is_gdn: bool = False,
+        ring_qkv: bool = False,
+        ring_out: bool = False,
     ) -> None:
+        self.ring_qkv = bool(ring_qkv)
+        self.ring_out = bool(ring_out)
         self.heads = int(heads)
         self.tiles_capacity = int(tiles_capacity)
         self.window_tiles = int(window_tiles)
@@ -1365,8 +1378,13 @@ class _RecurrenceKernel:
                 if zero_values:
                     src_bytes = Int32(0)
             live_row = cutlass.min(row, cutlass.max(rows_live - Int32(1), Int32(0)))
+            v_tok = (
+                (ring_index * Int32(_CHUNK) + live_row).to(Int64)
+                if cutlass.const_expr(self.ring_qkv)
+                else (token_base + live_row).to(Int64)
+            )
             element = (
-                (token_base + live_row).to(Int64) * v_stride
+                v_tok * v_stride
                 + head_elements
                 + split_elements
                 + (col8 * Int32(8)).to(Int64)
@@ -1725,7 +1743,12 @@ class _RecurrenceKernel:
                         prefetch_values = cutlass.Boolean(False)
                     if cutlass.const_expr(self.summary_mode == 3):
                         prefetch_values = summary_local
-                    if (ahead < l_end) & prefetch_values:
+                    # Ring-indexed QKV only keeps two windows live, so linear
+                    # lookahead (start + ahead * 16) would prefetch past the ring.
+                    if (
+                        cutlass.const_expr(not self.ring_qkv)
+                        and (ahead < l_end) & prefetch_values
+                    ):
                         if lane < Int32(_CHUNK):
                             row_token = start + ahead * Int32(_CHUNK) + lane
                             if row_token < end:
@@ -2100,9 +2123,17 @@ class _RecurrenceKernel:
                                         c0, c1, c2, c3 = ld_shared_v4_u32(
                                             output_copy_addr
                                         )
+                                        o_tok = (
+                                            (
+                                                (ring_base + s_band[step])
+                                                * Int32(_CHUNK)
+                                                + store_row
+                                            ).to(Int64)
+                                            if cutlass.const_expr(self.ring_out)
+                                            else (token_base + store_row).to(Int64)
+                                        )
                                         element = (
-                                            (token_base + store_row).to(Int64)
-                                            * out_stride
+                                            o_tok * out_stride
                                             + head_elements
                                             + split_elements
                                             + (store_chunk * Int32(8)).to(Int64)
@@ -2398,9 +2429,15 @@ def _recurrence_key(binding: Binding) -> tuple[object, ...]:
 
 
 def _compile_recurrence(
-    binding: Binding, summary_mode: int = 0
+    binding: Binding,
+    summary_mode: int = 0,
+    *,
+    ring_qkv: bool = False,
+    ring_out: bool = False,
 ) -> tuple[tuple[object, ...], Callable[..., None]]:
     plan, caps = binding._state, binding._state.caps
+    if ring_qkv and not caps.is_gdn:
+        raise ValueError("ring_qkv is only supported for GDN prefill")
     if summary_mode not in (0, 1, 2, 3, 4, 5):
         raise ValueError("unsupported GDN parallel recurrence mode")
     if summary_mode and (
@@ -2420,6 +2457,8 @@ def _compile_recurrence(
         )
     base_key = _recurrence_key(binding)
     key = base_key if summary_mode == 0 else (*base_key, "summary", int(summary_mode))
+    if ring_qkv or ring_out:
+        key = (*key, "ring2", bool(ring_qkv), bool(ring_out))
     cached = _RECURRENCE_CACHE.get(key)
     if cached is not None:
         return key, cached
@@ -2439,6 +2478,8 @@ def _compile_recurrence(
         summary_mode=summary_mode,
         max_sequence_tiles=binding._state.max_sequence_tiles,
         is_gdn=caps.is_gdn,
+        ring_qkv=ring_qkv,
+        ring_out=ring_out,
     )
     raise_if_kernel_resolution_frozen("cute.compile", target=kernel, cache_key=key)
     raw = b12x_compile(
@@ -2468,10 +2509,30 @@ def _compile_recurrence(
         ),
     )
 
+    ring_rows = (
+        min(2, int(binding._state.max_windows))
+        * int(binding._state.window_tiles)
+        * _CHUNK
+    )
+    ring_qkv_flag = bool(ring_qkv)
+    ring_out_flag = bool(ring_out)
+
     def launch(active: Binding, window: int) -> None:
         if _recurrence_key(active) != base_key:
             raise ValueError(
                 "compiled delta-rule recurrence kernel does not match the binding"
+            )
+        min_v_rows = ring_rows if ring_qkv_flag else int(active.token_capacity)
+        if active.v.shape[0] < min_v_rows:
+            raise ValueError(
+                f"delta-rule recurrence requires v rows >= {min_v_rows} "
+                f"(ring_qkv={ring_qkv_flag}), got {active.v.shape[0]}"
+            )
+        min_out_rows = ring_rows if ring_out_flag else int(active.token_capacity)
+        if active.output.shape[0] < min_out_rows:
+            raise ValueError(
+                f"delta-rule recurrence requires output rows >= {min_out_rows} "
+                f"(ring_out={ring_out_flag}), got {active.output.shape[0]}"
             )
         raw(
             _pointer(active.v, BFloat16),
@@ -2609,13 +2670,16 @@ def _prepare_key(binding: Binding) -> tuple[object, ...]:
 
 
 def _compile_prepare(
-    binding: Binding,
+    binding: Binding, *, ring_qkv: bool = False
 ) -> tuple[tuple[object, ...], Callable[..., None]]:
-    key = _prepare_key(binding)
+    caps = binding._state.caps
+    if ring_qkv and not caps.is_gdn:
+        raise ValueError("ring_qkv is only supported for GDN prefill")
+    base_key = _prepare_key(binding)
+    key = (*base_key, "ring_qkv") if ring_qkv else base_key
     cached = _PREPARE_CACHE.get(key)
     if cached is not None:
         return key, cached
-    caps = binding._state.caps
     a_log_type = _numeric_type(binding.A_log.dtype)
     dt_bias_type = _numeric_type(binding.dt_bias.dtype)
     kernel = _PrepareKernel(
@@ -2627,6 +2691,7 @@ def _compile_prepare(
         qk_l2norm=caps.qk_l2norm,
         a_log_type=a_log_type,
         dt_bias_type=dt_bias_type,
+        ring_qkv=ring_qkv,
     )
     raise_if_kernel_resolution_frozen("cute.compile", target=kernel, cache_key=key)
     raw = b12x_compile(
@@ -2658,12 +2723,32 @@ def _compile_prepare(
         ),
     )
 
+    ring_rows = (
+        min(2, int(binding._state.max_windows))
+        * int(binding._state.window_tiles)
+        * _CHUNK
+    )
+    ring_qkv_flag = bool(ring_qkv)
+
     def launch(
         active: Binding, scale: float, gate_scale: float, eps: float, window: int
     ) -> None:
-        if _prepare_key(active) != key:
+        if _prepare_key(active) != base_key:
             raise ValueError(
                 "compiled delta-rule prepare kernel does not match the binding"
+            )
+        min_qk_rows = ring_rows if ring_qkv_flag else int(active.token_capacity)
+        if active.q.shape[0] < min_qk_rows or active.k.shape[0] < min_qk_rows:
+            raise ValueError(
+                f"delta-rule prepare requires q/k rows >= {min_qk_rows} "
+                f"(ring_qkv={ring_qkv_flag}), got q={active.q.shape[0]}, k={active.k.shape[0]}"
+            )
+        if active.raw_g.shape[0] < int(active.token_capacity) or active.raw_beta.shape[
+            0
+        ] < int(active.token_capacity):
+            raise ValueError(
+                f"delta-rule prepare requires linear raw_g/raw_beta rows >= {int(active.token_capacity)}, "
+                f"got raw_g={active.raw_g.shape[0]}, raw_beta={active.raw_beta.shape[0]}"
             )
         raw(
             _pointer(active.q, BFloat16),
@@ -2737,47 +2822,78 @@ def run_prepare(
 
 @dataclass
 class _SideResources:
-    """Per-device side stream and event pool for the window pipeline."""
+    """Per-device side streams and event pools for the window pipeline."""
 
     stream: torch.cuda.Stream
     events: list[torch.cuda.Event]
+    out_stream: torch.cuda.Stream
+    out_events: list[torch.cuda.Event]
 
 
 _SIDE: dict[int, _SideResources] = {}
 
 
-def _side_resources(device: torch.device, windows: int) -> _SideResources:
-    """Return the side stream and at least ``2 * windows + 1`` initialized events."""
+def _side_resources(device: torch.device | str, windows: int) -> _SideResources:
+    """Return side streams and initialized event pools for ``windows``."""
+    resolved = canonical_device(device)
+    if resolved.type != "cuda" or resolved.index is None:
+        raise ValueError(
+            f"Delta-rule prefill pipeline resources require a CUDA device, got {device!r}"
+        )
+    ordinal = int(resolved.index)
     needed = 2 * int(windows) + 1
-    resources = _SIDE.get(device.index)
+    needed_out = int(windows)
+    resources = _SIDE.get(ordinal)
     capturing = torch.cuda.is_current_stream_capturing()
-    if resources is None or len(resources.events) < needed:
+    if (
+        resources is None
+        or len(resources.events) < needed
+        or len(resources.out_events) < needed_out
+    ):
         if capturing:
             raise RuntimeError(
                 "Delta-rule prefill pipeline resources must be created by a warm run before CUDA graph capture"
             )
         if resources is None:
             resources = _SideResources(
-                stream=torch.cuda.Stream(device=device), events=[]
+                stream=torch.cuda.Stream(device=resolved),
+                events=[],
+                out_stream=torch.cuda.Stream(device=resolved),
+                out_events=[],
             )
-            _SIDE[device.index] = resources
-        current = torch.cuda.current_stream(device)
+            _SIDE[ordinal] = resources
+        current = torch.cuda.current_stream(resolved)
         while len(resources.events) < needed:
             event = torch.cuda.Event()
             event.record(current)
             resources.events.append(event)
+        while len(resources.out_events) < needed_out:
+            event = torch.cuda.Event()
+            event.record(current)
+            resources.out_events.append(event)
     return resources
+
+
+def _validate_side_resources(
+    resources: _SideResources, launched: int, *, require_output_events: bool
+) -> None:
+    if len(resources.events) < 2 * launched + 1:
+        raise ValueError("prepared prefill event capacity is insufficient")
+    if require_output_events and len(resources.out_events) < launched:
+        raise ValueError("prepared prefill output event capacity is insufficient")
 
 
 def run_prefill(
     binding: Binding,
     *,
     programs: tuple,
-    resources: _SideResources,
+    resources: _SideResources | None = None,
     lower_bound: float,
     scale: float,
     eps: float,
     windows: int | None = None,
+    on_window_prepare: Callable[[Binding, int], None] | None = None,
+    on_window_output: Callable[[Binding, int], None] | None = None,
 ) -> None:
     """Launch the window pipeline: prologue, then prepare and recurrence per window.
 
@@ -2787,17 +2903,32 @@ def run_prefill(
     waits for the recurrence of window ``w - 2`` before reusing that workspace
     ring slot. Under stream capture the fork and join are recorded as graph
     dependencies.
+
+    When ``programs`` are compiled with ``ring_qkv=True``, ``q``, ``k``, and
+    ``v`` are ring-indexed across ``min(2, max_windows) * window_tiles * 16``
+    rows (or ``2 * window_tiles * 16`` rows) while ``raw_g`` (``a``) and
+    ``raw_beta`` (``b``) remain linearly indexed ``[>= token_capacity, heads]``.
+    When ``ring_out=True``, ``output`` is ring-indexed across
+    ``min(2, max_windows) * window_tiles * 16`` rows. If ``resources`` is
+    omitted, prewarmed per-device resources are resolved automatically.
     """
     device = binding.output.device
     plan = binding._state
     launched = plan.max_windows if windows is None else int(windows)
     if launched < 1 or launched > plan.max_windows:
         raise ValueError(f"windows must be in 1..{plan.max_windows}, got {launched}")
-    if len(resources.events) < 2 * launched + 1:
-        raise ValueError("prepared prefill event capacity is insufficient")
+    if resources is not None:
+        _validate_side_resources(
+            resources, launched, require_output_events=on_window_output is not None
+        )
     prologue, prepare, recurrence = programs
     gate_scale = float(lower_bound) * _LOG2E
     with torch.cuda.device(device):
+        if resources is None:
+            resources = _side_resources(device, launched)
+            _validate_side_resources(
+                resources, launched, require_output_events=on_window_output is not None
+            )
         main = torch.cuda.current_stream(device)
         side = resources.stream
         fork = resources.events[2 * launched]
@@ -2807,20 +2938,42 @@ def run_prefill(
         # waits on it (a wait binds to the event's most recent record).
         fork.record(main)
         side.wait_event(fork)
+        out_stream = resources.out_stream
+        out_events = resources.out_events
         for window in range(launched):
             with torch.cuda.stream(side):
                 if window >= 2:
                     side.wait_event(events[launched + window - 2])
+                if on_window_prepare is not None:
+                    on_window_prepare(binding, window)
                 prepare(binding, float(scale), gate_scale, float(eps), window)
                 events[window].record(side)
             main.wait_event(events[window])
+            if on_window_output is not None and window >= 2:
+                main.wait_event(out_events[window - 2])
             recurrence(binding, window)
             events[launched + window].record(main)
+            if on_window_output is not None:
+                with torch.cuda.stream(out_stream):
+                    out_stream.wait_event(events[launched + window])
+                    on_window_output(binding, window)
+                    out_events[window].record(out_stream)
         main.wait_event(events[launched - 1])
+        if on_window_output is not None:
+            main.wait_event(out_events[launched - 1])
 
 
-def compile_binding(binding: Binding) -> tuple:
-    """Return all stage programs without creating pipeline resources or launching."""
+def compile_binding(
+    binding: Binding, *, ring_qkv: bool = False, ring_out: bool = False
+) -> tuple:
+    """Return all stage programs without creating pipeline resources or launching.
+
+    With ``ring_qkv=True`` (GDN only), ``q``, ``k``, and ``v`` are ring-indexed
+    over ``min(2, max_windows) * window_tiles * 16`` rows while ``raw_g`` and
+    ``raw_beta`` remain linearly indexed ``[>= token_capacity, heads]``. With
+    ``ring_out=True``, ``output`` is ring-indexed over
+    ``min(2, max_windows) * window_tiles * 16`` rows.
+    """
     with torch.cuda.device(binding.output.device):
         if torch.cuda.is_current_stream_capturing():
             raise RuntimeError(
@@ -2828,20 +2981,26 @@ def compile_binding(binding: Binding) -> tuple:
             )
         return (
             _compile_prologue(binding)[1],
-            _compile_prepare(binding)[1],
-            _compile_recurrence(binding)[1],
+            _compile_prepare(binding, ring_qkv=ring_qkv)[1],
+            _compile_recurrence(binding, ring_qkv=ring_qkv, ring_out=ring_out)[1],
         )
 
 
-def prewarm_binding(binding: Binding) -> None:
-    """Compile the three stages for ``binding`` and create the pipeline resources."""
+def prewarm_binding(
+    binding: Binding, *, ring_qkv: bool = False, ring_out: bool = False
+) -> _SideResources:
+    """Compile the three stages for ``binding`` and return the warmed pipeline resources.
+
+    See :func:`compile_binding` for the ``ring_qkv`` and ``ring_out`` tensor
+    row-capacity contract (``raw_g`` and ``raw_beta`` remain linearly indexed).
+    """
     with torch.cuda.device(binding.output.device):
         if torch.cuda.is_current_stream_capturing():
             raise RuntimeError(
                 "Delta-rule prefill compilation is forbidden during CUDA capture"
             )
-        compile_binding(binding)
-        _side_resources(binding.output.device, binding._state.max_windows)
+        compile_binding(binding, ring_qkv=ring_qkv, ring_out=ring_out)
+        return _side_resources(binding.output.device, binding._state.max_windows)
 
 
 def workspace_tiles(binding: Binding, window: int = 0) -> dict[str, torch.Tensor]:

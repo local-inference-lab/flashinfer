@@ -1657,6 +1657,20 @@ def _dense_gemm_target_occupancy(
         # Two resident CTAs avoid a partial tail wave when the decode grid is
         # larger than the SM count. Occupancy does not change MMA ordering.
         return 2
+    if (
+        ab_dtype == cutlass.Float4E2M1FN
+        and c_dtype == cutlass.BFloat16
+        and mma_tiler_mn == (128, 64)
+        and tile_k in (128, 256)
+        and cluster_shape_mn == (1, 1)
+        and load_path == "tma"
+        and not swap_ab
+        and not b_tile_major
+        and n >= 32768
+        and n_tiles > sm_count
+    ):
+        # DN27-2: Wide-N NVFP4 (128, 64) fits 2 resident CTAs/SM on SM120.
+        return 2
     return (
         2
         if ab_dtype == cutlass.Float8E4M3FN

@@ -34,6 +34,8 @@ kernels.
 
 from __future__ import annotations
 
+from typing import Optional
+
 import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
@@ -64,7 +66,6 @@ from b12x.attention.paged.forward_paged import (
     _literal_pv_mma_into_ofrag_plane_bf16_packed,
     _literal_qk_mma_into_sfrag_plane_bf16,
     _literal_update_mdo_states_fp32_pack_p,
-    _mask_pv_bf16_pair,
     _mask_pv_bf16_pair_windowed,
     _max_nan_f32,
     _make_paged_kv_tma_source_tensor,
@@ -72,10 +73,17 @@ from b12x.attention.paged.forward_paged import (
     _paged_kv_tma_plane_layout,
     _paged_kv_tma_plane_stage_layout,
 )
+from .._shared.nvfp4 import (
+    kv_stage_sizes,
+    pv_nvfp4_into_ofrag,
+    qk_nvfp4_into_sfrag,
+    run_kv_producer_loop,
+)
 
 LOG2_E = 1.4426950408889634
 PLANE_DIM = 64
 SMEM_LIMIT = 99 * 1024
+_KV_FORMATS = ("bfloat16", "float8_e4m3fn", "nvfp4_4o6k")
 
 
 @cute.jit
@@ -269,6 +277,7 @@ def _pv_fp8_into_ofrag(
     num_mma_d_vo,
     valid_rows,
     window_lo,
+    skip_mask: cutlass.Constexpr = False,
 ):
     """O += P V over one 16-key sub-tile of 128-byte FP8 V rows.
 
@@ -294,10 +303,11 @@ def _pv_fp8_into_ofrag(
         )
         b0, b1 = fp8x4_e4m3_to_bfloat2x2_native_sm120(f0)
         b2, b3 = fp8x4_e4m3_to_bfloat2x2_native_sm120(f1)
-        b0 = _mask_pv_bf16_pair_windowed(b0, key, valid_rows, window_lo)
-        b1 = _mask_pv_bf16_pair_windowed(b1, key + Int32(8), valid_rows, window_lo)
-        b2 = _mask_pv_bf16_pair_windowed(b2, key, valid_rows, window_lo)
-        b3 = _mask_pv_bf16_pair_windowed(b3, key + Int32(8), valid_rows, window_lo)
+        if const_expr(not skip_mask):
+            b0 = _mask_pv_bf16_pair_windowed(b0, key, valid_rows, window_lo)
+            b1 = _mask_pv_bf16_pair_windowed(b1, key + Int32(8), valid_rows, window_lo)
+            b2 = _mask_pv_bf16_pair_windowed(b2, key, valid_rows, window_lo)
+            b3 = _mask_pv_bf16_pair_windowed(b3, key + Int32(8), valid_rows, window_lo)
         d0, d1, d2, d3, d4, d5, d6, d7 = bf16_mma_m16n16k16_f32(
             o_frag[0, mma_d, 0],
             o_frag[0, mma_d, 1],
@@ -347,11 +357,18 @@ class PagedDecodeKernel:
         head_splits: int = 1,
         causal: bool = True,
         kv_fp8: bool = False,
+        kv_format: str | None = None,
         descale_layout: str = "tensor",
         has_relative_bias: bool = False,
         sink_layout: str = "head",
         tail_pages_per_request: int = 0,
     ):
+        if kv_format is None:
+            kv_format = "float8_e4m3fn" if kv_fp8 else "bfloat16"
+        if kv_format not in _KV_FORMATS:
+            raise ValueError(
+                f"kv_format must be one of {_KV_FORMATS}, got {kv_format!r}"
+            )
         if sink_layout not in ("head", "row"):
             raise ValueError(f"unsupported sink layout {sink_layout!r}")
         self.sink_per_row = sink_layout == "row"
@@ -365,6 +382,13 @@ class PagedDecodeKernel:
             raise ValueError(
                 "decode kernel supports QK256/V256, QK192/V128, QK128/V128 and QK64/V64"
             )
+        if kv_format == "nvfp4_4o6k":
+            if (head_dim_qk, head_dim_vo) != (128, 128):
+                raise ValueError("nvfp4_4o6k decode supports 128/128 head dims")
+            if not causal:
+                raise ValueError("nvfp4_4o6k decode supports causal=True only")
+            if self.tail_pages_per_request != 0:
+                raise ValueError("nvfp4_4o6k decode does not support private tail pages")
         if stage_rows not in (16, 32) or page_size % stage_rows != 0:
             raise ValueError(f"unsupported stage rows {stage_rows}")
         # The grid's z index also selects one of ``head_splits`` slices of the
@@ -387,7 +411,9 @@ class PagedDecodeKernel:
         # Split partials exclude the sink logit; the merge adds it once.
         self.sinks_in_kernel = self.has_sinks and not self.split_kv
         self.causal = bool(causal)
-        self.kv_fp8 = bool(kv_fp8)
+        self.kv_format = kv_format
+        self.kv_fp8 = kv_format == "float8_e4m3fn"
+        self.kv_nvfp4 = kv_format == "nvfp4_4o6k"
         if descale_layout not in ("tensor", "request", "head"):
             raise ValueError(f"unsupported descale layout {descale_layout!r}")
         self.descale_layout = descale_layout
@@ -401,25 +427,49 @@ class PagedDecodeKernel:
         self.page_size = int(page_size)
         self.num_mma_d_qk = self.head_dim_qk // 16
         self.num_mma_d_vo = self.head_dim_vo // 16
-        # A TMA plane row is 128 bytes: 64 BF16 or 128 FP8 columns.  FP8 K
-        # takes one plane per 128 columns (a 192-wide head's second plane is
-        # half used; TMA zero-fills the columns past the head).
-        self.num_k_planes = (
-            (self.head_dim_qk + 127) // 128
-            if self.kv_fp8
-            else self.head_dim_qk // PLANE_DIM
-        )
-        self.num_v_planes = (
-            (self.head_dim_vo + 127) // 128
-            if self.kv_fp8
-            else self.head_dim_vo // PLANE_DIM
-        )
-        self.kv_plane_stage_bytes = self.stage_rows * 128
-        self.kv_plane_total_bytes = self.num_stages * self.kv_plane_stage_bytes
-        self.k_bytes = self.num_k_planes * self.kv_plane_total_bytes
-        self.v_bytes = self.num_v_planes * self.kv_plane_total_bytes
-        self.kv_copy_bytes_k = self.num_k_planes * self.kv_plane_stage_bytes
-        self.kv_copy_bytes_v = self.num_v_planes * self.kv_plane_stage_bytes
+        if self.kv_nvfp4:
+            # NVFP4 scales are 8 B wide (D // 16), which violates TMA's 16 B
+            # stride/alignment contract, so stages use cp.async linear SMEM.
+            (
+                self.k_data_stage_bytes,
+                self.k_scale_stage_bytes,
+                self.v_data_stage_bytes,
+                self.v_scale_stage_bytes,
+                self.nvfp4_stage_bytes,
+            ) = kv_stage_sizes(self.stage_rows, self.head_dim_qk, self.head_dim_vo)
+            self.num_k_planes = 0
+            self.num_v_planes = 0
+            self.kv_plane_stage_bytes = 0
+            self.kv_plane_total_bytes = 0
+            self.k_bytes = self.num_stages * self.nvfp4_stage_bytes
+            self.v_bytes = 0
+            self.kv_copy_bytes_k = 0
+            self.kv_copy_bytes_v = 0
+        else:
+            # A TMA plane row is 128 bytes: 64 BF16 or 128 FP8 columns.  FP8 K
+            # takes one plane per 128 columns (a 192-wide head's second plane is
+            # half used; TMA zero-fills the columns past the head).
+            self.k_data_stage_bytes = 0
+            self.k_scale_stage_bytes = 0
+            self.v_data_stage_bytes = 0
+            self.v_scale_stage_bytes = 0
+            self.nvfp4_stage_bytes = 0
+            self.num_k_planes = (
+                (self.head_dim_qk + 127) // 128
+                if self.kv_fp8
+                else self.head_dim_qk // PLANE_DIM
+            )
+            self.num_v_planes = (
+                (self.head_dim_vo + 127) // 128
+                if self.kv_fp8
+                else self.head_dim_vo // PLANE_DIM
+            )
+            self.kv_plane_stage_bytes = self.stage_rows * 128
+            self.kv_plane_total_bytes = self.num_stages * self.kv_plane_stage_bytes
+            self.k_bytes = self.num_k_planes * self.kv_plane_total_bytes
+            self.v_bytes = self.num_v_planes * self.kv_plane_total_bytes
+            self.kv_copy_bytes_k = self.num_k_planes * self.kv_plane_stage_bytes
+            self.kv_copy_bytes_v = self.num_v_planes * self.kv_plane_stage_bytes
         # The key-group combine reuses the payload after the stage loop:
         # o fragments + (m, d).
         self.comb_o_floats = self.ncw * self.num_mma_d_vo * 8 * 32
@@ -435,15 +485,29 @@ class PagedDecodeKernel:
         class SharedStorage:
             pass
 
-        SharedStorage.__annotations__ = {
-            "full_K": cute.struct.MemRange[cutlass.Int64, self.num_stages],
-            "full_V": cute.struct.MemRange[cutlass.Int64, self.num_stages],
-            "empty": cute.struct.MemRange[cutlass.Int64, self.num_stages],
-            "payload": cute.struct.Align[
-                cute.struct.MemRange[cutlass.Uint8, int(self.shared_storage_bytes)],
-                1024,
-            ],
-        }
+        if self.kv_nvfp4:
+            SharedStorage.__annotations__ = {
+                "full_K": cute.struct.MemRange[cutlass.Int64, self.num_stages],
+                "empty": cute.struct.MemRange[cutlass.Int64, self.num_stages],
+                "payload": cute.struct.Align[
+                    cute.struct.MemRange[
+                        cutlass.Uint8, int(self.shared_storage_bytes)
+                    ],
+                    16,
+                ],
+            }
+        else:
+            SharedStorage.__annotations__ = {
+                "full_K": cute.struct.MemRange[cutlass.Int64, self.num_stages],
+                "full_V": cute.struct.MemRange[cutlass.Int64, self.num_stages],
+                "empty": cute.struct.MemRange[cutlass.Int64, self.num_stages],
+                "payload": cute.struct.Align[
+                    cute.struct.MemRange[
+                        cutlass.Uint8, int(self.shared_storage_bytes)
+                    ],
+                    1024,
+                ],
+            }
         return cute.struct(SharedStorage)
 
     @cute.jit
@@ -470,52 +534,76 @@ class PagedDecodeKernel:
         """FP8 caches arrive as uint8 views with fp32 dequant scales: one value
         (``[1]``), per request (``[B]``) or per request and KV head
         (``[B, Hkv]``); the K scale joins the softmax scale and the V scale
-        multiplies the output.  BF16 caches ignore both scale tensors.
+        multiplies the output.  NVFP4 (``nvfp4_4o6k``) caches arrive as packed
+        uint8 ``[pages, P, Hkv, 64]`` with E4M3 block-16 scales in
+        ``mKDescale``/``mVDescale`` (``[pages, P, Hkv, 8]`` uint8).  BF16
+        caches ignore both scale tensors.
 
         ``mRelBias`` is BF16 ``[rows, Hq, extent]``, indexed by the same row
         as ``mQ``; kernels built without the relative bias never read it."""
         mQ = _assume_tensor_aligned(mQ)
         mKCache = _assume_tensor_aligned(mKCache)
         mVCache = _assume_tensor_aligned(mVCache)
-        mKCacheT = _make_paged_kv_tma_source_tensor(mKCache, self.stage_rows)
-        mVCacheT = _make_paged_kv_tma_source_tensor(mVCache, self.stage_rows)
-        # A TMA plane is 128 bytes per row: 64 BF16 or 128 FP8 columns.
-        tma_cols = 2 * PLANE_DIM if const_expr(self.kv_fp8) else PLANE_DIM
-        plane_layout = _paged_kv_tma_plane_layout(self.stage_rows, tma_cols)
-        tma_op = cpasync.CopyBulkTensorTileG2SOp()
-        tma_atom_K, tma_tensor_K = cpasync.make_tiled_tma_atom(
-            tma_op, mKCacheT, plane_layout, (self.stage_rows, tma_cols), 1
-        )
-        tma_atom_V, tma_tensor_V = cpasync.make_tiled_tma_atom(
-            tma_op, mVCacheT, plane_layout, (self.stage_rows, tma_cols), 1
-        )
-        tail_atom_K, tail_atom_V = tma_atom_K, tma_atom_V
-        tail_tensor_K, tail_tensor_V = tma_tensor_K, tma_tensor_V
+        tma_atom_K, tma_atom_V = None, None
+        tma_tensor_K, tma_tensor_V = mKCache, mVCache
+        tail_atom_K, tail_atom_V = None, None
+        tail_tensor_K, tail_tensor_V = mKCache, mVCache
+        k_tiles_per_entry, v_tiles_per_entry = Int32(1), Int32(1)
         tail_k_tiles_per_entry, tail_v_tiles_per_entry = Int32(1), Int32(1)
-        if const_expr(self.tail_pages_per_request > 0):
-            mTailK = _assume_tensor_aligned(mTailK)
-            mTailV = _assume_tensor_aligned(mTailV)
-            tail_source_K = _make_paged_kv_tma_source_tensor(mTailK, self.stage_rows)
-            tail_source_V = _make_paged_kv_tma_source_tensor(mTailV, self.stage_rows)
-            tail_atom_K, tail_tensor_K = cpasync.make_tiled_tma_atom(
-                tma_op, tail_source_K, plane_layout, (self.stage_rows, tma_cols), 1
+        if const_expr(not self.kv_nvfp4):
+            mKCacheT = _make_paged_kv_tma_source_tensor(mKCache, self.stage_rows)
+            mVCacheT = _make_paged_kv_tma_source_tensor(mVCache, self.stage_rows)
+            # A TMA plane is 128 bytes per row: 64 BF16 or 128 FP8 columns.
+            tma_cols = 2 * PLANE_DIM if const_expr(self.kv_fp8) else PLANE_DIM
+            plane_layout = _paged_kv_tma_plane_layout(self.stage_rows, tma_cols)
+            tma_op = cpasync.CopyBulkTensorTileG2SOp()
+            tma_atom_K, tma_tensor_K = cpasync.make_tiled_tma_atom(
+                tma_op, mKCacheT, plane_layout, (self.stage_rows, tma_cols), 1
             )
-            tail_atom_V, tail_tensor_V = cpasync.make_tiled_tma_atom(
-                tma_op, tail_source_V, plane_layout, (self.stage_rows, tma_cols), 1
+            tma_atom_V, tma_tensor_V = cpasync.make_tiled_tma_atom(
+                tma_op, mVCacheT, plane_layout, (self.stage_rows, tma_cols), 1
             )
-            tail_k_tiles_per_entry = mTailK.stride[0] // (
-                self.stage_rows * mTailK.stride[1]
+            tail_atom_K, tail_atom_V = tma_atom_K, tma_atom_V
+            tail_tensor_K, tail_tensor_V = tma_tensor_K, tma_tensor_V
+            if const_expr(self.tail_pages_per_request > 0):
+                mTailK = _assume_tensor_aligned(mTailK)
+                mTailV = _assume_tensor_aligned(mTailV)
+                tail_source_K = _make_paged_kv_tma_source_tensor(
+                    mTailK, self.stage_rows
+                )
+                tail_source_V = _make_paged_kv_tma_source_tensor(
+                    mTailV, self.stage_rows
+                )
+                tail_atom_K, tail_tensor_K = cpasync.make_tiled_tma_atom(
+                    tma_op, tail_source_K, plane_layout, (self.stage_rows, tma_cols), 1
+                )
+                tail_atom_V, tail_tensor_V = cpasync.make_tiled_tma_atom(
+                    tma_op, tail_source_V, plane_layout, (self.stage_rows, tma_cols), 1
+                )
+                tail_k_tiles_per_entry = mTailK.stride[0] // (
+                    self.stage_rows * mTailK.stride[1]
+                )
+                tail_v_tiles_per_entry = mTailV.stride[0] // (
+                    self.stage_rows * mTailV.stride[1]
+                )
+            k_tiles_per_entry = mKCache.stride[0] // (
+                self.stage_rows * mKCache.stride[1]
             )
-            tail_v_tiles_per_entry = mTailV.stride[0] // (
-                self.stage_rows * mTailV.stride[1]
+            v_tiles_per_entry = mVCache.stride[0] // (
+                self.stage_rows * mVCache.stride[1]
             )
-        k_tiles_per_entry = mKCache.stride[0] // (self.stage_rows * mKCache.stride[1])
-        v_tiles_per_entry = mVCache.stride[0] // (self.stage_rows * mVCache.stride[1])
         num_splits = (
             mLsePart.shape[2] * self.head_splits
             if const_expr(self.split_kv)
             else self.head_splits
         )
+        launch_kwargs = {
+            "grid": (mSeqLens.shape[0], mKCache.shape[2], num_splits),
+            "block": [32, self.num_warps, 1],
+            "stream": stream,
+        }
+        if const_expr(not self.kv_nvfp4):
+            launch_kwargs["min_blocks_per_mp"] = 1
         self.kernel(
             mQ,
             tma_tensor_K,
@@ -542,12 +630,7 @@ class PagedDecodeKernel:
             v_tiles_per_entry,
             Float32(sm_scale * LOG2_E),
             Float32(1.0 / sm_scale),
-        ).launch(
-            grid=(mSeqLens.shape[0], mKCache.shape[2], num_splits),
-            block=[32, self.num_warps, 1],
-            min_blocks_per_mp=1,
-            stream=stream,
-        )
+        ).launch(**launch_kwargs)
 
     @cute.kernel
     def kernel(
@@ -567,12 +650,12 @@ class PagedDecodeKernel:
         mRelBias: cute.Tensor,
         mTailK: cute.Tensor,
         mTailV: cute.Tensor,
-        tail_atom_K: cute.CopyAtom,
-        tail_atom_V: cute.CopyAtom,
+        tail_atom_K: Optional[cute.CopyAtom],
+        tail_atom_V: Optional[cute.CopyAtom],
         tail_k_tiles_per_entry: Int32,
         tail_v_tiles_per_entry: Int32,
-        tma_atom_K: cute.CopyAtom,
-        tma_atom_V: cute.CopyAtom,
+        tma_atom_K: Optional[cute.CopyAtom],
+        tma_atom_V: Optional[cute.CopyAtom],
         k_tiles_per_entry: Int32,
         v_tiles_per_entry: Int32,
         sm_scale_log2_base: Float32,
@@ -656,6 +739,8 @@ class PagedDecodeKernel:
         )
         ntiles = my_tile_hi - my_tile_lo
         num_row_groups = (packed_rows + 15) // 16
+        if num_row_groups > Int32(NCW):
+            _exit_thread()
         num_key_groups = Int32(NCW) // num_row_groups
         if num_key_groups > Int32(S):
             num_key_groups = Int32(S)
@@ -666,25 +751,25 @@ class PagedDecodeKernel:
         smem = cutlass.utils.SmemAllocator()
         storage = smem.allocate(SharedStorage)
         full_K = storage.full_K.data_ptr()
-        full_V = storage.full_V.data_ptr()
         empty = storage.empty.data_ptr()
-        if tidx < Int32(S):
-            cute.arch.mbarrier_init(full_K + tidx, Int32(1))
-            cute.arch.mbarrier_init(full_V + tidx, Int32(1))
-            cute.arch.mbarrier_init(empty + tidx, num_row_groups)
+        full_V = full_K
+        if const_expr(self.kv_nvfp4):
+            if tidx < Int32(S):
+                cute.arch.mbarrier_init(full_K + tidx, Int32(32))
+                cute.arch.mbarrier_init(empty + tidx, num_row_groups * Int32(32))
+        else:
+            full_V = storage.full_V.data_ptr()
+            if tidx < Int32(S):
+                cute.arch.mbarrier_init(full_K + tidx, Int32(1))
+                cute.arch.mbarrier_init(full_V + tidx, Int32(1))
+                cute.arch.mbarrier_init(empty + tidx, num_row_groups)
         cute.arch.mbarrier_init_fence()
         cute.arch.sync_threads()
 
         payload_u8 = storage.payload.get_tensor(
             cute.make_layout((self.shared_storage_bytes,), stride=(1,))
         )
-        sKStageBytes = cute.make_tensor(
-            payload_u8.iterator, cute.make_layout((self.k_bytes,), stride=(1,))
-        )
-        sVStageBytes = cute.make_tensor(
-            payload_u8.iterator + Int32(self.k_bytes),
-            cute.make_layout((self.v_bytes,), stride=(1,)),
-        )
+        payload_base_addr = shared_ptr_to_u32(payload_u8.iterator)
 
         is_producer = warp == Int32(NCW)
         is_consumer = warp < num_row_groups * num_key_groups
@@ -708,149 +793,203 @@ class PagedDecodeKernel:
         warp_row_base = row_group * Int32(16)
 
         if is_producer:
-            load_K0, load_K1, load_K2, load_K3 = _kv_stage_loads(
-                mKCacheT,
-                tma_atom_K,
-                payload_u8,
-                kv_head_idx,
-                0,
-                self.num_k_planes,
-                STAGE,
-                S,
-                self.kv_plane_total_bytes,
-                self.kv_fp8,
-            )
-            load_V0, load_V1, load_V2, load_V3 = _kv_stage_loads(
-                mVCacheT,
-                tma_atom_V,
-                payload_u8,
-                kv_head_idx,
-                self.k_bytes,
-                self.num_v_planes,
-                STAGE,
-                S,
-                self.kv_plane_total_bytes,
-                self.kv_fp8,
-            )
-            tail_load_K0, tail_load_K1, tail_load_K2, tail_load_K3 = (
-                load_K0,
-                load_K1,
-                load_K2,
-                load_K3,
-            )
-            tail_load_V0, tail_load_V1, tail_load_V2, tail_load_V3 = (
-                load_V0,
-                load_V1,
-                load_V2,
-                load_V3,
-            )
-            tail_start_page = context_len // Int32(self.page_size)
-            if const_expr(self.tail_pages_per_request > 0):
+            if const_expr(self.kv_nvfp4):
+                run_kv_producer_loop(
+                    lane,
+                    mKCacheT,
+                    mKDescale,
+                    mVCacheT,
+                    mVDescale,
+                    mPageTable,
+                    request_idx,
+                    kv_head_idx,
+                    chunk_start,
+                    ntiles,
+                    num_key_groups,
+                    stages_per_group,
+                    payload_base_addr,
+                    full_K,
+                    empty,
+                    self.page_size,
+                    STAGE,
+                    self.head_dim_qk,
+                    self.head_dim_vo,
+                )
+            else:
+                load_K0, load_K1, load_K2, load_K3 = _kv_stage_loads(
+                    mKCacheT,
+                    tma_atom_K,
+                    payload_u8,
+                    kv_head_idx,
+                    0,
+                    self.num_k_planes,
+                    STAGE,
+                    S,
+                    self.kv_plane_total_bytes,
+                    self.kv_fp8,
+                )
+                load_V0, load_V1, load_V2, load_V3 = _kv_stage_loads(
+                    mVCacheT,
+                    tma_atom_V,
+                    payload_u8,
+                    kv_head_idx,
+                    self.k_bytes,
+                    self.num_v_planes,
+                    STAGE,
+                    S,
+                    self.kv_plane_total_bytes,
+                    self.kv_fp8,
+                )
                 tail_load_K0, tail_load_K1, tail_load_K2, tail_load_K3 = (
-                    _kv_stage_loads(
-                        mTailK,
-                        tail_atom_K,
-                        payload_u8,
-                        kv_head_idx,
-                        0,
-                        self.num_k_planes,
-                        STAGE,
-                        S,
-                        self.kv_plane_total_bytes,
-                        self.kv_fp8,
-                    )
+                    load_K0,
+                    load_K1,
+                    load_K2,
+                    load_K3,
                 )
                 tail_load_V0, tail_load_V1, tail_load_V2, tail_load_V3 = (
-                    _kv_stage_loads(
-                        mTailV,
-                        tail_atom_V,
-                        payload_u8,
-                        kv_head_idx,
-                        self.k_bytes,
-                        self.num_v_planes,
-                        STAGE,
-                        S,
-                        self.kv_plane_total_bytes,
-                        self.kv_fp8,
-                    )
+                    load_V0,
+                    load_V1,
+                    load_V2,
+                    load_V3,
                 )
-                cpasync.prefetch_descriptor(tail_atom_K)
-                cpasync.prefetch_descriptor(tail_atom_V)
-            cpasync.prefetch_descriptor(tma_atom_K)
-            cpasync.prefetch_descriptor(tma_atom_V)
-            # Fetch page ids 32 at a time, one per lane, so the TMA issue loop
-            # does not serialize a dependent global load per tile.
-            page_table_width = mPageTable.shape[1]
-            pt_base = chunk_start // Int32(self.page_size)
-            pt_idx = pt_base + lane
-            pid_lane = Int32(0)
-            if pt_idx < page_table_width and (
-                Int32(self.tail_pages_per_request) == Int32(0)
-                or pt_idx < tail_start_page
-            ):
-                pid_lane = mPageTable[request_idx, pt_idx]
-            t = Int32(0)
-            while t < ntiles:
-                # Buffers are partitioned per key group so each buffer is only
-                # ever consumed by one group, in order; parity waits cannot
-                # then confuse phase k with phase k - 2.
-                kg_t = t % num_key_groups
-                j = t // num_key_groups
-                buf = kg_t * stages_per_group + j % stages_per_group
-                use = j // stages_per_group
-                if use > Int32(0):
-                    cute.arch.mbarrier_wait(
-                        empty + buf, phase=(use - Int32(1)) & Int32(1)
-                    )
-                token_base = chunk_start + t * Int32(STAGE)
-                page_idx = token_base // Int32(self.page_size)
-                if page_idx - pt_base >= Int32(32):
-                    pt_base = pt_base + Int32(32)
-                    pt_idx = pt_base + lane
-                    pid_lane = Int32(0)
-                    if pt_idx < page_table_width and (
-                        Int32(self.tail_pages_per_request) == Int32(0)
-                        or pt_idx < tail_start_page
-                    ):
-                        pid_lane = mPageTable[request_idx, pt_idx]
-                page_id = cute.arch.shuffle_sync(pid_lane, page_idx - pt_base)
+                tail_start_page = context_len // Int32(self.page_size)
                 if const_expr(self.tail_pages_per_request > 0):
-                    if page_idx >= tail_start_page:
-                        tail_page = (
-                            request_idx * Int32(self.tail_pages_per_request)
-                            + page_idx
-                            - tail_start_page
-                        )
-                        _issue_kv_stage_at(
-                            tail_load_K0,
-                            tail_load_K1,
-                            tail_load_K2,
-                            tail_load_K3,
+                    tail_load_K0, tail_load_K1, tail_load_K2, tail_load_K3 = (
+                        _kv_stage_loads(
+                            mTailK,
+                            tail_atom_K,
+                            payload_u8,
+                            kv_head_idx,
+                            0,
                             self.num_k_planes,
                             STAGE,
-                            buf,
-                            full_K + buf,
-                            self.kv_copy_bytes_k,
-                            tail_page,
-                            token_base,
-                            Int32(self.page_size),
-                            tail_k_tiles_per_entry,
+                            S,
+                            self.kv_plane_total_bytes,
+                            self.kv_fp8,
                         )
-                        _issue_kv_stage_at(
-                            tail_load_V0,
-                            tail_load_V1,
-                            tail_load_V2,
-                            tail_load_V3,
+                    )
+                    tail_load_V0, tail_load_V1, tail_load_V2, tail_load_V3 = (
+                        _kv_stage_loads(
+                            mTailV,
+                            tail_atom_V,
+                            payload_u8,
+                            kv_head_idx,
+                            self.k_bytes,
                             self.num_v_planes,
                             STAGE,
-                            buf,
-                            full_V + buf,
-                            self.kv_copy_bytes_v,
-                            tail_page,
-                            token_base,
-                            Int32(self.page_size),
-                            tail_v_tiles_per_entry,
+                            S,
+                            self.kv_plane_total_bytes,
+                            self.kv_fp8,
                         )
+                    )
+                    cpasync.prefetch_descriptor(tail_atom_K)
+                    cpasync.prefetch_descriptor(tail_atom_V)
+                cpasync.prefetch_descriptor(tma_atom_K)
+                cpasync.prefetch_descriptor(tma_atom_V)
+                # Fetch page ids 32 at a time, one per lane, so the TMA issue loop
+                # does not serialize a dependent global load per tile.
+                page_table_width = mPageTable.shape[1]
+                pt_base = chunk_start // Int32(self.page_size)
+                pt_idx = pt_base + lane
+                pid_lane = Int32(0)
+                if pt_idx < page_table_width and (
+                    Int32(self.tail_pages_per_request) == Int32(0)
+                    or pt_idx < tail_start_page
+                ):
+                    pid_lane = mPageTable[request_idx, pt_idx]
+                t = Int32(0)
+                while t < ntiles:
+                    # Buffers are partitioned per key group so each buffer is only
+                    # ever consumed by one group, in order; parity waits cannot
+                    # then confuse phase k with phase k - 2.
+                    kg_t = t % num_key_groups
+                    j = t // num_key_groups
+                    buf = kg_t * stages_per_group + j % stages_per_group
+                    use = j // stages_per_group
+                    if use > Int32(0):
+                        cute.arch.mbarrier_wait(
+                            empty + buf, phase=(use - Int32(1)) & Int32(1)
+                        )
+                    token_base = chunk_start + t * Int32(STAGE)
+                    page_idx = token_base // Int32(self.page_size)
+                    if page_idx - pt_base >= Int32(32):
+                        pt_base = pt_base + Int32(32)
+                        pt_idx = pt_base + lane
+                        pid_lane = Int32(0)
+                        if pt_idx < page_table_width and (
+                            Int32(self.tail_pages_per_request) == Int32(0)
+                            or pt_idx < tail_start_page
+                        ):
+                            pid_lane = mPageTable[request_idx, pt_idx]
+                    page_id = cute.arch.shuffle_sync(pid_lane, page_idx - pt_base)
+                    if const_expr(self.tail_pages_per_request > 0):
+                        if page_idx >= tail_start_page:
+                            tail_page = (
+                                request_idx * Int32(self.tail_pages_per_request)
+                                + page_idx
+                                - tail_start_page
+                            )
+                            _issue_kv_stage_at(
+                                tail_load_K0,
+                                tail_load_K1,
+                                tail_load_K2,
+                                tail_load_K3,
+                                self.num_k_planes,
+                                STAGE,
+                                buf,
+                                full_K + buf,
+                                self.kv_copy_bytes_k,
+                                tail_page,
+                                token_base,
+                                Int32(self.page_size),
+                                tail_k_tiles_per_entry,
+                            )
+                            _issue_kv_stage_at(
+                                tail_load_V0,
+                                tail_load_V1,
+                                tail_load_V2,
+                                tail_load_V3,
+                                self.num_v_planes,
+                                STAGE,
+                                buf,
+                                full_V + buf,
+                                self.kv_copy_bytes_v,
+                                tail_page,
+                                token_base,
+                                Int32(self.page_size),
+                                tail_v_tiles_per_entry,
+                            )
+                        else:
+                            _issue_kv_stage_at(
+                                load_K0,
+                                load_K1,
+                                load_K2,
+                                load_K3,
+                                self.num_k_planes,
+                                STAGE,
+                                buf,
+                                full_K + buf,
+                                self.kv_copy_bytes_k,
+                                page_id,
+                                token_base,
+                                Int32(self.page_size),
+                                k_tiles_per_entry,
+                            )
+                            _issue_kv_stage_at(
+                                load_V0,
+                                load_V1,
+                                load_V2,
+                                load_V3,
+                                self.num_v_planes,
+                                STAGE,
+                                buf,
+                                full_V + buf,
+                                self.kv_copy_bytes_v,
+                                page_id,
+                                token_base,
+                                Int32(self.page_size),
+                                v_tiles_per_entry,
+                            )
                     else:
                         _issue_kv_stage_at(
                             load_K0,
@@ -882,38 +1021,7 @@ class PagedDecodeKernel:
                             Int32(self.page_size),
                             v_tiles_per_entry,
                         )
-                else:
-                    _issue_kv_stage_at(
-                        load_K0,
-                        load_K1,
-                        load_K2,
-                        load_K3,
-                        self.num_k_planes,
-                        STAGE,
-                        buf,
-                        full_K + buf,
-                        self.kv_copy_bytes_k,
-                        page_id,
-                        token_base,
-                        Int32(self.page_size),
-                        k_tiles_per_entry,
-                    )
-                    _issue_kv_stage_at(
-                        load_V0,
-                        load_V1,
-                        load_V2,
-                        load_V3,
-                        self.num_v_planes,
-                        STAGE,
-                        buf,
-                        full_V + buf,
-                        self.kv_copy_bytes_v,
-                        page_id,
-                        token_base,
-                        Int32(self.page_size),
-                        v_tiles_per_entry,
-                    )
-                t += Int32(1)
+                    t += Int32(1)
         elif is_consumer:
             causal_hi = cute.make_rmem_tensor(
                 cute.make_layout((2,), stride=(1,)), Int32
@@ -1036,47 +1144,87 @@ class PagedDecodeKernel:
                 buf = key_group * stages_per_group + j % stages_per_group
                 use = j // stages_per_group
                 cute.arch.mbarrier_wait(full_K + buf, phase=use & Int32(1))
-                cute.arch.mbarrier_wait(full_V + buf, phase=use & Int32(1))
+                if const_expr(not self.kv_nvfp4):
+                    cute.arch.mbarrier_wait(full_V + buf, phase=use & Int32(1))
                 tile_base = chunk_start + t * Int32(STAGE)
                 tile_tokens = cutlass.select_(
                     tile_base + STAGE < chunk_end, Int32(STAGE), chunk_end - tile_base
                 )
-                stage_off = buf * Int32(self.kv_plane_stage_bytes)
-                k0 = shared_ptr_to_u32(sKStageBytes.iterator + stage_off)
-                k1 = shared_ptr_to_u32(
-                    sKStageBytes.iterator + stage_off + Int32(self.kv_plane_total_bytes)
-                )
-                k2 = shared_ptr_to_u32(
-                    sKStageBytes.iterator
-                    + stage_off
-                    + Int32(2 * self.kv_plane_total_bytes)
-                )
-                k3 = shared_ptr_to_u32(
-                    sKStageBytes.iterator
-                    + stage_off
-                    + Int32(3 * self.kv_plane_total_bytes)
-                )
-                v0 = shared_ptr_to_u32(sVStageBytes.iterator + stage_off)
-                v1 = shared_ptr_to_u32(
-                    sVStageBytes.iterator + stage_off + Int32(self.kv_plane_total_bytes)
-                )
-                v2 = shared_ptr_to_u32(
-                    sVStageBytes.iterator
-                    + stage_off
-                    + Int32(2 * self.kv_plane_total_bytes)
-                )
-                v3 = shared_ptr_to_u32(
-                    sVStageBytes.iterator
-                    + stage_off
-                    + Int32(3 * self.kv_plane_total_bytes)
-                )
-                if const_expr(not self.kv_fp8 and self.num_k_planes == 2):
-                    k2 = k1
+                sK_data = Int32(0)
+                sK_scale = Int32(0)
+                sV_data = Int32(0)
+                sV_scale = Int32(0)
+                k0 = Int32(0)
+                k1 = Int32(0)
+                k2 = Int32(0)
+                k3 = Int32(0)
+                v0 = Int32(0)
+                v1 = Int32(0)
+                v2 = Int32(0)
+                v3 = Int32(0)
+                if const_expr(self.kv_nvfp4):
+                    sK_data = payload_base_addr + buf * Int32(self.nvfp4_stage_bytes)
+                    sK_scale = sK_data + Int32(self.k_data_stage_bytes)
+                    sV_data = sK_scale + Int32(self.k_scale_stage_bytes)
+                    sV_scale = sV_data + Int32(self.v_data_stage_bytes)
+                else:
+                    sKStageBytes = cute.make_tensor(
+                        payload_u8.iterator,
+                        cute.make_layout((self.k_bytes,), stride=(1,)),
+                    )
+                    sVStageBytes = cute.make_tensor(
+                        payload_u8.iterator + Int32(self.k_bytes),
+                        cute.make_layout((self.v_bytes,), stride=(1,)),
+                    )
+                    stage_off = buf * Int32(self.kv_plane_stage_bytes)
+                    k0 = shared_ptr_to_u32(sKStageBytes.iterator + stage_off)
+                    k1 = shared_ptr_to_u32(
+                        sKStageBytes.iterator
+                        + stage_off
+                        + Int32(self.kv_plane_total_bytes)
+                    )
+                    k2 = shared_ptr_to_u32(
+                        sKStageBytes.iterator
+                        + stage_off
+                        + Int32(2 * self.kv_plane_total_bytes)
+                    )
+                    k3 = shared_ptr_to_u32(
+                        sKStageBytes.iterator
+                        + stage_off
+                        + Int32(3 * self.kv_plane_total_bytes)
+                    )
+                    v0 = shared_ptr_to_u32(sVStageBytes.iterator + stage_off)
+                    v1 = shared_ptr_to_u32(
+                        sVStageBytes.iterator
+                        + stage_off
+                        + Int32(self.kv_plane_total_bytes)
+                    )
+                    v2 = shared_ptr_to_u32(
+                        sVStageBytes.iterator
+                        + stage_off
+                        + Int32(2 * self.kv_plane_total_bytes)
+                    )
+                    v3 = shared_ptr_to_u32(
+                        sVStageBytes.iterator
+                        + stage_off
+                        + Int32(3 * self.kv_plane_total_bytes)
+                    )
+                    if const_expr(not self.kv_fp8 and self.num_k_planes == 2):
+                        k2 = k1
                 for sub in cutlass.range_constexpr(STAGE // 16):
                     if Int32(sub * 16) < tile_tokens:
                         frag_S = cute.make_rmem_tensor(frag_s_layout, Float32)
                         frag_S.fill(0.0)
-                        if const_expr(self.kv_fp8):
+                        if const_expr(self.kv_nvfp4):
+                            qk_nvfp4_into_sfrag(
+                                frag_S,
+                                q_regs,
+                                sK_data,
+                                sK_scale,
+                                lane,
+                                Int32(sub * 16),
+                            )
+                        elif const_expr(self.kv_fp8):
                             _qk_fp8_into_sfrag(
                                 frag_S,
                                 q_regs,
@@ -1150,18 +1298,58 @@ class PagedDecodeKernel:
                             1,
                             self.num_mma_d_vo,
                         )
-                        if const_expr(self.kv_fp8):
-                            _pv_fp8_into_ofrag(
-                                o_frag,
-                                p_frag,
-                                v0,
-                                v1,
-                                lane,
-                                Int32(sub * 16),
-                                self.num_mma_d_vo,
-                                tile_tokens,
-                                warp_window_lo - tile_base,
-                            )
+                        if const_expr(self.kv_nvfp4):
+                            if interior:
+                                pv_nvfp4_into_ofrag(
+                                    o_frag,
+                                    p_frag,
+                                    sV_data,
+                                    sV_scale,
+                                    lane,
+                                    Int32(sub * 16),
+                                    tile_tokens,
+                                    warp_window_lo - tile_base,
+                                    skip_mask=True,
+                                )
+                            else:
+                                pv_nvfp4_into_ofrag(
+                                    o_frag,
+                                    p_frag,
+                                    sV_data,
+                                    sV_scale,
+                                    lane,
+                                    Int32(sub * 16),
+                                    tile_tokens,
+                                    warp_window_lo - tile_base,
+                                    skip_mask=False,
+                                )
+                        elif const_expr(self.kv_fp8):
+                            if interior:
+                                _pv_fp8_into_ofrag(
+                                    o_frag,
+                                    p_frag,
+                                    v0,
+                                    v1,
+                                    lane,
+                                    Int32(sub * 16),
+                                    self.num_mma_d_vo,
+                                    tile_tokens,
+                                    warp_window_lo - tile_base,
+                                    skip_mask=True,
+                                )
+                            else:
+                                _pv_fp8_into_ofrag(
+                                    o_frag,
+                                    p_frag,
+                                    v0,
+                                    v1,
+                                    lane,
+                                    Int32(sub * 16),
+                                    self.num_mma_d_vo,
+                                    tile_tokens,
+                                    warp_window_lo - tile_base,
+                                    skip_mask=False,
+                                )
                         else:
                             _literal_pv_mma_into_ofrag_plane_bf16_packed(
                                 o_frag,
@@ -1181,71 +1369,113 @@ class PagedDecodeKernel:
                                 valid_rows=tile_tokens,
                                 window_lo=warp_window_lo - tile_base,
                             )
-                cute.arch.fence_view_async_shared()
-                cute.arch.sync_warp()
-                with cute.arch.elect_one():
+                if const_expr(self.kv_nvfp4):
+                    cute.arch.fence_view_async_shared()
+                    cute.arch.sync_warp()
                     cute.arch.mbarrier_arrive(empty + buf)
+                else:
+                    cute.arch.fence_view_async_shared()
+                    cute.arch.sync_warp()
+                    with cute.arch.elect_one():
+                        cute.arch.mbarrier_arrive(empty + buf)
                 t += num_key_groups
                 j += Int32(1)
 
-        # Every warp reaches here; all TMA writes have been consumed, so the
-        # stage buffers can hold the key-group combine scratch.
-        cute.arch.sync_threads()
-        sComb = cute.make_tensor(
-            cute.recast_ptr(payload_u8.iterator.align(16), dtype=Float32),
-            cute.make_layout(
-                (self.comb_o_floats + 2 * self.comb_md_floats,), stride=(1,)
-            ),
-        )
-        o_words = self.num_mma_d_vo * 8 * 32
-        md_base = self.comb_o_floats
-        if is_consumer:
-            for mma_d in cutlass.range_constexpr(self.num_mma_d_vo):
-                for reg_id in cutlass.range_constexpr(8):
-                    sComb[warp * o_words + (mma_d * 8 + reg_id) * 32 + lane] = o_frag[
-                        0, mma_d, reg_id
+        # When multiple key groups cooperate on a row group, combine partials in
+        # shared memory (reusing payload) into key_group 0's registers.  When
+        # num_key_groups == 1, skip both barriers and SMEM entirely.
+        if num_key_groups > Int32(1):
+            cute.arch.sync_threads()
+            sComb = cute.make_tensor(
+                cute.recast_ptr(payload_u8.iterator.align(16), dtype=Float32),
+                cute.make_layout(
+                    (self.comb_o_floats + 2 * self.comb_md_floats,), stride=(1,)
+                ),
+            )
+            o_words = self.num_mma_d_vo * 8 * 32
+            md_base = self.comb_o_floats
+            if is_consumer and key_group > Int32(0):
+                for mma_d in cutlass.range_constexpr(self.num_mma_d_vo):
+                    for reg_id in cutlass.range_constexpr(8):
+                        sComb[warp * o_words + (mma_d * 8 + reg_id) * 32 + lane] = (
+                            o_frag[0, mma_d, reg_id]
+                        )
+                for row_slot in cutlass.range_constexpr(2):
+                    sComb[md_base + (warp * 2 + row_slot) * 32 + lane] = m_frag[
+                        0, row_slot
                     ]
-            for row_slot in cutlass.range_constexpr(2):
-                sComb[md_base + (warp * 2 + row_slot) * 32 + lane] = m_frag[0, row_slot]
-                sComb[
-                    md_base + self.comb_md_floats + (warp * 2 + row_slot) * 32 + lane
-                ] = d_frag[0, row_slot]
-        cute.arch.sync_threads()
+                    sComb[
+                        md_base
+                        + self.comb_md_floats
+                        + (warp * 2 + row_slot) * 32
+                        + lane
+                    ] = d_frag[0, row_slot]
+            cute.arch.sync_threads()
 
-        scales = cute.make_rmem_tensor(cute.make_layout((NCW,), stride=(1,)), Float32)
-        if is_consumer:
+            if is_consumer and key_group == Int32(0):
+                for row_slot in cutlass.range_constexpr(2):
+                    m_max = m_frag[0, row_slot]
+                    kg = Int32(1)
+                    while kg < num_key_groups:
+                        w_other = kg * num_row_groups + row_group
+                        m_max = _max_nan_f32(
+                            m_max,
+                            sComb[md_base + (w_other * 2 + row_slot) * 32 + lane],
+                        )
+                        kg += Int32(1)
+                    scale0 = Float32(0.0)
+                    if m_max != -Float32.inf and m_frag[0, row_slot] != -Float32.inf:
+                        scale0 = cute.math.exp2(
+                            (m_frag[0, row_slot] - m_max) * sm_scale_log2, fastmath=True
+                        )
+                    d_sum = d_frag[0, row_slot] * scale0
+                    for mma_d in cutlass.range_constexpr(self.num_mma_d_vo):
+                        for r_off in cutlass.range_constexpr(4):
+                            reg_id = (r_off // 2) * 4 + row_slot * 2 + (r_off % 2)
+                            o_frag[0, mma_d, reg_id] = o_frag[0, mma_d, reg_id] * scale0
+                    kg = Int32(1)
+                    while kg < num_key_groups:
+                        w_other = kg * num_row_groups + row_group
+                        m_other = sComb[md_base + (w_other * 2 + row_slot) * 32 + lane]
+                        if m_max != -Float32.inf and m_other != -Float32.inf:
+                            sc = cute.math.exp2(
+                                (m_other - m_max) * sm_scale_log2, fastmath=True
+                            )
+                            d_sum = (
+                                d_sum
+                                + sComb[
+                                    md_base
+                                    + self.comb_md_floats
+                                    + (w_other * 2 + row_slot) * 32
+                                    + lane
+                                ]
+                                * sc
+                            )
+                            for mma_d in cutlass.range_constexpr(self.num_mma_d_vo):
+                                for r_off in cutlass.range_constexpr(4):
+                                    reg_id = (
+                                        (r_off // 2) * 4 + row_slot * 2 + (r_off % 2)
+                                    )
+                                    o_frag[0, mma_d, reg_id] = (
+                                        o_frag[0, mma_d, reg_id]
+                                        + sComb[
+                                            w_other * o_words
+                                            + (mma_d * 8 + reg_id) * 32
+                                            + lane
+                                        ]
+                                        * sc
+                                    )
+                        kg += Int32(1)
+                    m_frag[0, row_slot] = m_max
+                    d_frag[0, row_slot] = d_sum
+
+        if is_consumer and key_group == Int32(0):
             mOPartBytes = cute.flatten(cute.recast_tensor(mOPart, cutlass.Uint8))
             for row_slot in cutlass.range_constexpr(2):
                 if row_valid[row_slot] != Int32(0):
-                    # Every warp of the row group derives the same (m*, d*) and
-                    # then finalizes only its share of the value columns.
-                    m_star = Float32(-Float32.inf)
-                    for k in cutlass.range_constexpr(NCW):
-                        if Int32(k) < num_key_groups:
-                            w = row_group + Int32(k) * num_row_groups
-                            m_star = _max_nan_f32(
-                                m_star, sComb[md_base + (w * 2 + row_slot) * 32 + lane]
-                            )
+                    m_star = m_frag[0, row_slot]
+                    d_star = d_frag[0, row_slot]
                     has_mass = m_star != -Float32.inf
-                    d_star = Float32(0.0)
-                    for k in cutlass.range_constexpr(NCW):
-                        scales[k] = Float32(0.0)
-                        if Int32(k) < num_key_groups and has_mass:
-                            w = row_group + Int32(k) * num_row_groups
-                            m_k = sComb[md_base + (w * 2 + row_slot) * 32 + lane]
-                            if m_k != -Float32.inf:
-                                scales[k] = cute.math.exp2(
-                                    (m_k - m_star) * sm_scale_log2, fastmath=True
-                                )
-                            d_star += (
-                                scales[k]
-                                * sComb[
-                                    md_base
-                                    + self.comb_md_floats
-                                    + (w * 2 + row_slot) * 32
-                                    + lane
-                                ]
-                            )
                     inv_d = Float32(0.0)
                     if has_mass:
                         inv_d = cute.arch.rcp_approx(d_star)
@@ -1261,44 +1491,18 @@ class PagedDecodeKernel:
                             else mSinks[head]
                         )
                         positive_sink = Int32(sink == Float32.inf)
-                    part_base = Int64(0)
                     if const_expr(self.split_kv):
                         part_base = (
                             Int64(q_row) * Int64(mOPart.stride[0])
                             + Int64(head) * Int64(mOPart.stride[1])
                             + Int64(split_idx) * Int64(mOPart.stride[2])
                         ) * Int64(4)
-                    for mma_d in cutlass.range_constexpr(self.num_mma_d_vo):
-                        if Int32(mma_d) % num_key_groups == key_group:
-                            a0 = Float32(0.0)
-                            a1 = Float32(0.0)
-                            a2 = Float32(0.0)
-                            a3 = Float32(0.0)
-                            for k in cutlass.range_constexpr(NCW):
-                                if Int32(k) < num_key_groups:
-                                    w = row_group + Int32(k) * num_row_groups
-                                    base = w * o_words + (mma_d * 8) * 32 + lane
-                                    a0 += (
-                                        scales[k]
-                                        * sComb[base + (row_slot * 2 + 0) * 32]
-                                    )
-                                    a1 += (
-                                        scales[k]
-                                        * sComb[base + (row_slot * 2 + 1) * 32]
-                                    )
-                                    a2 += (
-                                        scales[k]
-                                        * sComb[base + (row_slot * 2 + 4) * 32]
-                                    )
-                                    a3 += (
-                                        scales[k]
-                                        * sComb[base + (row_slot * 2 + 5) * 32]
-                                    )
+                        for mma_d in cutlass.range_constexpr(self.num_mma_d_vo):
                             dim_low = mma_d * 16 + lane_pair_base
-                            o0 = a0 * inv_d
-                            o1 = a1 * inv_d
-                            o2 = a2 * inv_d
-                            o3 = a3 * inv_d
+                            o0 = o_frag[0, mma_d, row_slot * 2 + 0] * inv_d
+                            o1 = o_frag[0, mma_d, row_slot * 2 + 1] * inv_d
+                            o2 = o_frag[0, mma_d, row_slot * 2 + 4] * inv_d
+                            o3 = o_frag[0, mma_d, row_slot * 2 + 5] * inv_d
                             if positive_sink != Int32(0):
                                 o0, o1, o2, o3 = (
                                     Float32(0),
@@ -1306,29 +1510,22 @@ class PagedDecodeKernel:
                                     Float32(0),
                                     Float32(0),
                                 )
-                            if const_expr(self.split_kv):
-                                st_global_v2_f32(
-                                    get_ptr_as_int64(
-                                        mOPartBytes, part_base + Int64(dim_low * 4)
-                                    ),
-                                    o0,
-                                    o1,
-                                )
-                                st_global_v2_f32(
-                                    get_ptr_as_int64(
-                                        mOPartBytes,
-                                        part_base + Int64((dim_low + 8) * 4),
-                                    ),
-                                    o2,
-                                    o3,
-                                )
-                            else:
-                                mO[q_row, head, dim_low + 0] = o0.to(cutlass.BFloat16)
-                                mO[q_row, head, dim_low + 1] = o1.to(cutlass.BFloat16)
-                                mO[q_row, head, dim_low + 8] = o2.to(cutlass.BFloat16)
-                                mO[q_row, head, dim_low + 9] = o3.to(cutlass.BFloat16)
-                    if const_expr(self.split_kv):
-                        if lane_quad == Int32(0) and key_group == Int32(0):
+                            st_global_v2_f32(
+                                get_ptr_as_int64(
+                                    mOPartBytes, part_base + Int64(dim_low * 4)
+                                ),
+                                o0,
+                                o1,
+                            )
+                            st_global_v2_f32(
+                                get_ptr_as_int64(
+                                    mOPartBytes,
+                                    part_base + Int64((dim_low + 8) * 4),
+                                ),
+                                o2,
+                                o3,
+                            )
+                        if lane_quad == Int32(0):
                             lse = Float32(-Float32.inf)
                             if has_mass:
                                 lse = Float32(
@@ -1336,6 +1533,24 @@ class PagedDecodeKernel:
                                     + cute.math.log2(d_star, fastmath=True)
                                 )
                             mLsePart[q_row, head, split_idx] = lse
+                    else:
+                        for mma_d in cutlass.range_constexpr(self.num_mma_d_vo):
+                            dim_low = mma_d * 16 + lane_pair_base
+                            o0 = o_frag[0, mma_d, row_slot * 2 + 0] * inv_d
+                            o1 = o_frag[0, mma_d, row_slot * 2 + 1] * inv_d
+                            o2 = o_frag[0, mma_d, row_slot * 2 + 4] * inv_d
+                            o3 = o_frag[0, mma_d, row_slot * 2 + 5] * inv_d
+                            if positive_sink != Int32(0):
+                                o0, o1, o2, o3 = (
+                                    Float32(0),
+                                    Float32(0),
+                                    Float32(0),
+                                    Float32(0),
+                                )
+                            mO[q_row, head, dim_low + 0] = o0.to(cutlass.BFloat16)
+                            mO[q_row, head, dim_low + 1] = o1.to(cutlass.BFloat16)
+                            mO[q_row, head, dim_low + 8] = o2.to(cutlass.BFloat16)
+                            mO[q_row, head, dim_low + 9] = o3.to(cutlass.BFloat16)
 
 
 class PagedDecodeMergeKernel:

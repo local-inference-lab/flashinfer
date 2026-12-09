@@ -10,6 +10,7 @@ import torch
 
 from b12x._lib.compile_pool import CompileJob
 from b12x._lib.program_cache import program_cache
+from b12x._lib.compile_plan import load_programs
 from b12x.preparation import FrozenMapping, MemoryRequirements, Plan
 from ._impl import Caps, _bind, _materialize_layout
 from ._tuning import MtpFeedbackConfig, MtpFeedbackQuery, TUNING
@@ -230,6 +231,7 @@ def make_plan(caps, *, invocation, override):
         programs = compile_feedback(
             TUNING.encode_query(query), selection.config.to_dict(), device.ordinal
         )
+        load_programs(programs)
         return _MtpState(query, layout(selection.config), MappingProxyType(programs))
 
     return Plan(

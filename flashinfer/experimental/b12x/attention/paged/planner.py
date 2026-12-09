@@ -27,6 +27,12 @@ import torch
 from ._tuning import GqaConfig
 
 _FP8_KV_DTYPE = torch.float8_e4m3fn
+
+
+def _is_sm12x_capability(capability: tuple[int, int]) -> bool:
+    return capability in ((12, 0), (12, 1))
+
+
 _PAGED_EXTEND_FP8_CHUNK_TABLE_PAGES = (
     (1, 1),
     (2, 1),
@@ -270,12 +276,12 @@ def _laguna_page128_one_wave_chunk_budget(
         and int(head_dim_vo) == 128
         and int(page_size) == 128
         and int(batch) == 1
-        and tuple(torch.cuda.get_device_capability(device)) == (12, 0)
+        and _is_sm12x_capability(tuple(torch.cuda.get_device_capability(device)))
     ):
         return None
     # One work item launches one CTA per KV head.  Use the physical SM count,
     # not a model-specific constant, so the fixed graph ends exactly at one
-    # machine wave on every SM120 SKU.  Residency remains a separate capacity
+    # machine wave on every SM120/SM121 SKU.  Residency remains a separate capacity
     # limit; this policy deliberately targets one of the two resident waves.
     return decode_graph_max_chunks_per_request_budget(
         device=device,
@@ -427,7 +433,7 @@ def _is_laguna_fp8_gqa6_analytic_decode_graph(
         and int(page_size) == 128
         and 1 <= int(batch) <= 8
         and int(window_left) < 0
-        and tuple(torch.cuda.get_device_capability(device)) == (12, 0)
+        and _is_sm12x_capability(tuple(torch.cuda.get_device_capability(device)))
     )
 
 
@@ -458,7 +464,7 @@ def _is_laguna_fp8_gqa6_analytic_verify_graph(
         and 1 <= int(batch) <= 8
         and int(query_len) == 8
         and int(window_left) < 0
-        and tuple(torch.cuda.get_device_capability(device)) == (12, 0)
+        and _is_sm12x_capability(tuple(torch.cuda.get_device_capability(device)))
     )
 
 
@@ -487,7 +493,7 @@ def _is_laguna_fp8_gqa6_full_prefill_graph(
         and int(page_size) == 128
         and 1 <= int(batch) <= 8
         and int(window_left) < 0
-        and tuple(torch.cuda.get_device_capability(device)) == (12, 0)
+        and _is_sm12x_capability(tuple(torch.cuda.get_device_capability(device)))
     )
 
 

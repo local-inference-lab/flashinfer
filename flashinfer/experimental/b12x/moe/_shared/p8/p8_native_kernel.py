@@ -26,6 +26,7 @@ import torch
 from cutlass.base_dsl.compiler import OptLevel
 from cutlass.cute.runtime import make_ptr
 from safetensors import safe_open
+from b12x._lib.device_constants import allocate_constant, copy_to_device_constant
 from .launch import P8LaunchConfig
 from .plan import (
     P8ProgramSpec,
@@ -86,7 +87,11 @@ from b12x.moe.fused_moe._impl import (
     _e8m0_scale_to_w4a8_sfb_inplace,
     _launch_dynamic_topk_sum,
 )
-from b12x._lib.utils.device import current_cuda_stream, get_hardware_info
+from b12x._lib.utils.device import (
+    current_cuda_stream,
+    get_hardware_info,
+    get_visible_sm_count,
+)
 from b12x.moe._shared.p8.options import GLM53_SERVING_OPTIONS, P8RuntimeOptions
 
 _LOG = logging.getLogger(__name__)
@@ -402,8 +407,8 @@ def _build_arm(spec: P8ProgramSpec, key: tuple) -> _CompiledArm:
         fake_ptr_u8(),
         ptr(cutlass.Float16, 16),
         expert_rate_ptr=ptr(cutlass.Int32, 4, 4),
-        w13_expert_base_ptr=ptr(cutlass.Int32, 4, 4),
-        w2_expert_base_ptr=ptr(cutlass.Int32, 4, 4),
+        w13_expert_base_ptr=ptr(cutlass.Int64, 8, 8),
+        w2_expert_base_ptr=ptr(cutlass.Int64, 8, 8),
         final_output_ptr=ptr(cutlass.BFloat16, 16),
         # The compile spec is the JIT cache key and includes every specialized
         # field, especially stored rate, topology and epilogue dimensions. It
@@ -417,7 +422,7 @@ def _build_arm(spec: P8ProgramSpec, key: tuple) -> _CompiledArm:
             ("fc1_route_hoist", 1),
             ("tile_m", tile_m),
             ("rate_set", ",".join(spec.rate_set)),
-            ("expert_rate_tables", 3),
+            ("expert_rate_tables", 4),
             ("npk_k5_funnel", int(small_m and spec.rate_set == ("k5",))),
             ("fc2_carveout100_grid564", int(small_m)),
             ("fc2_k5_funnel", int(small_m and spec.rate_set == ("k5",))),
@@ -619,6 +624,7 @@ class P8NativeTPMoE:
         world_size: int = 4,
         tp4_parent_sha256: tuple[str, str] | None = None,
         options: P8RuntimeOptions | None = None,
+        external_stream_pool: torch.Tensor | None = None,
     ) -> None:
         options = GLM53_SERVING_OPTIONS if options is None else options
         if not isinstance(options, P8RuntimeOptions):
@@ -675,10 +681,13 @@ class P8NativeTPMoE:
         self.csf_inline_scales = options.csf_inline_scales
         self.tp_rank = int(tp_rank)
         self.world_size = int(world_size)
-        if self.world_size not in (2, 4) or self.tp_rank not in range(self.world_size):
+        if self.world_size not in (1, 2, 3, 4, 6) or self.tp_rank not in range(
+            self.world_size
+        ):
             raise ValueError(
-                f"P8 native supports TP2 and TP4 only; got world_size={self.world_size}, tp_rank={self.tp_rank}"
+                f"P8 native supports TP1, TP2, TP3, TP4, and TP6 only; got world_size={self.world_size}, tp_rank={self.tp_rank}"
             )
+        self.external_stream_pool = external_stream_pool is not None
         self.layer = int(layer)
         if self.layer < 0:
             raise ValueError(f"P8 native layer must be non-negative; got {self.layer}")
@@ -812,8 +821,10 @@ class P8NativeTPMoE:
                 PER_EXPERT_SCHEMA,
                 PER_EXPERT_SCHEMA_V2,
             }
-            if self.world_size == 2 and not full_coupled_schema:
-                raise RuntimeError("TP2 port only supports the full-coupled schema")
+            if self.world_size != 4 and not full_coupled_schema:
+                raise RuntimeError(
+                    f"TP{self.world_size} port only supports the full-coupled schema"
+                )
             if (
                 not (identity_schema or scale_component_schema or full_coupled_schema)
                 or any(
@@ -867,24 +878,16 @@ class P8NativeTPMoE:
                     "historical P8 sidecars cannot satisfy a v2 design pin"
                 )
             src_keys = set(src.keys())
+            if self.external_stream_pool and not per_expert_schema:
+                raise RuntimeError(
+                    "external_stream_pool requires per-expert rate sidecar"
+                )
             if per_expert_schema:
                 expert_rate_u8 = src.get_tensor("expert_rate_u8")
                 expert_slot_u16 = src.get_tensor("expert_slot_u16")
-                w13_banks = {
-                    name: src.get_tensor(f"w13_trellis_{name}")
-                    for name in declared_rate_set
-                    if f"w13_trellis_{name}" in src_keys
-                }
-                w2_banks = {
-                    name: src.get_tensor(f"w2_trellis_{name}")
-                    for name in declared_rate_set
-                    if f"w2_trellis_{name}" in src_keys
-                }
                 w13 = None
                 w2 = None
             else:
-                w13_banks = None
-                w2_banks = None
                 w13 = src.get_tensor("w13_trellis")
                 w2 = src.get_tensor("w2_trellis")
             w13_csf_raw = None
@@ -986,7 +989,7 @@ class P8NativeTPMoE:
                 scale_tensors["coupled_sign_draw_u8"] = src.get_tensor(
                     "coupled_sign_draw_u8"
                 )
-            if per_expert_schema:
+            if per_expert_schema and not self.external_stream_pool:
                 w13_banks = {
                     name: src.get_tensor(f"w13_trellis_{name}")
                     for name in declared_rate_set
@@ -1046,23 +1049,28 @@ class P8NativeTPMoE:
                     hidden // 16,
                     2 * RATE_TILE_U32[name],
                 )
-                w13_bank = w13_banks.get(name) if count else None
-                w2_bank = w2_banks.get(name) if count else None
-                if count and (
-                    w13_bank is None or tuple(w13_bank.shape) != expected_w13
-                ):
-                    raise RuntimeError(
-                        f"unexpected {name} W13 bank shape {None if w13_bank is None else tuple(w13_bank.shape)}"
-                    )
-                if count and (w2_bank is None or tuple(w2_bank.shape) != expected_w2):
-                    raise RuntimeError(
-                        f"unexpected {name} W2 bank shape {None if w2_bank is None else tuple(w2_bank.shape)}"
-                    )
-                if count == 0 and (
-                    f"w13_trellis_{name}" in src_keys
-                    or f"w2_trellis_{name}" in src_keys
-                ):
-                    raise RuntimeError(f"empty per-expert {name} bank carries tensors")
+                if not self.external_stream_pool:
+                    w13_bank = w13_banks.get(name) if count else None
+                    w2_bank = w2_banks.get(name) if count else None
+                    if count and (
+                        w13_bank is None or tuple(w13_bank.shape) != expected_w13
+                    ):
+                        raise RuntimeError(
+                            f"unexpected {name} W13 bank shape {None if w13_bank is None else tuple(w13_bank.shape)}"
+                        )
+                    if count and (
+                        w2_bank is None or tuple(w2_bank.shape) != expected_w2
+                    ):
+                        raise RuntimeError(
+                            f"unexpected {name} W2 bank shape {None if w2_bank is None else tuple(w2_bank.shape)}"
+                        )
+                    if count == 0 and (
+                        f"w13_trellis_{name}" in src_keys
+                        or f"w2_trellis_{name}" in src_keys
+                    ):
+                        raise RuntimeError(
+                            f"empty per-expert {name} bank carries tensors"
+                        )
             self.per_expert_rates = True
             self.rate_set = declared_rate_set
         else:
@@ -1171,7 +1179,33 @@ class P8NativeTPMoE:
         # second ~0.9 GiB of unread dummy weights per layer and TP rank.  The
         # kernel reads the procedural stream through the uint32 pointers below;
         # it never dereferences the descriptor carrier values.
-        if self.per_expert_rates:
+        if self.external_stream_pool:
+            if not self.per_expert_rates:
+                raise RuntimeError(
+                    "external_stream_pool requires per-expert rate sidecar"
+                )
+            self.w13_stream = self._validate_external_stream_pool(external_stream_pool)
+            self.w2_stream = self.w13_stream
+            self.expert_rate = copy_to_device_constant(
+                expert_rate_u8.detach().to(dtype=torch.int32), self.device
+            )
+            # Dynamic 16-byte-aligned 64-bit uint32-word offset tables (multiples
+            # of 4 uint32 words, required by 16-byte cp.async.cg loads) updated
+            # in-place by the caller before each inference launch against the
+            # external pool. ``w13_expert_base`` aliases ``w13_expert_base_upload``
+            # as a (2, E) view ([0, e] = gate, [1, e] = up) so writes through
+            # either handle stay coherent; zero init permits safe autotune/warmup
+            # launches against the bound pool prior to dynamic page-in.
+            self.w13_expert_base_upload = torch.zeros(
+                (2 * experts,), dtype=torch.int64, device=self.device
+            )
+            self.w13_expert_base = self.w13_expert_base_upload.view(
+                experts, 2
+            ).transpose(0, 1)
+            self.w2_expert_base = torch.zeros(
+                (experts,), dtype=torch.int64, device=self.device
+            )
+        elif self.per_expert_rates:
             w13_cpu, w2_cpu, rates_cpu, w13_base_cpu, w2_base_cpu = (
                 pack_per_expert_streams_cpu(
                     w13_banks,
@@ -1185,11 +1219,11 @@ class P8NativeTPMoE:
             )
             self.w13_stream = w13_cpu.to(device=self.device).reshape(-1).contiguous()
             self.w2_stream = w2_cpu.to(device=self.device).reshape(-1).contiguous()
-            self.expert_rate = rates_cpu.to(self.device)
-            self.w13_expert_base = w13_base_cpu.to(self.device)
-            self.w2_expert_base = w2_base_cpu.to(self.device)
-            self.w13_expert_base_upload = (
-                self.w13_expert_base.transpose(0, 1).reshape(-1).contiguous()
+            self.expert_rate = copy_to_device_constant(rates_cpu, self.device)
+            self.w13_expert_base = copy_to_device_constant(w13_base_cpu, self.device)
+            self.w2_expert_base = copy_to_device_constant(w2_base_cpu, self.device)
+            self.w13_expert_base_upload = copy_to_device_constant(
+                w13_base_cpu.transpose(0, 1).reshape(-1), self.device
             )
         else:
             w13_stream_storage = w13.to(device=self.device).contiguous()
@@ -1197,29 +1231,26 @@ class P8NativeTPMoE:
             self.w13_stream = w13_stream_storage.view(torch.int32).reshape(-1)
             self.w2_stream = w2_stream_storage.view(torch.int32).reshape(-1)
             uniform_name = f"k{self.trellis_bits}"
-            self.expert_rate = torch.full(
+            self.expert_rate = allocate_constant(
                 (experts,),
-                RATE_CODE[uniform_name],
                 dtype=torch.int32,
                 device=self.device,
-            )
+            ).fill_(RATE_CODE[uniform_name])
             uniform_tile = RATE_TILE_U32[uniform_name]
             w13_half_expert = (hidden // 16) * (intermediate // 16) * uniform_tile
             w13_half = experts * w13_half_expert
-            self.w13_expert_base = torch.empty(
-                (2, experts), dtype=torch.int32, device=self.device
+            w13_base_cpu = torch.empty((2, experts), dtype=torch.int64)
+            w13_base_cpu[0] = torch.arange(experts, dtype=torch.int64) * w13_half_expert
+            w13_base_cpu[1] = w13_base_cpu[0] + w13_half
+            self.w13_expert_base = copy_to_device_constant(w13_base_cpu, self.device)
+            self.w13_expert_base_upload = copy_to_device_constant(
+                w13_base_cpu.transpose(0, 1).reshape(-1), self.device
             )
-            self.w13_expert_base[0] = (
-                torch.arange(experts, device=self.device, dtype=torch.int32)
-                * w13_half_expert
+            self.w2_expert_base = copy_to_device_constant(
+                torch.arange(experts, dtype=torch.int64)
+                * ((intermediate // 16) * (hidden // 16) * uniform_tile),
+                self.device,
             )
-            self.w13_expert_base[1] = self.w13_expert_base[0] + w13_half
-            self.w13_expert_base_upload = (
-                self.w13_expert_base.transpose(0, 1).reshape(-1).contiguous()
-            )
-            self.w2_expert_base = torch.arange(
-                experts, device=self.device, dtype=torch.int32
-            ) * ((intermediate // 16) * (hidden // 16) * uniform_tile)
         if self.csf_inline_scales:
             assert w13_csf_raw is not None and w2_csf_raw is not None
             self.w13_csf_payload = pack_row_base_csf_to_block_payload(
@@ -1279,30 +1310,27 @@ class P8NativeTPMoE:
         # the PACKED row length, which is bits/8 bytes per weight: hidden // 2
         # only at K4.  Deriving it from the stored rate keeps K4 byte-identical
         # while letting K3 and K5 describe their own shorter or longer rows.
-        w13_row_bytes = self.w13_stream.numel() * 4 // (experts * 2 * intermediate)
-        w2_row_bytes = self.w2_stream.numel() * 4 // (experts * hidden)
-        w13_dummy_bytes = experts * 2 * intermediate * w13_row_bytes
-        w2_dummy_bytes = experts * hidden * w2_row_bytes
-        self.w13_dummy = (
-            self.w13_stream.view(torch.uint8)
-            .reshape(-1)[:w13_dummy_bytes]
-            .reshape(experts, 2 * intermediate, w13_row_bytes)
+        self.w13_dummy, self.w2_dummy = self._build_dummy_descriptors(
+            self.w13_stream, self.w2_stream
         )
-        self.w2_dummy = (
-            self.w2_stream.view(torch.uint8)
-            .reshape(-1)[:w2_dummy_bytes]
-            .reshape(experts, hidden, w2_row_bytes)
-        )
-        self.sentinel = torch.zeros(1, dtype=torch.uint8, device=self.device)
+        self.sentinel = allocate_constant(
+            (1,), dtype=torch.uint8, device=self.device
+        ).zero_()
         # NPK never dereferences the LUT pointer; one zero byte stands in for it.
-        self.zero_lut = torch.zeros(1, dtype=torch.uint8, device=self.device)
-        self.zero_rotation = torch.zeros(1, dtype=torch.float16, device=self.device)
+        self.zero_lut = allocate_constant(
+            (1,), dtype=torch.uint8, device=self.device
+        ).zero_()
+        self.zero_rotation = allocate_constant(
+            (1,), dtype=torch.float16, device=self.device
+        ).zero_()
         self.scale_component_packed = (
-            self.scale_component.packed.to(device=self.device)
+            copy_to_device_constant(self.scale_component.packed, self.device)
             if self.scale_component is not None
             else self.zero_rotation
         )
-        self.ones = torch.ones(experts, dtype=torch.float32, device=self.device)
+        self.ones = allocate_constant(
+            (experts,), dtype=torch.float32, device=self.device
+        ).fill_(1.0)
         if (
             self.small_m_scheduler
             or self.full_coupled
@@ -1352,6 +1380,91 @@ class P8NativeTPMoE:
         )
         # The compile job that declares every program a call launches.
         self.program_declaration = (P8_PROGRAM_FACTORY, self.program_spec)
+
+    def _validate_external_stream_pool(
+        self, external_stream_pool: torch.Tensor
+    ) -> torch.Tensor:
+        if (
+            not isinstance(external_stream_pool, torch.Tensor)
+            or external_stream_pool.device != self.device
+            or not external_stream_pool.is_contiguous()
+            or external_stream_pool.data_ptr() % 16 != 0
+            or external_stream_pool.nbytes % 16 != 0
+        ):
+            raise ValueError(
+                "external_stream_pool must be a contiguous 16-byte-aligned "
+                "tensor on device with byte size divisible by 16"
+            )
+        return external_stream_pool.view(torch.uint8).reshape(-1).view(torch.int32)
+
+    def _build_dummy_descriptors(
+        self, w13_stream: torch.Tensor, w2_stream: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        experts, hidden, intermediate = self.experts, self.hidden, self.intermediate
+        w13_bytes = w13_stream.numel() * 4
+        w2_bytes = w2_stream.numel() * 4
+        if self.external_stream_pool:
+            # Zero-initialized base tables read from offset 0 during warmup/autotune
+            # prior to dynamic page-in, so the bound pool must fit at least one
+            # max-rate expert slab for both W13 (gate/up) and W2.
+            min_expert_bytes = (
+                (hidden // 16) * (intermediate // 16) * max_tile_u32(self.rate_set) * 4
+            )
+            if w13_bytes < min_expert_bytes or w2_bytes < min_expert_bytes:
+                raise ValueError(
+                    f"P8 external stream pool too small for a single max-rate expert "
+                    f"slab: need >= {min_expert_bytes} bytes, have "
+                    f"({w13_bytes}, {w2_bytes})"
+                )
+            w13_row_bytes = 16
+            w2_row_bytes = 16
+        else:
+            w13_row_bytes = w13_bytes // (experts * 2 * intermediate)
+            w2_row_bytes = w2_bytes // (experts * hidden)
+        w13_dummy_bytes = experts * 2 * intermediate * w13_row_bytes
+        w2_dummy_bytes = experts * hidden * w2_row_bytes
+        if w13_dummy_bytes > w13_bytes or w2_dummy_bytes > w2_bytes:
+            raise ValueError(
+                f"P8 stream pool too small for dummy descriptors: need "
+                f"({w13_dummy_bytes}, {w2_dummy_bytes}) bytes, have "
+                f"({w13_bytes}, {w2_bytes})"
+            )
+        w13_dummy = (
+            w13_stream.view(torch.uint8)
+            .reshape(-1)[:w13_dummy_bytes]
+            .reshape(experts, 2 * intermediate, w13_row_bytes)
+        )
+        w2_dummy = (
+            w2_stream.view(torch.uint8)
+            .reshape(-1)[:w2_dummy_bytes]
+            .reshape(experts, hidden, w2_row_bytes)
+        )
+        return w13_dummy, w2_dummy
+
+    def bind_external_stream_pool(self, external_stream_pool: torch.Tensor) -> None:
+        """Atomically rebind external trellis stream storage (e.g., DEVICE_POOL) before attachment.
+
+        Resets ``w13_expert_base_upload`` (aliased by ``w13_expert_base``) and
+        ``w2_expert_base`` in-place to zero after validation succeeds so stale
+        offsets from a previous pool cannot survive a rebind. Callers then update
+        these tables in-place with 16-byte-aligned 64-bit uint32-word offsets
+        (multiples of 4 uint32 words; required by 16-byte cp.async.cg loads)
+        into the bound pool before launching inference.
+        """
+        if not self.external_stream_pool:
+            raise RuntimeError(
+                "bind_external_stream_pool requires an external_stream_pool P8 runtime"
+            )
+        stream = self._validate_external_stream_pool(external_stream_pool)
+        w13_dummy, w2_dummy = self._build_dummy_descriptors(stream, stream)
+        self.w13_stream = stream
+        self.w2_stream = stream
+        self.w13_dummy = w13_dummy
+        self.w2_dummy = w2_dummy
+        # Restore zero-init warmup safety asynchronously without replacing
+        # tensor handles or breaking the w13_expert_base alias.
+        self.w13_expert_base_upload.zero_()
+        self.w2_expert_base.zero_()
 
     def launch_spec(self, config: P8LaunchConfig | None = None) -> P8ProgramSpec:
         """The program spec of one launch configuration."""
@@ -1672,19 +1785,20 @@ class P8NativeTPMoE:
             config=0 if config is None else config.mac,
             policy=self.grid_policy,
             pin=self.mac_override,
+            max_clusters=get_visible_sm_count(self.device),
         )
-        for _tbl_name, _tbl in (
-            ("expert_rate", self.expert_rate),
-            ("w13_expert_base_upload", self.w13_expert_base_upload),
-            ("w2_expert_base", self.w2_expert_base),
+        for _tbl_name, _tbl, _expected_dtype in (
+            ("expert_rate", self.expert_rate, torch.int32),
+            ("w13_expert_base_upload", self.w13_expert_base_upload, torch.int64),
+            ("w2_expert_base", self.w2_expert_base, torch.int64),
         ):
             if (
-                _tbl.dtype != torch.int32
+                _tbl.dtype != _expected_dtype
                 or _tbl.device != self.device
                 or not _tbl.is_contiguous()
             ):
                 raise RuntimeError(
-                    f"P8 native launch requires contiguous int32 {_tbl_name} on "
+                    f"P8 native launch requires contiguous {_expected_dtype} {_tbl_name} on "
                     f"{self.device}; got {_tbl.dtype} on {_tbl.device}"
                 )
         arm.compiled(
@@ -1748,8 +1862,8 @@ class P8NativeTPMoE:
             _gptr(cutlass.Uint8, self.zero_lut),
             _gptr(cutlass.Float16, self.scale_component_packed),
             expert_rate_ptr=_gptr(cutlass.Int32, self.expert_rate, 4),
-            w13_expert_base_ptr=_gptr(cutlass.Int32, self.w13_expert_base_upload, 4),
-            w2_expert_base_ptr=_gptr(cutlass.Int32, self.w2_expert_base, 4),
+            w13_expert_base_ptr=_gptr(cutlass.Int64, self.w13_expert_base_upload, 8),
+            w2_expert_base_ptr=_gptr(cutlass.Int64, self.w2_expert_base, 8),
             final_output_ptr=_gptr(cutlass.BFloat16, output),
         )
         if self.deterministic_output:

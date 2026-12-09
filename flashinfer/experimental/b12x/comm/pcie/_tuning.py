@@ -37,14 +37,14 @@ SURFACES = {
     "PCIeTwoShotBF16.all_gather": (2, 3, 4, 6, 8, 10),
     "TwoShotReduceScatter.reduce_scatter_fp8": (2, 4, 8),
     "TwoShotReduceScatter.all_gather_fp8": (2, 4, 8),
-    "DcpAllToAll.lse_reduce_scatter": (2, 4, 8, 9, 10, 12, 16),
+    "DcpAllToAll.lse_reduce_scatter": (2, 3, 4, 8, 9, 10, 12, 16),
     "DcpAllToAll.all_gather_varlen": (2, 4),
-    "DcpAllToAll.all_gather_heads": (2, 4, 8, 9, 10, 12, 16),
+    "DcpAllToAll.all_gather_heads": (2, 3, 4, 8, 9, 10, 12, 16),
     "DcpAllToAll.all_gather_pair": (2, 4, 8, 16),
     "DcpAllToAll.all_gather_pair_kimi_topk": (2, 4, 8, 16),
     "DcpAllToAll.kimi_topk16": (2, 4, 8, 16),
-    "DcpAllToAllPool.lse_reduce_scatter": (2, 4, 8, 9, 10, 12, 16),
-    "DcpAllToAllPool.all_gather_heads": (2, 4, 8, 9, 10, 12, 16),
+    "DcpAllToAllPool.lse_reduce_scatter": (2, 3, 4, 8, 9, 10, 12, 16),
+    "DcpAllToAllPool.all_gather_heads": (2, 3, 4, 8, 9, 10, 12, 16),
     "DcpAllToAllPool.all_gather_pair": (2, 4, 8, 16),
     "DcpAllToAllPool.all_gather_pair_kimi_topk": (2, 4, 8, 16),
     "DcpAllToAllPool.kimi_topk16": (2, 4, 8, 16),
@@ -103,8 +103,7 @@ def _validate_query(query: PcieQuery, device) -> None:
             dma = query.call.get("cross_island_dma", False)
             cross_push = query.call.get("cross_island_push", False)
             if any(
-                type(value) is not bool
-                for value in (push, scattered, dma, cross_push)
+                type(value) is not bool for value in (push, scattered, dma, cross_push)
             ):
                 raise TypeError("island protocol choices must be booleans")
             if dma and not (push and scattered):

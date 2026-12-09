@@ -70,6 +70,7 @@ class B12XCompressedSparseMLAScratchCaps:
     shared_width_capacity: bool | None = field(default=None, repr=False)
     use_cuda_graph: bool = False
     compute_mode: Literal["auto", "bf16"] = "auto"
+    fused_mxfp8_wo: bool = False
 
     def __post_init__(self) -> None:
         device = torch.device(self.device)
@@ -165,6 +166,21 @@ class B12XCompressedSparseMLAScratchCaps:
         object.__setattr__(self, "swa_page_size", swa_page_size)
         object.__setattr__(self, "indexed_page_size", indexed_page_size)
         object.__setattr__(self, "use_cuda_graph", bool(self.use_cuda_graph))
+        object.__setattr__(self, "fused_mxfp8_wo", bool(self.fused_mxfp8_wo))
+        if self.fused_mxfp8_wo:
+            if self.mode not in ("extend", "verify", "draft_extend"):
+                raise ValueError(
+                    "fused_mxfp8_wo requires single-pass prefill mode ('extend', 'verify', or 'draft_extend')"
+                )
+            if self.v_head_dim != COMPRESSED_SPARSE_MLA_HEAD_DIM:
+                raise ValueError(
+                    f"fused_mxfp8_wo requires v_head_dim == {COMPRESSED_SPARSE_MLA_HEAD_DIM}, "
+                    f"got {self.v_head_dim}"
+                )
+            if self.num_q_heads % 8 != 0:
+                raise ValueError(
+                    f"fused_mxfp8_wo requires num_q_heads divisible by 8, got {self.num_q_heads}"
+                )
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -207,6 +223,7 @@ class B12XCompressedSparseMLAScratch:
     execution_config: object | None = None
     fixed_capacity: bool = True
     use_cuda_graph: bool = False
+    fused_mxfp8_wo: bool = False
     tmp_output: torch.Tensor | None = None
     tmp_lse: torch.Tensor | None = None
     output_buffer: torch.Tensor | None = None
@@ -303,18 +320,22 @@ def _compressed_sparse_mla_scratch_layout(
 
     cursor = 0
     cursor = align_up(cursor, SCRATCH_ALIGN_BYTES)
-    tmp_output_offset_bytes = cursor
-    cursor += (
-        max_q_chunks
-        * int(caps.num_q_heads)
-        * int(caps.v_head_dim)
-        * dtype_nbytes(caps.dtype)
-    )
-    cursor = align_up(cursor, SCRATCH_ALIGN_BYTES)
+    if caps.fused_mxfp8_wo:
+        tmp_output_offset_bytes = 0
+        tmp_lse_offset_bytes = 0
+    else:
+        tmp_output_offset_bytes = cursor
+        cursor += (
+            max_q_chunks
+            * int(caps.num_q_heads)
+            * int(caps.v_head_dim)
+            * dtype_nbytes(caps.dtype)
+        )
+        cursor = align_up(cursor, SCRATCH_ALIGN_BYTES)
 
-    tmp_lse_offset_bytes = cursor
-    cursor += max_q_chunks * int(caps.num_q_heads) * dtype_nbytes(torch.float32)
-    cursor = align_up(cursor, SCRATCH_ALIGN_BYTES)
+        tmp_lse_offset_bytes = cursor
+        cursor += max_q_chunks * int(caps.num_q_heads) * dtype_nbytes(torch.float32)
+        cursor = align_up(cursor, SCRATCH_ALIGN_BYTES)
 
     final_lse_offset_bytes = cursor
     cursor += max_total_q * int(caps.num_q_heads) * dtype_nbytes(torch.float32)
@@ -423,29 +444,35 @@ def _materialize_compressed_sparse_mla_scratch(
     execution_config: object | None,
 ) -> B12XCompressedSparseMLAScratch:
     max_total_q = max(int(caps.max_q_rows), 1)
-    tmp_output, _ = materialize_scratch_strided_view(
-        scratch_storage,
-        offset_bytes=layout.tmp_output_offset_bytes,
-        shape=(
-            max_total_q,
-            int(caps.num_q_heads),
-            int(caps.max_chunks_per_row),
-            int(caps.v_head_dim),
-        ),
-        stride=_split_tmp_output_stride(
-            max_total_q=max_total_q,
-            num_q_heads=int(caps.num_q_heads),
-            max_chunks_per_row=int(caps.max_chunks_per_row),
-            v_head_dim=int(caps.v_head_dim),
-        ),
-        dtype=caps.dtype,
-    )
-    tmp_lse, _ = materialize_scratch_view(
-        scratch_storage,
-        offset_bytes=layout.tmp_lse_offset_bytes,
-        shape=(max_total_q, int(caps.num_q_heads), int(caps.max_chunks_per_row)),
-        dtype=torch.float32,
-    )
+    if caps.fused_mxfp8_wo:
+        tmp_output = None
+        tmp_lse = None
+        output_buffer = None
+    else:
+        tmp_output, _ = materialize_scratch_strided_view(
+            scratch_storage,
+            offset_bytes=layout.tmp_output_offset_bytes,
+            shape=(
+                max_total_q,
+                int(caps.num_q_heads),
+                int(caps.max_chunks_per_row),
+                int(caps.v_head_dim),
+            ),
+            stride=_split_tmp_output_stride(
+                max_total_q=max_total_q,
+                num_q_heads=int(caps.num_q_heads),
+                max_chunks_per_row=int(caps.max_chunks_per_row),
+                v_head_dim=int(caps.v_head_dim),
+            ),
+            dtype=caps.dtype,
+        )
+        tmp_lse, _ = materialize_scratch_view(
+            scratch_storage,
+            offset_bytes=layout.tmp_lse_offset_bytes,
+            shape=(max_total_q, int(caps.num_q_heads), int(caps.max_chunks_per_row)),
+            dtype=torch.float32,
+        )
+        output_buffer = _split_output_buffer_from_tmp(tmp_output)
     final_lse, _ = materialize_scratch_view(
         scratch_storage,
         offset_bytes=layout.final_lse_offset_bytes,
@@ -500,9 +527,10 @@ def _materialize_compressed_sparse_mla_scratch(
         layout=caps.layout,
         mode=caps.mode,
         use_cuda_graph=caps.use_cuda_graph,
+        fused_mxfp8_wo=caps.fused_mxfp8_wo,
         tmp_output=tmp_output,
         tmp_lse=tmp_lse,
-        output_buffer=_split_output_buffer_from_tmp(tmp_output),
+        output_buffer=output_buffer,
         final_lse=final_lse,
         kv_chunk_size_ptr=kv_chunk_size_ptr,
         num_chunks_ptr=num_chunks_ptr,

@@ -2,9 +2,13 @@
 
 - ``paged``: paged-KV self-attention (decode + extend, FP8 KV, MSA
   block-sparse variant) with on-device graph-replay metadata staging.
-- ``paged_decode``: warp-specialized split-KV paged decode/verify (192/128 or
-  128/128 heads, FP8 KV, sinks, windows, non-causal, ragged verify).
-- ``paged_kv_write``: prepared BF16/FP8 cache writes with independent head dimensions.
+- ``paged_decode``: warp-specialized split-KV paged decode/verify (256/256,
+  192/128, 128/128 or 64/64 heads; BF16, FP8, or NVFP4 4-or-6 MAE K KV; sinks,
+  windows, non-causal, ragged verify).
+- ``paged_kv_write``: prepared BF16/FP8/NVFP4 cache writes with independent head dimensions.
+- ``paged_nvfp4``: SM120 FP8-MMA chunked prefill attention over paged block-16
+  NVFP4 (4-or-6 MAE K, max/6 V) caches (KV writes and decode/verify live in
+  ``paged_kv_write`` and ``paged_decode``).
 - ``dense_mla``: dense compressed-cache MLA with strided physical records and
   optional causal sliding-window masking.
 - ``sparse_mla``: top-k-selected MLA, including strided physical records.
@@ -26,6 +30,7 @@ _OP_MODULES = (
     "paged",
     "paged_decode",
     "paged_kv_write",
+    "paged_nvfp4",
     "dense_mla",
     "sparse_mla",
     "compressed_sparse_mla",

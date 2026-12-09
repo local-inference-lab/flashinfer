@@ -54,6 +54,8 @@ from .pcie_twoshot import TWOSHOT_REQUIRED_SMS
 from ._allreduce_policy import (
     BF16_TWOSHOT_MIN_BYTES,
     BF16_TWOSHOT_MAX_BYTES,
+    BF16_TWOSHOT_TP3_MAX_BYTES,
+    tp3_bf16_uses_twoshot,
     tp4_bf16_transport,
 )
 
@@ -287,7 +289,13 @@ class PCIeAllReduce:
             ):
                 # Native rows contain one 16-byte pack; tensor dimensions need
                 # not match the transport geometry. Each rank owns complete packs.
-                capacity = int(max_size)
+                # Cap TP3 lazy IPC slab sizing at BF16_TWOSHOT_TP3_MAX_BYTES (4 MiB)
+                # so default 8 MiB channels never over-allocate peer VRAM.
+                capacity = (
+                    min(int(max_size), BF16_TWOSHOT_TP3_MAX_BYTES)
+                    if world_size == 3
+                    else int(max_size)
+                )
                 bf16_twoshot = PCIeTwoShotBF16.from_exchange_group(
                     exchange_group=exchange_group,
                     device=device,
@@ -490,33 +498,43 @@ class PCIeAllReduce:
 
     def _use_bf16_twoshot(self, inp: torch.Tensor, out: Optional[torch.Tensor]) -> bool:
         target = self._bf16_twoshot
-        if (
-            self.world_size != 4
-            or target is None
-            or not BF16_TWOSHOT_MIN_BYTES
-            <= inp.numel() * inp.element_size()
-            <= min(self.max_size, BF16_TWOSHOT_MAX_BYTES)
-            or not target.accepts(inp)
-        ):
+        if target is None:
             return False
-        payload_ready = (
-            self._runtime._sentinel_supported and self._runtime._transport_policy[3]
-        )
-        if (
-            tp4_bf16_transport(
-                inp.numel() * inp.element_size(),
-                payload_ready=payload_ready,
-                twoshot_available=True,
+        nbytes = inp.numel() * inp.element_size()
+        if self.world_size == 4:
+            if nbytes < BF16_TWOSHOT_MIN_BYTES or nbytes > min(
+                self.max_size, BF16_TWOSHOT_MAX_BYTES
+            ):
+                return False
+        elif self.world_size == 3:
+            if not tp3_bf16_uses_twoshot(
+                nbytes, max_size=getattr(self._runtime, "max_size", None)
+            ):
+                return False
+        else:
+            return False
+        if not target.accepts(inp):
+            return False
+        if self.world_size == 4:
+            payload_ready = (
+                self._runtime._sentinel_supported and self._runtime._transport_policy[3]
             )
-            != "twoshot"
-        ):
-            return False
+            if (
+                tp4_bf16_transport(
+                    nbytes,
+                    payload_ready=payload_ready,
+                    twoshot_available=True,
+                )
+                != "twoshot"
+            ):
+                return False
         if out is None:
             return True
         if not target.accepts(out) or inp.shape != out.shape:
             return False
         source_begin, output_begin = inp.data_ptr(), out.data_ptr()
-        nbytes = inp.numel() * inp.element_size()
+        if self.world_size == 3 and source_begin == output_begin:
+            return True
         return (
             source_begin + nbytes <= output_begin
             or output_begin + nbytes <= source_begin

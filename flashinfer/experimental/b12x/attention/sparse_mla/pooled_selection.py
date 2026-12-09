@@ -8,6 +8,7 @@ import torch
 import triton
 import triton.language as tl
 
+from b12x._lib.compile_plan import load_programs
 from b12x._lib.compile_pool import CompileJob
 from b12x._lib.program_cache import program_cache
 from b12x.preparation import FrozenMapping, MemoryRequirements, Plan
@@ -357,6 +358,11 @@ def plan_pooled_selection(
         pool_topk=pool_topk,
     )
     payload = TUNING.encode_query(query)
+    def _materialize(_selection, detected) -> _PooledSelectionState:
+        program = compile_pooled_selection(payload, detected.ordinal)
+        load_programs(program)
+        return _PooledSelectionState(query, program)
+
     return Plan(
         contract=TUNING,
         query=query,
@@ -370,9 +376,7 @@ def plan_pooled_selection(
             ),
         ),
         _memory_requirements=lambda config, detected: MemoryRequirements(),
-        _materialize=lambda selection, detected: _PooledSelectionState(
-            query, compile_pooled_selection(payload, detected.ordinal)
-        ),
+        _materialize=_materialize,
         _device=device,
     )
 

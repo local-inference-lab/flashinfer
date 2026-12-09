@@ -1430,11 +1430,10 @@ def _materialize_indexer_paged_scratch(
             shape=(int(layout.fused_state_words),),
             dtype=torch.int32,
         )
-        # One-time initialization at workspace bind/materialization.  Both fused
-        # merge strategies restore their cross-launch counters before returning,
-        # so serving graph replays do not need to capture a state memset.
-        if initialize:
-            fused_merge_state.zero_()
+        # Shared scratch arenas are overwritten by other operators between
+        # indexer calls, and capture-time binds pass initialize=False on
+        # uninitialized scratch. Let run_fused_paged_indexer zero state_need on
+        # each launch instead of assuming bind-time zeros survive.
     else:
         fused_pack_values = None
         fused_pack_indices = None
@@ -1563,7 +1562,7 @@ def _materialize_indexer_paged_scratch(
         fused_indexer_pack_values=fused_pack_values,
         fused_indexer_pack_indices=fused_pack_indices,
         fused_indexer_merge_state=fused_merge_state,
-        fused_indexer_merge_state_preinitialized=fused_merge_state is not None,
+        fused_indexer_merge_state_preinitialized=False,
         msa_page_scores=msa_page_scores,
         msa_block_scores=msa_block_scores,
         msa_q2k_indices=msa_q2k_indices,

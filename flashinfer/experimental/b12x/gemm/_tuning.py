@@ -539,9 +539,7 @@ def validate_config(query, config, device):
             "programmatic MXFP8 launch requires unswapped BK128 TMA and FP32 split-K partials"
         )
     if config.evict_first and (
-        config.load_path != "tma"
-        or config.swap_ab
-        or query.max_rows > config.tile_m
+        config.load_path != "tma" or config.swap_ab or query.max_rows > config.tile_m
     ):
         raise ValueError(
             "evict-first launch requires unswapped TMA with max_rows <= tile_m"
@@ -706,7 +704,14 @@ def default_config(query, device):
         target_occupancy=occupancy,
         programmatic_serialization=False,
         evict_first=(
-            p.sm_count <= 64
+            (
+                p.sm_count <= 64
+                or (
+                    query.recipe == "nvfp4"
+                    and query.out_features >= 32768
+                    and 48 <= query.max_rows <= 128
+                )
+            )
             and not query.rhs_prefetch_ready
             and query.max_rows <= p.mma_tiler_mn[0]
             and p.load_path == "tma"
@@ -741,6 +746,14 @@ def _parameters(query, device):
     def bounded_row_padding(p):
         row_tile = p["tile_n"] if p["swap_ab"] else p["tile_m"]
         if query.recipe == "nvfp4":
+            if (
+                query.out_features >= 32768
+                and 48 <= query.max_rows <= 128
+                and not p["swap_ab"]
+                and p["tile_m"] == 128
+                and p["tile_n"] == 64
+            ):
+                return True
             return row_tile < 128 or query.max_rows >= 64 or query.in_features <= 512
         if query.recipe in ("mxfp8", "block_fp8", "tensor_fp8"):
             return row_tile < 128 or query.max_rows >= 64 or p["tile_k"] == 64
@@ -825,7 +838,7 @@ TUNING = TuningContract(
     default_config=default_config,
     validate_query=_validate_query,
     validate_config=validate_config,
-    candidate_contract_version=38,
+    candidate_contract_version=39,
     knobs=(
         Knob(name="backend", values=("cutedsl",), binding=ParameterBinding.COMPILE),
         Knob(name="tile_m", values=(16, 32, 64, 128), binding=ParameterBinding.COMPILE),

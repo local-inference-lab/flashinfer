@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 import torch
 import triton
 
+from b12x._lib.compile_plan import load_programs
 from b12x._lib.compile_pool import CompileJob
 from b12x._lib.program_cache import program_cache
 from b12x.preparation import FrozenMapping, MemoryRequirements, Plan
@@ -603,6 +604,7 @@ def plan(
         programs = compile_decode(
             query.to_dict(), TUNING.encode_config(config), device.ordinal
         )
+        load_programs(programs)
         return _GdnState(query, _scratch_layout(caps, config=config), **programs)
 
     return Plan(

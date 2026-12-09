@@ -7,6 +7,7 @@ import cutlass.cute as cute
 import torch
 from cutlass.cute.runtime import from_dlpack
 
+from b12x._lib.device_constants import allocate_constant
 from b12x._lib.scratch import ScratchBufferSpec
 
 LAUNCH_ONLY_FIELDS = frozenset(("max_batch", "max_total_q", "sm_count", "max_splits"))
@@ -124,8 +125,12 @@ def make_dummy_part(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Minimal FP32 partial-buffer stand-ins used when split_kv is disabled."""
     return (
-        torch.zeros((1, num_q_heads, 1, head_dim), dtype=torch.float32, device=device),
-        torch.zeros((1, num_q_heads, 1), dtype=torch.float32, device=device),
+        allocate_constant(
+            (1, num_q_heads, 1, head_dim), dtype=torch.float32, device=device
+        ).zero_(),
+        allocate_constant(
+            (1, num_q_heads, 1), dtype=torch.float32, device=device
+        ).zero_(),
     )
 
 

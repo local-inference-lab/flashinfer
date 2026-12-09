@@ -203,12 +203,26 @@ def test_dsmem_helper_and_tc_gemv_auto_occupancy_gating(
     monkeypatch.delenv("B12X_SM120_DSMEM_SPLIT", raising=False)
     monkeypatch.delenv("B12X_TC_GEMV_DSMEM_SPLIT", raising=False)
 
-    # Default is False on SM120 unless default=True; SM121 defaults on for auto cluster sizes (2, 4)
+    # Both SM120 and SM121 default on for auto cluster sizes (2, 4) and off for 8.
+    assert (
+        sm120_dsmem_split_enabled(0, num_splits=2, env_var="B12X_TC_GEMV_DSMEM_SPLIT")
+        is True
+    )
+    assert (
+        sm120_dsmem_split_enabled(0, num_splits=4, env_var="B12X_TC_GEMV_DSMEM_SPLIT")
+        is True
+    )
+    assert (
+        sm120_dsmem_split_enabled(0, num_splits=8, env_var="B12X_TC_GEMV_DSMEM_SPLIT")
+        is False
+    )
+    assert sm120_dsmem_split_enabled(0, num_splits=8, default=True) is True
+    monkeypatch.setenv("B12X_TC_GEMV_DSMEM_SPLIT", "0")
     assert (
         sm120_dsmem_split_enabled(0, num_splits=4, env_var="B12X_TC_GEMV_DSMEM_SPLIT")
         is False
     )
-    assert sm120_dsmem_split_enabled(0, num_splits=4, default=True) is True
+    monkeypatch.delenv("B12X_TC_GEMV_DSMEM_SPLIT", raising=False)
     monkeypatch.setattr("b12x._lib.utils.dsmem.get_sm_version", lambda _dev: 121)
     assert (
         sm120_dsmem_split_enabled(0, num_splits=4, env_var="B12X_TC_GEMV_DSMEM_SPLIT")
@@ -606,7 +620,7 @@ def test_preparation_program_cache_isolates_dsmem_env_and_green_ctx(
     ):
         monkeypatch.delenv(var, raising=False)
 
-    assert sm120_dsmem_context_key(0) == (False, 0)
+    assert sm120_dsmem_context_key(0) == (True, 188)
 
     cases = [
         ("bf16_gemv", compile_gemv, ({"q": 1}, {"c": 1}, 0)),
@@ -1146,9 +1160,7 @@ def test_dsmem_real_green_ctx_occupancy_and_zero_scratch_bloat(
         stream=gstream,
     )
     assert (
-        pot_primary >= 4
-        and act_primary >= total_sms // 4
-        and act_primary > act_green
+        pot_primary >= 4 and act_primary >= total_sms // 4 and act_primary > act_green
     )
     assert pot_green >= 4 and act_green <= 4
 
@@ -1528,12 +1540,8 @@ def test_sm121_multiwave_dsmem_0ulp_parity(monkeypatch: pytest.MonkeyPatch) -> N
     pos = torch.arange(m, dtype=torch.int64, device=device)
     cs = torch.randn((32, 64), generator=gen, dtype=torch.float32).to(device)
     w_wo, s_wo = _make_mxfp8_weight(groups * rank, width, device, seed=1212)
-    out_wo_auto = torch.empty(
-        (m, groups * rank), dtype=torch.bfloat16, device=device
-    )
-    out_wo_l2 = torch.empty(
-        (m, groups * rank), dtype=torch.bfloat16, device=device
-    )
+    out_wo_auto = torch.empty((m, groups * rank), dtype=torch.bfloat16, device=device)
+    out_wo_l2 = torch.empty((m, groups * rank), dtype=torch.bfloat16, device=device)
     ws_wo = torch.empty(
         wo_a16_tc_gemv_splitk_bytes(m, groups, rank, sk_wo) // 4,
         dtype=torch.float32,

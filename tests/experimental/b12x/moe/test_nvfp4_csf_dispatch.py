@@ -12,6 +12,48 @@ from tests.experimental.b12x.preparation.test_precision_choices import (
 )
 
 
+@pytest.mark.parametrize("compressed", [False, True])
+@pytest.mark.parametrize("tokens", [1, 16, 128])
+def test_tensor_planner_forwards_compressed_scales(compressed, tokens, monkeypatch):
+    """``Caps`` forwards compressed-scale availability to the decode heuristic."""
+    import torch
+
+    from b12x.moe import fused_moe as moe
+    from b12x.moe.fused_moe import _compat
+
+    from ..conftest import require_b12x
+
+    device = require_b12x()
+    weights = moe.plan_weights(
+        source=moe.PackedSource(format="modelopt_nvfp4", w13_layout="w13"),
+        activation=moe.ActivationSpec(
+            mode="a4", nonlinearity="silu", io_dtype=torch.bfloat16
+        ),
+        geometry=moe.MoEGeometry(
+            num_experts=512, hidden_size=2560, intermediate_size=640
+        ),
+    )._impl
+    queries = []
+    tuning = _compat.TUNING
+
+    class _Capture:
+        def configure(self, query, **kwargs):
+            queries.append(query)
+            return tuning.configure(query, **kwargs)
+
+    monkeypatch.setattr(_compat, "TUNING", _Capture())
+    caps = moe.Caps(
+        max_tokens=tokens,
+        num_topk=10,
+        device=device,
+        quant_mode="nvfp4",
+        weight_plan=replace(weights, csf_inline_scales=compressed),
+    )
+    assert [q.csf_inline_scales for q in queries] == [compressed]
+    if not compressed:
+        assert not caps.decode_config.csf_inline_scales
+
+
 @pytest.mark.parametrize("capacity", [4, 32, 128])
 def test_prepared_compressed_planes_race_both_scale_decoders(capacity):
     native = replace(_nvfp4_query(), num_tokens=capacity, routed_rows=capacity * 4)

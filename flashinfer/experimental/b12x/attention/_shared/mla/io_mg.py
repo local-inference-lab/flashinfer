@@ -43,6 +43,34 @@ _NVFP4_NOPE_SCALE_BYTES = 288
 _NVFP4_FP8_ROPE_IO_STRIDE = 368
 
 
+def _validate_prefill_io_geometry(bi: int, io_threads: int) -> tuple[int, int, int]:
+    """Validate 32-aligned producer-warp geometry and return (active_lanes, active_warps, entries_per_warp)."""
+    bi_i = int(bi)
+    io_threads_i = int(io_threads)
+    active_lanes = min(bi_i, io_threads_i)
+    if (
+        bi_i % 32 != 0
+        or io_threads_i % 32 != 0
+        or active_lanes == 0
+        or bi_i % active_lanes != 0
+    ):
+        raise ValueError(
+            f"prefill IO gather requires 32-aligned bi={bi_i} divisible by "
+            f"min(bi, io_threads={io_threads_i})"
+        )
+    active_warps = active_lanes // 32
+    entries_per_warp = bi_i // active_warps
+    return active_lanes, active_warps, entries_per_warp
+
+
+def prefill_full_mbar_arrive_count(
+    bi: int, io_threads: int, *, dsv41_bf16: bool
+) -> int:
+    """Return the expected arrival count on a prefill full mbarrier."""
+    active_lanes, active_warps, _ = _validate_prefill_io_geometry(bi, io_threads)
+    return active_lanes if dsv41_bf16 else active_warps
+
+
 @cute.jit
 def io_issue_gather_dsv4_nope(
     kv_cache_u8: cute.Tensor,
@@ -90,6 +118,9 @@ def io_issue_gather_dsv4_nope(
     _ios = Int64(_DSV4_IO_STRIDE)
     _nope = Int32(_DSV4_NOPE_BYTES)
     _foot = Int32(_DSV4_FOOTER_BYTES)
+    active_lanes, active_warps, entries_per_warp = _validate_prefill_io_geometry(
+        int(bi), int(io_threads)
+    )
 
     eo = Int32(0)
     for _ in cutlass.range_constexpr((bi + io_threads - 1) // io_threads):
@@ -120,10 +151,16 @@ def io_issue_gather_dsv4_nope(
 
     cute.arch.fence_acq_rel_cta()
 
-    if io_lane == Int32(0):
-        cute.arch.mbarrier_arrive_and_expect_tx(
-            full_mbar_ptr, Int32(bi * _DSV4_NOPE_BYTES)
-        )
+    # Each active producer warp (32 lanes) syncs its own SMEM footer stores,
+    # registers its own transaction-byte share + arrival on full_mbar_ptr, and
+    # syncs again before issuing cp.async.bulk so no lane outruns expect_tx.
+    if io_lane < Int32(active_lanes):
+        cute.arch.sync_warp()
+        if (io_lane & Int32(31)) == Int32(0):
+            cute.arch.mbarrier_arrive_and_expect_tx(
+                full_mbar_ptr, Int32(entries_per_warp * _DSV4_NOPE_BYTES)
+            )
+        cute.arch.sync_warp()
 
     full_mbar_u32 = shared_ptr_to_u32(full_mbar_ptr)
     eo = Int32(0)
@@ -187,6 +224,9 @@ def io_issue_gather_glm_mg(
 
     ``scale_format`` (const_expr): ARBITRARY_FP32 (1, GLM 656B/528B) or
     NVFP4_E4M3 (2, NVFP4 432B/288B) record geometry."""
+    active_lanes, active_warps, entries_per_warp = _validate_prefill_io_geometry(
+        int(bi), int(io_threads)
+    )
     if cutlass.const_expr(dsv41):
         _ios = Int64(528 if dsv41_swa else 288)
         _nope = Int32(528 if dsv41_swa else 288)
@@ -222,6 +262,7 @@ def io_issue_gather_glm_mg(
                     )
             eo += Int32(io_threads)
         cute.arch.fence_acq_rel_cta()
+        cute.arch.sync_warp()
     elif cutlass.const_expr(scale_format == 2):
         if cutlass.const_expr(fp8_rope):
             _ios = Int64(_NVFP4_FP8_ROPE_IO_STRIDE)
@@ -263,6 +304,7 @@ def io_issue_gather_glm_mg(
                 st_shared_u32(kv_sc_dst_addr + entry * Int32(4), f1)
             eo += Int32(io_threads)
         cute.arch.fence_acq_rel_cta()
+        cute.arch.sync_warp()
 
     if cutlass.const_expr(dsv41 and not dsv41_fp8):
         tile_valid = g_end - g_start
@@ -273,12 +315,40 @@ def io_issue_gather_glm_mg(
         # Every tag-writer lane arrives directly on full_mbar_ptr after its
         # source_tag store + CTA fence so math's mbarrier_wait observes all
         # BI tags even when out-of-range tail bulk gathers (entry >= tile_valid)
-        # are skipped, without a blocking IO bar.sync.
-        arrive_lanes = min(int(bi), int(io_threads))
-        if io_lane == Int32(0):
-            cute.arch.mbarrier_arrive_and_expect_tx(full_mbar_ptr, tile_valid * _nope)
-        elif io_lane < Int32(arrive_lanes):
-            cute.arch.mbarrier_arrive(full_mbar_ptr)
+        # are skipped, without a blocking IO bar.sync. Each active warp's lane 0
+        # registers that warp's exact valid copy bytes and syncs the warp before
+        # any lane issues cp.async.bulk.
+        n_iters = int(bi) // active_lanes
+        arrive_lanes = active_lanes
+        if io_lane < Int32(arrive_lanes):
+            if cutlass.const_expr(active_warps == 1):
+                warp_valid = tile_valid
+            elif cutlass.const_expr(n_iters == 1):
+                warp_base = io_lane - (io_lane & Int32(31))
+                warp_valid = tile_valid - warp_base
+                if warp_valid < Int32(0):
+                    warp_valid = Int32(0)
+                if warp_valid > Int32(32):
+                    warp_valid = Int32(32)
+            else:
+                warp_base = io_lane - (io_lane & Int32(31))
+                warp_valid = Int32(0)
+                for pass_idx in cutlass.range_constexpr(n_iters):
+                    pass_valid = tile_valid - (
+                        Int32(pass_idx * int(io_threads)) + warp_base
+                    )
+                    if pass_valid < Int32(0):
+                        pass_valid = Int32(0)
+                    if pass_valid > Int32(32):
+                        pass_valid = Int32(32)
+                    warp_valid = warp_valid + pass_valid
+            if (io_lane & Int32(31)) == Int32(0):
+                cute.arch.mbarrier_arrive_and_expect_tx(
+                    full_mbar_ptr, warp_valid * _nope
+                )
+            else:
+                cute.arch.mbarrier_arrive(full_mbar_ptr)
+            cute.arch.sync_warp()
 
         full_mbar_u32 = shared_ptr_to_u32(full_mbar_ptr)
         eo = Int32(0)
@@ -302,8 +372,12 @@ def io_issue_gather_glm_mg(
             eo += Int32(io_threads)
         return
 
-    if io_lane == Int32(0):
-        cute.arch.mbarrier_arrive_and_expect_tx(full_mbar_ptr, Int32(bi) * _nope)
+    if io_lane < Int32(active_lanes):
+        if (io_lane & Int32(31)) == Int32(0):
+            cute.arch.mbarrier_arrive_and_expect_tx(
+                full_mbar_ptr, Int32(entries_per_warp) * _nope
+            )
+        cute.arch.sync_warp()
 
     full_mbar_u32 = shared_ptr_to_u32(full_mbar_ptr)
     eo = Int32(0)

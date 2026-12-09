@@ -23,6 +23,14 @@ This stdlib-only AST check enforces across all of ``flashinfer/experimental/b12x
     ``mbarrier_wait`` with cross-proxy release barriers rather than
     ``b12x._lib.pipeline.PipelineTmaAsync``) emits an ``async.shared`` CTA
     proxy fence immediately before a consumer release barrier inside the loop.
+  - Every producer-warp ``fence_acq_rel_cta()`` ordering multi-lane SMEM stores
+    ahead of a lane-guarded single-leader ``mbarrier_arrive`` /
+    ``mbarrier_arrive_and_expect_tx`` emits ``cute.arch.sync_warp()`` strictly
+    between the CTA fence and the leader arrival.
+  - Every lane-guarded ``mbarrier_expect_tx`` /
+    ``mbarrier_arrive_and_expect_tx`` followed by multi-lane
+    ``cp_async_bulk_g2s_mbar*`` outside that lane guard emits
+    ``cute.arch.sync_warp()`` strictly between ``expect_tx`` and the bulk copy.
 """
 
 from __future__ import annotations
@@ -1066,7 +1074,8 @@ def _is_range_constexpr_for(stmt: ast.stmt) -> str | None:
         isinstance(stmt, ast.For)
         and isinstance(stmt.target, ast.Name)
         and isinstance(stmt.iter, ast.Call)
-        and _dotted_name(stmt.iter.func) in {"range_constexpr", "cutlass.range_constexpr"}
+        and _dotted_name(stmt.iter.func)
+        in {"range_constexpr", "cutlass.range_constexpr"}
     ):
         return stmt.target.id
     return None
@@ -1095,7 +1104,8 @@ def _stmt_is_unconditional_or_const_expr_fence(
             return False
         if _is_valid_tma_const_expr_guard(stmt.test, allowed_guard_symbols):
             return any(
-                _is_direct_call_stmt(b, _is_async_shared_cta_fence_call) for b in stmt.body
+                _is_direct_call_stmt(b, _is_async_shared_cta_fence_call)
+                for b in stmt.body
             )
     return False
 
@@ -2035,3 +2045,410 @@ def test_generalized_tma_scanners_catch_regressions() -> None:
     )
     cnt, errs = scan_source_for_empty_mbarrier_releases(bad_empty_release)
     assert cnt == 1 and errs, "Expected violation for call inside empty-mbarrier guard"
+
+
+def _is_fence_acq_rel_cta_call(node: ast.AST) -> bool:
+    return (
+        isinstance(node, ast.Call)
+        and _dotted_name(node.func) == "cute.arch.fence_acq_rel_cta"
+    )
+
+
+def _is_mbarrier_expect_tx_call(node: ast.AST) -> bool:
+    return isinstance(node, ast.Call) and _dotted_name(node.func) in {
+        "cute.arch.mbarrier_expect_tx",
+        "cute.arch.mbarrier_arrive_and_expect_tx",
+    }
+
+
+def _is_full_mbarrier_arrive_or_expect_call(node: ast.AST) -> bool:
+    if not isinstance(node, ast.Call):
+        return False
+    callee = _dotted_name(node.func)
+    if callee == "cute.arch.mbarrier_arrive_and_expect_tx":
+        return True
+    if callee == "cute.arch.mbarrier_arrive" and node.args:
+        return not _expr_references_empty_mbarrier(node.args[0])
+    return False
+
+
+def _is_lane_leader_guard(test: ast.AST) -> bool:
+    """Return True for single-lane / warp-leader predicates (e.g. io_lane == 0 or (io_lane & 31) == 0)."""
+    if not isinstance(test, ast.Compare) or len(test.ops) != 1:
+        return False
+    if not isinstance(test.ops[0], ast.Eq):
+        return False
+    names = {sub.id for sub in ast.walk(test) if isinstance(sub, ast.Name)}
+    return bool(names & {"lane", "io_lane", "lane_id", "lane_idx", "tid", "tidx"})
+
+
+def _is_bulk_g2s_mbar_call(node: ast.AST, helper_names: set[str]) -> bool:
+    if not isinstance(node, ast.Call):
+        return False
+    callee = _dotted_name(node.func) or ""
+    leaf = callee.rsplit(".", 1)[-1]
+    return (
+        leaf in {"cp_async_bulk_g2s_mbar", "cp_async_bulk_g2s_mbar_l2hint"}
+        or leaf in helper_names
+    )
+
+
+def _collect_local_bulk_helpers(
+    fn_node: ast.FunctionDef | ast.AsyncFunctionDef,
+) -> set[str]:
+    """Collect nested helper function names inside ``fn_node`` that issue cp_async_bulk_g2s_mbar*."""
+    helpers: set[str] = set()
+    for node in ast.walk(fn_node):
+        if node is fn_node:
+            continue
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and any(
+            isinstance(sub, ast.Call)
+            and (_dotted_name(sub.func) or "").rsplit(".", 1)[-1]
+            in {"cp_async_bulk_g2s_mbar", "cp_async_bulk_g2s_mbar_l2hint"}
+            for sub in ast.walk(node)
+        ):
+            helpers.add(node.name)
+    return helpers
+
+
+def scan_source_for_producer_warp_sync(
+    source: str, filename: str = "<string>"
+) -> tuple[int, int, list[str]]:
+    """Enforce producer-warp ``cute.arch.sync_warp()`` on SM12x ITS paths.
+
+    Checks two producer-warp invariants within every function body:
+      1. After a convergent ``cute.arch.fence_acq_rel_cta()``, any subsequent
+         lane-leader-only ``mbarrier_arrive`` / ``mbarrier_arrive_and_expect_tx``
+         (an ``if`` testing a lane/thread leader with no ``else`` arrival by
+         non-leader lanes) must be preceded by ``cute.arch.sync_warp()`` after
+         the fence.
+      2. After a lane-leader-guarded ``mbarrier_expect_tx`` /
+         ``mbarrier_arrive_and_expect_tx``, any subsequent multi-lane
+         ``cp_async_bulk_g2s_mbar*`` (or nested helper calling it) outside that
+         leader guard must be separated from the ``expect_tx`` block by
+         ``cute.arch.sync_warp()`` (or a CTA barrier).
+    """
+    tree = ast.parse(source, filename=filename)
+    fence_sites = 0
+    expect_sites = 0
+    violations: list[str] = []
+
+    def _is_leader_only_full_arrive_if(stmt: ast.stmt) -> bool:
+        if not isinstance(stmt, ast.If):
+            return False
+        if not _is_lane_leader_guard(stmt.test):
+            return False
+        has_body_arrive = any(
+            _is_full_mbarrier_arrive_or_expect_call(sub)
+            for s in stmt.body
+            for sub in ast.walk(s)
+        )
+        has_else_arrive = any(
+            _is_full_mbarrier_arrive_or_expect_call(sub)
+            for s in stmt.orelse
+            for sub in ast.walk(s)
+        )
+        return has_body_arrive and not has_else_arrive
+
+    def _check_fn(fn_node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
+        bulk_helpers = _collect_local_bulk_helpers(fn_node)
+
+        def _walk_stmts(
+            stmts: list[ast.stmt],
+            *,
+            fenced_unsynced_line: int | None,
+            expect_unsynced_line: int | None,
+        ) -> tuple[int | None, int | None]:
+            nonlocal fence_sites, expect_sites
+            fenced_line = fenced_unsynced_line
+            expect_line = expect_unsynced_line
+            for stmt in stmts:
+                if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    continue
+
+                if _is_direct_call_stmt(stmt, _is_fence_acq_rel_cta_call):
+                    fenced_line = stmt.lineno
+                    continue
+
+                if _is_direct_call_stmt(
+                    stmt, _is_sync_warp_call
+                ) or _is_direct_call_stmt(stmt, _is_cta_barrier_call):
+                    fenced_line = None
+                    expect_line = None
+                    continue
+
+                # Rule 2 check: multi-lane bulk copy after unsynced lane-guarded expect_tx.
+                if expect_line is not None and _stmt_contains(
+                    stmt, lambda n: _is_bulk_g2s_mbar_call(n, bulk_helpers)
+                ):
+                    expect_sites += 1
+                    violations.append(
+                        f"{filename}:{stmt.lineno}: multi-lane cp_async_bulk_g2s_mbar "
+                        f"after lane-guarded expect_tx (line {expect_line}) lacks "
+                        "intervening cute.arch.sync_warp()"
+                    )
+                    expect_line = None
+
+                # Rule 1 check: leader-only full-mbarrier arrive after unsynced CTA fence.
+                if _is_leader_only_full_arrive_if(stmt):
+                    if fenced_line is not None:
+                        fence_sites += 1
+                        violations.append(
+                            f"{filename}:{stmt.lineno}: lane-leader mbarrier_arrive "
+                            f"after fence_acq_rel_cta() (line {fenced_line}) lacks "
+                            "intervening cute.arch.sync_warp()"
+                        )
+                    else:
+                        fence_sites += 1
+                    # Does this leader-only if also perform expect_tx?
+                    if any(
+                        _is_mbarrier_expect_tx_call(sub)
+                        for s in stmt.body
+                        for sub in ast.walk(s)
+                    ):
+                        # If the bulk copy is inside the SAME single-lane guard, no
+                        # multi-lane race exists; otherwise mark expect_tx pending.
+                        if not any(
+                            _is_bulk_g2s_mbar_call(sub, bulk_helpers)
+                            for s in stmt.body
+                            for sub in ast.walk(s)
+                        ):
+                            expect_line = stmt.lineno
+                            expect_sites += 1
+                    continue
+
+                if isinstance(stmt, ast.If) and _is_lane_leader_guard(stmt.test):
+                    # Both branches arrive (e.g. lane 0 arrive_and_expect_tx, else arrive).
+                    if any(
+                        _is_mbarrier_expect_tx_call(sub)
+                        for s in stmt.body
+                        for sub in ast.walk(s)
+                    ) and not any(
+                        _is_bulk_g2s_mbar_call(sub, bulk_helpers)
+                        for s in stmt.body
+                        for sub in ast.walk(s)
+                    ):
+                        expect_line = stmt.lineno
+                        expect_sites += 1
+                    continue
+
+                if isinstance(stmt, ast.If):
+                    # Recurse into branches carrying current unsynced state.
+                    body_f, body_e = _walk_stmts(
+                        stmt.body,
+                        fenced_unsynced_line=fenced_line,
+                        expect_unsynced_line=expect_line,
+                    )
+                    else_f, else_e = _walk_stmts(
+                        stmt.orelse,
+                        fenced_unsynced_line=fenced_line,
+                        expect_unsynced_line=expect_line,
+                    )
+                    # A branch ending in Return does not fall through.
+                    body_falls = not (
+                        stmt.body and isinstance(stmt.body[-1], ast.Return)
+                    )
+                    else_falls = not (
+                        stmt.orelse and isinstance(stmt.orelse[-1], ast.Return)
+                    )
+                    next_f: int | None = None
+                    next_e: int | None = None
+                    if body_falls and body_f is not None:
+                        next_f = body_f
+                    if else_falls and else_f is not None:
+                        next_f = next_f or else_f
+                    if (
+                        not stmt.orelse
+                        and fenced_line is not None
+                        and body_f is not None
+                    ):
+                        next_f = body_f
+                    if body_falls and body_e is not None:
+                        next_e = body_e
+                    if else_falls and else_e is not None:
+                        next_e = next_e or else_e
+                    if (
+                        not stmt.orelse
+                        and expect_line is not None
+                        and body_e is not None
+                    ):
+                        next_e = body_e
+                    fenced_line = next_f
+                    expect_line = next_e
+                    continue
+
+                if isinstance(stmt, (ast.For, ast.While)):
+                    _walk_stmts(
+                        stmt.body,
+                        fenced_unsynced_line=fenced_line,
+                        expect_unsynced_line=expect_line,
+                    )
+                    continue
+
+                for attr in ("body", "orelse", "finalbody"):
+                    child = getattr(stmt, attr, None)
+                    if isinstance(child, list):
+                        _walk_stmts(
+                            child,
+                            fenced_unsynced_line=fenced_line,
+                            expect_unsynced_line=expect_line,
+                        )
+                if isinstance(stmt, ast.Try):
+                    for handler in stmt.handlers:
+                        _walk_stmts(
+                            handler.body,
+                            fenced_unsynced_line=fenced_line,
+                            expect_unsynced_line=expect_line,
+                        )
+            return fenced_line, expect_line
+
+        _walk_stmts(
+            fn_node.body,
+            fenced_unsynced_line=None,
+            expect_unsynced_line=None,
+        )
+
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            _check_fn(node)
+
+    return fence_sites, expect_sites, violations
+
+
+def test_all_b12x_producer_warps_sync_around_mbarrier_arrive_and_expect_tx() -> None:
+    total_fence = 0
+    total_expect = 0
+    violations: list[str] = []
+    for path in sorted(EXP.rglob("*.py")):
+        if "__pycache__" in path.parts:
+            continue
+        rel = path.relative_to(REPO)
+        f_cnt, e_cnt, errs = scan_source_for_producer_warp_sync(
+            path.read_text(encoding="utf-8"), filename=str(rel)
+        )
+        total_fence += f_cnt
+        total_expect += e_cnt
+        violations.extend(errs)
+    assert total_fence >= 6, (
+        f"Expected >=6 producer-warp leader-arrive sites in b12x, found {total_fence}"
+    )
+    assert total_expect >= 8, (
+        f"Expected >=8 producer-warp expect_tx sites in b12x, found {total_expect}"
+    )
+    assert not violations, (
+        "Producer-warp ITS sync_warp() violation(s) in b12x:\n  "
+        + "\n  ".join(violations)
+    )
+
+
+def test_producer_warp_sync_scanner_catches_regressions() -> None:
+    good_samples = [
+        # Fence -> sync_warp -> leader arrive_and_expect_tx -> sync_warp -> multi-lane bulk.
+        (
+            "def producer():\n"
+            "    st_shared_u32(dst, val)\n"
+            "    cute.arch.fence_acq_rel_cta()\n"
+            "    cute.arch.sync_warp()\n"
+            "    if io_lane == Int32(0):\n"
+            "        cute.arch.mbarrier_arrive_and_expect_tx(full_mbar, tx)\n"
+            "    cute.arch.sync_warp()\n"
+            "    cp_async_bulk_g2s_mbar(dst, src, sz, full_mbar_u32)\n"
+        ),
+        # Single-lane expect_tx + single-lane bulk copy inside same lane-0 guard.
+        (
+            "def producer():\n"
+            "    if lane == Int32(0):\n"
+            "        cute.arch.mbarrier_arrive_and_expect_tx(full_mbar, tx)\n"
+            "        cp_async_bulk_g2s_mbar(dst, src, sz, full_mbar_u32)\n"
+        ),
+        # All-lanes arrive after fence + sync_warp, then post-expect_tx sync_warp before bulk.
+        (
+            "def producer():\n"
+            "    st_shared_u8(dst, val)\n"
+            "    cute.arch.fence_acq_rel_cta()\n"
+            "    cute.arch.sync_warp()\n"
+            "    if lane == Int32(0):\n"
+            "        cute.arch.mbarrier_arrive_and_expect_tx(full_mbar, tx)\n"
+            "    else:\n"
+            "        cute.arch.mbarrier_arrive(full_mbar)\n"
+            "    cute.arch.sync_warp()\n"
+            "    if act:\n"
+            "        cp_async_bulk_g2s_mbar(dst, src, sz, full_mbar_u32)\n"
+        ),
+    ]
+    for sample in good_samples:
+        _, _, errs = scan_source_for_producer_warp_sync(sample)
+        assert not errs, f"Unexpected producer-warp violation for:\n{sample}\n{errs}"
+
+    bad_samples = [
+        # Missing sync_warp between fence_acq_rel_cta and leader-only mbarrier_arrive.
+        (
+            "def producer():\n"
+            "    st_shared_u32(dst, val)\n"
+            "    cute.arch.fence_acq_rel_cta()\n"
+            "    if io_lane == Int32(0):\n"
+            "        cute.arch.mbarrier_arrive(full_mbar)\n"
+        ),
+        # Missing sync_warp between fence_acq_rel_cta and warp-leader arrive_and_expect_tx.
+        (
+            "def producer():\n"
+            "    st_shared_u32(dst, val)\n"
+            "    cute.arch.fence_acq_rel_cta()\n"
+            "    if (io_lane & Int32(31)) == Int32(0):\n"
+            "        cute.arch.mbarrier_arrive_and_expect_tx(full_mbar, tx)\n"
+            "    cute.arch.sync_warp()\n"
+            "    cp_async_bulk_g2s_mbar(dst, src, sz, full_mbar_u32)\n"
+        ),
+        # Missing sync_warp between lane-0 expect_tx and multi-lane cp_async_bulk_g2s_mbar.
+        (
+            "def producer():\n"
+            "    if io_lane == Int32(0):\n"
+            "        cute.arch.mbarrier_expect_tx(full_mbar, tx)\n"
+            "    cp_async_bulk_g2s_mbar_l2hint(dst, src, sz, full_mbar_u32, pol)\n"
+        ),
+        # Missing sync_warp between lane-0 arrive_and_expect_tx (with else arrive) and bulk copy.
+        (
+            "def producer():\n"
+            "    cute.arch.fence_acq_rel_cta()\n"
+            "    cute.arch.sync_warp()\n"
+            "    if lane == Int32(0):\n"
+            "        cute.arch.mbarrier_arrive_and_expect_tx(full_mbar, tx)\n"
+            "    else:\n"
+            "        cute.arch.mbarrier_arrive(full_mbar)\n"
+            "    if act:\n"
+            "        cp_async_bulk_g2s_mbar(dst, src, sz, full_mbar_u32)\n"
+        ),
+        # Missing sync_warp before nested helper issuing cp_async_bulk_g2s_mbar_l2hint.
+        (
+            "def producer():\n"
+            "    def _issue_payload():\n"
+            "        cp_async_bulk_g2s_mbar_l2hint(dst, src, sz, full_mbar_u32, pol)\n"
+            "    if io_lane == Int32(0):\n"
+            "        cute.arch.mbarrier_expect_tx(full_mbar, tx)\n"
+            "    _issue_payload()\n"
+        ),
+        # Missing sync_warp before nested helper defined inside a const_expr branch.
+        (
+            "def producer():\n"
+            "    if cutlass.const_expr(use_bulk):\n"
+            "        def _issue_payload():\n"
+            "            cp_async_bulk_g2s_mbar_l2hint(dst, src, sz, full_mbar_u32, pol)\n"
+            "        if io_lane == Int32(0):\n"
+            "            cute.arch.mbarrier_expect_tx(full_mbar, tx)\n"
+            "        _issue_payload()\n"
+        ),
+        # Missing sync_warp in conditionally fenced SMEM-store path (io_mg dsv41_fp8 pattern).
+        (
+            "def producer():\n"
+            "    if cutlass.const_expr(dsv41):\n"
+            "        st_shared_u32(dst, tag)\n"
+            "        cute.arch.fence_acq_rel_cta()\n"
+            "    if io_lane == Int32(0):\n"
+            "        cute.arch.mbarrier_arrive_and_expect_tx(full_mbar, tx)\n"
+            "    cute.arch.sync_warp()\n"
+            "    cp_async_bulk_g2s_mbar(dst, src, sz, full_mbar_u32)\n"
+        ),
+    ]
+    for sample in bad_samples:
+        _, _, errs = scan_source_for_producer_warp_sync(sample)
+        assert errs, f"Expected producer-warp violation for:\n{sample}"

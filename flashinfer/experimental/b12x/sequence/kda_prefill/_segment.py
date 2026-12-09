@@ -23,6 +23,7 @@ from dataclasses import dataclass, replace
 import torch
 
 from b12x._lib.compile_pool import CompileJob
+from b12x._lib.device_constants import allocate_constant, copy_to_device_constant
 from b12x._lib.program_cache import program_cache
 from b12x.preparation import (
     FrozenMapping,
@@ -30,10 +31,17 @@ from b12x.preparation import (
     MemoryRequirements,
     ParameterBinding,
     ParameterSpace,
+    PersistentMemory,
     Plan,
     TuningContract,
+    current_plan,
+    current_prepared_state,
 )
-from b12x.preparation.types import plan_from_handle, require_prepared
+from b12x.preparation.types import (
+    _owned_tensor_nbytes,
+    plan_from_handle,
+    require_prepared,
+)
 import math
 from .._shared.delta_prefill.contract import materialize_layout
 
@@ -375,7 +383,33 @@ def segment_plan(
     def memory(config, device):
         del device
         layout = _materialize_segment_layout(caps, config)
-        return MemoryRequirements(scratch=layout.scratch_specs(), persistent=())
+        idx_dtype = getattr(torch, query.state_indices_dtype)
+        m = caps.max_seqs
+        required = m * (6 * idx_dtype.itemsize + torch.int32.itemsize)
+        state = current_prepared_state()
+        resident = (
+            _owned_tensor_nbytes(
+                (
+                    state.zero_indices,
+                    state.identity_indices,
+                    state.transfer_indices,
+                    state.local_indices,
+                    state.output_indices,
+                    state.no_checkpoint_indices,
+                    state.no_checkpoint_offsets,
+                )
+            )
+            if isinstance(state, _SegmentState)
+            else 0
+        )
+        return MemoryRequirements(
+            scratch=layout.scratch_specs(),
+            persistent=(
+                PersistentMemory(
+                    (current_plan(), "kda-segment-indices"), required, resident
+                ),
+            ),
+        )
 
     def materialize(selection, device):
         layout = _materialize_segment_layout(caps, selection.config)
@@ -387,7 +421,7 @@ def segment_plan(
         idx_dtype = getattr(torch, query.state_indices_dtype)
         dev = caps.device
         m = caps.max_seqs
-        arange = torch.arange(m, dtype=idx_dtype, device=dev)
+        arange = torch.arange(m, dtype=idx_dtype)
         return _SegmentState(
             query=query,
             layout=layout,
@@ -397,13 +431,21 @@ def segment_plan(
                 getattr(torch, query.dt_bias_dtype),
                 idx_dtype,
             ),
-            zero_indices=torch.zeros((m,), dtype=idx_dtype, device=dev),
-            identity_indices=torch.ones((m,), dtype=idx_dtype, device=dev),
-            transfer_indices=(2 + arange).to(idx_dtype),
-            local_indices=(2 + m + arange).to(idx_dtype),
-            output_indices=(2 + 2 * m + arange).to(idx_dtype),
-            no_checkpoint_indices=torch.zeros((m,), dtype=idx_dtype, device=dev),
-            no_checkpoint_offsets=torch.zeros((m,), dtype=torch.int32, device=dev),
+            zero_indices=allocate_constant((m,), dtype=idx_dtype, device=dev).zero_(),
+            identity_indices=allocate_constant((m,), dtype=idx_dtype, device=dev).fill_(
+                1
+            ),
+            transfer_indices=copy_to_device_constant((2 + arange).to(idx_dtype), dev),
+            local_indices=copy_to_device_constant((2 + m + arange).to(idx_dtype), dev),
+            output_indices=copy_to_device_constant(
+                (2 + 2 * m + arange).to(idx_dtype), dev
+            ),
+            no_checkpoint_indices=allocate_constant(
+                (m,), dtype=idx_dtype, device=dev
+            ).zero_(),
+            no_checkpoint_offsets=allocate_constant(
+                (m,), dtype=torch.int32, device=dev
+            ).zero_(),
         )
 
     return Plan(
