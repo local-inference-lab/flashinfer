@@ -10433,6 +10433,7 @@ class PagedFp8ExtendRawForwardKernel:
             warp_q_idx < Int32(3) if const_expr(self.use_q64_laguna_verifier) else True
         )
         if const_expr(self.use_q64_laguna_verifier):
+            cute.arch.griddepcontrol_wait()
             # Each verifier request owns a fixed split grid.  Derive the
             # useful split count and balanced chunk directly from the live
             # device cache length so replay needs no scheduler launch or

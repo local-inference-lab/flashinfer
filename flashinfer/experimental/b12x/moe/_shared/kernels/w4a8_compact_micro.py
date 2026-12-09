@@ -577,7 +577,7 @@ def _compiled_direct_w4a8_compact(
         sm120_consumer_pdl_enabled(
             device_index,
             env_var="B12X_W4A8_COMPACT_PDL",
-            default=(get_sm_version(device_index) == 121),
+            default=True,
         )
         if use_pdl is None
         else bool(use_pdl)

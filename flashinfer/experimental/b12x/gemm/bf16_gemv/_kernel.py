@@ -903,7 +903,7 @@ def compile_projection(
     use_pdl: bool | None = None,
 ):
     resolved_pdl = (
-        sm120_consumer_pdl_enabled(ordinal, env_var="B12X_BF16_GEMV_PDL")
+        sm120_consumer_pdl_enabled(ordinal, env_var="B12X_BF16_GEMV_PDL", default=True)
         if use_pdl is None
         else bool(use_pdl)
     )

@@ -967,6 +967,8 @@ class ReadOnlyFnPartialM8:
         total0, total1 = Float32(0.0), Float32(0.0)
         sq_r_acc = Float32(0.0)
 
+        cute.arch.griddepcontrol_wait()
+
         for step in cutlass.range_constexpr(self.max_iters):
             k_tile = bid + Int32(step * self.num_partials)
             if k_tile < Int32(self.k_tiles):
@@ -1195,6 +1197,8 @@ class ReadOnlyFnPartial:
             Float32(0),
             Float32(0),
         )
+
+        cute.arch.griddepcontrol_wait()
 
         for step in cutlass.range_constexpr(self.max_iters):
             k_tile = bid + Int32(step * self.num_partials)
@@ -1838,7 +1842,7 @@ def compile_readonly_fn_sinkhorn(
                 Int32(1),
                 current_cuda_stream(),
                 compile_spec=KernelCompileSpec.from_key(
-                    "norm.mhc.readonly_fn_partial_m8", 4, (hidden, m8_num_partials)
+                    "norm.mhc.readonly_fn_partial_m8", 5, (hidden, m8_num_partials)
                 ),
             )
             programs.append(raw_partial_m8)
@@ -1867,7 +1871,7 @@ def compile_readonly_fn_sinkhorn(
                 Int32(1),
                 current_cuda_stream(),
                 compile_spec=KernelCompileSpec.from_key(
-                    "norm.mhc.readonly_fn_partial", 3, (hidden, wide_num_partials)
+                    "norm.mhc.readonly_fn_partial", 4, (hidden, wide_num_partials)
                 ),
             )
             programs.append(raw_partial_wide)

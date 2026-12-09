@@ -940,7 +940,7 @@ def compile_grouped_woa_tc_gemv(
     use_dsmem: bool | None = None,
 ):
     resolved_pdl = (
-        sm120_consumer_pdl_enabled(ordinal, env_var="B12X_WO_TC_GEMV_PDL")
+        sm120_consumer_pdl_enabled(ordinal, env_var="B12X_WO_TC_GEMV_PDL", default=True)
         if use_pdl is None
         else bool(use_pdl)
     )

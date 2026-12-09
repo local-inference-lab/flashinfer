@@ -1296,6 +1296,7 @@ class _ScalarGdnQkConvNormPdl:
         scale: Float32,
     ):
         if cutlass.const_expr(self.use_pdl):
+            cute.arch.griddepcontrol_wait()
             cute.arch.griddepcontrol_launch_dependents()
         rk_x, _, _ = cute.arch.block_idx()
         tid_x, _, _ = cute.arch.thread_idx()
@@ -1666,6 +1667,9 @@ class _ScalarGdnVRecurrenceNormPdl:
             Float32, cute.make_layout((self.window,)), byte_alignment=16
         )
 
+        if cutlass.const_expr(self.use_pdl):
+            cute.arch.griddepcontrol_wait()
+
         bounded_tokens = cutlass.max(
             Int32(0), cutlass.min(Int32(live_tokens[0]), token_capacity)
         )
@@ -1693,7 +1697,7 @@ class _ScalarGdnVRecurrenceNormPdl:
                 Int32(accepted[request]) - Int32(1), Int32(self.spec)
             )
 
-            # 1. V short convolution (disjoint from Q/K channels; overlaps Q/K kernel).
+            # 1. V short convolution (disjoint from Q/K channels).
             if tid < Int32(self.block_v):
                 column = tile * Int32(self.block_v) + tid
                 channel = (Int32(2 * self.key_heads) + head) * Int32(128) + column
@@ -1772,7 +1776,7 @@ class _ScalarGdnVRecurrenceNormPdl:
                             * Int64(self.position_stride)
                         ] = BFloat16(query[candidate + 1])
 
-            # 2. Decay, beta, and coalesced 128-bit FP32 state loads before PDL wait.
+            # 2. Decay, beta, and coalesced 128-bit FP32 state loads.
             s = cute.make_rmem_tensor((16,), Float32)
             if source != Int64(self.null):
                 if tid < Int32(self.window) and tid < count:
@@ -1811,9 +1815,6 @@ class _ScalarGdnVRecurrenceNormPdl:
                     )
                     for elem in cutlass.range_constexpr(4):
                         s[j * 4 + elem] = u32_as_f32(word_vec[elem])
-
-            if cutlass.const_expr(self.use_pdl):
-                cute.arch.griddepcontrol_wait()
 
             # 3. Load normalized Q and K produced by the Q/K kernel into shared memory.
             if source != Int64(self.null):
@@ -2419,7 +2420,7 @@ def _compile_fused_verify(
                     current_cuda_stream(),
                     compile_spec=KernelCompileSpec.from_key(
                         "sequence.gdn_decode.scalar_gdn_fused_verify_qk",
-                        1,
+                        2,
                         base_key,
                     ),
                 )
@@ -2444,7 +2445,7 @@ def _compile_fused_verify(
                     current_cuda_stream(),
                     compile_spec=KernelCompileSpec.from_key(
                         "sequence.gdn_decode.scalar_gdn_fused_verify_v",
-                        1,
+                        2,
                         base_key,
                     ),
                 )
@@ -3065,7 +3066,7 @@ def _prepare_scalar_gdn(
                 Float32(1.0),
                 current_cuda_stream(),
                 compile_spec=KernelCompileSpec.from_key(
-                    "sequence.gdn_decode.scalar_gdn_fused_verify_qk", 1, base_key
+                    "sequence.gdn_decode.scalar_gdn_fused_verify_qk", 2, base_key
                 ),
             )
             v_kernel = _ScalarGdnVRecurrenceNormPdl(
@@ -3088,7 +3089,7 @@ def _prepare_scalar_gdn(
                 Float32(1e-6),
                 current_cuda_stream(),
                 compile_spec=KernelCompileSpec.from_key(
-                    "sequence.gdn_decode.scalar_gdn_fused_verify_v", 1, base_key
+                    "sequence.gdn_decode.scalar_gdn_fused_verify_v", 2, base_key
                 ),
             )
         launch = _ScalarGdnParallelLaunches(

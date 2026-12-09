@@ -399,7 +399,10 @@ def test_dynamic_pdl_kill_switch_and_compile_cache_keys(
         )
 
     monkeypatch.delenv("B12X_SM120_CONSUMER_PDL", raising=False)
+    assert _preparation._fused_moe_pdl_key(None, None, None, None, 0) == (True, True)
+    monkeypatch.setenv("B12X_W4A8_COMPACT_PDL", "0")
     assert _preparation._fused_moe_pdl_key(None, None, None, None, 0) == (False, True)
+    monkeypatch.delenv("B12X_W4A8_COMPACT_PDL", raising=False)
     monkeypatch.setenv("B12X_SM120_CONSUMER_PDL", "1")
     assert _preparation._fused_moe_pdl_key(None, None, None, None, 0) == (True, True)
 
