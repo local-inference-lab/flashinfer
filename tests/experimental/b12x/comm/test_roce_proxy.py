@@ -581,9 +581,8 @@ int main(void) {
     assert run.stdout.strip() == "OK"
 
 
-_MAX_TEST_GID_INDEX = 255
-_DEFAULT_TEST_GID_INDEX = 3
 _UNUSABLE_HCA_ERROR_PREFIXES = (
+    "RoCE proxy setup failed: ibv_get_device_list",
     "RoCE proxy setup failed: ibv_open_device",
     "RoCE proxy setup failed: ibv_query_port",
     "RoCE proxy setup failed: ibv_query_gid",
@@ -597,119 +596,43 @@ _UNUSABLE_HCA_ERROR_PREFIXES = (
 )
 
 
-def _discover_roce_test_hcas(
-    ib_root=None,
-    *,
-    preferred_gid: int = _DEFAULT_TEST_GID_INDEX,
-) -> tuple[tuple[str, int], ...]:
-    """Return active port-1 HCAs with a usable RoCE GID index from sysfs.
-
-    Mirrors ``b12x.comm.roce.roce_oneshot._discover_hcas_with_gids`` using stdlib
-    only so virtual RDMA devices without populated RoCE GID tables (such as Azure
-    MANA/Accelerated Networking VFs exposed on CI runners) are skipped rather
-    than probed with a hardcoded ``gid_index=0``.
-    """
-    import ipaddress
-    from pathlib import Path
-
-    root = Path("/sys/class/infiniband") if ib_root is None else Path(ib_root)
-    try:
-        devices = sorted(root.iterdir(), key=lambda p: p.name)
-    except OSError:
-        return ()
-
-    def port1_active(dev: Path) -> bool:
-        try:
-            state = (dev / "ports" / "1" / "state").read_text().strip()
-        except OSError:
-            return False
-        _, _, label = state.partition(":")
-        return (label or state).strip() == "ACTIVE"
-
-    def has_populated_gid(dev: Path, index: int) -> bool:
-        if not 0 <= index <= _MAX_TEST_GID_INDEX:
-            return False
-        try:
-            text = (dev / "ports" / "1" / "gids" / str(index)).read_text().strip()
-            addr = ipaddress.IPv6Address(text)
-        except (OSError, ValueError):
-            return False
-        if addr.is_unspecified:
-            return False
-        return addr.ipv4_mapped is None or not addr.ipv4_mapped.is_unspecified
-
-    def has_rocev2_ipv4_gid(dev: Path, index: int) -> bool:
-        if not 0 <= index <= _MAX_TEST_GID_INDEX:
-            return False
-        port = dev / "ports" / "1"
-        try:
-            gid_type = (port / "gid_attrs" / "types" / str(index)).read_text().strip()
-            if gid_type.casefold() != "roce v2":
-                return False
-            addr = ipaddress.IPv6Address(
-                (port / "gids" / str(index)).read_text().strip()
-            )
-        except (OSError, ValueError):
-            return False
-        return addr.ipv4_mapped is not None and not addr.ipv4_mapped.is_unspecified
-
-    def select_rocev2_ipv4_gid(dev: Path) -> int | None:
-        if has_rocev2_ipv4_gid(dev, preferred_gid):
-            return preferred_gid
-        try:
-            entries = list((dev / "ports" / "1" / "gids").iterdir())
-        except OSError:
-            return None
-        indices = []
-        for entry in entries:
-            name = entry.name
-            if not (name.isascii() and name.isdigit()):
-                continue
-            idx = int(name)
-            if name != str(idx) or idx == preferred_gid or idx > _MAX_TEST_GID_INDEX:
-                continue
-            indices.append(idx)
-        for idx in sorted(indices):
-            if has_rocev2_ipv4_gid(dev, idx):
-                return idx
-        return None
-
-    active = [dev for dev in devices if port1_active(dev)]
-    rocev2_ipv4 = []
-    for dev in active:
-        selected = select_rocev2_ipv4_gid(dev)
-        if selected is not None:
-            rocev2_ipv4.append((dev.name, selected))
-    if rocev2_ipv4:
-        return tuple(rocev2_ipv4)
-    return tuple(
-        (dev.name, preferred_gid)
-        for dev in active
-        if has_populated_gid(dev, preferred_gid)
+def _is_unusable_hca_error(message: str) -> bool:
+    """True when ``Proxy(..., ring=True)`` failed due to host RDMA device/verbs setup."""
+    return message.startswith(_UNUSABLE_HCA_ERROR_PREFIXES) or (
+        message.startswith("RoCE proxy setup failed: HCA ")
+        and " granted max_inline_data=" in message
     )
 
 
-def _open_test_ring_proxy(proxy_cls, *, candidates, layout, buf):
-    """Open the first discovered HCA that supports live RDMA ring verbs setup."""
-    import ctypes
+def _open_test_ring_proxy(proxy_cls, *, candidates, layout, region_ptr):
+    """Open the first discovered HCA that supports live RDMA ring verbs setup.
 
+    Returns ``(proxy, None)`` on success, or ``(None, last_error_message)`` when
+    every candidate fails host RDMA device/verbs setup. Takes ``region_ptr``
+    rather than the ctypes buffer view so exception tracebacks never retain an
+    exported mmap pointer across ``finally`` cleanup.
+    """
+    last_err: str | None = None
     for hca_name, gid_index in candidates:
         try:
-            return proxy_cls(
+            proxy = proxy_cls(
                 world_size=2,
                 rank=0,
                 hca_names=(hca_name,),
                 gid_index=gid_index,
-                region_ptr=ctypes.addressof(buf),
+                region_ptr=region_ptr,
                 region_bytes=layout.total_bytes,
                 slot_bytes=4096,
                 ring=True,
             )
+            return proxy, None
         except RuntimeError as exc:
-            if str(exc).startswith(_UNUSABLE_HCA_ERROR_PREFIXES):
+            message = str(exc)
+            if _is_unusable_hca_error(message):
+                last_err = message
                 continue
             raise
-    return None
+    return None, last_err
 
 
 def test_ring_blob_handshake_rejects_window_and_size_mismatch():
@@ -729,20 +652,23 @@ def test_ring_blob_handshake_rejects_window_and_size_mismatch():
     blob_bytes = int(lib.roce_blob_bytes())
     assert blob_bytes == 1176
 
-    candidates = _discover_roce_test_hcas()
+    from b12x.comm.roce.roce_oneshot import _discover_hcas_with_gids
+
+    candidates = _discover_hcas_with_gids()
     if not candidates:
-        return
+        pytest.skip("no active port-1 RoCE HCA with a usable GID")
 
     layout = Layout(2, 4096)
     memory = mmap.mmap(-1, layout.total_bytes)
     buf = (ctypes.c_char * layout.total_bytes).from_buffer(memory)
+    region_ptr = ctypes.addressof(buf)
     proxy = None
     try:
-        proxy = _open_test_ring_proxy(
-            Proxy, candidates=candidates, layout=layout, buf=buf
+        proxy, last_err = _open_test_ring_proxy(
+            Proxy, candidates=candidates, layout=layout, region_ptr=region_ptr
         )
         if proxy is None:
-            return
+            pytest.skip(f"no candidate HCA supports live ring verbs setup: {last_err}")
         local = proxy.local_blob()
         assert len(local) == blob_bytes
         ring_window, ring_bytes = struct.unpack_from("<IQ", local, blob_bytes - 12)
@@ -766,9 +692,13 @@ def test_ring_blob_handshake_rejects_window_and_size_mismatch():
         memory.close()
 
 
-def test_discover_roce_test_hcas_skips_unusable_vf_and_selects_rocev2_gid(tmp_path):
-    """Sysfs probe skips active VFs without RoCE GIDs and selects each HCA's valid GID index."""
+def test_discover_roce_hcas_skips_unusable_vf_and_selects_rocev2_gid(
+    tmp_path, monkeypatch
+):
+    """Production sysfs discovery skips unusable VFs, selects RoCE v2 GIDs, and ring-proxy probe filters verbs errors."""
     import ctypes
+
+    from b12x.comm.roce import _proxy, roce_oneshot
 
     def add_device(name, state, gids=None, types=None):
         port = tmp_path / name / "ports" / "1"
@@ -817,7 +747,7 @@ def test_discover_roce_test_hcas_skips_unusable_vf_and_selects_rocev2_gid(tmp_pa
         gids={0: "fe80:0000:0000:0000:6efe:54ff:fedb:7208"},
         types={0: "RoCE v2"},
     )
-    assert _discover_roce_test_hcas(tmp_path) == ()
+    assert roce_oneshot._discover_hcas_with_gids(root=tmp_path) == ()
 
     # Real RoCE v2 HCAs: select non-zero IPv4-mapped RoCE v2 index (preferring 3).
     add_device(
@@ -838,7 +768,10 @@ def test_discover_roce_test_hcas_skips_unusable_vf_and_selects_rocev2_gid(tmp_pa
         },
         types={1: "RoCE v2", 3: "RoCE v2"},
     )
-    assert _discover_roce_test_hcas(tmp_path) == (("roce_idx2", 2), ("roce_idx3", 3))
+    assert roce_oneshot._discover_hcas_with_gids(root=tmp_path) == (
+        ("roce_idx2", 2),
+        ("roce_idx3", 3),
+    )
 
     # Fallback when no RoCE v2 IPv4 GID exists: populated non-zero GID at preferred index 3.
     fallback_root = tmp_path / "fallback"
@@ -848,47 +781,65 @@ def test_discover_roce_test_hcas_skips_unusable_vf_and_selects_rocev2_gid(tmp_pa
     (port / "gids" / "3").write_text(
         "fdc7:a883:95cf:41ca:0015:9ce1:b1d9:667a\n", encoding="utf-8"
     )
-    assert _discover_roce_test_hcas(fallback_root) == (("mlx5_ipv6", 3),)
+    assert roce_oneshot._discover_hcas_with_gids(root=fallback_root) == (
+        ("mlx5_ipv6", 3),
+    )
 
-    # _open_test_ring_proxy skips HCAs failing host RDMA verbs setup and preserves real bugs.
+    # _open_test_ring_proxy skips HCAs failing host RDMA verbs/capability setup and preserves real bugs.
     layout = type("_Layout", (), {"total_bytes": 4096})()
     buf = (ctypes.c_char * 4096)()
+    region_ptr = ctypes.addressof(buf)
     attempted = []
     sentinel = object()
+    skippable_errors = {
+        ("mana_0",): "RoCE proxy setup failed: ibv_query_gid: Invalid argument",
+        ("no_uverbs",): (
+            "RoCE proxy setup failed: ibv_get_device_list: No such file or directory"
+        ),
+        ("tiny_inline",): (
+            "RoCE proxy setup failed: HCA 0 granted max_inline_data=0, need at least 8 bytes"
+        ),
+    }
 
     def fake_proxy(**kwargs):
         attempted.append((kwargs["hca_names"], kwargs["gid_index"]))
-        if kwargs["hca_names"] == ("mana_0",):
-            raise RuntimeError(
-                "RoCE proxy setup failed: ibv_query_gid: Invalid argument"
-            )
+        if kwargs["hca_names"] in skippable_errors:
+            raise RuntimeError(skippable_errors[kwargs["hca_names"]])
         return sentinel
 
-    assert (
-        _open_test_ring_proxy(
-            fake_proxy,
-            candidates=(("mana_0", 3), ("roce_idx2", 2)),
-            layout=layout,
-            buf=buf,
-        )
-        is sentinel
+    proxy, last_err = _open_test_ring_proxy(
+        fake_proxy,
+        candidates=(
+            ("mana_0", 3),
+            ("no_uverbs", 3),
+            ("tiny_inline", 3),
+            ("roce_idx2", 2),
+        ),
+        layout=layout,
+        region_ptr=region_ptr,
     )
-    assert attempted == [(("mana_0",), 3), (("roce_idx2",), 2)]
+    assert proxy is sentinel
+    assert last_err is None
+    assert attempted == [
+        (("mana_0",), 3),
+        (("no_uverbs",), 3),
+        (("tiny_inline",), 3),
+        (("roce_idx2",), 2),
+    ]
 
     def always_unusable(**_kwargs):
         raise RuntimeError(
             "RoCE proxy setup failed: ibv_create_qp: Operation not supported"
         )
 
-    assert (
-        _open_test_ring_proxy(
-            always_unusable,
-            candidates=(("mana_0", 3),),
-            layout=layout,
-            buf=buf,
-        )
-        is None
+    proxy, last_err = _open_test_ring_proxy(
+        always_unusable,
+        candidates=(("mana_0", 3),),
+        layout=layout,
+        region_ptr=region_ptr,
     )
+    assert proxy is None
+    assert last_err == "RoCE proxy setup failed: ibv_create_qp: Operation not supported"
 
     def geometry_bug(**_kwargs):
         raise RuntimeError("RoCE proxy setup failed: invalid roce runtime geometry")
@@ -898,21 +849,67 @@ def test_discover_roce_test_hcas_skips_unusable_vf_and_selects_rocev2_gid(tmp_pa
             geometry_bug,
             candidates=(("roce_idx2", 2),),
             layout=layout,
-            buf=buf,
+            region_ptr=region_ptr,
         )
+
+    def host_oom(**_kwargs):
+        raise RuntimeError(
+            "RoCE ring setup failed: ring mailbox allocation: Cannot allocate memory"
+        )
+
+    with pytest.raises(RuntimeError, match="ring mailbox allocation"):
+        _open_test_ring_proxy(
+            host_oom,
+            candidates=(("roce_idx2", 2),),
+            layout=layout,
+            region_ptr=region_ptr,
+        )
+
+    # Verify the live handshake test skips explicitly when no HCA is usable and
+    # propagates real setup errors without BufferError during mmap teardown.
+    try:
+        _proxy.load()
+    except RuntimeError:
+        return
+
+    monkeypatch.setattr(roce_oneshot, "_discover_hcas_with_gids", lambda: ())
+    with pytest.raises(pytest.skip.Exception, match="no active port-1 RoCE HCA"):
+        test_ring_blob_handshake_rejects_window_and_size_mismatch()
+
+    monkeypatch.setattr(
+        roce_oneshot, "_discover_hcas_with_gids", lambda: (("tiny_inline", 3),)
+    )
+    monkeypatch.setattr(
+        _proxy,
+        "Proxy",
+        lambda **_kwargs: (_ for _ in ()).throw(
+            RuntimeError(
+                "RoCE proxy setup failed: HCA 0 granted max_inline_data=0, need at least 8 bytes"
+            )
+        ),
+    )
+    with pytest.raises(
+        pytest.skip.Exception,
+        match="no candidate HCA supports live ring verbs setup.*max_inline_data=0",
+    ):
+        test_ring_blob_handshake_rejects_window_and_size_mismatch()
+
+    monkeypatch.setattr(_proxy, "Proxy", geometry_bug)
+    with pytest.raises(RuntimeError, match="invalid roce runtime geometry"):
+        test_ring_blob_handshake_rejects_window_and_size_mismatch()
 
 
 def test_ring_blob_handshake_c_validation_without_hca(tmp_path):
     """C-level roce_local_blob and roce_connect reject mismatched ring geometry without a live HCA."""
-    import shutil
     import subprocess
     from pathlib import Path
 
     from b12x.comm.roce import _proxy
 
-    compiler = shutil.which("cc") or shutil.which("gcc")
-    if compiler is None:
-        pytest.skip("RoCE proxy C checks require a C compiler")
+    try:
+        compiler = _proxy._compiler()
+    except RuntimeError as exc:
+        pytest.skip(str(exc))
     proxy_src = Path(_proxy.__file__).with_name("_roce_proxy.c")
     harness = tmp_path / "check_ring_blob_handshake.c"
     binary = tmp_path / "check_ring_blob_handshake"
@@ -967,15 +964,23 @@ int main(void) {
 
   // Mismatched ring window.
   peers[1] = local;
-  peers[1].ring_window = 8u;
+  assert(local.ring_window >= 2u);
+  peers[1].ring_window = local.ring_window / 2u;
   assert(roce_connect(&ctx, peers, sizeof(peers), routes, 1) == -1);
-  assert(strstr(ctx.err, "uses ring window 8") != NULL);
+  char expected[256];
+  snprintf(expected, sizeof(expected), "uses ring window %u (%llu bytes)",
+           (unsigned)peers[1].ring_window, (unsigned long long)peers[1].ring_bytes);
+  assert(strstr(ctx.err, expected) != NULL);
 
   // Mismatched ring region byte size.
   peers[1] = local;
   peers[1].ring_bytes = local.ring_bytes / 2u;
   assert(roce_connect(&ctx, peers, sizeof(peers), routes, 1) == -1);
-  assert(strstr(ctx.err, "uses ring window 16") != NULL);
+  snprintf(expected, sizeof(expected),
+           "uses ring window %u (%llu bytes) where this rank uses %u (%llu bytes)",
+           (unsigned)peers[1].ring_window, (unsigned long long)peers[1].ring_bytes,
+           (unsigned)local.ring_window, (unsigned long long)local.ring_bytes);
+  assert(strstr(ctx.err, expected) != NULL);
 
   printf("OK\n");
   return 0;
