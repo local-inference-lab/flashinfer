@@ -370,7 +370,7 @@ def test_preparation_program_cache_isolates_pdl_env_toggles(
         mp.setattr(
             compile_fused_moe,
             "_function",
-            lambda *_a: (moe_calls.append(object()) or moe_calls[-1]),
+            lambda *_a: moe_calls.append(object()) or moe_calls[-1],
         )
         with PreparationProgramCache().activate():
             entry_default = compile_fused_moe(*moe_args)
@@ -409,7 +409,7 @@ def test_preparation_program_cache_isolates_pdl_env_toggles(
         mp.setattr(
             compile_dynamic_route_plan,
             "_function",
-            lambda *_a: (route_calls.append(object()) or route_calls[-1]),
+            lambda *_a: route_calls.append(object()) or route_calls[-1],
         )
         with PreparationProgramCache().activate():
             entry_default = compile_dynamic_route_plan(*route_args)

@@ -1392,7 +1392,9 @@ def route_topk(
     )
     use_pdl = get_sm_version(router_logits.device) >= 120
     if isinstance(_launcher, _CuteRouteTopKLauncher):
-        if _can_use_cute_route_topk(
+        if (
+            router_logits.dtype == torch.bfloat16
+        ) == _launcher.is_bf16 and _can_use_cute_route_topk(
             router_logits,
             num_tokens=num_tokens,
             num_experts=num_experts,

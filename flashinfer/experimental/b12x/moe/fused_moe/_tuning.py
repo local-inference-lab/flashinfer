@@ -587,12 +587,49 @@ def _w4a8_control_enabled(
     *,
     default: bool,
 ) -> bool:
-    value = query.controls.get(control_key)
-    if value is not None:
-        return bool(value)
+    if control_key in query.controls:
+        value = query.controls[control_key]
+        return default if value is None else bool(value)
     from ._impl import _env_flag
 
     return _env_flag(env_name, default=default)
+
+
+def _w4a8_repacked_and_materialized(query: MoeDecodeQuery) -> tuple[bool, bool]:
+    """Return ``(repacked, materialized)`` eligibility for dynamic W4A8 MX."""
+    from ._impl import (
+        _DYNAMIC_W4A8_MATERIALIZED_ENV,
+        _DYNAMIC_W4A8_REPACKED_ENV,
+        _DYNAMIC_W4A8_SHARE_INPUT_ENV,
+    )
+
+    repacked = (
+        "qmma_repacked" in query.weight_layouts or _compact_w4a8_query(query)
+    ) and _w4a8_control_enabled(
+        query,
+        "dynamic_w4a8_repacked",
+        _DYNAMIC_W4A8_REPACKED_ENV,
+        default=True,
+    )
+    if not repacked:
+        return False, False
+    n64_repacked = _compact_n64_w4a8_query(query)
+    share_input = _w4a8_control_enabled(
+        query,
+        "dynamic_w4a8_share_input",
+        _DYNAMIC_W4A8_SHARE_INPUT_ENV,
+        default=True,
+    )
+    materialized = n64_repacked or (
+        share_input
+        and _w4a8_control_enabled(
+            query,
+            "dynamic_w4a8_materialized",
+            _DYNAMIC_W4A8_MATERIALIZED_ENV,
+            default=True,
+        )
+    )
+    return True, bool(materialized)
 
 
 def _csf_inline_eligible(query, config):
@@ -600,37 +637,7 @@ def _csf_inline_eligible(query, config):
     tile = query.controls.get("dynamic_tile_mn")
     tile_n_ok = tile is None or tuple(tile)[1] == 128
     if config.backend == "dynamic" and config.dynamic_tile_m not in {16, 32}:
-        from ._impl import (
-            _DYNAMIC_W4A8_MATERIALIZED_ENV,
-            _DYNAMIC_W4A8_REPACKED_ENV,
-            _DYNAMIC_W4A8_SHARE_INPUT_ENV,
-        )
-
-        repacked = (
-            "qmma_repacked" in query.weight_layouts or _compact_w4a8_query(query)
-        ) and _w4a8_control_enabled(
-            query,
-            "dynamic_w4a8_repacked",
-            _DYNAMIC_W4A8_REPACKED_ENV,
-            default=True,
-        )
-        n64_repacked = repacked and _compact_n64_w4a8_query(query)
-        share_input = _w4a8_control_enabled(
-            query,
-            "dynamic_w4a8_share_input",
-            _DYNAMIC_W4A8_SHARE_INPUT_ENV,
-            default=True,
-        )
-        materialized = n64_repacked or (
-            repacked
-            and share_input
-            and _w4a8_control_enabled(
-                query,
-                "dynamic_w4a8_materialized",
-                _DYNAMIC_W4A8_MATERIALIZED_ENV,
-                default=True,
-            )
-        )
+        repacked, materialized = _w4a8_repacked_and_materialized(query)
         if not (
             query.quant_mode == "w4a8_mx"
             and query.source_format == "fp4_e8m0_k32"
@@ -711,39 +718,10 @@ def _csf_inline_phase2_eligible(query, config):
     tile = query.controls.get("dynamic_tile_mn")
     if tile is not None and tuple(tile)[1] != 128:
         return False
-    from ._impl import (
-        _DYNAMIC_W4A8_MATERIALIZED_ENV,
-        _DYNAMIC_W4A8_REPACKED_ENV,
-        _DYNAMIC_W4A8_SHARE_INPUT_ENV,
-    )
-
-    repacked = (
-        "qmma_repacked" in query.weight_layouts or _compact_w4a8_query(query)
-    ) and _w4a8_control_enabled(
-        query,
-        "dynamic_w4a8_repacked",
-        _DYNAMIC_W4A8_REPACKED_ENV,
-        default=True,
-    )
+    repacked, materialized = _w4a8_repacked_and_materialized(query)
     if not repacked:
         return False
     if config.dynamic_tile_m in {64, 128}:
-        n64_repacked = _compact_n64_w4a8_query(query)
-        share_input = _w4a8_control_enabled(
-            query,
-            "dynamic_w4a8_share_input",
-            _DYNAMIC_W4A8_SHARE_INPUT_ENV,
-            default=True,
-        )
-        materialized = n64_repacked or (
-            share_input
-            and _w4a8_control_enabled(
-                query,
-                "dynamic_w4a8_materialized",
-                _DYNAMIC_W4A8_MATERIALIZED_ENV,
-                default=True,
-            )
-        )
         return bool(
             materialized and query.controls.get("dynamic_work_source") != "ready_queue"
         )
@@ -1244,16 +1222,12 @@ def _csf_default_config(query, config, device):
         or device.compute_capability not in {(12, 0), (12, 1)}
     ):
         return config
-    from ._impl import (
-        _MOE_W4A8_PREFILL_CSF_INLINE_MIN_TOKENS,
-        moe_w4a8_prefill_csf_inline_enabled,
-    )
+    from ._impl import _MOE_W4A8_PREFILL_CSF_INLINE_MIN_TOKENS
 
     prefill_full_inline_suppressed = (
         device.compute_capability == (12, 0)
         and query.quant_mode == "w4a8_mx"
         and query.num_tokens >= _MOE_W4A8_PREFILL_CSF_INLINE_MIN_TOKENS
-        and not moe_w4a8_prefill_csf_inline_enabled()
     )
     if _compact_w4a8_query(query):
         result = replace(
@@ -1712,30 +1686,52 @@ def _tuning_parameters(query, device):
     grid_knob = next(knob for knob in space.knobs if knob.name == "max_active_clusters")
     top_cap = max((value for value in grid_knob.values if value is not None), default=0)
     extra_values = dict(w4a16_values)
-    from ._impl import (
-        _MOE_W4A8_PREFILL_CSF_INLINE_MIN_TOKENS,
-        moe_w4a8_prefill_csf_inline_enabled,
-    )
+    from ._impl import _MOE_W4A8_PREFILL_CSF_INLINE_MIN_TOKENS
 
     if (
-        (device is None or device.compute_capability == (12, 0))
+        device is not None
+        and device.compute_capability == (12, 0)
         and query.quant_mode == "w4a8_mx"
         and query.csf_inline_scales
         and query.num_tokens >= _MOE_W4A8_PREFILL_CSF_INLINE_MIN_TOKENS
-        and not moe_w4a8_prefill_csf_inline_enabled()
     ):
-        extra_values["csf_inline_scales"] = (False,)
-        # Race csf_inline_phase2=(False, True) strictly below 4096 tokens
-        # (e.g. M=3072), while locking M>=4096 (M=4224, M=6144, M=9216) to
-        # Phase-2 inline CSF so async_csf_reuses_across_halves=True is preserved.
-        if query.num_tokens <= 4095:
-            extra_values["csf_inline_phase2"] = (False, True)
-        else:
+        default_cfg = _default_config(query, device)
+        if not default_cfg.csf_inline_scales:
+            extra_values["csf_inline_scales"] = (False,)
+        # Gate each SM120 wide-M prefill lockout on exact eligibility and
+        # consistency with default_cfg so effort="off" never excludes
+        # default_cfg and the candidate space is never emptied.
+        phase2_probe = replace(
+            default_cfg, csf_inline_scales=False, csf_inline_phase2=False
+        )
+        phase2_eligible = _csf_inline_phase2_eligible(query, phase2_probe)
+        if not phase2_eligible:
+            extra_values["csf_inline_phase2"] = (False,)
+        elif query.num_tokens >= 4096 and default_cfg.csf_inline_phase2:
             extra_values["csf_inline_phase2"] = (True,)
-        extra_values["dynamic_tile_m"] = (128,)
-        if query.prequantized_input:
+        else:
+            extra_values["csf_inline_phase2"] = (False, True)
+        if (
+            default_cfg.backend == "dynamic"
+            and default_cfg.dynamic_tile_m == 128
+            and query.controls.get("dynamic_tile_mn") is None
+        ):
+            extra_values["dynamic_tile_m"] = (128,)
+        prequant_triton_ok = (
+            query.prequantized_input
+            and default_cfg.backend == "dynamic"
+            and default_cfg.dynamic_route_mode == "grouped"
+            and default_cfg.route_planner == "triton"
+            and not query.deterministic_output
+            and query.activation in {"silu", "situ"}
+            and 0 < query.routed_rows <= 131072
+            and query.controls.get("dynamic_work_source", "materialized_queue")
+            in {"materialized_queue", "persistent_grid"}
+        )
+        if prequant_triton_ok:
             extra_values["route_planner"] = ("triton",)
-            extra_values["max_active_clusters"] = (None,)
+            if default_cfg.max_active_clusters is None:
+                extra_values["max_active_clusters"] = (None,)
     elif not query.csf_inline_scales:
         extra_values["csf_inline_phase2"] = (False,)
     return ParameterSpace.create(

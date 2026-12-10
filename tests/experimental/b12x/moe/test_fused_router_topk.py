@@ -454,3 +454,93 @@ def test_fused_router_topk_sass_prefetch_before_acqbulk_and_zero_spill() -> None
     assert inspected >= 1, (
         "Expected at least one compiled kernel function in disk cache"
     )
+
+
+def test_fused_router_topk_run_validates_optional_tensors_dtypes_and_alignment() -> (
+    None
+):
+    """FusedRouterTopK.run() rejects omitted compiled-in tensors, bad dtypes, and misaligned pointers."""
+    require_b12x()
+    device = torch.device("cuda", torch.cuda.current_device())
+    if not fused_moe.supports_fused_router_topk(device, 4, 5120, 384, 6):
+        pytest.skip("SM120 required for fused router top-k")
+
+    runner = fused_moe.compile_fused_router_topk(
+        device.index,
+        5120,
+        384,
+        6,
+        max_rows=4,
+        score_func="softmax",
+        renormalize=True,
+        has_correction_bias=True,
+        has_image_bias=True,
+        has_valid_tokens=True,
+        bias_dtype=torch.float32,
+        use_pdl=False,
+    )
+    rows = 4
+    x = torch.randn((rows, 5120), dtype=torch.bfloat16, device=device)
+    w = torch.randn((384, 5120), dtype=torch.bfloat16, device=device)
+    partials = torch.empty(
+        fused_moe.fused_router_topk_partials_shape(rows, 384, runner.split_k),
+        dtype=torch.float32,
+        device=device,
+    )
+    counter = torch.zeros(
+        fused_moe.fused_router_topk_counter_shape(384),
+        dtype=torch.int32,
+        device=device,
+    )
+    rl = torch.empty((rows, 384), dtype=torch.float32, device=device)
+    tl = torch.empty((rows, 6), dtype=torch.float32, device=device)
+    ti = torch.empty((rows, 6), dtype=torch.int32, device=device)
+    tw = torch.empty((rows, 6), dtype=torch.float32, device=device)
+    cb = torch.zeros((384,), dtype=torch.float32, device=device)
+    ib = torch.zeros((384,), dtype=torch.float32, device=device)
+    im = torch.zeros((rows,), dtype=torch.uint8, device=device)
+    vt = torch.tensor([rows], dtype=torch.int32, device=device)
+
+    common = dict(
+        router_logits=rl,
+        correction_bias=cb,
+        image_correction_bias=ib,
+        image_mask=im,
+        num_valid_tokens=vt,
+    )
+    for missing in (
+        "correction_bias",
+        "image_correction_bias",
+        "image_mask",
+        "num_valid_tokens",
+    ):
+        kw = dict(common)
+        kw[missing] = None
+        with pytest.raises(ValueError, match=missing):
+            runner(x, w, partials, counter, tl, ti, tw, **kw)
+
+    # Wrong bias dtype
+    with pytest.raises(ValueError, match="correction_bias"):
+        runner(
+            x,
+            w,
+            partials,
+            counter,
+            tl,
+            ti,
+            tw,
+            **{**common, "correction_bias": cb.bfloat16()},
+        )
+
+    # Unaligned x (not 16-byte aligned)
+    x_buf = torch.empty((rows * 5120 + 1,), dtype=torch.bfloat16, device=device)
+    with pytest.raises(ValueError, match="16-byte alignment"):
+        runner(x_buf[1:].view(rows, 5120), w, partials, counter, tl, ti, tw, **common)
+
+    # Valid run with all-0 valid_tokens (all rows invalid/empty -> softmax guard yields no NaN)
+    vt_zero = torch.tensor([0], dtype=torch.int32, device=device)
+    runner(
+        x, w, partials, counter, tl, ti, tw, **{**common, "num_valid_tokens": vt_zero}
+    )
+    torch.cuda.synchronize(device)
+    assert not torch.isnan(tw).any()

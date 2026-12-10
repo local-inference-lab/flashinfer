@@ -1,5 +1,6 @@
 """Compiler-visible prepared MoE execution over caller-owned storage."""
 
+from contextlib import contextmanager
 from copy import copy
 from dataclasses import dataclass, replace
 import math
@@ -12,16 +13,49 @@ _PRE_PHASE2_EVENTS: dict[int, torch.cuda.Event] = {}
 
 
 def register_pre_phase2_event(slot: int, event: torch.cuda.Event) -> None:
-    """Register a CUDA event to wait on immediately before W4A8 Phase 2."""
+    """Register a CUDA event to wait on immediately before W4A8 Phase 2.
+
+    ``slot == 0`` is reserved as the "no event" sentinel by custom-op launch
+    boundaries and is rejected with :class:`ValueError`. Callers should pair
+    registrations with :func:`pop_pre_phase2_event`,
+    :func:`unregister_pre_phase2_event`, or :func:`pre_phase2_event_scope` so
+    aborted launches or exceptions do not pin CUDA events in the registry.
+    """
     slot_id = int(slot)
     if slot_id == 0:
-        raise ValueError("pre_phase2_event slot must be non-zero")
+        raise ValueError("pre_phase2_event slot must be non-zero (0 is reserved)")
     _PRE_PHASE2_EVENTS[slot_id] = event
 
 
 def pop_pre_phase2_event(slot: int) -> torch.cuda.Event | None:
-    """Consume and return the registered pre-Phase-2 CUDA event for ``slot``."""
-    return _PRE_PHASE2_EVENTS.pop(int(slot), None)
+    """Consume and return the registered pre-Phase-2 CUDA event for ``slot`` (0 returns None)."""
+    slot_id = int(slot)
+    if slot_id == 0:
+        return None
+    return _PRE_PHASE2_EVENTS.pop(slot_id, None)
+
+
+def unregister_pre_phase2_event(slot: int) -> torch.cuda.Event | None:
+    """Remove and return any registered pre-Phase-2 CUDA event for ``slot``."""
+    slot_id = int(slot)
+    if slot_id == 0:
+        return None
+    return _PRE_PHASE2_EVENTS.pop(slot_id, None)
+
+
+def clear_pre_phase2_events() -> None:
+    """Clear all registered pre-Phase-2 CUDA events from the process registry."""
+    _PRE_PHASE2_EVENTS.clear()
+
+
+@contextmanager
+def pre_phase2_event_scope(slot: int, event: torch.cuda.Event):
+    """Register ``event`` at ``slot`` for the scope and unregister it on exit."""
+    register_pre_phase2_event(slot, event)
+    try:
+        yield int(slot)
+    finally:
+        unregister_pre_phase2_event(slot)
 
 
 @dataclass(frozen=True)

@@ -1425,7 +1425,7 @@ class TPMoEScratchPlan:
             if skip_zero_scatter is None
             else bool(skip_zero_scatter)
         )
-        return replace(
+        bound = replace(
             binding,
             scales_expanded=bool(scales_expanded),
             skip_w1_csf_decode=bool(skip_w1_csf_decode),
@@ -1436,6 +1436,24 @@ class TPMoEScratchPlan:
             trellismx_smallm_plan=smallm_plan,
             trellismx_smallm_scratch=smallm_scratch,
         )
+        if (
+            bound.skip_w1_csf_decode
+            and not bound.scales_expanded
+            and experts.nvfp4_csf is not None
+            and self.launch_plan is not None
+            and not self.launch_plan.decode_config.csf_inline_scales
+            and not _binding_uses_asym_csf_phase2(bound)
+            and not (
+                bound.share_csf_sfb
+                or _binding_supports_split_csf_sfb(bound, ignore_scales_expanded=True)
+            )
+            and experts.nvfp4_csf.plane2_programs is None
+        ):
+            raise ValueError(
+                "skip_w1_csf_decode=True requires inline CSF, asymmetric Phase-2 CSF, "
+                "split CSF SFB, or prepared plane2_programs"
+            )
+        return bound
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -3269,8 +3287,12 @@ def _dynamic_external_route_plan_supported(
     deterministic_output: bool,
     w4a8_n64_repacked: bool = False,
     prequantized_input: bool = False,
+    work_source: str | None = None,
 ) -> bool:
     qm = _normalize_quant_mode(quant_mode)
+    resolved_work_source = (
+        _dynamic_work_source() if work_source is None else str(work_source)
+    )
     if (
         prequantized_input
         and qm == "w4a8_mx"
@@ -3279,7 +3301,7 @@ def _dynamic_external_route_plan_supported(
         and 0 < int(routed_rows) <= _DYNAMIC_PREQUANT_EXTERNAL_ROUTE_PLAN_MAX_ROWS
         and dynamic_route_mode == "grouped"
         and not deterministic_output
-        and _dynamic_work_source() in {_DYNAMIC_WORK_SOURCE_DEFAULT, "persistent_grid"}
+        and resolved_work_source in {_DYNAMIC_WORK_SOURCE_DEFAULT, "persistent_grid"}
     ):
         return True
     max_rows = (
@@ -3294,7 +3316,7 @@ def _dynamic_external_route_plan_supported(
         and 0 < int(routed_rows) <= max_rows
         and dynamic_route_mode == "grouped"
         and not deterministic_output
-        and _dynamic_work_source() in {_DYNAMIC_WORK_SOURCE_DEFAULT, "persistent_grid"}
+        and resolved_work_source in {_DYNAMIC_WORK_SOURCE_DEFAULT, "persistent_grid"}
     )
 
 
@@ -3387,19 +3409,6 @@ _MOE_W4A8_PREFILL_CSF_INLINE_MIN_TOKENS = 3072
 def moe_share_csf_sfb_enabled() -> bool:
     """Return whether split-materialized dynamic MoE shares w1_sfb/w2_sfb sequentially."""
     return True
-
-
-def moe_w4a8_prefill_csf_inline_enabled() -> bool:
-    """Return whether wide-M W4A8 prefill (num_tokens >= 3072) allows full Phase-1 inline CSF.
-
-    Default ``False`` on SM120: full inline CSF raises W4A8 Phase-1 from
-    ``reg=232, smem=40 KiB`` to ``reg=238, smem=42 KiB``, starving concurrent
-    shared-expert DenseGemm in overlapped prefill graphs. Asymmetric mode
-    (``csf_inline_scales=False, csf_inline_phase2=True, dynamic_tile_m=128``)
-    keeps Phase-1 at ``reg=232`` with external ``nvfp4_csf_Pair`` (w1 only) and
-    Phase-2 inline CSF (zero ``w2_sfb`` VRAM).
-    """
-    return False
 
 
 def _binding_uses_asym_csf_phase2(binding) -> bool:
@@ -4456,7 +4465,10 @@ def _heuristic_moe_decode_config(
         and query.prequantized_input
         and query.quant_mode == "w4a8_mx"
         and query.output_layout == "token"
-        and query.num_tokens < 4096
+        and (
+            query.num_tokens < 4096
+            or (capability == (12, 0) and query.csf_inline_scales)
+        )
         and _dynamic_external_route_plan_supported(
             quant_mode=query.quant_mode,
             activation=query.activation,
@@ -4469,6 +4481,7 @@ def _heuristic_moe_decode_config(
                 and query.intermediate_size % 128 == 64
             ),
             prequantized_input=True,
+            work_source=query.controls.get("dynamic_work_source"),
         )
     ):
         route_planner = "triton"
@@ -17429,7 +17442,11 @@ def _trellismx_smallm_plan(
     return plan
 
 
-def _run_trellismx_fast_path(binding: TPMoEFP4Binding) -> torch.Tensor | None:
+def _run_trellismx_fast_path(
+    binding: TPMoEFP4Binding,
+    *,
+    pre_phase2_event: torch.cuda.Event | None = None,
+) -> torch.Tensor | None:
     """Serve a TrellisMX binding outside the grouped launch, or return None.
 
     A bundle that owns a P8 runtime runs it for every m (its direct RP2 kernels
@@ -17482,10 +17499,13 @@ def _run_trellismx_fast_path(binding: TPMoEFP4Binding) -> torch.Tensor | None:
             p8_kwargs["reserve_sms"] = int(binding.p8_reserve_sms)
         if bool(binding.skip_zero_scatter):
             p8_kwargs["skip_zero_scatter"] = True
-        if binding.pre_phase2_event is not None:
-            torch.cuda.current_stream(binding.a.device).wait_event(
-                binding.pre_phase2_event
-            )
+        effective_event = (
+            pre_phase2_event
+            if pre_phase2_event is not None
+            else binding.pre_phase2_event
+        )
+        if effective_event is not None:
+            torch.cuda.current_stream(binding.a.device).wait_event(effective_event)
         if int(binding.pre_phase2_stream or 0):
             aux_stream = torch.cuda.ExternalStream(
                 int(binding.pre_phase2_stream), device=binding.a.device
@@ -17528,6 +17548,11 @@ def _run_trellismx_fast_path(binding: TPMoEFP4Binding) -> torch.Tensor | None:
         )
     from b12x.moe._shared.kernels.trellismx_smallm import TrellisMxSmallM
 
+    effective_event = (
+        pre_phase2_event if pre_phase2_event is not None else binding.pre_phase2_event
+    )
+    if effective_event is not None:
+        torch.cuda.current_stream(binding.a.device).wait_event(effective_event)
     output = _trellismx_output(binding)
     TrellisMxSmallM.run(
         binding.a,
@@ -17551,7 +17576,7 @@ def b12x_moe_fp4(
     if not isinstance(binding.experts, B12XFP4ExpertWeights):
         raise TypeError("binding.experts must be a B12XFP4ExpertWeights")
     if binding.experts.source_format == "trellismx":
-        served = _run_trellismx_fast_path(binding)
+        served = _run_trellismx_fast_path(binding, pre_phase2_event=pre_phase2_event)
         if served is not None:
             return served
 

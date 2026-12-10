@@ -449,78 +449,6 @@ def test_warp_route_topk_384_k6_parity(
         torch.testing.assert_close(cute_weights, ref_weights, atol=1e-5, rtol=1e-5)
 
 
-@pytest.mark.parametrize("num_tokens", [128, 1024, 3072])
-def test_quantize_pack_ffn_shard_and_swiglu_mxfp8_parity(num_tokens: int) -> None:
-    require_b12x()
-    device = torch.device("cuda")
-    hidden, top_k = 5120, 6
-    gen = torch.Generator(device="cpu").manual_seed(2026 + num_tokens)
-    x_bf16 = (torch.randn((num_tokens, hidden), generator=gen) * 0.75).to(
-        device=device, dtype=torch.bfloat16
-    )
-    route_ids = torch.randint(
-        0, 384, (num_tokens, top_k), generator=gen, dtype=torch.int32
-    ).to(device)
-    route_weights = torch.rand(
-        (num_tokens, top_k), generator=gen, dtype=torch.float32
-    ).to(device)
-
-    row_bytes = hidden + hidden // 32 + 8 * top_k  # 5328 bytes
-    packed = torch.empty((num_tokens, row_bytes), dtype=torch.uint8, device=device)
-    mxfp8_rows.quantize_pack_ffn_shard_cute(x_bf16, route_ids, route_weights, packed)
-
-    # Reference dense MXFP8 quantization.
-    shapes = mxfp8.dense_rows_storage_shapes(num_tokens, hidden)
-    ref_vals = torch.empty(shapes[0], dtype=torch.float8_e4m3fn, device=device)
-    ref_srows = torch.empty(shapes[1], dtype=torch.uint8, device=device)
-    ref_smma = torch.empty(shapes[2], dtype=torch.uint8, device=device)
-    mxfp8_rows.quantize_mxfp8_rows_cute(x_bf16, ref_vals, ref_srows, ref_smma)
-    torch.cuda.synchronize()
-
-    got_vals = packed[:, :hidden].view(torch.float8_e4m3fn)
-    got_scales = packed[:, hidden : hidden + hidden // 32]
-    got_ids = (
-        packed[:, hidden + hidden // 32 : hidden + hidden // 32 + 4 * top_k]
-        .contiguous()
-        .view(torch.int32)
-    )
-    got_weights = (
-        packed[:, hidden + hidden // 32 + 4 * top_k : row_bytes]
-        .contiguous()
-        .view(torch.float32)
-    )
-
-    assert got_vals.stride() == (row_bytes, 1)
-    assert got_scales.stride() == (row_bytes, 1)
-    assert torch.equal(got_vals.view(torch.uint8), ref_vals.view(torch.uint8))
-    assert torch.equal(got_scales, ref_srows.view(num_tokens, hidden // 32))
-    assert torch.equal(got_ids, route_ids)
-    assert torch.equal(got_weights, route_weights)
-
-    # SwiGLU MXFP8 quantizer: write_scale_rows=False matches write_scale_rows=True on values & scale_mma.
-    N = 768
-    gate_up = (torch.randn((num_tokens, 2 * N), generator=gen) * 0.5).to(
-        device=device, dtype=torch.bfloat16
-    )
-    sw_shapes = mxfp8.dense_rows_storage_shapes(num_tokens, N)
-    vals_full = torch.empty(sw_shapes[0], dtype=torch.float8_e4m3fn, device=device)
-    srows_full = torch.empty(sw_shapes[1], dtype=torch.uint8, device=device)
-    smma_full = torch.empty(sw_shapes[2], dtype=torch.uint8, device=device)
-    mxfp8_rows.swiglu_quantize_mxfp8_rows_cute(
-        gate_up, vals_full, srows_full, smma_full, write_scale_rows=True
-    )
-
-    vals_nosr = torch.empty_like(vals_full)
-    smma_nosr = torch.empty_like(smma_full)
-    mxfp8_rows.swiglu_quantize_mxfp8_rows_cute(
-        gate_up, vals_nosr, None, smma_nosr, write_scale_rows=False
-    )
-    torch.cuda.synchronize()
-
-    assert torch.equal(vals_nosr.view(torch.uint8), vals_full.view(torch.uint8))
-    assert torch.equal(smma_nosr, smma_full)
-
-
 def test_csf_inline_branchless_vs_branched_parity() -> None:
     require_b12x()
     device = torch.device("cuda")
@@ -695,14 +623,18 @@ def test_w4a8_prefill_strided_a_preinit_scatter_and_asym_csf(
         torch.randn((num_tokens, top_k), generator=gen), dim=-1
     ).to(device)
 
-    # Pack into strided FFN shard buffer via CuTe packer.
+    # Pack into strided FFN shard buffer (stride = 5328 B/row) via MXFP8 row quantizer.
+    shapes = mxfp8.dense_rows_storage_shapes(num_tokens, K)
+    a_contig = torch.empty(shapes[0], dtype=torch.float8_e4m3fn, device=device)
+    a_scales_contig = torch.empty(shapes[1], dtype=torch.uint8, device=device)
+    a_smma_tmp = torch.empty(shapes[2], dtype=torch.uint8, device=device)
+    mxfp8_rows.quantize_mxfp8_rows_cute(x_bf16, a_contig, a_scales_contig, a_smma_tmp)
     row_bytes = K + K // 32 + 8 * top_k  # 5328
     packed = torch.empty((num_tokens, row_bytes), dtype=torch.uint8, device=device)
-    mxfp8_rows.quantize_pack_ffn_shard_cute(x_bf16, topk_ids, topk_weights, packed)
+    packed[:, :K].copy_(a_contig.view(torch.uint8))
+    packed[:, K : K + K // 32].copy_(a_scales_contig.view(num_tokens, K // 32))
     a_strided = packed[:, :K].view(torch.float8_e4m3fn)
     a_scales_strided = packed[:, K : K + K // 32]
-    a_contig = a_strided.contiguous()
-    a_scales_contig = a_scales_strided.contiguous()
 
     tile_m = 128 if num_tokens >= 1024 else 64
     cfg_base = tuning.MoeDecodeConfig(

@@ -12,8 +12,10 @@ from ..._lib.scratch import scratch_tensor
 from ...preparation.types import FrozenMapping, Plan, require_prepared
 from . import META
 from ._binding_ops import (
+    clear_pre_phase2_events,
     materialize_scale_templates,
     pop_pre_phase2_event,
+    pre_phase2_event_scope,
     prepared_moe_a4_prequant_out,
     prepared_moe_a4_quant_out,
     prepared_moe_mxfp8_out,
@@ -31,6 +33,7 @@ from ._binding_ops import (
     scale_templates,
     supports_prequant_a4,
     supports_prequant_mxfp8,
+    unregister_pre_phase2_event,
 )
 from ._compat import Caps
 from ._impl import (
@@ -122,6 +125,11 @@ from .weights import (
 )
 
 
+# Feature flags for dynamic W4A8/NVFP4 CSF split-phase paths.
+# Note: ``skip_w1_csf_decode=True`` is supported on dynamic CSF plans with
+# inline CSF, asymmetric Phase-2 CSF, split CSF SFB, or prepared
+# ``plane2_programs``; TrellisMX P8 and unprepared non-split CSF bindings
+# reject ``skip_w1_csf_decode=True`` with ``ValueError`` at ``bind()``.
 MOE_SUPPORTS_ASYM_CSF_PHASE2 = True
 MOE_SUPPORTS_SPLIT_SKIP_W1_CSF = True
 
@@ -298,6 +306,12 @@ def run(
         from torch.fx.experimental.proxy_tensor import get_proxy_mode
 
         if torch.compiler.is_compiling() or get_proxy_mode() is not None:
+            if pre_phase2_event is not None:
+                raise ValueError(
+                    "pre_phase2_event cannot be passed directly during torch.compile "
+                    "tracing; register it via register_pre_phase2_event(slot, event) "
+                    "and invoke the prepared custom op with pre_phase2_event_slot"
+                )
             from ._binding_ops import (
                 prepared_moe_mxfp8_out,
                 prepared_moe_out,
@@ -309,6 +323,9 @@ def run(
                 if binding.output_cast_target is not None
                 else binding.output
             )
+            skip_zero_scatter = bool(getattr(binding, "skip_zero_scatter", False))
+            pre_phase2_stream = int(getattr(binding, "pre_phase2_stream", 0) or 0)
+            skip_w1_csf_decode = bool(getattr(binding, "skip_w1_csf_decode", False))
             if getattr(binding, "router_logits", None) is not None:
                 from ._binding_ops import prepared_routed_moe_out
 
@@ -347,10 +364,10 @@ def run(
                     binding.output_expert_map,
                     binding.scales_expanded,
                     binding.compiler_a4_prefill,
-                    binding.skip_zero_scatter,
-                    binding.pre_phase2_stream,
+                    skip_zero_scatter,
+                    pre_phase2_stream,
                     0,
-                    binding.skip_w1_csf_decode,
+                    skip_w1_csf_decode,
                 )
                 return output
             prepared_moe_out(
@@ -369,15 +386,17 @@ def run(
                 binding.output_expert_map,
                 binding.scales_expanded,
                 binding.compiler_a4_prefill,
-                binding.skip_zero_scatter,
-                binding.pre_phase2_stream,
+                skip_zero_scatter,
+                pre_phase2_stream,
                 0,
-                binding.skip_w1_csf_decode,
+                skip_w1_csf_decode,
             )
             return output
     from ._token_outer import TokenOuterBinding
 
     if isinstance(binding, TokenOuterBinding):
+        if pre_phase2_event is not None:
+            torch.cuda.current_stream(binding.a.device).wait_event(pre_phase2_event)
         return binding.run()
     route_state = getattr(binding, "route_state", None)
     if route_state is not None:
@@ -864,6 +883,9 @@ __all__ = [
     "uses_expanded_nvfp4_scales",
     "register_pre_phase2_event",
     "pop_pre_phase2_event",
+    "unregister_pre_phase2_event",
+    "clear_pre_phase2_events",
+    "pre_phase2_event_scope",
     "is_supported",
     "nvfp4_decode_tc_direct_pool_supported",
     "nvfp4_prefill_direct_pool_supported",

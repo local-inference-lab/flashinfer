@@ -1038,13 +1038,17 @@ class FusedRouterTopKKernel:
                     elif cutlass.const_expr(self.renormalize):
                         ml = slot_logit if filled else Float32(-Float32.inf)
                         m_max = _warp_reduce_max_f32(ml)
+                        finite_max = (m_max > Float32(-Float32.inf)) and (
+                            m_max < Float32(Float32.inf)
+                        )
+                        safe_max = m_max if finite_max else Float32(0.0)
                         el = (
-                            cute.math.exp(ml - m_max, fastmath=False)
-                            if filled
+                            cute.math.exp(ml - safe_max, fastmath=False)
+                            if (filled and finite_max)
                             else Float32(0.0)
                         )
                         el_sum = _warp_reduce_sum_f32(el)
-                        w_val = el / el_sum
+                        w_val = el / el_sum if (el_sum > Float32(0.0)) else Float32(0.0)
                     else:
                         w_val = slot_logit if filled else Float32(0.0)
 
@@ -1150,6 +1154,27 @@ def compile_fused_router_topk(
             compile_spec=KernelCompileSpec.from_key("moe.fused_router_topk", 6, key),
         )
 
+    def _validate_tensor(
+        tensor: torch.Tensor,
+        name: str,
+        dtypes: tuple[torch.dtype, ...],
+        *,
+        align: int = 1,
+        min_numel: int = 1,
+    ) -> None:
+        if not isinstance(tensor, torch.Tensor):
+            raise TypeError(f"{name} must be a torch.Tensor")
+        if tensor.dtype not in dtypes:
+            raise ValueError(f"{name} must have dtype in {dtypes}, got {tensor.dtype}")
+        if not tensor.is_contiguous():
+            raise ValueError(f"{name} must be contiguous")
+        if tensor.numel() < min_numel:
+            raise ValueError(
+                f"{name} needs at least {min_numel} elements, got {tensor.numel()}"
+            )
+        if align > 1 and not hasattr(tensor, "fake_mode") and tensor.data_ptr() % align:
+            raise ValueError(f"{name} requires {align}-byte alignment")
+
     def run(
         x: torch.Tensor,
         weight: torch.Tensor,
@@ -1174,39 +1199,116 @@ def compile_fused_router_topk(
             raise ValueError(
                 f"FusedRouterTopK compiled for max_rows={max_rows}, got {rows}"
             )
+        if x.ndim != 2 or int(x.shape[1]) != hidden:
+            raise ValueError(
+                f"x must have shape (rows, {hidden}), got {tuple(x.shape)}"
+            )
+        if weight.ndim != 2 or tuple(weight.shape) != (experts, hidden):
+            raise ValueError(
+                f"weight must have shape ({experts}, {hidden}), got {tuple(weight.shape)}"
+            )
+        _validate_tensor(x, "x", (torch.bfloat16,), align=16, min_numel=rows * hidden)
+        _validate_tensor(
+            weight, "weight", (torch.bfloat16,), align=16, min_numel=experts * hidden
+        )
         min_partials = kernel.n_blocks * eff_split_k * rows * 16
-        if partials.numel() < min_partials:
-            raise ValueError(
-                f"partials needs at least {min_partials} floats, got {partials.numel()}"
-            )
+        _validate_tensor(
+            partials, "partials", (torch.float32,), align=16, min_numel=min_partials
+        )
         min_counters = kernel.n_blocks + 1
-        if arrive_counter.numel() < min_counters:
-            raise ValueError(
-                f"arrive_counter needs at least {min_counters} int32 entries, got {arrive_counter.numel()}"
-            )
+        _validate_tensor(
+            arrive_counter,
+            "arrive_counter",
+            (torch.int32,),
+            align=4,
+            min_numel=min_counters,
+        )
         if router_logits is None:
             raise ValueError("router_logits buffer [rows, experts] float32 is required")
+        _validate_tensor(
+            router_logits,
+            "router_logits",
+            (torch.float32,),
+            align=4,
+            min_numel=rows * experts,
+        )
+        _validate_tensor(
+            topk_logits,
+            "topk_logits",
+            (torch.float32,),
+            align=4,
+            min_numel=rows * top_k,
+        )
+        _validate_tensor(
+            topk_ids, "topk_ids", (torch.int32,), align=4, min_numel=rows * top_k
+        )
+        _validate_tensor(
+            topk_weights,
+            "topk_weights",
+            (torch.float32,),
+            align=4,
+            min_numel=rows * top_k,
+        )
+        bias_align = 16 if (not bias_is_bf16 and (experts % 4 == 0)) else 4
+        if has_correction_bias:
+            if correction_bias is None:
+                raise ValueError(
+                    "correction_bias is required when compiled with has_correction_bias=True"
+                )
+            _validate_tensor(
+                correction_bias,
+                "correction_bias",
+                (bias_dtype,),
+                align=bias_align,
+                min_numel=experts,
+            )
+            cb_t = correction_bias
+        else:
+            cb_t = partials
+        if has_image_bias:
+            if image_correction_bias is None:
+                raise ValueError(
+                    "image_correction_bias is required when compiled with has_image_bias=True"
+                )
+            if image_mask is None:
+                raise ValueError(
+                    "image_mask is required when compiled with has_image_bias=True"
+                )
+            _validate_tensor(
+                image_correction_bias,
+                "image_correction_bias",
+                (bias_dtype,),
+                align=bias_align,
+                min_numel=experts,
+            )
+            _validate_tensor(
+                image_mask,
+                "image_mask",
+                (torch.uint8, torch.bool),
+                align=1,
+                min_numel=rows,
+            )
+            ib_t = image_correction_bias
+            im_t = image_mask
+        else:
+            ib_t = partials
+            im_t = arrive_counter
+        if has_valid_tokens:
+            if num_valid_tokens is None:
+                raise ValueError(
+                    "num_valid_tokens is required when compiled with has_valid_tokens=True"
+                )
+            _validate_tensor(
+                num_valid_tokens,
+                "num_valid_tokens",
+                (torch.int32,),
+                align=4,
+                min_numel=1,
+            )
+            vt_t = num_valid_tokens
+        else:
+            vt_t = arrive_counter
         rl_t = router_logits
-        cb_t = (
-            correction_bias
-            if (has_correction_bias and correction_bias is not None)
-            else partials
-        )
-        ib_t = (
-            image_correction_bias
-            if (has_image_bias and image_correction_bias is not None)
-            else partials
-        )
-        im_t = (
-            image_mask
-            if (has_image_bias and image_mask is not None)
-            else arrive_counter
-        )
-        vt_t = (
-            num_valid_tokens
-            if (has_valid_tokens and num_valid_tokens is not None)
-            else arrive_counter
-        )
         stream_int = cuda_stream_to_int(stream)
         cs = cuda_stream_from_int_or_current(stream_int)
         run_compiled(
