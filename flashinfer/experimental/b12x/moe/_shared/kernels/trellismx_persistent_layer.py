@@ -185,6 +185,7 @@ from .persistent_layer._layout import (
     resolve_cuda_device_index,
     resolve_layer_max_rows,
     validate_compiled_meta,
+    validate_full_tail_attn_inputs,
     validate_positions_tensor,
     validate_rank_and_world_size,
     validate_sh_dn_k_stride,
@@ -4142,6 +4143,8 @@ def _compile_trellismx_pre_ffn_cached(
             "intermediate": int(intermediate),
             "oa": int(oa),
             "max_rows": int(max_rows),
+            "ctas_per_sm": int(ctas_per_sm),
+            "sm_count": int(sm_count),
             "use_pdl": bool(use_pdl),
             "score_func": str(score_func),
             "world_size": int(world_size),
@@ -4343,12 +4346,14 @@ def launch_trellismx_pre_ffn(
         missing = [k for k, v in required.items() if v is None]
         if missing:
             raise ValueError(f"mode='full_tail' requires tensors: {missing}")
-        assert o_attn is not None and ffn_norm is not None
+        assert o_attn is not None and cos_sin is not None and ffn_norm is not None
+        o_stride_val = validate_full_tail_attn_inputs(
+            o_attn, cos_sin, m_tokens, oa_dim, o_stride
+        )
         if ffn_norm.dtype not in (torch.bfloat16, torch.float32):
             raise ValueError(
                 f"ffn_norm must be bfloat16 or float32, got {ffn_norm.dtype}"
             )
-        o_stride_val = int(o_attn.stride(0)) if o_stride is None else int(o_stride)
         ffn_norm_is_bf16 = 1 if ffn_norm.dtype == torch.bfloat16 else 0
         y_norm_in_t = dummy
     else:
@@ -4441,11 +4446,15 @@ def launch_trellismx_pre_ffn(
             "intermediate": int(intermediate),
             "oa": int(oa_dim),
             "max_rows": int(resolved_max_rows),
+            "ctas_per_sm": int(ctas_per_sm),
             "world_size": int(world_size),
             "p8_input_mode": str(p8_input_mode),
             "score_func": str(score_func),
             "use_pdl": bool(use_pdl),
+            "two_shot_w0_min": int(two_shot_w0_min),
         }
+        if sm_count is not None:
+            expected_meta["sm_count"] = int(sm_count)
         if inbox_max_rows is not None:
             expected_meta["inbox_max_rows"] = int(inbox_max_rows)
         validate_compiled_meta(compiled, "trellismx_pre_ffn", expected_meta)
@@ -4604,6 +4613,8 @@ def _compile_trellismx_post_ffn_cached(
             "top_k": int(top_k),
             "hidden": int(hidden),
             "max_rows": int(max_rows),
+            "ctas_per_sm": int(ctas_per_sm),
+            "sm_count": int(sm_count),
             "use_pdl": bool(use_pdl),
             "world_size": int(world_size),
             "fp16_route_output": bool(fp16_route_output),
@@ -4750,7 +4761,20 @@ def launch_trellismx_post_ffn(
     else:
         peer_ptrs_t = dummy
 
-    fuse_post_mhc = pm_next_resid is not None or pm_next_norm_out is not None
+    fuse_post_mhc = any(
+        t is not None
+        for t in (
+            pm_resid1,
+            pm_ffn_post,
+            pm_ffn_comb,
+            pm_ffn_pre,
+            pm_next_norm,
+            pm_next_resid,
+            pm_next_norm_out,
+            pm_next_a_vals,
+            pm_next_a_smma,
+        )
+    )
     if fuse_post_mhc:
         required_pm = {
             "pm_resid1": pm_resid1,
@@ -4764,6 +4788,10 @@ def launch_trellismx_post_ffn(
         missing_pm = [k for k, v in required_pm.items() if v is None]
         if missing_pm:
             raise ValueError(f"fused post-FFN mHC requires tensors: {missing_pm}")
+        if (pm_next_a_vals is None) != (pm_next_a_smma is None):
+            raise ValueError(
+                "pm_next_a_vals and pm_next_a_smma must either both be provided or both be None"
+            )
         assert pm_next_norm is not None
         pm_norm_is_bf16 = 1 if pm_next_norm.dtype == torch.bfloat16 else 0
         pm_emit_mxfp8 = (
@@ -4819,12 +4847,15 @@ def launch_trellismx_post_ffn(
             "num_experts": int(num_experts),
             "top_k": int(resolved_topk),
             "max_rows": int(resolved_max_rows),
+            "ctas_per_sm": int(ctas_per_sm),
             "world_size": int(world_size),
             "fp16_route_output": bool(fp16_route_output),
             "has_shared_out": bool(has_shared),
             "fuse_post_mhc": bool(fuse_post_mhc),
             "use_pdl": bool(use_pdl),
         }
+        if sm_count is not None:
+            expected_meta["sm_count"] = int(sm_count)
         if inbox_max_rows is not None:
             expected_meta["inbox_max_rows"] = int(inbox_max_rows)
         validate_compiled_meta(compiled, "trellismx_post_ffn", expected_meta)

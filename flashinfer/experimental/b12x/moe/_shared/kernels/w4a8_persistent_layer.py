@@ -141,6 +141,7 @@ from .persistent_layer._layout import (
     resolve_cuda_device_index,
     resolve_layer_max_rows,
     validate_compiled_meta,
+    validate_full_tail_attn_inputs,
     validate_positions_tensor,
     validate_rank_and_world_size,
     validate_sh_dn_k_stride,
@@ -1789,6 +1790,8 @@ def _compile_w4a8_persistent_layer_cached(
             "intermediate": int(intermediate),
             "oa": int(oa),
             "max_rows": int(max_rows),
+            "ctas_per_sm": int(ctas_per_sm),
+            "sm_count": int(sm_count),
             "use_pdl": bool(use_pdl),
             "score_func": str(score_func),
             "csf_inline": bool(csf_inline),
@@ -2019,24 +2022,9 @@ def launch_w4a8_persistent_layer(
         assert ffn_norm is not None and resid1 is not None
         assert ffn_pre is not None and ffn_post is not None and ffn_comb is not None
 
-        num_o_groups = oa_dim // 1024
-        expected_o_cols = num_o_groups * LAYER_OAK
-        if o_attn.dtype != torch.bfloat16 or o_attn.ndim != 2:
-            raise ValueError(
-                f"o_attn must be 2D bfloat16, got shape={tuple(o_attn.shape)} dtype={o_attn.dtype}"
-            )
-        if o_attn.shape[0] < m_tokens or o_attn.shape[1] < expected_o_cols:
-            raise ValueError(
-                f"o_attn must have shape >= ({m_tokens}, {expected_o_cols}), got {tuple(o_attn.shape)}"
-            )
-        o_stride_val = int(o_attn.stride(0)) if o_stride is None else int(o_stride)
-        if cos_sin.dtype != torch.float32 or tuple(cos_sin.shape[:2]) != (
-            m_tokens,
-            LAYER_ROPE_DIM,
-        ):
-            raise ValueError(
-                f"cos_sin must be float32 ({m_tokens}, {LAYER_ROPE_DIM}), got {tuple(cos_sin.shape)} {cos_sin.dtype}"
-            )
+        o_stride_val = validate_full_tail_attn_inputs(
+            o_attn, cos_sin, m_tokens, oa_dim, o_stride
+        )
         if ffn_norm.dtype not in (torch.bfloat16, torch.float32):
             raise ValueError(
                 f"ffn_norm must be bfloat16 or float32, got {ffn_norm.dtype}"
@@ -2094,7 +2082,20 @@ def launch_w4a8_persistent_layer(
 
     # Post-FFN mHC & J_PN wiring: in full_tail, default pm_{resid1,ffn_post,ffn_comb,ffn_pre}
     # to the in-kernel J_OWNA / J_MIX output buffers!
-    fuse_post_mhc = pm_next_resid is not None or pm_next_norm_out is not None
+    fuse_post_mhc = any(
+        t is not None
+        for t in (
+            pm_resid1,
+            pm_ffn_post,
+            pm_ffn_comb,
+            pm_ffn_pre,
+            pm_next_norm,
+            pm_next_resid,
+            pm_next_norm_out,
+            pm_next_a_vals,
+            pm_next_a_smma,
+        )
+    )
     if fuse_post_mhc:
         if full_tail:
             pm_resid1 = resid1 if pm_resid1 is None else pm_resid1
@@ -2113,6 +2114,10 @@ def launch_w4a8_persistent_layer(
         missing_pm = [k for k, v in required_pm.items() if v is None]
         if missing_pm:
             raise ValueError(f"fused post-FFN mHC requires tensors: {missing_pm}")
+        if (pm_next_a_vals is None) != (pm_next_a_smma is None):
+            raise ValueError(
+                "pm_next_a_vals and pm_next_a_smma must either both be provided or both be None"
+            )
         assert pm_next_norm is not None
         pm_norm_is_bf16 = 1 if pm_next_norm.dtype == torch.bfloat16 else 0
         pm_emit_mxfp8 = (
@@ -2182,11 +2187,14 @@ def launch_w4a8_persistent_layer(
             "intermediate": int(intermediate),
             "oa": int(oa_dim),
             "max_rows": int(resolved_max_rows),
+            "ctas_per_sm": int(ctas_per_sm),
             "csf_inline": bool(csf_inline),
             "world_size": int(world_size),
             "fuse_post_mhc": bool(fuse_post_mhc),
             "score_func": str(score_func),
             "use_pdl": bool(use_pdl),
+            "two_shot_w0_min": int(two_shot_w0_min),
+            "two_shot_w1_min": int(two_shot_w1_min),
         }
         if inbox_max_rows is not None:
             expected_meta["inbox_max_rows"] = int(inbox_max_rows)

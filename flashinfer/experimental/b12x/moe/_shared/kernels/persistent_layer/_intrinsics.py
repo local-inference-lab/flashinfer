@@ -26,7 +26,12 @@ from cutlass.cutlass_dsl import T, dsl_user_op
 
 from b12x._lib.intrinsics.math import fmax_f32
 from b12x._lib.intrinsics.memory import (  # noqa: F401
+    ld_global_cg_f32,
     ld_global_cg_v4_u32,
+    ld_global_nc_f32 as ld_global_nc_f32_ro,
+    ld_global_nc_u32 as ld_global_nc_u32_ro,
+    ld_global_nc_v4_f32 as ld_global_nc_v4_f32_ro,
+    ld_global_nc_v4_u32_pure as ld_global_nc_v4_u32_ro,
     ld_shared_v2_u32,
 )
 
@@ -176,24 +181,6 @@ def ld_global_cg_u32(addr: Int64, *, loc=None, ip=None) -> Uint32:
 
 
 @dsl_user_op
-def ld_global_cg_f32(addr: Int64, *, loc=None, ip=None) -> Float32:
-    """32-bit L2-coherent float load."""
-    return Float32(
-        llvm.inline_asm(
-            T.f32(),
-            [Int64(addr).ir_value(loc=loc, ip=ip)],
-            "ld.global.cg.f32 $0, [$1];",
-            "=f,l",
-            has_side_effects=True,
-            is_align_stack=False,
-            asm_dialect=llvm.AsmDialect.AD_ATT,
-            loc=loc,
-            ip=ip,
-        )
-    )
-
-
-@dsl_user_op
 def ld_global_cg_i64(addr: Int64, *, loc=None, ip=None) -> Int64:
     """64-bit L2-coherent signed integer load."""
     return Int64(
@@ -284,24 +271,6 @@ def ld_global_nc_i32(addr: Int64, *, loc=None, ip=None) -> Int32:
 
 
 @dsl_user_op
-def ld_global_nc_u32_ro(addr: Int64, *, loc=None, ip=None) -> Uint32:
-    """Load 32-bit read-only unsigned integer via .nc."""
-    return Uint32(
-        llvm.inline_asm(
-            T.i32(),
-            [Int64(addr).ir_value(loc=loc, ip=ip)],
-            "ld.global.nc.u32 $0, [$1];",
-            "=r,l",
-            has_side_effects=False,
-            is_align_stack=False,
-            asm_dialect=llvm.AsmDialect.AD_ATT,
-            loc=loc,
-            ip=ip,
-        )
-    )
-
-
-@dsl_user_op
 def ld_global_nc_u16_zext_u32_ro(addr: Int64, *, loc=None, ip=None) -> Uint32:
     """Load 16-bit read-only unsigned integer via .nc, zero-extended to u32."""
     return Uint32(
@@ -334,66 +303,6 @@ def ld_global_nc_u8_zext_u32_ro(addr: Int64, *, loc=None, ip=None) -> Uint32:
             loc=loc,
             ip=ip,
         )
-    )
-
-
-@dsl_user_op
-def ld_global_nc_f32_ro(addr: Int64, *, loc=None, ip=None) -> Float32:
-    """Load 32-bit read-only float via .nc."""
-    return Float32(
-        llvm.inline_asm(
-            T.f32(),
-            [Int64(addr).ir_value(loc=loc, ip=ip)],
-            "ld.global.nc.f32 $0, [$1];",
-            "=f,l",
-            has_side_effects=False,
-            is_align_stack=False,
-            asm_dialect=llvm.AsmDialect.AD_ATT,
-            loc=loc,
-            ip=ip,
-        )
-    )
-
-
-@dsl_user_op
-def ld_global_nc_v4_f32_ro(
-    addr: Int64, *, loc=None, ip=None
-) -> Tuple[Float32, Float32, Float32, Float32]:
-    """Load 128-bit read-only float4 via .nc."""
-    res = llvm.inline_asm(
-        llvm.StructType.get_literal([T.f32()] * 4),
-        [Int64(addr).ir_value(loc=loc, ip=ip)],
-        "ld.global.nc.v4.f32 {$0, $1, $2, $3}, [$4];",
-        "=f,=f,=f,=f,l",
-        has_side_effects=False,
-        is_align_stack=False,
-        asm_dialect=llvm.AsmDialect.AD_ATT,
-        loc=loc,
-        ip=ip,
-    )
-    return tuple(
-        Float32(llvm.extractvalue(T.f32(), res, [i], loc=loc, ip=ip)) for i in range(4)
-    )
-
-
-@dsl_user_op
-def ld_global_nc_v4_u32_ro(
-    addr: Int64, *, loc=None, ip=None
-) -> Tuple[Uint32, Uint32, Uint32, Uint32]:
-    """Load 128-bit read-only uint4 via .nc."""
-    res = llvm.inline_asm(
-        llvm.StructType.get_literal([T.i32()] * 4),
-        [Int64(addr).ir_value(loc=loc, ip=ip)],
-        "ld.global.nc.v4.u32 {$0, $1, $2, $3}, [$4];",
-        "=r,=r,=r,=r,l",
-        has_side_effects=False,
-        is_align_stack=False,
-        asm_dialect=llvm.AsmDialect.AD_ATT,
-        loc=loc,
-        ip=ip,
-    )
-    return tuple(
-        Uint32(llvm.extractvalue(T.i32(), res, [i], loc=loc, ip=ip)) for i in range(4)
     )
 
 

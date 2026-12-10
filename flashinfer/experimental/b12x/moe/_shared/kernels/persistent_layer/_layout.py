@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
-import contextlib
 import functools
 import threading
 from types import MappingProxyType
 from typing import Any, Dict, Mapping, Sequence, Tuple
+import warnings
 
 import torch
+
+from b12x._lib.compile_plan import CompiledCuTeProgram, DeferredCuTeKernel, planning
 
 from ._push_v2 import (
     PUSH_V2_CHUNKS,
@@ -41,15 +43,20 @@ def validate_compiled_meta(
         else getattr(compiled, _COMPILED_META_ATTR, None)
     )
     if meta is None:
+        if isinstance(compiled, (CompiledCuTeProgram, DeferredCuTeKernel)):
+            raise ValueError(
+                f"compiled handle for {kind!r} is missing persistent specialization "
+                "metadata; compile via the matching compile_* helper"
+            )
         return
     if meta.get("kind") != str(kind):
         raise ValueError(
             f"compiled handle kind mismatch: expected {kind!r}, got {meta.get('kind')!r}"
         )
     mismatches = [
-        f"{k}: compiled={meta.get(k)!r}, launch={v!r}"
+        f"{k}: compiled={meta.get(k, '<missing>')!r}, launch={v!r}"
         for k, v in expected.items()
-        if k in meta and meta.get(k) != v
+        if k not in meta or meta[k] != v
     ]
     if mismatches:
         raise ValueError(
@@ -70,9 +77,11 @@ def materialize_default_executor(compiled: Any) -> None:
     """Eagerly materialize CUDA module on the active device for multi-GPU launches.
 
     Prevents lazy ``cuModuleLoadData`` context serialization behind an already-spinning
-    peer Push-v2 kernel while keeping access synchronized and resilient across DSL
-    versions where ``_default_executor`` or ``.to(None)`` may differ.
+    peer Push-v2 kernel while staying a no-op during compile planning (``DeferredCuTeKernel``)
+    and resilient across DSL versions where ``_default_executor`` or ``.to(None)`` may differ.
     """
+    if planning() or isinstance(compiled, DeferredCuTeKernel):
+        return
     if not hasattr(compiled, "to"):
         return
     inner = getattr(compiled, "_executable", compiled)
@@ -80,8 +89,52 @@ def materialize_default_executor(compiled: Any) -> None:
         return
     with _EXECUTOR_MATERIALIZE_LOCK:
         if getattr(inner, "_default_executor", None) is None:
-            with contextlib.suppress(Exception):
+            try:
                 inner._default_executor = inner.to(None)
+            except Exception as exc:
+                warnings.warn(
+                    f"failed to eagerly materialize default CuTe executor: {exc}",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
+
+
+def validate_full_tail_attn_inputs(
+    o_attn: torch.Tensor,
+    cos_sin: torch.Tensor,
+    m_tokens: int,
+    oa_dim: int,
+    o_stride: int | None = None,
+) -> int:
+    """Validate ``o_attn`` and ``cos_sin`` for ``mode='full_tail'`` and return ``o_stride``."""
+    num_o_groups = oa_dim // 1024
+    expected_o_cols = num_o_groups * LAYER_OAK
+    if o_attn.dtype != torch.bfloat16 or o_attn.ndim != 2:
+        raise ValueError(
+            f"o_attn must be 2D bfloat16, got shape={tuple(o_attn.shape)} dtype={o_attn.dtype}"
+        )
+    if o_attn.stride(1) != 1:
+        raise ValueError(
+            f"o_attn must be row-major with stride(1)==1, got strides={tuple(o_attn.stride())}"
+        )
+    if o_attn.shape[0] < m_tokens or o_attn.shape[1] < expected_o_cols:
+        raise ValueError(
+            f"o_attn must have shape >= ({m_tokens}, {expected_o_cols}), got {tuple(o_attn.shape)}"
+        )
+    o_stride_val = int(o_attn.stride(0)) if o_stride is None else int(o_stride)
+    if o_stride_val < expected_o_cols:
+        raise ValueError(f"o_stride must be >= {expected_o_cols}, got {o_stride_val}")
+    if (
+        cos_sin.dtype != torch.float32
+        or tuple(cos_sin.shape[:2]) != (m_tokens, LAYER_ROPE_DIM)
+        or not cos_sin.is_contiguous()
+    ):
+        raise ValueError(
+            f"cos_sin must be contiguous float32 ({m_tokens}, {LAYER_ROPE_DIM}), "
+            f"got shape={tuple(cos_sin.shape)} dtype={cos_sin.dtype} "
+            f"contiguous={cos_sin.is_contiguous()}"
+        )
+    return o_stride_val
 
 
 def validate_rank_and_world_size(

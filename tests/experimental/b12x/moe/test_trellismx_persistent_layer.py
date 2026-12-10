@@ -1406,7 +1406,8 @@ def test_persistent_shared_validators_and_executor_helper():
             raise RuntimeError("transient")
 
     failing = _FailingCompiled()
-    materialize_default_executor(failing)
+    with pytest.warns(RuntimeWarning, match="transient"):
+        materialize_default_executor(failing)
     assert failing._default_executor is None
 
 
@@ -1575,7 +1576,7 @@ def test_pack_peer_ptrs_tensor_guards(monkeypatch):
     with pytest.raises(ValueError, match="ffn_norm must be bfloat16 or float32"):
         persistent.launch_trellismx_pre_ffn(
             mode="full_tail",
-            o_attn=torch.empty((1, 4096), dtype=torch.bfloat16),
+            o_attn=torch.empty((1, 16384), dtype=torch.bfloat16),
             cos_sin=torch.empty((1, 64), dtype=torch.float32),
             wo_a_vals=dummy_u8,
             wo_a_scale_mma=dummy_u8,
@@ -1650,6 +1651,8 @@ def test_pack_peer_ptrs_tensor_guards(monkeypatch):
             "num_experts": 384,
             "top_k": 6,
             "max_rows": 8,
+            "ctas_per_sm": 2,
+            "sm_count": 188,
             "world_size": 1,
             "fp16_route_output": False,
             "has_shared_out": True,
@@ -1694,11 +1697,15 @@ def test_pack_peer_ptrs_tensor_guards(monkeypatch):
             "intermediate": 768,
             "oa": 3072,
             "max_rows": 8,
+            "ctas_per_sm": 2,
+            "sm_count": 188,
             "csf_inline": False,
             "world_size": 1,
             "fuse_post_mhc": True,
             "score_func": "sqrtsoftplus",
             "use_pdl": True,
+            "two_shot_w0_min": 16,
+            "two_shot_w1_min": 129,
         },
     )
     ws_w4a8 = torch.zeros(
@@ -1741,3 +1748,311 @@ def test_pack_peer_ptrs_tensor_guards(monkeypatch):
         dev1 = torch.device("cuda:1")
         with pytest.raises(ValueError, match="expected"):
             persistent.pack_peer_ptrs_tensor(packed, dev1, world_size=2)
+
+
+def test_persistent_host_guards_and_compile_planning():
+    """CPU unit tests for o_attn/cos_sin bounds, compiled meta completeness,
+    DeferredCuTeKernel planning safety, and partial pm_* rejection.
+    """
+    from b12x._lib.compile_plan import (
+        CompiledCuTeProgram,
+        DeferredCuTeKernel,
+        ProgramKey,
+        plan_compilations,
+    )
+    from b12x.moe import persistent
+    from b12x.moe._shared.kernels.persistent_layer import (
+        attach_compiled_meta,
+        materialize_default_executor,
+        validate_compiled_meta,
+        validate_full_tail_attn_inputs,
+    )
+
+    # 1. o_attn & cos_sin validation (shared helper + TrellisMX Pre-FFN + W4A8 Layer).
+    valid_o = torch.empty((2, 16384), dtype=torch.bfloat16)
+    valid_cs = torch.empty((2, 64), dtype=torch.float32)
+    assert validate_full_tail_attn_inputs(valid_o, valid_cs, 2, 4096) == 16384
+    with pytest.raises(ValueError, match="o_attn must have shape >="):
+        validate_full_tail_attn_inputs(
+            torch.empty((2, 4096), dtype=torch.bfloat16), valid_cs, 2, 4096
+        )
+    with pytest.raises(ValueError, match="stride\\(1\\)==1"):
+        validate_full_tail_attn_inputs(
+            torch.empty((2, 32768), dtype=torch.bfloat16)[:, ::2], valid_cs, 2, 4096
+        )
+    with pytest.raises(ValueError, match="o_stride must be >="):
+        validate_full_tail_attn_inputs(valid_o, valid_cs, 2, 4096, o_stride=8192)
+    with pytest.raises(ValueError, match="cos_sin must be contiguous"):
+        validate_full_tail_attn_inputs(
+            valid_o, torch.empty((2, 128), dtype=torch.float32)[:, ::2], 2, 4096
+        )
+
+    dummy_u8 = torch.empty((16,), dtype=torch.uint8)
+    ws_tmx_full = torch.empty(
+        (
+            persistent.trellismx_persistent_layer_workspace_nbytes(
+                1152, 8, full_tail=True
+            ),
+        ),
+        dtype=torch.uint8,
+    )
+    tmx_full_kwargs = dict(
+        mode="full_tail",
+        o_attn=torch.empty(
+            (1, 4096), dtype=torch.bfloat16
+        ),  # 4x undersized for oa=4096
+        cos_sin=torch.empty((1, 64), dtype=torch.float32),
+        wo_a_vals=dummy_u8,
+        wo_a_scale_mma=dummy_u8,
+        wo_b_vals=dummy_u8,
+        wo_b_scale_mma=dummy_u8,
+        resid0=dummy_u8,
+        attn_post=dummy_u8,
+        attn_comb=dummy_u8,
+        attn_pre=dummy_u8,
+        fn=dummy_u8,
+        hc_scale=dummy_u8,
+        hc_base=dummy_u8,
+        ffn_norm=torch.empty((LAYER_HIDDEN,), dtype=torch.bfloat16),
+        resid1=dummy_u8,
+        ffn_pre=dummy_u8,
+        ffn_post=dummy_u8,
+        ffn_comb=dummy_u8,
+        w_router=torch.empty((384, LAYER_HIDDEN), dtype=torch.bfloat16),
+        correction_bias=dummy_u8,
+        sh_gu_vals=torch.empty((2304, LAYER_HIDDEN), dtype=torch.uint8),
+        sh_gu_scale_mma=dummy_u8,
+        sh_dn_vals=torch.empty((LAYER_HIDDEN, 1152), dtype=torch.uint8),
+        sh_dn_scale_mma=dummy_u8,
+        gate_up_suh=dummy_u8,
+        p8_packed_a=dummy_u8,
+        p8_scale_flat=dummy_u8,
+        topk_ids_out=torch.empty((1, 6), dtype=torch.int32),
+        topk_weights_out=torch.empty((1, 6), dtype=torch.float32),
+        shared_out=torch.empty((1, LAYER_HIDDEN), dtype=torch.bfloat16),
+        ws=ws_tmx_full,
+    )
+    with pytest.raises(ValueError, match="o_attn must have shape >="):
+        persistent.launch_trellismx_pre_ffn(**tmx_full_kwargs)
+
+    # 2. validate_compiled_meta: missing keys, untagged CompiledCuTeProgram/DeferredCuTeKernel,
+    #    and ctas_per_sm / sm_count / two_shot_w*_min mismatches.
+    prog_key = ProgramKey("cute", "test.other.kernel", "other")
+    untagged_prog = CompiledCuTeProgram(object(), prog_key)
+    untagged_deferred = DeferredCuTeKernel(prog_key, ("mem", 0))
+    with pytest.raises(ValueError, match="missing persistent specialization metadata"):
+        validate_compiled_meta(
+            untagged_prog, "w4a8_persistent_layer", {"ctas_per_sm": 2}
+        )
+    with pytest.raises(ValueError, match="missing persistent specialization metadata"):
+        validate_compiled_meta(
+            untagged_deferred, "trellismx_pre_ffn", {"ctas_per_sm": 2}
+        )
+
+    class _Tagged:
+        pass
+
+    partial_meta = attach_compiled_meta(
+        _Tagged(), "w4a8_persistent_layer", {"mode": "ffn_only"}
+    )
+    with pytest.raises(ValueError, match="ctas_per_sm.*<missing>"):
+        validate_compiled_meta(
+            partial_meta,
+            "w4a8_persistent_layer",
+            {"mode": "ffn_only", "ctas_per_sm": 2},
+        )
+    full_meta = attach_compiled_meta(
+        _Tagged(),
+        "w4a8_persistent_layer",
+        {
+            "ctas_per_sm": 1,
+            "sm_count": 188,
+            "two_shot_w0_min": 16,
+            "two_shot_w1_min": 129,
+        },
+    )
+    with pytest.raises(ValueError, match="ctas_per_sm"):
+        validate_compiled_meta(
+            full_meta,
+            "w4a8_persistent_layer",
+            {
+                "ctas_per_sm": 2,
+                "sm_count": 188,
+                "two_shot_w0_min": 16,
+                "two_shot_w1_min": 129,
+            },
+        )
+    with pytest.raises(ValueError, match="two_shot_w0_min"):
+        validate_compiled_meta(
+            full_meta,
+            "w4a8_persistent_layer",
+            {
+                "ctas_per_sm": 1,
+                "sm_count": 188,
+                "two_shot_w0_min": 32,
+                "two_shot_w1_min": 129,
+            },
+        )
+    with pytest.raises(ValueError, match="sm_count"):
+        validate_compiled_meta(
+            full_meta,
+            "w4a8_persistent_layer",
+            {
+                "ctas_per_sm": 1,
+                "sm_count": 160,
+                "two_shot_w0_min": 16,
+                "two_shot_w1_min": 129,
+            },
+        )
+
+    # 3. materialize_default_executor must never touch DeferredCuTeKernel or execute under planning().
+    deferred = DeferredCuTeKernel(prog_key, ("mem", 1))
+    materialize_default_executor(deferred)
+    with plan_compilations():
+        materialize_default_executor(deferred)
+
+        class _PlanningTrap:
+            def to(self, _target):
+                raise AssertionError("must not materialize during plan_compilations()")
+
+        materialize_default_executor(_PlanningTrap())
+
+    # 4. Partial pm_* tensors must raise ValueError instead of silently disabling post-mHC/MXFP8.
+    ws_w4a8_ffn = torch.empty(
+        (
+            persistent.persistent_layer_workspace_nbytes(
+                768, 8, oa=3072, full_tail=False
+            ),
+        ),
+        dtype=torch.uint8,
+    )
+    w4a8_base = dict(
+        mode="ffn_only",
+        y_norm=torch.empty((1, LAYER_HIDDEN), dtype=torch.bfloat16),
+        w_router=torch.empty((384, LAYER_HIDDEN), dtype=torch.bfloat16),
+        correction_bias=dummy_u8,
+        w13_rp=dummy_u8,
+        w13_sfb=dummy_u8,
+        w2_rp=dummy_u8,
+        w2_sfb=dummy_u8,
+        sh_gu_vals=torch.empty((1536, LAYER_HIDDEN), dtype=torch.uint8),
+        sh_gu_scale_mma=dummy_u8,
+        sh_dn_vals=torch.empty((LAYER_HIDDEN, 768), dtype=torch.uint8),
+        sh_dn_scale_mma=dummy_u8,
+        ws=ws_w4a8_ffn,
+        combined_out=torch.empty((1, LAYER_HIDDEN), dtype=torch.bfloat16),
+        max_rows=8,
+    )
+    with pytest.raises(ValueError, match="fused post-FFN mHC requires tensors"):
+        persistent.launch_w4a8_persistent_layer(
+            **w4a8_base,
+            pm_next_norm=torch.empty((LAYER_HIDDEN,), dtype=torch.bfloat16),
+        )
+    with pytest.raises(ValueError, match="pm_next_a_vals and pm_next_a_smma"):
+        persistent.launch_w4a8_persistent_layer(
+            **w4a8_base,
+            pm_resid1=dummy_u8,
+            pm_ffn_post=dummy_u8,
+            pm_ffn_comb=dummy_u8,
+            pm_ffn_pre=dummy_u8,
+            pm_next_norm=torch.empty((LAYER_HIDDEN,), dtype=torch.bfloat16),
+            pm_next_resid=dummy_u8,
+            pm_next_norm_out=dummy_u8,
+            pm_next_a_vals=dummy_u8,
+        )
+
+    ws_tmx_post = torch.empty(
+        (
+            persistent.trellismx_persistent_layer_workspace_nbytes(
+                1152, 8, full_tail=False
+            ),
+        ),
+        dtype=torch.uint8,
+    )
+    tmx_post_base = dict(
+        routes=dummy_u8,
+        topk_weights=dummy_u8,
+        topk_ids=torch.empty((1, 6), dtype=torch.int32),
+        shared_out=torch.empty((1, LAYER_HIDDEN), dtype=torch.bfloat16),
+        ws=ws_tmx_post,
+        combined_out=torch.empty((1, LAYER_HIDDEN), dtype=torch.bfloat16),
+        full_tail=False,
+        max_rows=8,
+    )
+    with pytest.raises(ValueError, match="fused post-FFN mHC requires tensors"):
+        persistent.launch_trellismx_post_ffn(
+            **tmx_post_base,
+            pm_next_norm=torch.empty((LAYER_HIDDEN,), dtype=torch.bfloat16),
+        )
+    with pytest.raises(ValueError, match="pm_next_a_vals and pm_next_a_smma"):
+        persistent.launch_trellismx_post_ffn(
+            **tmx_post_base,
+            pm_resid1=dummy_u8,
+            pm_ffn_post=dummy_u8,
+            pm_ffn_comb=dummy_u8,
+            pm_ffn_pre=dummy_u8,
+            pm_next_norm=torch.empty((LAYER_HIDDEN,), dtype=torch.bfloat16),
+            pm_next_resid=dummy_u8,
+            pm_next_norm_out=dummy_u8,
+            pm_next_a_smma=dummy_u8,
+        )
+
+    # W4A8 persistent FFN: partial post_mhc dict & symmetric compiled= parameter check.
+    import inspect
+
+    assert (
+        "compiled"
+        in inspect.signature(persistent.launch_w4a8_persistent_ffn).parameters
+    )
+    ws_ffn = torch.empty(
+        (persistent.persistent_ffn_workspace_nbytes(768, 8),), dtype=torch.uint8
+    )
+    with pytest.raises(ValueError, match="post_mhc requires non-None tensors"):
+        persistent.launch_w4a8_persistent_ffn(
+            y_norm=torch.empty((1, LAYER_HIDDEN), dtype=torch.bfloat16),
+            w_router=torch.empty((384, LAYER_HIDDEN), dtype=torch.bfloat16),
+            correction_bias=dummy_u8,
+            w13_rp=dummy_u8,
+            w13_sfb=dummy_u8,
+            w2_rp=dummy_u8,
+            w2_sfb=dummy_u8,
+            sh_gu_vals=torch.empty((1536, LAYER_HIDDEN), dtype=torch.uint8),
+            sh_gu_scale_mma=dummy_u8,
+            sh_dn_vals=torch.empty((LAYER_HIDDEN, 768), dtype=torch.uint8),
+            sh_dn_scale_mma=dummy_u8,
+            workspace=ws_ffn,
+            out=torch.empty((1, LAYER_HIDDEN), dtype=torch.bfloat16),
+            top_k=6,
+            routed_scaling_factor=1.0,
+            max_rows=8,
+            post_mhc={"next_norm": torch.empty((LAYER_HIDDEN,), dtype=torch.bfloat16)},
+        )
+    with pytest.raises(ValueError, match="next_a_vals.*next_a_smma"):
+        persistent.launch_w4a8_persistent_ffn(
+            y_norm=torch.empty((1, LAYER_HIDDEN), dtype=torch.bfloat16),
+            w_router=torch.empty((384, LAYER_HIDDEN), dtype=torch.bfloat16),
+            correction_bias=dummy_u8,
+            w13_rp=dummy_u8,
+            w13_sfb=dummy_u8,
+            w2_rp=dummy_u8,
+            w2_sfb=dummy_u8,
+            sh_gu_vals=torch.empty((1536, LAYER_HIDDEN), dtype=torch.uint8),
+            sh_gu_scale_mma=dummy_u8,
+            sh_dn_vals=torch.empty((LAYER_HIDDEN, 768), dtype=torch.uint8),
+            sh_dn_scale_mma=dummy_u8,
+            workspace=ws_ffn,
+            out=torch.empty((1, LAYER_HIDDEN), dtype=torch.bfloat16),
+            top_k=6,
+            routed_scaling_factor=1.0,
+            max_rows=8,
+            post_mhc={
+                "resid1": dummy_u8,
+                "ffn_post": dummy_u8,
+                "ffn_comb": dummy_u8,
+                "ffn_pre": dummy_u8,
+                "next_norm": torch.empty((LAYER_HIDDEN,), dtype=torch.bfloat16),
+                "next_resid": dummy_u8,
+                "next_norm_out": dummy_u8,
+                "next_a_vals": dummy_u8,
+            },
+        )

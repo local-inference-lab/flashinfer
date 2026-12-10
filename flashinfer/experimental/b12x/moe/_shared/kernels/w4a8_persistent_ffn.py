@@ -88,6 +88,7 @@ from .persistent_layer._layout import (
     materialize_default_executor,
     resolve_cuda_device_index,
     resolve_layer_max_rows,
+    validate_compiled_meta,
     validate_positions_tensor,
     validate_rank_and_world_size,
     validate_sh_dn_k_stride,
@@ -6795,6 +6796,7 @@ def _compile_w4a8_persistent_ffn_cached(
             "intermediate": int(intermediate),
             "max_rows": int(max_rows),
             "ctas_per_sm": int(ctas_per_sm),
+            "sm_count": int(sm_count),
             "use_pdl": bool(use_pdl),
             "score_func": str(score_func),
             "csf_inline": bool(csf_inline),
@@ -6885,6 +6887,7 @@ def launch_w4a8_persistent_ffn(
     post_mhc: dict[str, Any] | None = None,
     two_shot_w1_min: int = PUSH_V2_TWO_SHOT_W1_MIN_M,
     inbox_max_rows: int | None = None,
+    compiled: Any | None = None,
 ) -> torch.Tensor:
     """Launch the native CuTe DSL persistent FFN megakernel (M = 1..96)."""
     if y_norm.ndim != 2 or y_norm.dtype != torch.bfloat16 or not y_norm.is_contiguous():
@@ -6968,16 +6971,20 @@ def launch_w4a8_persistent_ffn(
         positions, m_tokens, workspace
     )
 
-    device = y_norm.device
-    device_index = resolve_cuda_device_index(device)
-    peer_ptrs_tensor = (
-        pack_peer_ptrs_tensor(allreduce_peer_ptrs, device, world_size=world_size)
-        if world_size > 1
-        else workspace
-    )
-
     fuse_post = post_mhc is not None
     if fuse_post:
+        required_pm_keys = (
+            "resid1",
+            "ffn_post",
+            "ffn_comb",
+            "ffn_pre",
+            "next_norm",
+            "next_resid",
+            "next_norm_out",
+        )
+        missing_pm = [k for k in required_pm_keys if post_mhc.get(k) is None]
+        if missing_pm:
+            raise ValueError(f"post_mhc requires non-None tensors: {missing_pm}")
         pm_resid1 = post_mhc["resid1"]
         pm_ffn_post = post_mhc["ffn_post"]
         pm_ffn_comb = post_mhc["ffn_comb"]
@@ -6987,6 +6994,11 @@ def launch_w4a8_persistent_ffn(
         pm_next_norm_out = post_mhc["next_norm_out"]
         pm_next_a_vals = post_mhc.get("next_a_vals")
         pm_next_a_smma = post_mhc.get("next_a_smma")
+        if (pm_next_a_vals is None) != (pm_next_a_smma is None):
+            raise ValueError(
+                "post_mhc['next_a_vals'] and post_mhc['next_a_smma'] must either "
+                "both be provided or both be None"
+            )
         pm_emit_mx = (pm_next_a_vals is not None) and (pm_next_a_smma is not None)
         if not pm_emit_mx:
             pm_next_a_vals = workspace
@@ -7016,23 +7028,53 @@ def launch_w4a8_persistent_ffn(
         pm_norm_eps = 1e-6
         pm_min_amax = 0.0
 
-    compiled = compile_w4a8_persistent_ffn(
-        device_index,
-        num_experts=num_experts,
-        top_k=int(top_k),
-        hidden=hidden,
-        intermediate=resolved_inter,
-        max_rows=resolved_max_rows,
-        ctas_per_sm=resolved_cps,
-        sm_count=sm_count,
-        use_pdl=use_pdl,
-        score_func=score_func,
-        csf_inline=csf_inline,
-        world_size=world_size,
-        fuse_post_mhc=fuse_post,
-        two_shot_w1_min=two_shot_w1_min,
-        inbox_max_rows=inbox_max_rows,
+    device = y_norm.device
+    device_index = resolve_cuda_device_index(device)
+    peer_ptrs_tensor = (
+        pack_peer_ptrs_tensor(allreduce_peer_ptrs, device, world_size=world_size)
+        if world_size > 1
+        else workspace
     )
+
+    if compiled is None:
+        compiled = compile_w4a8_persistent_ffn(
+            device_index,
+            num_experts=num_experts,
+            top_k=int(top_k),
+            hidden=hidden,
+            intermediate=resolved_inter,
+            max_rows=resolved_max_rows,
+            ctas_per_sm=resolved_cps,
+            sm_count=sm_count,
+            use_pdl=use_pdl,
+            score_func=score_func,
+            csf_inline=csf_inline,
+            world_size=world_size,
+            fuse_post_mhc=fuse_post,
+            two_shot_w1_min=two_shot_w1_min,
+            inbox_max_rows=inbox_max_rows,
+        )
+    else:
+        expected_meta = {
+            "device_index": int(device_index),
+            "num_experts": int(num_experts),
+            "top_k": int(top_k),
+            "hidden": int(hidden),
+            "intermediate": int(resolved_inter),
+            "max_rows": int(resolved_max_rows),
+            "ctas_per_sm": int(resolved_cps),
+            "use_pdl": bool(use_pdl),
+            "score_func": str(score_func),
+            "csf_inline": bool(csf_inline),
+            "world_size": int(world_size),
+            "fuse_post_mhc": bool(fuse_post),
+            "two_shot_w1_min": int(two_shot_w1_min),
+        }
+        if sm_count is not None:
+            expected_meta["sm_count"] = int(sm_count)
+        if inbox_max_rows is not None:
+            expected_meta["inbox_max_rows"] = int(inbox_max_rows)
+        validate_compiled_meta(compiled, "w4a8_persistent_ffn", expected_meta)
 
     def ptr(tensor: torch.Tensor, align: int = 16):
         return make_ptr(
