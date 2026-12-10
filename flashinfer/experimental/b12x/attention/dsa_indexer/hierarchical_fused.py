@@ -1741,26 +1741,29 @@ class MultiQueryHierarchicalMXFP4:
         )
 
         use_weighted = cutlass.Boolean(False)
+        use_weighted_fallback = cutlass.Boolean(False)
         assigned_ctas = Int32(0)
         group_start = Int32(0)
         group_end = Int32(0)
         if cutlass.const_expr(self.q_tile <= 6):
-            use_req_aligned = (
+            host_use_req_aligned = (
                 (request_mode == Int32(2))
                 & (num_requests > Int32(0))
                 & (Int64(rows) <= Int64(num_requests) * Int64(self.q_tile))
             )
+            use_req_aligned = host_use_req_aligned
             if use_req_aligned:
                 use_req_aligned = (Int32(request_meta[0]) == Int32(0)) & (
                     Int32(request_meta[num_requests]) >= rows
                 )
             if cutlass.const_expr(self.weighted_split):
-                use_weighted = (
-                    use_req_aligned
+                host_use_weighted = (
+                    host_use_req_aligned
                     & (num_requests >= Int32(2))
                     & (num_requests <= Int32(_MAX_WEIGHTED_REQS))
                     & (Int32(self.launch_ctas) >= num_requests)
                 )
+                use_weighted = host_use_weighted & use_req_aligned
                 if use_weighted:
                     num_groups = num_requests
                     group, partition, assigned_ctas = _assign_weighted_req_partition(
@@ -1788,7 +1791,57 @@ class MultiQueryHierarchicalMXFP4:
                     else:
                         group_start = Int32(0)
                         group_end = Int32(0)
+                elif host_use_weighted:
+                    # Host launched grid_x = self.launch_ctas, but device validation
+                    # rejected request-aligned mode (e.g., padded query_start_loc).
+                    # Uniformly partition [0, ceil(rows / q_tile)) across gx_u CTAs
+                    # so all rows are covered and remainder CTAs stay idle.
+                    use_weighted_fallback = cutlass.Boolean(True)
+                    base_groups = (rows + Int32(self.q_tile - 1)) // Int32(self.q_tile)
+                    if base_groups > Int32(0):
+                        ctas_per_group = cutlass.max(
+                            Int32(1),
+                            cutlass.min(Int32(self.ctas), Int32(gx_u) // base_groups),
+                        )
+                        active_ctas = base_groups * ctas_per_group
+                        if block < active_ctas:
+                            num_groups = base_groups
+                            group = base_groups - Int32(1) - (block // ctas_per_group)
+                            partition = block % ctas_per_group
+                            assigned_ctas = ctas_per_group
+                            group_start = group * Int32(self.q_tile)
+                            group_end = cutlass.min(
+                                group_start + Int32(self.q_tile), rows
+                            )
+                        else:
+                            group = Int32(-1)
+                            partition = Int32(0)
+                            assigned_ctas = Int32(0)
+                            group_start = Int32(0)
+                            group_end = Int32(0)
+                    else:
+                        group = Int32(-1)
+                        partition = Int32(0)
+                        assigned_ctas = Int32(0)
+                        group_start = Int32(0)
+                        group_end = Int32(0)
                 else:
+                    if group >= Int32(0):
+                        group_start = (
+                            Int32(request_meta[group])
+                            if use_req_aligned
+                            else group * Int32(self.q_tile)
+                        )
+                        group_end = (
+                            cutlass.min(Int32(request_meta[group + Int32(1)]), rows)
+                            if use_req_aligned
+                            else cutlass.min(group_start + Int32(self.q_tile), rows)
+                        )
+                    else:
+                        group_start = Int32(0)
+                        group_end = Int32(0)
+            else:
+                if group >= Int32(0):
                     group_start = (
                         Int32(request_meta[group])
                         if use_req_aligned
@@ -1799,17 +1852,9 @@ class MultiQueryHierarchicalMXFP4:
                         if use_req_aligned
                         else cutlass.min(group_start + Int32(self.q_tile), rows)
                     )
-            else:
-                group_start = (
-                    Int32(request_meta[group])
-                    if use_req_aligned
-                    else group * Int32(self.q_tile)
-                )
-                group_end = (
-                    cutlass.min(Int32(request_meta[group + Int32(1)]), rows)
-                    if use_req_aligned
-                    else cutlass.min(group_start + Int32(self.q_tile), rows)
-                )
+                else:
+                    group_start = Int32(0)
+                    group_end = Int32(0)
         else:
             use_req_aligned = False
             group_start = group * Int32(self.q_tile)
@@ -1885,7 +1930,9 @@ class MultiQueryHierarchicalMXFP4:
                     if use_weighted:
                         eff_ctas = assigned_ctas
                     else:
-                        eff_cap = Int32(self.ctas)
+                        eff_cap = (
+                            assigned_ctas if use_weighted_fallback else Int32(self.ctas)
+                        )
                         if cutlass.const_expr(self.min_keys_per_cta < 2048):
                             if num_groups <= Int32(2):
                                 small_cap = Int32(_DSA_INDEXER_SMALL_GROUP_EFF_CTA_CAP)
@@ -2021,7 +2068,7 @@ class MultiQueryHierarchicalMXFP4:
                 # L2 reuse (num_groups <= 2) OR the aggregate distinct-request K
                 # footprint exceeds ~96 MiB (e.g. C=16 128K = 142.6 MiB > 96 MiB).
                 shared_page_table = (page_row_stride == Int64(0)) & (
-                    request_mode != Int32(1)
+                    request_mode == Int32(0)
                 )
                 k_pool_groups = Int64(1) if shared_page_table else Int64(num_groups)
                 evict_k = ((num_groups <= Int32(2)) & (max_extent > Int32(16384))) | (
@@ -2078,7 +2125,7 @@ class MultiQueryHierarchicalMXFP4:
                 )
                 safe_2tile = Int32(carry_cap - 2 * self.tile_keys)
                 trim_thresh = Int32(carry_cap - self.tile_keys)
-                fast_prow_valid = (request_mode != Int32(1)) | (
+                fast_prow_valid = (request_mode == Int32(0)) | (
                     (prow0_chk >= Int32(0)) & (prow0_chk < num_requests)
                 )
                 can_hoist_k = (
@@ -2264,10 +2311,10 @@ class MultiQueryHierarchicalMXFP4:
                                     (prow_idx != last_prow)
                                     & (
                                         (page_row_stride != Int64(0))
-                                        | (request_mode == Int32(1))
+                                        | (request_mode != Int32(0))
                                     )
                                 ):
-                                    prow_valid = (request_mode != Int32(1)) | (
+                                    prow_valid = (request_mode == Int32(0)) | (
                                         (prow_idx >= Int32(0))
                                         & (prow_idx < num_requests)
                                     )

@@ -396,6 +396,24 @@ def _query(caps, invocation):
     operands = invocation.get("operands", FrozenMapping())
     if not isinstance(operands, FrozenMapping):
         raise ValueError("DSA invocation operands must be immutable metadata")
+    if (
+        caps.cache_format == "mxfp4"
+        and getattr(caps, "persistent_merge_state", False)
+        and operands.get("persistent_merge_state") is None
+    ):
+        operands = FrozenMapping(
+            {
+                **dict(operands),
+                "persistent_merge_state": FrozenMapping(
+                    {
+                        "shape": (1,),
+                        "strides": (1,),
+                        "dtype": "int32",
+                        "alignment": 16,
+                    }
+                ),
+            }
+        )
     if caps.cache_format != "mxfp4" and any(
         name not in operands or operands[name] is None
         for name in _OPERANDS

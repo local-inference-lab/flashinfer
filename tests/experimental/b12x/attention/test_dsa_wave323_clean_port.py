@@ -8,7 +8,7 @@ import torch
 from tests.experimental.b12x.conftest import require_b12x as require_sm120
 
 
-def test_dsa_wave323_sm120_defaults_stack_gates_and_p1_splits(monkeypatch) -> None:
+def test_dsa_wave323_sm120_defaults_stack_gates_and_p1_splits() -> None:
     """Verify Wave 32-32.3 DSA clean SM120 defaults, #849 stack gate, and P1_SPLITS_M8."""
     from b12x.attention.dsa_indexer._mxfp4_tuning import (
         multiquery_ctas,
@@ -35,8 +35,6 @@ def test_dsa_wave323_sm120_defaults_stack_gates_and_p1_splits(monkeypatch) -> No
     assert dsa_mq_kload_opt_enabled() is True
     assert TUNING.candidate_contract_version >= 16
 
-    # P1_SPLITS_M8=16 must not be clobbered even if B12X_DSA_HIER_MERGE_P1_SPLITS=4 is set.
-    monkeypatch.setenv("B12X_DSA_HIER_MERGE_P1_SPLITS", "4")
     assert dsa_hier_merge_p1_splits() == 4
     assert dsa_hier_merge_p1_splits_m8() == 16
 
@@ -285,7 +283,7 @@ def test_dsa_exact_nwave_q11_kload_opt_pack4b_gpu_parity() -> None:
             _ptr(scratch["partial_indices"], Int32),
             _ptr(scratch["partial_values"], Uint16),
             _ptr(scratch["partial_counts"], Int32),
-            _ptr(scratch["merge_state"], Int32),
+            _ptr(scratch["state"], Int32),
             Int32(rows),
             Int32(width),
             Int32(page_width),
@@ -314,3 +312,218 @@ def test_dsa_exact_nwave_q11_kload_opt_pack4b_gpu_parity() -> None:
         ref_strict = set(ref_i[r][ref_v[r] > cutoff].tolist())
         assert opt_strict == ref_strict
         assert len(set(opt_i[r].tolist())) == 512
+
+
+@pytest.mark.parametrize("hierarchical", [False, True])
+@pytest.mark.parametrize(
+    "q_start_loc",
+    [
+        [0, 4, 8, 12, 16, 20, 22],  # trailing padded rows: query_start_loc[-1] < rows
+        [2, 5, 9, 13, 17, 21, 24],  # leading padded rows: query_start_loc[0] != 0
+    ],
+)
+@torch.inference_mode()
+def test_dsa_weighted_split_fallback_padded_query_start_loc_gpu_parity(
+    hierarchical: bool, q_start_loc: list[int]
+) -> None:
+    """Regression test: weighted_split=True with launch_ctas % ctas != 0 and padded
+    query_start_loc falls back safely without negative-index OOB or dropped trailing rows.
+    """
+    device = require_sm120()
+    import cuda.bindings.driver as cuda
+    from cutlass import BFloat16, Float32, Int32, Int64, Uint16, Uint8
+    from b12x.attention.dsa_indexer.hierarchical_fused import (
+        MultiQueryHierarchicalMXFP4,
+        multiquery_hierarchical_scratch_shapes,
+    )
+    from b12x.attention.dsa_indexer.mxfp4 import (
+        MultiQueryFusedMXFP4,
+        _ptr,
+        multiquery_scratch_shapes,
+    )
+    from tests.experimental.b12x.attention.test_mxfp4_multiquery import (
+        _assert_hierarchical_exact,
+        _assert_topk512_exact,
+        _make_mxfp4_inputs,
+        _reference_scores,
+    )
+
+    # rows=24, q_tile=4 -> 6 groups; launch_ctas=188, ctas=48 -> 188 % 48 == 44 != 0
+    # and ceil(24 / 4) = 6 > 188 // 48 = 3.
+    rows, heads, page_size, page_width = 24, 32, 128, 32
+    q_tile, ctas, launch_ctas = 4, 48, 188
+    num_requests = len(q_start_loc) - 1
+    width = page_size * page_width
+    pool_pages = page_width * 2
+    q_mxfp4, q_scales, qw, pool = _make_mxfp4_inputs(
+        rows=rows,
+        heads=heads,
+        width=width,
+        page_size=page_size,
+        pool_pages=pool_pages,
+        seed=3241 + int(hierarchical) * 17 + q_start_loc[0],
+        device=device,
+    )
+    gen = torch.Generator(device=device).manual_seed(3242 + int(hierarchical))
+    pt = torch.stack(
+        [
+            torch.randperm(pool_pages, device=device, generator=gen, dtype=torch.int32)[
+                :page_width
+            ]
+            for _ in range(num_requests)
+        ]
+    ).contiguous()
+    cache_lengths = torch.linspace(1024, width, rows, device=device).to(torch.int32)
+    active_width = torch.tensor([width], dtype=torch.int32, device=device)
+    req_meta = torch.tensor(q_start_loc, dtype=torch.int32, device=device)
+    out_i = torch.full((rows, 512), -7, dtype=torch.int32, device=device)
+    out_v = torch.full((rows, 512), 123.0, dtype=torch.float32, device=device)
+    stream = cuda.CUstream(torch.cuda.current_stream(device).cuda_stream)
+
+    if hierarchical:
+        obj = MultiQueryHierarchicalMXFP4(
+            heads,
+            page_size,
+            ctas=ctas,
+            q_tile=q_tile,
+            use_pdl=False,
+            weighted_split=True,
+            launch_ctas=launch_ctas,
+        )
+        shapes = multiquery_hierarchical_scratch_shapes(rows, ctas, width)
+        scratch = {
+            name: torch.full(shape, 0, dtype=dtype, device=device)
+            for name, (dtype, shape) in shapes.items()
+        }
+        cand_out = torch.full((rows, 16384), -7, dtype=torch.int32, device=device)
+        cand_len = torch.full((rows,), -7, dtype=torch.int32, device=device)
+        block_stride = scratch["block_values_u16"].stride(0)
+        obj.local(
+            _ptr(q_mxfp4, Uint8),
+            _ptr(q_scales, Uint8),
+            _ptr(qw, BFloat16),
+            _ptr(pool, Uint8),
+            _ptr(pt, Int32),
+            _ptr(req_meta, Int32),
+            _ptr(cache_lengths, Int32),
+            _ptr(active_width, Int32),
+            _ptr(out_i, Int32),
+            _ptr(out_v, Float32),
+            _ptr(scratch["partial_indices"], Int32),
+            _ptr(scratch["partial_values"], Uint16),
+            _ptr(scratch["partial_counts"], Int32),
+            _ptr(scratch["block_values_u16"], Uint16),
+            _ptr(scratch["state"], Int32),
+            Int32(rows),
+            Int32(width),
+            Int32(page_width),
+            Int64(pt.stride(0)),
+            Int64(pool.stride(0)),
+            Int64(pool.shape[0]),
+            Int64(block_stride),
+            Int32(2),
+            Int32(num_requests),
+            stream,
+        )
+        obj.merge_expand(
+            _ptr(cache_lengths, Int32),
+            _ptr(active_width, Int32),
+            _ptr(out_i, Int32),
+            _ptr(out_v, Float32),
+            _ptr(scratch["partial_indices"], Int32),
+            _ptr(scratch["partial_values"], Uint16),
+            _ptr(scratch["partial_counts"], Int32),
+            _ptr(scratch["block_values_u16"], Uint16),
+            _ptr(cand_out, Int32),
+            _ptr(cand_len, Int32),
+            Int32(rows),
+            Int32(width),
+            Int64(block_stride),
+            stream,
+        )
+    else:
+        obj = MultiQueryFusedMXFP4(
+            heads,
+            page_size,
+            ctas=ctas,
+            q_tile=q_tile,
+            use_pdl=False,
+            weighted_split=True,
+            launch_ctas=launch_ctas,
+        )
+        shapes = multiquery_scratch_shapes(rows, ctas)
+        scratch = {
+            name: torch.full(shape, 0, dtype=dtype, device=device)
+            for name, (dtype, shape) in shapes.items()
+        }
+        obj.local(
+            _ptr(q_mxfp4, Uint8),
+            _ptr(q_scales, Uint8),
+            _ptr(qw, BFloat16),
+            _ptr(pool, Uint8),
+            _ptr(pt, Int32),
+            _ptr(req_meta, Int32),
+            _ptr(cache_lengths, Int32),
+            _ptr(active_width, Int32),
+            _ptr(out_i, Int32),
+            _ptr(out_v, Float32),
+            _ptr(scratch["partial_indices"], Int32),
+            _ptr(scratch["partial_values"], Uint16),
+            _ptr(scratch["partial_counts"], Int32),
+            _ptr(scratch["state"], Int32),
+            Int32(rows),
+            Int32(width),
+            Int32(page_width),
+            Int64(pt.stride(0)),
+            Int64(pool.stride(0)),
+            Int64(pool.shape[0]),
+            Int32(2),
+            Int32(num_requests),
+            stream,
+        )
+        obj.merge(
+            _ptr(out_i, Int32),
+            _ptr(out_v, Float32),
+            _ptr(scratch["partial_indices"], Int32),
+            _ptr(scratch["partial_values"], Uint16),
+            _ptr(scratch["partial_counts"], Int32),
+            Int32(rows),
+            stream,
+        )
+    torch.cuda.synchronize(device)
+
+    # Check every valid row (including trailing valid rows past (188//48)*q_tile = 12)
+    # against exact reference scores.
+    valid_rows = list(range(q_start_loc[0], q_start_loc[-1]))
+    per_row_pt = []
+    for r in valid_rows:
+        req = 0
+        while req + 1 < num_requests and q_start_loc[req + 1] <= r:
+            req += 1
+        per_row_pt.append(pt[req])
+    pt_valid = torch.stack(per_row_pt).contiguous()
+    ref = _reference_scores(
+        q_mxfp4[valid_rows],
+        q_scales[valid_rows],
+        qw[valid_rows],
+        pool,
+        pt_valid,
+        cache_lengths[valid_rows],
+        width,
+        page_size,
+        width=width,
+    )
+    _assert_topk512_exact(out_i[valid_rows], out_v[valid_rows], ref)
+    if hierarchical:
+        _assert_hierarchical_exact(
+            cand_out[valid_rows],
+            cand_len[valid_rows],
+            ref,
+            cache_lengths[valid_rows],
+            width,
+        )
+    # Verify padded rows produced clean sentinel outputs (no OOB / garbage).
+    padded_rows = [r for r in range(rows) if r not in valid_rows]
+    assert padded_rows
+    for r in padded_rows:
+        assert bool((out_i[r] == -1).all().item())

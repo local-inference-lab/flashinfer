@@ -230,9 +230,9 @@ class _Quantize:
 
 
 class _QuantizeWithRope:
-    """Fused tail-64 split Q-RoPE + MXFP4 (E2M1 + UE8M0) query quantizer.
+    """Fused tail-64 interleaved Q-RoPE + MXFP4 (E2M1 + UE8M0) query quantizer.
 
-    For groups 2 and 3 (dimensions 64..127), applies split-half RoPE using
+    For groups 2 and 3 (dimensions 64..127), applies interleaved-pair RoPE using
     ``angles`` packed as ``[cos(:32), sin(:32)]`` per token, rounds rotated
     elements to BF16, then quantizes all 4 groups (32 elems each) to MXFP4.
     """
@@ -1604,6 +1604,11 @@ def prepare_fused_mxfp4(
     remain mutable at fixed addresses. The returned callable resets its fixed
     merge arena, scores and selects without a context-sized score tensor, and
     sorts selected logical positions. Hierarchical block production is separate.
+
+    When ``persistent_merge_state`` is supplied, the kernel compiles with
+    in-kernel ``self_reset=True`` and omits ``_FusedStateReset``. The caller
+    must zero-initialize ``persistent_merge_state`` before first execution; each
+    launch restores its state words back to zero before returning.
     """
     from .fused_indexer import (
         DSAFusedIndexerKernel,
@@ -1612,7 +1617,6 @@ def prepare_fused_mxfp4(
         _COOP_STATE_WORDS,
         _FUSED_COARSE1,
         _FUSED_STATE_ARRIVAL,
-        dsa_fused_self_reset_enabled,
     )
     from .kernel import _to_kernel_tensor
 
@@ -1898,13 +1902,15 @@ def prepare_fused_mxfp4(
     return prepared
 
 
-def _check(tensor, name, shape, dtype, device):
+def _check(tensor, name, shape, dtype, device, *, align: int = 1):
     if tensor is None or tuple(tensor.shape) != tuple(shape):
         raise ValueError(f"{name} must have shape {shape}")
     if tensor.dtype != dtype:
         raise TypeError(f"{name} must have dtype {dtype}")
     if tensor.device != device or not tensor.is_contiguous():
         raise ValueError(f"{name} must be contiguous on {device}")
+    if align > 1 and not hasattr(tensor, "fake_mode") and tensor.data_ptr() % align:
+        raise ValueError(f"{name} requires {align}-byte alignment")
 
 
 def _quantize_q_mxfp4(
@@ -1918,15 +1924,28 @@ def _quantize_q_mxfp4(
     """Run the prepared query-quantizer launcher into caller-owned buffers.
 
     When ``angles`` (shape ``(tokens, 64)`` float32, packed ``[cos(:32), sin(:32)]``)
-    is provided, fuses tail-64 split Q-RoPE (rounded to BF16) into the CuTe quantizer.
+    is provided, fuses tail-64 interleaved Q-RoPE (rounded to BF16) into the CuTe
+    quantizer. ``query`` and ``angles`` require 16-byte alignment; ``q_mxfp4`` and
+    ``q_scales`` require 4-byte alignment.
     """
     if query.ndim < 2 or query.shape[-1] != 128:
         raise ValueError("query must have shape (...,128)")
-    _check(query, "query", query.shape, torch.bfloat16, query.device)
-    _check(q_mxfp4, "q_mxfp4", (*query.shape[:-1], 64), torch.uint8, query.device)
-    _check(q_scales, "q_scales", (*query.shape[:-1], 4), torch.uint8, query.device)
+    _check(query, "query", query.shape, torch.bfloat16, query.device, align=16)
+    _check(
+        q_mxfp4, "q_mxfp4", (*query.shape[:-1], 64), torch.uint8, query.device, align=4
+    )
+    _check(
+        q_scales, "q_scales", (*query.shape[:-1], 4), torch.uint8, query.device, align=4
+    )
     if angles is not None:
-        _check(angles, "angles", (query.shape[0], 64), torch.float32, query.device)
+        _check(
+            angles,
+            "angles",
+            (query.shape[0], 64),
+            torch.float32,
+            query.device,
+            align=16,
+        )
     rows = query.numel() // 128
     if rows:
         use_pdl = (
@@ -1967,8 +1986,15 @@ def _quantize_write_index_k_mxfp4(
     page_bytes = index_mxfp4_page_bytes(page_size)
     if keys.ndim != 2 or keys.shape[1] != 128:
         raise ValueError("keys must have shape (rows,128)")
-    _check(keys, "keys", keys.shape, torch.bfloat16, keys.device)
-    _check(slot_mapping, "slot_mapping", (keys.shape[0],), torch.int64, keys.device)
+    _check(keys, "keys", keys.shape, torch.bfloat16, keys.device, align=16)
+    _check(
+        slot_mapping,
+        "slot_mapping",
+        (keys.shape[0],),
+        torch.int64,
+        keys.device,
+        align=8,
+    )
     _check_pool(index_k_cache, page_bytes, keys.device)
     if keys.shape[0]:
         use_pdl = (
@@ -3229,7 +3255,7 @@ def multiquery_scratch_shapes(rows: int, ctas: int, *, merge_splits: int = 1) ->
         "partial_indices": (torch.int32, partial_shape),
         "partial_values": (torch.int16, partial_shape),
         "partial_counts": (torch.int32, count_shape),
-        "merge_state": (torch.int32, (2,)),
+        "state": (torch.int32, (2,)),
     }
 
 
@@ -3273,11 +3299,6 @@ def dsa_mq_hoist_qs_enabled() -> bool:
 def dsa_mq_pack4b_enabled() -> bool:
     """SM120 default ON: 4B packed carry fallback when carry5b is disabled."""
     return True
-
-
-def dsa_mq_pack4b_explicit_override() -> bool:
-    """No env override: carry5b is the clean SM120 default."""
-    return False
 
 
 def dsa_mq_cut_f32_enabled() -> bool:
@@ -3895,18 +3916,10 @@ class MultiQueryFusedMXFP4:
         # Wave 30.9 PF30.9-3A(ii) + Wave 30.10 S3.1: lossless 5B split carry
         # (single compile-time path, 24-bit rel idx = 16.7M keys) supersedes
         # dual-path pack4b for prefill (q_tile >= 8) and decode (q_tile <= 6
-        # when decode_port_w309=True) unless pack4b=True was explicitly requested
-        # (either via constructor kwarg or explicit B12X_DSA_MXFP4_PACK4B=1 env
-        # without an explicit B12X_DSA_MXFP4_CARRY5B env).
-        pack4b_override = (
-            int(q_tile) >= 8
-            and carry5b is None
-            and pack4b is None
-            and dsa_mq_pack4b_explicit_override()
-        )
+        # when decode_port_w309=True) unless pack4b=True was explicitly passed.
         eff_carry5b = bool(
             (
-                (dsa_mq_carry5b_enabled() and not bool(pack4b) and not pack4b_override)
+                (dsa_mq_carry5b_enabled() and not bool(pack4b))
                 if carry5b is None
                 else bool(carry5b)
             )
@@ -4693,26 +4706,29 @@ class MultiQueryFusedMXFP4:
         )
 
         use_weighted = cutlass.Boolean(False)
+        use_weighted_fallback = cutlass.Boolean(False)
         assigned_ctas = Int32(0)
         group_start = Int32(0)
         group_end = Int32(0)
         if cutlass.const_expr(self.q_tile <= 6):
-            use_req_aligned = (
+            host_use_req_aligned = (
                 (request_mode == Int32(2))
                 & (num_requests > Int32(0))
                 & (Int64(rows) <= Int64(num_requests) * Int64(self.q_tile))
             )
+            use_req_aligned = host_use_req_aligned
             if use_req_aligned:
                 use_req_aligned = (Int32(request_meta[0]) == Int32(0)) & (
                     Int32(request_meta[num_requests]) >= rows
                 )
             if cutlass.const_expr(self.weighted_split):
-                use_weighted = (
-                    use_req_aligned
+                host_use_weighted = (
+                    host_use_req_aligned
                     & (num_requests >= Int32(2))
                     & (num_requests <= Int32(_MAX_WEIGHTED_REQS))
                     & (Int32(self.launch_ctas) >= num_requests)
                 )
+                use_weighted = host_use_weighted & use_req_aligned
                 if use_weighted:
                     num_groups = num_requests
                     group, partition, assigned_ctas = _assign_weighted_req_partition(
@@ -4740,7 +4756,57 @@ class MultiQueryFusedMXFP4:
                     else:
                         group_start = Int32(0)
                         group_end = Int32(0)
+                elif host_use_weighted:
+                    # Host launched grid_x = self.launch_ctas, but device validation
+                    # rejected request-aligned mode (e.g., padded query_start_loc).
+                    # Uniformly partition [0, ceil(rows / q_tile)) across gx_u CTAs
+                    # so all rows are covered and remainder CTAs stay idle.
+                    use_weighted_fallback = cutlass.Boolean(True)
+                    base_groups = (rows + Int32(self.q_tile - 1)) // Int32(self.q_tile)
+                    if base_groups > Int32(0):
+                        ctas_per_group = cutlass.max(
+                            Int32(1),
+                            cutlass.min(Int32(self.ctas), Int32(gx_u) // base_groups),
+                        )
+                        active_ctas = base_groups * ctas_per_group
+                        if block < active_ctas:
+                            num_groups = base_groups
+                            group = base_groups - Int32(1) - (block // ctas_per_group)
+                            partition = block % ctas_per_group
+                            assigned_ctas = ctas_per_group
+                            group_start = group * Int32(self.q_tile)
+                            group_end = cutlass.min(
+                                group_start + Int32(self.q_tile), rows
+                            )
+                        else:
+                            group = Int32(-1)
+                            partition = Int32(0)
+                            assigned_ctas = Int32(0)
+                            group_start = Int32(0)
+                            group_end = Int32(0)
+                    else:
+                        group = Int32(-1)
+                        partition = Int32(0)
+                        assigned_ctas = Int32(0)
+                        group_start = Int32(0)
+                        group_end = Int32(0)
                 else:
+                    if group >= Int32(0):
+                        group_start = (
+                            Int32(request_meta[group])
+                            if use_req_aligned
+                            else group * Int32(self.q_tile)
+                        )
+                        group_end = (
+                            cutlass.min(Int32(request_meta[group + Int32(1)]), rows)
+                            if use_req_aligned
+                            else cutlass.min(group_start + Int32(self.q_tile), rows)
+                        )
+                    else:
+                        group_start = Int32(0)
+                        group_end = Int32(0)
+            else:
+                if group >= Int32(0):
                     group_start = (
                         Int32(request_meta[group])
                         if use_req_aligned
@@ -4751,17 +4817,9 @@ class MultiQueryFusedMXFP4:
                         if use_req_aligned
                         else cutlass.min(group_start + Int32(self.q_tile), rows)
                     )
-            else:
-                group_start = (
-                    Int32(request_meta[group])
-                    if use_req_aligned
-                    else group * Int32(self.q_tile)
-                )
-                group_end = (
-                    cutlass.min(Int32(request_meta[group + Int32(1)]), rows)
-                    if use_req_aligned
-                    else cutlass.min(group_start + Int32(self.q_tile), rows)
-                )
+                else:
+                    group_start = Int32(0)
+                    group_end = Int32(0)
         else:
             use_req_aligned = False
             if cutlass.const_expr(self.exact_nwave):
@@ -4884,7 +4942,9 @@ class MultiQueryFusedMXFP4:
                     if use_weighted:
                         eff_ctas = assigned_ctas
                     else:
-                        eff_cap = Int32(self.ctas)
+                        eff_cap = (
+                            assigned_ctas if use_weighted_fallback else Int32(self.ctas)
+                        )
                         if cutlass.const_expr(self.min_keys_per_cta < 2048):
                             if num_groups <= Int32(2):
                                 small_cap = Int32(_DSA_INDEXER_SMALL_GROUP_EFF_CTA_CAP)
@@ -5022,7 +5082,7 @@ class MultiQueryFusedMXFP4:
                 # (e.g. C=16 128K = 16 * 8.9 MiB = 142.6 MiB > 96 MiB, while
                 # shared-page-table prefill keeps k_pool_groups=1 for L2 reuse).
                 shared_page_table = (page_row_stride == Int64(0)) & (
-                    request_mode != Int32(1)
+                    request_mode == Int32(0)
                 )
                 if cutlass.const_expr(self.const_evict_false):
                     evict_k = False
@@ -5100,7 +5160,7 @@ class MultiQueryFusedMXFP4:
                 tile = begin
                 if cutlass.const_expr(pf_vec_w and self.page_size % 16 == 0):
                     fast_end = cutlass.min(min_extent, end)
-                    fast_prow_valid = (request_mode != Int32(1)) | (
+                    fast_prow_valid = (request_mode == Int32(0)) | (
                         (prow0_chk >= Int32(0)) & (prow0_chk < num_requests)
                     )
                     can_fast = shared_page_table | (uniform_prow & fast_prow_valid)
@@ -6014,10 +6074,10 @@ class MultiQueryFusedMXFP4:
                                         (prow_idx != last_prow)
                                         & (
                                             (page_row_stride != Int64(0))
-                                            | (request_mode == Int32(1))
+                                            | (request_mode != Int32(0))
                                         )
                                     ):
-                                        prow_valid = (request_mode != Int32(1)) | (
+                                        prow_valid = (request_mode == Int32(0)) | (
                                             (prow_idx >= Int32(0))
                                             & (prow_idx < num_requests)
                                         )

@@ -71,7 +71,13 @@ class FusedMXFP4Layout:
             name: storage.narrow(0, offset + adjustment, size).view(dtype).view(shape)
             for name, shape, dtype, offset, size in self.views
         }
-        if "merge_state" in views:
+        if "merge_state" not in views:
+            if persistent_merge_state is not None:
+                raise ValueError(
+                    "persistent_merge_state is not used by this MXFP4 plan "
+                    "(merge_state_numel == 0)"
+                )
+        else:
             if persistent_merge_state is not None:
                 expected = views["merge_state"]
                 if not isinstance(persistent_merge_state, torch.Tensor):
@@ -101,7 +107,7 @@ class FusedMXFP4Layout:
                         "persistent_merge_state requires 16-byte alignment"
                     )
                 # Bind directly to caller-owned persistent buffer (outside ScratchArena);
-                # assumed pre-zeroed once at load/allocation so NO FillFunctor is captured.
+                # caller MUST pre-zero once before first use so no FillFunctor is captured.
                 views["merge_state"] = (
                     persistent_merge_state.view(-1)
                     .narrow(0, 0, expected.numel())
@@ -146,10 +152,7 @@ class FusedMXFP4Runtime:
 
 def resolve_fused_mxfp4_kwargs(query, config, device, *, sms: int | None = None):
     """Map the typed configuration to concrete kernel constructor choices."""
-    from .fused_indexer import (
-        KV_LAYOUT_PAGED,
-        dsa_fused_self_reset_enabled,
-    )
+    from .fused_indexer import KV_LAYOUT_PAGED
 
     fused = config.mxfp4
     has_persistent_merge_state = (getattr(query, "operands", None) or {}).get(
@@ -758,7 +761,7 @@ def _multiquery_dense_arguments(values, views, width, ctas):
         views["partial_indices"],
         views["partial_values"],
         views["partial_counts"],
-        views["merge_state"],
+        views["state"],
     )
     dtypes = (
         Uint8,
@@ -1560,13 +1563,28 @@ class MXFP4PreparedState:
     ):
         from .mxfp4 import bind_mxfp4
 
+        compiled_self_reset = bool(self.programs.facts["constructor"]["self_reset"])
+        uses_coop_merge_state = self.merge_state_numel > 0
         if (
-            self.query.operands.get("persistent_merge_state") is not None
+            compiled_self_reset
+            and uses_coop_merge_state
             and persistent_merge_state is None
         ):
             raise ValueError(
                 "MXFP4 plan was prepared with persistent_merge_state; "
-                "pass persistent_merge_state to bind() to avoid ScratchArena UB"
+                "pass a pre-zeroed persistent_merge_state tensor to bind() "
+                "to avoid ScratchArena UB"
+            )
+        if persistent_merge_state is not None and not uses_coop_merge_state:
+            raise ValueError(
+                "persistent_merge_state is not used by this MXFP4 plan "
+                "(merge_state_numel == 0)"
+            )
+        if persistent_merge_state is not None and not compiled_self_reset:
+            raise ValueError(
+                "persistent_merge_state requires a plan prepared with "
+                "Caps(..., persistent_merge_state=True) or persistent_merge_state "
+                "in invocation metadata"
             )
         rows = q_mxfp4.shape[0]
         if query_weights.ndim == 3 and query_weights.shape[-1] == 1:
@@ -1588,7 +1606,6 @@ class MXFP4PreparedState:
             request_ids=request_ids,
             query_start_loc=query_start_loc,
         )
-        compiled_self_reset = bool(self.programs.facts["constructor"]["self_reset"])
         runtime = bind_mxfp4(
             self,
             scratch=scratch,

@@ -154,6 +154,7 @@ def test_multiquery_q_tile_requires_shared_pages_32_heads_and_wave_neutrality():
 
     dev188 = SimpleNamespace(sm_count=188)
     dev170 = SimpleNamespace(sm_count=170)
+    dev48 = SimpleNamespace(sm_count=48)
 
     def make_query(rows, heads, pt_rows, width=57344, hier=False):
         return SimpleNamespace(
@@ -204,6 +205,30 @@ def test_multiquery_q_tile_requires_shared_pages_32_heads_and_wave_neutrality():
     assert _multiquery_dense_spec(
         q_h64, TUNING.default_config(q_h64, dev188), SimpleNamespace(identity=dev188)
     ) == (8, 1)
+
+    # Broadcast (pt_rows=1), per-row (pt_rows=2048), thinly shared (pt_rows=512),
+    # and 48-SM SM121 queries all follow wave-aware _single_wave_prefill_q_tile
+    # without assuming shared pages or 188 SMs.
+    q_bcast = make_query(2048, heads=32, pt_rows=1)
+    assert _multiquery_dense_spec(
+        q_bcast,
+        TUNING.default_config(q_bcast, dev170),
+        SimpleNamespace(identity=dev170),
+    ) == (7, 1)
+    q_per_row = make_query(2048, heads=32, pt_rows=2048)
+    assert _multiquery_dense_spec(
+        q_per_row,
+        TUNING.default_config(q_per_row, dev170),
+        SimpleNamespace(identity=dev170),
+    ) == (7, 1)
+    q_thin = make_query(1024, heads=32, pt_rows=512)
+    assert _multiquery_dense_spec(
+        q_thin, TUNING.default_config(q_thin, dev170), SimpleNamespace(identity=dev170)
+    ) == (7, 1)
+    q_sm121 = make_query(1024, heads=32, pt_rows=2)
+    assert _multiquery_dense_spec(
+        q_sm121, TUNING.default_config(q_sm121, dev48), SimpleNamespace(identity=dev48)
+    ) == (9, 1)
 
 
 def test_multiquery_ctas_depth_rounding_and_wave_splitting():

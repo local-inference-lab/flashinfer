@@ -411,7 +411,7 @@ def test_multiquery_dense_bit_exact_page_sizes_and_heads(page_size: int, heads: 
     )
     state, binding, _ = _prepare_and_run(caps, args)
     assert state.multiquery_dense is not None
-    assert int(binding.runtime.scratch["merge_state"].count_nonzero().item()) == 0
+    assert int(binding.runtime.scratch["state"].count_nonzero().item()) == 0
     ref = _reference_scores(
         q_mxfp4,
         q_scales,
