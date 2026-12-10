@@ -2351,7 +2351,11 @@ _BIND_ARGUMENTS = frozenset(
         "route_expert_map",
         "output_expert_map",
         "scales_expanded",
+        "skip_w1_csf_decode",
         "a4_prefill",
+        "skip_zero_scatter",
+        "pre_phase2_event",
+        "pre_phase2_stream",
         "_scale_buffers",
         "_weight_views_cache",
     }
@@ -2371,6 +2375,8 @@ class _TrellisMxP8State:
     max_tokens: int
     config: P8LaunchConfig
     scratch: _P8Scratch
+    reserve_sms: int = 0
+    skip_zero_scatter: bool = False
 
     @property
     def attachment(self) -> TrellisMxP8Attachment | TrellisMxP8Descriptor:
@@ -2385,6 +2391,8 @@ class _TrellisMxP8State:
             raise ValueError("prepared experts differ from the plan declaration")
         if kwargs.get("a4_prefill") is True:
             raise ValueError("the P8 runtime has no A4 prefill precision")
+        if kwargs.get("skip_w1_csf_decode") is True:
+            raise ValueError("the P8 runtime does not support skip_w1_csf_decode")
         if kwargs.get("fast_math") is False:
             raise ValueError(
                 "the P8 runtime's arithmetic is fixed; fast_math=False cannot be honored"
@@ -2414,6 +2422,11 @@ class _TrellisMxP8State:
             kwargs["scratch"], self.scratch.scratch_specs(), owner="TrellisMX P8"
         )
         impl = self.experts._impl
+        resolved_skip_zero_scatter = (
+            bool(self.skip_zero_scatter)
+            if kwargs.get("skip_zero_scatter") is None
+            else bool(kwargs["skip_zero_scatter"])
+        )
         binding = TPMoEFP4Binding(
             a=a,
             experts=impl,
@@ -2437,7 +2450,11 @@ class _TrellisMxP8State:
             routed_rows_capacity=self.max_tokens * contract.top_k,
             scales_expanded=bool(kwargs.get("scales_expanded", False)),
             compiler_scratch=arena,
+            skip_zero_scatter=resolved_skip_zero_scatter,
+            pre_phase2_event=kwargs.get("pre_phase2_event"),
+            pre_phase2_stream=int(kwargs.get("pre_phase2_stream") or 0),
             p8_launch=self.config,
+            p8_reserve_sms=int(self.reserve_sms),
         )
         from ._impl import _validate_trellismx_binding
 
@@ -2621,6 +2638,8 @@ def plan_p8_execution(
                 scratch=_P8Scratch(
                     _scratch_specs(contract.device, spec, tokens, config)
                 ),
+                reserve_sms=int(capacity.reserve_sms),
+                skip_zero_scatter=bool(capacity.skip_zero_scatter),
             )
 
         return Plan(
