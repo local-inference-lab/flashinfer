@@ -257,7 +257,7 @@ def _weight_parts(weight):
     raise TypeError("BF16 blockscaled linear requires NVFP4, MXFP8, or IQ2_XS weights")
 
 
-def _layout(m, n, k, fp4, config=None, *, group=None):
+def _layout(m, n, k, fp4, config=None, *, group=None, split_k=None):
     """Byte offsets into caller-owned scratch; all kernel pointers stay aligned."""
     value_bytes = m * (k // 2 if fp4 else k)
     group = (16 if fp4 else 32) if group is None else group
@@ -265,7 +265,7 @@ def _layout(m, n, k, fp4, config=None, *, group=None):
     scale_start = triton.cdiv(value_bytes, 256) * 256
     alpha_start = triton.cdiv(scale_start + scale_bytes, 256) * 256
     partial_start = alpha_start + 256
-    split = _config(config)[2]
+    split = int(split_k) if split_k is not None else _config(config)[2]
     partial_bytes = max(
         split * m * n * 4 if split > 1 else 0,
         2 * min(m, 8) * n * 4 if not fp4 else 0,

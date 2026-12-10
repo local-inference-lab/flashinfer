@@ -18,17 +18,18 @@ GB10 = DeviceIdentity("nvidia", (12, 1), 48, "NVIDIA GB10")
 @pytest.mark.parametrize(
     "device,rows,out_features,source_contiguous,use_tc_gemv,expected_tile_n",
     [
-        # SM120 contiguous: M<=28 any N; M=29..32 N<=2560; M=33..48 N<=1024.
+        # SM120 contiguous: M<=28 any N; M=29..48 N<=5120 (tile_n=32 for 512<=N<=2560, else 16).
         (RTX, 28, 5128, True, True, 16),
         (RTX, 28, 2560, True, True, 32),
         (RTX, 29, 2560, True, True, 32),
-        (RTX, 29, 2568, True, False, None),
+        (RTX, 29, 2568, True, True, 16),
         (RTX, 32, 2560, True, True, 32),
-        (RTX, 32, 2568, True, False, None),
+        (RTX, 32, 2568, True, True, 16),
         (RTX, 33, 1024, True, True, 32),
-        (RTX, 33, 1032, True, False, None),
+        (RTX, 33, 1032, True, True, 32),
         (RTX, 48, 1024, True, True, 32),
-        (RTX, 48, 1032, True, False, None),
+        (RTX, 48, 1032, True, True, 32),
+        (RTX, 48, 5128, True, False, None),
         (RTX, 49, 1024, True, False, None),
         # SM120 strided remains capped at M<=32.
         (RTX, 32, 5128, False, True, 16),
@@ -150,13 +151,19 @@ def test_high_sm_mxfp8_bk64_prefill_shapes_and_plan_guard(sm_count, expected_m):
             == expected_gb10_tk
         )
 
-    # (1792, 5120) retains (128, 64) / BK128 on high-SM devices.
-    assert not _use_high_sm_mxfp8_bk64_prefill(expected_m, 1792, 5120, sm_count)
+    # (1792, 5120) uses (128, 128) / BK64 at expected_m >= 4096 and retains (128, 64) / BK128 below.
+    want_1792_bk64 = expected_m >= 4096
+    assert (
+        _use_high_sm_mxfp8_bk64_prefill(expected_m, 1792, 5120, sm_count)
+        is want_1792_bk64
+    )
     plan_1792 = _select_default_dense_gemm_plan(
         expected_m, 1792, 5120, sm_count, is_mxfp8=True, expected_m=expected_m
     )
-    assert plan_1792.mma_tiler_mn == (128, 64)
-    assert _select_mxfp8_tile_k(expected_m, 1792, 5120, expected_m, sm_count) == 128
+    assert plan_1792.mma_tiler_mn == ((128, 128) if want_1792_bk64 else (128, 64))
+    assert _select_mxfp8_tile_k(expected_m, 1792, 5120, expected_m, sm_count) == (
+        64 if want_1792_bk64 else 128
+    )
 
 
 @pytest.mark.parametrize("expected_m", [4096, 8192])
@@ -700,7 +707,7 @@ def test_mxfp8_tc_gemv_evict_ptx_and_dense_split_k_underoccupied_m():
         for cfg in choices
         if cfg.tile_m == 64 and cfg.tile_n == 64 and not cfg.swap_ab
     }
-    assert m64_n64_splits == {1, 2, 4}
+    assert m64_n64_splits == {1, 2, 4, 5, 8}
 
     # M > tile_m still rejects split_k_slices > 1.
     too_tall = DenseGemmConfig(
