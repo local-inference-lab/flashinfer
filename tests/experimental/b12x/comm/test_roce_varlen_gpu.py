@@ -245,7 +245,7 @@ def test_proxy_catches_up_after_the_next_gather_overwrote_ready_words(runtime):
     if rank == 1:
         posted = rt._proxy.stats()["last_seq"]
         deadline = time.monotonic() + 20
-        while int(rt._ctrl_words[0].item()) != posted + 2:
+        while int(rt._ctrl_u64[0].item()) != posted + 2:
             assert time.monotonic() < deadline, "second gather never rang"
             time.sleep(0.001)
         rt._proxy.start()

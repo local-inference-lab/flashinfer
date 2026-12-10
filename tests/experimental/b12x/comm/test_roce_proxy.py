@@ -101,7 +101,7 @@ def test_layout_places_two_shot_area_after_control():
     assert plain.pipe_bytes == 0 and plain.total_bytes == plain.pipe_send_off
     piped = Layout(4, 2 << 20, 64 << 20)
     assert piped.ctrl_off == plain.ctrl_off
-    assert piped.pipe_send_off >= piped.ctrl_off + 4096
+    assert piped.pipe_send_off == piped.ctrl_off + 8192
     assert piped.pipe_recv_off == piped.pipe_send_off + (64 << 20)
     assert piped.shard_cap == 16 << 20
     assert piped.pipe_flag_off == piped.pipe_recv_off + 4 * 2 * piped.shard_cap
@@ -121,7 +121,7 @@ def test_layout_places_variable_length_area_after_two_shot():
         lib = load()
     except RuntimeError as exc:  # no C compiler or libibverbs headers
         pytest.skip(str(exc))
-    assert lib.roce_abi_version() == ABI_VERSION == 14
+    assert lib.roce_abi_version() == ABI_VERSION == 15
     piped = Layout(4, 2 << 20, 64 << 20)
     assert piped.varlen_bytes == 0
     assert piped.varlen_recv_off == piped.varlen_flag_off == piped.total_bytes
@@ -133,7 +133,7 @@ def test_layout_places_variable_length_area_after_two_shot():
     assert varlen.total_bytes == varlen.varlen_flag_off + flags
     # Without a two-shot area the variable-length one follows the control record.
     alone = Layout(2, 4096, 0, 4096)
-    assert alone.varlen_recv_off == alone.pipe_send_off == alone.ctrl_off + 4096
+    assert alone.varlen_recv_off == alone.pipe_send_off == alone.ctrl_off + 8192
     for bad in (1000, (1 << 32) + 4096):
         with pytest.raises(ValueError):
             Layout(4, 2 << 20, 0, bad)
@@ -217,7 +217,7 @@ def test_proxy_rejects_mismatched_gid_index_sequence():
 
 
 def test_ring_bidir_opcodes_credits_bounds_and_fault_guards(tmp_path):
-    """Real C proxy checks: ABI 14, full 10x10 credits, W=3..16 bounds, arrival, and guards."""
+    """Real C proxy checks: ABI 15, full 10x10 credits, W=3..16 bounds, arrival, and guards."""
     import shutil
     import subprocess
     from pathlib import Path
@@ -225,7 +225,7 @@ def test_ring_bidir_opcodes_credits_bounds_and_fault_guards(tmp_path):
     from b12x.comm.roce import _ring_scatter_gather_cute as rsg
     from b12x.comm.roce._proxy import ABI_VERSION
 
-    assert ABI_VERSION == 14
+    assert ABI_VERSION == 15
     assert rsg.KIND_RING_RS == 7
     assert rsg.KIND_RING_AG == 8
     assert rsg.KIND_RING_RSAG == 9
@@ -241,15 +241,162 @@ def test_ring_bidir_opcodes_credits_bounds_and_fault_guards(tmp_path):
 #include ROCE_PROXY_SOURCE
 #include <assert.h>
 
+static int empty_cq(struct ibv_cq* cq, int count, struct ibv_wc* completions) {
+  (void)cq;
+  (void)count;
+  (void)completions;
+  return 0;
+}
+
+static unsigned rejected_mailbox_posts;
+static int count_mailbox_post(struct ibv_qp* qp, struct ibv_send_wr* wr,
+                              struct ibv_send_wr** bad) {
+  (void)qp;
+  (void)wr;
+  (void)bad;
+  rejected_mailbox_posts++;
+  return 0;
+}
+
+static unsigned credit_posts;
+static int record_credit_post(struct ibv_qp* qp, struct ibv_send_wr* wr,
+                               struct ibv_send_wr** bad) {
+  (void)qp;
+  (void)wr;
+  (void)bad;
+  credit_posts++;
+  return 0;
+}
+
+static void check_relayed_credit_rail(void) {
+  _Alignas(8) uint8_t control[ROCE_CTRL_BYTES] = {0};
+  roce_ctx_t ctx = {0};
+  ctx.region = control;
+  ctx.world = 4;
+  ctx.rank = 0;
+  ctx.n_rail = 2;
+  ctx.n_lane = 1;
+  ctx.ring = calloc(1, ring_bytes(ctx.world));
+  assert(ctx.ring != NULL);
+  struct ibv_context verbs = {0};
+  verbs.ops.post_send = record_credit_post;
+  struct ibv_qp qp = {.context = &verbs};
+  struct ibv_mr mr = {0};
+  ctx.hca[0].mr = &mr;
+  ctx.ring_mr[0] = &mr;
+  ctx.hca[0].qp[1][0] = &qp;
+  ctx.hca[0].qp[3][0] = &qp;
+  const uint64_t seq = (UINT64_C(1) << 32) | 5u;
+  const uint64_t credit_off = ctx.ctrl_off + CTRL_CREDIT + 8ull * ctx.rank;
+  assert(ring_relayed(&ctx, 2));
+  assert(post_credits(&ctx, seq) == 0);
+  assert(credit_posts == 3);
+  assert(ctx.ring_serial[0] == 1);
+  assert(ctx.ring_serial[1] == 0);
+  const ring_descriptor_t* d = ring_outgoing(&ctx, 0, 0, 0);
+  assert(d->target == 2 && d->nbytes == 0);
+  assert(d->flag_offset == credit_off && d->flag_value == seq);
+  free(ctx.ring);
+}
+
+static void check_u64_credits_and_release(void) {
+  _Alignas(8) uint8_t control[ROCE_CTRL_BYTES] = {0};
+  roce_ctx_t ctx = {0};
+  ctx.region = control;
+  ctx.world = 4;
+  ctx.n_lane = 1;
+  ctx.pipe_bytes = 4096;
+  const uint64_t seq = (UINT64_C(1) << 32) | 1u;
+  volatile uint64_t* rail0 = ctrl_u64(control, CTRL_CREDIT);
+  volatile uint64_t* rail1 = ctrl_u64(control, CTRL_CREDIT + ROCE_FLAG_STRIDE);
+  const uint32_t credits[] = {CREDIT_RS, CREDIT_AG};
+  for (size_t i = 0; i < sizeof(credits) / sizeof(credits[0]); i++) {
+    uint32_t credit = credits[i];
+    uint32_t phase = credit == CREDIT_RS ? PIPE_PHASE_RS : PIPE_PHASE_AG;
+    *ctrl_u64(control, CTRL_READY_RS) = seq;
+    *ctrl_u64(control, CTRL_READY_AG) = seq;
+    for (int peer = 1; peer < ctx.world; peer++) {
+      rail0[peer] = UINT64_C(0xFFFFFFFF);
+      rail1[peer] = seq;
+    }
+    // Only rail 0 releases either hazardous phase; rail 1 must not alias it.
+    assert(!credits_arrived(&ctx, seq));
+    atomic_init(&ctx.running, 0);
+    uint64_t posted = ctx.ops_posted;
+    assert(run_pipe_op(&ctx, seq, 4096, 64, 1, phase, credit) == -1);
+    assert(ctx.ops_posted == posted);
+    rail0[1] = seq;
+    rail0[2] = seq + 1;
+    assert(!credits_arrived(&ctx, seq));
+    rail0[3] = seq;
+    for (int peer = 1; peer < ctx.world; peer++) rail1[peer] = UINT64_C(0xFFFFFFFF);
+    assert(credits_arrived(&ctx, seq));
+    assert(run_pipe_op(&ctx, seq, 4096, 64, 1, phase, credit) == 0);
+    assert(ctx.ops_posted == posted + 1);
+    assert(*ctrl_u64(control, CTRL_PIPE_DONE) == seq);
+  }
+
+  // A pending write keeps pipe_send owned until the full-width error is reported.
+  struct ibv_context verbs = {0};
+  verbs.ops.poll_cq = empty_cq;
+  struct ibv_cq cq = {.context = &verbs};
+  ctx.n_hca = 1;
+  ctx.n_lane = 1;
+  ctx.hca[0].cq = &cq;
+  ctx.hca[0].outstanding[1][0] = 1;
+  const uint64_t failed = (UINT64_C(1) << 32) | 5u;
+  *ctrl_u64(control, CTRL_ERROR) = failed;
+  *ctrl_u64(control, CTRL_PIPE_DONE) = 0;
+  char expected[256];
+  snprintf(expected, sizeof(expected),
+           "ring_bidir op %" PRIu64 " abandoned: kernel timed out at seq %" PRIu64,
+           seq, failed);
+  assert(pipe_op_release(&ctx, seq, "ring_bidir") == -1);
+  assert(strcmp(ctx.err, expected) == 0);
+  assert(*ctrl_u64(control, CTRL_PIPE_DONE) == 0);
+}
+
+static void check_ring_flag_bounds(void) {
+  _Alignas(8) uint8_t control[ROCE_CTRL_BYTES] = {0};
+  roce_ctx_t ctx = {0};
+  ctx.region = control;
+  ctx.region_bytes = sizeof(control);
+  ctx.world = 4;
+  ctx.rank = 1;
+  ctx.ring = calloc(1, ring_bytes(ctx.world));
+  assert(ctx.ring != NULL);
+  struct ibv_context verbs = {0};
+  verbs.ops.post_send = count_mailbox_post;
+  struct ibv_qp qp = {.context = &verbs};
+  struct ibv_mr mr = {0};
+  ctx.hca[0].qp[2][0] = &qp;
+  ctx.ring_mr[0] = &mr;
+  ring_descriptor_t* d = &ring_inbox(&ctx, 0, 0, 0)->descriptor;
+  *d = (ring_descriptor_t){.serial = 1, .target = 2, .previous = 0,
+                          .flag_offset = ctx.region_bytes - 4,
+                          .flag_value = (UINT64_C(1) << 32) | 5u};
+  assert(ring_service_slot(&ctx, 0, 0, 0) == -1);
+  assert(strstr(ctx.err, "invalid ring mailbox") != NULL);
+  d->flag_offset = ctx.region_bytes - 8;
+  d->flag_value = (uint64_t)INT64_MAX + 1;
+  assert(ring_service_slot(&ctx, 0, 0, 0) == -1);
+  assert(strstr(ctx.err, "invalid ring mailbox") != NULL);
+  assert(rejected_mailbox_posts == 0);
+  assert(ctx.ring_pending[0][0][0] == 0);
+  assert(ctx.hca[0].outstanding[2][0] == 0);
+  assert(ctx.hca[0].bytes_posted == 0);
+  free(ctx.ring);
+}
+
 static void check_unknown_kind(uint32_t kind) {
-  uint32_t control[ROCE_CTRL_BYTES / sizeof(uint32_t)] = {0};
+  _Alignas(8) uint8_t control[ROCE_CTRL_BYTES] = {0};
   roce_ctx_t ctx = {0};
   ctx.world = 4;
   ctx.rank = 0;
   ctx.region = (uint8_t*)control;
   ctx.last_seq = 0;
-  control[CTRL_SEQ] = 1;
-  control[CTRL_SLOT_KIND + 1] = kind;
+  *ctrl_u64(control, CTRL_SEQ) = 1;
+  ctrl_u32(control, CTRL_SLOT_KIND)[1] = kind;
   atomic_init(&ctx.running, 1);
   atomic_init(&ctx.failed, 0);
   proxy_main(&ctx);
@@ -258,7 +405,10 @@ static void check_unknown_kind(uint32_t kind) {
 }
 
 int main(void) {
-  assert(ROCE_ABI_VERSION == 14);
+  assert(ROCE_ABI_VERSION == 15);
+  check_relayed_credit_rail();
+  check_u64_credits_and_release();
+  check_ring_flag_bounds();
   assert(RING_WINDOW == 16);
   assert(sizeof(roce_blob_t) == 1176);
   assert(ROCE_RESERVE_OPS < ROCE_RELAY_OPS);
@@ -375,15 +525,27 @@ int main(void) {
     uint64_t base = (((uint64_t)fctx.world + (uint64_t)dir) * ROCE_MAX_CHUNKS + slot_idx) *
                     (uint64_t)fctx.n_rail * ROCE_FLAG_STRIDE;
     assert(pipe_chunk_arrived(&fctx, 42u, dir, slot_idx) == 0);
-    *(uint32_t*)(flags + base) = 42u;
+    *(uint64_t*)(flags + base) = 42u;
     assert(pipe_chunk_arrived(&fctx, 42u, dir, slot_idx) == 0);
-    *(uint32_t*)(flags + base + ROCE_FLAG_STRIDE) = 42u;
+    *(uint64_t*)(flags + base + ROCE_FLAG_STRIDE) = 42u;
     assert(pipe_chunk_arrived(&fctx, 42u, dir, slot_idx) == 1);
+    *(uint64_t*)(flags + base) = UINT64_C(0xFFFFFFFF);
+    *(uint64_t*)(flags + base + ROCE_FLAG_STRIDE) = UINT64_C(0xFFFFFFFF);
+    assert(pipe_chunk_arrived(&fctx, UINT64_C(1) << 32, dir, slot_idx) == 0);
+    const uint64_t seq = (UINT64_C(1) << 32) | 5u;
+    // Matching low words cannot stand in for the full 64-bit generation.
+    *(uint64_t*)(flags + base) = 5u;
+    *(uint64_t*)(flags + base + ROCE_FLAG_STRIDE) = 5u;
+    assert(pipe_chunk_arrived(&fctx, seq, dir, slot_idx) == 0);
+    *(uint64_t*)(flags + base) = seq;
+    assert(pipe_chunk_arrived(&fctx, seq, dir, slot_idx) == 0);
+    *(uint64_t*)(flags + base + ROCE_FLAG_STRIDE) = seq;
+    assert(pipe_chunk_arrived(&fctx, seq, dir, slot_idx) == 1);
     free(flags);
   }
 
   // run_ring_bidir_op() negative bounds and abort guards.
-  uint32_t control[ROCE_CTRL_BYTES / sizeof(uint32_t)] = {0};
+  _Alignas(8) uint8_t control[ROCE_CTRL_BYTES] = {0};
   uint8_t dummy_ring = 1;
   roce_ctx_t ctx = {0};
   ctx.region = (uint8_t*)control;
@@ -436,11 +598,20 @@ int main(void) {
   ctx.shard_cap = 16u << 20;
 
   // CTRL_ERROR abort inside run_ring_bidir_op() idle poll.
-  control[CTRL_ERROR] = 7u;
+  *ctrl_u64(control, CTRL_ERROR) = 7u;
   atomic_store(&ctx.running, 1);
   assert(run_ring_bidir_op(&ctx, 3, 4096, 32, 1, PIPE_PHASE_RS, 0) == -1);
   assert(strstr(ctx.err, "kernel timed out at seq 7") != NULL);
-  control[CTRL_ERROR] = 0u;
+  const uint64_t seq = (UINT64_C(1) << 32) | 1u;
+  const uint64_t failed = (UINT64_C(1) << 32) | 5u;
+  *ctrl_u64(control, CTRL_ERROR) = failed;
+  assert(run_ring_bidir_op(&ctx, seq, 4096, 32, 1, PIPE_PHASE_RS, 0) == -1);
+  char expected[256];
+  snprintf(expected, sizeof(expected),
+           "ring_bidir op %" PRIu64 " abandoned: kernel timed out at seq %" PRIu64,
+           seq, failed);
+  assert(strcmp(ctx.err, expected) == 0);
+  *ctrl_u64(control, CTRL_ERROR) = 0u;
 
   // c->running == 0 abort inside run_ring_bidir_op() idle poll.
   atomic_store(&ctx.running, 0);
@@ -451,10 +622,10 @@ int main(void) {
   atomic_store(&ctx.running, 1);
   ctx.ops_posted = 0;
   ctx.n_hca = 0;
-  control[CTRL_PIPE_DONE] = 0u;
+  *ctrl_u64(control, CTRL_PIPE_DONE) = 0u;
   assert(pipe_op_release(&ctx, 9u, "ring_bidir") == 0);
   assert(ctx.ops_posted == 1u);
-  assert(control[CTRL_PIPE_DONE] == 9u);
+  assert(*ctrl_u64(control, CTRL_PIPE_DONE) == 9u);
 
   // rail_stripe_packs preserves pack total across rails.
   assert(rail_stripe_packs(7u, 0, 1) == 7u);
@@ -582,7 +753,7 @@ int main(void) {
 
 
 def test_ring_blob_handshake_rejects_window_and_size_mismatch():
-    """Ring connect rejects mismatched RING_WINDOW or ring region sizes while keeping ABI 14."""
+    """Ring connect rejects mismatched RING_WINDOW or ring region sizes while keeping ABI 15."""
     import ctypes
     import mmap
     import struct
@@ -595,7 +766,7 @@ def test_ring_blob_handshake_rejects_window_and_size_mismatch():
     except RuntimeError as exc:  # no C compiler or libibverbs headers
         pytest.skip(str(exc))
 
-    assert lib.roce_abi_version() == ABI_VERSION == 14
+    assert lib.roce_abi_version() == ABI_VERSION == 15
     blob_bytes = int(lib.roce_blob_bytes())
     assert blob_bytes == 1176
 

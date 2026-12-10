@@ -34,7 +34,7 @@ from collections.abc import Callable
 import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
-from cutlass import Int32, Int64, Uint32
+from cutlass import Int32, Int64, Uint32, Uint64
 import torch
 
 from b12x._lib.compiler import KernelCompileSpec
@@ -50,23 +50,24 @@ from ._cute_intrinsics import (
     fence_sc_gpu,
     fence_sc_sys,
     ld_global_v4_u32,
-    ld_relaxed_gpu_u32,
-    ld_relaxed_sys_u32,
+    ld_relaxed_gpu_u64,
+    ld_relaxed_sys_u64,
     ld_relaxed_sys_v4_u32,
-    spin_until_eq_acquire_sys,
+    spin_until_eq_acquire_sys_u64,
     st_global_v4_u32,
-    st_release_gpu_u32,
+    st_release_gpu_u64,
     st_relaxed_sys_u32,
+    st_relaxed_sys_u64,
 )
 from ._oneshot_cute import _DTYPE_NAMES, _RoceOneshotLaunch, PACK_BYTES
 
-# Control-record words (see _roce_proxy.c).
-_CTRL_SLOT_KIND = 8
-_CTRL_SLOT_CHUNK_PACKS = 10
-_CTRL_SLOT_CHUNKS = 12
-_CTRL_PIPE_DONE = 48
-_CTRL_READY_RS = 64
-_CTRL_READY_AG = 128
+# Control-record byte offsets (see _roce_proxy.c).
+_CTRL_SLOT_KIND = 0x0018
+_CTRL_SLOT_CHUNK_PACKS = 0x0020
+_CTRL_SLOT_CHUNKS = 0x0028
+_CTRL_PIPE_DONE = 0x0080
+_CTRL_READY_RS = 0x0100
+_CTRL_READY_AG = 0x0300
 _PREPARED_LAUNCHERS: set[tuple[object, ...]] = set()
 
 
@@ -98,7 +99,7 @@ class _RoceTwoshotLaunch(_RoceOneshotLaunch):
         flag_base: Int64,
         phase: cutlass.Constexpr[int],
         chunk: Int32,
-        seq: Uint32,
+        seq: Uint64,
         ctrl_base: Int64,
         poison_ptr: Int64,
         spin_limit: Uint32,
@@ -118,16 +119,18 @@ class _RoceTwoshotLaunch(_RoceOneshotLaunch):
                     * Int64(self._hca_count)
                     + Int64(hca)
                 ) * Int64(self._flag_stride)
-                timed_out = spin_until_eq_acquire_sys(flag_addr, seq, spin_limit)
+                timed_out = spin_until_eq_acquire_sys_u64(flag_addr, seq, spin_limit)
                 if timed_out != Uint32(0):
-                    st_relaxed_sys_u32(ctrl_base + Int64(12), Uint32(peer))
-                    st_relaxed_sys_u32(ctrl_base + Int64(24), Uint32(hca))
-                    st_relaxed_sys_u32(ctrl_base + Int64(8), seq)
-                    st_release_gpu_u32(poison_ptr, seq)
+                    st_relaxed_sys_u32(ctrl_base + Int64(0x0030), Uint32(peer))
+                    st_relaxed_sys_u32(ctrl_base + Int64(0x0034), Uint32(hca))
+                    st_relaxed_sys_u32(ctrl_base + Int64(0x0038), Uint32(0))
+                    fence_sc_sys()
+                    st_relaxed_sys_u64(ctrl_base + Int64(0x0008), seq)
+                    st_release_gpu_u64(poison_ptr, seq)
 
     @cute.jit
     def _arrive(
-        self, counter: Int64, ready: Int64, seq: Uint32, gdim: Int32, ctrl_base: Int64
+        self, counter: Int64, ready: Int64, seq: Uint64, gdim: Int32, ctrl_base: Int64
     ) -> None:
         """Publish this block's writes; the last of ``gdim`` arrivals sets ``ready = seq``.
 
@@ -141,8 +144,8 @@ class _RoceTwoshotLaunch(_RoceOneshotLaunch):
             prior = atomic_add_relaxed_gpu_u32(counter, Uint32(1))
             if (prior + Uint32(1)) % Uint32(gdim) == Uint32(0):
                 fence_sc_sys()
-                if ld_relaxed_sys_u32(ctrl_base + Int64(8)) == Uint32(0):
-                    st_relaxed_sys_u32(ready, seq)
+                if ld_relaxed_sys_u64(ctrl_base + Int64(0x0008)) == Uint64(0):
+                    st_relaxed_sys_u64(ready, seq)
 
     @cute.jit
     def __call__(
@@ -217,9 +220,9 @@ class _RoceTwoshotLaunch(_RoceOneshotLaunch):
         gdim, _, _ = cute.arch.grid_dim()
         input_base = Int64(input_ptr.toint())
         output_base = Int64(output_ptr.toint())
-        epoch = ld_relaxed_gpu_u32(epoch_ptr)
-        seq = epoch + Uint32(1)
-        slot = Int64(seq & Uint32(1))
+        epoch = ld_relaxed_gpu_u64(epoch_ptr)
+        seq = epoch + Uint64(1)
+        slot = Int64(seq & Uint64(1))
         index = Int32(bidx) * Int32(self._threads) + Int32(tidx)
         stride = Int32(gdim) * Int32(self._threads)
         stage_counters = counter_base
@@ -228,29 +231,28 @@ class _RoceTwoshotLaunch(_RoceOneshotLaunch):
         own_first = self._shard_start(Int32(self._rank), size_packs)
         own_end = self._shard_start(Int32(self._rank + 1), size_packs)
 
-        poisoned = ld_relaxed_gpu_u32(poison_ptr)
-        if poisoned == Uint32(0):
+        poisoned = ld_relaxed_gpu_u64(poison_ptr)
+        if poisoned == Uint64(0):
             # 1. the op record, then the doorbell; the proxy then follows the ready words
             if Int32(bidx) == Int32(0):
                 if Int32(tidx) == Int32(0):
-                    st_relaxed_sys_u32(ctrl_base + Int64(4), Uint32(nbytes))
                     st_relaxed_sys_u32(
-                        ctrl_base + Int64(16) + slot * Int64(4), Uint32(nbytes)
+                        ctrl_base + Int64(0x0010) + slot * Int64(4), Uint32(nbytes)
                     )
                     st_relaxed_sys_u32(
-                        ctrl_base + Int64(4 * _CTRL_SLOT_KIND) + slot * Int64(4),
+                        ctrl_base + Int64(_CTRL_SLOT_KIND) + slot * Int64(4),
                         Uint32(1),
                     )
                     st_relaxed_sys_u32(
-                        ctrl_base + Int64(4 * _CTRL_SLOT_CHUNK_PACKS) + slot * Int64(4),
+                        ctrl_base + Int64(_CTRL_SLOT_CHUNK_PACKS) + slot * Int64(4),
                         Uint32(chunk_packs),
                     )
                     st_relaxed_sys_u32(
-                        ctrl_base + Int64(4 * _CTRL_SLOT_CHUNKS) + slot * Int64(4),
+                        ctrl_base + Int64(_CTRL_SLOT_CHUNKS) + slot * Int64(4),
                         Uint32(chunks),
                     )
                     fence_sc_sys()
-                    st_relaxed_sys_u32(ctrl_base, seq)
+                    st_relaxed_sys_u64(ctrl_base, seq)
 
             # 2. stage every peer's shard (plus optional fused addend), chunk by chunk
             eff_words = cute.make_rmem_tensor((4,), cutlass.Uint32)
@@ -278,7 +280,7 @@ class _RoceTwoshotLaunch(_RoceOneshotLaunch):
                 cute.arch.sync_threads()
                 self._arrive(
                     stage_counters + Int64(4) * Int64(chunk),
-                    ctrl_base + Int64(4 * _CTRL_READY_RS) + Int64(4) * Int64(chunk),
+                    ctrl_base + Int64(_CTRL_READY_RS) + Int64(8) * Int64(chunk),
                     seq,
                     Int32(gdim),
                     ctrl_base,
@@ -287,12 +289,12 @@ class _RoceTwoshotLaunch(_RoceOneshotLaunch):
             # 3. reduce our shard in fixed rank order as peers' chunks arrive
             local_words = cute.make_rmem_tensor((4,), cutlass.Uint32)
             for chunk in cutlass.range(chunks, unroll=1):
-                if ld_relaxed_gpu_u32(poison_ptr) == Uint32(0):
+                if ld_relaxed_gpu_u64(poison_ptr) == Uint64(0):
                     self._wait_chunk(
                         flag_base, 0, chunk, seq, ctrl_base, poison_ptr, spin_limit
                     )
                 cute.arch.sync_threads()
-                if ld_relaxed_gpu_u32(poison_ptr) == Uint32(0):
+                if ld_relaxed_gpu_u64(poison_ptr) == Uint64(0):
                     lo = own_first + chunk * chunk_packs
                     hi = cutlass.min(own_end, lo + chunk_packs)
                     reduce_index = lo + index
@@ -327,7 +329,7 @@ class _RoceTwoshotLaunch(_RoceOneshotLaunch):
                 cute.arch.sync_threads()
                 self._arrive(
                     reduce_counters + Int64(4) * Int64(chunk),
-                    ctrl_base + Int64(4 * _CTRL_READY_AG) + Int64(4) * Int64(chunk),
+                    ctrl_base + Int64(_CTRL_READY_AG) + Int64(8) * Int64(chunk),
                     seq,
                     Int32(gdim),
                     ctrl_base,
@@ -335,12 +337,12 @@ class _RoceTwoshotLaunch(_RoceOneshotLaunch):
 
             # 4. gather every peer's reduced shard
             for chunk in cutlass.range(chunks, unroll=1):
-                if ld_relaxed_gpu_u32(poison_ptr) == Uint32(0):
+                if ld_relaxed_gpu_u64(poison_ptr) == Uint64(0):
                     self._wait_chunk(
                         flag_base, 1, chunk, seq, ctrl_base, poison_ptr, spin_limit
                     )
                 cute.arch.sync_threads()
-                if ld_relaxed_gpu_u32(poison_ptr) == Uint32(0):
+                if ld_relaxed_gpu_u64(poison_ptr) == Uint64(0):
                     for shard in cutlass.range_constexpr(self._world_size):
                         if cutlass.const_expr(shard != self._rank):
                             first = self._shard_start(Int32(shard), size_packs)
@@ -373,16 +375,21 @@ class _RoceTwoshotLaunch(_RoceOneshotLaunch):
             prior = atomic_add_relaxed_gpu_u32(tail_counter, Uint32(1))
             if (prior + Uint32(1)) % Uint32(gdim) == Uint32(0):
                 fence_sc_gpu()
-                if ld_relaxed_sys_u32(ctrl_base + Int64(8)) == Uint32(0):
-                    released = spin_until_eq_acquire_sys(
-                        ctrl_base + Int64(4 * _CTRL_PIPE_DONE), seq, spin_limit
+                if ld_relaxed_sys_u64(ctrl_base + Int64(0x0008)) == Uint64(0):
+                    released = spin_until_eq_acquire_sys_u64(
+                        ctrl_base + Int64(_CTRL_PIPE_DONE), seq, spin_limit
                     )
                     if released != Uint32(0):
-                        st_relaxed_sys_u32(ctrl_base + Int64(12), Uint32(self._rank))
-                        st_relaxed_sys_u32(ctrl_base + Int64(8), seq)
-                        st_release_gpu_u32(poison_ptr, seq)
+                        st_relaxed_sys_u32(
+                            ctrl_base + Int64(0x0030), Uint32(self._rank)
+                        )
+                        st_relaxed_sys_u32(ctrl_base + Int64(0x0034), Uint32(0))
+                        st_relaxed_sys_u32(ctrl_base + Int64(0x0038), Uint32(0))
+                        fence_sc_sys()
+                        st_relaxed_sys_u64(ctrl_base + Int64(0x0008), seq)
+                        st_release_gpu_u64(poison_ptr, seq)
                     else:
-                        st_release_gpu_u32(epoch_ptr, seq)
+                        st_release_gpu_u64(epoch_ptr, seq)
 
 
 def _dummy(dtype, alignment: int):
@@ -455,7 +462,7 @@ def get_launcher(
         1,
         1,
         current_cuda_stream(),
-        compile_spec=KernelCompileSpec.from_key("comm.roce.twoshot", 3, cache_key),
+        compile_spec=KernelCompileSpec.from_key("comm.roce.twoshot", 4, cache_key),
     )
 
     def run(
