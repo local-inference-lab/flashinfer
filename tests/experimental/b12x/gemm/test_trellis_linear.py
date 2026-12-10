@@ -601,3 +601,130 @@ def test_prepare_pair_weight_rejects_wrong_tp12_payload_length() -> None:
             pair_kind="P24",
             rate_axis="n",
         )
+
+
+@pytest.mark.skipif(not _sm12x_available(), reason="requires an SM120/SM121 GPU")
+@pytest.mark.parametrize(
+    ("bits", "m", "in_features", "out_features", "expected_tile"),
+    [
+        (2, 1, 512, 1024, (8, 128, 64)),
+        (4, 16, 512, 2048, (16, 128, 64)),
+        (6, 64, 512, 1024, (64, 128, 64)),
+        (4, 1, 512, 4096, (8, 64, 128)),
+        (5, 64, 512, 4096, (64, 64, 128)),
+        (4, 1, 512, 8192, (8, 64, 256)),
+    ],
+)
+def test_sm121_wave_filling_defaults_match_baseline_and_graph_replay(
+    bits: int,
+    m: int,
+    in_features: int,
+    out_features: int,
+    expected_tile: tuple[int, int, int],
+) -> None:
+    """Verify every promoted SM121 wave-filling default matches M64/K64/N256 under frozen capture."""
+    from b12x.gemm.trellis_linear._tuning import TUNING, TrellisConfig
+    from b12x.preparation import DeviceIdentity
+
+    if torch.cuda.get_device_capability() != (12, 1):
+        pytest.skip("SM121 default-path verification requires an SM121 GPU")
+
+    torch.manual_seed(0x72E11 + bits * 100 + m)
+    device = torch.device("cuda", torch.cuda.current_device())
+    trellis = torch.randint(
+        -32768,
+        32767,
+        (in_features // 16, out_features // 16, 16 * bits),
+        dtype=torch.int16,
+        device=device,
+    )
+    suh = torch.ones((in_features,), dtype=torch.float16, device=device)
+    svh = torch.ones((out_features,), dtype=torch.float16, device=device)
+    weight = trellis_linear.prepare_weight(
+        trellis,
+        suh,
+        svh,
+        codebook="mcg",
+        params_dtype=torch.float16,
+    )
+    x = (torch.randn((m, in_features), device=device) * 1.0e-2).to(torch.float16)
+
+    def identity_hadamard(
+        source: torch.Tensor,
+        destination: torch.Tensor,
+        _left_scale,
+        _right_scale,
+        _scale: float,
+    ) -> None:
+        destination.copy_(source)
+
+    output = torch.empty((m, out_features), dtype=torch.float16, device=device)
+    gemm_output = torch.empty_like(output)
+    rotated_f16 = torch.empty_like(x)
+    c_tmp = torch.empty((1 << 22,), dtype=torch.float32, device=device)
+    kwargs = {
+        "output": output,
+        "gemm_output": gemm_output,
+        "rotated_f16": rotated_f16,
+    }
+    query = trellis_linear.query_from_weight(
+        weight,
+        max_rows=m,
+        input_dtype=torch.float16,
+        output_mode="provided",
+        c_tmp_mode="provided",
+        hadamard_128=identity_hadamard,
+        rotated_f16_provided=True,
+        gemm_output_provided=True,
+    )
+    props = torch.cuda.get_device_properties(device)
+    sm121_id = DeviceIdentity("nvidia", (12, 1), props.multi_processor_count, "SM121")
+    selected_default = TUNING.default_config(query, sm121_id)
+    assert (
+        selected_default.block_rows,
+        selected_default.tile_k,
+        selected_default.tile_n,
+    ) == expected_tile
+
+    # Baseline M64/K64/N256 reference.
+    baseline_cfg = TrellisConfig(
+        backend="cutedsl", block_rows=64, tile_k=64, tile_n=256
+    )
+    base_plan = trellis_linear.plan(
+        query,
+        weight=weight,
+        c_tmp=c_tmp,
+        hadamard_128=identity_hadamard,
+        override=baseline_cfg,
+    )
+    base_req = base_plan.request(
+        name="trellis_base",
+        prepare_call=lambda state: PreparedCall(run=lambda: state.run(x, **kwargs)),
+    )
+    with PreparationSession(device=device, autotune=False, compile_workers=2) as sess:
+        sess.prepare((base_req,))
+        output.fill_(float("nan"))
+        baseline = trellis_linear.run(x, plan=base_plan, **kwargs).clone()
+        torch.cuda.synchronize(device)
+
+    # Default path (no override) under frozen CUDA-graph capture with NaN pre-fill.
+    with _prepared_trellis(
+        x,
+        weight,
+        c_tmp=c_tmp,
+        hadamard_128=identity_hadamard,
+        **kwargs,
+    ) as (plan, session, result):
+        output.fill_(float("nan"))
+        eager = trellis_linear.run(x, plan=plan, **kwargs).clone()
+        torch.cuda.synchronize(device)
+        graph = torch.cuda.CUDAGraph()
+        with session.capture(), torch.cuda.graph(graph):
+            captured = trellis_linear.run(x, plan=plan, **kwargs)
+        output.fill_(float("nan"))
+        graph.replay()
+        torch.cuda.synchronize(device)
+        assert torch.isfinite(captured).all()
+        assert torch.equal(captured, eager)
+        torch.testing.assert_close(captured, baseline, rtol=1e-2, atol=1e-2)
+        graph.reset()

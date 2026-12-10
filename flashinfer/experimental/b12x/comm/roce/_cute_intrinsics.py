@@ -12,7 +12,7 @@ from __future__ import annotations
 
 from typing import Tuple
 
-from cutlass import Float32, Int64, Uint32
+from cutlass import Float32, Int64, Uint32, Uint64
 from cutlass._mlir.dialects import llvm
 from cutlass.cutlass_dsl import T, dsl_user_op
 
@@ -65,6 +65,131 @@ def ld_relaxed_sys_u32(addr: Int64, *, loc=None, ip=None) -> Uint32:
 
 
 @dsl_user_op
+def ld_relaxed_gpu_u64(addr: Int64, *, loc=None, ip=None) -> Uint64:
+    """GPU-scope relaxed 64-bit load."""
+    return Uint64(
+        _asm(
+            T.i64(),
+            [Int64(addr).ir_value(loc=loc, ip=ip)],
+            "ld.relaxed.gpu.global.u64 $0, [$1];",
+            "=l,l",
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def st_release_gpu_u64(addr: Int64, value: Uint64, *, loc=None, ip=None) -> None:
+    """GPU-scope release 64-bit store."""
+    _asm(
+        None,
+        [Int64(addr).ir_value(loc=loc, ip=ip), Uint64(value).ir_value(loc=loc, ip=ip)],
+        "st.release.gpu.global.u64 [$0], $1;",
+        "l,l",
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def ld_relaxed_sys_u64(addr: Int64, *, loc=None, ip=None) -> Uint64:
+    """System-scope relaxed 64-bit load (sees host and NIC writes)."""
+    return Uint64(
+        _asm(
+            T.i64(),
+            [Int64(addr).ir_value(loc=loc, ip=ip)],
+            "ld.relaxed.sys.global.u64 $0, [$1];",
+            "=l,l",
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def st_relaxed_sys_u64(addr: Int64, value: Uint64, *, loc=None, ip=None) -> None:
+    """System-scope relaxed 64-bit store, visible to the host and the NIC."""
+    _asm(
+        None,
+        [Int64(addr).ir_value(loc=loc, ip=ip), Uint64(value).ir_value(loc=loc, ip=ip)],
+        "st.relaxed.sys.global.u64 [$0], $1;",
+        "l,l",
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def spin_until_eq_acquire_sys_u64(
+    addr: Int64, expected: Uint64, limit: Uint32, *, loc=None, ip=None
+) -> Uint32:
+    """Spin until the word at ``addr`` equals ``expected`` (system scope).
+
+    Returns 0 on success and 1 after ``limit`` polls without a match, so a
+    dead peer or proxy surfaces as an error instead of a hung kernel.
+    """
+    return Uint32(
+        _asm(
+            T.i32(),
+            [
+                Int64(addr).ir_value(loc=loc, ip=ip),
+                Uint64(expected).ir_value(loc=loc, ip=ip),
+                Uint32(limit).ir_value(loc=loc, ip=ip),
+            ],
+            """
+            {
+                .reg .pred pending, expired;
+                .reg .b64 seen;
+                .reg .b32 polls;
+                mov.u32 polls, 0;
+                mov.u32 $0, 0;
+            roce_wait:
+                ld.acquire.sys.global.u64 seen, [$1];
+                setp.ne.u64 pending, seen, $2;
+                @!pending bra roce_done;
+                add.u32 polls, polls, 1;
+                setp.ge.u32 expired, polls, $3;
+                @!expired bra roce_wait;
+                mov.u32 $0, 1;
+            roce_done:
+            }
+            """,
+            "=&r,l,l,r",
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def spin_until_eq_acquire_gpu_u64(
+    addr: Int64, expected: Uint64, *, loc=None, ip=None
+) -> None:
+    """Spin in GPU L2 until the word at ``addr`` equals ``expected`` (GPU scope)."""
+    _asm(
+        None,
+        [
+            Int64(addr).ir_value(loc=loc, ip=ip),
+            Uint64(expected).ir_value(loc=loc, ip=ip),
+        ],
+        """
+        {
+            .reg .pred pending;
+            .reg .b64 seen;
+        roce_gpu_wait:
+            ld.acquire.gpu.global.u64 seen, [$0];
+            setp.ne.u64 pending, seen, $1;
+            @pending bra roce_gpu_wait;
+        }
+        """,
+        "l,l",
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
 def atomic_add_relaxed_gpu_u32(
     addr: Int64, value: Uint32, *, loc=None, ip=None
 ) -> Uint32:
@@ -81,19 +206,6 @@ def atomic_add_relaxed_gpu_u32(
             loc=loc,
             ip=ip,
         )
-    )
-
-
-@dsl_user_op
-def st_release_gpu_u32(addr: Int64, value: Uint32, *, loc=None, ip=None) -> None:
-    """GPU-scope release 32-bit store."""
-    _asm(
-        None,
-        [Int64(addr).ir_value(loc=loc, ip=ip), Uint32(value).ir_value(loc=loc, ip=ip)],
-        "st.release.gpu.global.u32 [$0], $1;",
-        "l,r",
-        loc=loc,
-        ip=ip,
     )
 
 
@@ -120,74 +232,6 @@ def fence_sc_sys(*, loc=None, ip=None) -> None:
 def fence_sc_gpu(*, loc=None, ip=None) -> None:
     """Sequentially consistent GPU-scope fence."""
     _asm(None, [], "fence.sc.gpu;", "", loc=loc, ip=ip)
-
-
-@dsl_user_op
-def spin_until_eq_acquire_sys(
-    addr: Int64, expected: Uint32, limit: Uint32, *, loc=None, ip=None
-) -> Uint32:
-    """Spin until the word at ``addr`` equals ``expected`` (system scope).
-
-    Returns 0 on success and 1 after ``limit`` polls without a match, so a
-    dead peer or proxy surfaces as an error instead of a hung kernel.
-    """
-    return Uint32(
-        _asm(
-            T.i32(),
-            [
-                Int64(addr).ir_value(loc=loc, ip=ip),
-                Uint32(expected).ir_value(loc=loc, ip=ip),
-                Uint32(limit).ir_value(loc=loc, ip=ip),
-            ],
-            """
-            {
-                .reg .pred pending, expired;
-                .reg .b32 seen, polls;
-                mov.u32 polls, 0;
-                mov.u32 $0, 0;
-            roce_wait:
-                ld.acquire.sys.global.u32 seen, [$1];
-                setp.ne.u32 pending, seen, $2;
-                @!pending bra roce_done;
-                add.u32 polls, polls, 1;
-                setp.ge.u32 expired, polls, $3;
-                @!expired bra roce_wait;
-                mov.u32 $0, 1;
-            roce_done:
-            }
-            """,
-            "=r,l,r,r",
-            loc=loc,
-            ip=ip,
-        )
-    )
-
-
-@dsl_user_op
-def spin_until_eq_acquire_gpu(
-    addr: Int64, expected: Uint32, *, loc=None, ip=None
-) -> None:
-    """Spin in GPU L2 until the word at ``addr`` equals ``expected`` (GPU scope)."""
-    _asm(
-        None,
-        [
-            Int64(addr).ir_value(loc=loc, ip=ip),
-            Uint32(expected).ir_value(loc=loc, ip=ip),
-        ],
-        """
-        {
-            .reg .pred pending;
-            .reg .b32 seen;
-        roce_gpu_wait:
-            ld.acquire.gpu.global.u32 seen, [$0];
-            setp.ne.u32 pending, seen, $1;
-            @pending bra roce_gpu_wait;
-        }
-        """,
-        "l,r",
-        loc=loc,
-        ip=ip,
-    )
 
 
 @dsl_user_op

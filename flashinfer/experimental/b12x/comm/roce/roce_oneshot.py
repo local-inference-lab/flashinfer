@@ -778,26 +778,23 @@ class RoceOneshotAllReduce:
                     )
                 self._region = region[: self._layout.total_bytes]
                 self._region.zero_()
-            # Epoch and poison are global. Stage and tail arrivals are separate
-            # for every power-of-two grid size because their free-running
-            # counters use the launch grid as their modulus.
-            # The two-shot path appends a staged and a reduced counter per chunk
-            # and its own tail counter for its fixed grid; the variable-length
-            # all-gather then a staged counter per chunk and a tail counter;
-            # the 4-rank two-step ring appends step1_ready, step2_ready, and a
-            # step-2 staging counter per power-of-two grid size.
+            # Four u64 sequence words precede u32 arrival counters. Stage and
+            # tail arrivals have one counter per power-of-two launch grid;
+            # pipelined and variable-length paths have per-chunk counters.
             self._counters = torch.zeros(
-                2
-                + 2 * self._counter_classes
-                + 2 * self._layout.max_chunks
-                + 1
-                + self._layout.varlen_max_chunks
-                + 1
-                + 2
-                + self._counter_classes,
-                dtype=torch.int32,
+                32
+                + 4
+                * (
+                    3 * self._counter_classes
+                    + 2 * self._layout.max_chunks
+                    + 1
+                    + self._layout.varlen_max_chunks
+                    + 1
+                ),
+                dtype=torch.uint8,
                 device=self.device,
             )
+            self._counters_u64 = self._counters[:32].view(torch.uint64)
         host_ptr = self._region.data_ptr()
         device_ptr = self._device_pointer(host_ptr)
         if device_ptr != host_ptr:
@@ -809,28 +806,27 @@ class RoceOneshotAllReduce:
         self._flag_base = host_ptr + self._layout.flag_off
         self._send_base = host_ptr + self._layout.send_off
         self._ctrl_base = host_ptr + self._layout.ctrl_off
-        # ctrl record (kernel-written): seq, nbytes, error seq, missing peer,
-        # nbytes per slot (the proxy uses these when it has to catch up), the
-        # missing rail index for timeout diagnostics (reported as error_hca), and
-        # the reason a kernel failed without a timeout (error_kind).
-        self._ctrl_words = self._region[
-            self._layout.ctrl_off : self._layout.ctrl_off + 32
-        ].view(torch.int32)
-        self._error_word = self._ctrl_words[2:3]
-        # numpy view of the control words: reading it costs nanoseconds, so the
-        # health check before and after every launch stays off the profile.
-        self._ctrl_np = self._ctrl_words.numpy()
+        # ABI 15 stores seq/error as u64 and diagnostics at bytes 0x30..0x3b.
+        ctrl_offset = self._layout.ctrl_off
+        self._ctrl_u64 = self._region[ctrl_offset : ctrl_offset + 16].view(torch.uint64)
+        self._ctrl_u32 = self._region[ctrl_offset : ctrl_offset + 64].view(torch.uint32)
+        self._error_word = self._ctrl_u64[1:2]
+        # NumPy views keep per-launch health checks on host memory.
+        self._ctrl_u64_np = self._ctrl_u64.numpy()
+        self._ctrl_u32_np = self._ctrl_u32.numpy()
         self._epoch_address = self._counters.data_ptr()
-        self._poison_address = self._epoch_address + 4 * (1 + 2 * self._counter_classes)
-        self._pipe_counter_address = self._poison_address + 4
+        self._poison_address = self._epoch_address + 8
+        self._ring2_step1_ready_address = self._epoch_address + 16
+        self._ring2_step2_ready_address = self._epoch_address + 24
+        self._pipe_counter_address = (
+            self._epoch_address + 32 + 8 * self._counter_classes
+        )
         self._varlen_counter_address = self._pipe_counter_address + 4 * (
             2 * self._layout.max_chunks + 1
         )
-        self._ring2_step1_ready_address = self._varlen_counter_address + 4 * (
+        self._ring2_stage2_counter_base = self._varlen_counter_address + 4 * (
             self._layout.varlen_max_chunks + 1
         )
-        self._ring2_step2_ready_address = self._ring2_step1_ready_address + 4
-        self._ring2_stage2_counter_base = self._ring2_step2_ready_address + 4
 
         error: Optional[str] = None
         try:
@@ -1177,8 +1173,8 @@ class RoceOneshotAllReduce:
     def _counter_addresses(self, blocks: int) -> tuple[int, int]:
         """Stage and tail counter addresses for one power-of-two grid size."""
         counter_class = int(blocks).bit_length() - 1
-        stage = self._epoch_address + 4 * (1 + counter_class)
-        tail = self._epoch_address + 4 * (1 + self._counter_classes + counter_class)
+        stage = self._epoch_address + 32 + 4 * counter_class
+        tail = self._epoch_address + 32 + 4 * (self._counter_classes + counter_class)
         return stage, tail
 
     def _ring2_stage2_counter_address(self, blocks: int) -> int:
@@ -1814,11 +1810,11 @@ class RoceOneshotAllReduce:
 
         if self._proxy is not None and self._proxy.failed():
             raise RuntimeError(f"RoCE proxy failed: {self._proxy.error()}")
-        failed_seq = int(self._ctrl_np[2])
+        failed_seq = int(self._ctrl_u64_np[1])
         if failed_seq != 0:
-            peer = int(self._ctrl_np[3])
-            hca = int(self._ctrl_np[6])
-            if int(self._ctrl_np[7]) == _varlen_cute.ERROR_KIND_INVALID_COUNT:
+            peer = int(self._ctrl_u32_np[12])
+            hca = int(self._ctrl_u32_np[13])
+            if int(self._ctrl_u32_np[14]) == _varlen_cute.ERROR_KIND_INVALID_COUNT:
                 raise RuntimeError(
                     f"RoCE variable-length all-gather at sequence {failed_seq} received "
                     f"an unusable byte count for rank {peer} (not a multiple of 16, or "
@@ -1841,7 +1837,9 @@ class RoceOneshotAllReduce:
         (local HCA index, peer HCA index per rail) are the ones this setup
         verified; a restoring host must expose the same devices.  The proxy
         ABI pins the region layout and the doorbell protocol.  The kernel's
-        error word is ``ctrl_offset + 8`` in the region.
+        64-bit error word is ``ctrl_offset + 8`` in the 8192-byte control page.
+        Device counters begin with four u64 words (epoch, poison, ring step-1
+        ready, ring step-2 ready), followed by u32 arrival counters at byte 32.
 
         ``ring`` and ``ring_open`` record the neighbor transport mode. A
         restoring runtime must call ``roce_enable_ring`` (ring) or
@@ -1891,7 +1889,7 @@ class RoceOneshotAllReduce:
         """True once a wait timed out or the proxy failed; the runtime cannot be reused."""
 
         return (self._proxy is not None and self._proxy.failed()) or int(
-            self._ctrl_np[2]
+            self._ctrl_u64_np[1]
         ) != 0
 
     # -- all-gather ---------------------------------------------------------------
@@ -2329,12 +2327,12 @@ class RoceOneshotAllReduce:
             "max_varlen_bytes": self.max_varlen_bytes,
             "varlen_blocks": self._varlen_blocks,
             "varlen_chunk_bytes": self._varlen_chunk_packs * PACK_BYTES,
-            "epoch": int(self._counters[0].item()),
+            "epoch": int(self._counters_u64[0].item()),
             "error_seq": int(self._error_word.item()),
-            "error_peer": int(self._ctrl_words[3].item()),
-            "error_hca": int(self._ctrl_words[6].item()),
-            "error_kind": int(self._ctrl_words[7].item()),
-            "ctrl_seq": int(self._ctrl_words[0].item()),
+            "error_peer": int(self._ctrl_u32[12].item()),
+            "error_hca": int(self._ctrl_u32[13].item()),
+            "error_kind": int(self._ctrl_u32[14].item()),
+            "ctrl_seq": int(self._ctrl_u64[0].item()),
             "spin_limit": self.spin_limit,
             "rails": self.rail_count,
             "lanes": self.lanes,

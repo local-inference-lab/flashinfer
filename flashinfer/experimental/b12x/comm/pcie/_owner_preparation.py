@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+from b12x._lib.compile_plan import load_programs
 from b12x._lib.compile_pool import CompileJob
 from b12x._lib.program_cache import program_cache
 from b12x.preparation import (
@@ -384,6 +385,10 @@ class _OwnerState:
     runtime: object
     launchers: object
 
+    @property
+    def __b12x_dependencies__(self):
+        return (self.launchers,)
+
     def require_runtime(self, runtime):
         if runtime is not self.runtime:
             raise ValueError("PCIe plan belongs to a different native runtime owner")
@@ -446,6 +451,7 @@ def plan(
         programs = compile_owner_surface(TUNING.encode_query(query), device.ordinal)
         if isinstance(programs, PacketPrograms):
             programs = programs.bind(runtime.packet_transport())
+        load_programs(programs)
         return _OwnerState(query, runtime, programs)
 
     return Plan(

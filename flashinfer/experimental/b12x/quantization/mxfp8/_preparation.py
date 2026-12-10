@@ -6,6 +6,7 @@ from dataclasses import dataclass
 
 import torch
 
+from b12x._lib.compile_plan import load_programs
 from b12x._lib.compile_pool import CompileJob
 from b12x._lib.program_cache import program_cache
 from b12x._lib.quant.mxfp8_rows import (
@@ -150,6 +151,10 @@ class _Mxfp8RowsExecutionState:
     device: torch.device
     quantizer: object
 
+    @property
+    def __b12x_dependencies__(self):
+        return (self.quantizer,)
+
     def _check(self, source, values, scale_rows, scale_mma):
         query = self.query
         if source.device != self.device or source.dtype is not getattr(
@@ -231,6 +236,7 @@ def plan(
         quantizer = compile_mxfp8_rows(
             TUNING.encode_query(query), device.ordinal, device.identity.sm_count
         )
+        load_programs(quantizer)
         return _Mxfp8RowsExecutionState(
             query, torch.device("cuda", device.ordinal), quantizer
         )

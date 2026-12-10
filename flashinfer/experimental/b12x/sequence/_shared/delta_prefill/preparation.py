@@ -8,6 +8,7 @@ from types import SimpleNamespace
 
 import torch
 
+from b12x._lib.compile_plan import load_programs
 from b12x._lib.compile_pool import CompileJob
 from b12x._lib.program_cache import program_cache
 from b12x.preparation import FrozenMapping, MemoryRequirements, Plan
@@ -173,6 +174,10 @@ class _PrefillState:
     parallel: bool
     fp32_recurrent: bool
 
+    @property
+    def __b12x_dependencies__(self):
+        return (self.programs,)
+
     def _check(self, binding):
         if binding._state is not self.layout:
             raise ValueError("prefill binding belongs to another prepared layout")
@@ -265,6 +270,7 @@ def make_plan(caps, impl, tuning, *, invocation, override):
             tuning.TUNING.encode_config(selection.config),
             device.ordinal,
         )
+        load_programs(programs)
         parallel = getattr(native_layout, "parallel", None) is not None
         fp32_recurrent = caps.is_gdn and caps.intermediate_dtype == torch.float32
         resources = None

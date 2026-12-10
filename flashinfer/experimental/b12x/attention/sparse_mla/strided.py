@@ -7,6 +7,11 @@ from dataclasses import dataclass
 
 import torch
 
+from b12x._lib.compile_plan import (
+    compile_only_launches_enabled,
+    load_programs,
+    planning,
+)
 from b12x._lib.compile_pool import CompileJob
 from b12x._lib.program_cache import program_cache
 from b12x.preparation.types import (
@@ -273,6 +278,16 @@ class _StridedState:
     _quant_launcher: object | None = None
     _remap_launcher: object | None = None
     _dense_launchers: object | None = None
+    _compiled: object | None = None
+
+    @property
+    def __b12x_dependencies__(self):
+        return (
+            self._compiled,
+            self._quant_launcher,
+            self._remap_launcher,
+            self._dense_launchers,
+        )
 
     def bind(self, **kwargs) -> Binding:
         return _bind_physical(self, plan=None, **kwargs)
@@ -301,6 +316,10 @@ class _StridedState:
                 self,
                 "_remap_launcher",
                 _paged_index_remap._resolve_launcher(binding=binding.index_remap),
+            )
+        if not planning() and not compile_only_launches_enabled():
+            load_programs(
+                (self._quant_launcher, self._remap_launcher, self._dense_launchers)
             )
 
     def scratch_specs(self):
@@ -365,6 +384,16 @@ def plan(
         ),
     )
     layout = _materialize_layout(caps)
+
+    def materialize(selection, device):
+        del selection
+        ordinal = None if device is None else device.ordinal
+        compiled = None
+        if ordinal is not None:
+            compiled = compile_strided_sparse_mla(caps, ordinal)
+            load_programs(compiled)
+        return _StridedState(layout, _compiled=compiled)
+
     return PreparationPlan(
         contract=TUNING,
         query=query,
@@ -380,7 +409,7 @@ def plan(
         _memory_requirements=lambda config, device: MemoryRequirements(
             scratch=layout.scratch_specs()
         ),
-        _materialize=lambda selection, device: _StridedState(layout),
+        _materialize=materialize,
         _device=caps.device,
     )
 

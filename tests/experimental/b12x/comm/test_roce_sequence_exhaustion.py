@@ -37,7 +37,16 @@ def sequence_boundary_driver(tmp_path_factory):
 
 @pytest.mark.parametrize(
     "sequence,exhausted",
-    [(1, False), (0x7FFFFFFF, False), (0x80000000, True), (0xFFFFFFFF, True)],
+    [
+        (1, False),
+        (0x7FFF_FFFF, False),
+        (0x8000_0000, False),
+        (0xFFFF_FFFF, False),
+        (0x1_0000_0000, False),
+        (0x7FFF_FFFF_FFFF_FFFF, False),
+        (0x8000_0000_0000_0000, True),
+        (0xFFFF_FFFF_FFFF_FFFF, True),
+    ],
 )
 def test_proxy_rejects_exhaustion_before_dispatch(
     sequence_boundary_driver, sequence, exhausted

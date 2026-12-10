@@ -36,14 +36,14 @@ GB10 = DeviceIdentity("nvidia", (12, 1), 48, "NVIDIA GB10")
         (RTX, 33, 5128, False, False, None),
         (RTX, 33, 1024, False, False, None),
         (RTX, 64, 5128, False, False, None),
-        # SM121 (GB10) retains M<=28 contiguous / M<=32 strided and uses tile_n=32 for M>=17, 512<=N<=2560.
+        # SM121 (GB10) retains M<=28 contiguous / M<=32 strided and keeps tile_n=16.
         (GB10, 28, 5128, True, True, 16),
-        (GB10, 28, 2560, True, True, 32),
+        (GB10, 28, 2560, True, True, 16),
         (GB10, 29, 1024, True, False, None),
         (GB10, 29, 2560, True, False, None),
         (GB10, 32, 2560, True, False, None),
         (GB10, 48, 1024, True, False, None),
-        (GB10, 32, 2560, False, True, 32),
+        (GB10, 32, 2560, False, True, 16),
         (GB10, 33, 2560, False, False, None),
     ],
 )
@@ -72,7 +72,7 @@ def test_mxfp8_tc_gemv_default_limits_decode_width_and_strided_rows(
 
 @pytest.mark.parametrize("device", [RTX, GB10])
 @pytest.mark.parametrize("out_features", [64, 256, 504, 512, 1024, 2560, 2568, 5120])
-def test_mxfp8_tc_gemv_choices_off_effort_and_sm121_unchanged(device, out_features):
+def test_mxfp8_tc_gemv_choices_off_effort_and_sm121_tile_n(device, out_features):
     from b12x.gemm.blockscaled._tuning import BlockscaledQuery, TUNING
 
     for rows in (16, 17, 24, 28, 29, 32, 48):
@@ -94,7 +94,10 @@ def test_mxfp8_tc_gemv_choices_off_effort_and_sm121_unchanged(device, out_featur
                 assert default.mode == "quantized"
             elif default.a16_backend == "tc_gemv":
                 want_n32 = (
-                    rows >= 17 and in_features >= 2048 and 512 <= out_features <= 2560
+                    device == RTX
+                    and rows >= 17
+                    and in_features >= 2048
+                    and 512 <= out_features <= 2560
                 )
                 assert default.tile_n == (32 if want_n32 else 16)
 
@@ -886,9 +889,7 @@ def test_mxfp8_narrow_m_exposes_tma_a16_candidates_under_default_effort(device, 
     )
     choices = [cfg for _, cfg in TUNING.choices(query, device)]
     tma_a16 = [
-        cfg
-        for cfg in choices
-        if cfg.mode == "a16" and cfg.a16_backend == "auto"
+        cfg for cfg in choices if cfg.mode == "a16" and cfg.a16_backend == "auto"
     ]
     assert {
         (cfg.tile_m, cfg.tile_n, cfg.tile_k, cfg.split_k, cfg.mma_warps)
@@ -922,9 +923,7 @@ def test_mxfp8_wide_n_quantized_m64_n64_gate_starts_at_m6(device):
         autotune_effort="default",
     )
     m6_quant = [
-        cfg
-        for _, cfg in TUNING.choices(query, device)
-        if cfg.mode == "quantized"
+        cfg for _, cfg in TUNING.choices(query, device) if cfg.mode == "quantized"
     ]
     assert m6_quant
     assert all(
@@ -1071,3 +1070,135 @@ def test_sm121_mxfp8_and_nvfp4_tc_gemv_defaults_and_splits():
     )
     nv_gb10_k4096 = BLOCKSCALED_TUNING.default_config(q_vocab_k4096_m16, GB10)
     assert (nv_gb10_k4096.tile_n, nv_gb10_k4096.mma_warps) == (32, 8)
+
+
+def _assert_blockscaled_contract_invariants(query, device: DeviceIdentity | None):
+    from b12x.gemm.blockscaled._tuning import TUNING as BLOCKSCALED_TUNING
+
+    cfg = BLOCKSCALED_TUNING.default_config(query, device)
+    BLOCKSCALED_TUNING.validate_config(query, cfg, device)
+    payload = BLOCKSCALED_TUNING.config_payload(cfg)
+    BLOCKSCALED_TUNING.parameter_space(query, device).validate(payload)
+    choices = [c for _, c in BLOCKSCALED_TUNING.choices(query, device)]
+    assert cfg in choices
+    off_query = replace(query, autotune_effort="off")
+    off_cands = [
+        c for _, c in BLOCKSCALED_TUNING.eligible_plan(off_query, device).candidates
+    ]
+    assert off_cands == [cfg]
+    return cfg
+
+
+def test_sm121_mxfp8_tc_gemv_keeps_tile_n16_and_avoids_redundant_splitk():
+    from b12x.gemm.blockscaled._tuning import BlockscaledQuery
+
+    for m in (17, 20, 24, 28):
+        for n in (512, 768, 1024, 2048, 2560):
+            for k in (2048, 4096, 5120):
+                q = BlockscaledQuery(
+                    recipe="mxfp8",
+                    num_tokens=m,
+                    in_features=k,
+                    padded_in_features=k,
+                    out_features=n,
+                    activation_mode="auto",
+                )
+                cfg_121 = _assert_blockscaled_contract_invariants(q, GB10)
+                assert cfg_121.mode == "a16"
+                assert cfg_121.a16_backend == "tc_gemv"
+                assert cfg_121.tile_n == 16
+                assert cfg_121.split_k == (2 if n < 768 else 1)
+
+                # SM120 keeps tile_n=32 with split_k=4 in this regime.
+                cfg_120 = _assert_blockscaled_contract_invariants(q, RTX)
+                assert cfg_120.mode == "a16"
+                assert cfg_120.a16_backend == "tc_gemv"
+                assert cfg_120.tile_n == 32
+                assert cfg_120.split_k == 4
+
+    # Wide N > 2560 at M=17..24 retains SM121 split_k=2 on tile_n=16.
+    for m in (17, 20, 24):
+        for n in (4096, 8192):
+            q = BlockscaledQuery(
+                recipe="mxfp8",
+                num_tokens=m,
+                in_features=4096,
+                padded_in_features=4096,
+                out_features=n,
+                activation_mode="auto",
+            )
+            cfg = _assert_blockscaled_contract_invariants(q, GB10)
+            assert cfg.tile_n == 16
+            assert cfg.split_k == 2
+
+    # M <= 16 SM121 behavior stays unchanged (split_k=4 at K=4096, N>=1024).
+    q_m8 = BlockscaledQuery(
+        recipe="mxfp8",
+        num_tokens=8,
+        in_features=4096,
+        padded_in_features=4096,
+        out_features=2560,
+        activation_mode="auto",
+    )
+    cfg_m8 = _assert_blockscaled_contract_invariants(q_m8, GB10)
+    assert cfg_m8.tile_n == 16
+    assert cfg_m8.split_k == 4
+
+    # Zero-byte caller workspace stays legal for N >= 768 on SM121 (split_k=1).
+    q_ws0 = BlockscaledQuery(
+        recipe="mxfp8",
+        num_tokens=24,
+        in_features=4096,
+        padded_in_features=4096,
+        out_features=2560,
+        activation_mode="auto",
+        workspace_form="provided",
+        workspace_nbytes=0,
+    )
+    cfg_ws0 = _assert_blockscaled_contract_invariants(q_ws0, GB10)
+    assert cfg_ws0.tile_n == 16
+    assert cfg_ws0.split_k == 1
+
+
+def test_sm121_nvfp4_tc_gemv_skips_sm120_medium_n_splitk2():
+    from b12x.gemm.blockscaled._tuning import BlockscaledQuery
+
+    for m in (1, 4, 8):
+        for n in (4096, 5120, 6144):
+            for k in (4096, 5120, 8192):
+                q = BlockscaledQuery(
+                    recipe="nvfp4",
+                    num_tokens=m,
+                    in_features=k,
+                    padded_in_features=k,
+                    out_features=n,
+                    activation_mode="auto",
+                    activation_scale_available=True,
+                )
+                cfg_121 = _assert_blockscaled_contract_invariants(q, GB10)
+                assert cfg_121.mode == "a16"
+                assert cfg_121.a16_backend == "tc_gemv"
+                assert cfg_121.tile_n == 16
+                assert cfg_121.split_k == 1
+
+                # SM120 keeps split_k=2 in this medium-N GDDR7 regime.
+                cfg_120 = _assert_blockscaled_contract_invariants(q, RTX)
+                assert cfg_120.mode == "a16"
+                assert cfg_120.a16_backend == "tc_gemv"
+                assert cfg_120.tile_n == 16
+                assert cfg_120.split_k == 2
+
+    # Zero-byte caller workspace stays legal on SM121 (split_k=1).
+    q_ws0 = BlockscaledQuery(
+        recipe="nvfp4",
+        num_tokens=4,
+        in_features=5120,
+        padded_in_features=5120,
+        out_features=5120,
+        activation_mode="a16",
+        workspace_form="provided",
+        workspace_nbytes=0,
+    )
+    cfg_ws0 = _assert_blockscaled_contract_invariants(q_ws0, GB10)
+    assert cfg_ws0.tile_n == 16
+    assert cfg_ws0.split_k == 1

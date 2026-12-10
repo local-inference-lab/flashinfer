@@ -339,7 +339,7 @@ def test_proxy_catches_up_after_missed_doorbell(runtime):
         deadline = time.monotonic() + 20
         # Poll the host-side control word; ``runtime.stats()`` reads the device
         # epoch and would synchronize the stream, i.e. wait for the stuck op.
-        while int(runtime._ctrl_words[0].item()) != posted + 2:
+        while int(runtime._ctrl_u64[0].item()) != posted + 2:
             assert time.monotonic() < deadline, "second doorbell never rang"
             time.sleep(0.001)
         runtime._proxy.start()

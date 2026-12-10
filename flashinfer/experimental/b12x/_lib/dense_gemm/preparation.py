@@ -864,6 +864,10 @@ class _DenseExecutionState:
     reduction: object | None
     alpha_one: torch.Tensor | None
 
+    @property
+    def __b12x_dependencies__(self):
+        return (self.gemm, self.reduction)
+
     def run(
         self,
         lhs,
@@ -1291,6 +1295,10 @@ class _DenseFusedQuantState:
     gemm: Callable
     reduction: object | None
     alpha_one: torch.Tensor
+
+    @property
+    def __b12x_dependencies__(self):
+        return (self.gemm, self.reduction)
 
     def run(
         self,

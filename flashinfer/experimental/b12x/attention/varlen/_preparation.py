@@ -7,6 +7,7 @@ from dataclasses import dataclass, replace
 import torch
 from b12x._lib.scratch import scratch_buffer_spec
 
+from b12x._lib.compile_plan import load_programs
 from b12x._lib.compile_pool import CompileJob
 from b12x._lib.program_cache import program_cache
 from b12x.preparation import (
@@ -171,6 +172,10 @@ class _BatchedState:
     scratch_plan: object
     sink_storage: torch.Tensor | None
 
+    @property
+    def __b12x_dependencies__(self):
+        return (self.plan,)
+
     def _sink(self, attention_sink_bias):
         from b12x.attention._shared.contiguous import api as contiguous
 
@@ -244,6 +249,10 @@ class _VarlenState:
     plan: object
     scratch_plan: object
     sink_storage: torch.Tensor | None
+
+    @property
+    def __b12x_dependencies__(self):
+        return (self.plan,)
 
     def _sink(self, attention_sink_bias):
         from b12x.attention._shared.contiguous import api as contiguous
@@ -636,6 +645,7 @@ def plan_batched(
             selection.config.tile_m,
             selection.config.tile_n,
         )
+        load_programs(concrete)
         return _BatchedState(
             concrete,
             contiguous.plan_attention_scratch(concrete),
@@ -791,6 +801,7 @@ def plan(
             k_stride=tuple(invocation["k_stride"]),
             v_stride=tuple(invocation["v_stride"]),
         )
+        load_programs(concrete)
         return _VarlenState(
             concrete,
             contiguous.plan_varlen_attention_scratch(concrete),

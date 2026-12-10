@@ -801,6 +801,14 @@ compilation. Changes to relevant source, specialization, compiler options, or
 toolchain require a fresh race. Unrelated kernels retain their saved selections.
 The tuning contract's schema versions and `B12X_TUNING_CACHE_VERSION` remain
 explicit controls for changes to tuning semantics and manual retuning.
+Every b12x `Plan._materialize()` callback must load its compiled executable
+carriers through `load_programs(...)`, and materialized state or carrier types
+holding executables expose them via `__b12x_dependencies__`. `PreparationSession`
+also structurally loads materialized state before and after `prepare_call` and
+rejects any retained or live deferred carrier or unloaded Triton CUDA module
+before `freeze()`; on real CUDA devices (`device.ordinal` and `device.identity`
+present), it additionally rejects any expected program that lacks a resident
+loaded executable.
 When `compile_workers` is unset, `PreparationSession` honors
 `B12X_COMPILE_WORKERS`, preserves `8` on synthetic host devices (`identity=None`)
 and `4` on GB10 Spark (also capping other integrated GPUs at `4`), and scales

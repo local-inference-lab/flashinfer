@@ -15,7 +15,7 @@ from dataclasses import asdict, dataclass, field, fields, replace
 import torch
 
 from b12x._lib.compile_pool import CompileJob
-from b12x._lib.compile_plan import program_keys
+from b12x._lib.compile_plan import load_programs, program_keys
 from b12x.preparation import (
     DetectedDevice,
     DeviceIdentity,
@@ -333,6 +333,10 @@ class _PagedState:
     controls: FrozenMapping
     resources: dict = field(default_factory=dict)
 
+    @property
+    def __b12x_dependencies__(self):
+        return (self.programs, self.metadata)
+
     def bind(self, *, _preparing=True, **kwargs):
         previous_indices = self.scratch_plan._q2k_indices_data_ptr
         if _preparing:
@@ -547,6 +551,7 @@ def plan(
             device.ordinal,
             asdict(device.identity),
         )
+        load_programs(programs)
         metadata = {}
         for launcher in programs.values():
             for name, program in launcher.metadata.items():

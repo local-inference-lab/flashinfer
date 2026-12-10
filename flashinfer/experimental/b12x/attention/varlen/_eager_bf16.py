@@ -11,7 +11,7 @@ import cutlass.cute as cute
 import torch
 from cutlass import BFloat16, Float32, Int32
 
-from b12x._lib.compile_plan import attach_programs
+from b12x._lib.compile_plan import attach_programs, load_programs
 from b12x._lib.compiler import KernelCompileSpec, compile as b12x_compile
 from b12x._lib.program_cache import program_cache
 from b12x._lib.scratch import scratch_buffer_spec, scratch_tensor
@@ -232,6 +232,10 @@ class _State:
     plan: _Plan
     scratch_plan: _ScratchPlan
 
+    @property
+    def __b12x_dependencies__(self):
+        return (self.plan,)
+
     def bind(
         self,
         *,
@@ -409,4 +413,5 @@ def materialize(invocation, config, ordinal):
         torch.device("cuda", ordinal),
     )
     attach_programs(plan, *plan.compiled)
+    load_programs(plan)
     return _State(plan, _ScratchPlan(plan))

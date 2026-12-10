@@ -31,7 +31,7 @@ from collections.abc import Callable
 import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
-from cutlass import Int32, Int64, Uint32
+from cutlass import Int32, Int64, Uint32, Uint64
 
 from b12x._lib.compiler import KernelCompileSpec
 from b12x._lib.compiler import compile as b12x_compile
@@ -47,22 +47,24 @@ from ._cute_intrinsics import (
     fence_sc_sys,
     ld_global_v4_u32,
     ld_relaxed_gpu_u32,
-    ld_relaxed_sys_u32,
+    ld_relaxed_gpu_u64,
+    ld_relaxed_sys_u64,
     ld_relaxed_sys_v4_u32,
-    spin_until_eq_acquire_sys,
+    spin_until_eq_acquire_sys_u64,
     st_global_v4_u32,
-    st_release_gpu_u32,
+    st_release_gpu_u64,
     st_relaxed_sys_u32,
+    st_relaxed_sys_u64,
 )
 
 PACK_BYTES = 16
-# Control-record words (see _roce_proxy.c).
-_CTRL_SLOT_KIND = 8
-_CTRL_SLOT_CHUNK_PACKS = 10
-_CTRL_SLOT_CHUNKS = 12
-_CTRL_READY_VL = 256
+# Control-record byte offsets (see _roce_proxy.c).
+_CTRL_SLOT_KIND = 0x0018
+_CTRL_SLOT_CHUNK_PACKS = 0x0020
+_CTRL_SLOT_CHUNKS = 0x0028
+_CTRL_READY_VL = 0x0500
 _KIND_VARLEN = 2
-# ctrl word 7: why a kernel poisoned the runtime without a timeout.
+# CTRL_ERROR_KIND at byte 0x0038: why a kernel poisoned the runtime without a timeout.
 ERROR_KIND_INVALID_COUNT = 1
 _PREPARED_LAUNCHERS: set[tuple[object, ...]] = set()
 
@@ -121,7 +123,7 @@ class _RoceVarlenLaunch:
 
     @cute.jit
     def _arrive(
-        self, counter: Int64, ready: Int64, seq: Uint32, gdim: Int32, ctrl_base: Int64
+        self, counter: Int64, ready: Int64, seq: Uint64, gdim: Int32, ctrl_base: Int64
     ) -> None:
         """Publish this block's writes; the last of ``gdim`` arrivals sets ``ready = seq``.
 
@@ -134,8 +136,8 @@ class _RoceVarlenLaunch:
             prior = atomic_add_relaxed_gpu_u32(counter, Uint32(1))
             if (prior + Uint32(1)) % Uint32(gdim) == Uint32(0):
                 fence_sc_sys()
-                if ld_relaxed_sys_u32(ctrl_base + Int64(8)) == Uint32(0):
-                    st_relaxed_sys_u32(ready, seq)
+                if ld_relaxed_sys_u64(ctrl_base + Int64(0x0008)) == Uint64(0):
+                    st_relaxed_sys_u64(ready, seq)
 
     @cute.jit
     def __call__(
@@ -207,9 +209,9 @@ class _RoceVarlenLaunch:
         gdim, _, _ = cute.arch.grid_dim()
         source_base = Int64(source_ptr.toint())
         output_base = Int64(output_ptr.toint())
-        epoch = ld_relaxed_gpu_u32(epoch_ptr)
-        seq = epoch + Uint32(1)
-        slot = Int64(seq & Uint32(1))
+        epoch = ld_relaxed_gpu_u64(epoch_ptr)
+        seq = epoch + Uint64(1)
+        slot = Int64(seq & Uint64(1))
         index = Int32(bidx) * Int32(self._threads) + Int32(tidx)
         stride = Int32(gdim) * Int32(self._threads)
         stage_counters = counter_base
@@ -219,18 +221,20 @@ class _RoceVarlenLaunch:
         )
         own_output = output_base + Int64(self._rank) * output_row_bytes
 
-        poisoned = ld_relaxed_gpu_u32(poison_ptr)
+        poisoned = ld_relaxed_gpu_u64(poison_ptr)
         bad = self._invalid_peer(counts_base, limit_packs)
-        if poisoned == Uint32(0):
+        if poisoned == Uint64(0):
             if bad >= Int32(0):
                 # 1. every rank reads the same counts, so every rank stops here alike
                 if Int32(tidx) == Int32(0):
-                    st_relaxed_sys_u32(ctrl_base + Int64(12), Uint32(bad))
+                    st_relaxed_sys_u32(ctrl_base + Int64(0x0030), Uint32(bad))
                     st_relaxed_sys_u32(
-                        ctrl_base + Int64(28), Uint32(ERROR_KIND_INVALID_COUNT)
+                        ctrl_base + Int64(0x0038), Uint32(ERROR_KIND_INVALID_COUNT)
                     )
-                    st_relaxed_sys_u32(ctrl_base + Int64(8), seq)
-                    st_release_gpu_u32(poison_ptr, seq)
+                    st_relaxed_sys_u32(ctrl_base + Int64(0x0034), Uint32(0))
+                    fence_sc_sys()
+                    st_relaxed_sys_u64(ctrl_base + Int64(0x0008), seq)
+                    st_release_gpu_u64(poison_ptr, seq)
             else:
                 own_packs = self._packs(counts_base, Int32(self._rank))
                 own_chunks = self._chunks(own_packs, chunk_packs)
@@ -238,26 +242,24 @@ class _RoceVarlenLaunch:
                 if Int32(bidx) == Int32(0):
                     if Int32(tidx) == Int32(0):
                         nbytes = Uint32(own_packs) * Uint32(PACK_BYTES)
-                        st_relaxed_sys_u32(ctrl_base + Int64(4), nbytes)
+
                         st_relaxed_sys_u32(
-                            ctrl_base + Int64(16) + slot * Int64(4), nbytes
+                            ctrl_base + Int64(0x0010) + slot * Int64(4), nbytes
                         )
                         st_relaxed_sys_u32(
-                            ctrl_base + Int64(4 * _CTRL_SLOT_KIND) + slot * Int64(4),
+                            ctrl_base + Int64(_CTRL_SLOT_KIND) + slot * Int64(4),
                             Uint32(_KIND_VARLEN),
                         )
                         st_relaxed_sys_u32(
-                            ctrl_base
-                            + Int64(4 * _CTRL_SLOT_CHUNK_PACKS)
-                            + slot * Int64(4),
+                            ctrl_base + Int64(_CTRL_SLOT_CHUNK_PACKS) + slot * Int64(4),
                             Uint32(chunk_packs),
                         )
                         st_relaxed_sys_u32(
-                            ctrl_base + Int64(4 * _CTRL_SLOT_CHUNKS) + slot * Int64(4),
+                            ctrl_base + Int64(_CTRL_SLOT_CHUNKS) + slot * Int64(4),
                             Uint32(own_chunks),
                         )
                         fence_sc_sys()
-                        st_relaxed_sys_u32(ctrl_base, seq)
+                        st_relaxed_sys_u64(ctrl_base, seq)
 
                 # 3. stage our contribution chunk by chunk into our row and our output row
                 for chunk in cutlass.range(own_chunks, unroll=1):
@@ -282,7 +284,7 @@ class _RoceVarlenLaunch:
                     cute.arch.sync_threads()
                     self._arrive(
                         stage_counters + Int64(4) * Int64(chunk),
-                        ctrl_base + Int64(4 * _CTRL_READY_VL) + Int64(4) * Int64(chunk),
+                        ctrl_base + Int64(_CTRL_READY_VL) + Int64(8) * Int64(chunk),
                         seq,
                         Int32(gdim),
                         ctrl_base,
@@ -299,7 +301,7 @@ class _RoceVarlenLaunch:
                             ),
                         )
                 for chunk in cutlass.range(longest, unroll=1):
-                    if ld_relaxed_gpu_u32(poison_ptr) == Uint32(0):
+                    if ld_relaxed_gpu_u64(poison_ptr) == Uint64(0):
                         if Int32(tidx) < Int32(self._world_size * self._hca_count):
                             peer = Int32(tidx) // Int32(self._hca_count)
                             hca = Int32(tidx) - peer * Int32(self._hca_count)
@@ -319,20 +321,26 @@ class _RoceVarlenLaunch:
                                         * Int64(self._hca_count)
                                         + Int64(hca)
                                     ) * Int64(self._flag_stride)
-                                    timed_out = spin_until_eq_acquire_sys(
+                                    timed_out = spin_until_eq_acquire_sys_u64(
                                         flag_addr, seq, spin_limit
                                     )
                                     if timed_out != Uint32(0):
                                         st_relaxed_sys_u32(
-                                            ctrl_base + Int64(12), Uint32(peer)
+                                            ctrl_base + Int64(0x0030), Uint32(peer)
                                         )
                                         st_relaxed_sys_u32(
-                                            ctrl_base + Int64(24), Uint32(hca)
+                                            ctrl_base + Int64(0x0034), Uint32(hca)
                                         )
-                                        st_relaxed_sys_u32(ctrl_base + Int64(8), seq)
-                                        st_release_gpu_u32(poison_ptr, seq)
+                                        st_relaxed_sys_u32(
+                                            ctrl_base + Int64(0x0038), Uint32(0)
+                                        )
+                                        fence_sc_sys()
+                                        st_relaxed_sys_u64(
+                                            ctrl_base + Int64(0x0008), seq
+                                        )
+                                        st_release_gpu_u64(poison_ptr, seq)
                     cute.arch.sync_threads()
-                    if ld_relaxed_gpu_u32(poison_ptr) == Uint32(0):
+                    if ld_relaxed_gpu_u64(poison_ptr) == Uint64(0):
                         for peer in cutlass.range_constexpr(self._world_size):
                             if cutlass.const_expr(peer != self._rank):
                                 packs = self._packs(counts_base, Int32(peer))
@@ -366,8 +374,8 @@ class _RoceVarlenLaunch:
             prior = atomic_add_relaxed_gpu_u32(tail_counter, Uint32(1))
             if (prior + Uint32(1)) % Uint32(gdim) == Uint32(0):
                 fence_sc_gpu()
-                if ld_relaxed_sys_u32(ctrl_base + Int64(8)) == Uint32(0):
-                    st_release_gpu_u32(epoch_ptr, seq)
+                if ld_relaxed_sys_u64(ctrl_base + Int64(0x0008)) == Uint64(0):
+                    st_release_gpu_u64(epoch_ptr, seq)
 
 
 def _dummy(dtype, alignment: int):
@@ -430,7 +438,7 @@ def get_launcher(
         1,
         1,
         current_cuda_stream(),
-        compile_spec=KernelCompileSpec.from_key("comm.roce.varlen", 1, cache_key),
+        compile_spec=KernelCompileSpec.from_key("comm.roce.varlen", 2, cache_key),
     )
 
     def run(

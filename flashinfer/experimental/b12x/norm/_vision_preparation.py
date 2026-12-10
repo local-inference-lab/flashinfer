@@ -6,6 +6,7 @@ from dataclasses import dataclass
 
 import torch
 
+from b12x._lib.compile_plan import load_programs
 from b12x._lib.compile_pool import CompileJob
 from b12x._lib.program_cache import program_cache
 from b12x.preparation import (
@@ -51,6 +52,10 @@ class VisionState:
     compiled: object
     types: tuple[object, ...]
 
+    @property
+    def __b12x_dependencies__(self):
+        return (self.compiled,)
+
 
 def plan(
     query: VisionQuery, *, device, invocation=FrozenMapping(), override=None
@@ -65,12 +70,18 @@ def plan(
         raise ValueError("native vision requires CUDA")
 
     def materialize(selection, detected):
-        del selection, detected
+        del selection
         from .vision import _POINTER_TYPES, _compile
 
-        compiled = _compile(
-            query.operation, query.channels, query.heads, query.ratio, target.index
+        ordinal = (
+            target.index
+            if target.index is not None
+            else (None if detected is None else detected.ordinal)
         )
+        compiled = _compile(
+            query.operation, query.channels, query.heads, query.ratio, ordinal
+        )
+        load_programs(compiled)
         return VisionState(query, compiled, _POINTER_TYPES)
 
     return Plan(

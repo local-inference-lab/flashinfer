@@ -188,9 +188,17 @@ accepts `8` (default) or `16`. These controls and the capability flag are immuta
 execution-plan inputs and are part of the tuning query. Changing the
 environment requires preparing another execution plan. Kernel compilation
 retains device-owned callables; replay performs no compilation or tensor
-allocation. A4 always applies router weights in the FP32 final sum. Set
-`B12X_W4A16_FP32_TOPK_WEIGHTS=1` before importing B12X when comparing with an
-A16 baseline that also uses FP32 router weighting.
+allocation. By default, A4 applies router weights in the deterministic FP32
+final sum. Setting `B12X_W4A16_A4_PREFILL_FUSED_SUM=1` before planning enables
+non-deterministic A4 FC2 weighted BF16x2 scatter-add directly into `output`
+when `RoutingSpec.deterministic_output` is `False` (including default
+`RoutingSpec()`, which resolves to `False` for W4A16) and
+`B12X_W4A16_FP32_TOPK_WEIGHTS` is not set, without affecting non-A4 W4A16
+prefill plans (which are controlled separately by
+`B12X_W4A16_PREFILL_FUSED_SUM=1` for FP32 scatter-add). Setting
+`B12X_W4A16_FP32_TOPK_WEIGHTS=1` before importing B12X disables A4 fused
+BF16x2 scatter-add so A4 keeps the separate FP32 router-weighted final sum
+(and applies router weights in the final FP32 sum on unfused A16 plans).
 
 Run the synthetic quantization-contract and changed-input graph checks on an
 SM120 GPU from the FlashInfer repository:

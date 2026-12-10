@@ -102,6 +102,67 @@ def _query_tile(query: DenseMlaQuery) -> int:
     return 2
 
 
+_SM121_L2_OVERFLOW_BYTES = 20 * 1024 * 1024
+_SM121_L2_SPLIT_BYTES = 12 * 1024 * 1024
+_SM121_L2_SCRATCH_CAP_BYTES = 128 * 1024 * 1024
+_SM121_MAX_L2_SPLITS = 24
+
+
+def _sm121_l2_min_splits(
+    query: DenseMlaQuery,
+    *,
+    max_attended_tokens: int,
+    device: DeviceIdentity | None,
+) -> int:
+    """Keep each split-K wave resident in SM121 L2 across batched head tiles.
+
+    The dense MLA forward grid launches `(query_tiles, head_tiles, splits)`, so
+    all head tiles of a split iterate over the union of active requests' KV
+    slices before advancing to the next split. On 48-SM GB10 (24 MiB L2), when
+    batched decode/verify active KV exceeds ~20 MiB and `choose_num_splits`
+    falls back to 1-3 splits, every head tile re-reads evicted KV from LPDDR5x.
+    Targeting <= 12 MiB of KV per split restores L2 reuse across head tiles
+    while bounding default partial-output scratch and honoring caller budgets.
+    """
+    if (
+        getattr(device, "compute_capability", None) != (12, 1)
+        or device.sm_count <= 0
+        or query.mode == "extend"
+        or query.max_batch < 2
+    ):
+        return 1
+    kv_elem_bytes = 1 if query.kv_dtype == "float8_e4m3fn" else 2
+    effective_kv_tokens = min(
+        query.max_batch * max_attended_tokens,
+        query.num_cache_pages * query.page_size,
+    )
+    active_kv_bytes = (
+        effective_kv_tokens * query.physical_record_width * kv_elem_bytes
+    )
+    if active_kv_bytes <= _SM121_L2_OVERFLOW_BYTES:
+        return 1
+    l2_splits = (
+        active_kv_bytes + _SM121_L2_SPLIT_BYTES - 1
+    ) // _SM121_L2_SPLIT_BYTES
+    partial_elem_bytes = 4 if query.partial_dtype == "float32" else 2
+    bytes_per_split = max(
+        1,
+        query.query_rows
+        * query.num_q_heads
+        * (query.v_head_dim + 1)
+        * partial_elem_bytes,
+    )
+    scratch_limited = max(1, _SM121_L2_SCRATCH_CAP_BYTES // bytes_per_split)
+    max_attended_chunks = max(1, (max_attended_tokens + 63) // 64)
+    return min(
+        l2_splits,
+        _SM121_MAX_L2_SPLITS,
+        scratch_limited,
+        max_attended_chunks,
+        _split_capacity(query),
+    )
+
+
 def _default_config(
     query: DenseMlaQuery,
     device: DeviceIdentity | None,
@@ -123,6 +184,14 @@ def _default_config(
         sm_count=1 if device is None else device.sm_count,
         budget=Budget(
             max_splits=query.max_splits, max_partial_rows=query.max_partial_rows
+        ),
+    )
+    splits = max(
+        splits,
+        _sm121_l2_min_splits(
+            query,
+            max_attended_tokens=max_attended_tokens,
+            device=device,
         ),
     )
     return DenseMlaConfig(max_splits=splits)
@@ -218,7 +287,7 @@ TUNING = TuningContract(
     validate_config=_validate_config,
     default_config=_default_config,
     knobs=(Knob(name="max_splits", values=None, binding=ParameterBinding.COMPILE),),
-    candidate_contract_version=4,
+    candidate_contract_version=5,
     parameters=_tuning_parameters,
 )
 

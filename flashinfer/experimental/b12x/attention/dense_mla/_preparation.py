@@ -7,6 +7,11 @@ from dataclasses import dataclass, replace
 from types import MappingProxyType
 import torch
 
+from b12x._lib.compile_plan import (
+    compile_only_launches_enabled,
+    load_programs,
+    planning,
+)
 from b12x._lib.compile_pool import CompileJob
 from b12x._lib.program_cache import program_cache
 from b12x.preparation.types import (
@@ -463,6 +468,11 @@ class _DenseMlaState:
     layout: object
     abi: FrozenMapping
     launchers: object | None = None
+    _compiled: object | None = None
+
+    @property
+    def __b12x_dependencies__(self):
+        return (self._compiled, self.launchers)
 
     def scratch_specs(self):
         return self.layout.scratch_specs()
@@ -488,16 +498,15 @@ class _DenseMlaState:
             if binding.query_quant is not None
             else None
         )
-        object.__setattr__(
-            self,
-            "launchers",
-            MappingProxyType(
-                {
-                    "dense": launchers,
-                    "quantizer": quantizer,
-                }
-            ),
+        resolved = MappingProxyType(
+            {
+                "dense": launchers,
+                "quantizer": quantizer,
+            }
         )
+        if not planning() and not compile_only_launches_enabled():
+            load_programs(resolved)
+        object.__setattr__(self, "launchers", resolved)
 
     def run(self, binding: Binding):
         if self.launchers is None:
@@ -531,10 +540,21 @@ def plan(
         return MemoryRequirements(scratch=native.scratch_specs())
 
     def materialize(selection, device):
+        ordinal = None if device is None else device.ordinal
+        compiled = None
+        if ordinal is not None:
+            compiled = compile_dense_mla(
+                TUNING.encode_query(replace(query, autotune_effort="default")),
+                TUNING.encode_config(selection.config),
+                ordinal,
+            )
+            load_programs(compiled)
         native = plan_dense_mla_scratch(
             lowered(selection.config), num_splits=selection.config.max_splits
         )
-        return _DenseMlaState(lowered(selection.config), native, query.abi)
+        return _DenseMlaState(
+            lowered(selection.config), native, query.abi, _compiled=compiled
+        )
 
     return Plan(
         contract=TUNING,

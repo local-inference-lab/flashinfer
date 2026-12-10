@@ -125,6 +125,10 @@ class _W4A16SmallMDirectLaunch(NamedTuple):
     fast_math: bool
     topk_ids_dtype: torch.dtype
 
+    @property
+    def __b12x_dependencies__(self):
+        return (self.compiled,)
+
 
 @dataclass(frozen=True)
 class W4A16SmallMDirectCompileResult:
@@ -140,3 +144,7 @@ class _W4A16FC2DirectLaunch(NamedTuple):
     intermediate_size: int
     num_experts: int
     topk_ids_dtype: torch.dtype
+
+    @property
+    def __b12x_dependencies__(self):
+        return (self.compiled,)

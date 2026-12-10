@@ -46,6 +46,10 @@ class _State:
     caps: Caps
     compiled: object
 
+    @property
+    def __b12x_dependencies__(self):
+        return (self.compiled,)
+
     def bind(self, **kwargs) -> "Binding":
         """Private binding hook used before a state is published."""
         return _bind_state(self, **kwargs)

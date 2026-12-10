@@ -16,7 +16,12 @@ from b12x.preparation.types import (
     Plan,
     require_prepared,
 )
-from b12x._lib.compile_plan import compile_only_launches
+from b12x._lib.compile_plan import (
+    compile_only_launches,
+    compile_only_launches_enabled,
+    load_programs,
+    planning,
+)
 
 from ._scratch import (
     B12XSparseMLABinding,
@@ -124,7 +129,6 @@ def compile_sparse_mla(caps, ordinal, prefill_mg_enabled=True):
 def compile_cache_writer(payload, ordinal):
     """Compile the exact cache writer from shape-faithful FakeTensor metadata."""
     from torch._subclasses.fake_tensor import FakeTensorMode
-    from b12x._lib.compile_plan import compile_only_launches
     from b12x.attention._shared.mla import kv_cache as writer
 
     device = torch.device("cuda", ordinal)
@@ -206,6 +210,11 @@ class _SparseMlaState:
     query: SparseMlaQuery
     sm_count: int
     prepared: object | None = None
+    _compiled: object | None = None
+
+    @property
+    def __b12x_dependencies__(self):
+        return (self._compiled, self.prepared)
 
     def scratch_specs(self):
         return self.layout.scratch_specs()
@@ -261,7 +270,6 @@ class _SparseMlaState:
                 lse_scale=self.caps.lse_scale,
             )
         else:
-            from b12x._lib.compile_plan import compile_only_launches
             from b12x.attention._shared.mla.prefill import run_unified_prefill
 
             with compile_only_launches():
@@ -283,6 +291,8 @@ class _SparseMlaState:
                     traits_override=self.caps.cache_traits,
                     mg_enabled=self.query.prefill_mg_enabled,
                 )
+        if not planning() and not compile_only_launches_enabled():
+            load_programs(prepared)
         object.__setattr__(self, "prepared", prepared)
 
     def run(self, binding: B12XSparseMLABinding, *, kv_cache, attention_sink=None):
@@ -349,6 +359,14 @@ def plan(
     query = _query_from_caps(caps, invocation)
     layout = plan_sparse_mla_scratch(caps)
 
+    def materialize(selection, device):
+        del selection
+        compiled = compile_sparse_mla(caps, device.ordinal, query.prefill_mg_enabled)
+        load_programs(compiled)
+        return _SparseMlaState(
+            caps, layout, query, device.identity.sm_count, _compiled=compiled
+        )
+
     return Plan(
         contract=TUNING,
         query=query,
@@ -365,9 +383,7 @@ def plan(
         _memory_requirements=lambda config, device: MemoryRequirements(
             scratch=layout.scratch_specs()
         ),
-        _materialize=lambda selection, device: _SparseMlaState(
-            caps, layout, query, device.identity.sm_count
-        ),
+        _materialize=materialize,
         _device=caps.device,
     )
 
@@ -378,6 +394,10 @@ class _WriterState:
     slot_mapping: torch.Tensor
     compiled: object
     nvfp4: bool
+
+    @property
+    def __b12x_dependencies__(self):
+        return (self.compiled,)
 
     def run(self, kv_c, kv_cache, slot_mapping):
         from b12x.attention._shared.mla import kv_cache as writer
@@ -463,6 +483,7 @@ def plan_cache_writer(
             compiled = writer._compile_glm_next_mla_cache_writer(
                 kv_c, kv_cache, slot_mapping
             )
+        load_programs(compiled)
         return _WriterState(kv_cache, slot_mapping, compiled, record_bytes == 304)
 
     return Plan(

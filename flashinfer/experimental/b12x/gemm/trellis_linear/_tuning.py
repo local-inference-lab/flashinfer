@@ -163,6 +163,51 @@ def validate_config(query, config, device):
     )
 
 
+def _sm121_wave_filling_default(query: TrellisQuery, device) -> TrellisConfig | None:
+    """Select a single-wave decode or small-batch tile for SM121 (48-SM GB10).
+
+    The generic M64/K64/N256 dense launch underfills SM121 on narrow-to-medium
+    projections (4-16 CTAs for N=1024-4096) and runs 64-row MMA tiles even when
+    max_rows <= 48. Pick the smallest legal block_rows covering max_rows (up to
+    64) and the narrowest legal (tile_k, tile_n) whose CTA grid fits within one
+    SM wave (m_tiles * (out_features // tile_n) <= device.sm_count).
+    """
+    if (
+        getattr(device, "compute_capability", None) != (12, 1)
+        or device.sm_count <= 0
+        or query.max_rows > 128
+    ):
+        return None
+    block_rows = next(
+        (rows for rows in (8, 16, 32, 48, 64) if query.max_rows <= rows),
+        64,
+    )
+    m_tiles = (query.max_rows + block_rows - 1) // block_rows
+    tile_candidates = (
+        ((64, 256),)
+        if query.weight_layout.endswith("_n")
+        else ((128, 64), (64, 128), (64, 256))
+    )
+    for tile_k, tile_n in tile_candidates:
+        if (
+            query.out_features % tile_n == 0
+            and query.in_features % tile_k == 0
+            and m_tiles * (query.out_features // tile_n) <= device.sm_count
+        ):
+            candidate = TrellisConfig(
+                backend="cutedsl",
+                block_rows=block_rows,
+                tile_k=tile_k,
+                tile_n=tile_n,
+            )
+            try:
+                validate_config(query, candidate, device)
+            except ValueError:
+                continue
+            return candidate
+    return None
+
+
 def default_config(query, device):
     from b12x.moe._shared.kernels.w4a16.kernel.execution import (
         _trellis256_dense_launch_geometry,
@@ -170,6 +215,9 @@ def default_config(query, device):
 
     if device is None:
         raise ValueError("Trellis launch selection requires the device SM count")
+    sm121_default = _sm121_wave_filling_default(query, device)
+    if sm121_default is not None:
+        return sm121_default
     block_rows, (tile_k, tile_n) = _trellis256_dense_launch_geometry(
         size_m=query.max_rows,
         size_k=query.in_features,
@@ -221,7 +269,7 @@ TUNING = TuningContract(
     validate_query=_validate_query,
     validate_config=validate_config,
     default_config=default_config,
-    candidate_contract_version=3,
+    candidate_contract_version=4,
     knobs=(
         Knob(name="backend", values=("cutedsl",), binding=ParameterBinding.COMPILE),
         Knob(

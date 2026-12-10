@@ -9,7 +9,11 @@ from types import MappingProxyType
 
 import torch
 
-from b12x._lib.compile_plan import attach_programs, compile_only_launches
+from b12x._lib.compile_plan import (
+    attach_programs,
+    compile_only_launches,
+    load_programs,
+)
 from b12x._lib.compile_pool import CompileJob
 from b12x._lib.program_cache import program_cache
 from b12x._lib.scratch import scratch_buffer_spec
@@ -822,6 +826,7 @@ def plan_mhc(caps, *, invocation=FrozenMapping(), override=None):
             FrozenMapping(_native_payload(selected_native)),
             device.ordinal,
         )
+        load_programs(compiled)
         return _MhcState(
             caps=caps,
             query=query,

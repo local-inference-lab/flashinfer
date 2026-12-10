@@ -351,6 +351,10 @@ class _PreparedRemapLauncher:
     signature: tuple[int, int, bool]
     compiled: object
 
+    @property
+    def __b12x_dependencies__(self):
+        return (self.compiled,)
+
     def run(self, binding: Binding):
         if _signature(binding) != self.signature:
             raise ValueError("sparse index remap binding differs from preparation")

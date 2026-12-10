@@ -249,12 +249,15 @@ def _tc_gemv_default_config(query, device=None):
     from ._mxfp8_tc_gemv import mxfp8_tc_gemv_active_k
 
     active_k = mxfp8_tc_gemv_active_k(query.in_features, query.padded_in_features)
+    sm120 = device is not None and device.compute_capability == (12, 0)
     sm121 = device is not None and device.compute_capability == (12, 1)
-    sm12x = device is not None and device.compute_capability in ((12, 0), (12, 1))
+    # On SM121 (48 SMs, LPDDR5x), n_per_cta=32 halves N-tile parallelism into
+    # split_k=4 partial reductions and doubles per-CTA accumulator registers,
+    # whereas n_per_cta=16 already saturates 48 SMs at N >= 768 without split-K.
     n_per_cta = (
         32
         if (
-            sm12x
+            sm120
             and query.num_tokens >= 17
             and active_k >= 2048
             and 512 <= query.out_features <= 2560
@@ -273,7 +276,11 @@ def _tc_gemv_default_config(query, device=None):
         and 4 in splits
         and n_blocks >= 64
         and (
-            (active_k >= 4096 and query.num_tokens <= 16 and ((active_k // 64) // 4) % 8 == 0)
+            (
+                active_k >= 4096
+                and query.num_tokens <= 16
+                and ((active_k // 64) // 4) % 8 == 0
+            )
             or (active_k >= 2048 and 4 <= query.num_tokens <= 8 and n_blocks >= 384)
         )
     ):
@@ -284,7 +291,10 @@ def _tc_gemv_default_config(query, device=None):
         and 2 in splits
         and active_k >= 2048
         and n_blocks >= 64
-        and query.num_tokens <= 24
+        and (
+            query.num_tokens <= 16
+            or (query.num_tokens <= 24 and query.out_features > 2560)
+        )
     ):
         sk = 2
     else:
@@ -332,7 +342,8 @@ def _nvfp4_tc_gemv_default_config(query, device=None):
     # when K is moderate (4096..8192) or preserves chunk_k=256 so occupancy
     # saturates SM120 GDDR7 without dropping to narrower weight loads.
     if (
-        n_per_cta == 16
+        not sm121
+        and n_per_cta == 16
         and 256 <= (n + 15) // 16 <= 384
         and 4096 <= k <= 8192
         and 2 in splits
@@ -539,9 +550,7 @@ def mxfp8_a16_tc_gemv_splits(query, n_per_cta: int = 16, device=None):
     n_blocks = (query.out_features + n_per_cta - 1) // n_per_cta
     chunks = mxfp8_tc_gemv_active_k(query.in_features, query.padded_in_features) // 64
     sm121_dsmem = (
-        device is not None
-        and device.compute_capability == (12, 1)
-        and n_per_cta == 16
+        device is not None and device.compute_capability == (12, 1) and n_per_cta == 16
     )
     cands = []
     if n_blocks >= 48 or chunks <= 2:
@@ -559,7 +568,12 @@ def mxfp8_a16_tc_gemv_splits(query, n_per_cta: int = 16, device=None):
             64 <= n_blocks * sk <= 448
             or (sk == 2 and n_blocks <= 224)
             or (sk == 7 and query.num_tokens >= 17 and n_blocks <= 224)
-            or (sm121_dsmem and sk in (2, 4) and n_blocks <= 1024 and n_blocks * sk >= 64)
+            or (
+                sm121_dsmem
+                and sk in (2, 4)
+                and n_blocks <= 1024
+                and n_blocks * sk >= 64
+            )
         ):
             cands.append(sk)
     if not cands:
@@ -862,7 +876,9 @@ def _tuning_parameters(query, device):
             )
             and query.out_features >= 512
         )
-        tc_splits_32 = mxfp8_a16_tc_gemv_splits(query, 32, device=device) if tc_n32_ok else ()
+        tc_splits_32 = (
+            mxfp8_a16_tc_gemv_splits(query, 32, device=device) if tc_n32_ok else ()
+        )
         tc_n64_ok = False
         tc_splits_64 = ()
         tc_active_k = mxfp8_tc_gemv_active_k(

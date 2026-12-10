@@ -45,6 +45,16 @@ def a4_prefill_warps() -> int:
     return value
 
 
+def a4_prefill_fused_sum_enabled() -> bool:
+    """Whether A4 prefill FC2 fuses weighted BF16x2 scatter-add into ``output``
+    (``B12X_W4A16_A4_PREFILL_FUSED_SUM``).
+    """
+    value = os.environ.get("B12X_W4A16_A4_PREFILL_FUSED_SUM", "0")
+    if value not in ("0", "1"):
+        raise ValueError("B12X_W4A16_A4_PREFILL_FUSED_SUM must be 0 or 1")
+    return value == "1"
+
+
 def a4_prefill_supported(
     *,
     prepared_layout: str,
@@ -171,6 +181,7 @@ __all__ = [
     "BLOCK_M",
     "a4_prefill_block_m",
     "a4_prefill_enabled",
+    "a4_prefill_fused_sum_enabled",
     "a4_prefill_supported",
     "a4_prefill_terms",
     "a4_prefill_warps",

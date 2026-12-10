@@ -25,7 +25,7 @@ Paths in this table are relative to the repository root.
 | Reduce an owned shard and publish all-gather readiness | `twoshot.reduce` | `_twoshot_cute.py`, kernel section 3 |
 | Post chunk source addresses | `twoshot.post` | `flashinfer/experimental/b12x/comm/roce/_roce_proxy.c`, `post_pipe_chunk`, `post_striped` |
 | Read source bytes, deliver the ordered stripe flag, consume CQ completion | `twoshot.readPayload`, `publishFlag`, `completion` | `_roce_proxy.c`, RDMA write chain and `drain_cq` |
-| Release all two-shot source storage | `twoshot.release` | `_roce_proxy.c`, `run_pipe_op` drains outstanding writes and stores `CTRL_PIPE_DONE`, control word 48 |
+| Release all two-shot source storage | `twoshot.release` | `_roce_proxy.c`, `run_pipe_op` drains outstanding writes and stores `CTRL_PIPE_DONE`, byte offset `0x0080` |
 | Publish the device epoch after the release wait | `twoshot.finish` | `_twoshot_cute.py`, kernel section 5 |
 | Route one non-neighbor packet through private mailboxes | `ring.admit`, `forward` | `_roce_proxy.c`, `ring_next`, `ring_post`, `ring_submit`, `ring_service` |
 | Publish payload before mailbox serial or destination flag | `ring.readSource`, `deliverPayload`, `publishFlag` | `_roce_proxy.c`, ordered work requests in `ring_submit` and final-hop forwarding |

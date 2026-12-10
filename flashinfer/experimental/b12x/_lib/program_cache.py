@@ -33,6 +33,7 @@ from .compile_plan import (
     evict_unretained_triton,
     planning,
     program_keys,
+    retain_program_carriers,
     retained_program_keys,
 )
 
@@ -496,11 +497,16 @@ class program_cache:
         with self._lock:
             if key in self._values:
                 self._hits += 1
-                return self._values[key]
-            self._misses += 1
-        value = self._function(*args, **kwargs)
-        with self._lock:
-            self._values[key] = value
+                value = self._values[key]
+                hit = True
+            else:
+                self._misses += 1
+                hit = False
+        if not hit:
+            value = self._function(*args, **kwargs)
+            with self._lock:
+                self._values[key] = value
+        retain_program_carriers(value)
         return value
 
     def cache_info(self):
