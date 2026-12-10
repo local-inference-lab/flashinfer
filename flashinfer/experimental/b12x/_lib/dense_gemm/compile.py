@@ -43,7 +43,6 @@ import cuda.bindings.driver as cuda
 from b12x._lib.utils.device import cuda_stream_from_int_or_current
 from b12x._lib.utils.device import cuda_stream_to_int
 from b12x._lib.utils.device import current_cuda_stream
-from b12x._lib.utils.device import zero_u32_async
 import cutlass.cute as cute
 import cutlass
 from b12x._lib.utils.dtypes import cutlass_to_torch_dtype
@@ -1343,10 +1342,6 @@ def _get_compiled_prefill_128x256_swiglu_quant(
                 sk_partials, sk_locks, max_sk_slots = split_streamk_workspace(
                     streamk_workspace_gpu, rem_tiles
                 )
-                if sk_locks is not None:
-                    # Native cuMemsetD32Async captures cleanly into CUDA graphs
-                    # and protects against dirty ScratchArena reuse.
-                    zero_u32_async(sk_locks[:rem_tiles], resolved_stream)
         ptrs = _ptrs(
             a_tensor_gpu,
             b_tensor_gpu,
@@ -2947,8 +2942,6 @@ def _get_compiled_dense_gemm(
                     sk_partials, sk_locks, max_sk_slots = split_streamk_workspace(
                         streamk_workspace_gpu, rem_tiles
                     )
-                    if sk_locks is not None:
-                        zero_u32_async(sk_locks[:rem_tiles], resolved_stream)
             ptrs = _make_p128x256_ptrs(
                 [
                     a_tensor_gpu,

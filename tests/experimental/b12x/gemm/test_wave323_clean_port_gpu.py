@@ -978,3 +978,131 @@ def test_swiglu_down_128x256_streamk_workspace_gpu():
     ref = (ref_act.float() @ w_bf.float().T).to(torch.bfloat16)
     cos = F.cosine_similarity(out.float().flatten(), ref.float().flatten(), dim=0)
     assert cos.item() >= 0.995
+
+
+@cuda_required
+def test_prefill_128x256_streamk_zeroes_locks_on_compute_engine_without_memset_nodes():
+    """Stream-K lock zeroing must run on the compute engine (0 CU_GRAPH_NODE_TYPE_MEMSET).
+
+    Prevents SM120 Copy Engine deadlocks when Stream-K dense GEMM runs inside a
+    multi-stream CUDA graph concurrently with P2P memcpy + FlagLaunch traffic,
+    while still protecting against dirty ScratchArena reuse.
+    """
+    import cuda.bindings.driver as cuda
+    from cutlass.cute.runtime import from_dlpack
+
+    from b12x._lib.dense_gemm._prefill_128x256 import (
+        Prefill128x256Mxfp8Kernel,
+        split_streamk_workspace,
+        streamk_rem_tiles,
+        streamk_required_bytes,
+    )
+
+    sm = torch.cuda.get_device_properties(0).multi_processor_count
+    # Pick a 2-wave Stream-K shape (rem_tiles > 0) for the current SM count.
+    m, n, k = 4096, 25600, 6144
+    sk_tiles = streamk_rem_tiles(m, n, 1, k, sm)
+    if sk_tiles <= 0:
+        pytest.skip(f"Shape ({m}, {n}, {k}) has sk_tiles=0 on sm_count={sm}")
+    req = streamk_required_bytes(m, n, 1, k, sm)
+
+    a = (
+        torch.ones((1, m, k), dtype=torch.bfloat16, device="cuda")
+        .to(torch.float8_e4m3fn)
+        .permute(1, 2, 0)
+    )
+    b = (
+        torch.ones((1, n, k), dtype=torch.bfloat16, device="cuda")
+        .to(torch.float8_e4m3fn)
+        .permute(1, 2, 0)
+    )
+    c = torch.zeros((1, m, n), dtype=torch.bfloat16, device="cuda").permute(1, 2, 0)
+    sfa = (
+        torch.full(
+            (1, (m + 127) // 128, (k // 32 + 3) // 4, 32, 4, 4),
+            127,
+            dtype=torch.uint8,
+            device="cuda",
+        )
+        .view(torch.float8_e8m0fnu)
+        .view(-1)
+    )
+    sfb = (
+        torch.full(
+            (1, (n + 127) // 128, (k // 32 + 3) // 4, 32, 4, 4),
+            127,
+            dtype=torch.uint8,
+            device="cuda",
+        )
+        .view(torch.float8_e8m0fnu)
+        .view(-1)
+    )
+    alpha = torch.ones((1,), dtype=torch.float32, device="cuda")
+    ws = torch.full((req,), 0x5A, dtype=torch.uint8, device="cuda")
+    sk_partials, sk_locks, max_sk_slots = split_streamk_workspace(ws, sk_tiles)
+    assert sk_locks is not None
+
+    kern = Prefill128x256Mxfp8Kernel(
+        sf_vec_size=32,
+        use_streamk=True,
+        atom_shape_241=False,
+        preserve_raster=True,
+        alpha_is_one=True,
+    )
+
+    def wrap(t):
+        return from_dlpack(t, assumed_align=16)
+
+    # Warm compile on dirty arena and check exact output + clean self-reset locks.
+    stream = torch.cuda.Stream()
+    cu_stream = cuda.CUstream(stream.cuda_stream)
+    with torch.cuda.stream(stream):
+        kern(
+            wrap(a),
+            wrap(b),
+            wrap(sfa),
+            wrap(sfb),
+            wrap(c),
+            wrap(alpha),
+            sm,
+            cu_stream,
+            sk_partials=wrap(sk_partials),
+            sk_locks=wrap(sk_locks),
+            max_sk_slots=max_sk_slots,
+        )
+    stream.synchronize()
+    assert (sk_locks[:sk_tiles] == 0).all()
+    assert torch.allclose(c.float(), torch.full_like(c.float(), float(k)), atol=1.0)
+
+    # Capture into a raw CUgraph and assert ZERO MEMSET nodes (only SM kernels).
+    (err,) = cuda.cuStreamBeginCapture(
+        cu_stream, cuda.CUstreamCaptureMode.CU_STREAM_CAPTURE_MODE_THREAD_LOCAL
+    )
+    assert err == cuda.CUresult.CUDA_SUCCESS
+    kern(
+        wrap(a),
+        wrap(b),
+        wrap(sfa),
+        wrap(sfb),
+        wrap(c),
+        wrap(alpha),
+        sm,
+        cu_stream,
+        sk_partials=wrap(sk_partials),
+        sk_locks=wrap(sk_locks),
+        max_sk_slots=max_sk_slots,
+    )
+    err, cugraph = cuda.cuStreamEndCapture(cu_stream)
+    assert err == cuda.CUresult.CUDA_SUCCESS
+    try:
+        err, _, num_nodes = cuda.cuGraphGetNodes(cugraph, 0)
+        assert err == cuda.CUresult.CUDA_SUCCESS
+        err, nodes, num_nodes = cuda.cuGraphGetNodes(cugraph, num_nodes)
+        assert err == cuda.CUresult.CUDA_SUCCESS
+        node_types = [cuda.cuGraphNodeGetType(node)[1] for node in nodes]
+        assert all(
+            t == cuda.CUgraphNodeType.CU_GRAPH_NODE_TYPE_KERNEL for t in node_types
+        ), f"Expected pure SM kernel nodes (0 MEMSET), got {node_types}"
+        assert num_nodes == 2
+    finally:
+        cuda.cuGraphDestroy(cugraph)

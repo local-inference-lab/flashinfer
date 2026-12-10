@@ -254,6 +254,21 @@ def _decode_strip_tile(
     return tile_m, tile_n, tile_l
 
 
+@cute.kernel
+def _zero_streamk_locks_kernel(sk_locks: cute.Tensor, nwords: Int32):
+    """Zero Stream-K turn locks on the compute engine.
+
+    Avoids emitting ``cuGraphAddMemsetNode`` (Copy Engine) inside captured
+    multi-stream CUDA graphs where CE memsets can deadlock against concurrent
+    P2P ``cuGraphAddMemcpyNode`` + ``FlagLaunch`` traffic on SM120.
+    """
+    tidx, _, _ = cute.arch.thread_idx()
+    idx = tidx
+    while idx < nwords:
+        st_global_u32(get_ptr_as_int64(sk_locks, Int64(idx)), Uint32(0))
+        idx = idx + Int32(256)
+
+
 class Prefill128x256Mxfp8Kernel:
     """Isolated SM120 MXFP8 128x256x64 prefill GEMM kernel (288t v1.5 + Stream-K + quantize_c)."""
 
@@ -609,6 +624,13 @@ class Prefill128x256Mxfp8Kernel:
             grid_x = total_tiles
         if grid_x < Int32(1):
             grid_x = Int32(1)
+        if cutlass.const_expr(self.use_streamk):
+            if sk_tiles > Int32(0):
+                _zero_streamk_locks_kernel(sk_locks, sk_tiles).launch(
+                    grid=[1, 1, 1],
+                    block=[256, 1, 1],
+                    stream=stream,
+                )
         self.kernel_v15(
             tma_atom_a,
             tma_tensor_a,
@@ -3598,6 +3620,13 @@ class Prefill128x256SwiGLUQuantKernel(Prefill128x256Mxfp8Kernel):
         if grid_x < Int32(1):
             grid_x = Int32(1)
 
+        if cutlass.const_expr(self.use_streamk):
+            if sk_tiles > Int32(0):
+                _zero_streamk_locks_kernel(sk_locks, sk_tiles).launch(
+                    grid=[1, 1, 1],
+                    block=[256, 1, 1],
+                    stream=stream,
+                )
         self.kernel_swiglu(
             tma_atom_a,
             tma_tensor_a,
