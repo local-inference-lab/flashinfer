@@ -9,7 +9,7 @@ from dataclasses import dataclass
 
 import torch
 
-from b12x._lib.compile_plan import attach_programs
+from b12x._lib.compile_plan import attach_programs, load_programs
 from b12x._lib.compile_pool import CompileJob
 from b12x._lib.program_cache import program_cache
 from b12x._lib.fp6 import as_grouped_mxfp6_scale_view
@@ -166,6 +166,10 @@ class _Mxfp6DenseState:
     inverse_row_scales: torch.Tensor
     source_storage: torch.Tensor | None
 
+    @property
+    def __b12x_dependencies__(self):
+        return (self.dense, self.quantize, self.row_gs)
+
     def run(
         self,
         x: torch.Tensor,
@@ -315,6 +319,7 @@ def plan(query: Mxfp6DenseQuery, *, invocation=FrozenMapping(), override=None) -
             device.ordinal,
             device.identity.sm_count,
         )
+        load_programs(compiled)
         target, padded_m = (
             torch.device("cuda", device.ordinal),
             align_up(query.max_tokens, 128),

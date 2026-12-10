@@ -455,13 +455,7 @@ def load_programs(value: Any) -> Any:
         if identity in visited:
             return
         visited.add(identity)
-        if isinstance(item, Mapping):
-            for child in item.values():
-                load(child)
-        elif isinstance(item, (tuple, list)):
-            for child in item:
-                load(child)
-        elif isinstance(item, (DeferredCuTeKernel, DeferredTritonKernel)):
+        if isinstance(item, (DeferredCuTeKernel, DeferredTritonKernel)):
             load(item._load())
         elif isinstance(item, CompiledCuTeProgram):
             record_program(item.__b12x_programs__[0], item)
@@ -475,15 +469,116 @@ def load_programs(value: Any) -> Any:
                 record_program(program, item)
         else:
             dependencies = getattr(item, "__b12x_dependencies__", None)
-            if dependencies is None:
+            if dependencies is not None:
+                for child in dependencies:
+                    load(child)
+            elif isinstance(item, Mapping):
+                for child in item.values():
+                    load(child)
+            elif isinstance(item, (tuple, list)):
+                for child in item:
+                    load(child)
+            else:
                 raise TypeError(
                     f"executable carrier has no explicit dependencies: {type(item).__name__}"
                 )
-            for child in dependencies:
-                load(child)
 
     load(value)
     return value
+
+
+_SKIPPED_CARRIER_TOP_MODULES = frozenset(
+    ("torch", "triton", "cutlass", "cuda", "numpy", "scipy")
+)
+_SKIPPED_METADATA_MODULE_SUFFIXES = (
+    ".preparation.types",
+    ".preparation.device",
+    ".preparation.tuning",
+    ".preparation.session",
+    "._lib.scratch",
+)
+
+
+def load_materialized_programs(value: Any) -> Any:
+    """Load executable carriers returned or held by a materialized Plan state.
+
+    Direct executable carriers and objects declaring ``__b12x_dependencies__``
+    are loaded strictly through ``load_programs``. Containers and state
+    dataclasses without explicit ``__b12x_dependencies__`` are walked
+    recursively so every reachable executable carrier is loaded before
+    ``PreparationSession.freeze()`` or CUDA graph capture. Non-carrier
+    metadata, tensors, modules, and unrelated ``Plan`` references are skipped
+    without inspecting Python closures.
+    """
+    if planning() or compile_only_launches_enabled():
+        raise RuntimeError("executable loading is not a metadata-only operation")
+    from dataclasses import fields, is_dataclass
+    from types import ModuleType
+    from triton.compiler.compiler import CompiledKernel
+
+    visited: set[int] = set()
+
+    def walk(item: Any) -> None:
+        if item is None or isinstance(
+            item,
+            (str, bytes, int, float, bool, type, ModuleType, ProgramKey, ProgramBundle),
+        ):
+            return
+        identity = id(item)
+        if identity in visited:
+            return
+        visited.add(identity)
+        if isinstance(
+            item,
+            (
+                DeferredCuTeKernel,
+                DeferredTritonKernel,
+                CompiledCuTeProgram,
+                CompiledKernel,
+            ),
+        ):
+            load_programs(item)
+            return
+        module = type(item).__module__
+        if module.partition(".")[0] in _SKIPPED_CARRIER_TOP_MODULES:
+            return
+        if module.endswith(_SKIPPED_METADATA_MODULE_SUFFIXES):
+            return
+        dependencies = getattr(item, "__b12x_dependencies__", None)
+        if dependencies is not None:
+            load_programs(item)
+            return
+        if isinstance(item, Mapping):
+            for child in item.values():
+                walk(child)
+            return
+        if isinstance(item, (tuple, list)):
+            for child in item:
+                walk(child)
+            return
+        if is_dataclass(item):
+            for item_field in fields(item):
+                walk(getattr(item, item_field.name, None))
+
+    walk(value)
+    return value
+
+
+def unloaded_retained_programs(retained: _RetainedPrograms) -> tuple[str, ...]:
+    """Return descriptions of retained executables that remain unloaded."""
+    from triton.compiler.compiler import CompiledKernel
+
+    unloaded: list[str] = []
+    for owner in tuple(retained.owners.values()):
+        if isinstance(owner, (DeferredCuTeKernel, DeferredTritonKernel)):
+            if owner._resolved is None:
+                program = owner.__b12x_programs__[0]
+                unloaded.append(
+                    f"{program.dialect}:{program.name or program.key} (deferred)"
+                )
+        elif isinstance(owner, CompiledKernel) and owner.module is None:
+            unloaded.append(f"triton:{owner.name or owner.hash} (module not loaded)")
+    return tuple(unloaded)
 
 
 def _triton_program(source, target=None, options=None, _env_vars=None):
@@ -684,6 +779,8 @@ __all__ = [
     "compile_only_launches_enabled",
     "observe_programs",
     "launch_triton",
+    "load_materialized_programs",
+    "load_programs",
     "plan_compilations",
     "planning",
     "program_keys",
@@ -691,4 +788,5 @@ __all__ = [
     "retain_compiled_programs",
     "serialized_compilations",
     "tag_compiled",
+    "unloaded_retained_programs",
 ]

@@ -285,6 +285,7 @@ class _EPMoELayout:
         output: torch.Tensor,
         fast_math: bool = True,
         _launch=None,
+        _topk_sum_launch=None,
         _route_ids_workspace: bool = False,
         _plan=None,
     ) -> "EPMoEFP4Binding":
@@ -369,6 +370,7 @@ class _EPMoELayout:
             expert_offsets=views["expert_offsets"],
             expert_counts=views["expert_counts"],
             fused_launch=_launch,
+            topk_sum_launch=_topk_sum_launch,
             route_ids_i32=(views["route_ids_i32"] if _route_ids_workspace else None),
             plan=_plan,
         )
@@ -506,6 +508,7 @@ class EPMoEFP4Binding:
     expert_counts: torch.Tensor
     route_ids_i32: torch.Tensor | None = None
     fused_launch: object | None = None
+    topk_sum_launch: object | None = None
     plan: object | None = None
 
     def run(self) -> torch.Tensor:
@@ -568,6 +571,7 @@ def _run_bound_ep_moe(binding: EPMoEFP4Binding) -> torch.Tensor:
         swiglu_alpha=binding.swiglu_alpha,
         swiglu_beta=binding.swiglu_beta,
         fused_launch=binding.fused_launch,
+        topk_sum_launch=binding.topk_sum_launch,
     )
 
 

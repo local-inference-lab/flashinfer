@@ -119,6 +119,10 @@ class _PreparedDense:
     core: object
     workspace: torch.Tensor | None = None
 
+    @property
+    def __b12x_dependencies__(self):
+        return (self.core,)
+
     def run(self, a, sfa, b, sfb, alpha, out, workspace, output_dtype, stream):
         q = self.query
         if self.core.lowering.sf_dtype == "float8_e8m0fnu":

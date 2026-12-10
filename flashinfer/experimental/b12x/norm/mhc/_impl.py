@@ -243,6 +243,10 @@ class _MhcState:
     query: MhcQuery
     launchers: Mapping[str, Callable]
 
+    @property
+    def __b12x_dependencies__(self):
+        return (self.launchers,)
+
     def require(
         self,
         operation,

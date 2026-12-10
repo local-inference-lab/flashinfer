@@ -13,6 +13,7 @@ from dataclasses import asdict, dataclass, field, replace
 
 import torch
 
+from b12x._lib.compile_plan import load_programs
 from b12x._lib.compile_pool import CompileJob
 from b12x._lib.program_cache import program_cache
 from b12x._lib.scratch import ScratchBufferSpec, scratch_tensor
@@ -244,6 +245,16 @@ class _ExpansionState:
     mapped_programs: tuple
     mapped_routing: tuple
 
+    @property
+    def __b12x_dependencies__(self):
+        return (
+            self.programs,
+            self.routing,
+            self.task_programs,
+            self.mapped_programs,
+            self.mapped_routing,
+        )
+
     def decoder(self, scratch):
         active = scratch_tensor(
             scratch,
@@ -322,13 +333,13 @@ def plan_csf_block_expansion(
             )
             for p in (first, second)
         )
-        programs, routing, task_programs, mapped_programs, mapped_routing = (
-            compile_expansion(
-                _program_query_payload(query),
-                TUNING.encode_config(config),
-                device.ordinal,
-            )
+        compiled = compile_expansion(
+            _program_query_payload(query),
+            TUNING.encode_config(config),
+            device.ordinal,
         )
+        load_programs(compiled)
+        programs, routing, task_programs, mapped_programs, mapped_routing = compiled
         return _ExpansionState(
             query,
             *planes,

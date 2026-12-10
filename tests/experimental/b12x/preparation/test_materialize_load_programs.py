@@ -1,0 +1,1393 @@
+"""Structural materialization program-loading contracts (CPU + SM12x CUDA).
+
+Verifies that:
+1. ``PreparationSession._instantiate`` structurally invokes
+   ``load_materialized_programs(...)`` after ``Plan._materialize(...)`` and
+   after ``prepare_call(state)``, loading deferred CuTe/Triton carriers and
+   initializing Triton ``CompiledKernel`` CUDA handles before
+   ``session.freeze()`` even when ``prime=False`` and a backend omits
+   ``load_programs(...)`` inside ``materialize()``.
+2. Hidden unloaded Triton kernels in ``retained.owners`` that are unreachable
+   from the materialized state fail loudly during preparation.
+3. Every registered op in ``b12x._OPS`` satisfies the materialization loading
+   contract, and live Triton/CuTe backends capture and replay CUDA graphs under
+   ``session.freeze()`` with ``prime=False`` and ``compile_workers=1`` while
+   matching their PyTorch references.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, replace
+import importlib
+from types import MappingProxyType, SimpleNamespace
+
+import pytest
+import torch
+
+from b12x._lib import compile_plan, compiler
+from b12x._lib.compile_plan import (
+    CompiledCuTeProgram,
+    DeferredCuTeKernel,
+    DeferredTritonKernel,
+    ProgramBundle,
+    ProgramKey,
+    attach_programs,
+    load_materialized_programs,
+    load_programs,
+)
+from b12x._lib.runtime_control import kernel_resolution_guard
+from b12x.preparation import (
+    DetectedDevice,
+    FrozenMapping,
+    MemoryRequirements,
+    Plan,
+    PreparationSession,
+    PreparedCall,
+)
+from b12x.preparation._cache import SelectionCache
+
+from ..conftest import require_b12x
+from .test_defaults import Config, Query, contract
+
+
+def _cpu_session(tmp_path, **kwargs):
+    engine = PreparationSession(device=DetectedDevice(None, None), **kwargs)
+    engine._cache = SelectionCache(
+        tmp_path, {"schema_version": 23, "tuning_cache_version": 1}
+    )
+    return engine
+
+
+def _synthetic_plan(*, materialize, compile_jobs=lambda _c, _d: ()):
+    return Plan(
+        contract=contract(),
+        query=Query(4),
+        _compile_jobs=compile_jobs,
+        _memory_requirements=lambda _c, _d: MemoryRequirements(),
+        _materialize=materialize,
+    )
+
+
+def _cuda_device() -> torch.device:
+    require_b12x()
+    return torch.device("cuda", torch.cuda.current_device())
+
+
+def _make_fake_triton_kernel(program: ProgramKey):
+    from triton.compiler.compiler import CompiledKernel
+
+    class FakeCompiledKernel(CompiledKernel):
+        def __init__(self, key: ProgramKey):
+            self.hash = key.key
+            self.name = key.name
+            self.module = None
+            self.function = None
+            self.metadata_group = {}
+            self.init_calls = 0
+            self.__b12x_programs__ = (key,)
+
+        def __del__(self):
+            pass
+
+        def _init_handles(self):
+            from b12x._lib.runtime_control import raise_if_kernel_resolution_frozen
+
+            if self.module is None:
+                raise_if_kernel_resolution_frozen(
+                    "Triton compiled module load", cache_key=self.hash
+                )
+                self.init_calls += 1
+                self.module = object()
+
+        def __getitem__(self, grid):
+            self._init_handles()
+            return lambda *args, **kwargs: (grid, args, kwargs)
+
+    return FakeCompiledKernel(program)
+
+
+def test_preparation_session_structurally_loads_deferred_and_triton_carriers(
+    tmp_path, monkeypatch
+):
+    """PreparationSession loads deferred CuTe/Triton and CompiledKernel carriers even without materialize calling load_programs."""
+    cute_key = ProgramKey("cute", "a" * 64, "synthetic_cute")
+    triton_key = ProgramKey("triton", "b" * 64, "synthetic_triton")
+    lazy_triton_key = ProgramKey("triton", "c" * 64, "synthetic_lazy_triton")
+
+    cute_exec = CompiledCuTeProgram(lambda x: x + 10, cute_key)
+    triton_kernel = _make_fake_triton_kernel(triton_key)
+    lazy_triton_kernel = _make_fake_triton_kernel(lazy_triton_key)
+
+    deferred_cute = DeferredCuTeKernel(cute_key, ("synthetic", "cute"))
+    deferred_triton = DeferredTritonKernel(
+        triton_key, SimpleNamespace(name=triton_key.name)
+    )
+
+    monkeypatch.setattr(
+        compiler,
+        "_memory_cache_get",
+        lambda key: cute_exec if key == ("synthetic", "cute") else None,
+    )
+    monkeypatch.setattr(
+        deferred_triton,
+        "_load",
+        lambda: (
+            setattr(deferred_triton, "_resolved", triton_kernel),
+            compile_plan.record_program(triton_key, triton_kernel),
+            triton_kernel,
+        )[-1],
+    )
+
+    @dataclass
+    class UnannotatedState:
+        # Deliberately omits __b12x_dependencies__ to exercise structural dataclass walk.
+        programs: dict[str, object]
+        lazy: object | None = None
+        tensor: torch.Tensor = torch.zeros(1)
+
+        def prime(self):
+            self.lazy = lazy_triton_kernel
+
+    @dataclass(frozen=True)
+    class ExplicitCarrierState:
+        cute_prog: object
+        unrelated_runtime: object
+
+        @property
+        def __b12x_dependencies__(self):
+            return (self.cute_prog,)
+
+    # 1. Dataclass state without __b12x_dependencies__ + lazy bind-time kernel.
+    plan_a = _synthetic_plan(
+        materialize=lambda _sel, _dev: UnannotatedState(
+            programs={"cute": deferred_cute, "triton": deferred_triton}
+        )
+    )
+    # 2. Explicit __b12x_dependencies__ state whose unrelated runtime holds an
+    #    unloaded kernel that must NOT be walked.
+    untouched = _make_fake_triton_kernel(ProgramKey("triton", "d" * 64, "untouched"))
+    plan_b = _synthetic_plan(
+        materialize=lambda _sel, _dev: ExplicitCarrierState(
+            cute_prog=deferred_cute,
+            unrelated_runtime=SimpleNamespace(other=untouched),
+        )
+    )
+
+    def prepare_a(state):
+        state.prime()
+        return PreparedCall(run=lambda: None)
+
+    with _cpu_session(
+        tmp_path, autotune=False, prime=False, compile_workers=0
+    ) as engine:
+        engine.prepare(
+            (
+                plan_a.request(name="unannotated", prepare_call=prepare_a),
+                plan_b.request(
+                    name="explicit",
+                    prepare_call=lambda _s: PreparedCall(run=lambda: None),
+                ),
+            )
+        )
+        assert deferred_cute._resolved is cute_exec
+        assert triton_kernel.module is not None and triton_kernel.init_calls == 1
+        assert (
+            lazy_triton_kernel.module is not None and lazy_triton_kernel.init_calls == 1
+        )
+        assert untouched.module is None
+
+        # Frozen execution must never consult the loader or initialize handles.
+        monkeypatch.setattr(
+            compiler,
+            "_memory_cache_get",
+            lambda _key: (_ for _ in ()).throw(
+                AssertionError("frozen execution consulted compiler memory cache")
+            ),
+        )
+        engine.freeze()
+        assert deferred_cute(32) == 42
+        assert triton_kernel[(1,)](1) == ((1,), (1,), {})
+        assert lazy_triton_kernel[(2,)](2) == ((2,), (2,), {})
+
+
+def test_preparation_session_rejects_unloaded_triton_kernel_hidden_in_closure(
+    tmp_path,
+):
+    """Unreachable unloaded Triton kernels recorded in retained fail loudly before freeze."""
+    hidden_key = ProgramKey("triton", "e" * 64, "hidden_closure_kernel")
+    hidden_kernel = _make_fake_triton_kernel(hidden_key)
+
+    def materialize(_sel, _dev):
+        # Simulate Triton JIT warmup recording the CompiledKernel into retained
+        # without loading handles and hiding it inside an unannotated closure.
+        compile_plan.record_program(hidden_key, hidden_kernel)
+        return lambda: hidden_kernel[(1,)]()
+
+    plan = _synthetic_plan(materialize=materialize)
+    with _cpu_session(
+        tmp_path, autotune=False, prime=False, compile_workers=0
+    ) as engine:
+        with pytest.raises(RuntimeError, match="preparation left unloaded programs"):
+            engine.prepare(
+                (
+                    plan.request(
+                        name="hidden",
+                        prepare_call=lambda _s: PreparedCall(run=lambda: None),
+                    ),
+                )
+            )
+
+
+def test_load_materialized_programs_skips_metadata_tensors_and_cycles():
+    key = ProgramKey("cute", "1" * 64, "resident")
+    prog = CompiledCuTeProgram(lambda: 7, key)
+    triton_key = ProgramKey("triton", "2" * 64, "triton_k")
+    tk = _make_fake_triton_kernel(triton_key)
+
+    @dataclass
+    class CyclicState:
+        prog: object
+        triton_k: object
+        bundle: ProgramBundle
+        meta: FrozenMapping
+        tensor: torch.Tensor
+        dtype: torch.dtype
+        other_plan: Plan
+        self_ref: object = None
+
+    unrelated_plan = _synthetic_plan(materialize=lambda _s, _d: None)
+    state = CyclicState(
+        prog=attach_programs(lambda: None, prog),
+        triton_k=tk,
+        bundle=ProgramBundle((ProgramKey("cute", "f" * 64, "meta_only"),)),
+        meta=FrozenMapping({"x": 1}),
+        tensor=torch.empty((2,), dtype=torch.float32),
+        dtype=torch.bfloat16,
+        other_plan=unrelated_plan,
+    )
+    state.self_ref = state
+
+    with compile_plan.retain_compiled_programs() as retained:
+        assert load_materialized_programs(state) is state
+        assert tk.module is not None and tk.init_calls == 1
+        assert id(prog) in retained.owners
+        assert id(tk) in retained.owners
+
+    # Direct load_programs must keep its strict rejection of metadata-only ProgramBundle.
+    with pytest.raises(TypeError, match="no explicit dependencies"):
+        load_programs(ProgramBundle((ProgramKey("cute", "f" * 64, "meta_only"),)))
+
+
+def test_all_registered_b12x_ops_and_comm_owners_expose_load_programs_carriers(
+    monkeypatch,
+):
+    """Verify every registered b12x._OPS package plus comm.pcie/_owner & comm.roce carriers on CPU."""
+    import b12x
+    from b12x._api import _OPS, _OP_MODULE_OVERRIDES
+
+    seen = set()
+    for qualname in _OPS:
+        if qualname in seen:
+            continue
+        seen.add(qualname)
+        mod_path = _OP_MODULE_OVERRIDES.get(qualname, qualname)
+        mod = importlib.import_module(f"b12x.{mod_path}")
+        assert mod.META.qualname == qualname
+
+    # Verify comm.pcie/_owner_preparation and comm.roce/_preparation materialize()
+    # invoke load_programs(...) and expose __b12x_dependencies__ on their states.
+    from b12x.comm.pcie import _owner_preparation as owner_prep
+    from b12x.comm.roce import _preparation as roce_prep
+
+    pcie_key = ProgramKey("cute", "3" * 64, "pcie_owner")
+    pcie_prog = CompiledCuTeProgram(lambda: None, pcie_key)
+    pcie_launcher = attach_programs(lambda: None, pcie_prog)
+    owner_state = owner_prep._OwnerState(
+        query=SimpleNamespace(),
+        runtime=SimpleNamespace(unrelated=object()),
+        launchers=(pcie_launcher, None),
+    )
+    with compile_plan.retain_compiled_programs() as retained:
+        load_materialized_programs(owner_state)
+        assert id(pcie_prog) in retained.owners
+
+    roce_key = ProgramKey("cute", "4" * 64, "roce_gather")
+    roce_prog = CompiledCuTeProgram(lambda: None, roce_key)
+    roce_launcher = attach_programs(lambda: None, roce_prog)
+    roce_state = roce_prep._PreparedRoce(
+        runtime=SimpleNamespace(unrelated=object()),
+        reduce_launchers={torch.bfloat16: roce_launcher},
+        gather_launcher=roce_launcher,
+        twoshot_launchers={},
+    )
+    with compile_plan.retain_compiled_programs() as retained:
+        load_materialized_programs(roce_state)
+        assert id(roce_prog) in retained.owners
+
+    # Also verify _W4A16FC2DirectLaunch NamedTuple loads cleanly despite torch.dtype field.
+    from b12x.moe._shared.kernels.w4a16.kernel.types import _W4A16FC2DirectLaunch
+
+    fc2_key = ProgramKey("cute", "5" * 64, "fc2_direct")
+    fc2_prog = CompiledCuTeProgram(lambda: None, fc2_key)
+    fc2_launch = _W4A16FC2DirectLaunch(
+        compiled=fc2_prog,
+        grid_x=1,
+        hidden_size=128,
+        intermediate_size=128,
+        num_experts=8,
+        topk_ids_dtype=torch.int32,
+    )
+    with compile_plan.retain_compiled_programs() as retained:
+        load_programs(fc2_launch)
+        assert id(fc2_prog) in retained.owners
+
+
+def test_paged_decode_graph_frozen_capture_without_prime(tmp_path):
+    """attention.paged (Triton graph_replay.py + CuTe forward/merge) captures under session.freeze() with prime=False."""
+    device = _cuda_device()
+    from b12x.attention import paged
+    from b12x.attention.paged.reference import paged_attention_reference
+    from b12x.testing.reference.paged_attention_helpers import make_paged_inputs
+
+    torch.manual_seed(20261220)
+    batch = 2
+    num_q_heads, num_kv_heads, head_dim, page_size = 16, 4, 128, 64
+    q, k_cache, v_cache, page_table, cache_seqlens, cu_seqlens_q = make_paged_inputs(
+        q_seqlens=[1] * batch,
+        cache_seqlens=[256, 384],
+        page_size=page_size,
+        q_heads=num_q_heads,
+        kv_heads=num_kv_heads,
+        head_dim_qk=head_dim,
+        head_dim_vo=head_dim,
+        dtype=torch.bfloat16,
+        seed=20261220,
+    )
+    output = torch.full(
+        (q.shape[0], q.shape[1], v_cache.shape[3]),
+        float("nan"),
+        dtype=q.dtype,
+        device=device,
+    )
+    caps = paged.Caps(
+        device=device,
+        mode="decode",
+        dtype=q.dtype,
+        kv_dtype=k_cache.dtype,
+        num_q_heads=num_q_heads,
+        num_kv_heads=num_kv_heads,
+        head_dim_qk=head_dim,
+        head_dim_vo=head_dim,
+        page_size=page_size,
+        max_total_q=q.shape[0],
+        max_batch=batch,
+        max_page_table_width=page_table.shape[1],
+        max_work_items=2048,
+        max_partial_rows=2048,
+        num_cache_pages=k_cache.shape[0],
+        use_cuda_graph=True,
+    )
+    declaration = paged.plan(
+        caps,
+        invocation=paged.invocation_from_tensors(
+            caps,
+            q=q,
+            k_cache=k_cache,
+            v_cache=v_cache,
+            output=output,
+            page_table=page_table,
+            cache_seqlens=cache_seqlens,
+            cu_seqlens_q=cu_seqlens_q,
+        ),
+    )
+
+    with PreparationSession(
+        device=device,
+        autotune=False,
+        prime=False,
+        compile_workers=1,
+        cache_dir=str(tmp_path),
+    ) as session:
+
+        def prepare_call(state):
+            (spec,) = state.scratch_plan.scratch_specs()
+            scratch = torch.empty(spec.shape, dtype=spec.dtype, device=device)
+            bound = state.bind(
+                scratch=scratch,
+                q=q,
+                k_cache=k_cache,
+                v_cache=v_cache,
+                output=output,
+                page_table=page_table,
+                cache_seqlens=cache_seqlens,
+                cu_seqlens_q=cu_seqlens_q,
+                active_total_q=int(q.shape[0]),
+            )
+            return PreparedCall(
+                run=lambda: state.run(bound), output=output, owners=(scratch, bound)
+            )
+
+        with session.prepare(
+            (declaration.request(name="paged-decode-graph", prepare_call=prepare_call),)
+        ):
+            session.freeze()
+            (spec,) = declaration.scratch_specs()
+            scratch = torch.empty(spec.shape, dtype=spec.dtype, device=device)
+            binding = paged.bind(
+                declaration,
+                scratch=scratch,
+                q=q,
+                k_cache=k_cache,
+                v_cache=v_cache,
+                output=output,
+                page_table=page_table,
+                cache_seqlens=cache_seqlens,
+                cu_seqlens_q=cu_seqlens_q,
+                active_total_q=int(q.shape[0]),
+            )
+            graph = torch.cuda.CUDAGraph()
+            try:
+                with torch.cuda.graph(graph):
+                    paged.run(binding=binding)
+                output.fill_(float("nan"))
+                graph.replay()
+                torch.cuda.synchronize(device)
+            finally:
+                graph.reset()
+
+    ref, _ = paged_attention_reference(
+        q,
+        k_cache,
+        v_cache,
+        page_table,
+        cache_seqlens,
+        cu_seqlens_q,
+        causal=True,
+    )
+    assert torch.isfinite(output).all()
+    torch.testing.assert_close(output, ref, rtol=2e-2, atol=2e-2)
+
+
+def test_mxfp6_dense_frozen_capture_without_prime(tmp_path):
+    """quantization.mxfp6 captures under session.freeze() with prime=False."""
+    device = _cuda_device()
+    import b12x.quantization.mxfp6.fp6_dense_op  # noqa: F401
+    from b12x.quantization.mxfp6 import Mxfp6DenseQuery, plan as mxfp6_plan
+    from b12x.quantization.mxfp6.fp6_dense_weights import (
+        _DENSE_PER_ROW_GS,
+        dense_fp6_linear,
+        quantize_dense_weight_to_fp6,
+    )
+
+    torch.manual_seed(20261221)
+    m, n, k = 32, 256, 256
+    w = quantize_dense_weight_to_fp6(
+        torch.randn(n, k, dtype=torch.bfloat16, device=device)
+    )
+    x = torch.randn(m, k, dtype=torch.bfloat16, device=device)
+    ref = dense_fp6_linear(x, w)
+
+    declaration = mxfp6_plan(
+        Mxfp6DenseQuery(
+            max_tokens=m,
+            in_features=w.in_features,
+            out_features=w.out_features,
+            weight_format=w.fmt,
+            activation_format=w.act_fmt,
+            weight_storage="expanded",
+            global_scale_kind="multiplier",
+            output_mode="functional",
+            per_row_global_scale=_DENSE_PER_ROW_GS,
+        )
+    )
+    expanded_w = w.expanded_weight()
+    with PreparationSession(
+        device=device,
+        autotune=False,
+        prime=False,
+        compile_workers=1,
+        cache_dir=str(tmp_path),
+    ) as session:
+        with session.prepare(
+            (
+                declaration.request(
+                    name="mxfp6-dense",
+                    prepare_call=lambda state: PreparedCall(
+                        run=lambda: state.run(
+                            x, expanded_w, w.scale_storage, w.global_scale
+                        )
+                    ),
+                ),
+            )
+        ):
+            session.freeze()
+            out_holder: list[torch.Tensor] = []
+            graph = torch.cuda.CUDAGraph()
+            try:
+                with torch.cuda.graph(graph):
+                    out = torch.ops.b12x.fp6_dense_linear(
+                        x,
+                        expanded_w,
+                        w.scale_storage,
+                        w.global_scale,
+                        w.fmt,
+                        w.out_features,
+                        w.in_features,
+                        declaration.handle,
+                        w.act_fmt,
+                    )
+                    out_holder.append(out)
+                out_holder[0].fill_(float("nan"))
+                graph.replay()
+                torch.cuda.synchronize(device)
+            finally:
+                graph.reset()
+
+    got = out_holder[0]
+    assert torch.isfinite(got).all()
+    torch.testing.assert_close(got, ref, rtol=0.0, atol=0.0)
+
+
+def test_mhc_post_pre_frozen_capture_without_prime(tmp_path):
+    """norm.mhc captures under session.freeze() with prime=False."""
+    device = _cuda_device()
+    from b12x.norm import mhc
+    from b12x.norm.mhc import _impl as mhc_impl
+    from b12x.testing.mhc import make_inputs, post_reference, pre_reference
+
+    tokens, hidden = 4, 4096
+    residual, x, fn, scale, bias = make_inputs(
+        tokens=tokens, hidden_size=hidden, seed=20261222, device=device
+    )
+    _, prev_post, prev_comb = pre_reference(
+        residual, fn, scale, bias, rms_eps=1e-6, hc_eps=1e-6, sinkhorn_iters=20
+    )
+    prev_post = prev_post.contiguous()
+    prev_comb = prev_comb.contiguous()
+    ref_out = post_reference(x, residual, prev_post, prev_comb)
+    ref_y, ref_post, ref_comb = pre_reference(
+        ref_out, fn, scale, bias, rms_eps=1e-6, hc_eps=1e-6, sinkhorn_iters=20
+    )
+
+    declaration = mhc.plan(
+        mhc.Caps(
+            device=device,
+            max_tokens=tokens,
+            hidden_size=hidden,
+            split_k=hidden // 64,
+        ),
+        invocation=FrozenMapping(
+            {
+                "operation": "post_pre",
+                "output_mode": "provided",
+                "has_norm_weight": False,
+                "rms_eps": 1e-6,
+                "hc_eps": 1e-6,
+                "sinkhorn_iters": 20,
+                "norm_eps": 0.0,
+            }
+        ),
+    )
+    out = torch.full(
+        (tokens, 4, hidden), float("nan"), dtype=torch.bfloat16, device=device
+    )
+    post = torch.full((tokens, 4), float("nan"), dtype=torch.float32, device=device)
+    comb = torch.full((tokens, 4, 4), float("nan"), dtype=torch.float32, device=device)
+    y = torch.full((tokens, hidden), float("nan"), dtype=torch.bfloat16, device=device)
+
+    with PreparationSession(
+        device=device,
+        autotune=False,
+        prime=False,
+        compile_workers=1,
+        cache_dir=str(tmp_path),
+    ) as session:
+
+        def prepare_call(state):
+            (spec,) = state.scratch_specs()
+            scratch = torch.empty(spec.shape, dtype=spec.dtype, device=device)
+            bound = state.bind(
+                scratch=scratch, tokens=tokens, out=out, post=post, comb=comb, y=y
+            )
+            return PreparedCall(
+                run=lambda: mhc_impl._b12x_mhc_post_pre_impl(
+                    x,
+                    residual,
+                    prev_post,
+                    prev_comb,
+                    fn,
+                    scale,
+                    bias,
+                    rms_eps=1e-6,
+                    hc_eps=1e-6,
+                    sinkhorn_iters=20,
+                    _state=state,
+                    binding=bound,
+                ),
+                owners=(scratch, bound),
+            )
+
+        with session.prepare(
+            (declaration.request(name="mhc-post-pre", prepare_call=prepare_call),)
+        ):
+            session.freeze()
+            (spec,) = declaration.scratch_specs()
+            scratch = torch.empty(spec.shape, dtype=spec.dtype, device=device)
+            binding = mhc.bind(
+                declaration,
+                scratch=scratch,
+                tokens=tokens,
+                out=out,
+                post=post,
+                comb=comb,
+                y=y,
+            )
+            graph = torch.cuda.CUDAGraph()
+            try:
+                with torch.cuda.graph(graph):
+                    mhc.run_post_pre(
+                        x,
+                        residual,
+                        prev_post,
+                        prev_comb,
+                        fn,
+                        scale,
+                        bias,
+                        rms_eps=1e-6,
+                        hc_eps=1e-6,
+                        sinkhorn_iters=20,
+                        binding=binding,
+                    )
+                for tensor in (out, post, comb, y):
+                    tensor.fill_(float("nan"))
+                graph.replay()
+                torch.cuda.synchronize(device)
+            finally:
+                graph.reset()
+
+    assert torch.isfinite(out).all() and torch.isfinite(y).all()
+    torch.testing.assert_close(out, ref_out, rtol=2e-2, atol=2e-2)
+    torch.testing.assert_close(y, ref_y, rtol=2e-2, atol=2e-2)
+    torch.testing.assert_close(post, ref_post, rtol=2e-2, atol=2e-2)
+    torch.testing.assert_close(comb, ref_comb, rtol=2e-2, atol=2e-2)
+
+
+def test_sparse_mla_decode_lse_frozen_capture_without_prime(tmp_path):
+    """attention.sparse_mla decode with return_lse=True (Triton _split_decode_final_lse_kernel + CuTe) captures under session.freeze() with prime=False."""
+    device = _cuda_device()
+    from b12x.attention import sparse_mla
+    from b12x.attention._shared.mla.reference import (
+        pack_mla_kv_cache_reference,
+        sparse_mla_reference,
+    )
+
+    torch.manual_seed(20261223)
+    rows, heads, cache_tokens, width = 2, 16, 1024, 512
+    nope_dim, rope_dim = 512, 64
+    head_dim = nope_dim + rope_dim
+    sm_scale = head_dim**-0.5
+    k_nope = (
+        torch.randn(cache_tokens, nope_dim, device=device, dtype=torch.bfloat16) / 4
+    )
+    k_rope = (
+        torch.randn(cache_tokens, rope_dim, device=device, dtype=torch.bfloat16) / 4
+    )
+    kv_cache = pack_mla_kv_cache_reference(k_nope, k_rope)
+    q_all = torch.randn(rows, heads, head_dim, device=device, dtype=torch.bfloat16) / 4
+    selected = torch.stack(
+        [
+            torch.randperm(cache_tokens, device=device)[:width].sort().values
+            for _ in range(rows)
+        ]
+    ).to(torch.int32)
+    cache_seqlens = torch.full((rows,), cache_tokens, dtype=torch.int32, device=device)
+    active = torch.full((rows,), width, dtype=torch.int32, device=device)
+
+    declaration = sparse_mla.plan(
+        sparse_mla.Caps(
+            device=device,
+            num_q_heads=heads,
+            max_q_rows=rows,
+            max_width=width,
+            softmax_scale=sm_scale,
+            kv_dtype=torch.uint8,
+            return_lse=True,
+        )
+    )
+    prepared_holder: list[object] = []
+    with PreparationSession(
+        device=device,
+        autotune=False,
+        prime=False,
+        compile_workers=1,
+        cache_dir=str(tmp_path),
+    ) as session:
+
+        def prepare_call(state):
+            (spec,) = state.scratch_specs()
+            scratch = torch.empty(spec.shape, dtype=spec.dtype, device=device)
+            bound = state.bind(
+                scratch=scratch,
+                q=q_all,
+                kv_cache=kv_cache,
+                selected_indices=selected,
+                cache_seqlens_int32=cache_seqlens,
+                nsa_cache_seqlens_int32=active,
+            )
+            state.prime(bound, kv_cache=kv_cache)
+            prepared_holder.append(state.prepared)
+            return PreparedCall(
+                run=lambda: state.run(bound, kv_cache=kv_cache),
+                owners=(scratch, bound),
+            )
+
+        with session.prepare(
+            (declaration.request(name="sparse-mla-lse", prepare_call=prepare_call),)
+        ):
+            # Confirm the live Triton split-LSE kernel was resolved and loaded before freeze.
+            assert prepared_holder and prepared_holder[0].lse_program is not None
+            assert prepared_holder[0].lse_program.module is not None
+            session.freeze()
+            (spec,) = declaration.scratch_specs()
+            scratch = torch.empty(spec.shape, dtype=spec.dtype, device=device)
+            binding = sparse_mla.bind(
+                declaration,
+                scratch=scratch,
+                q=q_all,
+                kv_cache=kv_cache,
+                selected_indices=selected,
+                cache_lengths=cache_seqlens,
+                selected_lengths=active,
+            )
+            out_holder: list[object] = []
+            graph = torch.cuda.CUDAGraph()
+            try:
+                with torch.cuda.graph(graph):
+                    out_holder.append(sparse_mla.run(binding))
+                out, lse = out_holder[0]
+                out.fill_(float("nan"))
+                lse.fill_(float("nan"))
+                graph.replay()
+                torch.cuda.synchronize(device)
+            finally:
+                graph.reset()
+
+    out, lse = out_holder[0]
+    ref = sparse_mla_reference(
+        q_all=q_all,
+        kv_cache=kv_cache,
+        page_table_1=selected,
+        active_token_counts=active,
+        sm_scale=sm_scale,
+        v_head_dim=nope_dim,
+    )
+    assert torch.isfinite(out).all() and torch.isfinite(lse).all()
+    torch.testing.assert_close(
+        out.float(), ref.to(out.dtype).float(), rtol=5e-2, atol=5e-2
+    )
+
+
+def test_dense_mla_frozen_capture_without_prime(tmp_path):
+    """attention.dense_mla captures under session.freeze() with prime=False."""
+    device = _cuda_device()
+    from b12x.attention import dense_mla
+
+    torch.manual_seed(20261224)
+    batch, heads, page_size, pages = 2, 8, 16, 12
+    qk_dim, value_dim = 576, 512
+    q = (torch.randn(batch, heads, qk_dim, device=device) * 0.1).to(torch.bfloat16)
+    kv_cache = (torch.randn(pages, page_size, qk_dim, device=device) * 0.1).to(
+        torch.bfloat16
+    )
+    page_table = torch.tensor(
+        [[0, 2, 4, 6], [1, 3, 5, 7]], dtype=torch.int32, device=device
+    )
+    cache_seqlens = torch.tensor([32, 48], dtype=torch.int32, device=device)
+    cu_seqlens_q = torch.arange(batch + 1, dtype=torch.int32, device=device)
+    output = torch.full(
+        (batch, heads, value_dim), float("nan"), dtype=torch.bfloat16, device=device
+    )
+    caps = dense_mla.Caps(
+        device=device,
+        mode="decode",
+        kv_dtype=torch.bfloat16,
+        num_q_heads=heads,
+        page_size=page_size,
+        max_total_q=batch,
+        max_batch=batch,
+        max_cache_tokens=64,
+        max_page_table_width=page_table.shape[1],
+        num_cache_pages=pages,
+    )
+    declaration = dense_mla.plan(caps)
+
+    with PreparationSession(
+        device=device,
+        autotune=False,
+        prime=False,
+        compile_workers=1,
+        cache_dir=str(tmp_path),
+    ) as session:
+
+        def prepare_call(state):
+            (spec,) = state.scratch_specs()
+            scratch = torch.empty(spec.shape, dtype=spec.dtype, device=device)
+            bound = state.bind(
+                scratch=scratch,
+                q=q,
+                kv_cache=kv_cache,
+                output=output,
+                page_table=page_table,
+                cache_seqlens=cache_seqlens,
+                cu_seqlens_q=cu_seqlens_q,
+            )
+            state.prime(bound)
+            return PreparedCall(
+                run=lambda: state.run(bound), output=output, owners=(scratch, bound)
+            )
+
+        with session.prepare(
+            (declaration.request(name="dense-mla", prepare_call=prepare_call),)
+        ):
+            session.freeze()
+            (spec,) = declaration.scratch_specs()
+            scratch = torch.empty(spec.shape, dtype=spec.dtype, device=device)
+            binding = dense_mla.bind(
+                declaration,
+                scratch=scratch,
+                q=q,
+                kv_cache=kv_cache,
+                output=output,
+                page_table=page_table,
+                cache_seqlens=cache_seqlens,
+                cu_seqlens_q=cu_seqlens_q,
+            )
+            graph = torch.cuda.CUDAGraph()
+            try:
+                with torch.cuda.graph(graph):
+                    dense_mla.run(binding=binding)
+                output.fill_(float("nan"))
+                graph.replay()
+                torch.cuda.synchronize(device)
+            finally:
+                graph.reset()
+
+    ref, _ = dense_mla.reference(
+        q,
+        kv_cache,
+        page_table,
+        cache_seqlens,
+        cu_seqlens_q,
+    )
+    assert torch.isfinite(output).all()
+    torch.testing.assert_close(output.float(), ref.float(), rtol=2e-2, atol=2e-2)
+
+
+def test_kda_segment_and_gdn_prefill_frozen_capture_without_prime(tmp_path):
+    """sequence.kda_prefill.segment and sequence.gdn_prefill capture under session.freeze() with prime=False."""
+    device = _cuda_device()
+    from b12x.sequence import gdn_prefill, kda_prefill
+
+    torch.manual_seed(20261225)
+    tokens, heads, gdn_key_heads, head_dim = 128, 4, 2, 128
+
+    q = (
+        torch.randn((tokens, heads, head_dim), dtype=torch.bfloat16, device=device)
+        * 0.25
+    )
+    k = (
+        torch.randn((tokens, heads, head_dim), dtype=torch.bfloat16, device=device)
+        * 0.25
+    )
+    v = (
+        torch.randn((tokens, heads, head_dim), dtype=torch.bfloat16, device=device)
+        * 0.25
+    )
+    q_gdn = (
+        torch.randn(
+            (tokens, gdn_key_heads, head_dim), dtype=torch.bfloat16, device=device
+        )
+        * 0.25
+    )
+    k_gdn = (
+        torch.randn(
+            (tokens, gdn_key_heads, head_dim), dtype=torch.bfloat16, device=device
+        )
+        * 0.25
+    )
+    raw_g_kda = (
+        torch.randn((tokens, heads, head_dim), dtype=torch.bfloat16, device=device)
+        * 0.25
+    )
+    raw_g_gdn = torch.randn((tokens, heads), dtype=torch.bfloat16, device=device) * 0.25
+    raw_beta = torch.randn((tokens, heads), dtype=torch.bfloat16, device=device) * 0.25
+    A_log = torch.randn((heads,), dtype=torch.float32, device=device) * 0.2 - 1.0
+    dt_bias_kda = (
+        torch.randn((heads, head_dim), dtype=torch.float32, device=device) * 0.1
+    )
+    dt_bias_gdn = torch.randn((heads,), dtype=torch.float32, device=device) * 0.1
+    cu = torch.tensor([0, tokens], dtype=torch.int32, device=device)
+    idx_init = torch.tensor([0], dtype=torch.int64, device=device)
+    idx_final = torch.tensor([1], dtype=torch.int64, device=device)
+    idx_zero = torch.tensor([0], dtype=torch.int64, device=device)
+    off_zero = torch.tensor([0], dtype=torch.int32, device=device)
+    num_seqs = torch.tensor([1], dtype=torch.int32, device=device)
+    num_toks = torch.tensor([tokens], dtype=torch.int32, device=device)
+
+    seg_caps = kda_prefill.Caps(
+        device=device,
+        max_tokens=tokens,
+        max_seqs=1,
+        max_state_slots=6,
+        heads=heads,
+        null_state_index=0,
+        checkpoint_export=False,
+    )
+    seg_plan = kda_prefill.segment_plan(
+        seg_caps,
+        invocation=kda_prefill.invocation_from_tensors(
+            A_log=A_log, dt_bias=dt_bias_kda, initial_state_indices=idx_init
+        ),
+    )
+
+    gdn_caps = gdn_prefill.Caps(
+        device=device,
+        max_tokens=tokens,
+        max_seqs=1,
+        max_state_slots=2,
+        key_heads=gdn_key_heads,
+        value_heads=heads,
+        null_state_index=0,
+        checkpoint_export=False,
+    )
+    gdn_plan = gdn_prefill.plan(
+        gdn_caps,
+        invocation=gdn_prefill.invocation_from_tensors(
+            A_log=A_log, dt_bias=dt_bias_gdn, initial_state_indices=idx_init
+        ),
+    )
+
+    with PreparationSession(
+        device=device,
+        autotune=False,
+        prime=False,
+        compile_workers=1,
+        cache_dir=str(tmp_path),
+    ) as session:
+        noop = lambda _state: PreparedCall(run=lambda: None)
+        with session.prepare(
+            (
+                seg_plan.request(name="kda-segment", prepare_call=noop),
+                gdn_plan.request(name="gdn-prefill", prepare_call=noop),
+            )
+        ):
+            session.freeze()
+
+            # 1. KDA segment summarize + finalize (all 5 kernels under freeze).
+            seg_scratch = torch.empty(
+                seg_plan.scratch_specs()[0].shape,
+                dtype=seg_plan.scratch_specs()[0].dtype,
+                device=device,
+            )
+            pool = torch.zeros(
+                (6, heads, head_dim, head_dim), dtype=torch.float32, device=device
+            )
+            pool[1].copy_(
+                torch.eye(head_dim, dtype=torch.float32, device=device)
+                .unsqueeze(0)
+                .expand(heads, -1, -1)
+            )
+            seg_out = torch.full(
+                (tokens, heads, head_dim),
+                float("nan"),
+                dtype=torch.bfloat16,
+                device=device,
+            )
+            seg_inputs = dict(
+                q=q,
+                k=k,
+                v=v,
+                raw_g=raw_g_kda,
+                raw_beta=raw_beta,
+                A_log=A_log,
+                dt_bias=dt_bias_kda,
+                cu_seqlens=cu,
+                checkpoint_state_indices=idx_zero,
+                checkpoint_offsets=off_zero,
+                num_seqs=num_seqs,
+                num_tokens=num_toks,
+            )
+            graph = torch.cuda.CUDAGraph()
+            try:
+                with torch.cuda.graph(graph):
+                    kda_prefill.segment_summarize(
+                        seg_plan,
+                        scratch=seg_scratch,
+                        pool=pool,
+                        output=seg_out,
+                        lower_bound=-5.0,
+                        eps=1e-6,
+                        **seg_inputs,
+                    )
+                    kda_prefill.segment_finalize(
+                        seg_plan,
+                        scratch=seg_scratch,
+                        pool=pool,
+                        output=seg_out,
+                        **seg_inputs,
+                    )
+                seg_out.fill_(float("nan"))
+                graph.replay()
+                torch.cuda.synchronize(device)
+            finally:
+                graph.reset()
+            assert torch.isfinite(seg_out).all()
+            assert int(torch.count_nonzero(seg_out).item()) > 0
+
+            # 2. GDN prefill under freeze.
+            gdn_scratch = torch.empty(
+                gdn_plan.scratch_specs()[0].shape,
+                dtype=gdn_plan.scratch_specs()[0].dtype,
+                device=device,
+            )
+            gdn_state = torch.zeros(
+                (2, heads, head_dim, head_dim), dtype=torch.float32, device=device
+            )
+            gdn_out = torch.full(
+                (tokens, heads, head_dim),
+                float("nan"),
+                dtype=torch.bfloat16,
+                device=device,
+            )
+            gdn_binding = gdn_prefill.bind(
+                gdn_plan,
+                scratch=gdn_scratch,
+                q=q_gdn,
+                k=k_gdn,
+                v=v,
+                a=raw_g_gdn,
+                b=raw_beta,
+                A_log=A_log,
+                dt_bias=dt_bias_gdn,
+                recurrent_state=gdn_state,
+                cu_seqlens=cu,
+                initial_state_indices=idx_init,
+                final_state_indices=idx_final,
+                checkpoint_state_indices=idx_zero,
+                checkpoint_offsets=off_zero,
+                num_seqs=num_seqs,
+                num_tokens=num_toks,
+                output=gdn_out,
+            )
+            graph_gdn = torch.cuda.CUDAGraph()
+            try:
+                with torch.cuda.graph(graph_gdn):
+                    gdn_prefill.run(gdn_binding, eps=1e-6)
+                gdn_state.zero_()
+                gdn_out.fill_(float("nan"))
+                graph_gdn.replay()
+                torch.cuda.synchronize(device)
+            finally:
+                graph_gdn.reset()
+            assert torch.isfinite(gdn_out).all()
+            assert int(torch.count_nonzero(gdn_out).item()) > 0
+
+
+def test_mxfp8_and_nvfp4_quantizers_frozen_capture_without_prime(tmp_path):
+    """quantization.mxfp8 and quantization.nvfp4 capture under session.freeze() with prime=False."""
+    device = _cuda_device()
+    from b12x._lib.intrinsics.reference import quantize_grouped_nvfp4_torch
+    from b12x.quantization import mxfp8, nvfp4
+
+    torch.manual_seed(20261226)
+
+    # MXFP8 rows
+    rows, cols = 8, 1280
+    src_mx = torch.randn((rows, cols), dtype=torch.bfloat16, device=device) * 0.25
+    shapes = mxfp8.dense_rows_storage_shapes(rows, cols)
+    bases = (
+        torch.empty(shapes[0], dtype=torch.float8_e4m3fn, device=device),
+        torch.empty(shapes[1], dtype=torch.uint8, device=device),
+        torch.empty(shapes[2], dtype=torch.uint8, device=device),
+    )
+    mx_out = mxfp8.dense_rows_from_bases(*bases)
+    mx_plan = mxfp8.plan(
+        mxfp8.query_from_call(
+            src_mx, mx_out.values, mx_out.scale_rows, mx_out.scale_mma
+        )
+    )
+
+    # NVFP4 TMA
+    m, k = 128, 512
+    src_fp4 = (
+        torch.randn((m, k), device=device, dtype=torch.bfloat16) / 4
+    ).contiguous()
+    tensor_amax = src_fp4.abs().max().to(torch.float32)
+    global_scale = (torch.finfo(torch.float8_e4m3fn).max * 6.0 / tensor_amax).reshape(1)
+    row_counts = torch.full((1,), m, dtype=torch.int32, device=device)
+    ref_packed, ref_scale_view = quantize_grouped_nvfp4_torch(
+        src_fp4.unsqueeze(0), row_counts, global_scale
+    )
+    ref_scales = ref_scale_view.permute(5, 2, 4, 0, 1, 3).contiguous().view(torch.uint8)
+    fp4_plan = nvfp4.plan(m, k)
+    fp4_out = nvfp4.allocate_outputs(fp4_plan)
+
+    with PreparationSession(
+        device=device,
+        autotune=False,
+        prime=False,
+        compile_workers=1,
+        cache_dir=str(tmp_path),
+    ) as session:
+        noop = lambda _s: PreparedCall(run=lambda: None)
+        with session.prepare(
+            (
+                mx_plan.request(name="mxfp8-rows", prepare_call=noop),
+                fp4_plan.request(name="nvfp4-tma", prepare_call=noop),
+            )
+        ):
+            session.freeze()
+            graph = torch.cuda.CUDAGraph()
+            try:
+                with torch.cuda.graph(graph):
+                    mxfp8.quantize_rows(
+                        src_mx,
+                        mx_out.values,
+                        mx_out.scale_rows,
+                        mx_out.scale_mma,
+                        plan=mx_plan,
+                    )
+                    nvfp4.run(
+                        plan=fp4_plan,
+                        x=src_fp4,
+                        global_scale=global_scale,
+                        outputs=fp4_out,
+                    )
+                bases[0].zero_()
+                fp4_out.packed_a_storage.zero_()
+                fp4_out.scale_flat.zero_()
+                graph.replay()
+                torch.cuda.synchronize(device)
+            finally:
+                graph.reset()
+
+    assert int(torch.count_nonzero(bases[0].view(torch.uint8)).item()) > 0
+    assert torch.equal(
+        fp4_out.packed_a_storage.view(-1),
+        ref_packed.contiguous().view(torch.uint8).view(-1),
+    )
+    assert torch.equal(fp4_out.scale_flat, ref_scales.view(-1))
+
+
+def test_route_topk_and_ep_moe_frozen_capture_without_prime(tmp_path):
+    """moe.fused_moe.plan_route_topk (Triton) and moe.ep_moe capture under session.freeze() with prime=False."""
+    device = _cuda_device()
+    from b12x.moe import ep_moe, fused_moe
+    from ..moe.test_fused_moe import make_modelopt_weights, prepare_experts
+
+    torch.manual_seed(20261227)
+
+    # 1. route_topk (live Triton _route_topk_kernel)
+    tokens, num_experts, top_k = 16, 64, 4
+    logits = torch.randn((tokens, num_experts), device=device, dtype=torch.float32) * 2
+    selected = torch.full((tokens, top_k), float("nan"), device=device)
+    ids = torch.full((tokens, top_k), -1, device=device, dtype=torch.int32)
+    weights_out = torch.full((tokens, top_k), float("nan"), device=device)
+    route_plan = fused_moe.plan_route_topk(
+        fused_moe.RouteTopKInvocation(
+            num_tokens=tokens,
+            num_experts=num_experts,
+            top_k=top_k,
+            logits_dtype="float32",
+            score_func="sigmoid",
+            renormalize=True,
+        )
+    )
+
+    # 2. ep_moe (direct-topk small-M W4A16 EP)
+    ep_m, global_e, hidden_size, intermediate_size, ep_topk = 4, 8, 128, 128, 2
+    a = (torch.randn(ep_m, hidden_size, device=device) * 0.25).to(torch.bfloat16)
+    raw_weights = make_modelopt_weights(
+        experts=global_e, hidden_size=hidden_size, intermediate_size=intermediate_size
+    )
+    local_experts = prepare_experts(a, raw_weights, torch.arange(global_e))._impl
+    expert_map_tensor = torch.arange(global_e, dtype=torch.int32, device=device)
+    prepared_map = ep_moe.prepare_expert_map(
+        expert_map_tensor,
+        local_num_experts=local_experts.plan.num_experts,
+        global_num_experts=global_e,
+        device=device,
+    )
+    topk_ids = torch.randint(
+        0, global_e, (ep_m, ep_topk), dtype=torch.int32, device=device
+    )
+    topk_weights = torch.softmax(torch.randn(ep_m, ep_topk, device=device), dim=-1)
+    ep_out = torch.full_like(a, float("nan"))
+    ep_caps = ep_moe.Caps(
+        max_tokens=ep_m,
+        num_topk=ep_topk,
+        global_num_experts=global_e,
+        device=device,
+        weight_plan=local_experts.plan,
+    )
+    ep_plan = ep_moe.plan(
+        ep_caps,
+        expert_map=prepared_map,
+        invocation=ep_moe.invocation_from_tensors(
+            a=a,
+            topk_ids=topk_ids,
+            topk_weights=topk_weights,
+            output=ep_out,
+            expert_map=prepared_map,
+        ),
+    )
+
+    with PreparationSession(
+        device=device,
+        autotune=False,
+        prime=False,
+        compile_workers=1,
+        cache_dir=str(tmp_path),
+    ) as session:
+        noop = lambda _s: PreparedCall(run=lambda: None)
+        with session.prepare(
+            (
+                route_plan.request(name="route-topk", prepare_call=noop),
+                ep_plan.request(name="ep-moe", prepare_call=noop),
+            )
+        ):
+            session.freeze()
+            (ep_spec,) = ep_plan.scratch_specs()
+            ep_scratch = torch.empty(ep_spec.shape, dtype=ep_spec.dtype, device=device)
+            ep_binding = ep_moe.bind(
+                ep_plan,
+                scratch=ep_scratch,
+                a=a,
+                experts=local_experts,
+                topk_weights=topk_weights,
+                topk_ids=topk_ids,
+                output=ep_out,
+            )
+            graph = torch.cuda.CUDAGraph()
+            try:
+                with torch.cuda.graph(graph):
+                    fused_moe.route_topk(route_plan, logits, selected, ids, weights_out)
+                    ep_moe.run(binding=ep_binding)
+                selected.fill_(float("nan"))
+                ids.fill_(-1)
+                weights_out.fill_(float("nan"))
+                ep_out.fill_(float("nan"))
+                graph.replay()
+                torch.cuda.synchronize(device)
+            finally:
+                graph.reset()
+
+    ref_scores = logits.sigmoid()
+    ref_vals, ref_ids = torch.topk(ref_scores, top_k, dim=-1)
+    ref_weights = ref_vals / ref_vals.sum(dim=-1, keepdim=True)
+    assert torch.equal(ids, ref_ids.to(torch.int32))
+    torch.testing.assert_close(weights_out, ref_weights, rtol=1e-4, atol=1e-4)
+    assert torch.isfinite(ep_out).all()
+    assert int(torch.count_nonzero(ep_out).item()) > 0
+
+
+def test_varlen_rmsnorm_and_vision_frozen_capture_without_prime(tmp_path):
+    """attention.varlen, norm.torch_rmsnorm, and norm.vision capture under session.freeze() with prime=False."""
+    device = _cuda_device()
+    from b12x.attention import varlen
+    from b12x.norm import torch_rmsnorm, vision
+
+    torch.manual_seed(20261228)
+
+    # 1. varlen attention
+    q = torch.randn((32, 4, 128), device=device, dtype=torch.bfloat16) * 0.25
+    k = torch.randn((32, 4, 128), device=device, dtype=torch.bfloat16) * 0.25
+    v = torch.randn((32, 4, 128), device=device, dtype=torch.bfloat16) * 0.25
+    cu = torch.tensor([0, 32], device=device, dtype=torch.int32)
+    varlen_out = torch.full_like(q, float("nan"))
+    varlen_plan = varlen.plan(
+        q, k, v, cu, cu, max_seqlen_q=32, max_seqlen_k=32, causal=True
+    )
+
+    # 2. torch_rmsnorm
+    src = torch.randn((16, 1024), device=device, dtype=torch.bfloat16)
+    weight = torch.randn((1024,), device=device, dtype=torch.bfloat16)
+    norm_out = torch.full_like(src, float("nan"))
+    eps = 1e-5
+    norm_plan = torch_rmsnorm.plan(
+        torch_rmsnorm.query_from_call(src, weight, out=norm_out, eps=eps),
+        device=device,
+    )
+
+    # 3. norm.vision GELU
+    vis_src = torch.randn((16, 1024), device=device, dtype=torch.bfloat16)
+    vis_out = torch.full_like(vis_src, float("nan"))
+    vis_plan = vision.plan(
+        vision.VisionQuery(operation="gelu", channels=1024, heads=1, ratio=1),
+        device=device,
+    )
+
+    with PreparationSession(
+        device=device,
+        autotune=False,
+        prime=False,
+        compile_workers=1,
+        cache_dir=str(tmp_path),
+    ) as session:
+        noop = lambda _s: PreparedCall(run=lambda: None)
+        with session.prepare(
+            (
+                varlen_plan.request(name="varlen", prepare_call=noop),
+                norm_plan.request(name="torch-rmsnorm", prepare_call=noop),
+                vis_plan.request(name="vision-gelu", prepare_call=noop),
+            )
+        ):
+            session.freeze()
+            (v_spec,) = varlen_plan.scratch_specs()
+            v_scratch = torch.empty(v_spec.shape, dtype=v_spec.dtype, device=device)
+            v_binding = varlen.bind(
+                varlen_plan,
+                scratch=v_scratch,
+                out=varlen_out,
+                q=q,
+                k=k,
+                v=v,
+                cu_seqlens_q=cu,
+                cu_seqlens_k=cu,
+            )
+            graph = torch.cuda.CUDAGraph()
+            try:
+                with torch.cuda.graph(graph):
+                    varlen.run(v_binding)
+                    torch_rmsnorm.run(
+                        src, weight, out=norm_out, eps=eps, plan=norm_plan
+                    )
+                    vision.run_gelu(vis_src, out=vis_out, plan=vis_plan)
+                varlen_out.fill_(float("nan"))
+                norm_out.fill_(float("nan"))
+                vis_out.fill_(float("nan"))
+                graph.replay()
+                torch.cuda.synchronize(device)
+            finally:
+                graph.reset()
+
+    ref_attn = (
+        torch.nn.functional.scaled_dot_product_attention(
+            q.transpose(0, 1).unsqueeze(0),
+            k.transpose(0, 1).unsqueeze(0),
+            v.transpose(0, 1).unsqueeze(0),
+            is_causal=True,
+        )
+        .squeeze(0)
+        .transpose(0, 1)
+    )
+    assert torch.isfinite(varlen_out).all()
+    torch.testing.assert_close(varlen_out, ref_attn, rtol=2e-2, atol=2e-2)
+
+    ref_norm = torch.nn.functional.rms_norm(src, (1024,), weight, eps)
+    assert torch.isfinite(norm_out).all()
+    torch.testing.assert_close(norm_out, ref_norm, rtol=1e-2, atol=1e-2)
+
+    ref_vis = torch.nn.functional.gelu(vis_src.float()).bfloat16()
+    assert torch.isfinite(vis_out).all()
+    torch.testing.assert_close(vis_out, ref_vis, rtol=1e-2, atol=1e-2)

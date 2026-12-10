@@ -385,6 +385,10 @@ class DenseMlaLaunchers:
     forward: object
     merge: object | None
 
+    @property
+    def __b12x_dependencies__(self):
+        return (self.forward, self.merge)
+
     def run(self, binding: Binding) -> tuple[torch.Tensor, torch.Tensor]:
         if _signature(binding) != self.signature:
             raise ValueError("dense MLA binding differs from its prepared launcher")

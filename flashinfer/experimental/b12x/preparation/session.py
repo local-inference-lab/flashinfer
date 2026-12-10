@@ -32,8 +32,10 @@ from filelock import Timeout
 from b12x._lib.compile_plan import (
     _RESIDENT_PROGRAMS,
     compiled_program_available,
+    load_materialized_programs,
     observe_programs,
     retain_compiled_programs,
+    unloaded_retained_programs,
 )
 from b12x._lib.compile_pool import CompilePool, describe_compilation, compile_in_process
 from b12x._lib.compiler import discard_prefetched_cute_objects, prefetch_cute_objects
@@ -2674,6 +2676,7 @@ class PreparationJob:
                                 state = request.plan._materialize(
                                     selection, self.session.device
                                 )
+                                load_materialized_programs(state)
                         except CandidateResourceIneligibleError as error:
                             if not reject_unlaunchable:
                                 raise
@@ -2681,6 +2684,13 @@ class PreparationJob:
                         if rejected is None:
                             with self._timing.span("bind"):
                                 call = factory(state)
+                                load_materialized_programs(state)
+                            unloaded = unloaded_retained_programs(retained)
+                            if unloaded:
+                                raise RuntimeError(
+                                    f"preparation left unloaded programs for "
+                                    f"{request.name}: {', '.join(unloaded)}"
+                                )
                             guard = _CallGuard(call)
                             self._temporaries.append(guard.finish)
                     if rejected is None:
