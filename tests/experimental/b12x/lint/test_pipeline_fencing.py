@@ -2077,17 +2077,96 @@ def _is_full_mbarrier_arrive_or_expect_call(node: ast.AST) -> bool:
     return False
 
 
+_LANE_OR_THREAD_IDS = frozenset(
+    {"lane", "io_lane", "lane_id", "lane_idx", "tid", "tidx", "thread"}
+)
+_INT_CAST_NAMES = frozenset({"Int32", "Uint32", "Int64", "Uint64", "int"})
+_BOOL_CAST_NAMES = frozenset({"Boolean", "bool"})
+_WARP_WIDTH_NAMES = frozenset({"num_threads_per_warp", "warp_size", "WARP_SIZE"})
+
+
+def _unwrap_int_cast(node: ast.AST) -> ast.AST:
+    while (
+        isinstance(node, ast.Call)
+        and len(node.args) == 1
+        and not node.keywords
+        and (_dotted_name(node.func) or "").rsplit(".", 1)[-1] in _INT_CAST_NAMES
+    ):
+        node = node.args[0]
+    return node
+
+
+def _is_int_constant(node: ast.AST, expected: int) -> bool:
+    inner = _unwrap_int_cast(node)
+    return (
+        isinstance(inner, ast.Constant)
+        and type(inner.value) is int
+        and inner.value == expected
+    )
+
+
+def _is_warp_width_expr(node: ast.AST) -> bool:
+    inner = _unwrap_int_cast(node)
+    if _is_int_constant(inner, 32):
+        return True
+    dotted = _dotted_name(inner) or ""
+    return dotted.rsplit(".", 1)[-1] in _WARP_WIDTH_NAMES
+
+
+def _contains_lane_or_thread_id(node: ast.AST) -> bool:
+    return any(
+        isinstance(sub, ast.Name) and sub.id in _LANE_OR_THREAD_IDS
+        for sub in ast.walk(node)
+    )
+
+
+def _is_single_lane_expr(node: ast.AST) -> bool:
+    expr = _unwrap_int_cast(node)
+    if isinstance(expr, ast.Name):
+        return expr.id in _LANE_OR_THREAD_IDS
+    if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Mod):
+        lhs = _unwrap_int_cast(expr.left)
+        return (
+            isinstance(lhs, ast.Name)
+            and lhs.id in _LANE_OR_THREAD_IDS
+            and _is_warp_width_expr(expr.right)
+        )
+    if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.BitAnd):
+        lhs = _unwrap_int_cast(expr.left)
+        rhs = _unwrap_int_cast(expr.right)
+        return (
+            isinstance(lhs, ast.Name)
+            and lhs.id in _LANE_OR_THREAD_IDS
+            and _is_int_constant(rhs, 31)
+        ) or (
+            isinstance(rhs, ast.Name)
+            and rhs.id in _LANE_OR_THREAD_IDS
+            and _is_int_constant(lhs, 31)
+        )
+    return False
+
+
 def _is_lane_leader_guard(test: ast.AST) -> bool:
     """Return True for single-lane / warp-leader predicates (e.g. io_lane == 0 or (io_lane & 31) == 0)."""
+    if (
+        isinstance(test, ast.Call)
+        and len(test.args) == 1
+        and not test.keywords
+        and (_dotted_name(test.func) or "").rsplit(".", 1)[-1] in _BOOL_CAST_NAMES
+    ):
+        return _is_lane_leader_guard(test.args[0])
     if isinstance(test, ast.BoolOp) and isinstance(test.op, ast.And):
         return any(_is_lane_leader_guard(v) for v in test.values)
+    if isinstance(test, ast.BinOp) and isinstance(test.op, ast.BitAnd):
+        return _is_lane_leader_guard(test.left) or _is_lane_leader_guard(test.right)
     if not isinstance(test, ast.Compare) or len(test.ops) != 1:
         return False
     if not isinstance(test.ops[0], ast.Eq):
         return False
-    names = {sub.id for sub in ast.walk(test) if isinstance(sub, ast.Name)}
-    return bool(
-        names & {"lane", "io_lane", "lane_id", "lane_idx", "tid", "tidx", "thread"}
+    lhs = test.left
+    rhs = test.comparators[0]
+    return (_is_single_lane_expr(lhs) and not _contains_lane_or_thread_id(rhs)) or (
+        _is_single_lane_expr(rhs) and not _contains_lane_or_thread_id(lhs)
     )
 
 
@@ -2457,6 +2536,32 @@ def test_producer_warp_sync_scanner_catches_regressions() -> None:
             "    cute.arch.sync_warp()\n"
             "    cp_async_bulk_g2s_mbar(dst, src, sz, full_mbar_u32)\n"
         ),
+        # Multi-lane sub-warp guard (lane % 4 == 0) must still be walked, not skipped as leader-only.
+        (
+            "def producer():\n"
+            "    if lane % Int32(4) == Int32(0):\n"
+            "        st_shared_u32(dst, val)\n"
+            "        cute.arch.fence_acq_rel_cta()\n"
+            "    if lane == Int32(0):\n"
+            "        cute.arch.mbarrier_arrive(full_mbar)\n"
+        ),
+        # Warp-selection guard (tid // 32 == 0) must still be walked, not skipped as leader-only.
+        (
+            "def producer():\n"
+            "    if tid // Int32(32) == Int32(0):\n"
+            "        st_shared_u32(dst, val)\n"
+            "        cute.arch.fence_acq_rel_cta()\n"
+            "        if lane == Int32(0):\n"
+            "            cute.arch.mbarrier_arrive(full_mbar)\n"
+        ),
+        # Bitwise & compound lane-leader guard after fence_acq_rel_cta without sync_warp.
+        (
+            "def producer():\n"
+            "    st_shared_u32(dst, val)\n"
+            "    cute.arch.fence_acq_rel_cta()\n"
+            "    if (io_lane == Int32(0)) & valid:\n"
+            "        cute.arch.mbarrier_arrive(full_mbar)\n"
+        ),
     ]
     for sample in bad_samples:
         _, _, errs = scan_source_for_producer_warp_sync(sample)
@@ -2691,17 +2796,54 @@ def scan_source_for_proxy_fenced_bulk_doorbells(
                         for s in stmt.body
                         for sub in ast.walk(s)
                     )
-                    if has_bulk:
+                    has_tma_copy = any(
+                        _is_tma_copy_with_bar_call(sub)
+                        for s in stmt.body
+                        for sub in ast.walk(s)
+                    )
+                    if has_bulk or has_tma_copy:
                         has_arrive = any(
                             _is_full_mbarrier_arrive_or_expect_call(sub)
                             for s in stmt.body
                             for sub in ast.walk(s)
                         )
-                        _check_doorbell(
-                            stmt.lineno,
-                            "lane-guarded cp_async_bulk_g2s_mbar*",
-                            has_arrive=has_arrive,
-                            is_tma_copy=False,
+                        if has_bulk:
+                            _check_doorbell(
+                                stmt.lineno,
+                                "lane-guarded cp_async_bulk_g2s_mbar*",
+                                has_arrive=has_arrive,
+                                is_tma_copy=False,
+                            )
+                        if has_tma_copy:
+                            _check_doorbell(
+                                stmt.lineno,
+                                "lane-guarded cute.copy(..., tma_bar_ptr=...)",
+                                has_arrive=has_arrive,
+                                is_tma_copy=True,
+                            )
+                    if stmt.orelse:
+                        e_su, e_sf, e_pu, e_cf = _walk(
+                            stmt.orelse,
+                            smem_unproxied=su,
+                            smem_unfenced=sf,
+                            proxy_unsynced=pu,
+                            cta_fenced=cf,
+                        )
+                        b_falls = not (
+                            stmt.body and isinstance(stmt.body[-1], ast.Return)
+                        )
+                        e_falls = not isinstance(stmt.orelse[-1], ast.Return)
+                        su = (su if b_falls else frozenset()) | (
+                            e_su if e_falls else frozenset()
+                        )
+                        sf = (sf if b_falls else frozenset()) | (
+                            e_sf if e_falls else frozenset()
+                        )
+                        pu = (pu if b_falls else frozenset()) | (
+                            e_pu if e_falls else frozenset()
+                        )
+                        cf = (cf if b_falls else frozenset()) | (
+                            e_cf if e_falls else frozenset()
                         )
                     continue
 
@@ -2711,18 +2853,31 @@ def scan_source_for_proxy_fenced_bulk_doorbells(
                         for s in stmt.body
                         for sub in ast.walk(s)
                     )
-                    if has_bulk:
+                    has_tma_copy = any(
+                        _is_tma_copy_with_bar_call(sub)
+                        for s in stmt.body
+                        for sub in ast.walk(s)
+                    )
+                    if has_bulk or has_tma_copy:
                         has_arrive = any(
                             _is_full_mbarrier_arrive_or_expect_call(sub)
                             for s in stmt.body
                             for sub in ast.walk(s)
                         )
-                        _check_doorbell(
-                            stmt.lineno,
-                            "elect_one() cp_async_bulk_g2s_mbar*",
-                            has_arrive=has_arrive,
-                            is_tma_copy=False,
-                        )
+                        if has_bulk:
+                            _check_doorbell(
+                                stmt.lineno,
+                                "elect_one() cp_async_bulk_g2s_mbar*",
+                                has_arrive=has_arrive,
+                                is_tma_copy=False,
+                            )
+                        if has_tma_copy:
+                            _check_doorbell(
+                                stmt.lineno,
+                                "elect_one() cute.copy(..., tma_bar_ptr=...)",
+                                has_arrive=has_arrive,
+                                is_tma_copy=True,
+                            )
                     continue
 
                 if _is_direct_call_stmt(stmt, _is_tma_copy_with_bar_call):
@@ -2936,10 +3091,35 @@ def test_proxy_fenced_bulk_doorbell_scanner_catches_regressions() -> None:
             "    if lane == Int32(0):\n"
             "        cp_async_bulk_g2s_mbar(dst, src, Int32(128), mbar_u32)\n"
         ),
+        # Properly fenced + warp-synced cute.copy(..., tma_bar_ptr=...) inside lane-0 / elect_one.
+        (
+            "def producer():\n"
+            "    sA[(0, lane, stage)] = val\n"
+            '    cute.arch.fence_proxy("async.shared", space="cta")\n'
+            "    cute.arch.sync_warp()\n"
+            "    if lane == Int32(0):\n"
+            "        cute.copy(tma_atom_b, gB, sB, tma_bar_ptr=mbar)\n"
+        ),
+        (
+            "def producer():\n"
+            "    sA[(0, lane, stage)] = val\n"
+            '    cute.arch.fence_proxy("async.shared", space="cta")\n'
+            "    cute.arch.sync_warp()\n"
+            "    with cute.arch.elect_one():\n"
+            "        cute.copy(tma_atom_b, gB, sB, tma_bar_ptr=mbar)\n"
+        ),
     ]
     for sample in good_samples:
         _, _, errs = scan_source_for_proxy_fenced_bulk_doorbells(sample)
         assert not errs, f"Unexpected bulk-doorbell violation for:\n{sample}\n{errs}"
+
+    # Guarded TMA copy sites must also be counted in tma_copy_sites.
+    for sample in good_samples[-2:]:
+        _, t_cnt, errs = scan_source_for_proxy_fenced_bulk_doorbells(sample)
+        assert t_cnt == 1 and not errs, (
+            f"Expected 1 guarded TMA copy site and 0 violations for:\n{sample}\n"
+            f"got t_cnt={t_cnt}, errs={errs}"
+        )
 
     bad_samples = [
         # Missing sync_warp between fence_proxy("async.shared", space="cta") and lane-0 bulk.
@@ -2992,6 +3172,22 @@ def test_proxy_fenced_bulk_doorbell_scanner_catches_regressions() -> None:
             '    cute.arch.fence_proxy("async.shared", space="cta")\n'
             "    cute.copy(tma_atom_b, gB, sB, tma_bar_ptr=mbar)\n"
         ),
+        # Missing sync_warp before lane-guarded cute.copy(..., tma_bar_ptr=...).
+        (
+            "def producer():\n"
+            "    sA[(0, lane, stage)] = val\n"
+            '    cute.arch.fence_proxy("async.shared", space="cta")\n'
+            "    if lane == Int32(0):\n"
+            "        cute.copy(tma_atom_b, gB, sB, tma_bar_ptr=mbar)\n"
+        ),
+        # Missing sync_warp before elect_one() cute.copy(..., tma_bar_ptr=...).
+        (
+            "def producer():\n"
+            "    sA[(0, lane, stage)] = val\n"
+            '    cute.arch.fence_proxy("async.shared", space="cta")\n'
+            "    with cute.arch.elect_one():\n"
+            "        cute.copy(tma_atom_b, gB, sB, tma_bar_ptr=mbar)\n"
+        ),
         # Missing sync_warp before elect_one() cp_async_bulk_g2s_mbar.
         (
             "def producer():\n"
@@ -3006,6 +3202,74 @@ def test_proxy_fenced_bulk_doorbell_scanner_catches_regressions() -> None:
             "    sA[(0, lane, stage)] = val\n"
             '    cute.arch.fence_proxy("async.shared", space="cta")\n'
             "    if lane == Int32(0) and valid:\n"
+            "        cp_async_bulk_g2s_mbar(dst, src, Int32(16), mbar_u32)\n"
+        ),
+        # Missing sync_warp before bitwise & compound lane-0 guard.
+        (
+            "def producer():\n"
+            "    sA[(0, lane, stage)] = val\n"
+            '    cute.arch.fence_proxy("async.shared", space="cta")\n'
+            "    if (lane == Int32(0)) & valid:\n"
+            "        cp_async_bulk_g2s_mbar(dst, src, Int32(16), mbar_u32)\n"
+        ),
+        # Unfenced multi-lane SMEM store inside else arm of a lane-leader if.
+        (
+            "def producer():\n"
+            "    if lane == Int32(0):\n"
+            "        pass\n"
+            "    else:\n"
+            "        sA[(0, lane, stage)] = val\n"
+            "    if lane == Int32(0):\n"
+            "        cp_async_bulk_g2s_mbar(dst, src, Int32(16), mbar_u32)\n"
+        ),
+        # Unsynced fence_proxy before doorbell in elif arm of a lane-leader if.
+        (
+            "def producer():\n"
+            "    sA[(0, lane, stage)] = val\n"
+            '    cute.arch.fence_proxy("async.shared", space="cta")\n'
+            "    if lane == Int32(0):\n"
+            "        pass\n"
+            "    elif lane == Int32(1):\n"
+            "        cp_async_bulk_g2s_mbar(dst, src, Int32(16), mbar_u32)\n"
+        ),
+        # Unfenced multi-lane SMEM store inside sub-warp modulo guard (lane % 4 == 0).
+        (
+            "def producer():\n"
+            "    if lane % Int32(4) == Int32(0):\n"
+            "        sSFA[(0, lane, stage)] = scale\n"
+            "    if lane == Int32(0):\n"
+            "        cp_async_bulk_g2s_mbar(dst, src, Int32(16), mbar_u32)\n"
+        ),
+        # Unfenced multi-lane SMEM store inside compound sub-warp modulo guard.
+        (
+            "def producer():\n"
+            "    if lane % Int32(4) == Int32(0) and column < width:\n"
+            "        sSFA[(0, lane, stage)] = scale\n"
+            "    if lane == Int32(0):\n"
+            "        cp_async_bulk_g2s_mbar(dst, src, Int32(16), mbar_u32)\n"
+        ),
+        # Unfenced multi-lane SMEM store inside sub-warp bitmask guard (lane & 3 == 0).
+        (
+            "def producer():\n"
+            "    if (lane & Int32(3)) == Int32(0):\n"
+            "        sSFA[(0, lane, stage)] = scale\n"
+            "    if lane == Int32(0):\n"
+            "        cp_async_bulk_g2s_mbar(dst, src, Int32(16), mbar_u32)\n"
+        ),
+        # Unfenced multi-lane SMEM store inside warp-selection floor-div guard (tid // 32 == 0).
+        (
+            "def producer():\n"
+            "    if tid // Int32(32) == Int32(0):\n"
+            "        sA[(0, lane, stage)] = val\n"
+            "    if lane == Int32(0):\n"
+            "        cp_async_bulk_g2s_mbar(dst, src, Int32(16), mbar_u32)\n"
+        ),
+        # Unfenced multi-lane SMEM store inside warp-selection shift guard ((tid >> 5) == 0).
+        (
+            "def producer():\n"
+            "    if (tid >> Int32(5)) == Int32(0):\n"
+            "        sA[(0, lane, stage)] = val\n"
+            "    if lane == Int32(0):\n"
             "        cp_async_bulk_g2s_mbar(dst, src, Int32(16), mbar_u32)\n"
         ),
     ]
