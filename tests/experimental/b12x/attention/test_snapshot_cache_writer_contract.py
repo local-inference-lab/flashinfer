@@ -364,3 +364,220 @@ def test_h24_latent_scale_gating_and_mxfp8_inv_rope_query_validation():
     assert "coherent_loads" in s7_src and "ld_global_u32" in s7_src
     merge_src = inspect.getsource(h24_prefill._fused_register_direct_sink_merge_prefill)
     assert "coherent_loads" in merge_src and "ld_global_u32" in merge_src
+
+
+def test_compressed_api_mxfp8_inv_rope_empty_rows_and_decode_validation(
+    monkeypatch,
+) -> None:
+    """Verify rows==0 fused MXFP8 return, pair/mutual-exclusion checks, and decode rejection."""
+    from types import SimpleNamespace
+
+    from b12x.attention._shared.mla import compressed_api
+
+    monkeypatch.setattr(compressed_api, "_use_sm120_sparse_mla", lambda **kwargs: True)
+    page_size = 64
+    swa_cache = torch.zeros((1, page_size * 528), dtype=torch.uint8)
+    mxfp8_vals = torch.empty((0, 3, 4096), dtype=torch.float8_e4m3fn)
+    mxfp8_scales = torch.empty((0,), dtype=torch.uint8)
+
+    def _make_binding(rows: int, mode: str):
+        scratch = SimpleNamespace(
+            cache_format="deepseek_v41",
+            mode=mode,
+            max_total_q=32,
+            max_batch=32,
+            num_q_heads=24,
+            head_dim=512,
+            v_head_dim=512,
+            topk=128,
+            output_buffer=None,
+            final_lse=torch.zeros((32, 24), dtype=torch.float32),
+            execution_config=SimpleNamespace(
+                v41_compute_mode="bf16",
+                v41_heads_per_block=16,
+                swa32_pipe=False,
+            ),
+        )
+        return SimpleNamespace(
+            scratch=scratch,
+            q=torch.zeros((rows, 24, 512), dtype=torch.bfloat16),
+            swa_indices=torch.zeros((rows, 64), dtype=torch.int32),
+            swa_lengths=torch.zeros((rows,), dtype=torch.int32),
+            indexed_indices=None,
+            indexed_lengths=None,
+            indexed_page_table=None,
+            indexed_request_ids=None,
+            q_angles=None,
+        )
+
+    # 1. rows == 0 with scratch.output_buffer=None returns (vals, scales[, lse]) cleanly.
+    b0 = _make_binding(0, "extend")
+    res_no_lse = compressed_api.compressed_sparse_mla_decode_forward(
+        binding=b0,
+        swa_k_cache=swa_cache,
+        sm_scale=1.0,
+        swa_page_size=page_size,
+        prepared=("fake_prefill",),
+        out_mxfp8_values=mxfp8_vals,
+        out_mxfp8_scale_mma=mxfp8_scales,
+        return_lse=False,
+    )
+    assert res_no_lse == (mxfp8_vals, mxfp8_scales)
+
+    res_with_lse = compressed_api.compressed_sparse_mla_decode_forward(
+        binding=b0,
+        swa_k_cache=swa_cache,
+        sm_scale=1.0,
+        swa_page_size=page_size,
+        prepared=("fake_prefill",),
+        out_mxfp8_values=mxfp8_vals,
+        out_mxfp8_scale_mma=mxfp8_scales,
+        return_lse=True,
+    )
+    assert len(res_with_lse) == 3
+    assert res_with_lse[0] is mxfp8_vals and res_with_lse[1] is mxfp8_scales
+    assert tuple(res_with_lse[2].shape) == (0, 24)
+
+    # 2. Partial pair rejected up front (even when rows == 0).
+    with pytest.raises(ValueError, match="provided together"):
+        compressed_api.compressed_sparse_mla_decode_forward(
+            binding=b0,
+            swa_k_cache=swa_cache,
+            sm_scale=1.0,
+            swa_page_size=page_size,
+            prepared=("fake_prefill",),
+            out_mxfp8_values=mxfp8_vals,
+        )
+    with pytest.raises(ValueError, match="provided together"):
+        compressed_api.compressed_sparse_mla_decode_forward(
+            binding=b0,
+            swa_k_cache=swa_cache,
+            sm_scale=1.0,
+            swa_page_size=page_size,
+            prepared=("fake_prefill",),
+            out_mxfp8_scale_mma=mxfp8_scales,
+        )
+
+    # 3. Mutually exclusive with out and mxfp8_wo_out.
+    with pytest.raises(ValueError, match="mutually exclusive"):
+        compressed_api.compressed_sparse_mla_decode_forward(
+            binding=b0,
+            swa_k_cache=swa_cache,
+            sm_scale=1.0,
+            swa_page_size=page_size,
+            prepared=("fake_prefill",),
+            out=torch.empty((0, 24, 512), dtype=torch.bfloat16),
+            out_mxfp8_values=mxfp8_vals,
+            out_mxfp8_scale_mma=mxfp8_scales,
+        )
+    with pytest.raises(ValueError, match="mutually exclusive"):
+        compressed_api.compressed_sparse_mla_decode_forward(
+            binding=b0,
+            swa_k_cache=swa_cache,
+            sm_scale=1.0,
+            swa_page_size=page_size,
+            prepared=("fake_prefill",),
+            mxfp8_wo_out=object(),
+            out_mxfp8_values=mxfp8_vals,
+            out_mxfp8_scale_mma=mxfp8_scales,
+        )
+
+    # 4. Decode route rejects out_mxfp8_values/out_mxfp8_scale_mma instead of silently dropping.
+    b1_dec = _make_binding(1, "decode")
+    with pytest.raises(ValueError, match="single-pass prefill route"):
+        compressed_api.compressed_sparse_mla_decode_forward(
+            binding=b1_dec,
+            swa_k_cache=swa_cache,
+            sm_scale=1.0,
+            swa_page_size=page_size,
+            prepared=object(),
+            out_mxfp8_values=torch.empty((1, 3, 4096), dtype=torch.float8_e4m3fn),
+            out_mxfp8_scale_mma=torch.empty((1,), dtype=torch.uint8),
+        )
+
+
+def test_h24_prefill_stride_guard_and_merge_output_dim_and_prepared_fastpath(
+    monkeypatch,
+) -> None:
+    """Verify H24PrefillKernel output_stride_row % 8 guard and merge.py output dim / prepared fast path."""
+    import inspect
+
+    from b12x.attention._shared.mla import h24_prefill, merge
+
+    # 1. H24PrefillKernel guards output_stride_row % 8 == 0 in both empty-row and normal epilogue.
+    prefill_src = inspect.getsource(h24_prefill.H24PrefillKernel)
+    assert prefill_src.count("self.output_stride_row % 8 == 0") >= 2
+
+    # 2. merge._launch_sparse_mla_split_decode_merge uses output.shape[2] (not contract_output.shape[2]).
+    seen_dims: list[int] = []
+    orig_select = merge._select_reg_direct_mode
+
+    def _spy_select(m_rows, static_num_chunks, v_head_dim):
+        seen_dims.append(v_head_dim)
+        return orig_select(m_rows, static_num_chunks, v_head_dim)
+
+    monkeypatch.setattr(merge, "_select_reg_direct_mode", _spy_select)
+    monkeypatch.setattr(merge, "sm120_consumer_pdl_enabled", lambda *a, **k: False)
+    monkeypatch.setattr(merge, "_to_kernel_tensor", lambda t, *a, **k: t)
+    monkeypatch.setattr(merge, "current_cuda_stream", lambda: None)
+    monkeypatch.setattr(merge, "b12x_launch", lambda *a, **k: "launched")
+    monkeypatch.setattr(
+        merge, "_build_sparse_mla_split_merge_kernel", lambda *a, **k: object()
+    )
+
+    tmp_out = torch.zeros((4, 24, 4, 512), dtype=torch.bfloat16)
+    tmp_lse = torch.zeros((4, 24, 4), dtype=torch.float32)
+    num_chunks_ptr = torch.full((1,), 4, dtype=torch.int32)
+    narrow_out = torch.zeros((4, 24, 256), dtype=torch.bfloat16)
+    wide_contract_out = torch.zeros((4, 24, 512), dtype=torch.bfloat16)
+    sink = torch.zeros((24,), dtype=torch.float32)
+
+    merge._sparse_mla_split_decode_merge_flat_launch(
+        tmp_out,
+        tmp_lse,
+        num_chunks_ptr,
+        narrow_out,
+        sink,
+        tmp_out,
+        tmp_lse,
+        wide_contract_out,
+        4,
+        False,
+    )
+    assert seen_dims == [256]
+
+    # 3. _prepared is not None short-circuits before sm120_consumer_pdl_enabled and _select_reg_direct_mode.
+    def _boom(*args, **kwargs):
+        raise AssertionError("should not run on prepared merge replay")
+
+    monkeypatch.setattr(merge, "sm120_consumer_pdl_enabled", _boom)
+    monkeypatch.setattr(merge, "_select_reg_direct_mode", _boom)
+    monkeypatch.setattr(merge, "run_compiled", lambda fn, args: (fn, len(args)))
+
+    tag = object()
+    assert merge._sparse_mla_split_decode_merge_flat_launch(
+        tmp_out,
+        tmp_lse,
+        num_chunks_ptr,
+        wide_contract_out,
+        sink,
+        tmp_out,
+        tmp_lse,
+        wide_contract_out,
+        4,
+        False,
+        _prepared=tag,
+    ) == (tag, 5)
+    assert merge._sparse_mla_split_decode_merge_flat_launch(
+        tmp_out,
+        tmp_lse,
+        num_chunks_ptr,
+        wide_contract_out,
+        sink,
+        tmp_out,
+        tmp_lse,
+        wide_contract_out,
+        4,
+        True,
+        _prepared=tag,
+    ) == (tag, 6)

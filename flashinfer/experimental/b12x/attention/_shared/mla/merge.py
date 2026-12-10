@@ -1717,6 +1717,29 @@ def _sparse_mla_split_decode_merge_flat_launch(
 ) -> object:
     if int(output.shape[0]) == 0:
         return None
+    if _prepared is not None:
+        if not has_attn_sink:
+            merge_args = (
+                _to_kernel_tensor(
+                    tmp_output, _torch_to_cutlass_dtype(tmp_output.dtype)
+                ),
+                _to_kernel_tensor(tmp_lse, cutlass.Float32, assumed_align=4),
+                _to_kernel_tensor(num_chunks_ptr, cutlass.Int32, assumed_align=4),
+                _to_kernel_tensor(output, _torch_to_cutlass_dtype(output.dtype)),
+                current_cuda_stream(),
+            )
+        else:
+            merge_args = (
+                _to_kernel_tensor(
+                    tmp_output, _torch_to_cutlass_dtype(tmp_output.dtype)
+                ),
+                _to_kernel_tensor(tmp_lse, cutlass.Float32, assumed_align=4),
+                _to_kernel_tensor(num_chunks_ptr, cutlass.Int32, assumed_align=4),
+                _to_kernel_tensor(attn_sink, cutlass.Float32, assumed_align=4),
+                _to_kernel_tensor(output, _torch_to_cutlass_dtype(output.dtype)),
+                current_cuda_stream(),
+            )
+        return run_compiled(_prepared, merge_args)
     static_num_chunks_or_none = (
         int(static_num_chunks) if int(static_num_chunks) > 0 else None
     )
@@ -1725,7 +1748,7 @@ def _sparse_mla_split_decode_merge_flat_launch(
     use_pdl = sm120_consumer_pdl_enabled(output.device, env_var="B12X_MLA_MERGE_PDL")
     m_rows = int(output.shape[0])
     reg_direct_mode = _select_reg_direct_mode(
-        m_rows, static_num_chunks_or_none, int(contract_output.shape[2])
+        m_rows, static_num_chunks_or_none, int(output.shape[2])
     )
     reg_direct = reg_direct_mode != _REG_MERGE_MODE_LEGACY
     if not has_attn_sink:
@@ -1736,8 +1759,6 @@ def _sparse_mla_split_decode_merge_flat_launch(
             _to_kernel_tensor(output, _torch_to_cutlass_dtype(output.dtype)),
             current_cuda_stream(),
         )
-        if _prepared is not None:
-            return run_compiled(_prepared, merge_args)
         merge_kernel = _build_sparse_mla_split_merge_kernel(
             static_num_chunks_or_none,
             vector_output,
@@ -1806,8 +1827,6 @@ def _sparse_mla_split_decode_merge_flat_launch(
         _to_kernel_tensor(output, _torch_to_cutlass_dtype(output.dtype)),
         current_cuda_stream(),
     )
-    if _prepared is not None:
-        return run_compiled(_prepared, merge_args)
     merge_kernel = _build_sparse_mla_split_sink_merge_kernel(
         static_num_chunks_or_none,
         vector_output,

@@ -314,16 +314,32 @@ def compressed_sparse_mla_decode_forward(
         + (indexed_indices_2d.shape[1] if has_indexed else 0),
     )
 
-    if mxfp8_wo_out is not None and out is not None:
+    has_mxfp8_vals = out_mxfp8_values is not None
+    has_mxfp8_scales = out_mxfp8_scale_mma is not None
+    if has_mxfp8_vals != has_mxfp8_scales:
+        raise ValueError(
+            "out_mxfp8_values and out_mxfp8_scale_mma must be provided together"
+        )
+    fuse_mxfp8_out = has_mxfp8_vals
+    if mxfp8_wo_out is not None and (out is not None or fuse_mxfp8_out):
         raise ValueError(
             "output and mxfp8_wo_out are mutually exclusive; pass out=None "
             "when using fused MLA->MXFP8 WO output"
+        )
+    if fuse_mxfp8_out and out is not None:
+        raise ValueError(
+            "out and out_mxfp8_values/out_mxfp8_scale_mma are mutually exclusive; "
+            "pass out=None when using fused MLA->MXFP8 output"
         )
     if out is not None:
         _validate_compressed_sparse_mla_out(out, q3=q3)
     if rows == 0:
         if mxfp8_wo_out is not None:
             return (mxfp8_wo_out, scratch.final_lse[:0]) if return_lse else mxfp8_wo_out
+        if fuse_mxfp8_out:
+            if not return_lse:
+                return out_mxfp8_values, out_mxfp8_scale_mma
+            return out_mxfp8_values, out_mxfp8_scale_mma, scratch.final_lse[:0]
         if out is not None:
             output = out
         elif scratch.output_buffer is not None:
@@ -375,6 +391,10 @@ def compressed_sparse_mla_decode_forward(
     if mxfp8_wo_out is not None:
         raise ValueError(
             "fused MLA->MXFP8 WO output is only supported on the single-pass prefill route"
+        )
+    if fuse_mxfp8_out:
+        raise ValueError(
+            "fused MLA->MXFP8 output is only supported on the single-pass prefill route"
         )
 
     if prepared is None:

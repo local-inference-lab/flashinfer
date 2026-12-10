@@ -3894,7 +3894,9 @@ class H24PrefillKernel:
             if is_empty_row:
                 if tid < Int32(MATH_THREADS):
                     if cutlass.const_expr(
-                        self.output_stride_dim == 1 and self.output_stride_head % 8 == 0
+                        self.output_stride_dim == 1
+                        and self.output_stride_head % 8 == 0
+                        and self.output_stride_row % 8 == 0
                     ):
                         row_base = token_idx.to(Int64) * Int64(self.output_stride_row)
                         for step in cutlass.range_constexpr(
@@ -4380,7 +4382,9 @@ class H24PrefillKernel:
                 )
             else:
                 coalesced = cutlass.const_expr(
-                    self.output_stride_dim == 1 and self.output_stride_head == t.d_v
+                    self.output_stride_dim == 1
+                    and self.output_stride_head == t.d_v
+                    and self.output_stride_row % 8 == 0
                 )
                 out_o = cute.make_tensor(
                     output.iterator

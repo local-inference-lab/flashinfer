@@ -1205,3 +1205,83 @@ def test_snapshot_cache_writer_pdl_on_and_off_gpu(monkeypatch) -> None:
         )
     assert torch.equal(outputs["1"], outputs["0"])
     assert kv_mod._cache_writer_pdl_enabled(device) is False
+
+
+def test_h24_prefill_unaligned_output_row_stride_gpu() -> None:
+    """Verify H24PrefillKernel handles odd output_stride_row % 8 != 0 without misaligned stores."""
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required")
+    from b12x.attention._shared.mla.h24_prefill import run_h24_prefill
+
+    device = torch.device("cuda")
+    page_size = 64
+    rows = 130  # > 128 -> H24PrefillKernel single-pass V2
+    swa_w, idx_w = 128, 256
+    gen = torch.Generator(device=device).manual_seed(34409)
+    swa_cache, idx_cache = _make_dsv41_caches(
+        device, gen, swa_len=swa_w, idx_len=idx_w, page_size=page_size
+    )
+    q = (torch.randn((rows, 24, 512), device=device, generator=gen) * 0.25).bfloat16()
+    sink = torch.randn((24,), device=device, dtype=torch.float32, generator=gen) * 0.1
+    swa_indices = (
+        torch.arange(swa_w, device=device, dtype=torch.int32)
+        .unsqueeze(0)
+        .expand(rows, -1)
+        .contiguous()
+    )
+    idx_indices = (
+        torch.arange(idx_w, device=device, dtype=torch.int32)
+        .unsqueeze(0)
+        .expand(rows, -1)
+        .contiguous()
+    )
+    swa_lengths = torch.full((rows,), swa_w, device=device, dtype=torch.int32)
+    idx_lengths = torch.full((rows,), idx_w, device=device, dtype=torch.int32)
+    # Include empty odd row (row 1) + live odd rows to exercise both empty-row and normal epilogues.
+    swa_lengths[1] = 0
+    idx_lengths[1] = 0
+
+    out_contig = torch.empty((rows, 24, 512), device=device, dtype=torch.bfloat16)
+    lse_contig = torch.empty((rows, 24), device=device, dtype=torch.float32)
+    run_h24_prefill(
+        q,
+        swa_cache,
+        swa_indices,
+        sm_scale=_SM_SCALE,
+        page_block_size=page_size,
+        topk_length=swa_lengths,
+        attn_sink=sink,
+        output=out_contig,
+        lse_out=lse_contig,
+        extra_kv_cache=idx_cache,
+        extra_indices=idx_indices,
+        extra_topk_length=idx_lengths,
+        extra_page_block_size=page_size,
+        num_splits=1,
+    )
+
+    # Row stride = 24 * 512 + 4 -> stride(0) % 8 == 4 (odd rows are 8B-aligned, NOT 16B-aligned).
+    row_stride = 24 * 512 + 4
+    backing = torch.full((rows, row_stride), 123, device=device, dtype=torch.bfloat16)
+    out_strided = backing.as_strided((rows, 24, 512), (row_stride, 512, 1))
+    lse_strided = torch.empty((rows, 24), device=device, dtype=torch.float32)
+    run_h24_prefill(
+        q,
+        swa_cache,
+        swa_indices,
+        sm_scale=_SM_SCALE,
+        page_block_size=page_size,
+        topk_length=swa_lengths,
+        attn_sink=sink,
+        output=out_strided,
+        lse_out=lse_strided,
+        extra_kv_cache=idx_cache,
+        extra_indices=idx_indices,
+        extra_topk_length=idx_lengths,
+        extra_page_block_size=page_size,
+        num_splits=1,
+    )
+    torch.cuda.synchronize(device)
+    assert torch.equal(out_strided, out_contig)
+    assert torch.equal(lse_strided, lse_contig)
+    assert (backing[:, 24 * 512 :] == 123).all()
