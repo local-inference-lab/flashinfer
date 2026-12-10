@@ -18,7 +18,7 @@ import cutlass
 import cutlass.cute as cute
 import cuda.bindings.driver as cuda
 import torch
-from cutlass import Float32, Int32, Int64, Uint32, Uint64
+from cutlass import BFloat16, Float32, Int32, Int64, Uint32, Uint64
 from cutlass.cutlass_dsl import dsl_user_op
 from cutlass._mlir.dialects import llvm
 
@@ -64,15 +64,11 @@ from b12x.attention.dsa_indexer.kernel import (
     _PAGED_Q_HEAD_TILE,
     _PAGED_THREADS_PER_CTA,
     _PAGED_TOKENS_PER_GROUP,
-    _PAGED_WARPS_PER_CTA,
     _WARP_THREADS,
-    _compute_mxfp8_tile_partials,
     _compute_mxfp8_tile_partials_qldm,
-    _load_index_k_page_scalar,
     _num_q_head_tiles,
     _permuted_offset_128b,
     _reduce_column_pair_sum,
-    _repack_k_page_to_permuted,
     _smem_addr_from_b128_offset,
 )
 from b12x._lib.intrinsics.atomics import (
@@ -93,6 +89,7 @@ from b12x._lib.intrinsics.memory import (
     ld_shared_v4_u32,
     st_shared_u8,
     st_shared_v4_u32,
+    st_global_relaxed_gpu_v4_u32,
     st_global_v4_u32,
     st_global_v2_u32,
     u32_as_f32,
@@ -353,8 +350,47 @@ _FUSED_STATE_OUTPUT = _FUSED_STATE_ARRIVAL + 2
 _FUSED_STATE_TIES = _FUSED_STATE_ARRIVAL + 3
 _FUSED_STATE_CLEANUP = _FUSED_STATE_ARRIVAL + 4
 _COOP_STATE_WORDS = _FUSED_STATE_ARRIVAL + 8
+_MXFP4_SELF_RESET_ACTIVE_WORDS = 520  # 256 (COARSE0) + 256 (COARSE1) + 8 (ARRIVAL..+7)
+_MXFP4_SELF_RESET_VECS = _MXFP4_SELF_RESET_ACTIVE_WORDS // 4
 assert (_FUSED_STATE_OUTPUT % 2 == 0) and (_COOP_STATE_WORDS % 4 == 0)
 assert _FUSED_WIDE_RADIX == 4 * _RADIX_THREADS
+assert _MXFP4_SELF_RESET_ACTIVE_WORDS == 520 and _MXFP4_SELF_RESET_VECS == 130
+
+
+def dsa_fused_self_reset_enabled() -> bool:
+    """Return False by default; self-reset activates automatically with ``persistent_merge_state``.
+
+    Shared ``ScratchArena`` allocations reuse memory across operators, so explicit
+    ``_FusedStateReset`` is used unless caller-owned ``persistent_merge_state`` is bound.
+    """
+    return False
+
+
+@cute.jit
+def _mxfp4_self_reset_row_state(
+    merge_state: cute.Tensor,
+    group_id: Int32,
+    tx: Int32,
+):
+    """Zero the 520 active MXFP4 merge-state words (2,080 B) for ``group_id`` across 130 threads."""
+    if tx < Int32(_MXFP4_SELF_RESET_VECS):
+        slot = tx * Int32(4)
+        physical = slot
+        if slot >= Int32(512):
+            physical = slot - Int32(512) + Int32(_FUSED_STATE_ARRIVAL)
+        elif slot >= Int32(256):
+            physical = slot - Int32(256) + Int32(_FUSED_COARSE1)
+        st_global_relaxed_gpu_v4_u32(
+            _fused_state_ptr(merge_state, group_id, physical),
+            Uint32(0),
+            Uint32(0),
+            Uint32(0),
+            Uint32(0),
+        )
+    cute.arch.sync_threads()
+    if tx == Int32(0):
+        threadfence()
+    cute.arch.sync_threads()
 
 
 @cute.jit
@@ -896,11 +932,7 @@ def fused_indexer_workspace_nbytes(
 
 
 def _fused_indexer_capacity_nbytes(
-    max_rows: int,
-    max_width: int,
-    topk: int,
-    *,
-    device: torch.device,
+    max_rows: int, max_width: int, topk: int, *, device: torch.device
 ) -> int:
     max_rows = max(int(max_rows), 1)
     max_width = max(int(max_width), 1)
@@ -1204,6 +1236,11 @@ def _resolve_fused_batch_slack(
     return _BATCH_SLACK
 
 
+def dsa_fused_indexer_compact_smem_enabled() -> bool:
+    """SM120 default ON: compact SMEM layout (31.1-33.3 KiB << 49 KiB -> 2+ CTAs/SM, 0 B spill)."""
+    return True
+
+
 @lru_cache(maxsize=64)
 def _fused_indexer_shared_storage_cls(
     padded_q_heads: int,
@@ -1216,6 +1253,8 @@ def _fused_indexer_shared_storage_cls(
     score_batch_tiles: int = 1,
     compact: bool = False,
     preserve_histogram: bool = False,
+    tight_layout: bool = False,
+    mxfp4_q_stage_bytes: int = 0,
 ):
     class SharedStorage:
         pass
@@ -1227,11 +1266,55 @@ def _fused_indexer_shared_storage_cls(
             1024 if full_page else 16,
         ]
 
-    def _i32(n):
-        return cute.struct.Align[cute.struct.MemRange[cutlass.Int32, int(n)], 128]
+    def _i32(n, align=128):
+        return cute.struct.Align[cute.struct.MemRange[cutlass.Int32, int(n)], align]
 
-    def _f32(n):
-        return cute.struct.Align[cute.struct.MemRange[cutlass.Float32, int(n)], 128]
+    def _f32(n, align=128):
+        return cute.struct.Align[cute.struct.MemRange[cutlass.Float32, int(n)], align]
+
+    if compact and tight_layout:
+        # Put 1024B-aligned histogram pages first (0 B leading gap when preserved),
+        # and pack 1-element dummy & scalar fields at 16B alignment (reclaiming
+        # > 2.3 KiB of pure padding even with preserve_histogram=True).
+        # DN29-1: Reserve mxfp4_q_stage_bytes (2,240 B for 32 heads) for IX1
+        # Q/QS/W SMEM staging inside compact_smem_v2 (31,104 -> 33,344 B << 49,152 B),
+        # eliminating per-K-tile global Q/QS/W reloads and register spills.
+        q_bytes_n = int(mxfp4_q_stage_bytes) if int(mxfp4_q_stage_bytes) > 0 else 1
+        annotations = {
+            "k_page": _u8_page(histogram=True),
+            "k_page_perm": _u8_page(histogram=True),
+            "hist0": _i32(384 * selection_groups),
+            "hist1": _i32(384 * selection_groups),
+            "out_idx": _i32(int(topk) * selection_groups),
+            "coop_suffix": _i32(int(_RADIX)),
+            "cand0": _i32(cands),
+            "cand1": _i32(cands),
+            "carry0_values": _f32(int(carry_cap)),
+            "carry0_gindex": _i32(int(carry_cap)),
+            "carry1_values": _f32(int(topk) * selection_groups),
+            "carry1_gindex": _i32(int(topk) * selection_groups),
+            "mbar_ptr_k": cute.struct.MemRange[cutlass.Int64, 1],
+            "q_bytes": cute.struct.Align[
+                cute.struct.MemRange[cutlass.Uint8, q_bytes_n], 16
+            ],
+            "weights": _f32(1, align=16),
+            "k_page3": _u8_page(),
+            "scales": _f32(1, align=16),
+            "partial_logits": _f32(1, align=16),
+            "partial_logits2": _f32(1, align=16),
+            "counter": _i32(selection_groups, align=16),
+            "thr_id": _i32(selection_groups, align=16),
+            "ni0": _i32(1, align=16),
+            "ni1": _i32(1, align=16),
+            "last_rem": _i32(selection_groups, align=16),
+            "relay": _i32(max(2, selection_groups), align=16),
+            "coop_scalars": cute.struct.Align[
+                cute.struct.MemRange[cutlass.Uint32, 8], 16
+            ],
+            "coop_counters": _i32(2, align=16),
+        }
+        SharedStorage.__annotations__ = annotations
+        return cute.struct(SharedStorage)
 
     annotations = {
         # --- scorer fields (mirror _paged_indexer_shared_storage_cls) ---
@@ -2010,6 +2093,204 @@ def _mxfp4_radix_select(
             vout_v[i] = Float32(vin_v[sel])
             vout_g[i] = Int32(vin_g[sel])
             i += Int32(threads)
+
+
+@cute.jit
+def _mxfp4_bf16_trim_512_warp_ballot(
+    s_c0_values: cute.Tensor,
+    s_c0_gindex: cute.Tensor,
+    n_total: Int32,
+    topk_static: Int32,
+    tx: Int32,
+    lane: Int32,
+    s_hist0: cute.Tensor,
+    s_out: cute.Tensor,
+    h0: Int32,
+    ctr: Int32,
+    thr: Int32,
+    lr: Int32,
+    threads: cutlass.Constexpr[int] = 1024,
+) -> Uint32:
+    """In-place 2-pass BF16 top-512 trim with warp-ballot/popc compaction (1 SMEM atomic/warp).
+
+    Re-reads ``s_c0_values`` from SMEM (zero register-array spills -> ``CUDA stack <= 32 B``),
+    fuses Round 1 emit with Round 2 histogram, compacts in-place back to ``s_c0_values``/``s_c0_gindex``,
+    and directly returns the 16-bit ordered BF16 ``cutoff_key`` (eliminating the 3-barrier min-reduction).
+    Requires ``n_total > topk_static == 512`` and ``threads in (512, 1024)``.
+    """
+    from .mxfp4 import _bf16_bits_to_ordered
+
+    lt_mask = (Uint32(1) << Uint32(lane)) - Uint32(1)
+    if tx < Int32(257):
+        s_hist0[tx] = Int32(0)
+    if tx == Int32(0):
+        _smem_st(ctr, Int32(0), Int32(0))
+    cute.arch.sync_threads()
+
+    # Round 1: high-byte histogram.
+    base = Int32(0)
+    while base < n_total:
+        i = base + tx
+        if i < n_total:
+            raw_b = f32_to_raw_bits(Float32(s_c0_values[i])) >> Uint32(16)
+            key = _bf16_bits_to_ordered(raw_b)
+            _smem_red_add(h0, Int32(key >> Uint32(8)), Int32(1))
+        base += Int32(threads)
+    cute.arch.sync_threads()
+
+    # Warp 0 suffix scan for high-byte pivot.
+    if tx < Int32(32):
+        hbase = h0 + tx * Int32(32)
+        c0, c1, c2, c3 = ld_shared_v4_u32(hbase)
+        c4, c5, c6, c7 = ld_shared_v4_u32(hbase + Int32(16))
+        s7 = Int32(c7)
+        s6 = s7 + Int32(c6)
+        s5 = s6 + Int32(c5)
+        s4 = s5 + Int32(c4)
+        s3 = s4 + Int32(c3)
+        s2 = s3 + Int32(c2)
+        s1 = s2 + Int32(c1)
+        s0 = s1 + Int32(c0)
+        above = s0
+        for distance in cutlass.range_constexpr(5):
+            other = cute.arch.shuffle_sync_down(above, 1 << distance)
+            if tx + Int32(1 << distance) < Int32(32):
+                above += other
+        above -= s0
+        suffix = [
+            s0 + above,
+            s1 + above,
+            s2 + above,
+            s3 + above,
+            s4 + above,
+            s5 + above,
+            s6 + above,
+            s7 + above,
+            above,
+        ]
+        for digit in cutlass.range_constexpr(8):
+            if (suffix[digit] >= topk_static) & (suffix[digit + 1] < topk_static):
+                _smem_st(thr, Int32(0), tx * Int32(8) + Int32(digit))
+                _smem_st(lr, Int32(0), topk_static - suffix[digit + 1])
+    cute.arch.sync_threads()
+    pivot_hi = _smem_ld(thr, Int32(0))
+    rem_hi = _smem_ld(lr, Int32(0))
+    if tx < Int32(257):
+        s_hist0[tx] = Int32(0)
+    cute.arch.sync_threads()
+
+    # Fused Round 1 warp-ballot emit (hi > pivot_hi) + Round 2 low-byte histogram.
+    base = Int32(0)
+    while base < n_total:
+        i = base + tx
+        acc_gt = cutlass.Boolean(False)
+        if i < n_total:
+            raw_b = f32_to_raw_bits(Float32(s_c0_values[i])) >> Uint32(16)
+            key = _bf16_bits_to_ordered(raw_b)
+            hi = Int32(key >> Uint32(8))
+            if hi > pivot_hi:
+                acc_gt = cutlass.Boolean(True)
+            elif hi == pivot_hi:
+                _smem_red_add(h0, Int32(key & Uint32(0xFF)), Int32(1))
+        m_gt = cute.arch.vote_ballot_sync(acc_gt)
+        n_gt = Int32(cute.arch.popc(m_gt))
+        b_gt = Int32(0)
+        if (lane == Int32(0)) & (n_gt > Int32(0)):
+            b_gt = _smem_xadd(ctr, Int32(0), n_gt)
+        b_gt = cute.arch.shuffle_sync(b_gt, Int32(0))
+        if acc_gt:
+            pos = b_gt + Int32(cute.arch.popc(m_gt & lt_mask))
+            if pos < topk_static:
+                s_out[pos] = i
+        base += Int32(threads)
+    cute.arch.sync_threads()
+
+    # Warp 0 suffix scan for low-byte pivot.
+    if tx < Int32(32):
+        hbase = h0 + tx * Int32(32)
+        c0, c1, c2, c3 = ld_shared_v4_u32(hbase)
+        c4, c5, c6, c7 = ld_shared_v4_u32(hbase + Int32(16))
+        s7 = Int32(c7)
+        s6 = s7 + Int32(c6)
+        s5 = s6 + Int32(c5)
+        s4 = s5 + Int32(c4)
+        s3 = s4 + Int32(c3)
+        s2 = s3 + Int32(c2)
+        s1 = s2 + Int32(c1)
+        s0 = s1 + Int32(c0)
+        above = s0
+        for distance in cutlass.range_constexpr(5):
+            other = cute.arch.shuffle_sync_down(above, 1 << distance)
+            if tx + Int32(1 << distance) < Int32(32):
+                above += other
+        above -= s0
+        suffix = [
+            s0 + above,
+            s1 + above,
+            s2 + above,
+            s3 + above,
+            s4 + above,
+            s5 + above,
+            s6 + above,
+            s7 + above,
+            above,
+        ]
+        for digit in cutlass.range_constexpr(8):
+            if (suffix[digit] >= rem_hi) & (suffix[digit + 1] < rem_hi):
+                _smem_st(thr, Int32(0), tx * Int32(8) + Int32(digit))
+                _smem_st(lr, Int32(0), rem_hi - suffix[digit + 1])
+    cute.arch.sync_threads()
+    pivot_lo = _smem_ld(thr, Int32(0))
+
+    # Round 2 warp-ballot emit (lo > pivot_lo and exact tie-fill lo == pivot_lo).
+    base = Int32(0)
+    while base < n_total:
+        i = base + tx
+        acc_gt = cutlass.Boolean(False)
+        acc_eq = cutlass.Boolean(False)
+        if i < n_total:
+            raw_b = f32_to_raw_bits(Float32(s_c0_values[i])) >> Uint32(16)
+            key = _bf16_bits_to_ordered(raw_b)
+            if Int32(key >> Uint32(8)) == pivot_hi:
+                lo = Int32(key & Uint32(0xFF))
+                acc_gt = lo > pivot_lo
+                acc_eq = lo == pivot_lo
+        m_gt = cute.arch.vote_ballot_sync(acc_gt)
+        n_gt = Int32(cute.arch.popc(m_gt))
+        b_gt = Int32(0)
+        if (lane == Int32(0)) & (n_gt > Int32(0)):
+            b_gt = _smem_xadd(ctr, Int32(0), n_gt)
+        b_gt = cute.arch.shuffle_sync(b_gt, Int32(0))
+        if acc_gt:
+            pos = b_gt + Int32(cute.arch.popc(m_gt & lt_mask))
+            if pos < topk_static:
+                s_out[pos] = i
+        m_eq = cute.arch.vote_ballot_sync(acc_eq)
+        n_eq = Int32(cute.arch.popc(m_eq))
+        old_rem = Int32(0)
+        if (lane == Int32(0)) & (n_eq > Int32(0)):
+            old_rem = _smem_xadd(lr, Int32(0), -n_eq)
+        old_rem = cute.arch.shuffle_sync(old_rem, Int32(0))
+        if acc_eq:
+            rem_slot = old_rem - Int32(cute.arch.popc(m_eq & lt_mask))
+            if rem_slot > Int32(0):
+                s_out[topk_static - rem_slot] = i
+        base += Int32(threads)
+    cute.arch.sync_threads()
+
+    # In-place register compact back to s_c0_values / s_c0_gindex (no s_c1 roundtrip).
+    sel_v = Float32(0.0)
+    sel_g = Int32(-1)
+    if tx < topk_static:
+        sel = Int32(s_out[tx])
+        sel_v = Float32(s_c0_values[sel])
+        sel_g = Int32(s_c0_gindex[sel])
+    cute.arch.sync_threads()
+    if tx < topk_static:
+        s_c0_values[tx] = sel_v
+        s_c0_gindex[tx] = sel_g
+    cute.arch.sync_threads()
+    return (Uint32(pivot_hi) << Uint32(8)) | Uint32(pivot_lo)
 
 
 @cute.jit
@@ -2792,7 +3073,41 @@ class DSAFusedIndexerKernel:
         mxfp4_score_passes: int = 1,
         mxfp4_coop_residency: int = 1,
         mxfp4_compact_shared: bool = False,
+        mxfp4_compact_smem_v2: bool | None = None,
+        mxfp4_pool_vec_aligned: bool = False,
+        self_reset: bool | None = None,
+        mxfp4_cand_fast_lookup: bool | None = None,
     ):
+        if mxfp4_cand_fast_lookup is None:
+            if mxfp4 and candidates:
+                from .mxfp4 import dsa_cand_fast_lookup_enabled as _cand_fast_lookup
+
+                mxfp4_cand_fast_lookup = bool(_cand_fast_lookup())
+                del _cand_fast_lookup
+            else:
+                mxfp4_cand_fast_lookup = False
+        else:
+            mxfp4_cand_fast_lookup = bool(
+                mxfp4 and candidates and mxfp4_cand_fast_lookup
+            )
+        self_reset = bool(
+            mxfp4
+            and (
+                dsa_fused_self_reset_enabled()
+                if self_reset is None
+                else bool(self_reset)
+            )
+        )
+        mxfp4_compact_smem_v2 = bool(
+            mxfp4
+            and mxfp4_compact_shared
+            and (
+                dsa_fused_indexer_compact_smem_enabled()
+                if mxfp4_compact_smem_v2 is None
+                else bool(mxfp4_compact_smem_v2)
+            )
+        )
+        state_reset_pdl = bool(state_reset_pdl) and not self_reset
         self.constructor_config = tuple(
             (name, value) for name, value in locals().items() if name != "self"
         )
@@ -2824,6 +3139,8 @@ class DSAFusedIndexerKernel:
         self.mxfp4_score_passes = int(mxfp4_score_passes) if self.mxfp4 else 1
         self.coop_resident_blocks = int(mxfp4_coop_residency) if self.mxfp4 else 1
         self.mxfp4_compact_shared = self.mxfp4 and bool(mxfp4_compact_shared)
+        self.mxfp4_compact_smem_v2 = bool(mxfp4_compact_smem_v2)
+        self.mxfp4_pool_vec_aligned = bool(self.mxfp4 and mxfp4_pool_vec_aligned)
         if self.mxfp4:
             if self.radix_threads not in (512, 1024):
                 raise ValueError("MXFP4 block size must be 512 or 1024 threads")
@@ -2841,6 +3158,7 @@ class DSAFusedIndexerKernel:
         self.ordered_output = bool(ordered_output)
         self.output_position_capacity = int(output_position_capacity)
         self.state_reset_pdl = bool(state_reset_pdl)
+        self.self_reset = bool(self_reset)
         self.vector_output_pairs = bool(vector_output_pairs)
         self.mxfp4_merge_bits = int(mxfp4_merge_bits)
         self.mxfp4_histogram_count_bits = int(mxfp4_histogram_count_bits)
@@ -2871,7 +3189,10 @@ class DSAFusedIndexerKernel:
                 raise ValueError("fused MXFP4 requires paged logical top-512 output")
             self.vectorized_q_load = False
             self.mxfp4_scorer = _TensorCorePagedScore(
-                self.num_heads_static, self.candidates, self.page_size
+                self.num_heads_static,
+                self.candidates,
+                self.page_size,
+                cand_fast_lookup=mxfp4_cand_fast_lookup,
             )
         # dim-0 byte stride of k_quant_bytes for the PAGED wide load. Defaults to
         # the contiguous 8192 (64*128); the packed paged cache interleaves per-page
@@ -2993,13 +3314,6 @@ class DSAFusedIndexerKernel:
         elif self.selection_groups == 4:
             self.carry_cap = 4 * (896 if self.mxfp4_score_batch_tiles == 1 else 1024)
             self.cands = 1
-        if (
-            self.selection_groups != 1
-            and self._get_shared_storage_cls().size_in_bytes() > 101376
-        ):
-            raise ValueError(
-                "private MXFP4 carries exceed the SM120 shared-memory limit"
-            )
         # In-kernel cross-CTA merge (ctas_per_group > 1): each CTA atomically
         # packs its REAL local candidates into a per-group global slab of
         # capacity ctas_per_group * topk; the last-arriving CTA radix-selects the
@@ -3068,6 +3382,25 @@ class DSAFusedIndexerKernel:
             if self.mxfp4 and self.mxfp4_merge_bits == 16
             else _COOP_STATE_WORDS
         )
+        mxfp4_num_ht = (self.num_heads_static + 7) // 8
+        mxfp4_w_pairs = (self.num_heads_static + 1) // 2
+        self.mxfp4_q_stage_bytes = (mxfp4_num_ht * 544 + mxfp4_w_pairs * 4 + 15) & ~15
+        # DN29-1: Restore IX1 Q/QS/W SMEM staging inside compact_smem_v2
+        # (2,240 B for 32 heads -> 33,344 B total, well under 49,152 B for 2 CTAs/SM)
+        # while keeping 16-bit histogram merges (which preserve 16 KiB k_page/k_page_perm)
+        # under the 49,152 B ceiling.
+        self.mxfp4_compact_q_stage = bool(
+            self.mxfp4
+            and self.mxfp4_compact_smem_v2
+            and not (self.coop_merge_possible and self.mxfp4_merge_bits == 16)
+        )
+        if (
+            self.selection_groups != 1
+            and self._get_shared_storage_cls().size_in_bytes() > 101376
+        ):
+            raise ValueError(
+                "private MXFP4 carries exceed the SM120 shared-memory limit"
+            )
 
     def merge_scratch_elements(self, num_groups: int) -> tuple[int, int]:
         """Return pack-slab and int32-state element counts for caller-owned storage."""
@@ -3080,6 +3413,11 @@ class DSAFusedIndexerKernel:
         ) * self.state_words_per_group
 
     def _get_shared_storage_cls(self):
+        preserve_hist = (
+            self.mxfp4_compact_shared
+            and self.coop_merge_possible
+            and ((self.mxfp4_merge_bits == 16) if self.mxfp4_compact_smem_v2 else True)
+        )
         return _fused_indexer_shared_storage_cls(
             self.padded_q_heads,
             self.tokens_per_work,
@@ -3090,7 +3428,11 @@ class DSAFusedIndexerKernel:
             self.selection_groups,
             self.mxfp4_score_batch_tiles,
             compact=self.mxfp4_compact_shared,
-            preserve_histogram=self.mxfp4_compact_shared and self.coop_merge_possible,
+            preserve_histogram=preserve_hist,
+            tight_layout=self.mxfp4_compact_smem_v2,
+            mxfp4_q_stage_bytes=(
+                self.mxfp4_q_stage_bytes if self.mxfp4_compact_q_stage else 0
+            ),
         )
 
     @cute.jit
@@ -3250,6 +3592,8 @@ class DSAFusedIndexerKernel:
                     output_base=tile_start,
                     output_width=self.topk,
                     aligned_q=self.mxfp4_aligned_q,
+                    specialize_pool_vec_aligned=self.mxfp4_pool_vec_aligned,
+                    aligned_tile_start=True,
                 )
             elif tx < Int32(512):
                 column = Int64(tile_start) + Int64(tx)
@@ -3623,9 +3967,118 @@ class DSAFusedIndexerKernel:
                 # per-head-tile layout so the score core consumes raw fragments on
                 # BOTH operands (no byte packs, no 16b->8b fragment swizzles); heads
                 # past num_heads stage zeros.
+                mxfp4_q_smem_addr = None
+                mxfp4_qs_smem = None
+                mxfp4_w_smem = None
                 if cutlass.const_expr(self.vectorized_q_load):
                     if q_owner != Int32(0):
                         st_shared_v4_u32(q_dst_addr, q_v0, q_v1, q_v2, q_v3)
+                elif cutlass.const_expr(
+                    self.mxfp4
+                    and (not self.mxfp4_compact_shared or self.mxfp4_compact_q_stage)
+                ):
+                    # IX1: Reuse unused storage.q_bytes SMEM (zero extra SMEM bytes) to
+                    # stage this CTA's MXFP4 query, UE8M0 scales, and packed BF16 weights
+                    # once before the K-tile loop (128-bit LDS.128 per head_tile).
+                    from .mxfp4 import _fused_bf16_pack_weights
+
+                    mxfp4_num_ht = (self.num_heads_static + 7) // 8
+                    mxfp4_w_pairs = (self.num_heads_static + 1) // 2
+                    mxfp4_q_smem_addr = shared_ptr_to_u32(storage.q_bytes.data_ptr())
+                    mxfp4_q_smem = cute.make_tensor(
+                        cute.recast_ptr(storage.q_bytes.data_ptr(), dtype=Uint32),
+                        cute.make_layout((mxfp4_num_ht * 128,)),
+                    )
+                    mxfp4_qs_smem = cute.make_tensor(
+                        cute.recast_ptr(
+                            storage.q_bytes.data_ptr() + Int32(mxfp4_num_ht * 512),
+                            dtype=Uint32,
+                        ),
+                        cute.make_layout((mxfp4_num_ht * 8,)),
+                    )
+                    mxfp4_w_smem = cute.make_tensor(
+                        cute.recast_ptr(
+                            storage.q_bytes.data_ptr() + Int32(mxfp4_num_ht * 544),
+                            dtype=Uint32,
+                        ),
+                        cute.make_layout((mxfp4_w_pairs,)),
+                    )
+                    q_flat_stage = cute.make_tensor(
+                        q_bytes.iterator, cute.make_layout((Int64(1) << Int64(40),))
+                    )
+                    qs_flat_stage = cute.make_tensor(
+                        mxfp4_operands[0].iterator,
+                        cute.make_layout((Int64(1) << Int64(40),)),
+                    )
+                    q_base_ptr = get_ptr_as_int64(q_flat_stage, Int64(0))
+                    qs_base_ptr = get_ptr_as_int64(qs_flat_stage, Int64(0))
+                    q_aligned4 = (q_base_ptr & Int64(3)) == Int64(0)
+                    qs_aligned4 = (qs_base_ptr & Int64(3)) == Int64(0)
+                    total_q_words = Int32(mxfp4_num_ht * 128)
+                    q_idx_s = tx
+                    while q_idx_s < total_q_words:
+                        ht = q_idx_s // Int32(128)
+                        rem = q_idx_s - ht * Int32(128)
+                        l_idx = rem // Int32(4)
+                        kchunk = rem - l_idx * Int32(4)
+                        h = ht * Int32(8) + (l_idx // Int32(4))
+                        w_in_h = kchunk * Int32(4) + (l_idx % Int32(4))
+                        word = Uint32(0)
+                        if h < num_heads:
+                            bbase = (
+                                Int64(q_idx) * Int64(self.num_heads_static) + Int64(h)
+                            ) * Int64(64) + Int64(w_in_h) * Int64(4)
+                            if q_aligned4:
+                                word = ld_global_nc_u32(q_base_ptr + bbase)
+                            else:
+                                word = (
+                                    Uint32(q_flat_stage[bbase])
+                                    | (
+                                        Uint32(q_flat_stage[bbase + Int64(1)])
+                                        << Uint32(8)
+                                    )
+                                    | (
+                                        Uint32(q_flat_stage[bbase + Int64(2)])
+                                        << Uint32(16)
+                                    )
+                                    | (
+                                        Uint32(q_flat_stage[bbase + Int64(3)])
+                                        << Uint32(24)
+                                    )
+                                )
+                        mxfp4_q_smem[q_idx_s] = word
+                        q_idx_s += Int32(self.radix_threads)
+                    if tx < Int32(mxfp4_num_ht * 8):
+                        word = Uint32(0x7F7F7F7F)
+                        if tx < num_heads:
+                            sbase = (
+                                Int64(q_idx) * Int64(self.num_heads_static) + Int64(tx)
+                            ) * Int64(4)
+                            if qs_aligned4:
+                                word = ld_global_nc_u32(qs_base_ptr + sbase)
+                            else:
+                                word = (
+                                    Uint32(qs_flat_stage[sbase])
+                                    | (
+                                        Uint32(qs_flat_stage[sbase + Int64(1)])
+                                        << Uint32(8)
+                                    )
+                                    | (
+                                        Uint32(qs_flat_stage[sbase + Int64(2)])
+                                        << Uint32(16)
+                                    )
+                                    | (
+                                        Uint32(qs_flat_stage[sbase + Int64(3)])
+                                        << Uint32(24)
+                                    )
+                                )
+                        mxfp4_qs_smem[tx] = word
+                    if tx < Int32(mxfp4_w_pairs):
+                        w0_s = weights[q_idx, tx * Int32(2)]
+                        w1_s = BFloat16(0)
+                        if cutlass.const_expr(self.num_heads_static != 1):
+                            w1_s = weights[q_idx, tx * Int32(2) + Int32(1)]
+                        mxfp4_w_smem[tx] = _fused_bf16_pack_weights(w0_s, w1_s)
                 elif cutlass.const_expr(not self.mxfp4):
                     # Preserve arbitrary tensor head/row strides.  Each thread moves
                     # individual bytes directly into the same XOR-permuted granules as
@@ -3660,6 +4113,8 @@ class DSAFusedIndexerKernel:
                 if cutlass.const_expr(not self.mxfp4_compact_shared):
                     if tx < Int32(self.padded_q_heads):
                         s_w[tx] = w_val
+                    cute.arch.sync_threads()
+                elif cutlass.const_expr(self.mxfp4_compact_q_stage):
                     cute.arch.sync_threads()
 
                 head_tile_slot = warp_idx % Int32(self.num_q_head_tiles)
@@ -3964,6 +4419,11 @@ class DSAFusedIndexerKernel:
                                 carry_query_offsets=self.mxfp4_query_offset_mode != 0,
                                 logical_query_index=self.mxfp4_query_offset_mode == 2,
                                 unsigned_candidate_pages=self.mxfp4_unsigned_candidate_pages,
+                                q_smem_addr=mxfp4_q_smem_addr,
+                                qs_smem=mxfp4_qs_smem,
+                                w_smem=mxfp4_w_smem,
+                                specialize_pool_vec_aligned=self.mxfp4_pool_vec_aligned,
+                                aligned_tile_start=True,
                             )
                         filter_live = cutoff != Float32(-float("inf"))
                         if cutlass.const_expr(self.mxfp4_share_cutoff):
@@ -4302,6 +4762,11 @@ class DSAFusedIndexerKernel:
                                 carry_query_offsets=self.mxfp4_query_offset_mode != 0,
                                 logical_query_index=self.mxfp4_query_offset_mode == 2,
                                 unsigned_candidate_pages=self.mxfp4_unsigned_candidate_pages,
+                                q_smem_addr=mxfp4_q_smem_addr,
+                                qs_smem=mxfp4_qs_smem,
+                                w_smem=mxfp4_w_smem,
+                                specialize_pool_vec_aligned=self.mxfp4_pool_vec_aligned,
+                                aligned_tile_start=True,
                             )
                         if cutoff != Float32(-float("inf")):
                             cute.arch.barrier(
@@ -4574,13 +5039,17 @@ class DSAFusedIndexerKernel:
                                 output_base=carry_count
                                 + Int32(score_pass * self.mxfp4_chunk),
                                 logical_indices=s_c0_gindex,
-                                hardware_scale_select=self.candidates
-                                and self.score_width <= 512,
+                                hardware_scale_select=True,
                                 weight_pairs=weight_pairs,
                                 aligned_q=self.mxfp4_aligned_q,
                                 carry_query_offsets=self.mxfp4_query_offset_mode != 0,
                                 logical_query_index=self.mxfp4_query_offset_mode == 2,
                                 unsigned_candidate_pages=self.mxfp4_unsigned_candidate_pages,
+                                q_smem_addr=mxfp4_q_smem_addr,
+                                qs_smem=mxfp4_qs_smem,
+                                w_smem=mxfp4_w_smem,
+                                specialize_pool_vec_aligned=self.mxfp4_pool_vec_aligned,
+                                aligned_tile_start=True,
                             )
                         carry_count += count
                         if cutlass.const_expr(self.tile_schedule == "cyclic"):
@@ -5355,6 +5824,12 @@ class DSAFusedIndexerKernel:
                                         self.vector_output_pairs,
                                         threads=self.radix_threads,
                                     )
+                            if cutlass.const_expr(self.self_reset):
+                                if last_departure:
+                                    cute.arch.sync_threads()
+                                    if tx == Int32(0):
+                                        threadfence()
+                                    cute.arch.sync_threads()
                         elif (seq_len > Int32(self.merge_threshold)) & (
                             coop_possible != Int32(0)
                         ):
@@ -5384,18 +5859,19 @@ class DSAFusedIndexerKernel:
                                 )
                             cute.arch.cp_async_wait_group(0)
                             wide_hist_addr = k_page_base_addr
-                            for hist_pass in cutlass.range_constexpr(
-                                1024 // self.radix_threads
-                            ):
-                                st_shared_v4_u32(
-                                    wide_hist_addr
-                                    + (tx + Int32(hist_pass * self.radix_threads))
-                                    * Int32(16),
-                                    Uint32(0),
-                                    Uint32(0),
-                                    Uint32(0),
-                                    Uint32(0),
-                                )
+                            if cutlass.const_expr(not self.mxfp4):
+                                for hist_pass in cutlass.range_constexpr(
+                                    1024 // self.radix_threads
+                                ):
+                                    st_shared_v4_u32(
+                                        wide_hist_addr
+                                        + (tx + Int32(hist_pass * self.radix_threads))
+                                        * Int32(16),
+                                        Uint32(0),
+                                        Uint32(0),
+                                        Uint32(0),
+                                        Uint32(0),
+                                    )
                             if tx < Int32(_RADIX):
                                 s_hist0[tx] = Int32(0)
                             cute.arch.sync_threads()
@@ -5691,10 +6167,20 @@ class DSAFusedIndexerKernel:
                                         Int32(512),
                                         False,
                                         merge_state,
-                                        _COOP_STATE_WORDS,
+                                        0 if self.self_reset else _COOP_STATE_WORDS,
                                         self.output_position_capacity,
                                         self.vector_output_pairs,
                                         threads=self.radix_threads,
+                                    )
+                                    if cutlass.const_expr(self.self_reset):
+                                        cute.arch.sync_threads()
+                                        _mxfp4_self_reset_row_state(
+                                            merge_state, group_id, tx
+                                        )
+                                elif cutlass.const_expr(self.mxfp4 and self.self_reset):
+                                    cute.arch.sync_threads()
+                                    _mxfp4_self_reset_row_state(
+                                        merge_state, group_id, tx
                                     )
                                 else:
                                     i = Int32(tx)
@@ -5813,8 +6299,13 @@ class DSAFusedIndexerKernel:
                                         False,
                                         merge_state,
                                         0
-                                        if self.mxfp4_serial_state_words == 2
-                                        and not self.coop_merge_possible
+                                        if (
+                                            (
+                                                self.mxfp4_serial_state_words == 2
+                                                and not self.coop_merge_possible
+                                            )
+                                            or self.self_reset
+                                        )
                                         else _COOP_STATE_WORDS,
                                         self.output_position_capacity,
                                         self.vector_output_pairs,
@@ -5824,9 +6315,27 @@ class DSAFusedIndexerKernel:
                                 # the group's counters so the next launch / graph replay starts clean.
                                 cute.arch.sync_warp()
                                 cute.arch.sync_threads()
-                                if tx == Int32(0):
-                                    merge_state[output_offset] = Int32(0)
-                                    merge_state[arrival_offset] = Int32(0)
+                                if cutlass.const_expr(
+                                    self.mxfp4
+                                    and self.self_reset
+                                    and (
+                                        self.coop_merge_possible
+                                        or self.mxfp4_serial_state_words != 2
+                                    )
+                                ):
+                                    _mxfp4_self_reset_row_state(
+                                        merge_state, group_id, tx
+                                    )
+                                else:
+                                    if tx == Int32(0):
+                                        merge_state[output_offset] = Int32(0)
+                                        merge_state[arrival_offset] = Int32(0)
+                                    if cutlass.const_expr(self.self_reset):
+                                        cute.arch.sync_threads()
+                                        if tx == Int32(0):
+                                            threadfence()
+                                        cute.arch.sync_threads()
+
             group_id += row_stride
             if group_id < num_rows:
                 if cutlass.const_expr(
@@ -5928,7 +6437,7 @@ def _launch_fused(kernel, cute_args, key_tensors, policy, *, launcher=None):
     )
     labels = tuple(name for name, _ in key_tensors) + ("policy",)
     compile_spec = KernelCompileSpec.from_key(
-        "attention.indexer.fused_indexer", 2, cache_key, labels=labels
+        "attention.indexer.fused_indexer", 3, cache_key, labels=labels
     )
     return b12x_launch(
         kernel,

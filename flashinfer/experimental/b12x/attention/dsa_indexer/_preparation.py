@@ -100,6 +100,12 @@ _MXFP4_OPERANDS = tuple(name for name in _OPERANDS if name != "q_fp8") + (
     "candidate_output_lengths",
 )
 
+_MXFP4_OPTIONAL_OPERANDS = (
+    "request_ids",
+    "query_start_loc",
+    "persistent_merge_state",
+)
+
 
 def _operand_names(caps):
     return _MXFP4_OPERANDS if caps.cache_format == "mxfp4" else _OPERANDS
@@ -122,19 +128,30 @@ def invocation_from_descriptors(
     if not hasattr(caps, "num_q_heads"):
         raise TypeError("invocation metadata requires dsa_indexer.Caps")
     normalized = {}
+    required = {"shape", "strides", "dtype", "alignment"}
     for name in _operand_names(caps):
         descriptor = operands.get(name)
         if descriptor is None:
             normalized[name] = None
             continue
         fields = FrozenMapping(descriptor)
-        required = {"shape", "strides", "dtype", "alignment"}
         if set(fields) != required:
             raise ValueError(f"DSA {name} ABI descriptor fields do not match schema")
         if name == "index_k_cache":
             # Physical pool size is a runtime bound, not a kernel specialization.
             fields = FrozenMapping({**dict(fields), "shape": (1, *fields["shape"][1:])})
         normalized[name] = fields
+    if caps.cache_format == "mxfp4":
+        for name in _MXFP4_OPTIONAL_OPERANDS:
+            descriptor = operands.get(name)
+            if descriptor is None:
+                continue
+            fields = FrozenMapping(descriptor)
+            if set(fields) != required:
+                raise ValueError(
+                    f"DSA {name} ABI descriptor fields do not match schema"
+                )
+            normalized[name] = fields
     return FrozenMapping(
         {
             "operands": FrozenMapping(normalized),
@@ -152,20 +169,28 @@ def invocation_from_descriptors(
 
 def invocation_from_tensors(caps, **tensors) -> FrozenMapping:
     """Describe all static native ABI properties from caller-owned tensors."""
-    return invocation_from_descriptors(
-        caps,
-        operands={
-            name: None
-            if (value := tensors.get(name)) is None
-            else {
-                "shape": tuple(int(v) for v in value.shape),
-                "strides": tuple(int(v) for v in value.stride()),
-                "dtype": str(value.dtype).removeprefix("torch."),
-                "alignment": _alignment(value),
-            }
-            for name in _operand_names(caps)
-        },
-    )
+    operands = {
+        name: None
+        if (value := tensors.get(name)) is None
+        else {
+            "shape": tuple(int(v) for v in value.shape),
+            "strides": tuple(int(v) for v in value.stride()),
+            "dtype": str(value.dtype).removeprefix("torch."),
+            "alignment": _alignment(value),
+        }
+        for name in _operand_names(caps)
+    }
+    if caps.cache_format == "mxfp4":
+        for name in _MXFP4_OPTIONAL_OPERANDS:
+            value = tensors.get(name)
+            if value is not None:
+                operands[name] = {
+                    "shape": tuple(int(v) for v in value.shape),
+                    "strides": tuple(int(v) for v in value.stride()),
+                    "dtype": str(value.dtype).removeprefix("torch."),
+                    "alignment": _alignment(value),
+                }
+    return invocation_from_descriptors(caps, operands=operands)
 
 
 def _fake(descriptor, device):

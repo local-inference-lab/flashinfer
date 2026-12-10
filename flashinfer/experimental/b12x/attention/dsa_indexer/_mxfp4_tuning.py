@@ -31,6 +31,7 @@ class FusedMXFP4Config:
     mxfp4_score_passes: int = 1
     mxfp4_coop_residency: int = 1
     mxfp4_compact_shared: bool = False
+    mxfp4_mq_q_tile: int = 0
 
     def __post_init__(self):
         if type(self.ctas_per_row) is not int or self.ctas_per_row <= 0:
@@ -61,6 +62,7 @@ class FusedMXFP4Config:
             ("mxfp4_merge_bits", (8, 16)),
             ("mxfp4_histogram_count_bits", (16, 32)),
             ("mxfp4_serial_state_words", (2, 8968)),
+            ("mxfp4_mq_q_tile", (0, 8, 9, 10, 11, 12, 13, 14)),
         ):
             if (
                 type(getattr(self, name)) is not int
@@ -184,16 +186,26 @@ def configuration_values(query, device, *, sms: int | None = None):
     width = query.max_candidates or query.max_page_table_width * query.page_size
     if sms is None:
         sms = effective_device_sms(query, device)
-    tiles = (width + 511) // 512
+    rows = max(int(query.max_q_rows), 1)
+    tiles = max(1, (width + 511) // 512)
+    carry4 = max(1, (tiles + 3) // 4)
+    carry8 = max(1, (tiles + 7) // 8)
+    if rows >= 64 and (not getattr(query, "candidate_topk_blocks", 0) or rows > 128):
+        # Cap carry-split CTAs at large row counts so prefill shapes (e.g. M=768)
+        # never explore 128/256/512 CTAs/row and blow up partial scratch VRAM,
+        # without capping layer20.index0 (q=128, k=1M, candidate_topk_blocks>0).
+        max_ctas = min(8, max(4 if rows <= 512 else 2, (2 * sms) // rows))
+        carry4 = min(carry4, max_ctas)
+        carry8 = min(carry8, max_ctas)
     return tuple(
         sorted(
             {
                 1,
-                max(1, min(tiles, sms // query.max_q_rows)),
-                max(1, min(tiles, 2 * sms // query.max_q_rows)),
-                (tiles + 3) // 4,
-                (tiles + 7) // 8,
-                default_ctas(query.max_q_rows, width, sms),
+                max(1, min(tiles, sms // rows)),
+                max(1, min(tiles, (2 * sms) // rows)),
+                carry4,
+                carry8,
+                default_ctas(rows, width, sms),
             }
         )
     )
@@ -232,6 +244,36 @@ def default_fused_config(query, device, *, ctas_per_row=None, sms: int | None = 
     )
 
 
+def _single_wave_prefill_q_tile(
+    rows: int, sms: int, *, heads: int = 32, width: int = 0
+) -> int:
+    """Pick the best prefill q_tile balancing SM wave utilization and K-page reuse."""
+    del width
+    if heads <= 32:
+        # Wave 32 SM120 lock: unlock q_tile=11 ONLY for 1-wave ctas=1 shapes
+        # (rows <= 11 * sms, e.g. rows=2048 -> grid=188, +6-8% faster).
+        # Keep rows > 11 * sms (e.g. r3072, r6144) on q_tile=9, ctas=1 to avoid
+        # ctas=2 merge overhead (+6.3 ms on 128K C=1 prefill).
+        max_q = 11 if (sms > 0 and rows <= 11 * sms) else 9
+    else:
+        max_q = 8
+    if sms > 0 and 4 * sms < rows <= max_q * sms:
+        for candidate in range(5, max_q + 1):
+            if (rows + candidate - 1) // candidate <= sms:
+                return candidate
+    if sms > 0 and max_q * sms < rows <= max_q * 2 * sms:
+        if heads <= 32:
+            g_max = (rows + max_q - 1) // max_q
+            if (11 * sms) // 4 <= g_max * 2 <= 3 * sms and g_max < (3 * sms) // 2:
+                return max_q
+        for candidate in range(5, max_q + 1):
+            if (rows + candidate - 1) // candidate <= 2 * sms:
+                return candidate
+    if sms > 0 and rows > max_q * 2 * sms and heads <= 32:
+        return max_q
+    return 8
+
+
 def multiquery_q_tile(
     rows: int,
     heads: int,
@@ -239,18 +281,39 @@ def multiquery_q_tile(
     width: int = 0,
     hierarchical: bool = False,
     sms: int = 0,
-    shared_pages: bool = False,
+    num_requests: int = 0,
+    request_aligned: bool = False,
 ) -> int:
     """Choose grouped-query tile width balancing K reuse and SM utilization."""
-    if hierarchical and rows < 16 and width < 131072:
-        return 2
-    if shared_pages and heads <= 32 and rows >= 1024 and sms >= 64:
-        groups4 = (rows + 3) // 4
-        groups8 = (rows + 7) // 8
-        waves4 = (groups4 + sms - 1) // sms
-        waves8 = (groups8 + sms - 1) // sms
-        if waves8 * 2 <= waves4:
-            return 8
+    if request_aligned and num_requests > 0 and rows <= num_requests * 6:
+        if num_requests == 1:
+            if rows <= 2:
+                return 2
+            if rows <= 4:
+                return 4
+            return min(6, rows)
+        return 2 if rows <= 2 else (4 if rows <= 4 else 6)
+    if num_requests == 1 and rows <= 8:
+        if rows <= 2:
+            return 2
+        if rows <= 4:
+            return 4
+        return rows
+    if hierarchical:
+        if rows < 16:
+            return 2 if rows <= 2 else 4
+        # Gate q_tile=8 on hierarchical multi-request packed verify (M=16..64
+        # with <6 queries/request) so C4..C16 aligns 1 request/group at q_tile=4.
+        if rows <= 64 and (
+            (rows < 48 and num_requests <= 0)
+            or (num_requests > 0 and rows // num_requests < 6)
+        ):
+            return 4
+        return _single_wave_prefill_q_tile(rows, sms, heads=heads, width=width)
+    if rows == 64 and num_requests > 0 and rows // num_requests < 6:
+        return 4
+    if rows >= 64:
+        return _single_wave_prefill_q_tile(rows, sms, heads=heads, width=width)
     return 4
 
 
@@ -261,41 +324,48 @@ def multiquery_ctas(
     q_tile: int,
     *,
     hierarchical: bool = False,
+    num_groups: int | None = None,
 ) -> int:
     """Choose K-split CTA count per query group for 1024-thread multi-query scoring."""
-    groups = (rows + q_tile - 1) // q_tile
+    groups = (
+        int(num_groups)
+        if num_groups is not None and num_groups > 0
+        else (rows + q_tile - 1) // q_tile
+    )
     tiles512 = max(1, (width + 511) // 512)
     wave = max(1, sms // max(1, groups))
-    if groups <= 4:
-        if sms >= 64:
-            cap = 96 if width >= 98304 else 64
-            ctas = min(tiles512, min(wave, cap))
-            if ctas > 32:
-                # Only split beyond 32 partitions when per-CTA scoring depth
-                # strictly drops while keeping at least two 512-key tiles/CTA.
-                ctas = max(32, min(ctas, tiles512 // 2))
-                depth = (tiles512 + ctas - 1) // ctas
-                ctas = (tiles512 + depth - 1) // depth
-            return max(1, ctas)
-        cap = (48 if width >= 131072 else 32) if hierarchical else 32
-        return max(1, min(tiles512, min(wave, cap)))
-    if not hierarchical and groups * 2 >= sms and width <= 2048:
+    if hierarchical:
+        if groups <= 4:
+            if sms >= 128:
+                cap = min(wave, sms if width >= 98304 else 128)
+            elif sms >= 64:
+                cap = min(wave, 96 if width >= 98304 else 64)
+            else:
+                cap = min(wave, 48 if width >= 131072 else 32)
+            return max(1, min(tiles512, cap))
+        if groups > sms and groups < (3 * sms) // 2 and width > 2048 and tiles512 >= 2:
+            return 2
+        return max(1, min(tiles512, wave))
+    if groups * 2 >= sms and width <= 2048:
         return 1
-    if sms >= 64 and q_tile <= 4 and wave == 1 and tiles512 >= 64:
-        w1 = (groups + sms - 1) // sms
-        base_work = w1 * tiles512
-        best_c = 1
-        best_cost = base_work
-        for c, penalty, min_keep_pct in ((2, 7, 90), (3, 11, 86)):
-            wc = (groups * c + sms - 1) // sms
-            work = wc * ((tiles512 + c - 1) // c)
-            if work * 100 <= base_work * min_keep_pct:
-                cost = work + penalty * w1
-                if cost < best_cost:
-                    best_cost = cost
-                    best_c = c
-        return best_c
-    return max(1, min(tiles512, wave))
+    # Full or near-full 1-wave ([0.75*sms, sms]) or 2-wave ([1.5*sms, 2*sms]):
+    # keep ctas=1 to eliminate merge_kernel overhead and extra wave tail.
+    if (groups >= (3 * sms) // 4 and groups <= sms) or (
+        groups >= (3 * sms) // 2 and groups <= 2 * sms
+    ):
+        return 1
+    if groups > sms // 2 and groups < sms * 2 and tiles512 >= 2:
+        return 2
+    if groups <= 4:
+        if sms >= 128:
+            cap = min(wave, sms if width >= 98304 else 128)
+        elif sms >= 64:
+            cap = min(wave, 96 if width >= 98304 else 64)
+        else:
+            cap = 32
+    else:
+        cap = wave
+    return max(1, min(tiles512, min(wave, cap)))
 
 
 def small_output_config(

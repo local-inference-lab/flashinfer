@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+import os
 from types import MappingProxyType, SimpleNamespace
 
 import cutlass.cute as cute
@@ -20,6 +21,7 @@ from b12x._lib.program_cache import program_cache
 from b12x._lib.scratch import scratch_buffer_spec, scratch_tensor
 from b12x._lib.scratch_layout import align_up
 from b12x._lib.utils.device import current_cuda_stream
+from b12x._lib.utils.pdl import sm120_consumer_pdl_enabled
 from b12x._lib.utils.pointers import make_ptr
 from b12x.preparation import FrozenMapping
 
@@ -44,13 +46,80 @@ class FusedMXFP4Layout:
     def shapes_and_dtypes(self):
         return tuple((spec.shape, spec.dtype) for spec in self.scratch_specs())
 
-    def bind(self, *, scratch, score_width=None, **kwargs):
+    def merge_state_numel(self) -> int:
+        """Return required int32 element count for ``merge_state``, or 0 if unused."""
+        for name, shape, _dtype, _offset, _size in self.views:
+            if name == "merge_state":
+                numel = 1
+                for dim in shape:
+                    numel *= int(dim)
+                return numel
+        return 0
+
+    def bind(
+        self,
+        *,
+        scratch,
+        score_width=None,
+        persistent_merge_state: torch.Tensor | None = None,
+        self_reset: bool | None = None,
+        **kwargs,
+    ):
         storage = scratch_tensor(scratch, self.scratch_specs(), owner="fused MXFP4")
         adjustment = 0 if hasattr(storage, "fake_mode") else (-storage.data_ptr()) % 256
         views = {
             name: storage.narrow(0, offset + adjustment, size).view(dtype).view(shape)
             for name, shape, dtype, offset, size in self.views
         }
+        if "merge_state" in views:
+            if persistent_merge_state is not None:
+                expected = views["merge_state"]
+                if not isinstance(persistent_merge_state, torch.Tensor):
+                    raise TypeError("persistent_merge_state must be a torch.Tensor")
+                if persistent_merge_state.dtype != expected.dtype:
+                    raise TypeError(
+                        f"persistent_merge_state must have dtype {expected.dtype}, "
+                        f"got {persistent_merge_state.dtype}"
+                    )
+                if not persistent_merge_state.is_contiguous():
+                    raise ValueError("persistent_merge_state must be contiguous")
+                if persistent_merge_state.device != expected.device:
+                    raise ValueError(
+                        f"persistent_merge_state must be on {expected.device}, "
+                        f"got {persistent_merge_state.device}"
+                    )
+                if persistent_merge_state.numel() < expected.numel():
+                    raise ValueError(
+                        f"persistent_merge_state too small: need >= {expected.numel()} "
+                        f"int32 elements, got {persistent_merge_state.numel()}"
+                    )
+                if (
+                    not hasattr(persistent_merge_state, "fake_mode")
+                    and persistent_merge_state.data_ptr() % 16 != 0
+                ):
+                    raise ValueError(
+                        "persistent_merge_state requires 16-byte alignment"
+                    )
+                # Bind directly to caller-owned persistent buffer (outside ScratchArena);
+                # assumed pre-zeroed once at load/allocation so NO FillFunctor is captured.
+                views["merge_state"] = (
+                    persistent_merge_state.view(-1)
+                    .narrow(0, 0, expected.numel())
+                    .view(expected.shape)
+                )
+            elif not hasattr(storage, "fake_mode"):
+                from .fused_indexer import dsa_fused_self_reset_enabled
+
+                use_self_reset = (
+                    dsa_fused_self_reset_enabled()
+                    if self_reset is None
+                    else bool(self_reset)
+                )
+                if use_self_reset:
+                    # Zero-initialize merge_state only when self-resetting is enabled
+                    # without a persistent_merge_state buffer (never double-zero when
+                    # _FusedStateReset is active!).
+                    views["merge_state"].zero_()
         width = (
             self.caps.max_candidates
             or self.caps.max_page_table_width * self.caps.page_size
@@ -77,14 +146,23 @@ class FusedMXFP4Runtime:
 
 def resolve_fused_mxfp4_kwargs(query, config, device, *, sms: int | None = None):
     """Map the typed configuration to concrete kernel constructor choices."""
-    from .fused_indexer import KV_LAYOUT_PAGED
+    from .fused_indexer import (
+        KV_LAYOUT_PAGED,
+        dsa_fused_self_reset_enabled,
+    )
 
     fused = config.mxfp4
+    has_persistent_merge_state = (getattr(query, "operands", None) or {}).get(
+        "persistent_merge_state"
+    ) is not None
+    self_reset = has_persistent_merge_state
     width = query.max_candidates or query.max_page_table_width * query.page_size
     if sms is None:
         sms = effective_device_sms(query, device)
     serial = resolve_mxfp4_serial_merge(query, config, sms)
-    return dict(
+    from .mxfp4 import dsa_cand_fast_lookup_enabled
+
+    kwargs = dict(
         num_heads_static=query.num_q_heads,
         topk=512,
         kv_layout=KV_LAYOUT_PAGED,
@@ -101,7 +179,8 @@ def resolve_fused_mxfp4_kwargs(query, config, device, *, sms: int | None = None)
         grid_layout=fused.grid_layout,
         ordered_output=fused.ordered_output,
         output_position_capacity=query.max_page_table_width * query.page_size,
-        state_reset_pdl=fused.state_reset_pdl,
+        state_reset_pdl=bool(fused.state_reset_pdl) and not self_reset,
+        self_reset=self_reset,
         vector_output_pairs=fused.vector_output_pairs,
         mxfp4_warp_weights=fused.mxfp4_warp_weights,
         mxfp4_aligned_q=fused.mxfp4_aligned_q,
@@ -119,7 +198,12 @@ def resolve_fused_mxfp4_kwargs(query, config, device, *, sms: int | None = None)
         mxfp4_score_passes=fused.mxfp4_score_passes,
         mxfp4_coop_residency=fused.mxfp4_coop_residency,
         mxfp4_compact_shared=fused.mxfp4_compact_shared,
+        mxfp4_pool_vec_aligned=_query_pool_vec_aligned(query),
+        mxfp4_cand_fast_lookup=bool(
+            query.max_candidates and dsa_cand_fast_lookup_enabled()
+        ),
     )
+    return kwargs
 
 
 def _kernel(query, config, device, *, sms: int | None = None):
@@ -128,6 +212,10 @@ def _kernel(query, config, device, *, sms: int | None = None):
     return DSAFusedIndexerKernel(
         **resolve_fused_mxfp4_kwargs(query, config, device, sms=sms)
     )
+
+
+_MAX_MQ_HIER_BLOCKS = 131072
+_MAX_MQ_HIER_BLOCK_ELEMENTS = 67108864  # <= 128 MiB uint16 block-max buffer
 
 
 def _single_row_page_table(query) -> bool:
@@ -142,21 +230,63 @@ def _single_row_page_table(query) -> bool:
 
 
 def _explicit_request_page_table(query) -> bool:
+    if (
+        query.operands.get("request_ids") is not None
+        or query.operands.get("query_start_loc") is not None
+    ):
+        return True
     pt = query.operands.get("page_table")
     if pt is None or _single_row_page_table(query):
         return False
     pt_rows = int(pt["shape"][0])
-    return pt_rows not in (1, query.max_q_rows)
+    return pt_rows != query.max_q_rows
 
 
-def _shared_request_page_table(query) -> bool:
-    pt = query.operands.get("page_table")
-    if pt is None:
+def _query_num_requests(query) -> int:
+    operands = getattr(query, "operands", None) or {}
+    qsl = operands.get("query_start_loc")
+    if qsl is not None:
+        return max(0, int(qsl["shape"][0]) - 1)
+    pt = operands.get("page_table")
+    if pt is not None:
+        pt_rows = int(pt["shape"][0])
+        pt_strides = pt.get("strides")
+        if pt_rows == 1 or (pt_strides is not None and int(pt_strides[0]) == 0):
+            return 1
+        if pt_rows != query.max_q_rows:
+            return pt_rows
+    return 0
+
+
+def _query_request_aligned(query) -> bool:
+    operands = getattr(query, "operands", None) or {}
+    qsl = operands.get("query_start_loc")
+    if qsl is None:
         return False
-    if _single_row_page_table(query):
-        return query.max_q_rows >= 8
-    pt_rows = int(pt["shape"][0])
-    return 0 < pt_rows * 8 <= query.max_q_rows
+    num_requests = max(0, int(qsl["shape"][0]) - 1)
+    return num_requests > 0 and query.max_q_rows <= num_requests * 6
+
+
+def _query_shared_page_table_compile_eligible(query) -> bool:
+    """Return True when page_table is guaranteed single-row (stride=0) and request_mode != 1."""
+    operands = getattr(query, "operands", None) or {}
+    return _single_row_page_table(query) and operands.get("request_ids") is None
+
+
+def _query_pool_vec_aligned(query) -> bool:
+    """Return True when index_k_cache base pointer and page stride are 16-byte aligned."""
+    if (query.page_size * 68) % 16 != 0:
+        return False
+    operands = getattr(query, "operands", None) or {}
+    k_op = operands.get("index_k_cache")
+    if k_op is None:
+        return False
+    if int(k_op.get("alignment", 0)) < 16:
+        return False
+    strides = k_op.get("strides")
+    if strides is not None and len(strides) > 0 and int(strides[0]) % 16 != 0:
+        return False
+    return True
 
 
 def _multiquery_dense_spec(query, config, device, *, sms: int | None = None):
@@ -184,22 +314,32 @@ def _multiquery_dense_spec(query, config, device, *, sms: int | None = None):
     if sms is None:
         sms = effective_device_sms(query, device)
     default_cfg = default_fused_config(
-        query,
-        device,
-        ctas_per_row=fused.ctas_per_row,
-        sms=sms,
+        query, device, ctas_per_row=fused.ctas_per_row, sms=sms
     )
-    if fused != default_cfg:
+    if replace(fused, mxfp4_mq_q_tile=0) != default_cfg:
         return None
-    q_tile = multiquery_q_tile(
-        query.max_q_rows,
-        query.num_q_heads,
-        width=width,
-        sms=sms,
-        shared_pages=_shared_request_page_table(query),
+    num_requests = _query_num_requests(query)
+    req_aligned = _query_request_aligned(query)
+    q_tile = (
+        int(fused.mxfp4_mq_q_tile)
+        if fused.mxfp4_mq_q_tile != 0
+        else multiquery_q_tile(
+            query.max_q_rows,
+            query.num_q_heads,
+            width=width,
+            sms=sms,
+            num_requests=num_requests,
+            request_aligned=req_aligned,
+        )
     )
     if fused.ctas_per_row == default_ctas(query.max_q_rows, width, sms):
-        ctas = multiquery_ctas(query.max_q_rows, width, sms, q_tile)
+        ctas = multiquery_ctas(
+            query.max_q_rows,
+            width,
+            sms,
+            q_tile,
+            num_groups=num_requests if req_aligned and q_tile <= 6 else None,
+        )
     else:
         ctas = max(1, min((width + 255) // 256, fused.ctas_per_row))
     return (q_tile, ctas)
@@ -209,27 +349,41 @@ def _multiquery_hierarchical_spec(query, config, device, *, sms: int | None = No
     """Return ``(q_tile, ctas, max_blocks)`` for direct multi-query Layer-20 path."""
     if not query.candidate_topk_blocks or query.max_q_rows < 2:
         return None
-    if query.max_q_rows < 16 and _single_row_page_table(query):
+    if (
+        query.max_q_rows < 16
+        and _single_row_page_table(query)
+        and not _explicit_request_page_table(query)
+    ):
         return None
     width = query.max_page_table_width * query.page_size
     max_blocks = max(1, (width + 7) // 8)
-    # Keep direct uint16 block-max buffer bounded (<= 256K context / 32768 blocks);
-    # larger capacities use the bounded streaming HierarchicalFusedMXFP4 fallback.
-    if max_blocks > 32768:
+    # Keep direct uint16 block-max buffer bounded (<= 1M context / 131072 blocks
+    # and <= 128 MiB total uint16 scratch); larger capacities fall back to the
+    # bounded streaming HierarchicalFusedMXFP4 path.
+    if max_blocks > _MAX_MQ_HIER_BLOCKS or (
+        query.max_q_rows * max_blocks > _MAX_MQ_HIER_BLOCK_ELEMENTS
+    ):
         return None
     from ._mxfp4_tuning import default_ctas, multiquery_ctas, multiquery_q_tile
 
     if sms is None:
         sms = effective_device_sms(query, device)
-    q_tile = multiquery_q_tile(
-        query.max_q_rows,
-        query.num_q_heads,
-        width=width,
-        hierarchical=True,
-        sms=sms,
-        shared_pages=_shared_request_page_table(query),
-    )
+    num_requests = _query_num_requests(query)
+    req_aligned = _query_request_aligned(query)
     fused = config.mxfp4
+    q_tile = (
+        int(fused.mxfp4_mq_q_tile)
+        if fused.mxfp4_mq_q_tile != 0
+        else multiquery_q_tile(
+            query.max_q_rows,
+            query.num_q_heads,
+            width=width,
+            hierarchical=True,
+            sms=sms,
+            num_requests=num_requests,
+            request_aligned=req_aligned,
+        )
+    )
     if fused.ctas_per_row == default_ctas(query.max_q_rows, width, sms):
         ctas = multiquery_ctas(
             query.max_q_rows,
@@ -237,10 +391,91 @@ def _multiquery_hierarchical_spec(query, config, device, *, sms: int | None = No
             sms,
             q_tile,
             hierarchical=True,
+            num_groups=num_requests if req_aligned and q_tile <= 6 else None,
         )
     else:
         ctas = max(1, min((width + 255) // 256, fused.ctas_per_row))
     return (q_tile, ctas, max_blocks)
+
+
+def _multiquery_dispatch_plan(
+    query,
+    device,
+    q_tile: int,
+    base_ctas: int,
+    *,
+    hierarchical: bool,
+    sms: int | None = None,
+) -> tuple[int, bool, int, int]:
+    """Return ``(eff_ctas_alloc, weighted_split, launch_ctas, p1_splits)`` for Wave 26 DSA."""
+    from .hierarchical_fused import (
+        dsa_hier_merge_p1_splits,
+        dsa_hier_merge_p1_splits_m8,
+        dsa_hier_merge_split2_enabled,
+    )
+    from .mxfp4 import (
+        _DSA_INDEXER_SMALL_GROUP_EFF_CTA_CAP,
+        _DSA_INDEXER_SMALL_GROUP_LONG_CTX_CTA_CAP,
+        _DSA_INDEXER_SMALL_GROUP_LONG_CTX_MIN_EXTENT,
+        dsa_indexer_min_keys_per_cta,
+        dsa_small_group_long_ctx_uncap_enabled,
+        multiquery_merge_splits,
+        weighted_multiquery_grid,
+    )
+
+    if sms is None:
+        sms = effective_device_sms(query, device)
+    width = query.max_page_table_width * query.page_size
+    num_requests = _query_num_requests(query)
+    req_aligned = _query_request_aligned(query)
+    weighted_split = False
+    eff_ctas = int(base_ctas)
+    launch_ctas = 0
+    if req_aligned and q_tile <= 6 and num_requests >= 2:
+        weighted_split, eff_ctas, launch_ctas = weighted_multiquery_grid(
+            query.max_q_rows,
+            width,
+            sms,
+            q_tile,
+            num_requests,
+            base_ctas,
+        )
+    if not hierarchical:
+        merge_splits = multiquery_merge_splits(query.max_q_rows, eff_ctas, sms)
+        return eff_ctas, weighted_split, launch_ctas, merge_splits
+    p1_splits = 1
+    if hierarchical:
+        num_groups = (
+            num_requests
+            if (req_aligned and q_tile <= 6 and num_requests > 0)
+            else (query.max_q_rows + q_tile - 1) // q_tile
+        )
+        req_p1 = (
+            dsa_hier_merge_p1_splits_m8()
+            if query.max_q_rows <= 8
+            else dsa_hier_merge_p1_splits()
+        )
+        if (
+            num_groups <= 2
+            and query.max_q_rows <= 8
+            and dsa_hier_merge_split2_enabled()
+            and req_p1 > 1
+        ):
+            if (not weighted_split) and dsa_indexer_min_keys_per_cta() < 2048:
+                small_cap = (
+                    _DSA_INDEXER_SMALL_GROUP_LONG_CTX_CTA_CAP
+                    if (
+                        dsa_small_group_long_ctx_uncap_enabled()
+                        and width >= _DSA_INDEXER_SMALL_GROUP_LONG_CTX_MIN_EXTENT
+                    )
+                    else _DSA_INDEXER_SMALL_GROUP_EFF_CTA_CAP
+                )
+                eff_ctas = min(eff_ctas, small_cap)
+            if eff_ctas >= 128:
+                p1_splits = req_p1
+            elif eff_ctas >= 16:
+                p1_splits = dsa_hier_merge_p1_splits()
+    return eff_ctas, weighted_split, launch_ctas, p1_splits
 
 
 def workspace_layout(
@@ -266,11 +501,14 @@ def workspace_layout(
         if mq_hier is not None:
             from .hierarchical_fused import multiquery_hierarchical_scratch_shapes
 
-            _, ctas, max_blocks = mq_hier
+            q_tile, ctas, max_blocks = mq_hier
+            eff_ctas, _, _, p1_splits = _multiquery_dispatch_plan(
+                query, device, q_tile, ctas, hierarchical=True, sms=sms
+            )
             shapes = {
                 name: (shape, dtype)
                 for name, (dtype, shape) in multiquery_hierarchical_scratch_shapes(
-                    rows, ctas, max_blocks
+                    rows, eff_ctas, max_blocks, p1_splits=p1_splits
                 ).items()
             }
         else:
@@ -289,24 +527,23 @@ def workspace_layout(
             else multiquery_dense
         )
         if mq_dense is not None:
-            from .mxfp4 import (
-                multiquery_merge_splits as resolve_multiquery_merge_splits,
-                multiquery_scratch_shapes,
-            )
+            from .mxfp4 import multiquery_scratch_shapes
 
-            _, ctas = mq_dense
-            resolved_sms = (
-                effective_device_sms(query, device) if sms is None else int(sms)
+            q_tile, ctas = mq_dense
+            eff_ctas, _, _, resolved_merge_splits = _multiquery_dispatch_plan(
+                query, device, q_tile, ctas, hierarchical=False, sms=sms
             )
             merge_splits = (
-                resolve_multiquery_merge_splits(query.max_q_rows, ctas, resolved_sms)
+                resolved_merge_splits
                 if multiquery_merge_splits is _UNSET
                 else int(multiquery_merge_splits)
             )
             shapes = {
                 name: (shape, dtype)
                 for name, (dtype, shape) in multiquery_scratch_shapes(
-                    rows, ctas, merge_splits=merge_splits
+                    rows,
+                    eff_ctas,
+                    merge_splits=merge_splits,
                 ).items()
             }
         else:
@@ -465,6 +702,7 @@ class FusedMXFP4Programs:
     quantize: object
     write: object
     facts: FrozenMapping
+    quantize_rope: object = None
 
     @property
     def __b12x_dependencies__(self):
@@ -478,6 +716,7 @@ class FusedMXFP4Programs:
                 self.sort,
                 self.quantize,
                 self.write,
+                self.quantize_rope,
             )
             if p is not None
         )
@@ -622,17 +861,67 @@ def _multiquery_hierarchical_arguments(values, views, width, ctas):
     return local, merge_expand
 
 
-def _compile_multiquery_dense(query, q_tile, ctas, facts, *, merge_splits: int = 1):
-    from .mxfp4 import MultiQueryFusedMXFP4, dsa_hier_prefilter_enabled
+def _compile_multiquery_dense(
+    query,
+    q_tile,
+    ctas,
+    facts,
+    *,
+    use_pdl: bool = False,
+    weighted_split: bool = False,
+    launch_ctas: int = 0,
+    merge_splits: int = 1,
+    specialize_shared_page_table: bool = False,
+    specialize_pool_vec_aligned: bool = False,
+    hoist_qs_scales: bool = True,
+):
+    from .mxfp4 import (
+        MultiQueryFusedMXFP4,
+        dsa_hier_prefilter_enabled,
+        dsa_indexer_min_keys_per_cta,
+        dsa_mq_exact_nwave_enabled,
+        dsa_mq_nat_align_enabled,
+        dsa_mq_pack4b_enabled,
+        dsa_small_group_long_ctx_uncap_enabled,
+    )
 
+    min_keys_per_cta = dsa_indexer_min_keys_per_cta()
     prefilter = dsa_hier_prefilter_enabled()
+    long_ctx_uncap = dsa_small_group_long_ctx_uncap_enabled()
+    eff_sms = int(facts.get("effective_sms", 0) or 0)
+    # Wave 32-3B: For q_tile >= 10 (heads <= 32), prefer pack4b (carry_cap=1664
+    # at q_tile=11, 2-tile BAR.SYNC skip, 1x STS.32) whenever max_cta_span <= 65536
+    # (up to 256K raw context at ctas=2), and fall back cleanly to carry5b
+    # (24-bit carry, carry_cap=1328) beyond 256K where pack4b would overflow.
+    pack4b_kw: dict[str, bool] = {}
+    if (
+        dsa_mq_exact_nwave_enabled()
+        and int(q_tile) >= 10
+        and int(query.num_q_heads) <= 32
+        and dsa_mq_pack4b_enabled()
+    ):
+        width = int(query.max_page_table_width) * int(query.page_size)
+        total_tiles16 = (width + 15) // 16
+        max_cta_span = ((total_tiles16 + int(ctas) - 1) // int(ctas)) * 16
+        if max_cta_span <= 65536:
+            pack4b_kw = {"pack4b": True, "carry5b": False}
     obj = MultiQueryFusedMXFP4(
         query.num_q_heads,
         query.page_size,
         ctas,
         q_tile,
+        use_pdl=use_pdl,
+        min_keys_per_cta=min_keys_per_cta,
         prefilter=prefilter,
+        weighted_split=weighted_split,
+        launch_ctas=launch_ctas,
         merge_splits=merge_splits,
+        specialize_shared_page_table=specialize_shared_page_table,
+        specialize_pool_vec_aligned=specialize_pool_vec_aligned,
+        hoist_qs_scales=hoist_qs_scales,
+        long_ctx_uncap=long_ctx_uncap,
+        **pack4b_kw,
+        **({"sm_count": eff_sms} if eff_sms > 0 else {}),
     )
     dtypes = (
         Uint8,
@@ -650,12 +939,53 @@ def _compile_multiquery_dense(query, q_tile, ctas, facts, *, merge_splits: int =
         Int32,
         Int32,
     )
+    use_nat_align = bool(int(q_tile) >= 8 and dsa_mq_nat_align_enabled())
+    align_by_dtype = {Int32: 4, Float32: 4, Uint16: 2, BFloat16: 2, Uint8: 1}
     pointers = tuple(
-        make_ptr(d, 256, cute.AddressSpace.gmem, assumed_align=1) for d in dtypes
+        make_ptr(
+            d,
+            256,
+            cute.AddressSpace.gmem,
+            assumed_align=align_by_dtype[d] if use_nat_align else 1,
+        )
+        for d in dtypes
     )
-    base_key = (query.num_q_heads, query.page_size, ctas, q_tile)
-    local_spec_key = (*base_key, int(obj.merge_splits_active))
-    merge_spec_key = (*base_key, bool(prefilter), int(obj.merge_splits_active))
+    base_key = (query.num_q_heads, query.page_size, ctas, q_tile, bool(use_pdl))
+    local_spec_key = (
+        *base_key,
+        int(min_keys_per_cta),
+        bool(obj.weighted_split),
+        int(obj.launch_ctas),
+        int(obj.merge_splits_active),
+        bool(obj.specialize_shared_page_table),
+        bool(obj.specialize_pool_vec_aligned),
+        bool(obj.hoist_qs_scales),
+        bool(obj.long_ctx_uncap),
+        *(("pack4b",) if obj.pack4b else ()),
+        *(("cut_f32",) if obj.cut_f32 else ()),
+        *(("carry5b",) if obj.carry5b else ()),
+        *(
+            ("exact_2wave", int(obj.sm_count))
+            if (obj.exact_2wave or obj.exact_nwave)
+            else ()
+        ),
+        *(("exact_nwave",) if obj.exact_nwave else ()),
+        *(("reverse_scan",) if obj.reverse_scan else ()),
+        *(("kload_opt",) if obj.k_prefetch else ()),
+        *(("kload_batch",) if obj.kload_batch else ()),
+        *(("const_evict_false",) if obj.const_evict_false else ()),
+        *(("nat_align",) if use_nat_align else ()),
+        *(("fast_index",) if obj.fast_index else ()),
+        *(("prune_dead_b2",) if obj.prune_dead_batch2 else ()),
+        *(("decode_port_w309",) if obj.decode_port_w309 else ()),
+    )
+    merge_spec_key = (
+        *base_key,
+        bool(prefilter),
+        int(obj.merge_splits_active),
+        *(("nat_align",) if use_nat_align else ()),
+        *(("fast_merge2",) if obj.fast_merge2 else ()),
+    )
     local = b12x_compile(
         obj.local,
         *pointers,
@@ -669,7 +999,7 @@ def _compile_multiquery_dense(query, q_tile, ctas, facts, *, merge_splits: int =
         Int32(1),
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
-            "attention.indexer.mxfp4_multiquery_local", 8, local_spec_key
+            "attention.indexer.mxfp4_multiquery_local", 22, local_spec_key
         ),
     )
     merge = None
@@ -680,23 +1010,57 @@ def _compile_multiquery_dense(query, q_tile, ctas, facts, *, merge_splits: int =
             Int32(query.max_q_rows),
             current_cuda_stream(),
             compile_spec=KernelCompileSpec.from_key(
-                "attention.indexer.mxfp4_multiquery_merge", 6, merge_spec_key
+                "attention.indexer.mxfp4_multiquery_merge", 14, merge_spec_key
             ),
         )
     return local, merge
 
 
-def _compile_multiquery_hierarchical(query, q_tile, ctas, facts):
-    from .hierarchical_fused import MultiQueryHierarchicalMXFP4
-    from .mxfp4 import dsa_hier_prefilter_enabled
+def _compile_multiquery_hierarchical(
+    query,
+    q_tile,
+    ctas,
+    facts,
+    *,
+    use_pdl: bool = False,
+    weighted_split: bool = False,
+    launch_ctas: int = 0,
+    p1_splits: int = 1,
+    specialize_pool_vec_aligned: bool = False,
+    hoist_qs_scales: bool = True,
+):
+    from .hierarchical_fused import (
+        MultiQueryHierarchicalMXFP4,
+        dsa_hier_merge_ballot_emit_enabled,
+        dsa_hier_merge_split2_enabled,
+        dsa_hier_prefilter_enabled,
+    )
+    from .mxfp4 import (
+        dsa_indexer_min_keys_per_cta,
+        dsa_small_group_long_ctx_uncap_enabled,
+    )
 
+    min_keys_per_cta = dsa_indexer_min_keys_per_cta()
+    split2 = dsa_hier_merge_split2_enabled()
+    ballot_emit = dsa_hier_merge_ballot_emit_enabled()
     prefilter = dsa_hier_prefilter_enabled()
+    long_ctx_uncap = dsa_small_group_long_ctx_uncap_enabled()
     obj = MultiQueryHierarchicalMXFP4(
         query.num_q_heads,
         query.page_size,
         ctas,
         q_tile,
+        use_pdl=use_pdl,
+        min_keys_per_cta=min_keys_per_cta,
+        split2=split2,
+        ballot_emit=ballot_emit,
         prefilter=prefilter,
+        weighted_split=weighted_split,
+        launch_ctas=launch_ctas,
+        p1_splits=p1_splits,
+        long_ctx_uncap=long_ctx_uncap,
+        specialize_pool_vec_aligned=specialize_pool_vec_aligned,
+        hoist_qs_scales=hoist_qs_scales,
     )
     dtypes = (
         Uint8,
@@ -718,8 +1082,26 @@ def _compile_multiquery_hierarchical(query, q_tile, ctas, facts):
     pointers = tuple(
         make_ptr(d, 256, cute.AddressSpace.gmem, assumed_align=1) for d in dtypes
     )
-    spec_key = (query.num_q_heads, query.page_size, ctas, q_tile)
-    merge_spec_key = (*spec_key, bool(prefilter))
+    base_key = (query.num_q_heads, query.page_size, ctas, q_tile, bool(use_pdl))
+    local_spec_key = (
+        *base_key,
+        int(min_keys_per_cta),
+        bool(obj.weighted_split),
+        int(obj.launch_ctas),
+        int(obj.p1_splits_active),
+        bool(obj.long_ctx_uncap),
+        bool(obj.specialize_pool_vec_aligned),
+        bool(obj.hoist_qs_scales),
+        *(("hier_port_w309",) if obj.hier_port_w309 else ()),
+        *(("cut_f32",) if obj.cut_f32 else ()),
+    )
+    merge_spec_key = (
+        *base_key,
+        bool(split2),
+        bool(ballot_emit),
+        bool(prefilter),
+        ("w26_p1", int(obj.p1_splits_active)),
+    )
     local = b12x_compile(
         obj.local,
         *pointers,
@@ -734,7 +1116,7 @@ def _compile_multiquery_hierarchical(query, q_tile, ctas, facts):
         Int32(1),
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
-            "attention.indexer.mxfp4_mq_hier_local", 7, spec_key
+            "attention.indexer.mxfp4_mq_hier_local", 20, local_spec_key
         ),
     )
     merge_expand = b12x_compile(
@@ -747,7 +1129,7 @@ def _compile_multiquery_hierarchical(query, q_tile, ctas, facts):
         Int64(1),
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
-            "attention.indexer.mxfp4_mq_hier_merge_expand", 6, merge_spec_key
+            "attention.indexer.mxfp4_mq_hier_merge_expand", 11, merge_spec_key
         ),
     )
     return local, merge_expand
@@ -793,7 +1175,7 @@ def _compile_hierarchical(query, config, facts):
         obj.local,
         *args,
         compile_spec=KernelCompileSpec.from_key(
-            "attention.indexer.mxfp4_hierarchical_local", 4, (facts.to_dict(),)
+            "attention.indexer.mxfp4_hierarchical_local", 5, (facts.to_dict(),)
         ),
     )
     merge = None
@@ -811,12 +1193,19 @@ def _compile_hierarchical(query, config, facts):
 
 
 def _fused_mxfp4_env_key(query_payload, config_payload, ordinal):
+    del query_payload, config_payload
     from .mxfp4 import dsa_hier_prefilter_enabled, dsa_mq_merge_split_enabled
 
-    return (
+    key = (
         dsa_hier_prefilter_enabled(),
         dsa_mq_merge_split_enabled(),
     )
+    if "B12X_DSA_INDEXER_PDL" in os.environ:
+        return (
+            *key,
+            sm120_consumer_pdl_enabled(ordinal, env_var="B12X_DSA_INDEXER_PDL"),
+        )
+    return key
 
 
 @program_cache(scope="preparation", context_key=_fused_mxfp4_env_key)
@@ -825,8 +1214,18 @@ def compile_fused_mxfp4(query_payload, config_payload, ordinal):
     from torch._subclasses.fake_tensor import FakeTensorMode
     from b12x.preparation.device import detect_device
     from ._tuning import DsaIndexerConfig, DsaIndexerQuery
-    from .mxfp4 import _compile, _FusedStateReset
-    from .fused_indexer import _COOP_STATE_WORDS, _FUSED_COARSE1, _FUSED_STATE_ARRIVAL
+    from .mxfp4 import (
+        _compile,
+        _FusedStateReset,
+        dsa_mq_hoist_qs_enabled,
+        dsa_mq_specialize_enabled,
+    )
+    from .fused_indexer import (
+        _COOP_STATE_WORDS,
+        _FUSED_COARSE1,
+        _FUSED_STATE_ARRIVAL,
+        dsa_fused_indexer_compact_smem_enabled,
+    )
 
     query = DsaIndexerQuery(**dict(query_payload))
     config = DsaIndexerConfig.from_config(FrozenMapping(config_payload))
@@ -839,43 +1238,82 @@ def compile_fused_mxfp4(query_payload, config_payload, ordinal):
         page_size=query.page_size,
         candidate_topk_blocks=query.candidate_topk_blocks,
     )
-    from .mxfp4 import multiquery_merge_splits
-
     eff_sms = effective_device_sms(query, detected)
     kwargs = resolve_fused_mxfp4_kwargs(query, config, detected, sms=eff_sms)
     mq_dense = _multiquery_dense_spec(query, config, detected, sms=eff_sms)
     mq_hier = _multiquery_hierarchical_spec(query, config, detected, sms=eff_sms)
-    merge_splits = (
-        multiquery_merge_splits(query.max_q_rows, mq_dense[1], eff_sms)
-        if not query.candidate_topk_blocks and mq_dense is not None
-        else 1
-    )
-    facts = FrozenMapping(
-        {
-            "constructor": FrozenMapping(kwargs),
-            "effective_sms": eff_sms,
-            "max_rows": query.max_q_rows,
-            "hierarchical": bool(query.candidate_topk_blocks),
-            "multiquery_dense": mq_dense,
-            "multiquery_hierarchical": mq_hier,
-            "multiquery_merge_splits": merge_splits,
-        }
-    )
+    mq_dispatch = None
+    if query.candidate_topk_blocks and mq_hier is not None:
+        mq_dispatch = _multiquery_dispatch_plan(
+            query, detected, mq_hier[0], mq_hier[1], hierarchical=True, sms=eff_sms
+        )
+    elif (not query.candidate_topk_blocks) and mq_dense is not None:
+        mq_dispatch = _multiquery_dispatch_plan(
+            query, detected, mq_dense[0], mq_dense[1], hierarchical=False, sms=eff_sms
+        )
+    use_pdl = sm120_consumer_pdl_enabled(ordinal, env_var="B12X_DSA_INDEXER_PDL")
+    mq_spec_enabled = dsa_mq_specialize_enabled()
+    # Do not compile-time specialize shared_page_table: a plan prepared without request_ids
+    # can be bound with multi-request request_ids (e.g. prefill18432 ragged chunks). Keep
+    # pool_vec_aligned and hoist_qs_scales specialization which hold unconditionally.
+    mq_spec_shared_pt = False
+    mq_spec_pool_aligned = bool(mq_spec_enabled and _query_pool_vec_aligned(query))
+    mq_hoist_qs = bool(dsa_mq_hoist_qs_enabled())
+    facts_payload = {
+        "constructor": FrozenMapping(kwargs),
+        "effective_sms": eff_sms,
+        "max_rows": query.max_q_rows,
+        "hierarchical": bool(query.candidate_topk_blocks),
+        "multiquery_dense": mq_dense,
+        "multiquery_hierarchical": mq_hier,
+        "multiquery_dispatch": mq_dispatch,
+        "multiquery_specialize": (
+            mq_spec_shared_pt,
+            mq_spec_pool_aligned,
+            mq_hoist_qs,
+        ),
+        "compact_smem_v2": dsa_fused_indexer_compact_smem_enabled(),
+        "use_pdl": use_pdl,
+    }
+    if (not query.candidate_topk_blocks) and mq_dense is not None:
+        facts_payload["multiquery_merge_splits"] = int(mq_dispatch[3])
+    facts = FrozenMapping(facts_payload)
     fused = reset = local = merge = sort = None
     with torch.cuda.device(ordinal), FakeTensorMode(), compile_only_launches():
         if query.candidate_topk_blocks:
             if mq_hier is not None:
-                q_tile, ctas, _ = mq_hier
+                q_tile, _, _ = mq_hier
+                eff_ctas, weighted_split, launch_ctas, p1_splits = mq_dispatch
                 local, merge = _compile_multiquery_hierarchical(
-                    query, q_tile, ctas, facts
+                    query,
+                    q_tile,
+                    eff_ctas,
+                    facts,
+                    use_pdl=use_pdl,
+                    weighted_split=weighted_split,
+                    launch_ctas=launch_ctas,
+                    p1_splits=p1_splits,
+                    specialize_pool_vec_aligned=mq_spec_pool_aligned,
+                    hoist_qs_scales=mq_hoist_qs,
                 )
             else:
                 local, merge = _compile_hierarchical(query, config, facts)
                 sort = _compile("sort", (2048, True), ordinal)
         elif mq_dense is not None:
-            q_tile, ctas = mq_dense
+            q_tile, _ = mq_dense
+            eff_ctas, weighted_split, launch_ctas, merge_splits = mq_dispatch
             local, merge = _compile_multiquery_dense(
-                query, q_tile, ctas, facts, merge_splits=merge_splits
+                query,
+                q_tile,
+                eff_ctas,
+                facts,
+                use_pdl=use_pdl,
+                weighted_split=weighted_split,
+                launch_ctas=launch_ctas,
+                merge_splits=merge_splits,
+                specialize_shared_page_table=mq_spec_shared_pt,
+                specialize_pool_vec_aligned=mq_spec_pool_aligned,
+                hoist_qs_scales=mq_hoist_qs,
             )
         else:
             from .kernel import _to_kernel_tensor
@@ -932,10 +1370,10 @@ def compile_fused_mxfp4(query_payload, config_payload, ordinal):
                     values, runtime.scratch, width, config.mxfp4.ordered_output
                 ),
                 compile_spec=KernelCompileSpec.from_key(
-                    "attention.indexer.fused_indexer", 12, (facts.to_dict(),)
+                    "attention.indexer.fused_indexer", 17, (facts.to_dict(),)
                 ),
             )
-            if kernel.merge_in_kernel:
+            if kernel.merge_in_kernel and not kernel.self_reset:
                 reset = b12x_compile(
                     _FusedStateReset(
                         rows,
@@ -957,9 +1395,20 @@ def compile_fused_mxfp4(query_payload, config_payload, ordinal):
                 )
             if not config.mxfp4.ordered_output:
                 sort = _compile("sort", (512, False), ordinal)
-        quantize = _compile("quantize", (False, 64), ordinal)
-        write = _compile("quantize", (True, query.page_size), ordinal)
-    return FusedMXFP4Programs(fused, reset, local, merge, sort, quantize, write, facts)
+        quantize = _compile("quantize", (False, 64, use_pdl), ordinal)
+        quantize_rope = _compile("quantize_rope", (use_pdl,), ordinal)
+        write = _compile("quantize", (True, query.page_size, use_pdl), ordinal)
+    return FusedMXFP4Programs(
+        fused,
+        reset,
+        local,
+        merge,
+        sort,
+        quantize,
+        write,
+        facts,
+        quantize_rope=quantize_rope,
+    )
 
 
 @dataclass(frozen=True)
@@ -989,15 +1438,33 @@ class MXFP4PreparedState:
             )
         self.multiquery_dense = programs.facts["multiquery_dense"]
         self.multiquery_hierarchical = programs.facts["multiquery_hierarchical"]
+        self.multiquery_dispatch = programs.facts.get("multiquery_dispatch")
         if not caps.candidate_topk_blocks and self.multiquery_dense is not None:
             from .mxfp4 import multiquery_merge_splits
 
+            if self.multiquery_dispatch is not None:
+                eff_ctas = int(self.multiquery_dispatch[0])
+            elif hasattr(query, "max_page_table_width") and hasattr(query, "page_size"):
+                self.multiquery_dispatch = _multiquery_dispatch_plan(
+                    query,
+                    device,
+                    self.multiquery_dense[0],
+                    self.multiquery_dense[1],
+                    hierarchical=False,
+                    sms=eff_sms,
+                )
+                eff_ctas = int(self.multiquery_dispatch[0])
+            else:
+                eff_ctas = int(self.multiquery_dense[1])
             expected_merge_splits = multiquery_merge_splits(
-                query.max_q_rows, self.multiquery_dense[1], eff_sms
+                query.max_q_rows, eff_ctas, eff_sms
             )
-            compiled_merge_splits = int(
-                programs.facts.get("multiquery_merge_splits", expected_merge_splits)
-            )
+            if "multiquery_merge_splits" in programs.facts:
+                compiled_merge_splits = int(programs.facts["multiquery_merge_splits"])
+            elif self.multiquery_dispatch is not None:
+                compiled_merge_splits = int(self.multiquery_dispatch[3])
+            else:
+                compiled_merge_splits = expected_merge_splits
             if compiled_merge_splits != expected_merge_splits:
                 raise ValueError(
                     f"compiled MXFP4 MultiQuery merge_splits ({compiled_merge_splits}) "
@@ -1006,6 +1473,16 @@ class MXFP4PreparedState:
         else:
             compiled_merge_splits = 1
         self.multiquery_merge_splits = compiled_merge_splits
+        if self.multiquery_dispatch is None:
+            if caps.candidate_topk_blocks and self.multiquery_hierarchical is not None:
+                self.multiquery_dispatch = _multiquery_dispatch_plan(
+                    query,
+                    device,
+                    self.multiquery_hierarchical[0],
+                    self.multiquery_hierarchical[1],
+                    hierarchical=True,
+                    sms=eff_sms,
+                )
         compiled_kwargs = programs.facts.get("constructor")
         compiled_kernel = None
         if not caps.candidate_topk_blocks and self.multiquery_dense is None:
@@ -1054,6 +1531,10 @@ class MXFP4PreparedState:
     def __b12x_programs__(self):
         return self.programs.__b12x_programs__
 
+    @property
+    def merge_state_numel(self) -> int:
+        return self.layout.merge_state_numel()
+
     def bind(
         self,
         *,
@@ -1074,10 +1555,19 @@ class MXFP4PreparedState:
         score_width=None,
         request_ids=None,
         query_start_loc=None,
+        persistent_merge_state: torch.Tensor | None = None,
         **_ignored,
     ):
         from .mxfp4 import bind_mxfp4
 
+        if (
+            self.query.operands.get("persistent_merge_state") is not None
+            and persistent_merge_state is None
+        ):
+            raise ValueError(
+                "MXFP4 plan was prepared with persistent_merge_state; "
+                "pass persistent_merge_state to bind() to avoid ScratchArena UB"
+            )
         rows = q_mxfp4.shape[0]
         if query_weights.ndim == 3 and query_weights.shape[-1] == 1:
             query_weights = query_weights.view(rows, self.caps.num_q_heads)
@@ -1098,7 +1588,15 @@ class MXFP4PreparedState:
             request_ids=request_ids,
             query_start_loc=query_start_loc,
         )
-        runtime = bind_mxfp4(self, scratch=scratch, score_width=score_width, **values)
+        compiled_self_reset = bool(self.programs.facts["constructor"]["self_reset"])
+        runtime = bind_mxfp4(
+            self,
+            scratch=scratch,
+            score_width=score_width,
+            persistent_merge_state=persistent_merge_state,
+            self_reset=compiled_self_reset,
+            **values,
+        )
         if output_scores is None:
             values["output_scores"] = runtime.scratch["selected_values"][:rows]
         fused = self.config.mxfp4
@@ -1119,9 +1617,25 @@ class MXFP4PreparedState:
         merge_args = sort_tensors = None
         if self.caps.candidate_topk_blocks:
             if self.multiquery_hierarchical is not None:
-                _, ctas, _ = self.multiquery_hierarchical
+                mq_spec = self.programs.facts.get("multiquery_specialize")
+                if mq_spec is not None:
+                    _, spec_pool_aligned, _ = mq_spec
+                    if spec_pool_aligned and not hasattr(index_k_cache, "fake_mode"):
+                        if (
+                            index_k_cache.data_ptr() % 16 != 0
+                            or index_k_cache.stride(0) % 16 != 0
+                        ):
+                            raise ValueError(
+                                "pool_vec_aligned-specialized MultiQuery Hierarchical MXFP4 "
+                                "plan requires 16-byte aligned index_k_cache base pointer and page stride"
+                            )
+                eff_ctas = (
+                    self.multiquery_dispatch[0]
+                    if self.multiquery_dispatch is not None
+                    else self.multiquery_hierarchical[1]
+                )
                 args, merge_args = _multiquery_hierarchical_arguments(
-                    values, runtime.scratch, runtime.score_width, ctas
+                    values, runtime.scratch, runtime.score_width, eff_ctas
                 )
             else:
                 if request_ids is not None or query_start_loc is not None:
@@ -1141,15 +1655,53 @@ class MXFP4PreparedState:
                     candidate_output_lengths,
                 )
         elif self.multiquery_dense is not None:
-            _, ctas = self.multiquery_dense
+            mq_spec = self.programs.facts.get("multiquery_specialize")
+            if mq_spec is not None:
+                spec_shared_pt, spec_pool_aligned, _ = mq_spec
+                if spec_shared_pt and (
+                    request_ids is not None
+                    or (page_table.shape[0] != 1 and page_table.stride(0) != 0)
+                ):
+                    raise ValueError(
+                        "shared_page_table-specialized MultiQuery MXFP4 plan requires "
+                        "a single-row/broadcast page_table without request_ids"
+                    )
+                if spec_pool_aligned and not hasattr(index_k_cache, "fake_mode"):
+                    if (
+                        index_k_cache.data_ptr() % 16 != 0
+                        or index_k_cache.stride(0) % 16 != 0
+                    ):
+                        raise ValueError(
+                            "pool_vec_aligned-specialized MultiQuery MXFP4 plan requires "
+                            "16-byte aligned index_k_cache base pointer and page stride"
+                        )
+            eff_ctas = (
+                self.multiquery_dispatch[0]
+                if self.multiquery_dispatch is not None
+                else self.multiquery_dense[1]
+            )
             args, merge_args = _multiquery_dense_arguments(
-                values, runtime.scratch, runtime.score_width, ctas
+                values, runtime.scratch, runtime.score_width, eff_ctas
             )
         else:
             if request_ids is not None or query_start_loc is not None:
                 raise ValueError(
                     "explicit request mapping requires the multi-query MXFP4 path"
                 )
+            ctor_facts = self.programs.facts.get("constructor")
+            if (
+                ctor_facts is not None
+                and ctor_facts.get("mxfp4_pool_vec_aligned")
+                and not hasattr(index_k_cache, "fake_mode")
+            ):
+                if (
+                    index_k_cache.data_ptr() % 16 != 0
+                    or index_k_cache.stride(0) % 16 != 0
+                ):
+                    raise ValueError(
+                        "pool_vec_aligned-specialized DSAFusedIndexer plan requires "
+                        "16-byte aligned index_k_cache base pointer and page stride"
+                    )
             args = _ordinary_arguments(
                 values, runtime.scratch, runtime.score_width, fused.ordered_output
             )
@@ -1213,7 +1765,12 @@ class MXFP4PreparedState:
     def quantize_query(self, query, **kwargs):
         from .mxfp4 import _quantize_q_mxfp4
 
-        return _quantize_q_mxfp4(query, **kwargs, launcher=self.programs.quantize)
+        launcher = (
+            self.programs.quantize_rope
+            if kwargs.get("angles") is not None
+            else self.programs.quantize
+        )
+        return _quantize_q_mxfp4(query, **kwargs, launcher=launcher)
 
     def write_index_keys(self, keys, **kwargs):
         from .mxfp4 import _quantize_write_index_k_mxfp4
