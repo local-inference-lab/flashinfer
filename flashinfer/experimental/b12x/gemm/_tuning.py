@@ -896,6 +896,7 @@ def default_config(query, device):
                 )
             )
             and not query.rhs_prefetch_ready
+            and query.max_rows <= 128
             and query.max_rows <= p.mma_tiler_mn[0]
             and p.load_path == "tma"
             and not p.swap_ab
