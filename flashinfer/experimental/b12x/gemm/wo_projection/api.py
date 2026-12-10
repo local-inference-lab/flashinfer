@@ -647,7 +647,9 @@ def run_prequantized_wo_a(
     return scratch[:1]
 
 
-@torch.library.custom_op("b12x::wo_projection_prequantized_wo_b", mutates_args=("out",))
+@torch.library.custom_op(
+    "b12x::wo_projection_prequantized_wo_b", mutates_args=("out", "scratch")
+)
 def _run_prequantized_wo_b(
     wo_a_dep: torch.Tensor,
     wo_b_values: torch.Tensor,
@@ -669,6 +671,11 @@ def _run_prequantized_wo_b(
             tiled_b,
         ),
         owner="WO prequantized wo_b output",
+    )
+    require_disjoint(
+        scratch,
+        (wo_b_values, wo_b_scale_mma, scale_rows_b, tiled_b),
+        owner="WO prequantized wo_b scratch",
     )
     plan = plan_from_handle(handle)
     state = require_prepared(plan, "gemm.wo_projection", out.device)
@@ -861,7 +868,7 @@ def run_inv_rope_wo_a(
     return scratch[:1]
 
 
-@torch.library.custom_op("b12x::wo_projection_wo_b", mutates_args=("out",))
+@torch.library.custom_op("b12x::wo_projection_wo_b", mutates_args=("out", "scratch"))
 def _run_wo_b(
     wo_a_dep: torch.Tensor,
     wo_b_values: torch.Tensor,
@@ -883,6 +890,11 @@ def _run_wo_b(
             tiled_b,
         ),
         owner="WO wo_b output",
+    )
+    require_disjoint(
+        scratch,
+        (wo_b_values, wo_b_scale_mma, scale_rows_b, tiled_b),
+        owner="WO wo_b scratch",
     )
     plan = plan_from_handle(handle)
     state = require_prepared(plan, "gemm.wo_projection", out.device)

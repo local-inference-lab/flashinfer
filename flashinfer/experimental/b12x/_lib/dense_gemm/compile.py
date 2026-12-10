@@ -243,6 +243,7 @@ class _DenseGemmLaunch:
             and self._rope_dim == 0
             and policy.split_k_slices == 1
             and not self._split_k_all_m
+            and self._target_occupancy == 1
         )
         if mma_tiler_mn == (128, 256) and not self._use_prefill_128x256:
             raise TypeError(
@@ -358,6 +359,7 @@ class _DenseGemmLaunch:
         if (
             self._ab_dtype == cutlass.Float8E4M3FN
             and self._tile_k == 64
+            and not self._use_prefill_128x256
             and not self._exact_swizzle
         ):
             key = key + (("exact_swizzle", False),)
@@ -886,7 +888,6 @@ class _Prefill128x256Launch(_DenseGemmLaunch):
             preserve_raster=policy.preserve_raster,
             alpha_is_one=self._alpha_is_one,
             swizzle_cap=self._swizzle_cap,
-            exact_swizzle=self._exact_swizzle,
             oob_tile_skip=self._oob_tile_skip,
             atom_shape_241=self._prefill_128x256_atom241,
             use_streamk=self._prefill_128x256_streamk,
@@ -1001,7 +1002,6 @@ class _StridedAPrefill128x256Launch(_DenseGemmLaunch):
             preserve_raster=policy.preserve_raster,
             alpha_is_one=self._alpha_is_one,
             swizzle_cap=self._swizzle_cap,
-            exact_swizzle=self._exact_swizzle,
             oob_tile_skip=self._oob_tile_skip,
             atom_shape_241=self._prefill_128x256_atom241,
             use_streamk=self._prefill_128x256_streamk,

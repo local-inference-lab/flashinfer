@@ -1571,6 +1571,8 @@ def quantize_pack_ffn_shard_cute(
         )
     total_bytes = hidden + hidden // 32 + 8 * top_k
     expected_bytes = rows * total_bytes
+    if out.dtype != torch.uint8:
+        raise ValueError(f"out must have dtype torch.uint8, got {out.dtype}")
     if not out.is_contiguous() or out.numel() * out.element_size() < expected_bytes:
         raise ValueError(
             f"out must be contiguous with at least {expected_bytes} bytes, "

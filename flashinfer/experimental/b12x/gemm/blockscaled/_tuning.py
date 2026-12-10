@@ -1041,9 +1041,9 @@ def _tuning_parameters(query, device):
         )
     )
     active_prefill_variants = (
-        ("v15_421_dp", "v15_241_dp", "v15_241_sk")
+        _PREFILL_128X256_VARIANTS
         if prefill_sk_eligible
-        else ("v15_421_dp", "v15_241_dp")
+        else _PREFILL_128X256_VARIANTS[:2]
     )
 
     def _is_128x256_dense(dense) -> bool:

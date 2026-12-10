@@ -748,6 +748,11 @@ def test_quantize_pack_ffn_shard_input_validation_cpu():
     raw4 = torch.zeros(rows * tb4 + 8, dtype=torch.uint8)
     with pytest.raises(ValueError, match="4-byte aligned"):
         quantize_pack_ffn_shard_cute(x4, ids, wts, raw4[2 : 2 + rows * tb4])
+    # Non-uint8 out dtype rejected.
+    with pytest.raises(ValueError, match="torch.uint8"):
+        quantize_pack_ffn_shard_cute(
+            x, ids, wts, torch.zeros((rows, total_bytes), dtype=torch.int8)
+        )
     # Non-contiguous out rejected.
     with pytest.raises(ValueError, match="contiguous"):
         quantize_pack_ffn_shard_cute(
@@ -756,6 +761,19 @@ def test_quantize_pack_ffn_shard_input_validation_cpu():
             wts,
             torch.zeros((rows, total_bytes + 16), dtype=torch.uint8)[:, :total_bytes],
         )
+
+
+def test_split_wo_b_custom_ops_declare_scratch_mutation_cpu():
+    from b12x.gemm import wo_projection  # noqa: F401
+
+    for op_name in ("wo_projection_wo_b", "wo_projection_prequantized_wo_b"):
+        op = getattr(torch.ops.b12x, op_name).default
+        mutated = {
+            arg.name
+            for arg in op._schema.arguments
+            if arg.alias_info is not None and arg.alias_info.is_write
+        }
+        assert mutated == {"out", "scratch"}, f"{op_name} mutated={mutated}"
 
 
 def test_v15_241_sk_workspace_gating_and_swiglu_down_default_cutedsl_cpu(monkeypatch):

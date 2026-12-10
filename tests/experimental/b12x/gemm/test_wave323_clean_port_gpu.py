@@ -664,6 +664,227 @@ def test_wo_mxfp8_fast_b16_scale_matches_log2_including_inf_and_nan_gpu():
     )
     assert int(out_fast3.scale_rows.view(torch.uint8).squeeze(0)[2, 0].item()) == 254
 
+    # 4. blockscaled._quantize._quantize(..., FP4=False) (+inf / -inf / NaN parity)
+    from b12x.gemm.blockscaled._quantize import _quantize as bs_quantize_kernel
+
+    src_bs = src.squeeze(1).contiguous()
+    src_bs[1, :32] = float("-inf")
+    q_bs = torch.empty((tokens, width), device="cuda", dtype=torch.float8_e4m3fn)
+    s_bs = torch.empty(512 * ((width // 32 + 3) // 4), device="cuda", dtype=torch.uint8)
+    alpha_bs = torch.empty((1,), device="cuda", dtype=torch.float32)
+    dummy_g = torch.ones((1,), device="cuda", dtype=torch.float32)
+    bs_quantize_kernel[(tokens, 1)](
+        src_bs,
+        q_bs,
+        s_bs,
+        dummy_g,
+        dummy_g,
+        alpha_bs,
+        tokens,
+        INPUT_K=width,
+        K=width,
+        FP4=False,
+        RECIPROCAL=False,
+        GROUP=32,
+        CHUNKS=width // 32,
+        SWIGLU=False,
+        PAD_SCALE_ROWS=False,
+    )
+    # _scale_offset(row, group=0, GROUPS=4) = row * 16 for row < 32.
+    assert int(s_bs[1 * 16].item()) == 254  # -inf -> scale_exp = 127
+    assert int(s_bs[2 * 16].item()) == 254  # +inf -> scale_exp = 127
+    assert int(s_bs[3 * 16].item()) == 127  # NaN -> scale_exp = 0
+    for r in (0, 2, 3):
+        for g in range(width // 32):
+            off = r * 16 + g
+            ref_sf = int(out_ref.scale_rows.view(torch.uint8).squeeze(0)[r, g].item())
+            assert int(s_bs[off].item()) == ref_sf
+
+
+@cuda_required
+def test_wo_projection_split_wo_a_wo_b_streamk_opcheck_gpu():
+    """Verify split WO-A/WO-B ops (plain & prequantized) under (128,256) Stream-K + opcheck."""
+    from b12x.gemm.wo_projection._preparation import _WOScratchWithStreamK
+
+    require_b12x()
+    torch.manual_seed(32310)
+    m, groups, gw, rank, hidden = 640, 4, 2048, 512, 5120
+    inner = groups * rank
+    x = torch.randn(m, groups, gw, device="cuda", dtype=torch.bfloat16) / 4
+    w_a_bf = (
+        torch.randn(groups, rank, gw, device="cuda", dtype=torch.bfloat16) / gw**0.5
+    )
+    w_b_bf = (
+        torch.randn(hidden, inner, device="cuda", dtype=torch.bfloat16) / inner**0.5
+    )
+    weights = quantize_wo_projection_weights_mxfp8_torch(w_a_bf, w_b_bf)
+    cfg = WoProjectionConfig(
+        wo_a_mma_tiler_mn=(128, 256),
+        wo_a_tile_k=64,
+        wo_a_prefill_variant="v15_241_sk",
+        wo_b_mma_tiler_mn=(128, 256),
+        wo_b_tile_k=64,
+        wo_b_prefill_variant="v15_241_sk",
+    )
+    caps = wo_projection.Caps(
+        device="cuda",
+        max_tokens=m,
+        groups=groups,
+        group_width=gw,
+        rank=rank,
+        hidden=hidden,
+        dtype=torch.bfloat16,
+    )
+
+    # 1. Plain split run_wo_a / run_wo_b under Stream-K + opcheck + require_disjoint.
+    plain_specs = ()
+    plain_scratch_state = []
+
+    def _prep_plain(state):
+        nonlocal plain_specs
+        plain_scratch_state.append(state._scratch_state)
+        plain_specs = state._scratch_state.scratch_specs()
+        scr = tuple(
+            torch.empty(s.shape, dtype=s.dtype, device=s.device) for s in plain_specs
+        )
+        b = state.bind(scratch=scr, source_tgd=x, weights=weights)
+        return PreparedCall(run=lambda: state.run(b))
+
+    with PreparationSession(device="cuda", autotune=False, compile_workers=2) as sess:
+        plain_plan = wo_projection.plan(caps, override=cfg)
+        sess.prepare(
+            (plain_plan.request(name="wo_split_sk", prepare_call=_prep_plain),)
+        )
+        assert isinstance(plain_scratch_state[0], _WOScratchWithStreamK)
+        assert plain_scratch_state[0].sk_nbytes > 0
+        scratch = torch.empty(
+            plain_specs[0].shape,
+            dtype=plain_specs[0].dtype,
+            device=plain_specs[0].device,
+        )
+        out_mono = torch.empty((m, hidden), device="cuda", dtype=torch.bfloat16)
+        wo_projection.run_out(
+            x, weights, out=out_mono, scratch=scratch, plan=plain_plan
+        )
+
+        out_split = torch.empty((m, hidden), device="cuda", dtype=torch.bfloat16)
+        dep = wo_projection.run_wo_a(x, weights.wo_a, scratch=scratch, plan=plain_plan)
+        wo_projection.run_wo_b(
+            dep, weights.wo_b, out=out_split, scratch=scratch, plan=plain_plan
+        )
+        torch.testing.assert_close(out_split, out_mono, rtol=1e-2, atol=1e-2)
+
+        # torch.library.opcheck + torch.compile(fullgraph=True) verify mutates_args=("out", "scratch")
+        # under Stream-K (skip test_schema because PyTorch SchemaCheckMode calls allclose on Float8_e4m3fn).
+        torch.library.opcheck(
+            torch.ops.b12x.wo_projection_wo_b.default,
+            (
+                dep,
+                weights.wo_b.values,
+                weights.wo_b.scale_mma.view(torch.uint8),
+                weights.wo_b.scale_rows.view(torch.uint8),
+                weights.wo_b.values_tiled,
+                out_split,
+                scratch,
+                plain_plan.handle,
+            ),
+            test_utils=("test_faketensor", "test_aot_dispatch_static"),
+        )
+
+        @torch.compile(fullgraph=True)
+        def _compiled_plain_split(src_t, scr_t, out_t):
+            d = wo_projection.run_wo_a(
+                src_t, weights.wo_a, scratch=scr_t, plan=plain_plan
+            )
+            return wo_projection.run_wo_b(
+                d, weights.wo_b, out=out_t, scratch=scr_t, plan=plain_plan
+            )
+
+        out_compiled = torch.empty((m, hidden), device="cuda", dtype=torch.bfloat16)
+        _compiled_plain_split(x, scratch, out_compiled)
+        torch.testing.assert_close(out_compiled, out_mono, rtol=1e-2, atol=1e-2)
+
+        # require_disjoint rejects scratch aliasing wo_b weights.
+        aliased_vals = (
+            scratch[: weights.wo_b.values.numel()]
+            .view(weights.wo_b.values.dtype)
+            .view(weights.wo_b.values.shape)
+        )
+        bad_wo_b = MXFP8Rows(
+            aliased_vals,
+            weights.wo_b.scale_rows,
+            weights.wo_b.scale_mma,
+            weights.wo_b.values_tiled,
+        )
+        with pytest.raises(ValueError, match="overlap"):
+            wo_projection.run_wo_b(
+                dep, bad_wo_b, out=out_split, scratch=scratch, plan=plain_plan
+            )
+        x_q = wo_projection.quantize_input(x, plan=plain_plan)
+
+    # 2. Prequantized split run_prequantized_wo_a / run_prequantized_wo_b under Stream-K + opcheck.
+    preq_specs = ()
+
+    def _prep_preq(state):
+        nonlocal preq_specs
+        preq_specs = state._scratch_state.scratch_specs()
+        scr = torch.empty(
+            preq_specs[0].shape, dtype=preq_specs[0].dtype, device=preq_specs[0].device
+        )
+        out_p = torch.empty((m, hidden), device="cuda", dtype=torch.bfloat16)
+        return PreparedCall(
+            run=lambda: state.run_prequantized(
+                x_q=x_q, weights=weights, scratch=scr, out=out_p
+            )
+        )
+
+    with PreparationSession(device="cuda", autotune=False, compile_workers=2) as sess:
+        preq_plan = wo_projection.plan(
+            caps, invocation={"operation": "prequantized"}, override=cfg
+        )
+        sess.prepare(
+            (preq_plan.request(name="wo_preq_split_sk", prepare_call=_prep_preq),)
+        )
+        scratch_p = torch.empty(
+            preq_specs[0].shape, dtype=preq_specs[0].dtype, device=preq_specs[0].device
+        )
+        out_p_split = torch.empty((m, hidden), device="cuda", dtype=torch.bfloat16)
+        dep_p = wo_projection.run_prequantized_wo_a(
+            x_q.values, x_q.scale_mma, weights.wo_a, scratch=scratch_p, plan=preq_plan
+        )
+        wo_projection.run_prequantized_wo_b(
+            dep_p, weights.wo_b, out=out_p_split, scratch=scratch_p, plan=preq_plan
+        )
+        torch.testing.assert_close(out_p_split, out_mono, rtol=1e-2, atol=1e-2)
+
+        torch.library.opcheck(
+            torch.ops.b12x.wo_projection_prequantized_wo_b.default,
+            (
+                dep_p,
+                weights.wo_b.values,
+                weights.wo_b.scale_mma.view(torch.uint8),
+                weights.wo_b.scale_rows.view(torch.uint8),
+                weights.wo_b.values_tiled,
+                out_p_split,
+                scratch_p,
+                preq_plan.handle,
+            ),
+            test_utils=("test_faketensor", "test_aot_dispatch_static"),
+        )
+
+        @torch.compile(fullgraph=True)
+        def _compiled_preq_split(xv, xs, scr_t, out_t):
+            d = wo_projection.run_prequantized_wo_a(
+                xv, xs, weights.wo_a, scratch=scr_t, plan=preq_plan
+            )
+            return wo_projection.run_prequantized_wo_b(
+                d, weights.wo_b, out=out_t, scratch=scr_t, plan=preq_plan
+            )
+
+        out_p_compiled = torch.empty((m, hidden), device="cuda", dtype=torch.bfloat16)
+        _compiled_preq_split(x_q.values, x_q.scale_mma, scratch_p, out_p_compiled)
+        torch.testing.assert_close(out_p_compiled, out_mono, rtol=1e-2, atol=1e-2)
+
 
 @cuda_required
 def test_swiglu_down_128x256_streamk_workspace_gpu():

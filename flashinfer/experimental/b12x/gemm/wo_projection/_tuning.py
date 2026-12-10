@@ -769,14 +769,10 @@ def _parameters(query, device):
         > 0
     )
     a_pv_active = (
-        ("v15_421_dp", "v15_241_dp", "v15_241_sk")
-        if a_has_sk
-        else ("v15_421_dp", "v15_241_dp")
+        _WO_PREFILL_128X256_VARIANTS if a_has_sk else _WO_PREFILL_128X256_VARIANTS[:2]
     )
     b_pv_active = (
-        ("v15_421_dp", "v15_241_dp", "v15_241_sk")
-        if b_has_sk
-        else ("v15_421_dp", "v15_241_dp")
+        _WO_PREFILL_128X256_VARIANTS if b_has_sk else _WO_PREFILL_128X256_VARIANTS[:2]
     )
 
     def eligible(choice):

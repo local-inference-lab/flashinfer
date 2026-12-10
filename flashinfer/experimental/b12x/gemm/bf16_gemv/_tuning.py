@@ -548,11 +548,6 @@ def _parameters(query, device):
         and query.out_features <= 64
         and any(sk > 1 for sk in tc_splits)
     )
-    from ._tensor_core import bf16_tc_gemv_max_rows
-
-    small_n_mid_m_tc_fallback = (
-        small_n_no_torch and query.max_rows > bf16_tc_gemv_max_rows()
-    )
     prefill_large = (
         query.max_rows >= 17
         and query.out_features >= 8192
@@ -574,11 +569,7 @@ def _parameters(query, device):
         predicates=(eligible,),
         efficiency_predicates=(
             lambda choice: (
-                (
-                    choice["backend"] != "mma"
-                    or _mma_preferred(query)
-                    or small_n_mid_m_tc_fallback
-                )
+                (choice["backend"] != "mma" or _mma_preferred(query))
                 and (
                     choice["backend"] != "prefill"
                     or (
@@ -589,7 +580,6 @@ def _parameters(query, device):
                             else choice["prefill_tile"] is None
                         )
                     )
-                    or (small_n_mid_m_tc_fallback and choice["prefill_tile"] is None)
                 )
                 and not (smalln_prefer_tc and choice["backend"] == "simt")
                 and not (

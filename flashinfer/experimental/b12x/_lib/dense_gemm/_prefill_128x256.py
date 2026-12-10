@@ -274,7 +274,6 @@ class Prefill128x256Mxfp8Kernel:
         preserve_raster: bool = False,
         alpha_is_one: bool = False,
         swizzle_cap: int = 16,
-        exact_swizzle: bool = True,
         oob_tile_skip: bool = True,
         atom_shape_241: bool = False,
         use_streamk: bool = False,
@@ -298,7 +297,6 @@ class Prefill128x256Mxfp8Kernel:
         self.preserve_raster = bool(preserve_raster)
         self.alpha_is_one = bool(alpha_is_one)
         self.swizzle_cap = int(swizzle_cap)
-        self.exact_swizzle = bool(exact_swizzle)
         self.oob_tile_skip = bool(oob_tile_skip)
         self.atom_shape_241 = bool(atom_shape_241)
         self.use_streamk = bool(use_streamk)
