@@ -112,3 +112,18 @@ def test_snapshot_program_identity_ignores_layer_offsets_and_runtime_row_strides
         kv, cache, slots, history, rows, 135, 128
     )[2]
     assert first.hash_key != changed.hash_key
+
+
+def test_snapshot_append_waits_on_pdl_before_global_stores():
+    import inspect
+
+    src = inspect.getsource(writer.SnapshotAndCacheDsv41SwaKernel.snapshot_append)
+    wait_pos = src.find("griddepcontrol_wait()")
+    copy_branch_pos = src.find("if task < copies:")
+    first_store_pos = src.find("st_global_v4_u32")
+    assert wait_pos != -1, "snapshot_append must guard PDL with griddepcontrol_wait()"
+    assert copy_branch_pos != -1 and first_store_pos != -1
+    assert wait_pos < copy_branch_pos < first_store_pos, (
+        "griddepcontrol_wait() must precede the history-copy branch and all global stores "
+        "so destination cache aliasing a preceding PDL producer's dead workspace cannot race"
+    )

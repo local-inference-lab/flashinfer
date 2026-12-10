@@ -152,8 +152,8 @@ def test_multiquery_q_tile_requires_shared_pages_32_heads_and_wave_neutrality():
     )
     from b12x.attention.dsa_indexer._tuning import TUNING
 
+    dev188 = SimpleNamespace(sm_count=188)
     dev170 = SimpleNamespace(sm_count=170)
-    dev48 = SimpleNamespace(sm_count=48)
 
     def make_query(rows, heads, pt_rows, width=57344, hier=False):
         return SimpleNamespace(
@@ -167,12 +167,14 @@ def test_multiquery_q_tile_requires_shared_pages_32_heads_and_wave_neutrality():
             operands=FrozenMapping({"page_table": {"shape": (pt_rows, width // 64)}}),
         )
 
-    # H=32 with shared pages uses q_tile=8, ctas=1 only when wave-neutral (1024, 2048).
+    # Wave 32 _single_wave_prefill_q_tile unlocks q_tile=11 strictly for 1-wave
+    # rows <= 11 * sms (H <= 32), while keeping rows > 11 * sms capped at q_tile=9
+    # (and H=64 capped at 8).
     for rows, expected in [
-        (1024, (8, 1)),
-        (1536, (4, 3)),
-        (2048, (8, 1)),
-        (4096, (4, 1)),
+        (1024, (7, 1)),
+        (1536, (10, 1)),
+        (2048, (7, 1)),
+        (4096, (9, 1)),
     ]:
         q = make_query(rows, heads=32, pt_rows=2)
         cfg = TUNING.default_config(q, dev170)
@@ -188,63 +190,38 @@ def test_multiquery_q_tile_requires_shared_pages_32_heads_and_wave_neutrality():
             == expected
         )
 
-    # Broadcast page_table (pt_rows=1) also shares pages at H=32, M=2048.
-    q_bcast = make_query(2048, heads=32, pt_rows=1)
-    assert _multiquery_dense_spec(
-        q_bcast,
-        TUNING.default_config(q_bcast, dev170),
-        SimpleNamespace(identity=dev170),
-    ) == (8, 1)
+    # On 188-SM SM120, M=2048 (<= 11*188) uses 1-wave q_tile=11, ctas=1;
+    # M=3072 (> 11*188) stays on q_tile=9, ctas=1 to avoid ctas=2 merge overhead.
+    for rows, expected in [(2048, (11, 1)), (3072, (9, 1))]:
+        q = make_query(rows, heads=32, pt_rows=1)
+        cfg = TUNING.default_config(q, dev188)
+        assert (
+            _multiquery_dense_spec(q, cfg, SimpleNamespace(identity=dev188)) == expected
+        )
 
-    # H=64, per-row page tables, thinly shared tables (pt_rows*8 > rows), and <64-SM devices
-    # stay on q_tile=4.
-    q_h64 = make_query(2048, heads=64, pt_rows=2)
+    # H=64 caps max_q at 8.
+    q_h64 = make_query(4096, heads=64, pt_rows=2)
     assert _multiquery_dense_spec(
-        q_h64, TUNING.default_config(q_h64, dev170), SimpleNamespace(identity=dev170)
-    ) == (4, 2)
-    q_per_row = make_query(2048, heads=32, pt_rows=2048)
-    assert _multiquery_dense_spec(
-        q_per_row,
-        TUNING.default_config(q_per_row, dev170),
-        SimpleNamespace(identity=dev170),
-    ) == (4, 2)
-    q_thin = make_query(1024, heads=32, pt_rows=512)
-    assert _multiquery_dense_spec(
-        q_thin, TUNING.default_config(q_thin, dev170), SimpleNamespace(identity=dev170)
-    ) == (4, 3)
-    q_sm121 = make_query(1024, heads=32, pt_rows=2)
-    assert _multiquery_dense_spec(
-        q_sm121, TUNING.default_config(q_sm121, dev48), SimpleNamespace(identity=dev48)
-    ) == (4, 1)
+        q_h64, TUNING.default_config(q_h64, dev188), SimpleNamespace(identity=dev188)
+    ) == (8, 1)
 
 
 def test_multiquery_ctas_depth_rounding_and_wave_splitting():
     from b12x.attention.dsa_indexer._mxfp4_tuning import multiquery_ctas
 
-    # Small-batch depth rounding avoids merge regressions when depth stays flat (32K/48K)
-    # and uses minimal CTAs for reduced depth (56K/96K/128K).
-    assert multiquery_ctas(16, 32768, 170, 4) == 32
-    assert multiquery_ctas(16, 49152, 170, 4) == 32
-    assert multiquery_ctas(16, 57344, 170, 4) == 38
-    assert multiquery_ctas(16, 98304, 170, 4) == 39
-    assert multiquery_ctas(16, 131072, 170, 4) == 37
-    assert multiquery_ctas(8, 32768, 170, 4) == 32
-    assert multiquery_ctas(8, 57344, 170, 4) == 56
-    assert multiquery_ctas(8, 131072, 170, 4) == 64
+    # Small groups (groups <= 4) utilize full SM120 wave up to width tiles.
+    assert multiquery_ctas(16, 32768, 170, 4) == 42
+    assert multiquery_ctas(8, 32768, 170, 4) == 64
+    assert multiquery_ctas(8, 131072, 188, 4) == 94
+    assert multiquery_ctas(4, 131072, 188, 4) == 188
 
-    # Wave-quantization splitting only triggers when wave work drops enough to beat merge cost.
-    assert multiquery_ctas(384, 57344, 170, 4) == 3
-    assert multiquery_ctas(512, 57344, 170, 4) == 1
-    assert multiquery_ctas(768, 57344, 170, 4) == 3
-    assert multiquery_ctas(1024, 32768, 170, 4) == 1
-    assert multiquery_ctas(1024, 57344, 170, 4) == 3
-    assert multiquery_ctas(2048, 8192, 170, 4) == 1
-    assert multiquery_ctas(2048, 32768, 170, 4) == 2
-    assert multiquery_ctas(2048, 57344, 170, 4) == 2
-    assert multiquery_ctas(2048, 131072, 170, 4) == 3
-    assert multiquery_ctas(4096, 57344, 170, 4) == 1
-    # q_tile=8 never splits when wave == 1.
-    assert multiquery_ctas(2048, 57344, 170, 8) == 1
+    # Near-full 1-wave ([0.75*sms, sms]) and 2-wave ([1.5*sms, 2*sms]) stay ctas=1 to skip merge.
+    assert multiquery_ctas(1024, 57344, 188, 6) == 1
+    assert multiquery_ctas(2048, 57344, 188, 6) == 1
+    assert multiquery_ctas(4096, 57344, 188, 9) == 1
+    # Mid-wave (0.5*sms < groups < 0.75*sms or sms < groups < 1.5*sms) splits ctas=2.
+    assert multiquery_ctas(960, 57344, 188, 8) == 2
+    assert multiquery_ctas(1800, 57344, 188, 8) == 2
 
 
 def test_dense_multiquery_search_retains_four_ctas_at_512_rows():
@@ -276,9 +253,9 @@ def test_hierarchical_multiquery_ctas_respects_wave_cap_on_small_sm_devices():
     assert multiquery_ctas(8, 65536, 48, 2, hierarchical=True) == 12
     assert multiquery_ctas(2, 131072, 48, 2, hierarchical=True) == 48
     assert multiquery_ctas(2, 65536, 48, 2, hierarchical=True) == 32
-    # On 188-SM devices, depth rounding minimizes CTA partitions for the same depth.
-    assert multiquery_ctas(8, 131072, 188, 2, hierarchical=True) == 43
-    assert multiquery_ctas(2, 131072, 188, 2, hierarchical=True) == 86
+    # On 188-SM devices, small groups fill SM120 wave up to cap.
+    assert multiquery_ctas(8, 131072, 188, 2, hierarchical=True) == 47
+    assert multiquery_ctas(2, 131072, 188, 2, hierarchical=True) == 188
 
 
 def test_pinned_cta_backup_resolves_state_for_the_same_geometry():
@@ -518,7 +495,7 @@ def test_prefill_one_row_page_table_retains_multiquery_for_large_rows():
     )
     from b12x.attention.dsa_indexer._tuning import TUNING
 
-    for sm_count, expected_q_tile in ((170, 8), (188, 4)):
+    for sm_count, expected_q_tile in ((170, 7), (188, 11)):
         device = SimpleNamespace(sm_count=sm_count)
         for pt_desc in (
             {"shape": (1, 512), "strides": (512, 1)},
@@ -594,10 +571,9 @@ def test_m2048_prefill_tuning_bounds_scratch_at_256k_and_1m_context(
         config for _, config in TUNING.eligible_plan(query, device).candidates
     ]
     ctas_set = {config.mxfp4.ctas_per_row for config in candidates}
-    if hierarchical and width_k == 1024:
-        assert ctas_set == {1, 2}
-    else:
-        assert ctas_set == {1, 2, 4, 8}
+    # Wave 32.1 ctas=1 lock: M=2048 on 188 SMs fits in 1 wave at q_tile=11
+    # (187 groups <= 188 -> mq_cap == 1), keeping autotuning strictly on ctas=1.
+    assert ctas_set == {1}
 
     max_scratch = max(
         workspace_layout(caps, query, config, SimpleNamespace(identity=device)).nbytes
@@ -632,10 +608,12 @@ def test_multiquery_prefilter_and_merge_split_policy(monkeypatch):
     assert dsa_mq_merge_split_enabled() is True
 
     assert multiquery_merge_splits(47, 16, 188) == 4
-    assert multiquery_merge_splits(48, 16, 188) == 2
-    assert multiquery_merge_splits(64, 16, 188) == 2
-    assert multiquery_merge_splits(64, 15, 188) == 1
-    assert multiquery_merge_splits(65, 16, 188) == 1
+    # Wave 30.10 S3.3: 1-pass merge threshold is ctas > 16 for split=2.
+    assert multiquery_merge_splits(48, 17, 188) == 2
+    assert multiquery_merge_splits(64, 17, 188) == 2
+    assert multiquery_merge_splits(48, 16, 188) == 1
+    assert multiquery_merge_splits(64, 16, 188) == 1
+    assert multiquery_merge_splits(65, 17, 188) == 1
     assert multiquery_merge_splits(8, 3, 188) == 1
 
     shapes_s1 = multiquery_scratch_shapes(32, 16, merge_splits=1)

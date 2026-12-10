@@ -419,6 +419,7 @@ class UnifiedDecodeKernel:
         vector_q=False,
         direct_output=False,
         has_attn_sink=False,
+        write_lse=True,
         use_pdl=False,
     ):
         self.traits = traits
@@ -521,6 +522,7 @@ class UnifiedDecodeKernel:
         )
         self.direct_output = bool(direct_output)
         self.has_attn_sink = bool(direct_output and has_attn_sink)
+        self.write_lse = bool((not self.direct_output) or write_lse)
         self.use_pdl = bool(use_pdl)
         self.vector_q_hpb = 8 if self.native_h8 else int(traits.hpb)
         if self.native_dsv4_h8 or self.native_dsv4_h16:
@@ -1388,16 +1390,19 @@ class UnifiedDecodeKernel:
                                 cute.make_layout((1,), stride=(1,)),
                             )[Int32(0)] = Float32(0.0).to(mid_out.element_type)
                             z_idx += Int32(self.math_threads)
-                if tid < Int32(self.valid_hpb):
-                    empty_lse = Float32(-Float32.inf)
-                    if cutlass.const_expr(self.has_attn_sink):
-                        empty_lse = Float32(attn_sink[head_base + tid]) * Float32(
-                            LOG2_E
+                if cutlass.const_expr(self.write_lse):
+                    if tid < Int32(self.valid_hpb):
+                        empty_lse = Float32(-Float32.inf)
+                        if cutlass.const_expr(self.has_attn_sink):
+                            empty_lse = Float32(attn_sink[head_base + tid]) * Float32(
+                                LOG2_E
+                            )
+                        lse_off = token_idx.to(Int64) * Int64(
+                            self.mid_lse_stride_row
+                        ) + (head_base + tid).to(Int64) * Int64(
+                            self.mid_lse_stride_head
                         )
-                    lse_off = token_idx.to(Int64) * Int64(self.mid_lse_stride_row) + (
-                        head_base + tid
-                    ).to(Int64) * Int64(self.mid_lse_stride_head)
-                    st_global_f32(get_ptr_as_int64(mid_lse, lse_off), empty_lse)
+                        st_global_f32(get_ptr_as_int64(mid_lse, lse_off), empty_lse)
             else:
                 if tid < Int32(self.valid_hpb):
                     lse_off = (
@@ -1931,10 +1936,13 @@ class UnifiedDecodeKernel:
                     gsum_frag[0] = global_sum[0]
                     gsum_frag[1] = global_sum[1]
 
-                    cute.arch.fence_view_async_shared()
-                    cute.arch.barrier(barrier_id=3, number_of_threads=self.math_threads)
-                    if tid == Int32(0):
-                        cute.arch.mbarrier_arrive(mbar_base + n_buf + buf)
+                    if Int32(lc) + Int32(1) < active_chunks:
+                        cute.arch.fence_view_async_shared()
+                        cute.arch.barrier(
+                            barrier_id=3, number_of_threads=self.math_threads
+                        )
+                        if tid == Int32(0):
+                            cute.arch.mbarrier_arrive(mbar_base + n_buf + buf)
             else:
                 for lc in cutlass.range(active_chunks, unroll=1):
                     active_idx = Int32(lc)
@@ -2402,10 +2410,13 @@ class UnifiedDecodeKernel:
                     gsum_frag[0] = global_sum[0]
                     gsum_frag[1] = global_sum[1]
 
-                    cute.arch.fence_view_async_shared()
-                    cute.arch.barrier(barrier_id=3, number_of_threads=self.math_threads)
-                    if tid == Int32(0):
-                        cute.arch.mbarrier_arrive(mbar_base + n_buf + cons_idx)
+                    if Int32(lc) + Int32(1) < active_chunks:
+                        cute.arch.fence_view_async_shared()
+                        cute.arch.barrier(
+                            barrier_id=3, number_of_threads=self.math_threads
+                        )
+                        if tid == Int32(0):
+                            cute.arch.mbarrier_arrive(mbar_base + n_buf + cons_idx)
                     cons_idx += Int32(1)
                     if cons_idx == Int32(n_buf):
                         cons_idx = Int32(0)
@@ -2529,6 +2540,7 @@ class UnifiedDecodeKernel:
                     has_attn_sink=(self.direct_output and self.has_attn_sink),
                     attn_sink=attn_sink,
                     head_base=head_base_stage,
+                    write_lse=self.write_lse,
                 )
             if cutlass.const_expr(self.use_pdl and not self.direct_output):
                 cute.arch.barrier(barrier_id=3, number_of_threads=self.math_threads)
@@ -2662,6 +2674,7 @@ def _sparse_mla_decode_grid_flat_launch(
     indexed_num_pages: int = 0,
     attn_sink: torch.Tensor | None = None,
     direct_output: bool = False,
+    write_lse: bool = True,
     use_pdl_override: bool | None = None,
     _prepared=None,
 ) -> None:
@@ -2808,6 +2821,7 @@ def _sparse_mla_decode_grid_flat_launch(
 
     direct_output = bool(direct_output)
     has_attn_sink = bool(direct_output and attn_sink is not None)
+    write_lse = bool((not direct_output) or write_lse)
     sink_t = attn_sink if has_attn_sink else mid_lse.as_strided((1,), (1,))
     args = (
         args[:-2]
@@ -2885,6 +2899,7 @@ def _sparse_mla_decode_grid_flat_launch(
         vector_q=vector_q,
         direct_output=direct_output,
         has_attn_sink=has_attn_sink,
+        write_lse=write_lse,
         use_pdl=use_pdl,
     )
     spec_fields = [
@@ -2916,6 +2931,7 @@ def _sparse_mla_decode_grid_flat_launch(
         key_field("v41_heads_per_block", int(v41_heads_per_block)),
         key_field("direct_output", int(direct_output)),
         key_field("has_attn_sink", int(has_attn_sink)),
+        key_field("write_lse", int(write_lse)),
         key_field("use_pdl", int(use_pdl)),
         tensor_key(
             "q_all",
@@ -3010,7 +3026,9 @@ def _sparse_mla_decode_grid_flat_launch(
         # v61: emit mbarrier_init_fence before CTA barrier after mbarrier_init.
         # v62: use explicit Int64 element offsets in empty-split mid_out/mid_lse stores.
         # v63: emit producer-warp sync_warp around SMEM-write arrives and expect_tx.
-        63,
+        # v64: M2 invalid tail-gather skip, M3 LDS.128+shfl SWA QK, last-chunk barrier
+        # elision, and direct_output return_lse=False LSE skip.
+        64,
         key_field(
             "latent_scale_identity",
             int(float(latent_scale) == 1.0 or bool(latent_scale_per_token)),
@@ -3072,6 +3090,7 @@ def _sparse_mla_decode_grid_op(
     v41_heads_per_block: int = 16,
     attn_sink: torch.Tensor | None = None,
     direct_output: bool = False,
+    write_lse: bool = True,
 ) -> None:
     _sparse_mla_decode_grid_flat_launch(
         q_all,
@@ -3108,6 +3127,7 @@ def _sparse_mla_decode_grid_op(
         v41_heads_per_block,
         attn_sink=attn_sink,
         direct_output=direct_output,
+        write_lse=write_lse,
     )
 
 
@@ -3147,6 +3167,7 @@ def _sparse_mla_decode_grid_fake(
     v41_heads_per_block: int = 16,
     attn_sink: torch.Tensor | None = None,
     direct_output: bool = False,
+    write_lse: bool = True,
 ) -> None:
     return None
 
@@ -3184,6 +3205,13 @@ class UnifiedDecodeLaunch:
     merge_program: object | None = None
     lse_program: object | None = None
     direct_output: bool = False
+    native_dsv41_h24: bool = False
+    h24_fused_merge: bool = False
+    h24_cw32: bool = False
+    h24_cw32_main_chunks: int = 0
+    h24_cw32_splits: int = 0
+    h24_q_rope: bool = False
+    h24_split_swa: bool = False
 
 
 def prepare_unified_decode_launch(
@@ -3209,6 +3237,9 @@ def prepare_unified_decode_launch(
     traits_override: UnifiedMLATraits | None = None,
     return_lse: bool = False,
     controls=None,
+    q_angles_present: bool = False,
+    split_swa_present: bool = False,
+    use_h24: bool | None = None,
 ) -> UnifiedDecodeLaunch:
     has_extra = indexed_k_cache is not None or indexed_indices is not None
     if has_extra != (
@@ -3297,11 +3328,41 @@ def prepare_unified_decode_launch(
     native_dsv41_fp8 = bool(
         int(traits.model_type) == int(ModelType.DSV41) and traits.fp8_internal
     )
-    hpb = (
-        int(v41_heads_per_block) if native_dsv41_fp8 else (8 if native_dsv4_h8 else 16)
+    from .h24_decode import (
+        is_h24_decode_eligible,
+        should_use_cw32,
+        should_use_fused_merge,
     )
-    h_blocks_full, rem_heads = divmod(heads, hpb)
-    h_blocks = h_blocks_full + bool(rem_heads)
+
+    native_dsv41_h24 = bool(
+        use_h24 is not False
+        and is_h24_decode_eligible(
+            q_all=q_all,
+            model_type=int(traits.model_type),
+            compute_mode=int(traits.compute_mode),
+            scale_format=int(traits.scale_format),
+            fp8_rope=bool(traits.fp8_rope),
+            per_token_len=True,
+            latent_scale_per_token=bool(traits.latent_scale_per_token),
+            v41_fp8_internal=native_dsv41_fp8,
+            topk=topk,
+            has_extra=has_extra,
+            extra_topk=extra_topk,
+        )
+    )
+    if native_dsv41_h24:
+        hpb = 24
+        h_blocks_full = 1
+        rem_heads = 0
+        h_blocks = 1
+    else:
+        hpb = (
+            int(v41_heads_per_block)
+            if native_dsv41_fp8
+            else (8 if native_dsv4_h8 else 16)
+        )
+        h_blocks_full, rem_heads = divmod(heads, hpb)
+        h_blocks = h_blocks_full + bool(rem_heads)
     preferred = (
         _dsv4_spark_short_gather_num_splits(
             rows=rows,
@@ -3323,6 +3384,29 @@ def prepare_unified_decode_launch(
         sm_count=sm_count,
         preferred_num_splits=preferred,
     )
+    direct_output = num_splits == 1
+    h24_cw32 = False
+    h24_cw32_main = 0
+    h24_cw32_splits = 0
+    h24_fused_merge = False
+    if native_dsv41_h24:
+        h24_cw32, h24_cw32_main, h24_cw32_splits = should_use_cw32(
+            rows,
+            has_extra=has_extra,
+            topk=topk,
+            extra_topk=extra_topk,
+            num_splits=num_splits,
+            chunks_per_split=chunks_per_split,
+            max_chunks_per_row=max_chunks,
+            direct_output=direct_output,
+            return_lse=bool(return_lse),
+        )
+        h24_fused_merge = bool(
+            not direct_output
+            and not h24_cw32
+            and not bool(return_lse)
+            and should_use_fused_merge(rows, num_splits)
+        )
     return UnifiedDecodeLaunch(
         traits=traits,
         rows=rows,
@@ -3355,7 +3439,14 @@ def prepare_unified_decode_launch(
             and (int(q_all.data_ptr()) if q_alignment is None else q_alignment) % 16
             == 0
         ),
-        direct_output=(num_splits == 1),
+        direct_output=direct_output,
+        native_dsv41_h24=native_dsv41_h24,
+        h24_fused_merge=h24_fused_merge,
+        h24_cw32=h24_cw32,
+        h24_cw32_main_chunks=h24_cw32_main,
+        h24_cw32_splits=h24_cw32_splits,
+        h24_q_rope=bool(native_dsv41_h24 and q_angles_present),
+        h24_split_swa=bool(native_dsv41_h24 and split_swa_present),
     )
 
 
@@ -3376,7 +3467,8 @@ def compile_unified_decode_launch(
     with compile_only_launches():
         run_unified_decode(prepared=prepared, resolved_programs=resolved, **run_kwargs)
     grid_count = int(prepared.h_blocks_full > 0) + int(prepared.rem_heads > 0)
-    if prepared.direct_output:
+    skip_merge = bool(prepared.direct_output or prepared.h24_fused_merge)
+    if skip_merge:
         expected = grid_count
     else:
         expected = grid_count + 1 + int(prepared.return_lse)
@@ -3390,10 +3482,8 @@ def compile_unified_decode_launch(
     launch = replace(
         prepared,
         grid_programs=tuple(resolved[:grid_count]),
-        merge_program=None if prepared.direct_output else resolved[grid_count],
-        lse_program=(
-            None if prepared.direct_output or not prepared.return_lse else resolved[-1]
-        ),
+        merge_program=None if skip_merge else resolved[grid_count],
+        lse_program=(None if skip_merge or not prepared.return_lse else resolved[-1]),
     )
     return attach_programs(launch, *resolved)
 
@@ -3432,6 +3522,11 @@ def run_unified_decode(
     traits_override: UnifiedMLATraits | None = None,
     prepared: UnifiedDecodeLaunch | None = None,
     resolved_programs: list[object] | None = None,
+    q_angles: torch.Tensor | None = None,
+    swa_history: torch.Tensor | None = None,
+    swa_history_rows: torch.Tensor | None = None,
+    split_arrive: torch.Tensor | None = None,
+    use_h24: bool | None = None,
 ):
     """Active SM120 sparse-MLA decode: kernel (split-K partials) + merge.
 
@@ -3579,7 +3674,7 @@ def run_unified_decode(
                 raise RuntimeError(
                     "prepared unified decode is missing resident grid launchers"
                 )
-            if not prepared.direct_output:
+            if not (prepared.direct_output or prepared.h24_fused_merge):
                 if prepared.merge_program is None:
                     raise RuntimeError(
                         "prepared unified decode is missing its merge launcher"
@@ -3596,6 +3691,7 @@ def run_unified_decode(
         h_blocks = prepared.h_blocks
         native_dsv4_h16 = prepared.native_dsv4_h16
         native_dsv4_h8 = prepared.native_dsv4_h8
+        native_dsv41_h24 = prepared.native_dsv41_h24
         if model_type == ModelType.DSV41 and (
             v41_compute_mode != ("fp8" if prepared.native_dsv41_fp8 else "bf16")
             or (
@@ -3676,7 +3772,30 @@ def run_unified_decode(
         native_dsv41_fp8 = int(model_type) == int(ModelType.DSV41) and bool(
             traits.fp8_internal
         )
-        if native_dsv4_h8 or native_dsv41_fp8:
+        from .h24_decode import is_h24_decode_eligible
+
+        native_dsv41_h24 = bool(
+            use_h24 is not False
+            and is_h24_decode_eligible(
+                q_all=q_all,
+                model_type=int(model_type),
+                compute_mode=int(traits.compute_mode),
+                scale_format=int(traits.scale_format),
+                fp8_rope=bool(traits.fp8_rope),
+                per_token_len=True,
+                latent_scale_per_token=bool(traits.latent_scale_per_token),
+                v41_fp8_internal=native_dsv41_fp8,
+                topk=topk,
+                has_extra=has_extra,
+                extra_topk=extra_topk,
+            )
+        )
+        if native_dsv41_h24:
+            hpb = 24
+            h_blocks_full = 1
+            rem_heads = 0
+            h_blocks = 1
+        elif native_dsv4_h8 or native_dsv41_fp8:
             hpb = int(v41_heads_per_block) if native_dsv41_fp8 else 8
             h_blocks_full = heads // hpb
             rem_heads = heads % hpb
@@ -3787,13 +3906,46 @@ def run_unified_decode(
     direct_output = (
         bool(prepared.direct_output) if prepared is not None else (num_splits == 1)
     )
+    if prepared is not None:
+        h24_cw32 = bool(prepared.h24_cw32)
+        h24_cw32_main = int(prepared.h24_cw32_main_chunks)
+        h24_cw32_splits = int(prepared.h24_cw32_splits)
+        h24_fused_merge = bool(prepared.h24_fused_merge)
+    elif native_dsv41_h24:
+        from .h24_decode import should_use_cw32, should_use_fused_merge
+
+        h24_cw32, h24_cw32_main, h24_cw32_splits = should_use_cw32(
+            rows,
+            has_extra=has_extra,
+            topk=topk,
+            extra_topk=extra_topk,
+            num_splits=num_splits,
+            chunks_per_split=chunks_per_split,
+            max_chunks_per_row=max_chunks,
+            direct_output=direct_output,
+            return_lse=bool(return_lse),
+        )
+        h24_fused_merge = bool(
+            not direct_output
+            and not h24_cw32
+            and not bool(return_lse)
+            and should_use_fused_merge(rows, num_splits)
+        )
+    else:
+        h24_cw32 = False
+        h24_cw32_main = 0
+        h24_cw32_splits = 0
+        h24_fused_merge = False
     LAST_DECODE_PLAN.clear()
     LAST_DECODE_PLAN.update(
         model_type=str(model_type),
         native_glm_h8=native_glm_h8,
         native_dsv4_h8=native_dsv4_h8,
         native_dsv4_h16=native_dsv4_h16,
-        heads_per_block=(8 if native_h8 else 16),
+        native_dsv41_h24=native_dsv41_h24,
+        h24_fused_merge=h24_fused_merge,
+        h24_cw32=h24_cw32,
+        heads_per_block=(24 if native_dsv41_h24 else (8 if native_h8 else 16)),
         math_warps=(4 if native_h8 else 8),
         block_threads=(
             160
@@ -3853,6 +4005,10 @@ def run_unified_decode(
             raise ValueError("SM120 sparse MLA decode out must be contiguous")
         output = out
     else:
+        if workspace.output_buffer is None:
+            raise RuntimeError(
+                "SM120 sparse MLA decode workspace has no internal output buffer; pass out="
+            )
         output = workspace.output_buffer.as_strided(
             (rows, heads, d_v), workspace.output_buffer.stride()
         )
@@ -3873,18 +4029,20 @@ def run_unified_decode(
                 "SM120 sparse MLA decode workspace is missing final_lse/tmp_lse"
             )
         grid_lse = lse_dest.unsqueeze(2)
+        merge_splits = 1
     else:
         if workspace.tmp_output is None or workspace.tmp_lse is None:
             raise RuntimeError(
                 "SM120 sparse MLA decode workspace is missing mid_out/mid_lse"
             )
+        merge_splits = h24_cw32_splits if h24_cw32 else num_splits
         # mid_out / mid_lse views over the workspace split buffers (the merge's
         # exact tmp_output[rows,heads,chunks,dim] / tmp_lse[rows,heads,chunks]).
         grid_out = workspace.tmp_output.as_strided(
-            (rows, heads, num_splits, d_v), workspace.tmp_output.stride()
+            (rows, heads, merge_splits, d_v), workspace.tmp_output.stride()
         )
         grid_lse = workspace.tmp_lse.as_strided(
-            (rows, heads, num_splits), workspace.tmp_lse.stride()
+            (rows, heads, merge_splits), workspace.tmp_lse.stride()
         )
         lse_dest = None
 
@@ -3983,6 +4141,7 @@ def run_unified_decode(
                 indexed_num_pages=int(indexed_k_cache.shape[0]) if has_extra else 0,
                 attn_sink=attn_sink if direct_output else None,
                 direct_output=direct_output,
+                write_lse=(not direct_output) or bool(return_lse),
                 _prepared=prepared_program,
             )
             if resolved_programs is not None:
@@ -3996,20 +4155,111 @@ def run_unified_decode(
             *args,
             attn_sink if direct_output else None,
             direct_output,
+            (not direct_output) or bool(return_lse),
         )
 
-    if h_blocks_full > 0:
-        # FULL HPB head-blocks (the base path when heads is a multiple of HPB).
-        _launch_grid(h_blocks_full, hpb, 0)
-    if rem_heads:
-        # REMAINDER tail head-block: preserve the physical tail block offset.
-        _launch_grid(1, rem_heads, h_blocks_full)
+    if native_dsv41_h24:
+        from .h24_decode import (
+            CAND_WINDOW,
+            CAND_WINDOW_32,
+            launch_h24_decode,
+            shared_split_arrive,
+        )
+
+        if swa_len_t is None:
+            swa_len_t = torch.full(
+                (rows,), topk, dtype=torch.int32, device=q_all.device
+            )
+        if has_extra and extra_len_t is None:
+            extra_len_t = torch.full(
+                (rows,), extra_topk, dtype=torch.int32, device=q_all.device
+            )
+        h24_extra_len = extra_len_t if has_extra else swa_len_t
+        split_swa = (
+            (swa_history, swa_history_rows)
+            if swa_history is not None and swa_history_rows is not None
+            else None
+        )
+        if (swa_history is None) != (swa_history_rows is None):
+            raise ValueError(
+                "swa_history and swa_history_rows must be provided together"
+            )
+        arrive_t = split_arrive
+        if h24_fused_merge and arrive_t is None:
+            arrive_t = shared_split_arrive(
+                q_all.device,
+                min_rows=prepared.rows if prepared is not None else rows,
+                like=q_all,
+            )
+        cw_i = CAND_WINDOW_32 if h24_cw32 else CAND_WINDOW
+        h24_main_chunks = h24_cw32_main if h24_cw32 else num_main_chunks
+        h24_splits = h24_cw32_splits if h24_cw32 else num_splits
+        if h24_cw32:
+            cw32_total = h24_main_chunks + (
+                (extra_topk + CAND_WINDOW_32 - 1) // CAND_WINDOW_32 if has_extra else 0
+            )
+            h24_cps = max(1, (cw32_total + h24_splits - 1) // h24_splits)
+        else:
+            h24_cps = chunks_per_split
+        prepared_h24_prog = (
+            prepared.grid_programs[0]
+            if prepared is not None and not compile_only_launches_enabled()
+            else None
+        )
+        launched = launch_h24_decode(
+            q_all,
+            kv_flat,
+            swa_indices,
+            grid_out,
+            grid_lse,
+            swa_len_t,
+            extra_kv_flat,
+            extra_indices_t,
+            h24_extra_len,
+            float(sm_scale),
+            float(latent_scale),
+            int(swa_page_size),
+            int(topk),
+            int(extra_topk),
+            int(h24_main_chunks),
+            int(h24_splits),
+            int(h24_cps),
+            int(stride_kv_block),
+            int(pbs_extra),
+            int(stride_extra_kv_block),
+            indexed_page_table,
+            int(indexed_k_cache.shape[0]) if has_extra else 0,
+            has_extra=bool(has_extra),
+            angles=q_angles,
+            output=output if (direct_output or h24_fused_merge) else None,
+            attn_sink=attn_sink if (direct_output or h24_fused_merge) else None,
+            split_swa=split_swa,
+            split_arrive=arrive_t,
+            cand_window=cw_i,
+            _prepared=prepared_h24_prog,
+        )
+        if resolved_programs is not None:
+            if launched is None:
+                raise RuntimeError(
+                    "H24 unified decode grid preparation did not return a launcher"
+                )
+            resolved_programs.append(launched)
+    else:
+        if h_blocks_full > 0:
+            # FULL HPB head-blocks (the base path when heads is a multiple of HPB).
+            _launch_grid(h_blocks_full, hpb, 0)
+        if rem_heads:
+            # REMAINDER tail head-block: preserve the physical tail block offset.
+            _launch_grid(1, rem_heads, h_blocks_full)
 
     if direct_output:
         if not return_lse:
             return output
         lse = lse_dest if lse_scale == "base2" else lse_dest.mul_(_LN2)
         return output, lse
+
+    if h24_fused_merge:
+        return output
 
     from .merge import (
         build_sparse_mla_split_decode_merge_binding,
@@ -4021,7 +4271,7 @@ def run_unified_decode(
         tmp_lse=grid_lse,
         num_chunks_ptr=workspace.num_chunks_ptr,
         output=output,
-        num_chunks=num_splits,
+        num_chunks=merge_splits,
         attn_sink=attn_sink,
         scratch=workspace,
     )
@@ -4044,7 +4294,7 @@ def run_unified_decode(
         workspace=workspace,
         q_rows=rows,
         num_heads=heads,
-        launch_num_chunks=num_splits,
+        launch_num_chunks=merge_splits,
         scale=("natural" if attn_sink is not None else lse_scale),
         _prepared=None if prepared is None else prepared.lse_program,
         resolved_programs=resolved_programs,

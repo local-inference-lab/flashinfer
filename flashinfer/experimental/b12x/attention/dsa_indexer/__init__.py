@@ -54,6 +54,7 @@ META = OpMeta(
         "quantize_q_mxfp4",
         "quantize_write_index_k_mxfp4",
         "scratch_specs",
+        "merge_state_numel",
         "invocation_from_descriptors",
         "invocation_from_tensors",
         "index_mxfp4_page_bytes",

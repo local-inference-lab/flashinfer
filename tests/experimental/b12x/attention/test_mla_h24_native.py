@@ -1,0 +1,718 @@
+"""GPU numerical-parity tests for native SM120 H24 MLA prefill/decode, merge, metadata, and compress."""
+
+from __future__ import annotations
+
+import math
+
+import pytest
+import torch
+
+_SM_SCALE = 1.0 / math.sqrt(512.0)
+
+
+def _make_dsv41_caches(device, gen, *, swa_len: int, idx_len: int, page_size: int = 64):
+    from b12x.attention._shared.mla.compressed_reference import (
+        pack_deepseek_v41_cache_reference,
+    )
+
+    n_swa = max(((swa_len + page_size - 1) // page_size) * page_size, page_size)
+    swa_kv = (torch.randn((n_swa, 512), device=device, generator=gen) * 0.25).bfloat16()
+    swa_cache = pack_deepseek_v41_cache_reference(
+        swa_kv, page_size=page_size, cache_kind="swa"
+    )
+    n_idx = max(((idx_len + page_size - 1) // page_size) * page_size, page_size)
+    idx_kv = (torch.randn((n_idx, 512), device=device, generator=gen) * 0.25).bfloat16()
+    idx_cache = pack_deepseek_v41_cache_reference(
+        idx_kv, page_size=page_size, cache_kind="indexed"
+    )
+    return swa_cache, idx_cache
+
+
+def _apply_q_rope_ref(q: torch.Tensor, angles: torch.Tensor) -> torch.Tensor:
+    out = q.clone()
+    tail = out[..., 448:512].float()
+    even = tail[..., 0::2]
+    odd = tail[..., 1::2]
+    cos = angles[:, :32].unsqueeze(1)
+    sin = angles[:, 32:64].unsqueeze(1)
+    rot_e = even * cos - odd * sin
+    rot_o = odd * cos + even * sin
+    rot = torch.empty_like(tail)
+    rot[..., 0::2] = rot_e
+    rot[..., 1::2] = rot_o
+    out[..., 448:512] = rot.bfloat16()
+    return out
+
+
+@pytest.mark.parametrize(
+    ("rows", "swa_w", "idx_w", "use_rope", "use_sink"),
+    [
+        (32, 128, 256, False, True),  # H24PrefillSplitKernel (<= 128 rows)
+        (130, 128, 256, False, True),  # H24PrefillKernel V2 single-pass (> 128 rows)
+        (140, 128, 256, True, True),  # H24PrefillKernel V2 + fused Q-RoPE
+        (64, 128, 0, False, False),  # single-cache SWA only
+    ],
+)
+def test_h24_prefill_native_parity_vs_mg_reference(
+    rows: int, swa_w: int, idx_w: int, use_rope: bool, use_sink: bool
+) -> None:
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required")
+    from b12x.attention._shared.mla.prefill import run_unified_prefill
+    from b12x.attention._shared.mla.traits import (
+        ComputeMode,
+        ModelType,
+        ScaleFormat,
+        make_unified_traits,
+    )
+
+    device = torch.device("cuda")
+    page_size = 64
+    gen = torch.Generator(device=device).manual_seed(
+        2400 + rows + idx_w + int(use_rope)
+    )
+    traits = make_unified_traits(
+        ModelType.DSV41, ComputeMode.BF16, ScaleFormat.NVFP4_E4M3, fp8_rope=False
+    )
+    swa_cache, idx_cache = _make_dsv41_caches(
+        device, gen, swa_len=max(swa_w, 64), idx_len=max(idx_w, 64), page_size=page_size
+    )
+    q = (torch.randn((rows, 24, 512), device=device, generator=gen) * 0.25).bfloat16()
+    sink = (
+        (torch.randn((24,), device=device, dtype=torch.float32, generator=gen) * 0.1)
+        if use_sink
+        else None
+    )
+    theta = torch.randn((rows, 32), device=device, dtype=torch.float32, generator=gen)
+    angles = torch.cat([torch.cos(theta), torch.sin(theta)], dim=-1).contiguous()
+
+    swa_indices = (
+        torch.arange(swa_w, device=device, dtype=torch.int32)
+        .unsqueeze(0)
+        .expand(rows, -1)
+        .contiguous()
+    )
+    swa_lengths = torch.full((rows,), swa_w, device=device, dtype=torch.int32)
+    swa_lengths[0] = 0
+    swa_lengths[1] = min(19, swa_w)
+
+    extra_kwargs = {}
+    if idx_w > 0:
+        idx_indices = (
+            torch.arange(idx_w, device=device, dtype=torch.int32)
+            .unsqueeze(0)
+            .expand(rows, -1)
+            .contiguous()
+        )
+        idx_lengths = torch.full((rows,), idx_w, device=device, dtype=torch.int32)
+        idx_lengths[0] = 0
+        idx_lengths[1] = min(37, idx_w)
+        extra_kwargs = dict(
+            extra_kv_cache=idx_cache,
+            extra_indices=idx_indices,
+            extra_topk_length=idx_lengths,
+            extra_page_block_size=page_size,
+        )
+
+    out_h24, lse_h24 = run_unified_prefill(
+        q=q,
+        kv_cache=swa_cache,
+        topk_indices=swa_indices,
+        sm_scale=_SM_SCALE,
+        page_block_size=page_size,
+        topk_length=swa_lengths,
+        attn_sink=sink,
+        traits_override=traits,
+        mg_enabled=True,
+        q_angles=angles if use_rope else None,
+        use_h24=True,
+        **extra_kwargs,
+    )
+    out_ref, lse_ref = run_unified_prefill(
+        q=_apply_q_rope_ref(q, angles) if use_rope else q,
+        kv_cache=swa_cache,
+        topk_indices=swa_indices,
+        sm_scale=_SM_SCALE,
+        page_block_size=page_size,
+        topk_length=swa_lengths,
+        attn_sink=sink,
+        traits_override=traits,
+        mg_enabled=True,
+        use_h24=False,
+        **extra_kwargs,
+    )
+    torch.cuda.synchronize(device)
+
+    max_o_err = (out_h24.float() - out_ref.float()).abs().max().item()
+    assert max_o_err <= 2e-2, f"H24 prefill max O err {max_o_err}"
+    finite = torch.isfinite(lse_ref)
+    assert torch.equal(torch.isfinite(lse_h24), finite)
+    if finite.any():
+        max_lse_err = (lse_h24[finite] - lse_ref[finite]).abs().max().item()
+        assert max_lse_err <= 5e-3, f"H24 prefill max LSE err {max_lse_err}"
+
+
+@pytest.mark.parametrize("rows", [32, 130])
+def test_h24_prefill_fused_mxfp8_tdg_parity(rows: int) -> None:
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required")
+    from b12x.attention._shared.mla.h24_prefill import run_h24_prefill
+    from b12x.gemm._shared.wo_mxfp8 import (
+        empty_mxfp8_rows_for_dense_gemm,
+        quantize_wo_a_input_inv_rope_mxfp8,
+    )
+
+    device = torch.device("cuda")
+    page_size = 64
+    gen = torch.Generator(device=device).manual_seed(2490 + rows)
+    swa_cache, idx_cache = _make_dsv41_caches(
+        device, gen, swa_len=128, idx_len=256, page_size=page_size
+    )
+    q = (torch.randn((rows, 24, 512), device=device, generator=gen) * 0.25).bfloat16()
+    sink = torch.randn((24,), device=device, dtype=torch.float32, generator=gen) * 0.1
+    swa_indices = (
+        torch.arange(128, device=device, dtype=torch.int32)
+        .unsqueeze(0)
+        .expand(rows, -1)
+        .contiguous()
+    )
+    idx_indices = (
+        torch.arange(256, device=device, dtype=torch.int32)
+        .unsqueeze(0)
+        .expand(rows, -1)
+        .contiguous()
+    )
+    swa_lengths = torch.full((rows,), 128, device=device, dtype=torch.int32)
+    idx_lengths = torch.full((rows,), 256, device=device, dtype=torch.int32)
+    swa_lengths[0] = 0
+    idx_lengths[0] = 0
+    theta = torch.randn((rows, 32), device=device, dtype=torch.float32, generator=gen)
+    inv_angles = torch.cat([torch.cos(theta), torch.sin(theta)], dim=-1).contiguous()
+
+    # BF16 H24 output -> reference WO inv-RoPE MXFP8 quant
+    out_bf16, lse_bf16 = run_h24_prefill(
+        q,
+        swa_cache,
+        swa_indices,
+        sm_scale=_SM_SCALE,
+        page_block_size=page_size,
+        topk_length=swa_lengths,
+        attn_sink=sink,
+        extra_kv_cache=idx_cache,
+        extra_indices=idx_indices,
+        extra_topk_length=idx_lengths,
+        extra_page_block_size=page_size,
+        num_splits=1 if rows > 128 else 4,
+    )
+    groups, hpg = 3, 8
+    xq_ref = empty_mxfp8_rows_for_dense_gemm(
+        rows, hpg * 512, num_groups=groups, device=device
+    )
+    positions = torch.arange(rows, device=device, dtype=torch.int64)
+    quantize_wo_a_input_inv_rope_mxfp8(
+        out_bf16,
+        positions,
+        inv_angles,
+        groups=groups,
+        heads_per_group=hpg,
+        nope_dim=448,
+        rope_dim=64,
+        out=xq_ref,
+    )
+
+    xq_h24 = empty_mxfp8_rows_for_dense_gemm(
+        rows, hpg * 512, num_groups=groups, device=device
+    )
+    _, _, lse_mxfp8 = run_h24_prefill(
+        q,
+        swa_cache,
+        swa_indices,
+        sm_scale=_SM_SCALE,
+        page_block_size=page_size,
+        topk_length=swa_lengths,
+        attn_sink=sink,
+        extra_kv_cache=idx_cache,
+        extra_indices=idx_indices,
+        extra_topk_length=idx_lengths,
+        extra_page_block_size=page_size,
+        out_mxfp8_values=xq_h24.values,
+        out_mxfp8_scale_mma=xq_h24.scale_mma,
+        inv_rope_angles=inv_angles,
+        mxfp8_heads_per_group=hpg,
+        num_splits=1 if rows > 128 else 4,
+    )
+    torch.cuda.synchronize(device)
+
+    # Non-empty rows match bit-exact on MXFP8 values and scale_mma!
+    assert torch.equal(
+        xq_h24.values[1:].view(torch.uint8), xq_ref.values[1:].view(torch.uint8)
+    )
+    assert torch.equal(
+        xq_h24.scale_mma.view(torch.uint8), xq_ref.scale_mma.view(torch.uint8)
+    )
+    assert (lse_mxfp8 - lse_bf16).abs().max().item() <= 1e-4
+
+
+def _make_decode_workspace(
+    rows: int, heads: int, max_splits: int, device: torch.device
+):
+    from types import SimpleNamespace
+
+    storage = torch.empty(
+        rows * heads * max_splits * 512, dtype=torch.bfloat16, device=device
+    )
+    tmp_output = storage.as_strided(
+        (rows, heads, max_splits, 512),
+        (heads * 512, 512, rows * heads * 512, 1),
+    )
+    return SimpleNamespace(
+        max_chunks_per_row=max_splits,
+        num_chunks_value=max_splits,
+        tmp_output=tmp_output,
+        tmp_lse=torch.empty(
+            (rows, heads, max_splits), dtype=torch.float32, device=device
+        ),
+        output_buffer=torch.empty(
+            (rows, heads, 512), dtype=torch.bfloat16, device=device
+        ),
+        final_lse=torch.empty((rows, heads), dtype=torch.float32, device=device),
+        num_chunks_ptr=torch.full((1,), max_splits, dtype=torch.int32, device=device),
+    )
+
+
+@pytest.mark.parametrize("rows", [1, 6, 16, 48, 64])
+@pytest.mark.parametrize("use_rope", [False, True])
+def test_h24_decode_native_parity_vs_16_plus_8_reference(
+    rows: int, use_rope: bool
+) -> None:
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required")
+    from b12x.attention._shared.mla.kernel import run_unified_decode
+    from b12x.attention._shared.mla.traits import (
+        ComputeMode,
+        ModelType,
+        ScaleFormat,
+        make_unified_traits,
+    )
+
+    device = torch.device("cuda")
+    page_size = 64
+    swa_w, idx_w = 512, 1024
+    gen = torch.Generator(device=device).manual_seed(3400 + rows * 17 + int(use_rope))
+    traits = make_unified_traits(
+        ModelType.DSV41, ComputeMode.BF16, ScaleFormat.NVFP4_E4M3, fp8_rope=False
+    )
+    swa_cache, idx_cache = _make_dsv41_caches(
+        device, gen, swa_len=swa_w, idx_len=idx_w, page_size=page_size
+    )
+    q = (torch.randn((rows, 24, 512), device=device, generator=gen) * 0.25).bfloat16()
+    sink = torch.randn((24,), device=device, dtype=torch.float32, generator=gen) * 0.1
+    theta = torch.randn((rows, 32), device=device, dtype=torch.float32, generator=gen)
+    angles = torch.cat([torch.cos(theta), torch.sin(theta)], dim=-1).contiguous()
+
+    swa_indices = (
+        torch.arange(swa_w, device=device, dtype=torch.int32)
+        .unsqueeze(0)
+        .expand(rows, -1)
+        .contiguous()
+    )
+    idx_indices = (
+        torch.arange(idx_w, device=device, dtype=torch.int32)
+        .unsqueeze(0)
+        .expand(rows, -1)
+        .contiguous()
+    )
+    swa_lengths = torch.full((rows,), swa_w, device=device, dtype=torch.int32)
+    idx_lengths = torch.full((rows,), idx_w, device=device, dtype=torch.int32)
+    if rows > 1:
+        swa_lengths[0] = 0
+        idx_lengths[0] = 0
+
+    ws_h24 = _make_decode_workspace(rows, 24, 32, device)
+    ws_ref = _make_decode_workspace(rows, 24, 32, device)
+
+    out_h24, lse_h24 = run_unified_decode(
+        q_all=q,
+        swa_k_cache=swa_cache,
+        swa_indices=swa_indices,
+        swa_topk_lengths=swa_lengths,
+        workspace=ws_h24,
+        sm_scale=_SM_SCALE,
+        swa_page_size=page_size,
+        indexed_k_cache=idx_cache,
+        indexed_indices=idx_indices,
+        indexed_topk_lengths=idx_lengths,
+        indexed_page_size=page_size,
+        attn_sink=sink,
+        return_lse=True,
+        v41_compute_mode="bf16",
+        traits_override=traits,
+        q_angles=angles if use_rope else None,
+        use_h24=True,
+    )
+    out_ref, lse_ref = run_unified_decode(
+        q_all=_apply_q_rope_ref(q, angles) if use_rope else q,
+        swa_k_cache=swa_cache,
+        swa_indices=swa_indices,
+        swa_topk_lengths=swa_lengths,
+        workspace=ws_ref,
+        sm_scale=_SM_SCALE,
+        swa_page_size=page_size,
+        indexed_k_cache=idx_cache,
+        indexed_indices=idx_indices,
+        indexed_topk_lengths=idx_lengths,
+        indexed_page_size=page_size,
+        attn_sink=sink,
+        return_lse=True,
+        v41_compute_mode="bf16",
+        traits_override=traits,
+        use_h24=False,
+    )
+    torch.cuda.synchronize(device)
+
+    max_o_err = (out_h24.float() - out_ref.float()).abs().max().item()
+    assert max_o_err <= 2e-2, (
+        f"H24 decode (M={rows}, rope={use_rope}) max O err {max_o_err}"
+    )
+    max_lse_err = (lse_h24 - lse_ref).abs().max().item()
+    assert max_lse_err <= 5e-3, f"H24 decode (M={rows}) max LSE err {max_lse_err}"
+
+
+def test_h24_decode_c1_cw32_and_c16_cw32_direct() -> None:
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required")
+    from b12x.attention._shared.mla.h24_decode import run_h24_decode
+    from b12x.attention._shared.mla.kernel import run_unified_decode
+    from b12x.attention._shared.mla.traits import (
+        ComputeMode,
+        ModelType,
+        ScaleFormat,
+        make_unified_traits,
+    )
+
+    device = torch.device("cuda")
+    page_size = 64
+    swa_w, idx_w = 512, 2048
+    gen = torch.Generator(device=device).manual_seed(3555)
+    traits = make_unified_traits(
+        ModelType.DSV41, ComputeMode.BF16, ScaleFormat.NVFP4_E4M3, fp8_rope=False
+    )
+    swa_cache, idx_cache = _make_dsv41_caches(
+        device, gen, swa_len=swa_w, idx_len=idx_w, page_size=page_size
+    )
+    sink = torch.randn((24,), device=device, dtype=torch.float32, generator=gen) * 0.1
+
+    # Also build an equivalent SPLIT_SWA representation (64 history tokens + 64 tail tokens per block)
+    num_blocks = swa_w // 128
+    swa_u8_blocks = swa_cache[: swa_w // page_size].view(num_blocks, 2, page_size, 528)
+    hist_cache = swa_u8_blocks[:, 0].contiguous().view(num_blocks, page_size * 528)
+    tail_cache = swa_u8_blocks[:, 1].contiguous().view(num_blocks, page_size * 528)
+    hist_rows = torch.arange(num_blocks, device=device, dtype=torch.int64)
+
+    for rows, num_splits, cw, fused_merge, use_split_swa in [
+        (6, 20, 32, False, True),  # C1_CW32 S=20 + SPLIT_SWA
+        (64, 4, 32, False, False),  # C16_CW32 S=4 + balanced ranges
+        (48, 4, 64, True, False),  # CW64 S=4 + atomic FUSED_MERGE + balanced ranges
+        (64, 4, 64, True, True),  # CW64 S=4 + atomic FUSED_MERGE + SPLIT_SWA
+    ]:
+        q = (
+            torch.randn((rows, 24, 512), device=device, generator=gen) * 0.25
+        ).bfloat16()
+        swa_indices = (
+            torch.arange(swa_w, device=device, dtype=torch.int32)
+            .unsqueeze(0)
+            .expand(rows, -1)
+            .contiguous()
+        )
+        idx_indices = (
+            torch.arange(idx_w, device=device, dtype=torch.int32)
+            .unsqueeze(0)
+            .expand(rows, -1)
+            .contiguous()
+        )
+        swa_lengths = torch.full((rows,), swa_w, device=device, dtype=torch.int32)
+        idx_lengths = torch.full((rows,), idx_w, device=device, dtype=torch.int32)
+
+        out_h24 = run_h24_decode(
+            q,
+            tail_cache if use_split_swa else swa_cache,
+            swa_indices,
+            swa_lengths,
+            sm_scale=_SM_SCALE,
+            swa_page_size=page_size,
+            indexed_k_cache=idx_cache,
+            indexed_indices=idx_indices,
+            indexed_topk_lengths=idx_lengths,
+            indexed_page_size=page_size,
+            attn_sink=sink,
+            return_lse=False,
+            swa_history=hist_cache if use_split_swa else None,
+            swa_history_rows=hist_rows if use_split_swa else None,
+            swa_history_tokens=page_size,
+            num_splits=num_splits,
+            cand_window=cw,
+            fused_merge=fused_merge,
+        )
+        ws_ref = _make_decode_workspace(rows, 24, 32, device)
+        out_ref = run_unified_decode(
+            q_all=q,
+            swa_k_cache=swa_cache,
+            swa_indices=swa_indices,
+            swa_topk_lengths=swa_lengths,
+            workspace=ws_ref,
+            sm_scale=_SM_SCALE,
+            swa_page_size=page_size,
+            indexed_k_cache=idx_cache,
+            indexed_indices=idx_indices,
+            indexed_topk_lengths=idx_lengths,
+            indexed_page_size=page_size,
+            attn_sink=sink,
+            return_lse=False,
+            v41_compute_mode="bf16",
+            traits_override=traits,
+            use_h24=False,
+        )
+        torch.cuda.synchronize(device)
+        max_o_err = (out_h24.float() - out_ref.float()).abs().max().item()
+        assert max_o_err <= 2e-2, (
+            f"M={rows} S={num_splits} cw={cw} fused={fused_merge} split_swa={use_split_swa}: "
+            f"max O err {max_o_err}"
+        )
+
+
+@pytest.mark.parametrize("rows,num_splits", [(4, 20), (48, 4), (64, 5), (128, 4)])
+def test_mla_merge_split_d_c1_fast_reg_direct_parity(
+    rows: int, num_splits: int
+) -> None:
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required")
+    from b12x.attention._shared.mla.merge import run_sparse_mla_split_decode_merge
+
+    device = torch.device("cuda")
+    heads, d_v = 24, 512
+    gen = torch.Generator(device=device).manual_seed(7700 + rows * 31 + num_splits)
+    storage = torch.empty(
+        rows * heads * num_splits * d_v, dtype=torch.bfloat16, device=device
+    )
+    mid_out = storage.as_strided(
+        (rows, heads, num_splits, d_v),
+        (heads * d_v, d_v, rows * heads * d_v, 1),
+    )
+    mid_out.copy_(
+        (
+            torch.randn((rows, heads, num_splits, d_v), device=device, generator=gen)
+            * 0.5
+        ).bfloat16()
+    )
+    mid_lse = (
+        torch.randn(
+            (rows, heads, num_splits), device=device, dtype=torch.float32, generator=gen
+        )
+        * 2.0
+    )
+    mid_lse[:, :, -1] = float("-inf")
+    attn_sink = (
+        torch.randn((heads,), device=device, dtype=torch.float32, generator=gen) * 0.2
+    )
+    num_chunks_ptr = torch.full((1,), num_splits, dtype=torch.int32, device=device)
+
+    out = torch.empty((rows, heads, d_v), dtype=torch.bfloat16, device=device)
+    run_sparse_mla_split_decode_merge(
+        tmp_output=mid_out,
+        tmp_lse=mid_lse,
+        num_chunks_ptr=num_chunks_ptr,
+        num_chunks=num_splits,
+        attn_sink=attn_sink,
+        output=out,
+    )
+    torch.cuda.synchronize(device)
+
+    # Exact FP32 reference in base-2 log space
+    sink_log2 = attn_sink.view(1, heads, 1) * (1.0 / math.log(2.0))
+    all_lse = torch.cat([mid_lse, sink_log2.expand(rows, heads, 1)], dim=-1)
+    m = all_lse.max(dim=-1, keepdim=True).values
+    w = torch.exp2(mid_lse - m)
+    w_sink = torch.exp2(sink_log2 - m)
+    denom = w.sum(dim=-1, keepdim=True) + w_sink
+    ref_out = ((w.unsqueeze(-1) * mid_out.float()).sum(dim=2) / denom).bfloat16()
+
+    assert (out.float() - ref_out.float()).abs().max().item() <= 2e-2
+
+
+@pytest.mark.parametrize("page_size", [64, 128, 96])
+@pytest.mark.parametrize("use_request_ids", [False, True])
+def test_fast_map_indexed_pages_parity(page_size: int, use_request_ids: bool) -> None:
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required")
+    from b12x.attention.compressed_sparse_mla._metadata import map_indexed_pages
+
+    device = torch.device("cuda")
+    rows, topk, n_pages, pool_pages = 37, 2048, 32, 600
+    gen = torch.Generator(device=device).manual_seed(
+        8100 + page_size + int(use_request_ids)
+    )
+    num_reqs = 5 if use_request_ids else rows
+    page_table = torch.randint(
+        0,
+        pool_pages,
+        (num_reqs, n_pages),
+        device=device,
+        dtype=torch.int32,
+        generator=gen,
+    )
+    request_ids = (
+        torch.randint(
+            0, num_reqs, (rows,), device=device, dtype=torch.int32, generator=gen
+        )
+        if use_request_ids
+        else None
+    )
+    raw = torch.randint(
+        -4,
+        n_pages * page_size,
+        (rows, topk),
+        device=device,
+        dtype=torch.int32,
+        generator=gen,
+    )
+    lengths = torch.randint(
+        0, topk + 1, (rows,), device=device, dtype=torch.int32, generator=gen
+    )
+    lengths[0] = 0
+    storage = torch.empty((rows * topk,), device=device, dtype=torch.int32)
+
+    out = map_indexed_pages(
+        raw,
+        lengths,
+        page_table,
+        storage,
+        page_size=page_size,
+        num_pages=pool_pages,
+        request_ids=request_ids,
+    )
+    torch.cuda.synchronize(device)
+
+    pt_row = page_table[request_ids.long()] if use_request_ids else page_table
+    cols = torch.arange(topk, device=device, dtype=torch.int32).unsqueeze(0)
+    valid = (cols < lengths.unsqueeze(1)) & (raw >= 0) & (raw < n_pages * page_size)
+    safe = raw.clamp(min=0, max=n_pages * page_size - 1)
+    pcol = safe // page_size
+    off = safe % page_size
+    phys_page = pt_row.gather(1, pcol.long())
+    ref = torch.where(
+        valid & (phys_page >= 0) & (phys_page < pool_pages),
+        phys_page * page_size + off,
+        torch.full_like(raw, -1),
+    )
+    assert torch.equal(out, ref)
+
+
+def test_mla_compress_skip_commit_parity() -> None:
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required")
+    from b12x.attention import mla_compress as op
+    from b12x.preparation import PreparedCall, PreparationSession
+
+    device = torch.device("cuda")
+    caps = op.Caps(device=device, max_tokens=16, max_requests=4, max_states=8, ratio=2)
+    gen = torch.Generator(device=device).manual_seed(9201)
+    values = torch.randn((16, 512), dtype=torch.float32, device=device, generator=gen)
+    gates = torch.randn((16, 512), dtype=torch.float32, device=device, generator=gen)
+    weight = torch.randn((512,), dtype=torch.float32, device=device, generator=gen)
+    qsl = torch.tensor([0, 4, 7, 11, 16], dtype=torch.int32, device=device)
+    positions = torch.tensor([0, 2, 4, 6], dtype=torch.int64, device=device)
+    state_ids = torch.tensor([0, 1, 2, 3], dtype=torch.int64, device=device)
+    dst_slots = torch.arange(16, dtype=torch.int64, device=device)
+    live_counts = torch.tensor([16, 4], dtype=torch.int32, device=device)
+
+    pending_v_a = torch.zeros((8, 512), dtype=torch.float32, device=device)
+    pending_g_a = torch.zeros((8, 512), dtype=torch.float32, device=device)
+    pending_p_a = torch.full((8,), -1, dtype=torch.int64, device=device)
+    out_a = torch.empty((16, 512), dtype=torch.bfloat16, device=device)
+    emitted_a = torch.empty((16,), dtype=torch.bool, device=device)
+    eslots_a = torch.empty((16,), dtype=torch.int64, device=device)
+
+    pending_v_b = pending_v_a.clone()
+    pending_g_b = pending_g_a.clone()
+    pending_p_b = pending_p_a.clone()
+    out_b = torch.empty_like(out_a)
+    emitted_b = torch.empty_like(emitted_a)
+    eslots_b = torch.empty_like(eslots_a)
+
+    declaration = op.plan(caps)
+
+    def _prepare_call(state):
+        b = state.bind(
+            values=values,
+            gates=gates,
+            weight=weight,
+            query_start_loc=qsl,
+            positions=positions,
+            state_ids=state_ids,
+            destination_slots=dst_slots,
+            live_counts=live_counts,
+            pending_values=pending_v_a,
+            pending_gates=pending_g_a,
+            pending_position=pending_p_a,
+            out=out_a,
+            emitted=emitted_a,
+            emitted_slots=eslots_a,
+        )
+        return PreparedCall(run=lambda: state.run(b))
+
+    with PreparationSession(
+        device=device, autotune=False, compile_workers=2
+    ) as session:
+        prepared = session.prepare(
+            (declaration.request(name="mla-compress-skip", prepare_call=_prepare_call),)
+        )
+        plan = prepared.plans["mla-compress-skip"]
+
+        pending_v_a.zero_()
+        pending_g_a.zero_()
+        pending_p_a.fill_(-1)
+        binding_a = op.bind(
+            plan,
+            values=values,
+            gates=gates,
+            weight=weight,
+            query_start_loc=qsl,
+            positions=positions,
+            state_ids=state_ids,
+            destination_slots=dst_slots,
+            live_counts=live_counts,
+            pending_values=pending_v_a,
+            pending_gates=pending_g_a,
+            pending_position=pending_p_a,
+            out=out_a,
+            emitted=emitted_a,
+            emitted_slots=eslots_a,
+        )
+        binding_b = op.bind(
+            plan,
+            values=values,
+            gates=gates,
+            weight=weight,
+            query_start_loc=qsl,
+            positions=positions,
+            state_ids=state_ids,
+            destination_slots=dst_slots,
+            live_counts=live_counts,
+            pending_values=pending_v_b,
+            pending_gates=pending_g_b,
+            pending_position=pending_p_b,
+            out=out_b,
+            emitted=emitted_b,
+            emitted_slots=eslots_b,
+        )
+
+        op.run(binding_a, skip_commit=False)
+        op.run(binding_b, skip_commit=True)
+        torch.cuda.synchronize(device)
+
+    assert torch.equal(emitted_a, emitted_b)
+    assert torch.equal(out_a[emitted_a], out_b[emitted_b])
+    assert torch.equal(eslots_a[emitted_a], eslots_b[emitted_b])
+    # skip_commit=True must leave pending state untouched while skip_commit=False commits odd trailing tokens
+    assert torch.all(pending_p_b == -1)
+    assert (pending_p_a != -1).any()

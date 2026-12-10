@@ -259,6 +259,13 @@ class ConcatAndCacheNvfp4MlaFp8RopeKernel:
         num_tokens: Int32,
         stream: cuda.CUstream,
     ):
+        grid_x = (
+            (num_tokens + Int32(3)) // Int32(4)
+            if cutlass.const_expr(
+                self.dsv41 and not self.has_rope and not self.per_token_scale
+            )
+            else num_tokens
+        )
         self.kernel(
             kv_c,
             k_pe,
@@ -269,8 +276,9 @@ class ConcatAndCacheNvfp4MlaFp8RopeKernel:
             block_stride,
             entry_stride,
             slot_capacity,
+            num_tokens,
         ).launch(
-            grid=(num_tokens, 1, 1),
+            grid=(grid_x, 1, 1),
             block=[_THREADS, 1, 1],
             stream=stream,
         )
@@ -287,11 +295,70 @@ class ConcatAndCacheNvfp4MlaFp8RopeKernel:
         block_stride: Int64,
         entry_stride: Int64,
         slot_capacity: Int64,
+        num_tokens: Int32,
     ):
         tidx, _, _ = cute.arch.thread_idx()
-        token_idx, _, _ = cute.arch.block_idx()
+        bidx, _, _ = cute.arch.block_idx()
         tid = Int32(tidx)
-        token = Int32(token_idx)
+
+        if cutlass.const_expr(
+            self.dsv41 and not self.has_rope and not self.per_token_scale
+        ):
+            # 4 tokens per 128-thread CTA (1 warp per token, 32 lanes = 32 groups).
+            warp_id = tid >> Int32(5)
+            lane = tid & Int32(31)
+            token = Int32(bidx) * Int32(4) + warp_id
+            if token < num_tokens:
+                slot = Int64(slot_mapping[token])
+                if (slot >= Int64(0)) & (slot < slot_capacity):
+                    dst = _glm_next_cache_record_address(
+                        get_ptr_as_int64(kv_cache, 0),
+                        slot,
+                        block_stride,
+                        entry_stride,
+                        block_size=self.block_size,
+                    )
+                    src_elem = token.to(Int64) * kv_c_stride + lane.to(Int64) * Int64(
+                        _GROUP_SIZE
+                    )
+                    src_addr = get_ptr_as_int64(kv_c, src_elem)
+                    vals = cute.make_rmem_tensor((_GROUP_SIZE,), Float32)
+                    if (src_addr & Int64(15)) == Int64(0):
+                        w0, w1, w2, w3 = ld_global_nc_v4_u32(src_addr)
+                        w4, w5, w6, w7 = ld_global_nc_v4_u32(src_addr + Int64(16))
+                        pairs = (w0, w1, w2, w3, w4, w5, w6, w7)
+                        for i in cutlass.range_constexpr(_GROUP_SIZE // 2):
+                            if cutlass.const_expr(self.is_bf16):
+                                f0, f1 = _bf16x2_to_f32x2(pairs[i])
+                            else:
+                                f0, f1 = f16x2_to_f32x2(pairs[i])
+                            vals[2 * i] = f0
+                            vals[2 * i + 1] = f1
+                    else:
+                        for i in cutlass.range_constexpr(_GROUP_SIZE // 2):
+                            pair = _ld_global_u32(src_addr + Int64(4 * i))
+                            if cutlass.const_expr(self.is_bf16):
+                                f0, f1 = _bf16x2_to_f32x2(pair)
+                            else:
+                                f0, f1 = f16x2_to_f32x2(pair)
+                            vals[2 * i] = f0
+                            vals[2 * i + 1] = f1
+                    group_amax = max_abs_16(vals)
+                    group_amax = fmax_f32(group_amax, Float32(6.0 * 2.0**-9))
+                    scale_f32 = div_rn_f32(group_amax, Float32(6.0))
+                    scale_u32 = cvt_f32_to_e4m3(scale_f32)
+                    decoded_scale = cvt_e4m3_to_f32_via_f16(scale_u32)
+                    packed64 = Uint64(0)
+                    if decoded_scale != Float32(0.0):
+                        packed64 = quantize_and_pack_16_div_rn(vals, decoded_scale)
+                    st_global_u64(dst + lane.to(Int64) * Int64(8), packed64)
+                    st_global_u8(
+                        dst + Int64(_NOPE_BYTES) + lane.to(Int64),
+                        cutlass.Uint8(scale_u32 & Uint32(0xFF)),
+                    )
+            return
+
+        token = Int32(bidx)
 
         slot = Int64(slot_mapping[token])
         if (slot >= Int64(0)) & (slot < slot_capacity):
@@ -536,9 +603,10 @@ class ConcatAndCacheGlmNextMlaKernel:
     per source token.
     """
 
-    def __init__(self, block_size: int, dsv41: bool = False):
+    def __init__(self, block_size: int, dsv41: bool = False, *, use_pdl: bool = True):
         self.block_size = int(block_size)
         self.dsv41 = bool(dsv41)
+        self.use_pdl = bool(use_pdl)
         self.snapshot_tokens = 0
         self.group_size = 32 if dsv41 else _GLM_NEXT_GROUP_SIZE
         self.lanes_per_group = self.group_size // 4
@@ -568,6 +636,7 @@ class ConcatAndCacheGlmNextMlaKernel:
             grid=(num_tokens, 1, 1),
             block=[_THREADS, 1, 1],
             stream=stream,
+            use_pdl=self.use_pdl,
         )
 
     @cute.kernel
@@ -582,6 +651,8 @@ class ConcatAndCacheGlmNextMlaKernel:
         slot_capacity: Int64,
     ):
         token_idx, _, _ = cute.arch.block_idx()
+        if cutlass.const_expr(self.use_pdl):
+            cute.arch.griddepcontrol_wait()
         self._write_record(
             kv_c,
             kv_cache,
@@ -592,6 +663,9 @@ class ConcatAndCacheGlmNextMlaKernel:
             slot_capacity,
             Int32(token_idx),
         )
+        if cutlass.const_expr(self.use_pdl):
+            cute.arch.sync_threads()
+            cute.arch.griddepcontrol_launch_dependents()
 
     @cute.jit
     def _write_record(
@@ -702,8 +776,8 @@ class ConcatAndCacheGlmNextMlaKernel:
 class SnapshotAndCacheDsv41SwaKernel(ConcatAndCacheGlmNextMlaKernel):
     """Copy immutable ring bytes and encode appended records into disjoint ranges."""
 
-    def __init__(self, block_size: int, snapshot_tokens: int):
-        super().__init__(block_size, dsv41=True)
+    def __init__(self, block_size: int, snapshot_tokens: int, *, use_pdl: bool = True):
+        super().__init__(block_size, dsv41=True, use_pdl=use_pdl)
         self.snapshot_tokens = snapshot_tokens
         total_bytes = snapshot_tokens * 528
         self.wide_copy = (total_bytes % 2048) == 0
@@ -742,6 +816,7 @@ class SnapshotAndCacheDsv41SwaKernel(ConcatAndCacheGlmNextMlaKernel):
             grid=(num_requests * Int32(self.copy_tiles) + num_tokens, 1, 1),
             block=[_THREADS, 1, 1],
             stream=stream,
+            use_pdl=self.use_pdl,
         )
 
     @cute.kernel
@@ -762,6 +837,12 @@ class SnapshotAndCacheDsv41SwaKernel(ConcatAndCacheGlmNextMlaKernel):
         task, _, _ = cute.arch.block_idx()
         tid, _, _ = cute.arch.thread_idx()
         copies = num_requests * Int32(self.copy_tiles)
+        if cutlass.const_expr(self.use_pdl):
+            # Must wait before writing destination ``cache`` (and reading ``history_rows``):
+            # under compiled memory pooling (e.g. Inductor pool0), ``cache`` may alias the
+            # immediately preceding PDL producer's dead workspace/inputs (such as mla_qkv_reduce_norm
+            # split-K partials), causing a WAR race if copy CTAs store before the producer finishes.
+            cute.arch.griddepcontrol_wait()
         if task < copies:
             request = task // Int32(self.copy_tiles)
             tile = task % Int32(self.copy_tiles)
@@ -805,6 +886,9 @@ class SnapshotAndCacheDsv41SwaKernel(ConcatAndCacheGlmNextMlaKernel):
                 slot_capacity,
                 Int32(task - copies),
             )
+        if cutlass.const_expr(self.use_pdl):
+            cute.arch.sync_threads()
+            cute.arch.griddepcontrol_launch_dependents()
 
 
 @lru_cache(maxsize=None)
@@ -1562,7 +1646,7 @@ def _compressed_cache_writer_launch(
     )
     spec = KernelCompileSpec.from_key(
         "attention.compressed_sparse_mla.kv_cache",
-        1,
+        2,
         (
             tensor_compile_fact("kv", kv, dynamic_dims=(0,), dynamic_strides=(0,)),
             tensor_compile_fact(
@@ -1677,7 +1761,7 @@ def _snapshot_cache_writer_launch(
     )
     spec = KernelCompileSpec.from_facts(
         "attention.compressed_sparse_mla.snapshot_cache",
-        2,
+        4,
         tensor_compile_fact("kv", kv, dynamic_dims=(0,), dynamic_strides=(0,)),
         tensor_compile_fact("cache", cache, dynamic_dims=(0, 1), dynamic_strides=(0,)),
         tensor_compile_fact("slots", slots, dynamic_dims=(0,)),

@@ -2852,17 +2852,17 @@ def test_compressed_sparse_mla_fused_mxfp8_wo_validation(monkeypatch):
     )
     assert (
         mla_tuning.contract_for_query(_query(auto_caps, ref_inv)).query_schema_version
-        == 25
+        == 29
     )
     assert (
         mla_tuning.contract_for_query(_query(ref_caps, ref_inv)).query_schema_version
-        == 26
+        == 30
     )
     assert (
         mla_tuning.contract_for_query(
             _query(fused_caps, fused_inv)
         ).query_schema_version
-        == 27
+        == 31
     )
 
     # rows == 0 with fused scratch (output_buffer=None) raises structured RuntimeError when out=None.

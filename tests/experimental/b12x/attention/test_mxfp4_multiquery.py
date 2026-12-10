@@ -637,7 +637,7 @@ def test_multiquery_default_qtile8_shared_pages_h32(hierarchical: bool):
         width=width,
         hierarchical=hierarchical,
         sms=sm_count,
-        shared_pages=True,
+        num_requests=batch,
     )
     spec = state.multiquery_hierarchical if hierarchical else state.multiquery_dense
     assert spec is not None and spec[:2] == (expected_qt, 1)

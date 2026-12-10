@@ -587,6 +587,9 @@ def _run_module_asserts() -> None:
     assert v41_bf16_2.kv_bufs == 3
     assert v41_bf16_2.kv_fp8_buf_bytes == 64 * 304
     assert v41_bf16_2.kv_fp8_buf_bytes * (v41_bf16_2.kv_bufs - 1) >= 64 * 544
+    # 2x32 conflict-free 528B SWA sub-buffers + 8B valid masks fit strictly below
+    # Indexed Slot 2 [38,912..58,368) with zero extra SMEM (total 99,968B <= 101,376B).
+    assert 2 * 32 * 528 + 8 <= v41_bf16_2.kv_fp8_buf_bytes * 2
     assert v41_bf16_2.kv_fp8_buf_bytes * v41_bf16_2.kv_bufs >= 64 * 544 + 64 * 304
     assert v41_bf16_2.mbar_bytes == 80
     assert v41_bf16_2.mbar_bytes % 16 == 0
