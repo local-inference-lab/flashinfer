@@ -298,6 +298,30 @@ def _validate_query(query: SparseMlaQuery, _device: DeviceIdentity | None) -> No
             )
         ):
             raise ValueError("MXFP8 WO query metadata requires fused_mxfp8_wo=True")
+    if (
+        type(query.mxfp8_inv_rope_heads_per_group) is not int
+        or query.mxfp8_inv_rope_heads_per_group < 0
+    ):
+        raise ValueError(
+            "mxfp8_inv_rope_heads_per_group must be a non-negative integer"
+        )
+    if query.mxfp8_inv_rope_heads_per_group > 0:
+        if query.fused_mxfp8_wo:
+            raise ValueError(
+                "mxfp8_inv_rope_heads_per_group is mutually exclusive with fused_mxfp8_wo=True"
+            )
+        if query.mode not in ("extend", "verify", "draft_extend"):
+            raise ValueError(
+                "mxfp8_inv_rope_heads_per_group requires prefill mode ('extend', 'verify', or 'draft_extend')"
+            )
+        if query.cache_format != "deepseek_v41":
+            raise ValueError(
+                "mxfp8_inv_rope_heads_per_group requires cache_format='deepseek_v41'"
+            )
+        if query.num_q_heads % query.mxfp8_inv_rope_heads_per_group != 0:
+            raise ValueError(
+                "mxfp8_inv_rope_heads_per_group must evenly divide num_q_heads"
+            )
     if len(query.q_shape) not in (3, 4) or len(query.q_shape) != len(query.q_stride):
         raise ValueError("q metadata must retain its rank and strides")
     if query.q_alignment <= 0 or query.swa_cache_alignment <= 0:

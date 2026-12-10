@@ -741,6 +741,8 @@ def _lower_prefill_launch(
             mxfp8_heads_per_group=mxfp8_heads_per_group,
             q_angles=q_angles,
             swa32_pipe=bool(config.swa32_pipe),
+            h24_mid_out=binding.scratch.h24_mid_out,
+            h24_mid_lse=binding.scratch.h24_mid_lse,
             **mxfp8_kw,
         )
     if not isinstance(retained, tuple) or any(
@@ -864,6 +866,7 @@ class _PreparedCompressedSparseMla:
     scratch_plan: object
     launch: object
     mapper: object | None
+    h24_split_arrive: torch.Tensor | None = None
 
     @property
     def uses_q_angles(self) -> bool:
@@ -1037,6 +1040,20 @@ class _PreparedCompressedSparseMla:
             q_angles = None
             if getattr(binding, "q_angles", None) is not None:
                 binding = replace(binding, q_angles=None)
+        if self.h24_split_arrive is not None and kwargs.get("split_arrive") is None:
+            kwargs["split_arrive"] = self.h24_split_arrive
+        caller_mxfp8_heads_per_group = kwargs.pop("mxfp8_heads_per_group", None)
+        if self.uses_mxfp8_inv_rope_out:
+            if caller_mxfp8_heads_per_group is not None and int(
+                caller_mxfp8_heads_per_group
+            ) != int(self.query.mxfp8_inv_rope_heads_per_group):
+                raise ValueError(
+                    "mxfp8_heads_per_group contradicts the prepared "
+                    "mxfp8_inv_rope_heads_per_group"
+                )
+            mxfp8_heads_per_group = self.query.mxfp8_inv_rope_heads_per_group
+        else:
+            mxfp8_heads_per_group = caller_mxfp8_heads_per_group
         return compressed_sparse_mla_decode_forward(
             binding=binding,
             prepared=self.launch,
@@ -1046,11 +1063,7 @@ class _PreparedCompressedSparseMla:
             out_mxfp8_values=out_mxfp8_values,
             out_mxfp8_scale_mma=out_mxfp8_scale_mma,
             inv_rope_angles=inv_rope_angles,
-            mxfp8_heads_per_group=(
-                self.query.mxfp8_inv_rope_heads_per_group
-                if self.uses_mxfp8_inv_rope_out
-                else None
-            ),
+            mxfp8_heads_per_group=mxfp8_heads_per_group,
             **kwargs,
         )
 
@@ -1104,6 +1117,22 @@ def plan(
             device.ordinal,
         )
         load_programs(programs)
+        h24_split_arrive = None
+        needs_h24_arrive = (
+            bool(getattr(programs.launch, "native_dsv41_h24", False))
+            and bool(getattr(programs.launch, "h24_fused_merge", False))
+        ) or (
+            isinstance(programs.launch, tuple)
+            and len(programs.launch) == 1
+            and int(getattr(programs.launch[0], "num_splits", 1)) > 1
+        )
+        if needs_h24_arrive:
+            from b12x.attention._shared.mla.h24_decode import shared_split_arrive
+
+            h24_split_arrive = shared_split_arrive(
+                torch.device("cuda", device.ordinal),
+                min_rows=query.query_rows,
+            )
         return attach_programs(
             _PreparedCompressedSparseMla(
                 query=query,
@@ -1111,6 +1140,7 @@ def plan(
                 scratch_plan=scratch_plan(selection.config, device),
                 launch=programs.launch,
                 mapper=programs.mapper,
+                h24_split_arrive=h24_split_arrive,
             ),
             programs,
         )

@@ -2489,8 +2489,20 @@ def test_compressed_sparse_mla_prepared_fused_mxfp8_wo_e2e_parity_and_graph(
         (wo_ref_spec,) = wo_ref_plan.scratch_specs()
         (wo_preq_spec,) = wo_preq_plan.scratch_specs()
 
-        # Fused MLA omits tmp_output/tmp_lse; prequantized WO omits x_q.
-        assert mla_ref_spec.nbytes - mla_fused_spec.nbytes >= m_rows * heads * 512 * 2
+        # Fused MLA (and provided-output single-pass MLA) omits tmp_output/tmp_lse
+        # relative to internal-output scratch; prequantized WO omits x_q.
+        from b12x.attention.compressed_sparse_mla._scratch import (
+            plan_compressed_sparse_mla_scratch,
+        )
+
+        (internal_scratch_spec,) = plan_compressed_sparse_mla_scratch(
+            mla.Caps(**mla_base_caps, fused_mxfp8_wo=False, output_mode="internal")
+        ).scratch_specs()
+        assert (
+            internal_scratch_spec.nbytes - mla_fused_spec.nbytes
+            >= m_rows * heads * 512 * 2
+        )
+        assert mla_ref_spec.nbytes >= mla_fused_spec.nbytes
         assert wo_ref_spec.nbytes - wo_preq_spec.nbytes >= m_rows * heads * 512
 
         mla_ref_scr = torch.empty(

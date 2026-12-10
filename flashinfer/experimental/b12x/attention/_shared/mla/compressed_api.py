@@ -541,6 +541,11 @@ def _run_sm120_compressed_prefill(
             inv_rope_angles=inv_rope_angles,
         )
 
+    if h24_mid_out is None and getattr(workspace, "h24_mid_out", None) is not None:
+        h24_mid_out = workspace.h24_mid_out[: int(q3.shape[0])]
+    if h24_mid_lse is None and getattr(workspace, "h24_mid_lse", None) is not None:
+        h24_mid_lse = workspace.h24_mid_lse[: int(q3.shape[0])]
+
     result = run_unified_prefill(
         q=q3,
         kv_cache=swa_k_cache,

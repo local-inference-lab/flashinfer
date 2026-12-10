@@ -57,6 +57,7 @@ from b12x._lib.intrinsics.memory import (
     get_ptr_as_int64,
     ld_global_cg_f32,
     ld_global_nc_u32,
+    ld_global_u32,
     ld_shared_v2_u32,
     ld_shared_v4_u32,
     ldmatrix_m8n8x4_b16,
@@ -93,7 +94,6 @@ from .h24_decode import (
     BI,
     CAND_WINDOW,
     D_NOPE,
-    FUSED_MERGE_ARRIVE_STRIDE,
     FUSED_MERGE_MAX_SPLITS,
     H24_HEADS,
     HEADS,
@@ -106,8 +106,6 @@ from .h24_decode import (
     REDUCE_WARP_SUM_OFF,
     SM_P_STRIDE,
     SMEM_LIMIT,
-    _atom_add_acq_rel_gpu_u32,
-    _fence_acq_rel_gpu,
     _ld_global_cg_u16,
     _ld_global_cg_v4_u32,
     _ld_shared_u8_offset_u32,
@@ -117,7 +115,7 @@ from .h24_decode import (
     _normalize_split_arrive,
     _nvfp4_pv_pair_sel_sm120,
     _pv_pair_inplace,
-    _st_relaxed_gpu_u32,
+    _split_arrive_elect_last,
     check_traits,
     compute_balanced_split_ranges,
     s0_load_q24,
@@ -142,7 +140,7 @@ DEFAULT_ADAPTIVE_S1_MIN_LIVE = 96
 
 KERNEL_ID = "attention.mla.sm120.prefill_h24"
 KERNEL_ID_ROPE = "attention.mla.sm120.prefill_h24_rope"
-KERNEL_VERSION = 1
+KERNEL_VERSION = 2
 
 
 def prefill_smem_offsets():
@@ -208,11 +206,14 @@ def is_h24_prefill_eligible(
     out_mxfp8_values: torch.Tensor | None = None,
     out_mxfp8_scale_mma: torch.Tensor | None = None,
     mxfp8_heads_per_group: int | None = None,
+    latent_scale: float = 1.0,
 ) -> bool:
     """Return True when SM120 DSV4.1 BF16 24-head prefill should use ``H24PrefillKernel``."""
     from b12x.attention._shared.mla.traits import ComputeMode, ModelType, ScaleFormat
 
     if not q.is_cuda:
+        return False
+    if float(latent_scale) != 1.0:
         return False
     if int(q.shape[1]) != HEADS or int(q.shape[2]) != D_NOPE or int(q.stride(2)) != 1:
         return False
@@ -253,6 +254,8 @@ class H24PrefillLaunch:
     fuse_rope: bool
     fuse_mxfp8_out: bool
     fuse_mxfp8_wo: bool = False
+    mid_out_stride: tuple[int, ...] | None = None
+    mid_lse_stride: tuple[int, ...] | None = None
 
     @property
     def __b12x_programs__(self):
@@ -2084,6 +2087,7 @@ def _s7_epilogue_mxfp8_inv_rope_h24(
     has_attn_sink: cutlass.Constexpr,
     heads_per_group: cutlass.Constexpr,
     contig_pv: cutlass.Constexpr = True,
+    coherent_loads: cutlass.Constexpr = False,
 ):
     """Wave 30.8 PF30.8-3D fused inv-RoPE (dims [448, 512)) + block-32 MXFP8 TDG epilogue for 24 heads."""
     gid = lane >> Int32(2)
@@ -2147,18 +2151,38 @@ def _s7_epilogue_mxfp8_inv_rope_h24(
     is_rope_lane = lane >= Int32(16)
     if is_rope_lane:
         pair0 = (lane - Int32(16)) * Int32(2)
-        cos0 = u32_as_f32(
-            ld_global_nc_u32(get_ptr_as_int64(inv_rope_angles_row, pair0))
-        )
-        cos1 = u32_as_f32(
-            ld_global_nc_u32(get_ptr_as_int64(inv_rope_angles_row, pair0 + Int32(1)))
-        )
-        sin0 = u32_as_f32(
-            ld_global_nc_u32(get_ptr_as_int64(inv_rope_angles_row, pair0 + Int32(32)))
-        )
-        sin1 = u32_as_f32(
-            ld_global_nc_u32(get_ptr_as_int64(inv_rope_angles_row, pair0 + Int32(33)))
-        )
+        if cutlass.const_expr(coherent_loads):
+            cos0 = u32_as_f32(
+                ld_global_u32(get_ptr_as_int64(inv_rope_angles_row, pair0))
+            )
+            cos1 = u32_as_f32(
+                ld_global_u32(get_ptr_as_int64(inv_rope_angles_row, pair0 + Int32(1)))
+            )
+            sin0 = u32_as_f32(
+                ld_global_u32(get_ptr_as_int64(inv_rope_angles_row, pair0 + Int32(32)))
+            )
+            sin1 = u32_as_f32(
+                ld_global_u32(get_ptr_as_int64(inv_rope_angles_row, pair0 + Int32(33)))
+            )
+        else:
+            cos0 = u32_as_f32(
+                ld_global_nc_u32(get_ptr_as_int64(inv_rope_angles_row, pair0))
+            )
+            cos1 = u32_as_f32(
+                ld_global_nc_u32(
+                    get_ptr_as_int64(inv_rope_angles_row, pair0 + Int32(1))
+                )
+            )
+            sin0 = u32_as_f32(
+                ld_global_nc_u32(
+                    get_ptr_as_int64(inv_rope_angles_row, pair0 + Int32(32))
+                )
+            )
+            sin1 = u32_as_f32(
+                ld_global_nc_u32(
+                    get_ptr_as_int64(inv_rope_angles_row, pair0 + Int32(33))
+                )
+            )
 
     heads_per_warp = HEADS // 8  # 3
     k_tiles = Int32(heads_per_group * 4)
@@ -2521,6 +2545,7 @@ def _fused_register_direct_sink_merge_prefill(
     vector_output: cutlass.Constexpr,
     fuse_mxfp8_out: cutlass.Constexpr,
     heads_per_group: cutlass.Constexpr,
+    coherent_loads: cutlass.Constexpr = False,
 ):
     """8-warp register-direct split-KV merge for 24 heads writing final LSE + BF16 or fused inv-RoPE MXFP8."""
     s_count = int(static_num_splits)
@@ -2558,44 +2583,84 @@ def _fused_register_direct_sink_merge_prefill(
     if cutlass.const_expr(fuse_mxfp8_out):
         if is_rope_lane:
             pair0 = (lane - Int32(24)) * Int32(4)
-            cos0 = u32_as_f32(
-                ld_global_nc_u32(get_ptr_as_int64(inv_rope_angles_row, pair0))
-            )
-            cos1 = u32_as_f32(
-                ld_global_nc_u32(
-                    get_ptr_as_int64(inv_rope_angles_row, pair0 + Int32(1))
+            if cutlass.const_expr(coherent_loads):
+                cos0 = u32_as_f32(
+                    ld_global_u32(get_ptr_as_int64(inv_rope_angles_row, pair0))
                 )
-            )
-            cos2 = u32_as_f32(
-                ld_global_nc_u32(
-                    get_ptr_as_int64(inv_rope_angles_row, pair0 + Int32(2))
+                cos1 = u32_as_f32(
+                    ld_global_u32(
+                        get_ptr_as_int64(inv_rope_angles_row, pair0 + Int32(1))
+                    )
                 )
-            )
-            cos3 = u32_as_f32(
-                ld_global_nc_u32(
-                    get_ptr_as_int64(inv_rope_angles_row, pair0 + Int32(3))
+                cos2 = u32_as_f32(
+                    ld_global_u32(
+                        get_ptr_as_int64(inv_rope_angles_row, pair0 + Int32(2))
+                    )
                 )
-            )
-            sin0 = u32_as_f32(
-                ld_global_nc_u32(
-                    get_ptr_as_int64(inv_rope_angles_row, pair0 + Int32(32))
+                cos3 = u32_as_f32(
+                    ld_global_u32(
+                        get_ptr_as_int64(inv_rope_angles_row, pair0 + Int32(3))
+                    )
                 )
-            )
-            sin1 = u32_as_f32(
-                ld_global_nc_u32(
-                    get_ptr_as_int64(inv_rope_angles_row, pair0 + Int32(33))
+                sin0 = u32_as_f32(
+                    ld_global_u32(
+                        get_ptr_as_int64(inv_rope_angles_row, pair0 + Int32(32))
+                    )
                 )
-            )
-            sin2 = u32_as_f32(
-                ld_global_nc_u32(
-                    get_ptr_as_int64(inv_rope_angles_row, pair0 + Int32(34))
+                sin1 = u32_as_f32(
+                    ld_global_u32(
+                        get_ptr_as_int64(inv_rope_angles_row, pair0 + Int32(33))
+                    )
                 )
-            )
-            sin3 = u32_as_f32(
-                ld_global_nc_u32(
-                    get_ptr_as_int64(inv_rope_angles_row, pair0 + Int32(35))
+                sin2 = u32_as_f32(
+                    ld_global_u32(
+                        get_ptr_as_int64(inv_rope_angles_row, pair0 + Int32(34))
+                    )
                 )
-            )
+                sin3 = u32_as_f32(
+                    ld_global_u32(
+                        get_ptr_as_int64(inv_rope_angles_row, pair0 + Int32(35))
+                    )
+                )
+            else:
+                cos0 = u32_as_f32(
+                    ld_global_nc_u32(get_ptr_as_int64(inv_rope_angles_row, pair0))
+                )
+                cos1 = u32_as_f32(
+                    ld_global_nc_u32(
+                        get_ptr_as_int64(inv_rope_angles_row, pair0 + Int32(1))
+                    )
+                )
+                cos2 = u32_as_f32(
+                    ld_global_nc_u32(
+                        get_ptr_as_int64(inv_rope_angles_row, pair0 + Int32(2))
+                    )
+                )
+                cos3 = u32_as_f32(
+                    ld_global_nc_u32(
+                        get_ptr_as_int64(inv_rope_angles_row, pair0 + Int32(3))
+                    )
+                )
+                sin0 = u32_as_f32(
+                    ld_global_nc_u32(
+                        get_ptr_as_int64(inv_rope_angles_row, pair0 + Int32(32))
+                    )
+                )
+                sin1 = u32_as_f32(
+                    ld_global_nc_u32(
+                        get_ptr_as_int64(inv_rope_angles_row, pair0 + Int32(33))
+                    )
+                )
+                sin2 = u32_as_f32(
+                    ld_global_nc_u32(
+                        get_ptr_as_int64(inv_rope_angles_row, pair0 + Int32(34))
+                    )
+                )
+                sin3 = u32_as_f32(
+                    ld_global_nc_u32(
+                        get_ptr_as_int64(inv_rope_angles_row, pair0 + Int32(35))
+                    )
+                )
 
     k_tiles = Int32(heads_per_group * 4)
     tile_m = token_idx >> Int32(7)
@@ -4087,9 +4152,16 @@ class H24PrefillKernel:
                         fuse_rope=True,
                         split_angles=self.split_angles,
                         streaming_q=True,
+                        coherent_loads=self.use_pdl,
                     )
                 else:
-                    s0_load_q24(q_token, q_addr, tid, streaming_q=True)
+                    s0_load_q24(
+                        q_token,
+                        q_addr,
+                        tid,
+                        streaming_q=True,
+                        coherent_loads=self.use_pdl,
+                    )
 
             acc0_frag = cute.make_rmem_tensor(N_V_CHUNKS * 4, Float32)
             acc1_frag = cute.make_rmem_tensor(N_V_CHUNKS * 2, Float32)
@@ -5052,9 +5124,16 @@ class H24PrefillMxfp8Kernel:
                     fuse_rope=True,
                     split_angles=self.split_angles,
                     streaming_q=True,
+                    coherent_loads=self.use_pdl,
                 )
             else:
-                s0_load_q24(q_token, q_addr, tid, streaming_q=True)
+                s0_load_q24(
+                    q_token,
+                    q_addr,
+                    tid,
+                    streaming_q=True,
+                    coherent_loads=self.use_pdl,
+                )
 
             acc0_frag = cute.make_rmem_tensor(N_V_CHUNKS * 4, Float32)
             acc1_frag = cute.make_rmem_tensor(N_V_CHUNKS * 2, Float32)
@@ -5186,6 +5265,7 @@ class H24PrefillMxfp8Kernel:
                 has_attn_sink=self.has_sink,
                 heads_per_group=self.mxfp8_heads_per_group,
                 contig_pv=self.contig_pv,
+                coherent_loads=self.use_pdl,
             )
 
 
@@ -6482,9 +6562,16 @@ class H24PrefillSplitKernel:
                         fuse_rope=True,
                         split_angles=self.split_angles,
                         streaming_q=True,
+                        coherent_loads=self.use_pdl,
                     )
                 else:
-                    s0_load_q24(q_token, q_addr, tid, streaming_q=True)
+                    s0_load_q24(
+                        q_token,
+                        q_addr,
+                        tid,
+                        streaming_q=True,
+                        coherent_loads=self.use_pdl,
+                    )
 
                 acc0_frag = cute.make_rmem_tensor(N_V_CHUNKS * 4, Float32)
                 acc1_frag = cute.make_rmem_tensor(N_V_CHUNKS * 2, Float32)
@@ -6622,6 +6709,7 @@ class H24PrefillSplitKernel:
                                 has_attn_sink=self.has_sink,
                                 heads_per_group=self.mxfp8_heads_per_group,
                                 contig_pv=self.contig_pv,
+                                coherent_loads=self.use_pdl,
                             )
                         else:
                             coalesced_s1 = cutlass.const_expr(
@@ -6761,22 +6849,16 @@ class H24PrefillSplitKernel:
                     )
 
         # Lock-free last-CTA-wins atomic arrival + fused register-direct sink/MXFP8 merge.
+        # Use reduce_addr + 16 (disjoint from reduce_addr + 0..12 read by IO warps for adaptive_s1).
         if (not is_io) and (not use_s1_fast):
-            cute.arch.barrier(barrier_id=3, number_of_threads=MATH_THREADS)
-            if tid == Int32(0):
-                _fence_acq_rel_gpu()
-                arrive_ptr = get_ptr_as_int64(
-                    split_arrive,
-                    token_idx.to(Int64) * Int64(FUSED_MERGE_ARRIVE_STRIDE),
-                )
-                prev = _atom_add_acq_rel_gpu_u32(arrive_ptr, Uint32(1))
-                is_last = Uint32(0)
-                if prev == Uint32(self.num_splits - 1):
-                    _st_relaxed_gpu_u32(arrive_ptr, Uint32(0))
-                    is_last = Uint32(1)
-                st_shared_u32(reduce_addr, is_last)
-            cute.arch.barrier(barrier_id=3, number_of_threads=MATH_THREADS)
-            if ld_shared_u32(reduce_addr) != Uint32(0):
+            is_last = _split_arrive_elect_last(
+                split_arrive,
+                token_idx,
+                self.num_splits,
+                reduce_addr + Int32(16),
+                tid,
+            )
+            if is_last != Uint32(0):
                 if cutlass.const_expr(self.use_pdl):
                     cute.arch.griddepcontrol_launch_dependents()
                 coalesced_partials = cutlass.const_expr(
@@ -6828,6 +6910,7 @@ class H24PrefillSplitKernel:
                     vector_output=coalesced_final,
                     fuse_mxfp8_out=fuse_mxfp8_out,
                     heads_per_group=self.mxfp8_heads_per_group,
+                    coherent_loads=self.use_pdl,
                 )
 
 
@@ -7226,6 +7309,10 @@ def launch_h24_prefill(
         make_unified_traits,
     )
 
+    if float(latent_scale) != 1.0:
+        raise ValueError(
+            f"H24 prefill requires latent_scale == 1.0, got {latent_scale}"
+        )
     if tuple(q.shape[1:]) != (HEADS, D_NOPE) or int(q.stride(2)) != 1:
         raise ValueError(
             f"H24 prefill needs q (rows, 24, 512) with unit dim stride, got {tuple(q.shape)}"
@@ -7307,18 +7394,52 @@ def launch_h24_prefill(
         num_splits_i = int(prepared.num_splits)
         mid_out_t = mid_lse_t = arrive_t = None
         if num_splits_i > 1:
-            mid_out_t = (
-                mid_out
-                if mid_out is not None
-                else q.new_empty(
-                    (rows, HEADS, num_splits_i, D_NOPE), dtype=torch.bfloat16
+            if mid_out is None or mid_lse is None:
+                raise ValueError(
+                    "prepared H24 split-KV prefill replay requires caller-owned "
+                    "mid_out and mid_lse buffers"
                 )
-            )
-            mid_lse_t = (
-                mid_lse
-                if mid_lse is not None
-                else q.new_empty((rows, HEADS, num_splits_i), dtype=torch.float32)
-            )
+            if (
+                mid_out.ndim != 4
+                or mid_out.dtype != torch.bfloat16
+                or mid_out.device != q.device
+                or int(mid_out.shape[0]) < rows
+                or tuple(int(d) for d in mid_out.shape[1:])
+                != (HEADS, num_splits_i, D_NOPE)
+            ):
+                raise ValueError(
+                    "prepared H24 split-KV mid_out must be bfloat16 on q.device with shape "
+                    f"(>={rows}, {HEADS}, {num_splits_i}, {D_NOPE}), got "
+                    f"{tuple(mid_out.shape)} {mid_out.dtype} on {mid_out.device}"
+                )
+            if prepared.mid_out_stride is not None and tuple(
+                int(s) for s in mid_out.stride()
+            ) != tuple(prepared.mid_out_stride):
+                raise ValueError(
+                    f"prepared H24 split-KV mid_out stride {tuple(mid_out.stride())} "
+                    f"differs from compiled stride {prepared.mid_out_stride}"
+                )
+            if (
+                mid_lse.ndim != 3
+                or mid_lse.dtype != torch.float32
+                or mid_lse.device != q.device
+                or int(mid_lse.shape[0]) < rows
+                or tuple(int(d) for d in mid_lse.shape[1:]) != (HEADS, num_splits_i)
+            ):
+                raise ValueError(
+                    "prepared H24 split-KV mid_lse must be float32 on q.device with shape "
+                    f"(>={rows}, {HEADS}, {num_splits_i}), got "
+                    f"{tuple(mid_lse.shape)} {mid_lse.dtype} on {mid_lse.device}"
+                )
+            if prepared.mid_lse_stride is not None and tuple(
+                int(s) for s in mid_lse.stride()
+            ) != tuple(prepared.mid_lse_stride):
+                raise ValueError(
+                    f"prepared H24 split-KV mid_lse stride {tuple(mid_lse.stride())} "
+                    f"differs from compiled stride {prepared.mid_lse_stride}"
+                )
+            mid_out_t = mid_out
+            mid_lse_t = mid_lse
             arrive_src = (
                 split_arrive
                 if split_arrive is not None
@@ -7703,6 +7824,12 @@ def launch_h24_prefill(
             fuse_rope=fuse_rope,
             fuse_mxfp8_out=fuse_mxfp8_out,
             fuse_mxfp8_wo=fuse_mxfp8_wo,
+            mid_out_stride=(
+                tuple(int(s) for s in mid_out_t.stride()) if num_splits_i > 1 else None
+            ),
+            mid_lse_stride=(
+                tuple(int(s) for s in mid_lse_t.stride()) if num_splits_i > 1 else None
+            ),
         )
     return compiled
 

@@ -109,6 +109,16 @@ from b12x._lib.intrinsics.quantization import (
     quantize_and_pack_16_fast,
 )
 from b12x._lib.utils.device import current_cuda_stream
+from b12x._lib.utils.pdl import sm120_consumer_pdl_enabled
+
+
+def _cache_writer_pdl_enabled(device) -> bool:
+    return bool(
+        sm120_consumer_pdl_enabled(
+            device, env_var="B12X_MLA_CACHE_WRITER_PDL", default=True
+        )
+    )
+
 
 _KV_LORA_RANK = 512
 _PE_DIM = 64
@@ -604,7 +614,7 @@ class ConcatAndCacheGlmNextMlaKernel:
     per source token.
     """
 
-    def __init__(self, block_size: int, dsv41: bool = False, *, use_pdl: bool = True):
+    def __init__(self, block_size: int, dsv41: bool = False, *, use_pdl: bool = False):
         self.block_size = int(block_size)
         self.dsv41 = bool(dsv41)
         self.use_pdl = bool(use_pdl)
@@ -777,7 +787,7 @@ class ConcatAndCacheGlmNextMlaKernel:
 class SnapshotAndCacheDsv41SwaKernel(ConcatAndCacheGlmNextMlaKernel):
     """Copy immutable ring bytes and encode appended records into disjoint ranges."""
 
-    def __init__(self, block_size: int, snapshot_tokens: int, *, use_pdl: bool = True):
+    def __init__(self, block_size: int, snapshot_tokens: int, *, use_pdl: bool = False):
         super().__init__(block_size, dsv41=True, use_pdl=use_pdl)
         self.snapshot_tokens = snapshot_tokens
         total_bytes = snapshot_tokens * 528
@@ -915,8 +925,10 @@ def clear_nvfp4_mla_fp8_rope_kv_cache_kernel_cache() -> None:
 @lru_cache(maxsize=None)
 def _build_concat_and_cache_glm_next_mla_kernel(
     block_size: int,
+    *,
+    use_pdl: bool = False,
 ) -> ConcatAndCacheGlmNextMlaKernel:
-    return ConcatAndCacheGlmNextMlaKernel(block_size)
+    return ConcatAndCacheGlmNextMlaKernel(block_size, use_pdl=use_pdl)
 
 
 def clear_glm_next_mla_kv_cache_kernel_cache() -> None:
@@ -986,11 +998,16 @@ def _glm_next_cache_writer_signature(
     kv_c: torch.Tensor,
     kv_cache: torch.Tensor,
     slot_mapping: torch.Tensor,
-) -> tuple[int, int, torch.dtype]:
+) -> tuple[int, int, torch.dtype, bool]:
     device_index = kv_c.device.index
     if device_index is None:
         device_index = torch.cuda.current_device()
-    return int(device_index), int(kv_cache.shape[1]), slot_mapping.dtype
+    return (
+        int(device_index),
+        int(kv_cache.shape[1]),
+        slot_mapping.dtype,
+        _cache_writer_pdl_enabled(kv_c.device),
+    )
 
 
 def _glm_next_cache_writer_launch(
@@ -1001,7 +1018,8 @@ def _glm_next_cache_writer_launch(
     num_tokens = int(slot_mapping.shape[0])
     block_size = int(kv_cache.shape[1])
     slot_capacity = int(kv_cache.shape[0]) * block_size
-    kernel = _build_concat_and_cache_glm_next_mla_kernel(block_size)
+    use_pdl = _cache_writer_pdl_enabled(kv_c.device)
+    kernel = _build_concat_and_cache_glm_next_mla_kernel(block_size, use_pdl=use_pdl)
     args = (
         _to_kernel_tensor(kv_c, assumed_align=4, leading_dim=1),
         _to_kernel_tensor(kv_cache, assumed_align=16, leading_dim=2),
@@ -1027,12 +1045,13 @@ def _glm_next_cache_writer_launch(
         ),
         tensor_compile_fact("slot_mapping", slot_mapping, dynamic_dims=(0,)),
         block_size,
+        int(use_pdl),
     )
     spec = KernelCompileSpec.from_key(
         "attention.mla.glm_next_kv_cache",
-        1,
+        2,
         cache_key,
-        labels=("kv_c", "kv_cache", "slot_mapping", "block_size"),
+        labels=("kv_c", "kv_cache", "slot_mapping", "block_size", "use_pdl"),
     )
     return kernel, args, spec
 
@@ -1543,11 +1562,17 @@ def page_nbytes(
 
 
 @lru_cache(maxsize=None)
-def _build_compressed_cache_writer(page_size: int, cache_kind: str, cache_format: str):
+def _build_compressed_cache_writer(
+    page_size: int,
+    cache_kind: str,
+    cache_format: str,
+    *,
+    use_pdl: bool = False,
+):
     if cache_format == "deepseek_v4":
         return DeepSeekV4CacheWriter(page_size)
     if cache_kind == "swa":
-        return ConcatAndCacheGlmNextMlaKernel(page_size, dsv41=True)
+        return ConcatAndCacheGlmNextMlaKernel(page_size, dsv41=True, use_pdl=use_pdl)
     return ConcatAndCacheNvfp4MlaFp8RopeKernel(
         page_size, is_bf16=True, has_rope=False, dsv41=True
     )
@@ -1641,13 +1666,20 @@ def _compressed_cache_writer_args(
 def _compressed_cache_writer_launch(
     kv, cache, slot_mapping, page_size, cache_kind, cache_format
 ):
-    kernel = _build_compressed_cache_writer(page_size, cache_kind, cache_format)
+    use_pdl = (
+        _cache_writer_pdl_enabled(kv.device)
+        if (cache_format == "deepseek_v41" and cache_kind == "swa")
+        else False
+    )
+    kernel = _build_compressed_cache_writer(
+        page_size, cache_kind, cache_format, use_pdl=use_pdl
+    )
     args = _compressed_cache_writer_args(
         kv, cache, slot_mapping, page_size, cache_kind, cache_format
     )
     spec = KernelCompileSpec.from_key(
         "attention.compressed_sparse_mla.kv_cache",
-        2,
+        3,
         (
             tensor_compile_fact("kv", kv, dynamic_dims=(0,), dynamic_strides=(0,)),
             tensor_compile_fact(
@@ -1657,6 +1689,7 @@ def _compressed_cache_writer_launch(
             page_size,
             cache_kind,
             cache_format,
+            int(use_pdl),
         ),
         labels=(
             "kv",
@@ -1665,6 +1698,7 @@ def _compressed_cache_writer_launch(
             "page_size",
             "cache_kind",
             "cache_format",
+            "use_pdl",
         ),
     )
     return kernel, args, spec
@@ -1729,8 +1763,8 @@ def _validate_cache_snapshot(
 
 
 @lru_cache(maxsize=None)
-def _build_snapshot_cache_writer(page_size, snapshot_tokens):
-    return SnapshotAndCacheDsv41SwaKernel(page_size, snapshot_tokens)
+def _build_snapshot_cache_writer(page_size, snapshot_tokens, *, use_pdl: bool = False):
+    return SnapshotAndCacheDsv41SwaKernel(page_size, snapshot_tokens, use_pdl=use_pdl)
 
 
 def _snapshot_cache_writer_args(kv, cache, slots, history, history_rows, page_size):
@@ -1756,13 +1790,14 @@ def _snapshot_cache_writer_args(kv, cache, slots, history, history_rows, page_si
 def _snapshot_cache_writer_launch(
     kv, cache, slots, history, history_rows, page_size, snapshot_tokens
 ):
-    kernel = _build_snapshot_cache_writer(page_size, snapshot_tokens)
+    use_pdl = _cache_writer_pdl_enabled(kv.device)
+    kernel = _build_snapshot_cache_writer(page_size, snapshot_tokens, use_pdl=use_pdl)
     args = _snapshot_cache_writer_args(
         kv, cache, slots, history, history_rows, page_size
     )
     spec = KernelCompileSpec.from_facts(
         "attention.compressed_sparse_mla.snapshot_cache",
-        5,
+        6,
         tensor_compile_fact("kv", kv, dynamic_dims=(0,), dynamic_strides=(0,)),
         tensor_compile_fact("cache", cache, dynamic_dims=(0, 1), dynamic_strides=(0,)),
         tensor_compile_fact("slots", slots, dynamic_dims=(0,)),
@@ -1770,6 +1805,10 @@ def _snapshot_cache_writer_launch(
             "history", history, dynamic_dims=(0, 1), dynamic_strides=(0,)
         ),
         tensor_compile_fact("history_rows", history_rows, dynamic_dims=(0,)),
-        {"page_size": page_size, "snapshot_tokens": snapshot_tokens},
+        {
+            "page_size": page_size,
+            "snapshot_tokens": snapshot_tokens,
+            "use_pdl": int(use_pdl),
+        },
     )
     return kernel, args, spec

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import asdict, dataclass, replace
 
 import torch
@@ -10,6 +11,7 @@ from torch._subclasses.fake_tensor import FakeTensorMode
 from b12x._lib.compile_plan import attach_programs, load_programs
 from b12x._lib.compile_pool import CompileJob
 from b12x._lib.program_cache import program_cache
+from b12x._lib.utils.pdl import sm120_consumer_pdl_enabled
 from b12x.preparation import (
     FrozenMapping,
     MemoryRequirements,
@@ -119,7 +121,33 @@ def _representative(query: CacheWriterQuery, ordinal: int):
     )
 
 
-@program_cache(scope="preparation")
+def _cache_writer_pdl_key(query_payload, ordinal):
+    snapshot_tokens = (
+        int(query_payload.get("snapshot_tokens", 0))
+        if isinstance(query_payload, Mapping)
+        else 0
+    )
+    cache_format = (
+        query_payload.get("cache_format")
+        if isinstance(query_payload, Mapping)
+        else None
+    )
+    cache_kind = (
+        query_payload.get("cache_kind") if isinstance(query_payload, Mapping) else None
+    )
+    uses_pdl_kernel = snapshot_tokens > 0 or (
+        cache_format == "deepseek_v41" and cache_kind == "swa"
+    )
+    if not uses_pdl_kernel:
+        return (False,)
+    return (
+        sm120_consumer_pdl_enabled(
+            ordinal, env_var="B12X_MLA_CACHE_WRITER_PDL", default=True
+        ),
+    )
+
+
+@program_cache(scope="preparation", context_key=_cache_writer_pdl_key)
 def compile_cache_writer(query_payload, ordinal):
     """Compiler-pool factory; intentionally private to the public API."""
     query = CacheWriterQuery(**dict(query_payload))

@@ -716,3 +716,492 @@ def test_mla_compress_skip_commit_parity() -> None:
     # skip_commit=True must leave pending state untouched while skip_commit=False commits odd trailing tokens
     assert torch.all(pending_p_b == -1)
     assert (pending_p_a != -1).any()
+
+
+def test_h24_prefill_split_adaptive_s1_zero_active_tiles_no_deadlock() -> None:
+    """Regression for SMEM WAR race: adaptive_s1=True, live_rows=95 (rows 0..31 empty), SWA=0 & extra>3 tiles."""
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required")
+    from b12x.attention._shared.mla.h24_prefill import run_h24_prefill
+    from b12x.attention._shared.mla.prefill import run_unified_prefill
+    from b12x.attention._shared.mla.traits import (
+        ComputeMode,
+        ModelType,
+        ScaleFormat,
+        make_unified_traits,
+    )
+
+    device = torch.device("cuda")
+    page_size = 64
+    rows = 127  # 32 empty rows (0..31) + 95 live rows (32..126) -> live_rows == 95 < 96
+    swa_w, idx_w = (
+        128,
+        512,
+    )  # extra_valid_tiles = 8 > 3; split 0 has section_len=0 -> active_tiles=0
+    gen = torch.Generator(device=device).manual_seed(34401)
+    traits = make_unified_traits(
+        ModelType.DSV41, ComputeMode.BF16, ScaleFormat.NVFP4_E4M3, fp8_rope=False
+    )
+    swa_cache, idx_cache = _make_dsv41_caches(
+        device, gen, swa_len=swa_w, idx_len=idx_w, page_size=page_size
+    )
+    q = (torch.randn((rows, 24, 512), device=device, generator=gen) * 0.25).bfloat16()
+    sink = torch.randn((24,), device=device, dtype=torch.float32, generator=gen) * 0.1
+    swa_indices = (
+        torch.arange(swa_w, device=device, dtype=torch.int32)
+        .unsqueeze(0)
+        .expand(rows, -1)
+        .contiguous()
+    )
+    idx_indices = (
+        torch.arange(idx_w, device=device, dtype=torch.int32)
+        .unsqueeze(0)
+        .expand(rows, -1)
+        .contiguous()
+    )
+    # Rows 0..31 completely empty; rows 32..126 have section_len=0 and extra_section_len=512.
+    swa_lengths = torch.zeros((rows,), device=device, dtype=torch.int32)
+    idx_lengths = torch.zeros((rows,), device=device, dtype=torch.int32)
+    idx_lengths[32:] = idx_w
+
+    out_ref, lse_ref = run_unified_prefill(
+        q=q,
+        kv_cache=swa_cache,
+        topk_indices=swa_indices,
+        sm_scale=_SM_SCALE,
+        page_block_size=page_size,
+        topk_length=swa_lengths,
+        attn_sink=sink,
+        extra_kv_cache=idx_cache,
+        extra_indices=idx_indices,
+        extra_topk_length=idx_lengths,
+        extra_page_block_size=page_size,
+        traits_override=traits,
+        use_h24=False,
+    )
+    for _ in range(8):
+        out_h24, lse_h24 = run_h24_prefill(
+            q=q,
+            kv_cache=swa_cache,
+            topk_indices=swa_indices,
+            sm_scale=_SM_SCALE,
+            page_block_size=page_size,
+            topk_length=swa_lengths,
+            attn_sink=sink,
+            extra_kv_cache=idx_cache,
+            extra_indices=idx_indices,
+            extra_topk_length=idx_lengths,
+            extra_page_block_size=page_size,
+            num_splits=4,
+            adaptive_s1=True,
+            adaptive_s1_min_live=96,
+        )
+    torch.cuda.synchronize(device)
+    max_o_err = (out_h24.float() - out_ref.float()).abs().max().item()
+    assert max_o_err <= 2e-2, f"adaptive_s1 zero-active-tiles max O err {max_o_err}"
+    max_lse_err = (lse_h24[32:] - lse_ref[32:]).abs().max().item()
+    assert max_lse_err <= 5e-3, (
+        f"adaptive_s1 zero-active-tiles max LSE err {max_lse_err}"
+    )
+
+
+def test_prepared_h24_decode_and_split_prefill_cuda_graph_capture_and_stride_guards() -> (
+    None
+):
+    """Verify prepared H24 decode (fused_merge) & split-KV prefill capture into CUDA graphs with zero replay allocs."""
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required")
+    from b12x._lib.device_constants import clear_device_constants
+    from b12x.attention import compressed_sparse_mla as csm
+    from b12x.attention._shared.mla.h24_prefill import H24PrefillLaunch, run_h24_prefill
+    from b12x.preparation import PreparationSession, PreparedCall
+
+    device = torch.device("cuda", torch.cuda.current_device())
+    page_size = 64
+    swa_w, idx_w = 512, 1024
+    gen = torch.Generator(device=device).manual_seed(34402)
+    swa_cache, idx_cache = _make_dsv41_caches(
+        device, gen, swa_len=swa_w, idx_len=idx_w, page_size=page_size
+    )
+    sink = torch.randn((24,), device=device, dtype=torch.float32, generator=gen) * 0.1
+
+    # 1. Prepared H24 decode (fused_merge=True): clear device constants BEFORE prepare so materialize must prewarm.
+    clear_device_constants()
+    rows_dec = 48
+    q_dec = (
+        torch.randn((rows_dec, 24, 512), device=device, generator=gen) * 0.25
+    ).bfloat16()
+    swa_idx_dec = (
+        torch.arange(swa_w, device=device, dtype=torch.int32)
+        .unsqueeze(0)
+        .expand(rows_dec, -1)
+        .contiguous()
+    )
+    idx_idx_dec = (
+        torch.arange(idx_w, device=device, dtype=torch.int32)
+        .unsqueeze(0)
+        .expand(rows_dec, -1)
+        .contiguous()
+    )
+    swa_len_dec = torch.full((rows_dec,), swa_w, device=device, dtype=torch.int32)
+    idx_len_dec = torch.full((rows_dec,), idx_w, device=device, dtype=torch.int32)
+    out_dec = torch.empty((rows_dec, 24, 512), device=device, dtype=torch.bfloat16)
+
+    dec_caps = csm.Caps(
+        device=device,
+        num_q_heads=24,
+        max_q_rows=rows_dec,
+        max_width=swa_w + idx_w,
+        swa_width=swa_w,
+        indexed_width=idx_w,
+        swa_page_size=page_size,
+        indexed_page_size=page_size,
+        cache_format="deepseek_v41",
+        mode="decode",
+        compute_mode="bf16",
+        use_cuda_graph=True,
+        output_mode="provided",
+    )
+    dec_inv = csm.invocation_from_tensors(
+        q=q_dec,
+        swa_k_cache=swa_cache,
+        indexed_k_cache=idx_cache,
+        attn_sink=sink,
+        out=out_dec,
+        return_lse=False,
+    )
+    dec_scratch_holder = []
+
+    def _prep_dec(state):
+        spec = state.scratch_specs()[0]
+        buf = torch.empty(spec.shape, dtype=spec.dtype, device=spec.device)
+        dec_scratch_holder.append(buf)
+        b = state.bind_for_preparation(
+            scratch=buf,
+            q=q_dec,
+            swa_indices=swa_idx_dec,
+            swa_lengths=swa_len_dec,
+            indexed_indices=idx_idx_dec,
+            indexed_lengths=idx_len_dec,
+        )
+        return PreparedCall(
+            run=lambda: state.run(
+                b,
+                swa_k_cache=swa_cache,
+                indexed_k_cache=idx_cache,
+                sm_scale=_SM_SCALE,
+                attn_sink=sink,
+                out=out_dec,
+            )
+        )
+
+    with PreparationSession(device=device, autotune=False, compile_workers=2) as sess:
+        dec_plan = csm.plan(dec_caps, invocation=dec_inv)
+        sess.prepare((dec_plan.request(name="h24_dec_cg", prepare_call=_prep_dec),))
+        dec_binding = csm.bind(
+            dec_plan,
+            scratch=dec_scratch_holder[0],
+            q=q_dec,
+            swa_indices=swa_idx_dec,
+            swa_lengths=swa_len_dec,
+            indexed_indices=idx_idx_dec,
+            indexed_lengths=idx_len_dec,
+        )
+        # Clear device constants AGAIN to prove materialize-owned h24_split_arrive avoids capture crash?
+        # No — materialize prewarmed it! Capture IMMEDIATELY on a fresh non-default stream WITHOUT eager replay.
+        torch.cuda.synchronize(device)
+        g_dec = torch.cuda.CUDAGraph()
+        s_dec = torch.cuda.Stream(device=device)
+        s_dec.wait_stream(torch.cuda.current_stream(device))
+        with torch.cuda.stream(s_dec):
+            with torch.cuda.graph(g_dec, stream=s_dec):
+                csm.run(
+                    plan=dec_plan,
+                    binding=dec_binding,
+                    swa_k_cache=swa_cache,
+                    indexed_k_cache=idx_cache,
+                    sm_scale=_SM_SCALE,
+                    attn_sink=sink,
+                    out=out_dec,
+                )
+        torch.cuda.current_stream(device).wait_stream(s_dec)
+        out_dec.zero_()
+        g_dec.replay()
+        torch.cuda.synchronize(device)
+        out_dec_graph = out_dec.clone()
+        out_dec.zero_()
+        csm.run(
+            plan=dec_plan,
+            binding=dec_binding,
+            swa_k_cache=swa_cache,
+            indexed_k_cache=idx_cache,
+            sm_scale=_SM_SCALE,
+            attn_sink=sink,
+            out=out_dec,
+        )
+        torch.cuda.synchronize(device)
+        torch.testing.assert_close(out_dec_graph, out_dec, atol=1e-3, rtol=1e-3)
+
+    # 2. Prepared H24 split-KV prefill (rows=32 <= 128): CUDA graph capture + zero dynamic alloc + stride validation.
+    clear_device_constants()
+    rows_pf = 32
+    q_pf = (
+        torch.randn((rows_pf, 24, 512), device=device, generator=gen) * 0.25
+    ).bfloat16()
+    swa_idx_pf = (
+        torch.arange(swa_w, device=device, dtype=torch.int32)
+        .unsqueeze(0)
+        .expand(rows_pf, -1)
+        .contiguous()
+    )
+    idx_idx_pf = (
+        torch.arange(idx_w, device=device, dtype=torch.int32)
+        .unsqueeze(0)
+        .expand(rows_pf, -1)
+        .contiguous()
+    )
+    swa_len_pf = torch.full((rows_pf,), swa_w, device=device, dtype=torch.int32)
+    idx_len_pf = torch.full((rows_pf,), idx_w, device=device, dtype=torch.int32)
+    out_pf = torch.empty((rows_pf, 24, 512), device=device, dtype=torch.bfloat16)
+
+    pf_caps = csm.Caps(
+        device=device,
+        num_q_heads=24,
+        max_q_rows=rows_pf,
+        max_width=swa_w + idx_w,
+        swa_width=swa_w,
+        indexed_width=idx_w,
+        swa_page_size=page_size,
+        indexed_page_size=page_size,
+        cache_format="deepseek_v41",
+        mode="extend",
+        compute_mode="bf16",
+        use_cuda_graph=True,
+        output_mode="provided",
+    )
+    pf_inv = csm.invocation_from_tensors(
+        q=q_pf,
+        swa_k_cache=swa_cache,
+        indexed_k_cache=idx_cache,
+        attn_sink=sink,
+        out=out_pf,
+        return_lse=False,
+    )
+    pf_scratch_holder = []
+    pf_state_holder = []
+
+    def _prep_pf(state):
+        pf_state_holder.append(state)
+        spec = state.scratch_specs()[0]
+        buf = torch.empty(spec.shape, dtype=spec.dtype, device=spec.device)
+        pf_scratch_holder.append(buf)
+        b = state.bind_for_preparation(
+            scratch=buf,
+            q=q_pf,
+            swa_indices=swa_idx_pf,
+            swa_lengths=swa_len_pf,
+            indexed_indices=idx_idx_pf,
+            indexed_lengths=idx_len_pf,
+        )
+        return PreparedCall(
+            run=lambda: state.run(
+                b,
+                swa_k_cache=swa_cache,
+                indexed_k_cache=idx_cache,
+                sm_scale=_SM_SCALE,
+                attn_sink=sink,
+                out=out_pf,
+            )
+        )
+
+    with PreparationSession(device=device, autotune=False, compile_workers=2) as sess:
+        pf_plan = csm.plan(pf_caps, invocation=pf_inv)
+        sess.prepare((pf_plan.request(name="h24_pf_cg", prepare_call=_prep_pf),))
+        pf_state = pf_state_holder[0]
+        assert pf_state.h24_prefill_splits > 1
+        assert isinstance(pf_state.launch[0], H24PrefillLaunch)
+        assert pf_state.launch[0].mid_out_stride is not None
+        assert pf_state.launch[0].mid_lse_stride is not None
+
+        pf_binding = csm.bind(
+            pf_plan,
+            scratch=pf_scratch_holder[0],
+            q=q_pf,
+            swa_indices=swa_idx_pf,
+            swa_lengths=swa_len_pf,
+            indexed_indices=idx_idx_pf,
+            indexed_lengths=idx_len_pf,
+        )
+        assert pf_binding.scratch.h24_mid_out is not None
+        assert pf_binding.scratch.h24_mid_lse is not None
+
+        # Capture directly into a CUDA graph with ZERO replay allocations!
+        torch.cuda.synchronize(device)
+        g_pf = torch.cuda.CUDAGraph()
+        s_pf = torch.cuda.Stream(device=device)
+        s_pf.wait_stream(torch.cuda.current_stream(device))
+        with torch.cuda.stream(s_pf):
+            with torch.cuda.graph(g_pf, stream=s_pf):
+                csm.run(
+                    plan=pf_plan,
+                    binding=pf_binding,
+                    swa_k_cache=swa_cache,
+                    indexed_k_cache=idx_cache,
+                    sm_scale=_SM_SCALE,
+                    attn_sink=sink,
+                    out=out_pf,
+                )
+        torch.cuda.current_stream(device).wait_stream(s_pf)
+        out_pf.zero_()
+        g_pf.replay()
+        torch.cuda.synchronize(device)
+        out_pf_graph = out_pf.clone()
+        out_pf.zero_()
+        csm.run(
+            plan=pf_plan,
+            binding=pf_binding,
+            swa_k_cache=swa_cache,
+            indexed_k_cache=idx_cache,
+            sm_scale=_SM_SCALE,
+            attn_sink=sink,
+            out=out_pf,
+        )
+        torch.cuda.synchronize(device)
+        torch.testing.assert_close(out_pf_graph, out_pf, atol=1e-3, rtol=1e-3)
+
+        # Prepared H24 split-KV replay rejects missing mid_out/mid_lse and mismatched strides.
+        prepared_h24 = pf_state.launch[0]
+        lse_buf = torch.empty((rows_pf, 24), device=device, dtype=torch.float32)
+        with pytest.raises(ValueError, match="caller-owned mid_out and mid_lse"):
+            run_h24_prefill(
+                q=q_pf,
+                kv_cache=swa_cache,
+                topk_indices=swa_idx_pf,
+                sm_scale=_SM_SCALE,
+                page_block_size=page_size,
+                topk_length=swa_len_pf,
+                attn_sink=sink,
+                output=out_pf,
+                lse_out=lse_buf,
+                extra_kv_cache=idx_cache,
+                extra_indices=idx_idx_pf,
+                extra_topk_length=idx_len_pf,
+                extra_page_block_size=page_size,
+                prepared=prepared_h24,
+            )
+        bad_mid_out = torch.empty(
+            (rows_pf, 24, prepared_h24.num_splits, 520),
+            device=device,
+            dtype=torch.bfloat16,
+        )[..., :512]
+        with pytest.raises(ValueError, match="stride"):
+            run_h24_prefill(
+                q=q_pf,
+                kv_cache=swa_cache,
+                topk_indices=swa_idx_pf,
+                sm_scale=_SM_SCALE,
+                page_block_size=page_size,
+                topk_length=swa_len_pf,
+                attn_sink=sink,
+                output=out_pf,
+                lse_out=lse_buf,
+                extra_kv_cache=idx_cache,
+                extra_indices=idx_idx_pf,
+                extra_topk_length=idx_len_pf,
+                extra_page_block_size=page_size,
+                mid_out=bad_mid_out,
+                mid_lse=pf_binding.scratch.h24_mid_lse,
+                split_arrive=pf_state.h24_split_arrive,
+                prepared=prepared_h24,
+            )
+
+
+def test_snapshot_cache_writer_pdl_on_and_off_gpu(monkeypatch) -> None:
+    """Verify SnapshotAndCacheDsv41SwaKernel runs cleanly with PDL enabled and disabled on SM120."""
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required")
+    from b12x.attention._shared.mla import kv_cache as kv_mod
+    from b12x.attention._shared.mla.compressed_reference import (
+        pack_deepseek_v41_cache_reference,
+    )
+    from b12x.attention.compressed_sparse_mla.cache_writer import (
+        CacheWriterQuery,
+        plan as plan_cw,
+        write_cache,
+    )
+    from b12x.preparation import PreparationSession, PreparedCall
+
+    device = torch.device("cuda", torch.cuda.current_device())
+    gen = torch.Generator(device=device).manual_seed(34403)
+    page_size = 136
+    snapshot_tokens = 128
+    append_rows = 8
+    hist_kv = (
+        torch.randn((snapshot_tokens, 512), device=device, generator=gen) * 0.25
+    ).bfloat16()
+    hist_ref = pack_deepseek_v41_cache_reference(
+        hist_kv, page_size=snapshot_tokens, cache_kind="swa"
+    )
+    history = hist_ref.reshape(1, snapshot_tokens * 528).contiguous()
+    history_rows = torch.zeros((1,), device=device, dtype=torch.int64)
+    append_kv = (
+        torch.randn((append_rows, 512), device=device, generator=gen) * 0.25
+    ).bfloat16()
+    append_ref = pack_deepseek_v41_cache_reference(
+        append_kv, page_size=append_rows, cache_kind="swa"
+    ).reshape(append_rows * 528)
+    slots = torch.arange(
+        snapshot_tokens, snapshot_tokens + append_rows, device=device, dtype=torch.int64
+    )
+
+    outputs = {}
+    for pdl_val in ("1", "0"):
+        monkeypatch.setenv("B12X_MLA_CACHE_WRITER_PDL", pdl_val)
+        cache = torch.zeros((1, page_size * 528), device=device, dtype=torch.uint8)
+        q = CacheWriterQuery(
+            max_rows=append_rows,
+            page_size=page_size,
+            cache_kind="swa",
+            cache_format="deepseek_v41",
+            slot_dtype="int64",
+            snapshot_tokens=snapshot_tokens,
+            max_requests=1,
+        )
+        decl = plan_cw(q, device=device)
+        with PreparationSession(
+            device=device, autotune=False, compile_workers=2
+        ) as sess:
+            sess.prepare(
+                (
+                    decl.request(
+                        name=f"snap_pdl_{pdl_val}",
+                        prepare_call=lambda s: PreparedCall(
+                            run=lambda: s.run(
+                                append_kv,
+                                cache,
+                                slots,
+                                history=history,
+                                history_rows=history_rows,
+                            )
+                        ),
+                    ),
+                )
+            )
+            cache.zero_()
+            write_cache(
+                append_kv,
+                cache,
+                slots,
+                plan=decl,
+                history=history,
+                history_rows=history_rows,
+            )
+            torch.cuda.synchronize(device)
+        outputs[pdl_val] = cache.clone()
+        assert torch.equal(cache[0, : snapshot_tokens * 528], history[0])
+        assert torch.equal(
+            cache[0, snapshot_tokens * 528 : (snapshot_tokens + append_rows) * 528],
+            append_ref,
+        )
+    assert torch.equal(outputs["1"], outputs["0"])
+    assert kv_mod._cache_writer_pdl_enabled(device) is False

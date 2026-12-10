@@ -3240,6 +3240,7 @@ def prepare_unified_decode_launch(
     q_angles_present: bool = False,
     split_swa_present: bool = False,
     use_h24: bool | None = None,
+    latent_scale: float = 1.0,
 ) -> UnifiedDecodeLaunch:
     has_extra = indexed_k_cache is not None or indexed_indices is not None
     if has_extra != (
@@ -3348,6 +3349,7 @@ def prepare_unified_decode_launch(
             topk=topk,
             has_extra=has_extra,
             extra_topk=extra_topk,
+            latent_scale=float(latent_scale),
         )
     )
     if native_dsv41_h24:
@@ -3788,6 +3790,7 @@ def run_unified_decode(
                 topk=topk,
                 has_extra=has_extra,
                 extra_topk=extra_topk,
+                latent_scale=float(latent_scale),
             )
         )
         if native_dsv41_h24:

@@ -61,6 +61,7 @@ from b12x._lib.intrinsics.memory import (
     ld_global_cg_f32,
     ld_global_cs_v4_u32,
     ld_global_nc_v4_u32,
+    ld_global_v4_u32,
     ld_shared_v2_u32,
     ld_shared_v4_u32,
     ldmatrix_m8n8x4_b16,
@@ -142,7 +143,7 @@ KERNEL_ID_CW32 = "attention.mla.sm120.decode_h24_cw32"
 KERNEL_ID_ROPE_CW32 = "attention.mla.sm120.decode_h24_rope_cw32"
 KERNEL_ID_SPLIT_CW32 = "attention.mla.sm120.decode_h24_split_swa_cw32"
 KERNEL_ID_ROPE_SPLIT_CW32 = "attention.mla.sm120.decode_h24_rope_split_swa_cw32"
-KERNEL_VERSION = 1
+KERNEL_VERSION = 2
 
 _SPLIT_ARRIVE_CONSTANT = "b12x.attention.mla.h24_decode.split_arrive"
 
@@ -441,11 +442,14 @@ def is_h24_decode_eligible(
     topk: int,
     has_extra: bool,
     extra_topk: int,
+    latent_scale: float = 1.0,
 ) -> bool:
     """Return True when SM120 DSV4.1 BF16 24-head decode should use ``H24DecodeKernel``."""
     from b12x.attention._shared.mla.traits import ComputeMode, ModelType, ScaleFormat
 
     if not q_all.is_cuda:
+        return False
+    if float(latent_scale) != 1.0:
         return False
     if int(q_all.shape[1]) != HEADS or int(q_all.shape[2]) != D_NOPE:
         return False
@@ -819,13 +823,15 @@ def s0_load_q24(
     fuse_rope: cutlass.Constexpr = False,
     split_angles: cutlass.Constexpr = True,
     streaming_q: cutlass.Constexpr = False,
+    coherent_loads: cutlass.Constexpr = False,
 ):
     """Vectorized 128-bit (8x BF16) Q loader for all 24 heads (1536 packs / 256 threads = 6 packs/thread).
 
     When ``fuse_rope=True``, threads owning dims [448, 512) (``(tid & 63) >= 56``, 32 threads total) load 4 FP32
     (cos, sin) pairs once and rotate each 8x BF16 pack in registers before writing to SMEM across all 6 head steps.
     When ``streaming_q=True`` (prefill), uses ``ld.global.cs.v4.u32`` (evict-first) so one-shot Q rows do not
-    evict L2-resident compressed KV pages; decode keeps cached ``ld_global_nc_v4_u32``.
+    evict L2-resident compressed KV pages. When ``coherent_loads=True`` (active SM120 PDL), uses coherent
+    ``ld_global_v4_u32`` instead of ``.nc`` so upstream PDL writes cannot be observed stale through the RO cache.
     """
     pack = tid & Int32(63)
     h0 = tid >> Int32(6)
@@ -843,12 +849,20 @@ def s0_load_q24(
         if is_rope:
             pair0 = (pack - Int32(56)) * Int32(4)
             if cutlass.const_expr(split_angles):
-                cu0, cu1, cu2, cu3 = ld_global_nc_v4_u32(
-                    (angles_row.iterator + pair0).toint()
-                )
-                su0, su1, su2, su3 = ld_global_nc_v4_u32(
-                    (angles_row.iterator + pair0 + Int32(32)).toint()
-                )
+                if cutlass.const_expr(coherent_loads):
+                    cu0, cu1, cu2, cu3 = ld_global_v4_u32(
+                        (angles_row.iterator + pair0).toint()
+                    )
+                    su0, su1, su2, su3 = ld_global_v4_u32(
+                        (angles_row.iterator + pair0 + Int32(32)).toint()
+                    )
+                else:
+                    cu0, cu1, cu2, cu3 = ld_global_nc_v4_u32(
+                        (angles_row.iterator + pair0).toint()
+                    )
+                    su0, su1, su2, su3 = ld_global_nc_v4_u32(
+                        (angles_row.iterator + pair0 + Int32(32)).toint()
+                    )
                 c0, c1, c2, c3 = (
                     u32_as_f32(cu0),
                     u32_as_f32(cu1),
@@ -862,12 +876,20 @@ def s0_load_q24(
                     u32_as_f32(su3),
                 )
             else:
-                a0, a1, a2, a3 = ld_global_nc_v4_u32(
-                    (angles_row.iterator + pair0 * Int32(2)).toint()
-                )
-                b0, b1, b2, b3 = ld_global_nc_v4_u32(
-                    (angles_row.iterator + pair0 * Int32(2) + Int32(4)).toint()
-                )
+                if cutlass.const_expr(coherent_loads):
+                    a0, a1, a2, a3 = ld_global_v4_u32(
+                        (angles_row.iterator + pair0 * Int32(2)).toint()
+                    )
+                    b0, b1, b2, b3 = ld_global_v4_u32(
+                        (angles_row.iterator + pair0 * Int32(2) + Int32(4)).toint()
+                    )
+                else:
+                    a0, a1, a2, a3 = ld_global_nc_v4_u32(
+                        (angles_row.iterator + pair0 * Int32(2)).toint()
+                    )
+                    b0, b1, b2, b3 = ld_global_nc_v4_u32(
+                        (angles_row.iterator + pair0 * Int32(2) + Int32(4)).toint()
+                    )
                 c0, s0, c1, s1 = (
                     u32_as_f32(a0),
                     u32_as_f32(a1),
@@ -885,6 +907,8 @@ def s0_load_q24(
             q_ptr = elem_pointer(q_token, (h, d)).toint()
             if cutlass.const_expr(streaming_q):
                 v0, v1, v2, v3 = ld_global_cs_v4_u32(q_ptr)
+            elif cutlass.const_expr(coherent_loads):
+                v0, v1, v2, v3 = ld_global_v4_u32(q_ptr)
             else:
                 v0, v1, v2, v3 = ld_global_nc_v4_u32(q_ptr)
             if is_rope:
@@ -901,12 +925,40 @@ def s0_load_q24(
             q_ptr = elem_pointer(q_token, (h, d)).toint()
             if cutlass.const_expr(streaming_q):
                 v0, v1, v2, v3 = ld_global_cs_v4_u32(q_ptr)
+            elif cutlass.const_expr(coherent_loads):
+                v0, v1, v2, v3 = ld_global_v4_u32(q_ptr)
             else:
                 v0, v1, v2, v3 = ld_global_nc_v4_u32(q_ptr)
             st_shared_v4_u32(
                 q_addr + (h * Int32(Q_NOPE_STRIDE) + d) * Int32(2), v0, v1, v2, v3
             )
     cute.arch.barrier(barrier_id=2, number_of_threads=MATH_THREADS)
+
+
+@cute.jit
+def _split_arrive_elect_last(
+    split_arrive: cute.Tensor,
+    token_idx: Int32,
+    num_splits: cutlass.Constexpr,
+    is_last_smem_addr: Int32,
+    tid: Int32,
+) -> Uint32:
+    """Lock-free last-CTA-wins split arrival across MATH_THREADS using a dedicated SMEM slot."""
+    cute.arch.barrier(barrier_id=3, number_of_threads=MATH_THREADS)
+    if tid == Int32(0):
+        _fence_acq_rel_gpu()
+        arrive_ptr = get_ptr_as_int64(
+            split_arrive,
+            token_idx.to(Int64) * Int64(FUSED_MERGE_ARRIVE_STRIDE),
+        )
+        prev = _atom_add_acq_rel_gpu_u32(arrive_ptr, Uint32(1))
+        is_last = Uint32(0)
+        if prev == Uint32(num_splits - 1):
+            _st_relaxed_gpu_u32(arrive_ptr, Uint32(0))
+            is_last = Uint32(1)
+        st_shared_u32(is_last_smem_addr, is_last)
+    cute.arch.barrier(barrier_id=3, number_of_threads=MATH_THREADS)
+    return ld_shared_u32(is_last_smem_addr)
 
 
 @dsl_user_op
@@ -5980,9 +6032,10 @@ class H24DecodeKernel:
                         angles_row,
                         fuse_rope=True,
                         split_angles=self.split_angles,
+                        coherent_loads=self.use_pdl,
                     )
                 else:
-                    s0_load_q24(q_token, q_addr, tid)
+                    s0_load_q24(q_token, q_addr, tid, coherent_loads=self.use_pdl)
                 accn = cute.make_rmem_tensor(N_V_CHUNKS * 4, Float32)
                 accn2 = cute.make_rmem_tensor(N_V_CHUNKS * 2, Float32)
                 gmax0_frag = cute.make_rmem_tensor(2, Float32)
@@ -6444,21 +6497,14 @@ class H24DecodeKernel:
         # Wave 22B D7: Lock-free last-CTA-wins atomic register-direct sink-merge (2 <= S <= 10).
         if cutlass.const_expr(fused_merge):
             if not is_io:
-                cute.arch.barrier(barrier_id=3, number_of_threads=MATH_THREADS)
-                if tid == Int32(0):
-                    _fence_acq_rel_gpu()
-                    arrive_ptr = get_ptr_as_int64(
-                        split_arrive,
-                        token_idx.to(Int64) * Int64(FUSED_MERGE_ARRIVE_STRIDE),
-                    )
-                    prev = _atom_add_acq_rel_gpu_u32(arrive_ptr, Uint32(1))
-                    is_last = Uint32(0)
-                    if prev == Uint32(self.num_splits - 1):
-                        _st_relaxed_gpu_u32(arrive_ptr, Uint32(0))
-                        is_last = Uint32(1)
-                    st_shared_u32(reduce_addr, is_last)
-                cute.arch.barrier(barrier_id=3, number_of_threads=MATH_THREADS)
-                if ld_shared_u32(reduce_addr) != Uint32(0):
+                is_last = _split_arrive_elect_last(
+                    split_arrive,
+                    token_idx,
+                    self.num_splits,
+                    reduce_addr + Int32(16),
+                    tid,
+                )
+                if is_last != Uint32(0):
                     if cutlass.const_expr(self.use_pdl):
                         cute.arch.griddepcontrol_launch_dependents()
                     coalesced_partials = cutlass.const_expr(
@@ -6662,6 +6708,8 @@ def launch_h24_decode(
     )
 
     rows = int(q_all.shape[0])
+    if float(latent_scale) != 1.0:
+        raise ValueError(f"H24 decode requires latent_scale == 1.0, got {latent_scale}")
     if tuple(q_all.shape[1:]) != (HEADS, D_NOPE) or int(q_all.stride(2)) != 1:
         raise ValueError(
             f"H24 decode needs q (rows, 24, 512) with unit dim stride, got {tuple(q_all.shape)}"

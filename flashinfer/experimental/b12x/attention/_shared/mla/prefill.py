@@ -446,6 +446,7 @@ def run_unified_prefill(
                 out_mxfp8_values=out_mxfp8_values,
                 out_mxfp8_scale_mma=out_mxfp8_scale_mma,
                 mxfp8_heads_per_group=mxfp8_heads_per_group,
+                latent_scale=float(latent_scale),
             )
         ):
             h24_result = run_h24_prefill(
