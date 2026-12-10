@@ -51,7 +51,9 @@ Supports:
 
 from __future__ import annotations
 
-from typing import Any, Dict, Sequence, Tuple
+import functools
+from types import MappingProxyType
+from typing import Any, Dict, Mapping, Sequence, Tuple
 
 import cuda.bindings.driver as cuda
 import cutlass
@@ -178,8 +180,11 @@ from .persistent_layer._layout import (
     LAYER_WARPS,
     LAYER_WOA_EVEN_PARTS,
     LAYER_WOA_UNEVEN_PARTS,
+    attach_compiled_meta,
     materialize_default_executor,
+    resolve_cuda_device_index,
     resolve_layer_max_rows,
+    validate_compiled_meta,
     validate_positions_tensor,
     validate_rank_and_world_size,
     validate_sh_dn_k_stride,
@@ -271,28 +276,13 @@ def default_trellismx_oa_for_intermediate(intermediate: int) -> int:
     )
 
 
-def trellismx_persistent_layer_workspace_layout(
-    intermediate: int = 1152,
-    max_rows: int = 96,
-    *,
-    oa: int | None = None,
-    full_tail: bool = True,
-) -> Dict[str, Tuple[int, int]]:
-    """Return 128B-aligned byte offsets & sizes for the combined Pre-FFN + Post-FFN workspace."""
-    inter = int(intermediate)
-    mr = int(max_rows)
-    if inter not in TRELLISMX_SUPPORTED_INTERS:
-        raise ValueError(
-            f"intermediate must be in {TRELLISMX_SUPPORTED_INTERS}, got {intermediate}"
-        )
-    if mr not in LAYER_SUPPORTED_MAX_ROWS:
-        raise ValueError(
-            f"max_rows must be in {LAYER_SUPPORTED_MAX_ROWS}, got {max_rows}"
-        )
-    oa_dim = default_trellismx_oa_for_intermediate(inter) if oa is None else int(oa)
-    if oa_dim not in TRELLISMX_SUPPORTED_OA:
-        raise ValueError(f"oa must be in {TRELLISMX_SUPPORTED_OA}, got {oa_dim}")
-
+@functools.lru_cache(maxsize=None)
+def _trellismx_persistent_layer_workspace_layout_cached(
+    inter: int,
+    mr: int,
+    oa_dim: int,
+    full_tail: bool,
+) -> Mapping[str, Tuple[int, int]]:
     tg_size = 8 if mr == 8 else 16
     max_tgs = 1 if mr <= 16 else (mr + tg_size - 1) // tg_size
     dense_tg_size = 8 if mr == 8 else (16 if mr == 16 else 32)
@@ -370,7 +360,41 @@ def trellismx_persistent_layer_workspace_layout(
     alloc("post_ctrl", _POST_CTRL_WORDS * 4)
 
     layout["total"] = (0, align_up(off, 128))
-    return layout
+    return MappingProxyType(layout)
+
+
+def _resolve_trellismx_layout_args(
+    intermediate: int,
+    max_rows: int,
+    oa: int | None,
+    full_tail: bool,
+) -> Tuple[int, int, int, bool]:
+    inter = int(intermediate)
+    mr = int(max_rows)
+    if inter not in TRELLISMX_SUPPORTED_INTERS:
+        raise ValueError(
+            f"intermediate must be in {TRELLISMX_SUPPORTED_INTERS}, got {intermediate}"
+        )
+    if mr not in LAYER_SUPPORTED_MAX_ROWS:
+        raise ValueError(
+            f"max_rows must be in {LAYER_SUPPORTED_MAX_ROWS}, got {max_rows}"
+        )
+    oa_dim = default_trellismx_oa_for_intermediate(inter) if oa is None else int(oa)
+    if oa_dim not in TRELLISMX_SUPPORTED_OA:
+        raise ValueError(f"oa must be in {TRELLISMX_SUPPORTED_OA}, got {oa_dim}")
+    return inter, mr, oa_dim, bool(full_tail)
+
+
+def trellismx_persistent_layer_workspace_layout(
+    intermediate: int = 1152,
+    max_rows: int = 96,
+    *,
+    oa: int | None = None,
+    full_tail: bool = True,
+) -> Dict[str, Tuple[int, int]]:
+    """Return 128B-aligned byte offsets & sizes for the combined Pre-FFN + Post-FFN workspace."""
+    args = _resolve_trellismx_layout_args(intermediate, max_rows, oa, full_tail)
+    return dict(_trellismx_persistent_layer_workspace_layout_cached(*args))
 
 
 def trellismx_persistent_layer_workspace_nbytes(
@@ -381,9 +405,8 @@ def trellismx_persistent_layer_workspace_nbytes(
     full_tail: bool = True,
 ) -> int:
     """Return total zero-initialized workspace size in bytes (128B aligned)."""
-    return trellismx_persistent_layer_workspace_layout(
-        intermediate=intermediate, max_rows=max_rows, oa=oa, full_tail=full_tail
-    )["total"][1]
+    args = _resolve_trellismx_layout_args(intermediate, max_rows, oa, full_tail)
+    return _trellismx_persistent_layer_workspace_layout_cached(*args)["total"][1]
 
 
 # =============================================================================
@@ -4013,16 +4036,6 @@ def _tensor_ptr(t: torch.Tensor, align: int = 16) -> cute.Pointer:
     )
 
 
-def _resolve_device_index(device: torch.device | int | None) -> int:
-    if device is None:
-        return int(torch.cuda.current_device())
-    if isinstance(device, torch.device):
-        return int(
-            torch.cuda.current_device() if device.index is None else device.index
-        )
-    return int(device)
-
-
 @program_cache
 def _compile_trellismx_pre_ffn_cached(
     device_index: int,
@@ -4117,7 +4130,26 @@ def _compile_trellismx_pre_ffn_cached(
         )
         if world_size > 1:
             materialize_default_executor(compiled)
-    return compiled
+    return attach_compiled_meta(
+        compiled,
+        "trellismx_pre_ffn",
+        {
+            "device_index": int(device_index),
+            "mode": str(mode),
+            "num_experts": int(num_experts),
+            "top_k": int(top_k),
+            "hidden": int(hidden),
+            "intermediate": int(intermediate),
+            "oa": int(oa),
+            "max_rows": int(max_rows),
+            "use_pdl": bool(use_pdl),
+            "score_func": str(score_func),
+            "world_size": int(world_size),
+            "p8_input_mode": str(p8_input_mode),
+            "two_shot_w0_min": int(two_shot_w0_min),
+            "inbox_max_rows": int(resolved_inbox_rows),
+        },
+    )
 
 
 def compile_trellismx_pre_ffn(
@@ -4140,7 +4172,7 @@ def compile_trellismx_pre_ffn(
     device: torch.device | int | None = None,
 ):
     """Precompile and cache a specialized ``TrellisMXPreFFNMegakernel``."""
-    device_index = _resolve_device_index(device)
+    device_index = resolve_cuda_device_index(device)
     resolved_sms = (
         get_active_sm_count(torch.device(f"cuda:{device_index}"))
         if sm_count is None
@@ -4246,8 +4278,11 @@ def launch_trellismx_pre_ffn(
         raise ValueError(
             f"shared_out must have shape (M, {LAYER_HIDDEN}), got {tuple(shared_out.shape)}"
         )
-    if shared_out.dtype != torch.bfloat16:
-        raise ValueError(f"shared_out must be bfloat16, got {shared_out.dtype}")
+    if shared_out.dtype != torch.bfloat16 or not shared_out.is_contiguous():
+        raise ValueError(
+            f"shared_out must be contiguous bfloat16, got dtype={shared_out.dtype} "
+            f"contiguous={shared_out.is_contiguous()}"
+        )
     m_tokens = int(shared_out.shape[0])
     if not (1 <= m_tokens <= LAYER_MAX_ROWS):
         raise ValueError(f"m_tokens must be in 1..{LAYER_MAX_ROWS}, got {m_tokens}")
@@ -4309,18 +4344,25 @@ def launch_trellismx_pre_ffn(
         if missing:
             raise ValueError(f"mode='full_tail' requires tensors: {missing}")
         assert o_attn is not None and ffn_norm is not None
+        if ffn_norm.dtype not in (torch.bfloat16, torch.float32):
+            raise ValueError(
+                f"ffn_norm must be bfloat16 or float32, got {ffn_norm.dtype}"
+            )
         o_stride_val = int(o_attn.stride(0)) if o_stride is None else int(o_stride)
         ffn_norm_is_bf16 = 1 if ffn_norm.dtype == torch.bfloat16 else 0
         y_norm_in_t = dummy
     else:
         if y_norm is None:
             raise ValueError("mode='ffn_only' requires y_norm tensor")
-        if y_norm.dtype != torch.bfloat16 or tuple(y_norm.shape) != (
-            m_tokens,
-            LAYER_HIDDEN,
+        if (
+            y_norm.dtype != torch.bfloat16
+            or tuple(y_norm.shape) != (m_tokens, LAYER_HIDDEN)
+            or not y_norm.is_contiguous()
         ):
             raise ValueError(
-                f"y_norm must be bfloat16 ({m_tokens}, {LAYER_HIDDEN}), got {tuple(y_norm.shape)} {y_norm.dtype}"
+                f"y_norm must be contiguous bfloat16 ({m_tokens}, {LAYER_HIDDEN}), "
+                f"got shape={tuple(y_norm.shape)} dtype={y_norm.dtype} "
+                f"contiguous={y_norm.is_contiguous()}"
             )
         o_attn = dummy
         cos_sin = dummy
@@ -4355,7 +4397,9 @@ def launch_trellismx_pre_ffn(
     if world_size > 1:
         if allreduce_peer_ptrs is None:
             raise ValueError("allreduce_peer_ptrs must be provided when world_size > 1")
-        peer_ptrs_t = pack_peer_ptrs_tensor(allreduce_peer_ptrs, shared_out.device)
+        peer_ptrs_t = pack_peer_ptrs_tensor(
+            allreduce_peer_ptrs, shared_out.device, world_size=world_size
+        )
     else:
         peer_ptrs_t = dummy
 
@@ -4388,6 +4432,23 @@ def launch_trellismx_pre_ffn(
             inbox_max_rows=inbox_max_rows,
             device=shared_out.device,
         )
+    else:
+        expected_meta = {
+            "device_index": resolve_cuda_device_index(shared_out.device),
+            "mode": str(mode),
+            "num_experts": int(num_experts),
+            "top_k": int(top_k),
+            "intermediate": int(intermediate),
+            "oa": int(oa_dim),
+            "max_rows": int(resolved_max_rows),
+            "world_size": int(world_size),
+            "p8_input_mode": str(p8_input_mode),
+            "score_func": str(score_func),
+            "use_pdl": bool(use_pdl),
+        }
+        if inbox_max_rows is not None:
+            expected_meta["inbox_max_rows"] = int(inbox_max_rows)
+        validate_compiled_meta(compiled, "trellismx_pre_ffn", expected_meta)
 
     run_compiled(
         compiled,
@@ -4534,7 +4595,23 @@ def _compile_trellismx_post_ffn_cached(
         )
         if world_size > 1:
             materialize_default_executor(compiled)
-    return compiled
+    return attach_compiled_meta(
+        compiled,
+        "trellismx_post_ffn",
+        {
+            "device_index": int(device_index),
+            "num_experts": int(num_experts),
+            "top_k": int(top_k),
+            "hidden": int(hidden),
+            "max_rows": int(max_rows),
+            "use_pdl": bool(use_pdl),
+            "world_size": int(world_size),
+            "fp16_route_output": bool(fp16_route_output),
+            "has_shared_out": bool(has_shared_out),
+            "fuse_post_mhc": bool(fuse_post_mhc),
+            "inbox_max_rows": int(resolved_inbox_rows),
+        },
+    )
 
 
 def compile_trellismx_post_ffn(
@@ -4554,7 +4631,7 @@ def compile_trellismx_post_ffn(
     device: torch.device | int | None = None,
 ):
     """Precompile and cache a specialized ``TrellisMXPostFFNMegakernel``."""
-    device_index = _resolve_device_index(device)
+    device_index = resolve_cuda_device_index(device)
     resolved_sms = (
         get_active_sm_count(torch.device(f"cuda:{device_index}"))
         if sm_count is None
@@ -4622,8 +4699,11 @@ def launch_trellismx_post_ffn(
         raise ValueError(
             f"combined_out must have shape (M, {LAYER_HIDDEN}), got {tuple(combined_out.shape)}"
         )
-    if combined_out.dtype != torch.bfloat16:
-        raise ValueError(f"combined_out must be bfloat16, got {combined_out.dtype}")
+    if combined_out.dtype != torch.bfloat16 or not combined_out.is_contiguous():
+        raise ValueError(
+            f"combined_out must be contiguous bfloat16, got dtype={combined_out.dtype} "
+            f"contiguous={combined_out.is_contiguous()}"
+        )
     m_tokens = int(combined_out.shape[0])
     if not (1 <= m_tokens <= LAYER_MAX_ROWS):
         raise ValueError(f"m_tokens must be in 1..{LAYER_MAX_ROWS}, got {m_tokens}")
@@ -4636,11 +4716,10 @@ def launch_trellismx_post_ffn(
     oa_dim = (
         default_trellismx_oa_for_intermediate(intermediate) if oa is None else int(oa)
     )
-    ws_layout = trellismx_persistent_layer_workspace_layout(
-        intermediate=intermediate,
-        max_rows=resolved_max_rows,
-        oa=oa_dim,
-        full_tail=full_tail,
+    ws_layout = _trellismx_persistent_layer_workspace_layout_cached(
+        *_resolve_trellismx_layout_args(
+            intermediate, resolved_max_rows, oa_dim, full_tail
+        )
     )
     need_ws = ws_layout["total"][1]
     if ws.numel() * ws.element_size() < need_ws:
@@ -4653,6 +4732,8 @@ def launch_trellismx_post_ffn(
         raise ValueError("fp16_route_output=True requires down_svh tensor [5120] fp16")
     down_svh_t = down_svh if down_svh is not None else dummy
     has_shared = shared_out is not None
+    if shared_out is not None and not shared_out.is_contiguous():
+        raise ValueError("shared_out must be contiguous")
     shared_out_t = shared_out if has_shared else dummy
 
     rank, world_size = validate_rank_and_world_size(
@@ -4663,7 +4744,9 @@ def launch_trellismx_post_ffn(
     if world_size > 1:
         if allreduce_peer_ptrs is None:
             raise ValueError("allreduce_peer_ptrs must be provided when world_size > 1")
-        peer_ptrs_t = pack_peer_ptrs_tensor(allreduce_peer_ptrs, combined_out.device)
+        peer_ptrs_t = pack_peer_ptrs_tensor(
+            allreduce_peer_ptrs, combined_out.device, world_size=world_size
+        )
     else:
         peer_ptrs_t = dummy
 
@@ -4730,6 +4813,21 @@ def launch_trellismx_post_ffn(
             inbox_max_rows=inbox_max_rows,
             device=combined_out.device,
         )
+    else:
+        expected_meta = {
+            "device_index": resolve_cuda_device_index(combined_out.device),
+            "num_experts": int(num_experts),
+            "top_k": int(resolved_topk),
+            "max_rows": int(resolved_max_rows),
+            "world_size": int(world_size),
+            "fp16_route_output": bool(fp16_route_output),
+            "has_shared_out": bool(has_shared),
+            "fuse_post_mhc": bool(fuse_post_mhc),
+            "use_pdl": bool(use_pdl),
+        }
+        if inbox_max_rows is not None:
+            expected_meta["inbox_max_rows"] = int(inbox_max_rows)
+        validate_compiled_meta(compiled, "trellismx_post_ffn", expected_meta)
 
     run_compiled(
         compiled,

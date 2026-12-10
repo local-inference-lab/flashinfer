@@ -147,25 +147,47 @@ def allocate_push_v2_inbox(
     return torch.zeros((nbytes,), dtype=torch.uint8, device=device)
 
 
-def _resolve_target_device(device: torch.device | int) -> torch.device:
+def resolve_cuda_device_index(device: torch.device | int | None) -> int:
+    """Resolve ``device`` to a CUDA device ordinal, rejecting non-CUDA devices."""
+    if device is None:
+        return int(torch.cuda.current_device())
+    if isinstance(device, bool):
+        raise ValueError(f"expected a CUDA device or ordinal, got bool {device!r}")
     if isinstance(device, int):
-        return torch.device(f"cuda:{device}")
+        if device < 0:
+            raise ValueError(f"CUDA device ordinal must be >= 0, got {device}")
+        return int(device)
     target = torch.device(device)
-    if target.type == "cuda" and target.index is None:
-        return torch.device(f"cuda:{torch.cuda.current_device()}")
-    return target
+    if target.type != "cuda":
+        raise ValueError(f"expected a CUDA device, got {target}")
+    if target.index is None:
+        return int(torch.cuda.current_device())
+    return int(target.index)
+
+
+def _resolve_target_device(device: torch.device | int) -> torch.device:
+    return torch.device(f"cuda:{resolve_cuda_device_index(device)}")
 
 
 def pack_peer_ptrs_tensor(
-    peer_ptrs: Sequence[int] | torch.Tensor,
+    peer_ptrs: Sequence[int | torch.Tensor] | torch.Tensor,
     device: torch.device | int,
+    *,
+    world_size: int | None = None,
 ) -> torch.Tensor:
     """Pack peer inbox base addresses into a 4-element contiguous int64 CUDA tensor.
 
     Pre-packed CUDA tensors are returned without allocation or synchronization
     (CUDA-graph safe) after verifying device match, contiguity, and ``numel() >= 4``.
+    Non-CUDA inputs are rejected during active CUDA-graph stream capture.
     """
     target_device = _resolve_target_device(device)
+    req_world_size: int | None = None
+    if world_size is not None:
+        req_world_size = int(world_size)
+        if not (1 <= req_world_size <= 4):
+            raise ValueError(f"world_size must be in 1..4, got {req_world_size}")
+
     if isinstance(peer_ptrs, torch.Tensor):
         if (
             peer_ptrs.dtype != torch.int64
@@ -186,14 +208,37 @@ def pack_peer_ptrs_tensor(
                     "pre-pack via pack_peer_ptrs_tensor() outside CUDA-graph capture"
                 )
             return peer_ptrs
+        if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
+            raise RuntimeError(
+                "pack_peer_ptrs_tensor cannot copy a non-CUDA peer_ptrs tensor during "
+                "CUDA-graph capture; pre-pack with pack_peer_ptrs_tensor() outside capture"
+            )
         vals = [int(x) for x in peer_ptrs.tolist()]
     else:
+        if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
+            raise RuntimeError(
+                "pack_peer_ptrs_tensor cannot allocate/copy a sequence peer_ptrs input during "
+                "CUDA-graph capture; pre-pack with pack_peer_ptrs_tensor() outside capture"
+            )
         vals = [
             int(x.data_ptr()) if isinstance(x, torch.Tensor) else int(x)
             for x in peer_ptrs
         ]
+
+    if len(vals) < 1:
+        raise ValueError("peer_ptrs must be non-empty")
+    if len(vals) > 4:
+        raise ValueError(f"peer_ptrs supports at most 4 ranks, got {len(vals)}")
+    if req_world_size is not None and len(vals) not in (req_world_size, 4):
+        raise ValueError(
+            f"peer_ptrs length ({len(vals)}) must match world_size ({req_world_size}) "
+            "or be a 4-element pre-padded table"
+        )
+    active_ranks = req_world_size if req_world_size is not None else len(vals)
+    if any(ptr == 0 for ptr in vals[:active_ranks]):
+        raise ValueError("peer_ptrs contains a null (0) pointer in active rank slots")
     while len(vals) < 4:
-        vals.append(vals[0] if vals else 0)
+        vals.append(vals[0])
     return torch.tensor(vals[:4], dtype=torch.int64, device=target_device)
 
 

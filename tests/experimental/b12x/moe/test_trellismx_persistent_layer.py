@@ -1430,11 +1430,21 @@ def test_make_csf_readers_branchless_compat():
         assert w13.branchless is True and w2.branchless is True
 
 
-def test_pack_peer_ptrs_tensor_guards():
-    """pack_peer_ptrs_tensor avoids D2H sync on undersized CUDA tensors and checks device."""
+def test_pack_peer_ptrs_tensor_guards(monkeypatch):
+    """pack_peer_ptrs_tensor validates world_size, null pointers, capture safety, and device."""
     from b12x.moe import persistent
+    from b12x.moe._shared.kernels.persistent_layer import (
+        attach_compiled_meta,
+        persistent_layer_workspace_layout,
+        resolve_cuda_device_index,
+        validate_compiled_meta,
+    )
+    from b12x.moe._shared.kernels.trellismx_persistent_layer import (
+        trellismx_persistent_layer_workspace_layout,
+    )
 
-    # Public facade smoke checks (CPU-safe).
+    # Public facade smoke checks & regime-selector alias identity (CPU-safe).
+    assert persistent.resolve_regime_max_rows is persistent.resolve_layer_max_rows
     assert persistent.resolve_layer_max_rows(1) == 8
     assert persistent.resolve_layer_max_rows(16) == 16
     assert persistent.resolve_layer_max_rows(96) == 96
@@ -1445,27 +1455,289 @@ def test_pack_peer_ptrs_tensor_guards():
     assert persistent.trellismx_persistent_layer_workspace_nbytes(1152, 16) > 0
     assert persistent.persistent_layer_inbox_nbytes(96, 2) > 0
 
+    # Workspace layout caching returns fresh mutable copies matching nbytes.
+    lay_a = persistent_layer_workspace_layout(768, 16, oa=3072, full_tail=True)
+    lay_b = persistent_layer_workspace_layout(768, 16, oa=3072, full_tail=True)
+    assert lay_a == lay_b and lay_a is not lay_b
+    assert lay_a["total"][1] == persistent.persistent_layer_workspace_nbytes(
+        768, 16, oa=3072, full_tail=True
+    )
+    tlay_a = trellismx_persistent_layer_workspace_layout(
+        1152, 16, oa=4096, full_tail=True
+    )
+    tlay_b = trellismx_persistent_layer_workspace_layout(
+        1152, 16, oa=4096, full_tail=True
+    )
+    assert tlay_a == tlay_b and tlay_a is not tlay_b
+    assert tlay_a["total"][1] == persistent.trellismx_persistent_layer_workspace_nbytes(
+        1152, 16, oa=4096, full_tail=True
+    )
+
+    # resolve_cuda_device_index rejects non-CUDA devices and resolves cuda without index.
+    with pytest.raises(ValueError, match="CUDA device"):
+        resolve_cuda_device_index(torch.device("cpu"))
+    with pytest.raises(ValueError, match="ordinal"):
+        resolve_cuda_device_index(-1)
+    with pytest.raises(ValueError, match="bool"):
+        resolve_cuda_device_index(True)
+    assert resolve_cuda_device_index(torch.device("cuda:3")) == 3
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 2)
+    assert resolve_cuda_device_index(torch.device("cuda")) == 2
+    assert resolve_cuda_device_index(None) == 2
+
+    # pack_peer_ptrs_tensor rejects empty, short, >4, null-pointer, and capture-time inputs.
+    with pytest.raises(ValueError, match="non-empty"):
+        persistent.pack_peer_ptrs_tensor([], torch.device("cuda:0"))
+    with pytest.raises(ValueError, match="at most 4"):
+        persistent.pack_peer_ptrs_tensor([1, 2, 3, 4, 5], torch.device("cuda:0"))
+    with pytest.raises(ValueError, match="must match world_size"):
+        persistent.pack_peer_ptrs_tensor(
+            [111, 222], torch.device("cuda:0"), world_size=4
+        )
+    with pytest.raises(ValueError, match="null"):
+        persistent.pack_peer_ptrs_tensor([111, 0], torch.device("cuda:0"), world_size=2)
+
+    # Compile-metadata validator catches kind & specialization mismatches.
+    class _TaggedHandle:
+        pass
+
+    h = attach_compiled_meta(
+        _TaggedHandle(),
+        "w4a8_persistent_layer",
+        {"mode": "full_tail", "fuse_post_mhc": False, "world_size": 2},
+    )
+    validate_compiled_meta(
+        h,
+        "w4a8_persistent_layer",
+        {"mode": "full_tail", "fuse_post_mhc": False, "world_size": 2},
+    )
+    with pytest.raises(ValueError, match="kind mismatch"):
+        validate_compiled_meta(h, "trellismx_post_ffn", {"fuse_post_mhc": False})
+    with pytest.raises(ValueError, match="fuse_post_mhc"):
+        validate_compiled_meta(
+            h,
+            "w4a8_persistent_layer",
+            {"mode": "full_tail", "fuse_post_mhc": True, "world_size": 2},
+        )
+
+    # Launcher contiguity & ffn_norm dtype guards (CPU-safe before any kernel launch).
+    noncontig = torch.empty((2, LAYER_HIDDEN * 2), dtype=torch.bfloat16)[:, ::2]
+    dummy_u8 = torch.empty((16,), dtype=torch.uint8)
+    with pytest.raises(ValueError, match="contiguous"):
+        persistent.launch_w4a8_persistent_layer(
+            mode="ffn_only",
+            w_router=dummy_u8,
+            correction_bias=dummy_u8,
+            w13_rp=dummy_u8,
+            w13_sfb=dummy_u8,
+            w2_rp=dummy_u8,
+            w2_sfb=dummy_u8,
+            sh_gu_vals=dummy_u8,
+            sh_gu_scale_mma=dummy_u8,
+            sh_dn_vals=dummy_u8,
+            sh_dn_scale_mma=dummy_u8,
+            ws=dummy_u8,
+            combined_out=noncontig,
+        )
+    with pytest.raises(ValueError, match="contiguous"):
+        persistent.launch_trellismx_post_ffn(
+            routes=dummy_u8,
+            topk_weights=dummy_u8,
+            topk_ids=dummy_u8,
+            ws=dummy_u8,
+            combined_out=noncontig,
+        )
+    with pytest.raises(ValueError, match="contiguous"):
+        persistent.launch_trellismx_pre_ffn(
+            mode="ffn_only",
+            w_router=dummy_u8,
+            correction_bias=dummy_u8,
+            sh_gu_vals=dummy_u8,
+            sh_gu_scale_mma=dummy_u8,
+            sh_dn_vals=dummy_u8,
+            sh_dn_scale_mma=dummy_u8,
+            gate_up_suh=dummy_u8,
+            p8_packed_a=dummy_u8,
+            p8_scale_flat=dummy_u8,
+            topk_ids_out=dummy_u8,
+            topk_weights_out=dummy_u8,
+            shared_out=noncontig,
+            ws=dummy_u8,
+        )
+    ws_tmx = torch.empty(
+        (
+            persistent.trellismx_persistent_layer_workspace_nbytes(
+                1152, 8, full_tail=True
+            ),
+        ),
+        dtype=torch.uint8,
+    )
+    with pytest.raises(ValueError, match="ffn_norm must be bfloat16 or float32"):
+        persistent.launch_trellismx_pre_ffn(
+            mode="full_tail",
+            o_attn=torch.empty((1, 4096), dtype=torch.bfloat16),
+            cos_sin=torch.empty((1, 64), dtype=torch.float32),
+            wo_a_vals=dummy_u8,
+            wo_a_scale_mma=dummy_u8,
+            wo_b_vals=dummy_u8,
+            wo_b_scale_mma=dummy_u8,
+            resid0=dummy_u8,
+            attn_post=dummy_u8,
+            attn_comb=dummy_u8,
+            attn_pre=dummy_u8,
+            fn=dummy_u8,
+            hc_scale=dummy_u8,
+            hc_base=dummy_u8,
+            ffn_norm=torch.empty((LAYER_HIDDEN,), dtype=torch.float16),
+            resid1=dummy_u8,
+            ffn_pre=dummy_u8,
+            ffn_post=dummy_u8,
+            ffn_comb=dummy_u8,
+            w_router=torch.empty((384, LAYER_HIDDEN), dtype=torch.bfloat16),
+            correction_bias=dummy_u8,
+            sh_gu_vals=torch.empty((2304, LAYER_HIDDEN), dtype=torch.uint8),
+            sh_gu_scale_mma=dummy_u8,
+            sh_dn_vals=torch.empty((LAYER_HIDDEN, 1152), dtype=torch.uint8),
+            sh_dn_scale_mma=dummy_u8,
+            gate_up_suh=dummy_u8,
+            p8_packed_a=dummy_u8,
+            p8_scale_flat=dummy_u8,
+            topk_ids_out=torch.empty((1, 6), dtype=torch.int32),
+            topk_weights_out=torch.empty((1, 6), dtype=torch.float32),
+            shared_out=torch.empty((1, LAYER_HIDDEN), dtype=torch.bfloat16),
+            ws=ws_tmx,
+        )
+
+    # Restore real current_device before CUDA checks.
+    monkeypatch.undo()
     if not torch.cuda.is_available():
         return
 
     dev0 = torch.device("cuda:0")
-    packed = persistent.pack_peer_ptrs_tensor([111, 222], dev0)
+    packed = persistent.pack_peer_ptrs_tensor([111, 222], dev0, world_size=2)
     assert packed.device == dev0 and packed.dtype == torch.int64 and packed.numel() == 4
     # Pre-packed CUDA tensor returns the exact same tensor (no copy / no sync).
-    assert persistent.pack_peer_ptrs_tensor(packed, dev0) is packed
+    assert persistent.pack_peer_ptrs_tensor(packed, dev0, world_size=2) is packed
+
+    # Simulated CUDA-graph capture must reject sequence and CPU-tensor inputs,
+    # while still accepting a pre-packed CUDA tensor.
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+    assert persistent.pack_peer_ptrs_tensor(packed, dev0, world_size=2) is packed
+    with pytest.raises(RuntimeError, match="CUDA-graph capture"):
+        persistent.pack_peer_ptrs_tensor([111, 222], dev0, world_size=2)
+    with pytest.raises(RuntimeError, match="CUDA-graph capture"):
+        persistent.pack_peer_ptrs_tensor(
+            torch.tensor([111, 222, 111, 111], dtype=torch.int64), dev0, world_size=2
+        )
+    monkeypatch.undo()
 
     # Undersized CUDA tensor must raise ValueError rather than D2H sync.
     short_cuda = torch.tensor([111, 222], dtype=torch.int64, device=dev0)
     with pytest.raises(ValueError, match="at least 4 elements"):
-        persistent.pack_peer_ptrs_tensor(short_cuda, dev0)
+        persistent.pack_peer_ptrs_tensor(short_cuda, dev0, world_size=2)
 
     # Non-contiguous CUDA tensor must raise ValueError.
     noncontig_cuda = torch.arange(8, dtype=torch.int64, device=dev0)[::2]
     with pytest.raises(ValueError, match="contiguous"):
-        persistent.pack_peer_ptrs_tensor(noncontig_cuda, dev0)
+        persistent.pack_peer_ptrs_tensor(noncontig_cuda, dev0, world_size=2)
+
+    # Mismatched compiled= handle on real launchers rejects before kernel dispatch.
+    mismatched_post = attach_compiled_meta(
+        _TaggedHandle(),
+        "trellismx_post_ffn",
+        {
+            "device_index": 0,
+            "num_experts": 384,
+            "top_k": 6,
+            "max_rows": 8,
+            "world_size": 1,
+            "fp16_route_output": False,
+            "has_shared_out": True,
+            "fuse_post_mhc": True,
+            "use_pdl": True,
+        },
+    )
+    ws_cuda = torch.zeros(
+        (
+            persistent.trellismx_persistent_layer_workspace_nbytes(
+                1152, 8, full_tail=False
+            ),
+        ),
+        dtype=torch.uint8,
+        device=dev0,
+    )
+    with pytest.raises(ValueError, match="fuse_post_mhc"):
+        persistent.launch_trellismx_post_ffn(
+            routes=torch.empty((1, 6, LAYER_HIDDEN), dtype=torch.float32, device=dev0),
+            topk_weights=torch.empty((1, 6), dtype=torch.float32, device=dev0),
+            topk_ids=torch.empty((1, 6), dtype=torch.int32, device=dev0),
+            shared_out=torch.empty(
+                (1, LAYER_HIDDEN), dtype=torch.bfloat16, device=dev0
+            ),
+            ws=ws_cuda,
+            combined_out=torch.empty(
+                (1, LAYER_HIDDEN), dtype=torch.bfloat16, device=dev0
+            ),
+            full_tail=False,
+            max_rows=8,
+            compiled=mismatched_post,
+        )
+
+    mismatched_layer = attach_compiled_meta(
+        _TaggedHandle(),
+        "w4a8_persistent_layer",
+        {
+            "device_index": 0,
+            "mode": "ffn_only",
+            "num_experts": 384,
+            "top_k": 6,
+            "intermediate": 768,
+            "oa": 3072,
+            "max_rows": 8,
+            "csf_inline": False,
+            "world_size": 1,
+            "fuse_post_mhc": True,
+            "score_func": "sqrtsoftplus",
+            "use_pdl": True,
+        },
+    )
+    ws_w4a8 = torch.zeros(
+        (
+            persistent.persistent_layer_workspace_nbytes(
+                768, 8, oa=3072, full_tail=False
+            ),
+        ),
+        dtype=torch.uint8,
+        device=dev0,
+    )
+    with pytest.raises(ValueError, match="fuse_post_mhc"):
+        persistent.launch_w4a8_persistent_layer(
+            mode="ffn_only",
+            y_norm=torch.empty((1, LAYER_HIDDEN), dtype=torch.bfloat16, device=dev0),
+            w_router=torch.empty(
+                (384, LAYER_HIDDEN), dtype=torch.bfloat16, device=dev0
+            ),
+            correction_bias=torch.empty((384,), dtype=torch.float32, device=dev0),
+            w13_rp=torch.empty((16,), dtype=torch.uint8, device=dev0),
+            w13_sfb=torch.empty((16,), dtype=torch.uint8, device=dev0),
+            w2_rp=torch.empty((16,), dtype=torch.uint8, device=dev0),
+            w2_sfb=torch.empty((16,), dtype=torch.uint8, device=dev0),
+            sh_gu_vals=torch.empty(
+                (1536, LAYER_HIDDEN), dtype=torch.uint8, device=dev0
+            ),
+            sh_gu_scale_mma=torch.empty((16,), dtype=torch.uint8, device=dev0),
+            sh_dn_vals=torch.empty((LAYER_HIDDEN, 768), dtype=torch.uint8, device=dev0),
+            sh_dn_scale_mma=torch.empty((16,), dtype=torch.uint8, device=dev0),
+            ws=ws_w4a8,
+            combined_out=torch.empty(
+                (1, LAYER_HIDDEN), dtype=torch.bfloat16, device=dev0
+            ),
+            max_rows=8,
+            compiled=mismatched_layer,
+        )
 
     # Wrong CUDA device must raise ValueError when >=2 GPUs are visible.
     if torch.cuda.device_count() >= 2:
         dev1 = torch.device("cuda:1")
         with pytest.raises(ValueError, match="expected"):
-            persistent.pack_peer_ptrs_tensor(packed, dev1)
+            persistent.pack_peer_ptrs_tensor(packed, dev1, world_size=2)

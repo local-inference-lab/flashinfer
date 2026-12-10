@@ -80,7 +80,13 @@ from b12x._lib.utils.pointers import make_ptr
 
 from .persistent_layer._csf import CSF_INLINE_SUPPORTS_BRANCHLESS, make_csf_readers
 from .persistent_layer._layout import (
+    LAYER_HIDDEN,
+    LAYER_MAX_ROWS,
+    LAYER_SUPPORTED_INTERS,
+    LAYER_SUPPORTED_MAX_ROWS,
+    attach_compiled_meta,
     materialize_default_executor,
+    resolve_cuda_device_index,
     resolve_layer_max_rows,
     validate_positions_tensor,
     validate_rank_and_world_size,
@@ -151,13 +157,13 @@ from .persistent_layer._push_v2 import (
 
 PERSISTENT_FFN_THREADS = 256
 PERSISTENT_FFN_WARPS = 8
-PERSISTENT_FFN_MAX_ROWS = 96
-PERSISTENT_FFN_SUPPORTED_MAX_ROWS = (8, 16, 96)
-PERSISTENT_FFN_HIDDEN = 5120
+PERSISTENT_FFN_MAX_ROWS = LAYER_MAX_ROWS
+PERSISTENT_FFN_SUPPORTED_MAX_ROWS = LAYER_SUPPORTED_MAX_ROWS
+PERSISTENT_FFN_HIDDEN = LAYER_HIDDEN
 PERSISTENT_FFN_HIDDEN_K128 = PERSISTENT_FFN_HIDDEN // 128  # 40
 PERSISTENT_FFN_HIDDEN_K32 = PERSISTENT_FFN_HIDDEN // 32  # 160
 PERSISTENT_FFN_INTER = 576
-PERSISTENT_FFN_SUPPORTED_INTERS = (576, 768, 1152)
+PERSISTENT_FFN_SUPPORTED_INTERS = LAYER_SUPPORTED_INTERS
 PERSISTENT_FFN_MAX_TOPK = 6
 PERSISTENT_FFN_SH_GU_SPLIT_K = 4
 PERSISTENT_FFN_FC2_OUT_TILES = PERSISTENT_FFN_HIDDEN // 128  # 40
@@ -167,8 +173,7 @@ _INTER_SF_ROW_STRIDE = 128
 _CTRL_WORDS = 24  # 23 resettable counters + 1 persistent epoch counter
 
 
-def _resolve_regime_max_rows(m_tokens: int) -> int:
-    return resolve_layer_max_rows(m_tokens)
+_resolve_regime_max_rows = resolve_layer_max_rows
 
 
 def _build_workspace_layout(
@@ -6779,7 +6784,26 @@ def _compile_w4a8_persistent_ffn_cached(
         # multi-GPU Push-v2 launches never trigger lazy cuModuleLoadData context syncs.
         if world_size > 1:
             materialize_default_executor(compiled)
-    return compiled
+    return attach_compiled_meta(
+        compiled,
+        "w4a8_persistent_ffn",
+        {
+            "device_index": int(device_index),
+            "num_experts": int(num_experts),
+            "top_k": int(top_k),
+            "hidden": int(hidden),
+            "intermediate": int(intermediate),
+            "max_rows": int(max_rows),
+            "ctas_per_sm": int(ctas_per_sm),
+            "use_pdl": bool(use_pdl),
+            "score_func": str(score_func),
+            "csf_inline": bool(csf_inline),
+            "world_size": int(world_size),
+            "fuse_post_mhc": bool(fuse_post_mhc),
+            "two_shot_w1_min": int(two_shot_w1_min),
+            "inbox_max_rows": int(resolved_inbox_rows),
+        },
+    )
 
 
 def compile_w4a8_persistent_ffn(
@@ -6801,7 +6825,7 @@ def compile_w4a8_persistent_ffn(
     inbox_max_rows: int | None = None,
 ):
     """Compile (or fetch cached) native CuTe DSL persistent FFN megakernel."""
-    device_index = int(device) if isinstance(device, int) else int(device.index or 0)
+    device_index = resolve_cuda_device_index(device)
     resolved_sms = (
         get_active_sm_count(device_index) if sm_count is None else int(sm_count)
     )
@@ -6945,9 +6969,9 @@ def launch_w4a8_persistent_ffn(
     )
 
     device = y_norm.device
-    device_index = int(device.index or 0)
+    device_index = resolve_cuda_device_index(device)
     peer_ptrs_tensor = (
-        pack_peer_ptrs_tensor(allreduce_peer_ptrs, device)
+        pack_peer_ptrs_tensor(allreduce_peer_ptrs, device, world_size=world_size)
         if world_size > 1
         else workspace
     )

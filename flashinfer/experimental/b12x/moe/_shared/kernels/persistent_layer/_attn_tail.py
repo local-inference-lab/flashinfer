@@ -50,7 +50,7 @@ from ._intrinsics import (
     cp_async_commit,
     cp_async_wait_all,
     cp_async_wait_group_1,
-    cvt_bf16x2_to_f16x2,
+    cvt_bf16x2_to_f16x2_vec,
     cvt_e4m3x4_to_f16x2x2,
     evict_first_policy_pure,
     ex2_approx_f32,
@@ -414,10 +414,10 @@ def run_woa_tile(
                     )
                 st_shared_v4_u32(
                     smem_base + (tid << Int32(4)),
-                    cvt_bf16x2_to_f16x2(u0),
-                    cvt_bf16x2_to_f16x2(u1),
-                    cvt_bf16x2_to_f16x2(u2),
-                    cvt_bf16x2_to_f16x2(u3),
+                    cvt_bf16x2_to_f16x2_vec(u0),
+                    cvt_bf16x2_to_f16x2_vec(u1),
+                    cvt_bf16x2_to_f16x2_vec(u2),
+                    cvt_bf16x2_to_f16x2_vec(u3),
                 )
 
             if cutlass.const_expr(max_tgs > 1):
@@ -462,10 +462,10 @@ def run_woa_tile(
                                 )
                             st_shared_v4_u32(
                                 smem_base + (tid << Int32(4)),
-                                cvt_bf16x2_to_f16x2(u0),
-                                cvt_bf16x2_to_f16x2(u1),
-                                cvt_bf16x2_to_f16x2(u2),
-                                cvt_bf16x2_to_f16x2(u3),
+                                cvt_bf16x2_to_f16x2_vec(u0),
+                                cvt_bf16x2_to_f16x2_vec(u1),
+                                cvt_bf16x2_to_f16x2_vec(u2),
+                                cvt_bf16x2_to_f16x2_vec(u3),
                             )
                         cute.arch.sync_threads()
 

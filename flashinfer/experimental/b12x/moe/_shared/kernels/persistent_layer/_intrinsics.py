@@ -25,6 +25,10 @@ from cutlass._mlir.dialects import llvm
 from cutlass.cutlass_dsl import T, dsl_user_op
 
 from b12x._lib.intrinsics.math import fmax_f32
+from b12x._lib.intrinsics.memory import (  # noqa: F401
+    ld_global_cg_v4_u32,
+    ld_shared_v2_u32,
+)
 
 
 # =============================================================================
@@ -84,27 +88,6 @@ def ld_global_ca_v4_u32(
         llvm.StructType.get_literal([T.i32()] * 4),
         [Int64(addr).ir_value(loc=loc, ip=ip)],
         "ld.global.ca.v4.b32 {$0, $1, $2, $3}, [$4];",
-        "=r,=r,=r,=r,l",
-        has_side_effects=True,
-        is_align_stack=False,
-        asm_dialect=llvm.AsmDialect.AD_ATT,
-        loc=loc,
-        ip=ip,
-    )
-    return tuple(
-        Uint32(llvm.extractvalue(T.i32(), res, [i], loc=loc, ip=ip)) for i in range(4)
-    )
-
-
-@dsl_user_op
-def ld_global_cg_v4_u32(
-    addr: Int64, *, loc=None, ip=None
-) -> Tuple[Uint32, Uint32, Uint32, Uint32]:
-    """128-bit L2-coherent global load (bypasses L1)."""
-    res = llvm.inline_asm(
-        llvm.StructType.get_literal([T.i32()] * 4),
-        [Int64(addr).ir_value(loc=loc, ip=ip)],
-        "ld.global.cg.v4.u32 {$0, $1, $2, $3}, [$4];",
         "=r,=r,=r,=r,l",
         has_side_effects=True,
         is_align_stack=False,
@@ -2001,8 +1984,13 @@ def quad_sum_f32(val: Float32) -> Float32:
 
 
 @dsl_user_op
-def cvt_bf16x2_to_f16x2(packed_bf16x2: Uint32, *, loc=None, ip=None) -> Uint32:
-    """Convert packed BF16x2 (lo, hi) -> packed FP16x2 (lo, hi) via exact FP32 intermediates."""
+def cvt_bf16x2_to_f16x2_vec(packed_bf16x2: Uint32, *, loc=None, ip=None) -> Uint32:
+    """Vectorized BF16x2 -> FP16x2 via bit-shift FP32 unpack and ``cvt.rn.f16x2.f32``.
+
+    Named distinctly from ``b12x._lib.intrinsics.atomics.cvt_bf16x2_to_f16x2``
+    (which uses ``cvt.f32.bf16`` + scalar ``cvt.rn.f16.f32``) to keep the PTX
+    conversion sequence explicit.
+    """
     return Uint32(
         llvm.inline_asm(
             T.i32(),
@@ -2150,26 +2138,6 @@ def st_shared_v2_u32(
         asm_dialect=llvm.AsmDialect.AD_ATT,
         loc=loc,
         ip=ip,
-    )
-
-
-@dsl_user_op
-def ld_shared_v2_u32(smem_addr: Int32, *, loc=None, ip=None) -> Tuple[Uint32, Uint32]:
-    """64-bit shared::cta uint2 load."""
-    res = llvm.inline_asm(
-        llvm.StructType.get_literal([T.i32(), T.i32()]),
-        [Int32(smem_addr).ir_value(loc=loc, ip=ip)],
-        "ld.shared.v2.u32 {$0, $1}, [$2];",
-        "=r,=r,r",
-        has_side_effects=True,
-        is_align_stack=False,
-        asm_dialect=llvm.AsmDialect.AD_ATT,
-        loc=loc,
-        ip=ip,
-    )
-    return (
-        Uint32(llvm.extractvalue(T.i32(), res, [0], loc=loc, ip=ip)),
-        Uint32(llvm.extractvalue(T.i32(), res, [1], loc=loc, ip=ip)),
     )
 
 

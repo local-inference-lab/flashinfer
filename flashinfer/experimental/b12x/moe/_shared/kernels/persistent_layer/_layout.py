@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import contextlib
+import functools
 import threading
-from typing import Any, Dict, Sequence, Tuple
+from types import MappingProxyType
+from typing import Any, Dict, Mapping, Sequence, Tuple
 
 import torch
 
@@ -13,9 +15,49 @@ from ._push_v2 import (
     PUSH_V2_HIDDEN,
     PUSH_V2_SUPPORTED_WORLD_SIZES,
     align_up,
+    resolve_cuda_device_index,
 )
 
 _EXECUTOR_MATERIALIZE_LOCK = threading.Lock()
+_COMPILED_META_ATTR = "_b12x_persistent_compile_meta"
+
+
+def attach_compiled_meta(compiled: Any, kind: str, meta: Mapping[str, Any]) -> Any:
+    """Attach compile-time specialization metadata to ``compiled`` for launch checks."""
+    payload = MappingProxyType({"kind": str(kind), **meta})
+    setattr(compiled, _COMPILED_META_ATTR, payload)
+    return compiled
+
+
+def validate_compiled_meta(
+    compiled: Any,
+    kind: str,
+    expected: Mapping[str, Any],
+) -> None:
+    """Reject caller-provided ``compiled`` handles whose specialization conflicts with launch args."""
+    meta = (
+        compiled.__dict__.get(_COMPILED_META_ATTR)
+        if hasattr(compiled, "__dict__")
+        else getattr(compiled, _COMPILED_META_ATTR, None)
+    )
+    if meta is None:
+        return
+    if meta.get("kind") != str(kind):
+        raise ValueError(
+            f"compiled handle kind mismatch: expected {kind!r}, got {meta.get('kind')!r}"
+        )
+    mismatches = [
+        f"{k}: compiled={meta.get(k)!r}, launch={v!r}"
+        for k, v in expected.items()
+        if k in meta and meta.get(k) != v
+    ]
+    if mismatches:
+        raise ValueError(
+            f"compiled handle for {kind!r} does not match launch parameters: "
+            + ", ".join(mismatches)
+        )
+
+
 _ALLOWED_SH_DN_K_STRIDES: Dict[int, Tuple[int, ...]] = {
     576: (576, 640),
     768: (768, 896),
@@ -159,7 +201,7 @@ CTRL_RS_DONE = 6
 CTRL_RS_READY = 7
 CTRL_MIX_DONE = 8
 CTRL_MIX_READY = 9
-CTRL_XNORM_CURSOR = 10
+# Word 10 reserved.
 CTRL_XNORM_DONE = 11
 CTRL_P0_CURSOR = 12
 CTRL_PHASE0_ARRIVE = 13
@@ -210,28 +252,13 @@ def default_oa_for_intermediate(intermediate: int) -> int:
     )
 
 
-def persistent_layer_workspace_layout(
-    intermediate: int = 768,
-    max_rows: int = 96,
-    *,
-    oa: int | None = None,
-    full_tail: bool = True,
-) -> Dict[str, Tuple[int, int]]:
-    """Return 128-byte aligned byte offsets and sizes for all persistent-layer workspace buffers."""
-    inter = int(intermediate)
-    mr = int(max_rows)
-    if inter not in LAYER_SUPPORTED_INTERS:
-        raise ValueError(
-            f"intermediate must be in {LAYER_SUPPORTED_INTERS}, got {intermediate}"
-        )
-    if mr not in LAYER_SUPPORTED_MAX_ROWS:
-        raise ValueError(
-            f"max_rows must be in {LAYER_SUPPORTED_MAX_ROWS}, got {max_rows}"
-        )
-    oa_dim = default_oa_for_intermediate(inter) if oa is None else int(oa)
-    if oa_dim not in LAYER_SUPPORTED_OA:
-        raise ValueError(f"oa must be in {LAYER_SUPPORTED_OA}, got {oa_dim}")
-
+@functools.lru_cache(maxsize=None)
+def _persistent_layer_workspace_layout_cached(
+    inter: int,
+    mr: int,
+    oa_dim: int,
+    full_tail: bool,
+) -> Mapping[str, Tuple[int, int]]:
     tg_size = 8 if mr == 8 else 16
     max_tgs = 1 if mr <= 16 else (mr + tg_size - 1) // tg_size
     dense_tg_size = 8 if mr == 8 else (16 if mr == 16 else 32)
@@ -340,7 +367,41 @@ def persistent_layer_workspace_layout(
     alloc("ctrl", CTRL_WORDS * 4)
 
     layout["total"] = (0, align_up(off, 128))
-    return layout
+    return MappingProxyType(layout)
+
+
+def _resolve_layer_layout_args(
+    intermediate: int,
+    max_rows: int,
+    oa: int | None,
+    full_tail: bool,
+) -> Tuple[int, int, int, bool]:
+    inter = int(intermediate)
+    mr = int(max_rows)
+    if inter not in LAYER_SUPPORTED_INTERS:
+        raise ValueError(
+            f"intermediate must be in {LAYER_SUPPORTED_INTERS}, got {intermediate}"
+        )
+    if mr not in LAYER_SUPPORTED_MAX_ROWS:
+        raise ValueError(
+            f"max_rows must be in {LAYER_SUPPORTED_MAX_ROWS}, got {max_rows}"
+        )
+    oa_dim = default_oa_for_intermediate(inter) if oa is None else int(oa)
+    if oa_dim not in LAYER_SUPPORTED_OA:
+        raise ValueError(f"oa must be in {LAYER_SUPPORTED_OA}, got {oa_dim}")
+    return inter, mr, oa_dim, bool(full_tail)
+
+
+def persistent_layer_workspace_layout(
+    intermediate: int = 768,
+    max_rows: int = 96,
+    *,
+    oa: int | None = None,
+    full_tail: bool = True,
+) -> Dict[str, Tuple[int, int]]:
+    """Return 128-byte aligned byte offsets and sizes for all persistent-layer workspace buffers."""
+    args = _resolve_layer_layout_args(intermediate, max_rows, oa, full_tail)
+    return dict(_persistent_layer_workspace_layout_cached(*args))
 
 
 def persistent_layer_workspace_nbytes(
@@ -351,6 +412,5 @@ def persistent_layer_workspace_nbytes(
     full_tail: bool = True,
 ) -> int:
     """Return total persistent-layer workspace size in bytes (128-byte aligned)."""
-    return persistent_layer_workspace_layout(
-        intermediate=intermediate, max_rows=max_rows, oa=oa, full_tail=full_tail
-    )["total"][1]
+    args = _resolve_layer_layout_args(intermediate, max_rows, oa, full_tail)
+    return _persistent_layer_workspace_layout_cached(*args)["total"][1]

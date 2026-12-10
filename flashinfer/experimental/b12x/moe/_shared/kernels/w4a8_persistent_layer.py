@@ -133,11 +133,14 @@ from .persistent_layer._layout import (
     LAYER_THREADS,
     LAYER_WOA_EVEN_PARTS,
     LAYER_WOA_UNEVEN_PARTS,
+    attach_compiled_meta,
     default_oa_for_intermediate,
     materialize_default_executor,
     persistent_layer_workspace_layout,
     persistent_layer_workspace_nbytes,
+    resolve_cuda_device_index,
     resolve_layer_max_rows,
+    validate_compiled_meta,
     validate_positions_tensor,
     validate_rank_and_world_size,
     validate_sh_dn_k_stride,
@@ -1774,7 +1777,28 @@ def _compile_w4a8_persistent_layer_cached(
         # so cuModuleLoadData cannot serialize behind an already-spinning peer Push-v2 kernel.
         if world_size > 1:
             materialize_default_executor(compiled)
-    return compiled
+    return attach_compiled_meta(
+        compiled,
+        "w4a8_persistent_layer",
+        {
+            "device_index": int(device_index),
+            "mode": str(mode),
+            "num_experts": int(num_experts),
+            "top_k": int(top_k),
+            "hidden": int(hidden),
+            "intermediate": int(intermediate),
+            "oa": int(oa),
+            "max_rows": int(max_rows),
+            "use_pdl": bool(use_pdl),
+            "score_func": str(score_func),
+            "csf_inline": bool(csf_inline),
+            "world_size": int(world_size),
+            "fuse_post_mhc": bool(fuse_post_mhc),
+            "two_shot_w0_min": int(two_shot_w0_min),
+            "two_shot_w1_min": int(two_shot_w1_min),
+            "inbox_max_rows": int(resolved_inbox_rows),
+        },
+    )
 
 
 def compile_w4a8_persistent_layer(
@@ -1799,14 +1823,7 @@ def compile_w4a8_persistent_layer(
     device: torch.device | int | None = None,
 ):
     """Precompile and cache a specialized W4A8 persistent layer megakernel."""
-    if device is None:
-        device_index = torch.cuda.current_device()
-    elif isinstance(device, torch.device):
-        device_index = (
-            torch.cuda.current_device() if device.index is None else device.index
-        )
-    else:
-        device_index = int(device)
+    device_index = resolve_cuda_device_index(device)
     if sm_count is None:
         sm_count = get_active_sm_count(torch.device(f"cuda:{device_index}"))
     oa_dim = default_oa_for_intermediate(intermediate) if oa is None else int(oa)
@@ -1929,8 +1946,11 @@ def launch_w4a8_persistent_layer(
         raise ValueError(
             f"combined_out must have shape (M, {LAYER_HIDDEN}), got {tuple(combined_out.shape)}"
         )
-    if combined_out.dtype != torch.bfloat16:
-        raise ValueError(f"combined_out must be bfloat16, got {combined_out.dtype}")
+    if combined_out.dtype != torch.bfloat16 or not combined_out.is_contiguous():
+        raise ValueError(
+            f"combined_out must be contiguous bfloat16, got dtype={combined_out.dtype} "
+            f"contiguous={combined_out.is_contiguous()}"
+        )
     m_tokens = int(combined_out.shape[0])
     if m_tokens < 1 or m_tokens > LAYER_MAX_ROWS:
         raise ValueError(f"m_tokens must be in 1..{LAYER_MAX_ROWS}, got {m_tokens}")
@@ -2026,12 +2046,15 @@ def launch_w4a8_persistent_layer(
     else:
         if y_norm is None:
             raise ValueError("mode='ffn_only' requires y_norm tensor")
-        if y_norm.dtype != torch.bfloat16 or tuple(y_norm.shape) != (
-            m_tokens,
-            LAYER_HIDDEN,
+        if (
+            y_norm.dtype != torch.bfloat16
+            or tuple(y_norm.shape) != (m_tokens, LAYER_HIDDEN)
+            or not y_norm.is_contiguous()
         ):
             raise ValueError(
-                f"y_norm must be bfloat16 ({m_tokens}, {LAYER_HIDDEN}), got {tuple(y_norm.shape)} {y_norm.dtype}"
+                f"y_norm must be contiguous bfloat16 ({m_tokens}, {LAYER_HIDDEN}), "
+                f"got shape={tuple(y_norm.shape)} dtype={y_norm.dtype} "
+                f"contiguous={y_norm.is_contiguous()}"
             )
         o_attn = dummy
         cos_sin = dummy
@@ -2063,7 +2086,9 @@ def launch_w4a8_persistent_layer(
     if world_size > 1:
         if allreduce_peer_ptrs is None:
             raise ValueError("allreduce_peer_ptrs must be provided when world_size > 1")
-        peer_ptrs_t = pack_peer_ptrs_tensor(allreduce_peer_ptrs, combined_out.device)
+        peer_ptrs_t = pack_peer_ptrs_tensor(
+            allreduce_peer_ptrs, combined_out.device, world_size=world_size
+        )
     else:
         peer_ptrs_t = dummy
 
@@ -2148,6 +2173,24 @@ def launch_w4a8_persistent_layer(
             inbox_max_rows=inbox_max_rows,
             device=combined_out.device,
         )
+    else:
+        expected_meta = {
+            "device_index": resolve_cuda_device_index(combined_out.device),
+            "mode": str(mode),
+            "num_experts": int(num_experts),
+            "top_k": int(top_k),
+            "intermediate": int(intermediate),
+            "oa": int(oa_dim),
+            "max_rows": int(resolved_max_rows),
+            "csf_inline": bool(csf_inline),
+            "world_size": int(world_size),
+            "fuse_post_mhc": bool(fuse_post_mhc),
+            "score_func": str(score_func),
+            "use_pdl": bool(use_pdl),
+        }
+        if inbox_max_rows is not None:
+            expected_meta["inbox_max_rows"] = int(inbox_max_rows)
+        validate_compiled_meta(compiled, "w4a8_persistent_layer", expected_meta)
 
     stream = current_cuda_stream()
     run_compiled(
