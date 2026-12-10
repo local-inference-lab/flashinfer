@@ -147,19 +147,44 @@ def allocate_push_v2_inbox(
     return torch.zeros((nbytes,), dtype=torch.uint8, device=device)
 
 
+def _resolve_target_device(device: torch.device | int) -> torch.device:
+    if isinstance(device, int):
+        return torch.device(f"cuda:{device}")
+    target = torch.device(device)
+    if target.type == "cuda" and target.index is None:
+        return torch.device(f"cuda:{torch.cuda.current_device()}")
+    return target
+
+
 def pack_peer_ptrs_tensor(
     peer_ptrs: Sequence[int] | torch.Tensor,
     device: torch.device | int,
 ) -> torch.Tensor:
-    """Pack peer inbox base addresses into a 4-element contiguous int64 CUDA tensor."""
+    """Pack peer inbox base addresses into a 4-element contiguous int64 CUDA tensor.
+
+    Pre-packed CUDA tensors are returned without allocation or synchronization
+    (CUDA-graph safe) after verifying device match, contiguity, and ``numel() >= 4``.
+    """
+    target_device = _resolve_target_device(device)
     if isinstance(peer_ptrs, torch.Tensor):
         if (
             peer_ptrs.dtype != torch.int64
             or peer_ptrs.ndim != 1
             or peer_ptrs.numel() < 1
         ):
-            raise ValueError("peer_ptrs tensor must be 1D int64")
-        if peer_ptrs.numel() >= 4 and peer_ptrs.is_cuda and peer_ptrs.is_contiguous():
+            raise ValueError("peer_ptrs tensor must be non-empty 1D int64")
+        if peer_ptrs.is_cuda:
+            if peer_ptrs.device != target_device:
+                raise ValueError(
+                    f"peer_ptrs CUDA tensor is on {peer_ptrs.device}, expected {target_device}"
+                )
+            if not peer_ptrs.is_contiguous():
+                raise ValueError("peer_ptrs CUDA tensor must be contiguous")
+            if peer_ptrs.numel() < 4:
+                raise ValueError(
+                    f"peer_ptrs CUDA tensor must have at least 4 elements (got {peer_ptrs.numel()}); "
+                    "pre-pack via pack_peer_ptrs_tensor() outside CUDA-graph capture"
+                )
             return peer_ptrs
         vals = [int(x) for x in peer_ptrs.tolist()]
     else:
@@ -169,7 +194,7 @@ def pack_peer_ptrs_tensor(
         ]
     while len(vals) < 4:
         vals.append(vals[0] if vals else 0)
-    return torch.tensor(vals[:4], dtype=torch.int64, device=device)
+    return torch.tensor(vals[:4], dtype=torch.int64, device=target_device)
 
 
 # =============================================================================

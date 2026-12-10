@@ -178,7 +178,11 @@ from .persistent_layer._layout import (
     LAYER_WARPS,
     LAYER_WOA_EVEN_PARTS,
     LAYER_WOA_UNEVEN_PARTS,
+    materialize_default_executor,
     resolve_layer_max_rows,
+    validate_positions_tensor,
+    validate_rank_and_world_size,
+    validate_sh_dn_k_stride,
 )
 from .persistent_layer._push_v2 import (
     PUSH_V2_CHUNK_COLS,
@@ -1355,6 +1359,8 @@ class TrellisMXPreFFNMegakernel:
 
         self.ctas_per_sm = int(ctas_per_sm)
         self.sm_count = int(sm_count)
+        if self.sm_count <= 0:
+            raise ValueError(f"sm_count must be positive, got {self.sm_count}")
         self.grid_ctas = self.sm_count * self.ctas_per_sm
         self.use_pdl = bool(use_pdl)
         self.score_func = str(score_func)
@@ -1425,6 +1431,19 @@ class TrellisMXPreFFNMegakernel:
         self.gate_tasks_per_tg = self.gate_n_blocks * self.gate_kp
         self.sh_gu_split_k = 4 if (self.max_tgs > 1 or self.intermediate > 1152) else 8
         self.phase0_ctas_per_tok = 5
+
+        max_mix_tiles = ((self.max_rows + 7) // 8) if self.full_tail else 0
+        min_grid = max(
+            160 if self.num_experts == 384 else 120,
+            self.gate_tasks_per_tg + max_mix_tiles,
+            max_mix_tiles + 1,
+        )
+        if self.grid_ctas < min_grid:
+            raise ValueError(
+                f"grid_ctas={self.grid_ctas} must be >= {min_grid} for "
+                f"num_experts={self.num_experts}, max_rows={self.max_rows}, "
+                f"mode={self.mode!r}"
+            )
 
     @cute.jit
     def _run_sh1_tile(
@@ -3265,6 +3284,8 @@ class TrellisMXPostFFNMegakernel:
         self.max_rows = int(max_rows)
         self.ctas_per_sm = int(ctas_per_sm)
         self.sm_count = int(sm_count)
+        if self.sm_count <= 0:
+            raise ValueError(f"sm_count must be positive, got {self.sm_count}")
         self.grid_ctas = self.sm_count * self.ctas_per_sm
         self.use_pdl = bool(use_pdl)
         self.world_size = int(world_size)
@@ -4091,13 +4112,11 @@ def _compile_trellismx_pre_ffn_cached(
             Float32(10.0),  # swiglu_limit
             current_cuda_stream(),
             compile_spec=KernelCompileSpec.from_key(
-                "moe.trellismx.pre_ffn_megakernel", 4, key
+                "moe.trellismx.pre_ffn_megakernel", 5, key
             ),
         )
-        if world_size > 1 and hasattr(compiled, "to"):
-            inner = getattr(compiled, "_executable", compiled)
-            if getattr(inner, "_default_executor", None) is None:
-                inner._default_executor = inner.to(None)
+        if world_size > 1:
+            materialize_default_executor(compiled)
     return compiled
 
 
@@ -4328,11 +4347,11 @@ def launch_trellismx_pre_ffn(
     emit_y_norm_flag = 1 if (y_norm_out is not None and full_tail) else 0
     y_norm_out_t = y_norm_out if emit_y_norm_flag else dummy
 
-    world_size = int(world_size)
-    if world_size not in TRELLISMX_SUPPORTED_WORLD_SIZES:
-        raise ValueError(
-            f"world_size must be in {TRELLISMX_SUPPORTED_WORLD_SIZES}, got {world_size}"
-        )
+    rank, world_size = validate_rank_and_world_size(
+        rank,
+        world_size,
+        supported_world_sizes=TRELLISMX_SUPPORTED_WORLD_SIZES,
+    )
     if world_size > 1:
         if allreduce_peer_ptrs is None:
             raise ValueError("allreduce_peer_ptrs must be provided when world_size > 1")
@@ -4347,19 +4366,8 @@ def launch_trellismx_pre_ffn(
     image_mask_t = image_mask if has_vision_bias else dummy
     has_valid_tokens = 1 if num_valid_tokens is not None else 0
     valid_tokens_t = num_valid_tokens if has_valid_tokens else dummy
-    if positions is None:
-        positions_mode = 0
-        positions_t = dummy
-    elif positions.dtype == torch.int64:
-        positions_mode = 1
-        positions_t = positions
-    elif positions.dtype == torch.int32:
-        positions_mode = 2
-        positions_t = positions
-    else:
-        raise ValueError(f"positions must be int64 or int32, got {positions.dtype}")
-
-    sh_dn_k_stride = int(sh_dn_vals.stride(0))
+    positions_mode, positions_t = validate_positions_tensor(positions, m_tokens, dummy)
+    sh_dn_k_stride = validate_sh_dn_k_stride(intermediate, sh_dn_vals)
 
     if compiled is None:
         compiled = compile_trellismx_pre_ffn(
@@ -4524,10 +4532,8 @@ def _compile_trellismx_post_ffn_cached(
                 "moe.trellismx.post_ffn_megakernel", 4, key
             ),
         )
-        if world_size > 1 and hasattr(compiled, "to"):
-            inner = getattr(compiled, "_executable", compiled)
-            if getattr(inner, "_default_executor", None) is None:
-                inner._default_executor = inner.to(None)
+        if world_size > 1:
+            materialize_default_executor(compiled)
     return compiled
 
 
@@ -4649,11 +4655,11 @@ def launch_trellismx_post_ffn(
     has_shared = shared_out is not None
     shared_out_t = shared_out if has_shared else dummy
 
-    world_size = int(world_size)
-    if world_size not in TRELLISMX_SUPPORTED_WORLD_SIZES:
-        raise ValueError(
-            f"world_size must be in {TRELLISMX_SUPPORTED_WORLD_SIZES}, got {world_size}"
-        )
+    rank, world_size = validate_rank_and_world_size(
+        rank,
+        world_size,
+        supported_world_sizes=TRELLISMX_SUPPORTED_WORLD_SIZES,
+    )
     if world_size > 1:
         if allreduce_peer_ptrs is None:
             raise ValueError("allreduce_peer_ptrs must be provided when world_size > 1")
@@ -4706,17 +4712,7 @@ def launch_trellismx_post_ffn(
 
     has_valid_tokens = 1 if num_valid_tokens is not None else 0
     valid_tokens_t = num_valid_tokens if has_valid_tokens else dummy
-    if positions is None:
-        positions_mode = 0
-        positions_t = dummy
-    elif positions.dtype == torch.int64:
-        positions_mode = 1
-        positions_t = positions
-    elif positions.dtype == torch.int32:
-        positions_mode = 2
-        positions_t = positions
-    else:
-        raise ValueError(f"positions must be int64 or int32, got {positions.dtype}")
+    positions_mode, positions_t = validate_positions_tensor(positions, m_tokens, dummy)
 
     if compiled is None:
         compiled = compile_trellismx_post_ffn(

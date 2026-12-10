@@ -348,6 +348,6 @@ def test_public_boundary_exports_persistent():
         "launch_trellismx_post_ffn",
         "trellismx_persistent_layer_workspace_nbytes",
     )
-    assert set(expected_persistent) <= set(persistent.__all__)
+    assert set(expected_persistent) == set(persistent.__all__)
     for name in expected_persistent:
         assert getattr(persistent, name) is not None, f"missing persistent.{name}"

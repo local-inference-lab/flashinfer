@@ -278,10 +278,18 @@ def _ref_shared_expert(
 # =============================================================================
 
 
+def _require_p8_scratch_views() -> None:
+    if not hasattr(P8NativeTPMoE, "scratch_views"):
+        pytest.skip(
+            "requires P8NativeTPMoE.scratch_views / run_routed_fc1_fc2 from PR #346"
+        )
+
+
 @pytest.mark.parametrize("m_tokens", [1, 8, 16, 48, 96])
 def test_trellismx_pre_ffn_p8_input_prep_bit_exact(m_tokens: int) -> None:
     """`TrellisMXPreFFNMegakernel` produces BIT-EXACT `packed_a` and `scale_flat` vs P8's own prologue."""
     _require_sm120_188sm()
+    _require_p8_scratch_views()
     dev = torch.device("cuda:0")
     experts, inter, topk = 384, 1152, 6
     oa = default_trellismx_oa_for_intermediate(inter)
@@ -436,16 +444,23 @@ def test_trellismx_post_ffn_parity_vs_p8_coupled_topk(
         .contiguous()
     )
 
-    k_ref = P8CoupledTopKSumKernel(
-        topk=top_k,
-        hidden=H,
-        experts=num_experts,
-        use_pdl=True,
-        accumulate_output=has_shared,
-    )
+    import inspect
+
+    ref_params = inspect.signature(P8CoupledTopKSumKernel.__init__).parameters
+    ref_kwargs = {
+        "topk": top_k,
+        "hidden": H,
+        "experts": num_experts,
+    }
+    if "use_pdl" in ref_params:
+        ref_kwargs["use_pdl"] = True
+    supports_accum = "accumulate_output" in ref_params
+    if supports_accum:
+        ref_kwargs["accumulate_output"] = has_shared
+    k_ref = P8CoupledTopKSumKernel(**ref_kwargs)
     out_ref = (
         shared_out.clone()
-        if has_shared and shared_out is not None
+        if (has_shared and supports_accum and shared_out is not None)
         else torch.empty((m_tokens, H), dtype=torch.bfloat16, device=dev)
     )
     stream = current_cuda_stream()
@@ -540,6 +555,8 @@ def test_trellismx_post_ffn_parity_vs_p8_coupled_topk(
         fp16_route_output=fp16_route,
     )
     torch.cuda.synchronize()
+    if has_shared and not supports_accum and shared_out is not None:
+        out_ref = (out_ref.float() + shared_out.float()).to(torch.bfloat16)
 
     if not has_shared:
         assert torch.equal(out_got, out_ref), (
@@ -577,6 +594,7 @@ def test_trellismx_3stage_single_gpu_geometries(
 ) -> None:
     """End-to-end PreFFN -> P8.run_routed_fc1_fc2 -> PostFFN(+post_mHC) vs unfused P8 reference."""
     _require_sm120_188sm()
+    _require_p8_scratch_views()
     dev = torch.device("cuda:0")
     max_rows = resolve_layer_max_rows(m_tokens)
     full_tail = mode == "full_tail"
@@ -843,6 +861,7 @@ def test_real_2gpu_tp2_trellismx_3stage_full_layer_and_cuda_graph(
 ) -> None:
     """Real 2-GPU TP=2 (oa=4096, inter=1152) 3-stage TrellisMX persistent layer + CUDA Graph."""
     _require_sm120_188sm()
+    _require_p8_scratch_views()
     if torch.cuda.device_count() < 2:
         pytest.skip("requires at least 2 SM120 GPUs")
     _enable_p2p_all(2)
@@ -1283,3 +1302,170 @@ def test_real_2gpu_tp2_trellismx_3stage_full_layer_and_cuda_graph(
         rank_state[0]["next_a_vals"], rank_state[0]["next_a_smma"]
     )
     assert _cos_sim(deq_graph, deq_eager) > 0.9999
+
+
+# -----------------------------------------------------------------------------
+# Host-side contract, guard, and public-facade unit tests (CPU + optional CUDA)
+# -----------------------------------------------------------------------------
+
+
+def test_trellismx_pre_ffn_rejects_undersized_grid_ctas():
+    """Guard lower-SM GPUs / green contexts against cooperative deadlock."""
+    from b12x.moe._shared.kernels.trellismx_persistent_layer import (
+        TrellisMXPostFFNMegakernel,
+        TrellisMXPreFFNMegakernel,
+    )
+
+    for kwargs in (
+        {"num_experts": 384, "sm_count": 48, "ctas_per_sm": 2},  # 96 < 160
+        {"num_experts": 384, "sm_count": 84, "ctas_per_sm": 1},  # 84 < 160
+        {"num_experts": 384, "sm_count": 60, "ctas_per_sm": 2},  # 120 < 160
+        {"num_experts": 128, "sm_count": 50, "ctas_per_sm": 2},  # 100 < 120
+        {"num_experts": 128, "sm_count": 10, "ctas_per_sm": 1, "max_rows": 96},
+    ):
+        with pytest.raises(ValueError, match="grid_ctas"):
+            TrellisMXPreFFNMegakernel(**kwargs)
+
+    # Valid grids must construct cleanly.
+    k_target = TrellisMXPreFFNMegakernel(
+        num_experts=384, sm_count=80, ctas_per_sm=2, max_rows=16
+    )
+    assert k_target.grid_ctas == 160
+    k_draft = TrellisMXPreFFNMegakernel(
+        num_experts=128, sm_count=60, ctas_per_sm=2, max_rows=96
+    )
+    assert k_draft.grid_ctas == 120
+
+    with pytest.raises(ValueError, match="sm_count"):
+        TrellisMXPostFFNMegakernel(sm_count=0)
+
+
+def test_persistent_shared_validators_and_executor_helper():
+    """Shared launch validators and executor materialization cover all edge cases."""
+    from b12x.moe._shared.kernels.persistent_layer import (
+        materialize_default_executor,
+        validate_positions_tensor,
+        validate_rank_and_world_size,
+        validate_sh_dn_k_stride,
+    )
+
+    assert validate_rank_and_world_size(0, 1) == (0, 1)
+    assert validate_rank_and_world_size(2, 3) == (2, 3)
+    with pytest.raises(ValueError, match="world_size"):
+        validate_rank_and_world_size(0, 5)
+    with pytest.raises(ValueError, match="rank"):
+        validate_rank_and_world_size(1, 1)
+    with pytest.raises(ValueError, match="rank"):
+        validate_rank_and_world_size(-1, 2)
+    with pytest.raises(ValueError, match="rank"):
+        validate_rank_and_world_size(2, 2)
+
+    dummy = torch.empty((4,), dtype=torch.uint8)
+    assert validate_positions_tensor(None, 4, dummy) == (0, dummy)
+    pos64 = torch.arange(4, dtype=torch.int64)
+    assert validate_positions_tensor(pos64, 4, dummy) == (1, pos64)
+    pos32 = torch.arange(8, dtype=torch.int32)
+    assert validate_positions_tensor(pos32, 4, dummy) == (2, pos32)
+    with pytest.raises(ValueError, match="positions"):
+        validate_positions_tensor(torch.arange(2, dtype=torch.int64), 4, dummy)
+    with pytest.raises(ValueError, match="positions"):
+        validate_positions_tensor(torch.arange(8, dtype=torch.int64)[::2], 4, dummy)
+    with pytest.raises(ValueError, match="positions"):
+        validate_positions_tensor(torch.zeros((2, 4), dtype=torch.int64), 4, dummy)
+    with pytest.raises(ValueError, match="int64 or int32"):
+        validate_positions_tensor(torch.arange(4, dtype=torch.float32), 4, dummy)
+
+    sh_dn = torch.empty((5120, 768), dtype=torch.uint8)
+    assert validate_sh_dn_k_stride(768, sh_dn) == 768
+    sh_dn_pad = torch.empty((5120, 896), dtype=torch.uint8)
+    assert validate_sh_dn_k_stride(768, sh_dn_pad) == 896
+    with pytest.raises(ValueError, match="sh_dn_k_stride"):
+        validate_sh_dn_k_stride(768, torch.empty((5120, 800), dtype=torch.uint8))
+    with pytest.raises(ValueError, match="row-major"):
+        validate_sh_dn_k_stride(768, sh_dn.t())
+
+    class _FakeCompiled:
+        def __init__(self):
+            self._default_executor = None
+            self.calls = 0
+
+        def to(self, target):
+            self.calls += 1
+            return ("exec", target)
+
+    fake = _FakeCompiled()
+    materialize_default_executor(fake)
+    materialize_default_executor(fake)
+    assert fake.calls == 1
+    assert fake._default_executor == ("exec", None)
+
+    class _FailingCompiled:
+        _default_executor = None
+
+        def to(self, target):
+            raise RuntimeError("transient")
+
+    failing = _FailingCompiled()
+    materialize_default_executor(failing)
+    assert failing._default_executor is None
+
+
+def test_make_csf_readers_branchless_compat():
+    """make_csf_readers works both with and without branchless CsfInlineReader support."""
+    import inspect
+
+    from b12x._lib.quant.csf_inline import CsfInlineReader
+    from b12x.moe._shared.kernels.persistent_layer._csf import (
+        CSF_INLINE_SUPPORTS_BRANCHLESS,
+        make_csf_readers,
+    )
+
+    expected_branchless = (
+        "branchless" in inspect.signature(CsfInlineReader.__init__).parameters
+    )
+    assert CSF_INLINE_SUPPORTS_BRANCHLESS is expected_branchless
+    w13, w2 = make_csf_readers(384, 768)
+    assert w13.plane.rows == 1536 and w2.plane.rows == 5120
+    if expected_branchless:
+        assert w13.branchless is True and w2.branchless is True
+
+
+def test_pack_peer_ptrs_tensor_guards():
+    """pack_peer_ptrs_tensor avoids D2H sync on undersized CUDA tensors and checks device."""
+    from b12x.moe import persistent
+
+    # Public facade smoke checks (CPU-safe).
+    assert persistent.resolve_layer_max_rows(1) == 8
+    assert persistent.resolve_layer_max_rows(16) == 16
+    assert persistent.resolve_layer_max_rows(96) == 96
+    assert persistent.default_oa_for_intermediate(768) == 3072
+    assert persistent.default_trellismx_oa_for_intermediate(2304) == 8192
+    assert persistent.persistent_ffn_workspace_nbytes(768, 8) > 0
+    assert persistent.persistent_layer_workspace_nbytes(768, 16) > 0
+    assert persistent.trellismx_persistent_layer_workspace_nbytes(1152, 16) > 0
+    assert persistent.persistent_layer_inbox_nbytes(96, 2) > 0
+
+    if not torch.cuda.is_available():
+        return
+
+    dev0 = torch.device("cuda:0")
+    packed = persistent.pack_peer_ptrs_tensor([111, 222], dev0)
+    assert packed.device == dev0 and packed.dtype == torch.int64 and packed.numel() == 4
+    # Pre-packed CUDA tensor returns the exact same tensor (no copy / no sync).
+    assert persistent.pack_peer_ptrs_tensor(packed, dev0) is packed
+
+    # Undersized CUDA tensor must raise ValueError rather than D2H sync.
+    short_cuda = torch.tensor([111, 222], dtype=torch.int64, device=dev0)
+    with pytest.raises(ValueError, match="at least 4 elements"):
+        persistent.pack_peer_ptrs_tensor(short_cuda, dev0)
+
+    # Non-contiguous CUDA tensor must raise ValueError.
+    noncontig_cuda = torch.arange(8, dtype=torch.int64, device=dev0)[::2]
+    with pytest.raises(ValueError, match="contiguous"):
+        persistent.pack_peer_ptrs_tensor(noncontig_cuda, dev0)
+
+    # Wrong CUDA device must raise ValueError when >=2 GPUs are visible.
+    if torch.cuda.device_count() >= 2:
+        dev1 = torch.device("cuda:1")
+        with pytest.raises(ValueError, match="expected"):
+            persistent.pack_peer_ptrs_tensor(packed, dev1)

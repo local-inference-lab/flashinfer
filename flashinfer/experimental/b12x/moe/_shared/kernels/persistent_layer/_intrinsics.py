@@ -1190,7 +1190,7 @@ def cp_async16_hint_u32(
             Int64(src_addr).ir_value(loc=loc, ip=ip),
             Uint64(policy).ir_value(loc=loc, ip=ip),
         ],
-        "cp.async.cg.shared.global.L2::cache_hint [$0], [$1], 16, $2;",
+        "{ .reg .u32 sm; and.b32 sm, $0, 0x000fffff; cp.async.cg.shared.global.L2::cache_hint [sm], [$1], 16, $2; }",
         "r,l,l,~{memory}",
         has_side_effects=True,
         is_align_stack=False,
@@ -1211,7 +1211,7 @@ def cp_async8_hint_u32(
             Int64(src_addr).ir_value(loc=loc, ip=ip),
             Uint64(policy).ir_value(loc=loc, ip=ip),
         ],
-        "cp.async.ca.shared.global.L2::cache_hint [$0], [$1], 8, $2;",
+        "{ .reg .u32 sm; and.b32 sm, $0, 0x000fffff; cp.async.ca.shared.global.L2::cache_hint [sm], [$1], 8, $2; }",
         "r,l,l,~{memory}",
         has_side_effects=True,
         is_align_stack=False,
@@ -1250,7 +1250,7 @@ def cp_async4_hint_u32(
             Int64(src_addr).ir_value(loc=loc, ip=ip),
             Uint64(policy).ir_value(loc=loc, ip=ip),
         ],
-        "cp.async.ca.shared.global.L2::cache_hint [$0], [$1], 4, $2;",
+        "{ .reg .u32 sm; and.b32 sm, $0, 0x000fffff; cp.async.ca.shared.global.L2::cache_hint [sm], [$1], 4, $2; }",
         "r,l,l,~{memory}",
         has_side_effects=True,
         is_align_stack=False,
@@ -1633,7 +1633,7 @@ def pow2_ceil_ue8m0_and_inv(
             add.u32 bits, bits, 0x007fffff;
             shr.u32 exp, bits, 23;
             and.b32 exp, exp, 0xff;
-            setp.gt.u32 p_hi, exp, 254;
+            setp.ge.u32 p_hi, exp, 254;
             selp.u32 exp, 254, exp, p_hi;
             setp.lt.u32 p_lo, exp, 1;
             selp.u32 exp, 1, exp, p_lo;
@@ -1666,27 +1666,6 @@ def ue8m0_to_f32(ue8m0_byte: Uint32, *, loc=None, ip=None) -> Float32:
             T.f32(),
             [Uint32(ue8m0_byte).ir_value(loc=loc, ip=ip)],
             "{ .reg .u32 b; shl.b32 b, $1, 23; mov.b32 $0, b; }",
-            "=f,r",
-            has_side_effects=False,
-            is_align_stack=False,
-            asm_dialect=llvm.AsmDialect.AD_ATT,
-            loc=loc,
-            ip=ip,
-        )
-    )
-
-
-@dsl_user_op
-def ue8m0_byte_from_word_to_f32(
-    word: Uint32, byte_idx: int, *, loc=None, ip=None
-) -> Float32:
-    """Extract byte `byte_idx` (0..3) from u32 and decode UE8M0 -> f32."""
-    shift = int(byte_idx) * 8
-    return Float32(
-        llvm.inline_asm(
-            T.f32(),
-            [Uint32(word).ir_value(loc=loc, ip=ip)],
-            f"{{ .reg .u32 b; shr.u32 b, $1, {shift}; and.b32 b, b, 255; shl.b32 b, b, 23; mov.b32 $0, b; }}",
             "=f,r",
             has_side_effects=False,
             is_align_stack=False,
@@ -2286,20 +2265,6 @@ def ex2_approx_f32(val: Float32, *, loc=None, ip=None) -> Float32:
             ip=ip,
         )
     )
-
-
-@cute.jit
-def e8m0_byte_to_f32(sw_u32: Uint32, byte_idx: cutlass.Constexpr) -> Float32:
-    """Decode UE8M0 byte ``byte_idx`` (0..3) packed in ``sw_u32`` to FP32 power-of-2."""
-    if cutlass.const_expr(byte_idx == 0):
-        bits = (sw_u32 << Uint32(23)) & Uint32(0x7F800000)
-    elif cutlass.const_expr(byte_idx == 1):
-        bits = (sw_u32 << Uint32(15)) & Uint32(0x7F800000)
-    elif cutlass.const_expr(byte_idx == 2):
-        bits = (sw_u32 << Uint32(7)) & Uint32(0x7F800000)
-    else:
-        bits = (sw_u32 >> Uint32(1)) & Uint32(0x7F800000)
-    return u32_bits_to_f32(bits)
 
 
 @dsl_user_op

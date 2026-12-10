@@ -78,7 +78,14 @@ from b12x._lib.runtime_control import raise_if_kernel_resolution_frozen
 from b12x._lib.utils.device import current_cuda_stream, get_active_sm_count
 from b12x._lib.utils.pointers import make_ptr
 
-from .persistent_layer._csf import make_csf_readers
+from .persistent_layer._csf import CSF_INLINE_SUPPORTS_BRANCHLESS, make_csf_readers
+from .persistent_layer._layout import (
+    materialize_default_executor,
+    resolve_layer_max_rows,
+    validate_positions_tensor,
+    validate_rank_and_world_size,
+    validate_sh_dn_k_stride,
+)
 from .persistent_layer._intrinsics import (
     atom_add_acq_rel_gpu_i32,
     fast_rcp_f32,
@@ -161,15 +168,7 @@ _CTRL_WORDS = 24  # 23 resettable counters + 1 persistent epoch counter
 
 
 def _resolve_regime_max_rows(m_tokens: int) -> int:
-    if m_tokens <= 8:
-        return 8
-    if m_tokens <= 16:
-        return 16
-    if m_tokens <= PERSISTENT_FFN_MAX_ROWS:
-        return 96
-    raise ValueError(
-        f"m_tokens must be in 1..{PERSISTENT_FFN_MAX_ROWS}, got {m_tokens}"
-    )
+    return resolve_layer_max_rows(m_tokens)
 
 
 def _build_workspace_layout(
@@ -4381,7 +4380,6 @@ class W4A8PersistentFFNMegakernel:
                                     n_fragments=2,
                                     half_offset=csf_half_offset,
                                     hoist_bounds=(self.ctas_per_sm == 1),
-                                    branchless=True,
                                 )
                                 sfa0 = sfa_words[0]
                                 sfa1 = sfa_words[1]
@@ -4585,7 +4583,6 @@ class W4A8PersistentFFNMegakernel:
                                     n_fragments=2,
                                     half_offset=csf_half_offset,
                                     hoist_bounds=(self.ctas_per_sm == 1),
-                                    branchless=True,
                                 )
                                 sfa0 = sfa_words[0]
                                 sfa1 = sfa_words[1]
@@ -5479,7 +5476,6 @@ class W4A8PersistentFFNMegakernel:
                                             row_stride=16,
                                             n_fragments=2,
                                             hoist_bounds=(self.ctas_per_sm == 1),
-                                            branchless=True,
                                         )
                                         sfa0 = csf_fc2_sfa[0]
                                         sfa1 = csf_fc2_sfa[1]
@@ -5594,7 +5590,6 @@ class W4A8PersistentFFNMegakernel:
                                             row_stride=16,
                                             n_fragments=2,
                                             hoist_bounds=(self.ctas_per_sm == 1),
-                                            branchless=True,
                                         )
                                         sfa0 = csf_fc2_sfa[0]
                                         sfa1 = csf_fc2_sfa[1]
@@ -5681,7 +5676,6 @@ class W4A8PersistentFFNMegakernel:
                                         row_stride=16,
                                         n_fragments=2,
                                         hoist_bounds=(self.ctas_per_sm == 1),
-                                        branchless=True,
                                     )
                                     sfa0 = csf_fc2_sfa[0]
                                     sfa1 = csf_fc2_sfa[1]
@@ -5775,7 +5769,6 @@ class W4A8PersistentFFNMegakernel:
                                         row_stride=16,
                                         n_fragments=2,
                                         hoist_bounds=(self.ctas_per_sm == 1),
-                                        branchless=True,
                                     )
                                     sfa0 = csf_fc2_sfa[0]
                                     sfa1 = csf_fc2_sfa[1]
@@ -5860,7 +5853,6 @@ class W4A8PersistentFFNMegakernel:
                                         row_stride=16,
                                         n_fragments=2,
                                         hoist_bounds=(self.ctas_per_sm == 1),
-                                        branchless=True,
                                     )
                                     sfa0 = csf_fc2_sfa[0]
                                     sfa1 = csf_fc2_sfa[1]
@@ -5938,7 +5930,6 @@ class W4A8PersistentFFNMegakernel:
                                         row_stride=16,
                                         n_fragments=2,
                                         hoist_bounds=(self.ctas_per_sm == 1),
-                                        branchless=True,
                                     )
                                     sfa0 = csf_fc2_sfa[0]
                                     sfa1 = csf_fc2_sfa[1]
@@ -6006,7 +5997,6 @@ class W4A8PersistentFFNMegakernel:
                                     row_stride=16,
                                     n_fragments=2,
                                     hoist_bounds=(self.ctas_per_sm == 1),
-                                    branchless=True,
                                 )
                                 sfa0 = csf_fc2_sfa[0]
                                 sfa1 = csf_fc2_sfa[1]
@@ -6077,7 +6067,6 @@ class W4A8PersistentFFNMegakernel:
                                     row_stride=16,
                                     n_fragments=2,
                                     hoist_bounds=(self.ctas_per_sm == 1),
-                                    branchless=True,
                                 )
                                 sfa0 = csf_fc2_sfa[0]
                                 sfa1 = csf_fc2_sfa[1]
@@ -6149,7 +6138,6 @@ class W4A8PersistentFFNMegakernel:
                                     row_stride=16,
                                     n_fragments=2,
                                     hoist_bounds=(self.ctas_per_sm == 1),
-                                    branchless=True,
                                 )
                                 sfa0 = csf_fc2_sfa[0]
                                 sfa1 = csf_fc2_sfa[1]
@@ -6728,6 +6716,7 @@ def _compile_w4a8_persistent_ffn_cached(
         bool(use_pdl),
         str(score_func),
         bool(csf_inline),
+        bool(csf_inline and CSF_INLINE_SUPPORTS_BRANCHLESS),
         int(world_size),
         bool(fuse_post_mhc),
         int(two_shot_w1_min),
@@ -6784,14 +6773,12 @@ def _compile_w4a8_persistent_ffn_cached(
             Float32(1e-6),  # pm_norm_eps
             Float32(0.0),  # pm_min_amax
             current_cuda_stream(),
-            compile_spec=KernelCompileSpec.from_key("moe.w4a8.persistent_ffn", 32, key),
+            compile_spec=KernelCompileSpec.from_key("moe.w4a8.persistent_ffn", 33, key),
         )
         # Eagerly materialize device CUDA module on this rank's context so concurrent
         # multi-GPU Push-v2 launches never trigger lazy cuModuleLoadData context syncs.
-        if world_size > 1 and hasattr(compiled, "to"):
-            inner = getattr(compiled, "_executable", compiled)
-            if getattr(inner, "_default_executor", None) is None:
-                inner._default_executor = inner.to(None)
+        if world_size > 1:
+            materialize_default_executor(compiled)
     return compiled
 
 
@@ -6918,21 +6905,17 @@ def launch_w4a8_persistent_ffn(
             f"workspace must be at least {req_ws} bytes for "
             f"intermediate={resolved_inter}, max_rows={resolved_max_rows}"
         )
-    world_size = int(allreduce_world_size)
-    if world_size not in PUSH_V2_SUPPORTED_WORLD_SIZES:
+    allreduce_rank, world_size = validate_rank_and_world_size(
+        allreduce_rank,
+        allreduce_world_size,
+        supported_world_sizes=PUSH_V2_SUPPORTED_WORLD_SIZES,
+        rank_name="allreduce_rank",
+        world_size_name="allreduce_world_size",
+    )
+    if world_size > 1 and allreduce_peer_ptrs is None:
         raise ValueError(
-            f"allreduce_world_size must be in {PUSH_V2_SUPPORTED_WORLD_SIZES}, "
-            f"got {world_size}"
+            "allreduce_peer_ptrs is required when allreduce_world_size > 1"
         )
-    if world_size > 1:
-        if allreduce_peer_ptrs is None:
-            raise ValueError(
-                "allreduce_peer_ptrs is required when allreduce_world_size > 1"
-            )
-        if not (0 <= int(allreduce_rank) < world_size):
-            raise ValueError(
-                f"allreduce_rank must be in 0..{world_size - 1}, got {allreduce_rank}"
-            )
     num_experts = int(w_router.shape[0])
     resolved_cps = (
         2
@@ -6947,19 +6930,9 @@ def launch_w4a8_persistent_ffn(
         )
         else (1 if ctas_per_sm is None else int(ctas_per_sm))
     )
-    resolved_k_stride = (
-        int(sh_dn_vals.shape[1]) if sh_dn_k_stride is None else int(sh_dn_k_stride)
+    resolved_k_stride = validate_sh_dn_k_stride(
+        resolved_inter, sh_dn_vals, sh_dn_k_stride
     )
-    allowed_strides = (
-        (576, 640)
-        if resolved_inter == 576
-        else ((768, 896) if resolved_inter == 768 else (1152, 1280))
-    )
-    if resolved_k_stride not in allowed_strides:
-        raise ValueError(
-            f"sh_dn_k_stride must be in {allowed_strides} for "
-            f"intermediate={resolved_inter}, got {resolved_k_stride}"
-        )
 
     has_vcb = (vision_correction_bias is not None) and (image_mask is not None)
     vcb_tensor = vision_correction_bias if has_vcb else correction_bias
@@ -6967,22 +6940,9 @@ def launch_w4a8_persistent_ffn(
     has_valid = num_valid_tokens is not None
     nv_tensor = num_valid_tokens if has_valid else workspace
 
-    positions_mode = 0
-    pos_tensor = workspace
-    if positions is not None:
-        if (
-            positions.ndim != 1
-            or positions.shape[0] < m_tokens
-            or not positions.is_contiguous()
-        ):
-            raise ValueError("positions must be contiguous 1D tensor of length >= M")
-        if positions.dtype == torch.int64:
-            positions_mode = 1
-        elif positions.dtype == torch.int32:
-            positions_mode = 2
-        else:
-            raise ValueError(f"positions must be int64 or int32, got {positions.dtype}")
-        pos_tensor = positions
+    positions_mode, pos_tensor = validate_positions_tensor(
+        positions, m_tokens, workspace
+    )
 
     device = y_norm.device
     device_index = int(device.index or 0)

@@ -77,7 +77,7 @@ from .persistent_layer._attn_tail import (
     run_xa_chunk,
     run_xnorm_and_quant_task,
 )
-from .persistent_layer._csf import make_csf_readers
+from .persistent_layer._csf import CSF_INLINE_SUPPORTS_BRANCHLESS, make_csf_readers
 from .persistent_layer._intrinsics import (
     atom_add_acq_rel_gpu_i32,
     ld_global_cg_i32,
@@ -118,7 +118,6 @@ from .persistent_layer._layout import (
     CTRL_WOB_CURSOR,
     CTRL_WORDS,
     CTRL_XF_ALL_DONE,
-    CTRL_XNORM_CURSOR,
     LAYER_HC,
     LAYER_HIDDEN,
     LAYER_HIDDEN_K32,
@@ -135,9 +134,13 @@ from .persistent_layer._layout import (
     LAYER_WOA_EVEN_PARTS,
     LAYER_WOA_UNEVEN_PARTS,
     default_oa_for_intermediate,
+    materialize_default_executor,
     persistent_layer_workspace_layout,
     persistent_layer_workspace_nbytes,
     resolve_layer_max_rows,
+    validate_positions_tensor,
+    validate_rank_and_world_size,
+    validate_sh_dn_k_stride,
 )
 from .persistent_layer._push_v2 import (
     PUSH_V2_CHUNKS,
@@ -331,7 +334,6 @@ class W4A8PersistentLayerMegakernel(W4A8PersistentFFNMegakernel):
         self._ws_off_mix_done = self._ws_off_ctrl + CTRL_MIX_DONE * 4
         self._ws_off_mix_ready = self._ws_off_ctrl + CTRL_MIX_READY * 4
         self._ws_off_p0_cursor = self._ws_off_ctrl + CTRL_P0_CURSOR * 4
-        self._ws_off_route_cursor = self._ws_off_ctrl + CTRL_XNORM_CURSOR * 4
         self._ws_off_phase0_arrive = self._ws_off_ctrl + CTRL_PHASE0_ARRIVE * 4
         self._ws_off_phase0_ready = self._ws_off_ctrl + CTRL_PHASE0_READY * 4
         self._ws_off_router_cursor = self._ws_off_ctrl + CTRL_ROUTER_CURSOR * 4
@@ -1722,6 +1724,7 @@ def _compile_w4a8_persistent_layer_cached(
         bool(use_pdl),
         str(score_func),
         bool(csf_inline),
+        bool(csf_inline and CSF_INLINE_SUPPORTS_BRANCHLESS),
         int(world_size),
         bool(fuse_post_mhc),
         int(two_shot_w0_min),
@@ -1764,15 +1767,13 @@ def _compile_w4a8_persistent_layer_cached(
             Float32(0.0),  # pm_min_amax
             current_cuda_stream(),
             compile_spec=KernelCompileSpec.from_key(
-                "moe.w4a8.persistent_layer", 33, key
+                "moe.w4a8.persistent_layer", 35, key
             ),
         )
         # Eagerly materialize CUDA module on this device before multi-GPU collective launch
         # so cuModuleLoadData cannot serialize behind an already-spinning peer Push-v2 kernel.
-        if world_size > 1 and hasattr(compiled, "to"):
-            inner = getattr(compiled, "_executable", compiled)
-            if getattr(inner, "_default_executor", None) is None:
-                inner._default_executor = inner.to(None)
+        if world_size > 1:
+            materialize_default_executor(compiled)
     return compiled
 
 
@@ -2054,11 +2055,11 @@ def launch_w4a8_persistent_layer(
         ffn_norm_is_bf16 = 0
         y_norm_t = y_norm
 
-    world_size = int(world_size)
-    if world_size not in PUSH_V2_SUPPORTED_WORLD_SIZES:
-        raise ValueError(
-            f"world_size must be in {PUSH_V2_SUPPORTED_WORLD_SIZES}, got {world_size}"
-        )
+    rank, world_size = validate_rank_and_world_size(
+        rank,
+        world_size,
+        supported_world_sizes=PUSH_V2_SUPPORTED_WORLD_SIZES,
+    )
     if world_size > 1:
         if allreduce_peer_ptrs is None:
             raise ValueError("allreduce_peer_ptrs must be provided when world_size > 1")
@@ -2123,19 +2124,8 @@ def launch_w4a8_persistent_layer(
     image_mask_t = image_mask if has_vision_bias else dummy
     has_valid_tokens = 1 if num_valid_tokens is not None else 0
     valid_tokens_t = num_valid_tokens if has_valid_tokens else dummy
-    if positions is None:
-        positions_mode = 0
-        positions_t = dummy
-    elif positions.dtype == torch.int64:
-        positions_mode = 1
-        positions_t = positions
-    elif positions.dtype == torch.int32:
-        positions_mode = 2
-        positions_t = positions
-    else:
-        raise ValueError(f"positions must be int64 or int32, got {positions.dtype}")
-
-    sh_dn_k_stride = int(sh_dn_vals.stride(0))
+    positions_mode, positions_t = validate_positions_tensor(positions, m_tokens, dummy)
+    sh_dn_k_stride = validate_sh_dn_k_stride(intermediate, sh_dn_vals)
     eff_pm_norm_eps = norm_eps if pm_norm_eps is None else float(pm_norm_eps)
 
     if compiled is None:

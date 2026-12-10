@@ -22,7 +22,7 @@ from ._attn_tail import (
     run_xa_chunk,
     run_xnorm_and_quant_task,
 )
-from ._csf import CsfDirectPlane, make_csf_readers
+from ._csf import CSF_INLINE_SUPPORTS_BRANCHLESS, make_csf_readers
 from ._layout import (
     CTRL_WORDS,
     LAYER_HC,
@@ -38,9 +38,13 @@ from ._layout import (
     LAYER_SUPPORTED_MODES,
     LAYER_SUPPORTED_OA,
     default_oa_for_intermediate,
+    materialize_default_executor,
     persistent_layer_workspace_layout,
     persistent_layer_workspace_nbytes,
     resolve_layer_max_rows,
+    validate_positions_tensor,
+    validate_rank_and_world_size,
+    validate_sh_dn_k_stride,
 )
 from ._push_v2 import (
     PUSH_V2_CHUNK_COLS,
@@ -62,8 +66,8 @@ from ._push_v2 import (
 )
 
 __all__ = [
+    "CSF_INLINE_SUPPORTS_BRANCHLESS",
     "CTRL_WORDS",
-    "CsfDirectPlane",
     "LAYER_HC",
     "LAYER_HDIM",
     "LAYER_HIDDEN",
@@ -90,6 +94,7 @@ __all__ = [
     "allocate_push_v2_inbox",
     "default_oa_for_intermediate",
     "make_csf_readers",
+    "materialize_default_executor",
     "pack_peer_ptrs_tensor",
     "persistent_layer_workspace_layout",
     "persistent_layer_workspace_nbytes",
@@ -103,4 +108,7 @@ __all__ = [
     "run_wob_tile",
     "run_xa_chunk",
     "run_xnorm_and_quant_task",
+    "validate_positions_tensor",
+    "validate_rank_and_world_size",
+    "validate_sh_dn_k_stride",
 ]

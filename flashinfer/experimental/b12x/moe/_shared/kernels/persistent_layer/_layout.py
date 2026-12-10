@@ -2,9 +2,116 @@
 
 from __future__ import annotations
 
-from typing import Dict, Tuple
+import contextlib
+import threading
+from typing import Any, Dict, Sequence, Tuple
 
-from ._push_v2 import PUSH_V2_CHUNKS, PUSH_V2_HIDDEN, align_up
+import torch
+
+from ._push_v2 import (
+    PUSH_V2_CHUNKS,
+    PUSH_V2_HIDDEN,
+    PUSH_V2_SUPPORTED_WORLD_SIZES,
+    align_up,
+)
+
+_EXECUTOR_MATERIALIZE_LOCK = threading.Lock()
+_ALLOWED_SH_DN_K_STRIDES: Dict[int, Tuple[int, ...]] = {
+    576: (576, 640),
+    768: (768, 896),
+    1152: (1152, 1280),
+    2304: (2304, 2432),
+}
+
+
+def materialize_default_executor(compiled: Any) -> None:
+    """Eagerly materialize CUDA module on the active device for multi-GPU launches.
+
+    Prevents lazy ``cuModuleLoadData`` context serialization behind an already-spinning
+    peer Push-v2 kernel while keeping access synchronized and resilient across DSL
+    versions where ``_default_executor`` or ``.to(None)`` may differ.
+    """
+    if not hasattr(compiled, "to"):
+        return
+    inner = getattr(compiled, "_executable", compiled)
+    if getattr(inner, "_default_executor", None) is not None:
+        return
+    with _EXECUTOR_MATERIALIZE_LOCK:
+        if getattr(inner, "_default_executor", None) is None:
+            with contextlib.suppress(Exception):
+                inner._default_executor = inner.to(None)
+
+
+def validate_rank_and_world_size(
+    rank: int,
+    world_size: int,
+    *,
+    supported_world_sizes: Sequence[int] = PUSH_V2_SUPPORTED_WORLD_SIZES,
+    rank_name: str = "rank",
+    world_size_name: str = "world_size",
+) -> Tuple[int, int]:
+    """Validate Push-v2 ``world_size`` and ``0 <= rank < world_size``."""
+    ws = int(world_size)
+    if ws not in supported_world_sizes:
+        raise ValueError(
+            f"{world_size_name} must be in {tuple(supported_world_sizes)}, got {ws}"
+        )
+    r = int(rank)
+    if not (0 <= r < ws):
+        raise ValueError(f"{rank_name} must be in 0..{ws - 1}, got {r}")
+    return r, ws
+
+
+def validate_positions_tensor(
+    positions: torch.Tensor | None,
+    m_tokens: int,
+    dummy: torch.Tensor,
+) -> Tuple[int, torch.Tensor]:
+    """Validate optional ``positions`` padding mask and return ``(mode, tensor)``."""
+    if positions is None:
+        return 0, dummy
+    if (
+        positions.ndim != 1
+        or positions.shape[0] < m_tokens
+        or not positions.is_contiguous()
+    ):
+        raise ValueError(
+            f"positions must be a contiguous 1D tensor of length >= {m_tokens}, "
+            f"got shape={tuple(positions.shape)} contiguous={positions.is_contiguous()}"
+        )
+    if positions.dtype == torch.int64:
+        return 1, positions
+    if positions.dtype == torch.int32:
+        return 2, positions
+    raise ValueError(f"positions must be int64 or int32, got {positions.dtype}")
+
+
+def validate_sh_dn_k_stride(
+    intermediate: int,
+    sh_dn_vals: torch.Tensor,
+    sh_dn_k_stride: int | None = None,
+) -> int:
+    """Resolve and validate ``sh_dn_k_stride`` against supported padded K layouts."""
+    if sh_dn_vals.ndim != 2 or sh_dn_vals.stride(1) != 1:
+        raise ValueError(
+            f"sh_dn_vals must be a row-major 2D tensor with stride(1)==1, "
+            f"got shape={tuple(sh_dn_vals.shape)} strides={tuple(sh_dn_vals.stride())}"
+        )
+    resolved_stride = (
+        int(sh_dn_vals.stride(0)) if sh_dn_k_stride is None else int(sh_dn_k_stride)
+    )
+    allowed = _ALLOWED_SH_DN_K_STRIDES.get(int(intermediate))
+    if allowed is None:
+        raise ValueError(
+            f"unsupported intermediate={intermediate} for sh_dn_k_stride validation"
+        )
+    if resolved_stride not in allowed:
+        raise ValueError(
+            f"sh_dn_k_stride must be in {allowed} for intermediate={intermediate}, "
+            f"got {resolved_stride}"
+        )
+    return resolved_stride
+
 
 # Architectural dimensions (DeepSeek 4.1 / DSpark)
 LAYER_HIDDEN = 5120
