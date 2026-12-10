@@ -313,7 +313,7 @@ def dense_gemm(
     rope_dim: int = 0,
     rope_split: bool = False,
     rope_inverse: bool = False,
-) -> torch.Tensor:
+) -> Optional[torch.Tensor]:
     """Execute dense block-scaled GEMM for one expert-major batch stack.
 
     expected_m: optional regime hint (DeepGEMM-style). When set, the default tile
@@ -996,6 +996,22 @@ def dense_gemm(
             w_gscale_tensor_gpu=w_gscale,
             row_scale_tensor_gpu=row_scale,
         )
+    plan_m = expected_m if expected_m is not None else m
+    swizzle_cap = (
+        8
+        if (
+            is_mxfp8
+            and not block_fp8
+            and not plain_fp8
+            and not is_mxfp6
+            and tile_k == 64
+            and not swap_ab
+            and mma_tiler_mn in ((128, 128), (128, 256))
+            and 1024 <= plan_m < 4096
+            and (policy.preserve_raster or not policy.large_m_unroll)
+        )
+        else 16
+    )
     if _quantized_c is not None:
         quant_c_values, quant_c_scale_rows, quant_c_scale_mma = _quantized_c
         quantize_c_write_scale_rows = quant_c_scale_rows is not None
@@ -1073,6 +1089,7 @@ def dense_gemm(
                 alpha_is_one=alpha_is_one,
                 is_mxfp8=is_mxfp8,
             ),
+            swizzle_cap=swizzle_cap,
             prefill_atom_241=_prefill_atom_241_override,
             prefill_streamk=_prefill_streamk_override,
         )
@@ -1190,26 +1207,8 @@ def dense_gemm(
             residual_gpu=residual,
             rope_cos_sin_gpu=rope_cos_sin,
         )
-    plan_m = expected_m if expected_m is not None else m
-    swizzle_cap = (
-        8
-        if (
-            is_mxfp8
-            and not block_fp8
-            and not plain_fp8
-            and not is_mxfp6
-            and tile_k == 64
-            and not swap_ab
-            and mma_tiler_mn in ((128, 128), (128, 256))
-            and 1024 <= plan_m < 4096
-            and (policy.preserve_raster or not policy.large_m_unroll)
-        )
-        else 16
-    )
     direct_extra_launch = (
-        swizzle_cap != 16
-        or split_k_all_m
-        or (mma_tiler_mn == (128, 256) and _split_k_workspace is not None)
+        (mma_tiler_mn == (128, 256) and _split_k_workspace is not None)
         or _prefill_atom_241_override is not None
         or _prefill_streamk_override is not None
     )
@@ -1254,6 +1253,8 @@ def dense_gemm(
             sfb_k_reuse,
             alpha_is_one,
             stream_int,
+            swizzle_cap,
+            split_k_all_m,
         )
     split_storage = None
     split_scratch = None
@@ -1373,6 +1374,8 @@ def dense_gemm(
             alpha_is_one,
             _target_occupancy_override,
             stream_int,
+            swizzle_cap,
+            split_k_all_m,
         )
     result = out
     if split_k_output and not split_k_atomic_bf16:

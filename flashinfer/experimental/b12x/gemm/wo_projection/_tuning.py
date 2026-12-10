@@ -113,7 +113,6 @@ def _dense_autotune_geometry(query, device):
     from b12x._lib.dense_gemm.policy import (
         _select_default_dense_gemm_plan,
         _select_mxfp8_tile_k,
-        mxfp8_128x256_enabled,
     )
 
     sm_count = device.sm_count
@@ -255,7 +254,6 @@ def _dense_autotune_geometry(query, device):
     a_allow_128x256 = (
         m >= 512
         and not _use_low_sm_dense_tactics(sm_count)
-        and mxfp8_128x256_enabled()
         and _PREFILL_128X256_QUANTIZE_C
     )
     a_tiles, a_swap_tiles = _legal_tiles(
@@ -265,9 +263,7 @@ def _dense_autotune_geometry(query, device):
         query.groups,
         allow_128x256=a_allow_128x256,
     )
-    b_allow_128x256 = (
-        m >= 512 and not _use_low_sm_dense_tactics(sm_count) and mxfp8_128x256_enabled()
-    )
+    b_allow_128x256 = m >= 512 and not _use_low_sm_dense_tactics(sm_count)
     b_tiles, b_swap_tiles = _legal_tiles(
         plan_b.mma_tiler_mn,
         query.hidden,

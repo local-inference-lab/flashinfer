@@ -174,7 +174,7 @@ def test_reclaim_device_memory_preserves_retained_programs_and_empties_cuda_cach
     set_limits = []
     fake_runtime = types.SimpleNamespace(
         cudaLimit=types.SimpleNamespace(cudaLimitStackSize=1),
-        cudaDeviceSetLimit=lambda limit_kind, value: (set_limits.append(value) or (0,)),
+        cudaDeviceSetLimit=lambda limit_kind, value: set_limits.append(value) or (0,),
     )
     fake_bindings = types.ModuleType("cuda.bindings")
     fake_bindings.runtime = fake_runtime
@@ -194,6 +194,79 @@ def test_reclaim_device_memory_preserves_retained_programs_and_empties_cuda_cach
     program_cache.reclaim_device_memory(frozenset(), stack_limit=1024)
 
     assert set_limits == [0, 4096]
+    assert emptied == [True]
+
+
+def test_reclaim_device_memory_collects_gc_when_stack_limit_unchanged(monkeypatch):
+    import gc
+    import sys
+    import types
+    import torch
+    from b12x._lib.compile_plan import (
+        ProgramKey,
+        _RESIDENT_PROGRAMS,
+    )
+
+    class _Node:
+        pass
+
+    node = _Node()
+    node.cycle = node
+    ref = weakref.ref(node)
+    del node
+
+    class _FakeExec:
+        pass
+
+    key = ProgramKey("cute", "unchanged-limit-trial")
+    fake_exec = _FakeExec()
+    monkeypatch.setitem(_RESIDENT_PROGRAMS, key, fake_exec)
+
+    scanned = []
+    monkeypatch.setattr(
+        program_cache,
+        "_local_memory_bytes",
+        lambda executable: scanned.append(executable) or 4096,
+    )
+
+    set_limits = []
+    fake_runtime = types.SimpleNamespace(
+        cudaLimit=types.SimpleNamespace(cudaLimitStackSize=1),
+        cudaDeviceGetLimit=lambda limit_kind: (0, 1024),
+        cudaDeviceSetLimit=lambda limit_kind, value: set_limits.append(value) or (0,),
+    )
+    fake_bindings = types.ModuleType("cuda.bindings")
+    fake_bindings.runtime = fake_runtime
+    fake_cuda = types.ModuleType("cuda")
+    fake_cuda.bindings = fake_bindings
+    monkeypatch.setitem(sys.modules, "cuda", fake_cuda)
+    monkeypatch.setitem(sys.modules, "cuda.bindings", fake_bindings)
+
+    gc_calls = []
+    real_gc_collect = gc.collect
+    monkeypatch.setattr(
+        gc,
+        "collect",
+        lambda *args, **kwargs: (
+            gc_calls.append(True),
+            real_gc_collect(*args, **kwargs),
+        )[1],
+    )
+
+    emptied = []
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "is_initialized", lambda: True)
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: emptied.append(True))
+
+    monkeypatch.setattr(
+        program_cache, "retained_program_keys", lambda: frozenset({key})
+    )
+    program_cache.reclaim_device_memory(frozenset(), stack_limit=1024)
+
+    assert gc_calls == [True]
+    assert ref() is None
+    assert scanned == []
+    assert set_limits == []
     assert emptied == [True]
 
 
@@ -399,7 +472,7 @@ def test_collective_race_evicts_losing_candidates_per_batch_and_reclaims_under_l
     from b12x.preparation import _measurement
 
     monkeypatch.setattr(
-        _measurement, "_l2_flush_fn", lambda device, *, enabled: (lambda: None)
+        _measurement, "_l2_flush_fn", lambda device, *, enabled: lambda: None
     )
     monkeypatch.setattr(program_cache, "stack_limit_bytes", lambda: 1024)
     with session(tmp_path, compile_workers=0) as engine:

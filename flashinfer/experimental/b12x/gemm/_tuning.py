@@ -63,8 +63,10 @@ class DenseGemmQuery:
     # When false, split-K accumulates FP32 partials and rounds to BF16 once.
     # The available non-atomic reducers accept 2, 4, 5, or 8 slices.
     allow_bf16_atomic_reduction: bool = True
-    # Strictly scoped strided-A MXFP8 dense GEMM variant.
-    # Defaults to False so all contiguous GEMMs retain the static-layout path.
+    # Strictly scoped strided-A batch==1 MXFP8 dense GEMM variant.
+    # Defaults to False so all contiguous GEMMs (and non-MXFP8 or batched calls)
+    # retain the static-layout path; query_from_call infers True only when A has
+    # non-contiguous row stride on batch==1 MXFP8 unless strided_a is set.
     strided_a: bool = False
     autotune_effort: str = field(default_factory=capture_autotune_effort)
 
@@ -103,6 +105,15 @@ def _codegen_snapshot():
             "split_k_atomic": _module__lib_dense_gemm_config._B12X_DENSE_SPLITK_TURBO,
             "fused_fp6_quant": _module__lib_dense_gemm_config._DENSE_FUSED_QUANT,
             "bk64_min_k": _module__lib_dense_gemm_config._DENSE_GEMM_BK64_MIN_K,
+            "exact_swizzle": _module__lib_dense_gemm_config._DENSE_GEMM_EXACT_SWIZZLE,
+            "oob_tile_skip": _module__lib_dense_gemm_config._DENSE_GEMM_OOB_TILE_SKIP,
+            "prefill_128x256": {
+                "v15": _module__lib_dense_gemm_config._PREFILL_128X256_V15,
+                "atom241_race": _module__lib_dense_gemm_config._PREFILL_128X256_ATOM241_RACE,
+                "streamk": _module__lib_dense_gemm_config._PREFILL_128X256_STREAMK,
+                "quantize_c": _module__lib_dense_gemm_config._PREFILL_128X256_QUANTIZE_C,
+                "v1_qc": _module__lib_dense_gemm_config._PREFILL_128X256_V1_QC,
+            },
         }
     )
 
@@ -390,9 +401,15 @@ def query_from_call(lhs, rhs, out=None, *, entry_point, options):
             "dense workspace must be aligned contiguous FP32 storage on the operand device"
         )
     a_is_strided = m > 1 and int(a.stride(0)) != packed_k
-    strided_a = bool(options.get("strided_a", a_is_strided))
-    if a_is_strided and not strided_a:
-        raise ValueError("strided A operand requires strided_a=True")
+    strided_a_opt = options.get("strided_a")
+    if strided_a_opt is None:
+        strided_a = a_is_strided and recipe == "mxfp8" and batch == 1
+    else:
+        if type(strided_a_opt) is not bool:
+            raise TypeError("dense GEMM strided_a must be a boolean")
+        strided_a = strided_a_opt
+        if a_is_strided and not strided_a:
+            raise ValueError("strided A operand requires strided_a=True")
     if (
         strided_a
         and m > 1
@@ -500,7 +517,6 @@ def knob_values(query):
         mxfp8_prefill_512
         and query.in_features % 128 == 0
         and not query.sfb_k_replicated
-        and _module__lib_dense_gemm_policy.mxfp8_128x256_enabled()
     )
     # Direct gemm.mm (e.g. q_b) races prefill_variant here; gemm.blockscaled.mm
     # owns prefill_variant at BlockscaledConfig level to avoid cross-product duplicates.
@@ -626,7 +642,6 @@ def validate_config(query, config, device):
         query.recipe != "mxfp8"
         or query.max_rows < 512
         or query.in_features % 128 != 0
-        or not _module__lib_dense_gemm_policy.mxfp8_128x256_enabled()
         or config.tile_m != 128
         or config.tile_k != 64
         or config.load_path != "tma"
@@ -973,7 +988,6 @@ def _parameters(query, device):
             and 25 <= query.max_rows <= 48
             and query.in_features == 2048
             and query.out_features >= 20480
-            and _module__lib_dense_gemm_policy.engram_m32_policy_enabled()
         ):
             # Exclude tile_m=16 (3x weight reload at M=36) while keeping
             # tile_m=32 and tile_m=64 raced.

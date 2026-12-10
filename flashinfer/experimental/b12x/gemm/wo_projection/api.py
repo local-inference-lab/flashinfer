@@ -369,6 +369,12 @@ def _run_prequantized_out_fake(
     pass
 
 
+# Public alias of the unpacked ``b12x::wo_projection_prequantized_out`` custom
+# op for downstream custom-op wrappers that already hold flat weight/scale
+# tensor lists and a plan handle.
+run_prequantized_out_op = _run_prequantized_out
+
+
 def run_prequantized_out(
     x_q: MXFP8Rows | tuple[torch.Tensor, torch.Tensor, torch.Tensor] | torch.Tensor,
     weights_or_scale_mma: Weights | torch.Tensor,
@@ -955,6 +961,7 @@ __all__ = [
     "run_inv_rope_wo_b",
     "run_prequantized",
     "run_prequantized_out",
+    "run_prequantized_out_op",
     "input_storage_shapes",
     "input_rows_from_bases",
     "run_prequantized_wo_a",

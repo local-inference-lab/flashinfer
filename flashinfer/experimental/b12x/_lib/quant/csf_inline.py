@@ -174,8 +174,8 @@ class CsfInlineReader:
             raise ValueError(
                 "Inline CSF requires native codes and compact group records"
             )
-        self.plane = CompactBlockStoragePlane(geometry)
-        self.plane.shared_exceptions = True
+        plane_geometry = (*geometry[:8], 1, *geometry[9:])
+        self.plane = CompactBlockStoragePlane(plane_geometry)
         self.expert_bytes = self.plane.rows * self.plane.columns
         self.coherent = bool(coherent)
         self.branchless = bool(branchless)

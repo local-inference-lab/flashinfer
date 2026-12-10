@@ -8,6 +8,8 @@
   cross-rank reduction is the caller's job, typically ``comm.pcie``).
 - ``situ_moe``: fused route-weighted SiTU MoE for Inkling 2 Mini (NVFP4 with
   optional zero-scratch inline CSF scale decoding, and native MXFP8 MMA).
+- ``persistent``: SM120 CuTe DSL persistent W4A8 FFN, full-tail layer, and
+  TrellisMX Pre/Post-FFN megakernel entry points.
 """
 
 from __future__ import annotations
@@ -16,10 +18,11 @@ import importlib
 from typing import Any
 
 _OP_MODULES = ("fused_moe", "ep_moe", "situ_moe")
+_SUBMODULES = (*_OP_MODULES, "persistent")
 
 
 def __getattr__(name: str) -> Any:
-    if name in _OP_MODULES:
+    if name in _SUBMODULES:
         module = importlib.import_module(f".{name}", __name__)
         globals()[name] = module
         return module
@@ -27,7 +30,7 @@ def __getattr__(name: str) -> Any:
 
 
 def __dir__() -> list[str]:
-    return sorted(_OP_MODULES)
+    return sorted(_SUBMODULES)
 
 
-__all__ = list(_OP_MODULES)
+__all__ = list(_SUBMODULES)

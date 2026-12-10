@@ -3078,13 +3078,15 @@ def wo_a_dense_gemm_mxfp8(
     expected_m: int | None = None,
     sfb_k_replicated: bool = False,
     stream: object = None,
-) -> torch.Tensor:
+) -> torch.Tensor | None:
     """Run WO-A as grouped MXFP8 dense GEMM.
 
     Inputs are `x.values [tokens, group_width, groups]` and
     `wo_a.values [rank, group_width, groups]`; singleton groups use compact
-    `[tokens, group_width]` / `[rank, group_width]` storage. Output is
-    `[tokens, rank, groups]`.
+    `[tokens, group_width]` / `[rank, group_width]` storage. Returns a BF16
+    `[tokens, rank, groups]` tensor unless `quantized_out` is supplied with
+    `out=None`, in which case outputs are written directly into `quantized_out`
+    and `None` is returned without allocating an unused BF16 buffer.
     """
 
     if x_tdg.values.ndim not in (2, 3) or wo_a_rdg.values.ndim != x_tdg.values.ndim:
@@ -3123,7 +3125,7 @@ def wo_a_dense_gemm_mxfp8(
     if x_values.ndim == 2:
         x_values = x_values.unsqueeze(-1)
         wo_a_values = wo_a_values.unsqueeze(-1)
-    return dense_gemm(
+    result = dense_gemm(
         (x_values, x_tdg.scale_mma),
         (wo_a_values, wo_a_rdg.scale_mma),
         rhs_values_tiled=(
@@ -3155,6 +3157,9 @@ def wo_a_dense_gemm_mxfp8(
         ),
         stream=stream,
     )
+    if quantized_out is not None and out is None:
+        return None
+    return result
 
 
 def wo_b_dense_gemm_mxfp8(

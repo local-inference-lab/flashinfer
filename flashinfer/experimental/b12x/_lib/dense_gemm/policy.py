@@ -274,16 +274,6 @@ def _select_default_mma_tiler_mn(
     return coarse_tile
 
 
-def engram_m32_policy_enabled() -> bool:
-    """Return True: Engram [M=25..48, K=2048, N>=20480] uses the (64, 64) policy."""
-    return True
-
-
-def mxfp8_128x256_enabled() -> bool:
-    """Return True: prefill-isolated MXFP8 128x256x64 tile is enabled."""
-    return True
-
-
 def _use_high_sm_mxfp8_bk64_prefill(
     expected_m: Optional[int],
     n: int,

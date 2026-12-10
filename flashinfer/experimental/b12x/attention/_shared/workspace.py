@@ -7,6 +7,15 @@ from typing import Literal
 
 import torch
 
+from ..._lib.scratch_layout import (
+    WO_MXFP8_SCALE_ROW_TILE,
+    WO_MXFP8_SCALE_VEC_SIZE,
+    WOProjectionArenaLayout,
+    check_wo_mxfp8_k,
+    layout_wo_projection,
+    wo_mxfp8_scale_physical_shape,
+)
+
 _MLA_PACKED_DIM = 656
 _INDEX_HEAD_DIM = 128
 _INDEXER_BLOCK_K = 64
@@ -17,9 +26,6 @@ _ARENA_ALIGN_BYTES = 1024
 _MHC_MULT = 4
 _MHC_PARTIALS = 25
 _MHC_DEFAULT_SPLIT_K = 64
-_WO_MXFP8_SCALE_VEC_SIZE = 32
-_WO_MXFP8_SCALE_ROW_TILE = 128
-_WO_MXFP8_SCALE_K_TILE = 4
 _SPLIT_CHUNK_LADDER = (8, 16, 32, 64, 128, 256, 512, 1024)
 _SPLIT_MAX_CHUNKS = 256
 _SPLIT_MAX_WIDTH = _SPLIT_CHUNK_LADDER[-1] * _SPLIT_MAX_CHUNKS
@@ -481,8 +487,8 @@ class B12XAttentionArenaCaps:
                     "reserve_wo_projection requires positive wo_max_tokens, "
                     "wo_groups, wo_group_width, wo_rank, and wo_hidden_size"
                 )
-            _check_wo_mxfp8_k(int(self.wo_group_width))
-            _check_wo_mxfp8_k(int(self.wo_rank) * int(self.wo_groups))
+            check_wo_mxfp8_k(int(self.wo_group_width))
+            check_wo_mxfp8_k(int(self.wo_rank) * int(self.wo_groups))
         object.__setattr__(
             self,
             "extend_indexer_tile_logits_k_rows",
@@ -560,133 +566,6 @@ class B12XAttentionWorkspaceContract:
 
 
 @dataclass(frozen=True, kw_only=True)
-class _B12XWOProjectionArenaLayout:
-    nbytes: int = 0
-    x_q_values_offset_bytes: int = 0
-    x_q_scale_rows_offset_bytes: int = 0
-    x_q_scale_mma_offset_bytes: int = 0
-    tmp_offset_bytes: int = 0
-    tmp_q_values_offset_bytes: int = 0
-    tmp_q_scale_rows_offset_bytes: int = 0
-    tmp_q_scale_mma_offset_bytes: int = 0
-    output_offset_bytes: int = 0
-
-
-def _check_wo_mxfp8_k(k: int) -> None:
-    if int(k) <= 0 or int(k) % 128 != 0:
-        raise ValueError(
-            f"WO MXFP8 dense-GEMM K must be a positive multiple of 128, got {k}"
-        )
-
-
-def _wo_mxfp8_scale_physical_shape(
-    *,
-    m: int,
-    k: int,
-    num_groups: int,
-) -> tuple[int, int, int, int, int, int]:
-    sf_k = int(k) // _WO_MXFP8_SCALE_VEC_SIZE
-    return (
-        int(num_groups),
-        _ceil_div(int(m), _WO_MXFP8_SCALE_ROW_TILE),
-        _ceil_div(sf_k, _WO_MXFP8_SCALE_K_TILE),
-        32,
-        4,
-        4,
-    )
-
-
-def _layout_wo_projection(
-    *,
-    offset_bytes: int,
-    tokens: int,
-    groups: int,
-    group_width: int,
-    rank: int,
-    hidden: int,
-) -> _B12XWOProjectionArenaLayout:
-    tokens = max(int(tokens), 1)
-    groups = int(groups)
-    group_width = int(group_width)
-    rank = int(rank)
-    hidden = int(hidden)
-    if groups <= 0 or group_width <= 0 or rank <= 0 or hidden <= 0:
-        raise ValueError(
-            "WO projection arena requires positive groups, group_width, rank, and hidden"
-        )
-    _check_wo_mxfp8_k(group_width)
-    _check_wo_mxfp8_k(rank * groups)
-
-    start = int(offset_bytes)
-    cursor = _align_up(start, _ARENA_ALIGN_BYTES)
-
-    x_q_values_offset_bytes = cursor
-    cursor += tokens * group_width * groups * _dtype_nbytes(torch.float8_e4m3fn)
-    cursor = _align_up(cursor, _ARENA_ALIGN_BYTES)
-
-    x_q_scale_rows_offset_bytes = cursor
-    cursor += (
-        groups
-        * tokens
-        * (group_width // _WO_MXFP8_SCALE_VEC_SIZE)
-        * _dtype_nbytes(torch.float8_e8m0fnu)
-    )
-    cursor = _align_up(cursor, _ARENA_ALIGN_BYTES)
-
-    x_q_scale_mma_offset_bytes = cursor
-    cursor += _shape_numel(
-        _wo_mxfp8_scale_physical_shape(
-            m=tokens,
-            k=group_width,
-            num_groups=groups,
-        )
-    ) * _dtype_nbytes(torch.uint8)
-    cursor = _align_up(cursor, _ARENA_ALIGN_BYTES)
-
-    tmp_offset_bytes = cursor
-    cursor += tokens * rank * groups * _dtype_nbytes(torch.bfloat16)
-    cursor = _align_up(cursor, _ARENA_ALIGN_BYTES)
-
-    tmp_q_width = rank * groups
-    tmp_q_values_offset_bytes = cursor
-    cursor += tokens * tmp_q_width * _dtype_nbytes(torch.float8_e4m3fn)
-    cursor = _align_up(cursor, _ARENA_ALIGN_BYTES)
-
-    tmp_q_scale_rows_offset_bytes = cursor
-    cursor += (
-        tokens
-        * (tmp_q_width // _WO_MXFP8_SCALE_VEC_SIZE)
-        * _dtype_nbytes(torch.float8_e8m0fnu)
-    )
-    cursor = _align_up(cursor, _ARENA_ALIGN_BYTES)
-
-    tmp_q_scale_mma_offset_bytes = cursor
-    cursor += _shape_numel(
-        _wo_mxfp8_scale_physical_shape(
-            m=tokens,
-            k=tmp_q_width,
-            num_groups=1,
-        )
-    ) * _dtype_nbytes(torch.uint8)
-    cursor = _align_up(cursor, _ARENA_ALIGN_BYTES)
-
-    output_offset_bytes = cursor
-    cursor += tokens * hidden * _dtype_nbytes(torch.bfloat16)
-
-    return _B12XWOProjectionArenaLayout(
-        nbytes=max(0, int(cursor) - start),
-        x_q_values_offset_bytes=x_q_values_offset_bytes,
-        x_q_scale_rows_offset_bytes=x_q_scale_rows_offset_bytes,
-        x_q_scale_mma_offset_bytes=x_q_scale_mma_offset_bytes,
-        tmp_offset_bytes=tmp_offset_bytes,
-        tmp_q_values_offset_bytes=tmp_q_values_offset_bytes,
-        tmp_q_scale_rows_offset_bytes=tmp_q_scale_rows_offset_bytes,
-        tmp_q_scale_mma_offset_bytes=tmp_q_scale_mma_offset_bytes,
-        output_offset_bytes=output_offset_bytes,
-    )
-
-
-@dataclass(frozen=True, kw_only=True)
 class _B12XAttentionArenaLayout:
     arena_nbytes: int
     mla_phase_nbytes: int
@@ -722,7 +601,7 @@ class _B12XAttentionArenaLayout:
     mhc_post_nbytes: int
     mhc_comb_nbytes: int
     mhc_out_nbytes: int
-    wo_projection_layout: _B12XWOProjectionArenaLayout
+    wo_projection_layout: WOProjectionArenaLayout
     ragged_kv_offset_bytes: int
     tmp_output_offset_bytes: int
     tmp_lse_offset_bytes: int
@@ -793,7 +672,7 @@ class B12XAttentionArena:
     mhc_post_nbytes: int
     mhc_comb_nbytes: int
     mhc_out_nbytes: int
-    wo_projection_layout: _B12XWOProjectionArenaLayout
+    wo_projection_layout: WOProjectionArenaLayout
     ragged_kv_offset_bytes: int
     tmp_output_offset_bytes: int
     tmp_lse_offset_bytes: int
@@ -1137,9 +1016,9 @@ class B12XAttentionArena:
             aux_offset += mhc_out_nbytes
         mhc_nbytes = max(0, int(aux_offset) - int(attention_phase_nbytes))
 
-        wo_projection_layout = _B12XWOProjectionArenaLayout()
+        wo_projection_layout = WOProjectionArenaLayout()
         if caps.reserve_wo_projection:
-            wo_projection_layout = _layout_wo_projection(
+            wo_projection_layout = layout_wo_projection(
                 offset_bytes=aux_offset,
                 tokens=int(caps.wo_max_tokens),
                 groups=int(caps.wo_groups),
@@ -1417,7 +1296,7 @@ class B12XAttentionArena:
         group_width = int(self.caps.wo_group_width)
         rank = int(self.caps.wo_rank)
         hidden = int(self.caps.wo_hidden_size)
-        layout = _layout_wo_projection(
+        layout = layout_wo_projection(
             offset_bytes=self.wo_projection_layout.x_q_values_offset_bytes,
             tokens=tokens,
             groups=groups,
@@ -1458,20 +1337,20 @@ class B12XAttentionArena:
             scale_rows, _ = _materialize_arena_view(
                 self.shared_arena,
                 offset_bytes=scale_rows_offset_bytes,
-                shape=(num_groups, m, k // _WO_MXFP8_SCALE_VEC_SIZE),
+                shape=(num_groups, m, k // WO_MXFP8_SCALE_VEC_SIZE),
                 dtype=torch.float8_e8m0fnu,
             )
             scale_physical_u8, _ = _materialize_arena_view(
                 self.shared_arena,
                 offset_bytes=scale_mma_offset_bytes,
-                shape=_wo_mxfp8_scale_physical_shape(
+                shape=wo_mxfp8_scale_physical_shape(
                     m=m,
                     k=k,
                     num_groups=num_groups,
                 ),
                 dtype=torch.uint8,
             )
-            if m % _WO_MXFP8_SCALE_ROW_TILE:
+            if m % WO_MXFP8_SCALE_ROW_TILE:
                 scale_physical_u8.fill_(127)
             scale_mma = scale_physical_u8.view(torch.float8_e8m0fnu).permute(
                 3,

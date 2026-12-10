@@ -82,9 +82,7 @@ _PREFILL_128X256_QUANTIZE_C = True
 _PREFILL_128X256_V1_QC = True
 _PREFILL_128X256_V15 = True
 _PREFILL_128X256_ATOM241_RACE = True
-_PREFILL_128X256_ATOM241_FORCE = False
 _PREFILL_128X256_STREAMK = True
-_PREFILL_128X256_SWIGLU = True
 
 
 def _prefill_128x256_v15_enabled() -> bool:
@@ -97,19 +95,9 @@ def _prefill_128x256_atom241_race_enabled() -> bool:
     return _PREFILL_128X256_ATOM241_RACE
 
 
-def _prefill_128x256_atom241_force_enabled() -> bool:
-    """Force 288-thread atom_shape=(2,4,1) as default Prefill128x256 atom shape."""
-    return _PREFILL_128X256_ATOM241_FORCE
-
-
 def _prefill_128x256_streamk_enabled() -> bool:
     """Enable 288-thread Hybrid DP + Tail/2-Wave Stream-K on Prefill128x256 v1.5 & quantize_c."""
     return _PREFILL_128X256_STREAMK
-
-
-def _prefill_128x256_swiglu_enabled() -> bool:
-    """Enable 288-thread fused sh_up + SwiGLU + MXFP8Quant on Prefill128x256 v1.5 + Stream-K."""
-    return _PREFILL_128X256_SWIGLU
 
 
 def _largest_pow2_divisor(n: int, cap: int) -> int:

@@ -152,7 +152,9 @@ META = OpMeta(
         "prepared_routed_moe_out",
         "release_scale_templates",
         "release_weight_views",
+        "resolve_scale_buffers",
         "scale_buffers",
+        "scale_templates",
         "supports_prequant_a4",
         "supports_prequant_mxfp8",
         "supports_route_output",
@@ -270,6 +272,9 @@ if TYPE_CHECKING:  # static analysis only; runtime resolution is lazy
         prepared_nvfp4_decode_tc_direct_pool,
         prepared_nvfp4_prefill_direct_pool_prepare,
         prepared_nvfp4_prefill_direct_pool_wave,
+        release_weight_views,
+        resolve_scale_buffers,
+        scale_templates,
     )
 
 install_lazy_api(globals(), META)

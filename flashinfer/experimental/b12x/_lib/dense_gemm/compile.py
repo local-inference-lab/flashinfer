@@ -64,7 +64,6 @@ from b12x._lib.dense_gemm.config import (
     _PREFILL_128X256_V1_QC,
     _dense_gemm_policy_for,
     _max_active_clusters_for,
-    _prefill_128x256_atom241_force_enabled,
     _prefill_128x256_atom241_race_enabled,
     _prefill_128x256_streamk_enabled,
     _prefill_128x256_v15_enabled,
@@ -219,13 +218,7 @@ class _DenseGemmLaunch:
             and (k >= STREAMK_MIN_K_TILES * 64)
         )
         self._prefill_128x256_atom241 = (
-            (
-                (
-                    _prefill_128x256_atom241_race_enabled()
-                    and self._prefill_128x256_streamk
-                )
-                or _prefill_128x256_atom241_force_enabled()
-            )
+            (_prefill_128x256_atom241_race_enabled() and self._prefill_128x256_streamk)
             if prefill_atom_241 is None
             else bool(prefill_atom_241)
         ) and self._prefill_128x256_v15
@@ -1261,7 +1254,6 @@ def _get_compiled_prefill_128x256_swiglu_quant(
     ) and (k >= STREAMK_MIN_K_TILES * 64)
     use_241 = (
         (_prefill_128x256_atom241_race_enabled() and sk_enabled)
-        or _prefill_128x256_atom241_force_enabled()
         if atom_shape_241 is None
         else bool(atom_shape_241)
     )
@@ -1409,6 +1401,9 @@ def _get_compiled_prefill_128x256_swiglu_quant(
         sk_locks = None
         max_sk_slots = 0
         if sk_enabled and streamk_workspace_gpu is not None:
+            # Each 128x256 CTA consumes 256 gate+up weight rows and emits 128
+            # fused SwiGLU output columns, matching tiles_n_const = n_half // 128
+            # in _prefill_128x256.py.
             rem_tiles = streamk_rem_tiles(m, n_half, 1, k, sm_count, tile_n=128)
             if rem_tiles > 0:
                 sk_partials, sk_locks, max_sk_slots = split_streamk_workspace(
@@ -2953,7 +2948,7 @@ def _get_compiled_dense_gemm(
         residual_gpu: Optional[torch.Tensor] = None,
         rope_cos_sin_gpu: Optional[torch.Tensor] = None,
         streamk_workspace_gpu: Optional[torch.Tensor] = None,
-    ) -> torch.Tensor:
+    ) -> Optional[torch.Tensor]:
         m = a_tensor_gpu.shape[0]
         if alpha_tensor_gpu is None:
             alpha_tensor_gpu = _cached_alpha_one(a_tensor_gpu.device)
@@ -2978,11 +2973,12 @@ def _get_compiled_dense_gemm(
                 quant_c_scale_mma_gpu,
             ]
             # When quantize_c=True the kernel never reads or writes C in gmem;
-            # skip allocating a dead BF16 output buffer if caller omitted it.
+            # skip allocating a dead BF16 output buffer if caller omitted it,
+            # and return None rather than leaking the FP8 dummy pointer.
             c_launch_gpu = (
                 c_tensor_gpu if c_tensor_gpu is not None else quant_c_values_gpu
             )
-            result_tensor = c_launch_gpu
+            result_tensor = c_tensor_gpu
         else:
             if c_tensor_gpu is None:
                 c_tensor_gpu = torch.empty(

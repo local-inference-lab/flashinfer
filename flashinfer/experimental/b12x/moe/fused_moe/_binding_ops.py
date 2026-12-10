@@ -48,7 +48,9 @@ class _ScaleTemplates:
     aliases: tuple
 
 
-def _scale_templates(experts):
+def scale_templates(experts):
+    """Return cached or derived CSF scale-plane layout metadata for ``experts``."""
+    experts = getattr(experts, "_impl", experts)
     metadata = getattr(experts, "_csf_scale_templates", None)
     if metadata is not None:
         return metadata
@@ -77,6 +79,9 @@ def _scale_templates(experts):
         _ScaleLayout.of(experts.nvfp4_csf.active),
         tuple(aliases),
     )
+
+
+_scale_templates = scale_templates
 
 
 def release_weight_views(experts):
@@ -277,12 +282,14 @@ def _scale_view(experts, buffers, decoder=None):
     return result
 
 
-def _resolve_scale_buffers(experts, buffers):
+def resolve_scale_buffers(experts, buffers):
+    """Expand 2-buffer or 3-buffer CSF scale storage into ``[w1, w2, active]``."""
+    experts = getattr(experts, "_impl", experts)
     if len(buffers) == 3:
         return list(buffers)
     if len(buffers) != 2:
         raise ValueError("CSF execution requires two scale planes and routing storage")
-    metadata = _scale_templates(experts)
+    metadata = scale_templates(experts)
     w2_layout = metadata.planes[1]
     w2_nbytes = math.prod(w2_layout.shape) * w2_layout.dtype.itemsize
     w1_u8 = buffers[0].view(torch.uint8)
@@ -295,6 +302,9 @@ def _resolve_scale_buffers(experts, buffers):
         .view(torch.uint8)
     )
     return [buffers[0], w2_u8, buffers[1]]
+
+
+_resolve_scale_buffers = resolve_scale_buffers
 
 
 def _bind_scale_buffers(binding, buffers):

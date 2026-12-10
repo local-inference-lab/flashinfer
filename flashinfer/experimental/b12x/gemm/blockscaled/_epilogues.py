@@ -19,7 +19,6 @@ from b12x._lib.dense_gemm.policy import (
     _select_default_dense_gemm_plan,
     _select_mxfp8_tile_k,
     _validate_mxfp8_bk64_plan,
-    mxfp8_128x256_enabled,
 )
 from b12x._lib.intrinsics.reference import as_grouped_scale_view_mx
 from b12x._lib.quant.mxfp8_rows import (
@@ -685,9 +684,7 @@ def _swiglu_down_tactics(query: "SwiGLUDownQuery") -> tuple[str, ...]:
     tactics = ["cutedsl"]
     if query.rows < 256:
         return tuple(tactics)
-    allow_128x256 = (
-        query.rows >= 512 and query.padded_k % 128 == 0 and mxfp8_128x256_enabled()
-    )
+    allow_128x256 = query.rows >= 512 and query.padded_k % 128 == 0
     allow_raster = query.rows >= 512 and query.padded_k % 128 == 0
     for name, (tiler_mn, tile_k) in _SWIGLU_DOWN_TACTIC_SPECS.items():
         if tile_k == 128 and query.padded_k % 128 != 0:
@@ -738,11 +735,17 @@ class SwiGLUDownQuery:
     swiglu_alpha: float
     swiglu_beta: float
     residual_capable: bool
+    write_scale_rows: bool = True
+
+
+FusedSwiGLUDownQuery = SwiGLUDownQuery
 
 
 def _validate_swiglu_down_query(query, _device) -> None:
     if not isinstance(query, SwiGLUDownQuery):
         raise TypeError("SwiGLUDown plan requires SwiGLUDownQuery")
+    if type(query.write_scale_rows) is not bool:
+        raise TypeError("SwiGLUDownQuery.write_scale_rows must be a bool")
 
 
 def _validate_swiglu_down_config(query, config, _device) -> None:
@@ -754,7 +757,7 @@ def _validate_swiglu_down_config(query, config, _device) -> None:
 
 SWIGLU_DOWN_CONTRACT = TuningContract(
     component_id=SWIGLU_DOWN_COMPONENT,
-    query_schema_version=2,
+    query_schema_version=3,
     config_schema_version=2,
     query_fields=frozenset(f.name for f in fields(SwiGLUDownQuery)),
     config_fields=frozenset(("backend",)),
@@ -799,7 +802,7 @@ class SwiGLUDownState:
     dense: object
     dense_residual: object | None
     alpha_one: torch.Tensor
-    writes_scale_rows: bool = False
+    writes_scale_rows: bool | None = None
     uses_128x256: bool = False
 
     def run(
@@ -822,12 +825,29 @@ class SwiGLUDownState:
         sfa = _scale_mma_view_from_physical(scale_mma)
         sfb = _scale_mma_view_from_physical(weight_mma_base)
         stream_int = _stream_to_int(stream)
-        if self.writes_scale_rows:
+        write_scale_rows = (
+            bool(self.query.write_scale_rows)
+            if self.writes_scale_rows is None
+            else bool(self.writes_scale_rows)
+        )
+        if write_scale_rows:
             if scale_rows is None:
-                raise ValueError("scale_rows is required when writes_scale_rows=True")
-            scale_rows_arg = scale_rows.view(rows, -1)
+                raise ValueError("scale_rows is required when write_scale_rows=True")
+            expected_scale_cols = k // 32
+            if scale_rows.numel() != rows * expected_scale_cols:
+                raise ValueError(
+                    f"scale_rows must have {rows * expected_scale_cols} elements "
+                    f"when write_scale_rows=True, got shape {tuple(scale_rows.shape)}"
+                )
+            scale_rows_arg = scale_rows.view(rows, expected_scale_cols)
         else:
-            scale_rows_arg = scale_mma if scale_rows is None else scale_rows
+            # Kernel does not write scale_rows; pass scale_mma as an aligned
+            # dummy buffer when omitted or a (1, 1) placeholder is supplied.
+            scale_rows_arg = (
+                scale_mma
+                if scale_rows is None or scale_rows.shape == (1, 1)
+                else scale_rows
+            )
         dense_sk_kwargs = (
             {"streamk_workspace_gpu": streamk_workspace}
             if (self.uses_128x256 and streamk_workspace is not None)
@@ -915,7 +935,7 @@ def compile_swiglu_down(
             query.swiglu_beta,
             0.0,
             False,
-            write_scale_rows=False,
+            write_scale_rows=bool(query.write_scale_rows),
             device_ordinal=ordinal,
             sm_count=sm_count,
         )
@@ -1009,7 +1029,7 @@ def plan_swiglu_down(
             dense=dense,
             dense_residual=dense_residual,
             alpha_one=alpha_one,
-            writes_scale_rows=False,
+            writes_scale_rows=bool(query.write_scale_rows),
             uses_128x256=uses_128x256,
         )
         carriers = (

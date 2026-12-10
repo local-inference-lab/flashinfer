@@ -674,12 +674,12 @@ def reclaim_device_memory(keep, *, stack_limit):
     stack is reset and set to the larger of that limit and the retained
     kernels' largest local size: the state a preparation that launches only
     the retained programs reaches. When the driver's stack limit has not grown
-    above `stack_limit`, skip cyclic GC, kernel attribute scans, and the
-    synchronous `cudaDeviceSetLimit` reset. `stack_limit` is None on a host
-    device, where only the collection runs.
+    above `stack_limit`, skip kernel attribute scans and the synchronous
+    `cudaDeviceSetLimit` reset. `stack_limit` is None on a host device, where
+    only the collection runs.
     """
+    gc.collect()
     if stack_limit is None:
-        gc.collect()
         return
     from cuda.bindings import runtime
 
@@ -690,7 +690,6 @@ def reclaim_device_memory(keep, *, stack_limit):
         else None
     )
     if current_limit is None or current_limit > stack_limit:
-        gc.collect()
         keep = frozenset(keep) | retained_program_keys()
         limit = stack_limit
         for program in keep:

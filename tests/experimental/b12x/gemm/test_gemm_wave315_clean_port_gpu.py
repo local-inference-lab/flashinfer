@@ -7,10 +7,6 @@ import torch
 
 from b12x._lib.dense_gemm.compile import _get_compiled_dense_gemm
 from b12x._lib.dense_gemm.execution import dense_gemm
-from b12x._lib.dense_gemm.policy import (
-    engram_m32_policy_enabled,
-    mxfp8_128x256_enabled,
-)
 from b12x._lib.dense_gemm.reductions import (
     _reduce_split_k5_bf16,
     _reduce_split_k8_bf16,
@@ -54,8 +50,6 @@ def _pack_mxfp8_ref_pair(rows: int, cols: int, k: int, device: torch.device, see
 def test_prefill_128x256_v1_v2_streamk_quantize_c_and_splitk5_k8():
     require_b12x()
     device = torch.device("cuda")
-    assert engram_m32_policy_enabled() is True
-    assert mxfp8_128x256_enabled() is True
 
     # 1. Split-K=5 and Split-K=8 reduction kernels (dense GEMM partial layout [m, n, k_splits] stride (n, 1, m*n)).
     m_sk, n_sk = 64, 512

@@ -119,7 +119,6 @@ def _parameters(query, device):
     return ParameterSpace.create(
         TUNING.knobs,
         values={
-            "shared_exceptions": (False,),
             "direct_routes": (False, True) if _uses_presence(query) else (False,),
             "bitmap_routes": (False, True) if _uses_presence(query) else (False,),
         },
