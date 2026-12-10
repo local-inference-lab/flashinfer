@@ -1752,9 +1752,14 @@ def test_paged_nvfp4_split_kv_policy_cpu():
         split_kv, work_slots, partial_cap = resolve_split_kv_config(
             short_query, sm_count=sm_count
         )
+        from b12x.attention.paged_nvfp4._prefill_kernel import prefill_grid_geometry
+
+        _, q_tokens_per_cta, grid_y = prefill_grid_geometry(
+            short_query.group_size, short_query.num_kv_heads
+        )
         assert split_kv is True
-        assert work_slots > 0
-        assert partial_cap >= 512
+        assert work_slots == (sm_count * 2) // grid_y
+        assert partial_cap == max(512, work_slots * q_tokens_per_cta)
 
     # Wave-filled prefill bucket disables split-KV and requires zero partial scratch.
     full_query = PagedNVFP4Query(

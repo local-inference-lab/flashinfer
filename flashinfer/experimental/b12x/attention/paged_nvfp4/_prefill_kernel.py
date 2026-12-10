@@ -505,6 +505,89 @@ def _update_mdo_pack_p_fp8_32(
         m_frag[row_slot] = m_new
 
 
+def prefill_grid_geometry(group_size: int, num_kv_heads: int) -> tuple[int, int, int]:
+    """Return ``(q_heads_per_cta, q_tokens_per_cta, grid_y)`` for NVFP4 prefill."""
+    q_heads_per_cta = max(h for h in (1, 2, 4, 8) if group_size % h == 0 and 8 % h == 0)
+    warps_per_head = 8 // q_heads_per_cta
+    q_tokens_per_cta = warps_per_head * WARP_Q_ROWS
+    head_groups_per_kv = group_size // q_heads_per_cta
+    grid_y = num_kv_heads * head_groups_per_kv
+    return q_heads_per_cta, q_tokens_per_cta, grid_y
+
+
+@cute.jit
+def _split_kv_request_tile_bounds(
+    qo_len: Int32,
+    seq_len: Int32,
+    window_left: cutlass.Constexpr,
+):
+    """Return ``(tile_begin, tile_end)`` in ``_STAGE_ROWS`` tiles for one request."""
+    first_k = Int32(0)
+    if const_expr(window_left >= 0):
+        win = seq_len - qo_len - Int32(window_left)
+        first_k = cutlass.select_(win > Int32(0), win, Int32(0))
+    tile_begin = first_k // Int32(_STAGE_ROWS)
+    tile_end = (seq_len + Int32(_STAGE_ROWS - 1)) // Int32(_STAGE_ROWS)
+    return tile_begin, tile_end
+
+
+@cute.jit
+def _split_kv_tiles_per_split(
+    mSeqLens: cute.Tensor,
+    mCuSeqlensQ: cute.Tensor,
+    work_slots: Int32,
+    partial_rows_capacity: Int32,
+    q_tokens_per_cta: cutlass.Constexpr,
+    page_size: cutlass.Constexpr,
+    window_left: cutlass.Constexpr,
+):
+    """Compute the shared dynamic ``tiles_per_split`` across all active requests."""
+    batch = mSeqLens.shape[0]
+    min_tiles_per_split = Int32(page_size // _STAGE_ROWS)
+    total_live_q_tiles = Int32(0)
+    total_live_q_rows = Int32(0)
+    max_req_ntiles = Int32(1)
+    b = Int32(0)
+    while b < batch:
+        b_qs = mCuSeqlensQ[b]
+        b_qo = mCuSeqlensQ[b + Int32(1)] - b_qs
+        b_seq = mSeqLens[b]
+        if b_qo > Int32(0) and b_seq > Int32(0):
+            b_qt = (b_qo + Int32(q_tokens_per_cta - 1)) // Int32(q_tokens_per_cta)
+            total_live_q_tiles += b_qt
+            total_live_q_rows += b_qo
+            b_tb, b_te = _split_kv_request_tile_bounds(b_qo, b_seq, window_left)
+            b_nt = b_te - b_tb
+            if b_nt > max_req_ntiles:
+                max_req_ntiles = b_nt
+        b += Int32(1)
+
+    safe_qt = cutlass.select_(
+        total_live_q_tiles > Int32(0), total_live_q_tiles, Int32(1)
+    )
+    safe_qr = cutlass.select_(total_live_q_rows > Int32(0), total_live_q_rows, Int32(1))
+    sb_work = work_slots // safe_qt
+    sb_part = partial_rows_capacity // safe_qr
+    split_budget = cutlass.select_(sb_work < sb_part, sb_work, sb_part)
+    split_budget = cutlass.select_(split_budget > Int32(0), split_budget, Int32(1))
+    tiles_per_split = (max_req_ntiles + split_budget - Int32(1)) // split_budget
+    if tiles_per_split < min_tiles_per_split:
+        tiles_per_split = min_tiles_per_split
+    return tiles_per_split
+
+
+@cute.jit
+def _split_kv_request_num_splits(
+    tile_begin: Int32,
+    tile_end: Int32,
+    tiles_per_split: Int32,
+):
+    """Return the split count (>= 1) for a request covering ``[tile_begin, tile_end)``."""
+    ntiles = tile_end - tile_begin
+    ns = (ntiles + tiles_per_split - Int32(1)) // tiles_per_split
+    return cutlass.select_(ns > Int32(0), ns, Int32(1))
+
+
 class PagedNVFP4PrefillKernel:
     """Warp-specialized 4-producer ldmatrix full-rate FP8-MMA prefill over paged block-16 NVFP4."""
 
@@ -534,12 +617,10 @@ class PagedNVFP4PrefillKernel:
 
         self.group_size = int(group_size)
         self.num_q_warps = 8
-        self.q_heads_per_cta = max(
-            h for h in (1, 2, 4, 8) if self.group_size % h == 0 and 8 % h == 0
+        self.q_heads_per_cta, self.q_tokens_per_cta, self.head_groups_per_kv = (
+            prefill_grid_geometry(self.group_size, 1)
         )
         self.warps_per_head = self.num_q_warps // self.q_heads_per_cta
-        self.q_tokens_per_cta = self.warps_per_head * WARP_Q_ROWS
-        self.head_groups_per_kv = self.group_size // self.q_heads_per_cta
 
         self.window_left = int(window_left)
         self.has_sinks = bool(has_sinks)
@@ -657,47 +738,15 @@ class PagedNVFP4PrefillKernel:
 
         if const_expr(self.split_kv):
             batch = mSeqLens.shape[0]
-            min_tiles_per_split = Int32(self.page_size // STAGE)
-            total_live_q_tiles = Int32(0)
-            total_live_q_rows = Int32(0)
-            max_req_ntiles = Int32(1)
-            b = Int32(0)
-            while b < batch:
-                b_qs = mCuSeqlensQ[b]
-                b_qo = mCuSeqlensQ[b + Int32(1)] - b_qs
-                b_seq = mSeqLens[b]
-                if b_qo > Int32(0) and b_seq > Int32(0):
-                    b_qt = (b_qo + Int32(self.q_tokens_per_cta - 1)) // Int32(
-                        self.q_tokens_per_cta
-                    )
-                    total_live_q_tiles += b_qt
-                    total_live_q_rows += b_qo
-                    b_first_k = Int32(0)
-                    if const_expr(self.window_left >= 0):
-                        b_win = b_seq - b_qo - Int32(self.window_left)
-                        b_first_k = cutlass.select_(b_win > Int32(0), b_win, Int32(0))
-                    b_tb = b_first_k // Int32(STAGE)
-                    b_te = (b_seq + Int32(STAGE - 1)) // Int32(STAGE)
-                    b_nt = b_te - b_tb
-                    if b_nt > max_req_ntiles:
-                        max_req_ntiles = b_nt
-                b += Int32(1)
-
-            safe_qt = cutlass.select_(
-                total_live_q_tiles > Int32(0), total_live_q_tiles, Int32(1)
+            tiles_per_split = _split_kv_tiles_per_split(
+                mSeqLens,
+                mCuSeqlensQ,
+                work_slots,
+                partial_rows_capacity,
+                self.q_tokens_per_cta,
+                self.page_size,
+                self.window_left,
             )
-            safe_qr = cutlass.select_(
-                total_live_q_rows > Int32(0), total_live_q_rows, Int32(1)
-            )
-            sb_work = work_slots // safe_qt
-            sb_part = partial_rows_capacity // safe_qr
-            split_budget = cutlass.select_(sb_work < sb_part, sb_work, sb_part)
-            split_budget = cutlass.select_(
-                split_budget > Int32(0), split_budget, Int32(1)
-            )
-            tiles_per_split = (max_req_ntiles + split_budget - Int32(1)) // split_budget
-            if tiles_per_split < min_tiles_per_split:
-                tiles_per_split = min_tiles_per_split
 
             found = Int32(0)
             work_prefix = Int32(0)
@@ -711,16 +760,10 @@ class PagedNVFP4PrefillKernel:
                     b_qt = (b_qo + Int32(self.q_tokens_per_cta - 1)) // Int32(
                         self.q_tokens_per_cta
                     )
-                    b_first_k = Int32(0)
-                    if const_expr(self.window_left >= 0):
-                        b_win = b_seq - b_qo - Int32(self.window_left)
-                        b_first_k = cutlass.select_(b_win > Int32(0), b_win, Int32(0))
-                    b_tb = b_first_k // Int32(STAGE)
-                    b_te = (b_seq + Int32(STAGE - 1)) // Int32(STAGE)
-                    b_nt = b_te - b_tb
-                    b_ns = (b_nt + tiles_per_split - Int32(1)) // tiles_per_split
-                    if b_ns < Int32(1):
-                        b_ns = Int32(1)
+                    b_tb, b_te = _split_kv_request_tile_bounds(
+                        b_qo, b_seq, self.window_left
+                    )
+                    b_ns = _split_kv_request_num_splits(b_tb, b_te, tiles_per_split)
                     b_work = b_qt * b_ns
                     if (
                         found == Int32(0)
@@ -1131,16 +1174,6 @@ class PagedNVFP4PrefillKernel:
                             mPartialLSE[out_row, q_head_idx] = lse_val
 
 
-def prefill_grid_geometry(group_size: int, num_kv_heads: int) -> tuple[int, int, int]:
-    """Return ``(q_heads_per_cta, q_tokens_per_cta, grid_y)`` for NVFP4 prefill."""
-    q_heads_per_cta = max(h for h in (1, 2, 4, 8) if group_size % h == 0 and 8 % h == 0)
-    warps_per_head = 8 // q_heads_per_cta
-    q_tokens_per_cta = warps_per_head * WARP_Q_ROWS
-    head_groups_per_kv = group_size // q_heads_per_cta
-    grid_y = num_kv_heads * head_groups_per_kv
-    return q_heads_per_cta, q_tokens_per_cta, grid_y
-
-
 class PagedNVFP4SplitMergeKernel:
     """Warp-per-(row, head) reduction for split-KV paged NVFP4 prefill partials."""
 
@@ -1152,11 +1185,10 @@ class PagedNVFP4SplitMergeKernel:
         page_size: int = 128,
     ):
         self.group_size = int(group_size)
-        self.q_heads_per_cta = max(
-            h for h in (1, 2, 4, 8) if self.group_size % h == 0 and 8 % h == 0
+        self.q_heads_per_cta, self.q_tokens_per_cta, _ = prefill_grid_geometry(
+            self.group_size, 1
         )
         self.warps_per_head = 8 // self.q_heads_per_cta
-        self.q_tokens_per_cta = self.warps_per_head * WARP_Q_ROWS
         self.window_left = int(window_left)
         self.page_size = int(page_size)
 
@@ -1198,52 +1230,21 @@ class PagedNVFP4SplitMergeKernel:
         work_slots: Int32,
         partial_rows_capacity: Int32,
     ):
-        STAGE = _STAGE_ROWS
         q_row, q_head_idx, _ = cute.arch.block_idx()
         lane, _, _ = cute.arch.thread_idx()
         batch = mSeqLens.shape[0]
         if q_row >= mCuSeqlensQ[batch]:
             _exit_thread()
 
-        min_tiles_per_split = Int32(self.page_size // STAGE)
-        total_live_q_tiles = Int32(0)
-        total_live_q_rows = Int32(0)
-        max_req_ntiles = Int32(1)
-        b = Int32(0)
-        while b < batch:
-            b_qs = mCuSeqlensQ[b]
-            b_qo = mCuSeqlensQ[b + Int32(1)] - b_qs
-            b_seq = mSeqLens[b]
-            if b_qo > Int32(0) and b_seq > Int32(0):
-                b_qt = (b_qo + Int32(self.q_tokens_per_cta - 1)) // Int32(
-                    self.q_tokens_per_cta
-                )
-                total_live_q_tiles += b_qt
-                total_live_q_rows += b_qo
-                b_first_k = Int32(0)
-                if const_expr(self.window_left >= 0):
-                    b_win = b_seq - b_qo - Int32(self.window_left)
-                    b_first_k = cutlass.select_(b_win > Int32(0), b_win, Int32(0))
-                b_tb = b_first_k // Int32(STAGE)
-                b_te = (b_seq + Int32(STAGE - 1)) // Int32(STAGE)
-                b_nt = b_te - b_tb
-                if b_nt > max_req_ntiles:
-                    max_req_ntiles = b_nt
-            b += Int32(1)
-
-        safe_qt = cutlass.select_(
-            total_live_q_tiles > Int32(0), total_live_q_tiles, Int32(1)
+        tiles_per_split = _split_kv_tiles_per_split(
+            mSeqLens,
+            mCuSeqlensQ,
+            work_slots,
+            partial_rows_capacity,
+            self.q_tokens_per_cta,
+            self.page_size,
+            self.window_left,
         )
-        safe_qr = cutlass.select_(
-            total_live_q_rows > Int32(0), total_live_q_rows, Int32(1)
-        )
-        sb_work = work_slots // safe_qt
-        sb_part = partial_rows_capacity // safe_qr
-        split_budget = cutlass.select_(sb_work < sb_part, sb_work, sb_part)
-        split_budget = cutlass.select_(split_budget > Int32(0), split_budget, Int32(1))
-        tiles_per_split = (max_req_ntiles + split_budget - Int32(1)) // split_budget
-        if tiles_per_split < min_tiles_per_split:
-            tiles_per_split = min_tiles_per_split
 
         found = Int32(0)
         q_local = Int32(0)
@@ -1256,16 +1257,10 @@ class PagedNVFP4SplitMergeKernel:
             b_qo = mCuSeqlensQ[b + Int32(1)] - b_qs
             b_seq = mSeqLens[b]
             if b_qo > Int32(0) and b_seq > Int32(0):
-                b_first_k = Int32(0)
-                if const_expr(self.window_left >= 0):
-                    b_win = b_seq - b_qo - Int32(self.window_left)
-                    b_first_k = cutlass.select_(b_win > Int32(0), b_win, Int32(0))
-                b_tb = b_first_k // Int32(STAGE)
-                b_te = (b_seq + Int32(STAGE - 1)) // Int32(STAGE)
-                b_nt = b_te - b_tb
-                b_ns = (b_nt + tiles_per_split - Int32(1)) // tiles_per_split
-                if b_ns < Int32(1):
-                    b_ns = Int32(1)
+                b_tb, b_te = _split_kv_request_tile_bounds(
+                    b_qo, b_seq, self.window_left
+                )
+                b_ns = _split_kv_request_num_splits(b_tb, b_te, tiles_per_split)
                 if found == Int32(0) and q_row >= b_qs and q_row < b_qs + b_qo:
                     found = Int32(1)
                     q_local = q_row - b_qs

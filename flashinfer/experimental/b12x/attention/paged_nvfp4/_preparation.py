@@ -204,6 +204,7 @@ def compile_paged_nvfp4(query_payload, config_payload, ordinal):
             ]
             merge_key = (
                 ("group_size", query.group_size),
+                ("head_dim_vo", query.head_dim_vo),
                 ("page_size", query.page_size),
                 ("window_left", query.window_left),
             )

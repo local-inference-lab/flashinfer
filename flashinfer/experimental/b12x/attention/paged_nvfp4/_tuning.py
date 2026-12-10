@@ -78,15 +78,6 @@ class PagedNVFP4Config:
         return asdict(self)
 
 
-def _prefill_grid_geometry(query: PagedNVFP4Query) -> tuple[int, int]:
-    """Return ``(q_tokens_per_cta, grid_y)`` matching ``PagedNVFP4PrefillKernel``."""
-    group_size = query.group_size
-    q_heads_per_cta = max(h for h in (1, 2, 4, 8) if group_size % h == 0 and 8 % h == 0)
-    q_tokens_per_cta = (8 // q_heads_per_cta) * 16
-    grid_y = query.num_kv_heads * (group_size // q_heads_per_cta)
-    return q_tokens_per_cta, grid_y
-
-
 def resolve_split_kv_config(
     query: PagedNVFP4Query,
     sm_count: int,
@@ -94,7 +85,11 @@ def resolve_split_kv_config(
     """Return ``(split_kv, work_slots, partial_rows_capacity)`` for SM wave fill."""
     if sm_count <= 0:
         return False, 0, 0
-    q_tokens_per_cta, grid_y = _prefill_grid_geometry(query)
+    from ._prefill_kernel import prefill_grid_geometry
+
+    _, q_tokens_per_cta, grid_y = prefill_grid_geometry(
+        query.group_size, query.num_kv_heads
+    )
     max_q_tiles = query.max_batch * (
         (query.max_q_per_req + q_tokens_per_cta - 1) // q_tokens_per_cta
     )
@@ -182,7 +177,11 @@ def validate_config(
     if not isinstance(config.split_kv, bool):
         raise TypeError("split_kv must be bool")
     if config.split_kv:
-        q_tokens_per_cta, _ = _prefill_grid_geometry(query)
+        from ._prefill_kernel import prefill_grid_geometry
+
+        _, q_tokens_per_cta, _ = prefill_grid_geometry(
+            query.group_size, query.num_kv_heads
+        )
         min_work_slots = query.max_batch * (
             (query.max_q_per_req + q_tokens_per_cta - 1) // q_tokens_per_cta
         )

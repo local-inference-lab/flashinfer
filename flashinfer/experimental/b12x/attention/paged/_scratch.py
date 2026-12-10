@@ -798,9 +798,7 @@ class B12XPagedAttentionScratch:
                     int(self.max_work_items) if self.use_cuda_graph else None
                 ),
                 plan_budget=(
-                    self.planner_budget
-                    if self.mode in ("extend", "verify") and not self.use_cuda_graph
-                    else None
+                    self.planner_budget if self.mode in ("extend", "verify") else None
                 ),
                 msa_block_sparse=self.msa_block_sparse,
                 msa_union_tile=self.msa_union_tile,

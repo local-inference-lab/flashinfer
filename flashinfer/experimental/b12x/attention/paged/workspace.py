@@ -871,9 +871,16 @@ class PagedAttentionWorkspace:
                     window_left=int(window_left),
                     enable_cuda_graph=self.use_cuda_graph,
                     graph_chunk_policy=self.use_cuda_graph,
+                    max_batch_size_if_split=(
+                        int(self.contract.max_work_items)
+                        if self.use_cuda_graph
+                        and self.contract is not None
+                        and int(self.contract.max_work_items) > 0
+                        else None
+                    ),
                     plan_budget=(
                         self.planner_budget
-                        if self.mode in ("extend", "verify") and not self.use_cuda_graph
+                        if self.mode in ("extend", "verify")
                         else None
                     ),
                 )

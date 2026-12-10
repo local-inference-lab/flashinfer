@@ -46,7 +46,7 @@ from ._scratch import (
 )
 from ._tuning import GqaConfig, GqaQuery, TUNING
 from .planner import (
-    _merge_backend_supports_split_kv,
+    _extend_supports_split_kv,
     plan_extend_graph_capacity,
     plan_verify_graph_capacity,
 )
@@ -130,11 +130,11 @@ def _query_from_caps(
 ) -> GqaQuery:
     extend_split_capable = (
         caps.mode == "extend"
-        and not caps.msa_block_sparse
-        and caps.dtype == torch.bfloat16
         and caps.max_partial_rows >= caps.max_total_q
-        and _merge_backend_supports_split_kv(
-            output_dtype=caps.dtype, head_dim_vo=caps.head_dim_vo
+        and _extend_supports_split_kv(
+            q_dtype=caps.dtype,
+            head_dim_vo=caps.head_dim_vo,
+            msa_block_sparse=caps.msa_block_sparse,
         )
     )
     requested_max_partial_rows = invocation.get(

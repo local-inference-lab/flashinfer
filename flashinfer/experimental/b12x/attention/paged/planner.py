@@ -91,6 +91,22 @@ def _merge_backend_supports_split_kv(
     ) and head_dim_vo in (64, 128, 192, 256)
 
 
+def _extend_supports_split_kv(
+    *,
+    q_dtype: torch.dtype,
+    head_dim_vo: int,
+    msa_block_sparse: bool = False,
+) -> bool:
+    return (
+        not msa_block_sparse
+        and q_dtype == torch.bfloat16
+        and _merge_backend_supports_split_kv(
+            output_dtype=q_dtype,
+            head_dim_vo=head_dim_vo,
+        )
+    )
+
+
 def _ceil_div(x: int, y: int) -> int:
     return (x + y - 1) // y
 
@@ -1608,15 +1624,8 @@ def plan_extend_graph_capacity(
     )
     max_work_items = max(wave_work_items, total_num_qo_tiles)
     min_kv_chunk_size = max(128 // page_size, 1)
-    merge_backend_supports_split_kv = (
-        q_dtype == torch.bfloat16
-        and _merge_backend_supports_split_kv(
-            output_dtype=q_dtype,
-            head_dim_vo=head_dim_vo,
-        )
-    )
     split_kv = bool(
-        merge_backend_supports_split_kv
+        _extend_supports_split_kv(q_dtype=q_dtype, head_dim_vo=head_dim_vo)
         and max_effective_kv_pages > min_kv_chunk_size
         and total_num_qo_tiles < wave_work_items
     )
@@ -2350,6 +2359,12 @@ def create_paged_plan(
             if force_split_kv:
                 raise ValueError("MSA block-sparse extend does not support split-kv")
             disable_split_kv = True
+        if force_split_kv and q.dtype != torch.bfloat16:
+            raise ValueError("forced extend split-kv requires bfloat16 queries")
+        if force_split_kv and not merge_backend_supports_split_kv:
+            raise ValueError(
+                "forced extend split-kv is unsupported for this output dtype / head_dim_vo"
+            )
         max_work_limit = (
             max(int(max_batch_size_if_split), total_num_qo_tiles)
             if enable_cuda_graph
@@ -2382,9 +2397,11 @@ def create_paged_plan(
             and not disable_split_kv
         )
         want_split_kv = (
-            not msa_block_sparse
-            and q.dtype == torch.bfloat16
-            and merge_backend_supports_split_kv
+            _extend_supports_split_kv(
+                q_dtype=q.dtype,
+                head_dim_vo=head_dim_vo,
+                msa_block_sparse=msa_block_sparse,
+            )
             and budget_allows_split
             and (
                 bool(force_split_kv)

@@ -1777,3 +1777,85 @@ def test_extend_graph_capacity_adaptive_split_kv_wave_fill(
         assert capacity.max_work_items == sm_count
     else:
         assert capacity.max_partial_rows == 0
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_extend_force_split_kv_fails_closed_on_unsupported_dtype_or_head_dim(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda _device: SimpleNamespace(multi_processor_count=188),
+    )
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_capability",
+        lambda _device: (12, 0),
+    )
+
+    device = torch.device("cuda")
+    page_table = torch.arange(32, dtype=torch.int32, device=device).view(1, 32)
+    cache_seqlens = torch.tensor([32 * 128], dtype=torch.int32, device=device)
+    cu_seqlens_q = torch.tensor([0, 32], dtype=torch.int32, device=device)
+
+    q_fp16 = torch.empty((32, 16, 128), dtype=torch.float16, device=device)
+    k_fp16 = torch.empty((32, 128, 2, 128), dtype=torch.float16, device=device)
+    v_fp16 = torch.empty((32, 128, 2, 128), dtype=torch.float16, device=device)
+    with pytest.raises(ValueError, match="requires bfloat16 queries"):
+        create_paged_plan(
+            q_fp16,
+            k_fp16,
+            v_fp16,
+            page_table,
+            cache_seqlens,
+            cu_seqlens_q,
+            mode="extend",
+            force_split_kv=True,
+        )
+
+    q_bf16 = torch.empty((32, 16, 128), dtype=torch.bfloat16, device=device)
+    k_bf16 = torch.empty((32, 128, 2, 128), dtype=torch.bfloat16, device=device)
+    v_unsupported_vo = torch.empty(
+        (32, 128, 2, 96), dtype=torch.bfloat16, device=device
+    )
+    with pytest.raises(ValueError, match="split-kv"):
+        create_paged_plan(
+            q_bf16,
+            k_bf16,
+            v_unsupported_vo,
+            page_table,
+            cache_seqlens,
+            cu_seqlens_q,
+            mode="extend",
+            force_split_kv=True,
+        )
+
+    v_bf16 = torch.empty((32, 128, 2, 128), dtype=torch.bfloat16, device=device)
+    k_msa = torch.empty((32, 128, 1, 128), dtype=torch.bfloat16, device=device)
+    v_msa = torch.empty((32, 128, 1, 128), dtype=torch.bfloat16, device=device)
+    with pytest.raises(ValueError, match="MSA block-sparse extend"):
+        create_paged_plan(
+            q_bf16,
+            k_msa,
+            v_msa,
+            page_table,
+            cache_seqlens,
+            cu_seqlens_q,
+            mode="extend",
+            force_split_kv=True,
+            msa_block_sparse=True,
+        )
+
+    with pytest.raises(ValueError, match="partial-row budget >= total_q"):
+        create_paged_plan(
+            q_bf16,
+            k_bf16,
+            v_bf16,
+            page_table,
+            cache_seqlens,
+            cu_seqlens_q,
+            mode="extend",
+            force_split_kv=True,
+            plan_budget=PagedPlanBudget(max_partial_rows=0),
+        )
