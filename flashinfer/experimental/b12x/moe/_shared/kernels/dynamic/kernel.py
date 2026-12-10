@@ -155,6 +155,45 @@ def route_expert_id(
     return local_expert_id(raw_expert, num_experts)
 
 
+def _dynamic_reserve_ctas_per_sm(
+    *,
+    w4a8_repacked: bool,
+    w4a8_n64_repacked: bool,
+    tile_m: int,
+) -> int:
+    """Return resident CTAs/SM for dynamic reserve_sms scaling."""
+    if (
+        w4a8_repacked
+        and not (w4a8_n64_repacked and int(tile_m) == 16)
+        and int(tile_m) <= 32
+    ):
+        return 2
+    return 1
+
+
+def _compute_dynamic_frontend_clusters(
+    max_active_clusters: int,
+    reserve_sms: int | None,
+    *,
+    w4a8_repacked: bool = False,
+    w4a8_n64_repacked: bool = False,
+    tile_m: int = 128,
+    external_materialized_fc1: bool = False,
+) -> int:
+    """Host-side mirror of ``MoEDynamicKernelBackend.__call__`` reserve clamping."""
+    ctas_per_sm = _dynamic_reserve_ctas_per_sm(
+        w4a8_repacked=w4a8_repacked,
+        w4a8_n64_repacked=w4a8_n64_repacked,
+        tile_m=tile_m,
+    )
+    scaled_reserve = (0 if reserve_sms is None else int(reserve_sms)) * ctas_per_sm
+    if scaled_reserve > 0:
+        return max(1, int(max_active_clusters) - scaled_reserve)
+    if external_materialized_fc1 and int(max_active_clusters) > 8:
+        return int(max_active_clusters) - 8
+    return int(max_active_clusters)
+
+
 class MoEDynamicKernelBackend:
     """Fused route/pack + expert-compute kernel with a pluggable work source."""
 
@@ -177,10 +216,18 @@ class MoEDynamicKernelBackend:
         separate_w13_halves: bool = False,
         quant_recipe: str = "nvfp4",
         csf_inline_scales: bool = False,
+        csf_inline_phase2: bool = False,
         w4a8_repacked: bool = False,
         w4a8_n64_repacked: bool = False,
         w4a8_n64_tail: bool = False,
+        w4a8_n256_tma: bool = True,
+        w4a8_l2_multitile: bool = True,
+        w4a8_p1_group_n: int = 12,
+        w4a8_p2_group_n: int = 8,
+        w4a8_pdl: bool = False,
+        skip_zero_scatter: bool = False,
         materialized_fc1_cta_budget: int = 2,
+        split_phase_launch: int = 0,
         direct_routing: bool = False,
         external_route_plan: bool = False,
         materialize_intermediate: bool = False,
@@ -249,6 +296,11 @@ class MoEDynamicKernelBackend:
         self.swiglu_alpha = float(swiglu_alpha)
         self.swiglu_beta = float(swiglu_beta)
         self.csf_inline_scales = bool(csf_inline_scales)
+        if self.csf_inline_scales and csf_inline_phase2:
+            raise ValueError(
+                "csf_inline_phase2 is mutually exclusive with csf_inline_scales"
+            )
+        self.csf_inline_phase2 = bool(csf_inline_phase2)
         self.nvfp4_csf_inline = bool(csf_inline_scales and quant_recipe == "nvfp4")
         self.csf_w13_reader = None
         self.csf_down_reader = None
@@ -258,11 +310,35 @@ class MoEDynamicKernelBackend:
             "w4a8_trellis",
         }:
             raise ValueError("Inline CSF requires native FP4 or TrellisMX weights")
+        if self.csf_inline_phase2 and not (
+            quant_recipe == "w4a8_mx"
+            and w4a8_repacked
+            and mma_tiler_mn[0] in {16, 32, 64, 128}
+            and (
+                mma_tiler_mn[0] in {16, 32}
+                or w4a8_n64_repacked
+                or materialize_intermediate
+            )
+        ):
+            raise ValueError(
+                "csf_inline_phase2 requires repacked W4A8 MX dynamic execution "
+                "with M16/M32 or materialized M64/M128 tiles"
+            )
         if (
             self.csf_inline_scales
             and quant_recipe != "w4a8_trellis"
             and mma_tiler_mn[0] not in {16, 32}
-            and not (w4a8_n64_repacked and mma_tiler_mn[0] in {64, 128})
+            and not (
+                (
+                    w4a8_n64_repacked
+                    or (
+                        w4a8_repacked
+                        and quant_recipe == "w4a8_mx"
+                        and materialize_intermediate
+                    )
+                )
+                and mma_tiler_mn[0] in {64, 128}
+            )
         ):
             raise ValueError("Inline FP4 scales require M16 or M32 operand staging")
         if self.nvfp4_csf_inline and (
@@ -501,6 +577,10 @@ class MoEDynamicKernelBackend:
         self.w4a8_repacked = bool(w4a8_repacked)
         self.w4a8_n64_repacked = bool(w4a8_n64_repacked)
         self.w4a8_n64_tail = bool(w4a8_n64_tail)
+        self.w4a8_n256_tma = bool(w4a8_n256_tma)
+        self.w4a8_l2_multitile = bool(w4a8_l2_multitile)
+        self.w4a8_p1_group_n = int(w4a8_p1_group_n)
+        self.w4a8_p2_group_n = int(w4a8_p2_group_n)
         if self.w4a8_n64_repacked and not self.w4a8_repacked:
             raise ValueError("w4a8_n64_repacked requires w4a8_repacked")
         if self.w4a8_n64_tail and not self.w4a8_n64_repacked:
@@ -707,6 +787,15 @@ class MoEDynamicKernelBackend:
             or self.nvfp4_split_materialized
             or self.p8_small_m
         )
+        if type(split_phase_launch) is not int or split_phase_launch not in (0, 1, 2):
+            raise ValueError("split_phase_launch must be 0, 1, or 2")
+        if split_phase_launch != 0 and not (
+            self.external_materialized_fc1 and self.external_materialized_fc2
+        ):
+            raise ValueError(
+                "split_phase_launch requires split-materialized FC1 and FC2 kernels"
+            )
+        self.split_phase_launch = int(split_phase_launch)
         if type(
             materialized_fc1_cta_budget
         ) is not int or materialized_fc1_cta_budget not in (2, 3):
@@ -723,6 +812,18 @@ class MoEDynamicKernelBackend:
         if int(num_topk) <= 0:
             raise ValueError(f"num_topk must be positive, got {num_topk}")
         self.num_topk = int(num_topk)
+        self.skip_zero_scatter = bool(skip_zero_scatter)
+        self.w4a8_pdl = bool(
+            w4a8_pdl
+            and self.w4a8_split_materialized
+            and mma_tiler_mn[0] == 128
+            and not self.w4a8_trellis
+            and external_route_plan
+            and prequantized_input
+            and not direct_routing
+            and self.split_phase_launch == 0
+            and not self.skip_zero_scatter
+        )
         materialized_source_tile_m = (
             mma_tiler_mn[0]
             if (self.w4a8_split_materialized or self.nvfp4_split_materialized)
@@ -790,6 +891,10 @@ class MoEDynamicKernelBackend:
                 num_topk=self.num_topk,
                 n64_repacked=self.w4a8_n64_repacked,
                 n64_tail=self.w4a8_n64_tail,
+                n256_tma_b=self.w4a8_n256_tma,
+                l2_multitile=self.w4a8_l2_multitile,
+                p1_group_n=self.w4a8_p1_group_n,
+                use_pdl=self.w4a8_pdl,
                 trellis_bits=(
                     trellis_bits if self.w4a8_trellis and _p1_shared else None
                 ),
@@ -814,6 +919,9 @@ class MoEDynamicKernelBackend:
                 deterministic_output=bool(deterministic_output),
                 n64_repacked=self.w4a8_n64_repacked,
                 n64_tail=self.w4a8_n64_tail,
+                n256_tma_b=self.w4a8_n256_tma,
+                p2_group_n=self.w4a8_p2_group_n,
+                use_pdl=self.w4a8_pdl,
                 trellis_bits=(
                     trellis_bits if self.w4a8_trellis and _p2_shared else None
                 ),
@@ -1159,7 +1267,9 @@ class MoEDynamicKernelBackend:
             barrier_id=10,
             num_threads=w4a8_stage_threads,
         )
-        self.load_register_requirement = 64 if self.csf_inline_scales else 32
+        self.load_register_requirement = (
+            64 if (self.csf_inline_scales or self.csf_inline_phase2) else 32
+        )
         self.mma_register_requirement = 232
 
     def _owner_phase_kernels(
@@ -1947,7 +2057,9 @@ class MoEDynamicKernelBackend:
                 sfb_word_base,
                 copy_tid,
                 copy_threads,
-                self.csf_down_reader if self.csf_inline_scales else None,
+                self.csf_down_reader
+                if (self.csf_inline_scales or self.csf_inline_phase2)
+                else None,
             )
 
     @cute.jit
@@ -2055,7 +2167,7 @@ class MoEDynamicKernelBackend:
                 cute.arch.fence_proxy("async.shared", space="cta")
                 _w4a8_fc2_barrier(Int32(self.threads_per_cta))
 
-                if cutlass.const_expr(self.csf_inline_scales):
+                if cutlass.const_expr(self.csf_inline_scales or self.csf_inline_phase2):
                     self.csf_down_reader.expand_slots(
                         down_sfb_rp.iterator,
                         sfb_base,
@@ -2216,7 +2328,7 @@ class MoEDynamicKernelBackend:
                 cute.arch.cp_async_wait_group(1)
                 cute.arch.fence_proxy("async.shared", space="cta")
                 _w4a8_fc2_barrier(Int32(self.threads_per_cta))
-                if cutlass.const_expr(self.csf_inline_scales):
+                if cutlass.const_expr(self.csf_inline_scales or self.csf_inline_phase2):
                     # Match the compute warps' scale reconstruction barrier.
                     _w4a8_fc2_barrier(Int32(self.threads_per_cta))
                 _w4a8_fc2_barrier(Int32(self.threads_per_cta))
@@ -2415,6 +2527,10 @@ class MoEDynamicKernelBackend:
         expert_rate: cute.Tensor | None = None,
         w13_expert_base: cute.Tensor | None = None,
         w2_expert_base: cute.Tensor | None = None,
+        reserve_sms: cutlass.Int32 | None = None,
+        skip_zero_scatter: cutlass.Int32 | None = None,
+        a_row_stride_bytes: cutlass.Int32 | None = None,
+        sfa_row_stride_bytes: cutlass.Int32 | None = None,
     ):
         """Build TMA descriptors for the bound tensors and launch the persistent
         kernel.
@@ -2469,22 +2585,32 @@ class MoEDynamicKernelBackend:
                 b_down.shape[0], b_down.shape[1] // 16, b_down.shape[2]
             )
 
-        if cutlass.const_expr(self.csf_inline_scales and self.is_w4a8):
+        if cutlass.const_expr(
+            (self.csf_inline_scales or self.csf_inline_phase2) and self.is_w4a8
+        ):
             h, n, e = b_w13.shape[1], b_w13.shape[0] // 2, b_w13.shape[2]
             destination = 3 if self.w4a8_n64_repacked else 2
-            self.csf_w13_reader = CsfInlineReader(
-                (2 * n, h // 32, 1, 9, n, h // 32, e, 8, 1, destination, 2)
-            )
+            if cutlass.const_expr(self.csf_inline_scales):
+                self.csf_w13_reader = CsfInlineReader(
+                    (2 * n, h // 32, 1, 9, n, h // 32, e, 8, 1, destination, 2)
+                )
             self.csf_down_reader = CsfInlineReader(
                 (h, n // 32, 1, 9, h, n // 32, e, 8, 1, destination, 1)
             )
-            if cutlass.const_expr(self.w4a8_n64_repacked):
-                self.materialized_phase1_kernel.csf_inline = True
-                self.materialized_phase1_kernel.csf_reader = self.csf_w13_reader
-                self.materialized_phase2_kernel.csf_inline = True
-                self.materialized_phase2_kernel.csf_reader = self.csf_down_reader
+            if cutlass.const_expr(self.w4a8_repacked and not self.w4a8_trellis):
+                if cutlass.const_expr(
+                    self.csf_inline_scales
+                    and self.materialized_phase1_kernel is not None
+                ):
+                    self.materialized_phase1_kernel.csf_inline = True
+                    self.materialized_phase1_kernel.csf_reader = self.csf_w13_reader
+                if cutlass.const_expr(self.materialized_phase2_kernel is not None):
+                    self.materialized_phase2_kernel.csf_inline = True
+                    self.materialized_phase2_kernel.csf_reader = self.csf_down_reader
 
-        if cutlass.const_expr(not self.external_full_route_plan):
+        if cutlass.const_expr(
+            not self.external_full_route_plan and self.split_phase_launch != 2
+        ):
             sfa_layout = blockscaled_utils.tile_atom_to_shape_SF(
                 packed_a.shape, self.sf_vec_size
             )
@@ -2610,6 +2736,13 @@ class MoEDynamicKernelBackend:
                 1,
                 internal_type=cutlass.Int16,
             )
+        elif cutlass.const_expr(
+            self.nvfp4_split_materialized and self.split_phase_launch == 2
+        ):
+            sfb_down_layout = blockscaled_utils.tile_atom_to_shape_SF(
+                b_down.shape, self.sf_vec_size
+            )
+            sfb_down_tensor = cute.make_tensor(sfb_down_ptr, sfb_down_layout)
 
         if cutlass.const_expr(self.separate_w13_halves):
             n_int = Int32(b_w13.shape[0])
@@ -2638,7 +2771,12 @@ class MoEDynamicKernelBackend:
             gate_tile_cnt = (n_int + Int32(self.tile_shape_mnk[1]) - Int32(1)) // Int32(
                 self.tile_shape_mnk[1]
             )
-        launch_params = DynamicLaunchParams(row_counts, gate_tile_cnt)
+        skip_zero_flag = (
+            Int32(0)
+            if cutlass.const_expr(skip_zero_scatter is None)
+            else skip_zero_scatter
+        )
+        launch_params = DynamicLaunchParams(row_counts, gate_tile_cnt, skip_zero_flag)
         if cutlass.const_expr(self.is_w4a8):
             assert sfb_w13_mx is not None and sfb_down_mx is not None, (
                 "w4a8 recipes require sfb_w13_mx and sfb_down_mx"
@@ -2693,19 +2831,39 @@ class MoEDynamicKernelBackend:
                 and down_rp is not None
                 and down_sfb_rp is not None
             ), "repacked w4a8_mx requires all four prepared weight tensors"
-        if cutlass.const_expr(not self.external_full_route_plan):
+        frontend_clusters = max_active_clusters
+        reserve_ctas_per_sm = _dynamic_reserve_ctas_per_sm(
+            w4a8_repacked=self.w4a8_repacked,
+            w4a8_n64_repacked=self.w4a8_n64_repacked,
+            tile_m=self.tile_shape_mnk[0],
+        )
+        scaled_reserve = Int32(0)
+        if cutlass.const_expr(reserve_sms is not None):
+            scaled_reserve = (
+                reserve_sms * Int32(reserve_ctas_per_sm)
+                if cutlass.const_expr(reserve_ctas_per_sm > 1)
+                else reserve_sms
+            )
+        if scaled_reserve > Int32(0):
+            if max_active_clusters > scaled_reserve:
+                frontend_clusters = max_active_clusters - scaled_reserve
+            else:
+                frontend_clusters = Int32(1)
+        else:
+            if cutlass.const_expr(self.external_materialized_fc1):
+                # Reserve 8 SMs for concurrent streams (e.g., high-priority shared-expert
+                # GEMM or prefill DMA wait_flag) so a full-device cooperative resident-grid
+                # frontend cannot deadlock them when no explicit reserve_sms was supplied.
+                if max_active_clusters > Int32(8):
+                    frontend_clusters = max_active_clusters - Int32(8)
+        if cutlass.const_expr(
+            not self.external_full_route_plan and self.split_phase_launch != 2
+        ):
             # Raw u32 views over the packed-FP4 weight bytes for the w4a8 direct
             # global-load path (the TMA-derived gB tensors are coordinate tensors
             # and not byte-addressable).
             b_w13_u32 = cute.recast_tensor(b_w13, cutlass.Uint32)
             b_down_u32 = cute.recast_tensor(b_down, cutlass.Uint32)
-            frontend_clusters = max_active_clusters
-            if cutlass.const_expr(self.external_materialized_fc1):
-                # Reserve 8 SMs for concurrent streams (e.g., prefill DMA wait_flag)
-                # so a full-device resident-grid frontend cannot deadlock them, while
-                # preserving a positive grid for small explicit cluster caps (<= 8).
-                if max_active_clusters > Int32(8):
-                    frontend_clusters = max_active_clusters - Int32(8)
             grid = (*self.cluster_shape_mn, frontend_clusters)
             self.kernel(
                 a_input,
@@ -2804,6 +2962,10 @@ class MoEDynamicKernelBackend:
                 use_pdl=self.use_pdl,
                 stream=stream,
             )
+        elif cutlass.const_expr(
+            self.nvfp4_split_materialized and self.split_phase_launch == 2
+        ):
+            b_down_u32 = cute.recast_tensor(b_down, cutlass.Uint32)
         # External split-materialized launch (same @cute.jit call, same
         # stream as the cooperative front-end above, so CUDA-graph capture
         # covers every kernel with no host reads and no replay-time
@@ -2818,7 +2980,9 @@ class MoEDynamicKernelBackend:
         #     scale (the a1 scale is already carried by the published SFA
         #     plane), down_alpha[e] the FC2 weight dequant.  Every pool-scaled
         #     row/byte offset is computed inside the phase kernels in Int64.
-        if cutlass.const_expr(self.external_materialized_fc1):
+        if cutlass.const_expr(
+            self.external_materialized_fc1 and self.split_phase_launch != 2
+        ):
             if cutlass.const_expr(self.nvfp4_split_materialized):
                 self.materialized_phase1_kernel(
                     packed_a_storage,
@@ -2835,7 +2999,7 @@ class MoEDynamicKernelBackend:
                     Int32(a_input.shape[1]) // Int32(128),
                     gate_tile_cnt,
                     Int32(b_w13.shape[0]) // Int32(128),
-                    max_active_clusters,
+                    frontend_clusters,
                     stream,
                 )
             else:
@@ -2871,7 +3035,7 @@ class MoEDynamicKernelBackend:
                         Int32(a_input.shape[1]) // Int32(128),
                         gate_tile_cnt,
                         Int32(b_w13.shape[0]) // Int32(256),
-                        max_active_clusters,
+                        frontend_clusters,
                         stream,
                     )
                 elif cutlass.const_expr(self.p8_small_m or self.p8_full_coupled):
@@ -2893,7 +3057,7 @@ class MoEDynamicKernelBackend:
                         Int32(a_input.shape[1]) // Int32(128),
                         gate_tile_cnt,
                         Int32(b_w13.shape[0]) // Int32(256),
-                        max_active_clusters,
+                        frontend_clusters,
                         stream,
                     )
                 else:
@@ -2915,12 +3079,16 @@ class MoEDynamicKernelBackend:
                         Int32(a_input.shape[1]) // Int32(128),
                         gate_tile_cnt,
                         Int32(b_w13.shape[0]) // Int32(256),
-                        max_active_clusters,
+                        frontend_clusters,
                         stream,
                         task_head=task_head,
                         p2_task_head=producers_done_count,
+                        a_row_stride_bytes=a_row_stride_bytes,
+                        sfa_row_stride_bytes=sfa_row_stride_bytes,
                     )
-        if cutlass.const_expr(self.external_materialized_fc2):
+        if cutlass.const_expr(
+            self.external_materialized_fc2 and self.split_phase_launch != 1
+        ):
             if cutlass.const_expr(self.nvfp4_split_materialized):
                 self.materialized_phase2_kernel(
                     intermediate_u32,
@@ -2935,7 +3103,7 @@ class MoEDynamicKernelBackend:
                     down_alpha,
                     gate_tile_cnt,
                     Int32(b_down.shape[0]) // Int32(128),
-                    max_active_clusters,
+                    frontend_clusters,
                     stream,
                 )
             else:
@@ -2969,7 +3137,7 @@ class MoEDynamicKernelBackend:
                             trellis_rotations,
                             gate_tile_cnt,
                             Int32(b_down.shape[0]) // Int32(256),
-                            max_active_clusters,
+                            frontend_clusters,
                             stream,
                         )
                     else:
@@ -2989,7 +3157,7 @@ class MoEDynamicKernelBackend:
                             trellis_rotations,
                             gate_tile_cnt,
                             Int32(b_down.shape[0]) // Int32(256),
-                            max_active_clusters,
+                            frontend_clusters,
                             stream,
                         )
                 else:
@@ -3008,7 +3176,7 @@ class MoEDynamicKernelBackend:
                         trellis_lut,
                         gate_tile_cnt,
                         Int32(b_down.shape[0]) // Int32(256),
-                        max_active_clusters,
+                        frontend_clusters,
                         # The shared phase-2 launch takes the fused-route pair
                         # count; this arm publishes grouped task metadata
                         # instead.
@@ -3494,28 +3662,30 @@ class MoEDynamicKernelBackend:
         if cutlass.const_expr(
             not self.raw_routes
             and not (self.deterministic_output and self.external_materialized_fc2)
+            and not self.skip_zero_scatter
         ):
-            scatter_rows = Int32(scatter_output.shape[0])
-            scatter_total_u32 = scatter_rows * cols_u32
-            scatter_vecs = Int32(0)
-            if (scatter_base & Int64(15)) == Int64(0):
-                scatter_vecs = scatter_total_u32 // Int32(4)
-            zero_u32 = Uint32(0)
-            zv = flat_tid
-            while zv < scatter_vecs:
-                st_global_v4_u32(
-                    scatter_base + Int64(zv) * Int64(16),
-                    zero_u32,
-                    zero_u32,
-                    zero_u32,
-                    zero_u32,
-                )
-                zv += flat_stride
+            if launch_params.skip_zero_scatter == Int32(0):
+                scatter_rows = Int32(scatter_output.shape[0])
+                scatter_total_u32 = scatter_rows * cols_u32
+                scatter_vecs = Int32(0)
+                if (scatter_base & Int64(15)) == Int64(0):
+                    scatter_vecs = scatter_total_u32 // Int32(4)
+                zero_u32 = Uint32(0)
+                zv = flat_tid
+                while zv < scatter_vecs:
+                    st_global_v4_u32(
+                        scatter_base + Int64(zv) * Int64(16),
+                        zero_u32,
+                        zero_u32,
+                        zero_u32,
+                        zero_u32,
+                    )
+                    zv += flat_stride
 
-            j = scatter_vecs * Int32(4) + flat_tid
-            while j < scatter_total_u32:
-                scatter_output_u32[j // cols_u32, j % cols_u32] = Uint32(0)
-                j += flat_stride
+                j = scatter_vecs * Int32(4) + flat_tid
+                while j < scatter_total_u32:
+                    scatter_output_u32[j // cols_u32, j % cols_u32] = Uint32(0)
+                    j += flat_stride
 
         # Materialized slots are overwritten before the second grid barrier;
         # only a true ready queue needs generation flags cleared up front.
@@ -4968,7 +5138,7 @@ class MoEDynamicKernelBackend:
             # Phase A stops after activation quantization.  Phase B below owns
             # the full-K FC2 contraction with a finer (M, N256) work domain.
             phase1_output_tile_cnt = Int32(0)
-        rows_capacity = Int32(packed_a_storage.shape[0]) // cols
+        rows_capacity = Int32(token_map.shape[0])
 
         prod_state = pipeline.make_pipeline_state(
             pipeline.PipelineUserType.Producer, self.ab_stage
@@ -8296,7 +8466,9 @@ class MoEDynamicKernelBackend:
                             else:
                                 sfb_buf = w4a8_sfbb + (par << Int32(9))
                                 res_buf = w4a8_res2 + (par << Int32(10))
-                            if cutlass.const_expr(self.csf_inline_scales):
+                            if cutlass.const_expr(
+                                self.csf_inline_scales or self.csf_inline_phase2
+                            ):
                                 self.csf_down_reader.expand_slots(
                                     down_sfb_rp.iterator,
                                     sfb_buf,
@@ -9956,7 +10128,10 @@ class MoEDynamicKernelBackend:
                                             Int32(lane_id),
                                             32,
                                             self.csf_down_reader
-                                            if self.csf_inline_scales
+                                            if (
+                                                self.csf_inline_scales
+                                                or self.csf_inline_phase2
+                                            )
                                             else None,
                                         )
                                     else:
@@ -9968,7 +10143,10 @@ class MoEDynamicKernelBackend:
                                             Int32(lane_id),
                                             32,
                                             self.csf_down_reader
-                                            if self.csf_inline_scales
+                                            if (
+                                                self.csf_inline_scales
+                                                or self.csf_inline_phase2
+                                            )
                                             else None,
                                         )
                                 elif cutlass.const_expr(
