@@ -17548,11 +17548,21 @@ def _run_trellismx_fast_path(
         )
     from b12x.moe._shared.kernels.trellismx_smallm import TrellisMxSmallM
 
+    if bool(binding.skip_zero_scatter):
+        raise ValueError(
+            "skip_zero_scatter=True is not supported on the TrellisMX small-M arm "
+            "because its reducer overwrites output"
+        )
     effective_event = (
         pre_phase2_event if pre_phase2_event is not None else binding.pre_phase2_event
     )
     if effective_event is not None:
         torch.cuda.current_stream(binding.a.device).wait_event(effective_event)
+    if int(binding.pre_phase2_stream or 0):
+        aux_stream = torch.cuda.ExternalStream(
+            int(binding.pre_phase2_stream), device=binding.a.device
+        )
+        torch.cuda.current_stream(binding.a.device).wait_stream(aux_stream)
     output = _trellismx_output(binding)
     TrellisMxSmallM.run(
         binding.a,
@@ -18526,6 +18536,11 @@ def b12x_moe_fp4(
                 )
             ),
         )
+        if bool(binding.skip_zero_scatter) and deterministic_output and not raw_routes:
+            raise ValueError(
+                "skip_zero_scatter=True is not supported with deterministic_output=True "
+                "on dynamic MoE because the deterministic top-k reducer overwrites output"
+            )
         resolved_pre_phase2_event = (
             pre_phase2_event
             if pre_phase2_event is not None

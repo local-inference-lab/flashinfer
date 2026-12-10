@@ -245,6 +245,8 @@ class MoEDynamicKernelSwiGLUOAI(MoEDynamicKernelBackend):
         swiglu_limit: float | None = None,
         swiglu_alpha: float | None = None,
         swiglu_beta: float | None = None,
+        split_phase_launch: int = 0,
+        skip_zero_scatter: bool = False,
     ):
         activation = SWIGLUOAI_UNINTERLEAVE
         super().__init__(
@@ -272,6 +274,8 @@ class MoEDynamicKernelSwiGLUOAI(MoEDynamicKernelBackend):
                 activation, swiglu_alpha
             ),
             swiglu_beta=normalize_swiglu_beta_for_activation(activation, swiglu_beta),
+            split_phase_launch=split_phase_launch,
+            skip_zero_scatter=skip_zero_scatter,
         )
 
 

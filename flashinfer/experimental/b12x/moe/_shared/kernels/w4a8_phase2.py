@@ -2430,7 +2430,9 @@ class W4A8MaterializedPhase2Kernel:
             and compute_m >= self.k128_bid_min_m
             and not (self.n64_repacked and self.n64_tail)
         )
-        prune_k1_sync = bool(self.p2_prune_k1_sync and use_k128_bid)
+        prune_k1_sync = bool(
+            self.p2_prune_k1_sync and use_k128_bid and preload_slices == 1
+        )
         stage = mbar_stage
         stage_phase = mbar_phase
         preload_stage = stage
@@ -2566,37 +2568,14 @@ class W4A8MaterializedPhase2Kernel:
                                     epi_wt_base + (tid << Int32(2)),
                                     get_ptr_as_int64(token_weights, phys),
                                 )
-                            if cutlass.const_expr(
-                                prune_k1_sync and preload_slices == 2
-                            ):
-                                cute.arch.cp_async_commit_group()
                     if cutlass.const_expr(prune_k1_sync):
-                        if cutlass.const_expr(preload_slices == 1):
-                            # W32.1-1C: 1 BAR.SYNC + 1 cp.async wait per K128.
-                            # k_half==0 stages next_k_half==1 (TMA-only, 0 LDGSTS);
-                            # k_half==1 stages next_k_half==0 (TMA+LDGSTS SFB) and
-                            # waits/fences/syncs once at tail of k_half==1.
-                            if cutlass.const_expr(k_half == 1):
-                                cute.arch.cp_async_commit_group()
-                            cute.arch.mbarrier_wait(
-                                mbar_base + stage, phase=stage_phase
-                            )
-                        else:
-                            # preload_slices == 2 (no_tail_barrier == False):
-                            # k_half==0 stages next_k_half==0 (SFB LDGSTS) and syncs;
-                            # k_half==1 stages next_k_half==1 (TMA-only, 0 LDGSTS)
-                            # and skips commit/wait/top-sync (tail fence+sync frees stage).
-                            if cutlass.const_expr(k_half == 0):
-                                cute.arch.cp_async_commit_group()
-                                cute.arch.cp_async_wait_group(1)
-                                cute.arch.mbarrier_wait(
-                                    mbar_base + stage, phase=stage_phase
-                                )
-                                cute.arch.sync_threads()
-                            else:
-                                cute.arch.mbarrier_wait(
-                                    mbar_base + stage, phase=stage_phase
-                                )
+                        # W32.1-1C (stages == 3, preload_slices == 1): 1 BAR.SYNC +
+                        # 1 cp.async wait per K128. k_half==0 stages next_k_half==1
+                        # (TMA-only, 0 LDGSTS); k_half==1 stages next_k_half==0
+                        # (TMA+LDGSTS SFB) and waits/fences/syncs once at tail.
+                        if cutlass.const_expr(k_half == 1):
+                            cute.arch.cp_async_commit_group()
+                        cute.arch.mbarrier_wait(mbar_base + stage, phase=stage_phase)
                     else:
                         cute.arch.cp_async_commit_group()
                         cute.arch.cp_async_wait_group(preload_slices)
@@ -3000,9 +2979,7 @@ class W4A8MaterializedPhase2Kernel:
                                     fragment[2] = d2
                                     fragment[3] = d3
 
-                    if cutlass.const_expr(
-                        prune_k1_sync and preload_slices == 1 and k_half == 1
-                    ):
+                    if cutlass.const_expr(prune_k1_sync and k_half == 1):
                         # Formal #200 TMA WAR fence + publish SFB[next] / epi_meta once per K128.
                         cute.arch.cp_async_wait_group(0)
                         cute.arch.fence_view_async_shared()
@@ -3488,7 +3465,7 @@ class W4A8MaterializedPhase2Kernel:
 
         # Drain any in-flight copies and synchronize before aliasing smem_base
         # for the coalesced BF16x2 scatter-add epilogue.
-        if cutlass.const_expr(not (prune_k1_sync and preload_slices == 1)):
+        if cutlass.const_expr(not prune_k1_sync):
             cute.arch.cp_async_wait_group(0)
             cute.arch.sync_threads()
 

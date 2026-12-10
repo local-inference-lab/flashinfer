@@ -2461,8 +2461,13 @@ class _TrellisMxP8State:
         _validate_trellismx_binding(binding, top_k=contract.top_k)
         return binding
 
-    def run(self, binding):
-        return binding.run()
+    def run(self, binding, *, pre_phase2_event: torch.cuda.Event | None = None):
+        return binding.run(pre_phase2_event=pre_phase2_event)
+
+    def uses_asym_csf_phase2(self, **kwargs) -> bool:
+        if not 0 < int(kwargs.get("num_tokens", 0)) <= self.max_tokens:
+            raise ValueError("token count exceeds prepared MoE capacity")
+        return False
 
     def uses_expanded_nvfp4_scales(self, **kwargs) -> bool:
         if not 0 < int(kwargs.get("num_tokens", 0)) <= self.max_tokens:
@@ -2491,8 +2496,8 @@ class _TrellisMxP8CapacityState:
             raise TypeError("fused MoE binding requires a rank-two activation tensor")
         return self.for_tokens(activations.shape[0]).bind(**kwargs)
 
-    def run(self, binding):
-        return binding.run()
+    def run(self, binding, *, pre_phase2_event: torch.cuda.Event | None = None):
+        return binding.run(pre_phase2_event=pre_phase2_event)
 
 
 def _direct_tokens(spec: P8ProgramSpec) -> int:

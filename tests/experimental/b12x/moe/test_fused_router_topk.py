@@ -84,7 +84,6 @@ def test_fused_router_topk_ds41_parity(rows: int, score_func: str) -> None:
         renormalize=True,
         has_correction_bias=True,
         bias_dtype=torch.float32,
-        write_logits=True,
         use_pdl=True,
     )
     load_programs(runner)
@@ -169,7 +168,6 @@ def test_fused_router_topk_image_bias_and_valid_tokens(
         has_image_bias=True,
         has_valid_tokens=True,
         bias_dtype=bias_dtype,
-        write_logits=True,
         use_pdl=True,
     )
     load_programs(runner)
@@ -251,7 +249,6 @@ def test_fused_router_topk_ties_and_nan_handling() -> None:
         score_func="sigmoid",
         renormalize=True,
         has_correction_bias=False,
-        write_logits=True,
         use_pdl=True,
     )
     load_programs(runner)
@@ -310,7 +307,6 @@ def test_fused_router_topk_cuda_graph_100x_replay() -> None:
         renormalize=True,
         has_correction_bias=True,
         bias_dtype=torch.float32,
-        write_logits=True,
         use_pdl=True,
     )
     load_programs(runner)
@@ -391,7 +387,6 @@ def test_fused_router_topk_sass_prefetch_before_acqbulk_and_zero_spill() -> None
         renormalize=True,
         has_correction_bias=True,
         bias_dtype=torch.float32,
-        write_logits=True,
         use_pdl=True,
     )
     load_programs(runner)
@@ -537,6 +532,20 @@ def test_fused_router_topk_run_validates_optional_tensors_dtypes_and_alignment()
     with pytest.raises(ValueError, match="16-byte alignment"):
         runner(x_buf[1:].view(rows, 5120), w, partials, counter, tl, ti, tw, **common)
 
+    # 4B-aligned but non-16B-aligned router_logits must be rejected when vec4_e is active (E=384)
+    rl_buf = torch.empty((rows * 384 + 1,), dtype=torch.float32, device=device)
+    with pytest.raises(ValueError, match="16-byte alignment"):
+        runner(
+            x,
+            w,
+            partials,
+            counter,
+            tl,
+            ti,
+            tw,
+            **{**common, "router_logits": rl_buf[1:].view(rows, 384)},
+        )
+
     # Valid run with all-0 valid_tokens (all rows invalid/empty -> softmax guard yields no NaN)
     vt_zero = torch.tensor([0], dtype=torch.int32, device=device)
     runner(
@@ -544,3 +553,23 @@ def test_fused_router_topk_run_validates_optional_tensors_dtypes_and_alignment()
     )
     torch.cuda.synchronize(device)
     assert not torch.isnan(tw).any()
+
+    # split_k=1 never accesses partials_gmem, so an empty 16B-aligned partials tensor is accepted.
+    runner_sk1 = fused_moe.compile_fused_router_topk(
+        device.index,
+        5120,
+        384,
+        6,
+        max_rows=4,
+        split_k=1,
+        score_func="sigmoid",
+        renormalize=True,
+        has_correction_bias=False,
+        has_image_bias=False,
+        has_valid_tokens=False,
+        use_pdl=False,
+    )
+    empty_partials = torch.empty((0,), dtype=torch.float32, device=device)
+    runner_sk1(x, w, empty_partials, counter, tl, ti, tw, router_logits=rl)
+    torch.cuda.synchronize(device)
+    assert torch.isfinite(rl).all() and torch.isfinite(tw).all()

@@ -295,3 +295,95 @@ def test_pre_phase2_event_registry_and_token_outer_proxy_guards(monkeypatch):
     out = api.run(binding=tok_binding)
     assert out is tok_binding.output
     assert captured["args"][-4:] == (False, 0, 0, False)
+
+
+def test_round2_contract_parity_and_guards():
+    """Verify Round-2 contract parity across P8, token-outer, dynamic activations, and FusedRouterTopK."""
+    import inspect
+    from types import MappingProxyType
+    import torch
+
+    from b12x.moe import _fused_router_topk
+    from b12x.moe._shared.kernels.geglu import MoEDynamicKernelGeglu
+    from b12x.moe._shared.kernels.relu2 import MoEDynamicKernelRelu2
+    from b12x.moe._shared.kernels.silu import MoEDynamicKernelSwiGLUOAI
+    from b12x.moe._shared.p8.p8_native_kernel import P8NativeTPMoE
+    from b12x.moe.fused_moe._token_outer import (
+        State as _TokenOuterState,
+        TokenOuterBinding,
+    )
+    from b12x.moe.fused_moe.trellismx_p8 import (
+        _TrellisMxP8CapacityState,
+        _TrellisMxP8State,
+    )
+
+    # 1. Dead write_logits parameter removed from FusedRouterTopK.
+    assert (
+        "write_logits"
+        not in inspect.signature(
+            _fused_router_topk.FusedRouterTopKKernel.__init__
+        ).parameters
+    )
+    assert (
+        "write_logits"
+        not in inspect.signature(
+            _fused_router_topk.compile_fused_router_topk
+        ).parameters
+    )
+
+    # 2. All non-SiLU/SiTU dynamic activation subclasses accept skip_zero_scatter & split_phase_launch.
+    for cls in (
+        MoEDynamicKernelGeglu,
+        MoEDynamicKernelRelu2,
+        MoEDynamicKernelSwiGLUOAI,
+    ):
+        params = inspect.signature(cls.__init__).parameters
+        assert "skip_zero_scatter" in params, cls.__name__
+        assert "split_phase_launch" in params, cls.__name__
+
+    # 3. P8 & token-outer states forward pre_phase2_event and expose uses_asym_csf_phase2 -> False.
+    seen = []
+
+    class _FakeBinding:
+        def run(self, *, pre_phase2_event=None):
+            seen.append(pre_phase2_event)
+            return "ok"
+
+    ev = object()
+    p8_state = object.__new__(_TrellisMxP8State)
+    object.__setattr__(p8_state, "max_tokens", 16)
+    assert p8_state.uses_asym_csf_phase2(num_tokens=4) is False
+    with pytest.raises(ValueError, match="capacity"):
+        p8_state.uses_asym_csf_phase2(num_tokens=32)
+    assert p8_state.run(_FakeBinding(), pre_phase2_event=ev) == "ok"
+
+    p8_cap = _TrellisMxP8CapacityState(variants=MappingProxyType({16: p8_state}))
+    assert p8_cap.run(_FakeBinding(), pre_phase2_event=ev) == "ok"
+
+    tok_state = object.__new__(_TokenOuterState)
+    assert tok_state.uses_asym_csf_phase2(num_tokens=4) is False
+    assert tok_state.run(_FakeBinding(), pre_phase2_event=ev) == "ok"
+    assert "pre_phase2_event" in inspect.signature(TokenOuterBinding.run).parameters
+    assert seen == [ev, ev, ev]
+
+    # 4. P8 rejects skip_zero_scatter=True when deterministic_output=True and full_coupled=False.
+    fake_p8 = object.__new__(P8NativeTPMoE)
+    fake_p8.device = torch.device("cpu")
+    fake_p8.topk = 2
+    fake_p8.hidden = 16
+    fake_p8.full_coupled = False
+    fake_p8.deterministic_output = True
+    x = torch.zeros((1, 16), dtype=torch.bfloat16)
+    w = torch.zeros((1, 2), dtype=torch.float32)
+    ids = torch.zeros((1, 2), dtype=torch.int32)
+    out_t = torch.zeros((1, 16), dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match="skip_zero_scatter"):
+        P8NativeTPMoE.__call__(
+            fake_p8,
+            x,
+            w,
+            ids,
+            out=out_t,
+            scratch=torch.zeros((64,), dtype=torch.uint8),
+            skip_zero_scatter=True,
+        )

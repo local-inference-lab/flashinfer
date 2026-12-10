@@ -448,3 +448,79 @@ def test_p8_wave2_reserve_sms_and_skip_zero_scatter_all_paths(tokens: int) -> No
     max_diff = float((out_accum.float() - ref_accum.float()).abs().max().item())
     assert max_diff <= 0.0625, f"tokens={tokens}: max_diff={max_diff}"
     assert float((out_accum.float() - out_r0.float()).abs().mean().item()) > 0.1
+
+
+@pytest.mark.parametrize("tokens", [4, 32])
+def test_p8_run_routed_fc1_fc2_prepacked_preserves_input_when_clear_runs(
+    tokens: int,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """run_routed_fc1_fc2(prepacked_input=True, x=None) keeps skip_input_prep even when skip_all_clear=False."""
+    dev = _require_sm120()
+    experts, hidden, intermediate, topk = 64, 5120, 256, 6
+    tensors, metadata = _synthetic_per_expert_v2_dense_sidecar(
+        experts=experts, hidden=hidden, intermediate=intermediate
+    )
+    # debug_capture=True (for M=32) and rp2_skip_input_clear=False (for M=4) both force
+    # skip_all_clear=False; mode_flags must still carry bit 2 so packed_a/scale_flat are preserved.
+    opts = P8RuntimeOptions(
+        compact_scale_storage=True,
+        compact_input_storage=True,
+        rp2_direct_max_tokens=16,
+        rp2_skip_input_clear=False,
+        debug_capture=True,
+    )
+    rt = P8NativeTPMoE(
+        P8TensorSource(tensors, metadata),
+        device=dev,
+        tp_rank=0,
+        world_size=2,
+        layer=0,
+        topk=topk,
+        hidden=hidden,
+        intermediate=intermediate,
+        options=opts,
+    )
+    rt.install_compiled_programs(
+        compile_p8_programs(rt.program_spec, tokens, 0), tokens
+    )
+    (spec,) = rt.scratch_specs(dev, tokens)
+    scratch = torch.zeros((spec.nbytes,), dtype=torch.uint8, device=dev)
+
+    torch.manual_seed(900 + tokens)
+    x = torch.randn(tokens, hidden, device=dev, dtype=torch.bfloat16) * 0.25
+    topk_ids = torch.stack(
+        [torch.randperm(experts, device=dev)[:topk] for _ in range(tokens)], dim=0
+    ).to(torch.int32)
+    topk_w = torch.softmax(
+        torch.randn(tokens, topk, device=dev, dtype=torch.float32), dim=-1
+    )
+
+    # First run full P8 to populate packed_a, scale_flat, and reference route_output.
+    out_ref = torch.empty(tokens, hidden, device=dev, dtype=torch.bfloat16)
+    rt(x, topk_w, topk_ids, out=out_ref, scratch=scratch)
+    torch.cuda.synchronize(dev)
+
+    views = rt.scratch_views(tokens, scratch)
+    assert views["supports_prepacked_input"] is True
+    packed_ref = views["packed_a"].clone()
+    scale_ref = views["scale_flat"].clone()
+    route_ref = views["route_output"].clone()
+
+    # Overwrite route_output with NaN to ensure run_routed_fc1_fc2 recomputes it from prepacked_a.
+    views["route_output"].fill_(float("nan"))
+    route_out, _ = rt.run_routed_fc1_fc2(
+        topk_w, topk_ids, scratch=scratch, x=None, prepacked_input=True
+    )
+    torch.cuda.synchronize(dev)
+
+    assert torch.equal(views["packed_a"], packed_ref)
+    assert torch.equal(views["scale_flat"], scale_ref)
+    assert torch.equal(route_out, route_ref)
+
+    # Unsupported arm must fail closed with RuntimeError instead of launching without skip_input_prep.
+    monkeypatch.setattr(rt, "_arm_capabilities", lambda **_kw: (False, False, False))
+    with pytest.raises(RuntimeError, match="prepacked_input=True"):
+        rt.run_routed_fc1_fc2(
+            topk_w, topk_ids, scratch=scratch, x=None, prepacked_input=True
+        )

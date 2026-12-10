@@ -405,7 +405,6 @@ class FusedRouterTopKKernel:
         has_image_bias: bool = False,
         has_valid_tokens: bool = False,
         bias_is_bf16: bool = False,
-        write_logits: bool = True,
         use_pdl: bool = True,
     ):
         self.hidden = int(hidden)
@@ -452,7 +451,6 @@ class FusedRouterTopKKernel:
         self.has_image_bias = bool(has_image_bias)
         self.has_valid_tokens = bool(has_valid_tokens)
         self.bias_is_bf16 = bool(bias_is_bf16)
-        self.write_logits = bool(write_logits)
         self.use_pdl = bool(use_pdl)
 
     def _shared_storage_cls(self):
@@ -827,7 +825,7 @@ class FusedRouterTopKKernel:
                     # When experts is a multiple of 4 (e.g. 384), load 4 contiguous experts/lane
                     # via 128-bit ld.global.cg.v4.f32 (3 loads instead of 12 for E=384!).
                     row_logit_base = Int64(row) * Int64(self.experts)
-                    row_max = Float32(-1e38)
+                    row_max = Float32(-Float32.inf)
                     vec4_e = (self.experts % 4 == 0) and (
                         self.experts_per_lane % 4 == 0
                     )
@@ -835,10 +833,10 @@ class FusedRouterTopKKernel:
                         v4_iters = self.experts_per_lane // 4
                         for vi in cutlass.range_constexpr(v4_iters):
                             e_base = (Int32(vi * _LANES) + lane) * Int32(4)
-                            v0 = Float32(-1e38)
-                            v1 = Float32(-1e38)
-                            v2 = Float32(-1e38)
-                            v3 = Float32(-1e38)
+                            v0 = Float32(-Float32.inf)
+                            v1 = Float32(-Float32.inf)
+                            v2 = Float32(-Float32.inf)
+                            v3 = Float32(-Float32.inf)
                             if e_base < Int32(self.experts):
                                 v0, v1, v2, v3 = _ld_global_cg_v4_f32(
                                     logits_base
@@ -855,7 +853,7 @@ class FusedRouterTopKKernel:
                     else:
                         for ei in cutlass.range_constexpr(self.experts_per_lane):
                             e_idx = Int32(ei * _LANES) + lane
-                            val = Float32(-1e38)
+                            val = Float32(-Float32.inf)
                             if e_idx < Int32(self.experts):
                                 val = ld_global_cg_f32(
                                     logits_base
@@ -884,6 +882,10 @@ class FusedRouterTopKKernel:
                         self.has_correction_bias or self.has_image_bias
                     ):
                         row_max = _warp_reduce_max_f32(row_max)
+                        finite_max = (row_max > Float32(-Float32.inf)) and (
+                            row_max < Float32(Float32.inf)
+                        )
+                        safe_max = row_max if finite_max else Float32(0.0)
                         exp_sum = Float32(0.0)
                         for ei in cutlass.range_constexpr(self.experts_per_lane):
                             if cutlass.const_expr(vec4_e):
@@ -893,14 +895,18 @@ class FusedRouterTopKKernel:
                             else:
                                 e_idx = Int32(ei * _LANES) + lane
                             ev = Float32(0.0)
-                            if e_idx < Int32(self.experts):
+                            if e_idx < Int32(self.experts) and finite_max:
                                 ev = cute.math.exp(
-                                    logits_reg[ei] - row_max, fastmath=True
+                                    logits_reg[ei] - safe_max, fastmath=True
                                 )
                             scores_reg[ei] = ev
                             exp_sum = exp_sum + ev
                         exp_sum = _warp_reduce_sum_f32(exp_sum)
-                        inv_exp_sum = Float32(1.0) / exp_sum
+                        inv_exp_sum = (
+                            Float32(1.0) / exp_sum
+                            if (exp_sum > Float32(0.0))
+                            else Float32(0.0)
+                        )
                         for ei in cutlass.range_constexpr(self.experts_per_lane):
                             scores_reg[ei] = scores_reg[ei] * inv_exp_sum
                     else:
@@ -1080,7 +1086,6 @@ def compile_fused_router_topk(
     has_image_bias: bool = False,
     has_valid_tokens: bool = False,
     bias_dtype: torch.dtype = torch.float32,
-    write_logits: bool = True,
     use_pdl: bool = True,
 ):
     """Compile and cache a single-launch SM120 ``FusedRouterTopKKernel`` runner."""
@@ -1112,15 +1117,15 @@ def compile_fused_router_topk(
         has_image_bias=has_image_bias,
         has_valid_tokens=has_valid_tokens,
         bias_is_bf16=bias_is_bf16,
-        write_logits=write_logits,
         use_pdl=use_pdl,
     )
+    logits_align = 16 if (experts % 4 == 0 and kernel.experts_per_lane % 4 == 0) else 4
     fake = (
         make_ptr(BFloat16, 16, cute.AddressSpace.gmem, assumed_align=16),
         make_ptr(BFloat16, 16, cute.AddressSpace.gmem, assumed_align=16),
         make_ptr(Float32, 16, cute.AddressSpace.gmem, assumed_align=16),
         make_ptr(Int32, 16, cute.AddressSpace.gmem, assumed_align=4),
-        make_ptr(Float32, 16, cute.AddressSpace.gmem, assumed_align=4),
+        make_ptr(Float32, 16, cute.AddressSpace.gmem, assumed_align=logits_align),
         make_ptr(Float32, 16, cute.AddressSpace.gmem, assumed_align=4),
         make_ptr(Int32, 16, cute.AddressSpace.gmem, assumed_align=4),
         make_ptr(Float32, 16, cute.AddressSpace.gmem, assumed_align=4),
@@ -1143,7 +1148,6 @@ def compile_fused_router_topk(
         bool(has_image_bias),
         bool(has_valid_tokens),
         "bf16" if bias_is_bf16 else "fp32",
-        bool(write_logits),
         bool(use_pdl),
     )
     with torch.cuda.device(ordinal):
@@ -1151,7 +1155,7 @@ def compile_fused_router_topk(
             kernel,
             *fake,
             current_cuda_stream(),
-            compile_spec=KernelCompileSpec.from_key("moe.fused_router_topk", 6, key),
+            compile_spec=KernelCompileSpec.from_key("moe.fused_router_topk", 7, key),
         )
 
     def _validate_tensor(
@@ -1211,7 +1215,9 @@ def compile_fused_router_topk(
         _validate_tensor(
             weight, "weight", (torch.bfloat16,), align=16, min_numel=experts * hidden
         )
-        min_partials = kernel.n_blocks * eff_split_k * rows * 16
+        min_partials = (
+            kernel.n_blocks * eff_split_k * rows * 16 if eff_split_k > 1 else 0
+        )
         _validate_tensor(
             partials, "partials", (torch.float32,), align=16, min_numel=min_partials
         )
@@ -1229,7 +1235,7 @@ def compile_fused_router_topk(
             router_logits,
             "router_logits",
             (torch.float32,),
-            align=4,
+            align=logits_align,
             min_numel=rows * experts,
         )
         _validate_tensor(
@@ -1336,7 +1342,10 @@ def compile_fused_router_topk(
                     assumed_align=4,
                 ),
                 make_ptr(
-                    Float32, rl_t.data_ptr(), cute.AddressSpace.gmem, assumed_align=4
+                    Float32,
+                    rl_t.data_ptr(),
+                    cute.AddressSpace.gmem,
+                    assumed_align=logits_align,
                 ),
                 make_ptr(
                     Float32,

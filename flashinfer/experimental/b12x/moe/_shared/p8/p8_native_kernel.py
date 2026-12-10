@@ -1507,23 +1507,14 @@ class P8NativeTPMoE:
             ),
         )
 
-    def scratch_views(
+    def _arm_capabilities(
         self,
-        tokens: int,
-        scratch: torch.Tensor,
-        config: P8LaunchConfig | None = None,
-    ) -> dict[str, object]:
-        """Expose arena views and active input/route contract for Wave 3 persistent-layer fusion."""
-        m = int(tokens)
-        spec = self.launch_spec(config)
-        materialized, small_m = _select_arm(spec, m)
-        arm = self._compile(spec, materialized, small_m=small_m, expected_m=m)
-        tile_m = arm.tile_m
-        layout = p8_scratch_layout_for(spec, m)
-        arena = self._workspace(scratch, layout)
-        packed_a = layout.view(arena, "packed_a")
-        scale_flat = layout.view(arena, "scale_flat")
-        route_output = layout.view(arena, ROUTE_OUTPUT)
+        *,
+        small_m: bool,
+        materialized: bool,
+        tile_m: int,
+    ) -> tuple[bool, bool, bool]:
+        """Return ``(is_rp2, is_m16_1plane, is_m64_prefill)`` for an arm."""
         is_rp2 = bool(
             small_m
             and self.full_coupled
@@ -1553,6 +1544,28 @@ class P8NativeTPMoE:
             and self.deterministic_output
             and not self.p8_down_remainder
             and self.compact_input_storage
+        )
+        return is_rp2, is_m16_1plane, is_m64_prefill
+
+    def scratch_views(
+        self,
+        tokens: int,
+        scratch: torch.Tensor,
+        config: P8LaunchConfig | None = None,
+    ) -> dict[str, object]:
+        """Expose arena views and active input/route contract for Wave 3 persistent-layer fusion."""
+        m = int(tokens)
+        spec = self.launch_spec(config)
+        materialized, small_m = _select_arm(spec, m)
+        arm = self._compile(spec, materialized, small_m=small_m, expected_m=m)
+        tile_m = arm.tile_m
+        layout = p8_scratch_layout_for(spec, m)
+        arena = self._workspace(scratch, layout)
+        packed_a = layout.view(arena, "packed_a")
+        scale_flat = layout.view(arena, "scale_flat")
+        route_output = layout.view(arena, ROUTE_OUTPUT)
+        is_rp2, is_m16_1plane, is_m64_prefill = self._arm_capabilities(
+            small_m=small_m, materialized=materialized, tile_m=tile_m
         )
         gate_up_suh = self.scale_component_packed[: self.hidden]
         svh_off = self.hidden + 3 * self.experts * self.intermediate
@@ -1618,6 +1631,15 @@ class P8NativeTPMoE:
         kernel_output = buffers[ROUTE_OUTPUT]
         if m == 0:
             return kernel_output, bool(arm.fp16_route_output)
+        is_rp2, is_m16_1plane, is_m64_prefill = self._arm_capabilities(
+            small_m=small_m, materialized=materialized, tile_m=tile_m
+        )
+        supports_prepacked = bool(is_rp2 or is_m16_1plane or is_m64_prefill)
+        if prepacked_input and not supports_prepacked:
+            raise RuntimeError(
+                "run_routed_fc1_fc2(prepacked_input=True) is not supported for this arm "
+                f"(small_m={small_m}, materialized={materialized}, tile_m={tile_m})"
+            )
         if not prepacked_input:
             if (
                 x is None
@@ -1630,40 +1652,9 @@ class P8NativeTPMoE:
                 raise RuntimeError(
                     "run_routed_fc1_fc2(prepacked_input=False) requires contiguous 16B-aligned BF16 x"
                 )
-        direct_rp2_clear_skip = bool(
-            self.rp2_skip_input_clear
-            and small_m
-            and self.full_coupled
-            and self.p8_input_rowpack
-            and self.fc1_broadcast_a
-        )
         skip_all_clear = bool(
-            (direct_rp2_clear_skip and self.per_expert_rates and tile_m == 16)
-            or (
-                not small_m
-                and materialized
-                and not self.debug_capture
-                and (
-                    (
-                        tile_m == 32
-                        and supports_grouped_m16_1plane(
-                            full_coupled=self.full_coupled,
-                            deterministic_output=self.deterministic_output,
-                            p8_down_remainder=self.p8_down_remainder,
-                            per_expert_rates=self.per_expert_rates,
-                            intermediate=self.intermediate,
-                        )
-                    )
-                    or (
-                        tile_m == 64
-                        and self.full_coupled
-                        and self.per_expert_rates
-                        and self.deterministic_output
-                        and not self.p8_down_remainder
-                        and self.compact_input_storage
-                    )
-                )
-            )
+            (self.rp2_skip_input_clear and is_rp2)
+            or (not self.debug_capture and (is_m16_1plane or is_m64_prefill))
         )
         if not skip_all_clear:
             clear_start = layout.region(INTERMEDIATE).offset if prepacked_input else 0
@@ -1677,30 +1668,7 @@ class P8NativeTPMoE:
             available_sms=get_visible_sm_count(self.device),
         )
         config_mac = 0 if config is None else config.mac
-        noncoop_grouped = bool(
-            not small_m
-            and materialized
-            and (
-                (
-                    tile_m == 32
-                    and supports_grouped_m16_1plane(
-                        full_coupled=self.full_coupled,
-                        deterministic_output=self.deterministic_output,
-                        p8_down_remainder=self.p8_down_remainder,
-                        per_expert_rates=self.per_expert_rates,
-                        intermediate=self.intermediate,
-                    )
-                )
-                or (
-                    tile_m == 64
-                    and self.full_coupled
-                    and self.per_expert_rates
-                    and self.deterministic_output
-                    and not self.p8_down_remainder
-                    and self.compact_input_storage
-                )
-            )
-        )
+        noncoop_grouped = bool(is_m16_1plane or is_m64_prefill)
         if noncoop_grouped and self.mac_override is None and not config_mac:
             launch_mac = effective_sms
         else:
@@ -1713,7 +1681,7 @@ class P8NativeTPMoE:
                 max_clusters=effective_sms,
             )
         # Bit 1 (2): skip internal FP16 reducer; Bit 2 (4): skip redundant input prep.
-        mode_flags = 2 | (4 if (prepacked_input and skip_all_clear) else 0)
+        mode_flags = 2 | (4 if prepacked_input else 0)
         x_in = packed_a if x is None else x
         flat_ids = topk_ids.reshape(-1)
         flat_weights = topk_weights.reshape(-1)
@@ -1965,6 +1933,11 @@ class P8NativeTPMoE:
                 "a full-coupled P8 runtime without its deterministic reducer "
                 "has no BF16 output stage"
             )
+        if skip_zero_scatter and self.deterministic_output and not self.full_coupled:
+            raise ValueError(
+                "skip_zero_scatter=True with deterministic_output=True requires "
+                "a full-coupled P8 accumulating reducer"
+            )
         if m == 0:
             return out
         if self.prefill_chunk_tokens and m > self.prefill_chunk_tokens:
@@ -2027,6 +2000,9 @@ class P8NativeTPMoE:
         # The region is declared last, so the clear is the prefix before it
         # plus any alignment padding after it (none at the serving geometry);
         # that padding lies outside every region and no kernel addresses it.
+        is_rp2, is_m16_1plane, is_m64_prefill = self._arm_capabilities(
+            small_m=small_m, materialized=materialized, tile_m=tile_m
+        )
         direct_rp2_clear_skip = bool(
             self.rp2_skip_input_clear
             and small_m
@@ -2035,32 +2011,8 @@ class P8NativeTPMoE:
             and self.fc1_broadcast_a
         )
         skip_all_clear = bool(
-            (direct_rp2_clear_skip and self.per_expert_rates and tile_m == 16)
-            or (
-                not small_m
-                and materialized
-                and not self.debug_capture
-                and (
-                    (
-                        tile_m == 32
-                        and supports_grouped_m16_1plane(
-                            full_coupled=self.full_coupled,
-                            deterministic_output=self.deterministic_output,
-                            p8_down_remainder=self.p8_down_remainder,
-                            per_expert_rates=self.per_expert_rates,
-                            intermediate=self.intermediate,
-                        )
-                    )
-                    or (
-                        tile_m == 64
-                        and self.full_coupled
-                        and self.per_expert_rates
-                        and self.deterministic_output
-                        and not self.p8_down_remainder
-                        and self.compact_input_storage
-                    )
-                )
-            )
+            (self.rp2_skip_input_clear and is_rp2)
+            or (not self.debug_capture and (is_m16_1plane or is_m64_prefill))
         )
         if not skip_all_clear:
             if (
@@ -2114,30 +2066,7 @@ class P8NativeTPMoE:
             available_sms=get_visible_sm_count(self.device),
         )
         config_mac = 0 if config is None else config.mac
-        noncoop_grouped = bool(
-            not small_m
-            and materialized
-            and (
-                (
-                    tile_m == 32
-                    and supports_grouped_m16_1plane(
-                        full_coupled=self.full_coupled,
-                        deterministic_output=self.deterministic_output,
-                        p8_down_remainder=self.p8_down_remainder,
-                        per_expert_rates=self.per_expert_rates,
-                        intermediate=self.intermediate,
-                    )
-                )
-                or (
-                    tile_m == 64
-                    and self.full_coupled
-                    and self.per_expert_rates
-                    and self.deterministic_output
-                    and not self.p8_down_remainder
-                    and self.compact_input_storage
-                )
-            )
-        )
+        noncoop_grouped = bool(is_m16_1plane or is_m64_prefill)
         if noncoop_grouped and self.mac_override is None and not config_mac:
             launch_mac = effective_sms
         else:
