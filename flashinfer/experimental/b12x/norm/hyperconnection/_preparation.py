@@ -118,11 +118,18 @@ def _compile_hyperconnection(query_payload, config_payload, ordinal):
         )
     if role == "combine_norm":
         packed = hidden % native._PackedCombineNorm._PACK_ELEMENTS == 0
-        cls = native._PackedCombineNorm if packed else native._CombineNorm
+        use_fused4 = packed and int(streams) == 4 and int(query.max_tokens) >= 64
+        cls = (
+            native._Fused4StreamPackedCombineNorm
+            if use_fused4
+            else (native._PackedCombineNorm if packed else native._CombineNorm)
+        )
         weight_dtype = getattr(torch, query.weight_dtype)
         return native._compile(
             (
-                "combine_norm_packed" if packed else "combine_norm",
+                "combine_norm_fused4"
+                if use_fused4
+                else ("combine_norm_packed" if packed else "combine_norm"),
                 streams,
                 hidden,
                 str(weight_dtype),
@@ -159,6 +166,39 @@ def _compile_hyperconnection(query_payload, config_payload, ordinal):
             has_eps=True,
             runtime_ints=1,
             pointer_dtypes=(
+                torch.bfloat16,
+                torch.bfloat16,
+                torch.float32,
+                torch.bool if query.token_mask else torch.bfloat16,
+                torch.bfloat16,
+            ),
+        )
+    if role == "engram_mix_blocks4":
+        block_out = ((streams + 1) * hidden) // 4
+        vectorized = (
+            hidden % native._EngramMixBlocks4._PACK_ELEMENTS == 0
+            and block_out % native._EngramMixBlocks4._PACK_ELEMENTS == 0
+        )
+        return native._compile(
+            (
+                "engram_mix_blocks4",
+                streams,
+                hidden,
+                block_out,
+                query.token_mask,
+                vectorized,
+            ),
+            native._EngramMixBlocks4(
+                streams, hidden, block_out, query.token_mask, vectorized=vectorized
+            ),
+            8,
+            device,
+            has_eps=True,
+            runtime_ints=1,
+            pointer_dtypes=(
+                torch.bfloat16,
+                torch.bfloat16,
+                torch.bfloat16,
                 torch.bfloat16,
                 torch.bfloat16,
                 torch.float32,
@@ -246,11 +286,16 @@ def _launcher(query, config, compiled):
                 tensors[0].shape[0] * query.streams,
                 tensors[0].stride(0),
             )
-        elif role == "engram_mix":
+        elif role in ("engram_mix", "engram_mix_blocks4"):
             runtime = lambda tensors: (tensors[0].shape[0],)
         else:
             runtime = lambda tensors: (tensors[-1].numel(),)
-        has_eps = role in ("grouped_rmsnorm", "engram_mix", "combine_norm")
+        has_eps = role in (
+            "grouped_rmsnorm",
+            "engram_mix",
+            "engram_mix_blocks4",
+            "combine_norm",
+        )
 
         def invoke(*tensors, eps=None):
             args = [native._pointer(tensor) for tensor in tensors]
@@ -349,3 +394,119 @@ def plan_hyperconnection(caps, *, invocation=FrozenMapping(), override=None):
         _memory_requirements=lambda config, device: MemoryRequirements(),
         _materialize=partial(_materialize, caps, query),
     )
+
+
+@program_cache(scope="preparation")
+def compile_fused_post_engram_mix_blocks4(
+    hidden_size: int,
+    has_mask: bool,
+    ordinal: int,
+    *,
+    streams: int = 4,
+    vectorized: bool = True,
+):
+    """Compile prefill-only ``_FusedPostEngramMixBlocks4`` without allocating tensor storage."""
+    from . import _cute as native
+
+    device = torch.device("cuda", int(ordinal))
+    return native.compile_fused_post_engram_mix_blocks4(
+        int(hidden_size),
+        bool(has_mask),
+        device,
+        streams=int(streams),
+        vectorized=bool(vectorized),
+    )
+
+
+def fused_post_engram_mix_blocks4_compile_job(
+    hidden_size: int,
+    has_mask: bool,
+    *,
+    streams: int = 4,
+    vectorized: bool = True,
+) -> CompileJob:
+    """Return a ``CompileJob`` for prefill-only ``_FusedPostEngramMixBlocks4``."""
+    return CompileJob.create(
+        "b12x.norm.hyperconnection._preparation:compile_fused_post_engram_mix_blocks4",
+        int(hidden_size),
+        bool(has_mask),
+        CompileJob.DEVICE_ORDINAL,
+        streams=int(streams),
+        vectorized=bool(vectorized),
+    )
+
+
+def prepare_fused_post_engram_mix_blocks4(
+    hidden_size: int,
+    has_mask: bool,
+    device: torch.device,
+    *,
+    eps: float,
+    streams: int = 4,
+    vectorized: bool = True,
+):
+    """Prepare a prefill-only compiled launcher for ``_FusedPostEngramMixBlocks4``.
+
+    Returns a callable ``invoke(x, prev_res, prev_post, prev_comb, b0, b1, b2, b3,
+    norm_weights, token_mask, output)`` with attached ``__b12x_programs__`` that
+    replays directly through ``run_compiled`` (CUDA graph & ``torch.compile`` safe).
+    """
+    from . import _cute as native
+
+    dev = torch.device(device)
+    ordinal = 0 if dev.index is None else int(dev.index)
+    compiled = compile_fused_post_engram_mix_blocks4(
+        int(hidden_size),
+        bool(has_mask),
+        ordinal,
+        streams=int(streams),
+        vectorized=bool(vectorized),
+    )
+    eps_f = float(eps)
+    expect_mask = bool(has_mask)
+
+    def invoke(
+        x: torch.Tensor,
+        prev_res: torch.Tensor,
+        prev_post: torch.Tensor,
+        prev_comb: torch.Tensor,
+        b0: torch.Tensor,
+        b1: torch.Tensor,
+        b2: torch.Tensor,
+        b3: torch.Tensor,
+        norm_weights: torch.Tensor,
+        token_mask: torch.Tensor | None,
+        output: torch.Tensor,
+    ) -> torch.Tensor:
+        if expect_mask and token_mask is None:
+            raise ValueError(
+                "prepared fused_post_engram_mix_blocks4 requires token_mask when prepared with has_mask=True"
+            )
+        if not expect_mask and token_mask is not None:
+            raise ValueError(
+                "prepared fused_post_engram_mix_blocks4 received token_mask when prepared with has_mask=False"
+            )
+        rows = int(x.shape[0])
+        if rows == 0:
+            return output
+        mask_arg = x if token_mask is None else token_mask
+        args = (
+            native._pointer(x),
+            native._pointer(prev_res),
+            native._pointer(prev_post),
+            native._pointer(prev_comb),
+            native._pointer(b0),
+            native._pointer(b1),
+            native._pointer(b2),
+            native._pointer(b3),
+            native._pointer(norm_weights),
+            native._pointer(mask_arg),
+            native._pointer(output),
+            eps_f,
+            rows,
+            current_cuda_stream(),
+        )
+        run_compiled(compiled, args)
+        return output
+
+    return attach_programs(invoke, compiled)

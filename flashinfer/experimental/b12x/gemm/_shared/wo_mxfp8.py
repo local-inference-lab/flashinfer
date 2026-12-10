@@ -26,20 +26,137 @@ from b12x._lib.compile_plan import attach_programs
 from b12x._lib.program_cache import register_program_cache
 
 from ..._lib.scratch_layout import (
-    layout_wo_projection as _layout_wo_projection,
-)
-from ..._lib.scratch_layout import (
+    SCRATCH_ALIGN_BYTES,
+    WO_MXFP8_SCALE_VEC_SIZE,
+    WOProjectionArenaLayout,
+    align_up as _align_up,
+    check_wo_mxfp8_k as _check_wo_mxfp8_k_layout,
+    dtype_nbytes as _dtype_nbytes,
     materialize_scratch_strided_view as _materialize_arena_strided_view,
-)
-from ..._lib.scratch_layout import (
     materialize_scratch_view as _materialize_arena_view,
-)
-from ..._lib.scratch_layout import (
+    shape_numel as _shape_numel,
     wo_mxfp8_row_views_from_bases as _wo_mxfp8_row_views_from_bases,
-)
-from ..._lib.scratch_layout import (
     wo_mxfp8_scale_physical_shape as _wo_mxfp8_scale_physical_shape,
 )
+
+
+def _layout_wo_projection(
+    *,
+    offset_bytes: int,
+    tokens: int,
+    groups: int,
+    group_width: int,
+    rank: int,
+    hidden: int,
+    include_x_q: bool = True,
+    quantize_c: bool = False,
+    include_scale_rows: bool = True,
+) -> WOProjectionArenaLayout:
+    tokens = max(int(tokens), 1)
+    groups = int(groups)
+    group_width = int(group_width)
+    rank = int(rank)
+    hidden = int(hidden)
+    if groups <= 0 or group_width <= 0 or rank <= 0 or hidden <= 0:
+        raise ValueError(
+            "WO projection arena requires positive groups, group_width, rank, and hidden"
+        )
+    _check_wo_mxfp8_k_layout(group_width)
+    _check_wo_mxfp8_k_layout(rank * groups)
+
+    start = int(offset_bytes)
+    base = _align_up(start, SCRATCH_ALIGN_BYTES)
+    cursor = base
+
+    if include_x_q:
+        x_q_values_offset_bytes = cursor
+        cursor += tokens * group_width * groups * _dtype_nbytes(torch.float8_e4m3fn)
+        cursor = _align_up(cursor, SCRATCH_ALIGN_BYTES)
+
+        x_q_scale_rows_offset_bytes = cursor
+        if include_scale_rows:
+            cursor += (
+                groups
+                * tokens
+                * (group_width // WO_MXFP8_SCALE_VEC_SIZE)
+                * _dtype_nbytes(torch.float8_e8m0fnu)
+            )
+            cursor = _align_up(cursor, SCRATCH_ALIGN_BYTES)
+
+        x_q_scale_mma_offset_bytes = cursor
+        cursor += _shape_numel(
+            _wo_mxfp8_scale_physical_shape(
+                m=tokens,
+                k=group_width,
+                num_groups=groups,
+            )
+        ) * _dtype_nbytes(torch.uint8)
+        cursor = _align_up(cursor, SCRATCH_ALIGN_BYTES)
+    else:
+        x_q_values_offset_bytes = 0
+        x_q_scale_rows_offset_bytes = 0
+        x_q_scale_mma_offset_bytes = 0
+    x_q_end = cursor
+
+    tmp_q_width = rank * groups
+    if quantize_c:
+        # Stage-1 ordinary_a reads x_q and writes tmp_q directly in its epilogue;
+        # BF16 tmp is never written or read, so omit tmp completely while keeping
+        # x_q and tmp_q strictly disjoint.
+        tmp_offset_bytes = cursor
+        tmp_q_cursor = cursor
+    else:
+        # Stage-1 ordinary_a reads x_q and writes BF16 tmp; x_q is dead before
+        # quantize_b writes tmp_q, so tmp_q safely aliases over dead x_q while
+        # BF16 tmp sits strictly past max(x_q_end, tmp_q_end).
+        tmp_q_cursor = base
+
+    tmp_q_values_offset_bytes = tmp_q_cursor
+    tmp_q_cursor += tokens * tmp_q_width * _dtype_nbytes(torch.float8_e4m3fn)
+    tmp_q_cursor = _align_up(tmp_q_cursor, SCRATCH_ALIGN_BYTES)
+
+    tmp_q_scale_rows_offset_bytes = tmp_q_cursor
+    if include_scale_rows:
+        tmp_q_cursor += (
+            tokens
+            * (tmp_q_width // WO_MXFP8_SCALE_VEC_SIZE)
+            * _dtype_nbytes(torch.float8_e8m0fnu)
+        )
+        tmp_q_cursor = _align_up(tmp_q_cursor, SCRATCH_ALIGN_BYTES)
+
+    tmp_q_scale_mma_offset_bytes = tmp_q_cursor
+    tmp_q_cursor += _shape_numel(
+        _wo_mxfp8_scale_physical_shape(
+            m=tokens,
+            k=tmp_q_width,
+            num_groups=1,
+        )
+    ) * _dtype_nbytes(torch.uint8)
+    tmp_q_cursor = _align_up(tmp_q_cursor, SCRATCH_ALIGN_BYTES)
+
+    if quantize_c:
+        cursor = tmp_q_cursor
+    else:
+        cursor = max(x_q_end, tmp_q_cursor)
+        tmp_offset_bytes = cursor
+        cursor += tokens * rank * groups * _dtype_nbytes(torch.bfloat16)
+        cursor = _align_up(cursor, SCRATCH_ALIGN_BYTES)
+
+    output_offset_bytes = cursor
+    cursor += tokens * hidden * _dtype_nbytes(torch.bfloat16)
+
+    return WOProjectionArenaLayout(
+        nbytes=max(0, int(cursor) - start),
+        x_q_values_offset_bytes=x_q_values_offset_bytes,
+        x_q_scale_rows_offset_bytes=x_q_scale_rows_offset_bytes,
+        x_q_scale_mma_offset_bytes=x_q_scale_mma_offset_bytes,
+        tmp_offset_bytes=tmp_offset_bytes,
+        tmp_q_values_offset_bytes=tmp_q_values_offset_bytes,
+        tmp_q_scale_rows_offset_bytes=tmp_q_scale_rows_offset_bytes,
+        tmp_q_scale_mma_offset_bytes=tmp_q_scale_mma_offset_bytes,
+        output_offset_bytes=output_offset_bytes,
+    )
+
 
 FP8_E4M3_MAX = float(torch.finfo(torch.float8_e4m3fn).max)
 MXFP8_SCALE_VEC_SIZE = 32
@@ -112,9 +229,9 @@ class WOProjectionMXFP8Weights:
 @dataclass(frozen=True)
 class _WOProjectionScratchViews:
     x_q: MXFP8Rows | None
-    tmp: torch.Tensor
+    tmp: torch.Tensor | None
     tmp_q: MXFP8Rows
-    output: torch.Tensor
+    output: torch.Tensor | None
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -122,7 +239,7 @@ class WOProjectionBinding:
     source_tgd: torch.Tensor
     weights: WOProjectionMXFP8Weights
     x_q: MXFP8Rows
-    tmp: torch.Tensor
+    tmp: torch.Tensor | None
     tmp_q: MXFP8Rows
     output: torch.Tensor
     return_3d: bool = False
@@ -149,7 +266,7 @@ class WOProjectionInvRopeBinding:
     cos_sin_cache: torch.Tensor
     weights: WOProjectionMXFP8Weights
     x_q: MXFP8Rows
-    tmp: torch.Tensor
+    tmp: torch.Tensor | None
     tmp_q: MXFP8Rows
     output: torch.Tensor
     heads_per_group: int
@@ -203,6 +320,8 @@ class _WOProjectionState:
     _scratch_specs: tuple[ScratchBufferSpec, ...]
     config: WoProjectionConfig
     include_x_q: bool = True
+    quantize_c: bool = False
+    include_scale_rows: bool = True
 
     def scratch_specs(self) -> tuple[ScratchBufferSpec, ...]:
         return self._scratch_specs
@@ -288,6 +407,7 @@ class _WOProjectionState:
         scratch: torch.Tensor | Mapping[str, torch.Tensor] | Sequence[torch.Tensor],
         tokens: int | None = None,
         out: torch.Tensor | None = None,
+        allocate_output: bool = True,
     ) -> _WOProjectionScratchViews:
         max_tokens = int(self.caps.max_tokens)
         tokens = max_tokens if tokens is None else int(tokens)
@@ -312,6 +432,8 @@ class _WOProjectionState:
             rank=rank,
             hidden=hidden,
             include_x_q=self.include_x_q,
+            quantize_c=self.quantize_c,
+            include_scale_rows=self.include_scale_rows,
         )
         if int(layout.nbytes) > int(self.layout.nbytes):
             raise RuntimeError(
@@ -343,12 +465,15 @@ class _WOProjectionState:
                     stride=(k, 1, m * k),
                     dtype=torch.float8_e4m3fn,
                 )
-            scale_rows, _ = _materialize_arena_view(
-                scratch_storage,
-                offset_bytes=scale_rows_offset_bytes,
-                shape=(num_groups, m, k // MXFP8_SCALE_VEC_SIZE),
-                dtype=torch.float8_e8m0fnu,
-            )
+            if self.include_scale_rows:
+                scale_rows, _ = _materialize_arena_view(
+                    scratch_storage,
+                    offset_bytes=scale_rows_offset_bytes,
+                    shape=(num_groups, m, k // MXFP8_SCALE_VEC_SIZE),
+                    dtype=torch.float8_e8m0fnu,
+                )
+            else:
+                scale_rows = None
             scale_physical_u8, _ = _materialize_arena_view(
                 scratch_storage,
                 offset_bytes=scale_mma_offset_bytes,
@@ -387,13 +512,16 @@ class _WOProjectionState:
             if self.include_x_q
             else None
         )
-        tmp, _ = _materialize_arena_strided_view(
-            scratch_storage,
-            offset_bytes=layout.tmp_offset_bytes,
-            shape=(tokens, rank, groups),
-            stride=(rank, 1, tokens * rank),
-            dtype=torch.bfloat16,
-        )
+        if self.quantize_c:
+            tmp = None
+        else:
+            tmp, _ = _materialize_arena_strided_view(
+                scratch_storage,
+                offset_bytes=layout.tmp_offset_bytes,
+                shape=(tokens, rank, groups),
+                stride=(rank, 1, tokens * rank),
+                dtype=torch.bfloat16,
+            )
         tmp_q = mxfp8_rows(
             values_offset_bytes=layout.tmp_q_values_offset_bytes,
             scale_rows_offset_bytes=layout.tmp_q_scale_rows_offset_bytes,
@@ -402,17 +530,22 @@ class _WOProjectionState:
             k=rank * groups,
             num_groups=1,
         )
-        if out is None:
-            out = torch.empty(
-                (tokens, hidden), dtype=torch.bfloat16, device=scratch_storage.device
-            )
-        if out.device != scratch_storage.device or not out.is_contiguous():
-            raise ValueError("WO output must be contiguous on the scratch device")
-        if out.shape not in ((tokens, hidden), (tokens, hidden, 1)):
-            raise ValueError(
-                "WO output must have shape [tokens, hidden] or [tokens, hidden, 1]"
-            )
-        output = out.as_strided((tokens, hidden, 1), (hidden, 1, tokens * hidden))
+        if out is None and not allocate_output:
+            output = None
+        else:
+            if out is None:
+                out = torch.empty(
+                    (tokens, hidden),
+                    dtype=torch.bfloat16,
+                    device=scratch_storage.device,
+                )
+            if out.device != scratch_storage.device or not out.is_contiguous():
+                raise ValueError("WO output must be contiguous on the scratch device")
+            if out.shape not in ((tokens, hidden), (tokens, hidden, 1)):
+                raise ValueError(
+                    "WO output must have shape [tokens, hidden] or [tokens, hidden, 1]"
+                )
+            output = out.as_strided((tokens, hidden, 1), (hidden, 1, tokens * hidden))
         return _WOProjectionScratchViews(
             x_q=x_q,
             tmp=tmp,
@@ -518,6 +651,8 @@ def _quantize_grouped_tgd_to_tdg_kernel(
     scale_mma_s4,
     scale_mma_s5,
     CHUNKS_PER_PROGRAM: tl.constexpr,
+    FAST_B16_SCALE: tl.constexpr = True,
+    WRITE_SCALE_ROWS: tl.constexpr = True,
 ) -> None:
     token = tl.program_id(0)
     group = tl.program_id(1)
@@ -532,24 +667,42 @@ def _quantize_grouped_tgd_to_tdg_kernel(
         + d * source_stride_d,
     ).to(tl.float32)
     max_abs = tl.max(tl.abs(src), axis=1)
-    quant_scale = tl.where(max_abs > 0.0, max_abs / 448.0, 1.0)
-    scale_exp = tl.minimum(tl.maximum(tl.ceil(tl.log2(quant_scale)), -127.0), 127.0)
-    scale = tl.exp2(scale_exp)
-    scale_u8 = (scale_exp + 127.0).to(tl.uint8)
+    if FAST_B16_SCALE:
+        max_bits = max_abs.to(tl.uint32, bitcast=True)
+        biased_exp = (max_bits >> 23) & 0xFF
+        mantissa = max_bits & 0x7FFFFF
+        scale_exp = biased_exp.to(tl.int32) - 135 + (mantissa > 0x600000).to(tl.int32)
+        scale_exp = tl.minimum(tl.maximum(scale_exp, -127), 127)
+        scale_exp = tl.where(max_abs > 0.0, scale_exp, 0)
+        inv_scale_bits = tl.where(
+            scale_exp == 127,
+            max_bits * 0 + 0x00400000,
+            (127 - scale_exp).to(tl.uint32) << 23,
+        )
+        inv_scale = inv_scale_bits.to(tl.float32, bitcast=True)
+        scaled_src = src * inv_scale[:, None]
+        scale_u8 = (scale_exp + 127).to(tl.uint8)
+    else:
+        quant_scale = tl.where(max_abs > 0.0, max_abs / 448.0, 1.0)
+        scale_exp = tl.minimum(tl.maximum(tl.ceil(tl.log2(quant_scale)), -127.0), 127.0)
+        scale = tl.exp2(scale_exp)
+        scaled_src = src / scale[:, None]
+        scale_u8 = (scale_exp + 127.0).to(tl.uint8)
 
     tl.store(
         values
         + token * values_stride_t
         + d * values_stride_d
         + group * values_stride_g,
-        (src / scale[:, None]).to(tl.float8e4nv),
+        scaled_src.to(tl.float8e4nv),
     )
 
-    sf_cols = group_width // 32
-    tl.store(
-        scale_rows + group * tokens * sf_cols + token * sf_cols + chunk,
-        scale_u8,
-    )
+    if WRITE_SCALE_ROWS:
+        sf_cols = group_width // 32
+        tl.store(
+            scale_rows + group * tokens * sf_cols + token * sf_cols + chunk,
+            scale_u8,
+        )
 
     row32 = token % 32
     row4 = (token // 32) % 4
@@ -604,6 +757,7 @@ def _quantize_attention_inv_rope_to_tdg_kernel(
     CLEAR_OUTPUT: tl.constexpr,
     CLEAR_HIDDEN: tl.constexpr,
     CLEAR_BLOCK_SIZE: tl.constexpr,
+    WRITE_SCALE_ROWS: tl.constexpr = True,
 ) -> None:
     token = tl.program_id(0)
     group = tl.program_id(1)
@@ -631,24 +785,42 @@ def _quantize_attention_inv_rope_to_tdg_kernel(
         tl.float32
     )
 
-    is_rope = head_d >= NOPE_DIM
-    rope_local = head_d - NOPE_DIM
-    partner_d = NOPE_DIM + (rope_local ^ 1)
-    partner = tl.load(
-        o + token * o_stride_t + head * o_stride_h + partner_d * o_stride_d,
-        mask=is_rope,
-        other=0.0,
-    ).to(tl.float32)
-
     pos = tl.load(positions + token)
-    cs_idx = tl.maximum(rope_local >> 1, 0)
     cache_base = cos_sin_cache + pos * cos_sin_stride_pos
-    cos_v = tl.load(cache_base + cs_idx, mask=is_rope, other=1.0)
-    sin_v = tl.load(cache_base + HALF_ROPE_DIM + cs_idx, mask=is_rope, other=0.0)
-    x_add = src * cos_v + partner * sin_v
-    x_sub = src * cos_v - partner * sin_v
-    rotated = tl.where((rope_local & 1) == 0, x_add, x_sub)
-    src = tl.where(is_rope, rotated, src)
+    if (NOPE_DIM % 2 == 0) and (HEAD_DIM % 2 == 0):
+        # Single load + register swap via (CHUNKS_PER_PROGRAM, 16, 2) tl.split:
+        # eliminates duplicate global loads for RoPE partner elements and halves
+        # cos/sin table reads.
+        even, odd = tl.split(src.reshape(CHUNKS_PER_PROGRAM, 16, 2))
+        d_pair = chunk[:, None] * 32 + tl.arange(0, 16)[None, :] * 2
+        head_d_pair = d_pair - (d_pair // HEAD_DIM) * HEAD_DIM
+        is_rope_pair = head_d_pair >= NOPE_DIM
+        cs_idx = tl.maximum((head_d_pair - NOPE_DIM) >> 1, 0)
+        cos_v = tl.load(cache_base + cs_idx, mask=is_rope_pair, other=1.0)
+        sin_v = tl.load(
+            cache_base + HALF_ROPE_DIM + cs_idx, mask=is_rope_pair, other=0.0
+        )
+        rot_even = even * cos_v + odd * sin_v
+        rot_odd = odd * cos_v - even * sin_v
+        out_even = tl.where(is_rope_pair, rot_even, even)
+        out_odd = tl.where(is_rope_pair, rot_odd, odd)
+        src = tl.join(out_even, out_odd).reshape(CHUNKS_PER_PROGRAM, 32)
+    else:
+        is_rope = head_d >= NOPE_DIM
+        rope_local = head_d - NOPE_DIM
+        partner_d = NOPE_DIM + (rope_local ^ 1)
+        partner = tl.load(
+            o + token * o_stride_t + head * o_stride_h + partner_d * o_stride_d,
+            mask=is_rope,
+            other=0.0,
+        ).to(tl.float32)
+        cs_idx = tl.maximum(rope_local >> 1, 0)
+        cos_v = tl.load(cache_base + cs_idx, mask=is_rope, other=1.0)
+        sin_v = tl.load(cache_base + HALF_ROPE_DIM + cs_idx, mask=is_rope, other=0.0)
+        x_add = src * cos_v + partner * sin_v
+        x_sub = src * cos_v - partner * sin_v
+        rotated = tl.where((rope_local & 1) == 0, x_add, x_sub)
+        src = tl.where(is_rope, rotated, src)
 
     max_abs = tl.max(tl.abs(src), axis=1)
     if FAST_B16_SCALE:
@@ -665,12 +837,13 @@ def _quantize_attention_inv_rope_to_tdg_kernel(
         )
         inv_scale = inv_scale_bits.to(tl.float32, bitcast=True)
         scaled_src = src * inv_scale[:, None]
+        scale_u8 = (scale_exp + 127).to(tl.uint8)
     else:
         quant_scale = tl.where(max_abs > 0.0, max_abs / 448.0, 1.0)
         scale_exp = tl.minimum(tl.maximum(tl.ceil(tl.log2(quant_scale)), -127.0), 127.0)
         scale = tl.exp2(scale_exp)
         scaled_src = src / scale[:, None]
-    scale_u8 = (scale_exp + 127.0).to(tl.uint8)
+        scale_u8 = (scale_exp + 127.0).to(tl.uint8)
 
     tl.store(
         values
@@ -680,11 +853,12 @@ def _quantize_attention_inv_rope_to_tdg_kernel(
         scaled_src.to(tl.float8e4nv),
     )
 
-    sf_cols = group_width // 32
-    tl.store(
-        scale_rows + group * tokens * sf_cols + token * sf_cols + chunk,
-        scale_u8,
-    )
+    if WRITE_SCALE_ROWS:
+        sf_cols = group_width // 32
+        tl.store(
+            scale_rows + group * tokens * sf_cols + token * sf_cols + chunk,
+            scale_u8,
+        )
 
     row32 = token % 32
     row4 = (token // 32) % 4
@@ -722,6 +896,8 @@ def _quantize_group_major_trg_to_tk_kernel(
     scale_mma_s4,
     scale_mma_s5,
     CHUNKS_PER_PROGRAM: tl.constexpr,
+    FAST_B16_SCALE: tl.constexpr = True,
+    WRITE_SCALE_ROWS: tl.constexpr = True,
 ) -> None:
     token = tl.program_id(0)
     chunk_block = tl.program_id(1)
@@ -734,16 +910,34 @@ def _quantize_group_major_trg_to_tk_kernel(
         source + token * source_stride_t + r * source_stride_r + g * source_stride_g,
     ).to(tl.float32)
     max_abs = tl.max(tl.abs(src), axis=1)
-    safe = tl.where(max_abs > 0.0, max_abs / 448.0, 1.0)
-    scale_exp = tl.minimum(tl.maximum(tl.ceil(tl.log2(safe)), -127.0), 127.0)
-    scale = tl.exp2(scale_exp)
-    scale_u8 = (scale_exp + 127.0).to(tl.uint8)
+    if FAST_B16_SCALE:
+        max_bits = max_abs.to(tl.uint32, bitcast=True)
+        biased_exp = (max_bits >> 23) & 0xFF
+        mantissa = max_bits & 0x7FFFFF
+        scale_exp = biased_exp.to(tl.int32) - 135 + (mantissa > 0x600000).to(tl.int32)
+        scale_exp = tl.minimum(tl.maximum(scale_exp, -127), 127)
+        scale_exp = tl.where(max_abs > 0.0, scale_exp, 0)
+        inv_scale_bits = tl.where(
+            scale_exp == 127,
+            max_bits * 0 + 0x00400000,
+            (127 - scale_exp).to(tl.uint32) << 23,
+        )
+        inv_scale = inv_scale_bits.to(tl.float32, bitcast=True)
+        scaled_src = src * inv_scale[:, None]
+        scale_u8 = (scale_exp + 127).to(tl.uint8)
+    else:
+        safe = tl.where(max_abs > 0.0, max_abs / 448.0, 1.0)
+        scale_exp = tl.minimum(tl.maximum(tl.ceil(tl.log2(safe)), -127.0), 127.0)
+        scale = tl.exp2(scale_exp)
+        scaled_src = src / scale[:, None]
+        scale_u8 = (scale_exp + 127.0).to(tl.uint8)
 
     width = rank * groups
-    tl.store(values + token * width + cols, (src / scale[:, None]).to(tl.float8e4nv))
+    tl.store(values + token * width + cols, scaled_src.to(tl.float8e4nv))
 
-    sf_cols = width // 32
-    tl.store(scale_rows + token * sf_cols + chunk, scale_u8)
+    if WRITE_SCALE_ROWS:
+        sf_cols = width // 32
+        tl.store(scale_rows + token * sf_cols + chunk, scale_u8)
 
     row32 = token % 32
     row4 = (token // 32) % 4
@@ -807,12 +1001,32 @@ class _WOQuantizers:
     a_chunks: int
     b_chunks: int
     fast_b16_scale: bool
+    grouped_no_scale_rows: object | None = None
+    inv_rope_no_scale_rows: object | None = None
+    group_major_no_scale_rows: object | None = None
 
-    def quantize_a(self, source_tgd: torch.Tensor, out: MXFP8Rows) -> None:
+    def quantize_a(
+        self,
+        source_tgd: torch.Tensor,
+        out: MXFP8Rows,
+        *,
+        write_scale_rows: bool = True,
+    ) -> None:
         if self.grouped is None:
             raise ValueError("prequantized WO plan does not compile quantize_a")
         chunks = self.a_chunks
-        self.grouped[
+        use_write_scale_rows = write_scale_rows or self.grouped_no_scale_rows is None
+        launcher = self.grouped if use_write_scale_rows else self.grouped_no_scale_rows
+        if use_write_scale_rows and out.scale_rows is None:
+            raise ValueError(
+                "write_scale_rows=True requires out.scale_rows to be allocated"
+            )
+        scale_rows_arg = (
+            out.scale_rows.view(torch.uint8)
+            if out.scale_rows is not None
+            else out.scale_mma.view(torch.uint8)
+        )
+        launcher[
             (
                 int(source_tgd.shape[0]),
                 int(source_tgd.shape[1]),
@@ -821,7 +1035,7 @@ class _WOQuantizers:
         ](
             source_tgd,
             out.values,
-            out.scale_rows.view(torch.uint8),
+            scale_rows_arg,
             out.scale_mma.view(torch.uint8),
             int(source_tgd.shape[0]),
             int(source_tgd.shape[1]),
@@ -839,6 +1053,8 @@ class _WOQuantizers:
             out.scale_mma.stride(4),
             out.scale_mma.stride(5),
             chunks,
+            self.fast_b16_scale,
+            use_write_scale_rows,
         )
 
     def quantize_a_inv_rope(
@@ -852,16 +1068,30 @@ class _WOQuantizers:
         heads_per_group: int,
         nope_dim: int,
         rope_dim: int,
+        write_scale_rows: bool = True,
     ) -> None:
         group_width = int(out.values.shape[1])
         chunks = self.a_chunks
         tokens = int(o.shape[0])
-        self.inv_rope[(tokens, groups, group_width // 32 // chunks)](
+        use_write_scale_rows = write_scale_rows or self.inv_rope_no_scale_rows is None
+        launcher = (
+            self.inv_rope if use_write_scale_rows else self.inv_rope_no_scale_rows
+        )
+        if use_write_scale_rows and out.scale_rows is None:
+            raise ValueError(
+                "write_scale_rows=True requires out.scale_rows to be allocated"
+            )
+        scale_rows_arg = (
+            out.scale_rows.view(torch.uint8)
+            if out.scale_rows is not None
+            else out.scale_mma.view(torch.uint8)
+        )
+        launcher[(tokens, groups, group_width // 32 // chunks)](
             o,
             positions,
             cos_sin_cache,
             out.values,
-            out.scale_rows.view(torch.uint8),
+            scale_rows_arg,
             out.scale_mma.view(torch.uint8),
             out.values,
             tokens,
@@ -891,16 +1121,38 @@ class _WOQuantizers:
             False,
             0,
             1,
+            use_write_scale_rows,
         )
 
-    def quantize_b(self, source_trg: torch.Tensor, out: MXFP8Rows) -> None:
+    def quantize_b(
+        self,
+        source_trg: torch.Tensor,
+        out: MXFP8Rows,
+        *,
+        write_scale_rows: bool = True,
+    ) -> None:
         tokens, rank, groups = map(int, source_trg.shape)
         width = rank * groups
         chunks = self.b_chunks
-        self.group_major[(tokens, width // 32 // chunks, 1)](
+        use_write_scale_rows = (
+            write_scale_rows or self.group_major_no_scale_rows is None
+        )
+        launcher = (
+            self.group_major if use_write_scale_rows else self.group_major_no_scale_rows
+        )
+        if use_write_scale_rows and out.scale_rows is None:
+            raise ValueError(
+                "write_scale_rows=True requires out.scale_rows to be allocated"
+            )
+        scale_rows_arg = (
+            out.scale_rows.view(torch.uint8)
+            if out.scale_rows is not None
+            else out.scale_mma.view(torch.uint8)
+        )
+        launcher[(tokens, width // 32 // chunks, 1)](
             source_trg,
             out.values,
-            out.scale_rows.view(torch.uint8),
+            scale_rows_arg,
             out.scale_mma.view(torch.uint8),
             tokens,
             rank,
@@ -915,6 +1167,8 @@ class _WOQuantizers:
             out.scale_mma.stride(4),
             out.scale_mma.stride(5),
             chunks,
+            self.fast_b16_scale,
+            use_write_scale_rows,
         )
 
 
@@ -953,16 +1207,7 @@ def compile_wo_quantizers(query_payload, ordinal: int) -> _WOQuantizers:
     if dynamic_tokens or tokens > 32:
         maximum = max(maximum, 64)
     chunks = _wo_quant_chunks_per_program(group_width, maximum=maximum)
-    fast_b16_scale = (
-        not dynamic_tokens
-        and tokens == 16
-        and groups == 4
-        and query["heads_per_group"] == 8
-        and group_width == 4096
-        and query["nope_dim"] == 448
-        and query["rope_dim"] == 64
-        and chunks == 16
-    )
+    fast_b16_scale = True
     scale_shape = _wo_mxfp8_scale_physical_shape(
         m=tokens, k=group_width, num_groups=groups
     )
@@ -989,8 +1234,9 @@ def compile_wo_quantizers(query_payload, ordinal: int) -> _WOQuantizers:
     )
     with torch.cuda.device(ordinal):
         grouped = None
+        grouped_no_scale_rows = None
         if operation != "prequantized":
-            grouped = grouped_kernel.warmup(
+            grouped_args = (
                 source_dtype,
                 torch.float8_e4m3fn,
                 torch.uint8,
@@ -1005,7 +1251,20 @@ def compile_wo_quantizers(query_payload, ordinal: int) -> _WOQuantizers:
                 1,
                 0 if groups == 1 else tokens * group_width,
                 *scale_strides,
+            )
+            grouped = grouped_kernel.warmup(
+                *grouped_args,
                 CHUNKS_PER_PROGRAM=chunks,
+                FAST_B16_SCALE=fast_b16_scale,
+                WRITE_SCALE_ROWS=True,
+                num_warps=8 if chunks >= 32 else 4,
+                grid=(tokens, groups, group_width // 32 // chunks),
+            )
+            grouped_no_scale_rows = grouped_kernel.warmup(
+                *grouped_args,
+                CHUNKS_PER_PROGRAM=chunks,
+                FAST_B16_SCALE=fast_b16_scale,
+                WRITE_SCALE_ROWS=False,
                 num_warps=8 if chunks >= 32 else 4,
                 grid=(tokens, groups, group_width // 32 // chunks),
             )
@@ -1017,11 +1276,12 @@ def compile_wo_quantizers(query_payload, ordinal: int) -> _WOQuantizers:
             int(query["rank"]),
             groups,
             b_chunks,
+            fast_b16_scale,
             int(ordinal),
         )
         with _WO_QUANTIZER_CACHE_LOCK:
-            group_major = _WO_GROUP_MAJOR_CACHE.get(group_major_key)
-        if group_major is None:
+            cached_gm = _WO_GROUP_MAJOR_CACHE.get(group_major_key)
+        if cached_gm is None:
             group_major_scale = _wo_mxfp8_scale_physical_shape(
                 m=tokens, k=group_major_width, num_groups=1
             )
@@ -1031,7 +1291,7 @@ def compile_wo_quantizers(query_payload, ordinal: int) -> _WOQuantizers:
                 .permute(3, 4, 1, 5, 2, 0)
                 .stride()
             )
-            compiled_group_major = group_major_kernel.warmup(
+            group_major_args = (
                 torch.bfloat16,
                 torch.float8_e4m3fn,
                 torch.uint8,
@@ -1043,17 +1303,34 @@ def compile_wo_quantizers(query_payload, ordinal: int) -> _WOQuantizers:
                 1,
                 1 if groups == 1 else tokens * int(query["rank"]),
                 *group_major_strides,
-                CHUNKS_PER_PROGRAM=b_chunks,
-                num_warps=8 if b_chunks >= 32 else 4,
-                grid=(tokens, group_major_width // 32 // b_chunks, 1),
+            )
+            compiled_pair = (
+                group_major_kernel.warmup(
+                    *group_major_args,
+                    CHUNKS_PER_PROGRAM=b_chunks,
+                    FAST_B16_SCALE=fast_b16_scale,
+                    WRITE_SCALE_ROWS=True,
+                    num_warps=8 if b_chunks >= 32 else 4,
+                    grid=(tokens, group_major_width // 32 // b_chunks, 1),
+                ),
+                group_major_kernel.warmup(
+                    *group_major_args,
+                    CHUNKS_PER_PROGRAM=b_chunks,
+                    FAST_B16_SCALE=fast_b16_scale,
+                    WRITE_SCALE_ROWS=False,
+                    num_warps=8 if b_chunks >= 32 else 4,
+                    grid=(tokens, group_major_width // 32 // b_chunks, 1),
+                ),
             )
             with _WO_QUANTIZER_CACHE_LOCK:
-                group_major = _WO_GROUP_MAJOR_CACHE.setdefault(
-                    group_major_key, compiled_group_major
+                cached_gm = _WO_GROUP_MAJOR_CACHE.setdefault(
+                    group_major_key, compiled_pair
                 )
+        group_major, group_major_no_scale_rows = cached_gm
         inv_rope = None
+        inv_rope_no_scale_rows = None
         if operation == "inv_rope":
-            inv_rope = inv_rope_kernel.warmup(
+            inv_rope_args = (
                 source_dtype,
                 _dtype_from_name(str(query["positions_dtype"])),
                 _dtype_from_name(str(query["cos_sin_dtype"])),
@@ -1077,6 +1354,8 @@ def compile_wo_quantizers(query_payload, ordinal: int) -> _WOQuantizers:
                 *scale_strides,
                 0,
                 0,
+            )
+            inv_rope_kw = dict(
                 HEAD_DIM=int(query["nope_dim"]) + int(query["rope_dim"]),
                 NOPE_DIM=int(query["nope_dim"]),
                 HALF_ROPE_DIM=int(query["rope_dim"]) // 2,
@@ -1092,10 +1371,37 @@ def compile_wo_quantizers(query_payload, ordinal: int) -> _WOQuantizers:
                 ),
                 grid=(tokens, groups, group_width // 32 // chunks),
             )
+            inv_rope = inv_rope_kernel.warmup(
+                *inv_rope_args,
+                WRITE_SCALE_ROWS=True,
+                **inv_rope_kw,
+            )
+            inv_rope_no_scale_rows = inv_rope_kernel.warmup(
+                *inv_rope_args,
+                WRITE_SCALE_ROWS=False,
+                **inv_rope_kw,
+            )
     launchers = _WOQuantizers(
-        key, grouped, inv_rope, group_major, chunks, b_chunks, fast_b16_scale
+        key,
+        grouped,
+        inv_rope,
+        group_major,
+        chunks,
+        b_chunks,
+        fast_b16_scale,
+        grouped_no_scale_rows=grouped_no_scale_rows,
+        inv_rope_no_scale_rows=inv_rope_no_scale_rows,
+        group_major_no_scale_rows=group_major_no_scale_rows,
     )
-    attach_programs(launchers, grouped, group_major, inv_rope)
+    attach_programs(
+        launchers,
+        grouped,
+        grouped_no_scale_rows,
+        group_major,
+        group_major_no_scale_rows,
+        inv_rope,
+        inv_rope_no_scale_rows,
+    )
     with _WO_QUANTIZER_CACHE_LOCK:
         return _WO_QUANTIZER_CACHE.setdefault(key, launchers)
 
@@ -1866,16 +2172,7 @@ def _run_wo_a_quant_kernel(
         if tokens > 32
         else _WO_QUANT_CHUNKS_PER_PROGRAM,
     )
-    fast_b16_scale = (
-        tokens == 16
-        and groups == 4
-        and heads_per_group == 8
-        and group_width == 4096
-        and head_dim == 512
-        and nope_dim == 448
-        and rope_dim == 64
-        and chunks_per_program == 16
-    )
+    fast_b16_scale = True
     clear_programs = groups * group_width // MXFP8_SCALE_VEC_SIZE // chunks_per_program
     if clear_output is None:
         clear_output_arg = out_values
@@ -2554,7 +2851,7 @@ def _check_wo_projection_weights(weights: WOProjectionMXFP8Weights) -> None:
 def _check_wo_projection_views(
     *,
     x_q: MXFP8Rows,
-    tmp: torch.Tensor,
+    tmp: torch.Tensor | None,
     tmp_q: MXFP8Rows,
     output: torch.Tensor,
     tokens: int,
@@ -2565,20 +2862,23 @@ def _check_wo_projection_views(
         m=tokens,
         k=weights.group_width,
         num_groups=weights.groups,
+        require_scale_rows=False,
     )
-    _check_dense_gemm_mnl_view("tmp", tmp)
-    if tmp.shape != (tokens, weights.rank, weights.groups):
-        raise ValueError(
-            "tmp must have shape "
-            f"{(tokens, weights.rank, weights.groups)}, got {tuple(tmp.shape)}"
-        )
-    if tmp.dtype != torch.bfloat16:
-        raise ValueError(f"tmp must be bfloat16, got {tmp.dtype}")
+    if tmp is not None:
+        _check_dense_gemm_mnl_view("tmp", tmp)
+        if tmp.shape != (tokens, weights.rank, weights.groups):
+            raise ValueError(
+                "tmp must have shape "
+                f"{(tokens, weights.rank, weights.groups)}, got {tuple(tmp.shape)}"
+            )
+        if tmp.dtype != torch.bfloat16:
+            raise ValueError(f"tmp must be bfloat16, got {tmp.dtype}")
     _check_mxfp8_rows_storage(
         tmp_q,
         m=tokens,
         k=weights.rank * weights.groups,
         num_groups=1,
+        require_scale_rows=False,
     )
     _check_dense_gemm_mnl_view("output", output)
     if output.shape != (tokens, weights.hidden, 1):
@@ -2807,6 +3107,8 @@ def _materialize_wo_projection_scratch(
     *,
     config: WoProjectionConfig,
     include_x_q: bool = True,
+    quantize_c: bool = False,
+    include_scale_rows: bool = True,
 ) -> _WOProjectionState:
     if not isinstance(caps, WOProjectionScratchCaps):
         raise TypeError("caps must be WOProjectionScratchCaps")
@@ -2820,6 +3122,8 @@ def _materialize_wo_projection_scratch(
         rank=caps.rank,
         hidden=caps.hidden,
         include_x_q=include_x_q,
+        quantize_c=quantize_c,
+        include_scale_rows=include_scale_rows,
     )
     return _WOProjectionState(
         caps=caps,
@@ -2832,7 +3136,9 @@ def _materialize_wo_projection_scratch(
             ),
         ),
         config=config,
-        include_x_q=include_x_q,
+        include_x_q=bool(include_x_q),
+        quantize_c=bool(quantize_c),
+        include_scale_rows=bool(include_scale_rows),
     )
 
 
@@ -2933,7 +3239,11 @@ def wo_a_dense_gemm_mxfp8(
         _quantized_c=(
             (
                 quantized_out.values,
-                quantized_out.scale_rows.reshape(tokens, -1),
+                (
+                    None
+                    if quantized_out.scale_rows is None
+                    else quantized_out.scale_rows.reshape(tokens, -1)
+                ),
                 quantized_out.scale_mma,
             )
             if quantized_out is not None

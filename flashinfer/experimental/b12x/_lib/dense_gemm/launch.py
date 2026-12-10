@@ -42,6 +42,8 @@ from b12x._lib.dense_gemm.config import (
 from b12x._lib.dense_gemm.reductions import (
     _reduce_split_k2_bf16,
     _reduce_split_k4_bf16,
+    _reduce_split_k5_bf16,
+    _reduce_split_k8_bf16,
 )
 
 
@@ -384,8 +386,12 @@ def _dense_gemm_launch_functional_op(
             _reduce_split_k2_bf16(c_tensor_gpu, out, m=m, n=n)
         elif split_k_slices == 4:
             _reduce_split_k4_bf16(c_tensor_gpu, out, m=m, n=n)
+        elif split_k_slices == 5:
+            _reduce_split_k5_bf16(c_tensor_gpu, out, m=m, n=n)
+        elif split_k_slices == 8:
+            _reduce_split_k8_bf16(c_tensor_gpu, out, m=m, n=n)
         else:
-            raise ValueError("FP32 split-K reduction requires two or four slices")
+            raise ValueError("FP32 split-K reduction requires 2, 4, 5, or 8 slices")
     return out
 
 

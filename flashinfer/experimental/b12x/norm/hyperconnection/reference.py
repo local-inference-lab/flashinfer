@@ -112,10 +112,47 @@ def combine_norm(
     return combined, normalized
 
 
+def engram_mix_blocks4(
+    state: torch.Tensor,
+    b0: torch.Tensor,
+    b1: torch.Tensor,
+    b2: torch.Tensor,
+    b3: torch.Tensor,
+    norm_weights: torch.Tensor,
+    *,
+    streams: int = 4,
+    eps: float = 1.0e-6,
+    token_mask: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Reference PyTorch oracle for 4-block Engram signed-sqrt mixing."""
+    logical = _logical_state(state, streams)
+    tokens, _, hidden = map(int, logical.shape)
+    projected = (
+        torch.cat((b0, b1, b2, b3), dim=1).view(tokens, streams + 1, hidden).float()
+    )
+    h = logical.float()
+    w = norm_weights.view(streams, hidden).float()
+    k = projected[:, :streams, :]
+    v = projected[:, streams : streams + 1, :]
+    rstd = torch.rsqrt((h * h).mean(dim=-1) + float(eps)) * torch.rsqrt(
+        (k * k).mean(dim=-1) + float(eps)
+    )
+    dot = ((h * w.unsqueeze(0)) * k).sum(dim=-1) * rstd * (hidden**-0.5)
+    magnitude = torch.sqrt(dot.abs().clamp_min(1.0e-6))
+    signed = torch.copysign(magnitude, dot)
+    gate = torch.sigmoid(signed)
+    if token_mask is not None:
+        gate = torch.where(token_mask[:, None], gate, torch.zeros_like(gate))
+    return (
+        (h + gate.unsqueeze(-1) * v).to(state.dtype).reshape(tokens, streams * hidden)
+    )
+
+
 __all__ = [
     "grouped_rmsnorm",
     "scaled_silu",
     "gate_mean",
     "combine",
     "combine_norm",
+    "engram_mix_blocks4",
 ]

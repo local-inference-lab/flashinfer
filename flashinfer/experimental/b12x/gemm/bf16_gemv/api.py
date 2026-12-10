@@ -8,13 +8,18 @@ import torch
 
 from ..._lib.gating import default_is_supported
 from ...preparation import Plan
+from ...preparation.types import require_prepared
 from . import META
 from ._kernel import SMALL_M_MAX
 from ._preparation import (  # noqa: F401
     bf16_gemv_small_n,
+    bf16_gemv_small_n_flags,
     bf16_gemv_small_n_out,
+    bf16_gemv_small_n_out_flags,
     bf16_gemv_small_n_out_workspace,
+    bf16_gemv_small_n_out_workspace_flags,
     bf16_gemv_small_n_workspace,
+    bf16_gemv_small_n_workspace_flags,
 )
 from ._preparation import plan, query_from_call
 from ._tuning import GemvConfig, GemvQuery
@@ -55,6 +60,31 @@ def is_disabled() -> bool:
     )
 
 
+def bind(
+    plan: Plan,
+    x: torch.Tensor | None = None,
+    weight: torch.Tensor | None = None,
+    *,
+    out: torch.Tensor | None = None,
+    bias: torch.Tensor | None = None,
+    alpha: float | None = None,
+    workspace: torch.Tensor | None = None,
+    flags: torch.Tensor | None = None,
+):
+    """Create a per-call binding with its own dedicated persistent_flags buffer."""
+    device = x.device if x is not None else (out.device if out is not None else None)
+    state = require_prepared(plan, "gemm.bf16_gemv", device)
+    return state.bind(
+        x,
+        weight,
+        out=out,
+        bias=bias,
+        alpha=alpha,
+        workspace=workspace,
+        flags=flags,
+    )
+
+
 def mm(
     x: torch.Tensor,
     weight: torch.Tensor,
@@ -63,12 +93,24 @@ def mm(
     bias: torch.Tensor | None = None,
     out: torch.Tensor | None = None,
     output_dtype: torch.dtype | None = None,
+    alpha: float | None = None,
     workspace: torch.Tensor | None = None,
+    flags: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Run the selected native projection; caller-owned output supports replay."""
+    if alpha is not None and float(alpha) != plan.query.alpha:
+        raise ValueError("alpha differs from preparation")
     if output_dtype is None:
         output_dtype = getattr(torch, plan.query.output_dtype)
     if out is None:
+        if flags is not None:
+            if workspace is not None:
+                return torch.ops.b12x.bf16_gemv_small_n_workspace_flags(
+                    x, weight, workspace, flags, plan.handle, bias, output_dtype
+                )
+            return torch.ops.b12x.bf16_gemv_small_n_flags(
+                x, weight, flags, plan.handle, bias, output_dtype
+            )
         if workspace is not None:
             return torch.ops.b12x.bf16_gemv_small_n_workspace(
                 x, weight, workspace, plan.handle, bias, output_dtype
@@ -78,6 +120,16 @@ def mm(
         )
     if output_dtype is not None and out.dtype != output_dtype:
         raise ValueError("output_dtype disagrees with caller-owned output")
+    if flags is not None:
+        if workspace is not None:
+            torch.ops.b12x.bf16_gemv_small_n_out_workspace_flags(
+                x, weight, out, workspace, flags, plan.handle, bias
+            )
+            return out
+        torch.ops.b12x.bf16_gemv_small_n_out_flags(
+            x, weight, out, flags, plan.handle, bias
+        )
+        return out
     if workspace is not None:
         torch.ops.b12x.bf16_gemv_small_n_out_workspace(
             x, weight, out, workspace, plan.handle, bias
@@ -100,6 +152,7 @@ __all__ = [
     "GemvQuery",
     "GemvConfig",
     "plan",
+    "bind",
     "query_from_call",
     "mm",
     "is_supported",

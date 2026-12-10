@@ -138,6 +138,7 @@ def _validate_query(query, device):
         "combine",
         "combine_norm",
         "engram_mix",
+        "engram_mix_blocks4",
         "swiglu",
         "relu2",
         "add",
@@ -263,8 +264,15 @@ def _validate_query(query, device):
         or query.swiglu_beta != 0.0
     ):
         raise ValueError("activation controls apply only to SwiGLU")
-    if query.operation != "engram_mix" and query.token_mask:
+    if query.operation not in ("engram_mix", "engram_mix_blocks4") and query.token_mask:
         raise ValueError("token masks apply only to Engram mixing")
+    if (
+        query.operation == "engram_mix_blocks4"
+        and ((query.streams + 1) * query.hidden_size) % 4 != 0
+    ):
+        raise ValueError(
+            "engram_mix_blocks4 requires (streams + 1) * hidden_size divisible by 4"
+        )
 
 
 def _uses_triton_reduction(query):

@@ -200,13 +200,45 @@ def _tf32_eligible(query):
     )
 
 
+def _gram_proj_eligible(query: MhcQuery) -> bool:
+    return _tf32_eligible(query) and query.hidden_size % 64 == 0
+
+
+def _gram_proj_config(tile_m: int = 16, k_splits: int = 1) -> MhcConfig:
+    tile_m = int(tile_m)
+    k_splits = int(k_splits)
+    if tile_m not in (16, 32, 64):
+        raise ValueError(
+            f"tf32_gram_proj requires tile_m in (16, 32, 64), got {tile_m}"
+        )
+    if k_splits not in (1, 2):
+        raise ValueError(f"tf32_gram_proj requires k_splits in (1, 2), got {k_splits}")
+    return MhcConfig(
+        backend="tf32_gram_proj",
+        projection_tile_m=tile_m,
+        projection_tile_n=24,
+        projection_tile_k=32,
+        projection_num_stages=4,
+        projection_num_m_warps=tile_m // 16,
+        projection_num_n_warps=3,
+        projection_k_splits=k_splits,
+    )
+
+
 def _default_config(query, device):
-    if (
-        _fused_eligible(query)
-        and _tf32_pin(query) is None
-        and (not _tf32_eligible(query) or query.max_tokens < _LAGGED_TMA_MIN_TOKENS)
-    ):
-        return _fused_config(query)
+    if _fused_eligible(query) and _tf32_pin(query) is None:
+        if query.lagged_mix and (
+            not _tf32_eligible(query)
+            or query.max_tokens < _LAGGED_TMA_MIN_TOKENS
+            or (query.max_tokens >= 1024 and mhc_wave_align_enabled(query))
+        ):
+            tile_m = 64 if query.max_tokens >= 1024 else 16
+            return _fused_config(query, tile_m=tile_m)
+        if not query.lagged_mix and query.max_tokens >= _TF32_MIN_TOKENS:
+            tile_m = (
+                64 if query.max_tokens >= 256 else 32 if query.max_tokens >= 128 else 16
+            )
+            return _fused_config(query, tile_m=tile_m)
     config = _projection_default_config(query, device)
     threshold = int(query.controls.get("B12X_MHC_PREFILL_MIN_TOKENS", "96"))
     prepared = query.lagged_mix and config.backend == "native"
@@ -260,7 +292,7 @@ def _validate(
         if field not in ("backend", "lagged_prepare")
     ):
         raise TypeError("projection geometry fields must be integers")
-    if config.backend not in {"native", "tf32_tma", "tf32_fused"}:
+    if config.backend not in {"native", "tf32_tma", "tf32_fused", "tf32_gram_proj"}:
         raise ValueError(f"unsupported mHC backend {config.backend!r}")
     if type(config.lagged_prepare) is not bool:
         raise TypeError("lagged_prepare must be a boolean")
@@ -270,9 +302,35 @@ def _validate(
         raise ValueError("partials_per_cta must be in [1, 25]")
     if not config.lagged_prepare and config.partials_per_cta != 4:
         raise ValueError("partial grouping requires the fused lagged producer")
+    if config.backend == "tf32_gram_proj":
+        if not _gram_proj_eligible(query):
+            raise ValueError(
+                "tf32_gram_proj requires post_pre or expanded lagged pre mHC "
+                "with norm and hidden_size % 64 == 0"
+            )
+        if (
+            config.projection_tile_m not in (16, 32, 64)
+            or config.projection_k_splits not in (1, 2)
+            or config
+            != _gram_proj_config(config.projection_tile_m, config.projection_k_splits)
+        ):
+            raise ValueError(
+                "tf32_gram_proj requires its canonical register-lean TMA-pipelined "
+                "fused Gram+Proj geometry (tile_m in {16, 32, 64}, k_splits in {1, 2})"
+            )
+        return
     if config.backend == "tf32_fused":
-        if config.projection_tile_m not in (16, 32) or config != _fused_config(
-            query, config.projection_tile_m
+        total_steps = query.hidden_size // 32
+        if (
+            config.projection_tile_m not in (16, 32, 64)
+            or config.projection_k_splits <= 0
+            or not _fused_k_splits_legal(
+                total_steps, config.projection_k_splits, config.projection_tile_m
+            )
+            or config
+            != _fused_config(
+                query, config.projection_tile_m, config.projection_k_splits
+            )
         ):
             raise ValueError(
                 "fused TF32 requires its declared row-tile projection geometry"
@@ -280,7 +338,7 @@ def _validate(
         if query.hidden_size % 512:
             raise ValueError("fused TF32 requires hidden size divisible by 512")
         if not _fused_eligible(query):
-            raise ValueError("fused TF32 requires expanded lagged mHC")
+            raise ValueError("fused TF32 requires post_pre or expanded pre mHC")
         return
     if config.backend == "native":
         return
@@ -321,23 +379,69 @@ def _validate(
 
 
 def _fused_eligible(query):
-    return query.lagged_mix and (
-        query.operation == "post_pre"
-        or query.operation == "pre"
-        and query.expanded_residual
+    return query.operation == "post_pre" or (
+        query.operation == "pre" and query.expanded_residual
     )
 
 
-def _fused_config(query, tile_m=16):
+def mhc_wave_align_enabled(query: MhcQuery | None = None) -> bool:
+    """Return True when prefill fused mHC races wave-aligned k_splits."""
+    del query
+    return True
+
+
+def _fused_k_splits_legal(
+    total_steps: int,
+    k_splits: int,
+    tile_m: int,
+) -> bool:
+    del tile_m
+    if k_splits <= 0 or k_splits > total_steps:
+        return False
+    if total_steps % k_splits == 0:
+        return True
+    # Non-uniform k_splits=15 for H=5120 (total_steps=160 -> 10*12 + 5*8 with g_steps=4).
+    if k_splits == 15 and total_steps == 160:
+        return True
+    return False
+
+
+def _fused_k_splits_candidates(query):
+    total_steps = query.hidden_size // 32
+    if query.max_tokens < 512:
+        return (total_steps,)
+    # At M >= 1024, cap k_splits <= 20 so hot-L2 Stage 1 never picks ks=40/80
+    # (12.8-25.6 MB partial scratch that thrashes cold L2 and inflates scratch).
+    if query.max_tokens >= 1024 and mhc_wave_align_enabled(query):
+        pool = (8, 10, 16, 20)
+    else:
+        pool = (8, 10, 16, 20, 40, 80)
+    cands = tuple(ks for ks in pool if total_steps % ks == 0)
+    if query.max_tokens >= 1024 and total_steps == 160:
+        cands = tuple(sorted(set(cands).union((15,))))
+    if query.max_tokens < 1024:
+        return (*cands, total_steps) if cands else (total_steps,)
+    return cands if cands else (total_steps,)
+
+
+def _fused_config(query, tile_m=16, k_splits=None):
+    total_steps = query.hidden_size // 32
+    if query.max_tokens >= 1024 and total_steps % 10 == 0:
+        default_ks = 10
+    elif query.max_tokens >= 1024:
+        default_ks = 16
+    else:
+        default_ks = total_steps
+    resolved_splits = default_ks if k_splits is None else int(k_splits)
     return MhcConfig(
         backend="tf32_fused",
         projection_tile_m=tile_m,
         projection_tile_n=24,
         projection_tile_k=128,
-        projection_num_stages=1,
+        projection_num_stages=2 if resolved_splits < total_steps else 1,
         projection_num_m_warps=tile_m // 16,
         projection_num_n_warps=3,
-        projection_k_splits=query.hidden_size // 32,
+        projection_k_splits=resolved_splits,
     )
 
 
@@ -422,18 +526,48 @@ def _tuning_parameters(query: MhcQuery, device: DeviceIdentity | None):
     total_k = _MHC_MULT * query.hidden_size
     tf32 = _tf32_eligible(query)
     pin = _tf32_pin(query)
+    gram_proj_ok = _gram_proj_eligible(query)
     if _fused_eligible(query) and pin is None:
-        backends = ("tf32_fused",)
-        if tf32 and query.max_tokens >= _LAGGED_TMA_MIN_TOKENS:
-            backends += ("tf32_tma",)
+        if query.lagged_mix:
+            backends = ("tf32_fused",)
+            if tf32 and query.max_tokens >= _LAGGED_TMA_MIN_TOKENS:
+                backends += ("tf32_tma",)
+                if gram_proj_ok:
+                    backends += ("tf32_gram_proj",)
+        elif query.max_tokens >= _TF32_MIN_TOKENS:
+            backends = (
+                ("native", "tf32_tma", "tf32_fused")
+                if tf32
+                else ("native", "tf32_fused")
+            )
+            if gram_proj_ok:
+                backends += ("tf32_gram_proj",)
+        else:
+            backends = ("native", "tf32_tma") if tf32 else ("native",)
     else:
         backends = ("native", "tf32_tma") if tf32 else ("native",)
+        if tf32 and gram_proj_ok and query.max_tokens >= _TF32_MIN_TOKENS:
+            backends += ("tf32_gram_proj",)
         if tf32 and pin is not None:
-            backends = ("tf32_tma",) if pin else ("native",)
+            if pin:
+                backends = (
+                    ("tf32_tma", "tf32_gram_proj")
+                    if gram_proj_ok and query.max_tokens >= _TF32_MIN_TOKENS
+                    else ("tf32_tma",)
+                )
+            else:
+                backends = ("native",)
     partials = query.controls.get("B12X_MHC_PARTIALS_PER_CTA")
     values = {
         "backend": backends,
-        "fused_tile_m": (16,) if query.max_tokens < 128 else (16, 32),
+        "fused_tile_m": (
+            (16,)
+            if query.max_tokens < 128
+            else (16, 32)
+            if query.max_tokens < 256
+            else (16, 32, 64)
+        ),
+        "fused_k_splits": _fused_k_splits_candidates(query),
         "lagged_prepare": (False, True) if query.lagged_mix else (False,),
         "partials_per_cta": (int(partials),)
         if partials not in (None, "")
@@ -552,6 +686,18 @@ def _tuning_parameters(query: MhcQuery, device: DeviceIdentity | None):
             query, p["projection_k_splits"]
         )
 
+    def lagged_prefill_fused(p):
+        # On prefill M >= 1024, single-pass tf32_fused beats 3-kernel tf32_tma
+        # under cold L2, enables FusedFinalizeMxfp8, and uses less scratch.
+        if (
+            query.lagged_mix
+            and pin is None
+            and query.max_tokens >= 1024
+            and mhc_wave_align_enabled(query)
+        ):
+            return p["backend"] == "tf32_fused"
+        return True
+
     return ParameterSpace.create(
         TUNING.knobs,
         values=values,
@@ -596,6 +742,7 @@ def _tuning_parameters(query: MhcQuery, device: DeviceIdentity | None):
         # decision, and a token-count guess pruned the winning backend on
         # devices whose SM count differs from the reference part.
         efficiency_predicates=(
+            lagged_prefill_fused,
             resident_grid,
             warp_layout,
             tile_shape,
@@ -606,10 +753,17 @@ def _tuning_parameters(query: MhcQuery, device: DeviceIdentity | None):
 
 
 def _materialize_tuning(query, device, choice):
+    if choice["backend"] == "tf32_gram_proj":
+        return _gram_proj_config(
+            choice["gram_proj_tile_m"], choice["gram_proj_k_splits"]
+        )
     if choice["backend"] == "tf32_fused":
-        return _fused_config(query, choice["fused_tile_m"])
+        return _fused_config(query, choice["fused_tile_m"], choice["fused_k_splits"])
     values = dict(choice)
+    values.pop("gram_proj_tile_m", None)
+    values.pop("gram_proj_k_splits", None)
     values.pop("fused_tile_m", None)
+    values.pop("fused_k_splits", None)
     # The production M tile is fixed by its MMA warp layout.
     values["projection_tile_m"] = 16 * values["projection_num_m_warps"]
     config = MhcConfig.from_config(FrozenMapping(values))
@@ -618,8 +772,8 @@ def _materialize_tuning(query, device, choice):
 
 TUNING = TuningContract(
     component_id="norm.mhc",
-    query_schema_version=22,
-    config_schema_version=22,
+    query_schema_version=23,
+    config_schema_version=23,
     query_fields=frozenset(MhcQuery.__dataclass_fields__),
     config_fields=frozenset(MhcConfig.__dataclass_fields__),
     encode_query=_encode,
@@ -628,16 +782,37 @@ TUNING = TuningContract(
     default_config=_default_config,
     validate_query=_validate_query,
     validate_config=_validate,
-    candidate_contract_version=35,
+    candidate_contract_version=44,
     knobs=(
         Knob(
             name="backend",
-            values=("native", "tf32_tma", "tf32_fused"),
+            values=("native", "tf32_tma", "tf32_fused", "tf32_gram_proj"),
             binding=ParameterBinding.COMPILE,
         ),
         Knob(
+            name="gram_proj_tile_m",
+            values=(16, 32, 64),
+            binding=ParameterBinding.COMPILE,
+            when=FrozenMapping({"backend": "tf32_gram_proj"}),
+            otherwise=16,
+        ),
+        Knob(
+            name="gram_proj_k_splits",
+            values=(1, 2),
+            binding=ParameterBinding.COMPILE,
+            when=FrozenMapping({"backend": "tf32_gram_proj"}),
+            otherwise=1,
+        ),
+        Knob(
             name="fused_tile_m",
-            values=(16, 32),
+            values=(16, 32, 64),
+            binding=ParameterBinding.COMPILE,
+            when=FrozenMapping({"backend": "tf32_fused"}),
+            otherwise=16,
+        ),
+        Knob(
+            name="fused_k_splits",
+            values=None,
             binding=ParameterBinding.COMPILE,
             when=FrozenMapping({"backend": "tf32_fused"}),
             otherwise=16,
