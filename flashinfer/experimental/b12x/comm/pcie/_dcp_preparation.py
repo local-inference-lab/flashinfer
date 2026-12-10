@@ -170,7 +170,11 @@ def query_from_runtime(runtime, *, surface, call) -> PcieQuery:
         if gather_transport != "word_exchange":
             from ._dcp_a2a_cute import _gather_pull_enabled
 
-            metadata["gather_pull"] = _gather_pull_enabled(int(runtime.world_size))
+            metadata["gather_pull"] = (
+                bool(call["gather_pull"])
+                if call.get("gather_pull") is not None
+                else _gather_pull_enabled(int(runtime.world_size))
+            )
         if "submode" in call:
             metadata["submode"] = call["submode"]
         if "active_blocks" in call:

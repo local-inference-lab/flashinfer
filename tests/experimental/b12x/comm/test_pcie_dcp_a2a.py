@@ -256,12 +256,12 @@ def test_a2a_epoch_change_bumps_both_compile_specs() -> None:
         (
             kernels._get_compiled_lse_reduce_scatter,
             "comm.pcie.dcp_a2a.lse_reduce_scatter",
-            42,
+            45,
         ),
         (
             kernels._get_compiled_all_gather_heads,
             "comm.pcie.dcp_a2a.all_gather_heads",
-            18,
+            21,
         ),
     )
     for launcher, identity, version in identities:
@@ -305,12 +305,17 @@ def test_block_pair_barrier_selects_once_and_keeps_scaled_offsets_int64() -> Non
     assert "for peer in cutlass.range_constexpr(1, world_size):" not in prefix
     assert "for peer in cutlass.range_constexpr(1, world_size):" in body
     assert "peer_signal_address = Int64(signals[peer].toint())" in body
-    assert body.count("_membar_sys()") == 1
-    assert body.count("_store_relaxed_sys_u32(") == 1
-    assert body.count("_load_relaxed_sys_u32(") == 2
+    assert prefix.count("_fence_acq_rel_sys()") == 1
+    assert body.count("_store_release_sys_u32(") == 1
+    assert body.count("_load_acquire_sys_u32(") == 2
+    assert body.count("_fence_acquire_sys()") == 1
     assert "Int64(bidx) * Int64(_MAX_RANKS)" in body
     assert "Int64(tidx) * Int64(_FLAG_STRIDE)" in body
-    assert body.index("_membar_sys()") < body.index("cute.arch.load(self_ptr")
+    assert (
+        source.index("_fence_acq_rel_sys()")
+        < source.index("cute.arch.load(self_ptr")
+        < source.index("_fence_acquire_sys()")
+    )
 
 
 def test_graph_slot_delta_encoding_keeps_scaled_offsets_64_bit() -> None:
@@ -471,7 +476,9 @@ def test_all_gather_pushes_segments_and_reads_only_local_memory() -> None:
 
     from b12x.comm.pcie import _dcp_a2a_cute as kernels
 
-    gather_source = inspect.getsource(kernels._AllGatherHeadsLaunch.gather)
+    gather_source = inspect.getsource(
+        kernels._AllGatherHeadsLaunch._gather_push_generic
+    )
     multi_peer_source = gather_source.split(
         "local_tiles = batch * tiles_per_rank", maxsplit=1
     )[1]

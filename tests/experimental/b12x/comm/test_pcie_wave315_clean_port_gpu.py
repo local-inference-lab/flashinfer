@@ -94,8 +94,10 @@ def _tp3_wave315_worker(rank: int, world_size: int, port: int) -> None:
         )
         try:
             assert dma.all_reduce_capable is False
-            assert dma._use_ag_1hop is True
-            assert dma._use_rs_1hop is True
+            assert dma._use_ag_1hop is None
+            assert dma._use_rs_1hop is None
+            assert dma._resolve_ag_1hop((256, 256, 256)) is (world_size == 3)
+            assert dma._resolve_rs_1hop() is (world_size == 3)
             assert dma._use_ag_phase_lock is None
             assert dma.half_slot_all_reduce is True
             assert dma._use_sym_ag_fast == 1

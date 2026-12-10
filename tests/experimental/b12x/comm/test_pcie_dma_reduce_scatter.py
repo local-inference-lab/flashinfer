@@ -521,3 +521,37 @@ def test_dma_execution_state_prime_validates_rs_only_shapes() -> None:
         out=torch.empty((6, 16), dtype=torch.bfloat16),
     )
     assert rs_calls == [((6, 16), (2, 16))]
+
+
+def test_tp3_reduce_scatter_1hop_auto_selection() -> None:
+    """TP3 RS defaults to ring on full-slot channels, 1-hop when RS-only or p2p_done_event is set."""
+    rt = _stub_channel(world_size=3, max_bytes=3 * 4096)
+    rt.all_reduce_capable = True
+    rt._scratch_slots = 4
+    rt._use_rs_1hop = None
+
+    # Full-slot TP3 without p2p_done_event uses faster ring RS.
+    assert rt._resolve_rs_1hop() is False
+    # Requesting p2p_done_event auto-enables 1-hop RS.
+    assert rt._resolve_rs_1hop(p2p_done_event=SimpleNamespace()) is True
+
+    # Reduced scratch slots (< 2*world - 3 == 3) or all_reduce_capable=False auto-enables 1-hop.
+    rt._scratch_slots = 2
+    assert rt._resolve_rs_1hop() is True
+    rt._scratch_slots = 4
+    rt.all_reduce_capable = False
+    assert rt._resolve_rs_1hop() is True
+
+    # Explicit overrides always win on TP3.
+    rt._use_rs_1hop = False
+    assert rt._resolve_rs_1hop() is False
+    rt.all_reduce_capable = True
+    rt._use_rs_1hop = True
+    assert rt._resolve_rs_1hop() is True
+
+    # Non-TP3 channels never select TP3 1-hop.
+    for ws in (2, 4):
+        other = _stub_channel(world_size=ws, max_bytes=ws * 4096)
+        other._use_rs_1hop = True
+        other.all_reduce_capable = False
+        assert other._resolve_rs_1hop() is False

@@ -32,11 +32,7 @@ from ._dcp_cute_common import (
     _fence_acq_rel_sys,
     _fence_acquire_sys,
     _load_acquire_sys_u32,
-    _load_relaxed_sys_u32,
-    _membar_sys,
-    _store_relaxed_sys_u32,
     _store_release_sys_u32,
-    _threadfence_sys,
     block_pair_barrier,
 )
 from ._cute_intrinsics import (
@@ -1826,7 +1822,7 @@ class _AllGatherHeadsLaunch(_DCPA2ABase):
         local_packs = local_heads * packs_per_head
         tiles_per_rank = (local_packs + Int32(31)) // Int32(32)
         if cutlass.const_expr(self._world_size == 2 and self._gather_pull):
-            # World-2 pull (opt-in, B12X_PCIE_DCP_GATHER_PULL=1): the generic pull plane
+            # World-2 pull (opt-in via gather_pull=True): the generic pull plane
             # with one peer; small payloads keep the TP2 push below.
             if batch * local_packs >= Int32(self._pull_min_packs):
                 self._gather_pull_generic(

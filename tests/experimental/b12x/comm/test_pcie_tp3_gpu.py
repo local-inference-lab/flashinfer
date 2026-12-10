@@ -191,10 +191,9 @@ def _tp3_worker(rank: int, world_size: int, port: int) -> None:
                     )
                     assert (out.float() - ref.float()).abs().max().item() <= 2e-2
 
-            # Toggle pull ("1") and default staggered push ("0") within the same
+            # Toggle pull (True) and staggered push (False) within the same
             # PreparationSession to exercise compile_dcp_surface context_key and capture pinning.
             for mode in ("1", "0"):
-                os.environ["B12X_PCIE_DCP_GATHER_PULL"] = mode
                 gather_call = dict(
                     local_input=torch.zeros(
                         max_batch,
@@ -217,10 +216,8 @@ def _tp3_worker(rank: int, world_size: int, port: int) -> None:
                     "all_gather_heads",
                     gather_call,
                     f"mode-{mode}",
-                    extra_call={"threads": 256},
+                    extra_call={"threads": 256, "gather_pull": mode == "1"},
                 )
-                # Flip env after preparation to prove capture checks pinned query metadata.
-                os.environ["B12X_PCIE_DCP_GATHER_PULL"] = "0" if mode == "1" else "1"
                 for batch in (1, 2, 16, 48, 64):
                     all_q = [
                         torch.randn(
@@ -275,7 +272,6 @@ def _tp3_worker(rank: int, world_size: int, port: int) -> None:
                         out, torch.cat([q * (step + 1) for q in all_q], dim=1)
                     )
                 dist.barrier()
-            os.environ.pop("B12X_PCIE_DCP_GATHER_PULL", None)
         finally:
             session.close()
             dcp.close()

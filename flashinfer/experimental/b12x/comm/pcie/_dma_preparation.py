@@ -319,7 +319,7 @@ def plan(
         int(query.setup["slab_nbytes"])
         + int(query.setup.get("local_accum_nbytes", 0))
         + int(query.setup["stage_nbytes"])
-        + int(query.setup.get("counter_bytes", 3 * int(query.setup["flag_slots"]) * 4))
+        + int(query.setup.get("counter_bytes", 0))
     )
     memory = FixedMemoryRequirements(
         MemoryRequirements(

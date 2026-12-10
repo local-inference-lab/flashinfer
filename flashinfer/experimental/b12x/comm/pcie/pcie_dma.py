@@ -450,8 +450,8 @@ class PCIeDmaAllReduce:
         all_reduce_capable: bool = True,
         scratch_slots: Optional[int] = None,
         use_memop_sync: bool = False,
-        use_ag_1hop: bool = True,
-        use_rs_1hop: bool = True,
+        use_ag_1hop: Optional[bool] = None,
+        use_rs_1hop: Optional[bool] = None,
         use_ag_phase_lock: Optional[bool] = None,
         half_slot_all_reduce: bool = True,
         use_a2a_dma_copy: bool = True,
@@ -691,8 +691,13 @@ class PCIeDmaAllReduce:
             self._use_memop_sync = all(gathered)
         else:
             self._use_memop_sync = False
-        self._use_ag_1hop = bool(use_ag_1hop)
-        self._use_rs_1hop = bool(use_rs_1hop)
+        self._use_ag_1hop: Optional[bool] = (
+            None if use_ag_1hop is None else bool(use_ag_1hop)
+        )
+        self._use_rs_1hop: Optional[bool] = (
+            None if use_rs_1hop is None else bool(use_rs_1hop)
+        )
+        self._last_ag_scratch_1hop: Optional[bool] = None
         if sym_ag_fast_mode not in (0, 1, 2, 3):
             raise ValueError(
                 f"sym_ag_fast_mode must be 0, 1, 2, or 3, got {sym_ag_fast_mode!r}"
@@ -1751,6 +1756,31 @@ class PCIeDmaAllReduce:
         self._finish_done_barrier(main, use_memop=use_memop)
         return out
 
+    def _resolve_ag_1hop(self, active_bytes: Sequence[int]) -> bool:
+        if self.world_size != 3:
+            return False
+        pref = getattr(self, "_use_ag_1hop", None)
+        if pref is not None:
+            return bool(pref)
+        if not getattr(self, "all_reduce_capable", True):
+            return True
+        return not (active_bytes[0] == active_bytes[1] == active_bytes[2])
+
+    def _resolve_rs_1hop(
+        self, *, p2p_done_event: Optional[torch.cuda.Event] = None
+    ) -> bool:
+        if self.world_size != 3:
+            return False
+        pref = getattr(self, "_use_rs_1hop", None)
+        if pref is not None:
+            return bool(pref)
+        return (
+            not getattr(self, "all_reduce_capable", True)
+            or getattr(self, "_scratch_slots", 2 * (self.world_size - 1))
+            < 2 * self.world_size - 3
+            or p2p_done_event is not None
+        )
+
     def _run_prepared_all_gather(
         self,
         inp: torch.Tensor,
@@ -1840,7 +1870,7 @@ class PCIeDmaAllReduce:
 
         use_memop = getattr(self, "_use_memop_sync", False)
         const_one = self._const_one.data_ptr() if use_memop else 0
-        use_1hop = world == 3 and getattr(self, "_use_ag_1hop", True)
+        use_1hop = self._resolve_ag_1hop(active_bytes)
         sym_ag_mode = int(getattr(self, "_use_sym_ag_fast", 1))
         is_sym_tp3 = use_1hop and active_bytes[0] == active_bytes[1] == active_bytes[2]
         sym_skip_phase_lock = is_sym_tp3 and sym_ag_mode in (1, 3)
@@ -2259,7 +2289,8 @@ class PCIeDmaAllReduce:
 
         use_memop = getattr(self, "_use_memop_sync", False)
         const_one = self._const_one.data_ptr() if use_memop else 0
-        use_1hop = world == 3 and getattr(self, "_use_ag_1hop", True)
+        use_1hop = self._resolve_ag_1hop(active_bytes)
+        self._last_ag_scratch_1hop = use_1hop
         self._input_ready.record(main)
 
         if use_1hop:
@@ -2487,7 +2518,16 @@ class PCIeDmaAllReduce:
         main = torch.cuda.current_stream(self.device)
         use_memop = getattr(self, "_use_memop_sync", False)
         const_one = self._const_one.data_ptr() if use_memop else 0
-        use_1hop = world == 3 and getattr(self, "_use_ag_1hop", True)
+        last_1hop = getattr(self, "_last_ag_scratch_1hop", None)
+        if last_1hop is not None:
+            use_1hop = world == 3 and bool(last_1hop)
+        else:
+            ag_pref = getattr(self, "_use_ag_1hop", None)
+            use_1hop = world == 3 and (
+                bool(ag_pref)
+                if ag_pref is not None
+                else not getattr(self, "all_reduce_capable", True)
+            )
         if use_1hop:
             if use_memop:
                 kernels.dma_memop_barrier_sys()
@@ -2604,7 +2644,7 @@ class PCIeDmaAllReduce:
 
         use_memop = getattr(self, "_use_memop_sync", False)
         const_one = self._const_one.data_ptr() if use_memop else 0
-        use_1hop = world == 3 and getattr(self, "_use_rs_1hop", True)
+        use_1hop = self._resolve_rs_1hop(p2p_done_event=p2p_done_event)
         self._input_ready.record(main)
 
         if use_1hop:

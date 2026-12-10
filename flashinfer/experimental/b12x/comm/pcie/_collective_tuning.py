@@ -41,7 +41,6 @@ _PAYLOAD_READY_TRANSPORTS = frozenset(
     (
         "remote_push_full",
         "remote_push_rsag",
-        "remote_push_rsag_x8",
         "tp8_island2_oneshot",
         "tp8_island2_rsag",
         "tp8_topo224_rsag",
@@ -638,7 +637,7 @@ def _bucket(query):
             alternatives[name]["has_addend"] = True
         if call.get("has_live_rows", False):
             alternatives[name]["has_live_rows"] = True
-        if setup.get("payload_ready_max_blocks", 36) != 36:
+        if int(setup.get("payload_ready_max_blocks", 36)) > 36:
             alternatives[name]["payload_ready_max_blocks"] = int(
                 setup["payload_ready_max_blocks"]
             )

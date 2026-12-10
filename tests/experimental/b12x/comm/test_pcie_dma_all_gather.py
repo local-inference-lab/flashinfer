@@ -1919,3 +1919,61 @@ def test_pcie_dma_cuda_graph_max_connections_1_deadlock_gpu(
         f"CUDA_DEVICE_MAX_CONNECTIONS=1 graph test failed (rc={result.returncode}):\n"
         f"STDOUT:\n{result.stdout}\nSTDERR:\n{result.stderr}"
     )
+
+
+def test_tp3_all_gather_1hop_auto_selection_and_scratch_release_parity(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """TP3 AG defaults to ring on full-slot symmetric shards, 1-hop on asymmetric or RS-only."""
+    rt = _stub_channel(world_size=3, max_bytes=3 * 4096)
+    rt.all_reduce_capable = True
+    rt._use_ag_1hop = None
+    rt._last_ag_scratch_1hop = None
+
+    # Full-slot symmetric TP3 stays on ring; asymmetric shards switch to 1-hop.
+    assert rt._resolve_ag_1hop((512, 512, 512)) is False
+    assert rt._resolve_ag_1hop((512, 256, 512)) is True
+    assert rt._resolve_ag_1hop((512, 0, 512)) is True
+
+    # Explicit overrides always win on TP3.
+    rt._use_ag_1hop = True
+    assert rt._resolve_ag_1hop((512, 512, 512)) is True
+    rt._use_ag_1hop = False
+    assert rt._resolve_ag_1hop((512, 0, 512)) is False
+
+    # all_reduce_capable=False auto-enables 1-hop even for symmetric shards.
+    rt._use_ag_1hop = None
+    rt.all_reduce_capable = False
+    assert rt._resolve_ag_1hop((512, 512, 512)) is True
+
+    # Non-TP3 channels never select TP3 1-hop.
+    rt4 = _stub_channel(world_size=4, max_bytes=4 * 4096)
+    rt4._use_ag_1hop = True
+    rt4.all_reduce_capable = False
+    assert rt4._resolve_ag_1hop((512, 0, 512, 512)) is False
+
+    # release_all_gather_scratch follows _last_ag_scratch_1hop recorded by all_gather_to_scratch.
+    rt.all_reduce_capable = True
+    rt._use_ag_1hop = None
+    rt._use_memop_sync = False
+    rt._flags_base = [1000, 2000, 3000]
+    rt._send_counters_base = 4000
+    rt._wait_counters_base = 5000
+    calls: list[str] = []
+    rt._kernels = SimpleNamespace(
+        dma_set_flag=lambda *_args: calls.append("set_flag"),
+        dma_wait_flag=lambda *_args: calls.append("wait_flag"),
+    )
+    rt._finish_done_barrier = lambda *_args, **_kwargs: calls.append("ring_done")
+    _, state = _stub_prepared_plan(rt)
+    monkeypatch.setattr(torch.cuda, "set_device", lambda _d: None)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda _d: SimpleNamespace())
+
+    rt._last_ag_scratch_1hop = True
+    rt._release_prepared_all_gather_scratch(state=state)
+    assert calls == ["set_flag", "set_flag", "wait_flag", "wait_flag"]
+
+    calls.clear()
+    rt._last_ag_scratch_1hop = False
+    rt._release_prepared_all_gather_scratch(state=state)
+    assert calls == ["ring_done"]

@@ -3421,16 +3421,9 @@ def test_trimmed_oneshot_rejects_tp8_payload_ready_transports(transport: str) ->
 
 
 def test_oneshot_alternatives_omits_tp8_transports_when_has_live_rows() -> None:
-    from b12x.comm.pcie._collective_tuning import (
-        _PAYLOAD_READY_TRANSPORTS,
-        oneshot_alternatives,
-    )
-    from b12x.comm.pcie._oneshot_cute import _LAMPORT_TRANSPORTS
+    from b12x.comm.pcie._collective_tuning import oneshot_alternatives
     from b12x.comm.pcie._tuning import PcieQuery
     from b12x.preparation import FrozenMapping
-
-    assert "remote_push_rsag_x8" in _LAMPORT_TRANSPORTS
-    assert "remote_push_rsag_x8" in _PAYLOAD_READY_TRANSPORTS
 
     base_call = {
         "dtype": "bfloat16",
