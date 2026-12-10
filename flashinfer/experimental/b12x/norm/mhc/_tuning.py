@@ -230,7 +230,7 @@ def _default_config(query, device):
         if query.lagged_mix and (
             not _tf32_eligible(query)
             or query.max_tokens < _LAGGED_TMA_MIN_TOKENS
-            or (query.max_tokens >= 1024 and mhc_wave_align_enabled(query))
+            or (query.max_tokens >= 1024 and mhc_wave_align_enabled(query, device))
         ):
             tile_m = 64 if query.max_tokens >= 1024 else 16
             return _fused_config(query, tile_m=tile_m)
@@ -384,9 +384,13 @@ def _fused_eligible(query):
     )
 
 
-def mhc_wave_align_enabled(query: MhcQuery | None = None) -> bool:
-    """Return True when prefill fused mHC races wave-aligned k_splits."""
-    del query
+def mhc_wave_align_enabled(query: MhcQuery | None = None, device=None) -> bool:
+    """Return True when prefill fused mHC races wave-aligned k_splits on >=128-SM GPUs."""
+    if query is not None and query.max_tokens < 1024:
+        return False
+    sms = None if device is None else getattr(device, "sm_count", None)
+    if sms is not None and int(sms) < 128:
+        return False
     return True
 
 
@@ -406,13 +410,13 @@ def _fused_k_splits_legal(
     return False
 
 
-def _fused_k_splits_candidates(query):
+def _fused_k_splits_candidates(query, device=None):
     total_steps = query.hidden_size // 32
     if query.max_tokens < 512:
         return (total_steps,)
-    # At M >= 1024, cap k_splits <= 20 so hot-L2 Stage 1 never picks ks=40/80
+    # At M >= 1024 on >=128-SM GPUs, cap k_splits <= 20 so hot-L2 Stage 1 never picks ks=40/80
     # (12.8-25.6 MB partial scratch that thrashes cold L2 and inflates scratch).
-    if query.max_tokens >= 1024 and mhc_wave_align_enabled(query):
+    if query.max_tokens >= 1024 and mhc_wave_align_enabled(query, device):
         pool = (8, 10, 16, 20)
     else:
         pool = (8, 10, 16, 20, 40, 80)
@@ -567,7 +571,7 @@ def _tuning_parameters(query: MhcQuery, device: DeviceIdentity | None):
             if query.max_tokens < 256
             else (16, 32, 64)
         ),
-        "fused_k_splits": _fused_k_splits_candidates(query),
+        "fused_k_splits": _fused_k_splits_candidates(query, device),
         "lagged_prepare": (False, True) if query.lagged_mix else (False,),
         "partials_per_cta": (int(partials),)
         if partials not in (None, "")
@@ -693,7 +697,7 @@ def _tuning_parameters(query: MhcQuery, device: DeviceIdentity | None):
             query.lagged_mix
             and pin is None
             and query.max_tokens >= 1024
-            and mhc_wave_align_enabled(query)
+            and mhc_wave_align_enabled(query, device)
         ):
             return p["backend"] == "tf32_fused"
         return True

@@ -32,6 +32,39 @@ def supports_combine_norm(
     return True
 
 
+def supports_engram_mix_blocks4(
+    *,
+    streams: int = 4,
+    hidden_size: int | None = None,
+    dtype: torch.dtype | None = None,
+) -> bool:
+    """Return True when native 4-block CuTe ``engram_mix_blocks4`` supports the shape/dtype."""
+    streams_i = int(streams)
+    if streams_i != 4:
+        return False
+    if dtype is not None and dtype != torch.bfloat16:
+        return False
+    if hidden_size is not None:
+        hidden_i = int(hidden_size)
+        if hidden_i <= 0 or ((streams_i + 1) * hidden_i) % 4 != 0:
+            return False
+    return True
+
+
+def supports_fused_post_engram_mix_blocks4(
+    *,
+    streams: int = 4,
+    hidden_size: int | None = None,
+    dtype: torch.dtype | None = None,
+) -> bool:
+    """Return True when prefill-only fused ``MHCPost + EngramMixBlocks4`` supports the shape/dtype."""
+    return supports_engram_mix_blocks4(
+        streams=streams,
+        hidden_size=hidden_size,
+        dtype=dtype,
+    )
+
+
 def require_cute_combine_norm(
     *,
     state: torch.Tensor,
@@ -137,4 +170,6 @@ __all__ = [
     "is_qwen_combine_norm_contract",
     "require_cute_combine_norm",
     "supports_combine_norm",
+    "supports_engram_mix_blocks4",
+    "supports_fused_post_engram_mix_blocks4",
 ]

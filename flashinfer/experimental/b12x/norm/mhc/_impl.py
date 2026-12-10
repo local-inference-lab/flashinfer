@@ -227,6 +227,28 @@ def _fused_l2_chunk_tokens(hidden_size: int) -> int:
     return max(64, (raw // 64) * 64)
 
 
+def is_same_row_inplace(a: torch.Tensor, b: torch.Tensor) -> bool:
+    """Return True when ``a`` and ``b`` alias the exact same row-aligned storage."""
+    if a is b:
+        return True
+    if (
+        torch.compiler.is_compiling()
+        or a.device.type == "meta"
+        or b.device.type == "meta"
+        or isinstance(a, torch._subclasses.fake_tensor.FakeTensor)
+        or isinstance(b, torch._subclasses.fake_tensor.FakeTensor)
+    ):
+        return False
+    return (
+        a.device == b.device
+        and a.data_ptr() != 0
+        and a.data_ptr() == b.data_ptr()
+        and a.shape == b.shape
+        and a.stride() == b.stride()
+        and a.dtype == b.dtype
+    )
+
+
 def _has_cross_chunk_overlap(
     outputs: tuple[torch.Tensor, ...],
     token_inputs: tuple[torch.Tensor, ...],
@@ -241,14 +263,8 @@ def _has_cross_chunk_overlap(
             if shared_in is not None and overlaps(out_buf, shared_in):
                 return True
         for tok_in in token_inputs:
-            if overlaps(out_buf, tok_in):
-                same_row_inplace = (
-                    out_buf.data_ptr() == tok_in.data_ptr()
-                    and out_buf.shape == tok_in.shape
-                    and out_buf.element_size() == tok_in.element_size()
-                )
-                if not same_row_inplace:
-                    return True
+            if overlaps(out_buf, tok_in) and not is_same_row_inplace(out_buf, tok_in):
+                return True
     return False
 
 
@@ -1561,14 +1577,9 @@ def _b12x_mhc_post_pre_impl(
     _require_contiguous(post_out, name="post_out")
     _require_contiguous(comb_out, name="comb_out")
     if overlaps(residual_out, residual):
-        same_row_inplace = (
-            residual_out.data_ptr() == residual.data_ptr()
-            and residual_out.shape == residual.shape
-            and residual_out.dtype == residual.dtype
-        )
-        if not same_row_inplace:
+        if not is_same_row_inplace(residual_out, residual):
             raise ValueError(
-                "post_pre residual_out may only alias residual with identical pointer, shape, and dtype"
+                "post_pre residual_out may only alias residual with identical pointer, shape, stride, and dtype"
             )
         if not supports_inplace_post_pre(_state):
             raise ValueError(

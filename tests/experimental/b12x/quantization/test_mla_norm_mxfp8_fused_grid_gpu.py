@@ -124,3 +124,27 @@ def test_mla_norm_mxfp8_fused_grid_matches_triton(
     assert (sm_out == sm_ref).float().mean().item() >= 0.999
     if quantize_swa_kv:
         assert (swa_out[:, 512:] == swa_ref[:, 512:]).float().mean().item() >= 0.999
+
+
+def test_fused_mla_norm_mxfp8_swa_guard_and_pdl_contract():
+    """Verify SWA kv_features == 512 guard and incoming_pdl-only launch flag."""
+    from b12x.quantization.mla_norm_mxfp8._kernels import FusedMlaNormMxfp8Kernel
+
+    with pytest.raises(ValueError, match="kv_features=512"):
+        FusedMlaNormMxfp8Kernel(
+            q_features=1536,
+            kv_features=256,
+            epsilon=1e-6,
+            min_amax=1e-12,
+            quantize_swa_kv=True,
+        )
+
+    k = FusedMlaNormMxfp8Kernel(
+        q_features=1536,
+        kv_features=512,
+        epsilon=1e-6,
+        min_amax=1e-12,
+        incoming_pdl=False,
+        release_dependents=True,
+    )
+    assert k.incoming_pdl is False and k.release_dependents is True

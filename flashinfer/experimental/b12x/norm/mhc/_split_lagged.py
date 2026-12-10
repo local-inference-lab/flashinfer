@@ -73,9 +73,9 @@ from b12x.comm.pcie._cute_intrinsics import (
     unpack_bf16x2,
 )
 from b12x.comm.pcie._oneshot_cute import (
-    _LAMPORT_GRAPH_ARRIVED_OFFSET,
-    _LAMPORT_GRAPH_EPOCH_OFFSET,
     _MAX_RANKS,
+    _PLAIN_GRAPH_ARRIVED_OFFSET,
+    _PLAIN_GRAPH_EPOCH_OFFSET,
 )
 
 from ._fused_tf32 import _pack_bf16_pair
@@ -606,8 +606,10 @@ class ClusterMhcPostYNorm:
         self.norm_is_bf16 = bool(norm_is_bf16)
         self.packs = self.hidden // 8
         self.cluster_size = int(cluster_size)
-        if self.cluster_size < 1:
-            raise ValueError(f"cluster_size must be >= 1, got {self.cluster_size}")
+        if self.cluster_size not in CLUSTER_AR_MHC_CLUSTER_SIZES:
+            raise ValueError(
+                f"cluster_size must be in {CLUSTER_AR_MHC_CLUSTER_SIZES}, got {self.cluster_size}"
+            )
         if self.packs % self.cluster_size != 0:
             raise ValueError(
                 f"hidden packs ({self.packs}) must be divisible by cluster_size ({self.cluster_size})"
@@ -1062,7 +1064,13 @@ class ReadOnlyFnPartialM8:
     launch through SM120 PDL.
     """
 
-    def __init__(self, hidden: int, num_partials: int | None = None):
+    def __init__(
+        self,
+        hidden: int,
+        num_partials: int | None = None,
+        *,
+        use_pdl: bool = True,
+    ):
         self.hidden = int(hidden)
         self.k_total = 4 * self.hidden
         self.k_tiles = self.hidden // 32
@@ -1072,6 +1080,7 @@ class ReadOnlyFnPartialM8:
                 f"ReadOnlyFnPartialM8 num_partials must be in [1, {self.k_tiles}], got {self.num_partials}"
             )
         self.max_iters = (self.k_tiles + self.num_partials - 1) // self.num_partials
+        self.use_pdl = bool(use_pdl)
 
     @cute.jit
     def __call__(
@@ -1091,7 +1100,7 @@ class ReadOnlyFnPartialM8:
             grid=(self.num_partials, 1, 1),
             block=(256, 1, 1),
             stream=stream,
-            use_pdl=True,
+            use_pdl=self.use_pdl,
         )
 
     @cute.kernel
@@ -1134,8 +1143,6 @@ class ReadOnlyFnPartialM8:
 
         total0, total1 = Float32(0.0), Float32(0.0)
         sq_r_acc = Float32(0.0)
-
-        cute.arch.griddepcontrol_wait()
 
         for step in cutlass.range_constexpr(self.max_iters):
             k_tile = bid + Int32(step * self.num_partials)
@@ -1180,7 +1187,7 @@ class ReadOnlyFnPartialM8:
                     cute.arch.cp_async_commit_group()
                     cute.arch.cp_async_wait_group(0)
 
-                if const_expr(step == 0):
+                if const_expr(self.use_pdl and step == 0):
                     cute.arch.griddepcontrol_wait()
 
                 # 16 threads per token load 128 contiguous BF16 values (256B = 16 x 16B) into SMEM.
@@ -1433,8 +1440,6 @@ class ReadOnlyFnPartial:
             Float32(0.0),
             Float32(0.0),
         )
-
-        cute.arch.griddepcontrol_wait()
 
         for step in cutlass.range_constexpr(self.max_iters):
             cur_b = (
@@ -2717,6 +2722,17 @@ def _readonly_fn_cache_context_key(
     m8_k_steps: int | None = None,
     ro_k_steps: int | None = None,
 ):
+    need_fused_m18 = (
+        max_tokens is None or int(max_tokens) <= SPLIT_LAGGED_FUSED_MAX_TOKENS
+    )
+    auto_fused_m18 = need_fused_m18 and (
+        m8_grid_ctas is None or (int(hidden) // 32) % int(m8_grid_ctas) != 0
+    )
+    sm_count = (
+        _available_sm_count(ordinal)
+        if (m8_grid_ctas is None or wide_grid_ctas is None or auto_fused_m18)
+        else None
+    )
     return (
         None
         if m8_grid_ctas is not None
@@ -2724,6 +2740,7 @@ def _readonly_fn_cache_context_key(
         None
         if wide_grid_ctas is not None
         else mhc_ro_k_steps(hidden, k_steps=ro_k_steps),
+        sm_count,
     )
 
 
@@ -2775,10 +2792,12 @@ def compile_readonly_fn_sinkhorn(
         else int(wide_grid_ctas)
     )
     total_splits = hidden // 32
-    if m8_grid_ctas is not None and total_splits % int(m8_grid_ctas) == 0:
-        fused_m18_ctas = int(m8_grid_ctas)
-    else:
-        fused_m18_ctas = readonly_fn_fused_m18_grid_ctas(hidden, sm_count)
+    fused_m18_ctas = None
+    if need_fused_m18:
+        if m8_grid_ctas is not None and total_splits % int(m8_grid_ctas) == 0:
+            fused_m18_ctas = int(m8_grid_ctas)
+        else:
+            fused_m18_ctas = readonly_fn_fused_m18_grid_ctas(hidden, sm_count)
 
     fake_p = (
         make_ptr(BFloat16, 16, cute.AddressSpace.gmem, assumed_align=16),
@@ -3350,8 +3369,6 @@ class ClusterMhcAllReducePostYNorm:
         self.norm_is_bf16 = bool(norm_is_bf16)
         self.packs = self.hidden // 8
         self.cluster_size = int(cluster_size)
-        if self.cluster_size < 1:
-            raise ValueError(f"cluster_size must be >= 1, got {self.cluster_size}")
         if self.cluster_size not in CLUSTER_AR_MHC_CLUSTER_SIZES:
             raise ValueError(
                 f"cluster_size must be in {CLUSTER_AR_MHC_CLUSTER_SIZES}, got {self.cluster_size}"
@@ -3476,7 +3493,7 @@ class ClusterMhcAllReducePostYNorm:
         if const_expr(self.device_slot_selection):
             self_signal = Int64(signal_ptrs[self.rank])
             generation = ld_relaxed_gpu_u32(
-                self_signal + Int64(_LAMPORT_GRAPH_EPOCH_OFFSET)
+                self_signal + Int64(_PLAIN_GRAPH_EPOCH_OFFSET)
             )
             # Every thread's epoch load must complete before the CTA barrier so
             # the final CTA cannot advance the epoch ahead of a pending load.
@@ -3485,8 +3502,8 @@ class ClusterMhcAllReducePostYNorm:
             slot_table = peer_ptrs + Int64(slot) * Int64(_MAX_RANKS)
             if tid == Int32(0):
                 plain_graph_epoch_arrive(
-                    self_signal + Int64(_LAMPORT_GRAPH_EPOCH_OFFSET),
-                    self_signal + Int64(_LAMPORT_GRAPH_ARRIVED_OFFSET),
+                    self_signal + Int64(_PLAIN_GRAPH_EPOCH_OFFSET),
+                    self_signal + Int64(_PLAIN_GRAPH_ARRIVED_OFFSET),
                     Uint32(gdim_x) * Uint32(gdim_y),
                 )
 

@@ -426,6 +426,7 @@ def prepare_reduce_norm(
     split_k_slices = int(projection.core.lowering.policy.split_k_slices)
     trim_q = _should_trim_q(spec.rows)
     device = torch.device(projection.core.device)
+    effective_swa_slot_dtype = swa_slot_dtype if fuse_swa_write else torch.uint8
     _program(
         device.index,
         spec.rows,
@@ -440,7 +441,7 @@ def prepare_reduce_norm(
         bool(write_scale_rows),
         bool(fuse_swa_write),
         int(swa_page_size),
-        swa_slot_dtype,
+        effective_swa_slot_dtype,
         bool(write_kv),
         split_k_slices,
         bool(skip_q8),
@@ -540,7 +541,7 @@ def reduce_norm_partials(
         swa_slots_arg = scale_mma
         swa_block_stride = 0
         swa_slot_capacity = 0
-        swa_slot_dtype = torch.int64
+        swa_slot_dtype = scale_mma.dtype
     use_trim_q = _should_trim_q(rows) if trim_q is None else bool(trim_q)
     angles_arg = partials if angles is None else angles
     total = rows * _TOTAL_FEATURES
@@ -665,7 +666,7 @@ class _NormalizePartials:
             swa_slots = rest[-1]
             swa_block_stride = 0
             swa_slot_capacity = 0
-            swa_slot_dtype = torch.int64
+            swa_slot_dtype = swa_slots.dtype
         launch = _program(
             partials.device.index,
             self.rows,

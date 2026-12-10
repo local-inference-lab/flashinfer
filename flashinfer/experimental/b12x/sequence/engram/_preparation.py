@@ -119,7 +119,7 @@ def compile_engram(query_payload, config_payload, ordinal):
                 num_warps=1,
                 grid=(t, 1, 1),
             ),
-            kernels._hash.warmup(
+            kernels._hash_vec.warmup(
                 p["compressed"],
                 p["starts"],
                 p["slots"],
@@ -130,9 +130,16 @@ def compile_engram(query_payload, config_payload, ordinal):
                 p["primes"],
                 p["offsets"],
                 p["hashes"],
-                query.pad_id,
-                num_warps=1,
-                grid=(t, 24, 1),
+                t,
+                PAD=query.pad_id,
+                BLOCK_T=kernels._HASH_VEC_BLOCK_T,
+                NUM_HEADS=kernels._HASH_VEC_NUM_HEADS,
+                num_warps=kernels._HASH_VEC_NUM_WARPS,
+                grid=(
+                    (t + kernels._HASH_VEC_BLOCK_T - 1) // kernels._HASH_VEC_BLOCK_T,
+                    1,
+                    1,
+                ),
             ),
         )
 

@@ -247,11 +247,6 @@ _FUSED_MLA_NORM_CACHE: dict[tuple[object, ...], object] = {}
 register_program_cache(_FUSED_MLA_NORM_CACHE, lock=_FUSED_MLA_NORM_LOCK)
 
 
-def mla_norm_fused_grid_enabled() -> bool:
-    """Return True when single-grid CuTeDSL MLA norm+MXFP8 is enabled."""
-    return True
-
-
 def _add_f32(a: Float32, b: Float32) -> Float32:
     return a + b
 
@@ -338,6 +333,11 @@ class FusedMlaNormMxfp8Kernel:
                 f"kv_rope_dim must be a multiple of 8 <= kv_features, got {self.kv_rope_dim}"
             )
         self.quantize_swa_kv = bool(quantize_swa_kv)
+        if self.quantize_swa_kv and self.kv_features != 512:
+            raise ValueError(
+                "FusedMlaNormMxfp8Kernel quantize_swa_kv=True requires "
+                f"kv_features=512, got {self.kv_features}"
+            )
         self.write_kv_bf16 = bool(write_kv_bf16)
 
     @cute.jit
@@ -379,7 +379,7 @@ class FusedMlaNormMxfp8Kernel:
             grid=(num_rows, 1, 1),
             block=(self.threads, 1, 1),
             stream=stream,
-            use_pdl=(self.incoming_pdl or self.release_dependents),
+            use_pdl=self.incoming_pdl,
         )
 
     @cute.jit
@@ -767,48 +767,49 @@ def mla_norm_mxfp8_fused_grid(
     kw_dt = BFloat16 if kw_is_bf16 else Float32
     cos_stride = int(cos.stride(0)) if (kv_rope_dim > 0 and cos is not None) else 0
     sin_stride = int(sin.stride(0)) if (kv_rope_dim > 0 and sin is not None) else 0
-    args = (
-        _p(projected, BFloat16, projected, 16),
-        _p(qw, qw_dt, qw, 16),
-        _p(kw, kw_dt, kw, 16),
-        _p(query, BFloat16, projected, 16),
-        _p(kv, BFloat16, projected, 16),
-        _p(values_base, Uint8, values_base, 16),
-        _p(scale_rows_base, Uint8, scale_mma_base, 4),
-        _p(scale_mma_base, Uint8, scale_mma_base, 16),
-        _p(angles, Float32, projected, 16),
-        _p(cos, Float32, projected, 16),
-        _p(sin, Float32, projected, 16),
-        _p(kv_swa_out, Uint8, scale_mma_base, 16),
-        Int64(cos_stride),
-        Int64(sin_stride),
-        Int32(rows),
-        current_cuda_stream(),
-    )
-    with _FUSED_MLA_NORM_LOCK:
-        compiled = _FUSED_MLA_NORM_CACHE.get(cache_key)
-    if compiled is None:
-        kernel = FusedMlaNormMxfp8Kernel(
-            q_features=q_features,
-            kv_features=kv_features,
-            epsilon=epsilon,
-            min_amax=min_amax,
-            qw_is_bf16=qw_is_bf16,
-            kw_is_bf16=kw_is_bf16,
-            incoming_pdl=incoming_pdl,
-            release_dependents=release_dependents,
-            fuse_kv_rope=fuse_kv_rope,
-            split_angles=split_angles,
-            write_qbf=write_qbf,
-            write_scale_rows=write_scale_rows,
-            kv_rope_dim=kv_rope_dim,
-            quantize_swa_kv=quantize_swa_kv,
-            write_kv_bf16=write_kv_bf16,
+    with torch.cuda.device(device_index):
+        args = (
+            _p(projected, BFloat16, projected, 16),
+            _p(qw, qw_dt, qw, 16),
+            _p(kw, kw_dt, kw, 16),
+            _p(query, BFloat16, projected, 16),
+            _p(kv, BFloat16, projected, 16),
+            _p(values_base, Uint8, values_base, 16),
+            _p(scale_rows_base, Uint8, scale_mma_base, 4),
+            _p(scale_mma_base, Uint8, scale_mma_base, 16),
+            _p(angles, Float32, projected, 16),
+            _p(cos, Float32, projected, 16),
+            _p(sin, Float32, projected, 16),
+            _p(kv_swa_out, Uint8, scale_mma_base, 16),
+            Int64(cos_stride),
+            Int64(sin_stride),
+            Int32(rows),
+            current_cuda_stream(),
         )
-        spec = KernelCompileSpec.from_key(
-            "quantization.mla_norm_mxfp8.fused_grid", 2, spec_key
-        )
-        compiled = compile_cute(kernel, *args, compile_spec=spec)
         with _FUSED_MLA_NORM_LOCK:
-            _FUSED_MLA_NORM_CACHE[cache_key] = compiled
-    run_compiled(compiled, args)
+            compiled = _FUSED_MLA_NORM_CACHE.get(cache_key)
+        if compiled is None:
+            kernel = FusedMlaNormMxfp8Kernel(
+                q_features=q_features,
+                kv_features=kv_features,
+                epsilon=epsilon,
+                min_amax=min_amax,
+                qw_is_bf16=qw_is_bf16,
+                kw_is_bf16=kw_is_bf16,
+                incoming_pdl=incoming_pdl,
+                release_dependents=release_dependents,
+                fuse_kv_rope=fuse_kv_rope,
+                split_angles=split_angles,
+                write_qbf=write_qbf,
+                write_scale_rows=write_scale_rows,
+                kv_rope_dim=kv_rope_dim,
+                quantize_swa_kv=quantize_swa_kv,
+                write_kv_bf16=write_kv_bf16,
+            )
+            spec = KernelCompileSpec.from_key(
+                "quantization.mla_norm_mxfp8.fused_grid", 2, spec_key
+            )
+            compiled = compile_cute(kernel, *args, compile_spec=spec)
+            with _FUSED_MLA_NORM_LOCK:
+                _FUSED_MLA_NORM_CACHE[cache_key] = compiled
+        run_compiled(compiled, args)

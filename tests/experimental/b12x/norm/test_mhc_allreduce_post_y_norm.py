@@ -49,8 +49,8 @@ from b12x.comm.pcie._cute_intrinsics import (
     st_relaxed_sys_global_v4_u32,
 )
 from b12x.comm.pcie._oneshot_cute import (
-    _LAMPORT_GRAPH_ARRIVED_OFFSET,
-    _LAMPORT_GRAPH_EPOCH_OFFSET,
+    _PLAIN_GRAPH_ARRIVED_OFFSET,
+    _PLAIN_GRAPH_EPOCH_OFFSET,
     _MAX_RANKS,
     get_oneshot_launcher,
 )
@@ -243,12 +243,12 @@ class _SimulatedLamportRing:
     def epoch_and_arrived(self, rank: int) -> tuple[int, int]:
         sig = self.signals[rank]
         epoch = int(
-            sig[_LAMPORT_GRAPH_EPOCH_OFFSET : _LAMPORT_GRAPH_EPOCH_OFFSET + 4]
+            sig[_PLAIN_GRAPH_EPOCH_OFFSET : _PLAIN_GRAPH_EPOCH_OFFSET + 4]
             .view(torch.int32)
             .item()
         )
         arrived = int(
-            sig[_LAMPORT_GRAPH_ARRIVED_OFFSET : _LAMPORT_GRAPH_ARRIVED_OFFSET + 4]
+            sig[_PLAIN_GRAPH_ARRIVED_OFFSET : _PLAIN_GRAPH_ARRIVED_OFFSET + 4]
             .view(torch.int32)
             .item()
         )

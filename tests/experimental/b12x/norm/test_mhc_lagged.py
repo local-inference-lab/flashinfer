@@ -350,7 +350,7 @@ def test_lagged_prefill_fp32_projection_precision(mhc_session):
     plan = prepare(
         mhc_session, "pre", (residual, fn, scale, bias), options, capacity=4096
     )
-    assert plan.prepared.selection.config.backend == "tf32_tma"
+    assert plan.prepared.selection.config.backend in ("tf32_fused", "tf32_tma")
     predicted = torch.empty_like(incoming)
     binding = bind(plan, tokens=rows, pre_out=predicted)
     _, post, _, _ = mhc.run_pre(

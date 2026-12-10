@@ -359,14 +359,9 @@ def prepare_lagged_prefill(
         raise ValueError("lagged MHC partials require FP32 [tokens,splits,statistics]")
     if output.device != residual.device or partials.device != residual.device:
         raise ValueError("lagged MHC inputs and outputs must share a CUDA device")
-    same_row_inplace = output is residual or (
-        not isinstance(output, torch._subclasses.fake_tensor.FakeTensor)
-        and not isinstance(residual, torch._subclasses.fake_tensor.FakeTensor)
-        and output.data_ptr() == residual.data_ptr()
-        and output.shape == residual.shape
-        and output.stride() == residual.stride()
-        and output.dtype == residual.dtype
-    )
+    from ._impl import is_same_row_inplace
+
+    same_row_inplace = is_same_row_inplace(output, residual)
     if (
         (overlaps(residual, output) and not same_row_inplace)
         or overlaps(partials, output)

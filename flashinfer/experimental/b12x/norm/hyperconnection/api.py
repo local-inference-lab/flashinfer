@@ -9,6 +9,10 @@ from b12x.preparation.types import require_prepared
 from ..._lib.gating import has_cutlass_dsl, has_triton
 from . import reference
 from . import _kernels
+from ._cute_config import (
+    supports_engram_mix_blocks4,
+    supports_fused_post_engram_mix_blocks4,
+)
 from ._impl import HyperConnectionBinding as Binding
 from ._impl import HyperConnectionCaps as Caps
 from ._preparation import (
@@ -153,11 +157,6 @@ def run_engram_mix(
     return out
 
 
-def supports_engram_mix_blocks4() -> bool:
-    """Return True when native 4-block CuTe ``engram_mix_blocks4`` is available."""
-    return True
-
-
 def engram_mix_blocks4(
     state: torch.Tensor,
     b0: torch.Tensor,
@@ -219,11 +218,6 @@ def run_engram_mix_blocks4(
         streams=streams,
         plan=plan,
     )
-
-
-def supports_fused_post_engram_mix_blocks4() -> bool:
-    """Return True when prefill-only fused ``MHCPost + EngramMixBlocks4`` is available."""
-    return True
 
 
 def fused_post_engram_mix_blocks4(

@@ -6,11 +6,11 @@ import torch
 import triton
 import triton.language as tl
 
-from b12x._lib.compile_plan import attach_programs
+from ._impl import _HASH_VEC_BLOCK_T
 from ..ple_hash._kernels import _request_ids_kernel, _source_token
 
-_HASH_VEC_BLOCK_T = 128
 _HASH_VEC_NUM_HEADS = 24
+_HASH_VEC_NUM_WARPS = 4
 
 
 @triton.jit
@@ -24,43 +24,6 @@ def _compress(ids, token_mask, token_map, num_tokens, compressed, V: tl.constexp
     included = tl.load(token_mask + i, live, 0)
     value = tl.load(token_map + raw, live & in_vocab & included, -1)
     tl.store(compressed + i, value)
-
-
-@triton.jit
-def _hash_legacy(
-    compressed,
-    starts,
-    slots,
-    history,
-    num_tokens,
-    request_ids,
-    multipliers,
-    primes,
-    offsets,
-    hashes,
-    PAD: tl.constexpr,
-):
-    t, head = tl.program_id(0), tl.program_id(1)
-    req = tl.load(request_ids + t)
-    live = (t < tl.load(num_tokens)) & (req >= 0)
-    start = tl.load(starts + req, live, 0)
-    slot = tl.load(slots + req, live, 0)
-    blocked = tl.full((), False, tl.int1)
-    mixed = tl.full((), 0, tl.int64)
-    order = head // 8 + 2
-    for lag in tl.static_range(4):
-        source = _source_token(
-            compressed, history, start, slot, t - start, -lag, -1, live, MAX_ORDER=4
-        )
-        blocked |= source == -1
-        value = tl.where(blocked, PAD, source).to(tl.int64)
-        multiplier = tl.load(multipliers + lag)
-        mixed ^= tl.where(lag < order, value * multiplier, 0)
-    prime = tl.load(primes + head)
-    remainder = mixed % prime
-    remainder = tl.where(remainder < 0, remainder + prime, remainder)
-    result = remainder + tl.load(offsets + head)
-    tl.store(hashes + t.to(tl.int64) * 24 + head, tl.where(live, result, -1))
 
 
 @triton.jit(do_not_specialize=["total_tokens"])
@@ -80,7 +43,7 @@ def _hash_vec(
     BLOCK_T: tl.constexpr = _HASH_VEC_BLOCK_T,
     NUM_HEADS: tl.constexpr = _HASH_VEC_NUM_HEADS,
 ):
-    """Vectorized BLOCK_T=128 Engram XOR-mod hashing (bit-exact with _hash_legacy).
+    """Vectorized BLOCK_T=128 Engram XOR-mod hashing.
 
     Computes ``mixed_order2``, ``mixed_order3``, ``mixed_order4`` once per token instead of
     24x, reducing 442K 1-thread CTAs (T=18432, 24 heads) to 144 4-warp CTAs.
@@ -136,89 +99,6 @@ def _hash_vec(
         remainder = tl.where(remainder < 0, remainder + prime, remainder)
         result = remainder + tl.load(offsets + h)
         tl.store(hashes + t64 + h, tl.where(live, result, -1), mask=in_bounds)
-
-
-class _VecHashLauncher:
-    """Grid-remapping carrier for compiled ``_hash_vec`` compatible with b12x compile_plan."""
-
-    def __init__(self, compiled, *, block_t: int = _HASH_VEC_BLOCK_T):
-        self._compiled = compiled
-        self._block_t = int(block_t)
-        attach_programs(self, compiled)
-
-    def __getitem__(self, grid):
-        tokens = int(grid[0]) if isinstance(grid, (tuple, list)) else int(grid)
-        if tokens <= 0:
-            return lambda *args, **kwargs: None
-        vec_grid = ((tokens + self._block_t - 1) // self._block_t, 1, 1)
-        launcher = self._compiled[vec_grid]
-
-        def _run(*args, **kwargs):
-            if len(args) == 11:
-                return launcher(*args[:10], tokens, **kwargs)
-            if len(args) == 10:
-                return launcher(*args, tokens, **kwargs)
-            return launcher(*args, **kwargs)
-
-        return _run
-
-    def __getattr__(self, name):
-        return getattr(self._compiled, name)
-
-
-class _HashDispatcher:
-    """Dispatch ``_hash`` to vectorized ``_hash_vec`` with legacy 2D grid compatibility."""
-
-    def warmup(self, *args, **kwargs):
-        kw = dict(kwargs)
-        grid = kw.pop("grid", (1, _HASH_VEC_NUM_HEADS, 1))
-        tokens = int(grid[0]) if isinstance(grid, (tuple, list)) else int(grid)
-        kw.pop("num_warps", None)
-        pad_id = kw.pop("PAD", args[10] if len(args) > 10 else 2)
-        block_t = int(kw.pop("BLOCK_T", _HASH_VEC_BLOCK_T))
-        num_heads = int(kw.pop("NUM_HEADS", _HASH_VEC_NUM_HEADS))
-        vec_grid = ((max(tokens, 1) + block_t - 1) // block_t, 1, 1)
-        compiled = _hash_vec.warmup(
-            *args[:10],
-            tokens,
-            PAD=pad_id,
-            BLOCK_T=block_t,
-            NUM_HEADS=num_heads,
-            num_warps=4,
-            grid=vec_grid,
-            **kw,
-        )
-        return _VecHashLauncher(compiled, block_t=block_t)
-
-    def __getitem__(self, grid):
-        tokens = int(grid[0]) if isinstance(grid, (tuple, list)) else int(grid)
-        if tokens <= 0:
-            return lambda *args, **kwargs: None
-        vec_grid = ((tokens + _HASH_VEC_BLOCK_T - 1) // _HASH_VEC_BLOCK_T, 1, 1)
-
-        def _launch(*args, **kwargs):
-            kw = dict(kwargs)
-            kw.pop("num_warps", None)
-            pad_id = kw.pop("PAD", args[10] if len(args) > 10 else 2)
-            block_t = int(kw.pop("BLOCK_T", _HASH_VEC_BLOCK_T))
-            num_heads = int(kw.pop("NUM_HEADS", _HASH_VEC_NUM_HEADS))
-            return _hash_vec[vec_grid](
-                *args[:10],
-                tokens,
-                PAD=pad_id,
-                BLOCK_T=block_t,
-                NUM_HEADS=num_heads,
-                num_warps=4,
-                **kw,
-            )
-
-        return _launch
-
-    def __getattr__(self, name):
-        return getattr(_hash_vec, name)
-
-
-_hash = _HashDispatcher()
 
 
 @triton.jit(do_not_specialize=["prepared_tokens"])

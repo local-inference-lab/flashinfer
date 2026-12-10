@@ -2288,115 +2288,38 @@ def engram_mix(
     )
 
 
-def supports_engram_mix_blocks4() -> bool:
-    return True
+from ._cute_config import (
+    supports_engram_mix_blocks4,
+    supports_fused_post_engram_mix_blocks4,
+)
 
 
-def supports_fused_post_engram_mix_blocks4() -> bool:
-    return True
-
-
-def _fused_post_engram_mix_blocks4_key(
+def _fused_post_engram_launch_params(
     hidden_size: int,
     block_out: int,
-    has_mask: bool,
-    vectorized: bool,
-    streams: int = 4,
-    threads: int = _THREADS,
-    cs_store: bool = False,
-) -> tuple[object, ...]:
-    base = (
-        "fused_post_engram_mix_blocks4",
-        int(streams),
-        int(hidden_size),
-        int(block_out),
-        bool(has_mask),
-        bool(vectorized),
-    )
-    if int(threads) != _THREADS or bool(cs_store):
-        return base + (("threads", int(threads)), ("cs_store", int(bool(cs_store))))
-    return base
-
-
-def _fused_post_engram_mix_blocks4_pointer_dtypes(
-    has_mask: bool,
-) -> tuple[torch.dtype, ...]:
-    return (
-        torch.bfloat16,  # x
-        torch.bfloat16,  # prev_res
-        torch.float32,  # prev_post
-        torch.float32,  # prev_comb
-        torch.bfloat16,  # b0
-        torch.bfloat16,  # b1
-        torch.bfloat16,  # b2
-        torch.bfloat16,  # b3
-        torch.float32,  # norm_weights
-        torch.bool if has_mask else torch.bfloat16,  # token_mask (or dummy)
-        torch.bfloat16,  # output
-    )
-
-
-def compile_fused_post_engram_mix_blocks4(
-    hidden_size: int,
-    has_mask: bool,
-    device: torch.device,
     *,
-    streams: int = 4,
-    block_out: int | None = None,
     vectorized: bool | None = None,
+    max_tokens: int | None = None,
     threads: int | None = None,
     cs_store: bool | None = None,
-) -> Callable[..., None]:
-    streams_i = int(streams)
+) -> tuple[bool, int, bool]:
     hidden_i = int(hidden_size)
-    if block_out is None:
-        if ((streams_i + 1) * hidden_i) % 4 != 0:
-            raise ValueError(
-                f"(streams + 1) * hidden_size ({(streams_i + 1) * hidden_i}) must be divisible by 4"
-            )
-        block_out_i = ((streams_i + 1) * hidden_i) // 4
-    else:
-        block_out_i = int(block_out)
-    vec = (
-        (hidden_i % _FusedPostEngramMixBlocks4._PACK_ELEMENTS == 0)
-        and (block_out_i % _FusedPostEngramMixBlocks4._PACK_ELEMENTS == 0)
-        if vectorized is None
-        else bool(vectorized)
-    )
+    block_out_i = int(block_out)
+    pack = _FusedPostEngramMixBlocks4._PACK_ELEMENTS
+    can_vec = (hidden_i % pack == 0) and (block_out_i % pack == 0)
+    vec = can_vec if vectorized is None else (bool(vectorized) and can_vec)
     use_t320 = bool(
-        vec and (hidden_i // _FusedPostEngramMixBlocks4._PACK_ELEMENTS) % 320 == 0
+        vec
+        and max_tokens is not None
+        and int(max_tokens) >= 512
+        and (hidden_i // pack) % 320 == 0
     )
     eff_threads = (320 if use_t320 else _THREADS) if threads is None else int(threads)
     eff_cs_store = use_t320 if cs_store is None else bool(cs_store)
-    key = _fused_post_engram_mix_blocks4_key(
-        hidden_i,
-        block_out_i,
-        bool(has_mask),
-        vec,
-        streams=streams_i,
-        threads=eff_threads,
-        cs_store=eff_cs_store,
-    )
-    return _compile(
-        key,
-        _FusedPostEngramMixBlocks4(
-            hidden_i,
-            block_out_i,
-            bool(has_mask),
-            vectorized=vec,
-            streams=streams_i,
-            threads=eff_threads,
-            cs_store=eff_cs_store,
-        ),
-        11,
-        device,
-        has_eps=True,
-        runtime_ints=1,
-        pointer_dtypes=_fused_post_engram_mix_blocks4_pointer_dtypes(bool(has_mask)),
-    )
+    return vec, eff_threads, eff_cs_store
 
 
-def fused_post_engram_mix_blocks4(
+def _validate_fused_post_engram_tensors(
     x: torch.Tensor,
     prev_res: torch.Tensor,
     prev_post: torch.Tensor,
@@ -2409,20 +2332,17 @@ def fused_post_engram_mix_blocks4(
     token_mask: torch.Tensor | None,
     output: torch.Tensor,
     *,
-    eps: float,
-    streams: int = 4,
-    hidden_size: int | None = None,
-    threads: int | None = None,
-    cs_store: bool | None = None,
-) -> None:
-    """Prefill-only fused ``MHCPost + EngramMixBlocks4`` execution."""
+    streams: int,
+    hidden_size: int,
+    expected_block_out: int | None = None,
+) -> tuple[int, int]:
     streams_i = int(streams)
     if streams_i != _FusedPostEngramMixBlocks4._STREAMS:
         raise ValueError(
             f"fused_post_engram_mix_blocks4 requires streams=4, got {streams_i}"
         )
     rows = int(x.shape[0])
-    resolved_hidden = int(x.shape[1]) if hidden_size is None else int(hidden_size)
+    resolved_hidden = int(hidden_size)
     if (
         x.ndim != 2
         or int(x.shape[1]) != resolved_hidden
@@ -2480,7 +2400,9 @@ def fused_post_engram_mix_blocks4(
         raise ValueError(
             f"token_mask must be contiguous bool [{rows}], got {tuple(token_mask.shape)} {token_mask.dtype}"
         )
-    block_out = int(b0.shape[1])
+    block_out = (
+        int(b0.shape[1]) if expected_block_out is None else int(expected_block_out)
+    )
     for blk in (b0, b1, b2, b3):
         if (
             blk.shape != (rows, block_out)
@@ -2490,24 +2412,158 @@ def fused_post_engram_mix_blocks4(
             raise ValueError(
                 f"engram blocks must be contiguous BF16 [{rows}, {block_out}], got {tuple(blk.shape)} {blk.dtype}"
             )
+    return rows, block_out
+
+
+def _fused_post_engram_mix_blocks4_key(
+    hidden_size: int,
+    block_out: int,
+    has_mask: bool,
+    vectorized: bool,
+    streams: int = 4,
+    threads: int = _THREADS,
+    cs_store: bool = False,
+) -> tuple[object, ...]:
+    base = (
+        "fused_post_engram_mix_blocks4",
+        int(streams),
+        int(hidden_size),
+        int(block_out),
+        bool(has_mask),
+        bool(vectorized),
+    )
+    if int(threads) != _THREADS or bool(cs_store):
+        return base + (("threads", int(threads)), ("cs_store", int(bool(cs_store))))
+    return base
+
+
+def _fused_post_engram_mix_blocks4_pointer_dtypes(
+    has_mask: bool,
+) -> tuple[torch.dtype, ...]:
+    return (
+        torch.bfloat16,  # x
+        torch.bfloat16,  # prev_res
+        torch.float32,  # prev_post
+        torch.float32,  # prev_comb
+        torch.bfloat16,  # b0
+        torch.bfloat16,  # b1
+        torch.bfloat16,  # b2
+        torch.bfloat16,  # b3
+        torch.float32,  # norm_weights
+        torch.bool if has_mask else torch.bfloat16,  # token_mask (or dummy)
+        torch.bfloat16,  # output
+    )
+
+
+def compile_fused_post_engram_mix_blocks4(
+    hidden_size: int,
+    has_mask: bool,
+    device: torch.device,
+    *,
+    streams: int = 4,
+    block_out: int | None = None,
+    vectorized: bool | None = None,
+    max_tokens: int | None = None,
+    threads: int | None = None,
+    cs_store: bool | None = None,
+) -> Callable[..., None]:
+    streams_i = int(streams)
+    hidden_i = int(hidden_size)
+    if block_out is None:
+        if ((streams_i + 1) * hidden_i) % 4 != 0:
+            raise ValueError(
+                f"(streams + 1) * hidden_size ({(streams_i + 1) * hidden_i}) must be divisible by 4"
+            )
+        block_out_i = ((streams_i + 1) * hidden_i) // 4
+    else:
+        block_out_i = int(block_out)
+    vec, eff_threads, eff_cs_store = _fused_post_engram_launch_params(
+        hidden_i,
+        block_out_i,
+        vectorized=vectorized,
+        max_tokens=max_tokens,
+        threads=threads,
+        cs_store=cs_store,
+    )
+    key = _fused_post_engram_mix_blocks4_key(
+        hidden_i,
+        block_out_i,
+        bool(has_mask),
+        vec,
+        streams=streams_i,
+        threads=eff_threads,
+        cs_store=eff_cs_store,
+    )
+    return _compile(
+        key,
+        _FusedPostEngramMixBlocks4(
+            hidden_i,
+            block_out_i,
+            bool(has_mask),
+            vectorized=vec,
+            streams=streams_i,
+            threads=eff_threads,
+            cs_store=eff_cs_store,
+        ),
+        11,
+        device,
+        has_eps=True,
+        runtime_ints=1,
+        pointer_dtypes=_fused_post_engram_mix_blocks4_pointer_dtypes(bool(has_mask)),
+    )
+
+
+def fused_post_engram_mix_blocks4(
+    x: torch.Tensor,
+    prev_res: torch.Tensor,
+    prev_post: torch.Tensor,
+    prev_comb: torch.Tensor,
+    b0: torch.Tensor,
+    b1: torch.Tensor,
+    b2: torch.Tensor,
+    b3: torch.Tensor,
+    norm_weights: torch.Tensor,
+    token_mask: torch.Tensor | None,
+    output: torch.Tensor,
+    *,
+    eps: float,
+    streams: int = 4,
+    hidden_size: int | None = None,
+    threads: int | None = None,
+    cs_store: bool | None = None,
+) -> None:
+    """Prefill-only fused ``MHCPost + EngramMixBlocks4`` execution."""
+    streams_i = int(streams)
+    resolved_hidden = int(x.shape[1]) if hidden_size is None else int(hidden_size)
+    rows, block_out = _validate_fused_post_engram_tensors(
+        x,
+        prev_res,
+        prev_post,
+        prev_comb,
+        b0,
+        b1,
+        b2,
+        b3,
+        norm_weights,
+        token_mask,
+        output,
+        streams=streams_i,
+        hidden_size=resolved_hidden,
+    )
     if rows == 0:
         return
     aligned = all(
         (t.data_ptr() & 15) == 0
         for t in (x, prev_res, b0, b1, b2, b3, norm_weights, output)
     )
-    vectorized = (
-        aligned
-        and (resolved_hidden % _FusedPostEngramMixBlocks4._PACK_ELEMENTS == 0)
-        and (block_out % _FusedPostEngramMixBlocks4._PACK_ELEMENTS == 0)
+    vectorized, eff_threads, eff_cs_store = _fused_post_engram_launch_params(
+        resolved_hidden,
+        block_out,
+        vectorized=aligned,
+        max_tokens=rows,
+        threads=threads,
+        cs_store=cs_store,
     )
-    use_t320 = bool(
-        rows >= 512
-        and vectorized
-        and (resolved_hidden // _FusedPostEngramMixBlocks4._PACK_ELEMENTS) % 320 == 0
-    )
-    eff_threads = (320 if use_t320 else _THREADS) if threads is None else int(threads)
-    eff_cs_store = use_t320 if cs_store is None else bool(cs_store)
     key = _fused_post_engram_mix_blocks4_key(
         resolved_hidden,
         block_out,

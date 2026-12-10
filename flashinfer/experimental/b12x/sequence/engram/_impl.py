@@ -18,6 +18,8 @@ from b12x.preparation import Plan
 from b12x.preparation.types import require_prepared
 from .geometry import Geometry
 
+_HASH_VEC_BLOCK_T = 128
+
 
 def _device(value):
     d = torch.device(value)
@@ -104,7 +106,8 @@ class _State:
                 binding.request_ids,
                 self.caps.max_tokens,
             )
-            hashes[(prepared, 24, 1)](
+            hash_blocks = (prepared + _HASH_VEC_BLOCK_T - 1) // _HASH_VEC_BLOCK_T
+            hashes[(hash_blocks, 1, 1)](
                 binding.compressed,
                 binding.query_start_loc,
                 binding.request_slots,
@@ -115,7 +118,7 @@ class _State:
                 self.primes,
                 self.offsets,
                 binding.hash_ids,
-                self.pad_id,
+                prepared,
             )
         return binding.hash_ids
 

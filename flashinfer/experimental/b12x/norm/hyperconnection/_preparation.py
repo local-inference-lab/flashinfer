@@ -404,6 +404,9 @@ def compile_fused_post_engram_mix_blocks4(
     *,
     streams: int = 4,
     vectorized: bool = True,
+    max_tokens: int | None = None,
+    threads: int | None = None,
+    cs_store: bool | None = None,
 ):
     """Compile prefill-only ``_FusedPostEngramMixBlocks4`` without allocating tensor storage."""
     from . import _cute as native
@@ -415,6 +418,9 @@ def compile_fused_post_engram_mix_blocks4(
         device,
         streams=int(streams),
         vectorized=bool(vectorized),
+        max_tokens=max_tokens,
+        threads=threads,
+        cs_store=cs_store,
     )
 
 
@@ -424,6 +430,9 @@ def fused_post_engram_mix_blocks4_compile_job(
     *,
     streams: int = 4,
     vectorized: bool = True,
+    max_tokens: int | None = None,
+    threads: int | None = None,
+    cs_store: bool | None = None,
 ) -> CompileJob:
     """Return a ``CompileJob`` for prefill-only ``_FusedPostEngramMixBlocks4``."""
     return CompileJob.create(
@@ -433,6 +442,9 @@ def fused_post_engram_mix_blocks4_compile_job(
         CompileJob.DEVICE_ORDINAL,
         streams=int(streams),
         vectorized=bool(vectorized),
+        max_tokens=max_tokens,
+        threads=threads,
+        cs_store=cs_store,
     )
 
 
@@ -444,6 +456,9 @@ def prepare_fused_post_engram_mix_blocks4(
     eps: float,
     streams: int = 4,
     vectorized: bool = True,
+    max_tokens: int | None = None,
+    threads: int | None = None,
+    cs_store: bool | None = None,
 ):
     """Prepare a prefill-only compiled launcher for ``_FusedPostEngramMixBlocks4``.
 
@@ -453,14 +468,32 @@ def prepare_fused_post_engram_mix_blocks4(
     """
     from . import _cute as native
 
+    streams_i = int(streams)
+    hidden_i = int(hidden_size)
+    if ((streams_i + 1) * hidden_i) % 4 != 0:
+        raise ValueError(
+            f"(streams + 1) * hidden_size ({(streams_i + 1) * hidden_i}) must be divisible by 4"
+        )
+    expected_block_out = ((streams_i + 1) * hidden_i) // 4
+    eff_vec, _, _ = native._fused_post_engram_launch_params(
+        hidden_i,
+        expected_block_out,
+        vectorized=bool(vectorized),
+        max_tokens=max_tokens,
+        threads=threads,
+        cs_store=cs_store,
+    )
     dev = torch.device(device)
     ordinal = 0 if dev.index is None else int(dev.index)
     compiled = compile_fused_post_engram_mix_blocks4(
-        int(hidden_size),
+        hidden_i,
         bool(has_mask),
         ordinal,
-        streams=int(streams),
-        vectorized=bool(vectorized),
+        streams=streams_i,
+        vectorized=eff_vec,
+        max_tokens=max_tokens,
+        threads=threads,
+        cs_store=cs_store,
     )
     eps_f = float(eps)
     expect_mask = bool(has_mask)
@@ -486,9 +519,31 @@ def prepare_fused_post_engram_mix_blocks4(
             raise ValueError(
                 "prepared fused_post_engram_mix_blocks4 received token_mask when prepared with has_mask=False"
             )
-        rows = int(x.shape[0])
+        rows, _ = native._validate_fused_post_engram_tensors(
+            x,
+            prev_res,
+            prev_post,
+            prev_comb,
+            b0,
+            b1,
+            b2,
+            b3,
+            norm_weights,
+            token_mask,
+            output,
+            streams=streams_i,
+            hidden_size=hidden_i,
+            expected_block_out=expected_block_out,
+        )
         if rows == 0:
             return output
+        if eff_vec and not all(
+            (t.data_ptr() & 15) == 0
+            for t in (x, prev_res, b0, b1, b2, b3, norm_weights, output)
+        ):
+            raise ValueError(
+                "prepared vectorized fused_post_engram_mix_blocks4 requires 16-byte aligned tensors"
+            )
         mask_arg = x if token_mask is None else token_mask
         args = (
             native._pointer(x),
