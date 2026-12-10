@@ -3635,7 +3635,10 @@ class PagedForwardKernel:
             and traits.num_warps_kv == 1
             and traits.num_mma_kv % 2 == 0
         )
+        import torch as _torch
         self.use_m16n16_b8_fp8_decode_pv = (
+            _torch.cuda.get_device_capability() != (8, 9)
+            and
             paged_control("B12X_PAGED_DECODE_FP8_PV_M16N16_B8", "1") == "1"
             and decode_only
             and self.kv_is_fp8
