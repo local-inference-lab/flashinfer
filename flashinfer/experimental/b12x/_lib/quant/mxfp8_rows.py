@@ -1456,24 +1456,30 @@ def _get_compiled_quantize_pack_ffn_shard(
         else int(sm_count)
     )
     launch = _QuantizePackFFNShardLaunch(hidden, top_k, threads)
-    cache_key = (hidden, top_k, threads)
+    out_align = 8 if (launch._total_bytes % 8 == 0) else 4
+    cache_key = (hidden, top_k, threads, out_align)
     raise_if_kernel_resolution_frozen(
         "cute.compile", target=launch, cache_key=cache_key
     )
     with torch.cuda.device(device_ordinal):
         raw = b12x_compile(
             launch,
-            make_ptr(cutlass.BFloat16, 16, cute.AddressSpace.gmem, assumed_align=16),
+            make_ptr(cutlass.BFloat16, 2, cute.AddressSpace.gmem, assumed_align=2),
             make_ptr(cutlass.Uint32, 4, cute.AddressSpace.gmem, assumed_align=4),
             make_ptr(cutlass.Uint32, 4, cute.AddressSpace.gmem, assumed_align=4),
-            make_ptr(cutlass.Uint8, 16, cute.AddressSpace.gmem, assumed_align=16),
+            make_ptr(
+                cutlass.Uint8,
+                out_align,
+                cute.AddressSpace.gmem,
+                assumed_align=out_align,
+            ),
             1,
             hidden,
             1,
             current_cuda_stream(),
             compile_spec=KernelCompileSpec.from_key(
                 "gemm.quantize_pack_ffn_shard_cute",
-                1,
+                2,
                 cache_key,
             ),
         )
@@ -1514,7 +1520,10 @@ def _get_compiled_quantize_pack_ffn_shard(
                 assumed_align=4,
             ),
             make_ptr(
-                cutlass.Uint8, out.data_ptr(), cute.AddressSpace.gmem, assumed_align=4
+                cutlass.Uint8,
+                out.data_ptr(),
+                cute.AddressSpace.gmem,
+                assumed_align=out_align,
             ),
             rows,
             int(src.stride(0)),
@@ -1537,17 +1546,55 @@ def quantize_pack_ffn_shard_cute(
             f"quantize_pack_ffn_shard_cute requires 2D BF16 normalized input, got {normalized.shape} {normalized.dtype}"
         )
     rows, hidden = int(normalized.shape[0]), int(normalized.shape[1])
-    if rows == 0:
-        return
-    if hidden % 128 != 0:
-        raise ValueError(f"hidden must be divisible by 128, got {hidden}")
+    if hidden <= 0 or hidden % 128 != 0:
+        raise ValueError(f"hidden must be > 0 and divisible by 128, got {hidden}")
+    if route_ids.ndim != 2:
+        raise ValueError(
+            f"route_ids must be 2D [rows, top_k], got ndim={route_ids.ndim} shape={tuple(route_ids.shape)}"
+        )
+    if route_ids.dtype != torch.int32:
+        raise ValueError(
+            f"route_ids must have dtype torch.int32, got {route_ids.dtype}"
+        )
     top_k = int(route_ids.shape[1])
-    expected_bytes = rows * (hidden + hidden // 32 + 8 * top_k)
-    if out.numel() * out.element_size() < expected_bytes or not out.is_contiguous():
+    if top_k <= 0 or int(route_ids.shape[0]) != rows:
+        raise ValueError(
+            f"route_ids must have shape ({rows}, top_k) with top_k > 0, got {tuple(route_ids.shape)}"
+        )
+    if route_weights.ndim != 2 or tuple(route_weights.shape) != (rows, top_k):
+        raise ValueError(
+            f"route_weights must have shape ({rows}, {top_k}), got {tuple(route_weights.shape)}"
+        )
+    if route_weights.dtype != torch.float32:
+        raise ValueError(
+            f"route_weights must have dtype torch.float32, got {route_weights.dtype}"
+        )
+    total_bytes = hidden + hidden // 32 + 8 * top_k
+    expected_bytes = rows * total_bytes
+    if not out.is_contiguous() or out.numel() * out.element_size() < expected_bytes:
         raise ValueError(
             f"out must be contiguous with at least {expected_bytes} bytes, "
             f"got {out.numel() * out.element_size()}"
         )
+    required_align = 8 if total_bytes % 8 == 0 else 4
+    if out.data_ptr() % required_align != 0:
+        raise ValueError(
+            f"out must be {required_align}-byte aligned for row stride {total_bytes}, "
+            f"got data_ptr={out.data_ptr()}"
+        )
+    if (
+        route_ids.device != normalized.device
+        or route_weights.device != normalized.device
+        or out.device != normalized.device
+    ):
+        raise ValueError(
+            "quantize_pack_ffn_shard_cute requires normalized, route_ids, "
+            "route_weights, and out to be on the same device"
+        )
+    if not normalized.is_cuda:
+        raise ValueError("quantize_pack_ffn_shard_cute requires CUDA tensors")
+    if rows == 0:
+        return
     _get_compiled_quantize_pack_ffn_shard(
         hidden,
         top_k,

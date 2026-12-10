@@ -599,6 +599,29 @@ _SWIGLU_DOWN_ALL_TACTICS: tuple[str, ...] = (
 )
 
 
+def _swiglu_down_uses_128x256(
+    rows: int,
+    out_features: int,
+    padded_k: int,
+    sm_count: int,
+    tactic: str,
+) -> bool:
+    spec = _SWIGLU_DOWN_TACTIC_SPECS.get(tactic)
+    if spec is not None:
+        return spec[0] == (128, 256)
+    if tactic != "cutedsl":
+        return False
+    default_plan = _select_default_dense_gemm_plan(
+        int(rows),
+        int(out_features),
+        int(padded_k),
+        int(sm_count),
+        is_mxfp8=True,
+        expected_m=int(rows),
+    )
+    return default_plan.mma_tiler_mn == (128, 256) and not default_plan.swap_ab
+
+
 def swiglu_down_streamk_bytes(
     rows: int,
     out_features: int,
@@ -607,8 +630,7 @@ def swiglu_down_streamk_bytes(
     tactic: str = "cutedsl_128x256_k64",
 ) -> int:
     """Return extra Stream-K workspace bytes required when ``tactic`` uses 128x256."""
-    spec = _SWIGLU_DOWN_TACTIC_SPECS.get(tactic)
-    if spec is None or spec[0] != (128, 256):
+    if not _swiglu_down_uses_128x256(rows, out_features, padded_k, sm_count, tactic):
         return 0
     try:
         from ..._lib.dense_gemm._prefill_128x256 import streamk_required_bytes
@@ -1013,8 +1035,9 @@ def plan_swiglu_down(
         swiglu_quant = programs["swiglu_quant"]
         dense = programs["dense"]
         dense_residual = programs.get("dense_residual")
-        spec = _SWIGLU_DOWN_TACTIC_SPECS.get(tactic)
-        uses_128x256 = spec is not None and spec[0] == (128, 256)
+        uses_128x256 = _swiglu_down_uses_128x256(
+            query.rows, query.out_features, query.padded_k, sm_count, tactic
+        )
         cuda_device = torch.device("cuda", ordinal)
         with torch.cuda.device(ordinal):
             alpha_one = _cached_alpha_one(cuda_device)

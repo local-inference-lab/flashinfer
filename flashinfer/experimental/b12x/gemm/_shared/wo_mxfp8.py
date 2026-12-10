@@ -577,6 +577,7 @@ def _quantize_grouped_tgd_to_tdg_kernel(
         mantissa = max_bits & 0x7FFFFF
         scale_exp = biased_exp.to(tl.int32) - 135 + (mantissa > 0x600000).to(tl.int32)
         scale_exp = tl.minimum(tl.maximum(scale_exp, -127), 127)
+        scale_exp = tl.where(biased_exp == 0xFF, 127, scale_exp)
         scale_exp = tl.where(max_abs > 0.0, scale_exp, 0)
         inv_scale_bits = tl.where(
             scale_exp == 127,
@@ -733,6 +734,7 @@ def _quantize_attention_inv_rope_to_tdg_kernel(
         mantissa = max_bits & 0x7FFFFF
         scale_exp = biased_exp.to(tl.int32) - 135 + (mantissa > 0x600000).to(tl.int32)
         scale_exp = tl.minimum(tl.maximum(scale_exp, -127), 127)
+        scale_exp = tl.where(biased_exp == 0xFF, 127, scale_exp)
         scale_exp = tl.where(max_abs > 0.0, scale_exp, 0)
         inv_scale_bits = tl.where(
             scale_exp == 127,
@@ -820,6 +822,7 @@ def _quantize_group_major_trg_to_tk_kernel(
         mantissa = max_bits & 0x7FFFFF
         scale_exp = biased_exp.to(tl.int32) - 135 + (mantissa > 0x600000).to(tl.int32)
         scale_exp = tl.minimum(tl.maximum(scale_exp, -127), 127)
+        scale_exp = tl.where(biased_exp == 0xFF, 127, scale_exp)
         scale_exp = tl.where(max_abs > 0.0, scale_exp, 0)
         inv_scale_bits = tl.where(
             scale_exp == 127,

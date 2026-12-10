@@ -137,6 +137,8 @@ def test_prefill_128x256_v1_v2_streamk_quantize_c_and_splitk5_k8():
     # 3. Fused quantize_c with quantize_c_write_scale_rows=False on 128x256x64.
     c_out_qc = torch.empty((rows, cols, 1), device=device, dtype=torch.bfloat16)
     c_q = empty_mxfp8_rows_for_dense_gemm(rows, cols, device=device)
+    sentinel_scale_rows = torch.full_like(c_q.scale_rows.view(torch.uint8), 0xA5)
+    c_q.scale_rows.view(torch.uint8).copy_(sentinel_scale_rows)
     policy_qc = _DenseGemmPolicy(
         single_work_tile_per_cta=False,
         direct_one_m_tile_scheduler=False,
@@ -192,6 +194,14 @@ def test_prefill_128x256_v1_v2_streamk_quantize_c_and_splitk5_k8():
     torch.testing.assert_close(
         c_q.values.float(), ref_q.values.float(), atol=1.5, rtol=0.15
     )
+    # scale_rows must remain untouched when quantize_c_write_scale_rows=False.
+    assert torch.equal(c_q.scale_rows.view(torch.uint8), sentinel_scale_rows)
+    # scale_mma must match reference UE8M0 exponents (allow +/-1 ULP rounding at boundaries).
+    diff_exp = (
+        c_q.scale_mma.view(torch.uint8).to(torch.int16)
+        - ref_q.scale_mma.view(torch.uint8).to(torch.int16)
+    ).abs()
+    assert int(diff_exp.max().item()) <= 1
 
 
 def test_wo_projection_split_a_b_and_inv_rope_no_scale_rows():

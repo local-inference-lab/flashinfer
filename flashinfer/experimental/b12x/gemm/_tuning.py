@@ -84,19 +84,8 @@ class DenseGemmQuery:
         )
 
 
-_PREFILL_128X256_VARIANTS = ("v15_421_dp", "v15_241_dp", "v15_241_sk")
-
-
-def _prefill_variant_flags(variant: str | None) -> tuple[bool | None, bool | None]:
-    if variant is None:
-        return None, None
-    if variant == "v15_421_dp":
-        return False, False
-    if variant == "v15_241_dp":
-        return True, False
-    if variant == "v15_241_sk":
-        return True, True
-    raise ValueError(f"unknown dense prefill_variant: {variant!r}")
+_PREFILL_128X256_VARIANTS = _module__lib_dense_gemm_config.PREFILL_128X256_VARIANTS
+_prefill_variant_flags = _module__lib_dense_gemm_config.prefill_variant_flags
 
 
 def _codegen_snapshot():
@@ -112,7 +101,6 @@ def _codegen_snapshot():
                 "atom241_race": _module__lib_dense_gemm_config._PREFILL_128X256_ATOM241_RACE,
                 "streamk": _module__lib_dense_gemm_config._PREFILL_128X256_STREAMK,
                 "quantize_c": _module__lib_dense_gemm_config._PREFILL_128X256_QUANTIZE_C,
-                "v1_qc": _module__lib_dense_gemm_config._PREFILL_128X256_V1_QC,
             },
         }
     )
@@ -673,6 +661,10 @@ def validate_config(query, config, device):
                 "dense prefill_variant requires (128, 256, 64) unswapped TMA"
             )
         if config.prefill_variant == "v15_241_sk":
+            if query.workspace_form != "provided":
+                raise ValueError(
+                    "dense prefill_variant='v15_241_sk' requires workspace_form='provided'"
+                )
             from b12x._lib.dense_gemm._prefill_128x256 import streamk_required_bytes
 
             sm_count = (
@@ -684,18 +676,20 @@ def validate_config(query, config, device):
                     else 188
                 )
             )
-            if (
-                streamk_required_bytes(
-                    query.max_rows,
-                    query.out_features,
-                    query.batch,
-                    query.in_features,
-                    sm_count,
-                )
-                <= 0
-            ):
+            sk_bytes = streamk_required_bytes(
+                query.max_rows,
+                query.out_features,
+                query.batch,
+                query.in_features,
+                sm_count,
+            )
+            if sk_bytes <= 0:
                 raise ValueError(
                     "dense prefill_variant='v15_241_sk' requires Stream-K eligible geometry"
+                )
+            if query.workspace_nbytes is not None and query.workspace_nbytes < sk_bytes:
+                raise ValueError(
+                    "dense caller workspace is smaller than prefill_variant='v15_241_sk' requires"
                 )
     if config.preserve_raster is True and (
         query.recipe != "mxfp8"
@@ -1041,19 +1035,24 @@ def _parameters(query, device):
             else 188
         )
     )
+    sk_bytes_for_params = streamk_required_bytes(
+        query.max_rows,
+        query.out_features,
+        query.batch,
+        query.in_features,
+        sm_count_for_sk,
+    )
     prefill_sk_eligible = (
         query.recipe == "mxfp8"
         and query.entry_point == "gemm.mm"
+        and query.workspace_form == "provided"
         and query.max_rows >= 512
         and query.in_features % 128 == 0
-        and streamk_required_bytes(
-            query.max_rows,
-            query.out_features,
-            query.batch,
-            query.in_features,
-            sm_count_for_sk,
+        and sk_bytes_for_params > 0
+        and (
+            query.workspace_nbytes is None
+            or query.workspace_nbytes >= sk_bytes_for_params
         )
-        > 0
     )
     active_prefill_variants = (
         ("v15_421_dp", "v15_241_dp", "v15_241_sk")

@@ -70,8 +70,11 @@ class WoProjectionConfig:
     programmatic_serialization: bool = False
 
 
+from b12x._lib.dense_gemm.config import (
+    PREFILL_128X256_VARIANTS as _WO_PREFILL_128X256_VARIANTS,
+)
+
 _WO_DENSE_CANDIDATE_TILES = ((128, 128), (128, 64), (64, 128))
-_WO_PREFILL_128X256_VARIANTS = ("v15_421_dp", "v15_241_dp", "v15_241_sk")
 
 
 def _ordered_first(first, items):

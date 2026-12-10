@@ -61,7 +61,6 @@ from b12x._lib.dense_gemm.config import (
     _DENSE_GEMM_OOB_TILE_SKIP,
     _DenseGemmPolicy,
     _PREFILL_128X256_QUANTIZE_C,
-    _PREFILL_128X256_V1_QC,
     _dense_gemm_policy_for,
     _max_active_clusters_for,
     _prefill_128x256_atom241_race_enabled,
@@ -202,9 +201,6 @@ class _DenseGemmLaunch:
         else:
             self._b_tile_n = 0
         self._prefill_128x256_quantize_c = _PREFILL_128X256_QUANTIZE_C
-        self._prefill_128x256_v1_qc = _PREFILL_128X256_V1_QC
-        # Strictly 288-thread architecture on SM120 (never 384-thread kernel_v2).
-        self._prefill_128x256_v2 = False
         self._prefill_128x256_v15 = (
             _prefill_128x256_v15_enabled() if prefill_v15 is None else bool(prefill_v15)
         )
@@ -536,35 +532,6 @@ class _DenseGemmLaunch:
             sfa_tensor = cute.make_tensor(sfa_ptr, layout=cute.make_layout((1,)))
             sfb_tensor = cute.make_tensor(sfb_ptr, layout=cute.make_layout((1,)))
         policy = self._policy
-        if cutlass.const_expr(self._use_prefill_128x256):
-            Prefill128x256Mxfp8Kernel(
-                sf_vec_size=self._sf_vec_size,
-                large_m_unroll=policy.large_m_unroll,
-                preserve_raster=policy.preserve_raster,
-                alpha_is_one=self._alpha_is_one,
-                swizzle_cap=self._swizzle_cap,
-                exact_swizzle=self._exact_swizzle,
-                oob_tile_skip=self._oob_tile_skip,
-                use_v2=False,
-                use_v15=self._prefill_128x256_v15,
-                atom_shape_241=self._prefill_128x256_atom241,
-                use_streamk=False,
-                quantize_c=self._quantize_c,
-                quantize_c_write_scale_rows=self._quantize_c_write_scale_rows,
-            )(
-                a_tensor,
-                b_tensor,
-                sfa_tensor,
-                sfb_tensor,
-                c_tensor,
-                alpha_tensor,
-                self._max_active_clusters,
-                current_stream,
-                quant_c_values=quant_c_values_tensor,
-                quant_c_scale_rows=quant_c_scale_rows_tensor,
-                quant_c_scale_mma=quant_c_scale_mma_tensor,
-            )
-            return
         DenseGemmKernel(
             sf_vec_size=self._sf_vec_size,
             mma_tiler_mn=self._mma_tiler_mn,
@@ -781,35 +748,6 @@ class _StridedADenseGemmLaunch(_DenseGemmLaunch):
         sfa_tensor = cute.make_tensor(sfa_ptr, layout=cute.make_layout((1,)))
         sfb_tensor = cute.make_tensor(sfb_ptr, layout=cute.make_layout((1,)))
         policy = self._policy
-        if cutlass.const_expr(self._use_prefill_128x256):
-            Prefill128x256Mxfp8Kernel(
-                sf_vec_size=self._sf_vec_size,
-                large_m_unroll=policy.large_m_unroll,
-                preserve_raster=policy.preserve_raster,
-                alpha_is_one=self._alpha_is_one,
-                swizzle_cap=self._swizzle_cap,
-                exact_swizzle=self._exact_swizzle,
-                oob_tile_skip=self._oob_tile_skip,
-                use_v2=False,
-                use_v15=self._prefill_128x256_v15,
-                atom_shape_241=self._prefill_128x256_atom241,
-                use_streamk=False,
-                quantize_c=self._quantize_c,
-                quantize_c_write_scale_rows=self._quantize_c_write_scale_rows,
-            )(
-                a_tensor,
-                b_tensor,
-                sfa_tensor,
-                sfb_tensor,
-                c_tensor,
-                alpha_tensor,
-                self._max_active_clusters,
-                current_stream,
-                quant_c_values=quant_c_values_tensor,
-                quant_c_scale_rows=quant_c_scale_rows_tensor,
-                quant_c_scale_mma=quant_c_scale_mma_tensor,
-            )
-            return
         DenseGemmKernel(
             sf_vec_size=self._sf_vec_size,
             mma_tiler_mn=self._mma_tiler_mn,
@@ -950,8 +888,6 @@ class _Prefill128x256Launch(_DenseGemmLaunch):
             swizzle_cap=self._swizzle_cap,
             exact_swizzle=self._exact_swizzle,
             oob_tile_skip=self._oob_tile_skip,
-            use_v2=False,
-            use_v15=self._prefill_128x256_v15,
             atom_shape_241=self._prefill_128x256_atom241,
             use_streamk=self._prefill_128x256_streamk,
             quantize_c=self._quantize_c,
@@ -1067,8 +1003,6 @@ class _StridedAPrefill128x256Launch(_DenseGemmLaunch):
             swizzle_cap=self._swizzle_cap,
             exact_swizzle=self._exact_swizzle,
             oob_tile_skip=self._oob_tile_skip,
-            use_v2=False,
-            use_v15=self._prefill_128x256_v15,
             atom_shape_241=self._prefill_128x256_atom241,
             use_streamk=self._prefill_128x256_streamk,
             quantize_c=self._quantize_c,

@@ -79,10 +79,24 @@ _DENSE_GEMM_BK64_MIN_K = 768
 _DENSE_GEMM_EXACT_SWIZZLE = True
 _DENSE_GEMM_OOB_TILE_SKIP = True
 _PREFILL_128X256_QUANTIZE_C = True
-_PREFILL_128X256_V1_QC = True
 _PREFILL_128X256_V15 = True
 _PREFILL_128X256_ATOM241_RACE = True
 _PREFILL_128X256_STREAMK = True
+
+PREFILL_128X256_VARIANTS = ("v15_421_dp", "v15_241_dp", "v15_241_sk")
+
+
+def prefill_variant_flags(variant: str | None) -> tuple[bool | None, bool | None]:
+    """Map a Prefill128x256 autotune variant to ``(prefill_atom_241, prefill_streamk)``."""
+    if variant is None:
+        return None, None
+    if variant == "v15_421_dp":
+        return False, False
+    if variant == "v15_241_dp":
+        return True, False
+    if variant == "v15_241_sk":
+        return True, True
+    raise ValueError(f"unknown prefill_variant: {variant!r}")
 
 
 def _prefill_128x256_v15_enabled() -> bool:

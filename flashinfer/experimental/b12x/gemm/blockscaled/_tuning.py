@@ -19,24 +19,14 @@ from b12x.preparation.tuning import (
     ParameterSpace,
     TuningContract,
 )
+from b12x._lib.dense_gemm.config import (
+    PREFILL_128X256_VARIANTS as _PREFILL_128X256_VARIANTS,
+    prefill_variant_flags,
+)
 from b12x.gemm._tuning import _codegen_snapshot
 
 MXFP8_PREFILL_MIN_ROWS = 2048
 _MXFP8_TC_GEMV_LARGE_K_MAX_M = 20
-_PREFILL_128X256_VARIANTS = ("v15_421_dp", "v15_241_dp", "v15_241_sk")
-
-
-def prefill_variant_flags(variant: str | None) -> tuple[bool | None, bool | None]:
-    """Map a Prefill128x256 autotune variant to ``(prefill_atom_241, prefill_streamk)``."""
-    if variant is None:
-        return None, None
-    if variant == "v15_421_dp":
-        return False, False
-    if variant == "v15_241_dp":
-        return True, False
-    if variant == "v15_241_sk":
-        return True, True
-    raise ValueError(f"unknown prefill_variant: {variant!r}")
 
 
 def mxfp8_tc_gemv_large_k_max_m() -> int:
@@ -832,6 +822,10 @@ def _validate_config(query, config, device):
                 "prefill_variant requires explicit unswapped (128, 256) dense_config"
             )
         if config.prefill_variant == "v15_241_sk":
+            if query.workspace_form != "provided":
+                raise ValueError(
+                    "prefill_variant='v15_241_sk' requires workspace_form='provided'"
+                )
             from b12x._lib.dense_gemm._prefill_128x256 import streamk_required_bytes
 
             sm_count = (
@@ -1030,16 +1024,21 @@ def _tuning_parameters(query, device):
         if device is not None and getattr(device, "sm_count", None)
         else 188
     )
+    sk_bytes_for_params = streamk_required_bytes(
+        query.num_tokens,
+        query.out_features,
+        1,
+        query.padded_in_features,
+        sm_count_for_sk,
+    )
     prefill_sk_eligible = (
         race_prefill_variants
-        and streamk_required_bytes(
-            query.num_tokens,
-            query.out_features,
-            1,
-            query.padded_in_features,
-            sm_count_for_sk,
+        and query.workspace_form == "provided"
+        and sk_bytes_for_params > 0
+        and (
+            query.workspace_nbytes is None
+            or query.workspace_nbytes >= sk_bytes_for_params
         )
-        > 0
     )
     active_prefill_variants = (
         ("v15_421_dp", "v15_241_dp", "v15_241_sk")

@@ -635,3 +635,291 @@ def test_public_boundary_exports_wo_projection():
     assert wo_projection.run_prequantized_out_op is wo_api._run_prequantized_out
     _, threads = mxfp8_rows.swiglu_mxfp8_rows_quant_launch_options(3072)
     assert threads == 128
+
+
+def test_wo_projection_run_out_accepts_none_scale_rows_cpu(monkeypatch):
+    from b12x.gemm import wo_projection
+    from b12x.gemm.wo_projection import api as wo_api
+    from b12x.gemm._shared.wo_mxfp8 import MXFP8Rows, WOProjectionMXFP8Weights
+    from b12x.gemm.wo_projection._tuning import TUNING, WoProjectionQuery
+    from b12x.preparation import Plan
+
+    monkeypatch.setattr(
+        wo_api, "require_prepared", lambda plan, _cid, _dev=None: plan._prepared.state
+    )
+
+    q = WoProjectionQuery(
+        dtype="bfloat16",
+        max_tokens=4,
+        groups=2,
+        group_width=128,
+        rank=64,
+        hidden=128,
+    )
+    bound_weights = []
+
+    class _FakeState:
+        def bind(self, **kwargs):
+            bound_weights.append(kwargs["weights"])
+            return kwargs
+
+        def run(self, binding):
+            binding["out"].fill_(1.0)
+
+    plan = Plan(
+        contract=TUNING,
+        query=q,
+        _compile_jobs=lambda *_: (),
+        _memory_requirements=lambda *_: None,
+        _materialize=lambda *_: None,
+    )
+    plan._install(
+        types.SimpleNamespace(
+            config=None,
+            state=_FakeState(),
+            scratch=(),
+            closed=False,
+            device=types.SimpleNamespace(ordinal=0),
+        )
+    )
+    src = torch.zeros((4, 2, 128), dtype=torch.bfloat16)
+    out = torch.zeros((4, 128), dtype=torch.bfloat16)
+    scratch = torch.zeros((64,), dtype=torch.uint8)
+    wo_a = MXFP8Rows(
+        values=torch.zeros((64, 128, 2), dtype=torch.float8_e4m3fn),
+        scale_rows=None,
+        scale_mma=torch.zeros((32, 4, 1, 4, 1, 2), dtype=torch.float8_e8m0fnu),
+    )
+    wo_b = MXFP8Rows(
+        values=torch.zeros((128, 128, 1), dtype=torch.float8_e4m3fn),
+        scale_rows=None,
+        scale_mma=torch.zeros((32, 4, 1, 4, 1, 1), dtype=torch.float8_e8m0fnu),
+    )
+    weights = WOProjectionMXFP8Weights(wo_a, wo_b, 2, 128, 64, 128, False)
+    res = wo_projection.run_out(src, weights, out=out, scratch=scratch, plan=plan)
+    assert res is out
+    assert float(out[0, 0].item()) == 1.0
+    assert len(bound_weights) == 1
+    assert bound_weights[0].wo_a.scale_rows is None
+    assert bound_weights[0].wo_b.scale_rows is None
+
+
+def test_quantize_pack_ffn_shard_input_validation_cpu():
+    from b12x._lib.quant.mxfp8_rows import quantize_pack_ffn_shard_cute
+
+    rows, hidden, top_k = 4, 256, 4
+    total_bytes = hidden + hidden // 32 + 8 * top_k
+    x = torch.zeros((rows, hidden), dtype=torch.bfloat16)
+    ids = torch.zeros((rows, top_k), dtype=torch.int32)
+    wts = torch.zeros((rows, top_k), dtype=torch.float32)
+    out = torch.zeros((rows, total_bytes), dtype=torch.uint8)
+
+    # Non-CUDA rejected cleanly.
+    with pytest.raises(ValueError, match="CUDA"):
+        quantize_pack_ffn_shard_cute(x, ids, wts, out)
+    # Wrong route_ids dtype (e.g. torch.topk's int64) rejected.
+    with pytest.raises(ValueError, match="int32"):
+        quantize_pack_ffn_shard_cute(x, ids.to(torch.int64), wts, out)
+    # Wrong route_ids ndim rejected.
+    with pytest.raises(ValueError, match="2D"):
+        quantize_pack_ffn_shard_cute(x, ids.view(-1), wts, out)
+    # Wrong route_ids rows rejected.
+    with pytest.raises(ValueError, match="shape"):
+        quantize_pack_ffn_shard_cute(
+            x, torch.zeros((rows + 1, top_k), dtype=torch.int32), wts, out
+        )
+    # Wrong route_weights dtype rejected.
+    with pytest.raises(ValueError, match="float32"):
+        quantize_pack_ffn_shard_cute(x, ids, wts.to(torch.bfloat16), out)
+    # Wrong route_weights shape rejected.
+    with pytest.raises(ValueError, match="shape"):
+        quantize_pack_ffn_shard_cute(
+            x, ids, torch.zeros((rows, top_k + 1), dtype=torch.float32), out
+        )
+    # Misaligned out rejected (8-byte alignment for total_bytes % 8 == 0).
+    raw8 = torch.zeros(rows * total_bytes + 8, dtype=torch.uint8)
+    with pytest.raises(ValueError, match="8-byte aligned"):
+        quantize_pack_ffn_shard_cute(x, ids, wts, raw8[4 : 4 + rows * total_bytes])
+    # Misaligned out rejected (4-byte alignment for total_bytes % 8 == 4).
+    hidden4 = 128
+    tb4 = hidden4 + hidden4 // 32 + 8 * top_k
+    assert tb4 % 8 == 4
+    x4 = torch.zeros((rows, hidden4), dtype=torch.bfloat16)
+    raw4 = torch.zeros(rows * tb4 + 8, dtype=torch.uint8)
+    with pytest.raises(ValueError, match="4-byte aligned"):
+        quantize_pack_ffn_shard_cute(x4, ids, wts, raw4[2 : 2 + rows * tb4])
+    # Non-contiguous out rejected.
+    with pytest.raises(ValueError, match="contiguous"):
+        quantize_pack_ffn_shard_cute(
+            x,
+            ids,
+            wts,
+            torch.zeros((rows, total_bytes + 16), dtype=torch.uint8)[:, :total_bytes],
+        )
+
+
+def test_v15_241_sk_workspace_gating_and_swiglu_down_default_cutedsl_cpu(monkeypatch):
+    from b12x._lib.dense_gemm._prefill_128x256 import streamk_required_bytes
+    from b12x._lib.dense_gemm.config import _DenseGemmPlan
+    from b12x.gemm import _tuning as dense_tuning
+    from b12x.gemm.blockscaled import _epilogues, _tuning as bs_tuning
+    from b12x.preparation.device import DeviceIdentity
+
+    sm120 = DeviceIdentity("nvidia", (12, 0), 188, "RTX PRO 6000 Blackwell")
+    sk_bytes = streamk_required_bytes(1024, 5120, 1, 4096, 188)
+    assert sk_bytes > 0
+
+    # 1. DenseGemmQuery: owned workspace rejects v15_241_sk; provided accepts it when sized.
+    q_owned = dense_tuning.DenseGemmQuery(
+        recipe="mxfp8",
+        entry_point="gemm.mm",
+        weight_storage="native",
+        output_dtype="bfloat16",
+        batch=1,
+        max_rows=1024,
+        in_features=4096,
+        out_features=5120,
+        workspace_form="owned",
+    )
+    sk_cfg = dense_tuning.DenseGemmConfig(
+        backend="cutedsl",
+        tile_m=128,
+        tile_n=256,
+        tile_k=64,
+        load_path="tma",
+        swap_ab=False,
+        split_k_slices=1,
+        large_m_unroll=True,
+        target_occupancy=None,
+        preserve_raster=False,
+        prefill_variant="v15_241_sk",
+    )
+    with pytest.raises(ValueError, match="workspace_form='provided'"):
+        dense_tuning.validate_config(q_owned, sk_cfg, sm120)
+    assert all(
+        c.prefill_variant != "v15_241_sk"
+        for _, c in dense_tuning.TUNING.choices(q_owned, sm120)
+    )
+
+    q_small = dense_tuning.DenseGemmQuery(
+        recipe="mxfp8",
+        entry_point="gemm.mm",
+        weight_storage="native",
+        output_dtype="bfloat16",
+        batch=1,
+        max_rows=1024,
+        in_features=4096,
+        out_features=5120,
+        workspace_form="provided",
+        workspace_nbytes=sk_bytes - 4,
+    )
+    with pytest.raises(ValueError, match="smaller than"):
+        dense_tuning.validate_config(q_small, sk_cfg, sm120)
+    assert all(
+        c.prefill_variant != "v15_241_sk"
+        for _, c in dense_tuning.TUNING.choices(q_small, sm120)
+    )
+
+    q_prov = dense_tuning.DenseGemmQuery(
+        recipe="mxfp8",
+        entry_point="gemm.mm",
+        weight_storage="native",
+        output_dtype="bfloat16",
+        batch=1,
+        max_rows=1024,
+        in_features=4096,
+        out_features=5120,
+        workspace_form="provided",
+        workspace_nbytes=sk_bytes,
+    )
+    dense_tuning.validate_config(q_prov, sk_cfg, sm120)
+    assert any(
+        c.prefill_variant == "v15_241_sk"
+        for _, c in dense_tuning.TUNING.choices(q_prov, sm120)
+    )
+
+    # 2. BlockscaledQuery: owned workspace rejects v15_241_sk; provided allows it.
+    bs_owned = bs_tuning.BlockscaledQuery(
+        recipe="mxfp8",
+        num_tokens=1024,
+        in_features=4096,
+        padded_in_features=4096,
+        out_features=5120,
+        workspace_form="owned",
+    )
+    bs_sk_cfg = bs_tuning.BlockscaledConfig(
+        mode="quantized",
+        dense_config=dense_tuning.TUNING.config_payload(
+            dense_tuning.DenseGemmConfig(
+                backend="cutedsl",
+                tile_m=128,
+                tile_n=256,
+                tile_k=64,
+                load_path="tma",
+                swap_ab=False,
+                split_k_slices=1,
+                large_m_unroll=True,
+                target_occupancy=None,
+                preserve_raster=False,
+            )
+        ),
+        prefill_variant="v15_241_sk",
+    )
+    with pytest.raises(ValueError, match="workspace_form='provided'"):
+        bs_tuning._validate_config(bs_owned, bs_sk_cfg, sm120)
+    assert all(
+        c.prefill_variant != "v15_241_sk"
+        for _, c in bs_tuning.TUNING.choices(bs_owned, sm120)
+    )
+
+    bs_prov = bs_tuning.BlockscaledQuery(
+        recipe="mxfp8",
+        num_tokens=1024,
+        in_features=4096,
+        padded_in_features=4096,
+        out_features=5120,
+        workspace_form="provided",
+    )
+    bs_tuning._validate_config(bs_prov, bs_sk_cfg, sm120)
+    assert any(
+        c.prefill_variant == "v15_241_sk"
+        for _, c in bs_tuning.TUNING.choices(bs_prov, sm120)
+    )
+
+    # 3. SwiGLUDown explicit 128x256 tactic and default tactic="cutedsl" Stream-K resolution.
+    assert (
+        _epilogues.swiglu_down_streamk_bytes(
+            1024, 5120, 4096, 188, tactic="cutedsl_128x256_k64"
+        )
+        == sk_bytes
+    )
+    monkeypatch.setattr(
+        _epilogues,
+        "_select_default_dense_gemm_plan",
+        lambda *args, **kwargs: _DenseGemmPlan(
+            mma_tiler_mn=(128, 256), load_path="tma", swap_ab=False
+        ),
+    )
+    assert (
+        _epilogues.swiglu_down_streamk_bytes(1024, 5120, 4096, 188, tactic="cutedsl")
+        == sk_bytes
+    )
+    sw_q = _epilogues.SwiGLUDownQuery(
+        rows=1024,
+        width=4096,
+        padded_k=4096,
+        out_features=5120,
+        limit_finite=False,
+        limit=0.0,
+        round_silu=False,
+        clamp_after_silu=False,
+        swiglu_alpha=1.0,
+        swiglu_beta=0.0,
+        residual_capable=False,
+    )
+    sw_plan = _epilogues.plan_swiglu_down(sw_q, device=torch.device("cpu"))
+    mem_req = sw_plan._memory_requirements(
+        None, types.SimpleNamespace(ordinal=0, identity=sm120)
+    )
+    assert len(mem_req.scratch) == 1
+    assert mem_req.scratch[0].nbytes == sk_bytes

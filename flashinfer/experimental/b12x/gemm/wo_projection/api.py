@@ -24,10 +24,67 @@ from ._tuning import WoProjectionConfig, WoProjectionQuery
 from . import META
 
 
+def _unpack_weights_args(
+    weights: Weights,
+) -> tuple[
+    list[torch.Tensor],
+    torch.Tensor | None,
+    torch.Tensor | None,
+    torch.Tensor | None,
+    torch.Tensor | None,
+]:
+    operands = [
+        tensor
+        for packed in (weights.wo_a, weights.wo_b)
+        for tensor in (
+            packed.values,
+            packed.scale_mma.view(torch.uint8),
+        )
+    ]
+    scale_rows_a = (
+        None
+        if weights.wo_a.scale_rows is None
+        else weights.wo_a.scale_rows.view(torch.uint8)
+    )
+    scale_rows_b = (
+        None
+        if weights.wo_b.scale_rows is None
+        else weights.wo_b.scale_rows.view(torch.uint8)
+    )
+    return (
+        operands,
+        scale_rows_a,
+        scale_rows_b,
+        weights.wo_a.values_tiled,
+        weights.wo_b.values_tiled,
+    )
+
+
+def _pack_weights_from_parts(
+    weights: list[torch.Tensor],
+    scale_rows_a: torch.Tensor | None,
+    scale_rows_b: torch.Tensor | None,
+    tiled_a: torch.Tensor | None,
+    tiled_b: torch.Tensor | None,
+    q: WoProjectionQuery,
+) -> Weights:
+    return Weights(
+        _single_matrix_parts(weights[0], weights[1], scale_rows_a, tiled_a),
+        _single_matrix_parts(weights[2], weights[3], scale_rows_b, tiled_b),
+        q.groups,
+        q.group_width,
+        q.rank,
+        q.hidden,
+        q.sfb_k_replicated,
+    )
+
+
 @torch.library.custom_op("b12x::wo_projection_out", mutates_args=("out", "scratch"))
 def _run_out(
     source: torch.Tensor,
     weights: list[torch.Tensor],
+    scale_rows_a: torch.Tensor | None,
+    scale_rows_b: torch.Tensor | None,
     tiled_a: torch.Tensor | None,
     tiled_b: torch.Tensor | None,
     out: torch.Tensor,
@@ -35,28 +92,23 @@ def _run_out(
     handle: int,
 ) -> None:
     require_disjoint(
-        out, (source, scratch, *weights, tiled_a, tiled_b), owner="WO output"
+        out,
+        (
+            source,
+            scratch,
+            *weights,
+            scale_rows_a,
+            scale_rows_b,
+            tiled_a,
+            tiled_b,
+        ),
+        owner="WO output",
     )
     plan = plan_from_handle(handle)
     state = require_prepared(plan, "gemm.wo_projection", source.device)
     q = plan.query
-
-    def matrix(parts, tiled):
-        return MXFP8Rows(
-            parts[0],
-            parts[1].view(torch.float8_e8m0fnu),
-            parts[2].view(torch.float8_e8m0fnu),
-            tiled,
-        )
-
-    packed = Weights(
-        matrix(weights[:3], tiled_a),
-        matrix(weights[3:], tiled_b),
-        q.groups,
-        q.group_width,
-        q.rank,
-        q.hidden,
-        q.sfb_k_replicated,
+    packed = _pack_weights_from_parts(
+        weights, scale_rows_a, scale_rows_b, tiled_a, tiled_b, q
     )
     binding = state.bind(
         source_tgd=source,
@@ -69,26 +121,32 @@ def _run_out(
 
 
 @_run_out.register_fake
-def _run_out_fake(source, weights, tiled_a, tiled_b, out, scratch, handle) -> None:
+def _run_out_fake(
+    source,
+    weights,
+    scale_rows_a,
+    scale_rows_b,
+    tiled_a,
+    tiled_b,
+    out,
+    scratch,
+    handle,
+) -> None:
     pass
 
 
 def run_out(source, weights: Weights, *, out, scratch, plan: Plan):
     """Write a prepared projection into output with caller-owned private scratch."""
-    operands = [
-        tensor
-        for packed in (weights.wo_a, weights.wo_b)
-        for tensor in (
-            packed.values,
-            packed.scale_rows.view(torch.uint8),
-            packed.scale_mma.view(torch.uint8),
-        )
-    ]
+    operands, scale_rows_a, scale_rows_b, tiled_a, tiled_b = _unpack_weights_args(
+        weights
+    )
     _run_out(
         source,
         operands,
-        weights.wo_a.values_tiled,
-        weights.wo_b.values_tiled,
+        scale_rows_a,
+        scale_rows_b,
+        tiled_a,
+        tiled_b,
         out,
         scratch,
         plan.handle,
@@ -130,23 +188,8 @@ def _run_inv_rope_out(
     plan = plan_from_handle(handle)
     state = require_prepared(plan, "gemm.wo_projection", o.device)
     q = plan.query
-
-    def matrix(parts, scale_rows, tiled):
-        return MXFP8Rows(
-            parts[0],
-            None if scale_rows is None else scale_rows.view(torch.float8_e8m0fnu),
-            parts[1].view(torch.float8_e8m0fnu),
-            tiled,
-        )
-
-    packed = Weights(
-        matrix(weights[:2], scale_rows_a, tiled_a),
-        matrix(weights[2:], scale_rows_b, tiled_b),
-        q.groups,
-        q.group_width,
-        q.rank,
-        q.hidden,
-        q.sfb_k_replicated,
+    packed = _pack_weights_from_parts(
+        weights, scale_rows_a, scale_rows_b, tiled_a, tiled_b, q
     )
     binding = state.bind_inv_rope(
         o=o,
@@ -184,23 +227,8 @@ def run_inv_rope_out(
     o, positions, cos_sin_cache, weights: Weights, *, out, scratch, plan: Plan
 ):
     """Write a prepared inverse-RoPE projection into output with caller-owned scratch."""
-    operands = [
-        tensor
-        for packed in (weights.wo_a, weights.wo_b)
-        for tensor in (
-            packed.values,
-            packed.scale_mma.view(torch.uint8),
-        )
-    ]
-    scale_rows_a = (
-        None
-        if weights.wo_a.scale_rows is None
-        else weights.wo_a.scale_rows.view(torch.uint8)
-    )
-    scale_rows_b = (
-        None
-        if weights.wo_b.scale_rows is None
-        else weights.wo_b.scale_rows.view(torch.uint8)
+    operands, scale_rows_a, scale_rows_b, tiled_a, tiled_b = _unpack_weights_args(
+        weights
     )
     _run_inv_rope_out(
         o,
@@ -209,8 +237,8 @@ def run_inv_rope_out(
         operands,
         scale_rows_a,
         scale_rows_b,
-        weights.wo_a.values_tiled,
-        weights.wo_b.values_tiled,
+        tiled_a,
+        tiled_b,
         out,
         scratch,
         plan.handle,
@@ -308,23 +336,8 @@ def _run_prequantized_out(
     plan = plan_from_handle(handle)
     state = require_prepared(plan, "gemm.wo_projection", x_q_values.device)
     q = plan.query
-
-    def matrix(parts, scale_rows, tiled):
-        return MXFP8Rows(
-            parts[0],
-            None if scale_rows is None else scale_rows.view(torch.float8_e8m0fnu),
-            parts[1].view(torch.float8_e8m0fnu),
-            tiled,
-        )
-
-    packed = Weights(
-        matrix(weights[:2], scale_rows_a, tiled_a),
-        matrix(weights[2:], scale_rows_b, tiled_b),
-        q.groups,
-        q.group_width,
-        q.rank,
-        q.hidden,
-        q.sfb_k_replicated,
+    packed = _pack_weights_from_parts(
+        weights, scale_rows_a, scale_rows_b, tiled_a, tiled_b, q
     )
     if is_bases:
         if x_q_scale_rows is None:
@@ -428,23 +441,8 @@ def run_prequantized_out(
             )
             x_q_scale_mma = x_q.scale_mma.view(torch.uint8)
             is_bases = False
-    operands = [
-        tensor
-        for packed in (resolved_weights.wo_a, resolved_weights.wo_b)
-        for tensor in (
-            packed.values,
-            packed.scale_mma.view(torch.uint8),
-        )
-    ]
-    scale_rows_a = (
-        None
-        if resolved_weights.wo_a.scale_rows is None
-        else resolved_weights.wo_a.scale_rows.view(torch.uint8)
-    )
-    scale_rows_b = (
-        None
-        if resolved_weights.wo_b.scale_rows is None
-        else resolved_weights.wo_b.scale_rows.view(torch.uint8)
+    operands, scale_rows_a, scale_rows_b, tiled_a, tiled_b = _unpack_weights_args(
+        resolved_weights
     )
     _run_prequantized_out(
         x_q_values,
@@ -453,8 +451,8 @@ def run_prequantized_out(
         operands,
         scale_rows_a,
         scale_rows_b,
-        resolved_weights.wo_a.values_tiled,
-        resolved_weights.wo_b.values_tiled,
+        tiled_a,
+        tiled_b,
         out,
         scratch,
         plan.handle,
@@ -594,6 +592,11 @@ def _run_prequantized_wo_a(
     scratch: torch.Tensor,
     handle: int,
 ) -> None:
+    require_disjoint(
+        scratch,
+        (wo_a_values, wo_a_scale_mma, scale_rows_a, tiled_a),
+        owner="WO prequantized wo_a scratch",
+    )
     plan = plan_from_handle(handle)
     state = require_prepared(plan, "gemm.wo_projection", x_q_values.device)
     wo_a = _single_matrix_parts(wo_a_values, wo_a_scale_mma, scale_rows_a, tiled_a)
@@ -728,6 +731,11 @@ def _run_wo_a(
     scratch: torch.Tensor,
     handle: int,
 ) -> None:
+    require_disjoint(
+        scratch,
+        (source, wo_a_values, wo_a_scale_mma, scale_rows_a, tiled_a),
+        owner="WO wo_a scratch",
+    )
     plan = plan_from_handle(handle)
     state = require_prepared(plan, "gemm.wo_projection", source.device)
     wo_a = _single_matrix_parts(wo_a_values, wo_a_scale_mma, scale_rows_a, tiled_a)
@@ -782,6 +790,19 @@ def _run_inv_rope_wo_a(
     scratch: torch.Tensor,
     handle: int,
 ) -> None:
+    require_disjoint(
+        scratch,
+        (
+            o,
+            positions,
+            cos_sin_cache,
+            wo_a_values,
+            wo_a_scale_mma,
+            scale_rows_a,
+            tiled_a,
+        ),
+        owner="WO inverse-RoPE wo_a scratch",
+    )
     plan = plan_from_handle(handle)
     state = require_prepared(plan, "gemm.wo_projection", o.device)
     q = plan.query

@@ -6,17 +6,22 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from b12x._lib.dense_gemm._prefill_128x256 import streamk_required_bytes
+from b12x._lib.dense_gemm._prefill_128x256 import (
+    split_streamk_workspace,
+    streamk_rem_tiles,
+    streamk_required_bytes,
+)
 from b12x._lib.dense_gemm.compile import _get_compiled_prefill_128x256_swiglu_quant
 from b12x._lib.dense_gemm.execution import dense_gemm
-from b12x.gemm import bf16_gemv, wo_projection
+from b12x.gemm import bf16_gemv, blockscaled, wo_projection
 from b12x.gemm._shared.wo_mxfp8 import (
+    MXFP8Rows,
+    WOProjectionMXFP8Weights,
     dequantize_mxfp8_rows_torch,
     quantize_mxfp8_rows_torch,
     quantize_wo_projection_weights_mxfp8_torch,
 )
 from b12x.gemm.bf16_gemv._tuning import GemvConfig, TUNING as BF16_TUNING
-from b12x.gemm.blockscaled._epilogues import swiglu_down_streamk_bytes
 from b12x.gemm.wo_projection._tuning import WoProjectionConfig
 from b12x.preparation import PreparationSession, PreparedCall
 from b12x.preparation.device import DeviceIdentity
@@ -296,9 +301,13 @@ def test_prefill_128x256_swiglu_quant_single_bar_parity(atom_241, use_sk):
         (m_tiles, k_tiles, 32, 4, 4), device="cuda", dtype=torch.uint8
     )
 
-    sk_bytes = swiglu_down_streamk_bytes(m, n_half, k, sm_count)
+    rem_tiles = streamk_rem_tiles(m, n_half, 1, k, sm_count, tile_n=128)
+    assert rem_tiles > 0
+    sk_bytes = streamk_required_bytes(m, n_half, 1, k, sm_count, tile_n=128)
     assert sk_bytes > 0
     ws = torch.empty(sk_bytes, device="cuda", dtype=torch.uint8) if use_sk else None
+    if use_sk:
+        assert split_streamk_workspace(ws, rem_tiles)[2] == rem_tiles
 
     runner(
         a_vals.squeeze(-1),
@@ -380,4 +389,371 @@ def test_wo_projection_prefill_streamk_end_to_end():
     mid = torch.einsum("mgd,grd->mgr", x.float(), w_a_bf.float()).reshape(m, inner)
     ref = (mid @ w_b_bf.float().T).to(torch.bfloat16)
     cos = F.cosine_similarity(res.float().flatten(), ref.float().flatten(), dim=0)
+    assert cos.item() >= 0.995
+
+
+@cuda_required
+def test_wo_projection_run_out_without_weight_scale_rows_gpu():
+    """Verify wo_projection.run_out succeeds on GPU when weight scale_rows is None."""
+    require_b12x()
+    torch.manual_seed(32307)
+    m, groups, gw, rank, hidden = 16, 4, 256, 128, 512
+    x = torch.randn(m, groups, gw, device="cuda", dtype=torch.bfloat16) / 4
+    w_a_bf = (
+        torch.randn(groups, rank, gw, device="cuda", dtype=torch.bfloat16) / gw**0.5
+    )
+    w_b_bf = (
+        torch.randn(hidden, groups * rank, device="cuda", dtype=torch.bfloat16)
+        / (groups * rank) ** 0.5
+    )
+    packed = quantize_wo_projection_weights_mxfp8_torch(w_a_bf, w_b_bf)
+    weights_no_scale_rows = WOProjectionMXFP8Weights(
+        wo_a=MXFP8Rows(
+            packed.wo_a.values, None, packed.wo_a.scale_mma, packed.wo_a.values_tiled
+        ),
+        wo_b=MXFP8Rows(
+            packed.wo_b.values, None, packed.wo_b.scale_mma, packed.wo_b.values_tiled
+        ),
+        groups=packed.groups,
+        group_width=packed.group_width,
+        rank=packed.rank,
+        hidden=packed.hidden,
+        sfb_k_replicated=packed.sfb_k_replicated,
+    )
+    caps = wo_projection.Caps(
+        device="cuda",
+        max_tokens=m,
+        groups=groups,
+        group_width=gw,
+        rank=rank,
+        hidden=hidden,
+        dtype=torch.bfloat16,
+    )
+    out = torch.empty((m, hidden), device="cuda", dtype=torch.bfloat16)
+    scratch_holder: list[torch.Tensor] = []
+
+    def _prepare(state):
+        specs = state._scratch_state.scratch_specs()
+        scratch = torch.empty(
+            specs[0].shape, dtype=specs[0].dtype, device=specs[0].device
+        )
+        scratch_holder.append(scratch)
+        binding = state.bind(
+            scratch=scratch, source_tgd=x, weights=weights_no_scale_rows, out=out
+        )
+        return PreparedCall(run=lambda: state.run(binding))
+
+    with PreparationSession(device="cuda", autotune=False, compile_workers=2) as sess:
+        decl = wo_projection.plan(caps)
+        sess.prepare((decl.request(name="wo_run_out_no_sr", prepare_call=_prepare),))
+        res = wo_projection.run_out(
+            x,
+            weights_no_scale_rows,
+            out=out,
+            scratch=scratch_holder[0],
+            plan=decl,
+        )
+    mid = torch.einsum("mgd,grd->mgr", x.float(), w_a_bf.float()).reshape(
+        m, groups * rank
+    )
+    ref = (mid @ w_b_bf.float().T).to(torch.bfloat16)
+    assert res.data_ptr() == out.data_ptr()
+    cos = F.cosine_similarity(res.float().flatten(), ref.float().flatten(), dim=0)
+    assert cos.item() >= 0.995
+
+
+@cuda_required
+@pytest.mark.parametrize(
+    "rows,hidden,top_k",
+    [
+        (37, 256, 4),  # total_bytes = 296 (% 8 == 0), top_k <= 16
+        (19, 128, 4),  # total_bytes = 164 (% 8 == 4), top_k <= 16
+        (13, 256, 20),  # total_bytes = 424 (% 8 == 0), top_k > 16
+    ],
+)
+def test_quantize_pack_ffn_shard_gpu_parity(rows: int, hidden: int, top_k: int):
+    """Verify b12x::quantize_pack_ffn_shard numerical parity across alignment & top_k paths."""
+    from b12x._lib.quant.mxfp8_rows import quantize_pack_ffn_shard_cute
+
+    require_b12x()
+    torch.manual_seed(32308 + rows + hidden + top_k)
+    x = torch.randn(rows, hidden, device="cuda", dtype=torch.bfloat16) * 2.0
+    route_ids = torch.randint(0, 128, (rows, top_k), device="cuda", dtype=torch.int32)
+    route_weights = torch.randn(rows, top_k, device="cuda", dtype=torch.float32)
+
+    groups_k = hidden // 32
+    total_bytes = hidden + groups_k + 8 * top_k
+    out = torch.empty((rows, total_bytes), device="cuda", dtype=torch.uint8)
+    torch.ops.b12x.quantize_pack_ffn_shard(x, route_ids, route_weights, out)
+    torch.cuda.synchronize()
+
+    ref_q = quantize_mxfp8_rows_torch(x, retain_scale_rows=True)
+    actual_vals = out[:, :hidden].contiguous().view(torch.float8_e4m3fn)
+    actual_scales = (
+        out[:, hidden : hidden + groups_k].contiguous().view(torch.float8_e8m0fnu)
+    )
+    actual_ids = (
+        out[:, hidden + groups_k : hidden + groups_k + 4 * top_k]
+        .contiguous()
+        .view(torch.int32)
+    )
+    actual_weights = (
+        out[:, hidden + groups_k + 4 * top_k : total_bytes]
+        .contiguous()
+        .view(torch.float32)
+    )
+    actual_deq = dequantize_mxfp8_rows_torch(
+        actual_vals, actual_scales.unsqueeze(0)
+    ).float()
+    ref_deq = dequantize_mxfp8_rows_torch(ref_q.values, ref_q.scale_rows).float()
+    torch.testing.assert_close(actual_deq, ref_deq, atol=1e-2, rtol=1e-2)
+    assert torch.equal(actual_ids, route_ids)
+    assert torch.equal(actual_weights, route_weights)
+
+    # Misaligned output slice must be rejected before kernel launch.
+    misaligned = torch.empty(rows * total_bytes + 8, device="cuda", dtype=torch.uint8)[
+        1 : 1 + rows * total_bytes
+    ]
+    with pytest.raises(ValueError, match="aligned"):
+        quantize_pack_ffn_shard_cute(x, route_ids, route_weights, misaligned)
+
+
+@cuda_required
+def test_wo_mxfp8_fast_b16_scale_matches_log2_including_inf_and_nan_gpu():
+    """Verify FAST_B16_SCALE matches log2 across finite, 0, +inf, -inf, and NaN."""
+    from b12x.gemm._shared.wo_mxfp8 import (
+        _quantize_attention_inv_rope_to_tdg_kernel,
+        _quantize_group_major_trg_to_tk_kernel,
+        _quantize_grouped_tgd_to_tdg_kernel,
+        empty_mxfp8_rows_for_dense_gemm,
+    )
+
+    require_b12x()
+    tokens, groups, width = 4, 1, 128
+    # Row 0: finite values; Row 1: zeros; Row 2: +inf/-inf; Row 3: NaN
+    src = torch.randn(tokens, groups, width, device="cuda", dtype=torch.bfloat16)
+    src[1].zero_()
+    src[2, 0, 0] = float("inf")
+    src[2, 0, 32] = float("-inf")
+    src[3, 0, :32] = float("nan")
+
+    # 1. _quantize_grouped_tgd_to_tdg_kernel
+    out_fast = empty_mxfp8_rows_for_dense_gemm(
+        tokens, width, num_groups=groups, device="cuda"
+    )
+    out_ref = empty_mxfp8_rows_for_dense_gemm(
+        tokens, width, num_groups=groups, device="cuda"
+    )
+    for out_buf, fast_flag in ((out_fast, True), (out_ref, False)):
+        _quantize_grouped_tgd_to_tdg_kernel[(tokens, groups, 1)](
+            src,
+            out_buf.values,
+            out_buf.scale_rows.view(torch.uint8),
+            out_buf.scale_mma.view(torch.uint8),
+            tokens,
+            groups,
+            width,
+            src.stride(0),
+            src.stride(1),
+            src.stride(2),
+            out_buf.values.stride(0),
+            out_buf.values.stride(1),
+            out_buf.values.stride(2) if out_buf.values.ndim == 3 else 0,
+            out_buf.scale_mma.stride(0),
+            out_buf.scale_mma.stride(1),
+            out_buf.scale_mma.stride(2),
+            out_buf.scale_mma.stride(3),
+            out_buf.scale_mma.stride(4),
+            out_buf.scale_mma.stride(5),
+            CHUNKS_PER_PROGRAM=4,
+            FAST_B16_SCALE=fast_flag,
+        )
+    assert torch.equal(
+        out_fast.scale_rows.view(torch.uint8), out_ref.scale_rows.view(torch.uint8)
+    )
+    sr_u8 = out_fast.scale_rows.view(torch.uint8).squeeze(0)
+    assert int(sr_u8[1, 0].item()) == 127  # 0 -> scale_exp=0 (127)
+    assert int(sr_u8[2, 0].item()) == 254  # +inf -> scale_exp=127 (254)
+    assert int(sr_u8[2, 1].item()) == 254  # -inf -> scale_exp=127 (254)
+    assert int(sr_u8[3, 0].item()) == 127  # NaN -> scale_exp=0 (127)
+
+    # 2. _quantize_attention_inv_rope_to_tdg_kernel (no-op RoPE: cos=1, sin=0)
+    o = src.view(tokens, 1, width)
+    positions = torch.zeros(tokens, device="cuda", dtype=torch.int64)
+    cos_sin = torch.zeros(1, 64, device="cuda", dtype=torch.bfloat16)
+    cos_sin[:, :32] = 1.0
+    out_fast2 = empty_mxfp8_rows_for_dense_gemm(
+        tokens, width, num_groups=groups, device="cuda"
+    )
+    out_ref2 = empty_mxfp8_rows_for_dense_gemm(
+        tokens, width, num_groups=groups, device="cuda"
+    )
+    for out_buf, fast_flag in ((out_fast2, True), (out_ref2, False)):
+        _quantize_attention_inv_rope_to_tdg_kernel[(tokens, groups, 1)](
+            o,
+            positions,
+            cos_sin,
+            out_buf.values,
+            out_buf.scale_rows.view(torch.uint8),
+            out_buf.scale_mma.view(torch.uint8),
+            out_buf.values,
+            tokens,
+            groups,
+            1,
+            width,
+            o.stride(0),
+            o.stride(1),
+            o.stride(2),
+            cos_sin.stride(0),
+            out_buf.values.stride(0),
+            out_buf.values.stride(1),
+            out_buf.values.stride(2) if out_buf.values.ndim == 3 else 0,
+            out_buf.scale_mma.stride(0),
+            out_buf.scale_mma.stride(1),
+            out_buf.scale_mma.stride(2),
+            out_buf.scale_mma.stride(3),
+            out_buf.scale_mma.stride(4),
+            out_buf.scale_mma.stride(5),
+            0,
+            0,
+            HEAD_DIM=width,
+            NOPE_DIM=64,
+            HALF_ROPE_DIM=32,
+            CHUNKS_PER_PROGRAM=4,
+            FAST_B16_SCALE=fast_flag,
+            CLEAR_OUTPUT=False,
+            CLEAR_HIDDEN=0,
+            CLEAR_BLOCK_SIZE=1,
+        )
+    assert torch.equal(
+        out_fast2.scale_rows.view(torch.uint8), out_ref2.scale_rows.view(torch.uint8)
+    )
+    assert int(out_fast2.scale_rows.view(torch.uint8).squeeze(0)[2, 0].item()) == 254
+
+    # 3. _quantize_group_major_trg_to_tk_kernel
+    src_trg = src.permute(0, 2, 1).contiguous()
+    out_fast3 = empty_mxfp8_rows_for_dense_gemm(
+        tokens, width, num_groups=1, device="cuda"
+    )
+    out_ref3 = empty_mxfp8_rows_for_dense_gemm(
+        tokens, width, num_groups=1, device="cuda"
+    )
+    for out_buf, fast_flag in ((out_fast3, True), (out_ref3, False)):
+        _quantize_group_major_trg_to_tk_kernel[(tokens, 1)](
+            src_trg,
+            out_buf.values,
+            out_buf.scale_rows.view(torch.uint8),
+            out_buf.scale_mma.view(torch.uint8),
+            tokens,
+            width,
+            1,
+            src_trg.stride(0),
+            src_trg.stride(1),
+            src_trg.stride(2),
+            out_buf.scale_mma.stride(0),
+            out_buf.scale_mma.stride(1),
+            out_buf.scale_mma.stride(2),
+            out_buf.scale_mma.stride(3),
+            out_buf.scale_mma.stride(4),
+            out_buf.scale_mma.stride(5),
+            CHUNKS_PER_PROGRAM=4,
+            FAST_B16_SCALE=fast_flag,
+        )
+    assert torch.equal(
+        out_fast3.scale_rows.view(torch.uint8), out_ref3.scale_rows.view(torch.uint8)
+    )
+    assert int(out_fast3.scale_rows.view(torch.uint8).squeeze(0)[2, 0].item()) == 254
+
+
+@cuda_required
+def test_swiglu_down_128x256_streamk_workspace_gpu():
+    """Verify SwiGLUDown with 128x256 tactic reserves & forwards Stream-K scratch on GPU."""
+    from dataclasses import replace as dc_replace
+
+    from b12x.gemm.blockscaled._epilogues import swiglu_down_streamk_bytes
+    from b12x.preparation import BackendConfig
+
+    require_b12x()
+    torch.manual_seed(32309)
+    rows, width, padded_k, out_features = 1024, 4096, 4096, 5120
+    sm_count = torch.cuda.get_device_properties(0).multi_processor_count
+    expected_sk = swiglu_down_streamk_bytes(
+        rows, out_features, padded_k, sm_count, tactic="cutedsl_128x256_k64"
+    )
+    assert expected_sk > 0
+
+    query = blockscaled.FusedSwiGLUDownQuery(
+        rows=rows,
+        width=width,
+        padded_k=padded_k,
+        out_features=out_features,
+        limit_finite=False,
+        limit=0.0,
+        round_silu=False,
+        clamp_after_silu=False,
+        swiglu_alpha=1.0,
+        swiglu_beta=0.0,
+        residual_capable=False,
+        write_scale_rows=False,
+    )
+    plan = dc_replace(
+        blockscaled.plan_swiglu_down(
+            query, device=torch.device("cuda", torch.cuda.current_device())
+        ),
+        override=BackendConfig(backend="cutedsl_128x256_k64"),
+    )
+    gate_up = torch.randn(rows, 2 * width, device="cuda", dtype=torch.bfloat16) / 4
+    vals = torch.empty((rows, padded_k), device="cuda", dtype=torch.float8_e4m3fn)
+    m_tiles = (rows + 127) // 128
+    k_tiles = padded_k // 128
+    smma = torch.empty(
+        (1, m_tiles, k_tiles, 32, 4, 4), device="cuda", dtype=torch.uint8
+    )
+    w_bf = (
+        torch.randn(out_features, padded_k, device="cuda", dtype=torch.bfloat16)
+        / padded_k**0.5
+    )
+    w_q = quantize_mxfp8_rows_torch(w_bf, retain_scale_rows=True)
+    w_mma_phys = w_q.scale_mma.permute(5, 2, 4, 0, 1, 3).contiguous()
+    out = torch.empty((rows, out_features), device="cuda", dtype=torch.bfloat16)
+
+    seen_state = []
+    sk_ws_holder = []
+
+    def _prepare(state):
+        seen_state.append(state)
+        ws = torch.empty(expected_sk, device="cuda", dtype=torch.uint8)
+        sk_ws_holder.append(ws)
+        return PreparedCall(
+            run=lambda: state.run(
+                gate_up,
+                vals,
+                None,
+                smma,
+                w_q.values,
+                w_mma_phys,
+                out,
+                streamk_workspace=ws,
+            )
+        )
+
+    with PreparationSession(device="cuda", autotune=False, compile_workers=2) as sess:
+        sess.prepare((plan.request(name="swiglu_down_sk", prepare_call=_prepare),))
+        assert seen_state[0].uses_128x256 is True
+        blockscaled.run_swiglu_down(
+            plan,
+            gate_up,
+            vals,
+            None,
+            smma,
+            w_q.values,
+            w_mma_phys,
+            out,
+            streamk_workspace=sk_ws_holder[0],
+        )
+    gate = gate_up[:, :width].float()
+    up = gate_up[:, width:].float()
+    ref_act = (F.silu(gate) * up).to(torch.bfloat16)
+    ref = (ref_act.float() @ w_bf.float().T).to(torch.bfloat16)
+    cos = F.cosine_similarity(out.float().flatten(), ref.float().flatten(), dim=0)
     assert cos.item() >= 0.995
