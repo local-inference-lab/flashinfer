@@ -566,8 +566,8 @@ def test_multiquery_explicit_request_mapping_qtile8(
 
 
 @pytest.mark.parametrize("hierarchical", [False, True])
-def test_multiquery_default_qtile8_shared_pages_h32(hierarchical: bool):
-    """Default policy selects q_tile=8, ctas=1 for wave-neutral H=32 shared-page batches."""
+def test_multiquery_default_qtile8_request_mapped_h32(hierarchical: bool):
+    """Default policy selects q_tile=8, ctas=1 for wave-neutral H=32 request-mapped batches."""
     from b12x.attention.dsa_indexer._mxfp4_tuning import multiquery_q_tile
     from b12x.preparation.device import detect_device
 

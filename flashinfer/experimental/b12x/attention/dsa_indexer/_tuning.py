@@ -227,7 +227,7 @@ def _validate_config(query, config: DsaIndexerConfig, _device) -> None:
                 != default_fused_config(query, _device, ctas_per_row=fused.ctas_per_row)
             ):
                 raise ValueError(
-                    "mxfp4_mq_q_tile override (12..14) requires wide prefill "
+                    "mxfp4_mq_q_tile override (8..14) requires wide prefill "
                     "(max_q_rows >= 3072, num_q_heads <= 32, canonical multiquery config)"
                 )
         if fused.mxfp4_small_output and (

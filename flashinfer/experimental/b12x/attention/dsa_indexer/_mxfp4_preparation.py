@@ -267,7 +267,10 @@ def _query_request_aligned(query) -> bool:
     if qsl is None:
         return False
     num_requests = max(0, int(qsl["shape"][0]) - 1)
-    return num_requests > 0 and query.max_q_rows <= num_requests * 6
+    # Require strictly multi-query requests (> 1 query/request on average):
+    # standard 1-query/request batched decode (rows == num_requests) must stay
+    # on packed q_tile=4 without weighted_split prologue/merge_splits overhead.
+    return num_requests > 0 and num_requests < query.max_q_rows <= num_requests * 6
 
 
 def _query_shared_page_table_compile_eligible(query) -> bool:

@@ -285,7 +285,7 @@ def multiquery_q_tile(
     request_aligned: bool = False,
 ) -> int:
     """Choose grouped-query tile width balancing K reuse and SM utilization."""
-    if request_aligned and num_requests > 0 and rows <= num_requests * 6:
+    if request_aligned and num_requests > 0 and num_requests < rows <= num_requests * 6:
         if num_requests == 1:
             if rows <= 2:
                 return 2

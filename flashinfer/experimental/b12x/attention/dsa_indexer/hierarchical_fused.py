@@ -1502,6 +1502,7 @@ class MultiQueryHierarchicalMXFP4:
             use_req_aligned = (
                 (request_mode == Int32(2))
                 & (num_requests > Int32(0))
+                & (rows > num_requests)
                 & (Int64(rows) <= Int64(num_requests) * Int64(self.q_tile))
             )
             num_groups = (
@@ -1749,6 +1750,7 @@ class MultiQueryHierarchicalMXFP4:
             host_use_req_aligned = (
                 (request_mode == Int32(2))
                 & (num_requests > Int32(0))
+                & (rows > num_requests)
                 & (Int64(rows) <= Int64(num_requests) * Int64(self.q_tile))
             )
             use_req_aligned = host_use_req_aligned

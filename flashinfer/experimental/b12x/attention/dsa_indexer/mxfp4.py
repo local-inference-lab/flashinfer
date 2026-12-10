@@ -3391,7 +3391,11 @@ def compute_discrete_waterfill_alloc(
     caps: list[int] | tuple[int, ...],
     total_ctas: int,
 ) -> list[int]:
-    """Reference exact discrete-tile minimax water-filling matching ``_assign_weighted_req_partition``.
+    """Reference exact discrete-tile minimax water-filling model.
+
+    The live kernel prologue (``_assign_weighted_req_partition``) uses a fast
+    division-free proportional + greedy ``w_g / a_g`` approximation to avoid
+    ~9,000 serial integer divisions per CTA.
 
     Each active group ``g`` starts at ``a_g = 1`` CTA with cost
     ``qmul_g * ceil(T_g / a_g)`` where ``qmul_g = min(aq_g * 5 + 1, 63)``.
@@ -3481,6 +3485,7 @@ def weighted_multiquery_grid(
         or int(num_requests) < 2
         or int(num_requests) > _MAX_WEIGHTED_REQS
         or int(sms) < int(num_requests) * 2
+        or int(rows) <= int(num_requests)
         or int(rows) > int(num_requests) * int(q_tile)
     ):
         return False, int(base_ctas), 0
@@ -4342,13 +4347,23 @@ class MultiQueryFusedMXFP4:
                 if cutlass.const_expr(self.page_size == 8):
                     p1 = Int32(-1)
                     if pcol1 < page_width:
-                        raw_p1 = Int32(pages[Int64(pcol1)])
+                        p_off1 = (
+                            prow_base + Int64(pcol1)
+                            if cutlass.const_expr(prow_base is not None)
+                            else Int64(pcol1)
+                        )
+                        raw_p1 = Int32(pages[p_off1])
                         if (raw_p1 >= Int32(0)) & (Int64(raw_p1) < pool_pages):
                             p1 = raw_p1
                 elif pcol1 != pcol0:
                     p1 = Int32(-1)
                     if pcol1 < page_width:
-                        raw_p1 = Int32(pages[Int64(pcol1)])
+                        p_off1 = (
+                            prow_base + Int64(pcol1)
+                            if cutlass.const_expr(prow_base is not None)
+                            else Int64(pcol1)
+                        )
+                        raw_p1 = Int32(pages[p_off1])
                         if (raw_p1 >= Int32(0)) & (Int64(raw_p1) < pool_pages):
                             p1 = raw_p1
                 p0_valid = p0 >= Int32(0)
@@ -4457,6 +4472,7 @@ class MultiQueryFusedMXFP4:
             use_req_aligned = (
                 (request_mode == Int32(2))
                 & (num_requests > Int32(0))
+                & (rows > num_requests)
                 & (Int64(rows) <= Int64(num_requests) * Int64(self.q_tile))
             )
             num_groups = (
@@ -4714,6 +4730,7 @@ class MultiQueryFusedMXFP4:
             host_use_req_aligned = (
                 (request_mode == Int32(2))
                 & (num_requests > Int32(0))
+                & (rows > num_requests)
                 & (Int64(rows) <= Int64(num_requests) * Int64(self.q_tile))
             )
             use_req_aligned = host_use_req_aligned

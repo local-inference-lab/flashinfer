@@ -391,10 +391,11 @@ def test_dsa_weighted_split_fallback_padded_query_start_loc_gpu_parity(
             launch_ctas=launch_ctas,
         )
         shapes = multiquery_hierarchical_scratch_shapes(rows, ctas, width)
-        scratch = {
-            name: torch.full(shape, 0, dtype=dtype, device=device)
-            for name, (dtype, shape) in shapes.items()
-        }
+        scratch = {}
+        for name, (dtype, shape) in shapes.items():
+            buf = torch.empty(shape, dtype=dtype, device=device)
+            buf.view(torch.uint8).fill_(0xA5)
+            scratch[name] = buf
         cand_out = torch.full((rows, 16384), -7, dtype=torch.int32, device=device)
         cand_len = torch.full((rows,), -7, dtype=torch.int32, device=device)
         block_stride = scratch["block_values_u16"].stride(0)
@@ -452,10 +453,11 @@ def test_dsa_weighted_split_fallback_padded_query_start_loc_gpu_parity(
             launch_ctas=launch_ctas,
         )
         shapes = multiquery_scratch_shapes(rows, ctas)
-        scratch = {
-            name: torch.full(shape, 0, dtype=dtype, device=device)
-            for name, (dtype, shape) in shapes.items()
-        }
+        scratch = {}
+        for name, (dtype, shape) in shapes.items():
+            buf = torch.empty(shape, dtype=dtype, device=device)
+            buf.view(torch.uint8).fill_(0xA5)
+            scratch[name] = buf
         obj.local(
             _ptr(q_mxfp4, Uint8),
             _ptr(q_scales, Uint8),
@@ -527,3 +529,163 @@ def test_dsa_weighted_split_fallback_padded_query_start_loc_gpu_parity(
     assert padded_rows
     for r in padded_rows:
         assert bool((out_i[r] == -1).all().item())
+
+
+def test_request_aligned_and_weighted_grid_reject_single_query_per_request() -> None:
+    """Standard 1-query/request batched decode (rows == num_requests) must not
+    activate request_aligned q_tile=6 or weighted_split, while speculative
+    multi-query batches (num_requests < rows <= num_requests * 6) still do.
+    """
+    from types import SimpleNamespace
+
+    from b12x.attention.dsa_indexer._mxfp4_preparation import _query_request_aligned
+    from b12x.attention.dsa_indexer._mxfp4_tuning import multiquery_q_tile
+    from b12x.attention.dsa_indexer.mxfp4 import weighted_multiquery_grid
+
+    for batch in (16, 48):
+        q = SimpleNamespace(
+            max_q_rows=batch,
+            operands={"query_start_loc": {"shape": (batch + 1,)}},
+        )
+        assert _query_request_aligned(q) is False
+        assert (
+            multiquery_q_tile(
+                batch,
+                64,
+                width=32768,
+                hierarchical=False,
+                sms=188,
+                num_requests=batch,
+                request_aligned=True,
+            )
+            == 4
+        )
+        assert weighted_multiquery_grid(batch, 32768, 188, 6, batch, 3) == (
+            False,
+            3,
+            0,
+        )
+
+    # Multi-query speculative batch (48 rows across 8 requests -> 6 q/req) stays active.
+    q_spec = SimpleNamespace(
+        max_q_rows=48,
+        operands={"query_start_loc": {"shape": (9,)}},
+    )
+    assert _query_request_aligned(q_spec) is True
+    assert (
+        multiquery_q_tile(
+            48,
+            64,
+            width=32768,
+            hierarchical=False,
+            sms=188,
+            num_requests=8,
+            request_aligned=True,
+        )
+        == 6
+    )
+    ws, max_req_ctas, launch_ctas = weighted_multiquery_grid(48, 32768, 188, 6, 8, 23)
+    assert ws is True
+    assert max_req_ctas >= 23
+    assert launch_ctas == 188
+
+
+@pytest.mark.parametrize("hierarchical", [False, True])
+@torch.inference_mode()
+def test_dsa_single_query_per_request_batched_decode_gpu_parity(
+    hierarchical: bool,
+) -> None:
+    """Standard 1-query/request batched decode (rows == num_requests with query_start_loc)
+    packs queries onto q_tile=4 without request-aligned over-launch and matches reference.
+    """
+    device = require_sm120()
+    from b12x.attention import dsa_indexer as dsa
+    from b12x.preparation import PreparationSession, PreparedCall
+    from tests.experimental.b12x.attention.test_mxfp4_multiquery import (
+        _assert_hierarchical_exact,
+        _assert_topk512_exact,
+        _make_mxfp4_inputs,
+        _reference_scores,
+    )
+
+    rows, heads, page_size, page_width = 16, 64, 64, 32
+    width = page_size * page_width
+    pool_pages = page_width * 4
+    q_mxfp4, q_scales, qw, pool = _make_mxfp4_inputs(
+        rows=rows,
+        heads=heads,
+        width=width,
+        page_size=page_size,
+        pool_pages=pool_pages,
+        seed=3301 + int(hierarchical) * 19,
+        device=device,
+    )
+    gen = torch.Generator(device=device).manual_seed(3302 + int(hierarchical))
+    pt = torch.stack(
+        [
+            torch.randperm(pool_pages, device=device, generator=gen, dtype=torch.int32)[
+                :page_width
+            ]
+            for _ in range(rows)
+        ]
+    ).contiguous()
+    qsl = torch.arange(0, rows + 1, dtype=torch.int32, device=device)
+    cache_lengths = torch.linspace(1024, width, rows, device=device).to(torch.int32)
+    active_width = torch.tensor([width], dtype=torch.int32, device=device)
+    out_i = torch.full((rows, 512), -7, dtype=torch.int32, device=device)
+    out_v = torch.full((rows, 512), 123.0, dtype=torch.float32, device=device)
+    tensors = dict(
+        q_mxfp4=q_mxfp4,
+        q_scales=q_scales,
+        query_weights=qw,
+        index_k_cache=pool,
+        page_table=pt,
+        query_start_loc=qsl,
+        cache_lengths=cache_lengths,
+        active_width=active_width,
+        output_indices=out_i,
+        output_scores=out_v,
+    )
+    if hierarchical:
+        cand_out = torch.full((rows, 16384), -7, dtype=torch.int32, device=device)
+        cand_len = torch.full((rows,), -7, dtype=torch.int32, device=device)
+        tensors["candidate_output"] = cand_out
+        tensors["candidate_output_lengths"] = cand_len
+
+    caps = dsa.Caps(
+        device=device,
+        num_q_heads=heads,
+        max_q_rows=rows,
+        max_page_table_width=page_width,
+        topk=512,
+        mode="decode",
+        max_batch=rows,
+        page_size=page_size,
+        cache_format="mxfp4",
+        candidate_topk_blocks=2048 if hierarchical else 0,
+    )
+    plan = dsa.plan(caps, invocation=dsa.invocation_from_tensors(caps, **tensors))
+    holder: dict = {}
+
+    def _prep(state):
+        (spec,) = state.layout.scratch_specs()
+        scratch = torch.empty(spec.shape, dtype=spec.dtype, device=device)
+        scratch.view(torch.uint8).fill_(0xA5)
+        binding = state.bind(scratch=scratch, **tensors)
+        holder["state"] = state
+        holder["binding"] = binding
+        return PreparedCall(run=lambda: state.run(binding), owners=(binding, scratch))
+
+    with PreparationSession(device=device, autotune=False, compile_workers=1) as sess:
+        sess.prepare(
+            (plan.request(name=f"r1_batch_{hierarchical}", prepare_call=_prep),)
+        )
+        holder["state"].run(holder["binding"])
+    torch.cuda.synchronize(device)
+
+    ref = _reference_scores(
+        q_mxfp4, q_scales, qw, pool, pt, cache_lengths, width, page_size, width=width
+    )
+    _assert_topk512_exact(out_i, out_v, ref)
+    if hierarchical:
+        _assert_hierarchical_exact(cand_out, cand_len, ref, cache_lengths, width)
