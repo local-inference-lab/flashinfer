@@ -584,6 +584,7 @@ def _build_extend_forward_kernel(
     controls_key: tuple = (),
     has_factored_relative_bias: bool = False,
     gqa_group_size: int = 1,
+    split_kv: bool = False,
 ) -> object:
     return build_extend_forward_kernel(
         traits,
@@ -598,6 +599,7 @@ def _build_extend_forward_kernel(
         msa_union_tile=msa_union_tile,
         page_size=page_size,
         use_fp8_pv_repack=use_fp8_pv_repack,
+        split_kv=split_kv,
     )
 
 
@@ -1196,8 +1198,6 @@ def paged_attention_forward(
             else 0
         )
         if plan.mode == "extend":
-            if plan.split_kv:
-                raise ValueError("extend plans no longer support split-kv")
             forward_kernel = _build_extend_forward_kernel(
                 traits,
                 use_native_fp8_qk,
@@ -1214,6 +1214,7 @@ def paged_attention_forward(
                 controls_key=controls_key,
                 has_factored_relative_bias=has_factored_relative_bias,
                 gqa_group_size=int(plan.gqa_group_size),
+                split_kv=bool(plan.split_kv),
             )
         elif use_laguna_verify_kernel:
             forward_kernel = _build_laguna_verify_forward_kernel(
@@ -1495,7 +1496,9 @@ def paged_attention_forward(
     )
     output_cache_tensor = (
         workspace._plan_output
-        if use_capacity_contract and workspace._plan_output is not None
+        if use_capacity_contract
+        and not plan.split_kv
+        and workspace._plan_output is not None
         else forward_output
     )
     cuda_graph_decode = plan.mode == "decode" and plan.enable_cuda_graph
@@ -1719,7 +1722,7 @@ def paged_attention_forward(
         forward_args.extend((relative_bias_factors_arg, relative_bias_projection_arg))
     forward_spec = KernelCompileSpec.from_key(
         "attention.paged.forward",
-        32,
+        33,
         tuple(forward_cache_key),
         labels=tuple(cache_key_labels),
     )
@@ -1956,7 +1959,7 @@ def paged_attention_forward(
             )
             merge_spec = KernelCompileSpec.from_key(
                 "attention.paged.merge",
-                11,
+                12,
                 merge_cache_key,
                 labels=(
                     "tmp_output",

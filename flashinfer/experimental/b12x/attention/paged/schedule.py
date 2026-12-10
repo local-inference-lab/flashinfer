@@ -5,7 +5,11 @@ from dataclasses import dataclass
 import torch
 
 from b12x.preparation import require_prepared
-from .graph_replay import adaptive_verify_chunking, update_prefill_graph_chunk_metadata
+from .graph_replay import (
+    adaptive_verify_chunking,
+    compact_extend_split_chunking,
+    update_prefill_graph_chunk_metadata,
+)
 
 
 SCHEDULE_FIELDS = (
@@ -85,6 +89,8 @@ class PrefillSchedule:
     geometry: tuple
     device: torch.device
     metadata: object = None
+    compact_split: bool = False
+    partial_rows_capacity: int = 0
 
     @classmethod
     def from_scratch_plan(cls, scratch_plan, metadata=None):
@@ -96,6 +102,8 @@ class PrefillSchedule:
                 "external prefill schedules require split graph verify/extend attention"
             )
         q_tiles, chunks, rows = replay_shape(plan)
+        compact_split = compact_extend_split_chunking(caps.mode, plan)
+        partial_rows_capacity = int(caps.max_partial_rows) if compact_split else 0
         geometry = (
             int(plan.page_table_shape[0]),
             q_tiles,
@@ -110,7 +118,14 @@ class PrefillSchedule:
             int(plan.kv_chunk_size),
             adaptive_verify_chunking(caps.mode, plan),
         )
-        return cls(schedule_counts(caps), geometry, caps.device, metadata)
+        return cls(
+            schedule_counts(caps),
+            geometry,
+            caps.device,
+            metadata,
+            compact_split=compact_split,
+            partial_rows_capacity=partial_rows_capacity,
+        )
 
     @classmethod
     def from_plan(cls, declaration):
@@ -119,7 +134,12 @@ class PrefillSchedule:
 
     @property
     def key(self):
-        return self.counts, self.geometry
+        return (
+            self.counts,
+            self.geometry,
+            self.compact_split,
+            self.partial_rows_capacity,
+        )
 
     def views(self, storage):
         if storage.device != self.device:
@@ -168,6 +188,8 @@ class PrefillSchedule:
             msa_block_sparse=msa,
             fixed_kv_chunk_size=chunk,
             adaptive_chunking=adaptive,
+            compact_split=self.compact_split,
+            partial_rows_capacity=self.partial_rows_capacity,
             _prepared=self.metadata,
         )
 

@@ -209,7 +209,12 @@ def _state_merge(
 ) -> tuple[Float32, Float32]:
     prev_m = state_m
     prev_d = state_d
-    if prev_m == -Float32.inf:
+    if prev_m == Float32.inf or other_m == Float32.inf:
+        for vec_idx in cutlass.range_constexpr(cute.size(state_o.shape)):
+            state_o[vec_idx] = Float32(0.0)
+        state_m = Float32.inf
+        state_d = Float32(1.0)
+    elif prev_m == -Float32.inf:
         if other_m == -Float32.inf:
             state_m = Float32(prev_m)
             state_d = Float32(prev_d)
