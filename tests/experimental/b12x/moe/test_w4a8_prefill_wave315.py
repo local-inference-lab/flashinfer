@@ -314,14 +314,15 @@ def test_custom_op_fake_tensor_tracing_with_strided_a_and_hyperflare_probes() ->
         ):
             assert name in params
 
+    fake_dev = "cuda" if torch.version.cuda is not None else "cpu"
     with FakeTensorMode():
-        gather_buf = torch.empty((4608, 5328), dtype=torch.uint8, device="cuda")
+        gather_buf = torch.empty((4608, 5328), dtype=torch.uint8, device=fake_dev)
         a_strided = gather_buf[:, :5120].view(torch.float8_e4m3fn)
         a_scales_strided = gather_buf[:, 5120:5280]
-        weights = torch.empty((4608, 6), dtype=torch.float32, device="cuda")
-        ids = torch.empty((4608, 6), dtype=torch.int32, device="cuda")
-        output = torch.empty((4608, 5120), dtype=torch.bfloat16, device="cuda")
-        scratch = torch.empty((1024,), dtype=torch.uint8, device="cuda")
+        weights = torch.empty((4608, 6), dtype=torch.float32, device=fake_dev)
+        ids = torch.empty((4608, 6), dtype=torch.int32, device=fake_dev)
+        output = torch.empty((4608, 5120), dtype=torch.bfloat16, device=fake_dev)
+        scratch = torch.empty((1024,), dtype=torch.uint8, device=fake_dev)
 
         assert a_strided.stride() == (5328, 1)
         assert a_scales_strided.stride() == (5328, 1)
