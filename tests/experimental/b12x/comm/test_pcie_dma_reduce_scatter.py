@@ -486,8 +486,10 @@ def test_dma_execution_state_prime_validates_rs_only_shapes() -> None:
     runtime.half_slot_all_reduce = False
     runtime._prime_prepared = lambda _st: None
     rs_calls: list[tuple[tuple[int, ...], tuple[int, ...]]] = []
-    runtime._run_prepared_reduce_scatter = lambda inp, *, out, state, piece_slice=None: (
-        rs_calls.append((tuple(inp.shape), tuple(out.shape))) or out
+    runtime._run_prepared_reduce_scatter = (
+        lambda inp, *, out, state, piece_slice=None: (
+            rs_calls.append((tuple(inp.shape), tuple(out.shape))) or out
+        )
     )
     _, state = _stub_prepared_plan(runtime)
 

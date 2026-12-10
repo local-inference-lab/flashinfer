@@ -20,7 +20,6 @@ from __future__ import annotations
 from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Optional, Sequence
-from weakref import WeakValueDictionary
 
 import torch
 import torch.distributed as dist
@@ -34,6 +33,7 @@ from .pcie_oneshot import (
     _ABANDONED_PCIE_RUNTIME_QUARANTINE,
     IPC_SLAB_ALIGNMENT,
     PCIeOneshotAllReduce,
+    _broadcast_gather_object,
     _finish_collective_runtime_setup,
     _raise_local_cleanup_errors,
     _align_up,
@@ -166,7 +166,6 @@ class PCIeTwoShotBF16:
         self._slab_bytes = int(slab_bytes)
         self._lazy = bool(lazy)
         self._allocated = bool(allocated)
-        self._retained_states: WeakValueDictionary[int, object] = WeakValueDictionary()
         if self._allocated:
             self._signal_ptrs = tuple(int(pointer) for pointer in signal_ptrs)
             self._staging_ptrs = tuple(
@@ -414,6 +413,15 @@ class PCIeTwoShotBF16:
             self._closed_ipc_import_indices.clear()
             self._allocated = True
 
+    def _any_rank_needs_close(self, local_needs_close: bool) -> bool:
+        group = getattr(self, "exchange_group", None)
+        if group is None:
+            return bool(local_needs_close)
+        return any(
+            bool(flag)
+            for flag in _broadcast_gather_object(bool(local_needs_close), group)
+        )
+
     def release_storage(self) -> None:
         """Collectively release lazy IPC storage while keeping the runtime reusable.
 
@@ -425,7 +433,11 @@ class PCIeTwoShotBF16:
             raise RuntimeError(
                 "cannot release PCIe twoshot-bf16 storage during capture"
             )
-        if self._closed or not getattr(self, "_allocated", False):
+        local_allocated = not self._closed and (
+            bool(getattr(self, "_allocated", False))
+            or bool(getattr(self, "_owned_buffers", ()))
+        )
+        if not self._any_rank_needs_close(local_allocated):
             return
         with torch.inference_mode(False):
             _coordinated_close_channels(
@@ -794,11 +806,13 @@ class PCIeTwoShotBF16:
         """
         if getattr(self, "_coordinated_close_complete", False):
             return
-        if not getattr(self, "_allocated", True) and not getattr(
-            self, "_owned_buffers", ()
-        ):
+        local_needs_close = bool(getattr(self, "_allocated", True)) or bool(
+            getattr(self, "_owned_buffers", ())
+        )
+        if not self._any_rank_needs_close(local_needs_close):
             self._closed = True
             self._push_shard = None
+            self._allocated = False
             self._coordinated_close_complete = True
             return
         _coordinated_close_channels(

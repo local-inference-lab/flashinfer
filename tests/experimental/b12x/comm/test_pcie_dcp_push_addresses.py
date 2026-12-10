@@ -170,3 +170,100 @@ def test_compile_dcp_surface_context_key_and_capture_pinning(monkeypatch):
     assert (
         cute.is_all_gather_heads_prepared(3, 0, 256, True, gather_pull=False) is False
     )
+
+
+@pytest.mark.parametrize("world_size", [2, 3, 4, 8])
+def test_dcp_preparation_plan_rank_major_out_and_tp3_word_exchange(
+    world_size: int,
+) -> None:
+    from types import SimpleNamespace
+    import torch
+    from b12x.comm.pcie import _gather_preparation as gather_prep
+    from b12x.comm.pcie import _preparation as pcie_prep
+    from b12x.comm.pcie._tuning import PcieQuery
+    from b12x.preparation import FrozenMapping
+
+    heads_per_rank = 4
+    total_heads = heads_per_rank * world_size
+    head_dim = 64
+    batch = 2
+    slot_bytes = 256 * 1024
+    base_call = {
+        "shape": (batch, heads_per_rank, head_dim),
+        "stride": (heads_per_rank * head_dim, head_dim, 1),
+        "out_shape": (batch, total_heads, head_dim),
+        "out_stride": (total_heads * head_dim, head_dim, 1),
+        "dtype": "torch.bfloat16",
+        "threads": 256,
+        "block_limit": 8,
+        "gather_transport": "barrier",
+        "disjoint_output": True,
+        "pack_aligned": True,
+        "word_aligned": True,
+        "has_gate": False,
+        "rank_major_out": True,
+    }
+    setup = {
+        "max_batch_size": 16,
+        "total_heads": total_heads,
+        "query_head_dim": head_dim,
+        "slot_bytes": slot_bytes,
+        "exchange_chunks": 64,
+        "exchange_offset": 0,
+        "exchange_counter_offset": 2 * slot_bytes,
+    }
+    runtime = SimpleNamespace(
+        rank=0,
+        world_size=world_size,
+        device=torch.device("cpu"),
+        max_batch_size=16,
+        total_heads=total_heads,
+        query_head_dim=head_dim,
+        _slot_bytes=slot_bytes,
+        _exchange_chunks=64,
+        _exchange_offset=0,
+        _exchange_counter_offset=2 * slot_bytes,
+        _owned_buffers=(),
+    )
+
+    q_rank_major = PcieQuery(
+        surface="DcpAllToAll.all_gather_heads",
+        world_size=world_size,
+        rank=0,
+        topology="pcie_ipc",
+        call=FrozenMapping(base_call),
+        setup=FrozenMapping(setup),
+    )
+    planned = pcie_prep.plan(q_rank_major, runtime=runtime)
+    assert set(planned.query.alternatives.keys()) == {"dcp"}
+
+    # _gather_preparation.validate_query must also reject rank_major_out=True directly.
+    q_selected = PcieQuery(
+        surface="DcpAllToAll.all_gather_heads",
+        world_size=world_size,
+        rank=0,
+        topology="pcie_ipc",
+        call=FrozenMapping(
+            {
+                **base_call,
+                "gather_transport": "selected_ring",
+                "submode": "barrier",
+                "active_blocks": 8,
+            }
+        ),
+        setup=FrozenMapping(setup),
+    )
+    with pytest.raises(ValueError, match="rank_major_out"):
+        gather_prep.validate_query(q_selected)
+
+    # Without rank_major_out, dcp_word must be offered across TP2/3/4/8 (including TP3).
+    q_normal = PcieQuery(
+        surface="DcpAllToAll.all_gather_heads",
+        world_size=world_size,
+        rank=0,
+        topology="pcie_ipc",
+        call=FrozenMapping({**base_call, "rank_major_out": False}),
+        setup=FrozenMapping(setup),
+    )
+    planned_normal = pcie_prep.plan(q_normal, runtime=runtime)
+    assert "dcp_word" in planned_normal.query.alternatives

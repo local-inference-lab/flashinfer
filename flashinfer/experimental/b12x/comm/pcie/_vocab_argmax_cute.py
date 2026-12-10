@@ -19,6 +19,8 @@ from b12x._lib.runtime_control import raise_if_kernel_resolution_frozen
 from b12x._lib.utils.device import current_cuda_stream, require_min_compute_sms
 from b12x._lib.utils.pointers import make_ptr
 
+from ._cute_intrinsics import nanosleep_u32 as _nanosleep
+
 
 ISLAND_SIZE = 4
 MAX_ISLANDS = 4
@@ -102,21 +104,6 @@ def _fence_sc_sys(*, loc=None, ip=None) -> None:
         [],
         "fence.sc.sys;",
         "",
-        has_side_effects=True,
-        is_align_stack=False,
-        asm_dialect=llvm.AsmDialect.AD_ATT,
-        loc=loc,
-        ip=ip,
-    )
-
-
-@dsl_user_op
-def _nanosleep(cycles: Uint32, *, loc=None, ip=None) -> None:
-    llvm.inline_asm(
-        None,
-        [Uint32(cycles).ir_value(loc=loc, ip=ip)],
-        "nanosleep.u32 $0;",
-        "r",
         has_side_effects=True,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,

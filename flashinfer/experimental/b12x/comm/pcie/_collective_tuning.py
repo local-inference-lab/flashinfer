@@ -41,6 +41,7 @@ _PAYLOAD_READY_TRANSPORTS = frozenset(
     (
         "remote_push_full",
         "remote_push_rsag",
+        "remote_push_rsag_x8",
         "tp8_island2_oneshot",
         "tp8_island2_rsag",
         "tp8_topo224_rsag",
@@ -68,7 +69,10 @@ def _payload_ready_max_blocks(name: str, setup: dict) -> int:
     from .pcie_oneshot import _MAX_BLOCKS
 
     if name in _PAYLOAD_READY_TRANSPORTS:
-        return int(setup.get("payload_ready_max_blocks", _MAX_BLOCKS))
+        return max(
+            _MAX_BLOCKS,
+            int(setup.get("payload_ready_max_blocks", _MAX_BLOCKS)),
+        )
     return _MAX_BLOCKS
 
 
@@ -839,7 +843,7 @@ def oneshot_alternatives(query, runtime):
             <= int(query.setup["eager_storage_shards"]) * capacity
         ):
             modes += ["remote_push_full", "remote_push_rsag"]
-            if query.world_size == 8:
+            if query.world_size == 8 and not query.call.get("has_live_rows", False):
                 modes += ["tp8_island2_oneshot", "tp8_island2_rsag", "tp8_topo224_rsag"]
     elif query.world_size == 4:
         modes += ["stage_remote_push"]

@@ -63,7 +63,7 @@ def _tp3_wave315_worker(rank: int, world_size: int, port: int) -> None:
     from b12x.comm.pcie import _oneshot_preparation as os_prep
     from b12x.comm.pcie import _twoshot_preparation as ts_prep
     from b12x.comm.pcie._dma_kernels import supports_stream_mem_ops
-    from b12x.comm.pcie._tuning import PcieConfig
+    from b12x.comm.pcie._twoshot_bf16_cute import get_twoshot_bf16_allreduce_launcher
     from b12x.comm.pcie.pcie_dma import (
         PCIeDmaAllReduce,
         supports_segmented_all_gather,
@@ -97,8 +97,8 @@ def _tp3_wave315_worker(rank: int, world_size: int, port: int) -> None:
             assert dma._use_ag_1hop is True
             assert dma._use_rs_1hop is True
             assert dma._use_ag_phase_lock is None
-            assert dma._half_slot_all_reduce is True
-            assert dma._sym_ag_fast_mode == 1
+            assert dma.half_slot_all_reduce is True
+            assert dma._use_sym_ag_fast == 1
             assert dma._scratch_slots == world_size - 1
             assert (
                 dma.should_allreduce(
@@ -340,6 +340,43 @@ def _tp3_wave315_worker(rank: int, world_size: int, port: int) -> None:
                 )
                 torch.cuda.synchronize(device)
                 torch.testing.assert_close(ts_out, ref_ts, atol=2e-2, rtol=2e-2)
+
+                # Verify skip_rank=2 pull specialization directly on live TP=3 GPUs.
+                skip_launcher = get_twoshot_bf16_allreduce_launcher(
+                    world_size,
+                    rank,
+                    False,
+                    0,
+                    256,
+                    ts_cols,
+                    rank,
+                    skip_rank=2,
+                )
+                skip_rows = ts_rows // 2
+                skip_inp = ts_inp[:skip_rows].contiguous()
+                skip_out = torch.zeros_like(skip_inp)
+                total_packs = skip_inp.numel() // 8
+                active_reducers = world_size - 1
+                shard_packs = (total_packs + active_reducers - 1) // active_reducers
+                assert shard_packs <= ts._pack_stride
+                slot = ts._slot % 2
+                ts._slot += 1
+                skip_launcher(
+                    skip_inp.data_ptr(),
+                    ts._staging_ptrs[slot],
+                    ts._signal_ptrs,
+                    skip_out.data_ptr(),
+                    rank,
+                    ts._reduced_offset,
+                    ts._slot_bytes,
+                    shard_packs,
+                    total_packs,
+                    16,
+                )
+                torch.cuda.synchronize(device)
+                torch.testing.assert_close(
+                    skip_out, ref_ts[:skip_rows], atol=2e-2, rtol=2e-2
+                )
             ts.release_storage()
             assert ts._allocated is False
         finally:

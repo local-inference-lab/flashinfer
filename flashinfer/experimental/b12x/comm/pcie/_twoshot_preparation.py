@@ -575,9 +575,6 @@ def prepared_call(
             raise TypeError("BF16 two-shot priming does not accept scale")
         run_scale = None
     addend_kwargs = {"addend": addend} if addend is not None else {}
-    retained_states = getattr(state.runtime, "_retained_states", None)
-    if retained_states is not None:
-        retained_states[id(state)] = state
     return PreparedCall(
         run=lambda: state.run(
             payload,
@@ -691,11 +688,7 @@ def plan(
                     PAIRWISE_BLOCKS,
                     device=runtime.device,
                 )
-        state = _TwoShotExecutionState(query, runtime, MappingProxyType(launchers))
-        retained_states = getattr(runtime, "_retained_states", None)
-        if retained_states is not None:
-            retained_states[id(state)] = state
-        return state
+        return _TwoShotExecutionState(query, runtime, MappingProxyType(launchers))
 
     return Plan(
         contract=TUNING,

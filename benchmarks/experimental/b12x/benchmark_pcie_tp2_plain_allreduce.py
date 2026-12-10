@@ -288,8 +288,6 @@ def main() -> None:
             "collective_environment": {
                 name: os.environ.get(name)
                 for name in (
-                    "B12X_PCIE_ONESHOT_BLOCK_LIMIT",
-                    "B12X_PCIE_ONESHOT_THREADS",
                     "B12X_PCIE_TP2_PLAIN_REMOTE_PUSH",
                     "B12X_PCIE_TP2_REMOTE_PUSH",
                     "NCCL_ALLOC_P2P_NET_LL_BUFFERS",

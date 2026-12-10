@@ -69,6 +69,11 @@ def _make_lazy_runtime(monkeypatch, *, world_size: int = 3, max_rows: int = 1310
             ch._coordinated_close_complete = True
 
     monkeypatch.setattr(twoshot_mod, "_coordinated_close_channels", fake_close)
+    monkeypatch.setattr(
+        twoshot_mod,
+        "_broadcast_gather_object",
+        lambda local_obj, _group: [local_obj] * world_size,
+    )
 
     runtime = PCIeTwoShotBF16._from_prepared_factory(
         rank=0,
@@ -244,6 +249,29 @@ def test_lazy_twoshot_close_without_allocation_skips_ipc(monkeypatch):
     assert close_calls == []
     assert ipc.closed_imports == []
     assert ipc.freed_exports == []
+
+
+def test_lazy_twoshot_close_and_release_coordinate_asymmetric_allocation(monkeypatch):
+    runtime, _, ipc, _, close_calls = _make_lazy_runtime(monkeypatch, world_size=3)
+    # Local rank is unallocated, but a peer reports allocated=True -> must enter
+    # _coordinated_close_channels collectively instead of returning early and deadlocking.
+    monkeypatch.setattr(
+        twoshot_mod,
+        "_broadcast_gather_object",
+        lambda local_obj, _group: [local_obj, True, False],
+    )
+    runtime.release_storage()
+    assert len(close_calls) == 1
+    assert not runtime._closed
+    assert not runtime._allocated
+    assert ipc.closed_imports == []
+    assert ipc.freed_exports == []
+
+    runtime.close()
+    assert len(close_calls) == 2
+    assert runtime._closed
+    assert runtime._coordinated_close_complete
+    assert not runtime._allocated
 
 
 @pytest.mark.parametrize(

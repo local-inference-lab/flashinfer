@@ -3398,3 +3398,192 @@ def test_payload_ready_launch_rejects_float16(transport):
             transport=transport,
             threads=128,
         )
+
+
+@pytest.mark.parametrize(
+    "transport",
+    ("tp8_island2_oneshot", "tp8_island2_rsag", "tp8_topo224_rsag"),
+)
+def test_trimmed_oneshot_rejects_tp8_payload_ready_transports(transport: str) -> None:
+    from b12x.comm.pcie._oneshot_cute import _TrimmedOneshotLaunch
+
+    with pytest.raises(ValueError, match="trimmed live_rows oneshot"):
+        _TrimmedOneshotLaunch(
+            "bfloat16",
+            world_size=8,
+            rank=0,
+            stage_input=True,
+            device_slot_selection=True,
+            slot_bias=0,
+            transport=transport,
+            threads=256,
+        )
+
+
+def test_oneshot_alternatives_omits_tp8_transports_when_has_live_rows() -> None:
+    from b12x.comm.pcie._collective_tuning import (
+        _PAYLOAD_READY_TRANSPORTS,
+        oneshot_alternatives,
+    )
+    from b12x.comm.pcie._oneshot_cute import _LAMPORT_TRANSPORTS
+    from b12x.comm.pcie._tuning import PcieQuery
+    from b12x.preparation import FrozenMapping
+
+    assert "remote_push_rsag_x8" in _LAMPORT_TRANSPORTS
+    assert "remote_push_rsag_x8" in _PAYLOAD_READY_TRANSPORTS
+
+    base_call = {
+        "dtype": "bfloat16",
+        "stage_input": True,
+        "transport": "pull",
+        "eager_transport": "pull",
+        "threads": 256,
+        "eager_threads": 256,
+        "blocks": 16,
+        "eager_blocks": 16,
+        "size_packs": 1024,
+        "remote_push_region_packs": 1024,
+        "payload_ready_region_packs": 1024 + 2 * 7 * 4096,
+    }
+    setup = {
+        "eager_buffer_bytes": 4096 * 16,
+        "eager_storage_shards": 1 + 2 * 7 + 8,
+        "variants": ((False, 0), (True, 0), (True, 1)),
+    }
+    q_untrimmed = PcieQuery(
+        surface="OneshotAllReduce.all_reduce",
+        world_size=8,
+        rank=0,
+        topology="pcie_ipc",
+        call=FrozenMapping(base_call),
+        setup=FrozenMapping(setup),
+    )
+    alts_untrimmed = oneshot_alternatives(q_untrimmed, object())
+    for tp8_mode in ("tp8_island2_oneshot", "tp8_island2_rsag", "tp8_topo224_rsag"):
+        assert tp8_mode in alts_untrimmed
+
+    q_trimmed = PcieQuery(
+        surface="OneshotAllReduce.all_reduce",
+        world_size=8,
+        rank=0,
+        topology="pcie_ipc",
+        call=FrozenMapping({**base_call, "has_live_rows": True}),
+        setup=FrozenMapping(setup),
+    )
+    alts_trimmed = oneshot_alternatives(q_trimmed, object())
+    assert "remote_push_full" in alts_trimmed
+    assert "remote_push_rsag" in alts_trimmed
+    for tp8_mode in ("tp8_island2_oneshot", "tp8_island2_rsag", "tp8_topo224_rsag"):
+        assert tp8_mode not in alts_trimmed
+
+
+def test_rank_data_three_table_minimum_and_509_registration_overflow_boundary(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from b12x.comm.pcie.pcie_oneshot import (
+        DEFAULT_RANK_DATA_BYTES,
+        _POINTER_TABLE_BYTES,
+    )
+
+    assert DEFAULT_RANK_DATA_BYTES == 64 * 1024
+    assert _POINTER_TABLE_BYTES == 128
+
+    class _FakeCudaByteTensor:
+        def __init__(self, nbytes: int) -> None:
+            self._buf = torch.zeros(nbytes, dtype=torch.uint8)
+            self.device = SimpleNamespace(type="cuda", index=0)
+            self.dtype = torch.uint8
+
+        def numel(self) -> int:
+            return self._buf.numel()
+
+        def data_ptr(self) -> int:
+            return self._buf.data_ptr()
+
+        def __getitem__(self, item):
+            return self._buf[item]
+
+    orig_tensor = torch.tensor
+    monkeypatch.setattr(
+        torch,
+        "tensor",
+        lambda data, dtype=None, device=None: orig_tensor(data, dtype=dtype),
+    )
+    backend = _CuTeOneshotBackend()
+
+    # 2 tables (256 B) must be rejected; 3 tables (384 B) is the minimum.
+    with pytest.raises(ValueError, match="rank_data is too small"):
+        backend.init_custom_ar(
+            [0x1000, 0x2000],
+            _FakeCudaByteTensor(2 * _POINTER_TABLE_BYTES),  # type: ignore[arg-type]
+            0,
+        )
+
+    min_handle = backend.init_custom_ar(
+        [0x1000, 0x2000],
+        _FakeCudaByteTensor(3 * _POINTER_TABLE_BYTES),  # type: ignore[arg-type]
+        0,
+    )
+    backend.register_pcie_buffers(
+        min_handle,
+        [0x3000, 0x4000],
+        [0x5000, 0x6000],
+        eager_buffer_bytes=1024,
+    )
+    with pytest.raises(
+        RuntimeError, match="rank data buffer overflow.*rank_data_bytes"
+    ):
+        backend.register_buffer(min_handle, [0x7000, 0x8000])
+
+    # Default 64 KiB holds 512 tables: 1 signal + 2 eager + 509 user registrations.
+    default_handle = backend.init_custom_ar(
+        [0x1000, 0x2000],
+        _FakeCudaByteTensor(DEFAULT_RANK_DATA_BYTES),  # type: ignore[arg-type]
+        0,
+    )
+    backend.register_pcie_buffers(
+        default_handle,
+        [0x3000, 0x4000],
+        [0x5000, 0x6000],
+        eager_buffer_bytes=1024,
+    )
+    for idx in range(509):
+        base = 0x100000 + idx * 0x100
+        backend.register_buffer(default_handle, [base, base + 0x10])
+    with pytest.raises(
+        RuntimeError, match="rank data buffer overflow.*rank_data_bytes"
+    ):
+        backend.register_buffer(default_handle, [0x900000, 0x900010])
+
+
+def test_plain_graph_plan_key_separates_has_live_rows_and_tp4_preserves_trimmed_wide(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        _CuTeOneshotBackend, "_device_index", staticmethod(lambda _d: 0)
+    )
+    inp = torch.empty(
+        (128, 5120), dtype=torch.bfloat16
+    )  # 1.25 MiB (81,920 packs >= 1 MiB)
+    key_plain = _CuTeOneshotBackend._plain_graph_plan_key(inp, has_live_rows=False)
+    key_trimmed = _CuTeOneshotBackend._plain_graph_plan_key(inp, has_live_rows=True)
+    assert key_plain != key_trimmed
+
+    state = _make_cute_state(4)
+    state.plain_payload_ready_region_packs = 1024
+    state.eager_buffer_bytes = 4 << 20
+    transport_plain, threads_plain, blocks_plain = (
+        _CuTeOneshotBackend._plain_launch_config(
+            state, inp, graph_channel=True, has_live_rows=False
+        )
+    )
+    transport_trimmed, threads_trimmed, blocks_trimmed = (
+        _CuTeOneshotBackend._plain_launch_config(
+            state, inp, graph_channel=True, has_live_rows=True
+        )
+    )
+    assert transport_plain == transport_trimmed
+    assert threads_plain == 512
+    assert blocks_plain == 16
+    assert threads_trimmed == 512
+    assert 24 <= blocks_trimmed <= 36

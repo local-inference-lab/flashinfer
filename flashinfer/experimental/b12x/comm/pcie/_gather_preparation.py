@@ -67,6 +67,8 @@ def selected_gather_profile(transport, blocks, mode, active):
 
 def validate_query(query):
     call = query.call
+    if call.get("rank_major_out", False):
+        raise ValueError("selected gather does not support rank_major_out")
     shape = call["shape"]
     if (
         len(shape) != 3

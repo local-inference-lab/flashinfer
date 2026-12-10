@@ -2154,6 +2154,13 @@ class _OneshotLaunch(_PackedMath):
                 )
 
 
+_TRIMMED_UNSUPPORTED_TRANSPORTS = (
+    "tp8_island2_oneshot",
+    "tp8_island2_rsag",
+    "tp8_topo224_rsag",
+)
+
+
 class _TrimmedOneshotLaunch(_OneshotLaunch):
     """Opt-in dynamic live-row trimmed plain PCIe oneshot all-reduce.
 
@@ -2163,6 +2170,13 @@ class _TrimmedOneshotLaunch(_OneshotLaunch):
     while keeping graph epoch advance, barriers, CTA flags, and wrap-clear
     unconditional across all CTAs so all TP ranks remain provably deadlock-free.
     """
+
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        if self._transport in _TRIMMED_UNSUPPORTED_TRANSPORTS:
+            raise ValueError(
+                f"trimmed live_rows oneshot does not support transport {self._transport!r}"
+            )
 
     @cute.jit
     def __call__(

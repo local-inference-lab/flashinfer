@@ -50,10 +50,6 @@ AUTOTUNE_FINE_STEP = 8 * 1024
 IPC_SLAB_ALIGNMENT = 256
 ONESHOT_REQUIRED_SMS = 36
 _PAYLOAD_READY_HARD_MAX_BLOCKS = 64
-_PAYLOAD_READY_DEFAULT_BLOCK_LIMIT = 24
-_ONESHOT_WIDE_EXEMPT_DEFAULT_PACKS = (
-    131_072  # 2 MiB: exempt wide-M prefill (>=2 MiB) from decode CTA cap
-)
 _TRIMMED_WIDE_MIN_PACKS = (
     65_536  # 1 MiB (> M=64 decode 40,960 packs; covers 128-row 1.25 MiB suffix)
 )
@@ -63,21 +59,11 @@ _TRIMMED_WIDE_GRIDS = (24, 32, 36)
 _SINGLE_CHANNEL_ID = "__single__"
 
 
-def pcie_oneshot_wide_bx512_enabled() -> bool:
-    """Return True for wide oneshot payloads (>= 65,536 packs / 1 MiB) unifying bx=512."""
-    return True
-
-
 def pcie_oneshot_wide_threads(size_packs: int, default_threads: int) -> int:
-    """Return 512 for wide payloads (>= 65,536 packs) when wide bx=512 is enabled, else ``default_threads``."""
-    if int(size_packs) >= _TRIMMED_WIDE_MIN_PACKS and pcie_oneshot_wide_bx512_enabled():
+    """Return 512 for wide payloads (>= 65,536 packs / 1 MiB), else ``default_threads``."""
+    if int(size_packs) >= _TRIMMED_WIDE_MIN_PACKS:
         return 512
     return int(default_threads)
-
-
-def pcie_oneshot_trimmed_wide_gx_enabled() -> bool:
-    """Return True for trimmed live_rows oneshot (>=1 MiB) using gx=24..36."""
-    return True
 
 
 def pcie_oneshot_is_trimmed_wide(
@@ -86,11 +72,7 @@ def pcie_oneshot_is_trimmed_wide(
     has_live_rows: bool = False,
 ) -> bool:
     """Return True for trimmed live_rows payloads >= 1 MiB (never triggers on decode M<=64)."""
-    return bool(
-        has_live_rows
-        and int(size_packs) >= _TRIMMED_WIDE_MIN_PACKS
-        and pcie_oneshot_trimmed_wide_gx_enabled()
-    )
+    return bool(has_live_rows and int(size_packs) >= _TRIMMED_WIDE_MIN_PACKS)
 
 
 def pcie_oneshot_trimmed_wide_blocks(
@@ -104,28 +86,6 @@ def pcie_oneshot_trimmed_wide_blocks(
     target = min(_TRIMMED_WIDE_DEFAULT_BLOCKS, cap)
     needed = max(1, (int(size_packs) + int(threads) - 1) // int(threads))
     return max(min(_TRIMMED_WIDE_MIN_BLOCKS, cap), min(target, needed))
-
-
-def pcie_oneshot_wide_exempt_packs(
-    default: int = _ONESHOT_WIDE_EXEMPT_DEFAULT_PACKS,
-) -> int:
-    """Return 16B-pack threshold above which wide-M prefill is exempt from decode CTA cap."""
-    value = int(default)
-    if value < 0:
-        raise ValueError(f"wide_exempt_packs must be >= 0, got {value}")
-    return value
-
-
-def pcie_oneshot_block_limit(
-    default: int = _PAYLOAD_READY_DEFAULT_BLOCK_LIMIT,
-) -> int:
-    """Return active CTA cap for PCIe oneshot all-reduce."""
-    value = int(default)
-    if value <= 0 or value > _PAYLOAD_READY_HARD_MAX_BLOCKS:
-        raise ValueError(
-            f"block_limit must be in [1, {_PAYLOAD_READY_HARD_MAX_BLOCKS}], got {value}"
-        )
-    return value
 
 
 # CUDA graph nodes and the native runtime retain raw pointers into rank_data.
@@ -308,9 +268,8 @@ def _payload_ready_capability(
     if not supported:
         return False, ONESHOT_REQUIRED_SMS
     per_channel_sms = min(int(sms) for _major, _minor, sms in capabilities) // channels
-    hw_max_blocks = min(_PAYLOAD_READY_HARD_MAX_BLOCKS, per_channel_sms)
-    cap = pcie_oneshot_block_limit(_PAYLOAD_READY_DEFAULT_BLOCK_LIMIT)
-    return True, max(1, min(hw_max_blocks, cap))
+    max_blocks = min(_PAYLOAD_READY_HARD_MAX_BLOCKS, per_channel_sms)
+    return True, max(ONESHOT_REQUIRED_SMS, max_blocks)
 
 
 def _payload_ready_supported(*, device, exchange_group, world_size):
@@ -1647,7 +1606,10 @@ class _CuTeOneshotBackend:
             offset = _align_up(state.next_table_offset, _POINTER_TABLE_BYTES)
         end = offset + _POINTER_TABLE_BYTES
         if end > state.rank_data.numel():
-            raise RuntimeError("rank data buffer overflow")
+            raise RuntimeError(
+                f"rank data buffer overflow ({end} > {state.rank_data.numel()} bytes); "
+                "increase rank_data_bytes when initializing PCIeOneshotAllReduce / PCIeAllReduce"
+            )
         values = [_pointer_as_i64(pointer) for pointer in pointers]
         values.extend([0] * (_MAX_RANKS - len(values)))
         destination = state.rank_data[offset:end].view(torch.int64)
@@ -1746,25 +1708,13 @@ class _CuTeOneshotBackend:
     ) -> tuple[int, int]:
         # Longer payloads need enough outstanding peer loads to fill PCIe.
         bulk = size_packs >= 2048
-        if size_packs >= _TRIMMED_WIDE_MIN_PACKS and pcie_oneshot_wide_bx512_enabled():
-            threads = 512
-        else:
-            threads = 512 if bulk else 256
+        threads = 512 if bulk else 256
         threads = min(512, max(64, (threads // 32) * 32))
         if pcie_oneshot_is_trimmed_wide(size_packs, has_live_rows=has_live_rows):
             return threads, pcie_oneshot_trimmed_wide_blocks(
                 size_packs, threads, max_blocks=_MAX_BLOCKS
             )
-        exempt_packs = pcie_oneshot_wide_exempt_packs()
-        if exempt_packs > 0 and size_packs >= exempt_packs:
-            block_limit = _MAX_BLOCKS
-        else:
-            block_limit = min(
-                pcie_oneshot_block_limit(
-                    _PAYLOAD_READY_DEFAULT_BLOCK_LIMIT if bulk else 8
-                ),
-                _MAX_BLOCKS,
-            )
+        block_limit = 32 if bulk else 8
         blocks = max(1, min(block_limit, (size_packs + threads - 1) // threads))
         return threads, blocks
 
@@ -1849,7 +1799,14 @@ class _CuTeOneshotBackend:
                 nbytes, payload_ready=True, twoshot_available=False
             )
             tp4_threads = pcie_oneshot_wide_threads(size_packs, 256)
-            return transport, tp4_threads, min(16, pcie_oneshot_block_limit())
+            tp4_blocks = (
+                pcie_oneshot_trimmed_wide_blocks(
+                    size_packs, tp4_threads, max_blocks=_MAX_BLOCKS
+                )
+                if pcie_oneshot_is_trimmed_wide(size_packs, has_live_rows=has_live_rows)
+                else 16
+            )
+            return transport, tp4_threads, tp4_blocks
         return "pull", threads, blocks
 
     @classmethod
@@ -1897,6 +1854,8 @@ class _CuTeOneshotBackend:
     def _plain_graph_plan_key(
         cls,
         inp: torch.Tensor,
+        *,
+        has_live_rows: bool = False,
     ) -> tuple[object, ...]:
         """Return the tensor contract that identifies a prepared graph plan."""
 
@@ -1905,6 +1864,7 @@ class _CuTeOneshotBackend:
             tuple(inp.shape),
             tuple(inp.stride()),
             cls._device_index(inp.device),
+            bool(has_live_rows),
         )
 
     @staticmethod
@@ -3373,10 +3333,10 @@ class PCIeOneshotAllReduce:
         if query.surface.endswith(".all_reduce"):
             has_live_rows = bool(query.call.get("has_live_rows", False))
             metadata = _MetadataInput(setup)
-            state.plain_graph_plans[self._ext._plain_graph_plan_key(metadata)] = (
-                self._ext._plain_graph_plan(
-                    state, metadata, has_live_rows=has_live_rows
-                )
+            state.plain_graph_plans[
+                self._ext._plain_graph_plan_key(metadata, has_live_rows=has_live_rows)
+            ] = self._ext._plain_graph_plan(
+                state, metadata, has_live_rows=has_live_rows
             )
 
     def _prepare_prepared_surface(self, query, inp: torch.Tensor) -> None:
@@ -3408,9 +3368,9 @@ class PCIeOneshotAllReduce:
             raise ValueError("registered graph input is absent from the native runtime")
         if query.surface.endswith(".all_reduce"):
             has_live_rows = bool(query.call.get("has_live_rows", False))
-            state.plain_graph_plans[self._ext._plain_graph_plan_key(inp)] = (
-                self._ext._plain_graph_plan(state, inp, has_live_rows=has_live_rows)
-            )
+            state.plain_graph_plans[
+                self._ext._plain_graph_plan_key(inp, has_live_rows=has_live_rows)
+            ] = self._ext._plain_graph_plan(state, inp, has_live_rows=has_live_rows)
 
     def _prepared_launcher(self, launchers, inp: torch.Tensor):
         state = self._ext._state(self._ptr)
@@ -3456,7 +3416,9 @@ class PCIeOneshotAllReduce:
             row_packs = _validate_plain_live_rows(inp, live_rows)
         elif live_rows is not None:
             raise ValueError("plain all-reduce plan does not accept a live_rows tensor")
-        plan = state.plain_graph_plans.get(self._ext._plain_graph_plan_key(inp))
+        plan = state.plain_graph_plans.get(
+            self._ext._plain_graph_plan_key(inp, has_live_rows=has_live_rows)
+        )
         if plan is None:
             raise RuntimeError(
                 "oneshot graph resources were not bound during preparation"
