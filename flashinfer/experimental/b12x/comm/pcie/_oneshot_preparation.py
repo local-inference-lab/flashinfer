@@ -254,12 +254,13 @@ def _owned_resident_layout(runtime, native) -> tuple[int, int, int]:
     return rank_data_nbytes, slab_nbytes, len(runtime._owned_buffers)
 
 
-def _plain_launcher_metadata(backend, native, inp):
-    graph = backend._plain_graph_plan(native, inp)
+def _plain_launcher_metadata(backend, native, inp, *, has_live_rows=False):
+    graph = backend._plain_graph_plan(native, inp, has_live_rows=has_live_rows)
     eager_transport, eager_threads, eager_blocks = backend._plain_launch_config(
         native,
         inp,
         graph_channel=False,
+        has_live_rows=has_live_rows,
     )
     return {
         "dtype": _dtype_name(inp.dtype),
@@ -292,6 +293,7 @@ def query_from_metadata(
     reduction_dtype: torch.dtype | None = None,
     input_addend: bool = False,
     has_addend: bool = False,
+    has_live_rows: bool = False,
     group_size: int = 0,
     group_id_limit: int = 0,
     group_ids_dtype: str = "int32",
@@ -329,11 +331,31 @@ def query_from_metadata(
                 raise ValueError(
                     "fused input addend requires staged BF16 plain oneshot storage"
                 )
-        launcher = _plain_launcher_metadata(backend, native, tensor)
+        if has_live_rows:
+            if (
+                not stage_input
+                or tensor.ndim < 2
+                or tensor.shape[0] <= 0
+                or ((tensor.numel() // int(tensor.shape[0])) * tensor.element_size())
+                % 16
+            ):
+                raise ValueError(
+                    "dynamic live_rows trimming requires staged >=2D plain oneshot storage "
+                    "with 16-byte row alignment"
+                )
+        launcher = _plain_launcher_metadata(
+            backend, native, tensor, has_live_rows=has_live_rows
+        )
         if has_addend:
             launcher["has_addend"] = True
+        if has_live_rows:
+            launcher["has_live_rows"] = True
         registered = not launcher["stage_input"]
     else:
+        if has_live_rows:
+            raise ValueError(
+                "dynamic live_rows trimming requires plain all_reduce surface"
+            )
         if (input_addend or group_size) and not stage_input:
             raise ValueError("input addend requires staged collective storage")
         if (
@@ -411,7 +433,12 @@ def query_from_metadata(
         "variants": variants,
     }
     payload_ready_max_blocks = int(getattr(runtime, "_payload_ready_max_blocks", 36))
-    if payload_ready_max_blocks > 36:
+    from .pcie_oneshot import pcie_oneshot_wide_exempt_packs
+
+    exempt_packs = pcie_oneshot_wide_exempt_packs()
+    if exempt_packs > 0 and int(launcher.get("size_packs", 0)) >= exempt_packs:
+        payload_ready_max_blocks = max(payload_ready_max_blocks, 36)
+    if payload_ready_max_blocks != 36:
         setup["payload_ready_max_blocks"] = payload_ready_max_blocks
     return PcieQuery(
         surface=surface,
@@ -460,14 +487,33 @@ def query_from_runtime(runtime, *, surface, call) -> PcieQuery:
     variants = ((False, 0), (True, 0), (True, 1)) if stage_input else ((False, 0),)
     if surface in _PLAIN_SURFACES:
         has_addend = bool(values.get("has_addend", False))
+        has_live_rows = bool(values.get("has_live_rows", False))
         if has_addend and (not stage_input or inp.dtype != torch.bfloat16):
             raise ValueError(
                 "fused input addend requires staged BF16 plain oneshot storage"
             )
-        launcher = _plain_launcher_metadata(backend, native, inp)
+        if has_live_rows and (
+            not stage_input
+            or inp.ndim < 2
+            or inp.shape[0] <= 0
+            or ((inp.numel() // int(inp.shape[0])) * inp.element_size()) % 16
+        ):
+            raise ValueError(
+                "dynamic live_rows trimming requires staged >=2D plain oneshot storage "
+                "with 16-byte row alignment"
+            )
+        launcher = _plain_launcher_metadata(
+            backend, native, inp, has_live_rows=has_live_rows
+        )
         if has_addend:
             launcher["has_addend"] = True
+        if has_live_rows:
+            launcher["has_live_rows"] = True
     else:
+        if bool(values.get("has_live_rows", False)):
+            raise ValueError(
+                "dynamic live_rows trimming requires plain all_reduce surface"
+            )
         input_addend = _check_input_addend(inp, values.get("input_addend"))
         if (input_addend or group_size) and not stage_input:
             raise ValueError("input addend requires staged collective storage")
@@ -536,7 +582,12 @@ def query_from_runtime(runtime, *, surface, call) -> PcieQuery:
         "variants": variants,
     }
     payload_ready_max_blocks = int(getattr(runtime, "_payload_ready_max_blocks", 36))
-    if payload_ready_max_blocks > 36:
+    from .pcie_oneshot import pcie_oneshot_wide_exempt_packs
+
+    exempt_packs = pcie_oneshot_wide_exempt_packs()
+    if exempt_packs > 0 and int(launcher.get("size_packs", 0)) >= exempt_packs:
+        payload_ready_max_blocks = max(payload_ready_max_blocks, 36)
+    if payload_ready_max_blocks != 36:
         setup["payload_ready_max_blocks"] = payload_ready_max_blocks
     return PcieQuery(
         surface=surface,
@@ -578,6 +629,7 @@ def compile_oneshot_surface(query_payload, ordinal):
                     call["threads"] if variant[0] else call["eager_threads"],
                     call["device_index"],
                     has_addend=bool(call.get("has_addend", False)),
+                    has_live_rows=bool(call.get("has_live_rows", False)),
                 )
                 for variant in variants
             }
@@ -673,14 +725,17 @@ class _OneshotExecutionState:
                 return
             raise RuntimeError("oneshot plan was not bound during preparation")
 
-    def run_plain(self, inp, out, addend=None):
+    def run_plain(self, inp, out, addend=None, live_rows=None):
         _validate_plain_io(inp, out)
         self._require_bound_input(inp)
+        kwargs = {}
         if addend is not None:
-            return self.runtime._run_prepared_plain(
-                inp, out, self.query, self.launchers, addend=addend
-            )
-        return self.runtime._run_prepared_plain(inp, out, self.query, self.launchers)
+            kwargs["addend"] = addend
+        if live_rows is not None:
+            kwargs["live_rows"] = live_rows
+        return self.runtime._run_prepared_plain(
+            inp, out, self.query, self.launchers, **kwargs
+        )
 
     def run_fused(
         self,

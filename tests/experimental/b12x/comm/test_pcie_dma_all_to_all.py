@@ -30,6 +30,10 @@ from b12x.comm.pcie.pcie_dma import (
     _A2A_DATA_FLAG_BASE,
     _A2A_DONE_FLAG_BASE,
     _A2A_READY_FLAG_BASE,
+    _DONE_CROSS_SLOT,
+    _DONE_INTRA_SLOT,
+    _MEMOP_DONE_TP4_FLAG_BASE,
+    _TP3_PHASE_FLAG_BASE,
 )
 from b12x.preparation import FrozenMapping, Plan, PreparationSession
 
@@ -239,13 +243,44 @@ def test_all_to_all_flag_slots_disjoint_from_ring_and_prime() -> None:
     }
     a2a_ready = {_A2A_READY_FLAG_BASE + step for step in range(max_steps)}
     a2a_done = {_A2A_DONE_FLAG_BASE + step for step in range(max_steps)}
+    memop_done = {_MEMOP_DONE_TP4_FLAG_BASE + i for i in range(12)}
+    done_intra_cross = {_DONE_INTRA_SLOT, _DONE_CROSS_SLOT}
     ring_done = {FLAG_SLOTS - 2}
     prime_slot = {FLAG_SLOTS - 1}
 
-    groups = (ring_data, a2a_data, a2a_ready, a2a_done, ring_done, prime_slot)
+    groups = (
+        ring_data,
+        a2a_data,
+        a2a_ready,
+        a2a_done,
+        memop_done,
+        done_intra_cross,
+        ring_done,
+        prime_slot,
+    )
     all_slots = set().union(*groups)
     assert len(all_slots) == sum(len(g) for g in groups)
     assert max(all_slots) < FLAG_SLOTS
+
+    # TP3 phase-lock slots (208..223) must be disjoint from TP3 A2A/1-hop data (144..159)
+    # and all shared barrier/done slots.
+    tp3_a2a_data = {
+        _A2A_DATA_FLAG_BASE + step * MAX_PIECES + p
+        for step in range(2)
+        for p in range(MAX_PIECES)
+    }
+    tp3_phase = {_TP3_PHASE_FLAG_BASE + i for i in range(2 * MAX_PIECES)}
+    tp3_groups = (
+        tp3_a2a_data,
+        tp3_phase,
+        a2a_ready,
+        a2a_done,
+        memop_done,
+        done_intra_cross,
+        ring_done,
+        prime_slot,
+    )
+    assert len(set().union(*tp3_groups)) == sum(len(g) for g in tp3_groups)
     assert ALL_TO_ALL_DTYPES == frozenset(
         (torch.bfloat16, torch.float16, torch.float32, torch.float8_e4m3fn, torch.uint8)
     )
@@ -281,6 +316,9 @@ class _RecordedDmaKernels:
 
     def dma_copy(self, dst: int, src: int, nbytes: int) -> None:
         self._ops.append(("copy", self._current_stream().name, dst, src, nbytes))
+
+    def dma_sm_copy(self, dst: int, src: int, nbytes: int) -> None:
+        self._ops.append(("sm_copy", self._current_stream().name, dst, src, nbytes))
 
     def dma_set_flag(self, flag_ptr: int, counter_ptr: int) -> None:
         self._ops.append(

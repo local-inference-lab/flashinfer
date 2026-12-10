@@ -119,6 +119,7 @@ def _reduction_reference(query, shape, dtype, device, fused):
 def _dcp_reference(query, shape, dtype, device, lse_reduce):
     call = query.call
     out_shape = tuple(call["out_shape"])
+    rank_major_out = bool(call.get("rank_major_out", False))
     key = (
         "dcp",
         query.world_size,
@@ -129,6 +130,7 @@ def _dcp_reference(query, shape, dtype, device, lse_reduce):
         device,
         lse_reduce,
         call.get("natural_log"),
+        rank_major_out,
     )
     reference = _REFERENCES.get(key)
     if reference is not None:
@@ -151,7 +153,7 @@ def _dcp_reference(query, shape, dtype, device, lse_reduce):
                 value[query.rank].to(device).view(dtype).view(shape) for value in values
             ),
             tuple(
-                value.permute(1, 0, 2)
+                (value if rank_major_out else value.permute(1, 0, 2))
                 .contiguous()
                 .view(dtype)
                 .view(out_shape)
@@ -245,6 +247,11 @@ class _ReductionInputs:
             if call.get("has_addend", False) and not self.owner and not self.fused
             else None
         )
+        self.plain_live_rows = (
+            torch.tensor([shape[0]], dtype=torch.int32, device=device)
+            if call.get("has_live_rows", False) and not self.owner and not self.fused
+            else None
+        )
         if self.owner:
             from ._owner_preparation import prepared_call
 
@@ -313,10 +320,12 @@ class _ReductionInputs:
                 **addend_kwargs,
             )
         if not self.fused:
-            if self.plain_addend is None:
-                state.run_plain(self.source, self.out)
-            else:
-                state.run_plain(self.source, self.out, self.plain_addend)
+            kwargs = {}
+            if self.plain_addend is not None:
+                kwargs["addend"] = self.plain_addend
+            if self.plain_live_rows is not None:
+                kwargs["live_rows"] = self.plain_live_rows
+            state.run_plain(self.source, self.out, **kwargs)
             return self.out
         state.run_fused(
             self.source,
@@ -492,7 +501,9 @@ def _route_benchmark_call(state):
                 v.to(device)
                 for v in (
                     latent[:, rank * down_cols : (rank + 1) * down_cols].contiguous(),
-                    logits[:, rank * router_cols : (rank + 1) * router_cols].contiguous(),
+                    logits[
+                        :, rank * router_cols : (rank + 1) * router_cols
+                    ].contiguous(),
                     bias,
                     latent,
                     logits,

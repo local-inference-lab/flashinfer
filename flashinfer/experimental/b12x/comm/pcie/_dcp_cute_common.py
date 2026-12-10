@@ -27,7 +27,7 @@ def _threadfence_sys(*, loc=None, ip=None):
         None,
         [],
         "fence.sc.sys;",
-        "",
+        "~{memory}",
         has_side_effects=True,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
@@ -42,7 +42,61 @@ def _membar_sys(*, loc=None, ip=None) -> None:
         None,
         [],
         "membar.sys;",
-        "",
+        "~{memory}",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def _fence_acq_rel_sys(*, loc=None, ip=None) -> None:
+    llvm.inline_asm(
+        None,
+        [],
+        "fence.acq_rel.sys;",
+        "~{memory}",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def _fence_acquire_sys(*, loc=None, ip=None) -> None:
+    llvm.inline_asm(
+        None,
+        [],
+        "fence.acquire.sys;",
+        "~{memory}",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def _store_release_sys_u32(
+    ptr: cute.Pointer,
+    value: Uint32,
+    *,
+    loc=None,
+    ip=None,
+) -> None:
+    llvm.inline_asm(
+        None,
+        [
+            Uint32(value).ir_value(loc=loc, ip=ip),
+            ptr.toint(loc=loc, ip=ip).ir_value(loc=loc, ip=ip),
+        ],
+        "st.release.sys.global.u32 [$1], $0;",
+        "r,l,~{memory}",
         has_side_effects=True,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
@@ -66,7 +120,7 @@ def _store_relaxed_sys_u32(
             ptr.toint(loc=loc, ip=ip).ir_value(loc=loc, ip=ip),
         ],
         "st.relaxed.sys.global.u32 [$1], $0;",
-        "r,l",
+        "r,l,~{memory}",
         has_side_effects=True,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
@@ -86,8 +140,8 @@ def _load_relaxed_sys_u32(
         llvm.inline_asm(
             T.i32(),
             [ptr.toint(loc=loc, ip=ip).ir_value(loc=loc, ip=ip)],
-            "ld.relaxed.sys.global.u32 $0, [$1];",
-            "=r,l",
+            "ld.acquire.sys.global.u32 $0, [$1];",
+            "=r,l,~{memory}",
             has_side_effects=True,
             is_align_stack=False,
             asm_dialect=llvm.AsmDialect.AD_ATT,
@@ -109,7 +163,7 @@ def _load_acquire_sys_u32(
             T.i32(),
             [ptr.toint(loc=loc, ip=ip).ir_value(loc=loc, ip=ip)],
             "ld.acquire.sys.global.u32 $0, [$1];",
-            "=r,l",
+            "=r,l,~{memory}",
             has_side_effects=True,
             is_align_stack=False,
             asm_dialect=llvm.AsmDialect.AD_ATT,
@@ -129,6 +183,10 @@ def block_pair_barrier(
     max_blocks: int,
 ) -> None:
     """Match the native per-block, per-peer double-buffered barrier."""
+    # Producer side: every warp flushes its own global/PCIe staging stores to
+    # system scope BEFORE the CTA barrier so Warp 0's peer flag publish cannot
+    # overtake Warps 1..N's remote/local writes on SM120.
+    _fence_acq_rel_sys()
     cute.arch.sync_threads()
     tidx, _, _ = cute.arch.thread_idx()
     bidx, _, _ = cute.arch.block_idx()
@@ -138,37 +196,42 @@ def block_pair_barrier(
     # matches CUDA's runtime-indexed RankSignals path without cloning the
     # fence/store/poll sequence once per peer.
     if Int32(tidx) < Int32(world_size):
-        peer_signal_address = Int64(signals[0].toint())
-        for peer in cutlass.range_constexpr(1, world_size):
-            if Int32(tidx) == Int32(peer):
-                peer_signal_address = Int64(signals[peer].toint())
-        peer_signal = cute.make_ptr(
-            Uint32,
-            peer_signal_address,
-            cute.AddressSpace.gmem,
-            assumed_align=4,
-        )
+        if Int32(tidx) != Int32(rank):
+            peer_signal_address = Int64(signals[0].toint())
+            for peer in cutlass.range_constexpr(1, world_size):
+                if Int32(tidx) == Int32(peer):
+                    peer_signal_address = Int64(signals[peer].toint())
+            peer_signal = cute.make_ptr(
+                Uint32,
+                peer_signal_address,
+                cute.AddressSpace.gmem,
+                assumed_align=4,
+            )
 
-        # CUDA's __threadfence_system precedes the local generation update.
-        # All scaled address calculations remain Int64.
-        _membar_sys()
-        self_index = Int64(bidx) * Int64(_MAX_RANKS) + Int64(tidx)
-        self_ptr = self_signal + self_index
-        value = Uint32(cute.arch.load(self_ptr, Uint32)) + Uint32(1)
-        cute.arch.store(self_ptr, value)
+            # All warps already released payload stores via _fence_acq_rel_sys()
+            # before sync_threads(); st.release.sys publishes the peer flag.
+            # All scaled address calculations remain Int64.
+            self_index = Int64(bidx) * Int64(_MAX_RANKS) + Int64(tidx)
+            self_ptr = self_signal + self_index
+            value = Uint32(cute.arch.load(self_ptr, Uint32)) + Uint32(1)
+            cute.arch.store(self_ptr, value)
 
-        slot = Int64(value % Uint32(2))
-        common_index = Int64(max_blocks * _MAX_RANKS) + (
-            (slot * Int64(max_blocks) + Int64(bidx)) * Int64(_MAX_RANKS * _FLAG_STRIDE)
-        )
-        peer_index = common_index + Int64(rank * _FLAG_STRIDE)
-        mine_index = common_index + Int64(tidx) * Int64(_FLAG_STRIDE)
-        _store_relaxed_sys_u32(peer_signal + peer_index, value)
-        observed = _load_relaxed_sys_u32(self_signal + mine_index)
-        while observed != value:
-            observed = _load_relaxed_sys_u32(self_signal + mine_index)
+            slot = Int64(value % Uint32(2))
+            common_index = Int64(max_blocks * _MAX_RANKS) + (
+                (slot * Int64(max_blocks) + Int64(bidx))
+                * Int64(_MAX_RANKS * _FLAG_STRIDE)
+            )
+            peer_index = common_index + Int64(rank * _FLAG_STRIDE)
+            mine_index = common_index + Int64(tidx) * Int64(_FLAG_STRIDE)
+            _store_release_sys_u32(peer_signal + peer_index, value)
+            observed = _load_acquire_sys_u32(self_signal + mine_index)
+            while observed != value:
+                observed = _load_acquire_sys_u32(self_signal + mine_index)
 
     cute.arch.sync_threads()
+    # Establish formal PTX system-scope acquire semantics for every warp (including
+    # Warps 1..N that did not participate in Warp 0's ld.acquire.sys poll loop).
+    _fence_acquire_sys()
 
 
 def signal_bytes(max_blocks: int) -> int:
@@ -176,4 +239,10 @@ def signal_bytes(max_blocks: int) -> int:
     return (max_blocks * _MAX_RANKS + 2 * max_blocks * _MAX_RANKS * _FLAG_STRIDE) * 4
 
 
-__all__ = ["block_pair_barrier", "signal_bytes"]
+__all__ = [
+    "_fence_acq_rel_sys",
+    "_fence_acquire_sys",
+    "_store_release_sys_u32",
+    "block_pair_barrier",
+    "signal_bytes",
+]

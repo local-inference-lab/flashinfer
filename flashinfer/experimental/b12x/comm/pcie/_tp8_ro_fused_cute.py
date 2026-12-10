@@ -63,17 +63,17 @@ from ._island_v4_mix import (
     _triton_exp_f32,
 )
 from ._oneshot_cute import (
+    _LAMPORT_GRAPH_EPOCH_OFFSET,
     _MAX_RANKS,
-    _PLAIN_GRAPH_EPOCH_OFFSET,
     _SELF_COUNTER_BYTES,
 )
 
 # Unused 4-byte slots inside the first 128-byte padded peer-flag record
-# (following _PLAIN_GRAPH_ARRIVED_OFFSET at +16; zero-initialized on alloc):
-_FUSED_BAR_CNT_OFFSET = _SELF_COUNTER_BYTES + 20
-_FUSED_BAR_DONE_OFFSET = _SELF_COUNTER_BYTES + 24
-_FUSED_CALL_SEQ_OFFSET = _SELF_COUNTER_BYTES + 28
-_FUSED_EXIT_CNT_OFFSET = _SELF_COUNTER_BYTES + 32
+# (following _LAMPORT_GRAPH_ARRIVED_OFFSET at +24; zero-initialized on alloc):
+_FUSED_BAR_CNT_OFFSET = _SELF_COUNTER_BYTES + 28
+_FUSED_BAR_DONE_OFFSET = _SELF_COUNTER_BYTES + 32
+_FUSED_CALL_SEQ_OFFSET = _SELF_COUNTER_BYTES + 36
+_FUSED_EXIT_CNT_OFFSET = _SELF_COUNTER_BYTES + 40
 
 
 @cute.jit
@@ -165,11 +165,9 @@ def _tp8_ro_allreduce_phase(
             while waiting:
                 waiting = cutlass.Boolean(False)
                 for peer in cutlass.range_constexpr(8):
-                    addr = (
-                        local_base
-                        + (Int64(peer) * plain_capacity_packs + Int64(reduce_index))
-                        * Int64(16)
-                    )
+                    addr = local_base + (
+                        Int64(peer) * plain_capacity_packs + Int64(reduce_index)
+                    ) * Int64(16)
                     w = ld_relaxed_sys_global_v4_u32(addr)
                     for j in cutlass.range_constexpr(4):
                         incoming[peer, j] = w[j]
@@ -190,11 +188,9 @@ def _tp8_ro_allreduce_phase(
                         acc[j * 2] = acc[j * 2] + lo
                         acc[j * 2 + 1] = acc[j * 2 + 1] + hi
             for peer in cutlass.range_constexpr(8):
-                addr = (
-                    local_base
-                    + (Int64(peer) * plain_capacity_packs + Int64(reduce_index))
-                    * Int64(16)
-                )
+                addr = local_base + (
+                    Int64(peer) * plain_capacity_packs + Int64(reduce_index)
+                ) * Int64(16)
                 st_relaxed_sys_global_v4_u32(
                     addr, Uint32(0), Uint32(0), Uint32(0), Uint32(0)
                 )
@@ -228,11 +224,9 @@ def _tp8_ro_allreduce_phase(
             if part > Int32(0):
                 owner = cutlass.min(recv_index // part, Int32(7))
             if owner != Int32(rank):
-                addr = (
-                    local_base
-                    + (Int64(owner) * plain_capacity_packs + Int64(recv_index))
-                    * Int64(16)
-                )
+                addr = local_base + (
+                    Int64(owner) * plain_capacity_packs + Int64(recv_index)
+                ) * Int64(16)
                 g = cute.make_rmem_tensor((4,), Uint32)
                 waiting = cutlass.Boolean(True)
                 while waiting:
@@ -274,13 +268,11 @@ def _tp8_grid_exit_advance(
         old = _atom_acqrel_gpu_add_u32(ecnt, Uint32(1))
         if old == Uint32(total_ctas - 1):
             _store_relaxed_gpu_u32(ecnt, Uint32(0))
-            _store_relaxed_gpu_u32(
-                self_signal + Int64(_FUSED_CALL_SEQ_OFFSET), call_no
-            )
+            _store_relaxed_gpu_u32(self_signal + Int64(_FUSED_CALL_SEQ_OFFSET), call_no)
             if cutlass.const_expr(device_slot_selection):
                 next_gen = Uint32(0) if gen == Uint32(0xFFFFFFFD) else gen + Uint32(1)
                 _store_relaxed_gpu_u32(
-                    self_signal + Int64(_PLAIN_GRAPH_EPOCH_OFFSET), next_gen
+                    self_signal + Int64(_LAMPORT_GRAPH_EPOCH_OFFSET), next_gen
                 )
 
 
@@ -411,7 +403,7 @@ class _TP8RoMix7168Launch:
         gen = Uint32(0)
         slot = Uint32(eager_slot)
         if cutlass.const_expr(self._device_slot_selection):
-            gen = ld_relaxed_gpu_u32(self_signal + Int64(_PLAIN_GRAPH_EPOCH_OFFSET))
+            gen = ld_relaxed_gpu_u32(self_signal + Int64(_LAMPORT_GRAPH_EPOCH_OFFSET))
             slot = (gen + Uint32(self._slot_bias)) % Uint32(2)
 
         if bidx < Int32(self._ab):
@@ -927,7 +919,7 @@ class _TP8RoNorm3584Launch:
         gen = Uint32(0)
         slot = Uint32(eager_slot)
         if cutlass.const_expr(self._device_slot_selection):
-            gen = ld_relaxed_gpu_u32(self_signal + Int64(_PLAIN_GRAPH_EPOCH_OFFSET))
+            gen = ld_relaxed_gpu_u32(self_signal + Int64(_LAMPORT_GRAPH_EPOCH_OFFSET))
             slot = (gen + Uint32(self._slot_bias)) % Uint32(2)
 
         if bidx < Int32(self._ab):
@@ -1031,9 +1023,7 @@ class _TP8RoNorm3584Launch:
                     )
                     nl, nh = unpack_bf16x2(np)
                     ow.append(
-                        pack_f32x2_to_bf16x2(
-                            _mul_rn_f32(nl, wl), _mul_rn_f32(nh, wh)
-                        )
+                        pack_f32x2_to_bf16x2(_mul_rn_f32(nl, wl), _mul_rn_f32(nh, wh))
                     )
                 st_global_v4_u32(
                     Int64(out_ptr.toint())
@@ -1147,7 +1137,7 @@ class _TP8RoResNorm7168Launch:
         gen = Uint32(0)
         slot = Uint32(eager_slot)
         if cutlass.const_expr(self._device_slot_selection):
-            gen = ld_relaxed_gpu_u32(self_signal + Int64(_PLAIN_GRAPH_EPOCH_OFFSET))
+            gen = ld_relaxed_gpu_u32(self_signal + Int64(_LAMPORT_GRAPH_EPOCH_OFFSET))
             slot = (gen + Uint32(self._slot_bias)) % Uint32(2)
 
         if bidx < Int32(self._ab):
@@ -1264,9 +1254,7 @@ class _TP8RoResNorm7168Launch:
                 for j in cutlass.range_constexpr(4):
                     rl, rh = unpack_bf16x2(rd[j])
                     sl, sh = unpack_bf16x2(rs_w[12 + j])
-                    p = pack_f32x2_to_bf16x2(
-                        _add_rn_f32(sl, rl), _add_rn_f32(sh, rh)
-                    )
+                    p = pack_f32x2_to_bf16x2(_add_rn_f32(sl, rl), _add_rn_f32(sh, rh))
                     pk.append(p)
                     ul, uh = unpack_bf16x2(p)
                     u[24 + j * 2] = ul
@@ -1308,9 +1296,7 @@ class _TP8RoResNorm7168Launch:
                     )
                     nl, nh = unpack_bf16x2(np)
                     ow.append(
-                        pack_f32x2_to_bf16x2(
-                            _mul_rn_f32(nl, wl), _mul_rn_f32(nh, wh)
-                        )
+                        pack_f32x2_to_bf16x2(_mul_rn_f32(nl, wl), _mul_rn_f32(nh, wh))
                     )
                 st_global_v4_u32(
                     nout_addr + Int64(pidx) * Int64(16), ow[0], ow[1], ow[2], ow[3]
@@ -1386,7 +1372,7 @@ def get_tp8_ro_mix7168_launcher(
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
             "comm.pcie.tp8_ro_mix7168.bf16",
-            2,
+            3,
             (
                 int(rank),
                 int(rows),
@@ -1436,35 +1422,62 @@ def get_tp8_ro_mix7168_launcher(
         )
         raw(
             make_ptr(
-                cutlass.Uint64, int(peer_table_addr), cute.AddressSpace.gmem, assumed_align=16
+                cutlass.Uint64,
+                int(peer_table_addr),
+                cute.AddressSpace.gmem,
+                assumed_align=16,
             ),
             make_ptr(
-                cutlass.Uint64, int(sig_table_addr), cute.AddressSpace.gmem, assumed_align=16
+                cutlass.Uint64,
+                int(sig_table_addr),
+                cute.AddressSpace.gmem,
+                assumed_align=16,
             ),
             make_ptr(
-                cutlass.BFloat16, int(inp_addr), cute.AddressSpace.gmem, assumed_align=16
+                cutlass.BFloat16,
+                int(inp_addr),
+                cute.AddressSpace.gmem,
+                assumed_align=16,
             ),
             make_ptr(
-                cutlass.BFloat16, int(add_addr), cute.AddressSpace.gmem, assumed_align=16
+                cutlass.BFloat16,
+                int(add_addr),
+                cute.AddressSpace.gmem,
+                assumed_align=16,
             ),
             make_ptr(
-                cutlass.BFloat16, int(full_addr), cute.AddressSpace.gmem, assumed_align=16
+                cutlass.BFloat16,
+                int(full_addr),
+                cute.AddressSpace.gmem,
+                assumed_align=16,
             ),
             make_ptr(
-                cutlass.BFloat16, int(pref_addr), cute.AddressSpace.gmem, assumed_align=16
+                cutlass.BFloat16,
+                int(pref_addr),
+                cute.AddressSpace.gmem,
+                assumed_align=16,
             ),
             make_ptr(
-                cutlass.BFloat16, int(blk_addr), cute.AddressSpace.gmem, assumed_align=16
+                cutlass.BFloat16,
+                int(blk_addr),
+                cute.AddressSpace.gmem,
+                assumed_align=16,
             ),
             make_ptr(Float32, int(sc_addr), cute.AddressSpace.gmem, assumed_align=16),
             make_ptr(
                 cutlass.BFloat16, int(nm_addr), cute.AddressSpace.gmem, assumed_align=16
             ),
             make_ptr(
-                cutlass.BFloat16, int(out_addr), cute.AddressSpace.gmem, assumed_align=16
+                cutlass.BFloat16,
+                int(out_addr),
+                cute.AddressSpace.gmem,
+                assumed_align=16,
             ),
             make_ptr(
-                cutlass.BFloat16, int(mix_addr), cute.AddressSpace.gmem, assumed_align=16
+                cutlass.BFloat16,
+                int(mix_addr),
+                cute.AddressSpace.gmem,
+                assumed_align=16,
             ),
             Int64(int(plain_region_packs)),
             Int64(int(plain_capacity_packs)),
@@ -1516,7 +1529,7 @@ def get_tp8_ro_norm3584_launcher(
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
             "comm.pcie.tp8_ro_norm3584.bf16",
-            2,
+            3,
             (
                 int(rank),
                 int(rows),
@@ -1551,22 +1564,40 @@ def get_tp8_ro_norm3584_launcher(
         )
         raw(
             make_ptr(
-                cutlass.Uint64, int(peer_table_addr), cute.AddressSpace.gmem, assumed_align=16
+                cutlass.Uint64,
+                int(peer_table_addr),
+                cute.AddressSpace.gmem,
+                assumed_align=16,
             ),
             make_ptr(
-                cutlass.Uint64, int(sig_table_addr), cute.AddressSpace.gmem, assumed_align=16
+                cutlass.Uint64,
+                int(sig_table_addr),
+                cute.AddressSpace.gmem,
+                assumed_align=16,
             ),
             make_ptr(
-                cutlass.BFloat16, int(inp_addr), cute.AddressSpace.gmem, assumed_align=16
+                cutlass.BFloat16,
+                int(inp_addr),
+                cute.AddressSpace.gmem,
+                assumed_align=16,
             ),
             make_ptr(
-                cutlass.BFloat16, int(full_addr), cute.AddressSpace.gmem, assumed_align=16
+                cutlass.BFloat16,
+                int(full_addr),
+                cute.AddressSpace.gmem,
+                assumed_align=16,
             ),
             make_ptr(
-                cutlass.BFloat16, int(weight_addr), cute.AddressSpace.gmem, assumed_align=16
+                cutlass.BFloat16,
+                int(weight_addr),
+                cute.AddressSpace.gmem,
+                assumed_align=16,
             ),
             make_ptr(
-                cutlass.BFloat16, int(out_addr), cute.AddressSpace.gmem, assumed_align=16
+                cutlass.BFloat16,
+                int(out_addr),
+                cute.AddressSpace.gmem,
+                assumed_align=16,
             ),
             make_ptr(Int32, int(begin_addr), cute.AddressSpace.gmem, assumed_align=4),
             Int64(int(plain_region_packs)),
@@ -1616,7 +1647,7 @@ def get_tp8_ro_resnorm7168_launcher(
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
             "comm.pcie.tp8_ro_resnorm7168.bf16",
-            2,
+            3,
             (
                 int(rank),
                 int(rows),
@@ -1655,28 +1686,52 @@ def get_tp8_ro_resnorm7168_launcher(
         )
         raw(
             make_ptr(
-                cutlass.Uint64, int(peer_table_addr), cute.AddressSpace.gmem, assumed_align=16
+                cutlass.Uint64,
+                int(peer_table_addr),
+                cute.AddressSpace.gmem,
+                assumed_align=16,
             ),
             make_ptr(
-                cutlass.Uint64, int(sig_table_addr), cute.AddressSpace.gmem, assumed_align=16
+                cutlass.Uint64,
+                int(sig_table_addr),
+                cute.AddressSpace.gmem,
+                assumed_align=16,
             ),
             make_ptr(
-                cutlass.BFloat16, int(inp_addr), cute.AddressSpace.gmem, assumed_align=16
+                cutlass.BFloat16,
+                int(inp_addr),
+                cute.AddressSpace.gmem,
+                assumed_align=16,
             ),
             make_ptr(
-                cutlass.BFloat16, int(full_addr), cute.AddressSpace.gmem, assumed_align=16
+                cutlass.BFloat16,
+                int(full_addr),
+                cute.AddressSpace.gmem,
+                assumed_align=16,
             ),
             make_ptr(
-                cutlass.BFloat16, int(res_addr), cute.AddressSpace.gmem, assumed_align=16
+                cutlass.BFloat16,
+                int(res_addr),
+                cute.AddressSpace.gmem,
+                assumed_align=16,
             ),
             make_ptr(
-                cutlass.BFloat16, int(weight_addr), cute.AddressSpace.gmem, assumed_align=16
+                cutlass.BFloat16,
+                int(weight_addr),
+                cute.AddressSpace.gmem,
+                assumed_align=16,
             ),
             make_ptr(
-                cutlass.BFloat16, int(res_out_addr), cute.AddressSpace.gmem, assumed_align=16
+                cutlass.BFloat16,
+                int(res_out_addr),
+                cute.AddressSpace.gmem,
+                assumed_align=16,
             ),
             make_ptr(
-                cutlass.BFloat16, int(norm_out_addr), cute.AddressSpace.gmem, assumed_align=16
+                cutlass.BFloat16,
+                int(norm_out_addr),
+                cute.AddressSpace.gmem,
+                assumed_align=16,
             ),
             Int64(int(plain_region_packs)),
             Int64(int(plain_capacity_packs)),

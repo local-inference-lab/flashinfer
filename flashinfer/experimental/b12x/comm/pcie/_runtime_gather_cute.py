@@ -14,9 +14,10 @@ from ._dcp_a2a_cute import _MAX_BLOCKS, _AllGatherHeadsLaunch
 from ._dcp_cute_common import (
     _FLAG_STRIDE,
     _MAX_RANKS,
+    _fence_acq_rel_sys,
+    _fence_acquire_sys,
     _load_acquire_sys_u32,
-    _store_relaxed_sys_u32,
-    _threadfence_sys,
+    _store_release_sys_u32,
 )
 
 
@@ -48,14 +49,14 @@ class SelectedGather(_AllGatherHeadsLaunch):
 
     @cute.jit
     def _signal_arrive(self, signals, peer: cutlass.Constexpr, block, tid):
+        _fence_acq_rel_sys()
         cute.arch.sync_threads()
         gen = Uint32(0)
         if Int32(tid) == Int32(0):
-            _threadfence_sys()
             own = signals[self._rank] + Int64(block) * Int64(_MAX_RANKS) + Int64(peer)
             gen = Uint32(cute.arch.load(own, Uint32)) + Uint32(1)
             cute.arch.store(own, gen)
-            _store_relaxed_sys_u32(
+            _store_release_sys_u32(
                 self._flag(signals[peer], self._rank, block, gen), gen
             )
         return gen
@@ -68,6 +69,7 @@ class SelectedGather(_AllGatherHeadsLaunch):
             while observed != gen:
                 observed = _load_acquire_sys_u32(ready)
         cute.arch.sync_threads()
+        _fence_acquire_sys()
 
     @cute.jit
     def _pair_barrier(self, signals, peer: cutlass.Constexpr, block, tid) -> None:
@@ -76,24 +78,24 @@ class SelectedGather(_AllGatherHeadsLaunch):
 
     @cute.jit
     def _switch4_barrier(self, signals, block, tid) -> None:
+        _fence_acq_rel_sys()
         cute.arch.sync_threads()
         p0, p1, p2 = (self._rank ^ 1, self._rank ^ 2, self._rank ^ 3)
         if Int32(tid) == Int32(0):
-            _threadfence_sys()
             own0 = signals[self._rank] + Int64(block) * Int64(_MAX_RANKS) + Int64(p0)
             g0 = Uint32(cute.arch.load(own0, Uint32)) + Uint32(1)
             cute.arch.store(own0, g0)
-            _store_relaxed_sys_u32(self._flag(signals[p0], self._rank, block, g0), g0)
+            _store_release_sys_u32(self._flag(signals[p0], self._rank, block, g0), g0)
 
             own1 = signals[self._rank] + Int64(block) * Int64(_MAX_RANKS) + Int64(p1)
             g1 = Uint32(cute.arch.load(own1, Uint32)) + Uint32(1)
             cute.arch.store(own1, g1)
-            _store_relaxed_sys_u32(self._flag(signals[p1], self._rank, block, g1), g1)
+            _store_release_sys_u32(self._flag(signals[p1], self._rank, block, g1), g1)
 
             own2 = signals[self._rank] + Int64(block) * Int64(_MAX_RANKS) + Int64(p2)
             g2 = Uint32(cute.arch.load(own2, Uint32)) + Uint32(1)
             cute.arch.store(own2, g2)
-            _store_relaxed_sys_u32(self._flag(signals[p2], self._rank, block, g2), g2)
+            _store_release_sys_u32(self._flag(signals[p2], self._rank, block, g2), g2)
 
             r0 = self._flag(signals[self._rank], p0, block, g0)
             o0 = _load_acquire_sys_u32(r0)
@@ -110,6 +112,7 @@ class SelectedGather(_AllGatherHeadsLaunch):
             while o2 != g2:
                 o2 = _load_acquire_sys_u32(r2)
         cute.arch.sync_threads()
+        _fence_acquire_sys()
 
     @cute.jit
     def __call__(

@@ -45,6 +45,7 @@ SUPPORTED_WORLD_SIZES = (2, 3, 4, 8, 9, 10, 12, 16)
 SUPPORTED_DTYPES = (torch.float16, torch.bfloat16)
 SUPPORTED_GATHER_DTYPES = (*SUPPORTED_DTYPES, torch.float8_e4m3fn)
 SUPPORTED_PAIR_DTYPES = (*SUPPORTED_GATHER_DTYPES, torch.float32)
+DCP_GATHER_PULL_SUPPORTS_RANK_MAJOR_OUT = True
 DCP_A2A_REQUIRED_SMS = 64
 _MAX_BLOCKS = 64
 _MAX_RANKS = 16
@@ -254,9 +255,12 @@ def _staging_layout(
     # counters follow both slots; ordinary signal resets cannot touch them.
     exchange_offset = slot_bytes
     local_elements = total_heads // world_size * query_head_dim
+    # Unlock TP3 WordExchange alongside TP2/TP4/TP8 and decouple the 16 KiB
+    # (4096-word) bank pair from local_elements <= 16384 for TP2/TP3/TP4 so
+    # vocabulary DCP channels can also race zero-barrier dcp_word on small payloads.
     exchange_words = (
         min(8192 if world_size == 8 else 4096, max_batch_size * local_elements // 2)
-        if world_size in (2, 4, 8) and local_elements <= 16384
+        if world_size in (2, 3, 4) or (world_size == 8 and local_elements <= 16384)
         else 0
     )
     exchange_chunks = (exchange_words + 63) // 64
@@ -1153,20 +1157,37 @@ class PCIeDCPA2A:
 
         expected_out = (batch, self.total_heads, self.query_head_dim)
         has_gate = bool(state.query.call.get("has_gate", False))
+        rank_major_out = bool(state.query.call.get("rank_major_out", False))
         if has_gate and out is None:
             raise ValueError(
                 "gated all_gather_heads requires caller-provided out "
                 "(a zero gate leaves out unchanged)"
             )
         if out is None:
+            alloc_shape = (
+                (self.world_size, batch, self.heads_per_rank, self.query_head_dim)
+                if rank_major_out
+                else expected_out
+            )
             out = torch.empty(
-                expected_out,
+                alloc_shape,
                 device=local_input.device,
                 dtype=local_input.dtype,
             )
         if out.device != self.device or out.dtype != local_input.dtype:
             raise ValueError("output device and dtype must match input")
-        if out.shape != expected_out:
+        if rank_major_out:
+            allowed_shapes = (
+                (self.world_size, batch, self.heads_per_rank, self.query_head_dim),
+                (self.world_size * batch, self.heads_per_rank, self.query_head_dim),
+                expected_out,
+            )
+            if tuple(out.shape) not in allowed_shapes:
+                raise ValueError(
+                    f"rank_major_out output shape must be one of {allowed_shapes}, "
+                    f"got {tuple(out.shape)}"
+                )
+        elif out.shape != expected_out:
             raise ValueError(
                 f"output shape must be {expected_out}, got {tuple(out.shape)}"
             )
@@ -1269,6 +1290,7 @@ class PCIeDCPA2A:
                 threads,
                 True,
                 has_gate=has_gate,
+                rank_major_out=rank_major_out,
                 gather_pull=state.query.call.get("gather_pull"),
             ):
                 raise RuntimeError(
@@ -1292,6 +1314,7 @@ class PCIeDCPA2A:
             device_slot_selection=self._device_slot_selection,
             launcher=state.launcher(self._device_slot_selection),
             gate_ptr=gate_ptr,
+            rank_major_out=rank_major_out,
         )
         return out
 
@@ -1306,6 +1329,7 @@ class PCIeDCPA2A:
         device_slot_selection: bool,
         launcher,
         gate_ptr: int | None = None,
+        rank_major_out: bool = False,
     ) -> None:
         from ._dcp_a2a_cute import all_gather_heads
 
@@ -1327,6 +1351,7 @@ class PCIeDCPA2A:
                 slot_delta_bytes=(self._slot_bytes if slot == 0 else -self._slot_bytes),
                 blocks=blocks,
                 launcher=launcher,
+                rank_major_out=rank_major_out,
                 **gate_kwargs,
             )
 
@@ -2605,6 +2630,7 @@ class PCIeDCPA2APool:
 
 
 __all__ = [
+    "DCP_GATHER_PULL_SUPPORTS_RANK_MAJOR_OUT",
     "PCIeDCPA2A",
     "PCIeDCPA2APool",
     "SUPPORTED_WORLD_SIZES",

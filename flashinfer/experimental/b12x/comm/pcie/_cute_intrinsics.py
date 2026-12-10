@@ -449,16 +449,37 @@ def pack_f32x2_to_bf16x2(lo: Float32, hi: Float32, *, loc=None, ip=None) -> Uint
 
 
 @dsl_user_op
+def nanosleep_u32(nanoseconds: Uint32, *, loc=None, ip=None) -> None:
+    """Suspend the executing thread for approximately ``nanoseconds`` ns."""
+    llvm.inline_asm(
+        None,
+        [Uint32(nanoseconds).ir_value(loc=loc, ip=ip)],
+        "nanosleep.u32 $0;",
+        "r",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
 def pcie_arrive_and_wait(
     self_counter_addr: Int64,
     peer_counter_slot0_addr: Int64,
     wait_counter_slot0_addr: Int64,
     slot_stride_bytes: Int64,
     *,
+    nanosleep_ns: int = 0,
     loc=None,
     ip=None,
 ) -> None:
     """Publish prior writes and acquire peer writes through alternating flags."""
+    ns = int(nanosleep_ns)
+    if not 0 <= ns <= 1_000_000:
+        raise ValueError(f"nanosleep_ns must be in [0, 1000000], got {ns}")
+    sleep_line = f"            @!done nanosleep.u32 {ns};\n" if ns > 0 else ""
     llvm.inline_asm(
         None,
         [
@@ -467,12 +488,11 @@ def pcie_arrive_and_wait(
             Int64(wait_counter_slot0_addr).ir_value(loc=loc, ip=ip),
             Int64(slot_stride_bytes).ir_value(loc=loc, ip=ip),
         ],
-        """
-        {
+        f"""
+        {{
             .reg .pred done;
             .reg .b32 val, seen, parity;
             .reg .b64 slot_off, peer_addr, wait_addr;
-            fence.sc.sys;
             ld.global.u32 val, [$0];
             add.u32 val, val, 1;
             st.global.u32 [$0], val;
@@ -481,14 +501,14 @@ def pcie_arrive_and_wait(
             mul.lo.u64 slot_off, slot_off, $3;
             add.u64 peer_addr, $1, slot_off;
             add.u64 wait_addr, $2, slot_off;
-            st.relaxed.sys.global.u32 [peer_addr], val;
+            st.release.sys.global.u32 [peer_addr], val;
         wait_again:
             ld.acquire.sys.global.u32 seen, [wait_addr];
             setp.eq.u32 done, seen, val;
-            @!done bra wait_again;
-        }
+{sleep_line}            @!done bra wait_again;
+        }}
         """,
-        "l,l,l,l",
+        "l,l,l,l,~{memory}",
         has_side_effects=True,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,

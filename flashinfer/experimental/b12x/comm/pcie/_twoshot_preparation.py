@@ -76,6 +76,28 @@ def _push_shard_nbytes(runtime, surface: str, transport: str) -> int:
     return int(runtime._pack_stride) * 16
 
 
+def _runtime_slab_metadata(runtime) -> tuple[int, tuple[int, ...], int]:
+    """Return ``(signal_ptr_count, staging_ptr_count, slab_nbytes)`` without forcing lazy allocation."""
+    signal_ptrs = getattr(runtime, "_signal_ptrs", ())
+    if signal_ptrs:
+        staging_ptrs = runtime._staging_ptrs
+        slab_nbytes = 2 * int(runtime._slot_bytes) + int(
+            staging_ptrs[0][runtime.rank] - signal_ptrs[runtime.rank]
+        )
+        return (
+            len(signal_ptrs),
+            tuple(len(slot) for slot in staging_ptrs),
+            slab_nbytes,
+        )
+    from .pcie_twoshot_bf16 import _SCALAR_PEERS
+
+    return (
+        _SCALAR_PEERS,
+        (_SCALAR_PEERS, _SCALAR_PEERS),
+        int(runtime._slab_bytes),
+    )
+
+
 def _tensor(values: Mapping[str, object], name: str) -> torch.Tensor:
     value = values.get(name)
     if not isinstance(value, torch.Tensor):
@@ -224,6 +246,7 @@ def query_from_runtime(runtime, *, surface: str, call) -> PcieQuery:
     call_metadata = FrozenMapping(call_dict)
     # _OwnedSharedBuffer stores only pointers.  The pointer delta is exactly
     # the aligned signal prefix, followed by both fixed protocol slots.
+    signal_ptr_count, staging_ptr_count, slab_nbytes = _runtime_slab_metadata(runtime)
     setup = FrozenMapping(
         {
             "max_rows": int(runtime.max_rows),
@@ -231,13 +254,9 @@ def query_from_runtime(runtime, *, surface: str, call) -> PcieQuery:
             "slot_bytes": int(runtime._slot_bytes),
             "push_shard_nbytes": _push_shard_nbytes(runtime, surface, transport),
             "slots": 2,
-            "signal_ptr_count": len(runtime._signal_ptrs),
-            "staging_ptr_count": tuple(len(slot) for slot in runtime._staging_ptrs),
-            "slab_nbytes": 2 * int(runtime._slot_bytes)
-            + int(
-                runtime._staging_ptrs[0][runtime.rank]
-                - runtime._signal_ptrs[runtime.rank]
-            ),
+            "signal_ptr_count": signal_ptr_count,
+            "staging_ptr_count": staging_ptr_count,
+            "slab_nbytes": slab_nbytes,
         }
     )
     return PcieQuery(
@@ -309,6 +328,7 @@ def query_from_metadata(
             "device_slot_variants": ((False, 0), (True, 0), (True, 1)),
         }
     )
+    signal_ptr_count, staging_ptr_count, slab_nbytes = _runtime_slab_metadata(runtime)
     setup = FrozenMapping(
         {
             "max_rows": int(runtime.max_rows),
@@ -316,13 +336,9 @@ def query_from_metadata(
             "slot_bytes": int(runtime._slot_bytes),
             "push_shard_nbytes": _push_shard_nbytes(runtime, surface, transport),
             "slots": 2,
-            "signal_ptr_count": len(runtime._signal_ptrs),
-            "staging_ptr_count": tuple(len(slot) for slot in runtime._staging_ptrs),
-            "slab_nbytes": 2 * int(runtime._slot_bytes)
-            + int(
-                runtime._staging_ptrs[0][runtime.rank]
-                - runtime._signal_ptrs[runtime.rank]
-            ),
+            "signal_ptr_count": signal_ptr_count,
+            "staging_ptr_count": staging_ptr_count,
+            "slab_nbytes": slab_nbytes,
         }
     )
     if rows > int(runtime.max_rows):
@@ -559,6 +575,9 @@ def prepared_call(
             raise TypeError("BF16 two-shot priming does not accept scale")
         run_scale = None
     addend_kwargs = {"addend": addend} if addend is not None else {}
+    retained_states = getattr(state.runtime, "_retained_states", None)
+    if retained_states is not None:
+        retained_states[id(state)] = state
     return PreparedCall(
         run=lambda: state.run(
             payload,
@@ -602,27 +621,64 @@ def plan(
 
     required = int(query.setup["slab_nbytes"])
     shard_bytes = int(query.setup["push_shard_nbytes"])
-    shard = (
-        (
-            PersistentMemory(
-                (id(runtime), "pcie_twoshot_push_shard"), shard_bytes, shard_bytes
-            ),
-        )
-        if shard_bytes
-        else ()
-    )
-    memory = FixedMemoryRequirements(
-        MemoryRequirements(
-            persistent=(
+    if getattr(runtime, "_lazy", False):
+
+        def memory(config, device):
+            del config, device
+            allocated = bool(getattr(runtime, "_allocated", False))
+            slab_resident = required if allocated else 0
+            shard_resident = (
+                shard_bytes
+                if (allocated and getattr(runtime, "_push_shard", None) is not None)
+                else 0
+            )
+            shard = (
+                (
+                    PersistentMemory(
+                        (id(runtime), "pcie_twoshot_push_shard"),
+                        shard_bytes,
+                        shard_resident,
+                    ),
+                )
+                if shard_bytes
+                else ()
+            )
+            return MemoryRequirements(
+                persistent=(
+                    PersistentMemory(
+                        (id(runtime), "pcie_twoshot_channel"),
+                        required,
+                        slab_resident,
+                    ),
+                )
+                + shard
+            )
+    else:
+        shard = (
+            (
                 PersistentMemory(
-                    (id(runtime), "pcie_twoshot_channel"), required, required
+                    (id(runtime), "pcie_twoshot_push_shard"), shard_bytes, shard_bytes
                 ),
             )
-            + shard
+            if shard_bytes
+            else ()
         )
-    )
+        memory = FixedMemoryRequirements(
+            MemoryRequirements(
+                persistent=(
+                    PersistentMemory(
+                        (id(runtime), "pcie_twoshot_channel"), required, required
+                    ),
+                )
+                + shard
+            )
+        )
 
     def materialize(selection, device):
+        if getattr(runtime, "_lazy", False) and not getattr(
+            runtime, "_allocated", True
+        ):
+            runtime.ensure_allocated()
         launchers = load_programs(compile_twoshot_surface(payload, device.ordinal))
         if query.call.get("payload_schedule") == "pairwise":
             from ._launch_geometry import validate_cluster_residency
@@ -635,7 +691,11 @@ def plan(
                     PAIRWISE_BLOCKS,
                     device=runtime.device,
                 )
-        return _TwoShotExecutionState(query, runtime, MappingProxyType(launchers))
+        state = _TwoShotExecutionState(query, runtime, MappingProxyType(launchers))
+        retained_states = getattr(runtime, "_retained_states", None)
+        if retained_states is not None:
+            retained_states[id(state)] = state
+        return state
 
     return Plan(
         contract=TUNING,

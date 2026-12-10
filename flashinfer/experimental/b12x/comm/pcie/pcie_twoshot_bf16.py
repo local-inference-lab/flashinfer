@@ -20,6 +20,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Optional, Sequence
+from weakref import WeakValueDictionary
 
 import torch
 import torch.distributed as dist
@@ -145,37 +146,60 @@ class PCIeTwoShotBF16:
         pack_stride: int,
         reduced_offset: int,
         slot_bytes: int,
+        signal_bytes: int = 0,
+        slab_bytes: int = 0,
+        lazy: bool = False,
+        allocated: bool = True,
     ) -> "PCIeTwoShotBF16":
         self = object.__new__(cls)
         self.rank = rank
         self.world_size = world_size
         self.device = _normalize_device(device)
         self.exchange_group = exchange_group
-        self._signal_ptrs = tuple(int(pointer) for pointer in signal_ptrs)
-        self._staging_ptrs = tuple(
-            tuple(int(pointer) for pointer in slot) for slot in staging_ptrs
-        )
-        if len(self._signal_ptrs) != _SCALAR_PEERS or (
-            len(self._staging_ptrs) != 2
-            or any(len(slot) != _SCALAR_PEERS for slot in self._staging_ptrs)
-        ):
-            raise ValueError(
-                "two-shot scalar pointer ABI requires 16 peers and 2 slots"
-            )
-        self._owned_buffers = list(owned_buffers)
         self._ipc = ipc
         self.max_rows = max_rows
         self.row_elems = row_elems
         self._pack_stride = int(pack_stride)
         self._reduced_offset = int(reduced_offset)
         self._slot_bytes = int(slot_bytes)
-        # The push all-reduce's reduce-scatter result; push all-reduces on this
-        # serial channel reuse it.
-        self._push_shard = torch.empty(
-            (pack_stride * _PACK_ELEMS,),
-            dtype=torch.bfloat16,
-            device=self.device,
-        )
+        self._signal_bytes = int(signal_bytes)
+        self._slab_bytes = int(slab_bytes)
+        self._lazy = bool(lazy)
+        self._allocated = bool(allocated)
+        self._retained_states: WeakValueDictionary[int, object] = WeakValueDictionary()
+        if self._allocated:
+            self._signal_ptrs = tuple(int(pointer) for pointer in signal_ptrs)
+            self._staging_ptrs = tuple(
+                tuple(int(pointer) for pointer in slot) for slot in staging_ptrs
+            )
+            if len(self._signal_ptrs) != _SCALAR_PEERS or (
+                len(self._staging_ptrs) != 2
+                or any(len(slot) != _SCALAR_PEERS for slot in self._staging_ptrs)
+            ):
+                raise ValueError(
+                    "two-shot scalar pointer ABI requires 16 peers and 2 slots"
+                )
+            if self._signal_bytes <= 0:
+                self._signal_bytes = int(
+                    self._staging_ptrs[0][rank] - self._signal_ptrs[rank]
+                )
+            if self._slab_bytes <= 0:
+                self._slab_bytes = self._signal_bytes + 2 * self._slot_bytes
+            self._owned_buffers = list(owned_buffers)
+            # The push all-reduce's reduce-scatter result; push all-reduces on
+            # this serial channel reuse it. Create outside inference_mode so it
+            # remains mutable across eager and inference callers.
+            with torch.inference_mode(False):
+                self._push_shard: Optional[torch.Tensor] = torch.empty(
+                    (pack_stride * _PACK_ELEMS,),
+                    dtype=torch.bfloat16,
+                    device=self.device,
+                )
+        else:
+            self._signal_ptrs = ()
+            self._staging_ptrs = ((), ())
+            self._owned_buffers = []
+            self._push_shard = None
         self._slot = 0
         self._device_slot_selection = False
         self._device_slot_bias = 0
@@ -196,6 +220,7 @@ class PCIeTwoShotBF16:
         max_rows: int,
         row_elems: int,
         ipc=None,
+        lazy: bool = False,
     ) -> "PCIeTwoShotBF16":
         rank = dist.get_rank(group=exchange_group)
         world_size = dist.get_world_size(group=exchange_group)
@@ -243,6 +268,26 @@ class PCIeTwoShotBF16:
             exchange_group=exchange_group,
             contract=(int(max_rows), int(row_elems), layout),
         )
+        if lazy:
+            return cls._from_prepared_factory(
+                rank=rank,
+                world_size=world_size,
+                device=device_obj,
+                signal_ptrs=(),
+                staging_ptrs=((), ()),
+                owned_buffers=(),
+                ipc=ipc,
+                exchange_group=exchange_group,
+                max_rows=max_rows,
+                row_elems=row_elems,
+                pack_stride=layout.pack_stride,
+                reduced_offset=layout.reduced_offset,
+                slot_bytes=layout.slot_bytes,
+                signal_bytes=layout.signal_bytes,
+                slab_bytes=layout.slab_bytes,
+                lazy=True,
+                allocated=False,
+            )
         shared = PCIeOneshotAllReduce._allocate_shared_buffer(
             exchange_group,
             layout.slab_bytes,
@@ -280,6 +325,10 @@ class PCIeTwoShotBF16:
                 pack_stride=layout.pack_stride,
                 reduced_offset=layout.reduced_offset,
                 slot_bytes=layout.slot_bytes,
+                signal_bytes=layout.signal_bytes,
+                slab_bytes=layout.slab_bytes,
+                lazy=False,
+                allocated=True,
             )
         except Exception as exc:
             init_error = exc
@@ -298,6 +347,104 @@ class PCIeTwoShotBF16:
         )
         assert runtime is not None
         return runtime
+
+    def ensure_allocated(self) -> None:
+        """Collectively allocate IPC peer storage and push shard on first use."""
+        if self._closed:
+            raise RuntimeError("PCIeTwoShotBF16 is closed")
+        if getattr(self, "_allocated", True):
+            return
+        with torch.inference_mode(False), _device_guard(self.device):
+            self._ipc.cudaSetDevice(_cuda_device_index(self.device))
+            shared = PCIeOneshotAllReduce._allocate_shared_buffer(
+                self.exchange_group,
+                self._slab_bytes,
+                zero_fill=True,
+                ipc=self._ipc,
+            )
+            peer_ptrs = list(shared.peer_ptrs)
+            signal_ptrs = _pad_scalar_peer_ptrs(
+                peer_ptrs, rank=self.rank, world_size=self.world_size
+            )
+            staging_ptrs = (
+                _pad_scalar_peer_ptrs(
+                    [p + self._signal_bytes for p in peer_ptrs],
+                    rank=self.rank,
+                    world_size=self.world_size,
+                ),
+                _pad_scalar_peer_ptrs(
+                    [p + self._signal_bytes + self._slot_bytes for p in peer_ptrs],
+                    rank=self.rank,
+                    world_size=self.world_size,
+                ),
+            )
+            init_error: BaseException | None = None
+            push_shard: Optional[torch.Tensor] = None
+            try:
+                push_shard = torch.empty(
+                    (self._pack_stride * _PACK_ELEMS,),
+                    dtype=torch.bfloat16,
+                    device=self.device,
+                )
+            except Exception as exc:
+                init_error = exc
+
+            self._owned_buffers = [shared]
+
+            def detach_shared_ownership() -> None:
+                self._owned_buffers.clear()
+
+            _finish_collective_runtime_setup(
+                owner="PCIe twoshot-bf16",
+                exchange_group=self.exchange_group,
+                ipc=self._ipc,
+                shared=shared,
+                local_error=init_error,
+                detach_shared_ownership=detach_shared_ownership,
+            )
+            self._signal_ptrs = signal_ptrs
+            self._staging_ptrs = staging_ptrs
+            self._push_shard = push_shard
+            self._slot = 0
+            self._device_slot_selection = False
+            self._device_slot_bias = 0
+            self._ipc_imports_closed = False
+            self._ipc_exports_freed = False
+            self._coordinated_close_complete = False
+            self._closed_ipc_import_indices.clear()
+            self._allocated = True
+
+    def release_storage(self) -> None:
+        """Collectively release lazy IPC storage while keeping the runtime reusable.
+
+        Must be called in lockstep across every rank in ``exchange_group`` after
+        all GPU work and captured graphs referencing this channel have been
+        synchronized and destroyed.
+        """
+        if getattr(self, "_capture_context_depth", 0) > 0:
+            raise RuntimeError(
+                "cannot release PCIe twoshot-bf16 storage during capture"
+            )
+        if self._closed or not getattr(self, "_allocated", False):
+            return
+        with torch.inference_mode(False):
+            _coordinated_close_channels(
+                (self,),
+                exchange_group=self.exchange_group,
+                device=self.device,
+            )
+        self._push_shard = None
+        self._signal_ptrs = ()
+        self._staging_ptrs = ((), ())
+        self._slot = 0
+        self._device_slot_selection = False
+        self._device_slot_bias = 0
+        self._allocated = False
+        self._closed = False
+        self._ipc_imports_closed = False
+        self._ipc_exports_freed = False
+        self._coordinated_close_complete = False
+        self._closed_ipc_import_indices.clear()
 
     # ---- checks ---------------------------------------------------------
 
@@ -404,6 +551,13 @@ class PCIeTwoShotBF16:
         capturing = _is_current_stream_capturing(self.device)
         if capturing and self._capture_context_depth <= 0:
             raise RuntimeError("PCIe twoshot-bf16 capture requires runtime.capture()")
+        if not getattr(self, "_allocated", True):
+            if capturing:
+                raise RuntimeError(
+                    "PCIeTwoShotBF16 cannot lazily allocate IPC storage during "
+                    "CUDA graph capture; prime or run eagerly before capture"
+                )
+            self.ensure_allocated()
         if capturing and not self._device_slot_selection:
             self._device_slot_bias = self._slot & 1
             self._device_slot_selection = True
@@ -640,11 +794,20 @@ class PCIeTwoShotBF16:
         """
         if getattr(self, "_coordinated_close_complete", False):
             return
+        if not getattr(self, "_allocated", True) and not getattr(
+            self, "_owned_buffers", ()
+        ):
+            self._closed = True
+            self._push_shard = None
+            self._coordinated_close_complete = True
+            return
         _coordinated_close_channels(
             (self,),
             exchange_group=self.exchange_group,
             device=self.device,
         )
+        self._push_shard = None
+        self._allocated = False
 
     def __enter__(self) -> "PCIeTwoShotBF16":
         return self

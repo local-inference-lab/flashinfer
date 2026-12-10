@@ -586,6 +586,7 @@ class PCIeAllReduce:
         invocation: FrozenMapping = FrozenMapping(),
         override: PcieConfig | CollectiveConfig | None = None,
         has_addend: bool = False,
+        has_live_rows: bool = False,
         **call,
     ) -> Plan:
         """Select an existing native channel once, then declare its plan.
@@ -597,6 +598,10 @@ class PCIeAllReduce:
 
         if has_addend and operation != "all_reduce":
             raise ValueError("fused input addend requires plain all_reduce planning")
+        if has_live_rows and operation != "all_reduce":
+            raise ValueError(
+                "dynamic live_rows trimming requires plain all_reduce planning"
+            )
 
         if operation not in (
             "all_reduce",
@@ -621,16 +626,18 @@ class PCIeAllReduce:
             return plan(query, runtime=target, invocation=invocation, override=override)
         if self.algorithm == "oneshot" and self.single_channel:
             from ._collective_tuning import (
+                TWOSHOT_PULL,
                 oneshot_alternatives,
                 plan as collective_plan,
             )
 
             target = self._runtime._prepared_channel_for_stream(stream, channel_id)
             addend_call = {"has_addend": True} if has_addend else {}
+            live_rows_call = {"has_live_rows": True} if has_live_rows else {}
             query = query_from_runtime(
                 target,
                 surface=f"OneshotAllReduce.{operation}",
-                call={"inp": inp, **addend_call, **call},
+                call={"inp": inp, **addend_call, **live_rows_call, **call},
             )
             if query.call["stage_input"]:
                 alternatives = oneshot_alternatives(query, target)
@@ -647,6 +654,7 @@ class PCIeAllReduce:
                 )
                 if (
                     operation == "all_reduce"
+                    and not has_live_rows
                     and twoshot is not None
                     and twoshot.accepts(inp)
                     and (inplace or disjoint)
@@ -657,6 +665,20 @@ class PCIeAllReduce:
                         call={"inp": inp, **addend_call, **call},
                     )
                     alternatives["twoshot"] = (native, twoshot)
+                    if native.call["transport"] != "pull":
+                        alternatives[TWOSHOT_PULL] = (
+                            query_from_runtime(
+                                twoshot,
+                                surface="PCIeTwoShotBF16.all_reduce",
+                                call={
+                                    "inp": inp,
+                                    **addend_call,
+                                    **call,
+                                    "transport": "pull",
+                                },
+                            ),
+                            twoshot,
+                        )
                     if (
                         self.world_size == 4
                         and native.call["transport"] == "push"
@@ -692,6 +714,10 @@ class PCIeAllReduce:
             raise ValueError(
                 "fused input addend requires a single-channel staged BF16 all-reduce"
             )
+        if has_live_rows:
+            raise ValueError(
+                "dynamic live_rows trimming requires a single-channel staged oneshot all-reduce"
+            )
         if operation == "all_reduce" and self._use_bf16_twoshot(inp, call.get("out")):
             query = query_from_runtime(
                 self._bf16_twoshot,
@@ -722,6 +748,7 @@ class PCIeAllReduce:
         plan: Plan,
         out: Optional[torch.Tensor] = None,
         addend: Optional[torch.Tensor] = None,
+        live_rows: Optional[torch.Tensor] = None,
         peer_input_ptrs: Optional[Sequence[int]] = None,
         blocks: Optional[int] = None,
         stream: object = None,
@@ -729,6 +756,10 @@ class PCIeAllReduce:
     ) -> torch.Tensor:
         state = require_prepared(plan, "comm.pcie", inp.device)
         if self._bf16_twoshot is not None and state.runtime is self._bf16_twoshot:
+            if live_rows is not None:
+                raise ValueError(
+                    "two-shot all-reduce does not support dynamic live_rows trimming"
+                )
             if peer_input_ptrs is not None or blocks is not None:
                 raise ValueError(
                     "two-shot all-reduce uses its prepared staging and launch geometry"
@@ -757,6 +788,10 @@ class PCIeAllReduce:
                 raise ValueError(
                     "hierarchical all-reduce does not support fused addend"
                 )
+            if live_rows is not None:
+                raise ValueError(
+                    "hierarchical all-reduce does not support dynamic live_rows trimming"
+                )
             if peer_input_ptrs is not None:
                 raise ValueError(
                     "peer_input_ptrs are unavailable for hierarchical all-reduce"
@@ -779,6 +814,7 @@ class PCIeAllReduce:
             plan=plan,
             out=out,
             addend=addend,
+            live_rows=live_rows,
             peer_input_ptrs=peer_input_ptrs,
             stream=stream,
             channel_id=channel_id,
