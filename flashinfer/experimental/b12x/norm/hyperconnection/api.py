@@ -11,7 +11,10 @@ from . import reference
 from . import _kernels
 from ._impl import HyperConnectionBinding as Binding
 from ._impl import HyperConnectionCaps as Caps
-from ._preparation import plan_hyperconnection as plan
+from ._preparation import (
+    plan_hyperconnection as plan,
+    prepare_fused_post_engram_mix_blocks4,
+)
 from ._tuning import HyperConnectionConfig, HyperConnectionQuery
 
 
@@ -150,6 +153,117 @@ def run_engram_mix(
     return out
 
 
+def supports_engram_mix_blocks4() -> bool:
+    """Return True when native 4-block CuTe ``engram_mix_blocks4`` is available."""
+    return True
+
+
+def engram_mix_blocks4(
+    state: torch.Tensor,
+    b0: torch.Tensor,
+    b1: torch.Tensor,
+    b2: torch.Tensor,
+    b3: torch.Tensor,
+    norm_weights: torch.Tensor,
+    *,
+    eps: float,
+    out: torch.Tensor | None = None,
+    token_mask: torch.Tensor | None = None,
+    streams: int = 4,
+    plan: Plan | None = None,
+) -> torch.Tensor:
+    """Native CuTe 4-block Engram mix reading ``(b0, b1, b2, b3)`` without concatenation."""
+    if out is None:
+        out = torch.empty_like(state)
+    torch.ops.b12x.hyperconnection_engram_mix_blocks4(
+        state,
+        b0,
+        b1,
+        b2,
+        b3,
+        norm_weights,
+        token_mask,
+        out,
+        float(eps),
+        int(streams),
+        0 if plan is None else int(plan.handle),
+    )
+    return out
+
+
+def run_engram_mix_blocks4(
+    state: torch.Tensor,
+    b0: torch.Tensor,
+    b1: torch.Tensor,
+    b2: torch.Tensor,
+    b3: torch.Tensor,
+    norm_weights: torch.Tensor,
+    *,
+    eps: float,
+    out: torch.Tensor,
+    token_mask: torch.Tensor | None = None,
+    streams: int = 4,
+    plan: Plan | None = None,
+) -> torch.Tensor:
+    """Planned/direct alias for ``engram_mix_blocks4`` with caller-owned ``out``."""
+    return engram_mix_blocks4(
+        state,
+        b0,
+        b1,
+        b2,
+        b3,
+        norm_weights,
+        eps=eps,
+        out=out,
+        token_mask=token_mask,
+        streams=streams,
+        plan=plan,
+    )
+
+
+def supports_fused_post_engram_mix_blocks4() -> bool:
+    """Return True when prefill-only fused ``MHCPost + EngramMixBlocks4`` is available."""
+    return True
+
+
+def fused_post_engram_mix_blocks4(
+    x: torch.Tensor,
+    prev_res: torch.Tensor,
+    prev_post: torch.Tensor,
+    prev_comb: torch.Tensor,
+    b0: torch.Tensor,
+    b1: torch.Tensor,
+    b2: torch.Tensor,
+    b3: torch.Tensor,
+    norm_weights: torch.Tensor,
+    token_mask: torch.Tensor | None,
+    output: torch.Tensor,
+    *,
+    eps: float,
+    streams: int = 4,
+    hidden_size: int | None = None,
+) -> None:
+    """Prefill-only fused ``MHCPost + EngramMixBlocks4`` CuTe execution."""
+    from ._cute import fused_post_engram_mix_blocks4 as _fused_post_engram
+
+    _fused_post_engram(
+        x,
+        prev_res,
+        prev_post,
+        prev_comb,
+        b0,
+        b1,
+        b2,
+        b3,
+        norm_weights,
+        token_mask,
+        output,
+        eps=eps,
+        streams=streams,
+        hidden_size=hidden_size,
+    )
+
+
 def run_swiglu(gate_up, *, limit, out, plan: Plan, round_silu=False):
     torch.ops.b12x.hyperconnection_swiglu(
         gate_up, out, float(limit), bool(round_silu), plan.handle
@@ -193,6 +307,12 @@ __all__ = [
     "run_combine",
     "run_combine_norm",
     "run_engram_mix",
+    "engram_mix_blocks4",
+    "run_engram_mix_blocks4",
+    "supports_engram_mix_blocks4",
+    "fused_post_engram_mix_blocks4",
+    "prepare_fused_post_engram_mix_blocks4",
+    "supports_fused_post_engram_mix_blocks4",
     "run_swiglu",
     "run_relu2",
     "run_add",

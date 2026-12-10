@@ -136,34 +136,35 @@ class _PrepareLaggedPrefill:
                 rw1 = _load_mhc_pack(res_base + Int64(1) * row_bytes + boff)
                 rw2 = _load_mhc_pack(res_base + Int64(2) * row_bytes + boff)
                 rw3 = _load_mhc_pack(res_base + Int64(3) * row_bytes + boff)
-                _store_mhc_pack(
-                    out_base + Int64(0) * row_bytes + boff,
-                    rw0[0],
-                    rw0[1],
-                    rw0[2],
-                    rw0[3],
-                )
-                _store_mhc_pack(
-                    out_base + Int64(1) * row_bytes + boff,
-                    rw1[0],
-                    rw1[1],
-                    rw1[2],
-                    rw1[3],
-                )
-                _store_mhc_pack(
-                    out_base + Int64(2) * row_bytes + boff,
-                    rw2[0],
-                    rw2[1],
-                    rw2[2],
-                    rw2[3],
-                )
-                _store_mhc_pack(
-                    out_base + Int64(3) * row_bytes + boff,
-                    rw3[0],
-                    rw3[1],
-                    rw3[2],
-                    rw3[3],
-                )
+                if out_base != res_base:
+                    _store_mhc_pack(
+                        out_base + Int64(0) * row_bytes + boff,
+                        rw0[0],
+                        rw0[1],
+                        rw0[2],
+                        rw0[3],
+                    )
+                    _store_mhc_pack(
+                        out_base + Int64(1) * row_bytes + boff,
+                        rw1[0],
+                        rw1[1],
+                        rw1[2],
+                        rw1[3],
+                    )
+                    _store_mhc_pack(
+                        out_base + Int64(2) * row_bytes + boff,
+                        rw2[0],
+                        rw2[1],
+                        rw2[2],
+                        rw2[3],
+                    )
+                    _store_mhc_pack(
+                        out_base + Int64(3) * row_bytes + boff,
+                        rw3[0],
+                        rw3[1],
+                        rw3[2],
+                        rw3[3],
+                    )
                 for wd in cutlass.range_constexpr(4):
                     r0_lo = u32_as_f32(rw0[wd] << Uint32(16))
                     r0_hi = u32_as_f32(rw0[wd] & Uint32(0xFFFF0000))
@@ -358,8 +359,16 @@ def prepare_lagged_prefill(
         raise ValueError("lagged MHC partials require FP32 [tokens,splits,statistics]")
     if output.device != residual.device or partials.device != residual.device:
         raise ValueError("lagged MHC inputs and outputs must share a CUDA device")
+    same_row_inplace = output is residual or (
+        not isinstance(output, torch._subclasses.fake_tensor.FakeTensor)
+        and not isinstance(residual, torch._subclasses.fake_tensor.FakeTensor)
+        and output.data_ptr() == residual.data_ptr()
+        and output.shape == residual.shape
+        and output.stride() == residual.stride()
+        and output.dtype == residual.dtype
+    )
     if (
-        overlaps(residual, output)
+        (overlaps(residual, output) and not same_row_inplace)
         or overlaps(partials, output)
         or overlaps(residual, partials)
     ):
@@ -470,7 +479,7 @@ def prepare_lagged_prefill(
     return _compile_mhc_entry(
         _kernel(hidden, lagged_y, fuse_norm, float(norm_eps) if fuse_norm else 0.0),
         compile_spec=KernelCompileSpec.from_key(
-            "norm.mhc.lagged_prefill_prepare", 4, key
+            "norm.mhc.lagged_prefill_prepare", 5, key
         ),
         compile_args=args,
         runtime_args=args,

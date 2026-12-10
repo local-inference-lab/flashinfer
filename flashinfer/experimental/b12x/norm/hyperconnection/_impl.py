@@ -667,6 +667,133 @@ def run_engram_mix_impl(
     return out
 
 
+def run_engram_mix_blocks4_impl(
+    state: torch.Tensor,
+    b0: torch.Tensor,
+    b1: torch.Tensor,
+    b2: torch.Tensor,
+    b3: torch.Tensor,
+    norm_weights: torch.Tensor,
+    *,
+    eps: float,
+    out: torch.Tensor,
+    token_mask: torch.Tensor | None = None,
+    streams: int = 4,
+    plan: _HyperConnectionState | None = None,
+) -> torch.Tensor:
+    """Apply Engram's signed-sqrt gate reading 4 contiguous projection blocks directly."""
+    from . import _cute as native
+
+    eps = _require_eps(eps)
+    if plan is not None:
+        _require_cuda(plan)
+        plan.require_operation("engram_mix_blocks4", eps=eps)
+        if (token_mask is not None) != plan.query.token_mask:
+            raise ValueError("mask presence differs from prepared Engram invocation")
+        caps = plan.caps
+        tokens = plan._live_tokens(state.shape[0])
+        streams = caps.streams
+        hidden_size = caps.hidden_size
+        device = caps.device
+    else:
+        if state.device.type != "cuda":
+            raise ValueError(f"state must be on a CUDA device, got {state.device}")
+        if state.ndim != 2:
+            raise ValueError(
+                f"state must be 2D [tokens, streams*hidden], got {tuple(state.shape)}"
+            )
+        tokens = int(state.shape[0])
+        streams = int(streams)
+        if streams <= 0 or int(state.shape[1]) % streams != 0:
+            raise ValueError(
+                f"state width {int(state.shape[1])} must be divisible by streams={streams}"
+            )
+        hidden_size = int(state.shape[1]) // streams
+        device = state.device
+    width = streams * hidden_size
+    total_kv = (streams + 1) * hidden_size
+    if total_kv % 4 != 0:
+        raise ValueError(
+            f"(streams + 1) * hidden_size ({total_kv}) must be divisible by 4"
+        )
+    block_out = total_kv // 4
+    for name, tensor, expected_shape in (
+        ("state", state, (tokens, width)),
+        ("b0", b0, (tokens, block_out)),
+        ("b1", b1, (tokens, block_out)),
+        ("b2", b2, (tokens, block_out)),
+        ("b3", b3, (tokens, block_out)),
+        ("out", out, (tokens, width)),
+    ):
+        if (
+            tensor.shape != expected_shape
+            or tensor.dtype != torch.bfloat16
+            or tensor.device != device
+            or not tensor.is_contiguous()
+        ):
+            raise ValueError(
+                f"{name} must be contiguous BF16 {expected_shape} on {device}, "
+                f"got {tuple(tensor.shape)} {tensor.dtype} on {tensor.device}"
+            )
+    if (
+        norm_weights.shape != (width,)
+        or norm_weights.dtype != torch.float32
+        or norm_weights.device != device
+        or not norm_weights.is_contiguous()
+    ):
+        raise ValueError(f"norm_weights must be contiguous FP32 [{width}] on {device}")
+    if token_mask is not None and (
+        token_mask.shape != (tokens,)
+        or token_mask.dtype != torch.bool
+        or token_mask.device != device
+        or not token_mask.is_contiguous()
+    ):
+        raise ValueError(f"token_mask must be contiguous bool [{tokens}] on {device}")
+    _validate_output_disjoint(
+        "out",
+        out,
+        (
+            ("state", state),
+            ("b0", b0),
+            ("b1", b1),
+            ("b2", b2),
+            ("b3", b3),
+            ("norm_weights", norm_weights),
+        ),
+    )
+    if tokens:
+        aligned = all(
+            (t.data_ptr() & 15) == 0 for t in (state, b0, b1, b2, b3, norm_weights, out)
+        )
+        if plan is not None and aligned:
+            plan.launch(
+                state,
+                b0,
+                b1,
+                b2,
+                b3,
+                norm_weights,
+                state if token_mask is None else token_mask,
+                out,
+                eps=eps,
+            )
+        else:
+            native.engram_mix_blocks4(
+                state,
+                b0,
+                b1,
+                b2,
+                b3,
+                norm_weights,
+                token_mask,
+                out,
+                eps=eps,
+                streams=streams,
+                hidden_size=hidden_size,
+            )
+    return out
+
+
 def _validate_pointwise_tensor(
     tensor: torch.Tensor,
     *,
@@ -810,6 +937,7 @@ __all__ = [
     "run_combine_impl",
     "run_combine_norm_impl",
     "run_engram_mix_impl",
+    "run_engram_mix_blocks4_impl",
     "run_swiglu_impl",
     "run_relu2_impl",
     "run_add_impl",

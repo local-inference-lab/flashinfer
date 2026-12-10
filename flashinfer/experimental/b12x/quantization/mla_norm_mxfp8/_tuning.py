@@ -17,8 +17,16 @@ class Query:
     affine_prefetch_ready: bool = False
     # A dependent GEMM may start early but waits before reading encoded rows.
     release_dependents: bool = False
-    # Optional trailing KV rotary dimension (0 disables KV RoPE; 64 fuses it).
+    # Fuse rotary embeddings on the last 64 KV features (BF16 seam preserved).
+    fuse_kv_rope: bool = False
+    split_angles: bool = False
+    write_qbf: bool = True
+    write_scale_rows: bool = True
+    # Optional trailing KV rotary dimension (0 disables KV RoPE; 64 fuses it via cos/sin).
     kv_rope_dim: int = 0
+    # Optional block-32 SWA MXFP8 quantization (528 B/row: 512 FP8 + 16 UE8M0 scales).
+    quantize_swa_kv: bool = False
+    write_kv_bf16: bool = True
 
 
 @dataclass(frozen=True)
@@ -33,8 +41,26 @@ def validate_query(query, device):
         raise TypeError("affine prefetch readiness must be boolean")
     if type(query.release_dependents) is not bool:
         raise TypeError("dependent launch release must be boolean")
+    if type(query.fuse_kv_rope) is not bool:
+        raise TypeError("fused KV RoPE setting must be boolean")
+    if type(query.split_angles) is not bool:
+        raise TypeError("split rotary angles setting must be boolean")
+    if type(query.write_qbf) is not bool:
+        raise TypeError("write_qbf setting must be boolean")
+    if type(query.write_scale_rows) is not bool:
+        raise TypeError("write_scale_rows setting must be boolean")
+    if type(query.quantize_swa_kv) is not bool:
+        raise TypeError("quantize_swa_kv setting must be boolean")
+    if type(query.write_kv_bf16) is not bool:
+        raise TypeError("write_kv_bf16 setting must be boolean")
+    if query.split_angles and not query.fuse_kv_rope:
+        raise ValueError("split rotary angles require fused KV RoPE")
     if type(query.kv_rope_dim) is not int or query.kv_rope_dim not in (0, 64):
         raise ValueError("kv_rope_dim must be 0 or 64")
+    if query.fuse_kv_rope and query.kv_rope_dim > 0:
+        raise ValueError("fuse_kv_rope and kv_rope_dim are mutually exclusive")
+    if not query.write_kv_bf16 and not query.quantize_swa_kv:
+        raise ValueError("MLA normalization must write BF16 KV or SWA MXFP8 KV")
     if (
         type(query.rows) is not int
         or not 0 < query.rows <= 2**31 - 1
@@ -63,7 +89,7 @@ def validate_config(query, config, device):
 
 TUNING = TuningContract(
     component_id="quantization.mla_norm_mxfp8",
-    query_schema_version=3,
+    query_schema_version=5,
     config_schema_version=1,
     query_fields=frozenset(f.name for f in fields(Query)),
     config_fields=frozenset({"programmatic_serialization"}),

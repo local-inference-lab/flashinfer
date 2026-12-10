@@ -8,8 +8,8 @@ use ``mxfp8.dense_rows_storage_shapes(M, 1280)``; their canonical
 ``MXFP8Rows`` views are built with ``mxfp8.dense_rows_from_bases``. The
 producer writes every logical value and scale on each replay. Incoming affine
 prefetch and outgoing dependent-launch release are separate declarations.
-The paired RMSNorm operator requires equal-width streams and emits BF16 only;
-it cannot normalize these 1280/512 slices or encode the query in one launch.
+Also provides fused KV RoPE, block-32 SWA MXFP8 quantization (528 B/row),
+and fused split-K 4/5/8 ``qkv_a`` partial reduction + SWA window cache writer.
 """
 
 from __future__ import annotations
@@ -20,7 +20,20 @@ META = OpMeta(
     name="mla_norm_mxfp8",
     group="quantization",
     api_style="planned",
-    entry_points=("Query", "Config", "plan", "run", "is_supported"),
+    entry_points=(
+        "Query",
+        "Config",
+        "plan",
+        "run",
+        "run_swa_quant",
+        "SUPPORTED_SPLIT_K_SLICES",
+        "supports_reduce_norm",
+        "prepare_reduce_norm",
+        "reduce_norm_partials",
+        "run_reduce_norm",
+        "run_reduce_norm_with_swa",
+        "is_supported",
+    ),
     dtypes=("bf16", "fp32"),
     recipes=("mxfp8",),
     provenance=Provenance(
@@ -30,8 +43,24 @@ META = OpMeta(
     ),
     test_path="tests/experimental/b12x/quantization/test_mla_norm_mxfp8.py",
     since="0.7.1",
-    notes="Triton split RMSNorm and BF16-seam query encoding with caller-owned canonical MXFP8 bases.",
+    notes=(
+        "Triton split RMSNorm, BF16-seam MXFP8 query encoding, fused KV RoPE, "
+        "block-32 SWA MXFP8 quantization, and split-K 4/5/8 reduce-norm + SWA cache writer."
+    ),
 )
 if TYPE_CHECKING:
-    from .api import Query, Config, plan, run, is_supported
+    from .api import (
+        Config,
+        Query,
+        SUPPORTED_SPLIT_K_SLICES,
+        is_supported,
+        plan,
+        prepare_reduce_norm,
+        reduce_norm_partials,
+        run,
+        run_reduce_norm,
+        run_reduce_norm_with_swa,
+        run_swa_quant,
+        supports_reduce_norm,
+    )
 install_lazy_api(globals(), META)

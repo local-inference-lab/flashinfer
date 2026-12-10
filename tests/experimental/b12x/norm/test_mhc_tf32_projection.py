@@ -192,5 +192,5 @@ def test_autotuned_post_pre_selection_keeps_fp32_coefficients(tmp_path):
         torch.cuda.synchronize()
         # Read the raced selection while the session still owns the plan.
         backend = plan.prepared.selection.config.backend
-    assert backend in {"native", "tf32_tma"}
+    assert backend in {"native", "tf32_tma", "tf32_fused", "tf32_gram_proj"}
     _assert_contract(backend, actual, args)

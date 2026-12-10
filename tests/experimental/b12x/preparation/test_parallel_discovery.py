@@ -421,11 +421,24 @@ def test_real_mhc_discovery_matches_serial_without_cuda_or_compilation():
         with scope.activate():
             shared = [describe_compilation(job) for job in jobs]
             operands = scope._caches[_preparation._fake_operands]
-            assert operands._misses == 4
+            assert operands._misses == 12
             assert sorted(
                 tuple(value.tensors["partials"].shape)
                 for value in operands._values.values()
-            ) == [(3584, 80, 25)] * 2 + [(3584, 160, 26)] * 2
+            ) == [
+                (3584, 8, 26),
+                (3584, 8, 26),
+                (3584, 10, 26),
+                (3584, 10, 26),
+                (3584, 15, 26),
+                (3584, 15, 26),
+                (3584, 16, 26),
+                (3584, 16, 26),
+                (3584, 20, 26),
+                (3584, 20, 26),
+                (3584, 80, 25),
+                (3584, 80, 25),
+            ]
             evict_unretained(p for description in shared for p in description.programs)
         assert shared == expected
         scope.clear()

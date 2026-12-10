@@ -577,6 +577,63 @@ def _engram_mix_fake(
     del state, projected_kv, norm_weights, token_mask, out, eps, plan_handle
 
 
+@torch.library.custom_op(
+    "b12x::hyperconnection_engram_mix_blocks4", mutates_args=("out",)
+)
+def _engram_mix_blocks4_op(
+    state: torch.Tensor,
+    b0: torch.Tensor,
+    b1: torch.Tensor,
+    b2: torch.Tensor,
+    b3: torch.Tensor,
+    norm_weights: torch.Tensor,
+    token_mask: torch.Tensor | None,
+    out: torch.Tensor,
+    eps: float,
+    streams: int = 4,
+    plan_handle: int = 0,
+) -> None:
+    from ._impl import run_engram_mix_blocks4_impl
+
+    prepared = (
+        require_prepared(
+            plan_from_handle(plan_handle), "norm.hyperconnection", state.device
+        )
+        if plan_handle != 0
+        else None
+    )
+    run_engram_mix_blocks4_impl(
+        state,
+        b0,
+        b1,
+        b2,
+        b3,
+        norm_weights,
+        eps=eps,
+        out=out,
+        token_mask=token_mask,
+        streams=streams,
+        plan=prepared,
+    )
+
+
+@_engram_mix_blocks4_op.register_fake
+def _engram_mix_blocks4_fake(
+    state: torch.Tensor,
+    b0: torch.Tensor,
+    b1: torch.Tensor,
+    b2: torch.Tensor,
+    b3: torch.Tensor,
+    norm_weights: torch.Tensor,
+    token_mask: torch.Tensor | None,
+    out: torch.Tensor,
+    eps: float,
+    streams: int = 4,
+    plan_handle: int = 0,
+) -> None:
+    del state, b0, b1, b2, b3, norm_weights, token_mask, out, eps, streams, plan_handle
+
+
 @torch.library.custom_op("b12x::hyperconnection_swiglu", mutates_args=("out",))
 def _swiglu_op(
     gate_up: torch.Tensor,

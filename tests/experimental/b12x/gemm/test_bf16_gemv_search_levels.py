@@ -946,6 +946,7 @@ def test_draft_lm_nvfp4_wide_n_policy_and_mhc_knobs(monkeypatch):
 
     from b12x._lib.dense_gemm.policy import _select_default_mma_tiler_mn
     from b12x.norm.mhc._split_lagged import (
+        _compile_cluster_post_y_norm,
         compile_cluster_post_y_norm,
         mhc_post_ynorm_cluster2_max_m,
         mhc_post_ynorm_cluster4_max_m,
@@ -991,8 +992,8 @@ def test_draft_lm_nvfp4_wide_n_policy_and_mhc_knobs(monkeypatch):
     with pytest.raises(ValueError, match="B12X_MHC_POST_YNORM_CLUSTER2_MAX_M"):
         mhc_post_ynorm_cluster2_max_m()
 
-    # Hot-path run() inside compile_cluster_post_y_norm must not read os.environ.
-    src = inspect.getsource(compile_cluster_post_y_norm)
+    # Hot-path run() inside _compile_cluster_post_y_norm must not read os.environ.
+    src = inspect.getsource(_compile_cluster_post_y_norm)
     run_body = src.split("def run(", maxsplit=1)[1]
     assert "os.environ" not in run_body
     assert "mhc_post_ynorm_cluster" not in run_body
@@ -1104,7 +1105,8 @@ def test_sm121_small_and_medium_n_decode_defaults():
                 TUNING.validate_config(q, default, gb10)
                 choices = {c for _, c in TUNING.choices(q, gb10)}
                 off_choices = {
-                    c for _, c in TUNING.choices(replace(q, autotune_effort="off"), gb10)
+                    c
+                    for _, c in TUNING.choices(replace(q, autotune_effort="off"), gb10)
                 }
                 assert default in choices
                 assert off_choices == {default}

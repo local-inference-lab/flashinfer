@@ -32,6 +32,15 @@ def assignment(config):
     values["fused_tile_m"] = (
         config.projection_tile_m if config.backend == "tf32_fused" else 16
     )
+    values["fused_k_splits"] = (
+        config.projection_k_splits if config.backend == "tf32_fused" else 16
+    )
+    values["gram_proj_tile_m"] = (
+        config.projection_tile_m if config.backend == "tf32_gram_proj" else 16
+    )
+    values["gram_proj_k_splits"] = (
+        config.projection_k_splits if config.backend == "tf32_gram_proj" else 1
+    )
     for knob in _tuning.TUNING.knobs:
         if not knob.active(values):
             values[knob.name] = knob.otherwise
@@ -61,7 +70,7 @@ def test_heuristic_naturally_survives(effort, hidden, tokens, pin):
 )
 def test_audit_explores_broad_prefill_tradeoffs(changes):
     q = query(tokens=4096)
-    config = replace(_tuning.TUNING.default_config(q, None), **changes)
+    config = replace(_tuning._projection_default_config(q, None), **changes)
     choice = assignment(config)
     with pytest.raises(ValueError, match="efficiency predicates"):
         _tuning.TUNING.parameter_space(q, None).validate(choice)
@@ -72,7 +81,7 @@ def test_audit_explores_broad_prefill_tradeoffs(changes):
 @pytest.mark.parametrize("effort", ["default", "audit"])
 def test_effort_preserves_hard_constraints(effort):
     q = query(effort=effort)
-    config = replace(_tuning.TUNING.default_config(q, None), projection_tile_k=16)
+    config = replace(_tuning._projection_default_config(q, None), projection_tile_k=16)
     with pytest.raises(ValueError, match="correctness predicates"):
         _tuning.TUNING.parameter_space(q, None).validate(assignment(config))
 
@@ -80,7 +89,7 @@ def test_effort_preserves_hard_constraints(effort):
 @pytest.mark.parametrize("effort", ["default", "audit"])
 def test_unsliceable_projection_layout_is_always_illegal(effort):
     q = query(tokens=4096, effort=effort)
-    config = replace(_tuning.TUNING.default_config(q, None), projection_tile_n=48)
+    config = replace(_tuning._projection_default_config(q, None), projection_tile_n=48)
     with pytest.raises(ValueError, match="correctness predicates"):
         _tuning.TUNING.parameter_space(q, None).validate(assignment(config))
     with pytest.raises(ValueError, match="cannot slice tile_n=48"):
@@ -132,7 +141,7 @@ def test_worker_compiles_legal_mhc_projection_tiles():
                                     rms_eps=1e-20, hc_eps=1e-6, norm_eps=1e-20,
                                     sinkhorn_iters=20),
                 )
-            default = plan.contract.default_config(plan.query, device.identity)
+            default = mhc._tuning._projection_default_config(plan.query, device.identity)
             for tile_n in (24, 32, 64):
                 config = replace(default, projection_tile_m=16,
                                  projection_num_m_warps=1, projection_num_n_warps=1,
@@ -194,7 +203,8 @@ def test_missing_effort_control_selects_the_default_tier():
 
 def test_padding_tiles_are_never_raced_and_resource_limits_hold():
     config = replace(
-        _tuning.TUNING.default_config(query(tokens=4096), None), projection_tile_n=64
+        _tuning._projection_default_config(query(tokens=4096), None),
+        projection_tile_n=64,
     )
     for effort in ("default", "audit"):
         q = query(tokens=4096, effort=effort)
@@ -226,8 +236,8 @@ def test_lagged_search_uses_fused_until_tma_prefill(tokens, operation, with_norm
     )
     configurations = [config for _, config in _tuning.TUNING.choices(q, None)]
     expected = {"tf32_fused"}
-    if with_norm and tokens >= 256:
-        expected.add("tf32_tma")
+    if with_norm and 256 <= tokens < 1024:
+        expected.update({"tf32_tma", "tf32_gram_proj"})
     assert {config.backend for config in configurations} == expected
     assert _tuning.TUNING.default_config(q, None) in configurations
 
