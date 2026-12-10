@@ -1235,6 +1235,12 @@ class Nvfp4CsfDecoder:
                 if indexed_scales is not None
                 else None
             ),
+            plane1_programs=tuple(
+                compile_nvfp4_csf_pair(
+                    first.geometry, second.geometry, ids64, plane_select=1
+                )
+                for ids64 in (False, True)
+            ),
         )
 
     def decode_all(
@@ -1256,6 +1262,11 @@ class Nvfp4CsfDecoder:
             if plane_select == 2
             else self.programs
         )
+        if plane_select in (1, 2) and programs is None:
+            raise ValueError(
+                f"NVFP4-CSF split-plane decode (plane_select={plane_select}) requires "
+                f"prepared plane{plane_select}_programs"
+            )
         ids = self.active if active is None else active
         decode_nvfp4_csf_pair(
             self.first,
@@ -1356,6 +1367,12 @@ class Nvfp4CsfDecoder:
                 programs = (
                     self.mapped_indexed_programs if indexed else self.mapped_programs
                 )
+        if plane_select in (1, 2) and programs is None:
+            kind = "mapped_" if expert_map is not None else ""
+            raise ValueError(
+                f"NVFP4-CSF split-plane decode (plane_select={plane_select}) requires "
+                f"prepared {kind}plane{plane_select}_programs"
+            )
         decode_nvfp4_csf_pair(
             self.first,
             self.second,

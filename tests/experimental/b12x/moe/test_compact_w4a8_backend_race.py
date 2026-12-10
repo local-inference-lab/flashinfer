@@ -387,3 +387,178 @@ def test_round2_contract_parity_and_guards():
             scratch=torch.zeros((64,), dtype=torch.uint8),
             skip_zero_scatter=True,
         )
+
+
+def test_round3_fused_router_fences_split_csf_and_token_outer_event(monkeypatch):
+    """Verify Round-3 fixes: FusedRouterTopK GPU fences/exact scores, split-plane CSF guards, and TokenOuter pre_phase2_event."""
+    import inspect
+    from types import MappingProxyType, SimpleNamespace
+    import torch
+
+    from b12x._lib.quant import csf_routing, nvfp4_csf
+    from b12x.moe import _fused_router_topk
+    from b12x.moe.fused_moe import _binding_ops, _impl, api
+    from b12x.moe.fused_moe._token_outer import TokenOuterBinding
+
+    # 1. FusedRouterTopK emits GPU-scope acquire/release fences at all 3 arrival barriers
+    #    plus both winning-CTA consumer entry points, uses exact routing.py score math,
+    #    bumps compile spec to v8, and aligns bias_align with vec4_e (logits_align == 16).
+    k_src = inspect.getsource(_fused_router_topk.FusedRouterTopKKernel)
+    assert k_src.count("_fence_acq_rel_gpu()") >= 5
+    assert "fastmath=True" not in k_src
+    assert "cute.math.log1p(" in k_src
+    assert "div_rn_f32(" in k_src
+    comp_src = inspect.getsource(_fused_router_topk.compile_fused_router_topk)
+    assert 'KernelCompileSpec.from_key("moe.fused_router_topk", 8, key)' in comp_src
+    assert "logits_align == 16" in comp_src
+    assert "optionally writes" not in (_fused_router_topk.__doc__ or "")
+
+    # 2. Nvfp4CsfDecoder.prepare populates plane1_programs; decode/decode_all fail closed
+    #    when split-plane programs are missing; expand_w1_scales accepts optional plan.
+    monkeypatch.setattr(csf_routing, "compile_csf_active_experts", lambda *a, **k: "r")
+    monkeypatch.setattr(
+        nvfp4_csf,
+        "compile_nvfp4_csf_pair",
+        lambda *a, **k: ("prog", k.get("plane_select", 0), k.get("mapped", False)),
+    )
+    monkeypatch.setattr(nvfp4_csf, "_matches_scale_output", lambda plane, out: True)
+    dev = torch.device("cpu")
+    plane = SimpleNamespace(
+        num_experts=8,
+        fixed=torch.empty(1, dtype=torch.uint8, device=dev),
+        geometry=(8, 64, 64, 4, 1, 1, 16),
+        validate=lambda: None,
+    )
+    out13 = torch.empty(8 * 64 * 64, dtype=torch.uint8, device=dev)
+    out2 = torch.empty(8 * 64 * 64, dtype=torch.uint8, device=dev)
+    prepared_dec = nvfp4_csf.Nvfp4CsfDecoder.prepare(plane, plane, out13, out2)
+    assert prepared_dec.plane1_programs == (("prog", 1, False), ("prog", 1, False))
+
+    unprepared_dec = nvfp4_csf.Nvfp4CsfDecoder(
+        plane,
+        plane,
+        ("p0", "p0_64"),
+        ("r0", "r0_64"),
+        torch.zeros(8, dtype=torch.int32),
+    )
+    ids = torch.zeros(4, dtype=torch.int32)
+    emap = torch.arange(8, dtype=torch.int32)
+    with pytest.raises(ValueError, match="plane1_programs"):
+        unprepared_dec.decode_all(out13, out2, plane_select=1)
+    with pytest.raises(ValueError, match="plane2_programs"):
+        unprepared_dec.decode_all(out13, out2, plane_select=2)
+    with pytest.raises(ValueError, match="plane1_programs"):
+        unprepared_dec.decode(ids, out13, out2, plane_select=1)
+    with pytest.raises(ValueError, match="plane2_programs"):
+        unprepared_dec.decode(ids, out13, out2, plane_select=2)
+    with pytest.raises(ValueError, match="mapped_plane1_programs"):
+        unprepared_dec.decode(ids, out13, out2, expert_map=emap, plane_select=1)
+    with pytest.raises(ValueError, match="mapped_plane2_programs"):
+        unprepared_dec.decode(ids, out13, out2, expert_map=emap, plane_select=2)
+
+    # expand_w1_scales(experts, plan=plan) prefers the plan's execution_experts decoder.
+    used_decoders = []
+
+    class _MockDecoder:
+        def __init__(self, tag, plane1_programs):
+            self.tag = tag
+            self.plane1_programs = plane1_programs
+
+        def decode_all(self, w1, w2, *, plane_select=0):
+            used_decoders.append((self.tag, plane_select))
+
+    default_dec = _MockDecoder("default", None)
+    plan_dec = _MockDecoder("plan", ("p1", "p1_64"))
+    fake_experts = SimpleNamespace(
+        device=dev,
+        _impl=SimpleNamespace(
+            nvfp4_csf=default_dec, w1_blockscale=out13, w2_blockscale=out2
+        ),
+    )
+    fake_state = SimpleNamespace(
+        variants=MappingProxyType(
+            {16: SimpleNamespace(execution_experts=SimpleNamespace(nvfp4_csf=plan_dec))}
+        )
+    )
+    from contextlib import nullcontext
+
+    monkeypatch.setattr(api, "require_prepared", lambda *a, **k: fake_state)
+    monkeypatch.setattr(torch.cuda, "device", lambda _d: nullcontext())
+    assert api.expand_w1_scales(fake_experts, plan=object()) is True
+    assert used_decoders == [("plan", 1)]
+
+    # TPMoEScratchPlan.bind must NOT bypass plane2_programs check when share_csf_sfb /
+    # _binding_supports_split_csf_sfb is True.
+    bind_src = inspect.getsource(_impl.TPMoEScratchPlan.bind)
+    assert (
+        "_binding_supports_split_csf_sfb(bound, ignore_scales_expanded=True)"
+        not in bind_src
+    )
+    assert "mapped_plane2_programs" in bind_src
+
+    # 3. Eager api.run(TokenOuterBinding, pre_phase2_event=ev) forwards event to binding.run
+    #    instead of waiting before Phase 1; custom-op path forwards event to state.run.
+    ev = object()
+    run_events = []
+
+    class _TrackedTokenOuterBinding(TokenOuterBinding):
+        def run(self, *, pre_phase2_event=None):
+            run_events.append(pre_phase2_event)
+            return self.output
+
+    tok_binding = _TrackedTokenOuterBinding(
+        state=SimpleNamespace(),
+        a=torch.zeros((2, 16)),
+        topk_weights=torch.zeros((2, 2)),
+        topk_ids=torch.zeros((2, 2), dtype=torch.int32),
+        output=torch.zeros((2, 16)),
+        views={},
+    )
+    monkeypatch.setattr(torch.compiler, "is_compiling", lambda: False)
+    out = api.run(binding=tok_binding, pre_phase2_event=ev)
+    assert out is tok_binding.output
+    assert run_events == [ev]
+
+    op_events = {"bind": [], "run": []}
+
+    class _FakeOpState:
+        def bind(self, **kwargs):
+            op_events["bind"].append(kwargs.get("pre_phase2_event"))
+            return SimpleNamespace(tag="bound")
+
+        def run(self, binding, *, pre_phase2_event=None):
+            op_events["run"].append(pre_phase2_event)
+
+    _binding_ops.clear_pre_phase2_events()
+    _binding_ops.register_pre_phase2_event(13, ev)
+    monkeypatch.setattr(_binding_ops, "plan_from_handle", lambda _h: object())
+    monkeypatch.setattr(
+        _binding_ops, "require_prepared", lambda *a, **k: _FakeOpState()
+    )
+    monkeypatch.setattr(_binding_ops, "_weight_views_cache", lambda *a, **k: None)
+    monkeypatch.setattr(_binding_ops, "_bind_scale_buffers", lambda b, _s: b)
+    _binding_ops.prepared_moe_out(
+        torch.zeros((2, 16)),
+        torch.zeros((2, 2)),
+        torch.zeros((2, 2), dtype=torch.int32),
+        torch.zeros((2, 16)),
+        torch.zeros((16,), dtype=torch.uint8),
+        [],
+        [],
+        1,
+        False,
+        None,
+        None,
+        None,
+        None,
+        None,
+        False,
+        None,
+        False,
+        0,
+        13,
+        False,
+    )
+    assert op_events == {"bind": [ev], "run": [ev]}
+    assert _binding_ops._NO_PRE_PHASE2_EVENT_SLOT == 0
+    assert not hasattr(_binding_ops, "_scale_templates")

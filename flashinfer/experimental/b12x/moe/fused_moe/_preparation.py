@@ -1123,12 +1123,14 @@ def _dynamic_program_arguments(plan, caps) -> dict[str, object]:
         caps.weight_plan.csf_inline_scales
         and not csf_inline_scales
         and getattr(plan.decode_config, "csf_inline_phase2", False)
-        and quant_mode == "w4a8_mx"
         and prepared_w4a8
-        and caps.weight_plan.source_format == "fp4_e8m0_k32"
-        and plan.activation in ("silu", _impl.SITU)
         and (caps.weight_plan.trellis_bits or 0) == 0
-        and int(tile_m) in {16, 32, 64, 128}
+        and _impl._w4a8_asym_csf_phase2_core_eligible(
+            quant_mode=quant_mode,
+            source_format=caps.weight_plan.source_format,
+            activation=plan.activation,
+            tile_m=tile_m,
+        )
     ):
         if int(tile_m) in {64, 128} and not n64_repacked:
             exact_m = plan.routed_rows // plan.num_topk

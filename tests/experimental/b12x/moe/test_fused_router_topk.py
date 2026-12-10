@@ -446,6 +446,9 @@ def test_fused_router_topk_sass_prefetch_before_acqbulk_and_zero_spill() -> None
                 assert ldg_before_acq >= 8, (
                     f"Expected >=8 prefetched weight LDGs before ACQBULK, got {ldg_before_acq}"
                 )
+                assert "MEMBAR" in sass_out, (
+                    "Expected GPU-scope memory fence (MEMBAR) in SASS for cross-CTA arrival barriers"
+                )
     assert inspected >= 1, (
         "Expected at least one compiled kernel function in disk cache"
     )
@@ -573,3 +576,81 @@ def test_fused_router_topk_run_validates_optional_tensors_dtypes_and_alignment()
     runner_sk1(x, w, empty_partials, counter, tl, ti, tw, router_logits=rl)
     torch.cuda.synchronize(device)
     assert torch.isfinite(rl).all() and torch.isfinite(tw).all()
+
+
+@pytest.mark.parametrize("score_func", ["sigmoid", "sqrtsoftplus", "softmax"])
+def test_fused_router_topk_e192_4b_bias_align_and_exact_score_parity(
+    score_func: str,
+) -> None:
+    """E=192 (experts_per_lane=6 -> vec4_e=False) allows 4B-aligned FP32 bias and matches route_topk."""
+    require_b12x()
+    device = torch.device("cuda", torch.cuda.current_device())
+    if not fused_moe.supports_fused_router_topk(device, 8, 5120, 192, 6):
+        pytest.skip("SM120 required for fused router top-k")
+
+    rows, h, e, k = 8, 5120, 192, 6
+    gen = torch.Generator(device=device).manual_seed(3463)
+    x = (torch.randn((rows, h), device=device, generator=gen) * 0.25).bfloat16()
+    w = (torch.randn((e, h), device=device, generator=gen) * 0.05).bfloat16()
+    # Force 4B-aligned (non-16B-aligned) FP32 correction_bias slice for E=192 (vec4_e=False).
+    cb_raw = (
+        torch.randn((e + 1,), device=device, generator=gen, dtype=torch.float32) * 0.1
+    )
+    cb_4b = cb_raw[1:]
+    assert cb_4b.data_ptr() % 4 == 0 and cb_4b.data_ptr() % 16 != 0
+
+    runner = fused_moe.compile_fused_router_topk(
+        device.index,
+        h,
+        e,
+        k,
+        max_rows=8,
+        score_func=score_func,
+        renormalize=True,
+        has_correction_bias=True,
+        bias_dtype=torch.float32,
+        use_pdl=True,
+    )
+    load_programs(runner)
+
+    partials = torch.empty(
+        fused_moe.fused_router_topk_partials_shape(8, e, runner.split_k),
+        dtype=torch.float32,
+        device=device,
+    )
+    counter = torch.zeros(
+        fused_moe.fused_router_topk_counter_shape(e),
+        dtype=torch.int32,
+        device=device,
+    )
+    logits = torch.empty((rows, e), dtype=torch.float32, device=device)
+    tl = torch.empty((rows, k), dtype=torch.float32, device=device)
+    ids = torch.empty((rows, k), dtype=torch.int32, device=device)
+    rw = torch.empty((rows, k), dtype=torch.float32, device=device)
+
+    runner(
+        x,
+        w,
+        partials,
+        counter,
+        tl,
+        ids,
+        rw,
+        router_logits=logits,
+        correction_bias=cb_4b,
+        routed_scaling_factor=1.5,
+    )
+    torch.cuda.synchronize(device)
+
+    # Compare Top-K computed from the exact same router_logits produced by the kernel.
+    ref_tl, ref_ids, ref_rw = _run_reference_route(
+        logits,
+        k,
+        score_func=score_func,
+        renormalize=True,
+        correction_bias=cb_4b,
+        routed_scaling_factor=1.5,
+    )
+    assert torch.equal(ids, ref_ids)
+    torch.testing.assert_close(tl, ref_tl, atol=0.0, rtol=0.0)
+    torch.testing.assert_close(rw, ref_rw, atol=1e-6, rtol=1e-6)

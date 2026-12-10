@@ -21,7 +21,7 @@ single CUDA-graph-safe CuTe DSL launch:
    caller-owned ``arrive_counter`` (reset to 0 by the last CTA for CUDA-graph
    replay safety).
 3. The single last-arriving CTA reduces partials across all warps in parallel
-   (1 warp per token for ``M <= 8``), optionally writes ``router_logits``,
+   (1 warp per token for ``M <= 8``), writes ``router_logits``,
    computes bit-exact IEEE-754 descending-ID tie-broken Top-K (matching
    ``b12x.moe._shared.routing.route_topk``), and emits
    ``griddepcontrol_launch_dependents()`` directly into downstream MoE kernels.
@@ -39,7 +39,7 @@ from cutlass.cutlass_dsl import T, dsl_user_op
 
 from b12x._lib.compile_plan import attach_programs
 from b12x._lib.compiler import KernelCompileSpec, compile as b12x_compile, run_compiled
-from b12x._lib.intrinsics.math import fabs_f32, fmax_f32
+from b12x._lib.intrinsics.math import div_rn_f32, fabs_f32, fmax_f32
 from b12x._lib.intrinsics.memory import (
     get_ptr_as_int64,
     ld_global_cg_f32,
@@ -155,6 +155,22 @@ def _pdl_wait(*, loc=None, ip=None) -> None:
         None,
         [],
         "bar.warp.sync 0xffffffff;\n\tgriddepcontrol.wait;",
+        "~{memory}",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def _fence_acq_rel_gpu(*, loc=None, ip=None) -> None:
+    """GPU-scope release-acquire memory fence ordering cross-CTA global stores/loads."""
+    llvm.inline_asm(
+        None,
+        [],
+        "fence.acq_rel.gpu;",
         "~{memory}",
         has_side_effects=True,
         is_align_stack=False,
@@ -711,6 +727,7 @@ class FusedRouterTopKKernel:
                         total
                     )
                 elem = elem + Int32(self.warps * _LANES)
+            _fence_acq_rel_gpu()
             cute.arch.sync_threads()
             if tid == Int32(0):
                 final_addr = counter_base + Int64(self.n_blocks) * Int64(4)
@@ -745,6 +762,7 @@ class FusedRouterTopKKernel:
                 partials_gmem[split_partials_base + Int64(elem)] = total
                 elem = elem + Int32(self.warps * _LANES)
 
+            _fence_acq_rel_gpu()
             cute.arch.sync_threads()
             if tid == Int32(0):
                 tile_addr = counter_base + Int64(n_tile) * Int64(4)
@@ -758,6 +776,7 @@ class FusedRouterTopKKernel:
 
             # Level 1 winner (1 CTA per n_tile, 24 CTAs in parallel): coalesced reduce split_k -> router_logits.
             if is_last[0] != Int32(0):
+                _fence_acq_rel_gpu()
                 partials_base = Int64(partials_ptr.toint())
                 split_stride_elems = Int64(rows) * Int64(16)
                 elem = tid
@@ -780,6 +799,7 @@ class FusedRouterTopKKernel:
                             Int64(r_idx) * Int64(self.experts) + Int64(feat)
                         ] = acc_f
                     elem = elem + Int32(self.warps * _LANES)
+                _fence_acq_rel_gpu()
                 cute.arch.sync_threads()
                 if tid == Int32(0):
                     final_addr = counter_base + Int64(self.n_blocks) * Int64(4)
@@ -799,6 +819,7 @@ class FusedRouterTopKKernel:
             else is_last[0] == Int32(2)
         )
         if is_final:
+            _fence_acq_rel_gpu()
             logits_base = Int64(router_logits_ptr.toint())
             valid_rows = rows
             if cutlass.const_expr(self.has_valid_tokens):
@@ -862,22 +883,22 @@ class FusedRouterTopKKernel:
                                 row_max = fmax_f32(row_max, val)
                             logits_reg[ei] = val
 
-                    # Score function (fast hardware MUFU.EX2 matching Triton tl.sigmoid/tl.exp).
+                    # Score function matching routing.py (fastmath=False, log1p, div_rn_f32).
                     if cutlass.const_expr(self.score_func == "sigmoid"):
                         for ei in cutlass.range_constexpr(self.experts_per_lane):
                             v = logits_reg[ei]
-                            scores_reg[ei] = Float32(1.0) / (
-                                Float32(1.0) + cute.math.exp(-v, fastmath=True)
+                            scores_reg[ei] = div_rn_f32(
+                                Float32(1.0),
+                                Float32(1.0) + cute.math.exp(-v, fastmath=False),
                             )
                     elif cutlass.const_expr(self.score_func == "sqrtsoftplus"):
                         for ei in cutlass.range_constexpr(self.experts_per_lane):
                             v = logits_reg[ei]
-                            sp_val = fmax_f32(v, Float32(0.0)) + cute.math.log(
-                                Float32(1.0)
-                                + cute.math.exp(-fabs_f32(v), fastmath=True),
-                                fastmath=True,
+                            sp_val = fmax_f32(v, Float32(0.0)) + cute.math.log1p(
+                                cute.math.exp(-fabs_f32(v), fastmath=False),
+                                fastmath=False,
                             )
-                            scores_reg[ei] = cute.math.sqrt(sp_val, fastmath=True)
+                            scores_reg[ei] = cute.math.sqrt(sp_val, fastmath=False)
                     elif cutlass.const_expr(
                         self.has_correction_bias or self.has_image_bias
                     ):
@@ -897,18 +918,18 @@ class FusedRouterTopKKernel:
                             ev = Float32(0.0)
                             if e_idx < Int32(self.experts) and finite_max:
                                 ev = cute.math.exp(
-                                    logits_reg[ei] - safe_max, fastmath=True
+                                    logits_reg[ei] - safe_max, fastmath=False
                                 )
                             scores_reg[ei] = ev
                             exp_sum = exp_sum + ev
                         exp_sum = _warp_reduce_sum_f32(exp_sum)
-                        inv_exp_sum = (
-                            Float32(1.0) / exp_sum
-                            if (exp_sum > Float32(0.0))
-                            else Float32(0.0)
-                        )
+                        has_pos_sum = exp_sum > Float32(0.0)
                         for ei in cutlass.range_constexpr(self.experts_per_lane):
-                            scores_reg[ei] = scores_reg[ei] * inv_exp_sum
+                            scores_reg[ei] = (
+                                div_rn_f32(scores_reg[ei], exp_sum)
+                                if has_pos_sum
+                                else Float32(0.0)
+                            )
                     else:
                         for ei in cutlass.range_constexpr(self.experts_per_lane):
                             scores_reg[ei] = logits_reg[ei]
@@ -1040,7 +1061,7 @@ class FusedRouterTopKKernel:
                             and (self.top_k > 1 or self.score_func == "sigmoid")
                         ):
                             w_sum = _warp_reduce_sum_f32(w_val)
-                            w_val = w_val / (w_sum + Float32(1e-20))
+                            w_val = div_rn_f32(w_val, w_sum + Float32(1e-20))
                     elif cutlass.const_expr(self.renormalize):
                         ml = slot_logit if filled else Float32(-Float32.inf)
                         m_max = _warp_reduce_max_f32(ml)
@@ -1054,7 +1075,11 @@ class FusedRouterTopKKernel:
                             else Float32(0.0)
                         )
                         el_sum = _warp_reduce_sum_f32(el)
-                        w_val = el / el_sum if (el_sum > Float32(0.0)) else Float32(0.0)
+                        w_val = (
+                            div_rn_f32(el, el_sum)
+                            if (el_sum > Float32(0.0))
+                            else Float32(0.0)
+                        )
                     else:
                         w_val = slot_logit if filled else Float32(0.0)
 
@@ -1155,7 +1180,7 @@ def compile_fused_router_topk(
             kernel,
             *fake,
             current_cuda_stream(),
-            compile_spec=KernelCompileSpec.from_key("moe.fused_router_topk", 7, key),
+            compile_spec=KernelCompileSpec.from_key("moe.fused_router_topk", 8, key),
         )
 
     def _validate_tensor(
@@ -1255,7 +1280,7 @@ def compile_fused_router_topk(
             align=4,
             min_numel=rows * top_k,
         )
-        bias_align = 16 if (not bias_is_bf16 and (experts % 4 == 0)) else 4
+        bias_align = 16 if (not bias_is_bf16 and logits_align == 16) else 4
         if has_correction_bias:
             if correction_bias is None:
                 raise ValueError(

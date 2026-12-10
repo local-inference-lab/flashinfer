@@ -9,20 +9,22 @@ import torch
 
 from b12x.preparation.types import plan_from_handle, require_prepared
 
+_NO_PRE_PHASE2_EVENT_SLOT = 0
 _PRE_PHASE2_EVENTS: dict[int, torch.cuda.Event] = {}
 
 
 def register_pre_phase2_event(slot: int, event: torch.cuda.Event) -> None:
     """Register a CUDA event to wait on immediately before W4A8 Phase 2.
 
-    ``slot == 0`` is reserved as the "no event" sentinel by custom-op launch
-    boundaries and is rejected with :class:`ValueError`. Callers should pair
-    registrations with :func:`pop_pre_phase2_event`,
-    :func:`unregister_pre_phase2_event`, or :func:`pre_phase2_event_scope` so
-    aborted launches or exceptions do not pin CUDA events in the registry.
+    ``slot == 0`` (``_NO_PRE_PHASE2_EVENT_SLOT``) is reserved as the "no event"
+    sentinel by custom-op launch boundaries and is rejected with
+    :class:`ValueError`. Callers should pair registrations with
+    :func:`pop_pre_phase2_event`, :func:`unregister_pre_phase2_event`, or
+    :func:`pre_phase2_event_scope` so aborted launches or exceptions do not pin
+    CUDA events in the registry.
     """
     slot_id = int(slot)
-    if slot_id == 0:
+    if slot_id == _NO_PRE_PHASE2_EVENT_SLOT:
         raise ValueError("pre_phase2_event slot must be non-zero (0 is reserved)")
     _PRE_PHASE2_EVENTS[slot_id] = event
 
@@ -30,7 +32,7 @@ def register_pre_phase2_event(slot: int, event: torch.cuda.Event) -> None:
 def pop_pre_phase2_event(slot: int) -> torch.cuda.Event | None:
     """Consume and return the registered pre-Phase-2 CUDA event for ``slot`` (0 returns None)."""
     slot_id = int(slot)
-    if slot_id == 0:
+    if slot_id == _NO_PRE_PHASE2_EVENT_SLOT:
         return None
     return _PRE_PHASE2_EVENTS.pop(slot_id, None)
 
@@ -38,7 +40,7 @@ def pop_pre_phase2_event(slot: int) -> torch.cuda.Event | None:
 def unregister_pre_phase2_event(slot: int) -> torch.cuda.Event | None:
     """Remove and return any registered pre-Phase-2 CUDA event for ``slot``."""
     slot_id = int(slot)
-    if slot_id == 0:
+    if slot_id == _NO_PRE_PHASE2_EVENT_SLOT:
         return None
     return _PRE_PHASE2_EVENTS.pop(slot_id, None)
 
@@ -115,9 +117,6 @@ def scale_templates(experts):
     )
 
 
-_scale_templates = scale_templates
-
-
 def release_weight_views(experts):
     """Evict declaration views borrowing the prepared expert weight destinations."""
     from . import _impl
@@ -187,7 +186,7 @@ def release_scale_templates(experts, plan):
         release_weight_views(impl)
         if impl.nvfp4_csf is None or impl.w1_blockscale.is_meta:
             return
-        metadata = _scale_templates(impl)
+        metadata = scale_templates(impl)
         object.__setattr__(impl, "_csf_scale_templates", metadata)
         planes = tuple(layout.placeholder() for layout in metadata.planes)
         object.__setattr__(impl, "w1_blockscale", planes[0])
@@ -275,7 +274,7 @@ def scale_buffers(binding):
 
 
 def _scale_view(experts, buffers, decoder=None):
-    metadata = _scale_templates(experts)
+    metadata = scale_templates(experts)
     buffers = [
         buffers[0].view(metadata.planes[0].dtype),
         buffers[1].view(metadata.planes[1].dtype),
@@ -351,7 +350,7 @@ def _bind_scale_buffers(binding, buffers):
         asym_p2 or _impl._binding_supports_split_csf_sfb(binding)
     ):
         experts = binding.experts
-        metadata = _scale_templates(experts)
+        metadata = scale_templates(experts)
         active = metadata.active
         if (
             buffers[1].shape != active.shape
@@ -389,7 +388,7 @@ def _bind_scale_buffers(binding, buffers):
     experts = (
         binding.experts if hasattr(binding, "experts") else binding.state.experts._impl
     )
-    active = _scale_templates(experts).active
+    active = scale_templates(experts).active
     if (
         buffers[2].shape != active.shape
         or buffers[2].stride() != active.stride
@@ -439,7 +438,9 @@ def prepared_moe_out(
 ) -> None:
     state = require_prepared(plan_from_handle(plan_handle), "moe.decode", a.device)
     pre_phase2_event = (
-        pop_pre_phase2_event(pre_phase2_event_slot) if pre_phase2_event_slot else None
+        pop_pre_phase2_event(pre_phase2_event_slot)
+        if pre_phase2_event_slot != _NO_PRE_PHASE2_EVENT_SLOT
+        else None
     )
     scale_buffers = scale_storage or scale_inputs
     binding = state.bind(
@@ -463,7 +464,10 @@ def prepared_moe_out(
         _scale_buffers=scale_buffers,
         _weight_views_cache=_weight_views_cache(state, scale_buffers),
     )
-    state.run(_bind_scale_buffers(binding, scale_buffers))
+    state.run(
+        _bind_scale_buffers(binding, scale_buffers),
+        pre_phase2_event=pre_phase2_event,
+    )
 
 
 @prepared_moe_out.register_fake
@@ -995,7 +999,9 @@ def prepared_moe_mxfp8_out(
 ) -> None:
     state = require_prepared(plan_from_handle(plan_handle), "moe.decode", a.device)
     pre_phase2_event = (
-        pop_pre_phase2_event(pre_phase2_event_slot) if pre_phase2_event_slot else None
+        pop_pre_phase2_event(pre_phase2_event_slot)
+        if pre_phase2_event_slot != _NO_PRE_PHASE2_EVENT_SLOT
+        else None
     )
     scale_buffers = scale_storage or scale_inputs
     binding = state.bind(
@@ -1020,7 +1026,10 @@ def prepared_moe_mxfp8_out(
         _scale_buffers=scale_buffers,
         _weight_views_cache=_weight_views_cache(state, scale_buffers),
     )
-    state.run(_bind_scale_buffers(binding, scale_buffers))
+    state.run(
+        _bind_scale_buffers(binding, scale_buffers),
+        pre_phase2_event=pre_phase2_event,
+    )
 
 
 @prepared_moe_mxfp8_out.register_fake

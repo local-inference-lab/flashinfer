@@ -700,6 +700,7 @@ class TokenOuterBinding:
     image_correction_bias: torch.Tensor | None = None
     image_mask: torch.Tensor | None = None
     num_valid_tokens: torch.Tensor | None = None
+    pre_phase2_event: torch.cuda.Event | None = None
 
     def run(self, *, pre_phase2_event: torch.cuda.Event | None = None):
         s, v = self.state, self.views
@@ -803,8 +804,13 @@ class TokenOuterBinding:
             v["valid"],
             m * q.top_k,
         )
-        if pre_phase2_event is not None:
-            torch.cuda.current_stream(self.a.device).wait_event(pre_phase2_event)
+        resolved_pre_phase2_event = (
+            self.pre_phase2_event if pre_phase2_event is None else pre_phase2_event
+        )
+        if resolved_pre_phase2_event is not None:
+            torch.cuda.current_stream(self.a.device).wait_event(
+                resolved_pre_phase2_event
+            )
         gemms[1][(tasks, triton.cdiv(q.hidden, c.block_n), 1)](
             v["intermediate_q"],
             v["intermediate_sf"],
@@ -981,6 +987,7 @@ class State:
             output,
             views,
             scales_expanded=kwargs.get("scales_expanded", False),
+            pre_phase2_event=kwargs.get("pre_phase2_event"),
             **route_inputs,
         )
 

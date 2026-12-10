@@ -1443,16 +1443,17 @@ class TPMoEScratchPlan:
             and self.launch_plan is not None
             and not self.launch_plan.decode_config.csf_inline_scales
             and not _binding_uses_asym_csf_phase2(bound)
-            and not (
-                bound.share_csf_sfb
-                or _binding_supports_split_csf_sfb(bound, ignore_scales_expanded=True)
-            )
-            and experts.nvfp4_csf.plane2_programs is None
         ):
-            raise ValueError(
-                "skip_w1_csf_decode=True requires inline CSF, asymmetric Phase-2 CSF, "
-                "split CSF SFB, or prepared plane2_programs"
+            required_p2 = (
+                experts.nvfp4_csf.plane2_programs
+                if bound.route_expert_map is None
+                else experts.nvfp4_csf.mapped_plane2_programs
             )
+            if required_p2 is None:
+                raise ValueError(
+                    "skip_w1_csf_decode=True requires inline CSF, asymmetric Phase-2 CSF, "
+                    "or prepared plane2_programs"
+                )
         return bound
 
 
@@ -3411,6 +3412,31 @@ def moe_share_csf_sfb_enabled() -> bool:
     return True
 
 
+def _w4a8_asym_csf_phase2_core_eligible(
+    *,
+    quant_mode: str,
+    source_format: str | None,
+    activation: str,
+    tile_m: int | None,
+    hidden_size: int | None = None,
+    intermediate_size: int | None = None,
+) -> bool:
+    """Shared eligibility predicate for asymmetric W4A8 Phase-2 inline CSF."""
+    if (
+        quant_mode != "w4a8_mx"
+        or source_format != "fp4_e8m0_k32"
+        or activation not in ("silu", SITU)
+        or tile_m is None
+        or int(tile_m) not in {16, 32, 64, 128}
+    ):
+        return False
+    if hidden_size is not None and int(hidden_size) % 256 != 0:
+        return False
+    if intermediate_size is not None and int(intermediate_size) % 64 != 0:
+        return False
+    return True
+
+
 def _binding_uses_asym_csf_phase2(binding) -> bool:
     """Return True when a dynamic W4A8 binding uses Phase-2 inline CSF + external w1_blockscale."""
     if not hasattr(binding, "experts"):
@@ -3434,9 +3460,13 @@ def _binding_uses_asym_csf_phase2(binding) -> bool:
     quant_mode = _normalize_quant_mode(
         _normalize_quant_mode_for_source(binding.quant_mode, experts.source_format)
     )
-    if quant_mode != "w4a8_mx" or experts.source_format != "fp4_e8m0_k32":
-        return False
-    if experts.activation not in ("silu", SITU):
+    planned_tile_m = plan.execution.tile_m
+    if not _w4a8_asym_csf_phase2_core_eligible(
+        quant_mode=quant_mode,
+        source_format=experts.source_format,
+        activation=experts.activation,
+        tile_m=planned_tile_m,
+    ):
         return False
     prepared_payload = (
         None if experts.representation is None else experts.representation.value
@@ -3449,9 +3479,6 @@ def _binding_uses_asym_csf_phase2(binding) -> bool:
     if getattr(prepared_payload, "weight_layout", None) == "trellis_t256":
         return False
     w4a8_n64_repacked = bool(getattr(prepared_payload, "n64_repack", False))
-    planned_tile_m = plan.execution.tile_m
-    if planned_tile_m is None or int(planned_tile_m) not in {16, 32, 64, 128}:
-        return False
     if int(planned_tile_m) in {64, 128} and not w4a8_n64_repacked:
         logical_n = int(binding.n)
         dense_cand = _w4a8_dynamic_dense_candidate(

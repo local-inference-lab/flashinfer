@@ -357,6 +357,6 @@ def test_public_boundary_exports_fused_moe():
     from b12x.moe import fused_moe
     from b12x.moe.fused_moe import _binding_ops
 
-    assert fused_moe.scale_templates is _binding_ops._scale_templates
+    assert fused_moe.scale_templates is _binding_ops.scale_templates
     assert fused_moe.resolve_scale_buffers is _binding_ops._resolve_scale_buffers
     assert fused_moe.release_weight_views is _binding_ops.release_weight_views

@@ -703,16 +703,20 @@ def _csf_inline_eligible(query, config):
 
 def _csf_inline_phase2_eligible(query, config):
     """Asymmetric CSF: Phase 2 decodes compact CSF inline while Phase 1 reads external w1_blockscale."""
+    from ._impl import _w4a8_asym_csf_phase2_core_eligible
+
     if (
         not query.csf_inline_scales
         or config.backend != "dynamic"
         or config.csf_inline_scales
-        or query.quant_mode != "w4a8_mx"
-        or query.source_format != "fp4_e8m0_k32"
-        or query.hidden_size % 256 != 0
-        or query.intermediate_size % 64 != 0
-        or query.activation not in {"silu", "situ"}
-        or config.dynamic_tile_m not in {16, 32, 64, 128}
+        or not _w4a8_asym_csf_phase2_core_eligible(
+            quant_mode=query.quant_mode,
+            source_format=query.source_format,
+            activation=query.activation,
+            tile_m=config.dynamic_tile_m,
+            hidden_size=query.hidden_size,
+            intermediate_size=query.intermediate_size,
+        )
     ):
         return False
     tile = query.controls.get("dynamic_tile_mn")

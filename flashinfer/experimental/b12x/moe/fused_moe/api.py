@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import replace
 from typing import Any
 
@@ -395,9 +396,7 @@ def run(
     from ._token_outer import TokenOuterBinding
 
     if isinstance(binding, TokenOuterBinding):
-        if pre_phase2_event is not None:
-            torch.cuda.current_stream(binding.a.device).wait_event(pre_phase2_event)
-        return binding.run()
+        return binding.run(pre_phase2_event=pre_phase2_event)
     route_state = getattr(binding, "route_state", None)
     if route_state is not None:
         route_state.run(
@@ -432,17 +431,39 @@ def expand_scales(experts: PreparedExperts) -> bool:
     return True
 
 
-def expand_w1_scales(experts: PreparedExperts) -> bool:
+def expand_w1_scales(
+    experts: PreparedExperts,
+    plan: Plan | None = None,
+) -> bool:
     """Expand every expert's FC1 (w13) NVFP4-CSF scales into ``w1_blockscale`` only.
 
     Intended for asymmetric Phase-2 CSF execution (``csf_inline_phase2=True``),
     where Phase 2 decodes compact CSF inline and never touches ``w2_blockscale``
     or overwrites ``w1_blockscale``. A subsequent
     ``bind(..., skip_w1_csf_decode=True)`` reuses ``w1_blockscale`` directly.
+    Pass ``plan`` to reuse split-plane programs attached to a prepared MoE plan
+    (e.g., when CSF expansion uses a non-default tuned config).
     Returns False, doing nothing, for experts without NVFP4-CSF scales.
     """
     impl = experts._impl
     decoder = getattr(impl, "nvfp4_csf", None)
+    if plan is not None:
+        state = require_prepared(plan, "moe.decode", experts.device)
+        variants = getattr(state, "variants", None)
+        candidates = (
+            tuple(variants.values()) if isinstance(variants, Mapping) else (state,)
+        )
+        for candidate in candidates:
+            exec_impl = getattr(candidate, "execution_experts", None)
+            cand_decoder = (
+                getattr(exec_impl, "nvfp4_csf", None) if exec_impl is not None else None
+            )
+            if (
+                cand_decoder is not None
+                and getattr(cand_decoder, "plane1_programs", None) is not None
+            ):
+                decoder = cand_decoder
+                break
     if decoder is None:
         return False
     with torch.cuda.device(experts.device):
