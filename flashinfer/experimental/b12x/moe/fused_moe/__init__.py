@@ -173,6 +173,7 @@ META = OpMeta(
         "fused_router_topk_partials_shape",
         "fused_router_topk_split_k",
         "supports_fused_router_topk",
+        "plan_uses_split_materialized_dynamic",
     ),
     dtypes=("bf16", "fp16"),
     recipes=(
@@ -265,6 +266,7 @@ if TYPE_CHECKING:  # static analysis only; runtime resolution is lazy
         plan_fc2,
         plan_nvfp4_decode_tc_direct_pool,
         plan_nvfp4_prefill_direct_pool,
+        plan_uses_split_materialized_dynamic,
         plan_weights,
         prepare_weights,
         route_topk,
