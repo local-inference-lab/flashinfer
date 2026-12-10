@@ -143,9 +143,14 @@ def query_from_runtime(runtime, *, surface, call) -> PcieQuery:
         )
         gather_transport = call.get("gather_transport", "barrier")
         has_gate = bool(call.get("has_gate", call.get("gate") is not None))
+        rank_major_out = bool(call.get("rank_major_out", False))
         if has_gate and gather_transport not in ("barrier", "word_exchange"):
             raise ValueError(
                 "gated all_gather_heads requires barrier or word_exchange transport"
+            )
+        if rank_major_out and gather_transport != "barrier":
+            raise ValueError(
+                "rank_major_out all_gather_heads requires barrier transport"
             )
         metadata.update(
             dtype=str(value.dtype),
@@ -160,6 +165,8 @@ def query_from_runtime(runtime, *, surface, call) -> PcieQuery:
         )
         if has_gate:
             metadata["has_gate"] = True
+        if rank_major_out:
+            metadata["rank_major_out"] = True
         if gather_transport != "word_exchange":
             from ._dcp_a2a_cute import _gather_pull_enabled
 
@@ -240,11 +247,17 @@ def _compile_dcp_surface_context_key(query_payload, ordinal):
     if isinstance(surface, str) and surface.endswith("all_gather_heads"):
         call = dict(payload.get("call", ()))
         if call.get("gather_transport") != "word_exchange":
-            if "gather_pull" in call:
-                return (bool(call["gather_pull"]),)
             from . import _dcp_a2a_cute as cute
 
-            return (bool(cute._gather_pull_enabled(int(payload["world_size"]))),)
+            resolved_pull = (
+                bool(call["gather_pull"])
+                if "gather_pull" in call
+                else bool(cute._gather_pull_enabled(int(payload["world_size"])))
+            )
+            return (
+                resolved_pull,
+                int(cute._GATHER_PULL_MIN_BYTES if resolved_pull else 0),
+            )
     return ()
 
 
@@ -281,6 +294,7 @@ def compile_dcp_surface(query_payload, ordinal):
             }
         if surface.endswith("all_gather_heads"):
             has_gate = bool(call.get("has_gate", False))
+            rank_major_out = bool(call.get("rank_major_out", False))
             if call.get("gather_transport") == "word_exchange":
                 from ._word_exchange import compile_word_exchange
 
@@ -303,6 +317,7 @@ def compile_dcp_surface(query_payload, ordinal):
                     int(call["threads"]),
                     slot,
                     has_gate=has_gate,
+                    rank_major_out=rank_major_out,
                     gather_pull=call.get("gather_pull"),
                 )
                 for slot in (False, True)

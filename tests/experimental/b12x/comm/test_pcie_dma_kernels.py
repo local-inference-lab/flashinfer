@@ -142,3 +142,54 @@ def test_dequant_accum_rejects_mismatched_pointer_counts() -> None:
         dma_kernels.DmaKernels(ipc=None)._dequant_accum(
             "e4m3", 1, 2, [100] * 9, [200] * 8, 128
         )
+
+
+def test_dma_sm_copy_dispatches_aligned_and_falls_back_unaligned(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sm_calls: list[tuple[object, ...]] = []
+    ce_calls: list[tuple[int, int, int, int]] = []
+
+    class FakeIpc:
+        def cudaMemcpyAsync(self, dst: int, src: int, nbytes: int, stream: int) -> None:
+            ce_calls.append((dst, src, nbytes, stream))
+
+    monkeypatch.setattr(
+        dma_kernels, "_ptr", lambda _dtype, address, _align: int(address)
+    )
+    monkeypatch.setattr(dma_kernels, "current_cuda_stream", lambda: 77)
+
+    kernels = dma_kernels.DmaKernels(ipc=FakeIpc())
+    kernels.install(
+        dma_kernels.DmaLaunchers(
+            set_flag=object(),
+            wait_flag=object(),
+            add=(),
+            wait_add=(),
+            sm_copy=lambda *args: sm_calls.append(args),
+        )
+    )
+
+    # 16-byte aligned pointers & size dispatch to the SM copy launcher.
+    kernels.dma_sm_copy(0x1000, 0x2000, 65536)
+    assert len(sm_calls) == 1
+    assert sm_calls[0] == (0x1000, 0x2000, 4096, 16, 77)
+    assert not ce_calls
+
+    # Unaligned size or pointer falls back transparently to cudaMemcpyAsync.
+    kernels.dma_sm_copy(0x1000, 0x2000, 24)
+    kernels.dma_sm_copy(0x1008, 0x2000, 64)
+    assert ce_calls == [(0x1000, 0x2000, 24, 77), (0x1008, 0x2000, 64, 77)]
+
+    # Missing sm_copy launcher also falls back cleanly.
+    fallback = dma_kernels.DmaKernels(ipc=FakeIpc())
+    fallback.install(
+        dma_kernels.DmaLaunchers(
+            set_flag=object(),
+            wait_flag=object(),
+            add=(),
+            wait_add=(),
+        )
+    )
+    fallback.dma_sm_copy(0x3000, 0x4000, 128)
+    assert ce_calls[-1] == (0x3000, 0x4000, 128, 77)

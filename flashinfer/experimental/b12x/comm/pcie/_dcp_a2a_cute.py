@@ -29,10 +29,13 @@ from b12x._lib.utils.pointers import make_ptr
 
 from ._dcp_cute_common import (
     _FLAG_STRIDE,
+    _fence_acq_rel_sys,
+    _fence_acquire_sys,
     _load_acquire_sys_u32,
     _load_relaxed_sys_u32,
     _membar_sys,
     _store_relaxed_sys_u32,
+    _store_release_sys_u32,
     _threadfence_sys,
     block_pair_barrier,
 )
@@ -58,22 +61,11 @@ _GATHER_PULL_MIN_BYTES = 4096
 def _gather_pull_enabled(world_size: int) -> bool:
     """Select the pull data plane for the generic (non-TP2) head gather.
 
-    On asymmetric host-bridge PCIe fabrics where SM-issued peer reads outperform
-    staggered posted peer writes, pull stages each rank's local segment into its
-    own staging slot, crosses the per-CTA barrier, and reads every peer's
-    staging slot directly.
-    ``B12X_PCIE_DCP_GATHER_PULL``: ``auto`` / ``0`` (default: staggered push),
-    ``1`` (pull at every world, world 2 included; small payloads stay push).
+    On asymmetric host-bridge PCIe fabrics (TP3 NODE topology), SM-issued peer
+    reads outperform staggered posted peer writes for payloads >= 4 KiB per rank;
+    smaller payloads remain on the lower-latency push plane.
     """
-    raw = os.environ.get("B12X_PCIE_DCP_GATHER_PULL")
-    if raw is None or not raw.strip():
-        return False
-    mode = raw.strip().lower()
-    if mode in ("auto", "0", "off", "push", "false"):
-        return False
-    if mode in ("1", "on", "pull", "true"):
-        return True
-    raise ValueError(f"unrecognized B12X_PCIE_DCP_GATHER_PULL value: {raw!r}")
+    return int(world_size) == 3
 
 
 _MAX_BLOCKS = 64
@@ -95,7 +87,7 @@ _PREPARED_KIMI_TOPK_LAUNCHERS: set[int] = set()
 @cute.jit
 def _copy_16b(source: cute.Pointer, destination: cute.Pointer) -> None:
     values = ld_global_v4_u32(source.toint())
-    st_global_v4_u32(destination.toint(), *values)
+    st_relaxed_sys_global_v4_u32(destination.toint(), *values)
 
 
 @dsl_user_op
@@ -123,13 +115,13 @@ def _subset_pair_barrier(
     peers: tuple[int, ...],
     max_blocks: int,
 ) -> None:
-    """Per-block double-buffered barrier over a fixed rank subset (single-leader fence + acquire)."""
+    """Per-block double-buffered barrier over a fixed rank subset (all-warp release + acquire)."""
+    _fence_acq_rel_sys()
     cute.arch.sync_threads()
     tidx, _, _ = cute.arch.thread_idx()
     bidx, _, _ = cute.arch.block_idx()
     remote_peers = tuple(p for p in peers if p != rank)
     if Int32(tidx) == Int32(0):
-        _threadfence_sys()
         for i in cutlass.range_constexpr(len(remote_peers)):
             peer = remote_peers[i]
             self_index = Int64(bidx) * Int64(_MAX_RANKS) + Int64(peer)
@@ -142,7 +134,7 @@ def _subset_pair_barrier(
                 * Int64(_MAX_RANKS * _FLAG_STRIDE)
             )
             peer_index = common_index + Int64(rank * _FLAG_STRIDE)
-            _store_relaxed_sys_u32(signals[peer] + peer_index, value)
+            _store_release_sys_u32(signals[peer] + peer_index, value)
         for i in cutlass.range_constexpr(len(remote_peers)):
             peer = remote_peers[i]
             self_index = Int64(bidx) * Int64(_MAX_RANKS) + Int64(peer)
@@ -157,6 +149,7 @@ def _subset_pair_barrier(
             while observed != value:
                 observed = _load_acquire_sys_u32(self_signal + mine_index)
     cute.arch.sync_threads()
+    _fence_acquire_sys()
 
 
 @cute.jit
@@ -164,12 +157,12 @@ def _pair_signal_arrive(
     signals, self_signal: cute.Pointer, rank: int, partner: int, max_blocks: int
 ) -> Uint32:
     """Post per-block arrival to one cross-switch partner without waiting yet."""
+    _fence_acq_rel_sys()
     cute.arch.sync_threads()
     tidx, _, _ = cute.arch.thread_idx()
     bidx, _, _ = cute.arch.block_idx()
     value = Uint32(0)
     if Int32(tidx) == Int32(0):
-        _threadfence_sys()
         self_index = Int64(bidx) * Int64(_MAX_RANKS) + Int64(partner)
         self_ptr = self_signal + self_index
         value = Uint32(cute.arch.load(self_ptr, Uint32)) + Uint32(1)
@@ -179,7 +172,7 @@ def _pair_signal_arrive(
             (slot * Int64(max_blocks) + Int64(bidx)) * Int64(_MAX_RANKS * _FLAG_STRIDE)
         )
         peer_index = common_index + Int64(rank * _FLAG_STRIDE)
-        _store_relaxed_sys_u32(signals[partner] + peer_index, value)
+        _store_release_sys_u32(signals[partner] + peer_index, value)
     return value
 
 
@@ -200,6 +193,7 @@ def _pair_signal_wait(
         while observed != value:
             observed = _load_acquire_sys_u32(self_signal + mine_index)
     cute.arch.sync_threads()
+    _fence_acquire_sys()
 
 
 @dsl_user_op
@@ -280,8 +274,11 @@ def _copy_16b_addr(source: Int64, destination: Int64) -> None:
     first and issuing one copy keeps a single load in flight per thread; cloning
     the copy once per peer inside a constexpr chain makes a warp that straddles
     two source ranks issue its loads in two serialised batches.
+
+    Uses system-scope ``ld.relaxed.sys.global.v4.u32`` so peer-written/remote
+    PCIe staging reads cannot observe stale SM120 L1 lines.
     """
-    values = ld_global_v4_u32(source)
+    values = ld_relaxed_sys_global_v4_u32(source)
     st_global_v4_u32(destination, *values)
 
 
@@ -1400,7 +1397,7 @@ class _LseReduceScatterLaunch(_DCPA2ABase):
                 row += warp_stride
             if cutlass.const_expr(self._pairwise):
                 # Fence every writer before any CTA targets the next XOR peer.
-                _threadfence_sys()
+                _fence_acq_rel_sys()
                 cute.arch.cluster_arrive()
                 cute.arch.cluster_wait()
 
@@ -1411,11 +1408,6 @@ class _LseReduceScatterLaunch(_DCPA2ABase):
             world_size=self._world_size,
             max_blocks=_MAX_BLOCKS,
         )
-        if cutlass.const_expr(self._world_size in (2, 4, 8)):
-            # Acquire the peer's pushed partials before reading them locally.
-            if Int32(tidx) == Int32(0):
-                _membar_sys()
-            cute.arch.sync_threads()
 
         row = warp_first
         while row < rows:
@@ -1572,9 +1564,11 @@ class _AllGatherHeadsLaunch(_DCPA2ABase):
         threads: int,
         device_slot_selection: bool,
         has_gate: bool = False,
+        rank_major_out: bool = False,
     ) -> None:
         super().__init__(world_size, rank, threads, device_slot_selection)
         self._has_gate = bool(has_gate)
+        self._rank_major_out = bool(rank_major_out)
 
     @cute.jit
     def __call__(
@@ -1908,78 +1902,19 @@ class _AllGatherHeadsLaunch(_DCPA2ABase):
                     tidx,
                 )
         else:
-            local_tiles = batch * tiles_per_rank
-            # Every rank pushes its segments into each peer's staging in staggered
-            # 1-to-1 peer order and reads only its own staging after the per-block
-            # barrier. Iterating over local_tiles keeps every warp active (avoiding
-            # (world_size - 1) / world_size skipped non-local tiles) while preserving
-            # exact CTA-to-CTA ownership across block_pair_barrier.
-            own_stage = self._staging_words(staging[self._rank])
-            peers = Int64(self._world_size - 1)
-
-            tile = warp_first
-            while tile < local_tiles:
-                batch_index = tile // tiles_per_rank
-                pack = (tile - batch_index * tiles_per_rank) * Int32(32) + lane
-                if pack < local_packs:
-                    source_pack = Int64(batch_index) * Int64(local_packs) + Int64(pack)
-                    values = ld_global_v4_u32(
-                        (local_input + source_pack * Int64(4)).toint()
-                    )
-                    own_output_pack = (
-                        Int64(batch_index) * Int64(self._world_size) + Int64(self._rank)
-                    ) * Int64(local_packs) + Int64(pack)
-                    st_global_v4_u32(
-                        (output + own_output_pack * Int64(4)).toint(), *values
-                    )
-                    for peer_offset in cutlass.range_constexpr(1, self._world_size):
-                        peer = (self._rank + peer_offset) % self._world_size
-                        staged_pack = (
-                            Int64(batch_index) * peers
-                            + Int64(self._rank if self._rank < peer else self._rank - 1)
-                        ) * Int64(local_packs) + Int64(pack)
-                        st_global_v4_u32(
-                            (
-                                self._staging_words(staging[peer])
-                                + staged_pack * Int64(4)
-                            ).toint(),
-                            *values,
-                        )
-                tile += warp_stride
-
-            block_pair_barrier(
+            self._gather_push_generic(
+                local_input,
+                output,
+                staging,
                 signals,
-                self_signal=signals[self._rank],
-                rank=self._rank,
-                world_size=self._world_size,
-                max_blocks=_MAX_BLOCKS,
+                batch,
+                local_packs,
+                tiles_per_rank,
+                lane,
+                warp_first,
+                warp_stride,
+                tidx,
             )
-            # Acquire the peers' pushed segments before reading them locally.
-            if Int32(tidx) == Int32(0):
-                _membar_sys()
-            cute.arch.sync_threads()
-
-            tile = warp_first
-            while tile < local_tiles:
-                batch_index = tile // tiles_per_rank
-                pack = (tile - batch_index * tiles_per_rank) * Int32(32) + lane
-                if pack < local_packs:
-                    for peer_offset in cutlass.range_constexpr(1, self._world_size):
-                        source = (self._rank + peer_offset) % self._world_size
-                        staged_pack = (
-                            Int64(batch_index) * peers
-                            + Int64(source if source < self._rank else source - 1)
-                        ) * Int64(local_packs) + Int64(pack)
-                        output_pack = (
-                            Int64(batch_index) * Int64(self._world_size) + Int64(source)
-                        ) * Int64(local_packs) + Int64(pack)
-                        values = ld_global_cg_v4_u32(
-                            (own_stage + staged_pack * Int64(4)).toint()
-                        )
-                        st_global_v4_u32(
-                            (output + output_pack * Int64(4)).toint(), *values
-                        )
-                tile += warp_stride
 
         if cutlass.const_expr(self._device_slot_selection):
             cute.arch.sync_threads()
@@ -2013,13 +1948,18 @@ class _AllGatherHeadsLaunch(_DCPA2ABase):
             pack = (tile - batch_index * tiles_per_rank) * Int32(32) + lane
             if pack < local_packs:
                 source_pack = Int64(batch_index) * Int64(local_packs) + Int64(pack)
-                output_pack = (
-                    Int64(batch_index) * Int64(2) + Int64(self._rank)
-                ) * Int64(local_packs) + Int64(pack)
+                if cutlass.const_expr(self._rank_major_out):
+                    output_pack = (
+                        Int64(self._rank) * Int64(batch) + Int64(batch_index)
+                    ) * Int64(local_packs) + Int64(pack)
+                else:
+                    output_pack = (
+                        Int64(batch_index) * Int64(2) + Int64(self._rank)
+                    ) * Int64(local_packs) + Int64(pack)
                 values = ld_global_v4_u32(
                     (local_input + source_pack * Int64(4)).toint()
                 )
-                st_global_v4_u32(
+                st_relaxed_sys_global_v4_u32(
                     (
                         self._staging_words(staging[1 - self._rank])
                         + source_pack * Int64(4)
@@ -2035,21 +1975,28 @@ class _AllGatherHeadsLaunch(_DCPA2ABase):
             world_size=self._world_size,
             max_blocks=_MAX_BLOCKS,
         )
-        if Int32(tidx) == Int32(0):
-            _membar_sys()
-        cute.arch.sync_threads()
         tile = warp_first
         while tile < tiles:
             batch_index = tile // tiles_per_rank
             pack = (tile - batch_index * tiles_per_rank) * Int32(32) + lane
             if pack < local_packs:
                 source_pack = Int64(batch_index) * Int64(local_packs) + Int64(pack)
-                output_pack = (
-                    Int64(batch_index) * Int64(2) + Int64(1 - self._rank)
-                ) * Int64(local_packs) + Int64(pack)
-                _copy_16b(
-                    self._staging_words(staging[self._rank]) + source_pack * Int64(4),
-                    output + output_pack * Int64(4),
+                if cutlass.const_expr(self._rank_major_out):
+                    output_pack = (
+                        Int64(1 - self._rank) * Int64(batch) + Int64(batch_index)
+                    ) * Int64(local_packs) + Int64(pack)
+                else:
+                    output_pack = (
+                        Int64(batch_index) * Int64(2) + Int64(1 - self._rank)
+                    ) * Int64(local_packs) + Int64(pack)
+                _copy_16b_addr(
+                    Int64(
+                        (
+                            self._staging_words(staging[self._rank])
+                            + source_pack * Int64(4)
+                        ).toint()
+                    ),
+                    Int64((output + output_pack * Int64(4)).toint()),
                 )
             tile += warp_stride
 
@@ -2082,9 +2029,14 @@ class _AllGatherHeadsLaunch(_DCPA2ABase):
             pack = (tile - batch_index * tiles_per_rank) * Int32(32) + lane
             if pack < local_packs:
                 source_pack = Int64(batch_index) * Int64(local_packs) + Int64(pack)
-                output_pack = (
-                    Int64(batch_index) * Int64(self._world_size) + Int64(self._rank)
-                ) * Int64(local_packs) + Int64(pack)
+                if cutlass.const_expr(self._rank_major_out):
+                    output_pack = (
+                        Int64(self._rank) * Int64(batch) + Int64(batch_index)
+                    ) * Int64(local_packs) + Int64(pack)
+                else:
+                    output_pack = (
+                        Int64(batch_index) * Int64(self._world_size) + Int64(self._rank)
+                    ) * Int64(local_packs) + Int64(pack)
                 values = ld_global_v4_u32(
                     (local_input + source_pack * Int64(4)).toint()
                 )
@@ -2101,9 +2053,6 @@ class _AllGatherHeadsLaunch(_DCPA2ABase):
             world_size=self._world_size,
             max_blocks=_MAX_BLOCKS,
         )
-        if Int32(tidx) == Int32(0):
-            _membar_sys()
-        cute.arch.sync_threads()
 
         tile = warp_first
         while tile < tiles:
@@ -2126,9 +2075,14 @@ class _AllGatherHeadsLaunch(_DCPA2ABase):
                     )
                 for peer_index in cutlass.range_constexpr(1, self._world_size):
                     peer = (self._rank + peer_index) % self._world_size
-                    output_pack = (
-                        Int64(batch_index) * Int64(self._world_size) + Int64(peer)
-                    ) * Int64(local_packs) + Int64(pack)
+                    if cutlass.const_expr(self._rank_major_out):
+                        output_pack = (
+                            Int64(peer) * Int64(batch) + Int64(batch_index)
+                        ) * Int64(local_packs) + Int64(pack)
+                    else:
+                        output_pack = (
+                            Int64(batch_index) * Int64(self._world_size) + Int64(peer)
+                        ) * Int64(local_packs) + Int64(pack)
                     st_global_v4_u32(
                         (output + output_pack * Int64(4)).toint(),
                         *fetched[peer_index - 1],
@@ -2151,6 +2105,11 @@ class _AllGatherHeadsLaunch(_DCPA2ABase):
         tidx,
     ):
         local_tiles = batch * tiles_per_rank
+        # Every rank pushes its segments into each peer's staging in staggered
+        # 1-to-1 peer order and reads only its own staging after the per-block
+        # barrier. Iterating over local_tiles keeps every warp active (avoiding
+        # (world_size - 1) / world_size skipped non-local tiles) while preserving
+        # exact CTA-to-CTA ownership across block_pair_barrier.
         own_stage = self._staging_words(staging[self._rank])
         peers = Int64(self._world_size - 1)
 
@@ -2163,9 +2122,14 @@ class _AllGatherHeadsLaunch(_DCPA2ABase):
                 values = ld_global_v4_u32(
                     (local_input + source_pack * Int64(4)).toint()
                 )
-                own_output_pack = (
-                    Int64(batch_index) * Int64(self._world_size) + Int64(self._rank)
-                ) * Int64(local_packs) + Int64(pack)
+                if cutlass.const_expr(self._rank_major_out):
+                    own_output_pack = (
+                        Int64(self._rank) * Int64(batch) + Int64(batch_index)
+                    ) * Int64(local_packs) + Int64(pack)
+                else:
+                    own_output_pack = (
+                        Int64(batch_index) * Int64(self._world_size) + Int64(self._rank)
+                    ) * Int64(local_packs) + Int64(pack)
                 st_global_v4_u32((output + own_output_pack * Int64(4)).toint(), *values)
                 for peer_offset in cutlass.range_constexpr(1, self._world_size):
                     peer = (self._rank + peer_offset) % self._world_size
@@ -2188,10 +2152,6 @@ class _AllGatherHeadsLaunch(_DCPA2ABase):
             world_size=self._world_size,
             max_blocks=_MAX_BLOCKS,
         )
-        # Acquire the peers' pushed segments before reading them locally.
-        if Int32(tidx) == Int32(0):
-            _membar_sys()
-        cute.arch.sync_threads()
 
         tile = warp_first
         while tile < local_tiles:
@@ -2204,9 +2164,14 @@ class _AllGatherHeadsLaunch(_DCPA2ABase):
                         Int64(batch_index) * peers
                         + Int64(source if source < self._rank else source - 1)
                     ) * Int64(local_packs) + Int64(pack)
-                    output_pack = (
-                        Int64(batch_index) * Int64(self._world_size) + Int64(source)
-                    ) * Int64(local_packs) + Int64(pack)
+                    if cutlass.const_expr(self._rank_major_out):
+                        output_pack = (
+                            Int64(source) * Int64(batch) + Int64(batch_index)
+                        ) * Int64(local_packs) + Int64(pack)
+                    else:
+                        output_pack = (
+                            Int64(batch_index) * Int64(self._world_size) + Int64(source)
+                        ) * Int64(local_packs) + Int64(pack)
                     values = ld_global_cg_v4_u32(
                         (own_stage + staged_pack * Int64(4)).toint()
                     )
@@ -2526,8 +2491,8 @@ class _AllGatherPairLaunch(_DCPA2ABase):
                     destinations += (
                         Int64((output_first + output_pack * Int64(4)).toint()),
                     )
-                words0 = ld_global_v4_u32(addresses[0])
-                words1 = ld_global_v4_u32(addresses[1])
+                words0 = ld_relaxed_sys_global_v4_u32(addresses[0])
+                words1 = ld_relaxed_sys_global_v4_u32(addresses[1])
                 st_global_v4_u32(destinations[0], *words0)
                 st_global_v4_u32(destinations[1], *words1)
                 linear += Int32(2) * Int32(self._threads)
@@ -2624,8 +2589,8 @@ class _AllGatherPairLaunch(_DCPA2ABase):
                         destinations += (
                             Int64((output_second + output_pack * Int64(4)).toint()),
                         )
-                    words0 = ld_global_v4_u32(addresses[0])
-                    words1 = ld_global_v4_u32(addresses[1])
+                    words0 = ld_relaxed_sys_global_v4_u32(addresses[0])
+                    words1 = ld_relaxed_sys_global_v4_u32(addresses[1])
                     st_global_v4_u32(destinations[0], *words0)
                     st_global_v4_u32(destinations[1], *words1)
                     linear += Int32(2) * Int32(self._threads)
@@ -2722,7 +2687,9 @@ class _AllGatherPairLaunch(_DCPA2ABase):
                                 source_words + (source_base + Int64(pack)) * Int64(4)
                             ).toint()
                         )
-                word0, word1, word2, word3 = ld_global_v4_u32(source_address)
+                word0, word1, word2, word3 = ld_relaxed_sys_global_v4_u32(
+                    source_address
+                )
                 # router_pack counts packs in rank-major order, so multiplying
                 # it by four yields the first global expert index in the pack
                 # for every supported world size.
@@ -3149,7 +3116,7 @@ def _get_compiled_lse_reduce_scatter(
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
             "comm.pcie.dcp_a2a.lse_reduce_scatter",
-            42,
+            45,
             cache_key,
             labels=(
                 "world_size",
@@ -3215,17 +3182,27 @@ def _get_compiled_lse_reduce_scatter(
     return attach_programs(run, raw)
 
 
+DCP_GATHER_PULL_SUPPORTS_RANK_MAJOR_OUT = True
+
+
 def _gather_launcher_key(
     world_size: int,
     rank: int,
     threads: int,
     device_slot_selection: bool,
     has_gate: bool = False,
+    rank_major_out: bool = False,
     gather_pull: bool | None = None,
+    pull_min_bytes: int | None = None,
 ) -> tuple[object, ...]:
     """Return the cache key for an all-gather-heads launcher."""
     resolved_pull = (
         _gather_pull_enabled(world_size) if gather_pull is None else bool(gather_pull)
+    )
+    resolved_min = (
+        _GATHER_PULL_MIN_BYTES
+        if pull_min_bytes is None
+        else max(0, int(pull_min_bytes))
     )
     return (
         int(world_size),
@@ -3234,7 +3211,8 @@ def _gather_launcher_key(
         bool(device_slot_selection),
         bool(has_gate),
         bool(resolved_pull),
-        int(_GATHER_PULL_MIN_BYTES if resolved_pull else 0),
+        int(resolved_min if resolved_pull else 0),
+        bool(rank_major_out),
     )
 
 
@@ -3244,7 +3222,9 @@ def is_all_gather_heads_prepared(
     threads: int,
     device_slot_selection: bool,
     has_gate: bool = False,
+    rank_major_out: bool = False,
     gather_pull: bool | None = None,
+    pull_min_bytes: int | None = None,
 ) -> bool:
     return (
         _gather_launcher_key(
@@ -3253,7 +3233,9 @@ def is_all_gather_heads_prepared(
             threads,
             device_slot_selection,
             has_gate=has_gate,
+            rank_major_out=rank_major_out,
             gather_pull=gather_pull,
+            pull_min_bytes=pull_min_bytes,
         )
         in _PREPARED_GATHER_LAUNCHERS
     )
@@ -3265,12 +3247,19 @@ def _gather_pull_context_key(
     threads: int,
     device_slot_selection: bool,
     has_gate: bool = False,
+    rank_major_out: bool = False,
     gather_pull: bool | None = None,
+    pull_min_bytes: int | None = None,
 ) -> tuple[bool, int]:
     resolved_pull = (
         _gather_pull_enabled(world_size) if gather_pull is None else bool(gather_pull)
     )
-    return (bool(resolved_pull), int(_GATHER_PULL_MIN_BYTES if resolved_pull else 0))
+    resolved_min = (
+        _GATHER_PULL_MIN_BYTES
+        if pull_min_bytes is None
+        else max(0, int(pull_min_bytes))
+    )
+    return (bool(resolved_pull), int(resolved_min if resolved_pull else 0))
 
 
 @program_cache(context_key=_gather_pull_context_key)
@@ -3280,23 +3269,32 @@ def _get_compiled_all_gather_heads(
     threads: int,
     device_slot_selection: bool,
     has_gate: bool = False,
+    rank_major_out: bool = False,
     gather_pull: bool | None = None,
+    pull_min_bytes: int | None = None,
 ) -> Callable:
     """Compile and retain one all-gather-heads launcher specialization."""
     has_gate = bool(has_gate)
+    rank_major_out = bool(rank_major_out)
     launch = _AllGatherHeadsLaunch(
         world_size,
         rank,
         threads,
         device_slot_selection,
         has_gate=has_gate,
+        rank_major_out=rank_major_out,
     )
     resolved_pull = (
         _gather_pull_enabled(world_size) if gather_pull is None else bool(gather_pull)
     )
-    pull_min_bytes = _GATHER_PULL_MIN_BYTES if resolved_pull else 0
+    resolved_min = (
+        _GATHER_PULL_MIN_BYTES
+        if pull_min_bytes is None
+        else max(0, int(pull_min_bytes))
+    )
+    resolved_min_bytes = resolved_min if resolved_pull else 0
     launch._gather_pull = resolved_pull
-    launch._pull_min_packs = (pull_min_bytes + 15) // 16
+    launch._pull_min_packs = (resolved_min_bytes + 15) // 16
     key = (
         int(world_size),
         int(rank),
@@ -3304,7 +3302,8 @@ def _get_compiled_all_gather_heads(
         bool(device_slot_selection),
         has_gate,
         bool(resolved_pull),
-        int(pull_min_bytes),
+        int(resolved_min_bytes),
+        rank_major_out,
     )
     raise_if_kernel_resolution_frozen("cute.compile", target=launch, cache_key=key)
     p_u32 = _u32_ptr(16, align=4)
@@ -3324,7 +3323,7 @@ def _get_compiled_all_gather_heads(
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
             "comm.pcie.dcp_a2a.all_gather_heads",
-            18,
+            21,
             key,
             labels=(
                 "world_size",
@@ -3334,6 +3333,7 @@ def _get_compiled_all_gather_heads(
                 "has_gate",
                 "gather_pull",
                 "pull_min_bytes",
+                "rank_major_out",
             ),
         ),
     )
@@ -3488,7 +3488,7 @@ def _get_compiled_all_gather_pair(
                 if kimi_topk
                 else "comm.pcie.dcp_a2a.all_gather_pair"
             ),
-            2,
+            5,
             key,
             labels=(
                 "world_size",
@@ -3689,9 +3689,11 @@ def all_gather_heads(
     blocks: int,
     launcher: Callable | None = None,
     gate_ptr: int | None = None,
+    rank_major_out: bool = False,
 ) -> None:
     slot_delta_256b = _slot_delta_256b(slot_delta_bytes)
     has_gate = gate_ptr is not None
+    rank_major_out = bool(rank_major_out)
     if launcher is None:
         launcher = _get_compiled_all_gather_heads(
             world_size,
@@ -3699,6 +3701,7 @@ def all_gather_heads(
             threads,
             device_slot_selection,
             has_gate=has_gate,
+            rank_major_out=rank_major_out,
         )
         if not device_slot_selection:
             _get_compiled_all_gather_heads(
@@ -3707,6 +3710,7 @@ def all_gather_heads(
                 threads,
                 True,
                 has_gate=has_gate,
+                rank_major_out=rank_major_out,
             )
     gate_kwargs = {"gate_ptr": gate_ptr} if gate_ptr is not None else {}
     launcher(
@@ -3836,6 +3840,7 @@ def kimi_topk16(
 
 
 __all__ = [
+    "DCP_GATHER_PULL_SUPPORTS_RANK_MAJOR_OUT",
     "all_gather_heads",
     "all_gather_pair",
     "all_gather_pair_kimi_topk",

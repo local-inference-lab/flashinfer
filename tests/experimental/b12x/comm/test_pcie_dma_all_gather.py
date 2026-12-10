@@ -228,6 +228,9 @@ class _RecordedDmaKernels:
     def dma_copy(self, dst: int, src: int, nbytes: int) -> None:
         self._ops.append(("copy", self._current_stream().name, dst, src, nbytes))
 
+    def dma_sm_copy(self, dst: int, src: int, nbytes: int) -> None:
+        self._ops.append(("sm_copy", self._current_stream().name, dst, src, nbytes))
+
     def dma_set_flag(self, flag_ptr: int, counter_ptr: int) -> None:
         self._ops.append(
             ("set_flag", self._current_stream().name, flag_ptr, counter_ptr)
@@ -326,6 +329,8 @@ def test_all_gather_direct_forward_cpu_dag_and_simulation(
         ch.min_bytes = 0
         ch._pieces_override = pieces_override
         ch._a2a_chunks_override = 0
+        ch._use_ag_1hop = False
+        ch._use_memop_sync = False
         ch._closed = False
         ch._capture_context_depth = 0
         ch._flags_base = list(flags_base)
@@ -410,12 +415,14 @@ def test_all_gather_direct_forward_cpu_dag_and_simulation(
             assert ("wait_event", "flag", "input_ready") in log[:5]
             assert ("wait_event", "local", "input_ready") in log[:5]
 
-            # 2. Main stream never issues any dma_copy; local self-copy runs on local.
-            assert not any(ev[0] == "copy" and ev[1] == "main" for ev in log)
-            local_copies = [ev for ev in log if ev[0] == "copy" and ev[1] == "local"]
+            # 2. Main stream never issues any copy; local copies use SM copy on local.
+            assert not any(
+                ev[0] in ("copy", "sm_copy") and ev[1] == "main" for ev in log
+            )
+            local_copies = [ev for ev in log if ev[0] == "sm_copy" and ev[1] == "local"]
             assert len(local_copies) == 1 + ag_steps * pieces_override
             assert local_copies[0] == (
-                "copy",
+                "sm_copy",
                 "local",
                 out_lo + r * shard_bytes,
                 in_lo,
@@ -443,7 +450,7 @@ def test_all_gather_direct_forward_cpu_dag_and_simulation(
                     assert ev[1] == "main"
                     assert log[idx - 1][0] == "wait_flag" and log[idx - 1][1] == "main"
                     assert log[idx + 1] == ("wait_event", "local", ev[2])
-                    assert log[idx + 2][0] == "copy" and log[idx + 2][1] == "local"
+                    assert log[idx + 2][0] == "sm_copy" and log[idx + 2][1] == "local"
 
             # 5. Main joins copy, flag, and local streams strictly before trailing done handshake.
             done_flag_idx = len(log) - 2
@@ -465,7 +472,7 @@ def test_all_gather_direct_forward_cpu_dag_and_simulation(
         for r in range(world_size):
             # Local self-copy (independent of ring hops).
             local_copies = [
-                ev for ev in per_rank_log[r] if ev[0] == "copy" and ev[1] == "local"
+                ev for ev in per_rank_log[r] if ev[0] == "sm_copy" and ev[1] == "local"
             ]
             _, _, dst, src, nbytes = local_copies[0]
             ctypes.memmove(dst, src, nbytes)
@@ -503,7 +510,7 @@ def test_all_gather_direct_forward_cpu_dag_and_simulation(
         # Run deferred decoupled local_stream D2D copies before trailing done handshake.
         for r in range(world_size):
             local_copies = [
-                ev for ev in per_rank_log[r] if ev[0] == "copy" and ev[1] == "local"
+                ev for ev in per_rank_log[r] if ev[0] == "sm_copy" and ev[1] == "local"
             ]
             for _, _, dst, src, nbytes in local_copies[1:]:
                 ctypes.memmove(dst, src, nbytes)
@@ -515,6 +522,217 @@ def test_all_gather_direct_forward_cpu_dag_and_simulation(
         for r in range(world_size):
             _, _, fptr, cptr = per_rank_log[r][-1]
             _run_u32_wait(fptr, cptr)
+
+        expected = torch.stack(inputs, dim=0)
+        for r in range(world_size):
+            _assert_gather_equal(outputs[r], expected)
+
+    for ch in channels:
+        assert torch.equal(ch._send_counters, ch._wait_counters)
+        assert int(ch._send_counters.max().item()) == 3
+
+
+def test_all_gather_tp3_phase_locked_cpu_dag_and_simulation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify TP=3 phase-locked all_gather stream DAG, SM local copies, and bit-exact flow."""
+    world_size = 3
+    shard_bytes = 512
+    shard_elems = shard_bytes // 2
+    shard_capacity = max(shard_bytes, 256)
+    flags_bytes = FLAG_SLOTS * FLAG_STRIDE
+    steps = 2 * (world_size - 1)
+    slabs = [
+        torch.zeros(flags_bytes + steps * shard_capacity, dtype=torch.uint8)
+        for _ in range(world_size)
+    ]
+    flags_base = [slab.data_ptr() for slab in slabs]
+    scratch_base = [slab.data_ptr() + flags_bytes for slab in slabs]
+
+    channels: list[PCIeDmaAllReduce] = []
+    states: list[_DmaExecutionState] = []
+    active_stream: list[_FakeStream | None] = [None] * world_size
+    per_rank_log: list[list[tuple]] = [[] for _ in range(world_size)]
+
+    for r in range(world_size):
+        ch = PCIeDmaAllReduce.__new__(PCIeDmaAllReduce)
+        ch.rank = r
+        ch.world_size = world_size
+        ch.device = torch.device("cpu")
+        ch.max_bytes = world_size * shard_capacity
+        ch.shard_capacity = shard_capacity
+        ch.min_bytes = 0
+        ch._pieces_override = 0
+        ch._a2a_chunks_override = 0
+        ch._use_ag_1hop = True
+        ch._use_ag_phase_lock = True
+        ch._use_memop_sync = False
+        ch._closed = False
+        ch._capture_context_depth = 0
+        ch._flags_base = list(flags_base)
+        ch._scratch_base = list(scratch_base)
+        ch._send_counters = torch.zeros(FLAG_SLOTS, dtype=torch.int32)
+        ch._wait_counters = torch.zeros(FLAG_SLOTS, dtype=torch.int32)
+        ch._copy_stream = _FakeStream("copy", per_rank_log[r])
+        ch._flag_stream = _FakeStream("flag", per_rank_log[r])
+        ch._ag_copy_stream = _FakeStream("local", per_rank_log[r])
+        ch._input_ready = _FakeEvent("input_ready", per_rank_log[r])
+        ch._ag_ready = _FakeEvent("ag_ready", per_rank_log[r])
+        ch._piece_events = [
+            _FakeEvent(f"ev_{p}", per_rank_log[r]) for p in range(MAX_PIECES)
+        ]
+        ch._phase_events = [
+            _FakeEvent(f"phase_{idx}", per_rank_log[r]) for idx in range(2 * MAX_PIECES)
+        ]
+        ch._ag_local_events = [
+            _FakeEvent(f"local_{idx}", per_rank_log[r]) for idx in range(2 * MAX_PIECES)
+        ]
+        ch._copied_events = [
+            _FakeEvent(f"copied_{idx}", per_rank_log[r])
+            for idx in range(2 * (world_size - 1) * MAX_PIECES)
+        ]
+        ch._kernels = _RecordedDmaKernels(lambda r=r: active_stream[r], per_rank_log[r])
+        _, st = _stub_prepared_plan(ch)
+        channels.append(ch)
+        states.append(st)
+
+    current_rank = [0]
+
+    @contextmanager
+    def fake_stream_ctx(stream: _FakeStream):
+        r = current_rank[0]
+        prev = active_stream[r]
+        active_stream[r] = stream
+        try:
+            yield stream
+        finally:
+            active_stream[r] = prev
+
+    monkeypatch.setattr(torch.cuda, "set_device", lambda _dev: None)
+    monkeypatch.setattr(
+        torch.cuda, "current_stream", lambda _dev: active_stream[current_rank[0]]
+    )
+    monkeypatch.setattr(torch.cuda, "stream", fake_stream_ctx)
+
+    for iteration in range(3):
+        inputs = [
+            _make_distinct_payload(
+                (shard_elems,),
+                torch.bfloat16,
+                torch.device("cpu"),
+                r,
+                200 + iteration,
+            )
+            for r in range(world_size)
+        ]
+        outputs = [
+            torch.zeros((world_size, shard_elems), dtype=torch.bfloat16)
+            for _ in range(world_size)
+        ]
+        for r in range(world_size):
+            per_rank_log[r].clear()
+            main_stream = _FakeStream("main", per_rank_log[r])
+            active_stream[r] = main_stream
+            current_rank[0] = r
+            ret = states[r].run_all_gather(inputs[r], out=outputs[r])
+            assert ret is outputs[r]
+
+        for r in range(world_size):
+            log = per_rank_log[r]
+            p2p_copies = [ev for ev in log if ev[0] == "copy" and ev[1] == "copy"]
+            local_copies = [ev for ev in log if ev[0] == "sm_copy" and ev[1] == "local"]
+            assert len(p2p_copies) == 2
+            assert len(local_copies) == 3
+            # Both P2P phases read directly from inp (never forwarding scratch/out).
+            in_ptr = inputs[r].data_ptr()
+            assert p2p_copies[0][3] == in_ptr
+            assert p2p_copies[1][3] == in_ptr
+            # Phase 1 copy must wait for phase-lock event phase_0 before executing.
+            p1_copy_idx = log.index(p2p_copies[1])
+            assert ("wait_event", "copy", "phase_0") in log[:p1_copy_idx]
+
+        # Simulate execution: local self-copy -> entry handshake -> Phase 0 ->
+        # phase-lock -> Phase 1 -> local recv -> exit done handshake.
+        for r in range(world_size):
+            local_copies = [
+                ev for ev in per_rank_log[r] if ev[0] == "sm_copy" and ev[1] == "local"
+            ]
+            _, _, dst, src, nbytes = local_copies[0]
+            ctypes.memmove(dst, src, nbytes)
+
+        # 2-peer entry handshake on main.
+        for r in range(world_size):
+            msets = [
+                ev for ev in per_rank_log[r] if ev[0] == "set_flag" and ev[1] == "main"
+            ]
+            _run_u32_publish(msets[0][2], msets[0][3])
+            _run_u32_publish(msets[1][2], msets[1][3])
+        for r in range(world_size):
+            mwaits = [
+                ev for ev in per_rank_log[r] if ev[0] == "wait_flag" and ev[1] == "main"
+            ]
+            _run_u32_wait(mwaits[0][2], mwaits[0][3])
+            _run_u32_wait(mwaits[1][2], mwaits[1][3])
+
+        # Phase 0 send + publish, then wait.
+        for r in range(world_size):
+            p2p = [ev for ev in per_rank_log[r] if ev[0] == "copy" and ev[1] == "copy"]
+            fsets = [
+                ev for ev in per_rank_log[r] if ev[0] == "set_flag" and ev[1] == "flag"
+            ]
+            ctypes.memmove(p2p[0][2], p2p[0][3], p2p[0][4])
+            _run_u32_publish(fsets[0][2], fsets[0][3])
+        for r in range(world_size):
+            mwaits = [
+                ev for ev in per_rank_log[r] if ev[0] == "wait_flag" and ev[1] == "main"
+            ]
+            _run_u32_wait(mwaits[2][2], mwaits[2][3])
+
+        # Phase-lock barrier on main (set_flag then wait_flag).
+        for r in range(world_size):
+            msets = [
+                ev for ev in per_rank_log[r] if ev[0] == "set_flag" and ev[1] == "main"
+            ]
+            _run_u32_publish(msets[2][2], msets[2][3])
+        for r in range(world_size):
+            mwaits = [
+                ev for ev in per_rank_log[r] if ev[0] == "wait_flag" and ev[1] == "main"
+            ]
+            _run_u32_wait(mwaits[3][2], mwaits[3][3])
+
+        # Phase 1 send + publish, then wait.
+        for r in range(world_size):
+            p2p = [ev for ev in per_rank_log[r] if ev[0] == "copy" and ev[1] == "copy"]
+            fsets = [
+                ev for ev in per_rank_log[r] if ev[0] == "set_flag" and ev[1] == "flag"
+            ]
+            ctypes.memmove(p2p[1][2], p2p[1][3], p2p[1][4])
+            _run_u32_publish(fsets[1][2], fsets[1][3])
+        for r in range(world_size):
+            mwaits = [
+                ev for ev in per_rank_log[r] if ev[0] == "wait_flag" and ev[1] == "main"
+            ]
+            _run_u32_wait(mwaits[4][2], mwaits[4][3])
+
+        # Local scratch -> out copies, then 2-peer exit done handshake.
+        for r in range(world_size):
+            local_copies = [
+                ev for ev in per_rank_log[r] if ev[0] == "sm_copy" and ev[1] == "local"
+            ]
+            for _, _, dst, src, nbytes in local_copies[1:]:
+                ctypes.memmove(dst, src, nbytes)
+        for r in range(world_size):
+            msets = [
+                ev for ev in per_rank_log[r] if ev[0] == "set_flag" and ev[1] == "main"
+            ]
+            _run_u32_publish(msets[3][2], msets[3][3])
+            _run_u32_publish(msets[4][2], msets[4][3])
+        for r in range(world_size):
+            mwaits = [
+                ev for ev in per_rank_log[r] if ev[0] == "wait_flag" and ev[1] == "main"
+            ]
+            _run_u32_wait(mwaits[5][2], mwaits[5][3])
+            _run_u32_wait(mwaits[6][2], mwaits[6][3])
 
         expected = torch.stack(inputs, dim=0)
         for r in range(world_size):
@@ -1304,3 +1522,10 @@ def test_pcie_dma_all_gather_unbarriered_torture_gpu(wire_mode: str) -> None:
         (world_size, _free_port(), wire_mode),
         nprocs=world_size,
     )
+
+
+def test_pcie_dma_use_memop_sync_defaults_false_opt_in() -> None:
+    import inspect
+
+    sig = inspect.signature(PCIeDmaAllReduce.__init__)
+    assert sig.parameters["use_memop_sync"].default is False

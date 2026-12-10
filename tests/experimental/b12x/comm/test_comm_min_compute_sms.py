@@ -952,10 +952,11 @@ def test_multi_channel_pool_capture_enforces_and_records_full_grid_floors(
         "_broadcast_gather_object",
         lambda value, _group: [value, value],
     )
+    block_limit = pcie_oneshot.pcie_oneshot_block_limit()
     for visible_sms, max_channels, expected in (
-        (188, 2, (True, 64)),
-        (108, 2, (True, 54)),
-        (96, 2, (True, 48)),
+        (188, 2, (True, min(64, block_limit))),
+        (108, 2, (True, min(54, block_limit))),
+        (96, 2, (True, min(48, block_limit))),
         (64, 2, (False, pcie_oneshot.ONESHOT_REQUIRED_SMS)),
     ):
         monkeypatch.setattr(

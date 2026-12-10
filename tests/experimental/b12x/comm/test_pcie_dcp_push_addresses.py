@@ -120,22 +120,11 @@ def test_dcp_tp3_supported_and_pull_gather_defaults(monkeypatch):
     assert layout.slot_bytes > 0
     assert layout.staging1_offset == layout.staging0_offset + layout.slot_bytes
 
-    monkeypatch.delenv("B12X_PCIE_DCP_GATHER_PULL", raising=False)
-    assert cute._gather_pull_enabled(3) is False
+    # TP3 enables pull gather by default for asymmetric host-bridge PCIe fabrics;
+    # other world sizes default to staggered push.
+    assert cute._gather_pull_enabled(3) is True
     assert cute._gather_pull_enabled(2) is False
     assert cute._gather_pull_enabled(4) is False
-
-    monkeypatch.setenv("B12X_PCIE_DCP_GATHER_PULL", "0")
-    assert cute._gather_pull_enabled(3) is False
-
-    monkeypatch.setenv("B12X_PCIE_DCP_GATHER_PULL", "1")
-    assert cute._gather_pull_enabled(2) is True
-    assert cute._gather_pull_enabled(3) is True
-    assert cute._gather_pull_enabled(4) is True
-
-    monkeypatch.setenv("B12X_PCIE_DCP_GATHER_PULL", "bogus")
-    with pytest.raises(ValueError, match="B12X_PCIE_DCP_GATHER_PULL"):
-        cute._gather_pull_enabled(3)
 
 
 def test_compile_dcp_surface_context_key_and_capture_pinning(monkeypatch):
@@ -143,7 +132,7 @@ def test_compile_dcp_surface_context_key_and_capture_pinning(monkeypatch):
     from b12x.comm.pcie import _dcp_preparation as dcp_prep
 
     # Explicit gather_pull in PcieQuery.call pins both compile_dcp_surface cache key
-    # and is_all_gather_heads_prepared, independent of later os.environ mutations.
+    # and is_all_gather_heads_prepared.
     payload_pull = (
         ("surface", "DcpAllToAll.all_gather_heads"),
         ("world_size", 3),
@@ -160,18 +149,23 @@ def test_compile_dcp_surface_context_key_and_capture_pinning(monkeypatch):
         ("call", (("threads", 256),)),
     )
 
-    monkeypatch.setenv("B12X_PCIE_DCP_GATHER_PULL", "0")
-    assert dcp_prep._compile_dcp_surface_context_key(payload_pull, 0) == (True,)
-    assert dcp_prep._compile_dcp_surface_context_key(payload_push, 0) == (False,)
-    assert dcp_prep._compile_dcp_surface_context_key(payload_unpinned, 0) == (False,)
+    min_bytes = cute._GATHER_PULL_MIN_BYTES
+    assert dcp_prep._compile_dcp_surface_context_key(payload_pull, 0) == (
+        True,
+        min_bytes,
+    )
+    assert dcp_prep._compile_dcp_surface_context_key(payload_push, 0) == (
+        False,
+        0,
+    )
+    assert dcp_prep._compile_dcp_surface_context_key(payload_unpinned, 0) == (
+        True,
+        min_bytes,
+    )
 
-    monkeypatch.setenv("B12X_PCIE_DCP_GATHER_PULL", "1")
-    assert dcp_prep._compile_dcp_surface_context_key(payload_unpinned, 0) == (True,)
-
-    # Explicit gather_pull passed to is_all_gather_heads_prepared does not re-read env.
+    # Explicit gather_pull passed to is_all_gather_heads_prepared pins launcher lookup.
     key = cute._gather_launcher_key(3, 0, 256, True, has_gate=False, gather_pull=True)
     monkeypatch.setattr(cute, "_PREPARED_GATHER_LAUNCHERS", {key})
-    monkeypatch.setenv("B12X_PCIE_DCP_GATHER_PULL", "0")
     assert cute.is_all_gather_heads_prepared(3, 0, 256, True, gather_pull=True) is True
     assert (
         cute.is_all_gather_heads_prepared(3, 0, 256, True, gather_pull=False) is False

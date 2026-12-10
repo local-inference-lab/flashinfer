@@ -33,11 +33,13 @@ from b12x._lib.runtime_control import raise_if_kernel_resolution_frozen
 from b12x._lib.utils.device import current_cuda_stream, require_min_compute_sms
 from b12x._lib.utils.pointers import make_ptr
 
+from ._dcp_cute_common import _fence_acq_rel_sys, _fence_acquire_sys
 from ._cute_intrinsics import (
     graph_epoch_arrive_serialized,
-    ld_generic_f32,
     ld_relaxed_gpu_u32,
+    ld_relaxed_sys_global_v4_u32,
     pack_f32x2_to_bf16x2,
+    st_relaxed_sys_global_v4_u32,
     sync_threads_after_u32,
 )
 
@@ -88,15 +90,34 @@ def _st_global_u32(address: Int64, value: Uint32, *, loc=None, ip=None) -> None:
 
 
 @dsl_user_op
-def _ld_relaxed_sys_u32(address: Int64, *, loc=None, ip=None) -> Uint32:
-    """Exact flag load used by the native block-pair barrier."""
+def _ld_acquire_sys_u32(address: Int64, *, loc=None, ip=None) -> Uint32:
+    """Acquire-ordered flag load used by the block-pair barrier."""
 
     return Uint32(
         llvm.inline_asm(
             T.i32(),
             [Int64(address).ir_value(loc=loc, ip=ip)],
-            "ld.relaxed.sys.global.u32 $0, [$1];",
-            "=r,l",
+            "ld.acquire.sys.global.u32 $0, [$1];",
+            "=r,l,~{memory}",
+            has_side_effects=True,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def _ld_relaxed_sys_f32(address: Int64, *, loc=None, ip=None) -> Float32:
+    """System-coherent load for one IPC-staged FP32 scale word."""
+
+    return Float32(
+        llvm.inline_asm(
+            T.f32(),
+            [Int64(address).ir_value(loc=loc, ip=ip)],
+            "ld.relaxed.sys.global.f32 $0, [$1];",
+            "=f,l",
             has_side_effects=True,
             is_align_stack=False,
             asm_dialect=llvm.AsmDialect.AD_ATT,
@@ -108,7 +129,7 @@ def _ld_relaxed_sys_u32(address: Int64, *, loc=None, ip=None) -> Uint32:
 
 @dsl_user_op
 def _st_relaxed_sys_u32(address: Int64, value: Uint32, *, loc=None, ip=None) -> None:
-    """Exact flag store used by the native block-pair barrier."""
+    """System-coherent store for one IPC-staged scale word or flag."""
 
     llvm.inline_asm(
         None,
@@ -117,7 +138,27 @@ def _st_relaxed_sys_u32(address: Int64, value: Uint32, *, loc=None, ip=None) -> 
             Uint32(value).ir_value(loc=loc, ip=ip),
         ],
         "st.relaxed.sys.global.u32 [$0], $1;",
-        "l,r",
+        "l,r,~{memory}",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def _st_release_sys_u32(address: Int64, value: Uint32, *, loc=None, ip=None) -> None:
+    """Release-ordered flag store used by the block-pair barrier."""
+
+    llvm.inline_asm(
+        None,
+        [
+            Int64(address).ir_value(loc=loc, ip=ip),
+            Uint32(value).ir_value(loc=loc, ip=ip),
+        ],
+        "st.release.sys.global.u32 [$0], $1;",
+        "l,r,~{memory}",
         has_side_effects=True,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
@@ -134,85 +175,7 @@ def _fence_sc_sys(*, loc=None, ip=None) -> None:
         None,
         [],
         "fence.sc.sys;",
-        "",
-        has_side_effects=True,
-        is_align_stack=False,
-        asm_dialect=llvm.AsmDialect.AD_ATT,
-        loc=loc,
-        ip=ip,
-    )
-
-
-@dsl_user_op
-def _ld_generic_v4_u32(
-    address: Int64,
-    *,
-    loc=None,
-    ip=None,
-) -> tuple[Uint32, Uint32, Uint32, Uint32]:
-    """Load one IPC-staged payload through its generic/UVA address."""
-
-    result = llvm.inline_asm(
-        llvm.StructType.get_literal([T.i32()] * 4),
-        [Int64(address).ir_value(loc=loc, ip=ip)],
-        "ld.v4.b32 {$0, $1, $2, $3}, [$4];",
-        "=r,=r,=r,=r,l",
-        has_side_effects=True,
-        is_align_stack=False,
-        asm_dialect=llvm.AsmDialect.AD_ATT,
-        loc=loc,
-        ip=ip,
-    )
-    return tuple(
-        Uint32(llvm.extractvalue(T.i32(), result, [index], loc=loc, ip=ip))
-        for index in range(4)
-    )
-
-
-@dsl_user_op
-def _st_generic_u32(address: Int64, value: Uint32, *, loc=None, ip=None) -> None:
-    """Store one scale word through an IPC generic/UVA address."""
-
-    llvm.inline_asm(
-        None,
-        [
-            Int64(address).ir_value(loc=loc, ip=ip),
-            Uint32(value).ir_value(loc=loc, ip=ip),
-        ],
-        "st.b32 [$0], $1;",
-        "l,r",
-        has_side_effects=True,
-        is_align_stack=False,
-        asm_dialect=llvm.AsmDialect.AD_ATT,
-        loc=loc,
-        ip=ip,
-    )
-
-
-@dsl_user_op
-def _st_generic_v4_u32(
-    address: Int64,
-    value0: Uint32,
-    value1: Uint32,
-    value2: Uint32,
-    value3: Uint32,
-    *,
-    loc=None,
-    ip=None,
-) -> None:
-    """Store one payload pack through an IPC generic/UVA address."""
-
-    llvm.inline_asm(
-        None,
-        [
-            Int64(address).ir_value(loc=loc, ip=ip),
-            Uint32(value0).ir_value(loc=loc, ip=ip),
-            Uint32(value1).ir_value(loc=loc, ip=ip),
-            Uint32(value2).ir_value(loc=loc, ip=ip),
-            Uint32(value3).ir_value(loc=loc, ip=ip),
-        ],
-        "st.v4.b32 [$0], {$1, $2, $3, $4};",
-        "l,r,r,r,r",
+        "~{memory}",
         has_side_effects=True,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
@@ -352,9 +315,9 @@ class _TwoShotLaunch:
     ) -> None:
         tidx, _, _ = cute.arch.thread_idx()
         bidx, _, _ = cute.arch.block_idx()
+        _fence_acq_rel_sys()
         cute.arch.barrier()
         if tidx < Int32(self._world_size):
-            _fence_sc_sys()
             if cutlass.const_expr(self._operation == "all_gather"):
                 self_base = Int64(signals[self._rank].toint())
             else:
@@ -387,11 +350,15 @@ class _TwoShotLaunch:
                 )
                 * Int64(4)
             )
-            _st_relaxed_sys_u32(peer_counter_address, value)
-            observed = _ld_relaxed_sys_u32(self_counter_address)
+            _st_release_sys_u32(peer_counter_address, value)
+            # System-scope acquire orders this block's subsequent peer staging
+            # reads after peer release; CTA barrier + acquire fence extend it to
+            # every warp on SM120.
+            observed = _ld_acquire_sys_u32(self_counter_address)
             while observed != value:
-                observed = _ld_relaxed_sys_u32(self_counter_address)
+                observed = _ld_acquire_sys_u32(self_counter_address)
         cute.arch.barrier()
+        _fence_acquire_sys()
 
     @cute.jit
     def _load_accumulate_pack_global_nc(
@@ -414,7 +381,7 @@ class _TwoShotLaunch:
         address: Int64,
         scale: Float32,
     ) -> None:
-        words = _ld_generic_v4_u32(address)
+        words = ld_relaxed_sys_global_v4_u32(address)
         for word_index in cutlass.range_constexpr(4):
             values = cvt_e4m3x4_to_f32x4(words[word_index])
             for lane in cutlass.range_constexpr(4):
@@ -558,7 +525,7 @@ class _TwoShotLaunch:
                 words = ld_global_nc_v4_u32(
                     payload_address + (source_pack + index) * Int64(16)
                 )
-                _st_generic_v4_u32(
+                st_relaxed_sys_global_v4_u32(
                     destination_payload + index * Int64(16),
                     words[0],
                     words[1],
@@ -572,7 +539,7 @@ class _TwoShotLaunch:
                 source_scale_word = ld_global_nc_u32(
                     scale_address + (source_row + row) * Int64(4),
                 )
-                _st_generic_u32(
+                _st_relaxed_sys_u32(
                     destination_scale + row * Int64(4),
                     source_scale_word,
                 )
@@ -618,7 +585,7 @@ class _TwoShotLaunch:
                         + Int64(source_rank) * pack_stride * Int64(16)
                         + index * Int64(16)
                     )
-                    staged_scale = ld_generic_f32(
+                    staged_scale = _ld_relaxed_sys_f32(
                         self_base
                         + scale_offset
                         + (Int64(source_rank) * scale_stride + row) * Int64(4),
@@ -672,7 +639,7 @@ class _TwoShotLaunch:
                     self._load_accumulate_pack_generic(
                         accumulator,
                         source_payload_base + index * Int64(16),
-                        ld_generic_f32(source_scale_base + row * Int64(4)),
+                        _ld_relaxed_sys_f32(source_scale_base + row * Int64(4)),
                     )
                     self._store_pack(destination_base + index * Int64(32), accumulator)
                 peer_index += Int32(1)
@@ -788,7 +755,7 @@ def get_twoshot_launcher(
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
             f"comm.pcie.twoshot.{operation}",
-            2,
+            4,
             cache_key,
         ),
     )

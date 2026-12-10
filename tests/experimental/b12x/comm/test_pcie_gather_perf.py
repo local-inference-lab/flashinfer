@@ -11,8 +11,8 @@ def test_all_gather_heads_uses_all_warps_staggered_push_and_cg_receive() -> None
 
     src = inspect.getsource(kernels._AllGatherHeadsLaunch.gather)
     assert "sync_threads_after_u32(generation)" in src
-    multi_rank = src.split("        else:\n", maxsplit=1)[1]
-    write_phase, read_phase = multi_rank.split("block_pair_barrier(", maxsplit=1)
+    push_src = inspect.getsource(kernels._AllGatherHeadsLaunch._gather_push_generic)
+    write_phase, read_phase = push_src.split("block_pair_barrier(", maxsplit=1)
     # world_size > 2 branch must iterate local_tiles (not batch * tiles_per_rank * world_size)
     # so 512-thread CTAs do not leave 75%-93.75% of warps idle on 512-byte rows.
     assert "local_tiles = batch * tiles_per_rank" in write_phase
@@ -26,7 +26,7 @@ def test_all_gather_heads_uses_all_warps_staggered_push_and_cg_receive() -> None
 
     compile_src = inspect.getsource(kernels._get_compiled_all_gather_heads)
     assert '"comm.pcie.dcp_a2a.all_gather_heads",' in compile_src
-    assert "\n            18,\n" in compile_src
+    assert "\n            21,\n" in compile_src
 
 
 @pytest.mark.parametrize("world", [4, 8, 9, 10, 12, 16])

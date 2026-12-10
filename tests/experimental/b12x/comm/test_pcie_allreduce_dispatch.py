@@ -30,7 +30,8 @@ def test_payload_ready_graph_plan_requires_owned_incoming_storage(nbytes, expect
     )
     inp = torch.empty(nbytes // 2, dtype=torch.bfloat16)
     config = oneshot._CuTeOneshotBackend._plain_launch_config
-    assert config(native, inp, graph_channel=True) == (expected, 256, 16)
+    expected_threads = 512 if nbytes >= (1 << 20) else 256
+    assert config(native, inp, graph_channel=True) == (expected, expected_threads, 16)
     assert config(native, inp, graph_channel=False)[0] == "pull"
     assert config(native, inp.to(torch.float16), graph_channel=True)[0] == "pull"
     native.plain_payload_ready_region_packs = 0
@@ -81,7 +82,9 @@ def test_output_aware_twoshot_size_band(nbytes, payload_ready):
     )
 
     expected = (
-        nbytes > TP4_RSAG_MAX_BYTES if payload_ready else nbytes >= BF16_TWOSHOT_MIN_BYTES
+        nbytes > TP4_RSAG_MAX_BYTES
+        if payload_ready
+        else nbytes >= BF16_TWOSHOT_MIN_BYTES
     ) and nbytes <= BF16_TWOSHOT_MAX_BYTES
     assert manager._use_bf16_twoshot(inp, out) == expected
     assert manager._use_bf16_twoshot(inp, None) == expected
