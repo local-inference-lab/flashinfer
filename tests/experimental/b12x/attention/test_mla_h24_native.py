@@ -1388,3 +1388,104 @@ def test_h24_prefill_unaligned_output_row_stride_gpu() -> None:
     torch.cuda.synchronize(device)
     assert torch.equal(out_dec_strided, out_dec_contig)
     assert (backing_dec[:, 24 * 512 :] == 123).all()
+
+
+@pytest.mark.parametrize("num_splits", [1, 4])
+def test_h24_prefill_strided_2d_mxfp8_output_gpu(num_splits: int) -> None:
+    """Strided 2D out_mxfp8_values writes directly into caller storage with zero OOB corruption."""
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required")
+    from b12x.attention._shared.mla.h24_prefill import run_h24_prefill
+
+    device = torch.device("cuda")
+
+    rows, swa_w, idx_w, page_size = 8, 256, 256, 64
+    gen = torch.Generator(device=device).manual_seed(3440 + num_splits)
+    swa_cache, idx_cache = _make_dsv41_caches(
+        device, gen, swa_len=swa_w, idx_len=idx_w, page_size=page_size
+    )
+    q = (torch.randn((rows, 24, 512), device=device, generator=gen) * 0.25).bfloat16()
+    sink = torch.randn((24,), device=device, dtype=torch.float32, generator=gen) * 0.1
+    swa_indices = (
+        torch.arange(swa_w, device=device, dtype=torch.int32)
+        .unsqueeze(0)
+        .expand(rows, -1)
+        .contiguous()
+    )
+    idx_indices = (
+        torch.arange(idx_w, device=device, dtype=torch.int32)
+        .unsqueeze(0)
+        .expand(rows, -1)
+        .contiguous()
+    )
+    swa_lengths = torch.full((rows,), swa_w, device=device, dtype=torch.int32)
+    idx_lengths = torch.full((rows,), idx_w, device=device, dtype=torch.int32)
+    swa_lengths[1] = 0
+    idx_lengths[1] = 0
+    theta = torch.randn((rows, 32), device=device, dtype=torch.float32, generator=gen)
+    inv_angles = torch.cat([torch.cos(theta), torch.sin(theta)], dim=-1).contiguous()
+
+    group_width = 24 * 512
+    m_tiles = (rows + 127) // 128
+    k_tiles = 24 * 4
+
+    val_contig = torch.empty(
+        (rows, group_width), device=device, dtype=torch.float8_e4m3fn
+    )
+    sc_contig = torch.zeros(
+        (1, m_tiles, k_tiles, 32, 4, 4), device=device, dtype=torch.uint8
+    ).view(torch.float8_e8m0fnu)
+    _, _, lse_contig = run_h24_prefill(
+        q,
+        swa_cache,
+        swa_indices,
+        sm_scale=_SM_SCALE,
+        page_block_size=page_size,
+        topk_length=swa_lengths,
+        attn_sink=sink,
+        extra_kv_cache=idx_cache,
+        extra_indices=idx_indices,
+        extra_topk_length=idx_lengths,
+        extra_page_block_size=page_size,
+        out_mxfp8_values=val_contig,
+        out_mxfp8_scale_mma=sc_contig,
+        inv_rope_angles=inv_angles,
+        mxfp8_heads_per_group=24,
+        num_splits=num_splits,
+    )
+
+    row_stride = group_width + 64  # 16B-aligned padded stride > group_width
+    sentinel = 0xA5
+    backing_u8 = torch.full(
+        (rows, row_stride), sentinel, device=device, dtype=torch.uint8
+    )
+    val_strided = backing_u8.as_strided((rows, group_width), (row_stride, 1)).view(
+        torch.float8_e4m3fn
+    )
+    sc_strided = torch.zeros(
+        (1, m_tiles, k_tiles, 32, 4, 4), device=device, dtype=torch.uint8
+    ).view(torch.float8_e8m0fnu)
+    _, _, lse_strided = run_h24_prefill(
+        q,
+        swa_cache,
+        swa_indices,
+        sm_scale=_SM_SCALE,
+        page_block_size=page_size,
+        topk_length=swa_lengths,
+        attn_sink=sink,
+        extra_kv_cache=idx_cache,
+        extra_indices=idx_indices,
+        extra_topk_length=idx_lengths,
+        extra_page_block_size=page_size,
+        out_mxfp8_values=val_strided,
+        out_mxfp8_scale_mma=sc_strided,
+        inv_rope_angles=inv_angles,
+        mxfp8_heads_per_group=24,
+        num_splits=num_splits,
+    )
+    torch.cuda.synchronize(device)
+
+    assert torch.equal(val_strided.view(torch.uint8), val_contig.view(torch.uint8))
+    assert torch.equal(sc_strided.view(torch.uint8), sc_contig.view(torch.uint8))
+    assert torch.equal(lse_strided, lse_contig)
+    assert (backing_u8[:, group_width:] == sentinel).all()

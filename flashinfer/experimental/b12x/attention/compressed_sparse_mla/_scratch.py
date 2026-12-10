@@ -17,6 +17,7 @@ from b12x.attention._shared.mla.compressed_config import (
 from b12x.attention._shared.mla.compressed_reference import (
     COMPRESSED_SPARSE_MLA_HEAD_DIM,
 )
+from b12x.attention._shared.mla.traits import H24_BI, resolve_h24_prefill_splits
 from b12x.attention._shared.workspace import (
     _split_output_buffer_from_tmp,
     _split_tmp_output_stride,
@@ -334,15 +335,14 @@ def _h24_prefill_splits(
         or caps.fused_mxfp8_wo
     ):
         return 1
-    from b12x.attention._shared.mla.h24_decode import BI
-    from b12x.attention._shared.mla.h24_prefill import resolve_prefill_splits
-
-    num_main_tiles = (int(caps.swa_width) + BI - 1) // BI
+    num_main_tiles = (int(caps.swa_width) + H24_BI - 1) // H24_BI
     num_extra_tiles = (
-        (int(caps.indexed_width) + BI - 1) // BI if int(caps.indexed_width) > 0 else 0
+        (int(caps.indexed_width) + H24_BI - 1) // H24_BI
+        if int(caps.indexed_width) > 0
+        else 0
     )
     num_tiles = num_main_tiles + num_extra_tiles
-    return int(resolve_prefill_splits(int(caps.max_q_rows), num_tiles))
+    return int(resolve_h24_prefill_splits(int(caps.max_q_rows), num_tiles))
 
 
 def _compressed_sparse_mla_scratch_layout(

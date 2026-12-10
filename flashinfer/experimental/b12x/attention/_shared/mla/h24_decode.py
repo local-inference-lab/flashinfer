@@ -88,6 +88,10 @@ from b12x.attention._shared.mla.decode_math import (
     _log2_approx_ftz_f32,
 )
 from b12x.attention._shared.mla.kernel import _exit_thread
+from b12x.attention._shared.mla.traits import (
+    H24_BI as BI,
+    H24_FUSED_MERGE_MAX_SPLITS as FUSED_MERGE_MAX_SPLITS,
+)
 
 # ---------------------------------------------------------------------------
 # DSV4.1 BF16 H24 Geometry & SM120 Policy Constants
@@ -96,7 +100,6 @@ H24_HEADS = 24
 HEADS = H24_HEADS
 SMEM_LIMIT = 101376 - 1024  # sm_120 opt-in per-block limit minus DSL reserve
 
-BI = 64
 CAND_WINDOW = 64
 CAND_WINDOW_32 = 32
 KV_SMEM_STRIDE = 528  # Bank-conflict-free SWA MXFP8 stride (512B + 16B scales)
@@ -120,7 +123,6 @@ DRAFT_C16_SPLIT_MIN_ROWS = 60
 DRAFT_C16_SPLIT_MAX_ROWS = 80
 SPLIT_SWA_HISTORY_TOKENS = 128
 SWA_SPLIT_WEIGHT = 1.8
-FUSED_MERGE_MAX_SPLITS = 10
 FUSED_MERGE_S3_MIN_ROWS = 64
 FUSED_MERGE_ARRIVE_STRIDE = 4  # 16B per token row to avoid L2 atomic false sharing
 FUSED_MERGE_DEFAULT_MAX_ROWS = 512

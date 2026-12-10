@@ -55,6 +55,40 @@ class ScaleFormat:
 DSV41_SWA_SMEM_STRIDE = 544
 DSV41_INDEXED_SMEM_STRIDE = 304
 
+# Pure-Python H24 DSV4.1 prefill/decode split planning constants so CPU-only
+# scratch planning does not need to import CuTe-DSL / CUDA driver bindings.
+H24_BI = 64
+H24_FUSED_MERGE_MAX_SPLITS = 10
+H24_DEFAULT_PREFILL_SPLITS = 4
+H24_DEFAULT_PREFILL_SPLITKV_MAX_ROWS = 128
+
+
+def resolve_h24_prefill_splits(
+    rows: int,
+    num_tiles: int,
+    *,
+    num_splits: int | None = None,
+    use_v2: bool = True,
+    split_kv: bool = True,
+    max_rows: int = H24_DEFAULT_PREFILL_SPLITKV_MAX_ROWS,
+    default_splits: int = H24_DEFAULT_PREFILL_SPLITS,
+) -> int:
+    """Resolve H24 prefill split-KV split count (1 = single-pass, 2..10 = split-KV + fused merge)."""
+    n_tiles = int(num_tiles)
+    if not bool(use_v2) or n_tiles < 2:
+        return 1
+    if num_splits is not None:
+        target = int(num_splits)
+        if target <= 1:
+            return 1
+        return min(target, n_tiles, H24_FUSED_MERGE_MAX_SPLITS)
+    if not bool(split_kv) or int(rows) > int(max_rows):
+        return 1
+    target = int(default_splits)
+    if target <= 1:
+        return 1
+    return min(target, n_tiles, H24_FUSED_MERGE_MAX_SPLITS)
+
 
 @dataclass(frozen=True)
 class UnifiedMLATraits:

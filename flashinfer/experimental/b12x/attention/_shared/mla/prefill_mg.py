@@ -6802,7 +6802,11 @@ def s7_empty_row_zero_store_mg(
                 + row4.to(Int64)
             ) * Int64(4)
             _st_global_cs_u32(scale_mma_base_ptr + scale_off, Uint32(0x7F7F7F7F))
-    elif cutlass.const_expr(output_stride_dim == 1 and output_stride_head == d_v):
+    elif cutlass.const_expr(
+        output_stride_dim == 1
+        and output_stride_head == d_v
+        and output_stride_row % 8 == 0
+    ):
         out_base_ptr = get_ptr_as_int64(
             output,
             token_idx.to(Int64) * Int64(output_stride_row)
@@ -16183,12 +16187,6 @@ def _sparse_mla_prefill_mg_flat_launch(
         key_field("swa_pipe", int(swa_pipe)),
         key_field("swa32_pipe", int(swa32_pipe)),
         key_field("contig_pv", int(contig_pv)),
-        key_field("predeq_pv", int(predeq_pv)),
-        key_field("predeq_lop3", int(predeq_lop3)),
-        key_field("nvfp4_b2", int(nvfp4_b2)),
-        key_field("qk_prmt", int(qk_prmt)),
-        key_field("direct_s7", int(direct_s7 and fuse_mxfp8_out)),
-        key_field("swa32_ksplit", int(swa32_ksplit)),
         key_field("idx_interleave_32", int(idx_interleave_32 and has_extra)),
         key_field("balanced_s0", int(balanced_s0 and fuse_q_rope)),
         key_field("use_pdl", int(use_pdl)),
@@ -16293,7 +16291,9 @@ def _sparse_mla_prefill_mg_flat_launch(
         # 32-step Indexed PV+QK interleave (idx_interleave_32) enabled cleanly by default.
         # Version 20: producer-warp sync_warp around per-warp leader expect_tx/arrives (#295).
         # Version 21: guard coalesced 128-bit output stores on output_stride_row % 8 == 0.
-        21,
+        # Version 22: guard empty-row 128-bit zero stores on output_stride_row % 8 == 0
+        # and drop redundant alias key fields already determined by model_type/fp8_internal/contig_pv/swa32_pipe.
+        22,
         key_field(
             "latent_scale_identity",
             int(float(latent_scale) == 1.0 or bool(latent_scale_per_token)),

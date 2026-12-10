@@ -145,3 +145,107 @@ def test_mla_dsv41_prefill_swa32_ksplit_and_idx_interleave32_gpu_parity(
     torch.testing.assert_close(
         lse_mg[1:] * math.log(2.0), ref_lse[1:], atol=0.025, rtol=0.01
     )
+
+
+@torch.inference_mode()
+def test_mla_dsv41_prefill_mg_strided_output_empty_odd_row_gpu() -> None:
+    """DSV4.1 BF16 MG prefill with output_stride_row % 8 == 4 handles empty odd rows without trapping."""
+    device = require_sm120()
+    from b12x.attention._shared.mla.compressed_reference import (
+        pack_deepseek_v41_cache_reference,
+    )
+    from b12x.attention._shared.mla.prefill_mg import run_unified_prefill_mg
+    from b12x.attention._shared.mla.traits import (
+        ComputeMode,
+        ModelType,
+        ScaleFormat,
+        make_unified_traits,
+    )
+
+    traits = make_unified_traits(
+        ModelType.DSV41, ComputeMode.BF16, ScaleFormat.NVFP4_E4M3
+    )
+    num_tokens, heads, page_size = 6, 32, 64
+    swa_width, idx_width = 128, 128
+    gen = torch.Generator(device=device).manual_seed(3440)
+    swa_kv = (
+        torch.randn((swa_width, 512), device=device, generator=gen) * 0.25
+    ).bfloat16()
+    idx_kv = (
+        torch.randn((idx_width, 512), device=device, generator=gen) * 0.25
+    ).bfloat16()
+    swa_cache = pack_deepseek_v41_cache_reference(
+        swa_kv, page_size=page_size, cache_kind="swa"
+    )
+    idx_cache = pack_deepseek_v41_cache_reference(
+        idx_kv, page_size=page_size, cache_kind="indexed"
+    )
+    q = (
+        torch.randn((num_tokens, heads, 512), device=device, generator=gen) * 0.25
+    ).bfloat16()
+    sm_scale = 512**-0.5
+
+    swa_indices = torch.arange(swa_width, device=device, dtype=torch.int32).repeat(
+        num_tokens, 1
+    )
+    idx_indices = torch.arange(idx_width, device=device, dtype=torch.int32).repeat(
+        num_tokens, 1
+    )
+    swa_lengths = torch.full((num_tokens,), swa_width, device=device, dtype=torch.int32)
+    idx_lengths = torch.full((num_tokens,), idx_width, device=device, dtype=torch.int32)
+    # Row 1 is an odd empty row so token_idx * output_stride_row is only 8B-aligned when row_stride % 8 == 4.
+    swa_lengths[1] = 0
+    idx_lengths[1] = 0
+    swa_lengths[3] = 0
+    idx_lengths[3] = 0
+
+    out_contig = torch.empty(
+        (num_tokens, heads, 512), device=device, dtype=torch.bfloat16
+    )
+    out_contig, lse_contig = run_unified_prefill_mg(
+        q=q,
+        kv_cache=swa_cache,
+        topk_indices=swa_indices,
+        topk_length=swa_lengths,
+        sm_scale=sm_scale,
+        page_block_size=page_size,
+        model_type=ModelType.DSV41,
+        compute_mode=ComputeMode.BF16,
+        mg_n_hg=2,
+        output=out_contig,
+        extra_kv_cache=idx_cache,
+        extra_indices=idx_indices,
+        extra_topk_length=idx_lengths,
+        extra_page_block_size=page_size,
+        traits_override=traits,
+    )
+
+    row_stride = heads * 512 + 4
+    backing = torch.full(
+        (num_tokens, row_stride), 123, device=device, dtype=torch.bfloat16
+    )
+    out_strided = backing.as_strided((num_tokens, heads, 512), (row_stride, 512, 1))
+    out_strided, lse_strided = run_unified_prefill_mg(
+        q=q,
+        kv_cache=swa_cache,
+        topk_indices=swa_indices,
+        topk_length=swa_lengths,
+        sm_scale=sm_scale,
+        page_block_size=page_size,
+        model_type=ModelType.DSV41,
+        compute_mode=ComputeMode.BF16,
+        mg_n_hg=2,
+        output=out_strided,
+        extra_kv_cache=idx_cache,
+        extra_indices=idx_indices,
+        extra_topk_length=idx_lengths,
+        extra_page_block_size=page_size,
+        traits_override=traits,
+    )
+    torch.cuda.synchronize(device)
+
+    assert torch.all(out_strided[1] == 0)
+    assert torch.all(out_strided[3] == 0)
+    assert torch.equal(out_strided, out_contig)
+    assert torch.equal(lse_strided, lse_contig)
+    assert (backing[:, heads * 512 :] == 123).all()

@@ -89,6 +89,11 @@ from b12x.attention._shared.mla.prefill_mg import (
     _bf16x2_to_f32x2,
     _mxfp8_fast_b16_scale,
 )
+from b12x.attention._shared.mla.traits import (
+    H24_DEFAULT_PREFILL_SPLITKV_MAX_ROWS as DEFAULT_PREFILL_SPLITKV_MAX_ROWS,
+    H24_DEFAULT_PREFILL_SPLITS as DEFAULT_PREFILL_SPLITS,
+    resolve_h24_prefill_splits as resolve_prefill_splits,
+)
 
 from .h24_decode import (
     BI,
@@ -134,8 +139,6 @@ BLOCK_THREADS = MATH_THREADS + IO_THREADS  # 320 (8 math warps + 2 IO warps)
 IO_REGS = 24
 MATH_REGS = 240
 PREFILL_MBAR_COUNT = 10  # 2 SWA full + 3 IDX full + 2 SWA empty + 3 IDX empty
-DEFAULT_PREFILL_SPLITS = 4
-DEFAULT_PREFILL_SPLITKV_MAX_ROWS = 128
 DEFAULT_ADAPTIVE_S1_MIN_LIVE = 96
 
 KERNEL_ID = "attention.mla.sm120.prefill_h24"
@@ -164,33 +167,6 @@ def prefill_smem_offsets():
         out.append((name, offset, size))
         offset += size
     return tuple(out), align(offset, 128)
-
-
-def resolve_prefill_splits(
-    rows: int,
-    num_tiles: int,
-    *,
-    num_splits: int | None = None,
-    use_v2: bool = True,
-    split_kv: bool = True,
-    max_rows: int = DEFAULT_PREFILL_SPLITKV_MAX_ROWS,
-    default_splits: int = DEFAULT_PREFILL_SPLITS,
-) -> int:
-    """Resolve H24 prefill split-KV split count (1 = single-pass, 2..10 = split-KV + fused merge)."""
-    n_tiles = int(num_tiles)
-    if not bool(use_v2) or n_tiles < 2:
-        return 1
-    if num_splits is not None:
-        target = int(num_splits)
-        if target <= 1:
-            return 1
-        return min(target, n_tiles, FUSED_MERGE_MAX_SPLITS)
-    if not bool(split_kv) or int(rows) > int(max_rows):
-        return 1
-    target = int(default_splits)
-    if target <= 1:
-        return 1
-    return min(target, n_tiles, FUSED_MERGE_MAX_SPLITS)
 
 
 def is_h24_prefill_eligible(
@@ -6927,6 +6903,7 @@ def _normalize_mxfp8_outputs(
     inv_rope_angles: torch.Tensor | None,
     *,
     num_tokens: int,
+    device: torch.device | None = None,
     mxfp8_heads_per_group: int | None = None,
     fallback_angles: torch.Tensor | None = None,
 ):
@@ -6935,10 +6912,45 @@ def _normalize_mxfp8_outputs(
         raise ValueError(
             "H24 prefill MXFP8 output requires out_mxfp8_values and out_mxfp8_scale_mma together"
         )
+    if device is not None and (
+        out_mxfp8_values.device != device or out_mxfp8_scale_mma.device != device
+    ):
+        raise ValueError(
+            f"out_mxfp8 buffers must reside on q.device ({device}), got "
+            f"values={out_mxfp8_values.device}, scale_mma={out_mxfp8_scale_mma.device}"
+        )
+    if out_mxfp8_values.device != out_mxfp8_scale_mma.device:
+        raise ValueError(
+            "out_mxfp8_values and out_mxfp8_scale_mma must reside on the same device, got "
+            f"values={out_mxfp8_values.device}, scale_mma={out_mxfp8_scale_mma.device}"
+        )
+    if out_mxfp8_values.dtype != torch.float8_e4m3fn:
+        raise ValueError(
+            f"out_mxfp8_values must have dtype torch.float8_e4m3fn, got {out_mxfp8_values.dtype}"
+        )
+    if out_mxfp8_scale_mma.dtype not in (torch.float8_e8m0fnu, torch.uint8):
+        raise ValueError(
+            "out_mxfp8_scale_mma must have dtype float8_e8m0fnu or uint8, "
+            f"got {out_mxfp8_scale_mma.dtype}"
+        )
+    for _buf_name, _buf, _align in (
+        ("out_mxfp8_values", out_mxfp8_values, 16),
+        ("out_mxfp8_scale_mma", out_mxfp8_scale_mma, 4),
+    ):
+        if (
+            _buf.device.type != "meta"
+            and not hasattr(_buf, "fake_mode")
+            and int(_buf.data_ptr()) % _align != 0
+        ):
+            raise ValueError(f"{_buf_name} base pointer must be {_align}-byte aligned")
     angles_src = inv_rope_angles if inv_rope_angles is not None else fallback_angles
     if angles_src is None:
         raise ValueError(
             "H24 prefill fused MXFP8 inv-RoPE epilogue requires inv_rope_angles (or q_angles)"
+        )
+    if device is not None and angles_src.device != device:
+        raise ValueError(
+            f"inv_rope_angles must reside on q.device ({device}), got {angles_src.device}"
         )
     num_tok = int(num_tokens)
     inv_rope_angles_2d, inv_split = _normalize_angles(angles_src, num_tok)
@@ -6958,8 +6970,24 @@ def _normalize_mxfp8_outputs(
         if int(out_mxfp8_values.stride(1)) != 1:
             raise ValueError("out_mxfp8_values must be contiguous along group_width")
         val_stride_t = int(out_mxfp8_values.stride(0))
+        if val_stride_t < group_width:
+            raise ValueError(
+                f"out_mxfp8_values row stride ({val_stride_t}) < group_width ({group_width})"
+            )
+        if val_stride_t % 16 != 0:
+            raise ValueError(
+                f"2D out_mxfp8_values row stride ({val_stride_t}) must be 16-byte aligned"
+            )
         val_stride_g = 0
-        val_flat = out_mxfp8_values.view(torch.uint8).reshape(-1)
+        u8_vals = out_mxfp8_values.view(torch.uint8)
+        if u8_vals.is_contiguous():
+            val_flat = u8_vals.view(-1)
+        else:
+            span = (num_tok - 1) * val_stride_t + group_width if num_tok > 0 else 0
+            # Build a zero-copy 1D byte view spanning the strided backing
+            # storage so the kernel writes directly into out_mxfp8_values
+            # without allocating a smaller contiguous temp copy.
+            val_flat = u8_vals.as_strided((span,), (1,))
     elif out_mxfp8_values.ndim == 3:
         if (
             int(out_mxfp8_values.shape[0]) == num_tok
@@ -7371,6 +7399,7 @@ def launch_h24_prefill(
             out_mxfp8_scale_mma,
             inv_rope_angles,
             num_tokens=rows,
+            device=q.device,
             mxfp8_heads_per_group=mxfp8_heads_per_group,
             fallback_angles=angles,
         )

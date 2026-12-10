@@ -727,8 +727,136 @@ def test_prepared_unified_decode_validates_h24_q_rope_and_split_swa_metadata() -
     assert dec_src.count("self.mid_out_stride_row % 8 == 0") >= 1
     mg_src = inspect.getsource(prefill_mg.UnifiedPrefillMGKernel)
     assert mg_src.count("self.output_stride_row % 8 == 0") >= 3
+    empty_mg_src = inspect.getsource(prefill_mg.s7_empty_row_zero_store_mg)
+    assert "output_stride_row % 8 == 0" in empty_mg_src
     assert kv_cache.cache_writer_uses_pdl(cache_format="deepseek_v41", cache_kind="swa")
     assert not kv_cache.cache_writer_uses_pdl(
         cache_format="deepseek_v41", cache_kind="indexed"
     )
     assert _cache_writer_pdl_key({"cache_kind": "indexed"}, 0) == (False,)
+
+
+def test_h24_normalize_mxfp8_outputs_strided_2d_and_validation() -> None:
+    """_normalize_mxfp8_outputs returns zero-copy strided 2D view and validates stride/dtype/device/alignment."""
+    import inspect
+
+    from b12x.attention._shared.mla import h24_prefill
+    from b12x.attention.compressed_sparse_mla import _scratch
+
+    rows = 4
+    group_width = 24 * 512
+    row_stride = group_width + 64
+    m_tiles = (rows + 127) // 128
+    k_tiles = 24 * 4
+
+    # Allocate with headroom so we can construct exact 16B-aligned and misaligned views on CPU.
+    raw = torch.empty(rows * row_stride + 32, dtype=torch.uint8)
+    align16_off = (-int(raw.data_ptr())) % 16
+    aligned_2d = raw[align16_off : align16_off + rows * row_stride].view(
+        rows, row_stride
+    )
+    strided_vals = aligned_2d.as_strided((rows, group_width), (row_stride, 1)).view(
+        torch.float8_e4m3fn
+    )
+
+    sc_raw = torch.empty(1 * m_tiles * k_tiles * 32 * 4 * 4 + 8, dtype=torch.uint8)
+    align4_off = (-int(sc_raw.data_ptr())) % 4
+    sc_aligned = sc_raw[align4_off : align4_off + m_tiles * k_tiles * 32 * 4 * 4].view(
+        1, m_tiles, k_tiles, 32, 4, 4
+    )
+    angles = torch.zeros((rows, 64), dtype=torch.float32)
+
+    val_flat, sc_flat, inv_2d, hpg, mt, stride_t, stride_g = (
+        h24_prefill._normalize_mxfp8_outputs(
+            strided_vals,
+            sc_aligned,
+            angles,
+            num_tokens=rows,
+            device=torch.device("cpu"),
+            mxfp8_heads_per_group=24,
+        )
+    )
+    assert val_flat.data_ptr() == strided_vals.data_ptr()
+    assert val_flat.numel() == (rows - 1) * row_stride + group_width
+    assert sc_flat.data_ptr() == sc_aligned.data_ptr()
+    assert inv_2d.shape == (rows, 64)
+    assert (hpg, mt, stride_t, stride_g) == (24, m_tiles, row_stride, 0)
+
+    # Stride < group_width rejected.
+    bad_overlap = aligned_2d.as_strided(
+        (rows, group_width), (group_width - 16, 1)
+    ).view(torch.float8_e4m3fn)
+    with pytest.raises(ValueError, match="row stride"):
+        h24_prefill._normalize_mxfp8_outputs(
+            bad_overlap, sc_aligned, angles, num_tokens=rows, device=torch.device("cpu")
+        )
+
+    # Non-16B-aligned row stride rejected.
+    bad_stride = (
+        raw[align16_off : align16_off + rows * (group_width + 8)]
+        .as_strided((rows, group_width), (group_width + 8, 1))
+        .view(torch.float8_e4m3fn)
+    )
+    with pytest.raises(ValueError, match="16-byte aligned"):
+        h24_prefill._normalize_mxfp8_outputs(
+            bad_stride, sc_aligned, angles, num_tokens=rows, device=torch.device("cpu")
+        )
+
+    # Wrong dtypes rejected.
+    with pytest.raises(ValueError, match="float8_e4m3fn"):
+        h24_prefill._normalize_mxfp8_outputs(
+            torch.empty((rows, group_width), dtype=torch.bfloat16),
+            sc_aligned,
+            angles,
+            num_tokens=rows,
+            device=torch.device("cpu"),
+        )
+    with pytest.raises(ValueError, match="float8_e8m0fnu or uint8"):
+        h24_prefill._normalize_mxfp8_outputs(
+            strided_vals,
+            torch.empty((1, m_tiles, k_tiles, 32, 4, 4), dtype=torch.float32),
+            angles,
+            num_tokens=rows,
+            device=torch.device("cpu"),
+        )
+
+    # Misaligned base pointers rejected.
+    misaligned_vals = (
+        raw[align16_off + 1 : align16_off + 1 + rows * group_width]
+        .view(rows, group_width)
+        .view(torch.float8_e4m3fn)
+    )
+    with pytest.raises(ValueError, match="16-byte aligned"):
+        h24_prefill._normalize_mxfp8_outputs(
+            misaligned_vals,
+            sc_aligned,
+            angles,
+            num_tokens=rows,
+            device=torch.device("cpu"),
+        )
+    misaligned_sc = sc_raw[
+        align4_off + 1 : align4_off + 1 + m_tiles * k_tiles * 32 * 4 * 4
+    ].view(1, m_tiles, k_tiles, 32, 4, 4)
+    with pytest.raises(ValueError, match="4-byte aligned"):
+        h24_prefill._normalize_mxfp8_outputs(
+            strided_vals,
+            misaligned_sc,
+            angles,
+            num_tokens=rows,
+            device=torch.device("cpu"),
+        )
+
+    # Device mismatch rejected.
+    with pytest.raises(ValueError, match="reside on q.device"):
+        h24_prefill._normalize_mxfp8_outputs(
+            strided_vals,
+            sc_aligned,
+            angles,
+            num_tokens=rows,
+            device=torch.device("meta"),
+        )
+
+    # Verify CPU scratch planning stays decoupled from CuTe-DSL H24 modules.
+    scratch_src = inspect.getsource(_scratch._h24_prefill_splits)
+    assert "import " not in scratch_src
+    assert ".h24_decode" not in scratch_src and ".h24_prefill" not in scratch_src
