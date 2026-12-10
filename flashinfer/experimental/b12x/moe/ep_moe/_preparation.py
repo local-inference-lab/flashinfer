@@ -16,10 +16,14 @@ from b12x._lib.utils.device import (
 )
 from b12x.preparation import FrozenMapping, MemoryRequirements, PersistentMemory, Plan
 from b12x.preparation.types import _CompositePlan
-from b12x.moe._shared.kernels.w4a16.host import select_route_block_size_m
+from b12x.moe._shared.kernels.w4a16.host import (
+    route_pack_capacity,
+    select_route_block_size_m,
+)
 from b12x.moe._shared.kernels.w4a16.kernel.buffers import _rot_scales_dummy
 from b12x.moe._shared.kernels.w4a16.kernel.fused_launch import compile_w4a16_fused_moe
 from b12x.moe._shared.kernels.w4a16.kernel.sum_launch import compile_w4a16_topk_sum
+from b12x.moe._shared.kernels.w4a16.route_pack import compile_w4a16_route_pack_launches
 from ..fused_moe._impl import B12XFP4ExpertWeights, plan_b12x_fp4_moe_weights
 from ._impl import EPExpertMap, EPMoEFP4Binding, EPMoEScratchCaps, _materialize_layout
 from ._tuning import EpMoeConfig, EpMoeQuery, TUNING
@@ -93,21 +97,42 @@ def _prepared_metadata(weight_payload):
     return plan_b12x_fp4_moe_weights(**args)
 
 
+_DIRECT_TOPK_WEIGHT_LAYOUTS = frozenset({"packed", "iq2_xs", "iq2_xxs", "q8_0"})
+
+
+def _direct_topk_routes(
+    num_tokens: int,
+    route_ids_dtype: str | torch.dtype,
+    weight_layout: str | None,
+) -> bool:
+    if isinstance(route_ids_dtype, str):
+        dtype_ok = route_ids_dtype in {"int32", "int64"}
+    else:
+        dtype_ok = route_ids_dtype in (torch.int32, torch.int64)
+    return (
+        int(num_tokens) <= 8
+        and dtype_ok
+        and (weight_layout or "packed") in _DIRECT_TOPK_WEIGHT_LAYOUTS
+    )
+
+
 def _compile_arguments(
     query: EpMoeQuery, invocation: FrozenMapping, weight_payload, ordinal: int
 ):
     prepared = _prepared_metadata(weight_payload)
+    weight_layout = prepared.w4a16_weight_layout or "packed"
     route_ids_dtype = getattr(torch, query.route_ids_dtype)
-    direct = query.num_tokens <= 8 and route_ids_dtype in (torch.int32, torch.int64)
+    direct = _direct_topk_routes(query.num_tokens, route_ids_dtype, weight_layout)
     block_size = select_route_block_size_m(
         query.num_tokens, query.top_k, query.num_experts
     )
-    route_slots = query.num_tokens * query.top_k * block_size
-    max_m_blocks = (
-        query.num_tokens * query.top_k
-        if direct
-        else (route_slots + block_size - 1) // block_size
+    _, _, packed_blocks = route_pack_capacity(
+        query.num_tokens * query.top_k,
+        int(block_size),
+        query.num_experts,
+        topk=query.top_k,
     )
+    max_m_blocks = query.num_tokens * query.top_k if direct else packed_blocks
     with torch.cuda.device(torch.device("cuda", ordinal)):
         device = torch.device("cuda", ordinal)
         props = torch.cuda.get_device_properties(ordinal)
@@ -131,7 +156,7 @@ def _compile_arguments(
             swiglu_limit=query.swiglu_limit,
             swiglu_alpha=query.swiglu_alpha,
             swiglu_beta=query.swiglu_beta,
-            weight_layout=prepared.w4a16_weight_layout or "packed",
+            weight_layout=weight_layout,
             scale_format=prepared.w4a16_scale_format or "e4m3_k16",
             w13_layout=prepared.w13_layout or "w13",
             trellis_bits=(
@@ -151,7 +176,7 @@ def _compile_arguments(
         )
         sum_route_ids_dtype = (
             torch.int32
-            if route_ids_dtype == torch.int64 and query.num_tokens <= 8
+            if route_ids_dtype == torch.int64 and direct
             else route_ids_dtype
         )
         topk_sum = compile_w4a16_topk_sum(
@@ -164,7 +189,18 @@ def _compile_arguments(
             route_ids_dtype=sum_route_ids_dtype,
             use_expert_map=True,
         )
-        return {"fused": fused, "topk_sum": topk_sum}
+        route_pack = (
+            None
+            if direct
+            else compile_w4a16_route_pack_launches(
+                tokens=query.num_tokens,
+                topk=query.top_k,
+                block_size=block_size,
+                num_experts=query.num_experts,
+                ordinal=ordinal,
+            )
+        )
+        return {"fused": fused, "topk_sum": topk_sum, "route_pack": route_pack}
 
 
 @program_cache(scope="preparation")
@@ -185,12 +221,13 @@ class _EPState:
     layout: object
     launch: object
     topk_sum_launch: object
+    route_pack_launch: object
     query: EpMoeQuery
     route_ids_workspace: bool
 
     @property
     def __b12x_dependencies__(self):
-        return (self.launch, self.topk_sum_launch)
+        return (self.launch, self.topk_sum_launch, self.route_pack_launch)
 
     def bind(self, **kwargs):
         plan = kwargs.pop("_plan", None)
@@ -207,6 +244,7 @@ class _EPState:
             expert_map=self.expert_map,
             _launch=self.launch,
             _topk_sum_launch=self.topk_sum_launch,
+            _route_pack_launch=self.route_pack_launch,
             _route_ids_workspace=self.route_ids_workspace,
             _plan=plan,
             **kwargs,
@@ -321,6 +359,7 @@ def plan(
     if any(count <= 0 or count > caps.max_tokens for count in counts):
         raise ValueError("EP token_counts must be positive and within capacity")
     weights = _weight_payload_placeholder(caps)
+    weight_layout = caps.weight_plan.w4a16_weight_layout or "packed"
 
     def child(tokens):
         query = _query(caps, expert_map, tokens, invocation)
@@ -336,7 +375,9 @@ def plan(
                 ),
             )
 
-        route_ids_workspace = query.route_ids_dtype == "int64" and query.num_tokens <= 8
+        route_ids_workspace = query.route_ids_dtype == "int64" and _direct_topk_routes(
+            query.num_tokens, query.route_ids_dtype, weight_layout
+        )
 
         def memory(config, device):
             layout = _materialize_layout(
@@ -376,6 +417,7 @@ def plan(
                 layout,
                 programs["fused"],
                 programs["topk_sum"],
+                programs["route_pack"],
                 query,
                 route_ids_workspace,
             )

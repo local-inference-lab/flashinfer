@@ -540,12 +540,15 @@ def plan(
         return MemoryRequirements(scratch=native.scratch_specs())
 
     def materialize(selection, device):
-        compiled = compile_dense_mla(
-            TUNING.encode_query(replace(query, autotune_effort="default")),
-            TUNING.encode_config(selection.config),
-            device.ordinal,
-        )
-        load_programs(compiled)
+        ordinal = None if device is None else device.ordinal
+        compiled = None
+        if ordinal is not None:
+            compiled = compile_dense_mla(
+                TUNING.encode_query(replace(query, autotune_effort="default")),
+                TUNING.encode_config(selection.config),
+                ordinal,
+            )
+            load_programs(compiled)
         native = plan_dense_mla_scratch(
             lowered(selection.config), num_splits=selection.config.max_splits
         )

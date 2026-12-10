@@ -286,6 +286,7 @@ class _EPMoELayout:
         fast_math: bool = True,
         _launch=None,
         _topk_sum_launch=None,
+        _route_pack_launch=None,
         _route_ids_workspace: bool = False,
         _plan=None,
     ) -> "EPMoEFP4Binding":
@@ -371,6 +372,7 @@ class _EPMoELayout:
             expert_counts=views["expert_counts"],
             fused_launch=_launch,
             topk_sum_launch=_topk_sum_launch,
+            route_pack_launches=_route_pack_launch,
             route_ids_i32=(views["route_ids_i32"] if _route_ids_workspace else None),
             plan=_plan,
         )
@@ -411,6 +413,7 @@ def _materialize_layout(
         caps.num_topk,
         caps.global_num_experts,
     )
+    weight_layout = caps.weight_plan.w4a16_weight_layout or "packed"
     for block_size in block_sizes:
         slots = max_packed_route_slots(
             route_capacity_rows,
@@ -427,6 +430,7 @@ def _materialize_layout(
                 route_slots=slots,
                 moe_block_size=int(block_size),
                 sms=sms,
+                weight_layout=weight_layout,
             ),
         )
         fc2_tmp = max(
@@ -436,8 +440,13 @@ def _materialize_layout(
                 route_slots=slots,
                 moe_block_size=int(block_size),
                 sms=sms,
+                weight_layout=weight_layout,
             ),
         )
+
+    cache2_width = intermediate_size
+    if weight_layout == "modelopt" and caps.max_tokens <= 8:
+        cache2_width = ((intermediate_size + 255) // 256) * 256
 
     layout, nbytes = _make_buffer_layout(
         (
@@ -448,7 +457,7 @@ def _materialize_layout(
             ),
             (
                 "intermediate_cache2",
-                routed_rows * intermediate_size,
+                routed_rows * cache2_width,
                 torch.bfloat16,
             ),
             ("fc1_c_tmp", fc1_tmp, torch.float32),
@@ -509,6 +518,7 @@ class EPMoEFP4Binding:
     route_ids_i32: torch.Tensor | None = None
     fused_launch: object | None = None
     topk_sum_launch: object | None = None
+    route_pack_launches: object | None = None
     plan: object | None = None
 
     def run(self) -> torch.Tensor:
@@ -572,6 +582,7 @@ def _run_bound_ep_moe(binding: EPMoEFP4Binding) -> torch.Tensor:
         swiglu_beta=binding.swiglu_beta,
         fused_launch=binding.fused_launch,
         topk_sum_launch=binding.topk_sum_launch,
+        route_pack_launches=binding.route_pack_launches,
     )
 
 

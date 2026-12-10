@@ -2685,7 +2685,16 @@ class PreparationJob:
                             with self._timing.span("bind"):
                                 call = factory(state)
                                 load_materialized_programs(state)
-                            unloaded = unloaded_retained_programs(retained)
+                            checked_programs = used if compile_directly else expected
+                            require_resident = (
+                                self.session.device.ordinal is not None
+                                and self.session.device.identity is not None
+                            )
+                            unloaded = unloaded_retained_programs(
+                                retained,
+                                programs=checked_programs,
+                                require_resident=require_resident,
+                            )
                             if unloaded:
                                 raise RuntimeError(
                                     f"preparation left unloaded programs for "

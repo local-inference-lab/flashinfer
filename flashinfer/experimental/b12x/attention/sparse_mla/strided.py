@@ -387,8 +387,11 @@ def plan(
 
     def materialize(selection, device):
         del selection
-        compiled = compile_strided_sparse_mla(caps, device.ordinal)
-        load_programs(compiled)
+        ordinal = None if device is None else device.ordinal
+        compiled = None
+        if ordinal is not None:
+            compiled = compile_strided_sparse_mla(caps, ordinal)
+            load_programs(compiled)
         return _StridedState(layout, _compiled=compiled)
 
     return PreparationPlan(

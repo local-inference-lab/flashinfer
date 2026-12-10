@@ -278,6 +278,189 @@ def test_load_materialized_programs_skips_metadata_tensors_and_cycles():
         load_programs(ProgramBundle((ProgramKey("cute", "f" * 64, "meta_only"),)))
 
 
+def test_load_materialized_programs_honors_dependencies_ahead_of_module_skip_lists():
+    """Explicit __b12x_dependencies__ takes precedence over skipped module prefixes/suffixes."""
+    cute_key = ProgramKey("cute", "6" * 64, "prep_module_carrier")
+    triton_key = ProgramKey("triton", "7" * 64, "torch_module_carrier")
+    cute_prog = CompiledCuTeProgram(lambda: 1, cute_key)
+    triton_kernel = _make_fake_triton_kernel(triton_key)
+
+    class PrepModuleCarrier:
+        __module__ = "b12x.preparation.types"
+
+        @property
+        def __b12x_dependencies__(self):
+            return (cute_prog,)
+
+    class TorchModuleCarrier:
+        __module__ = "torch.custom_carrier"
+
+        @property
+        def __b12x_dependencies__(self):
+            return (triton_kernel,)
+
+    with compile_plan.retain_compiled_programs() as retained:
+        load_materialized_programs((PrepModuleCarrier(), TorchModuleCarrier()))
+        assert id(cute_prog) in retained.owners
+        assert id(triton_kernel) in retained.owners
+        assert triton_kernel.module is not None and triton_kernel.init_calls == 1
+
+
+def test_planning_artifacts_checks_b12x_dependencies_ahead_of_container_walk():
+    """_planning_artifacts follows __b12x_dependencies__ before tuple/list iteration."""
+    from typing import NamedTuple
+
+    inner_key = ProgramKey("cute", "8" * 64, "inner_deferred")
+    ignored_key = ProgramKey("cute", "9" * 64, "ignored_tuple_slot")
+    inner_deferred = DeferredCuTeKernel(inner_key, ("inner",))
+    ignored_deferred = DeferredCuTeKernel(ignored_key, ("ignored",))
+
+    class CustomTupleCarrier(NamedTuple):
+        primary: object
+        secondary: object
+
+        @property
+        def __b12x_dependencies__(self):
+            return (self.primary,)
+
+    carrier = CustomTupleCarrier(inner_deferred, ignored_deferred)
+    assert list(compile_plan._planning_artifacts(carrier)) == [inner_key]
+
+
+def test_preparation_session_rejects_cached_deferred_cute_and_in_process_triton_hits(
+    tmp_path, monkeypatch
+):
+    """Cached DeferredCuTeKernel and compile_in_process Triton hits hidden in closures fail loudly."""
+    from b12x._lib.compile_pool import CompilationPlan, CompileJob
+    from b12x._lib.program_cache import program_cache
+    from b12x.preparation import session as session_module
+
+    # 1. Process-scoped @program_cache hit populated during describe_compilation
+    #    returning an unresolved DeferredCuTeKernel hidden inside a closure.
+    cute_key = ProgramKey("cute", "a1" * 32, "cached_deferred_cute")
+    deferred_cute = DeferredCuTeKernel(cute_key, ("cached", "deferred"))
+
+    @program_cache
+    def cached_cute_factory(tag):
+        return deferred_cute
+
+    # Populate process cache (simulating describe_compilation under compile_workers >= 1).
+    assert cached_cute_factory("k") is deferred_cute
+
+    plan_cute = _synthetic_plan(
+        materialize=lambda _sel, _dev: (lambda fn=cached_cute_factory("k"): fn()),
+    )
+    with _cpu_session(
+        tmp_path / "cute", autotune=False, prime=False, compile_workers=0
+    ) as engine:
+        with pytest.raises(RuntimeError, match="preparation left unloaded programs"):
+            engine.prepare(
+                (
+                    plan_cute.request(
+                        name="cached-deferred-cute",
+                        prepare_call=lambda _s: PreparedCall(run=lambda: None),
+                    ),
+                )
+            )
+
+    # 2. PreparationProgramCache hit populated by compile_in_process (compile_workers=0)
+    #    returning a Triton CompiledKernel(module=None) hidden inside a closure.
+    triton_key = ProgramKey("triton", "b2" * 32, "cached_in_process_triton")
+    unloaded_triton = _make_fake_triton_kernel(triton_key)
+
+    @program_cache(scope="preparation")
+    def cached_triton_factory(tag):
+        return unloaded_triton
+
+    job = CompileJob.create("synthetic.triton:compile", "k")
+    monkeypatch.setattr(
+        session_module,
+        "describe_compilation",
+        lambda _job: CompilationPlan(_job, (triton_key,)),
+    )
+    available = set()
+    monkeypatch.setattr(
+        session_module,
+        "compiled_program_available",
+        lambda program: program in available,
+    )
+
+    def fake_compile_in_process(plans):
+        # Runs inside session._program_cache.activate() outside retain_compiled_programs().
+        cached_triton_factory("k")
+        for item in plans:
+            available.update(item.programs)
+
+    monkeypatch.setattr(session_module, "compile_in_process", fake_compile_in_process)
+
+    plan_triton = _synthetic_plan(
+        compile_jobs=lambda _c, _d: (job,),
+        materialize=lambda _sel, _dev: (lambda k=cached_triton_factory("k"): k[(1,)]()),
+    )
+    with _cpu_session(
+        tmp_path / "triton", autotune=True, prime=False, compile_workers=0
+    ) as engine:
+        with pytest.raises(RuntimeError, match="preparation left unloaded programs"):
+            engine.prepare(
+                (
+                    plan_triton.request(
+                        name="cached-triton",
+                        prepare_call=lambda _s: PreparedCall(run=lambda: None),
+                        benchmark_call=lambda _s: PreparedCall(run=lambda: None),
+                    ),
+                )
+            )
+
+    # 3. Plain dict hit (outside @program_cache) returning a live DeferredCuTeKernel
+    #    whose ProgramKey is in expected.
+    plain_key = ProgramKey("cute", "c3" * 32, "plain_dict_deferred_cute")
+    plain_deferred = DeferredCuTeKernel(plain_key, ("plain", "dict"))
+    plain_dict = {"k": plain_deferred}
+    plain_job = CompileJob.create("synthetic.plain:compile", "k")
+    monkeypatch.setattr(
+        session_module,
+        "describe_compilation",
+        lambda _job: CompilationPlan(_job, (plain_key,)),
+    )
+    monkeypatch.setattr(
+        session_module,
+        "compiled_program_available",
+        lambda program: program == plain_key,
+    )
+    plan_plain = _synthetic_plan(
+        compile_jobs=lambda _c, _d: (plain_job,),
+        materialize=lambda _sel, _dev: (lambda fn=plain_dict["k"]: fn()),
+    )
+    with _cpu_session(
+        tmp_path / "plain", autotune=True, prime=False, compile_workers=0
+    ) as engine:
+        with pytest.raises(RuntimeError, match="preparation left unloaded programs"):
+            engine.prepare(
+                (
+                    plan_plain.request(
+                        name="plain-dict-deferred",
+                        prepare_call=lambda _s: PreparedCall(run=lambda: None),
+                        benchmark_call=lambda _s: PreparedCall(run=lambda: None),
+                    ),
+                )
+            )
+
+
+def test_ep_moe_direct_topk_routes_gates_unsupported_weight_layouts():
+    """ep_moe disables direct_topk_routes for modelopt/trellis_t256 at num_tokens <= 8."""
+    from b12x.moe.ep_moe import _preparation as ep_prep
+
+    assert ep_prep._direct_topk_routes(4, "int32", "packed") is True
+    assert ep_prep._direct_topk_routes(8, "int64", "packed") is True
+    assert ep_prep._direct_topk_routes(8, "int32", "iq2_xs") is True
+    assert ep_prep._direct_topk_routes(8, "int32", "iq2_xxs") is True
+    assert ep_prep._direct_topk_routes(8, "int32", "q8_0") is True
+    assert ep_prep._direct_topk_routes(9, "int32", "packed") is False
+    assert ep_prep._direct_topk_routes(4, "int32", "modelopt") is False
+    assert ep_prep._direct_topk_routes(4, "int64", "modelopt") is False
+    assert ep_prep._direct_topk_routes(4, "int32", "trellis_t256") is False
+
+
 def test_all_registered_b12x_ops_and_comm_owners_expose_load_programs_carriers(
     monkeypatch,
 ):
@@ -1391,3 +1574,220 @@ def test_varlen_rmsnorm_and_vision_frozen_capture_without_prime(tmp_path):
     ref_vis = torch.nn.functional.gelu(vis_src.float()).bfloat16()
     assert torch.isfinite(vis_out).all()
     torch.testing.assert_close(vis_out, ref_vis, rtol=1e-2, atol=1e-2)
+
+
+def test_ep_moe_packed_and_modelopt_small_m_frozen_capture_without_prime(tmp_path):
+    """moe.ep_moe packed-route (m > 8) and small-M modelopt layout capture under session.freeze() with prime=False."""
+    device = _cuda_device()
+    from b12x.moe import ep_moe
+    from b12x.testing.reference.helpers import (
+        prepare_tp_moe_fp4_experts,
+        run_tp_moe_fp4,
+    )
+    from ..moe.test_fused_moe import make_modelopt_weights, prepare_experts
+
+    torch.manual_seed(20261229)
+
+    # 1. Two-rank packed-route EP (m = 24 > 8) partials sum to full W4A16 fused MoE.
+    global_e, hidden_size, intermediate_size = 7, 128, 128
+    m_packed, topk = 24, 3
+    a_packed = (torch.randn(m_packed, hidden_size, device=device) * 0.25).to(
+        torch.bfloat16
+    )
+    weights = make_modelopt_weights(
+        experts=global_e, hidden_size=hidden_size, intermediate_size=intermediate_size
+    )
+    topk_ids = torch.randint(
+        0, global_e, (m_packed, topk), dtype=torch.int32, device=device
+    )
+    topk_weights = torch.softmax(torch.randn(m_packed, topk, device=device), dim=-1)
+    global_experts = prepare_experts(a_packed, weights, torch.arange(global_e))
+    expected_packed = run_tp_moe_fp4(
+        a=a_packed,
+        experts=global_experts,
+        topk_weights=topk_weights,
+        topk_ids=topk_ids,
+        output=torch.empty_like(a_packed),
+        quant_mode="w4a16",
+    )
+
+    partials = []
+    for rank in range(2):
+        global_ids = torch.arange(rank, global_e, 2)
+        local_experts = prepare_experts(a_packed, weights, global_ids)._impl
+        expert_map_t = torch.full((global_e,), -1, dtype=torch.int32, device=device)
+        expert_map_t[global_ids.to(device=device)] = torch.arange(
+            global_ids.numel(), dtype=torch.int32, device=device
+        )
+        prepared_map = ep_moe.prepare_expert_map(
+            expert_map_t,
+            local_num_experts=local_experts.plan.num_experts,
+            global_num_experts=global_e,
+            device=device,
+        )
+        ep_out = torch.full_like(a_packed, float("nan"))
+        ep_caps = ep_moe.Caps(
+            max_tokens=m_packed,
+            num_topk=topk,
+            global_num_experts=global_e,
+            device=device,
+            weight_plan=local_experts.plan,
+        )
+        ep_plan = ep_moe.plan(
+            ep_caps,
+            expert_map=prepared_map,
+            invocation=ep_moe.invocation_from_tensors(
+                a=a_packed,
+                topk_ids=topk_ids,
+                topk_weights=topk_weights,
+                output=ep_out,
+                expert_map=prepared_map,
+            ),
+        )
+        with PreparationSession(
+            device=device,
+            autotune=False,
+            prime=False,
+            compile_workers=1,
+            cache_dir=str(tmp_path / f"rank{rank}"),
+        ) as session:
+            with session.prepare(
+                (
+                    ep_plan.request(
+                        name=f"ep-packed-{rank}",
+                        prepare_call=lambda _s: PreparedCall(run=lambda: None),
+                    ),
+                )
+            ):
+                session.freeze()
+                (ep_spec,) = ep_plan.scratch_specs()
+                ep_scratch = torch.empty(
+                    ep_spec.shape, dtype=ep_spec.dtype, device=device
+                )
+                ep_binding = ep_moe.bind(
+                    ep_plan,
+                    scratch=ep_scratch,
+                    a=a_packed,
+                    experts=local_experts,
+                    topk_weights=topk_weights,
+                    topk_ids=topk_ids,
+                    output=ep_out,
+                )
+                graph = torch.cuda.CUDAGraph()
+                try:
+                    with torch.cuda.graph(graph):
+                        ep_moe.run(binding=ep_binding)
+                    ep_out.fill_(float("nan"))
+                    graph.replay()
+                    torch.cuda.synchronize(device)
+                finally:
+                    graph.reset()
+                partials.append(ep_out.clone())
+
+    actual_packed = partials[0] + partials[1]
+    assert torch.isfinite(actual_packed).all()
+    torch.testing.assert_close(actual_packed, expected_packed, rtol=0.03, atol=0.03)
+
+    # 2. Small-M (m = 4 <= 8) shared ("nvfp4", "w4a16") modelopt weight layout
+    #    must disable direct_topk_routes and capture/replay cleanly under freeze().
+    m_small, topk_small = 4, 2
+    a_small = (torch.randn(m_small, hidden_size, device=device) * 0.25).to(
+        torch.bfloat16
+    )
+    w13, w13_scale, w13_alpha, w2, w2_scale, w2_alpha = weights
+    unit = torch.ones(global_e, dtype=torch.float32, device=device)
+    modelopt_experts = prepare_tp_moe_fp4_experts(
+        a=a_small,
+        a1_gscale=unit,
+        w1_fp4=w13.clone(),
+        w1_blockscale=w13_scale.clone(),
+        w1_alphas=w13_alpha.clone(),
+        a2_gscale=unit,
+        w2_fp4=w2.clone(),
+        w2_blockscale=w2_scale.clone(),
+        w2_alphas=w2_alpha.clone(),
+        activation="silu",
+        quant_mode="nvfp4",
+        a16_max_tokens=m_small,
+    )
+    assert modelopt_experts._impl.plan.w4a16_weight_layout == "modelopt"
+    small_ids = torch.randint(
+        0, global_e, (m_small, topk_small), dtype=torch.int64, device=device
+    )
+    small_weights = torch.softmax(
+        torch.randn(m_small, topk_small, device=device), dim=-1
+    )
+    expected_small = run_tp_moe_fp4(
+        a=a_small,
+        experts=global_experts,
+        topk_weights=small_weights,
+        topk_ids=small_ids,
+        output=torch.empty_like(a_small),
+        quant_mode="w4a16",
+    )
+    full_map = ep_moe.prepare_expert_map(
+        torch.arange(global_e, dtype=torch.int32, device=device),
+        local_num_experts=global_e,
+        global_num_experts=global_e,
+        device=device,
+    )
+    small_out = torch.full_like(a_small, float("nan"))
+    small_caps = ep_moe.Caps(
+        max_tokens=m_small,
+        num_topk=topk_small,
+        global_num_experts=global_e,
+        device=device,
+        weight_plan=modelopt_experts._impl.plan,
+    )
+    small_plan = ep_moe.plan(
+        small_caps,
+        expert_map=full_map,
+        invocation=ep_moe.invocation_from_tensors(
+            a=a_small,
+            topk_ids=small_ids,
+            topk_weights=small_weights,
+            output=small_out,
+            expert_map=full_map,
+        ),
+    )
+    with PreparationSession(
+        device=device,
+        autotune=False,
+        prime=False,
+        compile_workers=1,
+        cache_dir=str(tmp_path / "modelopt"),
+    ) as session:
+        with session.prepare(
+            (
+                small_plan.request(
+                    name="ep-modelopt-small-m",
+                    prepare_call=lambda _s: PreparedCall(run=lambda: None),
+                ),
+            )
+        ):
+            session.freeze()
+            (small_spec,) = small_plan.scratch_specs()
+            small_scratch = torch.empty(
+                small_spec.shape, dtype=small_spec.dtype, device=device
+            )
+            small_binding = ep_moe.bind(
+                small_plan,
+                scratch=small_scratch,
+                a=a_small,
+                experts=modelopt_experts._impl,
+                topk_weights=small_weights,
+                topk_ids=small_ids,
+                output=small_out,
+            )
+            graph = torch.cuda.CUDAGraph()
+            try:
+                with torch.cuda.graph(graph):
+                    ep_moe.run(binding=small_binding)
+                small_out.fill_(float("nan"))
+                graph.replay()
+                torch.cuda.synchronize(device)
+            finally:
+                graph.reset()
+
+    assert torch.isfinite(small_out).all()
+    torch.testing.assert_close(small_out, expected_small, rtol=0.03, atol=0.03)

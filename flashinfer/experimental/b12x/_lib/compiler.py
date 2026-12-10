@@ -2404,7 +2404,7 @@ def compile(
     compiled = _memory_cache_get(memory_cache_key)
     if compiled is not None:
         for program in getattr(compiled, "__b12x_programs__", ()):
-            record_program(program)
+            record_program(program, compiled)
         return compiled
     from b12x._lib.runtime_control import (
         raise_if_kernel_resolution_frozen,
@@ -2455,7 +2455,7 @@ def compile(
             compiled = _memory_cache_get(memory_cache_key)
             if compiled is not None:
                 for existing_program in getattr(compiled, "__b12x_programs__", ()):
-                    record_program(existing_program)
+                    record_program(existing_program, compiled)
                 return compiled
 
             compiled = _load_cute_compile_from_disk(cache_key)

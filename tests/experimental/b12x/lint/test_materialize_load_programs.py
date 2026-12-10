@@ -125,9 +125,9 @@ def _find_plan_materialize_missing_load_programs(
                 if cname == "load_programs":
                     return True
                 if isinstance(call.func, ast.Name):
-                    for _, helper_node in _resolve_target(scope, call.func.id):
+                    for qname, helper_node in _resolve_target(scope, call.func.id):
                         helper_scope = (
-                            (*scope, helper_node.name)
+                            tuple(qname.split("."))
                             if isinstance(
                                 helper_node, (ast.FunctionDef, ast.AsyncFunctionDef)
                             )
@@ -325,5 +325,23 @@ def test_detector_rejects_materialize_without_load_programs_and_allows_valid_pat
     )
     found, count = _find_plan_materialize_missing_load_programs(
         good_helper, "synthetic.py"
+    )
+    assert count == 1 and found == []
+
+    good_outer_nested_helper = ast.parse(
+        "def _outer(p):\n"
+        "    def _inner(x):\n"
+        "        load_programs(x)\n"
+        "    _inner(p)\n"
+        "    return State(p)\n"
+        "def make():\n"
+        "    def _inner(x):\n"
+        "        return x\n"
+        "    def materialize(sel, dev):\n"
+        "        return _outer(compile_it(dev))\n"
+        "    return Plan(_materialize=materialize)\n"
+    )
+    found, count = _find_plan_materialize_missing_load_programs(
+        good_outer_nested_helper, "synthetic.py"
     )
     assert count == 1 and found == []
