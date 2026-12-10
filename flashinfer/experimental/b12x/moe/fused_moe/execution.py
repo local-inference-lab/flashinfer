@@ -28,6 +28,7 @@ class ExecutionCapacity:
     output_layout: str = "token"
     input_format: str = "bf16"
     reserve_sms: int = 0
+    skip_zero_scatter: bool = False
 
     def __post_init__(self):
         if self.output_layout not in ("token", "routes"):
@@ -40,6 +41,8 @@ class ExecutionCapacity:
             or self.reserve_sms < 0
         ):
             raise ValueError("reserve_sms must be a non-negative integer")
+        if not isinstance(self.skip_zero_scatter, bool):
+            raise TypeError("skip_zero_scatter must be a boolean")
         max_tokens, top_k = int(self.max_tokens), int(self.top_k)
         if max_tokens <= 0 or top_k <= 0:
             raise ValueError("max_tokens and top_k must be positive")

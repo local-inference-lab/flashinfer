@@ -15,16 +15,18 @@ class DynamicLaunchParams:
         self,
         row_counts: cute.Tensor,
         gate_tile_cnt: Int32,
+        skip_zero_scatter: Int32 = Int32(0),
         *,
         loc=None,
     ):
         self.row_counts = row_counts
         self.gate_tile_cnt = gate_tile_cnt
+        self.skip_zero_scatter = skip_zero_scatter
         self._loc = loc
 
     def __extract_mlir_values__(self):
         values, self._values_pos = [], []
-        for obj in [self.row_counts, self.gate_tile_cnt]:
+        for obj in [self.row_counts, self.gate_tile_cnt, self.skip_zero_scatter]:
             obj_values = extract_mlir_values(obj)
             values += obj_values
             self._values_pos.append(len(obj_values))
@@ -33,7 +35,7 @@ class DynamicLaunchParams:
     def __new_from_mlir_values__(self, values):
         obj_list = []
         for obj, n_items in zip(
-            [self.row_counts, self.gate_tile_cnt],
+            [self.row_counts, self.gate_tile_cnt, self.skip_zero_scatter],
             self._values_pos,
             strict=True,
         ):

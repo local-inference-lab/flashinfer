@@ -271,7 +271,15 @@ def _p8_st_global_v2_u32(ptr: Int64, u0: Uint32, u1: Uint32, *, loc=None, ip=Non
 class P8CoupledTopKSumKernel:
     threads_per_cta = 128
 
-    def __init__(self, *, topk: int = 8, hidden: int = 4096, experts: int = 288):
+    def __init__(
+        self,
+        *,
+        topk: int = 8,
+        hidden: int = 4096,
+        experts: int = 288,
+        use_pdl: bool = True,
+        accumulate_output: bool = False,
+    ):
         if topk <= 0 or hidden <= 0 or hidden % 512 or experts <= 0:
             raise ValueError(
                 f"P8 coupled reducer requires positive topk/experts and 512-aligned hidden; "
@@ -280,6 +288,8 @@ class P8CoupledTopKSumKernel:
         self.topk = int(topk)
         self.hidden = int(hidden)
         self.experts = int(experts)
+        self.use_pdl = bool(use_pdl)
+        self.accumulate_output = bool(accumulate_output)
 
     @cute.jit
     def __call__(
@@ -313,6 +323,7 @@ class P8CoupledTopKSumKernel:
             grid=(active_m * Int32(self.hidden // 512), 1, 1),
             block=(self.threads_per_cta, 1, 1),
             stream=stream,
+            use_pdl=self.use_pdl,
         )
 
     @cute.jit
@@ -348,6 +359,7 @@ class P8CoupledTopKSumKernel:
             grid=(active_m, 1, 1),
             block=(self.threads_per_cta, 1, 1),
             stream=stream,
+            use_pdl=self.use_pdl,
         )
 
     @cute.jit
@@ -404,6 +416,7 @@ class P8CoupledTopKSumKernel:
             grid=(active_m * Int32(self.hidden // 512), 1, 1),
             block=(self.threads_per_cta, 1, 1),
             stream=stream,
+            use_pdl=self.use_pdl,
         )
 
     @cute.jit
@@ -462,6 +475,7 @@ class P8CoupledTopKSumKernel:
             grid=(active_m, 1, 1),
             block=(self.threads_per_cta, 1, 1),
             stream=stream,
+            use_pdl=self.use_pdl,
         )
 
     @cute.jit
@@ -514,12 +528,19 @@ class P8CoupledTopKSumKernel:
             y2 = half * (x0_2 - x1_2 - x2_2 + x3_2)
             y3 = half * (x0_3 - x1_3 - x2_3 + x3_3)
 
-        u01 = pack_f32x2_to_bfloat2(y0, y1)
-        u23 = pack_f32x2_to_bfloat2(y2, y3)
         out_elem = Int64(token) * Int64(self.hidden) + Int64(
             out_block_col + warp * Int32(128) + (lane << Int32(2))
         )
-        _p8_st_global_v2_u32(get_ptr_as_int64(output, out_elem), u01, u23)
+        out_ptr = get_ptr_as_int64(output, out_elem)
+        if cutlass.const_expr(self.accumulate_output):
+            e0, e1, e2, e3 = _p8_ld_global_bf16x4_to_f32x4(out_ptr)
+            y0 = y0 + e0
+            y1 = y1 + e1
+            y2 = y2 + e2
+            y3 = y3 + e3
+        u01 = pack_f32x2_to_bfloat2(y0, y1)
+        u23 = pack_f32x2_to_bfloat2(y2, y3)
+        _p8_st_global_v2_u32(out_ptr, u01, u23)
 
     @cute.jit
     def _effective_route_weight(
@@ -944,6 +965,9 @@ class P8CoupledTopKSumKernel:
         reduced_ptr = cute.arch.alloc_smem(cutlass.Float32, 512, alignment=16)
         smem_base = shared_ptr_to_u32(reduced_ptr)
 
+        if cutlass.const_expr(self.use_pdl):
+            cute.arch.griddepcontrol_wait()
+
         if token < active_m:
             out_block_col = block * Int32(512)
             col = out_block_col + warp * Int32(128) + (lane << Int32(2))
@@ -960,6 +984,9 @@ class P8CoupledTopKSumKernel:
                 self.hidden,
                 out_block_col,
             )
+        if cutlass.const_expr(self.use_pdl):
+            cute.arch.sync_threads()
+            cute.arch.griddepcontrol_launch_dependents()
 
     @cute.kernel
     def kernel_strip(
@@ -981,6 +1008,9 @@ class P8CoupledTopKSumKernel:
         reduced_ptr = cute.arch.alloc_smem(cutlass.Float32, 512, alignment=16)
         smem_base = shared_ptr_to_u32(reduced_ptr)
 
+        if cutlass.const_expr(self.use_pdl):
+            cute.arch.griddepcontrol_wait()
+
         if token < active_m:
             local = warp * Int32(128) + (lane << Int32(2))
             out_block_col = strip_idx * Int32(512)
@@ -997,6 +1027,9 @@ class P8CoupledTopKSumKernel:
                 512,
                 out_block_col,
             )
+        if cutlass.const_expr(self.use_pdl):
+            cute.arch.sync_threads()
+            cute.arch.griddepcontrol_launch_dependents()
 
     @cute.kernel
     def kernel_fp16(
@@ -1022,6 +1055,9 @@ class P8CoupledTopKSumKernel:
         reduced_ptr = cute.arch.alloc_smem(cutlass.Float32, 512, alignment=16)
         smem_base = shared_ptr_to_u32(reduced_ptr)
 
+        if cutlass.const_expr(self.use_pdl):
+            cute.arch.griddepcontrol_wait()
+
         if token < active_m:
             out_block_col = block * Int32(512)
             u32_col = (
@@ -1043,6 +1079,9 @@ class P8CoupledTopKSumKernel:
                 p8_intermediate,
                 False,
             )
+        if cutlass.const_expr(self.use_pdl):
+            cute.arch.sync_threads()
+            cute.arch.griddepcontrol_launch_dependents()
 
     @cute.kernel
     def kernel_strip_fp16(
@@ -1066,6 +1105,9 @@ class P8CoupledTopKSumKernel:
         reduced_ptr = cute.arch.alloc_smem(cutlass.Float32, 512, alignment=16)
         smem_base = shared_ptr_to_u32(reduced_ptr)
 
+        if cutlass.const_expr(self.use_pdl):
+            cute.arch.griddepcontrol_wait()
+
         if token < active_m:
             u32_col = warp * Int32(64) + (lane << Int32(1))
             out_block_col = strip_idx * Int32(512)
@@ -1085,6 +1127,9 @@ class P8CoupledTopKSumKernel:
                 p8_intermediate,
                 True,
             )
+        if cutlass.const_expr(self.use_pdl):
+            cute.arch.sync_threads()
+            cute.arch.griddepcontrol_launch_dependents()
 
 
 __all__ = ["P8CoupledTopKSumKernel"]

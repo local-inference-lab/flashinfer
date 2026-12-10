@@ -422,7 +422,10 @@ class P8H128NarrowFC1Kernel(P8W4A8MaterializedPhase1Kernel):
         work_counter: cute.Tensor | None = None,
     ):
         counter = expert_tile_base if work_counter is None else work_counter
-        grid_z = max_active_clusters * Int32(self.cta_budget)
+        sm_budget = max_active_clusters
+        if sm_budget < Int32(1):
+            sm_budget = Int32(1)
+        grid_z = sm_budget * Int32(self.cta_budget)
         min_blocks = self.cta_budget
         if cutlass.const_expr(self._split_k_supported()):
             num_routes = Int32(task_expert.shape[0])
@@ -442,13 +445,15 @@ class P8H128NarrowFC1Kernel(P8W4A8MaterializedPhase1Kernel):
                     and getattr(self, "p8_grouped_rp2", False)
                 ):
                     min_blocks = 4
-                    if grid_z > Int32(752):
-                        grid_z = Int32(752)
+                    max_grid_4 = sm_budget * Int32(4)
+                    if grid_z > max_grid_4:
+                        grid_z = max_grid_4
                 else:
                     min_blocks = 3
             elif cutlass.const_expr(getattr(self, "p8_grouped_rp2", False)):
-                if grid_z > Int32(376):
-                    grid_z = Int32(376)
+                max_grid_2 = sm_budget * Int32(2)
+                if grid_z > max_grid_2:
+                    grid_z = max_grid_2
             self.kernel(
                 cute.recast_tensor(packed_a_storage, cutlass.Uint32),
                 scale_storage,
@@ -480,7 +485,7 @@ class P8H128NarrowFC1Kernel(P8W4A8MaterializedPhase1Kernel):
             )
         else:
             if cutlass.const_expr(getattr(self, "p8_grouped_1plane", False)):
-                grid_z = Int32(752)
+                grid_z = sm_budget * Int32(4)
                 min_blocks = 4
             self.kernel(
                 cute.recast_tensor(packed_a_storage, cutlass.Uint32),

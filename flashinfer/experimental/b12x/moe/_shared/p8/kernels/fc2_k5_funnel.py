@@ -272,7 +272,10 @@ class P8SmallMPhase2Kernel(P8W4A8MaterializedPhase2Kernel):
         """Extend the 16-argument parent launch ABI with scale_component and per-expert rate tables."""
 
         counter = expert_tile_base if work_counter is None else work_counter
-        grid_z = Int32(564)
+        sm_budget = max_active_clusters
+        if sm_budget < Int32(1):
+            sm_budget = Int32(1)
+        grid_z = sm_budget * Int32(3)
         min_blocks = 2
         if cutlass.const_expr(
             getattr(self, "per_expert_rates", False)
@@ -292,12 +295,13 @@ class P8SmallMPhase2Kernel(P8W4A8MaterializedPhase2Kernel):
             and not getattr(self, "p8_down_remainder", False)
         ):
             grid_z = Int32(scatter_output.shape[0]) * packed_output_tiles * Int32(2)
+            max_grid_4 = sm_budget * Int32(4)
             if cutlass.const_expr(getattr(self, "p8_grouped_1plane", False)):
-                grid_z = Int32(752)
+                grid_z = max_grid_4
                 min_blocks = 4
             elif cutlass.const_expr(getattr(self, "p8_grouped_rp2", False)):
-                if grid_z > Int32(752):
-                    grid_z = Int32(752)
+                if grid_z > max_grid_4:
+                    grid_z = max_grid_4
                 min_blocks = 4
             else:
                 min_blocks = 3
@@ -2233,6 +2237,7 @@ class P8SmallMPhase2Kernel(P8W4A8MaterializedPhase2Kernel):
                 cute.arch.sync_threads()
                 task_slot += Int32(gdimz)
         if cutlass.const_expr(getattr(self, "p8_use_pdl", False)):
+            cute.arch.sync_threads()
             cute.arch.griddepcontrol_launch_dependents()
 
 

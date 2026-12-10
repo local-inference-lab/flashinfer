@@ -351,3 +351,12 @@ def test_public_boundary_exports_persistent():
     assert set(expected_persistent) == set(persistent.__all__)
     for name in expected_persistent:
         assert getattr(persistent, name) is not None, f"missing persistent.{name}"
+
+
+def test_public_boundary_exports_fused_moe():
+    from b12x.moe import fused_moe
+    from b12x.moe.fused_moe import _binding_ops
+
+    assert fused_moe.scale_templates is _binding_ops._scale_templates
+    assert fused_moe.resolve_scale_buffers is _binding_ops._resolve_scale_buffers
+    assert fused_moe.release_weight_views is _binding_ops.release_weight_views

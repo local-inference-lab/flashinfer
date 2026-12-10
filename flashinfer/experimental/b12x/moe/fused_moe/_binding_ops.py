@@ -2,10 +2,26 @@
 
 from copy import copy
 from dataclasses import dataclass, replace
+import math
 
 import torch
 
 from b12x.preparation.types import plan_from_handle, require_prepared
+
+_PRE_PHASE2_EVENTS: dict[int, torch.cuda.Event] = {}
+
+
+def register_pre_phase2_event(slot: int, event: torch.cuda.Event) -> None:
+    """Register a CUDA event to wait on immediately before W4A8 Phase 2."""
+    slot_id = int(slot)
+    if slot_id == 0:
+        raise ValueError("pre_phase2_event slot must be non-zero")
+    _PRE_PHASE2_EVENTS[slot_id] = event
+
+
+def pop_pre_phase2_event(slot: int) -> torch.cuda.Event | None:
+    """Consume and return the registered pre-Phase-2 CUDA event for ``slot``."""
+    return _PRE_PHASE2_EVENTS.pop(int(slot), None)
 
 
 @dataclass(frozen=True)
@@ -32,7 +48,9 @@ class _ScaleTemplates:
     aliases: tuple
 
 
-def _scale_templates(experts):
+def scale_templates(experts):
+    """Return cached or derived CSF scale-plane layout metadata for ``experts``."""
+    experts = getattr(experts, "_impl", experts)
     metadata = getattr(experts, "_csf_scale_templates", None)
     if metadata is not None:
         return metadata
@@ -61,6 +79,9 @@ def _scale_templates(experts):
         _ScaleLayout.of(experts.nvfp4_csf.active),
         tuple(aliases),
     )
+
+
+_scale_templates = scale_templates
 
 
 def release_weight_views(experts):
@@ -185,12 +206,26 @@ def release_scale_templates(experts, plan):
 
 def scale_buffers(binding):
     """Expose CSF planes as reads or mutations according to the invocation."""
+    from . import _impl
+
     if hasattr(binding, "experts"):
         experts = binding.experts
         decoder = experts.nvfp4_csf
         if decoder is None or binding.execution_plan.decode_config.csf_inline_scales:
             return [], []
+        if _impl._binding_uses_asym_csf_phase2(binding):
+            asym_buffers = [
+                experts.w1_blockscale.view(torch.uint8),
+                decoder.active,
+            ]
+            writes = not binding.scales_expanded and not binding.skip_w1_csf_decode
+            return ([], asym_buffers) if writes else (asym_buffers, [])
         writes = not binding.scales_expanded or binding.implementation == "micro"
+        if writes and _impl._binding_supports_split_csf_sfb(binding):
+            return [], [
+                experts.w1_blockscale.view(torch.uint8),
+                decoder.active,
+            ]
     else:
         experts = binding.state.experts._impl
         decoder = binding.state.scale_decoder
@@ -222,6 +257,7 @@ def _scale_view(experts, buffers, decoder=None):
             raise ValueError("CSF scale buffers must preserve prepared tensor metadata")
     # Weight values were validated at preparation; only mutable storage is rebound.
     result = copy(experts)
+    object.__setattr__(result, "_csf_scale_templates", metadata)
     object.__setattr__(result, "w1_blockscale", buffers[0])
     object.__setattr__(result, "w2_blockscale", buffers[1])
     representation = experts.representation
@@ -246,9 +282,69 @@ def _scale_view(experts, buffers, decoder=None):
     return result
 
 
+def resolve_scale_buffers(experts, buffers):
+    """Expand 2-buffer or 3-buffer CSF scale storage into ``[w1, w2, active]``."""
+    experts = getattr(experts, "_impl", experts)
+    if len(buffers) == 3:
+        return list(buffers)
+    if len(buffers) != 2:
+        raise ValueError("CSF execution requires two scale planes and routing storage")
+    metadata = scale_templates(experts)
+    w2_layout = metadata.planes[1]
+    w2_nbytes = math.prod(w2_layout.shape) * w2_layout.dtype.itemsize
+    w1_u8 = buffers[0].view(torch.uint8)
+    if not w1_u8.is_contiguous() or w1_u8.numel() < w2_nbytes:
+        raise ValueError("CSF scale buffers must preserve prepared tensor metadata")
+    w2_u8 = (
+        w1_u8.reshape(-1)[:w2_nbytes]
+        .view(w2_layout.dtype)
+        .reshape(w2_layout.shape)
+        .view(torch.uint8)
+    )
+    return [buffers[0], w2_u8, buffers[1]]
+
+
+_resolve_scale_buffers = resolve_scale_buffers
+
+
 def _bind_scale_buffers(binding, buffers):
+    from . import _impl
+
     if not buffers:
         return binding
+    asym_p2 = _impl._binding_uses_asym_csf_phase2(binding)
+    if len(buffers) == 2 and (
+        asym_p2 or _impl._binding_supports_split_csf_sfb(binding)
+    ):
+        experts = binding.experts
+        metadata = _scale_templates(experts)
+        active = metadata.active
+        if (
+            buffers[1].shape != active.shape
+            or buffers[1].stride() != active.stride
+            or buffers[1].dtype != active.dtype
+            or buffers[1].device != active.device
+        ):
+            raise ValueError(
+                "CSF routing storage must preserve prepared tensor metadata"
+            )
+        w2_layout = metadata.planes[1]
+        w2_nbytes = math.prod(w2_layout.shape) * w2_layout.dtype.itemsize
+        w1_u8 = buffers[0].view(torch.uint8)
+        if asym_p2 and (not w1_u8.is_contiguous() or w1_u8.numel() < w2_nbytes):
+            resolved = [
+                buffers[0],
+                experts.w2_blockscale.view(torch.uint8),
+                buffers[1],
+            ]
+        else:
+            resolved = _resolve_scale_buffers(experts, buffers)
+        decoder = replace(experts.nvfp4_csf, active=resolved[2])
+        return replace(
+            binding,
+            experts=_scale_view(experts, resolved, decoder),
+            share_csf_sfb=not asym_p2,
+        )
     if len(buffers) != 3:
         raise ValueError("CSF execution requires two scale planes and routing storage")
     decoder = (
@@ -302,8 +398,15 @@ def prepared_moe_out(
     output_expert_map: torch.Tensor | None,
     scales_expanded: bool,
     a4_prefill: bool | None,
+    skip_zero_scatter: bool = False,
+    pre_phase2_stream: int = 0,
+    pre_phase2_event_slot: int = 0,
+    skip_w1_csf_decode: bool = False,
 ) -> None:
     state = require_prepared(plan_from_handle(plan_handle), "moe.decode", a.device)
+    pre_phase2_event = (
+        pop_pre_phase2_event(pre_phase2_event_slot) if pre_phase2_event_slot else None
+    )
     scale_buffers = scale_storage or scale_inputs
     binding = state.bind(
         a=a,
@@ -318,7 +421,11 @@ def prepared_moe_out(
         route_expert_map=route_expert_map,
         output_expert_map=output_expert_map,
         scales_expanded=scales_expanded,
+        skip_w1_csf_decode=skip_w1_csf_decode,
         a4_prefill=a4_prefill,
+        skip_zero_scatter=skip_zero_scatter,
+        pre_phase2_event=pre_phase2_event,
+        pre_phase2_stream=pre_phase2_stream,
         _scale_buffers=scale_buffers,
         _weight_views_cache=_weight_views_cache(state, scale_buffers),
     )
@@ -343,6 +450,10 @@ def _fake(
     output_expert_map,
     scales_expanded,
     a4_prefill,
+    skip_zero_scatter=False,
+    pre_phase2_stream=0,
+    pre_phase2_event_slot=0,
+    skip_w1_csf_decode=False,
 ) -> None:
     pass
 
@@ -393,15 +504,29 @@ def prepared_moe_prequant_out(
     output_expert_map: torch.Tensor | None,
     scales_expanded: bool,
     a4_prefill: bool | None,
+    skip_zero_scatter: bool = False,
+    pre_phase2_stream: int = 0,
+    pre_phase2_event_slot: int = 0,
+    skip_w1_csf_decode: bool = False,
 ) -> None:
     state = require_prepared(plan_from_handle(plan_handle), "moe.decode", a.device)
+    pre_phase2_event = (
+        pop_pre_phase2_event(pre_phase2_event_slot) if pre_phase2_event_slot else None
+    )
     variant = (
         state.for_tokens(int(a.shape[0])) if hasattr(state, "for_tokens") else state
     )
     if getattr(variant.scratch.caps, "prequantized_input", False):
         m, k = int(a.shape[0]), int(a.shape[1])
-        bind_a = prequant_a_values.view(torch.float8_e4m3fn).view(m, k)
-        bind_scales = prequant_a_scales.view(m, k // 32)
+        bind_a = prequant_a_values.view(torch.float8_e4m3fn)
+        if bind_a.ndim != 2 or tuple(bind_a.shape) != (m, k):
+            bind_a = bind_a.view(m, k)
+        bind_scales = (
+            prequant_a_scales
+            if prequant_a_scales.ndim == 2
+            and tuple(prequant_a_scales.shape) == (m, k // 32)
+            else prequant_a_scales.view(m, k // 32)
+        )
         bind_kwargs = dict(a=bind_a, a_scales=bind_scales)
     else:
         bind_kwargs = dict(
@@ -423,7 +548,11 @@ def prepared_moe_prequant_out(
         route_expert_map=route_expert_map,
         output_expert_map=output_expert_map,
         scales_expanded=scales_expanded,
+        skip_w1_csf_decode=skip_w1_csf_decode,
         a4_prefill=a4_prefill,
+        skip_zero_scatter=skip_zero_scatter,
+        pre_phase2_event=pre_phase2_event,
+        pre_phase2_stream=pre_phase2_stream,
         _scale_buffers=scale_buffers,
         _weight_views_cache=_weight_views_cache(state, scale_buffers),
     )
@@ -450,6 +579,10 @@ def _fake_prequant(
     output_expert_map,
     scales_expanded,
     a4_prefill,
+    skip_zero_scatter=False,
+    pre_phase2_stream=0,
+    pre_phase2_event_slot=0,
+    skip_w1_csf_decode=False,
 ) -> None:
     pass
 
@@ -821,8 +954,15 @@ def prepared_moe_mxfp8_out(
     output_expert_map: torch.Tensor | None,
     scales_expanded: bool,
     a4_prefill: bool | None,
+    skip_zero_scatter: bool = False,
+    pre_phase2_stream: int = 0,
+    pre_phase2_event_slot: int = 0,
+    skip_w1_csf_decode: bool = False,
 ) -> None:
     state = require_prepared(plan_from_handle(plan_handle), "moe.decode", a.device)
+    pre_phase2_event = (
+        pop_pre_phase2_event(pre_phase2_event_slot) if pre_phase2_event_slot else None
+    )
     scale_buffers = scale_storage or scale_inputs
     binding = state.bind(
         a=a,
@@ -838,7 +978,11 @@ def prepared_moe_mxfp8_out(
         route_expert_map=route_expert_map,
         output_expert_map=output_expert_map,
         scales_expanded=scales_expanded,
+        skip_w1_csf_decode=skip_w1_csf_decode,
         a4_prefill=a4_prefill,
+        skip_zero_scatter=skip_zero_scatter,
+        pre_phase2_event=pre_phase2_event,
+        pre_phase2_stream=pre_phase2_stream,
         _scale_buffers=scale_buffers,
         _weight_views_cache=_weight_views_cache(state, scale_buffers),
     )
@@ -864,6 +1008,10 @@ def _fake_mxfp8(
     output_expert_map,
     scales_expanded,
     a4_prefill,
+    skip_zero_scatter=False,
+    pre_phase2_stream=0,
+    pre_phase2_event_slot=0,
+    skip_w1_csf_decode=False,
 ) -> None:
     pass
 

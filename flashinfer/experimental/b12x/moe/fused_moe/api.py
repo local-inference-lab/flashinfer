@@ -13,6 +13,7 @@ from ...preparation.types import FrozenMapping, Plan, require_prepared
 from . import META
 from ._binding_ops import (
     materialize_scale_templates,
+    pop_pre_phase2_event,
     prepared_moe_a4_prequant_out,
     prepared_moe_a4_quant_out,
     prepared_moe_mxfp8_out,
@@ -22,9 +23,12 @@ from ._binding_ops import (
     prepared_nvfp4_prefill_direct_pool_prepare,
     prepared_nvfp4_prefill_direct_pool_wave,
     prepared_routed_moe_out,
+    register_pre_phase2_event,
     release_scale_templates,
     release_weight_views,
+    resolve_scale_buffers,
     scale_buffers,
+    scale_templates,
     supports_prequant_a4,
     supports_prequant_mxfp8,
 )
@@ -52,6 +56,15 @@ from ._token_outer import (
 )
 from .config import TrellisConfig
 from ._routing_ops import route_topk_out
+from .._fused_router_topk import (
+    FUSED_ROUTER_TOPK_MAX_ROWS,
+    FusedRouterTopKKernel,
+    compile_fused_router_topk,
+    fused_router_topk_counter_shape,
+    fused_router_topk_partials_shape,
+    fused_router_topk_split_k,
+    supports_fused_router_topk,
+)
 from ._tuning import (
     MoeDecodeConfig,
     MoeDecodeQuery,
@@ -107,6 +120,10 @@ from .weights import (
     WeightEncoding,
     WeightPacking,
 )
+
+
+MOE_SUPPORTS_ASYM_CSF_PHASE2 = True
+MOE_SUPPORTS_SPLIT_SKIP_W1_CSF = True
 
 
 def plan_weights(**kwargs):
@@ -264,7 +281,11 @@ def bind(plan: Plan, **kwargs: Any) -> Binding:
     )
 
 
-def run(*, binding: Binding):
+def run(
+    *,
+    binding: Binding,
+    pre_phase2_event: torch.cuda.Event | None = None,
+):
     """Run a binding through its prepared or heuristic native launch path."""
     plan = binding.plan
     if plan is not None:
@@ -277,7 +298,11 @@ def run(*, binding: Binding):
         from torch.fx.experimental.proxy_tensor import get_proxy_mode
 
         if torch.compiler.is_compiling() or get_proxy_mode() is not None:
-            from ._binding_ops import prepared_moe_out, scale_buffers
+            from ._binding_ops import (
+                prepared_moe_mxfp8_out,
+                prepared_moe_out,
+                scale_buffers,
+            )
 
             output = (
                 binding.output_cast_target
@@ -304,6 +329,30 @@ def run(*, binding: Binding):
                     binding.scales_expanded,
                 )
                 return output
+            if getattr(binding, "a_scales", None) is not None:
+                prepared_moe_mxfp8_out(
+                    binding.a,
+                    binding.a_scales,
+                    binding.topk_weights,
+                    binding.topk_ids,
+                    output,
+                    binding.compiler_scratch,
+                    *scale_buffers(binding),
+                    plan._handle,
+                    binding.input_scales_static,
+                    binding.fast_math,
+                    binding.activation_amax,
+                    binding.layer_idx,
+                    binding.route_expert_map,
+                    binding.output_expert_map,
+                    binding.scales_expanded,
+                    binding.compiler_a4_prefill,
+                    binding.skip_zero_scatter,
+                    binding.pre_phase2_stream,
+                    0,
+                    binding.skip_w1_csf_decode,
+                )
+                return output
             prepared_moe_out(
                 binding.a,
                 binding.topk_weights,
@@ -320,6 +369,10 @@ def run(*, binding: Binding):
                 binding.output_expert_map,
                 binding.scales_expanded,
                 binding.compiler_a4_prefill,
+                binding.skip_zero_scatter,
+                binding.pre_phase2_stream,
+                0,
+                binding.skip_w1_csf_decode,
             )
             return output
     from ._token_outer import TokenOuterBinding
@@ -338,7 +391,7 @@ def run(*, binding: Binding):
             image_mask=binding.image_mask,
             num_valid_tokens=binding.num_valid_tokens,
         )
-    return _run(binding=binding)
+    return _run(binding=binding, pre_phase2_event=pre_phase2_event)
 
 
 def expand_scales(experts: PreparedExperts) -> bool:
@@ -358,6 +411,62 @@ def expand_scales(experts: PreparedExperts) -> bool:
     with torch.cuda.device(experts.device):
         decoder.decode_all(impl.w1_blockscale, impl.w2_blockscale)
     return True
+
+
+def expand_w1_scales(experts: PreparedExperts) -> bool:
+    """Expand every expert's FC1 (w13) NVFP4-CSF scales into ``w1_blockscale`` only.
+
+    Intended for asymmetric Phase-2 CSF execution (``csf_inline_phase2=True``),
+    where Phase 2 decodes compact CSF inline and never touches ``w2_blockscale``
+    or overwrites ``w1_blockscale``. A subsequent
+    ``bind(..., skip_w1_csf_decode=True)`` reuses ``w1_blockscale`` directly.
+    Returns False, doing nothing, for experts without NVFP4-CSF scales.
+    """
+    impl = experts._impl
+    decoder = getattr(impl, "nvfp4_csf", None)
+    if decoder is None:
+        return False
+    with torch.cuda.device(experts.device):
+        decoder.decode_all(impl.w1_blockscale, impl.w2_blockscale, plane_select=1)
+    return True
+
+
+def uses_asym_csf_phase2(
+    plan: Plan,
+    *,
+    num_tokens: int,
+    a4_prefill: bool | None = None,
+    route_ids_dtype: torch.dtype = torch.int32,
+    has_route_map: bool = False,
+    collect_activation_amax: bool = False,
+    scales_expanded: bool = False,
+) -> bool:
+    """Whether a prepared invocation runs Phase 2 with inline CSF while Phase 1 uses external ``w1_blockscale``.
+
+    When True, Phase 2 never overwrites ``w1_blockscale``, so Half B of a dense
+    TBO split may safely pass ``skip_w1_csf_decode=True`` to reuse Half A's
+    expanded ``w1_blockscale`` without re-running ``nvfp4_csf_Pair(w13)``.
+    """
+    if getattr(plan, "_prepared", None) is None:
+        raise RuntimeError("scale-consumer queries require a prepared MoE plan")
+    state = require_prepared(plan, "moe.decode")
+    if hasattr(state, "for_tokens"):
+        state = state.for_tokens(
+            num_tokens,
+            a4_prefill=a4_prefill,
+            route_ids_dtype=route_ids_dtype,
+            has_route_map=has_route_map,
+            collect_activation_amax=collect_activation_amax,
+            scales_expanded=scales_expanded,
+        )
+    return state.uses_asym_csf_phase2(
+        num_tokens=num_tokens,
+        a4_prefill=a4_prefill,
+        route_ids_dtype=route_ids_dtype,
+        has_route_map=has_route_map,
+        collect_activation_amax=collect_activation_amax,
+        scales_expanded=scales_expanded,
+    )
 
 
 def uses_expanded_nvfp4_scales(
@@ -747,8 +856,14 @@ __all__ = [
     "bind",
     "bind_route",
     "bind_sparse",
+    "MOE_SUPPORTS_ASYM_CSF_PHASE2",
+    "MOE_SUPPORTS_SPLIT_SKIP_W1_CSF",
     "expand_scales",
+    "expand_w1_scales",
+    "uses_asym_csf_phase2",
     "uses_expanded_nvfp4_scales",
+    "register_pre_phase2_event",
+    "pop_pre_phase2_event",
     "is_supported",
     "nvfp4_decode_tc_direct_pool_supported",
     "nvfp4_prefill_direct_pool_supported",
@@ -782,7 +897,9 @@ __all__ = [
     "prepared_routed_moe_out",
     "release_scale_templates",
     "release_weight_views",
+    "resolve_scale_buffers",
     "scale_buffers",
+    "scale_templates",
     "supports_prequant_a4",
     "supports_prequant_mxfp8",
     "supports_route_output",
@@ -791,4 +908,11 @@ __all__ = [
     "token_outer_tasks",
     "w4a8_rp_shape",
     "w4a8_sfb_shape",
+    "FUSED_ROUTER_TOPK_MAX_ROWS",
+    "FusedRouterTopKKernel",
+    "compile_fused_router_topk",
+    "fused_router_topk_counter_shape",
+    "fused_router_topk_partials_shape",
+    "fused_router_topk_split_k",
+    "supports_fused_router_topk",
 ]

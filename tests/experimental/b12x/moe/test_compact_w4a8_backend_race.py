@@ -46,9 +46,16 @@ def _choices(device, tokens, effort="default"):
 @pytest.mark.parametrize("effort", ["default", "audit"])
 @pytest.mark.parametrize("tokens", [4, 8, 16, 64, 1024, 2048, 4096])
 def test_inline_and_expansion_are_both_candidates(device, effort, tokens):
-    choices = _choices(device, tokens, effort)
-    assert any(inline for _, inline in choices)
-    assert any(not inline for _, inline in choices)
+    plan = TUNING.eligible_plan(_query(tokens, effort), device)
+    configs = [config for _, config in plan.candidates]
+    if device == RTX and tokens >= 3072:
+        # Wide-M SM120 W4A8 prefill uses asymmetric Phase-2 inline CSF
+        # (csf_inline_scales=False, csf_inline_phase2=True) to keep Phase-1 at reg=232.
+        assert any(cfg.csf_inline_phase2 for cfg in configs)
+        assert all(not cfg.csf_inline_scales for cfg in configs)
+    else:
+        assert any(cfg.csf_inline_scales for cfg in configs)
+        assert any(not cfg.csf_inline_scales for cfg in configs)
 
 
 @pytest.mark.parametrize("tokens", [4, 8, 16, 64, 1024])
