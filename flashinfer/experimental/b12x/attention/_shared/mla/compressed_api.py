@@ -67,6 +67,7 @@ def compressed_sparse_mla_decode_forward(
     indexed_topk_lengths: torch.Tensor | None = None,
     indexed_page_size: int | None = None,
     indexed_page_table: torch.Tensor | None = None,
+    indexed_request_ids: torch.Tensor | None = None,
     attn_sink: torch.Tensor | None = None,
     expected_num_q_heads: int | None = None,
     return_lse: bool = False,
@@ -80,7 +81,17 @@ def compressed_sparse_mla_decode_forward(
     positions: torch.Tensor | None = None,
     cos_sin_cache: torch.Tensor | None = None,
     mxfp8_heads_per_group: int | None = None,
-) -> torch.Tensor | object | tuple[torch.Tensor | object, torch.Tensor]:
+    q_angles: torch.Tensor | None = None,
+    out_mxfp8_values: torch.Tensor | None = None,
+    out_mxfp8_scale_mma: torch.Tensor | None = None,
+    inv_rope_angles: torch.Tensor | None = None,
+    indexed_indices_already_mapped: bool = False,
+    swa_history: torch.Tensor | None = None,
+    swa_history_rows: torch.Tensor | None = None,
+    split_arrive: torch.Tensor | None = None,
+    h24_mid_out: torch.Tensor | None = None,
+    h24_mid_lse: torch.Tensor | None = None,
+) -> torch.Tensor | object | tuple[torch.Tensor | object, ...]:
     """Run compressed sparse MLA decode directly from compressed KV pages.
 
     ``out``, when given, is the final O destination: the kernel/merge writes it
@@ -102,6 +113,7 @@ def compressed_sparse_mla_decode_forward(
             ("indexed_indices", indexed_indices),
             ("indexed_topk_lengths", indexed_topk_lengths),
             ("indexed_page_table", indexed_page_table),
+            ("indexed_request_ids", indexed_request_ids),
         )
         if value is not None
     ]
@@ -123,6 +135,27 @@ def compressed_sparse_mla_decode_forward(
     indexed_indices = getattr(binding, "indexed_indices", None)
     indexed_topk_lengths = getattr(binding, "indexed_lengths", None)
     indexed_page_table = getattr(binding, "indexed_page_table", None)
+    indexed_request_ids = getattr(binding, "indexed_request_ids", None)
+    binding_q_angles = getattr(binding, "q_angles", None)
+    if q_angles is None:
+        q_angles = binding_q_angles
+    elif binding_q_angles is not None and binding_q_angles is not q_angles:
+        q_angles_view = (
+            q_angles.reshape(int(q_angles.shape[0]), 64)
+            if q_angles.ndim == 3 and tuple(q_angles.shape[1:]) == (2, 32)
+            else q_angles
+        )
+        same_tensor = (
+            binding_q_angles.shape == q_angles_view.shape
+            and binding_q_angles.dtype == q_angles_view.dtype
+            and binding_q_angles.device == q_angles_view.device
+            and binding_q_angles.stride() == q_angles_view.stride()
+            and binding_q_angles.storage_offset() == q_angles_view.storage_offset()
+            and binding_q_angles.untyped_storage() == q_angles_view.untyped_storage()
+        )
+        if not same_tensor:
+            raise ValueError("q_angles passed directly conflicts with binding.q_angles")
+        q_angles = binding_q_angles
 
     q3 = _normalize_compressed_q(q_all)
     rows, heads, _ = q3.shape
@@ -199,9 +232,6 @@ def compressed_sparse_mla_decode_forward(
             cache_kind="indexed",
             allow_empty=indexed_indices_2d.shape[1] == 0,
         )
-        indexed_indices_2d = _normalize_index_matrix(
-            indexed_indices, name="indexed_indices"
-        )
         if indexed_indices_2d.device != q3.device:
             raise ValueError("indexed_indices must be on the same device as q_all")
         if indexed_indices_2d.shape[0] != rows:
@@ -213,9 +243,13 @@ def compressed_sparse_mla_decode_forward(
         )
         if indexed_topk_lengths.device != q3.device:
             raise ValueError("indexed_topk_lengths must be on the same device as q_all")
-        if indexed_page_table is not None and (
-            isinstance(prepared, tuple)
-            or scratch.execution_config.v41_compute_mode != "bf16"
+        if (
+            not indexed_indices_already_mapped
+            and indexed_page_table is not None
+            and (
+                isinstance(prepared, tuple)
+                or scratch.execution_config.v41_compute_mode != "bf16"
+            )
         ):
             if cache_format != "deepseek_v41":
                 raise ValueError(
@@ -239,7 +273,12 @@ def compressed_sparse_mla_decode_forward(
                 mapped,
                 page_size=int(indexed_page_size),
                 num_pages=int(indexed_k_cache.shape[0]),
+                request_ids=indexed_request_ids,
                 launcher=mapper_launcher,
+            )
+        elif indexed_request_ids is not None and not indexed_indices_already_mapped:
+            raise ValueError(
+                "indexed_request_ids requires mapped indexed_page_table execution"
             )
     else:
         indexed_indices_2d = None
@@ -247,6 +286,8 @@ def compressed_sparse_mla_decode_forward(
             raise ValueError(
                 "indexed_page_table requires indexed_k_cache/indices/lengths"
             )
+        if indexed_request_ids is not None:
+            raise ValueError("indexed_request_ids requires indexed_page_table")
 
     if attn_sink is not None:
         attn_sink = attn_sink.detach()
@@ -285,10 +326,10 @@ def compressed_sparse_mla_decode_forward(
             return (mxfp8_wo_out, scratch.final_lse[:0]) if return_lse else mxfp8_wo_out
         if out is not None:
             output = out
-        else:
-            if scratch.output_buffer is None:
-                raise RuntimeError("workspace is missing MLA output buffer")
+        elif scratch.output_buffer is not None:
             output = scratch.output_buffer[:0]
+        else:
+            raise RuntimeError("workspace is missing MLA output buffer; pass out=")
         return (output, scratch.final_lse[:0]) if return_lse else output
 
     # A prepared compressed execution owns one exact route.  In particular,
@@ -322,6 +363,13 @@ def compressed_sparse_mla_decode_forward(
             positions=positions,
             cos_sin_cache=cos_sin_cache,
             mxfp8_heads_per_group=mxfp8_heads_per_group,
+            q_angles=q_angles,
+            out_mxfp8_values=out_mxfp8_values,
+            out_mxfp8_scale_mma=out_mxfp8_scale_mma,
+            inv_rope_angles=inv_rope_angles,
+            h24_mid_out=h24_mid_out,
+            h24_mid_lse=h24_mid_lse,
+            h24_split_arrive=split_arrive,
         )
 
     if mxfp8_wo_out is not None:
@@ -348,12 +396,20 @@ def compressed_sparse_mla_decode_forward(
         indexed_topk_lengths=indexed_topk_lengths if has_indexed else None,
         indexed_page_size=indexed_page_size if has_indexed else None,
         indexed_page_table=indexed_page_table
-        if has_indexed and scratch.execution_config.v41_compute_mode == "bf16"
+        if (
+            has_indexed
+            and not indexed_indices_already_mapped
+            and scratch.execution_config.v41_compute_mode == "bf16"
+        )
         else None,
         attn_sink=attn_sink,
         return_lse=return_lse,
         lse_scale=lse_scale,
         out=out,
+        q_angles=q_angles,
+        swa_history=swa_history,
+        swa_history_rows=swa_history_rows,
+        split_arrive=split_arrive,
         **(
             {
                 "v41_compute_mode": scratch.execution_config.v41_compute_mode,
@@ -404,7 +460,14 @@ def _run_sm120_compressed_prefill(
     positions: torch.Tensor | None = None,
     cos_sin_cache: torch.Tensor | None = None,
     mxfp8_heads_per_group: int | None = None,
-) -> torch.Tensor | object | tuple[torch.Tensor | object, torch.Tensor]:
+    q_angles: torch.Tensor | None = None,
+    out_mxfp8_values: torch.Tensor | None = None,
+    out_mxfp8_scale_mma: torch.Tensor | None = None,
+    inv_rope_angles: torch.Tensor | None = None,
+    h24_mid_out: torch.Tensor | None = None,
+    h24_mid_lse: torch.Tensor | None = None,
+    h24_split_arrive: torch.Tensor | None = None,
+) -> torch.Tensor | object | tuple[torch.Tensor | object, ...]:
     """Route a DSV4 prefill-like (extend/verify/draft_extend) compressed call to the
     active SM120 single-pass prefill.
 
@@ -437,11 +500,19 @@ def _run_sm120_compressed_prefill(
 
     swa_indices_2d = _normalize_index_matrix(swa_indices, name="swa_indices")
     fuse_mxfp8_wo = mxfp8_wo_out is not None
+    fuse_mxfp8_out = out_mxfp8_values is not None or out_mxfp8_scale_mma is not None
     if fuse_mxfp8_wo:
-        if out is not None:
+        if out is not None or fuse_mxfp8_out:
             raise ValueError(
                 "output and mxfp8_wo_out are mutually exclusive; pass out=None "
                 "when using fused MLA->MXFP8 WO output"
+            )
+        output = None
+    elif fuse_mxfp8_out:
+        if out is not None:
+            raise ValueError(
+                "out and out_mxfp8_values/out_mxfp8_scale_mma are mutually exclusive; "
+                "pass out=None when using fused MLA->MXFP8 output"
             )
         output = None
     elif out is not None:
@@ -463,6 +534,12 @@ def _run_sm120_compressed_prefill(
             extra_topk_length=indexed_topk_lengths,
             extra_page_block_size=int(indexed_page_size),
         )
+    if fuse_mxfp8_out:
+        extra_kwargs.update(
+            out_mxfp8_values=out_mxfp8_values,
+            out_mxfp8_scale_mma=out_mxfp8_scale_mma,
+            inv_rope_angles=inv_rope_angles,
+        )
 
     result = run_unified_prefill(
         q=q3,
@@ -476,6 +553,11 @@ def _run_sm120_compressed_prefill(
         lse_out=workspace.final_lse[: int(q3.shape[0])],
         traits_override=traits,
         prepared=prepared,
+        q_angles=q_angles,
+        swa32_pipe=bool(getattr(execution_config, "swa32_pipe", False)),
+        h24_mid_out=h24_mid_out,
+        h24_mid_lse=h24_mid_lse,
+        h24_split_arrive=h24_split_arrive,
         # Compressed DSV4's single-pass route is always the selected MG route.
         # Runtime must not reread the legacy environment control.
         mg_enabled=True,
@@ -488,6 +570,12 @@ def _run_sm120_compressed_prefill(
     if isinstance(result, tuple) and result and not isinstance(result[0], torch.Tensor):
         if not fuse_mxfp8_wo or result[0] is not mxfp8_wo_out:
             return result
+    if fuse_mxfp8_out:
+        mxfp8_vals, mxfp8_scales, lse_base2 = result
+        if not return_lse:
+            return mxfp8_vals, mxfp8_scales
+        lse = lse_base2 if lse_scale == "base2" else (lse_base2.mul_(_LN2))
+        return mxfp8_vals, mxfp8_scales, lse
     primary_out, lse_base2 = result
     if not return_lse:
         return primary_out

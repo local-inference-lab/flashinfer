@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass, replace
 
 import torch
@@ -62,6 +63,8 @@ def invocation_from_descriptors(
     positions_dtype: str | None = None,
     cos_sin_dtype: str | None = None,
     cos_sin_stride: int | None = None,
+    q_angles_present: bool = False,
+    mxfp8_inv_rope_heads_per_group: int = 0,
 ) -> FrozenMapping:
     """Freeze the complete caller-owned storage ABI without allocating tensors."""
     if lse_scale not in ("base2", "natural"):
@@ -139,6 +142,10 @@ def invocation_from_descriptors(
                 "mxfp8_cos_sin_stride": cos_sin_stride,
             }
         )
+    if q_angles_present:
+        payload["q_angles_present"] = True
+    if mxfp8_inv_rope_heads_per_group:
+        payload["mxfp8_inv_rope_heads_per_group"] = int(mxfp8_inv_rope_heads_per_group)
     return FrozenMapping(payload)
 
 
@@ -155,6 +162,8 @@ def invocation_from_tensors(
     positions: torch.Tensor | None = None,
     cos_sin_cache: torch.Tensor | None = None,
     mxfp8_heads_per_group: int | None = None,
+    q_angles_present: bool = False,
+    mxfp8_inv_rope_heads_per_group: int = 0,
 ) -> FrozenMapping:
     """Capture storage ABI from the actual caller-owned tensor owners."""
     mxfp8_kwargs: dict[str, object] = {}
@@ -224,6 +233,8 @@ def invocation_from_tensors(
         return_lse=return_lse,
         lse_scale=lse_scale,
         output_mode=output_mode,
+        q_angles_present=bool(q_angles_present),
+        mxfp8_inv_rope_heads_per_group=int(mxfp8_inv_rope_heads_per_group),
         **mxfp8_kwargs,
     )
 
@@ -261,7 +272,9 @@ def _query(
         "mxfp8_cos_sin_stride",
     }
     expected = base_expected | mxfp8_expected if caps.fused_mxfp8_wo else base_expected
-    if set(invocation) != expected:
+    optional = {"q_angles_present", "mxfp8_inv_rope_heads_per_group"}
+    keys = set(invocation)
+    if not expected.issubset(keys) or not keys.issubset(expected | optional):
         raise ValueError(
             "compressed MLA plan requires invocation_from_descriptors metadata"
         )
@@ -347,6 +360,10 @@ def _query(
         mxfp8_cos_sin_stride=(
             int(invocation["mxfp8_cos_sin_stride"]) if caps.fused_mxfp8_wo else None
         ),
+        q_angles_present=bool(invocation.get("q_angles_present", False)),
+        mxfp8_inv_rope_heads_per_group=int(
+            invocation.get("mxfp8_inv_rope_heads_per_group", 0)
+        ),
     )
 
 
@@ -379,6 +396,14 @@ def _caps(
         use_cuda_graph=query.use_cuda_graph,
         compute_mode=query.compute_mode,
         fused_mxfp8_wo=query.fused_mxfp8_wo,
+        output_mode=(
+            "provided"
+            if (
+                query.fused_mxfp8_wo
+                or (query.mxfp8_inv_rope_heads_per_group > 0 and config.single_pass)
+            )
+            else query.output_mode
+        ),
     )
 
 
@@ -521,6 +546,12 @@ def _lower_launch(
             v41_heads_per_block=config.v41_heads_per_block
             if query.cache_format == "deepseek_v41"
             else None,
+            q_angles_present=query.q_angles_present,
+        )
+        decode_q_angles = (
+            _fake((query.query_rows, 64), dtype=torch.float32, device=device)
+            if (launch.native_dsv41_h24 and query.q_angles_present)
+            else None
         )
         return compile_unified_decode_launch(
             prepared=launch,
@@ -540,6 +571,7 @@ def _lower_launch(
             return_lse=query.return_lse,
             lse_scale=query.lse_scale,
             out=out,
+            q_angles=decode_q_angles,
             v41_compute_mode=config.v41_compute_mode,
             v41_heads_per_block=config.v41_heads_per_block
             if query.cache_format == "deepseek_v41"
@@ -609,6 +641,12 @@ def _lower_prefill_launch(
             if query.attn_sink_present
             else None
         )
+        q_angles = (
+            _fake((query.query_rows, 64), dtype=torch.float32, device=device)
+            if query.q_angles_present
+            else None
+        )
+        mxfp8_kw: dict[str, object] = {}
         if query.fused_mxfp8_wo:
             out = None
             mxfp8_wo_out = _fake_mxfp8_wo_out(query, device)
@@ -642,6 +680,44 @@ def _lower_prefill_launch(
             positions = None
             cos_sin_cache = None
             mxfp8_heads_per_group = None
+            if query.mxfp8_inv_rope_heads_per_group > 0:
+                hpg = int(query.mxfp8_inv_rope_heads_per_group)
+                groups = query.num_q_heads // hpg
+                group_width = hpg * query.v_head_dim
+                m_tiles = (query.query_rows + 127) // 128
+                k_tiles = hpg * 4
+                mxfp8_vals = (
+                    _fake(
+                        (query.query_rows, group_width),
+                        dtype=torch.float8_e4m3fn,
+                        device=device,
+                    )
+                    if groups == 1
+                    else _fake(
+                        (groups, query.query_rows, group_width),
+                        dtype=torch.float8_e4m3fn,
+                        device=device,
+                    )
+                )
+                mxfp8_sc = _fake(
+                    (groups, m_tiles, k_tiles, 32, 4, 4),
+                    dtype=torch.uint8,
+                    device=device,
+                )
+                inv_angles = (
+                    q_angles
+                    if q_angles is not None
+                    else _fake(
+                        (query.query_rows, 64), dtype=torch.float32, device=device
+                    )
+                )
+                mxfp8_kw = dict(
+                    out_mxfp8_values=mxfp8_vals,
+                    out_mxfp8_scale_mma=mxfp8_sc,
+                    inv_rope_angles=inv_angles,
+                )
+                mxfp8_heads_per_group = hpg
+                out = None
         retained = run_unified_prefill(
             q=binding.q,
             kv_cache=swa,
@@ -663,6 +739,9 @@ def _lower_prefill_launch(
             positions=positions,
             cos_sin_cache=cos_sin_cache,
             mxfp8_heads_per_group=mxfp8_heads_per_group,
+            q_angles=q_angles,
+            swa32_pipe=bool(config.swa32_pipe),
+            **mxfp8_kw,
         )
     if not isinstance(retained, tuple) or any(
         isinstance(value, torch.Tensor) for value in retained
@@ -748,10 +827,17 @@ class _CompressedSparseMlaPrograms:
 
 
 def _compressed_sparse_mla_pdl_key(query_payload, config_payload, ordinal):
-    del query_payload, config_payload
+    del config_payload
+    mode = query_payload.get("mode") if isinstance(query_payload, Mapping) else None
+    is_prefill = mode in ("extend", "verify", "draft_extend")
     return (
         sm120_consumer_pdl_enabled(ordinal, env_var="B12X_MLA_DECODE_PDL"),
         sm120_consumer_pdl_enabled(ordinal, env_var="B12X_MLA_MERGE_PDL"),
+        sm120_consumer_pdl_enabled(
+            ordinal, env_var="B12X_MLA_PREFILL_PDL", default=True
+        )
+        if is_prefill
+        else False,
     )
 
 
@@ -778,6 +864,28 @@ class _PreparedCompressedSparseMla:
     scratch_plan: object
     launch: object
     mapper: object | None
+
+    @property
+    def uses_q_angles(self) -> bool:
+        return bool(
+            self.query.q_angles_present
+            and (
+                self.config.single_pass
+                or bool(getattr(self.launch, "h24_q_rope", False))
+            )
+        )
+
+    @property
+    def uses_mxfp8_inv_rope_out(self) -> bool:
+        return bool(
+            self.query.mxfp8_inv_rope_heads_per_group > 0 and self.config.single_pass
+        )
+
+    @property
+    def h24_prefill_splits(self) -> int:
+        if isinstance(self.launch, tuple) and len(self.launch) == 1:
+            return int(getattr(self.launch[0], "num_splits", 1))
+        return 1
 
     def scratch_specs(self):
         return self.scratch_plan.scratch_specs()
@@ -819,11 +927,18 @@ class _PreparedCompressedSparseMla:
             raise ValueError(
                 "compressed MLA fused MXFP8 WO route differs from the prepared plan"
             )
+        out_mxfp8_values = kwargs.pop("out_mxfp8_values", None)
+        out_mxfp8_scale_mma = kwargs.pop("out_mxfp8_scale_mma", None)
+        inv_rope_angles = kwargs.pop("inv_rope_angles", None)
         if self.query.fused_mxfp8_wo:
             if kwargs.get("out") is not None:
                 raise ValueError(
                     "output and mxfp8_wo_out are mutually exclusive; pass out=None "
                     "for fused MLA->MXFP8 WO plans"
+                )
+            if out_mxfp8_values is not None or out_mxfp8_scale_mma is not None:
+                raise ValueError(
+                    "mxfp8_wo_out and out_mxfp8_values/out_mxfp8_scale_mma are mutually exclusive"
                 )
             positions = kwargs.get("positions")
             cos_sin_cache = kwargs.get("cos_sin_cache")
@@ -863,16 +978,29 @@ class _PreparedCompressedSparseMla:
             if (
                 kwargs.get("positions") is not None
                 or kwargs.get("cos_sin_cache") is not None
-                or kwargs.get("mxfp8_heads_per_group") is not None
+                or (
+                    kwargs.get("mxfp8_heads_per_group") is not None
+                    and not self.uses_mxfp8_inv_rope_out
+                )
             ):
                 raise ValueError(
                     "positions, cos_sin_cache, and mxfp8_heads_per_group require a fused_mxfp8_wo plan"
                 )
             if (kwargs.get("out") is not None) != (
                 self.query.output_mode == "provided"
+                and not self.uses_mxfp8_inv_rope_out
             ):
                 raise ValueError(
                     "compressed MLA output ownership differs from the prepared plan"
+                )
+            if self.uses_mxfp8_inv_rope_out:
+                if out_mxfp8_values is None or out_mxfp8_scale_mma is None:
+                    raise ValueError(
+                        "compressed MLA fused MXFP8 inv-RoPE plan requires out_mxfp8_values and out_mxfp8_scale_mma"
+                    )
+            elif out_mxfp8_values is not None or out_mxfp8_scale_mma is not None:
+                raise ValueError(
+                    "out_mxfp8_values/out_mxfp8_scale_mma require a plan declared with mxfp8_inv_rope_heads_per_group"
                 )
         if (kwargs.get("attn_sink") is not None) != self.query.attn_sink_present:
             raise ValueError(
@@ -897,11 +1025,32 @@ class _PreparedCompressedSparseMla:
             raise ValueError(
                 "compressed MLA indexed page size differs from the prepared plan"
             )
+        q_angles = kwargs.pop("q_angles", None)
+        if q_angles is None:
+            q_angles = getattr(binding, "q_angles", None)
+        if self.uses_q_angles:
+            if q_angles is None:
+                raise ValueError(
+                    "compressed MLA fused Q-RoPE plan requires q_angles at run time"
+                )
+        else:
+            q_angles = None
+            if getattr(binding, "q_angles", None) is not None:
+                binding = replace(binding, q_angles=None)
         return compressed_sparse_mla_decode_forward(
             binding=binding,
             prepared=self.launch,
             mapper_launcher=self.mapper,
             cache_format=self.query.cache_format,
+            q_angles=q_angles,
+            out_mxfp8_values=out_mxfp8_values,
+            out_mxfp8_scale_mma=out_mxfp8_scale_mma,
+            inv_rope_angles=inv_rope_angles,
+            mxfp8_heads_per_group=(
+                self.query.mxfp8_inv_rope_heads_per_group
+                if self.uses_mxfp8_inv_rope_out
+                else None
+            ),
             **kwargs,
         )
 

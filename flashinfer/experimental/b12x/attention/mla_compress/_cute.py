@@ -391,11 +391,80 @@ def pointers(tensors):
     )
 
 
+class _CompressNoCommit(_Compress):
+    """Ratio-2 CSA compressor launcher executing Compress::kernel without Compress::commit."""
+
+    @cute.jit
+    def __call__(
+        self,
+        values: cute.Pointer,
+        gates: cute.Pointer,
+        weight: cute.Pointer,
+        starts: cute.Pointer,
+        positions: cute.Pointer,
+        state_ids: cute.Pointer,
+        slots: cute.Pointer,
+        counts: cute.Pointer,
+        pending_values: cute.Pointer,
+        pending_gates: cute.Pointer,
+        pending_position: cute.Pointer,
+        out: cute.Pointer,
+        emitted: cute.Pointer,
+        emitted_slots: cute.Pointer,
+        stream: cuda.CUstream,
+    ):
+        self.kernel(
+            values,
+            gates,
+            weight,
+            starts,
+            positions,
+            state_ids,
+            slots,
+            counts,
+            pending_values,
+            pending_gates,
+            pending_position,
+            out,
+            emitted,
+            emitted_slots,
+        ).launch(grid=(self.max_tokens, 1, 1), block=(128, 1, 1), stream=stream)
+
+
+class _CompiledCompressPair:
+    """Carries both full (kernel+commit) and kernel-only (no-commit) compiled programs."""
+
+    def __init__(self, full, no_commit):
+        from b12x._lib.compile_plan import program_keys
+
+        self.full = full
+        self.no_commit = no_commit
+        self.__b12x_dependencies__ = (full, no_commit)
+        self.__b12x_programs__ = program_keys(self.__b12x_dependencies__)
+
+    def resolve(self) -> None:
+        from b12x._lib.compile_plan import DeferredCuTeKernel, load_programs
+
+        load_programs(self)
+        if isinstance(self.full, DeferredCuTeKernel):
+            self.full = self.full._load()
+        if isinstance(self.no_commit, DeferredCuTeKernel):
+            self.no_commit = self.no_commit._load()
+        self.__b12x_dependencies__ = (self.full, self.no_commit)
+
+    def __call__(self, *args, **kwargs):
+        return run_compiled(self.full, args)
+
+
 @program_cache
-def compile_compress(ratio, max_tokens, max_requests, max_states, device_index):
+def _compile_compress_no_commit(
+    ratio, max_tokens, max_requests, max_states, device_index
+):
     key = (ratio, max_tokens, max_requests, max_states)
-    entry = _Compress(ratio, max_tokens, max_requests, max_states)
-    raise_if_kernel_resolution_frozen("cute.compile", target=entry, cache_key=key)
+    entry = _CompressNoCommit(ratio, max_tokens, max_requests, max_states)
+    raise_if_kernel_resolution_frozen(
+        "cute.compile", target=entry, cache_key=("no_commit", *key)
+    )
     types = list(_DTYPES)
     if ratio == 1:
         types[0] = BFloat16
@@ -411,9 +480,40 @@ def compile_compress(ratio, max_tokens, max_requests, max_states, device_index):
             *fake,
             current_cuda_stream(),
             compile_spec=KernelCompileSpec.from_key(
+                "attention.mla_compress.cute_no_commit", 1, key
+            ),
+        )
+
+
+@program_cache
+def compile_compress(ratio, max_tokens, max_requests, max_states, device_index):
+    key = (ratio, max_tokens, max_requests, max_states)
+    entry = _Compress(ratio, max_tokens, max_requests, max_states)
+    raise_if_kernel_resolution_frozen("cute.compile", target=entry, cache_key=key)
+    types = list(_DTYPES)
+    if ratio == 1:
+        types[0] = BFloat16
+    fake = tuple(
+        make_ptr(
+            dtype, 16, cute.AddressSpace.gmem, assumed_align=max(1, dtype.width // 8)
+        )
+        for dtype in types
+    )
+    with torch.cuda.device(device_index):
+        full = compile_cute(
+            entry,
+            *fake,
+            current_cuda_stream(),
+            compile_spec=KernelCompileSpec.from_key(
                 "attention.mla_compress.cute", 2, key
             ),
         )
+    if ratio != 2:
+        return full
+    no_commit = _compile_compress_no_commit(
+        ratio, max_tokens, max_requests, max_states, device_index
+    )
+    return _CompiledCompressPair(full, no_commit)
 
 
 def launch(binding):

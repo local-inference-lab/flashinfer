@@ -507,15 +507,194 @@ def io_issue_gather(
     overlap_dsv41_fp8 = cutlass.const_expr(
         bool(dsv41_fp8) and (mapping_page_table is None)
     )
-    if cutlass.const_expr(overlap_dsv41_fp8):
+    if cutlass.const_expr(dsv41):
+        assert split_mbar_arrival or io_threads == 32
+        _dsv41_tag_off = Int32(528 if (dsv41_swa or kv_smem_stride >= 544) else 288)
+        io_iters = (bi + io_threads - 1) // io_threads
+        cached_idx = cute.make_rmem_tensor((io_iters,), Int32)
+        warp_valid = Int32(0)
+        full_mbar_u32 = shared_ptr_to_u32(full_mbar_ptr)
+
+        if cutlass.const_expr(overlap_dsv41_fp8):
+            for it in cutlass.range_constexpr(io_iters):
+                entry = Int32(it * io_threads) + io_lane
+                idx_raw = Int32(-1)
+                if entry < Int32(bi):
+                    cand_pos = g_start + entry
+                    if cand_pos < g_end:
+                        idx_raw = Int32(_section_idx[cand_pos])
+                cached_idx[it] = idx_raw
+                is_valid = (entry < Int32(bi)) & (idx_raw >= Int32(0))
+                warp_valid += Int32(
+                    cute.arch.popc(cute.arch.vote_ballot_sync(Boolean(is_valid)))
+                )
+            if cutlass.const_expr(split_mbar_arrival):
+                if (io_lane & Int32(31)) == Int32(0) and warp_valid > Int32(0):
+                    cute.arch.mbarrier_expect_tx(full_mbar_ptr, warp_valid * _NOPE)
+            else:
+                if io_lane == Int32(0) and warp_valid > Int32(0):
+                    cute.arch.mbarrier_expect_tx(full_mbar_ptr, warp_valid * _NOPE)
+            cute.arch.sync_warp()
+            for it in cutlass.range_constexpr(io_iters):
+                entry = Int32(it * io_threads) + io_lane
+                idx_raw = cached_idx[it]
+                if entry < Int32(bi) and idx_raw >= Int32(0):
+                    block_idx = idx_raw // _section_pbs
+                    local_idx = idx_raw - block_idx * _section_pbs
+                    data_base_off = (
+                        Int64(block_idx) * _section_stride + Int64(local_idx) * _IOS
+                    )
+                    cp_async_bulk_g2s_mbar_l2hint(
+                        kv_fp8_dst_addr + entry * Int32(kv_smem_stride),
+                        get_ptr_as_int64(_section_kv, data_base_off),
+                        _NOPE,
+                        full_mbar_u32,
+                        evict_policy,
+                    )
+            for it in cutlass.range_constexpr(io_iters):
+                entry = Int32(it * io_threads) + io_lane
+                if entry < Int32(bi):
+                    idx_raw = cached_idx[it]
+                    token_idx_view[entry] = idx_raw
+                    source_tag = Uint32(1 if dsv41_swa else 0)
+                    if idx_raw < Int32(0):
+                        source_tag = Uint32(2)
+                    st_shared_u32(
+                        kv_fp8_dst_addr
+                        + entry * Int32(kv_smem_stride)
+                        + _dsv41_tag_off,
+                        source_tag,
+                    )
+                    metadata_idx = idx_raw
+                    if metadata_idx < Int32(0):
+                        metadata_idx = Int32(0)
+                    metadata_block = metadata_idx // _section_pbs
+                    metadata_local = metadata_idx - metadata_block * _section_pbs
+                    metadata_record_offset = Int64(
+                        metadata_block
+                    ) * _section_stride + Int64(metadata_local) * Int64(
+                        528 if dsv41_swa else 288
+                    )
+                    ratio_addr = (
+                        kv_fp8_dst_addr + entry * Int32(kv_smem_stride) + Int32(544)
+                    )
+                    if cutlass.const_expr(ratio_stride):
+                        ratio_addr = ratio_base_addr + entry * Int32(ratio_stride)
+                    stage_dsv41_fp8_scales(
+                        _section_kv,
+                        metadata_record_offset,
+                        ratio_addr,
+                        kv_sc_dst_addr + entry * Int32(8),
+                        idx_raw >= Int32(0),
+                        swa=dsv41_swa,
+                        coherent_loads=coherent_loads,
+                    )
+            cute.arch.fence_acq_rel_cta()
+            cute.arch.sync_warp()
+            if cutlass.const_expr(split_mbar_arrival):
+                if (io_lane & Int32(31)) == Int32(0):
+                    cute.arch.mbarrier_arrive(full_mbar_ptr)
+            else:
+                if io_lane == Int32(0):
+                    cute.arch.mbarrier_arrive(full_mbar_ptr)
+            return
+
+        # DSV4.1 BF16 (and mapped DSV4.1 FP8): load/resolve indices once, skip
+        # invalid (<0) tail-gather TMA transfers with exact mbarrier_expect_tx.
+        for it in cutlass.range_constexpr(io_iters):
+            entry = Int32(it * io_threads) + io_lane
+            idx_raw = Int32(-1)
+            if entry < Int32(bi):
+                cand_pos = g_start + entry
+                if cand_pos < g_end:
+                    idx_raw = Int32(_section_idx[cand_pos])
+                if cutlass.const_expr(mapping_page_table is not None):
+                    logical = Int64(idx_raw)
+                    idx_raw = Int32(-1)
+                    if logical >= Int64(0):
+                        if mapping_table_width < Int32(0):
+                            idx_raw = Int32(logical)
+                        else:
+                            page = logical // Int64(mapping_page_size)
+                            if page < Int64(mapping_table_width):
+                                pid = Int64(
+                                    mapping_page_table[mapping_table_offset + page]
+                                )
+                                if (pid >= Int64(0)) & (pid < mapping_num_pages):
+                                    slot = pid * Int64(
+                                        mapping_page_size
+                                    ) + logical % Int64(mapping_page_size)
+                                    if slot <= Int64(2147483647):
+                                        idx_raw = Int32(slot)
+                token_idx_view[entry] = idx_raw
+                source_tag = Uint32(1 if dsv41_swa else 0)
+                if idx_raw < Int32(0):
+                    source_tag = Uint32(2)
+                st_shared_u32(
+                    kv_fp8_dst_addr + entry * Int32(kv_smem_stride) + _dsv41_tag_off,
+                    source_tag,
+                )
+                if cutlass.const_expr(dsv41_fp8):
+                    metadata_idx = idx_raw
+                    if metadata_idx < Int32(0):
+                        metadata_idx = Int32(0)
+                    metadata_block = metadata_idx // _section_pbs
+                    metadata_local = metadata_idx - metadata_block * _section_pbs
+                    metadata_record_offset = Int64(
+                        metadata_block
+                    ) * _section_stride + Int64(metadata_local) * Int64(
+                        528 if dsv41_swa else 288
+                    )
+                    ratio_addr = (
+                        kv_fp8_dst_addr + entry * Int32(kv_smem_stride) + Int32(544)
+                    )
+                    if cutlass.const_expr(ratio_stride):
+                        ratio_addr = ratio_base_addr + entry * Int32(ratio_stride)
+                    stage_dsv41_fp8_scales(
+                        _section_kv,
+                        metadata_record_offset,
+                        ratio_addr,
+                        kv_sc_dst_addr + entry * Int32(8),
+                        idx_raw >= Int32(0),
+                        swa=dsv41_swa,
+                        coherent_loads=coherent_loads,
+                    )
+            cached_idx[it] = idx_raw
+            is_valid = (entry < Int32(bi)) & (idx_raw >= Int32(0))
+            warp_valid += Int32(
+                cute.arch.popc(cute.arch.vote_ballot_sync(Boolean(is_valid)))
+            )
+
+        cute.arch.fence_acq_rel_cta()
+        cute.arch.sync_warp()
         if cutlass.const_expr(split_mbar_arrival):
             if (io_lane & Int32(31)) == Int32(0):
-                cute.arch.mbarrier_expect_tx(full_mbar_ptr, Int32(bi // 2) * _NOPE)
+                cute.arch.mbarrier_arrive_and_expect_tx(
+                    full_mbar_ptr, warp_valid * _NOPE
+                )
         else:
             if io_lane == Int32(0):
-                cute.arch.mbarrier_expect_tx(full_mbar_ptr, Int32(bi) * _NOPE)
+                cute.arch.mbarrier_arrive_and_expect_tx(
+                    full_mbar_ptr, warp_valid * _NOPE
+                )
         cute.arch.sync_warp()
-        _issue_payload()
+        for it in cutlass.range_constexpr(io_iters):
+            entry = Int32(it * io_threads) + io_lane
+            idx_raw = cached_idx[it]
+            if entry < Int32(bi) and idx_raw >= Int32(0):
+                block_idx = idx_raw // _section_pbs
+                local_idx = idx_raw - block_idx * _section_pbs
+                data_base_off = (
+                    Int64(block_idx) * _section_stride + Int64(local_idx) * _IOS
+                )
+                cp_async_bulk_g2s_mbar_l2hint(
+                    kv_fp8_dst_addr + entry * Int32(kv_smem_stride),
+                    get_ptr_as_int64(_section_kv, data_base_off),
+                    _NOPE,
+                    full_mbar_u32,
+                    evict_policy,
+                )
+        return
 
     _dsv41_tag_off = Int32(528 if (dsv41_swa or kv_smem_stride >= 544) else 288)
 
@@ -523,9 +702,9 @@ def io_issue_gather(
     eo = Int32(0)
     for _ in cutlass.range_constexpr((bi + io_threads - 1) // io_threads):
         entry = eo + io_lane
+        idx_raw = Int32(-1)
         if entry < Int32(bi):
             cand_pos = g_start + entry
-            idx_raw = Int32(-1)
             if cand_pos < g_end:
                 idx_raw = Int32(_section_idx[cand_pos])
             if cutlass.const_expr(mapping_page_table is not None):

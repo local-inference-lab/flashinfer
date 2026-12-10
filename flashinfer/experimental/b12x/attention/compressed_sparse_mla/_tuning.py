@@ -67,6 +67,8 @@ class SparseMlaQuery:
     mxfp8_positions_dtype: str | None = None
     mxfp8_cos_sin_dtype: str | None = None
     mxfp8_cos_sin_stride: int | None = None
+    q_angles_present: bool = False
+    mxfp8_inv_rope_heads_per_group: int = 0
     autotune_effort: AutotuneEffort = field(default_factory=capture_autotune_effort)
 
     def to_dict(self) -> dict[str, object]:
@@ -77,6 +79,10 @@ class SparseMlaQuery:
         if not self.fused_mxfp8_wo:
             for field_name in _FUSED_MXFP8_WO_QUERY_FIELDS:
                 del payload[field_name]
+        if not self.q_angles_present:
+            del payload["q_angles_present"]
+        if not self.mxfp8_inv_rope_heads_per_group:
+            del payload["mxfp8_inv_rope_heads_per_group"]
         return payload
 
 
@@ -100,17 +106,20 @@ class SparseMlaConfig:
     single_pass: bool
     v41_compute_mode: str = "fp8"
     v41_heads_per_block: int = 16
+    swa32_pipe: bool = False
 
     @classmethod
     def from_config(cls, payload: FrozenMapping) -> "SparseMlaConfig":
-        expected = {
+        required = {
             "max_chunks_per_row",
             "split_chunk_size",
             "single_pass",
             "v41_compute_mode",
             "v41_heads_per_block",
         }
-        if set(payload) != expected:
+        optional = {"swa32_pipe"}
+        keys = set(payload)
+        if not required.issubset(keys) or not keys.issubset(required | optional):
             raise ValueError(
                 "compressed MLA configs require exact split and V4.1 fields"
             )
@@ -119,12 +128,14 @@ class SparseMlaConfig:
         single_pass = payload["single_pass"]
         compute_mode = payload["v41_compute_mode"]
         heads_per_block = payload["v41_heads_per_block"]
+        swa32_pipe = payload.get("swa32_pipe", False)
         if (
             type(chunks) is not int
             or type(chunk_size) is not int
             or type(single_pass) is not bool
             or type(compute_mode) is not str
             or type(heads_per_block) is not int
+            or type(swa32_pipe) is not bool
         ):
             raise TypeError("compressed MLA config fields have invalid types")
         return cls(
@@ -133,6 +144,7 @@ class SparseMlaConfig:
             single_pass=single_pass,
             v41_compute_mode=compute_mode,
             v41_heads_per_block=heads_per_block,
+            swa32_pipe=swa32_pipe,
         )
 
 
@@ -328,6 +340,15 @@ def _validate_config(
         raise ValueError("V4.1 H16 decode requires complete 16-head groups")
     if query.cache_format == "deepseek_v4" and config.v41_compute_mode != "fp8":
         raise ValueError("V4.1 precision controls require the V4.1 cache format")
+    if config.swa32_pipe and not (
+        config.single_pass
+        and query.cache_format == "deepseek_v41"
+        and config.v41_compute_mode == "bf16"
+        and query.num_q_heads % 32 == 0
+    ):
+        raise ValueError(
+            "swa32_pipe requires single-pass deepseek_v41 bf16 with num_q_heads % 32 == 0"
+        )
     if config.single_pass:
         if config.max_chunks_per_row != 1 or config.split_chunk_size != 1:
             raise ValueError("single-pass compressed MLA has no split workspace")
@@ -347,11 +368,17 @@ def _parameters(query: SparseMlaQuery, device: DeviceIdentity | None) -> Paramet
     if query.cache_format == "deepseek_v4":
         modes = (default.v41_compute_mode,)
         head_blocks = (default.v41_heads_per_block,)
+        swa32_pipes = (False,)
     else:
         modes = (
             ("fp8", "bf16") if query.compute_mode == "auto" else (query.compute_mode,)
         )
         head_blocks = (8, 16)
+        swa32_pipes = (
+            (False, True)
+            if (default.single_pass and query.num_q_heads % 32 == 0 and "bf16" in modes)
+            else (False,)
+        )
 
     def geometries(limits):
         if default.single_pass:
@@ -368,6 +395,16 @@ def _parameters(query: SparseMlaQuery, device: DeviceIdentity | None) -> Paramet
     def pair(choice):
         return choice["max_chunks_per_row"], choice["split_chunk_size"]
 
+    def swa32_valid(choice):
+        if not choice["swa32_pipe"]:
+            return True
+        return (
+            choice["single_pass"]
+            and query.cache_format == "deepseek_v41"
+            and choice["v41_compute_mode"] == "bf16"
+            and query.num_q_heads % 32 == 0
+        )
+
     return ParameterSpace.create(
         TUNING.knobs,
         values={
@@ -376,8 +413,9 @@ def _parameters(query: SparseMlaQuery, device: DeviceIdentity | None) -> Paramet
             "single_pass": (default.single_pass,),
             "v41_compute_mode": modes,
             "v41_heads_per_block": head_blocks,
+            "swa32_pipe": swa32_pipes,
         },
-        predicates=(lambda choice: pair(choice) in legal,),
+        predicates=(lambda choice: pair(choice) in legal, swa32_valid),
         efficiency_predicates=(lambda choice: pair(choice) in raced,),
         autotune_effort=query.autotune_effort,
     )
@@ -393,8 +431,8 @@ def _materialize(
 
 TUNING = TuningContract(
     component_id="attention.compressed_sparse_mla",
-    query_schema_version=25,
-    config_schema_version=22,
+    query_schema_version=29,
+    config_schema_version=24,
     query_fields=frozenset(SparseMlaQuery.__dataclass_fields__)
     - {"compute_mode"}
     - _FUSED_MXFP8_WO_QUERY_FIELDS,
@@ -411,15 +449,20 @@ TUNING = TuningContract(
         Knob(name="single_pass", values=None, binding=ParameterBinding.COMPILE),
         Knob(name="v41_compute_mode", values=None, binding=ParameterBinding.COMPILE),
         Knob(name="v41_heads_per_block", values=None, binding=ParameterBinding.COMPILE),
+        Knob(name="swa32_pipe", values=None, binding=ParameterBinding.COMPILE),
     ),
-    candidate_contract_version=7,
+    candidate_contract_version=8,
     parameters=_parameters,
     materialize=_materialize,
     equivalence_key=lambda query, _device, config: (
         config.max_chunks_per_row,
         config.split_chunk_size,
         config.single_pass,
-        (config.v41_compute_mode, config.v41_heads_per_block)
+        (
+            config.v41_compute_mode,
+            config.v41_heads_per_block,
+            config.swa32_pipe,
+        )
         if query.cache_format == "deepseek_v41"
         else None,
     ),
@@ -428,14 +471,14 @@ TUNING = TuningContract(
 
 _ARITHMETIC_TUNING = replace(
     TUNING,
-    query_schema_version=26,
+    query_schema_version=30,
     query_fields=frozenset(SparseMlaQuery.__dataclass_fields__)
     - _FUSED_MXFP8_WO_QUERY_FIELDS,
 )
 
 _FUSED_MXFP8_WO_TUNING = replace(
     TUNING,
-    query_schema_version=27,
+    query_schema_version=31,
     query_fields=frozenset(SparseMlaQuery.__dataclass_fields__),
 )
 

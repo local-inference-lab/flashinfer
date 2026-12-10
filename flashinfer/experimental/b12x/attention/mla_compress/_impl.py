@@ -7,6 +7,19 @@ from b12x.preparation import Plan
 from b12x.preparation.types import plan_from_handle, require_prepared
 from b12x.sequence.ple_hash._contracts import _require_mutation_alias_contract
 
+try:
+    from ._cute import (
+        _CompiledCompressPair,
+        _compile_compress_no_commit,
+    )
+except ImportError:  # pragma: no cover - CPU-only environments without cutlass DSL
+    _HAS_CUTE_NO_COMMIT = False
+
+    class _CompiledCompressPair:  # type: ignore[no-redef]
+        pass
+else:
+    _HAS_CUTE_NO_COMMIT = True
+
 
 def _device(device):
     result = torch.device(device)
@@ -50,17 +63,52 @@ class _State:
     def __b12x_dependencies__(self):
         return (self.compiled,)
 
+    def __post_init__(self):
+        if isinstance(self.compiled, _CompiledCompressPair):
+            from b12x._lib.compile_plan import (
+                compile_only_launches_enabled,
+                planning,
+            )
+
+            if not planning() and not compile_only_launches_enabled():
+                self.compiled.resolve()
+
     def bind(self, **kwargs) -> "Binding":
         """Private binding hook used before a state is published."""
         return _bind_state(self, **kwargs)
 
-    def run(self, binding: "Binding"):
+    def run(self, binding: "Binding", *, skip_commit: bool = False):
         """Private launch hook used by mandatory preparation callbacks."""
         if binding._state is not self:
             raise ValueError("MLA compression binding belongs to another state")
-        from ._cute import launch
+        if skip_commit and self.caps.ratio != 2:
+            raise ValueError(
+                f"MLA compression skip_commit requires ratio=2, got ratio={self.caps.ratio}"
+            )
+        use_skip_commit = bool(skip_commit) and self.caps.ratio == 2
+        if isinstance(self.compiled, _CompiledCompressPair):
+            from b12x._lib.compiler import run_compiled
+            from b12x._lib.utils.device import current_cuda_stream
 
-        launch(binding)
+            target = self.compiled.no_commit if use_skip_commit else self.compiled.full
+            with torch.cuda.device(self.caps.device):
+                run_compiled(target, (*binding._pointers, current_cuda_stream()))
+        elif use_skip_commit:
+            if not _HAS_CUTE_NO_COMMIT:
+                raise RuntimeError("MLA compression skip_commit requires CuTe DSL")
+            from b12x._lib.compiler import run_compiled
+            from b12x._lib.utils.device import current_cuda_stream
+
+            c = self.caps
+            compiled_nc = _compile_compress_no_commit(
+                c.ratio, c.max_tokens, c.max_requests, c.max_states, c.device.index
+            )
+            with torch.cuda.device(c.device):
+                run_compiled(compiled_nc, (*binding._pointers, current_cuda_stream()))
+        else:
+            from ._cute import launch
+
+            launch(binding)
         return binding.out, binding.emitted, binding.emitted_slots
 
 
@@ -302,6 +350,7 @@ def _run_ratio2(
     out: torch.Tensor,
     emitted: torch.Tensor,
     emitted_slots: torch.Tensor,
+    skip_commit: bool = False,
 ) -> None:
     binding = bind(
         plan_from_handle(plan_handle),
@@ -320,7 +369,7 @@ def _run_ratio2(
         emitted=emitted,
         emitted_slots=emitted_slots,
     )
-    binding._state.run(binding)
+    binding._state.run(binding, skip_commit=skip_commit)
 
 
 @torch.library.register_fake("b12x::mla_compress_ratio2")
@@ -340,11 +389,12 @@ def _run_ratio2_fake(
     out: torch.Tensor,
     emitted: torch.Tensor,
     emitted_slots: torch.Tensor,
+    skip_commit: bool = False,
 ) -> None:
     return None
 
 
-def run(binding: Binding):
+def run(binding: Binding, *, skip_commit: bool = False):
     if not isinstance(binding, Binding):
         raise TypeError("run requires an MLA compression Binding")
     plan = binding.plan
@@ -353,6 +403,8 @@ def run(binding: Binding):
     # Validate the plan inside the opaque operator; its private members must
     # never be inspected by Dynamo while tracing this Python facade.
     if binding.gates is None:
+        if skip_commit:
+            raise ValueError("MLA compression skip_commit requires ratio=2")
         _run_ratio1(
             plan.handle,
             binding.values,
@@ -392,5 +444,6 @@ def run(binding: Binding):
             binding.out,
             binding.emitted,
             binding.emitted_slots,
+            skip_commit=bool(skip_commit),
         )
     return binding.out, binding.emitted, binding.emitted_slots

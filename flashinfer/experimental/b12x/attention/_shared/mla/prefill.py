@@ -155,7 +155,17 @@ def run_unified_prefill(
     mxfp8_wo_out: object | None = None,
     positions: torch.Tensor | None = None,
     cos_sin_cache: torch.Tensor | None = None,
+    q_angles: torch.Tensor | None = None,
+    out_mxfp8_values: torch.Tensor | None = None,
+    out_mxfp8_scale_mma: torch.Tensor | None = None,
+    inv_rope_angles: torch.Tensor | None = None,
     mxfp8_heads_per_group: int | None = None,
+    swa32_pipe: bool = False,
+    use_h24: bool | None = None,
+    h24_num_splits: int | None = None,
+    h24_mid_out: torch.Tensor | None = None,
+    h24_mid_lse: torch.Tensor | None = None,
+    h24_split_arrive: torch.Tensor | None = None,
 ):
     """Unified SM120 sparse-MLA single-pass prefill -> BF16 O + base-2 LSE.
 
@@ -293,12 +303,22 @@ def run_unified_prefill(
     q = q.contiguous()
     topk_indices = topk_indices.contiguous()
     fuse_mxfp8_wo = mxfp8_wo_out is not None
+    fuse_mxfp8_out = out_mxfp8_values is not None or out_mxfp8_scale_mma is not None
+    if fuse_mxfp8_wo and fuse_mxfp8_out:
+        raise ValueError(
+            "mxfp8_wo_out and out_mxfp8_values/out_mxfp8_scale_mma are mutually exclusive"
+        )
     if fuse_mxfp8_wo and output is not None:
         raise ValueError(
             "output and mxfp8_wo_out are mutually exclusive; pass output=None "
             "when using fused MLA->MXFP8 WO output"
         )
-    if output is None and not fuse_mxfp8_wo:
+    if fuse_mxfp8_out and output is not None:
+        raise ValueError(
+            "output and out_mxfp8_values/out_mxfp8_scale_mma are mutually exclusive; "
+            "pass output=None when using fused MLA->MXFP8 output"
+        )
+    if output is None and not fuse_mxfp8_wo and not fuse_mxfp8_out:
         output = torch.empty(
             (num_tokens, heads, d_v), dtype=torch.bfloat16, device=device
         )
@@ -359,6 +379,7 @@ def run_unified_prefill(
                 positions=positions,
                 cos_sin_cache=cos_sin_cache,
                 mxfp8_heads_per_group=mxfp8_heads_per_group,
+                swa32_pipe=swa32_pipe,
             )
             if prepared is not None:
                 kwargs["prepared"] = (
@@ -374,6 +395,14 @@ def run_unified_prefill(
                     extra_page_block_size=extra_page_block_size,
                     stride_extra_kv_block=stride_extra_kv_block,
                 )
+            if q_angles is not None:
+                kwargs["q_angles"] = q_angles
+            if fuse_mxfp8_out:
+                kwargs.update(
+                    out_mxfp8_values=out_mxfp8_values,
+                    out_mxfp8_scale_mma=out_mxfp8_scale_mma,
+                    inv_rope_angles=inv_rope_angles,
+                )
             if len(partitions) > 1 or active_heads != heads or head_offset != 0:
                 kwargs.update(active_heads=active_heads, head_offset=head_offset)
             launch = run_unified_prefill_mg(**kwargs)
@@ -381,9 +410,78 @@ def run_unified_prefill(
                 launches.append(launch)
         if compile_only_launches_enabled():
             return tuple(launches)
+        if fuse_mxfp8_out:
+            return out_mxfp8_values, out_mxfp8_scale_mma, lse_out
         return (mxfp8_wo_out if fuse_mxfp8_wo else output), lse_out
 
     if model_type == ModelType.DSV41:
+        from .h24_prefill import (
+            H24PrefillLaunch,
+            is_h24_prefill_eligible,
+            run_h24_prefill,
+        )
+
+        prepared_h24 = None
+        if isinstance(prepared, H24PrefillLaunch):
+            prepared_h24 = prepared
+        elif (
+            isinstance(prepared, tuple)
+            and len(prepared) == 1
+            and isinstance(prepared[0], H24PrefillLaunch)
+        ):
+            prepared_h24 = prepared[0]
+
+        if prepared_h24 is not None or (
+            prepared is None
+            and use_h24 is not False
+            and is_h24_prefill_eligible(
+                q=q,
+                model_type=model_type,
+                compute_mode=ComputeMode.BF16,
+                scale_format=ScaleFormat.NVFP4_E4M3,
+                fp8_rope=bool(traits.fp8_rope),
+                latent_scale_per_token=bool(traits.latent_scale_per_token),
+                fp8_internal=bool(traits.fp8_internal),
+                fuse_mxfp8_wo=fuse_mxfp8_wo,
+                out_mxfp8_values=out_mxfp8_values,
+                out_mxfp8_scale_mma=out_mxfp8_scale_mma,
+                mxfp8_heads_per_group=mxfp8_heads_per_group,
+            )
+        ):
+            h24_result = run_h24_prefill(
+                q=q,
+                kv_cache=kv_cache,
+                topk_indices=topk_indices,
+                sm_scale=sm_scale,
+                page_block_size=page_block_size,
+                topk_length=topk_length,
+                attn_sink=attn_sink,
+                output=output,
+                lse_out=lse_out,
+                stride_kv_block=stride_kv_block,
+                extra_kv_cache=extra_kv_cache,
+                extra_indices=extra_indices,
+                extra_topk_length=extra_topk_length,
+                extra_page_block_size=extra_page_block_size,
+                stride_extra_kv_block=stride_extra_kv_block,
+                latent_scale=latent_scale,
+                q_angles=q_angles,
+                out_mxfp8_values=out_mxfp8_values,
+                out_mxfp8_scale_mma=out_mxfp8_scale_mma,
+                inv_rope_angles=inv_rope_angles,
+                mxfp8_wo_out=mxfp8_wo_out,
+                positions=positions,
+                cos_sin_cache=cos_sin_cache,
+                mxfp8_heads_per_group=mxfp8_heads_per_group,
+                num_splits=h24_num_splits,
+                mid_out=h24_mid_out,
+                mid_lse=h24_mid_lse,
+                split_arrive=h24_split_arrive,
+                prepared=prepared_h24,
+            )
+            if compile_only_launches_enabled():
+                return (h24_result,)
+            return h24_result
         return _run_partitioned_mg(
             compute_mode=ComputeMode.BF16,
             model_type=model_type,
