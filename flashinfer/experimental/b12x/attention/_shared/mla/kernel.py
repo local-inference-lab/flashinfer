@@ -3664,6 +3664,9 @@ def run_unified_decode(
             or int(workspace.max_chunks_per_row) != prepared.max_chunks
             or bool(attn_sink is not None) != prepared.has_attn_sink
             or bool(return_lse) != prepared.return_lse
+            or bool(q_angles is not None) != prepared.h24_q_rope
+            or bool(swa_history is not None or swa_history_rows is not None)
+            != prepared.h24_split_swa
         ):
             raise ValueError(
                 "runtime unified decode metadata differs from its prepared launch"

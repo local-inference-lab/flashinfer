@@ -140,7 +140,7 @@ DEFAULT_ADAPTIVE_S1_MIN_LIVE = 96
 
 KERNEL_ID = "attention.mla.sm120.prefill_h24"
 KERNEL_ID_ROPE = "attention.mla.sm120.prefill_h24_rope"
-KERNEL_VERSION = 2
+KERNEL_VERSION = 3
 
 
 def prefill_smem_offsets():
@@ -6719,6 +6719,7 @@ class H24PrefillSplitKernel:
                             coalesced_s1 = cutlass.const_expr(
                                 self.output_stride_dim == 1
                                 and self.output_stride_head == t.d_v
+                                and self.output_stride_row % 8 == 0
                             )
                             out_o = cute.make_tensor(
                                 output.iterator
@@ -6760,6 +6761,7 @@ class H24PrefillSplitKernel:
                             self.mid_out_stride_dim == 1
                             and self.mid_out_stride_head % 8 == 0
                             and self.mid_out_stride_split % 8 == 0
+                            and self.mid_out_stride_row % 8 == 0
                         )
                         part_o = cute.make_tensor(
                             mid_out.iterator
@@ -6810,6 +6812,7 @@ class H24PrefillSplitKernel:
                         self.mid_out_stride_dim == 1
                         and self.mid_out_stride_head % 8 == 0
                         and self.mid_out_stride_split % 8 == 0
+                        and self.mid_out_stride_row % 8 == 0
                     )
                     part_o = cute.make_tensor(
                         mid_out.iterator

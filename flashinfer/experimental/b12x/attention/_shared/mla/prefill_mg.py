@@ -15303,6 +15303,7 @@ class UnifiedPrefillMGKernel:
                         coalesced_output=cutlass.const_expr(
                             self.output_stride_dim == 1
                             and self.output_stride_head == t.d_v
+                            and self.output_stride_row % 8 == 0
                             and (
                                 L.kv_fp8_buf_bytes * L.kv_bufs
                                 >= (32 if n_hg == 2 else int(self.valid_hpb)) * 512 * 2
@@ -15363,6 +15364,7 @@ class UnifiedPrefillMGKernel:
                         coalesced_output=cutlass.const_expr(
                             self.output_stride_dim == 1
                             and self.output_stride_head == t.d_v
+                            and self.output_stride_row % 8 == 0
                         ),
                         streaming_output=True,
                         contiguous_warp_dims=cutlass.const_expr(
@@ -15435,6 +15437,7 @@ class UnifiedPrefillMGKernel:
                             coalesced_output=cutlass.const_expr(
                                 self.output_stride_dim == 1
                                 and self.output_stride_head == t.d_v
+                                and self.output_stride_row % 8 == 0
                             ),
                             streaming_output=True,
                             contiguous_warp_dims=cutlass.const_expr(
@@ -16289,7 +16292,8 @@ def _sparse_mla_prefill_mg_flat_launch(
         # Version 19 (Wave 32-32.1): SWA32 K-split QK (swa32_ksplit) and unified
         # 32-step Indexed PV+QK interleave (idx_interleave_32) enabled cleanly by default.
         # Version 20: producer-warp sync_warp around per-warp leader expect_tx/arrives (#295).
-        20,
+        # Version 21: guard coalesced 128-bit output stores on output_stride_row % 8 == 0.
+        21,
         key_field(
             "latent_scale_identity",
             int(float(latent_scale) == 1.0 or bool(latent_scale_per_token)),

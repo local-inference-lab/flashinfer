@@ -11,7 +11,6 @@ from torch._subclasses.fake_tensor import FakeTensorMode
 from b12x._lib.compile_plan import attach_programs, load_programs
 from b12x._lib.compile_pool import CompileJob
 from b12x._lib.program_cache import program_cache
-from b12x._lib.utils.pdl import sm120_consumer_pdl_enabled
 from b12x.preparation import (
     FrozenMapping,
     MemoryRequirements,
@@ -122,29 +121,31 @@ def _representative(query: CacheWriterQuery, ordinal: int):
 
 
 def _cache_writer_pdl_key(query_payload, ordinal):
+    from b12x.attention._shared.mla.kv_cache import (
+        _cache_writer_pdl_enabled,
+        cache_writer_uses_pdl,
+    )
+
     snapshot_tokens = (
         int(query_payload.get("snapshot_tokens", 0))
         if isinstance(query_payload, Mapping)
         else 0
     )
     cache_format = (
-        query_payload.get("cache_format")
+        query_payload.get("cache_format", "deepseek_v41")
         if isinstance(query_payload, Mapping)
         else None
     )
     cache_kind = (
         query_payload.get("cache_kind") if isinstance(query_payload, Mapping) else None
     )
-    uses_pdl_kernel = snapshot_tokens > 0 or (
-        cache_format == "deepseek_v41" and cache_kind == "swa"
-    )
-    if not uses_pdl_kernel:
+    if not cache_writer_uses_pdl(
+        cache_format=cache_format,
+        cache_kind=cache_kind,
+        snapshot_tokens=snapshot_tokens,
+    ):
         return (False,)
-    return (
-        sm120_consumer_pdl_enabled(
-            ordinal, env_var="B12X_MLA_CACHE_WRITER_PDL", default=True
-        ),
-    )
+    return (_cache_writer_pdl_enabled(ordinal),)
 
 
 @program_cache(scope="preparation", context_key=_cache_writer_pdl_key)

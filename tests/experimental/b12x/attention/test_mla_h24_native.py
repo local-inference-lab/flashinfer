@@ -1285,3 +1285,106 @@ def test_h24_prefill_unaligned_output_row_stride_gpu() -> None:
     assert torch.equal(out_strided, out_contig)
     assert torch.equal(lse_strided, lse_contig)
     assert (backing[:, 24 * 512 :] == 123).all()
+
+    # 2. H24PrefillSplitKernel (rows=100 live >= adaptive_s1_min_live=96, num_splits=2 -> use_s1_fast)
+    rows_s1 = 100
+    q_s1 = q[:rows_s1].contiguous()
+    swa_idx_s1 = swa_indices[:rows_s1].contiguous()
+    idx_idx_s1 = idx_indices[:rows_s1].contiguous()
+    swa_len_s1 = torch.full((rows_s1,), swa_w, device=device, dtype=torch.int32)
+    idx_len_s1 = torch.full((rows_s1,), idx_w, device=device, dtype=torch.int32)
+    out_s1_contig = torch.empty((rows_s1, 24, 512), device=device, dtype=torch.bfloat16)
+    lse_s1_contig = torch.empty((rows_s1, 24), device=device, dtype=torch.float32)
+    run_h24_prefill(
+        q_s1,
+        swa_cache,
+        swa_idx_s1,
+        sm_scale=_SM_SCALE,
+        page_block_size=page_size,
+        topk_length=swa_len_s1,
+        attn_sink=sink,
+        output=out_s1_contig,
+        lse_out=lse_s1_contig,
+        extra_kv_cache=idx_cache,
+        extra_indices=idx_idx_s1,
+        extra_topk_length=idx_len_s1,
+        extra_page_block_size=page_size,
+        num_splits=2,
+    )
+    backing_s1 = torch.full(
+        (rows_s1, row_stride), 123, device=device, dtype=torch.bfloat16
+    )
+    out_s1_strided = backing_s1.as_strided((rows_s1, 24, 512), (row_stride, 512, 1))
+    lse_s1_strided = torch.empty((rows_s1, 24), device=device, dtype=torch.float32)
+    run_h24_prefill(
+        q_s1,
+        swa_cache,
+        swa_idx_s1,
+        sm_scale=_SM_SCALE,
+        page_block_size=page_size,
+        topk_length=swa_len_s1,
+        attn_sink=sink,
+        output=out_s1_strided,
+        lse_out=lse_s1_strided,
+        extra_kv_cache=idx_cache,
+        extra_indices=idx_idx_s1,
+        extra_topk_length=idx_len_s1,
+        extra_page_block_size=page_size,
+        num_splits=2,
+    )
+    torch.cuda.synchronize(device)
+    assert torch.equal(out_s1_strided, out_s1_contig)
+    assert torch.equal(lse_s1_strided, lse_s1_contig)
+    assert (backing_s1[:, 24 * 512 :] == 123).all()
+
+    # 3. H24DecodeKernel (num_splits=1 direct final_epilogue, empty odd row + live odd rows)
+    from b12x.attention._shared.mla.h24_decode import run_h24_decode
+
+    rows_dec = 8
+    q_dec = q[:rows_dec].contiguous()
+    swa_idx_dec = swa_indices[:rows_dec].contiguous()
+    idx_idx_dec = idx_indices[:rows_dec].contiguous()
+    swa_len_dec = torch.full((rows_dec,), swa_w, device=device, dtype=torch.int32)
+    idx_len_dec = torch.full((rows_dec,), idx_w, device=device, dtype=torch.int32)
+    swa_len_dec[1] = 0
+    idx_len_dec[1] = 0
+    out_dec_contig = torch.empty(
+        (rows_dec, 24, 512), device=device, dtype=torch.bfloat16
+    )
+    run_h24_decode(
+        q_dec,
+        swa_cache,
+        swa_idx_dec,
+        swa_len_dec,
+        sm_scale=_SM_SCALE,
+        swa_page_size=page_size,
+        indexed_k_cache=idx_cache,
+        indexed_indices=idx_idx_dec,
+        indexed_topk_lengths=idx_len_dec,
+        indexed_page_size=page_size,
+        attn_sink=sink,
+        out=out_dec_contig,
+        num_splits=1,
+    )
+    backing_dec = torch.full(
+        (rows_dec, row_stride), 123, device=device, dtype=torch.bfloat16
+    )
+    out_dec_strided = backing_dec.as_strided((rows_dec, 24, 512), (row_stride, 512, 1))
+    run_h24_decode(
+        q_dec,
+        swa_cache,
+        swa_idx_dec,
+        swa_len_dec,
+        sm_scale=_SM_SCALE,
+        swa_page_size=page_size,
+        indexed_k_cache=idx_cache,
+        indexed_indices=idx_idx_dec,
+        indexed_topk_lengths=idx_len_dec,
+        indexed_page_size=page_size,
+        attn_sink=sink,
+        out=out_dec_strided,
+        num_splits=1,
+    )
+    torch.cuda.synchronize(device)
+    assert torch.equal(out_dec_strided, out_dec_contig)
+    assert (backing_dec[:, 24 * 512 :] == 123).all()

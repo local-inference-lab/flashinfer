@@ -581,3 +581,154 @@ def test_h24_prefill_stride_guard_and_merge_output_dim_and_prepared_fastpath(
         True,
         _prepared=tag,
     ) == (tag, 6)
+
+
+def test_prepared_unified_decode_validates_h24_q_rope_and_split_swa_metadata() -> None:
+    """Verify prepared unified decode rejects mismatched q_angles / swa_history / swa_history_rows."""
+    import inspect
+    from types import SimpleNamespace
+
+    from b12x.attention._shared.mla import (
+        h24_decode,
+        h24_prefill,
+        kernel,
+        kv_cache,
+        prefill_mg,
+    )
+    from b12x.attention._shared.mla.traits import (
+        ComputeMode,
+        ModelType,
+        ScaleFormat,
+        make_unified_traits,
+    )
+    from b12x.attention.compressed_sparse_mla.cache_writer import _cache_writer_pdl_key
+
+    traits = make_unified_traits(
+        ModelType.DSV41, ComputeMode.BF16, ScaleFormat.NVFP4_E4M3, fp8_rope=False
+    )
+    q = torch.zeros((4, 24, 512), dtype=torch.bfloat16)
+    swa_cache = torch.zeros((1, 64 * 528), dtype=torch.uint8)
+    swa_idx = torch.zeros((4, 64), dtype=torch.int32)
+    swa_len = torch.full((4,), 64, dtype=torch.int32)
+    ws = SimpleNamespace(
+        max_chunks_per_row=4,
+        num_chunks_value=4,
+        tmp_output=torch.zeros((4, 24, 4, 512), dtype=torch.bfloat16),
+        tmp_lse=torch.zeros((4, 24, 4), dtype=torch.float32),
+        output_buffer=torch.zeros((4, 24, 512), dtype=torch.bfloat16),
+        final_lse=torch.zeros((4, 24), dtype=torch.float32),
+        num_chunks_ptr=torch.full((1,), 4, dtype=torch.int32),
+    )
+
+    def _make_prepared(*, h24_q_rope: bool, h24_split_swa: bool):
+        return kernel.UnifiedDecodeLaunch(
+            traits=traits,
+            rows=4,
+            heads=24,
+            topk=64,
+            extra_topk=0,
+            swa_page_size=64,
+            indexed_page_size=64,
+            max_chunks=4,
+            num_chunks=1,
+            num_splits=1,
+            chunks_per_split=1,
+            native_dsv4_h8=False,
+            native_dsv4_h16=False,
+            native_glm_h8=False,
+            native_dsv41_fp8=False,
+            v41_heads_per_block=None,
+            hpb=16,
+            h_blocks=2,
+            h_blocks_full=1,
+            rem_heads=8,
+            has_extra=False,
+            has_attn_sink=False,
+            return_lse=False,
+            sm_count=188,
+            vector_q=True,
+            grid_programs=(object(),),
+            merge_program=None,
+            lse_program=None,
+            direct_output=True,
+            native_dsv41_h24=True,
+            h24_fused_merge=False,
+            h24_cw32=False,
+            h24_cw32_main_chunks=0,
+            h24_cw32_splits=0,
+            h24_q_rope=h24_q_rope,
+            h24_split_swa=h24_split_swa,
+        )
+
+    angles = torch.zeros((4, 64), dtype=torch.float32)
+    hist = torch.zeros((1, 128 * 528), dtype=torch.uint8)
+    hist_rows = torch.zeros((4,), dtype=torch.int64)
+
+    # Unexpected q_angles when h24_q_rope=False
+    with pytest.raises(ValueError, match="prepared launch"):
+        kernel.run_unified_decode(
+            q_all=q,
+            swa_k_cache=swa_cache,
+            swa_indices=swa_idx,
+            swa_topk_lengths=swa_len,
+            workspace=ws,
+            sm_scale=1.0,
+            swa_page_size=64,
+            prepared=_make_prepared(h24_q_rope=False, h24_split_swa=False),
+            q_angles=angles,
+        )
+    # Missing q_angles when h24_q_rope=True
+    with pytest.raises(ValueError, match="prepared launch"):
+        kernel.run_unified_decode(
+            q_all=q,
+            swa_k_cache=swa_cache,
+            swa_indices=swa_idx,
+            swa_topk_lengths=swa_len,
+            workspace=ws,
+            sm_scale=1.0,
+            swa_page_size=64,
+            prepared=_make_prepared(h24_q_rope=True, h24_split_swa=False),
+        )
+    # Unexpected swa_history / swa_history_rows when h24_split_swa=False
+    for extra in ({"swa_history": hist}, {"swa_history_rows": hist_rows}):
+        with pytest.raises(ValueError, match="prepared launch"):
+            kernel.run_unified_decode(
+                q_all=q,
+                swa_k_cache=swa_cache,
+                swa_indices=swa_idx,
+                swa_topk_lengths=swa_len,
+                workspace=ws,
+                sm_scale=1.0,
+                swa_page_size=64,
+                prepared=_make_prepared(h24_q_rope=False, h24_split_swa=False),
+                **extra,
+            )
+    # Missing swa_history / swa_history_rows when h24_split_swa=True
+    with pytest.raises(ValueError, match="prepared launch"):
+        kernel.run_unified_decode(
+            q_all=q,
+            swa_k_cache=swa_cache,
+            swa_indices=swa_idx,
+            swa_topk_lengths=swa_len,
+            workspace=ws,
+            sm_scale=1.0,
+            swa_page_size=64,
+            prepared=_make_prepared(h24_q_rope=False, h24_split_swa=True),
+        )
+
+    # Structural verification of all Round-3 row-stride guards and shared cache-writer PDL predicate.
+    assert h24_prefill.KERNEL_VERSION == 3
+    assert h24_decode.KERNEL_VERSION == 3
+    split_src = inspect.getsource(h24_prefill.H24PrefillSplitKernel._split_kernel_body)
+    assert split_src.count("self.output_stride_row % 8 == 0") >= 2
+    assert split_src.count("self.mid_out_stride_row % 8 == 0") >= 2
+    dec_src = inspect.getsource(h24_decode.H24DecodeKernel)
+    assert dec_src.count("self.output_stride_row % 8 == 0") >= 2
+    assert dec_src.count("self.mid_out_stride_row % 8 == 0") >= 1
+    mg_src = inspect.getsource(prefill_mg.UnifiedPrefillMGKernel)
+    assert mg_src.count("self.output_stride_row % 8 == 0") >= 3
+    assert kv_cache.cache_writer_uses_pdl(cache_format="deepseek_v41", cache_kind="swa")
+    assert not kv_cache.cache_writer_uses_pdl(
+        cache_format="deepseek_v41", cache_kind="indexed"
+    )
+    assert _cache_writer_pdl_key({"cache_kind": "indexed"}, 0) == (False,)

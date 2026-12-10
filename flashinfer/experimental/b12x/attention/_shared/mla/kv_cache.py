@@ -120,6 +120,18 @@ def _cache_writer_pdl_enabled(device) -> bool:
     )
 
 
+def cache_writer_uses_pdl(
+    *,
+    cache_format: str | None,
+    cache_kind: str | None,
+    snapshot_tokens: int = 0,
+) -> bool:
+    """Return whether a compressed/snapshot cache writer configuration uses a PDL-capable kernel."""
+    return int(snapshot_tokens) > 0 or (
+        cache_format == "deepseek_v41" and cache_kind == "swa"
+    )
+
+
 _KV_LORA_RANK = 512
 _PE_DIM = 64
 _GROUP_SIZE = 16
@@ -155,7 +167,7 @@ _GLM_NEXT_RECORD_BYTES = _GLM_NEXT_LATENT_DIM + _GLM_NEXT_NUM_GROUPS * 4
 _GLM_NEXT_NVFP4_RECORD_BYTES = 304
 _GLM_NEXT_E4M3_MAX_RCP = 1.0 / 448.0
 _GLM_NEXT_WRITER_LOCK = RLock()
-_GLM_NEXT_WRITER_COMPILED: dict[tuple[int, int, torch.dtype], object] = {}
+_GLM_NEXT_WRITER_COMPILED: dict[tuple[int, int, torch.dtype, bool], object] = {}
 _NVFP4_WRITER_COMPILED: dict[
     tuple[int, int, torch.dtype, torch.dtype, bool, bool], object
 ] = {}
@@ -1668,7 +1680,7 @@ def _compressed_cache_writer_launch(
 ):
     use_pdl = (
         _cache_writer_pdl_enabled(kv.device)
-        if (cache_format == "deepseek_v41" and cache_kind == "swa")
+        if cache_writer_uses_pdl(cache_format=cache_format, cache_kind=cache_kind)
         else False
     )
     kernel = _build_compressed_cache_writer(

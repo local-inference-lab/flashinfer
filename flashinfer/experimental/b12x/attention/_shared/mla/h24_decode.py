@@ -143,7 +143,7 @@ KERNEL_ID_CW32 = "attention.mla.sm120.decode_h24_cw32"
 KERNEL_ID_ROPE_CW32 = "attention.mla.sm120.decode_h24_rope_cw32"
 KERNEL_ID_SPLIT_CW32 = "attention.mla.sm120.decode_h24_split_swa_cw32"
 KERNEL_ID_ROPE_SPLIT_CW32 = "attention.mla.sm120.decode_h24_rope_split_swa_cw32"
-KERNEL_VERSION = 2
+KERNEL_VERSION = 3
 
 _SPLIT_ARRIVE_CONSTANT = "b12x.attention.mla.h24_decode.split_arrive"
 
@@ -5744,7 +5744,9 @@ class H24DecodeKernel:
             if cutlass.const_expr(final_epilogue):
                 if tid < Int32(MATH_THREADS):
                     if cutlass.const_expr(
-                        self.output_stride_dim == 1 and self.output_stride_head % 8 == 0
+                        self.output_stride_dim == 1
+                        and self.output_stride_head % 8 == 0
+                        and self.output_stride_row % 8 == 0
                     ):
                         row_base = token_idx.to(Int64) * Int64(self.output_stride_row)
                         for step in cutlass.range_constexpr(
@@ -6413,7 +6415,9 @@ class H24DecodeKernel:
                 # directly to output (num_splits == 1) or PARTIAL_WRITEBACK into mid_out/mid_lse.
                 if cutlass.const_expr(final_epilogue):
                     coalesced = cutlass.const_expr(
-                        self.output_stride_dim == 1 and self.output_stride_head == t.d_v
+                        self.output_stride_dim == 1
+                        and self.output_stride_head == t.d_v
+                        and self.output_stride_row % 8 == 0
                     )
                     out_o = cute.make_tensor(
                         mid_out.iterator
@@ -6455,6 +6459,7 @@ class H24DecodeKernel:
                         self.mid_out_stride_dim == 1
                         and self.mid_out_stride_head % 8 == 0
                         and self.mid_out_stride_split % 8 == 0
+                        and self.mid_out_stride_row % 8 == 0
                     )
                     out_o = cute.make_tensor(
                         mid_out.iterator
