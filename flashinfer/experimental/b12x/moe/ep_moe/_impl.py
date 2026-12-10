@@ -444,9 +444,13 @@ def _materialize_layout(
             ),
         )
 
-    cache2_width = intermediate_size
-    if weight_layout == "modelopt" and caps.max_tokens <= 8:
-        cache2_width = ((intermediate_size + 255) // 256) * 256
+    cache2_elements = routed_rows * intermediate_size
+    if weight_layout == "modelopt":
+        aligned_width = ((intermediate_size + 255) // 256) * 256
+        cache2_elements = max(
+            cache2_elements,
+            min(int(caps.max_tokens), 8) * int(caps.num_topk) * aligned_width,
+        )
 
     layout, nbytes = _make_buffer_layout(
         (
@@ -457,7 +461,7 @@ def _materialize_layout(
             ),
             (
                 "intermediate_cache2",
-                routed_rows * cache2_width,
+                cache2_elements,
                 torch.bfloat16,
             ),
             ("fc1_c_tmp", fc1_tmp, torch.float32),

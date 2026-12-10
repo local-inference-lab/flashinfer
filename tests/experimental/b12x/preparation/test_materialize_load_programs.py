@@ -18,6 +18,7 @@ Verifies that:
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
+import gc
 import importlib
 from types import MappingProxyType, SimpleNamespace
 
@@ -459,6 +460,272 @@ def test_ep_moe_direct_topk_routes_gates_unsupported_weight_layouts():
     assert ep_prep._direct_topk_routes(4, "int32", "modelopt") is False
     assert ep_prep._direct_topk_routes(4, "int64", "modelopt") is False
     assert ep_prep._direct_topk_routes(4, "int32", "trellis_t256") is False
+
+
+def test_ep_moe_materialize_layout_pads_modelopt_cache2_for_small_m_under_larger_capacity(
+    monkeypatch,
+):
+    """Single-plan modelopt EP scratch covers 256-aligned cache2 when binding m <= 8 under max_tokens > 8."""
+    from b12x.moe.ep_moe import _impl as ep_impl
+    from b12x.moe.fused_moe._impl import plan_b12x_fp4_moe_weights
+    from b12x.moe._shared.kernels.w4a16.host import plan_w4a16_buffers
+
+    monkeypatch.setattr(ep_impl, "get_active_sm_count", lambda _device: 120)
+    modelopt_plan = plan_b12x_fp4_moe_weights(
+        quant_modes=("nvfp4", "w4a16"),
+        source_format="modelopt_nvfp4",
+        activation="silu",
+        params_dtype=torch.bfloat16,
+        num_experts=3,
+        hidden_size=128,
+        intermediate_size=128,
+        w13_layout="w13",
+    )
+    assert modelopt_plan.w4a16_weight_layout == "modelopt"
+
+    packed_plan = plan_b12x_fp4_moe_weights(
+        quant_modes="w4a16",
+        source_format="modelopt_nvfp4",
+        activation="silu",
+        params_dtype=torch.bfloat16,
+        num_experts=3,
+        hidden_size=128,
+        intermediate_size=128,
+        w13_layout="w13",
+    )
+    assert packed_plan.w4a16_weight_layout == "packed"
+
+    def _cache2_elements(weight_plan, max_tokens: int, num_topk: int = 2) -> int:
+        layout = ep_impl._materialize_layout(
+            ep_impl.EPMoEScratchCaps(
+                max_tokens=max_tokens,
+                num_topk=num_topk,
+                global_num_experts=7,
+                device="cpu",
+                weight_plan=weight_plan,
+            )
+        )
+        return {spec.name: spec.elements for spec in layout._layout}[
+            "intermediate_cache2"
+        ]
+
+    # max_tokens=12, intermediate_size=128: unaligned 12*2*128=3072 < small-M 8*2*256=4096.
+    elems_12 = _cache2_elements(modelopt_plan, max_tokens=12)
+    assert elems_12 == 8 * 2 * 256
+    fake_prepared = SimpleNamespace(
+        num_experts=3,
+        intermediate_size=128,
+        hidden_size=128,
+        is_gated=True,
+        weight_layout="modelopt",
+    )
+    for runtime_m in (1, 4, 8, 12):
+        buf_plan = plan_w4a16_buffers(
+            fake_prepared,
+            m=runtime_m,
+            topk=2,
+            route_num_experts=7,
+            sms=120,
+            dtype=torch.bfloat16,
+            weight_layout="modelopt",
+        )
+        assert elems_12 >= buf_plan.intermediate_cache2_elements
+
+    # max_tokens <= 8 pads to max_tokens * topk * 256; max_tokens=24 needs no extra pad.
+    assert _cache2_elements(modelopt_plan, max_tokens=4) == 4 * 2 * 256
+    assert _cache2_elements(modelopt_plan, max_tokens=24) == 24 * 2 * 128
+    assert _cache2_elements(packed_plan, max_tokens=12) == 12 * 2 * 128
+
+
+def test_resident_program_overwrite_and_gc_preserves_live_owner_residency(
+    monkeypatch,
+):
+    """Overwriting and GC'ing a duplicate executable does not break require_resident=True."""
+    cute_key = ProgramKey("cute", "d1" * 32, "resident_cute_dup")
+    triton_key = ProgramKey("triton", "d2" * 32, "resident_triton_dup")
+
+    # 1. CompiledCuTeProgram alive in a producer's retained scope survives a
+    #    transient duplicate overwriting _RESIDENT_PROGRAMS[cute_key] and GC'ing.
+    prog_live = CompiledCuTeProgram(lambda x: x + 1, cute_key)
+    with compile_plan.retain_compiled_programs() as producer_retained:
+        compile_plan.record_program(cute_key, prog_live)
+
+        def _overwrite_and_drop_cute():
+            transient = CompiledCuTeProgram(lambda x: x + 2, cute_key)
+            assert compile_plan._RESIDENT_PROGRAMS.get(cute_key) is transient
+
+        _overwrite_and_drop_cute()
+        gc.collect()
+        assert compile_plan._RESIDENT_PROGRAMS.get(cute_key) is None
+
+        # Dependency consumer scope (empty owners) sees the live producer owner.
+        consumer_retained = compile_plan._RetainedPrograms()
+        assert (
+            compile_plan.unloaded_retained_programs(
+                consumer_retained,
+                programs=(cute_key,),
+                require_resident=True,
+            )
+            == ()
+        )
+        assert compile_plan._RESIDENT_PROGRAMS.get(cute_key) is prog_live
+
+        # Same when prog_live is only in the current retained scope.
+        _overwrite_and_drop_cute()
+        gc.collect()
+        assert compile_plan._RESIDENT_PROGRAMS.get(cute_key) is None
+        assert (
+            compile_plan.unloaded_retained_programs(
+                producer_retained,
+                programs=(cute_key,),
+                require_resident=True,
+            )
+            == ()
+        )
+        assert compile_plan._RESIDENT_PROGRAMS.get(cute_key) is prog_live
+
+        # load_programs(CompiledCuTeProgram) also re-registers _RESIDENT_PROGRAMS.
+        _overwrite_and_drop_cute()
+        gc.collect()
+        assert compile_plan._RESIDENT_PROGRAMS.get(cute_key) is None
+        load_programs(prog_live)
+        assert compile_plan._RESIDENT_PROGRAMS.get(cute_key) is prog_live
+
+        # DeferredCuTeKernel._load() memory-cache hit restores _RESIDENT_PROGRAMS.
+        _overwrite_and_drop_cute()
+        gc.collect()
+        assert compile_plan._RESIDENT_PROGRAMS.get(cute_key) is None
+        mem_key = ("resident", "restore", cute_key.key)
+        deferred = DeferredCuTeKernel(cute_key, mem_key)
+        monkeypatch.setattr(
+            compiler,
+            "_memory_cache_get",
+            lambda key: prog_live if key == mem_key else None,
+        )
+        assert deferred._load() is prog_live
+        assert compile_plan._RESIDENT_PROGRAMS.get(cute_key) is prog_live
+
+        # compiler.compile() memory-cache hit also restores _RESIDENT_PROGRAMS.
+        _overwrite_and_drop_cute()
+        gc.collect()
+        assert compile_plan._RESIDENT_PROGRAMS.get(cute_key) is None
+        monkeypatch.setattr(
+            compiler,
+            "_compile_memory_cache_key",
+            lambda *_args, **_kwargs: mem_key,
+        )
+        assert compiler.compile(lambda: None) is prog_live
+        assert compile_plan._RESIDENT_PROGRAMS.get(cute_key) is prog_live
+
+    # Once no retained scope holds prog_live and _RESIDENT_PROGRAMS is empty,
+    # require_resident=True still rejects the missing program.
+    del producer_retained
+    _transient_prog = CompiledCuTeProgram(lambda x: x + 3, cute_key)
+    del _transient_prog
+    gc.collect()
+    assert compile_plan._RESIDENT_PROGRAMS.get(cute_key) is None
+    missing_cute = compile_plan.unloaded_retained_programs(
+        compile_plan._RetainedPrograms(),
+        programs=(cute_key,),
+        require_resident=True,
+    )
+    assert missing_cute == (f"cute:{cute_key.name} (not resident)",)
+
+    # 2. Loaded Triton CompiledKernel alive in a retained scope similarly
+    #    survives a duplicate overwriting _RESIDENT_PROGRAMS[triton_key] and GC'ing.
+    triton_live = _make_fake_triton_kernel(triton_key)
+    with compile_plan.retain_compiled_programs() as triton_retained:
+        load_programs(triton_live)
+        assert triton_live.module is not None
+        assert compile_plan._RESIDENT_PROGRAMS.get(triton_key) is triton_live
+
+        def _overwrite_and_drop_triton():
+            transient = _make_fake_triton_kernel(triton_key)
+            transient._init_handles()
+            compile_plan._RESIDENT_PROGRAMS[triton_key] = transient
+
+        _overwrite_and_drop_triton()
+        gc.collect()
+        assert compile_plan._RESIDENT_PROGRAMS.get(triton_key) is None
+        assert (
+            compile_plan.unloaded_retained_programs(
+                compile_plan._RetainedPrograms(),
+                programs=(triton_key,),
+                require_resident=True,
+            )
+            == ()
+        )
+        assert compile_plan._RESIDENT_PROGRAMS.get(triton_key) is triton_live
+        del triton_retained
+
+
+def test_retain_program_carriers_walks_dataclass_without_dependencies_and_cleans_live_index(
+    tmp_path,
+):
+    """Dataclass @program_cache values without __b12x_dependencies__ are retained, and live indices prune on load/GC."""
+    from b12x._lib.program_cache import program_cache
+
+    @dataclass(frozen=True)
+    class DataclassCarrierWithoutDeps:
+        kernel: object
+        tag: str
+
+        @property
+        def __b12x_programs__(self):
+            return self.kernel.__b12x_programs__
+
+    dc_key = ProgramKey("cute", "e1" * 32, "dataclass_cached_deferred")
+    dc_deferred = DeferredCuTeKernel(dc_key, ("dc", "deferred"))
+    assert dc_key in compile_plan._LIVE_DEFERRED_KERNELS
+
+    @program_cache
+    def cached_dataclass_factory(tag):
+        return DataclassCarrierWithoutDeps(kernel=dc_deferred, tag=tag)
+
+    try:
+        # Populate process cache outside retain_compiled_programs().
+        assert cached_dataclass_factory("v1").kernel is dc_deferred
+
+        plan_dc = _synthetic_plan(
+            materialize=lambda _sel, _dev: (
+                lambda holder=cached_dataclass_factory("v1"): holder.kernel()
+            )
+        )
+        with _cpu_session(
+            tmp_path / "dc", autotune=False, prime=False, compile_workers=0
+        ) as engine:
+            with pytest.raises(
+                RuntimeError, match="preparation left unloaded programs"
+            ):
+                engine.prepare(
+                    (
+                        plan_dc.request(
+                            name="cached-dataclass-deferred",
+                            prepare_call=lambda _s: PreparedCall(run=lambda: None),
+                        ),
+                    )
+                )
+    finally:
+        cached_dataclass_factory.cache_clear()
+
+    # Verify _LIVE_DEFERRED_KERNELS and _LIVE_TRITON_KERNELS prune empty buckets on GC/load.
+    gc_key = ProgramKey("cute", "e2" * 32, "gc_pruned_deferred")
+
+    def _create_and_drop_deferred():
+        d = DeferredCuTeKernel(gc_key, ("gc", "pruned"))
+        assert gc_key in compile_plan._LIVE_DEFERRED_KERNELS
+        return id(d)
+
+    _create_and_drop_deferred()
+    gc.collect()
+    assert gc_key not in compile_plan._LIVE_DEFERRED_KERNELS
+
+    tk_key = ProgramKey("triton", "e3" * 32, "load_pruned_triton")
+    tk = _make_fake_triton_kernel(tk_key)
+    compile_plan._track_live_kernel(compile_plan._LIVE_TRITON_KERNELS, tk_key, tk)
+    assert tk_key in compile_plan._LIVE_TRITON_KERNELS
+    load_programs(tk)
+    assert tk_key not in compile_plan._LIVE_TRITON_KERNELS
 
 
 def test_all_registered_b12x_ops_and_comm_owners_expose_load_programs_carriers(
@@ -1791,3 +2058,85 @@ def test_ep_moe_packed_and_modelopt_small_m_frozen_capture_without_prime(tmp_pat
 
     assert torch.isfinite(small_out).all()
     torch.testing.assert_close(small_out, expected_small, rtol=0.03, atol=0.03)
+
+    # 3. Single-plan modelopt EP with max_tokens=12 (> 8) and intermediate_size=128
+    #    bound at m=8 (<= 8) exercises the 256-aligned small-M intermediate_cache2
+    #    requirement under a larger single-plan capacity.
+    m_bound = 8
+    a_bound = (torch.randn(m_bound, hidden_size, device=device) * 0.25).to(
+        torch.bfloat16
+    )
+    bound_ids = torch.randint(
+        0, global_e, (m_bound, topk_small), dtype=torch.int32, device=device
+    )
+    bound_weights = torch.softmax(
+        torch.randn(m_bound, topk_small, device=device), dim=-1
+    )
+    expected_bound = run_tp_moe_fp4(
+        a=a_bound,
+        experts=global_experts,
+        topk_weights=bound_weights,
+        topk_ids=bound_ids,
+        output=torch.empty_like(a_bound),
+        quant_mode="w4a16",
+    )
+    bound_out = torch.full_like(a_bound, float("nan"))
+    cap12_caps = ep_moe.Caps(
+        max_tokens=12,
+        num_topk=topk_small,
+        global_num_experts=global_e,
+        device=device,
+        weight_plan=modelopt_experts._impl.plan,
+    )
+    cap12_plan = ep_moe.plan(
+        cap12_caps,
+        expert_map=full_map,
+        invocation=ep_moe.invocation_from_tensors(
+            a=a_bound,
+            topk_ids=bound_ids,
+            topk_weights=bound_weights,
+            output=bound_out,
+            expert_map=full_map,
+        ),
+    )
+    with PreparationSession(
+        device=device,
+        autotune=False,
+        prime=False,
+        compile_workers=1,
+        cache_dir=str(tmp_path / "modelopt-cap12-m8"),
+    ) as session:
+        with session.prepare(
+            (
+                cap12_plan.request(
+                    name="ep-modelopt-cap12-m8",
+                    prepare_call=lambda _s: PreparedCall(run=lambda: None),
+                ),
+            )
+        ):
+            session.freeze()
+            (cap12_spec,) = cap12_plan.scratch_specs()
+            cap12_scratch = torch.empty(
+                cap12_spec.shape, dtype=cap12_spec.dtype, device=device
+            )
+            cap12_binding = ep_moe.bind(
+                cap12_plan,
+                scratch=cap12_scratch,
+                a=a_bound,
+                experts=modelopt_experts._impl,
+                topk_weights=bound_weights,
+                topk_ids=bound_ids,
+                output=bound_out,
+            )
+            graph = torch.cuda.CUDAGraph()
+            try:
+                with torch.cuda.graph(graph):
+                    ep_moe.run(binding=cap12_binding)
+                bound_out.fill_(float("nan"))
+                graph.replay()
+                torch.cuda.synchronize(device)
+            finally:
+                graph.reset()
+
+    assert torch.isfinite(bound_out).all()
+    torch.testing.assert_close(bound_out, expected_bound, rtol=0.03, atol=0.03)

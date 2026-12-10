@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import weakref
-from collections.abc import Iterable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from pathlib import Path
 from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
@@ -57,10 +57,66 @@ _TRITON_HOOK_LOCK = Lock()
 _TRITON_JIT_COMPILE_LOCK = Lock()
 _RESIDENT_PROGRAMS = weakref.WeakValueDictionary()
 _LIVE_RETAINED_PROGRAMS = weakref.WeakSet()
-_LIVE_DEFERRED_KERNELS = weakref.WeakSet()
-_LIVE_TRITON_KERNELS = weakref.WeakSet()
+_LIVE_PROGRAMS_LOCK = Lock()
+_LIVE_DEFERRED_KERNELS: dict[ProgramKey, dict[int, weakref.ref[Any]]] = {}
+_LIVE_TRITON_KERNELS: dict[ProgramKey, dict[int, weakref.ref[Any]]] = {}
 _NATIVE_JITS = weakref.WeakSet()
 _PLANNED_TRITON_JITS = weakref.WeakSet()
+
+
+def _track_live_kernel(
+    registry: dict[ProgramKey, dict[int, weakref.ref[Any]]],
+    program: ProgramKey,
+    kernel: Any,
+) -> None:
+    obj_id = id(kernel)
+    with _LIVE_PROGRAMS_LOCK:
+        bucket = registry.get(program)
+        if bucket is None:
+            bucket = {}
+            registry[program] = bucket
+        existing = bucket.get(obj_id)
+        if existing is not None and existing() is kernel:
+            return
+
+        def _cleanup(ref, _registry=registry, _program=program, _obj_id=obj_id):
+            with _LIVE_PROGRAMS_LOCK:
+                current = _registry.get(_program)
+                if current is not None and current.get(_obj_id) is ref:
+                    del current[_obj_id]
+                    if not current:
+                        del _registry[_program]
+
+        bucket[obj_id] = weakref.ref(kernel, _cleanup)
+
+
+def _untrack_live_kernel(
+    registry: dict[ProgramKey, dict[int, weakref.ref[Any]]],
+    program: ProgramKey,
+    kernel: Any,
+) -> None:
+    obj_id = id(kernel)
+    with _LIVE_PROGRAMS_LOCK:
+        bucket = registry.get(program)
+        if bucket is None:
+            return
+        ref = bucket.get(obj_id)
+        if ref is not None and ref() is kernel:
+            del bucket[obj_id]
+            if not bucket:
+                del registry[program]
+
+
+def _live_kernels_for(
+    registry: dict[ProgramKey, dict[int, weakref.ref[Any]]],
+    program: ProgramKey,
+) -> tuple[Any, ...]:
+    with _LIVE_PROGRAMS_LOCK:
+        bucket = registry.get(program)
+        if not bucket:
+            return ()
+        refs = tuple(bucket.values())
+    return tuple(kernel for ref in refs if (kernel := ref()) is not None)
 
 
 def register_native_triton_jit(*jit_fns: Any) -> Any:
@@ -233,7 +289,8 @@ def _load_triton_only(source, target=None, options=None, _env_vars=None):
         )
     record_program(program)
     kernel = CompiledKernel(source, group, program.key)
-    _LIVE_TRITON_KERNELS.add(kernel)
+    if kernel.module is None:
+        _track_live_kernel(_LIVE_TRITON_KERNELS, program, kernel)
     return kernel
 
 
@@ -269,6 +326,11 @@ def record_program(program: ProgramKey, owner: Any = None) -> None:
     for observed in _OBSERVERS.get():
         observed.add(program)
     if owner is not None:
+        if (
+            isinstance(owner, CompiledCuTeProgram)
+            and _RESIDENT_PROGRAMS.get(program) is None
+        ):
+            _RESIDENT_PROGRAMS[program] = owner
         retained = _RETAINED_PROGRAMS.get()
         if retained is not None:
             retained.owners[id(owner)] = owner
@@ -333,6 +395,8 @@ def tag_compiled(value: Any, program: ProgramKey) -> Any:
     if isinstance(value, CompiledCuTeProgram):
         if value.__b12x_programs__ != (program,):
             raise ValueError("compiled executable has a conflicting program identity")
+        if _RESIDENT_PROGRAMS.get(program) is None:
+            _RESIDENT_PROGRAMS[program] = value
         return value
     return CompiledCuTeProgram(value, program)
 
@@ -369,18 +433,18 @@ class DeferredCuTeKernel:
         self.__b12x_programs__ = (program,)
         self._memory_key = memory_key
         self._resolved = None
-        _LIVE_DEFERRED_KERNELS.add(self)
+        _track_live_kernel(_LIVE_DEFERRED_KERNELS, program, self)
 
     def _load(self):
         if planning():
             raise RuntimeError(
                 "compile planning attempted kernel execution or resource inspection"
             )
+        program = self.__b12x_programs__[0]
         if self._resolved is None:
             from . import compiler
             from .runtime_control import raise_if_kernel_resolution_frozen
 
-            program = self.__b12x_programs__[0]
             value = compiler._memory_cache_get(self._memory_key)
             if value is None:
                 raise_if_kernel_resolution_frozen(
@@ -394,7 +458,8 @@ class DeferredCuTeKernel:
                 value = tag_compiled(value, program)
                 compiler._memory_cache_put(self._memory_key, value)
             self._resolved = value
-        record_program(self.__b12x_programs__[0], self._resolved)
+            _untrack_live_kernel(_LIVE_DEFERRED_KERNELS, program, self)
+        record_program(program, self._resolved)
         return self._resolved
 
     def __call__(self, *args, **kwargs):
@@ -410,18 +475,18 @@ class DeferredTritonKernel:
         self.__b12x_programs__ = (program,)
         self._source = source
         self._resolved = None
-        _LIVE_DEFERRED_KERNELS.add(self)
+        _track_live_kernel(_LIVE_DEFERRED_KERNELS, program, self)
 
     def _load(self):
         if planning():
             raise RuntimeError(
                 "compile planning attempted Triton execution or resource inspection"
             )
+        program = self.__b12x_programs__[0]
         if self._resolved is None:
             from triton.compiler.compiler import CompiledKernel, get_cache_manager
             from .runtime_control import raise_if_kernel_resolution_frozen
 
-            program = self.__b12x_programs__[0]
             raise_if_kernel_resolution_frozen(
                 "planned Triton object load", cache_key=program.key
             )
@@ -433,9 +498,12 @@ class DeferredTritonKernel:
                     f"planned Triton program has not been compiled: {program.name} {program.key}"
                 )
             self._resolved = CompiledKernel(self._source, group, program.key)
-            _LIVE_TRITON_KERNELS.add(self._resolved)
-            _RESIDENT_PROGRAMS[program] = self._resolved
-        record_program(self.__b12x_programs__[0], self._resolved)
+            _untrack_live_kernel(_LIVE_DEFERRED_KERNELS, program, self)
+            if self._resolved.module is None:
+                _track_live_kernel(_LIVE_TRITON_KERNELS, program, self._resolved)
+            if _RESIDENT_PROGRAMS.get(program) is None:
+                _RESIDENT_PROGRAMS[program] = self._resolved
+        record_program(program, self._resolved)
         return self._resolved
 
     def __getattr__(self, name):
@@ -468,7 +536,10 @@ def load_programs(value: Any) -> Any:
         if isinstance(item, (DeferredCuTeKernel, DeferredTritonKernel)):
             load(item._load())
         elif isinstance(item, CompiledCuTeProgram):
-            record_program(item.__b12x_programs__[0], item)
+            program = item.__b12x_programs__[0]
+            if _RESIDENT_PROGRAMS.get(program) is not item:
+                _RESIDENT_PROGRAMS[program] = item
+            record_program(program, item)
         elif isinstance(item, CompiledKernel):
             if item.module is None:
                 raise_if_kernel_resolution_frozen(
@@ -476,11 +547,10 @@ def load_programs(value: Any) -> Any:
                 )
                 item._init_handles()
             for program in program_keys(item):
-                if (
-                    item.module is not None
-                    and _RESIDENT_PROGRAMS.get(program) is not item
-                ):
-                    _RESIDENT_PROGRAMS[program] = item
+                if item.module is not None:
+                    if _RESIDENT_PROGRAMS.get(program) is not item:
+                        _RESIDENT_PROGRAMS[program] = item
+                    _untrack_live_kernel(_LIVE_TRITON_KERNELS, program, item)
                 record_program(program, item)
         else:
             dependencies = getattr(item, "__b12x_dependencies__", None)
@@ -514,21 +584,21 @@ _SKIPPED_METADATA_MODULE_SUFFIXES = (
 )
 
 
-def load_materialized_programs(value: Any) -> Any:
-    """Load executable carriers returned or held by a materialized Plan state.
-
-    Direct executable carriers and objects declaring ``__b12x_dependencies__``
-    are loaded strictly through ``load_programs``. Containers and state
-    dataclasses without explicit ``__b12x_dependencies__`` are walked
-    recursively so every reachable executable carrier is loaded before
-    ``PreparationSession.freeze()`` or CUDA graph capture. Non-carrier
-    metadata, tensors, modules, and unrelated ``Plan`` references are skipped
-    without inspecting Python closures.
-    """
-    if planning() or compile_only_launches_enabled():
-        raise RuntimeError("executable loading is not a metadata-only operation")
+def _walk_carriers(
+    value: Any,
+    on_carrier: Callable[[Any], None],
+    *,
+    on_dependencies: Callable[[Any], None] | None = None,
+) -> None:
+    """Walk reachable executable carriers without inspecting Python closures."""
     from triton.compiler.compiler import CompiledKernel
 
+    carrier_types = (
+        DeferredCuTeKernel,
+        DeferredTritonKernel,
+        CompiledCuTeProgram,
+        CompiledKernel,
+    )
     visited: set[int] = set()
 
     def walk(item: Any) -> None:
@@ -541,20 +611,16 @@ def load_materialized_programs(value: Any) -> Any:
         if identity in visited:
             return
         visited.add(identity)
-        if isinstance(
-            item,
-            (
-                DeferredCuTeKernel,
-                DeferredTritonKernel,
-                CompiledCuTeProgram,
-                CompiledKernel,
-            ),
-        ):
-            load_programs(item)
+        if isinstance(item, carrier_types):
+            on_carrier(item)
             return
         dependencies = getattr(item, "__b12x_dependencies__", None)
         if dependencies is not None:
-            load_programs(item)
+            if on_dependencies is not None:
+                on_dependencies(item)
+            else:
+                for child in dependencies:
+                    walk(child)
             return
         module = type(item).__module__
         if module.partition(".")[0] in _SKIPPED_CARRIER_TOP_MODULES:
@@ -574,6 +640,22 @@ def load_materialized_programs(value: Any) -> Any:
                 walk(getattr(item, item_field.name, None))
 
     walk(value)
+
+
+def load_materialized_programs(value: Any) -> Any:
+    """Load executable carriers returned or held by a materialized Plan state.
+
+    Direct executable carriers and objects declaring ``__b12x_dependencies__``
+    are loaded strictly through ``load_programs``. Containers and state
+    dataclasses without explicit ``__b12x_dependencies__`` are walked
+    recursively so every reachable executable carrier is loaded before
+    ``PreparationSession.freeze()`` or CUDA graph capture. Non-carrier
+    metadata, tensors, modules, and unrelated ``Plan`` references are skipped
+    without inspecting Python closures.
+    """
+    if planning() or compile_only_launches_enabled():
+        raise RuntimeError("executable loading is not a metadata-only operation")
+    _walk_carriers(value, load_programs, on_dependencies=load_programs)
     return value
 
 
@@ -586,48 +668,27 @@ def retain_program_carriers(value: Any) -> None:
     """
     if _RETAINED_PROGRAMS.get() is None:
         return
-    from triton.compiler.compiler import CompiledKernel
 
-    visited: set[int] = set()
-
-    def walk(item: Any) -> None:
-        if item is None or isinstance(
-            item,
-            (str, bytes, int, float, bool, type, ModuleType, ProgramKey, ProgramBundle),
-        ):
-            return
-        identity = id(item)
-        if identity in visited:
-            return
-        visited.add(identity)
+    def _retain(item: Any) -> None:
         if isinstance(
             item, (DeferredCuTeKernel, DeferredTritonKernel, CompiledCuTeProgram)
         ):
             record_program(item.__b12x_programs__[0], item)
-            return
-        if isinstance(item, CompiledKernel):
+        else:
             for program in program_keys(item):
                 record_program(program, item)
-            return
-        dependencies = getattr(item, "__b12x_dependencies__", None)
-        if dependencies is not None:
-            for child in dependencies:
-                walk(child)
-            return
-        module = type(item).__module__
-        if module.partition(".")[0] in _SKIPPED_CARRIER_TOP_MODULES:
-            return
-        if module.endswith(_SKIPPED_METADATA_MODULE_SUFFIXES):
-            return
-        if isinstance(item, Mapping):
-            for child in item.values():
-                walk(child)
-            return
-        if isinstance(item, (tuple, list)):
-            for child in item:
-                walk(child)
 
-    walk(value)
+    _walk_carriers(value, _retain)
+
+
+def _resolved_loaded_executable(owner: Any, compiled_kernel_cls: type) -> Any:
+    if isinstance(owner, (DeferredCuTeKernel, DeferredTritonKernel)):
+        owner = owner._resolved
+    if isinstance(owner, CompiledCuTeProgram):
+        return owner
+    if isinstance(owner, compiled_kernel_cls) and owner.module is not None:
+        return owner
+    return None
 
 
 def unloaded_retained_programs(
@@ -641,6 +702,7 @@ def unloaded_retained_programs(
 
     unloaded: list[str] = []
     seen: set[tuple[ProgramKey, str]] = set()
+    local_loaded: dict[ProgramKey, Any] = {}
 
     def add(program: ProgramKey, reason: str) -> None:
         marker = (program, reason)
@@ -654,30 +716,55 @@ def unloaded_retained_programs(
         if isinstance(owner, (DeferredCuTeKernel, DeferredTritonKernel)):
             if owner._resolved is None:
                 add(owner.__b12x_programs__[0], "deferred")
+                continue
         elif isinstance(owner, CompiledKernel) and owner.module is None:
             add(ProgramKey("triton", owner.hash, owner.name), "module not loaded")
+            continue
+        loaded = _resolved_loaded_executable(owner, CompiledKernel)
+        if loaded is not None:
+            for program in program_keys(loaded):
+                local_loaded[program] = loaded
+
+    def find_resident(program: ProgramKey) -> Any:
+        resident = _RESIDENT_PROGRAMS.get(program)
+        if resident is not None and not (
+            isinstance(resident, CompiledKernel) and resident.module is None
+        ):
+            return resident
+        owner = local_loaded.get(program)
+        if owner is not None:
+            _RESIDENT_PROGRAMS[program] = owner
+            return owner
+        for scope in tuple(_LIVE_RETAINED_PROGRAMS):
+            if scope is retained or not scope.owners:
+                continue
+            if scope.keyed_owners == len(scope.owners) and program not in scope.keys:
+                continue
+            for candidate in tuple(scope.owners.values()):
+                loaded = _resolved_loaded_executable(candidate, CompiledKernel)
+                if loaded is not None and program in program_keys(loaded):
+                    _RESIDENT_PROGRAMS[program] = loaded
+                    return loaded
+        return resident
 
     checked_programs = frozenset(programs)
     if checked_programs:
-        for deferred in tuple(_LIVE_DEFERRED_KERNELS):
-            if deferred._resolved is not None:
-                continue
-            program = deferred.__b12x_programs__[0]
-            if program in checked_programs and _RESIDENT_PROGRAMS.get(program) is None:
-                add(program, "deferred")
-        for kernel in tuple(_LIVE_TRITON_KERNELS):
-            if kernel.module is not None:
-                continue
-            for program in program_keys(kernel):
-                if program not in checked_programs:
-                    continue
-                resident = _RESIDENT_PROGRAMS.get(program)
-                if resident is None or (
-                    isinstance(resident, CompiledKernel) and resident.module is None
-                ):
-                    add(program, "module not loaded")
         for program in sorted(checked_programs, key=lambda p: (p.dialect, p.key)):
-            resident = _RESIDENT_PROGRAMS.get(program)
+            resident = find_resident(program)
+            resident_loaded = resident is not None and not (
+                isinstance(resident, CompiledKernel) and resident.module is None
+            )
+            if not resident_loaded:
+                for deferred in _live_kernels_for(_LIVE_DEFERRED_KERNELS, program):
+                    if deferred._resolved is None:
+                        add(program, "deferred")
+                    else:
+                        _untrack_live_kernel(_LIVE_DEFERRED_KERNELS, program, deferred)
+                for kernel in _live_kernels_for(_LIVE_TRITON_KERNELS, program):
+                    if kernel.module is None:
+                        add(program, "module not loaded")
+                    else:
+                        _untrack_live_kernel(_LIVE_TRITON_KERNELS, program, kernel)
             if isinstance(resident, CompiledKernel) and resident.module is None:
                 add(program, "module not loaded")
             elif resident is None and require_resident:
@@ -805,6 +892,9 @@ def _ensure_triton_hook():
                     "Triton compiled module load", target=fn, cache_key=self.hash
                 )
             original_init(self)
+            if self.module is not None:
+                for program in program_keys(self):
+                    _untrack_live_kernel(_LIVE_TRITON_KERNELS, program, self)
             if native:
                 if not hasattr(self, "__b12x_programs__"):
                     self.__b12x_programs__ = (
@@ -825,8 +915,9 @@ def _ensure_triton_hook():
             result = original_run(self, *args, **kwargs)
             if isinstance(result, DeferredTritonKernel):
                 _PLANNED_TRITON_JITS.add(self)
-            elif isinstance(result, CompiledKernel):
-                _LIVE_TRITON_KERNELS.add(result)
+            elif isinstance(result, CompiledKernel) and result.module is None:
+                for program in program_keys(result):
+                    _track_live_kernel(_LIVE_TRITON_KERNELS, program, result)
             module = getattr(self.fn, "__module__", "")
             if module == "b12x" or module.startswith("b12x."):
                 _NATIVE_JITS.add(self)
