@@ -381,11 +381,17 @@ def _execute_simulated_all_to_all(
         ch._scratch_base = list(scratch_base)
         ch._send_counters = torch.zeros(FLAG_SLOTS, dtype=torch.int32)
         ch._wait_counters = torch.zeros(FLAG_SLOTS, dtype=torch.int32)
+        ch._send_counters_base = ch._send_counters.data_ptr()
+        ch._wait_counters_base = ch._wait_counters.data_ptr()
         ch._copy_stream = _FakeStream("copy", per_rank_events[r])
         ch._flag_stream = _FakeStream("flag", per_rank_events[r])
         ch._input_ready = _FakeEvent("input_ready")
         ch._copied_events = [
             _FakeEvent(f"copied_{idx}")
+            for idx in range(2 * (world_size - 1) * MAX_PIECES)
+        ]
+        ch._sent_events = [
+            _FakeEvent(f"sent_{idx}")
             for idx in range(2 * (world_size - 1) * MAX_PIECES)
         ]
         ch._kernels = _RecordedDmaKernels(lambda r=r: active_stream[r], per_rank_ops[r])

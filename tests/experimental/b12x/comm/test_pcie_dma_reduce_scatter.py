@@ -381,3 +381,141 @@ def test_pcie_dma_reduce_scatter_4gpu() -> None:
     if not torch.cuda.is_available() or torch.cuda.device_count() < 4:
         pytest.skip("requires at least 4 CUDA GPUs")
     mp.spawn(_worker, args=(4, _free_port()), nprocs=4, join=True)
+
+
+def test_reduce_scatter_tp16_rejects_unsupported_kwargs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    runtime = _stub_channel(world_size=16, max_bytes=16 * 4096)
+    _, state = _stub_prepared_plan(runtime)
+    monkeypatch.setattr(torch.cuda, "set_device", lambda _device: None)
+    inp = torch.empty((16, 16), dtype=torch.bfloat16)
+    out = torch.empty((1, 16), dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match="TP=16"):
+        runtime._run_prepared_reduce_scatter(
+            inp, out=out, state=state, piece_slice=(0, 2)
+        )
+    with pytest.raises(ValueError, match="TP=16"):
+        runtime._run_prepared_reduce_scatter(
+            inp, out=out, state=state, p2p_done_event=SimpleNamespace()
+        )
+
+
+def test_reduce_scatter_ring_records_caller_p2p_done_event(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from contextlib import contextmanager
+    from b12x.comm.pcie.pcie_dma import FLAG_SLOTS, FLAG_STRIDE, MAX_PIECES
+
+    world_size = 2
+    shard_bytes = 256
+    flags_bytes = FLAG_SLOTS * FLAG_STRIDE
+    slab = torch.zeros(flags_bytes + 4 * shard_bytes, dtype=torch.uint8)
+    events_log: list[tuple[str, str]] = []
+
+    class _FakeStream:
+        def __init__(self, name: str):
+            self.name = name
+
+        def wait_event(self, ev) -> None:
+            events_log.append((f"{self.name}.wait_event", ev.name))
+
+        def wait_stream(self, other) -> None:
+            events_log.append((f"{self.name}.wait_stream", other.name))
+
+    class _FakeEvent:
+        def __init__(self, name: str):
+            self.name = name
+
+        def record(self, stream) -> None:
+            events_log.append((f"{stream.name}.record", self.name))
+
+    main_s = _FakeStream("main")
+    runtime = _stub_channel(world_size=world_size, max_bytes=world_size * shard_bytes)
+    runtime.shard_capacity = shard_bytes
+    runtime._pieces_override = 1
+    runtime._use_rs_1hop = False
+    runtime._use_memop_sync = False
+    runtime._flags_base = [slab.data_ptr(), slab.data_ptr()]
+    runtime._scratch_base = [
+        slab.data_ptr() + flags_bytes,
+        slab.data_ptr() + flags_bytes,
+    ]
+    send_c = torch.zeros(FLAG_SLOTS, dtype=torch.int32)
+    wait_c = torch.zeros(FLAG_SLOTS, dtype=torch.int32)
+    runtime._send_counters_base = send_c.data_ptr()
+    runtime._wait_counters_base = wait_c.data_ptr()
+    runtime._copy_stream = _FakeStream("copy")
+    runtime._flag_stream = _FakeStream("flag")
+    runtime._input_ready = _FakeEvent("input_ready")
+    runtime._p2p_done_event = _FakeEvent("internal_p2p_done")
+    runtime._piece_events = [_FakeEvent(f"add_{p}") for p in range(MAX_PIECES)]
+    runtime._copied_events = [_FakeEvent(f"copied_{i}") for i in range(4 * MAX_PIECES)]
+    runtime._sent_events = [_FakeEvent(f"sent_{i}") for i in range(4 * MAX_PIECES)]
+    runtime._kernels = SimpleNamespace(
+        dma_copy=lambda *_args: None,
+        dma_set_flag=lambda *_args: None,
+        dma_wait_flag=lambda *_args: None,
+        dma_add=lambda *_args: None,
+    )
+    _, state = _stub_prepared_plan(runtime)
+
+    @contextmanager
+    def fake_stream(_s):
+        yield
+
+    monkeypatch.setattr(torch.cuda, "set_device", lambda _d: None)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda _d: main_s)
+    monkeypatch.setattr(torch.cuda, "stream", fake_stream)
+
+    inp = torch.empty((world_size * 8, 16), dtype=torch.bfloat16)
+    out = torch.empty((8, 16), dtype=torch.bfloat16)
+    caller_ev = _FakeEvent("caller_p2p_done")
+    runtime._run_prepared_reduce_scatter(
+        inp, out=out, state=state, p2p_done_event=caller_ev
+    )
+    assert ("main.record", "internal_p2p_done") in events_log
+    assert ("main.record", "caller_p2p_done") in events_log
+    assert ("main.wait_event", "sent_0") in events_log
+
+
+def test_dma_execution_state_prime_validates_rs_only_shapes() -> None:
+    runtime = _stub_channel(world_size=3, max_bytes=3 * 4096)
+    runtime._fp8 = ""
+    runtime.all_reduce_capable = False
+    runtime.half_slot_all_reduce = False
+    runtime._prime_prepared = lambda _st: None
+    rs_calls: list[tuple[tuple[int, ...], tuple[int, ...]]] = []
+    runtime._run_prepared_reduce_scatter = lambda inp, *, out, state, piece_slice=None: (
+        rs_calls.append((tuple(inp.shape), tuple(out.shape))) or out
+    )
+    _, state = _stub_prepared_plan(runtime)
+
+    # 1D input and non-divisible leading dim must raise ValueError instead of crashing/truncating.
+    with pytest.raises(ValueError, match="RS-only DMA priming"):
+        state.prime(
+            torch.empty((24,), dtype=torch.bfloat16),
+            out=torch.empty((8,), dtype=torch.bfloat16),
+        )
+    with pytest.raises(ValueError, match="divisible by world_size=3"):
+        state.prime(
+            torch.empty((1, 24), dtype=torch.bfloat16),
+            out=torch.empty((1, 24), dtype=torch.bfloat16),
+        )
+    with pytest.raises(ValueError, match="at least 2 leading rows"):
+        state.prime(
+            torch.empty((6, 16), dtype=torch.bfloat16),
+            out=torch.empty((1, 16), dtype=torch.bfloat16),
+        )
+    with pytest.raises(ValueError, match="matching tail shape"):
+        state.prime(
+            torch.empty((6, 16), dtype=torch.bfloat16),
+            out=torch.empty((2, 8), dtype=torch.bfloat16),
+        )
+
+    # Valid RS-only input/output dispatches run_reduce_scatter with exact shard prefix.
+    state.prime(
+        torch.empty((6, 16), dtype=torch.bfloat16),
+        out=torch.empty((6, 16), dtype=torch.bfloat16),
+    )
+    assert rs_calls == [((6, 16), (2, 16))]

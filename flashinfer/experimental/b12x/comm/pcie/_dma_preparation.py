@@ -66,9 +66,17 @@ def query_from_runtime(runtime, *, surface: str, call) -> PcieQuery:
         counter_bytes = 0
     else:
         steps = int(getattr(runtime, "_scratch_slots", 2 * (world - 1)))
-        slab_nbytes = flag_slots * 128 + steps * int(runtime.shard_capacity)
+        counters_bytes = ((3 * flag_slots * 4 + 255) // 256) * 256
+        header_bytes = ((flag_slots * 128 + counters_bytes + 255) // 256) * 256
+        slab_nbytes = int(
+            getattr(
+                runtime,
+                "_slab_nbytes",
+                header_bytes + steps * int(runtime.shard_capacity),
+            )
+        )
         local_accum_nbytes = 0
-        counter_bytes = 3 * flag_slots * 4
+        counter_bytes = 0
     setup = FrozenMapping(
         {
             "shard_capacity": int(runtime.shard_capacity),
@@ -248,7 +256,23 @@ class _DmaExecutionState:
         ):
             self.run(inp, out=out)
         else:
-            shard_rows = inp.shape[0] // self.runtime.world_size
+            world = int(self.runtime.world_size)
+            if inp.ndim < 2 or inp.shape[0] % world != 0:
+                raise ValueError(
+                    "RS-only DMA priming requires a >=2D input whose leading "
+                    f"dimension is divisible by world_size={world}, got shape={tuple(inp.shape)}"
+                )
+            shard_rows = inp.shape[0] // world
+            if (
+                out.ndim < 2
+                or out.shape[0] < shard_rows
+                or tuple(out.shape[1:]) != tuple(inp.shape[1:])
+            ):
+                raise ValueError(
+                    "RS-only DMA priming output must have at least "
+                    f"{shard_rows} leading rows matching tail shape {tuple(inp.shape[1:])}, "
+                    f"got shape={tuple(out.shape)}"
+                )
             self.run_reduce_scatter(inp, out=out[:shard_rows])
 
 

@@ -337,6 +337,8 @@ def test_all_gather_direct_forward_cpu_dag_and_simulation(
         ch._scratch_base = list(scratch_base)
         ch._send_counters = torch.zeros(FLAG_SLOTS, dtype=torch.int32)
         ch._wait_counters = torch.zeros(FLAG_SLOTS, dtype=torch.int32)
+        ch._send_counters_base = ch._send_counters.data_ptr()
+        ch._wait_counters_base = ch._wait_counters.data_ptr()
         ch._copy_stream = _FakeStream("copy", per_rank_log[r])
         ch._flag_stream = _FakeStream("flag", per_rank_log[r])
         ch._ag_copy_stream = _FakeStream("local", per_rank_log[r])
@@ -346,6 +348,10 @@ def test_all_gather_direct_forward_cpu_dag_and_simulation(
         ]
         ch._copied_events = [
             _FakeEvent(f"copied_{idx}", per_rank_log[r])
+            for idx in range(2 * (world_size - 1) * MAX_PIECES)
+        ]
+        ch._sent_events = [
+            _FakeEvent(f"sent_{idx}", per_rank_log[r])
             for idx in range(2 * (world_size - 1) * MAX_PIECES)
         ]
         ch._kernels = _RecordedDmaKernels(lambda r=r: active_stream[r], per_rank_log[r])
@@ -444,11 +450,15 @@ def test_all_gather_direct_forward_cpu_dag_and_simulation(
                     assert scratch_lo <= src < scratch_hi
 
             # 4. add_done[p] is recorded on main immediately after each recv wait_flag,
-            #    before local's wait_event(add_done[p]) + local D2D copy.
+            #    before local's wait_event(add_done[p]) + local D2D copy, and every data
+            #    wait_flag on main is preceded by wait_event(sent_*) recorded on flag_stream.
             for idx, ev in enumerate(log):
                 if ev[0] == "record_event" and ev[2].startswith("add_done_"):
                     assert ev[1] == "main"
                     assert log[idx - 1][0] == "wait_flag" and log[idx - 1][1] == "main"
+                    assert log[idx - 2][0] == "wait_event" and log[idx - 2][1] == "main"
+                    assert log[idx - 2][2].startswith("sent_")
+                    assert log[idx - 3] == ("record_event", "flag", log[idx - 2][2])
                     assert log[idx + 1] == ("wait_event", "local", ev[2])
                     assert log[idx + 2][0] == "sm_copy" and log[idx + 2][1] == "local"
 
@@ -573,6 +583,8 @@ def test_all_gather_tp3_phase_locked_cpu_dag_and_simulation(
         ch._scratch_base = list(scratch_base)
         ch._send_counters = torch.zeros(FLAG_SLOTS, dtype=torch.int32)
         ch._wait_counters = torch.zeros(FLAG_SLOTS, dtype=torch.int32)
+        ch._send_counters_base = ch._send_counters.data_ptr()
+        ch._wait_counters_base = ch._wait_counters.data_ptr()
         ch._copy_stream = _FakeStream("copy", per_rank_log[r])
         ch._flag_stream = _FakeStream("flag", per_rank_log[r])
         ch._ag_copy_stream = _FakeStream("local", per_rank_log[r])
@@ -589,6 +601,10 @@ def test_all_gather_tp3_phase_locked_cpu_dag_and_simulation(
         ]
         ch._copied_events = [
             _FakeEvent(f"copied_{idx}", per_rank_log[r])
+            for idx in range(2 * (world_size - 1) * MAX_PIECES)
+        ]
+        ch._sent_events = [
+            _FakeEvent(f"sent_{idx}", per_rank_log[r])
             for idx in range(2 * (world_size - 1) * MAX_PIECES)
         ]
         ch._kernels = _RecordedDmaKernels(lambda r=r: active_stream[r], per_rank_log[r])
@@ -789,6 +805,8 @@ def test_all_reduce_fp8_entry_exit_barrier_cpu_dag(
         ch._scratch_base = list(scratch_base)
         ch._send_counters = torch.zeros(FLAG_SLOTS, dtype=torch.int32)
         ch._wait_counters = torch.zeros(FLAG_SLOTS, dtype=torch.int32)
+        ch._send_counters_base = ch._send_counters.data_ptr()
+        ch._wait_counters_base = ch._wait_counters.data_ptr()
         ch._copy_stream = _FakeStream("copy", per_rank_log[r])
         ch._flag_stream = _FakeStream("flag", per_rank_log[r])
         ch._ag_copy_stream = _FakeStream("ag_copy", per_rank_log[r])
@@ -801,6 +819,10 @@ def test_all_reduce_fp8_entry_exit_barrier_cpu_dag(
         ]
         ch._copied_events = [
             _FakeEvent(f"copied_{idx}", per_rank_log[r])
+            for idx in range(2 * (world_size - 1) * MAX_PIECES)
+        ]
+        ch._sent_events = [
+            _FakeEvent(f"sent_{idx}", per_rank_log[r])
             for idx in range(2 * (world_size - 1) * MAX_PIECES)
         ]
         ch._kernels = _RecordedDmaKernels(lambda r=r: active_stream[r], per_rank_log[r])
@@ -1529,3 +1551,371 @@ def test_pcie_dma_use_memop_sync_defaults_false_opt_in() -> None:
 
     sig = inspect.signature(PCIeDmaAllReduce.__init__)
     assert sig.parameters["use_memop_sync"].default is False
+
+
+@pytest.mark.parametrize("world_size", [2, 3, 4])
+def test_pcie_dma_counters_live_inside_ipc_slab(
+    monkeypatch: pytest.MonkeyPatch, world_size: int
+) -> None:
+    from b12x.comm.pcie import pcie_dma
+    from b12x.comm.pcie._dma_preparation import query_from_runtime
+    from b12x.comm.pcie.pcie_oneshot import _OwnedSharedBuffer
+
+    allocated: list[int] = []
+    slabs: list[torch.Tensor] = []
+
+    def fake_alloc(_group, nbytes, *, zero_fill, ipc):
+        assert zero_fill is True
+        allocated.append(nbytes)
+        buf = torch.zeros(nbytes, dtype=torch.uint8)
+        slabs.append(buf)
+        base = buf.data_ptr()
+        peers = tuple(base + r * nbytes for r in range(world_size))
+        return _OwnedSharedBuffer(
+            local_ptr=base,
+            peer_ptrs=peers,
+            remote_ptrs=peers[1:],
+            nbytes=nbytes,
+        )
+
+    class _DummyEvent:
+        pass
+
+    class _DummyStream:
+        def _b12x_release(self) -> None:
+            pass
+
+    monkeypatch.setattr(pcie_dma.dist, "get_rank", lambda group: 0)
+    monkeypatch.setattr(pcie_dma.dist, "get_world_size", lambda group: world_size)
+    monkeypatch.setattr(pcie_dma, "_load_kernels", lambda _ipc: SimpleNamespace())
+    monkeypatch.setattr(
+        pcie_dma.PCIeOneshotAllReduce, "_allocate_shared_buffer", fake_alloc
+    )
+    monkeypatch.setattr(
+        pcie_dma, "_create_high_priority_stream", lambda _dev: _DummyStream()
+    )
+    monkeypatch.setattr(torch.cuda, "Event", _DummyEvent)
+    monkeypatch.setattr(
+        torch, "as_tensor", lambda obj, device=None: torch.empty(0, dtype=torch.uint8)
+    )
+    monkeypatch.setattr(torch, "ones", lambda *args, **kwargs: torch.tensor([1]))
+
+    dma = PCIeDmaAllReduce(
+        exchange_group=object(),
+        device="cuda:0",
+        max_bytes=world_size * 4096,
+        ipc=SimpleNamespace(),
+    )
+    flags_bytes = FLAG_SLOTS * FLAG_STRIDE
+    counters_bytes = pcie_dma._align_up(3 * FLAG_SLOTS * 4, pcie_dma.SCRATCH_ALIGN)
+    header_bytes = pcie_dma._align_up(
+        flags_bytes + counters_bytes, pcie_dma.SCRATCH_ALIGN
+    )
+    local_ptr = dma._slab.local_ptr
+    assert dma._send_counters is None
+    assert dma._wait_counters is None
+    assert dma._wait_done is None
+    assert dma._send_counters_base == local_ptr + flags_bytes
+    assert dma._wait_counters_base == local_ptr + flags_bytes + FLAG_SLOTS * 4
+    assert dma._wait_done_base == local_ptr + flags_bytes + 2 * FLAG_SLOTS * 4
+    assert dma._wait_done_base + FLAG_SLOTS * 4 <= dma._scratch_base[0]
+    assert dma._scratch_base[0] == local_ptr + header_bytes
+    assert dma._slab_nbytes == header_bytes + dma._scratch_slots * dma.shard_capacity
+    assert allocated == [dma._slab_nbytes]
+    assert dma._send_counter_ptr(5) == dma._send_counters_base + 20
+    assert dma._wait_counter_ptr(7) == dma._wait_counters_base + 28
+    assert dma._wait_done_ptr(9) == dma._wait_done_base + 36
+    assert len(dma._sent_events) == 2 * (world_size - 1) * MAX_PIECES
+
+    query = query_from_runtime(
+        dma,
+        surface="DmaAllReduce.all_reduce",
+        call={"shape": (world_size * 8, 8), "dtype": "bfloat16"},
+    )
+    assert query.setup["counter_bytes"] == 0
+    assert query.setup["slab_nbytes"] == dma._slab_nbytes
+
+
+def test_pcie_dma_all_gather_tp16_rejects_unsupported_kwargs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    runtime = _stub_channel(world_size=16, max_bytes=16 * 4096)
+    _, state = _stub_prepared_plan(runtime)
+    monkeypatch.setattr(torch.cuda, "set_device", lambda _device: None)
+    inp = torch.empty((8, 16), dtype=torch.bfloat16)
+    out = torch.empty((16, 8, 16), dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match="TP=16"):
+        runtime._run_prepared_all_gather(inp, out=out, state=state, segments=(inp,))
+    with pytest.raises(ValueError, match="TP=16"):
+        runtime._run_prepared_all_gather(
+            inp, out=out, state=state, shard_bytes_per_rank=(256,) * 16
+        )
+    with pytest.raises(ValueError, match="TP=16"):
+        runtime._run_prepared_all_gather(inp, out=out, state=state, zero_sm_copy=True)
+
+
+def test_pcie_dma_segmented_all_gather_to_scratch_empty_segments_raises_value_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    runtime = _stub_channel(world_size=3, max_bytes=3 * 4096)
+    runtime._kernels = SimpleNamespace()
+    _, state = _stub_prepared_plan(runtime)
+    monkeypatch.setattr(torch.cuda, "set_device", lambda _device: None)
+    with pytest.raises(ValueError, match="non-empty sequence"):
+        runtime._run_prepared_all_gather_to_scratch(
+            None,
+            state=state,
+            segments=(),
+            shard_shape=(8, 16),
+            dtype=torch.bfloat16,
+        )
+
+
+def test_pcie_dma_use_memop_sync_coordinates_rank_uniformity(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from b12x.comm.pcie import pcie_dma
+    from b12x.comm.pcie.pcie_oneshot import _OwnedSharedBuffer
+
+    def fake_alloc(_group, nbytes, *, zero_fill, ipc):
+        buf = torch.zeros(nbytes, dtype=torch.uint8)
+        base = buf.data_ptr()
+        return _OwnedSharedBuffer(
+            local_ptr=base,
+            peer_ptrs=(base, base + nbytes),
+            remote_ptrs=(base + nbytes,),
+            nbytes=nbytes,
+        )
+
+    class _DummyStream:
+        def _b12x_release(self) -> None:
+            pass
+
+    monkeypatch.setattr(pcie_dma.dist, "get_rank", lambda group: 0)
+    monkeypatch.setattr(pcie_dma.dist, "get_world_size", lambda group: 2)
+    monkeypatch.setattr(pcie_dma, "_load_kernels", lambda _ipc: SimpleNamespace())
+    monkeypatch.setattr(
+        pcie_dma.PCIeOneshotAllReduce, "_allocate_shared_buffer", fake_alloc
+    )
+    monkeypatch.setattr(
+        pcie_dma, "_create_high_priority_stream", lambda _dev: _DummyStream()
+    )
+    monkeypatch.setattr(torch.cuda, "Event", lambda: SimpleNamespace())
+    monkeypatch.setattr(
+        torch, "as_tensor", lambda obj, device=None: torch.empty(0, dtype=torch.uint8)
+    )
+    monkeypatch.setattr(torch, "ones", lambda *args, **kwargs: torch.tensor([1]))
+    monkeypatch.setattr(pcie_dma, "supports_stream_mem_ops", lambda _idx: True)
+
+    def fake_all_gather_object(out_list, obj, group=None):
+        # Local rank supports memop, peer rank does not -> must disable uniformly.
+        out_list[0] = obj
+        out_list[1] = False
+
+    monkeypatch.setattr(pcie_dma.dist, "all_gather_object", fake_all_gather_object)
+    dma = PCIeDmaAllReduce(
+        exchange_group=object(),
+        device="cuda:0",
+        max_bytes=8192,
+        ipc=SimpleNamespace(),
+        use_memop_sync=True,
+    )
+    assert dma._use_memop_sync is False
+
+
+def _max_connections_1_graph_worker(
+    rank: int, world_size: int, port: int, use_memop_sync: bool
+) -> None:
+    os.environ["MASTER_ADDR"] = "127.0.0.1"
+    os.environ["MASTER_PORT"] = str(port)
+    device = torch.device("cuda", rank)
+    torch.cuda.set_device(device)
+    dist.init_process_group(backend="gloo", rank=rank, world_size=world_size)
+    dma = None
+    sess = None
+    prep_result = None
+    graph = None
+    try:
+        dma = PCIeDmaAllReduce(
+            exchange_group=dist.group.WORLD,
+            device=device,
+            max_bytes=4 << 20,
+            use_memop_sync=use_memop_sync,
+        )
+        # Verify counters live inside the zero-initialized IPC slab on live CUDA GPUs.
+        assert dma._send_counters is None
+        assert dma._wait_counters is None
+        assert dma._wait_done is None
+        assert dma._slab.local_ptr <= dma._send_counters_base < dma._scratch_base[rank]
+        assert dma._slab.local_ptr <= dma._wait_counters_base < dma._scratch_base[rank]
+        assert dma._slab.local_ptr <= dma._wait_done_base < dma._scratch_base[rank]
+
+        rows_per_rank, cols = 128, 1024
+        full_rows = world_size * rows_per_rank
+        probe_in = torch.zeros((full_rows, cols), dtype=torch.bfloat16, device=device)
+        probe_out = torch.empty_like(probe_in)
+        plan = dma_plan(
+            query_from_metadata(dma, shape=(full_rows, cols), dtype=torch.bfloat16),
+            runtime=dma,
+        )
+        sess = PreparationSession(device=device, compile_workers=0, autotune=False)
+        dist.barrier()
+        prep_result = sess.prepare(
+            (
+                plan.request(
+                    name="dma_mc1",
+                    prepare_call=lambda st: prepared_call(
+                        st, inp=probe_in, out=probe_out
+                    ),
+                ),
+            )
+        )
+        dist.barrier()
+
+        gen = torch.Generator(device=device).manual_seed(700 + rank)
+        ar_in = (
+            torch.randn((full_rows, cols), generator=gen, device=device) * 0.25
+        ).to(torch.bfloat16)
+        ar_out = torch.empty_like(ar_in)
+        ag_in = (
+            torch.randn((rows_per_rank, cols), generator=gen, device=device) * 0.25
+        ).to(torch.bfloat16)
+        ag_out = torch.empty(
+            (world_size, rows_per_rank, cols), dtype=torch.bfloat16, device=device
+        )
+        rs_in = (
+            torch.randn((full_rows, cols), generator=gen, device=device) * 0.25
+        ).to(torch.bfloat16)
+        rs_out = torch.empty((rows_per_rank, cols), dtype=torch.bfloat16, device=device)
+        a2a_in = (
+            torch.randn((world_size, rows_per_rank, cols), generator=gen, device=device)
+            * 0.25
+        ).to(torch.bfloat16)
+        a2a_out = torch.empty_like(a2a_in)
+
+        # Gather exact references across ranks.
+        all_ar = [None] * world_size
+        dist.all_gather_object(all_ar, ar_in.cpu().float())
+        ref_ar = sum(all_ar).to(torch.bfloat16).to(device)
+
+        all_ag = [None] * world_size
+        dist.all_gather_object(all_ag, ag_in.cpu())
+        ref_ag = torch.stack(all_ag, dim=0).to(device)
+
+        all_rs = [None] * world_size
+        dist.all_gather_object(all_rs, rs_in.cpu().float())
+        ref_rs = (
+            sum(all_rs)[rank * rows_per_rank : (rank + 1) * rows_per_rank]
+            .to(torch.bfloat16)
+            .to(device)
+        )
+
+        all_a2a = [None] * world_size
+        dist.all_gather_object(all_a2a, a2a_in.cpu())
+        ref_a2a = torch.stack(
+            [all_a2a[src][rank] for src in range(world_size)], dim=0
+        ).to(device)
+
+        # Fork 10 concurrent side-stream compute branches alongside the collectives
+        # inside one CUDA graph under CUDA_DEVICE_MAX_CONNECTIONS=1 to force false
+        # HW work-queue aliasing if send->wait DAG edges are missing.
+        side_streams = [torch.cuda.Stream(device=device) for _ in range(10)]
+        side_a = [
+            torch.randn((128, 128), dtype=torch.bfloat16, device=device)
+            for _ in range(len(side_streams))
+        ]
+        side_b = [
+            torch.randn((128, 128), dtype=torch.bfloat16, device=device)
+            for _ in range(len(side_streams))
+        ]
+        side_c = [
+            torch.empty((128, 128), dtype=torch.bfloat16, device=device)
+            for _ in range(len(side_streams))
+        ]
+        fork_ev = torch.cuda.Event()
+        join_evs = [torch.cuda.Event() for _ in range(len(side_streams))]
+        rs_p2p_ev = torch.cuda.Event()
+
+        def step() -> None:
+            main_s = torch.cuda.current_stream(device)
+            fork_ev.record(main_s)
+            for idx, s in enumerate(side_streams):
+                s.wait_event(fork_ev)
+                with torch.cuda.stream(s):
+                    torch.mm(side_a[idx], side_b[idx], out=side_c[idx])
+                    join_evs[idx].record(s)
+            dma.all_reduce(ar_in, plan=plan, out=ar_out)
+            dma.all_gather(ag_in, plan=plan, out=ag_out)
+            dma.reduce_scatter(rs_in, plan=plan, out=rs_out, p2p_done_event=rs_p2p_ev)
+            main_s.wait_event(rs_p2p_ev)
+            dma.all_to_all(a2a_in, plan=plan, out=a2a_out)
+            for ev in join_evs:
+                main_s.wait_event(ev)
+
+        for _ in range(3):
+            step()
+        torch.cuda.synchronize(device)
+        dist.barrier()
+
+        graph = torch.cuda.CUDAGraph()
+        with sess.capture(), dma.capture(), torch.cuda.graph(graph):
+            step()
+        torch.cuda.synchronize(device)
+        dist.barrier()
+
+        for _ in range(30):
+            ar_out.zero_()
+            ag_out.zero_()
+            rs_out.zero_()
+            a2a_out.zero_()
+            graph.replay()
+        torch.cuda.synchronize(device)
+
+        torch.testing.assert_close(ar_out, ref_ar, atol=2e-2, rtol=2e-2)
+        assert torch.equal(ag_out, ref_ag)
+        torch.testing.assert_close(rs_out, ref_rs, atol=2e-2, rtol=2e-2)
+        assert torch.equal(a2a_out, ref_a2a)
+        dist.barrier()
+    finally:
+        if graph is not None:
+            graph.reset()
+        if prep_result is not None:
+            prep_result.close()
+        if sess is not None:
+            sess.close()
+        if dma is not None:
+            dma.close()
+        dist.destroy_process_group()
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.device_count() < 2,
+    reason="requires at least 2 CUDA GPUs",
+)
+@pytest.mark.parametrize("use_memop_sync", [False, True])
+def test_pcie_dma_cuda_graph_max_connections_1_deadlock_gpu(
+    use_memop_sync: bool,
+) -> None:
+    """Verify send->wait DAG edges prevent CUDA-graph deadlocks at MAX_CONNECTIONS=1."""
+    import subprocess
+    import sys
+
+    port = _free_port()
+    code = (
+        "import torch.multiprocessing as mp\n"
+        f"from {__name__} import _max_connections_1_graph_worker\n"
+        f"mp.spawn(_max_connections_1_graph_worker, args=(2, {port}, {use_memop_sync!r}), nprocs=2, join=True)\n"
+    )
+    env = {**os.environ, "CUDA_DEVICE_MAX_CONNECTIONS": "1"}
+    result = subprocess.run(
+        [sys.executable, "-c", code],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=90,
+        check=False,
+    )
+    assert result.returncode == 0, (
+        f"CUDA_DEVICE_MAX_CONNECTIONS=1 graph test failed (rc={result.returncode}):\n"
+        f"STDOUT:\n{result.stdout}\nSTDERR:\n{result.stderr}"
+    )
