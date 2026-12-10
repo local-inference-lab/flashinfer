@@ -1474,7 +1474,12 @@ class W4A8CompactCoalescedFC1Kernel:
             raise ValueError("compact FC1 pipeline stages must be one or two")
         if pipeline_stages == 1 and max_copy_groups != 1:
             raise ValueError("one compact FC1 stage requires one pending copy group")
-        if max_split_slots < 0 or max_split_base_tasks < 0 or split_k_target_tasks < 0:
+        if (
+            max_split_slots < 0
+            or max_split_base_tasks < 0
+            or split_k_target_tasks < 0
+            or split_k_max_base_tasks < 0
+        ):
             raise ValueError("split-K parameters must be non-negative")
         self.k = int(k)
         self.n = int(n)
@@ -1497,18 +1502,27 @@ class W4A8CompactCoalescedFC1Kernel:
         self.max_split_slots = int(max_split_slots)
         self.max_split_base_tasks = int(max_split_base_tasks)
         k128 = self.k // 128
-        has_valid_split = any(k128 % s == 0 and k128 >= 4 * s for s in (10, 8, 5, 4, 2))
+        self.valid_splits = tuple(
+            s for s in (10, 8, 5, 4, 2) if k128 % s == 0 and k128 >= 4 * s
+        )
         self.split_k_enabled = bool(
             self.max_split_slots > 0
             and self.max_split_base_tasks > 0
-            and has_valid_split
+            and self.valid_splits
         )
+        if self.split_k_enabled and self.max_group_rows < min(self.max_pairs, 8):
+            raise ValueError(
+                f"split-K requires max_group_rows ({self.max_group_rows}) >= "
+                f"min(max_pairs, 8) ({min(self.max_pairs, 8)})"
+            )
         self.split_slot_floats = self.max_group_rows * 2 * self.tile_n
         default_target = 188 * self.min_blocks_per_mp
         self.split_k_target_tasks = (
             int(split_k_target_tasks) if split_k_target_tasks > 0 else default_target
         )
-        default_max_base = min(self.max_split_base_tasks, 188)
+        default_max_base = min(
+            self.max_split_base_tasks, max(1, self.split_k_target_tasks // 4)
+        )
         self.split_k_max_base_tasks = (
             min(self.max_split_base_tasks, int(split_k_max_base_tasks))
             if split_k_max_base_tasks > 0
@@ -1553,41 +1567,10 @@ class W4A8CompactCoalescedFC1Kernel:
                     Int32(self.max_split_slots),
                     cutlass.min(Int32(self.split_k_target_tasks), gdimx),
                 )
-                if (
-                    cutlass.const_expr(
-                        (self.k // 128) % 10 == 0 and (self.k // 128) >= 40
-                    )
-                    and base_tasks * Int32(10) <= task_cap
-                ):
-                    split_k = Int32(10)
-                elif (
-                    cutlass.const_expr(
-                        (self.k // 128) % 8 == 0 and (self.k // 128) >= 32
-                    )
-                    and base_tasks * Int32(8) <= task_cap
-                ):
-                    split_k = Int32(8)
-                elif (
-                    cutlass.const_expr(
-                        (self.k // 128) % 5 == 0 and (self.k // 128) >= 20
-                    )
-                    and base_tasks * Int32(5) <= task_cap
-                ):
-                    split_k = Int32(5)
-                elif (
-                    cutlass.const_expr(
-                        (self.k // 128) % 4 == 0 and (self.k // 128) >= 16
-                    )
-                    and base_tasks * Int32(4) <= task_cap
-                ):
-                    split_k = Int32(4)
-                elif (
-                    cutlass.const_expr(
-                        (self.k // 128) % 2 == 0 and (self.k // 128) >= 8
-                    )
-                    and base_tasks * Int32(2) <= task_cap
-                ):
-                    split_k = Int32(2)
+                for s in cutlass.range_constexpr(len(self.valid_splits)):
+                    cand = self.valid_splits[s]
+                    if split_k == Int32(1) and base_tasks * Int32(cand) <= task_cap:
+                        split_k = Int32(cand)
         return split_k
 
     @cute.jit
@@ -1987,74 +1970,19 @@ class W4A8CompactCoalescedFC1Kernel:
             acc1 = cutlass.Float32(0.0)
             acc2 = cutlass.Float32(0.0)
             acc3 = cutlass.Float32(0.0)
-            if cutlass.const_expr(
-                (self.k // 128) % 10 == 0 and (self.k // 128) >= 40
-            ) and split_k == Int32(10):
-                for s in cutlass.range_constexpr(10):
-                    r0, r1, r2, r3 = _ld_global_cg_v4_f32(
-                        get_ptr_as_int64(
-                            split_k_partials,
-                            task_elem_base + Int64(s) * slot_stride + vec_off,
+            for cand in self.valid_splits:
+                if split_k == Int32(cand):
+                    for s in cutlass.range_constexpr(cand):
+                        r0, r1, r2, r3 = _ld_global_cg_v4_f32(
+                            get_ptr_as_int64(
+                                split_k_partials,
+                                task_elem_base + Int64(s) * slot_stride + vec_off,
+                            )
                         )
-                    )
-                    acc0 = acc0 + r0
-                    acc1 = acc1 + r1
-                    acc2 = acc2 + r2
-                    acc3 = acc3 + r3
-            elif cutlass.const_expr(
-                (self.k // 128) % 8 == 0 and (self.k // 128) >= 32
-            ) and split_k == Int32(8):
-                for s in cutlass.range_constexpr(8):
-                    r0, r1, r2, r3 = _ld_global_cg_v4_f32(
-                        get_ptr_as_int64(
-                            split_k_partials,
-                            task_elem_base + Int64(s) * slot_stride + vec_off,
-                        )
-                    )
-                    acc0 = acc0 + r0
-                    acc1 = acc1 + r1
-                    acc2 = acc2 + r2
-                    acc3 = acc3 + r3
-            elif cutlass.const_expr(
-                (self.k // 128) % 5 == 0 and (self.k // 128) >= 20
-            ) and split_k == Int32(5):
-                for s in cutlass.range_constexpr(5):
-                    r0, r1, r2, r3 = _ld_global_cg_v4_f32(
-                        get_ptr_as_int64(
-                            split_k_partials,
-                            task_elem_base + Int64(s) * slot_stride + vec_off,
-                        )
-                    )
-                    acc0 = acc0 + r0
-                    acc1 = acc1 + r1
-                    acc2 = acc2 + r2
-                    acc3 = acc3 + r3
-            elif cutlass.const_expr(
-                (self.k // 128) % 4 == 0 and (self.k // 128) >= 16
-            ) and split_k == Int32(4):
-                for s in cutlass.range_constexpr(4):
-                    r0, r1, r2, r3 = _ld_global_cg_v4_f32(
-                        get_ptr_as_int64(
-                            split_k_partials,
-                            task_elem_base + Int64(s) * slot_stride + vec_off,
-                        )
-                    )
-                    acc0 = acc0 + r0
-                    acc1 = acc1 + r1
-                    acc2 = acc2 + r2
-                    acc3 = acc3 + r3
-            else:
-                for s in cutlass.range_constexpr(2):
-                    r0, r1, r2, r3 = _ld_global_cg_v4_f32(
-                        get_ptr_as_int64(
-                            split_k_partials,
-                            task_elem_base + Int64(s) * slot_stride + vec_off,
-                        )
-                    )
-                    acc0 = acc0 + r0
-                    acc1 = acc1 + r1
-                    acc2 = acc2 + r2
-                    acc3 = acc3 + r3
+                        acc0 = acc0 + r0
+                        acc1 = acc1 + r1
+                        acc2 = acc2 + r2
+                        acc3 = acc3 + r3
             out_addr = smem_base + (v << Int32(3))
             st_shared_bf16x2_from_f32(out_addr, acc0 * value_scale, acc1 * value_scale)
             st_shared_bf16x2_from_f32(
@@ -2133,26 +2061,9 @@ class W4A8CompactCoalescedFC1Kernel:
         split_k = self._choose_split_k(base_tasks, Int32(gdimx))
         k_per_split = k128_tiles
         if cutlass.const_expr(self.split_k_enabled):
-            if cutlass.const_expr(
-                (self.k // 128) % 10 == 0 and (self.k // 128) >= 40
-            ) and split_k == Int32(10):
-                k_per_split = Int32((self.k // 128) // 10)
-            elif cutlass.const_expr(
-                (self.k // 128) % 8 == 0 and (self.k // 128) >= 32
-            ) and split_k == Int32(8):
-                k_per_split = Int32((self.k // 128) // 8)
-            elif cutlass.const_expr(
-                (self.k // 128) % 5 == 0 and (self.k // 128) >= 20
-            ) and split_k == Int32(5):
-                k_per_split = Int32((self.k // 128) // 5)
-            elif cutlass.const_expr(
-                (self.k // 128) % 4 == 0 and (self.k // 128) >= 16
-            ) and split_k == Int32(4):
-                k_per_split = Int32((self.k // 128) // 4)
-            elif cutlass.const_expr(
-                (self.k // 128) % 2 == 0 and (self.k // 128) >= 8
-            ) and split_k == Int32(2):
-                k_per_split = Int32((self.k // 128) // 2)
+            for cand in self.valid_splits:
+                if split_k == Int32(cand):
+                    k_per_split = Int32((self.k // 128) // cand)
         total_tasks = base_tasks * split_k
         task = Int32(bidx)
 

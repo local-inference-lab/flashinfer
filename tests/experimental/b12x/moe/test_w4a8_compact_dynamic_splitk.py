@@ -26,7 +26,10 @@ from tests.experimental.b12x.moe.test_w4a8_compact_coalesced import _make_expert
 def test_coalesced_eligible_and_splitk_layout_contracts():
     """Verify M=1 coalesced eligibility, split-K buffer sizing, and SMEM/occupancy invariants."""
     for tile_n in (64, 128):
-        assert _coalesced_eligible(1, 6, tile_n) is True
+        assert _coalesced_eligible(1, 6, tile_n, k=5120, sm_count=188) is True
+        assert _coalesced_eligible(1, 6, tile_n, k=5120, fc1_split_k=False) is False
+        assert _coalesced_eligible(1, 6, tile_n, k=5120, sm_count=48) is False
+        assert _coalesced_eligible(1, 6, tile_n, k=512, sm_count=188) is False
         assert _coalesced_eligible(64, 6, tile_n) is True
         assert _coalesced_eligible(0, 6, tile_n) is False
 
@@ -84,6 +87,33 @@ def test_coalesced_eligible_and_splitk_layout_contracts():
         max_split_base_tasks=128,
     )
     assert fc1_small.split_k_enabled is False
+
+    # Reject negative split_k_max_base_tasks and undersized max_group_rows when split-K is enabled.
+    with pytest.raises(ValueError, match="non-negative"):
+        W4A8CompactCoalescedFC1Kernel(
+            5120,
+            576,
+            6,
+            24,
+            act_small,
+            tile_n=128,
+            max_group_rows=8,
+            max_split_slots=256,
+            max_split_base_tasks=128,
+            split_k_max_base_tasks=-1,
+        )
+    with pytest.raises(ValueError, match="max_group_rows"):
+        W4A8CompactCoalescedFC1Kernel(
+            5120,
+            576,
+            6,
+            24,
+            act_small,
+            tile_n=128,
+            max_group_rows=4,
+            max_split_slots=256,
+            max_split_base_tasks=128,
+        )
 
 
 @pytest.fixture(scope="module")

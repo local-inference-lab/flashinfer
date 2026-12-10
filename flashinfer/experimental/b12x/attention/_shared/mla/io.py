@@ -702,9 +702,9 @@ def io_issue_gather(
     eo = Int32(0)
     for _ in cutlass.range_constexpr((bi + io_threads - 1) // io_threads):
         entry = eo + io_lane
+        idx_raw = Int32(-1)
         if entry < Int32(bi):
             cand_pos = g_start + entry
-            idx_raw = Int32(-1)
             if cand_pos < g_end:
                 idx_raw = Int32(_section_idx[cand_pos])
             if cutlass.const_expr(mapping_page_table is not None):

@@ -96,6 +96,7 @@ from b12x._lib.intrinsics.math import div_rn_f32, fabs_f32, fmax_f32, rcp_approx
 from b12x._lib.intrinsics.memory import (
     get_ptr_as_int64,
     ld_global_nc_v4_u32,
+    ld_global_v4_u32,
     st_global_f32,
     st_global_u32,
     st_global_u64,
@@ -858,7 +859,7 @@ class SnapshotAndCacheDsv41SwaKernel(ConcatAndCacheGlmNextMlaKernel):
                         + Int64(request) * cache_stride
                         + offset
                     )
-                    v0, v1, v2, v3 = ld_global_nc_v4_u32(source)
+                    v0, v1, v2, v3 = ld_global_v4_u32(source)
                     st_global_v4_u32(destination, v0, v1, v2, v3)
                 else:
                     if Int32(tid) < Int32(64):
@@ -873,7 +874,7 @@ class SnapshotAndCacheDsv41SwaKernel(ConcatAndCacheGlmNextMlaKernel):
                             + Int64(request) * cache_stride
                             + offset
                         )
-                        v0, v1, v2, v3 = ld_global_nc_v4_u32(source)
+                        v0, v1, v2, v3 = ld_global_v4_u32(source)
                         st_global_v4_u32(destination, v0, v1, v2, v3)
         else:
             self._write_record(
@@ -1761,7 +1762,7 @@ def _snapshot_cache_writer_launch(
     )
     spec = KernelCompileSpec.from_facts(
         "attention.compressed_sparse_mla.snapshot_cache",
-        4,
+        5,
         tensor_compile_fact("kv", kv, dynamic_dims=(0,), dynamic_strides=(0,)),
         tensor_compile_fact("cache", cache, dynamic_dims=(0, 1), dynamic_strides=(0,)),
         tensor_compile_fact("slots", slots, dynamic_dims=(0,)),

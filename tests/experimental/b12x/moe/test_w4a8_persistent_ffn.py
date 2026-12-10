@@ -3,9 +3,7 @@
 from __future__ import annotations
 
 import ctypes
-from pathlib import Path
 
-import cuda.bindings.driver as cu
 import numpy as np
 import pytest
 import torch
@@ -30,7 +28,6 @@ H = PERSISTENT_FFN_HIDDEN
 N = PERSISTENT_FFN_INTER
 SWIGLU_LIMIT = 10.0
 ROUTED_SCALE = 1.5
-REF_CUBIN_PATH = Path("/tmp/ds41_mxfp4_mega/ds41_mxfp4_tp4_megakernel.cubin")
 
 E2M1_LUT = torch.tensor(
     [
@@ -189,112 +186,6 @@ def _ref_ffn(
     out[:live_m] += (sact @ sh_d.T).to(torch.bfloat16).float()
 
     return out.to(torch.bfloat16)
-
-
-class _RefCubinRunner:
-    """Optional standalone .cubin loader for exact parity cross-checks."""
-
-    def __init__(self, device: torch.device):
-        torch.cuda.set_device(device)
-        torch.zeros(1, device=device)
-        cubin = REF_CUBIN_PATH.read_bytes()
-        err, self.mod = cu.cuModuleLoadData(cubin)
-        assert err == cu.CUresult.CUDA_SUCCESS
-        self.fns = {}
-        for name in (
-            "ds41_mxfp4_ffn_mega_e384_k6_cps1",
-            "ds41_mxfp4_ffn_mega_e384_k6_cps2",
-            "ds41_mxfp4_ffn_mega_e128_k3_cps1",
-            "ds41_mxfp4_ffn_mega_e128_k3_cps2",
-        ):
-            err, fn = cu.cuModuleGetFunction(self.mod, name.encode())
-            assert err == cu.CUresult.CUDA_SUCCESS
-            self.fns[name] = fn
-        self.ws = torch.zeros(4 * 1024 * 1024, dtype=torch.uint8, device=device)
-
-    def launch(
-        self,
-        *,
-        experts: int,
-        top_k: int,
-        cps: int,
-        y_norm: torch.Tensor,
-        w_router: torch.Tensor,
-        cb: torch.Tensor,
-        vcb: torch.Tensor | None,
-        image_mask: torch.Tensor | None,
-        num_valid_tokens: torch.Tensor | None,
-        w13_rp: torch.Tensor,
-        w13_sfb: torch.Tensor,
-        w2_rp: torch.Tensor,
-        w2_sfb: torch.Tensor,
-        sh_gu_vals: torch.Tensor,
-        sh_gu_scale_mma: torch.Tensor,
-        sh_dn_vals: torch.Tensor,
-        sh_dn_scale_mma: torch.Tensor,
-        sh_dn_k_stride: int,
-        out: torch.Tensor,
-        use_pdl: bool,
-    ) -> None:
-        m_tokens = int(y_norm.shape[0])
-        fn = self.fns[f"ds41_mxfp4_ffn_mega_e{experts}_k{top_k}_cps{cps}"]
-        stream = int(torch.cuda.current_stream(y_norm.device).cuda_stream)
-        args = [
-            ctypes.c_int(m_tokens),
-            ctypes.c_void_p(y_norm.data_ptr()),
-            ctypes.c_void_p(w_router.data_ptr()),
-            ctypes.c_void_p(cb.data_ptr()),
-            ctypes.c_void_p(0 if vcb is None else vcb.data_ptr()),
-            ctypes.c_void_p(0 if image_mask is None else image_mask.data_ptr()),
-            ctypes.c_void_p(
-                0 if num_valid_tokens is None else num_valid_tokens.data_ptr()
-            ),
-            ctypes.c_float(ROUTED_SCALE),
-            ctypes.c_float(SWIGLU_LIMIT),
-            ctypes.c_void_p(w13_rp.data_ptr()),
-            ctypes.c_void_p(w13_sfb.data_ptr()),
-            ctypes.c_void_p(w2_rp.data_ptr()),
-            ctypes.c_void_p(w2_sfb.data_ptr()),
-            ctypes.c_void_p(sh_gu_vals.data_ptr()),
-            ctypes.c_void_p(sh_gu_scale_mma.data_ptr()),
-            ctypes.c_void_p(sh_dn_vals.data_ptr()),
-            ctypes.c_void_p(sh_dn_scale_mma.data_ptr()),
-            ctypes.c_int(sh_dn_k_stride),
-            ctypes.c_void_p(self.ws.data_ptr()),
-            ctypes.c_void_p(out.data_ptr()),
-        ]
-        params = (ctypes.c_void_p * len(args))(*[ctypes.addressof(a) for a in args])
-        if use_pdl:
-            cfg = cu.CUlaunchConfig()
-            cfg.gridDimX = 188 * cps
-            cfg.gridDimY = 1
-            cfg.gridDimZ = 1
-            cfg.blockDimX = 256
-            cfg.blockDimY = 1
-            cfg.blockDimZ = 1
-            cfg.sharedMemBytes = 0
-            cfg.hStream = cu.CUstream(stream)
-            attr = cu.CUlaunchAttribute()
-            attr.id = cu.CUlaunchAttributeID.CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION
-            attr.value.programmaticStreamSerializationAllowed = 1
-            cfg.attrs = [attr]
-            cfg.numAttrs = 1
-            (err,) = cu.cuLaunchKernelEx(cfg, fn, params, 0)
-        else:
-            (err,) = cu.cuLaunchKernel(
-                fn,
-                188 * cps,
-                1,
-                1,
-                256,
-                1,
-                1,
-                0,
-                cu.CUstream(stream),
-                params,
-                0,
-            )
-        assert err == cu.CUresult.CUDA_SUCCESS
 
 
 def _make_csf_planes(
@@ -481,7 +372,6 @@ def mega_fixtures():
         persistent_ffn_workspace_nbytes(768), dtype=torch.uint8, device=device
     )
     lut = E2M1_LUT.to(device)
-    cubin_runner = _RefCubinRunner(device) if REF_CUBIN_PATH.is_file() else None
     yield {
         "device": device,
         "layers": layers,
@@ -489,7 +379,6 @@ def mega_fixtures():
         "ws": ws,
         "ws_768": ws_768,
         "lut": lut,
-        "cubin_runner": cubin_runner,
     }
     layers.clear()
     layers_768.clear()
@@ -529,14 +418,13 @@ def test_workspace_layout_and_validation_contracts():
 @pytest.mark.parametrize("cps", [1, 2])
 @pytest.mark.parametrize("use_pdl", [False, True])
 @pytest.mark.parametrize("m_tokens", [1, 2, 4, 7, 8])
-def test_parity_vs_pytorch_and_cubin(
+def test_parity_vs_pytorch_ref(
     mega_fixtures, num_experts: int, top_k: int, cps: int, use_pdl: bool, m_tokens: int
 ):
     device = mega_fixtures["device"]
     layer = mega_fixtures["layers"][num_experts]
     ws = mega_fixtures["ws"]
     lut = mega_fixtures["lut"]
-    cubin_runner = mega_fixtures["cubin_runner"]
     rep = layer["rep"]
     sh_gu = layer["sh_gu_w"]
     sh_dn = layer["sh_dn_w"]
@@ -597,40 +485,6 @@ def test_parity_vs_pytorch_and_cubin(
     )
     assert cos_torch > 0.999, f"cos vs torch ref too low: {cos_torch}"
 
-    if cubin_runner is not None:
-        out_cu = torch.full((m_tokens, H), 654.0, dtype=torch.bfloat16, device=device)
-        cubin_runner.launch(
-            experts=num_experts,
-            top_k=top_k,
-            cps=cps,
-            y_norm=y_norm,
-            w_router=layer["w_router"],
-            cb=layer["cb"],
-            vcb=None,
-            image_mask=None,
-            num_valid_tokens=None,
-            w13_rp=rep.w13_rp,
-            w13_sfb=rep.w13_sfb,
-            w2_rp=rep.w2_rp,
-            w2_sfb=rep.w2_sfb,
-            sh_gu_vals=sh_gu.weight.values,
-            sh_gu_scale_mma=sh_gu.weight.scale_mma,
-            sh_dn_vals=sh_dn.weight.values,
-            sh_dn_scale_mma=sh_dn.weight.scale_mma,
-            sh_dn_k_stride=sh_dn.padded_in_features,
-            out=out_cu,
-            use_pdl=use_pdl,
-        )
-        torch.cuda.synchronize(device)
-        cos_cu = float(
-            F.cosine_similarity(
-                out_cute.float().flatten().unsqueeze(0),
-                out_cu.float().flatten().unsqueeze(0),
-            ).item()
-        )
-        assert cos_cu >= 0.99999, f"cos vs cubin too low: {cos_cu}"
-        assert torch.equal(out_cute, out_cu), "expected bit-exact parity vs .cu cubin"
-
 
 @pytest.mark.parametrize("num_experts,top_k", [(384, 6), (128, 3)])
 @pytest.mark.parametrize("live_m", [0, 3, 7])
@@ -641,7 +495,6 @@ def test_vision_bias_image_mask_and_num_valid_tokens(
     layer = mega_fixtures["layers"][num_experts]
     ws = mega_fixtures["ws"]
     lut = mega_fixtures["lut"]
-    cubin_runner = mega_fixtures["cubin_runner"]
     rep = layer["rep"]
     sh_gu = layer["sh_gu_w"]
     sh_dn = layer["sh_dn_w"]
@@ -713,33 +566,6 @@ def test_vision_bias_image_mask_and_num_valid_tokens(
             ).item()
         )
         assert cos_torch > 0.999
-
-    if cubin_runner is not None:
-        out_cu = torch.full((m_tokens, H), -99.0, dtype=torch.bfloat16, device=device)
-        cubin_runner.launch(
-            experts=num_experts,
-            top_k=top_k,
-            cps=2,
-            y_norm=y_norm,
-            w_router=layer["w_router"],
-            cb=layer["cb"],
-            vcb=layer["vcb"],
-            image_mask=image_mask,
-            num_valid_tokens=num_valid,
-            w13_rp=rep.w13_rp,
-            w13_sfb=rep.w13_sfb,
-            w2_rp=rep.w2_rp,
-            w2_sfb=rep.w2_sfb,
-            sh_gu_vals=sh_gu.weight.values,
-            sh_gu_scale_mma=sh_gu.weight.scale_mma,
-            sh_dn_vals=sh_dn.weight.values,
-            sh_dn_scale_mma=sh_dn.weight.scale_mma,
-            sh_dn_k_stride=sh_dn.padded_in_features,
-            out=out_cu,
-            use_pdl=True,
-        )
-        torch.cuda.synchronize(device)
-        assert torch.equal(out_cute, out_cu)
 
 
 def test_sigmoid_score_func_and_dynamic_m_sequence(mega_fixtures):

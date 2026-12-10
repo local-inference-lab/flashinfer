@@ -26,15 +26,11 @@ from b12x._lib.compile_plan import attach_programs
 from b12x._lib.program_cache import register_program_cache
 
 from ..._lib.scratch_layout import (
-    SCRATCH_ALIGN_BYTES,
-    WO_MXFP8_SCALE_VEC_SIZE,
     WOProjectionArenaLayout,
-    align_up as _align_up,
     check_wo_mxfp8_k as _check_wo_mxfp8_k_layout,
-    dtype_nbytes as _dtype_nbytes,
+    layout_wo_projection as _canonical_layout_wo_projection,
     materialize_scratch_strided_view as _materialize_arena_strided_view,
     materialize_scratch_view as _materialize_arena_view,
-    shape_numel as _shape_numel,
     wo_mxfp8_row_views_from_bases as _wo_mxfp8_row_views_from_bases,
     wo_mxfp8_scale_physical_shape as _wo_mxfp8_scale_physical_shape,
 )
@@ -52,109 +48,17 @@ def _layout_wo_projection(
     quantize_c: bool = False,
     include_scale_rows: bool = True,
 ) -> WOProjectionArenaLayout:
-    tokens = max(int(tokens), 1)
-    groups = int(groups)
-    group_width = int(group_width)
-    rank = int(rank)
-    hidden = int(hidden)
-    if groups <= 0 or group_width <= 0 or rank <= 0 or hidden <= 0:
-        raise ValueError(
-            "WO projection arena requires positive groups, group_width, rank, and hidden"
-        )
-    _check_wo_mxfp8_k_layout(group_width)
-    _check_wo_mxfp8_k_layout(rank * groups)
-
-    start = int(offset_bytes)
-    base = _align_up(start, SCRATCH_ALIGN_BYTES)
-    cursor = base
-
-    if include_x_q:
-        x_q_values_offset_bytes = cursor
-        cursor += tokens * group_width * groups * _dtype_nbytes(torch.float8_e4m3fn)
-        cursor = _align_up(cursor, SCRATCH_ALIGN_BYTES)
-
-        x_q_scale_rows_offset_bytes = cursor
-        if include_scale_rows:
-            cursor += (
-                groups
-                * tokens
-                * (group_width // WO_MXFP8_SCALE_VEC_SIZE)
-                * _dtype_nbytes(torch.float8_e8m0fnu)
-            )
-            cursor = _align_up(cursor, SCRATCH_ALIGN_BYTES)
-
-        x_q_scale_mma_offset_bytes = cursor
-        cursor += _shape_numel(
-            _wo_mxfp8_scale_physical_shape(
-                m=tokens,
-                k=group_width,
-                num_groups=groups,
-            )
-        ) * _dtype_nbytes(torch.uint8)
-        cursor = _align_up(cursor, SCRATCH_ALIGN_BYTES)
-    else:
-        x_q_values_offset_bytes = 0
-        x_q_scale_rows_offset_bytes = 0
-        x_q_scale_mma_offset_bytes = 0
-    x_q_end = cursor
-
-    tmp_q_width = rank * groups
-    if quantize_c:
-        # Stage-1 ordinary_a reads x_q and writes tmp_q directly in its epilogue;
-        # BF16 tmp is never written or read, so omit tmp completely while keeping
-        # x_q and tmp_q strictly disjoint.
-        tmp_offset_bytes = cursor
-        tmp_q_cursor = cursor
-    else:
-        # Stage-1 ordinary_a reads x_q and writes BF16 tmp; x_q is dead before
-        # quantize_b writes tmp_q, so tmp_q safely aliases over dead x_q while
-        # BF16 tmp sits strictly past max(x_q_end, tmp_q_end).
-        tmp_q_cursor = base
-
-    tmp_q_values_offset_bytes = tmp_q_cursor
-    tmp_q_cursor += tokens * tmp_q_width * _dtype_nbytes(torch.float8_e4m3fn)
-    tmp_q_cursor = _align_up(tmp_q_cursor, SCRATCH_ALIGN_BYTES)
-
-    tmp_q_scale_rows_offset_bytes = tmp_q_cursor
-    if include_scale_rows:
-        tmp_q_cursor += (
-            tokens
-            * (tmp_q_width // WO_MXFP8_SCALE_VEC_SIZE)
-            * _dtype_nbytes(torch.float8_e8m0fnu)
-        )
-        tmp_q_cursor = _align_up(tmp_q_cursor, SCRATCH_ALIGN_BYTES)
-
-    tmp_q_scale_mma_offset_bytes = tmp_q_cursor
-    tmp_q_cursor += _shape_numel(
-        _wo_mxfp8_scale_physical_shape(
-            m=tokens,
-            k=tmp_q_width,
-            num_groups=1,
-        )
-    ) * _dtype_nbytes(torch.uint8)
-    tmp_q_cursor = _align_up(tmp_q_cursor, SCRATCH_ALIGN_BYTES)
-
-    if quantize_c:
-        cursor = tmp_q_cursor
-    else:
-        cursor = max(x_q_end, tmp_q_cursor)
-        tmp_offset_bytes = cursor
-        cursor += tokens * rank * groups * _dtype_nbytes(torch.bfloat16)
-        cursor = _align_up(cursor, SCRATCH_ALIGN_BYTES)
-
-    output_offset_bytes = cursor
-    cursor += tokens * hidden * _dtype_nbytes(torch.bfloat16)
-
-    return WOProjectionArenaLayout(
-        nbytes=max(0, int(cursor) - start),
-        x_q_values_offset_bytes=x_q_values_offset_bytes,
-        x_q_scale_rows_offset_bytes=x_q_scale_rows_offset_bytes,
-        x_q_scale_mma_offset_bytes=x_q_scale_mma_offset_bytes,
-        tmp_offset_bytes=tmp_offset_bytes,
-        tmp_q_values_offset_bytes=tmp_q_values_offset_bytes,
-        tmp_q_scale_rows_offset_bytes=tmp_q_scale_rows_offset_bytes,
-        tmp_q_scale_mma_offset_bytes=tmp_q_scale_mma_offset_bytes,
-        output_offset_bytes=output_offset_bytes,
+    return _canonical_layout_wo_projection(
+        offset_bytes=offset_bytes,
+        tokens=tokens,
+        groups=groups,
+        group_width=group_width,
+        rank=rank,
+        hidden=hidden,
+        include_x_q=include_x_q,
+        quantize_c=quantize_c,
+        include_scale_rows=include_scale_rows,
+        alias_tmp_q=True,
     )
 
 

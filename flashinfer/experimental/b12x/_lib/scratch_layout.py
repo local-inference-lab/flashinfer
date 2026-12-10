@@ -164,6 +164,9 @@ def layout_wo_projection(
     rank: int,
     hidden: int,
     include_x_q: bool = True,
+    quantize_c: bool = False,
+    include_scale_rows: bool = True,
+    alias_tmp_q: bool = False,
 ) -> WOProjectionArenaLayout:
     tokens = max(int(tokens), 1)
     groups = int(groups)
@@ -178,7 +181,8 @@ def layout_wo_projection(
     check_wo_mxfp8_k(rank * groups)
 
     start = int(offset_bytes)
-    cursor = align_up(start, SCRATCH_ALIGN_BYTES)
+    base = align_up(start, SCRATCH_ALIGN_BYTES)
+    cursor = base
 
     if include_x_q:
         x_q_values_offset_bytes = cursor
@@ -186,13 +190,14 @@ def layout_wo_projection(
         cursor = align_up(cursor, SCRATCH_ALIGN_BYTES)
 
         x_q_scale_rows_offset_bytes = cursor
-        cursor += (
-            groups
-            * tokens
-            * (group_width // WO_MXFP8_SCALE_VEC_SIZE)
-            * dtype_nbytes(torch.float8_e8m0fnu)
-        )
-        cursor = align_up(cursor, SCRATCH_ALIGN_BYTES)
+        if include_scale_rows:
+            cursor += (
+                groups
+                * tokens
+                * (group_width // WO_MXFP8_SCALE_VEC_SIZE)
+                * dtype_nbytes(torch.float8_e8m0fnu)
+            )
+            cursor = align_up(cursor, SCRATCH_ALIGN_BYTES)
 
         x_q_scale_mma_offset_bytes = cursor
         cursor += shape_numel(
@@ -207,33 +212,56 @@ def layout_wo_projection(
         x_q_values_offset_bytes = 0
         x_q_scale_rows_offset_bytes = 0
         x_q_scale_mma_offset_bytes = 0
-
-    tmp_offset_bytes = cursor
-    cursor += tokens * rank * groups * dtype_nbytes(torch.bfloat16)
-    cursor = align_up(cursor, SCRATCH_ALIGN_BYTES)
+    x_q_end = cursor
 
     tmp_q_width = rank * groups
-    tmp_q_values_offset_bytes = cursor
-    cursor += tokens * tmp_q_width * dtype_nbytes(torch.float8_e4m3fn)
-    cursor = align_up(cursor, SCRATCH_ALIGN_BYTES)
+    if quantize_c:
+        # Stage-1 ordinary_a reads x_q and writes tmp_q directly in its epilogue;
+        # BF16 tmp is never written or read, so omit tmp completely while keeping
+        # x_q and tmp_q strictly disjoint.
+        tmp_offset_bytes = cursor
+        tmp_q_cursor = cursor
+    elif alias_tmp_q:
+        # Stage-1 ordinary_a reads x_q and writes BF16 tmp; x_q is dead before
+        # quantize_b writes tmp_q, so tmp_q safely aliases over dead x_q while
+        # BF16 tmp sits strictly past max(x_q_end, tmp_q_end).
+        tmp_q_cursor = base
+    else:
+        tmp_offset_bytes = cursor
+        cursor += tokens * rank * groups * dtype_nbytes(torch.bfloat16)
+        cursor = align_up(cursor, SCRATCH_ALIGN_BYTES)
+        tmp_q_cursor = cursor
 
-    tmp_q_scale_rows_offset_bytes = cursor
-    cursor += (
-        tokens
-        * (tmp_q_width // WO_MXFP8_SCALE_VEC_SIZE)
-        * dtype_nbytes(torch.float8_e8m0fnu)
-    )
-    cursor = align_up(cursor, SCRATCH_ALIGN_BYTES)
+    tmp_q_values_offset_bytes = tmp_q_cursor
+    tmp_q_cursor += tokens * tmp_q_width * dtype_nbytes(torch.float8_e4m3fn)
+    tmp_q_cursor = align_up(tmp_q_cursor, SCRATCH_ALIGN_BYTES)
 
-    tmp_q_scale_mma_offset_bytes = cursor
-    cursor += shape_numel(
+    tmp_q_scale_rows_offset_bytes = tmp_q_cursor
+    if include_scale_rows:
+        tmp_q_cursor += (
+            tokens
+            * (tmp_q_width // WO_MXFP8_SCALE_VEC_SIZE)
+            * dtype_nbytes(torch.float8_e8m0fnu)
+        )
+        tmp_q_cursor = align_up(tmp_q_cursor, SCRATCH_ALIGN_BYTES)
+
+    tmp_q_scale_mma_offset_bytes = tmp_q_cursor
+    tmp_q_cursor += shape_numel(
         wo_mxfp8_scale_physical_shape(
             m=tokens,
             k=tmp_q_width,
             num_groups=1,
         )
     ) * dtype_nbytes(torch.uint8)
-    cursor = align_up(cursor, SCRATCH_ALIGN_BYTES)
+    tmp_q_cursor = align_up(tmp_q_cursor, SCRATCH_ALIGN_BYTES)
+
+    if quantize_c or not alias_tmp_q:
+        cursor = tmp_q_cursor
+    else:
+        cursor = max(x_q_end, tmp_q_cursor)
+        tmp_offset_bytes = cursor
+        cursor += tokens * rank * groups * dtype_nbytes(torch.bfloat16)
+        cursor = align_up(cursor, SCRATCH_ALIGN_BYTES)
 
     output_offset_bytes = cursor
     cursor += tokens * hidden * dtype_nbytes(torch.bfloat16)

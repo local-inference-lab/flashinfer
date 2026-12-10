@@ -392,7 +392,9 @@ def test_w4a8_compact_coalesced_0ulp_parity_deepseek_shape(
         prequant_a_scales=pre_s,
     )
     launch_w4a8_compact_micro(**common, output=out_ref, coalesced=False)
-    launch_w4a8_compact_micro(**common, output=out_got, coalesced=True)
+    launch_w4a8_compact_micro(
+        **common, output=out_got, coalesced=True, fc1_split_k=False
+    )
     torch.cuda.synchronize()
 
     assert torch.equal(out_got.view(torch.uint16), out_ref.view(torch.uint16))
@@ -459,7 +461,9 @@ def test_w4a8_compact_coalesced_shapes_heavy_split_and_fp32_ref(shape, ids_dtype
         fc1_tile_n=fc1_tile_n,
     )
     launch_w4a8_compact_micro(**common, output=out_ref, coalesced=False)
-    launch_w4a8_compact_micro(**common, output=out_got, coalesced=True)
+    launch_w4a8_compact_micro(
+        **common, output=out_got, coalesced=True, fc1_split_k=False
+    )
     torch.cuda.synchronize()
     assert torch.equal(out_got.view(torch.uint16), out_ref.view(torch.uint16))
 
@@ -922,8 +926,12 @@ def test_compact_w4a8_max_tokens_sm121_vs_sm120():
     # uncoalesced micro.
     q_k16 = MoeDecodeQuery(**{**base, "top_k": 16}, num_tokens=64, routed_rows=64 * 16)
     q_k20 = MoeDecodeQuery(**{**base, "top_k": 20}, num_tokens=64, routed_rows=64 * 20)
-    q_preq64 = MoeDecodeQuery(**{**base, "prequantized_input": True}, num_tokens=64, routed_rows=64 * 6)
-    q_preq65 = MoeDecodeQuery(**{**base, "prequantized_input": True}, num_tokens=65, routed_rows=65 * 6)
+    q_preq64 = MoeDecodeQuery(
+        **{**base, "prequantized_input": True}, num_tokens=64, routed_rows=64 * 6
+    )
+    q_preq65 = MoeDecodeQuery(
+        **{**base, "prequantized_input": True}, num_tokens=65, routed_rows=65 * 6
+    )
     for dev in (sm120, sm121):
         assert _w4a8_mx_micro_preferred(q_k16, dev) is True
         assert _heuristic_moe_decode_config(q_k16, dev).backend == "micro"

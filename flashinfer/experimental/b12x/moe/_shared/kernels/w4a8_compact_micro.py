@@ -46,12 +46,35 @@ def _align_up(x: int, alignment: int = _ALIGN) -> int:
     return _ceil_div(x, alignment) * alignment
 
 
-def _coalesced_eligible(max_tokens: int, num_topk: int, fc1_tile_n: int = 128) -> bool:
-    return (
-        int(fc1_tile_n) in (64, 128)
-        and 1 <= int(max_tokens) <= _COALESCED_MAX_TOKENS
-        and int(max_tokens) * int(num_topk) <= _COALESCED_MAX_PAIRS
-    )
+def _coalesced_eligible(
+    max_tokens: int,
+    num_topk: int,
+    fc1_tile_n: int = 128,
+    *,
+    k: int | None = None,
+    fc1_split_k: bool = True,
+    sm_count: int | None = None,
+) -> bool:
+    cap = int(max_tokens)
+    if (
+        int(fc1_tile_n) not in (64, 128)
+        or cap < 1
+        or cap > _COALESCED_MAX_TOKENS
+        or cap * int(num_topk) > _COALESCED_MAX_PAIRS
+    ):
+        return False
+    if cap == 1:
+        # M=1 coalescing is only profitable when dynamic FC1 split-K can actually split K
+        # across abundant SMs (SM121 / low-SM GPUs have max_active_clusters=12 forcing sk=1).
+        if not bool(fc1_split_k):
+            return False
+        if sm_count is not None and int(sm_count) < 64:
+            return False
+        if k is not None:
+            k128 = int(k) // 128
+            if not any(k128 % s == 0 and k128 >= 4 * s for s in (10, 8, 5, 4, 2)):
+                return False
+    return True
 
 
 def _split_k_buffer_sizes(
@@ -169,7 +192,14 @@ class _DirectW4A8CompactLaunch:
             fast_math=fast_math,
         )
         if coalesced is None:
-            self.coalesced = _coalesced_eligible(max_tokens, num_topk, fc1_tile_n)
+            self.coalesced = _coalesced_eligible(
+                max_tokens,
+                num_topk,
+                fc1_tile_n,
+                k=k,
+                fc1_split_k=fc1_split_k,
+                sm_count=sm_count,
+            )
         else:
             self.coalesced = bool(coalesced)
             if self.coalesced and (
@@ -206,12 +236,14 @@ class _DirectW4A8CompactLaunch:
             if self.fc1_split_k:
                 slot_bytes = max_group_rows * 2 * fc1_tile_n * 4
                 max_split_slots = partials_bytes // slot_bytes
-                max_split_base_tasks = max_base_tasks
                 fc1_min_blocks = (
                     4 if (fc1_tile_n == 64 or fc1_pipeline_stages == 1) else 2
                 )
                 split_k_target_tasks = self.sm_count * fc1_min_blocks
-                split_k_max_base_tasks = self.sm_count
+                # Cap base tasks at split_k_target_tasks // 4 to stay in the
+                # winning sk >= 4 regime and avoid sk = 2 drag on SM120.
+                split_k_max_base_tasks = max(1, split_k_target_tasks // 4)
+                max_split_base_tasks = min(max_base_tasks, split_k_max_base_tasks)
             else:
                 max_split_slots = 0
                 max_split_base_tasks = 0
@@ -240,7 +272,9 @@ class _DirectW4A8CompactLaunch:
                 experts,
                 use_pdl=self.use_pdl,
                 max_split_base_tasks=(
-                    max_split_base_tasks if self.projection.split_k_enabled else 0
+                    self.projection.split_k_max_base_tasks
+                    if self.projection.split_k_enabled
+                    else 0
                 ),
             )
             self.phase2 = W4A8CompactCoalescedFC2Kernel(
@@ -612,7 +646,7 @@ def _compiled_direct_w4a8_compact_cached(
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
             "moe.w4a8.compact_micro",
-            49,
+            50,
             (
                 max_tokens,
                 num_topk,
