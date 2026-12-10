@@ -24,6 +24,7 @@ from cutlass import (
     Float8E4M3FN,
     Int32,
     Int64,
+    Uint8,
     Uint32,
     const_expr,
 )
@@ -39,6 +40,10 @@ from b12x.attention._shared.contiguous.forward import (
 from b12x.attention._shared.contiguous.softmax import Softmax
 from b12x.attention._shared.cute import ops as cute_ops
 from b12x.attention._shared.cute.ops import fmax
+from b12x.attention._shared.nvfp4 import (
+    _cvt_e2m1x2_to_bf16x2_sm120,
+    _extract_e4m3_broadcast,
+)
 from b12x._lib.compiler import KernelCompileSpec
 from b12x._lib.compiler import compile as b12x_compile
 from b12x._lib.compiler import run_compiled
@@ -47,8 +52,13 @@ from b12x._lib.compile_plan import (
     program_keys,
     record_program,
 )
-from b12x._lib.intrinsics.packed import fp8x4_e4m3_to_bfloat2x2_native_sm120
+from b12x._lib.intrinsics.packed import (
+    bfloat2_mul,
+    fp8x4_e4m3_to_bfloat2x2_native_sm120,
+)
 from b12x._lib.intrinsics.memory import (
+    ld_global_nc_u8,
+    ld_global_nc_v2_u32,
     ld_global_nc_v4_u32,
     shared_ptr_to_u32,
     st_shared_v4_u32,
@@ -186,6 +196,9 @@ class _SelectedPositionPagedForwardKernel:
         selection_groups: int = 1,
         first_position: int = -1,
         gate_stride: int = -1,
+        kv_is_nvfp4: bool = False,
+        key_scale_strides: tuple[int, int, int] | None = None,
+        value_scale_strides: tuple[int, int, int] | None = None,
     ) -> None:
         self.q_heads = int(q_heads)
         self.head_dim = int(head_dim)
@@ -203,6 +216,39 @@ class _SelectedPositionPagedForwardKernel:
         self.kv_heads = int(kv_heads)
         self.heads_per_kv = self.q_heads // self.kv_heads
         self.kv_is_fp8 = bool(kv_is_fp8)
+        self.kv_is_nvfp4 = bool(kv_is_nvfp4)
+        if self.kv_is_fp8 and self.kv_is_nvfp4:
+            raise ValueError("kv_is_fp8 and kv_is_nvfp4 are mutually exclusive")
+        if self.kv_is_nvfp4 and self.circular:
+            raise ValueError(
+                "circular window attention does not support NVFP4 KV caches"
+            )
+        if self.kv_is_nvfp4:
+            if key_scale_strides is None or value_scale_strides is None:
+                raise ValueError(
+                    "NVFP4 selected-position forward requires key_scale_strides and value_scale_strides"
+                )
+            (
+                self.key_scale_page_stride,
+                self.key_scale_token_stride,
+                self.key_scale_head_stride,
+            ) = map(int, key_scale_strides)
+            (
+                self.value_scale_page_stride,
+                self.value_scale_token_stride,
+                self.value_scale_head_stride,
+            ) = map(int, value_scale_strides)
+            self.shared_scale_strides = tuple(map(int, key_scale_strides)) == tuple(
+                map(int, value_scale_strides)
+            )
+        else:
+            self.key_scale_page_stride = 0
+            self.key_scale_token_stride = 0
+            self.key_scale_head_stride = 0
+            self.value_scale_page_stride = 0
+            self.value_scale_token_stride = 0
+            self.value_scale_head_stride = 0
+            self.shared_scale_strides = True
         self.direct_output = bool(direct_output)
         self.return_lse = bool(return_lse)
         self.kv_warps = int(kv_warps)
@@ -228,10 +274,13 @@ class _SelectedPositionPagedForwardKernel:
             map(int, key_strides)
         ) == tuple(map(int, value_strides))
         self.qk_warps = 1 if self.heads_per_kv <= 16 else 2
-        # Parallelize QK^T across all 4 N-warps for FP8 KV (where dequant + QK^T
-        # stalls dominate and 2 CTAs/SM is preserved); keep BF16 KV on 1 N-warp
-        # to avoid extra per-tile sync/register overhead on cp.async BF16 loads.
-        self.qk_n_warps = 4 if (self.kv_warps >= 2 and self.kv_is_fp8) else 1
+        # Parallelize QK^T across all 4 N-warps for FP8 and NVFP4 KV (where
+        # dequant + QK^T stalls dominate and 2 CTAs/SM is preserved); keep BF16
+        # KV on 1 N-warp to avoid extra per-tile sync/register overhead on
+        # cp.async BF16 loads.
+        self.qk_n_warps = (
+            4 if (self.kv_warps >= 2 and (self.kv_is_fp8 or self.kv_is_nvfp4)) else 1
+        )
         # The 4-warp online softmax maps `n_warp = score_coordinates[0, 0][1] // 8`
         # and `is_group_leader = (col % 8) == 0`, relying on the m16n8k16 atom
         # N-stride of 8 across 4 N-warps covering tile_n in {32, 64}.
@@ -282,6 +331,52 @@ class _SelectedPositionPagedForwardKernel:
         y10, y11 = fp8x4_e4m3_to_bfloat2x2_native_sm120(x1)
         y20, y21 = fp8x4_e4m3_to_bfloat2x2_native_sm120(x2)
         y30, y31 = fp8x4_e4m3_to_bfloat2x2_native_sm120(x3)
+        destination0 = shared_ptr_to_u32(
+            destination.iterator
+            + cute.crd2idx((token, dimension_base), destination.layout)
+        )
+        destination1 = shared_ptr_to_u32(
+            destination.iterator
+            + cute.crd2idx(
+                (token, dimension_base + Int32(8)),
+                destination.layout,
+            )
+        )
+        st_shared_v4_u32(destination0, y00, y01, y10, y11)
+        st_shared_v4_u32(destination1, y20, y21, y30, y31)
+
+    @cute.jit
+    def _load_nvfp4_vector_to_bf16_shared(
+        self,
+        source: cute.Pointer,
+        source_base: Int64,
+        scale_source: cute.Pointer,
+        scale_base: Int64,
+        destination: cute.Tensor,
+        token: Int32,
+        dimension_base: Int32,
+    ) -> None:
+        w0 = Uint32(0)
+        w1 = Uint32(0)
+        sf_u32 = Uint32(0)
+        if source_base >= Int64(0):
+            data_address = _pointer_as_int64(
+                source, source_base + (dimension_base // Int32(2)).to(Int64)
+            )
+            scale_address = _pointer_as_int64(
+                scale_source, scale_base + (dimension_base // Int32(16)).to(Int64)
+            )
+            w0, w1 = ld_global_nc_v2_u32(data_address)
+            sf_u32 = ld_global_nc_u8(scale_address).to(Uint32)
+        sf_bf16x2 = _extract_e4m3_broadcast(sf_u32, 0, "bf16x2")
+        y00 = bfloat2_mul(_cvt_e2m1x2_to_bf16x2_sm120(w0), sf_bf16x2)
+        y01 = bfloat2_mul(_cvt_e2m1x2_to_bf16x2_sm120(w0 >> Uint32(8)), sf_bf16x2)
+        y10 = bfloat2_mul(_cvt_e2m1x2_to_bf16x2_sm120(w0 >> Uint32(16)), sf_bf16x2)
+        y11 = bfloat2_mul(_cvt_e2m1x2_to_bf16x2_sm120(w0 >> Uint32(24)), sf_bf16x2)
+        y20 = bfloat2_mul(_cvt_e2m1x2_to_bf16x2_sm120(w1), sf_bf16x2)
+        y21 = bfloat2_mul(_cvt_e2m1x2_to_bf16x2_sm120(w1 >> Uint32(8)), sf_bf16x2)
+        y30 = bfloat2_mul(_cvt_e2m1x2_to_bf16x2_sm120(w1 >> Uint32(16)), sf_bf16x2)
+        y31 = bfloat2_mul(_cvt_e2m1x2_to_bf16x2_sm120(w1 >> Uint32(24)), sf_bf16x2)
         destination0 = shared_ptr_to_u32(
             destination.iterator
             + cute.crd2idx((token, dimension_base), destination.layout)
@@ -416,11 +511,15 @@ class _SelectedPositionPagedForwardKernel:
         query_position: Int64,
         key_cache: cute.Pointer,
         value_cache: cute.Pointer,
+        key_scales: cute.Pointer,
+        value_scales: cute.Pointer,
         block_table: cute.Pointer,
         selected_positions: cute.Pointer,
         continuation: tuple,
         key_bases: cute.Tensor,
         value_bases: cute.Tensor,
+        key_scale_bases: cute.Tensor,
+        value_scale_bases: cute.Tensor,
         shared_query: cute.Tensor,
         shared_key: cute.Tensor,
         shared_value: cute.Tensor,
@@ -523,6 +622,8 @@ class _SelectedPositionPagedForwardKernel:
 
                 key_base = Int64(-1)
                 value_base = Int64(-1)
+                key_scale_base = Int64(-1)
+                value_scale_base = Int64(-1)
                 if valid:
                     key_base = (
                         physical_page * Int64(self.key_page_stride)
@@ -537,12 +638,67 @@ class _SelectedPositionPagedForwardKernel:
                             + page_offset * Int64(self.value_token_stride)
                             + kv_head.to(Int64) * Int64(self.value_head_stride)
                         )
+                    if const_expr(self.kv_is_nvfp4):
+                        key_scale_base = (
+                            physical_page * Int64(self.key_scale_page_stride)
+                            + page_offset * Int64(self.key_scale_token_stride)
+                            + kv_head.to(Int64) * Int64(self.key_scale_head_stride)
+                        )
+                        if const_expr(self.shared_scale_strides):
+                            value_scale_base = key_scale_base
+                        else:
+                            value_scale_base = (
+                                physical_page * Int64(self.value_scale_page_stride)
+                                + page_offset * Int64(self.value_scale_token_stride)
+                                + kv_head.to(Int64)
+                                * Int64(self.value_scale_head_stride)
+                            )
+                if const_expr(self.kv_is_nvfp4):
+                    key_scale_bases[column] = key_scale_base
+                    if const_expr(not self.shared_scale_strides):
+                        value_scale_bases[column] = value_scale_base
             key_bases[column] = key_base
             if const_expr(not self.shared_cache_strides):
                 value_bases[column] = value_base
         cute.arch.sync_threads()
 
-        if const_expr(not self.kv_is_fp8):
+        if const_expr(self.kv_is_nvfp4):
+            vectors_per_row = _HEAD_DIM // 16
+            for vector_iter in cutlass.range_constexpr(
+                self.tile_n * vectors_per_row // self.threads
+            ):
+                linear_vector = thread + Int32(vector_iter * self.threads)
+                token = linear_vector // Int32(vectors_per_row)
+                dimension_base = (linear_vector % Int32(vectors_per_row)) * Int32(16)
+                key_base = Int64(key_bases[token])
+                value_base = key_base
+                if const_expr(not self.shared_cache_strides):
+                    value_base = Int64(value_bases[token])
+                key_scale_base = Int64(key_scale_bases[token])
+                value_scale_base = key_scale_base
+                if const_expr(not self.shared_scale_strides):
+                    value_scale_base = Int64(value_scale_bases[token])
+                if dimension_base >= Int32(self.head_dim):
+                    key_base = value_base = Int64(-1)
+                self._load_nvfp4_vector_to_bf16_shared(
+                    key_cache,
+                    key_base,
+                    key_scales,
+                    key_scale_base,
+                    shared_key,
+                    token,
+                    dimension_base,
+                )
+                self._load_nvfp4_vector_to_bf16_shared(
+                    value_cache,
+                    value_base,
+                    value_scales,
+                    value_scale_base,
+                    shared_value,
+                    token,
+                    dimension_base,
+                )
+        elif const_expr(not self.kv_is_fp8):
             vectors_per_row = _HEAD_DIM // 8
             for vector_iter in cutlass.range_constexpr(
                 self.tile_n * vectors_per_row // self.threads
@@ -936,6 +1092,24 @@ class _SelectedPositionPagedForwardKernel:
             layout=cute.make_layout((self.tile_n,), stride=(1,)),
             byte_alignment=16,
         )
+        key_scale_bases = (
+            allocator.allocate_tensor(
+                element_type=Int64,
+                layout=cute.make_layout((self.tile_n,), stride=(1,)),
+                byte_alignment=16,
+            )
+            if const_expr(self.kv_is_nvfp4)
+            else key_bases
+        )
+        value_scale_bases = (
+            allocator.allocate_tensor(
+                element_type=Int64,
+                layout=cute.make_layout((self.tile_n,), stride=(1,)),
+                byte_alignment=16,
+            )
+            if const_expr(self.kv_is_nvfp4 and not self.shared_scale_strides)
+            else key_scale_bases
+        )
 
         first_query_head = kv_head * Int32(self.heads_per_kv)
         if (_pointer_as_int64(query, Int64(0)) & Int64(15)) == Int64(0):
@@ -1061,11 +1235,15 @@ class _SelectedPositionPagedForwardKernel:
             query_position,
             key_cache,
             value_cache,
+            k_descale,
+            v_descale,
             block_table,
             selected_positions,
             continuation,
             key_bases,
             value_bases,
+            key_scale_bases,
+            value_scale_bases,
             shared_query,
             shared_key,
             shared_value,
@@ -1105,11 +1283,15 @@ class _SelectedPositionPagedForwardKernel:
                 query_position,
                 key_cache,
                 value_cache,
+                k_descale,
+                v_descale,
                 block_table,
                 selected_positions,
                 continuation,
                 key_bases,
                 value_bases,
+                key_scale_bases,
+                value_scale_bases,
                 shared_query,
                 shared_key,
                 shared_value,
@@ -1601,16 +1783,22 @@ def _cache_key(
     selection_groups: int = 1,
     first_position: int = -1,
     gate_stride: int = -1,
+    key_scales: torch.Tensor | None = None,
+    value_scales: torch.Tensor | None = None,
 ) -> tuple[object, ...]:
+    if (key_scales is None) != (value_scales is None):
+        raise ValueError(
+            "NVFP4 selected-position forward requires both key_scales and value_scales"
+        )
     device_index = query.device.index
     if device_index is None:
         device_index = torch.cuda.current_device()
-    return (
+    base_key: tuple[object, ...] = (
         int(device_index),
         int(query.shape[1]),
         int(key_cache.shape[2]),
         int(request_ids.element_size() * 8),
-        key_cache.dtype,
+        "nvfp4" if key_scales is not None else key_cache.dtype,
         int(key_cache.shape[1]),
         tuple(map(int, key_cache.stride()[:3])),
         tuple(map(int, value_cache.stride()[:3])),
@@ -1623,6 +1811,14 @@ def _cache_key(
         int(first_position),
         int(gate_stride) if direct_output else -1,
     )
+    if key_scales is not None:
+        assert value_scales is not None
+        return (
+            *base_key,
+            tuple(map(int, key_scales.stride()[:3])),
+            tuple(map(int, value_scales.stride()[:3])),
+        )
+    return base_key
 
 
 def _pointer(
@@ -1659,6 +1855,8 @@ def _compile(
     selection_groups: int = 1,
     first_position: int = -1,
     output_gate: torch.Tensor | None = None,
+    key_scales: torch.Tensor | None = None,
+    value_scales: torch.Tensor | None = None,
 ) -> tuple[tuple[object, ...], Callable[..., None]]:
     key = _cache_key(
         query,
@@ -1672,6 +1870,8 @@ def _compile(
         selection_groups=selection_groups,
         first_position=first_position,
         gate_stride=_output_gate_stride(output_gate, query),
+        key_scales=key_scales,
+        value_scales=value_scales,
     )
     with _LOCK:
         cached = _KERNEL_CACHE.get(key)
@@ -1694,13 +1894,24 @@ def _compile(
             selection_groups,
             first_position,
             gate_stride,
-        ) = key
+        ) = key[:16]
+        kv_is_nvfp4 = kv_dtype == "nvfp4"
+        key_scale_strides = key[16] if kv_is_nvfp4 else None
+        value_scale_strides = key[17] if kv_is_nvfp4 else None
         request_id_type = Int32 if request_id_bits == 32 else Int64
-        kv_type = Float8E4M3FN if kv_dtype == torch.float8_e4m3fn else BFloat16
+        if kv_is_nvfp4:
+            kv_type = Uint8
+            scale_ptr_type = Uint8
+        else:
+            kv_type = Float8E4M3FN if kv_dtype == torch.float8_e4m3fn else BFloat16
+            scale_ptr_type = Float32
         kernel = _SelectedPositionPagedForwardKernel(
             q_heads=q_heads,
             kv_heads=kv_heads,
             kv_is_fp8=kv_dtype == torch.float8_e4m3fn,
+            kv_is_nvfp4=kv_is_nvfp4,
+            key_scale_strides=key_scale_strides,
+            value_scale_strides=value_scale_strides,
             direct_output=direct_output,
             return_lse=return_lse,
             kv_warps=kv_warps,
@@ -1713,6 +1924,54 @@ def _compile(
             first_position=first_position,
             gate_stride=gate_stride,
         )
+        base_spec_values = (
+            q_heads,
+            kv_heads,
+            request_id_bits,
+            str(kv_dtype),
+            page_size,
+            key_strides,
+            value_strides,
+            direct_output,
+            return_lse,
+            kv_warps,
+            selection_width,
+            head_dim,
+            selection_groups,
+            first_position,
+            gate_stride,
+        )
+        base_spec_labels = (
+            "q_heads",
+            "kv_heads",
+            "request_id_bits",
+            "kv_dtype",
+            "page_size",
+            "key_strides",
+            "value_strides",
+            "direct_output",
+            "return_lse",
+            "kv_warps",
+            "selection_width",
+            "head_dim",
+            "selection_groups",
+            "first_position",
+            "gate_stride",
+        )
+        if kv_is_nvfp4:
+            compile_spec = KernelCompileSpec.from_key(
+                "attention.paged.selected_forward",
+                9,
+                (*base_spec_values, key_scale_strides, value_scale_strides),
+                labels=(*base_spec_labels, "key_scale_strides", "value_scale_strides"),
+            )
+        else:
+            compile_spec = KernelCompileSpec.from_key(
+                "attention.paged.selected_forward",
+                8,
+                base_spec_values,
+                labels=base_spec_labels,
+            )
         with torch.cuda.device(key[0]):
             raise_if_kernel_resolution_frozen(
                 "cute.compile",
@@ -1724,8 +1983,8 @@ def _compile(
                 _fake_pointer(BFloat16),
                 _fake_pointer(kv_type),
                 _fake_pointer(kv_type),
-                _fake_pointer(Float32),
-                _fake_pointer(Float32),
+                _fake_pointer(scale_ptr_type),
+                _fake_pointer(scale_ptr_type),
                 _fake_pointer(Int32),
                 _fake_pointer(request_id_type),
                 _fake_pointer(Int32),
@@ -1746,44 +2005,7 @@ def _compile(
                 Int32(1),
                 Int32(1),
                 current_cuda_stream(),
-                compile_spec=KernelCompileSpec.from_key(
-                    "attention.paged.selected_forward",
-                    8,
-                    (
-                        q_heads,
-                        kv_heads,
-                        request_id_bits,
-                        str(kv_dtype),
-                        page_size,
-                        key_strides,
-                        value_strides,
-                        direct_output,
-                        return_lse,
-                        kv_warps,
-                        selection_width,
-                        head_dim,
-                        selection_groups,
-                        first_position,
-                        gate_stride,
-                    ),
-                    labels=(
-                        "q_heads",
-                        "kv_heads",
-                        "request_id_bits",
-                        "kv_dtype",
-                        "page_size",
-                        "key_strides",
-                        "value_strides",
-                        "direct_output",
-                        "return_lse",
-                        "kv_warps",
-                        "selection_width",
-                        "head_dim",
-                        "selection_groups",
-                        "first_position",
-                        "gate_stride",
-                    ),
-                ),
+                compile_spec=compile_spec,
             )
         _KERNEL_CACHE[key] = raw
         return key, raw
@@ -1796,6 +2018,8 @@ def precompile_sparse_gqa_split(
     value_cache: torch.Tensor,
     request_ids: torch.Tensor,
     selection_width: int = _SELECTION_WIDTH,
+    key_scales: torch.Tensor | None = None,
+    value_scales: torch.Tensor | None = None,
 ) -> None:
     """Compile the caller's planned selection capacity without storage writes."""
     with torch.cuda.device(query.device):
@@ -1812,6 +2036,8 @@ def precompile_sparse_gqa_split(
             return_lse=True,
             kv_warps=2,
             selection_width=selection_width,
+            key_scales=key_scales,
+            value_scales=value_scales,
         )
 
 
@@ -1830,8 +2056,13 @@ def launch_sparse_gqa_split(
     partial_lse: torch.Tensor,
     softmax_scale: float,
     splits: int,
+    key_scales: torch.Tensor | None = None,
+    value_scales: torch.Tensor | None = None,
 ) -> None:
     """Launch the specialized split core without allocation or fallback."""
+    kv_is_nvfp4 = key_scales is not None or value_scales is not None
+    if kv_is_nvfp4 and (key_scales is None or value_scales is None):
+        raise ValueError("NVFP4 sparse GQA requires both key_scales and value_scales")
     key = _cache_key(
         query,
         key_cache,
@@ -1844,6 +2075,8 @@ def launch_sparse_gqa_split(
         selection_groups=int(selected_positions.shape[1])
         if selected_positions.ndim == 3
         else 1,
+        key_scales=key_scales,
+        value_scales=value_scales,
     )
     with torch.cuda.device(query.device):
         capturing = torch.cuda.is_current_stream_capturing()
@@ -1868,21 +2101,37 @@ def launch_sparse_gqa_split(
                 selection_groups=int(selected_positions.shape[1])
                 if selected_positions.ndim == 3
                 else 1,
+                key_scales=key_scales,
+                value_scales=value_scales,
             )
         request_id_type = Int32 if request_ids.dtype == torch.int32 else Int64
-        kv_type = Float8E4M3FN if key_cache.dtype == torch.float8_e4m3fn else BFloat16
+        if kv_is_nvfp4:
+            assert key_scales is not None and value_scales is not None
+            kv_type = Uint8
+            k_scale_ptr = _pointer(key_scales, Uint8)
+            v_scale_ptr = _pointer(value_scales, Uint8)
+        else:
+            kv_type = (
+                Float8E4M3FN if key_cache.dtype == torch.float8_e4m3fn else BFloat16
+            )
+            k_scale_ptr = (
+                _pointer(k_descale, Float32)
+                if k_descale is not None
+                else _fake_pointer(Float32)
+            )
+            v_scale_ptr = (
+                _pointer(v_descale, Float32)
+                if v_descale is not None
+                else _fake_pointer(Float32)
+            )
         run_compiled(
             raw,
             (
                 _pointer(query, BFloat16),
                 _pointer(key_cache, kv_type),
                 _pointer(value_cache, kv_type),
-                _pointer(k_descale, Float32)
-                if k_descale is not None
-                else _fake_pointer(Float32),
-                _pointer(v_descale, Float32)
-                if v_descale is not None
-                else _fake_pointer(Float32),
+                k_scale_ptr,
+                v_scale_ptr,
                 _pointer(block_table, Int32),
                 _pointer(request_ids, request_id_type),
                 _pointer(selected_positions, Int32),
@@ -1923,8 +2172,13 @@ def launch_selected_paged_gqa_direct(
     softmax_scale: float,
     kv_warps: int,
     output_gate: torch.Tensor | None = None,
+    key_scales: torch.Tensor | None = None,
+    value_scales: torch.Tensor | None = None,
 ) -> None:
     """Launch direct attention, optionally gated by BF16 per-head sigmoid logits."""
+    kv_is_nvfp4 = key_scales is not None or value_scales is not None
+    if kv_is_nvfp4 and (key_scales is None or value_scales is None):
+        raise ValueError("NVFP4 sparse GQA requires both key_scales and value_scales")
     kv_warps = int(kv_warps)
     gate_stride = _output_gate_stride(output_gate, query)
     key = _cache_key(
@@ -1940,6 +2194,8 @@ def launch_selected_paged_gqa_direct(
         selection_groups=int(selected_positions.shape[1])
         if selected_positions.ndim == 3
         else 1,
+        key_scales=key_scales,
+        value_scales=value_scales,
     )
     with torch.cuda.device(query.device):
         capturing = torch.cuda.is_current_stream_capturing()
@@ -1965,21 +2221,37 @@ def launch_selected_paged_gqa_direct(
                 selection_groups=int(selected_positions.shape[1])
                 if selected_positions.ndim == 3
                 else 1,
+                key_scales=key_scales,
+                value_scales=value_scales,
             )
         request_id_type = Int32 if request_ids.dtype == torch.int32 else Int64
-        kv_type = Float8E4M3FN if key_cache.dtype == torch.float8_e4m3fn else BFloat16
+        if kv_is_nvfp4:
+            assert key_scales is not None and value_scales is not None
+            kv_type = Uint8
+            k_scale_ptr = _pointer(key_scales, Uint8)
+            v_scale_ptr = _pointer(value_scales, Uint8)
+        else:
+            kv_type = (
+                Float8E4M3FN if key_cache.dtype == torch.float8_e4m3fn else BFloat16
+            )
+            k_scale_ptr = (
+                _pointer(k_descale, Float32)
+                if k_descale is not None
+                else _fake_pointer(Float32)
+            )
+            v_scale_ptr = (
+                _pointer(v_descale, Float32)
+                if v_descale is not None
+                else _fake_pointer(Float32)
+            )
         run_compiled(
             raw,
             (
                 _pointer(query, BFloat16),
                 _pointer(key_cache, kv_type),
                 _pointer(value_cache, kv_type),
-                _pointer(k_descale, Float32)
-                if k_descale is not None
-                else _fake_pointer(Float32),
-                _pointer(v_descale, Float32)
-                if v_descale is not None
-                else _fake_pointer(Float32),
+                k_scale_ptr,
+                v_scale_ptr,
                 _pointer(block_table, Int32),
                 _pointer(request_ids, request_id_type),
                 _pointer(selected_positions, Int32),

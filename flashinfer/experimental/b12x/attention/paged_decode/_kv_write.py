@@ -12,6 +12,9 @@ CUDA-graph rows and are skipped.  Supported cache formats (``const_expr``):
   selection for K and fixed ``max / 6`` block scale for V — storing 8 packed
   E2M1 bytes (``st_global_v2_u32``) into ``[pages, P, Hkv, D // 2]`` and 1
   E4M3 scale byte (``st_global_u8``) into ``[pages, P, Hkv, D // 16]``.
+* ``"nvfp4_4o6kv"``: identical 4-tensor block-16 E2M1 + E4M3FN layout as
+  ``"nvfp4_4o6k"``, applying 4-or-6 L1 MAE block scale selection to both K
+  and V.
 
 All page, slot and head offsets are Int64.
 """
@@ -49,7 +52,8 @@ from b12x._lib.intrinsics.packed import (
 )
 
 KV_WRITE_THREADS = 128
-_KV_FORMATS = ("bfloat16", "float8_e4m3fn", "nvfp4_4o6k")
+_NVFP4_KV_FORMATS = ("nvfp4_4o6k", "nvfp4_4o6kv")
+_KV_FORMATS = ("bfloat16", "float8_e4m3fn", *_NVFP4_KV_FORMATS)
 
 
 @cute.jit
@@ -124,7 +128,8 @@ class PagedKVWriteKernel:
         self.page_size = int(page_size)
         self.kv_format = kv_format
         self.kv_fp8 = kv_format == "float8_e4m3fn"
-        self.kv_nvfp4 = kv_format == "nvfp4_4o6k"
+        self.kv_nvfp4 = kv_format in _NVFP4_KV_FORMATS
+        self.kv_nvfp4_4o6v = kv_format == "nvfp4_4o6kv"
         # Source (BF16) elements per thread vector (16 for FP8/NVFP4, 8 for BF16).
         self.vec = 16 if (self.kv_fp8 or self.kv_nvfp4) else 8
         self.cache_elem_bytes = 1 if (self.kv_fp8 or self.kv_nvfp4) else 2
@@ -336,11 +341,15 @@ class PagedKVWriteKernel:
             x15,
         )
         w0, w1, sf_u32 = _quant_block16_nvfp4(xs, amax, Float32(1.0 / 6.0))
-        if is_k:
+        if const_expr(self.kv_nvfp4_4o6v):
             w0_4, w1_4, sf_4 = _quant_block16_nvfp4(xs, amax, Float32(1.0 / 4.0))
-            use4 = _block16_mae(xs, w0_4, w1_4, sf_4) < _block16_mae(
-                xs, w0, w1, sf_u32
-            )
+            use4 = _block16_mae(xs, w0_4, w1_4, sf_4) < _block16_mae(xs, w0, w1, sf_u32)
+            w0 = Uint32(cutlass.select_(use4, w0_4, w0))
+            w1 = Uint32(cutlass.select_(use4, w1_4, w1))
+            sf_u32 = Uint32(cutlass.select_(use4, sf_4, sf_u32))
+        elif is_k:
+            w0_4, w1_4, sf_4 = _quant_block16_nvfp4(xs, amax, Float32(1.0 / 4.0))
+            use4 = _block16_mae(xs, w0_4, w1_4, sf_4) < _block16_mae(xs, w0, w1, sf_u32)
             w0 = Uint32(cutlass.select_(use4, w0_4, w0))
             w1 = Uint32(cutlass.select_(use4, w1_4, w1))
             sf_u32 = Uint32(cutlass.select_(use4, sf_4, sf_u32))
@@ -369,7 +378,7 @@ def kv_write_operands(kv_dtype: str):
     NVFP4 stores use ``st_global_v2_u32`` (8 B) for packed data and
     ``st_global_u8`` (1 B) for scales, supporting any multiple-of-16 head dim.
     """
-    if kv_dtype == "nvfp4_4o6k":
+    if kv_dtype in _NVFP4_KV_FORMATS:
         return (
             ("key", 3, cutlass.BFloat16, 16),
             ("value", 3, cutlass.BFloat16, 16),

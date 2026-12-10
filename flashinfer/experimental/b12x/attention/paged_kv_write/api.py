@@ -49,9 +49,10 @@ def run(
 
     Sources are ``[T, Hkv, Dk/Dv]`` with unit inner strides.  BF16 and FP8
     caches are ``[pages, page_size, Hkv, Dk/Dv]`` with 16-byte aligned
-    addresses and outer byte strides.  ``kv_dtype="nvfp4_4o6k"`` caches are
-    packed ``uint8`` ``[pages, page_size, Hkv, Dk//2 or Dv//2]`` (8-byte
-    aligned) paired with ``k_scales``/``v_scales`` block-16 E4M3 scales
+    addresses and outer byte strides.  ``kv_dtype`` in ``("nvfp4_4o6k",
+    "nvfp4_4o6kv")`` caches are packed ``uint8``
+    ``[pages, page_size, Hkv, Dk//2 or Dv//2]`` (8-byte aligned) paired with
+    ``k_scales``/``v_scales`` block-16 E4M3 scales
     ``[pages, page_size, Hkv, Dk//16 or Dv//16]`` (byte-aligned, ``uint8``
     or ``float8_e4m3fn``).  Nonoverlapping strided views are supported.
     ``slot_mapping`` is contiguous int64 ``[T]`` containing
@@ -63,8 +64,9 @@ def run(
     FP8 caches store saturating E4M3 ``x / scale`` with one device float32
     scale per K/V cache. Scales must be finite and positive. Their values and
     slot mappings may change between replays. BF16 copies preserve every bit.
-    NVFP4 caches quantize each 16-channel block with 4-or-6 L1 MAE selection
-    for K and ``max / 6`` for V without a global scale tensor.
+    NVFP4 caches quantize each 16-channel block without a global scale tensor:
+    ``"nvfp4_4o6k"`` uses 4-or-6 L1 MAE selection for K and ``max / 6`` for V,
+    while ``"nvfp4_4o6kv"`` applies 4-or-6 L1 MAE selection to both K and V.
     Device metadata values are caller invariants and are not read on the host.
     Registered mutating operators (``b12x::paged_kv_write`` for 2-tensor
     BF16/FP8 caches, ``b12x::paged_kv_write_scaled`` for 4-tensor NVFP4
@@ -72,10 +74,10 @@ def run(
     """
     if k_scales is not None or v_scales is not None:
         if k_scales is None or v_scales is None:
-            raise ValueError("nvfp4_4o6k KV writes require both k_scales and v_scales")
+            raise ValueError("NVFP4 KV writes require both k_scales and v_scales")
         if k_scale is not None or v_scale is not None:
             raise ValueError(
-                "nvfp4_4o6k KV writes use k_scales/v_scales, not per-tensor k_scale/v_scale"
+                "NVFP4 KV writes use k_scales/v_scales, not per-tensor k_scale/v_scale"
             )
         _write_scaled_op(
             plan.handle,

@@ -48,7 +48,7 @@ META = OpMeta(
         "attend_reuse",
         "is_supported",
     ),
-    dtypes=("bf16",),
+    dtypes=("bf16", "fp8_e4m3", "nvfp4_4o6k", "nvfp4_4o6kv"),
     recipes=("grouped_selector_sparse_gqa",),
     requires=("triton",),
     provenance=Provenance(

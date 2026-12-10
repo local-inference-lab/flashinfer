@@ -168,8 +168,10 @@ def _validate_query(
     _validate_score_workspace_bytes(query.score_workspace_bytes)
     if query.q_dtype != "bfloat16":
         raise ValueError("QSA requires BF16 queries")
-    if query.kv_dtype not in ("bfloat16", "float8_e4m3fn"):
-        raise ValueError("QSA requires BF16 or FP8 E4M3 KV storage")
+    if query.kv_dtype not in ("bfloat16", "float8_e4m3fn", "nvfp4_4o6k", "nvfp4_4o6kv"):
+        raise ValueError(
+            "QSA requires BF16, FP8 E4M3, nvfp4_4o6k, or nvfp4_4o6kv KV storage"
+        )
     selection_width = int(query.budget) + int(query.compress_ratio) - 1
     if not is_qwen_geometry(
         q_heads=int(query.q_heads),
@@ -249,6 +251,10 @@ def _validate_query(
         "rope_cos": 2,
         "rope_sin": 2,
     }
+    kv_is_nvfp4 = query.kv_dtype in ("nvfp4_4o6k", "nvfp4_4o6kv")
+    if kv_is_nvfp4:
+        expected_ranks["main_k_scales"] = 4
+        expected_ranks["main_v_scales"] = 4
     if not isinstance(operands, FrozenMapping) or set(operands) != set(expected_ranks):
         raise ValueError("QSA query requires complete normalized ABI metadata")
     for name, rank in expected_ranks.items():
@@ -269,8 +275,8 @@ def _validate_query(
         "rope_positions": ("int64",),
         "index_query": ("bfloat16",),
         "raw_index_key": ("bfloat16",),
-        "main_k_cache": (query.kv_dtype,),
-        "main_v_cache": (query.kv_dtype,),
+        "main_k_cache": ("uint8",) if kv_is_nvfp4 else (query.kv_dtype,),
+        "main_v_cache": ("uint8",) if kv_is_nvfp4 else (query.kv_dtype,),
         "main_block_table": ("int32",),
         "compressed_k_cache": (query.q_dtype,),
         "compressed_block_table": ("int32",),
@@ -284,6 +290,9 @@ def _validate_query(
         "rope_cos": ("bfloat16", "float32"),
         "rope_sin": ("bfloat16", "float32"),
     }
+    if kv_is_nvfp4:
+        expected_dtypes["main_k_scales"] = ("uint8", "float8_e4m3fn")
+        expected_dtypes["main_v_scales"] = ("uint8", "float8_e4m3fn")
     for name, dtypes in expected_dtypes.items():
         if operands[name]["dtype"] not in dtypes:
             raise ValueError(f"QSA {name} ABI dtype is unsupported")

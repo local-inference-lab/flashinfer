@@ -35,7 +35,11 @@ from ._tuning import (
     _validate_attention_splits,
     _validate_score_workspace_bytes,
 )
-from ._sparse_gqa_cute_config import split_row_limit
+from ._sparse_gqa_cute_config import (
+    _is_nvfp4_aligned_cache,
+    _is_page_token_head_layout,
+    split_row_limit,
+)
 
 _ALIGN_BYTES = 256
 _SCORE_WORKSPACE_LIMIT_BYTES = 128 * 1024 * 1024
@@ -43,6 +47,33 @@ _MIN_TOPK_WORKSPACE_BYTES = 1024 * 1024
 _STABLE_TOPK_BLOCK = 512
 _MAX_SCORE_CHUNK_GROUPS = 65536
 _STRIPE_CHUNK0_ROWS = 288
+_NVFP4_KV_FORMATS = ("nvfp4_4o6k", "nvfp4_4o6kv")
+_QSA_KV_FORMATS = ("bfloat16", "float8_e4m3fn", *_NVFP4_KV_FORMATS)
+
+
+def _resolve_kv_spec(
+    kv_dtype: torch.dtype | None,
+    kv_format: str | None,
+) -> tuple[torch.dtype, str]:
+    if kv_format is None:
+        resolved_dtype = torch.bfloat16 if kv_dtype is None else kv_dtype
+        if resolved_dtype == torch.bfloat16:
+            return torch.bfloat16, "bfloat16"
+        if resolved_dtype == torch.float8_e4m3fn:
+            return torch.float8_e4m3fn, "float8_e4m3fn"
+        raise TypeError("QSA main KV cache dtype must be BF16 or FP8 E4M3FN")
+    if not isinstance(kv_format, str) or kv_format not in _QSA_KV_FORMATS:
+        raise ValueError(
+            f"QSA kv_format must be one of {_QSA_KV_FORMATS}, got {kv_format!r}"
+        )
+    expected_dtype = (
+        torch.uint8 if kv_format in _NVFP4_KV_FORMATS else getattr(torch, kv_format)
+    )
+    if kv_dtype is not None and kv_dtype != expected_dtype:
+        raise ValueError(
+            f"QSA kv_dtype {kv_dtype} does not match kv_format {kv_format!r}"
+        )
+    return expected_dtype, kv_format
 
 
 def _supports_chunk0_stripe(
@@ -102,6 +133,12 @@ class CacheRequirements:
     selection_width: int
     alignment_bytes: int
     shared_compressed_raw_storage_legal: bool
+    kv_format: str = "bfloat16"
+    main_k_scale_page_shape: tuple[int, int, int] | None = None
+    main_v_scale_page_shape: tuple[int, int, int] | None = None
+    main_k_scale_page_nbytes: int = 0
+    main_v_scale_page_nbytes: int = 0
+    main_scale_dtype: torch.dtype | None = None
 
 
 def cache_requirements(
@@ -115,7 +152,8 @@ def cache_requirements(
     position_axes: int = 1,
     max_speculative_tokens: int = 0,
     dtype: torch.dtype = torch.bfloat16,
-    kv_dtype: torch.dtype = torch.bfloat16,
+    kv_dtype: torch.dtype | None = None,
+    kv_format: str | None = None,
 ) -> CacheRequirements:
     """Describe QSA cache storage without requiring a device or pool capacity.
 
@@ -139,8 +177,7 @@ def cache_requirements(
             raise ValueError(f"{name} must be positive")
     if dtype != torch.bfloat16:
         raise TypeError("QSA query and selector-cache dtype must be torch.bfloat16")
-    if kv_dtype not in (torch.bfloat16, torch.float8_e4m3fn):
-        raise TypeError("QSA main KV cache dtype must be BF16 or FP8 E4M3FN")
+    resolved_kv_dtype, resolved_kv_format = _resolve_kv_spec(kv_dtype, kv_format)
     if not _is_power_of_two(head_dim) or int(head_dim) < 16:
         raise ValueError("head_dim must be a power of two at least 16")
     if not _is_power_of_two(index_head_dim):
@@ -173,11 +210,27 @@ def cache_requirements(
         )
 
     element_nbytes = dtype.itemsize
-    kv_element_nbytes = kv_dtype.itemsize
+    kv_element_nbytes = resolved_kv_dtype.itemsize
     int64_nbytes = torch.int64.itemsize
     compressed_page_size = int(main_page_size) // ratio
-    main_page_shape = (int(main_page_size), int(kv_heads), int(head_dim))
-    main_page_nbytes = math.prod(main_page_shape) * kv_element_nbytes
+    if resolved_kv_format in _NVFP4_KV_FORMATS:
+        main_page_shape = (int(main_page_size), int(kv_heads), int(head_dim) // 2)
+        main_page_nbytes = math.prod(main_page_shape) * kv_element_nbytes
+        main_scale_page_shape: tuple[int, int, int] | None = (
+            int(main_page_size),
+            int(kv_heads),
+            int(head_dim) // 16,
+        )
+        main_scale_page_nbytes = math.prod(main_scale_page_shape)
+        main_scale_dtype: torch.dtype | None = torch.uint8
+        main_kv_page_nbytes = 2 * (main_page_nbytes + main_scale_page_nbytes)
+    else:
+        main_page_shape = (int(main_page_size), int(kv_heads), int(head_dim))
+        main_page_nbytes = math.prod(main_page_shape) * kv_element_nbytes
+        main_scale_page_shape = None
+        main_scale_page_nbytes = 0
+        main_scale_dtype = None
+        main_kv_page_nbytes = 2 * main_page_nbytes
     compressed_page_shape = (compressed_page_size, int(index_head_dim))
     compressed_page_nbytes = math.prod(compressed_page_shape) * element_nbytes
     raw_k_ring_shape = (raw_ring_capacity, int(index_head_dim))
@@ -197,9 +250,15 @@ def cache_requirements(
 
     return CacheRequirements(
         dtype=dtype,
-        kv_dtype=kv_dtype,
+        kv_dtype=resolved_kv_dtype,
+        kv_format=resolved_kv_format,
         main_k_page_shape=main_page_shape,
         main_v_page_shape=main_page_shape,
+        main_k_scale_page_shape=main_scale_page_shape,
+        main_v_scale_page_shape=main_scale_page_shape,
+        main_k_scale_page_nbytes=main_scale_page_nbytes,
+        main_v_scale_page_nbytes=main_scale_page_nbytes,
+        main_scale_dtype=main_scale_dtype,
         compressed_page_shape=compressed_page_shape,
         raw_k_ring_shape=raw_k_ring_shape,
         raw_logical_positions_shape=raw_logical_positions_shape,
@@ -207,7 +266,7 @@ def cache_requirements(
         raw_interval_start_positions_shape=(1,),
         main_k_page_nbytes=main_page_nbytes,
         main_v_page_nbytes=main_page_nbytes,
-        main_kv_page_nbytes=2 * main_page_nbytes,
+        main_kv_page_nbytes=main_kv_page_nbytes,
         compressed_page_nbytes=compressed_page_nbytes,
         raw_k_ring_offset_bytes=0,
         raw_logical_positions_offset_bytes=raw_logical_positions_offset_bytes,
@@ -263,7 +322,8 @@ class Caps:
     mrope_interleaved: bool = False
     rms_norm_eps: float = 1e-6
     dtype: torch.dtype = torch.bfloat16
-    kv_dtype: torch.dtype = torch.bfloat16
+    kv_dtype: torch.dtype | None = None
+    kv_format: str | None = None
     dcp_size: int = 1
     dcp_rank: int = 0
     cp_kv_cache_interleave_size: int = 1
@@ -332,8 +392,11 @@ class Caps:
             )
         if self.dtype != torch.bfloat16:
             raise TypeError("QSA query and selector-cache dtype must be torch.bfloat16")
-        if self.kv_dtype not in (torch.bfloat16, torch.float8_e4m3fn):
-            raise TypeError("QSA main KV cache dtype must be BF16 or FP8 E4M3FN")
+        resolved_kv_dtype, resolved_kv_format = _resolve_kv_spec(
+            self.kv_dtype, self.kv_format
+        )
+        object.__setattr__(self, "kv_dtype", resolved_kv_dtype)
+        object.__setattr__(self, "kv_format", resolved_kv_format)
         if int(self.index_kv_heads) != 1:
             raise ValueError("QSA requires exactly one index KV head")
         if int(self.q_heads) % int(self.kv_heads):
@@ -428,6 +491,7 @@ class Caps:
             max_speculative_tokens=int(self.max_speculative_tokens),
             dtype=self.dtype,
             kv_dtype=self.kv_dtype,
+            kv_format=self.kv_format,
         )
 
     @property
@@ -786,6 +850,8 @@ class Binding:
     draft_selection: DraftSelectionState | None = None
     _draft_work_positions: torch.Tensor | None = None
     _record_draft_enabled: bool = True
+    main_k_scales: torch.Tensor | None = None
+    main_v_scales: torch.Tensor | None = None
 
 
 @dataclass(frozen=True)
@@ -1060,7 +1126,14 @@ def _contiguous_strides(shape: tuple[int, ...]) -> tuple[int, ...]:
     return tuple(reversed(result))
 
 
+def _abi_operand_names(caps: Caps) -> tuple[str, ...]:
+    if caps.kv_format in _NVFP4_KV_FORMATS:
+        return (*_ABI_OPERANDS, "main_k_scales", "main_v_scales")
+    return _ABI_OPERANDS
+
+
 def _canonical_abi(caps: Caps) -> FrozenMapping:
+    req = caps.cache_requirements
     shapes = {
         "request_ids": (caps.max_q_rows,),
         "rope_positions": (caps.max_q_rows, caps.position_axes),
@@ -1068,15 +1141,11 @@ def _canonical_abi(caps: Caps) -> FrozenMapping:
         "raw_index_key": (caps.max_q_rows, caps.index_head_dim),
         "main_k_cache": (
             caps.num_main_cache_pages,
-            caps.main_page_size,
-            caps.kv_heads,
-            caps.head_dim,
+            *req.main_k_page_shape,
         ),
         "main_v_cache": (
             caps.num_main_cache_pages,
-            caps.main_page_size,
-            caps.kv_heads,
-            caps.head_dim,
+            *req.main_v_page_shape,
         ),
         "main_block_table": (caps.max_batch, caps.main_table_width),
         "compressed_k_cache": (
@@ -1123,6 +1192,20 @@ def _canonical_abi(caps: Caps) -> FrozenMapping:
         "rope_cos": torch.float32,
         "rope_sin": torch.float32,
     }
+    if caps.kv_format in _NVFP4_KV_FORMATS:
+        assert req.main_k_scale_page_shape is not None
+        assert req.main_v_scale_page_shape is not None
+        shapes["main_k_scales"] = (
+            caps.num_main_cache_pages,
+            *req.main_k_scale_page_shape,
+        )
+        shapes["main_v_scales"] = (
+            caps.num_main_cache_pages,
+            *req.main_v_scale_page_shape,
+        )
+        dtypes["main_k_scales"] = torch.uint8
+        dtypes["main_v_scales"] = torch.uint8
+    operand_names = _abi_operand_names(caps)
     return FrozenMapping(
         {
             name: FrozenMapping(
@@ -1131,7 +1214,7 @@ def _canonical_abi(caps: Caps) -> FrozenMapping:
                     "strides": _contiguous_strides(shapes[name]),
                 }
             )
-            for name in _ABI_OPERANDS
+            for name in operand_names
         }
     )
 
@@ -1144,11 +1227,12 @@ def invocation_from_descriptors(
     """Normalize immutable QSA native-ABI metadata without tensor allocation."""
     if not isinstance(caps, Caps):
         raise TypeError("caps must be qsa.Caps")
-    if set(operands) != set(_ABI_OPERANDS):
+    operand_names = _abi_operand_names(caps)
+    if set(operands) != set(operand_names):
         raise ValueError("QSA invocation requires every native ABI operand")
     canonical = _canonical_abi(caps)
     normalized = {}
-    for name in _ABI_OPERANDS:
+    for name in operand_names:
         descriptor = FrozenMapping(operands[name])
         if set(descriptor) != {"dtype", "strides"}:
             raise ValueError(f"QSA {name} ABI descriptor requires dtype and strides")
@@ -1166,12 +1250,13 @@ def invocation_from_descriptors(
 
 def invocation_from_tensors(caps: Caps, **operands: torch.Tensor) -> FrozenMapping:
     """Capture the exact static native ABI from caller-owned QSA tensors."""
-    if set(operands) != set(_ABI_OPERANDS):
+    operand_names = _abi_operand_names(caps)
+    if set(operands) != set(operand_names):
         raise ValueError("QSA invocation requires every native ABI operand")
     if any(not isinstance(tensor, torch.Tensor) for tensor in operands.values()):
         raise TypeError("QSA ABI operands must be tensors")
     return invocation_from_descriptors(
-        caps, operands={name: _descriptor(operands[name]) for name in _ABI_OPERANDS}
+        caps, operands={name: _descriptor(operands[name]) for name in operand_names}
     )
 
 
@@ -1198,9 +1283,10 @@ def _require_runtime_abi(
     main_block_table: torch.Tensor,
     compressed_k_cache: torch.Tensor,
     compressed_block_table: torch.Tensor,
+    main_k_scales: torch.Tensor | None = None,
+    main_v_scales: torch.Tensor | None = None,
     **binding_operands: torch.Tensor,
 ) -> None:
-    del caps
     operands = dict(
         request_ids=request_ids,
         rope_positions=rope_positions,
@@ -1213,6 +1299,17 @@ def _require_runtime_abi(
         compressed_block_table=compressed_block_table,
         **binding_operands,
     )
+    if caps.kv_format in _NVFP4_KV_FORMATS:
+        if main_k_scales is None or main_v_scales is None:
+            raise ValueError(
+                "NVFP4 QSA runtime ABI requires main_k_scales and main_v_scales"
+            )
+        operands["main_k_scales"] = main_k_scales
+        operands["main_v_scales"] = main_v_scales
+    elif main_k_scales is not None or main_v_scales is not None:
+        raise ValueError(
+            "main_k_scales/main_v_scales are only valid for NVFP4 QSA plans"
+        )
     expected_operands = expected["operands"]
     if len(operands) != len(expected_operands):
         raise ValueError("QSA runtime ABI is missing declared operands")
@@ -1242,7 +1339,7 @@ def _query_from_caps(caps: Caps, invocation: FrozenMapping) -> QsaQuery:
     abi = _abi_from_invocation(caps, invocation)
     return QsaQuery(
         q_dtype=str(caps.dtype).removeprefix("torch."),
-        kv_dtype=str(caps.kv_dtype).removeprefix("torch."),
+        kv_dtype=caps.kv_format,
         q_heads=caps.q_heads,
         kv_heads=caps.kv_heads,
         head_dim=caps.head_dim,
@@ -1333,7 +1430,11 @@ def _caps_from_query(query: QsaQuery, *, ordinal: int) -> Caps:
         mrope_interleaved=query.mrope_interleaved,
         rms_norm_eps=query.rms_norm_eps,
         dtype=getattr(torch, query.q_dtype),
-        kv_dtype=getattr(torch, query.kv_dtype),
+        **(
+            {"kv_format": query.kv_dtype}
+            if query.kv_dtype in _NVFP4_KV_FORMATS
+            else {"kv_dtype": getattr(torch, query.kv_dtype)}
+        ),
         dcp_size=query.dcp_size,
         dcp_rank=query.dcp_rank,
         cp_kv_cache_interleave_size=query.cp_kv_cache_interleave_size,
@@ -1398,18 +1499,32 @@ def compile_qsa(
                 device=compile_device,
             )
 
+        req = caps.cache_requirements
         scratch = empty(state.scratch_specs()[0].shape, torch.uint8)
         main_k = empty(
             (
                 caps.num_main_cache_pages,
-                caps.main_page_size,
-                caps.kv_heads,
-                caps.head_dim,
+                *req.main_k_page_shape,
             ),
             caps.kv_dtype,
             "main_k_cache",
         )
         main_v = empty(tuple(main_k.shape), caps.kv_dtype, "main_v_cache")
+        if caps.kv_format in _NVFP4_KV_FORMATS:
+            assert req.main_k_scale_page_shape is not None
+            main_k_scales = empty(
+                (caps.num_main_cache_pages, *req.main_k_scale_page_shape),
+                getattr(torch, abi["main_k_scales"]["dtype"]),
+                "main_k_scales",
+            )
+            main_v_scales = empty(
+                tuple(main_k_scales.shape),
+                getattr(torch, abi["main_v_scales"]["dtype"]),
+                "main_v_scales",
+            )
+        else:
+            main_k_scales = None
+            main_v_scales = None
         main_table = empty(
             (caps.max_batch, caps.main_table_width),
             torch.int32,
@@ -1508,6 +1623,8 @@ def compile_qsa(
             selected_positions=selected[:rows],
             direct_kv_warps=config.sparse_gqa_direct_kv_warps,
             return_lse=caps.dcp_size > 1,
+            key_scales=main_k_scales,
+            value_scales=main_v_scales,
         )
         if caps.max_speculative_tokens:
             draft_selected = empty(
@@ -1522,6 +1639,8 @@ def compile_qsa(
                 selected_positions=draft_selected,
                 direct_kv_warps=config.sparse_gqa_direct_kv_warps,
                 return_lse=caps.dcp_size > 1,
+                key_scales=main_k_scales,
+                value_scales=main_v_scales,
             )
         else:
             sparse_draft = sparse
@@ -1593,6 +1712,8 @@ def compile_qsa(
                 cp_kv_cache_interleave_size=caps.cp_kv_cache_interleave_size,
                 attention_splits=caps.attention_splits,
                 programs=SimpleNamespace(support=support, sparse=sparse),
+                main_k_scales=main_k_scales,
+                main_v_scales=main_v_scales,
             )
         if not support:
             raise RuntimeError("QSA support compilation produced no native programs")
@@ -1965,6 +2086,8 @@ def _bind_materialized(
     main_v_cache: torch.Tensor,
     k_descale: torch.Tensor | None = None,
     v_descale: torch.Tensor | None = None,
+    main_k_scales: torch.Tensor | None = None,
+    main_v_scales: torch.Tensor | None = None,
     main_block_table: torch.Tensor,
     compressed_k_cache: torch.Tensor,
     compressed_block_table: torch.Tensor,
@@ -1990,14 +2113,12 @@ def _bind_materialized(
         state.scratch_specs(),
         owner="qsa",
     )
-    if main_k_cache.ndim != 4 or tuple(main_k_cache.shape[1:]) != (
-        int(caps.main_page_size),
-        int(caps.kv_heads),
-        int(caps.head_dim),
-    ):
+    req = caps.cache_requirements
+    nvfp4_kv = caps.kv_format in _NVFP4_KV_FORMATS
+    if main_k_cache.ndim != 4 or tuple(main_k_cache.shape[1:]) != req.main_k_page_shape:
         raise ValueError(
             "main_k_cache must have shape "
-            f"[pages, {caps.main_page_size}, {caps.kv_heads}, {caps.head_dim}]"
+            f"[pages, {', '.join(map(str, req.main_k_page_shape))}]"
         )
     if not 0 < int(main_k_cache.shape[0]) <= int(caps.num_main_cache_pages):
         raise ValueError("main_k_cache page count exceeds planned capacity")
@@ -2016,21 +2137,63 @@ def _bind_materialized(
         dtype=caps.kv_dtype,
         unit_inner_stride=True,
     )
-    fp8_kv = caps.kv_dtype == torch.float8_e4m3fn
-    if fp8_kv and (k_descale is None or v_descale is None):
-        raise ValueError("FP8 QSA main caches require k_descale and v_descale")
-    for descale, name in ((k_descale, "k_descale"), (v_descale, "v_descale")):
-        if descale is None:
-            continue
-        _check_tensor(
-            descale,
-            name=name,
-            device=caps.device,
-            dtype=torch.float32,
-            contiguous=True,
+    if nvfp4_kv:
+        if k_descale is not None or v_descale is not None:
+            raise ValueError(
+                f"{caps.kv_format} QSA main caches use main_k_scales/main_v_scales, "
+                "not per-tensor k_descale/v_descale"
+            )
+        if main_k_scales is None or main_v_scales is None:
+            raise ValueError(
+                f"{caps.kv_format} QSA main caches require main_k_scales and main_v_scales"
+            )
+        if not (
+            _is_nvfp4_aligned_cache(main_k_cache)
+            and _is_nvfp4_aligned_cache(main_v_cache)
+        ):
+            raise ValueError(
+                "NVFP4 main_k_cache and main_v_cache addresses and outer strides "
+                "must be 8-byte aligned"
+            )
+        assert req.main_k_scale_page_shape is not None
+        expected_scale_shape = (
+            int(main_k_cache.shape[0]),
+            *req.main_k_scale_page_shape,
         )
-        if descale.numel() != 1:
-            raise ValueError(f"{name} must contain exactly one per-layer scale")
+        for scales, name in (
+            (main_k_scales, "main_k_scales"),
+            (main_v_scales, "main_v_scales"),
+        ):
+            _check_tensor(
+                scales,
+                name=name,
+                device=caps.device,
+                shape=expected_scale_shape,
+                dtype=(torch.uint8, torch.float8_e4m3fn),
+                unit_inner_stride=True,
+            )
+            if not _is_page_token_head_layout(scales):
+                raise ValueError(f"{name} must have non-overlapping rows")
+    else:
+        if main_k_scales is not None or main_v_scales is not None:
+            raise ValueError(
+                "main_k_scales/main_v_scales are only valid for NVFP4 QSA plans"
+            )
+        fp8_kv = caps.kv_dtype == torch.float8_e4m3fn
+        if fp8_kv and (k_descale is None or v_descale is None):
+            raise ValueError("FP8 QSA main caches require k_descale and v_descale")
+        for descale, name in ((k_descale, "k_descale"), (v_descale, "v_descale")):
+            if descale is None:
+                continue
+            _check_tensor(
+                descale,
+                name=name,
+                device=caps.device,
+                dtype=torch.float32,
+                contiguous=True,
+            )
+            if descale.numel() != 1:
+                raise ValueError(f"{name} must contain exactly one per-layer scale")
     if main_block_table.ndim != 2 or tuple(main_block_table.shape) != (
         int(caps.max_batch),
         int(caps.main_table_width),
@@ -2205,6 +2368,8 @@ def _bind_materialized(
                 ("main_v_cache", main_v_cache),
                 ("k_descale", k_descale),
                 ("v_descale", v_descale),
+                ("main_k_scales", main_k_scales),
+                ("main_v_scales", main_v_scales),
                 ("main_block_table", main_block_table),
                 ("compressed_block_table", compressed_block_table),
                 ("raw_state_slot_ids", raw_state_slot_ids),
@@ -2344,6 +2509,8 @@ def _bind_materialized(
                     ("main_v_cache", main_v_cache),
                     ("k_descale", k_descale),
                     ("v_descale", v_descale),
+                    ("main_k_scales", main_k_scales),
+                    ("main_v_scales", main_v_scales),
                     ("main_block_table", main_block_table),
                     ("compressed_k_cache", compressed_k_cache),
                     ("compressed_block_table", compressed_block_table),
@@ -2399,6 +2566,8 @@ def _bind_materialized(
         main_v_cache=main_v_cache,
         k_descale=k_descale,
         v_descale=v_descale,
+        main_k_scales=main_k_scales,
+        main_v_scales=main_v_scales,
         main_block_table=main_block_table,
         compressed_k_cache=compressed_k_cache,
         compressed_block_table=compressed_block_table,
@@ -2504,6 +2673,8 @@ def _qsa_decode_impl(
     programs: QsaPrograms | None = None,
     cache_only: bool = False,
     groups_only: bool = False,
+    main_k_scales: torch.Tensor | None = None,
+    main_v_scales: torch.Tensor | None = None,
 ) -> None:
     """Launch selector state updates, optionally followed by sparse attention."""
     if groups_only and query is not None:
@@ -2949,6 +3120,8 @@ def _qsa_decode_impl(
                 splits=splits,
                 direct_kv_warps=int(sparse_gqa_direct_kv_warps),
                 _prepared=None if programs is None else programs.sparse,
+                key_scales=main_k_scales,
+                value_scales=main_v_scales,
             )
 
 
@@ -3030,6 +3203,8 @@ def _qsa_decode_op(
     selection_only: bool,
     cache_only: bool = False,
     groups_only: bool = False,
+    main_k_scales: torch.Tensor | None = None,
+    main_v_scales: torch.Tensor | None = None,
 ) -> None:
     state = require_prepared(
         plan_from_handle(plan_handle), "attention.qsa", query.device
@@ -3050,6 +3225,8 @@ def _qsa_decode_op(
         main_block_table=main_block_table,
         compressed_k_cache=compressed_k_cache,
         compressed_block_table=compressed_block_table,
+        main_k_scales=main_k_scales,
+        main_v_scales=main_v_scales,
         raw_k_ring=raw_k_ring,
         raw_logical_positions=raw_logical_positions,
         raw_rope_positions=raw_rope_positions,
@@ -3149,6 +3326,8 @@ def _qsa_decode_op(
         programs=state.programs,
         cache_only=cache_only,
         groups_only=groups_only,
+        main_k_scales=main_k_scales,
+        main_v_scales=main_v_scales,
     )
 
 
@@ -3215,6 +3394,8 @@ def _qsa_decode_fake(
     selection_only: bool,
     cache_only: bool = False,
     groups_only: bool = False,
+    main_k_scales: torch.Tensor | None = None,
+    main_v_scales: torch.Tensor | None = None,
 ) -> None:
     return None
 
@@ -3347,6 +3528,8 @@ def _qsa_decode_shared_op(
     selection_only: bool,
     cache_only: bool = False,
     groups_only: bool = False,
+    main_k_scales: torch.Tensor | None = None,
+    main_v_scales: torch.Tensor | None = None,
 ) -> None:
     state = require_prepared(
         plan_from_handle(plan_handle), "attention.qsa", query.device
@@ -3399,6 +3582,8 @@ def _qsa_decode_shared_op(
         main_block_table=main_block_table,
         compressed_k_cache=compressed_raw_pool,
         compressed_block_table=compressed_block_table,
+        main_k_scales=main_k_scales,
+        main_v_scales=main_v_scales,
         raw_k_ring=raw_k_ring,
         raw_logical_positions=raw_logical_positions,
         raw_rope_positions=raw_rope_positions,
@@ -3474,6 +3659,8 @@ def _qsa_decode_shared_op(
         programs=state.programs,
         cache_only=cache_only,
         groups_only=groups_only,
+        main_k_scales=main_k_scales,
+        main_v_scales=main_v_scales,
     )
 
 
@@ -3538,6 +3725,8 @@ def _qsa_decode_shared_fake(
     selection_only: bool,
     cache_only: bool = False,
     groups_only: bool = False,
+    main_k_scales: torch.Tensor | None = None,
+    main_v_scales: torch.Tensor | None = None,
 ) -> None:
     return None
 
@@ -3668,6 +3857,8 @@ def _run(
             main_block_table=binding.main_block_table,
             compressed_k_cache=binding.compressed_k_cache,
             compressed_block_table=binding.compressed_block_table,
+            main_k_scales=binding.main_k_scales,
+            main_v_scales=binding.main_v_scales,
             raw_k_ring=binding.raw_k_ring,
             raw_logical_positions=binding.raw_logical_positions,
             raw_rope_positions=binding.raw_rope_positions,
@@ -3761,6 +3952,8 @@ def _run(
             programs=programs,
             cache_only=cache_only,
             groups_only=groups_only,
+            main_k_scales=binding.main_k_scales,
+            main_v_scales=binding.main_v_scales,
         )
         return binding.output[:rows]
 
@@ -3827,6 +4020,8 @@ def _run(
             selection_only,
             cache_only,
             groups_only,
+            binding.main_k_scales,
+            binding.main_v_scales,
         )
         return binding.output[:rows]
     _qsa_decode_op(
@@ -3891,6 +4086,8 @@ def _run(
         selection_only,
         cache_only,
         groups_only,
+        binding.main_k_scales,
+        binding.main_v_scales,
     )
     return binding.output[:rows]
 
@@ -4371,6 +4568,8 @@ def _qsa_attention_op(
     draft_positions_offset: int,
     draft_width: int,
     draft_capacity: int,
+    main_k_scales: torch.Tensor | None = None,
+    main_v_scales: torch.Tensor | None = None,
 ) -> None:
     state = require_prepared(
         plan_from_handle(plan_handle), "attention.qsa", query.device
@@ -4460,6 +4659,8 @@ def _qsa_attention_op(
             _prepared=(
                 state.programs.sparse_draft if draft_reuse else state.programs.sparse
             ),
+            key_scales=main_k_scales,
+            value_scales=main_v_scales,
         )
 
 
@@ -4486,6 +4687,8 @@ def _qsa_attention_fake(
     draft_positions_offset: int,
     draft_width: int,
     draft_capacity: int,
+    main_k_scales: torch.Tensor | None = None,
+    main_v_scales: torch.Tensor | None = None,
 ) -> None:
     return None
 
@@ -4544,6 +4747,8 @@ def _run_attention(
         layout.draft_positions_offset_bytes if reuse else -1,
         caps.selection_width + caps.max_speculative_tokens,
         caps.max_batch,
+        binding.main_k_scales,
+        binding.main_v_scales,
     )
     return binding.output[:rows]
 

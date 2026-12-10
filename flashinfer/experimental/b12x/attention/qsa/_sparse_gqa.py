@@ -1,7 +1,7 @@
 """Indexed sparse paged causal GQA for Qwen3.8 Flash Next.
 
-This private stage reads BF16 or globally scaled FP8 E4M3 main-cache K/V at
-caller-selected logical token positions. It never writes either cache. Small
+This private stage reads BF16, globally scaled FP8 E4M3, or block-16 NVFP4
+main-cache K/V at caller-selected logical token positions. It never writes either cache. Small
 batches use split CuTe kernels to expose enough parallel work. Large prefill
 batches use the direct selected-position entry of the paged CuTe engine. Every
 unsupported geometry, layout, or device fails closed.
@@ -21,6 +21,7 @@ from b12x._lib.compile_plan import (
 
 from ._sparse_gqa_cute_config import (
     split_row_limit,
+    _is_nvfp4_aligned_cache,
     _is_page_token_head_layout,
     is_candidate as _cute_is_candidate,
     is_qwen_geometry as _is_qwen_geometry,
@@ -51,6 +52,8 @@ def _validate_launch(
     block_n: int,
     splits: int,
     output_gate: torch.Tensor | None = None,
+    key_scales: torch.Tensor | None = None,
+    value_scales: torch.Tensor | None = None,
 ) -> tuple[int, int, int]:
     if not query.is_cuda:
         raise ValueError("QSA sparse GQA requires CUDA tensors")
@@ -69,32 +72,81 @@ def _validate_launch(
         raise ValueError("head_dim must be 192 or 256")
     _require_unit_inner_stride(query, "query")
 
+    kv_is_nvfp4 = (
+        key_scales is not None
+        or value_scales is not None
+        or key_cache.dtype == torch.uint8
+    )
     if key_cache.ndim != 4:
         raise ValueError("key_cache must have shape [pages, page, kv_heads, dim]")
     pages, page_size, kv_heads, cache_dim = map(int, key_cache.shape)
     if pages <= 0 or page_size <= 0 or kv_heads <= 0:
         raise ValueError("key_cache dimensions must be positive")
-    if cache_dim != head_dim:
-        raise ValueError("key_cache head dimension must match query")
     if q_heads % kv_heads:
         raise ValueError("q_heads must be divisible by kv_heads")
-    if key_cache.dtype not in (torch.bfloat16, torch.float8_e4m3fn):
-        raise TypeError("key_cache must be BF16 or FP8 E4M3FN")
-    if value_cache.shape != key_cache.shape or value_cache.dtype != key_cache.dtype:
-        raise ValueError("value_cache must match the key_cache shape and dtype")
-    _require_unit_inner_stride(key_cache, "key_cache")
-    _require_unit_inner_stride(value_cache, "value_cache")
-    if key_cache.dtype == torch.float8_e4m3fn:
-        if k_descale is None or v_descale is None:
-            raise ValueError("FP8 QSA caches require k_descale and v_descale")
-        for descale, name in ((k_descale, "k_descale"), (v_descale, "v_descale")):
-            if (
-                descale.device != device
-                or descale.dtype != torch.float32
-                or descale.numel() != 1
-                or not descale.is_contiguous()
-            ):
-                raise ValueError(f"{name} must be one contiguous CUDA float32 value")
+    if kv_is_nvfp4:
+        if key_scales is None or value_scales is None:
+            raise ValueError("NVFP4 QSA caches require key_scales and value_scales")
+        if k_descale is not None or v_descale is not None:
+            raise ValueError(
+                "NVFP4 QSA caches use block key_scales/value_scales, not per-tensor k_descale/v_descale"
+            )
+        if key_cache.dtype != torch.uint8:
+            raise TypeError("NVFP4 key_cache must be torch.uint8")
+        if cache_dim != head_dim // 2:
+            raise ValueError(
+                f"NVFP4 key_cache head dimension must be {head_dim // 2}, got {cache_dim}"
+            )
+        if value_cache.shape != key_cache.shape or value_cache.dtype != torch.uint8:
+            raise ValueError("value_cache must match the key_cache shape and dtype")
+        _require_unit_inner_stride(key_cache, "key_cache")
+        _require_unit_inner_stride(value_cache, "value_cache")
+        if not (
+            _is_nvfp4_aligned_cache(key_cache) and _is_nvfp4_aligned_cache(value_cache)
+        ):
+            raise ValueError(
+                "NVFP4 key_cache and value_cache addresses and outer strides must be 8-byte aligned"
+            )
+        expected_scale_shape = (pages, page_size, kv_heads, head_dim // 16)
+        for scales, name in (
+            (key_scales, "key_scales"),
+            (value_scales, "value_scales"),
+        ):
+            if scales.device != device:
+                raise ValueError(f"{name} must be on the query device")
+            if scales.dtype not in (torch.uint8, torch.float8_e4m3fn):
+                raise TypeError(
+                    f"{name} must be torch.uint8 or torch.float8_e4m3fn, got {scales.dtype}"
+                )
+            if tuple(scales.shape) != expected_scale_shape:
+                raise ValueError(
+                    f"{name} must have shape {expected_scale_shape}, got {tuple(scales.shape)}"
+                )
+            _require_unit_inner_stride(scales, name)
+            if not _is_page_token_head_layout(scales):
+                raise ValueError(f"{name} must have non-overlapping rows")
+    else:
+        if cache_dim != head_dim:
+            raise ValueError("key_cache head dimension must match query")
+        if key_cache.dtype not in (torch.bfloat16, torch.float8_e4m3fn):
+            raise TypeError("key_cache must be BF16, FP8 E4M3FN, or NVFP4 uint8")
+        if value_cache.shape != key_cache.shape or value_cache.dtype != key_cache.dtype:
+            raise ValueError("value_cache must match the key_cache shape and dtype")
+        _require_unit_inner_stride(key_cache, "key_cache")
+        _require_unit_inner_stride(value_cache, "value_cache")
+        if key_cache.dtype == torch.float8_e4m3fn:
+            if k_descale is None or v_descale is None:
+                raise ValueError("FP8 QSA caches require k_descale and v_descale")
+            for descale, name in ((k_descale, "k_descale"), (v_descale, "v_descale")):
+                if (
+                    descale.device != device
+                    or descale.dtype != torch.float32
+                    or descale.numel() != 1
+                    or not descale.is_contiguous()
+                ):
+                    raise ValueError(
+                        f"{name} must be one contiguous CUDA float32 value"
+                    )
 
     tensors = (
         block_table,
@@ -222,6 +274,8 @@ def compile_sparse_paged_gqa(
     direct_kv_warps: int,
     return_lse: bool = False,
     output_gate: torch.Tensor | None = None,
+    key_scales: torch.Tensor | None = None,
+    value_scales: torch.Tensor | None = None,
 ) -> dict[str, object]:
     """Compile both legal QSA sparse-GQA ABIs and retain their raw carriers."""
     from ..paged._selected_forward import _compile, launch_sparse_gqa_merge
@@ -241,6 +295,8 @@ def compile_sparse_paged_gqa(
             selection_groups=int(selected_positions.shape[1])
             if selected_positions.ndim == 3
             else 1,
+            key_scales=key_scales,
+            value_scales=value_scales,
         )
     # Split merge is a distinct CuTe ABI; compile-only returns its carrier.
     partial_output = torch.empty(
@@ -296,6 +352,8 @@ def launch_sparse_paged_gqa(
     splits: int,
     direct_kv_warps: int = 2,
     _prepared: dict[str, object] | None = None,
+    key_scales: torch.Tensor | None = None,
+    value_scales: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Launch the allocation-free CuTe Qwen sparse GQA into ``output``."""
     if compile_only_launches_enabled():
@@ -315,6 +373,8 @@ def launch_sparse_paged_gqa(
             selection_groups=int(selected_positions.shape[1])
             if selected_positions.ndim == 3
             else 1,
+            key_scales=key_scales,
+            value_scales=value_scales,
         )
         for program in program_keys(raw):
             record_program(program)
@@ -347,6 +407,8 @@ def launch_sparse_paged_gqa(
         softmax_scale=softmax_scale,
         block_n=block_n,
         splits=splits,
+        key_scales=key_scales,
+        value_scales=value_scales,
     )
     if not _is_qwen_geometry(
         q_heads=int(query.shape[1]),
@@ -370,6 +432,7 @@ def launch_sparse_paged_gqa(
             Float32,
             Int32,
             Int64,
+            Uint8,
             _fake_pointer,
             _pointer,
             current_cuda_stream,
@@ -379,19 +442,34 @@ def launch_sparse_paged_gqa(
         direct = rows > split_row_limit(int(key_cache.shape[2]))
         raw = _prepared["direct" if direct else "split"]
         request_id_type = Int32 if request_ids.dtype == torch.int32 else Int64
-        kv_type = Float8E4M3FN if key_cache.dtype == torch.float8_e4m3fn else BFloat16
+        kv_is_nvfp4 = key_scales is not None
+        if kv_is_nvfp4:
+            assert value_scales is not None
+            kv_type = Uint8
+            k_scale_ptr = _pointer(key_scales, Uint8)
+            v_scale_ptr = _pointer(value_scales, Uint8)
+        else:
+            kv_type = (
+                Float8E4M3FN if key_cache.dtype == torch.float8_e4m3fn else BFloat16
+            )
+            k_scale_ptr = (
+                _pointer(k_descale, Float32)
+                if k_descale is not None
+                else _fake_pointer(Float32)
+            )
+            v_scale_ptr = (
+                _pointer(v_descale, Float32)
+                if v_descale is not None
+                else _fake_pointer(Float32)
+            )
         run_compiled(
             raw,
             (
                 _pointer(query, BFloat16),
                 _pointer(key_cache, kv_type),
                 _pointer(value_cache, kv_type),
-                _pointer(k_descale, Float32)
-                if k_descale is not None
-                else _fake_pointer(Float32),
-                _pointer(v_descale, Float32)
-                if v_descale is not None
-                else _fake_pointer(Float32),
+                k_scale_ptr,
+                v_scale_ptr,
                 _pointer(block_table, Int32),
                 _pointer(request_ids, request_id_type),
                 _pointer(selected_positions, Int32),
@@ -462,6 +540,8 @@ def launch_sparse_paged_gqa(
             output_gate=output_gate,
             softmax_scale=softmax_scale,
             kv_warps=int(direct_kv_warps),
+            key_scales=key_scales,
+            value_scales=value_scales,
         )
         return output[:rows]
     assert partial_output is not None and partial_lse is not None
@@ -477,6 +557,8 @@ def launch_sparse_paged_gqa(
         partial_lse=partial_lse,
         block_n=block_n,
         splits=splits,
+        key_scales=key_scales,
+        value_scales=value_scales,
     ):
         raise RuntimeError(
             "Qwen sparse GQA requires its CuTe layout and capacity contract"
@@ -501,6 +583,8 @@ def launch_sparse_paged_gqa(
         partial_lse=partial_lse,
         softmax_scale=softmax_scale,
         splits=splits,
+        key_scales=key_scales,
+        value_scales=value_scales,
     )
     launch_sparse_gqa_merge(
         partial_output=partial_output,

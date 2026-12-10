@@ -77,7 +77,7 @@ class PreparedPagedKVWrite:
     ):
         q = self.query
         fp8 = q.kv_dtype == "float8_e4m3fn"
-        nvfp4 = q.kv_dtype == "nvfp4_4o6k"
+        nvfp4 = q.kv_dtype in ("nvfp4_4o6k", "nvfp4_4o6kv")
         tensors = dict(
             key=key,
             value=value,
@@ -107,10 +107,12 @@ class PreparedPagedKVWrite:
         if nvfp4:
             if k_scale is not None or v_scale is not None:
                 raise ValueError(
-                    "nvfp4_4o6k KV writes use k_scales/v_scales, not per-tensor k_scale/v_scale"
+                    f"{q.kv_dtype} KV writes use k_scales/v_scales, not per-tensor k_scale/v_scale"
                 )
             if k_scales is None or v_scales is None:
-                raise ValueError("nvfp4_4o6k KV writes require k_scales and v_scales")
+                raise ValueError(
+                    f"{q.kv_dtype} KV writes require k_scales and v_scales"
+                )
             for name, cache, dim in (
                 ("k_cache", k_cache, q.head_dim_k // 2),
                 ("v_cache", v_cache, q.head_dim_v // 2),
@@ -118,7 +120,9 @@ class PreparedPagedKVWrite:
                 if tuple(cache.shape[1:]) != (q.page_size, q.num_kv_heads, dim):
                     raise ValueError(f"{name} geometry differs from preparation")
                 if cache.dtype != torch.uint8:
-                    raise ValueError(f"{name} dtype must be torch.uint8 for nvfp4_4o6k")
+                    raise ValueError(
+                        f"{name} dtype must be torch.uint8 for {q.kv_dtype}"
+                    )
             for name, scale, dim in (
                 ("k_scales", k_scales, q.head_dim_k // 16),
                 ("v_scales", v_scales, q.head_dim_v // 16),
@@ -143,9 +147,7 @@ class PreparedPagedKVWrite:
                 raise ValueError("K/V caches and scales must have the same page count")
         else:
             if k_scales is not None or v_scales is not None:
-                raise ValueError(
-                    "k_scales/v_scales are only valid for nvfp4_4o6k KV writes"
-                )
+                raise ValueError("k_scales/v_scales are only valid for NVFP4 KV writes")
             allowed = (torch.float8_e4m3fn, torch.uint8) if fp8 else (torch.bfloat16,)
             for name, cache, dim in (
                 ("k_cache", k_cache, q.head_dim_k),
@@ -181,7 +183,9 @@ class PreparedPagedKVWrite:
                         "BF16 cache write requires one float32 placeholder"
                     )
                 unused = unused.reshape(1)
-                _check_layout("dummy_scale", unused, device=self.device, rank=1, align=4)
+                _check_layout(
+                    "dummy_scale", unused, device=self.device, rank=1, align=4
+                )
                 tensors["k_scale"] = tensors["v_scale"] = unused
         if not tokens:
             return
@@ -229,8 +233,9 @@ def make_plan(caps, *, invocation=None, override=None):
         program = compile_writer(TUNING.encode_query(query), detected.ordinal)
         load_programs(program)
         device = torch.device("cuda", detected.ordinal)
-        needs_dummy = (
-            not query.caller_owned_placeholders and query.kv_dtype != "nvfp4_4o6k"
+        needs_dummy = not query.caller_owned_placeholders and query.kv_dtype not in (
+            "nvfp4_4o6k",
+            "nvfp4_4o6kv",
         )
         return attach_programs(
             PreparedPagedKVWrite(

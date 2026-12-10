@@ -2,7 +2,7 @@
 
 Declare ``plan(Caps(...))``, admit it through ``PreparationSession``, then call
 ``run(plan, key=..., value=..., k_cache=..., v_cache=..., slot_mapping=...)``
-(plus ``k_scales``/``v_scales`` for ``kv_dtype="nvfp4_4o6k"``).
+(plus ``k_scales``/``v_scales`` for ``kv_dtype`` in ``("nvfp4_4o6k", "nvfp4_4o6kv")``).
 The caller owns the cache and graph-stable source and slot-mapping buffers.
 """
 
@@ -23,7 +23,7 @@ META = OpMeta(
         "is_supported",
         "clear_caches",
     ),
-    dtypes=("bf16", "fp8_e4m3", "nvfp4_4o6k"),
+    dtypes=("bf16", "fp8_e4m3", "nvfp4_4o6k", "nvfp4_4o6kv"),
     provenance=Provenance(
         repo="https://github.com/flashinfer-ai/flashinfer",
         commit="98fb87a461183f98",

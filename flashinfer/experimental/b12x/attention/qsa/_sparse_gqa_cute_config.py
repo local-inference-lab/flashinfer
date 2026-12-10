@@ -61,6 +61,15 @@ def is_qwen_geometry(
     )
 
 
+def _is_nvfp4_aligned_cache(tensor: torch.Tensor) -> bool:
+    if tensor.numel() and tensor.data_ptr() % 8 != 0:
+        return False
+    return all(
+        size <= 1 or (stride * tensor.element_size()) % 8 == 0
+        for size, stride in zip(tensor.shape[:-1], tensor.stride()[:-1], strict=True)
+    )
+
+
 def is_candidate(
     *,
     query: torch.Tensor,
@@ -74,8 +83,13 @@ def is_candidate(
     partial_lse: torch.Tensor,
     block_n: int,
     splits: int,
+    key_scales: torch.Tensor | None = None,
+    value_scales: torch.Tensor | None = None,
 ) -> bool:
     """Validate the supported geometry without importing the CuTe kernel."""
+    kv_is_nvfp4 = key_scales is not None or value_scales is not None
+    if kv_is_nvfp4 and (key_scales is None or value_scales is None):
+        return False
     if (
         query.ndim != 3
         or key_cache.ndim != 4
@@ -90,6 +104,7 @@ def is_candidate(
         return False
     rows, q_heads, head_dim = map(int, query.shape)
     head_layout = (q_heads, int(key_cache.shape[2]))
+    expected_cache_dim = head_dim // 2 if kv_is_nvfp4 else head_dim
     if not (
         rows > 0
         and is_qwen_geometry(
@@ -101,16 +116,42 @@ def is_candidate(
             splits=splits,
         )
         and int(key_cache.shape[0]) > 0
-        and int(key_cache.shape[3]) == head_dim
+        and int(key_cache.shape[3]) == expected_cache_dim
         and int(selected_positions.shape[0]) >= rows
     ):
         return False
     if not query.is_cuda:
         return False
+    if kv_is_nvfp4:
+        assert key_scales is not None and value_scales is not None
+        expected_scale_shape = (
+            int(key_cache.shape[0]),
+            int(key_cache.shape[1]),
+            int(key_cache.shape[2]),
+            head_dim // 16,
+        )
+        if (
+            key_cache.dtype != torch.uint8
+            or value_cache.dtype != torch.uint8
+            or key_scales.device != query.device
+            or value_scales.device != query.device
+            or key_scales.dtype not in (torch.uint8, torch.float8_e4m3fn)
+            or value_scales.dtype not in (torch.uint8, torch.float8_e4m3fn)
+            or tuple(key_scales.shape) != expected_scale_shape
+            or tuple(value_scales.shape) != expected_scale_shape
+            or not _is_nvfp4_aligned_cache(key_cache)
+            or not _is_nvfp4_aligned_cache(value_cache)
+            or not _is_page_token_head_layout(key_scales)
+            or not _is_page_token_head_layout(value_scales)
+        ):
+            return False
+    elif (
+        key_cache.dtype not in (torch.bfloat16, torch.float8_e4m3fn)
+        or value_cache.dtype != key_cache.dtype
+    ):
+        return False
     if (
         query.dtype != torch.bfloat16
-        or key_cache.dtype not in (torch.bfloat16, torch.float8_e4m3fn)
-        or value_cache.dtype != key_cache.dtype
         or block_table.dtype != torch.int32
         or request_ids.dtype not in (torch.int32, torch.int64)
         or selected_positions.dtype != torch.int32
