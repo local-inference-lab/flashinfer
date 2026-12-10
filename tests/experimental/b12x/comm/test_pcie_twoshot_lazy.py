@@ -92,7 +92,7 @@ def _make_lazy_runtime(monkeypatch, *, world_size: int = 3, max_rows: int = 1310
     return runtime, layout, ipc, alloc_calls, close_calls
 
 
-def test_allreduce_factory_provisions_twoshot_lazily(monkeypatch):
+def test_allreduce_factory_provisions_twoshot_eagerly(monkeypatch):
     runtime = SimpleNamespace(rank=0, world_size=3, device=torch.device("cpu"))
     provisioned = []
     monkeypatch.setattr(dispatch.dist, "get_world_size", lambda group: 3)
@@ -118,7 +118,7 @@ def test_allreduce_factory_provisions_twoshot_lazily(monkeypatch):
         max_size=2 << 20,
     )
     assert len(provisioned) == 1
-    assert provisioned[0]["lazy"] is True
+    assert provisioned[0].get("lazy", False) is False
 
 
 def test_lazy_twoshot_queries_and_memory_match_eager(monkeypatch):
