@@ -211,6 +211,43 @@ def _p8_ld_shared_v4_f32(addr: Int32, *, loc=None, ip=None):
 
 
 @dsl_user_op
+def _p8_ld_global_bf16x4_to_f32x4(ptr: Int64, *, loc=None, ip=None):
+    """Coalesced 64-bit (`4 x BF16`) global load widened to `FP32`."""
+
+    result = llvm.inline_asm(
+        llvm.StructType.get_literal([T.f32(), T.f32(), T.f32(), T.f32()]),
+        [Int64(ptr).ir_value(loc=loc, ip=ip)],
+        """
+        {
+            .reg .b32 p0, p1;
+            .reg .b32 f0, f1, f2, f3;
+            ld.global.v2.b32 {p0, p1}, [$4];
+            shl.b32 f0, p0, 16;
+            and.b32 f1, p0, 0xffff0000;
+            shl.b32 f2, p1, 16;
+            and.b32 f3, p1, 0xffff0000;
+            mov.b32 $0, f0;
+            mov.b32 $1, f1;
+            mov.b32 $2, f2;
+            mov.b32 $3, f3;
+        }
+        """,
+        "=f,=f,=f,=f,l",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return (
+        cutlass.Float32(llvm.extractvalue(T.f32(), result, [0], loc=loc, ip=ip)),
+        cutlass.Float32(llvm.extractvalue(T.f32(), result, [1], loc=loc, ip=ip)),
+        cutlass.Float32(llvm.extractvalue(T.f32(), result, [2], loc=loc, ip=ip)),
+        cutlass.Float32(llvm.extractvalue(T.f32(), result, [3], loc=loc, ip=ip)),
+    )
+
+
+@dsl_user_op
 def _p8_st_global_v2_u32(ptr: Int64, u0: Uint32, u1: Uint32, *, loc=None, ip=None):
     """Coalesced 64-bit (`4 x BF16`) global store (`256 B` = 2 full cache lines per warp)."""
 

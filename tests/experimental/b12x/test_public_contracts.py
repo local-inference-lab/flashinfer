@@ -311,3 +311,43 @@ def test_paged_kv_write_check_layout_signature():
         paged_kv_write.check_layout(
             "sample", tensor, device=torch.device("cpu"), rank=3, align=16
         )
+
+
+def test_public_boundary_exports_persistent():
+    from b12x.moe import persistent
+
+    expected_persistent = (
+        "PERSISTENT_FFN_HIDDEN",
+        "PERSISTENT_FFN_MAX_ROWS",
+        "PERSISTENT_FFN_SUPPORTED_INTERS",
+        "resolve_regime_max_rows",
+        "compile_w4a8_persistent_ffn",
+        "launch_w4a8_persistent_ffn",
+        "persistent_ffn_workspace_nbytes",
+        "LAYER_HIDDEN",
+        "LAYER_MAX_ROWS",
+        "LAYER_ROPE_DIM",
+        "LAYER_SUPPORTED_INTERS",
+        "LAYER_SUPPORTED_OA",
+        "PUSH_V2_SUPPORTED_WORLD_SIZES",
+        "allocate_persistent_layer_inbox",
+        "compile_w4a8_persistent_layer",
+        "default_oa_for_intermediate",
+        "launch_w4a8_persistent_layer",
+        "pack_peer_ptrs_tensor",
+        "persistent_layer_inbox_nbytes",
+        "persistent_layer_workspace_nbytes",
+        "resolve_layer_max_rows",
+        "TRELLISMX_SUPPORTED_INTERS",
+        "TRELLISMX_SUPPORTED_OA",
+        "TRELLISMX_SUPPORTED_WORLD_SIZES",
+        "compile_trellismx_pre_ffn",
+        "compile_trellismx_post_ffn",
+        "default_trellismx_oa_for_intermediate",
+        "launch_trellismx_pre_ffn",
+        "launch_trellismx_post_ffn",
+        "trellismx_persistent_layer_workspace_nbytes",
+    )
+    assert set(expected_persistent) <= set(persistent.__all__)
+    for name in expected_persistent:
+        assert getattr(persistent, name) is not None, f"missing persistent.{name}"

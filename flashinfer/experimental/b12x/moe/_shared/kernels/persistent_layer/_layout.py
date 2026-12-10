@@ -1,0 +1,249 @@
+"""Workspace layout, regime selection, and constants for the full-tail persistent layer megakernel."""
+
+from __future__ import annotations
+
+from typing import Dict, Tuple
+
+from ._push_v2 import PUSH_V2_CHUNKS, PUSH_V2_HIDDEN, align_up
+
+# Architectural dimensions (DeepSeek 4.1 / DSpark)
+LAYER_HIDDEN = 5120
+LAYER_HIDDEN_K128 = LAYER_HIDDEN // 128  # 40
+LAYER_HIDDEN_K32 = LAYER_HIDDEN // 32  # 160
+LAYER_OAK = 4096  # 8 heads * 512 per grouped wo_a block
+LAYER_OAK_K128 = LAYER_OAK // 128  # 32
+LAYER_HDIM = 512
+LAYER_ROPE_DIM = 64
+LAYER_ROPE_HALF = 32
+LAYER_HC = 4
+LAYER_MIX = 24
+LAYER_MIX_STRIDE = 32  # padded to 32 floats for coalesced float4 loads
+LAYER_SINKHORN_ITERS = 20
+
+LAYER_SUPPORTED_INTERS = (576, 768, 1152)
+LAYER_SUPPORTED_OA = (
+    2048,
+    3072,
+    4096,
+    8192,
+)  # TP=4 (2048), TP=3 (3072), TP=2 (4096), TP=1 (8192)
+LAYER_SUPPORTED_MAX_ROWS = (8, 16, 96)
+LAYER_SUPPORTED_MODES = ("full_tail", "ffn_only")
+LAYER_MAX_ROWS = 96
+
+LAYER_THREADS = 256
+LAYER_WARPS = 8
+LAYER_FC2_OUT_TILES = LAYER_HIDDEN // 128  # 40
+LAYER_SH_GU_SPLIT_K = 4
+LAYER_INTER_SF_ROW_STRIDE = 128
+LAYER_WOA_UNEVEN_PARTS = 7  # (5, 5, 5, 5, 4, 4, 4) K128 stages = 32 stages
+LAYER_WOA_EVEN_PARTS = 8  # 8 * 4 K128 stages = 32 stages
+LAYER_MAX_WOB_KPARTS = 6
+
+# Control word indices inside the 32-word (128 B) control block.
+# Words 0..30 are cleared by the final CTA on kernel exit; word 31 (`epoch`) increments by +1.
+CTRL_WOA_CURSOR = 0
+CTRL_WOB_CURSOR = 1
+CTRL_OWNA_CURSOR = 2
+CTRL_OWNA_DONE = 3
+CTRL_OWNA_READY = 4
+CTRL_MIX_CURSOR = 5
+CTRL_RS_DONE = 6
+CTRL_RS_READY = 7
+CTRL_MIX_DONE = 8
+CTRL_MIX_READY = 9
+CTRL_XNORM_CURSOR = 10
+CTRL_XNORM_DONE = 11
+CTRL_P0_CURSOR = 12
+CTRL_PHASE0_ARRIVE = 13
+CTRL_PHASE0_READY = 14
+CTRL_ROUTER_CURSOR = 15
+CTRL_ROUTE_TGS_DONE = 16
+CTRL_ROUTE_READY = 17
+CTRL_NUM_GROUPS = 18
+CTRL_FC1_SPLIT_K = 19
+CTRL_TOTAL_FC1_TASKS = 20
+CTRL_SH_GU_CURSOR = 21
+CTRL_SH_GU_TILES_DONE = 22
+CTRL_SH_GU_READY = 23
+CTRL_SH_DN_CURSOR = 24
+CTRL_SH2_ALL_DONE = 25
+CTRL_FC1_CURSOR = 26
+CTRL_FC2_CURSOR = 27
+CTRL_XF_ALL_DONE = 28
+CTRL_PN_CURSOR = 29
+CTRL_CTA_DONE_COUNT = 30
+CTRL_EPOCH = 31
+CTRL_WORDS = 32
+
+
+def resolve_layer_max_rows(m_tokens: int) -> int:
+    """Select tiered regime max_rows bucket (8, 16, or 96) for M in 1..96."""
+    m = int(m_tokens)
+    if m <= 8:
+        return 8
+    if m <= 16:
+        return 16
+    if m <= LAYER_MAX_ROWS:
+        return 96
+    raise ValueError(f"m_tokens={m} exceeds LAYER_MAX_ROWS={LAYER_MAX_ROWS}")
+
+
+def default_oa_for_intermediate(intermediate: int) -> int:
+    """Return canonical attention-output projection dim OA for TP=2 (1152->4096), TP=3 (768->3072), or TP=4 (576->2048)."""
+    inter = int(intermediate)
+    if inter == 1152:
+        return 4096
+    if inter == 768:
+        return 3072
+    if inter == 576:
+        return 2048
+    raise ValueError(
+        f"intermediate must be in {LAYER_SUPPORTED_INTERS}, got {intermediate}"
+    )
+
+
+def persistent_layer_workspace_layout(
+    intermediate: int = 768,
+    max_rows: int = 96,
+    *,
+    oa: int | None = None,
+    full_tail: bool = True,
+) -> Dict[str, Tuple[int, int]]:
+    """Return 128-byte aligned byte offsets and sizes for all persistent-layer workspace buffers."""
+    inter = int(intermediate)
+    mr = int(max_rows)
+    if inter not in LAYER_SUPPORTED_INTERS:
+        raise ValueError(
+            f"intermediate must be in {LAYER_SUPPORTED_INTERS}, got {intermediate}"
+        )
+    if mr not in LAYER_SUPPORTED_MAX_ROWS:
+        raise ValueError(
+            f"max_rows must be in {LAYER_SUPPORTED_MAX_ROWS}, got {max_rows}"
+        )
+    oa_dim = default_oa_for_intermediate(inter) if oa is None else int(oa)
+    if oa_dim not in LAYER_SUPPORTED_OA:
+        raise ValueError(f"oa must be in {LAYER_SUPPORTED_OA}, got {oa_dim}")
+
+    tg_size = 8 if mr == 8 else 16
+    max_tgs = 1 if mr <= 16 else (mr + tg_size - 1) // tg_size
+    dense_tg_size = 8 if mr == 8 else (16 if mr == 16 else 32)
+    max_dense_tgs = 1 if mr <= 16 else (mr + dense_tg_size - 1) // dense_tg_size
+    span = 8 if mr == 8 else 16
+    max_experts = 384
+    max_topk = 6
+    max_routes = mr * max_topk
+    max_entries = min(max_routes, max_experts + max_routes // span)
+    router_n_blocks = max_experts // 16  # 24
+    router_max_split_k = 10 if mr <= 16 else 5
+    inter_half_tiles = inter // 64
+    inter_k128_ceil = (inter + 127) // 128
+    if inter == 576:
+        max_fc1_partial_slots = 512 if mr == 8 else 1152
+    elif inter == 768:
+        max_fc1_partial_slots = 640 if mr == 8 else 1152
+    else:
+        max_fc1_partial_slots = 960 if mr == 8 else 1728
+    oa_blocks = oa_dim // 64
+    oa_k128 = oa_dim // 128
+
+    layout: Dict[str, Tuple[int, int]] = {}
+    off = 0
+
+    def alloc(name: str, nbytes: int) -> None:
+        nonlocal off
+        off = align_up(off, 128)
+        layout[name] = (off, nbytes)
+        off += nbytes
+
+    # -------------------------------------------------------------------------
+    # Attention-tail buffers (only non-trivial when full_tail=True)
+    # -------------------------------------------------------------------------
+    if full_tail:
+        alloc("zacc", mr * oa_dim * 4)
+        alloc("z_fp8_ptx", mr * oa_k128 * 32 * 4)
+        alloc("z_sf_u32", mr * oa_k128 * 4)
+        alloc("y_wob_acc", mr * LAYER_HIDDEN * 4)
+        alloc("y_wob_local", mr * LAYER_HIDDEN * 2)
+        alloc("y_attn", mr * LAYER_HIDDEN * 2)
+        alloc("xc", mr * LAYER_HIDDEN * 2)
+        alloc("mixp", mr * LAYER_HIDDEN_K32 * LAYER_MIX_STRIDE * 4)
+        alloc("rs", mr * 4)
+        alloc("y_norm_bf16", mr * LAYER_HIDDEN * 2)
+        alloc("woa_arrive", oa_blocks * max_dense_tgs * 4)
+        alloc("woa_group_ready", max_dense_tgs * LAYER_MAX_WOB_KPARTS * 4)
+        alloc("wob_arrive", (LAYER_HIDDEN // 64) * max_dense_tgs * 4)
+        alloc("wob_chunk_done", PUSH_V2_CHUNKS * 4)
+        alloc("xa_chunk_done", PUSH_V2_CHUNKS * 4)
+    else:
+        for name in (
+            "zacc",
+            "z_fp8_ptx",
+            "z_sf_u32",
+            "y_wob_acc",
+            "y_wob_local",
+            "y_attn",
+            "xc",
+            "mixp",
+            "rs",
+            "y_norm_bf16",
+            "woa_arrive",
+            "woa_group_ready",
+            "wob_arrive",
+            "wob_chunk_done",
+            "xa_chunk_done",
+        ):
+            layout[name] = (0, 0)
+
+    # -------------------------------------------------------------------------
+    # FFN buffers (shared between full_tail and ffn_only)
+    # -------------------------------------------------------------------------
+    alloc("y_fp8_b12x", mr * LAYER_HIDDEN_K128 * 32 * 4)
+    alloc("y_fp8_ptx", mr * LAYER_HIDDEN_K128 * 32 * 4)
+    alloc("y_sf_u32", mr * LAYER_HIDDEN_K128 * 4)
+    alloc(
+        "router_partials",
+        max_tgs * router_n_blocks * router_max_split_k * tg_size * 16 * 4,
+    )
+    alloc("router_logits", mr * max_experts * 4)
+    alloc("router_arrive", (router_n_blocks * max_tgs + max_tgs + 2) * 4)
+    alloc("topk_w", max_routes * 4)
+    alloc("ecount", max_experts * 4)
+    alloc("table_routes", max_experts * mr * 4)
+    alloc("entry_expert", max_entries * 4)
+    alloc("entry_chunk", max_entries * 4)
+    alloc("entry_fc1_ready", max_entries * 4)
+    alloc("fc1_partials", max_fc1_partial_slots * 2 * span * 64 * 4)
+    alloc("fc1_tile_arrive", max_entries * inter_half_tiles * 4)
+    alloc("expert_nt_done", max_entries * 4)
+    alloc("inter_fp8_b12x", max_routes * inter_k128_ceil * 32 * 4)
+    alloc("inter_sf", max_routes * LAYER_INTER_SF_ROW_STRIDE)
+    alloc(
+        "sh_gu_partials",
+        max_tgs * inter_half_tiles * LAYER_SH_GU_SPLIT_K * 2 * tg_size * 64 * 4,
+    )
+    alloc("sh_gu_arrive", max_tgs * inter_half_tiles * 4)
+    alloc("sh_inter_fp8_ptx", mr * inter_k128_ceil * 32 * 4)
+    alloc("sh_inter_sf", mr * LAYER_INTER_SF_ROW_STRIDE)
+    alloc("route_out", max_routes * LAYER_HIDDEN * 2)
+    alloc("shared_out", mr * LAYER_HIDDEN * 2)
+    alloc("r2_chunk_done", PUSH_V2_CHUNKS * 4)
+    alloc("sh2_chunk_done", PUSH_V2_CHUNKS * 4)
+    alloc("ysq", mr * PUSH_V2_CHUNKS * 4)
+    alloc("ctrl", CTRL_WORDS * 4)
+
+    layout["total"] = (0, align_up(off, 128))
+    return layout
+
+
+def persistent_layer_workspace_nbytes(
+    intermediate: int = 768,
+    max_rows: int = 96,
+    *,
+    oa: int | None = None,
+    full_tail: bool = True,
+) -> int:
+    """Return total persistent-layer workspace size in bytes (128-byte aligned)."""
+    return persistent_layer_workspace_layout(
+        intermediate=intermediate, max_rows=max_rows, oa=oa, full_tail=full_tail
+    )["total"][1]
