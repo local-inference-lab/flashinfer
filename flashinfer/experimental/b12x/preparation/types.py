@@ -330,6 +330,7 @@ class TuningCacheRequirement:
     ranks: tuple[int, ...]
     identity: FrozenMapping
     records: FrozenMapping
+    digest: FrozenMapping | None = None
 
     def __post_init__(self):
         ranks = tuple(self.ranks)
@@ -340,6 +341,8 @@ class TuningCacheRequirement:
         object.__setattr__(self, "ranks", ranks)
         object.__setattr__(self, "identity", FrozenMapping(self.identity))
         object.__setattr__(self, "records", FrozenMapping(self.records))
+        if self.digest is not None:
+            object.__setattr__(self, "digest", FrozenMapping(self.digest))
 
 
 @dataclass(frozen=True)
@@ -353,6 +356,8 @@ class TuningRequirement:
     candidate_index: int | None
     rejected_count: int = 0
     cute_programs: tuple[str, ...] = ()
+    scratch_nbytes: int | None = None
+    fastest_latency_us: float | None = None
 
     def __post_init__(self):
         ranks = tuple(self.ranks)
@@ -390,6 +395,16 @@ class TuningRequirement:
                 raise ValueError("tuning latency must be finite and nonnegative")
             if type(self.candidate_index) is not int or self.candidate_index < 0:
                 raise ValueError("tuning candidate index must be nonnegative")
+        if self.scratch_nbytes is not None and (
+            type(self.scratch_nbytes) is not int or self.scratch_nbytes < 0
+        ):
+            raise ValueError("tuning scratch bytes must be a nonnegative integer")
+        if self.fastest_latency_us is not None and (
+            type(self.fastest_latency_us) not in (int, float)
+            or not math.isfinite(self.fastest_latency_us)
+            or self.fastest_latency_us < 0
+        ):
+            raise ValueError("fastest tuning latency must be finite and nonnegative")
         object.__setattr__(self, "ranks", ranks)
 
 

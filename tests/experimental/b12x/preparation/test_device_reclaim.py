@@ -311,7 +311,7 @@ def test_race_boundary_proactively_reclaims_when_free_vram_is_low(
         lambda keep, *, stack_limit: reclaimed.append((frozenset(keep), stack_limit)),
     )
     monkeypatch.setattr(
-        torch.cuda, "mem_get_info", lambda ordinal: (512 << 20, 96 << 30)
+        torch.cuda, "mem_get_info", lambda ordinal: (192 << 20, 96 << 30)
     )
 
     with session(tmp_path) as engine:
@@ -367,7 +367,7 @@ def test_collective_race_evicts_losing_candidates_per_batch_and_reclaims_under_l
         lambda keep, *, stack_limit: reclaimed.append((frozenset(keep), stack_limit)),
     )
     monkeypatch.setattr(
-        torch.cuda, "mem_get_info", lambda ordinal: (512 << 20, 96 << 30)
+        torch.cuda, "mem_get_info", lambda ordinal: (192 << 20, 96 << 30)
     )
 
     coll_contract = replace(

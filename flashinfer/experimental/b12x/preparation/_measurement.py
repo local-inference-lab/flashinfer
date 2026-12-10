@@ -23,9 +23,20 @@ SURVIVOR_ROUNDS = 3
 ELIMINATION_MARGIN = 1.10
 DEFAULT_SAMPLES = 2
 ROUND_BUDGET_US = 256.0
-# Two-sided 99% Student-t critical values, rounded upward, at five planned looks.
-COLLECTIVE_MAX_ROUNDS = 15
-_COLLECTIVE_T_CRITICAL = {3: 9.925, 6: 4.033, 9: 3.356, 12: 3.106, 15: 2.977}
+# Two-sided 99% Student-t critical values, rounded upward, at planned looks.
+# Default collective pair cap tightened from 15 to 8; _DEFAULT_SESSION_ROUNDS
+# stays 15 so existing selection cache keys remain stable across upgrades.
+COLLECTIVE_MAX_ROUNDS = 8
+_DEFAULT_SESSION_ROUNDS = 15
+_COLLECTIVE_T_CRITICAL = {
+    3: 9.925,
+    5: 4.605,
+    6: 4.033,
+    8: 3.500,
+    9: 3.356,
+    12: 3.106,
+    15: 2.977,
+}
 
 
 def _collective_pair_separated(values):
@@ -241,12 +252,14 @@ class _TimedCall:
         samples,
         gate,
         *,
+        eviction_after_produce=False,
         repetitions=1,
     ):
         import torch
 
         self.repetitions = repetitions
         self.call, self.eviction = call, eviction
+        self.eviction_after_produce = eviction_after_produce
         self.gate = gate
         self.producers = call.benchmark_producers or (call.produce,)
         self.events = tuple(
@@ -261,11 +274,21 @@ class _TimedCall:
         from .types import call_scope
 
         with call_scope():
-            if index is not None and self.eviction is not None:
+            if (
+                index is not None
+                and self.eviction is not None
+                and not self.eviction_after_produce
+            ):
                 self.eviction()
             if self.call.reset is not None:
                 self.call.reset()
             self.producers[0 if index is None else index % len(self.producers)]()
+            if (
+                index is not None
+                and self.eviction is not None
+                and self.eviction_after_produce
+            ):
+                self.eviction()
 
     def enqueue_sample(self, index, stream):
         from .types import call_scope
@@ -299,6 +322,7 @@ class _TimedCall:
 
     def close(self):
         self.call = self.eviction = self.gate = None
+        self.eviction_after_produce = False
         self.events = ()
         self.producers = ()
 
@@ -332,6 +356,7 @@ class RaceMeasurements:
     latencies_us: tuple[float, ...]
     overlapped_samples: int
     scoring_start_round: int = 0
+    scored_rounds: tuple[int, ...] = ()
 
 
 _L2_FLUSH_MIN_BYTES = 32 << 20
@@ -423,6 +448,7 @@ def prepare_race_steps(
     primed=False,
     eviction=None,
     cache_policy="cold",
+    eviction_after_produce=False,
     repetitions=1,
 ):
     """Prepare event pairs for asynchronous calls on the current CUDA stream."""
@@ -469,6 +495,7 @@ def prepare_race_steps(
                         eviction,
                         samples,
                         gate,
+                        eviction_after_produce=eviction_after_produce,
                         repetitions=repetitions,
                     )
                 )
@@ -508,19 +535,29 @@ def measure_race_steps(
     adaptive_collective_pair=False,
     sample_exchange=None,
     launch_exchange=None,
+    confirmation_margin=1.0,
 ):
     """Balanced comparison; cancellation discards this generator's result.
 
     With ``eliminate`` and more than three requested rounds, candidates outside
-    the leader margin stop being timed during a three-round screen. A minimum
-    score with fewer scored rounds than its peers triggers one fresh confirmation
-    of the entire batch without elimination, within the remaining round budget.
-    Confirmation replaces screening scores. ``champion`` exempts timer 0 from
-    screening elimination. Smaller budgets and races without elimination time
-    every timer in every round.
+    the leader margin stop being timed during a three-round screen. A score
+    within ``confirmation_margin`` of the minimum with fewer scored rounds than
+    its peers triggers one fresh confirmation of the entire batch without
+    elimination, within the remaining round budget. Confirmation replaces
+    screening scores. ``champion`` exempts timer 0 from screening elimination.
+    Smaller budgets and races without elimination time every timer in every
+    round.
     """
     if type(rounds) is not int or rounds <= 0:
         raise ValueError("race rounds must be positive")
+    if (
+        isinstance(confirmation_margin, bool)
+        or not isinstance(confirmation_margin, (int, float))
+        or not math.isfinite(confirmation_margin)
+        or confirmation_margin < 1.0
+    ):
+        raise ValueError("confirmation_margin must be a finite number >= 1.0")
+    confirmation_margin = float(confirmation_margin)
     requested_rounds = rounds
     if adaptive_collective_pair:
         if len(prepared.timers) != 2 or sample_exchange is None:
@@ -656,7 +693,7 @@ def measure_race_steps(
             minimum = min(scores)
             most_rounds = max(len(series) for series in values)
             if any(
-                score == minimum and len(series) < most_rounds
+                score <= minimum * confirmation_margin and len(series) < most_rounds
                 for score, series in zip(scores, values, strict=True)
             ):
                 scoring_start_round = turn
@@ -667,9 +704,10 @@ def measure_race_steps(
                 prepared.active_count = len(active)
                 eliminate = False
     latencies = tuple(statistics.median(series) for series in values)
+    scored_rounds = tuple(len(series) for series in values)
     if any(not math.isfinite(value) or value <= 0 for value in latencies):
         raise RuntimeError("candidate race produced an invalid latency")
-    return RaceMeasurements(latencies, overlaps, scoring_start_round)
+    return RaceMeasurements(latencies, overlaps, scoring_start_round, scored_rounds)
 
 
 def _consume(steps):

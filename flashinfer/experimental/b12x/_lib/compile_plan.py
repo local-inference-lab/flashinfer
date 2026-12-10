@@ -688,6 +688,7 @@ __all__ = [
     "planning",
     "program_keys",
     "record_program",
+    "register_native_triton_jit",
     "retain_compiled_programs",
     "serialized_compilations",
     "tag_compiled",

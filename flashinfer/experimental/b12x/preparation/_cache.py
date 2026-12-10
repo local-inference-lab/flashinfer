@@ -76,6 +76,9 @@ class SelectionCache:
         if type(version) is not int or version <= 0:
             raise ValueError("selection cache requires a positive tuning_cache_version")
         self.path = Path(root) / f"{digest(self.identity)}.json"
+        self._file_stat = None
+        self._content_sha256 = None
+        self._records_len_at_digest = 0
         self.records = self._read()
         self._agreed_records = None
         self._pending = {}
@@ -85,13 +88,93 @@ class SelectionCache:
 
     def _read(self):
         if not self.path.exists():
+            self._file_stat = None
+            self._content_sha256 = hashlib.sha256(b"").hexdigest()
+            self._records_len_at_digest = 0
             return {}
-        payload = json.loads(self.path.read_text())
+        with self.path.open("rb") as stream:
+            st = os.fstat(stream.fileno())
+            raw = stream.read()
+        content_sha256 = hashlib.sha256(raw).hexdigest()
+        payload = json.loads(raw.decode("utf-8"))
         if not isinstance(payload, dict) or set(payload) != {"identity", "records"}:
             raise ValueError("invalid preparation selection cache")
         if payload["identity"] != self.identity:
             raise ValueError("selection identity differs from its cache key")
-        return payload["records"]
+        records = payload["records"]
+        self._file_stat = (
+            str(self.path.resolve()),
+            int(st.st_dev),
+            int(st.st_ino),
+            int(st.st_size),
+            int(st.st_mtime_ns),
+        )
+        self._content_sha256 = content_sha256
+        self._records_len_at_digest = len(records)
+        return records
+
+    def snapshot_digest(self) -> dict[str, object]:
+        """Return a compact digest + filesystem identity for shared-FS sync skip."""
+        records = self.records if self._agreed_records is None else self._agreed_records
+        if (
+            self._agreed_records is None
+            and self._content_sha256 is not None
+            and not self._pending
+            and len(records) == self._records_len_at_digest
+        ):
+            content_sha256 = self._content_sha256
+            file_stat = self._file_stat
+        else:
+            content_sha256 = hashlib.sha256(
+                _json({"identity": self.identity, "records": records}).encode("utf-8")
+            ).hexdigest()
+            file_stat = None
+            if self._agreed_records is None and not self._pending:
+                self._content_sha256 = content_sha256
+                self._records_len_at_digest = len(records)
+        return {
+            "version": 1,
+            "path": None if file_stat is None else file_stat[0],
+            "dev": None if file_stat is None else file_stat[1],
+            "ino": None if file_stat is None else file_stat[2],
+            "size": None if file_stat is None else file_stat[3],
+            "mtime_ns": None if file_stat is None else file_stat[4],
+            "sha256": content_sha256,
+            "record_count": len(records),
+        }
+
+    def reconcile_if_matching_digests(self, snapshots) -> bool:
+        """Skip full JSON reconciliation when every rank already sees identical records."""
+        if not snapshots:
+            return False
+        local_digest = self.snapshot_digest()
+        for snapshot in snapshots:
+            if snapshot.identity.to_dict() != self.identity:
+                raise ValueError("tuning cache identities differ across ranks")
+            if snapshot.digest is None:
+                return False
+        first = snapshots[0].digest
+        if any(
+            snapshot.digest.get("sha256") != local_digest["sha256"]
+            or snapshot.digest.get("record_count") != local_digest["record_count"]
+            or snapshot.digest.get("sha256") != first.get("sha256")
+            for snapshot in snapshots
+        ):
+            return False
+        inodes = {
+            (snapshot.digest.get("dev"), snapshot.digest.get("ino"))
+            for snapshot in snapshots
+        }
+        if len(inodes) == 1 and next(iter(inodes)) != (None, None):
+            if any(
+                snapshot.digest.get("size") != local_digest["size"]
+                or snapshot.digest.get("mtime_ns") != local_digest["mtime_ns"]
+                for snapshot in snapshots
+            ):
+                return False
+        source = self.records if self._agreed_records is None else self._agreed_records
+        self._agreed_records = dict(source)
+        return True
 
     def get(self, key):
         records = self.records if self._agreed_records is None else self._agreed_records
@@ -128,25 +211,37 @@ class SelectionCache:
                 filelock.lock(lock.fileno())
                 records = self._read()
                 records.update(pending)
+                encoded = _json({"identity": self.identity, "records": records}).encode(
+                    "utf-8"
+                )
+                content_sha256 = hashlib.sha256(encoded).hexdigest()
                 temporary = None
                 try:
                     with tempfile.NamedTemporaryFile(
-                        mode="w",
+                        mode="wb",
                         dir=self.path.parent,
                         suffix=".tmp",
                         delete=False,
                     ) as stream:
                         temporary = stream.name
-                        stream.write(
-                            _json({"identity": self.identity, "records": records})
-                        )
+                        stream.write(encoded)
                         stream.flush()
                         os.fsync(stream.fileno())
+                        st = os.fstat(stream.fileno())
                     os.replace(temporary, self.path)
                 finally:
                     if temporary is not None and os.path.exists(temporary):
                         os.unlink(temporary)
                 self.records = records
+                self._file_stat = (
+                    str(self.path.resolve()),
+                    int(st.st_dev),
+                    int(st.st_ino),
+                    int(st.st_size),
+                    int(st.st_mtime_ns),
+                )
+                self._content_sha256 = content_sha256
+                self._records_len_at_digest = len(records)
         except BaseException:
             pending.update(self._pending)
             self._pending = pending
@@ -170,5 +265,7 @@ class SelectionCache:
         if self._agreed_records is not None:
             self._agreed_records.update(update)
         self._pending.update(update)
+        self._content_sha256 = None
+        self._file_stat = None
         if not self.deferred or len(self._pending) >= 64:
             self.flush()
