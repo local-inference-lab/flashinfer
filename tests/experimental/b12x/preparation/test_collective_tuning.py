@@ -10,7 +10,7 @@ from b12x.preparation._collective import exchange, _same
 from b12x.preparation.types import CollectiveRequirement
 from .test_session import request
 from .test_race_elimination import _Timer, _race, host_timing
-from b12x.preparation._measurement import measure_race_steps
+from b12x.preparation._measurement import COLLECTIVE_MAX_ROUNDS, measure_race_steps
 
 
 def test_family_benchmark_is_used_by_default_and_caller_can_override():
@@ -581,8 +581,11 @@ def test_adaptive_collective_noisy_pair_collects_more_rounds(host_timing):
 def test_adaptive_collective_exact_tie_reaches_bound(host_timing):
     timers = (_Timer(10.0), _Timer(10.0))
     prepared, result = _adaptive_measure(timers)
-    assert prepared.completed_rounds == prepared.planned_rounds == 15
-    assert tuple(timer.replays for timer in timers) == (15, 15)
+    assert prepared.completed_rounds == prepared.planned_rounds == COLLECTIVE_MAX_ROUNDS
+    assert tuple(timer.replays for timer in timers) == (
+        COLLECTIVE_MAX_ROUNDS,
+        COLLECTIVE_MAX_ROUNDS,
+    )
     assert result.latencies_us == (10.0, 10.0)
 
 
@@ -613,7 +616,7 @@ def test_adaptive_collective_rank_reduction_controls_shared_stopping(host_timing
         prepared, _ = _adaptive_measure(
             (_Timer(1.0 + rank * 50), _Timer(20.0 - rank * 10)), reduce
         )
-        assert prepared.completed_rounds == 15
+        assert prepared.completed_rounds == COLLECTIVE_MAX_ROUNDS
         schedules.append(schedule)
     assert schedules[0] == schedules[1]
 
@@ -680,8 +683,11 @@ def test_adaptive_collective_extended_race_closes_resources(
 def test_adaptive_collective_explicit_round_limit(host_timing, rounds):
     timers = (_Timer(10.0), _Timer(10.0))
     prepared, _ = _adaptive_measure(timers, rounds=rounds)
-    assert prepared.completed_rounds == min(rounds, 15)
-    assert tuple(timer.replays for timer in timers) == (min(rounds, 15),) * 2
+    assert prepared.completed_rounds == min(rounds, COLLECTIVE_MAX_ROUNDS)
+    assert (
+        tuple(timer.replays for timer in timers)
+        == (min(rounds, COLLECTIVE_MAX_ROUNDS),) * 2
+    )
 
 
 @pytest.mark.parametrize("cached", [(), (3,), (3, 5, 7)])

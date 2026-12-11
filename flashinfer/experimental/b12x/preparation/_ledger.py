@@ -23,7 +23,12 @@ from collections import defaultdict
 from dataclasses import replace
 
 from ._efficiency import AutotuneEffort
-from ._measurement import ELIMINATION_MARGIN, ROUND_BUDGET_US, SURVIVOR_ROUNDS
+from ._measurement import (
+    COLLECTIVE_MAX_ROUNDS,
+    ELIMINATION_MARGIN,
+    ROUND_BUDGET_US,
+    SURVIVOR_ROUNDS,
+)
 from .tuning import _identity
 
 logger = logging.getLogger("b12x.preparation")
@@ -245,7 +250,11 @@ class RaceLedger:
             "dependencies": list(request.dependencies),
             "effort": space.autotune_effort.value,
             "protocol": {
-                "rounds": session.rounds,
+                "rounds": (
+                    min(session.rounds, COLLECTIVE_MAX_ROUNDS)
+                    if self.kind == "collective"
+                    else session.rounds
+                ),
                 "samples": session.samples,
                 "race_batch": session.race_batch,
                 "cache_policy": session.cache_policy,

@@ -174,7 +174,7 @@ def test_reclaim_device_memory_preserves_retained_programs_and_empties_cuda_cach
     set_limits = []
     fake_runtime = types.SimpleNamespace(
         cudaLimit=types.SimpleNamespace(cudaLimitStackSize=1),
-        cudaDeviceSetLimit=lambda limit_kind, value: (set_limits.append(value) or (0,)),
+        cudaDeviceSetLimit=lambda limit_kind, value: set_limits.append(value) or (0,),
     )
     fake_bindings = types.ModuleType("cuda.bindings")
     fake_bindings.runtime = fake_runtime
@@ -195,6 +195,185 @@ def test_reclaim_device_memory_preserves_retained_programs_and_empties_cuda_cach
 
     assert set_limits == [0, 4096]
     assert emptied == [True]
+
+
+def test_reclaim_device_memory_collects_gc_when_stack_limit_unchanged(monkeypatch):
+    import gc
+    import sys
+    import types
+    import torch
+    from b12x._lib.compile_plan import (
+        ProgramKey,
+        _RESIDENT_PROGRAMS,
+    )
+
+    class _Node:
+        pass
+
+    node = _Node()
+    node.cycle = node
+    ref = weakref.ref(node)
+    del node
+
+    class _FakeExec:
+        pass
+
+    key = ProgramKey("cute", "unchanged-limit-trial")
+    fake_exec = _FakeExec()
+    monkeypatch.setitem(_RESIDENT_PROGRAMS, key, fake_exec)
+
+    scanned = []
+    monkeypatch.setattr(
+        program_cache,
+        "_local_memory_bytes",
+        lambda executable: scanned.append(executable) or 4096,
+    )
+
+    set_limits = []
+    fake_runtime = types.SimpleNamespace(
+        cudaLimit=types.SimpleNamespace(cudaLimitStackSize=1),
+        cudaDeviceGetLimit=lambda limit_kind: (0, 1024),
+        cudaDeviceSetLimit=lambda limit_kind, value: set_limits.append(value) or (0,),
+    )
+    fake_bindings = types.ModuleType("cuda.bindings")
+    fake_bindings.runtime = fake_runtime
+    fake_cuda = types.ModuleType("cuda")
+    fake_cuda.bindings = fake_bindings
+    monkeypatch.setitem(sys.modules, "cuda", fake_cuda)
+    monkeypatch.setitem(sys.modules, "cuda.bindings", fake_bindings)
+
+    gc_calls = []
+    real_gc_collect = gc.collect
+    monkeypatch.setattr(
+        gc,
+        "collect",
+        lambda *args, **kwargs: (
+            gc_calls.append(True),
+            real_gc_collect(*args, **kwargs),
+        )[1],
+    )
+
+    emptied = []
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "is_initialized", lambda: True)
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: emptied.append(True))
+
+    monkeypatch.setattr(
+        program_cache, "retained_program_keys", lambda: frozenset({key})
+    )
+    program_cache.reclaim_device_memory(frozenset(), stack_limit=1024)
+
+    assert gc_calls == [True]
+    assert ref() is None
+    assert scanned == []
+    assert set_limits == []
+    assert emptied == [True]
+
+
+def test_reclaim_device_memory_reclaims_static_local_memory_from_real_spilling_kernel(
+    monkeypatch,
+):
+    """Verify cudaDeviceGetLimit grows on static local-memory spill and reclaim frees VRAM."""
+    import ctypes
+    import torch
+
+    if not torch.cuda.is_available():
+        pytest.skip("requires CUDA GPU")
+
+    from cuda.bindings import driver as cu, nvrtc, runtime
+
+    def _cu_ok(res):
+        if isinstance(res, tuple):
+            err, *rest = res
+            assert int(err) == 0, f"CUDA error: {err}"
+            return rest[0] if len(rest) == 1 else rest
+        assert int(res) == 0, f"CUDA error: {res}"
+        return None
+
+    torch.cuda.init()
+    dev_idx = torch.cuda.current_device()
+    major, minor = torch.cuda.get_device_capability(dev_idx)
+    sm_count = torch.cuda.get_device_properties(dev_idx).multi_processor_count
+
+    # Ensure a clean baseline stack limit before compiling/launching the spilling kernel.
+    stack_before = int(
+        _cu_ok(runtime.cudaDeviceGetLimit(runtime.cudaLimit.cudaLimitStackSize))
+    )
+    torch.cuda.synchronize(dev_idx)
+    free_before, _ = torch.cuda.mem_get_info(dev_idx)
+
+    cuda_src = (
+        'extern "C" __global__ void spill_lmem_probe(float* out, int idx) {\n'
+        "    float buf[4096];\n"
+        "    int tid = blockIdx.x * blockDim.x + threadIdx.x;\n"
+        "    for (int i = 0; i < 4096; ++i) { buf[i] = float(tid + i); }\n"
+        "    out[tid] = buf[idx & 4095];\n"
+        "}\n"
+    )
+    prog = _cu_ok(
+        nvrtc.nvrtcCreateProgram(cuda_src.encode(), b"spill_probe.cu", 0, [], [])
+    )
+    arch_flag = f"--gpu-architecture=compute_{major}{minor}".encode()
+    err = nvrtc.nvrtcCompileProgram(prog, 1, [arch_flag])[0]
+    if int(err) != 0:
+        log_sz = _cu_ok(nvrtc.nvrtcGetProgramLogSize(prog))
+        log = bytearray(log_sz)
+        _cu_ok(nvrtc.nvrtcGetProgramLog(prog, log))
+        raise RuntimeError(log.decode())
+    ptx_sz = _cu_ok(nvrtc.nvrtcGetPTXSize(prog))
+    ptx = bytearray(ptx_sz)
+    _cu_ok(nvrtc.nvrtcGetPTX(prog, ptx))
+    _cu_ok(nvrtc.nvrtcDestroyProgram(prog))
+
+    mod = _cu_ok(cu.cuModuleLoadData(bytes(ptx)))
+    try:
+        fn = _cu_ok(cu.cuModuleGetFunction(mod, b"spill_lmem_probe"))
+        lmem_bytes = int(
+            _cu_ok(
+                cu.cuFuncGetAttribute(
+                    cu.CUfunction_attribute.CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES, fn
+                )
+            )
+        )
+        assert lmem_bytes >= 16384
+
+        out = torch.empty((sm_count * 256,), device="cuda", dtype=torch.float32)
+        arg0 = ctypes.c_void_p(out.data_ptr())
+        arg1 = ctypes.c_int(7)
+        args = (ctypes.c_void_p * 2)(ctypes.addressof(arg0), ctypes.addressof(arg1))
+        _cu_ok(cu.cuLaunchKernel(fn, sm_count, 1, 1, 256, 1, 1, 0, 0, args, 0))
+        torch.cuda.synchronize(dev_idx)
+        del out
+    finally:
+        _cu_ok(cu.cuModuleUnload(mod))
+
+    stack_after_spill = int(
+        _cu_ok(runtime.cudaDeviceGetLimit(runtime.cudaLimit.cudaLimitStackSize))
+    )
+    free_after_spill, _ = torch.cuda.mem_get_info(dev_idx)
+    assert stack_after_spill >= lmem_bytes > stack_before
+    assert free_before - free_after_spill >= 64 * 1024 * 1024
+
+    # First reclaim detects current_limit > stack_before, resets (0, stack_before), and frees VRAM.
+    program_cache.reclaim_device_memory(frozenset(), stack_limit=stack_before)
+    torch.cuda.synchronize(dev_idx)
+    stack_after_reclaim = int(
+        _cu_ok(runtime.cudaDeviceGetLimit(runtime.cudaLimit.cudaLimitStackSize))
+    )
+    free_after_reclaim, _ = torch.cuda.mem_get_info(dev_idx)
+    assert stack_after_reclaim == stack_before
+    assert free_after_reclaim - free_after_spill >= 64 * 1024 * 1024
+
+    # Second reclaim with unchanged stack limit skips cudaDeviceSetLimit completely.
+    set_calls = []
+    real_set_limit = runtime.cudaDeviceSetLimit
+    monkeypatch.setattr(
+        runtime,
+        "cudaDeviceSetLimit",
+        lambda kind, val: (set_calls.append(val), real_set_limit(kind, val))[1],
+    )
+    program_cache.reclaim_device_memory(frozenset(), stack_limit=stack_before)
+    assert set_calls == []
 
 
 def test_instantiate_reclaims_pressure_and_retries_once_on_cuda_oom(
@@ -311,7 +490,7 @@ def test_race_boundary_proactively_reclaims_when_free_vram_is_low(
         lambda keep, *, stack_limit: reclaimed.append((frozenset(keep), stack_limit)),
     )
     monkeypatch.setattr(
-        torch.cuda, "mem_get_info", lambda ordinal: (512 << 20, 96 << 30)
+        torch.cuda, "mem_get_info", lambda ordinal: (192 << 20, 96 << 30)
     )
 
     with session(tmp_path) as engine:
@@ -367,7 +546,7 @@ def test_collective_race_evicts_losing_candidates_per_batch_and_reclaims_under_l
         lambda keep, *, stack_limit: reclaimed.append((frozenset(keep), stack_limit)),
     )
     monkeypatch.setattr(
-        torch.cuda, "mem_get_info", lambda ordinal: (512 << 20, 96 << 30)
+        torch.cuda, "mem_get_info", lambda ordinal: (192 << 20, 96 << 30)
     )
 
     coll_contract = replace(
@@ -399,7 +578,7 @@ def test_collective_race_evicts_losing_candidates_per_batch_and_reclaims_under_l
     from b12x.preparation import _measurement
 
     monkeypatch.setattr(
-        _measurement, "_l2_flush_fn", lambda device, *, enabled: (lambda: None)
+        _measurement, "_l2_flush_fn", lambda device, *, enabled: lambda: None
     )
     monkeypatch.setattr(program_cache, "stack_limit_bytes", lambda: 1024)
     with session(tmp_path, compile_workers=0) as engine:
