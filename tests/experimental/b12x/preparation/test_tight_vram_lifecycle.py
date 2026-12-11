@@ -220,10 +220,15 @@ def test_warm_fast_path_skips_configure_search_and_discovery(tmp_path, monkeypat
         assert search_flags == [False]
 
     search_flags.clear()
-    with _warm_session(tmp_path, monkeypatch, warm_fast_path=False) as engine3:
+    with _warm_session(tmp_path, monkeypatch) as engine3:
+        assert engine3.warm_fast_path is False
+        assert engine3.shard_playoff is False
+        assert engine3.staged_collective_search is False
+        assert engine3.rounds == 15
         item3 = _scratch_request("op", tuning=tuning, scale=128)
         res3 = engine3.prepare((item3,))
         assert res3.selections["op"].source == "cached"
+        # Default warm_fast_path=False preserves full discovery (search=True).
         assert search_flags == [True]
 
 
@@ -716,9 +721,18 @@ def test_batch_select_cached_and_effective_collective_rounds(tmp_path, monkeypat
             )
         return tuple(reqs)
 
-    # Session 1 with rounds=15 tunes both obligations and records effective rounds=8 in ledger.
-    e0 = session(tmp_path, compile_workers=0, rounds=15)
-    e1 = session(tmp_path, compile_workers=0, rounds=15)
+    # Session 1 with rounds=20 exceeds COLLECTIVE_MAX_ROUNDS (15) and records effective
+    # rounds=15 in ledger.
+    assert _measurement.COLLECTIVE_MAX_ROUNDS == 15
+    assert _measurement._COLLECTIVE_T_CRITICAL == {
+        3: 9.925,
+        6: 4.033,
+        9: 3.356,
+        12: 3.106,
+        15: 2.977,
+    }
+    e0 = session(tmp_path, compile_workers=0, rounds=20)
+    e1 = session(tmp_path, compile_workers=0, rounds=20)
     e0.device = replace(e0.device, uuid="gpu-0")
     e1.device = replace(e1.device, uuid="gpu-1")
     try:
@@ -735,10 +749,10 @@ def test_batch_select_cached_and_effective_collective_rounds(tmp_path, monkeypat
         e0.close()
         e1.close()
 
-    # Session 2 with rounds=12 must share the exact same effective rounds (8) cache key and
+    # Session 2 with rounds=15 must share the exact same effective rounds (15) cache key and
     # resolve both comm.pcie collectives via batch_select_cached (batch_catalog + batch_cache).
-    e0 = session(tmp_path, compile_workers=0, rounds=12)
-    e1 = session(tmp_path, compile_workers=0, rounds=12)
+    e0 = session(tmp_path, compile_workers=0, rounds=15)
+    e1 = session(tmp_path, compile_workers=0, rounds=15)
     e0.device = replace(e0.device, uuid="gpu-0")
     e1.device = replace(e1.device, uuid="gpu-1")
     try:
@@ -959,8 +973,8 @@ def test_gpu_warm_fast_path_and_reclaim_lifecycle(tmp_path):
         torch.testing.assert_close(cold_out, warm_out)
 
 
-def test_comm_pcie_audit_effort_evaluates_full_candidate_grid(tmp_path, monkeypatch):
-    """AutotuneEffort.AUDIT lifts two-stage pruning on comm.pcie collectives."""
+def test_comm_pcie_staged_search_opt_in_and_audit_full_grid(tmp_path, monkeypatch):
+    """Default comm.pcie search stays exhaustive; staged search is opt-in and lifted by AUDIT."""
     from dataclasses import dataclass
     from b12x.preparation._efficiency import AutotuneEffort
     from b12x.preparation.tuning import (
@@ -969,6 +983,9 @@ def test_comm_pcie_audit_effort_evaluates_full_candidate_grid(tmp_path, monkeypa
         ParameterSpace,
         TuningContract,
     )
+
+    with pytest.raises(TypeError, match="staged_collective_search must be a bool"):
+        PreparationSession(device=_fake_device(0), staged_collective_search=1)
 
     @dataclass(frozen=True)
     class _PcieQuery:
@@ -997,8 +1014,14 @@ def test_comm_pcie_audit_effort_evaluates_full_candidate_grid(tmp_path, monkeypa
         ),
     )
 
-    def _run_effort(effort: AutotuneEffort) -> set[tuple]:
+    def _run_effort(
+        effort: AutotuneEffort,
+        *,
+        staged: bool | tuple[bool, bool],
+        cache_dir: Path | None = None,
+    ) -> tuple[set[tuple], list[dict]]:
         measured: set[tuple] = set()
+        staged_r0, staged_r1 = staged if isinstance(staged, tuple) else (staged, staged)
 
         pcie_contract = TuningContract(
             component_id="comm.pcie",
@@ -1090,21 +1113,53 @@ def test_comm_pcie_audit_effort_evaluates_full_candidate_grid(tmp_path, monkeypa
                 ),
             )
 
-        e0 = _warm_session(tmp_path / f"{effort.value}_r0", monkeypatch, rank=0)
-        e1 = _warm_session(tmp_path / f"{effort.value}_r1", monkeypatch, rank=1)
+        tag = f"{effort.value}_{int(staged_r0)}_{int(staged_r1)}"
+        dir0 = cache_dir if cache_dir is not None else tmp_path / f"{tag}_r0"
+        dir1 = cache_dir if cache_dir is not None else tmp_path / f"{tag}_r1"
+        e0 = _warm_session(
+            dir0, monkeypatch, rank=0, staged_collective_search=staged_r0
+        )
+        e1 = _warm_session(
+            dir1, monkeypatch, rank=1, staged_collective_search=staged_r1
+        )
         try:
             e0._autotune_effort = effort
             e1._autotune_effort = effort
             _run_sharded_sessions((e0, e1), ((_make_req(0),), (_make_req(1),)))
+            ledger_rows = e0._race_progress_cache().ledger_records()
         finally:
             e0.close()
             e1.close()
-        return measured
+        return measured, ledger_rows
 
-    default_measured = _run_effort(AutotuneEffort.DEFAULT)
-    audit_measured = _run_effort(AutotuneEffort.AUDIT)
-    assert len(default_measured) < 48
+    # 1. Opt-in staged_collective_search=True runs staged pruning under DEFAULT.
+    shared_cache = tmp_path / "shared_cache"
+    staged_measured, staged_rows = _run_effort(
+        AutotuneEffort.DEFAULT, staged=True, cache_dir=shared_cache
+    )
+    assert len(staged_measured) < 48
+    assert (
+        staged_rows
+        and staged_rows[-1]["record"]["protocol"].get("staged_collective_search")
+        is True
+    )
+
+    # 2. Default (staged_collective_search=False) preserves exhaustive 48-candidate grid
+    # and must NOT reuse the staged cache key even when sharing the same cache dir.
+    default_measured, default_rows = _run_effort(
+        AutotuneEffort.DEFAULT, staged=False, cache_dir=shared_cache
+    )
+    assert len(default_measured) == 48
+    assert "staged_collective_search" not in default_rows[-1]["record"]["protocol"]
+
+    # 3. AutotuneEffort.AUDIT evaluates full 48-candidate grid even with staged opt-in.
+    audit_measured, audit_rows = _run_effort(AutotuneEffort.AUDIT, staged=True)
     assert len(audit_measured) == 48
+    assert "staged_collective_search" not in audit_rows[-1]["record"]["protocol"]
+
+    # 4. Cross-rank mismatch on staged_collective_search fails fast without deadlock.
+    with pytest.raises(ValueError, match="staged_search"):
+        _run_effort(AutotuneEffort.DEFAULT, staged=(True, False))
 
 
 def test_external_closure_follows_lazy_external_reexport_and_fails_closed_unresolved(
@@ -1598,3 +1653,43 @@ def test_race_cache_schema_ready_recreates_missing_ledger_index(tmp_path):
         assert idx is not None
     finally:
         reopened.close()
+
+
+def test_build_collective_grid_fails_closed_on_duplicate_coordinates():
+    """Duplicate (threads, blocks, active_blocks) coordinates must fail closed to full grid."""
+    candidates = []
+    for extra in (0, 1):
+        for active in range(1, 17):
+            cfg = CollectiveConfig(
+                implementation="remote_push_full",
+                threads=128,
+                blocks=16,
+                active_blocks=active,
+            )
+            assign = FrozenMapping(
+                {
+                    "implementation": "remote_push_full",
+                    "threads": 128,
+                    "blocks": 16,
+                    "submode": "",
+                    "active_blocks": active,
+                    "extra_knob": extra,
+                }
+            )
+            candidates.append((assign, cfg))
+    assert len(candidates) == 32
+    assert select_collective_coarse_indices(candidates) is None
+
+
+def test_configure_scratch_preference_rejects_non_mapping_identity(tmp_path):
+    """configure_scratch_preference validates Mapping identity eagerly."""
+
+    class _BadIdentityPolicy:
+        identity = [("policy", "bad")]
+
+        def choose(self, entries, reference):
+            return 0
+
+    with session(tmp_path, compile_workers=0) as eng:
+        with pytest.raises(TypeError, match="Mapping identity"):
+            eng.configure_scratch_preference(_BadIdentityPolicy())

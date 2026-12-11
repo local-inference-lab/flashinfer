@@ -262,6 +262,14 @@ class RaceLedger:
                 "elimination_margin": ELIMINATION_MARGIN,
                 "survivor_rounds": SURVIVOR_ROUNDS,
                 "round_budget_us": ROUND_BUDGET_US,
+                **(
+                    {"staged_collective_search": True}
+                    if self.kind == "collective"
+                    and getattr(session, "staged_collective_search", False)
+                    and plan.component_id == "comm.pcie"
+                    and space.autotune_effort is AutotuneEffort.DEFAULT
+                    else {}
+                ),
             },
             "shard": {
                 "index": self.shard_index,

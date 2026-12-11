@@ -23,21 +23,9 @@ SURVIVOR_ROUNDS = 3
 ELIMINATION_MARGIN = 1.10
 DEFAULT_SAMPLES = 2
 ROUND_BUDGET_US = 256.0
-# Two-sided 99% Student-t critical values, rounded upward, at planned looks.
-# Default collective pair cap tightened from 15 to 8; collective cache keys and
-# ledger protocol metadata key on effective min(session.rounds, COLLECTIVE_MAX_ROUNDS),
-# while _DEFAULT_SESSION_ROUNDS stays 15 for non-collective local races.
-COLLECTIVE_MAX_ROUNDS = 8
-_DEFAULT_SESSION_ROUNDS = 15
-_COLLECTIVE_T_CRITICAL = {
-    3: 9.925,
-    5: 4.605,
-    6: 4.033,
-    8: 3.500,
-    9: 3.356,
-    12: 3.106,
-    15: 2.977,
-}
+# Two-sided 99% Student-t critical values, rounded upward, at five planned looks.
+COLLECTIVE_MAX_ROUNDS = 15
+_COLLECTIVE_T_CRITICAL = {3: 9.925, 6: 4.033, 9: 3.356, 12: 3.106, 15: 2.977}
 
 
 def _collective_pair_separated(values):

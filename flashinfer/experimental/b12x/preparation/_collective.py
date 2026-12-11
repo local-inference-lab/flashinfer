@@ -369,7 +369,10 @@ def _build_collective_grid(candidates):
             return None, None
         group_key, threads, blocks, active_blocks = coords
         entry = groups.setdefault(group_key, {})
-        entry[(threads, blocks, active_blocks)] = index
+        coord = (threads, blocks, active_blocks)
+        if coord in entry:
+            return None, None
+        entry[coord] = index
         indexed[index] = (group_key, threads, blocks, active_blocks)
     axes = {}
     for group_key, coord_map in groups.items():
@@ -605,6 +608,19 @@ def _effective_collective_rounds(job) -> int:
     return min(job.session.rounds, COLLECTIVE_MAX_ROUNDS)
 
 
+def _use_staged_collective_search(job, obligation) -> bool:
+    if not getattr(job.session, "staged_collective_search", False):
+        return False
+    contract = obligation.request.plan.contract
+    configuration = getattr(obligation, "configuration", None)
+    space = None if configuration is None else getattr(configuration, "space", None)
+    return (
+        getattr(contract, "component_id", None) == "comm.pcie"
+        and space is not None
+        and space.autotune_effort is AutotuneEffort.DEFAULT
+    )
+
+
 def batch_select_cached(job, obligations, selections):
     """Batch catalog+cache agreement for cached ``comm.pcie`` collectives.
 
@@ -653,6 +669,7 @@ def batch_select_cached(job, obligations, selections):
                     signature,
                     local_key,
                 ) = item_meta
+                staged_search = _use_staged_collective_search(job, obligation)
                 catalog_digest = digest(
                     {
                         "signature": signature,
@@ -662,10 +679,18 @@ def batch_select_cached(job, obligations, selections):
                         "samples": job.session.samples,
                         "bucket": bucket_payload,
                         "grid": grid_payload,
+                        "staged_search": staged_search,
                     }
                 )
                 metadata.append(
-                    (bucket, bucket_payload, grid, catalog_digest, local_key)
+                    (
+                        bucket,
+                        bucket_payload,
+                        grid,
+                        catalog_digest,
+                        local_key,
+                        staged_search,
+                    )
                 )
 
             cache = job.session._selection_cache()
@@ -685,7 +710,7 @@ def batch_select_cached(job, obligations, selections):
                 keys=batch_keys,
                 items=tuple(
                     (cat_digest, local_key)
-                    for _, _, _, cat_digest, local_key in metadata
+                    for _, _, _, cat_digest, local_key, _ in metadata
                 ),
                 device=job.session.device.uuid,
                 cache_only=job.session.cache_only,
@@ -714,9 +739,10 @@ def batch_select_cached(job, obligations, selections):
             # Compute cache keys and validate local hits in calibration order (full -> refined -> reused).
             tentative = {}
             local_hits = []
-            for idx, (obligation, (bucket, bucket_payload, grid, _, _)) in enumerate(
-                zip(group, metadata, strict=True)
-            ):
+            for idx, (
+                obligation,
+                (bucket, bucket_payload, grid, _, _, staged_search),
+            ) in enumerate(zip(group, metadata, strict=True)):
                 grid_parents = ()
                 grid_choices = None
                 if grid is not None:
@@ -775,6 +801,8 @@ def batch_select_cached(job, obligations, selections):
                     cache_identity["collective_bucket"] = (2, bucket_payload)
                     cache_identity["bucket_calibration"] = None
                     cache_identity["collective_grid"] = (1, grid.role, grid_parents)
+                if staged_search:
+                    cache_identity["staged_collective_search"] = True
                 ob_key = digest(cache_identity)
                 record = cache.get(ob_key)
                 if record is None:
@@ -882,6 +910,7 @@ def select(job, obligation, selections):
         for assignment, config in obligation.candidates
     )
     effective_rounds = _effective_collective_rounds(job)
+    staged_search = _use_staged_collective_search(job, obligation)
     peers = yield from exchange(
         requirement,
         "catalog",
@@ -895,6 +924,7 @@ def select(job, obligation, selections):
         cancel=job.session._stop.is_set(),
         bucket=bucket_payload,
         grid=grid_payload,
+        staged_search=staged_search,
     )
     for field in (
         "signature",
@@ -904,6 +934,7 @@ def select(job, obligation, selections):
         "samples",
         "bucket",
         "grid",
+        "staged_search",
     ):
         _same(peers, field)
     if any(peer["cancel"] for peer in peers):
@@ -939,6 +970,8 @@ def select(job, obligation, selections):
         # Version 2 bucket keys reserve this field.
         cache_identity["bucket_calibration"] = None
         cache_identity["collective_grid"] = (1, grid.role, grid_parents)
+    if staged_search:
+        cache_identity["staged_collective_search"] = True
     obligation.key = digest(cache_identity)
     cache = job.session._selection_cache()
     peers = yield from exchange(
@@ -1225,12 +1258,7 @@ def race(job, obligation, *, bucket=None):
     job._capture_race_watermark()
     try:
         coarse_indices = None
-        space = obligation.configuration.space
-        if (
-            getattr(contract, "component_id", None) == "comm.pcie"
-            and space is not None
-            and space.autotune_effort is AutotuneEffort.DEFAULT
-        ):
+        if _use_staged_collective_search(job, obligation):
             coarse_indices = select_collective_coarse_indices(
                 obligation.candidates,
                 default_config=obligation.configuration.default,

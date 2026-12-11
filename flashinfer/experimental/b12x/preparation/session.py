@@ -73,11 +73,7 @@ from ._discovery import (
     discovery_record,
     restore_discovery,
 )
-from ._measurement import (
-    COLLECTIVE_MAX_ROUNDS,
-    DEFAULT_SAMPLES,
-    _DEFAULT_SESSION_ROUNDS,
-)
+from ._measurement import COLLECTIVE_MAX_ROUNDS, DEFAULT_SAMPLES
 from ._ledger import RaceLedger
 from ._race_cache import RaceCache, RaceCheckpoint
 from ._timing import PreparationTiming
@@ -1103,7 +1099,7 @@ class PreparationSession:
         cache_dir=None,
         namespace=None,
         compile_workers=None,
-        rounds=_DEFAULT_SESSION_ROUNDS,
+        rounds=COLLECTIVE_MAX_ROUNDS,
         samples=DEFAULT_SAMPLES,
         cache_only=False,
         race_batch=32,
@@ -1113,8 +1109,9 @@ class PreparationSession:
         prime=True,
         reclaim_programs=True,
         reclaim_threshold_bytes: int | None = None,
-        warm_fast_path: bool = True,
+        warm_fast_path: bool = False,
         shard_playoff: bool = False,
+        staged_collective_search: bool = False,
     ):
         """Initialize planning resources and an optional collective entry barrier.
 
@@ -1143,9 +1140,10 @@ class PreparationSession:
         selects the adaptive floor; ``0`` disables mid-race low-VRAM pressure
         reclamation because ``free_bytes < 0`` is never satisfied).
 
-        ``warm_fast_path=True`` reuses verified ``warm_declarations_v1`` entries
-        so warm sessions skip redundant search-space enumeration and program
-        discovery. On multi-rank sharded sessions (``len(_tuning_ranks) > 1``),
+        ``warm_fast_path=True`` opts into reusing verified ``warm_declarations_v1``
+        entries so warm sessions skip redundant search-space enumeration and
+        program discovery (default ``False`` preserves full discovery). On
+        multi-rank sharded sessions (``len(_tuning_ranks) > 1``),
         ``warm_fast_path`` only activates when ``shard_playoff=True`` so legacy
         sharded coordinators that do not service ``ready_collective_tuning``
         are not required to handle ``warm_agree`` exchanges.
@@ -1153,6 +1151,12 @@ class PreparationSession:
         ``shard_playoff=True`` enables opt-in head-to-head rank-0 consolidation
         of sharded race champions and multi-rank ``warm_agree`` synchronization;
         it requires a coordinator that handles ``ready_collective_tuning``.
+
+        ``staged_collective_search=True`` enables opt-in three-stage
+        coarse/refinement/polish candidate search for ``comm.pcie`` collectives
+        under ``AutotuneEffort.DEFAULT`` (``AutotuneEffort.AUDIT`` always
+        evaluates the full legal grid; default ``False`` preserves exhaustive
+        collective search).
         """
         if type(prime) is not bool:
             raise TypeError("prime must be a bool")
@@ -1163,6 +1167,9 @@ class PreparationSession:
         if type(shard_playoff) is not bool:
             raise TypeError("shard_playoff must be a bool")
         self.shard_playoff = shard_playoff
+        if type(staged_collective_search) is not bool:
+            raise TypeError("staged_collective_search must be a bool")
+        self.staged_collective_search = staged_collective_search
         if reclaim_threshold_bytes is not None and (
             type(reclaim_threshold_bytes) is not int or reclaim_threshold_bytes < 0
         ):
@@ -1321,9 +1328,9 @@ class PreparationSession:
         self._check_thread()
         if preference is not None and (
             not callable(getattr(preference, "choose", None))
-            or getattr(preference, "identity", None) is None
+            or not isinstance(getattr(preference, "identity", None), Mapping)
         ):
-            raise TypeError("scratch preference needs choose() and an identity")
+            raise TypeError("scratch preference needs choose() and a Mapping identity")
         if getattr(self, "_scratch_limit_locked", False) and preference is not getattr(
             self, "_scratch_preference", None
         ):

@@ -285,11 +285,6 @@ def test_lazy_twoshot_close_and_release_coordinate_asymmetric_allocation(monkeyp
 def test_collective_race_releases_losing_lazy_twoshot(
     monkeypatch, winner_index, prior_session_uses_twoshot, expect_release
 ):
-    import inspect
-
-    if "release_lazy" not in inspect.getsource(collective.race):
-        pytest.skip("requires collective release_lazy support from PR #340")
-
     from b12x.preparation.session import _Trial
 
     twoshot_rt, _, _, _, _ = _make_lazy_runtime(monkeypatch, max_rows=1024)
@@ -411,7 +406,7 @@ def test_collective_race_releases_losing_lazy_twoshot(
     if winner_index == 0:
         req = gen.send((SimpleNamespace(payload=req.payload),))
         assert req.step == "release_lazy"
-        assert req.payload["releasable"] == expect_release
+        assert req.payload["releasable"] == (expect_release,)
     with pytest.raises(StopIteration) as stop:
         gen.send((SimpleNamespace(payload=req.payload),))
     assert stop.value.value.config == (
