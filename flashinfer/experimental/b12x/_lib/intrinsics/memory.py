@@ -46,7 +46,7 @@ def set_block_rank(
             [smem_ptr_i32, peer_cta_rank_in_cluster.ir_value()],
             "mapa.shared::cluster.u32 $0, $1, $2;",
             "=r,r,r",
-            has_side_effects=False,
+            has_side_effects=True,
             is_align_stack=False,
             asm_dialect=llvm.AsmDialect.AD_ATT,
         )
@@ -74,7 +74,7 @@ def store_shared_remote(
         None,
         [remote_smem_ptr_i32, val.ir_value(loc=loc, ip=ip), remote_mbar_ptr_i32],
         "st.async.shared::cluster.mbarrier::complete_tx::bytes.f32 [$0], $1, [$2];",
-        "r,f,r",
+        "r,f,r,~{memory}",
         has_side_effects=True,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,

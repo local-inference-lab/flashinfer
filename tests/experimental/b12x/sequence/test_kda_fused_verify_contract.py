@@ -734,3 +734,47 @@ def test_parallel_scalar_gdn_requires_caller_q_norm_scratch_without_fallback(
             decay_mode="scalar_gdn",
             round_normalized=True,
         )
+
+
+def test_parallel_scalar_gdn_cluster_gating(monkeypatch):
+    query_b1 = SimpleNamespace(max_seqs=1)
+    query_b2 = SimpleNamespace(max_seqs=2)
+
+    assert fused._parallel_scalar_gdn_block_v(query_b1, 4, cluster_supported=True) == 32
+    assert (
+        fused._parallel_scalar_gdn_block_v(query_b1, 4, cluster_supported=False) == 128
+    )
+    assert (
+        fused._parallel_scalar_gdn_block_v(query_b1, 3, cluster_supported=True) == 128
+    )
+    assert (
+        fused._parallel_scalar_gdn_block_v(query_b2, 188, cluster_supported=True) == 128
+    )
+    assert fused._parallel_scalar_gdn_cluster_supported(None) is True
+
+    monkeypatch.setattr(fused, "_is_offline_compile_worker", lambda: False)
+    monkeypatch.setattr(fused, "get_sm_version", lambda _dev: 89)
+    monkeypatch.setattr(
+        fused,
+        "device_cluster_launch_supported",
+        lambda _dev: pytest.fail("SM < 90 should not query cluster launch attribute"),
+    )
+    assert fused._parallel_scalar_gdn_cluster_supported(0) is False
+
+    monkeypatch.setattr(fused, "get_sm_version", lambda _dev: 90)
+    monkeypatch.setattr(fused, "device_cluster_launch_supported", lambda _dev: True)
+    assert fused._parallel_scalar_gdn_cluster_supported(0) is True
+
+    monkeypatch.setattr(fused, "device_cluster_launch_supported", lambda _dev: False)
+    assert fused._parallel_scalar_gdn_cluster_supported(0) is False
+
+    # Offline compile workers allow SM90+ without calling driver APIs.
+    monkeypatch.setattr(fused, "_is_offline_compile_worker", lambda: True)
+    monkeypatch.setattr(
+        fused,
+        "device_cluster_launch_supported",
+        lambda _dev: pytest.fail("offline worker must not query driver API"),
+    )
+    assert fused._parallel_scalar_gdn_cluster_supported(0) is True
+    monkeypatch.setattr(fused, "get_sm_version", lambda _dev: 89)
+    assert fused._parallel_scalar_gdn_cluster_supported(0) is False

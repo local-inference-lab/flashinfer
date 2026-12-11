@@ -1394,3 +1394,222 @@ def test_kda_fused_verify_zero_accepted_does_not_read_before_conv_state() -> Non
             "KDA fused verify read negative source_position before conv_state when accepted == 0"
         )
         assert bool(torch.isfinite(conv_state[0]).all())
+
+
+def test_parallel_scalar_gdn_fused_verify_cluster_parity_and_edge_cases(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Clustered (block_v=32, cluster=4) scalar-GDN fused verify matches single-CTA block_v=128."""
+    from types import SimpleNamespace
+
+    from b12x.preparation import PreparationSession, PreparedCall
+    from b12x.sequence import short_conv
+    from b12x.sequence.gdn_decode import _fused_verify as fused
+    from b12x.sequence.gdn_decode._tuning import GdnQuery
+
+    device = require_sm120()
+    kh, vh, window, slots = 4, 12, 6, 4
+    channels = (2 * kh + vh) * 128
+    spec = window - 1
+    conv_cap = 3 + spec
+
+    x = _randn((window, channels), device=device)
+    conv_weight = _randn((channels, 4), device=device, scale=0.2)
+    conv_state_init = _randn((slots, channels, conv_cap), device=device, scale=0.2)
+    a = _randn((window, vh), device=device, scale=0.2)
+    b = _randn((window, vh), device=device, scale=0.2)
+    A_log = _randn((vh,), device=device, dtype=torch.float32, scale=0.1)
+    dt_bias = _randn((vh,), device=device, dtype=torch.float32, scale=0.1)
+    recurrent_state = _randn(
+        (slots, vh, 128, 128), device=device, dtype=torch.float32, scale=0.1
+    )
+    z = _randn((window, vh, 128), device=device)
+    norm_weight = (1.0 + _randn((128,), device=device, scale=0.05)).contiguous()
+
+    def _make_run_buffers():
+        conv_state = conv_state_init.clone()
+        query_start_loc = torch.tensor([0, window], dtype=torch.int32, device=device)
+        state_slot_ids = torch.tensor([1], dtype=torch.int64, device=device)
+        state_is_fresh = torch.tensor([False], dtype=torch.bool, device=device)
+        num_accepted_tokens = torch.tensor([2], dtype=torch.int32, device=device)
+        state_indices = torch.tensor(
+            [[1, 2, 3, 0, 0, 0]], dtype=torch.int64, device=device
+        )
+        num_seqs = torch.tensor([1], dtype=torch.int32, device=device)
+        num_tokens = torch.tensor([window], dtype=torch.int32, device=device)
+        output = torch.full(
+            (window, vh, 128), float("nan"), dtype=torch.bfloat16, device=device
+        )
+        delta_cache = torch.zeros(
+            (slots, vh, window, 128), dtype=torch.float32, device=device
+        )
+        keys_cache = torch.zeros(
+            (slots, kh, window, 128), dtype=torch.float32, device=device
+        )
+        decay_cache = torch.zeros(
+            (slots, vh, window), dtype=torch.float32, device=device
+        )
+        q_norm_scratch = torch.zeros(
+            (1, kh, window, 128), dtype=torch.float32, device=device
+        )
+        conv = SimpleNamespace(
+            x=x,
+            conv_weight=conv_weight,
+            conv_bias=None,
+            conv_state=conv_state,
+            out=torch.empty_like(x),
+            query_start_loc=query_start_loc,
+            state_slot_ids=state_slot_ids,
+            state_is_fresh=state_is_fresh,
+            num_accepted_tokens=num_accepted_tokens,
+            num_seqs=num_seqs,
+            num_tokens=num_tokens,
+        )
+        binding = SimpleNamespace(
+            a=a,
+            b=b,
+            A_log=A_log,
+            dt_bias=dt_bias,
+            recurrent_state=recurrent_state,
+            query_start_loc=query_start_loc,
+            num_accepted_tokens=num_accepted_tokens,
+            state_indices=state_indices,
+            num_seqs=num_seqs,
+            num_tokens=num_tokens,
+            output=output,
+            z=z,
+            norm_weight=norm_weight,
+            delta_cache=delta_cache,
+            keys_cache=keys_cache,
+            decay_cache=decay_cache,
+            q_norm_scratch=q_norm_scratch,
+        )
+        return binding, conv
+
+    def _prepare(cluster_supported: bool):
+        binding, conv = _make_run_buffers()
+        conv_caps = short_conv.Caps(
+            device=device,
+            mode="decode",
+            channels=channels,
+            kernel_size=4,
+            dilation=1,
+            max_tokens=window,
+            max_seqs=1,
+            max_state_slots=slots,
+            max_speculative_tokens=spec,
+            round_before_silu=True,
+        )
+        conv_plan = short_conv.plan(
+            conv_caps,
+            invocation=short_conv.invocation_from_tensors(
+                x=conv.x,
+                conv_weight=conv.conv_weight,
+                conv_state=conv.conv_state,
+                out=conv.out,
+                query_start_loc=conv.query_start_loc,
+                state_slot_ids=conv.state_slot_ids,
+                state_is_fresh=conv.state_is_fresh,
+                num_accepted_tokens=conv.num_accepted_tokens,
+                num_seqs=conv.num_seqs,
+                num_tokens=conv.num_tokens,
+            ),
+        )
+        query = GdnQuery(
+            gate_activation="silu",
+            qk_l2norm=True,
+            state_dtype="float32",
+            key_heads=kh,
+            value_heads=vh,
+            max_seqs=1,
+            max_tokens=window,
+            state_index_columns=window,
+            max_state_slots=slots,
+            null_state_index=0,
+            a_log_dtype="float32",
+            dt_bias_dtype="float32",
+            norm_weight_dtype="bfloat16",
+            state_indices_dtype="int64",
+        )
+        fused_plan = fused.plan_kda_fused_verify(
+            query,
+            conv_plan,
+            conv_weight=conv_weight,
+            norm_weight=norm_weight,
+            conv_state=conv.conv_state,
+            decay_mode="scalar_gdn",
+            round_normalized=True,
+            record_width=window,
+        )
+        with monkeypatch.context() as mp:
+            mp.setattr(
+                fused,
+                "device_cluster_launch_supported",
+                lambda _dev, _flag=cluster_supported: _flag,
+            )
+            session = PreparationSession(
+                device=device, autotune=False, compile_workers=1
+            )
+            result = session.prepare(
+                (
+                    fused_plan.request(
+                        name="fused_verify",
+                        prepare_call=lambda _state: PreparedCall(
+                            run=lambda: None, output=binding.output
+                        ),
+                    ),
+                )
+            )
+            _PREPARATIONS.append((result, session))
+            prepared = fused.prepare_kda_fused_verify(
+                binding,
+                conv,
+                plan=fused_plan,
+                decay_mode="scalar_gdn",
+                round_normalized=True,
+            )
+        return prepared, binding, conv, session
+
+    clus_prep, clus_b, clus_c, clus_session = _prepare(True)
+    ref_prep, ref_b, ref_c, ref_session = _prepare(False)
+    clus_session.freeze()
+    ref_session.freeze()
+    assert clus_prep._launch.block_v == 32
+    assert ref_prep._launch.block_v == 128
+
+    def _run_and_assert(
+        *,
+        state_idx0: int,
+        live_seqs: int,
+        live_tokens: int,
+        accepted: int,
+        iters: int = 1,
+    ) -> None:
+        for b_ns, c_ns in ((clus_b, clus_c), (ref_b, ref_c)):
+            c_ns.conv_state.copy_(conv_state_init)
+            b_ns.state_indices.zero_()
+            b_ns.state_indices[0, 0] = state_idx0
+            b_ns.num_seqs.fill_(live_seqs)
+            b_ns.num_tokens.fill_(live_tokens)
+            b_ns.num_accepted_tokens.fill_(accepted)
+            b_ns.output.fill_(float("nan"))
+            b_ns.delta_cache.zero_()
+            b_ns.keys_cache.zero_()
+            b_ns.decay_cache.zero_()
+        for _ in range(iters):
+            fused.run_kda_fused_verify(clus_prep, scale=128**-0.5, eps=1e-6)
+            fused.run_kda_fused_verify(ref_prep, scale=128**-0.5, eps=1e-6)
+        torch.cuda.synchronize(device)
+        assert bool(torch.isfinite(clus_b.output).all())
+        assert torch.equal(clus_b.output, ref_b.output)
+        assert torch.equal(clus_c.conv_state, ref_c.conv_state)
+        assert torch.equal(clus_b.delta_cache, ref_b.delta_cache)
+        assert torch.equal(clus_b.keys_cache, ref_b.keys_cache)
+        assert torch.equal(clus_b.decay_cache, ref_b.decay_cache)
+
+    # Active state, null state, zero live sequences, zero accepted, and PDL burst.
+    _run_and_assert(state_idx0=1, live_seqs=1, live_tokens=window, accepted=2)
+    _run_and_assert(state_idx0=0, live_seqs=1, live_tokens=window, accepted=2)
+    _run_and_assert(state_idx0=1, live_seqs=0, live_tokens=0, accepted=1)
+    _run_and_assert(state_idx0=1, live_seqs=1, live_tokens=window, accepted=0)
+    _run_and_assert(state_idx0=1, live_seqs=1, live_tokens=window, accepted=2, iters=20)

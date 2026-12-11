@@ -566,8 +566,8 @@ def _ld_dsm_f32(smem_u32: Uint32, cta_rank: Int32, *, loc=None, ip=None) -> Floa
                 mapa.shared::cluster.u32 remote_addr, $1, $2;
                 ld.shared::cluster.f32 $0, [remote_addr];
             }""",
-            "=f,r,r",
-            has_side_effects=False,
+            "=f,r,r,~{memory}",
+            has_side_effects=True,
             is_align_stack=False,
             asm_dialect=llvm.AsmDialect.AD_ATT,
             loc=loc,
@@ -2563,7 +2563,7 @@ def _compile_cluster_post_y_norm(
                 Int32(1),
                 current_cuda_stream(),
                 compile_spec=KernelCompileSpec.from_key(
-                    "norm.mhc.cluster_post_y_norm", 6, key
+                    "norm.mhc.cluster_post_y_norm", 7, key
                 ),
             )
     fixed_raw = (
@@ -4174,7 +4174,7 @@ def compile_cluster_allreduce_post_y_norm(
                 Int32(1),
                 current_cuda_stream(),
                 compile_spec=KernelCompileSpec.from_key(
-                    "norm.mhc.cluster_allreduce_post_y_norm", 7, key
+                    "norm.mhc.cluster_allreduce_post_y_norm", 8, key
                 ),
             )
             compiled_by_spec[(cs, resolved_t)] = compiled

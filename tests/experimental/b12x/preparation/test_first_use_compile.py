@@ -1438,6 +1438,9 @@ def test_fused_verify_compile_job_and_materialize_share_preparation_cache(monkey
     monkeypatch.setattr(_fused_verify, "b12x_compile", fake_fv_compile)
     monkeypatch.setattr(_fused_verify, "get_active_sm_count", lambda _ord: 4)
     monkeypatch.setattr(_fused_verify, "get_sm_version", lambda _ord: 120)
+    monkeypatch.setattr(
+        _fused_verify, "device_cluster_launch_supported", lambda _ord: True
+    )
     monkeypatch.setattr(_fused_verify, "current_cuda_stream", lambda: object())
     monkeypatch.setattr(
         _fused_verify, "_fake_pointer", lambda *_args, **_kwargs: object()
@@ -1535,14 +1538,31 @@ def test_fused_verify_compile_job_and_materialize_share_preparation_cache(monkey
                 assert sm3_state.launch is not job_launch
                 assert sm3_state.launch.block_v == 128
                 assert len(fv_compiles) == 3 * compiles_after_plan
+                # Disabling hardware cluster launch must miss the cache and switch block_v 32 -> 128.
                 monkeypatch.setattr(
                     _fused_verify, "get_active_sm_count", lambda _ord: 4
+                )
+                monkeypatch.setattr(
+                    _fused_verify,
+                    "device_cluster_launch_supported",
+                    lambda _ord: False,
+                )
+                nocluster_state = fv_plan._materialize(
+                    SimpleNamespace(config=None), device
+                )
+                assert nocluster_state.launch is not job_launch
+                assert nocluster_state.launch.block_v == 128
+                assert len(fv_compiles) == 4 * compiles_after_plan
+                monkeypatch.setattr(
+                    _fused_verify,
+                    "device_cluster_launch_supported",
+                    lambda _ord: True,
                 )
                 with second_scope.activate():
                     second_launch = fv_job.invoke()
                     assert second_launch is not job_launch
                     assert second_launch.block_v == 32
-                    assert len(fv_compiles) == 4 * compiles_after_plan
+                    assert len(fv_compiles) == 5 * compiles_after_plan
     finally:
         first_scope.clear()
         second_scope.clear()

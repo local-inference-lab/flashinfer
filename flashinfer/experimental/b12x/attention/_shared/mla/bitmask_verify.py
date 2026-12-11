@@ -186,7 +186,7 @@ def _ld_dsm_f32(smem_addr: Int32, peer_rank: Int32, *, loc=None, ip=None) -> Flo
                 mapa.shared::cluster.u32 raddr, $1, $2;
                 ld.shared::cluster.f32 $0, [raddr];
             }""",
-            "=f,r,r",
+            "=f,r,r,~{memory}",
             has_side_effects=True,
             is_align_stack=False,
             asm_dialect=llvm.AsmDialect.AD_ATT,
@@ -211,7 +211,7 @@ def _ld_dsm_v4_u32(
             mapa.shared::cluster.u32 raddr, $4, $5;
             ld.shared::cluster.v4.u32 {$0, $1, $2, $3}, [raddr];
         }""",
-        "=r,=r,=r,=r,r,r",
+        "=r,=r,=r,=r,r,r,~{memory}",
         has_side_effects=True,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
@@ -2867,7 +2867,7 @@ def bitmask_union_verify_mla(
     )
     spec = KernelCompileSpec.from_key(
         "attention.mla.bitmask_union_verify_m64",
-        8,
+        9,
         cache_key,
         labels=(
             "num_heads",
