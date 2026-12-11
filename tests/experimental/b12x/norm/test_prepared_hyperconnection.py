@@ -837,3 +837,127 @@ def test_prepared_swiglu_clamp_order(after, round_silu):
             graph.replay()
             torch.cuda.synchronize(device)
             torch.testing.assert_close(output, expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("tokens", (128, 1024))
+@pytest.mark.parametrize(
+    "weight_dtype,zero_centered",
+    ((torch.bfloat16, True), (torch.bfloat16, False), (torch.float32, False)),
+)
+@pytest.mark.parametrize("num_warps", (8, 10, 16))
+def test_fused4_combine_norm_bit_exact_with_packed(
+    tokens, weight_dtype, zero_centered, num_warps
+):
+    device = require_b12x()
+    generator = torch.Generator(device=device).manual_seed(707)
+    streams, hidden, eps = 4, 2560, 1e-6
+    state = torch.randn(
+        tokens, streams * hidden, generator=generator, device=device, dtype=torch.bfloat16
+    )
+    block = torch.randn(
+        tokens, hidden, generator=generator, device=device, dtype=torch.bfloat16
+    )
+    logits = torch.randn(
+        tokens, 336, generator=generator, device=device, dtype=torch.bfloat16
+    )[:, 320:324]
+    weight = (
+        torch.randn(
+            streams * hidden, generator=generator, device=device, dtype=weight_dtype
+        )
+        * 0.3
+    )
+    if not zero_centered:
+        weight.add_(1)
+    inv = FrozenMapping(
+        {
+            "operation": "combine_norm",
+            "output_mode": "provided",
+            "zero_centered": zero_centered,
+            "weight_dtype": str(weight_dtype).removeprefix("torch."),
+            "eps": eps,
+        }
+    )
+    cfg = hc.HyperConnectionConfig(
+        backend="cutedsl",
+        reduction_block_h=4096,
+        pointwise_block=256,
+        reduction_num_warps=num_warps,
+    )
+    plan_fused = hc.plan(
+        hc.Caps(
+            device=device,
+            max_tokens=tokens,
+            hidden_size=hidden,
+            streams=streams,
+            lowrank=320,
+        ),
+        invocation=inv,
+        override=cfg,
+    )
+    plan_stock = hc.plan(
+        hc.Caps(
+            device=device,
+            max_tokens=16,
+            hidden_size=hidden,
+            streams=streams,
+            lowrank=320,
+        ),
+        invocation=inv,
+        override=cfg,
+    )
+    c_fused, n_fused = torch.empty_like(state), torch.empty_like(state)
+    c_stock, n_stock = torch.empty_like(state), torch.empty_like(state)
+    with PreparationSession(
+        device=device, autotune=False, compile_workers=0
+    ) as session:
+        session.prepare(
+            (
+                plan_fused.request(
+                    name="combine_norm_fused4",
+                    prepare_call=lambda prepared: PreparedCall(
+                        run=lambda: prepared.launch(
+                            state, block, logits, weight, c_fused, n_fused, eps=eps
+                        )
+                    ),
+                ),
+                plan_stock.request(
+                    name="combine_norm_packed",
+                    prepare_call=lambda prepared: PreparedCall(
+                        run=lambda: prepared.launch(
+                            state[:16],
+                            block[:16],
+                            logits[:16],
+                            weight,
+                            c_stock[:16],
+                            n_stock[:16],
+                            eps=eps,
+                        )
+                    ),
+                ),
+            )
+        )
+        hc.run_combine_norm(
+            state,
+            block,
+            logits,
+            weight,
+            eps=eps,
+            zero_centered=zero_centered,
+            plan=plan_fused,
+            out=(c_fused, n_fused),
+        )
+        for start in range(0, tokens, 16):
+            end = min(start + 16, tokens)
+            hc.run_combine_norm(
+                state[start:end],
+                block[start:end],
+                logits[start:end],
+                weight,
+                eps=eps,
+                zero_centered=zero_centered,
+                plan=plan_stock,
+                out=(c_stock[start:end], n_stock[start:end]),
+            )
+    torch.cuda.synchronize(device)
+    torch.testing.assert_close(c_fused, c_stock, rtol=0, atol=0)
+    torch.testing.assert_close(n_fused, n_stock, rtol=0, atol=0)

@@ -118,11 +118,18 @@ def _compile_hyperconnection(query_payload, config_payload, ordinal):
         )
     if role == "combine_norm":
         packed = hidden % native._PackedCombineNorm._PACK_ELEMENTS == 0
-        cls = native._PackedCombineNorm if packed else native._CombineNorm
+        use_fused4 = packed and int(streams) == 4 and int(query.max_tokens) >= 64
+        cls = (
+            native._Fused4StreamPackedCombineNorm
+            if use_fused4
+            else (native._PackedCombineNorm if packed else native._CombineNorm)
+        )
         weight_dtype = getattr(torch, query.weight_dtype)
         return native._compile(
             (
-                "combine_norm_packed" if packed else "combine_norm",
+                "combine_norm_fused4"
+                if use_fused4
+                else ("combine_norm_packed" if packed else "combine_norm"),
                 streams,
                 hidden,
                 str(weight_dtype),
