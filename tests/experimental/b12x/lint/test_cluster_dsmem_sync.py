@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import ast
 from dataclasses import dataclass
+import itertools
 from pathlib import Path
 
 from ._ast_helpers import (
@@ -197,6 +198,71 @@ def _classify_cluster_mode_guard(test: ast.AST) -> str | None:
     if any(tok in src for tok in POSITIVE_CLUSTER_GUARD_SUBSTRINGS):
         return "positive"
     return None
+
+
+def _extract_const_expr_bool_guard(test: ast.AST) -> tuple[str, bool] | None:
+    """Extract ``(flag_name, expected_bool)`` from ``[cutlass.]const_expr([not] flag)``."""
+    if not isinstance(test, ast.Call) or _call_attr_name(test) != "const_expr":
+        return None
+    if len(test.args) != 1 or test.keywords:
+        return None
+    expr = test.args[0]
+    if (
+        isinstance(expr, ast.UnaryOp)
+        and isinstance(expr.op, ast.Not)
+        and isinstance(expr.operand, (ast.Attribute, ast.Name))
+    ):
+        return (ast.unparse(expr.operand), False)
+    if isinstance(expr, (ast.Attribute, ast.Name)):
+        return (ast.unparse(expr), True)
+    return None
+
+
+def _collect_cluster_const_flags(
+    stmts: list[ast.stmt],
+    methods: dict[str, ast.FunctionDef],
+    seen: set[str] | None = None,
+) -> list[str]:
+    """Collect compile-time boolean ``const_expr`` flags guarding cluster/DSMEM ops."""
+    if seen is None:
+        seen = set()
+    flags: set[str] = set()
+
+    def _visit(stmt_list: list[ast.stmt]) -> None:
+        for st in stmt_list:
+            if isinstance(st, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                continue
+            if isinstance(st, ast.If):
+                if _classify_cluster_mode_guard(st.test) is None:
+                    guard = _extract_const_expr_bool_guard(st.test)
+                    if guard is not None and _stmts_contain_cluster_activity(
+                        [*st.body, *st.orelse], methods, seen
+                    ):
+                        flags.add(guard[0])
+                _visit(st.body)
+                _visit(st.orelse)
+                continue
+            for attr in ("body", "orelse", "finalbody"):
+                child = getattr(st, attr, None)
+                if isinstance(child, list):
+                    _visit(child)
+            for node in ast.walk(st):
+                if (
+                    isinstance(node, ast.Call)
+                    and isinstance(node.func, ast.Attribute)
+                    and isinstance(node.func.value, ast.Name)
+                    and node.func.value.id == "self"
+                ):
+                    helper = methods.get(node.func.attr)
+                    if helper is not None and helper.name not in seen:
+                        flags.update(
+                            _collect_cluster_const_flags(
+                                helper.body, methods, seen | {helper.name}
+                            )
+                        )
+
+    _visit(stmts)
+    return sorted(flags)[:4]
 
 
 def _is_cluster_arrive_call(node: ast.Call) -> bool:
@@ -388,6 +454,7 @@ def _apply_call(
     symbol: str,
     methods: dict[str, ast.FunctionDef],
     call_stack: set[str],
+    const_env: dict[str, bool],
     violations: list[tuple[str, str, str]],
 ) -> None:
     if _is_cluster_sync_call(call):
@@ -438,6 +505,7 @@ def _apply_call(
                 call_stack=call_stack | {helper.name},
                 is_kernel_root=False,
                 has_following_cluster_activity=False,
+                const_env=const_env,
                 violations=violations,
             )
             # A helper's `return` exits only the helper, not the enclosing kernel.
@@ -485,6 +553,7 @@ def _walk_stmts(
     call_stack: set[str],
     is_kernel_root: bool,
     has_following_cluster_activity: bool,
+    const_env: dict[str, bool],
     violations: list[tuple[str, str, str]],
 ) -> _SyncState:
     for idx, stmt in enumerate(stmts):
@@ -508,6 +577,7 @@ def _walk_stmts(
                         symbol=symbol,
                         methods=methods,
                         call_stack=call_stack,
+                        const_env=const_env,
                         violations=violations,
                     )
             if is_kernel_root:
@@ -564,9 +634,18 @@ def _walk_stmts(
                     symbol=symbol,
                     methods=methods,
                     call_stack=call_stack,
+                    const_env=const_env,
                     violations=violations,
                 )
             guard = _classify_cluster_mode_guard(stmt.test)
+            if guard is None:
+                bool_guard = _extract_const_expr_bool_guard(stmt.test)
+                if bool_guard is not None and bool_guard[0] in const_env:
+                    guard = (
+                        "positive"
+                        if const_env[bool_guard[0]] == bool_guard[1]
+                        else "negative"
+                    )
             if guard == "positive":
                 state = _walk_stmts(
                     stmt.body,
@@ -577,6 +656,7 @@ def _walk_stmts(
                     call_stack=call_stack,
                     is_kernel_root=is_kernel_root,
                     has_following_cluster_activity=following_activity,
+                    const_env=const_env,
                     violations=violations,
                 )
             elif guard == "negative":
@@ -589,6 +669,7 @@ def _walk_stmts(
                     call_stack=call_stack,
                     is_kernel_root=is_kernel_root,
                     has_following_cluster_activity=following_activity,
+                    const_env=const_env,
                     violations=violations,
                 )
             else:
@@ -601,6 +682,7 @@ def _walk_stmts(
                     call_stack=call_stack,
                     is_kernel_root=is_kernel_root,
                     has_following_cluster_activity=following_activity,
+                    const_env=const_env,
                     violations=violations,
                 )
                 else_state = (
@@ -613,6 +695,7 @@ def _walk_stmts(
                         call_stack=call_stack,
                         is_kernel_root=is_kernel_root,
                         has_following_cluster_activity=following_activity,
+                        const_env=const_env,
                         violations=violations,
                     )
                     if stmt.orelse
@@ -653,6 +736,7 @@ def _walk_stmts(
                 call_stack=call_stack,
                 is_kernel_root=is_kernel_root,
                 has_following_cluster_activity=following_activity,
+                const_env=const_env,
                 violations=violations,
             )
             if pipelined:
@@ -671,6 +755,7 @@ def _walk_stmts(
                         symbol=symbol,
                         methods=methods,
                         call_stack=call_stack,
+                        const_env=const_env,
                         violations=violations,
                     )
             state = _walk_stmts(
@@ -682,6 +767,7 @@ def _walk_stmts(
                 call_stack=call_stack,
                 is_kernel_root=is_kernel_root,
                 has_following_cluster_activity=following_activity,
+                const_env=const_env,
                 violations=violations,
             )
             continue
@@ -694,6 +780,7 @@ def _walk_stmts(
                 symbol=symbol,
                 methods=methods,
                 call_stack=call_stack,
+                const_env=const_env,
                 violations=violations,
             )
 
@@ -745,50 +832,69 @@ def scan_source_for_cluster_dsmem_sync_violations(
                 seen_kernels.add(kname)
                 checked_clustered += 1
                 symbol = f"{node.name}.{kname}"
-                final_state = _walk_stmts(
-                    knode.body,
-                    _SyncState(),
-                    filename=filename,
-                    symbol=symbol,
-                    methods=methods,
-                    call_stack={kname},
-                    is_kernel_root=True,
-                    has_following_cluster_activity=False,
-                    violations=violations,
+                const_flags = _collect_cluster_const_flags(knode.body, methods)
+                envs = (
+                    [
+                        dict(zip(const_flags, vals, strict=True))
+                        for vals in itertools.product(
+                            (False, True), repeat=len(const_flags)
+                        )
+                    ]
+                    if const_flags
+                    else [{}]
                 )
-                if final_state.has_any_dsmem:
+                any_dsmem = False
+                kernel_violations: list[tuple[str, str, str]] = []
+                for env in envs:
+                    final_state = _walk_stmts(
+                        knode.body,
+                        _SyncState(),
+                        filename=filename,
+                        symbol=symbol,
+                        methods=methods,
+                        call_stack={kname},
+                        is_kernel_root=True,
+                        has_following_cluster_activity=False,
+                        const_env=env,
+                        violations=kernel_violations,
+                    )
+                    if final_state.has_any_dsmem:
+                        any_dsmem = True
+                    if not final_state.terminated:
+                        if final_state.open_dsmem_load is not None:
+                            ln, desc = final_state.open_dsmem_load
+                            kernel_violations.append(
+                                (
+                                    filename,
+                                    symbol,
+                                    f"{filename}:{ln}: {symbol} performs DSMEM load ({desc}) "
+                                    "without a trailing cluster_arrive/cluster_wait before CTA exit",
+                                )
+                            )
+                        if final_state.open_dsmem_write is not None:
+                            ln, desc = final_state.open_dsmem_write
+                            kernel_violations.append(
+                                (
+                                    filename,
+                                    symbol,
+                                    f"{filename}:{ln}: {symbol} performs DSMEM write ({desc}) "
+                                    "without a trailing cluster_arrive/cluster_wait before CTA exit",
+                                )
+                            )
+                        if final_state.unwaited_arrive is not None:
+                            ln, desc = final_state.unwaited_arrive
+                            kernel_violations.append(
+                                (
+                                    filename,
+                                    symbol,
+                                    f"{filename}:{ln}: {symbol} leaves {desc} unwaited "
+                                    "at CTA exit",
+                                )
+                            )
+                if any_dsmem:
                     checked_dsmem += 1
-                if not final_state.terminated:
-                    if final_state.open_dsmem_load is not None:
-                        ln, desc = final_state.open_dsmem_load
-                        violations.append(
-                            (
-                                filename,
-                                symbol,
-                                f"{filename}:{ln}: {symbol} performs DSMEM load ({desc}) "
-                                "without a trailing cluster_arrive/cluster_wait before CTA exit",
-                            )
-                        )
-                    if final_state.open_dsmem_write is not None:
-                        ln, desc = final_state.open_dsmem_write
-                        violations.append(
-                            (
-                                filename,
-                                symbol,
-                                f"{filename}:{ln}: {symbol} performs DSMEM write ({desc}) "
-                                "without a trailing cluster_arrive/cluster_wait before CTA exit",
-                            )
-                        )
-                    if final_state.unwaited_arrive is not None:
-                        ln, desc = final_state.unwaited_arrive
-                        violations.append(
-                            (
-                                filename,
-                                symbol,
-                                f"{filename}:{ln}: {symbol} leaves {desc} unwaited "
-                                "at CTA exit",
-                            )
-                        )
+                for item_v in dict.fromkeys(kernel_violations):
+                    violations.append(item_v)
 
     return checked_clustered, checked_dsmem, violations
 
@@ -994,6 +1100,23 @@ def test_cluster_dsmem_sync_scanner_catches_regressions_and_allows_valid_pattern
             "        cute.arch.cluster_wait()\n",
             "early return after DSMEM load",
         ),
+        # One-sided const_expr trailing arrive omits arrive when flag is False.
+        (
+            "class BadOneSidedConstExprArrive:\n"
+            "    def __call__(self, x, stream):\n"
+            "        self.kernel(x).launch(grid=(self.cluster_size, 1, 1), block=(128, 1, 1), cluster=(self.cluster_size, 1, 1), stream=stream)\n"
+            "    @cute.kernel\n"
+            "    def kernel(self, x):\n"
+            "        if const_expr(self.cluster_size > 1):\n"
+            "            cute.arch.cluster_arrive()\n"
+            "            cute.arch.cluster_wait()\n"
+            "            v = _ld_dsm_f32(x, Int32(0))\n"
+            "            if const_expr(self.early_pdl):\n"
+            "                cute.arch.cluster_arrive()\n"
+            "        if const_expr(self.cluster_size > 1):\n"
+            "            cute.arch.cluster_wait()\n",
+            "without a trailing cluster_arrive/cluster_wait before CTA exit",
+        ),
     ]
     for src, expected in bad_kernels:
         _, _, errs = scan_source_for_cluster_dsmem_sync_violations(src)
@@ -1054,6 +1177,25 @@ def test_cluster_dsmem_sync_scanner_catches_regressions_and_allows_valid_pattern
             "            cute.arch.cluster_arrive()\n"
             "            cute.arch.cluster_wait()\n"
             "            v = _ld_dsm_f32(x, Int32(0))\n"
+        ),
+        # Split-phase trailing barrier after _ld_dsm_f32 with complementary const_expr guards.
+        (
+            "class GoodSplitPhaseLoadComplementaryConstExpr:\n"
+            "    def __call__(self, x, stream):\n"
+            "        self.kernel(x).launch(grid=(self.cluster_size, 1, 1), block=(128, 1, 1), cluster=(self.cluster_size, 1, 1), stream=stream)\n"
+            "    @cute.kernel\n"
+            "    def kernel(self, x):\n"
+            "        if const_expr(self.cluster_size > 1):\n"
+            "            cute.arch.cluster_arrive()\n"
+            "            cute.arch.cluster_wait()\n"
+            "            v = _ld_dsm_f32(x, Int32(0))\n"
+            "            if const_expr(self.early_pdl):\n"
+            "                cute.arch.cluster_arrive()\n"
+            "        y = v + Float32(1.0)\n"
+            "        if const_expr(self.cluster_size > 1):\n"
+            "            if const_expr(not self.early_pdl):\n"
+            "                cute.arch.cluster_arrive()\n"
+            "            cute.arch.cluster_wait()\n"
         ),
         # Barrier-only PCIe cluster without DSMEM accesses.
         (
