@@ -336,6 +336,10 @@ def _paged_kv_tiles_per_table_entry(
 def _descriptor_row_ptrs(desc: torch.Tensor) -> torch.Tensor:
     row_bytes = int(desc.stride(0)) * desc.element_size()
     base_ptr = int(desc.data_ptr())
+    if base_ptr % 64 != 0:
+        raise RuntimeError(
+            f"TMA descriptor table must be 64-byte aligned, got 0x{base_ptr:x}"
+        )
     ptrs = [base_ptr + idx * row_bytes for idx in range(int(desc.shape[0]))]
     return copy_to_device_constant(
         torch.tensor(ptrs, dtype=torch.int64, device="cpu"),

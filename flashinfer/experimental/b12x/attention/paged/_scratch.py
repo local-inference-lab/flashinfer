@@ -450,12 +450,8 @@ def _make_plan_metadata_cache(
             plan.kv_window_start_tokens,
             device=device,
         ),
-        kv_chunk_size_ptr=_copy_int_metadata(
-            (int(plan.kv_chunk_size),), device=device
-        ),
-        total_num_rows_ptr=_copy_int_metadata(
-            (int(plan.total_q),), device=device
-        ),
+        kv_chunk_size_ptr=_copy_int_metadata((int(plan.kv_chunk_size),), device=device),
+        total_num_rows_ptr=_copy_int_metadata((int(plan.total_q),), device=device),
         kv_chunk_size=int(plan.kv_chunk_size),
         total_q=int(plan.total_q),
     )
@@ -2097,15 +2093,6 @@ class B12XPagedAttentionScratchPlan:
                 f"capacity is {self.caps.max_partial_rows}"
             )
 
-    @staticmethod
-    def _build_capacity_cu_seqlens_q(
-        *,
-        batch: int,
-        total_q_capacity: int,
-    ) -> torch.Tensor:
-        del total_q_capacity
-        return torch.arange(0, batch + 1, dtype=torch.int32, device="cpu")
-
     def prepare_graph_replay_state(
         self,
         *,
@@ -2300,9 +2287,8 @@ class B12XPagedAttentionScratchPlan:
                 dtype=torch.int32,
                 device="cpu",
             )
-            max_cu_seqlens_q = self._build_capacity_cu_seqlens_q(
-                batch=batch,
-                total_q_capacity=total_q_capacity,
+            max_cu_seqlens_q = torch.arange(
+                0, batch + 1, dtype=torch.int32, device="cpu"
             )
             plan = create_paged_plan(
                 self._plan_q[:batch],
@@ -2321,9 +2307,7 @@ class B12XPagedAttentionScratchPlan:
                 msa_block_sparse=True,
                 plan_budget=None,
                 host_q_lengths=(1,) * batch,
-                host_cache_lengths=(
-                    int(max_cache_page_count) * self.caps.page_size,
-                )
+                host_cache_lengths=(int(max_cache_page_count) * self.caps.page_size,)
                 * batch,
             )
             self._ensure_capacity(plan)
@@ -2379,10 +2363,7 @@ class B12XPagedAttentionScratchPlan:
         max_page_table = torch.empty((1,), dtype=torch.int32, device="cpu").expand(
             batch, max_page_table_width
         )
-        max_cu_seqlens_q = self._build_capacity_cu_seqlens_q(
-            batch=batch,
-            total_q_capacity=total_q_capacity,
-        )
+        max_cu_seqlens_q = torch.arange(0, batch + 1, dtype=torch.int32, device="cpu")
         plan = create_paged_plan(
             self._plan_q[:batch],
             self._plan_k_cache,
