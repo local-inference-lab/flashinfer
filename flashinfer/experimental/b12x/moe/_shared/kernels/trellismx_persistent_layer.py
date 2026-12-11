@@ -184,6 +184,7 @@ from .persistent_layer._layout import (
     materialize_default_executor,
     resolve_cuda_device_index,
     resolve_layer_max_rows,
+    resolve_persistent_sm_count,
     validate_compiled_meta,
     validate_full_tail_attn_inputs,
     validate_positions_tensor,
@@ -1295,7 +1296,7 @@ class TrellisMXPreFFNMegakernel:
         oa: int | None = None,
         max_rows: int = 96,
         ctas_per_sm: int = 2,
-        sm_count: int = 188,
+        sm_count: int | None = None,
         use_pdl: bool = True,
         score_func: str = "sqrtsoftplus",
         world_size: int = 1,
@@ -1382,9 +1383,7 @@ class TrellisMXPreFFNMegakernel:
         )
 
         self.ctas_per_sm = int(ctas_per_sm)
-        self.sm_count = int(sm_count)
-        if self.sm_count <= 0:
-            raise ValueError(f"sm_count must be positive, got {self.sm_count}")
+        self.sm_count = resolve_persistent_sm_count(sm_count)
         self.grid_ctas = self.sm_count * self.ctas_per_sm
         self.use_pdl = bool(use_pdl)
         self.score_func = str(score_func)
@@ -3277,7 +3276,7 @@ class TrellisMXPostFFNMegakernel:
         hidden: int = LAYER_HIDDEN,
         max_rows: int = 96,
         ctas_per_sm: int = 2,
-        sm_count: int = 188,
+        sm_count: int | None = None,
         use_pdl: bool = True,
         world_size: int = 1,
         fp16_route_output: bool = False,
@@ -3307,9 +3306,7 @@ class TrellisMXPostFFNMegakernel:
         self.hidden = int(hidden)
         self.max_rows = int(max_rows)
         self.ctas_per_sm = int(ctas_per_sm)
-        self.sm_count = int(sm_count)
-        if self.sm_count <= 0:
-            raise ValueError(f"sm_count must be positive, got {self.sm_count}")
+        self.sm_count = resolve_persistent_sm_count(sm_count)
         self.grid_ctas = self.sm_count * self.ctas_per_sm
         self.use_pdl = bool(use_pdl)
         self.world_size = int(world_size)

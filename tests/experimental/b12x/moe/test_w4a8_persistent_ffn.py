@@ -402,16 +402,64 @@ def test_workspace_layout_and_validation_contracts():
     for key in ("y_fp8_b12x", "y_fp8_ptx", "inter_fp8_b12x", "inter_sf", "ctrl"):
         assert layout_768[key][0] % 128 == 0
 
-    with pytest.raises(ValueError):
-        W4A8PersistentFFNMegakernel(256, 6)
-    with pytest.raises(ValueError):
-        W4A8PersistentFFNMegakernel(384, 6, intermediate=640)
-    with pytest.raises(ValueError):
-        W4A8PersistentFFNMegakernel(384, 6, ctas_per_sm=3)
-    with pytest.raises(ValueError):
-        W4A8PersistentFFNMegakernel(384, 6, score_func="softmax")
+    with pytest.raises(ValueError, match=r"supports \(384, 6\) or \(128, 3\)"):
+        W4A8PersistentFFNMegakernel(256, 6, sm_count=188)
+    with pytest.raises(ValueError, match="requires hidden=5120"):
+        W4A8PersistentFFNMegakernel(384, 6, intermediate=640, sm_count=188)
+    with pytest.raises(ValueError, match="ctas_per_sm must be 1 or 2"):
+        W4A8PersistentFFNMegakernel(384, 6, ctas_per_sm=3, sm_count=188)
+    with pytest.raises(ValueError, match="score_func must be"):
+        W4A8PersistentFFNMegakernel(384, 6, score_func="softmax", sm_count=188)
     with pytest.raises(ValueError):
         persistent_ffn_workspace_nbytes(640)
+
+
+def test_persistent_megakernels_resolve_sm_count_from_active_device(monkeypatch):
+    from b12x.moe._shared.kernels.persistent_layer import _layout
+    from b12x.moe._shared.kernels.trellismx_persistent_layer import (
+        TrellisMXPostFFNMegakernel,
+        TrellisMXPreFFNMegakernel,
+    )
+    from b12x.moe._shared.kernels.w4a8_persistent_layer import (
+        W4A8PersistentLayerMegakernel,
+    )
+
+    factories = (
+        ("ffn", lambda **kw: W4A8PersistentFFNMegakernel(384, 6, **kw)),
+        ("layer", lambda **kw: W4A8PersistentLayerMegakernel(**kw)),
+        ("trellis_pre", lambda **kw: TrellisMXPreFFNMegakernel(**kw)),
+        ("trellis_post", lambda **kw: TrellisMXPostFFNMegakernel(**kw)),
+    )
+
+    # 1. Explicit sm_count validation (non-positive & bool) without CUDA.
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    for name, build in factories:
+        with pytest.raises(ValueError, match="sm_count is required"):
+            build()
+        for bad in (0, -1):
+            with pytest.raises(ValueError, match="sm_count must be positive"):
+                build(sm_count=bad)
+        with pytest.raises(ValueError, match="sm_count must be an int"):
+            build(sm_count=True)
+
+    # 2. Structural checks run before sm_count resolution on W4A8PersistentFFNMegakernel.
+    with pytest.raises(ValueError, match=r"supports \(384, 6\) or \(128, 3\)"):
+        W4A8PersistentFFNMegakernel(256, 6)
+
+    # 3. Dynamic active-device SM count across non-188-SM SM120 SKUs (170, 110, 84 SMs).
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    for sku_sms in (170, 110, 84):
+        monkeypatch.setattr(_layout, "get_active_sm_count", lambda _dev, n=sku_sms: n)
+        for name, build in factories:
+            k = build(ctas_per_sm=2)
+            assert k.sm_count == sku_sms, name
+            assert k.grid_ctas == sku_sms * 2, name
+
+    # 4. Undersized derived grid (84 SMs * 1 CTA/SM < min_grid) fails closed on pre-FFN.
+    monkeypatch.setattr(_layout, "get_active_sm_count", lambda _dev: 84)
+    with pytest.raises(ValueError, match="grid_ctas"):
+        TrellisMXPreFFNMegakernel(ctas_per_sm=1)
 
 
 @pytest.mark.parametrize("num_experts,top_k", [(384, 6), (128, 3)])

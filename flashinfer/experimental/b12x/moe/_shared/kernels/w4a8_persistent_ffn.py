@@ -88,6 +88,7 @@ from .persistent_layer._layout import (
     materialize_default_executor,
     resolve_cuda_device_index,
     resolve_layer_max_rows,
+    resolve_persistent_sm_count,
     validate_compiled_meta,
     validate_positions_tensor,
     validate_rank_and_world_size,
@@ -628,7 +629,7 @@ class W4A8PersistentFFNMegakernel:
         intermediate: int = PERSISTENT_FFN_INTER,
         max_rows: int = 8,
         ctas_per_sm: int = 2,
-        sm_count: int = 188,
+        sm_count: int | None = None,
         use_pdl: bool = True,
         score_func: str = "sqrtsoftplus",
         csf_inline: bool = False,
@@ -643,7 +644,6 @@ class W4A8PersistentFFNMegakernel:
         intermediate = int(intermediate)
         max_rows = int(max_rows)
         ctas_per_sm = int(ctas_per_sm)
-        sm_count = int(sm_count)
         world_size = int(world_size)
         if (num_experts, top_k) not in ((384, 6), (128, 3)):
             raise ValueError(
@@ -771,8 +771,8 @@ class W4A8PersistentFFNMegakernel:
         self._ws_off_epoch = self._ws_off_ctrl + 23 * 4
 
         self.ctas_per_sm = ctas_per_sm
-        self.sm_count = sm_count
-        self.grid_ctas = sm_count * ctas_per_sm
+        self.sm_count = resolve_persistent_sm_count(sm_count)
+        self.grid_ctas = self.sm_count * ctas_per_sm
         self.use_pdl = bool(use_pdl)
         self.score_func = score_func
         self.csf_inline = bool(csf_inline)

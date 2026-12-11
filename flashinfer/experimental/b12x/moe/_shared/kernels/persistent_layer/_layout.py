@@ -11,6 +11,7 @@ import warnings
 import torch
 
 from b12x._lib.compile_plan import CompiledCuTeProgram, DeferredCuTeKernel, planning
+from b12x._lib.utils.device import get_active_sm_count
 
 from ._push_v2 import (
     PUSH_V2_CHUNKS,
@@ -455,6 +456,21 @@ def persistent_layer_workspace_layout(
     """Return 128-byte aligned byte offsets and sizes for all persistent-layer workspace buffers."""
     args = _resolve_layer_layout_args(intermediate, max_rows, oa, full_tail)
     return dict(_persistent_layer_workspace_layout_cached(*args))
+
+
+def resolve_persistent_sm_count(sm_count: int | None) -> int:
+    """Resolve persistent megakernel SM count from explicit arg or active CUDA device."""
+    if sm_count is None:
+        if not torch.cuda.is_available():
+            raise ValueError("sm_count is required when no CUDA device is available")
+        resolved = int(get_active_sm_count(torch.cuda.current_device()))
+    else:
+        if isinstance(sm_count, bool):
+            raise ValueError(f"sm_count must be an int, got {type(sm_count).__name__}")
+        resolved = int(sm_count)
+    if resolved <= 0:
+        raise ValueError(f"sm_count must be positive, got {resolved}")
+    return resolved
 
 
 def persistent_layer_workspace_nbytes(

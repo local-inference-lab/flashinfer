@@ -140,6 +140,7 @@ from .persistent_layer._layout import (
     persistent_layer_workspace_nbytes,
     resolve_cuda_device_index,
     resolve_layer_max_rows,
+    resolve_persistent_sm_count,
     validate_compiled_meta,
     validate_full_tail_attn_inputs,
     validate_positions_tensor,
@@ -187,7 +188,7 @@ class W4A8PersistentLayerMegakernel(W4A8PersistentFFNMegakernel):
         oa: int | None = None,
         max_rows: int = 96,
         ctas_per_sm: int = 2,
-        sm_count: int = 188,
+        sm_count: int | None = None,
         use_pdl: bool = True,
         score_func: str = "sqrtsoftplus",
         csf_inline: bool = False,
@@ -359,8 +360,8 @@ class W4A8PersistentLayerMegakernel(W4A8PersistentFFNMegakernel):
         self._ws_off_epoch = self._ws_off_ctrl + CTRL_EPOCH * 4
 
         self.ctas_per_sm = ctas_per_sm
-        self.sm_count = sm_count
-        self.grid_ctas = sm_count * ctas_per_sm
+        self.sm_count = resolve_persistent_sm_count(sm_count)
+        self.grid_ctas = self.sm_count * ctas_per_sm
         self.use_pdl = bool(use_pdl)
         self.score_func = score_func
         self.csf_inline = bool(csf_inline)
