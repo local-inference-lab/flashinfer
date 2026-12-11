@@ -1489,3 +1489,51 @@ def test_h24_prefill_strided_2d_mxfp8_output_gpu(num_splits: int) -> None:
     assert torch.equal(sc_strided.view(torch.uint8), sc_contig.view(torch.uint8))
     assert torch.equal(lse_strided, lse_contig)
     assert (backing_u8[:, group_width:] == sentinel).all()
+
+
+def test_dynamic_sm_count_scales_cw32_and_c1_fast_merge() -> None:
+    """CW32 CTA budget and C=1 fast-merge grid scale with device sm_count (not hardcoded 188)."""
+    from b12x.attention._shared.mla.h24_decode import should_use_cw32
+    from b12x.attention._shared.mla.merge import plan_reg_direct_launch
+
+    # SWA-only draft C=16: 70 rows * 3 splits = 210 CTAs fits 2*188=376 and 2*170=340,
+    # but exceeds 2*84=168 (RTX 5080) and must be disabled there.
+    en_188, _, sp_188 = should_use_cw32(
+        70,
+        has_extra=False,
+        topk=192,
+        extra_topk=0,
+        num_splits=3,
+        chunks_per_split=1,
+        max_chunks_per_row=32,
+        sm_count=188,
+    )
+    en_170, _, sp_170 = should_use_cw32(
+        70,
+        has_extra=False,
+        topk=192,
+        extra_topk=0,
+        num_splits=3,
+        chunks_per_split=1,
+        max_chunks_per_row=32,
+        sm_count=170,
+    )
+    en_84, _, _ = should_use_cw32(
+        70,
+        has_extra=False,
+        topk=192,
+        extra_topk=0,
+        num_splits=3,
+        chunks_per_split=1,
+        max_chunks_per_row=32,
+        sm_count=84,
+    )
+    assert (en_188, sp_188) == (True, 3)
+    assert (en_170, sp_170) == (True, 3)
+    assert en_84 is False
+
+    # C=1 fast merge bounds total_ctas <= sm_count across diverse SM120 SKUs.
+    for sm_count in (48, 84, 170, 188):
+        plan = plan_reg_direct_launch(8, 24, 20, sm_count=sm_count)
+        assert plan["total_ctas"] <= sm_count
+        assert plan["heads_per_cta"] >= 1

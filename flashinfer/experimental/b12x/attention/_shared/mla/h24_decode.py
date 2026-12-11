@@ -118,7 +118,7 @@ QK_RED_FLOATS = 6 * 128  # 3072 B SOA split-K=2 QK reduction scratch
 C1_CW32_MAX_ROWS = 8
 C16_CW32_MIN_ROWS = 47
 C16_CW32_MAX_ROWS = 62
-C16_CW32_MAX_CTAS = 376  # 2 CTAs/SM x 188 SMs on SM120
+C16_CW32_CTAS_PER_SM = 2
 DRAFT_C16_SPLIT_MIN_ROWS = 60
 DRAFT_C16_SPLIT_MAX_ROWS = 80
 SPLIT_SWA_HISTORY_TOKENS = 128
@@ -333,6 +333,7 @@ def should_use_cw32(
     direct_output: bool = False,
     return_lse: bool = False,
     enable_c16_cw32: bool = False,
+    sm_count: int | None = None,
 ) -> tuple[bool, int, int]:
     """Return ``(enabled, cw32_main_chunks, cw32_splits)`` for SM120 CW32 H24 decode.
 
@@ -340,12 +341,12 @@ def should_use_cw32(
     - C=1 (``1 <= rows <= 8``): doubles maximal single-chunk dual-cache decode
       (``S=10 -> S=20``, ``CAND_WINDOW=32``, ``cps=1``).
     - C=16 (``47 <= rows <= 62``, opt-in ``enable_c16_cw32=True``): 2-CTA/SM
-      ``single_buf=True`` at ``S = 2 * num_splits`` (<= 376 CTAs).
+      ``single_buf=True`` at ``S = 2 * num_splits`` (<= ``2 * sm_count`` CTAs).
 
     SWA-only (``has_extra=False``):
     - C=1 (``1 <= rows <= 8``): single-chunk zero-loop cw32 (``S=4`` / ``S=5``).
     - Draft C=16 (``60 <= rows <= 80``, ``topk > 128``, ``num_splits == 3``):
-      2-CTA/SM ``single_buf=True`` cw32 at ``S=3``.
+      2-CTA/SM ``single_buf=True`` cw32 at ``S=3`` (<= ``2 * sm_count`` CTAs).
     """
     if direct_output or return_lse:
         return False, 0, 0
@@ -354,6 +355,16 @@ def should_use_cw32(
         return False, 0, 0
     r = int(rows)
     cw32_main = (tk + CAND_WINDOW_32 - 1) // CAND_WINDOW_32
+    if sm_count is not None:
+        max_c16_ctas = max(0, int(sm_count)) * C16_CW32_CTAS_PER_SM
+    elif torch.cuda.is_available():
+        from b12x._lib.utils.device import get_active_sm_count
+
+        max_c16_ctas = (
+            int(get_active_sm_count(torch.cuda.current_device())) * C16_CW32_CTAS_PER_SM
+        )
+    else:
+        max_c16_ctas = 0
 
     if not has_extra:
         if 1 <= r <= C1_CW32_MAX_ROWS:
@@ -375,7 +386,7 @@ def should_use_cw32(
                 int(num_splits) != target_splits
                 or cw32_main <= target_splits
                 or int(max_chunks_per_row) < target_splits
-                or r * target_splits > C16_CW32_MAX_CTAS
+                or r * target_splits > max_c16_ctas
             ):
                 return False, 0, 0
             return True, cw32_main, target_splits
@@ -407,7 +418,7 @@ def should_use_cw32(
         if (
             cw32_splits <= int(num_splits)
             or int(max_chunks_per_row) < cw32_splits
-            or r * cw32_splits > C16_CW32_MAX_CTAS
+            or r * cw32_splits > max_c16_ctas
         ):
             return False, 0, 0
         return True, cw32_main, cw32_splits
@@ -7143,6 +7154,7 @@ def run_h24_decode(
                 max_chunks_per_row=32,
                 direct_output=(planned_splits == 1),
                 return_lse=return_lse,
+                sm_count=sm_count,
             )
             if auto_cw32:
                 cw_i = CAND_WINDOW_32

@@ -3402,6 +3402,7 @@ def prepare_unified_decode_launch(
             max_chunks_per_row=max_chunks,
             direct_output=direct_output,
             return_lse=bool(return_lse),
+            sm_count=sm_count,
         )
         h24_fused_merge = bool(
             not direct_output
@@ -3930,6 +3931,7 @@ def run_unified_decode(
             max_chunks_per_row=max_chunks,
             direct_output=direct_output,
             return_lse=bool(return_lse),
+            sm_count=sm_count,
         )
         h24_fused_merge = bool(
             not direct_output

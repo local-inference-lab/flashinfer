@@ -238,7 +238,6 @@ _REG_MERGE_MODE_BASE = 1
 _REG_MERGE_MODE_SPLIT_D = 2
 _REG_MERGE_MODE_C1_FAST = 3
 _C1_FAST_MAX_M = 8
-_C1_FAST_MAX_CTAS = 188
 _SPLIT_D_MAX_M = 96
 
 
@@ -329,29 +328,44 @@ def _select_split_d_heads_per_cta(m: Int32, num_heads: Int32) -> Int32:
     return heads_per_cta
 
 
-def _c1_fast_heads_per_cta(m: int, num_heads: int) -> int:
-    """Heads per CTA for C=1 zero-SMEM fast merge, guaranteeing grid <= 188 CTAs."""
+def _resolve_c1_fast_max_ctas(max_ctas: int | None, device=None) -> int:
+    if max_ctas is not None:
+        val = int(max_ctas)
+        if val <= 0:
+            raise ValueError(f"c1_fast_max_ctas must be positive, got {val}")
+        return val
+    if torch.cuda.is_available():
+        from b12x._lib.utils.device import get_active_sm_count
+
+        dev = torch.cuda.current_device() if device is None else device
+        return max(1, int(get_active_sm_count(dev)))
+    raise ValueError(
+        "sm_count / c1_fast_max_ctas is required for C=1 fast merge when no CUDA device is available"
+    )
+
+
+def _c1_fast_heads_per_cta(m: int, num_heads: int, max_ctas: int) -> int:
+    """Heads per CTA for C=1 zero-SMEM fast merge, guaranteeing grid <= max_ctas."""
     m_i = max(1, int(m))
     h_i = max(1, int(num_heads))
-    heads_per_cta = max(1, (m_i * h_i + _C1_FAST_MAX_CTAS - 1) // _C1_FAST_MAX_CTAS)
+    cap = max(1, int(max_ctas))
+    heads_per_cta = max(1, (m_i * h_i + cap - 1) // cap)
     while (
-        heads_per_cta < h_i
-        and m_i * ((h_i + heads_per_cta - 1) // heads_per_cta) > _C1_FAST_MAX_CTAS
+        heads_per_cta < h_i and m_i * ((h_i + heads_per_cta - 1) // heads_per_cta) > cap
     ):
         heads_per_cta += 1
     return heads_per_cta
 
 
 @cute.jit
-def _select_c1_fast_heads_per_cta(m: Int32, num_heads: Int32) -> Int32:
-    heads_per_cta = (m * num_heads + Int32(_C1_FAST_MAX_CTAS - 1)) // Int32(
-        _C1_FAST_MAX_CTAS
-    )
+def _select_c1_fast_heads_per_cta(m: Int32, num_heads: Int32, max_ctas: Int32) -> Int32:
+    heads_per_cta = (m * num_heads + max_ctas - Int32(1)) // max_ctas
     if heads_per_cta < Int32(1):
         heads_per_cta = Int32(1)
-    while heads_per_cta < num_heads and m * (
-        (num_heads + heads_per_cta - Int32(1)) // heads_per_cta
-    ) > Int32(_C1_FAST_MAX_CTAS):
+    while (
+        heads_per_cta < num_heads
+        and m * ((num_heads + heads_per_cta - Int32(1)) // heads_per_cta) > max_ctas
+    ):
         heads_per_cta = heads_per_cta + Int32(1)
     return heads_per_cta
 
@@ -361,13 +375,16 @@ def plan_reg_direct_launch(
     num_heads: int,
     static_num_chunks: int | None,
     head_dim: int = _MLA_NOPE_DIM,
+    *,
+    sm_count: int | None = None,
 ) -> dict[str, int]:
     """Return launch geometry & warp utilization metrics for CPU/GPU verification."""
     m_i = int(m)
     h_i = int(num_heads)
     mode = _select_reg_direct_mode(m_i, static_num_chunks, head_dim)
     if mode == _REG_MERGE_MODE_C1_FAST:
-        hpc = _c1_fast_heads_per_cta(m_i, h_i)
+        max_ctas = _resolve_c1_fast_max_ctas(sm_count)
+        hpc = _c1_fast_heads_per_cta(m_i, h_i, max_ctas)
         grid_y = (h_i + hpc - 1) // hpc
         return {
             "mode": mode,
@@ -1226,6 +1243,7 @@ class SparseMLASplitDecodeMergeKernel:
         reg_direct: bool = False,
         m_hint: int | None = None,
         reg_direct_mode: int | None = None,
+        c1_fast_max_ctas: int | None = None,
     ):
         self.static_num_chunks = static_num_chunks
         self.vector_output = bool(vector_output)
@@ -1247,6 +1265,11 @@ class SparseMLASplitDecodeMergeKernel:
             mode = _REG_MERGE_MODE_LEGACY
         self.reg_direct_mode = mode
         self.reg_direct = mode != _REG_MERGE_MODE_LEGACY
+        self.c1_fast_max_ctas = (
+            _resolve_c1_fast_max_ctas(c1_fast_max_ctas)
+            if mode == _REG_MERGE_MODE_C1_FAST
+            else 0
+        )
 
     @cute.jit
     def __call__(
@@ -1259,7 +1282,7 @@ class SparseMLASplitDecodeMergeKernel:
     ):
         if cutlass.const_expr(self.reg_direct_mode == _REG_MERGE_MODE_C1_FAST):
             heads_per_cta = _select_c1_fast_heads_per_cta(
-                output.shape[0], output.shape[1]
+                output.shape[0], output.shape[1], Int32(self.c1_fast_max_ctas)
             )
             grid_y = (output.shape[1] + heads_per_cta - Int32(1)) // heads_per_cta
             self.kernel_reg_direct_c1_fast(
@@ -1437,6 +1460,7 @@ class SparseMLASplitDecodeSinkMergeKernel:
         reg_direct: bool = False,
         m_hint: int | None = None,
         reg_direct_mode: int | None = None,
+        c1_fast_max_ctas: int | None = None,
     ):
         self.static_num_chunks = static_num_chunks
         self.vector_output = bool(vector_output)
@@ -1458,6 +1482,11 @@ class SparseMLASplitDecodeSinkMergeKernel:
             mode = _REG_MERGE_MODE_LEGACY
         self.reg_direct_mode = mode
         self.reg_direct = mode != _REG_MERGE_MODE_LEGACY
+        self.c1_fast_max_ctas = (
+            _resolve_c1_fast_max_ctas(c1_fast_max_ctas)
+            if mode == _REG_MERGE_MODE_C1_FAST
+            else 0
+        )
 
     @cute.jit
     def __call__(
@@ -1471,7 +1500,7 @@ class SparseMLASplitDecodeSinkMergeKernel:
     ):
         if cutlass.const_expr(self.reg_direct_mode == _REG_MERGE_MODE_C1_FAST):
             heads_per_cta = _select_c1_fast_heads_per_cta(
-                output.shape[0], output.shape[1]
+                output.shape[0], output.shape[1], Int32(self.c1_fast_max_ctas)
             )
             grid_y = (output.shape[1] + heads_per_cta - Int32(1)) // heads_per_cta
             self.kernel_reg_direct_c1_fast(
@@ -1654,6 +1683,7 @@ def _build_sparse_mla_split_merge_kernel(
     reg_direct: bool = False,
     m_hint: int | None = None,
     reg_direct_mode: int | None = None,
+    c1_fast_max_ctas: int | None = None,
 ) -> SparseMLASplitDecodeMergeKernel:
     return SparseMLASplitDecodeMergeKernel(
         static_num_chunks,
@@ -1663,6 +1693,7 @@ def _build_sparse_mla_split_merge_kernel(
         reg_direct=reg_direct,
         m_hint=m_hint,
         reg_direct_mode=reg_direct_mode,
+        c1_fast_max_ctas=c1_fast_max_ctas,
     )
 
 
@@ -1675,6 +1706,7 @@ def _build_sparse_mla_split_sink_merge_kernel(
     reg_direct: bool = False,
     m_hint: int | None = None,
     reg_direct_mode: int | None = None,
+    c1_fast_max_ctas: int | None = None,
 ) -> SparseMLASplitDecodeSinkMergeKernel:
     return SparseMLASplitDecodeSinkMergeKernel(
         static_num_chunks,
@@ -1684,6 +1716,7 @@ def _build_sparse_mla_split_sink_merge_kernel(
         reg_direct=reg_direct,
         m_hint=m_hint,
         reg_direct_mode=reg_direct_mode,
+        c1_fast_max_ctas=c1_fast_max_ctas,
     )
 
 
@@ -1751,6 +1784,11 @@ def _sparse_mla_split_decode_merge_flat_launch(
         m_rows, static_num_chunks_or_none, int(output.shape[2])
     )
     reg_direct = reg_direct_mode != _REG_MERGE_MODE_LEGACY
+    c1_fast_max_ctas = (
+        _resolve_c1_fast_max_ctas(None, device=output.device)
+        if reg_direct_mode == _REG_MERGE_MODE_C1_FAST
+        else 0
+    )
     if not has_attn_sink:
         merge_args = (
             _to_kernel_tensor(tmp_output, _torch_to_cutlass_dtype(tmp_output.dtype)),
@@ -1766,6 +1804,7 @@ def _sparse_mla_split_decode_merge_flat_launch(
             use_pdl=use_pdl,
             reg_direct=reg_direct,
             reg_direct_mode=reg_direct_mode,
+            c1_fast_max_ctas=c1_fast_max_ctas if c1_fast_max_ctas > 0 else None,
         )
         merge_cache_key = (
             _tensor_compile_key(
@@ -1793,10 +1832,11 @@ def _sparse_mla_split_decode_merge_flat_launch(
             int(vector_partials),
             int(use_pdl),
             int(reg_direct_mode),
+            int(c1_fast_max_ctas),
         )
         merge_spec = KernelCompileSpec.from_key(
             "attention.mla.merge",
-            13,
+            14,
             merge_cache_key,
             labels=(
                 "tmp_output",
@@ -1810,6 +1850,7 @@ def _sparse_mla_split_decode_merge_flat_launch(
                 "vector_partials",
                 "use_pdl",
                 "reg_direct_mode",
+                "c1_fast_max_ctas",
             ),
         )
         return b12x_launch(
@@ -1834,6 +1875,7 @@ def _sparse_mla_split_decode_merge_flat_launch(
         use_pdl=use_pdl,
         reg_direct=reg_direct,
         reg_direct_mode=reg_direct_mode,
+        c1_fast_max_ctas=c1_fast_max_ctas if c1_fast_max_ctas > 0 else None,
     )
     merge_cache_key = (
         _tensor_compile_key(
@@ -1863,10 +1905,11 @@ def _sparse_mla_split_decode_merge_flat_launch(
         int(vector_partials),
         int(use_pdl),
         int(reg_direct_mode),
+        int(c1_fast_max_ctas),
     )
     merge_spec = KernelCompileSpec.from_key(
         "attention.mla.sink_merge",
-        13,
+        14,
         merge_cache_key,
         labels=(
             "tmp_output",
@@ -1882,6 +1925,7 @@ def _sparse_mla_split_decode_merge_flat_launch(
             "vector_partials",
             "use_pdl",
             "reg_direct_mode",
+            "c1_fast_max_ctas",
         ),
     )
     return b12x_launch(
