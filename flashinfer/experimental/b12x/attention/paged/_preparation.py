@@ -459,16 +459,8 @@ def _install_graph_replay_state(
             window_left=window_left,
         )
         return
-    page_table = (
-        (
-            torch.arange(
-                caps.max_page_table_width, dtype=torch.int32, device=caps.device
-            )
-            % caps.num_cache_pages
-        )
-        .unsqueeze(0)
-        .expand(caps.max_batch, -1)
-        .contiguous()
+    page_table = torch.empty((1,), dtype=torch.int32, device="cpu").expand(
+        caps.max_batch, caps.max_page_table_width
     )
     geometry = dict(
         device=caps.device,
@@ -486,10 +478,11 @@ def _install_graph_replay_state(
     if caps.mode == "verify":
         capacity = plan_verify_graph_capacity(**geometry, query_len=query_len)
         cu_seqlens_q = (
-            torch.arange(caps.max_batch + 1, dtype=torch.int32, device=caps.device)
+            torch.arange(caps.max_batch + 1, dtype=torch.int32, device="cpu")
             * query_len
         )
         active_total_q = caps.max_batch * query_len
+        host_q_lengths = (query_len,) * caps.max_batch
     else:
         capacity = plan_extend_graph_capacity(
             **geometry,
@@ -497,16 +490,17 @@ def _install_graph_replay_state(
             graph_ctas_per_sm=graph_ctas_per_sm,
         )
         cu_seqlens_q = torch.arange(
-            caps.max_batch + 1, dtype=torch.int32, device=caps.device
+            caps.max_batch + 1, dtype=torch.int32, device="cpu"
         )
         cu_seqlens_q[-1] = caps.max_total_q
         active_total_q = caps.max_total_q
+        host_q_lengths = (1,) * (caps.max_batch - 1) + (
+            caps.max_total_q - (caps.max_batch - 1),
+        )
     cache_tokens = int(capacity.representative_cache_seqlen)
     scratch_plan.prepare_graph_replay_state(
         page_table=page_table,
-        cache_seqlens=torch.full(
-            (caps.max_batch,), cache_tokens, dtype=torch.int32, device=caps.device
-        ),
+        cache_seqlens=torch.empty((caps.max_batch,), dtype=torch.int32, device="cpu"),
         cu_seqlens_q=cu_seqlens_q,
         active_total_q=active_total_q,
         window_left=window_left,
@@ -514,6 +508,8 @@ def _install_graph_replay_state(
         fixed_split_size=caps.config.chunk_pages_lut()[-1]
         if caps.msa_block_sparse and caps.mode == "verify" and caps.config is not None
         else -1,
+        host_q_lengths=host_q_lengths,
+        host_cache_lengths=(cache_tokens,) * caps.max_batch,
     )
 
 

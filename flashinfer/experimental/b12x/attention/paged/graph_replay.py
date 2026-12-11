@@ -10,6 +10,7 @@ import triton
 import triton.language as tl
 
 from b12x._lib.compile_plan import launch_triton
+from b12x._lib.device_constants import copy_to_device_constant
 
 _DECODE_BLOCK_CHUNKS = 128
 _DECODE_BLOCK_PAGES = 128
@@ -1030,14 +1031,15 @@ def make_decode_chunk_pages_lut_tensor(
         raise ValueError("decode chunk-pages LUT must be non-empty")
     if any(int(chunk_pages) <= 0 for chunk_pages in decode_chunk_pages_lut):
         raise ValueError("decode chunk-pages LUT must contain only positive values")
-    return torch.tensor(
+    cpu_lut = torch.tensor(
         (
             int(decode_chunk_pages_lut[0]),
             *(int(chunk_pages) for chunk_pages in decode_chunk_pages_lut),
         ),
         dtype=torch.int32,
-        device=device,
+        device="cpu",
     )
+    return copy_to_device_constant(cpu_lut, device)
 
 
 def summarize_decode_chunk_pages_lut(
