@@ -28,6 +28,11 @@ from __future__ import annotations
 import ast
 from pathlib import Path
 
+from ._ast_helpers import (
+    call_attr_name as _call_attr_name,
+    resolve_launched_kernel_name as _resolve_launched_kernel_name,
+)
+
 REPO = Path(__file__).resolve().parents[4]
 EXP = REPO / "flashinfer/experimental/b12x"
 
@@ -64,15 +69,6 @@ INTERNAL_DISJOINT_STORE_BEFORE_WAIT_ALLOWLIST = frozenset(
         ),
     }
 )
-
-
-def _call_attr_name(node: ast.Call) -> str | None:
-    func = node.func
-    if isinstance(func, ast.Name):
-        return func.id
-    if isinstance(func, ast.Attribute):
-        return func.attr
-    return None
 
 
 def _is_wait_call(node: ast.AST) -> bool:
@@ -269,24 +265,6 @@ def _scan_stmts_before_wait(
         continue
 
     return early_stores, early_launches, reached_wait
-
-
-def _resolve_launched_kernel_name(
-    launch_call: ast.Call, enclosing_fn: ast.FunctionDef
-) -> str | None:
-    target = launch_call.func.value  # type: ignore[attr-defined]
-    if isinstance(target, ast.Call) and isinstance(target.func, ast.Attribute):
-        return target.func.attr
-    if isinstance(target, ast.Name):
-        for st in ast.walk(enclosing_fn):
-            if isinstance(st, ast.Assign):
-                for lhs in st.targets:
-                    if isinstance(lhs, ast.Name) and lhs.id == target.id:
-                        if isinstance(st.value, ast.Call) and isinstance(
-                            st.value.func, ast.Attribute
-                        ):
-                            return st.value.func.attr
-    return None
 
 
 def _collect_expr_names(expr: ast.AST) -> set[str]:

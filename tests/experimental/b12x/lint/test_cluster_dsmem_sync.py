@@ -28,6 +28,13 @@ import ast
 from dataclasses import dataclass
 from pathlib import Path
 
+from ._ast_helpers import (
+    call_attr_name as _call_attr_name,
+    const_int as _const_int,
+    const_str as _const_str,
+    resolve_launched_kernel_name as _resolve_launched_kernel_name,
+)
+
 REPO = Path(__file__).resolve().parents[4]
 EXP = REPO / "flashinfer/experimental/b12x"
 
@@ -110,27 +117,6 @@ class _SyncState:
         )
 
 
-def _call_attr_name(node: ast.Call) -> str | None:
-    func = node.func
-    if isinstance(func, ast.Name):
-        return func.id
-    if isinstance(func, ast.Attribute):
-        return func.attr
-    return None
-
-
-def _const_str(node: ast.AST | None) -> str | None:
-    if isinstance(node, ast.Constant) and isinstance(node.value, str):
-        return node.value
-    return None
-
-
-def _const_int(node: ast.AST | None) -> int | None:
-    if isinstance(node, ast.Constant) and type(node.value) is int:
-        return node.value
-    return None
-
-
 def _is_unit_cluster_expr(expr: ast.AST) -> bool:
     if isinstance(expr, (ast.Tuple, ast.List)) and len(expr.elts) == 3:
         return all(_const_int(elt) == 1 for elt in expr.elts)
@@ -199,24 +185,6 @@ def scan_source_for_cluster_inline_asm_violations(
                 )
 
     return checked, violations
-
-
-def _resolve_launched_kernel_name(
-    launch_call: ast.Call, enclosing_fn: ast.FunctionDef
-) -> str | None:
-    target = launch_call.func.value  # type: ignore[attr-defined]
-    if isinstance(target, ast.Call) and isinstance(target.func, ast.Attribute):
-        return target.func.attr
-    if isinstance(target, ast.Name):
-        for st in ast.walk(enclosing_fn):
-            if isinstance(st, ast.Assign):
-                for lhs in st.targets:
-                    if isinstance(lhs, ast.Name) and lhs.id == target.id:
-                        if isinstance(st.value, ast.Call) and isinstance(
-                            st.value.func, ast.Attribute
-                        ):
-                            return st.value.func.attr
-    return None
 
 
 def _classify_cluster_mode_guard(test: ast.AST) -> str | None:

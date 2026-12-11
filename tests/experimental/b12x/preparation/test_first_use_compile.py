@@ -1568,6 +1568,158 @@ def test_fused_verify_compile_job_and_materialize_share_preparation_cache(monkey
         second_scope.clear()
 
 
+def test_fused_verify_compile_job_preserves_host_cluster_fallback_in_offline_worker(
+    monkeypatch,
+):
+    from contextlib import nullcontext
+    import torch
+
+    from b12x.preparation import DetectedDevice, DeviceIdentity
+    from b12x.sequence import short_conv
+    from b12x.sequence.gdn_decode import _fused_verify
+    from b12x.sequence.gdn_decode._tuning import GdnQuery
+
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(torch.cuda, "device", lambda _ordinal: nullcontext())
+    monkeypatch.setattr(_fused_verify, "get_active_sm_count", lambda _ord: 4)
+    monkeypatch.setattr(_fused_verify, "current_cuda_stream", lambda: object())
+    monkeypatch.setattr(
+        _fused_verify, "_fake_pointer", lambda *_args, **_kwargs: object()
+    )
+
+    def fake_fv_compile(*_args, compile_spec, **_kwargs):
+        return compile_plan.CompiledCuTeProgram(
+            lambda: None,
+            ProgramKey("cute", compile_spec.hash_key, compile_spec.kernel_id),
+        )
+
+    monkeypatch.setattr(_fused_verify, "b12x_compile", fake_fv_compile)
+
+    kh, vh, seqs, spec = 2, 4, 1, 2
+    window = spec + 1
+    tokens = seqs * window
+    slots = seqs + 2
+    channels = (2 * kh + vh) * 128
+    conv_caps = short_conv.Caps(
+        device=torch.device("cpu"),
+        mode="decode",
+        channels=channels,
+        kernel_size=4,
+        max_tokens=tokens,
+        max_seqs=seqs,
+        max_state_slots=slots,
+        max_speculative_tokens=spec,
+    )
+    conv_state = torch.empty((slots, channels, 3 + spec), dtype=torch.bfloat16)
+    conv_weight = torch.empty((channels, 4), dtype=torch.bfloat16)
+    norm_weight = torch.empty((128,), dtype=torch.bfloat16)
+    conv_plan = short_conv.plan(
+        conv_caps,
+        invocation=short_conv.invocation_from_tensors(
+            x=torch.empty((tokens, channels), dtype=torch.bfloat16),
+            conv_weight=conv_weight,
+            query_start_loc=torch.zeros((seqs + 1,), dtype=torch.int32),
+            state_slot_ids=torch.zeros((seqs,), dtype=torch.int64),
+            state_is_fresh=torch.zeros((seqs,), dtype=torch.bool),
+            num_accepted_tokens=torch.ones((seqs,), dtype=torch.int32),
+            num_seqs=torch.zeros((1,), dtype=torch.int32),
+            num_tokens=torch.zeros((1,), dtype=torch.int32),
+            conv_state=conv_state,
+            out=torch.empty((tokens, channels), dtype=torch.bfloat16),
+        ),
+    )
+    gdn_query = GdnQuery(
+        gate_activation="silu",
+        qk_l2norm=True,
+        state_dtype="float32",
+        key_heads=kh,
+        value_heads=vh,
+        max_seqs=seqs,
+        max_tokens=tokens,
+        state_index_columns=window,
+        max_state_slots=slots,
+        null_state_index=0,
+        a_log_dtype="float32",
+        dt_bias_dtype="float32",
+        norm_weight_dtype="bfloat16",
+        state_indices_dtype="int64",
+    )
+    fv_plan = _fused_verify.plan_kda_fused_verify(
+        gdn_query,
+        conv_plan,
+        conv_weight=conv_weight,
+        norm_weight=norm_weight,
+        conv_state=conv_state,
+        decay_mode="scalar_gdn",
+        round_normalized=True,
+        record_width=window,
+    )
+
+    # Host SM120 with device_cluster_launch_supported=False must keep block_v=128
+    # and identical ProgramKeys inside CompilePool offline workers.
+    sm120_dev = DetectedDevice(
+        0, DeviceIdentity("nvidia", (12, 0), 110, "synthetic SM120")
+    )
+    monkeypatch.setattr(_fused_verify, "_is_offline_compile_worker", lambda: False)
+    monkeypatch.setattr(_fused_verify, "get_sm_version", lambda _ord: 120)
+    monkeypatch.setattr(
+        _fused_verify, "device_cluster_launch_supported", lambda _ord: False
+    )
+    (nocluster_job,) = fv_plan._compile_jobs(None, sm120_dev)
+    assert dict(nocluster_job.kwargs)["cluster_supported"] is False
+
+    host_scope, worker_scope = (
+        program_cache.PreparationProgramCache() for _ in range(2)
+    )
+    try:
+        with host_scope.activate(), compile_plan.plan_compilations():
+            planned_launch = nocluster_job.invoke()
+        assert planned_launch.block_v == 128
+        planned_keys = compile_plan.program_keys(planned_launch)
+
+        # Simulate CompilePool offline worker where _is_offline_compile_worker() is True.
+        monkeypatch.setattr(_fused_verify, "_is_offline_compile_worker", lambda: True)
+        monkeypatch.setattr(
+            _fused_verify,
+            "device_cluster_launch_supported",
+            lambda _ord: pytest.fail("offline worker must not query CUDA driver"),
+        )
+        with worker_scope.activate(), compile_plan.retain_compiled_programs():
+            worker_launch = nocluster_job.invoke()
+        assert worker_launch.block_v == 128
+        assert compile_plan.program_keys(worker_launch) == planned_keys
+    finally:
+        host_scope.clear()
+        worker_scope.clear()
+
+    # Cluster-capable SM90 and SM103 hosts keep block_v=32 in CompilePool workers.
+    for sm, cc in ((90, (9, 0)), (103, (10, 3))):
+        dev = DetectedDevice(0, DeviceIdentity("nvidia", cc, 132, f"synthetic SM{sm}"))
+        monkeypatch.setattr(_fused_verify, "_is_offline_compile_worker", lambda: False)
+        monkeypatch.setattr(_fused_verify, "get_sm_version", lambda _ord, _sm=sm: _sm)
+        monkeypatch.setattr(
+            _fused_verify, "device_cluster_launch_supported", lambda _ord: True
+        )
+        (sm_job,) = fv_plan._compile_jobs(None, dev)
+        assert dict(sm_job.kwargs)["cluster_supported"] is True
+
+        scope = program_cache.PreparationProgramCache()
+        try:
+            monkeypatch.setattr(
+                _fused_verify, "_is_offline_compile_worker", lambda: True
+            )
+            monkeypatch.setattr(
+                _fused_verify,
+                "device_cluster_launch_supported",
+                lambda _ord: pytest.fail("offline worker must not query CUDA driver"),
+            )
+            with scope.activate(), compile_plan.retain_compiled_programs():
+                sm_launch = sm_job.invoke()
+            assert sm_launch.block_v == 32
+        finally:
+            scope.clear()
+
+
 def test_swiglu_down_compile_job_and_materialize_share_immutable_bundle(monkeypatch):
     from contextlib import nullcontext
     import torch

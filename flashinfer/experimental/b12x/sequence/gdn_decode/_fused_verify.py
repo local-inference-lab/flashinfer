@@ -2325,6 +2325,7 @@ def _fused_verify_context_key(
     decay_mode="kda",
     round_normalized=False,
     record_width=0,
+    cluster_supported=None,
 ):
     del (
         query_payload,
@@ -2339,9 +2340,14 @@ def _fused_verify_context_key(
     if decay_mode != "scalar_gdn":
         return ()
     ordinal = int(device_ordinal)
+    eff_cluster_supported = (
+        _parallel_scalar_gdn_cluster_supported(ordinal)
+        if cluster_supported is None
+        else bool(cluster_supported)
+    )
     return (
         int(get_active_sm_count(ordinal)),
-        bool(_parallel_scalar_gdn_cluster_supported(ordinal)),
+        bool(eff_cluster_supported),
     )
 
 
@@ -2357,6 +2363,7 @@ def _compile_fused_verify(
     decay_mode: str = "kda",
     round_normalized: bool = False,
     record_width: int = 0,
+    cluster_supported: bool | None = None,
 ):
     """Importable compile factory for ``plan_kda_fused_verify`` (runs in CompilePool)."""
     from b12x._lib.compile_plan import attach_programs
@@ -2402,9 +2409,13 @@ def _compile_fused_verify(
         if _use_parallel_scalar_gdn(query):
             ordinal = int(device_ordinal)
             active_sms = get_active_sm_count(ordinal)
-            cluster_supported = _parallel_scalar_gdn_cluster_supported(ordinal)
+            eff_cluster_supported = (
+                _parallel_scalar_gdn_cluster_supported(ordinal)
+                if cluster_supported is None
+                else bool(cluster_supported)
+            )
             eff_block_v = _parallel_scalar_gdn_block_v(
-                query, active_sms, cluster_supported=cluster_supported
+                query, active_sms, cluster_supported=eff_cluster_supported
             )
             use_pdl = get_sm_version(ordinal) >= 90
             qk_types = (
@@ -2744,6 +2755,15 @@ def plan_kda_fused_verify(
     contract = _kda_fused_verify_contract()
     device = conv_state.device
 
+    def _resolve_cluster_supported(detected_device) -> bool | None:
+        if (
+            decay_mode != "scalar_gdn"
+            or detected_device is None
+            or detected_device.ordinal is None
+        ):
+            return None
+        return _parallel_scalar_gdn_cluster_supported(detected_device.ordinal)
+
     def compile_jobs(_config, detected_device):
         return (
             CompileJob.create(
@@ -2758,6 +2778,7 @@ def plan_kda_fused_verify(
                 decay_mode=decay_mode,
                 round_normalized=bool(round_normalized),
                 record_width=eff_record_width,
+                cluster_supported=_resolve_cluster_supported(detected_device),
             ),
         )
 
@@ -2797,6 +2818,7 @@ def plan_kda_fused_verify(
             decay_mode=decay_mode,
             round_normalized=bool(round_normalized),
             record_width=eff_record_width,
+            cluster_supported=_resolve_cluster_supported(detected_device),
         )
         load_programs(launch)
         state = _PreparedKdaFusedVerifyState(
@@ -2874,6 +2896,10 @@ def _prepare_scalar_gdn(
     else:
         eff_block_v = int(block_v)
     tiles = 128 // int(eff_block_v)
+    if tiles > 1 and not cluster_supported:
+        raise ValueError(
+            f"fused scalar-GDN verify requires hardware cluster launch support for cluster size {tiles}"
+        )
     if active_sms is not None and active_sms < tiles:
         if not use_parallel and plan is None and int(block_v) == 16 and active_sms >= 4:
             block_v = 32

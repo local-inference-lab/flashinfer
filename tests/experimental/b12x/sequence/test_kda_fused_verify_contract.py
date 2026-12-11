@@ -778,3 +778,68 @@ def test_parallel_scalar_gdn_cluster_gating(monkeypatch):
     assert fused._parallel_scalar_gdn_cluster_supported(0) is True
     monkeypatch.setattr(fused, "get_sm_version", lambda _dev: 89)
     assert fused._parallel_scalar_gdn_cluster_supported(0) is False
+
+
+def test_prepare_scalar_gdn_rejects_non_parallel_cluster_without_hardware_support(
+    monkeypatch,
+):
+    class _CudaMeta:
+        device = torch.device("cuda", 0)
+
+        def __init__(self, tensor):
+            self._t = tensor
+
+        def __getattr__(self, name):
+            return getattr(self._t, name)
+
+    kh, vh, window, tokens, seqs, slots, spec = 2, 2, 4, 4, 1, 4, 3
+    channels = (2 * kh + vh) * 128
+    query = GdnQuery(
+        gate_activation="silu",
+        qk_l2norm=True,
+        state_dtype="float32",
+        key_heads=kh,
+        value_heads=vh,
+        max_seqs=seqs,
+        max_tokens=tokens,
+        state_index_columns=window,
+        max_state_slots=slots,
+        null_state_index=0,
+        a_log_dtype="float32",
+        dt_bias_dtype="float32",
+        norm_weight_dtype="bfloat16",
+        state_indices_dtype="int64",
+    )
+    cq = ShortConvQuery(
+        mode="decode",
+        channels=channels,
+        kernel_size=4,
+        dilation=1,
+        max_tokens=tokens,
+        max_seqs=seqs,
+        max_state_slots=slots,
+        max_speculative_tokens=spec,
+    )
+    out = torch.empty((tokens, vh, 128), dtype=torch.bfloat16)
+    out_cuda_meta = _CudaMeta(out)
+    binding = SimpleNamespace(
+        query=query,
+        output=out_cuda_meta,
+        delta_cache=torch.empty((slots, vh, window, 128), dtype=torch.float32),
+    )
+    conv = SimpleNamespace(query=cq)
+
+    monkeypatch.setattr(fused, "get_active_sm_count", lambda _dev: 188)
+    monkeypatch.setattr(
+        fused, "_parallel_scalar_gdn_cluster_supported", lambda _dev: False
+    )
+    # _prepare_scalar_gdn checks isinstance(binding.output, torch.Tensor), so pass
+    # a real Tensor subclass exposing a CUDA device without requiring a GPU.
+    monkeypatch.setattr(
+        fused,
+        "isinstance",
+        lambda obj, cls: True if obj is out_cuda_meta else isinstance(obj, cls),
+        raising=False,
+    )
+    with pytest.raises(ValueError, match="hardware cluster launch support"):
+        fused._prepare_scalar_gdn(binding, conv, block_v=32)
