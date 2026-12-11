@@ -7,6 +7,7 @@ import json
 import math
 import os
 import re
+import stat
 import sys
 import threading
 import time
@@ -1512,6 +1513,15 @@ def _target_source_fingerprint(func: Any) -> str:
     return source_dependencies(_PACKAGE_ROOT).fingerprint(roots)
 
 
+@lru_cache(maxsize=256)
+def _external_file_digest(
+    mod_file: str, mtime_ns: int, ctime_ns: int, ino: int, size: int
+) -> str:
+    del mtime_ns, ctime_ns, ino, size
+    with open(mod_file, "rb") as fh:
+        return hashlib.sha256(fh.read()).hexdigest()
+
+
 def _function_fingerprint(func: Any) -> tuple[str, str, str]:
     func = inspect.unwrap(func)
     module = getattr(func, "__module__", "")
@@ -1520,6 +1530,22 @@ def _function_fingerprint(func: Any) -> tuple[str, str, str]:
     )
     if module.startswith(("b12x.", "flashinfer.experimental.b12x.")):
         return module, qualname, _target_source_fingerprint(func)
+    mod_obj = sys.modules.get(module)
+    mod_file = getattr(mod_obj, "__file__", None) if mod_obj is not None else None
+    if isinstance(mod_file, str):
+        try:
+            canonical = os.path.realpath(mod_file)
+            st = os.stat(canonical)
+            if stat.S_ISREG(st.st_mode):
+                return (
+                    module,
+                    qualname,
+                    _external_file_digest(
+                        canonical, st.st_mtime_ns, st.st_ctime_ns, st.st_ino, st.st_size
+                    ),
+                )
+        except (OSError, ValueError):
+            pass
     try:
         source = inspect.getsource(func)
         payload = source.encode("utf-8")
@@ -2311,6 +2337,7 @@ def clear_compile_cache() -> None:
     global _COMPILE_PROGRESS_COUNT
     global _COMPILE_PROGRESS_TOTAL_SECONDS
     source_dependencies.cache_clear()
+    _external_file_digest.cache_clear()
     clear_options_cache()
     _static_compile_cache_context.cache_clear()
     _DEVICE_ARCH_KEYS.clear()
