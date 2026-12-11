@@ -737,6 +737,10 @@ def test_w4a8_prefill_strided_a_preinit_scatter_and_asym_csf(
     sess_asym.prepare((ep_asym.request(name="asym", prepare_call=_prep_asym),))
     assert box_asym["st"].uses_asym_csf_phase2(num_tokens=num_tokens) is True
     assert fused_moe.uses_asym_csf_phase2(ep_asym, num_tokens=num_tokens) is True
+    assert (
+        fused_moe.plan_uses_split_materialized_dynamic(ep_asym, num_tokens=num_tokens)
+        is True
+    )
     with torch.cuda.stream(side_stream):
         # Simulate shared expert writing residual into out_wave315 before Phase 2.
         out_wave315.copy_(residual)
@@ -758,3 +762,163 @@ def test_w4a8_prefill_strided_a_preinit_scatter_and_asym_csf(
     # Atomic scatter order across CTAs can differ slightly in BF16/FP32 rounding when residual is pre-loaded.
     assert cos > 0.9999, f"cosine similarity too low: {cos} (max_diff={max_diff})"
     assert max_diff <= 0.125 * expected.to(torch.float32).abs().max().item() + 1e-2
+
+
+def test_w4a8_prefill_asym_csf_scale_expansion_export_freeze_graph_replay(tmp_path):
+    """Exporting csf_inline_phase2=True with scale_expansion under prime=False, compile_workers=1 passes resident checks and frozen graph replay."""
+    require_b12x()
+    device = torch.device("cuda")
+    E, K, N, top_k = 32, 5120, 576, 6
+    num_tokens = 1024
+    gen = torch.Generator(device="cpu").manual_seed(4200)
+    w13 = torch.randint(
+        0, 256, (E, 2 * N, K // 2), generator=gen, dtype=torch.uint8
+    ).to(device)
+    w2 = torch.randint(0, 256, (E, K, N // 2), generator=gen, dtype=torch.uint8).to(
+        device
+    )
+    w13_csf, s13_cpu = _make_csf_planes(E, 2 * N, K // 32, 4201)
+    w2_csf, s2_cpu = _make_csf_planes(E, K, N // 32, 4202)
+
+    wplan = fused_moe.plan_weights(
+        source=fused_moe.PackedSource(format="fp4_e8m0_k32", w13_layout="w13"),
+        activation=fused_moe.ActivationSpec(
+            mode="a8", nonlinearity="silu", io_dtype=torch.bfloat16, swiglu_limit=None
+        ),
+        geometry=fused_moe.MoEGeometry(
+            num_experts=E, hidden_size=K, intermediate_size=N
+        ),
+    )
+    experts = fused_moe.prepare_weights(
+        plan=wplan,
+        weights=fused_moe.Mxfp4CsfWeights(
+            w13=w13,
+            w2=w2,
+            w13_scales=w13_csf,
+            w2_scales=w2_csf,
+            w13_scale_scratch=torch.empty_like(s13_cpu, device=device),
+            w2_scale_scratch=torch.empty_like(s2_cpu, device=device),
+        ),
+    )
+    assert experts._impl.nvfp4_csf is not None
+    assert experts._impl.nvfp4_csf.bitmap_routes is True
+
+    expansion = fused_moe.plan_scale_expansion(
+        experts, routes=num_tokens * top_k, ids_dtype=torch.int32
+    )
+    cfg_asym = tuning.MoeDecodeConfig(
+        backend="dynamic",
+        route_planner="triton",
+        max_active_clusters=None,
+        dynamic_tile_m=128,
+        dynamic_route_mode="grouped",
+        csf_inline_scales=False,
+        csf_inline_phase2=True,
+    )
+    cap = ExecutionCapacity(
+        max_tokens=num_tokens,
+        top_k=top_k,
+        input_format="mxfp8",
+        skip_zero_scatter=True,
+    )
+    ep = fused_moe.plan_execution(
+        experts=experts,
+        capacity=cap,
+        override=cfg_asym,
+        scale_expansion=expansion,
+    )
+
+    x_bf16 = (torch.randn((num_tokens, K), generator=gen) * 0.25).to(
+        device=device, dtype=torch.bfloat16
+    )
+    shapes = mxfp8.dense_rows_storage_shapes(num_tokens, K)
+    a_q = torch.empty(shapes[0], dtype=torch.float8_e4m3fn, device=device)
+    a_sf = torch.empty(shapes[1], dtype=torch.uint8, device=device)
+    a_tmp = torch.empty(shapes[2], dtype=torch.uint8, device=device)
+    mxfp8_rows.quantize_mxfp8_rows_cute(x_bf16, a_q, a_sf, a_tmp)
+    topk_ids = torch.randint(
+        0, E, (num_tokens, top_k), generator=gen, dtype=torch.int32
+    ).to(device)
+    topk_weights = F.softmax(
+        torch.randn((num_tokens, top_k), generator=gen), dim=-1
+    ).to(device)
+    out = torch.zeros((num_tokens, K), device=device, dtype=torch.bfloat16)
+
+    with PreparationSession(
+        device=device,
+        autotune=False,
+        prime=False,
+        compile_workers=1,
+        cache_dir=str(tmp_path / "asym-export"),
+    ) as sess:
+
+        def prep_scales(st):
+            act = torch.empty(E, dtype=torch.int32, device=device)
+            b = st.bind(
+                ids=topk_ids,
+                out13=experts._impl.w1_blockscale,
+                out2=experts._impl.w2_blockscale,
+                scratch=act,
+            )
+            return PreparedCall(run=b.run, owners=(act, b))
+
+        def prep_moe(st):
+            sc = [
+                torch.zeros(spec.nbytes, dtype=spec.dtype, device=device)
+                for spec in st.scratch.scratch_specs()
+            ]
+            b = st.bind(
+                a=a_q,
+                a_scales=a_sf,
+                topk_ids=topk_ids,
+                topk_weights=topk_weights,
+                output=out,
+                scratch=sc,
+                input_scales_static=True,
+            )
+            return PreparedCall(run=lambda: st.run(b), owners=(*sc, b))
+
+        sess.prepare(
+            (
+                expansion.request(name="scales", prepare_call=prep_scales),
+                ep.request(name="moe", dependencies=("scales",), prepare_call=prep_moe),
+            )
+        )
+        assert fused_moe.uses_asym_csf_phase2(ep, num_tokens=num_tokens) is True
+        assert (
+            fused_moe.plan_uses_split_materialized_dynamic(ep, num_tokens=num_tokens)
+            is True
+        )
+        assert fused_moe.plan_uses_split_materialized_dynamic(ep) is True
+        assert (
+            fused_moe.plan_uses_split_materialized_dynamic(ep.prepared.state.scratch)
+            is True
+        )
+
+        sess.freeze()
+        sc = [
+            torch.zeros(spec.nbytes, dtype=spec.dtype, device=device)
+            for spec in ep.scratch_specs()
+        ]
+        binding = fused_moe.bind(
+            ep,
+            a=a_q,
+            a_scales=a_sf,
+            topk_ids=topk_ids,
+            topk_weights=topk_weights,
+            output=out,
+            scratch=sc,
+            input_scales_static=True,
+        )
+        graph = torch.cuda.CUDAGraph()
+        try:
+            with torch.cuda.graph(graph):
+                assert fused_moe.expand_w1_scales(experts, ep) is True
+                fused_moe.run(binding=binding)
+            out.zero_()
+            graph.replay()
+            torch.cuda.synchronize()
+        finally:
+            graph.reset()
+        assert torch.isfinite(out).all()
+        assert out.abs().max().item() > 0.0

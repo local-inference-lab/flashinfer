@@ -2469,6 +2469,12 @@ class _TrellisMxP8State:
             raise ValueError("token count exceeds prepared MoE capacity")
         return False
 
+    def uses_split_materialized_dynamic(self, **kwargs) -> bool:
+        num_tokens = kwargs.get("num_tokens")
+        if num_tokens is not None and not 0 < int(num_tokens) <= self.max_tokens:
+            raise ValueError("token count exceeds prepared MoE capacity")
+        return False
+
     def uses_expanded_nvfp4_scales(self, **kwargs) -> bool:
         if not 0 < int(kwargs.get("num_tokens", 0)) <= self.max_tokens:
             raise ValueError("token count exceeds prepared MoE capacity")

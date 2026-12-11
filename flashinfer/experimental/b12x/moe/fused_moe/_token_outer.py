@@ -859,6 +859,12 @@ class State:
     def uses_asym_csf_phase2(self, **kwargs) -> bool:
         return False
 
+    def uses_split_materialized_dynamic(self, **kwargs) -> bool:
+        num_tokens = kwargs.get("num_tokens")
+        if num_tokens is not None and not 0 < int(num_tokens) <= self.query.tokens:
+            raise ValueError("token count exceeds prepared MoE capacity")
+        return False
+
     def uses_expanded_nvfp4_scales(self, **kwargs):
         return self.scale_decoder is not None
 

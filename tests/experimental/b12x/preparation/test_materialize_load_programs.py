@@ -2140,3 +2140,475 @@ def test_ep_moe_packed_and_modelopt_small_m_frozen_capture_without_prime(tmp_pat
 
     assert torch.isfinite(bound_out).all()
     torch.testing.assert_close(bound_out, expected_bound, rtol=0.03, atol=0.03)
+
+
+def test_fused_moe_state_dependencies_skip_undeclared_csf_active_experts(monkeypatch):
+    """_FusedMoeState.__b12x_dependencies__ loads declared launchers without walking experts._impl.nvfp4_csf."""
+    from b12x.moe.fused_moe import _preparation
+
+    declared_keys = {
+        "launcher": ProgramKey("cute", "11" * 32, "moe.dynamic"),
+        "route": ProgramKey("cute", "22" * 32, "moe.route_topk"),
+        "w4a16": ProgramKey("cute", "33" * 32, "moe.w4a16"),
+        "compact": ProgramKey("cute", "44" * 32, "moe.compact"),
+        "nvfp4_tc": ProgramKey("cute", "55" * 32, "moe.nvfp4_tc"),
+        "trellismx": ProgramKey("cute", "66" * 32, "moe.trellismx"),
+    }
+    declared_execs = {
+        name: CompiledCuTeProgram(lambda _n=name: _n, key)
+        for name, key in declared_keys.items()
+    }
+    declared_deferred = {
+        name: DeferredCuTeKernel(key, ("fused_moe_dep_test", name))
+        for name, key in declared_keys.items()
+    }
+
+    # 4 undeclared quant.csf_active_experts(bitmap_routes=True) kernels sitting on
+    # experts._impl.nvfp4_csf (the default PreparedExperts decoder).
+    undeclared_deferred = tuple(
+        DeferredCuTeKernel(
+            ProgramKey("cute", f"{70 + i:02d}" * 32, "quant.csf_active_experts"),
+            ("fused_moe_dep_test", f"undeclared_{i}"),
+        )
+        for i in range(4)
+    )
+
+    def fake_memory_cache_get(mem_key):
+        tag, name = mem_key
+        assert tag == "fused_moe_dep_test"
+        if name.startswith("undeclared_"):
+            raise AssertionError(
+                f"load_materialized_programs walked undeclared CSF kernel {name}"
+            )
+        return declared_execs[name]
+
+    monkeypatch.setattr(compiler, "_memory_cache_get", fake_memory_cache_get)
+
+    @dataclass(frozen=True)
+    class FakeDecoder:
+        routing_programs: tuple
+        mapped_routing_programs: tuple
+
+    @dataclass(frozen=True)
+    class FakeImpl:
+        nvfp4_csf: FakeDecoder
+
+    @dataclass(frozen=True)
+    class FakeExperts:
+        _impl: FakeImpl
+
+    leaked_decoder = FakeDecoder(
+        routing_programs=undeclared_deferred[:2],
+        mapped_routing_programs=undeclared_deferred[2:],
+    )
+    fake_impl = FakeImpl(nvfp4_csf=leaked_decoder)
+    fake_experts = FakeExperts(_impl=fake_impl)
+
+    w4a16 = _preparation._W4A16PrimaryLaunches(
+        tokens=16,
+        route_mode="packed",
+        packed=declared_deferred["w4a16"],
+        packed_mapped=None,
+        direct=None,
+        direct_mapped=None,
+        topk_sum=None,
+        mapped_topk_sum=None,
+        route_pack=None,
+    )
+    compact = attach_programs(
+        _preparation._CompactLaunches(kernels={}, quantize=None),
+        declared_deferred["compact"],
+    )
+    nvfp4_tc = attach_programs(
+        _preparation._Nvfp4DecodeTcLaunches(kernels={}),
+        declared_deferred["nvfp4_tc"],
+    )
+    state = _preparation._FusedMoeState(
+        experts=fake_experts,
+        scratch=SimpleNamespace(),
+        config=SimpleNamespace(),
+        route_query=None,
+        launchers=(declared_deferred["launcher"],),
+        route_launcher=declared_deferred["route"],
+        w4a16_launches=w4a16,
+        compact_launches=compact,
+        nvfp4_decode_tc_launches=nvfp4_tc,
+        execution_experts=fake_impl,
+        trellismx_programs=(declared_deferred["trellismx"],),
+    )
+    cap_state = _preparation._FusedMoeCapacityState(MappingProxyType({16: state}))
+
+    with (
+        compile_plan.retain_compiled_programs() as retained,
+        compile_plan.observe_programs() as used,
+    ):
+        load_materialized_programs(cap_state)
+
+    assert used == set(declared_keys.values())
+    for name, deferred in declared_deferred.items():
+        assert deferred._resolved is declared_execs[name]
+    for leaked in undeclared_deferred:
+        assert leaked._resolved is None
+        assert leaked.__b12x_programs__[0] not in used
+    assert (
+        compile_plan.unloaded_retained_programs(
+            retained, programs=used, require_resident=True
+        )
+        == ()
+    )
+
+
+def test_csf_inline_phase2_compile_jobs_narrows_to_prepared_expansion_and_defers_pipeline(
+    tmp_path, monkeypatch
+):
+    """With csf_inline_phase2=True and a scale_expansion dependency, expected == materialized (8 split-plane programs, not 48)."""
+    from b12x._lib.compile_pool import CompilationPlan, CompileJob
+    from b12x._lib.quant import csf_blocks_tuning
+    from b12x.moe.fused_moe import _preparation, _tuning
+    from b12x.moe.fused_moe.execution import ExecutionCapacity
+    from b12x.preparation import session as session_module
+    from b12x.preparation.device import DeviceIdentity
+    from b12x.preparation.types import Selection, _Prepared
+
+    dev_id = DeviceIdentity("nvidia", (12, 0), 188, "NVIDIA RTX PRO 6000")
+    detected = DetectedDevice(0, dev_id)
+    num_experts = 384
+    num_tokens = 4096
+    top_k = 6
+
+    @dataclass(frozen=True)
+    class FakePlane:
+        groups_per_task: int = 8
+        shared_exceptions: bool = False
+        num_experts: int = 384
+
+        @property
+        def geometry(self):
+            return (
+                128,
+                32,
+                1,
+                8,
+                128,
+                128,
+                self.num_experts,
+                int(self.groups_per_task),
+                int(self.shared_exceptions),
+                0,
+                0,
+            )
+
+    first_plane = FakePlane(groups_per_task=8, shared_exceptions=False)
+    second_plane = FakePlane(groups_per_task=8, shared_exceptions=False)
+    lsc = SimpleNamespace(
+        first=first_plane,
+        second=second_plane,
+        indexed_scales=None,
+        indexed_programs=None,
+        bitmap_routes=False,
+        active=None,
+    )
+
+    exp_query = csf_blocks_tuning.CsfExpansionQuery(
+        first=first_plane.geometry[:7] + first_plane.geometry[9:],
+        second=second_plane.geometry[:7] + second_plane.geometry[9:],
+        routes=num_tokens * top_k,
+        ids_dtype="int32",
+    )
+    # Confirm there are 6 distinct (groups_per_task, shared_exceptions) candidates ->
+    # 6 * 8 = 48 split-plane programs if compile_jobs expands all candidates.
+    eligible_pairs = {
+        (c.groups_per_task, c.shared_exceptions)
+        for _, c in csf_blocks_tuning.TUNING.eligible_plan(exp_query, dev_id).candidates
+    }
+    assert len(eligible_pairs) == 6
+
+    expansion_plan = Plan(
+        contract=csf_blocks_tuning.TUNING,
+        query=exp_query,
+        _compile_jobs=lambda _c, _d: (),
+        _memory_requirements=lambda _c, _d: MemoryRequirements(),
+        _materialize=lambda _s, _d: None,
+    )
+
+    fake_weight_plan = SimpleNamespace(
+        num_experts=num_experts,
+        hidden_size=4096,
+        intermediate_size=1536,
+        params_dtype=torch.bfloat16,
+        io_dtype=torch.bfloat16,
+        activation="silu",
+        quant_mode="w4a8_mx",
+        source_format="fp4_e8m0_k32",
+        w13_layout="w13",
+        w4a16_weight_layout=None,
+        w4a16_scale_format=None,
+        w4a8_weight_layout="qmma_repacked",
+        csf_inline_scales=True,
+        trellis_bits=None,
+        trellis_codebook=None,
+        intermediate_hadamard=False,
+        a4_prefill_scales=False,
+        supports_w4a16=False,
+        supports_a4_prefill=False,
+    )
+    fake_impl = SimpleNamespace(
+        plan=fake_weight_plan,
+        nvfp4_csf=lsc,
+        a1_gscale=torch.ones(1),
+        a2_gscale=torch.ones(1),
+        w1_blockscale=torch.empty(16, dtype=torch.uint8),
+        w2_blockscale=torch.empty(16, dtype=torch.uint8),
+        num_experts=num_experts,
+        hidden_size=4096,
+        intermediate_size=1536,
+        source_format="fp4_e8m0_k32",
+        w1_fp4=SimpleNamespace(device=torch.device("cuda", 0)),
+        device=torch.device("cuda", 0),
+    )
+    fake_experts = object.__new__(_preparation.PreparedExperts)
+    object.__setattr__(fake_experts, "_impl", fake_impl)
+    object.__setattr__(
+        fake_experts,
+        "plan",
+        SimpleNamespace(
+            _impl=fake_weight_plan,
+            activation=SimpleNamespace(
+                a4_prefill=False, outer_scale="block", a16_max_tokens=0
+            ),
+        ),
+    )
+
+    monkeypatch.setattr(
+        _preparation, "_weight_payload", lambda _e: FrozenMapping({"stub": True})
+    )
+    monkeypatch.setattr(
+        _preparation,
+        "_query",
+        lambda *_a, **_kw: _tuning.MoeDecodeQuery(
+            quant_mode="w4a8_mx",
+            quant_modes=("w4a8_mx",),
+            source_format="fp4_e8m0_k32",
+            activation="silu",
+            io_dtype="bfloat16",
+            num_experts=num_experts,
+            hidden_size=4096,
+            intermediate_size=1536,
+            top_k=top_k,
+            num_tokens=num_tokens,
+            routed_rows=num_tokens * top_k,
+            route_num_experts=None,
+            route_logits_dtype=None,
+            apply_router_weight_on_input=False,
+            collect_activation_amax=False,
+            deterministic_output=False,
+            swiglu_limit=None,
+            swiglu_alpha=None,
+            swiglu_beta=None,
+            w13_layout="w13",
+            weight_layouts=("qmma_repacked",),
+            w4a16_weight_layout=None,
+            w4a16_scale_format=None,
+            w4a16_block_size_m=None,
+            fast_math=False,
+            numerical_recipe=None,
+            controls=FrozenMapping(),
+            csf_inline_scales=True,
+            prequantized_input=True,
+        ),
+    )
+    monkeypatch.setattr(
+        _preparation,
+        "_lower_caps",
+        lambda _q, cfg, _wp, _dev: SimpleNamespace(
+            weight_plan=fake_weight_plan,
+            skip_zero_scatter=False,
+            output_layout="token",
+            prequantized_input=True,
+            max_tokens=num_tokens,
+            route_num_experts=0,
+        ),
+    )
+    monkeypatch.setattr(
+        _preparation,
+        "plan_tp_moe_scratch",
+        lambda caps, prewarm_launches=False: SimpleNamespace(
+            launch_plan=SimpleNamespace(
+                implementation="dynamic",
+                quant_mode="w4a8_mx",
+                activation="silu",
+                routed_rows=num_tokens * top_k,
+                num_topk=top_k,
+                n=1536,
+                k=4096,
+                deterministic_output=False,
+                decode_config=SimpleNamespace(
+                    csf_inline_scales=False,
+                    csf_inline_phase2=True,
+                    dynamic_tile_m=128,
+                    dynamic_route_mode="grouped",
+                    route_planner="triton",
+                    dynamic_mma_warps=None,
+                    materialized_fc1_cta_budget=None,
+                ),
+            ),
+            caps=caps,
+            full_rotation=False,
+        ),
+    )
+    monkeypatch.setattr(_preparation, "_plan_shares_csf_sfb", lambda _lp, _c: False)
+    monkeypatch.setattr(
+        _preparation, "_plan_uses_asym_csf_phase2", lambda _lp, _c: True
+    )
+    monkeypatch.setattr(
+        _preparation, "_plan_uses_split_materialized_dynamic", lambda _lp, _c: False
+    )
+    monkeypatch.setattr(
+        _preparation, "_dynamic_route_plan_payloads", lambda _lp, _c: ()
+    )
+
+    moe_plan = _preparation.plan(
+        experts=fake_experts,
+        capacity=ExecutionCapacity(
+            max_tokens=num_tokens, top_k=top_k, input_format="mxfp8"
+        ),
+        scale_expansion=expansion_plan,
+    )
+    cfg = _tuning.MoeDecodeConfig(
+        backend="dynamic",
+        max_active_clusters=None,
+        dynamic_tile_m=128,
+        dynamic_route_mode="grouped",
+        route_planner="triton",
+        csf_inline_scales=False,
+        csf_inline_phase2=True,
+    )
+
+    # Before expansion is prepared, compile_jobs covers all 6 candidate geometries.
+    jobs_before = moe_plan._compile_jobs(cfg, detected)
+    split_jobs_before = [
+        j for j in jobs_before if j.factory.endswith(":compile_csf_split_planes")
+    ]
+    assert len(split_jobs_before) == 6
+
+    # Once expansion is prepared with ONE winning config (e.g. gpt=16, shared_exc=False),
+    # compile_jobs narrows to that exact 1 geometry (8 nvfp4_csf_pair programs, matching materialize).
+    chosen_cfg = csf_blocks_tuning.CsfExpansionConfig(
+        groups_per_task=16, shared_exceptions=False
+    )
+    chosen_first = FakePlane(groups_per_task=16, shared_exceptions=False)
+    chosen_second = FakePlane(groups_per_task=16, shared_exceptions=False)
+    object.__setattr__(
+        expansion_plan,
+        "_prepared",
+        _Prepared(
+            state=SimpleNamespace(first=chosen_first, second=chosen_second),
+            selection=Selection(
+                component_id="quantization.csf_block_expansion",
+                query=FrozenMapping(),
+                config=chosen_cfg,
+                source="tuned",
+            ),
+            programs=frozenset(),
+            retained=None,
+            owners=(),
+            closers=(),
+            device=detected,
+        ),
+    )
+    jobs_after = moe_plan._compile_jobs(cfg, detected)
+    split_jobs_after = [
+        j for j in jobs_after if j.factory.endswith(":compile_csf_split_planes")
+    ]
+    assert len(split_jobs_after) == 1
+    assert split_jobs_after[0].args == (
+        chosen_first.geometry,
+        chosen_second.geometry,
+        CompileJob.DEVICE_ORDINAL,
+    )
+
+    # Also verify PreparationSession._pump_pipeline defers discovery of dependent
+    # obligations until their dependency is prepared so expected == materialized
+    # even when autotune=True and compile_workers >= 1.
+    dep_prepared_seen = []
+    dep_key = ProgramKey("cute", "aa" * 32, "quant.nvfp4_csf_pair_dep")
+    split_keys = tuple(
+        ProgramKey("cute", f"{80 + i:02d}" * 32, "quant.nvfp4_csf_pair")
+        for i in range(8)
+    )
+    extra_unloaded_keys = tuple(
+        ProgramKey("cute", f"{90 + i:02d}" * 32, "quant.nvfp4_csf_pair")
+        for i in range(40)
+    )
+    dep_exec = CompiledCuTeProgram(lambda: "dep", dep_key)
+    split_execs = tuple(
+        CompiledCuTeProgram(lambda _i=i: _i, key) for i, key in enumerate(split_keys)
+    )
+
+    dep_plan = _synthetic_plan(
+        compile_jobs=lambda _c, _d: (CompileJob.create("test:dep", 1),),
+        materialize=lambda _s, _d: attach_programs(SimpleNamespace(), dep_exec),
+    )
+
+    def consumer_jobs(_c, _d):
+        dep_prepared_seen.append(dep_plan.prepared is not None)
+        if dep_plan.prepared is not None:
+            return (CompileJob.create("test:split_selected", 1),)
+        return (CompileJob.create("test:split_all_48", 1),)
+
+    consumer_plan = _synthetic_plan(
+        compile_jobs=consumer_jobs,
+        materialize=lambda _s, _d: attach_programs(SimpleNamespace(), *split_execs),
+    )
+
+    def fake_describe(job):
+        if job.factory == "test:dep":
+            return CompilationPlan(job, (dep_key,))
+        if job.factory == "test:split_selected":
+            return CompilationPlan(job, split_keys)
+        return CompilationPlan(job, split_keys + extra_unloaded_keys)
+
+    monkeypatch.setattr(session_module, "describe_compilation", fake_describe)
+    monkeypatch.setattr(session_module, "compiled_program_available", lambda _p: True)
+    from .test_session import _deterministic_timer
+
+    _deterministic_timer(monkeypatch)
+
+    with _cpu_session(
+        tmp_path / "dep-pipeline",
+        autotune=True,
+        prime=False,
+        compile_workers=1,
+    ) as engine:
+        job = engine.begin(
+            (
+                dep_plan.request(
+                    name="scales",
+                    prepare_call=lambda _s: PreparedCall(run=lambda: None),
+                    benchmark_call=lambda _s: PreparedCall(
+                        run=lambda: None, output=1, produce=lambda: None
+                    ),
+                ),
+                consumer_plan.request(
+                    name="moe",
+                    dependencies=("scales",),
+                    prepare_call=lambda _s: PreparedCall(run=lambda: None),
+                    benchmark_call=lambda _s: PreparedCall(
+                        run=lambda: None, output=1, produce=lambda: None
+                    ),
+                ),
+            )
+        )
+        while not job.advance().done:
+            pass
+        job.result()
+        assert dep_prepared_seen and all(dep_prepared_seen)
+        assert consumer_plan.prepared.programs == frozenset(split_keys) | {dep_key}
+        assert (
+            compile_plan.unloaded_retained_programs(
+                consumer_plan.prepared.retained,
+                programs=consumer_plan.prepared.programs,
+                require_resident=True,
+            )
+            == ()
+        )

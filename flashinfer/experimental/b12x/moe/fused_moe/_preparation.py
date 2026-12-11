@@ -654,6 +654,10 @@ class _W4A16PrimaryLaunches:
             if launcher is not None
         )
 
+    @property
+    def __b12x_dependencies__(self) -> tuple[object, ...]:
+        return self.carriers()
+
 
 def _w4a16_a4_prefill_fused_topk_sum(caps) -> bool:
     """Resolve whether A4 prefill FC2 fuses weighted BF16x2 scatter-add."""
@@ -2155,9 +2159,21 @@ class _FusedMoeState:
     # TrellisMX: the arm's plan and buffers when this variant's token count is
     # one the arm serves, built here so dispatch only looks it up.
     trellismx_smallm_plan: object | None = None
+    trellismx_programs: tuple = ()
     csf_inline_validation_cache: list[_CsfValidationCacheEntry] = field(
         default_factory=list, repr=False, compare=False, hash=False
     )
+
+    @property
+    def __b12x_dependencies__(self):
+        return (
+            self.launchers,
+            self.route_launcher,
+            self.w4a16_launches,
+            self.compact_launches,
+            self.nvfp4_decode_tc_launches,
+            self.trellismx_programs,
+        )
 
     def _precision_choice(self, requested):
         if self.a4_prefill is None:
@@ -2232,6 +2248,27 @@ class _FusedMoeState:
         if decoder is None or getattr(decoder, "indexed_scales", None) is not None:
             return False
         return _plan_uses_asym_csf_phase2(self.scratch.launch_plan, self.scratch.caps)
+
+    def uses_split_materialized_dynamic(
+        self,
+        *,
+        num_tokens=None,
+        a4_prefill=None,
+        route_ids_dtype=torch.int32,
+        has_route_map=False,
+        collect_activation_amax=False,
+        scales_expanded=False,
+    ) -> bool:
+        del route_ids_dtype, has_route_map, collect_activation_amax, scales_expanded
+        self._precision_choice(a4_prefill)
+        if (
+            num_tokens is not None
+            and not 0 < int(num_tokens) <= self.scratch.caps.max_tokens
+        ):
+            raise ValueError("token count exceeds prepared MoE capacity")
+        return _plan_uses_split_materialized_dynamic(
+            self.scratch.launch_plan, self.scratch.caps
+        )
 
     def bind(self, **kwargs):
         experts = kwargs.pop("experts", self.experts)
@@ -2599,6 +2636,10 @@ class _FusedMoeCapacityState:
     variants: MappingProxyType
     a16_max_tokens: int = 0
 
+    @property
+    def __b12x_dependencies__(self):
+        return tuple(self.variants.values())
+
     def for_tokens(
         self,
         tokens,
@@ -2959,7 +3000,7 @@ def plan(
             route_query = _route_query_from_moe(query, routing)
             caps = caps_for(config, device)
             launch_plan = plan_tp_moe_scratch(caps, prewarm_launches=False).launch_plan
-            if expansion is None:
+            if expansion is None or expansion.prepared is not None:
                 packed_expansions = (packed_expansion_arguments(config, device),)
                 split_expansions = (split_plane_arguments(config, device),)
             else:
@@ -3192,6 +3233,7 @@ def plan(
                 if query.source_format == "trellismx"
                 else None,
                 trellismx_smallm_plan=_trellismx_smallm_arm(execution_experts, query),
+                trellismx_programs=programs.trellismx,
                 csf_inline_validation_cache=csf_inline_validation_cache,
             )
 

@@ -10,7 +10,7 @@ import torch
 
 from ..._lib.gating import default_is_supported
 from ..._lib.scratch import scratch_tensor
-from ...preparation.types import FrozenMapping, Plan, require_prepared
+from ...preparation.types import FrozenMapping, Plan, _CompositePlan, require_prepared
 from . import META
 from ._binding_ops import (
     clear_pre_phase2_events,
@@ -80,7 +80,7 @@ from ._preparation import (
     Nvfp4DecodeTcDirectPoolInvocation,
     Nvfp4PrefillDirectPoolInvocation,
     RouteTopKInvocation,
-    _plan_uses_split_materialized_dynamic as plan_uses_split_materialized_dynamic,
+    _plan_uses_split_materialized_dynamic,
     plan_fc2 as _plan_fc2,
     plan_nvfp4_decode_tc_direct_pool,
     plan_nvfp4_prefill_direct_pool,
@@ -507,6 +507,62 @@ def uses_asym_csf_phase2(
         has_route_map=has_route_map,
         collect_activation_amax=collect_activation_amax,
         scales_expanded=scales_expanded,
+    )
+
+
+def plan_uses_split_materialized_dynamic(
+    plan: Plan | TPMoEScratchPlan | Any,
+    caps: Any | None = None,
+    *,
+    num_tokens: int | None = None,
+    a4_prefill: bool | None = None,
+    route_ids_dtype: torch.dtype = torch.int32,
+    has_route_map: bool = False,
+    collect_activation_amax: bool = False,
+    scales_expanded: bool = False,
+) -> bool:
+    """Whether a prepared MoE plan uses split-materialized dynamic Phase 1 / Phase 2 kernels.
+
+    Accepts a prepared :class:`Plan` (matching :func:`uses_asym_csf_phase2` and
+    :func:`uses_expanded_nvfp4_scales`), a :class:`TPMoEScratchPlan`, or a
+    ``(launch_plan, caps)`` pair.
+    """
+    if caps is not None:
+        return bool(_plan_uses_split_materialized_dynamic(plan, caps))
+    if isinstance(plan, TPMoEScratchPlan):
+        return bool(_plan_uses_split_materialized_dynamic(plan.launch_plan, plan.caps))
+    if isinstance(plan, (Plan, _CompositePlan)):
+        if getattr(plan, "_prepared", None) is None:
+            raise RuntimeError(
+                "split-materialized dynamic queries require a prepared MoE plan"
+            )
+        state = require_prepared(plan, "moe.decode")
+        if hasattr(state, "for_tokens"):
+            if num_tokens is None:
+                raise ValueError(
+                    "num_tokens is required when querying a multi-capacity MoE plan"
+                )
+            state = state.for_tokens(
+                num_tokens,
+                a4_prefill=a4_prefill,
+                route_ids_dtype=route_ids_dtype,
+                has_route_map=has_route_map,
+                collect_activation_amax=collect_activation_amax,
+                scales_expanded=scales_expanded,
+            )
+        return bool(
+            state.uses_split_materialized_dynamic(
+                num_tokens=num_tokens,
+                a4_prefill=a4_prefill,
+                route_ids_dtype=route_ids_dtype,
+                has_route_map=has_route_map,
+                collect_activation_amax=collect_activation_amax,
+                scales_expanded=scales_expanded,
+            )
+        )
+    raise TypeError(
+        "plan_uses_split_materialized_dynamic expects a prepared Plan, "
+        f"TPMoEScratchPlan, or (launch_plan, caps); got {type(plan).__name__}"
     )
 
 

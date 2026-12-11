@@ -2275,10 +2275,22 @@ class PreparationJob:
 
     def _candidate_catalog_key(self, obligation):
         declaration = _declaration_key(obligation.request.plan)
+        dep_configs = tuple(
+            (
+                self._selections[name][0].component_id,
+                self._selections[name][0].query,
+                self._selections[name][1].config_payload(
+                    self._selections[name][0].config
+                ),
+            )
+            for name in obligation.request.dependencies
+            if name in self._selections
+        )
         if self.session._scratch_limit is None:
-            return declaration
+            return (declaration, dep_configs) if dep_configs else declaration
         return (
             declaration,
+            dep_configs,
             tuple(
                 (FrozenMapping(assignment), self._payload(obligation, config))
                 for assignment, config in obligation.candidates
@@ -2371,7 +2383,10 @@ class PreparationJob:
             ):
                 continue
             remaining.append(obligation)
-            if obligation is current:
+            if obligation is current or any(
+                name not in self._plans_by_name
+                for name in obligation.request.dependencies
+            ):
                 continue
             yield from self._advance_discovery(obligation, wait=False)
             if (
