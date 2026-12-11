@@ -56,20 +56,24 @@ def test_coalesced_eligible_and_splitk_layout_contracts():
             slot_bytes = max_group_rows * 2 * tile_n * 4
             max_slots = partials_bytes // slot_bytes
             assert max_slots * slot_bytes <= partials_bytes
-            fc1 = W4A8CompactCoalescedFC1Kernel(
-                k,
-                n,
-                top_k,
-                max_tokens * top_k,
-                act,
-                tile_n=tile_n,
-                max_group_rows=max_group_rows,
-                max_split_slots=max_slots,
-                max_split_base_tasks=max_base_tasks,
-            )
-            assert fc1.split_k_enabled is True
-            assert fc1.min_blocks_per_mp == (4 if tile_n == 64 else 2)
-            assert fc1.total_smem_bytes >= max_group_rows * 2 * tile_n * 4
+            min_blocks = 4 if tile_n == 64 else 2
+            for sm_count in (84, 170, 188):
+                fc1 = W4A8CompactCoalescedFC1Kernel(
+                    k,
+                    n,
+                    top_k,
+                    max_tokens * top_k,
+                    act,
+                    tile_n=tile_n,
+                    max_group_rows=max_group_rows,
+                    max_split_slots=max_slots,
+                    max_split_base_tasks=max_base_tasks,
+                    split_k_target_tasks=sm_count * min_blocks,
+                )
+                assert fc1.split_k_enabled is True
+                assert fc1.min_blocks_per_mp == min_blocks
+                assert fc1.split_k_target_tasks == sm_count * min_blocks
+                assert fc1.total_smem_bytes >= max_group_rows * 2 * tile_n * 4
 
     # Small K=512 (4 k128 slices) disables split-K automatically (requires >= 4 slices/split).
     act_small = W4A8CompactMicroActivationKernel(

@@ -1516,19 +1516,35 @@ class W4A8CompactCoalescedFC1Kernel:
                 f"min(max_pairs, 8) ({min(self.max_pairs, 8)})"
             )
         self.split_slot_floats = self.max_group_rows * 2 * self.tile_n
-        default_target = 188 * self.min_blocks_per_mp
-        self.split_k_target_tasks = (
-            int(split_k_target_tasks) if split_k_target_tasks > 0 else default_target
-        )
-        default_max_base = min(
-            self.max_split_base_tasks, max(1, self.split_k_target_tasks // 4)
-        )
-        self.split_k_max_base_tasks = (
-            min(self.max_split_base_tasks, int(split_k_max_base_tasks))
-            if split_k_max_base_tasks > 0
-            else default_max_base
-        )
-        self.max_split_grid = min(self.max_split_slots, self.split_k_target_tasks)
+        if self.split_k_enabled:
+            if split_k_target_tasks > 0:
+                self.split_k_target_tasks = int(split_k_target_tasks)
+            else:
+                import torch
+
+                if not torch.cuda.is_available():
+                    raise ValueError(
+                        "split_k_target_tasks must be positive when split-K is enabled without an active CUDA device"
+                    )
+                from b12x._lib.utils.device import get_active_sm_count
+
+                self.split_k_target_tasks = (
+                    int(get_active_sm_count(torch.cuda.current_device()))
+                    * self.min_blocks_per_mp
+                )
+            default_max_base = min(
+                self.max_split_base_tasks, max(1, self.split_k_target_tasks // 4)
+            )
+            self.split_k_max_base_tasks = (
+                min(self.max_split_base_tasks, int(split_k_max_base_tasks))
+                if split_k_max_base_tasks > 0
+                else default_max_base
+            )
+            self.max_split_grid = min(self.max_split_slots, self.split_k_target_tasks)
+        else:
+            self.split_k_target_tasks = 0
+            self.split_k_max_base_tasks = 0
+            self.max_split_grid = 0
 
         # Shared input ring (shared across gate and up groups):
         # 8 rows * 128B E4M3 payload + 128B (8 * 4B UE8M0 scales + pad) = 1152B/stage.

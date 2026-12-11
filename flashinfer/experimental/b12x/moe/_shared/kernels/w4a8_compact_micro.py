@@ -176,8 +176,18 @@ class _DirectW4A8CompactLaunch:
         coalesced: bool | None = None,
         use_pdl: bool = False,
         fc1_split_k: bool = True,
-        sm_count: int = 188,
+        sm_count: int | None = None,
     ):
+        if sm_count is None:
+            if not torch.cuda.is_available():
+                raise ValueError(
+                    "W4A8CompactMicroKernel requires explicit sm_count when no CUDA device is available"
+                )
+            resolved_sm_count = int(get_active_sm_count(torch.cuda.current_device()))
+        else:
+            resolved_sm_count = int(sm_count)
+        if resolved_sm_count <= 0:
+            raise ValueError(f"sm_count must be positive, got {resolved_sm_count}")
         self.capacity = max_tokens
         self.topk = num_topk
         self.k = k
@@ -198,7 +208,7 @@ class _DirectW4A8CompactLaunch:
                 fc1_tile_n,
                 k=k,
                 fc1_split_k=fc1_split_k,
-                sm_count=sm_count,
+                sm_count=resolved_sm_count,
             )
         else:
             self.coalesced = bool(coalesced)
@@ -225,7 +235,7 @@ class _DirectW4A8CompactLaunch:
         # materialized phase-2 kernels that keep standard launch ordering.
         self.use_pdl = bool(use_pdl) and self.coalesced
         self.fc1_split_k = bool(fc1_split_k) and self.coalesced
-        self.sm_count = max(1, int(sm_count))
+        self.sm_count = resolved_sm_count
         max_group_rows, partials_bytes, max_base_tasks = _split_k_buffer_sizes(
             self.capacity, self.topk, self.n
         )
