@@ -47,10 +47,11 @@ META = OpMeta(
     ),
     test_path="tests/experimental/b12x/attention/test_paged_nvfp4.py",
     since="1.4.0",
+    recipes=("dense", "msa_block_sparse"),
     notes=(
         "SM120 CuTe-DSL 4-producer/8-consumer FP8-MMA chunked prefill attention "
-        "over paged block-16 NVFP4 (4-or-6 MAE K) caches with row/head sinks "
-        "and factored relative bias."
+        "over paged block-16 NVFP4 (4-or-6 MAE K) caches with row/head sinks, "
+        "factored relative bias, and native MSA block-sparse selection."
     ),
 )
 

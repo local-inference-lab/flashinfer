@@ -26,6 +26,8 @@ SINK_LAYOUTS = ("head", "row")
 STAGE_CHOICES = (2, 3, 4)
 SMEM_HEADROOM_BYTES = 2048
 _SM121_CAPABILITY = (12, 1)
+MSA_BLOCK_TOKENS = 128
+MSA_TOPK = 16
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -45,6 +47,7 @@ class PagedNVFP4Query:
     has_sinks: bool
     sink_layout: str = "head"
     has_factored_relative_bias: bool = False
+    msa_block_sparse: bool = False
     caller_owned_placeholders: bool = False
     autotune_effort: str = field(default_factory=capture_autotune_effort)
 
@@ -85,7 +88,7 @@ def resolve_split_kv_config(
     sm_count: int,
 ) -> tuple[bool, int, int]:
     """Return ``(split_kv, work_slots, partial_rows_capacity)`` for SM wave fill."""
-    if sm_count <= 0:
+    if sm_count <= 0 or query.msa_block_sparse:
         return False, 0, 0
     from ._prefill_kernel import prefill_grid_geometry
 
@@ -139,6 +142,25 @@ def validate_query(query: PagedNVFP4Query) -> None:
         raise ValueError(f"sink_layout must be one of {SINK_LAYOUTS}")
     if query.sink_layout == "row" and not query.has_sinks:
         raise ValueError("sink_layout='row' requires has_sinks=True")
+    if query.msa_block_sparse:
+        if not query.causal:
+            raise ValueError("msa_block_sparse requires causal=True")
+        if query.window_left != -1:
+            raise ValueError("msa_block_sparse does not support window_left >= 0")
+        if query.has_sinks:
+            raise ValueError("msa_block_sparse does not support attention sinks")
+        if query.has_factored_relative_bias:
+            raise ValueError("msa_block_sparse does not support factored relative bias")
+        from ._prefill_kernel import prefill_grid_geometry
+
+        _, q_tokens_per_cta, _ = prefill_grid_geometry(
+            query.group_size, query.num_kv_heads
+        )
+        if q_tokens_per_cta > 32:
+            raise ValueError(
+                "msa_block_sparse requires group_size divisible by 4 "
+                f"(q_tokens_per_cta <= 32, got {q_tokens_per_cta})"
+            )
 
 
 def _is_sm121(device: DeviceIdentity | None) -> bool:
@@ -191,6 +213,10 @@ def validate_config(
     if not isinstance(config.split_kv, bool):
         raise TypeError("split_kv must be bool")
     if config.split_kv:
+        if query.msa_block_sparse:
+            raise ValueError(
+                "paged_nvfp4 MSA block-sparse prefill does not support split_kv"
+            )
         from ._prefill_kernel import prefill_grid_geometry
 
         _, q_tokens_per_cta, _ = prefill_grid_geometry(
@@ -241,7 +267,7 @@ def _materialize(query: PagedNVFP4Query, device, choice):
 
 TUNING = TuningContract(
     component_id="attention.paged_nvfp4",
-    query_schema_version=3,
+    query_schema_version=4,
     config_schema_version=3,
     query_fields=frozenset(f.name for f in fields(PagedNVFP4Query)),
     config_fields=frozenset(f.name for f in fields(PagedNVFP4Config)),
