@@ -212,17 +212,11 @@ def test_sm121_v41_auto_defaults_to_bf16_and_preserves_sm120_and_v4():
             assert cfg_gb10.v41_heads_per_block == 16
             TUNING.validate_config(q, cfg_gb10, gb10)
             off_set = {
-                c
-                for _, c in TUNING.choices(
-                    replace(q, autotune_effort="off"), gb10
-                )
+                c for _, c in TUNING.choices(replace(q, autotune_effort="off"), gb10)
             }
             def_set = {c for _, c in TUNING.choices(q, gb10)}
             audit_set = {
-                c
-                for _, c in TUNING.choices(
-                    replace(q, autotune_effort="audit"), gb10
-                )
+                c for _, c in TUNING.choices(replace(q, autotune_effort="audit"), gb10)
             }
             assert off_set == {cfg_gb10}
             assert cfg_gb10 in def_set
