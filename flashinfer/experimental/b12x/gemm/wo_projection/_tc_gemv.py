@@ -23,6 +23,7 @@ from b12x._lib.compiler import KernelCompileSpec, compile as b12x_compile, run_c
 from b12x._lib.intrinsics.dsmem import ld_dsm_v4_f32
 from b12x._lib.intrinsics.memory import (
     get_ptr_as_int64,
+    ld_global_cs_v4_u32,
     ld_global_v4_f32,
     shared_ptr_to_u32,
 )
@@ -405,11 +406,11 @@ class GroupedWoaTCGemvKernel:
             w_off = Int64(k_col)
             x_off = Int64(k_col) * Int64(2)
 
-            pa0, pa1, pa2, pa3 = _load_v4_u32(
-                w_base + Int64(row_a) * Int64(self.k) + w_off, self.use_pdl
+            pa0, pa1, pa2, pa3 = ld_global_cs_v4_u32(
+                w_base + Int64(row_a) * Int64(self.k) + w_off
             )
-            pb0, pb1, pb2, pb3 = _load_v4_u32(
-                w_base + Int64(row_b) * Int64(self.k) + w_off, self.use_pdl
+            pb0, pb1, pb2, pb3 = ld_global_cs_v4_u32(
+                w_base + Int64(row_b) * Int64(self.k) + w_off
             )
             sa = _ue8m0_to_bf16x2_sm120(
                 _load_u8(
@@ -784,7 +785,7 @@ def _compile_grouped_woa_tc_gemv_cached(
             Int64(rope_dim),
             current_cuda_stream(),
             compile_spec=KernelCompileSpec.from_key(
-                "gemm.wo_projection.grouped_woa_tc_gemv", 9, key
+                "gemm.wo_projection.grouped_woa_tc_gemv", 10, key
             ),
         )
 

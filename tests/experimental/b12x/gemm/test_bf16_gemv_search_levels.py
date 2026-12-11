@@ -927,7 +927,8 @@ def test_wide_lm_head_and_small_n_exclude_cublaslt():
         sm121_selected = {c for _, c in TUNING.choices(q, sm121)}
         assert GemvConfig(backend="torch") in sm121_selected
 
-    # Small-N shapes with M > 16 keep torch available so autotuning can pick cuBLASLt.
+    # Small-N shapes with M > 16 prune cuBLASLt on SM120 >=128 SMs (where single-launch
+    # TC-GEMV up to M=64 wins in cold DRAM) while keeping torch in audit and on SM121.
     for rows in (17, 24, 32):
         q_small = replace(
             query(),
@@ -936,9 +937,16 @@ def test_wide_lm_head_and_small_n_exclude_cublaslt():
             out_features=384,
             autotune_effort="default",
         )
-        for dev in (sm120, sm121):
-            selected = {c for _, c in TUNING.choices(q_small, dev)}
-            assert GemvConfig(backend="torch") in selected
+        assert GemvConfig(backend="torch") not in {
+            c for _, c in TUNING.choices(q_small, sm120)
+        }
+        assert GemvConfig(backend="torch") in {
+            c
+            for _, c in TUNING.choices(replace(q_small, autotune_effort="audit"), sm120)
+        }
+        assert GemvConfig(backend="torch") in {
+            c for _, c in TUNING.choices(q_small, sm121)
+        }
 
 
 def test_draft_lm_nvfp4_wide_n_policy_and_mhc_knobs(monkeypatch):
@@ -954,12 +962,10 @@ def test_draft_lm_nvfp4_wide_n_policy_and_mhc_knobs(monkeypatch):
         split_lagged_cluster_size,
     )
 
-    # N=43136 on 188-SM keeps (64, 128) for m <= 64 and (128, 128) for m > 64;
-    # very wide N=65536 keeps (64, 64) for m <= 64 and (128, 128) for m > 64.
-    for m in (48, 60, 64):
+    # N=43136 on 188-SM keeps (64, 128) across m=48..128 to avoid the M=64->80 cliff;
+    # very wide N=65536 keeps (64, 64) for m <= 64.
+    for m in (48, 60, 64, 80, 128):
         assert _select_default_mma_tiler_mn(m, 43136, 188, is_mxfp8=False) == (64, 128)
-    for m in (80, 128):
-        assert _select_default_mma_tiler_mn(m, 43136, 188, is_mxfp8=False) == (128, 128)
     for m in (48, 64):
         assert _select_default_mma_tiler_mn(m, 65536, 188, is_mxfp8=False) == (64, 64)
 
@@ -1104,7 +1110,8 @@ def test_sm121_small_and_medium_n_decode_defaults():
                 TUNING.validate_config(q, default, gb10)
                 choices = {c for _, c in TUNING.choices(q, gb10)}
                 off_choices = {
-                    c for _, c in TUNING.choices(replace(q, autotune_effort="off"), gb10)
+                    c
+                    for _, c in TUNING.choices(replace(q, autotune_effort="off"), gb10)
                 }
                 assert default in choices
                 assert off_choices == {default}

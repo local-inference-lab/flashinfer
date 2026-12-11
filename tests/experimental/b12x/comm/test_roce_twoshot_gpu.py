@@ -246,7 +246,7 @@ def test_proxy_catches_up_on_mixed_doorbells(runtime):
     if rank == 1:
         posted = rt._proxy.stats()["last_seq"]
         deadline = time.monotonic() + 20
-        while int(rt._ctrl_words[0].item()) != posted + 2:
+        while int(rt._ctrl_u64[0].item()) != posted + 2:
             assert time.monotonic() < deadline, "two-shot doorbell never rang"
             time.sleep(0.001)
         rt._proxy.start()

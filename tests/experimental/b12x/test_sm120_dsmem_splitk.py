@@ -352,7 +352,9 @@ def test_dsmem_helper_and_tc_gemv_auto_occupancy_gating(
     monkeypatch.setattr(
         tc_mod,
         "_compile_tc_projection_cached",
-        lambda _o, _m, _sk, _n, _k, _dt, _pdl, dsmem: captured_tc.append(dsmem),
+        lambda _o, _m, _sk, _n, _k, _dt, _ha, _pdl, dsmem, _bd=None: captured_tc.append(
+            dsmem
+        ),
     )
     compile_tc_projection(0, 32, 2, 384, 5120, "float32")
     compile_tc_projection(0, 4, 4, 384, 5120, "float32")

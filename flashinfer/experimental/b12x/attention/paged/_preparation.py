@@ -15,7 +15,7 @@ from dataclasses import asdict, dataclass, field, fields, replace
 import torch
 
 from b12x._lib.compile_pool import CompileJob
-from b12x._lib.compile_plan import program_keys
+from b12x._lib.compile_plan import load_programs, program_keys
 from b12x.preparation import (
     DetectedDevice,
     DeviceIdentity,
@@ -45,7 +45,11 @@ from ._scratch import (
     plan_paged_attention_scratch,
 )
 from ._tuning import GqaConfig, GqaQuery, TUNING
-from .planner import plan_extend_graph_capacity, plan_verify_graph_capacity
+from .planner import (
+    _extend_supports_split_kv,
+    plan_extend_graph_capacity,
+    plan_verify_graph_capacity,
+)
 
 _OPERANDS = (
     "q",
@@ -124,6 +128,26 @@ def _query_from_caps(
     caps: B12XPagedAttentionScratchCaps,
     invocation: FrozenMapping,
 ) -> GqaQuery:
+    extend_split_capable = (
+        caps.mode == "extend"
+        and caps.max_partial_rows >= caps.max_total_q
+        and _extend_supports_split_kv(
+            q_dtype=caps.dtype,
+            head_dim_vo=caps.head_dim_vo,
+            msa_block_sparse=caps.msa_block_sparse,
+        )
+    )
+    requested_max_partial_rows = invocation.get(
+        "max_partial_rows",
+        0
+        if caps.mode == "extend" and not extend_split_capable
+        else (caps.max_partial_rows or None),
+    )
+    default_force_split = (
+        True
+        if caps.msa_block_sparse and caps.mode == "verify"
+        else (bool(extend_split_capable) if caps.mode == "extend" else None)
+    )
     return GqaQuery(
         device=caps.device,
         mode=caps.mode,
@@ -156,13 +180,8 @@ def _query_from_caps(
         ),
         abi=FrozenMapping(invocation.get("operands", FrozenMapping())),
         controls=FrozenMapping(invocation["controls"]),
-        requested_max_partial_rows=invocation.get(
-            "max_partial_rows", caps.max_partial_rows or None
-        ),
-        force_split_kv=invocation.get(
-            "force_split_kv",
-            True if caps.msa_block_sparse and caps.mode == "verify" else None,
-        ),
+        requested_max_partial_rows=requested_max_partial_rows,
+        force_split_kv=invocation.get("force_split_kv", default_force_split),
     )
 
 
@@ -202,7 +221,11 @@ def _restore_caps(payload, config, ordinal):
         caps, "max_work_items", max(caps.max_work_items, config.max_work_items)
     )
     object.__setattr__(
-        caps, "max_partial_rows", max(caps.max_partial_rows, config.max_partial_rows)
+        caps,
+        "max_partial_rows",
+        caps.max_partial_rows
+        if caps.mode == "extend" and caps.max_partial_rows == 0
+        else max(caps.max_partial_rows, config.max_partial_rows),
     )
     return caps
 
@@ -333,6 +356,10 @@ class _PagedState:
     controls: FrozenMapping
     resources: dict = field(default_factory=dict)
 
+    @property
+    def __b12x_dependencies__(self):
+        return (self.programs, self.metadata)
+
     def bind(self, *, _preparing=True, **kwargs):
         previous_indices = self.scratch_plan._q2k_indices_data_ptr
         if _preparing:
@@ -401,7 +428,13 @@ class _PagedState:
         return run_paged_prepared(binding, launchers)
 
 
-def _install_graph_replay_state(scratch_plan, window_left: int, query_len: int) -> None:
+def _install_graph_replay_state(
+    scratch_plan,
+    window_left: int,
+    query_len: int,
+    *,
+    graph_ctas_per_sm: int | None = None,
+) -> None:
     """Install the fixed-address replay schedule a capture binds against.
 
     Scratch views are rematerialized on every bind, so the schedule belongs to
@@ -459,7 +492,9 @@ def _install_graph_replay_state(scratch_plan, window_left: int, query_len: int) 
         active_total_q = caps.max_batch * query_len
     else:
         capacity = plan_extend_graph_capacity(
-            **geometry, total_q_capacity=caps.max_total_q
+            **geometry,
+            total_q_capacity=caps.max_total_q,
+            graph_ctas_per_sm=graph_ctas_per_sm,
         )
         cu_seqlens_q = torch.arange(
             caps.max_batch + 1, dtype=torch.int32, device=caps.device
@@ -475,6 +510,7 @@ def _install_graph_replay_state(scratch_plan, window_left: int, query_len: int) 
         cu_seqlens_q=cu_seqlens_q,
         active_total_q=active_total_q,
         window_left=window_left,
+        graph_ctas_per_sm=graph_ctas_per_sm,
         fixed_split_size=caps.config.chunk_pages_lut()[-1]
         if caps.msa_block_sparse and caps.mode == "verify" and caps.config is not None
         else -1,
@@ -547,6 +583,7 @@ def plan(
             device.ordinal,
             asdict(device.identity),
         )
+        load_programs(programs)
         metadata = {}
         for launcher in programs.values():
             for name, program in launcher.metadata.items():
@@ -563,6 +600,7 @@ def plan(
                 scratch_plan,
                 int(invocation.get("window_left", -1)),
                 int(invocation.get("query_len", caps.max_total_q // caps.max_batch)),
+                graph_ctas_per_sm=invocation.get("graph_ctas_per_sm"),
             )
         return _PagedState(
             scratch_plan=scratch_plan,

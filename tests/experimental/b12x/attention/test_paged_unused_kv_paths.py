@@ -157,7 +157,16 @@ def _check_replays(
     assert not failures, "\n".join(failures)
 
 
-def _run_public_path(*, mode, batch, query_len, page_size, head_dim, kv_dtype):
+def _run_public_path(
+    *,
+    mode,
+    batch,
+    query_len,
+    page_size,
+    head_dim,
+    kv_dtype,
+    expect_split_kv=None,
+):
     device = require_b12x()
     capacity, q_heads, kv_heads = 512, 24, 4
     q = (
@@ -190,7 +199,7 @@ def _run_public_path(*, mode, batch, query_len, page_size, head_dim, kv_dtype):
         max_batch=batch,
         max_page_table_width=pages.shape[1],
         max_work_items=1024,
-        max_partial_rows=4096,
+        max_partial_rows=0 if expect_split_kv is False else 4096,
         num_cache_pages=shape[0],
         use_cuda_graph=True,
     )
@@ -284,7 +293,8 @@ def _run_public_path(*, mode, batch, query_len, page_size, head_dim, kv_dtype):
                 assert (traits.cta_tile_q, traits.cta_tile_kv) == (64, 64)
             else:
                 assert isinstance(kernel, ExtendForwardKernel)
-                assert not binding.scratch.plan.split_kv
+                if expect_split_kv is not None:
+                    assert binding.scratch.plan.split_kv is expect_split_kv
                 assert (traits.cta_tile_q, traits.cta_tile_kv) == (16, 64)
                 assert kernel.use_paged_v_tma == (page_size == 64)
                 assert kernel.use_paged_k_tma == (page_size == 64)
@@ -332,10 +342,11 @@ def test_raw_fp8_verifier_unused_kv_graph():
     )
 
 
+@pytest.mark.parametrize("split_kv", (False, True), ids=("direct", "split"))
 @pytest.mark.parametrize("page_size", (64, 128))
 @pytest.mark.parametrize("kv_dtype", (torch.bfloat16, torch.float8_e4m3fn))
 @torch.inference_mode()
-def test_generic_extend_unused_kv_graph(page_size, kv_dtype):
+def test_generic_extend_unused_kv_graph(split_kv, page_size, kv_dtype):
     _run_public_path(
         mode="extend",
         batch=1,
@@ -343,6 +354,7 @@ def test_generic_extend_unused_kv_graph(page_size, kv_dtype):
         page_size=page_size,
         head_dim=256,
         kv_dtype=kv_dtype,
+        expect_split_kv=split_kv,
     )
 
 

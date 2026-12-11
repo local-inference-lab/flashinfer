@@ -431,6 +431,8 @@ def test_prefill_chunk_remainders_reuse_launchers_and_replay():
             torch.cuda.synchronize(device)
             assert actual.shape == (rows, hidden)
             assert torch.isfinite(actual).all() and torch.count_nonzero(actual) > 0
+            from b12x.gemm._shared.wo_mxfp8 import materialize_mxfp8_scale_rows
+
             torch.testing.assert_close(
                 binding.x_q.values.view(torch.uint8),
                 reference.x_q.values.view(torch.uint8),
@@ -438,8 +440,8 @@ def test_prefill_chunk_remainders_reuse_launchers_and_replay():
                 atol=0,
             )
             torch.testing.assert_close(
-                binding.x_q.scale_rows.view(torch.uint8),
-                reference.x_q.scale_rows.view(torch.uint8),
+                materialize_mxfp8_scale_rows(binding.x_q).view(torch.uint8),
+                materialize_mxfp8_scale_rows(reference.x_q).view(torch.uint8),
                 rtol=0,
                 atol=0,
             )
@@ -560,8 +562,16 @@ def _assert_wo_b_quantized_reduction(actual, binding, state):
     Enumerate all orders of the independently calculated quantized partials
     and retain the same pointwise tolerance for the nearest valid result.
     """
-    state.quantizers.quantize_b(binding.tmp, binding.tmp_q)
-    left = dequantize_mxfp8_rows_torch(binding.tmp_q.values, binding.tmp_q.scale_rows)
+    from b12x.gemm._shared.wo_mxfp8 import materialize_mxfp8_scale_rows
+
+    state.quantizers.quantize_b(
+        binding.tmp,
+        binding.tmp_q,
+        write_scale_rows=binding.tmp_q.scale_rows is not None,
+    )
+    left = dequantize_mxfp8_rows_torch(
+        binding.tmp_q.values, materialize_mxfp8_scale_rows(binding.tmp_q)
+    )
     right = dequantize_mxfp8_rows_torch(
         binding.weights.wo_b.values, binding.weights.wo_b.scale_rows
     )
@@ -688,21 +698,32 @@ def test_packed_decode_layout_matches_generic_projection(rows, seed):
                     and actual.data_ptr() == pointer
                 )
                 assert torch.isfinite(actual).all() and torch.count_nonzero(actual) > 0
+                from b12x.gemm._shared.wo_mxfp8 import materialize_mxfp8_scale_rows
+
                 # Layout/provenance flags must preserve input quantization and
                 # WO-A exactly, independently of WO-B atomic arrival order.
-                for field in ("values", "scale_rows"):
-                    torch.testing.assert_close(
-                        getattr(bindings["packed"].x_q, field).view(torch.uint8),
-                        getattr(bindings["generic"].x_q, field).view(torch.uint8),
-                        rtol=0,
-                        atol=0,
-                    )
+                torch.testing.assert_close(
+                    bindings["packed"].x_q.values.view(torch.uint8),
+                    bindings["generic"].x_q.values.view(torch.uint8),
+                    rtol=0,
+                    atol=0,
+                )
+                packed_scale_rows = materialize_mxfp8_scale_rows(bindings["packed"].x_q)
+                generic_scale_rows = materialize_mxfp8_scale_rows(
+                    bindings["generic"].x_q
+                )
+                torch.testing.assert_close(
+                    packed_scale_rows.view(torch.uint8),
+                    generic_scale_rows.view(torch.uint8),
+                    rtol=0,
+                    atol=0,
+                )
                 torch.testing.assert_close(
                     bindings["packed"].tmp, bindings["generic"].tmp, rtol=0, atol=0
                 )
                 left = dequantize_mxfp8_rows_torch(
                     bindings["packed"].x_q.values,
-                    bindings["packed"].x_q.scale_rows,
+                    packed_scale_rows,
                 )
                 right = dequantize_mxfp8_rows_torch(
                     weights.wo_a.values, weights.wo_a.scale_rows
@@ -884,7 +905,26 @@ def test_wo_projection_run_prequantized_matches_inv_rope_and_cuda_graph() -> Non
             rope_dim=64,
             scratch=scratch_preq,
         )
+        from b12x.gemm._shared.wo_mxfp8 import (
+            MXFP8Rows,
+            materialize_mxfp8_scale_rows,
+        )
+
         out_preq = torch.empty((m_rows, hidden), dtype=torch.bfloat16, device=device)
+        fused_scale_rows = torch.empty(
+            (groups, m_rows, group_width // 32),
+            dtype=torch.float8_e8m0fnu,
+            device=device,
+        )
+        x_q_fused = MXFP8Rows(
+            values=binding_skip.x_q.values,
+            scale_rows=(
+                binding_skip.x_q.scale_rows
+                if binding_skip.x_q.scale_rows is not None
+                else fused_scale_rows
+            ),
+            scale_mma=binding_skip.x_q.scale_mma,
+        )
 
         def _run_unfused() -> torch.Tensor:
             run_unified_prefill(
@@ -922,7 +962,7 @@ def test_wo_projection_run_prequantized_matches_inv_rope_and_cuda_graph() -> Non
                 extra_page_block_size=page_size,
                 traits_override=traits,
                 mg_enabled=True,
-                mxfp8_wo_out=binding_skip.x_q,
+                mxfp8_wo_out=x_q_fused,
                 positions=positions,
                 cos_sin_cache=cos_sin,
                 mxfp8_heads_per_group=heads_per_group,
@@ -947,8 +987,8 @@ def test_wo_projection_run_prequantized_matches_inv_rope_and_cuda_graph() -> Non
             binding_ref.x_q.values.view(torch.uint8),
         )
         assert torch.equal(
-            binding_skip.x_q.scale_rows.view(torch.uint8),
-            binding_ref.x_q.scale_rows.view(torch.uint8),
+            x_q_fused.scale_rows.view(torch.uint8),
+            materialize_mxfp8_scale_rows(binding_ref.x_q).view(torch.uint8),
         )
         assert torch.equal(actual_preq, expected)
         assert torch.equal(actual_skip, expected)

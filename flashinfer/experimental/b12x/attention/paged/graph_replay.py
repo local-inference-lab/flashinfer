@@ -811,6 +811,161 @@ def update_prefill_graph_compact_nonsplit_work_metadata_triton(
     )
 
 
+@triton.jit(
+    do_not_specialize=[
+        "work_items_capacity",
+        "block_valid_capacity",
+        "partial_rows_capacity",
+        "max_total_q",
+    ]
+)
+def update_prefill_graph_compact_split_work_metadata_triton(
+    cache_seqlens_ptr,
+    cu_seqlens_q_ptr,
+    request_indices_ptr,
+    qo_tile_indices_ptr,
+    kv_tile_indices_ptr,
+    o_indptr_ptr,
+    block_valid_mask_ptr,
+    kv_chunk_size_ptr,
+    kv_window_start_tokens_ptr,
+    total_num_rows_ptr,
+    work_items_capacity,
+    block_valid_capacity,
+    partial_rows_capacity,
+    max_total_q,
+    BATCH: tl.constexpr,
+    CTA_TILE_Q: tl.constexpr,
+    GQA_GROUP_SIZE: tl.constexpr,
+    PAGE_SIZE: tl.constexpr,
+    WINDOW_LEFT: tl.constexpr,
+    MIN_CHUNK_PAGES: tl.constexpr,
+    BLOCK_WORK_ITEMS: tl.constexpr,
+):
+    """Pack dynamic split-KV extend work items across fixed graph capacity."""
+
+    block_idx = tl.program_id(axis=0)
+    offsets = block_idx * BLOCK_WORK_ITEMS + tl.arange(0, BLOCK_WORK_ITEMS)
+    in_block_capacity = offsets < block_valid_capacity
+    in_work_capacity = offsets < work_items_capacity
+    zero_vec = tl.zeros((BLOCK_WORK_ITEMS,), tl.int32)
+    is_slot0 = offsets == 0
+
+    total_q_tiles = tl.zeros((), tl.int32)
+    total_q_rows = tl.zeros((), tl.int32)
+    max_effective_pages = tl.full((), 1, tl.int32)
+
+    for req_idx in tl.static_range(0, BATCH):
+        q_start = tl.load(cu_seqlens_q_ptr + req_idx).to(tl.int32)
+        q_end = tl.load(cu_seqlens_q_ptr + req_idx + 1).to(tl.int32)
+        q_len = tl.maximum(q_end - q_start, 0)
+        cache_len = tl.load(cache_seqlens_ptr + req_idx).to(tl.int32)
+        req_active = (q_len > 0) & (cache_len > 0)
+        num_q_tiles = (q_len * GQA_GROUP_SIZE + CTA_TILE_Q - 1) // CTA_TILE_Q
+        num_pages = tl.maximum((cache_len + PAGE_SIZE - 1) // PAGE_SIZE, 1)
+        window_start_page = tl.zeros((), tl.int32)
+        if WINDOW_LEFT >= 0:
+            first_causal_key = tl.maximum(cache_len - tl.maximum(q_len, 1), 0)
+            first_window_key = tl.maximum(first_causal_key - WINDOW_LEFT, 0)
+            window_start_page = first_window_key // PAGE_SIZE
+            window_start_page = tl.minimum(
+                window_start_page, tl.maximum(num_pages - 1, 0)
+            )
+        effective_pages = tl.maximum(num_pages - window_start_page, 1)
+        total_q_tiles += tl.where(req_active, num_q_tiles, 0)
+        total_q_rows += tl.where(req_active, q_len, 0)
+        max_effective_pages = tl.maximum(
+            max_effective_pages, tl.where(req_active, effective_pages, 1)
+        )
+
+    max_chunks_by_work = tl.maximum(
+        work_items_capacity // tl.maximum(total_q_tiles, 1), 1
+    )
+    max_chunks_by_partial = tl.maximum(
+        partial_rows_capacity // tl.maximum(total_q_rows, 1), 1
+    )
+    chunk_budget = tl.minimum(max_chunks_by_work, max_chunks_by_partial)
+    chunk_pages = tl.maximum(
+        (max_effective_pages + chunk_budget - 1) // chunk_budget,
+        MIN_CHUNK_PAGES,
+    )
+
+    request_idx = tl.zeros((BLOCK_WORK_ITEMS,), tl.int32)
+    qo_tile_idx = tl.zeros((BLOCK_WORK_ITEMS,), tl.int32)
+    kv_tile_idx = tl.zeros((BLOCK_WORK_ITEMS,), tl.int32)
+    active = tl.zeros((BLOCK_WORK_ITEMS,), tl.int1)
+    work_prefix = tl.zeros((), tl.int32)
+    partial_prefix = tl.zeros((), tl.int32)
+
+    tl.store(o_indptr_ptr + zero_vec, 0, mask=is_slot0)
+    tl.store(
+        kv_chunk_size_ptr + zero_vec,
+        chunk_pages * PAGE_SIZE,
+        mask=is_slot0,
+    )
+    live_total_rows = tl.minimum(
+        tl.maximum(tl.load(cu_seqlens_q_ptr + BATCH).to(tl.int32), 0),
+        max_total_q,
+    )
+    tl.store(total_num_rows_ptr + zero_vec, live_total_rows, mask=is_slot0)
+
+    for req_idx in tl.static_range(0, BATCH):
+        q_start = tl.load(cu_seqlens_q_ptr + req_idx).to(tl.int32)
+        q_end = tl.load(cu_seqlens_q_ptr + req_idx + 1).to(tl.int32)
+        q_len = tl.maximum(q_end - q_start, 0)
+        cache_len = tl.load(cache_seqlens_ptr + req_idx).to(tl.int32)
+        req_active = (q_len > 0) & (cache_len > 0)
+        num_q_tiles = (q_len * GQA_GROUP_SIZE + CTA_TILE_Q - 1) // CTA_TILE_Q
+        num_pages = tl.maximum((cache_len + PAGE_SIZE - 1) // PAGE_SIZE, 1)
+        window_start_page = tl.zeros((), tl.int32)
+        if WINDOW_LEFT >= 0:
+            first_causal_key = tl.maximum(cache_len - tl.maximum(q_len, 1), 0)
+            first_window_key = tl.maximum(first_causal_key - WINDOW_LEFT, 0)
+            window_start_page = first_window_key // PAGE_SIZE
+            window_start_page = tl.minimum(
+                window_start_page, tl.maximum(num_pages - 1, 0)
+            )
+        effective_pages = tl.maximum(num_pages - window_start_page, 1)
+        num_chunks = tl.where(
+            req_active,
+            tl.maximum((effective_pages + chunk_pages - 1) // chunk_pages, 1),
+            0,
+        )
+        req_work = tl.where(req_active, num_q_tiles * num_chunks, 0)
+        owns_slot = (offsets >= work_prefix) & (offsets < work_prefix + req_work)
+        local_slot = offsets - work_prefix
+        safe_chunks = tl.maximum(num_chunks, 1)
+        req_q_tile = local_slot // safe_chunks
+        req_kv_tile = local_slot - req_q_tile * safe_chunks
+        request_idx = tl.where(owns_slot, req_idx, request_idx)
+        qo_tile_idx = tl.where(owns_slot, req_q_tile, qo_tile_idx)
+        kv_tile_idx = tl.where(owns_slot, req_kv_tile, kv_tile_idx)
+        active = active | owns_slot
+
+        tl.store(
+            kv_window_start_tokens_ptr + req_idx + zero_vec,
+            window_start_page * PAGE_SIZE,
+            mask=is_slot0,
+        )
+        partial_prefix += tl.where(req_active, q_len * num_chunks, 0)
+        tl.store(
+            o_indptr_ptr + (req_idx + 1) + zero_vec,
+            partial_prefix,
+            mask=is_slot0,
+        )
+        work_prefix += req_work
+
+    valid = active & in_block_capacity & in_work_capacity
+    tl.store(
+        block_valid_mask_ptr + offsets,
+        valid.to(tl.int32),
+        mask=in_block_capacity,
+    )
+    tl.store(request_indices_ptr + offsets, request_idx, mask=in_work_capacity)
+    tl.store(qo_tile_indices_ptr + offsets, qo_tile_idx, mask=in_work_capacity)
+    tl.store(kv_tile_indices_ptr + offsets, kv_tile_idx, mask=in_work_capacity)
+
+
 @triton.jit
 def prefix_prefill_graph_o_indptr_triton(
     o_indptr_ptr,
@@ -853,7 +1008,7 @@ def update_prefill_graph_row_indptr_triton(
     request_partial_end = tl.load(o_indptr_ptr + req_idx + 1).to(tl.int32)
     safe_q_len = tl.maximum(q_len, 1)
     num_chunks = tl.maximum(
-        (request_partial_end - request_partial_start) // safe_q_len, 1
+        (request_partial_end - request_partial_start) // safe_q_len, 0
     )
 
     row_mask = rows < q_len
@@ -1922,6 +2077,8 @@ def update_prefill_graph_chunk_metadata(
     split_kv: bool,
     window_left: int = -1,
     adaptive_chunking: bool = False,
+    compact_split: bool = False,
+    partial_rows_capacity: int = 0,
     msa_block_sparse: bool = False,
     fixed_kv_chunk_size: int = 0,
     _prepared: Mapping[str, object] | None = None,
@@ -2022,6 +2179,69 @@ def update_prefill_graph_chunk_metadata(
         )
         return
 
+    if compact_split:
+        if int(partial_rows_capacity) <= 0:
+            raise RuntimeError(
+                "compact split-KV prefill graph requires positive partial_rows_capacity"
+            )
+        if bs > work_items_capacity or bs > block_valid_capacity:
+            raise RuntimeError(
+                "prefill graph workspace must have at least one work item per request"
+            )
+        if int(o_indptr.shape[0]) < bs + 1:
+            raise RuntimeError("prefill graph workspace o_indptr capacity is too small")
+        if int(kv_window_start_tokens.shape[0]) < bs:
+            raise RuntimeError(
+                "prefill graph workspace kv_window_start_tokens capacity is too small"
+            )
+        max_total_q = max(int(merge_indptr.shape[0]) - 1, 1)
+        work_blocks = triton.cdiv(block_valid_capacity, _PREFILL_BLOCK_WORK_ITEMS)
+        _metadata_launch(
+            update_prefill_graph_compact_split_work_metadata_triton,
+            "prefill_compact_split",
+            _prepared,
+            (work_blocks,),
+            (
+                cache_seqlens,
+                cu_seqlens_q,
+                request_indices,
+                qo_tile_indices,
+                kv_tile_indices,
+                o_indptr,
+                block_valid_mask,
+                kv_chunk_size_ptr,
+                kv_window_start_tokens,
+                total_num_rows_ptr,
+                work_items_capacity,
+                block_valid_capacity,
+                int(partial_rows_capacity),
+                max_total_q,
+            ),
+            {
+                "BATCH": bs,
+                "CTA_TILE_Q": int(cta_tile_q),
+                "GQA_GROUP_SIZE": int(gqa_group_size),
+                "PAGE_SIZE": int(page_size),
+                "WINDOW_LEFT": int(window_left),
+                "MIN_CHUNK_PAGES": max(128 // int(page_size), 1),
+                "BLOCK_WORK_ITEMS": _PREFILL_BLOCK_WORK_ITEMS,
+            },
+        )
+        row_blocks = triton.cdiv(max_total_q, _PREFILL_BLOCK_ROWS)
+        _metadata_launch(
+            update_prefill_graph_row_indptr_triton,
+            "prefill_rows",
+            _prepared,
+            (bs, row_blocks),
+            (cu_seqlens_q, o_indptr, merge_indptr),
+            {
+                "BATCH": bs,
+                "MAX_Q_ROWS_PER_REQ": max_total_q,
+                "BLOCK_ROWS": _PREFILL_BLOCK_ROWS,
+            },
+        )
+        return
+
     required_work_items = bs * int(max_q_tiles_per_req) * int(max_chunks_per_q_tile)
     if required_work_items > work_items_capacity:
         raise RuntimeError(
@@ -2105,6 +2325,10 @@ def adaptive_verify_chunking(mode, plan):
         and plan.window_left < 0
         and not plan.msa_block_sparse
     )
+
+
+def compact_extend_split_chunking(mode, plan):
+    return mode == "extend" and bool(plan.split_kv) and not bool(plan.msa_block_sparse)
 
 
 def compile_graph_replay(binding: object) -> Mapping[str, object]:
@@ -2353,6 +2577,51 @@ def compile_graph_replay(binding: object) -> Mapping[str, object]:
             PAGE_SIZE=int(scratch.page_size),
             WINDOW_LEFT=int(plan.window_left),
             BLOCK_WORK_ITEMS=_PREFILL_BLOCK_WORK_ITEMS,
+        )
+        return programs
+    if compact_extend_split_chunking(scratch.mode, plan):
+        partial_rows_capacity = (
+            int(scratch.tmp_output.shape[0])
+            if scratch.tmp_output is not None
+            else int(scratch.max_partial_rows)
+        )
+        max_total_q = max(int(merge_indptr.shape[0]) - 1, 1)
+        warm(
+            "prefill_compact_split",
+            update_prefill_graph_compact_split_work_metadata_triton,
+            (triton.cdiv(valid_capacity, _PREFILL_BLOCK_WORK_ITEMS),),
+            (
+                cache_seqlens,
+                cu_seqlens_q,
+                request_indices,
+                qo_tile_indices,
+                kv_tile_indices,
+                o_indptr,
+                block_valid_mask,
+                kv_chunk_size_ptr,
+                kv_window_start_tokens,
+                total_num_rows_ptr,
+                work_capacity,
+                valid_capacity,
+                partial_rows_capacity,
+                max_total_q,
+            ),
+            BATCH=batch,
+            CTA_TILE_Q=int(plan.cta_tile_q),
+            GQA_GROUP_SIZE=int(plan.gqa_group_size),
+            PAGE_SIZE=int(scratch.page_size),
+            WINDOW_LEFT=int(plan.window_left),
+            MIN_CHUNK_PAGES=max(128 // int(scratch.page_size), 1),
+            BLOCK_WORK_ITEMS=_PREFILL_BLOCK_WORK_ITEMS,
+        )
+        warm(
+            "prefill_rows",
+            update_prefill_graph_row_indptr_triton,
+            (batch, triton.cdiv(max_total_q, _PREFILL_BLOCK_ROWS)),
+            (cu_seqlens_q, o_indptr, merge_indptr),
+            BATCH=batch,
+            MAX_Q_ROWS_PER_REQ=max_total_q,
+            BLOCK_ROWS=_PREFILL_BLOCK_ROWS,
         )
         return programs
     warm(

@@ -6,6 +6,7 @@ import weakref
 from dataclasses import dataclass, replace
 import torch
 
+from b12x._lib.compile_plan import load_programs
 from b12x._lib.compile_pool import CompileJob
 from b12x._lib.program_cache import program_cache
 from b12x._lib.scratch import scratch_buffer_spec
@@ -160,6 +161,10 @@ class _TrellisExecutionState:
     hadamard_128: object
     grid_cap: int
     c_tmp_owner: tuple[object, ...] | None
+
+    @property
+    def __b12x_dependencies__(self):
+        return (self.launch.kernel,)
 
     def run(
         self,
@@ -346,6 +351,7 @@ def plan(
             device.ordinal,
             device.identity.sm_count,
         )
+        load_programs(programs)
         elements = _c_tmp_elements(query, config, device.identity.sm_count)
         resolved_device = torch.device("cuda", device.ordinal)
         c_tmp_owner = None

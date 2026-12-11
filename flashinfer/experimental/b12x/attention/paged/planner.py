@@ -91,6 +91,22 @@ def _merge_backend_supports_split_kv(
     ) and head_dim_vo in (64, 128, 192, 256)
 
 
+def _extend_supports_split_kv(
+    *,
+    q_dtype: torch.dtype,
+    head_dim_vo: int,
+    msa_block_sparse: bool = False,
+) -> bool:
+    return (
+        not msa_block_sparse
+        and q_dtype == torch.bfloat16
+        and _merge_backend_supports_split_kv(
+            output_dtype=q_dtype,
+            head_dim_vo=head_dim_vo,
+        )
+    )
+
+
 def _ceil_div(x: int, y: int) -> int:
     return (x + y - 1) // y
 
@@ -997,6 +1013,8 @@ class PagedExtendGraphCapacity:
     max_work_items: int
     max_effective_kv_pages: int
     representative_cache_seqlen: int
+    max_partial_rows: int = 0
+    split_kv: bool = False
 
 
 def _estimate_prefill_plan_usage(
@@ -1599,20 +1617,34 @@ def plan_extend_graph_capacity(
         gqa_group_size=gqa_group_size,
         graph_ctas_per_sm=graph_ctas_per_sm,
     )
-    max_work_items = max(
-        _graph_max_batch_size_if_split(
-            device=device,
-            num_kv_heads=num_kv_heads,
-            graph_ctas_per_sm=resolved_graph_ctas_per_sm,
-        ),
-        total_num_qo_tiles,
+    wave_work_items = _graph_max_batch_size_if_split(
+        device=device,
+        num_kv_heads=num_kv_heads,
+        graph_ctas_per_sm=resolved_graph_ctas_per_sm,
     )
+    max_work_items = max(wave_work_items, total_num_qo_tiles)
+    min_kv_chunk_size = max(128 // page_size, 1)
+    split_kv = bool(
+        _extend_supports_split_kv(q_dtype=q_dtype, head_dim_vo=head_dim_vo)
+        and max_effective_kv_pages > min_kv_chunk_size
+        and total_num_qo_tiles < wave_work_items
+    )
+    max_partial_rows = 0
+    if split_kv:
+        rows_per_qo_tile = _ceil_div(cta_tile_q, gqa_group_size)
+        max_chunks_by_pages = _ceil_div(max_effective_kv_pages, min_kv_chunk_size)
+        max_partial_rows = min(
+            max(total_q_capacity, max_work_items * rows_per_qo_tile),
+            total_q_capacity * max_chunks_by_pages,
+        )
     return PagedExtendGraphCapacity(
         graph_ctas_per_sm=int(resolved_graph_ctas_per_sm),
         cta_tile_q=int(cta_tile_q),
         max_work_items=int(max_work_items),
         max_effective_kv_pages=int(max_effective_kv_pages),
         representative_cache_seqlen=int(max_cache_page_count * page_size),
+        max_partial_rows=int(max_partial_rows),
+        split_kv=bool(split_kv),
     )
 
 
@@ -2062,8 +2094,6 @@ def create_paged_plan(
         force_split_kv = mode == "verify" or (msa_block_sparse and mode == "decode")
     else:
         force_split_kv = bool(force_split_kv)
-    if mode == "extend" and force_split_kv:
-        raise ValueError("extend plans no longer support split-kv")
     if plan_budget is not None:
         if plan_budget.max_total_q is not None and total_q > int(
             plan_budget.max_total_q
@@ -2306,16 +2336,168 @@ def create_paged_plan(
     min_kv_chunk_size = max(128 // page_size, 1)
     if mode == "extend":
         required_kv_chunk_size_pages = max(max(effective_kv_len_arr), 1)
-        split_kv = False
-        disable_split_kv = True
-        if fixed_split_size > 0:
-            if fixed_split_size < required_kv_chunk_size_pages:
-                raise ValueError(
-                    "extend fixed_split_size must cover the full effective KV span when split-kv is disabled"
-                )
-            kv_chunk_size_pages = fixed_split_size
+        wave_work_items = _graph_max_batch_size_if_split(
+            device=q.device,
+            num_kv_heads=num_kv_heads,
+            graph_ctas_per_sm=(resolved_graph_ctas_per_sm if enable_cuda_graph else 2),
+        )
+        capacity_total_q = (
+            int(plan_budget.max_total_q)
+            if (
+                enable_cuda_graph
+                and plan_budget is not None
+                and plan_budget.max_total_q is not None
+            )
+            else total_q
+        )
+        capacity_qo_tiles = (
+            _ceil_div(capacity_total_q * gqa_group_size, cta_tile_q) + batch - 1
+            if enable_cuda_graph
+            else total_num_qo_tiles
+        )
+        if msa_block_sparse:
+            if force_split_kv:
+                raise ValueError("MSA block-sparse extend does not support split-kv")
+            disable_split_kv = True
+        if force_split_kv and q.dtype != torch.bfloat16:
+            raise ValueError("forced extend split-kv requires bfloat16 queries")
+        if force_split_kv and not merge_backend_supports_split_kv:
+            raise ValueError(
+                "forced extend split-kv is unsupported for this output dtype / head_dim_vo"
+            )
+        max_work_limit = (
+            max(int(max_batch_size_if_split), total_num_qo_tiles)
+            if enable_cuda_graph
+            else min(
+                max(int(max_batch_size_if_split), total_num_qo_tiles),
+                max(wave_work_items, total_num_qo_tiles),
+            )
+        )
+        if plan_budget is not None and plan_budget.max_work_items is not None:
+            max_work_limit = min(max_work_limit, int(plan_budget.max_work_items))
+        partial_rows_limit = (
+            int(plan_budget.max_partial_rows)
+            if plan_budget is not None and plan_budget.max_partial_rows is not None
+            else None
+        )
+        budget_allows_split = (
+            partial_rows_limit is None or partial_rows_limit >= total_q
+        )
+        if force_split_kv and not budget_allows_split:
+            raise ValueError(
+                "forced extend split-kv requires partial-row budget >= total_q"
+            )
+        underfills_wave = (
+            capacity_qo_tiles < wave_work_items
+            and required_kv_chunk_size_pages > min_kv_chunk_size
+        )
+        explicit_fixed_split = (
+            fixed_split_size > 0
+            and fixed_split_size < required_kv_chunk_size_pages
+            and not disable_split_kv
+        )
+        want_split_kv = (
+            _extend_supports_split_kv(
+                q_dtype=q.dtype,
+                head_dim_vo=head_dim_vo,
+                msa_block_sparse=msa_block_sparse,
+            )
+            and budget_allows_split
+            and (
+                bool(force_split_kv)
+                or explicit_fixed_split
+                or (not disable_split_kv and underfills_wave)
+            )
+        )
+        if not want_split_kv:
+            split_kv = False
+            disable_split_kv = True
+            if fixed_split_size > 0:
+                if fixed_split_size < required_kv_chunk_size_pages:
+                    raise ValueError(
+                        "extend fixed_split_size must cover the full effective KV span when split-kv is disabled"
+                    )
+                kv_chunk_size_pages = fixed_split_size
+            else:
+                kv_chunk_size_pages = required_kv_chunk_size_pages
         else:
-            kv_chunk_size_pages = required_kv_chunk_size_pages
+            if fixed_split_size > 0:
+                kv_chunk_size_pages = int(fixed_split_size)
+            elif enable_cuda_graph:
+                work_chunks_budget = max(
+                    max_work_limit // max(total_num_qo_tiles, 1), 1
+                )
+                if partial_rows_limit is not None:
+                    partial_chunks_budget = max(
+                        partial_rows_limit // max(total_q, 1), 1
+                    )
+                    chunk_budget = min(work_chunks_budget, partial_chunks_budget)
+                else:
+                    chunk_budget = work_chunks_budget
+                kv_chunk_size_pages = max(
+                    _ceil_div(required_kv_chunk_size_pages, chunk_budget),
+                    min_kv_chunk_size,
+                )
+            else:
+                qo_tiles_per_req = [
+                    _ceil_div(packed_qo_len, cta_tile_q)
+                    for packed_qo_len in packed_qo_len_arr
+                ]
+                unconstrained_work_limit = min(
+                    max(int(max_batch_size_if_split), total_num_qo_tiles),
+                    max(wave_work_items, total_num_qo_tiles),
+                )
+                base_chunk_budget = max(
+                    unconstrained_work_limit // max(total_num_qo_tiles, 1), 1
+                )
+                lo = max(
+                    _ceil_div(required_kv_chunk_size_pages, base_chunk_budget),
+                    min_kv_chunk_size,
+                )
+                hi = required_kv_chunk_size_pages
+
+                def _fits_eager_budget(chunk_pages: int) -> bool:
+                    total_work = 0
+                    total_partials = 0
+                    for qt, ql, kv_len in zip(
+                        qo_tiles_per_req,
+                        q_lengths,
+                        effective_kv_len_arr,
+                        strict=True,
+                    ):
+                        chunks = _ceil_div(max(kv_len, 1), chunk_pages)
+                        total_work += qt * chunks
+                        total_partials += ql * chunks
+                    if total_work > max_work_limit:
+                        return False
+                    if (
+                        partial_rows_limit is not None
+                        and total_partials > partial_rows_limit
+                    ):
+                        return False
+                    return True
+
+                if lo >= hi or _fits_eager_budget(lo):
+                    kv_chunk_size_pages = lo
+                else:
+                    while lo < hi:
+                        mid = (lo + hi) // 2
+                        if _fits_eager_budget(mid):
+                            hi = mid
+                        else:
+                            lo = mid + 1
+                    kv_chunk_size_pages = lo
+            has_multi_chunk = any(
+                _ceil_div(max(kv_len, 1), kv_chunk_size_pages) > 1
+                for kv_len in effective_kv_len_arr
+            )
+            if enable_cuda_graph or force_split_kv or has_multi_chunk:
+                split_kv = True
+                disable_split_kv = False
+            else:
+                split_kv = False
+                disable_split_kv = True
+                kv_chunk_size_pages = required_kv_chunk_size_pages
     elif msa_block_sparse and force_split_kv:
         split_kv = False
         kv_chunk_size_pages = (

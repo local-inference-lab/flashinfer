@@ -26,6 +26,7 @@ from b12x._lib.compiler import KernelCompileSpec, compile as b12x_compile, run_c
 from b12x._lib.intrinsics.dsmem import ld_dsm_v4_f32
 from b12x._lib.intrinsics.memory import (
     get_ptr_as_int64,
+    ld_global_cs_v4_u32,
     ld_global_nc_u32,
     ld_global_nc_v4_u32,
     ld_global_v4_u32,
@@ -46,14 +47,32 @@ from b12x._lib.utils.dsmem import (
 from b12x._lib.utils.pdl import sm120_consumer_pdl_enabled
 from b12x._lib.utils.pointers import make_ptr
 
-TC_MAX_ROWS = 32
+TC_DEFAULT_MAX_ROWS = 64
+TC_MAX_ROWS = TC_DEFAULT_MAX_ROWS
+_TC_HARD_MAX_ROWS = 64
 TC_MAX_WARPS = 8
 TC_K_MULTIPLE = 32
 TC_SMALL_K = 16
 TC_SMALL_K_MAX_ROWS = 256
 TC_SMALL_K_N_MULTIPLE = 64
-TC_SPLIT_K_VALUES = (1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 14, 16, 28, 56)
+TC_SPLIT_K_VALUES = (1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 14, 16, 20, 28, 40, 56, 80)
 _LANES = 32
+
+
+def bf16_tc_gemv_persistent_flags_enabled() -> bool:
+    """Return True when BF16 TC split-K uses a per-call self-resetting zero flags buffer.
+
+    The kernel self-resets ``flags[n_tile] = 0`` via ``st.global.release.gpu.u32``
+    before exit, so reusing a dedicated per-call pre-zeroed 128 B buffer
+    eliminates per-launch ``zero_u32_async`` (``cudaMemsetAsync``) graph nodes
+    without aliasing across concurrent calls sharing a ``Plan(shared=True)``.
+    """
+    return True
+
+
+def bf16_tc_gemv_max_rows() -> int:
+    """Return active row limit for BF16 TensorCoreGemvKernel."""
+    return TC_MAX_ROWS
 
 
 def tc_chunk_k(k: int) -> int:
@@ -184,7 +203,7 @@ def _flat(pointer: cute.Pointer):
 
 
 class TensorCoreGemvKernel:
-    """``out[m, n] = sum_k x[m, k] * w[n, k] (+ bias[n])`` for up to 32 live rows."""
+    """``out[m, n] = alpha * sum_k x[m, k] * w[n, k] (+ bias[n])`` for up to 64 live rows."""
 
     def __init__(
         self,
@@ -192,6 +211,7 @@ class TensorCoreGemvKernel:
         k: int,
         max_rows: int = 8,
         split_k: int = 1,
+        has_alpha: bool = False,
         use_pdl: bool = False,
         use_dsmem: bool = False,
         *,
@@ -201,13 +221,14 @@ class TensorCoreGemvKernel:
             raise ValueError(
                 f"tensor-core GEMV requires K to be a positive multiple of {TC_K_MULTIPLE}"
             )
-        if not 1 <= max_rows <= TC_MAX_ROWS:
-            raise ValueError(f"tensor-core GEMV supports 1..{TC_MAX_ROWS} rows")
+        if not 1 <= max_rows <= _TC_HARD_MAX_ROWS:
+            raise ValueError(f"tensor-core GEMV supports 1..{_TC_HARD_MAX_ROWS} rows")
         self.chunk_k = tc_chunk_k(k)
         chunks = int(k) // self.chunk_k
         if split_k <= 0 or chunks % int(split_k):
             raise ValueError(f"split_k={split_k} must divide K/{self.chunk_k}={chunks}")
         self.n, self.k = int(n), int(k)
+        self.has_alpha = bool(has_alpha)
         self.has_bias = bool(has_bias)
         self.max_m_tiles = (int(max_rows) + 7) // 8
         self.split_k = int(split_k)
@@ -251,6 +272,7 @@ class TensorCoreGemvKernel:
         x_stride: Int64,
         weight_stride: Int64,
         output_stride: Int64,
+        alpha: Float32,
         stream: cuda.CUstream,
     ):
         launch_call = self.kernel(
@@ -264,6 +286,7 @@ class TensorCoreGemvKernel:
             x_stride,
             weight_stride,
             output_stride,
+            alpha,
         )
         if cutlass.const_expr(self.use_dsmem):
             launch_call.launch(
@@ -294,6 +317,7 @@ class TensorCoreGemvKernel:
         x_stride: Int64,
         weight_stride: Int64,
         output_stride: Int64,
+        alpha: Float32,
     ):
         result_dtype = output.element_type
         thread, _, _ = cute.arch.thread_idx()
@@ -316,22 +340,19 @@ class TensorCoreGemvKernel:
         split_chunk_base = Int32(k_split) * self.chunks_per_split
         if cutlass.const_expr(self.use_pdl):
             cute.arch.griddepcontrol_wait()
-        for step in cutlass.range_constexpr(self.chunks_per_warp):
+        for step in cutlass.range(
+            self.chunks_per_warp,
+            unroll_full=(self.max_m_tiles <= 4 or self.chunks_per_warp <= 2),
+        ):
             chunk = split_chunk_base + warp * self.chunks_per_warp + step
             if cutlass.const_expr(self.chunk_k == 64):
                 offset = Int64(chunk * 128 + quad * 32)
                 pa = weight_base + Int64(row_a) * weight_stride * 2 + offset
                 pb = weight_base + Int64(row_b) * weight_stride * 2 + offset
-                if cutlass.const_expr(self.use_pdl):
-                    wa0, wa1, wa2, wa3 = ld_global_v4_u32(pa)
-                    wa4, wa5, wa6, wa7 = ld_global_v4_u32(pa + Int64(16))
-                    wb0, wb1, wb2, wb3 = ld_global_v4_u32(pb)
-                    wb4, wb5, wb6, wb7 = ld_global_v4_u32(pb + Int64(16))
-                else:
-                    wa0, wa1, wa2, wa3 = ld_global_nc_v4_u32(pa)
-                    wa4, wa5, wa6, wa7 = ld_global_nc_v4_u32(pa + Int64(16))
-                    wb0, wb1, wb2, wb3 = ld_global_nc_v4_u32(pb)
-                    wb4, wb5, wb6, wb7 = ld_global_nc_v4_u32(pb + Int64(16))
+                wa0, wa1, wa2, wa3 = ld_global_cs_v4_u32(pa)
+                wa4, wa5, wa6, wa7 = ld_global_cs_v4_u32(pa + Int64(16))
+                wb0, wb1, wb2, wb3 = ld_global_cs_v4_u32(pb)
+                wb4, wb5, wb6, wb7 = ld_global_cs_v4_u32(pb + Int64(16))
                 wa = (wa0, wa1, wa2, wa3, wa4, wa5, wa6, wa7)
                 wb = (wb0, wb1, wb2, wb3, wb4, wb5, wb6, wb7)
                 for mt in cutlass.range_constexpr(self.max_m_tiles):
@@ -363,12 +384,8 @@ class TensorCoreGemvKernel:
                 offset = Int64(chunk * 64 + quad * 16)
                 pa = weight_base + Int64(row_a) * weight_stride * 2 + offset
                 pb = weight_base + Int64(row_b) * weight_stride * 2 + offset
-                if cutlass.const_expr(self.use_pdl):
-                    wa0, wa1, wa2, wa3 = ld_global_v4_u32(pa)
-                    wb0, wb1, wb2, wb3 = ld_global_v4_u32(pb)
-                else:
-                    wa0, wa1, wa2, wa3 = ld_global_nc_v4_u32(pa)
-                    wb0, wb1, wb2, wb3 = ld_global_nc_v4_u32(pb)
+                wa0, wa1, wa2, wa3 = ld_global_cs_v4_u32(pa)
+                wb0, wb1, wb2, wb3 = ld_global_cs_v4_u32(pb)
                 wa = (wa0, wa1, wa2, wa3)
                 wb = (wb0, wb1, wb2, wb3)
                 for mt in cutlass.range_constexpr(self.max_m_tiles):
@@ -426,6 +443,8 @@ class TensorCoreGemvKernel:
                         feature = first + group + (8 if e >= 2 else 0)
                         row = Int32(mt * 8) + quad * 2 + (e % 2)
                         if feature < self.n and row < rows:
+                            if cutlass.const_expr(self.has_alpha):
+                                total = total * alpha
                             if cutlass.const_expr(self.has_bias):
                                 total = total + Float32(bias[Int64(feature)])
                             output[Int64(row) * output_stride + Int64(feature)] = (
@@ -488,6 +507,11 @@ class TensorCoreGemvKernel:
                             s1 = s1 + v1
                             s2 = s2 + v2
                             s3 = s3 + v3
+                        if cutlass.const_expr(self.has_alpha):
+                            s0 = s0 * alpha
+                            s1 = s1 * alpha
+                            s2 = s2 * alpha
+                            s3 = s3 * alpha
                         f_lo = first + group
                         f_hi = first + group + 8
                         r0 = Int32(mt * 8) + quad * 2
@@ -584,6 +608,11 @@ class TensorCoreGemvKernel:
                             s1 = s1 + v1
                             s2 = s2 + v2
                             s3 = s3 + v3
+                        if cutlass.const_expr(self.has_alpha):
+                            s0 = s0 * alpha
+                            s1 = s1 * alpha
+                            s2 = s2 * alpha
+                            s3 = s3 * alpha
                         f_lo = first + group
                         f_hi = first + group + 8
                         r0 = Int32(mt * 8) + quad * 2
@@ -617,6 +646,9 @@ class TensorCoreGemvKernel:
                 cute.arch.sync_threads()
                 if Int32(thread) == 0:
                     _st_global_release_u32(flag_addr, Uint32(0))
+        if cutlass.const_expr(self.use_pdl):
+            cute.arch.sync_threads()
+            cute.arch.griddepcontrol_launch_dependents()
 
 
 class SmallK16GemmKernel:
@@ -743,17 +775,31 @@ def compile_small_k16_projection(ordinal: int, n: int):
             ),
         )
 
-    def run(x, weight, out, bias=None, *, scratch=None, flags=None):
+    def run(x, weight, out, bias=None, *, scratch=None, flags=None, alpha=1.0):
         if bias is not None:
             raise ValueError("small-K16 GEMM does not support bias")
+        if float(alpha) != 1.0:
+            raise ValueError("small-K16 GEMM does not support alpha != 1.0")
         del scratch, flags
         with torch.cuda.device(ordinal):
             run_compiled(
                 raw,
                 (
-                    make_ptr(BFloat16, x.data_ptr(), cute.AddressSpace.gmem, assumed_align=16),
-                    make_ptr(BFloat16, weight.data_ptr(), cute.AddressSpace.gmem, assumed_align=16),
-                    make_ptr(BFloat16, out.data_ptr(), cute.AddressSpace.gmem, assumed_align=2),
+                    make_ptr(
+                        BFloat16, x.data_ptr(), cute.AddressSpace.gmem, assumed_align=16
+                    ),
+                    make_ptr(
+                        BFloat16,
+                        weight.data_ptr(),
+                        cute.AddressSpace.gmem,
+                        assumed_align=16,
+                    ),
+                    make_ptr(
+                        BFloat16,
+                        out.data_ptr(),
+                        cute.AddressSpace.gmem,
+                        assumed_align=2,
+                    ),
                     Int32(x.shape[0]),
                     Int64(x.stride(0)),
                     Int64(weight.stride(0)),
@@ -773,16 +819,18 @@ def _compile_tc_projection_cached(
     n: int,
     k: int,
     output_dtype: str,
+    has_alpha: bool,
     use_pdl: bool,
     use_dsmem: bool,
     bias_dtype: str | None = None,
 ):
-    """Compile one TensorCoreGemvKernel."""
+    """Compile one TensorCoreGemvKernel for up to 64 rows and optional split-K."""
     y_type = getattr(torch, output_dtype)
     ct_y = Float32 if y_type == torch.float32 else BFloat16
     b_type = torch.bfloat16 if bias_dtype is None else getattr(torch, bias_dtype)
     ct_b = Float32 if b_type == torch.float32 else BFloat16
     max_m_tiles = (int(max_rows) + 7) // 8
+    has_alpha = bool(has_alpha)
     use_pdl = bool(use_pdl)
     use_dsmem = bool(use_dsmem)
     kernel = TensorCoreGemvKernel(
@@ -790,6 +838,7 @@ def _compile_tc_projection_cached(
         k,
         max_rows=max_m_tiles * 8,
         split_k=split_k,
+        has_alpha=has_alpha,
         use_pdl=use_pdl,
         use_dsmem=use_dsmem,
         has_bias=(bias_dtype is not None),
@@ -801,6 +850,7 @@ def _compile_tc_projection_cached(
         int(k),
         output_dtype,
         bias_dtype,
+        has_alpha,
         use_pdl,
         use_dsmem,
     )
@@ -823,9 +873,10 @@ def _compile_tc_projection_cached(
             Int64(k),
             Int64(k),
             Int64(n),
+            Float32(1.0),
             current_cuda_stream(),
             compile_spec=KernelCompileSpec.from_key(
-                "gemm.bf16_projection.tc_multirow", 6, key
+                "gemm.bf16_projection.tc_multirow", 8, key
             ),
         )
 
@@ -833,7 +884,7 @@ def _compile_tc_projection_cached(
     flags_bytes = tc_splitk_flags_bytes(n, split_k)
     required_workspace = tc_splitk_workspace_bytes(max_m_tiles * 8, n, split_k)
 
-    def run(x, weight, out, bias=None, *, scratch=None, flags=None):
+    def run(x, weight, out, bias=None, *, scratch=None, flags=None, alpha=1.0):
         b_tensor = x if bias is None else bias
         with torch.cuda.device(ordinal):
             cu_stream = current_cuda_stream()
@@ -854,6 +905,21 @@ def _compile_tc_projection_cached(
                         partials_bytes : partials_bytes + flags_bytes
                     ].view(torch.uint32)
                     zero_u32_async(flags, cu_stream)
+                else:
+                    if scratch.numel() * scratch.element_size() < partials_bytes:
+                        raise ValueError(
+                            f"split_k > 1 without DSMEM requires at least {partials_bytes} scratch bytes, "
+                            f"got {scratch.numel() * scratch.element_size()}"
+                        )
+                    if flags.dtype != torch.uint32 or not flags.is_contiguous():
+                        raise ValueError(
+                            "split_k > 1 flags must be a contiguous uint32 tensor"
+                        )
+                    if flags.numel() * flags.element_size() < flags_bytes:
+                        raise ValueError(
+                            f"split_k > 1 requires at least {flags_bytes} flag bytes, "
+                            f"got {flags.numel() * flags.element_size()}"
+                        )
             sc_ptr = (
                 make_ptr(
                     Float32,
@@ -905,6 +971,7 @@ def _compile_tc_projection_cached(
                     Int64(x.stride(0)),
                     Int64(weight.stride(0)),
                     Int64(out.stride(0)),
+                    Float32(float(alpha)),
                     cu_stream,
                 ),
             )
@@ -959,13 +1026,19 @@ def compile_tc_projection(
     output_dtype: str,
     bias_dtype: str | None = None,
     *,
+    has_alpha: bool = False,
     use_pdl: bool | None = None,
     use_dsmem: bool | None = None,
 ):
     if int(k) == TC_SMALL_K:
-        if output_dtype != "bfloat16" or bias_dtype is not None or int(split_k) != 1:
+        if (
+            output_dtype != "bfloat16"
+            or bias_dtype is not None
+            or int(split_k) != 1
+            or bool(has_alpha)
+        ):
             raise ValueError(
-                "small-K16 GEMM requires BF16 output without bias or split_k"
+                "small-K16 GEMM requires BF16 output without bias, alpha, or split_k"
             )
         return compile_small_k16_projection(ordinal, n)
     resolved_pdl = (
@@ -984,29 +1057,18 @@ def compile_tc_projection(
             raise ValueError(
                 f"DSMEM cluster split-K (split_k={split_k}) is not supported on device {ordinal} / active stream context"
             )
-    if bias_dtype is None:
-        launcher = _compile_tc_projection_cached(
-            ordinal,
-            max_rows,
-            split_k,
-            n,
-            k,
-            output_dtype,
-            resolved_pdl,
-            resolved_dsmem,
-        )
-    else:
-        launcher = _compile_tc_projection_cached(
-            ordinal,
-            max_rows,
-            split_k,
-            n,
-            k,
-            output_dtype,
-            resolved_pdl,
-            resolved_dsmem,
-            bias_dtype,
-        )
+    launcher = _compile_tc_projection_cached(
+        ordinal,
+        max_rows,
+        split_k,
+        n,
+        k,
+        output_dtype,
+        bool(has_alpha),
+        resolved_pdl,
+        resolved_dsmem,
+        bias_dtype,
+    )
     if resolved_dsmem:
         warps = _tc_warps(k, split_k)
         n_blocks = (int(n) + 15) // 16
@@ -1028,6 +1090,7 @@ def compile_tc_projection(
                     n,
                     k,
                     output_dtype,
+                    bool(has_alpha),
                     resolved_pdl,
                     False,
                     bias_dtype,

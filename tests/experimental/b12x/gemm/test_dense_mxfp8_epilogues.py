@@ -586,3 +586,31 @@ def test_dense_mxfp8_epilogues_cuda_graph_capture_and_replay() -> None:
     assert torch.equal(mlp_out, ref_mlp)
     assert torch.equal(qb_out, ref_qb)
     graph.reset()
+
+
+def test_prepare_dense_rope_rejects_prefill_128x256_tile(monkeypatch) -> None:
+    """prepare_dense_rope must return None cleanly when the base plan selected a (128, 256) tile."""
+    from types import SimpleNamespace
+    from b12x.gemm.blockscaled import _epilogues
+
+    fake_lowering = SimpleNamespace(
+        ab_dtype="float8_e4m3fn",
+        sf_dtype="float8_e8m0fnu",
+        c_dtype="bfloat16",
+        sf_vec_size=32,
+        l=1,
+        swap_ab=False,
+        plain_fp8=False,
+        block_fp8=False,
+        is_mxfp6=False,
+        policy=SimpleNamespace(split_k_slices=1),
+        mma_tiler_mn=(128, 256),
+        n=12288,
+    )
+    monkeypatch.setattr(
+        _epilogues,
+        "_extract_dense_rope_target",
+        lambda _plan: (fake_lowering, 12288, torch.device("cuda", 0), None),
+    )
+    assert _epilogues.prepare_dense_rope(object(), head_dim=512, rope_dim=64) is None
+    assert _epilogues.prepare_dense_residual(object()) is None

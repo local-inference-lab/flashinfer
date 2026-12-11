@@ -6,6 +6,7 @@ from dataclasses import dataclass
 
 import torch
 
+from b12x._lib.compile_plan import load_programs
 from b12x._lib.compile_pool import CompileJob
 from b12x._lib.program_cache import program_cache
 from b12x.preparation import FrozenMapping, MemoryRequirements, Plan
@@ -30,6 +31,10 @@ class _Nvfp4ExecutionState:
     query: Nvfp4QuantizationQuery
     device: torch.device
     launch: object
+
+    @property
+    def __b12x_dependencies__(self):
+        return (self.launch,)
 
     def run(self, x, global_scale, outputs):
         if x.device != self.device:
@@ -60,6 +65,7 @@ def plan(
         launch = compile_quantizer(
             TUNING.encode_query(query), selection.config.to_dict(), device.ordinal
         )
+        load_programs(launch)
         return _Nvfp4ExecutionState(query, torch.device("cuda", device.ordinal), launch)
 
     return Plan(

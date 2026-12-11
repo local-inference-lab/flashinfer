@@ -137,7 +137,7 @@ def test_compilation_and_materialization_preserve_the_selected_owner(
         implementation == "island_hybrid_rsag"
     )
     assert tuple(payload["call"]["inp"]["shape"]) == tuple(source.shape)
-    launcher = SimpleNamespace()
+    launcher = SimpleNamespace(__b12x_dependencies__=())
     monkeypatch.setattr(
         _owner_preparation, "compile_owner_surface", lambda *args: launcher
     )

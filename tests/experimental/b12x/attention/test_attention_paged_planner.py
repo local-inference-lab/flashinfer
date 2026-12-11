@@ -229,13 +229,19 @@ def test_paged_scratch_shapes_follow_plan_metadata() -> None:
     scratch_views = binding.scratch
 
     assert scratch_views.lse.shape == (8, 7)
-    assert scratch_views.kv_chunk_size_ptr.item() == 128 * 64
+    assert scratch_views.kv_chunk_size_ptr.item() == plan.kv_chunk_size
     assert scratch_views.total_num_rows_ptr.item() == 7
     assert scratch_views.request_indices.shape[0] == plan.new_batch_size
     assert scratch_views.merge_indptr.shape[0] == plan.total_q + 1
     assert scratch_views.o_indptr.shape[0] == page_table.shape[0] + 1
-    assert scratch_views.tmp_output is None
-    assert scratch_views.tmp_lse is None
+    if plan.split_kv:
+        assert scratch_views.tmp_output is not None
+        assert scratch_views.tmp_output.shape == (plan.total_num_partial_rows, 8, 256)
+        assert scratch_views.tmp_lse is not None
+        assert scratch_views.tmp_lse.shape == (plan.total_num_partial_rows, 8)
+    else:
+        assert scratch_views.tmp_output is None
+        assert scratch_views.tmp_lse is None
 
 
 def test_paged_fp8_decode_plan_uses_single_kv_span() -> None:
@@ -279,7 +285,8 @@ def test_paged_short_extend_plan_uses_cta_tile_q_16(
 
     assert plan.mode == "extend"
     assert plan.cta_tile_q == 16
-    assert plan.split_kv is False
+    assert plan.split_kv is True
+    assert plan.total_num_partial_rows > 0
 
 
 @pytest.mark.parametrize("kv_dtype", [torch.bfloat16, torch.float8_e4m3fn])
@@ -319,7 +326,7 @@ def test_paged_plan_disables_split_kv_when_merge_backend_is_unsupported() -> Non
         q_heads=48,
         kv_heads=8,
         head_dim_qk=128,
-        head_dim_vo=128,
+        head_dim_vo=96,
         kv_dtype=torch.bfloat16,
     )
     plan = create_paged_plan(
@@ -417,8 +424,8 @@ def test_paged_extend_plan_respects_fixed_partial_row_budget() -> None:
     )
 
     assert plan.mode == "extend"
-    assert plan.split_kv is False
-    assert plan.total_num_partial_rows == 0
+    assert plan.split_kv is True
+    assert 0 < plan.total_num_partial_rows <= 512
 
 
 def test_paged_extend_plan_budget_can_force_nosplit() -> None:
@@ -467,7 +474,20 @@ def test_paged_extend_plan_rejects_fixed_split_smaller_than_full_span() -> None:
             cache_seqlens,
             cu_seqlens_q,
             fixed_split_size=8,
+            disable_split_kv=True,
         )
+
+    split_plan = create_paged_plan(
+        q,
+        k_cache,
+        v_cache,
+        page_table,
+        cache_seqlens,
+        cu_seqlens_q,
+        fixed_split_size=8,
+    )
+    assert split_plan.split_kv is True
+    assert split_plan.kv_chunk_size == 8 * 64
 
 
 def test_paged_graph_mode_defaults_to_decode_graph_split_heuristic() -> None:
@@ -1698,5 +1718,144 @@ def test_paged_non_policy_chunk_selection_still_produces_valid_plans(
 
     assert plan.kv_chunk_size > 0
     assert plan.new_batch_size >= page_table.shape[0]
-    assert plan.total_num_partial_rows == 0
-    assert plan.split_kv is False
+    if plan.mode == "decode":
+        assert plan.total_num_partial_rows == 0
+        assert plan.split_kv is False
+    else:
+        assert plan.split_kv is True
+        assert plan.total_num_partial_rows > 0
+
+
+@pytest.mark.parametrize(
+    ("sm_count", "capability", "total_q_capacity", "expect_split"),
+    [
+        (188, (12, 0), 256, True),
+        (188, (12, 0), 512, True),
+        (188, (12, 0), 1024, True),
+        (188, (12, 0), 2048, True),
+        (188, (12, 0), 4096, False),
+        (48, (12, 1), 256, True),
+        (48, (12, 1), 512, True),
+        (48, (12, 1), 1024, False),
+    ],
+)
+def test_extend_graph_capacity_adaptive_split_kv_wave_fill(
+    monkeypatch: pytest.MonkeyPatch,
+    sm_count: int,
+    capability: tuple[int, int],
+    total_q_capacity: int,
+    expect_split: bool,
+) -> None:
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda _device: SimpleNamespace(multi_processor_count=sm_count),
+    )
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_capability",
+        lambda _device: capability,
+    )
+
+    capacity = plan_extend_graph_capacity(
+        device=torch.device("cuda:0"),
+        q_dtype=torch.bfloat16,
+        kv_dtype=torch.float8_e4m3fn,
+        num_q_heads=16,
+        num_kv_heads=2,
+        head_dim_qk=128,
+        head_dim_vo=128,
+        page_size=128,
+        batch=1,
+        total_q_capacity=total_q_capacity,
+        max_cache_page_count=1152,
+    )
+
+    assert capacity.split_kv is expect_split
+    if expect_split:
+        assert capacity.max_partial_rows >= total_q_capacity
+        assert capacity.max_work_items == sm_count
+    else:
+        assert capacity.max_partial_rows == 0
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_extend_force_split_kv_fails_closed_on_unsupported_dtype_or_head_dim(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda _device: SimpleNamespace(multi_processor_count=188),
+    )
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_capability",
+        lambda _device: (12, 0),
+    )
+
+    device = torch.device("cuda")
+    page_table = torch.arange(32, dtype=torch.int32, device=device).view(1, 32)
+    cache_seqlens = torch.tensor([32 * 128], dtype=torch.int32, device=device)
+    cu_seqlens_q = torch.tensor([0, 32], dtype=torch.int32, device=device)
+
+    q_fp16 = torch.empty((32, 16, 128), dtype=torch.float16, device=device)
+    k_fp16 = torch.empty((32, 128, 2, 128), dtype=torch.float16, device=device)
+    v_fp16 = torch.empty((32, 128, 2, 128), dtype=torch.float16, device=device)
+    with pytest.raises(ValueError, match="requires bfloat16 queries"):
+        create_paged_plan(
+            q_fp16,
+            k_fp16,
+            v_fp16,
+            page_table,
+            cache_seqlens,
+            cu_seqlens_q,
+            mode="extend",
+            force_split_kv=True,
+        )
+
+    q_bf16 = torch.empty((32, 16, 128), dtype=torch.bfloat16, device=device)
+    k_bf16 = torch.empty((32, 128, 2, 128), dtype=torch.bfloat16, device=device)
+    v_unsupported_vo = torch.empty(
+        (32, 128, 2, 96), dtype=torch.bfloat16, device=device
+    )
+    with pytest.raises(ValueError, match="split-kv"):
+        create_paged_plan(
+            q_bf16,
+            k_bf16,
+            v_unsupported_vo,
+            page_table,
+            cache_seqlens,
+            cu_seqlens_q,
+            mode="extend",
+            force_split_kv=True,
+        )
+
+    v_bf16 = torch.empty((32, 128, 2, 128), dtype=torch.bfloat16, device=device)
+    k_msa = torch.empty((32, 128, 1, 128), dtype=torch.bfloat16, device=device)
+    v_msa = torch.empty((32, 128, 1, 128), dtype=torch.bfloat16, device=device)
+    with pytest.raises(ValueError, match="MSA block-sparse extend"):
+        create_paged_plan(
+            q_bf16,
+            k_msa,
+            v_msa,
+            page_table,
+            cache_seqlens,
+            cu_seqlens_q,
+            mode="extend",
+            force_split_kv=True,
+            msa_block_sparse=True,
+        )
+
+    with pytest.raises(ValueError, match="partial-row budget >= total_q"):
+        create_paged_plan(
+            q_bf16,
+            k_bf16,
+            v_bf16,
+            page_table,
+            cache_seqlens,
+            cu_seqlens_q,
+            mode="extend",
+            force_split_kv=True,
+            plan_budget=PagedPlanBudget(max_partial_rows=0),
+        )

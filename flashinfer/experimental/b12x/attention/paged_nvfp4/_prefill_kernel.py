@@ -37,9 +37,11 @@ from b12x._lib.intrinsics.memory import (
     ldmatrix_m8n8x4_b16,
     ldmatrix_m16n16x1_trans_b8,
     shared_ptr_to_u32,
+    st_global_v2_u32,
     st_shared_v4_u32,
     u32_as_f32,
 )
+from b12x._lib.intrinsics.packed import pack_f32x2_to_bfloat2
 from b12x.attention.paged.forward_paged import (
     _exit_thread,
     _exp2_approx_ftz_f32,
@@ -94,10 +96,7 @@ def _mma_m16n8k32_f16_e4m3(
     """Full-rate SM120 FP8 E4M3 warp MMA ``m16n8k32`` with packed FP16x2 accumulators."""
     res = llvm.inline_asm(
         llvm.StructType.get_literal([T.i32(), T.i32()]),
-        [
-            Uint32(x).ir_value(loc=loc, ip=ip)
-            for x in (a0, a1, a2, a3, b0, b1, d0, d1)
-        ],
+        [Uint32(x).ir_value(loc=loc, ip=ip) for x in (a0, a1, a2, a3, b0, b1, d0, d1)],
         """
         mma.sync.aligned.m16n8k32.row.col.f16.e4m3.e4m3.f16
         {$0, $1},
@@ -118,9 +117,7 @@ def _mma_m16n8k32_f16_e4m3(
 
 
 @dsl_user_op
-def _nvfp4_u32_to_e4m3x8(
-    packed_u32: Uint32, sf_f16x2: Uint32, *, loc=None, ip=None
-):
+def _nvfp4_u32_to_e4m3x8(packed_u32: Uint32, sf_f16x2: Uint32, *, loc=None, ip=None):
     """Decode 4 NVFP4 bytes (8 nibbles) scaled by ``sf_f16x2`` into 8 packed E4M3 bytes."""
     res = llvm.inline_asm(
         llvm.StructType.get_literal([T.i32(), T.i32()]),
@@ -226,9 +223,7 @@ def _run_e4m3_dequant_producer_half(
 
         row_abs = chunk_start + t * Int32(_STAGE_ROWS) + row_in_stage
         stage_base = (
-            payload_base_addr
-            + buf * Int32(_STAGE_BYTES)
-            + Int32(plane_offset_bytes)
+            payload_base_addr + buf * Int32(_STAGE_BYTES) + Int32(plane_offset_bytes)
         )
         if row_abs >= first_key and row_abs < last_key_exclusive:
             page_idx = Int64(mPageTable[request_idx, row_abs // Int32(page_size)])
@@ -431,9 +426,7 @@ def _mask_subtile_kv(
     """Apply bounds, causal, and optional sliding-window mask to ``frag_S[mma_kv, :]``."""
     for reg_id in cutlass.range_constexpr(8):
         row_slot = (reg_id % 4) // 2
-        key_rel = (
-            key_offset + lane_pair_base + Int32(8 * (reg_id // 4) + (reg_id % 2))
-        )
+        key_rel = key_offset + lane_pair_base + Int32(8 * (reg_id // 4) + (reg_id % 2))
         key_abs = tile_base + key_rel
         masked = (key_rel >= tile_tokens) or (key_abs > causal_hi[row_slot])
         if const_expr(has_window):
@@ -512,6 +505,89 @@ def _update_mdo_pack_p_fp8_32(
         m_frag[row_slot] = m_new
 
 
+def prefill_grid_geometry(group_size: int, num_kv_heads: int) -> tuple[int, int, int]:
+    """Return ``(q_heads_per_cta, q_tokens_per_cta, grid_y)`` for NVFP4 prefill."""
+    q_heads_per_cta = max(h for h in (1, 2, 4, 8) if group_size % h == 0 and 8 % h == 0)
+    warps_per_head = 8 // q_heads_per_cta
+    q_tokens_per_cta = warps_per_head * WARP_Q_ROWS
+    head_groups_per_kv = group_size // q_heads_per_cta
+    grid_y = num_kv_heads * head_groups_per_kv
+    return q_heads_per_cta, q_tokens_per_cta, grid_y
+
+
+@cute.jit
+def _split_kv_request_tile_bounds(
+    qo_len: Int32,
+    seq_len: Int32,
+    window_left: cutlass.Constexpr,
+):
+    """Return ``(tile_begin, tile_end)`` in ``_STAGE_ROWS`` tiles for one request."""
+    first_k = Int32(0)
+    if const_expr(window_left >= 0):
+        win = seq_len - qo_len - Int32(window_left)
+        first_k = cutlass.select_(win > Int32(0), win, Int32(0))
+    tile_begin = first_k // Int32(_STAGE_ROWS)
+    tile_end = (seq_len + Int32(_STAGE_ROWS - 1)) // Int32(_STAGE_ROWS)
+    return tile_begin, tile_end
+
+
+@cute.jit
+def _split_kv_tiles_per_split(
+    mSeqLens: cute.Tensor,
+    mCuSeqlensQ: cute.Tensor,
+    work_slots: Int32,
+    partial_rows_capacity: Int32,
+    q_tokens_per_cta: cutlass.Constexpr,
+    page_size: cutlass.Constexpr,
+    window_left: cutlass.Constexpr,
+):
+    """Compute the shared dynamic ``tiles_per_split`` across all active requests."""
+    batch = mSeqLens.shape[0]
+    min_tiles_per_split = Int32(page_size // _STAGE_ROWS)
+    total_live_q_tiles = Int32(0)
+    total_live_q_rows = Int32(0)
+    max_req_ntiles = Int32(1)
+    b = Int32(0)
+    while b < batch:
+        b_qs = mCuSeqlensQ[b]
+        b_qo = mCuSeqlensQ[b + Int32(1)] - b_qs
+        b_seq = mSeqLens[b]
+        if b_qo > Int32(0) and b_seq > Int32(0):
+            b_qt = (b_qo + Int32(q_tokens_per_cta - 1)) // Int32(q_tokens_per_cta)
+            total_live_q_tiles += b_qt
+            total_live_q_rows += b_qo
+            b_tb, b_te = _split_kv_request_tile_bounds(b_qo, b_seq, window_left)
+            b_nt = b_te - b_tb
+            if b_nt > max_req_ntiles:
+                max_req_ntiles = b_nt
+        b += Int32(1)
+
+    safe_qt = cutlass.select_(
+        total_live_q_tiles > Int32(0), total_live_q_tiles, Int32(1)
+    )
+    safe_qr = cutlass.select_(total_live_q_rows > Int32(0), total_live_q_rows, Int32(1))
+    sb_work = work_slots // safe_qt
+    sb_part = partial_rows_capacity // safe_qr
+    split_budget = cutlass.select_(sb_work < sb_part, sb_work, sb_part)
+    split_budget = cutlass.select_(split_budget > Int32(0), split_budget, Int32(1))
+    tiles_per_split = (max_req_ntiles + split_budget - Int32(1)) // split_budget
+    if tiles_per_split < min_tiles_per_split:
+        tiles_per_split = min_tiles_per_split
+    return tiles_per_split
+
+
+@cute.jit
+def _split_kv_request_num_splits(
+    tile_begin: Int32,
+    tile_end: Int32,
+    tiles_per_split: Int32,
+):
+    """Return the split count (>= 1) for a request covering ``[tile_begin, tile_end)``."""
+    ntiles = tile_end - tile_begin
+    ns = (ntiles + tiles_per_split - Int32(1)) // tiles_per_split
+    return cutlass.select_(ns > Int32(0), ns, Int32(1))
+
+
 class PagedNVFP4PrefillKernel:
     """Warp-specialized 4-producer ldmatrix full-rate FP8-MMA prefill over paged block-16 NVFP4."""
 
@@ -528,6 +604,7 @@ class PagedNVFP4PrefillKernel:
         head_dim_vo: int = 128,
         page_size: int = 128,
         has_factored_relative_bias: bool = False,
+        split_kv: bool = False,
     ):
         if sink_layout not in ("head", "row"):
             raise ValueError(f"unsupported sink layout {sink_layout!r}")
@@ -540,12 +617,10 @@ class PagedNVFP4PrefillKernel:
 
         self.group_size = int(group_size)
         self.num_q_warps = 8
-        self.q_heads_per_cta = max(
-            h for h in (1, 2, 4, 8) if self.group_size % h == 0 and 8 % h == 0
+        self.q_heads_per_cta, self.q_tokens_per_cta, self.head_groups_per_kv = (
+            prefill_grid_geometry(self.group_size, 1)
         )
         self.warps_per_head = self.num_q_warps // self.q_heads_per_cta
-        self.q_tokens_per_cta = self.warps_per_head * WARP_Q_ROWS
-        self.head_groups_per_kv = self.group_size // self.q_heads_per_cta
 
         self.window_left = int(window_left)
         self.has_sinks = bool(has_sinks)
@@ -556,7 +631,10 @@ class PagedNVFP4PrefillKernel:
         self.head_dim_vo = 128
         self.page_size = int(page_size)
         self.has_factored_relative_bias = bool(has_factored_relative_bias)
-        self.num_warps = self.num_q_warps + 4  # +2 K producer/dequant, +2 V producer/dequant
+        self.split_kv = bool(split_kv)
+        self.num_warps = (
+            self.num_q_warps + 4
+        )  # +2 K producer/dequant, +2 V producer/dequant
 
     def _get_shared_storage_cls(self):
         return _make_prefill_e4m3_shared_storage_cls(self.num_stages)
@@ -572,21 +650,28 @@ class PagedNVFP4PrefillKernel:
         mPageTable: cute.Tensor,  # [B, W] i32
         mSeqLens: cute.Tensor,  # [B] i32
         mCuSeqlensQ: cute.Tensor,  # [B + 1] i32
-        mO: cute.Tensor,  # [T, Hq, 128] bf16
+        mO: cute.Tensor,  # [T, Hq, 128] or [partial_cap, Hq, 128] bf16
         mSinks: cute.Tensor,  # [Hq] or [T, Hq] f32
         mRelFactors: cute.Tensor,  # [T, Hq, 16] bf16
         mRelProj: cute.Tensor,  # [extent, 16] bf16
+        mPartialLSE: cute.Tensor | None,  # [partial_cap, Hq] f32 when split_kv
         max_q_per_req: Int32,
+        work_slots: Int32,
+        partial_rows_capacity: Int32,
         softmax_scale: Float32,
         stream: cuda.CUstream,
     ):
         batch = mSeqLens.shape[0]
         num_kv_heads = mKCache.shape[2]
-        q_tiles = (max_q_per_req + Int32(self.q_tokens_per_cta - 1)) // Int32(
-            self.q_tokens_per_cta
-        )
         grid_y = num_kv_heads * self.head_groups_per_kv
         sm_scale_log2 = softmax_scale * Float32(LOG2_E)
+        if const_expr(self.split_kv):
+            grid = (work_slots, grid_y, Int32(1))
+        else:
+            q_tiles = (max_q_per_req + Int32(self.q_tokens_per_cta - 1)) // Int32(
+                self.q_tokens_per_cta
+            )
+            grid = (q_tiles, grid_y, batch)
         self.kernel(
             mQ,
             mKCache,
@@ -600,9 +685,12 @@ class PagedNVFP4PrefillKernel:
             mSinks,
             mRelFactors,
             mRelProj,
+            mPartialLSE,
+            work_slots,
+            partial_rows_capacity,
             sm_scale_log2,
         ).launch(
-            grid=(q_tiles, grid_y, batch),
+            grid=grid,
             block=[32, self.num_warps, 1],
             smem=self._get_shared_storage_cls().size_in_bytes(),
             stream=stream,
@@ -623,20 +711,81 @@ class PagedNVFP4PrefillKernel:
         mSinks: cute.Tensor,
         mRelFactors: cute.Tensor,
         mRelProj: cute.Tensor,
+        mPartialLSE: cute.Tensor | None,
+        work_slots: Int32,
+        partial_rows_capacity: Int32,
         sm_scale_log2: Float32,
     ):
         STAGE = _STAGE_ROWS
         S = self.num_stages
         NQW = self.num_q_warps
         lane, warp, _ = cute.arch.thread_idx()
-        bx, head_group_idx, request_idx = cute.arch.block_idx()
-        # Reverse Q-tile scheduling puts longest causal tiles first to eliminate tail waves.
-        q_tile_idx = (cute.arch.grid_dim()[0] - Int32(1)) - bx
+        bx, head_group_idx, bz = cute.arch.block_idx()
         kv_head_idx = head_group_idx // Int32(self.head_groups_per_kv)
         head_group_sub = head_group_idx % Int32(self.head_groups_per_kv)
         cta_q_head_base = kv_head_idx * Int32(self.group_size) + head_group_sub * Int32(
             self.q_heads_per_cta
         )
+
+        request_idx = bz
+        q_tile_idx = (cute.arch.grid_dim()[0] - Int32(1)) - bx
+        split_idx = Int32(0)
+        num_splits = Int32(1)
+        req_partial_base = Int32(0)
+        req_tile_begin = Int32(0)
+        req_tile_end = Int32(0)
+        tiles_per_split = Int32(0)
+
+        if const_expr(self.split_kv):
+            batch = mSeqLens.shape[0]
+            tiles_per_split = _split_kv_tiles_per_split(
+                mSeqLens,
+                mCuSeqlensQ,
+                work_slots,
+                partial_rows_capacity,
+                self.q_tokens_per_cta,
+                self.page_size,
+                self.window_left,
+            )
+
+            found = Int32(0)
+            work_prefix = Int32(0)
+            partial_prefix = Int32(0)
+            b = Int32(0)
+            while b < batch:
+                b_qs = mCuSeqlensQ[b]
+                b_qo = mCuSeqlensQ[b + Int32(1)] - b_qs
+                b_seq = mSeqLens[b]
+                if b_qo > Int32(0) and b_seq > Int32(0):
+                    b_qt = (b_qo + Int32(self.q_tokens_per_cta - 1)) // Int32(
+                        self.q_tokens_per_cta
+                    )
+                    b_tb, b_te = _split_kv_request_tile_bounds(
+                        b_qo, b_seq, self.window_left
+                    )
+                    b_ns = _split_kv_request_num_splits(b_tb, b_te, tiles_per_split)
+                    b_work = b_qt * b_ns
+                    if (
+                        found == Int32(0)
+                        and bx >= work_prefix
+                        and bx < work_prefix + b_work
+                    ):
+                        found = Int32(1)
+                        local_w = bx - work_prefix
+                        raw_qt = local_w // b_ns
+                        # Reverse Q-tile order puts longest causal tiles first.
+                        q_tile_idx = (b_qt - Int32(1)) - raw_qt
+                        split_idx = local_w - raw_qt * b_ns
+                        request_idx = b
+                        req_partial_base = partial_prefix
+                        num_splits = b_ns
+                        req_tile_begin = b_tb
+                        req_tile_end = b_te
+                    work_prefix += b_work
+                    partial_prefix += b_qo * b_ns
+                b += Int32(1)
+            if found == Int32(0):
+                _exit_thread()
 
         q_start = mCuSeqlensQ[request_idx]
         qo_len = mCuSeqlensQ[request_idx + 1] - q_start
@@ -661,7 +810,18 @@ class PagedNVFP4PrefillKernel:
             first_key = cutlass.select_(min_win > Int32(0), min_win, Int32(0))
         tile_begin = first_key // Int32(STAGE)
         tile_end = (last_key_exclusive + Int32(STAGE - 1)) // Int32(STAGE)
+        if const_expr(self.split_kv):
+            split_begin = req_tile_begin + split_idx * tiles_per_split
+            split_end = split_begin + tiles_per_split
+            if split_end > req_tile_end:
+                split_end = req_tile_end
+            if split_begin > tile_begin:
+                tile_begin = split_begin
+            if split_end < tile_end:
+                tile_end = split_end
         ntiles = tile_end - tile_begin
+        if ntiles < Int32(0):
+            ntiles = Int32(0)
 
         tidx = lane + warp * Int32(32)
         smem = cutlass.utils.SmemAllocator()
@@ -738,11 +898,17 @@ class PagedNVFP4PrefillKernel:
             )
             m_frag = cute.make_rmem_tensor(cute.make_layout((2,), stride=(1,)), Float32)
             d_frag = cute.make_rmem_tensor(cute.make_layout((2,), stride=(1,)), Float32)
-            row_valid = cute.make_rmem_tensor(cute.make_layout((2,), stride=(1,)), Int32)
+            row_valid = cute.make_rmem_tensor(
+                cute.make_layout((2,), stride=(1,)), Int32
+            )
             q_local = cute.make_rmem_tensor(cute.make_layout((2,), stride=(1,)), Int32)
             row_pos = cute.make_rmem_tensor(cute.make_layout((2,), stride=(1,)), Int32)
-            causal_hi = cute.make_rmem_tensor(cute.make_layout((2,), stride=(1,)), Int32)
-            window_lo = cute.make_rmem_tensor(cute.make_layout((2,), stride=(1,)), Int32)
+            causal_hi = cute.make_rmem_tensor(
+                cute.make_layout((2,), stride=(1,)), Int32
+            )
+            window_lo = cute.make_rmem_tensor(
+                cute.make_layout((2,), stride=(1,)), Int32
+            )
             q_scale_log2 = cute.make_rmem_tensor(
                 cute.make_layout((2,), stride=(1,)), Float32
             )
@@ -776,7 +942,9 @@ class PagedNVFP4PrefillKernel:
                 cute.make_layout((4, 2, 2), stride=(4, 2, 1)), Uint32
             )
             for row_slot in cutlass.range_constexpr(2):
-                row_b = Int64(q_start + q_local[row_slot]) * q_tok_stride_b + q_head_off_b
+                row_b = (
+                    Int64(q_start + q_local[row_slot]) * q_tok_stride_b + q_head_off_b
+                )
                 amax = Float32(0.0)
                 for k32 in cutlass.range_constexpr(4):
                     for half in cutlass.range_constexpr(2):
@@ -859,7 +1027,10 @@ class PagedNVFP4PrefillKernel:
                 d_frag[row_slot] = Float32(0.0)
                 positive_sink[row_slot] = Int32(0)
                 if const_expr(self.has_sinks):
-                    if row_valid[row_slot] != Int32(0):
+                    apply_sink = row_valid[row_slot] != Int32(0)
+                    if const_expr(self.split_kv):
+                        apply_sink = apply_sink and (split_idx == Int32(0))
+                    if apply_sink:
                         raw = (
                             Float32(mSinks[q_start + q_local[row_slot], q_head_idx])
                             if const_expr(self.sink_per_row)
@@ -868,9 +1039,7 @@ class PagedNVFP4PrefillKernel:
                         is_pos_inf = raw == Float32.inf
                         positive_sink[row_slot] = Int32(is_pos_inf)
                         sv = raw * Float32(LOG2_E)
-                        m_frag[row_slot] = cutlass.select_(
-                            is_pos_inf, -Float32.inf, sv
-                        )
+                        m_frag[row_slot] = cutlass.select_(is_pos_inf, -Float32.inf, sv)
                         d_frag[row_slot] = cutlass.select_(
                             m_frag[row_slot] != -Float32.inf, Float32(1.0), Float32(0.0)
                         )
@@ -965,10 +1134,16 @@ class PagedNVFP4PrefillKernel:
             for row_slot in cutlass.range_constexpr(2):
                 if row_valid[row_slot] != Int32(0):
                     q_row = q_start + q_local[row_slot]
+                    out_row = (
+                        req_partial_base + q_local[row_slot] * num_splits + split_idx
+                        if const_expr(self.split_kv)
+                        else q_row
+                    )
                     m_val = m_frag[row_slot]
                     d_val = d_frag[row_slot]
                     inv_d = Float32(0.0)
-                    if d_val > Float32(0.0) and m_val != -Float32.inf:
+                    has_finite = d_val > Float32(0.0) and m_val != -Float32.inf
+                    if has_finite:
                         inv_d = Float32(1.0 / P_FP8_SCALE) / d_val
                     pos_sink = positive_sink[row_slot]
                     for mma_d in cutlass.range_constexpr(8):
@@ -985,10 +1160,193 @@ class PagedNVFP4PrefillKernel:
                                 Float32(0.0),
                                 Float32(0.0),
                             )
-                        mO[q_row, q_head_idx, c0 + 0] = o0.to(cutlass.BFloat16)
-                        mO[q_row, q_head_idx, c0 + 1] = o1.to(cutlass.BFloat16)
-                        mO[q_row, q_head_idx, c8 + 0] = o2.to(cutlass.BFloat16)
-                        mO[q_row, q_head_idx, c8 + 1] = o3.to(cutlass.BFloat16)
+                        mO[out_row, q_head_idx, c0 + 0] = o0.to(cutlass.BFloat16)
+                        mO[out_row, q_head_idx, c0 + 1] = o1.to(cutlass.BFloat16)
+                        mO[out_row, q_head_idx, c8 + 0] = o2.to(cutlass.BFloat16)
+                        mO[out_row, q_head_idx, c8 + 1] = o3.to(cutlass.BFloat16)
+                    if const_expr(self.split_kv):
+                        if lane_quad == Int32(0):
+                            lse_val = Float32(-Float32.inf)
+                            if pos_sink != Int32(0):
+                                lse_val = Float32.inf
+                            elif has_finite:
+                                lse_val = m_val + cute.math.log2(d_val, fastmath=True)
+                            mPartialLSE[out_row, q_head_idx] = lse_val
 
 
-__all__ = ["PagedNVFP4PrefillKernel", "REL_RANK"]
+class PagedNVFP4SplitMergeKernel:
+    """Warp-per-(row, head) reduction for split-KV paged NVFP4 prefill partials."""
+
+    def __init__(
+        self,
+        *,
+        group_size: int,
+        window_left: int = -1,
+        page_size: int = 128,
+    ):
+        self.group_size = int(group_size)
+        self.q_heads_per_cta, self.q_tokens_per_cta, _ = prefill_grid_geometry(
+            self.group_size, 1
+        )
+        self.warps_per_head = 8 // self.q_heads_per_cta
+        self.window_left = int(window_left)
+        self.page_size = int(page_size)
+
+    @cute.jit
+    def __call__(
+        self,
+        mPartialO: cute.Tensor,  # [partial_cap, Hq, 128] bf16
+        mPartialLSE: cute.Tensor,  # [partial_cap, Hq] f32
+        mSeqLens: cute.Tensor,  # [B] i32
+        mCuSeqlensQ: cute.Tensor,  # [B + 1] i32
+        mO: cute.Tensor,  # [T, Hq, 128] bf16
+        work_slots: Int32,
+        partial_rows_capacity: Int32,
+        stream: cuda.CUstream,
+    ):
+        self.kernel(
+            mPartialO,
+            mPartialLSE,
+            mSeqLens,
+            mCuSeqlensQ,
+            mO,
+            work_slots,
+            partial_rows_capacity,
+        ).launch(
+            grid=(mO.shape[0], mO.shape[1], Int32(1)),
+            block=[32, 1, 1],
+            smem=0,
+            stream=stream,
+        )
+
+    @cute.kernel
+    def kernel(
+        self,
+        mPartialO: cute.Tensor,
+        mPartialLSE: cute.Tensor,
+        mSeqLens: cute.Tensor,
+        mCuSeqlensQ: cute.Tensor,
+        mO: cute.Tensor,
+        work_slots: Int32,
+        partial_rows_capacity: Int32,
+    ):
+        q_row, q_head_idx, _ = cute.arch.block_idx()
+        lane, _, _ = cute.arch.thread_idx()
+        batch = mSeqLens.shape[0]
+        if q_row >= mCuSeqlensQ[batch]:
+            _exit_thread()
+
+        tiles_per_split = _split_kv_tiles_per_split(
+            mSeqLens,
+            mCuSeqlensQ,
+            work_slots,
+            partial_rows_capacity,
+            self.q_tokens_per_cta,
+            self.page_size,
+            self.window_left,
+        )
+
+        found = Int32(0)
+        q_local = Int32(0)
+        req_partial_base = Int32(0)
+        num_splits = Int32(0)
+        partial_prefix = Int32(0)
+        b = Int32(0)
+        while b < batch:
+            b_qs = mCuSeqlensQ[b]
+            b_qo = mCuSeqlensQ[b + Int32(1)] - b_qs
+            b_seq = mSeqLens[b]
+            if b_qo > Int32(0) and b_seq > Int32(0):
+                b_tb, b_te = _split_kv_request_tile_bounds(
+                    b_qo, b_seq, self.window_left
+                )
+                b_ns = _split_kv_request_num_splits(b_tb, b_te, tiles_per_split)
+                if found == Int32(0) and q_row >= b_qs and q_row < b_qs + b_qo:
+                    found = Int32(1)
+                    q_local = q_row - b_qs
+                    req_partial_base = partial_prefix
+                    num_splits = b_ns
+                partial_prefix += b_qo * b_ns
+            b += Int32(1)
+
+        if found == Int32(0) or num_splits <= Int32(0):
+            _exit_thread()
+
+        row_partial_base = req_partial_base + q_local * num_splits
+        mPartOBytes = cute.flatten(cute.recast_tensor(mPartialO, cutlass.Uint8))
+        po_row_stride_b = Int64(mPartialO.stride[0]) * Int64(2)
+        po_head_off_b = Int64(q_head_idx) * Int64(mPartialO.stride[1]) * Int64(
+            2
+        ) + Int64(lane * Int32(8))
+
+        o0 = Float32(0.0)
+        o1 = Float32(0.0)
+        o2 = Float32(0.0)
+        o3 = Float32(0.0)
+        state_m = Float32(-Float32.inf)
+        state_d = Float32(0.0)
+
+        s = Int32(0)
+        while s < num_splits:
+            prow = row_partial_base + s
+            lse_s = Float32(mPartialLSE[prow, q_head_idx])
+            if state_m == Float32.inf or lse_s == Float32.inf:
+                o0 = Float32(0.0)
+                o1 = Float32(0.0)
+                o2 = Float32(0.0)
+                o3 = Float32(0.0)
+                state_m = Float32.inf
+                state_d = Float32(1.0)
+            elif lse_s != -Float32.inf:
+                w0, w1 = ld_global_nc_v2_u32(
+                    get_ptr_as_int64(
+                        mPartOBytes, Int64(prow) * po_row_stride_b + po_head_off_b
+                    )
+                )
+                p0 = u32_as_f32(w0 << Uint32(16))
+                p1 = u32_as_f32(w0 & Uint32(0xFFFF0000))
+                p2 = u32_as_f32(w1 << Uint32(16))
+                p3 = u32_as_f32(w1 & Uint32(0xFFFF0000))
+                if state_m == -Float32.inf:
+                    o0 = p0
+                    o1 = p1
+                    o2 = p2
+                    o3 = p3
+                    state_m = lse_s
+                    state_d = Float32(1.0)
+                else:
+                    new_m = fmax_f32(state_m, lse_s)
+                    s0 = _exp2_approx_ftz_f32(state_m - new_m)
+                    s1 = _exp2_approx_ftz_f32(lse_s - new_m)
+                    state_d = state_d * s0 + s1
+                    o0 = o0 * s0 + p0 * s1
+                    o1 = o1 * s0 + p1 * s1
+                    o2 = o2 * s0 + p2 * s1
+                    o3 = o3 * s0 + p3 * s1
+                    state_m = new_m
+            s += Int32(1)
+
+        inv_d = Float32(0.0)
+        if (
+            state_m != -Float32.inf
+            and state_m != Float32.inf
+            and state_d > Float32(0.0)
+        ):
+            inv_d = Float32(1.0) / state_d
+        out_w0 = pack_f32x2_to_bfloat2(o0 * inv_d, o1 * inv_d)
+        out_w1 = pack_f32x2_to_bfloat2(o2 * inv_d, o3 * inv_d)
+        mOBytes = cute.flatten(cute.recast_tensor(mO, cutlass.Uint8))
+        out_off_b = (
+            Int64(q_row) * Int64(mO.stride[0]) * Int64(2)
+            + Int64(q_head_idx) * Int64(mO.stride[1]) * Int64(2)
+            + Int64(lane * Int32(8))
+        )
+        st_global_v2_u32(get_ptr_as_int64(mOBytes, out_off_b), out_w0, out_w1)
+
+
+__all__ = [
+    "PagedNVFP4PrefillKernel",
+    "PagedNVFP4SplitMergeKernel",
+    "REL_RANK",
+    "prefill_grid_geometry",
+]

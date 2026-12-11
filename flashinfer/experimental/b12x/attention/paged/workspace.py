@@ -871,9 +871,16 @@ class PagedAttentionWorkspace:
                     window_left=int(window_left),
                     enable_cuda_graph=self.use_cuda_graph,
                     graph_chunk_policy=self.use_cuda_graph,
+                    max_batch_size_if_split=(
+                        int(self.contract.max_work_items)
+                        if self.use_cuda_graph
+                        and self.contract is not None
+                        and int(self.contract.max_work_items) > 0
+                        else None
+                    ),
                     plan_budget=(
                         self.planner_budget
-                        if self.mode in ("extend", "verify") and not self.use_cuda_graph
+                        if self.mode in ("extend", "verify")
                         else None
                     ),
                 )
@@ -2054,8 +2061,12 @@ class PagedAttentionWorkspace:
         ):
             self._cache_prefill_graph_replay_shape_from_plan()
 
-        from .graph_replay import update_prefill_graph_chunk_metadata
+        from .graph_replay import (
+            compact_extend_split_chunking,
+            update_prefill_graph_chunk_metadata,
+        )
 
+        compact_split = compact_extend_split_chunking(self.mode, self._plan)
         update_prefill_graph_chunk_metadata(
             cache_seqlens=self.cache_seqlens,
             cu_seqlens_q=self.cu_seqlens_q,
@@ -2078,6 +2089,10 @@ class PagedAttentionWorkspace:
             split_kv=bool(self._plan.split_kv),
             window_left=int(self._plan.window_left),
             msa_block_sparse=bool(self._plan.msa_block_sparse),
+            compact_split=compact_split,
+            partial_rows_capacity=(
+                0 if self.tmp_output is None else int(self.tmp_output.shape[0])
+            ),
             adaptive_chunking=bool(
                 self.mode == "verify"
                 and self._plan.split_kv

@@ -53,10 +53,8 @@ the same completion rules as a direct write.
 
 The proxy owns about 2 MiB of extra registered host memory per rank in the
 world (16.1 MiB at eight ranks, 32.1 MiB at sixteen), allocated before connection
-exchange. No relay allocation or Python callback occurs during replay. Existing
-captured buffers and kernel layouts are retained. Proxy ABI 10 extends the
-connection blob and sizes the mailbox region; native consumers must use the
-matching C source and call `roce_enable_ring` before exchanging blobs. The
+exchange. No relay allocation or Python callback occurs during replay. Proxy ABI 15 defines the connection blob and mailbox region; native consumers
+must use the matching C source and call `roce_enable_ring` before exchanging blobs. The
 returned `native_description()` records `ring`; private mailbox addresses are
 exchanged fresh at startup rather than restored from a CUDA graph.
 
@@ -66,7 +64,7 @@ sum (rows `[r R / world, (r + 1) R / world)` of an `R`-row operand), and
 `gather_shards` concatenates every rank's shard along dimension 0, both over
 the two-shot buffers, chunk flags and grid, so they interleave with one-shot
 and two-shot operations in one graph. Over the direct/two-shot path (op kinds 3
-and 4, proxy ABI 11), a reduce-scatter followed by a shard gather moves the
+and 4), a reduce-scatter followed by a shard gather moves the
 bytes of one two-shot all-reduce and reproduces its bits, which lets a caller
 run row-local work on its shard between the halves. On closed rings
 (`ring=True, ring_open=False, world_size >= 3`), eligible messages whose byte
@@ -81,8 +79,7 @@ floating-point tolerance. `should_reduce_scatter` and `should_gather_shards`
 admit operands whose rows hold whole 16-byte packs, whose row count (or gathered
 row count) divides by the world size, and whose whole message fits `pipe_bytes`.
 The control record carries the two-shot halves as op kinds 3 and 4 and the 1-hop
-ring ops as kinds 7-9 over the existing proxy ABI 14 without changing the region
-layout.
+ring ops as kinds 7-9.
 
 Each pipelined kind reuses one receive row and one flag per source, phase and
 chunk, and a kernel waits until a flag equals its op's sequence number. Two
@@ -93,17 +90,52 @@ transition between direct/two-shot pipe ops (kinds 1, 3, 4) and 1-hop ring ops
 (kinds 7, 8, 9), which partition `pipe_recv` with different phase layouts. For those, every
 rank writes its start-of-op sequence into a credit word of each peer's control
 record, and the proxy holds the hazardous phase until every peer's credit
-reached the op (proxy ABI 14). Without the credits, a write overtaking a slow
+reached the op. Without the credits, a write overtaking a slow
 peer's read ends in that peer's wait timeout or in silently mixed rows. Other
 transitions are ordered by data dependencies and carry no credits. On the ring
-transports, a credit to a rank that is not a neighbor travels as an empty
-mailbox write.
+transports, a credit to a rank that is not a neighbor travels on rail 0 as an
+empty mailbox write.
 
-Collective generations range from 1 through 2,147,483,647. The proxy fails
-with `RoCE sequence space exhausted` before dispatching a larger generation;
-recreate every rank's runtime to reset the sequence. The bound preserves the
-meaning of zero-initialized chunk-ready words and the healthy error sentinel.
-It applies to the direct and ring transports and does not change the proxy ABI.
+## Sequence and control-page ABI
+
+Proxy ABI 15 uses 64-bit unsigned sequence words with valid generations
+`1..=INT64_MAX` (`9,223,372,036,854,775,807`). The proxy rejects a larger
+generation with `RoCE sequence space exhausted` before dispatch; recreate
+every rank's runtime to reset the sequence. Zero marks an uninitialized flag
+or a healthy error word. Signed 64-bit differences let credits and variable-length
+ready words admit a later generation while preserving that sentinel.
+
+Each rank has an 8 KiB control page between its one-shot send slots and
+`pipe_send`. Offsets below are bytes from `ctrl_off`:
+
+| Offset | Field | Type and count | Purpose |
+| --- | --- | --- | --- |
+| `0x0000` | `CTRL_SEQ` | u64 × 1 | Doorbell |
+| `0x0008` | `CTRL_ERROR` | u64 × 1 | Failed sequence; zero means healthy |
+| `0x0010` | `CTRL_SLOT_NBYTES` | u32 × 2 | Payload bytes for slot `seq & 1` |
+| `0x0018` | `CTRL_SLOT_KIND` | u32 × 2 | Operation kind, 0 through 9 |
+| `0x0020` | `CTRL_SLOT_CHUNK_PACKS` | u32 × 2 | Packs per chunk |
+| `0x0028` | `CTRL_SLOT_CHUNKS` | u32 × 2 | Chunk count |
+| `0x0030` | `CTRL_ERROR_PEER` | u32 × 1 | Missing peer or invalid-count rank |
+| `0x0034` | `CTRL_ERROR_HCA` | u32 × 1 | Missing rail |
+| `0x0038` | `CTRL_ERROR_KIND` | u32 × 1 | Timeout (0) or invalid count (1) |
+| `0x003c` | Reserved | u32 × 1 | Padding to 64 bytes |
+| `0x0080` | `CTRL_PIPE_DONE` | u64 × 1 | Proxy release of `pipe_send`, on its own cache line |
+| `0x0100` | `CTRL_READY_RS` | u64 × 64 | Reduce-scatter chunk readiness |
+| `0x0300` | `CTRL_READY_AG` | u64 × 64 | All-gather chunk readiness |
+| `0x0500` | `CTRL_READY_VL` | u64 × 512 | Variable-length chunk readiness |
+| `0x1500` | `CTRL_CREDIT` | u64 × 16 | Start-of-operation credit on rail 0 only (`0x1580..0x1600` reserved/unused) |
+
+Every sequence word is 8-byte aligned; byte offset `0x0004` is the upper half of
+64-bit `CTRL_SEQ` (ABI 14 kernels that wrote a legacy `u32` at `ctrl + 4` must
+not run against an ABI 15 control page). Each RDMA stripe ends with an inline
+8-byte sequence write on the same reliable queue pair. Kernels write diagnostic
+fields, execute `fence.sc.sys`, then publish `CTRL_ERROR`. Device counter storage
+has a 32-byte prefix containing four u64 words: epoch, poison, ring step-1 ready,
+and ring step-2 ready. All stage, tail, chunk, and ring step-2 arrival counters
+follow as u32 words. Operation descriptors and the all-gather gate also remain u32.
+All ranks in a cluster must upgrade together: native consumers and captured
+graphs must use matching ABI 15 proxy, kernels, and memory layouts.
 
 ## Rails, lanes and the all-gather relay
 
@@ -128,7 +160,7 @@ Each rail is `lanes` reliable queue pairs (constructor `lanes`, else
 variable-length chunk `c` uses lane `c % lanes`; one-shot and ring relays use
 lane 0. A stripe and its flag always share a lane, so the flag-after-payload
 ordering holds per stripe. The connection blob carries every lane's queue-pair
-number and the lane count (proxy ABI 12); the region layout is unchanged.
+number and the lane count.
 
 On four DGX Sparks with both a switch and partner cables, a CPU-driven 16 MiB
 two-shot (every chunk marked ready at once, 128 KiB chunks, 60 operations) sent
@@ -150,7 +182,7 @@ puts two of a rank's three all-gather shards on its cable, and the whole
 two-shot is half cable and half switch. The relay applies to two-shot and
 shard-gather operations, not to the variable-length all-gather;
 `native_description()["relay_plan"]` is the plan a native runtime passes to
-`roce_set_relay`. Proxy ABI 13 adds `roce_set_relay`.
+`roce_set_relay`.
 
 ## Runnable checks
 
@@ -206,13 +238,32 @@ graph, change inputs between replays, mix variable-length gathers with both
 reduction paths, and delay individual proxies. Both direct and ring transports
 must preserve every operation's payload. The generation-limit tests initialize
 stopped proxies through a test-only C wrapper: a two-shot graph completes at
-generation 2,147,483,647, then the next replay must report sequence exhaustion
+generation `INT64_MAX`, then the next replay must report sequence exhaustion
 without advancing the epoch or posting another transfer.
 
-## Validation limits
+The single-host `test_roce_abi15_u64.py` checks the native layout and warning-free
+C build, compiles every kernel family for `sm_121a`, `sm_120a`, and `sm_103a`, and
+inspects emitted PTX for 64-bit sequence accesses and diagnostic publication
+fences. Synthetic CUDA tests
+prepopulate receive rows and flags, compare reductions and gathers against
+PyTorch across `INT32_MAX` and `UINT32_MAX`, and observe timeout and invalid-count
+diagnostics from a concurrent GPU kernel. These tests require no RDMA devices;
+CUDA execution skips when no GPU is available. Ring kernels retain their topology
+constraints: two-step all-reduce requires four ranks, and bidirectional ring
+collectives require at least three.
 
-Validation used four physical DGX Sparks through a switch, with two RoCE rails
-per host and non-neighbor queue pairs absent in ring mode:
+## Historical transport validation
+
+On two physical DGX Sparks (NVIDIA GB10 `sm_121a` + 4-HCA ConnectX-7 RoCEv2),
+ABI 15 passed all seven `torchrun --nnodes=2` GPU RDMA suites (127 passed, 5
+larger-world skips, 0 failed), including CUDA graph replay across `INT32_MAX`,
+`UINT32_MAX`, and exhaustion at `INT64_MAX + 1` in both direct and ring modes.
+Multi-hop 3+/4-node ring/relay hardware qualification for ABI 15 remains
+separate.
+
+The measurements below use earlier proxy and kernel revisions on four physical
+DGX Sparks through a switch, with two RoCE rails per host and non-neighbor
+queue pairs absent in ring mode:
 
 | Check | Configuration | Result |
 | --- | --- | --- |

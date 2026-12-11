@@ -399,7 +399,9 @@ def test_paged_kv_write_nvfp4_accepts_non128_head_dims_cpu(head_dim, monkeypatch
         page_size=64,
         kv_dtype="nvfp4_4o6k",
     )
-    state = kv_prep.PreparedPagedKVWrite(decl.query, torch.device("cpu"), object(), None)
+    state = kv_prep.PreparedPagedKVWrite(
+        decl.query, torch.device("cpu"), object(), None
+    )
     seen = []
 
     class Operand:
@@ -694,9 +696,12 @@ def test_paged_nvfp4_prefill_matches_dequant_reference_with_factored_relbias(
         has_factored_relative_bias=True,
     )
     decl = _prepare(paged_nvfp4.plan(caps), device)
-    assert list(require_prepared(decl, "attention.paged_nvfp4").programs.keys()) == [
-        "forward"
-    ]
+    prepared = require_prepared(decl, "attention.paged_nvfp4")
+    expected_programs = (
+        ["forward", "merge"] if prepared.config.split_kv else ["forward"]
+    )
+    assert list(prepared.programs.keys()) == expected_programs
+    scratch = _alloc_scratch(decl, device)
     writer = _prepare_kv_writer(hkv, d, page_size, device)
     k_cache, k_scales, v_cache, v_scales = _alloc_caches(
         total_pages, page_size, hkv, d, device
@@ -740,6 +745,7 @@ def test_paged_nvfp4_prefill_matches_dequant_reference_with_factored_relbias(
 
     binding = paged_nvfp4.bind(
         decl,
+        scratch=scratch,
         q=q,
         k_cache=k_cache,
         k_scales=k_scales,
@@ -781,6 +787,7 @@ def test_paged_nvfp4_prefill_matches_dequant_reference_with_factored_relbias(
     out_graph = torch.empty_like(q)
     g_binding = paged_nvfp4.bind(
         decl,
+        scratch=scratch,
         q=q,
         k_cache=k_cache,
         k_scales=k_scales,
@@ -967,15 +974,21 @@ def test_paged_nvfp4_caller_owned_placeholders_zero_seqlen_and_nan_tail(mode):
             assert "paged_nvfp4.lse_part" not in spec_names
             assert "paged_nvfp4.dummy_rel_proj" in spec_names
 
-        k_cache, k_scales, v_cache, v_scales = _alloc_caches(4, page_size, hkv, d, device)
+        k_cache, k_scales, v_cache, v_scales = _alloc_caches(
+            4, page_size, hkv, d, device
+        )
         # Poison every scale byte with E4M3 NaN (0x7F) and data with 0xFF before writing active tokens.
         k_cache.fill_(0xFF)
         v_cache.fill_(0xFF)
         k_scales.fill_(0x7F)
         v_scales.fill_(0x7F)
 
-        k_raw = (torch.randn(active_seq, hkv, d, device=device) * 0.5).to(torch.bfloat16)
-        v_raw = (torch.randn(active_seq, hkv, d, device=device) * 0.5).to(torch.bfloat16)
+        k_raw = (torch.randn(active_seq, hkv, d, device=device) * 0.5).to(
+            torch.bfloat16
+        )
+        v_raw = (torch.randn(active_seq, hkv, d, device=device) * 0.5).to(
+            torch.bfloat16
+        )
         slots = torch.arange(active_seq, dtype=torch.int64, device=device)
 
         total_q = batch * q_per_req
@@ -1096,6 +1109,7 @@ def test_paged_nvfp4_prefill_no_sink_and_neg_inf_sink_rel_l2(sink_mode):
 
     binding = paged_nvfp4.bind(
         decl,
+        scratch=_alloc_scratch(decl, device),
         q=q,
         k_cache=k_cache,
         k_scales=k_scales,
@@ -1168,9 +1182,11 @@ def test_paged_nvfp4_prefill_high_magnitude_no_fp16_overflow():
         v_scales=v_scales,
         slot_mapping=slots,
     )
+    scratch = _alloc_scratch(decl, device)
     paged_nvfp4.run(
         paged_nvfp4.bind(
             decl,
+            scratch=scratch,
             q=q_uni,
             k_cache=k_cache,
             k_scales=k_scales,
@@ -1217,6 +1233,7 @@ def test_paged_nvfp4_prefill_high_magnitude_no_fp16_overflow():
     paged_nvfp4.run(
         paged_nvfp4.bind(
             decl,
+            scratch=scratch,
             q=q_out,
             k_cache=k_cache,
             k_scales=k_scales,
@@ -1617,7 +1634,9 @@ def test_paged_kv_write_nvfp4_non128_head_dims(head_dim):
 
 @requires_sm120
 @torch.no_grad()
-@pytest.mark.parametrize("kv_dtype", [torch.bfloat16, torch.float8_e4m3fn, "nvfp4_4o6k"])
+@pytest.mark.parametrize(
+    "kv_dtype", [torch.bfloat16, torch.float8_e4m3fn, "nvfp4_4o6k"]
+)
 def test_paged_decode_split_kv_nan_propagation(kv_dtype):
     """Regression test: split-KV must propagate live NaN rather than converting it to 0.0."""
     device = torch.device("cuda")
@@ -1704,3 +1723,233 @@ def test_paged_decode_split_kv_nan_propagation(kv_dtype):
     )
     torch.cuda.synchronize()
     assert torch.isnan(out).all(), f"kv_dtype={kv_dtype} swallowed NaN: {out[0, 0, :4]}"
+
+
+def test_paged_nvfp4_split_kv_policy_cpu():
+    """Verify SM120/SM121 split-KV activation and wave-fill cutoff for paged_nvfp4."""
+    from b12x.attention.paged_nvfp4._tuning import (
+        PagedNVFP4Query,
+        resolve_split_kv_config,
+    )
+
+    # Under-filled cached prefill bucket on SM120 (188 SMs) and SM121 (48 SMs).
+    short_query = PagedNVFP4Query(
+        kv_format="nvfp4_4o6k",
+        num_q_heads=16,
+        num_kv_heads=2,
+        head_dim_qk=128,
+        head_dim_vo=128,
+        page_size=128,
+        max_batch=1,
+        max_q_per_req=512,
+        window_left=-1,
+        causal=True,
+        has_sinks=False,
+        sink_layout="head",
+        has_factored_relative_bias=False,
+    )
+    for sm_count in (188, 48):
+        split_kv, work_slots, partial_cap = resolve_split_kv_config(
+            short_query, sm_count=sm_count
+        )
+        from b12x.attention.paged_nvfp4._prefill_kernel import prefill_grid_geometry
+
+        _, q_tokens_per_cta, grid_y = prefill_grid_geometry(
+            short_query.group_size, short_query.num_kv_heads
+        )
+        assert split_kv is True
+        assert work_slots == (sm_count * 2) // grid_y
+        assert partial_cap == max(512, work_slots * q_tokens_per_cta)
+
+    # Wave-filled prefill bucket disables split-KV and requires zero partial scratch.
+    full_query = PagedNVFP4Query(
+        kv_format="nvfp4_4o6k",
+        num_q_heads=16,
+        num_kv_heads=2,
+        head_dim_qk=128,
+        head_dim_vo=128,
+        page_size=128,
+        max_batch=1,
+        max_q_per_req=4096,
+        window_left=-1,
+        causal=True,
+        has_sinks=False,
+        sink_layout="head",
+        has_factored_relative_bias=False,
+    )
+    assert resolve_split_kv_config(full_query, sm_count=188) == (False, 0, 0)
+
+    # Single-page sliding window cannot span multiple page-aligned splits.
+    narrow_win_query = PagedNVFP4Query(
+        kv_format="nvfp4_4o6k",
+        num_q_heads=16,
+        num_kv_heads=2,
+        head_dim_qk=128,
+        head_dim_vo=128,
+        page_size=128,
+        max_batch=1,
+        max_q_per_req=64,
+        window_left=63,
+        causal=True,
+        has_sinks=False,
+        sink_layout="head",
+        has_factored_relative_bias=False,
+    )
+    assert resolve_split_kv_config(narrow_win_query, sm_count=188) == (False, 0, 0)
+
+
+@requires_sm120
+@torch.no_grad()
+@pytest.mark.parametrize("window_left", [-1, 1023], ids=["full", "swa1023"])
+def test_paged_nvfp4_split_kv_graph_replay_dynamic_q_sinks_and_relbias(window_left):
+    """Split-KV paged_nvfp4 CUDA graph replays accurately across dynamic Q, sinks, and relbias."""
+    device = torch.device("cuda")
+    torch.manual_seed(2026 + (0 if window_left < 0 else window_left))
+    hq, hkv, d, page_size = 16, 2, 128, 128
+    batch = 2
+    max_q_per_req = 256
+    total_q_cap = batch * max_q_per_req
+    prefix_len = 4096
+    max_seq = prefix_len + max_q_per_req
+    pages_per_req = (max_seq + page_size - 1) // page_size
+    total_pages = batch * pages_per_req
+
+    caps = paged_nvfp4.Caps(
+        device=device,
+        num_q_heads=hq,
+        num_kv_heads=hkv,
+        head_dim_qk=d,
+        head_dim_vo=d,
+        page_size=page_size,
+        max_batch=batch,
+        max_q_per_req=max_q_per_req,
+        window_left=window_left,
+        has_sinks=True,
+        sink_layout="row",
+        has_factored_relative_bias=True,
+    )
+    decl = _prepare(paged_nvfp4.plan(caps), device)
+    prepared = require_prepared(decl, "attention.paged_nvfp4")
+    assert prepared.config.split_kv is True
+    assert list(prepared.programs.keys()) == ["forward", "merge"]
+    scratch = _alloc_scratch(decl, device)
+    assert len(scratch) == 2
+
+    writer = _prepare_kv_writer(hkv, d, page_size, device)
+    k_cache, k_scales, v_cache, v_scales = _alloc_caches(
+        total_pages, page_size, hkv, d, device
+    )
+    page_table = torch.arange(total_pages, dtype=torch.int32, device=device).view(
+        batch, pages_per_req
+    )
+    for b in range(batch):
+        k_raw = (torch.randn(max_seq, hkv, d, device=device) * 0.4).to(torch.bfloat16)
+        v_raw = (torch.randn(max_seq, hkv, d, device=device) * 0.4).to(torch.bfloat16)
+        slots = torch.arange(
+            b * pages_per_req * page_size,
+            b * pages_per_req * page_size + max_seq,
+            dtype=torch.int64,
+            device=device,
+        )
+        paged_kv_write.run(
+            writer,
+            key=k_raw,
+            value=v_raw,
+            k_cache=k_cache,
+            k_scales=k_scales,
+            v_cache=v_cache,
+            v_scales=v_scales,
+            slot_mapping=slots,
+        )
+    k_deq = _dequant_nvfp4_block16(k_cache, k_scales)
+    v_deq = _dequant_nvfp4_block16(v_cache, v_scales)
+
+    q = (torch.randn(total_q_cap, hq, d, device=device) * 0.4).to(torch.bfloat16)
+    out = torch.empty_like(q)
+    cache_seqlens = torch.tensor(
+        [prefix_len + max_q_per_req, prefix_len + max_q_per_req],
+        dtype=torch.int32,
+        device=device,
+    )
+    cu_seqlens_q = torch.tensor(
+        [0, max_q_per_req, total_q_cap], dtype=torch.int32, device=device
+    )
+    sinks = torch.randn(total_q_cap, hq, dtype=torch.float32, device=device) * 0.5
+    sinks[:, 0] = float("inf")
+    sinks[:, 1] = float("-inf")
+    rel_factors = (torch.randn(total_q_cap, hq, 16, device=device) * 0.2).to(
+        torch.bfloat16
+    )
+    rel_proj = (torch.randn(1024, 16, device=device) * 0.2).to(torch.bfloat16)
+
+    binding = paged_nvfp4.bind(
+        decl,
+        scratch=scratch,
+        q=q,
+        k_cache=k_cache,
+        k_scales=k_scales,
+        v_cache=v_cache,
+        v_scales=v_scales,
+        output=out,
+        page_table=page_table,
+        cache_seqlens=cache_seqlens,
+        cu_seqlens_q=cu_seqlens_q,
+        attention_sink_bias=sinks,
+        relative_bias_factors=rel_factors,
+        relative_bias_projection=rel_proj,
+    )
+    paged_nvfp4.run(binding)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        paged_nvfp4.run(binding)
+
+    turns = [
+        ([29, 0], [prefix_len + 29, 0]),
+        ([128, 64], [prefix_len + 128, prefix_len - 137 + 64]),
+        ([0, 0], [0, 0]),
+        ([256, 17], [prefix_len + 256, 700 + 17]),
+    ]
+    for q_lens, seq_lens in turns:
+        cu_list = [0, q_lens[0], q_lens[0] + q_lens[1]]
+        cu_seqlens_q.copy_(torch.tensor(cu_list, dtype=torch.int32, device=device))
+        cache_seqlens.copy_(torch.tensor(seq_lens, dtype=torch.int32, device=device))
+        for buf in scratch:
+            buf.fill_(0x7F)
+        out.fill_(float("nan"))
+        torch.cuda.synchronize()
+        allocs_before = torch.cuda.memory_stats(device)["allocation.all.allocated"]
+        graph.replay()
+        torch.cuda.synchronize()
+        assert (
+            torch.cuda.memory_stats(device)["allocation.all.allocated"] == allocs_before
+        )
+
+        active = cu_list[-1]
+        if active == 0:
+            assert torch.isnan(out).all()
+            continue
+        assert torch.isnan(out[active:]).all()
+        ref = _reference_attention(
+            q[:active],
+            k_deq,
+            v_deq,
+            page_table,
+            cache_seqlens,
+            cu_seqlens_q,
+            window_left=window_left,
+            sinks=sinks[:active],
+            rel_factors=rel_factors[:active],
+            rel_proj=rel_proj,
+        )
+        obs = out[:active]
+        assert torch.isfinite(obs).all()
+        assert torch.equal(obs[:, 0], torch.zeros_like(obs[:, 0]))
+        rel_l2 = (obs.float() - ref.float()).norm() / ref.float().norm().clamp_min(1e-6)
+        cos = torch.nn.functional.cosine_similarity(
+            obs.float().flatten(), ref.float().flatten(), dim=0
+        )
+        assert cos.item() > 0.9990, f"turns={q_lens} win={window_left} cos={cos.item()}"
+        assert rel_l2.item() < 4e-2, (
+            f"turns={q_lens} win={window_left} rel_l2={rel_l2.item()}"
+        )
+    graph.reset()

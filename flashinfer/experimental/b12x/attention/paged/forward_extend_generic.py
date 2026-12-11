@@ -3543,13 +3543,14 @@ class PagedForwardKernel:
         msa_union_tile: bool = False,
         page_size: int = 64,
         use_fp8_pv_repack: bool = False,
+        split_kv: bool = False,
     ):
         self.dtype_q = dtype_q
         self.dtype_kv = dtype_kv
         self.dtype_kv_storage = dtype_kv_storage
         self.dtype_o = dtype_o
         self.traits = traits
-        self.split_kv = False
+        self.split_kv = bool(split_kv)
         self.window_left = int(window_left)
         self.has_attention_sink_bias = bool(has_attention_sink_bias)
         self.has_relative_attention_bias = bool(has_relative_attention_bias)
@@ -4379,7 +4380,7 @@ class PagedForwardKernel:
         traits: PagedForwardTraits,
         split_kv: bool,
     ) -> bool:
-        del split_kv
+        _ = split_kv
         if dtype_q not in (cutlass.Float16, cutlass.BFloat16):
             return False
         if dtype_kv not in (cutlass.Float16, cutlass.BFloat16, cutlass.Float8E4M3FN):
@@ -4722,6 +4723,8 @@ class PagedForwardKernel:
                 if const_expr(self.split_kv)
                 else selected_token_count
             )
+            raw_chunk_start = chunk_start
+            raw_chunk_end = chunk_end
         else:
             # Bound direct causal extend work to the key span visible to this
             # query tile.  A request-level SWA start cannot prune prefill when
@@ -4760,12 +4763,12 @@ class PagedForwardKernel:
             msa_tile_token_count = Int32(0)
             msa_tile_max_visible_len = Int32(0)
             msa_live_limit = Int32(0)
-            chunk_start = (
+            raw_chunk_start = (
                 kv_window_start + kv_tile_idx * kv_chunk_size
                 if const_expr(self.split_kv)
                 else kv_window_start
             )
-            chunk_end = (
+            raw_chunk_end = (
                 cutlass.select_(
                     kv_window_start + (kv_tile_idx + 1) * kv_chunk_size < cache_len,
                     kv_window_start + (kv_tile_idx + 1) * kv_chunk_size,
@@ -4773,6 +4776,24 @@ class PagedForwardKernel:
                 )
                 if const_expr(self.split_kv)
                 else tile_causal_end
+            )
+            chunk_start = (
+                cutlass.select_(
+                    raw_chunk_start > tile_window_start,
+                    raw_chunk_start,
+                    tile_window_start,
+                )
+                if const_expr(self.split_kv)
+                else raw_chunk_start
+            )
+            chunk_end = (
+                cutlass.select_(
+                    raw_chunk_end < tile_causal_end,
+                    raw_chunk_end,
+                    tile_causal_end,
+                )
+                if const_expr(self.split_kv)
+                else raw_chunk_end
             )
         request_partial_start = mOIndptr[request_idx]
         request_partial_end = mOIndptr[request_idx + 1]
@@ -5469,11 +5490,13 @@ class PagedForwardKernel:
             self.split_kv
             and self.traits.num_warps_kv == 1
             and self.dtype_o == cutlass.BFloat16
+            and self.traits.head_dim_vo <= self.traits.head_dim_qk
         )
         final_store_v128 = const_expr(
             not self.split_kv
             and self.traits.num_warps_kv == 1
             and self.dtype_o == cutlass.BFloat16
+            and self.traits.head_dim_vo <= self.traits.head_dim_qk
         )
         sOStage = cute.make_tensor(
             sQ.iterator,
@@ -7633,7 +7656,7 @@ class PagedForwardKernel:
             tile_base += stage_tile_rows
 
         if const_expr(self.use_paged_k_tma or self.use_paged_v_tma):
-            if warp_linear_idx == Int32(0):
+            if warp_linear_idx == Int32(0) and chunk_start < chunk_end:
                 if const_expr(
                     self.use_paged_k_tma and not self.use_paged_kv_tma_fp8_raw_issue
                 ):
@@ -7664,11 +7687,11 @@ class PagedForwardKernel:
                         q_head_idx_frag[mma_q, row_slot],
                         row_valid[mma_q, row_slot],
                         causal_k_limit[mma_q, row_slot],
-                        chunk_start,
-                        chunk_end,
+                        raw_chunk_start,
+                        raw_chunk_end,
                         warp_kv_idx,
                         num_mma_d_vo,
-                        self.softmax_scale_log2,
+                        score_scale_log2,
                         self.has_attention_sink_bias,
                         self.split_kv,
                     )
@@ -7939,6 +7962,8 @@ class PagedForwardKernel:
                             else:
                                 mLSE[q_head_idx, q_row_idx] = row_lse
         else:
+            if const_expr(split_store_v128 or final_store_v128):
+                cute.arch.sync_threads()
             for mma_q in cutlass.range_constexpr(num_mma_q):
                 for row_slot in cutlass.range_constexpr(2):
                     packed_row_local = row_local_idx[mma_q, row_slot]
@@ -8087,14 +8112,17 @@ class PagedForwardKernel:
                             + kv_tile_idx
                         )
                         gmem_elem_offset = (
-                            (partial_row_idx * mO.shape[1] + q_head_idx)
-                            * self.traits.head_dim_vo
-                        ) + chunk_idx * 8
+                            (
+                                Int64(partial_row_idx) * Int64(mO.shape[1])
+                                + Int64(q_head_idx)
+                            )
+                            * Int64(self.traits.head_dim_vo)
+                        ) + Int64(chunk_idx * 8)
                     else:
                         gmem_elem_offset = (
-                            (q_row_idx * mO.shape[1] + q_head_idx)
-                            * self.traits.head_dim_vo
-                        ) + chunk_idx * 8
+                            (Int64(q_row_idx) * Int64(mO.shape[1]) + Int64(q_head_idx))
+                            * Int64(self.traits.head_dim_vo)
+                        ) + Int64(chunk_idx * 8)
                     st_global_v4_u32(
                         get_ptr_as_int64(mOFlat, gmem_elem_offset),
                         sFinalStageU32[0, packed_row_local, u32_idx + 0],
@@ -8126,9 +8154,12 @@ class PagedForwardKernel:
                     )
                     u32_idx = chunk_idx * 4
                     gmem_elem_offset = (
-                        (partial_row_idx * mO.shape[1] + q_head_idx)
-                        * self.traits.head_dim_vo
-                    ) + chunk_idx * 8
+                        (
+                            Int64(partial_row_idx) * Int64(mO.shape[1])
+                            + Int64(q_head_idx)
+                        )
+                        * Int64(self.traits.head_dim_vo)
+                    ) + Int64(chunk_idx * 8)
                     st_global_v4_u32(
                         get_ptr_as_int64(mOFlat, gmem_elem_offset),
                         sOStageU32[packed_row_local, u32_idx + 0],
@@ -8156,8 +8187,9 @@ class PagedForwardKernel:
                     q_row_idx = q_start + token_local
                     u32_idx = chunk_idx * 4
                     gmem_elem_offset = (
-                        (q_row_idx * mO.shape[1] + q_head_idx) * self.traits.head_dim_vo
-                    ) + chunk_idx * 8
+                        (Int64(q_row_idx) * Int64(mO.shape[1]) + Int64(q_head_idx))
+                        * Int64(self.traits.head_dim_vo)
+                    ) + Int64(chunk_idx * 8)
                     st_global_v4_u32(
                         get_ptr_as_int64(mOFlat, gmem_elem_offset),
                         sOStageU32[packed_row_local, u32_idx + 0],
@@ -8201,6 +8233,7 @@ def build_extend_forward_kernel(
     msa_union_tile: bool = False,
     page_size: int = 64,
     use_fp8_pv_repack: bool = False,
+    split_kv: bool = False,
 ):
     enable_paged_kv_tma = paged_control("B12X_PAGED_KV_TMA", "1") != "0"
     return PagedExtendForwardKernel(
@@ -8221,4 +8254,5 @@ def build_extend_forward_kernel(
         msa_union_tile=msa_union_tile,
         page_size=page_size,
         use_fp8_pv_repack=use_fp8_pv_repack,
+        split_kv=split_kv,
     )

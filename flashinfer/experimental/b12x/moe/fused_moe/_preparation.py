@@ -3082,6 +3082,10 @@ class _RouteTopKState:
     query: object
     launcher: object
 
+    @property
+    def __b12x_dependencies__(self):
+        return (self.launcher,)
+
     def run(self, router_logits, topk_logits, topk_ids, topk_weights, **kwargs):
         from b12x.moe._shared.routing import route_topk
 
@@ -3146,6 +3150,10 @@ class _FC2State:
     query: object
     launcher: object
 
+    @property
+    def __b12x_dependencies__(self):
+        return (self.launcher,)
+
     def run(self, intermediate, route_expert_ids, route_weights, *, output=None):
         from ._impl import run_w4a16_fc2_e8m0
 
@@ -3187,9 +3195,9 @@ def plan_route_topk(
         )
 
     def materialize(selection, device):
-        return _RouteTopKState(
-            query, compile_route_topk(ROUTE_TUNING.encode_query(query), device.ordinal)
-        )
+        launcher = compile_route_topk(ROUTE_TUNING.encode_query(query), device.ordinal)
+        load_programs(launcher)
+        return _RouteTopKState(query, launcher)
 
     return Plan(
         contract=ROUTE_TUNING,
@@ -3256,9 +3264,9 @@ def plan_fc2(
         )
 
     def materialize(selection, device):
-        return _FC2State(
-            experts, query, compile_fc2(FC2_TUNING.encode_query(query), device.ordinal)
-        )
+        launcher = compile_fc2(FC2_TUNING.encode_query(query), device.ordinal)
+        load_programs(launcher)
+        return _FC2State(experts, query, launcher)
 
     return Plan(
         contract=FC2_TUNING,

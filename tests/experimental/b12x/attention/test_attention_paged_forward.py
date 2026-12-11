@@ -1394,7 +1394,7 @@ def test_paged_forward_matches_reference_with_fp8_kv_extend() -> None:
     )
     workspace = _make_workspace(q, k_fp8, v_fp8, mode="extend")
     workspace.prepare(page_table, cache_seqlens, cu_seqlens_q)
-    assert workspace.plan.split_kv is False
+    assert workspace.plan.split_kv is True
     output, lse_base2 = workspace.run(
         q,
         k_fp8,
@@ -1454,7 +1454,7 @@ def test_paged_forward_matches_reference_with_bf16_kv_extend() -> None:
     )
     workspace = _make_workspace(q, k_cache, v_cache, mode="extend")
     workspace.prepare(page_table, cache_seqlens, cu_seqlens_q)
-    assert workspace.plan.split_kv is False
+    assert workspace.plan.split_kv is True
     output, lse_base2 = workspace.run(q, k_cache, v_cache, output=torch.empty_like(q))
     torch.cuda.synchronize()
 
@@ -1530,3 +1530,299 @@ def test_qwen38_full_prefill_terminal_v_copy_matches_reference(
         assert torch.isfinite(output).all()
         assert (output - ref_out).abs().max().item() <= 0.05
         assert _cosine_similarity(output, ref_out) >= 0.999
+
+
+@torch.inference_mode()
+@pytest.mark.parametrize(
+    (
+        "q_dtype",
+        "kv_dtype",
+        "hq",
+        "hkv",
+        "dim",
+        "page_size",
+        "window_left",
+        "sink_kind",
+        "use_schedule",
+    ),
+    [
+        (torch.bfloat16, torch.bfloat16, 16, 2, 128, 128, -1, "none", False),
+        (torch.bfloat16, torch.float8_e4m3fn, 16, 2, 128, 128, -1, "none", False),
+        (torch.bfloat16, torch.float8_e4m3fn, 16, 2, 128, 128, -1, "none", True),
+        (torch.bfloat16, torch.bfloat16, 24, 4, 256, 64, -1, "none", False),
+        (torch.bfloat16, torch.float8_e4m3fn, 24, 4, 256, 64, -1, "none", True),
+        (
+            torch.bfloat16,
+            torch.float8_e4m3fn,
+            16,
+            2,
+            128,
+            128,
+            511,
+            "head_pos_inf",
+            False,
+        ),
+        (torch.bfloat16, torch.float8_e4m3fn, 16, 2, 128, 128, -1, "row_pos_inf", True),
+    ],
+)
+def test_paged_extend_split_kv_graph_replay_matches_reference(
+    q_dtype: torch.dtype,
+    kv_dtype: torch.dtype,
+    hq: int,
+    hkv: int,
+    dim: int,
+    page_size: int,
+    window_left: int,
+    sink_kind: str,
+    use_schedule: bool,
+) -> None:
+    """Adaptive split-KV extend replays dynamically across changing Q and cache lengths."""
+    from b12x.attention import paged
+    from b12x.attention.paged.schedule import PrefillSchedule, schedule_nbytes
+    from b12x.preparation import PreparationSession, PreparedCall
+
+    require_b12x()
+    device = torch.device("cuda")
+    torch.manual_seed(918)
+    max_batch, max_total_q = 3, 256
+    max_pages = 6144 // page_size
+    total_pages = max_batch * max_pages
+
+    k_raw = (torch.randn((total_pages, page_size, hkv, dim), device=device) * 0.25).to(
+        q_dtype
+    )
+    v_raw = (torch.randn((total_pages, page_size, hkv, dim), device=device) * 0.25).to(
+        q_dtype
+    )
+    extra: dict[str, torch.Tensor] = {}
+    if kv_dtype == torch.float8_e4m3fn:
+        k_cache = k_raw.to(torch.float8_e4m3fn)
+        v_cache = v_raw.to(torch.float8_e4m3fn)
+        k_descale = torch.full((max_batch,), 1.25, dtype=torch.float32, device=device)
+        v_descale = torch.full((max_batch,), 0.85, dtype=torch.float32, device=device)
+        extra.update(k_descale=k_descale, v_descale=v_descale)
+    else:
+        k_cache, v_cache = k_raw, v_raw
+        k_descale = v_descale = None
+
+    q = (torch.randn((max_total_q, hq, dim), device=device) * 0.25).to(q_dtype)
+    output = torch.empty_like(q)
+    page_table = torch.arange(total_pages, dtype=torch.int32, device=device).view(
+        max_batch, max_pages
+    )
+    cache_seqlens = torch.full(
+        (max_batch,), max_pages * page_size, dtype=torch.int32, device=device
+    )
+    cu_seqlens_q = torch.tensor(
+        [0, 1, 2, max_total_q], dtype=torch.int32, device=device
+    )
+
+    sinks: torch.Tensor | None = None
+    if sink_kind == "head_pos_inf":
+        sinks = torch.randn((hq,), dtype=torch.float32, device=device) * 0.5
+        sinks[0] = float("inf")
+        sinks[1] = float("-inf")
+        extra["attention_sink_bias"] = sinks
+    elif sink_kind == "row_pos_inf":
+        sinks = torch.randn((max_total_q, hq), dtype=torch.float32, device=device) * 0.5
+        sinks[0, 3] = float("inf")
+        sinks[1, 4] = float("-inf")
+        extra["attention_sink_bias"] = sinks
+
+    capacity = paged.extend_graph_capacity(
+        device=device,
+        q_dtype=q_dtype,
+        kv_dtype=kv_dtype,
+        num_q_heads=hq,
+        num_kv_heads=hkv,
+        head_dim_qk=dim,
+        head_dim_vo=dim,
+        page_size=page_size,
+        batch=max_batch,
+        total_q_capacity=max_total_q,
+        max_cache_page_count=max_pages,
+        window_left=window_left,
+    )
+    assert capacity.split_kv is True
+    assert capacity.max_partial_rows >= max_total_q
+
+    caps = paged.Caps(
+        device=device,
+        mode="extend",
+        dtype=q_dtype,
+        kv_dtype=kv_dtype,
+        num_q_heads=hq,
+        num_kv_heads=hkv,
+        head_dim_qk=dim,
+        head_dim_vo=dim,
+        page_size=page_size,
+        max_total_q=max_total_q,
+        max_batch=max_batch,
+        max_page_table_width=max_pages,
+        num_cache_pages=total_pages,
+        max_work_items=capacity.max_work_items,
+        max_partial_rows=capacity.max_partial_rows,
+        use_cuda_graph=True,
+        copy_runtime_metadata=False,
+    )
+    arguments = dict(
+        q=q,
+        k_cache=k_cache,
+        v_cache=v_cache,
+        output=output,
+        page_table=page_table,
+        cache_seqlens=cache_seqlens,
+        cu_seqlens_q=cu_seqlens_q,
+        **extra,
+    )
+    plan = paged.plan(
+        caps,
+        invocation=dict(
+            paged.invocation_from_tensors(caps, **arguments),
+            window_left=window_left,
+        ),
+    )
+
+    with PreparationSession(
+        device=device, autotune=False, compile_workers=0
+    ) as session:
+        scratch_bufs: list[torch.Tensor] = []
+
+        def prepare_call(state):
+            nonlocal scratch_bufs
+            scratch_bufs = [
+                torch.empty(spec.shape, dtype=spec.dtype, device=device)
+                for spec in state.scratch_plan.scratch_specs()
+            ]
+            b = state.bind(scratch=scratch_bufs, **arguments, window_left=window_left)
+            return PreparedCall(run=lambda: state.run(b), owners=(scratch_bufs, b))
+
+        session.prepare((plan.request(name="extend_split", prepare_call=prepare_call),))
+        assert plan.prepared.state.scratch_plan.plan.split_kv is True
+        scratch_bufs = [
+            torch.empty(spec.shape, dtype=spec.dtype, device=device)
+            for spec in plan.scratch_specs()
+        ]
+        sched = PrefillSchedule.from_plan(plan) if use_schedule else None
+        sched_storage = (
+            torch.zeros(schedule_nbytes(caps), dtype=torch.uint8, device=device)
+            if use_schedule
+            else None
+        )
+
+        def run():
+            ext_kwargs = {}
+            if sched is not None and sched_storage is not None:
+                sched.update(sched_storage, cache_seqlens, cu_seqlens_q)
+                ext_kwargs["external_schedule"] = sched.bind(sched_storage)
+            paged.run(
+                binding=paged.bind(
+                    plan,
+                    scratch=scratch_bufs,
+                    **arguments,
+                    window_left=window_left,
+                    **ext_kwargs,
+                ),
+                plan=plan,
+            )
+
+        run()
+        torch.cuda.synchronize()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            run()
+        torch.cuda.synchronize()
+
+        for q_lens, c_lens in (
+            ([29, 0, 0], [5000, 0, 0]),
+            ([128, 64, 37], [4096, 1025, 2049]),
+            ([16, 0, 19], [0, 0, 3100]),
+            ([0, 0, 0], [0, 0, 0]),
+            ([256, 0, 0], [6000, 0, 0]),
+        ):
+            boundaries = [0]
+            for ql in q_lens:
+                boundaries.append(boundaries[-1] + ql)
+            cu_seqlens_q.copy_(
+                torch.tensor(boundaries, dtype=torch.int32, device=device)
+            )
+            cache_seqlens.copy_(torch.tensor(c_lens, dtype=torch.int32, device=device))
+            for buf in scratch_bufs:
+                buf.fill_(0x5A)
+            if sched_storage is not None:
+                sched_storage.fill_(0x5A)
+            output.fill_(float("nan"))
+            allocs = torch.cuda.memory_stats(device)["allocation.all.allocated"]
+            graph.replay()
+            torch.cuda.synchronize()
+            assert torch.cuda.memory_stats(device)["allocation.all.allocated"] == allocs
+            active_rows = boundaries[-1]
+            if active_rows == 0:
+                assert torch.isnan(output).all()
+                continue
+            if sinks is not None and sinks.ndim == 2:
+                ref_out = torch.zeros_like(output[:active_rows])
+                repeat = hq // hkv
+                for req_idx, (ql, cl) in enumerate(zip(q_lens, c_lens, strict=True)):
+                    if ql == 0 or cl == 0:
+                        continue
+                    qs = boundaries[req_idx]
+                    qe = boundaries[req_idx + 1]
+                    pos = torch.arange(cl, device=device)
+                    pids = page_table[req_idx, pos // page_size].long()
+                    k_seq = k_cache[pids, pos % page_size].float()
+                    v_seq = v_cache[pids, pos % page_size].float()
+                    if k_descale is not None:
+                        k_seq = k_seq * k_descale[req_idx].float()
+                    if v_descale is not None:
+                        v_seq = v_seq * v_descale[req_idx].float()
+                    k_seq = k_seq.repeat_interleave(repeat, dim=1)
+                    v_seq = v_seq.repeat_interleave(repeat, dim=1)
+                    scores = torch.einsum("qhd,khd->qhk", q[qs:qe].float(), k_seq) / (
+                        dim**0.5
+                    )
+                    q_pos = torch.arange(cl - ql, cl, device=device)[:, None]
+                    mask = pos[None, :] > q_pos
+                    if window_left >= 0:
+                        mask = mask | (pos[None, :] < q_pos - window_left)
+                    scores = scores.masked_fill(mask[:, None, :], float("-inf"))
+                    s_col = sinks[qs:qe].float().unsqueeze(-1)
+                    probs = torch.cat((scores, s_col), dim=-1).softmax(dim=-1)[..., :-1]
+                    probs = torch.where(
+                        torch.isposinf(s_col), torch.zeros_like(probs), probs
+                    )
+                    probs = torch.nan_to_num(probs, nan=0.0)
+                    ref_out[qs:qe] = torch.einsum("qhk,khd->qhd", probs, v_seq).to(
+                        q_dtype
+                    )
+            else:
+                ref_out, _ = paged_attention_reference(
+                    q[:active_rows],
+                    k_cache,
+                    v_cache,
+                    page_table,
+                    cache_seqlens,
+                    cu_seqlens_q,
+                    k_descale=k_descale,
+                    v_descale=v_descale,
+                    window_left=window_left,
+                    attention_sink_bias=sinks,
+                    causal=True,
+                )
+                # Zero-cache rows produce zero output under split-KV merge.
+                row_off = 0
+                for ql, cl in zip(q_lens, c_lens, strict=True):
+                    if ql > 0 and cl == 0:
+                        ref_out[row_off : row_off + ql].zero_()
+                    row_off += ql
+            actual = output[:active_rows]
+            assert torch.isfinite(actual).all()
+            if sink_kind == "head_pos_inf":
+                assert actual[:, 0].abs().max().item() == 0.0
+            elif sink_kind == "row_pos_inf" and q_lens[0] > 0:
+                assert actual[0, 3].abs().max().item() == 0.0
+            tol = 0.05 if kv_dtype == torch.float8_e4m3fn else 0.025
+            assert (actual - ref_out).abs().max().item() <= tol
+            if ref_out.float().norm().item() > 1e-4:
+                assert _cosine_similarity(actual, ref_out) >= 0.999
+        graph.reset()

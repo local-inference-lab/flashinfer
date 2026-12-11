@@ -1,7 +1,7 @@
 """CuTe DSL kernel for the 4-rank two-step neighbor-only split-buffer RoCE ring all-reduce.
 
 One launch performs a complete all-reduce across a 4-rank closed ring over the
-existing ABI-14 one-shot region layout (``send[2]``, ``recv[4][2]``,
+existing ABI-15 one-shot region layout (``send[2]``, ``recv[4][2]``,
 ``flag[4][2][rails]``, ``ctrl``) without CPU mailbox relays:
 
 1. step 1 stage: copy ``input`` (or ``input + addend`` in FP32 rounded to
@@ -44,7 +44,7 @@ from collections.abc import Callable
 import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
-from cutlass import Int32, Int64, Uint32
+from cutlass import Int32, Int64, Uint32, Uint64
 import torch
 
 from b12x._lib.compiler import KernelCompileSpec
@@ -60,13 +60,14 @@ from ._cute_intrinsics import (
     fence_sc_gpu,
     fence_sc_sys,
     ld_global_v4_u32,
-    ld_relaxed_gpu_u32,
+    ld_relaxed_gpu_u64,
     ld_relaxed_sys_v4_u32,
-    spin_until_eq_acquire_gpu,
-    spin_until_eq_acquire_sys,
+    spin_until_eq_acquire_gpu_u64,
+    spin_until_eq_acquire_sys_u64,
     st_global_v4_u32,
-    st_release_gpu_u32,
+    st_release_gpu_u64,
     st_relaxed_sys_u32,
+    st_relaxed_sys_u64,
 )
 from ._oneshot_cute import (
     PACK_BYTES,
@@ -138,7 +139,7 @@ class RoceRing2AllReduceLaunch(_RoceOneshotLaunch):
         self,
         ctrl_base: Int64,
         slot: Int64,
-        seq: Uint32,
+        seq: Uint64,
         nbytes: Int32,
         kind: cutlass.Constexpr[int],
         counter_ptr: Int64,
@@ -154,20 +155,20 @@ class RoceRing2AllReduceLaunch(_RoceOneshotLaunch):
                 last_stager = (prior + Uint32(1)) % Uint32(gdim) == Uint32(0)
             if last_stager:
                 st_relaxed_sys_u32(
-                    ctrl_base + Int64(16) + slot * Int64(4), Uint32(nbytes)
+                    ctrl_base + Int64(0x0010) + slot * Int64(4), Uint32(nbytes)
                 )
                 st_relaxed_sys_u32(
-                    ctrl_base + Int64(32) + slot * Int64(4), Uint32(kind)
+                    ctrl_base + Int64(0x0018) + slot * Int64(4), Uint32(kind)
                 )
                 fence_sc_sys()
-                st_relaxed_sys_u32(ctrl_base, seq)
+                st_relaxed_sys_u64(ctrl_base, seq)
 
     @cute.jit
     def _wait_neighbors(
         self,
         flag_base: Int64,
         slot: Int64,
-        seq: Uint32,
+        seq: Uint64,
         ctrl_base: Int64,
         poison_ptr: Int64,
         ready_ptr: Int64,
@@ -188,21 +189,23 @@ class RoceRing2AllReduceLaunch(_RoceOneshotLaunch):
                     (Int64(peer) * Int64(self._slots) + slot) * Int64(self._hca_count)
                     + Int64(hca)
                 ) * Int64(self._flag_stride)
-                timed_out = spin_until_eq_acquire_sys(flag_addr, seq, spin_limit)
+                timed_out = spin_until_eq_acquire_sys_u64(flag_addr, seq, spin_limit)
                 if timed_out != Uint32(0):
-                    st_relaxed_sys_u32(ctrl_base + Int64(12), Uint32(peer))
-                    st_relaxed_sys_u32(ctrl_base + Int64(24), Uint32(hca))
-                    st_relaxed_sys_u32(ctrl_base + Int64(8), seq)
-                    st_release_gpu_u32(poison_ptr, seq)
+                    st_relaxed_sys_u32(ctrl_base + Int64(0x0030), Uint32(peer))
+                    st_relaxed_sys_u32(ctrl_base + Int64(0x0034), Uint32(hca))
+                    st_relaxed_sys_u32(ctrl_base + Int64(0x0038), Uint32(0))
+                    fence_sc_sys()
+                    st_relaxed_sys_u64(ctrl_base + Int64(0x0008), seq)
+                    st_release_gpu_u64(poison_ptr, seq)
             cute.arch.sync_threads()
             if gdim != Int32(1):
                 if tidx == Int32(0):
                     # Unconditionally wake waiting blocks; they check poison_ptr
                     # immediately after observing ready_ptr == seq.
-                    st_release_gpu_u32(ready_ptr, seq)
+                    st_release_gpu_u64(ready_ptr, seq)
         else:
             if tidx == Int32(0):
-                spin_until_eq_acquire_gpu(ready_ptr, seq)
+                spin_until_eq_acquire_gpu_u64(ready_ptr, seq)
             cute.arch.sync_threads()
 
     @cute.jit
@@ -293,11 +296,11 @@ class RoceRing2AllReduceLaunch(_RoceOneshotLaunch):
         addend_base = Int64(addend_ptr.toint())
         output_base = Int64(output_ptr.toint())
 
-        epoch = ld_relaxed_gpu_u32(epoch_ptr)
-        seq1 = epoch + Uint32(1)
-        seq2 = epoch + Uint32(2)
-        slot1 = Int64(seq1 & Uint32(1))
-        slot2 = Int64(seq2 & Uint32(1))
+        epoch = ld_relaxed_gpu_u64(epoch_ptr)
+        seq1 = epoch + Uint64(1)
+        seq2 = epoch + Uint64(2)
+        slot1 = Int64(seq1 & Uint64(1))
+        slot2 = Int64(seq2 & Uint64(1))
         send_slot1 = send_base + slot1 * slot_bytes
         send_slot2 = send_base + slot2 * slot_bytes
         half_packs = size_packs // Int32(2)
@@ -305,8 +308,8 @@ class RoceRing2AllReduceLaunch(_RoceOneshotLaunch):
         index = bidx * Int32(self._threads) + tidx
         stride = gdim * Int32(self._threads)
 
-        poisoned = ld_relaxed_gpu_u32(poison_ptr)
-        if poisoned == Uint32(0):
+        poisoned = ld_relaxed_gpu_u64(poison_ptr)
+        if poisoned == Uint64(0):
             # Step 1a: stage input (or input + addend) into send[slot1].
             stage_index = index
             if has_addend != Int32(0):
@@ -352,8 +355,8 @@ class RoceRing2AllReduceLaunch(_RoceOneshotLaunch):
                 gdim,
             )
 
-            failed = ld_relaxed_gpu_u32(poison_ptr)
-            if failed == Uint32(0):
+            failed = ld_relaxed_gpu_u64(poison_ptr)
+            if failed == Uint64(0):
                 # Step 1d: canonical pairwise reduction of lo and hi into send[slot2].
                 recv_lo1 = (
                     recv_base
@@ -419,8 +422,8 @@ class RoceRing2AllReduceLaunch(_RoceOneshotLaunch):
                     gdim,
                 )
 
-                failed2 = ld_relaxed_gpu_u32(poison_ptr)
-                if failed2 == Uint32(0):
+                failed2 = ld_relaxed_gpu_u64(poison_ptr)
+                if failed2 == Uint64(0):
                     # Step 2c: canonical final reduction into output.
                     recv_lo2 = (
                         recv_base
@@ -466,8 +469,8 @@ class RoceRing2AllReduceLaunch(_RoceOneshotLaunch):
                     last_finisher = (prior + Uint32(1)) % Uint32(gdim) == Uint32(0)
                 if last_finisher:
                     fence_sc_gpu()
-                    if ld_relaxed_gpu_u32(poison_ptr) == Uint32(0):
-                        st_release_gpu_u32(epoch_ptr, seq2)
+                    if ld_relaxed_gpu_u64(poison_ptr) == Uint64(0):
+                        st_release_gpu_u64(epoch_ptr, seq2)
 
 
 def is_launcher_prepared(*key) -> bool:
@@ -543,7 +546,7 @@ def get_launcher(
         1,
         1,
         current_cuda_stream(),
-        compile_spec=KernelCompileSpec.from_key("comm.roce.ring2", 1, cache_key),
+        compile_spec=KernelCompileSpec.from_key("comm.roce.ring2", 2, cache_key),
     )
 
     def run(

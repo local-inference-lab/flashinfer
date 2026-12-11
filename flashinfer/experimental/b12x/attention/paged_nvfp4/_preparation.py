@@ -33,7 +33,16 @@ from ._tuning import (
 )
 
 _PREFILL_ID = "attention.paged_nvfp4.prefill"
-_COMPILE_VERSION = 9
+_MERGE_ID = "attention.paged_nvfp4.split_merge"
+_COMPILE_VERSION = 10
+
+_MERGE_OPERANDS = (
+    ("split_o", 3, cutlass.BFloat16, 16),
+    ("split_lse", 2, cutlass.Float32, 4),
+    ("cache_seqlens", 1, cutlass.Int32, 4),
+    ("cu_seqlens_q", 1, cutlass.Int32, 4),
+    ("output", 3, cutlass.BFloat16, 16),
+)
 
 _PREFILL_OPERANDS = (
     ("q", 3, cutlass.BFloat16, 16),
@@ -137,13 +146,15 @@ def _compile_key(query: PagedNVFP4Query, config: PagedNVFP4Config) -> tuple:
         "max_q_per_req",
         "autotune_effort",
         "caller_owned_placeholders",
+        "work_slots",
+        "partial_rows_capacity",
     }
     return tuple(sorted((k, v) for k, v in fields.items() if k not in excluded))
 
 
 @program_cache(scope="preparation")
 def compile_paged_nvfp4(query_payload, config_payload, ordinal):
-    from ._prefill_kernel import PagedNVFP4PrefillKernel
+    from ._prefill_kernel import PagedNVFP4PrefillKernel, PagedNVFP4SplitMergeKernel
 
     query = PagedNVFP4Query(**dict(query_payload))
     config = PagedNVFP4Config.from_config(FrozenMapping(config_payload))
@@ -156,6 +167,9 @@ def compile_paged_nvfp4(query_payload, config_payload, ordinal):
             _fake_operand(dt, _operand_rank(rank, query), align)
             for _, rank, dt, align in _PREFILL_OPERANDS
         ]
+        partial_lse_arg = (
+            _fake_operand(cutlass.Float32, 2, 4) if config.split_kv else None
+        )
         kernel = PagedNVFP4PrefillKernel(
             group_size=query.group_size,
             window_left=query.window_left,
@@ -167,12 +181,16 @@ def compile_paged_nvfp4(query_payload, config_payload, ordinal):
             head_dim_vo=query.head_dim_vo,
             page_size=query.page_size,
             has_factored_relative_bias=query.has_factored_relative_bias,
+            split_kv=config.split_kv,
         )
-        return {
+        programs = {
             "forward": b12x_compile(
                 kernel,
                 *args,
+                partial_lse_arg,
                 Int32(1),
+                Int32(max(config.work_slots, 1)),
+                Int32(max(config.partial_rows_capacity, 1)),
                 Float32(1.0),
                 stream,
                 compile_spec=KernelCompileSpec.from_key(
@@ -180,14 +198,56 @@ def compile_paged_nvfp4(query_payload, config_payload, ordinal):
                 ),
             )
         }
+        if config.split_kv:
+            merge_args = [
+                _fake_operand(dt, rank, align) for _, rank, dt, align in _MERGE_OPERANDS
+            ]
+            merge_key = (
+                ("group_size", query.group_size),
+                ("head_dim_vo", query.head_dim_vo),
+                ("page_size", query.page_size),
+                ("window_left", query.window_left),
+            )
+            merge_kernel = PagedNVFP4SplitMergeKernel(
+                group_size=query.group_size,
+                window_left=query.window_left,
+                page_size=query.page_size,
+            )
+            programs["merge"] = b12x_compile(
+                merge_kernel,
+                *merge_args,
+                Int32(max(config.work_slots, 1)),
+                Int32(max(config.partial_rows_capacity, 1)),
+                stream,
+                compile_spec=KernelCompileSpec.from_key(
+                    _MERGE_ID, _COMPILE_VERSION, merge_key
+                ),
+            )
+        return programs
 
 
 def scratch_specs(
     query: PagedNVFP4Query, config: PagedNVFP4Config, device
 ) -> tuple[ScratchBufferSpec, ...]:
-    del config
     specs: list[ScratchBufferSpec] = []
     heads = query.num_q_heads
+    if config.split_kv:
+        specs.append(
+            ScratchBufferSpec(
+                name="paged_nvfp4.split_o",
+                shape=(config.partial_rows_capacity, heads, query.head_dim_vo),
+                dtype=torch.bfloat16,
+                device=device,
+            )
+        )
+        specs.append(
+            ScratchBufferSpec(
+                name="paged_nvfp4.split_lse",
+                shape=(config.partial_rows_capacity, heads),
+                dtype=torch.float32,
+                device=device,
+            )
+        )
     if query.caller_owned_placeholders:
         if not query.has_sinks:
             sink_shape = (1, heads) if query.sink_layout == "row" else (heads,)
@@ -229,6 +289,8 @@ class Binding:
     relative_bias_factors: torch.Tensor
     relative_bias_projection: torch.Tensor
     softmax_scale: float
+    split_o: torch.Tensor | None = None
+    split_lse: torch.Tensor | None = None
 
 
 @dataclass(frozen=True)
@@ -299,9 +361,7 @@ class PreparedPagedNVFP4:
         if batch <= 0 or batch > query.max_batch:
             raise ValueError(f"batch {batch} out of range (1..{query.max_batch})")
         if total_q <= 0 or total_q > query.max_total_q:
-            raise ValueError(
-                f"total_q {total_q} out of range (1..{query.max_total_q})"
-            )
+            raise ValueError(f"total_q {total_q} out of range (1..{query.max_total_q})")
         if tuple(q.shape[1:]) != (query.num_q_heads, query.head_dim_qk):
             raise ValueError(f"q shape mismatch: {tuple(q.shape)}")
         if tuple(output.shape) != (total_q, query.num_q_heads, query.head_dim_vo):
@@ -462,12 +522,16 @@ class PreparedPagedNVFP4:
             relative_bias_factors=rel_fac,
             relative_bias_projection=rel_proj,
             softmax_scale=scale,
+            split_o=sliced.get("paged_nvfp4.split_o"),
+            split_lse=sliced.get("paged_nvfp4.split_lse"),
         )
 
     def run(self, binding: Binding) -> torch.Tensor:
         max_q = min(int(binding.q.shape[0]), self.query.max_q_per_req)
         if max_q <= 0:
             return binding.output
+        split_kv = self.config.split_kv
+        forward_output = binding.split_o if split_kv else binding.output
         tensors = {
             "q": binding.q,
             "k_cache": binding.k_cache,
@@ -477,7 +541,7 @@ class PreparedPagedNVFP4:
             "page_table": binding.page_table,
             "cache_seqlens": binding.cache_seqlens,
             "cu_seqlens_q": binding.cu_seqlens_q,
-            "output": binding.output,
+            "output": forward_output,
             "sinks": binding.sinks,
             "relative_bias_factors": binding.relative_bias_factors,
             "relative_bias_projection": binding.relative_bias_projection,
@@ -485,10 +549,38 @@ class PreparedPagedNVFP4:
         with torch.cuda.device(self.device):
             stream = current_cuda_stream()
             args = _pack_operands(_PREFILL_OPERANDS, tensors)
+            partial_lse_arg = (
+                _kernel_operand(binding.split_lse, cutlass.Float32, 4)
+                if split_kv
+                else None
+            )
+            work_slots = Int32(max(self.config.work_slots, 1))
+            partial_rows_cap = Int32(max(self.config.partial_rows_capacity, 1))
             run_compiled(
                 self.programs["forward"],
-                (*args, Int32(max_q), Float32(binding.softmax_scale), stream),
+                (
+                    *args,
+                    partial_lse_arg,
+                    Int32(max_q),
+                    work_slots,
+                    partial_rows_cap,
+                    Float32(binding.softmax_scale),
+                    stream,
+                ),
             )
+            if split_kv:
+                merge_tensors = {
+                    "split_o": binding.split_o,
+                    "split_lse": binding.split_lse,
+                    "cache_seqlens": binding.cache_seqlens,
+                    "cu_seqlens_q": binding.cu_seqlens_q,
+                    "output": binding.output,
+                }
+                merge_args = _pack_operands(_MERGE_OPERANDS, merge_tensors)
+                run_compiled(
+                    self.programs["merge"],
+                    (*merge_args, work_slots, partial_rows_cap, stream),
+                )
         return binding.output
 
 

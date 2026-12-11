@@ -9,7 +9,7 @@ import triton
 import triton.language as tl
 import torch
 
-from b12x._lib.compile_plan import launch_triton
+from b12x._lib.compile_plan import launch_triton, program_keys
 
 from b12x.moe._shared.kernels.w4a16.host import route_pack_capacity
 
@@ -395,6 +395,14 @@ class W4A16RoutePackLaunches:
 
     def carriers(self) -> tuple[object, ...]:
         return tuple(self.programs.values())
+
+    @property
+    def __b12x_dependencies__(self) -> tuple[object, ...]:
+        return self.carriers()
+
+    @property
+    def __b12x_programs__(self):
+        return program_keys(self.carriers())
 
 
 def compile_w4a16_route_pack_launches(

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from b12x._lib.program_cache import program_cache
 from ._tuning import MlaCompressQuery, TUNING
+from b12x._lib.compile_plan import load_programs
 from b12x._lib.compile_pool import CompileJob
 from b12x.preparation import FrozenMapping, MemoryRequirements, Plan
 from ._impl import Caps, _State
@@ -45,9 +46,9 @@ def make_plan(caps: Caps, *, invocation=FrozenMapping(), override=None):
         return MemoryRequirements()
 
     def materialize(selection, device):
-        return _State(
-            caps, compile_mla_compress(TUNING.encode_query(query), device.ordinal)
-        )
+        compiled = compile_mla_compress(TUNING.encode_query(query), device.ordinal)
+        load_programs(compiled)
+        return _State(caps, compiled)
 
     return Plan(
         contract=TUNING,

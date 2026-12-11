@@ -57,10 +57,13 @@ class PagedNVFP4Query:
 
 @dataclass(frozen=True, kw_only=True)
 class PagedNVFP4Config:
-    """Prefill stage ring knobs."""
+    """Prefill stage ring and split-KV knobs."""
 
     stage_rows: int = 32
     num_stages: int = 4
+    split_kv: bool = False
+    work_slots: int = 0
+    partial_rows_capacity: int = 0
 
     @classmethod
     def from_config(cls, payload: FrozenMapping) -> "PagedNVFP4Config":
@@ -73,6 +76,33 @@ class PagedNVFP4Config:
 
     def to_dict(self) -> dict[str, object]:
         return asdict(self)
+
+
+def resolve_split_kv_config(
+    query: PagedNVFP4Query,
+    sm_count: int,
+) -> tuple[bool, int, int]:
+    """Return ``(split_kv, work_slots, partial_rows_capacity)`` for SM wave fill."""
+    if sm_count <= 0:
+        return False, 0, 0
+    from ._prefill_kernel import prefill_grid_geometry
+
+    _, q_tokens_per_cta, grid_y = prefill_grid_geometry(
+        query.group_size, query.num_kv_heads
+    )
+    max_q_tiles = query.max_batch * (
+        (query.max_q_per_req + q_tokens_per_cta - 1) // q_tokens_per_cta
+    )
+    target_ctas = int(sm_count) * 2
+    wave_slots = max(target_ctas // grid_y, 1)
+    window_allows_split = (
+        query.window_left < 0
+        or (query.window_left + query.max_q_per_req) > query.page_size
+    )
+    if not (window_allows_split and max_q_tiles < wave_slots):
+        return False, 0, 0
+    partial_rows_capacity = max(query.max_total_q, wave_slots * q_tokens_per_cta)
+    return True, int(wave_slots), int(partial_rows_capacity)
 
 
 def _stage_bytes(query: PagedNVFP4Query, stage_rows: int, num_stages: int) -> int:
@@ -110,14 +140,23 @@ def validate_query(query: PagedNVFP4Query) -> None:
 
 
 def default_config(query: PagedNVFP4Query, device=None) -> PagedNVFP4Config:
-    del device
     stages = 4
     while (
         stages > 2
         and _stage_bytes(query, 32, stages) + SMEM_HEADROOM_BYTES > SMEM_LIMIT
     ):
         stages -= 1
-    return PagedNVFP4Config(stage_rows=32, num_stages=stages)
+    sm_count = int(getattr(device, "sm_count", 0) or 0)
+    split_kv, work_slots, partial_rows_capacity = resolve_split_kv_config(
+        query, sm_count
+    )
+    return PagedNVFP4Config(
+        stage_rows=32,
+        num_stages=stages,
+        split_kv=split_kv,
+        work_slots=work_slots,
+        partial_rows_capacity=partial_rows_capacity,
+    )
 
 
 def validate_config(
@@ -135,6 +174,29 @@ def validate_config(
         > SMEM_LIMIT
     ):
         raise ValueError("stage ring exceeds shared memory limit")
+    if not isinstance(config.split_kv, bool):
+        raise TypeError("split_kv must be bool")
+    if config.split_kv:
+        from ._prefill_kernel import prefill_grid_geometry
+
+        _, q_tokens_per_cta, _ = prefill_grid_geometry(
+            query.group_size, query.num_kv_heads
+        )
+        min_work_slots = query.max_batch * (
+            (query.max_q_per_req + q_tokens_per_cta - 1) // q_tokens_per_cta
+        )
+        if config.work_slots < min_work_slots:
+            raise ValueError(
+                f"split-KV work_slots={config.work_slots} < min_work_slots={min_work_slots}"
+            )
+        if config.partial_rows_capacity < query.max_total_q:
+            raise ValueError(
+                f"split-KV partial_rows_capacity={config.partial_rows_capacity} < max_total_q={query.max_total_q}"
+            )
+    elif config.work_slots != 0 or config.partial_rows_capacity != 0:
+        raise ValueError(
+            "non-split paged_nvfp4 config must set work_slots=0 and partial_rows_capacity=0"
+        )
 
 
 def _validate_query(query, device):
@@ -164,7 +226,7 @@ def _materialize(query: PagedNVFP4Query, device, choice):
 TUNING = TuningContract(
     component_id="attention.paged_nvfp4",
     query_schema_version=3,
-    config_schema_version=2,
+    config_schema_version=3,
     query_fields=frozenset(f.name for f in fields(PagedNVFP4Query)),
     config_fields=frozenset(f.name for f in fields(PagedNVFP4Config)),
     encode_query=asdict,

@@ -4,6 +4,7 @@ from dataclasses import dataclass
 
 import torch
 
+from b12x._lib.compile_plan import load_programs
 from b12x._lib.compile_pool import CompileJob
 from b12x._lib.program_cache import program_cache
 from b12x.preparation import (
@@ -46,6 +47,10 @@ class RMSNormState:
     query: RMSNormQuery
     compiled: object
 
+    @property
+    def __b12x_dependencies__(self):
+        return (self.compiled,)
+
     def run(self, source, weight, *, out, eps):
         from .torch_rmsnorm import _run_state
 
@@ -63,10 +68,17 @@ def plan(query, *, device, invocation=FrozenMapping(), override=None):
         raise ValueError("Torch-order RMSNorm requires CUDA")
 
     def materialize(selection, detected):
-        del selection, detected
+        del selection
         from .torch_rmsnorm import _compile
 
-        return RMSNormState(query, _compile(query.hidden_size, target.index))
+        ordinal = (
+            target.index
+            if target.index is not None
+            else (None if detected is None else detected.ordinal)
+        )
+        compiled = _compile(query.hidden_size, ordinal)
+        load_programs(compiled)
+        return RMSNormState(query, compiled)
 
     return Plan(
         contract=TUNING,

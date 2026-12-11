@@ -798,9 +798,7 @@ class B12XPagedAttentionScratch:
                     int(self.max_work_items) if self.use_cuda_graph else None
                 ),
                 plan_budget=(
-                    self.planner_budget
-                    if self.mode in ("extend", "verify") and not self.use_cuda_graph
-                    else None
+                    self.planner_budget if self.mode in ("extend", "verify") else None
                 ),
                 msa_block_sparse=self.msa_block_sparse,
                 msa_union_tile=self.msa_union_tile,
@@ -1164,9 +1162,11 @@ class B12XPagedAttentionScratch:
 
         from .graph_replay import (
             adaptive_verify_chunking,
+            compact_extend_split_chunking,
             update_prefill_graph_chunk_metadata,
         )
 
+        compact_split = compact_extend_split_chunking(self.mode, self._plan)
         update_prefill_graph_chunk_metadata(
             _prepared=self._prepared_metadata_launchers,
             cache_seqlens=self.cache_seqlens,
@@ -1191,6 +1191,12 @@ class B12XPagedAttentionScratch:
             window_left=int(self._plan.window_left),
             msa_block_sparse=bool(self._plan.msa_block_sparse),
             adaptive_chunking=adaptive_verify_chunking(self.mode, self._plan),
+            compact_split=compact_split,
+            partial_rows_capacity=(
+                int(self.tmp_output.shape[0])
+                if self.tmp_output is not None
+                else int(self.max_partial_rows)
+            ),
             fixed_kv_chunk_size=int(self._plan.kv_chunk_size),
         )
 
@@ -2107,6 +2113,7 @@ class B12XPagedAttentionScratchPlan:
         fixed_split_size: int = -1,
         disable_split_kv: bool = False,
         window_left: int = -1,
+        graph_ctas_per_sm: int | None = None,
     ) -> "B12XPagedAttentionScratchPlan":
         """Prepare non-decode graph metadata before CUDA capture.
 
@@ -2161,16 +2168,24 @@ class B12XPagedAttentionScratchPlan:
             enable_cuda_graph=True,
             graph_chunk_policy=True,
             graph_ctas_per_sm=(
-                self.caps.config.graph_ctas_per_sm
-                if self.caps.config is not None
-                else None
+                graph_ctas_per_sm
+                if self.caps.mode == "extend"
+                else (
+                    self.caps.config.graph_ctas_per_sm
+                    if self.caps.config is not None
+                    else graph_ctas_per_sm
+                )
             ),
             # The schedule a capture binds must fit the same work-item bound
             # and workspace budget the selected programs were built for.
             max_batch_size_if_split=(
-                int(self.caps.config.max_work_items)
-                if self.caps.config is not None
-                else int(self.caps.max_work_items) or None
+                int(self.caps.max_work_items) or None
+                if self.caps.mode == "extend"
+                else (
+                    int(self.caps.config.max_work_items)
+                    if self.caps.config is not None
+                    else int(self.caps.max_work_items) or None
+                )
             ),
             plan_budget=self._planner_budget,
             msa_block_sparse=self.caps.msa_block_sparse,
@@ -2607,6 +2622,10 @@ def _compile_lengths(
             )
         ):
             q_lengths = (requested,) * batch
+        elif caps.mode == "extend" and caps.use_cuda_graph:
+            if total_q < batch:
+                raise ValueError("paged compile total_q must cover every request")
+            q_lengths = (1,) * (batch - 1) + (total_q - (batch - 1),)
         else:
             base, remainder = divmod(total_q, batch)
             if base <= 0:
@@ -2684,7 +2703,16 @@ def make_compile_bindings(
     )
     force_split = invocation.get("force_split_kv")
     graph_chunk_policy = bool(invocation.get("graph_chunk_policy", caps.use_cuda_graph))
-    max_batch_size_if_split = int(config.max_work_items)
+    max_batch_size_if_split = (
+        int(caps.max_work_items) or None
+        if caps.mode == "extend"
+        else int(config.max_work_items)
+    )
+    resolved_graph_ctas_per_sm = (
+        invocation.get("graph_ctas_per_sm")
+        if caps.mode == "extend"
+        else int(config.graph_ctas_per_sm)
+    )
     if caps.use_cuda_graph and caps.mode == "decode":
         if caps.msa_block_sparse:
             force_split, graph_chunk_policy = True, False
@@ -2713,7 +2741,7 @@ def make_compile_bindings(
         enable_cuda_graph=caps.use_cuda_graph,
         graph_chunk_policy=graph_chunk_policy,
         max_batch_size_if_split=max_batch_size_if_split,
-        graph_ctas_per_sm=int(config.graph_ctas_per_sm),
+        graph_ctas_per_sm=resolved_graph_ctas_per_sm,
         plan_budget=PagedPlanBudget(
             max_total_q=caps.max_total_q,
             max_batch=caps.max_batch,

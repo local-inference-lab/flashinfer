@@ -95,10 +95,12 @@ class SmallNGemvKernel:
         has_bias: bool,
         rows_per_tile: int = SMALL_M_MAX,
         block_threads: int = _THREADS,
+        has_alpha: bool = False,
         use_pdl: bool = False,
     ):
         self.n, self.k = int(n), int(k)
         self.has_bias = bool(has_bias)
+        self.has_alpha = bool(has_alpha)
         self.use_pdl = bool(use_pdl)
         if rows_per_tile not in (1, 2, 4, 8):
             raise ValueError("SIMT projection supports 1, 2, 4, or 8 rows per tile")
@@ -121,6 +123,7 @@ class SmallNGemvKernel:
         x_column_stride: Int64,
         weight_column_stride: Int64,
         vector_loads: Int32,
+        alpha: Float32,
         stream: cuda.CUstream,
     ):
         row_tiles = (Int64(rows) + Int64(self.rows_per_tile - 1)) // Int64(
@@ -140,6 +143,7 @@ class SmallNGemvKernel:
             x_column_stride,
             weight_column_stride,
             vector_loads,
+            alpha,
         ).launch(
             grid=(
                 self.n,
@@ -165,6 +169,7 @@ class SmallNGemvKernel:
         x_column_stride: Int64,
         weight_column_stride: Int64,
         vector_loads: Int32,
+        alpha: Float32,
     ):
         thread, _, _ = cute.arch.thread_idx()
         column, row_tile, row_plane = cute.arch.block_idx()
@@ -317,6 +322,8 @@ class SmallNGemvKernel:
                         partial = reduction[r, lane]
                     total = warp_reduce(partial, _fadd)
                     if lane == 0:
+                        if cutlass.const_expr(self.has_alpha):
+                            total = total * alpha
                         if cutlass.const_expr(self.has_bias):
                             total += Float32(bias[Int32(column)])
                         output[row * output_stride + Int64(column)] = total.to(
@@ -483,9 +490,17 @@ class MixedVectorGemvKernel(SmallNGemvKernel):
 class Bf16GemmKernel:
     """Cooperatively staged BF16 warp-MMA, with runtime strides and M tails."""
 
-    def __init__(self, n: int, k: int, has_bias: bool, use_pdl: bool = False):
+    def __init__(
+        self,
+        n: int,
+        k: int,
+        has_bias: bool,
+        has_alpha: bool = False,
+        use_pdl: bool = False,
+    ):
         self.n, self.k = int(n), int(k)
         self.has_bias = bool(has_bias)
+        self.has_alpha = bool(has_alpha)
         self.use_pdl = bool(use_pdl)
         self.tile_m, self.tile_n, self.tile_k = 32, 64, 64
 
@@ -503,6 +518,7 @@ class Bf16GemmKernel:
         x_column_stride: Int64,
         weight_column_stride: Int64,
         vector_loads: Int32,
+        alpha: Float32,
         stream: cuda.CUstream,
     ):
         tiled_mma = cute.make_tiled_mma(
@@ -536,6 +552,7 @@ class Bf16GemmKernel:
             x_column_stride,
             weight_column_stride,
             vector_loads,
+            alpha,
             tiled_mma,
             layout_a,
             layout_b,
@@ -608,6 +625,7 @@ class Bf16GemmKernel:
         x_column_stride: Int64,
         weight_column_stride: Int64,
         vector_loads: Int32,
+        alpha: Float32,
         tiled_mma: cute.TiledMma,
         layout_a: cute.ComposedLayout,
         layout_b: cute.ComposedLayout,
@@ -710,6 +728,8 @@ class Bf16GemmKernel:
                     value = accumulated[index]
                 else:
                     value = accumulator[index]
+                if cutlass.const_expr(self.has_alpha):
+                    value = value * alpha
                 if cutlass.const_expr(self.has_bias):
                     value += Float32(bias[column])
                 output[Int64(row) * output_stride + Int64(column)] = value.to(
@@ -781,6 +801,7 @@ def _compile_projection_cached(
     output_dtype: str,
     bias_dtype: str | None,
     block_threads: int,
+    has_alpha: bool,
     use_pdl: bool,
 ):
     """Compile one selected concrete kernel from immutable operand metadata."""
@@ -792,6 +813,7 @@ def _compile_projection_cached(
             output_dtype,
         )
     )
+    has_alpha = bool(has_alpha)
     use_pdl = bool(use_pdl)
     if backend not in ("simt", "mixed_vector", "mma", "tc"):
         raise ValueError(f"unsupported native projection algorithm {backend!r}")
@@ -805,16 +827,27 @@ def _compile_projection_cached(
             bias_dtype is not None,
             rows_per_tile,
             block_threads,
+            has_alpha=has_alpha,
             use_pdl=use_pdl,
         )
     elif backend == "tc":
         from ._tensor_core import compile_tc_projection
 
         return compile_tc_projection(
-            ordinal, 8, 1, n, k, output_dtype, bias_dtype, use_pdl=use_pdl
+            ordinal,
+            8,
+            1,
+            n,
+            k,
+            output_dtype,
+            bias_dtype,
+            has_alpha=has_alpha,
+            use_pdl=use_pdl,
         )
     else:
-        kernel = Bf16GemmKernel(n, k, bias_dtype is not None, use_pdl=use_pdl)
+        kernel = Bf16GemmKernel(
+            n, k, bias_dtype is not None, has_alpha=has_alpha, use_pdl=use_pdl
+        )
     types = (
         x_type,
         w_type,
@@ -831,6 +864,7 @@ def _compile_projection_cached(
         weight_dtype,
         output_dtype,
         bias_dtype,
+        has_alpha,
         use_pdl,
     )
     fake = tuple(
@@ -850,13 +884,14 @@ def _compile_projection_cached(
             Int64(1),
             Int64(1),
             Int32(0),
+            Float32(1.0),
             current_cuda_stream(),
             compile_spec=KernelCompileSpec.from_key(
-                "gemm.bf16_projection.selected", 7, key
+                "gemm.bf16_projection.selected", 8, key
             ),
         )
 
-    def run(x, weight, out, bias=None):
+    def run(x, weight, out, bias=None, *, alpha=1.0):
         vector_loads = int(
             x.data_ptr() % 16 == 0
             and weight.data_ptr() % 16 == 0
@@ -881,6 +916,7 @@ def _compile_projection_cached(
                     Int64(x.stride(1)),
                     Int64(weight.stride(1)),
                     Int32(vector_loads),
+                    Float32(float(alpha)),
                     current_cuda_stream(),
                 ),
             )
@@ -900,6 +936,7 @@ def compile_projection(
     bias_dtype: str | None,
     block_threads: int,
     *,
+    has_alpha: bool = False,
     use_pdl: bool | None = None,
 ):
     resolved_pdl = (
@@ -918,6 +955,7 @@ def compile_projection(
         output_dtype,
         bias_dtype,
         block_threads,
+        bool(has_alpha),
         resolved_pdl,
     )
 

@@ -34,7 +34,7 @@ from collections.abc import Callable
 import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
-from cutlass import Int32, Int64, Uint32
+from cutlass import Int32, Int64, Uint32, Uint64
 import torch
 
 from b12x._lib.compiler import KernelCompileSpec
@@ -51,15 +51,16 @@ from ._cute_intrinsics import (
     fence_sc_gpu,
     fence_sc_sys,
     ld_global_v4_u32,
-    ld_relaxed_gpu_u32,
-    ld_relaxed_sys_u32,
+    ld_relaxed_gpu_u64,
+    ld_relaxed_sys_u64,
     ld_relaxed_sys_v4_u32,
     pack_f32x2_to_bf16x2,
     pack_f32x2_to_f16x2,
-    spin_until_eq_acquire_sys,
+    spin_until_eq_acquire_sys_u64,
     st_global_v4_u32,
-    st_release_gpu_u32,
+    st_release_gpu_u64,
     st_relaxed_sys_u32,
+    st_relaxed_sys_u64,
     u32_as_f32,
     unpack_bf16x2,
     unpack_f16x2,
@@ -254,9 +255,9 @@ class _RoceOneshotLaunch:
         output_base = Int64(output_ptr.toint())
         # Every block reads the epoch before any block can advance it: the
         # advance happens only after all blocks arrived at the tail counter.
-        epoch = ld_relaxed_gpu_u32(epoch_ptr)
-        seq = epoch + Uint32(1)
-        slot = Int64(seq & Uint32(1))
+        epoch = ld_relaxed_gpu_u64(epoch_ptr)
+        seq = epoch + Uint64(1)
+        slot = Int64(seq & Uint64(1))
         send_slot = send_base + slot * slot_bytes
 
         index = Int32(bidx) * Int32(self._threads) + Int32(tidx)
@@ -264,11 +265,11 @@ class _RoceOneshotLaunch:
 
         # A recorded timeout poisons the runtime: later launches do nothing so
         # the host sees the failure without waiting another spin limit per op.
-        # The device poison word (fourth counter) is written by the same waiting
+        # The device poison word at byte 8 is written by the same waiting
         # threads that write the host error word and only ever goes from 0 to
         # the failed sequence, so a cheap GPU-scope load is enough here.
-        poisoned = ld_relaxed_gpu_u32(poison_ptr)
-        if poisoned == Uint32(0):
+        poisoned = ld_relaxed_gpu_u64(poison_ptr)
+        if poisoned == Uint64(0):
             # 1. stage the input (plus optional fused addend) into the pinned send slot
             stage_index = index
             eff_words = cute.make_rmem_tensor((4,), cutlass.Uint32)
@@ -293,18 +294,17 @@ class _RoceOneshotLaunch:
                     prior = atomic_add_relaxed_gpu_u32(stage_counter_ptr, Uint32(1))
                     last_stager = (prior + Uint32(1)) % Uint32(gdim) == Uint32(0)
                 if last_stager:
-                    st_relaxed_sys_u32(ctrl_base + Int64(4), Uint32(nbytes))
                     st_relaxed_sys_u32(
-                        ctrl_base + Int64(16) + slot * Int64(4), Uint32(nbytes)
+                        ctrl_base + Int64(0x0010) + slot * Int64(4), Uint32(nbytes)
                     )
                     # kind[slot] = 0: a one-shot payload (a two-shot op may have used the slot).
                     st_relaxed_sys_u32(
-                        ctrl_base + Int64(32) + slot * Int64(4), Uint32(0)
+                        ctrl_base + Int64(0x0018) + slot * Int64(4), Uint32(0)
                     )
                     # A single block publishes its staged payload and metadata
                     # together; multiple blocks already fenced before arrival.
                     fence_sc_sys()
-                    st_relaxed_sys_u32(ctrl_base, seq)
+                    st_relaxed_sys_u64(ctrl_base, seq)
 
             # 3. wait for every peer's payload-stripe flags
             if Int32(tidx) < Int32(self._world_size * self._hca_count):
@@ -316,17 +316,21 @@ class _RoceOneshotLaunch:
                         * Int64(self._hca_count)
                         + Int64(hca)
                     ) * Int64(self._flag_stride)
-                    timed_out = spin_until_eq_acquire_sys(flag_addr, seq, spin_limit)
+                    timed_out = spin_until_eq_acquire_sys_u64(
+                        flag_addr, seq, spin_limit
+                    )
                     if timed_out != Uint32(0):
-                        st_relaxed_sys_u32(ctrl_base + Int64(12), Uint32(peer))
-                        st_relaxed_sys_u32(ctrl_base + Int64(24), Uint32(hca))
-                        st_relaxed_sys_u32(ctrl_base + Int64(8), seq)
-                        st_release_gpu_u32(poison_ptr, seq)
+                        st_relaxed_sys_u32(ctrl_base + Int64(0x0030), Uint32(peer))
+                        st_relaxed_sys_u32(ctrl_base + Int64(0x0034), Uint32(hca))
+                        st_relaxed_sys_u32(ctrl_base + Int64(0x0038), Uint32(0))
+                        fence_sc_sys()
+                        st_relaxed_sys_u64(ctrl_base + Int64(0x0008), seq)
+                        st_release_gpu_u64(poison_ptr, seq)
             cute.arch.sync_threads()
             # A wait that timed out in this block leaves the peer slot unreliable:
             # skip the data phase so nothing derived from it is stored.
-            failed = ld_relaxed_gpu_u32(poison_ptr)
-            if failed == Uint32(0):
+            failed = ld_relaxed_gpu_u64(poison_ptr)
+            if failed == Uint64(0):
                 # 4. reduce in fixed rank order so every rank stores identical bits
                 reduce_index = index
                 local_words = cute.make_rmem_tensor((4,), cutlass.Uint32)
@@ -367,8 +371,8 @@ class _RoceOneshotLaunch:
                     # Every block's timeout store precedes its tail arrival, so the
                     # error word is final here.  A failed sequence keeps the epoch,
                     # which makes every later launch a no-op until the host raises.
-                    if ld_relaxed_sys_u32(ctrl_base + Int64(8)) == Uint32(0):
-                        st_release_gpu_u32(epoch_ptr, seq)
+                    if ld_relaxed_sys_u64(ctrl_base + Int64(0x0008)) == Uint64(0):
+                        st_release_gpu_u64(epoch_ptr, seq)
 
 
 def _dummy(dtype, alignment: int):
@@ -469,7 +473,7 @@ def get_launcher(
         1,
         1,
         current_cuda_stream(),
-        compile_spec=KernelCompileSpec.from_key("comm.roce.oneshot", 8, cache_key),
+        compile_spec=KernelCompileSpec.from_key("comm.roce.oneshot", 9, cache_key),
     )
 
     def run(

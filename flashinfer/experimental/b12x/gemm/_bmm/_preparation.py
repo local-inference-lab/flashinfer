@@ -6,6 +6,7 @@ from dataclasses import dataclass
 
 import torch
 
+from b12x._lib.compile_plan import load_programs
 from b12x._lib.compile_pool import CompileJob
 from b12x._lib.program_cache import program_cache
 from b12x.preparation import FrozenMapping, MemoryRequirements, Plan
@@ -33,6 +34,10 @@ class _BmmExecutionState:
     query: BmmQuery
     launch: object
     device: torch.device
+
+    @property
+    def __b12x_dependencies__(self):
+        return (self.launch,)
 
     def run(self, lhs, rhs, out, *, b_major, sf_axis, stream=None):
         from b12x.gemm._shared import mxfp8_bmm as kernels
@@ -76,9 +81,11 @@ def plan(query: BmmQuery, *, invocation=FrozenMapping(), override=None) -> Plan:
         return MemoryRequirements()
 
     def materialize(selection, device):
+        launch = compile_bmm(TUNING.encode_query(query), device.ordinal)
+        load_programs(launch)
         return _BmmExecutionState(
             query,
-            compile_bmm(TUNING.encode_query(query), device.ordinal),
+            launch,
             torch.device("cuda", device.ordinal),
         )
 

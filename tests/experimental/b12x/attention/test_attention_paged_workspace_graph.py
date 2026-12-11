@@ -9,7 +9,11 @@ from b12x.attention.paged import graph_replay
 from b12x.attention.paged._forward import (
     _capture_decode_graph_replay_metadata_if_needed,
 )
-from b12x.attention.paged._scratch import B12XPagedAttentionBinding
+from b12x.attention.paged._scratch import (
+    B12XPagedAttentionBinding,
+    B12XPagedAttentionScratchCaps,
+    plan_paged_attention_scratch,
+)
 from b12x.attention.paged.workspace import PagedAttentionWorkspace
 
 
@@ -453,3 +457,132 @@ def test_public_workspace_fails_closed_below_direct_query_tile_capacity() -> Non
             max_page_table_width=64,
             max_cache_page_count=64,
         )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_fixed_capacity_extend_graph_workspace_and_scratch_enforce_plan_budget(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda _device: SimpleNamespace(multi_processor_count=188),
+    )
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_capability",
+        lambda _device: (12, 0),
+    )
+
+    device = torch.device("cuda")
+    page_table = torch.arange(512, dtype=torch.int32, device=device).view(1, 512)
+    cache_seqlens = torch.tensor([512 * 128], dtype=torch.int32, device=device)
+    cu_seqlens_q = torch.tensor([0, 64], dtype=torch.int32, device=device)
+
+    # Fixed-capacity graph-mode extend workspace with max_partial_rows=0 must
+    # stay non-split and respect contract.max_work_items in prepare() and
+    # prepare_prefill_graph_replay_state().
+    no_split_ws = PagedAttentionWorkspace.for_eager_extend_capacity(
+        mode="extend",
+        device=device,
+        dtype=torch.bfloat16,
+        kv_dtype=torch.float8_e4m3fn,
+        num_q_heads=16,
+        num_kv_heads=2,
+        head_dim_qk=128,
+        head_dim_vo=128,
+        page_size=128,
+        max_total_q=64,
+        max_batch=1,
+        max_page_table_width=512,
+        num_cache_pages=512,
+        use_cuda_graph=True,
+    )
+    no_split_ws.prepare(page_table, cache_seqlens, cu_seqlens_q)
+    assert no_split_ws.plan.split_kv is False
+    assert no_split_ws.plan.total_num_partial_rows == 0
+    assert no_split_ws.plan.padded_batch_size <= no_split_ws.contract.max_work_items
+
+    no_split_ws.prepare_prefill_graph_replay_state(
+        batch=1,
+        total_q_capacity=64,
+        max_page_table_width=512,
+        max_cache_seqlen=512 * 128,
+        cu_seqlens_q=cu_seqlens_q,
+    )
+    assert no_split_ws.plan.split_kv is False
+    assert no_split_ws.plan.total_num_partial_rows == 0
+
+    # Bounded split-KV fixed-capacity graph-mode extend workspace must cap both
+    # work items and partial rows to its declared contract.
+    bounded_ws = PagedAttentionWorkspace.for_fixed_capacity(
+        mode="extend",
+        device=device,
+        dtype=torch.bfloat16,
+        kv_dtype=torch.float8_e4m3fn,
+        num_q_heads=16,
+        num_kv_heads=2,
+        head_dim_qk=128,
+        head_dim_vo=128,
+        page_size=128,
+        max_total_q=64,
+        max_batch=1,
+        max_page_table_width=512,
+        max_work_items=40,
+        max_partial_rows=128,
+        num_cache_pages=512,
+        use_cuda_graph=True,
+    )
+    bounded_ws.prepare(page_table, cache_seqlens, cu_seqlens_q)
+    assert bounded_ws.plan.split_kv is True
+    assert bounded_ws.plan.padded_batch_size <= 40
+    assert bounded_ws.plan.total_num_partial_rows <= 128
+
+    # B12XPagedAttentionScratch.prepare() in graph mode must enforce the same
+    # planner_budget for max_partial_rows=0 and bounded split budgets.
+    q = torch.empty((64, 16, 128), dtype=torch.bfloat16, device=device)
+    k_cache = torch.empty((512, 128, 2, 128), dtype=torch.float8_e4m3fn, device=device)
+    v_cache = torch.empty((512, 128, 2, 128), dtype=torch.float8_e4m3fn, device=device)
+    output = torch.empty((64, 16, 128), dtype=torch.bfloat16, device=device)
+    for max_work_items, max_partial_rows, expect_split in (
+        (32, 0, False),
+        (40, 128, True),
+    ):
+        scratch_plan = plan_paged_attention_scratch(
+            B12XPagedAttentionScratchCaps(
+                device=device,
+                mode="extend",
+                dtype=torch.bfloat16,
+                kv_dtype=torch.float8_e4m3fn,
+                num_q_heads=16,
+                num_kv_heads=2,
+                head_dim_qk=128,
+                head_dim_vo=128,
+                page_size=128,
+                max_total_q=64,
+                max_batch=1,
+                max_page_table_width=512,
+                max_work_items=max_work_items,
+                max_partial_rows=max_partial_rows,
+                num_cache_pages=512,
+                use_cuda_graph=True,
+            )
+        )
+        buffers = tuple(
+            torch.empty(shape, dtype=dtype, device=device)
+            for shape, dtype in scratch_plan.shapes_and_dtypes()
+        )
+        binding = scratch_plan.bind(
+            scratch=buffers,
+            q=q,
+            k_cache=k_cache,
+            v_cache=v_cache,
+            output=output,
+            page_table=page_table,
+            cache_seqlens=cache_seqlens,
+            cu_seqlens_q=cu_seqlens_q,
+        )
+        scratch = binding.scratch
+        assert scratch.plan.split_kv is expect_split
+        assert scratch.plan.padded_batch_size <= max_work_items
+        assert scratch.plan.total_num_partial_rows <= max_partial_rows

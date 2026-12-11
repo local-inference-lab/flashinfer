@@ -386,7 +386,6 @@ def select_paged_forward_traits_from_plan(
         and _is_sm12x_capability(device_capability)
         and plan.enable_cuda_graph
         and not plan.msa_block_sparse
-        and not plan.split_kv
         and plan.window_left == 511
         and plan.page_size == 128
         and plan.cta_tile_q == 128
@@ -414,7 +413,6 @@ def select_paged_forward_traits_from_plan(
         and _is_sm12x_capability(device_capability)
         and plan.enable_cuda_graph
         and not plan.msa_block_sparse
-        and not plan.split_kv
         and plan.window_left < 0
         and plan.page_size == 128
         and plan.cta_tile_q == 64

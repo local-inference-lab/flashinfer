@@ -101,7 +101,7 @@ def test_layout_places_two_shot_area_after_control():
     assert plain.pipe_bytes == 0 and plain.total_bytes == plain.pipe_send_off
     piped = Layout(4, 2 << 20, 64 << 20)
     assert piped.ctrl_off == plain.ctrl_off
-    assert piped.pipe_send_off >= piped.ctrl_off + 4096
+    assert piped.pipe_send_off == piped.ctrl_off + 8192
     assert piped.pipe_recv_off == piped.pipe_send_off + (64 << 20)
     assert piped.shard_cap == 16 << 20
     assert piped.pipe_flag_off == piped.pipe_recv_off + 4 * 2 * piped.shard_cap
@@ -121,7 +121,7 @@ def test_layout_places_variable_length_area_after_two_shot():
         lib = load()
     except RuntimeError as exc:  # no C compiler or libibverbs headers
         pytest.skip(str(exc))
-    assert lib.roce_abi_version() == ABI_VERSION == 14
+    assert lib.roce_abi_version() == ABI_VERSION == 15
     piped = Layout(4, 2 << 20, 64 << 20)
     assert piped.varlen_bytes == 0
     assert piped.varlen_recv_off == piped.varlen_flag_off == piped.total_bytes
@@ -133,7 +133,7 @@ def test_layout_places_variable_length_area_after_two_shot():
     assert varlen.total_bytes == varlen.varlen_flag_off + flags
     # Without a two-shot area the variable-length one follows the control record.
     alone = Layout(2, 4096, 0, 4096)
-    assert alone.varlen_recv_off == alone.pipe_send_off == alone.ctrl_off + 4096
+    assert alone.varlen_recv_off == alone.pipe_send_off == alone.ctrl_off + 8192
     for bad in (1000, (1 << 32) + 4096):
         with pytest.raises(ValueError):
             Layout(4, 2 << 20, 0, bad)
@@ -217,7 +217,7 @@ def test_proxy_rejects_mismatched_gid_index_sequence():
 
 
 def test_ring_bidir_opcodes_credits_bounds_and_fault_guards(tmp_path):
-    """Real C proxy checks: ABI 14, full 10x10 credits, W=3..16 bounds, arrival, and guards."""
+    """Real C proxy checks: ABI 15, full 10x10 credits, W=3..16 bounds, arrival, and guards."""
     import shutil
     import subprocess
     from pathlib import Path
@@ -225,7 +225,7 @@ def test_ring_bidir_opcodes_credits_bounds_and_fault_guards(tmp_path):
     from b12x.comm.roce import _ring_scatter_gather_cute as rsg
     from b12x.comm.roce._proxy import ABI_VERSION
 
-    assert ABI_VERSION == 14
+    assert ABI_VERSION == 15
     assert rsg.KIND_RING_RS == 7
     assert rsg.KIND_RING_AG == 8
     assert rsg.KIND_RING_RSAG == 9
@@ -241,15 +241,162 @@ def test_ring_bidir_opcodes_credits_bounds_and_fault_guards(tmp_path):
 #include ROCE_PROXY_SOURCE
 #include <assert.h>
 
+static int empty_cq(struct ibv_cq* cq, int count, struct ibv_wc* completions) {
+  (void)cq;
+  (void)count;
+  (void)completions;
+  return 0;
+}
+
+static unsigned rejected_mailbox_posts;
+static int count_mailbox_post(struct ibv_qp* qp, struct ibv_send_wr* wr,
+                              struct ibv_send_wr** bad) {
+  (void)qp;
+  (void)wr;
+  (void)bad;
+  rejected_mailbox_posts++;
+  return 0;
+}
+
+static unsigned credit_posts;
+static int record_credit_post(struct ibv_qp* qp, struct ibv_send_wr* wr,
+                               struct ibv_send_wr** bad) {
+  (void)qp;
+  (void)wr;
+  (void)bad;
+  credit_posts++;
+  return 0;
+}
+
+static void check_relayed_credit_rail(void) {
+  _Alignas(8) uint8_t control[ROCE_CTRL_BYTES] = {0};
+  roce_ctx_t ctx = {0};
+  ctx.region = control;
+  ctx.world = 4;
+  ctx.rank = 0;
+  ctx.n_rail = 2;
+  ctx.n_lane = 1;
+  ctx.ring = calloc(1, ring_bytes(ctx.world));
+  assert(ctx.ring != NULL);
+  struct ibv_context verbs = {0};
+  verbs.ops.post_send = record_credit_post;
+  struct ibv_qp qp = {.context = &verbs};
+  struct ibv_mr mr = {0};
+  ctx.hca[0].mr = &mr;
+  ctx.ring_mr[0] = &mr;
+  ctx.hca[0].qp[1][0] = &qp;
+  ctx.hca[0].qp[3][0] = &qp;
+  const uint64_t seq = (UINT64_C(1) << 32) | 5u;
+  const uint64_t credit_off = ctx.ctrl_off + CTRL_CREDIT + 8ull * ctx.rank;
+  assert(ring_relayed(&ctx, 2));
+  assert(post_credits(&ctx, seq) == 0);
+  assert(credit_posts == 3);
+  assert(ctx.ring_serial[0] == 1);
+  assert(ctx.ring_serial[1] == 0);
+  const ring_descriptor_t* d = ring_outgoing(&ctx, 0, 0, 0);
+  assert(d->target == 2 && d->nbytes == 0);
+  assert(d->flag_offset == credit_off && d->flag_value == seq);
+  free(ctx.ring);
+}
+
+static void check_u64_credits_and_release(void) {
+  _Alignas(8) uint8_t control[ROCE_CTRL_BYTES] = {0};
+  roce_ctx_t ctx = {0};
+  ctx.region = control;
+  ctx.world = 4;
+  ctx.n_lane = 1;
+  ctx.pipe_bytes = 4096;
+  const uint64_t seq = (UINT64_C(1) << 32) | 1u;
+  volatile uint64_t* rail0 = ctrl_u64(control, CTRL_CREDIT);
+  volatile uint64_t* rail1 = ctrl_u64(control, CTRL_CREDIT + ROCE_FLAG_STRIDE);
+  const uint32_t credits[] = {CREDIT_RS, CREDIT_AG};
+  for (size_t i = 0; i < sizeof(credits) / sizeof(credits[0]); i++) {
+    uint32_t credit = credits[i];
+    uint32_t phase = credit == CREDIT_RS ? PIPE_PHASE_RS : PIPE_PHASE_AG;
+    *ctrl_u64(control, CTRL_READY_RS) = seq;
+    *ctrl_u64(control, CTRL_READY_AG) = seq;
+    for (int peer = 1; peer < ctx.world; peer++) {
+      rail0[peer] = UINT64_C(0xFFFFFFFF);
+      rail1[peer] = seq;
+    }
+    // Only rail 0 releases either hazardous phase; rail 1 must not alias it.
+    assert(!credits_arrived(&ctx, seq));
+    atomic_init(&ctx.running, 0);
+    uint64_t posted = ctx.ops_posted;
+    assert(run_pipe_op(&ctx, seq, 4096, 64, 1, phase, credit) == -1);
+    assert(ctx.ops_posted == posted);
+    rail0[1] = seq;
+    rail0[2] = seq + 1;
+    assert(!credits_arrived(&ctx, seq));
+    rail0[3] = seq;
+    for (int peer = 1; peer < ctx.world; peer++) rail1[peer] = UINT64_C(0xFFFFFFFF);
+    assert(credits_arrived(&ctx, seq));
+    assert(run_pipe_op(&ctx, seq, 4096, 64, 1, phase, credit) == 0);
+    assert(ctx.ops_posted == posted + 1);
+    assert(*ctrl_u64(control, CTRL_PIPE_DONE) == seq);
+  }
+
+  // A pending write keeps pipe_send owned until the full-width error is reported.
+  struct ibv_context verbs = {0};
+  verbs.ops.poll_cq = empty_cq;
+  struct ibv_cq cq = {.context = &verbs};
+  ctx.n_hca = 1;
+  ctx.n_lane = 1;
+  ctx.hca[0].cq = &cq;
+  ctx.hca[0].outstanding[1][0] = 1;
+  const uint64_t failed = (UINT64_C(1) << 32) | 5u;
+  *ctrl_u64(control, CTRL_ERROR) = failed;
+  *ctrl_u64(control, CTRL_PIPE_DONE) = 0;
+  char expected[256];
+  snprintf(expected, sizeof(expected),
+           "ring_bidir op %" PRIu64 " abandoned: kernel timed out at seq %" PRIu64,
+           seq, failed);
+  assert(pipe_op_release(&ctx, seq, "ring_bidir") == -1);
+  assert(strcmp(ctx.err, expected) == 0);
+  assert(*ctrl_u64(control, CTRL_PIPE_DONE) == 0);
+}
+
+static void check_ring_flag_bounds(void) {
+  _Alignas(8) uint8_t control[ROCE_CTRL_BYTES] = {0};
+  roce_ctx_t ctx = {0};
+  ctx.region = control;
+  ctx.region_bytes = sizeof(control);
+  ctx.world = 4;
+  ctx.rank = 1;
+  ctx.ring = calloc(1, ring_bytes(ctx.world));
+  assert(ctx.ring != NULL);
+  struct ibv_context verbs = {0};
+  verbs.ops.post_send = count_mailbox_post;
+  struct ibv_qp qp = {.context = &verbs};
+  struct ibv_mr mr = {0};
+  ctx.hca[0].qp[2][0] = &qp;
+  ctx.ring_mr[0] = &mr;
+  ring_descriptor_t* d = &ring_inbox(&ctx, 0, 0, 0)->descriptor;
+  *d = (ring_descriptor_t){.serial = 1, .target = 2, .previous = 0,
+                          .flag_offset = ctx.region_bytes - 4,
+                          .flag_value = (UINT64_C(1) << 32) | 5u};
+  assert(ring_service_slot(&ctx, 0, 0, 0) == -1);
+  assert(strstr(ctx.err, "invalid ring mailbox") != NULL);
+  d->flag_offset = ctx.region_bytes - 8;
+  d->flag_value = (uint64_t)INT64_MAX + 1;
+  assert(ring_service_slot(&ctx, 0, 0, 0) == -1);
+  assert(strstr(ctx.err, "invalid ring mailbox") != NULL);
+  assert(rejected_mailbox_posts == 0);
+  assert(ctx.ring_pending[0][0][0] == 0);
+  assert(ctx.hca[0].outstanding[2][0] == 0);
+  assert(ctx.hca[0].bytes_posted == 0);
+  free(ctx.ring);
+}
+
 static void check_unknown_kind(uint32_t kind) {
-  uint32_t control[ROCE_CTRL_BYTES / sizeof(uint32_t)] = {0};
+  _Alignas(8) uint8_t control[ROCE_CTRL_BYTES] = {0};
   roce_ctx_t ctx = {0};
   ctx.world = 4;
   ctx.rank = 0;
   ctx.region = (uint8_t*)control;
   ctx.last_seq = 0;
-  control[CTRL_SEQ] = 1;
-  control[CTRL_SLOT_KIND + 1] = kind;
+  *ctrl_u64(control, CTRL_SEQ) = 1;
+  ctrl_u32(control, CTRL_SLOT_KIND)[1] = kind;
   atomic_init(&ctx.running, 1);
   atomic_init(&ctx.failed, 0);
   proxy_main(&ctx);
@@ -258,7 +405,10 @@ static void check_unknown_kind(uint32_t kind) {
 }
 
 int main(void) {
-  assert(ROCE_ABI_VERSION == 14);
+  assert(ROCE_ABI_VERSION == 15);
+  check_relayed_credit_rail();
+  check_u64_credits_and_release();
+  check_ring_flag_bounds();
   assert(RING_WINDOW == 16);
   assert(sizeof(roce_blob_t) == 1176);
   assert(ROCE_RESERVE_OPS < ROCE_RELAY_OPS);
@@ -375,15 +525,27 @@ int main(void) {
     uint64_t base = (((uint64_t)fctx.world + (uint64_t)dir) * ROCE_MAX_CHUNKS + slot_idx) *
                     (uint64_t)fctx.n_rail * ROCE_FLAG_STRIDE;
     assert(pipe_chunk_arrived(&fctx, 42u, dir, slot_idx) == 0);
-    *(uint32_t*)(flags + base) = 42u;
+    *(uint64_t*)(flags + base) = 42u;
     assert(pipe_chunk_arrived(&fctx, 42u, dir, slot_idx) == 0);
-    *(uint32_t*)(flags + base + ROCE_FLAG_STRIDE) = 42u;
+    *(uint64_t*)(flags + base + ROCE_FLAG_STRIDE) = 42u;
     assert(pipe_chunk_arrived(&fctx, 42u, dir, slot_idx) == 1);
+    *(uint64_t*)(flags + base) = UINT64_C(0xFFFFFFFF);
+    *(uint64_t*)(flags + base + ROCE_FLAG_STRIDE) = UINT64_C(0xFFFFFFFF);
+    assert(pipe_chunk_arrived(&fctx, UINT64_C(1) << 32, dir, slot_idx) == 0);
+    const uint64_t seq = (UINT64_C(1) << 32) | 5u;
+    // Matching low words cannot stand in for the full 64-bit generation.
+    *(uint64_t*)(flags + base) = 5u;
+    *(uint64_t*)(flags + base + ROCE_FLAG_STRIDE) = 5u;
+    assert(pipe_chunk_arrived(&fctx, seq, dir, slot_idx) == 0);
+    *(uint64_t*)(flags + base) = seq;
+    assert(pipe_chunk_arrived(&fctx, seq, dir, slot_idx) == 0);
+    *(uint64_t*)(flags + base + ROCE_FLAG_STRIDE) = seq;
+    assert(pipe_chunk_arrived(&fctx, seq, dir, slot_idx) == 1);
     free(flags);
   }
 
   // run_ring_bidir_op() negative bounds and abort guards.
-  uint32_t control[ROCE_CTRL_BYTES / sizeof(uint32_t)] = {0};
+  _Alignas(8) uint8_t control[ROCE_CTRL_BYTES] = {0};
   uint8_t dummy_ring = 1;
   roce_ctx_t ctx = {0};
   ctx.region = (uint8_t*)control;
@@ -436,11 +598,20 @@ int main(void) {
   ctx.shard_cap = 16u << 20;
 
   // CTRL_ERROR abort inside run_ring_bidir_op() idle poll.
-  control[CTRL_ERROR] = 7u;
+  *ctrl_u64(control, CTRL_ERROR) = 7u;
   atomic_store(&ctx.running, 1);
   assert(run_ring_bidir_op(&ctx, 3, 4096, 32, 1, PIPE_PHASE_RS, 0) == -1);
   assert(strstr(ctx.err, "kernel timed out at seq 7") != NULL);
-  control[CTRL_ERROR] = 0u;
+  const uint64_t seq = (UINT64_C(1) << 32) | 1u;
+  const uint64_t failed = (UINT64_C(1) << 32) | 5u;
+  *ctrl_u64(control, CTRL_ERROR) = failed;
+  assert(run_ring_bidir_op(&ctx, seq, 4096, 32, 1, PIPE_PHASE_RS, 0) == -1);
+  char expected[256];
+  snprintf(expected, sizeof(expected),
+           "ring_bidir op %" PRIu64 " abandoned: kernel timed out at seq %" PRIu64,
+           seq, failed);
+  assert(strcmp(ctx.err, expected) == 0);
+  *ctrl_u64(control, CTRL_ERROR) = 0u;
 
   // c->running == 0 abort inside run_ring_bidir_op() idle poll.
   atomic_store(&ctx.running, 0);
@@ -451,10 +622,10 @@ int main(void) {
   atomic_store(&ctx.running, 1);
   ctx.ops_posted = 0;
   ctx.n_hca = 0;
-  control[CTRL_PIPE_DONE] = 0u;
+  *ctrl_u64(control, CTRL_PIPE_DONE) = 0u;
   assert(pipe_op_release(&ctx, 9u, "ring_bidir") == 0);
   assert(ctx.ops_posted == 1u);
-  assert(control[CTRL_PIPE_DONE] == 9u);
+  assert(*ctrl_u64(control, CTRL_PIPE_DONE) == 9u);
 
   // rail_stripe_packs preserves pack total across rails.
   assert(rail_stripe_packs(7u, 0, 1) == 7u);
@@ -581,12 +752,65 @@ int main(void) {
     assert run.stdout.strip() == "OK"
 
 
+_UNUSABLE_HCA_ERROR_PREFIXES = (
+    "RoCE proxy setup failed: ibv_get_device_list",
+    "RoCE proxy setup failed: ibv_open_device",
+    "RoCE proxy setup failed: ibv_query_port",
+    "RoCE proxy setup failed: ibv_query_gid",
+    "RoCE proxy setup failed: ibv_alloc_pd",
+    "RoCE proxy setup failed: ibv_reg_mr",
+    "RoCE proxy setup failed: ibv_create_cq",
+    "RoCE proxy setup failed: ibv_create_qp",
+    "RoCE proxy setup failed: ibv_modify_qp",
+    "RoCE proxy setup failed: RDMA device ",
+    "RoCE ring setup failed: register ring mailboxes",
+)
+
+
+def _is_unusable_hca_error(message: str) -> bool:
+    """True when ``Proxy(..., ring=True)`` failed due to host RDMA device/verbs setup."""
+    return message.startswith(_UNUSABLE_HCA_ERROR_PREFIXES) or (
+        message.startswith("RoCE proxy setup failed: HCA ")
+        and " granted max_inline_data=" in message
+    )
+
+
+def _open_test_ring_proxy(proxy_cls, *, candidates, layout, region_ptr):
+    """Open the first discovered HCA that supports live RDMA ring verbs setup.
+
+    Returns ``(proxy, None)`` on success, or ``(None, last_error_message)`` when
+    every candidate fails host RDMA device/verbs setup. Takes ``region_ptr``
+    rather than the ctypes buffer view so exception tracebacks never retain an
+    exported mmap pointer across ``finally`` cleanup.
+    """
+    last_err: str | None = None
+    for hca_name, gid_index in candidates:
+        try:
+            proxy = proxy_cls(
+                world_size=2,
+                rank=0,
+                hca_names=(hca_name,),
+                gid_index=gid_index,
+                region_ptr=region_ptr,
+                region_bytes=layout.total_bytes,
+                slot_bytes=4096,
+                ring=True,
+            )
+            return proxy, None
+        except RuntimeError as exc:
+            message = str(exc)
+            if _is_unusable_hca_error(message):
+                last_err = message
+                continue
+            raise
+    return None, last_err
+
+
 def test_ring_blob_handshake_rejects_window_and_size_mismatch():
-    """Ring connect rejects mismatched RING_WINDOW or ring region sizes while keeping ABI 14."""
+    """Ring connect rejects mismatched RING_WINDOW or ring region sizes while keeping ABI 15."""
     import ctypes
     import mmap
     import struct
-    from pathlib import Path
 
     from b12x.comm.roce._proxy import ABI_VERSION, BLOB_STRUCT_ERR, Layout, Proxy, load
 
@@ -595,38 +819,27 @@ def test_ring_blob_handshake_rejects_window_and_size_mismatch():
     except RuntimeError as exc:  # no C compiler or libibverbs headers
         pytest.skip(str(exc))
 
-    assert lib.roce_abi_version() == ABI_VERSION == 14
+    assert lib.roce_abi_version() == ABI_VERSION == 15
     blob_bytes = int(lib.roce_blob_bytes())
     assert blob_bytes == 1176
 
-    ib_root = Path("/sys/class/infiniband")
-    active_hca = None
-    if ib_root.is_dir():
-        for dev in sorted(ib_root.iterdir()):
-            state = dev / "ports" / "1" / "state"
-            try:
-                if "ACTIVE" in state.read_text():
-                    active_hca = dev.name
-                    break
-            except OSError:
-                continue
-    if active_hca is None:
-        return
+    from b12x.comm.roce.roce_oneshot import _discover_hcas_with_gids
+
+    candidates = _discover_hcas_with_gids()
+    if not candidates:
+        pytest.skip("no active port-1 RoCE HCA with a usable GID")
 
     layout = Layout(2, 4096)
     memory = mmap.mmap(-1, layout.total_bytes)
     buf = (ctypes.c_char * layout.total_bytes).from_buffer(memory)
-    proxy = Proxy(
-        world_size=2,
-        rank=0,
-        hca_names=(active_hca,),
-        gid_index=0,
-        region_ptr=ctypes.addressof(buf),
-        region_bytes=layout.total_bytes,
-        slot_bytes=4096,
-        ring=True,
-    )
+    region_ptr = ctypes.addressof(buf)
+    proxy = None
     try:
+        proxy, last_err = _open_test_ring_proxy(
+            Proxy, candidates=candidates, layout=layout, region_ptr=region_ptr
+        )
+        if proxy is None:
+            pytest.skip(f"no candidate HCA supports live ring verbs setup: {last_err}")
         local = proxy.local_blob()
         assert len(local) == blob_bytes
         ring_window, ring_bytes = struct.unpack_from("<IQ", local, blob_bytes - 12)
@@ -644,6 +857,328 @@ def test_ring_blob_handshake_rejects_window_and_size_mismatch():
         with pytest.raises(RuntimeError, match="uses ring window 16"):
             proxy.connect([local, bad_bytes], [[], [(0, 0)]])
     finally:
-        proxy.close()
+        if proxy is not None:
+            proxy.close()
         del buf
         memory.close()
+
+
+def test_discover_roce_hcas_skips_unusable_vf_and_selects_rocev2_gid(
+    tmp_path, monkeypatch
+):
+    """Production sysfs discovery skips unusable VFs, selects RoCE v2 GIDs, and ring-proxy probe filters verbs errors."""
+    import ctypes
+
+    from b12x.comm.roce import _proxy, roce_oneshot
+
+    def add_device(name, state, gids=None, types=None):
+        port = tmp_path / name / "ports" / "1"
+        port.mkdir(parents=True)
+        (port / "state").write_text(state, encoding="utf-8")
+        if gids is not None:
+            gids_dir = port / "gids"
+            gids_dir.mkdir()
+            for idx, value in gids.items():
+                (gids_dir / str(idx)).write_text(f"{value}\n", encoding="utf-8")
+        if types is not None:
+            types_dir = port / "gid_attrs" / "types"
+            types_dir.mkdir(parents=True)
+            for idx, value in types.items():
+                (types_dir / str(idx)).write_text(f"{value}\n", encoding="utf-8")
+
+    # Azure MANA / accelerated-networking VF: port 1 ACTIVE, empty GID table.
+    add_device("mana_0", "4: ACTIVE\n")
+    # Non-ACTIVE states (including substring match ACTIVE_DEFER) must be ignored.
+    add_device(
+        "mlx5_defer",
+        "5: ACTIVE_DEFER\n",
+        gids={3: "0000:0000:0000:0000:0000:ffff:c0a8:0101"},
+        types={3: "RoCE v2"},
+    )
+    add_device(
+        "mlx5_down",
+        "1: DOWN\n",
+        gids={3: "0000:0000:0000:0000:0000:ffff:c0a8:0102"},
+        types={3: "RoCE v2"},
+    )
+    # Active device with only zeroed GID entries must be skipped.
+    add_device(
+        "mlx5_zero",
+        "4: ACTIVE\n",
+        gids={
+            0: "0000:0000:0000:0000:0000:0000:0000:0000",
+            3: "0000:0000:0000:0000:0000:0000:0000:0000",
+        },
+        types={0: "RoCE v2", 3: "RoCE v2"},
+    )
+    # Active device with only a link-local GID at index 0 (no IPv4 RoCE v2, no GID 3).
+    add_device(
+        "mlx5_ll_only",
+        "4: ACTIVE\n",
+        gids={0: "fe80:0000:0000:0000:6efe:54ff:fedb:7208"},
+        types={0: "RoCE v2"},
+    )
+    assert roce_oneshot._discover_hcas_with_gids(root=tmp_path) == ()
+
+    # Real RoCE v2 HCAs: select non-zero IPv4-mapped RoCE v2 index (preferring 3).
+    add_device(
+        "roce_idx2",
+        "4: ACTIVE\n",
+        gids={
+            0: "fe80:0000:0000:0000:6efe:54ff:fedb:7208",
+            2: "0000:0000:0000:0000:0000:ffff:c0a8:2a91",
+        },
+        types={0: "RoCE v2", 2: "RoCE v2"},
+    )
+    add_device(
+        "roce_idx3",
+        "4: ACTIVE\n",
+        gids={
+            1: "0000:0000:0000:0000:0000:ffff:c0a8:2a01",
+            3: "0000:0000:0000:0000:0000:ffff:c0a8:2a03",
+        },
+        types={1: "RoCE v2", 3: "RoCE v2"},
+    )
+    assert roce_oneshot._discover_hcas_with_gids(root=tmp_path) == (
+        ("roce_idx2", 2),
+        ("roce_idx3", 3),
+    )
+
+    # Fallback when no RoCE v2 IPv4 GID exists: populated non-zero GID at preferred index 3.
+    fallback_root = tmp_path / "fallback"
+    port = fallback_root / "mlx5_ipv6" / "ports" / "1"
+    (port / "gids").mkdir(parents=True)
+    (port / "state").write_text("4: ACTIVE\n", encoding="utf-8")
+    (port / "gids" / "3").write_text(
+        "fdc7:a883:95cf:41ca:0015:9ce1:b1d9:667a\n", encoding="utf-8"
+    )
+    assert roce_oneshot._discover_hcas_with_gids(root=fallback_root) == (
+        ("mlx5_ipv6", 3),
+    )
+
+    # _open_test_ring_proxy skips HCAs failing host RDMA verbs/capability setup and preserves real bugs.
+    layout = type("_Layout", (), {"total_bytes": 4096})()
+    buf = (ctypes.c_char * 4096)()
+    region_ptr = ctypes.addressof(buf)
+    attempted = []
+    sentinel = object()
+    skippable_errors = {
+        ("mana_0",): "RoCE proxy setup failed: ibv_query_gid: Invalid argument",
+        ("no_uverbs",): (
+            "RoCE proxy setup failed: ibv_get_device_list: No such file or directory"
+        ),
+        ("tiny_inline",): (
+            "RoCE proxy setup failed: HCA 0 granted max_inline_data=0, need at least 8 bytes"
+        ),
+    }
+
+    def fake_proxy(**kwargs):
+        attempted.append((kwargs["hca_names"], kwargs["gid_index"]))
+        if kwargs["hca_names"] in skippable_errors:
+            raise RuntimeError(skippable_errors[kwargs["hca_names"]])
+        return sentinel
+
+    proxy, last_err = _open_test_ring_proxy(
+        fake_proxy,
+        candidates=(
+            ("mana_0", 3),
+            ("no_uverbs", 3),
+            ("tiny_inline", 3),
+            ("roce_idx2", 2),
+        ),
+        layout=layout,
+        region_ptr=region_ptr,
+    )
+    assert proxy is sentinel
+    assert last_err is None
+    assert attempted == [
+        (("mana_0",), 3),
+        (("no_uverbs",), 3),
+        (("tiny_inline",), 3),
+        (("roce_idx2",), 2),
+    ]
+
+    def always_unusable(**_kwargs):
+        raise RuntimeError(
+            "RoCE proxy setup failed: ibv_create_qp: Operation not supported"
+        )
+
+    proxy, last_err = _open_test_ring_proxy(
+        always_unusable,
+        candidates=(("mana_0", 3),),
+        layout=layout,
+        region_ptr=region_ptr,
+    )
+    assert proxy is None
+    assert last_err == "RoCE proxy setup failed: ibv_create_qp: Operation not supported"
+
+    def geometry_bug(**_kwargs):
+        raise RuntimeError("RoCE proxy setup failed: invalid roce runtime geometry")
+
+    with pytest.raises(RuntimeError, match="invalid roce runtime geometry"):
+        _open_test_ring_proxy(
+            geometry_bug,
+            candidates=(("roce_idx2", 2),),
+            layout=layout,
+            region_ptr=region_ptr,
+        )
+
+    def host_oom(**_kwargs):
+        raise RuntimeError(
+            "RoCE ring setup failed: ring mailbox allocation: Cannot allocate memory"
+        )
+
+    with pytest.raises(RuntimeError, match="ring mailbox allocation"):
+        _open_test_ring_proxy(
+            host_oom,
+            candidates=(("roce_idx2", 2),),
+            layout=layout,
+            region_ptr=region_ptr,
+        )
+
+    # Verify the live handshake test skips explicitly when no HCA is usable and
+    # propagates real setup errors without BufferError during mmap teardown.
+    try:
+        _proxy.load()
+    except RuntimeError:
+        return
+
+    monkeypatch.setattr(roce_oneshot, "_discover_hcas_with_gids", lambda: ())
+    with pytest.raises(pytest.skip.Exception, match="no active port-1 RoCE HCA"):
+        test_ring_blob_handshake_rejects_window_and_size_mismatch()
+
+    monkeypatch.setattr(
+        roce_oneshot, "_discover_hcas_with_gids", lambda: (("tiny_inline", 3),)
+    )
+    monkeypatch.setattr(
+        _proxy,
+        "Proxy",
+        lambda **_kwargs: (_ for _ in ()).throw(
+            RuntimeError(
+                "RoCE proxy setup failed: HCA 0 granted max_inline_data=0, need at least 8 bytes"
+            )
+        ),
+    )
+    with pytest.raises(
+        pytest.skip.Exception,
+        match="no candidate HCA supports live ring verbs setup.*max_inline_data=0",
+    ):
+        test_ring_blob_handshake_rejects_window_and_size_mismatch()
+
+    monkeypatch.setattr(_proxy, "Proxy", geometry_bug)
+    with pytest.raises(RuntimeError, match="invalid roce runtime geometry"):
+        test_ring_blob_handshake_rejects_window_and_size_mismatch()
+
+
+def test_ring_blob_handshake_c_validation_without_hca(tmp_path):
+    """C-level roce_local_blob and roce_connect reject mismatched ring geometry without a live HCA."""
+    import subprocess
+    from pathlib import Path
+
+    from b12x.comm.roce import _proxy
+
+    try:
+        compiler = _proxy._compiler()
+    except RuntimeError as exc:
+        pytest.skip(str(exc))
+    proxy_src = Path(_proxy.__file__).with_name("_roce_proxy.c")
+    harness = tmp_path / "check_ring_blob_handshake.c"
+    binary = tmp_path / "check_ring_blob_handshake"
+    harness.write_text(
+        r"""
+#include ROCE_PROXY_SOURCE
+#include <assert.h>
+#include <stdio.h>
+#include <string.h>
+
+int main(void) {
+  uint8_t region[4096] = {0};
+  uint8_t ring_buf[4096] = {0};
+  struct ibv_mr region_mr = {0};
+  struct ibv_mr ring_mr = {0};
+  struct ibv_qp peer_qp = {0};
+  region_mr.rkey = 0x1111u;
+  ring_mr.rkey = 0x2222u;
+  peer_qp.qp_num = 0x3333u;
+
+  roce_ctx_t ctx = {0};
+  ctx.world = 2;
+  ctx.rank = 0;
+  ctx.n_hca = 1;
+  ctx.n_lane = 1;
+  ctx.region = region;
+  ctx.ring = ring_buf;
+  ctx.hca[0].mr = &region_mr;
+  ctx.hca[0].lid = 7;
+  ctx.hca[0].mtu = IBV_MTU_4096;
+  ctx.hca[0].qp[1][0] = &peer_qp;
+  ctx.ring_mr[0] = &ring_mr;
+
+  roce_blob_t local;
+  assert(roce_local_blob(&ctx, &local, sizeof(local)) == 0);
+  assert(local.ring_addr == (uint64_t)(uintptr_t)ring_buf);
+  assert(local.ring_window == (uint32_t)RING_WINDOW);
+  assert(local.ring_bytes == (uint64_t)ring_bytes(2));
+
+  int32_t routes[4] = {0, 0, 0, 0};
+  roce_blob_t peers[2] = {local, local};
+
+  // Truncated blob buffer.
+  assert(roce_connect(&ctx, peers, sizeof(peers) - 8u, routes, 1) == -1);
+  assert(strstr(ctx.err, "peer blob buffer too small") != NULL);
+
+  // Mismatched ring enablement.
+  peers[1] = local;
+  peers[1].ring_addr = 0;
+  assert(roce_connect(&ctx, peers, sizeof(peers), routes, 1) == -1);
+  assert(strstr(ctx.err, "ranks disagree on experimental ring transport") != NULL);
+
+  // Mismatched ring window.
+  peers[1] = local;
+  assert(local.ring_window >= 2u);
+  peers[1].ring_window = local.ring_window / 2u;
+  assert(roce_connect(&ctx, peers, sizeof(peers), routes, 1) == -1);
+  char expected[256];
+  snprintf(expected, sizeof(expected), "uses ring window %u (%llu bytes)",
+           (unsigned)peers[1].ring_window, (unsigned long long)peers[1].ring_bytes);
+  assert(strstr(ctx.err, expected) != NULL);
+
+  // Mismatched ring region byte size.
+  peers[1] = local;
+  peers[1].ring_bytes = local.ring_bytes / 2u;
+  assert(roce_connect(&ctx, peers, sizeof(peers), routes, 1) == -1);
+  snprintf(expected, sizeof(expected),
+           "uses ring window %u (%llu bytes) where this rank uses %u (%llu bytes)",
+           (unsigned)peers[1].ring_window, (unsigned long long)peers[1].ring_bytes,
+           (unsigned)local.ring_window, (unsigned long long)local.ring_bytes);
+  assert(strstr(ctx.err, expected) != NULL);
+
+  printf("OK\n");
+  return 0;
+}
+""",
+        encoding="utf-8",
+    )
+    proc = subprocess.run(
+        [
+            compiler,
+            "-std=gnu11",
+            "-O2",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-pthread",
+            f'-DROCE_PROXY_SOURCE="{proxy_src}"',
+            str(harness),
+            "-libverbs",
+            "-o",
+            str(binary),
+        ],
+        capture_output=True,
+        text=True,
+    )
+    if proc.returncode != 0 and "infiniband/verbs.h" in proc.stderr:
+        pytest.skip("libibverbs headers not available")
+    assert proc.returncode == 0, proc.stderr
+    run = subprocess.run([str(binary)], check=True, capture_output=True, text=True)
+    assert run.stdout.strip() == "OK"

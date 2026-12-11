@@ -208,20 +208,20 @@ def main():
         proxy.set_relay(relay)
     group.exchange("connected")
     proxy.start()
-    ctrl = (ctypes.c_uint32 * 1024).from_address(address + layout.ctrl_off)
+    ctrl = (ctypes.c_uint32 * (8192 // 4)).from_address(address + layout.ctrl_off)
     # libatomic provides system acquire/release accesses on ARM as well as x86.
     atomics = ctypes.CDLL("libatomic.so.1")
-    atomics.__atomic_load_4.argtypes = [ctypes.c_void_p, ctypes.c_int]
-    atomics.__atomic_load_4.restype = ctypes.c_uint32
-    atomics.__atomic_store_4.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_int]
+    atomics.__atomic_load_8.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    atomics.__atomic_load_8.restype = ctypes.c_uint64
+    atomics.__atomic_store_8.argtypes = [ctypes.c_void_p, ctypes.c_uint64, ctypes.c_int]
 
     def put(offset, value):
-        atomics.__atomic_store_4(address + offset, value, 3)
+        atomics.__atomic_store_8(address + offset, value, 3)
 
     def wait(offset, value):
         until = time.monotonic() + 20
-        while (seen := atomics.__atomic_load_4(address + offset, 2)) != value:
-            if seen != 0 and ((seen - value) & 0xFFFFFFFF) < 0x80000000:
+        while (seen := atomics.__atomic_load_8(address + offset, 2)) != value:
+            if seen != 0 and ((seen - value) & 0xFFFFFFFFFFFFFFFF) < 0x8000000000000000:
                 # A later op's write replaced this one's before it was read.
                 raise RuntimeError(
                     f"rank {args.rank}: offset {offset} expected {value}, overrun by {seen}"
@@ -266,7 +266,7 @@ def main():
                 size = (32, 32768, 131072, 1 << 20)[((seq - 1) // 3) % 4]
                 start = layout.send_off + slot * (1 << 20)
                 memory[start : start + size] = bytes([pattern]) * size
-                ctrl[4 + slot], ctrl[8 + slot] = size, 0
+                ctrl[4 + slot], ctrl[6 + slot] = size, 0
                 put(layout.ctrl_off, seq)
                 for src in range(world):
                     if src == args.rank:
@@ -291,10 +291,10 @@ def main():
                 ) // chunk_bytes
                 start = layout.pipe_send_off
                 memory[start : start + size] = bytes([pattern]) * size
-                ctrl[4 + slot], ctrl[8 + slot] = size, 1
-                ctrl[10 + slot], ctrl[12 + slot] = chunk_bytes // 16, chunks
+                ctrl[4 + slot], ctrl[6 + slot] = size, 1
+                ctrl[8 + slot], ctrl[10 + slot] = chunk_bytes // 16, chunks
                 for chunk in range(chunks):
-                    put(layout.ctrl_off + 4 * (64 + chunk), seq)
+                    put(layout.ctrl_off + 0x0100 + 8 * chunk, seq)
                 put(layout.ctrl_off, seq)
                 first = args.rank * total_packs // world * 16
                 end = (args.rank + 1) * total_packs // world * 16
@@ -321,7 +321,7 @@ def main():
                         )
                     start = layout.pipe_send_off + first + chunk * chunk_bytes
                     memory[start : start + length] = bytes([reduced]) * length
-                    put(layout.ctrl_off + 4 * (128 + chunk), seq)
+                    put(layout.ctrl_off + 0x0300 + 8 * chunk, seq)
                 lag()
                 for src in range(world):
                     if src == args.rank:
@@ -339,17 +339,17 @@ def main():
                             )
                     start = layout.pipe_recv_off + (src * 2 + 1) * layout.shard_cap
                     assert memory[start : start + length] == bytes([reduced]) * length
-                wait(layout.ctrl_off + 4 * 48, seq)
+                wait(layout.ctrl_off + 0x0080, seq)
             elif mode == 3:
                 # Reduce-scatter: every peer's rows of our shard arrive in phase 0.
                 size = (2 << 20, (1 << 20) + 48)[((seq - 1) // 5) % 2]
                 total_packs, chunk_bytes, chunks = pipe_geometry(size)
                 start = layout.pipe_send_off
                 memory[start : start + size] = bytes([pattern]) * size
-                ctrl[4 + slot], ctrl[8 + slot] = size, 3
-                ctrl[10 + slot], ctrl[12 + slot] = chunk_bytes // 16, chunks
+                ctrl[4 + slot], ctrl[6 + slot] = size, 3
+                ctrl[8 + slot], ctrl[10 + slot] = chunk_bytes // 16, chunks
                 for chunk in range(chunks):
-                    put(layout.ctrl_off + 4 * (64 + chunk), seq)
+                    put(layout.ctrl_off + 0x0100 + 8 * chunk, seq)
                 put(layout.ctrl_off, seq)
                 lag()
                 first = args.rank * total_packs // world * 16
@@ -376,7 +376,7 @@ def main():
                         ), (
                             f"rank {args.rank} reduce-scatter {seq} from {src} chunk {chunk}"
                         )
-                wait(layout.ctrl_off + 4 * 48, seq)
+                wait(layout.ctrl_off + 0x0080, seq)
             elif mode == 4:
                 # Shard gather: every peer's shard arrives in phase 1.
                 size = (2 << 20, (1 << 20) + 48)[((seq - 1) // 5) % 2]
@@ -385,10 +385,10 @@ def main():
                 own = shard_bytes(args.rank, total_packs)
                 start = layout.pipe_send_off + first
                 memory[start : start + own] = bytes([(pattern + 101) % 256]) * own
-                ctrl[4 + slot], ctrl[8 + slot] = size, 4
-                ctrl[10 + slot], ctrl[12 + slot] = chunk_bytes // 16, chunks
+                ctrl[4 + slot], ctrl[6 + slot] = size, 4
+                ctrl[8 + slot], ctrl[10 + slot] = chunk_bytes // 16, chunks
                 for chunk in range(chunks):
-                    put(layout.ctrl_off + 4 * (128 + chunk), seq)
+                    put(layout.ctrl_off + 0x0300 + 8 * chunk, seq)
                 put(layout.ctrl_off, seq)
                 lag()
                 for src in range(world):
@@ -408,7 +408,7 @@ def main():
                         memory[start : start + length]
                         == bytes([(seq + 17 * src + 101) % 256]) * length
                     ), f"rank {args.rank} shard gather {seq} from {src}"
-                wait(layout.ctrl_off + 4 * 48, seq)
+                wait(layout.ctrl_off + 0x0080, seq)
             else:
                 sizes = tuple((0, 16, 131088, 1 << 20)[r % 4] for r in range(world))
                 sizes = sizes[seq % world :] + sizes[: seq % world]
@@ -420,10 +420,10 @@ def main():
                     + (slot * world + args.rank) * layout.varlen_bytes
                 )
                 memory[start : start + size] = bytes([pattern]) * size
-                ctrl[4 + slot], ctrl[8 + slot] = size, 2
-                ctrl[10 + slot], ctrl[12 + slot] = chunk_bytes // 16, chunks
+                ctrl[4 + slot], ctrl[6 + slot] = size, 2
+                ctrl[8 + slot], ctrl[10 + slot] = chunk_bytes // 16, chunks
                 for chunk in range(chunks):
-                    put(layout.ctrl_off + 4 * (256 + chunk), seq)
+                    put(layout.ctrl_off + 0x0500 + 8 * chunk, seq)
                 put(layout.ctrl_off, seq)
                 for src, length in enumerate(sizes):
                     if src == args.rank:
