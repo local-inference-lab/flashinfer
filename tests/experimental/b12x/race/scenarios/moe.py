@@ -6,21 +6,20 @@ and replays ``fused_moe.run`` into a NaN-poisoned output. The kernels under
 test synchronize CTAs through software grid barriers, so each family checks
 that the prepared binding really selected the implementation it targets and
 that an eager run writes finite, nonzero output (a scenario whose output were
-all NaN would replay "bit-exactly" and prove nothing).
+all NaN would replay identically and prove nothing). All use the serving
+defaults; route packing and atomic reductions may reorder arithmetic between
+replays, which ``ReplayCheck`` tolerates.
 
 - ``moe_w4a16``: the W4A16 fused kernel. M >= 9 (and smaller M with enough
   route reuse) runs the route-packed cooperative body (FC1, activation and FC2
   phases separated by ``_grid_barrier`` over ``sms * blocks_per_sm`` resident
   CTAs, ordered split-K turns) followed by a fixed-order top-k sum; other
-  M <= 8 runs the same fused kernel on direct (unpacked) top-k routes. Cases
-  keep at most ~32 routes per expert, since larger packs are not reproducible
-  even on a quiet GPU (see ``_fuzz_moe_w4a16``).
+  M <= 8 runs the same fused kernel on direct (unpacked) top-k routes.
 - ``moe_dynamic``: the persistent cooperative dynamic kernel (NVFP4, W4A8 or
   W8A8 weights) with its atomic task queue and ``_resident_grid_barrier``,
-  always with ``deterministic_output=True`` (one row per routed pair, then a
-  fixed-order top-k sum). The default reduction, a BF16 atomic scatter of one
-  FC2 partial per intermediate slice, differs between quiet replays even at
-  top-k 1, so it cannot be checked bit-exactly.
+  using the default BF16 atomic-scatter output; a case with
+  ``"deterministic": True`` uses the per-pair rows and fixed-order top-k sum
+  instead.
 - ``moe_micro``: the cooperative decode micro kernel (M <= 8 tokens, fewer
   than 64 routed rows). M = 1 hands FC1 to FC2 through the per-token
   ``_token_publish_fc1_ready``/``_token_wait_fc1_ready`` pair, whose arrival
@@ -34,7 +33,7 @@ import random
 
 import torch
 
-from ._base import Scenario, _generator
+from ._base import Scenario, _frozen_session, _generator
 
 
 def _routes(gen, m, num_experts, top_k, device):
@@ -153,7 +152,7 @@ def _fused_moe(device, case, *, mode, implementation, deterministic) -> Scenario
     """Prepare and freeze one exact-M ``fused_moe`` execution (the flow of
     ``b12x.testing.reference.helpers.make_tp_moe_fp4_binding``, kept open)."""
     from b12x.moe import fused_moe
-    from b12x.preparation import FrozenMapping, PreparationSession, PreparedCall
+    from b12x.preparation import FrozenMapping, PreparedCall
     from b12x.preparation.types import require_prepared
 
     m, top_k = case["m"], case["top_k"]
@@ -199,11 +198,7 @@ def _fused_moe(device, case, *, mode, implementation, deterministic) -> Scenario
     request = declaration.request(
         name=f"race.moe_{implementation}", prepare_call=prepare_call
     )
-    session = PreparationSession(device=device, autotune=False, compile_workers=2)
-    session.__enter__()
-    try:
-        session.prepare((request,))
-        session.freeze()
+    with _frozen_session(device, request) as (session, release):
         scratch = scratch_for(require_prepared(request.plan, "moe.decode"))
         binding = fused_moe.bind(request.plan, scratch=scratch, **tensors)
         selected = getattr(binding, "implementation", None)
@@ -220,31 +215,28 @@ def _fused_moe(device, case, *, mode, implementation, deterministic) -> Scenario
         torch.cuda.synchronize(device)
         if not bool(torch.isfinite(output).all()) or not bool(output.ne(0).any()):
             raise ValueError(f"case {case}: eager output is not finite and nonzero")
-    except BaseException:
-        session.__exit__(None, None, None)
-        raise
 
-    return Scenario(
-        forward=forward,
-        outputs={"out": output},
-        reset=lambda: output.fill_(float("nan")),
-        close=lambda: session.__exit__(None, None, None),
-        keepalive=[
-            session,
-            request,
-            binding,
-            scratch,
-            experts,
-            a,
-            topk_ids,
-            topk_weights,
-        ],
-        description=(
-            f"fused MoE {implementation} {mode} M={m} E={case['experts']} top_k={top_k} "
-            f"{case['hidden']}->{case['intermediate']}"
-            + (", deterministic output" if deterministic else "")
-        ),
-    )
+        return Scenario(
+            forward=forward,
+            outputs={"out": output},
+            reset=lambda: output.fill_(float("nan")),
+            close=release(),
+            keepalive=[
+                session,
+                request,
+                binding,
+                scratch,
+                experts,
+                a,
+                topk_ids,
+                topk_weights,
+            ],
+            description=(
+                f"fused MoE {implementation} {mode} M={m} E={case['experts']} top_k={top_k} "
+                f"{case['hidden']}->{case['intermediate']}"
+                + (", deterministic output" if deterministic else "")
+            ),
+        )
 
 
 def moe_w4a16(device, case) -> Scenario:
@@ -255,14 +247,13 @@ def moe_w4a16(device, case) -> Scenario:
 
 
 def moe_dynamic(device, case) -> Scenario:
-    """Persistent dynamic kernel (``mode`` nvfp4, w4a8_nvfp4 or w8a8_mx) with
-    the fixed-order deterministic output reduction."""
+    """Persistent dynamic kernel (``mode`` nvfp4, w4a8_nvfp4 or w8a8_mx)."""
     return _fused_moe(
         device,
         case,
         mode=case.get("mode", "nvfp4"),
         implementation="dynamic",
-        deterministic=True,
+        deterministic=case.get("deterministic", False),
     )
 
 
@@ -293,6 +284,7 @@ _E32 = {"experts": 32, "hidden": 2048, "intermediate": 512, "top_k": 4}
 
 CASES = {
     "moe_w4a16": [
+        {**_E32, "m": 1024},  # experts span several 64-row route blocks
         {**_GLM16, "m": 9},
         {**_GLM16, "m": 64},
         {**_E64, "m": 33},
@@ -302,8 +294,18 @@ CASES = {
         {**_E64, "m": 4},  # direct top-k routes
     ],
     "moe_dynamic": [
+        # NVFP4 at M16/M32 dynamic tiles (the first three) depends on the
+        # producer's proxy fence before each TMA stage refill
+        # (local-inference-lab/flashinfer#24); without it, 3-12% of contended
+        # replays on GB10 are corrupted.
         {**_E64, "m": 64, "mode": "nvfp4"},
         {**_E64, "m": 256, "mode": "nvfp4"},
+        {
+            **_E64,
+            "m": 64,
+            "mode": "nvfp4",
+            "deterministic": True,
+        },
         {**_E32, "m": 512, "mode": "nvfp4"},
         {**_E64, "m": 64, "mode": "w4a8_nvfp4"},
         {**_QWEN, "m": 64, "mode": "w8a8_mx"},
@@ -332,14 +334,7 @@ def _fuzz_geometry(rng: random.Random) -> dict:
 
 def _fuzz_moe_w4a16(rng: random.Random) -> dict:
     case = _fuzz_geometry(rng)
-    # At about 64 or more routes per expert (an expert spanning several 64-row
-    # route blocks) quiet replays already differ in a few bytes: the multi-CTA
-    # relaxed-atomic route sort packs routes in a different order each replay
-    # and the result depends on that order. Stay at or below 32 per expert.
-    limit = 32 * case["experts"] // case["top_k"]
-    case["m"] = rng.choice(
-        [m for m in (9, 12, 17, 32, 48, 96, 160, 256) if m <= limit] or [9]
-    )
+    case["m"] = rng.choice((9, 12, 17, 32, 48, 96, 160, 256, 384, 512))
     return case
 
 
@@ -372,15 +367,16 @@ FUZZ = {
 }
 
 
-# local-inference-lab/flashinfer#18: the W4A16 grid barrier's relaxed arrival
-# atomic let other CTAs pass before this CTA's FC1/activation stores were visible.
+# The W4A16 grid barrier's arrival atomic is relaxed; without the release fence
+# before it (local-inference-lab/flashinfer#18), other CTAs can pass the barrier
+# before this CTA's FC1/activation stores are visible.
 _W4A16_BARRIER_FENCE = (
     "            # The arrival atomic is relaxed: release this CTA's global writes, which\n"
     "            # sync_threads made visible to thread 0, before other CTAs can pass.\n"
     "            threadfence()\n"
 )
 _W4A16_MUTATION = {
-    "module": "b12x.moe._shared.kernels.w4a16.kernel",
+    "module": "b12x.moe._shared.kernels.w4a16.kernel.fused",
     "replace": [(_W4A16_BARRIER_FENCE, "")],
     "family": "moe_w4a16",
     "cases": [
