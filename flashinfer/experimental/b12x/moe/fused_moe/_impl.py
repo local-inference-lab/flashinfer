@@ -9265,6 +9265,7 @@ def _validate_workspace(
     workspace: object,
     *,
     plan: TPMoEPlan,
+    output_layout: str = "token",
 ) -> None:
     def _canonical_device(device: torch.device) -> torch.device:
         device = torch.device(device)
@@ -9410,7 +9411,7 @@ def _validate_workspace(
     if (
         isinstance(workspace, TPDynamicWorkspace)
         and plan.deterministic_output
-        and plan.output_layout != "routes"
+        and output_layout != "routes"
         and workspace.route_output.numel() < plan.routed_rows * plan.k
     ):
         raise ValueError(
@@ -9707,10 +9708,11 @@ def _resolve_workspace(
     weight_layout: str = "packed",
     scale_format: str = "e4m3_k16",
     collect_activation_amax: bool = False,
+    output_layout: str = "token",
 ) -> object:
     scale_format = _normalize_w4a16_scale_format(scale_format)
     if isinstance(workspace, (TPMoEWorkspace, TPW4A16Workspace)):
-        _validate_workspace(workspace, plan=plan)
+        _validate_workspace(workspace, plan=plan, output_layout=output_layout)
         if isinstance(workspace, TPDynamicWorkspace):
             _refresh_dynamic_workspace_scales(
                 workspace,
@@ -9835,7 +9837,7 @@ def _resolve_workspace(
         or (
             isinstance(resolved, TPDynamicWorkspace)
             and plan.deterministic_output
-            and plan.output_layout != "routes"
+            and output_layout != "routes"
             and resolved.route_output.numel() < plan.routed_rows * plan.k
         )
     )
@@ -16870,6 +16872,7 @@ def b12x_moe_fp4(*, binding: TPMoEFP4Binding) -> torch.Tensor:
         a1_gscale=a1_gscale,
         a2_gscale=a2_gscale,
         input_scales_static=effective_input_scales_static,
+        output_layout=binding.output_layout,
     )
 
     # CUDA graph capture may run on a non-default stream, so the launch stream
