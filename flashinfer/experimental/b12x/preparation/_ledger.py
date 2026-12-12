@@ -23,7 +23,12 @@ from collections import defaultdict
 from dataclasses import replace
 
 from ._efficiency import AutotuneEffort
-from ._measurement import ELIMINATION_MARGIN, ROUND_BUDGET_US, SURVIVOR_ROUNDS
+from ._measurement import (
+    ELIMINATION_MARGIN,
+    ROUND_BUDGET_US,
+    SURVIVOR_ROUNDS,
+    effective_collective_rounds,
+)
 from .tuning import _identity
 
 logger = logging.getLogger("b12x.preparation")
@@ -245,7 +250,11 @@ class RaceLedger:
             "dependencies": list(request.dependencies),
             "effort": space.autotune_effort.value,
             "protocol": {
-                "rounds": session.rounds,
+                "rounds": (
+                    effective_collective_rounds(session.rounds)
+                    if self.kind == "collective"
+                    else session.rounds
+                ),
                 "samples": session.samples,
                 "race_batch": session.race_batch,
                 "cache_policy": session.cache_policy,
@@ -253,6 +262,14 @@ class RaceLedger:
                 "elimination_margin": ELIMINATION_MARGIN,
                 "survivor_rounds": SURVIVOR_ROUNDS,
                 "round_budget_us": ROUND_BUDGET_US,
+                **(
+                    {"staged_collective_search": True}
+                    if self.kind == "collective"
+                    and getattr(session, "staged_collective_search", False)
+                    and plan.component_id == "comm.pcie"
+                    and space.autotune_effort is AutotuneEffort.DEFAULT
+                    else {}
+                ),
             },
             "shard": {
                 "index": self.shard_index,

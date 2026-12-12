@@ -679,22 +679,36 @@ def reclaim_device_memory(keep, *, stack_limit):
     MiB allocated. With `stack_limit`, the limit before the preparation, the
     stack is reset and set to the larger of that limit and the retained
     kernels' largest local size: the state a preparation that launches only
-    the retained programs reaches. `stack_limit` is None on a host device,
-    where only the collection runs.
+    the retained programs reaches. When the driver's stack limit has not grown
+    above `stack_limit`, skip kernel attribute scans and the synchronous
+    `cudaDeviceSetLimit` reset. `stack_limit` is None on a host device, where
+    only the collection runs.
     """
     gc.collect()
     if stack_limit is None:
         return
     from cuda.bindings import runtime
 
-    keep = frozenset(keep) | retained_program_keys()
-    limit = stack_limit
-    for program in keep:
-        executable = _RESIDENT_PROGRAMS.get(program)
-        if executable is not None:
-            limit = max(limit, _local_memory_bytes(executable))
-    for value in (0, limit):
-        _check(runtime.cudaDeviceSetLimit(runtime.cudaLimit.cudaLimitStackSize, value))
+    get_limit = getattr(runtime, "cudaDeviceGetLimit", None)
+    current_limit = (
+        int(_check(get_limit(runtime.cudaLimit.cudaLimitStackSize)))
+        if get_limit is not None
+        else None
+    )
+    if current_limit is None or current_limit > stack_limit:
+        keep = frozenset(keep) | retained_program_keys()
+        limit = stack_limit
+        for program in keep:
+            executable = _RESIDENT_PROGRAMS.get(program)
+            if executable is not None:
+                limit = max(limit, _local_memory_bytes(executable))
+        if current_limit is None or limit < current_limit:
+            for value in (0, limit):
+                _check(
+                    runtime.cudaDeviceSetLimit(
+                        runtime.cudaLimit.cudaLimitStackSize, value
+                    )
+                )
     import torch
 
     if torch.cuda.is_available() and torch.cuda.is_initialized():

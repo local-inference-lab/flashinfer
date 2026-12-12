@@ -15,6 +15,12 @@ from b12x.preparation import (
     Plan,
     TuningContract,
 )
+from b12x.preparation._collective import (
+    coarse_active_blocks,
+    select_collective_coarse_indices,
+    select_collective_polish_indices,
+    select_collective_refinement_indices,
+)
 from b12x.preparation._efficiency import capture_autotune_effort
 
 from ._tuning import (
