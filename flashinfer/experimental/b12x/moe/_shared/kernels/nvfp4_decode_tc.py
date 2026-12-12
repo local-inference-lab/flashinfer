@@ -8,8 +8,9 @@ Uses SM120 ``mma.sync.aligned.block_scale.m16n8k64.row.col.f32.e2m1.e2m1.f32.ue4
 with transposed operands (weights as A[16, 64] and grouped token activations as
 B[8, 64]) across a 4-kernel SM120 PDL chain:
 
-1. ``Nvfp4DecodeRouteGroupAndZero``: parallel SMEM route grouping into <=8-token
-   expert chunks (supporting up to 256 routed rows) and BF16 output zeroing.
+1. ``Nvfp4DecodeRouteGroupAndZero``: parallel SMEM route grouping into <=8- or
+   <=16-token expert chunks (``<= 8 * chunk_groups``, supporting up to 256
+   routed rows) and BF16 output zeroing.
 2. ``Nvfp4DecodeQuantA``: per-group FP4 E2M1 + UE4M3 activation quantization.
 3. ``Nvfp4DecodeTcFc1``: FC1 with fused SiLU, SwiGLUOAI (alpha/beta/limit),
    or ungated ReLU2 activation and inline 16-element NVFP4 intermediate
@@ -36,6 +37,7 @@ from cutlass._mlir.dialects import llvm
 from cutlass.cutlass_dsl import T, dsl_user_op
 
 from b12x._lib.compiler import KernelCompileSpec, compile as b12x_compile, run_compiled
+from b12x._lib.intrinsics.arch import get_sm_version
 from b12x._lib.intrinsics.atomics import scatter_add_bf16x2
 from b12x._lib.intrinsics.math import fabs_f32
 from b12x._lib.intrinsics.memory import (
@@ -485,9 +487,25 @@ def _select_fc1_warps(k: int) -> int:
     return 1
 
 
-def _select_nvfp4_decode_tc_chunk_groups(m: int) -> int:
-    """Select 8-token MMA sub-chunks per expert CTA (8 tokens for m<=8, 16 for m>=9)."""
-    return 1 if int(m) <= 8 else 2
+def _validate_nvfp4_decode_tc_chunk_groups(chunk_groups: object) -> int:
+    if isinstance(chunk_groups, bool) or not isinstance(chunk_groups, int):
+        raise ValueError(
+            f"NVFP4 decode TC chunk_groups must be integer 1 or 2, got {chunk_groups!r}"
+        )
+    if chunk_groups not in (1, 2):
+        raise ValueError(
+            f"NVFP4 decode TC chunk_groups must be 1 or 2, got {chunk_groups!r}"
+        )
+    return chunk_groups
+
+
+def _select_nvfp4_decode_tc_chunk_groups(
+    m: int, *, sm_version: int | None = None
+) -> int:
+    """Select 8-token MMA sub-chunks per expert CTA (2 on SM121 for m >= 9, else 1)."""
+    if sm_version == 121 and int(m) >= 9:
+        return 2
+    return 1
 
 
 def _normalize_nvfp4_decode_tc_activation_params(
@@ -616,6 +634,14 @@ def _align256(n: int) -> int:
 def nvfp4_decode_tc_scratch_layout(
     m: int, k: int, inter: int, top_k: int
 ) -> tuple[dict[str, tuple[int, int]], int]:
+    """Return 256B-aligned scratch sub-buffer ``(offset, nbytes)`` layout and total bytes.
+
+    Buffers are sized for the ``r_max = m * top_k`` worst case of 1-token groups.
+    When ``chunk_groups == 1``, group ``u`` indexes token slots at ``u * 8``.
+    When ``chunk_groups > 1``, ``u_count[u]`` packs ``(u_base << 16) | cnt`` and
+    ``u_tok``, ``u_wt``, ``a_fp4``/``a_sf``, and ``inter_fp4``/``inter_sf`` pack
+    active token rows densely starting at ``u_base`` (``sum(cnt) <= r_max``).
+    """
     r_max = int(m) * int(top_k)
     cursor = 0
     layout: dict[str, tuple[int, int]] = {}
@@ -656,14 +682,12 @@ class Nvfp4DecodeRouteGroupAndZero:
         use_pdl: bool = True,
     ):
         assert 0 < m * top_k <= NVFP4_DECODE_TC_MAX_ROUTED_ROWS
-        if chunk_groups not in (1, 2, 4):
-            raise ValueError(f"chunk_groups must be 1, 2, or 4, got {chunk_groups}")
+        self.chunk_groups = _validate_nvfp4_decode_tc_chunk_groups(chunk_groups)
         self.m = int(m)
         self.k = int(k)
         self.top_k = int(top_k)
         self.r_max = self.m * self.top_k
         self.num_experts = int(num_experts)
-        self.chunk_groups = int(chunk_groups)
         self.chunk_tokens = 8 * self.chunk_groups
         self.chunk_mask = self.chunk_tokens - 1
         self.use_slot_map = bool(use_slot_map)
@@ -905,12 +929,10 @@ class Nvfp4DecodeQuantA:
         fast_math: bool = False,
         use_pdl: bool = True,
     ):
-        if chunk_groups not in (1, 2, 4):
-            raise ValueError(f"chunk_groups must be 1, 2, or 4, got {chunk_groups}")
+        self.chunk_groups = _validate_nvfp4_decode_tc_chunk_groups(chunk_groups)
         self.k = int(k)
         self.k_blocks = self.k // 16
         self.r_max = int(r_max)
-        self.chunk_groups = int(chunk_groups)
         self.per_expert_a1 = bool(per_expert_a1)
         self.fast_math = bool(fast_math)
         self.use_pdl = bool(use_pdl)
@@ -1036,8 +1058,7 @@ class Nvfp4DecodeTcFc1:
         use_pdl: bool = True,
         csf_inline_scales: bool = False,
     ):
-        if chunk_groups not in (1, 2, 4):
-            raise ValueError(f"chunk_groups must be 1, 2, or 4, got {chunk_groups}")
+        self.chunk_groups = _validate_nvfp4_decode_tc_chunk_groups(chunk_groups)
         norm_act, norm_limit, norm_alpha, norm_beta = (
             _normalize_nvfp4_decode_tc_activation_params(
                 activation=activation,
@@ -1049,7 +1070,6 @@ class Nvfp4DecodeTcFc1:
         )
         self.k = int(k)
         self.inter = int(inter)
-        self.chunk_groups = int(chunk_groups)
         self.chunk_tokens = 8 * self.chunk_groups
         self.gt_smem_off = self.chunk_tokens * 16
         self.activation = norm_act
@@ -1691,11 +1711,9 @@ class Nvfp4DecodeTcFc2:
         use_pdl: bool = True,
         csf_inline_scales: bool = False,
     ):
-        if chunk_groups not in (1, 2, 4):
-            raise ValueError(f"chunk_groups must be 1, 2, or 4, got {chunk_groups}")
+        self.chunk_groups = _validate_nvfp4_decode_tc_chunk_groups(chunk_groups)
         self.k = int(k)
         self.inter = int(inter)
-        self.chunk_groups = int(chunk_groups)
         self.i64 = self.inter // 64
         self.full_v8_steps = self.i64 // 4
         self.tail_k64 = self.i64 % 4
@@ -2548,6 +2566,7 @@ def _restore_nvfp4_decode_tc_bundle(
     activation: str = "silu",
     swiglu_alpha: float | None = None,
     swiglu_beta: float | None = None,
+    chunk_groups: int | None = None,
 ) -> "_Nvfp4DecodeTcBundle":
     return _Nvfp4DecodeTcBundle(
         kernels,
@@ -2570,6 +2589,7 @@ def _restore_nvfp4_decode_tc_bundle(
         use_slot_map=use_slot_map,
         csf_inline_scales=csf_inline_scales,
         device_ordinal=device_ordinal,
+        chunk_groups=chunk_groups,
     )
 
 
@@ -2599,6 +2619,7 @@ class _Nvfp4DecodeTcBundle(tuple):
         use_slot_map: bool = False,
         csf_inline_scales: bool = False,
         device_ordinal: int | None = None,
+        chunk_groups: int | None = None,
     ):
         norm_act, norm_limit, norm_alpha, norm_beta = (
             _normalize_nvfp4_decode_tc_activation_params(
@@ -2608,6 +2629,11 @@ class _Nvfp4DecodeTcBundle(tuple):
                 swiglu_alpha=swiglu_alpha,
                 swiglu_beta=swiglu_beta,
             )
+        )
+        eff_cg = (
+            1
+            if chunk_groups is None
+            else _validate_nvfp4_decode_tc_chunk_groups(chunk_groups)
         )
         obj = super().__new__(cls, kernels)
         obj.max_m = int(max_m)
@@ -2629,6 +2655,7 @@ class _Nvfp4DecodeTcBundle(tuple):
         obj.use_slot_map = bool(use_slot_map)
         obj.csf_inline_scales = bool(csf_inline_scales)
         obj.device_ordinal = None if device_ordinal is None else int(device_ordinal)
+        obj.chunk_groups = eff_cg
         return obj
 
     def __reduce__(self):
@@ -2653,6 +2680,7 @@ class _Nvfp4DecodeTcBundle(tuple):
             self.activation,
             self.swiglu_alpha,
             self.swiglu_beta,
+            self.chunk_groups,
         )
 
 
@@ -2708,15 +2736,11 @@ def compile_nvfp4_decode_tc(
     device_ordinal: int | None = None,
     chunk_groups: int | None = None,
 ) -> _Nvfp4DecodeTcBundle:
-    eff_chunk_groups = (
-        _select_nvfp4_decode_tc_chunk_groups(m)
+    validated_cg = (
+        None
         if chunk_groups is None
-        else int(chunk_groups)
+        else _validate_nvfp4_decode_tc_chunk_groups(chunk_groups)
     )
-    if eff_chunk_groups not in (1, 2, 4):
-        raise ValueError(
-            f"NVFP4 decode TC chunk_groups must be 1, 2, or 4, got {chunk_groups!r}"
-        )
     norm_act, lim_key, norm_alpha, norm_beta = (
         _normalize_nvfp4_decode_tc_activation_params(
             activation=activation,
@@ -2746,7 +2770,13 @@ def compile_nvfp4_decode_tc(
     dev_idx = (
         torch.cuda.current_device() if device_ordinal is None else int(device_ordinal)
     )
-    use_pdl = sm120_consumer_pdl_enabled(torch.device("cuda", dev_idx), default=True)
+    cuda_dev = torch.device("cuda", dev_idx)
+    eff_chunk_groups = (
+        _select_nvfp4_decode_tc_chunk_groups(m, sm_version=get_sm_version(cuda_dev))
+        if validated_cg is None
+        else validated_cg
+    )
+    use_pdl = sm120_consumer_pdl_enabled(cuda_dev, default=True)
     w1_rows = moe_activation_w1_rows(norm_act, int(inter))
     act_spec_tail = () if norm_act == "silu" else (norm_act, norm_alpha, norm_beta)
     spec_key = (
@@ -2974,6 +3004,7 @@ def compile_nvfp4_decode_tc(
         use_slot_map=bool(use_slot_map),
         csf_inline_scales=bool(csf_inline_scales),
         device_ordinal=dev_idx,
+        chunk_groups=eff_chunk_groups,
     )
     _COMPILED_CACHE[key] = bundle
     return bundle
