@@ -3870,69 +3870,6 @@ class PagedForwardKernel:
         return tile_token_base
 
     @cute.jit
-    def _async_copy_paged_tile_permuted_128b(
-        self,
-        mCacheBytes: cute.Tensor,
-        mPageTable: cute.Tensor,
-        request_idx,
-        tile_token_base,
-        kv_head_idx,
-        num_kv_heads,
-        row_bytes,
-        page_stride_bytes,
-        token_stride_bytes,
-        head_stride_bytes,
-        sStageBytes: cute.Tensor,
-        stage_byte_offset,
-        lane,
-        warp_linear_idx,
-        valid_rows,
-        upcast_stride,
-        fill_zero: cutlass.Constexpr,
-    ):
-        page_size = Int32(self.page_size)
-        lane_row = lane // 8
-        lane_col = lane % 8
-        for tile_iter in cutlass.range_constexpr(
-            self.traits.num_mma_kv * 4 // self.traits.num_warps_q
-        ):
-            row_idx = Int32(
-                warp_linear_idx * 4 + lane_row + tile_iter * self.total_warps * 4
-            )
-            token_idx = Int32(tile_token_base + row_idx)
-            page_iter = token_idx // page_size
-            entry_idx = token_idx - page_iter * page_size
-            row_valid = row_idx < valid_rows
-            page_id = Int32(0)
-            if row_valid:
-                page_id = mPageTable[request_idx, page_iter]
-            row_byte_base = (
-                Int64(page_id) * Int64(page_stride_bytes)
-                + Int64(entry_idx) * Int64(token_stride_bytes)
-                + Int64(kv_head_idx) * Int64(head_stride_bytes)
-            )
-            for vec_iter in cutlass.range_constexpr((row_bytes + 127) // 128):
-                vec_idx = Int32(lane_col + vec_iter * 8)
-                src_byte_idx = row_byte_base + vec_idx * 16
-                dst_byte_idx = (
-                    stage_byte_offset
-                    + _permuted_offset_128b(row_idx, vec_idx, upcast_stride) * 16
-                )
-                vec_valid = row_valid and (vec_idx * Int32(16) < row_bytes)
-                if const_expr(fill_zero):
-                    _cp_async_load_128b_zfill(
-                        shared_ptr_to_u32(sStageBytes.iterator + dst_byte_idx),
-                        get_ptr_as_int64(mCacheBytes, src_byte_idx),
-                        cutlass.select_(vec_valid, Int32(16), Int32(0)),
-                    )
-                else:
-                    _cp_async_load_128b_pred(
-                        shared_ptr_to_u32(sStageBytes.iterator + dst_byte_idx),
-                        get_ptr_as_int64(mCacheBytes, src_byte_idx),
-                        Int32(vec_valid),
-                    )
-
-    @cute.jit
     def _tile_src_idx_from_page_id(self, page_id, sub_tile):
         if const_expr(self.page_size == 64):
             return Int64(page_id)
@@ -4683,6 +4620,7 @@ class PagedForwardKernel:
         else:
             num_chunks_kv = 1
         page_size = mKCache.shape[1]
+        cache_pages = (cache_len + Int32(self.page_size - 1)) // Int32(self.page_size)
         stage_tile_rows = self.stage_tile_rows
         q_head_bytes = self.traits.q_smem_bytes
         q_bytes = q_head_bytes * self.heads_per_cta
@@ -5446,7 +5384,7 @@ class PagedForwardKernel:
                         msa_q_row_idx,
                         role_prefetch_base,
                         page_size,
-                        (cache_len + page_size - Int32(1)) // page_size,
+                        cache_pages,
                     )
                     role_sub_tile = self._tile_subtile_idx(role_prefetch_base)
                     if const_expr(self.laguna_fp8_head_pair_wide_tma):
@@ -5794,7 +5732,7 @@ class PagedForwardKernel:
                         msa_q_row_idx,
                         prefetch_base,
                         page_size,
-                        (cache_len + page_size - Int32(1)) // page_size,
+                        cache_pages,
                     )
                     prefetch_sub_tile = self._tile_subtile_idx(prefetch_base)
                     if const_expr(self.k_tma_plane_count > 3):
@@ -6573,7 +6511,7 @@ class PagedForwardKernel:
                                     msa_q_row_idx,
                                     next_tile_base,
                                     page_size,
-                                    (cache_len + page_size - Int32(1)) // page_size,
+                                    cache_pages,
                                 )
                                 next_sub_tile = self._tile_subtile_idx(next_tile_base)
                                 if const_expr(self.k_tma_plane_count > 3):
@@ -6717,7 +6655,7 @@ class PagedForwardKernel:
                                     msa_q_row_idx,
                                     next_tile_base,
                                     page_size,
-                                    (cache_len + page_size - Int32(1)) // page_size,
+                                    cache_pages,
                                 )
                                 next_sub_tile = self._tile_subtile_idx(next_tile_base)
                                 if const_expr(self.k_tma_plane_count > 3):
@@ -7160,7 +7098,7 @@ class PagedForwardKernel:
                                 msa_q_row_idx,
                                 next_tile_base,
                                 page_size,
-                                (cache_len + page_size - Int32(1)) // page_size,
+                                cache_pages,
                             )
                             next_sub_tile = self._tile_subtile_idx(next_tile_base)
                             if const_expr(self.v_tma_plane_count > 3):

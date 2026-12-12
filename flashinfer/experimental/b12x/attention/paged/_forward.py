@@ -638,7 +638,7 @@ def _merge_vector_output_ok(tensor: torch.Tensor) -> bool:
     )
 
 
-@lru_cache(maxsize=16)
+@lru_cache(maxsize=32)
 def _build_merge_kernel(
     dtype: torch.dtype,
     head_dim: int,

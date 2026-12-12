@@ -4038,6 +4038,7 @@ class PagedForwardKernel:
         q_row_idx,
         tile_token_base,
         page_size,
+        cache_pages,
     ):
         if const_expr(self.msa_block_sparse):
             block_j = tile_token_base // Int32(self.MSA_BLOCK_TOKENS)
@@ -4048,7 +4049,7 @@ class PagedForwardKernel:
                     else mQ2KIndices[kv_head_idx, q_row_idx, block_j]
                 )
                 return cutlass.select_(
-                    block_id >= Int32(0),
+                    (block_id >= Int32(0)) & (block_id < cache_pages),
                     block_id,
                     Int32(0),
                 )
@@ -4059,9 +4060,10 @@ class PagedForwardKernel:
                 if const_expr(self.msa_union_tile)
                 else mQ2KIndices[kv_head_idx, q_row_idx, block_j]
             )
+            page_idx = block_id * Int32(self.entries_per_block) + subpage
             return cutlass.select_(
-                block_id >= Int32(0),
-                block_id * Int32(self.entries_per_block) + subpage,
+                (block_id >= Int32(0)) & (page_idx < cache_pages),
+                page_idx,
                 Int32(0),
             )
         return tile_token_base // page_size
@@ -4799,6 +4801,7 @@ class PagedForwardKernel:
             else 1
         )
         page_size = mKCache.shape[1]
+        cache_pages = (cache_len + Int32(self.page_size - 1)) // Int32(self.page_size)
         stage_tile_rows = self.stage_tile_rows
         q_bytes = self.traits.q_smem_bytes
         kv_storage_bytes = self.dtype_kv_storage.width // 8
@@ -5763,6 +5766,7 @@ class PagedForwardKernel:
                     msa_q_row_idx,
                     prefetch_base,
                     page_size,
+                    cache_pages,
                 )
                 if warp_linear_idx == Int32(0):
                     if const_expr(self.use_paged_k_tma):
@@ -5933,6 +5937,7 @@ class PagedForwardKernel:
                     msa_q_row_idx,
                     prefetch_base,
                     page_size,
+                    cache_pages,
                 )
                 if const_expr(self.msa_block_sparse and self.entries_per_block > 1):
                     k_valid_rows = self._msa_v_stage_valid_rows(
@@ -6944,6 +6949,7 @@ class PagedForwardKernel:
                                 msa_q_row_idx,
                                 next_tile_base,
                                 page_size,
+                                cache_pages,
                             )
                             if const_expr(
                                 self.msa_block_sparse and self.entries_per_block > 1
@@ -7008,6 +7014,7 @@ class PagedForwardKernel:
                                 msa_q_row_idx,
                                 next_tile_base,
                                 page_size,
+                                cache_pages,
                             )
                             if const_expr(
                                 self.msa_block_sparse and self.entries_per_block > 1

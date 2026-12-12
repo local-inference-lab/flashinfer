@@ -31,6 +31,11 @@ import pytest
 import torch
 
 from b12x.attention import paged, paged_decode, paged_nvfp4
+from b12x.attention.paged._scratch import variant_key
+from b12x.attention.paged.forward_extend_generic import (
+    PagedForwardKernel as ExtendForwardKernel,
+)
+from b12x.attention.paged.reference import paged_attention_reference
 from b12x.attention._shared.mla.compressed_reference import (
     pack_deepseek_v41_cache_reference,
 )
@@ -52,7 +57,7 @@ from b12x.attention.dsa_indexer.scratch import (
     B12XIndexerPagedScratchCaps,
     plan_indexer_paged_scratch,
 )
-from b12x.preparation import PreparationSession, PreparedCall
+from b12x.preparation import PreparationSession, PreparedCall, require_prepared
 
 requires_sm120 = pytest.mark.skipif(
     not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] < 12,
@@ -482,6 +487,194 @@ def test_paged_msa_ps64_unsorted_partial_block_and_0xff_tails() -> None:
     out_ff = _run_with(0xFF)
     assert torch.isfinite(out_ff).all()
     assert torch.equal(out_zero, out_ff)
+
+
+@requires_sm120
+@pytest.mark.parametrize(
+    "kv_dtype",
+    [
+        pytest.param(torch.bfloat16, id="bf16"),
+        pytest.param(torch.float8_e4m3fn, id="fp8"),
+    ],
+)
+@torch.inference_mode()
+def test_paged_extend_generic_unaligned_window_tight_page_table_and_0xff_kv(
+    kv_dtype: torch.dtype,
+) -> None:
+    """forward_extend_generic non-TMA cp.async must predicate mPageTable & mask 0xFF outside window."""
+    device = torch.device("cuda")
+    hq, hkv, d, ps = 8, 1, 128, 64
+    group_size = hq // hkv
+    q_len = 16
+    cache_len = 250  # ceil(250 / 64) = 4 pages; slots [58..63] of page 3 are tail
+    window_left = 123  # request window_start = 250 - 16 - 123 = 111 (mid-page 1)
+    table_w = math.ceil(cache_len / ps)
+    assert table_w == 4
+    num_pages = table_w + 1  # extra unmapped page 4 for poisoning
+    gen = torch.Generator(device=device).manual_seed(777)
+
+    q = (torch.randn((q_len, hq, d), device=device, generator=gen) * 0.2).bfloat16()
+    k = (torch.randn((num_pages, ps, hkv, d), device=device, generator=gen) * 0.2).to(
+        kv_dtype
+    )
+    v = (torch.randn((num_pages, ps, hkv, d), device=device, generator=gen) * 0.2).to(
+        kv_dtype
+    )
+    out = torch.empty_like(q)
+    table = torch.arange(table_w, dtype=torch.int32, device=device).view(1, table_w)
+    lengths = torch.tensor([cache_len], dtype=torch.int32, device=device)
+    cu = torch.tensor([0, q_len], dtype=torch.int32, device=device)
+    descale = (
+        torch.ones((1, hkv), dtype=torch.float32, device=device)
+        if kv_dtype == torch.float8_e4m3fn
+        else None
+    )
+
+    caps = paged.Caps(
+        device=device,
+        mode="extend",
+        dtype=torch.bfloat16,
+        kv_dtype=kv_dtype,
+        num_q_heads=hq,
+        num_kv_heads=hkv,
+        head_dim_qk=d,
+        head_dim_vo=d,
+        page_size=ps,
+        max_total_q=q_len,
+        max_batch=1,
+        max_page_table_width=table_w,
+        max_work_items=256,
+        max_partial_rows=0,
+        num_cache_pages=num_pages,
+        use_cuda_graph=False,
+        copy_runtime_metadata=False,
+    )
+    inv = {
+        **dict(
+            paged.invocation_from_tensors(
+                caps,
+                q=q,
+                k_cache=k,
+                v_cache=v,
+                output=out,
+                page_table=table,
+                cache_seqlens=lengths,
+                cu_seqlens_q=cu,
+                k_descale=descale,
+                v_descale=descale,
+            )
+        ),
+        "window_left": window_left,
+    }
+    declaration = paged.plan(caps, invocation=inv)
+    scratch = [
+        torch.empty(s.shape, dtype=s.dtype, device=device)
+        for s in declaration.scratch_specs()
+    ]
+    args = dict(
+        q=q,
+        k_cache=k,
+        v_cache=v,
+        output=out,
+        page_table=table,
+        cache_seqlens=lengths,
+        cu_seqlens_q=cu,
+        k_descale=descale,
+        v_descale=descale,
+        scratch=scratch,
+        window_left=window_left,
+    )
+
+    req_name = f"extend-win-0xff-{kv_dtype}"
+    with PreparationSession(
+        device=device, autotune=False, compile_workers=1
+    ) as session:
+
+        def prep(state):
+            b = state.bind(**args)
+            return PreparedCall(
+                run=lambda: state.run(b), output=out, owners=(scratch, b)
+            )
+
+        result = session.prepare(
+            (declaration.request(name=req_name, prepare_call=prep),)
+        )
+        try:
+            plan = result.plans[req_name]
+            binding = paged.bind(plan, **args)
+            state = require_prepared(plan, "attention.gqa")
+            launchers = state.programs[variant_key(binding)]
+            kernel, traits = launchers.forward_kernel, launchers.traits
+
+            # Confirm execution hits forward_extend_generic's non-TMA cp.async path
+            # with an unaligned window start whose tail tile crosses past table_w.
+            assert isinstance(kernel, ExtendForwardKernel)
+            assert not binding.scratch.plan.split_kv
+            assert not kernel.use_paged_k_tma
+            assert not kernel.use_paged_v_tma
+            assert not kernel.use_kv_repack
+
+            packed_qo_len = q_len * group_size
+            last_packed_start = (
+                (packed_qo_len - 1) // traits.cta_tile_q
+            ) * traits.cta_tile_q
+            last_tile_first_q = last_packed_start // group_size
+            last_tile_window_start = max(
+                0, cache_len - q_len + last_tile_first_q - window_left
+            )
+            step = kernel.stage_tile_rows
+            assert last_tile_window_start % ps != 0
+            num_tiles = (cache_len - last_tile_window_start + step - 1) // step
+            last_tile_base = last_tile_window_start + (num_tiles - 1) * step
+            assert last_tile_base < cache_len
+            assert last_tile_base + step > table_w * ps
+
+            window_start = max(0, cache_len - q_len - window_left)
+            assert window_start % ps != 0
+
+            def _poison_outside_window(byte_val: int) -> None:
+                k_u8 = k.view(torch.uint8)
+                v_u8 = v.view(torch.uint8)
+                for pos in range(window_start):
+                    p = int(table[0, pos // ps])
+                    k_u8[p, pos % ps] = byte_val
+                    v_u8[p, pos % ps] = byte_val
+                tail_page = int(table[0, (cache_len - 1) // ps])
+                tail_off = cache_len % ps
+                if tail_off != 0:
+                    k_u8[tail_page, tail_off:] = byte_val
+                    v_u8[tail_page, tail_off:] = byte_val
+                k_u8[table_w:] = byte_val
+                v_u8[table_w:] = byte_val
+
+            def _run_with(byte_val: int) -> torch.Tensor:
+                _poison_outside_window(byte_val)
+                out.zero_()
+                paged.run(binding=binding, plan=plan)
+                torch.cuda.synchronize()
+                return out.clone()
+
+            out_zero = _run_with(0x00)
+            ref, _ = paged_attention_reference(
+                q,
+                k,
+                v,
+                table,
+                lengths,
+                cu,
+                k_descale=descale,
+                v_descale=descale,
+                causal=True,
+                window_left=window_left,
+            )
+            max_err = (out_zero - ref).abs().float().max().item()
+            assert max_err <= (0.03 if kv_dtype == torch.float8_e4m3fn else 0.02)
+
+            out_ff = _run_with(0xFF)
+            assert torch.isfinite(out_ff).all()
+            assert torch.equal(out_zero, out_ff)
+        finally:
+            result.close()
 
 
 @requires_sm120
