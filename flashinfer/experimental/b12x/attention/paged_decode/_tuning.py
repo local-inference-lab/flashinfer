@@ -16,7 +16,14 @@ from b12x.preparation._efficiency import (
 )
 
 from .._shared.nvfp4 import kv_stage_sizes
-from ._kernel import SMEM_LIMIT, default_max_splits
+from ._kernel import (
+    MSA_BLOCK_TOKENS,
+    MSA_DECODE_MAX_Q,
+    MSA_SMEM_BYTES,
+    MSA_TOPK,
+    SMEM_LIMIT,
+    default_max_splits,
+)
 
 HEAD_DIMS = ((256, 256), (192, 128), (128, 128), (64, 64))
 KV_DTYPES = ("bfloat16", "float8_e4m3fn", "nvfp4_4o6k")
@@ -55,6 +62,7 @@ class PagedDecodeQuery:
     has_relative_bias: bool = False
     sink_layout: str = "head"
     tail_pages_per_request: int = 0
+    msa_block_sparse: bool = False
     autotune_effort: str = field(default_factory=capture_autotune_effort)
 
     @property
@@ -140,7 +148,26 @@ def validate_query(query: PagedDecodeQuery) -> None:
         if query.tail_pages_per_request != 0:
             raise ValueError("nvfp4_4o6k decode does not support private tail pages")
         if query.descale_layout != "tensor":
-            raise ValueError("nvfp4_4o6k decode uses block-16 scales, not FP8 descale_layout")
+            raise ValueError(
+                "nvfp4_4o6k decode uses block-16 scales, not FP8 descale_layout"
+            )
+    if query.msa_block_sparse:
+        if query.kv_dtype != "nvfp4_4o6k":
+            raise ValueError(
+                "paged_decode msa_block_sparse currently supports kv_dtype='nvfp4_4o6k' only"
+            )
+        if query.window_left != -1:
+            raise ValueError("msa_block_sparse does not support window_left >= 0")
+        if query.has_sinks:
+            raise ValueError("msa_block_sparse does not support attention sinks")
+        if query.has_relative_bias:
+            raise ValueError(
+                "msa_block_sparse does not support relative attention bias"
+            )
+        if query.max_q_per_req > MSA_DECODE_MAX_Q:
+            raise ValueError(
+                f"msa_block_sparse requires max_q_per_req <= {MSA_DECODE_MAX_Q}, got {query.max_q_per_req}"
+            )
     if not any(_rows_fit(query, hs) for hs in _head_split_choices(query)):
         raise ValueError("no head split fits the query rows into one CTA")
 
@@ -170,19 +197,24 @@ def _stage_bytes(query: PagedDecodeQuery, stage_rows: int, num_stages: int) -> i
         _consumer_warps(query) * (query.head_dim_vo // 16) * 8 * 32
         + 2 * _consumer_warps(query) * 2 * 32
     ) * 4
-    return max(ring, combine)
+    extra = MSA_SMEM_BYTES if query.msa_block_sparse else 0
+    return max(ring, combine) + extra
 
 
 def _split_budget(query: PagedDecodeQuery, head_splits: int) -> int:
     if query.kv_dtype == "nvfp4_4o6k":
         target_ctas = query.sm_count * (2 if _consumer_warps(query) == 4 else 1)
-        return default_max_splits(
+        budget = default_max_splits(
             query.max_batch,
             query.num_kv_heads,
             target_ctas,
             MAX_SPLITS,
             head_splits=head_splits,
         )
+        if query.msa_block_sparse:
+            max_useful = query.max_q_per_req * (MSA_TOPK * MSA_BLOCK_TOKENS // 64)
+            return max(1, min(budget, max_useful))
+        return budget
     return default_max_splits(
         query.max_batch,
         query.num_kv_heads,
@@ -295,16 +327,16 @@ def _parameters(query, device):
 def _materialize(query, device, choice):
     base = default_config(query, device)
     config = {**base.to_dict(), **dict(choice)}
-    if (
-        query.head_dim_vo == 256 or query.kv_dtype == "nvfp4_4o6k"
-    ) and config["split_kv"]:
+    if (query.head_dim_vo == 256 or query.kv_dtype == "nvfp4_4o6k") and config[
+        "split_kv"
+    ]:
         config["max_splits"] = _split_budget(query, config["head_splits"])
     return PagedDecodeConfig(**config)
 
 
 TUNING = TuningContract(
     component_id="attention.paged_decode",
-    query_schema_version=27,
+    query_schema_version=28,
     config_schema_version=22,
     query_fields=frozenset(field.name for field in fields(PagedDecodeQuery)),
     config_fields=frozenset(field.name for field in fields(PagedDecodeConfig)),

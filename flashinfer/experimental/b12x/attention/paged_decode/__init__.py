@@ -61,11 +61,12 @@ META = OpMeta(
     ),
     test_path="tests/experimental/b12x/attention/test_paged_decode.py",
     since="1.3.0",
+    recipes=("dense", "msa_block_sparse"),
     notes=(
         "Built from b12x.attention.paged's TMA and MMA primitives; tested against "
         "paged.reference for 192/128 GQA16/GQA8, windows, sinks, FP8 and "
-        "NVFP4 (4-or-6 MAE K) KV, non-causal windows, ragged verify and "
-        "CUDA-graph replay."
+        "NVFP4 (4-or-6 MAE K) KV, native MSA block-sparse selection, non-causal "
+        "windows, ragged verify and CUDA-graph replay."
     ),
 )
 
