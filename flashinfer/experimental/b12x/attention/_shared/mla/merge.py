@@ -541,6 +541,9 @@ class SparseMLASplitDecodeMergeKernel:
             vector_output=self.vector_output,
             vector_partials=self.vector_partials,
         )
+        if cutlass.const_expr(self.use_pdl):
+            cute.arch.sync_threads()
+            cute.arch.griddepcontrol_launch_dependents()
 
 
 class SparseMLASplitDecodeSinkMergeKernel:
@@ -612,6 +615,9 @@ class SparseMLASplitDecodeSinkMergeKernel:
             vector_output=self.vector_output,
             vector_partials=self.vector_partials,
         )
+        if cutlass.const_expr(self.use_pdl):
+            cute.arch.sync_threads()
+            cute.arch.griddepcontrol_launch_dependents()
 
 
 @lru_cache(maxsize=None)
@@ -671,7 +677,9 @@ def _sparse_mla_split_decode_merge_flat_launch(
     )
     vector_output = _merge_vector_tensor(output)
     vector_partials = _merge_vector_tensor(tmp_output)
-    use_pdl = sm120_consumer_pdl_enabled(output.device, env_var="B12X_MLA_MERGE_PDL")
+    use_pdl = sm120_consumer_pdl_enabled(
+        output.device, env_var="B12X_MLA_MERGE_PDL", default=True
+    )
     if not has_attn_sink:
         merge_args = (
             _to_kernel_tensor(tmp_output, _torch_to_cutlass_dtype(tmp_output.dtype)),
@@ -713,7 +721,7 @@ def _sparse_mla_split_decode_merge_flat_launch(
         )
         merge_spec = KernelCompileSpec.from_key(
             "attention.mla.merge",
-            9,
+            10,
             merge_cache_key,
             labels=(
                 "tmp_output",
@@ -778,7 +786,7 @@ def _sparse_mla_split_decode_merge_flat_launch(
     )
     merge_spec = KernelCompileSpec.from_key(
         "attention.mla.sink_merge",
-        9,
+        10,
         merge_cache_key,
         labels=(
             "tmp_output",
