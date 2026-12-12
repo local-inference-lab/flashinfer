@@ -423,7 +423,13 @@ class PCIeTwoShotBF16:
         )
 
     def lazy_storage_key(self) -> str | None:
-        """Return a cross-rank key for lazy IPC storage, or ``None`` if eager."""
+        """Return a cross-rank key for lazy IPC storage, or ``None`` if eager.
+
+        Implementing ``lazy_storage_key()`` opts into the preparation lazy
+        collective release protocol and requires implementing both
+        ``can_release_storage()`` and ``release_storage()`` (partial
+        implementations fail with ``TypeError`` during collective racing).
+        """
         if not self._lazy:
             return None
         return f"pcie_twoshot_bf16:{self.world_size}:{self.max_rows}:{self.row_elems}"

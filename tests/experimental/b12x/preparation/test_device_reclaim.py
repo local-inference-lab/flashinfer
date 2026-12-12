@@ -556,6 +556,20 @@ def test_race_boundary_reclaims_on_stack_limit_growth_even_with_ample_vram(
         assert job._maybe_reclaim_device_pressure() is True
         assert job._race_eviction is None
         assert reclaimed == [(frozenset(), 1024)]
+
+        # Retained kernel keeps stack_limit_bytes() at 16384; second consecutive
+        # check with ample VRAM must not re-latch full reclamation.
+        job._race_eviction = lambda: None
+        assert job._maybe_reclaim_device_pressure() is False
+        assert job._race_eviction is not None
+        assert len(reclaimed) == 1
+
+        # Further stack growth above the refreshed watermark triggers reclaim again
+        # using the job's original baseline floor (1024).
+        current_stack[0] = 32768
+        assert job._maybe_reclaim_device_pressure() is True
+        assert job._race_eviction is None
+        assert reclaimed == [(frozenset(), 1024), (frozenset(), 1024)]
         job.close()
 
 

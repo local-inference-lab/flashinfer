@@ -33,6 +33,11 @@ def effective_collective_rounds(rounds: int) -> int:
     return min(rounds, COLLECTIVE_MAX_ROUNDS)
 
 
+def rounds_for_race(rounds: int, *, collective: bool) -> int:
+    """Return the planned measurement rounds for a local or collective race."""
+    return effective_collective_rounds(rounds) if collective else rounds
+
+
 def _collective_pair_separated(values):
     count = len(values[0])
     critical = _COLLECTIVE_T_CRITICAL.get(count)

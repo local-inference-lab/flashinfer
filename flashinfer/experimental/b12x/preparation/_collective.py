@@ -18,6 +18,7 @@ from ._measurement import (
     no_compilation,
 )
 from .tuning import CollectiveBucket
+from . import types as _types
 from .types import (
     CollectiveTuningRequirement,
     FrozenMapping,
@@ -550,6 +551,13 @@ def race(job, obligation, *, bucket=None):
     raced_lazy_by_id: dict[int, str] = {}
 
     def record_lazy_runtime(trial) -> None:
+        """Track a lazy collective runtime for post-race storage reclamation.
+
+        Runtimes implementing ``lazy_storage_key()`` (and returning a non-None
+        key) must also implement both ``can_release_storage()`` and
+        ``release_storage()``; partial implementations fail loudly with
+        ``TypeError``.
+        """
         runtime = getattr(trial.state, "runtime", None)
         key_fn = getattr(runtime, "lazy_storage_key", None)
         if not callable(key_fn):
@@ -756,13 +764,17 @@ def race(job, obligation, *, bucket=None):
         champion = None
         if agreed_lazy_keys:
             gc.collect()
+            live_plans = (
+                *getattr(job.session, "_plans", ()),
+                *_types._PLANS.values(),
+            )
             local_releasable = tuple(
                 bool(runtime.can_release_storage())
                 and not any(
                     plan.prepared is not None
                     and not plan.prepared.closed
                     and getattr(plan.prepared.state, "runtime", None) is runtime
-                    for plan in getattr(job.session, "_plans", ())
+                    for plan in live_plans
                 )
                 for runtime in (raced_lazy_runtimes[k] for k in agreed_lazy_keys)
             )
@@ -773,6 +785,10 @@ def race(job, obligation, *, bucket=None):
                 releasable=local_releasable,
             )
             _same(peers, "keys")
+            if any(len(peer["releasable"]) != len(agreed_lazy_keys) for peer in peers):
+                raise ValueError(
+                    "collective ranks reported mismatched lazy storage releasable counts"
+                )
             for idx, key in enumerate(agreed_lazy_keys):
                 if all(peer["releasable"][idx] for peer in peers):
                     raced_lazy_runtimes[key].release_storage()

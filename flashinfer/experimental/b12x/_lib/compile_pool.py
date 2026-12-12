@@ -603,10 +603,12 @@ class CompilePool:
         self._peak_parallel_cute_compilations = 0
         context = multiprocessing.get_context("spawn")
         self._activity = context.Array("q", (0, 0))
+        self._pool: Pool | None = None
+        self._workers: tuple = ()
         initializers = worker_initializers()
         try:
             with _offline_compiler_spawn_environment():
-                self._pool: Pool | None = context.Pool(
+                self._pool = context.Pool(
                     processes=workers,
                     initializer=_initialize_worker,
                     initargs=(
@@ -621,10 +623,10 @@ class CompilePool:
                         initializers,
                     ),
                 )
+            self._workers = tuple(self._pool._pool)
         except BaseException:
-            self._activity = None
+            self.close(terminate=True)
             raise
-        self._workers = tuple(self._pool._pool)
 
     def _finish(self, result):
         pid, cute, triton, programs = result
@@ -801,6 +803,8 @@ class CompilePool:
         # candidate and skip them; every wait path still polls.
         if not workers:
             return
+        if self._pool is None:
+            raise RuntimeError("compiler pool is closed")
         exited = [
             (worker.pid, worker.exitcode)
             for worker in self._workers
@@ -833,6 +837,8 @@ class CompilePool:
         batches = tuple(batches)
         with self._condition:
             while True:
+                if self._pool is None:
+                    raise RuntimeError("compiler pool is closed")
                 exited = [
                     (worker.pid, worker.exitcode)
                     for worker in self._workers
@@ -904,29 +910,37 @@ class CompilePool:
         self._workers = ()
 
     def close(self, *, terminate=False):
-        if self._pool is None:
-            self._release_activity()
-            return
+        with self._condition:
+            if self._pool is None:
+                self._release_activity()
+                self._condition.notify_all()
+                return
         try:
             if not terminate:
                 while self.pending:
                     self.wait_for_progress()
         except BaseException:
+            with self._condition:
+                pool, self._pool = self._pool, None
+                self._release_activity()
+                self._condition.notify_all()
+            if pool is not None:
+                try:
+                    pool.terminate()
+                    pool.join()
+                finally:
+                    del pool
+            raise
+        with self._condition:
             pool, self._pool = self._pool, None
+            self._release_activity()
+            self._condition.notify_all()
+        if pool is not None:
             try:
-                pool.terminate()
+                pool.terminate() if terminate else pool.close()
                 pool.join()
             finally:
                 del pool
-                self._release_activity()
-            raise
-        pool, self._pool = self._pool, None
-        try:
-            pool.terminate() if terminate else pool.close()
-            pool.join()
-        finally:
-            del pool
-            self._release_activity()
 
     def __enter__(self):
         return self

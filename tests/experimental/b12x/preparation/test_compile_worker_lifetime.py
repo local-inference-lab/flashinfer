@@ -194,6 +194,15 @@ def test_compile_pool_releases_activity_on_init_failure_and_close(monkeypatch):
     assert pool.summary().peak_parallel_cute_compilations == 5
     # Second close is a safe no-op.
     pool.close()
+    # Post-close wait/wait_any/wait_for_progress/descriptions fail immediately
+    # rather than hanging after _workers is cleared.
+    uncompleted = compile_pool.ProgramKey("cute", "uncompleted", "uncompleted")
+    with pytest.raises(RuntimeError, match="compiler pool is closed"):
+        pool.wait((uncompleted,))
+    with pytest.raises(RuntimeError, match="compiler pool is closed"):
+        pool.wait_for_progress()
+    with pytest.raises(RuntimeError, match="compiler pool is closed"):
+        pool.descriptions((b"missing",))
 
     # Exception during wait_for_progress still terminates pool and clears _activity.
     fake_pool2 = _FakePool()

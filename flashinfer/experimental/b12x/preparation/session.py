@@ -55,7 +55,7 @@ from ._discovery import discovery_key, discovery_record, restore_discovery
 from ._measurement import (
     COLLECTIVE_MAX_ROUNDS,
     DEFAULT_SAMPLES,
-    effective_collective_rounds,
+    rounds_for_race,
 )
 from ._ledger import RaceLedger
 from ._race_cache import RaceCache, RaceCheckpoint
@@ -1436,12 +1436,14 @@ class PreparationJob:
         self._race_eviction = None
         self._compilations = 0
         self._stack_limit = None
+        self._reclaimed_stack_limit = None
         self._direct_ready = False
         if session.device.ordinal is not None:
             from b12x._lib.program_cache import stack_limit_bytes
 
             with session._gpu_scope():
                 self._stack_limit = stack_limit_bytes()
+                self._reclaimed_stack_limit = self._stack_limit
 
     def _progress(
         self,
@@ -1836,10 +1838,8 @@ class PreparationJob:
             "dependencies": dependencies,
             "candidate_programs": obligation.candidate_program_identity,
             "measurement": {
-                "rounds": (
-                    effective_collective_rounds(self.session.rounds)
-                    if request.collective is not None
-                    else self.session.rounds
+                "rounds": rounds_for_race(
+                    self.session.rounds, collective=request.collective is not None
                 ),
                 "samples": self.session.samples,
             },
@@ -2440,10 +2440,9 @@ class PreparationJob:
                 "race": obligation.key,
                 "shard_index": rank_index,
                 "shard_count": rank_count,
-                "rounds": (
-                    effective_collective_rounds(self.session.rounds)
-                    if obligation.request.collective is not None
-                    else self.session.rounds
+                "rounds": rounds_for_race(
+                    self.session.rounds,
+                    collective=obligation.request.collective is not None,
                 ),
                 "samples": self.session.samples,
             }
@@ -2673,6 +2672,10 @@ class PreparationJob:
         evict_unretained(keep)
         with self.session._gpu_scope():
             reclaim_device_memory(keep, stack_limit=self._stack_limit)
+            if self._stack_limit is not None:
+                from b12x._lib.program_cache import stack_limit_bytes
+
+                self._reclaimed_stack_limit = stack_limit_bytes()
 
     def _maybe_reclaim_device_pressure(self) -> bool:
         ordinal = self.session.device.ordinal
@@ -2683,12 +2686,12 @@ class PreparationJob:
         ):
             return False
         stack_grown = False
-        if self._stack_limit is not None:
+        if self._reclaimed_stack_limit is not None:
             try:
                 from b12x._lib.program_cache import stack_limit_bytes
 
                 with self.session._gpu_scope():
-                    stack_grown = stack_limit_bytes() > self._stack_limit
+                    stack_grown = stack_limit_bytes() > self._reclaimed_stack_limit
             except Exception:
                 stack_grown = False
         if not stack_grown:
@@ -2993,10 +2996,9 @@ class PreparationJob:
             measuring = measure_race_steps(
                 race,
                 device_ordinal=self.session.device.ordinal,
-                rounds=(
-                    effective_collective_rounds(self.session.rounds)
-                    if adaptive_collective_pair or sample_exchange is not None
-                    else self.session.rounds
+                rounds=rounds_for_race(
+                    self.session.rounds,
+                    collective=adaptive_collective_pair or sample_exchange is not None,
                 ),
                 compilation_active=lambda: (
                     self.session._pool is not None

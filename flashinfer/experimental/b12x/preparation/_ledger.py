@@ -27,7 +27,7 @@ from ._measurement import (
     ELIMINATION_MARGIN,
     ROUND_BUDGET_US,
     SURVIVOR_ROUNDS,
-    effective_collective_rounds,
+    rounds_for_race,
 )
 from .tuning import _identity
 
@@ -250,10 +250,8 @@ class RaceLedger:
             "dependencies": list(request.dependencies),
             "effort": space.autotune_effort.value,
             "protocol": {
-                "rounds": (
-                    effective_collective_rounds(session.rounds)
-                    if self.kind == "collective"
-                    else session.rounds
+                "rounds": rounds_for_race(
+                    session.rounds, collective=self.kind == "collective"
                 ),
                 "samples": session.samples,
                 "race_batch": session.race_batch,
