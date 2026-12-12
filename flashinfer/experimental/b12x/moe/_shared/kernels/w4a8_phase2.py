@@ -109,6 +109,7 @@ class W4A8MaterializedPhase2Kernel:
         *,
         source_tile_m: int = 128,
         deterministic_output: bool = False,
+        raw_routes: bool = False,
         trellis_bits: int | TrellisRateDescriptor | None = None,
         trellis_direct_lut: bool = False,
         trellis_codebook: str = LUT_E4M3,
@@ -220,6 +221,7 @@ class W4A8MaterializedPhase2Kernel:
             1 if self.direct_routes else self.source_tile_m // self.tile_m
         )
         self.deterministic_output = bool(deterministic_output)
+        self.raw_routes = bool(raw_routes)
         self.w4a8_trellis = trellis_bits is not None
         self.transpose_direct = self.direct_routes and not self.w4a8_trellis
         self.trellis_bits = 0 if rate is None else rate.symbol_bits
@@ -1203,9 +1205,14 @@ class W4A8MaterializedPhase2Kernel:
                         if grouped_row < valid_rows:
                             grouped_physical_row = physical_row_base + grouped_row
                             grouped_tok = token_map[grouped_physical_row].to(Int32)
-                            grouped_scale = down_scale * token_weights[
-                                grouped_physical_row
-                            ].to(cutlass.Float32)
+                            grouped_scale = (
+                                down_scale
+                                if cutlass.const_expr(self.raw_routes)
+                                else down_scale
+                                * token_weights[grouped_physical_row].to(
+                                    cutlass.Float32
+                                )
+                            )
                             for half in cutlass.range_constexpr(2):
                                 grouped_col = (
                                     output_tile * Int32(self.tile_n)
@@ -1225,7 +1232,9 @@ class W4A8MaterializedPhase2Kernel:
                                 grouped_second = (
                                     grouped_scale * grouped_peer[half * 2 + row_part]
                                 )
-                                if cutlass.const_expr(self.deterministic_output):
+                                if cutlass.const_expr(
+                                    self.deterministic_output or self.raw_routes
+                                ):
                                     st_global_u32(
                                         grouped_address,
                                         pack_f32x2_to_bfloat2(
@@ -1269,7 +1278,11 @@ class W4A8MaterializedPhase2Kernel:
                         if cutlass.const_expr(self.direct_routes)
                         else token_map[physical_row].to(Int32)
                     )
-                    scale = down_scale * token_weights[physical_row].to(cutlass.Float32)
+                    scale = (
+                        down_scale
+                        if cutlass.const_expr(self.raw_routes)
+                        else down_scale * token_weights[physical_row].to(cutlass.Float32)
+                    )
                     if cutlass.const_expr(self.fused_topk > 0):
                         local_col = (
                             warp_idx * Int32(self.tile_n // 4)
@@ -1280,12 +1293,14 @@ class W4A8MaterializedPhase2Kernel:
                         route_sum[local_col + Int32(1)] = cutlass.BFloat16(
                             scale * fragment[1]
                         )
-                    elif cutlass.const_expr(self.deterministic_output):
+                    elif cutlass.const_expr(
+                        self.deterministic_output or self.raw_routes
+                    ):
                         # The routing front-end stores the token-major pair
-                        # index in token_map for deterministic specializations.
+                        # index in token_map for deterministic/raw-route specializations.
                         # Each pair/output-column location has one producer, so
                         # phase 2 can write it exactly once; the caller then
-                        # reduces routes in fixed top-k order.
+                        # reduces routes in fixed top-k order (or consumes raw routes directly).
                         st_global_u32(
                             get_ptr_as_int64(
                                 scatter_output,
@@ -1311,8 +1326,14 @@ class W4A8MaterializedPhase2Kernel:
                         if cutlass.const_expr(self.direct_routes)
                         else token_map[physical_row].to(Int32)
                     )
-                    scale = down_scale * token_weights[physical_row].to(cutlass.Float32)
-                    if cutlass.const_expr(self.deterministic_output):
+                    scale = (
+                        down_scale
+                        if cutlass.const_expr(self.raw_routes)
+                        else down_scale * token_weights[physical_row].to(cutlass.Float32)
+                    )
+                    if cutlass.const_expr(
+                        self.deterministic_output or self.raw_routes
+                    ):
                         st_global_u32(
                             get_ptr_as_int64(
                                 scatter_output,
@@ -1792,7 +1813,11 @@ class W4A8MaterializedPhase2Kernel:
             if tid < valid_rows:
                 phys = physical_row_base + tid
                 tok_e = token_map[phys].to(Int32)
-                sc_e = down_scale * token_weights[phys].to(cutlass.Float32)
+                sc_e = (
+                    down_scale
+                    if cutlass.const_expr(self.raw_routes)
+                    else down_scale * token_weights[phys].to(cutlass.Float32)
+                )
             st_shared_u32(epi_tok_base + (tid << Int32(2)), Uint32(tok_e))
             epi_scales[tid] = sc_e
         cute.arch.sync_threads()
@@ -1851,7 +1876,7 @@ class W4A8MaterializedPhase2Kernel:
                     addr = get_ptr_as_int64(
                         scatter_output, row_ptr_base + Int64(sub_lane << Int32(3))
                     )
-                    if cutlass.const_expr(self.deterministic_output):
+                    if cutlass.const_expr(self.deterministic_output or self.raw_routes):
                         st_global_v4_u32(addr, v0, v1, v2, v3)
                     else:
                         red_add_global_v4_bf16x2(addr, v0, v1, v2, v3)
@@ -1866,7 +1891,7 @@ class W4A8MaterializedPhase2Kernel:
                     addr = get_ptr_as_int64(
                         scatter_output, row_ptr_base + Int64(sub_lane << Int32(3))
                     )
-                    if cutlass.const_expr(self.deterministic_output):
+                    if cutlass.const_expr(self.deterministic_output or self.raw_routes):
                         st_global_u32(addr, v0)
                         st_global_u32(addr + Int64(4), v1)
                         st_global_u32(addr + Int64(8), v2)

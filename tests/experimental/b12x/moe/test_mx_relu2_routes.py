@@ -296,7 +296,10 @@ def test_tuning_and_workspace_cover_relu2_routes_and_token_layouts(
         default_cfg = TUNING.default_config(query, device)
         validate_moe_decode_config(query, default_cfg, device)
         assert default_cfg.backend == "dynamic"
-        assert default_cfg.dynamic_route_mode == "grouped"
+        direct_eligible = quant_mode == "w4a8_mx" and num_tokens * 8 <= 32
+        assert default_cfg.dynamic_route_mode in (
+            {"direct", "grouped"} if direct_eligible else {"grouped"}
+        )
         assert default_cfg.route_planner == "internal"
         assert not default_cfg.nvfp4_materialize_intermediate
         assert default_cfg.dynamic_tile_m in expected_tiles
@@ -306,7 +309,10 @@ def test_tuning_and_workspace_cover_relu2_routes_and_token_layouts(
         assert {cfg.dynamic_tile_m for cfg in candidates} == expected_tiles
         for cfg in candidates:
             assert cfg.backend == "dynamic"
-            assert cfg.dynamic_route_mode == "grouped"
+            if direct_eligible and cfg.dynamic_tile_m == 16:
+                assert cfg.dynamic_route_mode in {"direct", "grouped"}
+            else:
+                assert cfg.dynamic_route_mode == "grouped"
             assert not cfg.nvfp4_materialize_intermediate
 
         ws_plan = _plan_core_workspace(
@@ -331,9 +337,14 @@ def test_tuning_and_workspace_cover_relu2_routes_and_token_layouts(
             spec for spec in ws_plan.tensor_specs if spec.name == "route_output"
         )
         if output_layout == "routes":
-            slices = (intermediate_size + 127) // 128
             assert route_spec.dtype == torch.float32
-            assert route_spec.shape == (slices * num_tokens * 8, 8192)
+            if quant_mode == "w4a8_mx" and (
+                default_cfg.dynamic_tile_m in {64, 128} or num_tokens == 1
+            ):
+                assert route_spec.shape == (1, 8192)
+            else:
+                slices = (intermediate_size + 127) // 128
+                assert route_spec.shape == (slices * num_tokens * 8, 8192)
         else:
             assert route_spec.dtype == torch.bfloat16
             assert route_spec.shape == (1, 8192)
@@ -929,3 +940,391 @@ def test_mx_relu2_routes_cuda_graph_replay(source_format: str, tile_m: int) -> N
         capture_graph=True,
     )
     torch.testing.assert_close(replayed, eager, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize(
+    ("num_tokens", "tile_m", "route_mode", "csf_inline"),
+    [
+        (1, 16, "direct", False),
+        (1, 16, "direct", True),
+        (8, 16, "grouped", False),
+        (8, 16, "grouped", True),
+        (8, 32, "grouped", True),
+        (8, 64, "grouped", False),
+        (8, 128, "grouped", False),
+    ],
+)
+def test_w4a8_mx_csf_relu2_routes_exact_parity_and_graph_replay(
+    num_tokens: int, tile_m: int, route_mode: str, csf_inline: bool
+) -> None:
+    """MXFP4 CSF lossless scale compression matches native ungated ReLU² routes bit-for-bit."""
+    device = require_b12x()
+    from b12x.moe import fused_moe as fm
+    from b12x.preparation import PreparationSession, PreparedCall
+
+    num_experts, hidden, inter, top_k = 8, 512, 512, 4
+    gen = torch.Generator(device="cpu").manual_seed(404)
+    w1_q, w1_s, w2_q, w2_s = [], [], [], []
+    for _ in range(num_experts):
+        w1 = (
+            (torch.randn(inter, hidden, generator=gen) * 0.25)
+            .to(torch.bfloat16)
+            .to(device)
+        )
+        w2 = (
+            (torch.randn(hidden, inter, generator=gen) * 0.25)
+            .to(torch.bfloat16)
+            .to(device)
+        )
+        p1, s1, _ = _quantize_mxfp4_matrix(w1)
+        p2, s2, _ = _quantize_mxfp4_matrix(w2)
+        w1_q.append(p1)
+        w1_s.append(s1)
+        w2_q.append(p2)
+        w2_s.append(s2)
+
+    ones = torch.ones((num_experts,), dtype=torch.float32, device=device)
+    packed = fm.PackedWeights(
+        w13=torch.stack(w1_q),
+        w2=torch.stack(w2_q),
+        w13_block_scales=torch.stack(w1_s),
+        w2_block_scales=torch.stack(w2_s),
+        w13_global_scales=ones.clone(),
+        w2_global_scales=ones.clone(),
+    )
+    geom = fm.MoEGeometry(
+        num_experts=num_experts, hidden_size=hidden, intermediate_size=inter
+    )
+    act = fm.ActivationSpec(
+        mode=fm.ActivationMode.A8, nonlinearity="relu2", io_dtype=torch.bfloat16
+    )
+    src = fm.PackedSource(format=fm.PackedSourceFormat.MXFP4_E8M0_K32)
+
+    packed_csf = fm.PackedWeights(
+        w13=packed.w13.clone(),
+        w2=packed.w2.clone(),
+        w13_block_scales=packed.w13_block_scales.clone(),
+        w2_block_scales=packed.w2_block_scales.clone(),
+        w13_global_scales=packed.w13_global_scales.clone(),
+        w2_global_scales=packed.w2_global_scales.clone(),
+    )
+    native_plan = fm.plan_weights(source=src, activation=act, geometry=geom)
+    native_experts = fm.prepare_weights(plan=native_plan, weights=packed)
+
+    csf_plan = fm.plan_weights(
+        source=src,
+        activation=act,
+        geometry=geom,
+        constraints=fm.WeightPlanConstraints(scale_compression="csf"),
+    )
+    scale_scratch = (
+        torch.full((num_experts, inter, hidden // 32), 0xFF, dtype=torch.uint8, device=device),
+        torch.full((num_experts, hidden, inter // 32), 0xFF, dtype=torch.uint8, device=device),
+    )
+    csf_experts = fm.prepare_weights(
+        plan=csf_plan, weights=packed_csf, scale_scratch=scale_scratch
+    )
+    assert csf_experts.plan.scale_compression == "csf"
+    assert csf_experts._impl.nvfp4_csf is not None
+
+    a = (
+        (torch.randn(num_tokens, hidden, generator=gen) * 0.3)
+        .to(torch.bfloat16)
+        .to(device)
+    )
+    topk_ids = torch.stack(
+        [
+            (torch.arange(num_tokens, device=device) + s) % num_experts
+            for s in range(top_k)
+        ],
+        dim=1,
+    ).to(torch.int32)
+    topk_ids[0, -1] = -1
+    topk_weights = torch.full(
+        (num_tokens, top_k), 1.0 / top_k, dtype=torch.float32, device=device
+    )
+
+    native_out = _run_prepared_case(
+        experts=native_experts,
+        a=a,
+        topk_ids=topk_ids,
+        topk_weights=topk_weights,
+        output_layout="routes",
+        tile_m=tile_m,
+        capture_graph=False,
+    )
+
+    cfg = fm.MoeDecodeConfig(
+        backend="dynamic",
+        route_planner="internal",
+        max_active_clusters=None,
+        dynamic_tile_m=tile_m,
+        dynamic_route_mode=route_mode,
+        csf_inline_scales=csf_inline,
+    )
+    exec_plan = fm.plan_execution(
+        experts=csf_experts,
+        capacity=fm.ExecutionCapacity(
+            max_tokens=num_tokens, top_k=top_k, output_layout="routes"
+        ),
+        invocation={"fast_math": False},
+        override=cfg,
+    )
+    csf_out = torch.empty((num_tokens, top_k, hidden), dtype=a.dtype, device=device)
+
+    def primer(state):
+        scratch = tuple(
+            torch.empty(spec.shape, dtype=spec.dtype, device=spec.device)
+            for spec in state.scratch.scratch_specs()
+        )
+        binding = state.bind(
+            a=a,
+            experts=csf_experts,
+            topk_ids=topk_ids,
+            topk_weights=topk_weights,
+            output=csf_out,
+            scratch=scratch,
+            input_scales_static=True,
+        )
+        return PreparedCall(run=lambda: state.run(binding), owners=(scratch, binding))
+
+    with PreparationSession(
+        device=device, autotune=False, compile_workers=0
+    ) as session:
+        session.prepare((exec_plan.request(name="relu2-csf-test", prepare_call=primer),))
+        scratch = tuple(
+            torch.empty(s.shape, dtype=s.dtype, device=device)
+            for s in exec_plan.scratch_specs()
+        )
+        session.freeze()
+        binding = fm.bind(
+            exec_plan,
+            a=a,
+            topk_ids=topk_ids,
+            topk_weights=topk_weights,
+            output=csf_out,
+            scratch=scratch,
+            input_scales_static=True,
+        )
+        scale_scratch[0].fill_(0xFF)
+        scale_scratch[1].fill_(0xFF)
+        fm.run(binding=binding)
+        torch.cuda.synchronize()
+        eager_csf = csf_out.clone()
+
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            fm.run(binding=binding)
+        csf_out.fill_(float("nan"))
+        scale_scratch[0].fill_(0xFF)
+        scale_scratch[1].fill_(0xFF)
+        graph.replay()
+        torch.cuda.synchronize()
+
+    torch.testing.assert_close(eager_csf, native_out, rtol=0, atol=0)
+    torch.testing.assert_close(csf_out, native_out, rtol=0, atol=0)
+
+
+def test_relu2_csf_rejects_non_multiple_of_128_intermediate():
+    from b12x.moe import fused_moe as fm
+
+    with pytest.raises(ValueError, match="CSF scale compression"):
+        fm.plan_weights(
+            source=fm.PackedSource(
+                format=fm.PackedSourceFormat.MXFP4_E8M0_K32,
+                w13_layout="w13",
+            ),
+            activation=fm.ActivationSpec(
+                mode=fm.ActivationMode.A8,
+                nonlinearity="relu2",
+                io_dtype=torch.bfloat16,
+            ),
+            geometry=fm.MoEGeometry(
+                num_experts=8,
+                hidden_size=512,
+                intermediate_size=192,
+            ),
+            constraints=fm.WeightPlanConstraints(scale_compression="csf"),
+        )
+
+
+def test_gated_raw_routes_disables_w4a8_materialized_and_relu2_boundary():
+    from b12x.moe.fused_moe import _impl
+
+    # Gated W4A8 MXFP4 with raw_routes=True must never select materialized execution.
+    for n in (192, 512):
+        assert not _impl._w4a8_dynamic_materialized_enabled(
+            quant_mode="w4a8_mx",
+            activation="silu",
+            num_tokens=64,
+            routed_rows=512,
+            num_experts=32,
+            k=8192,
+            n=n,
+            w4a8_repacked=True,
+            share_input_across_experts=True,
+            deterministic_output=False,
+            planned_tile_m=128,
+            raw_routes=True,
+        )
+
+    # ReLU2 DSpark verify boundary (top_k=8): 120 stays M16 decode, 128 crosses to M128 materialized.
+    assert _impl._select_dynamic_tile_mn(
+        120, 512, "w4a8_mx", num_experts=256, activation="relu2", compute_capability=(12, 0)
+    ) == (16, 128)
+    assert _impl._select_dynamic_tile_mn(
+        127, 512, "w4a8_mx", num_experts=256, activation="relu2", compute_capability=(12, 0)
+    ) == (16, 128)
+    assert _impl._select_dynamic_tile_mn(
+        128, 512, "w4a8_mx", num_experts=256, activation="relu2", compute_capability=(12, 0)
+    ) == (128, 128)
+    assert _impl._w4a8_dynamic_materialized_enabled(
+        quant_mode="w4a8_mx",
+        activation="relu2",
+        num_tokens=16,
+        routed_rows=128,
+        num_experts=256,
+        k=8192,
+        n=512,
+        w4a8_repacked=True,
+        share_input_across_experts=True,
+        deterministic_output=False,
+        planned_tile_m=128,
+        raw_routes=True,
+    )
+    assert not _impl._w4a8_dynamic_materialized_enabled(
+        quant_mode="w4a8_mx",
+        activation="relu2",
+        num_tokens=15,
+        routed_rows=120,
+        num_experts=256,
+        k=8192,
+        n=512,
+        w4a8_repacked=True,
+        share_input_across_experts=True,
+        deterministic_output=False,
+        planned_tile_m=16,
+        raw_routes=True,
+    )
+
+
+def test_w4a8_relu2_materialized_resolver_deterministic_and_n192_continuity(monkeypatch):
+    from b12x.moe.fused_moe import _impl
+
+    # (a) output_layout="routes" + deterministic_output=True agrees across planning & launch
+    # and does not allocate full FP32 route_output when materialized phase 2 writes directly.
+    assert _impl._resolve_w4a8_materialized(
+        quant_mode="w4a8_mx",
+        activation="relu2",
+        num_tokens=16,
+        routed_rows=128,
+        num_experts=32,
+        k=512,
+        n=512,
+        w4a8_repacked=True,
+        share_input_across_experts=True,
+        deterministic_output=True,
+        planned_tile_m=128,
+        raw_routes=True,
+    )
+    ws_plan = _impl._plan_core_workspace(
+        implementation="dynamic",
+        quant_mode="w4a8_mx",
+        state_E=32,
+        weight_E=32,
+        k=512,
+        n=512,
+        num_topk=8,
+        device=torch.device("cpu"),
+        dtype=torch.bfloat16,
+        routed_rows=128,
+        max_rows=128,
+        activation="relu2",
+        deterministic_output=True,
+        raw_routes=True,
+        dynamic_tile_m=128,
+    )
+    route_spec = next(spec for spec in ws_plan.tensor_specs if spec.name == "route_output")
+    assert route_spec.shape == (1, 512)
+
+    # (b) n=192 (n % 128 != 0) under B12X_DYNAMIC_W4A8_SHARE_INPUT=1 agrees between logical
+    # n=192 (planner/launch) and padded kernel_n=256 (_launch_dynamic_flat/_get_dynamic_kernel).
+    monkeypatch.setenv("B12X_DYNAMIC_W4A8_SHARE_INPUT", "1")
+    logical_mat = _impl._resolve_w4a8_materialized(
+        quant_mode="w4a8_mx",
+        activation="relu2",
+        num_tokens=16,
+        routed_rows=128,
+        num_experts=32,
+        k=512,
+        n=192,
+        w4a8_repacked=True,
+        w4a8_n64_repacked=False,
+        share_input_across_experts=None,
+        deterministic_output=False,
+        planned_tile_m=128,
+        raw_routes=True,
+    )
+    padded_mat = _impl._resolve_w4a8_materialized(
+        quant_mode="w4a8_mx",
+        activation="relu2",
+        num_tokens=16,
+        routed_rows=128,
+        num_experts=32,
+        k=512,
+        n=256,
+        w4a8_repacked=True,
+        w4a8_n64_repacked=False,
+        share_input_across_experts=True,
+        deterministic_output=False,
+        planned_tile_m=128,
+        raw_routes=True,
+    )
+    assert logical_mat is True and padded_mat is True
+    ws_n192 = _impl._plan_core_workspace(
+        implementation="dynamic",
+        quant_mode="w4a8_mx",
+        state_E=32,
+        weight_E=32,
+        k=512,
+        n=192,
+        num_topk=8,
+        device=torch.device("cpu"),
+        dtype=torch.bfloat16,
+        routed_rows=128,
+        max_rows=128,
+        activation="relu2",
+        deterministic_output=False,
+        raw_routes=True,
+        dynamic_tile_m=128,
+    )
+    route_spec_192 = next(spec for spec in ws_n192.tensor_specs if spec.name == "route_output")
+    assert route_spec_192.shape == (1, 512)
+
+    # (c) Continuous decode/dense coverage across routed_rows 1..256 for top_k=4 and top_k=8
+    # (no gap at 121..127).
+    for top_k in (4, 8):
+        for routed_rows in range(top_k, 257, top_k):
+            tile_m = _impl._select_dynamic_tile_mn(
+                routed_rows, 512, "w4a8_mx", num_experts=256, activation="relu2", compute_capability=(12, 0)
+            )[0]
+            decode = _impl._w4a8_dynamic_decode_candidate(
+                quant_mode="w4a8_mx",
+                activation="relu2",
+                routed_rows=routed_rows,
+                num_experts=256,
+                n=512,
+                deterministic_output=False,
+                planned_tile_m=tile_m,
+            )
+            dense = _impl._w4a8_dynamic_dense_candidate(
+                quant_mode="w4a8_mx",
+                activation="relu2",
+                routed_rows=routed_rows,
+                num_experts=256,
+                k=8192,
+                n=512,
+                deterministic_output=False,
+                planned_tile_m=tile_m,
+            )
+            assert decode or dense, f"selection gap at top_k={top_k}, routed_rows={routed_rows}, tile_m={tile_m}"

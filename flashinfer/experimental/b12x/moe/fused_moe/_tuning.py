@@ -579,9 +579,13 @@ def _csf_inline_eligible(query, config):
         return (
             (config.backend != "micro" or _compact_w4a8_query(query))
             and query.source_format == "fp4_e8m0_k32"
-            and query.activation == "silu"
+            and query.activation in {"silu", "relu2"}
             and query.hidden_size % 256 == 0
-            and query.intermediate_size % 64 == 0
+            and (
+                query.intermediate_size % 256 == 0
+                if query.activation == "relu2"
+                else query.intermediate_size % 64 == 0
+            )
         )
     if query.csf_inline_scales and config.backend == "w4a16":
         a4_active = _w4a16_a4_prefill_active(query)
@@ -646,14 +650,23 @@ def _compact_input_quantization_eligible(query, config):
 
 
 def _repacked_w4a8_decode_query(query):
-    from ._impl import SITU, _W4A8_DECODE_MAX_ROUTED_ROWS
+    from ._impl import (
+        SITU,
+        _W4A8_DECODE_MAX_ROUTED_ROWS,
+        _W4A8_RELU2_DECODE_MAX_ROUTED_ROWS,
+    )
 
+    max_routed = (
+        _W4A8_RELU2_DECODE_MAX_ROUTED_ROWS
+        if query.activation == "relu2"
+        else _W4A8_DECODE_MAX_ROUTED_ROWS
+    )
     return (
         query.quant_mode == "w4a8_mx"
         and query.source_format == "fp4_e8m0_k32"
         and query.intermediate_size % 128 == 0
-        and query.activation in {"silu", SITU}
-        and 0 < query.routed_rows <= _W4A8_DECODE_MAX_ROUTED_ROWS
+        and query.activation in {"silu", SITU, "relu2"}
+        and 0 < query.routed_rows <= max_routed
         and not query.deterministic_output
         and query.controls.get("dynamic_work_source") != "ready_queue"
     )
@@ -1172,7 +1185,8 @@ def _csf_default_config(query, config, device):
                 )
                 config = replace(config, dynamic_tile_m=32, route_planner=planner)
     # Expansion amortizes repeated decoding at high expert occupancy; tiny
-    # launches and compact N64 kernels retain expansion as their default.
+    # launches, compact N64 kernels, and ungated ReLU² retain expansion as
+    # their default (inline CSF scales regress ReLU² M16 decode by 25-109%).
     # A4 prefill over W4A16 weights uses inline CSF across prefill sizes up to
     # 128 routed rows/expert.
     a4_active = _w4a16_a4_prefill_active(query)
@@ -1184,6 +1198,7 @@ def _csf_default_config(query, config, device):
         config,
         csf_inline_scales=bool(
             _csf_inline_eligible(query, config)
+            and query.activation != "relu2"
             and query.num_tokens >= min_tokens
             and query.routed_rows <= max_rows_per_expert * query.num_experts
             and (

@@ -83,6 +83,7 @@ def supports_route_output(
         return False
     if experts.plan.activation.outer_scale == "token":
         return True
+    from ._impl import is_gated_moe_activation
     from .planning import ActivationMode, _packed_recipe
     from .source import PackedSource
 
@@ -94,10 +95,17 @@ def supports_route_output(
         effective = frozenset({_packed_recipe(experts.plan.source, mode)})
     else:
         effective = impl.quant_modes
+    n64_repacked = (
+        impl.source_format == "fp4_e8m0_k32"
+        and int(experts.plan.geometry.intermediate_size) % 128 == 64
+        and is_gated_moe_activation(experts.plan.activation.nonlinearity)
+    )
     return (
         effective == frozenset({"nvfp4"})
         or (
-            effective == frozenset({"w4a8_mx"}) and impl.source_format == "fp4_e8m0_k32"
+            effective == frozenset({"w4a8_mx"})
+            and impl.source_format == "fp4_e8m0_k32"
+            and not n64_repacked
         )
         or effective == frozenset({"w8a8_mx"})
     )
@@ -141,6 +149,15 @@ def plan_execution(
             raise ValueError(
                 "execution activation mode is unavailable on the prepared weight owner"
             )
+    if (
+        capacity.output_layout == "routes"
+        and routing is not None
+        and routing.apply_router_weight_on_input
+    ):
+        raise ValueError(
+            "unweighted route outputs cannot apply router weights on input"
+        )
+
     if experts.plan.activation.outer_scale == "token":
         if smallm_max_tokens is not None:
             raise ValueError(
@@ -167,15 +184,6 @@ def plan_execution(
                 "expert-scale route outputs require NVFP4 A4, MXFP4 A8, or MXFP8 A8 preparation"
             )
         from ._preparation import plan
-
-    if (
-        capacity.output_layout == "routes"
-        and routing is not None
-        and routing.apply_router_weight_on_input
-    ):
-        raise ValueError(
-            "unweighted route outputs cannot apply router weights on input"
-        )
 
     return plan(
         experts,

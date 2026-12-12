@@ -2156,6 +2156,14 @@ def _select_dynamic_tile_mn(
         # at 36).  Keep the conservative integer boundary at 36.  M128 remains
         # an explicit research override: its external compute tasks are also
         # M64, while its coarser routing domain adds expert-tail waste.
+        if quant_mode == "w4a8_mx" and activation == "relu2":
+            # Ungated ReLU² W4A8 materializes M128 with 128-bit BF16 epilogue
+            # stores and wins over M16/M32/M64 from 128 routed rows upward
+            # (T>=16 at top_k=8, covering multi-stream DSpark verify & prefill)
+            # while eliminating the 4x FP32 route-partial scratch plane.
+            if routed_rows >= 128 and int(n) % 128 == 0:
+                return (_LEVEL_TILE_M, _LEVEL_TILE_N)
+            return (16, _LEVEL_TILE_N)
         if routed_rows >= 36 * num_experts:
             return (64, _LEVEL_TILE_N)
         if routed_rows > 16 * num_experts:
@@ -2217,6 +2225,22 @@ def _w4a8_dynamic_dense_candidate(
     which representation the launch consumes.
     """
 
+    tile_mn = _select_dynamic_tile_mn(
+        routed_rows,
+        n,
+        quant_mode,
+        num_experts=num_experts,
+        activation=activation,
+        planned_tile_m=planned_tile_m,
+    )
+    if activation == "relu2":
+        return bool(
+            _normalize_quant_mode(quant_mode) == "w4a8_mx"
+            and k % 256 == 0
+            and n % 128 == 0
+            and tile_mn in {(64, 128), (128, 128)}
+            and _dynamic_work_source() != "ready_queue"
+        )
     return bool(
         _normalize_quant_mode(quant_mode) == "w4a8_mx"
         and activation in {"silu", SITU}
@@ -2225,15 +2249,7 @@ def _w4a8_dynamic_dense_candidate(
         # 128-row tile boundaries, so the per-tile pairing works for any
         # 32-aligned shard (352 = 2048/TP6, 192 = 3072/TP16).
         and n % 32 == 0
-        and _select_dynamic_tile_mn(
-            routed_rows,
-            n,
-            quant_mode,
-            num_experts=num_experts,
-            activation=activation,
-            planned_tile_m=planned_tile_m,
-        )
-        in {(32, 128), (64, 128), (128, 128)}
+        and tile_mn in {(32, 128), (64, 128), (128, 128)}
         and _dynamic_work_source() != "ready_queue"
     )
 
@@ -2250,10 +2266,15 @@ def _w4a8_dynamic_decode_candidate(
 ) -> bool:
     """Whether prepared W4A8 should use its shared-input decode regime."""
 
+    max_routed = (
+        _W4A8_RELU2_DECODE_MAX_ROUTED_ROWS
+        if activation == "relu2"
+        else _W4A8_DECODE_MAX_ROUTED_ROWS
+    )
     return bool(
         _normalize_quant_mode(quant_mode) == "w4a8_mx"
-        and activation in {"silu", SITU}
-        and 0 < routed_rows <= _W4A8_DECODE_MAX_ROUTED_ROWS
+        and activation in {"silu", SITU, "relu2"}
+        and 0 < routed_rows <= max_routed
         and _select_dynamic_tile_mn(
             routed_rows,
             n,
@@ -2281,7 +2302,7 @@ def _w4a8_dynamic_direct_candidate(
     """Whether tiny prepared W4A8 can bypass grouped route compaction."""
 
     return bool(
-        activation == "silu"
+        activation in {"silu", "relu2"}
         and routed_rows <= _DIRECT_ROUTING_MAX_ROUTED_ROWS
         and _w4a8_dynamic_decode_candidate(
             quant_mode=quant_mode,
@@ -2626,9 +2647,12 @@ def _w4a8_dynamic_materialized_enabled(
     deterministic_output: bool,
     planned_tile_m: int | None = None,
     trellis_codebook: str | None = None,
+    raw_routes: bool = False,
 ) -> bool:
     """Resolve the complete unified-W4A8 specialization as one decision."""
 
+    if raw_routes and activation != "relu2":
+        return False
     if str(trellis_codebook or "").lower() == PROCEDURAL_NPK:
         # The procedural-NPK trellis arm has no materialized-intermediate
         # implementation (its phase kernels have no codebook selection), so a
@@ -2670,6 +2694,73 @@ def _w4a8_dynamic_materialized_enabled(
     )
 
 
+def _resolve_w4a8_materialized(
+    *,
+    quant_mode: str,
+    activation: str,
+    num_tokens: int,
+    routed_rows: int,
+    num_experts: int,
+    k: int,
+    n: int,
+    w4a8_repacked: bool,
+    w4a8_n64_repacked: bool = False,
+    share_input_across_experts: bool | None = None,
+    deterministic_output: bool = False,
+    planned_tile_m: int | None = None,
+    trellis_codebook: str | None = None,
+    raw_routes: bool = False,
+) -> bool:
+    """Single source of truth for materialized W4A8 eligibility across planning and launch."""
+    kernel_n = (
+        _dynamic_kernel_intermediate_size(n, quant_mode)
+        if w4a8_repacked and int(n) % 128 != 0 and not w4a8_n64_repacked
+        else int(n)
+    )
+    if share_input_across_experts is None:
+        if w4a8_repacked:
+            dense = _w4a8_dynamic_dense_candidate(
+                quant_mode=quant_mode,
+                activation=activation,
+                routed_rows=routed_rows,
+                num_experts=num_experts,
+                k=k,
+                n=int(n),
+                deterministic_output=deterministic_output,
+                planned_tile_m=planned_tile_m,
+            )
+            decode = _w4a8_dynamic_decode_candidate(
+                quant_mode=quant_mode,
+                activation=activation,
+                routed_rows=routed_rows,
+                num_experts=num_experts,
+                n=int(n),
+                deterministic_output=deterministic_output,
+                planned_tile_m=planned_tile_m,
+            )
+            share_input_across_experts = _env_flag(
+                _DYNAMIC_W4A8_SHARE_INPUT_ENV,
+                default=(dense or decode),
+            )
+        else:
+            share_input_across_experts = False
+    return _w4a8_dynamic_materialized_enabled(
+        quant_mode=quant_mode,
+        activation=activation,
+        num_tokens=num_tokens,
+        routed_rows=routed_rows,
+        num_experts=num_experts,
+        k=k,
+        n=kernel_n,
+        w4a8_repacked=w4a8_repacked,
+        share_input_across_experts=bool(share_input_across_experts),
+        deterministic_output=deterministic_output,
+        planned_tile_m=planned_tile_m,
+        trellis_codebook=trellis_codebook,
+        raw_routes=raw_routes,
+    )
+
+
 def _dynamic_materialized_intermediate_bytes(
     *, quant_mode: str, rows_padded: int, n: int
 ) -> int:
@@ -2700,6 +2791,10 @@ _COMPACT_W4A8_MAX_TOKENS_SM121 = 64
 # Prepared MXFP4 decode keeps the shared-input producer through M=8, while
 # pair-direct routing wins through M=4 for the common top-k=8 regime.
 _W4A8_DECODE_MAX_ROUTED_ROWS = 64
+# Ungated ReLU² keeps M16+share_input through routed_rows=127 (covering
+# single-stream DSpark verify T=9 at top_k=8 and closing the 121..127 gap
+# for non-8 top_k) before M128 materialized takes over at routed_rows>=128.
+_W4A8_RELU2_DECODE_MAX_ROUTED_ROWS = _LEVEL_TILE_M - 1
 _DIRECT_ROUTING_MAX_ROUTED_ROWS = 32
 _MICRO_DYNAMIC_CUTOVER_PAIRS_CACHE: Dict[str, int] = {}
 _DYNAMIC_MULTICTA_CACHE: bool | None = None
@@ -4888,13 +4983,36 @@ def _plan_core_workspace(
     )
     packed_input_shape = (1, dynamic_rows_padded, packed_input_cols)
     packed_input_dtype = torch.uint8
-    # Raw routes retain FP32 FC2 partials until fixed-order reduction and BF16 conversion.
+    # Raw routes retain FP32 FC2 partials until fixed-order reduction and BF16 conversion,
+    # except when materialized W4A8 phase 2 accumulates all K slices in registers and
+    # writes per-route BF16 rows directly into the caller output.
     # Weighted token scatter uses the caller output directly; deterministic
     # token reduction retains one BF16 row per routed pair.
-    route_output_rows = (
-        max(int(routed_rows), 1) if deterministic_output or raw_routes else 1
+    raw_routes_materialized = bool(
+        raw_routes
+        and _resolve_w4a8_materialized(
+            quant_mode=quant_mode,
+            activation=activation_spec.activation,
+            num_tokens=routed_rows // max(int(num_topk), 1),
+            routed_rows=routed_rows,
+            num_experts=weight_E,
+            k=k,
+            n=n,
+            w4a8_repacked=_is_w4a8_quant_mode(quant_mode),
+            w4a8_n64_repacked=False,
+            share_input_across_experts=None,
+            deterministic_output=deterministic_output,
+            planned_tile_m=dynamic_tile_m,
+            raw_routes=raw_routes,
+        )
     )
-    if raw_routes:
+    route_output_rows = (
+        max(int(routed_rows), 1)
+        if (deterministic_output and not raw_routes)
+        or (raw_routes and not raw_routes_materialized)
+        else 1
+    )
+    if raw_routes and not raw_routes_materialized:
         route_output_rows *= (int(n) + dynamic_tile_n - 1) // dynamic_tile_n
     # Materialized W4A8 phase 1 writes one E4M3 byte per activation plus one
     # UE8M0 byte per K32 block.  This storage must not alias route_output:
@@ -9292,6 +9410,7 @@ def _validate_workspace(
     if (
         isinstance(workspace, TPDynamicWorkspace)
         and plan.deterministic_output
+        and plan.output_layout != "routes"
         and workspace.route_output.numel() < plan.routed_rows * plan.k
     ):
         raise ValueError(
@@ -9716,6 +9835,7 @@ def _resolve_workspace(
         or (
             isinstance(resolved, TPDynamicWorkspace)
             and plan.deterministic_output
+            and plan.output_layout != "routes"
             and resolved.route_output.numel() < plan.routed_rows * plan.k
         )
     )
@@ -13335,27 +13455,28 @@ def _get_dynamic_kernel(
     # A capacity plan must retain its FC1/FC2 representation when the live
     # count shrinks to one; otherwise replay asks for an unprepared kernel.
     specialization_tokens = m if planned_num_tokens is None else planned_num_tokens
-    materialize_intermediate = not raw_routes and (
-        _w4a8_dynamic_materialized_enabled(
-            quant_mode=quant_mode,
-            activation=activation_spec.activation,
-            num_tokens=specialization_tokens,
-            routed_rows=specialization_tokens * num_topk,
-            num_experts=E,
-            k=k,
-            n=n,
-            w4a8_repacked=w4a8_repacked,
-            share_input_across_experts=share_input_across_experts,
-            deterministic_output=deterministic_output,
-            planned_tile_m=planned_tile_m,
-            trellis_codebook=trellis_codebook,
-        )
-        or (quant_mode == "nvfp4" and nvfp4_materialize_intermediate)
-    )
+    materialize_intermediate = _resolve_w4a8_materialized(
+        quant_mode=quant_mode,
+        activation=activation_spec.activation,
+        num_tokens=specialization_tokens,
+        routed_rows=specialization_tokens * num_topk,
+        num_experts=E,
+        k=k,
+        n=n,
+        w4a8_repacked=w4a8_repacked,
+        w4a8_n64_repacked=w4a8_n64_repacked,
+        share_input_across_experts=share_input_across_experts,
+        deterministic_output=deterministic_output,
+        planned_tile_m=planned_tile_m,
+        trellis_codebook=trellis_codebook,
+        raw_routes=raw_routes,
+    ) or (not raw_routes and quant_mode == "nvfp4" and nvfp4_materialize_intermediate)
     if w4a8_n64_repacked and not w4a8_repacked:
         raise ValueError("w4a8_n64_repacked requires repacked W4A8 weights")
     if w4a8_n64_repacked and n % 64 != 0:
         raise ValueError("w4a8_n64_repacked requires N divisible by 64")
+    if w4a8_n64_repacked and raw_routes:
+        raise ValueError("w4a8_n64_repacked does not support output_layout='routes'")
     if w4a8_n64_repacked:
         materialize_intermediate = True
         share_input_across_experts = True
@@ -13692,7 +13813,9 @@ def _get_dynamic_kernel(
         assumed_align=16,
     )
     scatter_fake = make_ptr(
-        cutlass.Float32 if raw_routes else a_dtype,
+        cutlass.Float32
+        if (raw_routes and not kernel.materialize_intermediate)
+        else a_dtype,
         4,
         cute.AddressSpace.gmem,
         assumed_align=4,
@@ -13919,19 +14042,7 @@ def _launch_dynamic_flat(
 ) -> None:
     """Launch the compiled dynamic MoE kernel over bound workspace and weight views."""
     quant_mode = _normalize_quant_mode(quant_mode)
-    # Output rows follow the reduction contract, never an independent caller
-    # quantity: route outputs use one row per route, token reductions one per token.
-    scatter_rows = routed_rows if deterministic_output or raw_routes else m
-    if raw_routes:
-        tile_n = _select_dynamic_tile_mn(
-            routed_rows,
-            n,
-            quant_mode,
-            num_experts=E,
-            activation=activation,
-            planned_tile_m=planned_tile_m,
-        )[1]
-        scatter_rows *= (n + tile_n - 1) // tile_n
+    logical_n = int(n)
     # A trellis-native w4a8 binding carries the fp16 boundary rotations in
     # the sfb slot (the QMMA repack stores int32 scale words there); the
     # trellis geometry is recovered from the operand extents. TrellisMX uses
@@ -14012,23 +14123,44 @@ def _launch_dynamic_flat(
         planned_tile_m=planned_tile_m,
         separate_w13_halves=separate_w13_halves,
     )[0]
-    materialize_intermediate = not raw_routes and (
-        _w4a8_dynamic_materialized_enabled(
-            quant_mode=quant_mode,
-            activation=activation,
-            num_tokens=planned_num_tokens,
-            routed_rows=planned_num_tokens * num_topk,
-            num_experts=E,
-            k=k,
-            n=n,
-            w4a8_repacked=w4a8_repacked,
-            share_input_across_experts=share_input_across_experts,
-            deterministic_output=deterministic_output,
-            planned_tile_m=planned_tile_m,
-            trellis_codebook=trellis_codebook,
+    specialization_tokens = m if planned_num_tokens is None else planned_num_tokens
+    materialize_intermediate = _resolve_w4a8_materialized(
+        quant_mode=quant_mode,
+        activation=activation,
+        num_tokens=specialization_tokens,
+        routed_rows=specialization_tokens * num_topk,
+        num_experts=E,
+        k=k,
+        n=logical_n,
+        w4a8_repacked=w4a8_repacked,
+        w4a8_n64_repacked=w4a8_n64_repacked,
+        share_input_across_experts=share_input_across_experts,
+        deterministic_output=deterministic_output,
+        planned_tile_m=planned_tile_m,
+        trellis_codebook=trellis_codebook,
+        raw_routes=raw_routes,
+    ) or (not raw_routes and quant_mode == "nvfp4" and nvfp4_materialize_intermediate)
+    raw_route_fp32 = bool(raw_routes and not materialize_intermediate)
+    expected_scatter_dtype = torch.float32 if raw_route_fp32 else a.dtype
+    if scatter_output.dtype != expected_scatter_dtype:
+        raise RuntimeError(
+            "dynamic MoE scatter_output dtype mismatch: "
+            f"expected {expected_scatter_dtype}, got {scatter_output.dtype} "
+            f"(raw_routes={raw_routes}, materialize_intermediate={materialize_intermediate})"
         )
-        or (quant_mode == "nvfp4" and nvfp4_materialize_intermediate)
-    )
+    # Output rows follow the reduction contract, never an independent caller
+    # quantity: route outputs use one row per route, token reductions one per token.
+    scatter_rows = routed_rows if deterministic_output or raw_routes else m
+    if raw_route_fp32:
+        tile_n = _select_dynamic_tile_mn(
+            routed_rows,
+            logical_n,
+            quant_mode,
+            num_experts=E,
+            activation=activation,
+            planned_tile_m=planned_tile_m,
+        )[1]
+        scatter_rows *= (logical_n + tile_n - 1) // tile_n
     external_route_plan_supported = _dynamic_external_route_plan_supported(
         quant_mode=quant_mode,
         activation=activation,
@@ -14374,7 +14506,11 @@ def _launch_dynamic_flat(
         w1_alpha,
         w2_alpha,
         down_input_scale,
-        _gptr(cutlass.Float32 if raw_routes else cutlass.BFloat16, scatter_output, 4),
+        _gptr(
+            cutlass.Float32 if raw_route_fp32 else cutlass.BFloat16,
+            scatter_output,
+            4,
+        ),
         _gptr(cutlass.Int32, token_map, 4),
         _gptr(cutlass.Float32, token_weights, 4),
         m,
@@ -14845,21 +14981,44 @@ def _launch_dynamic(
         trellis_procedural_npk=(str(trellis_codebook).lower() == PROCEDURAL_NPK),
         trellis_pre_quantized_a=trellis_pre_quantized_a,
     )
+    w4a8_repacked = w4a8_prepared is not None
+    specialization_tokens = m if planned_num_tokens is None else planned_num_tokens
+    raw_routes_materialized = bool(
+        raw_routes
+        and w4a8_repacked
+        and _resolve_w4a8_materialized(
+            quant_mode=quant_mode,
+            activation=activation,
+            num_tokens=specialization_tokens,
+            routed_rows=specialization_tokens * num_topk,
+            num_experts=E,
+            k=k,
+            n=n,
+            w4a8_repacked=w4a8_repacked,
+            w4a8_n64_repacked=w4a8_n64_repacked,
+            share_input_across_experts=share_input_across_experts,
+            deterministic_output=deterministic_output,
+            planned_tile_m=planned_tile_m,
+            trellis_codebook=trellis_codebook,
+            raw_routes=raw_routes,
+        )
+    )
     if raw_routes:
         launch_policy -= _DYNAMIC_RAW_ROUTES_BIT
-        raw_slices = (int(n) + _LEVEL_TILE_N - 1) // _LEVEL_TILE_N
-        required_route_elems = raw_slices * routed_rows * k
-        if workspace.route_output.dtype != torch.float32:
-            raise RuntimeError(
-                "raw-route dynamic launch requires FP32 route_output storage, "
-                f"got {workspace.route_output.dtype}"
-            )
-        if workspace.route_output.numel() < required_route_elems:
-            raise RuntimeError(
-                "raw-route dynamic launch exceeds the planned route-output "
-                f"capacity: need {required_route_elems} elements, got "
-                f"{workspace.route_output.numel()}"
-            )
+        if not raw_routes_materialized:
+            raw_slices = (int(n) + _LEVEL_TILE_N - 1) // _LEVEL_TILE_N
+            required_route_elems = raw_slices * routed_rows * k
+            if workspace.route_output.dtype != torch.float32:
+                raise RuntimeError(
+                    "raw-route dynamic launch requires FP32 route_output storage, "
+                    f"got {workspace.route_output.dtype}"
+                )
+            if workspace.route_output.numel() < required_route_elems:
+                raise RuntimeError(
+                    "raw-route dynamic launch exceeds the planned route-output "
+                    f"capacity: need {required_route_elems} elements, got "
+                    f"{workspace.route_output.numel()}"
+                )
     if trellis_pre_quantized_a:
         # The kernel runs no FC1 activation producer in this mode: the prepared
         # input boundary writes the A operand bytes directly into the arena
@@ -14896,16 +15055,22 @@ def _launch_dynamic(
             payload_view.copy_(payload)
         if scales.data_ptr() != scale_view.data_ptr():
             scale_view.copy_(scales)
-    if deterministic_output and workspace.route_output.numel() < routed_rows * k:
+    if (
+        deterministic_output
+        and not raw_routes
+        and workspace.route_output.numel() < routed_rows * k
+    ):
         raise RuntimeError(
             "deterministic dynamic launch exceeds the planned route-output "
             f"capacity: need {routed_rows * k} elements, got "
             f"{workspace.route_output.numel()}"
         )
     kernel_output = (
-        workspace.route_output if deterministic_output or raw_routes else scatter_output
+        workspace.route_output
+        if (deterministic_output and not raw_routes)
+        or (raw_routes and not raw_routes_materialized)
+        else scatter_output
     )
-    w4a8_repacked = w4a8_prepared is not None
     w13_rp = w4a8_prepared["w13_rp"] if w4a8_repacked else workspace.row_counts
     w13_sfb_rp = w4a8_prepared["w13_sfb"] if w4a8_repacked else workspace.row_counts
     down_rp = w4a8_prepared["w2_rp"] if w4a8_repacked else workspace.row_counts
@@ -17022,6 +17187,40 @@ def b12x_moe_fp4(*, binding: TPMoEFP4Binding) -> torch.Tensor:
             )
         if isinstance(prepared_payload, _PreparedW4A8TrellisWeights):
             _require_unpacked_trellismx_fallback(prepared_payload)
+        share_input = bool(
+            (quant_mode == "nvfp4" and decode_config.nvfp4_share_input)
+            or (
+                dynamic_w4a8_prepared is not None
+                and _env_flag(
+                    _DYNAMIC_W4A8_SHARE_INPUT_ENV,
+                    default=(dense_w4a8_candidate or decode_w4a8_candidate),
+                )
+            )
+        )
+        raw_routes_materialized = bool(
+            raw_routes
+            and dynamic_w4a8_prepared is not None
+            and _resolve_w4a8_materialized(
+                quant_mode=quant_mode,
+                activation=activation,
+                num_tokens=plan.routed_rows // plan.num_topk,
+                routed_rows=plan.routed_rows,
+                num_experts=weight_E,
+                k=k,
+                n=n,
+                w4a8_repacked=True,
+                w4a8_n64_repacked=bool(getattr(prepared_payload, "n64_repack", False)),
+                share_input_across_experts=share_input,
+                deterministic_output=deterministic_output,
+                planned_tile_m=planned_tile_m,
+                trellis_codebook=(
+                    str(getattr(prepared_payload, "trellis_codebook", LUT_E4M3))
+                    if getattr(prepared_payload, "w13_sfb", None) is not None
+                    else LUT_E4M3
+                ),
+                raw_routes=raw_routes,
+            )
+        )
         _launch_dynamic(
             workspace=s,
             weights=wv,
@@ -17081,18 +17280,9 @@ def b12x_moe_fp4(*, binding: TPMoEFP4Binding) -> torch.Tensor:
             prequantized_input=prequantized_input,
             prequantized_scales=binding.a_scales,
             reserve_sms=plan.reserve_sms,
-            share_input_across_experts=(
-                (quant_mode == "nvfp4" and decode_config.nvfp4_share_input)
-                or (
-                    dynamic_w4a8_prepared is not None
-                    and _env_flag(
-                        _DYNAMIC_W4A8_SHARE_INPUT_ENV,
-                        default=(dense_w4a8_candidate or decode_w4a8_candidate),
-                    )
-                )
-            ),
+            share_input_across_experts=share_input,
         )
-        if raw_routes:
+        if raw_routes and not raw_routes_materialized:
             _launch_raw_route_sum(
                 s.route_output,
                 flat_ids,
