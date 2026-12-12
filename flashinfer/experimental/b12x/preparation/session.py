@@ -73,7 +73,11 @@ from ._discovery import (
     discovery_record,
     restore_discovery,
 )
-from ._measurement import COLLECTIVE_MAX_ROUNDS, DEFAULT_SAMPLES
+from ._measurement import (
+    COLLECTIVE_MAX_ROUNDS,
+    DEFAULT_SAMPLES,
+    effective_collective_rounds,
+)
 from ._ledger import RaceLedger
 from ._race_cache import RaceCache, RaceCheckpoint
 from ._timing import PreparationTiming
@@ -297,6 +301,46 @@ def _declaration_key(plan):
         None if plan.override is None else contract.config_payload(plan.override),
         plan._device,
     )
+
+
+def _selection_key_identity(
+    plan,
+    encoded_query,
+    candidate_program_identity,
+    *,
+    rounds: int,
+    samples: int,
+    pin=None,
+    dependencies=(),
+) -> dict[str, object]:
+    """Build the core policy-free selection-key identity dictionary."""
+    contract = plan.contract
+    return {
+        "component": contract.component_id,
+        "query_schema": contract.query_schema_version,
+        "config_schema": contract.config_schema_version,
+        "semantic_version": contract.semantic_version,
+        "candidate_contract_version": contract.candidate_contract_version,
+        "candidate_contract_fingerprint": contract.source_fingerprint,
+        "query": encoded_query.to_dict(),
+        "invocation": plan.invocation.to_dict(),
+        "pin": pin,
+        "dependencies": list(dependencies),
+        "candidate_programs": candidate_program_identity,
+        "measurement": {
+            "rounds": rounds,
+            "samples": samples,
+        },
+    }
+
+
+def _apply_scratch_preference_identity(identity: dict[str, object], preference) -> str:
+    """Digest a selection-key identity with an optional scratch preference policy."""
+    if preference is None:
+        return digest(identity)
+    identity["scratch_preference"] = dict(preference.identity)
+    identity["scratch_preference_version"] = 2
+    return digest(identity)
 
 
 def _topological(requests):
@@ -1467,30 +1511,16 @@ class PreparationSession:
         )
 
     def _warm_choice_key(self, plan, encoded_query, candidate_program_identity) -> str:
-        contract = plan.contract
-        identity = {
-            "component": contract.component_id,
-            "query_schema": contract.query_schema_version,
-            "config_schema": contract.config_schema_version,
-            "semantic_version": contract.semantic_version,
-            "candidate_contract_version": contract.candidate_contract_version,
-            "candidate_contract_fingerprint": contract.source_fingerprint,
-            "query": encoded_query.to_dict(),
-            "invocation": plan.invocation.to_dict(),
-            "pin": None,
-            "dependencies": [],
-            "candidate_programs": candidate_program_identity,
-            "measurement": {
-                "rounds": self.rounds,
-                "samples": self.samples,
-            },
-        }
-        preference = getattr(self, "_scratch_preference", None)
-        if preference is None:
-            return digest(identity)
-        identity["scratch_preference"] = dict(preference.identity)
-        identity["scratch_preference_version"] = 2
-        return digest(identity)
+        identity = _selection_key_identity(
+            plan,
+            encoded_query,
+            candidate_program_identity,
+            rounds=self.rounds,
+            samples=self.samples,
+        )
+        return _apply_scratch_preference_identity(
+            identity, getattr(self, "_scratch_preference", None)
+        )
 
     def _lookup_warm_declaration(
         self,
@@ -2525,7 +2555,13 @@ class PreparationJob:
                 )
             peers = tuple(collective_tuning)
             expected = self._blocked
-            if len(peers) != len(expected.ranks) or any(
+            if (
+                not peers
+                and self.session._stop.is_set()
+                and expected.step in ("playoff_gather", "playoff_result")
+            ):
+                pass
+            elif len(peers) != len(expected.ranks) or any(
                 not isinstance(item, CollectiveTuningRequirement)
                 or (item.key, item.ranks, item.step)
                 != (expected.key, expected.ranks, expected.step)
@@ -2734,38 +2770,30 @@ class PreparationJob:
                 }
             )
         contract = request.plan.contract
-        identity = {
-            "component": contract.component_id,
-            "query_schema": contract.query_schema_version,
-            "config_schema": contract.config_schema_version,
-            "semantic_version": contract.semantic_version,
-            "candidate_contract_version": contract.candidate_contract_version,
-            "candidate_contract_fingerprint": contract.source_fingerprint,
-            "query": configuration.encoded_query.to_dict(),
-            "invocation": request.plan.invocation.to_dict(),
-            "pin": None
-            if configuration.pinned is None
-            else contract.config_payload(configuration.pinned).to_dict(),
-            "dependencies": dependencies,
-            "candidate_programs": obligation.candidate_program_identity,
-            "measurement": {
-                "rounds": (
-                    min(self.session.rounds, COLLECTIVE_MAX_ROUNDS)
-                    if request.collective is not None
-                    else self.session.rounds
-                ),
-                "samples": self.session.samples,
-            },
-        }
+        identity = _selection_key_identity(
+            request.plan,
+            configuration.encoded_query,
+            obligation.candidate_program_identity,
+            rounds=(
+                effective_collective_rounds(self.session.rounds)
+                if request.collective is not None
+                else self.session.rounds
+            ),
+            samples=self.session.samples,
+            pin=(
+                None
+                if configuration.pinned is None
+                else contract.config_payload(configuration.pinned).to_dict()
+            ),
+            dependencies=dependencies,
+        )
         # Measurements do not depend on the selection policy; checkpoints keep
         # the policy-free key so a policy change re-selects recorded races.
         obligation.race_key = digest(identity)
         preference = self._scratch_policy(obligation)
         if preference is None:
             return obligation.race_key
-        identity["scratch_preference"] = dict(preference.identity)
-        identity["scratch_preference_version"] = 2
-        return digest(identity)
+        return _apply_scratch_preference_identity(identity, preference)
 
     def _selection(self, obligation, config, source, assignment=None):
         if self.session._scratch_limit is not None:
@@ -5067,13 +5095,19 @@ class PreparationJob:
         """Return True when multi-GPU sharded tuning runs a same-GPU playoff on rank 0."""
         return len(self.session._tuning_ranks) > 1 and self.session.shard_playoff
 
-    def _consolidate_playoff(self, playoff_items):
+    def _consolidate_playoff(self, playoff_items, *, wave_keys=()):
         """Re-benchmark up to 3 shard champions head-to-head on rank 0."""
         ranks = tuple(self.session._tuning_ranks)
         root_rank = ranks[0]
         is_root = self.session._tuning_rank == root_rank
         batch_key = digest(
-            {"shard_playoff": [contribution.key for _, contribution in playoff_items]}
+            {
+                "shard_playoff": (
+                    list(wave_keys)
+                    if wave_keys
+                    else [contribution.key for _, contribution in playoff_items]
+                )
+            }
         )
         gather_payload = {
             "stopped": bool(self.session._stop.is_set()),
@@ -5097,8 +5131,18 @@ class PreparationJob:
         gathered = yield CollectiveTuningRequirement(
             batch_key, ranks, "playoff_gather", gather_payload
         )
-        if any(bool(peer.payload.get("stopped")) for peer in gathered):
+        if not gathered or any(bool(peer.payload.get("stopped")) for peer in gathered):
             return None
+        if all(not peer.payload.get("entries") for peer in gathered):
+            return {}
+        expected_entry_keys = [entry["key"] for entry in gathered[0].payload["entries"]]
+        if [
+            contribution.key for _, contribution in playoff_items
+        ] != expected_entry_keys or any(
+            [entry["key"] for entry in peer.payload["entries"]] != expected_entry_keys
+            for peer in gathered[1:]
+        ):
+            raise ValueError("shard playoff gather key mismatch across ranks")
 
         playoff_stopped = False
         playoff_error = None
@@ -5112,19 +5156,9 @@ class PreparationJob:
                     if self.session._stop.is_set():
                         playoff_stopped = True
                         break
-                    peer_entries = []
-                    for peer in gathered:
-                        entries = peer.payload["entries"]
-                        if item_idx >= len(entries):
-                            raise ValueError(
-                                "shard playoff gather length mismatch across ranks"
-                            )
-                        entry = entries[item_idx]
-                        if entry["key"] != contribution.key:
-                            raise ValueError(
-                                "shard playoff gather key mismatch across ranks"
-                            )
-                        peer_entries.append(entry)
+                    peer_entries = [
+                        peer.payload["entries"][item_idx] for peer in gathered
+                    ]
                     total_rejected = sum(
                         int(entry["rejected_count"]) for entry in peer_entries
                     )
@@ -5334,6 +5368,8 @@ class PreparationJob:
         )
         if root_exception is not None:
             raise root_exception
+        if not broadcast:
+            return None
         root_result = next(
             (peer.payload for peer in broadcast if peer.payload.get("root")),
             None,
@@ -5364,16 +5400,19 @@ class PreparationJob:
             )
         return resolved
 
-    def _consolidate(self, pending, selections):
-        if not pending:
+    def _consolidate(self, pending, selections, wave_keys=()):
+        playoff_enabled = self._shard_playoff_enabled()
+        if not pending and not (playoff_enabled and wave_keys):
             return
         playoff_winners = None
         playoff_stopped = False
         playoff_keys = set()
-        if self._shard_playoff_enabled():
+        if playoff_enabled:
             playoff_items = list(pending)
-            if playoff_items:
-                playoff_winners = yield from self._consolidate_playoff(playoff_items)
+            if playoff_items or wave_keys:
+                playoff_winners = yield from self._consolidate_playoff(
+                    playoff_items, wave_keys=wave_keys
+                )
                 playoff_keys = {item[1].key for item in playoff_items}
                 if playoff_winners is None:
                     playoff_stopped = True
@@ -5502,15 +5541,44 @@ class PreparationJob:
         yield from self._pump_pipeline(None)
         pending = []
         pending_names = set()
+        wave_keys = []
+        wave_names = set()
+        playoff_enabled = self._shard_playoff_enabled()
         batch_collectives_done = False
         for obligation in obligations:
             request = obligation.request
             plan = request.plan
-            if pending_names.intersection(request.dependencies) or (
-                pending and request.collective is not None
+            obligation_deps = {
+                dep for item in obligation.requests for dep in item.dependencies
+            }
+            if (
+                pending_names.intersection(obligation_deps)
+                or (pending and request.collective is not None)
+                or wave_names.intersection(obligation_deps)
+                or (wave_keys and request.collective is not None)
             ):
-                yield from self._consolidate(pending, selections)
+                yield from self._consolidate(pending, selections, wave_keys)
                 pending_names.clear()
+                wave_keys.clear()
+                wave_names.clear()
+            if (
+                playoff_enabled
+                and self.autotune
+                and not self.session.cache_only
+                and not obligation.warm_shortcut
+                and all(
+                    item.collective is None and item.plan.override is None
+                    for item in obligation.requests
+                )
+                and any(
+                    item.plan not in self._selected_configs
+                    for item in obligation.requests
+                )
+            ):
+                wave_keys.append(
+                    tuple(sorted(item.name for item in obligation.requests))
+                )
+                wave_names.update(item.name for item in obligation.requests)
             self._active_request = request
             if not batch_collectives_done and id(obligation) in terminal_ids:
                 batch_collectives_done = True
@@ -5591,7 +5659,10 @@ class PreparationJob:
                             obligation, obligation.configuration.default, "default"
                         )
             yield from self._install_obligation(obligation, selections)
-        yield from self._consolidate(pending, selections)
+        yield from self._consolidate(pending, selections, wave_keys)
+        pending_names.clear()
+        wave_keys.clear()
+        wave_names.clear()
         if self.session._cache is not None:
             with self._timing.span("cache_save"):
                 self.session._cache.flush()

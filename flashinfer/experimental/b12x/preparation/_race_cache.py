@@ -43,17 +43,23 @@ class RaceCache:
         self.connection = sqlite3.connect(self.path, timeout=30, isolation_level=None)
         try:
             self.connection.execute("PRAGMA busy_timeout=30000")
-            self.connection.execute("PRAGMA synchronous=NORMAL")
             self.connection.execute("PRAGMA wal_autocheckpoint=1000")
             self.connection.execute(
                 f"PRAGMA journal_size_limit={_WAL_JOURNAL_SIZE_LIMIT_BYTES}"
             )
             self.connection.execute("PRAGMA temp_store=MEMORY")
             self.connection.execute("PRAGMA cache_size=-16384")
-            if not (existed and self._schema_ready()):
+            if existed and self._schema_ready():
+                wal_mode = True
+            else:
                 # Serialize WAL/schema initialization across simultaneous rank startups.
                 with FileLock(str(self.path) + ".lock", timeout=30):
-                    self.connection.execute("PRAGMA journal_mode=WAL")
+                    mode_row = self.connection.execute(
+                        "PRAGMA journal_mode=WAL"
+                    ).fetchone()
+                    wal_mode = (
+                        mode_row is not None and str(mode_row[0]).lower() == "wal"
+                    )
                     self.connection.execute(
                         "CREATE TABLE IF NOT EXISTS races_v1 ("
                         "key TEXT PRIMARY KEY, measured_count INTEGER NOT NULL, "
@@ -77,6 +83,8 @@ class RaceCache:
                     self.connection.execute(
                         "CREATE INDEX IF NOT EXISTS ledger_v1_key ON ledger_v1 (key)"
                     )
+            if wal_mode:
+                self.connection.execute("PRAGMA synchronous=NORMAL")
         except BaseException:
             self.connection.close()
             raise

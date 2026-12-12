@@ -58,7 +58,9 @@ def _warm_session(tmp_path: Path, monkeypatch, *, rank: int = 0, **kwargs):
     return engine
 
 
-def _run_sharded_sessions(engines, requests_by_rank, *, step_log=None):
+def _run_sharded_sessions(
+    engines, requests_by_rank, *, step_log=None, collective_log=None
+):
     """Drive multiple PreparationSessions together with full cache/tuning/collective exchanges."""
     jobs = [
         engine.begin(reqs)
@@ -93,6 +95,8 @@ def _run_sharded_sessions(engines, requests_by_rank, *, step_log=None):
             reqs = tuple(state.ready_collective_tuning for state in states)
             if step_log is not None:
                 step_log.append(("collective_tuning", reqs[0].step))
+            if collective_log is not None:
+                collective_log.append(reqs)
             states = [job.advance(collective_tuning=reqs) for job in jobs]
             continue
 
@@ -1693,3 +1697,331 @@ def test_configure_scratch_preference_rejects_non_mapping_identity(tmp_path):
     with session(tmp_path, compile_workers=0) as eng:
         with pytest.raises(TypeError, match="Mapping identity"):
             eng.configure_scratch_preference(_BadIdentityPolicy())
+
+
+def test_shard_playoff_asymmetric_cancel_single_obligation_no_deadlock(
+    tmp_path, monkeypatch
+):
+    """1-obligation asymmetric cancel_tuning() (pending=[] vs [O1]) exits playoff symmetrically."""
+    _deterministic_timer(monkeypatch)
+    tuning = contract(default=1, values=(1, 2, 4, 8))
+
+    # Case 1A: Rank 0 cancels mid-race on op1 -> rank 0 has pending=[], rank 1 has [op1].
+    e0 = session(tmp_path / "mid_r0", compile_workers=0, shard_playoff=True)
+    e1 = session(tmp_path / "mid_r1", compile_workers=0, shard_playoff=True)
+    try:
+        e0.configure_tuning_shard(0, (0, 1))
+        e1.configure_tuning_shard(1, (0, 1))
+
+        def make_req(rank: int):
+            base = _scratch_request("op1", tuning=tuning, scale=128)
+            orig_bench = base.benchmark_call
+
+            def bench(state):
+                if rank == 0:
+                    e0.cancel_tuning()
+                return orig_bench(state)
+
+            return replace(base, benchmark_call=bench)
+
+        steps = []
+        exchanges = []
+        r0, r1 = _run_sharded_sessions(
+            (e0, e1),
+            ((make_req(0),), (make_req(1),)),
+            step_log=steps,
+            collective_log=exchanges,
+        )
+        assert ("collective_tuning", "playoff_gather") in steps
+        assert ("collective_tuning", "playoff_result") not in steps
+        gather = next(reqs for reqs in exchanges if reqs[0].step == "playoff_gather")
+        assert gather[0].key == gather[1].key
+        assert gather[0].payload["stopped"] is True
+        assert gather[0].payload["entries"] == ()
+        assert gather[1].payload["stopped"] is False
+        assert len(gather[1].payload["entries"]) == 1
+        assert r0.selections["op1"].source == "default"
+        assert r1.selections["op1"].source == "default"
+        assert e0._cache.records == {}
+        assert e1._cache.records == {}
+    finally:
+        e0.close()
+        e1.close()
+
+    # Case 1B: Rank 0 cancels before _configure() on a cold cache (after cache sync).
+    e0 = session(tmp_path / "pre_r0", compile_workers=0, shard_playoff=True)
+    e1 = session(tmp_path / "pre_r1", compile_workers=0, shard_playoff=True)
+    try:
+        e0.configure_tuning_shard(0, (0, 1))
+        e1.configure_tuning_shard(1, (0, 1))
+        e0._tuning_cache_synchronized = True
+        e1._tuning_cache_synchronized = True
+        e0.cancel_tuning()
+
+        steps = []
+        exchanges = []
+        r0, r1 = _run_sharded_sessions(
+            (e0, e1),
+            (
+                (_scratch_request("op1", tuning=tuning, scale=128),),
+                (_scratch_request("op1", tuning=tuning, scale=128),),
+            ),
+            step_log=steps,
+            collective_log=exchanges,
+        )
+        assert ("collective_tuning", "playoff_gather") in steps
+        assert ("collective_tuning", "playoff_result") not in steps
+        gather = next(reqs for reqs in exchanges if reqs[0].step == "playoff_gather")
+        assert gather[0].key == gather[1].key
+        assert gather[0].payload["stopped"] is True
+        assert gather[0].payload["entries"] == ()
+        assert gather[1].payload["stopped"] is False
+        assert len(gather[1].payload["entries"]) == 1
+        assert r0.selections["op1"].source == "default"
+        assert r1.selections["op1"].source == "default"
+        assert e0._cache.records == {}
+        assert e1._cache.records == {}
+    finally:
+        e0.close()
+        e1.close()
+
+
+def test_shard_playoff_asymmetric_cancel_two_obligations_wave_key_and_exit(
+    tmp_path, monkeypatch
+):
+    """2-obligation asymmetric cancel_tuning() ([O1] vs [O1, O2]) shares wave batch_key and exits."""
+    from .test_defaults import Query
+
+    _deterministic_timer(monkeypatch)
+    tuning = contract(default=1, values=(1, 2, 4, 8))
+
+    def make_pair(rank: int, *, cancel_on: str, engine, dependent: bool = False):
+        reqs = []
+        for idx, (name, rows) in enumerate((("op1", 3), ("op2", 5))):
+            base = _scratch_request(name, tuning=tuning, scale=128)
+            plan = replace(base.plan, query=Query(rows))
+            orig_bench = base.benchmark_call
+
+            def bench(state, orig=orig_bench, op_name=name):
+                if rank == 0 and op_name == cancel_on:
+                    engine.cancel_tuning()
+                return orig(state)
+
+            reqs.append(
+                replace(
+                    base,
+                    plan=plan,
+                    dependencies=("op1",) if dependent and idx == 1 else (),
+                    benchmark_call=bench,
+                )
+            )
+        return tuple(reqs)
+
+    # Case 2A: Independent wave [op1, op2]; rank 0 finishes op1 then cancels during op2.
+    # Rank 0 enters playoff_gather with entries=[op1], rank 1 with entries=[op1, op2].
+    e0 = session(tmp_path / "two_r0", compile_workers=0, shard_playoff=True)
+    e1 = session(tmp_path / "two_r1", compile_workers=0, shard_playoff=True)
+    try:
+        e0.configure_tuning_shard(0, (0, 1))
+        e1.configure_tuning_shard(1, (0, 1))
+        steps = []
+        exchanges = []
+        r0, r1 = _run_sharded_sessions(
+            (e0, e1),
+            (
+                make_pair(0, cancel_on="op2", engine=e0),
+                make_pair(1, cancel_on="op2", engine=e1),
+            ),
+            step_log=steps,
+            collective_log=exchanges,
+        )
+        assert ("collective_tuning", "playoff_gather") in steps
+        assert ("collective_tuning", "playoff_result") not in steps
+        gather = next(reqs for reqs in exchanges if reqs[0].step == "playoff_gather")
+        assert gather[0].key == gather[1].key
+        assert gather[0].payload["stopped"] is True
+        assert len(gather[0].payload["entries"]) == 1
+        assert gather[1].payload["stopped"] is False
+        assert len(gather[1].payload["entries"]) == 2
+        for res in (r0, r1):
+            assert res.selections["op1"].source == "default"
+            assert res.selections["op2"].source == "default"
+        assert e0._cache.records == {}
+        assert e1._cache.records == {}
+    finally:
+        e0.close()
+        e1.close()
+
+    # Case 2B: Independent wave [op1, op2]; rank 0 cancels during op1 so op2 hits _warmup_only.
+    # Both ranks must still derive the exact same wave batch_key across [op1, op2].
+    e0 = session(tmp_path / "two_early_r0", compile_workers=0, shard_playoff=True)
+    e1 = session(tmp_path / "two_early_r1", compile_workers=0, shard_playoff=True)
+    try:
+        e0.configure_tuning_shard(0, (0, 1))
+        e1.configure_tuning_shard(1, (0, 1))
+        steps = []
+        exchanges = []
+        r0, r1 = _run_sharded_sessions(
+            (e0, e1),
+            (
+                make_pair(0, cancel_on="op1", engine=e0),
+                make_pair(1, cancel_on="op1", engine=e1),
+            ),
+            step_log=steps,
+            collective_log=exchanges,
+        )
+        assert ("collective_tuning", "playoff_gather") in steps
+        assert ("collective_tuning", "playoff_result") not in steps
+        gather = next(reqs for reqs in exchanges if reqs[0].step == "playoff_gather")
+        assert gather[0].key == gather[1].key
+        assert gather[0].payload["stopped"] is True
+        assert gather[0].payload["entries"] == ()
+        assert gather[1].payload["stopped"] is False
+        assert len(gather[1].payload["entries"]) == 2
+        for res in (r0, r1):
+            assert res.selections["op1"].source == "default"
+            assert res.selections["op2"].source == "default"
+    finally:
+        e0.close()
+        e1.close()
+
+    # Case 2C: Dependent waves op1 -> op2; rank 0 cancels during op1 -> both flush wave 1 then wave 2.
+    e0 = session(tmp_path / "dep_r0", compile_workers=0, shard_playoff=True)
+    e1 = session(tmp_path / "dep_r1", compile_workers=0, shard_playoff=True)
+    try:
+        e0.configure_tuning_shard(0, (0, 1))
+        e1.configure_tuning_shard(1, (0, 1))
+        exchanges = []
+        r0, r1 = _run_sharded_sessions(
+            (e0, e1),
+            (
+                make_pair(0, cancel_on="op1", engine=e0, dependent=True),
+                make_pair(1, cancel_on="op1", engine=e1, dependent=True),
+            ),
+            collective_log=exchanges,
+        )
+        gathers = [reqs for reqs in exchanges if reqs[0].step == "playoff_gather"]
+        assert len(gathers) == 2
+        assert gathers[0][0].key == gathers[0][1].key
+        assert gathers[1][0].key == gathers[1][1].key
+        assert gathers[0][0].key != gathers[1][0].key
+        for res in (r0, r1):
+            assert res.selections["op1"].source == "default"
+            assert res.selections["op2"].source == "default"
+    finally:
+        e0.close()
+        e1.close()
+
+
+def test_shard_playoff_cancelled_job_advance_empty_collective_tuning(
+    tmp_path, monkeypatch
+):
+    """Direct job.advance(collective_tuning=()) releases a cancelled rank on playoff_gather/result."""
+    from .test_defaults import Query
+
+    _deterministic_timer(monkeypatch)
+    tuning = contract(default=1, values=(1, 2, 4, 8))
+
+    # Case A: Release cancelled rank awaiting playoff_gather.
+    with session(tmp_path / "gather", compile_workers=0, shard_playoff=True) as eng:
+        eng.configure_tuning_shard(0, (0, 1))
+        requests = tuple(
+            replace(
+                base := _scratch_request(f"q{i}", tuning=tuning, scale=128),
+                plan=replace(base.plan, query=Query(3 + i)),
+            )
+            for i in range(2)
+        )
+        job = eng.begin(requests)
+        snap = job.advance().ready_cache
+        assert snap is not None
+        progress = job.advance(cache=(snap, snap))
+        while not progress.done and progress.ready_collective_tuning is None:
+            progress = job.advance()
+        assert progress.ready_collective_tuning is not None
+        assert progress.ready_collective_tuning.step == "playoff_gather"
+        # Empty exchange is still rejected before cancel_tuning().
+        with pytest.raises(ValueError, match="collective tuning exchange"):
+            job.advance(collective_tuning=())
+        eng.cancel_tuning()
+        progress = job.advance(collective_tuning=())
+        while not progress.done:
+            progress = job.advance()
+        res = job.result()
+        assert res.selections["q0"].source == "default"
+        assert res.selections["q1"].source == "default"
+        assert eng._cache.records == {}
+
+    # Case B: Release cancelled rank awaiting playoff_result.
+    with session(tmp_path / "result", compile_workers=0, shard_playoff=True) as eng:
+        eng.configure_tuning_shard(1, (0, 1))
+        req = _scratch_request("op", tuning=tuning, scale=128)
+        job = eng.begin((req,))
+        snap = job.advance().ready_cache
+        assert snap is not None
+        progress = job.advance(cache=(snap, snap))
+        while not progress.done and progress.ready_collective_tuning is None:
+            progress = job.advance()
+        gather_req = progress.ready_collective_tuning
+        assert gather_req is not None and gather_req.step == "playoff_gather"
+        # Feed a valid 2-rank playoff_gather exchange so non-root rank 1 advances to playoff_result.
+        peer0 = replace(
+            gather_req,
+            payload={
+                "stopped": False,
+                "entries": [
+                    {
+                        **gather_req.payload["entries"][0],
+                        "candidate_index": 0,
+                        "latency_us": 5.0,
+                    }
+                ],
+            },
+        )
+        progress = job.advance(collective_tuning=(peer0, gather_req))
+        while not progress.done and progress.ready_collective_tuning is None:
+            progress = job.advance()
+        assert progress.ready_collective_tuning is not None
+        assert progress.ready_collective_tuning.step == "playoff_result"
+        with pytest.raises(ValueError, match="collective tuning exchange"):
+            job.advance(collective_tuning=())
+        eng.cancel_tuning()
+        progress = job.advance(collective_tuning=())
+        while not progress.done:
+            progress = job.advance()
+        res = job.result()
+        assert res.selections["op"].source == "default"
+        assert eng._cache.records == {}
+
+    # Case C: Non-playoff step (warm_agree) still rejects collective_tuning=() even when cancelled.
+    with _warm_session(
+        tmp_path / "warm", monkeypatch, warm_fast_path=True, shard_playoff=True
+    ) as eng:
+        eng.configure_tuning_shard(0, (0, 1))
+        eng._tuning_cache_synchronized = True
+        job = eng.begin((_scratch_request("op", tuning=tuning, scale=128),))
+        progress = job.advance()
+        assert progress.ready_collective_tuning is not None
+        assert progress.ready_collective_tuning.step == "warm_agree"
+        eng.cancel_tuning()
+        with pytest.raises(ValueError, match="collective tuning exchange"):
+            job.advance(collective_tuning=())
+        job.close()
+
+
+def test_effective_collective_rounds_and_race_cache_wal_synchronous(tmp_path):
+    """effective_collective_rounds clamps to COLLECTIVE_MAX_ROUNDS; RaceCache sets synchronous=NORMAL on WAL."""
+    assert (
+        _measurement.effective_collective_rounds(20)
+        == _measurement.COLLECTIVE_MAX_ROUNDS
+    )
+    assert _measurement.effective_collective_rounds(6) == 6
+
+    cache = RaceCache(tmp_path / "wal.sqlite3")
+    try:
+        mode = cache.connection.execute("PRAGMA journal_mode").fetchone()[0]
+        sync = cache.connection.execute("PRAGMA synchronous").fetchone()[0]
+        assert str(mode).lower() == "wal"
+        assert int(sync) == 1  # NORMAL
+    finally:
+        cache.close()

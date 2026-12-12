@@ -28,6 +28,11 @@ COLLECTIVE_MAX_ROUNDS = 15
 _COLLECTIVE_T_CRITICAL = {3: 9.925, 6: 4.033, 9: 3.356, 12: 3.106, 15: 2.977}
 
 
+def effective_collective_rounds(rounds: int) -> int:
+    """Clamp requested measurement rounds to the collective adaptive budget."""
+    return min(rounds, COLLECTIVE_MAX_ROUNDS)
+
+
 def _collective_pair_separated(values):
     count = len(values[0])
     critical = _COLLECTIVE_T_CRITICAL.get(count)
@@ -538,7 +543,7 @@ def measure_race_steps(
             raise ValueError(
                 "adaptive collective measurement requires a coordinated pair"
             )
-        rounds = min(rounds, COLLECTIVE_MAX_ROUNDS)
+        rounds = effective_collective_rounds(rounds)
         eliminate = False
     elif eliminate:
         eliminate = rounds > SURVIVOR_ROUNDS

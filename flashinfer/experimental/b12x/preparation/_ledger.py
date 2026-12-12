@@ -24,10 +24,10 @@ from dataclasses import replace
 
 from ._efficiency import AutotuneEffort
 from ._measurement import (
-    COLLECTIVE_MAX_ROUNDS,
     ELIMINATION_MARGIN,
     ROUND_BUDGET_US,
     SURVIVOR_ROUNDS,
+    effective_collective_rounds,
 )
 from .tuning import _identity
 
@@ -251,7 +251,7 @@ class RaceLedger:
             "effort": space.autotune_effort.value,
             "protocol": {
                 "rounds": (
-                    min(session.rounds, COLLECTIVE_MAX_ROUNDS)
+                    effective_collective_rounds(session.rounds)
                     if self.kind == "collective"
                     else session.rounds
                 ),

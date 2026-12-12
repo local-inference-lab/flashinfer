@@ -13,8 +13,8 @@ from ._cache import digest
 from ._efficiency import AutotuneEffort
 from ._ledger import RaceLedger
 from ._measurement import (
-    COLLECTIVE_MAX_ROUNDS,
     capture_benchmark_call,
+    effective_collective_rounds,
     no_compilation,
 )
 from .tuning import CollectiveBucket
@@ -604,10 +604,6 @@ def select_collective_polish_indices(
     return tuple(sorted(polish))
 
 
-def _effective_collective_rounds(job) -> int:
-    return min(job.session.rounds, COLLECTIVE_MAX_ROUNDS)
-
-
 def _use_staged_collective_search(job, obligation) -> bool:
     if not getattr(job.session, "staged_collective_search", False):
         return False
@@ -644,7 +640,7 @@ def batch_select_cached(job, obligations, selections):
             continue
         groups.setdefault(request.collective.ranks, []).append(obligation)
     resolved_total = 0
-    effective_rounds = _effective_collective_rounds(job)
+    effective_rounds = effective_collective_rounds(job.session.rounds)
     previous_request = job._active_request
     previous_candidate_count = job._candidate_count
     previous_global_candidate_count = job._global_candidate_count
@@ -909,7 +905,7 @@ def select(job, obligation, selections):
         (assignment.to_dict(), contract.config_payload(config).to_dict())
         for assignment, config in obligation.candidates
     )
-    effective_rounds = _effective_collective_rounds(job)
+    effective_rounds = effective_collective_rounds(job.session.rounds)
     staged_search = _use_staged_collective_search(job, obligation)
     peers = yield from exchange(
         requirement,
