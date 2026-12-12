@@ -498,6 +498,7 @@ class PagedPersistentMergeKernel:
         analytic_laguna_decode_graph: bool = False,
         pair_bf16_partial_loads: bool = False,
         vector_output: bool = True,
+        allow_finite_states: bool = True,
     ):
         self.dtype = dtype
         self.vector_output = bool(vector_output)
@@ -520,8 +521,10 @@ class PagedPersistentMergeKernel:
             )
         self.analytic_laguna_decode_graph = bool(analytic_laguna_decode_graph)
         self.pair_bf16_partial_loads = bool(pair_bf16_partial_loads)
+        self.allow_finite_states = bool(allow_finite_states)
         self.finite_bf16_decode_graph = bool(
-            (self.regular_decode_graph or self.analytic_laguna_decode_graph)
+            self.allow_finite_states
+            and (self.regular_decode_graph or self.analytic_laguna_decode_graph)
             and self.dtype is cutlass.BFloat16
             and self.dtype_partial is cutlass.BFloat16
             and self.head_dim == 128

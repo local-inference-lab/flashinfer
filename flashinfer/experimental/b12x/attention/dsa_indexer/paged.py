@@ -277,7 +277,8 @@ def _gather_shared_paged_supertile_kernel(
             mask=token_mask & (page_cols < page_table_width),
             other=-1,
         )
-        valid_tokens = token_mask & (page_ids >= 0)
+        global_token_offsets = source_page_offset * page_size + token_offsets
+        valid_tokens = token_mask & (page_ids >= 0) & (global_token_offsets < bound)
         # Packed multi-group allocations can span more than 4 GiB. Keep address
         # math 64-bit even though the logical page IDs themselves are int32.
         page_byte_offsets = page_ids.to(tl.int64) * cache_row_stride_bytes

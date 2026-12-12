@@ -810,6 +810,7 @@ def s2_qk_rope_regs_mg_glm(
     kv_cache_u8: cute.Tensor,
     index_base_ptr: Int64,
     warp_first_cand: Int32,
+    valid_count: Int32,
     lane: Int32,
     page_block_size: Int32,
     stride_kv_block: Int64,
@@ -835,7 +836,10 @@ def s2_qk_rope_regs_mg_glm(
     gid = lane >> Int32(2)
     tid = lane & Int32(3)
     entry = warp_first_cand + gid
-    idx = _ld_global_index_i32(index_base_ptr, entry, coherent_loads=coherent_loads)
+    idx = _ld_valid_global_index_i32(
+        index_base_ptr, entry, valid_count, coherent_loads=coherent_loads
+    )
+    valid_idx = idx >= Int32(0)
     if cutlass.const_expr(scale_format == 2):
         rope_base = _nvfp4_rope_base_off(
             idx,
@@ -848,13 +852,15 @@ def s2_qk_rope_regs_mg_glm(
     hi0 = cutlass.const_expr(valid_hpb > 8)
 
     if cutlass.const_expr(scale_format == 2 and fp8_rope):
-        rope_scale, _, _, _ = ld_global_v4_f32(
-            get_ptr_as_int64(
-                kv_cache_u8,
-                rope_base
-                + Int64(_NVFP4_FP8_ROPE_SCALE_OFFSET - _NVFP4_ROPE_GMEM_OFFSET),
+        rope_scale = Float32(0.0)
+        if valid_idx:
+            rope_scale, _, _, _ = ld_global_v4_f32(
+                get_ptr_as_int64(
+                    kv_cache_u8,
+                    rope_base
+                    + Int64(_NVFP4_FP8_ROPE_SCALE_OFFSET - _NVFP4_ROPE_GMEM_OFFSET),
+                )
             )
-        )
     else:
         rope_scale = Float32(1.0)
 
@@ -862,29 +868,32 @@ def s2_qk_rope_regs_mg_glm(
         ko = Int32(ks) * Int32(16)
         # decode_math.s2_qk_rope_bf16 B packing: b0 = rope[ko + tid*2 .. +1],
         # b1 = rope[ko + tid*2 + 8 .. +9] of this entry's rope row.
-        if cutlass.const_expr(scale_format == 2 and fp8_rope):
-            b0 = _ld_global_nvfp4_fp8_rope_bfloat2(
-                kv_cache_u8, rope_base, ko + tid * Int32(2), rope_scale
-            )
-            b1 = _ld_global_nvfp4_fp8_rope_bfloat2(
-                kv_cache_u8,
-                rope_base,
-                ko + tid * Int32(2) + Int32(8),
-                rope_scale,
-            )
-        else:
-            b0 = _ld_global_glm_rope_u32(
-                kv_cache_u8,
-                rope_base,
-                ko + tid * Int32(2),
-                coherent_loads=coherent_loads,
-            )
-            b1 = _ld_global_glm_rope_u32(
-                kv_cache_u8,
-                rope_base,
-                ko + tid * Int32(2) + Int32(8),
-                coherent_loads=coherent_loads,
-            )
+        b0 = Uint32(0)
+        b1 = Uint32(0)
+        if valid_idx:
+            if cutlass.const_expr(scale_format == 2 and fp8_rope):
+                b0 = _ld_global_nvfp4_fp8_rope_bfloat2(
+                    kv_cache_u8, rope_base, ko + tid * Int32(2), rope_scale
+                )
+                b1 = _ld_global_nvfp4_fp8_rope_bfloat2(
+                    kv_cache_u8,
+                    rope_base,
+                    ko + tid * Int32(2) + Int32(8),
+                    rope_scale,
+                )
+            else:
+                b0 = _ld_global_glm_rope_u32(
+                    kv_cache_u8,
+                    rope_base,
+                    ko + tid * Int32(2),
+                    coherent_loads=coherent_loads,
+                )
+                b1 = _ld_global_glm_rope_u32(
+                    kv_cache_u8,
+                    rope_base,
+                    ko + tid * Int32(2) + Int32(8),
+                    coherent_loads=coherent_loads,
+                )
         base = Int32(ks) * Int32(4)
         d0, d1, d2, d3 = mma_m16n8k16_f32_bf16(
             qk0[0],
@@ -14256,6 +14265,7 @@ class UnifiedPrefillMGKernel:
                                 rope_cache,
                                 index_base_ptr,
                                 warp_first_cand,
+                                split_cand_end - split_cand_start,
                                 lane,
                                 rope_pbs,
                                 rope_stride,
@@ -14428,6 +14438,7 @@ class UnifiedPrefillMGKernel:
                                 rope_cache,
                                 index_base_ptr,
                                 warp_first_cand,
+                                split_cand_end - split_cand_start,
                                 lane,
                                 rope_pbs,
                                 rope_stride,
@@ -14483,6 +14494,7 @@ class UnifiedPrefillMGKernel:
                                 rope_cache,
                                 index_base_ptr,
                                 warp_first_cand,
+                                split_cand_end - split_cand_start,
                                 lane,
                                 rope_pbs,
                                 rope_stride,

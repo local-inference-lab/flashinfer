@@ -4191,14 +4191,10 @@ class PagedForwardKernel:
                     if const_expr(self.msa_block_sparse)
                     else token_idx - page_iter * page_size
                 )
-            if const_expr(self.msa_block_sparse and self.entries_per_block > 1):
-                row_valid = row_idx < valid_rows
-                page_id = Int32(0)
-                if row_valid:
-                    page_id = mPageTable[request_idx, page_iter]
-            else:
+            row_valid = row_idx < valid_rows
+            page_id = Int32(0)
+            if row_valid:
                 page_id = mPageTable[request_idx, page_iter]
-                row_valid = row_idx < valid_rows
             row_byte_base = (
                 (
                     Int64(Uint32(page_id)) * Int64(page_stride_bytes)

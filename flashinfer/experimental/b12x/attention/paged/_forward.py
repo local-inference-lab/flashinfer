@@ -650,6 +650,7 @@ def _build_merge_kernel(
     analytic_laguna_decode_graph: bool,
     pair_bf16_partial_loads: bool,
     vector_output: bool = True,
+    allow_finite_states: bool = True,
 ) -> PagedPersistentMergeKernel:
     cutlass_dtype = _torch_to_cutlass_dtype(dtype)
     merge_vec_size = head_dim // 32
@@ -692,6 +693,7 @@ def _build_merge_kernel(
         analytic_laguna_decode_graph=analytic_laguna_decode_graph,
         pair_bf16_partial_loads=pair_bf16_partial_loads,
         vector_output=vector_output,
+        allow_finite_states=allow_finite_states,
     )
 
 
@@ -1949,6 +1951,9 @@ def paged_attention_forward(
                 ),
             )
         else:
+            merge_allow_finite_states = not (
+                has_attention_sink_bias or plan.msa_block_sparse
+            )
             merge_kernel = _build_merge_kernel(
                 output.dtype,
                 plan.head_dim_vo,
@@ -1960,6 +1965,7 @@ def paged_attention_forward(
                 merge_analytic_laguna_decode_graph,
                 pair_bf16_merge_partial_loads,
                 vector_output=merge_vector_output,
+                allow_finite_states=merge_allow_finite_states,
             )
             total_num_rows_arg = (
                 None
@@ -2003,10 +2009,11 @@ def paged_attention_forward(
                 merge_analytic_laguna_decode_graph,
                 pair_bf16_merge_partial_loads,
                 int(merge_vector_output),
+                int(merge_allow_finite_states),
             )
             merge_spec = KernelCompileSpec.from_key(
                 "attention.paged.merge",
-                12,
+                13,
                 merge_cache_key,
                 labels=(
                     "tmp_output",
@@ -2024,6 +2031,7 @@ def paged_attention_forward(
                     "analytic_laguna_decode_graph",
                     "pair_bf16_partial_loads",
                     "vector_output",
+                    "allow_finite_states",
                 ),
             )
         if _compile_only:
