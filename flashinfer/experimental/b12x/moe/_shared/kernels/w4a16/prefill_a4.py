@@ -56,7 +56,9 @@ from cutlass.cutlass_dsl import Float32, Int32, Int64, T, Uint32, Uint64, dsl_us
 from b12x._lib.intrinsics.packed import bfloat2_to_float2_scaled, pack_f32x2_to_bfloat2
 from b12x._lib.intrinsics.memory import (
     cp_async4_shared_global,
+    cp_async4_shared_global_l2hint,
     cp_async_u32_shared_global,
+    create_l2_evict_first_policy,
     get_ptr_as_int64,
     ld_global_nc_v4_u32,
     ld_shared_v2_u32,
@@ -574,7 +576,7 @@ class A4PackedPrefillGemm:
     # -- staging -------------------------------------------------------------------
 
     @cute.jit
-    def _copy_chunk(self, dst, src, n_tile, chunk):
+    def _copy_chunk(self, dst, src, n_tile, chunk, l2_policy=None):
         if cutlass.const_expr(self.fc1_half_slab):
             if n_tile * Int32(2) + (chunk & Int32(1)) < Int32(
                 self.intermediate_size // 64
@@ -583,7 +585,10 @@ class A4PackedPrefillGemm:
             else:
                 st_shared_v4_u32(dst, Uint32(0), Uint32(0), Uint32(0), Uint32(0))
         else:
-            cp_async4_shared_global(dst, src)
+            if cutlass.const_expr(l2_policy is not None):
+                cp_async4_shared_global_l2hint(dst, src, l2_policy)
+            else:
+                cp_async4_shared_global(dst, src)
 
     @cute.jit
     def _csf_row_group(self, n_tile: Int32, rg_idx: Int32) -> Int32:
@@ -726,12 +731,16 @@ class A4PackedPrefillGemm:
                 cp_async_u32_shared_global(
                     stage_base + dst, src + Int64(k_tile) * Int64(4)
                 )
+        l2_policy = None
+        if cutlass.const_expr(not self.fc1):
+            l2_policy = create_l2_evict_first_policy()
         for src, dst, chunk in b_desc:
             self._copy_chunk(
                 stage_base + dst,
                 src + Int64(k_tile) * Int64((TILE_K // 16) * (self.size_n // 64) * 512),
                 n_tile,
                 chunk,
+                l2_policy=l2_policy,
             )
         if cutlass.const_expr(self.csf_inline_scales):
             self._csf_stage(
@@ -754,6 +763,7 @@ class A4PackedPrefillGemm:
                     s_src + Int64(k_tile) * Int64((TILE_K // 16) * self.size_n),
                     n_tile,
                     (tid >> Int32(2)) & Int32(3),
+                    l2_policy=l2_policy,
                 )
 
     # -- mainloop ------------------------------------------------------------------
@@ -1641,7 +1651,7 @@ def _compile_a4_kernels(
         int(intermediate_size),
         int(topk),
         bool(fast_math),
-        7,
+        8,
         int(terms),
         warps,
         swiglu_limit,
@@ -1711,7 +1721,7 @@ def _compile_a4_kernels(
                 Int32(1),
                 stream,
                 compile_spec=KernelCompileSpec.from_key(
-                    f"moe.w4a16.a4_prefill.{phase}", 7, phase_key
+                    f"moe.w4a16.a4_prefill.{phase}", 8, phase_key
                 ),
             )
         )
