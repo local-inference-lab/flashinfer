@@ -2379,23 +2379,81 @@ def test_skipping_selected_priming_preserves_candidate_execution_and_cached_rest
         assert sorted(candidates) == [3, 6, 12]
 
 
-def test_skipping_priming_preserves_program_checks_and_failure_cleanup(tmp_path):
+def test_skipping_priming_preserves_program_checks_and_failure_cleanup(
+    tmp_path, monkeypatch
+):
+    from b12x._lib import compile_plan, compile_pool
     from b12x._lib.compile_plan import ProgramKey, record_program
+    from b12x._lib.compile_pool import CompilationPlan, CompileJob
+    from b12x.preparation import session as session_module
 
     events = []
+    declared = ProgramKey("cute", "0" * 64, "declared_dep")
+    undeclared_triton = ProgramKey("triton", "c" * 64, "route_plan")
+    undeclared_cute_named = ProgramKey("cute", "b" * 64, "quant.nvfp4_csf_pair")
+    undeclared_cute_unnamed = ProgramKey("cute", "a" * 64, "")
+
+    dep_job = CompileJob.create("test:declared_dep")
+    monkeypatch.setattr(
+        session_module,
+        "describe_compilation",
+        lambda job: CompilationPlan(job, (declared,)),
+    )
+    monkeypatch.setattr(
+        compile_pool,
+        "describe_compilation",
+        lambda job: CompilationPlan(job, (declared,)),
+    )
+    monkeypatch.setattr(session_module, "compile_in_process", lambda plans: None)
+    monkeypatch.setattr(compile_pool, "compile_in_process", lambda plans: None)
+    monkeypatch.setattr(
+        session_module,
+        "compiled_program_available",
+        lambda key: key == declared,
+    )
+    monkeypatch.setattr(
+        compile_plan,
+        "compiled_program_available",
+        lambda key: key == declared,
+    )
+
+    def dep_bind(state):
+        record_program(declared)
+        return PreparedCall(run=lambda: None)
 
     def bind(state):
-        record_program(ProgramKey("cute", "a" * 64, "undeclared"))
+        record_program(declared)
+        record_program(undeclared_triton)
+        record_program(undeclared_cute_named)
+        record_program(undeclared_cute_unnamed)
         return PreparedCall(
             run=lambda: pytest.fail("selected call must not prime"),
             restore=lambda: events.append("restore"),
             close=lambda: events.append("close"),
         )
 
-    req = replace(request(name="undeclared"), prepare_call=bind)
-    with session(tmp_path, prime=False) as engine:
-        with pytest.raises(RuntimeError, match="preparation used undeclared programs"):
-            engine.prepare((req,))
+    dep_base = request(name="dep")
+    dep_plan = replace(dep_base.plan, _compile_jobs=lambda config, device: (dep_job,))
+    dep_req = replace(dep_base, plan=dep_plan, prepare_call=dep_bind)
+    req = replace(
+        request(name="undeclared"),
+        prepare_call=bind,
+        dependencies=("dep",),
+    )
+    with session(tmp_path, prime=False, compile_workers=0) as engine:
+        with pytest.raises(RuntimeError) as exc_info:
+            engine.prepare((dep_req, req))
+        message = str(exc_info.value)
+        expected_details = (
+            f"cute:{'a' * 64}, "
+            f"cute:quant.nvfp4_csf_pair ({'b' * 64}), "
+            f"triton:route_plan ({'c' * 64})"
+        )
+        assert (
+            f"preparation used undeclared programs for undeclared: {expected_details}"
+            in message
+        )
+        assert "declared_dep" not in message
         assert req.plan.prepared is None
         assert events == ["restore", "close"]
     assert events == ["restore", "close"]

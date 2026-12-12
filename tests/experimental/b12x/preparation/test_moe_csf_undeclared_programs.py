@@ -1,0 +1,785 @@
+"""Regression tests for b12x MoE CSF autotune undeclared-program checks.
+
+Covers GB10 (SM121) multi-rank prefill shapes with compressed scale factors
+(CSF), ensuring PreparationSession autotuning never leaks untuned weight-load
+CSF carriers from ``_FusedMoeState.experts`` into ``used - expected`` and that
+prequantized W4A8 route-plan payloads match runtime ``full_route_plan``.
+"""
+
+from __future__ import annotations
+
+from contextlib import nullcontext
+import hashlib
+from dataclasses import dataclass, replace
+from types import MappingProxyType, SimpleNamespace
+
+import pytest
+import torch
+
+from b12x._lib import compile_plan, compile_pool
+from b12x._lib.compile_plan import (
+    CompiledCuTeProgram,
+    ProgramKey,
+    attach_programs,
+    load_materialized_programs,
+    observe_programs,
+    retain_compiled_programs,
+)
+from b12x._lib.compile_pool import CompilationPlan
+from b12x._lib.quant import csf_blocks_tuning
+from b12x._lib.quant.csf_blocks import CsfBlockPayload, Nvfp4CompactBlockPlane
+from b12x._lib.quant.nvfp4_csf import Nvfp4CsfDecoder
+from b12x.moe import fused_moe
+from b12x.moe.fused_moe import ExecutionCapacity, _preparation as moe_prep
+from b12x.moe.fused_moe._impl import (
+    B12XFP4ExpertWeights,
+    _PreparedWeightRepresentation,
+    _w4a8_dynamic_materialized_enabled,
+    plan_b12x_fp4_moe_weights,
+    plan_tp_moe_scratch,
+)
+from b12x.moe.fused_moe._preparation import (
+    _FusedMoeCapacityState,
+    _FusedMoePrograms,
+    _FusedMoeState,
+    _W4A16PrimaryLaunches,
+    _control_snapshot,
+    _dynamic_program_arguments,
+    _dynamic_route_plan_payloads,
+    _lower_caps,
+)
+from b12x.moe.fused_moe._tuning import MoeDecodeConfig, MoeDecodeQuery
+from b12x.moe.fused_moe.planning import (
+    ActivationMode,
+    ActivationSpec,
+    MoEGeometry,
+    plan_weights,
+)
+from b12x.moe.fused_moe.source import (
+    PackedSource,
+    PackedSourceFormat,
+    W13Layout,
+)
+from b12x.moe.fused_moe.weights import PreparedExperts
+from b12x.preparation import (
+    DetectedDevice,
+    DeviceIdentity,
+    FrozenMapping,
+    PreparationSession,
+    PreparedCall,
+)
+from b12x.preparation._cache import SelectionCache
+from b12x.preparation import session as session_module
+
+
+GB10_IDENTITY = DeviceIdentity(
+    vendor="nvidia",
+    compute_capability=(12, 1),
+    sm_count=48,
+    product_name="NVIDIA GB10",
+)
+
+
+def _program(name: str, seed: object, *, dialect: str = "cute") -> CompiledCuTeProgram:
+    digest = hashlib.sha256(repr((dialect, name, seed)).encode()).hexdigest()
+    carrier = object.__new__(CompiledCuTeProgram)
+    carrier.__b12x_programs__ = (ProgramKey(dialect, digest, name),)
+    return carrier
+
+
+@dataclass(frozen=True)
+class _CpuCsfBlockPayload(CsfBlockPayload):
+    """CPU-hostable CsfBlockPayload for host-only PreparationSession tests."""
+
+    def validate(self):
+        return None
+
+
+@dataclass(frozen=True)
+class _CpuCsfPlane(Nvfp4CompactBlockPlane):
+    """Nvfp4CompactBlockPlane exposing cuda:0 metadata without CUDA allocation."""
+
+    @property
+    def fixed(self):
+        return SimpleNamespace(device=torch.device("cuda", 0))
+
+
+def _fake_csf_plane(
+    *,
+    num_experts: int,
+    rows: int,
+    columns: int,
+    quantization: str,
+    destination: int,
+    groups_per_task: int = 8,
+    shared_exceptions: bool = True,
+) -> Nvfp4CompactBlockPlane:
+    """Build a CPU-only Nvfp4CompactBlockPlane with valid geometry metadata."""
+    scales = _CpuCsfBlockPayload(
+        storage=torch.empty(1, dtype=torch.uint8),
+        rows=rows,
+        columns=columns,
+        num_experts=num_experts,
+        quantization=quantization,
+        native_codes=True,
+        group_record_bytes=3,
+        destination=destination,
+        sections=1,
+    )
+    return _CpuCsfPlane(
+        scales=scales,
+        layout=int(destination == 1),
+        groups_per_task=groups_per_task,
+        shared_exceptions=shared_exceptions,
+    )
+
+
+def _fake_prepared_experts(
+    *,
+    num_experts: int,
+    hidden_size: int,
+    intermediate_size: int,
+    source_format: str,
+    quant_mode: str,
+    w13_layout: str,
+    bits: int,
+    destination: int,
+    a4_prefill: bool | None = None,
+) -> tuple[PreparedExperts, set[ProgramKey]]:
+    """Create PreparedExperts carrying an untuned weight-load Nvfp4CsfDecoder."""
+    group = 16 if source_format == "modelopt_nvfp4" else 32
+    quantization = "nvfp4" if source_format == "modelopt_nvfp4" else "mxfp4"
+    first = _fake_csf_plane(
+        num_experts=num_experts,
+        rows=2 * intermediate_size,
+        columns=hidden_size // group,
+        quantization=quantization,
+        destination=destination,
+    )
+    second = _fake_csf_plane(
+        num_experts=num_experts,
+        rows=hidden_size,
+        columns=intermediate_size // group,
+        quantization=quantization,
+        destination=destination,
+    )
+    # Weight-load Nvfp4CsfDecoder.prepare() always compiles with bitmap_routes=True
+    # (num_experts != 0) and untuned default (groups_per_task=8, shared_exceptions=True).
+    untuned_programs = (
+        _program(
+            "quant.nvfp4_csf_pair", ("untuned", first.geometry, second.geometry, False)
+        ),
+        _program(
+            "quant.nvfp4_csf_pair", ("untuned", first.geometry, second.geometry, True)
+        ),
+    )
+    untuned_routing = (
+        _program("quant.csf_active_experts", ("untuned", False, num_experts, False)),
+        _program("quant.csf_active_experts", ("untuned", True, num_experts, False)),
+    )
+    untuned_mapped = (
+        _program(
+            "quant.nvfp4_csf_pair",
+            ("untuned_mapped", first.geometry, second.geometry, False),
+        ),
+        _program(
+            "quant.nvfp4_csf_pair",
+            ("untuned_mapped", first.geometry, second.geometry, True),
+        ),
+    )
+    untuned_mapped_routing = (
+        _program("quant.csf_active_experts", ("untuned", False, num_experts, True)),
+        _program("quant.csf_active_experts", ("untuned", True, num_experts, True)),
+    )
+    untuned_decoder = Nvfp4CsfDecoder(
+        first=first,
+        second=second,
+        programs=untuned_programs,
+        routing_programs=untuned_routing,
+        active=torch.empty(num_experts, dtype=torch.int32),
+        bitmap_routes=True,
+        direct_routes=False,
+        mapped_programs=untuned_mapped,
+        mapped_routing_programs=untuned_mapped_routing,
+    )
+    untuned_keys = {
+        carrier.__b12x_programs__[0]
+        for group_carriers in (
+            untuned_programs,
+            untuned_routing,
+            untuned_mapped,
+            untuned_mapped_routing,
+        )
+        for carrier in group_carriers
+    }
+
+    activation_mode = ActivationMode.A16 if quant_mode == "w4a16" else ActivationMode.A8
+    base_plan = plan_weights(
+        source=PackedSource(
+            format=PackedSourceFormat(source_format),
+            w13_layout=W13Layout(w13_layout),
+        ),
+        activation=ActivationSpec(
+            mode=activation_mode,
+            nonlinearity="silu",
+            io_dtype=torch.bfloat16,
+            a4_prefill=a4_prefill,
+        ),
+        geometry=MoEGeometry(
+            num_experts=num_experts,
+            hidden_size=hidden_size,
+            intermediate_size=intermediate_size,
+        ),
+    )
+    impl_weight_plan = replace(base_plan._impl, csf_inline_scales=True)
+    public_weight_plan = replace(
+        base_plan, scale_compression="csf", _impl=impl_weight_plan
+    )
+    empty_u8 = torch.empty(1, dtype=torch.uint8)
+    ones_f32 = torch.ones(num_experts, dtype=torch.float32)
+    required_layout = impl_weight_plan.required_weight_layout(quant_mode)
+    representation = (
+        None
+        if required_layout is None
+        else _PreparedWeightRepresentation(
+            quant_mode=quant_mode,
+            layout=required_layout,
+            value=SimpleNamespace(
+                w13=empty_u8,
+                w2=empty_u8,
+                w13_scale=empty_u8,
+                w2_scale=empty_u8,
+            ),
+        )
+    )
+    impl_weights = B12XFP4ExpertWeights(
+        plan=impl_weight_plan,
+        w1_fp4=empty_u8,
+        w1_blockscale=empty_u8,
+        w2_fp4=empty_u8,
+        w2_blockscale=empty_u8,
+        w1_alphas=ones_f32,
+        w2_alphas=ones_f32,
+        a1_gscale=ones_f32,
+        a2_gscale=ones_f32,
+        representation=representation,
+        nvfp4_csf=untuned_decoder,
+        a4_prefill_scales=bool(a4_prefill),
+    )
+    experts = PreparedExperts(plan=public_weight_plan, _impl=impl_weights)
+    return experts, untuned_keys
+
+
+def _patch_cpu_moe_session(monkeypatch, tmp_path):
+    """Patch compile factories and GPU timing so PreparationSession runs on CPU."""
+    compiled_store: dict[ProgramKey, CompiledCuTeProgram] = {}
+
+    def register(carrier: CompiledCuTeProgram) -> CompiledCuTeProgram:
+        key = carrier.__b12x_programs__[0]
+        compiled_store[key] = carrier
+        return carrier
+
+    def fake_compile_expansion(query_payload, config_payload, ordinal):
+        first = query_payload["first"]
+        second = query_payload["second"]
+        cfg = (
+            config_payload["groups_per_task"],
+            config_payload["shared_exceptions"],
+            config_payload["bitmap_routes"],
+            config_payload["direct_routes"],
+        )
+        bitmap_experts = first[6] if config_payload["bitmap_routes"] else 0
+        programs = tuple(
+            register(
+                _program("quant.nvfp4_csf_pair", ("exp", first, second, cfg, ids64))
+            )
+            for ids64 in (False, True)
+        )
+        routing = tuple(
+            register(
+                _program(
+                    "quant.csf_active_experts", ("exp", ids64, bitmap_experts, False)
+                )
+            )
+            for ids64 in (False, True)
+        )
+        task_programs = tuple(
+            register(
+                _program(
+                    "quant.nvfp4_csf_pair", ("exp_task", first, second, cfg, ids64)
+                )
+            )
+            for ids64 in (False, True)
+        )
+        mapped_programs = tuple(
+            register(
+                _program(
+                    "quant.nvfp4_csf_pair", ("exp_mapped", first, second, cfg, ids64)
+                )
+            )
+            for ids64 in (False, True)
+        )
+        mapped_routing = tuple(
+            register(
+                _program(
+                    "quant.csf_active_experts", ("exp", ids64, bitmap_experts, True)
+                )
+            )
+            for ids64 in (False, True)
+        )
+        return programs, routing, task_programs, mapped_programs, mapped_routing
+
+    def fake_compile_fused_moe(
+        query_payload, config_payload, weight_payload, scale_counts, ordinal
+    ):
+        carrier = register(
+            _program(
+                "moe.fused",
+                (
+                    query_payload["num_tokens"],
+                    config_payload["backend"],
+                    config_payload["dynamic_tile_m"],
+                    config_payload["csf_inline_scales"],
+                    config_payload["w4a16_route_mode"],
+                    config_payload["w4a16_tile_config"],
+                    config_payload["w4a16_block_size_m"],
+                    config_payload["w4a16_pipeline_stages"],
+                    config_payload["micro_fc1_tile_n"],
+                    config_payload["micro_fc1_max_copy_groups"],
+                    config_payload["micro_fc1_pipeline_stages"],
+                    config_payload["materialized_fc1_cta_budget"],
+                ),
+            )
+        )
+        return attach_programs(
+            _FusedMoePrograms(
+                fused_launches=(),
+                topk_sum_launches=(),
+                mixed_trellis_launches=(),
+                exl3_roofline_launches=None,
+                route_pack_launches=None,
+                w4a16=None,
+                compact=None,
+                nvfp4_decode_tc=None,
+                launchers=(carrier,),
+                trellismx=(),
+            ),
+            carrier,
+        )
+
+    def fake_compile_route_topk(query_payload, ordinal):
+        return register(
+            _program(
+                "moe.route_topk", tuple(sorted(query_payload.items())), dialect="triton"
+            )
+        )
+
+    def fake_compile_dynamic_route_plan(payload, ordinal):
+        return (
+            register(
+                _program(
+                    "moe.dynamic_route_plan",
+                    tuple(sorted(payload.items())),
+                    dialect="triton",
+                )
+            ),
+        )
+
+    monkeypatch.setattr(csf_blocks_tuning, "compile_expansion", fake_compile_expansion)
+    monkeypatch.setattr(moe_prep, "compile_fused_moe", fake_compile_fused_moe)
+    monkeypatch.setattr(moe_prep, "compile_route_topk", fake_compile_route_topk)
+    monkeypatch.setattr(
+        moe_prep, "compile_dynamic_route_plan", fake_compile_dynamic_route_plan
+    )
+    monkeypatch.setattr(
+        moe_prep,
+        "_scratch_memory",
+        lambda caps: fused_moe._preparation.MemoryRequirements(),
+    )
+    monkeypatch.setattr(
+        csf_blocks_tuning,
+        "scratch_tensor",
+        lambda scratch, specs, owner="": scratch,
+    )
+
+    factories = {
+        "b12x._lib.quant.csf_blocks_tuning:compile_expansion": fake_compile_expansion,
+        "b12x.moe.fused_moe._preparation:compile_fused_moe": fake_compile_fused_moe,
+        "b12x.moe.fused_moe._preparation:compile_route_topk": fake_compile_route_topk,
+        "b12x.moe.fused_moe._preparation:compile_dynamic_route_plan": fake_compile_dynamic_route_plan,
+    }
+
+    def _run_factory(job):
+        fn = factories[job.factory]
+        resolved_args = tuple(
+            0 if arg == compile_pool.CompileJob.DEVICE_ORDINAL else arg
+            for arg in job.args
+        )
+        return fn(*resolved_args)
+
+    def fake_describe_compilation(job):
+        result = _run_factory(job)
+        keys = tuple(
+            sorted(compile_plan.program_keys(result), key=lambda k: (k.dialect, k.key))
+        )
+        return CompilationPlan(job=job, programs=keys)
+
+    def fake_compile_in_process(plans):
+        for plan in plans:
+            _run_factory(plan.job)
+
+    monkeypatch.setattr(compile_pool, "describe_compilation", fake_describe_compilation)
+    monkeypatch.setattr(
+        session_module, "describe_compilation", fake_describe_compilation
+    )
+    monkeypatch.setattr(compile_pool, "compile_in_process", fake_compile_in_process)
+    monkeypatch.setattr(session_module, "compile_in_process", fake_compile_in_process)
+    monkeypatch.setattr(
+        compile_plan,
+        "compiled_program_available",
+        lambda key: key in compiled_store,
+    )
+    monkeypatch.setattr(
+        session_module,
+        "compiled_program_available",
+        lambda key: key in compiled_store,
+    )
+
+    from b12x._lib import program_cache as program_cache_module
+    from b12x.preparation._measurement import RaceMeasurements
+
+    monkeypatch.setattr(PreparationSession, "_gpu_scope", lambda self: nullcontext())
+    monkeypatch.setattr(PreparationSession, "_synchronize", lambda self: None)
+    monkeypatch.setattr(program_cache_module, "stack_limit_bytes", lambda: 1024)
+    gb10_props = SimpleNamespace(
+        name="NVIDIA GB10",
+        major=12,
+        minor=1,
+        multi_processor_count=48,
+        shared_memory_per_block_optin=101376,
+    )
+    monkeypatch.setattr(
+        torch.cuda, "get_device_properties", lambda device=None: gb10_props
+    )
+    monkeypatch.setattr(
+        torch.cuda, "get_device_capability", lambda device=None: (12, 1)
+    )
+
+    def fake_measure(self, trials, **kwargs):
+        del self, kwargs
+        yield "gpu"
+        # Pick the last candidate so CSF expansion selects a non-default
+        # (groups_per_task, shared_exceptions) configuration during tuning.
+        return RaceMeasurements(
+            latencies_us=tuple(float(len(trials) - idx) for idx in range(len(trials))),
+            overlapped_samples=0,
+        )
+
+    monkeypatch.setattr(session_module.PreparationJob, "_measure", fake_measure)
+
+    device = DetectedDevice(ordinal=0, identity=GB10_IDENTITY)
+    engine = PreparationSession(
+        device=device,
+        autotune=True,
+        compile_workers=0,
+        prime=False,
+        reclaim_programs=False,
+    )
+    engine._cache = SelectionCache(
+        tmp_path, {"schema_version": 23, "tuning_cache_version": 1}
+    )
+    # Limit moe.decode's candidate count to a representative slice containing
+    # both csf_inline_scales=False and csf_inline_scales=True so the CPU race
+    # exercises real multi-candidate autotuning quickly.
+    from b12x.preparation.tuning import TuningContract
+
+    original_eligible_plan = TuningContract.eligible_plan
+
+    def bounded_eligible_plan(self, query, dev_identity):
+        plan = original_eligible_plan(self, query, dev_identity)
+        if self is not moe_prep.TUNING:
+            return plan
+        by_inline = {}
+        for assignment, cfg in plan.candidates:
+            bucket = by_inline.setdefault(cfg.csf_inline_scales, [])
+            if len(bucket) < 2:
+                bucket.append((assignment, cfg))
+        selected = tuple(item for bucket in by_inline.values() for item in bucket)
+        return replace(plan, candidates=selected)
+
+    monkeypatch.setattr(TuningContract, "eligible_plan", bounded_eligible_plan)
+    return engine
+
+
+@pytest.mark.parametrize("tokens", [8192, 16384])
+@pytest.mark.parametrize("prequantized", [True, False])
+def test_gb10_tp4_deepseek_v41_csf_prefill_autotune_has_no_undeclared_programs(
+    tmp_path, monkeypatch, tokens, prequantized
+):
+    """GB10 TP4 DeepSeek-V4.1 8K/16K prefill with CSF must not leak untuned decoder carriers."""
+    experts, untuned_keys = _fake_prepared_experts(
+        num_experts=384,
+        hidden_size=5120,
+        intermediate_size=576,
+        source_format="fp4_e8m0_k32",
+        quant_mode="w4a8_mx",
+        w13_layout="w31",
+        bits=1,
+        destination=3,
+    )
+    scale_plan = fused_moe.plan_scale_expansion(
+        experts, routes=tokens * 6, ids_dtype=torch.int32
+    )
+    moe_plan = replace(
+        fused_moe.plan_execution(
+            experts=experts,
+            capacity=ExecutionCapacity(
+                max_tokens=tokens,
+                top_k=6,
+                input_format="mxfp8" if prequantized else "bf16",
+            ),
+            scale_expansion=scale_plan,
+        ),
+        _device=torch.device("cuda", 0),
+    )
+
+    scale_name = f"prefill{tokens}.layer0.experts/scales"
+    moe_name = f"prefill{tokens}.layer0.experts"
+
+    def scale_call(state):
+        return PreparedCall(run=lambda: None, produce=lambda: None, owners=(state,))
+
+    def moe_call(state):
+        return PreparedCall(run=lambda: None, produce=lambda: None, owners=(state,))
+
+    scale_req = scale_plan.request(
+        name=scale_name,
+        prepare_call=scale_call,
+        benchmark_call=scale_call,
+    )
+    moe_req = moe_plan.request(
+        name=moe_name,
+        prepare_call=moe_call,
+        benchmark_call=moe_call,
+        dependencies=(scale_name,),
+    )
+
+    with _patch_cpu_moe_session(monkeypatch, tmp_path) as engine:
+        engine.prepare((scale_req, moe_req))
+        state = moe_plan.prepared.state
+        assert isinstance(state, _FusedMoeState)
+        with retain_compiled_programs(), observe_programs() as observed:
+            load_materialized_programs(state)
+        assert observed.isdisjoint(untuned_keys)
+        assert moe_plan.prepared.programs
+
+
+def test_gb10_tp2_qwen4_35b_csf_a16_prefill_autotune_has_no_undeclared_programs(
+    tmp_path, monkeypatch
+):
+    """GB10 TP2 Qwen4-35B-A3B 4K prefill with CSF + forced A16 (a4_prefill) must not leak untuned CSF carriers."""
+    experts, untuned_keys = _fake_prepared_experts(
+        num_experts=256,
+        hidden_size=2048,
+        intermediate_size=256,
+        source_format="modelopt_nvfp4",
+        quant_mode="w4a16",
+        w13_layout="w13",
+        bits=4,
+        destination=1,
+        a4_prefill=True,
+    )
+    scale_plan = fused_moe.plan_scale_expansion(
+        experts, routes=4096 * 8, ids_dtype=torch.int32
+    )
+    moe_plan = replace(
+        fused_moe.plan_execution(
+            experts=experts,
+            capacity=ExecutionCapacity(max_tokens=4096, top_k=8),
+            scale_expansion=scale_plan,
+            invocation=FrozenMapping({"a4_prefill": True}),
+        ),
+        _device=torch.device("cuda", 0),
+    )
+
+    scale_name = "prefill4096.layer0.moe.experts/scales"
+    moe_name = "prefill4096.layer0.moe.experts"
+
+    scale_req = scale_plan.request(
+        name=scale_name,
+        prepare_call=lambda state: PreparedCall(
+            run=lambda: None, produce=lambda: None, owners=(state,)
+        ),
+        benchmark_call=lambda state: PreparedCall(
+            run=lambda: None, produce=lambda: None, owners=(state,)
+        ),
+    )
+    moe_req = moe_plan.request(
+        name=moe_name,
+        prepare_call=lambda state: PreparedCall(
+            run=lambda: None, produce=lambda: None, owners=(state,)
+        ),
+        benchmark_call=lambda state: PreparedCall(
+            run=lambda: None, produce=lambda: None, owners=(state,)
+        ),
+        dependencies=(scale_name,),
+    )
+
+    with _patch_cpu_moe_session(monkeypatch, tmp_path) as engine:
+        engine.prepare((scale_req, moe_req))
+        state = moe_plan.prepared.state
+        assert isinstance(state, _FusedMoeState)
+        with retain_compiled_programs(), observe_programs() as observed:
+            load_materialized_programs(state)
+        assert observed.isdisjoint(untuned_keys)
+        assert moe_plan.prepared.programs
+
+
+def test_fused_moe_state_and_capacity_dependencies_exclude_untuned_experts():
+    """_FusedMoeState and _FusedMoeCapacityState expose active carriers without walking experts."""
+    untuned = _program("quant.nvfp4_csf_pair", "untuned")
+    active = _program("moe.dynamic", "active")
+    route = _program("moe.route_topk", "route", dialect="triton")
+    w4a16_packed = _program("moe.w4a16", "packed")
+    trellis_prog = _program("moe.trellismx", "boundary")
+
+    @dataclass(frozen=True)
+    class _StubExperts:
+        carrier: object
+
+    w4a16_launches = _W4A16PrimaryLaunches(
+        tokens=16,
+        route_mode="packed",
+        packed=w4a16_packed,
+        packed_mapped=None,
+        direct=None,
+        direct_mapped=None,
+        topk_sum=None,
+        mapped_topk_sum=None,
+        route_pack=None,
+    )
+    state = _FusedMoeState(
+        experts=_StubExperts(carrier=untuned),
+        scratch=SimpleNamespace(),
+        config=MoeDecodeConfig(
+            backend="dynamic",
+            route_planner="internal",
+            max_active_clusters=None,
+            dynamic_tile_m=64,
+            dynamic_route_mode="grouped",
+        ),
+        route_query=SimpleNamespace(),
+        launchers=(active,),
+        route_launcher=route,
+        w4a16_launches=w4a16_launches,
+        execution_experts=_StubExperts(carrier=untuned),
+        trellismx_programs=(trellis_prog,),
+    )
+    capacity_state = _FusedMoeCapacityState(
+        variants=MappingProxyType({16: state}), a16_max_tokens=0
+    )
+
+    expected = {
+        active.__b12x_programs__[0],
+        route.__b12x_programs__[0],
+        w4a16_packed.__b12x_programs__[0],
+        trellis_prog.__b12x_programs__[0],
+    }
+    for target in (state, capacity_state):
+        with retain_compiled_programs(), observe_programs() as observed:
+            load_materialized_programs(target)
+        assert observed == expected
+        assert untuned.__b12x_programs__[0] not in observed
+
+
+@pytest.mark.parametrize(
+    ("output_layout", "intermediate_size", "expected_full"),
+    [
+        ("token", 512, True),
+        ("routes", 512, False),
+        ("token", 576, True),
+        ("routes", 576, True),
+    ],
+)
+def test_prequantized_dynamic_route_plan_payload_matches_runtime_full_route_plan(
+    output_layout, intermediate_size, expected_full
+):
+    """_dynamic_route_plan_payloads must match runtime materialize_intermediate / full_route_plan."""
+    controls = _control_snapshot(a4_prefill=None)
+    wp = plan_b12x_fp4_moe_weights(
+        quant_modes=("w4a8_mx",),
+        csf_inline_scales=True,
+        source_format="fp4_e8m0_k32",
+        activation="silu",
+        params_dtype=torch.bfloat16,
+        num_experts=256,
+        hidden_size=4096,
+        intermediate_size=intermediate_size,
+        w13_layout="w31",
+    )
+    query = MoeDecodeQuery(
+        quant_mode="w4a8_mx",
+        quant_modes=("w4a8_mx",),
+        source_format="fp4_e8m0_k32",
+        activation="silu",
+        io_dtype="bfloat16",
+        num_experts=256,
+        hidden_size=4096,
+        intermediate_size=intermediate_size,
+        top_k=8,
+        num_tokens=512,
+        routed_rows=512 * 8,
+        route_num_experts=None,
+        route_logits_dtype=None,
+        apply_router_weight_on_input=False,
+        collect_activation_amax=False,
+        deterministic_output=False,
+        output_layout=output_layout,
+        swiglu_limit=None,
+        swiglu_alpha=None,
+        swiglu_beta=None,
+        w13_layout="w31",
+        weight_layouts=("w4a8_rp",),
+        w4a16_weight_layout=None,
+        w4a16_scale_format=None,
+        w4a16_block_size_m=None,
+        fast_math=True,
+        numerical_recipe=None,
+        controls=controls,
+        csf_inline_scales=True,
+        prequantized_input=True,
+    )
+    config = MoeDecodeConfig(
+        backend="dynamic",
+        route_planner="triton",
+        max_active_clusters=None,
+        dynamic_tile_m=64,
+        dynamic_route_mode="grouped",
+    )
+    caps = _lower_caps(query, config, wp, torch.device("cuda", 0))
+    scratch = plan_tp_moe_scratch(caps, prewarm_launches=False)
+    payloads = _dynamic_route_plan_payloads(scratch.launch_plan, caps)
+    assert len(payloads) == 2
+    dynamic = _dynamic_program_arguments(scratch.launch_plan, caps)
+    runtime_materialize = (
+        not dynamic["raw_routes"]
+        and _w4a8_dynamic_materialized_enabled(
+            quant_mode="w4a8_mx",
+            activation="silu",
+            num_tokens=512,
+            routed_rows=512 * 8,
+            num_experts=256,
+            k=4096,
+            n=dynamic["n"],
+            w4a8_repacked=dynamic["w4a8_repacked"],
+            share_input_across_experts=dynamic["share_input_across_experts"],
+            deterministic_output=False,
+            planned_tile_m=64,
+        )
+    ) or dynamic["w4a8_n64_repacked"]
+    runtime_full = bool(
+        runtime_materialize and 64 in {16, 64, 128} and not dynamic["direct_routing"]
+    )
+    assert runtime_full is expected_full
+    for payload in payloads:
+        assert payload["full_route_plan"] is runtime_full

@@ -2780,9 +2780,19 @@ class PreparationJob:
                 continue
             if compile_directly:
                 expected.update(used)
-            if used - expected:
+            elif undeclared := sorted(
+                used - expected,
+                key=lambda program: (program.dialect, program.name, program.key),
+            ):
+                details = ", ".join(
+                    f"{program.dialect}:{program.name} ({program.key})"
+                    if program.name
+                    else f"{program.dialect}:{program.key}"
+                    for program in undeclared
+                )
                 raise RuntimeError(
-                    f"preparation used undeclared programs for {request.name}"
+                    f"preparation used undeclared programs for {request.name}: "
+                    f"{details}"
                 )
             return state, call, guard, retained
         raise AssertionError("unreachable")

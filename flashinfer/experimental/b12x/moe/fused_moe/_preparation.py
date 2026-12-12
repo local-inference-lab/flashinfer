@@ -1902,6 +1902,22 @@ class _FusedMoeState:
     csf_inline_validation_cache: list[_CsfValidationCacheEntry] = field(
         default_factory=list, repr=False, compare=False, hash=False
     )
+    trellismx_programs: tuple = ()
+
+    @property
+    def __b12x_dependencies__(self):
+        return tuple(
+            dep
+            for dep in (
+                self.launchers,
+                self.route_launcher,
+                None if self.w4a16_launches is None else self.w4a16_launches.carriers(),
+                self.compact_launches,
+                self.nvfp4_decode_tc_launches,
+                self.trellismx_programs,
+            )
+            if dep is not None
+        )
 
     def _precision_choice(self, requested):
         if self.a4_prefill is None:
@@ -2322,6 +2338,10 @@ def variant_for(variants: Mapping[int, object], tokens: int):
 class _FusedMoeCapacityState:
     variants: MappingProxyType
     a16_max_tokens: int = 0
+
+    @property
+    def __b12x_dependencies__(self):
+        return tuple(self.variants.values())
 
     def for_tokens(
         self,
@@ -2814,6 +2834,7 @@ def plan(
                 else None,
                 trellismx_smallm_plan=_trellismx_smallm_arm(execution_experts, query),
                 csf_inline_validation_cache=csf_inline_validation_cache,
+                trellismx_programs=programs.trellismx,
             )
 
         return Plan(
@@ -2899,14 +2920,38 @@ def _dynamic_route_plan_payloads(plan, caps):
     )
     if dynamic["prequantized_input"]:
         w4a8_repacked = bool(dynamic["w4a8_repacked"])
+        w4a8_n64_repacked = bool(dynamic["w4a8_n64_repacked"])
         raw_routes = bool(dynamic["raw_routes"])
         det = bool(plan.deterministic_output)
+        w4a8_trellis = bool(caps.weight_plan.trellis_bits)
+        trellis_codebook, _, _ = _trellis_kernel_options(plan)
+        exact_m = plan.routed_rows // plan.num_topk
         payloads = []
         for tile in tiles:
+            materialize_intermediate = (
+                not raw_routes
+                and _impl._w4a8_dynamic_materialized_enabled(
+                    quant_mode=plan.quant_mode,
+                    activation=plan.activation,
+                    num_tokens=exact_m,
+                    routed_rows=plan.routed_rows,
+                    num_experts=plan.weight_E,
+                    k=plan.k,
+                    n=dynamic["n"],
+                    w4a8_repacked=w4a8_repacked,
+                    share_input_across_experts=bool(
+                        dynamic["share_input_across_experts"]
+                    ),
+                    deterministic_output=det,
+                    planned_tile_m=tile,
+                    trellis_codebook=trellis_codebook,
+                )
+            ) or w4a8_n64_repacked
             full_route_plan = bool(
-                w4a8_repacked
+                materialize_intermediate
                 and tile in {16, 64, 128}
                 and not dynamic["direct_routing"]
+                and not w4a8_trellis
             )
             for ids_dtype in ("int32", "int64"):
                 payloads.append(
