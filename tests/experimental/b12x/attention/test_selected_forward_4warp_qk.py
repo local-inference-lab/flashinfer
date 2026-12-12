@@ -18,7 +18,7 @@ from ..conftest import require_b12x
 
 
 def test_selected_forward_qk_n_warps_gated_on_fp8_kv():
-    """4-warp QK^T is active for FP8 KV with kv_warps >= 2 and disabled for BF16 KV."""
+    """4-warp QK^T and shared KV SMEM gating across FP8, BF16, and NVFP4."""
     pytest.importorskip("cutlass")
     pytest.importorskip("cuda.bindings.driver")
     from b12x.attention.paged._selected_forward import (
@@ -34,31 +34,25 @@ def test_selected_forward_qk_n_warps_gated_on_fp8_kv():
         key_strides=(64 * 256, 256, 256),
         value_strides=(64 * 256, 256, 256),
     )
-    assert (
-        _SelectedPositionPagedForwardKernel(
-            kv_is_fp8=True, kv_warps=1, **common
-        ).qk_n_warps
-        == 1
+    nvfp4_strides = dict(
+        key_scale_strides=(64 * 16, 16, 16),
+        value_scale_strides=(64 * 16, 16, 16),
     )
-    assert (
-        _SelectedPositionPagedForwardKernel(
-            kv_is_fp8=True, kv_warps=2, **common
-        ).qk_n_warps
-        == 4
-    )
-    assert (
-        _SelectedPositionPagedForwardKernel(
-            kv_is_fp8=True, kv_warps=4, **common
-        ).qk_n_warps
-        == 4
-    )
-    for kvw in (1, 2, 4):
-        assert (
-            _SelectedPositionPagedForwardKernel(
-                kv_is_fp8=False, kv_warps=kvw, **common
-            ).qk_n_warps
-            == 1
+    for kvw, exp_qkn, exp_share in ((1, 1, False), (2, 4, True), (4, 4, True)):
+        k_fp8 = _SelectedPositionPagedForwardKernel(
+            kv_is_fp8=True, kv_warps=kvw, **common
         )
+        assert (k_fp8.qk_n_warps, k_fp8.share_kv_smem) == (exp_qkn, exp_share)
+    for kvw, exp_qkn, exp_share in ((1, 1, False), (2, 4, False), (4, 4, True)):
+        k_fp4 = _SelectedPositionPagedForwardKernel(
+            kv_is_fp8=False, kv_is_nvfp4=True, kv_warps=kvw, **common, **nvfp4_strides
+        )
+        assert (k_fp4.qk_n_warps, k_fp4.share_kv_smem) == (exp_qkn, exp_share)
+    for kvw, exp_qkn, exp_share in ((1, 1, False), (2, 1, False), (4, 4, True)):
+        k_bf16 = _SelectedPositionPagedForwardKernel(
+            kv_is_fp8=False, kv_warps=kvw, **common
+        )
+        assert (k_bf16.qk_n_warps, k_bf16.share_kv_smem) == (exp_qkn, exp_share)
 
 
 def _reference_selected_attention(
@@ -573,3 +567,248 @@ def test_qsa_4warp_qk_long_context_16k_graph_replay(kv_dtype: torch.dtype, tmp_p
     ).item()
     assert cos_sim > 0.999, f"cosine similarity too low: {cos_sim}"
     torch.testing.assert_close(eager_out[sample_rows], ref_sample, rtol=0.02, atol=0.02)
+
+
+@pytest.mark.parametrize("kv_dtype", [torch.bfloat16, torch.float8_e4m3fn])
+@pytest.mark.parametrize("kv_warps", [2, 4])
+def test_selected_forward_shared_kv_smem_distinct_kv_strides_parity(
+    kv_dtype: torch.dtype, kv_warps: int
+):
+    """Shared KV SMEM and overlapped V loads preserve parity with distinct K/V strides."""
+    pytest.importorskip("cutlass")
+    pytest.importorskip("cuda.bindings.driver")
+    device = require_b12x()
+    from b12x.attention.paged._selected_forward import (
+        launch_selected_paged_gqa_direct,
+    )
+
+    torch.manual_seed(777 + kv_warps)
+    rows, q_heads, kv_heads, head_dim, page_size = 8, 16, 1, 256, 64
+    pages = (SELECTION_WIDTH + page_size - 1) // page_size
+    is_fp8 = kv_dtype == torch.float8_e4m3fn
+
+    q = torch.randn(rows, q_heads, head_dim, device=device, dtype=torch.bfloat16) * 0.4
+    # Distinct page/token strides for K vs V (extra padded token slot in V) so
+    # shared_cache_strides is False and value_bases is exercised directly.
+    k_cache = (
+        torch.randn(
+            pages, page_size, kv_heads, head_dim, device=device, dtype=torch.bfloat16
+        )
+        * 0.4
+    ).to(kv_dtype)
+    v_backing = (
+        torch.randn(
+            pages,
+            page_size + 4,
+            kv_heads,
+            head_dim,
+            device=device,
+            dtype=torch.bfloat16,
+        )
+        * 0.4
+    ).to(kv_dtype)
+    v_cache = v_backing[:, :page_size]
+    assert k_cache.stride() != v_cache.stride()
+
+    k_descale = (
+        torch.tensor([0.75], device=device, dtype=torch.float32) if is_fp8 else None
+    )
+    v_descale = (
+        torch.tensor([1.25], device=device, dtype=torch.float32) if is_fp8 else None
+    )
+    block_table = torch.arange(pages, device=device, dtype=torch.int32).unsqueeze(0)
+    req_ids = torch.zeros(rows, device=device, dtype=torch.int32)
+    q_pos = torch.tensor(
+        [63, 64, 129, 500, 1024, 1500, 2050, 2051], device=device, dtype=torch.int64
+    )
+    sel_pos = torch.full((rows, SELECTION_WIDTH), -1, device=device, dtype=torch.int32)
+    for r in range(rows):
+        n_valid = min(int(q_pos[r].item()) + 1, SELECTION_WIDTH)
+        sel_pos[r, :n_valid] = torch.arange(n_valid, device=device, dtype=torch.int32)
+
+    scale = 1.0 / math.sqrt(head_dim)
+    ref_out, ref_lse = _reference_selected_attention(
+        q=q,
+        k_cache=k_cache,
+        v_cache=v_cache,
+        block_table=block_table,
+        request_ids=req_ids,
+        selected_positions=sel_pos,
+        query_positions=q_pos,
+        softmax_scale=scale,
+        k_descale=k_descale,
+        v_descale=v_descale,
+    )
+
+    out = torch.full_like(q, float("nan"))
+    lse = torch.full((rows, q_heads), float("nan"), device=device, dtype=torch.float32)
+    launch_selected_paged_gqa_direct(
+        query=q,
+        key_cache=k_cache,
+        value_cache=v_cache,
+        k_descale=k_descale,
+        v_descale=v_descale,
+        block_table=block_table,
+        request_ids=req_ids,
+        selected_positions=sel_pos,
+        query_positions=q_pos,
+        output=out,
+        output_lse=lse,
+        softmax_scale=scale,
+        kv_warps=kv_warps,
+    )
+    torch.cuda.synchronize()
+    assert torch.isfinite(out).all()
+    assert torch.isfinite(lse).all()
+    torch.testing.assert_close(out.float(), ref_out.float(), rtol=2e-2, atol=2.5e-2)
+    torch.testing.assert_close(lse, ref_lse, rtol=1e-2, atol=2e-2)
+
+
+@pytest.mark.parametrize("kv_warps", [2, 4])
+@pytest.mark.parametrize("distinct_strides", [False, True])
+def test_selected_forward_nvfp4_kv_warps_parity(kv_warps: int, distinct_strides: bool):
+    """NVFP4 selected-position forward matches FP32 reference for kv_warps in (2, 4)."""
+    pytest.importorskip("cutlass")
+    pytest.importorskip("cuda.bindings.driver")
+    device = require_b12x()
+    from b12x.attention.paged._selected_forward import (
+        launch_selected_paged_gqa_direct,
+    )
+
+    torch.manual_seed(900 + kv_warps * 10 + int(distinct_strides))
+    rows, q_heads, kv_heads, head_dim, page_size = 8, 16, 1, 256, 64
+    pages = (SELECTION_WIDTH + page_size - 1) // page_size
+
+    # E2M1 lookup table for exact NVFP4 nibble dequantization in FP32.
+    e2m1 = torch.tensor(
+        [
+            0.0,
+            0.5,
+            1.0,
+            1.5,
+            2.0,
+            3.0,
+            4.0,
+            6.0,
+            -0.0,
+            -0.5,
+            -1.0,
+            -1.5,
+            -2.0,
+            -3.0,
+            -4.0,
+            -6.0,
+        ],
+        device=device,
+        dtype=torch.float32,
+    )
+
+    def _dequant_nvfp4_block16(
+        packed: torch.Tensor, scales_u8: torch.Tensor
+    ) -> torch.Tensor:
+        lo = (packed & 0x0F).to(torch.long)
+        hi = ((packed >> 4) & 0x0F).to(torch.long)
+        vals = torch.stack((e2m1[lo], e2m1[hi]), dim=-1).reshape(
+            *packed.shape[:-1], head_dim
+        )
+        scales = scales_u8.view(torch.float8_e4m3fn).to(torch.float32)
+        return (
+            vals.view(*packed.shape[:-1], head_dim // 16, 16) * scales.unsqueeze(-1)
+        ).reshape(*packed.shape[:-1], head_dim)
+
+    q = torch.randn(rows, q_heads, head_dim, device=device, dtype=torch.bfloat16) * 0.25
+    k_packed = torch.randint(
+        0,
+        256,
+        (pages, page_size, kv_heads, head_dim // 2),
+        device=device,
+        dtype=torch.uint8,
+    )
+    v_pages = page_size + (4 if distinct_strides else 0)
+    v_packed_full = torch.randint(
+        0,
+        256,
+        (pages, v_pages, kv_heads, head_dim // 2),
+        device=device,
+        dtype=torch.uint8,
+    )
+    v_packed = v_packed_full[:, :page_size]
+    # Finite positive float8_e4m3fn scales (0.125 .. 1.0).
+    scale_choices = torch.tensor(
+        [0.125, 0.25, 0.5, 1.0], device=device, dtype=torch.float8_e4m3fn
+    ).view(torch.uint8)
+    k_scales = scale_choices[
+        torch.randint(
+            0,
+            len(scale_choices),
+            (pages, page_size, kv_heads, head_dim // 16),
+            device=device,
+        )
+    ]
+    v_scales_full = scale_choices[
+        torch.randint(
+            0,
+            len(scale_choices),
+            (pages, v_pages, kv_heads, head_dim // 16),
+            device=device,
+        )
+    ]
+    v_scales = v_scales_full[:, :page_size]
+    if distinct_strides:
+        assert k_packed.stride() != v_packed.stride()
+        assert k_scales.stride() != v_scales.stride()
+
+    block_table = torch.arange(pages, device=device, dtype=torch.int32).unsqueeze(0)
+    request_ids = torch.zeros(rows, device=device, dtype=torch.int32)
+    total_tokens = pages * page_size
+    query_positions = torch.arange(
+        total_tokens - rows, total_tokens, device=device, dtype=torch.int64
+    )
+    selected_positions = torch.randint(
+        0,
+        total_tokens - rows,
+        (rows, SELECTION_WIDTH),
+        device=device,
+        dtype=torch.int32,
+    )
+    selected_positions[:, -13:] = -1
+
+    softmax_scale = head_dim**-0.5
+    out = torch.full_like(q, float("nan"))
+    lse = torch.full((rows, q_heads), float("nan"), device=device, dtype=torch.float32)
+
+    launch_selected_paged_gqa_direct(
+        query=q,
+        key_cache=k_packed,
+        value_cache=v_packed,
+        k_descale=None,
+        v_descale=None,
+        block_table=block_table,
+        request_ids=request_ids,
+        selected_positions=selected_positions,
+        query_positions=query_positions,
+        output=out,
+        output_lse=lse,
+        softmax_scale=softmax_scale,
+        kv_warps=kv_warps,
+        key_scales=k_scales,
+        value_scales=v_scales,
+    )
+    torch.cuda.synchronize()
+
+    k_bf16 = _dequant_nvfp4_block16(k_packed, k_scales).to(torch.bfloat16)
+    v_bf16 = _dequant_nvfp4_block16(v_packed, v_scales).to(torch.bfloat16)
+    ref_out, ref_lse = _reference_selected_attention(
+        q=q,
+        k_cache=k_bf16,
+        v_cache=v_bf16,
+        block_table=block_table,
+        request_ids=request_ids,
+        selected_positions=selected_positions,
+        query_positions=query_positions,
+        softmax_scale=softmax_scale,
+    )
+    assert torch.isfinite(out).all()
+    assert torch.isfinite(lse).all()
+    torch.testing.assert_close(out.float(), ref_out.float(), rtol=2e-2, atol=2.5e-2)
+    torch.testing.assert_close(lse, ref_lse, rtol=2e-2, atol=2.5e-2)

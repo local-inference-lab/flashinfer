@@ -274,12 +274,16 @@ class _SelectedPositionPagedForwardKernel:
             map(int, key_strides)
         ) == tuple(map(int, value_strides))
         self.qk_warps = 1 if self.heads_per_kv <= 16 else 2
-        # Parallelize QK^T across all 4 N-warps for FP8 and NVFP4 KV (where
-        # dequant + QK^T stalls dominate and 2 CTAs/SM is preserved); keep BF16
-        # KV on 1 N-warp to avoid extra per-tile sync/register overhead on
-        # cp.async BF16 loads.
+        # Parallelize QK^T across all 4 N-warps for FP8/NVFP4 KV at kv_warps >= 2
+        # and for BF16 KV at kv_warps == 4 (where aliased K/V SMEM drops tile_n=64
+        # below 48 KiB for 2 CTAs/SM). Keep BF16 kv_warps <= 2 on 1 N-warp.
         self.qk_n_warps = (
-            4 if (self.kv_warps >= 2 and (self.kv_is_fp8 or self.kv_is_nvfp4)) else 1
+            4
+            if (
+                self.kv_warps == 4
+                or (self.kv_warps == 2 and (self.kv_is_fp8 or self.kv_is_nvfp4))
+            )
+            else 1
         )
         # The 4-warp online softmax maps `n_warp = score_coordinates[0, 0][1] // 8`
         # and `is_group_leader = (col % 8) == 0`, relying on the m16n8k16 atom
@@ -291,6 +295,13 @@ class _SelectedPositionPagedForwardKernel:
         self.pv_warps = self.qk_warps * 4
         self.tile_m = self.qk_warps * 16
         self.threads = self.pv_warps * 32
+        # Alias K/V SMEM when 4-warp QK^T is active and either tile_n == 64
+        # (kv_warps == 4, dropping SMEM below 48 KiB for 2 CTAs/SM across all
+        # KV dtypes) or FP8 KV (where batched V loads overlap with softmax).
+        # Keep NVFP4 kv_warps == 2 on separate K/V SMEM (already 2 CTAs/SM).
+        self.share_kv_smem = self.qk_n_warps > 1 and (
+            self.kv_warps == 4 or self.kv_is_fp8
+        )
 
     def _tiled_mma_qk(self) -> cute.TiledMma:
         return cute.make_tiled_mma(
@@ -344,6 +355,183 @@ class _SelectedPositionPagedForwardKernel:
         )
         st_shared_v4_u32(destination0, y00, y01, y10, y11)
         st_shared_v4_u32(destination1, y20, y21, y30, y31)
+
+    @cute.jit
+    def _issue_fp8_tile_loads(
+        self,
+        source: cute.Pointer,
+        bases: cute.Tensor,
+        thread: Int32,
+    ):
+        vectors_per_row = _HEAD_DIM // 16
+        iters = self.tile_n * vectors_per_row // self.threads
+        loaded = []
+        coords = []
+        for vector_iter in cutlass.range_constexpr(iters):
+            linear_vector = thread + Int32(vector_iter * self.threads)
+            token = linear_vector // Int32(vectors_per_row)
+            dimension_base = (linear_vector % Int32(vectors_per_row)) * Int32(16)
+            src_base = Int64(bases[token])
+            if dimension_base >= Int32(self.head_dim):
+                src_base = Int64(-1)
+            x0 = Uint32(0)
+            x1 = Uint32(0)
+            x2 = Uint32(0)
+            x3 = Uint32(0)
+            if src_base >= Int64(0):
+                address = _pointer_as_int64(source, src_base + dimension_base.to(Int64))
+                x0, x1, x2, x3 = ld_global_nc_v4_u32(address)
+            loaded.append((x0, x1, x2, x3))
+            coords.append((token, dimension_base))
+        return loaded, coords
+
+    @cute.jit
+    def _store_fp8_tile_to_bf16_shared(
+        self,
+        loaded,
+        coords,
+        destination: cute.Tensor,
+    ) -> None:
+        for vector_iter in cutlass.range_constexpr(len(loaded)):
+            x0, x1, x2, x3 = loaded[vector_iter]
+            token, dimension_base = coords[vector_iter]
+            y00, y01 = fp8x4_e4m3_to_bfloat2x2_native_sm120(x0)
+            y10, y11 = fp8x4_e4m3_to_bfloat2x2_native_sm120(x1)
+            y20, y21 = fp8x4_e4m3_to_bfloat2x2_native_sm120(x2)
+            y30, y31 = fp8x4_e4m3_to_bfloat2x2_native_sm120(x3)
+            destination0 = shared_ptr_to_u32(
+                destination.iterator
+                + cute.crd2idx((token, dimension_base), destination.layout)
+            )
+            destination1 = shared_ptr_to_u32(
+                destination.iterator
+                + cute.crd2idx(
+                    (token, dimension_base + Int32(8)),
+                    destination.layout,
+                )
+            )
+            st_shared_v4_u32(destination0, y00, y01, y10, y11)
+            st_shared_v4_u32(destination1, y20, y21, y30, y31)
+
+    @cute.jit
+    def _load_fp8_tile_to_bf16_shared(
+        self,
+        source: cute.Pointer,
+        bases: cute.Tensor,
+        destination: cute.Tensor,
+        thread: Int32,
+        tile: Int32,
+        request_id: Int64,
+        query_position: Int64,
+        continuation: tuple[object, ...],
+    ) -> None:
+        if const_expr(not self.circular):
+            loaded, coords = self._issue_fp8_tile_loads(source, bases, thread)
+            self._store_fp8_tile_to_bf16_shared(loaded, coords, destination)
+        else:
+            vectors_per_row = _HEAD_DIM // 16
+            iters = self.tile_n * vectors_per_row // self.threads
+            for vector_iter in cutlass.range_constexpr(iters):
+                linear_vector = thread + Int32(vector_iter * self.threads)
+                token = linear_vector // Int32(vectors_per_row)
+                dimension_base = (linear_vector % Int32(vectors_per_row)) * Int32(16)
+                src_base = Int64(bases[token])
+                if dimension_base >= Int32(self.head_dim):
+                    src_base = Int64(-1)
+                candidate = False
+                if src_base >= Int64(0):
+                    position = (
+                        query_position
+                        - Int64(self.selection_width - 1)
+                        + tile.to(Int64) * Int64(self.tile_n)
+                        + token.to(Int64)
+                    )
+                    candidate = position >= continuation[2][request_id].to(Int64)
+                if candidate:
+                    for half in cutlass.range_constexpr(2):
+                        dimension = dimension_base + Int32(half * 8)
+                        address = src_base + dimension.to(Int64) * Int64(2)
+                        words = ld_global_nc_v4_u32(address)
+                        dest = shared_ptr_to_u32(
+                            destination.iterator
+                            + cute.crd2idx((token, dimension), destination.layout)
+                        )
+                        st_shared_v4_u32(dest, *words)
+                else:
+                    self._load_fp8_vector_to_bf16_shared(
+                        source,
+                        src_base,
+                        destination,
+                        token,
+                        dimension_base,
+                    )
+
+    @cute.jit
+    def _issue_bf16_tile_cp_async(
+        self,
+        source: cute.Pointer,
+        bases: cute.Tensor,
+        destination: cute.Tensor,
+        thread: Int32,
+    ) -> None:
+        vectors_per_row = _HEAD_DIM // 8
+        for vector_iter in cutlass.range_constexpr(
+            self.tile_n * vectors_per_row // self.threads
+        ):
+            linear_vector = thread + Int32(vector_iter * self.threads)
+            token = linear_vector // Int32(vectors_per_row)
+            vector = linear_vector % Int32(vectors_per_row)
+            dimension_base = vector * Int32(8)
+            src_base = Int64(bases[token])
+            valid = (src_base >= Int64(0)) & (dimension_base < Int32(self.head_dim))
+            safe_base = Int64(cutlass.select_(valid, src_base, Int64(0)))
+            dest = shared_ptr_to_u32(
+                destination.iterator
+                + cute.crd2idx((token, dimension_base), destination.layout)
+            )
+            if const_expr(self.circular):
+                address = safe_base + dimension_base.to(Int64) * Int64(2)
+            else:
+                address = _pointer_as_int64(
+                    source, safe_base + dimension_base.to(Int64)
+                )
+            _cp_async_load_128b_zfill(
+                dest,
+                address,
+                cutlass.select_(valid, Int32(16), Int32(0)),
+            )
+        cute.arch.cp_async_commit_group()
+
+    @cute.jit
+    def _load_nvfp4_tile_to_bf16_shared(
+        self,
+        source: cute.Pointer,
+        bases: cute.Tensor,
+        scales: cute.Pointer,
+        scale_bases: cute.Tensor,
+        destination: cute.Tensor,
+        thread: Int32,
+    ) -> None:
+        vectors_per_row = _HEAD_DIM // 16
+        for vector_iter in cutlass.range_constexpr(
+            self.tile_n * vectors_per_row // self.threads
+        ):
+            linear_vector = thread + Int32(vector_iter * self.threads)
+            token = linear_vector // Int32(vectors_per_row)
+            dimension_base = (linear_vector % Int32(vectors_per_row)) * Int32(16)
+            src_base = Int64(bases[token])
+            src_scale_base = Int64(scale_bases[token])
+            if dimension_base >= Int32(self.head_dim):
+                src_base = Int64(-1)
+            self._load_nvfp4_vector_to_bf16_shared(
+                source,
+                src_base,
+                scales,
+                src_scale_base,
+                destination,
+                token,
+                dimension_base,
+            )
 
     @cute.jit
     def _load_nvfp4_vector_to_bf16_shared(
@@ -663,161 +851,146 @@ class _SelectedPositionPagedForwardKernel:
         cute.arch.sync_threads()
 
         if const_expr(self.kv_is_nvfp4):
-            vectors_per_row = _HEAD_DIM // 16
-            for vector_iter in cutlass.range_constexpr(
-                self.tile_n * vectors_per_row // self.threads
-            ):
-                linear_vector = thread + Int32(vector_iter * self.threads)
-                token = linear_vector // Int32(vectors_per_row)
-                dimension_base = (linear_vector % Int32(vectors_per_row)) * Int32(16)
-                key_base = Int64(key_bases[token])
-                value_base = key_base
-                if const_expr(not self.shared_cache_strides):
-                    value_base = Int64(value_bases[token])
-                key_scale_base = Int64(key_scale_bases[token])
-                value_scale_base = key_scale_base
-                if const_expr(not self.shared_scale_strides):
-                    value_scale_base = Int64(value_scale_bases[token])
-                if dimension_base >= Int32(self.head_dim):
-                    key_base = value_base = Int64(-1)
-                self._load_nvfp4_vector_to_bf16_shared(
+            if const_expr(self.share_kv_smem):
+                self._load_nvfp4_tile_to_bf16_shared(
                     key_cache,
-                    key_base,
+                    key_bases,
                     key_scales,
-                    key_scale_base,
+                    key_scale_bases,
                     shared_key,
-                    token,
-                    dimension_base,
+                    thread,
                 )
-                self._load_nvfp4_vector_to_bf16_shared(
-                    value_cache,
-                    value_base,
-                    value_scales,
-                    value_scale_base,
-                    shared_value,
-                    token,
-                    dimension_base,
-                )
-        elif const_expr(not self.kv_is_fp8):
-            vectors_per_row = _HEAD_DIM // 8
-            for vector_iter in cutlass.range_constexpr(
-                self.tile_n * vectors_per_row // self.threads
-            ):
-                linear_vector = thread + Int32(vector_iter * self.threads)
-                token = linear_vector // Int32(vectors_per_row)
-                vector = linear_vector % Int32(vectors_per_row)
-                dimension_base = vector * Int32(8)
-                key_base = Int64(key_bases[token])
-                value_base = key_base
-                if const_expr(not self.shared_cache_strides):
-                    value_base = Int64(value_bases[token])
-                key_valid = (key_base >= Int64(0)) & (
-                    dimension_base < Int32(self.head_dim)
-                )
-                value_valid = (value_base >= Int64(0)) & (
-                    dimension_base < Int32(self.head_dim)
-                )
-                safe_key_base = Int64(cutlass.select_(key_valid, key_base, Int64(0)))
-                safe_value_base = Int64(
-                    cutlass.select_(value_valid, value_base, Int64(0))
-                )
-                key_destination = shared_ptr_to_u32(
-                    shared_key.iterator
-                    + cute.crd2idx(
-                        (token, dimension_base),
-                        shared_key.layout,
+            else:
+                vectors_per_row = _HEAD_DIM // 16
+                for vector_iter in cutlass.range_constexpr(
+                    self.tile_n * vectors_per_row // self.threads
+                ):
+                    linear_vector = thread + Int32(vector_iter * self.threads)
+                    token = linear_vector // Int32(vectors_per_row)
+                    dimension_base = (linear_vector % Int32(vectors_per_row)) * Int32(
+                        16
                     )
-                )
-                value_destination = shared_ptr_to_u32(
-                    shared_value.iterator
-                    + cute.crd2idx(
-                        (token, dimension_base),
-                        shared_value.layout,
-                    )
-                )
-                key_address = Int64(0)
-                value_address = Int64(0)
-                if const_expr(self.circular):
-                    key_address = safe_key_base + dimension_base.to(Int64) * Int64(2)
-                    value_address = safe_value_base + dimension_base.to(Int64) * Int64(
-                        2
-                    )
-                else:
-                    key_address = _pointer_as_int64(
-                        key_cache, safe_key_base + dimension_base.to(Int64)
-                    )
-                    value_address = _pointer_as_int64(
-                        value_cache, safe_value_base + dimension_base.to(Int64)
-                    )
-                _cp_async_load_128b_zfill(
-                    key_destination,
-                    key_address,
-                    cutlass.select_(key_valid, Int32(16), Int32(0)),
-                )
-                _cp_async_load_128b_zfill(
-                    value_destination,
-                    value_address,
-                    cutlass.select_(value_valid, Int32(16), Int32(0)),
-                )
-            cute.arch.cp_async_commit_group()
-            cute.arch.cp_async_wait_group(0)
-        else:
-            vectors_per_row = _HEAD_DIM // 16
-            for vector_iter in cutlass.range_constexpr(
-                self.tile_n * vectors_per_row // self.threads
-            ):
-                linear_vector = thread + Int32(vector_iter * self.threads)
-                token = linear_vector // Int32(vectors_per_row)
-                dimension_base = (linear_vector % Int32(vectors_per_row)) * Int32(16)
-                key_base = Int64(key_bases[token])
-                value_base = key_base
-                if const_expr(not self.shared_cache_strides):
-                    value_base = Int64(value_bases[token])
-                if dimension_base >= Int32(self.head_dim):
-                    key_base = value_base = Int64(-1)
-                candidate = False
-                if const_expr(self.circular):
-                    if key_base >= Int64(0):
-                        position = (
-                            query_position
-                            - Int64(self.selection_width - 1)
-                            + tile.to(Int64) * Int64(self.tile_n)
-                            + token.to(Int64)
-                        )
-                        candidate = position >= continuation[2][request_id].to(Int64)
-                if candidate:
-                    # Circular candidates retain BF16 until accepted into FP8 history.
-                    for half in cutlass.range_constexpr(2):
-                        dimension = dimension_base + Int32(half * 8)
-                        key_address = key_base + dimension.to(Int64) * Int64(2)
-                        value_address = value_base + dimension.to(Int64) * Int64(2)
-                        key_words = ld_global_nc_v4_u32(key_address)
-                        value_words = ld_global_nc_v4_u32(value_address)
-                        key_destination = shared_ptr_to_u32(
-                            shared_key.iterator
-                            + cute.crd2idx((token, dimension), shared_key.layout)
-                        )
-                        value_destination = shared_ptr_to_u32(
-                            shared_value.iterator
-                            + cute.crd2idx((token, dimension), shared_value.layout)
-                        )
-                        st_shared_v4_u32(key_destination, *key_words)
-                        st_shared_v4_u32(value_destination, *value_words)
-                else:
-                    self._load_fp8_vector_to_bf16_shared(
+                    key_base = Int64(key_bases[token])
+                    value_base = key_base
+                    if const_expr(not self.shared_cache_strides):
+                        value_base = Int64(value_bases[token])
+                    key_scale_base = Int64(key_scale_bases[token])
+                    value_scale_base = key_scale_base
+                    if const_expr(not self.shared_scale_strides):
+                        value_scale_base = Int64(value_scale_bases[token])
+                    if dimension_base >= Int32(self.head_dim):
+                        key_base = value_base = Int64(-1)
+                    self._load_nvfp4_vector_to_bf16_shared(
                         key_cache,
                         key_base,
+                        key_scales,
+                        key_scale_base,
                         shared_key,
                         token,
                         dimension_base,
                     )
-                    self._load_fp8_vector_to_bf16_shared(
+                    self._load_nvfp4_vector_to_bf16_shared(
                         value_cache,
                         value_base,
+                        value_scales,
+                        value_scale_base,
                         shared_value,
                         token,
                         dimension_base,
                     )
+        elif const_expr(not self.kv_is_fp8):
+            if const_expr(self.share_kv_smem):
+                self._issue_bf16_tile_cp_async(key_cache, key_bases, shared_key, thread)
+                cute.arch.cp_async_wait_group(0)
+            else:
+                vectors_per_row = _HEAD_DIM // 8
+                for vector_iter in cutlass.range_constexpr(
+                    self.tile_n * vectors_per_row // self.threads
+                ):
+                    linear_vector = thread + Int32(vector_iter * self.threads)
+                    token = linear_vector // Int32(vectors_per_row)
+                    vector = linear_vector % Int32(vectors_per_row)
+                    dimension_base = vector * Int32(8)
+                    key_base = Int64(key_bases[token])
+                    value_base = key_base
+                    if const_expr(not self.shared_cache_strides):
+                        value_base = Int64(value_bases[token])
+                    key_valid = (key_base >= Int64(0)) & (
+                        dimension_base < Int32(self.head_dim)
+                    )
+                    value_valid = (value_base >= Int64(0)) & (
+                        dimension_base < Int32(self.head_dim)
+                    )
+                    safe_key_base = Int64(
+                        cutlass.select_(key_valid, key_base, Int64(0))
+                    )
+                    safe_value_base = Int64(
+                        cutlass.select_(value_valid, value_base, Int64(0))
+                    )
+                    key_destination = shared_ptr_to_u32(
+                        shared_key.iterator
+                        + cute.crd2idx(
+                            (token, dimension_base),
+                            shared_key.layout,
+                        )
+                    )
+                    value_destination = shared_ptr_to_u32(
+                        shared_value.iterator
+                        + cute.crd2idx(
+                            (token, dimension_base),
+                            shared_value.layout,
+                        )
+                    )
+                    key_address = Int64(0)
+                    value_address = Int64(0)
+                    if const_expr(self.circular):
+                        key_address = safe_key_base + dimension_base.to(Int64) * Int64(
+                            2
+                        )
+                        value_address = safe_value_base + dimension_base.to(
+                            Int64
+                        ) * Int64(2)
+                    else:
+                        key_address = _pointer_as_int64(
+                            key_cache, safe_key_base + dimension_base.to(Int64)
+                        )
+                        value_address = _pointer_as_int64(
+                            value_cache, safe_value_base + dimension_base.to(Int64)
+                        )
+                    _cp_async_load_128b_zfill(
+                        key_destination,
+                        key_address,
+                        cutlass.select_(key_valid, Int32(16), Int32(0)),
+                    )
+                    _cp_async_load_128b_zfill(
+                        value_destination,
+                        value_address,
+                        cutlass.select_(value_valid, Int32(16), Int32(0)),
+                    )
+                cute.arch.cp_async_commit_group()
+                cute.arch.cp_async_wait_group(0)
+        else:
+            self._load_fp8_tile_to_bf16_shared(
+                key_cache,
+                key_bases,
+                shared_key,
+                thread,
+                tile,
+                request_id,
+                query_position,
+                continuation,
+            )
+            if const_expr(not self.share_kv_smem):
+                self._load_fp8_tile_to_bf16_shared(
+                    value_cache,
+                    key_bases if const_expr(self.shared_cache_strides) else value_bases,
+                    shared_value,
+                    thread,
+                    tile,
+                    request_id,
+                    query_position,
+                    continuation,
+                )
         cute.arch.sync_threads()
 
         if const_expr(self.qk_n_warps == 1):
@@ -928,6 +1101,22 @@ class _SelectedPositionPagedForwardKernel:
                     shared_qk_scratch[n_warp, score_coordinates[m, 0][0]] = warp_max
             cute.arch.sync_threads()
 
+            v_bases_eff = (
+                key_bases if const_expr(self.shared_cache_strides) else value_bases
+            )
+            if const_expr(
+                self.share_kv_smem and not self.kv_is_fp8 and not self.kv_is_nvfp4
+            ):
+                self._issue_bf16_tile_cp_async(
+                    value_cache, v_bases_eff, shared_value, thread
+                )
+            v_fp8_loaded = None
+            v_fp8_coords = None
+            if const_expr(self.share_kv_smem and self.kv_is_fp8 and not self.circular):
+                v_fp8_loaded, v_fp8_coords = self._issue_fp8_tile_loads(
+                    value_cache, v_bases_eff, thread
+                )
+
             for m in cutlass.range_constexpr(cute.size(score_mn.shape[0])):
                 row_id = score_coordinates[m, 0][0]
                 m01 = fmax(
@@ -975,7 +1164,39 @@ class _SelectedPositionPagedForwardKernel:
                     )
                 if score_coordinates[m, 0][1] == Int32(0):
                     shared_row_scale[row_id] = scale_m
+            if const_expr(self.share_kv_smem):
+                if const_expr(self.kv_is_nvfp4):
+                    self._load_nvfp4_tile_to_bf16_shared(
+                        value_cache,
+                        v_bases_eff,
+                        value_scales,
+                        key_scale_bases
+                        if const_expr(self.shared_scale_strides)
+                        else value_scale_bases,
+                        shared_value,
+                        thread,
+                    )
+                elif const_expr(self.kv_is_fp8):
+                    if const_expr(not self.circular):
+                        self._store_fp8_tile_to_bf16_shared(
+                            v_fp8_loaded, v_fp8_coords, shared_value
+                        )
+                    else:
+                        self._load_fp8_tile_to_bf16_shared(
+                            value_cache,
+                            v_bases_eff,
+                            shared_value,
+                            thread,
+                            tile,
+                            request_id,
+                            query_position,
+                            continuation,
+                        )
 
+        if const_expr(
+            self.share_kv_smem and not self.kv_is_fp8 and not self.kv_is_nvfp4
+        ):
+            cute.arch.cp_async_wait_group(0)
         cute.arch.sync_threads()
 
         output_mn = layout_utils.reshape_acc_to_mn(accumulator_output)
@@ -1056,10 +1277,14 @@ class _SelectedPositionPagedForwardKernel:
             layout=key_layout,
             byte_alignment=1024,
         )
-        shared_value = allocator.allocate_tensor(
-            element_type=BFloat16,
-            layout=value_layout,
-            byte_alignment=1024,
+        shared_value = (
+            shared_key
+            if const_expr(self.share_kv_smem)
+            else allocator.allocate_tensor(
+                element_type=BFloat16,
+                layout=value_layout,
+                byte_alignment=1024,
+            )
         )
         shared_probability = allocator.allocate_tensor(
             element_type=BFloat16,
@@ -1961,14 +2186,14 @@ def _compile(
         if kv_is_nvfp4:
             compile_spec = KernelCompileSpec.from_key(
                 "attention.paged.selected_forward",
-                9,
+                10,
                 (*base_spec_values, key_scale_strides, value_scale_strides),
                 labels=(*base_spec_labels, "key_scale_strides", "value_scale_strides"),
             )
         else:
             compile_spec = KernelCompileSpec.from_key(
                 "attention.paged.selected_forward",
-                8,
+                9,
                 base_spec_values,
                 labels=base_spec_labels,
             )
