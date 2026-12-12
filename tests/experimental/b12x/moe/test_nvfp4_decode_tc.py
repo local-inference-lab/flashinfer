@@ -1683,6 +1683,7 @@ def test_nvfp4_decode_tc_bundle_pickle_and_copy_roundtrip():
             b.use_slot_map,
             b.csf_inline_scales,
             b.device_ordinal,
+            b.chunk_groups,
         )
 
     variants = [
@@ -1705,6 +1706,7 @@ def test_nvfp4_decode_tc_bundle_pickle_and_copy_roundtrip():
                 use_slot_map=False,
                 csf_inline_scales=True,
                 device_ordinal=1,
+                chunk_groups=2,
             ),
             (
                 25,
@@ -1723,6 +1725,7 @@ def test_nvfp4_decode_tc_bundle_pickle_and_copy_roundtrip():
                 False,
                 True,
                 1,
+                2,
             ),
         ),
         (
@@ -1744,6 +1747,7 @@ def test_nvfp4_decode_tc_bundle_pickle_and_copy_roundtrip():
                 use_slot_map=True,
                 csf_inline_scales=False,
                 device_ordinal=0,
+                chunk_groups=1,
             ),
             (
                 16,
@@ -1762,6 +1766,7 @@ def test_nvfp4_decode_tc_bundle_pickle_and_copy_roundtrip():
                 True,
                 False,
                 0,
+                1,
             ),
         ),
     ]
@@ -1796,6 +1801,7 @@ def test_nvfp4_decode_tc_bundle_pickle_and_copy_roundtrip():
         False,
         False,
         None,
+        1,
     )
 
 
@@ -4852,3 +4858,431 @@ def test_nvfp4_decode_tc_direct_pool_csf_inline_parity_and_capture(
     assert compile_cache_info()["compile_misses"] == misses_before
     assert _cos(out_graph, out_exp) >= 0.99998
     del graph
+
+
+def test_nvfp4_decode_tc_multichunk_selection_and_validation() -> None:
+    """CPU contract checks for SM121-gated multi-chunk selection, strict integer validation, and epilogue geometry."""
+    from b12x.moe._shared.kernels.nvfp4_decode_tc import (
+        Nvfp4DecodeQuantA,
+        Nvfp4DecodeRouteGroupAndZero,
+        Nvfp4DecodeTcFc1,
+        Nvfp4DecodeTcFc2,
+        _Nvfp4DecodeTcBundle,
+        _select_nvfp4_decode_tc_chunk_groups,
+        _validate_nvfp4_decode_tc_chunk_groups,
+    )
+
+    for m in (1, 2, 4, 8):
+        assert _select_nvfp4_decode_tc_chunk_groups(m, sm_version=121) == 1
+        assert _select_nvfp4_decode_tc_chunk_groups(m, sm_version=120) == 1
+        assert _select_nvfp4_decode_tc_chunk_groups(m) == 1
+    for m in (9, 12, 16, 24, 32, 64):
+        assert _select_nvfp4_decode_tc_chunk_groups(m, sm_version=121) == 2
+        assert _select_nvfp4_decode_tc_chunk_groups(m, sm_version=120) == 1
+        assert _select_nvfp4_decode_tc_chunk_groups(m) == 1
+
+    assert _validate_nvfp4_decode_tc_chunk_groups(1) == 1
+    assert _validate_nvfp4_decode_tc_chunk_groups(2) == 2
+    for bad_cg in (0, 3, 4, 5, 8, -1, True, False, 1.0, 1.9, 2.0, "2"):
+        with pytest.raises(ValueError, match="chunk_groups"):
+            _validate_nvfp4_decode_tc_chunk_groups(bad_cg)
+        with pytest.raises(ValueError, match="chunk_groups"):
+            Nvfp4DecodeRouteGroupAndZero(16, 2048, 8, 32, chunk_groups=bad_cg)
+        with pytest.raises(ValueError, match="chunk_groups"):
+            Nvfp4DecodeQuantA(2048, 128, chunk_groups=bad_cg)
+        with pytest.raises(ValueError, match="chunk_groups"):
+            Nvfp4DecodeTcFc1(2048, 512, 128, chunk_groups=bad_cg)
+        with pytest.raises(ValueError, match="chunk_groups"):
+            Nvfp4DecodeTcFc2(2048, 512, 128, chunk_groups=bad_cg)
+        with pytest.raises(ValueError, match="chunk_groups"):
+            _Nvfp4DecodeTcBundle(
+                ("k0", "k1", "k2", "k3"),
+                max_m=16,
+                top_k=8,
+                k=2048,
+                inter=512,
+                chunk_groups=bad_cg,
+            )
+        with pytest.raises(ValueError, match="chunk_groups"):
+            compile_nvfp4_decode_tc(
+                m=16,
+                k=2048,
+                inter=512,
+                top_k=8,
+                num_experts=32,
+                chunk_groups=bad_cg,
+            )
+
+    fc1_k2048_cg2 = Nvfp4DecodeTcFc1(2048, 512, 128, chunk_groups=2, activation="silu")
+    assert (
+        fc1_k2048_cg2.threads == 256
+        and fc1_k2048_cg2.red_stride == 512
+        and fc1_k2048_cg2.ep_passes == 1
+    )
+    fc1_k512_cg2 = Nvfp4DecodeTcFc1(512, 256, 128, chunk_groups=2, activation="silu")
+    assert (
+        fc1_k512_cg2.threads == 64
+        and fc1_k512_cg2.red_stride == 512
+        and fc1_k512_cg2.ep_passes == 4
+    )
+    fc1_k1024_relu2_cg2 = Nvfp4DecodeTcFc1(
+        1024, 512, 128, chunk_groups=2, activation="relu2"
+    )
+    assert (
+        fc1_k1024_relu2_cg2.threads == 128
+        and fc1_k1024_relu2_cg2.red_stride == 256
+        and fc1_k1024_relu2_cg2.ep_passes == 2
+    )
+    fc1_k512_relu2_cg2 = Nvfp4DecodeTcFc1(
+        512, 256, 128, chunk_groups=2, activation="relu2"
+    )
+    assert (
+        fc1_k512_relu2_cg2.threads == 64
+        and fc1_k512_relu2_cg2.red_stride == 256
+        and fc1_k512_relu2_cg2.ep_passes == 4
+    )
+    fc1_k256_cg2 = Nvfp4DecodeTcFc1(256, 128, 128, chunk_groups=2, activation="silu")
+    assert fc1_k256_cg2.threads == 32 and fc1_k256_cg2.red_stride == 512
+
+
+@pytest.mark.parametrize(
+    ("hidden_size", "intermediate_size"),
+    [(256, 128), (1024, 384), (2048, 512)],
+)
+def test_nvfp4_decode_tc_multichunk_bitwise_and_routed_parity(
+    hidden_size: int,
+    intermediate_size: int,
+) -> None:
+    """Dual-chunk (16 tokens/CTA) matches 8-token chunking across gated/ungated, sub-capacity, inline CSF, slot-map, and CUDAGraph paths."""
+    require_b12x()
+    from b12x._lib.intrinsics.arch import get_sm_version
+    from b12x._lib.quant._csf_prepare import prepare_csf_payload
+    from b12x.loader._csf_source import upload_csf_planes
+    from b12x.moe._shared.kernels.nvfp4_decode_tc import launch_nvfp4_decode_tc
+    from .test_nvfp4_csf import compress_fixture
+
+    device = torch.device("cuda:0")
+    sm_ver = get_sm_version(device)
+    expected_default_cg = 2 if sm_ver == 121 else 1
+    num_experts = 16
+    w1_fp4, w1_s, w1_alpha, a1_gs, w2_fp4, w2_s, w2_alpha, a2_gs = _make_nvfp4_weights(
+        num_experts, hidden_size, intermediate_size, device, seed=701 + hidden_size
+    )
+
+    # 1. top_k=1 at m=32 (no cross-expert scatter races): cg=1 and cg=2 must be bitwise identical
+    #    for both gated SiLU and ungated ReLU2 (is_gated=False).
+    m1 = 32
+    torch.manual_seed(801 + hidden_size)
+    x1 = torch.randn((m1, hidden_size), dtype=torch.bfloat16, device=device) * 0.25
+    # Cluster 19 tokens on expert 3 (split 16 + 3 under cg=2), 11 on expert 7 (11 <= 16), 2 on expert 0.
+    ids1 = torch.tensor(
+        ([3] * 19) + ([7] * 11) + ([0] * 2), dtype=torch.int32, device=device
+    ).unsqueeze(1)
+    wts1 = torch.linspace(0.2, 0.9, m1, dtype=torch.float32, device=device).unsqueeze(1)
+    scratch1 = torch.empty(
+        (nvfp4_decode_tc_scratch_nbytes(m1, hidden_size, intermediate_size, 1),),
+        dtype=torch.uint8,
+        device=device,
+    )
+    for act, w1_src, w1s_src in (
+        ("silu", w1_fp4, w1_s),
+        ("relu2", w1_fp4[:, :intermediate_size].contiguous(), w1_s[:, :intermediate_size].contiguous()),
+    ):
+        outs_tk1 = {}
+        for cg in (1, 2):
+            bundle = compile_nvfp4_decode_tc(
+                m=m1,
+                k=hidden_size,
+                inter=intermediate_size,
+                top_k=1,
+                num_experts=num_experts,
+                activation=act,
+                chunk_groups=cg,
+            )
+            assert bundle.chunk_groups == cg
+            out = torch.full(
+                (m1, hidden_size), float("nan"), dtype=torch.bfloat16, device=device
+            )
+            launch_nvfp4_decode_tc(
+                a=x1,
+                topk_ids=ids1,
+                topk_weights=wts1,
+                w1_base=w1_src,
+                w1s_base=w1s_src,
+                w2_base=w2_fp4,
+                w2s_base=w2_s,
+                w1_alphas=w1_alpha,
+                w2_alphas=w2_alpha,
+                a1_gscale=a1_gs,
+                a2_gscale=a2_gs,
+                scratch=scratch1,
+                output=out,
+                num_experts=num_experts,
+                inter=intermediate_size,
+                activation=act,
+                compiled=bundle,
+            )
+            torch.cuda.synchronize(device)
+            outs_tk1[cg] = out
+        assert torch.equal(outs_tk1[1], outs_tk1[2])
+
+    # 2. Sub-capacity launches runtime_m in {1, 8, 9, 16} on a plan_m=32 (cg=2) bundle with sentinel tail.
+    b_sub_cg1 = compile_nvfp4_decode_tc(
+        m=m1,
+        k=hidden_size,
+        inter=intermediate_size,
+        top_k=1,
+        num_experts=num_experts,
+        chunk_groups=1,
+    )
+    b_sub_cg2 = compile_nvfp4_decode_tc(
+        m=m1,
+        k=hidden_size,
+        inter=intermediate_size,
+        top_k=1,
+        num_experts=num_experts,
+        chunk_groups=2,
+    )
+    for rt_m in (1, 8, 9, 16):
+        ids_sub = torch.full((rt_m, 1), 3, dtype=torch.int32, device=device)
+        wts_sub = wts1[:rt_m].contiguous()
+        x_sub = x1[:rt_m].contiguous()
+        out_sub_1 = torch.full(
+            (m1, hidden_size), -123.0, dtype=torch.bfloat16, device=device
+        )
+        out_sub_2 = torch.full(
+            (m1, hidden_size), -123.0, dtype=torch.bfloat16, device=device
+        )
+        for out_buf, b_sub in ((out_sub_1, b_sub_cg1), (out_sub_2, b_sub_cg2)):
+            launch_nvfp4_decode_tc(
+                a=x_sub,
+                topk_ids=ids_sub,
+                topk_weights=wts_sub,
+                w1_base=w1_fp4,
+                w1s_base=w1_s,
+                w2_base=w2_fp4,
+                w2s_base=w2_s,
+                w1_alphas=w1_alpha,
+                w2_alphas=w2_alpha,
+                a1_gscale=a1_gs,
+                a2_gscale=a2_gs,
+                scratch=scratch1,
+                output=out_buf[:rt_m],
+                num_experts=num_experts,
+                inter=intermediate_size,
+                max_tokens=m1,
+                compiled=b_sub,
+            )
+        torch.cuda.synchronize(device)
+        assert torch.equal(out_sub_1[:rt_m], out_sub_2[:rt_m])
+        assert torch.all(out_sub_2[rt_m:] == -123.0)
+
+    # 3. top_k=8 at m=32 (routed_rows=256) with shared + skewed experts, inline CSF scales, and CUDAGraph replay.
+    m8, top_k = 32, 8
+    x8 = torch.randn((m8, hidden_size), dtype=torch.bfloat16, device=device) * 0.25
+    # First 26 tokens share experts 0..7 (split into 16 + 10 tokens/CTA under cg=2); last 6 vary + include sentinel -1.
+    ids8 = (
+        torch.arange(top_k, dtype=torch.int32, device=device)
+        .unsqueeze(0)
+        .repeat(m8, 1)
+        .contiguous()
+    )
+    ids8[26:, :] = (ids8[26:, :] + 5) % num_experts
+    ids8[31, 7] = -1
+    wts8 = torch.softmax(
+        torch.randn((m8, top_k), dtype=torch.float32, device=device), dim=-1
+    ).contiguous()
+    wts8[31, 7] = 0.0
+    scratch8 = torch.empty(
+        (nvfp4_decode_tc_scratch_nbytes(m8, hidden_size, intermediate_size, top_k),),
+        dtype=torch.uint8,
+        device=device,
+    )
+    p13 = prepare_csf_payload(
+        upload_csf_planes(
+            compress_fixture(w1_s, 2 * intermediate_size, hidden_size // 16).planes,
+            device,
+        ),
+        destination=0,
+        rotation=0,
+    )
+    p2 = prepare_csf_payload(
+        upload_csf_planes(
+            compress_fixture(w2_s, hidden_size, intermediate_size // 16).planes,
+            device,
+        ),
+        destination=0,
+        rotation=0,
+    )
+
+    for csf_inline in (False, True):
+        w1s_arg = p13.storage if csf_inline else w1_s
+        w2s_arg = p2.storage if csf_inline else w2_s
+        b_cg1 = compile_nvfp4_decode_tc(
+            m=m8,
+            k=hidden_size,
+            inter=intermediate_size,
+            top_k=top_k,
+            num_experts=num_experts,
+            csf_inline_scales=csf_inline,
+            chunk_groups=1,
+        )
+        b_def = compile_nvfp4_decode_tc(
+            m=m8,
+            k=hidden_size,
+            inter=intermediate_size,
+            top_k=top_k,
+            num_experts=num_experts,
+            csf_inline_scales=csf_inline,
+        )
+        assert b_def.chunk_groups == expected_default_cg
+        b_cg2 = (
+            b_def
+            if b_def.chunk_groups == 2
+            else compile_nvfp4_decode_tc(
+                m=m8,
+                k=hidden_size,
+                inter=intermediate_size,
+                top_k=top_k,
+                num_experts=num_experts,
+                csf_inline_scales=csf_inline,
+                chunk_groups=2,
+            )
+        )
+        assert b_cg1.chunk_groups == 1 and b_cg2.chunk_groups == 2
+        out_cg1 = torch.empty((m8, hidden_size), dtype=torch.bfloat16, device=device)
+        out_cg2 = torch.empty((m8, hidden_size), dtype=torch.bfloat16, device=device)
+        launch_nvfp4_decode_tc(
+            a=x8,
+            topk_ids=ids8,
+            topk_weights=wts8,
+            w1_base=w1_fp4,
+            w1s_base=w1s_arg,
+            w2_base=w2_fp4,
+            w2s_base=w2s_arg,
+            w1_alphas=w1_alpha,
+            w2_alphas=w2_alpha,
+            a1_gscale=a1_gs,
+            a2_gscale=a2_gs,
+            scratch=scratch8,
+            output=out_cg1,
+            num_experts=num_experts,
+            inter=intermediate_size,
+            csf_inline_scales=csf_inline,
+            csf_scales_validated=csf_inline,
+            compiled=b_cg1,
+        )
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            launch_nvfp4_decode_tc(
+                a=x8,
+                topk_ids=ids8,
+                topk_weights=wts8,
+                w1_base=w1_fp4,
+                w1s_base=w1s_arg,
+                w2_base=w2_fp4,
+                w2s_base=w2s_arg,
+                w1_alphas=w1_alpha,
+                w2_alphas=w2_alpha,
+                a1_gscale=a1_gs,
+                a2_gscale=a2_gs,
+                scratch=scratch8,
+                output=out_cg2,
+                num_experts=num_experts,
+                inter=intermediate_size,
+                csf_inline_scales=csf_inline,
+                csf_scales_validated=csf_inline,
+                compiled=b_cg2,
+            )
+        out_cg2.fill_(float("nan"))
+        graph.replay()
+        torch.cuda.synchronize(device)
+        assert _cos(out_cg2, out_cg1) >= 0.99998
+        max_abs = float((out_cg2.float() - out_cg1.float()).abs().max().item())
+        scale = max(1.0, float(out_cg1.float().abs().max().item()))
+        assert max_abs <= 0.02 * scale
+        del graph
+
+    # 4. Slot-map direct-pool parity (use_slot_map=True) at m=16, top_k=8 under chunk_groups=2 vs chunk_groups=1.
+    m_slot = 16
+    b_w1 = w1_fp4[0].nbytes
+    b_w2 = w2_fp4[0].nbytes
+    b_w1s = w1_s[0].nbytes
+    b_w2s = w2_s[0].nbytes
+    slab4_bytes = ((b_w1 + b_w2 + b_w1s + b_w2s + 4095) // 4096) * 4096
+    off4_w1, off4_w2 = 0, b_w1
+    off4_w1s = off4_w2 + b_w2
+    off4_w2s = off4_w1s + b_w1s
+    pool_slots = num_experts + 3
+    pool4 = torch.zeros((pool_slots, slab4_bytes), dtype=torch.uint8, device=device)
+    perm = torch.randperm(pool_slots, device=device)[:num_experts].to(torch.int32)
+    for e in range(num_experts):
+        s = int(perm[e].item())
+        pool4[s, off4_w1 : off4_w1 + b_w1].copy_(w1_fp4[e].contiguous().view(-1))
+        pool4[s, off4_w2 : off4_w2 + b_w2].copy_(w2_fp4[e].contiguous().view(-1))
+        pool4[s, off4_w1s : off4_w1s + b_w1s].copy_(
+            w1_s[e].contiguous().view(torch.uint8).view(-1)
+        )
+        pool4[s, off4_w2s : off4_w2s + b_w2s].copy_(
+            w2_s[e].contiguous().view(torch.uint8).view(-1)
+        )
+    active_count = torch.tensor([num_experts], dtype=torch.int32, device=device)
+    active_global = torch.arange(num_experts, dtype=torch.int32, device=device)
+    # 13 of 16 tokens share local expert indices 0..7 (>8 tokens/expert -> second sub-chunk active under slot map).
+    ids_slot = ids8[:m_slot].clone()
+    ids_slot[13:, :] = (ids_slot[13:, :] + 3) % num_experts
+    wts_slot = wts8[:m_slot].contiguous()
+    x_slot = x8[:m_slot].contiguous()
+    scratch_slot = torch.empty(
+        (nvfp4_decode_tc_scratch_nbytes(m_slot, hidden_size, intermediate_size, top_k),),
+        dtype=torch.uint8,
+        device=device,
+    )
+    outs_slot = {}
+    for cg in (1, 2):
+        b_slot = compile_nvfp4_decode_tc(
+            m=m_slot,
+            k=hidden_size,
+            inter=intermediate_size,
+            top_k=top_k,
+            num_experts=num_experts,
+            use_slot_map=True,
+            chunk_groups=cg,
+        )
+        assert b_slot.use_slot_map is True and b_slot.chunk_groups == cg
+        out_s = torch.empty((m_slot, hidden_size), dtype=torch.bfloat16, device=device)
+        launch_nvfp4_decode_tc(
+            a=x_slot,
+            topk_ids=ids_slot,
+            topk_weights=wts_slot,
+            w1_base=pool4,
+            w1s_base=pool4,
+            w2_base=pool4,
+            w2s_base=pool4,
+            w1_alphas=w1_alpha,
+            w2_alphas=w2_alpha,
+            a1_gscale=a1_gs,
+            a2_gscale=a2_gs,
+            scratch=scratch_slot,
+            output=out_s,
+            num_experts=num_experts,
+            inter=intermediate_size,
+            off_w1=off4_w1,
+            off_w1s=off4_w1s,
+            off_w2=off4_w2,
+            off_w2s=off4_w2s,
+            w1_expert_stride=slab4_bytes,
+            w1s_expert_stride=slab4_bytes,
+            w2_expert_stride=slab4_bytes,
+            w2s_expert_stride=slab4_bytes,
+            active_count=active_count,
+            active_expert_ids=active_global,
+            gather_src_slots=perm,
+            compiled=b_slot,
+        )
+        torch.cuda.synchronize(device)
+        outs_slot[cg] = out_s
+    assert _cos(outs_slot[2], outs_slot[1]) >= 0.99998
+    max_abs_slot = float((outs_slot[2].float() - outs_slot[1].float()).abs().max().item())
+    scale_slot = max(1.0, float(outs_slot[1].float().abs().max().item()))
+    assert max_abs_slot <= 0.02 * scale_slot
