@@ -47,7 +47,7 @@ def test_release_declaration_scales_preserves_runtime_aliases(monkeypatch):
         nvfp4_csf=Nvfp4CsfDecoder(None, None, (), (), active),
         representation=Representation(Scales(first, second, first[4:12], second[2:6])),
     )
-    layouts = ops._scale_templates(impl)
+    layouts = ops.scale_templates(impl)
     execution = copy(impl)
     experts = SimpleNamespace(_impl=impl)
     state = _FusedMoeState(
@@ -289,7 +289,9 @@ def test_prepared_moe_out_reuses_nvfp4_tail_views_under_cuda_graph(monkeypatch):
     w13 = torch.randint(
         0, 256, (E, 2 * N, K // 2), generator=gen, dtype=torch.uint8
     ).to(device)
-    s13_plain = torch.ones((E, 2 * N, K // 16), dtype=torch.float8_e4m3fn, device=device)
+    s13_plain = torch.ones(
+        (E, 2 * N, K // 16), dtype=torch.float8_e4m3fn, device=device
+    )
     s13 = swizzle_block_scale(s13_plain).view(torch.uint8)
     w2 = torch.randint(0, 256, (E, K, N // 2), generator=gen, dtype=torch.uint8).to(
         device

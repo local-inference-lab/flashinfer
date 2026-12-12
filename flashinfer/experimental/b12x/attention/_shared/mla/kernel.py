@@ -227,6 +227,12 @@ def _dsv4_h16_auto(
                 return True
     if num_chunks >= _DSV4_H16_MIN_BW_CHUNKS and rows >= _DSV4_H16_MIN_BW_ROWS:
         return True
+    if (
+        sm_count is not None
+        and num_chunks >= 2
+        and h8_ctas > _CEIL_WAVES_MAX * sm_count
+    ):
+        return True
     return h8_ctas > _DSV4_H16_H8_CTA_LIMIT
 
 
@@ -261,10 +267,10 @@ def _wave_balanced_num_splits(
     wave-balance the launch and computes ``num_splits_eff = ceil(num_splits /
     cpb)`` ACTIVE blocks. Our UnifiedDecodeKernel processes a contiguous
     chunk-RANGE per CTA, so OUR ``num_splits`` directly IS that active count: we
-    port the cpb tail-gap search VERBATIM over ``num_chunks`` chunks, then return
-    ``ceil(num_chunks / cpb*)``.
+    port the cpb tail-gap search VERBATIM within the 3-wave ceiling over
+    ``num_chunks`` chunks, then return ``ceil(num_chunks / cpb*)``.
 
-    Tail-gap formula (VERBATIM from the .cu):
+    Tail-gap formula (VERBATIM from the .cu within the 3-wave ceiling):
         per_token_head = num_tokens * H_BLOCKS
         for cpb in 1..num_chunks:                  # FlashInfer: 1..num_splits
             eff    = ceil(num_chunks / cpb)
@@ -275,10 +281,19 @@ def _wave_balanced_num_splits(
             gap    = ceil_w - waves
             pick cpb minimizing gap (tie -> larger cpb, fewer launched blocks)
         num_splits = ceil(num_chunks / cpb*)       # == FlashInfer num_splits_eff
+
+    When unsplit execution itself already exceeds ``_CEIL_WAVES_MAX`` waves
+    (``ceil(per_token_head / sm_count) > _CEIL_WAVES_MAX``), no ``cpb``
+    satisfies the wave ceiling, so return ``1`` (unsplit direct output) instead
+    of letting the untouched ``chunks_per_block = 1`` fallback expand to
+    ``num_chunks`` splits.
     """
     num_chunks = max(int(num_chunks), 1)
     per_token_head = max(int(per_token_head), 1)
     sm_count = max(int(sm_count), 1)
+
+    if (per_token_head + sm_count - 1) // sm_count > _CEIL_WAVES_MAX:
+        return 1
 
     chunks_per_block = 1
     best_gap = 2.0

@@ -175,6 +175,11 @@ def _control_snapshot(
         a4_prefill_warps,
     )
 
+    def _optional_env_flag(name: str) -> bool | None:
+        if _impl.os.environ.get(name) is None:
+            return None
+        return _impl._env_flag(name, default=False)
+
     tile = _impl._dynamic_tile_mn_override()
     raw_materialized = _impl.os.environ.get(_impl._DYNAMIC_NVFP4_MATERIALIZED_ENV)
     a4_enabled = a4_prefill_enabled() if a4_prefill is None else a4_prefill
@@ -226,14 +231,14 @@ def _control_snapshot(
             "dynamic_external_route_plan": _impl._env_flag(
                 _impl._DYNAMIC_EXTERNAL_ROUTE_PLAN_ENV, default=False
             ),
-            "dynamic_w4a8_repacked": _impl._env_flag(
-                _impl._DYNAMIC_W4A8_REPACKED_ENV, default=False
+            "dynamic_w4a8_repacked": _optional_env_flag(
+                _impl._DYNAMIC_W4A8_REPACKED_ENV
             ),
-            "dynamic_w4a8_share_input": _impl._env_flag(
-                _impl._DYNAMIC_W4A8_SHARE_INPUT_ENV, default=False
+            "dynamic_w4a8_share_input": _optional_env_flag(
+                _impl._DYNAMIC_W4A8_SHARE_INPUT_ENV
             ),
-            "dynamic_w4a8_materialized": _impl._env_flag(
-                _impl._DYNAMIC_W4A8_MATERIALIZED_ENV, default=False
+            "dynamic_w4a8_materialized": _optional_env_flag(
+                _impl._DYNAMIC_W4A8_MATERIALIZED_ENV
             ),
         }
     )
@@ -326,6 +331,7 @@ def _query(
         autotune_effort=capture_autotune_effort().value,
         prequantized_input=capacity.input_format == "mxfp8",
         reserve_sms=capacity.reserve_sms,
+        skip_zero_scatter=capacity.skip_zero_scatter,
     )
 
 
@@ -465,6 +471,7 @@ def _lower_caps(
         swiglu_beta=_decode_scalar(query.swiglu_beta),
         prequantized_input=query.prequantized_input,
         reserve_sms=query.reserve_sms,
+        skip_zero_scatter=query.skip_zero_scatter,
         smallm_tokens=(
             _query_smallm_capacity(query) if query.source_format == "trellismx" else 0
         ),
@@ -646,6 +653,10 @@ class _W4A16PrimaryLaunches:
             )
             if launcher is not None
         )
+
+    @property
+    def __b12x_dependencies__(self) -> tuple[object, ...]:
+        return self.carriers()
 
 
 def _w4a16_a4_prefill_fused_topk_sum(caps) -> bool:
@@ -1108,6 +1119,42 @@ def _dynamic_program_arguments(plan, caps) -> dict[str, object]:
             _impl._DYNAMIC_W4A8_SHARE_INPUT_ENV,
             default=dense or decode,
         )
+    csf_inline_scales = bool(
+        caps.weight_plan.csf_inline_scales and plan.decode_config.csf_inline_scales
+    )
+    csf_inline_phase2 = False
+    if (
+        caps.weight_plan.csf_inline_scales
+        and not csf_inline_scales
+        and getattr(plan.decode_config, "csf_inline_phase2", False)
+        and prepared_w4a8
+        and (caps.weight_plan.trellis_bits or 0) == 0
+        and _impl._w4a8_asym_csf_phase2_core_eligible(
+            quant_mode=quant_mode,
+            source_format=caps.weight_plan.source_format,
+            activation=plan.activation,
+            tile_m=tile_m,
+        )
+    ):
+        if int(tile_m) in {64, 128} and not n64_repacked:
+            exact_m = plan.routed_rows // plan.num_topk
+            csf_inline_phase2 = bool(
+                _impl._w4a8_dynamic_materialized_enabled(
+                    quant_mode=quant_mode,
+                    activation=plan.activation,
+                    num_tokens=exact_m,
+                    routed_rows=plan.routed_rows,
+                    num_experts=plan.weight_E,
+                    k=plan.k,
+                    n=n,
+                    w4a8_repacked=True,
+                    share_input_across_experts=share_input,
+                    deterministic_output=plan.deterministic_output,
+                    planned_tile_m=tile_m,
+                )
+            )
+        else:
+            csf_inline_phase2 = True
     return {
         "raw_routes": caps.output_layout == "routes",
         "n": n,
@@ -1120,10 +1167,75 @@ def _dynamic_program_arguments(plan, caps) -> dict[str, object]:
         "planned_tile_m": tile_m,
         "mma_warps": plan.decode_config.dynamic_mma_warps,
         "materialized_fc1_cta_budget": plan.decode_config.materialized_fc1_cta_budget,
-        "csf_inline_scales": bool(
-            caps.weight_plan.csf_inline_scales and plan.decode_config.csf_inline_scales
-        ),
+        "csf_inline_scales": csf_inline_scales,
+        "csf_inline_phase2": csf_inline_phase2,
     }
+
+
+def _plan_uses_split_materialized_dynamic(plan, caps) -> bool:
+    """Return True when a prepared dynamic MoE plan uses split-materialized phases."""
+    from . import _impl
+
+    if plan.implementation != "dynamic":
+        return False
+    dynamic = _dynamic_program_arguments(plan, caps)
+    exact_m = plan.routed_rows // plan.num_topk
+    materialize = (
+        _impl._w4a8_dynamic_materialized_enabled(
+            quant_mode=plan.quant_mode,
+            activation=plan.activation,
+            num_tokens=exact_m,
+            routed_rows=plan.routed_rows,
+            num_experts=plan.weight_E,
+            k=plan.k,
+            n=dynamic["n"],
+            w4a8_repacked=dynamic["w4a8_repacked"],
+            share_input_across_experts=dynamic["share_input_across_experts"],
+            deterministic_output=plan.deterministic_output,
+            planned_tile_m=dynamic["planned_tile_m"],
+        )
+        or (
+            plan.quant_mode == "nvfp4"
+            and plan.decode_config.nvfp4_materialize_intermediate
+        )
+        or dynamic["w4a8_n64_repacked"]
+    )
+    selected_tile_m = _impl._select_dynamic_tile_mn(
+        plan.routed_rows,
+        dynamic["n"],
+        plan.quant_mode,
+        num_experts=plan.weight_E,
+        activation=plan.activation,
+        planned_tile_m=dynamic["planned_tile_m"],
+    )[0]
+    return _impl._dynamic_uses_split_materialized(
+        quant_mode=plan.quant_mode,
+        w4a8_repacked=dynamic["w4a8_repacked"],
+        w4a8_n64_repacked=dynamic["w4a8_n64_repacked"],
+        materialize_intermediate=materialize,
+        tile_m=selected_tile_m,
+    )
+
+
+def _plan_uses_asym_csf_phase2(plan, caps) -> bool:
+    """Return True when a prepared dynamic MoE plan uses asymmetric Phase-2 inline CSF."""
+    if plan.implementation != "dynamic":
+        return False
+    return bool(_dynamic_program_arguments(plan, caps)["csf_inline_phase2"])
+
+
+def _plan_shares_csf_sfb(plan, caps) -> bool:
+    """Return True when a prepared dynamic MoE plan supports sequential CSF SFB sharing."""
+    from . import _impl
+
+    if (
+        not _impl.moe_share_csf_sfb_enabled()
+        or plan.implementation != "dynamic"
+        or plan.decode_config.csf_inline_scales
+        or _plan_uses_asym_csf_phase2(plan, caps)
+    ):
+        return False
+    return _plan_uses_split_materialized_dynamic(plan, caps)
 
 
 @dataclass(frozen=True)
@@ -1430,6 +1542,7 @@ def _program_carriers(
                 w4a8_n64_repacked=dynamic["w4a8_n64_repacked"],
                 nvfp4_materialize_intermediate=plan.decode_config.nvfp4_materialize_intermediate,
                 csf_inline_scales=dynamic["csf_inline_scales"],
+                csf_inline_phase2=dynamic.get("csf_inline_phase2", False),
                 separate_w13_halves=(
                     _impl._nvfp4_uses_separate_w13_halves(
                         plan.quant_mode,
@@ -1462,9 +1575,30 @@ def _program_carriers(
                     quant_mode=plan.quant_mode,
                     activation=plan.activation,
                 ),
+                skip_zero_scatter=getattr(caps, "skip_zero_scatter", False),
                 **trellis_options,
             )
             launches.append(launch)
+        if (
+            dynamic["external_route_plan"]
+            and dynamic["prequantized_input"]
+            and _impl._smem_prequant_route_supported(plan.weight_E)
+        ):
+            smem_tile_m = int(dynamic["planned_tile_m"] or plan.execution.tile_m)
+            smem_store_pair = bool(plan.deterministic_output or dynamic["raw_routes"])
+            for ids_i32 in (True, False):
+                for frp in (True, False):
+                    launches.extend(
+                        _impl._compile_smem_prequant_route_programs(
+                            dev_idx=plan.device.index,
+                            num_experts=plan.weight_E,
+                            num_topk=plan.num_topk,
+                            tile_m=smem_tile_m,
+                            full_route_plan=frp,
+                            store_pair_idx=smem_store_pair,
+                            ids_is_i32=ids_i32,
+                        )
+                    )
         if caps.output_layout == "routes":
             from b12x.moe._shared.kernels.raw_route_sum import compile_raw_route_sum
 
@@ -1561,14 +1695,140 @@ def compile_csf_packed_routes(first, second, geometry, ordinal):
         )
 
 
+@program_cache(scope="preparation")
+def compile_csf_split_planes(first, second, ordinal):
+    """Declare single-plane CSF expansion programs for sequential SFB sharing."""
+    from b12x._lib.quant.nvfp4_csf import compile_nvfp4_csf_pair
+
+    with torch.cuda.device(ordinal):
+        plane1 = tuple(
+            compile_nvfp4_csf_pair(first, second, ids64, plane_select=1)
+            for ids64 in (False, True)
+        )
+        plane2 = tuple(
+            compile_nvfp4_csf_pair(first, second, ids64, plane_select=2)
+            for ids64 in (False, True)
+        )
+        mapped_plane1 = tuple(
+            compile_nvfp4_csf_pair(first, second, ids64, mapped=True, plane_select=1)
+            for ids64 in (False, True)
+        )
+        mapped_plane2 = tuple(
+            compile_nvfp4_csf_pair(first, second, ids64, mapped=True, plane_select=2)
+            for ids64 in (False, True)
+        )
+    return plane1, plane2, mapped_plane1, mapped_plane2
+
+
 def _fused_moe_pdl_key(
     query_payload, config_payload, weight_payload, scale_counts, ordinal
 ):
     del query_payload, config_payload, weight_payload, scale_counts
     return (
-        sm120_consumer_pdl_enabled(ordinal, env_var="B12X_W4A8_COMPACT_PDL"),
+        sm120_consumer_pdl_enabled(
+            ordinal, env_var="B12X_W4A8_COMPACT_PDL", default=True
+        ),
         sm120_consumer_pdl_enabled(ordinal, default=True),
     )
+
+
+def _fused_moe_split_phase_key(query_payload, config_payload, weight_payload, ordinal):
+    del query_payload, config_payload, weight_payload
+    return (
+        sm120_consumer_pdl_enabled(
+            ordinal, env_var="B12X_W4A8_COMPACT_PDL", default=True
+        ),
+        sm120_consumer_pdl_enabled(ordinal, default=True),
+    )
+
+
+@program_cache(scope="preparation", context_key=_fused_moe_split_phase_key)
+def compile_fused_moe_split_phases(
+    query_payload, config_payload, weight_payload, ordinal
+):
+    """Compile split-phase dynamic MoE kernels (frontend+FC1 and FC2)."""
+    from . import _impl
+
+    query = _decode_query(query_payload)
+    config = MoeDecodeConfig.from_config(FrozenMapping(config_payload))
+    weight_args = dict(weight_payload)
+    weight_args["params_dtype"] = getattr(
+        torch, str(weight_args["params_dtype"]).removeprefix("torch.")
+    )
+    weight_plan = plan_b12x_fp4_moe_weights(**weight_args)
+    caps = _lower_caps(query, config, weight_plan, torch.device("cuda", ordinal))
+    scratch = plan_tp_moe_scratch(caps, prewarm_launches=False)
+    plan = scratch.launch_plan
+    if not (
+        _plan_shares_csf_sfb(plan, caps)
+        or (
+            caps.skip_zero_scatter and _plan_uses_split_materialized_dynamic(plan, caps)
+        )
+    ):
+        return ()
+    exact_m = plan.routed_rows // plan.num_topk
+    dynamic = _dynamic_program_arguments(plan, caps)
+    trellis_codebook, exact_hadamard, fp32_boundary = _trellis_kernel_options(plan)
+    trellis_options = {}
+    if trellis_codebook is not None:
+        trellis_options["trellis_codebook"] = trellis_codebook
+    if exact_hadamard:
+        trellis_options["trellis_exact_hadamard"] = True
+    if fp32_boundary:
+        trellis_options["trellis_fp32_boundary"] = True
+    if trellis_codebook == PROCEDURAL_NPK and _impl._TRELLISMX_PRE_QUANTIZED_A:
+        trellis_options["trellis_pre_quantized_a"] = True
+    launches = []
+    for split_phase in (1, 2):
+        for dtype in (torch.int32, torch.int64):
+            launch, _ = _impl._get_dynamic_kernel(
+                plan.weight_E,
+                exact_m,
+                plan.k,
+                dynamic["n"],
+                plan.num_topk,
+                plan.max_rows,
+                topk_ids_dtype=dtype,
+                fast_math=caps.w4a16_fast_math,
+                activation=plan.activation,
+                quant_mode=plan.quant_mode,
+                w4a8_repacked=dynamic["w4a8_repacked"],
+                w4a8_n64_repacked=dynamic["w4a8_n64_repacked"],
+                nvfp4_materialize_intermediate=plan.decode_config.nvfp4_materialize_intermediate,
+                csf_inline_scales=dynamic["csf_inline_scales"],
+                csf_inline_phase2=dynamic.get("csf_inline_phase2", False),
+                separate_w13_halves=(
+                    _impl._nvfp4_uses_separate_w13_halves(
+                        plan.quant_mode,
+                        plan.activation,
+                        dynamic["n"],
+                        csf_inline_scales=caps.weight_plan.csf_inline_scales,
+                    )
+                    if plan.quant_mode == "nvfp4"
+                    else None
+                ),
+                direct_routing=dynamic["direct_routing"],
+                external_route_plan=dynamic["external_route_plan"],
+                share_input_across_experts=dynamic["share_input_across_experts"],
+                prequantized_input=dynamic["prequantized_input"],
+                deterministic_output=plan.deterministic_output,
+                raw_routes=dynamic["raw_routes"],
+                split_fc1_scales=caps.split_fc1_scales,
+                swiglu_limit=plan.swiglu_limit,
+                swiglu_clamp_after_silu=plan.swiglu_clamp_after_silu,
+                swiglu_alpha=plan.swiglu_alpha,
+                swiglu_beta=plan.swiglu_beta,
+                trellis_bits=caps.weight_plan.trellis_bits or 0,
+                trellis_intermediate_hadamard=caps.weight_plan.intermediate_hadamard,
+                planned_tile_m=dynamic["planned_tile_m"],
+                mma_warps=dynamic["mma_warps"],
+                materialized_fc1_cta_budget=dynamic["materialized_fc1_cta_budget"],
+                split_phase_launch=split_phase,
+                skip_zero_scatter=getattr(caps, "skip_zero_scatter", False),
+                **trellis_options,
+            )
+            launches.append(launch)
+    return tuple(launches)
 
 
 def _query_smallm_tokens(query) -> int:
@@ -1899,9 +2159,25 @@ class _FusedMoeState:
     # TrellisMX: the arm's plan and buffers when this variant's token count is
     # one the arm serves, built here so dispatch only looks it up.
     trellismx_smallm_plan: object | None = None
+    trellismx_programs: tuple = ()
     csf_inline_validation_cache: list[_CsfValidationCacheEntry] = field(
         default_factory=list, repr=False, compare=False, hash=False
     )
+
+    @property
+    def __b12x_dependencies__(self):
+        return tuple(
+            dep
+            for dep in (
+                self.launchers,
+                self.route_launcher,
+                None if self.w4a16_launches is None else self.w4a16_launches.carriers(),
+                self.compact_launches,
+                self.nvfp4_decode_tc_launches,
+                self.trellismx_programs,
+            )
+            if dep is not None
+        )
 
     def _precision_choice(self, requested):
         if self.a4_prefill is None:
@@ -1956,6 +2232,46 @@ class _FusedMoeState:
         decoder = self.experts._impl.nvfp4_csf
         return decoder is not None and not (
             self.config.csf_inline_scales and self.experts._impl.plan.csf_inline_scales
+        )
+
+    def uses_asym_csf_phase2(
+        self,
+        *,
+        num_tokens,
+        a4_prefill=None,
+        route_ids_dtype=torch.int32,
+        has_route_map=False,
+        collect_activation_amax=False,
+        scales_expanded=False,
+    ) -> bool:
+        del route_ids_dtype, has_route_map, collect_activation_amax, scales_expanded
+        self._precision_choice(a4_prefill)
+        if not 0 < int(num_tokens) <= self.scratch.caps.max_tokens:
+            raise ValueError("token count exceeds prepared MoE capacity")
+        decoder = self.experts._impl.nvfp4_csf
+        if decoder is None or getattr(decoder, "indexed_scales", None) is not None:
+            return False
+        return _plan_uses_asym_csf_phase2(self.scratch.launch_plan, self.scratch.caps)
+
+    def uses_split_materialized_dynamic(
+        self,
+        *,
+        num_tokens=None,
+        a4_prefill=None,
+        route_ids_dtype=torch.int32,
+        has_route_map=False,
+        collect_activation_amax=False,
+        scales_expanded=False,
+    ) -> bool:
+        del route_ids_dtype, has_route_map, collect_activation_amax, scales_expanded
+        self._precision_choice(a4_prefill)
+        if (
+            num_tokens is not None
+            and not 0 < int(num_tokens) <= self.scratch.caps.max_tokens
+        ):
+            raise ValueError("token count exceeds prepared MoE capacity")
+        return _plan_uses_split_materialized_dynamic(
+            self.scratch.launch_plan, self.scratch.caps
         )
 
     def bind(self, **kwargs):
@@ -2045,11 +2361,12 @@ class _FusedMoeState:
         kwargs["fast_math"] = fast_math
         kwargs["experts"] = self.execution_experts or self.experts._impl
         if scale_buffers:
-            from ._binding_ops import _scale_view
+            from ._binding_ops import _resolve_scale_buffers, _scale_view
 
             impl = kwargs["experts"]
+            resolved = _resolve_scale_buffers(impl, scale_buffers)
             kwargs["experts"] = _scale_view(
-                impl, scale_buffers, replace(impl.nvfp4_csf, active=scale_buffers[2])
+                impl, resolved, replace(impl.nvfp4_csf, active=resolved[2])
             )
         kwargs["unit_scale_contract"] = (
             _quant_mode(self.experts, self.config) == "w4a16"
@@ -2149,8 +2466,8 @@ class _FusedMoeState:
                 binding = replace(binding, csf_route_pack=True)
         return binding
 
-    def run(self, binding):
-        return binding.run()
+    def run(self, binding, *, pre_phase2_event: torch.cuda.Event | None = None):
+        return binding.run(pre_phase2_event=pre_phase2_event)
 
     def _check_route(self, route):
         if (
@@ -2323,6 +2640,10 @@ class _FusedMoeCapacityState:
     variants: MappingProxyType
     a16_max_tokens: int = 0
 
+    @property
+    def __b12x_dependencies__(self):
+        return tuple(self.variants.values())
+
     def for_tokens(
         self,
         tokens,
@@ -2373,8 +2694,8 @@ class _FusedMoeCapacityState:
             scales_expanded=kwargs.get("scales_expanded", False),
         ).bind(**kwargs)
 
-    def run(self, binding):
-        return binding.run()
+    def run(self, binding, *, pre_phase2_event: torch.cuda.Event | None = None):
+        return binding.run(pre_phase2_event=pre_phase2_event)
 
 
 def _validate_trellismx_declaration(experts, capacity, routing, invocation) -> None:
@@ -2646,16 +2967,55 @@ def plan(
                 (routes, block_m, max(slots, 1), max(blocks, 1)),
             )
 
-        def _compile_jobs_for(config, device, *, use_prepared_expansion: bool):
+        def split_plane_arguments(config, device, scale_config=None, *, scratch=None):
+            if (
+                lsc is None
+                or lsc.indexed_scales is not None
+                or config.csf_inline_scales
+            ):
+                return None
+            caps = caps_for(config, device)
+            if scratch is None:
+                scratch = plan_tp_moe_scratch(caps, prewarm_launches=False)
+            launch_plan = scratch.launch_plan
+            shares_sfb = _plan_shares_csf_sfb(launch_plan, caps)
+            asym_p2 = _plan_uses_asym_csf_phase2(launch_plan, caps)
+            if not (shares_sfb or asym_p2):
+                return None
+            if shares_sfb:
+                w1_scale = experts._impl.w1_blockscale
+                w2_scale = experts._impl.w2_blockscale
+                if (
+                    not (w1_scale.is_contiguous() and w2_scale.is_contiguous())
+                    or w1_scale.numel() * w1_scale.element_size()
+                    < w2_scale.numel() * w2_scale.element_size()
+                ):
+                    return None
+            if scale_config is not None:
+                first, second = tuple(
+                    replace(
+                        plane,
+                        groups_per_task=scale_config.groups_per_task,
+                        shared_exceptions=scale_config.shared_exceptions,
+                    )
+                    for plane in (lsc.first, lsc.second)
+                )
+            else:
+                decoder = expansion.prepared.state if expansion is not None else lsc
+                first, second = decoder.first, decoder.second
+            return (first.geometry, second.geometry)
+
+        def compile_jobs(config, device):
             route_query = _route_query_from_moe(query, routing)
             caps = caps_for(config, device)
             scratch = plan_tp_moe_scratch(caps, prewarm_launches=False)
             launch_plan = scratch.launch_plan
-            if expansion is None or (
-                use_prepared_expansion and expansion.prepared is not None
-            ):
+            if expansion is None or expansion.prepared is not None:
                 packed_expansions = (
                     packed_expansion_arguments(config, device, scratch=scratch),
+                )
+                split_expansions = (
+                    split_plane_arguments(config, device, scratch=scratch),
                 )
             else:
                 scale_configs = (
@@ -2676,6 +3036,21 @@ def plan(
                         for scale_config in scale_configs
                     )
                 )
+                split_expansions = tuple(
+                    dict.fromkeys(
+                        split_plane_arguments(
+                            config, device, scale_config, scratch=scratch
+                        )
+                        for scale_config in scale_configs
+                    )
+                )
+            has_split_csf_sharing = any(
+                item is not None for item in split_expansions
+            ) and _plan_shares_csf_sfb(launch_plan, caps)
+            needs_split_phases = has_split_csf_sharing or (
+                caps.skip_zero_scatter
+                and _plan_uses_split_materialized_dynamic(launch_plan, caps)
+            )
             return (
                 CompileJob.create(
                     "b12x.moe.fused_moe._preparation:compile_fused_moe",
@@ -2712,6 +3087,28 @@ def plan(
                 ),
                 *(
                     CompileJob.create(
+                        "b12x.moe.fused_moe._preparation:compile_csf_split_planes",
+                        *split_expansion,
+                        CompileJob.DEVICE_ORDINAL,
+                    )
+                    for split_expansion in split_expansions
+                    if split_expansion is not None
+                ),
+                *(
+                    (
+                        CompileJob.create(
+                            "b12x.moe.fused_moe._preparation:compile_fused_moe_split_phases",
+                            _program_query_payload(query),
+                            TUNING.encode_config(config),
+                            weight_payload,
+                            CompileJob.DEVICE_ORDINAL,
+                        ),
+                    )
+                    if needs_split_phases
+                    else ()
+                ),
+                *(
+                    CompileJob.create(
                         "b12x.moe.fused_moe._preparation:compile_dynamic_route_plan",
                         payload,
                         CompileJob.DEVICE_ORDINAL,
@@ -2719,12 +3116,6 @@ def plan(
                     for payload in _dynamic_route_plan_payloads(launch_plan, caps)
                 ),
             )
-
-        def compile_jobs(config, device):
-            return _compile_jobs_for(config, device, use_prepared_expansion=False)
-
-        def active_compile_jobs(config, device):
-            return _compile_jobs_for(config, device, use_prepared_expansion=True)
 
         def memory(config, device):
             return _scratch_memory(caps_for(config, device))
@@ -2769,6 +3160,37 @@ def plan(
                     packed_route_programs=packed_programs,
                 )
                 launchers.extend(packed_programs)
+            split_expansion = split_plane_arguments(selection.config, device)
+            if split_expansion is not None:
+                plane1, plane2, mapped_plane1, mapped_plane2 = compile_csf_split_planes(
+                    *split_expansion, device.ordinal
+                )
+                scale_decoder = replace(
+                    scale_decoder or lsc,
+                    plane1_programs=plane1,
+                    plane2_programs=plane2,
+                    mapped_plane1_programs=mapped_plane1,
+                    mapped_plane2_programs=mapped_plane2,
+                )
+                launchers.extend(plane1)
+                launchers.extend(plane2)
+                launchers.extend(mapped_plane1)
+                launchers.extend(mapped_plane2)
+            if (
+                split_expansion is not None
+                and _plan_shares_csf_sfb(scratch.launch_plan, caps)
+            ) or (
+                caps.skip_zero_scatter
+                and _plan_uses_split_materialized_dynamic(scratch.launch_plan, caps)
+            ):
+                launchers.extend(
+                    compile_fused_moe_split_phases(
+                        _program_query_payload(query),
+                        TUNING.encode_config(selection.config),
+                        weight_payload,
+                        device.ordinal,
+                    )
+                )
             route_query = _route_query_from_moe(query, routing)
             route_launcher = compile_route_topk(
                 ROUTE_TUNING.encode_query(route_query), device.ordinal
@@ -2829,6 +3251,7 @@ def plan(
                 if query.source_format == "trellismx"
                 else None,
                 trellismx_smallm_plan=_trellismx_smallm_arm(execution_experts, query),
+                trellismx_programs=programs.trellismx,
                 csf_inline_validation_cache=csf_inline_validation_cache,
             )
 
@@ -2838,7 +3261,7 @@ def plan(
             invocation=declaration_invocation,
             override=override,
             _compile_jobs=compile_jobs,
-            _active_compile_jobs=active_compile_jobs if expansion is not None else None,
+            _active_compile_jobs=compile_jobs if expansion is not None else None,
             _memory_requirements=memory,
             _materialize=materialize,
             _device=experts.device,
@@ -2916,14 +3339,38 @@ def _dynamic_route_plan_payloads(plan, caps):
     )
     if dynamic["prequantized_input"]:
         w4a8_repacked = bool(dynamic["w4a8_repacked"])
+        w4a8_n64_repacked = bool(dynamic["w4a8_n64_repacked"])
         raw_routes = bool(dynamic["raw_routes"])
         det = bool(plan.deterministic_output)
+        w4a8_trellis = bool(caps.weight_plan.trellis_bits)
+        trellis_codebook, _, _ = _trellis_kernel_options(plan)
+        exact_m = plan.routed_rows // plan.num_topk
         payloads = []
         for tile in tiles:
+            materialize_intermediate = (
+                not raw_routes
+                and _impl._w4a8_dynamic_materialized_enabled(
+                    quant_mode=plan.quant_mode,
+                    activation=plan.activation,
+                    num_tokens=exact_m,
+                    routed_rows=plan.routed_rows,
+                    num_experts=plan.weight_E,
+                    k=plan.k,
+                    n=dynamic["n"],
+                    w4a8_repacked=w4a8_repacked,
+                    share_input_across_experts=bool(
+                        dynamic["share_input_across_experts"]
+                    ),
+                    deterministic_output=det,
+                    planned_tile_m=tile,
+                    trellis_codebook=trellis_codebook,
+                )
+            ) or w4a8_n64_repacked
             full_route_plan = bool(
-                w4a8_repacked
+                materialize_intermediate
                 and tile in {16, 64, 128}
                 and not dynamic["direct_routing"]
+                and not w4a8_trellis
             )
             for ids_dtype in ("int32", "int64"):
                 payloads.append(

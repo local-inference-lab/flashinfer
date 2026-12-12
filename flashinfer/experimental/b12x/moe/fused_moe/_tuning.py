@@ -66,6 +66,7 @@ class MoeDecodeQuery:
     autotune_effort: str = "default"
     prequantized_input: bool = False
     reserve_sms: int = 0
+    skip_zero_scatter: bool = False
 
     def to_dict(self) -> dict[str, object]:
         d = {
@@ -108,6 +109,8 @@ class MoeDecodeQuery:
             d["prequantized_input"] = True
         if self.reserve_sms:
             d["reserve_sms"] = int(self.reserve_sms)
+        if self.skip_zero_scatter:
+            d["skip_zero_scatter"] = True
         if not self.csf_inline_scales_versioned:
             d["csf_inline_scales_versioned"] = False
         return d
@@ -125,6 +128,7 @@ class MoeDecodeConfig:
     nvfp4_share_input: bool = False
     nvfp4_materialize_intermediate: bool = False
     csf_inline_scales: bool = False
+    csf_inline_phase2: bool = False
     w4a16_tile_config: tuple[int, int, int, int] | None = None
     w4a16_block_size_m: int | None = None
     w4a16_pipeline_stages: int | None = None
@@ -165,7 +169,12 @@ class MoeDecodeConfig:
         }
         if (
             set(payload)
-            - {"w4a16_packed_schedule", "w4a16_small_m_occupancy", "nvfp4_decode_tc"}
+            - {
+                "w4a16_packed_schedule",
+                "w4a16_small_m_occupancy",
+                "nvfp4_decode_tc",
+                "csf_inline_phase2",
+            }
             != expected
         ):
             raise ValueError(
@@ -210,6 +219,9 @@ class MoeDecodeConfig:
             raise TypeError("w4a16_route_mode must be a string or null")
         if not isinstance(payload["w4a16_direct_schedule"], str):
             raise TypeError("w4a16_direct_schedule must be a string")
+        csf_inline_phase2 = payload.get("csf_inline_phase2", False)
+        if type(csf_inline_phase2) is not bool:
+            raise TypeError("csf_inline_phase2 must be boolean")
         if any(
             type(payload[name]) is not bool
             for name in (
@@ -259,6 +271,7 @@ class MoeDecodeConfig:
             nvfp4_share_input=payload["nvfp4_share_input"],
             nvfp4_materialize_intermediate=payload["nvfp4_materialize_intermediate"],
             csf_inline_scales=payload["csf_inline_scales"],
+            csf_inline_phase2=csf_inline_phase2,
             compact_fuse_input_quantization=payload["compact_fuse_input_quantization"],
             w4a16_tile_config=tiles,
             w4a16_block_size_m=payload["w4a16_block_size_m"],
@@ -287,6 +300,7 @@ class MoeDecodeConfig:
             "nvfp4_share_input": self.nvfp4_share_input,
             "nvfp4_materialize_intermediate": self.nvfp4_materialize_intermediate,
             "csf_inline_scales": self.csf_inline_scales,
+            "csf_inline_phase2": self.csf_inline_phase2,
             "w4a16_tile_config": self.w4a16_tile_config,
             "w4a16_block_size_m": self.w4a16_block_size_m,
             "w4a16_pipeline_stages": self.w4a16_pipeline_stages,
@@ -566,22 +580,93 @@ def _sm121_csf_small_m_band(query: MoeDecodeQuery, config: MoeDecodeConfig) -> b
     )
 
 
+def _w4a8_control_enabled(
+    query: MoeDecodeQuery,
+    control_key: str,
+    env_name: str,
+    *,
+    default: bool,
+) -> bool:
+    if control_key in query.controls:
+        value = query.controls[control_key]
+        return default if value is None else bool(value)
+    from ._impl import _env_flag
+
+    return _env_flag(env_name, default=default)
+
+
+def _w4a8_repacked_and_materialized(query: MoeDecodeQuery) -> tuple[bool, bool]:
+    """Return ``(repacked, materialized)`` eligibility for dynamic W4A8 MX."""
+    from ._impl import (
+        _DYNAMIC_W4A8_MATERIALIZED_ENV,
+        _DYNAMIC_W4A8_REPACKED_ENV,
+        _DYNAMIC_W4A8_SHARE_INPUT_ENV,
+    )
+
+    repacked = (
+        "qmma_repacked" in query.weight_layouts or _compact_w4a8_query(query)
+    ) and _w4a8_control_enabled(
+        query,
+        "dynamic_w4a8_repacked",
+        _DYNAMIC_W4A8_REPACKED_ENV,
+        default=True,
+    )
+    if not repacked:
+        return False, False
+    n64_repacked = _compact_n64_w4a8_query(query)
+    share_input = _w4a8_control_enabled(
+        query,
+        "dynamic_w4a8_share_input",
+        _DYNAMIC_W4A8_SHARE_INPUT_ENV,
+        default=True,
+    )
+    materialized = n64_repacked or (
+        share_input
+        and _w4a8_control_enabled(
+            query,
+            "dynamic_w4a8_materialized",
+            _DYNAMIC_W4A8_MATERIALIZED_ENV,
+            default=True,
+        )
+    )
+    return True, bool(materialized)
+
+
 def _csf_inline_eligible(query, config):
     """Only prepared compact CSF payloads expose inline scale candidates."""
+    tile = query.controls.get("dynamic_tile_mn")
+    tile_n_ok = tile is None or tuple(tile)[1] == 128
     if config.backend == "dynamic" and config.dynamic_tile_m not in {16, 32}:
-        if not (_compact_w4a8_query(query) and config.dynamic_tile_m in {64, 128}):
+        repacked, materialized = _w4a8_repacked_and_materialized(query)
+        if not (
+            query.quant_mode == "w4a8_mx"
+            and query.source_format == "fp4_e8m0_k32"
+            and query.hidden_size % 256 == 0
+            and query.intermediate_size % 64 == 0
+            and query.controls.get("dynamic_work_source") != "ready_queue"
+            and config.dynamic_tile_m in {64, 128}
+            and tile_n_ok
+            and repacked
+            and materialized
+        ):
             return False
     if (
         query.csf_inline_scales
         and config.backend in {"micro", "dynamic"}
         and query.quant_mode == "w4a8_mx"
     ):
+        activation_ok = query.activation == "silu" or (
+            config.backend == "dynamic"
+            and config.dynamic_tile_m in {64, 128}
+            and query.activation == "situ"
+        )
         return (
             (config.backend != "micro" or _compact_w4a8_query(query))
             and query.source_format == "fp4_e8m0_k32"
-            and query.activation == "silu"
+            and activation_ok
             and query.hidden_size % 256 == 0
             and query.intermediate_size % 64 == 0
+            and (config.backend != "dynamic" or tile_n_ok)
         )
     if query.csf_inline_scales and config.backend == "w4a16":
         a4_active = _w4a16_a4_prefill_active(query)
@@ -604,7 +689,6 @@ def _csf_inline_eligible(query, config):
             and query.csf_inline_scales_versioned
             and _nvfp4_decode_tc_query_supported(query, None)
         )
-    tile = query.controls.get("dynamic_tile_mn")
     return bool(
         query.csf_inline_scales
         and _nvfp4_query(query)
@@ -613,8 +697,39 @@ def _csf_inline_eligible(query, config):
         and query.activation == "silu"
         and query.hidden_size % 128 == 0
         and query.intermediate_size % 64 == 0
-        and (tile is None or tuple(tile)[1] == 128)
+        and tile_n_ok
     )
+
+
+def _csf_inline_phase2_eligible(query, config):
+    """Asymmetric CSF: Phase 2 decodes compact CSF inline while Phase 1 reads external w1_blockscale."""
+    from ._impl import _w4a8_asym_csf_phase2_core_eligible
+
+    if (
+        not query.csf_inline_scales
+        or config.backend != "dynamic"
+        or config.csf_inline_scales
+        or not _w4a8_asym_csf_phase2_core_eligible(
+            quant_mode=query.quant_mode,
+            source_format=query.source_format,
+            activation=query.activation,
+            tile_m=config.dynamic_tile_m,
+            hidden_size=query.hidden_size,
+            intermediate_size=query.intermediate_size,
+        )
+    ):
+        return False
+    tile = query.controls.get("dynamic_tile_mn")
+    if tile is not None and tuple(tile)[1] != 128:
+        return False
+    repacked, materialized = _w4a8_repacked_and_materialized(query)
+    if not repacked:
+        return False
+    if config.dynamic_tile_m in {64, 128}:
+        return bool(
+            materialized and query.controls.get("dynamic_work_source") != "ready_queue"
+        )
+    return True
 
 
 def _compact_n64_w4a8_query(query):
@@ -843,6 +958,7 @@ def validate_moe_decode_config(
             config.nvfp4_share_input,
             config.nvfp4_materialize_intermediate,
             config.csf_inline_scales,
+            config.csf_inline_phase2,
             config.compact_fuse_input_quantization,
         )
     ):
@@ -882,6 +998,15 @@ def validate_moe_decode_config(
     if config.csf_inline_scales and not _csf_inline_eligible(query, config):
         raise ValueError(
             "Inline scales require prepared compressed planes and a compatible native FP4 kernel"
+        )
+    if config.csf_inline_phase2 and config.csf_inline_scales:
+        raise ValueError(
+            "csf_inline_phase2 cannot be combined with full csf_inline_scales"
+        )
+    if config.csf_inline_phase2 and not _csf_inline_phase2_eligible(query, config):
+        raise ValueError(
+            "Asymmetric Phase-2 inline CSF requires prepared compressed W4A8 MX "
+            "planes and a compatible repacked dynamic kernel"
         )
     if (
         _compact_n64_w4a8_query(query)
@@ -1101,11 +1226,19 @@ def _csf_default_config(query, config, device):
         or device.compute_capability not in {(12, 0), (12, 1)}
     ):
         return config
+    from ._impl import _MOE_W4A8_PREFILL_CSF_INLINE_MIN_TOKENS
+
+    prefill_full_inline_suppressed = (
+        device.compute_capability == (12, 0)
+        and query.quant_mode == "w4a8_mx"
+        and query.num_tokens >= _MOE_W4A8_PREFILL_CSF_INLINE_MIN_TOKENS
+    )
     if _compact_w4a8_query(query):
-        return replace(
+        result = replace(
             config,
             csf_inline_scales=bool(
-                _csf_inline_eligible(query, config)
+                not prefill_full_inline_suppressed
+                and _csf_inline_eligible(query, config)
                 and (
                     config.backend == "micro"
                     or (
@@ -1116,6 +1249,13 @@ def _csf_default_config(query, config, device):
                 )
             ),
         )
+        if (
+            not result.csf_inline_scales
+            and query.num_tokens >= _MOE_W4A8_PREFILL_CSF_INLINE_MIN_TOKENS
+            and _csf_inline_phase2_eligible(query, result)
+        ):
+            result = replace(result, csf_inline_phase2=True)
+        return result
     if device.compute_capability == (12, 1):
         # On SM121 (48 SMs, LPDDR5x), inline CSF scale decode under 1 CTA/SM
         # stalls on scale memory latency, whereas 2 CTAs/SM (3 stages) hides
@@ -1178,12 +1318,21 @@ def _csf_default_config(query, config, device):
     a4_active = _w4a16_a4_prefill_active(query)
     min_tokens = 8 if query.quant_mode == "w4a8_mx" else 16
     max_rows_per_expert = (
-        128 if a4_active else (32 if query.quant_mode == "w4a8_mx" else 16)
+        128
+        if a4_active
+        else (
+            config.dynamic_tile_m
+            if query.quant_mode == "w4a8_mx"
+            and config.backend == "dynamic"
+            and config.dynamic_tile_m is not None
+            else (32 if query.quant_mode == "w4a8_mx" else 16)
+        )
     )
-    return replace(
+    result = replace(
         config,
         csf_inline_scales=bool(
-            _csf_inline_eligible(query, config)
+            not prefill_full_inline_suppressed
+            and _csf_inline_eligible(query, config)
             and query.num_tokens >= min_tokens
             and query.routed_rows <= max_rows_per_expert * query.num_experts
             and (
@@ -1195,6 +1344,15 @@ def _csf_default_config(query, config, device):
             )
         ),
     )
+
+    if (
+        not result.csf_inline_scales
+        and query.quant_mode == "w4a8_mx"
+        and query.num_tokens >= _MOE_W4A8_PREFILL_CSF_INLINE_MIN_TOKENS
+        and _csf_inline_phase2_eligible(query, result)
+    ):
+        result = replace(result, csf_inline_phase2=True)
+    return result
 
 
 def _default_config(
@@ -1531,9 +1689,58 @@ def _tuning_parameters(query, device):
 
     grid_knob = next(knob for knob in space.knobs if knob.name == "max_active_clusters")
     top_cap = max((value for value in grid_knob.values if value is not None), default=0)
+    extra_values = dict(w4a16_values)
+    from ._impl import _MOE_W4A8_PREFILL_CSF_INLINE_MIN_TOKENS
+
+    if (
+        device is not None
+        and device.compute_capability == (12, 0)
+        and query.quant_mode == "w4a8_mx"
+        and query.csf_inline_scales
+        and query.num_tokens >= _MOE_W4A8_PREFILL_CSF_INLINE_MIN_TOKENS
+    ):
+        default_cfg = _default_config(query, device)
+        if not default_cfg.csf_inline_scales:
+            extra_values["csf_inline_scales"] = (False,)
+        # Gate each SM120 wide-M prefill lockout on exact eligibility and
+        # consistency with default_cfg so effort="off" never excludes
+        # default_cfg and the candidate space is never emptied.
+        phase2_probe = replace(
+            default_cfg, csf_inline_scales=False, csf_inline_phase2=False
+        )
+        phase2_eligible = _csf_inline_phase2_eligible(query, phase2_probe)
+        if not phase2_eligible:
+            extra_values["csf_inline_phase2"] = (False,)
+        elif query.num_tokens >= 4096 and default_cfg.csf_inline_phase2:
+            extra_values["csf_inline_phase2"] = (True,)
+        else:
+            extra_values["csf_inline_phase2"] = (False, True)
+        if (
+            default_cfg.backend == "dynamic"
+            and default_cfg.dynamic_tile_m == 128
+            and query.controls.get("dynamic_tile_mn") is None
+        ):
+            extra_values["dynamic_tile_m"] = (128,)
+        prequant_triton_ok = (
+            query.prequantized_input
+            and default_cfg.backend == "dynamic"
+            and default_cfg.dynamic_route_mode == "grouped"
+            and default_cfg.route_planner == "triton"
+            and not query.deterministic_output
+            and query.activation in {"silu", "situ"}
+            and 0 < query.routed_rows <= 131072
+            and query.controls.get("dynamic_work_source", "materialized_queue")
+            in {"materialized_queue", "persistent_grid"}
+        )
+        if prequant_triton_ok:
+            extra_values["route_planner"] = ("triton",)
+            if default_cfg.max_active_clusters is None:
+                extra_values["max_active_clusters"] = (None,)
+    elif not query.csf_inline_scales:
+        extra_values["csf_inline_phase2"] = (False,)
     return ParameterSpace.create(
         space.knobs,
-        values=w4a16_values,
+        values=extra_values,
         predicates=space.predicates
         + (
             lambda p: (
@@ -1551,15 +1758,6 @@ def _tuning_parameters(query, device):
         ),
         efficiency_predicates=(
             compact_packed_search,
-            # External multi-CTA Triton route planning loses to the internal
-            # planner at M>=4096 due to launch overhead and unsorted scatter.
-            lambda p: (
-                not (
-                    query.prequantized_input
-                    and query.num_tokens >= 4096
-                    and p["route_planner"] == "triton"
-                )
-            ),
             # Caps below a quarter of the ladder's top rung never win a race.
             lambda p: (
                 p["max_active_clusters"] is None
@@ -1837,7 +2035,7 @@ NVFP4_PREFILL_DIRECT_POOL_TUNING = replace(
 TUNING = TuningContract(
     component_id="moe.decode",
     query_schema_version=33,
-    config_schema_version=36,
+    config_schema_version=37,
     query_fields=frozenset(MoeDecodeQuery.__dataclass_fields__),
     config_fields=frozenset(MoeDecodeConfig.__dataclass_fields__),
     encode_query=MoeDecodeQuery.to_dict,
@@ -1846,7 +2044,7 @@ TUNING = TuningContract(
     validate_query=_validate_query,
     validate_config=validate_moe_decode_config,
     default_config=_default_config,
-    candidate_contract_version=86,
+    candidate_contract_version=88,
     knobs=(
         Knob(
             name="backend",
@@ -1928,6 +2126,13 @@ TUNING = TuningContract(
             name="csf_inline_scales",
             values=(False, True),
             binding=ParameterBinding.COMPILE,
+        ),
+        Knob(
+            name="csf_inline_phase2",
+            values=(False, True),
+            binding=ParameterBinding.COMPILE,
+            when=FrozenMapping({"backend": "dynamic", "csf_inline_scales": False}),
+            otherwise=False,
         ),
         Knob(
             name="compact_fuse_input_quantization",

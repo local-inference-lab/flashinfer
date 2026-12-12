@@ -558,7 +558,9 @@ def _sink_storage(invocation, device):
     if not values["has_attention_sink_bias"]:
         return contiguous._attention_sink_placeholder(device.ordinal)
     if values["sink_requires_copy"]:
-        return torch.empty(
+        from b12x._lib.device_constants import allocate_constant
+
+        return allocate_constant(
             (int(values["q_shape"][-2]),),
             dtype=torch.float32,
             device=torch.device("cuda", device.ordinal),

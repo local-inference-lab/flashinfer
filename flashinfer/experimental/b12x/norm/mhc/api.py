@@ -55,6 +55,14 @@ from ._ops import (
     post_pre_lagged_inplace,
     post_pre_lagged_inplace_mxfp8,
 )
+from ._fused_ar_nonlagged import (
+    NONLAGGED_AR_MHC_MAX_TOKENS,
+    NONLAGGED_AR_MHC_PARTIAL_COLS,
+    compile_nonlagged_allreduce_mhc,
+    nonlagged_ar_mhc_partials_shape,
+    nonlagged_ar_mhc_tile_and_splits,
+    supports_nonlagged_allreduce_mhc,
+)
 from ._split_lagged import (
     CLUSTER_AR_MHC_MAX_TOKENS,
     MHC_SPLIT_LAGGED_SUPPORTS_FUSED_M18,
@@ -123,6 +131,8 @@ __all__ = [
     "DEFAULT_BLOCK_H",
     "CLUSTER_AR_MHC_MAX_TOKENS",
     "MHC_SPLIT_LAGGED_SUPPORTS_FUSED_M18",
+    "NONLAGGED_AR_MHC_MAX_TOKENS",
+    "NONLAGGED_AR_MHC_PARTIAL_COLS",
     "ReadOnlyFnFusedM18",
     "SPLIT_LAGGED_FUSED_MAX_TOKENS",
     "SPLIT_LAGGED_MAX_TOKENS",
@@ -131,9 +141,12 @@ __all__ = [
     "cluster_allreduce_transport",
     "compile_cluster_allreduce_post_y_norm",
     "compile_cluster_post_y_norm",
+    "compile_nonlagged_allreduce_mhc",
     "compile_readonly_fn_sinkhorn",
     "mhc_posty_early_pdl_enabled",
     "mhc_ro_k_steps",
+    "nonlagged_ar_mhc_partials_shape",
+    "nonlagged_ar_mhc_tile_and_splits",
     "oneshot_channel_sentinel_params",
     "post_op",
     "post_pre_inplace",
@@ -146,6 +159,7 @@ __all__ = [
     "supports_cluster_allreduce_post_y_norm",
     "supports_fused_finalize_mxfp8",
     "supports_inplace_post_pre",
+    "supports_nonlagged_allreduce_mhc",
     "supports_split_lagged",
     "is_supported",
 ]

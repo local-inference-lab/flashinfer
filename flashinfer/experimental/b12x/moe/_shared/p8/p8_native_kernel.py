@@ -89,6 +89,7 @@ from b12x.moe.fused_moe._impl import (
 )
 from b12x._lib.utils.device import (
     current_cuda_stream,
+    effective_cooperative_sms,
     get_hardware_info,
     get_visible_sm_count,
 )
@@ -135,6 +136,7 @@ class _CompiledArm:
 class _CompiledPrograms:
     arms: tuple[tuple[tuple, _CompiledArm], ...]
     reducer: object
+    reducer_accum: object = None
 
 
 #: Importable compile-job factory for the programs a runtime call launches.
@@ -142,7 +144,7 @@ P8_PROGRAM_FACTORY = __name__ + ":compile_p8_programs"
 
 
 #: Compile-cache version of ``glm53.p8.native.tp`` arm programs.
-P8_NATIVE_COMPILE_VERSION = 46
+P8_NATIVE_COMPILE_VERSION = 50
 
 #: Maximum expert count supported by the 388-entry cooperative prefill SMEM
 #: routing headers (indices ``0..experts`` inclusive).
@@ -320,7 +322,16 @@ def _build_arm(spec: P8ProgramSpec, key: tuple) -> _CompiledArm:
         from b12x.moe._shared.p8.kernels.p8_coupled_topk import P8CoupledTopKSumKernel
 
         launch._fp16_route_reducer = P8CoupledTopKSumKernel(
-            topk=spec.topk, hidden=spec.hidden, experts=spec.experts
+            topk=spec.topk,
+            hidden=spec.hidden,
+            experts=spec.experts,
+            accumulate_output=False,
+        )
+        launch._fp16_route_reducer_accum = P8CoupledTopKSumKernel(
+            topk=spec.topk,
+            hidden=spec.hidden,
+            experts=spec.experts,
+            accumulate_output=True,
         )
 
     def ptr(dtype, address: int, align: int = 16):
@@ -403,6 +414,10 @@ def _build_arm(spec: P8ProgramSpec, key: tuple) -> _CompiledArm:
         1,
         1,
         1,
+        0,
+        0,
+        0,
+        0,
         current_cuda_stream(),
         fake_ptr_u8(),
         ptr(cutlass.Float16, 16),
@@ -480,14 +495,17 @@ def _build_arm(spec: P8ProgramSpec, key: tuple) -> _CompiledArm:
     )
 
 
-def _build_coupled_reducer(spec: P8ProgramSpec):
+def _build_coupled_reducer(spec: P8ProgramSpec, *, accumulate_output: bool = False):
     """Compile (or describe) the full-coupled deterministic top-k reducer."""
 
     from b12x.moe._shared.p8.kernels.p8_coupled_topk import P8CoupledTopKSumKernel
 
     compiled = b12x_compile(
         P8CoupledTopKSumKernel(
-            topk=spec.topk, hidden=spec.hidden, experts=spec.experts
+            topk=spec.topk,
+            hidden=spec.hidden,
+            experts=spec.experts,
+            accumulate_output=bool(accumulate_output),
         ),
         make_ptr(cutlass.Float32, 16, cute.AddressSpace.gmem, assumed_align=16),
         make_ptr(cutlass.Float32, 4, cute.AddressSpace.gmem, assumed_align=4),
@@ -499,11 +517,12 @@ def _build_coupled_reducer(spec: P8ProgramSpec):
         # a rank-local route output and receives no rank.
         compile_spec=KernelCompileSpec.from_fields(
             "glm53.p8.native.coupled_topk",
-            9,
+            11,
             ("topk", spec.topk),
             ("hidden", spec.hidden),
             ("experts", spec.experts),
             ("route_dtype", "fp32"),
+            ("accumulate_output", int(bool(accumulate_output))),
         ),
     )
     return compiled
@@ -536,11 +555,13 @@ def compile_p8_programs(spec: P8ProgramSpec, tokens: int, ordinal: int):
             materialized, small_m = _select_arm(spec, rows)
             key = _arm_key(spec, materialized, small_m, rows)
             arms[key] = _build_arm(spec, key)
-        reducer = _build_coupled_reducer(spec)
+        reducer = _build_coupled_reducer(spec, accumulate_output=False)
+        reducer_accum = _build_coupled_reducer(spec, accumulate_output=True)
     return attach_programs(
-        _CompiledPrograms(tuple(arms.items()), reducer),
+        _CompiledPrograms(tuple(arms.items()), reducer, reducer_accum),
         *(arm for _, arm in arms.items()),
         reducer,
+        reducer_accum,
     )
 
 
@@ -1359,6 +1380,7 @@ class P8NativeTPMoE:
         # ``__call__``).
         self._compiled: dict[tuple, _CompiledArm] = {}
         self._coupled_reducer = None
+        self._coupled_reducer_accum = None
         # Every setting that selects or specializes a launched program, as the
         # metadata a compile job carries: a change to any field is a different
         # program, so planned keys equal launched keys only when both are built
@@ -1485,6 +1507,250 @@ class P8NativeTPMoE:
             ),
         )
 
+    def _arm_capabilities(
+        self,
+        *,
+        small_m: bool,
+        materialized: bool,
+        tile_m: int,
+    ) -> tuple[bool, bool, bool]:
+        """Return ``(is_rp2, is_m16_1plane, is_m64_prefill)`` for an arm."""
+        is_rp2 = bool(
+            small_m
+            and self.full_coupled
+            and self.p8_input_rowpack
+            and self.fc1_broadcast_a
+            and self.per_expert_rates
+            and tile_m == 16
+        )
+        is_m16_1plane = bool(
+            not small_m
+            and materialized
+            and tile_m == 32
+            and supports_grouped_m16_1plane(
+                full_coupled=self.full_coupled,
+                deterministic_output=self.deterministic_output,
+                p8_down_remainder=self.p8_down_remainder,
+                per_expert_rates=self.per_expert_rates,
+                intermediate=self.intermediate,
+            )
+        )
+        is_m64_prefill = bool(
+            not small_m
+            and materialized
+            and tile_m == 64
+            and self.full_coupled
+            and self.per_expert_rates
+            and self.deterministic_output
+            and not self.p8_down_remainder
+            and self.compact_input_storage
+        )
+        return is_rp2, is_m16_1plane, is_m64_prefill
+
+    def scratch_views(
+        self,
+        tokens: int,
+        scratch: torch.Tensor,
+        config: P8LaunchConfig | None = None,
+    ) -> dict[str, object]:
+        """Expose arena views and active input/route contract for Wave 3 persistent-layer fusion."""
+        m = int(tokens)
+        spec = self.launch_spec(config)
+        materialized, small_m = _select_arm(spec, m)
+        arm = self._compile(spec, materialized, small_m=small_m, expected_m=m)
+        tile_m = arm.tile_m
+        layout = p8_scratch_layout_for(spec, m)
+        arena = self._workspace(scratch, layout)
+        packed_a = layout.view(arena, "packed_a")
+        scale_flat = layout.view(arena, "scale_flat")
+        route_output = layout.view(arena, ROUTE_OUTPUT)
+        is_rp2, is_m16_1plane, is_m64_prefill = self._arm_capabilities(
+            small_m=small_m, materialized=materialized, tile_m=tile_m
+        )
+        gate_up_suh = self.scale_component_packed[: self.hidden]
+        svh_off = self.hidden + 3 * self.experts * self.intermediate
+        down_svh = self.scale_component_packed[svh_off : svh_off + self.hidden]
+        return {
+            "packed_a": packed_a,
+            "scale_flat": scale_flat,
+            "route_output": route_output,
+            "fp16_route_output": bool(arm.fp16_route_output),
+            "p8_input_mode": "rp2" if is_rp2 else "1plane",
+            "rp2_stride": int(spec.rp2_stride) if is_rp2 else 0,
+            "supports_prepacked_input": bool(is_rp2 or is_m16_1plane or is_m64_prefill),
+            "gate_up_suh": gate_up_suh,
+            "down_svh": down_svh,
+        }
+
+    def run_routed_fc1_fc2(
+        self,
+        topk_weights: torch.Tensor,
+        topk_ids: torch.Tensor,
+        *,
+        scratch: torch.Tensor,
+        x: torch.Tensor | None = None,
+        config: P8LaunchConfig | None = None,
+        reserve_sms: int = 0,
+        prepacked_input: bool = True,
+    ) -> tuple[torch.Tensor, bool]:
+        """Launch P8 route-table + FC1 + FC2 only, leaving raw route outputs in scratch.
+
+        When ``prepacked_input=True``, assumes ``TrellisMXPreFFNMegakernel`` already
+        wrote P8's ``packed_a`` and ``scale_flat`` arena views and skips redundant
+        input-boundary H512/suh/H128/MXFP8 work. Skips standalone ``P8CoupledTopKSumKernel``
+        so ``TrellisMXPostFFNMegakernel`` can consume ``route_output`` via PDL.
+        """
+        if not self.full_coupled or not self.deterministic_output:
+            raise RuntimeError(
+                "run_routed_fc1_fc2 requires full_coupled and deterministic_output"
+            )
+        m = int(topk_ids.shape[0])
+        _validate_routing_tensor(
+            "topk_ids",
+            topk_ids,
+            shape=(m, self.topk),
+            device=self.device,
+            dtypes=(torch.int32,),
+        )
+        _validate_routing_tensor(
+            "topk_weights",
+            topk_weights,
+            shape=(m, self.topk),
+            device=self.device,
+            dtypes=(torch.float32,),
+        )
+        spec = self.launch_spec(config)
+        materialized, small_m = _select_arm(spec, m)
+        arm = self._compile(spec, materialized, small_m=small_m, expected_m=m)
+        tile_m = arm.tile_m
+        layout = p8_scratch_layout_for(spec, m)
+        arena = self._workspace(scratch, layout)
+        buffers = {name: layout.view(arena, name) for name in layout.names()}
+        packed_a = buffers["packed_a"]
+        scale_flat = buffers["scale_flat"]
+        kernel_output = buffers[ROUTE_OUTPUT]
+        if m == 0:
+            return kernel_output, bool(arm.fp16_route_output)
+        is_rp2, is_m16_1plane, is_m64_prefill = self._arm_capabilities(
+            small_m=small_m, materialized=materialized, tile_m=tile_m
+        )
+        supports_prepacked = bool(is_rp2 or is_m16_1plane or is_m64_prefill)
+        if prepacked_input and not supports_prepacked:
+            raise RuntimeError(
+                "run_routed_fc1_fc2(prepacked_input=True) is not supported for this arm "
+                f"(small_m={small_m}, materialized={materialized}, tile_m={tile_m})"
+            )
+        if not prepacked_input:
+            if (
+                x is None
+                or x.dtype != torch.bfloat16
+                or tuple(x.shape) != (m, self.hidden)
+                or x.device != self.device
+                or not x.is_contiguous()
+                or x.data_ptr() % 16
+            ):
+                raise RuntimeError(
+                    "run_routed_fc1_fc2(prepacked_input=False) requires contiguous 16B-aligned BF16 x"
+                )
+        skip_all_clear = bool(
+            (self.rp2_skip_input_clear and is_rp2)
+            or (not self.debug_capture and (is_m16_1plane or is_m64_prefill))
+        )
+        if not skip_all_clear:
+            clear_start = layout.region(INTERMEDIATE).offset if prepacked_input else 0
+            for offset, nbytes in p8_clear_spans(
+                layout, start=clear_start, skip=(ROUTE_OUTPUT,)
+            ):
+                arena.narrow(0, offset, nbytes).zero_()
+        effective_sms = effective_cooperative_sms(
+            self.device,
+            reserve_sms,
+            available_sms=get_visible_sm_count(self.device),
+        )
+        config_mac = 0 if config is None else config.mac
+        noncoop_grouped = bool(is_m16_1plane or is_m64_prefill)
+        if noncoop_grouped and self.mac_override is None and not config_mac:
+            launch_mac = effective_sms
+        else:
+            launch_mac = resolve_grid_cap(
+                m,
+                arm=arm.mac,
+                config=config_mac,
+                policy=self.grid_policy,
+                pin=self.mac_override,
+                max_clusters=effective_sms,
+            )
+        # Bit 1 (2): skip internal FP16 reducer; Bit 2 (4): skip redundant input prep.
+        mode_flags = 2 | (4 if prepacked_input else 0)
+        x_in = packed_a if x is None else x
+        flat_ids = topk_ids.reshape(-1)
+        flat_weights = topk_weights.reshape(-1)
+        arm.compiled(
+            _gptr(cutlass.BFloat16, x_in),
+            _gptr(cutlass.Int32, flat_ids, 4),
+            _gptr(cutlass.Float32, flat_weights, 4),
+            _gptr(cutlass.Float4E2M1FN, packed_a),
+            _gptr(cutlass.Float8E4M3FN, scale_flat),
+            _gptr(cutlass.Uint8, packed_a),
+            _gptr(cutlass.Uint8, scale_flat),
+            _gptr(cutlass.Uint32, buffers[INTERMEDIATE]),
+            buffers["barrier_count"],
+            buffers["barrier_epoch"],
+            buffers["pair_head"],
+            buffers["producers_done"],
+            buffers["all_published"],
+            buffers["task_head"],
+            buffers["task_tail"],
+            _gptr(cutlass.Int32, buffers["task_ready"], 4),
+            _gptr(cutlass.Int32, buffers["task_expert"], 4),
+            _gptr(cutlass.Int32, buffers["task_m_tile"], 4),
+            _gptr(cutlass.Int32, buffers["task_slice_begin"], 4),
+            _gptr(cutlass.Int32, buffers["task_slice_count"], 4),
+            _gptr(cutlass.Int32, buffers["task_valid_rows"], 4),
+            _gptr(cutlass.Int32, buffers["tile_write_count"], 4),
+            self.w13_dummy,
+            _gptr(cutlass.Float8E4M3FN, self.sentinel),
+            self.w2_dummy,
+            _gptr(cutlass.Float8E4M3FN, self.sentinel),
+            _gptr(cutlass.Uint8, self.w13_scale_mx),
+            _gptr(cutlass.Uint8, self.w2_scale_mx),
+            _gptr(cutlass.Uint8, self.sentinel),
+            _gptr(cutlass.Uint8, self.sentinel),
+            _gptr(cutlass.Uint32, self.w13_stream),
+            _gptr(cutlass.Uint32, self.w13_sfb),
+            _gptr(cutlass.Uint32, self.w2_stream),
+            _gptr(cutlass.Uint32, self.w2_sfb),
+            buffers["row_counts"],
+            buffers["expert_write_rows"],
+            buffers["expert_tile_base"],
+            self.ones,
+            self.ones,
+            self.ones,
+            self.ones,
+            _gptr(cutlass.Float32, kernel_output),
+            _gptr(cutlass.Int32, buffers["token_map"], 4),
+            _gptr(cutlass.Float32, buffers["token_weights"], 4),
+            m,
+            m * self.topk,
+            m * self.topk,
+            layout.region("token_map").shape[0],
+            layout.region("task_ready").shape[0],
+            layout.region("tile_write_count").shape[0],
+            launch_mac,
+            0,
+            mode_flags,
+            0,
+            0,
+            current_cuda_stream(),
+            _gptr(cutlass.Uint8, self.zero_lut),
+            _gptr(cutlass.Float16, self.scale_component_packed),
+            expert_rate_ptr=_gptr(cutlass.Int32, self.expert_rate, 4),
+            w13_expert_base_ptr=_gptr(cutlass.Int64, self.w13_expert_base_upload, 8),
+            w2_expert_base_ptr=_gptr(cutlass.Int64, self.w2_expert_base, 8),
+            final_output_ptr=_gptr(cutlass.BFloat16, packed_a),
+        )
+        return kernel_output, bool(arm.fp16_route_output)
+
     def _workspace(self, scratch, layout):
         """The caller's arena, checked against the extents this call needs.
 
@@ -1527,12 +1793,19 @@ class P8NativeTPMoE:
                 f"P8 arm {cache_key} was not installed before launch"
             ) from error
 
-    def _compile_full_coupled_reducer(self):
+    def _compile_full_coupled_reducer(self, *, accumulate_output: bool = False):
         if not self.full_coupled:
             raise RuntimeError("coupled reducer requested for non-coupled P8")
-        if self._coupled_reducer is None:
-            raise RuntimeError("the P8 coupled reducer was not installed before launch")
-        return self._coupled_reducer
+        reducer = (
+            self._coupled_reducer_accum if accumulate_output else self._coupled_reducer
+        )
+        if reducer is None:
+            raise RuntimeError(
+                "the P8 accumulating coupled reducer was not installed before launch"
+                if accumulate_output
+                else "the P8 coupled reducer was not installed before launch"
+            )
+        return reducer
 
     def install_compiled_programs(self, programs, tokens: int, config=None) -> None:
         if not isinstance(programs, _CompiledPrograms):
@@ -1563,8 +1836,28 @@ class P8NativeTPMoE:
             raise RuntimeError(f"P8 program bundle lacks arms {missing}")
         if not callable(programs.reducer) or not program_keys(programs.reducer):
             raise RuntimeError("P8 program bundle lacks the coupled reducer")
+        if programs.reducer_accum is not None and (
+            not callable(programs.reducer_accum)
+            or not program_keys(programs.reducer_accum)
+        ):
+            raise RuntimeError(
+                "P8 program bundle lacks the accumulating coupled reducer"
+            )
         self._compiled.update(installed)
         self._coupled_reducer = programs.reducer
+        if programs.reducer_accum is not None:
+            self._coupled_reducer_accum = programs.reducer_accum
+        if self.world_size > 1 and self.device.type == "cuda":
+            # Eagerly materialize CUDA modules on this device before multi-GPU collective
+            # launches so cuModuleLoadData cannot serialize behind a spinning peer Push-v2 kernel.
+            with torch.cuda.device(self.device):
+                for arm in installed.values():
+                    inner = getattr(arm.compiled, "_executable", arm.compiled)
+                    if (
+                        hasattr(inner, "to")
+                        and getattr(inner, "_default_executor", None) is None
+                    ):
+                        inner._default_executor = inner.to(None)
 
     @torch.inference_mode()
     def __call__(
@@ -1576,6 +1869,8 @@ class P8NativeTPMoE:
         *,
         scratch: torch.Tensor | object = None,
         config: P8LaunchConfig | None = None,
+        reserve_sms: int = 0,
+        skip_zero_scatter: bool = False,
     ) -> torch.Tensor:
         """Run one call through the arm its row count selects.
 
@@ -1638,6 +1933,11 @@ class P8NativeTPMoE:
                 "a full-coupled P8 runtime without its deterministic reducer "
                 "has no BF16 output stage"
             )
+        if skip_zero_scatter and self.deterministic_output and not self.full_coupled:
+            raise ValueError(
+                "skip_zero_scatter=True with deterministic_output=True requires "
+                "a full-coupled P8 accumulating reducer"
+            )
         if m == 0:
             return out
         if self.prefill_chunk_tokens and m > self.prefill_chunk_tokens:
@@ -1658,6 +1958,8 @@ class P8NativeTPMoE:
                     out[start:stop],
                     scratch=scratch,
                     config=config,
+                    reserve_sms=reserve_sms,
+                    skip_zero_scatter=skip_zero_scatter,
                 )
             return out
         # Every stored rate has a fused grouped owner, the M32-or-M64/N128
@@ -1698,6 +2000,9 @@ class P8NativeTPMoE:
         # The region is declared last, so the clear is the prefix before it
         # plus any alignment padding after it (none at the serving geometry);
         # that padding lies outside every region and no kernel addresses it.
+        is_rp2, is_m16_1plane, is_m64_prefill = self._arm_capabilities(
+            small_m=small_m, materialized=materialized, tile_m=tile_m
+        )
         direct_rp2_clear_skip = bool(
             self.rp2_skip_input_clear
             and small_m
@@ -1706,32 +2011,8 @@ class P8NativeTPMoE:
             and self.fc1_broadcast_a
         )
         skip_all_clear = bool(
-            (direct_rp2_clear_skip and self.per_expert_rates and tile_m == 16)
-            or (
-                not small_m
-                and materialized
-                and not self.debug_capture
-                and (
-                    (
-                        tile_m == 32
-                        and supports_grouped_m16_1plane(
-                            full_coupled=self.full_coupled,
-                            deterministic_output=self.deterministic_output,
-                            p8_down_remainder=self.p8_down_remainder,
-                            per_expert_rates=self.per_expert_rates,
-                            intermediate=self.intermediate,
-                        )
-                    )
-                    or (
-                        tile_m == 64
-                        and self.full_coupled
-                        and self.per_expert_rates
-                        and self.deterministic_output
-                        and not self.p8_down_remainder
-                        and self.compact_input_storage
-                    )
-                )
-            )
+            (self.rp2_skip_input_clear and is_rp2)
+            or (not self.debug_capture and (is_m16_1plane or is_m64_prefill))
         )
         if not skip_all_clear:
             if (
@@ -1779,14 +2060,24 @@ class P8NativeTPMoE:
         # The reducer writes the caller's storage directly.
         output = out
         kernel_output = buffers[ROUTE_OUTPUT] if self.deterministic_output else output
-        launch_mac = resolve_grid_cap(
-            m,
-            arm=arm.mac,
-            config=0 if config is None else config.mac,
-            policy=self.grid_policy,
-            pin=self.mac_override,
-            max_clusters=get_visible_sm_count(self.device),
+        effective_sms = effective_cooperative_sms(
+            self.device,
+            reserve_sms,
+            available_sms=get_visible_sm_count(self.device),
         )
+        config_mac = 0 if config is None else config.mac
+        noncoop_grouped = bool(is_m16_1plane or is_m64_prefill)
+        if noncoop_grouped and self.mac_override is None and not config_mac:
+            launch_mac = effective_sms
+        else:
+            launch_mac = resolve_grid_cap(
+                m,
+                arm=arm.mac,
+                config=config_mac,
+                policy=self.grid_policy,
+                pin=self.mac_override,
+                max_clusters=effective_sms,
+            )
         for _tbl_name, _tbl, _expected_dtype in (
             ("expert_rate", self.expert_rate, torch.int32),
             ("w13_expert_base_upload", self.w13_expert_base_upload, torch.int64),
@@ -1858,6 +2149,10 @@ class P8NativeTPMoE:
             layout.region("task_ready").shape[0],
             layout.region("tile_write_count").shape[0],
             launch_mac,
+            0,
+            int(bool(skip_zero_scatter)),
+            0,
+            0,
             current_cuda_stream(),
             _gptr(cutlass.Uint8, self.zero_lut),
             _gptr(cutlass.Float16, self.scale_component_packed),
@@ -1869,7 +2164,9 @@ class P8NativeTPMoE:
         if self.deterministic_output:
             if self.full_coupled:
                 if not arm.fp16_route_output:
-                    reducer = self._compile_full_coupled_reducer()
+                    reducer = self._compile_full_coupled_reducer(
+                        accumulate_output=bool(skip_zero_scatter)
+                    )
                     reducer(
                         _gptr(cutlass.Float32, kernel_output),
                         _gptr(cutlass.Float32, flat_weights, 4),

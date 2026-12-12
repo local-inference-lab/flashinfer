@@ -28,7 +28,12 @@ def callable_source(target):
         target = type(target).__call__
     target = inspect.unwrap(target)
     path = inspect.getsourcefile(target)
-    if path is None:
+    if path is None or not Path(path).is_file():
+        mod_obj = sys.modules.get(getattr(target, "__module__", ""))
+        mod_file = getattr(mod_obj, "__file__", None) if mod_obj is not None else None
+        if isinstance(mod_file, str) and Path(mod_file).is_file():
+            path = mod_file
+    if path is None or not Path(path).is_file():
         raise ValueError(f"CuTe cache requires Python source for {target!r}")
     return canonical_module(target.__module__), Path(path).resolve()
 

@@ -485,9 +485,15 @@ class P8DecodePrologueRP2Kernel:
         fc2_work_counter: cute.Tensor,
         intermediate_tiles: cutlass.Int32,
         stream: cuda.CUstream,
+        *,
+        skip_input_prep: cutlass.Int32 | None = None,
     ):
         num_tokens = Int32(a_input.shape[0])
         h512_per_row = Int32(a_input.shape[1]) >> Int32(9)
+        grid_x = num_tokens * h512_per_row + Int32(1)
+        if cutlass.const_expr(skip_input_prep is not None):
+            if skip_input_prep != Int32(0):
+                grid_x = Int32(1)
         self.kernel(
             a_input,
             topk_ids,
@@ -503,7 +509,7 @@ class P8DecodePrologueRP2Kernel:
             fc2_work_counter,
             intermediate_tiles,
         ).launch(
-            grid=(num_tokens * h512_per_row + Int32(1), 1, 1),
+            grid=(grid_x, 1, 1),
             block=[self.threads_per_cta, 1, 1],
             preferred_smem_carveout=100,
             use_pdl=True,
@@ -962,9 +968,15 @@ class P8GroupedM16PrologueKernel:
         fc1_work_counter: cute.Tensor,
         fc2_work_counter: cute.Tensor,
         stream: cuda.CUstream,
+        *,
+        skip_input_prep: cutlass.Int32 | None = None,
     ):
         num_tokens = Int32(a_input.shape[0])
         h512_per_row = Int32(a_input.shape[1]) >> Int32(9)
+        grid_x = num_tokens * h512_per_row + Int32(1)
+        if cutlass.const_expr(skip_input_prep is not None):
+            if skip_input_prep != Int32(0):
+                grid_x = Int32(1)
         self.kernel(
             a_input,
             topk_ids,
@@ -979,7 +991,7 @@ class P8GroupedM16PrologueKernel:
             fc1_work_counter,
             fc2_work_counter,
         ).launch(
-            grid=(num_tokens * h512_per_row + Int32(1), 1, 1),
+            grid=(grid_x, 1, 1),
             block=[self.threads_per_cta, 1, 1],
             preferred_smem_carveout=100,
             use_pdl=True,
@@ -1338,6 +1350,8 @@ class P8GroupedM64PrologueKernel:
         expert_tile_base: cute.Tensor,
         gate_tile_cnt: Int32,
         stream: cuda.CUstream,
+        *,
+        skip_input_prep: cutlass.Int32 | None = None,
     ):
         num_tokens = Int32(a_input.shape[0])
         h512_per_row = Int32(a_input.shape[1]) >> Int32(9)
@@ -1347,6 +1361,11 @@ class P8GroupedM64PrologueKernel:
             grid_x = Int32(940)
         if grid_x < Int32(1):
             grid_x = Int32(1)
+        skip_flag = Int32(0)
+        if cutlass.const_expr(skip_input_prep is not None):
+            if skip_input_prep != Int32(0):
+                grid_x = Int32(1)
+                skip_flag = Int32(1)
         self.kernel_input_and_zero(
             a_input,
             cute.recast_tensor(packed_a_storage, cutlass.Uint32),
@@ -1356,10 +1375,12 @@ class P8GroupedM64PrologueKernel:
             expert_write_rows,
             task_expert,
             expert_tile_base,
+            skip_flag,
         ).launch(
             grid=(grid_x, 1, 1),
             block=[256, 1, 1],
             cluster=[1, 1, 1],
+            use_pdl=True,
             stream=stream,
         )
         self.kernel_hist(
@@ -1370,6 +1391,7 @@ class P8GroupedM64PrologueKernel:
             grid=(self.route_ctas, 1, 1),
             block=[256, 1, 1],
             cluster=[1, 1, 1],
+            use_pdl=True,
             stream=stream,
         )
         self.kernel_scan_scatter(
@@ -1384,6 +1406,7 @@ class P8GroupedM64PrologueKernel:
             grid=(self.route_ctas, 1, 1),
             block=[256, 1, 1],
             cluster=[1, 1, 1],
+            use_pdl=True,
             stream=stream,
         )
 
@@ -1398,6 +1421,7 @@ class P8GroupedM64PrologueKernel:
         expert_write_rows: cute.Tensor,
         task_expert: cute.Tensor,
         expert_tile_base: cute.Tensor,
+        skip_input_prep: Int32,
     ):
         tidx, _, _ = cute.arch.thread_idx()
         bidx, _, _ = cute.arch.block_idx()
@@ -1406,6 +1430,7 @@ class P8GroupedM64PrologueKernel:
         bid = Int32(bidx)
         warp_idx = tid >> Int32(5)
         lane = tid & Int32(31)
+        cute.arch.griddepcontrol_wait()
 
         if bid == Int32(0):
             num_experts = Int32(expert_tile_base.shape[0]) - Int32(1)
@@ -1437,6 +1462,8 @@ class P8GroupedM64PrologueKernel:
 
         total_warps = Int32(gdimx) << Int32(3)
         unit = (bid << Int32(3)) + warp_idx
+        if skip_input_prep != Int32(0):
+            unit = total_units
         while unit < total_units:
             tok = Int32(0)
             h512 = Int32(0)
@@ -1530,6 +1557,8 @@ class P8GroupedM64PrologueKernel:
                         | (hi_sb3 << Uint32(24))
                     )
             unit += total_warps
+        cute.arch.sync_threads()
+        cute.arch.griddepcontrol_launch_dependents()
 
     @cute.kernel
     def kernel_hist(
@@ -1572,6 +1601,7 @@ class P8GroupedM64PrologueKernel:
                 _ = _p8_atomic_add_shared_u32(s_cnt + (exp_v << Int32(2)), Uint32(1))
             r_idx += Int32(256)
         cute.arch.sync_threads()
+        cute.arch.griddepcontrol_wait()
 
         e_out = tid
         while e_out < num_experts:
@@ -1581,6 +1611,8 @@ class P8GroupedM64PrologueKernel:
                     get_ptr_as_int64(row_counts, Int64(e_out)), c
                 )
             e_out += Int32(256)
+        cute.arch.sync_threads()
+        cute.arch.griddepcontrol_launch_dependents()
 
     @cute.kernel
     def kernel_scan_scatter(
@@ -1613,6 +1645,7 @@ class P8GroupedM64PrologueKernel:
         s_tile_base = s_rc + Int32(2048)
         s_local_cnt = s_tile_base + Int32(2048)
         s_local_cur = s_local_cnt + Int32(2048)
+        cute.arch.griddepcontrol_wait()
 
         e_init = tid
         while e_init < num_experts:
@@ -1700,6 +1733,8 @@ class P8GroupedM64PrologueKernel:
                 t_base = Int32(ld_shared_u32(s_tile_base + (exp_v << Int32(2))))
                 token_map[(t_base << Int32(6)) + pos] = r_out
             r_out += Int32(256)
+        cute.arch.sync_threads()
+        cute.arch.griddepcontrol_launch_dependents()
 
 
 class P8DynamicKernelBackend(MoEDynamicKernelBackend):
@@ -1891,12 +1926,28 @@ class P8DynamicKernelBackend(MoEDynamicKernelBackend):
         w13_sfb_rp: cute.Tensor | None = None,
         down_rp: cute.Tensor | None = None,
         down_sfb_rp: cute.Tensor | None = None,
+        reserve_sms: cutlass.Int32 | None = None,
+        skip_zero_scatter: cutlass.Int32 | None = None,
+        a_row_stride_bytes: cutlass.Int32 | None = None,
+        sfa_row_stride_bytes: cutlass.Int32 | None = None,
         trellis_lut: cute.Tensor | None = None,
         trellis_rotations: cute.Tensor | None = None,
         expert_rate: cute.Tensor | None = None,
         w13_expert_base: cute.Tensor | None = None,
         w2_expert_base: cute.Tensor | None = None,
     ):
+        effective_mac = max_active_clusters
+        if cutlass.const_expr(reserve_sms is not None):
+            if reserve_sms > Int32(0):
+                if effective_mac > reserve_sms:
+                    effective_mac = effective_mac - reserve_sms
+                else:
+                    effective_mac = Int32(1)
+        skip_input_prep = (
+            (skip_zero_scatter & Int32(4))
+            if cutlass.const_expr(skip_zero_scatter is not None)
+            else Int32(0)
+        )
         if cutlass.const_expr(self._use_grouped_rp2_decode()):
             assert trellis_rotations is not None
             assert expert_rate is not None
@@ -1938,6 +1989,7 @@ class P8DynamicKernelBackend(MoEDynamicKernelBackend):
                 task_tail,
                 gate_tile_cnt,
                 stream,
+                skip_input_prep=skip_input_prep,
             )
             self.materialized_phase1_kernel(
                 packed_a_storage,
@@ -1959,7 +2011,7 @@ class P8DynamicKernelBackend(MoEDynamicKernelBackend):
                 Int32(a_input.shape[1]) // Int32(128),
                 gate_tile_cnt,
                 Int32(b_w13.shape[0]) // Int32(256),
-                max_active_clusters,
+                effective_mac,
                 stream,
                 work_counter=task_head,
             )
@@ -1981,7 +2033,7 @@ class P8DynamicKernelBackend(MoEDynamicKernelBackend):
                 trellis_rotations,
                 gate_tile_cnt,
                 Int32(b_down.shape[0]) // Int32(256),
-                max_active_clusters,
+                effective_mac,
                 stream,
                 work_counter=task_tail,
             )
@@ -1996,6 +2048,7 @@ class P8DynamicKernelBackend(MoEDynamicKernelBackend):
             )
             if cutlass.const_expr(trellis_lut is None):
                 trellis_lut = row_counts
+            self.p8_m16_phase1_kernel.p8_use_pdl = True
             self.p8_m16_phase1_kernel.p8_intermediate = int(
                 self.materialized_phase1_kernel.p8_intermediate
             )
@@ -2008,6 +2061,7 @@ class P8DynamicKernelBackend(MoEDynamicKernelBackend):
             self.p8_m16_phase1_kernel.trellis_alphabet = str(
                 getattr(self.materialized_phase1_kernel, "trellis_alphabet", "e4m3")
             )
+            self.p8_m16_phase2_kernel.p8_use_pdl = True
             self.p8_m16_phase2_kernel.p8_intermediate = int(
                 self.materialized_phase2_kernel.p8_intermediate
             )
@@ -2041,6 +2095,7 @@ class P8DynamicKernelBackend(MoEDynamicKernelBackend):
                 task_head,
                 task_tail,
                 stream,
+                skip_input_prep=skip_input_prep,
             )
             self.p8_m16_phase1_kernel(
                 packed_a_storage,
@@ -2062,7 +2117,7 @@ class P8DynamicKernelBackend(MoEDynamicKernelBackend):
                 Int32(a_input.shape[1]) // Int32(128),
                 gate_tile_cnt,
                 Int32(b_w13.shape[0]) // Int32(256),
-                max_active_clusters,
+                effective_mac,
                 stream,
                 work_counter=task_head,
             )
@@ -2084,7 +2139,7 @@ class P8DynamicKernelBackend(MoEDynamicKernelBackend):
                 trellis_rotations,
                 gate_tile_cnt,
                 Int32(b_down.shape[0]) // Int32(256),
-                max_active_clusters,
+                effective_mac,
                 stream,
                 work_counter=task_tail,
             )
@@ -2098,6 +2153,8 @@ class P8DynamicKernelBackend(MoEDynamicKernelBackend):
             )
             if cutlass.const_expr(trellis_lut is None):
                 trellis_lut = row_counts
+            self.materialized_phase1_kernel.p8_use_pdl = True
+            self.materialized_phase2_kernel.p8_use_pdl = True
             n_int = Int32(b_w13.shape[0]) // Int32(2)
             gate_tile_cnt = (n_int + Int32(self.tile_shape_mnk[1]) - Int32(1)) // Int32(
                 self.tile_shape_mnk[1]
@@ -2116,6 +2173,7 @@ class P8DynamicKernelBackend(MoEDynamicKernelBackend):
                 expert_tile_base,
                 gate_tile_cnt,
                 stream,
+                skip_input_prep=skip_input_prep,
             )
             self.materialized_phase1_kernel(
                 packed_a_storage,
@@ -2137,7 +2195,7 @@ class P8DynamicKernelBackend(MoEDynamicKernelBackend):
                 Int32(a_input.shape[1]) // Int32(128),
                 gate_tile_cnt,
                 Int32(b_w13.shape[0]) // Int32(256),
-                max_active_clusters,
+                effective_mac,
                 stream,
             )
             self.materialized_phase2_kernel(
@@ -2158,7 +2216,7 @@ class P8DynamicKernelBackend(MoEDynamicKernelBackend):
                 trellis_rotations,
                 gate_tile_cnt,
                 Int32(b_down.shape[0]) // Int32(256),
-                max_active_clusters,
+                effective_mac,
                 stream,
             )
         else:
@@ -2221,6 +2279,10 @@ class P8DynamicKernelBackend(MoEDynamicKernelBackend):
                 w13_sfb_rp=w13_sfb_rp,
                 down_rp=down_rp,
                 down_sfb_rp=down_sfb_rp,
+                reserve_sms=reserve_sms,
+                skip_zero_scatter=skip_zero_scatter,
+                a_row_stride_bytes=a_row_stride_bytes,
+                sfa_row_stride_bytes=sfa_row_stride_bytes,
                 trellis_lut=trellis_lut,
                 trellis_rotations=trellis_rotations,
                 expert_rate=expert_rate,

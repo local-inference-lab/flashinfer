@@ -671,6 +671,7 @@ class P8MixedPartitionKernel:
         ).launch(
             grid=(1, 1, 1),
             block=[self.threads_per_cta, 1, 1],
+            use_pdl=True,
             stream=stream,
         )
 
@@ -697,6 +698,7 @@ class P8MixedPartitionKernel:
 
         storage = smem.allocate(Storage)
         smem_base = shared_ptr_to_u32(storage.words.data_ptr())
+        cute.arch.griddepcontrol_wait()
         max_tasks = Int32(task_valid_rows.shape[0])
         num_experts = Int32(expert_tile_base.shape[0] - 1)
         if intermediate_tiles < Int32(6):
@@ -827,12 +829,15 @@ class P8MixedPartitionKernel:
                         task_valid_rows[slot_base + Int32(1)] = vr
                         task_valid_rows[t_last * intermediate_tiles] = Int32(0)
                     e += Int32(128)
+        cute.arch.sync_threads()
+        cute.arch.griddepcontrol_launch_dependents()
 
 
 class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
     """12-warp warp-specialized (8 QMMA + 4 NPK) M128/N128 FC1 owner (`<=47.5 KiB` SMEM)."""
 
     p8_row_interleaved = True
+    p8_use_pdl = True
     tile_m = 64
     source_tile_m = 64
     mma_m_blocks = 4
@@ -932,7 +937,7 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
             class _P8ColdM16FromM64FC1Kernel(P8GroupedM16CoupledFC1Kernel):
                 source_tile_m = 64
                 p8_cold_m16_from_m64 = True
-                p8_use_pdl = False
+                p8_use_pdl = True
 
             self.mixed_partition_kernel = P8MixedPartitionKernel()
             self.cold_m16_kernel = _P8ColdM16FromM64FC1Kernel(
@@ -5115,6 +5120,9 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
         max_active_clusters: cutlass.Int32,
         stream: cuda.CUstream,
     ):
+        sm_budget = max_active_clusters
+        if sm_budget < Int32(1):
+            sm_budget = Int32(1)
         if cutlass.const_expr(self.tasks_per_cta > 0):
             rows_cap = Int32(token_map.shape[0])
             num_e = Int32(expert_tile_base.shape[0] - 1)
@@ -5127,12 +5135,13 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
             grid_z = (max_tasks + Int32(self.tasks_per_cta - 1)) // Int32(
                 self.tasks_per_cta
             )
-            if grid_z > Int32(564):
-                grid_z = Int32(564)
-            if grid_z < Int32(188):
-                grid_z = Int32(188)
+            max_grid_z = sm_budget * Int32(3)
+            if grid_z > max_grid_z:
+                grid_z = max_grid_z
+            if grid_z < sm_budget:
+                grid_z = sm_budget
         else:
-            grid_z = Int32(188)
+            grid_z = sm_budget
 
         if cutlass.const_expr(
             self.mixed_partition_kernel is not None and self.cold_m16_kernel is not None
@@ -5172,6 +5181,7 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
                 block=[self.coop_threads, 1, 1],
                 min_blocks_per_mp=1,
                 preferred_smem_carveout=100,
+                use_pdl=bool(getattr(self, "p8_use_pdl", False)),
                 stream=stream,
             )
         else:
@@ -5199,6 +5209,7 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
                 grid=(1, 1, grid_z),
                 block=[self.coop_threads, 1, 1],
                 min_blocks_per_mp=1,
+                use_pdl=bool(getattr(self, "p8_use_pdl", False)),
                 stream=stream,
             )
 
@@ -5283,6 +5294,8 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
         smem_super_base = smem_base + Int32(self.coop_super_offset)
         smem_eorder_base = smem_base + Int32(self.coop_eorder_offset)
         smem_eff_base = smem_base + Int32(self.coop_stage_start)
+        if cutlass.const_expr(getattr(self, "p8_use_pdl", False)):
+            cute.arch.griddepcontrol_wait()
         e_load = tid
         while e_load <= num_experts:
             st_shared_u32(
@@ -5595,6 +5608,8 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
                 next_k = Int32(_p8_atomic_add_global_u32(c_ptr, Uint32(1)))
                 st_shared_u32(meta_ptr + Int32(28), Uint32(gd + next_k))
             cute.arch.sync_threads()
+        if cutlass.const_expr(getattr(self, "p8_use_pdl", False)):
+            cute.arch.griddepcontrol_launch_dependents()
 
 
 class P8CoupledPrefillFC1KernelDX2(P8CoupledPrefillFC1Kernel):
@@ -5627,6 +5642,9 @@ class P8CoupledPrefillFC1KernelDX2(P8CoupledPrefillFC1Kernel):
         max_active_clusters: cutlass.Int32,
         stream: cuda.CUstream,
     ):
+        sm_budget = max_active_clusters
+        if sm_budget < Int32(1):
+            sm_budget = Int32(1)
         self.kernel_dx2(
             cute.recast_tensor(packed_a_storage, cutlass.Uint32),
             scale_storage,
@@ -5648,10 +5666,11 @@ class P8CoupledPrefillFC1KernelDX2(P8CoupledPrefillFC1Kernel):
             intermediate_tiles,
             packed_w13_tiles,
         ).launch(
-            grid=(1, 1, 188),
+            grid=(1, 1, sm_budget),
             block=[self.threads_per_cta, 1, 1],
             min_blocks_per_mp=1,
             preferred_smem_carveout=100,
+            use_pdl=bool(getattr(self, "p8_use_pdl", False)),
             stream=stream,
         )
 
@@ -5693,6 +5712,8 @@ class P8CoupledPrefillFC1KernelDX2(P8CoupledPrefillFC1Kernel):
 
         storage = smem.allocate(Storage)
         smem_base = shared_ptr_to_u32(storage.words.data_ptr())
+        if cutlass.const_expr(getattr(self, "p8_use_pdl", False)):
+            cute.arch.griddepcontrol_wait()
         rows_capacity = Int32(token_map.shape[0])
         num_experts = Int32(expert_tile_base.shape[0] - 1)
         source_m_tiles = expert_tile_base[num_experts].to(Int32)
@@ -5735,6 +5756,9 @@ class P8CoupledPrefillFC1KernelDX2(P8CoupledPrefillFC1Kernel):
                     expert_base,
                 )
             task_slot += Int32(gdimz)
+        if cutlass.const_expr(getattr(self, "p8_use_pdl", False)):
+            cute.arch.sync_threads()
+            cute.arch.griddepcontrol_launch_dependents()
 
 
 __all__ = ["P8CoupledPrefillFC1Kernel", "P8CoupledPrefillFC1KernelDX2"]

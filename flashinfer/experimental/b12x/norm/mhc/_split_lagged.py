@@ -73,9 +73,9 @@ from b12x.comm.pcie._cute_intrinsics import (
     unpack_bf16x2,
 )
 from b12x.comm.pcie._oneshot_cute import (
+    _LAMPORT_GRAPH_ARRIVED_OFFSET,
+    _LAMPORT_GRAPH_EPOCH_OFFSET,
     _MAX_RANKS,
-    _PLAIN_GRAPH_ARRIVED_OFFSET,
-    _PLAIN_GRAPH_EPOCH_OFFSET,
 )
 
 from ._fused_tf32 import _pack_bf16_pair
@@ -3493,7 +3493,7 @@ class ClusterMhcAllReducePostYNorm:
         if const_expr(self.device_slot_selection):
             self_signal = Int64(signal_ptrs[self.rank])
             generation = ld_relaxed_gpu_u32(
-                self_signal + Int64(_PLAIN_GRAPH_EPOCH_OFFSET)
+                self_signal + Int64(_LAMPORT_GRAPH_EPOCH_OFFSET)
             )
             # Every thread's epoch load must complete before the CTA barrier so
             # the final CTA cannot advance the epoch ahead of a pending load.
@@ -3502,8 +3502,8 @@ class ClusterMhcAllReducePostYNorm:
             slot_table = peer_ptrs + Int64(slot) * Int64(_MAX_RANKS)
             if tid == Int32(0):
                 plain_graph_epoch_arrive(
-                    self_signal + Int64(_PLAIN_GRAPH_EPOCH_OFFSET),
-                    self_signal + Int64(_PLAIN_GRAPH_ARRIVED_OFFSET),
+                    self_signal + Int64(_LAMPORT_GRAPH_EPOCH_OFFSET),
+                    self_signal + Int64(_LAMPORT_GRAPH_ARRIVED_OFFSET),
                     Uint32(gdim_x) * Uint32(gdim_y),
                 )
 
@@ -4174,7 +4174,7 @@ def compile_cluster_allreduce_post_y_norm(
                 Int32(1),
                 current_cuda_stream(),
                 compile_spec=KernelCompileSpec.from_key(
-                    "norm.mhc.cluster_allreduce_post_y_norm", 8, key
+                    "norm.mhc.cluster_allreduce_post_y_norm", 9, key
                 ),
             )
             compiled_by_spec[(cs, resolved_t)] = compiled

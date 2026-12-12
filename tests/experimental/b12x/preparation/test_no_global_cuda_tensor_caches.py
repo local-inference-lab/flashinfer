@@ -68,8 +68,8 @@ def _is_cache_decorator(decorator: ast.expr) -> bool:
     return False
 
 
-def _is_literal_cpu(expr: ast.expr) -> bool:
-    if isinstance(expr, ast.Constant) and expr.value == "cpu":
+def _is_literal_host_or_meta(expr: ast.expr) -> bool:
+    if isinstance(expr, ast.Constant) and expr.value in ("cpu", "meta"):
         return True
     if (
         isinstance(expr, ast.Call)
@@ -77,7 +77,7 @@ def _is_literal_cpu(expr: ast.expr) -> bool:
         and expr.func.attr == "device"
         and len(expr.args) == 1
         and isinstance(expr.args[0], ast.Constant)
-        and expr.args[0].value == "cpu"
+        and expr.args[0].value in ("cpu", "meta")
     ):
         return True
     return False
@@ -94,7 +94,7 @@ def _call_allocates_non_cpu_tensor(
     if attr in _LIKE_TENSOR_FACTORIES:
         for kw in sub.keywords:
             if kw.arg == "device":
-                return None if _is_literal_cpu(kw.value) else ast.unparse(sub)
+                return None if _is_literal_host_or_meta(kw.value) else ast.unparse(sub)
         if (
             flag_like_factories
             and isinstance(sub.func.value, ast.Name)
@@ -104,12 +104,12 @@ def _call_allocates_non_cpu_tensor(
         return None
     if attr in _TENSOR_FACTORIES:
         for kw in sub.keywords:
-            if kw.arg == "device" and not _is_literal_cpu(kw.value):
+            if kw.arg == "device" and not _is_literal_host_or_meta(kw.value):
                 return ast.unparse(sub)
         return None
     if attr == "to":
         for kw in sub.keywords:
-            if kw.arg == "device" and not _is_literal_cpu(kw.value):
+            if kw.arg == "device" and not _is_literal_host_or_meta(kw.value):
                 return ast.unparse(sub)
         if sub.args and isinstance(sub.args[0], ast.Constant):
             if isinstance(sub.args[0].value, str) and sub.args[0].value.startswith(
@@ -828,9 +828,94 @@ _ALLOWED_MATERIALIZE_MUTABLE_SCRATCH = frozenset(
     }
 )
 
+# Non-escaping warmup/validation helpers reachable from Plan._materialize whose temporary
+# CUDA buffers are freed before returning and never retained on the materialized state.
+_ALLOWED_MATERIALIZE_EPHEMERAL_HELPERS = frozenset(
+    {
+        (
+            "moe/_shared/kernels/nvfp4_decode_tc.py",
+            "validate_nvfp4_decode_tc_csf_storage",
+        ),
+        (
+            "moe/_shared/kernels/w4a16/mixed_trellis.py",
+            "warmup_mixed_trellis_route_pack",
+        ),
+        (
+            "moe/fused_moe/_impl.py",
+            "_plan_projection_mixed_trellis_launches",
+        ),
+    }
+)
 
-def _iter_direct_calls(node: ast.AST):
-    """Yield ast.Call nodes directly inside ``node``, skipping nested defs/classes/lambdas."""
+
+def _is_program_cache_decorated(node: ast.AST) -> bool:
+    if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        return False
+    for dec in node.decorator_list:
+        target = dec.func if isinstance(dec, ast.Call) else dec
+        if (isinstance(target, ast.Name) and target.id == "program_cache") or (
+            isinstance(target, ast.Attribute) and target.attr == "program_cache"
+        ):
+            return True
+    return False
+
+
+def _is_fake_tensor_mode_expr(expr: ast.expr) -> bool:
+    if isinstance(expr, ast.Call) and _callee_name(expr.func) == "FakeTensorMode":
+        return True
+    if isinstance(expr, ast.IfExp):
+        return _is_fake_tensor_mode_expr(expr.body) or _is_fake_tensor_mode_expr(
+            expr.orelse
+        )
+    return False
+
+
+def _collect_fake_tensor_mode_vars(node: ast.AST) -> set[str]:
+    """Collect local variable names bound to FakeTensorMode() directly inside ``node``."""
+    names: set[str] = set()
+
+    def _walk(cur: ast.AST) -> None:
+        if isinstance(cur, ast.Assign):
+            if _is_fake_tensor_mode_expr(cur.value):
+                for target in cur.targets:
+                    if isinstance(target, ast.Name):
+                        names.add(target.id)
+        elif isinstance(cur, ast.AnnAssign):
+            if (
+                cur.value is not None
+                and isinstance(cur.target, ast.Name)
+                and _is_fake_tensor_mode_expr(cur.value)
+            ):
+                names.add(cur.target.id)
+        for child in ast.iter_child_nodes(cur):
+            if isinstance(
+                child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)
+            ):
+                continue
+            _walk(child)
+
+    _walk(node)
+    return names
+
+
+def _is_fake_tensor_mode_with(node: ast.AST, fake_mode_vars: set[str]) -> bool:
+    if not isinstance(node, ast.With):
+        return False
+    for item in node.items:
+        ctx = item.context_expr
+        if _is_fake_tensor_mode_expr(ctx):
+            return True
+        if isinstance(ctx, ast.Name) and ctx.id in fake_mode_vars:
+            return True
+    return False
+
+
+def _iter_direct_calls(node: ast.AST, fake_mode_vars: set[str] | None = None):
+    """Yield ast.Call nodes directly inside ``node``, skipping nested defs/classes/lambdas and FakeTensorMode blocks."""
+    if fake_mode_vars is None:
+        fake_mode_vars = _collect_fake_tensor_mode_vars(node)
+    if _is_fake_tensor_mode_with(node, fake_mode_vars):
+        return
     if isinstance(node, ast.Call):
         yield node
     for child in ast.iter_child_nodes(node):
@@ -838,7 +923,7 @@ def _iter_direct_calls(node: ast.AST):
             child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)
         ):
             continue
-        yield from _iter_direct_calls(child)
+        yield from _iter_direct_calls(child, fake_mode_vars)
 
 
 def _callee_name(callee: ast.expr) -> str | None:
@@ -849,21 +934,147 @@ def _callee_name(callee: ast.expr) -> str | None:
     return None
 
 
+def _dotted_expr_name(expr: ast.expr) -> str | None:
+    parts: list[str] = []
+    cur: ast.expr = expr
+    while isinstance(cur, ast.Attribute):
+        parts.append(cur.attr)
+        cur = cur.value
+    if isinstance(cur, ast.Name):
+        parts.append(cur.id)
+        return ".".join(reversed(parts))
+    return None
+
+
+def _build_b12x_module_index(
+    sources: dict[str, tuple[str, ast.Module]],
+) -> dict[str, dict[str, object]]:
+    """Index intra-b12x modules, scoped/top-level defs, class methods, and imports for callee resolution."""
+    known = set(sources)
+
+    def _normalize_b12x_mod(name: str) -> str | None:
+        if name.startswith("flashinfer.experimental.b12x"):
+            return "b12x" + name[len("flashinfer.experimental.b12x") :]
+        if name == "b12x" or name.startswith("b12x."):
+            return name
+        return None
+
+    def _resolve_mod(
+        cur_mod: str, is_pkg: bool, node_module: str | None, level: int
+    ) -> str | None:
+        if level > 0:
+            parts = cur_mod.split(".")
+            base = parts if is_pkg else parts[:-1]
+            if level - 1 > len(base):
+                return None
+            prefix = base[: len(base) - (level - 1)]
+            target = (
+                ".".join([*prefix, *node_module.split(".")])
+                if node_module
+                else ".".join(prefix)
+            )
+        else:
+            if not node_module:
+                return None
+            target = _normalize_b12x_mod(node_module)
+            if target is None:
+                return None
+        return target if target in known else None
+
+    index: dict[str, dict[str, object]] = {}
+    for modname, (label, tree) in sources.items():
+        is_pkg = label.endswith("__init__.py")
+        imports: dict[str, tuple[str, str]] = {}
+        dotted_imports: set[str] = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom):
+                target_mod = _resolve_mod(modname, is_pkg, node.module, node.level)
+                for alias in node.names:
+                    local = alias.asname or alias.name
+                    if target_mod is not None:
+                        sub_mod = f"{target_mod}.{alias.name}"
+                        if sub_mod in known:
+                            imports[local] = ("__mod__", sub_mod)
+                        else:
+                            imports[local] = (target_mod, alias.name)
+                    elif node.level > 0 and node.module is None:
+                        sub_mod = _resolve_mod(modname, is_pkg, alias.name, node.level)
+                        if sub_mod is not None:
+                            imports[local] = ("__mod__", sub_mod)
+            elif isinstance(node, ast.Import):
+                for alias in node.names:
+                    norm = _normalize_b12x_mod(alias.name)
+                    if norm is not None and norm in known:
+                        if alias.asname:
+                            imports[alias.asname] = ("__mod__", norm)
+                        else:
+                            dotted_imports.add(norm)
+
+        top_fns: dict[str, ast.AST] = {}
+        methods: dict[str, list[tuple[str, tuple[str, ...], ast.AST]]] = {}
+        by_scope: dict[
+            tuple[tuple[str, ...], str], tuple[str, tuple[str, ...], ast.AST]
+        ] = {}
+
+        def _collect_defs(cur: ast.AST, scope: tuple[str, ...]) -> None:
+            if isinstance(cur, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                qual = ".".join((*scope, cur.name))
+                body_scope = (*scope, cur.name)
+                by_scope[(scope, cur.name)] = (qual, body_scope, cur)
+                if not scope:
+                    top_fns[cur.name] = cur
+                for child in ast.iter_child_nodes(cur):
+                    _collect_defs(child, body_scope)
+                return
+            if isinstance(cur, ast.ClassDef):
+                class_scope = (*scope, cur.name)
+                for child in ast.iter_child_nodes(cur):
+                    _collect_defs(child, class_scope)
+                return
+            for child in ast.iter_child_nodes(cur):
+                _collect_defs(child, scope)
+
+        _collect_defs(tree, ())
+        for node in tree.body:
+            if isinstance(node, ast.ClassDef):
+                for item in node.body:
+                    if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                        methods.setdefault(item.name, []).append(
+                            (f"{node.name}.{item.name}", (node.name, item.name), item)
+                        )
+        index[modname] = {
+            "label": label,
+            "tree": tree,
+            "imports": imports,
+            "dotted_imports": dotted_imports,
+            "top_fns": top_fns,
+            "methods": methods,
+            "by_scope": by_scope,
+        }
+    return index
+
+
 def _find_raw_device_allocations_in_plan_materialize(
-    tree: ast.AST, label: str
+    tree: ast.AST,
+    label: str,
+    *,
+    module_name: str | None = None,
+    module_index: dict[str, dict[str, object]] | None = None,
 ) -> list[str]:
-    """Find raw non-CPU tensor allocations inside Plan._materialize callbacks and constant helpers."""
-    by_scope: dict[tuple[tuple[str, ...], str], tuple[str, ast.AST]] = {}
-    by_name: dict[str, list[tuple[str, ast.AST]]] = {}
+    """Find raw non-CPU tensor allocations inside Plan._materialize callbacks and reachable intra-b12x helpers."""
+    by_scope: dict[
+        tuple[tuple[str, ...], str], tuple[str, tuple[str, ...], ast.AST]
+    ] = {}
+    by_name: dict[str, list[tuple[str, tuple[str, ...], ast.AST]]] = {}
     enclosing_params: dict[tuple[str, ...], set[str]] = {}
     registrations: list[tuple[tuple[str, ...], ast.Call, str, ast.expr]] = []
 
     def _collect(node: ast.AST, scope: tuple[str, ...]) -> None:
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             qualname = ".".join((*scope, node.name))
-            by_scope[(scope, node.name)] = (qualname, node)
-            by_name.setdefault(node.name, []).append((qualname, node))
             next_scope = (*scope, node.name)
+            by_scope[(scope, node.name)] = (qualname, next_scope, node)
+            by_name.setdefault(node.name, []).append((qualname, next_scope, node))
             params = {
                 arg.arg
                 for arg in (
@@ -901,7 +1112,9 @@ def _find_raw_device_allocations_in_plan_materialize(
 
     _collect(tree, ())
 
-    def _resolve_fn(scope: tuple[str, ...], name: str) -> list[tuple[str, ast.AST]]:
+    def _resolve_fn(
+        scope: tuple[str, ...], name: str
+    ) -> list[tuple[str, tuple[str, ...], ast.AST]]:
         cur = scope
         while True:
             hit = by_scope.get((cur, name))
@@ -912,15 +1125,18 @@ def _find_raw_device_allocations_in_plan_materialize(
             cur = cur[:-1]
         return by_name.get(name, [])
 
-    fn_targets: dict[int, tuple[str, ast.AST]] = {}
-    lambda_targets: list[tuple[str, ast.Lambda]] = []
+    fn_targets: dict[int, tuple[str, tuple[str, ...], ast.AST]] = {}
+    lambda_targets: list[tuple[str, tuple[str, ...], ast.Lambda]] = []
     violations: list[str] = []
 
     for fn_entry in by_name.get("make_dummy_part", []):
-        fn_targets[id(fn_entry[1])] = fn_entry
+        fn_targets[id(fn_entry[2])] = fn_entry
     if label == "sequence/ple_hash/geometry.py":
         for fn_entry in by_name.get("materialize", []):
-            fn_targets[id(fn_entry[1])] = fn_entry
+            fn_targets[id(fn_entry[2])] = fn_entry
+    if label == "attention/paged/_forward.py":
+        for fn_entry in by_name.get("materialize_paged_resources", []):
+            fn_targets[id(fn_entry[2])] = fn_entry
 
     for scope, call_node, kw_arg, expr in registrations:
         unwrapped = expr
@@ -941,7 +1157,7 @@ def _find_raw_device_allocations_in_plan_materialize(
             resolved = _resolve_fn(scope, unwrapped.id)
             if resolved:
                 for entry in resolved:
-                    fn_targets[id(entry[1])] = entry
+                    fn_targets[id(entry[2])] = entry
             elif unwrapped.id not in enclosing_params.get(scope, set()):
                 violations.append(
                     f"{label}:{call_node.lineno}: unresolved {kw_arg} callback "
@@ -949,30 +1165,191 @@ def _find_raw_device_allocations_in_plan_materialize(
                 )
         elif isinstance(unwrapped, ast.Lambda):
             prefix = f"{'.'.join(scope)}." if scope else ""
-            lambda_targets.append((f"{prefix}<lambda>@{unwrapped.lineno}", unwrapped))
+            lambda_targets.append(
+                (f"{prefix}<lambda>@{unwrapped.lineno}", scope, unwrapped)
+            )
             for sub in _iter_direct_calls(unwrapped.body):
                 if isinstance(sub.func, ast.Name):
                     for entry in _resolve_fn(scope, sub.func.id):
-                        fn_targets[id(entry[1])] = entry
+                        fn_targets[id(entry[2])] = entry
         else:
             violations.append(
                 f"{label}:{call_node.lineno}: unrecognized {kw_arg} callback "
                 f"{ast.unparse(expr)}"
             )
 
-    for qualname, fn_node in fn_targets.values():
+    # Walk direct and transitively reachable intra-b12x helper callees.
+    queue: list[tuple[str | None, str, str, tuple[str, ...], ast.AST]] = []
+    for qualname, body_scope, fn_node in fn_targets.values():
         if (label, qualname) in _ALLOWED_MATERIALIZE_MUTABLE_SCRATCH:
             continue
-        for sub in _iter_direct_calls(fn_node):
-            detail = _call_allocates_non_cpu_tensor(sub, flag_like_factories=True)
-            if detail is not None:
-                violations.append(f"{label}:{sub.lineno} ({qualname}): {detail}")
+        queue.append((module_name, label, qualname, body_scope, fn_node))
+    for lambda_label, lambda_scope, lambda_node in lambda_targets:
+        queue.append((module_name, label, lambda_label, lambda_scope, lambda_node))
 
-    for lambda_label, lambda_node in lambda_targets:
-        for sub in _iter_direct_calls(lambda_node.body):
+    visited: set[tuple[str | None, int]] = set()
+    visited_mods: set[str] = set()
+    pending_method_names: set[str] = set()
+    if module_name is not None:
+        visited_mods.add(module_name)
+
+    def _enqueue_methods_for_module(mod_key: str) -> None:
+        if module_index is None:
+            return
+        ventry = module_index.get(mod_key)
+        if ventry is None:
+            return
+        vmethods: dict[str, list[tuple[str, tuple[str, ...], ast.AST]]] = ventry[
+            "methods"
+        ]  # type: ignore[assignment]
+        for method_name in pending_method_names:
+            for mq, mscope, mnode in vmethods.get(method_name, ()):
+                queue.append((mod_key, str(ventry["label"]), mq, mscope, mnode))
+
+    def _resolve_exported_fn(
+        tmod: str, tname: str
+    ) -> tuple[str, str, str, tuple[str, ...], ast.AST] | None:
+        if module_index is None:
+            return None
+        seen: set[tuple[str, str]] = set()
+        cur_m, cur_n = tmod, tname
+        while (cur_m, cur_n) not in seen:
+            seen.add((cur_m, cur_n))
+            tentry = module_index.get(cur_m)
+            if tentry is None:
+                return None
+            t_top: dict[str, ast.AST] = tentry["top_fns"]  # type: ignore[assignment]
+            if cur_n in t_top:
+                return (cur_m, str(tentry["label"]), cur_n, (cur_n,), t_top[cur_n])
+            t_imports: dict[str, tuple[str, str]] = tentry["imports"]  # type: ignore[assignment]
+            if cur_n in t_imports:
+                next_m, next_n = t_imports[cur_n]
+                if next_m != "__mod__":
+                    cur_m, cur_n = next_m, next_n
+                    continue
+            return None
+        return None
+
+    def _resolve_scoped_fn(
+        entry: dict[str, object], scope: tuple[str, ...], cname: str
+    ) -> tuple[str, tuple[str, ...], ast.AST] | None:
+        mod_by_scope: dict[
+            tuple[tuple[str, ...], str], tuple[str, tuple[str, ...], ast.AST]
+        ] = entry["by_scope"]  # type: ignore[assignment]
+        cur = scope
+        while True:
+            hit = mod_by_scope.get((cur, cname))
+            if hit is not None:
+                return hit
+            if not cur:
+                break
+            cur = cur[:-1]
+        return None
+
+    while queue:
+        cur_mod, cur_label, cur_qual, cur_scope, cur_node = queue.pop(0)
+        if _is_program_cache_decorated(cur_node):
+            continue
+        if (cur_label, cur_qual) in _ALLOWED_MATERIALIZE_MUTABLE_SCRATCH or (
+            cur_label,
+            cur_qual,
+        ) in _ALLOWED_MATERIALIZE_EPHEMERAL_HELPERS:
+            continue
+        visit_key = (cur_mod, id(cur_node))
+        if visit_key in visited:
+            continue
+        visited.add(visit_key)
+        if cur_mod is not None and cur_mod not in visited_mods:
+            visited_mods.add(cur_mod)
+            _enqueue_methods_for_module(cur_mod)
+
+        body_node = cur_node.body if isinstance(cur_node, ast.Lambda) else cur_node
+        mod_entry = (
+            module_index.get(cur_mod)
+            if (module_index is not None and cur_mod is not None)
+            else None
+        )
+        for sub in _iter_direct_calls(body_node):
             detail = _call_allocates_non_cpu_tensor(sub, flag_like_factories=True)
             if detail is not None:
-                violations.append(f"{label}:{sub.lineno} ({lambda_label}): {detail}")
+                violations.append(f"{cur_label}:{sub.lineno} ({cur_qual}): {detail}")
+            if mod_entry is None:
+                # Single-file mode: follow same-file scoped and top-level helpers.
+                if isinstance(sub.func, ast.Name):
+                    for q, fscope, fn in _resolve_fn(cur_scope, sub.func.id):
+                        if isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                            queue.append((cur_mod, cur_label, q, fscope, fn))
+                continue
+
+            imports: dict[str, tuple[str, str]] = mod_entry["imports"]  # type: ignore[assignment]
+            dotted_imports: set[str] = mod_entry["dotted_imports"]  # type: ignore[assignment]
+            methods: dict[str, list[tuple[str, tuple[str, ...], ast.AST]]] = mod_entry[
+                "methods"
+            ]  # type: ignore[assignment]
+
+            if isinstance(sub.func, ast.Name):
+                cname = sub.func.id
+                local_hit = _resolve_scoped_fn(mod_entry, cur_scope, cname)
+                if local_hit is not None:
+                    lq, lscope, lnode = local_hit
+                    queue.append((cur_mod, cur_label, lq, lscope, lnode))
+                elif cname in imports:
+                    tmod, tname = imports[cname]
+                    if tmod != "__mod__":
+                        resolved = _resolve_exported_fn(tmod, tname)
+                        if resolved is not None:
+                            rmod, rlabel, rqual, rscope, rnode = resolved
+                            queue.append((rmod, rlabel, rqual, rscope, rnode))
+                            if rmod not in visited_mods:
+                                visited_mods.add(rmod)
+                                _enqueue_methods_for_module(rmod)
+            elif isinstance(sub.func, ast.Attribute):
+                aname = sub.func.attr
+                matched_mod_call = False
+                if isinstance(sub.func.value, ast.Name):
+                    vname = sub.func.value.id
+                    if vname in imports:
+                        tmod, tname = imports[vname]
+                        if tmod == "__mod__":
+                            resolved = _resolve_exported_fn(tname, aname)
+                            if resolved is not None:
+                                rmod, rlabel, rqual, rscope, rnode = resolved
+                                queue.append((rmod, rlabel, rqual, rscope, rnode))
+                                if rmod not in visited_mods:
+                                    visited_mods.add(rmod)
+                                    _enqueue_methods_for_module(rmod)
+                                matched_mod_call = True
+                    elif vname == "self" and aname in methods:
+                        for mq, mscope, mnode in methods[aname]:
+                            queue.append((cur_mod, cur_label, mq, mscope, mnode))
+                        matched_mod_call = True
+                if not matched_mod_call and dotted_imports:
+                    dotted = _dotted_expr_name(sub.func.value)
+                    if dotted is not None:
+                        if dotted.startswith("flashinfer.experimental.b12x"):
+                            dotted = (
+                                "b12x" + dotted[len("flashinfer.experimental.b12x") :]
+                            )
+                        if dotted in dotted_imports:
+                            resolved = _resolve_exported_fn(dotted, aname)
+                            if resolved is not None:
+                                rmod, rlabel, rqual, rscope, rnode = resolved
+                                queue.append((rmod, rlabel, rqual, rscope, rnode))
+                                if rmod not in visited_mods:
+                                    visited_mods.add(rmod)
+                                    _enqueue_methods_for_module(rmod)
+                                matched_mod_call = True
+                if not matched_mod_call and aname.startswith(
+                    ("prepare_", "materialize_", "_install_")
+                ):
+                    pending_method_names.add(aname)
+                    for vm in tuple(visited_mods):
+                        ventry = module_index.get(vm)
+                        if ventry is None:
+                            continue
+                        vmethods = ventry["methods"]  # type: ignore[assignment]
+                        for mq, mscope, mnode in vmethods.get(aname, ()):
+                            queue.append((vm, str(ventry["label"]), mq, mscope, mnode))
 
     return violations
 
@@ -1019,6 +1396,11 @@ def test_detector_rejects_raw_cuda_allocations_in_plan_materialize():
         "    def materialize(sel, d):\n"
         "        cpu_tbl = (2 + torch.arange(4, dtype=torch.int32)).to(torch.int32)\n"
         "        const = copy_to_device_constant(cpu_tbl, dev)\n"
+        "        with FakeTensorMode():\n"
+        "            _ = torch.empty((1,), device=d)\n"
+        "        mode = FakeTensorMode()\n"
+        "        with mode:\n"
+        "            _ = torch.zeros((1,), device=d)\n"
         "        def runner(x):\n"
         "            return torch.empty((1,), device=x.device)\n"
         "        return const, runner\n"
@@ -1026,20 +1408,104 @@ def test_detector_rejects_raw_cuda_allocations_in_plan_materialize():
     )
     assert _find_raw_device_allocations_in_plan_materialize(good, "synthetic.py") == []
 
+    # compile_only_launches() alone does not install FakeTensorMode, so raw CUDA
+    # allocations inside it must still be flagged.
+    compile_only_bad = ast.parse(
+        "import torch\n"
+        "def make_bad(dev):\n"
+        "    def materialize(sel, d):\n"
+        "        with compile_only_launches():\n"
+        "            return torch.empty((1,), device=d)\n"
+        "    return Plan(_materialize=materialize)\n"
+    )
+    compile_only_violations = _find_raw_device_allocations_in_plan_materialize(
+        compile_only_bad, "synthetic.py"
+    )
+    assert len(compile_only_violations) == 1
+    assert "make_bad.materialize" in compile_only_violations[0]
+
+    # Cross-module intra-b12x helper, nested same-file helper, package re-export,
+    # unaliased module import, and multi-level attribute method resolution.
+    prep_tree = ast.parse(
+        "import torch\n"
+        "import b12x.pkg._dotted\n"
+        "from b12x.pkg import build_owner\n"
+        "def make_plan(dev):\n"
+        "    def nested_alloc(d):\n"
+        "        return torch.ones((1,), dtype=torch.int32, device=d)\n"
+        "    def materialize(sel, d):\n"
+        "        _ = nested_alloc(d)\n"
+        "        _ = b12x.pkg._dotted.dotted_alloc(d)\n"
+        "        owner = build_owner(d)\n"
+        "        sel.owner.prepare_state(d)\n"
+        "        return owner\n"
+        "    return Plan(_materialize=materialize)\n"
+    )
+    pkg_init_tree = ast.parse("from ._helper import build_owner\n")
+    helper_tree = ast.parse(
+        "import torch\n"
+        "class Owner:\n"
+        "    def prepare_state(self, dev):\n"
+        "        return torch.full((1,), 1, dtype=torch.int32, device=dev)\n"
+        "def build_owner(dev):\n"
+        "    _ = torch.empty((1,), dtype=torch.int32, device=dev)\n"
+        "    return Owner()\n"
+    )
+    dotted_tree = ast.parse(
+        "import torch\n"
+        "def dotted_alloc(dev):\n"
+        "    return torch.zeros((1,), dtype=torch.int32, device=dev)\n"
+    )
+    mod_index = _build_b12x_module_index(
+        {
+            "b12x.pkg": ("pkg/__init__.py", pkg_init_tree),
+            "b12x.pkg._prep": ("pkg/_prep.py", prep_tree),
+            "b12x.pkg._helper": ("pkg/_helper.py", helper_tree),
+            "b12x.pkg._dotted": ("pkg/_dotted.py", dotted_tree),
+        }
+    )
+    cross_violations = _find_raw_device_allocations_in_plan_materialize(
+        prep_tree,
+        "pkg/_prep.py",
+        module_name="b12x.pkg._prep",
+        module_index=mod_index,
+    )
+    assert any(
+        "pkg/_prep.py" in v and "make_plan.nested_alloc" in v for v in cross_violations
+    )
+    assert any("pkg/_dotted.py" in v and "dotted_alloc" in v for v in cross_violations)
+    assert any("pkg/_helper.py" in v and "build_owner" in v for v in cross_violations)
+    assert any(
+        "pkg/_helper.py" in v and "Owner.prepare_state" in v for v in cross_violations
+    )
+
 
 def test_b12x_plan_materialize_has_no_raw_device_constant_allocations():
-    """Plan._materialize callbacks must route constants through b12x._lib.device_constants."""
-    violations: list[str] = []
-    checked = 0
+    """Plan._materialize callbacks and intra-b12x helpers must route constants through b12x._lib.device_constants."""
+    sources: dict[str, tuple[str, ast.Module]] = {}
     for path in sorted(B12X_ROOT.rglob("*.py")):
-        checked += 1
-        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        rel = path.relative_to(B12X_ROOT)
+        parts = list(rel.parts)
+        if parts[-1] == "__init__.py":
+            modname = ".".join(["b12x", *parts[:-1]])
+        else:
+            modname = ".".join(["b12x", *parts[:-1], parts[-1][:-3]])
+        sources[modname] = (
+            str(rel),
+            ast.parse(path.read_text(encoding="utf-8"), filename=str(path)),
+        )
+    assert len(sources) > 100
+    module_index = _build_b12x_module_index(sources)
+    violations: list[str] = []
+    for modname, (label, tree) in sources.items():
         violations.extend(
             _find_raw_device_allocations_in_plan_materialize(
-                tree, str(path.relative_to(B12X_ROOT))
+                tree,
+                label,
+                module_name=modname,
+                module_index=module_index,
             )
         )
-    assert checked > 100
     assert violations == [], (
         "Plan._materialize() raw CUDA allocations bypass persistent_constant_allocator "
         "and pin transient MemPool segments:\n" + "\n".join(violations)
@@ -1672,3 +2138,207 @@ def test_p8_native_tp_moe_routes_immutable_constants_through_persistent_allocato
             assert not any(lo <= ptr < hi for lo, hi in transient_ranges)
         del uniform_rt, per_expert_rt, ext_rt, ext_pool, transient_pool
         torch.cuda.empty_cache()
+
+
+def test_b12x_paged_attention_materialize_and_resources_exit_transient_pool_cleanly(
+    monkeypatch,
+):
+    """b12x/attention/paged Plan._materialize() and materialize_paged_resources() leave zero active transient blocks."""
+    if not torch.cuda.is_available():
+        pytest.skip("requires CUDA")
+
+    from dataclasses import fields
+    from types import SimpleNamespace
+
+    from b12x._lib import device_constants
+    from b12x.attention.paged import _forward as paged_forward
+    from b12x.attention.paged import _preparation as paged_prep
+    from b12x.attention.paged._scratch import B12XPagedAttentionScratchCaps
+    from b12x.attention.varlen import _preparation as varlen_prep
+    from b12x.preparation import detect_device
+    from b12x.preparation.types import _plan_scope
+
+    device = torch.device("cuda", 0)
+    detected = detect_device(device)
+
+    persistent_pool = torch.cuda.MemPool()
+    transient_pool = torch.cuda.MemPool()
+    allocated_ptrs: set[int] = set()
+    allocated_tensors: list[torch.Tensor] = []
+
+    def persistent_alloc(shape, *, dtype, device, _pool=persistent_pool):
+        with torch.cuda.use_mem_pool(_pool, device=device):
+            t = torch.empty(shape, dtype=dtype, device=device)
+        allocated_ptrs.add(t.data_ptr())
+        allocated_tensors.append(t)
+        return t
+
+    monkeypatch.setattr(paged_prep, "compile_paged", lambda *a, **k: {})
+    monkeypatch.setattr(paged_prep, "load_programs", lambda p: p)
+
+    # Caller-owned operands live outside the transient pool.
+    num_pages, page_size, q_heads, kv_heads, head_dim = 8, 64, 16, 1, 128
+    max_batch, max_pages = 2, 4
+    k_cache = torch.zeros(
+        (num_pages, page_size, kv_heads, head_dim), dtype=torch.bfloat16, device=device
+    )
+    v_cache = torch.zeros(
+        (num_pages, page_size, kv_heads, head_dim), dtype=torch.bfloat16, device=device
+    )
+    sink_bf16 = torch.zeros((q_heads,), dtype=torch.bfloat16, device=device)
+
+    retained_tensors: list[torch.Tensor] = []
+    states: list[object] = []
+    resources_list: list[object] = []
+
+    with device_constants.persistent_constant_allocator(persistent_alloc):
+        with torch.cuda.use_mem_pool(transient_pool, device=device):
+            for mode, max_total_q, msa_block_sparse in (
+                ("decode", max_batch, False),
+                ("decode", max_batch, True),
+                ("extend", 8, False),
+                ("verify", 4, False),
+            ):
+                q = torch.empty(
+                    (max_total_q, q_heads, head_dim),
+                    dtype=torch.bfloat16,
+                    device="cpu",
+                )
+                out = torch.empty_like(q)
+                pt = torch.empty(
+                    (max_batch, max_pages), dtype=torch.int32, device="cpu"
+                )
+                cl = torch.empty((max_batch,), dtype=torch.int32, device="cpu")
+                cu = torch.empty((max_batch + 1,), dtype=torch.int32, device="cpu")
+                caps = B12XPagedAttentionScratchCaps(
+                    device=device,
+                    mode=mode,
+                    dtype=torch.bfloat16,
+                    kv_dtype=torch.bfloat16,
+                    num_q_heads=q_heads,
+                    num_kv_heads=kv_heads,
+                    head_dim_qk=head_dim,
+                    head_dim_vo=head_dim,
+                    page_size=page_size,
+                    max_total_q=max_total_q,
+                    max_batch=max_batch,
+                    max_page_table_width=max_pages,
+                    max_work_items=64,
+                    max_partial_rows=64,
+                    num_cache_pages=num_pages,
+                    use_cuda_graph=True,
+                    msa_block_sparse=msa_block_sparse,
+                )
+                inv = paged_prep.invocation_from_tensors(
+                    caps,
+                    q=q,
+                    k_cache=k_cache,
+                    v_cache=v_cache,
+                    output=out,
+                    page_table=pt,
+                    cache_seqlens=cl,
+                    cu_seqlens_q=cu,
+                )
+                p = paged_prep.plan(caps, invocation=inv)
+                cfg = p.contract.default_config(p.query, detected.identity)
+                with _plan_scope(p):
+                    state = p._materialize(SimpleNamespace(config=cfg), detected)
+                states.append(state)
+                owner = state.scratch_plan
+                if mode == "decode":
+                    assert owner._decode_graph_chunk_pages_lut is not None
+                for t in (
+                    owner._plan_q,
+                    owner._plan_output,
+                    owner._plan_k_cache,
+                    owner._plan_v_cache,
+                    owner._decode_graph_chunk_pages_lut,
+                ):
+                    if t is not None:
+                        assert t.data_ptr() in allocated_ptrs
+                        retained_tensors.append(t)
+                assert owner._plan_metadata_cache is not None
+                for f in fields(owner._plan_metadata_cache):
+                    val = getattr(owner._plan_metadata_cache, f.name)
+                    if isinstance(val, torch.Tensor):
+                        assert val.data_ptr() in allocated_ptrs
+                        retained_tensors.append(val)
+
+            # Varlen attention sink conversion storage also routes via device_constants.
+            varlen_sink = varlen_prep._sink_storage(
+                {
+                    "has_attention_sink_bias": True,
+                    "sink_requires_copy": True,
+                    "q_shape": (max_batch, q_heads, head_dim),
+                },
+                detected,
+            )
+            assert varlen_sink is not None
+            assert varlen_sink.data_ptr() in allocated_ptrs
+            retained_tensors.append(varlen_sink)
+
+            # Materialize durable resources (dummy ptrs, sink conversion, and raw TMA descriptors).
+            sample_plan = states[0].scratch_plan._plan
+            res_dummy = paged_forward.materialize_paged_resources(
+                k_cache=k_cache,
+                v_cache=v_cache,
+                plan=sample_plan,
+                launchers=SimpleNamespace(forward_kernel=None),
+                attention_sink_bias=None,
+            )
+            res_sink = paged_forward.materialize_paged_resources(
+                k_cache=k_cache,
+                v_cache=v_cache,
+                plan=sample_plan,
+                launchers=SimpleNamespace(forward_kernel=None),
+                attention_sink_bias=sink_bf16,
+            )
+            res_tma = paged_forward.materialize_paged_resources(
+                k_cache=k_cache,
+                v_cache=v_cache,
+                plan=sample_plan,
+                launchers=SimpleNamespace(
+                    forward_kernel=SimpleNamespace(
+                        use_paged_kv_tma_raw_desc_issue=True,
+                        use_paged_kv_tma_fp8_raw_issue=False,
+                        kv_tma_plane_head_dim=64,
+                        stage_tile_rows=64,
+                    )
+                ),
+            )
+            for res in (res_dummy, res_sink, res_tma):
+                resources_list.append(res)
+                for t in res["plane_tma_descs"]:
+                    if t is not None:
+                        assert t.data_ptr() in allocated_ptrs
+                        retained_tensors.append(t)
+                for t in res["optional_buffers"].values():
+                    if t.numel() > 0:
+                        assert t.data_ptr() in allocated_ptrs
+                    retained_tensors.append(t)
+
+    torch.cuda.synchronize(device)
+    snapshot = torch.cuda.memory_snapshot(include_traces=False)
+    active_transient = [
+        blk
+        for seg in snapshot
+        if seg["device"] == device.index
+        and tuple(seg["segment_pool_id"]) == tuple(transient_pool.id)
+        for blk in seg["blocks"]
+        if blk["state"] != "inactive"
+    ]
+    assert active_transient == [], (
+        f"b12x/attention/paged pinned transient MemPool blocks: {active_transient}"
+    )
+    persistent_ranges = [
+        (seg["address"], seg["address"] + seg["total_size"])
+        for seg in snapshot
+        if seg["device"] == device.index
+        and tuple(seg["segment_pool_id"]) == tuple(persistent_pool.id)
+    ]
+    for t in retained_tensors:
+        if t.numel() > 0:
+            ptr = t.data_ptr()
+            assert any(lo <= ptr < hi for lo, hi in persistent_ranges)
+    del states, resources_list, retained_tensors, transient_pool
+    torch.cuda.empty_cache()

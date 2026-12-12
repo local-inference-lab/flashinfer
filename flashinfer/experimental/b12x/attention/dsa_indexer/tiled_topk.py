@@ -1877,6 +1877,14 @@ def run_tiled_topk(
                 raise ValueError(
                     "in_place_carry cannot be combined with output_physical_slots"
                 )
+            if write_values and not _same_data_address(carry_values, topk_values):
+                raise ValueError(
+                    "in_place_carry requires output_values to alias carry_values"
+                )
+            if not _same_data_address(carry_indices, topk_indices):
+                raise ValueError(
+                    "in_place_carry requires output_indices to alias carry_indices"
+                )
         else:
             if _same_data_address(carry_values, topk_values):
                 raise ValueError("carry_values must not alias the output values buffer")

@@ -46,6 +46,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import IntEnum
+from functools import lru_cache
 from collections.abc import Iterable
 from typing import Optional, Tuple
 
@@ -56,7 +57,7 @@ import cutlass.cute as cute
 import torch
 from cutlass.cutlass_dsl import T, dsl_user_op
 from cutlass._mlir.dialects import llvm
-from cutlass import Float32, Int32, Int64, Uint32
+from cutlass import Float32, Int32, Int64, Uint16, Uint32
 
 from b12x._lib.compiler import KernelCompileSpec, compile as b12x_compile
 from b12x._lib.intrinsics.packed import bfloat2_mul
@@ -68,8 +69,10 @@ from b12x._lib.intrinsics.memory import (
     ld_global_b16,
     ld_shared_u16_zx,
     ld_shared_u8_offset,
+    ld_shared_v4_u32,
     ldmatrix_m8n8x4_b16,
     shared_ptr_to_u32,
+    st_global_cs_v4_u32,
     st_global_u32,
     st_shared_u16,
     st_shared_v4_u32,
@@ -88,8 +91,9 @@ _TILE_K = 64
 _STAGES = 3
 _CTA_THREADS = 128  # 4 warps; each warp owns a 32-wide N slice of the tile.
 _MAX_M = 4096
+_PREFILL_MIN_M = 64
 _KERNEL_ID = "gemm.bmm.mxfp8"
-_KERNEL_VERSION = 2
+_KERNEL_VERSION = 3
 _MLA_QUERY_KERNEL_ID = "gemm.mla_query_projection.mxfp8"
 _MLA_QUERY_KERNEL_VERSION = 2
 _MLA_QUERY_ROPE_DIM = 64
@@ -422,6 +426,219 @@ def round_f32x2_to_bf16_then_scale_e4m3x2(
             loc=loc,
             ip=ip,
         )
+    )
+
+
+@dsl_user_op
+def _st_shared_u32(smem_addr: Int32, value: Uint32, *, loc=None, ip=None):
+    """Store one 32-bit word to shared memory."""
+    llvm.inline_asm(
+        None,
+        [
+            Int32(smem_addr).ir_value(loc=loc, ip=ip),
+            Uint32(value).ir_value(loc=loc, ip=ip),
+        ],
+        "st.shared.u32 [$0], $1;",
+        "r,r",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def _ld_shared_u8_ordered(
+    smem_addr: Int32, byte_offset: int, *, loc=None, ip=None
+) -> Uint32:
+    """Ordered shared-byte load that cannot be hoisted across CTA barriers."""
+    offset = int(byte_offset)
+    addr = f"[$1+{offset}]" if offset else "[$1]"
+    return Uint32(
+        llvm.inline_asm(
+            T.i32(),
+            [Int32(smem_addr).ir_value(loc=loc, ip=ip)],
+            f"ld.shared.u8 $0, {addr};",
+            "=r,r",
+            has_side_effects=True,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def _ld_shared_u16_ordered(
+    smem_addr: Int32, byte_offset: int, *, loc=None, ip=None
+) -> Uint16:
+    """Ordered shared-halfword load that cannot be hoisted across CTA barriers."""
+    offset = int(byte_offset)
+    addr = f"[$1+{offset}]" if offset else "[$1]"
+    return Uint16(
+        llvm.inline_asm(
+            T.i16(),
+            [Int32(smem_addr).ir_value(loc=loc, ip=ip)],
+            f"ld.shared.u16 $0, {addr};",
+            "=h,r",
+            has_side_effects=True,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def _ldmatrix_m16n16x2_trans_b8(
+    smem_addr: Int32, *, loc=None, ip=None
+) -> Tuple[Uint32, Uint32, Uint32, Uint32]:
+    """Load two transposed 16x16 byte matrices as four MMA B-fragment words."""
+    result = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32(), T.i32(), T.i32(), T.i32()]),
+        [Int32(smem_addr).ir_value(loc=loc, ip=ip)],
+        "ldmatrix.sync.aligned.m16n16.x2.trans.shared.b8 {$0, $1, $2, $3}, [$4];",
+        "=r,=r,=r,=r,r",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return (
+        Uint32(llvm.extractvalue(T.i32(), result, [0], loc=loc, ip=ip)),
+        Uint32(llvm.extractvalue(T.i32(), result, [1], loc=loc, ip=ip)),
+        Uint32(llvm.extractvalue(T.i32(), result, [2], loc=loc, ip=ip)),
+        Uint32(llvm.extractvalue(T.i32(), result, [3], loc=loc, ip=ip)),
+    )
+
+
+@dsl_user_op
+def _cvt_ue8m0_byte_to_bf16x2_sm120(byte: Uint32, *, loc=None, ip=None) -> Uint32:
+    """Convert one UE8M0 byte via SM120a hardware cvt and broadcast to bf16x2."""
+    return Uint32(
+        llvm.inline_asm(
+            T.i32(),
+            [Uint32(byte).ir_value(loc=loc, ip=ip)],
+            """{
+                .reg .b16 sf;
+                .reg .b32 pair;
+                prmt.b32 pair, $1, 0, 0x0000;
+                cvt.u16.u32 sf, pair;
+                cvt.rn.bf16x2.ue8m0x2 $0, sf;
+            }""",
+            "=r,r",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def _cvt_ue8m0x4_to_bf16x2x2_sm120(
+    s0: Uint32, s1: Uint32, s2: Uint32, s3: Uint32, *, loc=None, ip=None
+) -> Tuple[Uint32, Uint32]:
+    """Convert four UE8M0 bytes to two bf16x2 pairs via SM120a hardware cvt."""
+    res = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32(), T.i32()]),
+        [
+            Uint32(s0).ir_value(loc=loc, ip=ip),
+            Uint32(s1).ir_value(loc=loc, ip=ip),
+            Uint32(s2).ir_value(loc=loc, ip=ip),
+            Uint32(s3).ir_value(loc=loc, ip=ip),
+        ],
+        """{
+            .reg .b32 p01, p23;
+            .reg .b16 h01, h23;
+            prmt.b32 p01, $2, $3, 0x0040;
+            prmt.b32 p23, $4, $5, 0x0040;
+            cvt.u16.u32 h01, p01;
+            cvt.u16.u32 h23, p23;
+            cvt.rn.bf16x2.ue8m0x2 $0, h01;
+            cvt.rn.bf16x2.ue8m0x2 $1, h23;
+        }""",
+        "=r,=r,r,r,r,r",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return (
+        Uint32(llvm.extractvalue(T.i32(), res, [0], loc=loc, ip=ip)),
+        Uint32(llvm.extractvalue(T.i32(), res, [1], loc=loc, ip=ip)),
+    )
+
+
+@dsl_user_op
+def _cvt_e4m3x4_scaled_bf16x2x2_sm120(
+    packed: Uint32, sc_lo: Uint32, sc_hi: Uint32, *, loc=None, ip=None
+) -> Tuple[Uint32, Uint32]:
+    """Convert 4 packed E4M3 bytes to BF16 and apply per-pair BF16 scales."""
+    res = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32(), T.i32()]),
+        [
+            Uint32(packed).ir_value(loc=loc, ip=ip),
+            Uint32(sc_lo).ir_value(loc=loc, ip=ip),
+            Uint32(sc_hi).ir_value(loc=loc, ip=ip),
+        ],
+        """{
+            .reg .b16 e01, e23;
+            .reg .b32 v0, v1;
+            mov.b32 {e01, e23}, $2;
+            cvt.rn.bf16x2.e4m3x2 v0, e01;
+            cvt.rn.bf16x2.e4m3x2 v1, e23;
+            mul.bf16x2 $0, v0, $3;
+            mul.bf16x2 $1, v1, $4;
+        }""",
+        "=r,=r,r,r,r",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return (
+        Uint32(llvm.extractvalue(T.i32(), res, [0], loc=loc, ip=ip)),
+        Uint32(llvm.extractvalue(T.i32(), res, [1], loc=loc, ip=ip)),
+    )
+
+
+@dsl_user_op
+def _cvt_e4m3x2_u16_scaled_bf16x2_sm120(
+    lo16: Uint16, hi16: Uint16, sc_bf16x2: Uint32, *, loc=None, ip=None
+) -> Tuple[Uint32, Uint32]:
+    """Convert two E4M3x2 halfwords to BF16 and multiply by a shared scale."""
+    res = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32(), T.i32()]),
+        [
+            Uint16(lo16).ir_value(loc=loc, ip=ip),
+            Uint16(hi16).ir_value(loc=loc, ip=ip),
+            Uint32(sc_bf16x2).ir_value(loc=loc, ip=ip),
+        ],
+        """{
+            .reg .b32 v0, v1;
+            cvt.rn.bf16x2.e4m3x2 v0, $2;
+            cvt.rn.bf16x2.e4m3x2 v1, $3;
+            mul.bf16x2 $0, v0, $4;
+            mul.bf16x2 $1, v1, $4;
+        }""",
+        "=r,=r,h,h,r",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return (
+        Uint32(llvm.extractvalue(T.i32(), res, [0], loc=loc, ip=ip)),
+        Uint32(llvm.extractvalue(T.i32(), res, [1], loc=loc, ip=ip)),
     )
 
 
@@ -1345,6 +1562,649 @@ class _Mxfp8MlaQueryKernel(_Mxfp8Kernel):
                         st_global_u32(get_ptr_as_int64(out_flat, out_off), packed)
 
 
+class _Mxfp8PrefillKernel:
+    """High-throughput SM120 rowwise-MXFP8 BMM kernel for M >= 64.
+
+    Uses larger M/N tiles (64x128, 128x128, or 128x256), a single prologue
+    scale preload covering the full K dimension, an overlapped 2-stage
+    cp.async pipeline with compile-time unrolled K tiles, native SM120a
+    E4M3/UE8M0->BF16 conversions, transposed 8-bit ldmatrix for B-major N,
+    and an XOR-swizzled shared-memory epilogue emitting 128-bit streaming
+    stores when C is 16-byte aligned (falling back to 32-bit stores for
+    4-byte aligned views).
+    """
+
+    def __init__(
+        self,
+        *,
+        b_major: _BMajor | int,
+        groups: int,
+        m: int,
+        n: int,
+        k: int,
+        tile_m: int,
+        tile_n: int,
+        tile_k: int = _TILE_K,
+        stages: int = 2,
+        m_warps: int = 2,
+    ):
+        b_major = _BMajor(int(b_major))
+        self.b_major = b_major
+        self.b_major_n = b_major is _BMajor.N
+        self.groups = int(groups)
+        self.m = int(m)
+        self.gemm_n = int(n)
+        self.gemm_k = int(k)
+        self.tile_m = int(tile_m)
+        self.tile_n = int(tile_n)
+        self.tile_k = int(tile_k)
+        self.stages = int(stages)
+        self.m_warps = int(m_warps)
+        self.n_warps = self.tile_n // 32
+        self.cta_threads = 32 * self.m_warps * self.n_warps
+        self.warp_m = self.tile_m // self.m_warps
+        self.m_blocks = self.warp_m // 16
+
+        if self.stages != 2:
+            raise ValueError("prefill MXFP8 BMM kernel requires stages=2")
+        if self.tile_k != 64:
+            raise ValueError("prefill MXFP8 BMM kernel requires tile_k=64")
+        if self.tile_n % 32 != 0 or self.gemm_n % self.tile_n != 0:
+            raise ValueError(
+                f"gemm_n {self.gemm_n} incompatible with tile_n {self.tile_n}"
+            )
+        if self.gemm_k % self.tile_k != 0:
+            raise ValueError(
+                f"gemm_k {self.gemm_k} not divisible by tile_k {self.tile_k}"
+            )
+        if self.tile_m % self.m_warps != 0 or self.warp_m % 16 != 0:
+            raise ValueError(
+                f"tile_m {self.tile_m} incompatible with m_warps {self.m_warps}"
+            )
+
+        self.n_tiles = self.gemm_n // self.tile_n
+        self.k_tiles = self.gemm_k // self.tile_k
+        self.k_steps = self.tile_k // 16
+        self.grid_x = self.groups * self.n_tiles
+        self.grid_m = (self.m + self.tile_m - 1) // self.tile_m
+
+        self.b_rows = self.tile_k if self.b_major_n else self.tile_n
+        self.b_row_bytes = self.tile_n if self.b_major_n else self.tile_k
+        self.b_units_per_row = self.b_row_bytes // 16
+        self.b_swz_mask = min(self.b_units_per_row, 8) - 1
+        self.b_stage_bytes = self.b_rows * self.b_row_bytes
+        self.b_units = self.b_stage_bytes // 16
+
+        self.a_units_per_row = (self.tile_k * 2) // 16
+        self.a_swz_mask = min(self.a_units_per_row, 8) - 1
+        self.a_stage_bytes = self.tile_m * self.tile_k * 2
+        self.a_units = self.a_stage_bytes // 16
+
+        if not self.b_major_n:
+            self.s_rows = self.tile_n
+            self.s_row_bytes = self.gemm_k // 32
+        else:
+            self.s_rows = self.gemm_k
+            self.s_row_bytes = self.tile_n // 32
+        self.s_total_bytes = self.s_rows * self.s_row_bytes
+        self.s_u32_count = self.s_total_bytes // 4
+        self.s_u32_per_row = self.s_row_bytes // 4
+
+        self.b_off = 0
+        self.a_off = self.b_stage_bytes
+        self.stage_bytes = self.b_stage_bytes + self.a_stage_bytes
+        self.s_off = self.stages * self.stage_bytes
+        pipe_bytes = self.s_off + self.s_total_bytes
+
+        self.epi_units_per_row = (self.tile_n * 2) // 16
+        self.epi_swz_mask = min(self.epi_units_per_row, 8) - 1
+        self.epi_rows_per_pass = (
+            self.tile_m if self.tile_m * self.tile_n * 2 <= pipe_bytes else self.warp_m
+        )
+        self.epi_passes = self.tile_m // self.epi_rows_per_pass
+        epi_bytes = self.epi_rows_per_pass * self.tile_n * 2
+
+        self.smem_bytes = ((max(pipe_bytes, epi_bytes) + 15) // 16) * 16
+        self.smem_words = self.smem_bytes // 4
+
+        self.physical_rows = self.gemm_k if self.b_major_n else self.gemm_n
+        self.physical_cols = self.gemm_n if self.b_major_n else self.gemm_k
+        self.scale_cols = self.physical_cols // 32
+
+    @property
+    def __cache_key__(self) -> tuple[object, ...]:
+        return (
+            "prefill",
+            int(self.b_major),
+            self.groups,
+            self.m,
+            self.gemm_n,
+            self.gemm_k,
+            self.tile_m,
+            self.tile_n,
+            self.tile_k,
+            self.stages,
+            self.m_warps,
+            self.cta_threads,
+        )
+
+    @cute.jit
+    def __call__(
+        self,
+        a_ptr: cute.Pointer,
+        b_ptr: cute.Pointer,
+        s_ptr: cute.Pointer,
+        c_ptr: cute.Pointer,
+        a_stride_g: cutlass.Int64,
+        a_stride_m: cutlass.Int64,
+        b_stride_g: cutlass.Int64,
+        b_stride_row: cutlass.Int64,
+        s_stride_g: cutlass.Int64,
+        s_stride_row: cutlass.Int64,
+        c_stride_g: cutlass.Int64,
+        c_stride_m: cutlass.Int64,
+        stream: cuda.CUstream,
+    ):
+        a_span = (
+            Int64(self.groups - 1) * a_stride_g
+            + Int64(self.m - 1) * a_stride_m
+            + Int64(self.gemm_k)
+        )
+        b_span = (
+            Int64(self.groups - 1) * b_stride_g
+            + Int64(self.physical_rows - 1) * b_stride_row
+            + Int64(self.physical_cols)
+        )
+        s_span = (
+            Int64(self.groups - 1) * s_stride_g
+            + Int64(self.physical_rows - 1) * s_stride_row
+            + Int64(self.scale_cols)
+        )
+        c_span = (
+            Int64(self.groups - 1) * c_stride_g
+            + Int64(self.m - 1) * c_stride_m
+            + Int64(self.gemm_n)
+        )
+        a_flat = cute.make_tensor(
+            a_ptr, layout=cute.make_layout((a_span,), stride=(1,))
+        )
+        c_flat = cute.make_tensor(
+            c_ptr, layout=cute.make_layout((c_span,), stride=(1,))
+        )
+        b_flat = cute.make_tensor(
+            b_ptr, layout=cute.make_layout((b_span,), stride=(1,))
+        )
+        s_flat = cute.make_tensor(
+            s_ptr, layout=cute.make_layout((s_span,), stride=(1,))
+        )
+        self.kernel(
+            a_flat,
+            b_flat,
+            s_flat,
+            c_flat,
+            a_stride_g,
+            a_stride_m,
+            b_stride_g,
+            b_stride_row,
+            s_stride_g,
+            s_stride_row,
+            c_stride_g,
+            c_stride_m,
+        ).launch(
+            grid=(self.grid_x, self.grid_m, 1),
+            block=[self.cta_threads, 1, 1],
+            stream=stream,
+        )
+
+    @cute.kernel
+    def kernel(
+        self,
+        a_flat: cute.Tensor,
+        b_flat: cute.Tensor,
+        s_flat: cute.Tensor,
+        c_flat: cute.Tensor,
+        a_stride_g: cutlass.Int64,
+        a_stride_m: cutlass.Int64,
+        b_stride_g: cutlass.Int64,
+        b_stride_row: cutlass.Int64,
+        s_stride_g: cutlass.Int64,
+        s_stride_row: cutlass.Int64,
+        c_stride_g: cutlass.Int64,
+        c_stride_m: cutlass.Int64,
+    ):
+        tidx, _, _ = cute.arch.thread_idx()
+        bidx, bidy, _ = cute.arch.block_idx()
+        tid = Int32(tidx)
+        cta = Int32(bidx)
+        row_tile = Int32(bidy)
+
+        smem = cutlass.utils.SmemAllocator()
+
+        @cute.struct
+        class Storage:
+            words: cute.struct.Align[
+                cute.struct.MemRange[cutlass.Uint32, self.smem_words],
+                128,
+            ]
+
+        storage = smem.allocate(Storage)
+        smem_base = shared_ptr_to_u32(storage.words.data_ptr())
+
+        group = cta // Int32(self.n_tiles)
+        jt = cta - group * Int32(self.n_tiles)
+        row_start = row_tile * Int32(self.tile_m)
+        group64 = Int64(group)
+        jt64 = Int64(jt)
+
+        # Preload full-K scales once into SMEM; committed with stage 0.
+        for i in cutlass.range_constexpr(
+            (self.s_u32_count + self.cta_threads - 1) // self.cta_threads
+        ):
+            u = Int32(i * self.cta_threads) + tid
+            if cutlass.const_expr(
+                self.s_u32_count % self.cta_threads == 0
+            ) or u < Int32(self.s_u32_count):
+                sr = u // Int32(self.s_u32_per_row)
+                sc = u - sr * Int32(self.s_u32_per_row)
+                if cutlass.const_expr(not self.b_major_n):
+                    g_off = (
+                        group64 * s_stride_g
+                        + (jt64 * Int64(self.tile_n) + Int64(sr)) * s_stride_row
+                        + Int64(sc) * Int64(4)
+                    )
+                else:
+                    g_off = (
+                        group64 * s_stride_g
+                        + Int64(sr) * s_stride_row
+                        + jt64 * Int64(self.tile_n // 32)
+                        + Int64(sc) * Int64(4)
+                    )
+                cp_async_u32_shared_global(
+                    smem_base + Int32(self.s_off) + u * Int32(4),
+                    get_ptr_as_int64(s_flat, g_off),
+                )
+
+        acc = cute.make_rmem_tensor((self.m_blocks, 4, 4), cutlass.Float32)
+        acc.fill(0.0)
+        a_regs = cute.make_rmem_tensor((self.m_blocks, 4), Uint32)
+
+        # Stage K-tile 0 into slot 0 (commits both scales and tile 0).
+        self._stage_tile(
+            a_flat,
+            b_flat,
+            smem_base,
+            tid,
+            group64,
+            jt64,
+            row_start,
+            Int32(0),
+            Int32(0),
+            a_stride_g,
+            a_stride_m,
+            b_stride_g,
+            b_stride_row,
+        )
+
+        # Overlapped 2-stage K loop: issue next cp.async before consuming current slot.
+        for kt_c in cutlass.range_constexpr(self.k_tiles):
+            cute.arch.cp_async_wait_group(0)
+            cute.arch.sync_threads()
+            if cutlass.const_expr(kt_c + 1 < self.k_tiles):
+                self._stage_tile(
+                    a_flat,
+                    b_flat,
+                    smem_base,
+                    tid,
+                    group64,
+                    jt64,
+                    row_start,
+                    Int32(kt_c + 1),
+                    Int32((kt_c + 1) % 2),
+                    a_stride_g,
+                    a_stride_m,
+                    b_stride_g,
+                    b_stride_row,
+                )
+            self._consume_tile(
+                smem_base, tid, Int32(kt_c % 2), Int32(kt_c), acc, a_regs
+            )
+
+        cute.arch.sync_threads()
+        self._store_output_smem(
+            c_flat, smem_base, tid, group, jt, row_start, acc, c_stride_g, c_stride_m
+        )
+
+    @cute.jit
+    def _stage_tile(
+        self,
+        a_flat: cute.Tensor,
+        b_flat: cute.Tensor,
+        smem_base: Int32,
+        tid: Int32,
+        group64: Int64,
+        jt64: Int64,
+        row_start: Int32,
+        kt: Int32,
+        slot: Int32,
+        a_stride_g: Int64,
+        a_stride_m: Int64,
+        b_stride_g: Int64,
+        b_stride_row: Int64,
+    ):
+        st_base = smem_base + slot * Int32(self.stage_bytes)
+        kt64 = Int64(kt)
+
+        for i in cutlass.range_constexpr(
+            (self.b_units + self.cta_threads - 1) // self.cta_threads
+        ):
+            u = Int32(i * self.cta_threads) + tid
+            if cutlass.const_expr(self.b_units % self.cta_threads == 0) or u < Int32(
+                self.b_units
+            ):
+                row = u // Int32(self.b_units_per_row)
+                col = u - row * Int32(self.b_units_per_row)
+                col_sw = col ^ (row & Int32(self.b_swz_mask))
+                dst = (
+                    st_base
+                    + Int32(self.b_off)
+                    + (row * Int32(self.b_units_per_row) + col_sw) * Int32(16)
+                )
+                if cutlass.const_expr(not self.b_major_n):
+                    src = (
+                        group64 * b_stride_g
+                        + (jt64 * Int64(self.tile_n) + Int64(row)) * b_stride_row
+                        + kt64 * Int64(self.tile_k)
+                        + Int64(col) * Int64(16)
+                    )
+                else:
+                    src = (
+                        group64 * b_stride_g
+                        + (kt64 * Int64(self.tile_k) + Int64(row)) * b_stride_row
+                        + jt64 * Int64(self.tile_n)
+                        + Int64(col) * Int64(16)
+                    )
+                cp_async4_shared_global(dst, get_ptr_as_int64(b_flat, src))
+
+        for i in cutlass.range_constexpr(
+            (self.a_units + self.cta_threads - 1) // self.cta_threads
+        ):
+            u = Int32(i * self.cta_threads) + tid
+            if cutlass.const_expr(self.a_units % self.cta_threads == 0) or u < Int32(
+                self.a_units
+            ):
+                row = u // Int32(self.a_units_per_row)
+                col = u - row * Int32(self.a_units_per_row)
+                col_sw = col ^ (row & Int32(self.a_swz_mask))
+                dst = (
+                    st_base
+                    + Int32(self.a_off)
+                    + (row * Int32(self.a_units_per_row) + col_sw) * Int32(16)
+                )
+                global_row = row_start + row
+                if cutlass.const_expr(self.m % self.tile_m != 0):
+                    if global_row < Int32(self.m):
+                        src = (
+                            group64 * a_stride_g
+                            + Int64(global_row) * a_stride_m
+                            + kt64 * Int64(self.tile_k)
+                            + Int64(col) * Int64(8)
+                        )
+                        cp_async4_shared_global(dst, get_ptr_as_int64(a_flat, src))
+                    else:
+                        st_shared_v4_u32(
+                            dst, Uint32(0), Uint32(0), Uint32(0), Uint32(0)
+                        )
+                else:
+                    src = (
+                        group64 * a_stride_g
+                        + Int64(global_row) * a_stride_m
+                        + kt64 * Int64(self.tile_k)
+                        + Int64(col) * Int64(8)
+                    )
+                    cp_async4_shared_global(dst, get_ptr_as_int64(a_flat, src))
+
+        cute.arch.cp_async_commit_group()
+
+    @cute.jit
+    def _consume_tile(
+        self,
+        smem_base: Int32,
+        tid: Int32,
+        slot: Int32,
+        kt: Int32,
+        acc: cute.Tensor,
+        a_regs: cute.Tensor,
+    ):
+        st_base = smem_base + slot * Int32(self.stage_bytes)
+        lane = tid & Int32(31)
+        warp = tid // Int32(32)
+        warp_m = warp // Int32(self.n_warps)
+        warp_n = warp - warp_m * Int32(self.n_warps)
+        g = lane // Int32(4)
+        t = lane - g * Int32(4)
+        t2 = t * Int32(2)
+
+        a_base = st_base + Int32(self.a_off)
+        b_base = st_base + Int32(self.b_off)
+        s_base = smem_base + Int32(self.s_off)
+        lm_row_in_blk = lane & Int32(15)
+        lm_half = lane // Int32(16)
+        warp_row_base = warp_m * Int32(self.warp_m)
+
+        if cutlass.const_expr(self.b_major_n):
+            lr = lane & Int32(15)
+            b_lane_row = (
+                (lr & Int32(0x1))
+                | ((lr & Int32(0x4)) >> Int32(1))
+                | ((lr & Int32(0x8)) >> Int32(1))
+                | ((lr & Int32(0x2)) << Int32(2))
+            )
+            b_mat_half = lane >> Int32(4)
+            b_unit = warp_n * Int32(2) + b_mat_half
+            for kk in cutlass.range_constexpr(self.k_steps):
+                for mb in cutlass.range_constexpr(self.m_blocks):
+                    lm_row = warp_row_base + Int32(16 * mb) + lm_row_in_blk
+                    lm_col = Int32(2 * kk) + lm_half
+                    lm_col_sw = lm_col ^ (lm_row & Int32(self.a_swz_mask))
+                    a_addr = a_base + (
+                        lm_row * Int32(self.a_units_per_row) + lm_col_sw
+                    ) * Int32(16)
+                    r0, r1, r2, r3 = ldmatrix_m8n8x4_b16(a_addr)
+                    a_regs[mb, 0] = r0
+                    a_regs[mb, 1] = r1
+                    a_regs[mb, 2] = r2
+                    a_regs[mb, 3] = r3
+
+                b_row = Int32(16 * kk) + b_lane_row
+                b_col_sw = b_unit ^ (b_row & Int32(self.b_swz_mask))
+                b_addr = b_base + (
+                    b_row * Int32(self.b_units_per_row) + b_col_sw
+                ) * Int32(16)
+                bf0, bf1, bf2, bf3 = _ldmatrix_m16n16x2_trans_b8(b_addr)
+
+                k_global = kt * Int32(self.tile_k) + Int32(16 * kk) + t2
+                s_ptr0 = s_base + k_global * Int32(self.s_row_bytes) + warp_n
+                sc_lo, sc_hi = _cvt_ue8m0x4_to_bf16x2x2_sm120(
+                    _ld_shared_u8_ordered(s_ptr0, 0),
+                    _ld_shared_u8_ordered(s_ptr0, self.s_row_bytes),
+                    _ld_shared_u8_ordered(s_ptr0, 8 * self.s_row_bytes),
+                    _ld_shared_u8_ordered(s_ptr0, 9 * self.s_row_bytes),
+                )
+                b_f8s = (bf0, bf1, bf2, bf3)
+                for jj in cutlass.range_constexpr(4):
+                    b0, b1 = _cvt_e4m3x4_scaled_bf16x2x2_sm120(b_f8s[jj], sc_lo, sc_hi)
+                    for mb in cutlass.range_constexpr(self.m_blocks):
+                        d0, d1, d2, d3 = bf16_mma_m16n8k16_f32(
+                            acc[mb, jj, 0],
+                            acc[mb, jj, 1],
+                            acc[mb, jj, 2],
+                            acc[mb, jj, 3],
+                            a_regs[mb, 0],
+                            a_regs[mb, 1],
+                            a_regs[mb, 2],
+                            a_regs[mb, 3],
+                            b0,
+                            b1,
+                        )
+                        acc[mb, jj, 0] = d0
+                        acc[mb, jj, 1] = d1
+                        acc[mb, jj, 2] = d2
+                        acc[mb, jj, 3] = d3
+        else:
+            sc_regs = cute.make_rmem_tensor((4,), Uint32)
+            b_lo16 = cute.make_rmem_tensor((4,), Uint16)
+            b_hi16 = cute.make_rmem_tensor((4,), Uint16)
+            for k32 in cutlass.range_constexpr(self.tile_k // 32):
+                k_sf_idx = kt * Int32(self.tile_k // 32) + Int32(k32)
+                for jj in cutlass.range_constexpr(4):
+                    n_local = warp_n * Int32(32) + Int32(8 * jj) + g
+                    s_byte = _ld_shared_u8_ordered(
+                        s_base + n_local * Int32(self.s_row_bytes) + k_sf_idx, 0
+                    )
+                    sc_regs[jj] = _cvt_ue8m0_byte_to_bf16x2_sm120(s_byte)
+                for sub_k in cutlass.range_constexpr(2):
+                    kk = k32 * 2 + sub_k
+                    for jj in cutlass.range_constexpr(4):
+                        n_local = warp_n * Int32(32) + Int32(8 * jj) + g
+                        unit = Int32(kk) ^ (n_local & Int32(self.b_swz_mask))
+                        v_addr = (
+                            b_base
+                            + (n_local * Int32(self.b_units_per_row) + unit) * Int32(16)
+                            + t2
+                        )
+                        b_lo16[jj] = _ld_shared_u16_ordered(v_addr, 0)
+                        b_hi16[jj] = _ld_shared_u16_ordered(v_addr, 8)
+                    for mb in cutlass.range_constexpr(self.m_blocks):
+                        lm_row = warp_row_base + Int32(16 * mb) + lm_row_in_blk
+                        lm_col = Int32(2 * kk) + lm_half
+                        lm_col_sw = lm_col ^ (lm_row & Int32(self.a_swz_mask))
+                        a_addr = a_base + (
+                            lm_row * Int32(self.a_units_per_row) + lm_col_sw
+                        ) * Int32(16)
+                        r0, r1, r2, r3 = ldmatrix_m8n8x4_b16(a_addr)
+                        a_regs[mb, 0] = r0
+                        a_regs[mb, 1] = r1
+                        a_regs[mb, 2] = r2
+                        a_regs[mb, 3] = r3
+                    for jj in cutlass.range_constexpr(4):
+                        b0, b1 = _cvt_e4m3x2_u16_scaled_bf16x2_sm120(
+                            b_lo16[jj], b_hi16[jj], sc_regs[jj]
+                        )
+                        for mb in cutlass.range_constexpr(self.m_blocks):
+                            d0, d1, d2, d3 = bf16_mma_m16n8k16_f32(
+                                acc[mb, jj, 0],
+                                acc[mb, jj, 1],
+                                acc[mb, jj, 2],
+                                acc[mb, jj, 3],
+                                a_regs[mb, 0],
+                                a_regs[mb, 1],
+                                a_regs[mb, 2],
+                                a_regs[mb, 3],
+                                b0,
+                                b1,
+                            )
+                            acc[mb, jj, 0] = d0
+                            acc[mb, jj, 1] = d1
+                            acc[mb, jj, 2] = d2
+                            acc[mb, jj, 3] = d3
+
+    @cute.jit
+    def _store_output_smem(
+        self,
+        c_flat: cute.Tensor,
+        smem_base: Int32,
+        tid: Int32,
+        group: Int32,
+        jt: Int32,
+        row_start: Int32,
+        acc: cute.Tensor,
+        c_stride_g: Int64,
+        c_stride_m: Int64,
+    ):
+        lane = tid & Int32(31)
+        warp = tid // Int32(32)
+        warp_m = warp // Int32(self.n_warps)
+        warp_n = warp - warp_m * Int32(self.n_warps)
+        g = lane // Int32(4)
+        t = lane - g * Int32(4)
+        c_group = Int64(group) * c_stride_g
+        col_base = jt * Int32(self.tile_n)
+        epi_units = self.epi_rows_per_pass * self.epi_units_per_row
+
+        c_base_addr = get_ptr_as_int64(c_flat, c_group + Int64(col_base))
+        is_aligned16 = ((c_base_addr | (c_stride_m << Int64(1))) & Int64(15)) == Int64(
+            0
+        )
+
+        for p in cutlass.range_constexpr(self.epi_passes):
+            if cutlass.const_expr(self.epi_passes == 1) or warp_m == Int32(p):
+                local_m_base = (
+                    Int32(0)
+                    if cutlass.const_expr(self.epi_passes > 1)
+                    else warp_m * Int32(self.warp_m)
+                )
+                for mb in cutlass.range_constexpr(self.m_blocks):
+                    r0 = local_m_base + Int32(16 * mb) + g
+                    r1 = r0 + Int32(8)
+                    for jj in cutlass.range_constexpr(4):
+                        unit = warp_n * Int32(4) + Int32(jj)
+                        u0_sw = unit ^ (r0 & Int32(self.epi_swz_mask))
+                        u1_sw = unit ^ (r1 & Int32(self.epi_swz_mask))
+                        a0 = (
+                            smem_base
+                            + (r0 * Int32(self.epi_units_per_row) + u0_sw) * Int32(16)
+                            + t * Int32(4)
+                        )
+                        a1 = (
+                            smem_base
+                            + (r1 * Int32(self.epi_units_per_row) + u1_sw) * Int32(16)
+                            + t * Int32(4)
+                        )
+                        _st_shared_u32(
+                            a0, pack_f32x2_to_bfloat2_rn(acc[mb, jj, 0], acc[mb, jj, 1])
+                        )
+                        _st_shared_u32(
+                            a1, pack_f32x2_to_bfloat2_rn(acc[mb, jj, 2], acc[mb, jj, 3])
+                        )
+            cute.arch.sync_threads()
+
+            pass_row_start = row_start + Int32(p * self.epi_rows_per_pass)
+            for i in cutlass.range_constexpr(
+                (epi_units + self.cta_threads - 1) // self.cta_threads
+            ):
+                u = Int32(i * self.cta_threads) + tid
+                if cutlass.const_expr(epi_units % self.cta_threads == 0) or u < Int32(
+                    epi_units
+                ):
+                    row = u // Int32(self.epi_units_per_row)
+                    col_u = u - row * Int32(self.epi_units_per_row)
+                    global_row = pass_row_start + row
+                    if cutlass.const_expr(
+                        self.m % self.tile_m == 0
+                    ) or global_row < Int32(self.m):
+                        col_sw = col_u ^ (row & Int32(self.epi_swz_mask))
+                        s_addr = smem_base + (
+                            row * Int32(self.epi_units_per_row) + col_sw
+                        ) * Int32(16)
+                        v0, v1, v2, v3 = ld_shared_v4_u32(s_addr)
+                        off = (
+                            c_group
+                            + Int64(global_row) * c_stride_m
+                            + Int64(col_base + col_u * Int32(8))
+                        )
+                        if is_aligned16:
+                            st_global_cs_v4_u32(
+                                get_ptr_as_int64(c_flat, off), v0, v1, v2, v3
+                            )
+                        else:
+                            st_global_u32(get_ptr_as_int64(c_flat, off), v0)
+                            st_global_u32(get_ptr_as_int64(c_flat, off + Int64(2)), v1)
+                            st_global_u32(get_ptr_as_int64(c_flat, off + Int64(4)), v2)
+                            st_global_u32(get_ptr_as_int64(c_flat, off + Int64(6)), v3)
+            if cutlass.const_expr(self.epi_passes > 1):
+                cute.arch.sync_threads()
+
+
 # ---------------------------------------------------------------------------
 # Host-side compile cache + launch.
 # ---------------------------------------------------------------------------
@@ -1353,14 +2213,14 @@ class _Mxfp8MlaQueryKernel(_Mxfp8Kernel):
 @dataclass(frozen=True)
 class _Mxfp8Launch:
     compiled: object
-    kernel: _Mxfp8Kernel
+    kernel: _Mxfp8Kernel | _Mxfp8PrefillKernel
 
 
 _LAUNCH_CACHE: dict[tuple[object, ...], _Mxfp8Launch] = {}
 _MLA_QUERY_LAUNCH_CACHE: dict[tuple[object, ...], _Mxfp8Launch] = {}
 register_program_cache(_LAUNCH_CACHE)
 register_program_cache(_MLA_QUERY_LAUNCH_CACHE)
-_QUALIFIED_BATCHES = frozenset((8, 16, 32))
+_QUALIFIED_BATCHES = frozenset((8, 16, 32, 64))
 _QUALIFIED_GEOMETRIES = {
     _BMajor.N: frozenset(((192, 512), (256, 512))),
     _BMajor.K: frozenset(((512, 256),)),
@@ -1369,6 +2229,51 @@ _QUALIFIED_GEOMETRIES = {
 
 def _tile_m_for_m(m: int) -> int:
     return 16 if int(m) <= 16 else 32
+
+
+@lru_cache(maxsize=1)
+def _supports_ptx92_e4m3_to_bf16() -> bool:
+    """Return True when the active CUDA/PTX toolchain supports PTX 9.2 (CUDA >= 13.2)
+    ``cvt.rn.bf16x2.e4m3x2`` on SM120a."""
+    try:
+        from cuda.bindings import nvrtc
+
+        status, major, minor = nvrtc.nvrtcVersion()
+        if int(status) == 0:
+            return (int(major), int(minor)) >= (13, 2)
+    except Exception:
+        pass
+    cuda_ver = getattr(torch.version, "cuda", None) or ""
+    parts = cuda_ver.split(".")
+    try:
+        if len(parts) >= 2:
+            return (int(parts[0]), int(parts[1])) >= (13, 2)
+    except ValueError:
+        pass
+    return False
+
+
+def _prefill_tile_config(
+    *, b_major: _BMajor, groups: int, m: int, n: int, k: int
+) -> Optional[tuple[int, int, int, int, int]]:
+    """Return (tile_m, tile_n, tile_k, stages, m_warps) for prefill M >= 64."""
+    del k
+    m_i = int(m)
+    if m_i < _PREFILL_MIN_M or not _supports_ptx92_e4m3_to_bf16():
+        return None
+    groups_i = int(groups)
+    n_i = int(n)
+    m_tiles_128 = (m_i + 127) // 128
+    if (
+        b_major is _BMajor.K
+        and m_i >= 128
+        and n_i % 256 == 0
+        and groups_i * (n_i // 256) * m_tiles_128 >= 256
+    ):
+        return (128, 256, _TILE_K, 2, 2)
+    if m_i >= 128 and groups_i * (n_i // 128) * m_tiles_128 >= 256:
+        return (128, 128, _TILE_K, 2, 2)
+    return (64, 128, _TILE_K, 2, 1)
 
 
 def _compile(
@@ -1381,16 +2286,29 @@ def _compile(
     device: torch.device,
 ) -> _Mxfp8Launch:
     device_index = int(device.index if device.index is not None else 0)
-    tile_m = _tile_m_for_m(m)
+    prefill_cfg = _prefill_tile_config(b_major=b_major, groups=groups, m=m, n=n, k=k)
+    if prefill_cfg is not None:
+        tile_m, tile_n, tile_k, stages, m_warps = prefill_cfg
+        cta_threads = 32 * m_warps * (tile_n // 32)
+        variant = "prefill"
+    else:
+        tile_m = _tile_m_for_m(m)
+        tile_n = _TILE_N
+        tile_k = _TILE_K
+        stages = _STAGES
+        m_warps = 1
+        cta_threads = _CTA_THREADS
+        variant = "tiny"
     cache_key = (
         _KERNEL_ID,
+        variant,
         int(b_major),
         int(groups),
         int(m),
         int(n),
         int(k),
         device_index,
-        (tile_m, _TILE_N, _TILE_K, _STAGES, _CTA_THREADS),
+        (tile_m, tile_n, tile_k, stages, m_warps, cta_threads),
     )
     cached = _LAUNCH_CACHE.get(cache_key)
     if cached is not None:
@@ -1404,16 +2322,30 @@ def _compile(
             "before capture."
         )
 
-    kernel = _Mxfp8Kernel(
-        b_major=b_major,
-        groups=groups,
-        m=m,
-        n=n,
-        k=k,
-        tile_n=_TILE_N,
-        tile_k=_TILE_K,
-        stages=_STAGES,
-    )
+    if prefill_cfg is not None:
+        kernel: _Mxfp8Kernel | _Mxfp8PrefillKernel = _Mxfp8PrefillKernel(
+            b_major=b_major,
+            groups=groups,
+            m=m,
+            n=n,
+            k=k,
+            tile_m=tile_m,
+            tile_n=tile_n,
+            tile_k=tile_k,
+            stages=stages,
+            m_warps=m_warps,
+        )
+    else:
+        kernel = _Mxfp8Kernel(
+            b_major=b_major,
+            groups=groups,
+            m=m,
+            n=n,
+            k=k,
+            tile_n=tile_n,
+            tile_k=tile_k,
+            stages=stages,
+        )
 
     def dummy(dt, align=16):
         return make_ptr(dt, 16, cute.AddressSpace.gmem, assumed_align=align)
@@ -1441,6 +2373,7 @@ def _compile(
         compile_spec=KernelCompileSpec.from_facts(
             _KERNEL_ID,
             _KERNEL_VERSION,
+            ("variant", variant),
             ("a_dtype", "bfloat16"),
             ("b_dtype", "float8_e4m3fn"),
             ("sf_dtype", "float8_e8m0fnu"),
@@ -1453,10 +2386,11 @@ def _compile(
             ("n", int(n)),
             ("k", int(k)),
             ("tile_m", int(tile_m)),
-            ("tile_n", int(_TILE_N)),
-            ("tile_k", int(_TILE_K)),
-            ("stages", int(_STAGES)),
-            ("cta_threads", int(_CTA_THREADS)),
+            ("tile_n", int(tile_n)),
+            ("tile_k", int(tile_k)),
+            ("stages", int(stages)),
+            ("m_warps", int(m_warps)),
+            ("cta_threads", int(cta_threads)),
             ("grid_x", int(kernel.grid_x)),
         ),
     )
@@ -1756,8 +2690,9 @@ def _validate_launch(
     if any(tensor.device != a.device for tensor in tensors[1:]):
         raise ValueError("BMM operands must be on the same CUDA device")
     if not _geometry_is_qualified(b_major=major, groups=groups, m=m, n=n, k=k):
+        qualified_batches = ",".join(str(b) for b in sorted(_QUALIFIED_BATCHES))
         raise NotImplementedError(
-            "the BMM MXFP8 specialization requires B in {8,16,32}, "
+            f"the BMM MXFP8 specialization requires B in {{{qualified_batches}}}, "
             "b_major='n' [K,N]=[192,512] or [256,512], or b_major='k' "
             "[N,K]=[256,512], with 1<=M<=4096; "
             f"got b_major={major.name.lower()!r}, B={groups}, M={m}, "

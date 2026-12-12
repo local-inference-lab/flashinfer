@@ -336,9 +336,13 @@ def default_config(query, device):
                 )
             ):
                 order = (
-                    (4, 2, 1)
-                    if query.in_features >= 2048
-                    else ((2, 1) if query.in_features >= 1024 else (1,))
+                    (1,)
+                    if n_blocks >= 96
+                    else (
+                        (4, 2, 1)
+                        if query.in_features >= 2048
+                        else ((2, 1) if query.in_features >= 1024 else (1,))
+                    )
                 )
                 return GemvConfig(
                     backend="tc", split_k=_preferred_split(tc_splits, *order)
@@ -705,7 +709,7 @@ TUNING = TuningContract(
             when=FrozenMapping({"backend": "prefill"}),
         ),
     ),
-    candidate_contract_version=34,
+    candidate_contract_version=35,
     parameters=_parameters,
     materialize=lambda query, device, choice: GemvConfig(**dict(choice)),
 )

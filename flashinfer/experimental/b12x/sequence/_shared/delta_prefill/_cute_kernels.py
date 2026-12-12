@@ -573,6 +573,7 @@ class _PrepareKernel:
         a_log_type: type[cutlass.Numeric],
         dt_bias_type: type[cutlass.Numeric],
         ring_qkv: bool = False,
+        linear_workspace: bool = False,
     ) -> None:
         self.ring_qkv = bool(ring_qkv)
         self.heads = int(heads)
@@ -580,9 +581,14 @@ class _PrepareKernel:
         self.is_gdn = bool(is_gdn)
         self.tiles_capacity = int(tiles_capacity)
         self.window_tiles = int(window_tiles)
+        if not 1 <= self.window_tiles <= 65535:
+            raise ValueError(
+                f"delta prefill prepare grid.y requires 1 <= window_tiles <= 65535, got {self.window_tiles}"
+            )
         self.qk_l2norm = bool(qk_l2norm)
         self.a_log_type = a_log_type
         self.dt_bias_type = dt_bias_type
+        self.linear_workspace = bool(linear_workspace)
 
     @cute.jit
     def __call__(
@@ -633,7 +639,7 @@ class _PrepareKernel:
             eps,
             window,
         ).launch(
-            grid=(self.window_tiles, self.heads, 1),
+            grid=(self.heads, self.window_tiles, 1),
             block=(_PREPARE_THREADS, 1, 1),
             stream=stream,
         )
@@ -663,7 +669,7 @@ class _PrepareKernel:
         eps: Float32,
         window: Int32,
     ):
-        local_tile, head, _ = cute.arch.block_idx()
+        head, local_tile, _ = cute.arch.block_idx()
         thread, _, _ = cute.arch.thread_idx()
         local_tile = Int32(local_tile)
         tile = window * Int32(self.window_tiles) + local_tile
@@ -718,7 +724,7 @@ class _PrepareKernel:
             s_squares = allocator.allocate_tensor(
                 element_type=Float32,
                 layout=cute.make_layout((4 * _CHUNK * _CHUNK,), stride=(1,)),
-                byte_alignment=16,
+                byte_alignment=128,
             )
             square_layout = cute.make_layout((_CHUNK * _CHUNK,), stride=(1,))
             squares = s_squares.iterator
@@ -726,6 +732,8 @@ class _PrepareKernel:
             s_p2 = cute.make_tensor(squares + _CHUNK * _CHUNK, square_layout)
             s_inv = cute.make_tensor(squares + 2 * _CHUNK * _CHUNK, square_layout)
             s_inv2 = cute.make_tensor(squares + 3 * _CHUNK * _CHUNK, square_layout)
+            s_kr = cute.recast_tensor(s_squares, BFloat16)
+            kr_smem_addr = shared_ptr_to_u32(s_squares.iterator)
 
             start = cu_seqlens[seq].to(Int32) + local * Int32(_CHUNK)
             end = cu_seqlens[seq + Int32(1)].to(Int32)
@@ -735,7 +743,9 @@ class _PrepareKernel:
             )
 
             # Stage the raw rows: 16 rows x 16 chunks of 16 bytes per tensor,
-            # zero-filled past the sequence tail.
+            # zero-filled past the sequence tail. Q and K are XOR-swizzled on
+            # load so each thread updates s_raw[physical] in place without
+            # caching 16 rows of Q/K in registers.
             raw_addr = shared_ptr_to_u32(s_raw.iterator)
             for item in cutlass.range_constexpr(4 if self.is_gdn else 6):
                 chunk = column + Int32(item * _PREPARE_THREADS)
@@ -755,16 +765,14 @@ class _PrepareKernel:
                 if row >= rows:
                     src_bytes = Int32(0)
                 col_elements = (col_chunk * Int32(8)).to(Int64)
-                target_chunk = chunk
-                if cutlass.const_expr(self.is_gdn):
-                    target_chunk = (
-                        tensor_index * Int32(256)
-                        + row * Int32(16)
-                        + (col_chunk ^ (row & Int32(7)))
-                    )
+                swizzled_chunk = (
+                    tensor_index * Int32(256)
+                    + row * Int32(16)
+                    + (col_chunk ^ (row & Int32(7)))
+                )
                 if tensor_index == Int32(0):
                     _cp_async_16_zfill(
-                        raw_addr + target_chunk * Int32(16),
+                        raw_addr + swizzled_chunk * Int32(16),
                         _pointer_address(
                             q, token * q_stride + head_elements + col_elements
                         ),
@@ -772,7 +780,7 @@ class _PrepareKernel:
                     )
                 elif tensor_index == Int32(1):
                     _cp_async_16_zfill(
-                        raw_addr + target_chunk * Int32(16),
+                        raw_addr + swizzled_chunk * Int32(16),
                         _pointer_address(
                             k, token * k_stride + head_elements + col_elements
                         ),
@@ -820,13 +828,11 @@ class _PrepareKernel:
             q_sq = Float32(0.0)
             k_sq = Float32(0.0)
             for item in cutlass.range_constexpr(_HEAD_DIM // 8):
-                element = sum_row * Int32(_HEAD_DIM) + Int32(item * 8) + sum_part
-                if cutlass.const_expr(self.is_gdn):
-                    element = (
-                        sum_row * Int32(_HEAD_DIM)
-                        + (Int32(item) ^ (sum_row & Int32(7))) * Int32(8)
-                        + sum_part
-                    )
+                element = (
+                    sum_row * Int32(_HEAD_DIM)
+                    + (Int32(item) ^ (sum_row & Int32(7))) * Int32(8)
+                    + sum_part
+                )
                 q_value = Float32(s_raw[element])
                 k_value = Float32(s_raw[Int32(tile_elements) + element])
                 q_sq += q_value * q_value
@@ -834,13 +840,13 @@ class _PrepareKernel:
             q_sq = warp_reduce(q_sq, _add, 8)
             k_sq = warp_reduce(k_sq, _add, 8)
             if sum_part == Int32(0):
-                s_part[sum_row] = q_sq
-                s_part[Int32(_CHUNK) + sum_row] = k_sq
+                rinv_q, rinv_k = Float32(1.0), Float32(1.0)
+                if cutlass.const_expr(self.qk_l2norm):
+                    rinv_q = cute.math.rsqrt(q_sq + eps, fastmath=False)
+                    rinv_k = cute.math.rsqrt(k_sq + eps, fastmath=False)
+                s_part[sum_row] = rinv_q
+                s_part[Int32(_CHUNK) + sum_row] = rinv_k
                 if cutlass.const_expr(self.is_gdn):
-                    rinv_q, rinv_k = Float32(1.0), Float32(1.0)
-                    if cutlass.const_expr(self.qk_l2norm):
-                        rinv_q = cute.math.rsqrt(q_sq + eps, fastmath=False)
-                        rinv_k = cute.math.rsqrt(k_sq + eps, fastmath=False)
                     prefix, suffix = Float32(0.0), Float32(0.0)
                     for t in cutlass.range_constexpr(_CHUNK):
                         if Int32(t) <= sum_row:
@@ -857,26 +863,12 @@ class _PrepareKernel:
                         suffix
                     )
 
-            q_values = cute.make_rmem_tensor((_CHUNK,), Float32)
-            k_values = cute.make_rmem_tensor((_CHUNK,), Float32)
             if cutlass.const_expr(not self.is_gdn):
                 g_cum = cute.make_rmem_tensor((_CHUNK,), Float32)
                 running = Float32(0.0)
-            for t in cutlass.range_constexpr(_CHUNK):
-                q_value = Float32(0.0)
-                k_value = Float32(0.0)
-                g2 = Float32(0.0)
-                if Int32(t) < rows:
-                    raw_column = column
-                    if cutlass.const_expr(self.is_gdn):
-                        raw_column = ((column >> Int32(3)) ^ Int32(t & 7)) * Int32(
-                            8
-                        ) + (column & Int32(7))
-                    q_value = Float32(s_raw[Int32(t * _HEAD_DIM) + raw_column])
-                    k_value = Float32(
-                        s_raw[Int32(tile_elements + t * _HEAD_DIM) + raw_column]
-                    )
-                    if cutlass.const_expr(not self.is_gdn):
+                for t in cutlass.range_constexpr(_CHUNK):
+                    g2 = Float32(0.0)
+                    if Int32(t) < rows:
                         g_value = Float32(
                             s_raw[Int32(2 * tile_elements + t * _HEAD_DIM) + column]
                         )
@@ -885,9 +877,6 @@ class _PrepareKernel:
                             Float32(1.0) + _exp2_approx_ftz_f32(-z * Float32(_LOG2E))
                         )
                         g2 = gate_scale * sigmoid
-                q_values[t] = q_value
-                k_values[t] = k_value
-                if cutlass.const_expr(not self.is_gdn):
                     running += g2
                     g_cum[t] = running
             if column < Int32(_CHUNK):
@@ -901,7 +890,11 @@ class _PrepareKernel:
                 s_beta[column] = beta
             cute.arch.sync_threads()
 
-            ring_index = (window & Int32(1)) * Int32(self.window_tiles) + local_tile
+            ring_index = (
+                tile
+                if cutlass.const_expr(self.linear_workspace)
+                else (window & Int32(1)) * Int32(self.window_tiles) + local_tile
+            )
             record = ring_index.to(Int64) * Int64(self.heads) + head.to(Int64)
             rec_bf16 = record * Int64(REC.BYTES // 2)
             rec_f32 = record * Int64(REC.BYTES // 4)
@@ -926,25 +919,30 @@ class _PrepareKernel:
                     column
                 ]
             for t in cutlass.range_constexpr(_CHUNK):
+                physical = Int32(t * _HEAD_DIM) + (
+                    (((column >> Int32(3)) ^ Int32(t & 7)) << Int32(3))
+                    | (column & Int32(7))
+                )
+                q_raw = Float32(0.0)
+                k_raw = Float32(0.0)
+                if Int32(t) < rows:
+                    q_raw = Float32(s_raw[physical])
+                    k_raw = Float32(s_raw[Int32(tile_elements) + physical])
                 if cutlass.const_expr(self.is_gdn):
                     rinv_q = s_factors[Int32(t)]
                     rinv_k = s_factors[Int32(_CHUNK + t)]
                     lam = s_factors[Int32(2 * _CHUNK + t)]
                     lam_r = s_factors[Int32(3 * _CHUNK + t)]
                 else:
-                    rinv_q, rinv_k = Float32(1.0), Float32(1.0)
-                    if cutlass.const_expr(self.qk_l2norm):
-                        rinv_q = cute.math.rsqrt(s_part[Int32(t)] + eps, fastmath=False)
-                        rinv_k = cute.math.rsqrt(
-                            s_part[Int32(_CHUNK + t)] + eps, fastmath=False
-                        )
+                    rinv_q = s_part[Int32(t)]
+                    rinv_k = s_part[Int32(_CHUNK + t)]
                     lam = _exp2_approx_ftz_f32(g_cum[t])
                     lam_inv = _exp2_approx_ftz_f32(-g_cum[t])
                     lam_r = _exp2_approx_ftz_f32(last - g_cum[t])
-                    k_inv = BFloat16(k_values[t] * rinv_k * lam_inv)
-                q_tilde = BFloat16(q_values[t] * rinv_q * lam * scale)
-                k_tilde = BFloat16(k_values[t] * rinv_k * lam)
-                k_r = BFloat16(k_values[t] * rinv_k * lam_r)
+                    k_inv = BFloat16(k_raw * rinv_k * lam_inv)
+                q_tilde = BFloat16(q_raw * rinv_q * lam * scale)
+                k_tilde = BFloat16(k_raw * rinv_k * lam)
+                k_r = BFloat16(k_raw * rinv_k * lam_r)
                 summary_finite = (
                     summary_finite
                     & (Float32(k_tilde) > Float32(float("-inf")))
@@ -952,26 +950,53 @@ class _PrepareKernel:
                     & (Float32(k_r) > Float32(float("-inf")))
                     & (Float32(k_r) < Float32(float("inf")))
                 )
-                physical = Int32(t * _HEAD_DIM) + (
-                    (((column >> Int32(3)) ^ Int32(t & 7)) << Int32(3))
-                    | (column & Int32(7))
-                )
                 if cutlass.const_expr(self.is_gdn):
-                    s_raw[physical] = BFloat16(q_values[t] * rinv_q)
-                    s_raw[Int32(tile_elements) + physical] = BFloat16(
-                        k_values[t] * rinv_k
-                    )
+                    s_raw[physical] = BFloat16(q_raw * rinv_q)
+                    s_raw[Int32(tile_elements) + physical] = BFloat16(k_raw * rinv_k)
+                    ws_bf16[q_base + physical.to(Int64)] = q_tilde
+                    ws_bf16[k_base + physical.to(Int64)] = k_tilde
+                    ws_bf16[kr_base + physical.to(Int64)] = k_r
                 else:
                     s_raw[physical] = q_tilde
                     s_raw[Int32(tile_elements) + physical] = k_tilde
-                if cutlass.const_expr(not self.is_gdn):
                     s_raw[
                         Int32(2 * tile_elements) + column * Int32(_CHUNK) + Int32(t)
                     ] = k_inv
-                ws_bf16[q_base + physical.to(Int64)] = q_tilde
-                ws_bf16[k_base + physical.to(Int64)] = k_tilde
-                ws_bf16[kr_base + physical.to(Int64)] = k_r
+                    s_kr[physical] = k_r
             cute.arch.sync_threads()
+            if cutlass.const_expr(not self.is_gdn):
+                # Coalesced 128-bit stores for the three swizzled [16 x 128] bf16 tiles.
+                for entry in cutlass.range_constexpr(2):
+                    chunk = column + Int32(entry * _PREPARE_THREADS)
+                    byte_off = chunk * Int32(16)
+                    elem_off = (chunk * Int32(8)).to(Int64)
+                    c0, c1, c2, c3 = ld_shared_v4_u32(raw_addr + byte_off)
+                    st_global_v4_u32(
+                        _pointer_address(ws_bf16, q_base + elem_off),
+                        c0,
+                        c1,
+                        c2,
+                        c3,
+                    )
+                    c0, c1, c2, c3 = ld_shared_v4_u32(
+                        raw_addr + Int32(tile_elements * 2) + byte_off
+                    )
+                    st_global_v4_u32(
+                        _pointer_address(ws_bf16, k_base + elem_off),
+                        c0,
+                        c1,
+                        c2,
+                        c3,
+                    )
+                    c0, c1, c2, c3 = ld_shared_v4_u32(kr_smem_addr + byte_off)
+                    st_global_v4_u32(
+                        _pointer_address(ws_bf16, kr_base + elem_off),
+                        c0,
+                        c1,
+                        c2,
+                        c3,
+                    )
+                cute.arch.sync_threads()
 
             # L = beta_i <k~_i, k_inv_j> (j < i) on warp 0 and Mqk = <q~_i, k_inv_j>
             # (j <= i) on warp 1, each one m16n16k128 tensor-core product.
@@ -1079,7 +1104,13 @@ class _PrepareKernel:
             cute.arch.sync_threads()
 
             # Neumann series: INV = (I - L)(I + L^2)(I + L^4)(I + L^8).
-            for _step in cutlass.range_constexpr(3):
+            # Ping-pong (s_p, s_inv) <-> (s_p2, s_inv2) to avoid copy loops and
+            # save three CTA barriers while keeping inner products fully unrolled.
+            for step in cutlass.range_constexpr(3):
+                p_src = s_p if (step % 2 == 0) else s_p2
+                p_dst = s_p2 if (step % 2 == 0) else s_p
+                inv_src = s_inv if (step % 2 == 0) else s_inv2
+                inv_dst = s_inv2 if (step % 2 == 0) else s_inv
                 for entry in cutlass.range_constexpr(2):
                     index = column + Int32(entry * _PREPARE_THREADS)
                     row = index // Int32(_CHUNK)
@@ -1087,31 +1118,26 @@ class _PrepareKernel:
                     acc = Float32(0.0)
                     for j in cutlass.range_constexpr(_CHUNK):
                         acc += (
-                            s_p[row * Int32(_CHUNK) + Int32(j)]
-                            * s_p[Int32(j * _CHUNK) + col]
+                            p_src[row * Int32(_CHUNK) + Int32(j)]
+                            * p_src[Int32(j * _CHUNK) + col]
                         )
-                    s_p2[index] = acc
+                    p_dst[index] = acc
                 cute.arch.sync_threads()
                 for entry in cutlass.range_constexpr(2):
                     index = column + Int32(entry * _PREPARE_THREADS)
                     row = index // Int32(_CHUNK)
                     col = index % Int32(_CHUNK)
-                    acc = s_inv[index]
+                    acc = inv_src[index]
                     for j in cutlass.range_constexpr(_CHUNK):
                         acc += (
-                            s_inv[row * Int32(_CHUNK) + Int32(j)]
-                            * s_p2[Int32(j * _CHUNK) + col]
+                            inv_src[row * Int32(_CHUNK) + Int32(j)]
+                            * p_dst[Int32(j * _CHUNK) + col]
                         )
-                    s_inv2[index] = acc
-                cute.arch.sync_threads()
-                for entry in cutlass.range_constexpr(2):
-                    index = column + Int32(entry * _PREPARE_THREADS)
-                    s_p[index] = s_p2[index]
-                    s_inv[index] = s_inv2[index]
+                    inv_dst[index] = acc
                 cute.arch.sync_threads()
             for entry in cutlass.range_constexpr(2):
                 index = column + Int32(entry * _PREPARE_THREADS)
-                inverse = BFloat16(s_inv[index])
+                inverse = BFloat16(s_inv2[index])
                 ws_bf16[rec_bf16 + Int64(REC.INV // 2) + index.to(Int64)] = inverse
                 summary_finite = (
                     summary_finite
@@ -1131,7 +1157,12 @@ class _PrepareKernel:
                     all_finite *= s_finite[Int32(w)]
                 ws_f32[rec_f32 + Int64(REC.SUMMARY_FINITE // 4)] = all_finite
                 cute.arch.fence_acq_rel_gpu()
-                _st_release_gpu_i32(_pointer_address(ready, record), window + Int32(1))
+                ready_value = (
+                    Int32(1)
+                    if cutlass.const_expr(self.linear_workspace)
+                    else window + Int32(1)
+                )
+                _st_release_gpu_i32(_pointer_address(ready, record), ready_value)
 
 
 class _RecurrenceKernel:
@@ -1181,6 +1212,7 @@ class _RecurrenceKernel:
         is_gdn: bool = False,
         ring_qkv: bool = False,
         ring_out: bool = False,
+        linear_workspace: bool = False,
     ) -> None:
         self.ring_qkv = bool(ring_qkv)
         self.ring_out = bool(ring_out)
@@ -1213,6 +1245,7 @@ class _RecurrenceKernel:
         self.v_chunks_per_row = self.v_split // 8
         self.summary_mode = int(summary_mode)
         self.is_gdn = bool(is_gdn)
+        self.linear_workspace = bool(linear_workspace)
         self.record_skip = REC.K_TILDE if summary_mode in (1, 2, 3) else 0
         self.min_blocks = (
             3
@@ -1618,8 +1651,14 @@ class _RecurrenceKernel:
         head_elements = head.to(Int64) * Int64(_HEAD_DIM)
         split_elements = (split * Int32(vd)).to(Int64)
         v_chunks = self.v_chunks_per_row
-        ring_base = (window & Int32(1)) * Int32(self.window_tiles) - window_begin + rank
-        expected_flag = window + Int32(1)
+        ring_base = (
+            rank
+            if cutlass.const_expr(self.linear_workspace)
+            else (window & Int32(1)) * Int32(self.window_tiles) - window_begin + rank
+        )
+        expected_flag = (
+            Int32(1) if cutlass.const_expr(self.linear_workspace) else window + Int32(1)
+        )
         head_base = head.to(Int64) * Int64(_HEAD_DIM * _HEAD_DIM)
 
         if is_producer:
@@ -2314,7 +2353,8 @@ class _RecurrenceKernel:
                                 if lane == Int32(0):
                                     atomic_add_shared_i32(finished_addr, Int32(1))
                                 zero_announced = cutlass.Boolean(True)
-                        # Every read of this stage is done: release it to the producer.
+                        # Every read of this stage is done: fence generic SMEM reads
+                        # against async cp.async.bulk refills before releasing to the producer.
                         cute.arch.fence_view_async_shared()
                         cute.arch.sync_warp()
                         if lane == Int32(0):
@@ -2421,6 +2461,8 @@ def _recurrence_key(binding: Binding) -> tuple[object, ...]:
     )
     if caps.is_gdn:
         key = (*key, "scalar_gate")
+    if getattr(plan, "linear_workspace", False):
+        key = (*key, "linear_workspace")
     return (
         (*key, "max_sequence_tiles", plan.max_sequence_tiles)
         if plan.max_sequence_tiles
@@ -2438,10 +2480,11 @@ def _compile_recurrence(
     plan, caps = binding._state, binding._state.caps
     if ring_qkv and not caps.is_gdn:
         raise ValueError("ring_qkv is only supported for GDN prefill")
+    linear_workspace = bool(getattr(plan, "linear_workspace", False))
     if summary_mode not in (0, 1, 2, 3, 4, 5):
         raise ValueError("unsupported GDN parallel recurrence mode")
     if summary_mode and (
-        plan.max_windows != 1
+        (plan.max_windows != 1 and not (summary_mode == 4 and linear_workspace))
         or caps.null_state_index != 0
         or plan.max_sequence_tiles <= 0
         or plan.recurrence_rows != caps.max_seqs
@@ -2480,6 +2523,7 @@ def _compile_recurrence(
         is_gdn=caps.is_gdn,
         ring_qkv=ring_qkv,
         ring_out=ring_out,
+        linear_workspace=linear_workspace,
     )
     raise_if_kernel_resolution_frozen("cute.compile", target=kernel, cache_key=key)
     raw = b12x_compile(
@@ -2505,7 +2549,7 @@ def _compile_recurrence(
         Int32(0),
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
-            "sequence.delta_prefill.recurrence", 3, key[:1] + key[2:]
+            "sequence.delta_prefill.recurrence", 4, key[:1] + key[2:]
         ),
     )
 
@@ -2588,6 +2632,8 @@ def _prologue_key(binding: Binding) -> tuple[object, ...]:
         binding._state.max_windows,
         2 * binding._state.window_tiles * caps.heads,
     )
+    if getattr(binding._state, "linear_workspace", False):
+        key = (*key, "linear_workspace")
     return (
         key
         if binding._state.workspace_windows == 2
@@ -2603,14 +2649,17 @@ def _compile_prologue(
     if cached is not None:
         return key, cached
     caps = binding._state.caps
+    flag_count = (
+        caps.tiles_capacity * caps.heads
+        if getattr(binding._state, "linear_workspace", False)
+        else binding._state.workspace_windows * binding._state.window_tiles * caps.heads
+    )
     kernel = _PrologueKernel(
         max_seqs=caps.max_seqs,
         tiles_capacity=caps.tiles_capacity,
         window_tiles=binding._state.window_tiles,
         max_windows=binding._state.max_windows,
-        flag_count=binding._state.workspace_windows
-        * binding._state.window_tiles
-        * caps.heads,
+        flag_count=flag_count,
     )
     raise_if_kernel_resolution_frozen("cute.compile", target=kernel, cache_key=key)
     raw = b12x_compile(
@@ -2627,7 +2676,7 @@ def _compile_prologue(
         Int32(1),
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
-            "sequence.delta_prefill.prologue", 4, key[:1] + key[2:]
+            "sequence.delta_prefill.prologue", 5, key[:1] + key[2:]
         ),
     )
 
@@ -2655,7 +2704,7 @@ def _compile_prologue(
 
 def _prepare_key(binding: Binding) -> tuple[object, ...]:
     caps = binding._state.caps
-    return (
+    key = (
         "prepare",
         binding.output.device.index,
         caps.is_gdn,
@@ -2666,6 +2715,11 @@ def _prepare_key(binding: Binding) -> tuple[object, ...]:
         caps.qk_l2norm,
         binding.A_log.dtype,
         binding.dt_bias.dtype,
+    )
+    return (
+        (*key, "linear_workspace")
+        if getattr(binding._state, "linear_workspace", False)
+        else key
     )
 
 
@@ -2692,6 +2746,7 @@ def _compile_prepare(
         a_log_type=a_log_type,
         dt_bias_type=dt_bias_type,
         ring_qkv=ring_qkv,
+        linear_workspace=bool(getattr(binding._state, "linear_workspace", False)),
     )
     raise_if_kernel_resolution_frozen("cute.compile", target=kernel, cache_key=key)
     raw = b12x_compile(
@@ -2719,7 +2774,7 @@ def _compile_prepare(
         Int32(0),
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
-            "sequence.delta_prefill.prepare", 2, key[:1] + key[2:]
+            "sequence.delta_prefill.prepare", 3, key[:1] + key[2:]
         ),
     )
 

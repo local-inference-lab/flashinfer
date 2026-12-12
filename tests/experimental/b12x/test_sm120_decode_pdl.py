@@ -362,7 +362,7 @@ def test_preparation_program_cache_isolates_pdl_env_toggles(
                     assert entry_global_on is entry_on
                     assert len(calls) == 2
 
-    # compile_fused_moe combines opt-in B12X_W4A8_COMPACT_PDL (default=False)
+    # compile_fused_moe combines default-ON B12X_W4A8_COMPACT_PDL (default=True)
     # with default-ON SM120 consumer PDL (default=True).
     moe_calls: list[object] = []
     moe_args = ({"q": 1}, {"c": 1}, {"w": 1}, (1, 1), 0)
@@ -370,31 +370,31 @@ def test_preparation_program_cache_isolates_pdl_env_toggles(
         mp.setattr(
             compile_fused_moe,
             "_function",
-            lambda *_a: (moe_calls.append(object()) or moe_calls[-1]),
+            lambda *_a: moe_calls.append(object()) or moe_calls[-1],
         )
         with PreparationProgramCache().activate():
             entry_default = compile_fused_moe(*moe_args)
             assert compile_fused_moe(*moe_args) is entry_default
-            mp.setenv("B12X_W4A8_COMPACT_PDL", "0")
+            mp.setenv("B12X_W4A8_COMPACT_PDL", "1")
             assert compile_fused_moe(*moe_args) is entry_default
             assert len(moe_calls) == 1
 
-            mp.setenv("B12X_W4A8_COMPACT_PDL", "1")
-            entry_compact_on = compile_fused_moe(*moe_args)
-            assert entry_compact_on is not entry_default
-            assert compile_fused_moe(*moe_args) is entry_compact_on
+            mp.setenv("B12X_W4A8_COMPACT_PDL", "0")
+            entry_compact_off = compile_fused_moe(*moe_args)
+            assert entry_compact_off is not entry_default
+            assert compile_fused_moe(*moe_args) is entry_compact_off
             assert len(moe_calls) == 2
 
             mp.delenv("B12X_W4A8_COMPACT_PDL", raising=False)
             mp.setenv("B12X_SM120_CONSUMER_PDL", "0")
             entry_global_off = compile_fused_moe(*moe_args)
             assert entry_global_off is not entry_default
-            assert entry_global_off is not entry_compact_on
+            assert entry_global_off is not entry_compact_off
             assert compile_fused_moe(*moe_args) is entry_global_off
             assert len(moe_calls) == 3
 
             mp.setenv("B12X_SM120_CONSUMER_PDL", "1")
-            assert compile_fused_moe(*moe_args) is entry_compact_on
+            assert compile_fused_moe(*moe_args) is entry_default
             mp.delenv("B12X_SM120_CONSUMER_PDL", raising=False)
             assert compile_fused_moe(*moe_args) is entry_default
             assert len(moe_calls) == 3
@@ -409,7 +409,7 @@ def test_preparation_program_cache_isolates_pdl_env_toggles(
         mp.setattr(
             compile_dynamic_route_plan,
             "_function",
-            lambda *_a: (route_calls.append(object()) or route_calls[-1]),
+            lambda *_a: route_calls.append(object()) or route_calls[-1],
         )
         with PreparationProgramCache().activate():
             entry_default = compile_dynamic_route_plan(*route_args)

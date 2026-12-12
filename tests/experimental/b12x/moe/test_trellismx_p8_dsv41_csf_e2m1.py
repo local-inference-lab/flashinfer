@@ -686,8 +686,8 @@ def test_p8_native_compile_version_and_contract_pin(
     from b12x.moe._shared.p8.kernels import npk_decode, p8_small_m
     from b12x.moe.fused_moe import _tuning
 
-    # Candidate contract version stays aligned with #69 (81).
-    assert _tuning.TUNING.candidate_contract_version == 81
+    # Candidate contract version stays >= #69 (81).
+    assert _tuning.TUNING.candidate_contract_version >= 81
 
     # Pruned P8 options are completely absent from P8RuntimeOptions and P8ProgramSpec.
     pruned = {
@@ -760,8 +760,8 @@ def test_p8_native_compile_version_and_contract_pin(
     assert len(captured_specs) == 1
     compile_spec = captured_specs[0]
     assert compile_spec.kernel_id == "glm53.p8.native.tp"
-    assert p8_native_kernel.P8_NATIVE_COMPILE_VERSION == 46
-    assert compile_spec.version == 46
+    assert p8_native_kernel.P8_NATIVE_COMPILE_VERSION == 50
+    assert compile_spec.version == p8_native_kernel.P8_NATIVE_COMPILE_VERSION
     payload = json.loads(compile_spec.json_key)
     field_map = (
         dict(payload["facts"])

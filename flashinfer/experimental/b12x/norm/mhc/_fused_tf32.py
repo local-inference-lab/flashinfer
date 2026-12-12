@@ -46,6 +46,7 @@ from b12x._lib.intrinsics.memory import (
 from b12x._lib.intrinsics.mma import tf32_mma_m16n8k8_f32
 from b12x._lib.intrinsics.packed import f32_to_raw_bits, f32_to_tf32_bits
 from b12x._lib.utils.device import current_cuda_stream
+from b12x._lib.utils.pdl import sm120_consumer_pdl_enabled
 from ._kernels import (
     _compile_mhc_entry,
     _contract_four,
@@ -59,8 +60,16 @@ from ._kernels import (
 )
 
 
-_FUSED_PDL = True
 _MHC_L2_SIZE_BYTES = 96 << 20
+
+
+def _fused_pdl_enabled(device) -> bool:
+    """Return True when SM120+ consumer/producer PDL is enabled for fused TF32 mHC."""
+    return sm120_consumer_pdl_enabled(
+        device,
+        env_var="B12X_MHC_FUSED_PDL",
+        default=True,
+    )
 
 
 def mhc_fused_fast_mma_enabled() -> bool:
@@ -491,12 +500,14 @@ class _FusedPartial:
         res_cs_store=None,
         dbuf_b=None,
         safe_aligned_cs=None,
+        use_pdl=True,
     ):
         self.hidden = int(hidden)
         self.pre_only = bool(pre_only)
         self.tile_m = int(tile_m)
         self.lagged = bool(lagged)
         self.fuse_norm = bool(fuse_norm) and self.lagged
+        self.use_pdl = bool(use_pdl)
         total_steps = self.hidden // 32
         self.total_steps = total_steps
         self.splits = total_steps if k_splits is None else int(k_splits)
@@ -647,7 +658,7 @@ class _FusedPartial:
             grid=((tokens + self.tile_m - 1) // self.tile_m, self.splits, 1),
             block=(self.num_threads, 1, 1),
             stream=stream,
-            use_pdl=_FUSED_PDL,
+            use_pdl=self.use_pdl,
         )
 
     @cute.jit
@@ -2589,7 +2600,7 @@ class _FusedPartial:
         partials: cute.Tensor,
         tokens: Int32,
     ):
-        if const_expr(_FUSED_PDL):
+        if const_expr(self.use_pdl):
             cute.arch.griddepcontrol_wait()
         tile, split, _ = cute.arch.block_idx()
         tid, _, _ = cute.arch.thread_idx()
@@ -3737,7 +3748,7 @@ class _FusedPartial:
             if tile * self.tile_m + row1 < tokens:
                 partials[tile * self.tile_m + row1, split, n0 + 1] = total[2]
                 partials[tile * self.tile_m + row1, split, n0 + 2] = total[3]
-        if const_expr(_FUSED_PDL):
+        if const_expr(self.use_pdl):
             cute.arch.sync_threads()
             cute.arch.griddepcontrol_launch_dependents()
 
@@ -3754,11 +3765,13 @@ class _FusedFinalize:
         k_splits=None,
         lagged=True,
         num_warps=None,
+        use_pdl=True,
     ):
         self.hidden, self.rms_eps, self.hc_eps = hidden, rms_eps, hc_eps
         self.norm_eps, self.sinkhorn_iters = norm_eps, sinkhorn_iters
         self.fuse_norm = bool(fuse_norm)
         self.lagged = bool(lagged)
+        self.use_pdl = bool(use_pdl)
         total_steps = hidden // 32
         self.total_steps = total_steps
         self.splits = total_steps if k_splits is None else int(k_splits)
@@ -3804,7 +3817,7 @@ class _FusedFinalize:
             grid=(tokens, 1, 1),
             block=(self.num_warps * 32, 1, 1),
             stream=stream,
-            use_pdl=_FUSED_PDL,
+            use_pdl=self.use_pdl,
         )
 
     @cute.kernel
@@ -3820,7 +3833,7 @@ class _FusedFinalize:
         post: cute.Tensor,
         comb: cute.Tensor,
     ):
-        if const_expr(_FUSED_PDL):
+        if const_expr(self.use_pdl):
             cute.arch.griddepcontrol_wait()
         row, _, _ = cute.arch.block_idx()
         tid, _, _ = cute.arch.thread_idx()
@@ -4238,7 +4251,7 @@ class _FusedFinalize:
                             y_row_base + byte_off, outw[0], outw[1], outw[2], outw[3]
                         )
 
-        if const_expr(_FUSED_PDL):
+        if const_expr(self.use_pdl):
             cute.arch.sync_threads()
             cute.arch.griddepcontrol_launch_dependents()
 
@@ -4266,6 +4279,7 @@ class _FusedFinalizeMxfp8:
         min_amax=0.0,
         num_warps=None,
         packed_row_stride=0,
+        use_pdl=True,
     ):
         self.hidden = int(hidden)
         self.rms_eps = float(rms_eps)
@@ -4275,6 +4289,7 @@ class _FusedFinalizeMxfp8:
         self.write_bf16 = bool(write_bf16)
         self.min_amax = float(min_amax)
         self.packed_row_stride = int(packed_row_stride)
+        self.use_pdl = bool(use_pdl)
         if self.min_amax not in (0.0, 1e-4):
             raise ValueError(
                 f"fused finalize MXFP8 min_amax must be 0.0 or 1e-4, got {min_amax!r}"
@@ -4426,7 +4441,7 @@ class _FusedFinalizeMxfp8:
             grid=(tokens, 1, 1),
             block=(self.num_warps * 32, 1, 1),
             stream=stream,
-            use_pdl=_FUSED_PDL,
+            use_pdl=self.use_pdl,
         )
 
     @cute.kernel
@@ -4444,7 +4459,7 @@ class _FusedFinalizeMxfp8:
         fp8_values: cute.Tensor,
         fp8_scale_mma: cute.Tensor,
     ):
-        if const_expr(_FUSED_PDL):
+        if const_expr(self.use_pdl):
             cute.arch.griddepcontrol_wait()
         row, _, _ = cute.arch.block_idx()
         tid, _, _ = cute.arch.thread_idx()
@@ -4710,7 +4725,7 @@ class _FusedFinalizeMxfp8:
                         scale_mma_row_base,
                     )
 
-        if const_expr(_FUSED_PDL):
+        if const_expr(self.use_pdl):
             cute.arch.sync_threads()
             cute.arch.griddepcontrol_launch_dependents()
 
@@ -4728,6 +4743,7 @@ def _partial(
     res_cs_store=None,
     dbuf_b=None,
     safe_aligned_cs=None,
+    use_pdl=True,
 ):
     return _FusedPartial(
         hidden,
@@ -4741,6 +4757,7 @@ def _partial(
         res_cs_store=res_cs_store,
         dbuf_b=dbuf_b,
         safe_aligned_cs=safe_aligned_cs,
+        use_pdl=use_pdl,
     )
 
 
@@ -4755,6 +4772,7 @@ def _finalize(
     k_splits,
     lagged,
     num_warps=None,
+    use_pdl=True,
 ):
     return _FusedFinalize(
         hidden,
@@ -4766,6 +4784,7 @@ def _finalize(
         k_splits=k_splits,
         lagged=lagged,
         num_warps=num_warps,
+        use_pdl=use_pdl,
     )
 
 
@@ -4781,6 +4800,7 @@ def _finalize_mxfp8(
     min_amax,
     num_warps=None,
     packed_row_stride=0,
+    use_pdl=True,
 ):
     return _FusedFinalizeMxfp8(
         hidden,
@@ -4793,6 +4813,7 @@ def _finalize_mxfp8(
         min_amax=min_amax,
         num_warps=num_warps,
         packed_row_stride=packed_row_stride,
+        use_pdl=use_pdl,
     )
 
 
@@ -4840,7 +4861,7 @@ def _launch(kernel, family, operands, *, _prepared, constants):
     ) + tuple(constants)
     return _compile_mhc_entry(
         kernel,
-        compile_spec=KernelCompileSpec.from_key(family, 21, key),
+        compile_spec=KernelCompileSpec.from_key(family, 22, key),
         compile_args=args,
         runtime_args=args,
     )
@@ -4869,6 +4890,7 @@ def partial(
     res_cs_store=None,
     dbuf_b=None,
     safe_aligned_cs=None,
+    use_pdl=None,
     _prepared=None,
 ):
     total_steps = residual.shape[-1] // 32
@@ -4882,6 +4904,11 @@ def partial(
         eff_res_cs_store = bool(res_cs_store)
     eff_dbuf_b = True if dbuf_b is None else bool(dbuf_b)
     eff_safe_aligned_cs = True if safe_aligned_cs is None else bool(safe_aligned_cs)
+    resolved_pdl = (
+        False
+        if (_prepared is not None and use_pdl is None)
+        else (_fused_pdl_enabled(residual.device) if use_pdl is None else bool(use_pdl))
+    )
     # Unused tensors in pre_only or non-lagged modes are bound to valid
     # same-dtype placeholders and guarded by const_expr so they are never read.
     dummy_mix = (
@@ -4906,7 +4933,7 @@ def partial(
         ("fuse_norm", fuse_norm),
         ("lagged", lagged),
         ("lagged_bfly32_v3", int(bool(lagged))),
-        ("pdl", int(_FUSED_PDL)),
+        ("pdl", int(resolved_pdl)),
     )
     kernel = _partial(
         residual.shape[-1],
@@ -4920,6 +4947,7 @@ def partial(
         res_cs_store=eff_res_cs_store,
         dbuf_b=eff_dbuf_b,
         safe_aligned_cs=eff_safe_aligned_cs,
+        use_pdl=resolved_pdl,
     )
     legacy_g_steps = (
         4
@@ -4969,9 +4997,15 @@ def finalize(
     fuse_norm=True,
     lagged=True,
     num_warps=None,
+    use_pdl=None,
     _prepared=None,
 ):
     resolved_splits = residual.shape[-1] // 32 if k_splits is None else int(k_splits)
+    resolved_pdl = (
+        False
+        if (_prepared is not None and use_pdl is None)
+        else (_fused_pdl_enabled(residual.device) if use_pdl is None else bool(use_pdl))
+    )
     operands = dict(
         residual=residual,
         partials=partials,
@@ -4992,7 +5026,7 @@ def finalize(
         ("fuse_norm", fuse_norm),
         ("lagged", lagged),
         ("lagged_bfly32_v3", int(bool(lagged))),
-        ("pdl", int(_FUSED_PDL)),
+        ("pdl", int(resolved_pdl)),
     )
     kernel = _finalize(
         residual.shape[-1],
@@ -5004,6 +5038,7 @@ def finalize(
         resolved_splits,
         lagged,
         num_warps=num_warps,
+        use_pdl=resolved_pdl,
     )
     if num_warps is not None or kernel.num_warps != 16:
         constants = constants + (("num_warps", int(kernel.num_warps)),)
@@ -5034,6 +5069,7 @@ def _finalize_mxfp8_registry_key(
     min_amax: float,
     num_warps: int | None = None,
     packed_row_stride: int = 0,
+    use_pdl: bool | None = None,
 ):
     resolved_splits = int(k_splits)
     total_steps = int(hidden) // 32
@@ -5041,6 +5077,11 @@ def _finalize_mxfp8_registry_key(
         int(num_warps)
         if num_warps is not None
         else (6 if (resolved_splits < total_steps and int(hidden) % 1280 == 0) else 16)
+    )
+    resolved_pdl = (
+        _fused_pdl_enabled(torch.device("cuda", int(ordinal)))
+        if use_pdl is None
+        else bool(use_pdl)
     )
     base = (
         int(ordinal),
@@ -5054,7 +5095,7 @@ def _finalize_mxfp8_registry_key(
         bool(write_bf16),
         float(min_amax),
         int(resolved_warps),
-        int(_FUSED_PDL),
+        int(resolved_pdl),
     )
     stride_i = int(packed_row_stride)
     return base if stride_i == 0 else base + (stride_i,)
@@ -5074,6 +5115,7 @@ def lookup_prepared_finalize_mxfp8(
     min_amax: float,
     num_warps: int | None = None,
     packed_row_stride: int = 0,
+    use_pdl: bool | None = None,
 ):
     key = _finalize_mxfp8_registry_key(
         ordinal=ordinal,
@@ -5088,6 +5130,7 @@ def lookup_prepared_finalize_mxfp8(
         min_amax=min_amax,
         num_warps=num_warps,
         packed_row_stride=packed_row_stride,
+        use_pdl=use_pdl,
     )
     return _PREPARED_FINALIZE_MXFP8.get(key)
 
@@ -5106,9 +5149,15 @@ def prepare_finalize_mxfp8(
     min_amax: float = 0.0,
     num_warps: int | None = None,
     packed_row_stride: int = 0,
+    use_pdl: bool | None = None,
 ):
     """Pre-compile and load ``_FusedFinalizeMxfp8`` freeze-safely via FakeTensors."""
     stride_i = int(packed_row_stride)
+    resolved_pdl = (
+        _fused_pdl_enabled(torch.device("cuda", int(ordinal)))
+        if use_pdl is None
+        else bool(use_pdl)
+    )
     key = _finalize_mxfp8_registry_key(
         ordinal=ordinal,
         hidden=hidden,
@@ -5122,6 +5171,7 @@ def prepare_finalize_mxfp8(
         min_amax=min_amax,
         num_warps=num_warps,
         packed_row_stride=stride_i,
+        use_pdl=resolved_pdl,
     )
     cached = _PREPARED_FINALIZE_MXFP8.get(key)
     if cached is not None:
@@ -5175,6 +5225,7 @@ def prepare_finalize_mxfp8(
             write_bf16=write_bf16,
             min_amax=min_amax,
             num_warps=num_warps,
+            use_pdl=resolved_pdl,
         )
     load_programs(compiled)
     _PREPARED_FINALIZE_MXFP8[key] = compiled
@@ -5203,10 +5254,16 @@ def finalize_mxfp8(
     write_bf16=False,
     min_amax=0.0,
     num_warps=None,
+    use_pdl=None,
     _prepared=None,
 ):
     hidden = int(residual.shape[-1])
     resolved_splits = hidden // 32 if k_splits is None else int(k_splits)
+    resolved_pdl = (
+        False
+        if (_prepared is not None and use_pdl is None)
+        else (_fused_pdl_enabled(residual.device) if use_pdl is None else bool(use_pdl))
+    )
     if packed_out is not None:
         if (
             packed_out.ndim != 2
@@ -5263,6 +5320,7 @@ def finalize_mxfp8(
         float(min_amax),
         num_warps=num_warps,
         packed_row_stride=packed_row_stride,
+        use_pdl=resolved_pdl,
     )
     constants = (
         ("rms_eps", float(rms_eps)),
@@ -5273,7 +5331,7 @@ def finalize_mxfp8(
         ("write_bf16", int(bool(write_bf16))),
         ("min_amax", float(min_amax)),
         ("num_warps", int(kernel.num_warps)),
-        ("pdl", int(_FUSED_PDL)),
+        ("pdl", int(resolved_pdl)),
     )
     if packed_row_stride > 0:
         constants = constants + (("packed_row_stride", packed_row_stride),)

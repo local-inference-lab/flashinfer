@@ -18,8 +18,12 @@ Includes:
 from __future__ import annotations
 
 import contextlib
+import ctypes
+import inspect
 import os
 import socket
+from contextlib import ExitStack
+from dataclasses import replace
 from datetime import timedelta
 from types import SimpleNamespace
 
@@ -49,9 +53,12 @@ from b12x.comm.pcie._cute_intrinsics import (
     st_relaxed_sys_global_v4_u32,
 )
 from b12x.comm.pcie._oneshot_cute import (
+    _LAMPORT_GRAPH_ARRIVED_OFFSET,
+    _LAMPORT_GRAPH_EPOCH_OFFSET,
+    _LAMPORT_TRANSPORTS,
+    _MAX_RANKS,
     _PLAIN_GRAPH_ARRIVED_OFFSET,
     _PLAIN_GRAPH_EPOCH_OFFSET,
-    _MAX_RANKS,
     get_oneshot_launcher,
 )
 from b12x.comm.pcie.pcie_oneshot import PCIeOneshotAllReducePool, _CuTeOneshotBackend
@@ -241,6 +248,20 @@ class _SimulatedLamportRing:
                 buf.zero_()
 
     def epoch_and_arrived(self, rank: int) -> tuple[int, int]:
+        sig = self.signals[rank]
+        epoch = int(
+            sig[_LAMPORT_GRAPH_EPOCH_OFFSET : _LAMPORT_GRAPH_EPOCH_OFFSET + 4]
+            .view(torch.int32)
+            .item()
+        )
+        arrived = int(
+            sig[_LAMPORT_GRAPH_ARRIVED_OFFSET : _LAMPORT_GRAPH_ARRIVED_OFFSET + 4]
+            .view(torch.int32)
+            .item()
+        )
+        return epoch, arrived
+
+    def plain_epoch_and_arrived(self, rank: int) -> tuple[int, int]:
         sig = self.signals[rank]
         epoch = int(
             sig[_PLAIN_GRAPH_EPOCH_OFFSET : _PLAIN_GRAPH_EPOCH_OFFSET + 4]
@@ -626,8 +647,10 @@ def test_cluster_allreduce_post_y_norm_bit_exact_simulation(
             end_i32 = start_i32 + tokens * (hidden // 8) * 4
             assert int(ring_fused.slots[0][peer][start_i32:end_i32].any().item()) != 0
 
-    # 3. Verify epoch advanced identically (epoch == 1, arrived == 0).
+    # 3. Verify Lamport epoch advanced identically (epoch == 1, arrived == 0)
+    #    and plain tagged epoch remained untouched.
     assert ring_fused.epoch_and_arrived(0) == (1, 0)
+    assert ring_fused.plain_epoch_and_arrived(0) == (0, 0)
 
     # 4. Also verify non-zero rank (e.g. rank = world_size - 1) produces identical canonical 0-ULP output!
     if world_size == 4 and tokens in (1, 8, 16, 32, 48, 64, 128) and hidden == 5120:
@@ -2022,8 +2045,10 @@ def test_cluster_allreduce_post_y_norm_50_iter_zero_alloc_cuda_graph(tokens: int
             assert torch.equal(a_values, av_ref)
             assert torch.equal(a_scales, as_ref)
 
-    # 1 warmup + 25 replays = 26 x 2 = 52 epochs advanced, arrived == 0, slots cleared.
+    # 1 warmup + 25 replays = 26 x 2 = 52 Lamport epochs advanced, arrived == 0,
+    # plain tagged epoch untouched, and slots cleared.
     assert ring.epoch_and_arrived(0) == (52, 0)
+    assert ring.plain_epoch_and_arrived(0) == (0, 0)
     assert int(ring.slots[0][0].any().item()) == 0
     assert int(ring.slots[1][0].any().item()) == 0
 
@@ -2318,10 +2343,520 @@ def test_cluster_allreduce_post_y_norm_live_multi_gpu_c4_m48_clamp():
 
 def test_cluster_allreduce_post_y_norm_orders_cluster_and_cta_sync_before_pdl_release():
     """PDL launch_dependents must follow cluster_wait() and sync_threads()."""
-    import inspect
-
     src = inspect.getsource(_split_lagged_mod.ClusterMhcAllReducePostYNorm.kernel)
     cluster_wait_idx = src.rindex("cute.arch.cluster_wait()")
     sync_idx = src.rindex("cute.arch.sync_threads()")
     pdl_idx = src.rindex("cute.arch.griddepcontrol_launch_dependents()")
     assert cluster_wait_idx < sync_idx < pdl_idx
+
+
+def test_cluster_allreduce_post_y_norm_uses_lamport_graph_epoch_offsets():
+    """ClusterMhcAllReducePostYNorm must share _LAMPORT_GRAPH_* counters with OneshotLaunch."""
+    src = inspect.getsource(_split_lagged_mod.ClusterMhcAllReducePostYNorm.kernel)
+    assert "_LAMPORT_GRAPH_EPOCH_OFFSET" in src
+    assert "_LAMPORT_GRAPH_ARRIVED_OFFSET" in src
+    assert "_PLAIN_GRAPH_EPOCH_OFFSET" not in src
+    assert "_PLAIN_GRAPH_ARRIVED_OFFSET" not in src
+    assert _LAMPORT_GRAPH_EPOCH_OFFSET == _PLAIN_GRAPH_EPOCH_OFFSET + 8
+    assert _LAMPORT_GRAPH_ARRIVED_OFFSET == _LAMPORT_GRAPH_EPOCH_OFFSET + 4
+
+
+def test_cluster_allreduce_post_y_norm_interleaved_oneshot_lamport_epoch_single_gpu():
+    """Verify OneshotLaunch + ClusterMhcAllReducePostYNorm share one Lamport slot epoch in graph replay."""
+    _sm120_required()
+    device = torch.device("cuda", torch.cuda.current_device())
+    ordinal = int(device.index or 0)
+    tokens, hidden, world_size = 1, 5120, 4
+    shard_packs = tokens * (hidden // 8) + 64
+    region_packs = 128
+
+    ring = _SimulatedLamportRing(
+        world_size=world_size,
+        shard_packs=shard_packs,
+        region_packs=region_packs,
+        device=device,
+    )
+    ar_launcher = get_oneshot_launcher(
+        "bfloat16",
+        world_size,
+        0,
+        True,
+        True,
+        0,
+        "remote_push_full",
+        256,
+        ordinal,
+        has_addend=False,
+    )
+    fused_runner = compile_cluster_allreduce_post_y_norm(
+        ordinal,
+        hidden,
+        world_size,
+        0,
+        1e-20,
+        torch.bfloat16,
+        emit_mxfp8=True,
+        has_addend=True,
+        device_slot_selection=True,
+        slot_bias=0,
+        release_dependents=True,
+        transport="auto",
+    )
+    post_y_runner = compile_cluster_post_y_norm(
+        ordinal,
+        hidden,
+        False,
+        1e-20,
+        torch.bfloat16,
+        cluster_size=cluster_allreduce_cluster_size(tokens),
+        emit_mxfp8=True,
+    )
+    load_programs(fused_runner)
+    load_programs(post_y_runner)
+    _compile_peer_sentinel_push(ordinal, False)
+    _compile_peer_sentinel_push(ordinal, True)
+
+    ar_xs, _, _, _, _, _, _ = _make_mhc_tensors(
+        tokens, hidden, world_size, torch.bfloat16, device, seed=8101
+    )
+    mhc_xs, mhc_adds, residual, prev_post, prev_comb, incoming, norm_weight = (
+        _make_mhc_tensors(tokens, hidden, world_size, torch.bfloat16, device, seed=8102)
+    )
+    ar_out = torch.empty_like(ar_xs[0])
+    out = torch.empty_like(residual)
+    y = torch.empty_like(mhc_xs[0])
+    a_values = torch.empty((tokens, hidden), dtype=torch.uint8, device=device)
+    a_scales = torch.empty((tokens, hidden // 32), dtype=torch.uint8, device=device)
+
+    stream = torch.cuda.Stream(device=device)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=stream):
+        # Op 1 (epoch 0 -> 1): OneshotLaunch consumes slot 0 and advances _LAMPORT_GRAPH_EPOCH_OFFSET.
+        ring.populate_remote_peers(slot=0, target_rank=0, peer_xs=ar_xs, stream=stream)
+        ar_launcher(
+            ring.peer_table_address,
+            ring.signal_table_address,
+            ar_xs[0].data_ptr(),
+            ar_out.data_ptr(),
+            tokens * (hidden // 8),
+            region_packs,
+            shard_packs,
+            0,
+            0,
+            0,
+            0,
+            16,
+        )
+        # Op 2 (epoch 1 -> 2): ClusterMhcAllReducePostYNorm must read _LAMPORT_GRAPH_EPOCH_OFFSET == 1
+        # and consume slot 1 (slot 0 was just zeroed by Op 1).
+        ring.populate_remote_peers(
+            slot=1,
+            target_rank=0,
+            peer_xs=mhc_xs,
+            peer_addends=mhc_adds,
+            stream=stream,
+        )
+        fused_runner(
+            ring.peer_table_address,
+            ring.signal_table_address,
+            mhc_xs[0],
+            residual,
+            prev_post,
+            prev_comb,
+            incoming,
+            norm_weight,
+            out,
+            y,
+            shard_packs=shard_packs,
+            payload_ready_region_packs=region_packs,
+            input_addend=mhc_adds[0],
+            a_values=a_values,
+            a_scales=a_scales,
+            stream=stream,
+        )
+
+    torch.cuda.synchronize(device)
+    assert ring.epoch_and_arrived(0) == (0, 0)
+    assert ring.plain_epoch_and_arrived(0) == (0, 0)
+
+    replays = 32
+    for _ in range(replays):
+        with torch.cuda.stream(stream):
+            graph.replay()
+    torch.cuda.synchronize(device)
+
+    expected_ar = _canonical_bf16_sum(ar_xs)
+    torch.testing.assert_close(ar_out, expected_ar, rtol=0, atol=0)
+    expected_mhc = _canonical_bf16_sum(mhc_xs, mhc_adds)
+    out_ref = torch.empty_like(residual)
+    y_ref = torch.empty_like(mhc_xs[0])
+    av_ref = torch.empty_like(a_values)
+    as_ref = torch.empty_like(a_scales)
+    post_y_runner(
+        expected_mhc,
+        residual,
+        prev_post,
+        prev_comb,
+        incoming,
+        norm_weight,
+        out_ref,
+        y_ref,
+        a_values=av_ref,
+        a_scales=as_ref,
+    )
+    torch.cuda.synchronize(device)
+    assert torch.equal(out.view(torch.uint16), out_ref.view(torch.uint16))
+    assert torch.equal(y.view(torch.uint16), y_ref.view(torch.uint16))
+    assert torch.equal(a_values, av_ref)
+    assert torch.equal(a_scales, as_ref)
+    assert ring.epoch_and_arrived(0) == (replays * 2, 0)
+    assert ring.plain_epoch_and_arrived(0) == (0, 0)
+    assert int(ring.slots[0][0].any().item()) == 0
+    assert int(ring.slots[1][0].any().item()) == 0
+
+
+def _read_channel_u32(channel, source: int, stream: torch.cuda.Stream) -> int:
+    value = ctypes.c_uint32()
+    channel._ipc.cudaMemcpyAsync(
+        ctypes.addressof(value),
+        source,
+        ctypes.sizeof(value),
+        int(stream.cuda_stream),
+    )
+    stream.synchronize()
+    return int(value.value)
+
+
+def _prepare_lamport_oneshot_plan(prepared: ExitStack, channel, inp, out):
+    from b12x.comm.pcie._oneshot_preparation import (
+        _prepare_plain_call,
+        plan as oneshot_plan,
+        query_from_runtime,
+    )
+    from b12x.preparation import (
+        CollectiveRequirement,
+        FrozenMapping,
+        PreparationSession,
+    )
+
+    surface = "OneshotAllReduce.all_reduce"
+    query = query_from_runtime(channel, surface=surface, call={"inp": inp})
+    if query.call["transport"] not in _LAMPORT_TRANSPORTS:
+        query = replace(
+            query,
+            call=FrozenMapping({**query.call, "transport": "remote_push_full"}),
+        )
+    assert query.call["transport"] in _LAMPORT_TRANSPORTS
+    declaration = oneshot_plan(query, runtime=channel)
+    collective = CollectiveRequirement(
+        key=surface, ranks=tuple(range(channel.world_size))
+    )
+    session = prepared.enter_context(
+        PreparationSession(device=inp.device, autotune=False)
+    )
+    request = declaration.request(
+        name=surface,
+        collective=collective,
+        prepare_call=lambda state: _prepare_plain_call(state, inp=inp, out=out),
+    )
+    result = session.prepare(
+        (request,),
+        coordinator=lambda progress: (
+            collective.key if progress.ready_collectives else None
+        ),
+    )
+    prepared.enter_context(result)
+    return declaration
+
+
+def _multi_gpu_interleaved_oneshot_worker(
+    rank: int,
+    world_size: int,
+    port: int,
+    hidden: int,
+    tokens: int,
+    replays: int = 64,
+):
+    torch.cuda.set_device(rank)
+    device = torch.device("cuda", rank)
+    dist.init_process_group(
+        backend="nccl",
+        init_method=f"tcp://127.0.0.1:{port}",
+        world_size=world_size,
+        rank=rank,
+        timeout=timedelta(seconds=120),
+    )
+    pool = None
+    prepared = ExitStack()
+    graph = torch.cuda.CUDAGraph()
+    try:
+        max_bytes = max(2 * 1024 * 1024, tokens * hidden * 2)
+        pool = PCIeOneshotAllReducePool.from_process_group(
+            process_group=dist.group.WORLD,
+            device=device,
+            max_input_bytes=max_bytes,
+            max_size=max_bytes,
+        )
+        channel_id = f"interleaved-mhc-oneshot:{hidden}:{tokens}"
+        pool.prepare_channels((channel_id,))
+
+        stream = torch.cuda.Stream(device=device)
+        ar_x1 = torch.zeros((tokens, hidden), dtype=torch.bfloat16, device=device)
+        ar_out1 = torch.empty_like(ar_x1)
+        ar_x2 = torch.zeros((tokens, hidden), dtype=torch.bfloat16, device=device)
+        ar_out2 = torch.empty_like(ar_x2)
+
+        (
+            all_mhc_xs,
+            all_mhc_adds,
+            residual,
+            prev_post,
+            prev_comb,
+            incoming,
+            norm_weight,
+        ) = _make_mhc_tensors(
+            tokens, hidden, world_size, torch.bfloat16, device, seed=9100 + tokens
+        )
+        mhc_x = all_mhc_xs[rank].clone()
+        mhc_add = all_mhc_adds[rank].clone()
+        out = torch.empty_like(residual)
+        y = torch.empty_like(mhc_x)
+        a_values = torch.empty((tokens, hidden), dtype=torch.uint8, device=device)
+        a_scales = torch.empty((tokens, hidden // 32), dtype=torch.uint8, device=device)
+
+        post_y_runner = compile_cluster_post_y_norm(
+            rank,
+            hidden,
+            False,
+            1e-20,
+            torch.bfloat16,
+            cluster_size=cluster_allreduce_cluster_size(tokens),
+            emit_mxfp8=True,
+        )
+        load_programs(post_y_runner)
+
+        # Interleave OneshotLaunch -> ClusterMhcAllReducePostYNorm -> OneshotLaunch on
+        # the exact same PCIeOneshotAllReduce channel inside a single captured CUDA graph.
+        # 3 Lamport ops per replay exercises both slot transitions (0->1->0 and 1->0->1)
+        # across consecutive replays and immediately deadlocks if the two kernels track
+        # different graph epoch counters.
+        with pool.capture(stream, channel_id=channel_id) as channel:
+            with torch.cuda.stream(stream):
+                ar_plan = _prepare_lamport_oneshot_plan(
+                    prepared, channel, ar_x1, ar_out1
+                )
+            stream.synchronize()
+            expected_bias = int(channel._ext._state(channel._ptr).eager_slot) & 1
+            fused_runner = compile_cluster_allreduce_post_y_norm(
+                rank,
+                hidden,
+                world_size,
+                rank,
+                1e-20,
+                torch.bfloat16,
+                emit_mxfp8=True,
+                has_addend=True,
+                device_slot_selection=True,
+                slot_bias=expected_bias,
+                release_dependents=True,
+            )
+            load_programs(fused_runner)
+            with torch.cuda.graph(graph, stream=stream):
+                channel.all_reduce(ar_x1, plan=ar_plan, out=ar_out1)
+                peer_tbl, sig_tbl, shard_packs, region_packs, dev_sel, bias = (
+                    oneshot_channel_sentinel_params(channel, capturing=True)
+                )
+                assert dev_sel is True and bias == expected_bias
+                fused_runner(
+                    peer_tbl,
+                    sig_tbl,
+                    mhc_x,
+                    residual,
+                    prev_post,
+                    prev_comb,
+                    incoming,
+                    norm_weight,
+                    out,
+                    y,
+                    shard_packs=shard_packs,
+                    payload_ready_region_packs=region_packs,
+                    input_addend=mhc_add,
+                    a_values=a_values,
+                    a_scales=a_scales,
+                    stream=stream,
+                )
+                channel.all_reduce(ar_x2, plan=ar_plan, out=ar_out2)
+
+        stream.synchronize()
+        sig_base = channel.signal_ptrs[rank]
+        assert (
+            _read_channel_u32(channel, sig_base + _LAMPORT_GRAPH_EPOCH_OFFSET, stream)
+            == 0
+        )
+        assert (
+            _read_channel_u32(channel, sig_base + _LAMPORT_GRAPH_ARRIVED_OFFSET, stream)
+            == 0
+        )
+        assert (
+            _read_channel_u32(channel, sig_base + _PLAIN_GRAPH_EPOCH_OFFSET, stream)
+            == 0
+        )
+        assert (
+            _read_channel_u32(channel, sig_base + _PLAIN_GRAPH_ARRIVED_OFFSET, stream)
+            == 0
+        )
+
+        check_iters = {0, 1, 2, 15, 31, 47, replays - 1}
+        ops_per_replay = 3
+        prev_epoch = 0
+        dist.barrier()
+        for it in range(replays):
+            if it in check_iters:
+                seed_base = 12000 + tokens * 100 + it * 7
+                all_ar1, _, _, _, _, _, _ = _make_mhc_tensors(
+                    tokens, hidden, world_size, torch.bfloat16, device, seed=seed_base
+                )
+                all_ar2, _, _, _, _, _, _ = _make_mhc_tensors(
+                    tokens,
+                    hidden,
+                    world_size,
+                    torch.bfloat16,
+                    device,
+                    seed=seed_base + 1,
+                )
+                (
+                    all_mhc_xs,
+                    all_mhc_adds,
+                    new_res,
+                    new_pp,
+                    new_pc,
+                    new_in,
+                    _,
+                ) = _make_mhc_tensors(
+                    tokens,
+                    hidden,
+                    world_size,
+                    torch.bfloat16,
+                    device,
+                    seed=seed_base + 2,
+                )
+                ar_x1.copy_(all_ar1[rank])
+                ar_x2.copy_(all_ar2[rank])
+                mhc_x.copy_(all_mhc_xs[rank])
+                mhc_add.copy_(all_mhc_adds[rank])
+                residual.copy_(new_res)
+                prev_post.copy_(new_pp)
+                prev_comb.copy_(new_pc)
+                incoming.copy_(new_in)
+                ar_out1.zero_()
+                ar_out2.zero_()
+                out.zero_()
+                y.zero_()
+                torch.cuda.synchronize(device)
+                dist.barrier()
+
+            with torch.cuda.stream(stream):
+                if it % world_size == rank:
+                    torch.cuda._sleep(500_000)
+                graph.replay()
+
+            if it in check_iters:
+                stream.synchronize()
+                lamport_epoch = _read_channel_u32(
+                    channel, sig_base + _LAMPORT_GRAPH_EPOCH_OFFSET, stream
+                )
+                lamport_arrived = _read_channel_u32(
+                    channel, sig_base + _LAMPORT_GRAPH_ARRIVED_OFFSET, stream
+                )
+                plain_epoch = _read_channel_u32(
+                    channel, sig_base + _PLAIN_GRAPH_EPOCH_OFFSET, stream
+                )
+                plain_arrived = _read_channel_u32(
+                    channel, sig_base + _PLAIN_GRAPH_ARRIVED_OFFSET, stream
+                )
+                assert lamport_epoch == (it + 1) * ops_per_replay
+                assert lamport_epoch > prev_epoch
+                prev_epoch = lamport_epoch
+                assert lamport_arrived == 0
+                assert plain_epoch == 0
+                assert plain_arrived == 0
+
+                expected_ar1 = _canonical_bf16_sum(all_ar1)
+                expected_ar2 = _canonical_bf16_sum(all_ar2)
+                torch.testing.assert_close(ar_out1, expected_ar1, rtol=0, atol=0)
+                torch.testing.assert_close(ar_out2, expected_ar2, rtol=0, atol=0)
+
+                expected_mhc = _canonical_bf16_sum(all_mhc_xs, all_mhc_adds)
+                if cluster_allreduce_transport(tokens, world_size) == "rsag":
+                    ebits = expected_mhc.view(torch.uint16)
+                    expected_mhc = torch.where(
+                        ebits == 0,
+                        torch.tensor(0x8000, dtype=torch.uint16, device=device),
+                        ebits,
+                    ).view(torch.bfloat16)
+                out_ref = torch.empty_like(residual)
+                y_ref = torch.empty_like(mhc_x)
+                av_ref = torch.empty_like(a_values)
+                as_ref = torch.empty_like(a_scales)
+                post_y_runner(
+                    expected_mhc,
+                    residual,
+                    prev_post,
+                    prev_comb,
+                    incoming,
+                    norm_weight,
+                    out_ref,
+                    y_ref,
+                    a_values=av_ref,
+                    a_scales=as_ref,
+                )
+                torch.cuda.synchronize(device)
+                assert torch.equal(out.view(torch.uint16), out_ref.view(torch.uint16))
+                assert torch.equal(y.view(torch.uint16), y_ref.view(torch.uint16))
+                assert torch.equal(a_values, av_ref)
+                assert torch.equal(a_scales, as_ref)
+                dist.barrier()
+
+        stream.synchronize()
+        assert (
+            _read_channel_u32(channel, sig_base + _LAMPORT_GRAPH_EPOCH_OFFSET, stream)
+            == replays * ops_per_replay
+        )
+        assert (
+            _read_channel_u32(channel, sig_base + _LAMPORT_GRAPH_ARRIVED_OFFSET, stream)
+            == 0
+        )
+        assert (
+            _read_channel_u32(channel, sig_base + _PLAIN_GRAPH_EPOCH_OFFSET, stream)
+            == 0
+        )
+        assert (
+            _read_channel_u32(channel, sig_base + _PLAIN_GRAPH_ARRIVED_OFFSET, stream)
+            == 0
+        )
+    finally:
+        graph.reset()
+        prepared.close()
+        if pool is not None:
+            pool.close()
+        dist.destroy_process_group()
+
+
+@pytest.mark.skipif(
+    os.getenv("B12X_RUN_PCIE_ONESHOT_TEST") != "1",
+    reason="set B12X_RUN_PCIE_ONESHOT_TEST=1 on a multi-GPU SM120 host to run live multi-rank PCIe test",
+)
+@pytest.mark.parametrize("tokens", [1, 8])
+def test_cluster_allreduce_post_y_norm_interleaved_oneshot_live_multi_gpu(tokens: int):
+    """Live multi-GPU CUDA-graph replay interleaving OneshotLaunch and ClusterMhcAllReducePostYNorm."""
+    _sm120_required()
+    world_size = torch.cuda.device_count()
+    if world_size not in (2, 4, 8):
+        pytest.skip(f"requires 2, 4, or 8 GPUs, found {world_size}")
+    port = _free_port()
+    mp.spawn(
+        _multi_gpu_interleaved_oneshot_worker,
+        args=(world_size, port, 5120, tokens, 64),
+        nprocs=world_size,
+        join=True,
+    )

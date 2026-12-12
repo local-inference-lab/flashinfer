@@ -4506,6 +4506,54 @@ def get_oneshot_launcher(
     )
 
 
+def _get_oneshot_launcher_uncached(
+    dtype_name: str,
+    world_size: int,
+    rank: int,
+    stage_input: bool,
+    device_slot_selection: bool,
+    slot_bias: int,
+    transport: str,
+    threads: int,
+    device_index: int,
+    has_addend: bool = False,
+    wait_nanosleep_ns: int = _DEFAULT_WAIT_NANOSLEEP_NS,
+    has_live_rows: bool = False,
+    use_pdl: bool = True,
+) -> Callable[..., None]:
+    resolved_nanosleep_ns = _validate_wait_nanosleep_ns(wait_nanosleep_ns)
+    resolved_pdl = bool(use_pdl) and transport in _ONESHOT_PDL_TRANSPORTS
+    if has_live_rows:
+        return _get_trimmed_oneshot_launcher_cached.__wrapped__(
+            dtype_name,
+            world_size,
+            rank,
+            stage_input,
+            device_slot_selection,
+            slot_bias,
+            transport,
+            threads,
+            device_index,
+            bool(has_addend),
+            resolved_nanosleep_ns,
+            resolved_pdl,
+        )
+    return _get_oneshot_launcher_cached.__wrapped__(
+        dtype_name,
+        world_size,
+        rank,
+        stage_input,
+        device_slot_selection,
+        slot_bias,
+        transport,
+        threads,
+        device_index,
+        bool(has_addend),
+        resolved_nanosleep_ns,
+        resolved_pdl,
+    )
+
+
 def _clear_oneshot_launcher_caches() -> None:
     _get_oneshot_launcher_cached.cache_clear()
     _get_trimmed_oneshot_launcher_cached.cache_clear()
@@ -4513,8 +4561,9 @@ def _clear_oneshot_launcher_caches() -> None:
     _PREPARED_TRIMMED_ONESHOT_LAUNCHERS.clear()
 
 
-get_oneshot_launcher.cache_clear = _clear_oneshot_launcher_caches
-get_oneshot_launcher.cache_info = _get_oneshot_launcher_cached.cache_info
+get_oneshot_launcher.cache_clear = _clear_oneshot_launcher_caches  # type: ignore[attr-defined]
+get_oneshot_launcher.cache_info = _get_oneshot_launcher_cached.cache_info  # type: ignore[attr-defined]
+get_oneshot_launcher.__wrapped__ = _get_oneshot_launcher_uncached  # type: ignore[attr-defined]
 
 
 def _fused_oneshot_process_key(
@@ -4882,8 +4931,58 @@ def get_fused_oneshot_launcher(
     )
 
 
-get_fused_oneshot_launcher.cache_clear = _get_fused_oneshot_launcher_cached.cache_clear
-get_fused_oneshot_launcher.cache_info = _get_fused_oneshot_launcher_cached.cache_info
+def _get_fused_oneshot_launcher_uncached(
+    dtype_name: str,
+    world_size: int,
+    rank: int,
+    mode: str,
+    single_cta: bool,
+    register_normalize: bool,
+    device_slot_selection: bool,
+    slot_bias: int,
+    threads: int,
+    device_index: int,
+    residual_dtype: str | None = None,
+    weight_dtype: str | None = None,
+    output_dtype: str | None = None,
+    zero_centered: bool = False,
+    reduction_dtype: str | None = None,
+    input_addend: bool = False,
+    group_size: int = 0,
+    group_id_limit: int = 0,
+    group_ids_dtype: str = "int32",
+    normalize: bool = True,
+    wait_nanosleep_ns: int = _DEFAULT_WAIT_NANOSLEEP_NS,
+) -> Callable[..., None]:
+    resolved_nanosleep_ns = _validate_wait_nanosleep_ns(wait_nanosleep_ns)
+    return _get_fused_oneshot_launcher_cached.__wrapped__(
+        dtype_name,
+        world_size,
+        rank,
+        mode,
+        single_cta,
+        register_normalize,
+        device_slot_selection,
+        slot_bias,
+        threads,
+        device_index,
+        residual_dtype,
+        weight_dtype,
+        output_dtype,
+        bool(zero_centered),
+        reduction_dtype,
+        bool(input_addend),
+        int(group_size),
+        int(group_id_limit),
+        group_ids_dtype,
+        bool(normalize),
+        resolved_nanosleep_ns,
+    )
+
+
+get_fused_oneshot_launcher.cache_clear = _get_fused_oneshot_launcher_cached.cache_clear  # type: ignore[attr-defined]
+get_fused_oneshot_launcher.cache_info = _get_fused_oneshot_launcher_cached.cache_info  # type: ignore[attr-defined]
+get_fused_oneshot_launcher.__wrapped__ = _get_fused_oneshot_launcher_uncached  # type: ignore[attr-defined]
 
 
 __all__ = [

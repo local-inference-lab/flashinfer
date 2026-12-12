@@ -89,6 +89,11 @@ class MoEDynamicKernelSilu(MoEDynamicKernelBackend):
         w4a8_repacked: bool = False,
         w4a8_n64_repacked: bool = False,
         w4a8_n64_tail: bool = False,
+        w4a8_n256_tma: bool = True,
+        w4a8_l2_multitile: bool = True,
+        w4a8_p1_group_n: int = 12,
+        w4a8_p2_group_n: int = 8,
+        w4a8_pdl: bool = False,
         trellis_bits: int | None = None,
         trellis_intermediate_hadamard: bool = False,
         trellis_exact_hadamard: bool = False,
@@ -107,7 +112,10 @@ class MoEDynamicKernelSilu(MoEDynamicKernelBackend):
         mxfp6_fmt_a: str | None = None,
         mxfp6_fmt_b: str | None = None,
         csf_inline_scales: bool = False,
+        csf_inline_phase2: bool = False,
         materialized_fc1_cta_budget: int = 2,
+        split_phase_launch: int = 0,
+        skip_zero_scatter: bool = False,
         use_pdl: bool = False,
     ):
         super().__init__(
@@ -129,6 +137,11 @@ class MoEDynamicKernelSilu(MoEDynamicKernelBackend):
             w4a8_repacked=w4a8_repacked,
             w4a8_n64_repacked=w4a8_n64_repacked,
             w4a8_n64_tail=w4a8_n64_tail,
+            w4a8_n256_tma=w4a8_n256_tma,
+            w4a8_l2_multitile=w4a8_l2_multitile,
+            w4a8_p1_group_n=w4a8_p1_group_n,
+            w4a8_p2_group_n=w4a8_p2_group_n,
+            w4a8_pdl=w4a8_pdl,
             trellis_bits=trellis_bits,
             trellis_intermediate_hadamard=trellis_intermediate_hadamard,
             trellis_exact_hadamard=trellis_exact_hadamard,
@@ -147,7 +160,10 @@ class MoEDynamicKernelSilu(MoEDynamicKernelBackend):
             mxfp6_fmt_a=mxfp6_fmt_a,
             mxfp6_fmt_b=mxfp6_fmt_b,
             csf_inline_scales=csf_inline_scales,
+            csf_inline_phase2=csf_inline_phase2,
             materialized_fc1_cta_budget=materialized_fc1_cta_budget,
+            split_phase_launch=split_phase_launch,
+            skip_zero_scatter=skip_zero_scatter,
             use_pdl=use_pdl,
         )
 
@@ -229,6 +245,8 @@ class MoEDynamicKernelSwiGLUOAI(MoEDynamicKernelBackend):
         swiglu_limit: float | None = None,
         swiglu_alpha: float | None = None,
         swiglu_beta: float | None = None,
+        split_phase_launch: int = 0,
+        skip_zero_scatter: bool = False,
     ):
         activation = SWIGLUOAI_UNINTERLEAVE
         super().__init__(
@@ -256,6 +274,8 @@ class MoEDynamicKernelSwiGLUOAI(MoEDynamicKernelBackend):
                 activation, swiglu_alpha
             ),
             swiglu_beta=normalize_swiglu_beta_for_activation(activation, swiglu_beta),
+            split_phase_launch=split_phase_launch,
+            skip_zero_scatter=skip_zero_scatter,
         )
 
 

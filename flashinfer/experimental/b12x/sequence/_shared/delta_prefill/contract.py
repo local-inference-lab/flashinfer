@@ -71,6 +71,7 @@ class Layout:
     _scratch_specs: tuple[ScratchBufferSpec, ...]
     workspace_windows: int = 2
     max_sequence_tiles: int = 0
+    linear_workspace: bool = False
 
     def scratch_specs(self) -> tuple[ScratchBufferSpec, ...]:
         return self._scratch_specs
@@ -158,6 +159,7 @@ def materialize_layout(
     window_tiles: int,
     workspace_windows: int = 2,
     max_sequence_tiles: int = 0,
+    linear_workspace: bool = False,
 ) -> Layout:
     if v_split not in V_SPLIT_CHOICES:
         raise ValueError(f"v_split must be one of {V_SPLIT_CHOICES}, got {v_split}")
@@ -167,9 +169,11 @@ def materialize_layout(
     max_windows = -(-tiles // window_tiles)
     if workspace_windows not in (0, 1, 2):
         raise ValueError("workspace_windows must be zero, one, or two")
-    if workspace_windows == 1 and max_windows != 1:
+    if workspace_windows == 1 and max_windows != 1 and not linear_workspace:
         raise ValueError("one workspace window requires a single-window plan")
-    ring_records = workspace_windows * window_tiles * heads
+    ring_records = (
+        tiles * heads if linear_workspace else workspace_windows * window_tiles * heads
+    )
     regions = (
         ("band_base", tiles + 2, torch.int32),
         ("sorted_seq", caps.max_seqs, torch.int32),
@@ -198,6 +202,7 @@ def materialize_layout(
         _scratch_specs=(spec,),
         workspace_windows=workspace_windows,
         max_sequence_tiles=max_sequence_tiles,
+        linear_workspace=bool(linear_workspace),
     )
 
 
@@ -353,7 +358,9 @@ def bind_tensors(
     )
 
     storage = scratch_tensor(scratch, plan.scratch_specs(), owner=caps.op_name)
-    ring = plan.workspace_windows * plan.window_tiles
+    ring = (
+        tiles if plan.linear_workspace else plan.workspace_windows * plan.window_tiles
+    )
     views = {
         "band_base": _record_view(
             storage, plan, "band_base", (tiles + 2,), torch.int32

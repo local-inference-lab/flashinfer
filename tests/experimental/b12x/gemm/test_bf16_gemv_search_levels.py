@@ -1142,3 +1142,112 @@ def test_sm121_small_and_medium_n_decode_defaults():
                 }
                 assert default in choices
                 assert off_choices == {default}
+
+
+@pytest.mark.parametrize("k,n", [(1536, 8192), (4096, 12288), (4096, 12448)])
+@pytest.mark.parametrize("rows", [4, 5, 8, 16])
+def test_small_m_l2_resident_projections_exclude_hot_l2_torch(k, n, rows):
+    sm120 = DeviceIdentity("nvidia", (12, 0), 188, "RTX PRO 6000")
+    q = replace(query(), max_rows=rows, in_features=k, out_features=n)
+    default_choices = {c for _, c in TUNING.choices(q, sm120)}
+    assert GemvConfig(backend="torch") not in default_choices
+    assert GemvConfig(backend="tc", split_k=1) in default_choices
+    audit_choices = {
+        c for _, c in TUNING.choices(replace(q, autotune_effort="audit"), sm120)
+    }
+    assert GemvConfig(backend="torch") in audit_choices
+
+
+def test_vocab_and_large_m_keep_torch_eligible():
+    sm120 = DeviceIdentity("nvidia", (12, 0), 188, "RTX PRO 6000")
+    vocab_q = replace(query(), max_rows=8, in_features=4096, out_features=77440)
+    assert GemvConfig(backend="torch") in {c for _, c in TUNING.choices(vocab_q, sm120)}
+    large_m_q = replace(query(), max_rows=20, in_features=4096, out_features=12448)
+    assert GemvConfig(backend="torch") in {
+        c for _, c in TUNING.choices(large_m_q, sm120)
+    }
+
+
+@pytest.mark.parametrize(
+    "device",
+    [
+        DeviceIdentity("nvidia", (12, 0), 188, "RTX PRO 6000"),
+        DeviceIdentity("nvidia", (12, 0), 200, "Synthetic 200-SM"),
+        DeviceIdentity("nvidia", (12, 1), 48, "NVIDIA GB10"),
+        DeviceIdentity("nvidia", (12, 1), 64, "Synthetic 64-SM SM121"),
+        DeviceIdentity("nvidia", (12, 1), 110, "Synthetic 110-SM SM121"),
+        SimpleNamespace(compute_capability=(12, 1)),
+        None,
+    ],
+)
+@pytest.mark.parametrize(
+    "k,n",
+    [
+        (1024, 1536),
+        (2048, 2048),
+        (1536, 8192),
+        (4096, 12288),
+        (4096, 12448),
+        (4096, 1536),
+        (4096, 4096),
+        (4096, 77440),
+        (320, 640),
+    ],
+)
+@pytest.mark.parametrize("rows", [4, 5, 6, 7, 8, 9, 12, 16])
+def test_multi_device_default_membership_across_l2_and_n_blocks_guards(
+    device, k, n, rows
+):
+    from b12x.gemm.bf16_gemv._tuning import (
+        _device_compute_capability,
+        _device_sm_count,
+        _sm121_medium_m_torch_preferred,
+        _tc_eligible,
+        _torch_eligible,
+        _weight_bytes,
+    )
+
+    q = replace(
+        query(),
+        max_rows=rows,
+        in_features=k,
+        out_features=n,
+        autotune_effort="default",
+    )
+    default = TUNING.default_config(q, device)
+    TUNING.validate_config(q, default, device)
+    space = TUNING.parameter_space(q, device)
+    space.validate(TUNING.config_payload(default))
+    selected = {c for _, c in TUNING.choices(q, device)}
+    off_selected = {
+        c for _, c in TUNING.choices(replace(q, autotune_effort="off"), device)
+    }
+    audit_selected = {
+        c for _, c in TUNING.choices(replace(q, autotune_effort="audit"), device)
+    }
+    assert default in selected
+    assert off_selected == {default}
+    assert selected <= audit_selected
+
+    n_blocks = (n + 15) // 16
+    if n_blocks >= 96:
+        assert all(c.split_k == 1 for c in selected if c.backend == "tc")
+    sm_count = _device_sm_count(device)
+    sm121 = _device_compute_capability(device) == (12, 1)
+    weight_bytes = _weight_bytes(q)
+    small_m_tc_bounds = (
+        weight_bytes <= (128 << 20)
+        if (sm_count is not None and sm_count >= 128)
+        else n <= 4096
+    )
+    torch_excluded = (
+        _tc_eligible(q)
+        and small_m_tc_bounds
+        and not _sm121_medium_m_torch_preferred(q, sm121, weight_bytes)
+    )
+    if torch_excluded:
+        assert GemvConfig(backend="torch") not in selected
+        if _torch_eligible(q):
+            assert GemvConfig(backend="torch") in audit_selected
+    elif _torch_eligible(q):
+        assert GemvConfig(backend="torch") in selected

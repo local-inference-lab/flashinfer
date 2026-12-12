@@ -231,6 +231,7 @@ def _spy_with_full_signature(monkeypatch, record):
         w4a8_n64_repacked=False,
         nvfp4_materialize_intermediate=False,
         csf_inline_scales=False,
+        csf_inline_phase2=False,
         separate_w13_halves=None,
         direct_routing=False,
         external_route_plan=False,
@@ -252,6 +253,7 @@ def _spy_with_full_signature(monkeypatch, record):
         planned_tile_m=None,
         planned_num_tokens=None,
         use_pdl=False,
+        skip_zero_scatter=False,
     ):
         record.append(
             dict(

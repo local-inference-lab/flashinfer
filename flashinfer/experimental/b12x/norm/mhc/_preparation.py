@@ -73,6 +73,7 @@ class _NativeLaunch:
     finalize_groups: int = 1
     block_m: int = 2
     tile_n: int = 24
+    fused_pdl: bool = True
 
 
 def _lower_native(query, config, device):
@@ -81,7 +82,10 @@ def _lower_native(query, config, device):
     capability = None if device.identity is None else device.identity.compute_capability
     route = query.operation
     if config.backend == "tf32_fused":
-        return _NativeLaunch("tf32_fused")
+        return _NativeLaunch(
+            "tf32_fused",
+            fused_pdl=controls.get("B12X_MHC_FUSED_PDL_RESOLVED", "1") != "0",
+        )
     if config.backend == "tf32_gram_proj":
         return _NativeLaunch("tf32_gram_proj")
     if query.operation == "pre" and query.lagged_mix and config.backend == "tf32_tma":
@@ -370,6 +374,7 @@ def _compile_mhc(query_payload, config_payload, native_payload, ordinal):
                 k_splits=config.projection_k_splits,
                 fuse_norm=query.has_norm_weight,
                 lagged=query.lagged_mix,
+                use_pdl=native.fused_pdl,
             )
             programs["finalize"] = _fused_tf32.finalize(
                 residual=out,
@@ -384,6 +389,7 @@ def _compile_mhc(query_payload, config_payload, native_payload, ordinal):
                 pre_out=mix,
                 k_splits=config.projection_k_splits,
                 lagged=query.lagged_mix,
+                use_pdl=native.fused_pdl,
                 **_fused_numerics(query),
             )
             if (
@@ -425,6 +431,7 @@ def _compile_mhc(query_payload, config_payload, native_payload, ordinal):
                             k_splits=config.projection_k_splits,
                             write_bf16=wb,
                             min_amax=ma,
+                            use_pdl=native.fused_pdl,
                         )
             return programs
 
@@ -793,6 +800,7 @@ def _launchers(query, config, native, programs):
                     k_splits=config.projection_k_splits,
                     fuse_norm=query.has_norm_weight,
                     lagged=query.lagged_mix,
+                    use_pdl=native.fused_pdl,
                     _prepared=programs["partial"],
                 ),
                 programs,
@@ -802,6 +810,7 @@ def _launchers(query, config, native, programs):
                     _fused_tf32.finalize,
                     k_splits=config.projection_k_splits,
                     lagged=query.lagged_mix,
+                    use_pdl=native.fused_pdl,
                     _prepared=programs["finalize"],
                     **_fused_numerics(query),
                 ),
@@ -953,10 +962,14 @@ def plan_mhc(caps, *, invocation=FrozenMapping(), override=None):
     )
     if supplied:
         raise ValueError(f"unknown MHC invocation fields: {sorted(supplied)}")
+    from . import _fused_tf32
+
+    fused_pdl = _fused_tf32._fused_pdl_enabled(caps.device)
     controls = FrozenMapping(
         {
             **{name: os.environ[name] for name in _CONTROL_NAMES if name in os.environ},
             "B12X_AUTOTUNE_EFFORT": capture_autotune_effort().value,
+            "B12X_MHC_FUSED_PDL_RESOLVED": "1" if fused_pdl else "0",
         }
     )
     codegen = _codegen_snapshot()

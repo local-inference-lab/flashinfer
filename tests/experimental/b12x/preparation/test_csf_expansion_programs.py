@@ -150,7 +150,9 @@ def _setup_speculative_dependency_plans(
         def dep_materialize(selection, device):
             del selection, device
             carrier = DeferredCuTeKernel(dep_key, ("synthetic", "dep"))
-            return SimpleNamespace(direct_routes=False, __b12x_dependencies__=(carrier,))
+            return SimpleNamespace(
+                direct_routes=False, __b12x_dependencies__=(carrier,)
+            )
 
         dep_plan = replace(
             dep_req_base.plan,

@@ -351,3 +351,199 @@ def test_public_boundary_exports_persistent():
     assert set(expected_persistent) == set(persistent.__all__)
     for name in expected_persistent:
         assert getattr(persistent, name) is not None, f"missing persistent.{name}"
+
+
+def test_public_boundary_exports_fused_moe():
+    from b12x.moe import fused_moe
+    from b12x.moe.fused_moe import _binding_ops
+
+    assert fused_moe.scale_templates is _binding_ops.scale_templates
+    assert fused_moe.resolve_scale_buffers is _binding_ops._resolve_scale_buffers
+    assert fused_moe.release_weight_views is _binding_ops.release_weight_views
+    assert callable(fused_moe.plan_uses_split_materialized_dynamic)
+
+
+def test_plan_uses_split_materialized_dynamic_public_facade(monkeypatch):
+    """plan_uses_split_materialized_dynamic accepts Plan, _CompositePlan, TPMoEScratchPlan, and (launch_plan, caps)."""
+    from types import MappingProxyType, SimpleNamespace
+
+    from b12x.moe import fused_moe
+    from b12x.moe.fused_moe import (
+        _impl,
+        _preparation,
+        _token_outer,
+        api as fused_moe_api,
+        trellismx_p8,
+    )
+    from b12x.preparation.types import (
+        FrozenMapping,
+        MemoryRequirements,
+        Plan,
+        Selection,
+        _CompositePlan,
+        _Prepared,
+    )
+
+    from b12x.moe.fused_moe._tuning import TUNING
+
+    def _make_scratch_plan(flag: bool, max_tokens: int = 16):
+        lp = SimpleNamespace(implementation="dynamic", _flag=flag)
+        caps = SimpleNamespace(max_tokens=max_tokens)
+        return _impl.TPMoEScratchPlan(
+            caps=caps,
+            layout=SimpleNamespace(),
+            launch_plan=lp,
+            _core_workspace_plan=SimpleNamespace(full_rotation=False),
+            _scratch_specs=(),
+        )
+
+    monkeypatch.setattr(
+        _preparation,
+        "_plan_uses_split_materialized_dynamic",
+        lambda lp, _caps: bool(getattr(lp, "_flag", False)),
+    )
+    monkeypatch.setattr(
+        fused_moe_api,
+        "_plan_uses_split_materialized_dynamic",
+        lambda lp, _caps: bool(getattr(lp, "_flag", False)),
+    )
+
+    # 1. TPMoEScratchPlan (single-arg public scratch plan) and (launch_plan, caps)
+    sp_true = _make_scratch_plan(True, max_tokens=16)
+    sp_false = _make_scratch_plan(False, max_tokens=8)
+    assert fused_moe.plan_uses_split_materialized_dynamic(sp_true) is True
+    assert fused_moe.plan_uses_split_materialized_dynamic(sp_false) is False
+    assert (
+        fused_moe.plan_uses_split_materialized_dynamic(
+            sp_true.launch_plan, sp_true.caps
+        )
+        is True
+    )
+    assert (
+        fused_moe.plan_uses_split_materialized_dynamic(
+            sp_false.launch_plan, sp_false.caps
+        )
+        is False
+    )
+
+    def _make_plan(state):
+        p = Plan(
+            contract=TUNING,
+            query=SimpleNamespace(),
+            _compile_jobs=lambda _c, _d: (),
+            _memory_requirements=lambda _c, _d: MemoryRequirements(),
+            _materialize=lambda _s, _d: state,
+        )
+        if state is not None:
+            object.__setattr__(
+                p,
+                "_prepared",
+                _Prepared(
+                    state=state,
+                    selection=Selection(
+                        component_id="moe.decode",
+                        query=FrozenMapping(),
+                        config=SimpleNamespace(),
+                        source="default",
+                    ),
+                    programs=frozenset(),
+                    retained=None,
+                    owners=(),
+                    closers=(),
+                    device=SimpleNamespace(ordinal=0, identity=None),
+                ),
+            )
+        return p
+
+    # 2. Unprepared Plan fails loudly.
+    unprepared = _make_plan(None)
+    with pytest.raises(RuntimeError, match="require a prepared MoE plan"):
+        fused_moe.plan_uses_split_materialized_dynamic(unprepared, num_tokens=16)
+
+    # 3. Prepared single-variant Plan (_FusedMoeState).
+    state_true = _preparation._FusedMoeState(
+        experts=SimpleNamespace(),
+        scratch=sp_true,
+        config=SimpleNamespace(),
+        route_query=None,
+        launchers=(),
+        route_launcher=None,
+    )
+    state_false = _preparation._FusedMoeState(
+        experts=SimpleNamespace(),
+        scratch=sp_false,
+        config=SimpleNamespace(),
+        route_query=None,
+        launchers=(),
+        route_launcher=None,
+    )
+    plan_true = _make_plan(state_true)
+    plan_false = _make_plan(state_false)
+    assert fused_moe.plan_uses_split_materialized_dynamic(plan_true) is True
+    assert (
+        fused_moe.plan_uses_split_materialized_dynamic(plan_true, num_tokens=16) is True
+    )
+    assert (
+        fused_moe.plan_uses_split_materialized_dynamic(plan_false, num_tokens=8)
+        is False
+    )
+    with pytest.raises(ValueError, match="exceeds prepared MoE capacity"):
+        fused_moe.plan_uses_split_materialized_dynamic(plan_true, num_tokens=17)
+
+    # 4. Prepared multi-capacity _CompositePlan (_FusedMoeCapacityState).
+    comp = _CompositePlan(
+        component_id="moe.decode",
+        capacity_metadata=FrozenMapping(),
+        variants={8: plan_false, 16: plan_true},
+        _assemble=lambda _states, _dev: None,
+    )
+    object.__setattr__(
+        comp,
+        "_prepared",
+        _Prepared(
+            state=_preparation._FusedMoeCapacityState(
+                MappingProxyType({8: state_false, 16: state_true})
+            ),
+            selection=Selection(
+                component_id="moe.decode",
+                query=FrozenMapping(),
+                config=SimpleNamespace(),
+                source="default",
+            ),
+            programs=frozenset(),
+            retained=None,
+            owners=(),
+            closers=(),
+            device=SimpleNamespace(ordinal=0, identity=None),
+        ),
+    )
+    with pytest.raises(ValueError, match="num_tokens is required"):
+        fused_moe.plan_uses_split_materialized_dynamic(comp)
+    assert fused_moe.plan_uses_split_materialized_dynamic(comp, num_tokens=8) is False
+    assert fused_moe.plan_uses_split_materialized_dynamic(comp, num_tokens=16) is True
+
+    # 5. Non-dynamic states (_TrellisMxP8State and _TokenOuterState) return False.
+    p8_state = trellismx_p8._TrellisMxP8State(
+        experts=SimpleNamespace(),
+        max_tokens=16,
+        config=SimpleNamespace(),
+        scratch=SimpleNamespace(),
+    )
+    assert (
+        fused_moe.plan_uses_split_materialized_dynamic(
+            _make_plan(p8_state), num_tokens=8
+        )
+        is False
+    )
+    tok_state = object.__new__(_token_outer.State)
+    object.__setattr__(tok_state, "query", SimpleNamespace(tokens=16))
+    assert (
+        fused_moe.plan_uses_split_materialized_dynamic(
+            _make_plan(tok_state), num_tokens=8
+        )
+        is False
+    )
+
+    # 6. Unsupported input raises TypeError.
+    with pytest.raises(TypeError, match="expects a prepared Plan"):
+        fused_moe.plan_uses_split_materialized_dynamic(object())

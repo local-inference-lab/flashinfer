@@ -14,7 +14,7 @@ from b12x._lib.compiler import KernelCompileSpec, compile as b12x_compile
 from b12x._lib.intrinsics.arch import get_sm_version
 from b12x._lib.quant.mxfp8_rows import quantize_mxfp8_rows_cute
 from b12x._lib.runtime_control import raise_if_kernel_resolution_frozen
-from b12x._lib.utils.device import current_cuda_stream
+from b12x._lib.utils.device import current_cuda_stream, get_active_sm_count
 from b12x._lib.utils.pdl import sm120_consumer_pdl_enabled
 from b12x._lib.utils.pointers import make_ptr
 from b12x.moe._shared.kernels.w4a8_compact_projection import (
@@ -34,6 +34,8 @@ from b12x.moe._shared.kernels.w4a8_phase2 import W4A8MaterializedPhase2Kernel
 _ALIGN = 256
 _COALESCED_MAX_TOKENS = 170
 _COALESCED_MAX_PAIRS = 1024
+_SPLIT_K_MAX_SLOTS_128 = 448
+_SPLIT_K_MAX_BASE_TASKS = 448
 
 
 def _ceil_div(x: int, y: int) -> int:
@@ -44,12 +46,51 @@ def _align_up(x: int, alignment: int = _ALIGN) -> int:
     return _ceil_div(x, alignment) * alignment
 
 
-def _coalesced_eligible(max_tokens: int, num_topk: int, fc1_tile_n: int = 128) -> bool:
-    return (
-        int(fc1_tile_n) in (64, 128)
-        and 2 <= int(max_tokens) <= _COALESCED_MAX_TOKENS
-        and int(max_tokens) * int(num_topk) <= _COALESCED_MAX_PAIRS
-    )
+def _coalesced_eligible(
+    max_tokens: int,
+    num_topk: int,
+    fc1_tile_n: int = 128,
+    *,
+    k: int | None = None,
+    fc1_split_k: bool = True,
+    sm_count: int | None = None,
+) -> bool:
+    cap = int(max_tokens)
+    if (
+        int(fc1_tile_n) not in (64, 128)
+        or cap < 1
+        or cap > _COALESCED_MAX_TOKENS
+        or cap * int(num_topk) > _COALESCED_MAX_PAIRS
+    ):
+        return False
+    if cap == 1:
+        # M=1 coalescing is only profitable when dynamic FC1 split-K can actually split K
+        # across abundant SMs (SM121 / low-SM GPUs have max_active_clusters=12 forcing sk=1).
+        if not bool(fc1_split_k):
+            return False
+        if sm_count is not None and int(sm_count) < 64:
+            return False
+        if k is not None:
+            k128 = int(k) // 128
+            if not any(k128 % s == 0 and k128 >= 4 * s for s in (10, 8, 5, 4, 2)):
+                return False
+    return True
+
+
+def _split_k_buffer_sizes(
+    max_tokens: int, num_topk: int, n: int
+) -> tuple[int, int, int]:
+    """Return (max_group_rows, partials_bytes, max_base_tasks) for FC1 split-K."""
+    cap = int(max_tokens)
+    rows = cap * int(num_topk)
+    if cap > _COALESCED_MAX_TOKENS or rows > _COALESCED_MAX_PAIRS:
+        return 1, 4, 0
+    max_group_rows = min(rows, 8)
+    n_tiles_128 = _ceil_div(n, 128)
+    max_slots_128 = min(_SPLIT_K_MAX_SLOTS_128, rows * n_tiles_128 * 10)
+    partials_bytes = max_slots_128 * max_group_rows * 2 * 128 * 4
+    max_base_tasks = min(_SPLIT_K_MAX_BASE_TASKS, rows * _ceil_div(n, 64))
+    return max_group_rows, partials_bytes, max_base_tasks
 
 
 @program_cache
@@ -78,6 +119,10 @@ def _layout(
         if cap <= _COALESCED_MAX_TOKENS and rows <= _COALESCED_MAX_PAIRS
         else 4
     )
+    _, split_k_partials_bytes, max_split_base_tasks = _split_k_buffer_sizes(
+        cap, topk, n
+    )
+    split_k_arrive_bytes = max(1, max_split_base_tasks) * 4
     regions = (
         ("a_values", cap * k),
         ("a_scales", cap * (k // 32)),
@@ -86,6 +131,8 @@ def _layout(
         ("intermediate", rows * n_padded + rows * n_tiles * 4),
         ("coalesce_meta", coalesce_meta_bytes),
         ("route_outputs", route_outputs_bytes),
+        ("split_k_partials", split_k_partials_bytes),
+        ("split_k_arrive", split_k_arrive_bytes),
     )
     offset = 0
     result: dict[str, tuple[int, int]] = {}
@@ -128,7 +175,19 @@ class _DirectW4A8CompactLaunch:
         fc1_pipeline_stages: int = 2,
         coalesced: bool | None = None,
         use_pdl: bool = False,
+        fc1_split_k: bool = True,
+        sm_count: int | None = None,
     ):
+        if sm_count is None:
+            if not torch.cuda.is_available():
+                raise ValueError(
+                    "W4A8CompactMicroKernel requires explicit sm_count when no CUDA device is available"
+                )
+            resolved_sm_count = int(get_active_sm_count(torch.cuda.current_device()))
+        else:
+            resolved_sm_count = int(sm_count)
+        if resolved_sm_count <= 0:
+            raise ValueError(f"sm_count must be positive, got {resolved_sm_count}")
         self.capacity = max_tokens
         self.topk = num_topk
         self.k = k
@@ -143,7 +202,14 @@ class _DirectW4A8CompactLaunch:
             fast_math=fast_math,
         )
         if coalesced is None:
-            self.coalesced = _coalesced_eligible(max_tokens, num_topk, fc1_tile_n)
+            self.coalesced = _coalesced_eligible(
+                max_tokens,
+                num_topk,
+                fc1_tile_n,
+                k=k,
+                fc1_split_k=fc1_split_k,
+                sm_count=resolved_sm_count,
+            )
         else:
             self.coalesced = bool(coalesced)
             if self.coalesced and (
@@ -168,11 +234,31 @@ class _DirectW4A8CompactLaunch:
         # (coalesce -> FC1 -> FC2 -> topk_sum). The non-coalesced path dispatches
         # materialized phase-2 kernels that keep standard launch ordering.
         self.use_pdl = bool(use_pdl) and self.coalesced
+        self.fc1_split_k = bool(fc1_split_k) and self.coalesced
+        self.sm_count = resolved_sm_count
+        max_group_rows, partials_bytes, max_base_tasks = _split_k_buffer_sizes(
+            self.capacity, self.topk, self.n
+        )
+        self.split_k_partials_floats = max(1, partials_bytes // 4)
+        self.split_k_arrive_len = max(1, max_base_tasks)
         if self.coalesced:
             max_pairs = self.capacity * self.topk
-            self.coalesce = W4A8CompactCoalesceRoutesKernel(
-                max_pairs, experts, use_pdl=self.use_pdl
-            )
+            if self.fc1_split_k:
+                slot_bytes = max_group_rows * 2 * fc1_tile_n * 4
+                max_split_slots = partials_bytes // slot_bytes
+                fc1_min_blocks = (
+                    4 if (fc1_tile_n == 64 or fc1_pipeline_stages == 1) else 2
+                )
+                split_k_target_tasks = self.sm_count * fc1_min_blocks
+                # Cap base tasks at split_k_target_tasks // 4 to stay in the
+                # winning sk >= 4 regime and avoid sk = 2 drag on SM120.
+                split_k_max_base_tasks = max(1, split_k_target_tasks // 4)
+                max_split_base_tasks = min(max_base_tasks, split_k_max_base_tasks)
+            else:
+                max_split_slots = 0
+                max_split_base_tasks = 0
+                split_k_target_tasks = 0
+                split_k_max_base_tasks = 0
             self.projection = W4A8CompactCoalescedFC1Kernel(
                 k,
                 n,
@@ -185,6 +271,21 @@ class _DirectW4A8CompactLaunch:
                 fuse_input_quantization=self.fuse_input_quantization,
                 pipeline_stages=fc1_pipeline_stages,
                 use_pdl=self.use_pdl,
+                max_group_rows=max_group_rows,
+                max_split_slots=max_split_slots,
+                max_split_base_tasks=max_split_base_tasks,
+                split_k_target_tasks=split_k_target_tasks,
+                split_k_max_base_tasks=split_k_max_base_tasks,
+            )
+            self.coalesce = W4A8CompactCoalesceRoutesKernel(
+                max_pairs,
+                experts,
+                use_pdl=self.use_pdl,
+                max_split_base_tasks=(
+                    self.projection.split_k_max_base_tasks
+                    if self.projection.split_k_enabled
+                    else 0
+                ),
             )
             self.phase2 = W4A8CompactCoalescedFC2Kernel(
                 k,
@@ -266,6 +367,8 @@ class _DirectW4A8CompactLaunch:
         projections_ptr: cute.Pointer,
         coalesce_meta_ptr: cute.Pointer,
         route_outputs_ptr: cute.Pointer,
+        split_k_partials_ptr: cute.Pointer,
+        split_k_arrive_ptr: cute.Pointer,
         token_weights_ptr: cute.Pointer,
         topk_ids_ptr: cute.Pointer,
         alpha1_ptr: cute.Pointer,
@@ -334,7 +437,19 @@ class _DirectW4A8CompactLaunch:
             route_outputs = cute.make_tensor(
                 route_outputs_ptr, cute.make_layout((pairs * self.k,))
             )
-            self.coalesce(topk_ids, coalesce_meta, num_pairs, stream)
+            split_k_partials = cute.make_tensor(
+                split_k_partials_ptr, cute.make_layout((self.split_k_partials_floats,))
+            )
+            split_k_arrive = cute.make_tensor(
+                split_k_arrive_ptr, cute.make_layout((self.split_k_arrive_len,))
+            )
+            self.coalesce(
+                topk_ids,
+                coalesce_meta,
+                num_pairs,
+                stream,
+                split_k_arrive=split_k_arrive,
+            )
             source_a = cute.make_tensor(
                 source_a_ptr, cute.make_layout((self.capacity * self.k,))
             )
@@ -353,6 +468,8 @@ class _DirectW4A8CompactLaunch:
                 num_pairs,
                 max_active_clusters,
                 stream,
+                split_k_partials=split_k_partials,
+                split_k_arrive=split_k_arrive,
             )
             self.phase2(
                 intermediate,
@@ -455,8 +572,12 @@ def _compiled_direct_w4a8_compact_cached(
     fc1_pipeline_stages: int,
     coalesced: bool | None,
     use_pdl: bool,
+    fc1_split_k: bool,
+    sm_count: int,
 ):
     use_pdl = bool(use_pdl)
+    fc1_split_k = bool(fc1_split_k)
+    sm_count = max(1, int(sm_count))
     launch = _DirectW4A8CompactLaunch(
         max_tokens=max_tokens,
         num_topk=num_topk,
@@ -474,6 +595,8 @@ def _compiled_direct_w4a8_compact_cached(
         fc1_pipeline_stages=fc1_pipeline_stages,
         coalesced=coalesced,
         use_pdl=use_pdl,
+        fc1_split_k=fc1_split_k,
+        sm_count=sm_count,
     )
     ids_type = cutlass.Int32 if ids_dtype == torch.int32 else cutlass.Int64
 
@@ -502,6 +625,8 @@ def _compiled_direct_w4a8_compact_cached(
             fc1_pipeline_stages,
             bool(launch.coalesced),
             use_pdl,
+            bool(launch.fc1_split_k),
+            sm_count,
         ),
     )
     return b12x_compile(
@@ -515,6 +640,8 @@ def _compiled_direct_w4a8_compact_cached(
         dummy(cutlass.BFloat16),
         dummy(cutlass.Int32, 4),
         dummy(cutlass.BFloat16),
+        dummy(cutlass.Float32),
+        dummy(cutlass.Int32, 4),
         dummy(cutlass.Float32, 4),
         dummy(ids_type, 4 if ids_dtype == torch.int32 else 8),
         dummy(cutlass.Float32),
@@ -529,7 +656,7 @@ def _compiled_direct_w4a8_compact_cached(
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
             "moe.w4a8.compact_micro",
-            44,
+            51,
             (
                 max_tokens,
                 num_topk,
@@ -548,6 +675,8 @@ def _compiled_direct_w4a8_compact_cached(
                 fc1_pipeline_stages,
                 bool(launch.coalesced),
                 bool(launch.use_pdl),
+                bool(launch.fc1_split_k),
+                sm_count,
             ),
         ),
     )
@@ -572,15 +701,20 @@ def _compiled_direct_w4a8_compact(
     fc1_pipeline_stages: int = 2,
     coalesced: bool | None = None,
     use_pdl: bool | None = None,
+    fc1_split_k: bool = True,
+    sm_count: int | None = None,
 ):
     resolved_pdl = (
         sm120_consumer_pdl_enabled(
             device_index,
             env_var="B12X_W4A8_COMPACT_PDL",
-            default=(get_sm_version(device_index) == 121),
+            default=(get_sm_version(device_index) >= 120),
         )
         if use_pdl is None
         else bool(use_pdl)
+    )
+    resolved_sms = (
+        get_active_sm_count(device_index) if sm_count is None else int(sm_count)
     )
     return _compiled_direct_w4a8_compact_cached(
         device_index,
@@ -601,6 +735,8 @@ def _compiled_direct_w4a8_compact(
         fc1_pipeline_stages,
         coalesced,
         resolved_pdl,
+        bool(fc1_split_k),
+        resolved_sms,
     )
 
 
@@ -651,6 +787,7 @@ def launch_w4a8_compact_micro(
     prequant_a_scales: torch.Tensor | None = None,
     coalesced: bool | None = None,
     use_pdl: bool | None = None,
+    fc1_split_k: bool = True,
 ) -> torch.Tensor:
     """Run compact W4A8 projections and ordered route reduction into output."""
     if max_active_clusters is not None and max_active_clusters <= 0:
@@ -702,6 +839,8 @@ def launch_w4a8_compact_micro(
     projections = region("projections")
     coalesce_meta = region("coalesce_meta")
     route_outputs = region("route_outputs")
+    split_k_partials = region("split_k_partials")
+    split_k_arrive = region("split_k_arrive")
     if has_prequant:
         if (
             prequant_a_values.dtype != torch.uint8
@@ -749,6 +888,7 @@ def launch_w4a8_compact_micro(
         fc1_pipeline_stages,
         coalesced,
         use_pdl,
+        fc1_split_k,
     )
     ids = topk_ids.reshape(-1)
     weights = topk_weights.reshape(-1)
@@ -762,6 +902,8 @@ def launch_w4a8_compact_micro(
         _ptr(cutlass.BFloat16, projections),
         _ptr(cutlass.Int32, coalesce_meta, align=4),
         _ptr(cutlass.BFloat16, route_outputs),
+        _ptr(cutlass.Float32, split_k_partials),
+        _ptr(cutlass.Int32, split_k_arrive, align=4),
         _ptr(cutlass.Float32, weights, align=4),
         _ptr(
             cutlass.Int32 if ids.dtype == torch.int32 else cutlass.Int64,

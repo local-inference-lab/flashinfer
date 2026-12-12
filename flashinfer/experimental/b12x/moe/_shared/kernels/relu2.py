@@ -79,7 +79,10 @@ class MoEDynamicKernelRelu2(MoEDynamicKernelBackend):
         mxfp6_fmt_a: str | None = None,
         mxfp6_fmt_b: str | None = None,
         csf_inline_scales: bool = False,
+        csf_inline_phase2: bool = False,
         materialized_fc1_cta_budget: int = 2,
+        split_phase_launch: int = 0,
+        skip_zero_scatter: bool = False,
     ):
         super().__init__(
             sf_vec_size,
@@ -107,7 +110,10 @@ class MoEDynamicKernelRelu2(MoEDynamicKernelBackend):
             mxfp6_fmt_a=mxfp6_fmt_a,
             mxfp6_fmt_b=mxfp6_fmt_b,
             csf_inline_scales=csf_inline_scales,
+            csf_inline_phase2=csf_inline_phase2,
             materialized_fc1_cta_budget=materialized_fc1_cta_budget,
+            split_phase_launch=split_phase_launch,
+            skip_zero_scatter=skip_zero_scatter,
         )
 
 

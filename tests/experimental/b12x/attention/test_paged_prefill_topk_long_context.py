@@ -392,3 +392,175 @@ def test_paged_topk_512_high_page_ids_graph_replay(
     _assert_selects_true_topk(
         scene, selected, output_physical_slots=output_physical_slots
     )
+
+
+@pytest.mark.parametrize("pass_active_width", [False, True])
+def test_packed_contiguous_unsorted_seqlens_and_empty_trailing_chunks(
+    monkeypatch,
+    pass_active_width: bool,
+) -> None:
+    """Unsorted seqlens with a short tail row must still gather live earlier rows."""
+    device = torch.device("cuda")
+    max_seqlen = 6144
+    table_tokens = 12288
+    width_blocks = table_tokens // _PAGE
+    total_pages = _PAGE_START + width_blocks + 8
+    topk = 512
+
+    q_fp8 = torch.full(
+        (_ROWS, _NUM_HEADS, 128), 0.5, dtype=torch.float32, device=device
+    ).to(torch.float8_e4m3fn)
+    weights = torch.ones((_ROWS, _NUM_HEADS), dtype=torch.float32, device=device)
+    token_scores = torch.linspace(
+        0.25, 1.25, max_seqlen, dtype=torch.float32, device=device
+    )
+    raw_k = torch.zeros((total_pages * _PAGE, 128), dtype=torch.float32, device=device)
+    raw_k[_PAGE_START * _PAGE : _PAGE_START * _PAGE + max_seqlen] = (
+        token_scores.unsqueeze(1).expand(-1, 128)
+    )
+    index_k_cache = pack_paged_index_k_cache_reference(raw_k)
+
+    # Deliberately unsorted seqlens: longest row is at index 0, tail row is short,
+    # and one row is empty (seqlen == 0). Trailing chunk [8192, 12288) is past max_seqlen.
+    per_row_seqlens = [max_seqlen, 4096, 2048, 0, 5120, 1024, 3072, 256] + [128] * (
+        _ROWS - 8
+    )
+    seqlens = torch.tensor(per_row_seqlens, dtype=torch.int32, device=device)
+    shared_page_table = _make_real_page_table(
+        page_starts=[_PAGE_START],
+        seqlens=[table_tokens],
+        width_blocks=width_blocks,
+        device=device,
+    )
+    real_page_table = shared_page_table.expand(_ROWS, -1)
+    ref_logits = _paged_index_logits(
+        q_fp8=q_fp8,
+        weights=weights,
+        index_k_cache=index_k_cache,
+        real_page_table=real_page_table,
+        seqlens=seqlens,
+    )
+
+    monkeypatch.setenv("B12X_PAGED_INDEX_SUPERTILE_K", "4096")
+    active_width = (
+        torch.tensor([max_seqlen], dtype=torch.int32, device=device)
+        if pass_active_width
+        else None
+    )
+    binding = _bind_paged_indexer(
+        device=device,
+        num_heads=_NUM_HEADS,
+        rows=_ROWS,
+        width_blocks=width_blocks,
+        topk=topk,
+        real_page_table=real_page_table,
+        seqlens=seqlens,
+        supertile_k=4096,
+        active_width=active_width,
+        shared_page_table=True,
+        route="packed_contiguous",
+        output_physical_slots=False,
+    )
+    prepare_paged_indexer_metadata(
+        real_page_table=real_page_table,
+        cache_seqlens_int32=seqlens,
+        expected_num_q_heads=_NUM_HEADS,
+        build_schedule=False,
+        shared_page_table=True,
+    )
+    selected = torch.empty((_ROWS, topk), dtype=torch.int32, device=device)
+    clear_indexer_caches()
+    index_topk_fp8(
+        q_fp8=q_fp8,
+        weights=weights.unsqueeze(-1),
+        index_k_cache=index_k_cache,
+        topk=topk,
+        expected_num_q_heads=_NUM_HEADS,
+        binding=binding,
+        out_indices=selected,
+        supertile_k=4096,
+    )
+    torch.cuda.synchronize(device)
+
+    for row_idx, row_len in enumerate(per_row_seqlens):
+        row = selected[row_idx].long()
+        valid_count = min(row_len, topk)
+        valid_mask = row >= 0
+        assert int(valid_mask.sum().item()) == valid_count
+        if valid_count == 0:
+            assert bool((row == -1).all())
+            continue
+        valid_ids = row[valid_mask]
+        assert bool(((valid_ids >= 0) & (valid_ids < row_len)).all())
+        assert len(set(valid_ids.tolist())) == valid_count
+        if row_len >= topk:
+            kth = torch.topk(ref_logits[row_idx, :row_len], topk).values[-1]
+            got_scores = ref_logits[row_idx, valid_ids]
+            assert float(got_scores.min().item()) >= float(kth.item()) - 1e-4
+
+
+def test_prepare_shared_paged_supertile_avoids_allocation_when_max_seqlen_omitted() -> (
+    None
+):
+    """Omitting active_width passes has_max_seqlen=0 with no amax reduction or temp tensor."""
+    from b12x.attention.dsa_indexer import paged as paged_mod
+
+    captured_calls: list[tuple[tuple, dict]] = []
+
+    class _RecordingLauncher:
+        def __getitem__(self, grid):
+            def _call(*args):
+                captured_calls.append((grid, args))
+
+            return _call
+
+    class _StubScratch:
+        def get_indexer_gather_outputs(self, *, row_count: int):
+            return (
+                torch.empty((row_count, 128), dtype=torch.uint8),
+                torch.empty((row_count, 4), dtype=torch.uint8),
+            )
+
+        def get_indexer_contiguous_lengths(self, *, row_count: int):
+            return torch.empty((row_count,), dtype=torch.int32)
+
+        def get_paged_indexer_runtime_lengths(self, *, row_count: int):
+            return torch.empty((row_count,), dtype=torch.int32)
+
+    cache = torch.empty((4, 64 * 132), dtype=torch.uint8)
+    page_table = torch.zeros((8, 4), dtype=torch.int32)
+    seqlens = torch.tensor([128, 64, 0, 256, 32, 16, 8, 4], dtype=torch.int32)
+    active_width = torch.tensor([256], dtype=torch.int32)
+    launcher = _RecordingLauncher()
+
+    paged_mod._prepare_shared_paged_supertile(
+        index_k_cache=cache,
+        real_page_table=page_table,
+        seqlens_per_query=seqlens,
+        max_seqlen=None,
+        scratch=_StubScratch(),
+        q_rows=8,
+        page_table_width=4,
+        page_begin=0,
+        supertile_tokens=256,
+        launcher=launcher,
+    )
+    paged_mod._prepare_shared_paged_supertile(
+        index_k_cache=cache,
+        real_page_table=page_table,
+        seqlens_per_query=seqlens,
+        max_seqlen=active_width,
+        scratch=_StubScratch(),
+        q_rows=8,
+        page_table_width=4,
+        page_begin=0,
+        supertile_tokens=256,
+        launcher=launcher,
+    )
+
+    assert len(captured_calls) == 2
+    # args[3] = max_seqlen_arg, args[4] = has_max_seqlen
+    assert captured_calls[0][1][3] is seqlens
+    assert captured_calls[0][1][4] == 0
+    assert captured_calls[1][1][3] is active_width
+    assert captured_calls[1][1][4] == 1

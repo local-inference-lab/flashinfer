@@ -851,6 +851,7 @@ class TPMoEPlan:
     dynamic_physical_tiles: int | None = None
     dynamic_task_capacity: int | None = None
     reserve_sms: int = 0
+    skip_zero_scatter: bool = False
 
     @property
     def deterministic_output(self) -> bool:
@@ -890,6 +891,7 @@ class TPMoEScratchCaps:
     w4a16_a4_prefill_fused_sum: bool | None = None
     prequantized_input: bool = False
     reserve_sms: int = 0
+    skip_zero_scatter: bool = False
     exl3_roofline: bool | None = None
     exl3_prefill_mode: str | None = None
     # TrellisMX: the largest m the small-M arm serves for this variant (0: the
@@ -1118,7 +1120,11 @@ class TPMoEScratchPlan:
         output_expert_map: torch.Tensor | None = None,
         a_scales: torch.Tensor | None = None,
         scales_expanded: bool = False,
+        skip_w1_csf_decode: bool = False,
         a4_prefill: bool | None = None,
+        skip_zero_scatter: bool | None = None,
+        pre_phase2_event: torch.cuda.Event | None = None,
+        pre_phase2_stream: int = 0,
         _w4a16_launches: object | None = None,
     ) -> "TPMoEFP4Binding":
         """Bind live tensors to this scratch plan.
@@ -1164,19 +1170,44 @@ class TPMoEScratchPlan:
                 raise ValueError(
                     "a_scales requires a prequantized_input TP MoE scratch plan"
                 )
+            a_strided_ok = (
+                a.ndim == 2
+                and a.stride(1) == 1
+                and a.stride(0) >= int(a.shape[1])
+                and a.stride(0) % 16 == 0
+            )
             if (
                 a.dtype != torch.float8_e4m3fn
-                or not a.is_contiguous()
+                or not (a.is_contiguous() or a_strided_ok)
                 or a.data_ptr() % 16
             ):
                 raise ValueError(
-                    "prequantized MoE input a must be contiguous 16B-aligned float8_e4m3fn"
+                    "prequantized MoE input a must be 16B-aligned float8_e4m3fn "
+                    "with stride(1) == 1, stride(0) >= K, and stride(0) % 16 == 0"
                 )
+            if not a.is_contiguous():
+                from ._preparation import _plan_uses_split_materialized_dynamic
+
+                if not _plan_uses_split_materialized_dynamic(
+                    self.launch_plan, self.caps
+                ):
+                    raise ValueError(
+                        "strided prequantized MoE input a is only supported by the "
+                        "split-materialized dynamic W4A8 path"
+                    )
+            scales_strided_ok = (
+                a_scales.ndim in (2, 3)
+                and a_scales.stride(-1) == 1
+                and a_scales.stride(-2) >= int(a.shape[1]) // 32
+                and a_scales.stride(-2) % 4 == 0
+                and (a_scales.ndim == 2 or int(a_scales.shape[0]) == 1)
+            )
             if (
                 a_scales.dtype not in (torch.uint8, torch.float8_e8m0fnu)
                 or a_scales.device != a.device
-                or not a_scales.is_contiguous()
-                or a_scales.data_ptr() % 16
+                or not (a_scales.is_contiguous() or scales_strided_ok)
+                or a_scales.data_ptr() % 4
+                or (a_scales.is_contiguous() and a_scales.data_ptr() % 16)
                 or tuple(a_scales.shape)
                 not in (
                     (int(a.shape[0]), int(a.shape[1]) // 32),
@@ -1184,8 +1215,19 @@ class TPMoEScratchPlan:
                 )
             ):
                 raise ValueError(
-                    "prequantized MoE a_scales must be contiguous 16B-aligned [M, K//32] UE8M0"
+                    "prequantized MoE a_scales must be contiguous 16B-aligned or "
+                    "strided 4B-aligned [M, K//32] UE8M0"
                 )
+            if not a_scales.is_contiguous():
+                from ._preparation import _plan_uses_split_materialized_dynamic
+
+                if not _plan_uses_split_materialized_dynamic(
+                    self.launch_plan, self.caps
+                ):
+                    raise ValueError(
+                        "strided prequantized MoE a_scales is only supported by the "
+                        "split-materialized dynamic W4A8 path"
+                    )
         elif self.caps.prequantized_input:
             raise ValueError("prequantized_input TP MoE scratch plan requires a_scales")
         scratch_storage = scratch_tensor(scratch, self._scratch_specs, owner="TP MoE")
@@ -1378,13 +1420,41 @@ class TPMoEScratchPlan:
             smallm_plan = _trellismx_smallm_plan(
                 experts, top_k=int(self.caps.num_topk), max_tokens=smallm_tokens
             )
-        return replace(
+        resolved_skip_zero_scatter = (
+            bool(self.caps.skip_zero_scatter)
+            if skip_zero_scatter is None
+            else bool(skip_zero_scatter)
+        )
+        bound = replace(
             binding,
             scales_expanded=bool(scales_expanded),
+            skip_w1_csf_decode=bool(skip_w1_csf_decode),
+            skip_zero_scatter=resolved_skip_zero_scatter,
+            pre_phase2_event=pre_phase2_event,
+            pre_phase2_stream=int(pre_phase2_stream),
             trellismx_smallm_tokens=smallm_tokens,
             trellismx_smallm_plan=smallm_plan,
             trellismx_smallm_scratch=smallm_scratch,
         )
+        if (
+            bound.skip_w1_csf_decode
+            and not bound.scales_expanded
+            and experts.nvfp4_csf is not None
+            and self.launch_plan is not None
+            and not self.launch_plan.decode_config.csf_inline_scales
+            and not _binding_uses_asym_csf_phase2(bound)
+        ):
+            required_p2 = (
+                experts.nvfp4_csf.plane2_programs
+                if bound.route_expert_map is None
+                else experts.nvfp4_csf.mapped_plane2_programs
+            )
+            if required_p2 is None:
+                raise ValueError(
+                    "skip_w1_csf_decode=True requires inline CSF, asymmetric Phase-2 CSF, "
+                    "or prepared plane2_programs"
+                )
+        return bound
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -1490,6 +1560,8 @@ class TPMoEFP4Binding:
     a4_prefill_launches: object | None = None
     # The caller expanded every expert's NVFP4-CSF scales with expand_scales().
     scales_expanded: bool = False
+    # Half-B reuse under asymmetric Phase-2 CSF: skip plane-1 w1_blockscale decode.
+    skip_w1_csf_decode: bool = False
     a_scales: torch.Tensor | None = None
     csf_route_pack: bool = False
     csf_inline_scales_validated: bool = False
@@ -1499,6 +1571,10 @@ class TPMoEFP4Binding:
     exl3_roofline_buffers: object | None = None
     compiler_scratch: torch.Tensor | None = None
     compiler_a4_prefill: bool | None = None
+    share_csf_sfb: bool = False
+    skip_zero_scatter: bool = False
+    pre_phase2_event: torch.cuda.Event | None = None
+    pre_phase2_stream: int = 0
     router_logits: torch.Tensor | None = None
     selected_logits: torch.Tensor | None = None
     correction_bias: torch.Tensor | None = None
@@ -1510,6 +1586,7 @@ class TPMoEFP4Binding:
     # and the launch configuration its prepared plan selected (``compiler_scratch``
     # carries the arena). Both are None for every other implementation.
     p8_launch: object | None = None
+    p8_reserve_sms: int = 0
     # TrellisMX: the largest m the small-M arm serves, as the plan that made
     # this binding declared it (0: the grouped arm serves every m). A prepared
     # plan stamps the value it compiled; a raw scratch plan stamps its caps'
@@ -1523,10 +1600,14 @@ class TPMoEFP4Binding:
     trellismx_smallm_plan: object | None = None
     trellismx_smallm_scratch: object | None = None
 
-    def run(self) -> torch.Tensor:
+    def run(
+        self,
+        *,
+        pre_phase2_event: torch.cuda.Event | None = None,
+    ) -> torch.Tensor:
         from .api import run
 
-        return run(binding=self)
+        return run(binding=self, pre_phase2_event=pre_phase2_event)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -2486,6 +2567,655 @@ def _prequant_route_scatter_kernel(
     tl.store(task_valid_rows + meta_idx, valid_rows, mask=is_tile_first)
 
 
+# =============================================================================
+# Wave 32.2-2C: SMEM-Privatized CuTeDSL Prequant Route (Zero Global Atomics)
+# =============================================================================
+
+_SMEM_PREQUANT_MAX_GRID = 64
+_SMEM_PREQUANT_ROUTES_PER_CTA = 512
+_SMEM_PREQUANT_THREADS = 256
+# Prefix/scatter holds 3 int32[num_experts] arrays + warp scratch in static SMEM;
+# 3072 experts = 36.9 KiB (< 48 KiB default static SMEM ceiling).
+_SMEM_PREQUANT_MAX_EXPERTS = 3072
+_SMEM_PREQUANT_CACHE: dict[tuple[object, ...], object] = {}
+register_program_cache(_SMEM_PREQUANT_CACHE)
+
+
+def _smem_prequant_route_supported(num_experts: int) -> bool:
+    """Return True when SMEM-privatized CuTeDSL prequant routing fits static SMEM."""
+    return 1 <= int(num_experts) <= _SMEM_PREQUANT_MAX_EXPERTS
+
+
+def _make_smem_prequant_ops():
+    from b12x._lib.intrinsics.memory import shared_ptr_to_u32 as _shared_ptr_to_u32
+    from cutlass._mlir.dialects import llvm as _llvm
+    from cutlass.cutlass_dsl import T as _T, dsl_user_op as _dsl_user_op
+
+    @_dsl_user_op
+    def _red_shared_add_u32(
+        smem_addr: cutlass.Uint32, val: cutlass.Int32, *, loc=None, ip=None
+    ) -> None:
+        _llvm.inline_asm(
+            None,
+            [
+                cutlass.Uint32(smem_addr).ir_value(loc=loc, ip=ip),
+                cutlass.Int32(val).ir_value(loc=loc, ip=ip),
+            ],
+            "red.shared.add.u32 [$0], $1;",
+            "r,r",
+            has_side_effects=True,
+            is_align_stack=False,
+            asm_dialect=_llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+
+    @_dsl_user_op
+    def _atom_shared_add_i32(
+        smem_addr: cutlass.Uint32, val: cutlass.Int32, *, loc=None, ip=None
+    ) -> cutlass.Int32:
+        return cutlass.Int32(
+            _llvm.inline_asm(
+                _T.i32(),
+                [
+                    cutlass.Uint32(smem_addr).ir_value(loc=loc, ip=ip),
+                    cutlass.Int32(val).ir_value(loc=loc, ip=ip),
+                ],
+                "atom.shared.add.u32 $0, [$1], $2;",
+                "=r,r,r",
+                has_side_effects=True,
+                is_align_stack=False,
+                asm_dialect=_llvm.AsmDialect.AD_ATT,
+                loc=loc,
+                ip=ip,
+            )
+        )
+
+    return _red_shared_add_u32, _atom_shared_add_i32, _shared_ptr_to_u32
+
+
+_red_shared_add_u32, _atom_shared_add_i32, _smem_prequant_ptr_to_u32 = (
+    _make_smem_prequant_ops()
+)
+
+
+class _SmemPrequantRouteHistKernel:
+    """Kernel 1 (W32.2-2C): Per-CTA SMEM histogram + scalar counter zeroing (0 global atomics)."""
+
+    def __init__(
+        self,
+        num_experts: int,
+        reset_barrier: bool,
+        ids_is_i32: bool,
+    ) -> None:
+        self.num_experts = int(num_experts)
+        self.reset_barrier = bool(reset_barrier)
+        self.ids_is_i32 = bool(ids_is_i32)
+        self.e_iters = (
+            self.num_experts + _SMEM_PREQUANT_THREADS - 1
+        ) // _SMEM_PREQUANT_THREADS
+
+    @cute.jit
+    def __call__(
+        self,
+        topk_ids: cute.Pointer,
+        cta_counts: cute.Pointer,
+        barrier_count: cute.Pointer,
+        barrier_epoch: cute.Pointer,
+        task_head: cute.Pointer,
+        p2_task_head: cute.Pointer,
+        live_routes: Int32,
+        grid_x: Int32,
+        stream: cuda.CUstream,
+    ) -> None:
+        self.kernel(
+            topk_ids,
+            cta_counts,
+            barrier_count,
+            barrier_epoch,
+            task_head,
+            p2_task_head,
+            live_routes,
+            grid_x,
+        ).launch(
+            grid=(grid_x, 1, 1),
+            block=(_SMEM_PREQUANT_THREADS, 1, 1),
+            stream=stream,
+        )
+
+    @cute.kernel
+    def kernel(
+        self,
+        topk_ids: cute.Pointer,
+        cta_counts: cute.Pointer,
+        barrier_count: cute.Pointer,
+        barrier_epoch: cute.Pointer,
+        task_head: cute.Pointer,
+        p2_task_head: cute.Pointer,
+        live_routes: Int32,
+        grid_x: Int32,
+    ) -> None:
+        tidx, _, _ = cute.arch.thread_idx()
+        bidx, _, _ = cute.arch.block_idx()
+        tid = Int32(tidx)
+        cta = Int32(bidx)
+
+        smem = cutlass.utils.SmemAllocator()
+        smem_hist = smem.allocate_tensor(
+            Int32, cute.make_layout((self.num_experts,), stride=(1,)), 16
+        )
+        smem_hist_base = _smem_prequant_ptr_to_u32(smem_hist.iterator)
+
+        for it in cutlass.range_constexpr(self.e_iters):
+            e = Int32(it * _SMEM_PREQUANT_THREADS) + tid
+            if e < Int32(self.num_experts):
+                smem_hist[e] = Int32(0)
+
+        if cta == Int32(0) and tid == Int32(0):
+            task_head[0] = Int32(0)
+            p2_task_head[0] = Int32(0)
+            if cutlass.const_expr(self.reset_barrier):
+                barrier_count[0] = Int32(0)
+                barrier_epoch[0] = Int32(0)
+        cute.arch.sync_threads()
+
+        chunk = (live_routes + grid_x - Int32(1)) // grid_x
+        start = cta * chunk
+        end = start + chunk
+        if end > live_routes:
+            end = live_routes
+
+        i = start + tid
+        while i < end:
+            if cutlass.const_expr(self.ids_is_i32):
+                e_raw = Int32(topk_ids[i])
+                if e_raw >= Int32(0) and e_raw < Int32(self.num_experts):
+                    _red_shared_add_u32(
+                        smem_hist_base + cutlass.Uint32(e_raw << Int32(2)),
+                        Int32(1),
+                    )
+            else:
+                e_raw64 = cutlass.Int64(topk_ids[i])
+                if e_raw64 >= cutlass.Int64(0) and e_raw64 < cutlass.Int64(
+                    self.num_experts
+                ):
+                    e32 = Int32(e_raw64)
+                    _red_shared_add_u32(
+                        smem_hist_base + cutlass.Uint32(e32 << Int32(2)),
+                        Int32(1),
+                    )
+            i = i + Int32(_SMEM_PREQUANT_THREADS)
+        cute.arch.sync_threads()
+
+        out_row = cta * Int32(self.num_experts)
+        for it in cutlass.range_constexpr(self.e_iters):
+            e = Int32(it * _SMEM_PREQUANT_THREADS) + tid
+            if e < Int32(self.num_experts):
+                cta_counts[out_row + e] = smem_hist[e]
+
+
+class _SmemPrequantRoutePrefixScatterKernel:
+    """Kernel 2 (W32.2-2C): Cross-CTA prefix sum + zero-global-atomic scatter."""
+
+    def __init__(
+        self,
+        num_experts: int,
+        num_topk: int,
+        tile_m: int,
+        full_route_plan: bool,
+        store_pair_idx: bool,
+        ids_is_i32: bool,
+    ) -> None:
+        self.num_experts = int(num_experts)
+        self.num_topk = int(num_topk)
+        self.tile_m = int(tile_m)
+        self.full_route_plan = bool(full_route_plan)
+        self.store_pair_idx = bool(store_pair_idx)
+        self.ids_is_i32 = bool(ids_is_i32)
+        self.e_iters = (
+            self.num_experts + _SMEM_PREQUANT_THREADS - 1
+        ) // _SMEM_PREQUANT_THREADS
+
+    @cute.jit
+    def __call__(
+        self,
+        topk_ids: cute.Pointer,
+        topk_weights: cute.Pointer,
+        cta_counts: cute.Pointer,
+        row_counts: cute.Pointer,
+        expert_write_rows: cute.Pointer,
+        expert_tile_base: cute.Pointer,
+        token_map: cute.Pointer,
+        token_weights: cute.Pointer,
+        task_expert: cute.Pointer,
+        task_valid_rows: cute.Pointer,
+        live_routes: Int32,
+        gate_tile_cnt: Int32,
+        hist_grid_x: Int32,
+        launch_grid_x: Int32,
+        stream: cuda.CUstream,
+    ) -> None:
+        self.kernel(
+            topk_ids,
+            topk_weights,
+            cta_counts,
+            row_counts,
+            expert_write_rows,
+            expert_tile_base,
+            token_map,
+            token_weights,
+            task_expert,
+            task_valid_rows,
+            live_routes,
+            gate_tile_cnt,
+            hist_grid_x,
+        ).launch(
+            grid=(launch_grid_x, 1, 1),
+            block=(_SMEM_PREQUANT_THREADS, 1, 1),
+            stream=stream,
+        )
+
+    @cute.kernel
+    def kernel(
+        self,
+        topk_ids: cute.Pointer,
+        topk_weights: cute.Pointer,
+        cta_counts: cute.Pointer,
+        row_counts: cute.Pointer,
+        expert_write_rows: cute.Pointer,
+        expert_tile_base: cute.Pointer,
+        token_map: cute.Pointer,
+        token_weights: cute.Pointer,
+        task_expert: cute.Pointer,
+        task_valid_rows: cute.Pointer,
+        live_routes: Int32,
+        gate_tile_cnt: Int32,
+        hist_grid_x: Int32,
+    ) -> None:
+        tidx, _, _ = cute.arch.thread_idx()
+        bidx, _, _ = cute.arch.block_idx()
+        tid = Int32(tidx)
+        cta = Int32(bidx)
+        warp = tid >> Int32(5)
+        lane = tid & Int32(31)
+
+        smem = cutlass.utils.SmemAllocator()
+        smem_row_counts = smem.allocate_tensor(
+            Int32, cute.make_layout((self.num_experts,), stride=(1,)), 16
+        )
+        smem_write_cursor = smem.allocate_tensor(
+            Int32, cute.make_layout((self.num_experts,), stride=(1,)), 16
+        )
+        smem_tile_base = smem.allocate_tensor(
+            Int32, cute.make_layout((self.num_experts,), stride=(1,)), 16
+        )
+        warp_sums = smem.allocate_tensor(Int32, cute.make_layout((8,), stride=(1,)), 16)
+        warp_excl = smem.allocate_tensor(Int32, cute.make_layout((9,), stride=(1,)), 16)
+        smem_cursor_base = _smem_prequant_ptr_to_u32(smem_write_cursor.iterator)
+
+        # Phase 1: Reduce per-CTA histograms (L2-resident [G, E]) to get total count
+        # and exclusive cross-CTA write cursor for this CTA.
+        for it in cutlass.range_constexpr(self.e_iters):
+            e = Int32(it * _SMEM_PREQUANT_THREADS) + tid
+            if e < Int32(self.num_experts):
+                total_e = Int32(0)
+                prefix_e = Int32(0)
+                g = Int32(0)
+                while g < hist_grid_x:
+                    c = Int32(cta_counts[g * Int32(self.num_experts) + e])
+                    if g < cta:
+                        prefix_e = prefix_e + c
+                    total_e = total_e + c
+                    g = g + Int32(1)
+                smem_row_counts[e] = total_e
+                smem_write_cursor[e] = prefix_e
+                tiles_e = (total_e + Int32(self.tile_m - 1)) // Int32(self.tile_m)
+                smem_tile_base[e] = tiles_e
+                if cta == Int32(0):
+                    row_counts[e] = total_e
+                    if cutlass.const_expr(self.full_route_plan):
+                        expert_write_rows[e] = total_e
+                    else:
+                        expert_write_rows[e] = Int32(0)
+        cute.arch.sync_threads()
+
+        # Phase 2: Exclusive prefix sum of per-expert tile counts in SMEM.
+        running_base = Int32(0)
+        for it in cutlass.range_constexpr(self.e_iters):
+            e = Int32(it * _SMEM_PREQUANT_THREADS) + tid
+            val = smem_tile_base[e] if e < Int32(self.num_experts) else Int32(0)
+            w_inc = val
+            for step in cutlass.range_constexpr(5):
+                d = 1 << step
+                up = cute.arch.shuffle_sync_up(w_inc, offset=d)
+                if lane >= Int32(d):
+                    w_inc = w_inc + up
+            if lane == Int32(31):
+                warp_sums[warp] = w_inc
+            cute.arch.sync_threads()
+            if warp == Int32(0):
+                ws = warp_sums[lane] if lane < Int32(8) else Int32(0)
+                ws_inc = ws
+                for step in cutlass.range_constexpr(3):
+                    d = 1 << step
+                    up = cute.arch.shuffle_sync_up(ws_inc, offset=d)
+                    if lane >= Int32(d):
+                        ws_inc = ws_inc + up
+                if lane < Int32(8):
+                    warp_excl[lane] = ws_inc - ws
+                if lane == Int32(7):
+                    warp_excl[8] = ws_inc
+            cute.arch.sync_threads()
+            excl = running_base + warp_excl[warp] + (w_inc - val)
+            if e < Int32(self.num_experts):
+                smem_tile_base[e] = excl
+                if cta == Int32(0):
+                    expert_tile_base[e] = excl
+            running_base = running_base + warp_excl[8]
+            cute.arch.sync_threads()
+
+        if cta == Int32(0) and tid == Int32(0):
+            expert_tile_base[self.num_experts] = running_base
+
+        # Phase 3: Zero-global-atomic scatter using per-CTA SMEM write cursors.
+        if cutlass.const_expr(self.full_route_plan):
+            chunk = (live_routes + hist_grid_x - Int32(1)) // hist_grid_x
+            start = cta * chunk
+            end = start + chunk
+            if end > live_routes:
+                end = live_routes
+
+            i = start + tid
+            while i < end:
+                if cutlass.const_expr(self.ids_is_i32):
+                    e = Int32(topk_ids[i])
+                    valid = (e >= Int32(0)) & (e < Int32(self.num_experts))
+                else:
+                    e_raw64 = cutlass.Int64(topk_ids[i])
+                    valid = (e_raw64 >= cutlass.Int64(0)) & (
+                        e_raw64 < cutlass.Int64(self.num_experts)
+                    )
+                    e = Int32(e_raw64)
+                if valid:
+                    w = cutlass.Float32(topk_weights[i])
+                    row = _atom_shared_add_i32(
+                        smem_cursor_base + cutlass.Uint32(e << Int32(2)),
+                        Int32(1),
+                    )
+                    tile_in_e = row // Int32(self.tile_m)
+                    row_in_tile = row - tile_in_e * Int32(self.tile_m)
+                    phys_tile = smem_tile_base[e] + tile_in_e
+                    phys_row = cutlass.Int64(phys_tile) * cutlass.Int64(
+                        self.tile_m
+                    ) + cutlass.Int64(row_in_tile)
+                    map_val = (
+                        i
+                        if cutlass.const_expr(self.store_pair_idx)
+                        else (i // Int32(self.num_topk))
+                    )
+                    token_map[phys_row] = map_val
+                    token_weights[phys_row] = w
+                    if row_in_tile == Int32(0):
+                        total_e_rows = smem_row_counts[e]
+                        rem = total_e_rows - row
+                        valid_rows = (
+                            Int32(self.tile_m) if rem > Int32(self.tile_m) else rem
+                        )
+                        meta_idx = cutlass.Int64(phys_tile) * cutlass.Int64(
+                            gate_tile_cnt
+                        )
+                        task_expert[meta_idx] = e
+                        task_valid_rows[meta_idx] = valid_rows
+                i = i + Int32(_SMEM_PREQUANT_THREADS)
+
+
+def _launch_smem_prequant_route(
+    *,
+    flat_ids: torch.Tensor,
+    flat_weights: torch.Tensor,
+    row_counts: torch.Tensor,
+    expert_write_rows: torch.Tensor,
+    expert_tile_base: torch.Tensor,
+    token_map: torch.Tensor,
+    token_weights: torch.Tensor,
+    task_expert: torch.Tensor,
+    task_valid_rows: torch.Tensor,
+    barrier_count: torch.Tensor,
+    barrier_epoch: torch.Tensor,
+    task_head: torch.Tensor,
+    p2_task_head: torch.Tensor,
+    live_routes: int,
+    gate_tile_cnt: int,
+    num_experts: int,
+    num_topk: int,
+    tile_m: int,
+    full_route_plan: bool,
+    store_pair_idx: bool,
+    ids_is_i32: bool,
+) -> None:
+    """Launch 2-kernel SMEM-privatized CuTeDSL _prequant_route (W32.2-2C)."""
+    from b12x._lib.compiler import run_compiled
+
+    device = flat_ids.device
+    hist_grid_x = max(
+        1,
+        min(
+            _SMEM_PREQUANT_MAX_GRID,
+            (int(live_routes) + _SMEM_PREQUANT_ROUTES_PER_CTA - 1)
+            // _SMEM_PREQUANT_ROUTES_PER_CTA,
+        ),
+    )
+    cta_counts = torch.empty(
+        (hist_grid_x, int(num_experts)),
+        dtype=torch.int32,
+        device=device,
+    )
+    launch_grid_x = hist_grid_x if full_route_plan else 1
+    ids_dtype = cutlass.Int32 if ids_is_i32 else cutlass.Int64
+    ids_align = 4 if ids_is_i32 else 8
+
+    def _p(dt, t, align=4):
+        return make_ptr(dt, t.data_ptr(), cute.AddressSpace.gmem, assumed_align=align)
+
+    stream = current_cuda_stream()
+    hist_args = (
+        _p(ids_dtype, flat_ids, ids_align),
+        _p(cutlass.Int32, cta_counts, 16),
+        _p(cutlass.Int32, barrier_count, 4),
+        _p(cutlass.Int32, barrier_epoch, 4),
+        _p(cutlass.Int32, task_head, 4),
+        _p(cutlass.Int32, p2_task_head, 4),
+        Int32(int(live_routes)),
+        Int32(int(hist_grid_x)),
+        stream,
+    )
+    hist_key = ("hist", int(num_experts), not bool(full_route_plan), bool(ids_is_i32))
+    compiled_hist = None if planning() else _SMEM_PREQUANT_CACHE.get(hist_key)
+    if compiled_hist is None:
+        hist_kernel = _SmemPrequantRouteHistKernel(
+            num_experts=num_experts,
+            reset_barrier=not bool(full_route_plan),
+            ids_is_i32=bool(ids_is_i32),
+        )
+        raise_if_kernel_resolution_frozen(
+            "cute.compile", target=hist_kernel, cache_key=hist_key
+        )
+        spec = KernelCompileSpec.from_key("moe.smem_prequant_route_hist", 1, hist_key)
+        compiled_hist = b12x_compile(
+            hist_kernel,
+            *hist_args,
+            compile_spec=spec,
+        )
+        if not planning():
+            _SMEM_PREQUANT_CACHE[hist_key] = compiled_hist
+    run_compiled(compiled_hist, hist_args)
+
+    ps_args = (
+        _p(ids_dtype, flat_ids, ids_align),
+        _p(cutlass.Float32, flat_weights, 4),
+        _p(cutlass.Int32, cta_counts, 16),
+        _p(cutlass.Int32, row_counts, 4),
+        _p(cutlass.Int32, expert_write_rows, 4),
+        _p(cutlass.Int32, expert_tile_base, 4),
+        _p(cutlass.Int32, token_map, 4),
+        _p(cutlass.Float32, token_weights, 4),
+        _p(cutlass.Int32, task_expert, 4),
+        _p(cutlass.Int32, task_valid_rows, 4),
+        Int32(int(live_routes)),
+        Int32(int(gate_tile_cnt)),
+        Int32(int(hist_grid_x)),
+        Int32(int(launch_grid_x)),
+        stream,
+    )
+    ps_key = (
+        "prefix_scatter",
+        int(num_experts),
+        int(num_topk),
+        int(tile_m),
+        bool(full_route_plan),
+        bool(store_pair_idx),
+        bool(ids_is_i32),
+    )
+    compiled_ps = None if planning() else _SMEM_PREQUANT_CACHE.get(ps_key)
+    if compiled_ps is None:
+        ps_kernel = _SmemPrequantRoutePrefixScatterKernel(
+            num_experts=num_experts,
+            num_topk=num_topk,
+            tile_m=tile_m,
+            full_route_plan=bool(full_route_plan),
+            store_pair_idx=bool(store_pair_idx),
+            ids_is_i32=bool(ids_is_i32),
+        )
+        raise_if_kernel_resolution_frozen(
+            "cute.compile", target=ps_kernel, cache_key=ps_key
+        )
+        spec = KernelCompileSpec.from_key(
+            "moe.smem_prequant_route_prefix_scatter", 1, ps_key
+        )
+        compiled_ps = b12x_compile(
+            ps_kernel,
+            *ps_args,
+            compile_spec=spec,
+        )
+        if not planning():
+            _SMEM_PREQUANT_CACHE[ps_key] = compiled_ps
+    run_compiled(compiled_ps, ps_args)
+
+
+def _compile_smem_prequant_route_programs(
+    *,
+    dev_idx: int | None,
+    num_experts: int,
+    num_topk: int,
+    tile_m: int,
+    full_route_plan: bool,
+    store_pair_idx: bool,
+    ids_is_i32: bool,
+) -> tuple:
+    """Pre-compile the 2 SMEM-privatized _prequant_route CuTe programs for PreparationSession."""
+    ids_dtype = cutlass.Int32 if ids_is_i32 else cutlass.Int64
+    ids_align = 4 if ids_is_i32 else 8
+
+    def _fake_ptr(dt, align=4):
+        return make_ptr(dt, 16, cute.AddressSpace.gmem, assumed_align=align)
+
+    dev_ctx = (
+        torch.cuda.device(dev_idx)
+        if dev_idx is not None
+        else torch.cuda.device(torch.cuda.current_device())
+    )
+    with dev_ctx:
+        stream = current_cuda_stream()
+        hist_args = (
+            _fake_ptr(ids_dtype, ids_align),
+            _fake_ptr(cutlass.Int32, 16),
+            _fake_ptr(cutlass.Int32, 4),
+            _fake_ptr(cutlass.Int32, 4),
+            _fake_ptr(cutlass.Int32, 4),
+            _fake_ptr(cutlass.Int32, 4),
+            Int32(0),
+            Int32(1),
+            stream,
+        )
+        hist_key = (
+            "hist",
+            int(num_experts),
+            not bool(full_route_plan),
+            bool(ids_is_i32),
+        )
+        compiled_hist = None if planning() else _SMEM_PREQUANT_CACHE.get(hist_key)
+        if compiled_hist is None:
+            hist_kernel = _SmemPrequantRouteHistKernel(
+                num_experts=num_experts,
+                reset_barrier=not bool(full_route_plan),
+                ids_is_i32=bool(ids_is_i32),
+            )
+            raise_if_kernel_resolution_frozen(
+                "cute.compile", target=hist_kernel, cache_key=hist_key
+            )
+            spec = KernelCompileSpec.from_key(
+                "moe.smem_prequant_route_hist", 1, hist_key
+            )
+            compiled_hist = b12x_compile(
+                hist_kernel,
+                *hist_args,
+                compile_spec=spec,
+            )
+            if not planning():
+                _SMEM_PREQUANT_CACHE[hist_key] = compiled_hist
+
+        ps_args = (
+            _fake_ptr(ids_dtype, ids_align),
+            _fake_ptr(cutlass.Float32, 4),
+            _fake_ptr(cutlass.Int32, 16),
+            _fake_ptr(cutlass.Int32, 4),
+            _fake_ptr(cutlass.Int32, 4),
+            _fake_ptr(cutlass.Int32, 4),
+            _fake_ptr(cutlass.Int32, 4),
+            _fake_ptr(cutlass.Float32, 4),
+            _fake_ptr(cutlass.Int32, 4),
+            _fake_ptr(cutlass.Int32, 4),
+            Int32(0),
+            Int32(1),
+            Int32(1),
+            Int32(1),
+            stream,
+        )
+        ps_key = (
+            "prefix_scatter",
+            int(num_experts),
+            int(num_topk),
+            int(tile_m),
+            bool(full_route_plan),
+            bool(store_pair_idx),
+            bool(ids_is_i32),
+        )
+        compiled_ps = None if planning() else _SMEM_PREQUANT_CACHE.get(ps_key)
+        if compiled_ps is None:
+            ps_kernel = _SmemPrequantRoutePrefixScatterKernel(
+                num_experts=num_experts,
+                num_topk=num_topk,
+                tile_m=tile_m,
+                full_route_plan=bool(full_route_plan),
+                store_pair_idx=bool(store_pair_idx),
+                ids_is_i32=bool(ids_is_i32),
+            )
+            raise_if_kernel_resolution_frozen(
+                "cute.compile", target=ps_kernel, cache_key=ps_key
+            )
+            spec = KernelCompileSpec.from_key(
+                "moe.smem_prequant_route_prefix_scatter", 1, ps_key
+            )
+            compiled_ps = b12x_compile(
+                ps_kernel,
+                *ps_args,
+                compile_spec=spec,
+            )
+            if not planning():
+                _SMEM_PREQUANT_CACHE[ps_key] = compiled_ps
+    return (compiled_hist, compiled_ps)
+
+
 def _dynamic_direct_routing_candidate(
     *,
     quant_mode: str,
@@ -2558,8 +3288,12 @@ def _dynamic_external_route_plan_supported(
     deterministic_output: bool,
     w4a8_n64_repacked: bool = False,
     prequantized_input: bool = False,
+    work_source: str | None = None,
 ) -> bool:
     qm = _normalize_quant_mode(quant_mode)
+    resolved_work_source = (
+        _dynamic_work_source() if work_source is None else str(work_source)
+    )
     if (
         prequantized_input
         and qm == "w4a8_mx"
@@ -2568,7 +3302,7 @@ def _dynamic_external_route_plan_supported(
         and 0 < int(routed_rows) <= _DYNAMIC_PREQUANT_EXTERNAL_ROUTE_PLAN_MAX_ROWS
         and dynamic_route_mode == "grouped"
         and not deterministic_output
-        and _dynamic_work_source() in {_DYNAMIC_WORK_SOURCE_DEFAULT, "persistent_grid"}
+        and resolved_work_source in {_DYNAMIC_WORK_SOURCE_DEFAULT, "persistent_grid"}
     ):
         return True
     max_rows = (
@@ -2583,7 +3317,7 @@ def _dynamic_external_route_plan_supported(
         and 0 < int(routed_rows) <= max_rows
         and dynamic_route_mode == "grouped"
         and not deterministic_output
-        and _dynamic_work_source() in {_DYNAMIC_WORK_SOURCE_DEFAULT, "persistent_grid"}
+        and resolved_work_source in {_DYNAMIC_WORK_SOURCE_DEFAULT, "persistent_grid"}
     )
 
 
@@ -2667,6 +3401,262 @@ def _w4a8_dynamic_materialized_enabled(
         and w4a8_repacked
         and share_input_across_experts
         and _env_flag(_DYNAMIC_W4A8_MATERIALIZED_ENV, default=candidate)
+    )
+
+
+_MOE_W4A8_PREFILL_CSF_INLINE_MIN_TOKENS = 3072
+
+
+def moe_share_csf_sfb_enabled() -> bool:
+    """Return whether split-materialized dynamic MoE shares w1_sfb/w2_sfb sequentially."""
+    return True
+
+
+def _w4a8_asym_csf_phase2_core_eligible(
+    *,
+    quant_mode: str,
+    source_format: str | None,
+    activation: str,
+    tile_m: int | None,
+    hidden_size: int | None = None,
+    intermediate_size: int | None = None,
+) -> bool:
+    """Shared eligibility predicate for asymmetric W4A8 Phase-2 inline CSF."""
+    if (
+        quant_mode != "w4a8_mx"
+        or source_format != "fp4_e8m0_k32"
+        or activation not in ("silu", SITU)
+        or tile_m is None
+        or int(tile_m) not in {16, 32, 64, 128}
+    ):
+        return False
+    if hidden_size is not None and int(hidden_size) % 256 != 0:
+        return False
+    if intermediate_size is not None and int(intermediate_size) % 64 != 0:
+        return False
+    return True
+
+
+def _binding_uses_asym_csf_phase2(binding) -> bool:
+    """Return True when a dynamic W4A8 binding uses Phase-2 inline CSF + external w1_blockscale."""
+    if not hasattr(binding, "experts"):
+        return False
+    experts = binding.experts
+    decoder = getattr(experts, "nvfp4_csf", None)
+    if decoder is None or getattr(decoder, "indexed_scales", None) is not None:
+        return False
+    if binding.implementation != "dynamic":
+        return False
+    plan = binding.execution_plan
+    if plan is None or plan.decode_config.csf_inline_scales:
+        return False
+    if not getattr(plan.decode_config, "csf_inline_phase2", False):
+        return False
+    if (
+        binding.csf_route_pack
+        or getattr(binding, "a4_prefill_launches", None) is not None
+    ):
+        return False
+    quant_mode = _normalize_quant_mode(
+        _normalize_quant_mode_for_source(binding.quant_mode, experts.source_format)
+    )
+    planned_tile_m = plan.execution.tile_m
+    if not _w4a8_asym_csf_phase2_core_eligible(
+        quant_mode=quant_mode,
+        source_format=experts.source_format,
+        activation=experts.activation,
+        tile_m=planned_tile_m,
+    ):
+        return False
+    prepared_payload = (
+        None if experts.representation is None else experts.representation.value
+    )
+    dynamic_w4a8_prepared = (
+        _w4a8_prepared_dict(prepared_payload) if prepared_payload is not None else None
+    )
+    if dynamic_w4a8_prepared is None:
+        return False
+    if getattr(prepared_payload, "weight_layout", None) == "trellis_t256":
+        return False
+    w4a8_n64_repacked = bool(getattr(prepared_payload, "n64_repack", False))
+    if int(planned_tile_m) in {64, 128} and not w4a8_n64_repacked:
+        logical_n = int(binding.n)
+        dense_cand = _w4a8_dynamic_dense_candidate(
+            quant_mode=quant_mode,
+            activation=experts.activation,
+            routed_rows=plan.routed_rows,
+            num_experts=binding.weight_E,
+            k=binding.k,
+            n=logical_n,
+            deterministic_output=binding.deterministic_output,
+            planned_tile_m=planned_tile_m,
+        )
+        decode_cand = _w4a8_dynamic_decode_candidate(
+            quant_mode=quant_mode,
+            activation=experts.activation,
+            routed_rows=plan.routed_rows,
+            num_experts=binding.weight_E,
+            n=logical_n,
+            deterministic_output=binding.deterministic_output,
+            planned_tile_m=planned_tile_m,
+        )
+        share_input = _env_flag(
+            _DYNAMIC_W4A8_SHARE_INPUT_ENV,
+            default=(dense_cand or decode_cand),
+        )
+        planned_num_tokens = plan.routed_rows // plan.num_topk
+        kernel_n = (
+            _dynamic_kernel_intermediate_size(logical_n, quant_mode)
+            if logical_n % 128 != 0
+            else logical_n
+        )
+        materialize = _w4a8_dynamic_materialized_enabled(
+            quant_mode=quant_mode,
+            activation=experts.activation,
+            num_tokens=planned_num_tokens,
+            routed_rows=plan.routed_rows,
+            num_experts=binding.weight_E,
+            k=binding.k,
+            n=kernel_n,
+            w4a8_repacked=True,
+            share_input_across_experts=share_input,
+            deterministic_output=binding.deterministic_output,
+            planned_tile_m=planned_tile_m,
+        )
+        if not materialize:
+            return False
+    return True
+
+
+def _dynamic_uses_split_materialized(
+    *,
+    quant_mode: str,
+    w4a8_repacked: bool,
+    w4a8_n64_repacked: bool,
+    materialize_intermediate: bool,
+    tile_m: int,
+) -> bool:
+    if not materialize_intermediate:
+        return False
+    if w4a8_repacked:
+        return (w4a8_n64_repacked and int(tile_m) == 16) or int(tile_m) in (64, 128)
+    return _normalize_quant_mode(quant_mode) == "nvfp4" and int(tile_m) == 128
+
+
+def _binding_supports_split_csf_sfb(
+    binding, *, ignore_scales_expanded: bool = False
+) -> bool:
+    """Return True when a dynamic MoE binding can sequentially share w1_sfb/w2_sfb."""
+    if not moe_share_csf_sfb_enabled():
+        return False
+    if not hasattr(binding, "experts"):
+        return False
+    experts = binding.experts
+    decoder = getattr(experts, "nvfp4_csf", None)
+    if decoder is None or getattr(decoder, "indexed_scales", None) is not None:
+        return False
+    if binding.implementation != "dynamic":
+        return False
+    plan = binding.execution_plan
+    if plan is None or plan.decode_config.csf_inline_scales:
+        return False
+    if _binding_uses_asym_csf_phase2(binding):
+        return False
+    if not ignore_scales_expanded and binding.scales_expanded:
+        return False
+    if (
+        binding.csf_route_pack
+        or getattr(binding, "a4_prefill_launches", None) is not None
+    ):
+        return False
+    w1_scale, w2_scale = experts.w1_blockscale, experts.w2_blockscale
+    if not (w1_scale.is_contiguous() and w2_scale.is_contiguous()):
+        return False
+    w1_nbytes = w1_scale.numel() * w1_scale.element_size()
+    w2_nbytes = w2_scale.numel() * w2_scale.element_size()
+    if w2_nbytes <= 0 or w1_nbytes < w2_nbytes:
+        return False
+    quant_mode = _normalize_quant_mode(
+        _normalize_quant_mode_for_source(binding.quant_mode, experts.source_format)
+    )
+    prepared_payload = (
+        None if experts.representation is None else experts.representation.value
+    )
+    dynamic_w4a8_prepared = (
+        _w4a8_prepared_dict(prepared_payload)
+        if prepared_payload is not None and quant_mode == "w4a8_mx"
+        else None
+    )
+    w4a8_repacked = dynamic_w4a8_prepared is not None
+    w4a8_n64_repacked = bool(getattr(prepared_payload, "n64_repack", False))
+    planned_tile_m = plan.execution.tile_m
+    if planned_tile_m is None:
+        return False
+    logical_n = int(binding.n)
+    kernel_n = (
+        _dynamic_kernel_intermediate_size(logical_n, quant_mode)
+        if (w4a8_repacked and logical_n % 128 != 0 and not w4a8_n64_repacked)
+        else logical_n
+    )
+    planned_num_tokens = plan.routed_rows // plan.num_topk
+    selected_tile_m = _select_dynamic_tile_mn(
+        plan.routed_rows,
+        kernel_n,
+        quant_mode,
+        num_experts=binding.weight_E,
+        activation=experts.activation,
+        planned_tile_m=planned_tile_m,
+    )[0]
+    decode_config = plan.decode_config
+    if w4a8_repacked:
+        dense_cand = _w4a8_dynamic_dense_candidate(
+            quant_mode=quant_mode,
+            activation=experts.activation,
+            routed_rows=plan.routed_rows,
+            num_experts=binding.weight_E,
+            k=binding.k,
+            n=logical_n,
+            deterministic_output=binding.deterministic_output,
+            planned_tile_m=planned_tile_m,
+        )
+        decode_cand = _w4a8_dynamic_decode_candidate(
+            quant_mode=quant_mode,
+            activation=experts.activation,
+            routed_rows=plan.routed_rows,
+            num_experts=binding.weight_E,
+            n=logical_n,
+            deterministic_output=binding.deterministic_output,
+            planned_tile_m=planned_tile_m,
+        )
+        share_input = _env_flag(
+            _DYNAMIC_W4A8_SHARE_INPUT_ENV,
+            default=(dense_cand or decode_cand),
+        )
+    else:
+        share_input = bool(quant_mode == "nvfp4" and decode_config.nvfp4_share_input)
+    materialize = (
+        _w4a8_dynamic_materialized_enabled(
+            quant_mode=quant_mode,
+            activation=experts.activation,
+            num_tokens=planned_num_tokens,
+            routed_rows=plan.routed_rows,
+            num_experts=binding.weight_E,
+            k=binding.k,
+            n=kernel_n,
+            w4a8_repacked=w4a8_repacked,
+            share_input_across_experts=share_input,
+            deterministic_output=binding.deterministic_output,
+            planned_tile_m=planned_tile_m,
+        )
+        or (quant_mode == "nvfp4" and decode_config.nvfp4_materialize_intermediate)
+        or w4a8_n64_repacked
+    )
+    return _dynamic_uses_split_materialized(
+        quant_mode=quant_mode,
+        w4a8_repacked=w4a8_repacked,
+        w4a8_n64_repacked=w4a8_n64_repacked,
+        materialize_intermediate=materialize,
+        tile_m=selected_tile_m,
     )
 
 
@@ -2757,6 +3747,7 @@ def clear_tp_moe_caches() -> None:
     _compiled_direct_w4a8_compact.cache_clear()
     _MICRO_KERNEL_CACHE.clear()
     _DYNAMIC_KERNEL_CACHE.clear()
+    _SMEM_PREQUANT_CACHE.clear()
     _MAC_CACHE.clear()
     _MICRO_DIRECT_LAUNCH_CAP_CACHE.clear()
     _MICRO_DYNAMIC_CUTOVER_PAIRS_CACHE.clear()
@@ -3474,7 +4465,7 @@ def _heuristic_moe_decode_config(
             if (
                 query.prequantized_input
                 and query.quant_mode == "w4a8_mx"
-                and query.routed_rows >= 96 * query.num_experts
+                and query.routed_rows >= 48 * query.num_experts
                 and (device is None or device.compute_capability != (12, 1))
             ):
                 dynamic_tile_m = 128
@@ -3501,7 +4492,10 @@ def _heuristic_moe_decode_config(
         and query.prequantized_input
         and query.quant_mode == "w4a8_mx"
         and query.output_layout == "token"
-        and query.num_tokens < 4096
+        and (
+            query.num_tokens < 4096
+            or (capability == (12, 0) and query.csf_inline_scales)
+        )
         and _dynamic_external_route_plan_supported(
             quant_mode=query.quant_mode,
             activation=query.activation,
@@ -3514,6 +4508,7 @@ def _heuristic_moe_decode_config(
                 and query.intermediate_size % 128 == 64
             ),
             prequantized_input=True,
+            work_source=query.controls.get("dynamic_work_source"),
         )
     ):
         route_planner = "triton"
@@ -3996,6 +4991,111 @@ def _tensor_numel(shape: Tuple[int, ...]) -> int:
     return numel
 
 
+def _dynamic_packed_input_shapes(
+    *,
+    quant_mode: str,
+    source_format: str,
+    activation: str,
+    state_E: int,
+    k: int,
+    n: int,
+    num_topk: int,
+    routed_rows: int,
+    dynamic_rows_padded: int,
+    dynamic_tile_m: int,
+    deterministic_output: bool,
+    prequantized_input: bool = False,
+    w4a8_repacked: bool = False,
+) -> tuple[tuple[int, int, int], tuple[int, int]]:
+    """Return `(packed_input_shape, packed_input_scale_shape)` for dynamic MoE."""
+    is_w4a8 = _is_w4a8_quant_mode(quant_mode)
+    # w4a8 and w6a8/w8a8 stage one E4M3 byte per activation element; nvfp4
+    # packs two FP4 elements per byte.
+    packed_input_cols = (
+        k if (is_w4a8 or quant_mode in _MX_BYTE_CONTAINER_QUANT_MODES) else k // 2
+    )
+    if is_w4a8 and prequantized_input:
+        # Prequantized W4A8 consumes caller-supplied MXFP8 activations and
+        # scales directly without writing packed_a_storage or scale_storage.
+        # Retain 16-byte aligned minimal sentinels so binding views and any
+        # unused TMA descriptors hold valid addresses.
+        return (1, 1, 16), (1, 16)
+    if is_w4a8:
+        # W4A8 stores plain row-major UE8M0 K/32 activation scales (1 byte per
+        # 32 elements), not 128-row swizzled NVFP4 K/16 atoms.
+        w4a8_scale_cols = _activation_scale_cols_pad(k, quant_mode)
+        w4a8_n64_repacked = bool(
+            w4a8_repacked
+            and quant_mode == "w4a8_mx"
+            and source_format == "fp4_e8m0_k32"
+            and int(n) % 128 == 64
+        )
+        token_capacity = max(
+            1,
+            (int(routed_rows) + max(1, int(num_topk)) - 1) // max(1, int(num_topk)),
+        )
+        w4a8_share_input = w4a8_n64_repacked
+        w4a8_materialized = w4a8_n64_repacked
+        if not w4a8_n64_repacked and w4a8_repacked and quant_mode == "w4a8_mx":
+            w4a8_dense = _w4a8_dynamic_dense_candidate(
+                quant_mode=quant_mode,
+                activation=activation,
+                routed_rows=routed_rows,
+                num_experts=state_E,
+                k=k,
+                n=n,
+                deterministic_output=deterministic_output,
+                planned_tile_m=dynamic_tile_m,
+            )
+            w4a8_decode = _w4a8_dynamic_decode_candidate(
+                quant_mode=quant_mode,
+                activation=activation,
+                routed_rows=routed_rows,
+                num_experts=state_E,
+                n=n,
+                deterministic_output=deterministic_output,
+                planned_tile_m=dynamic_tile_m,
+            )
+            w4a8_share_input = _env_flag(
+                _DYNAMIC_W4A8_SHARE_INPUT_ENV,
+                default=(w4a8_dense or w4a8_decode),
+            )
+            w4a8_materialized = _w4a8_dynamic_materialized_enabled(
+                quant_mode=quant_mode,
+                activation=activation,
+                num_tokens=token_capacity,
+                routed_rows=routed_rows,
+                num_experts=state_E,
+                k=k,
+                n=n,
+                w4a8_repacked=True,
+                share_input_across_experts=w4a8_share_input,
+                deterministic_output=deterministic_output,
+                planned_tile_m=dynamic_tile_m,
+            )
+        # Materialized shared-input W4A8 writes one quantized row per input
+        # token (indexed by token_idx in [0, num_tokens)) and gathers through
+        # token_map in FC1, never indexing dynamic_rows_padded.
+        w4a8_packed_rows = (
+            token_capacity
+            if (w4a8_share_input and w4a8_materialized)
+            else dynamic_rows_padded
+        )
+        return (1, w4a8_packed_rows, packed_input_cols), (
+            w4a8_packed_rows,
+            w4a8_scale_cols,
+        )
+    cols_pad_k = _activation_scale_cols_pad(k, quant_mode)
+    # NVFP4 scale addressing uses 128-row hardware SF atoms even when the
+    # compute tile is M16/M32/M64.  The final partial atom therefore needs
+    # physical storage through its full 128-row extent.
+    dynamic_scale_rows = align_up(dynamic_rows_padded, 128)
+    return (1, dynamic_rows_padded, packed_input_cols), (
+        dynamic_scale_rows,
+        cols_pad_k,
+    )
+
+
 def _plan_core_workspace(
     implementation: str,
     quant_mode: str,
@@ -4018,6 +5118,8 @@ def _plan_core_workspace(
     separate_w13_halves: bool | None = None,
     nvfp4_materialize_intermediate: bool = False,
     nvfp4_decode_tc: bool = False,
+    prequantized_input: bool = False,
+    w4a8_repacked: bool = False,
     source_format: str = "modelopt_nvfp4",
     w13_layout: str = "w13",
     w4a16_weight_layout: str | None = None,
@@ -4871,22 +5973,21 @@ def _plan_core_workspace(
         dynamic_tiles = dynamic_physical_tiles
         dynamic_max_tasks = dynamic_task_capacity
     dynamic_rows_padded = dynamic_tiles * dynamic_tile_m
-    # NVFP4 scale addressing uses 128-row hardware SF atoms even when the
-    # compute tile is M16/M32/M64.  The final partial atom therefore needs
-    # physical storage through its full 128-row extent.  W4A8 uses a plain
-    # row-major scale plane, for which the extra tail is harmless.
-    dynamic_scale_rows = align_up(dynamic_rows_padded, 128)
-    # w4a8 and w6a8 both stage one E4M3 byte per activation element; nvfp4
-    # packs two FP4 elements per byte.
-    packed_input_cols = (
-        k
-        if (
-            _is_w4a8_quant_mode(quant_mode)
-            or quant_mode in _MX_BYTE_CONTAINER_QUANT_MODES
-        )
-        else k // 2
+    packed_input_shape, packed_input_scale_shape = _dynamic_packed_input_shapes(
+        quant_mode=quant_mode,
+        source_format=source_format,
+        activation=activation_spec.activation,
+        state_E=state_E,
+        k=k,
+        n=n,
+        num_topk=num_topk,
+        routed_rows=routed_rows,
+        dynamic_rows_padded=dynamic_rows_padded,
+        dynamic_tile_m=dynamic_tile_m,
+        deterministic_output=deterministic_output,
+        prequantized_input=prequantized_input,
+        w4a8_repacked=w4a8_repacked,
     )
-    packed_input_shape = (1, dynamic_rows_padded, packed_input_cols)
     packed_input_dtype = torch.uint8
     # Raw routes retain FP32 FC2 partials until fixed-order reduction and BF16 conversion.
     # Weighted token scatter uses the caller output directly; deterministic
@@ -4979,7 +6080,7 @@ def _plan_core_workspace(
             ),
             _TensorAllocSpec("packed_input", packed_input_shape, packed_input_dtype),
             _TensorAllocSpec(
-                "packed_input_scale", (dynamic_scale_rows, cols_pad_k), torch.uint8
+                "packed_input_scale", packed_input_scale_shape, torch.uint8
             ),
             _TensorAllocSpec(
                 "expert_write_rows", (state_E,), torch.int32, init="zeros"
@@ -5322,6 +6423,8 @@ def _alloc_workspace(
     separate_w13_halves: bool | None = None,
     nvfp4_materialize_intermediate: bool = False,
     nvfp4_decode_tc: bool = False,
+    prequantized_input: bool = False,
+    w4a8_repacked: bool = False,
     source_format: str = "modelopt_nvfp4",
     pool: TPMoEWorkspacePool | None = None,
     storage_key: tuple | None = None,
@@ -5352,6 +6455,8 @@ def _alloc_workspace(
         separate_w13_halves=separate_w13_halves,
         nvfp4_materialize_intermediate=nvfp4_materialize_intermediate,
         nvfp4_decode_tc=nvfp4_decode_tc,
+        prequantized_input=prequantized_input,
+        w4a8_repacked=w4a8_repacked,
         source_format=source_format,
     )
     if pool is not None:
@@ -8925,6 +10030,7 @@ def plan_tp_moe_execution(
     deterministic_output: bool | None = None,
     decode_config: MoeDecodeConfig,
     reserve_sms: int = 0,
+    skip_zero_scatter: bool = False,
 ) -> TPMoEPlan:
     """Lower one recipe from an authoritative weight-preparation plan.
 
@@ -9140,6 +10246,7 @@ def plan_tp_moe_execution(
         dynamic_task_capacity=dynamic_task_capacity,
         decode_config=decode_config,
         reserve_sms=reserve_sms,
+        skip_zero_scatter=bool(skip_zero_scatter),
     )
 
 
@@ -9147,6 +10254,7 @@ def _validate_workspace(
     workspace: object,
     *,
     plan: TPMoEPlan,
+    prequantized_input: bool = False,
 ) -> None:
     def _canonical_device(device: torch.device) -> torch.device:
         device = torch.device(device)
@@ -9299,6 +10407,41 @@ def _validate_workspace(
             f"expected at least {plan.routed_rows * plan.k} elements, got "
             f"{workspace.route_output.numel()}"
         )
+    if (
+        isinstance(workspace, TPDynamicWorkspace)
+        and plan.dynamic_physical_tiles is not None
+        and plan.execution.tile_m is not None
+    ):
+        req_packed_shape, req_scale_shape = _dynamic_packed_input_shapes(
+            quant_mode=plan.quant_mode,
+            source_format=plan.spec.source_format,
+            activation=plan.activation,
+            state_E=plan.state_E,
+            k=plan.k,
+            n=plan.n,
+            num_topk=plan.num_topk,
+            routed_rows=plan.routed_rows,
+            dynamic_rows_padded=plan.dynamic_physical_tiles * plan.execution.tile_m,
+            dynamic_tile_m=plan.execution.tile_m,
+            deterministic_output=plan.deterministic_output,
+            prequantized_input=prequantized_input,
+            w4a8_repacked=plan.execution.weight_layout
+            is PreparedWeightLayout.QMMA_REPACKED,
+        )
+        req_packed_numel = _tensor_numel(req_packed_shape)
+        req_scale_numel = _tensor_numel(req_scale_shape)
+        if workspace.packed_input.numel() < req_packed_numel:
+            raise ValueError(
+                "workspace packed-input capacity mismatch: "
+                f"expected at least {req_packed_numel} elements, got "
+                f"{workspace.packed_input.numel()}"
+            )
+        if workspace.packed_input_scale.numel() < req_scale_numel:
+            raise ValueError(
+                "workspace packed-input-scale capacity mismatch: "
+                f"expected at least {req_scale_numel} elements, got "
+                f"{workspace.packed_input_scale.numel()}"
+            )
 
 
 def _workspace_pool_key(
@@ -9580,6 +10723,7 @@ def _resolve_workspace(
     a1_gscale: torch.Tensor,
     a2_gscale: torch.Tensor,
     input_scales_static: bool,
+    prequantized_input: bool = False,
     apply_router_weight_on_input: bool = False,
     swiglu_limit: float | None = None,
     swiglu_clamp_after_silu: bool = False,
@@ -9591,7 +10735,11 @@ def _resolve_workspace(
 ) -> object:
     scale_format = _normalize_w4a16_scale_format(scale_format)
     if isinstance(workspace, (TPMoEWorkspace, TPW4A16Workspace)):
-        _validate_workspace(workspace, plan=plan)
+        _validate_workspace(
+            workspace,
+            plan=plan,
+            prequantized_input=prequantized_input,
+        )
         if isinstance(workspace, TPDynamicWorkspace):
             _refresh_dynamic_workspace_scales(
                 workspace,
@@ -9606,6 +10754,7 @@ def _resolve_workspace(
             "workspace must be a TPMoEWorkspace, TPW4A16Workspace, or TPMoEWorkspacePool"
         )
 
+    w4a8_repacked = plan.execution.weight_layout is PreparedWeightLayout.QMMA_REPACKED
     key = _workspace_pool_key(
         plan.implementation,
         state_E=plan.state_E,
@@ -9665,6 +10814,8 @@ def _resolve_workspace(
             dynamic_route_mode=plan.decode_config.dynamic_route_mode,
             nvfp4_materialize_intermediate=plan.decode_config.nvfp4_materialize_intermediate,
             nvfp4_decode_tc=plan.decode_config.nvfp4_decode_tc,
+            prequantized_input=prequantized_input,
+            w4a8_repacked=w4a8_repacked,
             source_format=plan.spec.source_format,
             pool=workspace,
             storage_key=key,
@@ -9691,6 +10842,30 @@ def _resolve_workspace(
                 plan.num_topk,
             )
         )
+    req_packed_numel = 0
+    req_scale_numel = 0
+    if (
+        isinstance(resolved, TPDynamicWorkspace)
+        and plan.dynamic_physical_tiles is not None
+        and plan.execution.tile_m is not None
+    ):
+        req_packed_shape, req_scale_shape = _dynamic_packed_input_shapes(
+            quant_mode=plan.quant_mode,
+            source_format=plan.spec.source_format,
+            activation=plan.activation,
+            state_E=plan.state_E,
+            k=plan.k,
+            n=plan.n,
+            num_topk=plan.num_topk,
+            routed_rows=plan.routed_rows,
+            dynamic_rows_padded=plan.dynamic_physical_tiles * plan.execution.tile_m,
+            dynamic_tile_m=plan.execution.tile_m,
+            deterministic_output=plan.deterministic_output,
+            prequantized_input=prequantized_input,
+            w4a8_repacked=w4a8_repacked,
+        )
+        req_packed_numel = _tensor_numel(req_packed_shape)
+        req_scale_numel = _tensor_numel(req_scale_shape)
     needs_growth = (
         resolved.state_E < plan.state_E
         or resolved.max_rows < plan.max_rows
@@ -9717,6 +10892,13 @@ def _resolve_workspace(
             isinstance(resolved, TPDynamicWorkspace)
             and plan.deterministic_output
             and resolved.route_output.numel() < plan.routed_rows * plan.k
+        )
+        or (
+            isinstance(resolved, TPDynamicWorkspace)
+            and (
+                resolved.packed_input.numel() < req_packed_numel
+                or resolved.packed_input_scale.numel() < req_scale_numel
+            )
         )
     )
     if needs_growth:
@@ -9762,6 +10944,8 @@ def _resolve_workspace(
             dynamic_route_mode=plan.decode_config.dynamic_route_mode,
             nvfp4_materialize_intermediate=plan.decode_config.nvfp4_materialize_intermediate,
             nvfp4_decode_tc=plan.decode_config.nvfp4_decode_tc,
+            prequantized_input=prequantized_input,
+            w4a8_repacked=w4a8_repacked,
             source_format=plan.spec.source_format,
             pool=workspace,
             storage_key=key,
@@ -9818,6 +11002,7 @@ def plan_tp_moe_arena_layout(
     exl3_roofline: bool | None = None,
     exl3_prefill_mode: str | None = None,
     smallm_tokens: int = 0,
+    prequantized_input: bool = False,
     decode_config: MoeDecodeConfig,
 ) -> TPMoEArenaLayout:
     """Compute the byte layout needed by one lane-owned MoE pool."""
@@ -9912,6 +11097,9 @@ def plan_tp_moe_arena_layout(
             dynamic_route_mode=plan.decode_config.dynamic_route_mode,
             nvfp4_materialize_intermediate=plan.decode_config.nvfp4_materialize_intermediate,
             nvfp4_decode_tc=plan.decode_config.nvfp4_decode_tc,
+            prequantized_input=prequantized_input,
+            w4a8_repacked=plan.execution.weight_layout
+            is PreparedWeightLayout.QMMA_REPACKED,
             source_format=source_format,
             w13_layout=w13_layout,
             w4a16_weight_layout=w4a16_weight_layout,
@@ -10836,6 +12024,7 @@ def _plan_tp_moe_arena_layout_from_caps(
         exl3_roofline=caps.exl3_roofline,
         exl3_prefill_mode=caps.exl3_prefill_mode,
         smallm_tokens=int(caps.smallm_tokens),
+        prequantized_input=caps.prequantized_input,
         decode_config=caps.decode_config,
     )
 
@@ -10870,6 +12059,7 @@ def plan_tp_moe_scratch(
         deterministic_output=deterministic_output,
         decode_config=caps.decode_config,
         reserve_sms=caps.reserve_sms,
+        skip_zero_scatter=caps.skip_zero_scatter,
     )
     resolved_block_size_m = _resolve_trellis_route_block_size(caps)
     core_workspace_plan = _plan_core_workspace(
@@ -10892,6 +12082,9 @@ def plan_tp_moe_scratch(
         dynamic_route_mode=launch_plan.decode_config.dynamic_route_mode,
         nvfp4_materialize_intermediate=launch_plan.decode_config.nvfp4_materialize_intermediate,
         nvfp4_decode_tc=launch_plan.decode_config.nvfp4_decode_tc,
+        prequantized_input=caps.prequantized_input,
+        w4a8_repacked=launch_plan.execution.weight_layout
+        is PreparedWeightLayout.QMMA_REPACKED,
         source_format=caps.source_format,
         w13_layout=caps.w13_layout,
         w4a16_weight_layout=caps.w4a16_weight_layout,
@@ -11572,6 +12765,9 @@ def materialize_tp_moe_arena_workspaces(
             dynamic_route_mode=plan.decode_config.dynamic_route_mode,
             nvfp4_materialize_intermediate=plan.decode_config.nvfp4_materialize_intermediate,
             nvfp4_decode_tc=plan.decode_config.nvfp4_decode_tc,
+            prequantized_input=caps.prequantized_input,
+            w4a8_repacked=plan.execution.weight_layout
+            is PreparedWeightLayout.QMMA_REPACKED,
             source_format=source_format,
             w13_layout=w13_layout,
             w4a16_weight_layout=w4a16_weight_layout,
@@ -11630,7 +12826,11 @@ def materialize_tp_moe_arena_workspaces(
             pool.core_arenas.get(key), core_plan
         ):
             with suppress(TypeError, ValueError):
-                _validate_workspace(existing, plan=plan)
+                _validate_workspace(
+                    existing,
+                    plan=plan,
+                    prequantized_input=caps.prequantized_input,
+                )
                 if isinstance(existing, TPW4A16Workspace) and (
                     not set(core_token_counts).issubset(existing.planned_token_counts)
                     or existing.intermediate_hadamard != core_plan.intermediate_hadamard
@@ -12653,6 +13853,10 @@ class _DynamicMoELaunch:
         max_tasks: cutlass.Int32,
         max_phys_tiles: cutlass.Int32,
         max_active_clusters: cutlass.Int32,
+        reserve_sms: cutlass.Int32,
+        skip_zero_scatter: cutlass.Int32,
+        a_row_stride_bytes: cutlass.Int32,
+        sfa_row_stride_bytes: cutlass.Int32,
         stream: cuda.CUstream,
     ):
         """Assemble the kernel's tensor views from flat pointers and invoke it."""
@@ -12794,6 +13998,10 @@ class _DynamicMoELaunch:
             stream=stream,
             b_w13_gate=b_w13_gate,
             sfb_w13_gate_ptr=sfb_w13_gate_ptr,
+            reserve_sms=reserve_sms,
+            skip_zero_scatter=skip_zero_scatter,
+            a_row_stride_bytes=a_row_stride_bytes,
+            sfa_row_stride_bytes=sfa_row_stride_bytes,
         )
 
 
@@ -12838,6 +14046,7 @@ class _DynamicMoEW4A8Launch:
         # writes exactly ``n`` columns declares ``n``.
         self._materialize_intermediate_n = bool(materialize_intermediate_n)
         self._fp16_route_reducer = None
+        self._fp16_route_reducer_accum = None
 
     @cute.jit
     def __call__(
@@ -12893,6 +14102,10 @@ class _DynamicMoEW4A8Launch:
         max_tasks: cutlass.Int32,
         max_phys_tiles: cutlass.Int32,
         max_active_clusters: cutlass.Int32,
+        reserve_sms: cutlass.Int32,
+        skip_zero_scatter: cutlass.Int32,
+        a_row_stride_bytes: cutlass.Int32,
+        sfa_row_stride_bytes: cutlass.Int32,
         stream: cuda.CUstream,
         trellis_lut_ptr: cute.Pointer | None = None,
         trellis_rot_ptr: cute.Pointer | None = None,
@@ -13166,6 +14379,10 @@ class _DynamicMoEW4A8Launch:
             w13_sfb_rp=w13_sfb_rp,
             down_rp=down_rp,
             down_sfb_rp=down_sfb_rp,
+            reserve_sms=reserve_sms,
+            skip_zero_scatter=skip_zero_scatter,
+            a_row_stride_bytes=a_row_stride_bytes,
+            sfa_row_stride_bytes=sfa_row_stride_bytes,
             trellis_lut=(
                 cute.make_tensor(
                     trellis_lut_ptr,
@@ -13223,16 +14440,41 @@ class _DynamicMoEW4A8Launch:
         if cutlass.const_expr(
             self._fp16_route_reducer is not None and final_output_ptr is not None
         ):
-            self._fp16_route_reducer.launch_fp16(
-                scatter_ptr,
-                topk_weights_ptr,
-                topk_ids_ptr,
-                trellis_rot_ptr,
-                final_output_ptr,
-                num_tokens,
-                Int32(self._n),
-                stream,
-            )
+            if (skip_zero_scatter & Int32(2)) == Int32(0):
+                if cutlass.const_expr(self._fp16_route_reducer_accum is not None):
+                    if (skip_zero_scatter & Int32(1)) != Int32(0):
+                        self._fp16_route_reducer_accum.launch_fp16(
+                            scatter_ptr,
+                            topk_weights_ptr,
+                            topk_ids_ptr,
+                            trellis_rot_ptr,
+                            final_output_ptr,
+                            num_tokens,
+                            Int32(self._n),
+                            stream,
+                        )
+                    else:
+                        self._fp16_route_reducer.launch_fp16(
+                            scatter_ptr,
+                            topk_weights_ptr,
+                            topk_ids_ptr,
+                            trellis_rot_ptr,
+                            final_output_ptr,
+                            num_tokens,
+                            Int32(self._n),
+                            stream,
+                        )
+                else:
+                    self._fp16_route_reducer.launch_fp16(
+                        scatter_ptr,
+                        topk_weights_ptr,
+                        topk_ids_ptr,
+                        trellis_rot_ptr,
+                        final_output_ptr,
+                        num_tokens,
+                        Int32(self._n),
+                        stream,
+                    )
 
 
 def _get_dynamic_kernel(
@@ -13252,6 +14494,7 @@ def _get_dynamic_kernel(
     w4a8_n64_repacked: bool = False,
     nvfp4_materialize_intermediate: bool = False,
     csf_inline_scales: bool = False,
+    csf_inline_phase2: bool = False,
     separate_w13_halves: bool | None = None,
     mma_warps: int | None = None,
     materialized_fc1_cta_budget: int = 2,
@@ -13275,6 +14518,8 @@ def _get_dynamic_kernel(
     planned_tile_m: int | None = None,
     planned_num_tokens: int | None = None,
     use_pdl: bool = False,
+    split_phase_launch: int = 0,
+    skip_zero_scatter: bool = False,
 ):
     """Resolve, compile, and cache the dynamic MoE kernel specialization for this
     launch geometry.
@@ -13283,6 +14528,8 @@ def _get_dynamic_kernel(
         materialized_fc1_cta_budget
     ) is not int or materialized_fc1_cta_budget not in (2, 3):
         raise ValueError("materialized FC1 CTA budget must be two or three")
+    if type(split_phase_launch) is not int or split_phase_launch not in (0, 1, 2):
+        raise ValueError("split_phase_launch must be 0, 1, or 2")
     quant_mode = _normalize_quant_mode(quant_mode)
     # Both MX byte-container recipes ride the nvfp4-shaped launch ABI (no
     # repack/residual operands) and the MXFP8 activation scratch with UE8M0
@@ -13386,6 +14633,30 @@ def _get_dynamic_kernel(
     if separate_w13_halves:
         swap_ab = False
     dynamic_down_n = align_up(n, 32) if quant_mode == "nvfp4" and n % 32 == 16 else n
+    from b12x.moe._shared.kernels.w4a8_phase1 import w4a8_pdl_enabled
+
+    w4a8_n64_tail = bool(w4a8_n64_repacked and int(n) % 128)
+    w4a8_m128_fast = bool(
+        is_w4a8
+        and w4a8_repacked
+        and int(trellis_bits) == 0
+        and materialize_intermediate
+        and int(mma_tiler_mn[0]) == 128
+        and activation_spec.activation in ("silu", SITU)
+    )
+    w4a8_n256_tma = bool(w4a8_m128_fast and not w4a8_n64_repacked)
+    w4a8_l2_multitile = bool(w4a8_m128_fast and (w4a8_n64_repacked or w4a8_n256_tma))
+    w4a8_p1_group_n_val = 12 if w4a8_m128_fast else 4
+    w4a8_p2_group_n_val = 8
+    w4a8_pdl = bool(
+        w4a8_m128_fast
+        and external_route_plan
+        and prequantized_input
+        and not direct_routing
+        and split_phase_launch == 0
+        and not skip_zero_scatter
+        and w4a8_pdl_enabled()
+    )
 
     # The key is also the program's compile spec, so every element is spelled
     # canonically: values that compare equal must serialize identically.
@@ -13427,8 +14698,19 @@ def _get_dynamic_kernel(
         bool(trellis_fp32_boundary),
         bool(trellis_pre_quantized_a),
         *(("csf_inline_scales",) if csf_inline_scales else ()),
+        *(("csf_inline_phase2",) if csf_inline_phase2 else ()),
         *(("prequantized_input",) if prequantized_input else ()),
         *(("use_pdl",) if use_pdl else ()),
+        *(("w4a8_n256_tma",) if w4a8_n256_tma else ()),
+        *(("w4a8_l2_multitile",) if w4a8_l2_multitile else ()),
+        *(
+            (("w4a8_p1_group_n", int(w4a8_p1_group_n_val)),)
+            if w4a8_p1_group_n_val != 4
+            else ()
+        ),
+        *(("w4a8_pdl",) if w4a8_pdl else ()),
+        *(("split_phase", int(split_phase_launch)) if split_phase_launch else ()),
+        *(("skip_zero_scatter",) if skip_zero_scatter else ()),
     )
     reuse_compiled = _first_env(
         "B12X_DYNAMIC_REUSE_COMPILED",
@@ -13508,7 +14790,13 @@ def _get_dynamic_kernel(
         kernel_kwargs["quant_recipe"] = quant_mode
         kernel_kwargs["w4a8_repacked"] = bool(w4a8_repacked)
         kernel_kwargs["w4a8_n64_repacked"] = w4a8_n64_repacked
-        kernel_kwargs["w4a8_n64_tail"] = bool(w4a8_n64_repacked and n % 128)
+        kernel_kwargs["w4a8_n64_tail"] = w4a8_n64_tail
+        if activation_spec.activation in ("silu", SITU):
+            kernel_kwargs["w4a8_n256_tma"] = w4a8_n256_tma
+            kernel_kwargs["w4a8_l2_multitile"] = w4a8_l2_multitile
+            kernel_kwargs["w4a8_p1_group_n"] = w4a8_p1_group_n_val
+            kernel_kwargs["w4a8_p2_group_n"] = w4a8_p2_group_n_val
+            kernel_kwargs["w4a8_pdl"] = w4a8_pdl
     elif is_w6a8 or is_w8a8:
         # w6a8_mx keeps the ctor defaults ("e4m3" MXFP8 activations against
         # "e2m3" FP6 weights); w8a8_mx keeps mxfp6_fmt_a/b unset so the kernel
@@ -13516,6 +14804,12 @@ def _get_dynamic_kernel(
         kernel_kwargs["quant_recipe"] = quant_mode
     if csf_inline_scales:
         kernel_kwargs["csf_inline_scales"] = True
+    if csf_inline_phase2:
+        kernel_kwargs["csf_inline_phase2"] = True
+    if split_phase_launch:
+        kernel_kwargs["split_phase_launch"] = int(split_phase_launch)
+    if skip_zero_scatter:
+        kernel_kwargs["skip_zero_scatter"] = True
     kernel = activation_spec.make_dynamic_kernel(**kernel_kwargs)
     if is_w4a8:
         launch = _DynamicMoEW4A8Launch(
@@ -13772,6 +15066,10 @@ def _get_dynamic_kernel(
         1,
         1,
         1,
+        0,
+        0,
+        int(k),
+        int(k) // 32,
         current_cuda_stream(),
         *(
             (
@@ -13788,7 +15086,7 @@ def _get_dynamic_kernel(
         ),
         compile_spec=KernelCompileSpec.from_key(
             "integration.tp_moe.dynamic",
-            26,
+            39,
             cache_key,
         ),
         dsl_compile_options=dsl_compile_options,
@@ -13895,6 +15193,7 @@ def _launch_dynamic_flat(
     w4a8_n64_repacked: bool,
     nvfp4_materialize_intermediate: bool,
     csf_inline_scales: bool,
+    csf_inline_phase2: bool = False,
     mma_warps: int | None = None,
     materialized_fc1_cta_budget: int = 2,
     share_input_across_experts: bool,
@@ -13912,6 +15211,8 @@ def _launch_dynamic_flat(
     planned_direct_routing: bool,
     planned_num_tokens: int,
     reserve_sms: int = 0,
+    split_phase_launch: int = 0,
+    skip_zero_scatter: bool = False,
     trellis_codebook: str = LUT_E4M3,
     trellis_exact_hadamard: bool = False,
     trellis_fp32_boundary: bool = False,
@@ -14167,6 +15468,7 @@ def _launch_dynamic_flat(
         w4a8_n64_repacked=w4a8_n64_repacked,
         nvfp4_materialize_intermediate=nvfp4_materialize_intermediate,
         csf_inline_scales=csf_inline_scales,
+        csf_inline_phase2=csf_inline_phase2,
         separate_w13_halves=separate_w13_halves,
         mma_warps=mma_warps,
         materialized_fc1_cta_budget=materialized_fc1_cta_budget,
@@ -14190,8 +15492,10 @@ def _launch_dynamic_flat(
         planned_tile_m=planned_tile_m,
         planned_num_tokens=planned_num_tokens,
         use_pdl=use_pdl,
+        split_phase_launch=split_phase_launch,
+        skip_zero_scatter=bool(skip_zero_scatter),
     )
-    if volatile_launch_state and not external_route_plan:
+    if volatile_launch_state and not external_route_plan and split_phase_launch != 2:
         _zero_launch_control(
             barrier_count,
             barrier_epoch,
@@ -14199,7 +15503,7 @@ def _launch_dynamic_flat(
             task_head,
         )
 
-    if external_route_plan:
+    if external_route_plan and split_phase_launch != 2:
         block_e = 1 << (int(E) - 1).bit_length()
         if prequantized_input:
             full_route_plan = bool(
@@ -14209,77 +15513,110 @@ def _launch_dynamic_flat(
                 and not w4a8_trellis
             )
             zero_output = bool(
-                full_route_plan and not raw_routes and not deterministic_output
+                full_route_plan
+                and not raw_routes
+                and not deterministic_output
+                and not skip_zero_scatter
             )
             if zero_output:
                 scatter_output[:scatter_rows].zero_()
-            launch_triton(
-                _prequant_route_init_zero_kernel,
-                (1,),
-                row_counts,
-                expert_write_rows,
-                barrier_count,
-                barrier_epoch,
-                task_head,
-                producers_done_count,
-                NUM_EXPERTS=E,
-                BLOCK_E=block_e,
-                RESET_BARRIER=not full_route_plan,
-                num_warps=4,
-            )
-            hist_grid = max(
-                1,
-                (routed_rows + _PREQUANT_ROUTE_HIST_BLOCK - 1)
-                // _PREQUANT_ROUTE_HIST_BLOCK,
-            )
-            launch_triton(
-                _prequant_route_hist_kernel,
-                (hist_grid,),
-                flat_ids,
-                row_counts,
-                routed_rows,
-                NUM_EXPERTS=E,
-                BLOCK_ROUTES=_PREQUANT_ROUTE_HIST_BLOCK,
-                num_warps=4,
-            )
-            launch_triton(
-                _prequant_route_prefix_kernel,
-                (1,),
-                row_counts,
-                expert_tile_base,
-                NUM_EXPERTS=E,
-                TILE_M=selected_tile_m,
-                BLOCK_E=block_e,
-                num_warps=4,
-            )
-            if full_route_plan:
-                gate_tile_cnt = (int(n) + _LEVEL_TILE_N - 1) // _LEVEL_TILE_N
-                scatter_grid = max(
-                    1,
-                    (routed_rows + _PREQUANT_ROUTE_SCATTER_BLOCK - 1)
-                    // _PREQUANT_ROUTE_SCATTER_BLOCK,
+            if _smem_prequant_route_supported(E):
+                gate_tile_cnt = (
+                    (int(n) + _LEVEL_TILE_N - 1) // _LEVEL_TILE_N
+                    if full_route_plan
+                    else 1
                 )
+                _launch_smem_prequant_route(
+                    flat_ids=flat_ids,
+                    flat_weights=flat_weights,
+                    row_counts=row_counts,
+                    expert_write_rows=expert_write_rows,
+                    expert_tile_base=expert_tile_base,
+                    token_map=token_map,
+                    token_weights=token_weights,
+                    task_expert=task_expert,
+                    task_valid_rows=task_valid_rows,
+                    barrier_count=barrier_count,
+                    barrier_epoch=barrier_epoch,
+                    task_head=task_head,
+                    p2_task_head=producers_done_count,
+                    live_routes=routed_rows,
+                    gate_tile_cnt=gate_tile_cnt,
+                    num_experts=E,
+                    num_topk=num_topk,
+                    tile_m=selected_tile_m,
+                    full_route_plan=full_route_plan,
+                    store_pair_idx=bool(deterministic_output or raw_routes),
+                    ids_is_i32=bool(topk_ids_are_i32),
+                )
+            else:
                 launch_triton(
-                    _prequant_route_scatter_kernel,
-                    (scatter_grid,),
-                    flat_ids,
-                    flat_weights,
+                    _prequant_route_init_zero_kernel,
+                    (1,),
                     row_counts,
                     expert_write_rows,
-                    expert_tile_base,
-                    token_map,
-                    token_weights,
-                    task_expert,
-                    task_valid_rows,
-                    routed_rows,
-                    gate_tile_cnt,
+                    barrier_count,
+                    barrier_epoch,
+                    task_head,
+                    producers_done_count,
                     NUM_EXPERTS=E,
-                    NUM_TOPK=num_topk,
-                    TILE_M=selected_tile_m,
-                    BLOCK_ROUTES=_PREQUANT_ROUTE_SCATTER_BLOCK,
-                    STORE_PAIR_IDX=bool(deterministic_output or raw_routes),
+                    BLOCK_E=block_e,
+                    RESET_BARRIER=not full_route_plan,
                     num_warps=4,
                 )
+                hist_grid = max(
+                    1,
+                    (routed_rows + _PREQUANT_ROUTE_HIST_BLOCK - 1)
+                    // _PREQUANT_ROUTE_HIST_BLOCK,
+                )
+                launch_triton(
+                    _prequant_route_hist_kernel,
+                    (hist_grid,),
+                    flat_ids,
+                    row_counts,
+                    routed_rows,
+                    NUM_EXPERTS=E,
+                    BLOCK_ROUTES=_PREQUANT_ROUTE_HIST_BLOCK,
+                    num_warps=4,
+                )
+                launch_triton(
+                    _prequant_route_prefix_kernel,
+                    (1,),
+                    row_counts,
+                    expert_tile_base,
+                    NUM_EXPERTS=E,
+                    TILE_M=selected_tile_m,
+                    BLOCK_E=block_e,
+                    num_warps=4,
+                )
+                if full_route_plan:
+                    gate_tile_cnt = (int(n) + _LEVEL_TILE_N - 1) // _LEVEL_TILE_N
+                    scatter_grid = max(
+                        1,
+                        (routed_rows + _PREQUANT_ROUTE_SCATTER_BLOCK - 1)
+                        // _PREQUANT_ROUTE_SCATTER_BLOCK,
+                    )
+                    launch_triton(
+                        _prequant_route_scatter_kernel,
+                        (scatter_grid,),
+                        flat_ids,
+                        flat_weights,
+                        row_counts,
+                        expert_write_rows,
+                        expert_tile_base,
+                        token_map,
+                        token_weights,
+                        task_expert,
+                        task_valid_rows,
+                        routed_rows,
+                        gate_tile_cnt,
+                        NUM_EXPERTS=E,
+                        NUM_TOPK=num_topk,
+                        TILE_M=selected_tile_m,
+                        BLOCK_ROUTES=_PREQUANT_ROUTE_SCATTER_BLOCK,
+                        STORE_PAIR_IDX=bool(deterministic_output or raw_routes),
+                        num_warps=4,
+                    )
         else:
             # A planned launch: compile-only planning warms and records this
             # specialization, so the race and the frozen serving path never
@@ -14321,13 +15658,19 @@ def _launch_dynamic_flat(
     sf_cutlass_dtype = (
         cutlass.Float8E8M0FNU if is_byte_container else cutlass.Float8E4M3FN
     )
+    a_row_stride_bytes = int(a.stride(0)) if prequantized_input else int(k)
+    sfa_row_stride_bytes = (
+        int(scale_flat.stride(-2))
+        if prequantized_input and scale_flat.ndim >= 2
+        else int(k) // 32
+    )
     compiled(
         _gptr(cutlass.Float8E4M3FN if prequantized_input else cutlass.BFloat16, a),
         _gptr(ids_cutlass_dtype, flat_ids, ids_align),
         _gptr(cutlass.Float32, flat_weights, 4),
         _gptr(packed_a_cutlass_dtype, packed_a_view),
         _gptr(sf_cutlass_dtype, scale_flat),
-        _gptr(cutlass.Uint8, packed_a_flat),
+        _gptr(cutlass.Uint8, a if prequantized_input else packed_a_flat),
         _gptr(cutlass.Uint8, scale_flat),
         _gptr(cutlass.Uint32, materialized_intermediate),
         barrier_count,
@@ -14384,6 +15727,10 @@ def _launch_dynamic_flat(
         task_capacity,
         physical_tiles_capacity,
         mac,
+        0,
+        int(bool(skip_zero_scatter)),
+        a_row_stride_bytes,
+        sfa_row_stride_bytes,
         current_cuda_stream(),
         *(
             (
@@ -14399,10 +15746,17 @@ def _launch_dynamic_flat(
 _DYNAMIC_TILE_M_POLICY_CODES = {16: 0, 32: 1, 64: 2, 128: 3}
 _DYNAMIC_POLICY_TILE_MS = tuple(_DYNAMIC_TILE_M_POLICY_CODES)
 # Bits 10..13 encode the 4 compile-time trellis flags (exact_hadamard,
-# fp32_boundary, procedural_npk, pre_quantized_a); bits 14..52 encode
-# policy_max_active_clusters (+1); bits 53..60 encode reserve_sms (0..255);
+# fp32_boundary, procedural_npk, pre_quantized_a); bits 14..40 encode
+# policy_max_active_clusters (+1); bit 41 selects asymmetric Phase-2 inline CSF;
+# bit 42 selects skip_zero_scatter; bits 43..44 encode split_phase_launch
+# (0 = fused, 1 = frontend+FC1, 2 = FC2); bits 53..60 encode reserve_sms (0..255);
 # bit 61 selects prequantized input; bit 62 selects FC1 budget three.
 # The signed high bit selects unweighted route output storage.
+_DYNAMIC_CSF_INLINE_PHASE2_BIT = 1 << 41
+_DYNAMIC_SKIP_ZERO_SCATTER_BIT = 1 << 42
+_DYNAMIC_SPLIT_PHASE_SHIFT = 43
+_DYNAMIC_SPLIT_PHASE_MASK = 0x3
+_DYNAMIC_CLUSTER_FIELD_LIMIT = _DYNAMIC_CSF_INLINE_PHASE2_BIT
 _DYNAMIC_RESERVE_SMS_SHIFT = 53
 _DYNAMIC_RESERVE_SMS_MASK = 0xFF << _DYNAMIC_RESERVE_SMS_SHIFT
 _DYNAMIC_PREQUANTIZED_INPUT_BIT = 1 << 61
@@ -14420,11 +15774,14 @@ def _encode_dynamic_launch_policy(
     w4a8_n64_repacked: bool,
     nvfp4_materialize_intermediate: bool = False,
     csf_inline_scales: bool = False,
+    csf_inline_phase2: bool = False,
     mma_warps: int | None = None,
     materialized_fc1_cta_budget: int = 2,
     swiglu_clamp_after_silu: bool = False,
     prequantized_input: bool = False,
     reserve_sms: int = 0,
+    split_phase_launch: int = 0,
+    skip_zero_scatter: bool = False,
     trellis_exact_hadamard: bool = False,
     trellis_fp32_boundary: bool = False,
     trellis_procedural_npk: bool = False,
@@ -14438,7 +15795,7 @@ def _encode_dynamic_launch_policy(
         ) from exc
     if policy_max_active_clusters < -1:
         raise ValueError("policy_max_active_clusters must be -1 or nonnegative")
-    if policy_max_active_clusters > (1 << (_DYNAMIC_RESERVE_SMS_SHIFT - 14)) - 2:
+    if policy_max_active_clusters > (1 << (41 - 14)) - 2:
         raise ValueError("policy_max_active_clusters exceeds the launch policy field")
     if reserve_sms < 0 or reserve_sms > 255:
         raise ValueError("reserve_sms must be in [0, 255]")
@@ -14446,6 +15803,8 @@ def _encode_dynamic_launch_policy(
         materialized_fc1_cta_budget
     ) is not int or materialized_fc1_cta_budget not in (2, 3):
         raise ValueError("materialized FC1 CTA budget must be two or three")
+    if type(split_phase_launch) is not int or split_phase_launch not in (0, 1, 2):
+        raise ValueError("split_phase_launch must be 0, 1, or 2")
     if mma_warps not in (None, 4):
         raise ValueError("compute warps must be four or the tile default")
     return (
@@ -14466,6 +15825,9 @@ def _encode_dynamic_launch_policy(
         | (int(bool(trellis_procedural_npk)) << 12)
         | (int(bool(trellis_pre_quantized_a)) << 13)
         | ((int(policy_max_active_clusters) + 1) << 14)
+        | (_DYNAMIC_CSF_INLINE_PHASE2_BIT if csf_inline_phase2 else 0)
+        | (_DYNAMIC_SKIP_ZERO_SCATTER_BIT if skip_zero_scatter else 0)
+        | (int(split_phase_launch) << _DYNAMIC_SPLIT_PHASE_SHIFT)
         | (int(reserve_sms) << _DYNAMIC_RESERVE_SMS_SHIFT)
         | (_DYNAMIC_PREQUANTIZED_INPUT_BIT if prequantized_input else 0)
         | (_DYNAMIC_FC1_BUDGET3_BIT if materialized_fc1_cta_budget == 3 else 0)
@@ -14484,7 +15846,7 @@ def _decode_dynamic_launch_policy(
         bool(value & 32),
         bool(value & 64),
         4 if value & 128 else None,
-        ((value & ((1 << _DYNAMIC_RESERVE_SMS_SHIFT) - 1)) >> 14) - 1,
+        ((value & (_DYNAMIC_CLUSTER_FIELD_LIMIT - 1)) >> 14) - 1,
     )
 
 
@@ -14498,6 +15860,18 @@ def _decode_dynamic_trellis_policy(value: int) -> tuple[bool, bool, bool, bool]:
         bool(value & 4096),
         bool(value & 8192),
     )
+
+
+def _decode_dynamic_csf_inline_phase2(value: int) -> bool:
+    return bool(int(value) & _DYNAMIC_CSF_INLINE_PHASE2_BIT)
+
+
+def _decode_dynamic_skip_zero_scatter(value: int) -> bool:
+    return bool(int(value) & _DYNAMIC_SKIP_ZERO_SCATTER_BIT)
+
+
+def _decode_dynamic_split_phase_launch(value: int) -> int:
+    return (int(value) >> _DYNAMIC_SPLIT_PHASE_SHIFT) & _DYNAMIC_SPLIT_PHASE_MASK
 
 
 @torch.library.custom_op(
@@ -14681,6 +16055,7 @@ def _tp_moe_dynamic_launch_op(
         nvfp4_materialize_intermediate=nvfp4_materialize_intermediate,
         raw_routes=bool(launch_policy & _DYNAMIC_RAW_ROUTES_BIT),
         csf_inline_scales=bool(launch_policy & 512),
+        csf_inline_phase2=_decode_dynamic_csf_inline_phase2(launch_policy),
         materialized_fc1_cta_budget=3
         if launch_policy & _DYNAMIC_FC1_BUDGET3_BIT
         else 2,
@@ -14699,6 +16074,8 @@ def _tp_moe_dynamic_launch_op(
         planned_direct_routing=planned_direct_routing,
         planned_num_tokens=planned_num_tokens,
         reserve_sms=reserve_sms,
+        split_phase_launch=_decode_dynamic_split_phase_launch(launch_policy),
+        skip_zero_scatter=_decode_dynamic_skip_zero_scatter(launch_policy),
         trellis_codebook=(PROCEDURAL_NPK if trellis_procedural_npk else LUT_E4M3),
         trellis_exact_hadamard=bool(trellis_exact_hadamard),
         trellis_fp32_boundary=bool(trellis_fp32_boundary),
@@ -14801,6 +16178,7 @@ def _launch_dynamic(
     w4a8_n64_repacked: bool = False,
     nvfp4_materialize_intermediate: bool = False,
     csf_inline_scales: tuple | None = None,
+    csf_inline_phase2_scales: object | None = None,
     mma_warps: int | None = None,
     materialized_fc1_cta_budget: int = 2,
     share_input_across_experts: bool = False,
@@ -14818,6 +16196,8 @@ def _launch_dynamic(
     dynamic_route_mode: str = "grouped",
     planned_num_tokens: int | None = None,
     reserve_sms: int = 0,
+    split_phase_launch: int = 0,
+    skip_zero_scatter: bool = False,
     trellis_codebook: str = LUT_E4M3,
     trellis_exact_hadamard: bool = False,
     trellis_fp32_boundary: bool = False,
@@ -14835,11 +16215,16 @@ def _launch_dynamic(
         w4a8_n64_repacked=w4a8_n64_repacked,
         nvfp4_materialize_intermediate=nvfp4_materialize_intermediate,
         csf_inline_scales=csf_inline_scales is not None,
+        csf_inline_phase2=(
+            csf_inline_scales is None and csf_inline_phase2_scales is not None
+        ),
         mma_warps=mma_warps,
         materialized_fc1_cta_budget=materialized_fc1_cta_budget,
         swiglu_clamp_after_silu=swiglu_clamp_after_silu,
         prequantized_input=prequantized_input,
         reserve_sms=reserve_sms,
+        split_phase_launch=split_phase_launch,
+        skip_zero_scatter=skip_zero_scatter,
         trellis_exact_hadamard=trellis_exact_hadamard,
         trellis_fp32_boundary=trellis_fp32_boundary,
         trellis_procedural_npk=(str(trellis_codebook).lower() == PROCEDURAL_NPK),
@@ -14930,12 +16315,14 @@ def _launch_dynamic(
         dynamic_w13_sf, dynamic_down_sf = (p.storage for p in csf_inline_scales)
         if w4a8_repacked:
             w13_sfb_rp, down_sfb_rp = dynamic_w13_sf, dynamic_down_sf
+    elif csf_inline_phase2_scales is not None:
+        dynamic_down_sf = csf_inline_phase2_scales.storage
+        if w4a8_repacked:
+            down_sfb_rp = dynamic_down_sf
     sfb_down_mx = weights.sfb_down_mx
-    launch_packed_a_flat = (
-        a.view(torch.uint8).view(-1) if prequantized_input else workspace.packed_a_flat
-    )
+    launch_packed_a_flat = workspace.packed_a_flat
     launch_scale_flat = (
-        prequantized_scales.view(torch.uint8).view(-1)
+        prequantized_scales.view(torch.uint8)
         if prequantized_input
         else workspace.scale_flat
     )
@@ -16082,7 +17469,11 @@ def _trellismx_smallm_plan(
     return plan
 
 
-def _run_trellismx_fast_path(binding: TPMoEFP4Binding) -> torch.Tensor | None:
+def _run_trellismx_fast_path(
+    binding: TPMoEFP4Binding,
+    *,
+    pre_phase2_event: torch.cuda.Event | None = None,
+) -> torch.Tensor | None:
     """Serve a TrellisMX binding outside the grouped launch, or return None.
 
     A bundle that owns a P8 runtime runs it for every m (its direct RP2 kernels
@@ -16127,13 +17518,32 @@ def _run_trellismx_fast_path(binding: TPMoEFP4Binding) -> torch.Tensor | None:
         # caller-owned output, so a captured call allocates nothing. The output
         # is the caller's, or one allocated here on the eager path; capture
         # requires the caller to own it (_trellismx_output).
+        p8_kwargs: dict[str, object] = {
+            "scratch": binding.compiler_scratch,
+            "config": binding.p8_launch,
+        }
+        if int(binding.p8_reserve_sms) != 0:
+            p8_kwargs["reserve_sms"] = int(binding.p8_reserve_sms)
+        if bool(binding.skip_zero_scatter):
+            p8_kwargs["skip_zero_scatter"] = True
+        effective_event = (
+            pre_phase2_event
+            if pre_phase2_event is not None
+            else binding.pre_phase2_event
+        )
+        if effective_event is not None:
+            torch.cuda.current_stream(binding.a.device).wait_event(effective_event)
+        if int(binding.pre_phase2_stream or 0):
+            aux_stream = torch.cuda.ExternalStream(
+                int(binding.pre_phase2_stream), device=binding.a.device
+            )
+            torch.cuda.current_stream(binding.a.device).wait_stream(aux_stream)
         return attachment.runtime(
             binding.a,
             binding.topk_weights,
             binding.topk_ids,
             _trellismx_output(binding),
-            scratch=binding.compiler_scratch,
-            config=binding.p8_launch,
+            **p8_kwargs,
         )
     if binding.implementation == P8_BACKEND:
         raise RuntimeError(
@@ -16165,6 +17575,21 @@ def _run_trellismx_fast_path(binding: TPMoEFP4Binding) -> torch.Tensor | None:
         )
     from b12x.moe._shared.kernels.trellismx_smallm import TrellisMxSmallM
 
+    if bool(binding.skip_zero_scatter):
+        raise ValueError(
+            "skip_zero_scatter=True is not supported on the TrellisMX small-M arm "
+            "because its reducer overwrites output"
+        )
+    effective_event = (
+        pre_phase2_event if pre_phase2_event is not None else binding.pre_phase2_event
+    )
+    if effective_event is not None:
+        torch.cuda.current_stream(binding.a.device).wait_event(effective_event)
+    if int(binding.pre_phase2_stream or 0):
+        aux_stream = torch.cuda.ExternalStream(
+            int(binding.pre_phase2_stream), device=binding.a.device
+        )
+        torch.cuda.current_stream(binding.a.device).wait_stream(aux_stream)
     output = _trellismx_output(binding)
     TrellisMxSmallM.run(
         binding.a,
@@ -16177,14 +17602,18 @@ def _run_trellismx_fast_path(binding: TPMoEFP4Binding) -> torch.Tensor | None:
     return output
 
 
-def b12x_moe_fp4(*, binding: TPMoEFP4Binding) -> torch.Tensor:
+def b12x_moe_fp4(
+    *,
+    binding: TPMoEFP4Binding,
+    pre_phase2_event: torch.cuda.Event | None = None,
+) -> torch.Tensor:
     """Execute one fully planned, prepared, and scratch-bound FP4 MoE launch."""
     if not isinstance(binding, TPMoEFP4Binding):
         raise TypeError("binding must be a TPMoEFP4Binding")
     if not isinstance(binding.experts, B12XFP4ExpertWeights):
         raise TypeError("binding.experts must be a B12XFP4ExpertWeights")
     if binding.experts.source_format == "trellismx":
-        served = _run_trellismx_fast_path(binding)
+        served = _run_trellismx_fast_path(binding, pre_phase2_event=pre_phase2_event)
         if served is not None:
             return served
 
@@ -16285,6 +17714,7 @@ def b12x_moe_fp4(*, binding: TPMoEFP4Binding) -> torch.Tensor:
         and topk_ids.numel() > 0
     )
     inline_scales = None
+    asym_phase2_scales = None
     routes_packed = False
     # A W4A16 kernel reads compressed scales only when its launch was compiled
     # for inline CSF. The eager fallback in run_w4a16_moe and prewarmed pool
@@ -16303,11 +17733,30 @@ def b12x_moe_fp4(*, binding: TPMoEFP4Binding) -> torch.Tensor:
             experts.nvfp4_csf.first.scales,
             experts.nvfp4_csf.second.scales,
         )
-    if (
+    asym_csf_phase2 = bool(
+        inline_scales is None and _binding_uses_asym_csf_phase2(binding)
+    )
+    if asym_csf_phase2:
+        asym_phase2_scales = experts.nvfp4_csf.second.scales
+    split_dynamic_csf = bool(
+        not asym_csf_phase2
+        and (
+            binding.share_csf_sfb
+            or _binding_supports_split_csf_sfb(binding, ignore_scales_expanded=True)
+        )
+    )
+    need_csf_phase2_decode = bool(
+        experts.nvfp4_csf is not None
+        and inline_scales is None
+        and not binding.scales_expanded
+    )
+    need_csf_decode = bool(
         experts.nvfp4_csf is not None
         and inline_scales is None
         and not (binding.scales_expanded and not csf_reset_barriers)
-    ):
+        and not ((asym_csf_phase2 or split_dynamic_csf) and binding.skip_w1_csf_decode)
+    )
+    if need_csf_decode:
         barriers = (
             (
                 _require_binding_field(binding, "barrier_count"),
@@ -16316,21 +17765,40 @@ def b12x_moe_fp4(*, binding: TPMoEFP4Binding) -> torch.Tensor:
             if csf_reset_barriers
             else None
         )
-        experts.nvfp4_csf.decode(
-            topk_ids,
-            w1_blockscale,
-            w2_blockscale,
-            barriers=barriers,
-            packed_routes=(
-                _require_binding_field(binding, "packed_route_indices"),
-                _require_binding_field(binding, "block_expert_ids"),
-                _require_binding_field(binding, "packed_route_count"),
+        if asym_csf_phase2 or split_dynamic_csf:
+            experts.nvfp4_csf.decode(
+                topk_ids,
+                w1_blockscale,
+                w2_blockscale,
+                barriers=barriers,
+                expert_map=binding.route_expert_map,
+                plane_select=1,
             )
-            if binding.csf_route_pack
-            else None,
-            expert_map=binding.route_expert_map,
-        )
-        routes_packed = binding.csf_route_pack
+        elif binding.skip_w1_csf_decode:
+            experts.nvfp4_csf.decode(
+                topk_ids,
+                w1_blockscale,
+                w2_blockscale,
+                barriers=barriers,
+                expert_map=binding.route_expert_map,
+                plane_select=2,
+            )
+        else:
+            experts.nvfp4_csf.decode(
+                topk_ids,
+                w1_blockscale,
+                w2_blockscale,
+                barriers=barriers,
+                packed_routes=(
+                    _require_binding_field(binding, "packed_route_indices"),
+                    _require_binding_field(binding, "block_expert_ids"),
+                    _require_binding_field(binding, "packed_route_count"),
+                )
+                if binding.csf_route_pack
+                else None,
+                expert_map=binding.route_expert_map,
+            )
+            routes_packed = binding.csf_route_pack
     workspace = None
     apply_router_weight_on_input = binding.apply_router_weight_on_input
     output = binding.output
@@ -16705,6 +18173,7 @@ def b12x_moe_fp4(*, binding: TPMoEFP4Binding) -> torch.Tensor:
         a1_gscale=a1_gscale,
         a2_gscale=a2_gscale,
         input_scales_static=effective_input_scales_static,
+        prequantized_input=prequantized_input,
     )
 
     # CUDA graph capture may run on a non-default stream, so the launch stream
@@ -17022,7 +18491,7 @@ def b12x_moe_fp4(*, binding: TPMoEFP4Binding) -> torch.Tensor:
             )
         if isinstance(prepared_payload, _PreparedW4A8TrellisWeights):
             _require_unpacked_trellismx_fallback(prepared_payload)
-        _launch_dynamic(
+        dynamic_launch_kwargs = dict(
             workspace=s,
             weights=wv,
             a=a,
@@ -17043,6 +18512,7 @@ def b12x_moe_fp4(*, binding: TPMoEFP4Binding) -> torch.Tensor:
             quant_mode=quant_mode,
             w4a8_prepared=dynamic_w4a8_prepared,
             csf_inline_scales=inline_scales,
+            csf_inline_phase2_scales=asym_phase2_scales,
             w4a8_n64_repacked=bool(getattr(prepared_payload, "n64_repack", False)),
             nvfp4_materialize_intermediate=decode_config.nvfp4_materialize_intermediate,
             mma_warps=decode_config.dynamic_mma_warps,
@@ -17081,6 +18551,7 @@ def b12x_moe_fp4(*, binding: TPMoEFP4Binding) -> torch.Tensor:
             prequantized_input=prequantized_input,
             prequantized_scales=binding.a_scales,
             reserve_sms=plan.reserve_sms,
+            skip_zero_scatter=bool(binding.skip_zero_scatter),
             share_input_across_experts=(
                 (quant_mode == "nvfp4" and decode_config.nvfp4_share_input)
                 or (
@@ -17092,6 +18563,43 @@ def b12x_moe_fp4(*, binding: TPMoEFP4Binding) -> torch.Tensor:
                 )
             ),
         )
+        if bool(binding.skip_zero_scatter) and deterministic_output and not raw_routes:
+            raise ValueError(
+                "skip_zero_scatter=True is not supported with deterministic_output=True "
+                "on dynamic MoE because the deterministic top-k reducer overwrites output"
+            )
+        resolved_pre_phase2_event = (
+            pre_phase2_event
+            if pre_phase2_event is not None
+            else binding.pre_phase2_event
+        )
+        resolved_pre_phase2_stream = int(binding.pre_phase2_stream)
+        split_for_pre_phase2 = (
+            resolved_pre_phase2_event is not None or resolved_pre_phase2_stream != 0
+        )
+        if split_dynamic_csf or split_for_pre_phase2:
+            _launch_dynamic(**dynamic_launch_kwargs, split_phase_launch=1)
+            if split_dynamic_csf and need_csf_phase2_decode:
+                experts.nvfp4_csf.decode(
+                    topk_ids,
+                    w1_blockscale,
+                    w2_blockscale,
+                    expert_map=binding.route_expert_map,
+                    plane_select=2,
+                    reuse_active=not binding.skip_w1_csf_decode,
+                )
+            if resolved_pre_phase2_event is not None:
+                torch.cuda.current_stream(a.device).wait_event(
+                    resolved_pre_phase2_event
+                )
+            if resolved_pre_phase2_stream:
+                aux_stream = torch.cuda.ExternalStream(
+                    resolved_pre_phase2_stream, device=a.device
+                )
+                torch.cuda.current_stream(a.device).wait_stream(aux_stream)
+            _launch_dynamic(**dynamic_launch_kwargs, split_phase_launch=2)
+        else:
+            _launch_dynamic(**dynamic_launch_kwargs)
         if raw_routes:
             _launch_raw_route_sum(
                 s.route_output,

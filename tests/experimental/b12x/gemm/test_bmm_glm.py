@@ -11,7 +11,8 @@ from ..conftest import require_b12x
 
 
 @pytest.mark.parametrize(
-    "heads,rows", [(16, 1), (32, 2), (16, 33), (32, 65), (16, 4096), (32, 4096)]
+    "heads,rows",
+    [(16, 1), (32, 2), (16, 33), (32, 65), (16, 4096), (32, 4096), (64, 4096)],
 )
 @pytest.mark.parametrize("major", ["n", "k"])
 @pytest.mark.parametrize("scale_dtype", [torch.uint8, torch.float8_e8m0fnu])
@@ -108,3 +109,33 @@ def test_glm_absorbed_projection_compiled_graph(heads, rows, major, scale_dtype)
             ).abs().max() <= torch_error * 1.05 + 1e-12
             assert (destination[0] == 42).all() and (destination[-1] == 42).all()
         graph.reset()
+
+
+def test_mxfp8_bmm_prefill_dispatch_gates_on_ptx92_support(monkeypatch):
+    """M=64 falls back to the portable FP16-intermediate kernel when PTX 9.2 is unavailable."""
+    from b12x.gemm._shared import mxfp8_bmm
+
+    monkeypatch.setattr(mxfp8_bmm, "_supports_ptx92_e4m3_to_bf16", lambda: True)
+    assert mxfp8_bmm._prefill_tile_config(
+        b_major=mxfp8_bmm._BMajor.K, groups=16, m=64, n=512, k=256
+    ) == (64, 128, mxfp8_bmm._TILE_K, 2, 1)
+    assert (
+        mxfp8_bmm._prefill_tile_config(
+            b_major=mxfp8_bmm._BMajor.K, groups=16, m=63, n=512, k=256
+        )
+        is None
+    )
+
+    monkeypatch.setattr(mxfp8_bmm, "_supports_ptx92_e4m3_to_bf16", lambda: False)
+    assert (
+        mxfp8_bmm._prefill_tile_config(
+            b_major=mxfp8_bmm._BMajor.K, groups=16, m=64, n=512, k=256
+        )
+        is None
+    )
+    assert (
+        mxfp8_bmm._prefill_tile_config(
+            b_major=mxfp8_bmm._BMajor.K, groups=16, m=256, n=512, k=256
+        )
+        is None
+    )

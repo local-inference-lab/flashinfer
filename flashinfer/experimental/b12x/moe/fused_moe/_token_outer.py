@@ -700,8 +700,9 @@ class TokenOuterBinding:
     image_correction_bias: torch.Tensor | None = None
     image_mask: torch.Tensor | None = None
     num_valid_tokens: torch.Tensor | None = None
+    pre_phase2_event: torch.cuda.Event | None = None
 
-    def run(self):
+    def run(self, *, pre_phase2_event: torch.cuda.Event | None = None):
         s, v = self.state, self.views
         q, c, w = s.query, s.config, s.experts._impl
         m = self.a.shape[0]
@@ -803,6 +804,13 @@ class TokenOuterBinding:
             v["valid"],
             m * q.top_k,
         )
+        resolved_pre_phase2_event = (
+            self.pre_phase2_event if pre_phase2_event is None else pre_phase2_event
+        )
+        if resolved_pre_phase2_event is not None:
+            torch.cuda.current_stream(self.a.device).wait_event(
+                resolved_pre_phase2_event
+            )
         gemms[1][(tasks, triton.cdiv(q.hidden, c.block_n), 1)](
             v["intermediate_q"],
             v["intermediate_sf"],
@@ -847,6 +855,15 @@ class State:
         if requested is not None:
             raise ValueError("token outer scaling does not support a4_prefill")
         return None
+
+    def uses_asym_csf_phase2(self, **kwargs) -> bool:
+        return False
+
+    def uses_split_materialized_dynamic(self, **kwargs) -> bool:
+        num_tokens = kwargs.get("num_tokens")
+        if num_tokens is not None and not 0 < int(num_tokens) <= self.query.tokens:
+            raise ValueError("token count exceeds prepared MoE capacity")
+        return False
 
     def uses_expanded_nvfp4_scales(self, **kwargs):
         return self.scale_decoder is not None
@@ -976,11 +993,12 @@ class State:
             output,
             views,
             scales_expanded=kwargs.get("scales_expanded", False),
+            pre_phase2_event=kwargs.get("pre_phase2_event"),
             **route_inputs,
         )
 
-    def run(self, binding):
-        return binding.run()
+    def run(self, binding, *, pre_phase2_event: torch.cuda.Event | None = None):
+        return binding.run(pre_phase2_event=pre_phase2_event)
 
 
 def plan(

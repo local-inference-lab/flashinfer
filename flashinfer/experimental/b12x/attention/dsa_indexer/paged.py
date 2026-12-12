@@ -213,6 +213,7 @@ def _plan_two_level_fold(
 
 @triton.jit(
     do_not_specialize=[
+        "has_max_seqlen",
         "q_rows",
         "page_table_width",
         "source_page_offset",
@@ -223,6 +224,8 @@ def _gather_shared_paged_supertile_kernel(
     index_k_cache,
     real_page_table,
     seqlens_per_query,
+    max_seqlen_ptr,
+    has_max_seqlen,
     k_quant_out,
     k_scale_bytes_out,
     k_start_out,
@@ -241,30 +244,30 @@ def _gather_shared_paged_supertile_kernel(
     token_offsets = pid * block_tokens + tl.arange(0, block_tokens)
     token_mask = token_offsets < supertile_tokens
 
+    # Skip gathering KV pages for 512-token K-tiles past the active scoring bound.
+    # When active_width is provided, read its device-side scalar in O(1); when omitted,
+    # fall back to the page-table extent without allocating or launching a reduction.
+    use_bound = has_max_seqlen != 0
+    bound = tl.where(
+        use_bound,
+        tl.load(max_seqlen_ptr, mask=use_bound, other=0),
+        page_table_width * page_size,
+    )
+
     row_offsets = token_offsets
     row_mask = row_offsets < q_rows
     row_lengths = tl.load(seqlens_per_query + row_offsets, mask=row_mask, other=0)
-    local_ends = row_lengths - source_page_offset * page_size
+    local_ends = tl.minimum(row_lengths, bound) - source_page_offset * page_size
     local_ends = tl.minimum(tl.maximum(local_ends, 0), supertile_tokens)
     tl.store(
         k_start_out + row_offsets, tl.zeros((block_tokens,), tl.int32), mask=row_mask
     )
     tl.store(k_end_out + row_offsets, local_ends, mask=row_mask)
 
-    # Skip gathering KV pages for 512-token K-tiles past every query row's live
-    # sequence length. Scanning seqlens from the tail exits on the first load
-    # for causal active tiles and eliminates all DRAM traffic on empty supertiles.
     tile_start_global = (
         source_page_offset * page_size + ((pid * block_tokens) // 512) * 512
     )
-    any_live = False
-    r_base = ((q_rows - 1) // block_tokens) * block_tokens
-    while (r_base >= 0) and (not any_live):
-        r_offs = r_base + tl.arange(0, block_tokens)
-        r_lens = tl.load(seqlens_per_query + r_offs, mask=r_offs < q_rows, other=0)
-        if tl.max(r_lens, axis=0) > tile_start_global:
-            any_live = True
-        r_base -= block_tokens
+    any_live = bound > tile_start_global
 
     if any_live:
         page_cols = source_page_offset + token_offsets // page_size
@@ -602,6 +605,7 @@ def _prepare_shared_paged_supertile(
     index_k_cache: torch.Tensor,
     real_page_table: torch.Tensor,
     seqlens_per_query: torch.Tensor,
+    max_seqlen: torch.Tensor | None,
     scratch,
     q_rows: int,
     page_table_width: int,
@@ -638,10 +642,14 @@ def _prepare_shared_paged_supertile(
     block_tokens = 128
     grid_elems = max(int(supertile_tokens), int(q_rows))
     grid = (triton.cdiv(grid_elems, block_tokens),)
+    has_max_seqlen = 1 if max_seqlen is not None else 0
+    max_seqlen_arg = max_seqlen if max_seqlen is not None else seqlens_per_query
     args = (
         index_k_cache,
         real_page_table,
         seqlens_per_query,
+        max_seqlen_arg,
+        has_max_seqlen,
         k_quant_bytes,
         k_scale_bytes,
         k_start,
@@ -1103,6 +1111,7 @@ def index_topk_fp8(
                 index_k_cache=index_k_cache,
                 real_page_table=page_table_for_kernel,
                 seqlens_per_query=lengths_for_kernel,
+                max_seqlen=active_width,
                 scratch=scratch,
                 q_rows=q_rows,
                 page_table_width=page_table_width,

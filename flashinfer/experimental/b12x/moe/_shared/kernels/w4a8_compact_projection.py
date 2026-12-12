@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+from typing import Tuple
+
 import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
-from cutlass.cutlass_dsl import Int32, Int64, Uint32, T, dsl_user_op
+from cutlass.cutlass_dsl import Float32, Int32, Int64, Uint32, T, dsl_user_op
 from cutlass._mlir.dialects import llvm
 from b12x.moe._shared.kernels.routing_ids import local_expert_id
 
@@ -38,12 +40,122 @@ from b12x._lib.intrinsics.mma import (
     e2m1x8_to_qmma_e2m1x8,
     mxfp8_mma_m16n8k32_f32_e2m1_e4m3,
 )
-from b12x._lib.intrinsics.atomics import ld_shared_u32, st_shared_u32
+from b12x._lib.intrinsics.atomics import (
+    ld_shared_u32,
+    ld_shared_v4_f32,
+    st_shared_bf16x2_from_f32,
+    st_shared_u32,
+)
 from b12x._lib.intrinsics.packed import pack_f32x2_to_bfloat2
 from b12x._lib.quant.csf_inline import COMPACT_1BIT_SLOT_BYTES
 from b12x.moe._shared.kernels.w4a8_compact_activation import (
     W4A8CompactMicroActivationKernel,
 )
+
+
+@dsl_user_op
+def _fence_acq_rel_gpu(*, loc=None, ip=None):
+    llvm.inline_asm(
+        None,
+        [],
+        "fence.acq_rel.gpu;",
+        "",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def _atomic_add_acq_rel_gpu_i32(addr: Int64, val: Int32, *, loc=None, ip=None) -> Int32:
+    return Int32(
+        llvm.inline_asm(
+            T.i32(),
+            [
+                Int64(addr).ir_value(loc=loc, ip=ip),
+                Int32(val).ir_value(loc=loc, ip=ip),
+            ],
+            "atom.acq_rel.gpu.global.add.s32 $0, [$1], $2;",
+            "=r,l,r",
+            has_side_effects=True,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def _st_relaxed_gpu_i32(addr: Int64, val: Int32, *, loc=None, ip=None):
+    llvm.inline_asm(
+        None,
+        [
+            Int64(addr).ir_value(loc=loc, ip=ip),
+            Int32(val).ir_value(loc=loc, ip=ip),
+        ],
+        "st.relaxed.gpu.global.s32 [$0], $1;",
+        "l,r",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def _st_global_cg_v4_f32(
+    addr: Int64,
+    v0: Float32,
+    v1: Float32,
+    v2: Float32,
+    v3: Float32,
+    *,
+    loc=None,
+    ip=None,
+):
+    llvm.inline_asm(
+        None,
+        [
+            Int64(addr).ir_value(loc=loc, ip=ip),
+            Float32(v0).ir_value(loc=loc, ip=ip),
+            Float32(v1).ir_value(loc=loc, ip=ip),
+            Float32(v2).ir_value(loc=loc, ip=ip),
+            Float32(v3).ir_value(loc=loc, ip=ip),
+        ],
+        "st.global.cg.v4.f32 [$0], {$1, $2, $3, $4};",
+        "l,f,f,f,f",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def _ld_global_cg_v4_f32(
+    addr: Int64, *, loc=None, ip=None
+) -> Tuple[Float32, Float32, Float32, Float32]:
+    result = llvm.inline_asm(
+        llvm.StructType.get_literal([T.f32(), T.f32(), T.f32(), T.f32()]),
+        [Int64(addr).ir_value(loc=loc, ip=ip)],
+        "ld.global.cg.v4.f32 {$0, $1, $2, $3}, [$4];",
+        "=f,=f,=f,=f,l",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    r0 = llvm.extractvalue(T.f32(), result, [0], loc=loc, ip=ip)
+    r1 = llvm.extractvalue(T.f32(), result, [1], loc=loc, ip=ip)
+    r2 = llvm.extractvalue(T.f32(), result, [2], loc=loc, ip=ip)
+    r3 = llvm.extractvalue(T.f32(), result, [3], loc=loc, ip=ip)
+    return Float32(r0), Float32(r1), Float32(r2), Float32(r3)
 
 
 @cute.jit
@@ -1069,7 +1181,14 @@ class W4A8CompactCoalesceRoutesKernel:
       - [1 + 2 * max_pairs .. 1 + 10 * max_pairs - 1]: group_pairs[g * 8 + c]
     """
 
-    def __init__(self, max_pairs: int, num_experts: int, *, use_pdl: bool = False):
+    def __init__(
+        self,
+        max_pairs: int,
+        num_experts: int,
+        *,
+        use_pdl: bool = False,
+        max_split_base_tasks: int = 0,
+    ):
         if max_pairs <= 0 or max_pairs > 1024:
             raise ValueError(
                 f"coalesced compact routing requires 1 <= max_pairs <= 1024, got {max_pairs}"
@@ -1079,9 +1198,12 @@ class W4A8CompactCoalesceRoutesKernel:
             raise ValueError(
                 "coalesced compact routing requires 1 <= num_experts < 2**22"
             )
+        if max_split_base_tasks < 0:
+            raise ValueError("max_split_base_tasks must be non-negative")
         self.max_pairs = int(max_pairs)
         self.num_experts = int(num_experts)
         self.use_pdl = bool(use_pdl)
+        self.max_split_base_tasks = int(max_split_base_tasks)
         n_sort = 1 << (max(self.max_pairs, 32) - 1).bit_length()
         self.n_sort = int(n_sort)
         self.log_n_sort = int(n_sort.bit_length() - 1)
@@ -1098,8 +1220,16 @@ class W4A8CompactCoalesceRoutesKernel:
         coalesce_meta: cute.Tensor,
         num_pairs: Int32,
         stream: cuda.CUstream,
+        split_k_arrive: cute.Tensor | None = None,
     ):
-        self.kernel(topk_ids, coalesce_meta, num_pairs).launch(
+        if cutlass.const_expr(self.max_split_base_tasks > 0 and split_k_arrive is None):
+            raise ValueError("split_k_arrive is required when max_split_base_tasks > 0")
+        arrive = (
+            coalesce_meta
+            if cutlass.const_expr(split_k_arrive is None)
+            else split_k_arrive
+        )
+        self.kernel(topk_ids, coalesce_meta, arrive, num_pairs).launch(
             grid=(1, 1, 1),
             block=[self.threads, 1, 1],
             stream=stream,
@@ -1111,6 +1241,7 @@ class W4A8CompactCoalesceRoutesKernel:
         self,
         topk_ids: cute.Tensor,
         coalesce_meta: cute.Tensor,
+        split_k_arrive: cute.Tensor,
         num_pairs: Int32,
     ):
         tidx, _, _ = cute.arch.thread_idx()
@@ -1286,6 +1417,11 @@ class W4A8CompactCoalesceRoutesKernel:
                 ] = p_out
             coalesce_meta[Int64(1) + Int64(group_id)] = exp
             coalesce_meta[Int64(1 + self.max_pairs) + Int64(group_id)] = cnt
+        if cutlass.const_expr(self.max_split_base_tasks > 0):
+            z_idx = tid
+            while z_idx < Int32(self.max_split_base_tasks):
+                split_k_arrive[Int64(z_idx)] = Int32(0)
+                z_idx += Int32(self.threads)
         if cutlass.const_expr(self.use_pdl):
             cute.arch.sync_threads()
             cute.arch.griddepcontrol_launch_dependents()
@@ -1314,6 +1450,11 @@ class W4A8CompactCoalescedFC1Kernel:
         fuse_input_quantization: bool = False,
         pipeline_stages: int = 2,
         use_pdl: bool = False,
+        max_group_rows: int = 8,
+        max_split_slots: int = 0,
+        max_split_base_tasks: int = 0,
+        split_k_target_tasks: int = 0,
+        split_k_max_base_tasks: int = 0,
     ):
         if k <= 0 or n < 64 or k % 128 or n % 64:
             raise ValueError(
@@ -1333,6 +1474,13 @@ class W4A8CompactCoalescedFC1Kernel:
             raise ValueError("compact FC1 pipeline stages must be one or two")
         if pipeline_stages == 1 and max_copy_groups != 1:
             raise ValueError("one compact FC1 stage requires one pending copy group")
+        if (
+            max_split_slots < 0
+            or max_split_base_tasks < 0
+            or split_k_target_tasks < 0
+            or split_k_max_base_tasks < 0
+        ):
+            raise ValueError("split-K parameters must be non-negative")
         self.k = int(k)
         self.n = int(n)
         self.num_topk = int(num_topk)
@@ -1349,6 +1497,54 @@ class W4A8CompactCoalescedFC1Kernel:
         self.n_padded = ((self.n + 127) // 128) * 128
         self.n_fragments = self.tile_n // (self.num_warps * 16)
         self.min_blocks_per_mp = 4 if (self.tile_n == 64 or self.stages == 1) else 2
+
+        self.max_group_rows = max(1, min(int(max_group_rows), 8))
+        self.max_split_slots = int(max_split_slots)
+        self.max_split_base_tasks = int(max_split_base_tasks)
+        k128 = self.k // 128
+        self.valid_splits = tuple(
+            s for s in (10, 8, 5, 4, 2) if k128 % s == 0 and k128 >= 4 * s
+        )
+        self.split_k_enabled = bool(
+            self.max_split_slots > 0
+            and self.max_split_base_tasks > 0
+            and self.valid_splits
+        )
+        if self.split_k_enabled and self.max_group_rows < min(self.max_pairs, 8):
+            raise ValueError(
+                f"split-K requires max_group_rows ({self.max_group_rows}) >= "
+                f"min(max_pairs, 8) ({min(self.max_pairs, 8)})"
+            )
+        self.split_slot_floats = self.max_group_rows * 2 * self.tile_n
+        if self.split_k_enabled:
+            if split_k_target_tasks > 0:
+                self.split_k_target_tasks = int(split_k_target_tasks)
+            else:
+                import torch
+
+                if not torch.cuda.is_available():
+                    raise ValueError(
+                        "split_k_target_tasks must be positive when split-K is enabled without an active CUDA device"
+                    )
+                from b12x._lib.utils.device import get_active_sm_count
+
+                self.split_k_target_tasks = (
+                    int(get_active_sm_count(torch.cuda.current_device()))
+                    * self.min_blocks_per_mp
+                )
+            default_max_base = min(
+                self.max_split_base_tasks, max(1, self.split_k_target_tasks // 4)
+            )
+            self.split_k_max_base_tasks = (
+                min(self.max_split_base_tasks, int(split_k_max_base_tasks))
+                if split_k_max_base_tasks > 0
+                else default_max_base
+            )
+            self.max_split_grid = min(self.max_split_slots, self.split_k_target_tasks)
+        else:
+            self.split_k_target_tasks = 0
+            self.split_k_max_base_tasks = 0
+            self.max_split_grid = 0
 
         # Shared input ring (shared across gate and up groups):
         # 8 rows * 128B E4M3 payload + 128B (8 * 4B UE8M0 scales + pad) = 1152B/stage.
@@ -1370,9 +1566,28 @@ class W4A8CompactCoalescedFC1Kernel:
         self.weight_ring_bytes = self.csf_bounds_offset + self.csf_bounds_bytes
         self.total_smem_bytes = max(
             self.input_ring_bytes + 2 * self.weight_ring_bytes,
-            8 * 2 * self.tile_n * 2,
+            self.max_group_rows * 2 * self.tile_n * (4 if self.split_k_enabled else 2),
         )
         self.shared_words = (self.total_smem_bytes + 3) // 4
+
+    @cute.jit
+    def _choose_split_k(self, base_tasks: Int32, gdimx: Int32) -> Int32:
+        split_k = Int32(1)
+        if cutlass.const_expr(self.split_k_enabled):
+            if (
+                base_tasks > Int32(0)
+                and base_tasks <= Int32(self.split_k_max_base_tasks)
+                and base_tasks < gdimx
+            ):
+                task_cap = cutlass.min(
+                    Int32(self.max_split_slots),
+                    cutlass.min(Int32(self.split_k_target_tasks), gdimx),
+                )
+                for s in cutlass.range_constexpr(len(self.valid_splits)):
+                    cand = self.valid_splits[s]
+                    if split_k == Int32(1) and base_tasks * Int32(cand) <= task_cap:
+                        split_k = Int32(cand)
+        return split_k
 
     @cute.jit
     def __call__(
@@ -1388,8 +1603,22 @@ class W4A8CompactCoalescedFC1Kernel:
         num_pairs: Int32,
         max_active_clusters: Int32,
         stream: cuda.CUstream,
+        split_k_partials: cute.Tensor | None = None,
+        split_k_arrive: cute.Tensor | None = None,
     ):
-        grid = num_pairs * Int32(self.n_tiles)
+        if cutlass.const_expr(
+            self.split_k_enabled
+            and (split_k_partials is None or split_k_arrive is None)
+        ):
+            raise ValueError(
+                "split_k_partials and split_k_arrive are required when split-K is enabled"
+            )
+        base_grid = num_pairs * Int32(self.n_tiles)
+        if cutlass.const_expr(self.split_k_enabled):
+            split_grid = cutlass.min(base_grid * Int32(10), Int32(self.max_split_grid))
+            grid = cutlass.max(base_grid, split_grid)
+        else:
+            grid = base_grid
         if max_active_clusters > Int32(0):
             grid = cutlass.min(
                 grid, max_active_clusters * Int32(self.min_blocks_per_mp)
@@ -1397,6 +1626,14 @@ class W4A8CompactCoalescedFC1Kernel:
         a_source = a
         if cutlass.const_expr(not self.fuse_input_quantization):
             a_source = cute.recast_tensor(a, cutlass.Uint32)
+        partials = (
+            alpha if cutlass.const_expr(split_k_partials is None) else split_k_partials
+        )
+        arrive = (
+            coalesce_meta
+            if cutlass.const_expr(split_k_arrive is None)
+            else split_k_arrive
+        )
         self.kernel(
             a_source,
             scale_rows,
@@ -1406,6 +1643,8 @@ class W4A8CompactCoalescedFC1Kernel:
             coalesce_meta,
             alpha,
             input_scale,
+            partials,
+            arrive,
         ).launch(
             grid=(grid, 1, 1),
             block=[self.threads_per_cta, 1, 1],
@@ -1554,8 +1793,10 @@ class W4A8CompactCoalescedFC1Kernel:
                     bounds_smem,
                     local_tid,
                     num_threads=64,
-                    sync_warp_after=True,
+                    sync_warp_after=not self.split_k_enabled,
                 )
+                if cutlass.const_expr(self.split_k_enabled):
+                    cute.arch.sync_threads()
                 if local_tid < Int32(32):
                     self.csf_reader.stage_compact_1bit_exceptions(
                         scales.iterator,
@@ -1723,6 +1964,48 @@ class W4A8CompactCoalescedFC1Kernel:
                     )
                     c_idx += Int32(2)
 
+    @cute.jit
+    def _reduce_split_k_partials(
+        self,
+        split_k_partials: cute.Tensor,
+        smem_base: Int32,
+        tid: Int32,
+        base_task: Int32,
+        split_k: Int32,
+        total_vecs: Int32,
+        value_scale: cutlass.Float32,
+    ):
+        task_elem_base = (
+            Int64(base_task) * Int64(split_k) * Int64(self.split_slot_floats)
+        )
+        slot_stride = Int64(self.split_slot_floats)
+        v = tid
+        while v < total_vecs:
+            vec_off = Int64(v << Int32(2))
+            acc0 = cutlass.Float32(0.0)
+            acc1 = cutlass.Float32(0.0)
+            acc2 = cutlass.Float32(0.0)
+            acc3 = cutlass.Float32(0.0)
+            for cand in self.valid_splits:
+                if split_k == Int32(cand):
+                    for s in cutlass.range_constexpr(cand):
+                        r0, r1, r2, r3 = _ld_global_cg_v4_f32(
+                            get_ptr_as_int64(
+                                split_k_partials,
+                                task_elem_base + Int64(s) * slot_stride + vec_off,
+                            )
+                        )
+                        acc0 = acc0 + r0
+                        acc1 = acc1 + r1
+                        acc2 = acc2 + r2
+                        acc3 = acc3 + r3
+            out_addr = smem_base + (v << Int32(3))
+            st_shared_bf16x2_from_f32(out_addr, acc0 * value_scale, acc1 * value_scale)
+            st_shared_bf16x2_from_f32(
+                out_addr + Int32(4), acc2 * value_scale, acc3 * value_scale
+            )
+            v += Int32(self.threads_per_cta)
+
     @cute.kernel
     def kernel(
         self,
@@ -1734,6 +2017,8 @@ class W4A8CompactCoalescedFC1Kernel:
         coalesce_meta: cute.Tensor,
         alpha: cute.Tensor,
         input_scale: cute.Tensor,
+        split_k_partials: cute.Tensor,
+        split_k_arrive: cute.Tensor,
     ):
         tidx, _, _ = cute.arch.thread_idx()
         bidx, _, _ = cute.arch.block_idx()
@@ -1769,6 +2054,14 @@ class W4A8CompactCoalescedFC1Kernel:
             ),
             cute.make_ordered_layout((8, 2, self.tile_n), order=(2, 1, 0)),
         )
+        proj_smem_f32 = cute.make_tensor(
+            cute.make_ptr(
+                cutlass.Float32, smem_base, cute.AddressSpace.smem, assumed_align=16
+            ),
+            cute.make_ordered_layout(
+                (self.max_group_rows, 2, self.tile_n), order=(2, 1, 0)
+            ),
+        )
         l2_policy = create_l2_evict_first_policy()
         acc = tuple(
             cute.make_rmem_tensor((4,), cutlass.Float32)
@@ -1780,12 +2073,40 @@ class W4A8CompactCoalescedFC1Kernel:
             cute.arch.griddepcontrol_wait()
 
         num_groups = coalesce_meta[Int64(0)]
-        total_tasks = num_groups * Int32(self.n_tiles)
+        base_tasks = num_groups * Int32(self.n_tiles)
+        split_k = self._choose_split_k(base_tasks, Int32(gdimx))
+        k_per_split = k128_tiles
+        if cutlass.const_expr(self.split_k_enabled):
+            for cand in self.valid_splits:
+                if split_k == Int32(cand):
+                    k_per_split = Int32((self.k // 128) // cand)
+        total_tasks = base_tasks * split_k
         task = Int32(bidx)
 
         while task < total_tasks:
-            group_idx = task // Int32(self.n_tiles)
-            output_tile = task % Int32(self.n_tiles)
+            base_task = task
+            k_split = Int32(0)
+            if cutlass.const_expr(self.split_k_enabled):
+                if split_k == Int32(2):
+                    base_task = task >> Int32(1)
+                    k_split = task & Int32(1)
+                elif split_k == Int32(4):
+                    base_task = task >> Int32(2)
+                    k_split = task & Int32(3)
+                elif split_k == Int32(8):
+                    base_task = task >> Int32(3)
+                    k_split = task & Int32(7)
+                elif split_k == Int32(5):
+                    base_task = task // Int32(5)
+                    k_split = task - base_task * Int32(5)
+                elif split_k == Int32(10):
+                    base_task = task // Int32(10)
+                    k_split = task - base_task * Int32(10)
+            group_idx = base_task // Int32(self.n_tiles)
+            output_tile = base_task - group_idx * Int32(self.n_tiles)
+            k_start = k_split * k_per_split
+            k_end = k_start + k_per_split
+            is_last_task = (task + Int32(gdimx)) >= total_tasks
             self._run_task(
                 a_source,
                 scale_words,
@@ -1795,11 +2116,16 @@ class W4A8CompactCoalescedFC1Kernel:
                 coalesce_meta,
                 alpha,
                 input_scale,
+                split_k_partials,
+                split_k_arrive,
+                smem_base,
                 input_ring_base,
                 weight_ring_base,
                 proj_smem,
+                proj_smem_f32,
                 l2_policy,
                 acc,
+                tid,
                 warp_global,
                 group,
                 local_tid,
@@ -1809,12 +2135,17 @@ class W4A8CompactCoalescedFC1Kernel:
                 c,
                 group_idx,
                 output_tile,
-                k128_tiles,
+                base_task,
+                k_split,
+                split_k,
+                k_start,
+                k_end,
+                is_last_task,
             )
             task += Int32(gdimx)
         if cutlass.const_expr(self.use_pdl):
-            cute.arch.sync_threads()
-            cute.arch.griddepcontrol_launch_dependents()
+            if Int32(bidx) >= total_tasks:
+                cute.arch.griddepcontrol_launch_dependents()
 
     @cute.jit
     def _run_task(
@@ -1827,11 +2158,16 @@ class W4A8CompactCoalescedFC1Kernel:
         coalesce_meta: cute.Tensor,
         alpha: cute.Tensor,
         input_scale: cute.Tensor,
+        split_k_partials: cute.Tensor,
+        split_k_arrive: cute.Tensor,
+        smem_base: Int32,
         input_ring_base: Int32,
         weight_ring_base: Int32,
         proj_smem: cute.Tensor,
+        proj_smem_f32: cute.Tensor,
         l2_policy,
         acc,
+        tid: Int32,
         warp_global: Int32,
         group: Int32,
         local_tid: Int32,
@@ -1841,7 +2177,12 @@ class W4A8CompactCoalescedFC1Kernel:
         c: Int32,
         group_idx: Int32,
         output_tile: Int32,
-        k128_tiles: Int32,
+        base_task: Int32,
+        k_split: Int32,
+        split_k: Int32,
+        k_start: Int32,
+        k_end: Int32,
+        is_last_task: cutlass.Boolean,
     ):
         expert = coalesce_meta[Int64(1) + Int64(group_idx)]
         group_count = coalesce_meta[Int64(1 + self.max_pairs) + Int64(group_idx)]
@@ -1866,7 +2207,7 @@ class W4A8CompactCoalescedFC1Kernel:
             else None
         )
 
-        if cutlass.const_expr(0 < self.k // 128):
+        if k_start < k_end:
             self._stage_slice(
                 a_source,
                 scale_words,
@@ -1884,7 +2225,7 @@ class W4A8CompactCoalescedFC1Kernel:
                 group_count,
                 expert,
                 output_tile,
-                Int32(0),
+                k_start,
                 l2_policy,
                 csf_bounds_smem,
                 prefetch_bounds=True,
@@ -1919,8 +2260,11 @@ class W4A8CompactCoalescedFC1Kernel:
         for nt in cutlass.range_constexpr(self.n_fragments):
             acc[nt].fill(0.0)
 
-        k128_slice = Int32(0)
-        while k128_slice < k128_tiles:
+        k128_slice = k_start
+        while k128_slice < k_end:
+            if cutlass.const_expr(self.use_pdl):
+                if is_last_task and k128_slice == k_start:
+                    cute.arch.griddepcontrol_launch_dependents()
             stage_idx = Int32(0)
             if cutlass.const_expr(self.stages == 2):
                 stage_idx = k128_slice & Int32(1)
@@ -1934,7 +2278,7 @@ class W4A8CompactCoalescedFC1Kernel:
                 cute.arch.sync_threads()
             next_slice = k128_slice + Int32(1)
             if cutlass.const_expr(self.stages == 2):
-                if next_slice < k128_tiles:
+                if next_slice < k_end:
                     self._stage_slice(
                         a_source,
                         scale_words,
@@ -2037,7 +2381,7 @@ class W4A8CompactCoalescedFC1Kernel:
             if cutlass.const_expr(self.max_copy_groups == 2 or self.stages == 1):
                 cute.arch.sync_threads()
             if cutlass.const_expr(self.stages == 1):
-                if next_slice < k128_tiles:
+                if next_slice < k_end:
                     self._stage_slice(
                         a_source,
                         scale_words,
@@ -2075,171 +2419,251 @@ class W4A8CompactCoalescedFC1Kernel:
         # group == 0 computes up (proj_idx = 1); group == 1 computes gate (proj_idx = 0).
         proj_idx = Int32(1) - group
         col_base = local_warp * Int32(self.tile_n // self.num_warps) + q
-        for row_part in cutlass.range_constexpr(2):
-            col_idx = c * Int32(2) + Int32(row_part)
-            if col_idx < group_count:
-                for nt in cutlass.range_constexpr(self.n_fragments):
-                    tile_col = col_base + Int32(nt * 16)
-                    if output_tile * Int32(self.tile_n) + tile_col < Int32(self.n):
-                        fragment = acc[nt]
-                        proj_smem[col_idx, proj_idx, tile_col] = (
-                            value_scale * fragment[row_part]
-                        ).to(cutlass.BFloat16)
-                        proj_smem[col_idx, proj_idx, tile_col + Int32(8)] = (
-                            value_scale * fragment[2 + row_part]
-                        ).to(cutlass.BFloat16)
-        cute.arch.sync_threads()
+        run_epilogue = Int32(1)
+        if cutlass.const_expr(self.split_k_enabled):
+            if split_k > Int32(1):
+                for row_part in cutlass.range_constexpr(2):
+                    col_idx = c * Int32(2) + Int32(row_part)
+                    if col_idx < group_count:
+                        for nt in cutlass.range_constexpr(self.n_fragments):
+                            tile_col = col_base + Int32(nt * 16)
+                            if output_tile * Int32(self.tile_n) + tile_col < Int32(
+                                self.n
+                            ):
+                                fragment = acc[nt]
+                                proj_smem_f32[col_idx, proj_idx, tile_col] = fragment[
+                                    row_part
+                                ]
+                                proj_smem_f32[
+                                    col_idx, proj_idx, tile_col + Int32(8)
+                                ] = fragment[2 + row_part]
+                            else:
+                                proj_smem_f32[col_idx, proj_idx, tile_col] = (
+                                    cutlass.Float32(0.0)
+                                )
+                                proj_smem_f32[
+                                    col_idx, proj_idx, tile_col + Int32(8)
+                                ] = cutlass.Float32(0.0)
+                cute.arch.sync_threads()
+                slot_elem_base = (
+                    Int64(base_task) * Int64(split_k) + Int64(k_split)
+                ) * Int64(self.split_slot_floats)
+                total_vecs = group_count * Int32(self.tile_n // 2)
+                v = tid
+                while v < total_vecs:
+                    f0, f1, f2, f3 = ld_shared_v4_f32(smem_base + (v << Int32(4)))
+                    _st_global_cg_v4_f32(
+                        get_ptr_as_int64(
+                            split_k_partials, slot_elem_base + Int64(v << Int32(2))
+                        ),
+                        f0,
+                        f1,
+                        f2,
+                        f3,
+                    )
+                    v += Int32(self.threads_per_cta)
+                _fence_acq_rel_gpu()
+                cute.arch.sync_threads()
+                if tid == Int32(0):
+                    prev = _atomic_add_acq_rel_gpu_i32(
+                        get_ptr_as_int64(split_k_arrive, Int64(base_task)), Int32(1)
+                    )
+                    st_shared_u32(smem_base, Uint32(prev))
+                cute.arch.sync_threads()
+                arrived = Int32(ld_shared_u32(smem_base))
+                if arrived == split_k - Int32(1):
+                    if tid == Int32(0):
+                        _st_relaxed_gpu_i32(
+                            get_ptr_as_int64(split_k_arrive, Int64(base_task)),
+                            Int32(0),
+                        )
+                    cute.arch.sync_threads()
+                    self._reduce_split_k_partials(
+                        split_k_partials,
+                        smem_base,
+                        tid,
+                        base_task,
+                        split_k,
+                        total_vecs,
+                        value_scale,
+                    )
+                    cute.arch.sync_threads()
+                else:
+                    run_epilogue = Int32(0)
 
-        # All four warps cooperatively run SwiGLU + MXFP8 quantization directly
-        # from SMEM into the per-pair intermediate buffer.
-        col = output_tile * Int32(self.tile_n) + lane * Int32(4)
-        rows = Int64(self.max_pairs)
-        words_per_row = Int64(self.n_padded // 4)
-        intermediate_u8 = cute.recast_tensor(intermediate, cutlass.Uint8)
-        act_value = cute.make_rmem_tensor((4,), cutlass.Float32)
-        act_gate = cute.make_rmem_tensor((4,), cutlass.Float32)
-        act_up = cute.make_rmem_tensor((4,), cutlass.Float32)
-        for p_pass in cutlass.range_constexpr(2):
-            col_idx = warp_global + Int32(p_pass * 4)
-            if col_idx < group_count:
-                pair = coalesce_meta[meta_pair_base + Int64(col_idx)]
-                physical_row = Int64(pair)
-                if cutlass.const_expr(self.tile_n == 64):
-                    act_value.fill(0.0)
-                    scale_byte = Uint32(0)
-                    if lane < Int32(16):
-                        for elem in cutlass.range_constexpr(4):
-                            act_gate[elem] = proj_smem[
-                                col_idx, Int32(0), lane * Int32(4) + Int32(elem)
-                            ].to(cutlass.Float32)
-                            act_up[elem] = proj_smem[
-                                col_idx, Int32(1), lane * Int32(4) + Int32(elem)
-                            ].to(cutlass.Float32)
-                            if cutlass.const_expr(self.activation.has_swiglu_limit):
-                                limit = cutlass.Float32(self.activation.swiglu_limit)
-                                act_gate[elem] = cutlass.min(act_gate[elem], limit)
-                                act_up[elem] = cutlass.max(
-                                    cutlass.min(act_up[elem], limit),
-                                    -limit,
+        if run_epilogue != Int32(0):
+            if split_k == Int32(1):
+                for row_part in cutlass.range_constexpr(2):
+                    col_idx = c * Int32(2) + Int32(row_part)
+                    if col_idx < group_count:
+                        for nt in cutlass.range_constexpr(self.n_fragments):
+                            tile_col = col_base + Int32(nt * 16)
+                            if output_tile * Int32(self.tile_n) + tile_col < Int32(
+                                self.n
+                            ):
+                                fragment = acc[nt]
+                                proj_smem[col_idx, proj_idx, tile_col] = (
+                                    value_scale * fragment[row_part]
+                                ).to(cutlass.BFloat16)
+                                proj_smem[col_idx, proj_idx, tile_col + Int32(8)] = (
+                                    value_scale * fragment[2 + row_part]
+                                ).to(cutlass.BFloat16)
+                cute.arch.sync_threads()
+
+            # All four warps cooperatively run SwiGLU + MXFP8 quantization directly
+            # from SMEM into the per-pair intermediate buffer.
+            col = output_tile * Int32(self.tile_n) + lane * Int32(4)
+            rows = Int64(self.max_pairs)
+            words_per_row = Int64(self.n_padded // 4)
+            intermediate_u8 = cute.recast_tensor(intermediate, cutlass.Uint8)
+            act_value = cute.make_rmem_tensor((4,), cutlass.Float32)
+            act_gate = cute.make_rmem_tensor((4,), cutlass.Float32)
+            act_up = cute.make_rmem_tensor((4,), cutlass.Float32)
+            for p_pass in cutlass.range_constexpr(2):
+                col_idx = warp_global + Int32(p_pass * 4)
+                if col_idx < group_count:
+                    pair = coalesce_meta[meta_pair_base + Int64(col_idx)]
+                    physical_row = Int64(pair)
+                    if cutlass.const_expr(self.tile_n == 64):
+                        act_value.fill(0.0)
+                        scale_byte = Uint32(0)
+                        if lane < Int32(16):
+                            for elem in cutlass.range_constexpr(4):
+                                act_gate[elem] = proj_smem[
+                                    col_idx, Int32(0), lane * Int32(4) + Int32(elem)
+                                ].to(cutlass.Float32)
+                                act_up[elem] = proj_smem[
+                                    col_idx, Int32(1), lane * Int32(4) + Int32(elem)
+                                ].to(cutlass.Float32)
+                                if cutlass.const_expr(self.activation.has_swiglu_limit):
+                                    limit = cutlass.Float32(
+                                        self.activation.swiglu_limit
+                                    )
+                                    act_gate[elem] = cutlass.min(act_gate[elem], limit)
+                                    act_up[elem] = cutlass.max(
+                                        cutlass.min(act_up[elem], limit),
+                                        -limit,
+                                    )
+                            for elem in cutlass.range_constexpr(4):
+                                sigmoid = cute.arch.rcp_approx(
+                                    cutlass.Float32(1.0)
+                                    + cute.math.exp(
+                                        -act_gate[elem],
+                                        fastmath=self.activation.fast_math,
+                                    )
                                 )
-                        for elem in cutlass.range_constexpr(4):
-                            sigmoid = cute.arch.rcp_approx(
-                                cutlass.Float32(1.0)
-                                + cute.math.exp(
-                                    -act_gate[elem],
-                                    fastmath=self.activation.fast_math,
-                                )
+                                act_value[elem] = cutlass.BFloat16(
+                                    act_gate[elem] * sigmoid * act_up[elem]
+                                ).to(cutlass.Float32)
+                        # All 32 lanes must participate in full-warp shuffle_sync_bfly.
+                        amax = fabs_f32(act_value[0])
+                        for elem in cutlass.range_constexpr(1, 4):
+                            amax = fmax_f32(amax, fabs_f32(act_value[elem]))
+                        for shift in cutlass.range_constexpr(3):
+                            amax = fmax_f32(
+                                amax,
+                                cute.arch.shuffle_sync_bfly(amax, offset=1 << shift),
                             )
-                            act_value[elem] = cutlass.BFloat16(
-                                act_gate[elem] * sigmoid * act_up[elem]
-                            ).to(cutlass.Float32)
-                    # All 32 lanes must participate in full-warp shuffle_sync_bfly.
-                    amax = fabs_f32(act_value[0])
-                    for elem in cutlass.range_constexpr(1, 4):
-                        amax = fmax_f32(amax, fabs_f32(act_value[elem]))
-                    for shift in cutlass.range_constexpr(3):
-                        amax = fmax_f32(
-                            amax,
-                            cute.arch.shuffle_sync_bfly(amax, offset=1 << shift),
-                        )
-                    if lane < Int32(16):
-                        _, scale_byte = pow2_ceil_ue8m0(
-                            amax * cutlass.Float32(1.0 / FLOAT8_E4M3_MAX)
-                        )
-                        inv_scale = ue8m0_to_output_scale(scale_byte)
-                        for elem in cutlass.range_constexpr(4):
-                            act_value[elem] = act_value[elem] * inv_scale
-                        intermediate[
-                            physical_row * words_per_row
-                            + Int64(output_tile * Int32(16) + lane)
-                        ] = cvt_f32x4_to_e4m3x4(
-                            act_value[0], act_value[1], act_value[2], act_value[3]
-                        )
-                        if lane % Int32(8) == Int32(0):
-                            n128_tile = output_tile >> Int32(1)
-                            half_k32 = (output_tile & Int32(1)) << Int32(1)
-                            scale_byte_index = (
-                                rows * words_per_row
-                                + Int64(n128_tile) * rows
-                                + physical_row
-                            ) * Int64(4) + Int64(half_k32 + (lane >> Int32(3)))
-                            intermediate_u8[scale_byte_index] = (
-                                scale_byte & Uint32(0xFF)
-                            ).to(cutlass.Uint8)
-                    else:
-                        # Zero-pad the upper 64 columns of the trailing N64 tile.
-                        if output_tile == Int32(self.n_tiles - 1):
+                        if lane < Int32(16):
+                            _, scale_byte = pow2_ceil_ue8m0(
+                                amax * cutlass.Float32(1.0 / FLOAT8_E4M3_MAX)
+                            )
+                            inv_scale = ue8m0_to_output_scale(scale_byte)
+                            for elem in cutlass.range_constexpr(4):
+                                act_value[elem] = act_value[elem] * inv_scale
                             intermediate[
                                 physical_row * words_per_row
                                 + Int64(output_tile * Int32(16) + lane)
-                            ] = Uint32(0)
+                            ] = cvt_f32x4_to_e4m3x4(
+                                act_value[0], act_value[1], act_value[2], act_value[3]
+                            )
                             if lane % Int32(8) == Int32(0):
                                 n128_tile = output_tile >> Int32(1)
+                                half_k32 = (output_tile & Int32(1)) << Int32(1)
                                 scale_byte_index = (
                                     rows * words_per_row
                                     + Int64(n128_tile) * rows
                                     + physical_row
-                                ) * Int64(4) + Int64(lane >> Int32(3))
-                                intermediate_u8[scale_byte_index] = cutlass.Uint8(0)
-                else:
-                    act_value.fill(0.0)
-                    scale_byte = Uint32(0)
-                    if col < Int32(self.n):
-                        for elem in cutlass.range_constexpr(4):
-                            act_gate[elem] = proj_smem[
-                                col_idx, Int32(0), lane * Int32(4) + Int32(elem)
-                            ].to(cutlass.Float32)
-                            act_up[elem] = proj_smem[
-                                col_idx, Int32(1), lane * Int32(4) + Int32(elem)
-                            ].to(cutlass.Float32)
-                            if cutlass.const_expr(self.activation.has_swiglu_limit):
-                                limit = cutlass.Float32(self.activation.swiglu_limit)
-                                act_gate[elem] = cutlass.min(act_gate[elem], limit)
-                                act_up[elem] = cutlass.max(
-                                    cutlass.min(act_up[elem], limit),
-                                    -limit,
+                                ) * Int64(4) + Int64(half_k32 + (lane >> Int32(3)))
+                                intermediate_u8[scale_byte_index] = (
+                                    scale_byte & Uint32(0xFF)
+                                ).to(cutlass.Uint8)
+                        else:
+                            # Zero-pad the upper 64 columns of the trailing N64 tile.
+                            if output_tile == Int32(self.n_tiles - 1):
+                                intermediate[
+                                    physical_row * words_per_row
+                                    + Int64(output_tile * Int32(16) + lane)
+                                ] = Uint32(0)
+                                if lane % Int32(8) == Int32(0):
+                                    n128_tile = output_tile >> Int32(1)
+                                    scale_byte_index = (
+                                        rows * words_per_row
+                                        + Int64(n128_tile) * rows
+                                        + physical_row
+                                    ) * Int64(4) + Int64(lane >> Int32(3))
+                                    intermediate_u8[scale_byte_index] = cutlass.Uint8(0)
+                    else:
+                        act_value.fill(0.0)
+                        scale_byte = Uint32(0)
+                        if col < Int32(self.n):
+                            for elem in cutlass.range_constexpr(4):
+                                act_gate[elem] = proj_smem[
+                                    col_idx, Int32(0), lane * Int32(4) + Int32(elem)
+                                ].to(cutlass.Float32)
+                                act_up[elem] = proj_smem[
+                                    col_idx, Int32(1), lane * Int32(4) + Int32(elem)
+                                ].to(cutlass.Float32)
+                                if cutlass.const_expr(self.activation.has_swiglu_limit):
+                                    limit = cutlass.Float32(
+                                        self.activation.swiglu_limit
+                                    )
+                                    act_gate[elem] = cutlass.min(act_gate[elem], limit)
+                                    act_up[elem] = cutlass.max(
+                                        cutlass.min(act_up[elem], limit),
+                                        -limit,
+                                    )
+                            for elem in cutlass.range_constexpr(4):
+                                sigmoid = cute.arch.rcp_approx(
+                                    cutlass.Float32(1.0)
+                                    + cute.math.exp(
+                                        -act_gate[elem],
+                                        fastmath=self.activation.fast_math,
+                                    )
                                 )
-                        for elem in cutlass.range_constexpr(4):
-                            sigmoid = cute.arch.rcp_approx(
-                                cutlass.Float32(1.0)
-                                + cute.math.exp(
-                                    -act_gate[elem],
-                                    fastmath=self.activation.fast_math,
-                                )
+                                act_value[elem] = cutlass.BFloat16(
+                                    act_gate[elem] * sigmoid * act_up[elem]
+                                ).to(cutlass.Float32)
+                        amax = fabs_f32(act_value[0])
+                        for elem in cutlass.range_constexpr(1, 4):
+                            amax = fmax_f32(amax, fabs_f32(act_value[elem]))
+                        for shift in cutlass.range_constexpr(3):
+                            amax = fmax_f32(
+                                amax,
+                                cute.arch.shuffle_sync_bfly(amax, offset=1 << shift),
                             )
-                            act_value[elem] = cutlass.BFloat16(
-                                act_gate[elem] * sigmoid * act_up[elem]
-                            ).to(cutlass.Float32)
-                    amax = fabs_f32(act_value[0])
-                    for elem in cutlass.range_constexpr(1, 4):
-                        amax = fmax_f32(amax, fabs_f32(act_value[elem]))
-                    for shift in cutlass.range_constexpr(3):
-                        amax = fmax_f32(
-                            amax,
-                            cute.arch.shuffle_sync_bfly(amax, offset=1 << shift),
+                        if col < Int32(self.n):
+                            _, scale_byte = pow2_ceil_ue8m0(
+                                amax * cutlass.Float32(1.0 / FLOAT8_E4M3_MAX)
+                            )
+                            inv_scale = ue8m0_to_output_scale(scale_byte)
+                            for elem in cutlass.range_constexpr(4):
+                                act_value[elem] = act_value[elem] * inv_scale
+                        intermediate[
+                            physical_row * words_per_row
+                            + Int64(output_tile * Int32(32) + lane)
+                        ] = cvt_f32x4_to_e4m3x4(
+                            act_value[0], act_value[1], act_value[2], act_value[3]
                         )
-                    if col < Int32(self.n):
-                        _, scale_byte = pow2_ceil_ue8m0(
-                            amax * cutlass.Float32(1.0 / FLOAT8_E4M3_MAX)
-                        )
-                        inv_scale = ue8m0_to_output_scale(scale_byte)
-                        for elem in cutlass.range_constexpr(4):
-                            act_value[elem] = act_value[elem] * inv_scale
-                    intermediate[
-                        physical_row * words_per_row
-                        + Int64(output_tile * Int32(32) + lane)
-                    ] = cvt_f32x4_to_e4m3x4(
-                        act_value[0], act_value[1], act_value[2], act_value[3]
-                    )
-                    if lane % Int32(8) == Int32(0):
-                        scale_byte_index = (
-                            rows * words_per_row
-                            + Int64(output_tile) * rows
-                            + physical_row
-                        ) * Int64(4) + Int64(lane // Int32(8))
-                        intermediate_u8[scale_byte_index] = (
-                            scale_byte & Uint32(0xFF)
-                        ).to(cutlass.Uint8)
+                        if lane % Int32(8) == Int32(0):
+                            scale_byte_index = (
+                                rows * words_per_row
+                                + Int64(output_tile) * rows
+                                + physical_row
+                            ) * Int64(4) + Int64(lane // Int32(8))
+                            intermediate_u8[scale_byte_index] = (
+                                scale_byte & Uint32(0xFF)
+                            ).to(cutlass.Uint8)
         cute.arch.sync_threads()
 
 
@@ -2451,35 +2875,19 @@ class W4A8CompactCoalescedFC2Kernel:
             st_shared_u32(dst_base + tid * Int32(4), value)
 
     @cute.jit
-    def _stage_slice(
+    def _stage_slice_inputs(
         self,
         intermediate_u32: cute.Tensor,
-        down_rp: cute.Tensor,
-        down_sfb_rp: cute.Tensor,
         smem_base: Int32,
         tid: Int32,
         my_stage_pair: Int32,
         my_scale_pair: Int32,
         group_count: Int32,
-        expert_idx: Int32,
-        output_tile: Int32,
         intermediate_slice: Int32,
-        l2_policy,
-        csf_bounds_smem=None,
-        prefetch_bounds: cutlass.Constexpr = False,
     ):
         stage = intermediate_slice & Int32(1)
         a_base = smem_base + stage * Int32(self.a_stage_bytes)
         sfa_base = a_base + Int32(self.a_payload_bytes)
-        b_base = (
-            smem_base + Int32(self.b_storage_offset) + stage * Int32(self.b_stage_bytes)
-        )
-        sfb_base = (
-            smem_base
-            + Int32(self.sfb_storage_offset)
-            + stage * Int32(self.sfb_stage_bytes)
-        )
-
         words_per_row = Int32(self.intermediate_tiles * 32)
         rows_capacity = Int32(self.max_pairs)
         if tid < Int32(64):
@@ -2505,6 +2913,29 @@ class W4A8CompactCoalescedFC2Kernel:
                 get_ptr_as_int64(intermediate_u32, sf_src),
             )
 
+    @cute.jit
+    def _stage_slice_weights(
+        self,
+        down_rp: cute.Tensor,
+        down_sfb_rp: cute.Tensor,
+        smem_base: Int32,
+        tid: Int32,
+        expert_idx: Int32,
+        output_tile: Int32,
+        intermediate_slice: Int32,
+        l2_policy,
+        csf_bounds_smem=None,
+        prefetch_bounds: cutlass.Constexpr = False,
+    ):
+        stage = intermediate_slice & Int32(1)
+        b_base = (
+            smem_base + Int32(self.b_storage_offset) + stage * Int32(self.b_stage_bytes)
+        )
+        sfb_base = (
+            smem_base
+            + Int32(self.sfb_storage_offset)
+            + stage * Int32(self.sfb_stage_bytes)
+        )
         if cutlass.const_expr(self.n64_tail):
             self._stage_n64_b(
                 down_rp,
@@ -2561,6 +2992,46 @@ class W4A8CompactCoalescedFC2Kernel:
                     l2_policy,
                 )
 
+    @cute.jit
+    def _stage_slice(
+        self,
+        intermediate_u32: cute.Tensor,
+        down_rp: cute.Tensor,
+        down_sfb_rp: cute.Tensor,
+        smem_base: Int32,
+        tid: Int32,
+        my_stage_pair: Int32,
+        my_scale_pair: Int32,
+        group_count: Int32,
+        expert_idx: Int32,
+        output_tile: Int32,
+        intermediate_slice: Int32,
+        l2_policy,
+        csf_bounds_smem=None,
+        prefetch_bounds: cutlass.Constexpr = False,
+    ):
+        self._stage_slice_inputs(
+            intermediate_u32,
+            smem_base,
+            tid,
+            my_stage_pair,
+            my_scale_pair,
+            group_count,
+            intermediate_slice,
+        )
+        self._stage_slice_weights(
+            down_rp,
+            down_sfb_rp,
+            smem_base,
+            tid,
+            expert_idx,
+            output_tile,
+            intermediate_slice,
+            l2_policy,
+            csf_bounds_smem,
+            prefetch_bounds=prefetch_bounds,
+        )
+
     @cute.kernel
     def kernel(
         self,
@@ -2598,16 +3069,43 @@ class W4A8CompactCoalescedFC2Kernel:
         dn_b0 = cute.make_rmem_tensor((4,), Uint32)
         dn_b1 = cute.make_rmem_tensor((4,), Uint32)
 
-        if cutlass.const_expr(self.use_pdl):
-            cute.arch.griddepcontrol_wait()
-
+        # coalesce_meta is produced by CoalesceRoutes BEFORE FC1 starts, and down_rp /
+        # down_sfb_rp are immutable weights. Under SM120 PDL, prefetch the first task's
+        # slice-0 weights directly into SMEM via cp.async BEFORE griddepcontrol_wait()
+        # so cold GDDR7 loads overlap FC1's tail wave and epilogue.
         num_groups = coalesce_meta[Int64(0)]
         total_tasks = num_groups * Int32(self.output_tiles)
         task = Int32(bidx)
 
+        if cutlass.const_expr(self.use_pdl):
+            if task < total_tasks:
+                first_group = task // Int32(self.output_tiles)
+                first_tile = task % Int32(self.output_tiles)
+                first_expert = coalesce_meta[Int64(1) + Int64(first_group)]
+                csf_bounds = (
+                    smem_base + Int32(self.csf_bounds_offset)
+                    if cutlass.const_expr(self.csf_inline and self.n64_tail)
+                    else None
+                )
+                self._stage_slice_weights(
+                    down_rp,
+                    down_sfb_rp,
+                    smem_base,
+                    tid,
+                    first_expert,
+                    first_tile,
+                    Int32(0),
+                    l2_policy,
+                    csf_bounds,
+                    prefetch_bounds=True,
+                )
+            cute.arch.griddepcontrol_wait()
+
+        is_first_task = cutlass.Boolean(True)
         while task < total_tasks:
             group_idx = task // Int32(self.output_tiles)
             output_tile = task % Int32(self.output_tiles)
+            is_last_task = (task + Int32(gdimx)) >= total_tasks
             self._run_task(
                 intermediate_u32,
                 down_rp,
@@ -2630,11 +3128,14 @@ class W4A8CompactCoalescedFC2Kernel:
                 c,
                 group_idx,
                 output_tile,
+                is_first_task,
+                is_last_task,
             )
+            is_first_task = cutlass.Boolean(False)
             task += Int32(gdimx)
         if cutlass.const_expr(self.use_pdl):
-            cute.arch.sync_threads()
-            cute.arch.griddepcontrol_launch_dependents()
+            if Int32(bidx) >= total_tasks:
+                cute.arch.griddepcontrol_launch_dependents()
 
     @cute.jit
     def _run_task(
@@ -2660,6 +3161,8 @@ class W4A8CompactCoalescedFC2Kernel:
         c: Int32,
         group_idx: Int32,
         output_tile: Int32,
+        is_first_task: cutlass.Boolean,
+        is_last_task: cutlass.Boolean,
     ):
         expert_idx = coalesce_meta[Int64(1) + Int64(group_idx)]
         group_count = coalesce_meta[Int64(1 + self.max_pairs) + Int64(group_idx)]
@@ -2675,24 +3178,56 @@ class W4A8CompactCoalescedFC2Kernel:
         if q_in >= group_count:
             q_in = Int32(0)
 
-        self._stage_slice(
-            intermediate_u32,
-            down_rp,
-            down_sfb_rp,
-            smem_base,
-            tid,
-            my_stage_pair,
-            my_scale_pair,
-            group_count,
-            expert_idx,
-            output_tile,
-            Int32(0),
-            l2_policy,
+        csf_bounds = (
             smem_base + Int32(self.csf_bounds_offset)
             if cutlass.const_expr(self.csf_inline and self.n64_tail)
-            else None,
-            prefetch_bounds=True,
+            else None
         )
+        if cutlass.const_expr(self.use_pdl):
+            if is_first_task:
+                self._stage_slice_inputs(
+                    intermediate_u32,
+                    smem_base,
+                    tid,
+                    my_stage_pair,
+                    my_scale_pair,
+                    group_count,
+                    Int32(0),
+                )
+            else:
+                self._stage_slice(
+                    intermediate_u32,
+                    down_rp,
+                    down_sfb_rp,
+                    smem_base,
+                    tid,
+                    my_stage_pair,
+                    my_scale_pair,
+                    group_count,
+                    expert_idx,
+                    output_tile,
+                    Int32(0),
+                    l2_policy,
+                    csf_bounds,
+                    prefetch_bounds=True,
+                )
+        else:
+            self._stage_slice(
+                intermediate_u32,
+                down_rp,
+                down_sfb_rp,
+                smem_base,
+                tid,
+                my_stage_pair,
+                my_scale_pair,
+                group_count,
+                expert_idx,
+                output_tile,
+                Int32(0),
+                l2_policy,
+                csf_bounds,
+                prefetch_bounds=True,
+            )
         cute.arch.cp_async_commit_group()
 
         csf_bases_packed = None
@@ -2741,9 +3276,7 @@ class W4A8CompactCoalescedFC2Kernel:
                     output_tile,
                     next_slice,
                     l2_policy,
-                    smem_base + Int32(self.csf_bounds_offset)
-                    if cutlass.const_expr(self.csf_inline and self.n64_tail)
-                    else None,
+                    csf_bounds,
                 )
             cute.arch.cp_async_commit_group()
             cute.arch.cp_async_wait_group(1)
@@ -2818,6 +3351,9 @@ class W4A8CompactCoalescedFC2Kernel:
             intermediate_slice += Int32(1)
 
         cute.arch.cp_async_wait_group(0)
+        if cutlass.const_expr(self.use_pdl):
+            if is_last_task:
+                cute.arch.griddepcontrol_launch_dependents()
         down_scale = down_alpha[expert_idx].to(cutlass.Float32) * global_scale[
             0 if cutlass.const_expr(global_scale.shape[0] == 1) else expert_idx
         ].to(cutlass.Float32)
@@ -2931,6 +3467,9 @@ class W4A8CompactTopkSumKernel:
                 get_ptr_as_int64(output, Int64(token) * Int64(self.k) + Int64(col)),
                 pack_f32x2_to_bfloat2(acc0, acc1),
             )
+        if cutlass.const_expr(self.use_pdl):
+            cute.arch.sync_threads()
+            cute.arch.griddepcontrol_launch_dependents()
 
 
 __all__ = [
