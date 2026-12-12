@@ -315,6 +315,7 @@ class MoEWeightPreparationPlan:
     scale_layouts: frozenset[PreparedScaleLayout]
     storage_policy: WeightStoragePolicy
     trellis_bits: int | None = None
+    fc2_trellis_bits: int | None = None
     trellis_tile_config: tuple[int, int, int, int] | None = None
     intermediate_hadamard: bool = False
     # Trellis declarations used by preparation and private kernel planning.
@@ -322,6 +323,7 @@ class MoEWeightPreparationPlan:
     trellis_rate_granularity: str | None = None
     trellis_pair_kinds: frozenset[str] | None = None
     intermediate_hadamard_blocks: tuple[int, int] | None = None
+    trellis_shared_input_scales: bool = False
     csf_inline_scales: bool = False
 
     def __post_init__(self) -> None:
@@ -376,9 +378,16 @@ class MoEWeightPreparationPlan:
                 raise ValueError(
                     f"trellismx declares the procedural NPK codebook; got {codebook!r}"
                 )
+            fc2_bits = (
+                bits if self.fc2_trellis_bits is None else int(self.fc2_trellis_bits)
+            )
             _validate_trellis_codebook_bits(codebook, bits)
-            if codebook == "mcg" and bits == 2:
-                raise ValueError("MCG Trellis weights require trellis_bits>=3")
+            _validate_trellis_codebook_bits(codebook, fc2_bits)
+            if "w4a8_mx" in self.quant_modes and fc2_bits != bits:
+                raise ValueError(
+                    "W4A8-MX trellis execution requires equal fc1 and fc2 trellis "
+                    f"bitrates (got trellis_bits={bits}, fc2_trellis_bits={fc2_bits})"
+                )
             object.__setattr__(self, "trellis_codebook", codebook)
             tile_config = self.trellis_tile_config or (64, 256, 64, 256)
             tile_config = tuple(int(value) for value in tile_config)
@@ -389,6 +398,7 @@ class MoEWeightPreparationPlan:
                     "trellis_tile_config must contain four positive multiples of 16"
                 )
             object.__setattr__(self, "trellis_bits", bits)
+            object.__setattr__(self, "fc2_trellis_bits", fc2_bits)
             object.__setattr__(self, "trellis_tile_config", tile_config)
             granularity = (
                 "uniform"
@@ -501,12 +511,14 @@ class MoEWeightPreparationPlan:
             object.__setattr__(self, "intermediate_hadamard_blocks", blocks)
         elif (
             self.trellis_bits is not None
+            or self.fc2_trellis_bits is not None
             or self.trellis_tile_config is not None
             or self.intermediate_hadamard
             or self.trellis_codebook is not None
             or self.trellis_rate_granularity is not None
             or self.trellis_pair_kinds is not None
             or self.intermediate_hadamard_blocks is not None
+            or self.trellis_shared_input_scales
         ):
             raise ValueError("trellis storage settings require a trellis source format")
         for name in ("num_experts", "hidden_size", "intermediate_size"):
@@ -831,6 +843,7 @@ def plan_moe_weight_preparation(
     intermediate_size: int,
     w4a16_layout: PreparedWeightLayout | str | None = None,
     trellis_bits: int | None = None,
+    fc2_trellis_bits: int | None = None,
     trellis_tile_config: tuple[int, int, int, int] | None = None,
     intermediate_hadamard: bool | None = None,
     trellis_codebook: str | None = None,
@@ -953,6 +966,16 @@ def plan_moe_weight_preparation(
                         "W4A8-MX trellis execution supports only "
                         "uniform-rate profiles; mixed-rate profiles "
                         "require quant_mode='w4a16'"
+                    )
+                if (
+                    fc2_trellis_bits is not None
+                    and trellis_bits is not None
+                    and int(fc2_trellis_bits) != int(trellis_bits)
+                ):
+                    raise ValueError(
+                        "W4A8-MX trellis execution requires equal fc1 and fc2 "
+                        f"trellis bitrates (got trellis_bits={trellis_bits}, "
+                        f"fc2_trellis_bits={fc2_trellis_bits})"
                     )
                 if hidden_size % 128 != 0 or intermediate_size % 128 != 0:
                     raise ValueError(
@@ -1162,6 +1185,7 @@ def plan_moe_weight_preparation(
         scale_layouts=frozenset(scale_layouts),
         storage_policy=storage_policy,
         trellis_bits=trellis_bits,
+        fc2_trellis_bits=fc2_trellis_bits,
         trellis_tile_config=trellis_tile_config,
         intermediate_hadamard=intermediate_hadamard,
         trellis_codebook=trellis_codebook,

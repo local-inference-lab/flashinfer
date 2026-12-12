@@ -20,6 +20,7 @@ from b12x._lib.intrinsics.math import div_rn_f32
 from b12x._lib.intrinsics.trellis import (
     packed_decode_lut_e4m3_to_e4m3x8,
     packed_decode_lut_e4m3_direct_to_e4m3x8,
+    packed_decode_trellis_mcg_to_e4m3x8,
 )
 from b12x.moe._shared.kernels.trellis_ring import trellis256_lane_geom_bits
 
@@ -358,11 +359,14 @@ def _w4a8_trellis_decode_half(
     bits: cutlass.Constexpr,
     lut_addr: Int64,
     direct_lut: cutlass.Constexpr = False,
+    mcg_codebook: cutlass.Constexpr = False,
 ) -> Uint32:
     """Decode one K16 window's E4M3x4 word for one n8 half of an N16 tile."""
 
     win_a, win_b = _w4a8_trellis_window_words(smem_base, base_u32, ia, ib, s2, bits)
-    if cutlass.const_expr(direct_lut):
+    if cutlass.const_expr(mcg_codebook):
+        lo, hi = packed_decode_trellis_mcg_to_e4m3x8(win_a, win_b, int(bits))
+    elif cutlass.const_expr(direct_lut):
         lo, hi = packed_decode_lut_e4m3_direct_to_e4m3x8(
             win_a,
             win_b,
@@ -397,6 +401,7 @@ def _w4a8_trellis_pair_words(
     bits: cutlass.Constexpr,
     lut_addr: Int64,
     direct_lut: cutlass.Constexpr = False,
+    mcg_codebook: cutlass.Constexpr = False,
 ):
     """(b0, b1) QMMA E4M3 words for one n8 half and one K32 block.
 
@@ -407,10 +412,10 @@ def _w4a8_trellis_pair_words(
     """
 
     e0 = _w4a8_trellis_decode_half(
-        smem_base, base0_u32, ia, ib, s2, n_high, bits, lut_addr, direct_lut
+        smem_base, base0_u32, ia, ib, s2, n_high, bits, lut_addr, direct_lut, mcg_codebook
     )
     e1 = _w4a8_trellis_decode_half(
-        smem_base, base1_u32, ia, ib, s2, n_high, bits, lut_addr, direct_lut
+        smem_base, base1_u32, ia, ib, s2, n_high, bits, lut_addr, direct_lut, mcg_codebook
     )
     c = lane & Int32(3)
     own = e0
@@ -433,11 +438,14 @@ def _w4a8_trellis_decode_both(
     lut_addr: Int64,
     lut_in_smem: cutlass.Constexpr = True,
     direct_lut: cutlass.Constexpr = False,
+    mcg_codebook: cutlass.Constexpr = False,
 ):
     """Decode one K16 window's E4M3x4 words for both n8 halves."""
 
     win_a, win_b = _w4a8_trellis_window_words(smem_base, base_u32, ia, ib, s2, bits)
-    if cutlass.const_expr(direct_lut):
+    if cutlass.const_expr(mcg_codebook):
+        lo, hi = packed_decode_trellis_mcg_to_e4m3x8(win_a, win_b, int(bits))
+    elif cutlass.const_expr(direct_lut):
         lo, hi = packed_decode_lut_e4m3_direct_to_e4m3x8(
             win_a,
             win_b,
@@ -469,6 +477,7 @@ def _w4a8_trellis_pair_words_both(
     lut_addr: Int64,
     lut_in_smem: cutlass.Constexpr = True,
     direct_lut: cutlass.Constexpr = False,
+    mcg_codebook: cutlass.Constexpr = False,
 ):
     """(b0, b1) QMMA words for both n8 halves of one N16 tile and one K32.
 
@@ -487,6 +496,7 @@ def _w4a8_trellis_pair_words_both(
         lut_addr,
         lut_in_smem,
         direct_lut,
+        mcg_codebook,
     )
     e1_lo, e1_hi = _w4a8_trellis_decode_both(
         smem_base,
@@ -498,6 +508,7 @@ def _w4a8_trellis_pair_words_both(
         lut_addr,
         lut_in_smem,
         direct_lut,
+        mcg_codebook,
     )
     c = lane & Int32(3)
     own_lo = e0_lo

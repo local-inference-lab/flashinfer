@@ -34,6 +34,7 @@ from b12x._lib.intrinsics.memory import (
 from b12x._lib.intrinsics.mma import e2m1x8_to_qmma_e2m1x8, mxfp8_mma_m16n8k32_f32_e2m1
 from b12x._lib.intrinsics.atomics import (
     atomic_add_global_i32,
+    ld_shared_bf16_to_f32,
     ld_shared_u32,
     red_add_global_bf16x2,
     red_add_global_v4_bf16x2,
@@ -45,6 +46,7 @@ from b12x._lib.intrinsics.mma import mxfp8_mma_m16n8k32_f32_e2m1_e4m3
 from b12x._lib.intrinsics.atomics import st_shared_u32
 from b12x._lib.quant.csf_inline import COMPACT_1BIT_SLOT_BYTES
 from b12x.moe._shared.kernels.w4a8_trellis_decode import (
+    _w4a8_had128_quad,
     _w4a8_stage_trellis_b_tile,
     _w4a8_stage_trellis_b_tile_per_expert,
     _w4a8_stage_trellis_b_tile_rate,
@@ -102,6 +104,9 @@ class W4A8MaterializedPhase2Kernel:
     trellis_codebook = LUT_E4M3
     trellis_scaled = False
     trellis_identity_boundary = False
+    trellis_mcg = False
+    trellis_output_svh = False
+    trellis_broadcast_svh = False
     w4a8_trellis_lut = False
 
     def __init__(
@@ -114,6 +119,8 @@ class W4A8MaterializedPhase2Kernel:
         trellis_codebook: str = LUT_E4M3,
         trellis_scaled: bool = False,
         trellis_identity_boundary: bool = False,
+        trellis_output_svh: bool = False,
+        trellis_broadcast_svh: bool = False,
         n64_repacked: bool = False,
         n64_tail: bool = False,
         direct_routes: bool = False,
@@ -226,12 +233,19 @@ class W4A8MaterializedPhase2Kernel:
         # Direct-LUT decode gathers each byte from the rate-indexed 192 KiB
         # global table instead of reading a 4 KiB shared value table; the
         # shared region is then not allocated.
-        self.trellis_direct_lut = bool(trellis_direct_lut) and self.w4a8_trellis
         self.trellis_codebook = normalize_w4a8_arm_codebook(trellis_codebook)
         if self.trellis_codebook != LUT_E4M3 and not self.w4a8_trellis:
             raise ValueError(
                 f"trellis_codebook={self.trellis_codebook!r} requires a trellis payload"
             )
+        self.trellis_mcg = self.w4a8_trellis and self.trellis_codebook == "mcg"
+        self.trellis_output_svh = bool(trellis_output_svh) and self.trellis_mcg
+        self.trellis_broadcast_svh = (
+            bool(trellis_broadcast_svh) and self.trellis_output_svh
+        )
+        self.trellis_direct_lut = (
+            bool(trellis_direct_lut) and self.w4a8_trellis and not self.trellis_mcg
+        )
         if self.trellis_codebook == PROCEDURAL_NPK and self.trellis_direct_lut:
             raise ValueError(
                 "trellis_direct_lut precomposes the lut_e4m3 value table; it "
@@ -256,9 +270,9 @@ class W4A8MaterializedPhase2Kernel:
         self.trellis_identity_boundary = bool(trellis_identity_boundary)
         if self.trellis_identity_boundary and not self.w4a8_trellis:
             raise ValueError("trellis_identity_boundary requires a trellis payload")
-        # Only the lut_e4m3 arm reads the 4 KiB value table; procedural_npk
-        # decodes in registers, so its specialization neither stages the table
-        # nor reserves the shared-memory region for it.
+        # Only the lut_e4m3 arm reads the 4 KiB value table; procedural_npk and
+        # mcg decode in registers, so their specializations neither stage the
+        # table nor reserve the shared-memory region for it.
         self.w4a8_trellis_lut = (
             self.w4a8_trellis
             and self.trellis_codebook == LUT_E4M3
@@ -268,6 +282,10 @@ class W4A8MaterializedPhase2Kernel:
             self.trellis_lut_offset = self.shared_bytes
             if self.w4a8_trellis_lut:
                 self.shared_words = (self.shared_bytes + 4096 + 3) // 4
+        if self.trellis_output_svh:
+            epi_min_bytes = self.tile_m * 272 + self.tile_m * 8
+            if self.shared_words * 4 < epi_min_bytes:
+                self.shared_words = (epi_min_bytes + 3) // 4
 
     @property
     def _csf_sfb_stage_bytes(self) -> int:
@@ -336,6 +354,7 @@ class W4A8MaterializedPhase2Kernel:
             lut_addr,
             not self.trellis_direct_lut,
             self.trellis_direct_lut,
+            self.trellis_mcg,
         )
 
     @cute.jit
@@ -1251,6 +1270,148 @@ class W4A8MaterializedPhase2Kernel:
                     route_sum[col + Int32(8)] = cutlass.BFloat16(scale * fragment[2])
             cute.arch.cp_async_wait_group(0)
             return
+        if cutlass.const_expr(self.trellis_output_svh):
+            cute.arch.cp_async_wait_group(0)
+            cute.arch.sync_threads()
+            epi_row_bytes = Int32(272)
+            epi_tok_base = smem_base + Int32(self.tile_m * 272)
+            epi_scale_base = epi_tok_base + Int32(self.tile_m * 4)
+            epi_scales = cute.make_tensor(
+                cute.make_ptr(
+                    cutlass.Float32,
+                    epi_scale_base,
+                    cute.AddressSpace.smem,
+                    assumed_align=4,
+                ),
+                cute.make_layout(self.tile_m),
+            )
+            if tid < Int32(self.tile_m):
+                tok_e = Int32(0)
+                sc_e = cutlass.Float32(0.0)
+                if tid < valid_rows:
+                    phys = physical_row_base + tid
+                    tok_e = token_map[phys].to(Int32)
+                    sc_e = down_scale * token_weights[phys].to(cutlass.Float32)
+                st_shared_u32(epi_tok_base + (tid << Int32(2)), Uint32(tok_e))
+                epi_scales[tid] = sc_e
+            cute.arch.sync_threads()
+
+            local_col_base = warp_idx * Int32(self.tile_n // 4) + (c << Int32(1))
+            for blk in cutlass.range_constexpr(m_blocks):
+                row_lo = Int32(blk * 16) + q
+                row_hi = row_lo + Int32(8)
+                if row_lo < valid_rows:
+                    scale_lo = epi_scales[row_lo]
+                    row_smem_lo = (
+                        smem_base + row_lo * epi_row_bytes + (local_col_base << Int32(1))
+                    )
+                    for nt in cutlass.range_constexpr(n_fragments):
+                        fragment = facc[blk][nt]
+                        st_shared_u32(
+                            row_smem_lo + Int32(nt * 16),
+                            pack_f32x2_to_bfloat2(
+                                scale_lo * fragment[0], scale_lo * fragment[1]
+                            ),
+                        )
+                if row_hi < valid_rows:
+                    scale_hi = epi_scales[row_hi]
+                    row_smem_hi = (
+                        smem_base + row_hi * epi_row_bytes + (local_col_base << Int32(1))
+                    )
+                    for nt in cutlass.range_constexpr(n_fragments):
+                        fragment = facc[blk][nt]
+                        st_shared_u32(
+                            row_smem_hi + Int32(nt * 16),
+                            pack_f32x2_to_bfloat2(
+                                scale_hi * fragment[2], scale_hi * fragment[3]
+                            ),
+                        )
+            cute.arch.sync_threads()
+
+            out_col_base = output_tile * Int32(self.tile_n)
+            down_svh_f16 = cute.recast_tensor(trellis_lut, cutlass.Float16)
+            svh_expert = (
+                Int32(0) if cutlass.const_expr(self.trellis_broadcast_svh) else expert_idx
+            )
+            svh_base = svh_expert * scatter_n + out_col_base + lane * Int32(4)
+            sv0 = cutlass.Float32(down_svh_f16[svh_base + Int32(0)])
+            sv1 = cutlass.Float32(down_svh_f16[svh_base + Int32(1)])
+            sv2 = cutlass.Float32(down_svh_f16[svh_base + Int32(2)])
+            sv3 = cutlass.Float32(down_svh_f16[svh_base + Int32(3)])
+            rows_per_warp = self.tile_m // 4
+            for r_it in cutlass.range_constexpr(rows_per_warp):
+                row = warp_idx * Int32(rows_per_warp) + Int32(r_it)
+                if row < valid_rows:
+                    row_smem = smem_base + row * epi_row_bytes + (lane << Int32(3))
+                    v0 = ld_shared_bf16_to_f32(row_smem)
+                    v1 = ld_shared_bf16_to_f32(row_smem + Int32(2))
+                    v2 = ld_shared_bf16_to_f32(row_smem + Int32(4))
+                    v3 = ld_shared_bf16_to_f32(row_smem + Int32(6))
+                    h0, h1, h2, h3 = _w4a8_had128_quad(v0, v1, v2, v3, lane)
+                    st_shared_u32(row_smem, pack_f32x2_to_bfloat2(h0 * sv0, h1 * sv1))
+                    st_shared_u32(
+                        row_smem + Int32(4), pack_f32x2_to_bfloat2(h2 * sv2, h3 * sv3)
+                    )
+            cute.arch.sync_threads()
+
+            sub_lane = lane & Int32(15)
+            lane_row_off = lane >> Int32(4)
+            scatter_base_ptr = get_ptr_as_int64(scatter_output, Int64(0))
+            vec16_aligned = (
+                cutlass.const_expr(self.tile_n % 8 == 0)
+                and ((scatter_base_ptr & Int64(15)) == Int64(0))
+                and ((scatter_n & Int32(7)) == Int32(0))
+            )
+            if vec16_aligned:
+                for rp in cutlass.range_constexpr(rows_per_warp // 2):
+                    row = (
+                        warp_idx * Int32(rows_per_warp) + Int32(rp * 2) + lane_row_off
+                    )
+                    if row < valid_rows:
+                        tok = ld_shared_u32(epi_tok_base + (row << Int32(2))).to(Int32)
+                        row_smem = smem_base + row * epi_row_bytes
+                        v0, v1, v2, v3 = ld_shared_v4_u32(
+                            row_smem + (sub_lane << Int32(4))
+                        )
+                        row_ptr_base = Int64(tok) * Int64(scatter_n) + Int64(
+                            out_col_base
+                        )
+                        addr = get_ptr_as_int64(
+                            scatter_output, row_ptr_base + Int64(sub_lane << Int32(3))
+                        )
+                        if cutlass.const_expr(self.deterministic_output):
+                            st_global_v4_u32(addr, v0, v1, v2, v3)
+                        else:
+                            red_add_global_v4_bf16x2(addr, v0, v1, v2, v3)
+            else:
+                for rp in cutlass.range_constexpr(rows_per_warp // 2):
+                    row = (
+                        warp_idx * Int32(rows_per_warp) + Int32(rp * 2) + lane_row_off
+                    )
+                    if row < valid_rows:
+                        tok = ld_shared_u32(epi_tok_base + (row << Int32(2))).to(Int32)
+                        row_smem = smem_base + row * epi_row_bytes
+                        v0, v1, v2, v3 = ld_shared_v4_u32(
+                            row_smem + (sub_lane << Int32(4))
+                        )
+                        row_ptr_base = Int64(tok) * Int64(scatter_n) + Int64(
+                            out_col_base
+                        )
+                        addr = get_ptr_as_int64(
+                            scatter_output, row_ptr_base + Int64(sub_lane << Int32(3))
+                        )
+                        if cutlass.const_expr(self.deterministic_output):
+                            st_global_u32(addr, v0)
+                            st_global_u32(addr + Int64(4), v1)
+                            st_global_u32(addr + Int64(8), v2)
+                            st_global_u32(addr + Int64(12), v3)
+                        else:
+                            red_add_global_bf16x2(addr, v0)
+                            red_add_global_bf16x2(addr + Int64(4), v1)
+                            red_add_global_bf16x2(addr + Int64(8), v2)
+                            red_add_global_bf16x2(addr + Int64(12), v3)
+            cute.arch.sync_threads()
+            return
         col_base = (
             output_tile * Int32(self.tile_n)
             + warp_idx * Int32(self.tile_n // 4)
@@ -1530,7 +1691,7 @@ class W4A8MaterializedPhase2Kernel:
         route_sum: cute.Tensor,
         compute_m: cutlass.Constexpr[int],
     ):
-        del m_half, trellis_lut, route_sum
+        del m_half, route_sum
         lane = tid & Int32(31)
         q = lane >> Int32(2)
         c = lane & Int32(3)

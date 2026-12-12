@@ -128,6 +128,30 @@ class TrellisWeights:
 
 
 @dataclass(frozen=True)
+class NativeTrellisWeights:
+    """Zero-copy native trellis_t256_proj checkpoint tensors for one MoE layer."""
+
+    w13: torch.Tensor
+    w2: torch.Tensor
+    gate_suh: torch.Tensor
+    up_suh: torch.Tensor
+    intermediate_rotations: torch.Tensor
+    down_svh: torch.Tensor
+
+    def __post_init__(self) -> None:
+        for name in (
+            "w13",
+            "w2",
+            "gate_suh",
+            "up_suh",
+            "intermediate_rotations",
+            "down_svh",
+        ):
+            if not isinstance(getattr(self, name), torch.Tensor):
+                raise TypeError(f"NativeTrellisWeights.{name} must be a torch.Tensor")
+
+
+@dataclass(frozen=True)
 class BlockQuantWeights:
     """Raw uint8[E,N,K/block_weights,block_bytes] checkpoint blocks.
 
