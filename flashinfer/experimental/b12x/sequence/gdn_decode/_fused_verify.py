@@ -38,6 +38,8 @@ from b12x._lib.compiler import KernelCompileSpec
 from b12x._lib.compiler import compile as b12x_compile
 from b12x._lib.intrinsics.arch import get_sm_version
 from b12x._lib.intrinsics.memory import (
+    create_l2_evict_first_policy,
+    ld_global_nc_l2_hint_v4_u32,
     ld_global_nc_v4_u32,
     set_block_rank,
     u32_as_f32,
@@ -1447,9 +1449,13 @@ class _ScalarGdnQkConvNormPdl:
 class _ScalarGdnVRecurrenceNormPdl:
     """Parallel-value-head V short convolution, scalar-GDN recurrence, and gated RMSNorm.
 
-    Assigns independent CTA clusters (or single 1024-thread CTAs when ``block_v == 128``)
-    to every ``(request, value_head)`` so all value heads stream FP32 recurrent state in
-    parallel using coalesced 128-bit loads while overlapping Q/K preparation via PDL.
+    Assigns independent CTA clusters (``block_v < 128``) or single CTAs
+    (``block_v == 128``) to every ``(request, value_head)`` so all value heads
+    stream FP32 recurrent state in parallel using coalesced 128-bit
+    ``L2::evict_first`` loads while overlapping Q/K preparation via PDL.
+    When ``block_v == 128``, iterating ``rows_per_thread`` value rows per thread
+    keeps the CTA at 256 threads (avoiding the 64-register spill ceiling of
+    1024-thread CTAs) while preserving exact per-lane FP32 accumulation order.
     """
 
     def __init__(
@@ -1464,6 +1470,7 @@ class _ScalarGdnVRecurrenceNormPdl:
         round_normalized: bool,
         record_width: int,
         use_pdl: bool,
+        rows_per_thread: int = 1,
     ):
         self.key_heads = int(query.key_heads)
         self.value_heads = int(query.value_heads)
@@ -1471,6 +1478,18 @@ class _ScalarGdnVRecurrenceNormPdl:
         self.window = int(query.state_index_columns)
         self.record_width = int(record_width)
         self.block_v = int(block_v)
+        self.rows_per_thread = int(rows_per_thread)
+        if self.rows_per_thread < 1 or self.block_v % self.rows_per_thread != 0:
+            raise ValueError(
+                f"rows_per_thread ({self.rows_per_thread}) must divide block_v ({self.block_v})"
+            )
+        self.active_rows = self.block_v // self.rows_per_thread
+        self.threads = self.active_rows * 8
+        if self.threads < self.block_v or self.threads % 32 != 0:
+            raise ValueError(
+                f"invalid scalar-GDN CTA geometry: block_v={self.block_v}, "
+                f"rows_per_thread={self.rows_per_thread}"
+            )
         self.tiles = 128 // self.block_v
         self.null = query.null_state_index if query.null_state_index is not None else -1
         self.silu_gate = query.gate_activation == "silu"
@@ -1574,7 +1593,7 @@ class _ScalarGdnVRecurrenceNormPdl:
         if cutlass.const_expr(self.tiles > 1):
             launch_call.launch(
                 grid=(self.tiles, capacity * Int32(self.value_heads), 1),
-                block=(self.block_v * 8, 1, 1),
+                block=(self.threads, 1, 1),
                 cluster=(self.tiles, 1, 1),
                 use_pdl=self.use_pdl,
                 stream=stream,
@@ -1582,7 +1601,7 @@ class _ScalarGdnVRecurrenceNormPdl:
         else:
             launch_call.launch(
                 grid=(1, capacity * Int32(self.value_heads), 1),
-                block=(self.block_v * 8, 1, 1),
+                block=(self.threads, 1, 1),
                 use_pdl=self.use_pdl,
                 stream=stream,
             )
@@ -1639,11 +1658,10 @@ class _ScalarGdnVRecurrenceNormPdl:
         tid = Int32(tid_x)
         lane = tid % Int32(32)
         warp = tid // Int32(32)
-        warps = self.block_v * 8 // 32
-        threads = self.block_v * 8
+        threads = self.threads
+        warps = threads // 32
         key_lane = tid % Int32(8)
         local_row = tid // Int32(8)
-        row = tile * Int32(self.block_v) + local_row
 
         smem = cutlass.utils.SmemAllocator()
         conv_out = smem.allocate_tensor(
@@ -1698,7 +1716,6 @@ class _ScalarGdnVRecurrenceNormPdl:
                 # Overlap V conv and state/Q/K DRAM loads with cluster_arrive_relaxed -> cluster_wait.
                 cute.arch.cluster_arrive_relaxed()
             source = Int64(indices[request.to(Int64) * index_stride])
-            norm_value = Float32(norm_weight[row])
             slot = Int64(conv_slots[request])
             fresh_value = Int32(fresh[request])
             rollback = cutlass.min(
@@ -1784,8 +1801,12 @@ class _ScalarGdnVRecurrenceNormPdl:
                             * Int64(self.position_stride)
                         ] = BFloat16(query[candidate + 1])
 
-            # 2. Decay, beta, and coalesced 128-bit FP32 state loads.
+            # 2. Decay, beta, and coalesced 128-bit streaming FP32 state loads.
             s = cute.make_rmem_tensor((16,), Float32)
+            state_head_addr = Int64(state.toint()) + (
+                source * state_stride + head.to(Int64) * Int64(128 * 128)
+            ) * Int64(4)
+            state_l2_policy = create_l2_evict_first_policy()
             if source != Int64(self.null):
                 if tid < Int32(self.window) and tid < count:
                     token = Int64(start + tid)
@@ -1811,15 +1832,12 @@ class _ScalarGdnVRecurrenceNormPdl:
                             + Int64(tid)
                         )
                         decay_out[decay_off] = dec
-                state_row_addr = Int64(state.toint()) + (
-                    source * state_stride
-                    + head.to(Int64) * Int64(128 * 128)
-                    + row.to(Int64) * Int64(128)
-                ) * Int64(4)
+                row0 = tile * Int32(self.block_v) + local_row
+                row0_addr = state_head_addr + row0.to(Int64) * Int64(128 * 4)
                 for j in cutlass.range_constexpr(4):
-                    word_vec = ld_global_nc_v4_u32(
-                        state_row_addr
-                        + Int64((j * 32 + key_lane * Int32(4)) * Int32(4))
+                    word_vec = ld_global_nc_l2_hint_v4_u32(
+                        row0_addr + Int64((j * 32 + key_lane * Int32(4)) * Int32(4)),
+                        state_l2_policy,
                     )
                     for elem in cutlass.range_constexpr(4):
                         s[j * 4 + elem] = u32_as_f32(word_vec[elem])
@@ -1851,89 +1869,111 @@ class _ScalarGdnVRecurrenceNormPdl:
                 cute.arch.cluster_wait()
             cute.arch.sync_threads()
 
-            # 4. Scalar-GDN recurrence.
+            # 4. Scalar-GDN recurrence (iterating rows_per_thread rows per thread).
             if source == Int64(self.null):
-                for pos in cutlass.range_constexpr(self.window):
-                    if pos < count and key_lane == Int32(0):
-                        if cutlass.const_expr(self.tiles > 1):
-                            for peer in cutlass.range_constexpr(self.tiles):
-                                _st_cluster(
-                                    decoded_all.iterator + (pos * 128 + row),
-                                    Int32(peer),
-                                    Float32(0.0),
-                                )
-                        else:
-                            decoded_all[pos, row] = Float32(0.0)
-            else:
-                values = cute.make_rmem_tensor((self.window,), Float32)
-                for pos in cutlass.range_constexpr(self.window):
-                    values[pos] = Float32(0.0)
-                    if pos < count:
-                        values[pos] = Float32(
-                            conv_out[local_row * Int32(self.nq) + Int32(pos)]
-                        )
-                for pos in cutlass.range_constexpr(self.window):
-                    if pos < count:
-                        dec = Float32(scalar_decay[pos])
-                        b_pos = Float32(beta_val[pos])
-                        dot = Float32(0.0)
-                        for j in cutlass.range_constexpr(4):
-                            k0 = Int32(j * 32) + key_lane * Int32(4)
-                            for elem in cutlass.range_constexpr(4):
-                                s_val = s[j * 4 + elem] * dec
-                                s[j * 4 + elem] = s_val
-                                dot += s_val * Float32(
-                                    vectors[1, pos, k0 + Int32(elem)]
-                                )
-                        dot = warp_reduce(dot, _add, 8)
-                        delta = (values[pos] - dot) * b_pos
-                        decoded = Float32(0.0)
-                        for j in cutlass.range_constexpr(4):
-                            k0 = Int32(j * 32) + key_lane * Int32(4)
-                            for elem in cutlass.range_constexpr(4):
-                                s_val = s[j * 4 + elem] + delta * Float32(
-                                    vectors[1, pos, k0 + Int32(elem)]
-                                )
-                                s[j * 4 + elem] = s_val
-                                decoded += s_val * Float32(
-                                    vectors[0, pos, k0 + Int32(elem)]
-                                )
-                        decoded = warp_reduce(decoded, _add, 8)
-                        if key_lane == Int32(0):
-                            rounded = Float32(BFloat16(decoded))
+                for r in cutlass.range_constexpr(self.rows_per_thread):
+                    row_r = (
+                        tile * Int32(self.block_v)
+                        + local_row
+                        + Int32(r * self.active_rows)
+                    )
+                    for pos in cutlass.range_constexpr(self.window):
+                        if pos < count and key_lane == Int32(0):
                             if cutlass.const_expr(self.tiles > 1):
                                 for peer in cutlass.range_constexpr(self.tiles):
                                     _st_cluster(
-                                        decoded_all.iterator + (pos * 128 + row),
+                                        decoded_all.iterator + (pos * 128 + row_r),
                                         Int32(peer),
-                                        rounded,
+                                        Float32(0.0),
                                     )
                             else:
-                                decoded_all[pos, row] = rounded
-                            record = (
-                                request.to(Int64) * delta_stride
-                                + (
-                                    head.to(Int64) * Int64(self.record_width)
-                                    + Int64(pos)
-                                )
-                                * Int64(128)
-                                + row.to(Int64)
+                                decoded_all[pos, row_r] = Float32(0.0)
+            else:
+                for r in cutlass.range_constexpr(self.rows_per_thread):
+                    local_r = local_row + Int32(r * self.active_rows)
+                    row_r = tile * Int32(self.block_v) + local_r
+                    if cutlass.const_expr(r > 0):
+                        row_addr = state_head_addr + row_r.to(Int64) * Int64(128 * 4)
+                        for j in cutlass.range_constexpr(4):
+                            word_vec = ld_global_nc_l2_hint_v4_u32(
+                                row_addr
+                                + Int64((j * 32 + key_lane * Int32(4)) * Int32(4)),
+                                state_l2_policy,
                             )
-                            delta_out[record] = delta
+                            for elem in cutlass.range_constexpr(4):
+                                s[j * 4 + elem] = u32_as_f32(word_vec[elem])
+                    for pos in cutlass.range_constexpr(self.window):
+                        if pos < count:
+                            val_pos = Float32(
+                                conv_out[local_r * Int32(self.nq) + Int32(pos)]
+                            )
+                            dec = Float32(scalar_decay[pos])
+                            b_pos = Float32(beta_val[pos])
+                            dot = Float32(0.0)
+                            for j in cutlass.range_constexpr(4):
+                                k0 = Int32(j * 32) + key_lane * Int32(4)
+                                for elem in cutlass.range_constexpr(4):
+                                    s_val = s[j * 4 + elem] * dec
+                                    s[j * 4 + elem] = s_val
+                                    dot += s_val * Float32(
+                                        vectors[1, pos, k0 + Int32(elem)]
+                                    )
+                            dot = warp_reduce(dot, _add, 8)
+                            delta = (val_pos - dot) * b_pos
+                            decoded = Float32(0.0)
+                            for j in cutlass.range_constexpr(4):
+                                k0 = Int32(j * 32) + key_lane * Int32(4)
+                                for elem in cutlass.range_constexpr(4):
+                                    s_val = s[j * 4 + elem] + delta * Float32(
+                                        vectors[1, pos, k0 + Int32(elem)]
+                                    )
+                                    s[j * 4 + elem] = s_val
+                                    decoded += s_val * Float32(
+                                        vectors[0, pos, k0 + Int32(elem)]
+                                    )
+                            decoded = warp_reduce(decoded, _add, 8)
+                            if key_lane == Int32(0):
+                                rounded = Float32(BFloat16(decoded))
+                                if cutlass.const_expr(self.tiles > 1):
+                                    for peer in cutlass.range_constexpr(self.tiles):
+                                        _st_cluster(
+                                            decoded_all.iterator + (pos * 128 + row_r),
+                                            Int32(peer),
+                                            rounded,
+                                        )
+                                else:
+                                    decoded_all[pos, row_r] = rounded
+                                record = (
+                                    request.to(Int64) * delta_stride
+                                    + (
+                                        head.to(Int64) * Int64(self.record_width)
+                                        + Int64(pos)
+                                    )
+                                    * Int64(128)
+                                    + row_r.to(Int64)
+                                )
+                                delta_out[record] = delta
 
             # 5. Overlap z DRAM load with cluster/block barrier -> Gated RMSNorm.
             if cutlass.const_expr(self.tiles > 1):
                 cute.arch.cluster_arrive()
             norm_pos = key_lane
-            gate_input = Float32(0.0)
-            if norm_pos < count:
-                gate_input = Float32(
-                    z[
-                        Int64(start + norm_pos) * z_row_stride
-                        + head.to(Int64) * z_head_stride
-                        + row.to(Int64)
-                    ]
-                )
+            gate_inputs = cute.make_rmem_tensor((self.rows_per_thread,), Float32)
+            for r in cutlass.range_constexpr(self.rows_per_thread):
+                gate_inputs[r] = Float32(0.0)
+                if norm_pos < count:
+                    row_r = (
+                        tile * Int32(self.block_v)
+                        + local_row
+                        + Int32(r * self.active_rows)
+                    )
+                    gate_inputs[r] = Float32(
+                        z[
+                            Int64(start + norm_pos) * z_row_stride
+                            + head.to(Int64) * z_head_stride
+                            + row_r.to(Int64)
+                        ]
+                    )
             if cutlass.const_expr(self.tiles > 1):
                 cute.arch.cluster_wait()
             else:
@@ -1960,27 +2000,33 @@ class _ScalarGdnVRecurrenceNormPdl:
             cute.arch.sync_threads()
             if norm_pos < count:
                 token = Int64(start + norm_pos)
-                normalized = _mul(
-                    Float32(inverse_rms[norm_pos]),
-                    Float32(decoded_all[norm_pos, row]),
-                )
-                if cutlass.const_expr(self.round_normalized):
-                    normalized = Float32(BFloat16(normalized))
-                    if cutlass.const_expr(self.bf16_norm_weight):
-                        weighted = Float32(BFloat16(_mul(normalized, norm_value)))
+                inv_r = Float32(inverse_rms[norm_pos])
+                for r in cutlass.range_constexpr(self.rows_per_thread):
+                    row_r = (
+                        tile * Int32(self.block_v)
+                        + local_row
+                        + Int32(r * self.active_rows)
+                    )
+                    norm_value = Float32(norm_weight[row_r])
+                    normalized = _mul(inv_r, Float32(decoded_all[norm_pos, row_r]))
+                    if cutlass.const_expr(self.round_normalized):
+                        normalized = Float32(BFloat16(normalized))
+                        if cutlass.const_expr(self.bf16_norm_weight):
+                            weighted = Float32(BFloat16(_mul(normalized, norm_value)))
+                        else:
+                            weighted = _mul(normalized, norm_value)
                     else:
                         weighted = _mul(normalized, norm_value)
-                else:
-                    weighted = _mul(normalized, norm_value)
-                gate_act = _sigmoid_triton(gate_input)
-                if cutlass.const_expr(self.silu_gate):
-                    gate_act = _mul(gate_input, gate_act)
-                off = (
-                    token * Int64(self.out_row_stride)
-                    + head.to(Int64) * Int64(128)
-                    + row.to(Int64)
-                )
-                output[off] = BFloat16(_mul(weighted, gate_act))
+                    gate_input = gate_inputs[r]
+                    gate_act = _sigmoid_triton(gate_input)
+                    if cutlass.const_expr(self.silu_gate):
+                        gate_act = _mul(gate_input, gate_act)
+                    off = (
+                        token * Int64(self.out_row_stride)
+                        + head.to(Int64) * Int64(128)
+                        + row_r.to(Int64)
+                    )
+                    output[off] = BFloat16(_mul(weighted, gate_act))
 
 
 @dataclass(frozen=True)
@@ -2019,6 +2065,11 @@ def _parallel_scalar_gdn_block_v(
     ):
         return 32
     return 128
+
+
+def _parallel_scalar_gdn_rows_per_thread(block_v: int) -> int:
+    """Return sequential rows per thread for ``_ScalarGdnVRecurrenceNormPdl``."""
+    return 4 if int(block_v) == 128 else 1
 
 
 def _scalars(scale, lower_bound, eps, *, decay_mode="kda"):
@@ -2474,6 +2525,9 @@ def _compile_fused_verify(
                         base_key,
                     ),
                 )
+                v_rows_per_thread = _parallel_scalar_gdn_rows_per_thread(
+                    int(eff_block_v)
+                )
                 v_kernel = _ScalarGdnVRecurrenceNormPdl(
                     query,
                     cq,
@@ -2484,6 +2538,7 @@ def _compile_fused_verify(
                     round_normalized=bool(round_normalized),
                     record_width=eff_record_width,
                     use_pdl=use_pdl,
+                    rows_per_thread=v_rows_per_thread,
                 )
                 launch_v = b12x_compile(
                     v_kernel,
@@ -2495,8 +2550,8 @@ def _compile_fused_verify(
                     current_cuda_stream(),
                     compile_spec=KernelCompileSpec.from_key(
                         "sequence.gdn_decode.scalar_gdn_fused_verify_v",
-                        3,
-                        base_key,
+                        4,
+                        (*base_key, int(v_rows_per_thread)),
                     ),
                 )
             launches = _ScalarGdnParallelLaunches(
@@ -3140,6 +3195,7 @@ def _prepare_scalar_gdn(
                     "sequence.gdn_decode.scalar_gdn_fused_verify_qk", 2, base_key
                 ),
             )
+            v_rows_per_thread = _parallel_scalar_gdn_rows_per_thread(int(eff_block_v))
             v_kernel = _ScalarGdnVRecurrenceNormPdl(
                 query,
                 cq,
@@ -3150,6 +3206,7 @@ def _prepare_scalar_gdn(
                 round_normalized=bool(round_normalized),
                 record_width=record_width,
                 use_pdl=use_pdl,
+                rows_per_thread=v_rows_per_thread,
             )
             launch_v = b12x_compile(
                 v_kernel,
@@ -3160,7 +3217,9 @@ def _prepare_scalar_gdn(
                 Float32(1e-6),
                 current_cuda_stream(),
                 compile_spec=KernelCompileSpec.from_key(
-                    "sequence.gdn_decode.scalar_gdn_fused_verify_v", 3, base_key
+                    "sequence.gdn_decode.scalar_gdn_fused_verify_v",
+                    4,
+                    (*base_key, int(v_rows_per_thread)),
                 ),
             )
         launch = _ScalarGdnParallelLaunches(

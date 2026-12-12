@@ -1613,3 +1613,221 @@ def test_parallel_scalar_gdn_fused_verify_cluster_parity_and_edge_cases(
     _run_and_assert(state_idx0=1, live_seqs=0, live_tokens=0, accepted=1)
     _run_and_assert(state_idx0=1, live_seqs=1, live_tokens=window, accepted=0)
     _run_and_assert(state_idx0=1, live_seqs=1, live_tokens=window, accepted=2, iters=20)
+
+
+@pytest.mark.parametrize("gate_activation", ["silu", "sigmoid"])
+@pytest.mark.parametrize("round_normalized", [True, False])
+def test_parallel_scalar_gdn_fused_verify_batched_bitwise_parity_and_cuda_graph(
+    monkeypatch, gate_activation: str, round_normalized: bool
+) -> None:
+    """Batched block_v=128 (rows_per_thread=4, L2::evict_first) matches block_v=32 bitwise
+    across ragged counts, null states, fresh flags, slot < 0, and frozen CUDAGraph replay.
+    """
+    from types import SimpleNamespace
+
+    from b12x.preparation import PreparationSession, PreparedCall
+    from b12x.sequence import gdn_decode, short_conv
+    from b12x.sequence.gdn_decode import _fused_verify as fused
+
+    device = require_sm120()
+    torch.manual_seed(1337)
+    kh, vh, batch, window = 4, 8, 4, 6
+    spec = window - 1
+    channels = (2 * kh + vh) * 128
+    max_tokens = batch * window
+    slots = batch + 2
+    capacity = 3 + spec
+
+    x = _randn((max_tokens, channels), device=device, scale=0.25)
+    conv_weight = _randn((channels, 4), device=device, scale=0.25)
+    conv_state_init = _randn((slots, channels, capacity), device=device, scale=0.25)
+    a = _randn((max_tokens, vh), device=device, scale=0.25)
+    b = _randn((max_tokens, vh), device=device, scale=0.25)
+    a_log = torch.randn((vh,), device=device, dtype=torch.float32) * 0.25
+    dt_bias = torch.randn((vh,), device=device, dtype=torch.float32) * 0.25
+    rec_state = (
+        torch.randn((slots, vh, 128, 128), device=device, dtype=torch.float32) * 0.25
+    )
+    z = _randn((max_tokens, vh, 128), device=device, scale=0.25)
+    norm_weight = _randn((128,), device=device, scale=0.5)
+
+    # Ragged per-request counts (6, 3, 4, 2 -> 15 live tokens < 24 token_capacity),
+    # mixing active state, null state (req 1), fresh conv (req 2), and negative conv slot (req 3).
+    starts = torch.tensor([0, 6, 9, 13, 15], device=device, dtype=torch.int32)
+    indices = torch.zeros((batch, window), device=device, dtype=torch.int64)
+    indices[0, 0] = 1
+    indices[1, 0] = 0  # null state
+    indices[2, 0] = 3
+    indices[3, 0] = 4
+    conv_slots = torch.tensor([1, 2, 3, -1], device=device, dtype=torch.int64)
+    fresh = torch.tensor([False, False, True, False], device=device, dtype=torch.bool)
+    accepted = torch.tensor([2, 1, 0, 3], device=device, dtype=torch.int32)
+    num_seqs = torch.tensor([batch], device=device, dtype=torch.int32)
+    num_tokens = torch.tensor([15], device=device, dtype=torch.int32)
+
+    gdn_query = gdn_decode.GdnQuery(
+        gate_activation=gate_activation,
+        qk_l2norm=True,
+        state_dtype="float32",
+        key_heads=kh,
+        value_heads=vh,
+        max_seqs=batch,
+        max_tokens=max_tokens,
+        state_index_columns=window,
+        max_state_slots=slots,
+        null_state_index=0,
+        a_log_dtype="float32",
+        dt_bias_dtype="float32",
+        norm_weight_dtype="bfloat16",
+        state_indices_dtype="int64",
+    )
+
+    def _build(forced_block_v: int | None):
+        conv_state = conv_state_init.clone()
+        output = torch.full(
+            (max_tokens, vh, 128), float("nan"), device=device, dtype=torch.bfloat16
+        )
+        delta_cache = torch.zeros(
+            (slots, vh, window, 128), device=device, dtype=torch.float32
+        )
+        keys_cache = torch.zeros(
+            (slots, kh, window, 128), device=device, dtype=torch.float32
+        )
+        decay_cache = torch.zeros(
+            (slots, vh, window), device=device, dtype=torch.float32
+        )
+        q_norm = torch.zeros(
+            (batch, kh, window, 128), device=device, dtype=torch.float32
+        )
+        binding = SimpleNamespace(
+            query=gdn_query,
+            a=a,
+            b=b,
+            A_log=a_log,
+            dt_bias=dt_bias,
+            recurrent_state=rec_state,
+            query_start_loc=starts,
+            num_accepted_tokens=accepted,
+            state_indices=indices,
+            num_seqs=num_seqs,
+            num_tokens=num_tokens,
+            output=output,
+            z=z,
+            norm_weight=norm_weight,
+            delta_cache=delta_cache,
+            keys_cache=keys_cache,
+            decay_cache=decay_cache,
+            q_norm_scratch=q_norm,
+        )
+        conv_out_dummy = torch.empty_like(x)
+        conv_caps = short_conv.Caps(
+            device=device,
+            mode="decode",
+            channels=channels,
+            kernel_size=4,
+            dilation=1,
+            max_tokens=max_tokens,
+            max_seqs=batch,
+            max_state_slots=slots,
+            max_speculative_tokens=spec,
+            round_before_silu=True,
+        )
+        conv_plan = short_conv.plan(
+            conv_caps,
+            invocation=short_conv.invocation_from_tensors(
+                x=x,
+                conv_weight=conv_weight,
+                conv_state=conv_state,
+                out=conv_out_dummy,
+                query_start_loc=starts,
+                state_slot_ids=conv_slots,
+                state_is_fresh=fresh,
+                num_accepted_tokens=accepted,
+                num_seqs=num_seqs,
+                num_tokens=num_tokens,
+            ),
+        )
+        conv = SimpleNamespace(
+            query=conv_plan.query,
+            x=x,
+            conv_weight=conv_weight,
+            state_slot_ids=conv_slots,
+            state_is_fresh=fresh,
+            num_accepted_tokens=accepted,
+            conv_state=conv_state,
+            query_start_loc=starts,
+            num_seqs=num_seqs,
+            num_tokens=num_tokens,
+        )
+        if forced_block_v is not None:
+            monkeypatch.setattr(
+                fused,
+                "_parallel_scalar_gdn_block_v",
+                lambda _q, _sms, *, cluster_supported=True, _bv=forced_block_v: _bv,
+            )
+        session = PreparationSession(device=device, autotune=False, compile_workers=0)
+        fused_plan = fused.plan_kda_fused_verify(
+            gdn_query,
+            conv_plan,
+            conv_weight=conv_weight,
+            norm_weight=norm_weight,
+            conv_state=conv_state,
+            decay_mode="scalar_gdn",
+            round_normalized=round_normalized,
+            record_width=window,
+        )
+        result = session.prepare(
+            (
+                fused_plan.request(
+                    name="fused_verify",
+                    prepare_call=lambda _state: PreparedCall(
+                        run=lambda: None, output=binding.output
+                    ),
+                ),
+            )
+        )
+        _PREPARATIONS.append((result, session))
+        prepared = fused.prepare_kda_fused_verify(
+            binding,
+            conv,
+            plan=fused_plan,
+            decay_mode="scalar_gdn",
+            round_normalized=round_normalized,
+        )
+        return prepared, binding, conv, session
+
+    prep_128, b128, c128, sess_128 = _build(None)
+    prep_32, b32, c32, sess_32 = _build(32)
+    monkeypatch.undo()
+    sess_128.freeze()
+    sess_32.freeze()
+    assert prep_128._launch.block_v == 128
+    assert prep_32._launch.block_v == 32
+
+    fused.run_kda_fused_verify(prep_128, scale=128**-0.5, eps=1e-6)
+    fused.run_kda_fused_verify(prep_32, scale=128**-0.5, eps=1e-6)
+    torch.cuda.synchronize(device)
+
+    assert bool(torch.isfinite(b128.output).all())
+    assert bool((b128.output[15:] == 0).all())
+    assert torch.equal(b128.output, b32.output)
+    assert torch.equal(c128.conv_state, c32.conv_state)
+    assert torch.equal(b128.delta_cache, b32.delta_cache)
+    assert torch.equal(b128.keys_cache, b32.keys_cache)
+    assert torch.equal(b128.decay_cache, b32.decay_cache)
+
+    # Verify frozen CUDAGraph capture & replay produces identical output with zero allocations.
+    if gate_activation == "silu" and round_normalized:
+        c128.conv_state.copy_(conv_state_init)
+        b128.output.fill_(float("nan"))
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            fused.run_kda_fused_verify(prep_128, scale=128**-0.5, eps=1e-6)
+        c128.conv_state.copy_(conv_state_init)
+        b128.output.fill_(float("nan"))
+        mem_before = torch.cuda.memory_allocated(device)
+        graph.replay()
+        torch.cuda.synchronize(device)
+        assert torch.cuda.memory_allocated(device) == mem_before
+        assert torch.equal(b128.output, b32.output)
+        assert torch.equal(c128.conv_state, c32.conv_state)
