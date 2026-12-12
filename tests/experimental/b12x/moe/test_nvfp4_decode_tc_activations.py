@@ -756,9 +756,23 @@ def test_nvfp4_decode_tc_compile_spec_isolation(
     )
 
     assert len(recorded) == 4
-    assert all(ver == 3 for _, ver, _, _, _, _ in recorded)
+    assert all(ver == 4 for _, ver, _, _, _, _ in recorded)
     fc1_keys = [key for _, _, key, _, _, _ in recorded]
     assert len(set(fc1_keys)) == 4
+
+    # Distinct chunk_groups (e.g. chunk_groups=1 vs chunk_groups=2 at m=4) produce distinct compile keys.
+    compile_nvfp4_decode_tc(
+        m=4,
+        k=512,
+        inter=256,
+        top_k=2,
+        num_experts=8,
+        activation="silu",
+        device_ordinal=0,
+        chunk_groups=2,
+    )
+    assert len(recorded) == 5
+    assert recorded[4][2] != recorded[0][2]
     assert b_silu.activation == "silu"
     assert b_oai_def.activation == SWIGLUOAI_UNINTERLEAVE
     assert b_oai_def.swiglu_limit == SWIGLUOAI_DEFAULT_LIMIT

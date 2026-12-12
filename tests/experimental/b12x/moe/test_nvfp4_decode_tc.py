@@ -4852,3 +4852,233 @@ def test_nvfp4_decode_tc_direct_pool_csf_inline_parity_and_capture(
     assert compile_cache_info()["compile_misses"] == misses_before
     assert _cos(out_graph, out_exp) >= 0.99998
     del graph
+
+
+def test_nvfp4_decode_tc_multichunk_selection_and_validation() -> None:
+    """CPU contract checks for multi-chunk expert grouping and epilogue geometry."""
+    from b12x.moe._shared.kernels.nvfp4_decode_tc import (
+        Nvfp4DecodeQuantA,
+        Nvfp4DecodeRouteGroupAndZero,
+        Nvfp4DecodeTcFc1,
+        Nvfp4DecodeTcFc2,
+        _select_nvfp4_decode_tc_chunk_groups,
+    )
+
+    for m in (1, 2, 4, 8):
+        assert _select_nvfp4_decode_tc_chunk_groups(m) == 1
+    for m in (9, 12, 16, 24, 32, 64):
+        assert _select_nvfp4_decode_tc_chunk_groups(m) == 2
+
+    for bad_cg in (0, 3, 5, 8, -1):
+        with pytest.raises(ValueError, match="chunk_groups"):
+            Nvfp4DecodeRouteGroupAndZero(16, 2048, 8, 32, chunk_groups=bad_cg)
+        with pytest.raises(ValueError, match="chunk_groups"):
+            Nvfp4DecodeQuantA(2048, 128, chunk_groups=bad_cg)
+        with pytest.raises(ValueError, match="chunk_groups"):
+            Nvfp4DecodeTcFc1(2048, 512, 128, chunk_groups=bad_cg)
+        with pytest.raises(ValueError, match="chunk_groups"):
+            Nvfp4DecodeTcFc2(2048, 512, 128, chunk_groups=bad_cg)
+
+    fc1_k2048_cg2 = Nvfp4DecodeTcFc1(2048, 512, 128, chunk_groups=2, activation="silu")
+    assert (
+        fc1_k2048_cg2.threads == 256
+        and fc1_k2048_cg2.red_stride == 512
+        and fc1_k2048_cg2.ep_passes == 1
+    )
+    fc1_k2048_cg4 = Nvfp4DecodeTcFc1(2048, 512, 256, chunk_groups=4, activation="silu")
+    assert (
+        fc1_k2048_cg4.threads == 256
+        and fc1_k2048_cg4.red_stride == 1024
+        and fc1_k2048_cg4.ep_passes == 2
+    )
+    fc1_k1024_cg4 = Nvfp4DecodeTcFc1(1024, 512, 256, chunk_groups=4, activation="relu2")
+    assert (
+        fc1_k1024_cg4.threads == 128
+        and fc1_k1024_cg4.red_stride == 512
+        and fc1_k1024_cg4.ep_passes == 4
+    )
+    fc1_k256_cg4 = Nvfp4DecodeTcFc1(256, 128, 256, chunk_groups=4, activation="silu")
+    assert fc1_k256_cg4.threads == 32 and fc1_k256_cg4.red_stride == 1024
+
+
+@pytest.mark.parametrize(
+    ("hidden_size", "intermediate_size"),
+    [(256, 128), (1024, 384), (2048, 512)],
+)
+def test_nvfp4_decode_tc_multichunk_bitwise_and_routed_parity(
+    hidden_size: int,
+    intermediate_size: int,
+) -> None:
+    """Multi-chunk (16/32 tokens per expert CTA) matches 8-token chunking bit-for-bit at top_k=1 and within atomic BF16 tolerance at top_k=8."""
+    require_b12x()
+    from b12x._lib.quant._csf_prepare import prepare_csf_payload
+    from b12x.loader._csf_source import upload_csf_planes
+    from b12x.moe._shared.kernels.nvfp4_decode_tc import launch_nvfp4_decode_tc
+    from .test_nvfp4_csf import compress_fixture
+
+    device = torch.device("cuda:0")
+    num_experts = 16
+    w1_fp4, w1_s, w1_alpha, a1_gs, w2_fp4, w2_s, w2_alpha, a2_gs = _make_nvfp4_weights(
+        num_experts, hidden_size, intermediate_size, device, seed=701 + hidden_size
+    )
+
+    # 1. top_k=1 at m=32 (no cross-expert scatter races): cg=1, cg=2, and cg=4 must be bitwise identical.
+    m1 = 32
+    torch.manual_seed(801 + hidden_size)
+    x1 = torch.randn((m1, hidden_size), dtype=torch.bfloat16, device=device) * 0.25
+    # Cluster 19 tokens on expert 3, 11 tokens on expert 7, 2 tokens on expert 0.
+    ids1 = torch.tensor(
+        ([3] * 19) + ([7] * 11) + ([0] * 2), dtype=torch.int32, device=device
+    ).unsqueeze(1)
+    wts1 = torch.linspace(0.2, 0.9, m1, dtype=torch.float32, device=device).unsqueeze(1)
+    scratch1 = torch.empty(
+        (nvfp4_decode_tc_scratch_nbytes(m1, hidden_size, intermediate_size, 1),),
+        dtype=torch.uint8,
+        device=device,
+    )
+    outs_tk1 = {}
+    for cg in (1, 2, 4):
+        bundle = compile_nvfp4_decode_tc(
+            m=m1,
+            k=hidden_size,
+            inter=intermediate_size,
+            top_k=1,
+            num_experts=num_experts,
+            chunk_groups=cg,
+        )
+        out = torch.full(
+            (m1, hidden_size), float("nan"), dtype=torch.bfloat16, device=device
+        )
+        launch_nvfp4_decode_tc(
+            a=x1,
+            topk_ids=ids1,
+            topk_weights=wts1,
+            w1_base=w1_fp4,
+            w1s_base=w1_s,
+            w2_base=w2_fp4,
+            w2s_base=w2_s,
+            w1_alphas=w1_alpha,
+            w2_alphas=w2_alpha,
+            a1_gscale=a1_gs,
+            a2_gscale=a2_gs,
+            scratch=scratch1,
+            output=out,
+            num_experts=num_experts,
+            inter=intermediate_size,
+            compiled=bundle,
+        )
+        torch.cuda.synchronize(device)
+        outs_tk1[cg] = out
+    assert torch.equal(outs_tk1[1], outs_tk1[2])
+    assert torch.equal(outs_tk1[1], outs_tk1[4])
+
+    # 2. top_k=8 at m=32 (routed_rows=256) with whole-batch shared + skewed experts, inline CSF scales, and CUDAGraph replay.
+    m8, top_k = 32, 8
+    x8 = torch.randn((m8, hidden_size), dtype=torch.bfloat16, device=device) * 0.25
+    # First 26 tokens all share experts 0..7 (>24 tokens/expert -> exercises all 4 sub-chunks); last 6 vary + include sentinel -1.
+    ids8 = (
+        torch.arange(top_k, dtype=torch.int32, device=device)
+        .unsqueeze(0)
+        .repeat(m8, 1)
+        .contiguous()
+    )
+    ids8[26:, :] = (ids8[26:, :] + 5) % num_experts
+    ids8[31, 7] = -1
+    wts8 = torch.softmax(
+        torch.randn((m8, top_k), dtype=torch.float32, device=device), dim=-1
+    ).contiguous()
+    wts8[31, 7] = 0.0
+    scratch8 = torch.empty(
+        (nvfp4_decode_tc_scratch_nbytes(m8, hidden_size, intermediate_size, top_k),),
+        dtype=torch.uint8,
+        device=device,
+    )
+    p13 = prepare_csf_payload(
+        upload_csf_planes(
+            compress_fixture(w1_s, 2 * intermediate_size, hidden_size // 16).planes,
+            device,
+        ),
+        destination=0,
+        rotation=0,
+    )
+    p2 = prepare_csf_payload(
+        upload_csf_planes(
+            compress_fixture(w2_s, hidden_size, intermediate_size // 16).planes,
+            device,
+        ),
+        destination=0,
+        rotation=0,
+    )
+
+    for csf_inline in (False, True):
+        w1s_arg = p13.storage if csf_inline else w1_s
+        w2s_arg = p2.storage if csf_inline else w2_s
+        b_cg1 = compile_nvfp4_decode_tc(
+            m=m8,
+            k=hidden_size,
+            inter=intermediate_size,
+            top_k=top_k,
+            num_experts=num_experts,
+            csf_inline_scales=csf_inline,
+            chunk_groups=1,
+        )
+        b_def = compile_nvfp4_decode_tc(
+            m=m8,
+            k=hidden_size,
+            inter=intermediate_size,
+            top_k=top_k,
+            num_experts=num_experts,
+            csf_inline_scales=csf_inline,
+        )
+        out_cg1 = torch.empty((m8, hidden_size), dtype=torch.bfloat16, device=device)
+        out_def = torch.empty((m8, hidden_size), dtype=torch.bfloat16, device=device)
+        launch_nvfp4_decode_tc(
+            a=x8,
+            topk_ids=ids8,
+            topk_weights=wts8,
+            w1_base=w1_fp4,
+            w1s_base=w1s_arg,
+            w2_base=w2_fp4,
+            w2s_base=w2s_arg,
+            w1_alphas=w1_alpha,
+            w2_alphas=w2_alpha,
+            a1_gscale=a1_gs,
+            a2_gscale=a2_gs,
+            scratch=scratch8,
+            output=out_cg1,
+            num_experts=num_experts,
+            inter=intermediate_size,
+            csf_inline_scales=csf_inline,
+            csf_scales_validated=csf_inline,
+            compiled=b_cg1,
+        )
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            launch_nvfp4_decode_tc(
+                a=x8,
+                topk_ids=ids8,
+                topk_weights=wts8,
+                w1_base=w1_fp4,
+                w1s_base=w1s_arg,
+                w2_base=w2_fp4,
+                w2s_base=w2s_arg,
+                w1_alphas=w1_alpha,
+                w2_alphas=w2_alpha,
+                a1_gscale=a1_gs,
+                a2_gscale=a2_gs,
+                scratch=scratch8,
+                output=out_def,
+                num_experts=num_experts,
+                inter=intermediate_size,
+                csf_inline_scales=csf_inline,
+                csf_scales_validated=csf_inline,
+                compiled=b_def,
+            )
+        out_def.fill_(float("nan"))
+        graph.replay()
+        torch.cuda.synchronize(device)
+        assert _cos(out_def, out_cg1) >= 0.99998
+        max_abs = float((out_def.float() - out_cg1.float()).abs().max().item())
+        scale = max(1.0, float(out_cg1.float().abs().max().item()))
+        assert max_abs <= 0.02 * scale
+        del graph
