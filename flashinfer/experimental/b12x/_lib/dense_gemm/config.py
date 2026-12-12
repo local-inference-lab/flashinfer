@@ -392,6 +392,7 @@ def _dense_gemm_policy_for(
     generalize_block_fp8_split_k: bool = False,
     allow_bf16_atomic_reduction: bool = True,
 ) -> _DenseGemmPolicy:
+    raw_m = m
     # A declared row bound owns scheduling as well as tile and unroll tuning.
     if expected_m is not None:
         m = expected_m
@@ -472,6 +473,19 @@ def _dense_gemm_policy_for(
     if not _B12X_DENSE_SPLITK_TURBO and allow_bf16_atomic_reduction:
         # Preserve the existing non-atomic default when the turbo policy is off.
         split_k_slices = min(split_k_slices, 2)
+    if split_k_slices > 1:
+        # Non-split_k_all_m split-K kernels schedule a single M-tile and
+        # _lower_dense_gemm validates physical m against row_limit / tile_m.
+        raw_non_split_ctas = (
+            ((raw_m + tile_m - 1) // tile_m) * ((n + tile_n - 1) // tile_n) * l
+        )
+        raw_row_limit = (
+            8
+            if generalize_block_fp8_split_k
+            else (tile_m if raw_non_split_ctas < sm_count else 16)
+        )
+        if raw_m > raw_row_limit or raw_m > tile_m or l != 1:
+            split_k_slices = 1
     # A declared expected_m owns compile-time tuning for its regime. Without a
     # hint, keep the unroll choice stable throughout the persistent scheduler
     # regime so one warmed kernel covers every live M in that regime.

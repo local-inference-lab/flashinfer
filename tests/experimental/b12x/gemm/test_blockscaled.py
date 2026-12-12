@@ -798,3 +798,120 @@ def test_blockscaled_quantized_mxfp8_frozen_capture_without_prime(rows):
             @ dequantize_mxfp8_rows_torch(w_q, w_sf.unsqueeze(0)).T
         ).to(torch.bfloat16)
         torch.testing.assert_close(out, expected, rtol=0.025, atol=0.025)
+
+
+def test_blockscaled_default_dense_config_and_fixed_lowering_parity():
+    """Default quantized and fixed MXFP8 plans apply DENSE_TUNING.default_config and match FP32."""
+    from b12x.gemm import blockscaled
+    from b12x.gemm._tuning import TUNING as DENSE_TUNING
+    from b12x.gemm.blockscaled._preparation import _dense_lowering, _fixed_lowering
+    from b12x.gemm.blockscaled._tuning import (
+        BlockscaledConfig,
+        quantized_expected_m,
+        quantized_query,
+    )
+    from b12x.preparation import PreparationSession, PreparedCall, detect_device
+
+    device = require_b12x()
+    detected = detect_device(device.index or 0)
+    rows, n, k = 40, 512, 512
+    torch.manual_seed(0)
+    x = torch.randn((rows, k), dtype=torch.bfloat16, device=device) * 0.25
+    w_q = torch.randint(0, 120, (n, k), dtype=torch.uint8, device=device).view(
+        torch.float8_e4m3fn
+    )
+    w_sf = torch.full((n, k // 32), 127, dtype=torch.uint8, device=device)
+    weight = blockscaled.pack_weight(w_q, w_sf, recipe="mxfp8")
+
+    # 1. Quantized BlockscaledQuery: dense_config=None matches explicit default_config.
+    out_default = torch.full(
+        (rows, n), float("nan"), dtype=torch.bfloat16, device=device
+    )
+    out_explicit = torch.full(
+        (rows, n), float("nan"), dtype=torch.bfloat16, device=device
+    )
+    ws = torch.empty(1 << 20, dtype=torch.uint8, device=device)
+    q = blockscaled.query_from_call(
+        x, weight, out=out_default, workspace=ws, activation_mode="quantized"
+    )
+    inner = quantized_query(q, expected_m=quantized_expected_m(q))
+    dense_default = DENSE_TUNING.default_config(inner, detected.identity)
+    cfg_default = BlockscaledConfig(mode="quantized", dense_config=None)
+    cfg_explicit = BlockscaledConfig(
+        mode="quantized",
+        dense_config=DENSE_TUNING.config_payload(dense_default),
+    )
+    assert _dense_lowering(q, cfg_default, detected) == _dense_lowering(
+        q, cfg_explicit, detected
+    )
+    assert (
+        _dense_lowering(q, cfg_default, detected).evict_first
+        is dense_default.evict_first
+    )
+
+    decl_default = blockscaled.plan(q, override=cfg_default)
+    decl_explicit = blockscaled.plan(q, override=cfg_explicit)
+    with PreparationSession(
+        device=device, autotune=False, compile_workers=0
+    ) as session:
+        session.prepare(
+            (
+                decl_default.request(
+                    name="default-dense",
+                    prepare_call=lambda _s: PreparedCall(
+                        run=lambda: blockscaled.mm(
+                            x, weight, plan=decl_default, out=out_default, workspace=ws
+                        )
+                    ),
+                ),
+                decl_explicit.request(
+                    name="explicit-dense",
+                    prepare_call=lambda _s: PreparedCall(
+                        run=lambda: blockscaled.mm(
+                            x,
+                            weight,
+                            plan=decl_explicit,
+                            out=out_explicit,
+                            workspace=ws,
+                        )
+                    ),
+                ),
+            )
+        )
+        out_default.fill_(float("nan"))
+        out_explicit.fill_(float("nan"))
+        blockscaled.mm(x, weight, plan=decl_default, out=out_default, workspace=ws)
+        blockscaled.mm(x, weight, plan=decl_explicit, out=out_explicit, workspace=ws)
+        torch.cuda.synchronize(device)
+
+    x_q = quantize_mxfp8_rows_torch(x)
+    expected = (
+        dequantize_mxfp8_rows_torch(x_q.values, x_q.scale_rows)
+        @ dequantize_mxfp8_rows_torch(w_q, w_sf.unsqueeze(0)).T
+    ).to(torch.bfloat16)
+    torch.testing.assert_close(out_default, out_explicit, rtol=0.0, atol=0.0)
+    torch.testing.assert_close(out_default, expected, rtol=0.025, atol=0.025)
+
+    # 2. FixedBlockscaledQuery (prequantized packed MXFP8): applies default evict_first and matches FP32.
+    a_q = x_q.values.contiguous()
+    a_sf = x_q.scale_rows.squeeze(0).view(torch.uint8).contiguous()
+    fixed_q = blockscaled.query_from_call((a_q, a_sf), weight)
+    fixed_lowering, _ = _fixed_lowering(fixed_q, detected)
+    assert fixed_lowering.evict_first is dense_default.evict_first
+    decl_fixed = blockscaled.plan(fixed_q)
+    with PreparationSession(
+        device=device, autotune=False, compile_workers=0
+    ) as session:
+        session.prepare(
+            (
+                decl_fixed.request(
+                    name="fixed-mxfp8",
+                    prepare_call=lambda _s: PreparedCall(
+                        run=lambda: blockscaled.mm((a_q, a_sf), weight, plan=decl_fixed)
+                    ),
+                ),
+            )
+        )
+        out_fixed = blockscaled.mm((a_q, a_sf), weight, plan=decl_fixed)
+        torch.cuda.synchronize(device)
+    torch.testing.assert_close(out_fixed, expected, rtol=0.025, atol=0.025)

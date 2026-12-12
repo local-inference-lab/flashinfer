@@ -57,16 +57,16 @@ def _decode_query(payload):
 
 
 def _lower_dense_with_hint(query, config, device, expected_m):
-    from b12x.gemm._preparation import _configured_lowering, _default_lowering
+    from b12x.gemm._preparation import _configured_lowering
     from b12x.gemm._tuning import TUNING as DENSE_TUNING
 
     inner = quantized_query(query, expected_m=expected_m)
-    if config.dense_config is not None:
-        lowering = _configured_lowering(
-            inner, DENSE_TUNING.decode_config(config.dense_config), device.identity
-        )
-    else:
-        lowering = _default_lowering(inner, device.identity)
+    dense_config = (
+        DENSE_TUNING.decode_config(config.dense_config)
+        if config.dense_config is not None
+        else DENSE_TUNING.default_config(inner, device.identity)
+    )
+    lowering = _configured_lowering(inner, dense_config, device.identity)
     if config.prefill_variant is not None and lowering.mma_tiler_mn == (128, 256):
         atom_241, use_sk = prefill_variant_flags(config.prefill_variant)
         lowering = replace(
@@ -1227,8 +1227,8 @@ def _query_bf16_from_call(
 
 
 def _fixed_lowering(query, device):
-    from b12x.gemm._preparation import _default_lowering
-    from b12x.gemm._tuning import DenseGemmQuery
+    from b12x.gemm._preparation import _configured_lowering
+    from b12x.gemm._tuning import DenseGemmQuery, TUNING as DENSE_TUNING
     from ._linear import _use_block_fp8_recipe
 
     recipe = query.recipe
@@ -1259,7 +1259,12 @@ def _fixed_lowering(query, device):
         alpha_mode=query.alpha_mode,
         expected_m=expected_m,
     )
-    return _default_lowering(inner, device.identity), use_block
+    return (
+        _configured_lowering(
+            inner, DENSE_TUNING.default_config(inner, device.identity), device.identity
+        ),
+        use_block,
+    )
 
 
 @program_cache(scope="preparation")
