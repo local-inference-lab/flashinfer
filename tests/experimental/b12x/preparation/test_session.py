@@ -2203,8 +2203,9 @@ def test_composite_prepares_children_and_assembles_their_states(tmp_path):
         component_id="test.arithmetic",
         capacity_metadata={},
         variants=children,
-        _assemble=lambda states, device: assembled.append(dict(states))
-        or SimpleNamespace(states=dict(states)),
+        _assemble=lambda states, device: (
+            assembled.append(dict(states)) or SimpleNamespace(states=dict(states))
+        ),
     )
     calls = []
     req = root.request(
@@ -3292,3 +3293,244 @@ def test_unrelated_materialization_value_error_remains_fatal(tmp_path, monkeypat
         with pytest.raises(ValueError, match="unrelated materialization failure"):
             engine.prepare((req,))
     assert attempted == [1]
+
+
+def test_session_reuses_enumeration_and_described_candidates_across_jobs(
+    tmp_path, monkeypatch
+):
+    from b12x.preparation import session as session_module
+
+    _deterministic_timer(monkeypatch)
+    tuning = contract(values=(1, 2, 4))
+    iterate_calls = []
+    compile_job_calls = []
+    describe_calls = []
+
+    real_iterate = type(tuning).iterate
+    monkeypatch.setattr(
+        type(tuning),
+        "iterate",
+        lambda self, cfg: (iterate_calls.append(cfg), real_iterate(self, cfg))[1],
+    )
+    real_describe = session_module.describe_compilation
+    monkeypatch.setattr(
+        session_module,
+        "describe_compilation",
+        lambda job: (describe_calls.append(job), real_describe(job))[1],
+    )
+
+    def make_req():
+        req = request(
+            name="op",
+            tuning=tuning,
+            benchmark=lambda state: PreparedCall(
+                run=lambda: state.value, produce=lambda: None
+            ),
+        )
+        orig_jobs = req.plan._compile_jobs
+        return replace(
+            req,
+            plan=replace(
+                req.plan,
+                _compile_jobs=lambda cfg, dev, fn=orig_jobs: (
+                    compile_job_calls.append(cfg.width),
+                    fn(cfg, dev),
+                )[1],
+            ),
+        )
+
+    with session(tmp_path) as engine:
+        first = make_req()
+        res1 = engine.prepare((first,))
+        assert res1.selections["op"].config.width == 2
+        assert len(iterate_calls) == 1
+        first_job_calls = len(compile_job_calls)
+        first_describe_calls = len(describe_calls)
+        assert first_job_calls >= 3
+        assert len(engine._enumeration_cache) == 1
+        assert len(engine._described_candidates) == 1
+
+        # A fresh unprepared Plan with the same declaration reuses both session caches.
+        second = make_req()
+        res2 = engine.prepare((second,))
+        assert res2.selections["op"].source == "cached"
+        assert res2.selections["op"].config.width == 2
+        assert len(iterate_calls) == 1
+        assert len(compile_job_calls) == first_job_calls
+        assert len(describe_calls) == first_describe_calls
+
+    assert engine._enumeration_cache == {}
+    assert engine._described_candidates == {}
+
+
+def test_tuning_cache_digest_sync_skips_full_records_on_match_and_falls_back_on_mismatch(
+    tmp_path, monkeypatch
+):
+    _deterministic_timer(monkeypatch)
+    tuning = contract(values=(1, 2, 4))
+
+    # Matching caches across ranks complete sync in a single digest-only round-trip.
+    engines = [session(tmp_path / f"same-{rank}") for rank in range(2)]
+    try:
+        jobs = []
+        for rank, engine in enumerate(engines):
+            engine.configure_tuning_shard(rank, (0, 1))
+            req = request(
+                name="op",
+                tuning=tuning,
+                benchmark=lambda state: PreparedCall(
+                    run=lambda: state.value, produce=lambda: None
+                ),
+            )
+            jobs.append(engine.begin((req,)))
+        first_progress = [job.advance() for job in jobs]
+        snapshots = tuple(state.ready_cache for state in first_progress)
+        assert all(snap is not None and snap.digest is not None for snap in snapshots)
+        assert all(snap.records.to_dict() == {} for snap in snapshots)
+        second_progress = [job.advance(cache=snapshots) for job in jobs]
+        assert all(state.ready_cache is None for state in second_progress)
+        assert all(engine._tuning_cache_synchronized for engine in engines)
+    finally:
+        for engine in engines:
+            engine.close()
+
+    # Divergent caches fall back to a second TuningCacheRequirement carrying full records.
+    with session(tmp_path / "diff-0") as warmup:
+        warmup.prepare(
+            (
+                request(
+                    name="op",
+                    tuning=tuning,
+                    benchmark=lambda state: PreparedCall(
+                        run=lambda: state.value, produce=lambda: None
+                    ),
+                ),
+            )
+        )
+    engines = [session(tmp_path / f"diff-{rank}") for rank in range(2)]
+    try:
+        jobs = []
+        for rank, engine in enumerate(engines):
+            engine.configure_tuning_shard(rank, (0, 1))
+            req = request(
+                name="op",
+                tuning=tuning,
+                benchmark=lambda state: PreparedCall(
+                    run=lambda: state.value, produce=lambda: None
+                ),
+            )
+            jobs.append(engine.begin((req,)))
+        p1 = [job.advance() for job in jobs]
+        digest_snaps = tuple(state.ready_cache for state in p1)
+        assert all(
+            snap is not None and snap.digest is not None for snap in digest_snaps
+        )
+        assert digest_snaps[0].digest != digest_snaps[1].digest
+
+        p2 = [job.advance(cache=digest_snaps) for job in jobs]
+        full_snaps = tuple(state.ready_cache for state in p2)
+        assert all(snap is not None and snap.digest is None for snap in full_snaps)
+        assert len(full_snaps[0].records) == 1
+        assert len(full_snaps[1].records) == 0
+
+        p3 = [job.advance(cache=full_snaps) for job in jobs]
+        assert all(state.ready_cache is None for state in p3)
+        assert all(engine._tuning_cache_synchronized for engine in engines)
+        assert engines[1]._cache.get(next(iter(full_snaps[0].records))) is not None
+    finally:
+        for engine in engines:
+            engine.close()
+
+
+def test_effective_collective_rounds_consistent_across_measurement_collective_ledger_and_session(
+    tmp_path, monkeypatch
+):
+    from b12x.preparation import _collective, _measurement
+
+    assert (
+        _measurement.effective_collective_rounds(20)
+        == _measurement.COLLECTIVE_MAX_ROUNDS
+    )
+    assert _measurement.effective_collective_rounds(6) == 6
+
+    _deterministic_timer(monkeypatch)
+    monkeypatch.setattr(
+        _collective,
+        "capture_benchmark_call",
+        lambda call, *, repetitions=1: call,
+    )
+    observed_measure_rounds = []
+    real_measure_steps = _measurement.measure_race_steps
+
+    def spy_measure_steps(*args, **kwargs):
+        observed_measure_rounds.append(kwargs.get("rounds"))
+        return real_measure_steps(*args, **kwargs)
+
+    monkeypatch.setattr(_measurement, "measure_race_steps", spy_measure_steps)
+
+    coll_contract = replace(
+        contract(values=(1, 2)),
+        collective_signature=lambda query: {"rows": query.rows},
+    )
+    catalog_rounds = []
+    cache_keys = []
+    choice_keys = []
+    checkpoint_keys = []
+    ledger_rounds = []
+
+    for idx, requested_rounds in enumerate((15, 20)):
+        plan = declaration(tuning=coll_contract)
+        item = plan.request(
+            name="comm",
+            prepare_call=lambda state: PreparedCall(run=lambda: state.value),
+            benchmark_call=lambda state: PreparedCall(
+                run=lambda: state.value, produce=lambda: None, capture_safe=False
+            ),
+            collective=CollectiveRequirement(key="comm-rounds", ranks=(0,)),
+        )
+
+        def coordinator(state):
+            if state.ready_collective_tuning is not None:
+                if state.ready_collective_tuning.step == "catalog":
+                    catalog_rounds.append(
+                        state.ready_collective_tuning.payload["rounds"]
+                    )
+                return (state.ready_collective_tuning,)
+            if state.ready_collectives:
+                return state.ready_collectives[0].key
+            return None
+
+        sub_dir = tmp_path / f"run-{idx}"
+        with session(sub_dir, rounds=requested_rounds) as engine:
+            job = engine.begin((item,))
+            orig_select = _collective.select
+
+            def capture_keys(j, ob, sels, orig=orig_select):
+                choice_keys.append(j._choice_key(ob, sels))
+                result = yield from orig(j, ob, sels)
+                cache_keys.append(ob.key)
+                checkpoint_keys.append(j._checkpoint_key(ob, 0, 1))
+                return result
+
+            monkeypatch.setattr(_collective, "select", capture_keys)
+            try:
+                progress = job.advance()
+                while not progress.done:
+                    if progress.ready_collective_tuning is not None:
+                        progress = job.advance(collective_tuning=coordinator(progress))
+                    elif progress.ready_collectives:
+                        progress = job.advance(collective_key=coordinator(progress))
+                    else:
+                        progress = job.advance()
+                job.result()
+            finally:
+                monkeypatch.setattr(_collective, "select", orig_select)
+            records = engine._race_progress_cache().ledger_records()
+            ledger_rounds.append(records[-1]["record"]["protocol"]["rounds"])
+
+    assert catalog_rounds == [15, 15]
+    assert choice_keys[0] == choice_keys[1]
+    assert cache_keys[0] == cache_keys[1]
+    assert checkpoint_keys[0] == checkpoint_keys[1]
+    assert ledger_rounds == [15, 15]
+    assert observed_measure_rounds and all(r == 15 for r in observed_measure_rounds)

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gc
 import math
 import time
 from collections.abc import Mapping
@@ -11,7 +12,11 @@ from typing import TYPE_CHECKING, Literal
 from ._cache import digest
 from ._efficiency import AutotuneEffort
 from ._ledger import RaceLedger
-from ._measurement import capture_benchmark_call, no_compilation
+from ._measurement import (
+    capture_benchmark_call,
+    effective_collective_rounds,
+    no_compilation,
+)
 from .tuning import CollectiveBucket
 from .types import (
     CollectiveTuningRequirement,
@@ -277,6 +282,7 @@ def select(job, obligation, selections):
         (assignment.to_dict(), contract.config_payload(config).to_dict())
         for assignment, config in obligation.candidates
     )
+    effective_rounds = effective_collective_rounds(job.session.rounds)
     peers = yield from exchange(
         requirement,
         "catalog",
@@ -285,7 +291,7 @@ def select(job, obligation, selections):
         local_key=job._choice_key(obligation, selections),
         device=job.session.device.uuid,
         cache_only=job.session.cache_only,
-        rounds=job.session.rounds,
+        rounds=effective_rounds,
         samples=job.session.samples,
         cancel=job.session._stop.is_set(),
         bucket=bucket_payload,
@@ -327,7 +333,7 @@ def select(job, obligation, selections):
             "collective_max_stream_gated_graph_v7_aligned_sample_token_scaled"
         ),
         "repetitions": {"reduction_token_target": 100, "default": 1},
-        "rounds": job.session.rounds,
+        "rounds": effective_rounds,
         "samples": job.session.samples,
         "members": tuple((peer["device"], peer["local_key"]) for peer in peers),
     }
@@ -540,6 +546,33 @@ def race(job, obligation, *, bucket=None):
     champion = None
     live = []
     measurements = {}
+    raced_lazy_runtimes: dict[str, object] = {}
+    raced_lazy_by_id: dict[int, str] = {}
+
+    def record_lazy_runtime(trial) -> None:
+        runtime = getattr(trial.state, "runtime", None)
+        key_fn = getattr(runtime, "lazy_storage_key", None)
+        if not callable(key_fn):
+            return
+        runtime_key = key_fn()
+        if runtime_key is None:
+            return
+        if not isinstance(runtime_key, str) or not runtime_key:
+            raise ValueError("lazy_storage_key() must return a non-empty str or None")
+        if not (
+            callable(getattr(runtime, "can_release_storage", None))
+            and callable(getattr(runtime, "release_storage", None))
+        ):
+            raise TypeError(
+                "lazy collective runtime must implement "
+                "can_release_storage() and release_storage()"
+            )
+        rt_id = id(runtime)
+        if rt_id not in raced_lazy_by_id:
+            if runtime_key in raced_lazy_runtimes:
+                runtime_key = f"{runtime_key}@{trial.index}"
+            raced_lazy_by_id[rt_id] = runtime_key
+            raced_lazy_runtimes[runtime_key] = runtime
 
     job._candidate_sharded = False
     job._candidate_count = len(obligation.candidates)
@@ -628,6 +661,7 @@ def race(job, obligation, *, bucket=None):
             trial = yield from _prepare_trial(
                 job, obligation, index, assignment, config, live, ledger=ledger
             )
+            record_lazy_runtime(trial)
             compile_delta = ledger.phase_seconds.get("compile", 0.0) - compile_before
             repetitions = trial.call.benchmark_repetitions
             job._candidates_prepared += 1
@@ -691,16 +725,63 @@ def race(job, obligation, *, bucket=None):
             )
         if champion is None:
             raise ValueError("collective race has no eligible candidates")
+        champion_runtime = getattr(champion.state, "runtime", None)
+        lazy_release_keys = tuple(
+            sorted(
+                key
+                for key, runtime in raced_lazy_runtimes.items()
+                if runtime is not champion_runtime
+            )
+        )
         peers = yield from exchange(
-            requirement, "selected", assignment=champion.assignment
+            requirement,
+            "selected",
+            assignment=champion.assignment,
+            lazy_keys=lazy_release_keys,
         )
         _same(peers, "assignment")
+        agreed_lazy_keys = _same(peers, "lazy_keys")
+        champion_index = champion.index
+        champion_config = champion.config
+        champion_assignment = champion.assignment
+        # Release benchmark trials before potentially releasing lazy collective
+        # storage so no captured benchmark graph retains pointers into freed slabs.
+        job.session._synchronize()
+        for trial in reversed(live):
+            trial.close()
+        live.clear()
+        trials = None
+        trial = None
+        item = None
+        champion = None
+        if agreed_lazy_keys:
+            gc.collect()
+            local_releasable = tuple(
+                bool(runtime.can_release_storage())
+                and not any(
+                    plan.prepared is not None
+                    and not plan.prepared.closed
+                    and getattr(plan.prepared.state, "runtime", None) is runtime
+                    for plan in getattr(job.session, "_plans", ())
+                )
+                for runtime in (raced_lazy_runtimes[k] for k in agreed_lazy_keys)
+            )
+            peers = yield from exchange(
+                requirement,
+                "release_lazy",
+                keys=agreed_lazy_keys,
+                releasable=local_releasable,
+            )
+            _same(peers, "keys")
+            for idx, key in enumerate(agreed_lazy_keys):
+                if all(peer["releasable"][idx] for peer in peers):
+                    raced_lazy_runtimes[key].release_storage()
         obligation.coverage["measured_count"] = len(measurements)
         if bucket is not None:
             ranked = sorted(
                 measurements,
                 key=lambda index: (
-                    index != champion.index,
+                    index != champion_index,
                     measurements[index],
                     digest(obligation.candidates[index][0]),
                 ),
@@ -714,11 +795,11 @@ def race(job, obligation, *, bucket=None):
             ledger.commit(
                 job.session._race_progress_cache,
                 measurements=measurements,
-                champion_index=champion.index,
+                champion_index=champion_index,
                 rejected_count=0,
             )
         result = job._selection(
-            obligation, champion.config, "tuned", champion.assignment
+            obligation, champion_config, "tuned", champion_assignment
         )
         completed = True
         return result

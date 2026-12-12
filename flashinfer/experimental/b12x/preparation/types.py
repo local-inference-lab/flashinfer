@@ -330,6 +330,7 @@ class TuningCacheRequirement:
     ranks: tuple[int, ...]
     identity: FrozenMapping
     records: FrozenMapping
+    digest: FrozenMapping | None = None
 
     def __post_init__(self):
         ranks = tuple(self.ranks)
@@ -340,6 +341,8 @@ class TuningCacheRequirement:
         object.__setattr__(self, "ranks", ranks)
         object.__setattr__(self, "identity", FrozenMapping(self.identity))
         object.__setattr__(self, "records", FrozenMapping(self.records))
+        if self.digest is not None:
+            object.__setattr__(self, "digest", FrozenMapping(self.digest))
 
 
 @dataclass(frozen=True)
@@ -454,6 +457,9 @@ class PreparedCall:
     session disables priming. Only ``reset``, ``produce``, and ``run`` are
     skipped; ``restore`` releases call-only resources after publication, and
     ``owners`` and ``close`` remain attached to the plan until release.
+    ``priming_owners`` stay alive through ``prepare_call``, priming, and
+    ``restore`` (and through benchmark execution/capture until ``close``), but
+    are never retained in the published plan after ``restore`` completes.
     """
 
     run: Callable[[], object]
@@ -462,6 +468,7 @@ class PreparedCall:
     reset: Callable[[], None] | None = None
     restore: Callable[[], None] | None = None
     owners: tuple[object, ...] = ()
+    priming_owners: tuple[object, ...] = ()
     close: Callable[[], None] | None = None
     capture_safe: bool = True
     benchmark_producers: tuple[Callable[[], None], ...] = ()

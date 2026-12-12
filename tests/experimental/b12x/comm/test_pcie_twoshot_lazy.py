@@ -285,15 +285,10 @@ def test_lazy_twoshot_close_and_release_coordinate_asymmetric_allocation(monkeyp
 def test_collective_race_releases_losing_lazy_twoshot(
     monkeypatch, winner_index, prior_session_uses_twoshot, expect_release
 ):
-    import inspect
-
-    if "release_lazy" not in inspect.getsource(collective.race):
-        pytest.skip("requires collective release_lazy support from PR #340")
-
     from b12x.preparation.session import _Trial
 
     twoshot_rt, _, _, _, _ = _make_lazy_runtime(monkeypatch, max_rows=1024)
-    oneshot_rt = SimpleNamespace(_lazy=False)
+    oneshot_rt = SimpleNamespace()
     released = []
     orig_release = twoshot_rt.release_storage
 
@@ -315,7 +310,7 @@ def test_collective_race_releases_losing_lazy_twoshot(
 
     class _FakeLedger:
         def __init__(self, *args, **kwargs):
-            pass
+            self.phase_seconds = {}
 
         def prepared(self, *args, **kwargs):
             pass
@@ -369,6 +364,9 @@ def test_collective_race_releases_losing_lazy_twoshot(
         _plans=prior_plans,
         _race_progress_cache=None,
         _stop=SimpleNamespace(is_set=lambda: False),
+        compile_workers=0,
+        cache_only=False,
+        reclaim_programs_enabled=True,
     )
     job = SimpleNamespace(
         session=session,
@@ -382,7 +380,6 @@ def test_collective_race_releases_losing_lazy_twoshot(
             record=lambda *a, **k: None, span=lambda *a, **k: nullcontext()
         ),
         _program_cache={},
-        _capture_race_watermark=lambda: None,
         _maybe_reclaim_device_pressure=lambda: None,
         _measure=fake_measure,
         _selection=lambda ob, cfg, src, asgn: SimpleNamespace(
@@ -411,7 +408,7 @@ def test_collective_race_releases_losing_lazy_twoshot(
     if winner_index == 0:
         req = gen.send((SimpleNamespace(payload=req.payload),))
         assert req.step == "release_lazy"
-        assert req.payload["releasable"] == expect_release
+        assert req.payload["releasable"] == (expect_release,)
     with pytest.raises(StopIteration) as stop:
         gen.send((SimpleNamespace(payload=req.payload),))
     assert stop.value.value.config == (
@@ -419,3 +416,182 @@ def test_collective_race_releases_losing_lazy_twoshot(
     )
     assert bool(released) == expect_release
     assert twoshot_rt._allocated == (not expect_release)
+
+
+def test_lazy_storage_protocol_methods(monkeypatch):
+    runtime, _, _, _, _ = _make_lazy_runtime(monkeypatch, world_size=3, max_rows=1024)
+    assert runtime.lazy_storage_key() == "pcie_twoshot_bf16:3:1024:8"
+    assert runtime.can_release_storage() is False
+
+    runtime.ensure_allocated()
+    assert runtime.can_release_storage() is True
+
+    runtime._capture_context_depth = 1
+    assert runtime.can_release_storage() is False
+    runtime._capture_context_depth = 0
+    assert runtime.can_release_storage() is True
+
+    runtime.release_storage()
+    assert runtime.can_release_storage() is False
+
+    runtime.ensure_allocated()
+    runtime.close()
+    assert runtime.can_release_storage() is False
+
+    # Eager runtimes opt out of lazy storage reclamation.
+    runtime._lazy = False
+    assert runtime.lazy_storage_key() is None
+    assert runtime.can_release_storage() is False
+
+
+def test_collective_race_lazy_protocol_multi_rank_agreement_and_mismatch(monkeypatch):
+    from b12x.preparation.session import _Trial
+
+    class _ProtocolLazyRuntime:
+        def __init__(self, key, *, releasable=True):
+            self._key = key
+            self._releasable = releasable
+            self.released = 0
+
+        def lazy_storage_key(self):
+            return self._key
+
+        def can_release_storage(self):
+            return self._releasable
+
+        def release_storage(self):
+            self.released += 1
+            self._releasable = False
+
+    class _FakeLedger:
+        def __init__(self, *args, **kwargs):
+            self.phase_seconds = {}
+
+        def prepared(self, *args, **kwargs):
+            pass
+
+        def observer(self, *args, **kwargs):
+            return None
+
+        def batch(self, *args, **kwargs):
+            pass
+
+        def commit(self, *args, **kwargs):
+            pass
+
+    monkeypatch.setattr(collective, "RaceLedger", _FakeLedger)
+
+    def _run_race(loser_rt, peer_selected_payload_fn, peer_release_payload_fn=None):
+        winner_rt = SimpleNamespace()
+
+        def fake_prepare_trial(
+            job, obligation, index, assignment, config, live, **kwargs
+        ):
+            if False:
+                yield
+            rt = winner_rt if index == 0 else loser_rt
+            call = SimpleNamespace(benchmark_repetitions=1)
+            guard = SimpleNamespace(finish=lambda: None)
+            trial = _Trial(
+                index,
+                assignment,
+                config,
+                call,
+                guard,
+                (),
+                SimpleNamespace(runtime=rt),
+            )
+            trial.close = lambda: None
+            live.append(trial)
+            return trial
+
+        monkeypatch.setattr(collective, "_prepare_trial", fake_prepare_trial)
+
+        def fake_measure(trials, **kwargs):
+            if False:
+                yield
+            return SimpleNamespace(
+                latencies_us=tuple(10.0 if item.index == 0 else 20.0 for item in trials)
+            )
+
+        session = SimpleNamespace(
+            _synchronize=lambda: None,
+            _plans=(),
+            _race_progress_cache=None,
+            _stop=SimpleNamespace(is_set=lambda: False),
+            compile_workers=0,
+            cache_only=False,
+            reclaim_programs_enabled=True,
+        )
+        job = SimpleNamespace(
+            session=session,
+            _candidate_sharded=False,
+            _candidate_count=0,
+            _candidates_prepared=0,
+            _batch_index=0,
+            _batch_candidates=0,
+            _benchmarked=0,
+            _timing=SimpleNamespace(
+                record=lambda *a, **k: None, span=lambda *a, **k: nullcontext()
+            ),
+            _program_cache={},
+            _maybe_reclaim_device_pressure=lambda: None,
+            _measure=fake_measure,
+            _selection=lambda ob, cfg, src, asgn: SimpleNamespace(
+                config=cfg, source=src, assignment=asgn
+            ),
+        )
+        obligation = SimpleNamespace(
+            request=SimpleNamespace(
+                name="ar",
+                collective=CollectiveRequirement(key="ar", ranks=(0, 1)),
+                plan=SimpleNamespace(contract=SimpleNamespace()),
+            ),
+            candidates=[
+                (FrozenMapping({"impl": "fast"}), "cfg_fast"),
+                (FrozenMapping({"impl": "lazy"}), "cfg_lazy"),
+            ],
+            coverage={},
+            key=None,
+            cache_pending=False,
+        )
+        gen = collective.race(job, obligation)
+        req = next(gen)
+        assert req.step == "selected"
+        assert req.payload["lazy_keys"] == ("custom-lazy",)
+        peers = (
+            SimpleNamespace(payload=req.payload),
+            SimpleNamespace(payload=peer_selected_payload_fn(req.payload)),
+        )
+        req = gen.send(peers)
+        if peer_release_payload_fn is not None:
+            assert req.step == "release_lazy"
+            rel_peers = (
+                SimpleNamespace(payload=req.payload),
+                SimpleNamespace(payload=peer_release_payload_fn(req.payload)),
+            )
+            with pytest.raises(StopIteration):
+                gen.send(rel_peers)
+
+    # Disagreement on lazy_keys across ranks fails closed.
+    rt_mismatch = _ProtocolLazyRuntime("custom-lazy")
+    with pytest.raises(ValueError, match="disagree on lazy_keys"):
+        _run_race(
+            rt_mismatch,
+            lambda p: FrozenMapping({**p.to_dict(), "lazy_keys": ("other-lazy",)}),
+        )
+    assert rt_mismatch.released == 0
+
+    # If a peer reports releasable=False, local rank does not release either.
+    rt_veto = _ProtocolLazyRuntime("custom-lazy", releasable=True)
+    _run_race(
+        rt_veto,
+        lambda p: p,
+        lambda p: FrozenMapping({**p.to_dict(), "releasable": (False,)}),
+    )
+    assert rt_veto.released == 0
+
+    # When every rank reports releasable=True, release_storage() is invoked once.
+    rt_ok = _ProtocolLazyRuntime("custom-lazy", releasable=True)
+    _run_race(rt_ok, lambda p: p, lambda p: p)
+    assert rt_ok.released == 1

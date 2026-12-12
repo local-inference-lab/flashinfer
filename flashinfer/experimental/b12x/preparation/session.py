@@ -52,7 +52,11 @@ from b12x._lib.runtime_control import (
 from ._cache import SelectionCache, _json, cache_identity, digest
 from ._efficiency import AutotuneEffort, capture_autotune_effort
 from ._discovery import discovery_key, discovery_record, restore_discovery
-from ._measurement import DEFAULT_SAMPLES, COLLECTIVE_MAX_ROUNDS
+from ._measurement import (
+    COLLECTIVE_MAX_ROUNDS,
+    DEFAULT_SAMPLES,
+    effective_collective_rounds,
+)
 from ._ledger import RaceLedger
 from ._race_cache import RaceCache, RaceCheckpoint
 from ._timing import PreparationTiming
@@ -824,6 +828,8 @@ class PreparationSession:
         self._plans = {}
         self._scratch_limit = None
         self._scratch_limit_locked = False
+        self._enumeration_cache = {}
+        self._described_candidates = {}
         self._shared = {}
         self._guard = None
         self._tuning_rank = 0
@@ -1360,6 +1366,8 @@ class PreparationSession:
         finally:
             self._plans.clear()
             self._shared.clear()
+            self._enumeration_cache.clear()
+            self._described_candidates.clear()
             _close_all((self._reclaim_programs,))
 
     def __enter__(self):
@@ -1396,7 +1404,7 @@ class PreparationJob:
         self._all_programs = set()
         self._dependency_programs = {}
         self._coverage = {}
-        self._described_candidates = {}
+        self._described_candidates = session._described_candidates
         self._described_jobs = {}
         self._discovery_locks = {}
         self._available_programs = set()
@@ -1828,7 +1836,11 @@ class PreparationJob:
             "dependencies": dependencies,
             "candidate_programs": obligation.candidate_program_identity,
             "measurement": {
-                "rounds": self.session.rounds,
+                "rounds": (
+                    effective_collective_rounds(self.session.rounds)
+                    if request.collective is not None
+                    else self.session.rounds
+                ),
                 "samples": self.session.samples,
             },
         }
@@ -1934,7 +1946,7 @@ class PreparationJob:
         self._direct_ready = True
 
     def _configure(self, groups):
-        obligations, enumerations, requirements = [], {}, []
+        obligations, requirements = [], []
         for requests in groups:
             request = next(
                 (
@@ -2025,10 +2037,20 @@ class PreparationJob:
                         obligation, configuration.default, "default"
                     )
                 if obligation.selection is None:
-                    declaration = _declaration_key(plan)
-                    enumerated = enumerations.get(declaration)
+                    effort = (
+                        configuration.space.autotune_effort
+                        if configuration.space is not None
+                        else self.session._autotune_effort
+                    )
+                    enum_key = (
+                        _declaration_key(plan),
+                        self.session.device.identity,
+                        effort,
+                    )
+                    enumerated = self.session._enumeration_cache.get(enum_key)
                     if enumerated is not None:
                         candidates, coverage, payloads = enumerated
+                        coverage = dict(coverage)
                         obligation.candidates.extend(candidates)
                         obligation.payloads.update(payloads)
                         complete = True
@@ -2060,10 +2082,10 @@ class PreparationJob:
                         # interrupted enumeration describes the stop, not the space.
                         obligation.payloads.update(iterator.payloads)
                         if complete:
-                            enumerations[declaration] = (
+                            self.session._enumeration_cache[enum_key] = (
                                 tuple(obligation.candidates),
-                                coverage,
-                                iterator.payloads,
+                                dict(coverage),
+                                dict(iterator.payloads),
                             )
                     if self.session._scratch_limit is not None:
                         eligible = []
@@ -2168,9 +2190,11 @@ class PreparationJob:
             if cached is not None:
                 (
                     obligation.candidate_program_identity,
-                    obligation.compiled,
-                    obligation.programs,
+                    compiled,
+                    programs,
                 ) = cached
+                obligation.compiled = dict(compiled)
+                obligation.programs = dict(programs)
                 if wait:
                     self._candidates_described = len(obligation.candidates)
                 return
@@ -2269,12 +2293,18 @@ class PreparationJob:
             self._candidates_described = len(obligation.candidates)
         self._described_candidates[self._candidate_catalog_key(obligation)] = (
             obligation.candidate_program_identity,
-            obligation.compiled,
-            obligation.programs,
+            dict(obligation.compiled),
+            dict(obligation.programs),
         )
 
     def _candidate_catalog_key(self, obligation):
         declaration = _declaration_key(obligation.request.plan)
+        space = obligation.configuration.space
+        effort = (
+            space.autotune_effort
+            if space is not None
+            else self.session._autotune_effort
+        )
         dep_configs = tuple(
             (
                 self._selections[name][0].component_id,
@@ -2286,11 +2316,11 @@ class PreparationJob:
             for name in obligation.request.dependencies
             if name in self._selections
         )
+        base = (declaration, self.session.device.identity, effort, dep_configs)
         if self.session._scratch_limit is None:
-            return (declaration, dep_configs) if dep_configs else declaration
+            return base
         return (
-            declaration,
-            dep_configs,
+            *base,
             tuple(
                 (FrozenMapping(assignment), self._payload(obligation, config))
                 for assignment, config in obligation.candidates
@@ -2410,7 +2440,11 @@ class PreparationJob:
                 "race": obligation.key,
                 "shard_index": rank_index,
                 "shard_count": rank_count,
-                "rounds": self.session.rounds,
+                "rounds": (
+                    effective_collective_rounds(self.session.rounds)
+                    if obligation.request.collective is not None
+                    else self.session.rounds
+                ),
                 "samples": self.session.samples,
             }
         )
@@ -2648,18 +2682,28 @@ class PreparationJob:
             or not self._benchmarked
         ):
             return False
-        try:
-            import torch
+        stack_grown = False
+        if self._stack_limit is not None:
+            try:
+                from b12x._lib.program_cache import stack_limit_bytes
 
-            free_bytes, total_bytes = torch.cuda.mem_get_info(ordinal)
-        except Exception:
-            return False
-        threshold = min(
-            _LOW_VRAM_RECLAIM_MAX_BYTES,
-            max(_LOW_VRAM_RECLAIM_MIN_BYTES, int(total_bytes) // 20),
-        )
-        if int(free_bytes) >= threshold:
-            return False
+                with self.session._gpu_scope():
+                    stack_grown = stack_limit_bytes() > self._stack_limit
+            except Exception:
+                stack_grown = False
+        if not stack_grown:
+            try:
+                import torch
+
+                free_bytes, total_bytes = torch.cuda.mem_get_info(ordinal)
+            except Exception:
+                return False
+            threshold = min(
+                _LOW_VRAM_RECLAIM_MAX_BYTES,
+                max(_LOW_VRAM_RECLAIM_MIN_BYTES, int(total_bytes) // 20),
+            )
+            if int(free_bytes) >= threshold:
+                return False
         with self._timing.span("low_vram_reclamation"):
             self._reclaim_device_pressure(release_eviction=True)
         return True
@@ -2949,7 +2993,11 @@ class PreparationJob:
             measuring = measure_race_steps(
                 race,
                 device_ordinal=self.session.device.ordinal,
-                rounds=self.session.rounds,
+                rounds=(
+                    effective_collective_rounds(self.session.rounds)
+                    if adaptive_collective_pair or sample_exchange is not None
+                    else self.session.rounds
+                ),
                 compilation_active=lambda: (
                     self.session._pool is not None
                     and self.session._pool.active_compilations
@@ -3656,14 +3704,24 @@ class PreparationJob:
             and not self.session._tuning_cache_synchronized
         ):
             cache = self.session._selection_cache()
-            snapshots = yield TuningCacheRequirement(
+            digest_snapshots = yield TuningCacheRequirement(
                 self.session._tuning_ranks,
                 cache.identity,
-                cache.records,
+                {},
+                digest=cache.snapshot_digest(),
             )
-            if snapshots:
-                cache.reconcile(snapshots)
-                self.session._tuning_cache_synchronized = True
+            if digest_snapshots:
+                if cache.reconcile_if_matching_digests(digest_snapshots):
+                    self.session._tuning_cache_synchronized = True
+                else:
+                    snapshots = yield TuningCacheRequirement(
+                        self.session._tuning_ranks,
+                        cache.identity,
+                        cache.records,
+                    )
+                    if snapshots:
+                        cache.reconcile(snapshots)
+                        self.session._tuning_cache_synchronized = True
         if self.session.state == "FROZEN":
             requests, composites = self._expand()
             groups = _coalesce_requests(requests)

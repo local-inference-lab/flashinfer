@@ -352,6 +352,77 @@ def test_ranks_share_decisions_when_one_part_carries_two_product_labels(
     assert cache.get("shape")["assignment"]["width"] == 2
 
 
+def test_selection_cache_digest_reconcile_and_missing_vs_empty_parity(
+    cache_device, tmp_path
+):
+    identity = cache_identity({"model": "digest"}, 0)
+    missing = SelectionCache(tmp_path / "missing", identity)
+    empty_file = SelectionCache(tmp_path / "empty", identity)
+    empty_file.path.parent.mkdir(parents=True, exist_ok=True)
+    empty_file.path.write_text(
+        json.dumps(
+            {"identity": empty_file.identity, "records": {}},
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+    )
+    empty_reloaded = SelectionCache(tmp_path / "empty", identity)
+
+    missing_digest = missing.snapshot_digest()
+    empty_digest = empty_reloaded.snapshot_digest()
+    assert set(missing_digest) == {"version", "sha256", "record_count"}
+    assert missing_digest == empty_digest
+    assert missing.reconcile_if_matching_digests(
+        (
+            TuningCacheRequirement((0, 1), identity, {}, digest=missing_digest),
+            TuningCacheRequirement((0, 1), identity, {}, digest=empty_digest),
+        )
+    )
+
+    # Identical populated caches reconcile via digest alone (empty records payload).
+    a = SelectionCache(tmp_path / "a", identity)
+    b = SelectionCache(tmp_path / "b", identity)
+    _save_choice(a)
+    _save_choice(b)
+    assert a.snapshot_digest() == b.snapshot_digest()
+    assert a.reconcile_if_matching_digests(
+        (
+            TuningCacheRequirement((0, 1), identity, {}, digest=a.snapshot_digest()),
+            TuningCacheRequirement((0, 1), identity, {}, digest=b.snapshot_digest()),
+        )
+    )
+    assert a.get("shape")["assignment"]["width"] == 2
+
+    # Divergent cache digest falls back cleanly to False.
+    b.save(
+        "other",
+        assignment={"width": 4},
+        config={"width": 4},
+        coverage={"measured_count": 1},
+        programs=(),
+    )
+    assert not a.reconcile_if_matching_digests(
+        (
+            TuningCacheRequirement((0, 1), identity, {}, digest=a.snapshot_digest()),
+            TuningCacheRequirement((0, 1), identity, {}, digest=b.snapshot_digest()),
+        )
+    )
+
+    # Missing digest returns False; mismatched identity raises ValueError.
+    assert not a.reconcile_if_matching_digests(
+        (TuningCacheRequirement((0, 1), identity, {}, digest=None),)
+    )
+    bad_identity = {**identity, "sm_count": identity["sm_count"] + 1}
+    with pytest.raises(ValueError, match="identities differ"):
+        a.reconcile_if_matching_digests(
+            (
+                TuningCacheRequirement(
+                    (0, 1), bad_identity, {}, digest=a.snapshot_digest()
+                ),
+            )
+        )
+
+
 def test_changed_losing_candidate_retunes_and_reuses_unchanged_programs(
     cache_device, tmp_path, monkeypatch
 ):

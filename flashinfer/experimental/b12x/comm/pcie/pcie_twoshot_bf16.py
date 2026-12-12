@@ -422,6 +422,21 @@ class PCIeTwoShotBF16:
             for flag in _broadcast_gather_object(bool(local_needs_close), group)
         )
 
+    def lazy_storage_key(self) -> str | None:
+        """Return a cross-rank key for lazy IPC storage, or ``None`` if eager."""
+        if not self._lazy:
+            return None
+        return f"pcie_twoshot_bf16:{self.world_size}:{self.max_rows}:{self.row_elems}"
+
+    def can_release_storage(self) -> bool:
+        """True when lazy IPC storage is currently allocated and safe to release."""
+        return (
+            self._lazy
+            and not self._closed
+            and bool(self._allocated)
+            and self._capture_context_depth == 0
+        )
+
     def release_storage(self) -> None:
         """Collectively release lazy IPC storage while keeping the runtime reusable.
 

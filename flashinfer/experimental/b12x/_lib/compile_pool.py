@@ -600,25 +600,30 @@ class CompilePool:
         self._errors: list[BaseException] = []
         self._pids = set()
         self._cute_count = self._triton_count = self._requested_jobs = self._jobs = 0
+        self._peak_parallel_cute_compilations = 0
         context = multiprocessing.get_context("spawn")
         self._activity = context.Array("q", (0, 0))
         initializers = worker_initializers()
-        with _offline_compiler_spawn_environment():
-            self._pool: Pool | None = context.Pool(
-                processes=workers,
-                initializer=_initialize_worker,
-                initargs=(
-                    device_ordinal,
-                    compute_capability,
-                    device_uuid,
-                    product_name,
-                    sm_count,
-                    max_shared_memory_per_block,
-                    max_shared_memory_per_multiprocessor,
-                    self._activity,
-                    initializers,
-                ),
-            )
+        try:
+            with _offline_compiler_spawn_environment():
+                self._pool: Pool | None = context.Pool(
+                    processes=workers,
+                    initializer=_initialize_worker,
+                    initargs=(
+                        device_ordinal,
+                        compute_capability,
+                        device_uuid,
+                        product_name,
+                        sm_count,
+                        max_shared_memory_per_block,
+                        max_shared_memory_per_multiprocessor,
+                        self._activity,
+                        initializers,
+                    ),
+                )
+        except BaseException:
+            self._activity = None
+            raise
         self._workers = tuple(self._pool._pool)
 
     def _finish(self, result):
@@ -854,8 +859,11 @@ class CompilePool:
 
     @property
     def active_compilations(self):
-        with self._activity.get_lock():
-            return int(self._activity[0])
+        activity = self._activity
+        if activity is None:
+            return 0
+        with activity.get_lock():
+            return int(activity[0])
 
     @property
     def programs(self):
@@ -863,6 +871,12 @@ class CompilePool:
 
     def summary(self):
         with self._condition:
+            activity = self._activity
+            peak = (
+                self._peak_parallel_cute_compilations
+                if activity is None
+                else int(activity[1])
+            )
             return CompilationSummary(
                 jobs=self._jobs,
                 requested_jobs=self._requested_jobs,
@@ -871,7 +885,7 @@ class CompilePool:
                 workers_used=len(self._pids),
                 cute_compilations=self._cute_count,
                 triton_compilations=self._triton_count,
-                peak_parallel_cute_compilations=int(self._activity[1]),
+                peak_parallel_cute_compilations=peak,
                 elapsed_seconds=time.monotonic() - self._started,
             )
 
@@ -880,8 +894,18 @@ class CompilePool:
         self.wait(required, deadline=deadline)
         return self.summary()
 
+    def _release_activity(self):
+        activity, self._activity = self._activity, None
+        if activity is not None:
+            try:
+                self._peak_parallel_cute_compilations = int(activity[1])
+            except Exception:
+                pass
+        self._workers = ()
+
     def close(self, *, terminate=False):
         if self._pool is None:
+            self._release_activity()
             return
         try:
             if not terminate:
@@ -889,12 +913,20 @@ class CompilePool:
                     self.wait_for_progress()
         except BaseException:
             pool, self._pool = self._pool, None
-            pool.terminate()
-            pool.join()
+            try:
+                pool.terminate()
+                pool.join()
+            finally:
+                del pool
+                self._release_activity()
             raise
         pool, self._pool = self._pool, None
-        pool.terminate() if terminate else pool.close()
-        pool.join()
+        try:
+            pool.terminate() if terminate else pool.close()
+            pool.join()
+        finally:
+            del pool
+            self._release_activity()
 
     def __enter__(self):
         return self

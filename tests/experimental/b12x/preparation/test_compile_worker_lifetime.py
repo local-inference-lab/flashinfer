@@ -85,3 +85,147 @@ def test_repeated_worker_jobs_release_unretained_programs_and_preserve_artifacts
         assert not torch.cuda.is_initialized()
         """
     )
+
+
+def test_compile_pool_releases_activity_on_init_failure_and_close(monkeypatch):
+    import gc
+    import multiprocessing
+    from types import SimpleNamespace
+    import weakref
+    import pytest
+
+    from b12x._lib import compile_pool
+
+    class _FakeLock:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    class _FakeArray:
+        def __init__(self, initial):
+            self._data = list(initial)
+            self._lock = _FakeLock()
+
+        def get_lock(self):
+            return self._lock
+
+        def __getitem__(self, index):
+            return self._data[index]
+
+    class _FakePool:
+        def __init__(self):
+            self._pool = [
+                SimpleNamespace(exitcode=None),
+                SimpleNamespace(exitcode=None),
+            ]
+            self.closed = False
+            self.terminated = False
+            self.joined = False
+
+        def close(self):
+            self.closed = True
+
+        def terminate(self):
+            self.terminated = True
+
+        def join(self):
+            self.joined = True
+
+    activity_refs = []
+
+    class _FailingContext:
+        def Array(self, typecode, initializer):
+            arr = _FakeArray(initializer)
+            activity_refs.append(weakref.ref(arr))
+            return arr
+
+        def Pool(self, **kwargs):
+            raise RuntimeError("spawn failed")
+
+    monkeypatch.setattr(
+        multiprocessing, "get_context", lambda method: _FailingContext()
+    )
+    with pytest.raises(RuntimeError, match="spawn failed"):
+        compile_pool.CompilePool(
+            workers=1,
+            device_ordinal=0,
+            compute_capability=(12, 0),
+            device_uuid="gpu-0",
+            product_name="Blackwell",
+            sm_count=170,
+            max_shared_memory_per_block=99 << 10,
+            max_shared_memory_per_multiprocessor=100 << 10,
+        )
+    gc.collect()
+    assert len(activity_refs) == 1
+    assert activity_refs[0]() is None
+
+    fake_pool = _FakePool()
+    fake_activity = _FakeArray((2, 5))
+
+    class _OkContext:
+        def Array(self, typecode, initializer):
+            return fake_activity
+
+        def Pool(self, **kwargs):
+            return fake_pool
+
+    monkeypatch.setattr(multiprocessing, "get_context", lambda method: _OkContext())
+    pool = compile_pool.CompilePool(
+        workers=2,
+        device_ordinal=0,
+        compute_capability=(12, 0),
+        device_uuid="gpu-0",
+        product_name="Blackwell",
+        sm_count=170,
+        max_shared_memory_per_block=99 << 10,
+        max_shared_memory_per_multiprocessor=100 << 10,
+    )
+    assert pool.active_compilations == 2
+    assert pool.summary().peak_parallel_cute_compilations == 5
+
+    pool.close()
+    assert fake_pool.closed and fake_pool.joined
+    assert pool._activity is None
+    assert pool._workers == ()
+    assert pool.active_compilations == 0
+    assert pool.summary().peak_parallel_cute_compilations == 5
+    # Second close is a safe no-op.
+    pool.close()
+
+    # Exception during wait_for_progress still terminates pool and clears _activity.
+    fake_pool2 = _FakePool()
+    fake_activity2 = _FakeArray((1, 3))
+
+    class _OkContext2:
+        def Array(self, typecode, initializer):
+            return fake_activity2
+
+        def Pool(self, **kwargs):
+            return fake_pool2
+
+    monkeypatch.setattr(multiprocessing, "get_context", lambda method: _OkContext2())
+    pool2 = compile_pool.CompilePool(
+        workers=2,
+        device_ordinal=0,
+        compute_capability=(12, 0),
+        device_uuid="gpu-0",
+        product_name="Blackwell",
+        sm_count=170,
+        max_shared_memory_per_block=99 << 10,
+        max_shared_memory_per_multiprocessor=100 << 10,
+    )
+    pool2._inflight = 1
+    monkeypatch.setattr(
+        pool2,
+        "wait_for_progress",
+        lambda: (_ for _ in ()).throw(RuntimeError("worker crashed")),
+    )
+    with pytest.raises(RuntimeError, match="worker crashed"):
+        pool2.close()
+    assert fake_pool2.terminated and fake_pool2.joined
+    assert pool2._activity is None
+    assert pool2._workers == ()
+    assert pool2.summary().peak_parallel_cute_compilations == 3

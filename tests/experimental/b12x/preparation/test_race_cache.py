@@ -108,3 +108,54 @@ def test_ledger_records_append_in_order_and_filter_by_key(tmp_path):
         assert len(cache.ledger_records()) == 3
     finally:
         cache.close()
+
+
+def test_race_cache_schema_ready_fast_path_recreates_index_and_keeps_synchronous_full(
+    tmp_path, monkeypatch
+):
+    import sqlite3
+    from b12x.preparation import _race_cache
+
+    path = tmp_path / "progress.sqlite3"
+    cache = RaceCache(path)
+    try:
+        assert (
+            cache.connection.execute("PRAGMA journal_mode").fetchone()[0].lower()
+            == "wal"
+        )
+        # SQLite synchronous=FULL corresponds to integer 2.
+        assert cache.connection.execute("PRAGMA synchronous").fetchone()[0] == 2
+    finally:
+        cache.close()
+
+    # Warm open skips FileLock when WAL + required tables + ledger_v1_key exist.
+    monkeypatch.setattr(
+        _race_cache,
+        "FileLock",
+        lambda *args, **kwargs: pytest.fail("warm RaceCache open acquired FileLock"),
+    )
+    warm = RaceCache(path)
+    try:
+        assert warm.connection.execute("PRAGMA synchronous").fetchone()[0] == 2
+    finally:
+        warm.close()
+
+    # Dropping ledger_v1_key causes _schema_ready() to return False and recreate it.
+    monkeypatch.undo()
+    conn = sqlite3.connect(path)
+    try:
+        conn.execute("DROP INDEX ledger_v1_key")
+        conn.commit()
+    finally:
+        conn.close()
+
+    reopened = RaceCache(path)
+    try:
+        index_row = reopened.connection.execute(
+            "SELECT name FROM sqlite_master WHERE type='index' "
+            "AND name = 'ledger_v1_key'"
+        ).fetchone()
+        assert index_row is not None
+        assert reopened.connection.execute("PRAGMA synchronous").fetchone()[0] == 2
+    finally:
+        reopened.close()
