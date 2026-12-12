@@ -1206,3 +1206,125 @@ def test_gated_raw_routes_disables_w4a8_materialized_and_relu2_boundary():
         planned_tile_m=16,
         raw_routes=True,
     )
+
+
+def test_w4a8_relu2_materialized_resolver_deterministic_and_n192_continuity(monkeypatch):
+    from b12x.moe.fused_moe import _impl
+
+    # (a) output_layout="routes" + deterministic_output=True agrees across planning & launch
+    # and does not allocate full FP32 route_output when materialized phase 2 writes directly.
+    assert _impl._resolve_w4a8_materialized(
+        quant_mode="w4a8_mx",
+        activation="relu2",
+        num_tokens=16,
+        routed_rows=128,
+        num_experts=32,
+        k=512,
+        n=512,
+        w4a8_repacked=True,
+        share_input_across_experts=True,
+        deterministic_output=True,
+        planned_tile_m=128,
+        raw_routes=True,
+    )
+    ws_plan = _impl._plan_core_workspace(
+        implementation="dynamic",
+        quant_mode="w4a8_mx",
+        state_E=32,
+        weight_E=32,
+        k=512,
+        n=512,
+        num_topk=8,
+        device=torch.device("cpu"),
+        dtype=torch.bfloat16,
+        routed_rows=128,
+        max_rows=128,
+        activation="relu2",
+        deterministic_output=True,
+        raw_routes=True,
+        dynamic_tile_m=128,
+    )
+    route_spec = next(spec for spec in ws_plan.tensor_specs if spec.name == "route_output")
+    assert route_spec.shape == (1, 512)
+
+    # (b) n=192 (n % 128 != 0) under B12X_DYNAMIC_W4A8_SHARE_INPUT=1 agrees between logical
+    # n=192 (planner/launch) and padded kernel_n=256 (_launch_dynamic_flat/_get_dynamic_kernel).
+    monkeypatch.setenv("B12X_DYNAMIC_W4A8_SHARE_INPUT", "1")
+    logical_mat = _impl._resolve_w4a8_materialized(
+        quant_mode="w4a8_mx",
+        activation="relu2",
+        num_tokens=16,
+        routed_rows=128,
+        num_experts=32,
+        k=512,
+        n=192,
+        w4a8_repacked=True,
+        w4a8_n64_repacked=False,
+        share_input_across_experts=None,
+        deterministic_output=False,
+        planned_tile_m=128,
+        raw_routes=True,
+    )
+    padded_mat = _impl._resolve_w4a8_materialized(
+        quant_mode="w4a8_mx",
+        activation="relu2",
+        num_tokens=16,
+        routed_rows=128,
+        num_experts=32,
+        k=512,
+        n=256,
+        w4a8_repacked=True,
+        w4a8_n64_repacked=False,
+        share_input_across_experts=True,
+        deterministic_output=False,
+        planned_tile_m=128,
+        raw_routes=True,
+    )
+    assert logical_mat is True and padded_mat is True
+    ws_n192 = _impl._plan_core_workspace(
+        implementation="dynamic",
+        quant_mode="w4a8_mx",
+        state_E=32,
+        weight_E=32,
+        k=512,
+        n=192,
+        num_topk=8,
+        device=torch.device("cpu"),
+        dtype=torch.bfloat16,
+        routed_rows=128,
+        max_rows=128,
+        activation="relu2",
+        deterministic_output=False,
+        raw_routes=True,
+        dynamic_tile_m=128,
+    )
+    route_spec_192 = next(spec for spec in ws_n192.tensor_specs if spec.name == "route_output")
+    assert route_spec_192.shape == (1, 512)
+
+    # (c) Continuous decode/dense coverage across routed_rows 1..256 for top_k=4 and top_k=8
+    # (no gap at 121..127).
+    for top_k in (4, 8):
+        for routed_rows in range(top_k, 257, top_k):
+            tile_m = _impl._select_dynamic_tile_mn(
+                routed_rows, 512, "w4a8_mx", num_experts=256, activation="relu2", compute_capability=(12, 0)
+            )[0]
+            decode = _impl._w4a8_dynamic_decode_candidate(
+                quant_mode="w4a8_mx",
+                activation="relu2",
+                routed_rows=routed_rows,
+                num_experts=256,
+                n=512,
+                deterministic_output=False,
+                planned_tile_m=tile_m,
+            )
+            dense = _impl._w4a8_dynamic_dense_candidate(
+                quant_mode="w4a8_mx",
+                activation="relu2",
+                routed_rows=routed_rows,
+                num_experts=256,
+                k=8192,
+                n=512,
+                deterministic_output=False,
+                planned_tile_m=tile_m,
+            )
+            assert decode or dense, f"selection gap at top_k={top_k}, routed_rows={routed_rows}, tile_m={tile_m}"

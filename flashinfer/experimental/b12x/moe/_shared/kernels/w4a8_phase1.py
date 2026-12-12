@@ -295,6 +295,10 @@ class W4A8MaterializedPhase1Kernel:
             )
         self.is_situ = activation == SITU
         self.w4a8_trellis = trellis_bits is not None
+        if self.is_relu2 and (self.n64_repacked or self.w4a8_trellis):
+            raise ValueError(
+                "materialized W4A8 phase 1 relu2 does not support n64_repacked or w4a8_trellis"
+            )
         self.trellis_bits = 0 if rate is None else rate.symbol_bits
         if trellis_intermediate_hadamard and not self.w4a8_trellis:
             raise ValueError("trellis_intermediate_hadamard requires trellis_bits")
@@ -436,6 +440,7 @@ class W4A8MaterializedPhase1Kernel:
                 and self.csf_inline
                 and not self.w4a8_trellis
                 and not self.is_situ
+                and not self.is_relu2
             )
         self.kernel(
             cute.recast_tensor(packed_a_storage, cutlass.Uint32),
@@ -1102,6 +1107,7 @@ class W4A8MaterializedPhase1Kernel:
                 and self.n64_repacked
                 and not self.w4a8_trellis
                 and not self.is_situ
+                and not self.is_relu2
             )
         lane = tid & Int32(31)
         q = lane >> Int32(2)
