@@ -23,10 +23,18 @@ import json, os
 from b12x._lib import runtime_patches as rp
 rp.apply_cutlass_runtime_patches()
 rp.apply_cutlass_runtime_patches()  # second call must be a guarded no-op
+has_restricted_unpickler = False
+try:
+    from cutlass.cute.export import export as cute_export
+    has_restricted_unpickler = hasattr(cute_export, "_RestrictedSignatureUnpickler")
+except Exception:
+    pass
 print(json.dumps({{
     "warning_patched": rp._WARNING_PATCHED,
     "frameinfo_patched": rp._DIRECT_FRAMEINFO_PATCHED,
     "executor_lifetime_patched": rp._EXECUTOR_LIFETIME_PATCHED,
+    "aot_signature_union_patched": rp._AOT_SIGNATURE_UNION_PATCHED,
+    "has_restricted_unpickler": has_restricted_unpickler,
 }}))
 """
 
@@ -49,6 +57,7 @@ def test_patches_apply_by_default():
     assert data["warning_patched"] is True
     assert data["frameinfo_patched"] is True
     assert data["executor_lifetime_patched"] is True
+    assert data["aot_signature_union_patched"] is data["has_restricted_unpickler"]
 
 
 def test_kill_switch_disables_all_patches():
@@ -56,6 +65,7 @@ def test_kill_switch_disables_all_patches():
     assert data["warning_patched"] is False
     assert data["frameinfo_patched"] is False
     assert data["executor_lifetime_patched"] is False
+    assert data["aot_signature_union_patched"] is False
 
 
 @pytest.fixture
@@ -132,3 +142,95 @@ def test_retained_program_owns_executor_until_final_release(no_cyclic_gc, profil
     assert calls == [[321]]
     second.owners.clear()
     assert program_ref() is None and executor_ref() is None and module_ref() is None
+
+
+def test_aot_signature_union_patch_with_real_restricted_unpickler():
+    import functools
+    import inspect
+    import io
+    import operator
+    import os
+    import pickle
+
+    from cutlass import cute
+    from cutlass.cute.export import export as cute_export
+    from b12x._lib.runtime_patches import apply_cutlass_runtime_patches
+
+    unpickler_cls = getattr(cute_export, "_RestrictedSignatureUnpickler", None)
+    if unpickler_cls is None:
+        pytest.skip("_RestrictedSignatureUnpickler requires CUTLASS DSL >= 4.9.0")
+
+    class _ReducePayload:
+        def __init__(self, func, args):
+            self._func = func
+            self._args = args
+
+        def __reduce__(self):
+            return (self._func, self._args)
+
+    apply_cutlass_runtime_patches()
+
+    tensor_opt = cute.Tensor | None
+    ptr_opt = cute.Pointer | None
+    sig = inspect.Signature(
+        parameters=[
+            inspect.Parameter(
+                "x",
+                inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                annotation=cute.Tensor,
+            ),
+            inspect.Parameter(
+                "opt_tensor",
+                inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                default=None,
+                annotation=tensor_opt,
+            ),
+            inspect.Parameter(
+                "opt_ptr",
+                inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                default=None,
+                annotation=ptr_opt,
+            ),
+        ],
+        return_annotation=None,
+    )
+    if sys.version_info < (3, 14):
+        payload = pickle.dumps(sig)
+    else:
+        payload = pickle.dumps(
+            inspect.Signature(
+                parameters=[
+                    inspect.Parameter(
+                        "opt_tensor",
+                        inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                        default=None,
+                        annotation=_ReducePayload(
+                            functools.reduce,
+                            (operator.or_, (cute.Tensor, type(None))),
+                        ),
+                    ),
+                    inspect.Parameter(
+                        "opt_ptr",
+                        inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                        default=None,
+                        annotation=_ReducePayload(
+                            functools.reduce,
+                            (operator.or_, (cute.Pointer, type(None))),
+                        ),
+                    ),
+                ],
+                return_annotation=None,
+            )
+        )
+
+    loaded = unpickler_cls(io.BytesIO(payload)).load()
+    assert loaded.parameters["opt_tensor"].annotation == tensor_opt
+    assert loaded.parameters["opt_ptr"].annotation == ptr_opt
+
+    for forbidden_payload in (
+        pickle.dumps(_ReducePayload(os.system, ("true",))),
+        pickle.dumps(_ReducePayload(operator.or_, (1, 2))),
+        pickle.dumps(_ReducePayload(operator.or_, (cute.Tensor, type(None)))),
+    ):
+        with pytest.raises(pickle.UnpicklingError):
+            unpickler_cls(io.BytesIO(forbidden_payload)).load()
