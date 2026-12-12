@@ -2468,6 +2468,27 @@ class PreparationJob:
                 available.add(program)
         return True
 
+    def _active_own_programs(self, obligation, config, *, request=None):
+        payload = self._payload(obligation, config)
+        expected = obligation.programs[payload]
+        plan = (obligation.request if request is None else request).plan
+        active_jobs_fn = plan._active_compile_jobs
+        if active_jobs_fn is None:
+            return expected
+        compiled = obligation.compiled.get(payload)
+        if compiled is None:
+            return expected
+        by_job = {
+            pickle.dumps(item.job, protocol=5): item.programs for item in compiled
+        }
+        active = set()
+        for job in active_jobs_fn(config, self.session.device):
+            programs = by_job.get(pickle.dumps(job, protocol=5))
+            if programs is None:
+                return expected
+            active.update(programs)
+        return frozenset(active)
+
     def _describe_programs(self, obligation, config):
         plan = obligation.request.plan
         payload = self._payload(obligation, config)
@@ -2800,8 +2821,9 @@ class PreparationJob:
     ):
         request = obligation.request if request is None else request
         plan = request.plan
-        expected = obligation.programs[self._payload(obligation, selection.config)]
-        expected = expected | frozenset(
+        expected = self._active_own_programs(
+            obligation, selection.config, request=request
+        ) | frozenset(
             program
             for name in request.dependencies
             for program in self._dependency_programs[name]
@@ -3518,7 +3540,12 @@ class PreparationJob:
                                 self._all_programs.update(expected)
                             expected = frozenset(expected)
                         else:
-                            expected = programs | dependencies
+                            expected = (
+                                self._active_own_programs(
+                                    obligation, selection.config, request=item
+                                )
+                                | dependencies
+                            )
                             state, call, guard, retained = self._call(
                                 obligation,
                                 selection,

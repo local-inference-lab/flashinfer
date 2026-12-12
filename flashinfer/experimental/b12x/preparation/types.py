@@ -628,6 +628,9 @@ class Plan(_PreparedSlot, Generic[ConfigT]):
     _device: object | None = None
     shared: bool = False
     _benchmark_call: Callable[[object], PreparedCall] | None = None
+    _active_compile_jobs: (
+        Callable[[ConfigT, DetectedDevice], tuple[CompileJob, ...]] | None
+    ) = None
     _prepared: _Prepared | None = field(
         default=None, init=False, repr=False, compare=False
     )

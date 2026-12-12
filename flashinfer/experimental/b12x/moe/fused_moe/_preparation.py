@@ -2581,7 +2581,9 @@ def plan(
                 query, config, experts.plan._impl, torch.device("cuda", device.ordinal)
             )
 
-        def packed_expansion_arguments(config, device, scale_config=None):
+        def packed_expansion_arguments(
+            config, device, scale_config=None, *, scratch=None
+        ):
             if (
                 lsc is None
                 or config.w4a16_route_mode != "packed"
@@ -2604,9 +2606,10 @@ def plan(
                     return None
                 first, second = decoder.first, decoder.second
                 direct_routes = decoder.direct_routes
-            scratch = plan_tp_moe_scratch(
-                caps_for(config, device), prewarm_launches=False
-            )
+            if scratch is None:
+                scratch = plan_tp_moe_scratch(
+                    caps_for(config, device), prewarm_launches=False
+                )
             if scratch.launch_plan.implementation != "w4a16" or scratch.full_rotation:
                 return None
             from b12x.moe._shared.kernels.w4a16.host import (
@@ -2643,12 +2646,17 @@ def plan(
                 (routes, block_m, max(slots, 1), max(blocks, 1)),
             )
 
-        def compile_jobs(config, device):
+        def _compile_jobs_for(config, device, *, use_prepared_expansion: bool):
             route_query = _route_query_from_moe(query, routing)
             caps = caps_for(config, device)
-            launch_plan = plan_tp_moe_scratch(caps, prewarm_launches=False).launch_plan
-            if expansion is None:
-                packed_expansions = (packed_expansion_arguments(config, device),)
+            scratch = plan_tp_moe_scratch(caps, prewarm_launches=False)
+            launch_plan = scratch.launch_plan
+            if expansion is None or (
+                use_prepared_expansion and expansion.prepared is not None
+            ):
+                packed_expansions = (
+                    packed_expansion_arguments(config, device, scratch=scratch),
+                )
             else:
                 scale_configs = (
                     (expansion.override,)
@@ -2662,7 +2670,9 @@ def plan(
                 )
                 packed_expansions = tuple(
                     dict.fromkeys(
-                        packed_expansion_arguments(config, device, scale_config)
+                        packed_expansion_arguments(
+                            config, device, scale_config, scratch=scratch
+                        )
                         for scale_config in scale_configs
                     )
                 )
@@ -2709,6 +2719,12 @@ def plan(
                     for payload in _dynamic_route_plan_payloads(launch_plan, caps)
                 ),
             )
+
+        def compile_jobs(config, device):
+            return _compile_jobs_for(config, device, use_prepared_expansion=False)
+
+        def active_compile_jobs(config, device):
+            return _compile_jobs_for(config, device, use_prepared_expansion=True)
 
         def memory(config, device):
             return _scratch_memory(caps_for(config, device))
@@ -2822,6 +2838,7 @@ def plan(
             invocation=declaration_invocation,
             override=override,
             _compile_jobs=compile_jobs,
+            _active_compile_jobs=active_compile_jobs if expansion is not None else None,
             _memory_requirements=memory,
             _materialize=materialize,
             _device=experts.device,
