@@ -1903,6 +1903,21 @@ class _FusedMoeState:
         default_factory=list, repr=False, compare=False, hash=False
     )
 
+    @property
+    def __b12x_dependencies__(self):
+        return (
+            self.launchers,
+            self.route_launcher,
+            *(
+                ()
+                if self.w4a16_launches is None
+                else self.w4a16_launches.carriers()
+            ),
+            self.compact_launches,
+            self.nvfp4_decode_tc_launches,
+            self.trellismx_smallm_plan,
+        )
+
     def _precision_choice(self, requested):
         if self.a4_prefill is None:
             return requested
