@@ -920,30 +920,6 @@ def _cp_async_load_128b_pred(
 
 
 @dsl_user_op
-def _cp_async_load_128b_zfill(
-    smem_addr: Int32,
-    gmem_addr: Int64,
-    src_bytes: Int32,
-    *,
-    loc=None,
-    ip=None,
-):
-    llvm.inline_asm(
-        None,
-        [
-            Int32(smem_addr).ir_value(loc=loc, ip=ip),
-            Int64(gmem_addr).ir_value(loc=loc, ip=ip),
-            Int32(src_bytes).ir_value(loc=loc, ip=ip),
-        ],
-        "cp.async.cg.shared.global.L2::128B [$0], [$1], 16, $2;",
-        "r,l,r",
-        has_side_effects=True,
-        is_align_stack=False,
-        asm_dialect=llvm.AsmDialect.AD_ATT,
-    )
-
-
-@dsl_user_op
 def _exp2_approx_ftz_f32(a: Float32, *, loc=None, ip=None) -> Float32:
     return Float32(
         llvm.inline_asm(
@@ -989,7 +965,10 @@ def _apply_attention_sink_after_lse_scale(
         if sink_owner:
             old_m = m_frag[mma_q, row_slot]
             sink_m = Float32(mAttentionSinkBias[q_head_idx] * attention_ops.LOG2_E)
-            # Infinite sinks zero the final output without entering softmax arithmetic.
+            # +inf sink contract with epilogue & PagedPersistentMergeKernel._state_merge:
+            # an infinite sink dominates all KV weights (output = 0, row_lse = +inf);
+            # keep softmax accumulation finite here so exp2(sink_m - new_m) never forms
+            # (+inf) - (+inf) = NaN, then let the epilogue emit output = 0 / lse = +inf.
             sink_m = cutlass.select_(sink_m == Float32.inf, -Float32.inf, sink_m)
             new_m = _max_nan_f32(old_m, sink_m)
             old_scale = (
@@ -3820,6 +3799,14 @@ class PagedForwardKernel:
         page_size,
         cache_pages,
     ):
+        # Dense walks already bound tile_token_base < chunk_end <= cache_len, so
+        # tile_token_base // page_size < cache_pages holds unconditionally.
+        # Under msa_block_sparse, unsorted mQ2KIndices can place -1 slots or a
+        # partial final 128-token block (whose second 64-token subpage does not
+        # exist in mPageTable) as an interior hole before later valid blocks in
+        # the lockstep TMA mbarrier pipeline; clamp those masked slots to page 0
+        # so the producer stays in-bounds while the consumer masks all keys >=
+        # cache_len.
         if const_expr(self.msa_block_sparse):
             block_j = tile_token_base // Int32(self.MSA_BLOCK_TOKENS)
             if const_expr(self.entries_per_block == 1):

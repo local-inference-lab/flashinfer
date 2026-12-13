@@ -9,18 +9,29 @@ Verifies that reclaimed KV cache pages containing arbitrary non-finite bit patte
 data + E4M3 ``-NaN`` scale) outside the valid token range never leak NaNs or trigger
 out-of-bounds page-table / index reads across:
 
-1. ``dsa_indexer.paged._gather_shared_paged_supertile_kernel`` tail-slot bound
-   against ``max_seqlen``.
-2. ``_shared.mla.prefill_mg.s2_qk_rope_regs_mg_glm`` bounded index/RoPE gather
-   past ``topk_length`` and physical record 0 isolation.
+1. ``dsa_indexer.paged._gather_shared_paged_supertile_kernel`` source-bounded
+   CTA/lane guard against ``max_seqlen`` and ``page_table_width * page_size``
+   (tail slots past ``bound`` are never visited or zero-filled).
+2. ``_shared.mla.prefill_mg.s2_qk_rope_regs_mg_glm`` warp-uniform
+   ``valid_count`` bound past ``topk_length`` and record-0 clamping on negative
+   indices (matching ``_dsv4_rope_base_off``).
 3. ``paged.forward_paged`` + ``paged.merge`` ``regular_decode_graph`` split-KV
    merge with infinite attention sinks (``+inf`` / ``-inf``) and ``0xFF`` KV tails.
 4. ``paged.forward_paged`` MSA block-sparse ``page_size=64`` with unsorted
    ``q2k_indices`` placing a partial final block before ``last_j``.
-5. ``paged.forward_extend_generic`` windowed extend with unaligned window start
-   and ``0xFF`` KV bytes outside ``[window_start, cache_seqlens)``.
+5. ``paged.forward_extend_generic`` windowed extend with unaligned window start,
+   tight ``page_table``, and ``0xFF`` KV bytes outside ``[window_start, cache_seqlens)``.
 6. Newer SM120 KV readers (``paged_decode`` NVFP4 with private tails,
    ``paged_nvfp4`` prefill, and native ``H24`` MLA prefill) with ``0xFF`` tails.
+
+Standing memory-safety verification:
+  Because bit-equality between ``0x00`` and ``0xFF`` tails only verifies value
+  masking, freedom from out-of-bounds ``mPageTable`` / ``real_page_table`` /
+  ``topk_indices`` reads on the tight-allocation cases MUST be verified locally
+  under ``PYTORCH_NO_CUDA_MEMORY_CACHING=1 compute-sanitizer --tool memcheck``::
+
+      PYTORCH_NO_CUDA_MEMORY_CACHING=1 compute-sanitizer --tool memcheck \\
+          pytest -q tests/experimental/b12x/attention/test_kv_read_masking_0xff.py
 """
 
 from __future__ import annotations
@@ -52,6 +63,7 @@ from b12x.attention.dsa_indexer.paged import (
     PAGED_INDEX_PAGE_SIZE,
     _PAGED_INDEX_CACHE_DATA_BYTES,
     _prepare_shared_paged_supertile,
+    index_topk_fp8,
 )
 from b12x.attention.dsa_indexer.scratch import (
     B12XIndexerPagedScratchCaps,
@@ -65,14 +77,60 @@ requires_sm120 = pytest.mark.skipif(
 )
 
 
+def test_dsa_indexer_shared_paged_supertile_shrinks_host_grid_to_page_table_extent() -> (
+    None
+):
+    """Host grid must shrink to max(chunk_tokens, q_rows) instead of supertile_tokens."""
+    captured_grids: list[tuple[int, int, int]] = []
+
+    class _RecordingLauncher:
+        def __getitem__(self, grid):
+            def _call(*_args):
+                captured_grids.append(grid)
+
+            return _call
+
+    class _StubScratch:
+        def get_indexer_gather_outputs(self, *, row_count: int):
+            return (
+                torch.empty((row_count, 128), dtype=torch.uint8),
+                torch.empty((row_count, 4), dtype=torch.uint8),
+            )
+
+        def get_indexer_contiguous_lengths(self, *, row_count: int):
+            return torch.empty((row_count,), dtype=torch.int32)
+
+        def get_paged_indexer_runtime_lengths(self, *, row_count: int):
+            return torch.empty((row_count,), dtype=torch.int32)
+
+    cache = torch.empty((4, 64 * 132), dtype=torch.uint8)
+    page_table = torch.zeros((8, 2), dtype=torch.int32)
+    seqlens = torch.full((8,), 128, dtype=torch.int32)
+    _prepare_shared_paged_supertile(
+        index_k_cache=cache,
+        real_page_table=page_table,
+        seqlens_per_query=seqlens,
+        max_seqlen=None,
+        scratch=_StubScratch(),
+        q_rows=8,
+        page_table_width=2,  # 128 tokens -> 1 CTA, not 512/128 = 4 CTAs
+        page_begin=0,
+        supertile_tokens=512,
+        launcher=_RecordingLauncher(),
+    )
+    assert captured_grids == [(1, 1, 1)]
+
+
 @requires_sm120
 @torch.inference_mode()
 def test_dsa_indexer_shared_paged_supertile_masks_0xff_tail_past_bound() -> None:
-    """Shared paged supertile gather must zero tail slots >= max_seqlen in last page."""
+    """Shared paged supertile gather must skip tail slots >= max_seqlen without zero-filling."""
     device = torch.device("cuda")
     page_size = PAGED_INDEX_PAGE_SIZE  # 64
     q_rows = 1024
     seqlen = 135  # 2 full pages + 7 valid tokens in page 2; slots [7..63] are tail
+    table_w = math.ceil(seqlen / page_size)  # tight page table: 3 pages
+    assert table_w == 3
     num_pages = 8
     page_stride = _PAGED_INDEX_CACHE_DATA_BYTES + page_size * 4
     cache = torch.zeros((num_pages, page_stride), dtype=torch.uint8, device=device)
@@ -89,9 +147,10 @@ def test_dsa_indexer_shared_paged_supertile_masks_0xff_tail_past_bound() -> None
         cache[p, :_PAGED_INDEX_CACHE_DATA_BYTES] = valid_fp8.reshape(-1)
         cache[p, _PAGED_INDEX_CACHE_DATA_BYTES:] = valid_scale.reshape(-1)
 
-    real_page_table = torch.tensor(
-        [[0, 1, 2, -1]], dtype=torch.int32, device=device
-    ).expand(q_rows, 4)
+    # Tight 1x3 shared page table (stride 0 across rows) to verify under memcheck
+    # that tail lanes past page_table_width=3 / seqlen=135 never read OOB.
+    base_table = torch.tensor([[0, 1, 2]], dtype=torch.int32, device=device)
+    real_page_table = base_table.expand(q_rows, table_w)
     seqlens = torch.full((q_rows,), seqlen, dtype=torch.int32, device=device)
     max_seqlen = torch.tensor([seqlen], dtype=torch.int32, device=device)
     q_fp8 = torch.full(
@@ -103,42 +162,64 @@ def test_dsa_indexer_shared_paged_supertile_masks_0xff_tail_past_bound() -> None
         device=device,
         num_q_heads=32,
         max_q_rows=q_rows,
-        max_page_table_width=4,
+        max_page_table_width=table_w,
         topk=512,
         paged_tile_logits_k_rows=512,
         mode="prefill",
         shared_page_table=True,
-        route="auto",
+        route="packed_contiguous",
     )
     plan = plan_indexer_paged_scratch(caps)
     bufs = [
         torch.empty(s.shape, dtype=s.dtype, device=device) for s in plan.scratch_specs()
     ]
     binding = plan.bind(
-        scratch=bufs, real_page_table=real_page_table, cache_seqlens_int32=seqlens
+        scratch=bufs,
+        real_page_table=real_page_table,
+        cache_seqlens_int32=seqlens,
+        active_width=max_seqlen,
     )
 
     tail_start = seqlen % page_size
+    sentinel_byte = 0xA5
 
     def _run_with_tail_byte(
         byte_val: int,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         cache[2, tail_start * 128 : _PAGED_INDEX_CACHE_DATA_BYTES] = byte_val
         cache[2, _PAGED_INDEX_CACHE_DATA_BYTES + tail_start * 4 :] = byte_val
         cache[3:, :] = byte_val
+
+        # Pre-fill gather scratch with a non-zero sentinel to prove tail lanes
+        # >= max_seqlen are neither visited nor zero-filled by the gather kernel.
+        raw_kq, raw_ks = binding.scratch.get_indexer_gather_outputs(row_count=512)
+        raw_kq.fill_(sentinel_byte)
+        raw_ks.fill_(sentinel_byte)
+
         kq, ks, k_start, k_end = _prepare_shared_paged_supertile(
             index_k_cache=cache,
-            real_page_table=real_page_table[0],
+            real_page_table=base_table[0],
             seqlens_per_query=seqlens,
             q_rows=q_rows,
-            page_table_width=4,
+            page_table_width=table_w,
             page_begin=0,
             supertile_tokens=512,
             scratch=binding.scratch,
             max_seqlen=max_seqlen,
         )
-        tl = torch.zeros((q_rows * 512,), dtype=torch.float32, device=device)
-        ret = run_contiguous_logits_kernel(
+        torch.cuda.synchronize()
+        # Tail slots >= seqlen must retain the untouched sentinel (no zero-fill).
+        assert torch.all(kq.view(torch.uint8)[seqlen:] == sentinel_byte)
+        assert torch.all(ks.view(torch.uint8).view(512, 4)[seqlen:] == sentinel_byte)
+        kq_live = kq[:seqlen].clone()
+        ks_live = ks[:seqlen].clone()
+
+        # Poison all scratch (including gather outputs and tile_logits) with 0xFF
+        # before end-to-end scoring + top-k to prove uninitialized tail slots
+        # never contaminate valid logits or top-k outputs.
+        tl = torch.empty((q_rows * 512,), dtype=torch.float32, device=device)
+        tl.view(torch.uint8).fill_(byte_val)
+        run_contiguous_logits_kernel(
             q_fp8=q_fp8,
             weights=weights,
             k_quant=kq,
@@ -150,18 +231,36 @@ def test_dsa_indexer_shared_paged_supertile_masks_0xff_tail_past_bound() -> None
             tile_num_k_tiles=1,
             prefill_block_k=512,
         )
-        torch.cuda.synchronize()
-        return kq.clone(), ks.clone(), ret.clone()
+        tl_live = tl.view(q_rows, 512)[:, :seqlen].clone()
 
-    kq_zero, ks_zero, tl_zero = _run_with_tail_byte(0x00)
-    kq_ff, ks_ff, tl_ff = _run_with_tail_byte(0xFF)
+        for buf in bufs:
+            buf.view(torch.uint8).fill_(byte_val)
+        out_indices = torch.empty((q_rows, 512), dtype=torch.int32, device=device)
+        out_scores = torch.empty((q_rows, 512), dtype=torch.float32, device=device)
+        index_topk_fp8(
+            q_fp8=q_fp8,
+            weights=weights,
+            index_k_cache=cache,
+            binding=binding,
+            topk=512,
+            out_indices=out_indices,
+            out_scores=out_scores,
+        )
+        torch.cuda.synchronize()
+        return kq_live, ks_live, tl_live, out_indices.clone(), out_scores.clone()
+
+    kq_zero, ks_zero, tl_zero, idx_zero, sc_zero = _run_with_tail_byte(0x00)
+    kq_ff, ks_ff, tl_ff, idx_ff, sc_ff = _run_with_tail_byte(0xFF)
 
     assert not torch.isnan(kq_ff.float()).any()
     assert not torch.isnan(ks_ff).any()
     assert not torch.isnan(tl_ff).any()
+    assert not torch.isnan(sc_ff).any()
     assert torch.equal(kq_zero.view(torch.uint8), kq_ff.view(torch.uint8))
     assert torch.equal(ks_zero, ks_ff)
     assert torch.equal(tl_zero, tl_ff)
+    assert torch.equal(idx_zero, idx_ff)
+    assert torch.equal(sc_zero, sc_ff)
 
 
 @requires_sm120
@@ -230,6 +329,10 @@ def test_glm_nsa_prefill_mg_ignores_stale_oob_indices_and_0xff_record0(
     clean_indices[:, :live_len] = torch.arange(
         1, live_len + 1, dtype=torch.int32, device=device
     )
+    # Include a genuine -1 slot inside [0, live_len) alongside the partial
+    # boundary warp tail [13..15] and skipped trailing warps [16..63] so both
+    # warp-uniform bounding and negative-index record-0 clamping are exercised.
+    clean_indices[:, 3] = -1
 
     # Baseline: -1 padding + 0x00 in physical record 0 and unused slots
     kv_cache[0, 0, :] = 0x00
@@ -501,7 +604,11 @@ def test_paged_msa_ps64_unsorted_partial_block_and_0xff_tails() -> None:
 def test_paged_extend_generic_unaligned_window_tight_page_table_and_0xff_kv(
     kv_dtype: torch.dtype,
 ) -> None:
-    """forward_extend_generic non-TMA cp.async must predicate mPageTable & mask 0xFF outside window."""
+    """forward_extend_generic non-TMA cp.async must skip mPageTable for rows >= valid_rows.
+
+    Pair with ``PYTORCH_NO_CUDA_MEMORY_CACHING=1 compute-sanitizer --tool memcheck``
+    to verify zero out-of-bounds ``mPageTable`` reads on the tight ``table_w`` allocation.
+    """
     device = torch.device("cuda")
     hq, hkv, d, ps = 8, 1, 128, 64
     group_size = hq // hkv

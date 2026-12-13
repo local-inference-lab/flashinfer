@@ -833,27 +833,35 @@ def s2_qk_rope_regs_mg_glm(
     ``scale_format`` (const_expr) selects the record geometry: ARBITRARY_FP32
     (1, 656B record, rope at 528) or NVFP4_E4M3 (2, 432B record, rope at 304).
     The rope payload itself is BF16 in BOTH formats -- bit-identical loads."""
-    gid = lane >> Int32(2)
-    tid = lane & Int32(3)
-    entry = warp_first_cand + gid
-    idx = _ld_valid_global_index_i32(
-        index_base_ptr, entry, valid_count, coherent_loads=coherent_loads
-    )
-    valid_idx = idx >= Int32(0)
-    if cutlass.const_expr(scale_format == 2):
-        rope_base = _nvfp4_rope_base_off(
-            idx,
-            page_block_size,
-            stride_kv_block,
-            fp8_rope=fp8_rope,
-        )
-    else:
-        rope_base = _glm_rope_base_off(idx, page_block_size, stride_kv_block)
     hi0 = cutlass.const_expr(valid_hpb > 8)
+    q0_0, q0_1, q0_2, q0_3 = qk0[0], qk0[1], qk0[2], qk0[3]
+    q1_0, q1_1, q1_2, q1_3 = qk1[0], qk1[1], qk1[2], qk1[3]
 
-    if cutlass.const_expr(scale_format == 2 and fp8_rope):
-        rope_scale = Float32(0.0)
-        if valid_idx:
+    # Warp-uniform bound: warps starting at or past valid_count (split_cand_end -
+    # split_cand_start) have no live candidates in this tile and skip all index
+    # loads, KV-RoPE loads, and MMAs; s3_mask_and_scale masks their columns to
+    # -1e30. Within the single partial boundary warp, entry < valid_count keeps
+    # global index reads strictly in-bounds while _glm_rope_base_off /
+    # _nvfp4_rope_base_off clamp genuinely negative/padded indices to record 0
+    # (matching _dsv4_rope_base_off) rather than injecting synthetic zero rows.
+    if warp_first_cand < valid_count:
+        gid = lane >> Int32(2)
+        tid = lane & Int32(3)
+        entry = warp_first_cand + gid
+        idx = _ld_valid_global_index_i32(
+            index_base_ptr, entry, valid_count, coherent_loads=coherent_loads
+        )
+        if cutlass.const_expr(scale_format == 2):
+            rope_base = _nvfp4_rope_base_off(
+                idx,
+                page_block_size,
+                stride_kv_block,
+                fp8_rope=fp8_rope,
+            )
+        else:
+            rope_base = _glm_rope_base_off(idx, page_block_size, stride_kv_block)
+
+        if cutlass.const_expr(scale_format == 2 and fp8_rope):
             rope_scale, _, _, _ = ld_global_v4_f32(
                 get_ptr_as_int64(
                     kv_cache_u8,
@@ -861,16 +869,13 @@ def s2_qk_rope_regs_mg_glm(
                     + Int64(_NVFP4_FP8_ROPE_SCALE_OFFSET - _NVFP4_ROPE_GMEM_OFFSET),
                 )
             )
-    else:
-        rope_scale = Float32(1.0)
+        else:
+            rope_scale = Float32(1.0)
 
-    for ks in cutlass.range_constexpr(d_rope // 16):
-        ko = Int32(ks) * Int32(16)
-        # decode_math.s2_qk_rope_bf16 B packing: b0 = rope[ko + tid*2 .. +1],
-        # b1 = rope[ko + tid*2 + 8 .. +9] of this entry's rope row.
-        b0 = Uint32(0)
-        b1 = Uint32(0)
-        if valid_idx:
+        for ks in cutlass.range_constexpr(d_rope // 16):
+            ko = Int32(ks) * Int32(16)
+            # decode_math.s2_qk_rope_bf16 B packing: b0 = rope[ko + tid*2 .. +1],
+            # b1 = rope[ko + tid*2 + 8 .. +9] of this entry's rope row.
             if cutlass.const_expr(scale_format == 2 and fp8_rope):
                 b0 = _ld_global_nvfp4_fp8_rope_bfloat2(
                     kv_cache_u8, rope_base, ko + tid * Int32(2), rope_scale
@@ -894,38 +899,38 @@ def s2_qk_rope_regs_mg_glm(
                     ko + tid * Int32(2) + Int32(8),
                     coherent_loads=coherent_loads,
                 )
-        base = Int32(ks) * Int32(4)
-        d0, d1, d2, d3 = mma_m16n8k16_f32_bf16(
-            qk0[0],
-            qk0[1],
-            qk0[2],
-            qk0[3],
-            q_rope_regs0[base + 0],
-            q_rope_regs0[base + 1],
-            q_rope_regs0[base + 2],
-            q_rope_regs0[base + 3],
-            b0,
-            b1,
-        )
-        qk0[0] = d0
-        qk0[1] = d1
-        if cutlass.const_expr(hi0):
-            qk0[2] = d2
-            qk0[3] = d3
-        if cutlass.const_expr(n_hg == 2):
-            qk1[0], qk1[1], qk1[2], qk1[3] = mma_m16n8k16_f32_bf16(
-                qk1[0],
-                qk1[1],
-                qk1[2],
-                qk1[3],
-                q_rope_regs1[base + 0],
-                q_rope_regs1[base + 1],
-                q_rope_regs1[base + 2],
-                q_rope_regs1[base + 3],
+            base = Int32(ks) * Int32(4)
+            d0, d1, d2, d3 = mma_m16n8k16_f32_bf16(
+                q0_0,
+                q0_1,
+                q0_2,
+                q0_3,
+                q_rope_regs0[base + 0],
+                q_rope_regs0[base + 1],
+                q_rope_regs0[base + 2],
+                q_rope_regs0[base + 3],
                 b0,
                 b1,
             )
-    return qk0, qk1
+            q0_0 = d0
+            q0_1 = d1
+            if cutlass.const_expr(hi0):
+                q0_2 = d2
+                q0_3 = d3
+            if cutlass.const_expr(n_hg == 2):
+                q1_0, q1_1, q1_2, q1_3 = mma_m16n8k16_f32_bf16(
+                    q1_0,
+                    q1_1,
+                    q1_2,
+                    q1_3,
+                    q_rope_regs1[base + 0],
+                    q_rope_regs1[base + 1],
+                    q_rope_regs1[base + 2],
+                    q_rope_regs1[base + 3],
+                    b0,
+                    b1,
+                )
+    return [q0_0, q0_1, q0_2, q0_3], [q1_0, q1_1, q1_2, q1_3]
 
 
 # =============================================================================

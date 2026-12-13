@@ -264,21 +264,28 @@ def _gather_shared_paged_supertile_kernel(
     )
     tl.store(k_end_out + row_offsets, local_ends, mask=row_mask)
 
-    tile_start_global = (
-        source_page_offset * page_size + ((pid * block_tokens) // 512) * 512
-    )
-    any_live = bound > tile_start_global
+    # Skip gathering KV pages for CTAs whose 128-token block starts at or past
+    # the active scoring bound (or past supertile_tokens when q_rows >
+    # supertile_tokens). Downstream contiguous scorers only expose logits within
+    # [k_start, k_end) <= bound and tiled top-k strictly filters to
+    # [0, lengths[row]) <= bound, while each FP8 QK MMA column is independent,
+    # so unwritten tail lanes >= bound are never visited or zero-filled.
+    block_start_global = source_page_offset * page_size + pid * block_tokens
+    any_live = (pid * block_tokens < supertile_tokens) & (bound > block_start_global)
 
     if any_live:
+        global_token_offsets = source_page_offset * page_size + token_offsets
         page_cols = source_page_offset + token_offsets // page_size
         slot_offsets = token_offsets % page_size
+        in_bounds = (
+            token_mask & (global_token_offsets < bound) & (page_cols < page_table_width)
+        )
         page_ids = tl.load(
             real_page_table + page_cols,
-            mask=token_mask & (page_cols < page_table_width),
+            mask=in_bounds,
             other=-1,
         )
-        global_token_offsets = source_page_offset * page_size + token_offsets
-        valid_tokens = token_mask & (page_ids >= 0) & (global_token_offsets < bound)
+        valid_tokens = in_bounds & (page_ids >= 0)
         # Packed multi-group allocations can span more than 4 GiB. Keep address
         # math 64-bit even though the logical page IDs themselves are int32.
         page_byte_offsets = page_ids.to(tl.int64) * cache_row_stride_bytes
@@ -297,7 +304,7 @@ def _gather_shared_paged_supertile_kernel(
             + token_offsets[:, None] * index_head_dim
             + byte_offsets[None, :],
             k_bytes,
-            mask=token_mask[:, None],
+            mask=valid_tokens[:, None],
         )
 
         scale_byte_offsets = tl.arange(0, 4)
@@ -315,7 +322,7 @@ def _gather_shared_paged_supertile_kernel(
             + token_offsets[:, None] * 4
             + scale_byte_offsets[None, :],
             scale_bytes,
-            mask=token_mask[:, None],
+            mask=valid_tokens[:, None],
         )
 
 
@@ -641,7 +648,11 @@ def _prepare_shared_paged_supertile(
     k_end = get_end(row_count=q_rows)
 
     block_tokens = 128
-    grid_elems = max(int(supertile_tokens), int(q_rows))
+    chunk_tokens = min(
+        int(supertile_tokens),
+        max(int(page_table_width) - int(page_begin), 0) * PAGED_INDEX_PAGE_SIZE,
+    )
+    grid_elems = max(chunk_tokens, int(q_rows))
     grid = (triton.cdiv(grid_elems, block_tokens),)
     has_max_seqlen = 1 if max_seqlen is not None else 0
     max_seqlen_arg = max_seqlen if max_seqlen is not None else seqlens_per_query

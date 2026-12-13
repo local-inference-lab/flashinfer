@@ -4040,6 +4040,12 @@ class PagedForwardKernel:
         page_size,
         cache_pages,
     ):
+        # Dense walks already bound tile_token_base < chunk_end <= cache_len.
+        # Under msa_block_sparse, unsorted mQ2KIndices / union lists can place
+        # -1 slots or a partial final 128-token block's missing second 64-token
+        # subpage before later valid blocks; clamp those masked interior slots
+        # to page 0 so the producer stays in-bounds while the consumer masks all
+        # keys >= visible_len (and _msa_v_stage_valid_rows trims V to 0 rows).
         if const_expr(self.msa_block_sparse):
             block_j = tile_token_base // Int32(self.MSA_BLOCK_TOKENS)
             if const_expr(self.entries_per_block == 1):
@@ -4176,59 +4182,75 @@ class PagedForwardKernel:
             row_idx = Int32(
                 warp_linear_idx * 4 + lane_row + tile_iter * self.total_warps * 4
             )
-            if const_expr(self.use_kv_repack):
-                token_idx = Uint32(tile_token_base + row_idx)
-                page_iter = token_idx >> Uint32(7)
-                entry_idx = token_idx & Uint32(127)
-            else:
-                token_idx = Int32(tile_token_base + row_idx)
-                page_iter = (
-                    page_idx
-                    if const_expr(self.msa_block_sparse)
-                    else token_idx // page_size
-                )
-                entry_idx = (
-                    (tile_token_base - (tile_token_base // page_size) * page_size)
-                    + row_idx
-                    if const_expr(self.msa_block_sparse)
-                    else token_idx - page_iter * page_size
-                )
-            row_valid = row_idx < valid_rows
-            page_id = Int32(0)
-            if row_valid:
+            # Only live rows (< valid_rows <= chunk_end - tile_token_base <=
+            # cache_len - tile_token_base) touch mPageTable or issue global
+            # copies, so page_iter < cache_pages holds by construction.
+            if row_idx < valid_rows:
+                if const_expr(self.use_kv_repack):
+                    token_idx = Uint32(tile_token_base + row_idx)
+                    page_iter = token_idx >> Uint32(7)
+                    entry_idx = token_idx & Uint32(127)
+                else:
+                    token_idx = Int32(tile_token_base + row_idx)
+                    page_iter = (
+                        page_idx
+                        if const_expr(self.msa_block_sparse)
+                        else token_idx // page_size
+                    )
+                    entry_idx = (
+                        (tile_token_base - (tile_token_base // page_size) * page_size)
+                        + row_idx
+                        if const_expr(self.msa_block_sparse)
+                        else token_idx - page_iter * page_size
+                    )
                 page_id = mPageTable[request_idx, page_iter]
-            row_byte_base = (
-                (
-                    Int64(Uint32(page_id)) * Int64(page_stride_bytes)
-                    + Int64(Uint32(entry_idx)) * Int64(token_stride_bytes)
-                    + Int64(Uint32(kv_head_idx)) * Int64(head_stride_bytes)
+                row_byte_base = (
+                    (
+                        Int64(Uint32(page_id)) * Int64(page_stride_bytes)
+                        + Int64(Uint32(entry_idx)) * Int64(token_stride_bytes)
+                        + Int64(Uint32(kv_head_idx)) * Int64(head_stride_bytes)
+                    )
+                    if const_expr(self.use_kv_repack)
+                    else (
+                        Int64(page_id) * Int64(page_stride_bytes)
+                        + Int64(entry_idx) * Int64(token_stride_bytes)
+                        + Int64(kv_head_idx) * Int64(head_stride_bytes)
+                    )
                 )
-                if const_expr(self.use_kv_repack)
-                else (
-                    Int64(page_id) * Int64(page_stride_bytes)
-                    + Int64(entry_idx) * Int64(token_stride_bytes)
-                    + Int64(kv_head_idx) * Int64(head_stride_bytes)
-                )
-            )
-            for vec_iter in cutlass.range_constexpr((row_bytes + 127) // 128):
-                vec_idx = Int32(lane_col + vec_iter * 8)
-                src_byte_idx = row_byte_base + vec_idx * 16
-                dst_byte_idx = (
-                    stage_byte_offset
-                    + _permuted_offset_128b(row_idx, vec_idx, upcast_stride) * 16
-                )
-                vec_valid = row_valid and (vec_idx * Int32(16) < row_bytes)
-                if const_expr(fill_zero):
+                for vec_iter in cutlass.range_constexpr((row_bytes + 127) // 128):
+                    vec_idx = Int32(lane_col + vec_iter * 8)
+                    src_byte_idx = row_byte_base + vec_idx * 16
+                    dst_byte_idx = (
+                        stage_byte_offset
+                        + _permuted_offset_128b(row_idx, vec_idx, upcast_stride) * 16
+                    )
+                    vec_valid = vec_idx * Int32(16) < row_bytes
+                    if const_expr(fill_zero):
+                        _cp_async_load_128b_zfill(
+                            shared_ptr_to_u32(sStageBytes.iterator + dst_byte_idx),
+                            get_ptr_as_int64(mCacheBytes, src_byte_idx),
+                            cutlass.select_(vec_valid, Int32(16), Int32(0)),
+                        )
+                    else:
+                        _cp_async_load_128b_pred(
+                            shared_ptr_to_u32(sStageBytes.iterator + dst_byte_idx),
+                            get_ptr_as_int64(mCacheBytes, src_byte_idx),
+                            Int32(vec_valid),
+                        )
+            elif const_expr(fill_zero):
+                # P@V MMA consumes all stage rows; src_bytes=0 zero-fills SMEM
+                # tail rows with zero global reads so 0.0 * stale_NaN cannot
+                # contaminate the output accumulator.
+                for vec_iter in cutlass.range_constexpr((row_bytes + 127) // 128):
+                    vec_idx = Int32(lane_col + vec_iter * 8)
+                    dst_byte_idx = (
+                        stage_byte_offset
+                        + _permuted_offset_128b(row_idx, vec_idx, upcast_stride) * 16
+                    )
                     _cp_async_load_128b_zfill(
                         shared_ptr_to_u32(sStageBytes.iterator + dst_byte_idx),
-                        get_ptr_as_int64(mCacheBytes, src_byte_idx),
-                        cutlass.select_(vec_valid, Int32(16), Int32(0)),
-                    )
-                else:
-                    _cp_async_load_128b_pred(
-                        shared_ptr_to_u32(sStageBytes.iterator + dst_byte_idx),
-                        get_ptr_as_int64(mCacheBytes, src_byte_idx),
-                        Int32(vec_valid),
+                        get_ptr_as_int64(mCacheBytes, Int64(0)),
+                        Int32(0),
                     )
 
     @cute.jit
