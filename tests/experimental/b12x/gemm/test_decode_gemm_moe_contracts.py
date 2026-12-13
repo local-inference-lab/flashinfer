@@ -202,7 +202,8 @@ def test_low_sm_mxfp8_large_prefill_bk64_avoids_cliff(expected_m, n, k):
         autotune_effort="off",
     )
     default = DENSE_TUNING.default_config(query, GB10)
-    assert (default.tile_m, default.tile_n, default.tile_k) == (128, 128, 64)
+    assert (default.tile_m, default.tile_n, default.tile_k) == (128, 256, 64)
+    assert default.preserve_raster is True
     assert any(cfg == default for _, cfg in DENSE_TUNING.choices(query, GB10))
     # Short-K (4608, 1536) and narrow-N (264, 4608) stay outside the BK64 rule.
     assert not _use_low_sm_mxfp8_large_prefill_bk64(

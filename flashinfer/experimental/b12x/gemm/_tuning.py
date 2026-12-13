@@ -560,6 +560,65 @@ def _effective_sm_count(query, device):
     return getattr(device, "sm_count", None)
 
 
+def _is_sm121_device(device) -> bool:
+    return getattr(device, "compute_capability", None) == (12, 1)
+
+
+def _use_sm121_prefill_128x256_default(query: DenseGemmQuery, device) -> bool:
+    """Select Prefill128x256 (128, 256, 64) for SM121 MXFP8 prefill defaults.
+
+    GB10 (48 SMs, 99 KiB SMEM, 24 MiB L2) fits the 94.0 KiB Prefill128x256
+    SharedStorage at 1 CTA/SM, halves activation traffic per output tile, and
+    replaces power-of-two N-tile swizzling with non-power-of-two strip
+    swizzling. Retain the (128, 128) default when (128, 128) already has
+    >=8-way power-of-two swizzling with activations fitting in L2 (<= 16 MiB)
+    and (128, 256) suffers a worse 48-SM wave tail (e.g. M=4096, N=2048,
+    K<=4096: 5.33 vs 10.67 waves).
+    """
+    if (
+        not _is_sm121_device(device)
+        or query.recipe != "mxfp8"
+        or query.batch != 1
+        or query.output_dtype != "bfloat16"
+        or query.sfb_k_replicated
+        or query.strided_a
+        or query.overrides
+        or query.expected_m is None
+        or query.max_rows < 2048
+        or query.expected_m < 2048
+        or query.out_features < 1280
+        or query.out_features % 8 != 0
+        or query.in_features < 1536
+        or query.in_features % 128 != 0
+    ):
+        return False
+    raw_sm_count = (
+        query.sm_count
+        if query.sm_count is not None
+        else getattr(device, "sm_count", None)
+    )
+    if raw_sm_count is None or int(raw_sm_count) <= 0:
+        return False
+    sm_count = int(raw_sm_count)
+    n_tiles_128 = (query.out_features + 127) // 128
+    if (
+        query.expected_m >= 3072
+        and n_tiles_128 % 8 == 0
+        and query.expected_m * query.in_features
+        <= _module__lib_dense_gemm_config._LOW_SM_MXFP8_L2_UNROLL_MAX_BYTES
+    ):
+        m_tiles = (query.expected_m + 127) // 128
+        tiles_256 = m_tiles * ((query.out_features + 255) // 256)
+        tiles_128 = m_tiles * n_tiles_128
+        waves_256 = (tiles_256 + sm_count - 1) // sm_count
+        waves_128 = (tiles_128 + sm_count - 1) // sm_count
+        util_256 = tiles_256 / (waves_256 * sm_count)
+        util_128 = tiles_128 / (waves_128 * sm_count)
+        if util_256 < 0.90 and util_128 > util_256:
+            return False
+    return True
+
+
 def validate_config(query, config, device):
     if not isinstance(config, DenseGemmConfig):
         raise ValueError("dense GEMM requires a typed launch config")
@@ -649,13 +708,14 @@ def validate_config(query, config, device):
         or config.evict_first
         or (
             effective_sm_count is not None
+            and not _is_sm121_device(device)
             and _module__lib_dense_gemm_config._use_low_sm_dense_tactics(
                 effective_sm_count
             )
         )
     ):
         raise ValueError(
-            "MXFP8 128x256x64 tile requires high-SM prefill (max_rows>=512), "
+            "MXFP8 128x256x64 tile requires high-SM or SM121 prefill (max_rows>=512), "
             "unswapped BK64 TMA without split-K, PDL, or evict-first"
         )
     if config.prefill_variant is not None:
@@ -860,6 +920,22 @@ def validate_config(query, config, device):
 
 
 def default_config(query, device):
+    if _use_sm121_prefill_128x256_default(query, device):
+        return DenseGemmConfig(
+            backend="cutedsl",
+            tile_m=128,
+            tile_n=256,
+            tile_k=64,
+            load_path="tma",
+            swap_ab=False,
+            split_k_slices=1,
+            large_m_unroll=True,
+            target_occupancy=None,
+            programmatic_serialization=False,
+            evict_first=False,
+            preserve_raster=query.expected_m >= 3072,
+            prefill_variant=("v15_241_dp" if query.entry_point == "gemm.mm" else None),
+        )
     from ._preparation import _default_lowering
 
     p = _default_lowering(query, device)
@@ -1031,6 +1107,7 @@ def _parameters(query, device):
             and not p["evict_first"]
             and (
                 effective_sm_count is None
+                or _is_sm121_device(device)
                 or not _module__lib_dense_gemm_config._use_low_sm_dense_tactics(
                     effective_sm_count
                 )
@@ -1144,6 +1221,20 @@ def _parameters(query, device):
             return p["large_m_unroll"] is True
         return True
 
+    def sm121_tile_256_efficiency(p):
+        if p["tile_n"] != 256 or not _is_sm121_device(device):
+            return True
+        if (
+            query.max_rows < 1536
+            or query.out_features < 1280
+            or query.in_features < 1536
+            or p["large_m_unroll"] is not True
+        ):
+            return False
+        if query.entry_point == "gemm.mm" and p["prefill_variant"] is None:
+            return False
+        return True
+
     constrained = not query.overrides and query.batch == 1
     return ParameterSpace.create(
         TUNING.knobs,
@@ -1171,6 +1262,7 @@ def _parameters(query, device):
             narrow_output_swap,
             reuse_rows,
             bk64_force_unroll,
+            sm121_tile_256_efficiency,
         )
         if constrained
         else (),

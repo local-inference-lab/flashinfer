@@ -78,63 +78,64 @@ def _assert_dense_contract(
 
 
 @pytest.mark.parametrize(
-    ("expected_m", "n", "k", "want_unroll", "want_raster"),
+    ("expected_m", "n", "k", "want_tile_n", "want_unroll", "want_raster"),
     [
         # 1024 <= expected_m < 1536, n >= 2048: (128, 128) BK64 unswizzled (M*K <= 16 MiB).
-        (1024, 2048, 2048, True, False),
-        (1024, 2048, 4096, True, False),
-        (1024, 4096, 4096, True, False),
-        (1024, 6144, 2048, True, False),
-        (1024, 8192, 4096, True, False),
-        (1024, 8192, 10240, True, False),
-        # 1536 <= expected_m <= 2048, n >= 1024: unswizzled for M*K <= 16 MiB, swizzled above.
-        (1536, 1024, 2048, True, False),
-        (1536, 1536, 4096, True, False),
-        (1536, 2048, 5120, True, False),
-        (2048, 1024, 4096, True, False),
-        (2048, 1536, 4096, True, False),
-        (2048, 2048, 8192, True, False),
-        (2048, 4096, 8192, True, False),
-        (2048, 4096, 10240, False, False),
-        (2048, 5120, 12288, False, False),
-        # 3072 <= expected_m < 4096, n >= 512: swizzled two-way unroll avoids the L2 cliff.
-        (3072, 512, 4096, False, False),
-        (3072, 1536, 2560, False, False),
-        (3072, 2048, 4096, False, False),
-        (3072, 2048, 6144, False, False),
-        (3072, 2048, 8192, False, False),
-        (3072, 4096, 6144, False, False),
-        (3072, 5120, 8192, False, False),
-        # expected_m >= 4096: swizzled BK64 (u1r1 for K < 4096, u0r0 for K >= 4096).
-        (4096, 512, 4096, False, False),
-        (4096, 1024, 2048, True, True),
-        (4096, 1536, 4096, False, False),
-        (4096, 2048, 2048, True, True),
-        (4096, 2048, 4096, False, False),
-        (4096, 2048, 6144, False, False),
-        (4096, 2048, 8192, False, False),
-        (4096, 2048, 12288, False, False),
-        (4096, 3792, 8192, False, False),
-        (4096, 4096, 8192, False, False),
-        (4096, 4096, 16384, False, False),
-        (4096, 5120, 17408, False, False),
-        (8192, 2048, 4096, False, False),
-        (8192, 2048, 6144, False, False),
-        (8192, 2048, 8192, False, False),
-        (8192, 5120, 8192, False, False),
+        (1024, 2048, 2048, 128, True, False),
+        (1024, 2048, 4096, 128, True, False),
+        (1024, 4096, 4096, 128, True, False),
+        (1024, 6144, 2048, 128, True, False),
+        (1024, 8192, 4096, 128, True, False),
+        (1024, 8192, 10240, 128, True, False),
+        # 1536 <= expected_m <= 2048: (128, 128) below M=2048 or N=1280; (128, 256) unswizzled otherwise.
+        (1536, 1024, 2048, 128, True, False),
+        (1536, 1536, 4096, 128, True, False),
+        (1536, 2048, 5120, 128, True, False),
+        (2048, 1024, 4096, 128, True, False),
+        (2048, 1536, 4096, 256, True, False),
+        (2048, 2048, 8192, 256, True, False),
+        (2048, 4096, 8192, 256, True, False),
+        (2048, 4096, 10240, 256, True, False),
+        (2048, 5120, 12288, 256, True, False),
+        # 3072 <= expected_m < 4096: (128, 128) for N < 1280; (128, 256) swizzled for N >= 1280.
+        (3072, 512, 4096, 128, False, False),
+        (3072, 1536, 2560, 256, True, True),
+        (3072, 2048, 4096, 256, True, True),
+        (3072, 2048, 6144, 256, True, True),
+        (3072, 2048, 8192, 256, True, True),
+        (3072, 4096, 6144, 256, True, True),
+        (3072, 5120, 8192, 256, True, True),
+        # expected_m >= 4096: (128, 128) for N < 1280 or 48-SM wave-tail guard; (128, 256) swizzled otherwise.
+        (4096, 512, 4096, 128, False, False),
+        (4096, 1024, 2048, 128, True, True),
+        (4096, 1536, 4096, 256, True, True),
+        (4096, 2048, 2048, 128, True, True),
+        (4096, 2048, 4096, 128, False, False),
+        (4096, 2048, 6144, 256, True, True),
+        (4096, 2048, 8192, 256, True, True),
+        (4096, 2048, 12288, 256, True, True),
+        (4096, 3792, 8192, 256, True, True),
+        (4096, 4096, 8192, 256, True, True),
+        (4096, 4096, 16384, 256, True, True),
+        (4096, 5120, 17408, 256, True, True),
+        (8192, 2048, 4096, 256, True, True),
+        (8192, 2048, 6144, 256, True, True),
+        (8192, 2048, 8192, 256, True, True),
+        (8192, 5120, 8192, 256, True, True),
     ],
 )
 def test_low_sm_mxfp8_prefill_bk64_defaults_and_unroll_policy(
     expected_m: int,
     n: int,
     k: int,
+    want_tile_n: int,
     want_unroll: bool,
     want_raster: bool,
 ) -> None:
     assert _use_low_sm_mxfp8_large_prefill_bk64(expected_m, n, k, GB10.sm_count)
     q = _mxfp8_query(expected_m, n, k, expected_m=expected_m)
     cfg = _assert_dense_contract(q, GB10)
-    assert (cfg.tile_m, cfg.tile_n, cfg.tile_k) == (128, 128, 64)
+    assert (cfg.tile_m, cfg.tile_n, cfg.tile_k) == (128, want_tile_n, 64)
     assert cfg.large_m_unroll is want_unroll
     assert cfg.preserve_raster is want_raster
 
@@ -148,41 +149,43 @@ def test_low_sm_mxfp8_prefill_bk64_defaults_and_unroll_policy(
 
 
 @pytest.mark.parametrize(
-    ("expected_m", "n", "k", "batch"),
+    ("expected_m", "n", "k", "batch", "want_tile_n", "want_tile_k"),
     [
         # Below expected_m=1024 lower bound.
-        (512, 2048, 4096, 1),
-        (768, 4096, 4096, 1),
+        (512, 2048, 4096, 1, None, 128),
+        (768, 4096, 4096, 1, None, 128),
         # Below k=2048 lower bound.
-        (1024, 4096, 1024, 1),
-        (4096, 4096, 1536, 1),
-        (4096, 4096, 1984, 1),
+        (1024, 4096, 1024, 1, None, None),
+        (4096, 4096, 1536, 1, None, None),
+        (4096, 4096, 1984, 1, None, None),
         # N bounds at M=1024 (N < 2048) and M=2048 (N < 1024).
-        (1024, 1024, 4096, 1),
-        (1024, 1792, 4096, 1),
-        (2048, 512, 4096, 1),
+        (1024, 1024, 4096, 1, None, 128),
+        (1024, 1792, 4096, 1, None, 128),
+        (2048, 512, 4096, 1, None, 128),
         # Narrow N < 512 at M >= 3072.
-        (4096, 264, 4608, 1),
-        (4096, 384, 4096, 1),
-        # Odd N-tile count (swizzle_size=1) on all u0r0-swizzled bands (M > 2048 or M*K > 16 MiB).
-        (2048, 4224, 10240, 1),
-        (2560, 2176, 4096, 1),
-        (2560, 2176, 7168, 1),
-        (3072, 2176, 5120, 1),
-        (3072, 2176, 8192, 1),
-        (4096, 2176, 5120, 1),
-        (8192, 2176, 5120, 1),
-        # Deep K > 8192 requires 4-way N-tile swizzling (ceil(N/128) % 4 == 0) and K <= max_k.
-        (2048, 4352, 10240, 1),
-        (2048, 4096, 18432, 1),
-        (4096, 3792, 10240, 1),
-        (4096, 3280, 10240, 1),
-        (4096, 1024, 10240, 1),
-        (1024, 4096, 12288, 1),
-        (4096, 4096, 18432, 1),
+        (4096, 264, 4608, 1, None, 128),
+        (4096, 384, 4096, 1, None, 128),
+        # Odd N-tile count (swizzle_size=1) on all u0r0-swizzled bands: excluded from
+        # (128, 128) BK64, promoted to SM121 Prefill128x256 (128, 256, 64).
+        (2048, 4224, 10240, 1, 256, 64),
+        (2560, 2176, 4096, 1, 256, 64),
+        (2560, 2176, 7168, 1, 256, 64),
+        (3072, 2176, 5120, 1, 256, 64),
+        (3072, 2176, 8192, 1, 256, 64),
+        (4096, 2176, 5120, 1, 256, 64),
+        (8192, 2176, 5120, 1, 256, 64),
+        # Deep K > 8192: excluded from (128, 128) BK64; promoted to (128, 256, 64) for
+        # M >= 2048 and N >= 1280, BK128 below those bounds.
+        (2048, 4352, 10240, 1, 256, 64),
+        (2048, 4096, 18432, 1, 256, 64),
+        (4096, 3792, 10240, 1, 256, 64),
+        (4096, 3280, 10240, 1, 256, 64),
+        (4096, 1024, 10240, 1, None, 128),
+        (1024, 4096, 12288, 1, None, 128),
+        (4096, 4096, 18432, 1, 256, 64),
         # Newly broadened bands stay excluded for grouped batch > 1.
-        (4096, 1024, 4096, 4),
-        (4096, 4096, 8192, 4),
+        (4096, 1024, 4096, 4, None, None),
+        (4096, 4096, 8192, 4, None, None),
     ],
 )
 def test_low_sm_mxfp8_prefill_bk64_excludes_unqualified_boundaries(
@@ -190,14 +193,24 @@ def test_low_sm_mxfp8_prefill_bk64_excludes_unqualified_boundaries(
     n: int,
     k: int,
     batch: int,
+    want_tile_n: int | None,
+    want_tile_k: int | None,
 ) -> None:
     assert not _use_low_sm_mxfp8_large_prefill_bk64(
         expected_m, n, k, GB10.sm_count, batch=batch
     )
-    if batch == 1 and k >= 2048:
+    if want_tile_k is not None:
         q = _mxfp8_query(expected_m, n, k, expected_m=expected_m)
         cfg = _assert_dense_contract(q, GB10)
-        assert cfg.tile_k == 128
+        if want_tile_n is not None:
+            assert (cfg.tile_m, cfg.tile_n, cfg.tile_k) == (
+                128,
+                want_tile_n,
+                want_tile_k,
+            )
+        else:
+            assert cfg.tile_n != 256
+            assert cfg.tile_k == want_tile_k
 
 
 @pytest.mark.parametrize("device", (SM120_170, SM120_188, SM103))
@@ -340,34 +353,37 @@ def test_default_config_membership_with_mismatched_max_rows_and_blockscaled() ->
 
 
 @pytest.mark.parametrize(
-    ("m", "n", "k", "want_unroll", "want_raster"),
+    ("m", "n", "k", "want_tile_n", "want_unroll", "want_raster"),
     [
-        (1024, 2048, 4096, True, False),
-        (2048, 1536, 4096, True, False),
-        (2048, 4096, 10240, False, False),
-        (3072, 2048, 6144, False, False),
-        (4096, 2048, 2048, True, True),
-        (4096, 2048, 8192, False, False),
-        (8192, 2048, 6144, False, False),
+        (1024, 2048, 4096, 128, True, False),
+        (2048, 1536, 4096, 256, True, False),
+        (2048, 4096, 10240, 256, True, False),
+        (3072, 2048, 6144, 256, True, True),
+        (4096, 2048, 2048, 128, True, True),
+        (4096, 2048, 8192, 256, True, True),
+        (8192, 2048, 6144, 256, True, True),
     ],
 )
 def test_sm121_mxfp8_prefill_default_cudagraph_and_fp32_parity(
     m: int,
     n: int,
     k: int,
+    want_tile_n: int,
     want_unroll: bool,
     want_raster: bool,
 ) -> None:
     device = require_b12x()
     identity = detect_device(device).identity
-    if identity.sm_count > 64:
-        pytest.skip("low-SM SM121 MXFP8 prefill default test requires sm_count <= 64")
+    if identity.compute_capability != (12, 1) or identity.sm_count > 64:
+        pytest.skip(
+            "low-SM SM121 MXFP8 prefill default test requires SM121 sm_count <= 64"
+        )
 
     query = _mxfp8_query(m, n, k, expected_m=m, autotune_effort="off")
     default_cfg = DENSE_TUNING.default_config(query, identity)
     assert (default_cfg.tile_m, default_cfg.tile_n, default_cfg.tile_k) == (
         128,
-        128,
+        want_tile_n,
         64,
     )
     assert default_cfg.large_m_unroll is want_unroll

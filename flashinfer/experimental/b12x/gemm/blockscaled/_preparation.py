@@ -58,7 +58,7 @@ def _decode_query(payload):
 
 def _lower_dense_with_hint(query, config, device, expected_m):
     from b12x.gemm._preparation import _configured_lowering
-    from b12x.gemm._tuning import TUNING as DENSE_TUNING
+    from b12x.gemm._tuning import TUNING as DENSE_TUNING, _is_sm121_device
 
     inner = quantized_query(query, expected_m=expected_m)
     dense_config = (
@@ -73,6 +73,22 @@ def _lower_dense_with_hint(query, config, device, expected_m):
             lowering,
             prefill_atom_241=atom_241,
             prefill_streamk=use_sk,
+        )
+    elif (
+        config.mode == "quantized"
+        and config.dense_config is None
+        and config.prefill_variant is None
+        and query.recipe == "mxfp8"
+        and _is_sm121_device(device.identity)
+        and lowering.mma_tiler_mn == (128, 256)
+        and lowering.tile_k == 64
+        and not lowering.swap_ab
+        and lowering.policy.split_k_slices == 1
+    ):
+        lowering = replace(
+            lowering,
+            prefill_atom_241=True,
+            prefill_streamk=False,
         )
     return lowering
 

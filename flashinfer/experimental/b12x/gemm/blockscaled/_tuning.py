@@ -23,7 +23,7 @@ from b12x._lib.dense_gemm.config import (
     PREFILL_128X256_VARIANTS as _PREFILL_128X256_VARIANTS,
     prefill_variant_flags,
 )
-from b12x.gemm._tuning import _codegen_snapshot
+from b12x.gemm._tuning import _codegen_snapshot, _is_sm121_device
 
 MXFP8_PREFILL_MIN_ROWS = 2048
 _MXFP8_TC_GEMV_LARGE_K_MAX_M = 20
@@ -1448,26 +1448,33 @@ def _equivalence(query, device, config):
             and not dense.get("swap_ab")
             and (dense.get("split_k_slices") or 1) == 1
         ):
-            from b12x._lib.dense_gemm._prefill_128x256 import (
-                streamk_should_auto_enable,
-            )
-
-            sm_c = (
-                int(device.sm_count)
-                if device is not None and getattr(device, "sm_count", None)
-                else 188
-            )
-            pv = (
-                "v15_241_sk"
-                if streamk_should_auto_enable(
-                    query.num_tokens,
-                    query.out_features,
-                    1,
-                    query.padded_in_features,
-                    sm_c,
+            if (
+                config.dense_config is None
+                and _is_sm121_device(device)
+                and dense.get("tile_k") == 64
+            ):
+                pv = "v15_241_dp"
+            else:
+                from b12x._lib.dense_gemm._prefill_128x256 import (
+                    streamk_should_auto_enable,
                 )
-                else "v15_421_dp"
-            )
+
+                sm_c = (
+                    int(device.sm_count)
+                    if device is not None and getattr(device, "sm_count", None)
+                    else 188
+                )
+                pv = (
+                    "v15_241_sk"
+                    if streamk_should_auto_enable(
+                        query.num_tokens,
+                        query.out_features,
+                        1,
+                        query.padded_in_features,
+                        sm_c,
+                    )
+                    else "v15_421_dp"
+                )
         return {
             "mode": "quantized",
             "fuse_swiglu": config.fuse_swiglu,
