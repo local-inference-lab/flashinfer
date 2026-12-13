@@ -3027,3 +3027,1027 @@ def test_declared_query_supports_prequant_a4_allows_zero_route_num_experts():
     assert _declared_query_supports_prequant_a4(_make_query(None), 128) is True
     assert _declared_query_supports_prequant_a4(_make_query(512), 128) is True
     assert _declared_query_supports_prequant_a4(_make_query(513), 128) is False
+
+
+def test_a4_prefill_disjoint_aux_copy_predicate_and_b_offset():
+    """disjoint_aux_copy activates solely on (block_m=64, terms=1, warps=8, expanded)
+    for both fused_topk_sum=False and True, and the single-entry b_desc constant
+    offsets match the second copy for all tids.
+    """
+    pytest.importorskip("cutlass")
+    pytest.importorskip("cuda.bindings.driver")
+    from b12x.moe._shared.kernels.w4a16.prefill_a4 import A4PackedPrefillGemm
+
+    matrix = [
+        (64, 1, 8, False, True),
+        (128, 1, 8, False, False),
+        (64, 2, 8, False, False),
+        (64, 1, 16, False, False),
+        (64, 1, 8, True, False),
+    ]
+    for phase, fused_sum in (("fc1", False), ("fc2", False), ("fc2", True)):
+        for block_m, terms, warps, csf_inline, expected in matrix:
+            gemm = A4PackedPrefillGemm(
+                phase=phase,
+                hidden_size=H,
+                intermediate_size=320,
+                top_k=TOPK,
+                terms=terms,
+                warps=warps,
+                block_m=block_m,
+                csf_inline_scales=csf_inline,
+                num_experts=E if csf_inline else 0,
+                fused_topk_sum=fused_sum,
+            )
+            assert gemm.disjoint_aux_copy is expected
+
+        for inter in (64, 256, 320):
+            gemm = A4PackedPrefillGemm(
+                phase=phase,
+                hidden_size=2560,
+                intermediate_size=inter,
+                top_k=10,
+                terms=1,
+                warps=8,
+                block_m=64,
+                csf_inline_scales=False,
+                fused_topk_sum=fused_sum,
+            )
+            assert gemm.disjoint_aux_copy is True
+            assert gemm.threads == 256
+            assert gemm.route_bytes == 256
+            if fused_sum:
+                assert gemm.weight_off == 46080
+                assert gemm.route_off == 46336
+                assert gemm.shared_bytes == 46592
+            else:
+                assert gemm.route_off == 46080
+                assert gemm.shared_bytes == 46336
+
+    # Verify collapsed single-entry b_desc second-copy offsets (tid + 256) for 8 warps.
+    for size_n in (128, 512, 640, 2560):
+        n64_chunks = size_n // 64
+        for tid in range(256):
+            idx0, idx1 = tid, tid + 256
+            k0, k1 = idx0 >> 7, idx1 >> 7
+            c0, c1 = (idx0 >> 5) & 3, (idx1 >> 5) & 3
+            v0, v1 = idx0 & 31, idx1 & 31
+            assert k1 - k0 == 2
+            assert c1 == c0
+            assert v1 == v0
+            assert (k1 & 1) == (k0 & 1)
+            smem0 = ((k0 * 4 + c0) << 9) + ((v0 ^ (k0 & 1)) << 4)
+            smem1 = ((k1 * 4 + c1) << 9) + ((v1 ^ (k1 & 1)) << 4)
+            assert smem1 - smem0 == 4096
+            gmem0 = k0 * n64_chunks * 512 + v0 * 16
+            gmem1 = k1 * n64_chunks * 512 + v1 * 16
+            assert gmem1 - gmem0 == 2 * n64_chunks * 512
+
+
+@pytest.mark.parametrize(
+    "intermediate_size,warps,terms",
+    [
+        (320, 8, 1),
+        (64, 8, 1),
+        (320, 16, 1),
+        (256, 8, 2),
+    ],
+)
+def test_a4_prefill_disjoint_aux_copy_and_route_reuse_parity(
+    intermediate_size, warps, terms, monkeypatch, tmp_path
+):
+    """disjoint_aux_copy, minimal k_tiles=1 (I=64), warps=16, and terms=2 match
+    block_m=128 bit-exact and float64 emulation under odd M, ragged skewed routing,
+    and forced multi-tile persistent route_base reuse (sms=1).
+    """
+    pytest.importorskip("cutlass")
+    pytest.importorskip("cuda.bindings.driver")
+    device = require_b12x()
+    monkeypatch.setenv("B12X_COMPILE_CACHE_DIR", str(tmp_path))
+    from b12x.moe._shared.kernels.w4a16.prefill_a4 import (
+        a4_prefill_scratch_bytes,
+        compile_w4a16_a4_prefill,
+        run_w4a16_a4_prefill,
+    )
+
+    tokens = 131
+    routes = tokens * TOPK
+    # Ragged routing: multi-block expert (145 routes = 2 full + 17 partial),
+    # exact full block (64), partial blocks (17, 1, 35), and empty experts (5..7).
+    counts = (145, 64, 17, 1, routes - (145 + 64 + 17 + 1))
+    flat_ids = torch.cat(
+        [
+            torch.full((c,), e, dtype=torch.int32, device=device)
+            for e, c in enumerate(counts)
+        ]
+    )
+    perm_gen = torch.Generator(device=device).manual_seed(701 + intermediate_size)
+    ids = flat_ids[torch.randperm(routes, device=device, generator=perm_gen)].view(
+        tokens, TOPK
+    )
+    ids = ids.contiguous()
+
+    case = _make_case(
+        703 + intermediate_size + warps + terms, intermediate_size=intermediate_size
+    )
+    a1g, a2g = _scales(case)
+    experts = _prepare(case, a1g, a2g, csf=False)
+    prepared = experts._impl.representation.value
+    x, _, wts = _inputs(tokens, 709 + intermediate_size)
+    props = torch.cuda.get_device_properties(device)
+    ordinal = device.index if device.index is not None else torch.cuda.current_device()
+    max_smem = int(getattr(props, "shared_memory_per_block_optin", 101376))
+
+    # sms=1 forces each persistent CTA across multiple blocks and n_tiles.
+    launches_cand = compile_w4a16_a4_prefill(
+        tokens=tokens,
+        topk=TOPK,
+        hidden_size=H,
+        intermediate_size=intermediate_size,
+        num_experts=E,
+        sms=1,
+        ordinal=ordinal,
+        fast_math=False,
+        terms=terms,
+        warps=warps,
+        block_m=64,
+        csf_inline_scales=False,
+        max_shared_mem=max_smem,
+    )
+    launches_ref = compile_w4a16_a4_prefill(
+        tokens=tokens,
+        topk=TOPK,
+        hidden_size=H,
+        intermediate_size=intermediate_size,
+        num_experts=E,
+        sms=1,
+        ordinal=ordinal,
+        fast_math=False,
+        terms=terms,
+        warps=8,
+        block_m=128,
+        csf_inline_scales=False,
+        max_shared_mem=max_smem,
+    )
+    if terms == 1 and warps == 8 and max_smem >= 96256:
+        assert launches_cand.grid == 2
+    else:
+        assert launches_cand.grid == 1
+
+    cache13 = torch.empty(routes * H, dtype=torch.bfloat16, device=device)
+    scratch_bytes = max(
+        a4_prefill_scratch_bytes(
+            tokens=tokens,
+            topk=TOPK,
+            hidden_size=H,
+            intermediate_size=intermediate_size,
+            num_experts=E,
+            terms=terms,
+            block_m=bm,
+        )
+        for bm in (64, 128)
+    )
+    cache2 = torch.empty(scratch_bytes, dtype=torch.uint8, device=device)
+
+    def _run(launches):
+        out = torch.full_like(x, float("nan"))
+        cache13.view(torch.uint8).fill_(0x7F)
+        cache2.fill_(0x7F)
+        run_w4a16_a4_prefill(
+            x,
+            prepared,
+            wts,
+            ids,
+            a1_gscale=a1g,
+            a2_gscale=a2g,
+            intermediate_cache13=cache13,
+            intermediate_cache2=cache2,
+            output=out,
+            launches=launches,
+        )
+        return out
+
+    out_cand_1 = _run(launches_cand)
+    out_cand_2 = _run(launches_cand)
+    out_ref = _run(launches_ref)
+    torch.cuda.synchronize(device)
+
+    assert torch.isfinite(out_cand_1).all() and torch.count_nonzero(out_cand_1)
+    assert torch.equal(out_cand_1, out_cand_2)
+    assert torch.equal(out_cand_1, out_ref)
+
+    expected = _emulate(case, x, ids, wts, a1g, a2g, terms)
+    rel = ((out_cand_1.double() - expected).norm() / expected.norm()).item()
+    assert rel < 4e-3, rel
+
+
+@pytest.mark.parametrize("min_blocks_per_mp", [1, 2])
+def test_a4_prefill_fused_topk_sum_disjoint_aux_copy_and_persistent_reuse(
+    min_blocks_per_mp, monkeypatch, tmp_path
+):
+    """fused_topk_sum=True with disjoint_aux_copy=True (block_m=64, expanded),
+    pre-staged weight_base, and in-place route_base conversion matches both
+    deterministic A4 prefill and float64 emulation under odd M, ragged skewed
+    routing, and forced persistent multi-tile reuse (sms=1).
+    """
+    pytest.importorskip("cutlass")
+    pytest.importorskip("cuda.bindings.driver")
+    device = require_b12x()
+    monkeypatch.setenv("B12X_COMPILE_CACHE_DIR", str(tmp_path))
+    from b12x.moe._shared.kernels.w4a16.prefill_a4 import (
+        a4_prefill_scratch_bytes,
+        compile_w4a16_a4_prefill,
+        run_w4a16_a4_prefill,
+    )
+
+    tokens, intermediate_size = 131, 320
+    routes = tokens * TOPK
+    counts = (145, 64, 17, 1, routes - (145 + 64 + 17 + 1))
+    flat_ids = torch.cat(
+        [
+            torch.full((c,), e, dtype=torch.int32, device=device)
+            for e, c in enumerate(counts)
+        ]
+    )
+    perm_gen = torch.Generator(device=device).manual_seed(751 + min_blocks_per_mp)
+    ids = flat_ids[torch.randperm(routes, device=device, generator=perm_gen)].view(
+        tokens, TOPK
+    )
+    ids = ids.contiguous()
+
+    case = _make_case(757 + min_blocks_per_mp, intermediate_size=intermediate_size)
+    a1g, a2g = _scales(case)
+    experts = _prepare(case, a1g, a2g, csf=False)
+    prepared = experts._impl.representation.value
+    x, _, wts = _inputs(tokens, 761 + min_blocks_per_mp)
+    props = torch.cuda.get_device_properties(device)
+    ordinal = device.index if device.index is not None else torch.cuda.current_device()
+    max_smem = int(getattr(props, "shared_memory_per_block_optin", 101376))
+
+    common = dict(
+        tokens=tokens,
+        topk=TOPK,
+        hidden_size=H,
+        intermediate_size=intermediate_size,
+        num_experts=E,
+        sms=1,
+        ordinal=ordinal,
+        fast_math=False,
+        terms=1,
+        warps=8,
+        block_m=64,
+        csf_inline_scales=False,
+        min_blocks_per_mp=min_blocks_per_mp,
+        max_shared_mem=max_smem,
+    )
+    launches_det = compile_w4a16_a4_prefill(**common, fused_topk_sum=False)
+    launches_fused = compile_w4a16_a4_prefill(**common, fused_topk_sum=True)
+    assert launches_fused.grid == min_blocks_per_mp
+    assert launches_fused.topk_sum == {}
+    assert launches_det.topk_sum and all(
+        item.discard_input for item in launches_det.topk_sum.values()
+    )
+
+    scratch_bytes = a4_prefill_scratch_bytes(
+        tokens=tokens,
+        topk=TOPK,
+        hidden_size=H,
+        intermediate_size=intermediate_size,
+        num_experts=E,
+        terms=1,
+        block_m=64,
+    )
+    cache13 = torch.empty(routes * H, dtype=torch.bfloat16, device=device)
+    cache2 = torch.empty(scratch_bytes, dtype=torch.uint8, device=device)
+    out_det = torch.full_like(x, float("nan"))
+    out_fused = torch.full_like(x, float("nan"))
+
+    cache13.view(torch.uint8).fill_(0x7F)
+    cache2.fill_(0x7F)
+    run_w4a16_a4_prefill(
+        x,
+        prepared,
+        wts,
+        ids,
+        a1_gscale=a1g,
+        a2_gscale=a2g,
+        intermediate_cache13=cache13,
+        intermediate_cache2=cache2,
+        output=out_det,
+        launches=launches_det,
+    )
+    cache2.fill_(0x7F)
+    run_w4a16_a4_prefill(
+        x,
+        prepared,
+        wts,
+        ids,
+        a1_gscale=a1g,
+        a2_gscale=a2g,
+        intermediate_cache13=torch.empty((0,), dtype=torch.bfloat16, device=device),
+        intermediate_cache2=cache2,
+        output=out_fused,
+        launches=launches_fused,
+    )
+    torch.cuda.synchronize(device)
+
+    assert torch.isfinite(out_fused.float()).all() and out_fused.float().abs().max() > 0
+    expected = _emulate(case, x, ids, wts, a1g, a2g, 1)
+    rel_ref = ((out_fused.double() - expected).norm() / expected.norm()).item()
+    rel_det = (
+        (out_fused.double() - out_det.double()).norm() / out_det.double().norm()
+    ).item()
+    max_abs = (out_fused.float() - out_det.float()).abs().max().item()
+    scale = out_det.float().abs().max().item()
+    assert rel_ref < 6e-3, rel_ref
+    assert rel_det < 6e-3, rel_det
+    assert max_abs < 0.03 * scale, (max_abs, scale)
+
+
+def test_w4a16_topk_sum_discard_input_tiling_and_cache_key(monkeypatch):
+    """W4A16TopKSumKernel(discard_input=True) enforces 128B/warp-aligned convergent
+    tiling across every while-loop iteration for hidden_size % 256 == 0 (preserving
+    vec8_tiles_h=2 prefill tiling), falls back cleanly otherwise, and isolates
+    compile_w4a16_topk_sum cache keys across (m, discard_input, vec8_tiles_h).
+    """
+    pytest.importorskip("cutlass")
+    pytest.importorskip("cuda.bindings.driver")
+    from b12x.moe._shared.kernels.w4a16.kernel import sum_launch
+    from b12x.moe._shared.kernels.w4a16.kernel.sum import W4A16TopKSumKernel
+
+    for hidden in (256, 512, 768, 1792, 2048, 2304, 2560, 2816, 4096, 5120, 5376):
+        packs = hidden // 8
+        for req_tiles_h in (None, 2, 14):
+            if req_tiles_h is not None and req_tiles_h > packs:
+                continue
+            k = W4A16TopKSumKernel(
+                topk=10,
+                hidden_size=hidden,
+                vec8_tiles_h=req_tiles_h,
+                discard_input=True,
+            )
+            assert k.discard_input_l2 is True
+            assert k.vec8_packs_per_tile % 32 == 0
+            assert k.vec8_threads == min(k.vec8_packs_per_tile, 256)
+            assert k.vec8_threads % 32 == 0
+            assert (
+                k.vec8_tiles_h
+                == (packs + k.vec8_packs_per_tile - 1) // k.vec8_packs_per_tile
+            )
+            if req_tiles_h is None:
+                want_ppt = 64 if packs >= 256 else 32
+                assert k.vec8_packs_per_tile == want_ppt
+            elif req_tiles_h == 2 and hidden >= 2048:
+                assert k.vec8_tiles_h == 2
+            assert (hidden * 2) % 128 == 0
+
+            seen_lines: set[int] = set()
+            for bidy in range(k.vec8_tiles_h):
+                tile_start = bidy * k.vec8_packs_per_tile
+                tile_end = min(tile_start + k.vec8_packs_per_tile, packs)
+                iters = (
+                    (k.vec8_packs_per_tile + k.vec8_threads - 1) // k.vec8_threads
+                ) + 1
+                for it in range(iters):
+                    for warp in range(k.vec8_threads // 32):
+                        base_pack = tile_start + it * k.vec8_threads + warp * 32
+                        active = [base_pack + lane < tile_end for lane in range(32)]
+                        assert all(active) or not any(active)
+                        if all(active):
+                            for lane in range(0, 32, 8):
+                                pack = base_pack + lane
+                                assert (pack * 16) % 128 == 0
+                                assert pack + 8 <= tile_end <= packs
+                                line = (pack * 16) // 128
+                                assert line not in seen_lines
+                                seen_lines.add(line)
+            assert seen_lines == set(range((hidden * 2) // 128))
+
+    # Spot-check key prefill vec8_tiles_h=2 and over-fine override geometries.
+    k2304_v2 = W4A16TopKSumKernel(
+        topk=10, hidden_size=2304, vec8_tiles_h=2, discard_input=True
+    )
+    assert (
+        k2304_v2.vec8_tiles_h,
+        k2304_v2.vec8_packs_per_tile,
+        k2304_v2.vec8_threads,
+    ) == (
+        2,
+        160,
+        160,
+    )
+    k2560_v2 = W4A16TopKSumKernel(
+        topk=10, hidden_size=2560, vec8_tiles_h=2, discard_input=True
+    )
+    assert (
+        k2560_v2.vec8_tiles_h,
+        k2560_v2.vec8_packs_per_tile,
+        k2560_v2.vec8_threads,
+    ) == (
+        2,
+        160,
+        160,
+    )
+    k5376_v2 = W4A16TopKSumKernel(
+        topk=10, hidden_size=5376, vec8_tiles_h=2, discard_input=True
+    )
+    assert (
+        k5376_v2.vec8_tiles_h,
+        k5376_v2.vec8_packs_per_tile,
+        k5376_v2.vec8_threads,
+    ) == (
+        2,
+        352,
+        256,
+    )
+    k2560_v14 = W4A16TopKSumKernel(
+        topk=10, hidden_size=2560, vec8_tiles_h=14, discard_input=True
+    )
+    assert (
+        k2560_v14.vec8_tiles_h,
+        k2560_v14.vec8_packs_per_tile,
+        k2560_v14.vec8_threads,
+    ) == (10, 32, 32)
+
+    # vec8_tiles_h validation runs before discard_input_l2 tiling.
+    for bad in (0, -1, False, True, 321):
+        with pytest.raises(ValueError, match="vec8_tiles_h"):
+            W4A16TopKSumKernel(
+                topk=10, hidden_size=2560, vec8_tiles_h=bad, discard_input=True
+            )
+
+    for hidden, req in (
+        (8, None),
+        (64, None),
+        (128, None),
+        (192, None),
+        (384, None),
+        (640, None),
+        (2056, 2),
+        (2432, 2),
+    ):
+        k_keep = W4A16TopKSumKernel(
+            topk=10, hidden_size=hidden, vec8_tiles_h=req, discard_input=False
+        )
+        k_disc = W4A16TopKSumKernel(
+            topk=10, hidden_size=hidden, vec8_tiles_h=req, discard_input=True
+        )
+        assert k_disc.discard_input_l2 is False
+        assert (
+            k_disc.vec8_tiles_h,
+            k_disc.vec8_packs_per_tile,
+            k_disc.vec8_threads,
+        ) == (
+            k_keep.vec8_tiles_h,
+            k_keep.vec8_packs_per_tile,
+            k_keep.vec8_threads,
+        )
+
+    k_default = W4A16TopKSumKernel(topk=10, hidden_size=2560, discard_input=False)
+    assert k_default.discard_input_l2 is False
+    assert (
+        k_default.vec8_tiles_h,
+        k_default.vec8_packs_per_tile,
+        k_default.vec8_threads,
+    ) == (14, 23, 64)
+
+    assert (
+        W4A16TopKSumKernel(
+            topk=10, hidden_size=2560, float32_output=True, discard_input=True
+        ).discard_input_l2
+        is False
+    )
+    assert (
+        W4A16TopKSumKernel(
+            topk=10,
+            hidden_size=2560,
+            element_dtype="fp16",
+            full_rotation=True,
+            num_experts=8,
+            discard_input=True,
+        ).discard_input_l2
+        is False
+    )
+    assert (
+        W4A16TopKSumKernel(
+            topk=33, hidden_size=2560, discard_input=True
+        ).discard_input_l2
+        is False
+    )
+
+    recorded = []
+
+    def _fake_compile(kernel, *_args, compile_spec, **_kwargs):
+        sentinel = object()
+        recorded.append((kernel, compile_spec, sentinel))
+        return sentinel
+
+    monkeypatch.setattr(sum_launch, "_SUM_CACHE", {})
+    monkeypatch.setattr(sum_launch, "b12x_compile", _fake_compile)
+    monkeypatch.setattr(sum_launch, "current_cuda_stream", lambda: None)
+    monkeypatch.setattr(
+        sum_launch, "attach_programs", lambda target, *_a, **_kw: target
+    )
+
+    res_64_keep = sum_launch.compile_w4a16_topk_sum(
+        m=64, topk=10, hidden_size=2560, apply_topk_weights=True, discard_input=False
+    )
+    res_64_disc = sum_launch.compile_w4a16_topk_sum(
+        m=64, topk=10, hidden_size=2560, apply_topk_weights=True, discard_input=True
+    )
+    res_128_keep = sum_launch.compile_w4a16_topk_sum(
+        m=128, topk=10, hidden_size=2560, apply_topk_weights=True, discard_input=False
+    )
+    res_128_disc = sum_launch.compile_w4a16_topk_sum(
+        m=128, topk=10, hidden_size=2560, apply_topk_weights=True, discard_input=True
+    )
+    res_128_disc_hit = sum_launch.compile_w4a16_topk_sum(
+        m=256, topk=10, hidden_size=2560, apply_topk_weights=True, discard_input=True
+    )
+    assert len(recorded) == 4
+    assert [entry[0].discard_input_l2 for entry in recorded] == [
+        False,
+        True,
+        False,
+        True,
+    ]
+    assert [entry[0].vec8_tiles_h for entry in recorded] == [14, 5, 2, 2]
+    assert all(
+        entry[1].kernel_id == "moe.w4a16.topk_sum" and entry[1].version == 11
+        for entry in recorded
+    )
+    assert len({entry[1].hash_key for entry in recorded}) == 4
+    assert len({entry[1].json_key for entry in recorded}) == 4
+    assert (res_64_keep.vec8_tiles_h, res_64_keep.discard_input) == (None, False)
+    assert (res_64_disc.vec8_tiles_h, res_64_disc.discard_input) == (None, True)
+    assert (res_128_keep.vec8_tiles_h, res_128_keep.discard_input) == (2, False)
+    assert (res_128_disc.vec8_tiles_h, res_128_disc.discard_input) == (2, True)
+    assert (res_128_disc_hit.vec8_tiles_h, res_128_disc_hit.discard_input) == (2, True)
+    assert (
+        len(
+            {
+                res_64_keep.compiled,
+                res_64_disc.compiled,
+                res_128_keep.compiled,
+                res_128_disc.compiled,
+            }
+        )
+        == 4
+    )
+    assert res_128_disc_hit.compiled is res_128_disc.compiled
+
+    cpu_fc2 = torch.empty((1, 10, 2560), dtype=torch.bfloat16)
+    cpu_out = torch.empty((1, 2560), dtype=torch.bfloat16)
+    cpu_wts = torch.ones((1, 10), dtype=torch.float32)
+    cpu_ids = torch.zeros((1, 10), dtype=torch.int32)
+    for launch_kwargs in ({}, {"allow_discard_input": False}):
+        with pytest.raises(ValueError, match="allow_discard_input=True"):
+            sum_launch._w4a16_topk_sum_launch_flat(
+                cpu_fc2,
+                cpu_out,
+                1,
+                10,
+                2560,
+                "bf16",
+                0,
+                num_experts=8,
+                topk_weights=cpu_wts,
+                route_expert_ids=cpu_ids,
+                launcher=res_128_disc,
+                **launch_kwargs,
+            )
+
+
+@pytest.mark.parametrize("hidden_size", [2560, 2304])
+@pytest.mark.parametrize("rows", [17, 128])
+def test_w4a16_topk_sum_discard_input_edges(hidden_size, rows, monkeypatch, tmp_path):
+    """W4A16TopKSumKernel(discard_input=True) matches discard_input=False bit-exact
+    across H=2560 and odd-512 H=2304 for both decode (m=17) and prefill vec8_tiles_h=2
+    (m=128) paths, covering duplicate expert IDs, n_act==0 (all -1/OOB), 4B-aligned
+    output, and 32B-unaligned (% 128 != 0) discard_ok==0 fallback, while
+    discard_input=False remains non-destructive.
+    """
+    pytest.importorskip("cutlass")
+    pytest.importorskip("cuda.bindings.driver")
+    device = require_b12x()
+    monkeypatch.setenv("B12X_COMPILE_CACHE_DIR", str(tmp_path))
+    from b12x.moe._shared.kernels.w4a16.kernel.sum_launch import (
+        _w4a16_topk_sum_launch_flat,
+        compile_w4a16_topk_sum,
+    )
+
+    topk, experts = 10, 8
+    gen = torch.Generator(device=device).manual_seed(809 + hidden_size + rows)
+    ids = torch.randint(
+        -2, experts + 2, (rows, topk), dtype=torch.int32, device=device, generator=gen
+    )
+    ids[0, :] = 3  # All routes select the same duplicate expert ID.
+    ids[1, :] = torch.tensor(
+        [-1, -7, experts, experts + 5, -1, -2, experts, -1, experts + 1, -9],
+        dtype=torch.int32,
+        device=device,
+    )  # n_act == 0 with mix of negative and OOB IDs.
+    valid = (ids >= 0) & (ids < experts)
+    values = (
+        torch.randn((rows, topk, hidden_size), device=device, generator=gen) * 0.5
+    ).to(torch.bfloat16)
+    values[~valid] = float("nan")
+    weights = torch.softmax(
+        torch.randn((rows, topk), device=device, generator=gen), dim=-1
+    ).float()
+
+    keep_launcher = compile_w4a16_topk_sum(
+        m=rows,
+        topk=topk,
+        hidden_size=hidden_size,
+        num_experts=experts,
+        route_ids_dtype=torch.int32,
+        apply_topk_weights=True,
+        discard_input=False,
+    )
+    disc_launcher = compile_w4a16_topk_sum(
+        m=rows,
+        topk=topk,
+        hidden_size=hidden_size,
+        num_experts=experts,
+        route_ids_dtype=torch.int32,
+        apply_topk_weights=True,
+        discard_input=True,
+    )
+    expected_v8t = 2 if rows >= 128 else None
+    assert (keep_launcher.vec8_tiles_h, keep_launcher.discard_input) == (
+        expected_v8t,
+        False,
+    )
+    assert (disc_launcher.vec8_tiles_h, disc_launcher.discard_input) == (
+        expected_v8t,
+        True,
+    )
+    stream = torch.cuda.current_stream(device).cuda_stream
+
+    def _launch(launcher, fc2_buf, out_buf, route_ids, *, allow_discard_input=False):
+        _w4a16_topk_sum_launch_flat(
+            fc2_buf,
+            out_buf,
+            rows,
+            topk,
+            hidden_size,
+            "bf16",
+            stream,
+            num_experts=experts,
+            topk_weights=weights,
+            route_expert_ids=route_ids,
+            launcher=launcher,
+            allow_discard_input=allow_discard_input,
+        )
+
+    # Non-destructive discard_input=False reference.
+    values_keep = values.clone()
+    values_bits = values.view(torch.uint16).clone()
+    out_keep = torch.full(
+        (rows, hidden_size), float("nan"), dtype=torch.bfloat16, device=device
+    )
+    _launch(keep_launcher, values_keep, out_keep, ids)
+
+    # Launching a destructive launcher without allow_discard_input=True fails closed.
+    with pytest.raises(ValueError, match="allow_discard_input=True"):
+        _launch(disc_launcher, values_keep, out_keep, ids)
+
+    # 128B-aligned discard_input=True path.
+    values_disc = values.clone()
+    assert values_disc.data_ptr() % 128 == 0
+    out_disc = torch.full_like(out_keep, float("nan"))
+    _launch(disc_launcher, values_disc, out_disc, ids, allow_discard_input=True)
+
+    # All-invalid batch (n_act == 0 for every token -> exact zeros).
+    all_invalid_ids = torch.full_like(ids, -1)
+    out_zero = torch.full_like(out_keep, float("nan"))
+    _launch(
+        disc_launcher,
+        values.clone(),
+        out_zero,
+        all_invalid_ids,
+        allow_discard_input=True,
+    )
+
+    # 4B-aligned (non-16B) output view with discard_input=True.
+    out_backing = torch.full(
+        (rows * hidden_size + 16,), float("nan"), dtype=torch.bfloat16, device=device
+    )
+    out_shift = next(
+        s
+        for s in range(16)
+        if (out_backing.data_ptr() + s * 2) % 4 == 0
+        and (out_backing.data_ptr() + s * 2) % 16 != 0
+    )
+    out_4b = out_backing[out_shift : out_shift + rows * hidden_size].view(
+        rows, hidden_size
+    )
+    _launch(disc_launcher, values.clone(), out_4b, ids, allow_discard_input=True)
+
+    # 32B-unaligned (% 128 == 32, % 16 == 0) input slice -> discard_ok == 0 fallback.
+    fc2_backing = torch.empty(
+        rows * topk * hidden_size + 64, dtype=torch.bfloat16, device=device
+    )
+    shift_32 = next(
+        s for s in range(64) if (fc2_backing.data_ptr() + s * 2) % 128 == 32
+    )
+    fc2_unaligned = fc2_backing[shift_32 : shift_32 + rows * topk * hidden_size].view(
+        rows, topk, hidden_size
+    )
+    assert fc2_unaligned.data_ptr() % 16 == 0 and fc2_unaligned.data_ptr() % 128 == 32
+    fc2_unaligned.copy_(values)
+    out_unaligned = torch.full_like(out_keep, float("nan"))
+    _launch(disc_launcher, fc2_unaligned, out_unaligned, ids, allow_discard_input=True)
+
+    torch.cuda.synchronize(device)
+
+    assert torch.equal(values_keep.view(torch.uint16), values_bits)
+    assert torch.equal(out_disc, out_keep)
+    assert torch.all(out_disc[1] == 0)
+    assert torch.all(out_zero == 0)
+    assert torch.equal(out_4b, out_keep)
+    assert torch.equal(out_unaligned, out_keep)
+    assert torch.equal(fc2_unaligned.view(torch.uint16), values_bits)
+
+    ref_f64 = (
+        values.double().masked_fill(~valid[..., None], 0.0)
+        * weights.double()[..., None]
+    ).sum(dim=1)
+    torch.testing.assert_close(out_disc.double(), ref_f64, rtol=2e-2, atol=2e-2)
+
+
+def test_w4a16_topk_sum_discard_input_overlap_guard(monkeypatch, tmp_path):
+    """Runtime non-overlap guard suppresses discard.global.L2 across all three
+    overlapping pointer geometries (out == fc2, fc2 < out < fc2_end, out < fc2 < out_end).
+    """
+    pytest.importorskip("cutlass")
+    pytest.importorskip("cuda.bindings.driver")
+    device = require_b12x()
+    monkeypatch.setenv("B12X_COMPILE_CACHE_DIR", str(tmp_path))
+    from b12x.moe._shared.kernels.w4a16.kernel.sum_launch import (
+        _w4a16_topk_sum_launch_flat,
+        compile_w4a16_topk_sum,
+    )
+
+    rows, topk, hidden, experts = 1, 4, 256, 8
+    gen = torch.Generator(device=device).manual_seed(823)
+    base_vals = (
+        torch.randn((rows, topk, hidden), device=device, generator=gen) * 0.5
+    ).to(torch.bfloat16)
+    weights = torch.tensor([[0.4, 0.3, 0.2, 0.1]], dtype=torch.float32, device=device)
+
+    keep_launcher = compile_w4a16_topk_sum(
+        m=rows,
+        topk=topk,
+        hidden_size=hidden,
+        num_experts=experts,
+        route_ids_dtype=torch.int32,
+        apply_topk_weights=True,
+        discard_input=False,
+    )
+    disc_launcher = compile_w4a16_topk_sum(
+        m=rows,
+        topk=topk,
+        hidden_size=hidden,
+        num_experts=experts,
+        route_ids_dtype=torch.int32,
+        apply_topk_weights=True,
+        discard_input=True,
+    )
+    stream = torch.cuda.current_stream(device).cuda_stream
+
+    def _ref(route_ids):
+        out = torch.empty((rows, hidden), dtype=torch.bfloat16, device=device)
+        _w4a16_topk_sum_launch_flat(
+            base_vals,
+            out,
+            rows,
+            topk,
+            hidden,
+            "bf16",
+            stream,
+            num_experts=experts,
+            topk_weights=weights,
+            route_expert_ids=route_ids,
+            launcher=keep_launcher,
+        )
+        return out
+
+    buf = torch.empty((topk + 1) * hidden + 64, dtype=torch.bfloat16, device=device)
+    off = next(s for s in range(64) if (buf.data_ptr() + s * 2) % 128 == 0)
+
+    # Case 1: out_base == fc2_base (single CTA/warp; each lane reads all routes before storing).
+    ids_eq = torch.tensor([[0, 2, 5, 7]], dtype=torch.int32, device=device)
+    fc2_eq = buf[off : off + topk * hidden].view(rows, topk, hidden)
+    out_eq = buf[off : off + hidden].view(rows, hidden)
+    assert fc2_eq.data_ptr() % 128 == 0 and out_eq.data_ptr() == fc2_eq.data_ptr()
+    fc2_eq.copy_(base_vals)
+    ref_eq = _ref(ids_eq)
+    _w4a16_topk_sum_launch_flat(
+        fc2_eq,
+        out_eq,
+        rows,
+        topk,
+        hidden,
+        "bf16",
+        stream,
+        num_experts=experts,
+        topk_weights=weights,
+        route_expert_ids=ids_eq,
+        launcher=disc_launcher,
+        allow_discard_input=True,
+    )
+    torch.cuda.synchronize(device)
+    assert torch.equal(out_eq, ref_eq)
+
+    # Case 2: fc2_base < out_base < fc2_base + fc2_bytes (aliases invalid/unread route 1).
+    ids_hi = torch.tensor([[2, -1, 5, -1]], dtype=torch.int32, device=device)
+    fc2_hi = buf[off : off + topk * hidden].view(rows, topk, hidden)
+    out_hi = buf[off + hidden : off + 2 * hidden].view(rows, hidden)
+    assert fc2_hi.data_ptr() % 128 == 0
+    assert (
+        fc2_hi.data_ptr() < out_hi.data_ptr() < fc2_hi.data_ptr() + fc2_hi.numel() * 2
+    )
+    fc2_hi.copy_(base_vals)
+    snap_hi = fc2_hi.view(torch.uint16).clone()
+    ref_hi = _ref(ids_hi)
+    _w4a16_topk_sum_launch_flat(
+        fc2_hi,
+        out_hi,
+        rows,
+        topk,
+        hidden,
+        "bf16",
+        stream,
+        num_experts=experts,
+        topk_weights=weights,
+        route_expert_ids=ids_hi,
+        launcher=disc_launcher,
+        allow_discard_input=True,
+    )
+    torch.cuda.synchronize(device)
+    assert torch.equal(out_hi, ref_hi)
+    assert torch.equal(fc2_hi[0, 0].view(torch.uint16), snap_hi[0, 0])
+    assert torch.equal(fc2_hi[0, 2].view(torch.uint16), snap_hi[0, 2])
+
+    # Case 3: out_base < fc2_base < out_base + out_bytes (overlaps invalid/unread route 0).
+    ids_lo = torch.tensor([[-1, 2, 5, -1]], dtype=torch.int32, device=device)
+    out_lo = buf[off : off + hidden].view(rows, hidden)
+    fc2_lo = buf[off + 128 : off + 128 + topk * hidden].view(rows, topk, hidden)
+    assert fc2_lo.data_ptr() % 128 == 0
+    assert (
+        out_lo.data_ptr() < fc2_lo.data_ptr() < out_lo.data_ptr() + out_lo.numel() * 2
+    )
+    fc2_lo.copy_(base_vals)
+    snap_lo = fc2_lo.view(torch.uint16).clone()
+    ref_lo = _ref(ids_lo)
+    _w4a16_topk_sum_launch_flat(
+        fc2_lo,
+        out_lo,
+        rows,
+        topk,
+        hidden,
+        "bf16",
+        stream,
+        num_experts=experts,
+        topk_weights=weights,
+        route_expert_ids=ids_lo,
+        launcher=disc_launcher,
+        allow_discard_input=True,
+    )
+    torch.cuda.synchronize(device)
+    assert torch.equal(out_lo, ref_lo)
+    assert torch.equal(fc2_lo[0, 1].view(torch.uint16), snap_lo[0, 1])
+    assert torch.equal(fc2_lo[0, 2].view(torch.uint16), snap_lo[0, 2])
+
+
+@pytest.mark.parametrize("hidden_size,tokens", [(2560, 129), (2304, 129), (2304, 67)])
+def test_a4_prefill_discard_input_multi_replay_cuda_graph(
+    hidden_size, tokens, monkeypatch, tmp_path
+):
+    """5x CUDA-graph replay with fresh inputs without re-initializing intermediate_cache13
+    between replays verifies FC2 cleanly overwrites L2-discarded scratch rows at H=2560
+    and odd-512 H=2304 across both prefill vec8_tiles_h=2 (M=129) and decode (M=67) paths.
+    """
+    pytest.importorskip("cutlass")
+    pytest.importorskip("cuda.bindings.driver")
+    device = require_b12x()
+    monkeypatch.setenv("B12X_COMPILE_CACHE_DIR", str(tmp_path))
+    from b12x.moe._shared.kernels.w4a16.prefill_a4 import (
+        compile_w4a16_a4_prefill,
+        run_w4a16_a4_prefill,
+    )
+
+    topk, inter = 4, 256
+    case = _make_case(
+        901 + hidden_size + tokens,
+        intermediate_size=inter,
+        hidden_size=hidden_size,
+        num_experts=E,
+        top_k=topk,
+    )
+    a1g, a2g = _scales(case)
+    experts = _prepare(case, a1g, a2g, csf=False)
+    prepared = experts._impl.representation.value
+
+    props = torch.cuda.get_device_properties(device)
+    sms = int(props.multi_processor_count)
+    ordinal = device.index if device.index is not None else torch.cuda.current_device()
+    max_smem = int(getattr(props, "shared_memory_per_block_optin", 101376))
+
+    launches = compile_w4a16_a4_prefill(
+        tokens=tokens,
+        topk=topk,
+        hidden_size=hidden_size,
+        intermediate_size=inter,
+        num_experts=E,
+        sms=sms,
+        ordinal=ordinal,
+        fast_math=False,
+        terms=1,
+        block_m=64,
+        csf_inline_scales=False,
+        max_shared_mem=max_smem,
+    )
+    expected_v8t = 2 if tokens >= 128 else None
+    assert launches.topk_sum[torch.int32].vec8_tiles_h == expected_v8t
+    assert launches.topk_sum[torch.int32].discard_input is True
+
+    x_buf, ids_buf, wts_buf = _inputs(tokens, 907, hidden_size, E, topk)
+    cache13_g = torch.empty(
+        tokens * topk * hidden_size, dtype=torch.bfloat16, device=device
+    )
+    assert cache13_g.data_ptr() % 128 == 0
+    cache2_g = torch.empty(
+        launches.scratch_bytes(tokens), dtype=torch.uint8, device=device
+    )
+    out_g = torch.empty_like(x_buf)
+    cache13_g.view(torch.uint8).fill_(0x7F)
+    cache2_g.fill_(0x7F)
+
+    run_w4a16_a4_prefill(
+        x_buf,
+        prepared,
+        wts_buf,
+        ids_buf,
+        a1_gscale=a1g,
+        a2_gscale=a2g,
+        intermediate_cache13=cache13_g,
+        intermediate_cache2=cache2_g,
+        output=out_g,
+        launches=launches,
+    )
+    torch.cuda.synchronize(device)
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        run_w4a16_a4_prefill(
+            x_buf,
+            prepared,
+            wts_buf,
+            ids_buf,
+            a1_gscale=a1g,
+            a2_gscale=a2g,
+            intermediate_cache13=cache13_g,
+            intermediate_cache2=cache2_g,
+            output=out_g,
+            launches=launches,
+        )
+
+    cache13_e = torch.empty_like(cache13_g)
+    cache2_e = torch.empty_like(cache2_g)
+    out_e = torch.empty_like(x_buf)
+    try:
+        for step in range(5):
+            nx, nids, nwts = _inputs(tokens, 920 + step, hidden_size, E, topk)
+            x_buf.copy_(nx)
+            ids_buf.copy_(nids)
+            wts_buf.copy_(nwts)
+            out_g.fill_(float("nan"))
+            graph.replay()
+
+            cache13_e.view(torch.uint8).fill_(0x7F)
+            cache2_e.fill_(0x7F)
+            out_e.fill_(float("nan"))
+            run_w4a16_a4_prefill(
+                nx,
+                prepared,
+                nwts,
+                nids,
+                a1_gscale=a1g,
+                a2_gscale=a2g,
+                intermediate_cache13=cache13_e,
+                intermediate_cache2=cache2_e,
+                output=out_e,
+                launches=launches,
+            )
+            torch.cuda.synchronize(device)
+            assert torch.isfinite(out_g).all() and torch.count_nonzero(out_g)
+            assert torch.equal(out_g, out_e)
+
+        expected = _emulate(case, nx, nids, nwts, a1g, a2g, 1)
+        rel = ((out_g.double() - expected).norm() / expected.norm()).item()
+        assert rel < 4e-3, rel
+    finally:
+        graph.reset()

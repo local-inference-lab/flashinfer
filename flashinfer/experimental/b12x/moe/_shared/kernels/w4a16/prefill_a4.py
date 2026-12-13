@@ -44,7 +44,6 @@ directly into ``[tokens, H]`` ``output`` when ``fused_topk_sum=True``.
 from __future__ import annotations
 
 from dataclasses import dataclass
-import math
 
 import cuda.bindings.driver as cuda
 import torch
@@ -91,8 +90,8 @@ from b12x.moe._shared.kernels.w4a16.prefill_a4_config import (
     a4_prefill_enabled,
     a4_prefill_fused_sum_enabled,
     a4_prefill_supported,
-    a4_prefill_terms,
-    a4_prefill_warps,
+    a4_prefill_terms as a4_prefill_terms,
+    a4_prefill_warps as a4_prefill_warps,
     tensors_overlap,
     validate_prequant_a4_inputs,
 )
@@ -2027,7 +2026,7 @@ def _carve_sizes(
     for size in sizes:
         offsets.append(offset)
         offset = (offset + size + 255) // 256 * 256
-    return tuple(zip(offsets, sizes)), offset
+    return tuple(zip(offsets, sizes, strict=True)), offset
 
 
 def a4_prefill_scratch_bytes(
