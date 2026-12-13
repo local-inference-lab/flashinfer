@@ -1966,6 +1966,7 @@ def compile_w4a16_a4_prefill(
                 element_dtype="bf16",
                 apply_topk_weights=True,
                 route_ids_dtype=ids_dtype,
+                discard_input=True,
             )
             for ids_dtype in (torch.int32, torch.int64)
         }
@@ -2375,6 +2376,7 @@ def run_w4a16_a4_prefill(
             route_expert_ids=topk_ids.view(-1),
             num_experts=launches.num_experts,
             launcher=launches.topk_sum[topk_ids.dtype],
+            allow_discard_input=True,
         )
     return output
 

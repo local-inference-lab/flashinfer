@@ -53,6 +53,7 @@ class W4A16TopKSumCompileResult:
     broadcast_svh: bool = False
     apply_topk_weights: bool = False
     vec8_tiles_h: int | None = None
+    discard_input: bool = False
 
 
 @dataclass(frozen=True)
