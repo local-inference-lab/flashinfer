@@ -9,7 +9,10 @@ from global/L2.
 
 from __future__ import annotations
 
-from dataclasses import replace
+from contextlib import suppress
+from dataclasses import dataclass, replace
+import threading
+import weakref
 
 import cuda.bindings.driver as cuda
 import cutlass
@@ -15604,32 +15607,178 @@ def _extract_mxfp8_wo_buffers(
             f"{expected_sp_shape}, got {tuple(scale_phys_6d.shape)}"
         )
     scale_phys_u8 = scale_phys_6d.view(torch.uint8).reshape(-1)
+    if scale_rows_u8 is not None:
+        _require_disjoint_storage(
+            "mxfp8_wo_out.scale_rows",
+            scale_rows_u8,
+            "mxfp8_wo_out.scale_mma",
+            scale_phys_u8,
+        )
     return values_u8, scale_rows_u8, scale_phys_u8, hpg, m_tiles
 
 
+_PREFILL_MG_LAUNCH_META: dict[
+    int, tuple[weakref.ReferenceType[object], tuple[bool, bool, bool, bool, bool]]
+] = {}
+_PREFILL_MG_LAUNCH_META_LOCK = threading.RLock()
+
+
+def _record_prefill_mg_meta(
+    program: object,
+    *,
+    fuse_q_rope: bool,
+    fuse_mxfp8_out: bool,
+    fuse_mxfp8_wo: bool,
+    mxfp8_write_scale_rows: bool,
+    has_extra: bool,
+) -> None:
+    meta = (
+        bool(fuse_q_rope),
+        bool(fuse_mxfp8_out),
+        bool(fuse_mxfp8_wo),
+        bool(mxfp8_write_scale_rows),
+        bool(has_extra),
+    )
+    prog_id = id(program)
+
+    def _evict(ref: weakref.ReferenceType[object], key: int = prog_id) -> None:
+        with _PREFILL_MG_LAUNCH_META_LOCK:
+            entry = _PREFILL_MG_LAUNCH_META.get(key)
+            if entry is not None and entry[0] is ref:
+                _PREFILL_MG_LAUNCH_META.pop(key, None)
+
+    try:
+        ref = weakref.ref(program, _evict)
+    except TypeError:
+        return
+    with _PREFILL_MG_LAUNCH_META_LOCK:
+        _PREFILL_MG_LAUNCH_META[prog_id] = (ref, meta)
+
+
+def _lookup_prefill_mg_meta(
+    program: object,
+) -> tuple[bool, bool, bool, bool, bool] | None:
+    with _PREFILL_MG_LAUNCH_META_LOCK:
+        entry = _PREFILL_MG_LAUNCH_META.get(id(program))
+        if entry is not None and entry[0]() is program:
+            return entry[1]
+    return None
+
+
+@dataclass(frozen=True)
+class PrefillMgLaunch:
+    """Prepared native MG prefill executable handle for direct b12x replay."""
+
+    program: object
+    fuse_q_rope: bool = False
+    fuse_mxfp8_out: bool = False
+    fuse_mxfp8_wo: bool = False
+    mxfp8_write_scale_rows: bool = True
+    has_extra: bool = False
+
+    @property
+    def __b12x_programs__(self):
+        return getattr(self.program, "__b12x_programs__", ())
+
+    @property
+    def __b12x_dependencies__(self):
+        return (self.program,)
+
+
+def _tensor_byte_span(tensor: torch.Tensor) -> tuple[int, int] | None:
+    from torch._subclasses.fake_tensor import FakeTensor
+
+    if (
+        tensor.numel() == 0
+        or isinstance(tensor, FakeTensor)
+        or getattr(tensor, "is_meta", False)
+        or hasattr(tensor, "fake_mode")
+    ):
+        return None
+    elem = int(tensor.element_size())
+    base = int(tensor.data_ptr())
+    if tensor.is_contiguous():
+        return base, base + int(tensor.numel()) * elem
+    max_offset = 0
+    for size, stride in zip(tensor.shape, tensor.stride(), strict=True):
+        if int(size) > 1:
+            max_offset += (int(size) - 1) * abs(int(stride))
+    return base, base + (max_offset + 1) * elem
+
+
+def _require_disjoint_storage(
+    name_a: str, a: torch.Tensor, name_b: str, b: torch.Tensor
+) -> None:
+    span_a = _tensor_byte_span(a)
+    span_b = _tensor_byte_span(b)
+    if span_a is None or span_b is None:
+        return
+    if span_a[0] < span_b[1] and span_b[0] < span_a[1]:
+        raise ValueError(
+            f"{name_a} and {name_b} must not overlap in storage "
+            f"(byte ranges [{span_a[0]}, {span_a[1]}) and [{span_b[0]}, {span_b[1]}))"
+        )
+
+
 def _normalize_q_angles(
-    q_angles: torch.Tensor, *, num_tokens: int, device: torch.device
+    q_angles: torch.Tensor,
+    *,
+    num_tokens: int,
+    device: torch.device,
+    require_contiguous: bool = False,
+    name: str = "q_angles",
 ) -> torch.Tensor:
     if q_angles.ndim == 3 and tuple(q_angles.shape[1:]) == (2, 32):
+        if require_contiguous and (
+            not q_angles.is_contiguous()
+            or tuple(int(s) for s in q_angles.stride()) != (64, 32, 1)
+        ):
+            raise ValueError(
+                f"retained SM120 sparse MLA MG {name} must be contiguous with "
+                f"shape ({int(num_tokens)}, 2, 32) and stride (64, 32, 1), got "
+                f"shape {tuple(q_angles.shape)} and stride {tuple(q_angles.stride())}"
+            )
         q_angles = q_angles.reshape(int(q_angles.shape[0]), 64)
     if q_angles.ndim != 2 or int(q_angles.shape[1]) != 64:
         raise ValueError(
-            f"SM120 sparse MLA MG q_angles must have shape (T, 64) or (T, 2, 32), got {tuple(q_angles.shape)}"
+            f"SM120 sparse MLA MG {name} must have shape (T, 64) or (T, 2, 32), got {tuple(q_angles.shape)}"
         )
     if int(q_angles.shape[0]) != int(num_tokens):
         raise ValueError(
-            f"SM120 sparse MLA MG q_angles rows ({int(q_angles.shape[0])}) != num_tokens ({int(num_tokens)})"
+            f"SM120 sparse MLA MG {name} rows ({int(q_angles.shape[0])}) != num_tokens ({int(num_tokens)})"
         )
     if q_angles.dtype != torch.float32:
         raise TypeError(
-            f"SM120 sparse MLA MG q_angles must be float32, got {q_angles.dtype}"
+            f"SM120 sparse MLA MG {name} must be float32, got {q_angles.dtype}"
         )
     if q_angles.device != device:
         raise ValueError(
-            f"SM120 sparse MLA MG q_angles device {q_angles.device} != q device {device}"
+            f"SM120 sparse MLA MG {name} device {q_angles.device} != q device {device}"
         )
-    if int(q_angles.stride(1)) != 1 or int(q_angles.stride(0)) % 4 != 0:
+    if require_contiguous:
+        if not q_angles.is_contiguous() or tuple(int(s) for s in q_angles.stride()) != (
+            64,
+            1,
+        ):
+            raise ValueError(
+                f"retained SM120 sparse MLA MG {name} must be contiguous with "
+                f"shape ({int(num_tokens)}, 64) and stride (64, 1), got "
+                f"shape {tuple(q_angles.shape)} and stride {tuple(q_angles.stride())}"
+            )
+    elif int(q_angles.stride(1)) != 1 or int(q_angles.stride(0)) % 4 != 0:
         q_angles = q_angles.contiguous()
+    from torch._subclasses.fake_tensor import FakeTensor
+
+    if (
+        q_angles.numel()
+        and not (
+            isinstance(q_angles, FakeTensor)
+            or getattr(q_angles, "is_meta", False)
+            or hasattr(q_angles, "fake_mode")
+        )
+        and int(q_angles.data_ptr()) % 16 != 0
+    ):
+        raise ValueError(f"SM120 sparse MLA MG {name} requires 16-byte aligned storage")
     return q_angles
 
 
@@ -15756,7 +15905,18 @@ def _sparse_mla_prefill_mg_flat_launch(
             "SM120 sparse MLA MG dual-cache prefill requires num_main_tiles>=1 "
             f"(topk>=1); got num_main_tiles={num_main_tiles}"
         )
+    retained_mode = prepared is not None or compile_only_launches_enabled()
     fuse_q_rope = q_angles is not None
+    fuse_mxfp8_out = out_mxfp8_values is not None or out_mxfp8_scale_mma is not None
+    fuse_mxfp8_wo = mxfp8_wo_out is not None
+    if fuse_mxfp8_out and fuse_mxfp8_wo:
+        raise ValueError(
+            "mxfp8_wo_out and out_mxfp8_values/out_mxfp8_scale_mma are mutually exclusive"
+        )
+    if fuse_mxfp8_wo and fuse_q_rope:
+        raise ValueError(
+            "fused MLA->MXFP8 WO output does not support fused Q-RoPE (q_angles)"
+        )
     q_angles_2d: torch.Tensor | None = None
     if fuse_q_rope:
         if int(traits.compute_mode) != int(ComputeMode.BF16) or bool(
@@ -15774,15 +15934,12 @@ def _sparse_mla_prefill_mg_flat_launch(
                 f"(got d_nope={traits.d_nope}, d_rope={traits.d_rope})"
             )
         q_angles_2d = _normalize_q_angles(
-            q_angles, num_tokens=int(q.shape[0]), device=q.device
+            q_angles,
+            num_tokens=int(q.shape[0]),
+            device=q.device,
+            require_contiguous=retained_mode,
         )
 
-    fuse_mxfp8_out = out_mxfp8_values is not None or out_mxfp8_scale_mma is not None
-    fuse_mxfp8_wo = mxfp8_wo_out is not None
-    if fuse_mxfp8_out and fuse_mxfp8_wo:
-        raise ValueError(
-            "mxfp8_wo_out and out_mxfp8_values/out_mxfp8_scale_mma are mutually exclusive"
-        )
     mxfp8_val_flat: torch.Tensor | None = None
     mxfp8_sc_flat: torch.Tensor | None = None
     inv_rope_angles_2d: torch.Tensor | None = None
@@ -15920,7 +16077,11 @@ def _sparse_mla_prefill_mg_flat_launch(
             )
         num_tok = int(q.shape[0])
         inv_rope_angles_2d = _normalize_q_angles(
-            inv_rope_angles, num_tokens=num_tok, device=q.device
+            inv_rope_angles,
+            num_tokens=num_tok,
+            device=q.device,
+            require_contiguous=retained_mode,
+            name="inv_rope_angles",
         )
         mxfp8_m_tiles = (num_tok + 127) // 128
         if out_mxfp8_values.ndim == 2:
@@ -16337,10 +16498,79 @@ def _sparse_mla_prefill_mg_flat_launch(
     else:
         entry = kernel.call_dual if has_extra else kernel
     if prepared is not None:
-        return run_compiled(prepared, args)
-    return b12x_launch(
+        if isinstance(prepared, PrefillMgLaunch):
+            prepared_meta = (
+                prepared.fuse_q_rope,
+                prepared.fuse_mxfp8_out,
+                prepared.fuse_mxfp8_wo,
+                bool(prepared.mxfp8_write_scale_rows),
+                bool(prepared.has_extra),
+            )
+            prepared_program = prepared.program
+        else:
+            prepared_meta = _lookup_prefill_mg_meta(prepared)
+            if prepared_meta is None:
+                raise ValueError(
+                    "SM120 sparse MLA MG retained replay requires PrefillMgLaunch or a "
+                    "launcher with recorded specialization metadata"
+                )
+            prepared_program = prepared
+        (
+            prepared_fuse_q_rope,
+            prepared_fuse_mxfp8_out,
+            prepared_fuse_mxfp8_wo,
+            prepared_write_scale_rows,
+            prepared_has_extra,
+        ) = prepared_meta
+        if prepared_fuse_q_rope != fuse_q_rope:
+            raise ValueError(
+                "SM120 sparse MLA MG replay q_angles presence differs from prepared plan"
+            )
+        if prepared_fuse_mxfp8_out != fuse_mxfp8_out:
+            raise ValueError(
+                "SM120 sparse MLA MG replay MXFP8 output mode differs from prepared plan"
+            )
+        if prepared_fuse_mxfp8_wo != fuse_mxfp8_wo:
+            raise ValueError(
+                "SM120 sparse MLA MG replay MXFP8 WO output mode differs from prepared plan"
+            )
+        if (
+            fuse_mxfp8_wo
+            and (mxfp8_scale_rows_u8 is not None) != prepared_write_scale_rows
+        ):
+            raise ValueError(
+                "SM120 sparse MLA MG replay mxfp8_wo_out.scale_rows presence "
+                "differs from prepared plan"
+            )
+        if prepared_has_extra != has_extra:
+            raise ValueError(
+                "SM120 sparse MLA MG replay extra-KV cache presence differs from prepared plan"
+            )
+        return run_compiled(prepared_program, args)
+    compiled = b12x_launch(
         entry, compile_spec=compile_spec, compile_args=args, runtime_args=args
     )
+    if compile_only_launches_enabled():
+        write_scale_rows = (
+            True if not fuse_mxfp8_wo else (mxfp8_scale_rows_u8 is not None)
+        )
+        _record_prefill_mg_meta(
+            compiled,
+            fuse_q_rope=fuse_q_rope,
+            fuse_mxfp8_out=fuse_mxfp8_out,
+            fuse_mxfp8_wo=fuse_mxfp8_wo,
+            mxfp8_write_scale_rows=write_scale_rows,
+            has_extra=has_extra,
+        )
+        return PrefillMgLaunch(
+            program=compiled,
+            fuse_q_rope=fuse_q_rope,
+            fuse_mxfp8_out=fuse_mxfp8_out,
+            fuse_mxfp8_wo=fuse_mxfp8_wo,
+            mxfp8_write_scale_rows=write_scale_rows,
+            has_extra=has_extra,
+        )
+    return compiled
 
 
 @torch.library.custom_op(

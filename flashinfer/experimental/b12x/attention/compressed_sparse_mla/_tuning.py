@@ -177,6 +177,7 @@ def _sm121_decode_single_pass_supported(
         compute_capability=device.compute_capability,
         cache_format=query.cache_format,
         indexed_cache_present=query.indexed_cache_present,
+        q_angles_present=query.q_angles_present,
     )
 
 
@@ -201,6 +202,8 @@ def _single_pass(query: SparseMlaQuery, device: DeviceIdentity | None) -> bool:
         else None,
         compute_capability=(0, 0) if device is None else device.compute_capability,
         cache_format=query.cache_format,
+        indexed_cache_present=query.indexed_cache_present,
+        q_angles_present=query.q_angles_present,
     )
 
 
@@ -217,6 +220,38 @@ def _split_config(query: SparseMlaQuery, max_chunks: int):
     )
 
 
+def _fused_mxfp8_wo_q_angles_supported(query: SparseMlaQuery) -> bool:
+    return (
+        query.cache_format == "deepseek_v41"
+        and query.mode in ("extend", "verify", "draft_extend")
+        and query.num_q_heads == 24
+        and query.swa_width > 0
+        and query.qk_head_dim == 512
+        and bool(query.q_stride)
+        and query.q_stride[-1] == 1
+    )
+
+
+def _single_pass_q_angles_compatible(
+    query: SparseMlaQuery,
+    v41_compute_mode: str,
+) -> bool:
+    if not query.q_angles_present:
+        return True
+    if query.fused_mxfp8_wo:
+        return _fused_mxfp8_wo_q_angles_supported(query) and v41_compute_mode == "bf16"
+    if query.cache_format == "deepseek_v41":
+        return v41_compute_mode == "bf16"
+    from b12x.attention._shared.mla.prefill import (
+        dsv4_single_pass_q_angles_supported,
+    )
+
+    return dsv4_single_pass_q_angles_supported(
+        swa_width=query.swa_width,
+        has_indexed=query.indexed_cache_present,
+    )
+
+
 def _default_config(
     query: SparseMlaQuery, device: DeviceIdentity | None
 ) -> SparseMlaConfig:
@@ -228,7 +263,22 @@ def _default_config(
     is_sm121 = capability == (12, 1)
     is_sm12x = capability in ((12, 0), (12, 1))
     compute_mode = (
-        ("bf16" if is_sm12x and query.cache_format == "deepseek_v41" else "fp8")
+        (
+            "bf16"
+            if query.cache_format == "deepseek_v41"
+            and (
+                is_sm12x
+                or (
+                    single_pass
+                    and query.q_angles_present
+                    and (
+                        not query.fused_mxfp8_wo
+                        or _fused_mxfp8_wo_q_angles_supported(query)
+                    )
+                )
+            )
+            else "fp8"
+        )
         if query.compute_mode == "auto"
         else query.compute_mode
     )
@@ -376,6 +426,41 @@ def _validate_query(query: SparseMlaQuery, _device: DeviceIdentity | None) -> No
         raise ValueError("compressed MLA tensor alignments must be positive")
     if query.q_alignment % 16:
         raise ValueError("compressed MLA Q requires 16-byte alignment")
+    if (
+        query.cache_format == "deepseek_v41"
+        and query.mode in ("extend", "verify", "draft_extend")
+        and query.swa_width == 0
+    ):
+        raise ValueError("DeepSeek V4.1 single-pass prefill requires swa_width > 0")
+    if (
+        query.fused_mxfp8_wo
+        and query.q_angles_present
+        and not _fused_mxfp8_wo_q_angles_supported(query)
+    ):
+        raise ValueError(
+            "fused MLA->MXFP8 WO output does not support fused Q-RoPE (q_angles) "
+            "except on 24-head DeepSeek V4.1 BF16 H24 prefill"
+        )
+    if (
+        query.cache_format == "deepseek_v4"
+        and query.mode in ("extend", "verify", "draft_extend")
+        and query.q_angles_present
+        and not query.fused_mxfp8_wo
+    ):
+        from b12x.attention._shared.mla.prefill import (
+            dsv4_single_pass_q_angles_supported,
+        )
+
+        if not dsv4_single_pass_q_angles_supported(
+            swa_width=query.swa_width,
+            has_indexed=query.indexed_cache_present,
+        ):
+            raise ValueError(
+                "DeepSeek V4 single-pass prefill fused Q-RoPE (q_angles) requires "
+                "BF16-QK containers (SWA-only swa_width==128 or dual-cache "
+                f"swa_width<=512), got swa_width={query.swa_width} with "
+                f"indexed_cache_present={query.indexed_cache_present}"
+            )
 
 
 def _validate_config(
@@ -424,6 +509,10 @@ def _validate_config(
             "swa32_pipe requires single-pass deepseek_v41 bf16 with num_q_heads % 32 == 0"
         )
     if config.single_pass:
+        if not _single_pass_q_angles_compatible(query, config.v41_compute_mode):
+            raise ValueError(
+                "single-pass fused Q-RoPE (q_angles) requires BF16 compute mode"
+            )
         if config.max_chunks_per_row != 1 or config.split_chunk_size != 1:
             raise ValueError("single-pass compressed MLA has no split workspace")
         return
@@ -495,6 +584,11 @@ def _parameters(query: SparseMlaQuery, device: DeviceIdentity | None) -> Paramet
             and query.num_q_heads % 32 == 0
         )
 
+    def q_angles_valid(choice):
+        return (not choice["single_pass"]) or _single_pass_q_angles_compatible(
+            query, choice["v41_compute_mode"]
+        )
+
     return ParameterSpace.create(
         TUNING.knobs,
         values={
@@ -505,7 +599,11 @@ def _parameters(query: SparseMlaQuery, device: DeviceIdentity | None) -> Paramet
             "v41_heads_per_block": head_blocks,
             "swa32_pipe": swa32_pipes,
         },
-        predicates=(lambda choice: triple(choice) in legal, swa32_valid),
+        predicates=(
+            lambda choice: triple(choice) in legal,
+            swa32_valid,
+            q_angles_valid,
+        ),
         efficiency_predicates=(lambda choice: triple(choice) in raced,),
         autotune_effort=query.autotune_effort,
     )

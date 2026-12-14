@@ -33,7 +33,13 @@ from ._scratch import (
     B12XCompressedSparseMLAScratchCaps,
     plan_compressed_sparse_mla_scratch,
 )
-from ._tuning import SparseMlaConfig, SparseMlaQuery, TUNING, contract_for_query
+from ._tuning import (
+    SparseMlaConfig,
+    SparseMlaQuery,
+    TUNING,
+    _fused_mxfp8_wo_q_angles_supported,
+    contract_for_query,
+)
 
 
 def _alignment(tensor: torch.Tensor) -> int:
@@ -644,6 +650,7 @@ def _lower_prefill_launch(
         q_angles = (
             _fake((query.query_rows, 64), dtype=torch.float32, device=device)
             if query.q_angles_present
+            and (not query.fused_mxfp8_wo or _fused_mxfp8_wo_q_angles_supported(query))
             else None
         )
         mxfp8_kw: dict[str, object] = {}
@@ -876,14 +883,32 @@ class _PreparedCompressedSparseMla:
     mapper: object | None
     h24_split_arrive: torch.Tensor | None = None
 
+    def _h24_prefill_launch(self) -> object | None:
+        from b12x.attention._shared.mla.h24_prefill import H24PrefillLaunch
+
+        if isinstance(self.launch, H24PrefillLaunch):
+            return self.launch
+        if (
+            isinstance(self.launch, tuple)
+            and len(self.launch) == 1
+            and isinstance(self.launch[0], H24PrefillLaunch)
+        ):
+            return self.launch[0]
+        return None
+
     @property
     def uses_q_angles(self) -> bool:
-        return bool(
-            self.query.q_angles_present
-            and (
+        if not self.query.q_angles_present:
+            return False
+        if self.query.fused_mxfp8_wo:
+            h24_launch = self._h24_prefill_launch()
+            return bool(
                 self.config.single_pass
-                or bool(getattr(self.launch, "h24_q_rope", False))
+                and h24_launch is not None
+                and h24_launch.fuse_rope
             )
+        return bool(
+            self.config.single_pass or bool(getattr(self.launch, "h24_q_rope", False))
         )
 
     @property
@@ -901,12 +926,122 @@ class _PreparedCompressedSparseMla:
     def scratch_specs(self):
         return self.scratch_plan.scratch_specs()
 
+    def _validate_single_pass_index_widths(
+        self, binding: B12XCompressedSparseMLABinding
+    ) -> None:
+        if not self.config.single_pass:
+            return
+        if int(binding.swa_indices.shape[1]) != self.query.swa_width:
+            raise ValueError(
+                "compressed MLA single-pass swa_indices width "
+                f"{int(binding.swa_indices.shape[1])} must match prepared "
+                f"swa_width {self.query.swa_width}"
+            )
+        if (
+            bool(binding.indexed_indices is not None)
+            != self.query.indexed_cache_present
+        ):
+            raise ValueError(
+                "compressed MLA single-pass indexed_indices presence differs from the prepared plan"
+            )
+        if (
+            self.query.indexed_cache_present
+            and int(binding.indexed_indices.shape[1]) != self.query.indexed_width
+        ):
+            raise ValueError(
+                "compressed MLA single-pass indexed_indices width "
+                f"{int(binding.indexed_indices.shape[1])} must match prepared "
+                f"indexed_width {self.query.indexed_width}"
+            )
+
+    @staticmethod
+    def _validate_retained_angles(
+        angles: torch.Tensor, *, rows: int, name: str
+    ) -> None:
+        if angles.dtype != torch.float32:
+            raise TypeError(
+                f"compressed MLA {name} must be float32, got {angles.dtype}"
+            )
+        if angles.ndim == 3 and tuple(angles.shape) == (rows, 2, 32):
+            if not angles.is_contiguous() or tuple(int(s) for s in angles.stride()) != (
+                64,
+                32,
+                1,
+            ):
+                raise ValueError(
+                    f"compressed MLA retained {name} must be contiguous with "
+                    f"shape ({rows}, 2, 32) and stride (64, 32, 1), got "
+                    f"shape {tuple(angles.shape)} and stride {tuple(angles.stride())}"
+                )
+            from torch._subclasses.fake_tensor import FakeTensor
+
+            if (
+                angles.numel()
+                and not (
+                    isinstance(angles, FakeTensor)
+                    or getattr(angles, "is_meta", False)
+                    or hasattr(angles, "fake_mode")
+                )
+                and int(angles.data_ptr()) % 16 != 0
+            ):
+                raise ValueError(
+                    f"compressed MLA retained {name} requires 16-byte aligned storage"
+                )
+            return
+        if angles.ndim != 2 or tuple(angles.shape) != (rows, 64):
+            raise ValueError(
+                f"compressed MLA retained {name} must have shape "
+                f"({rows}, 64) or ({rows}, 2, 32), got {tuple(angles.shape)}"
+            )
+        if not angles.is_contiguous() or tuple(int(s) for s in angles.stride()) != (
+            64,
+            1,
+        ):
+            raise ValueError(
+                f"compressed MLA retained {name} must be contiguous with "
+                f"shape ({rows}, 64) and stride (64, 1), got "
+                f"shape {tuple(angles.shape)} and stride {tuple(angles.stride())}"
+            )
+        from torch._subclasses.fake_tensor import FakeTensor
+
+        if (
+            angles.numel()
+            and not (
+                isinstance(angles, FakeTensor)
+                or getattr(angles, "is_meta", False)
+                or hasattr(angles, "fake_mode")
+            )
+            and int(angles.data_ptr()) % 16 != 0
+        ):
+            raise ValueError(
+                f"compressed MLA retained {name} requires 16-byte aligned storage"
+            )
+
+    def _validate_q_angles(self, q_angles: torch.Tensor | None, *, rows: int) -> None:
+        if q_angles is None or not self.uses_q_angles:
+            return
+        self._validate_retained_angles(q_angles, rows=rows, name="q_angles")
+
     def bind_for_preparation(self, **kwargs) -> B12XCompressedSparseMLABinding:
+        raw_q = kwargs.get("q")
+        raw_q_angles = kwargs.get("q_angles")
+        if (
+            self.query.fused_mxfp8_wo
+            and not self.uses_q_angles
+            and raw_q_angles is not None
+        ):
+            raise ValueError(
+                "fused MLA->MXFP8 WO output does not support fused Q-RoPE (q_angles)"
+            )
+        if raw_q is not None and raw_q_angles is not None:
+            self._validate_q_angles(raw_q_angles, rows=int(raw_q.shape[0]))
         binding = self.scratch_plan.bind(**kwargs)
         if binding.q.numel() and _alignment(binding.q) < self.query.q_alignment:
             raise ValueError(
                 "compressed MLA Q alignment differs from the prepared plan"
             )
+        self._validate_single_pass_index_widths(binding)
+        self._validate_q_angles(binding.q_angles, rows=int(binding.q.shape[0]))
         return binding
 
     def bind(self, plan: Plan, **kwargs) -> B12XCompressedSparseMLABinding:
@@ -918,6 +1053,7 @@ class _PreparedCompressedSparseMla:
             compressed_sparse_mla_decode_forward,
         )
 
+        self._validate_single_pass_index_widths(binding)
         kwargs.setdefault("swa_page_size", self.query.swa_page_size)
         if self.query.indexed_cache_present:
             kwargs.setdefault("indexed_page_size", self.query.indexed_page_size)
@@ -1009,6 +1145,12 @@ class _PreparedCompressedSparseMla:
                     raise ValueError(
                         "compressed MLA fused MXFP8 inv-RoPE plan requires out_mxfp8_values and out_mxfp8_scale_mma"
                     )
+                if inv_rope_angles is not None:
+                    self._validate_retained_angles(
+                        inv_rope_angles,
+                        rows=int(binding.q.shape[0]),
+                        name="inv_rope_angles",
+                    )
             elif out_mxfp8_values is not None or out_mxfp8_scale_mma is not None:
                 raise ValueError(
                     "out_mxfp8_values/out_mxfp8_scale_mma require a plan declared with mxfp8_inv_rope_heads_per_group"
@@ -1037,17 +1179,45 @@ class _PreparedCompressedSparseMla:
                 "compressed MLA indexed page size differs from the prepared plan"
             )
         q_angles = kwargs.pop("q_angles", None)
+        bound_q_angles = getattr(binding, "q_angles", None)
         if q_angles is None:
-            q_angles = getattr(binding, "q_angles", None)
+            q_angles = bound_q_angles
         if self.uses_q_angles:
             if q_angles is None:
                 raise ValueError(
                     "compressed MLA fused Q-RoPE plan requires q_angles at run time"
                 )
+            self._validate_q_angles(q_angles, rows=int(binding.q.shape[0]))
         else:
+            if self.query.fused_mxfp8_wo and (
+                q_angles is not None or bound_q_angles is not None
+            ):
+                raise ValueError(
+                    "fused MLA->MXFP8 WO output does not support fused Q-RoPE (q_angles)"
+                )
             q_angles = None
-            if getattr(binding, "q_angles", None) is not None:
+            if bound_q_angles is not None:
                 binding = replace(binding, q_angles=None)
+        if self.query.fused_mxfp8_wo:
+            wo_scale_rows = getattr(mxfp8_wo_out, "scale_rows", None)
+            wo_scale_mma = getattr(mxfp8_wo_out, "scale_mma", None)
+            if wo_scale_rows is None:
+                raise ValueError(
+                    "prepared fused MLA->MXFP8 WO plan requires mxfp8_wo_out.scale_rows"
+                )
+            if isinstance(wo_scale_rows, torch.Tensor) and isinstance(
+                wo_scale_mma, torch.Tensor
+            ):
+                from b12x.attention._shared.mla.prefill_mg import (
+                    _require_disjoint_storage,
+                )
+
+                _require_disjoint_storage(
+                    "mxfp8_wo_out.scale_rows",
+                    wo_scale_rows,
+                    "mxfp8_wo_out.scale_mma",
+                    wo_scale_mma,
+                )
         if self.h24_split_arrive is not None and kwargs.get("split_arrive") is None:
             kwargs["split_arrive"] = self.h24_split_arrive
         caller_mxfp8_heads_per_group = kwargs.pop("mxfp8_heads_per_group", None)
