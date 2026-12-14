@@ -274,6 +274,47 @@ def _wait_flag_sys(flag_addr: Int64, counter_addr: Int64, *, loc=None, ip=None) 
 
 
 @dsl_user_op
+def _wait_prev_flag_sys(
+    flag_addr: Int64, counter_addr: Int64, *, loc=None, ip=None
+) -> None:
+    """Wait for the previous call's published value (expected = (*counter)++).
+
+    Preserves zero-initialized flag/counter semantics: on call 1 (counter==0,
+    flag==0), expected==0 passes immediately and advances counter to 1; on
+    call k>=2, expected==k-1 waits for call k-1's trailing publish.
+    """
+
+    llvm.inline_asm(
+        None,
+        [
+            Int64(flag_addr).ir_value(loc=loc, ip=ip),
+            Int64(counter_addr).ir_value(loc=loc, ip=ip),
+        ],
+        """
+        {
+            .reg .pred pending;
+            .reg .u32 expected, next_val, observed;
+            .reg .s32 delta;
+            ld.global.u32 expected, [$1];
+            add.u32 next_val, expected, 1;
+            st.global.u32 [$1], next_val;
+        dma_wait_prev_again:
+            ld.acquire.sys.global.u32 observed, [$0];
+            sub.s32 delta, observed, expected;
+            setp.lt.s32 pending, delta, 0;
+            @pending bra dma_wait_prev_again;
+        }
+        """,
+        "l,l",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
 def _wait_flag_read_sys(
     flag_addr: Int64, counter_addr: Int64, *, loc=None, ip=None
 ) -> Uint32:
@@ -621,8 +662,11 @@ def _warp_amax_8(v0: Float32, v1: Float32, v2: Float32, v3: Float32) -> Float32:
 
 
 class _FlagLaunch:
-    def __init__(self, wait: bool) -> None:
-        self._wait = bool(wait)
+    def __init__(self, mode: str) -> None:
+        if mode in ("set", "wait", "wait_prev"):
+            self._mode = mode
+        else:
+            raise ValueError(f"unknown DMA flag mode {mode!r}")
 
     @cute.jit
     def __call__(
@@ -642,8 +686,10 @@ class _FlagLaunch:
     def kernel(self, flag: cute.Tensor, counter: cute.Tensor) -> None:
         flag_addr = get_ptr_as_int64(flag, Int64(0))
         counter_addr = get_ptr_as_int64(counter, Int64(0))
-        if cutlass.const_expr(self._wait):
+        if cutlass.const_expr(self._mode == "wait"):
             _wait_flag_sys(flag_addr, counter_addr)
+        elif cutlass.const_expr(self._mode == "wait_prev"):
+            _wait_prev_flag_sys(flag_addr, counter_addr)
         else:
             _publish_flag_sys(flag_addr, counter_addr)
 
@@ -1414,11 +1460,12 @@ def _compile(
 
 
 @program_cache
-def _compiled_flag(wait: bool) -> Callable:
-    launch = _FlagLaunch(wait)
+def _compiled_flag(mode: bool | str) -> Callable:
+    norm = ("wait" if mode else "set") if isinstance(mode, bool) else str(mode)
+    launch = _FlagLaunch(norm)
     return _compile(
         "comm.pcie_dma.flag",
-        ("wait" if wait else "set",),
+        (norm,),
         launch,
         _fake_ptr(Uint32, 4),
         _fake_ptr(Uint32, 4),
@@ -1576,6 +1623,7 @@ class DmaLaunchers:
     dequant_accum: Callable | None = None
     dequant_add_quant_false: Callable | None = None
     dequant_add_quant_true: Callable | None = None
+    wait_prev_flag: Callable | None = None
 
     @property
     def __b12x_dependencies__(self):
@@ -1591,6 +1639,7 @@ class DmaLaunchers:
             self.dequant_accum,
             self.dequant_add_quant_false,
             self.dequant_add_quant_true,
+            self.wait_prev_flag,
         )
 
     @property
@@ -1610,8 +1659,9 @@ def compile_launchers(*, world_size: int, wire_mode: str) -> DmaLaunchers:
     compressed = bool(mode)
     a2a = mode == "a2a" or mode.endswith("a2a")
     return DmaLaunchers(
-        set_flag=_compiled_flag(False),
-        wait_flag=_compiled_flag(True),
+        set_flag=_compiled_flag("set"),
+        wait_flag=_compiled_flag("wait"),
+        wait_prev_flag=_compiled_flag("wait_prev"),
         add=tuple(_compiled_add(dtype) for dtype in _DTYPES),
         wait_add=tuple(_compiled_add(dtype, True) for dtype in _DTYPES),
         add3=tuple(_compiled_add3(dtype) for dtype in _DTYPES),
@@ -1778,6 +1828,22 @@ class DmaKernels:
             1,
             stream=launch_stream,
             owner="PCIe DMA wait_flag",
+        )
+        raw(
+            _ptr(Uint32, flag_ptr, 4),
+            _ptr(Uint32, counter_ptr, 4),
+            launch_stream,
+        )
+
+    def dma_wait_prev_flag(self, flag_ptr: int, counter_ptr: int) -> None:
+        raw = self._require_launchers().wait_prev_flag
+        if raw is None:
+            raise RuntimeError("wait_prev_flag launcher is unavailable")
+        launch_stream = current_cuda_stream()
+        require_min_compute_sms(
+            1,
+            stream=launch_stream,
+            owner="PCIe DMA wait_prev_flag",
         )
         raw(
             _ptr(Uint32, flag_ptr, 4),
