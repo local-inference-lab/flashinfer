@@ -19,22 +19,30 @@ import math
 import torch
 
 
-COMPRESSED_SPARSE_MLA_NOPE_DIM = 448
-COMPRESSED_SPARSE_MLA_ROPE_DIM = 64
-COMPRESSED_SPARSE_MLA_HEAD_DIM = (
-    COMPRESSED_SPARSE_MLA_NOPE_DIM + COMPRESSED_SPARSE_MLA_ROPE_DIM
+from .traits import (
+    COMPRESSED_SPARSE_MLA_BYTES_PER_TOKEN,
+    COMPRESSED_SPARSE_MLA_DSV4_PAGE_SIZE,
+    COMPRESSED_SPARSE_MLA_HEAD_DIM,
+    COMPRESSED_SPARSE_MLA_NOPE_DIM,
+    COMPRESSED_SPARSE_MLA_NOPE_ROPE_BYTES_PER_TOKEN,
+    COMPRESSED_SPARSE_MLA_ROPE_DIM,
+    COMPRESSED_SPARSE_MLA_SCALE_BYTES_PER_TOKEN,
+    DEEPSEEK_V41_HEAD_DIM,
+    DEEPSEEK_V41_INDEXED_PAYLOAD_BYTES,
+    DEEPSEEK_V41_INDEXED_RECORD_BYTES,
+    DEEPSEEK_V41_INDEXED_SCALE_BYTES,
+    DEEPSEEK_V41_INDEXED_SCALE_GROUP_SIZE,
+    DEEPSEEK_V41_SWA_PAYLOAD_BYTES,
+    DEEPSEEK_V41_SWA_RECORD_BYTES,
+    DEEPSEEK_V41_SWA_SCALE_BYTES,
+    DEEPSEEK_V41_SWA_SCALE_GROUP_SIZE,
+    compressed_sparse_mla_page_nbytes,
+    deepseek_v41_record_nbytes,
 )
+
 COMPRESSED_SPARSE_MLA_NOPE_GROUP_SIZE = 64
 COMPRESSED_SPARSE_MLA_NOPE_GROUPS = (
     COMPRESSED_SPARSE_MLA_NOPE_DIM // COMPRESSED_SPARSE_MLA_NOPE_GROUP_SIZE
-)
-COMPRESSED_SPARSE_MLA_NOPE_ROPE_BYTES_PER_TOKEN = (
-    COMPRESSED_SPARSE_MLA_NOPE_DIM + COMPRESSED_SPARSE_MLA_ROPE_DIM * 2
-)
-COMPRESSED_SPARSE_MLA_SCALE_BYTES_PER_TOKEN = 8
-COMPRESSED_SPARSE_MLA_BYTES_PER_TOKEN = (
-    COMPRESSED_SPARSE_MLA_NOPE_ROPE_BYTES_PER_TOKEN
-    + COMPRESSED_SPARSE_MLA_SCALE_BYTES_PER_TOKEN
 )
 COMPRESSED_SPARSE_MLA_FP8_MAX = float(torch.finfo(torch.float8_e4m3fn).max)
 COMPRESSED_SPARSE_MLA_UE8M0_BIAS = 127
@@ -42,25 +50,10 @@ COMPRESSED_SPARSE_MLA_UE8M0_BIAS = 127
 COMPRESSED_SPARSE_MLA_LOCAL_Q_HEADS_TP2 = 32
 COMPRESSED_SPARSE_MLA_TOTAL_Q_HEADS = 64
 COMPRESSED_SPARSE_MLA_KV_HEADS = 1
-# SGLang's DSV4 backend hard-codes a 256-token physical KV page. Keep that
-# distinct from the 128-token sliding SWA window.
-COMPRESSED_SPARSE_MLA_DSV4_PAGE_SIZE = 256
 COMPRESSED_SPARSE_MLA_C4_PAGE_SIZE = COMPRESSED_SPARSE_MLA_DSV4_PAGE_SIZE // 4
 COMPRESSED_SPARSE_MLA_C128_PAGE_SIZE = COMPRESSED_SPARSE_MLA_DSV4_PAGE_SIZE // 128
 COMPRESSED_SPARSE_MLA_SWA_TOKENS = 128
 COMPRESSED_SPARSE_MLA_INDEX_TOPK = 512
-
-
-def compressed_sparse_mla_page_nbytes(page_size: int) -> int:
-    """Return the padded byte count per compressed-MLA KV page."""
-
-    if page_size <= 0:
-        raise ValueError(f"page_size must be positive, got {page_size}")
-    unpadded = page_size * COMPRESSED_SPARSE_MLA_BYTES_PER_TOKEN
-    return (
-        math.ceil(unpadded / COMPRESSED_SPARSE_MLA_NOPE_ROPE_BYTES_PER_TOKEN)
-        * COMPRESSED_SPARSE_MLA_NOPE_ROPE_BYTES_PER_TOKEN
-    )
 
 
 def compressed_sparse_mla_scale_region_offset(page_size: int) -> int:
@@ -346,7 +339,7 @@ def pack_deepseek_v41_cache_reference(
         payload = codes[:, 0::2] | (codes[:, 1::2] << 4)
         scales = scales_fp8.view(torch.uint8)
     records = torch.cat((payload, scales), dim=-1)
-    record_bytes = 528 if cache_kind == "swa" else 288
+    record_bytes = deepseek_v41_record_nbytes(cache_kind)
     cache = torch.zeros(
         ((tokens + page_size - 1) // page_size, page_size * record_bytes),
         dtype=torch.uint8,
@@ -380,7 +373,7 @@ def unpack_deepseek_v41_cache_reference(
     cache: torch.Tensor, *, page_size: int, cache_kind: str
 ) -> torch.Tensor:
     """Decode every V4.1 record to FP32 without using the production reader."""
-    record_bytes = 528 if cache_kind == "swa" else 288
+    record_bytes = deepseek_v41_record_nbytes(cache_kind)
     if cache.ndim != 2 or cache.shape[1] != page_size * record_bytes:
         raise ValueError("invalid V4.1 page byte width")
     return _decode_deepseek_v41_records(
@@ -400,7 +393,7 @@ def _gather_cache_reference(
         return gather_compressed_sparse_mla_kv_cache_reference(
             cache, indices, page_size=page_size
         )
-    record_bytes = 528 if cache_kind == "swa" else 288
+    record_bytes = deepseek_v41_record_nbytes(cache_kind)
     slots = indices.long()
     columns = (slots % page_size)[:, None] * record_bytes + torch.arange(
         record_bytes, device=cache.device

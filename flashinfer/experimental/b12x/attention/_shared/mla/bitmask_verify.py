@@ -99,6 +99,16 @@ from b12x._lib.intrinsics.packed import (
 from b12x._lib.utils.device import current_cuda_stream, get_active_sm_count
 from b12x.attention._shared.cute.ops import LOG2_E
 
+from .cache_layout import (
+    cache_base_tensor,
+    cache_block_stride_bytes,
+    validate_cache_16b_alignment,
+)
+from .traits import (
+    DEEPSEEK_V41_INDEXED_RECORD_BYTES,
+    DEEPSEEK_V41_SWA_RECORD_BYTES,
+    ModelType,
+)
 from .decode_math import (
     _exp2_approx_ftz_f32,
     _extract_u8,
@@ -116,10 +126,42 @@ _M_TILE = _Q_TILE * _H_TILE  # 64 rows/CTA
 _D_HEAD = 512
 _BI_SWA = 16
 _BI_IDX = 32
-_SWA_RECORD_BYTES = 528
-_SWA_SMEM_STRIDE = 528  # 528 % 16 == 0
-_IDX_RECORD_BYTES = 288
-_IDX_SMEM_STRIDE = 304  # 304 % 16 == 0, 304/4 % 32 == 12 (zero 4-way bank conflicts!)
+
+
+def _aligned_smem_stride(
+    record_bytes: int, *, avoid_4way_bank_conflict: bool = False
+) -> int:
+    """Derive a 16B-aligned SMEM row stride from a GMEM record size."""
+    stride = ((int(record_bytes) + 15) // 16) * 16
+    if avoid_4way_bank_conflict and (stride // 4) % 8 == 0:
+        stride += 16
+    return stride
+
+
+_SWA_RECORD_BYTES = DEEPSEEK_V41_SWA_RECORD_BYTES
+# 16B-aligned stride padded off multiples of 32B (8x4B banks) to avoid 4-way
+# SMEM bank conflicts (528 stays 528 today: 528 % 16 == 0, 528/4 % 8 == 4).
+_SWA_SMEM_STRIDE = _aligned_smem_stride(
+    _SWA_RECORD_BYTES, avoid_4way_bank_conflict=True
+)
+if not (
+    _SWA_SMEM_STRIDE >= _SWA_RECORD_BYTES
+    and _SWA_SMEM_STRIDE % 16 == 0
+    and (_SWA_SMEM_STRIDE // 4) % 8 != 0
+):
+    raise RuntimeError(f"invalid _SWA_SMEM_STRIDE={_SWA_SMEM_STRIDE}")
+_IDX_RECORD_BYTES = DEEPSEEK_V41_INDEXED_RECORD_BYTES
+# 16B-aligned stride padded off multiples of 32B (8x4B banks) to avoid 4-way
+# SMEM bank conflicts (288 -> 304: 304 % 16 == 0, 304/4 % 32 == 12).
+_IDX_SMEM_STRIDE = _aligned_smem_stride(
+    _IDX_RECORD_BYTES, avoid_4way_bank_conflict=True
+)
+if not (
+    _IDX_SMEM_STRIDE >= _IDX_RECORD_BYTES
+    and _IDX_SMEM_STRIDE % 16 == 0
+    and (_IDX_SMEM_STRIDE // 4) % 8 != 0
+):
+    raise RuntimeError(f"invalid _IDX_SMEM_STRIDE={_IDX_SMEM_STRIDE}")
 _SWA_STAGES = 3
 _IDX_STAGES = 3
 _MATH_WARPS = 8
@@ -142,7 +184,10 @@ _RAW_SMEM_BYTES = (
     _Q_BF16_BYTES + _KV_STAGE_BYTES + _SM_P_BYTES + _REDUCE_BYTES + _MASK_STAGE_BYTES
 )  # 100,992 B
 _MBAR_BYTES = 32  # 3 x 8 B = 24 B, 16B aligned
-assert _RAW_SMEM_BYTES + _MBAR_BYTES == 101024 <= 101376
+if not (_RAW_SMEM_BYTES + _MBAR_BYTES == 101024 <= 101376):
+    raise RuntimeError(
+        f"unexpected bitmask_verify SMEM budget {_RAW_SMEM_BYTES + _MBAR_BYTES}"
+    )
 
 # Dead-SMEM epilogue layout inside [0, 99,456):
 #   [0, 65536)      : bf16_o[64, 512] BF16 (used for direct/workspace/dsmem!)
@@ -2614,6 +2659,11 @@ def bitmask_union_verify_mla(
                 )
             stride_swa_block = int(swa_u8_raw.stride(0))
             swa_max_keys = int(swa_u8_raw.shape[1])
+            min_row_bytes = swa_max_keys * _SWA_RECORD_BYTES
+            if swa_u8_raw.shape[0] > 0 and stride_swa_block < min_row_bytes:
+                raise ValueError(
+                    f"contiguous swa_k_cache stride(0) ({stride_swa_block}) < row bytes ({min_row_bytes})"
+                )
         elif swa_u8_raw.ndim == 2:
             if swa_u8_raw.shape[0] != b or swa_u8_raw.shape[1] % _SWA_RECORD_BYTES != 0:
                 raise ValueError(
@@ -2621,9 +2671,16 @@ def bitmask_union_verify_mla(
                 )
             stride_swa_block = int(swa_u8_raw.stride(0))
             swa_max_keys = int(swa_u8_raw.shape[1]) // _SWA_RECORD_BYTES
+            if swa_u8_raw.shape[0] > 0 and stride_swa_block < int(swa_u8_raw.shape[1]):
+                raise ValueError(
+                    f"contiguous swa_k_cache stride(0) ({stride_swa_block}) < row bytes ({int(swa_u8_raw.shape[1])})"
+                )
         else:
             raise ValueError("contiguous swa_k_cache must be 2D or 3D uint8")
-        swa_flat = swa_u8_raw.reshape(-1)
+        validate_cache_16b_alignment(
+            swa_u8_raw, stride0=stride_swa_block, name="contiguous swa_k_cache"
+        )
+        swa_flat = cache_base_tensor(swa_u8_raw)
         has_swa_mask = swa_mask_bits is not None
         if has_swa_mask:
             assert swa_mask_bits is not None and swa_union_len is not None
@@ -2651,8 +2708,13 @@ def bitmask_union_verify_mla(
             raise ValueError(
                 "paged SWA requires swa_unique_keys, swa_mask_bits, and swa_union_len"
             )
-        stride_swa_block = int(swa_u8_raw.stride(0))
-        swa_flat = swa_u8_raw.reshape(-1)
+        stride_swa_block = cache_block_stride_bytes(
+            swa_u8_raw,
+            page_size=int(swa_page_size),
+            model_type=int(ModelType.DSV41),
+            cache_kind="swa",
+        )
+        swa_flat = cache_base_tensor(swa_u8_raw)
         has_swa_mask = True
         swa_keys_t = swa_unique_keys
         swa_mask_t = swa_mask_bits
@@ -2684,9 +2746,14 @@ def bitmask_union_verify_mla(
             raise ValueError(
                 f"indexed_k_cache must be [pages, {int(indexed_page_size) * _IDX_RECORD_BYTES}], got {tuple(idx_u8_raw.shape)}"
             )
-        stride_idx_block = int(idx_u8_raw.stride(0))
+        stride_idx_block = cache_block_stride_bytes(
+            idx_u8_raw,
+            page_size=int(indexed_page_size),
+            model_type=int(ModelType.DSV41),
+            cache_kind="indexed",
+        )
         idx_num_pages = int(idx_u8_raw.shape[0])
-        idx_flat = idx_u8_raw.reshape(-1)
+        idx_flat = cache_base_tensor(idx_u8_raw)
         idx_keys_t = indexed_unique_keys
         idx_mask_t = indexed_mask_bits
         idx_len_t = indexed_union_len

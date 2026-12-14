@@ -12,7 +12,85 @@ are DROPPED per `.sm120port/scope_decisions.md`.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
 import os
+
+# Pure-Python compressed-MLA / GLM / DeepSeek-V4.1 record geometry constants
+# (kept torch-free so traits.py stays lightweight and does not pull
+# compressed_reference.py into MLA SourceDependencies compile fingerprints).
+COMPRESSED_SPARSE_MLA_NOPE_DIM = 448
+COMPRESSED_SPARSE_MLA_ROPE_DIM = 64
+COMPRESSED_SPARSE_MLA_HEAD_DIM = (
+    COMPRESSED_SPARSE_MLA_NOPE_DIM + COMPRESSED_SPARSE_MLA_ROPE_DIM
+)
+COMPRESSED_SPARSE_MLA_NOPE_ROPE_BYTES_PER_TOKEN = (
+    COMPRESSED_SPARSE_MLA_NOPE_DIM + COMPRESSED_SPARSE_MLA_ROPE_DIM * 2
+)
+COMPRESSED_SPARSE_MLA_SCALE_BYTES_PER_TOKEN = 8
+COMPRESSED_SPARSE_MLA_BYTES_PER_TOKEN = (
+    COMPRESSED_SPARSE_MLA_NOPE_ROPE_BYTES_PER_TOKEN
+    + COMPRESSED_SPARSE_MLA_SCALE_BYTES_PER_TOKEN
+)
+COMPRESSED_SPARSE_MLA_DSV4_PAGE_SIZE = 256
+DEFAULT_GLM_RECORD_BYTES = 656
+
+DEEPSEEK_V41_HEAD_DIM = 512
+DEEPSEEK_V41_SWA_PAYLOAD_BYTES = DEEPSEEK_V41_HEAD_DIM
+DEEPSEEK_V41_SWA_SCALE_GROUP_SIZE = 32
+DEEPSEEK_V41_SWA_SCALE_BYTES = (
+    DEEPSEEK_V41_HEAD_DIM // DEEPSEEK_V41_SWA_SCALE_GROUP_SIZE
+)
+DEEPSEEK_V41_SWA_RECORD_BYTES = (
+    DEEPSEEK_V41_SWA_PAYLOAD_BYTES + DEEPSEEK_V41_SWA_SCALE_BYTES
+)
+DEEPSEEK_V41_INDEXED_PAYLOAD_BYTES = DEEPSEEK_V41_HEAD_DIM // 2
+DEEPSEEK_V41_INDEXED_SCALE_GROUP_SIZE = 16
+DEEPSEEK_V41_INDEXED_SCALE_BYTES = (
+    DEEPSEEK_V41_HEAD_DIM // DEEPSEEK_V41_INDEXED_SCALE_GROUP_SIZE
+)
+DEEPSEEK_V41_INDEXED_RECORD_BYTES = (
+    DEEPSEEK_V41_INDEXED_PAYLOAD_BYTES + DEEPSEEK_V41_INDEXED_SCALE_BYTES
+)
+
+
+def deepseek_v41_record_nbytes(cache_kind: str) -> int:
+    """Return the per-token byte record width for DeepSeek-V4.1 caches."""
+
+    if cache_kind == "swa":
+        return DEEPSEEK_V41_SWA_RECORD_BYTES
+    if cache_kind == "indexed":
+        return DEEPSEEK_V41_INDEXED_RECORD_BYTES
+    raise ValueError("cache_kind must be 'swa' or 'indexed'")
+
+
+def compressed_sparse_mla_page_nbytes(page_size: int) -> int:
+    """Return the padded byte count per compressed-MLA KV page."""
+
+    if page_size <= 0:
+        raise ValueError(f"page_size must be positive, got {page_size}")
+    unpadded = page_size * COMPRESSED_SPARSE_MLA_BYTES_PER_TOKEN
+    return (
+        math.ceil(unpadded / COMPRESSED_SPARSE_MLA_NOPE_ROPE_BYTES_PER_TOKEN)
+        * COMPRESSED_SPARSE_MLA_NOPE_ROPE_BYTES_PER_TOKEN
+    )
+
+
+def mla_page_nbytes(
+    page_size: int,
+    *,
+    cache_format: str = "deepseek_v4",
+    cache_kind: str = "swa",
+) -> int:
+    """Return the byte size of one physical KV page for the given cache format."""
+    if not isinstance(page_size, int) or isinstance(page_size, bool) or page_size <= 0:
+        raise ValueError("page_size must be a positive integer")
+    if cache_kind not in ("swa", "indexed"):
+        raise ValueError("cache_kind must be 'swa' or 'indexed'")
+    if cache_format == "deepseek_v4":
+        return compressed_sparse_mla_page_nbytes(page_size)
+    if cache_format != "deepseek_v41":
+        raise ValueError("cache_format must be 'deepseek_v4' or 'deepseek_v41'")
+    return page_size * deepseek_v41_record_nbytes(cache_kind)
 
 
 KV_FP8_ROPE_ENV = "KV_FP8_ROPE"
@@ -182,7 +260,7 @@ def make_unified_traits(
             num_scales=8,
             n_v_chunks=8,
             nt_per_warp_xv=1,
-            kv_gmem_stride=528,
+            kv_gmem_stride=DEEPSEEK_V41_SWA_RECORD_BYTES,
             # Both source records are staged verbatim. The private u32 at
             # +528 distinguishes SWA from main for inline BF16 dequantization.
             kv_smem_stride=544,
@@ -191,7 +269,7 @@ def make_unified_traits(
             hpb=16,
             block_threads=288,
             math_threads=256,
-            bulk_tx_bytes=64 * 528,
+            bulk_tx_bytes=64 * DEEPSEEK_V41_SWA_RECORD_BYTES,
             v_has_rope=False,
             has_extra_cache=True,
             fp8_rope=False,

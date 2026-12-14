@@ -67,6 +67,7 @@ mode, so the mode is server-static and joins the kernel compile identity.
 from __future__ import annotations
 
 from functools import lru_cache
+import math
 from threading import RLock
 
 import cuda.bindings.driver as cuda
@@ -1560,17 +1561,16 @@ def page_nbytes(
     contiguous token records: SWA is 512 E4M3 bytes + 16 UE8M0 bytes, indexed
     is 256 packed E2M1 bytes + 32 E4M3 scale bytes.
     """
-    if not isinstance(page_size, int) or isinstance(page_size, bool) or page_size <= 0:
-        raise ValueError("page_size must be a positive integer")
-    if cache_kind not in ("swa", "indexed"):
-        raise ValueError("cache_kind must be 'swa' or 'indexed'")
-    if cache_format == "deepseek_v4":
-        from .compressed_reference import compressed_sparse_mla_page_nbytes
+    from .traits import mla_page_nbytes
 
-        return compressed_sparse_mla_page_nbytes(page_size)
-    if cache_format != "deepseek_v41":
-        raise ValueError("cache_format must be 'deepseek_v4' or 'deepseek_v41'")
-    return page_size * (528 if cache_kind == "swa" else 288)
+    return mla_page_nbytes(
+        page_size,
+        cache_format=cache_format,
+        cache_kind=cache_kind,
+    )
+
+
+from .cache_layout import cache_base_tensor, cache_block_stride_bytes  # noqa: E402, F401
 
 
 @lru_cache(maxsize=None)
@@ -1652,7 +1652,9 @@ def _compressed_cache_writer_args(
         assumed_align=8 if slot_mapping.dtype == torch.int64 else 4,
         leading_dim=0,
     )
-    record_bytes = 528 if cache_kind == "swa" else 288
+    from .traits import deepseek_v41_record_nbytes
+
+    record_bytes = deepseek_v41_record_nbytes(cache_kind)
     tail_args = (
         Int64(int(cache.stride(0))),
         Int64(record_bytes),
