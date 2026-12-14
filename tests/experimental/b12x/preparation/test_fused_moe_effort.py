@@ -58,7 +58,10 @@ def test_nested_candidates_and_default_membership(device, experts, top_k):
 @pytest.mark.parametrize("device", DEVICES)
 @pytest.mark.parametrize("experts,top_k,tokens", ((384, 6, 1025), (128, 3, 683)))
 def test_inline_density_is_efficiency_only(device, experts, top_k, tokens):
-    q = query(tokens, experts, top_k, csf_inline_scales=True)
+    q = replace(
+        query(tokens, experts, top_k, csf_inline_scales=True),
+        intermediate_size=768,
+    )
     config = replace(
         TUNING.default_config(q, device),
         backend="dynamic",
@@ -81,7 +84,7 @@ def test_inline_density_is_efficiency_only(device, experts, top_k, tokens):
 
 @pytest.mark.parametrize("device", DEVICES)
 def test_audit_retains_residency_and_determinism_constraints(device):
-    q = query(autotune_effort="audit")
+    q = replace(query(autotune_effort="audit"), intermediate_size=768)
     config = replace(
         TUNING.default_config(q, device),
         backend="dynamic",
@@ -258,3 +261,30 @@ def test_materialized_fc1_cta_budget_reaches_only_fc1():
         kernels[0].materialized_phase2_kernel.num_warps
         == kernels[1].materialized_phase2_kernel.num_warps
     )
+
+
+@pytest.mark.parametrize("effort", ("default", "off", "audit"))
+def test_sm120_prequantized_csf_prefill_m4096_all_efforts(effort):
+    """SM120 prequantized W4A8 CSF prefill at M=4096 preserves default eligibility across all efforts."""
+    rtx = DEVICES[1]
+    q = query(
+        tokens=4096,
+        experts=96,
+        top_k=6,
+        recipe="w4a8_mx",
+        prequantized_input=True,
+        csf_inline_scales=True,
+        deterministic_output=False,
+        autotune_effort=effort,
+    )
+    configuration = TUNING.configure(q, device=rtx)
+    default_payload = TUNING.config_payload(configuration.default)
+    configuration.space.validate(default_payload)
+    assert TUNING.lower(q, rtx, default_payload) == configuration.default
+    candidates = {config for _, config in TUNING.iterate(configuration)}
+    assert configuration.default in candidates
+    assert configuration.default.route_planner == "triton"
+    if effort == "off":
+        assert list(TUNING.iterate(configuration)) == [
+            (default_payload, configuration.default)
+        ]

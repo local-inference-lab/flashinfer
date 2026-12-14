@@ -1090,6 +1090,9 @@ class TPMoEScratchPlan:
     )
     _exl3_roofline_launches: object | None = field(default=None, repr=False)
     _prewarmed_route_pack_launches: object | None = field(default=None, repr=False)
+    _live_tokens_static_eligibility: tuple[bool, str, bool, bool] | None = field(
+        default=None, repr=False, compare=False
+    )
 
     @property
     def full_rotation(self) -> bool:
@@ -1119,6 +1122,7 @@ class TPMoEScratchPlan:
         route_expert_map: torch.Tensor | None = None,
         output_expert_map: torch.Tensor | None = None,
         a_scales: torch.Tensor | None = None,
+        live_tokens: torch.Tensor | None = None,
         scales_expanded: bool = False,
         skip_w1_csf_decode: bool = False,
         a4_prefill: bool | None = None,
@@ -1136,6 +1140,14 @@ class TPMoEScratchPlan:
         ``a4_prefill=True`` selects prepared NVFP4 activation launches.
         False and None keep W4A16 regardless of token count. Unsupported
         calls and uncalibrated weights remain W4A16.
+
+        ``live_tokens``, when provided, must be a contiguous 1-element ``int32``
+        tensor on ``a.device`` bound to a split-materialized prequantized MXFP8
+        ``dynamic`` plan (``tile_m in {16, 64, 128}``, ``output_layout="token"``,
+        and without internal split-phase hooks). Only ``output[:live_tokens]``
+        holds valid outputs: non-deterministic runs leave ``output[live_tokens:]``
+        untouched, while deterministic runs reduce over full capacity so callers
+        must treat ``output[live_tokens:]`` as unspecified.
         """
         if not isinstance(experts, B12XFP4ExpertWeights):
             raise TypeError("experts must come from prepare_b12x_fp4_moe_weights")
@@ -1170,6 +1182,15 @@ class TPMoEScratchPlan:
                 raise ValueError(
                     "a_scales requires a prequantized_input TP MoE scratch plan"
                 )
+            from torch._subclasses.fake_tensor import FakeTensor
+            from torch.fx.experimental.proxy_tensor import get_proxy_mode
+
+            check_ptrs = (
+                not torch.compiler.is_compiling()
+                and get_proxy_mode() is None
+                and not isinstance(a, FakeTensor)
+                and not isinstance(a_scales, FakeTensor)
+            )
             a_strided_ok = (
                 a.ndim == 2
                 and a.stride(1) == 1
@@ -1179,7 +1200,7 @@ class TPMoEScratchPlan:
             if (
                 a.dtype != torch.float8_e4m3fn
                 or not (a.is_contiguous() or a_strided_ok)
-                or a.data_ptr() % 16
+                or (check_ptrs and a.data_ptr() % 16)
             ):
                 raise ValueError(
                     "prequantized MoE input a must be 16B-aligned float8_e4m3fn "
@@ -1206,8 +1227,10 @@ class TPMoEScratchPlan:
                 a_scales.dtype not in (torch.uint8, torch.float8_e8m0fnu)
                 or a_scales.device != a.device
                 or not (a_scales.is_contiguous() or scales_strided_ok)
-                or a_scales.data_ptr() % 4
-                or (a_scales.is_contiguous() and a_scales.data_ptr() % 16)
+                or (check_ptrs and a_scales.data_ptr() % 4)
+                or (
+                    check_ptrs and a_scales.is_contiguous() and a_scales.data_ptr() % 16
+                )
                 or tuple(a_scales.shape)
                 not in (
                     (int(a.shape[0]), int(a.shape[1]) // 32),
@@ -1230,6 +1253,41 @@ class TPMoEScratchPlan:
                     )
         elif self.caps.prequantized_input:
             raise ValueError("prequantized_input TP MoE scratch plan requires a_scales")
+        if live_tokens is not None:
+            # live_tokens intentionally requires only 4-byte int32 alignment
+            # (matching CuTe assumed_align=4 and Triton do_not_specialize_on_alignment)
+            # so callers may pass 1-element slices out of metadata slabs.
+            if (
+                not isinstance(live_tokens, torch.Tensor)
+                or live_tokens.dtype != torch.int32
+                or live_tokens.numel() != 1
+                or live_tokens.device != a.device
+                or not live_tokens.is_contiguous()
+            ):
+                raise ValueError(
+                    "live_tokens must be a contiguous 1-element int32 tensor on the input device"
+                )
+            from ._preparation import (
+                _plan_static_live_tokens_eligibility,
+                _plan_supports_live_tokens,
+            )
+
+            static_elig = self._live_tokens_static_eligibility
+            if static_elig is None:
+                static_elig = _plan_static_live_tokens_eligibility(
+                    self.launch_plan, self.caps
+                )
+                object.__setattr__(self, "_live_tokens_static_eligibility", static_elig)
+            supported, reason = _plan_supports_live_tokens(
+                self.launch_plan,
+                self.caps,
+                experts=experts,
+                pre_phase2_event=pre_phase2_event,
+                pre_phase2_stream=pre_phase2_stream,
+                _static=static_elig,
+            )
+            if not supported:
+                raise ValueError(reason)
         scratch_storage = scratch_tensor(scratch, self._scratch_specs, owner="TP MoE")
         # The TrellisMX small-M arm's buffers are the caller's too: carve this
         # binding's views out of the region the layout reserved for them. Each
@@ -1385,6 +1443,7 @@ class TPMoEScratchPlan:
             tensors=tensors,
             a=a,
             a_scales=a_scales,
+            live_tokens=live_tokens,
             experts=experts,
             topk_weights=topk_weights,
             topk_ids=topk_ids,
@@ -1563,7 +1622,9 @@ class TPMoEFP4Binding:
     # Half-B reuse under asymmetric Phase-2 CSF: skip plane-1 w1_blockscale decode.
     skip_w1_csf_decode: bool = False
     a_scales: torch.Tensor | None = None
+    live_tokens: torch.Tensor | None = None
     csf_route_pack: bool = False
+    ep_local_world_size: int = 1
     csf_inline_scales_validated: bool = False
     mixed_trellis_binding: object | None = None
     mixed_trellis_buffers: object | None = None
@@ -2488,21 +2549,91 @@ def _prequant_route_init_zero_kernel(
         tl.store(barrier_epoch, 0)
 
 
-@triton.jit(do_not_specialize=["live_routes"])
+@triton.jit(
+    do_not_specialize=["max_tokens", "row_i64s"],
+    do_not_specialize_on_alignment=["scatter_i64", "live_tokens_ptr"],
+)
+def _prequant_zero_scatter_live_kernel(
+    scatter_i64,
+    live_tokens_ptr,
+    max_tokens,
+    row_i64s,
+    BLOCK_I64: tl.constexpr,
+):
+    """Zero scatter_output[0 : clamp(live_tokens[0], 0, max_tokens)] in 8B chunks."""
+    n_live = tl.load(live_tokens_ptr).to(tl.int32)
+    n_live = tl.minimum(tl.maximum(n_live, 0), max_tokens)
+    active_i64s = n_live * row_i64s
+    pid = tl.program_id(0)
+    nprogs = tl.num_programs(0)
+    stride = nprogs * BLOCK_I64
+    base = pid * BLOCK_I64
+    z = tl.zeros((BLOCK_I64,), dtype=tl.int64)
+    while base < active_i64s:
+        offs = base + tl.arange(0, BLOCK_I64)
+        tl.store(scatter_i64 + offs, z, mask=offs < active_i64s)
+        base += stride
+
+
+@triton.jit(
+    do_not_specialize=["max_tokens", "row_i32s"],
+    do_not_specialize_on_alignment=["scatter_i32", "live_tokens_ptr"],
+)
+def _prequant_zero_scatter_live_i32_kernel(
+    scatter_i32,
+    live_tokens_ptr,
+    max_tokens,
+    row_i32s,
+    BLOCK_I32: tl.constexpr,
+):
+    """Zero 4B-aligned scatter_output[0 : clamp(live_tokens[0], 0, max_tokens)] in 4B chunks."""
+    n_live = tl.load(live_tokens_ptr).to(tl.int32)
+    n_live = tl.minimum(tl.maximum(n_live, 0), max_tokens)
+    active_i32s = n_live * row_i32s
+    pid = tl.program_id(0)
+    nprogs = tl.num_programs(0)
+    stride = nprogs * BLOCK_I32
+    base = pid * BLOCK_I32
+    z = tl.zeros((BLOCK_I32,), dtype=tl.int32)
+    while base < active_i32s:
+        offs = base + tl.arange(0, BLOCK_I32)
+        tl.store(scatter_i32 + offs, z, mask=offs < active_i32s)
+        base += stride
+
+
+@triton.jit(
+    do_not_specialize=["live_routes", "has_live_tokens", "max_tokens"],
+    do_not_specialize_on_alignment=["live_tokens_ptr"],
+)
 def _prequant_route_hist_kernel(
     topk_ids,
     row_counts,
     live_routes,
-    NUM_EXPERTS: tl.constexpr,
-    BLOCK_ROUTES: tl.constexpr,
+    live_tokens_ptr=None,
+    has_live_tokens=0,
+    max_tokens=0,
+    NUM_EXPERTS: tl.constexpr = 1,
+    NUM_TOPK: tl.constexpr = 1,
+    BLOCK_ROUTES: tl.constexpr = 1024,
 ):
     """Multi-CTA parallel expert histogram for prequantized W4A8 prefill."""
+    active_routes = live_routes
+    if live_tokens_ptr is not None:
+        if has_live_tokens != 0:
+            n_live = tl.load(live_tokens_ptr).to(tl.int32)
+            n_live = tl.minimum(tl.maximum(n_live, 0), max_tokens)
+            active_routes = n_live * NUM_TOPK
     pid = tl.program_id(0)
-    offs = pid * BLOCK_ROUTES + tl.arange(0, BLOCK_ROUTES)
-    ids = tl.load(topk_ids + offs, mask=offs < live_routes, other=-1)
-    valid = (offs < live_routes) & (ids >= 0) & (ids < NUM_EXPERTS)
-    e = tl.where(valid, ids, 0).to(tl.int32)
-    tl.atomic_add(row_counts + e, 1, mask=valid, sem="relaxed")
+    nprogs = tl.num_programs(0)
+    stride = nprogs * BLOCK_ROUTES
+    base = pid * BLOCK_ROUTES
+    while base < active_routes:
+        offs = base + tl.arange(0, BLOCK_ROUTES)
+        ids = tl.load(topk_ids + offs, mask=offs < active_routes, other=-1)
+        valid = (offs < active_routes) & (ids >= 0) & (ids < NUM_EXPERTS)
+        e = tl.where(valid, ids, 0).to(tl.int32)
+        tl.atomic_add(row_counts + e, 1, mask=valid, sem="relaxed")
+        base += stride
 
 
 @triton.jit
@@ -2524,7 +2655,10 @@ def _prequant_route_prefix_kernel(
     tl.store(expert_tile_base + NUM_EXPERTS, tl.sum(tiles, axis=0))
 
 
-@triton.jit(do_not_specialize=["live_routes", "gate_tile_cnt"])
+@triton.jit(
+    do_not_specialize=["live_routes", "gate_tile_cnt", "has_live_tokens", "max_tokens"],
+    do_not_specialize_on_alignment=["live_tokens_ptr"],
+)
 def _prequant_route_scatter_kernel(
     topk_ids,
     topk_weights,
@@ -2537,34 +2671,48 @@ def _prequant_route_scatter_kernel(
     task_valid_rows,
     live_routes,
     gate_tile_cnt,
-    NUM_EXPERTS: tl.constexpr,
-    NUM_TOPK: tl.constexpr,
-    TILE_M: tl.constexpr,
-    BLOCK_ROUTES: tl.constexpr,
-    STORE_PAIR_IDX: tl.constexpr,
+    live_tokens_ptr=None,
+    has_live_tokens=0,
+    max_tokens=0,
+    NUM_EXPERTS: tl.constexpr = 1,
+    NUM_TOPK: tl.constexpr = 1,
+    TILE_M: tl.constexpr = 64,
+    BLOCK_ROUTES: tl.constexpr = 1024,
+    STORE_PAIR_IDX: tl.constexpr = False,
 ):
     """Multi-CTA route scatter and per-tile task metadata publication."""
+    active_routes = live_routes
+    if live_tokens_ptr is not None:
+        if has_live_tokens != 0:
+            n_live = tl.load(live_tokens_ptr).to(tl.int32)
+            n_live = tl.minimum(tl.maximum(n_live, 0), max_tokens)
+            active_routes = n_live * NUM_TOPK
     pid = tl.program_id(0)
-    offs = pid * BLOCK_ROUTES + tl.arange(0, BLOCK_ROUTES)
-    ids = tl.load(topk_ids + offs, mask=offs < live_routes, other=-1)
-    valid = (offs < live_routes) & (ids >= 0) & (ids < NUM_EXPERTS)
-    e = tl.where(valid, ids, 0).to(tl.int32)
-    w = tl.load(topk_weights + offs, mask=valid, other=0.0)
-    row = tl.atomic_add(expert_write_rows + e, 1, mask=valid, sem="relaxed")
-    tile_in_e = row // TILE_M
-    row_in_tile = row % TILE_M
-    base = tl.load(expert_tile_base + e, mask=valid, other=0)
-    phys_tile = base + tile_in_e
-    phys_row = phys_tile * TILE_M + row_in_tile
-    map_val = offs if STORE_PAIR_IDX else (offs // NUM_TOPK)
-    tl.store(token_map + phys_row, map_val.to(tl.int32), mask=valid)
-    tl.store(token_weights + phys_row, w, mask=valid)
-    is_tile_first = valid & (row_in_tile == 0)
-    total_e_rows = tl.load(row_counts + e, mask=is_tile_first, other=0)
-    valid_rows = tl.minimum(TILE_M, total_e_rows - row)
-    meta_idx = phys_tile * gate_tile_cnt
-    tl.store(task_expert + meta_idx, e, mask=is_tile_first)
-    tl.store(task_valid_rows + meta_idx, valid_rows, mask=is_tile_first)
+    nprogs = tl.num_programs(0)
+    stride = nprogs * BLOCK_ROUTES
+    base = pid * BLOCK_ROUTES
+    while base < active_routes:
+        offs = base + tl.arange(0, BLOCK_ROUTES)
+        ids = tl.load(topk_ids + offs, mask=offs < active_routes, other=-1)
+        valid = (offs < active_routes) & (ids >= 0) & (ids < NUM_EXPERTS)
+        e = tl.where(valid, ids, 0).to(tl.int32)
+        w = tl.load(topk_weights + offs, mask=valid, other=0.0)
+        row = tl.atomic_add(expert_write_rows + e, 1, mask=valid, sem="relaxed")
+        tile_in_e = row // TILE_M
+        row_in_tile = row % TILE_M
+        base_tile = tl.load(expert_tile_base + e, mask=valid, other=0)
+        phys_tile = base_tile + tile_in_e
+        phys_row = phys_tile * TILE_M + row_in_tile
+        map_val = offs if STORE_PAIR_IDX else (offs // NUM_TOPK)
+        tl.store(token_map + phys_row, map_val.to(tl.int32), mask=valid)
+        tl.store(token_weights + phys_row, w, mask=valid)
+        is_tile_first = valid & (row_in_tile == 0)
+        total_e_rows = tl.load(row_counts + e, mask=is_tile_first, other=0)
+        valid_rows = tl.minimum(TILE_M, total_e_rows - row)
+        meta_idx = phys_tile * gate_tile_cnt
+        tl.store(task_expert + meta_idx, e, mask=is_tile_first)
+        tl.store(task_valid_rows + meta_idx, valid_rows, mask=is_tile_first)
+        base += stride
 
 
 # =============================================================================
@@ -4042,6 +4190,37 @@ def _canonical_moe_policy_source_format(source_format: str) -> str:
     return source_format
 
 
+def _uses_w4a8_n64_repack(n: int, activation: str) -> bool:
+    """Delegate to the shared N64-repack width/activation predicate."""
+    from b12x.moe._shared.kernels.w4a8_compact_micro import uses_w4a8_n64_repack
+
+    return uses_w4a8_n64_repack(n, activation)
+
+
+def _ep4_compact_micro_exceeds_cap(
+    query: MoeDecodeQuery,
+    capability: tuple[int, int] | None,
+) -> bool:
+    """True when an SM120 wide-N EP4 compact query exceeds coalesced micro caps.
+
+    Shared between ``_w4a8_mx_micro_preferred`` and ``_tuning`` efficiency pruning
+    so no-tune heuristics and autotune pruning stay locked together across both
+    token and routed-pair caps.
+    """
+    if capability != (12, 0):
+        return False
+    if not (query.intermediate_size > 1024 and query.intermediate_size % 128 == 0):
+        return False
+    from b12x.moe._shared.kernels.w4a8_compact_micro import (
+        _COALESCED_MAX_PAIRS,
+        _COALESCED_MAX_TOKENS,
+    )
+
+    ep_local_w = max(1, int(getattr(query, "ep_local_world_size", 1)))
+    max_tokens = min(32 * ep_local_w, _COALESCED_MAX_TOKENS)
+    return query.num_tokens > max_tokens or query.routed_rows > _COALESCED_MAX_PAIRS
+
+
 def _w4a8_mx_micro_supported(
     *,
     num_tokens: int,
@@ -4069,7 +4248,7 @@ def _w4a8_mx_micro_supported(
                 weight_E=weight_E,
             )
         )
-    if source_format == "fp4_e8m0_k32" and n % 128 == 64:
+    if source_format == "fp4_e8m0_k32" and _uses_w4a8_n64_repack(n, activation):
         # The compact micro kernel grid-strides any token count; the SM120/SM121
         # token caps in _w4a8_mx_micro_preferred are heuristic choices, not
         # capability limits.
@@ -4077,6 +4256,11 @@ def _w4a8_mx_micro_supported(
             1 <= num_tokens
             and k % 256 == 0
             and activation == "silu"
+            and _tiny_decode_swiglu_supported(
+                swiglu_clamp_after_silu=swiglu_clamp_after_silu,
+                swiglu_alpha=swiglu_alpha,
+                swiglu_beta=swiglu_beta,
+            )
             and 0 < num_topk <= 32
             and weight_E > 0
         )
@@ -4133,16 +4317,30 @@ def _w4a8_mx_micro_preferred(
         if capability == (12, 1)
         else _COMPACT_W4A8_MAX_TOKENS
     )
-    if query.source_format == "fp4_e8m0_k32" and query.intermediate_size % 128 == 64:
-        from b12x.moe._shared.kernels.w4a8_compact_micro import _COALESCED_MAX_PAIRS
+    if query.source_format == "fp4_e8m0_k32" and _uses_w4a8_n64_repack(
+        query.intermediate_size, query.activation
+    ):
+        from b12x.moe._shared.kernels.w4a8_compact_micro import (
+            _COALESCED_MAX_PAIRS,
+        )
 
         if (
-            query.num_tokens > compact_max_tokens
+            _ep4_compact_micro_exceeds_cap(query, capability)
+            or (
+                query.num_tokens > compact_max_tokens
+                and not (
+                    capability == (12, 0)
+                    and query.intermediate_size > 1024
+                    and query.intermediate_size % 128 == 0
+                )
+            )
             or query.routed_rows > _COALESCED_MAX_PAIRS
         ):
             # No-tune heuristic: coalesced compact decode stays on the micro
-            # kernel through 64 tokens (at most 1024 routed pairs) on both
-            # SM120 and SM121.
+            # kernel through 64 tokens (TP4) / min(32 * ep_local_w, 170) tokens
+            # (EP4 wide-N on SM120, capping dense W=1 at 32 to avoid skewed
+            # weight re-reads while keeping rank-local EP W=4 eligible through
+            # 128), at most 1024 routed pairs, and 64 tokens on SM121.
             return False
     return not (
         capability == (12, 1)
@@ -4354,7 +4552,7 @@ def _heuristic_moe_decode_config(
         compact_prequant_micro = bool(
             query.prequantized_input
             and query.source_format == "fp4_e8m0_k32"
-            and query.intermediate_size % 128 == 64
+            and _uses_w4a8_n64_repack(query.intermediate_size, query.activation)
             and _w4a8_mx_micro_preferred(query, device)
         )
         backend = (
@@ -4421,7 +4619,7 @@ def _heuristic_moe_decode_config(
         compact_n64_pipeline = bool(
             query.quant_mode == "w4a8_mx"
             and query.source_format == "fp4_e8m0_k32"
-            and query.intermediate_size % 128 == 64
+            and _uses_w4a8_n64_repack(query.intermediate_size, query.activation)
             and is_gated_moe_activation(query.activation)
         )
         # On SM121 (GB10, 48 SMs, 273 GB/s LPDDR5X), gated W4A8-MX prefill runs
@@ -4455,13 +4653,36 @@ def _heuristic_moe_decode_config(
             # N64 Phase 1 and K64 Phase 2) once average expert occupancy reaches
             # >= 48 rows. On SM121, M128 beats both M16 and M64 once average
             # expert occupancy reaches >= 16 routed rows/expert for both BF16
-            # and pre-quantized MXFP8 inputs.
+            # and pre-quantized MXFP8 inputs. On SM120 EP4-width SiLU
+            # (I > 1024, I % 128 == 0), promote dynamic fallback directly to
+            # M64 (M128 above 64 * E routed rows) so wide intermediates skip
+            # the slower M16 tile floor.
+            ep4_compact = (
+                query.intermediate_size > 1024 and query.intermediate_size % 128 == 0
+            )
             if (
                 sm121_w4a8_mx_m128_eligible
                 and query.num_tokens > 128
                 and query.routed_rows >= 16 * query.num_experts
             ):
                 dynamic_tile_m = 128
+            elif ep4_compact and capability == (12, 0):
+                # Prequantized MXFP8 input on SM120 wide-intermediate EP4
+                # saturates M128 once both per-expert density (32 * E) and an
+                # intermediate-size-dependent routed-row floor are met:
+                # 2048 for I >= 1536, keeping I < 1536 at 4096. Non-prequantized
+                # BF16 inputs keep the > 64 * E crossover.
+                if query.prequantized_input:
+                    m128_floor = 2048 if query.intermediate_size >= 1536 else 4096
+                    dynamic_tile_m = (
+                        128
+                        if query.routed_rows >= max(32 * query.num_experts, m128_floor)
+                        else 64
+                    )
+                else:
+                    dynamic_tile_m = (
+                        128 if query.routed_rows > 64 * query.num_experts else 64
+                    )
             elif query.prequantized_input and query.num_tokens > 128:
                 dynamic_tile_m = (
                     128 if query.routed_rows >= 48 * query.num_experts else 64
@@ -4494,9 +4715,30 @@ def _heuristic_moe_decode_config(
             if query.prequantized_input and dynamic_tile_m == 16:
                 dynamic_tile_m = 32
             if (
-                query.prequantized_input
-                and query.quant_mode == "w4a8_mx"
-                and query.routed_rows >= 48 * query.num_experts
+                query.quant_mode == "w4a8_mx"
+                and (
+                    (
+                        query.prequantized_input
+                        and query.routed_rows >= 48 * query.num_experts
+                    )
+                    or (
+                        query.intermediate_size >= 1024
+                        and query.intermediate_size % 128 == 0
+                        and query.hidden_size % 256 == 0
+                        and query.source_format == "fp4_e8m0_k32"
+                        and query.activation == SITU
+                        and query.output_layout == "token"
+                        and query.controls.get("dynamic_tile_mn") is None
+                        and query.controls.get("dynamic_work_source") != "ready_queue"
+                        and not query.csf_inline_scales
+                        and (
+                            query.deterministic_output
+                            or query.prequantized_input
+                            or query.num_tokens >= 4
+                            or query.routed_rows >= 16 * query.num_experts
+                        )
+                    )
+                )
                 and (device is None or device.compute_capability != (12, 1))
             ):
                 dynamic_tile_m = 128
@@ -4538,7 +4780,7 @@ def _heuristic_moe_decode_config(
             deterministic_output=bool(query.deterministic_output),
             w4a8_n64_repacked=bool(
                 query.source_format == "fp4_e8m0_k32"
-                and query.intermediate_size % 128 == 64
+                and _uses_w4a8_n64_repack(query.intermediate_size, query.activation)
             ),
             prequantized_input=True,
             work_source=query.controls.get("dynamic_work_source"),
@@ -4567,7 +4809,7 @@ def _heuristic_moe_decode_config(
         and capability == (12, 1)
         and query.quant_mode == "w4a8_mx"
         and query.source_format == "fp4_e8m0_k32"
-        and query.intermediate_size % 128 == 64
+        and _uses_w4a8_n64_repack(query.intermediate_size, query.activation)
     ):
         max_active_clusters = (
             12 if query.num_tokens < 12 else (16 if query.num_tokens <= 48 else 24)
@@ -4688,6 +4930,7 @@ def _build_tp_moe_fp4_binding_from_views(
     tensors: Dict[str, torch.Tensor],
     a: torch.Tensor,
     a_scales: torch.Tensor | None = None,
+    live_tokens: torch.Tensor | None = None,
     experts: B12XFP4ExpertWeights,
     topk_weights: torch.Tensor,
     topk_ids: torch.Tensor,
@@ -4859,6 +5102,7 @@ def _build_tp_moe_fp4_binding_from_views(
     common_kwargs = dict(
         a=a,
         a_scales=a_scales,
+        live_tokens=live_tokens,
         experts=experts,
         topk_weights=topk_weights,
         topk_ids=topk_ids,
@@ -5061,7 +5305,7 @@ def _dynamic_packed_input_shapes(
             w4a8_repacked
             and quant_mode == "w4a8_mx"
             and source_format == "fp4_e8m0_k32"
-            and int(n) % 128 == 64
+            and _uses_w4a8_n64_repack(n, activation)
         )
         token_capacity = max(
             1,
@@ -5826,7 +6070,7 @@ def _plan_core_workspace(
         compact_micro = (
             quant_mode == "w4a8_mx"
             and source_format == "fp4_e8m0_k32"
-            and n % 128 == 64
+            and _uses_w4a8_n64_repack(n, activation_spec.activation)
         )
         nvfp4_tc_micro = bool(nvfp4_decode_tc and quant_mode == "nvfp4")
         if compact_micro or nvfp4_tc_micro:
@@ -5878,7 +6122,9 @@ def _plan_core_workspace(
                     direct_micro_tokens * num_topk * (n // 2)
                     + direct_micro_tokens * num_topk * (n // 128) * 257,
                 )
-            if source_format == "fp4_e8m0_k32" and n % 128 == 64:
+            if source_format == "fp4_e8m0_k32" and _uses_w4a8_n64_repack(
+                n, activation_spec.activation
+            ):
                 from b12x.moe._shared.kernels.w4a8_compact_micro import (
                     micro_scratch_nbytes,
                 )
@@ -9148,8 +9394,8 @@ def prepare_b12x_fp4_moe_weights(
             source_format=plan.source_format,
             w13_layout=plan.w13_layout,
             n64_repack=(
-                plan.intermediate_size % 128 == 64
-                and is_gated_moe_activation(plan.activation)
+                plan.source_format == "fp4_e8m0_k32"
+                and _uses_w4a8_n64_repack(plan.intermediate_size, plan.activation)
             ),
             allocate=allocate,
             scale_allocate=scale_allocate,
@@ -10235,7 +10481,7 @@ def plan_tp_moe_execution(
         implementation == "micro"
         and quant_mode == "w4a8_mx"
         and source_format == "fp4_e8m0_k32"
-        and n % 128 == 64
+        and _uses_w4a8_n64_repack(n, activation)
     )
     if compact_w4a8_micro:
         if apply_router_weight_on_input:
@@ -10324,7 +10570,7 @@ def _validate_workspace(
     if (
         plan.implementation == "micro"
         and plan.quant_mode == "w4a8_mx"
-        and plan.n % 128 == 64
+        and _uses_w4a8_n64_repack(plan.n, plan.activation)
     ):
         from b12x.moe._shared.kernels.w4a8_compact_micro import (
             micro_scratch_nbytes,
@@ -14146,6 +14392,8 @@ class _DynamicMoEW4A8Launch:
         w13_expert_base_ptr: cute.Pointer | None = None,
         w2_expert_base_ptr: cute.Pointer | None = None,
         final_output_ptr: cute.Pointer | None = None,
+        live_tokens_ptr: cute.Pointer | None = None,
+        has_live_tokens: cutlass.Int32 = cutlass.Int32(0),
     ):
         a_input = cute.make_tensor(
             a_ptr, layout=cute.make_layout((num_tokens, self._k), stride=(self._k, 1))
@@ -14469,6 +14717,15 @@ class _DynamicMoEW4A8Launch:
                 if cutlass.const_expr(w2_expert_base_ptr is not None)
                 else None
             ),
+            live_tokens=(
+                cute.make_tensor(
+                    live_tokens_ptr,
+                    layout=cute.make_layout((1,), stride=(1,)),
+                )
+                if cutlass.const_expr(live_tokens_ptr is not None)
+                else None
+            ),
+            has_live_tokens=has_live_tokens,
         )
         if cutlass.const_expr(
             self._fp16_route_reducer is not None and final_output_ptr is not None
@@ -14508,6 +14765,37 @@ class _DynamicMoEW4A8Launch:
                         Int32(self._n),
                         stream,
                     )
+
+
+def _is_internal_prequant_fast_route(
+    *,
+    is_w4a8: bool,
+    prequantized_input: bool,
+    external_route_plan: bool,
+    w4a8_repacked: bool,
+    w4a8_n64_repacked: bool,
+    materialize_intermediate: bool,
+    mma_tiler_mn: tuple[int, int],
+    direct_routing: bool,
+    w4a8_trellis: bool,
+    split_phase_launch: int = 0,
+) -> bool:
+    from b12x.moe._shared.kernels.prequant_route_cute import (
+        is_internal_prequant_fast_route,
+    )
+
+    return is_internal_prequant_fast_route(
+        is_w4a8=is_w4a8,
+        prequantized_input=prequantized_input,
+        external_route_plan=external_route_plan,
+        w4a8_repacked=w4a8_repacked,
+        w4a8_n64_repacked=w4a8_n64_repacked,
+        materialize_intermediate=materialize_intermediate,
+        mma_tiler_mn=mma_tiler_mn,
+        direct_routing=direct_routing,
+        w4a8_trellis=w4a8_trellis,
+        split_phase_launch=split_phase_launch,
+    )
 
 
 def _get_dynamic_kernel(
@@ -14681,9 +14969,21 @@ def _get_dynamic_kernel(
     w4a8_l2_multitile = bool(w4a8_m128_fast and (w4a8_n64_repacked or w4a8_n256_tma))
     w4a8_p1_group_n_val = 12 if w4a8_m128_fast else 4
     w4a8_p2_group_n_val = 8
+    internal_fast_route = _is_internal_prequant_fast_route(
+        is_w4a8=is_w4a8,
+        prequantized_input=bool(prequantized_input),
+        external_route_plan=bool(external_route_plan),
+        w4a8_repacked=bool(w4a8_repacked),
+        w4a8_n64_repacked=bool(w4a8_n64_repacked),
+        materialize_intermediate=bool(materialize_intermediate),
+        mma_tiler_mn=(int(mma_tiler_mn[0]), int(mma_tiler_mn[1])),
+        direct_routing=bool(direct_routing),
+        w4a8_trellis=bool(is_w4a8 and int(trellis_bits) > 0),
+        split_phase_launch=int(split_phase_launch),
+    )
     w4a8_pdl = bool(
         w4a8_m128_fast
-        and external_route_plan
+        and (external_route_plan or internal_fast_route)
         and prequantized_input
         and not direct_routing
         and split_phase_launch == 0
@@ -14744,6 +15044,7 @@ def _get_dynamic_kernel(
         *(("w4a8_pdl",) if w4a8_pdl else ()),
         *(("split_phase", int(split_phase_launch)) if split_phase_launch else ()),
         *(("skip_zero_scatter",) if skip_zero_scatter else ()),
+        *(("live_tokens_route_v1",) if internal_fast_route else ()),
     )
     reuse_compiled = _first_env(
         "B12X_DYNAMIC_REUSE_COMPILED",
@@ -15117,9 +15418,19 @@ def _get_dynamic_kernel(
             if int(trellis_bits) > 0
             else ()
         ),
+        **(
+            {
+                "live_tokens_ptr": make_ptr(
+                    cutlass.Int32, 4, cute.AddressSpace.gmem, assumed_align=4
+                ),
+                "has_live_tokens": 0,
+            }
+            if (is_w4a8 and kernel.internal_prequant_fast_route)
+            else {}
+        ),
         compile_spec=KernelCompileSpec.from_key(
             "integration.tp_moe.dynamic",
-            39,
+            40,
             cache_key,
         ),
         dsl_compile_options=dsl_compile_options,
@@ -15250,6 +15561,7 @@ def _launch_dynamic_flat(
     trellis_exact_hadamard: bool = False,
     trellis_fp32_boundary: bool = False,
     trellis_pre_quantized_a: bool = False,
+    live_tokens: torch.Tensor | None = None,
 ) -> None:
     """Launch the compiled dynamic MoE kernel over bound workspace and weight views."""
     quant_mode = _normalize_quant_mode(quant_mode)
@@ -15337,7 +15649,7 @@ def _launch_dynamic_flat(
     separate_w13_halves = (
         sfb_w13_mx.dtype == torch.float8_e4m3fn if quant_mode == "nvfp4" else None
     )
-    selected_tile_m = _select_dynamic_tile_mn(
+    selected_tile_m, selected_tile_n = _select_dynamic_tile_mn(
         m * num_topk,
         n,
         quant_mode,
@@ -15345,7 +15657,7 @@ def _launch_dynamic_flat(
         activation=activation,
         planned_tile_m=planned_tile_m,
         separate_w13_halves=separate_w13_halves,
-    )[0]
+    )
     materialize_intermediate = not raw_routes and (
         _w4a8_dynamic_materialized_enabled(
             quant_mode=quant_mode,
@@ -15482,6 +15794,40 @@ def _launch_dynamic_flat(
         quant_mode=quant_mode,
         activation=activation,
     )
+    internal_fast_route = _is_internal_prequant_fast_route(
+        is_w4a8=_is_w4a8_quant_mode(quant_mode),
+        prequantized_input=bool(prequantized_input),
+        external_route_plan=bool(external_route_plan),
+        w4a8_repacked=bool(w4a8_repacked),
+        w4a8_n64_repacked=bool(w4a8_n64_repacked),
+        materialize_intermediate=bool(materialize_intermediate),
+        mma_tiler_mn=(int(selected_tile_m), int(selected_tile_n)),
+        direct_routing=bool(direct_routing),
+        w4a8_trellis=bool(w4a8_trellis),
+        split_phase_launch=int(split_phase_launch),
+    )
+    full_route_plan = bool(
+        external_route_plan
+        and prequantized_input
+        and materialize_intermediate
+        and selected_tile_m in {16, 64, 128}
+        and not direct_routing
+        and not w4a8_trellis
+    )
+    if live_tokens is not None:
+        if not external_route_plan and not internal_fast_route:
+            raise ValueError(
+                "live_tokens with route_planner='internal' requires internal_prequant_fast_route"
+            )
+        if external_route_plan and not prequantized_input:
+            raise ValueError(
+                "live_tokens with route_planner='triton' requires prequantized_input"
+            )
+        if external_route_plan and prequantized_input and not full_route_plan:
+            raise ValueError(
+                "live_tokens with route_planner='triton' requires a full "
+                "split-materialized route plan (tile_m in {16, 64, 128})"
+            )
     # Do not enlarge this grid beyond the measured resident count: the fused
     # kernel has a resident-grid barrier, so over-launching would deadlock.
     # Native gate scales are E4M3 views; absent storage uses int32 routing scratch.
@@ -15528,7 +15874,12 @@ def _launch_dynamic_flat(
         split_phase_launch=split_phase_launch,
         skip_zero_scatter=bool(skip_zero_scatter),
     )
-    if volatile_launch_state and not external_route_plan and split_phase_launch != 2:
+    if (
+        volatile_launch_state
+        and not external_route_plan
+        and not internal_fast_route
+        and split_phase_launch != 2
+    ):
         _zero_launch_control(
             barrier_count,
             barrier_epoch,
@@ -15539,21 +15890,77 @@ def _launch_dynamic_flat(
     if external_route_plan and split_phase_launch != 2:
         block_e = 1 << (int(E) - 1).bit_length()
         if prequantized_input:
-            full_route_plan = bool(
-                materialize_intermediate
-                and selected_tile_m in {16, 64, 128}
-                and not direct_routing
-                and not w4a8_trellis
-            )
             zero_output = bool(
                 full_route_plan
                 and not raw_routes
                 and not deterministic_output
                 and not skip_zero_scatter
             )
+            live_ptr = live_tokens if live_tokens is not None else row_counts
+            has_live_flag = 1 if live_tokens is not None else 0
             if zero_output:
-                scatter_output[:scatter_rows].zero_()
-            if _smem_prequant_route_supported(E):
+                if live_tokens is not None:
+                    row_bytes = int(k) * scatter_output.element_size()
+                    if (
+                        scatter_output.is_contiguous()
+                        and row_bytes % 8 == 0
+                        and scatter_output.data_ptr() % 8 == 0
+                    ):
+                        row_i64s = row_bytes // 8
+                        scatter_i64 = (
+                            scatter_output[:scatter_rows]
+                            .view(torch.uint8)
+                            .view(-1)
+                            .view(torch.int64)
+                        )
+                        zero_grid = min(
+                            512,
+                            max(1, (scatter_rows * row_i64s + 1023) // 1024),
+                        )
+                        launch_triton(
+                            _prequant_zero_scatter_live_kernel,
+                            (zero_grid,),
+                            scatter_i64,
+                            live_tokens,
+                            scatter_rows,
+                            row_i64s,
+                            BLOCK_I64=1024,
+                            num_warps=4,
+                        )
+                    elif (
+                        scatter_output.is_contiguous()
+                        and row_bytes % 4 == 0
+                        and scatter_output.data_ptr() % 4 == 0
+                    ):
+                        row_i32s = row_bytes // 4
+                        scatter_i32 = (
+                            scatter_output[:scatter_rows]
+                            .view(torch.uint8)
+                            .view(-1)
+                            .view(torch.int32)
+                        )
+                        zero_grid = min(
+                            512,
+                            max(1, (scatter_rows * row_i32s + 1023) // 1024),
+                        )
+                        launch_triton(
+                            _prequant_zero_scatter_live_i32_kernel,
+                            (zero_grid,),
+                            scatter_i32,
+                            live_tokens,
+                            scatter_rows,
+                            row_i32s,
+                            BLOCK_I32=1024,
+                            num_warps=4,
+                        )
+                    else:
+                        raise ValueError(
+                            "live_tokens with route_planner='triton' requires contiguous "
+                            "4B-aligned output with 4B-multiple row size"
+                        )
+                else:
+                    scatter_output[:scatter_rows].zero_()
+            if live_tokens is None and _smem_prequant_route_supported(E):
                 gate_tile_cnt = (
                     (int(n) + _LEVEL_TILE_N - 1) // _LEVEL_TILE_N
                     if full_route_plan
@@ -15597,10 +16004,13 @@ def _launch_dynamic_flat(
                     RESET_BARRIER=not full_route_plan,
                     num_warps=4,
                 )
-                hist_grid = max(
-                    1,
-                    (routed_rows + _PREQUANT_ROUTE_HIST_BLOCK - 1)
-                    // _PREQUANT_ROUTE_HIST_BLOCK,
+                hist_grid = min(
+                    256,
+                    max(
+                        1,
+                        (routed_rows + _PREQUANT_ROUTE_HIST_BLOCK - 1)
+                        // _PREQUANT_ROUTE_HIST_BLOCK,
+                    ),
                 )
                 launch_triton(
                     _prequant_route_hist_kernel,
@@ -15608,7 +16018,11 @@ def _launch_dynamic_flat(
                     flat_ids,
                     row_counts,
                     routed_rows,
+                    live_ptr,
+                    has_live_flag,
+                    m,
                     NUM_EXPERTS=E,
+                    NUM_TOPK=num_topk,
                     BLOCK_ROUTES=_PREQUANT_ROUTE_HIST_BLOCK,
                     num_warps=4,
                 )
@@ -15624,10 +16038,13 @@ def _launch_dynamic_flat(
                 )
                 if full_route_plan:
                     gate_tile_cnt = (int(n) + _LEVEL_TILE_N - 1) // _LEVEL_TILE_N
-                    scatter_grid = max(
-                        1,
-                        (routed_rows + _PREQUANT_ROUTE_SCATTER_BLOCK - 1)
-                        // _PREQUANT_ROUTE_SCATTER_BLOCK,
+                    scatter_grid = min(
+                        256,
+                        max(
+                            1,
+                            (routed_rows + _PREQUANT_ROUTE_SCATTER_BLOCK - 1)
+                            // _PREQUANT_ROUTE_SCATTER_BLOCK,
+                        ),
                     )
                     launch_triton(
                         _prequant_route_scatter_kernel,
@@ -15643,6 +16060,9 @@ def _launch_dynamic_flat(
                         task_valid_rows,
                         routed_rows,
                         gate_tile_cnt,
+                        live_ptr,
+                        has_live_flag,
+                        m,
                         NUM_EXPERTS=E,
                         NUM_TOPK=num_topk,
                         TILE_M=selected_tile_m,
@@ -15651,6 +16071,10 @@ def _launch_dynamic_flat(
                         num_warps=4,
                     )
         else:
+            if live_tokens is not None:
+                raise ValueError(
+                    "live_tokens with route_planner='triton' requires prequantized_input"
+                )
             # A planned launch: compile-only planning warms and records this
             # specialization, so the race and the frozen serving path never
             # meet an uncached Triton program here.
@@ -15772,6 +16196,18 @@ def _launch_dynamic_flat(
             )
             if w4a8_trellis
             else ()
+        ),
+        **(
+            {
+                "live_tokens_ptr": _gptr(
+                    cutlass.Int32,
+                    live_tokens if live_tokens is not None else row_counts,
+                    4,
+                ),
+                "has_live_tokens": 1 if live_tokens is not None else 0,
+            }
+            if internal_fast_route
+            else {}
         ),
     )
 
@@ -16187,6 +16623,269 @@ def _tp_moe_dynamic_launch_fake(
     return None
 
 
+@torch.library.custom_op(
+    "b12x::tp_moe_dynamic_live_launch",
+    mutates_args=(
+        "packed_a_view",
+        "packed_a_flat",
+        "scale_flat",
+        "materialized_intermediate",
+        "barrier_count",
+        "barrier_epoch",
+        "pair_head",
+        "producers_done_count",
+        "all_work_published",
+        "task_head",
+        "task_tail",
+        "task_ready",
+        "task_expert",
+        "task_m_tile",
+        "task_slice_begin",
+        "task_slice_count",
+        "task_valid_rows",
+        "tile_write_count",
+        "row_counts",
+        "expert_write_rows",
+        "expert_tile_base",
+        "token_map",
+        "token_weights",
+        "scatter_output",
+    ),
+)
+def _tp_moe_dynamic_live_launch_op(
+    packed_a_view: torch.Tensor,
+    packed_a_flat: torch.Tensor,
+    scale_flat: torch.Tensor,
+    materialized_intermediate: torch.Tensor,
+    barrier_count: torch.Tensor,
+    barrier_epoch: torch.Tensor,
+    pair_head: torch.Tensor,
+    producers_done_count: torch.Tensor,
+    all_work_published: torch.Tensor,
+    task_head: torch.Tensor,
+    task_tail: torch.Tensor,
+    task_ready: torch.Tensor,
+    task_expert: torch.Tensor,
+    task_m_tile: torch.Tensor,
+    task_slice_begin: torch.Tensor,
+    task_slice_count: torch.Tensor,
+    task_valid_rows: torch.Tensor,
+    tile_write_count: torch.Tensor,
+    row_counts: torch.Tensor,
+    expert_write_rows: torch.Tensor,
+    expert_tile_base: torch.Tensor,
+    input_gs: torch.Tensor,
+    down_input_scale: torch.Tensor,
+    token_map: torch.Tensor,
+    token_weights: torch.Tensor,
+    w13_fp4: torch.Tensor,
+    w13_sf: torch.Tensor,
+    down_fp4: torch.Tensor,
+    down_sf: torch.Tensor,
+    sfb_w13_mx: torch.Tensor,
+    sfb_down_mx: torch.Tensor,
+    w13_residual: torch.Tensor,
+    down_residual: torch.Tensor,
+    w13_rp: torch.Tensor,
+    w13_sfb_rp: torch.Tensor,
+    down_rp: torch.Tensor,
+    down_sfb_rp: torch.Tensor,
+    w1_alpha: torch.Tensor,
+    w2_alpha: torch.Tensor,
+    a: torch.Tensor,
+    flat_ids: torch.Tensor,
+    flat_weights: torch.Tensor,
+    scatter_output: torch.Tensor,
+    live_tokens: torch.Tensor,
+    dims: list[int],
+    topk_ids_are_i32: bool,
+    fast_math: bool,
+    activation: str,
+    quant_mode: str,
+    w4a8_repacked: bool,
+    share_input_across_experts: bool,
+    deterministic_output: bool,
+    swiglu_limit: float | None,
+    swiglu_alpha: float,
+    swiglu_beta: float,
+) -> None:
+    (
+        E,
+        m,
+        k,
+        n,
+        num_topk,
+        routed_rows,
+        max_rows,
+        physical_tiles_capacity,
+        task_capacity,
+        launch_policy,
+        planned_num_tokens,
+    ) = dims
+    (
+        volatile_launch_state,
+        external_route_plan_requested,
+        planned_tile_m,
+        planned_direct_routing,
+        w4a8_n64_repacked,
+        nvfp4_materialize_intermediate,
+        mma_warps,
+        policy_max_active_clusters,
+    ) = _decode_dynamic_launch_policy(launch_policy)
+    swiglu_clamp_after_silu = bool(launch_policy & 256)
+    prequantized_input = bool(launch_policy & _DYNAMIC_PREQUANTIZED_INPUT_BIT)
+    reserve_sms = (
+        launch_policy & _DYNAMIC_RESERVE_SMS_MASK
+    ) >> _DYNAMIC_RESERVE_SMS_SHIFT
+    _launch_dynamic_flat(
+        packed_a_view=packed_a_view,
+        packed_a_flat=packed_a_flat,
+        scale_flat=scale_flat,
+        materialized_intermediate=materialized_intermediate,
+        sfb_w13_mx=sfb_w13_mx,
+        sfb_down_mx=sfb_down_mx,
+        w13_residual=w13_residual,
+        down_residual=down_residual,
+        w13_rp=w13_rp,
+        w13_sfb_rp=w13_sfb_rp,
+        down_rp=down_rp,
+        down_sfb_rp=down_sfb_rp,
+        barrier_count=barrier_count,
+        barrier_epoch=barrier_epoch,
+        pair_head=pair_head,
+        producers_done_count=producers_done_count,
+        all_work_published=all_work_published,
+        task_head=task_head,
+        task_tail=task_tail,
+        task_ready=task_ready,
+        task_expert=task_expert,
+        task_m_tile=task_m_tile,
+        task_slice_begin=task_slice_begin,
+        task_slice_count=task_slice_count,
+        task_valid_rows=task_valid_rows,
+        tile_write_count=tile_write_count,
+        row_counts=row_counts,
+        expert_write_rows=expert_write_rows,
+        expert_tile_base=expert_tile_base,
+        input_gs=input_gs,
+        down_input_scale=down_input_scale,
+        token_map=token_map,
+        token_weights=token_weights,
+        w13_fp4=w13_fp4,
+        w13_sf=w13_sf,
+        down_fp4=down_fp4,
+        down_sf=down_sf,
+        w1_alpha=w1_alpha,
+        w2_alpha=w2_alpha,
+        a=a,
+        flat_ids=flat_ids,
+        flat_weights=flat_weights,
+        scatter_output=scatter_output,
+        E=E,
+        m=m,
+        k=k,
+        n=n,
+        num_topk=num_topk,
+        routed_rows=routed_rows,
+        max_rows=max_rows,
+        physical_tiles_capacity=physical_tiles_capacity,
+        task_capacity=task_capacity,
+        topk_ids_are_i32=topk_ids_are_i32,
+        fast_math=fast_math,
+        activation=activation,
+        quant_mode=quant_mode,
+        w4a8_repacked=w4a8_repacked,
+        w4a8_n64_repacked=w4a8_n64_repacked,
+        nvfp4_materialize_intermediate=nvfp4_materialize_intermediate,
+        raw_routes=bool(launch_policy & _DYNAMIC_RAW_ROUTES_BIT),
+        csf_inline_scales=bool(launch_policy & 512),
+        csf_inline_phase2=_decode_dynamic_csf_inline_phase2(launch_policy),
+        materialized_fc1_cta_budget=3
+        if launch_policy & _DYNAMIC_FC1_BUDGET3_BIT
+        else 2,
+        mma_warps=mma_warps,
+        share_input_across_experts=share_input_across_experts,
+        prequantized_input=prequantized_input,
+        deterministic_output=deterministic_output,
+        swiglu_limit=swiglu_limit,
+        swiglu_clamp_after_silu=swiglu_clamp_after_silu,
+        swiglu_alpha=swiglu_alpha,
+        swiglu_beta=swiglu_beta,
+        external_route_plan_requested=external_route_plan_requested,
+        policy_max_active_clusters=policy_max_active_clusters,
+        volatile_launch_state=volatile_launch_state,
+        planned_tile_m=planned_tile_m,
+        planned_direct_routing=planned_direct_routing,
+        planned_num_tokens=planned_num_tokens,
+        reserve_sms=reserve_sms,
+        split_phase_launch=_decode_dynamic_split_phase_launch(launch_policy),
+        skip_zero_scatter=_decode_dynamic_skip_zero_scatter(launch_policy),
+        live_tokens=live_tokens,
+    )
+
+
+@_tp_moe_dynamic_live_launch_op.register_fake
+def _tp_moe_dynamic_live_launch_fake(
+    packed_a_view: torch.Tensor,
+    packed_a_flat: torch.Tensor,
+    scale_flat: torch.Tensor,
+    materialized_intermediate: torch.Tensor,
+    barrier_count: torch.Tensor,
+    barrier_epoch: torch.Tensor,
+    pair_head: torch.Tensor,
+    producers_done_count: torch.Tensor,
+    all_work_published: torch.Tensor,
+    task_head: torch.Tensor,
+    task_tail: torch.Tensor,
+    task_ready: torch.Tensor,
+    task_expert: torch.Tensor,
+    task_m_tile: torch.Tensor,
+    task_slice_begin: torch.Tensor,
+    task_slice_count: torch.Tensor,
+    task_valid_rows: torch.Tensor,
+    tile_write_count: torch.Tensor,
+    row_counts: torch.Tensor,
+    expert_write_rows: torch.Tensor,
+    expert_tile_base: torch.Tensor,
+    input_gs: torch.Tensor,
+    down_input_scale: torch.Tensor,
+    token_map: torch.Tensor,
+    token_weights: torch.Tensor,
+    w13_fp4: torch.Tensor,
+    w13_sf: torch.Tensor,
+    down_fp4: torch.Tensor,
+    down_sf: torch.Tensor,
+    sfb_w13_mx: torch.Tensor,
+    sfb_down_mx: torch.Tensor,
+    w13_residual: torch.Tensor,
+    down_residual: torch.Tensor,
+    w13_rp: torch.Tensor,
+    w13_sfb_rp: torch.Tensor,
+    down_rp: torch.Tensor,
+    down_sfb_rp: torch.Tensor,
+    w1_alpha: torch.Tensor,
+    w2_alpha: torch.Tensor,
+    a: torch.Tensor,
+    flat_ids: torch.Tensor,
+    flat_weights: torch.Tensor,
+    scatter_output: torch.Tensor,
+    live_tokens: torch.Tensor,
+    dims: list[int],
+    topk_ids_are_i32: bool,
+    fast_math: bool,
+    activation: str,
+    quant_mode: str,
+    w4a8_repacked: bool,
+    share_input_across_experts: bool,
+    deterministic_output: bool,
+    swiglu_limit: float | None,
+    swiglu_alpha: float,
+    swiglu_beta: float,
+) -> None:
+    del dims, live_tokens
+    return None
+
+
 def _launch_dynamic(
     *,
     workspace: TPDynamicWorkspace,
@@ -16235,6 +16934,7 @@ def _launch_dynamic(
     trellis_exact_hadamard: bool = False,
     trellis_fp32_boundary: bool = False,
     trellis_pre_quantized_a: bool = False,
+    live_tokens: torch.Tensor | None = None,
 ) -> None:
     del stream
     if dynamic_route_mode not in {"direct", "grouped"}:
@@ -16359,7 +17059,7 @@ def _launch_dynamic(
         if prequantized_input
         else workspace.scale_flat
     )
-    torch.ops.b12x.tp_moe_dynamic_launch(
+    _tensor_args = (
         workspace.packed_a_view,
         launch_packed_a_flat,
         launch_scale_flat,
@@ -16409,28 +17109,61 @@ def _launch_dynamic(
         flat_ids,
         flat_weights,
         kernel_output,
-        E,
-        m,
-        k,
-        n,
-        num_topk,
-        routed_rows,
-        max_rows,
-        workspace.physical_tiles_capacity,
-        workspace.task_capacity,
-        topk_ids_dtype == torch.int32,
-        bool(fast_math),
-        activation,
-        quant_mode,
-        w4a8_repacked,
-        bool(share_input_across_experts),
-        bool(deterministic_output),
-        swiglu_limit,
-        float(swiglu_alpha),
-        float(swiglu_beta),
-        launch_policy,
-        m if planned_num_tokens is None else planned_num_tokens,
     )
+    _planned_tokens = m if planned_num_tokens is None else planned_num_tokens
+    if live_tokens is not None:
+        torch.ops.b12x.tp_moe_dynamic_live_launch(
+            *_tensor_args,
+            live_tokens,
+            [
+                E,
+                m,
+                k,
+                n,
+                num_topk,
+                routed_rows,
+                max_rows,
+                workspace.physical_tiles_capacity,
+                workspace.task_capacity,
+                launch_policy,
+                _planned_tokens,
+            ],
+            topk_ids_dtype == torch.int32,
+            bool(fast_math),
+            activation,
+            quant_mode,
+            w4a8_repacked,
+            bool(share_input_across_experts),
+            bool(deterministic_output),
+            swiglu_limit,
+            float(swiglu_alpha),
+            float(swiglu_beta),
+        )
+    else:
+        torch.ops.b12x.tp_moe_dynamic_launch(
+            *_tensor_args,
+            E,
+            m,
+            k,
+            n,
+            num_topk,
+            routed_rows,
+            max_rows,
+            workspace.physical_tiles_capacity,
+            workspace.task_capacity,
+            topk_ids_dtype == torch.int32,
+            bool(fast_math),
+            activation,
+            quant_mode,
+            w4a8_repacked,
+            bool(share_input_across_experts),
+            bool(deterministic_output),
+            swiglu_limit,
+            float(swiglu_alpha),
+            float(swiglu_beta),
+            launch_policy,
+            _planned_tokens,
+        )
 
 
 def _launch_raw_route_sum(parts, ids, output, routes, experts, intermediate, tile_n):
@@ -17806,6 +18539,7 @@ def b12x_moe_fp4(
                 barriers=barriers,
                 expert_map=binding.route_expert_map,
                 plane_select=1,
+                route_divisor=binding.ep_local_world_size,
             )
         elif binding.skip_w1_csf_decode:
             experts.nvfp4_csf.decode(
@@ -17815,6 +18549,7 @@ def b12x_moe_fp4(
                 barriers=barriers,
                 expert_map=binding.route_expert_map,
                 plane_select=2,
+                route_divisor=binding.ep_local_world_size,
             )
         else:
             experts.nvfp4_csf.decode(
@@ -17830,6 +18565,7 @@ def b12x_moe_fp4(
                 if binding.csf_route_pack
                 else None,
                 expert_map=binding.route_expert_map,
+                route_divisor=binding.ep_local_world_size,
             )
             routes_packed = binding.csf_route_pack
     workspace = None
@@ -18407,6 +19143,7 @@ def b12x_moe_fp4(
                 if prequantized_input
                 else binding.prequant_a_scales
             ),
+            n64_repacked=bool(getattr(prepared_payload, "n64_repack", False)),
         )
         return scatter_output
 
@@ -18583,6 +19320,7 @@ def b12x_moe_fp4(
             dynamic_route_mode=decode_config.dynamic_route_mode or "",
             prequantized_input=prequantized_input,
             prequantized_scales=binding.a_scales,
+            live_tokens=binding.live_tokens,
             reserve_sms=plan.reserve_sms,
             skip_zero_scatter=bool(binding.skip_zero_scatter),
             share_input_across_experts=(
@@ -18610,6 +19348,15 @@ def b12x_moe_fp4(
         split_for_pre_phase2 = (
             resolved_pre_phase2_event is not None or resolved_pre_phase2_stream != 0
         )
+        if (
+            binding.live_tokens is not None
+            and (split_dynamic_csf or split_for_pre_phase2)
+            and decode_config.route_planner != "triton"
+        ):
+            raise ValueError(
+                "live_tokens with route_planner='internal' does not support "
+                "split-phase launch or pre_phase2 hooks"
+            )
         if split_dynamic_csf or split_for_pre_phase2:
             _launch_dynamic(**dynamic_launch_kwargs, split_phase_launch=1)
             if split_dynamic_csf and need_csf_phase2_decode:

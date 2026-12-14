@@ -42,6 +42,7 @@ from ._tuning import (
     MoeNvfp4DecodeTcDirectPoolQuery,
     MoeNvfp4PrefillDirectPoolQuery,
     TUNING,
+    contract_for_query,
 )
 from b12x.moe._shared.trellis_codebooks import LUT_E4M3, PROCEDURAL_NPK
 from .planning import _packed_recipe
@@ -332,6 +333,7 @@ def _query(
         prequantized_input=capacity.input_format == "mxfp8",
         reserve_sms=capacity.reserve_sms,
         skip_zero_scatter=capacity.skip_zero_scatter,
+        ep_local_world_size=capacity.ep_local_world_size,
     )
 
 
@@ -368,6 +370,7 @@ def _program_query_payload(query: MoeDecodeQuery) -> dict[str, object]:
     """Encode kernel inputs without search-effort policy."""
     payload = query.to_dict()
     payload.pop("autotune_effort")
+    payload.pop("ep_local_world_size", None)
     return payload
 
 
@@ -1057,8 +1060,7 @@ def _dynamic_program_arguments(plan, caps) -> dict[str, object]:
     n64_repacked = bool(
         prepared_w4a8
         and caps.weight_plan.source_format == "fp4_e8m0_k32"
-        and int(n) % 128 == 64
-        and _impl.is_gated_moe_activation(plan.activation)
+        and _impl._uses_w4a8_n64_repack(n, plan.activation)
     )
     if prepared_w4a8 and int(n) % 128 != 0 and not n64_repacked:
         n = _impl._dynamic_kernel_intermediate_size(n, quant_mode)
@@ -1172,12 +1174,14 @@ def _dynamic_program_arguments(plan, caps) -> dict[str, object]:
     }
 
 
-def _plan_uses_split_materialized_dynamic(plan, caps) -> bool:
-    """Return True when a prepared dynamic MoE plan uses split-materialized phases."""
+def _plan_dynamic_split_details(
+    plan, caps
+) -> tuple[bool, dict | None, tuple[int, int] | None]:
+    """Compute split-materialized status, dynamic args, and tile_mn in a single pass."""
     from . import _impl
 
     if plan.implementation != "dynamic":
-        return False
+        return False, None, None
     dynamic = _dynamic_program_arguments(plan, caps)
     exact_m = plan.routed_rows // plan.num_topk
     materialize = (
@@ -1200,21 +1204,149 @@ def _plan_uses_split_materialized_dynamic(plan, caps) -> bool:
         )
         or dynamic["w4a8_n64_repacked"]
     )
-    selected_tile_m = _impl._select_dynamic_tile_mn(
+    selected_tile_mn = _impl._select_dynamic_tile_mn(
         plan.routed_rows,
         dynamic["n"],
         plan.quant_mode,
         num_experts=plan.weight_E,
         activation=plan.activation,
         planned_tile_m=dynamic["planned_tile_m"],
-    )[0]
-    return _impl._dynamic_uses_split_materialized(
+    )
+    split_mat = _impl._dynamic_uses_split_materialized(
         quant_mode=plan.quant_mode,
         w4a8_repacked=dynamic["w4a8_repacked"],
         w4a8_n64_repacked=dynamic["w4a8_n64_repacked"],
         materialize_intermediate=materialize,
-        tile_m=selected_tile_m,
+        tile_m=selected_tile_mn[0],
     )
+    return split_mat, dynamic, selected_tile_mn
+
+
+def _plan_uses_split_materialized_dynamic(plan, caps) -> bool:
+    """Return True when a prepared dynamic MoE plan uses split-materialized phases."""
+    return _plan_dynamic_split_details(plan, caps)[0]
+
+
+def _plan_static_live_tokens_eligibility(plan, caps) -> tuple[bool, str, bool, bool]:
+    """Evaluate plan/caps-invariant ``live_tokens`` eligibility in a single pass.
+
+    Returns ``(supported, reason, external_route_plan, csf_inline_phase2)`` so
+    ``TPMoEScratchPlan`` can cache the result across eager ``bind()`` calls.
+    """
+    from . import _impl
+
+    if not caps.prequantized_input:
+        return (
+            False,
+            "live_tokens requires a prequantized_input (MXFP8) MoE plan",
+            False,
+            False,
+        )
+    if caps.output_layout != "token":
+        return (
+            False,
+            "live_tokens is only supported for output_layout='token' (not 'routes')",
+            False,
+            False,
+        )
+    if plan.implementation != "dynamic":
+        return (
+            False,
+            f"live_tokens requires backend='dynamic', got {plan.implementation!r}",
+            False,
+            False,
+        )
+    split_mat, dynamic, selected_tile_mn = _plan_dynamic_split_details(plan, caps)
+    if not split_mat or dynamic is None or selected_tile_mn is None:
+        return (
+            False,
+            "live_tokens requires a split-materialized dynamic W4A8 plan "
+            "(tile_m in {16, 64, 128}, non-Trellis)",
+            False,
+            False,
+        )
+    selected_tile_m, selected_tile_n = selected_tile_mn
+    if not _impl._is_w4a8_quant_mode(plan.quant_mode):
+        return (
+            False,
+            f"live_tokens requires a W4A8 quant mode, got {plan.quant_mode!r}",
+            False,
+            False,
+        )
+    trellis_bits = int(getattr(caps.weight_plan, "trellis_bits", 0) or 0)
+    if dynamic["direct_routing"] or trellis_bits > 0:
+        return (
+            False,
+            "live_tokens is not supported with direct routing or TrellisMX",
+            False,
+            False,
+        )
+    if selected_tile_m not in (16, 64, 128):
+        return (
+            False,
+            f"live_tokens requires dynamic tile_m in {{16, 64, 128}}, got {selected_tile_m}",
+            False,
+            False,
+        )
+    external_route_plan = bool(dynamic["external_route_plan"])
+    csf_inline_phase2 = bool(dynamic["csf_inline_phase2"])
+    if not external_route_plan and not _impl._is_internal_prequant_fast_route(
+        is_w4a8=True,
+        prequantized_input=True,
+        external_route_plan=False,
+        w4a8_repacked=bool(dynamic["w4a8_repacked"]),
+        w4a8_n64_repacked=bool(dynamic["w4a8_n64_repacked"]),
+        materialize_intermediate=True,
+        mma_tiler_mn=(int(selected_tile_m), int(selected_tile_n)),
+        direct_routing=False,
+        w4a8_trellis=False,
+        split_phase_launch=0,
+    ):
+        return (
+            False,
+            "live_tokens with route_planner='internal' requires internal_prequant_fast_route",
+            False,
+            csf_inline_phase2,
+        )
+    return True, "", external_route_plan, csf_inline_phase2
+
+
+def _plan_supports_live_tokens(
+    plan,
+    caps,
+    *,
+    experts,
+    pre_phase2_event=None,
+    pre_phase2_stream: int = 0,
+    _static: tuple[bool, str, bool, bool] | None = None,
+) -> tuple[bool, str]:
+    """Validate whether a prepared MoE binding honors runtime ``live_tokens``."""
+    from . import _impl
+
+    static_ok, static_reason, external_route_plan, csf_inline_phase2 = (
+        _plan_static_live_tokens_eligibility(plan, caps) if _static is None else _static
+    )
+    if not static_ok:
+        return False, static_reason
+    if not external_route_plan:
+        if pre_phase2_event is not None or int(pre_phase2_stream) != 0:
+            return (
+                False,
+                "live_tokens with route_planner='internal' does not support split pre_phase2 hooks",
+            )
+        decoder = getattr(experts, "nvfp4_csf", None)
+        if (
+            decoder is not None
+            and getattr(decoder, "indexed_scales", None) is None
+            and not plan.decode_config.csf_inline_scales
+            and not csf_inline_phase2
+            and _impl.moe_share_csf_sfb_enabled()
+        ):
+            return (
+                False,
+                "live_tokens with route_planner='internal' is not supported with split-phase CSF SFB sharing",
+            )
+    return True, ""
 
 
 def _plan_uses_asym_csf_phase2(plan, caps) -> bool:
@@ -1296,11 +1428,13 @@ def _nvfp4_decode_tc_launches(plan, caps):
 
 
 def _compact_launches(plan, caps):
+    from . import _impl
+
     if not (
         plan.implementation == "micro"
         and plan.quant_mode == "w4a8_mx"
         and caps.weight_plan.source_format == "fp4_e8m0_k32"
-        and plan.n % 128 == 64
+        and _impl._uses_w4a8_n64_repack(plan.n, plan.activation)
     ):
         return None
     from b12x._lib.quant.mxfp8_rows import (
@@ -1345,6 +1479,7 @@ def _compact_launches(plan, caps):
             plan.decode_config.micro_fc1_max_copy_groups,
             plan.decode_config.compact_fuse_input_quantization,
             plan.decode_config.micro_fc1_pipeline_stages,
+            n64_repacked=_impl._uses_w4a8_n64_repack(plan.n, plan.activation),
         )
         for dtype in (torch.int32, torch.int64)
     }
@@ -2163,6 +2298,7 @@ class _FusedMoeState:
     csf_inline_validation_cache: list[_CsfValidationCacheEntry] = field(
         default_factory=list, repr=False, compare=False, hash=False
     )
+    ep_local_world_size: int = 1
 
     @property
     def __b12x_dependencies__(self):
@@ -2464,6 +2600,8 @@ class _FusedMoeState:
                 route_pack.max_route_blocks,
             ):
                 binding = replace(binding, csf_route_pack=True)
+        if self.ep_local_world_size > 1:
+            binding = replace(binding, ep_local_world_size=self.ep_local_world_size)
         return binding
 
     def run(self, binding, *, pre_phase2_event: torch.cuda.Event | None = None):
@@ -3253,10 +3391,11 @@ def plan(
                 trellismx_smallm_plan=_trellismx_smallm_arm(execution_experts, query),
                 trellismx_programs=programs.trellismx,
                 csf_inline_validation_cache=csf_inline_validation_cache,
+                ep_local_world_size=query.ep_local_world_size,
             )
 
         return Plan(
-            contract=TUNING,
+            contract=contract_for_query(query),
             query=query,
             invocation=declaration_invocation,
             override=override,
@@ -3382,6 +3521,7 @@ def _dynamic_route_plan_payloads(plan, caps):
                         "num_topk": int(plan.num_topk),
                         "full_route_plan": full_route_plan,
                         "store_pair_idx": bool(det or raw_routes),
+                        "live_tokens_v1": True,
                     }
                 )
         return tuple(payloads)
@@ -3422,8 +3562,32 @@ def compile_dynamic_route_plan(payload, ordinal):
         full_route_plan = bool(payload["full_route_plan"])
         store_pair_idx = bool(payload["store_pair_idx"])
         rows = _impl._DYNAMIC_PREQUANT_EXTERNAL_ROUTE_PLAN_MAX_ROWS
+        max_tokens = max(1, rows // max(1, num_topk))
         compiled = []
         with torch.cuda.device(ordinal):
+            if full_route_plan and not store_pair_idx:
+                compiled.append(
+                    _impl._prequant_zero_scatter_live_kernel.warmup(
+                        MockTensor(torch.int64, (max_tokens * 640,)),
+                        MockTensor(torch.int32, (1,)),
+                        max_tokens,
+                        640,
+                        BLOCK_I64=1024,
+                        num_warps=4,
+                        grid=(1,),
+                    )
+                )
+                compiled.append(
+                    _impl._prequant_zero_scatter_live_i32_kernel.warmup(
+                        MockTensor(torch.int32, (max_tokens * 1280,)),
+                        MockTensor(torch.int32, (1,)),
+                        max_tokens,
+                        1280,
+                        BLOCK_I32=1024,
+                        num_warps=4,
+                        grid=(1,),
+                    )
+                )
             compiled.append(
                 _impl._prequant_route_init_zero_kernel.warmup(
                     MockTensor(torch.int32, (num_experts,)),
@@ -3444,7 +3608,11 @@ def compile_dynamic_route_plan(payload, ordinal):
                     MockTensor(ids_dtype, (rows,)),
                     MockTensor(torch.int32, (num_experts,)),
                     rows,
+                    MockTensor(torch.int32, (1,)),
+                    1,
+                    max_tokens,
                     NUM_EXPERTS=num_experts,
+                    NUM_TOPK=num_topk,
                     BLOCK_ROUTES=_impl._PREQUANT_ROUTE_HIST_BLOCK,
                     num_warps=4,
                     grid=(1,),
@@ -3475,6 +3643,9 @@ def compile_dynamic_route_plan(payload, ordinal):
                         MockTensor(torch.int32, (rows,)),
                         rows,
                         5,
+                        MockTensor(torch.int32, (1,)),
+                        1,
+                        max_tokens,
                         NUM_EXPERTS=num_experts,
                         NUM_TOPK=num_topk,
                         TILE_M=tile_m,
