@@ -20,9 +20,11 @@ from b12x.preparation._efficiency import capture_autotune_effort
 from ._tuning import (
     PAIRWISE_THREADS,
     PAIRWISE_BLOCKS,
+    encode_raw_query,
     pairwise_device,
     PcieQuery,
     TUNING as NATIVE,
+    strip_capacity_metadata,
 )
 
 
@@ -622,15 +624,10 @@ def _bucket(query):
             topology=payload["topology"],
             dtype=call["dtype"],
             stage_input=call.get("stage_input"),
-            remote_push_region_packs=call.get("remote_push_region_packs"),
-            payload_ready_region_packs=call.get("payload_ready_region_packs"),
-            eager_buffer_bytes=setup.get("eager_buffer_bytes"),
             eager_storage_shards=setup.get("eager_storage_shards"),
             registered=setup.get("registered"),
             shard_storage={
-                field: setup[field]
-                for field in ("max_rows", "pack_stride", "slot_bytes", "slots")
-                if field in setup
+                field: setup[field] for field in ("slots",) if field in setup
             },
         )
         if call.get("has_addend", False):
@@ -658,9 +655,31 @@ def _bucket(query):
     return _grid_bucket(size, dict(version=2, **identity))
 
 
+def _encode_collective_query(q):
+    alternatives = {}
+    for name, payload in q.alternatives.items():
+        native = (
+            payload.to_dict() if isinstance(payload, FrozenMapping) else dict(payload)
+        )
+        call, setup = strip_capacity_metadata(
+            native["surface"], native["call"], native["setup"]
+        )
+        native["call"] = call
+        native["setup"] = setup
+        alternatives[name] = native
+    return dict(
+        operation=q.operation,
+        world_size=q.world_size,
+        rank=q.rank,
+        alternatives=alternatives,
+        default=asdict(q.default),
+        inplace=q.inplace,
+    )
+
+
 TUNING = TuningContract(
     component_id="comm.pcie",
-    query_schema_version=8,
+    query_schema_version=9,
     candidate_contract_version=15,
     config_schema_version=2,
     query_fields=frozenset(
@@ -669,14 +688,7 @@ TUNING = TuningContract(
     config_fields=frozenset(
         ("implementation", "threads", "blocks", "submode", "active_blocks")
     ),
-    encode_query=lambda q: dict(
-        operation=q.operation,
-        world_size=q.world_size,
-        rank=q.rank,
-        alternatives=q.alternatives,
-        default=asdict(q.default),
-        inplace=q.inplace,
-    ),
+    encode_query=_encode_collective_query,
     encode_config=asdict,
     decode_config=lambda value: CollectiveConfig(**value),
     validate_query=_validate_query,
@@ -709,10 +721,7 @@ def plan(
         world_size=first.world_size,
         rank=first.rank,
         alternatives=FrozenMapping(
-            {
-                name: NATIVE.encode_query(q)
-                for name, (q, runtime) in alternatives.items()
-            }
+            {name: encode_raw_query(q) for name, (q, runtime) in alternatives.items()}
         ),
         default=CollectiveConfig(
             implementation=default,

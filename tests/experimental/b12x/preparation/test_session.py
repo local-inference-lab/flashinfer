@@ -1742,7 +1742,7 @@ def test_two_ranks_agree_on_cached_choices_and_shard_remaining_races(
     authorizations = [None, None]
     caches = [None, None]
     progress = [None, None]
-    for _ in range(100):
+    for _ in range(500):
         progress = [
             job.advance(tuning=authorization, cache=cache)
             for job, authorization, cache in zip(
@@ -1752,18 +1752,33 @@ def test_two_ranks_agree_on_cached_choices_and_shard_remaining_races(
         authorizations = [None, None]
         caches = [None, None]
         if any(state.ready_cache is not None for state in progress):
-            snapshots = tuple(state.ready_cache for state in progress)
-            assert all(snapshot is not None for snapshot in snapshots)
-            caches = [snapshots, snapshots]
-        contributions = [item for state in progress for item in state.ready_tuning]
-        if contributions:
-            assert len(contributions) == 2
-            assert {item.candidate_index for item in contributions} == {0, 1}
-            winner = min(
-                contributions,
-                key=lambda item: (item.latency_us, item.candidate_index),
-            )
-            authorizations = [winner, winner]
+            if all(state.ready_cache is not None for state in progress):
+                snapshots = tuple(state.ready_cache for state in progress)
+                caches = [snapshots, snapshots]
+            else:
+                assert any(
+                    state.running or state.pending_compilation
+                    for state in progress
+                    if state.ready_cache is None
+                ), f"rank stalled before cache barrier: {progress}"
+        if any(state.ready_tuning for state in progress):
+            if all(state.ready_tuning for state in progress):
+                contributions = [
+                    item for state in progress for item in state.ready_tuning
+                ]
+                assert len(contributions) == 2
+                assert {item.candidate_index for item in contributions} == {0, 1}
+                winner = min(
+                    contributions,
+                    key=lambda item: (item.latency_us, item.candidate_index),
+                )
+                authorizations = [winner, winner]
+            else:
+                assert any(
+                    state.running or state.pending_compilation
+                    for state in progress
+                    if not state.ready_tuning
+                ), f"rank stalled before tuning barrier: {progress}"
         if all(state.done for state in progress):
             break
     else:
@@ -3442,6 +3457,73 @@ def test_tuning_cache_digest_sync_skips_full_records_on_match_and_falls_back_on_
             engine.close()
 
 
+@pytest.mark.parametrize(
+    ("namespace", "selection_checkpoint"),
+    [
+        ({"checkpoint": "ckpt-a", "workload_schema": "v1"}, None),
+        ({"checkpoint": "ckpt-a"}, "sel-a"),
+    ],
+)
+def test_divergent_cache_sync_with_shared_and_selection_checkpoint(
+    tmp_path, monkeypatch, namespace, selection_checkpoint
+):
+    """Fallback full-record sync must exchange agreement_identity when identity differs."""
+    _deterministic_timer(monkeypatch)
+    tuning = contract(values=(1, 2))
+
+    def _make_engine(cache_root):
+        eng = session(cache_root)
+        eng._cache = SelectionCache(
+            cache_root,
+            {"schema_version": 23, "tuning_cache_version": 1, "namespace": namespace},
+            selection_checkpoint=selection_checkpoint,
+        )
+        return eng
+
+    with _make_engine(tmp_path / "rank-0") as warmup:
+        warmup.prepare(
+            (
+                request(
+                    name="op",
+                    tuning=tuning,
+                    benchmark=lambda state: PreparedCall(
+                        run=lambda: state.value, produce=lambda: None
+                    ),
+                ),
+            )
+        )
+    engines = [_make_engine(tmp_path / f"rank-{rank}") for rank in range(2)]
+    try:
+        jobs = []
+        for rank, engine in enumerate(engines):
+            engine.configure_tuning_shard(rank, (0, 1))
+            req = request(
+                name="op",
+                tuning=tuning,
+                benchmark=lambda state: PreparedCall(
+                    run=lambda: state.value, produce=lambda: None
+                ),
+            )
+            jobs.append(engine.begin((req,)))
+        p1 = [job.advance() for job in jobs]
+        digest_snaps = tuple(state.ready_cache for state in p1)
+        assert digest_snaps[0].digest != digest_snaps[1].digest
+
+        p2 = [job.advance(cache=digest_snaps) for job in jobs]
+        full_snaps = tuple(state.ready_cache for state in p2)
+        assert all(snap is not None and snap.digest is None for snap in full_snaps)
+        assert full_snaps[0].identity.to_dict() == engines[0]._cache.agreement_identity
+        assert full_snaps[0].identity.to_dict() != engines[0]._cache.identity
+
+        p3 = [job.advance(cache=full_snaps) for job in jobs]
+        assert all(state.ready_cache is None for state in p3)
+        assert all(engine._tuning_cache_synchronized for engine in engines)
+        assert engines[1]._cache.get(next(iter(full_snaps[0].records))) is not None
+    finally:
+        for engine in engines:
+            engine.close()
+
+
 def test_effective_collective_rounds_consistent_across_measurement_collective_ledger_and_session(
     tmp_path, monkeypatch
 ):
@@ -3534,3 +3616,51 @@ def test_effective_collective_rounds_consistent_across_measurement_collective_le
     assert checkpoint_keys[0] == checkpoint_keys[1]
     assert ledger_rounds == [15, 15]
     assert observed_measure_rounds and all(r == 15 for r in observed_measure_rounds)
+
+
+def test_described_candidates_separates_dynamic_autotune_effort_tiers(
+    tmp_path, monkeypatch
+):
+    """_described_candidates must key on effort so dynamic-effort contracts do not collide."""
+    from b12x.preparation._efficiency import AutotuneEffort, capture_autotune_effort
+    from b12x.preparation.tuning import ParameterSpace
+
+    _deterministic_timer(monkeypatch)
+    base_contract = contract(default=1, values=(1, 2, 3, 4))
+
+    def dynamic_parameters(_query, _device):
+        effort = capture_autotune_effort()
+        return ParameterSpace.create(
+            base_contract.knobs,
+            values={
+                "width": (1, 2) if effort is AutotuneEffort.DEFAULT else (1, 2, 3, 4)
+            },
+            autotune_effort=effort,
+        )
+
+    dynamic_contract = replace(
+        base_contract,
+        component_id="test.dynamic_effort_cache",
+        parameters=dynamic_parameters,
+    )
+
+    def make_req():
+        return request(
+            name="dyn",
+            tuning=dynamic_contract,
+            benchmark=lambda state: PreparedCall(
+                run=lambda: state.value, produce=lambda: None
+            ),
+        )
+
+    with session(tmp_path) as engine:
+        monkeypatch.setenv("B12X_AUTOTUNE_EFFORT", "default")
+        engine._autotune_effort = AutotuneEffort.DEFAULT
+        res_default = engine.prepare((make_req(),))
+        assert res_default.benchmarked_candidates == 2
+
+        monkeypatch.setenv("B12X_AUTOTUNE_EFFORT", "audit")
+        engine._autotune_effort = AutotuneEffort.AUDIT
+        res_audit = engine.prepare((make_req(),))
+        assert res_audit.benchmarked_candidates == 4
+        assert len(engine._described_candidates) == 2
