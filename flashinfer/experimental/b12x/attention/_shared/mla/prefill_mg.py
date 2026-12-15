@@ -12653,55 +12653,23 @@ class UnifiedPrefillMGKernel:
                 # True double-buffered IO pipeline: prefetch tile 1 into buf 1
                 # immediately after tile 0, then wait on math empty mbarriers
                 # instead of blocking all 384 threads at barrier_id=1.
-                if loop_tiles > Int32(1):
-                    g_start1 = Int32(_CAND_WINDOW)
-                    g_end1 = g_start1 + Int32(_CAND_WINDOW)
-                    if g_end1 > section_len:
-                        g_end1 = section_len
-                    io_issue_gather_glm_mg(
-                        kv_cache_u8,
-                        topk_row,
-                        kv_fp8_addr + kv_fp8_buf,
-                        mbar_base + Int32(1),
-                        g_start1,
-                        g_end1,
-                        Int32(self.page_block_size),
-                        stride_kv_block,
-                        io_lane,
-                        bi=t.bi,
-                        kv_smem_stride=L.kv_smem_stride,
-                        io_threads=_PREFILL_IO_THREADS,
-                        scale_format=t.scale_format,
-                        fp8_rope=False,
-                        has_rope=False,
-                        per_token_latent_scale=False,
-                        kv_sc_dst_addr=kv_sc_addr,
-                        dsv41=False,
-                        dsv41_fp8=False,
-                        ratio_dst_addr=kv_ratio_addr,
-                        ratio_stride=L.kv_ratio_stride,
-                        coherent_loads=self.use_pdl,
-                    )
-                for lc in cutlass.range(loop_tiles, unroll=1):
-                    ci_done = Int32(lc)
-                    buf_done = ci_done & Int32(1)
-                    phase_done = (ci_done >> Int32(1)) & Int32(1)
-                    cute.arch.mbarrier_wait(
-                        mbar_base + Int32(n_buf) + buf_done, phase=phase_done
-                    )
-                    next_lc = ci_done + Int32(2)
-                    if next_lc < loop_tiles:
-                        g_start = next_lc * Int32(_CAND_WINDOW)
-                        g_end = g_start + Int32(_CAND_WINDOW)
-                        if g_end > section_len:
-                            g_end = section_len
+                # Only the active producer warps arrive on mbar_base, so idle IO
+                # warps must not execute empty-mbarrier waits (which can miss a
+                # phase wrap 0 -> 1 -> 0 and deadlock once math exits).
+                glm_active_lanes = min(int(t.bi), int(_PREFILL_IO_THREADS))
+                if io_lane < Int32(glm_active_lanes):
+                    if loop_tiles > Int32(1):
+                        g_start1 = Int32(_CAND_WINDOW)
+                        g_end1 = g_start1 + Int32(_CAND_WINDOW)
+                        if g_end1 > section_len:
+                            g_end1 = section_len
                         io_issue_gather_glm_mg(
                             kv_cache_u8,
                             topk_row,
-                            kv_fp8_addr + buf_done * kv_fp8_buf,
-                            mbar_base + buf_done,
-                            g_start,
-                            g_end,
+                            kv_fp8_addr + kv_fp8_buf,
+                            mbar_base + Int32(1),
+                            g_start1,
+                            g_end1,
                             Int32(self.page_block_size),
                             stride_kv_block,
                             io_lane,
@@ -12719,7 +12687,45 @@ class UnifiedPrefillMGKernel:
                             ratio_stride=L.kv_ratio_stride,
                             coherent_loads=self.use_pdl,
                         )
+                    for lc in cutlass.range(loop_tiles, unroll=1):
+                        ci_done = Int32(lc)
+                        buf_done = ci_done & Int32(1)
+                        phase_done = (ci_done >> Int32(1)) & Int32(1)
+                        cute.arch.mbarrier_wait(
+                            mbar_base + Int32(n_buf) + buf_done, phase=phase_done
+                        )
+                        next_lc = ci_done + Int32(2)
+                        if next_lc < loop_tiles:
+                            g_start = next_lc * Int32(_CAND_WINDOW)
+                            g_end = g_start + Int32(_CAND_WINDOW)
+                            if g_end > section_len:
+                                g_end = section_len
+                            io_issue_gather_glm_mg(
+                                kv_cache_u8,
+                                topk_row,
+                                kv_fp8_addr + buf_done * kv_fp8_buf,
+                                mbar_base + buf_done,
+                                g_start,
+                                g_end,
+                                Int32(self.page_block_size),
+                                stride_kv_block,
+                                io_lane,
+                                bi=t.bi,
+                                kv_smem_stride=L.kv_smem_stride,
+                                io_threads=_PREFILL_IO_THREADS,
+                                scale_format=t.scale_format,
+                                fp8_rope=False,
+                                has_rope=False,
+                                per_token_latent_scale=False,
+                                kv_sc_dst_addr=kv_sc_addr,
+                                dsv41=False,
+                                dsv41_fp8=False,
+                                ratio_dst_addr=kv_ratio_addr,
+                                ratio_stride=L.kv_ratio_stride,
+                                coherent_loads=self.use_pdl,
+                            )
             elif cutlass.const_expr(is_dsv41 and not dsv41_fp8_pv):
+                dsv41_active_lanes = min(int(t.bi), int(self.io_threads))
                 io_active = (
                     io_lane < Int32(64)
                     if cutlass.const_expr(self.blk320)
@@ -12739,72 +12745,79 @@ class UnifiedPrefillMGKernel:
                             idx_phys_offset = Int32(2)
 
                 if cutlass.const_expr(use_swa32_pipe):
-                    if io_active and swa_sub_tiles > Int32(0):
-                        # Lock-free 2x32 conflict-free 528B SWA sub-buffer pipeline:
-                        # buf 0 [0..16896), buf 1 [16896..33792), masks [33792..33800),
-                        # completely disjoint from Indexed Slot 2 [38912..58368).
-                        g_end_s0 = Int32(32)
-                        if g_end_s0 > section_len:
-                            g_end_s0 = section_len
-                        io_issue_gather_dsv41_swa32(
-                            kv_cache_u8,
-                            topk_row,
-                            kv_fp8_addr,
-                            swa32_mask_base,
-                            mbar_base,
-                            Int32(0),
-                            g_end_s0,
-                            Int32(self.page_block_size),
-                            stride_kv_block,
-                            io_lane,
-                            coherent_loads=self.use_pdl,
-                        )
-                        if swa_sub_tiles > Int32(1):
-                            g_end_s1 = Int32(64)
-                            if g_end_s1 > section_len:
-                                g_end_s1 = section_len
+                    if swa_sub_tiles > Int32(0):
+                        if io_lane < Int32(32):
+                            # Lock-free 2x32 conflict-free 528B SWA sub-buffer pipeline:
+                            # buf 0 [0..16896), buf 1 [16896..33792), masks [33792..33800),
+                            # completely disjoint from Indexed Slot 2 [38912..58368).
+                            # Only the single producer warp (io_lane < 32) arrives on
+                            # swa_full_bar (arrive_count=1), so only io_lane < 32 may wait
+                            # on swa_empty_bar — idle IO warps would otherwise race past
+                            # a 2-phase wrap (0 -> 1 -> 0) and deadlock once math exits.
+                            g_end_s0 = Int32(32)
+                            if g_end_s0 > section_len:
+                                g_end_s0 = section_len
                             io_issue_gather_dsv41_swa32(
                                 kv_cache_u8,
                                 topk_row,
-                                kv_fp8_addr + swa32_buf_bytes,
-                                swa32_mask_base + Int32(4),
-                                mbar_base + Int32(1),
-                                Int32(32),
-                                g_end_s1,
+                                kv_fp8_addr,
+                                swa32_mask_base,
+                                mbar_base,
+                                Int32(0),
+                                g_end_s0,
                                 Int32(self.page_block_size),
                                 stride_kv_block,
                                 io_lane,
                                 coherent_loads=self.use_pdl,
                             )
-                        if swa_sub_tiles > Int32(2):
-                            empty_bar = swa_empty_bar
-                            for lc_io_s32 in cutlass.range(
-                                swa_sub_tiles - Int32(2), unroll=1
-                            ):
-                                done_s = Int32(lc_io_s32)
-                                b_s = done_s & Int32(1)
-                                p_s = (done_s >> Int32(1)) & Int32(1)
-                                cute.arch.mbarrier_wait(empty_bar + b_s, phase=p_s)
-                                next_s = done_s + Int32(2)
-                                g_start_s = next_s * Int32(32)
-                                g_end_s = g_start_s + Int32(32)
-                                if g_end_s > section_len:
-                                    g_end_s = section_len
+                            if swa_sub_tiles > Int32(1):
+                                g_end_s1 = Int32(64)
+                                if g_end_s1 > section_len:
+                                    g_end_s1 = section_len
                                 io_issue_gather_dsv41_swa32(
                                     kv_cache_u8,
                                     topk_row,
-                                    kv_fp8_addr + b_s * swa32_buf_bytes,
-                                    swa32_mask_base + b_s * Int32(4),
-                                    mbar_base + b_s,
-                                    g_start_s,
-                                    g_end_s,
+                                    kv_fp8_addr + swa32_buf_bytes,
+                                    swa32_mask_base + Int32(4),
+                                    mbar_base + Int32(1),
+                                    Int32(32),
+                                    g_end_s1,
                                     Int32(self.page_block_size),
                                     stride_kv_block,
                                     io_lane,
                                     coherent_loads=self.use_pdl,
                                 )
+                            if swa_sub_tiles > Int32(2):
+                                empty_bar = swa_empty_bar
+                                for lc_io_s32 in cutlass.range(
+                                    swa_sub_tiles - Int32(2), unroll=1
+                                ):
+                                    done_s = Int32(lc_io_s32)
+                                    b_s = done_s & Int32(1)
+                                    p_s = (done_s >> Int32(1)) & Int32(1)
+                                    cute.arch.mbarrier_wait(empty_bar + b_s, phase=p_s)
+                                    next_s = done_s + Int32(2)
+                                    g_start_s = next_s * Int32(32)
+                                    g_end_s = g_start_s + Int32(32)
+                                    if g_end_s > section_len:
+                                        g_end_s = section_len
+                                    io_issue_gather_dsv41_swa32(
+                                        kv_cache_u8,
+                                        topk_row,
+                                        kv_fp8_addr + b_s * swa32_buf_bytes,
+                                        swa32_mask_base + b_s * Int32(4),
+                                        mbar_base + b_s,
+                                        g_start_s,
+                                        g_end_s,
+                                        Int32(self.page_block_size),
+                                        stride_kv_block,
+                                        io_lane,
+                                        coherent_loads=self.use_pdl,
+                                    )
                         if cutlass.const_expr(has_extra):
-                            if num_extra_tiles > Int32(0):
+                            if io_lane < Int32(
+                                dsv41_active_lanes
+                            ) and num_extra_tiles > Int32(0):
                                 # Slot 2 [38912..58368) is disjoint from BOTH SWA32
                                 # buffers [0..33800): prefetch Indexed tile 0 immediately!
                                 g_end_i0 = Int32(_CAND_WINDOW)
@@ -12834,20 +12847,29 @@ class UnifiedPrefillMGKernel:
                                     use_u64_valid_mask=dsv41_idx_u64_mask,
                                 )
                                 if num_extra_tiles > Int32(1):
-                                    # Wait for the live SWA32 buffers to be released
-                                    # (math fenced generic reads before arriving) so
-                                    # Indexed slots 0..1 [0..38912) can be refilled
-                                    # without any CTA-wide barrier(1).
-                                    last_s = swa_sub_tiles - Int32(1)
-                                    cute.arch.mbarrier_wait(
-                                        swa_empty_bar + (last_s & Int32(1)),
-                                        phase=(last_s >> Int32(1)) & Int32(1),
-                                    )
-                                    if swa_sub_tiles > Int32(1):
-                                        prev_s = swa_sub_tiles - Int32(2)
+                                    # Wait on the live SWA32 empty barriers strictly from
+                                    # the SWA32 producer warp (io_lane < 32) so other active
+                                    # IO warps cannot either pass a phase-1 wait early (while
+                                    # parity is still 0) or miss a 0 -> 1 -> 0 wrap, then
+                                    # synchronize active Indexed IO warps on barrier_id=1
+                                    # (unused by math under use_swa32_pipe) before refilling
+                                    # Indexed slots 0..1 [0..38912).
+                                    if io_lane < Int32(32):
+                                        last_s = swa_sub_tiles - Int32(1)
                                         cute.arch.mbarrier_wait(
-                                            swa_empty_bar + (prev_s & Int32(1)),
-                                            phase=(prev_s >> Int32(1)) & Int32(1),
+                                            swa_empty_bar + (last_s & Int32(1)),
+                                            phase=(last_s >> Int32(1)) & Int32(1),
+                                        )
+                                        if swa_sub_tiles > Int32(1):
+                                            prev_s = swa_sub_tiles - Int32(2)
+                                            cute.arch.mbarrier_wait(
+                                                swa_empty_bar + (prev_s & Int32(1)),
+                                                phase=(prev_s >> Int32(1)) & Int32(1),
+                                            )
+                                    if cutlass.const_expr(dsv41_active_lanes > 32):
+                                        cute.arch.barrier(
+                                            barrier_id=1,
+                                            number_of_threads=dsv41_active_lanes,
                                         )
                 elif io_active and active_main_tiles > Int32(0):
                     g_end0 = Int32(_CAND_WINDOW)
@@ -12968,7 +12990,9 @@ class UnifiedPrefillMGKernel:
                                 dsv41_fp8=False,
                                 coherent_loads=self.use_pdl,
                             )
-                        if active_main_tiles > Int32(2):
+                        if io_lane < Int32(
+                            dsv41_active_lanes
+                        ) and active_main_tiles > Int32(2):
                             empty_bar = swa_empty_bar
                             for lc_io_swa_rem in cutlass.range(
                                 active_main_tiles - Int32(2), unroll=1
@@ -13005,7 +13029,9 @@ class UnifiedPrefillMGKernel:
                                 )
                         if cutlass.const_expr(has_extra):
                             if num_extra_tiles > Int32(0):
-                                if active_main_tiles > Int32(1):
+                                if io_lane < Int32(
+                                    dsv41_active_lanes
+                                ) and active_main_tiles > Int32(1):
                                     prev_swa = active_main_tiles - Int32(2)
                                     pb_swa = prev_swa & Int32(1)
                                     pp_swa = (prev_swa >> Int32(1)) & Int32(1)
@@ -13045,7 +13071,9 @@ class UnifiedPrefillMGKernel:
                                 )
 
                 if cutlass.const_expr(has_extra):
-                    if io_active and num_extra_tiles > Int32(0):
+                    if io_lane < Int32(dsv41_active_lanes) and num_extra_tiles > Int32(
+                        0
+                    ):
                         if active_main_tiles == Int32(0):
                             g_end_i0 = Int32(_CAND_WINDOW)
                             if g_end_i0 > extra_section_len:
@@ -16648,7 +16676,9 @@ def _sparse_mla_prefill_mg_flat_launch(
         # and drop redundant alias key fields already determined by model_type/fp8_internal/contig_pv/swa32_pipe.
         # Version 23: enable lossless DSV4.1 BF16 idx_u64_mask, blk320 (240/24 reg budget, 0 B stack),
         # and htile1_first head-tile scheduling cleanly by default.
-        23,
+        # Version 24: guard prefill_mg IO empty-mbarrier waits to active producer warps only
+        # (prevents idle-IO-warp mbarrier phase-wrap deadlocks on swa32_pipe / 2-stage / 3-stage IO).
+        24,
         key_field(
             "latent_scale_identity",
             int(float(latent_scale) == 1.0 or bool(latent_scale_per_token)),

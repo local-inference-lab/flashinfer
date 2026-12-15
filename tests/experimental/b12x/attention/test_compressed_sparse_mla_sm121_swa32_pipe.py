@@ -556,3 +556,128 @@ def test_sm121_swa32_pipe_default_parity_and_cudagraph(
             assert torch.equal(out_graph[2], torch.zeros_like(out_graph[2]))
         finally:
             g.reset()
+
+
+@pytest.mark.parametrize("has_extra", [False, True])
+@torch.inference_mode()
+def test_swa32_pipe_phase_wrap_and_dual_cache_handoff_stress(has_extra: bool) -> None:
+    """Regression test for idle-IO-warp mbarrier phase-wrap deadlock under swa32_pipe.
+
+    Exercises multi-wave grids (rows=256, heads=64 -> 512 CTAs) across SWA lengths
+    spanning 0..8 32-row sub-tiles (including swa_sub_tiles == 4 where swa_empty_bar
+    wraps 0 -> 1 -> 0) and, when has_extra=True, indexed tile counts 0..10 (covering
+    the num_extra_tiles > 1 swa32->indexed barrier(1) handoff, phase=1 waits at
+    num_extra_tiles >= 7, and 3-stage 0 -> 1 -> 0 wrap at num_extra_tiles == 10).
+    """
+    device = require_b12x()
+    from b12x.attention._shared.mla.prefill_mg import run_unified_prefill_mg
+    from b12x.attention._shared.mla.traits import (
+        ComputeMode,
+        ModelType,
+        ScaleFormat,
+        make_unified_traits,
+    )
+
+    rows, heads, page_size = 256, 64, 64
+    swa_width = 256
+    idx_width = 640 if has_extra else 0
+    gen = torch.Generator(device=device).manual_seed(20261215 + int(has_extra))
+    traits = make_unified_traits(
+        ModelType.DSV41, ComputeMode.BF16, ScaleFormat.NVFP4_E4M3
+    )
+
+    gs = torch.linspace(0.05, 0.5, 32, device=device).repeat_interleave(16)
+    swa_kv = (
+        torch.randn((swa_width, 512), device=device, generator=gen) * gs
+    ).bfloat16()
+    swa_cache = pack_deepseek_v41_cache_reference(
+        swa_kv, page_size=page_size, cache_kind="swa"
+    )
+    swa_indices = (
+        torch.arange(swa_width, device=device, dtype=torch.int32)
+        .repeat(rows, 1)
+        .contiguous()
+    )
+    # Cycle through 0..8 SWA32 sub-tiles, heavily weighting 128 (exact 0->1->0 wrap).
+    # Length 11 is coprime to len(idx_len_pattern) == 8 so all (swa, idx) pairs execute.
+    swa_len_pattern = [0, 1, 32, 64, 96, 128, 128, 160, 192, 224, 256]
+    swa_lengths = torch.tensor(
+        [swa_len_pattern[i % len(swa_len_pattern)] for i in range(rows)],
+        dtype=torch.int32,
+        device=device,
+    )
+
+    if has_extra:
+        idx_kv = (
+            torch.randn((idx_width, 512), device=device, generator=gen) * gs.flip(0)
+        ).bfloat16()
+        idx_cache = pack_deepseek_v41_cache_reference(
+            idx_kv, page_size=page_size, cache_kind="indexed"
+        )
+        idx_indices = (
+            torch.arange(idx_width, device=device, dtype=torch.int32)
+            .repeat(rows, 1)
+            .contiguous()
+        )
+        # Spans 0..10 64-row Indexed tiles: hits handoff (>1), phase=1 wait (>=7),
+        # and full 3-stage 0 -> 1 -> 0 phase wrap (10).
+        idx_len_pattern = [0, 1, 64, 128, 256, 448, 512, 640]
+        idx_lengths = torch.tensor(
+            [idx_len_pattern[i % len(idx_len_pattern)] for i in range(rows)],
+            dtype=torch.int32,
+            device=device,
+        )
+    else:
+        idx_cache = None
+        idx_indices = None
+        idx_lengths = None
+
+    q = (
+        torch.randn(
+            (rows, heads, 512), dtype=torch.bfloat16, device=device, generator=gen
+        )
+        * 0.15
+    ).contiguous()
+    sm_scale = 512**-0.5
+
+    out_swa32 = torch.full_like(q, float("nan"))
+    out_ref = torch.full_like(q, float("nan"))
+    common_kwargs = dict(
+        q=q,
+        kv_cache=swa_cache,
+        topk_indices=swa_indices,
+        topk_length=swa_lengths,
+        sm_scale=sm_scale,
+        page_block_size=page_size,
+        model_type=ModelType.DSV41,
+        compute_mode=ComputeMode.BF16,
+        mg_n_hg=2,
+        extra_kv_cache=idx_cache,
+        extra_indices=idx_indices,
+        extra_topk_length=idx_lengths,
+        extra_page_block_size=page_size if has_extra else None,
+        traits_override=traits,
+    )
+
+    run_unified_prefill_mg(**common_kwargs, output=out_ref, swa32_pipe=False)
+    torch.cuda.synchronize(device)
+    assert torch.isfinite(out_ref).all()
+    out_ref_f32 = out_ref.float()
+
+    worst_diff = torch.zeros((), device=device, dtype=torch.float32)
+    all_finite = torch.ones((), device=device, dtype=torch.bool)
+    row0_zero = torch.ones((), device=device, dtype=torch.bool)
+    for _ in range(20):
+        out_swa32.fill_(float("nan"))
+        run_unified_prefill_mg(**common_kwargs, output=out_swa32, swa32_pipe=True)
+        all_finite = all_finite & torch.isfinite(out_swa32).all()
+        worst_diff = torch.maximum(
+            worst_diff, (out_swa32.float() - out_ref_f32).abs().max()
+        )
+        row0_zero = row0_zero & (out_swa32[0] == 0).all()
+    torch.cuda.synchronize(device)
+
+    assert bool(all_finite.item())
+    assert worst_diff.item() < 2e-3
+    # Row 0 has swa_length=0 (and idx_length=0 when has_extra=True).
+    assert bool(row0_zero.item())
