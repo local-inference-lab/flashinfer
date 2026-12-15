@@ -145,3 +145,19 @@ def test_mxfp4_tiny_deterministic(monkeypatch, m, k, n):
             ids.copy_(torch.arange(topk, device=device).expand_as(ids))
     assert sizes[1] > sizes[0]
     assert sizes[2] == sizes[0]
+
+    # The kill switch rejects a deterministic micro plan instead of using atomics.
+    monkeypatch.setenv("B12X_W4A8_TINY_DECODE", "0")
+    with (
+        pytest.raises(ValueError, match="B12X_W4A8_TINY_DECODE=0"),
+        PreparationSession(device=device, autotune=False, compile_workers=0) as session,
+    ):
+        declaration = moe.plan_execution(
+            experts=experts,
+            capacity=moe.ExecutionCapacity(max_tokens=m, top_k=topk),
+            routing=moe.RoutingSpec(deterministic_output=True),
+            override=moe.MoeDecodeConfig(
+                backend="micro", route_planner="internal", max_active_clusters=None
+            ),
+        )
+        session.prepare((declaration.request(name="off", prepare_call=primer),))

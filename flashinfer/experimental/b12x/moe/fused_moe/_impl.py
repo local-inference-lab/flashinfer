@@ -5186,12 +5186,12 @@ def _plan_core_workspace(
     quant_mode = _normalize_quant_mode_for_source(quant_mode, source_format)
     activation = normalize_moe_activation(activation)
     raw_deterministic_output = bool(deterministic_output)
-    deterministic_tiny = bool(
-        deterministic_output
-        and implementation == "micro"
-        and quant_mode == "w4a8_mx"
-        and source_format == "fp4_e8m0_k32"
-        and n % 128 != 64
+    deterministic_tiny = _deterministic_tiny_micro(
+        deterministic_output=deterministic_output,
+        implementation=implementation,
+        quant_mode=quant_mode,
+        source_format=source_format,
+        n=n,
     )
     deterministic_output = bool(deterministic_output and implementation == "dynamic")
     swiglu_limit, swiglu_alpha, swiglu_beta = _normalize_swiglu_params(
@@ -10261,12 +10261,17 @@ def plan_tp_moe_execution(
             tile_m=16,
             tile_n=128,
         )
-    elif (
-        implementation == "micro"
-        and quant_mode == "w4a8_mx"
-        and source_format == "fp4_e8m0_k32"
-        and deterministic_output
+    elif _deterministic_tiny_micro(
+        deterministic_output=deterministic_output,
+        implementation=implementation,
+        quant_mode=quant_mode,
+        source_format=source_format,
+        n=n,
     ):
+        if not _tiny_decode_enabled():
+            raise ValueError(
+                "deterministic tiny decode is disabled by B12X_W4A8_TINY_DECODE=0"
+            )
         if (
             dtype != torch.bfloat16
             or apply_router_weight_on_input
@@ -10275,7 +10280,6 @@ def plan_tp_moe_execution(
                 swiglu_alpha=swiglu_alpha,
                 swiglu_beta=swiglu_beta,
             )
-            or not _tiny_decode_enabled()
             or not _tiny_decode_supports(
                 num_tokens=num_tokens, k=k, n=n, activation=activation
             )
@@ -10441,6 +10445,12 @@ def _validate_workspace(
             "workspace routed-row capacity mismatch: "
             f"expected at least {plan.routed_rows}, got {workspace.routed_rows_capacity}"
         )
+    if isinstance(workspace, TPMicroWorkspace) and not _fits_tiny_partials(
+        workspace, plan
+    ):
+        raise ValueError(
+            "deterministic tiny decode workspace is smaller than its split-K partials"
+        )
     if (
         isinstance(workspace, TPDynamicWorkspace)
         and workspace.routed_rows_capacity < plan.routed_rows
@@ -10552,9 +10562,33 @@ def _workspace_pool_key(
     )
 
 
+def _deterministic_tiny_micro(
+    *,
+    deterministic_output: bool | None,
+    implementation: str,
+    quant_mode: str,
+    source_format: str,
+    n: int,
+) -> bool:
+    """Whether MXFP4 tiny decode writes fixed-order FP32 split-K partials."""
+    return bool(
+        deterministic_output
+        and implementation == "micro"
+        and quant_mode == "w4a8_mx"
+        and source_format == "fp4_e8m0_k32"
+        and n % 128 != 64
+    )
+
+
 def _fits_tiny_partials(workspace: TPMicroWorkspace, plan: TPMoEPlan) -> bool:
     # A pool can also hold the smaller atomic workspace for this geometry.
-    if not plan.deterministic_output or plan.n % 128 == 64:
+    if not _deterministic_tiny_micro(
+        deterministic_output=plan.deterministic_output,
+        implementation=plan.implementation,
+        quant_mode=plan.quant_mode,
+        source_format=plan.spec.source_format,
+        n=plan.n,
+    ):
         return True
     from b12x.moe._shared.kernels.tiny_decode import tiny_scratch_elements
 
