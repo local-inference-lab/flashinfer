@@ -399,8 +399,8 @@ void launchCheckpointingSsuImpl(CheckpointingSsuParams& params, int precompute_h
 // Public dispatcher: routes on `params.d_split` ({1, 2}) and varlen
 // (`params.cu_seqlens != nullptr` → VARLEN=true).  Each (D_SPLIT, VARLEN)
 // pair gets its own template specialization — the JIT URI distinguishes them
-// only via `d_split` today, so the same compiled `.so` will hold all four
-// specializations after this commit.
+// only via `d_split` today, so the same compiled `.so` holds all four
+// specializations for both chain and TREE_MASK modules.
 template <typename input_t, typename dt_t, typename weight_t, typename matrixA_t, typename state_t,
           typename stateIndex_t, typename state_scale_t>
 void launchCheckpointingSsu(CheckpointingSsuParams& params, int precompute_heads_per_cta,

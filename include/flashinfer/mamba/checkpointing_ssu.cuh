@@ -171,6 +171,13 @@ struct CheckpointingSsuParams {
   // Appended last, like the scratch above, so earlier fields keep their offsets.
   int64_t ring_start_stride{1};
   int64_t prev_num_accepted_stride{1};
+
+  // Draft-tree ancestor masks, int32, contiguous: (batch, NPREDICTED) for fixed
+  // length, or (total_tokens,) / (1, total_tokens) under varlen (cu_seqlens).
+  // Bit c of local row t is set iff local row c is row t or an ancestor of t.
+  // Read only by modules JIT-compiled with TREE_MASK (non-null there, nullptr
+  // otherwise).  Appended last so earlier fields keep their offsets.
+  void* __restrict__ tree_mask{nullptr};
 };
 
 }  // namespace flashinfer::mamba::checkpointing

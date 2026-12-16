@@ -60,7 +60,8 @@ void checkpointing_ssu(
     Optional<TensorView> cb_old,       // two-kernel: bf16 (batch, nheads, 32, K_old/2) fragA-native
     int64_t precompute_heads_per_cta,  // two-kernel PRECOMPUTE: heads per CTA (0 = heuristic)
     int64_t main_pipeline_stages,      // two-kernel MAIN: pipeline depth (0 = heuristic)
-    int64_t main_ctas_per_sm) {        // two-kernel MAIN: grid cap (0 = heuristic)
+    int64_t main_ctas_per_sm,          // two-kernel MAIN: grid cap (0 = heuristic)
+    Optional<TensorView> tree_mask) {  // (batch, NPREDICTED) int32 draft-tree ancestor masks
 
   bool const is_varlen = cu_seqlens.has_value();
 
@@ -355,6 +356,31 @@ void checkpointing_ssu(
                      " ((nheads, dim) must be contiguous)");
   }
 
+  // ── Validate optional tree_mask: int32, contiguous ──
+  // Fixed-length: (batch, NPREDICTED).  Varlen: (total_tokens,) or (1, total_tokens).
+  // Bit c of local row t is set iff local row c is row t or one of its
+  // ancestors.  Only a module JIT-compiled with TREE_MASK reads it, and such a
+  // module needs it, so its presence must match the JIT key.
+  FLASHINFER_CHECK(tree_mask.has_value() == TREE_MASK, "tree_mask presence (",
+                   tree_mask.has_value(), ") must match the JIT TREE_MASK=", TREE_MASK);
+  if (tree_mask.has_value()) {
+    auto const& tm = tree_mask.value();
+    CHECK_CUDA(tm);
+    CHECK_CONTIGUOUS(tm);
+    FLASHINFER_CHECK(tm.dtype().code == kDLInt && tm.dtype().bits == 32, "tree_mask must be int32");
+    if (is_varlen) {
+      bool const ok_1d = (tm.ndim() == 1 && tm.size(0) == total_tokens);
+      bool const ok_2d = (tm.ndim() == 2 && tm.size(0) == 1 && tm.size(1) == total_tokens);
+      FLASHINFER_CHECK(ok_1d || ok_2d, "varlen: tree_mask must have shape (", total_tokens,
+                       ",) or (1, ", total_tokens, ")");
+    } else {
+      CHECK_DIM(2, tm);
+      FLASHINFER_CHECK(tm.size(0) == batch && tm.size(1) == npredicted,
+                       "tree_mask must be (batch, npredicted) = (", batch, ", ", npredicted,
+                       "), got (", tm.size(0), ", ", tm.size(1), ")");
+    }
+  }
+
   // ── Validate optional state_batch_indices ──
   if (state_batch_indices.has_value()) {
     auto& sbi = state_batch_indices.value();
@@ -521,6 +547,7 @@ void checkpointing_ssu(
   if (is_varlen) {
     p.cu_seqlens = const_cast<void*>(cu_seqlens.value().data_ptr());
   }
+  if (tree_mask.has_value()) p.tree_mask = const_cast<void*>(tree_mask.value().data_ptr());
   if (state_scale.has_value()) {
     p.state_scale = state_scale.value().data_ptr();
     p.state_scale_stride_seq = state_scale.value().stride(0);
