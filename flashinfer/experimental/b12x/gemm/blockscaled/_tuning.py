@@ -946,18 +946,31 @@ def _validate_config(query, config, device):
             else (16, 32)
         )
         valid_n64_warps = (4, 8) if query.num_tokens > 8 else (4,)
+        nvfp4_uneven_ok = (
+            query.recipe in ("nvfp4", "mxfp4")
+            and config.tile_n in (16, 32)
+            and active_k % 256 == 0
+            and type(config.split_k) is int
+            and config.split_k >= 1
+            and (active_k // 256) >= config.split_k
+        )
+        valid_kwarp_warps = (
+            (2, 4, 8, 16)
+            if (query.recipe in ("nvfp4", "mxfp4") and config.tile_n == 16)
+            else (2, 4, 8)
+        )
         if (
             config.tile_m not in (None, 16)
             or config.tile_n not in valid_tile_n
             or config.tile_k != 64
             or type(config.split_k) is not int
             or config.split_k not in valid_splits
-            or (active_k // 64) % config.split_k != 0
+            or ((active_k // 64) % config.split_k != 0 and not nvfp4_uneven_ok)
             or type(config.mma_warps) is not int
             or (
                 config.mma_warps not in valid_n64_warps
                 if config.tile_n == 64
-                else config.mma_warps not in (2, 4, 8)
+                else config.mma_warps not in valid_kwarp_warps
             )
             or config.dense_config is not None
         ):

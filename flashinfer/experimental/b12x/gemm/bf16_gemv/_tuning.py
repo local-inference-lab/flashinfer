@@ -560,7 +560,12 @@ def default_config(query, device):
 
 
 def _tc_split_k_candidates(query, device=None):
-    from ._tensor_core import TC_SMALL_K, TC_SPLIT_K_VALUES, tc_chunk_k
+    from ._tensor_core import (
+        TC_SMALL_K,
+        TC_SPLIT_K_VALUES,
+        tc_chunk_k,
+        tc_warp_contig_eligible,
+    )
 
     if query.in_features == TC_SMALL_K:
         return (1,)
@@ -588,6 +593,11 @@ def _tc_split_k_candidates(query, device=None):
         and 2 not in cands
     ):
         cands.append(2)
+    if (
+        tc_warp_contig_eligible(query.out_features, query.in_features)
+        and 1 not in cands
+    ):
+        cands.append(1)
     if not cands:
         cands.append(1)
     return tuple(cands)
@@ -817,6 +827,12 @@ def _parameters(query, device):
                     and sparse_wave2_max_ctas > 0
                     and sm_count < n_blocks * choice["split_k"] < sparse_wave2_max_ctas
                     and not (sm121_wide_tc_split2 and choice["split_k"] == 2)
+                )
+                and not (
+                    choice["backend"] == "mixed_vector"
+                    and query.max_rows <= 8
+                    and weight_bytes > (16 << 20)
+                    and choice["rows_per_tile"] < min(8, query.max_rows)
                 )
             ),
         ),
