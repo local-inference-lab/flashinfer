@@ -9,7 +9,12 @@ from dataclasses import dataclass
 from b12x.preparation import detect_device
 from . import _impl
 from ._preparation import _codec_scalar, _control_snapshot
-from ._tuning import MoeDecodeConfig, MoeDecodeQuery, TUNING
+from ._tuning import (
+    MoeDecodeConfig,
+    MoeDecodeQuery,
+    TUNING,
+    _validate_relu2_direct_scope,
+)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -17,7 +22,12 @@ class Caps(_impl.TPMoEScratchCaps):
     decode_config: MoeDecodeConfig | None = None
 
     def __post_init__(self):
-        if self.decode_config is None:
+        if self.decode_config is None or (
+            isinstance(self.decode_config, MoeDecodeConfig)
+            and self.decode_config.backend == "dynamic"
+            and self.decode_config.dynamic_route_mode == "direct"
+            and getattr(self.weight_plan, "activation", None) == "relu2"
+        ):
             weight = self.weight_plan
             if not isinstance(weight, _impl.MoEWeightPreparationPlan):
                 raise TypeError("weight_plan must be a MoEWeightPreparationPlan")
@@ -87,10 +97,13 @@ class Caps(_impl.TPMoEScratchCaps):
                 ),
                 intermediate_hadamard_blocks=weight.intermediate_hadamard_blocks,
             )
-            configured = TUNING.configure(
-                query, device=detect_device(self.device).identity, search=False
-            )
-            object.__setattr__(self, "decode_config", configured.default)
+            if self.decode_config is None:
+                configured = TUNING.configure(
+                    query, device=detect_device(self.device).identity, search=False
+                )
+                object.__setattr__(self, "decode_config", configured.default)
+            else:
+                _validate_relu2_direct_scope(query, self.decode_config)
         super().__post_init__()
 
 

@@ -1,4 +1,4 @@
-"""Direct descriptor decoding and SIMT contraction for small-row IQ2_XS GEMM."""
+"""Direct block decoding and SIMT contraction for small-row weight-only GEMM."""
 
 import cuda.bindings.driver as cuda
 import cutlass
@@ -11,9 +11,11 @@ from cutlass._mlir.dialects import llvm
 from b12x._lib.compile_plan import attach_programs
 from b12x._lib.compiler import KernelCompileSpec, compile as b12x_compile, run_compiled
 from b12x._lib.intrinsics.memory import get_ptr_as_int64
+from b12x._lib.intrinsics.packed import nvfp4_pair_to_bf16x2_sm120
 from b12x._lib.intrinsics.reduction import warp_reduce
 from b12x._lib.intrinsics.trellis import iq2_xxs_descriptor_pair, q8_0_pair_to_bf16x2
 from b12x._lib.program_cache import program_cache
+from b12x._lib.quant.block_codec import NRV2_DENSE_CODECS, prq_group_size
 from b12x._lib.utils.device import cuda_stream_from_int_or_current, current_cuda_stream
 from b12x._lib.utils.pointers import make_ptr
 from b12x.gemm.bf16_gemv._kernel import _dot_bf16x8, _fadd, _flat
@@ -82,6 +84,8 @@ class IQ2XSGemv:
         self.codec = codec
         self.q8 = codec == "q8_0"
         self.iq2_xxs = codec == "iq2_xxs"
+        self.nrv2 = codec in NRV2_DENSE_CODECS
+        self.nrv2_group_size = prq_group_size(codec) if self.nrv2 else 0
         self.n, self.k, self.tile_m = n, k, tile_m
         self.descriptor_tile_n = 128 if n % 128 == 0 else 8
 
@@ -130,7 +134,31 @@ class IQ2XSGemv:
         if column < self.n:
             group = lane
             while group < self.k // 8:
-                if cutlass.const_expr(self.q8):
+                if cutlass.const_expr(self.nrv2):
+                    offset = (
+                        (
+                            column // self.descriptor_tile_n * (self.k // 256)
+                            + Int64(group // 32)
+                        )
+                        * (self.descriptor_tile_n * 32)
+                        + column % self.descriptor_tile_n * 32
+                        + Int64(group % 32)
+                    )
+                    # Each K256 block has 256/G signed E4M3 scales for group size G.
+                    scales_per_block = 256 // self.nrv2_group_size
+                    groups_per_scale = self.nrv2_group_size // 8
+                    meta = (Int64(group // 32) * self.n + column) * scales_per_block
+                    scale = Uint32(
+                        metadata[meta + Int64(group % 32 // groups_per_scale)]
+                    )
+                    word = Uint32(descriptors[offset]) * Uint32(1664525) + Uint32(
+                        1013904223
+                    )
+                    w0 = nvfp4_pair_to_bf16x2_sm120(word, scale)
+                    w1 = nvfp4_pair_to_bf16x2_sm120(word >> 8, scale)
+                    w2 = nvfp4_pair_to_bf16x2_sm120(word >> 16, scale)
+                    w3 = nvfp4_pair_to_bf16x2_sm120(word >> 24, scale)
+                elif cutlass.const_expr(self.q8):
                     meta = (Int64(group // 4) * self.n + column) * 2
                     base = Uint32(metadata[meta]) | (Uint32(metadata[meta + 1]) << 8)
                     offset = (
@@ -232,7 +260,7 @@ def compile_gemv(ordinal, n, k, tile_m, codec="iq2_xs"):
             Int32(1),
             current_cuda_stream(),
             compile_spec=KernelCompileSpec.from_key(
-                "gemm.iq2_xs.simt", 5, (n, k, tile_m, codec)
+                "gemm.iq2_xs.simt", 6, (n, k, tile_m, codec)
             ),
         )
 

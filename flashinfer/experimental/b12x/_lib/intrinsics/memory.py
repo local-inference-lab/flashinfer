@@ -82,6 +82,26 @@ def store_shared_remote(
 
 
 @dsl_user_op
+def store_shared_u32_complete(
+    val: Uint32, smem_addr: Int32, mbar_ptr: cute.Pointer, *, loc=None, ip=None
+) -> None:
+    """Store one shared word and complete four pipeline transaction bytes."""
+    llvm.inline_asm(
+        None,
+        [
+            smem_addr.ir_value(loc=loc, ip=ip),
+            val.ir_value(loc=loc, ip=ip),
+            shared_ptr_to_u32(mbar_ptr, loc=loc, ip=ip).ir_value(loc=loc, ip=ip),
+        ],
+        "st.async.shared::cluster.mbarrier::complete_tx::bytes.b32 [$0], $1, [$2];",
+        "r,r,r,~{memory}",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+    )
+
+
+@dsl_user_op
 def elem_pointer(x: cute.Tensor, coord, *, loc=None, ip=None) -> cute.Pointer:
     """Get pointer to element at coordinate in tensor."""
     return x.iterator + cute.crd2idx(coord, x.layout, loc=loc, ip=ip)
@@ -1928,4 +1948,26 @@ def ld_global_nc_noalloc_evict_first_v8_b32(
     )
     return tuple(
         Uint32(llvm.extractvalue(T.i32(), res, [i], loc=loc, ip=ip)) for i in range(8)
+    )
+
+
+@dsl_user_op
+def cp_async4_shared_global_pred_l2_256b(
+    smem_addr: Int32, gmem_addr: Int64, pred: Int32, *, loc=None, ip=None
+):
+    """Predicated 16-byte `cp.async.cg.shared.global.L2::256B` copy."""
+    llvm.inline_asm(
+        None,
+        [
+            Int32(pred).ir_value(loc=loc, ip=ip),
+            Int32(smem_addr).ir_value(loc=loc, ip=ip),
+            Int64(gmem_addr).ir_value(loc=loc, ip=ip),
+        ],
+        "{ .reg .pred p; setp.ne.b32 p, $0, 0; @p cp.async.cg.shared.global.L2::256B [$1], [$2], 16; }",
+        "r,r,l",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
     )

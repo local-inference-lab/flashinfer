@@ -26,6 +26,8 @@ class WeightEncoding(str, Enum):
     IQ2_XS = "iq2_xs"
     IQ2_XXS = "iq2_xxs"
     Q8_0 = "q8_0"
+    NRV1 = "nrv1"
+    NRV2 = "nrv2"
 
 
 class ScaleEncoding(str, Enum):
@@ -39,6 +41,11 @@ class ScaleEncoding(str, Enum):
     IQ2_XS = "iq2_xs"
     IQ2_XXS = "iq2_xxs"
     Q8_0 = "q8_0"
+    NRV1_G128 = "nrv1_g128"
+    NRV2_G16 = "nrv2_g16"
+    NRV2_G32 = "nrv2_g32"
+    NRV2_G64 = "nrv2_g64"
+    NRV2_G128 = "nrv2_g128"
 
 
 class WeightPacking(str, Enum):
@@ -52,6 +59,8 @@ class WeightPacking(str, Enum):
     IQ2_XS_COMPACT = "iq2_xs_compact"
     IQ2_XXS_COMPACT = "iq2_xxs_compact"
     Q8_0_COMPACT = "q8_0_compact"
+    NRV1_COMPACT = "nrv1_compact"
+    NRV2_COMPACT = "nrv2_compact"
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -151,6 +160,92 @@ class BlockQuantWeights:
 
 
 IQ2XSWeights = BlockQuantWeights
+
+
+def _aligned_nrv2_a4_plane(tensor: torch.Tensor) -> torch.Tensor:
+    """Retain aligned owned storage or copy a compact A4 source plane."""
+    if (
+        not tensor.is_contiguous()
+        or tensor.storage_offset() != 0
+        or tensor.data_ptr() % 16 != 0
+    ):
+        return tensor.clone(memory_format=torch.contiguous_format)
+    return tensor
+
+
+def _validate_nrv_optional_globals(owner_name: str, owner: object) -> None:
+    for name in (
+        "w13_prefill_global",
+        "w2_prefill_global",
+        "a1_gscale",
+        "a2_gscale",
+    ):
+        value = getattr(owner, name)
+        if value is not None:
+            if not isinstance(value, torch.Tensor):
+                raise TypeError(f"{owner_name}.{name} must be a torch.Tensor or None")
+            if value.dtype != torch.float32:
+                raise TypeError(f"{owner_name}.{name} must have dtype torch.float32")
+            if value.ndim > 1:
+                raise ValueError(f"{owner_name}.{name} must be 0-D or 1-D")
+
+
+@dataclass(frozen=True)
+class NRV1Weights:
+    """Compact PRQ1 (NRV1 dual32) seeds and signed E4M3 scales for both expert projections.
+
+    Seeds use uint16[E,N,K/16]. Scales use E4M3[E,N,K/128]. Preparation
+    preserves signed scale values.
+    """
+
+    w13_seeds: torch.Tensor
+    w13_scales: torch.Tensor
+    w2_seeds: torch.Tensor
+    w2_scales: torch.Tensor
+    w13_prefill_global: torch.Tensor | None = None
+    w2_prefill_global: torch.Tensor | None = None
+    a1_gscale: torch.Tensor | None = None
+    a2_gscale: torch.Tensor | None = None
+
+    def __post_init__(self) -> None:
+        for name in ("w13_seeds", "w2_seeds", "w13_scales", "w2_scales"):
+            tensor = getattr(self, name)
+            dtype = torch.uint16 if name.endswith("seeds") else torch.float8_e4m3fn
+            if not isinstance(tensor, torch.Tensor) or tensor.dtype != dtype:
+                raise TypeError(f"NRV1Weights.{name} must be a {dtype} tensor")
+            if tensor.ndim != 3:
+                raise ValueError(f"NRV1Weights.{name} must have three dimensions")
+        _validate_nrv_optional_globals("NRV1Weights", self)
+
+
+@dataclass(frozen=True)
+class NRV2Weights:
+    """Compact NRV2 seeds and signed E4M3 scales for both expert projections.
+
+    Seeds use uint16[E,N,K/8]. Scales use E4M3[E,N,ceil(K/G)], where
+    PackedSource declares G. Preparation preserves signed scale values.
+    Optional W2-s prefill globals and reciprocal activation global scales are
+    consumed by A4 prefill and ignored by A16 decode.
+    """
+
+    w13_seeds: torch.Tensor
+    w13_scales: torch.Tensor
+    w2_seeds: torch.Tensor
+    w2_scales: torch.Tensor
+    w13_prefill_global: torch.Tensor | None = None
+    w2_prefill_global: torch.Tensor | None = None
+    a1_gscale: torch.Tensor | None = None
+    a2_gscale: torch.Tensor | None = None
+
+    def __post_init__(self) -> None:
+        for name in ("w13_seeds", "w2_seeds", "w13_scales", "w2_scales"):
+            tensor = getattr(self, name)
+            dtype = torch.uint16 if name.endswith("seeds") else torch.float8_e4m3fn
+            if not isinstance(tensor, torch.Tensor) or tensor.dtype != dtype:
+                raise TypeError(f"NRV2Weights.{name} must be a {dtype} tensor")
+            if tensor.ndim != 3:
+                raise ValueError(f"NRV2Weights.{name} must have three dimensions")
+        _validate_nrv_optional_globals("NRV2Weights", self)
 
 
 @dataclass(frozen=True)
@@ -358,6 +453,8 @@ __all__ = [
     "PackedWeights",
     "IQ2XSWeights",
     "BlockQuantWeights",
+    "NRV1Weights",
+    "NRV2Weights",
     "PreparedExperts",
     "PreparedWeightFormat",
     "ScaleEncoding",

@@ -725,6 +725,26 @@ def quant_dequant_2(
 
 
 @dsl_user_op
+def round_satfinite_bf16_f32(value: Float32, *, loc=None, ip=None) -> Float32:
+    """Round a weighted contribution exactly as the BF16 scatter does."""
+    return Float32(
+        llvm.inline_asm(
+            T.f32(),
+            [Float32(value).ir_value(loc=loc, ip=ip)],
+            "{ .reg .b32 p; .reg .b16 lo, hi; "
+            "cvt.rn.satfinite.bf16x2.f32 p, $1, $1; "
+            "mov.b32 {lo, hi}, p; cvt.f32.bf16 $0, lo; }",
+            "=f,f",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
 def pack_f32x2_to_f16x2(a: Float32, b: Float32, *, loc=None, ip=None) -> Uint32:
     """Pack two f32 values into one f16x2 u32."""
     return Uint32(

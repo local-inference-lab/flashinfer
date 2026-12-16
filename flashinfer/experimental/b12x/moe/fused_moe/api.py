@@ -117,6 +117,8 @@ from .weights import (
     Mxfp4CsfWeights,
     IQ2XSWeights,
     BlockQuantWeights,
+    NRV1Weights,
+    NRV2Weights,
     PreparedExperts,
     PreparedWeightFormat,
     ScaleEncoding,
@@ -189,6 +191,8 @@ def _canonical_prepare_weights(
     weights: PackedWeights
     | TrellisWeights
     | IQ2XSWeights
+    | NRV1Weights
+    | NRV2Weights
     | Mxfp4CsfWeights
     | Nvfp4CsfWeights,
     device: torch.device | str | None = None,
@@ -937,6 +941,8 @@ __all__ = [
     "Nvfp4CsfWeights",
     "IQ2XSWeights",
     "BlockQuantWeights",
+    "NRV1Weights",
+    "NRV2Weights",
     "PreparedExperts",
     "PreparedWeightFormat",
     "RoutingSpec",

@@ -48,18 +48,18 @@ def _hashable(value):
 @pytest.mark.parametrize(
     "recipe,m,n,k,expected",
     [
-        # Q8_0 wide (N >= 4096, K >= 1536)
-        ("q8_0", 1, 4096, 1536, (16, 32, 256, 1)),
-        ("q8_0", 8, 6144, 4096, (16, 32, 256, 1)),
-        ("q8_0", 32, 151936, 4096, (16, 32, 256, 1)),
+        # Q8_0 wide (N >= 4096, K >= 1536); M <= 32 defaults to Q8_0MultiRowTCGemv.
+        ("q8_0", 1, 4096, 1536, (16, 16, 32, 1, 16, "tc_gemv")),
+        ("q8_0", 8, 6144, 4096, (16, 16, 32, 1, 16, "tc_gemv")),
+        ("q8_0", 32, 151936, 4096, (16, 16, 32, 1, 8, "tc_gemv")),
         ("q8_0", 33, 4096, 1536, (16, 64, 64, 1)),
         ("q8_0", 64, 12288, 4096, (16, 64, 64, 1)),
         ("q8_0", 65, 4096, 4096, (32, 64, 64, 1)),
         ("q8_0", 96, 151936, 4096, (32, 64, 64, 1)),
         # Q8_0 narrow (1024 <= N < 4096, K >= 1024)
-        ("q8_0", 1, 1024, 1024, (16, 64, 64, 1)),
-        ("q8_0", 31, 2048, 4096, (16, 64, 64, 1)),
-        ("q8_0", 32, 1024, 4096, (32, 64, 64, 1)),
+        ("q8_0", 1, 1024, 1024, (16, 16, 32, 1, 16, "tc_gemv")),
+        ("q8_0", 31, 2048, 4096, (16, 16, 32, 1, 8, "tc_gemv")),
+        ("q8_0", 32, 1024, 4096, (16, 16, 32, 1, 8, "tc_gemv")),
         ("q8_0", 64, 2048, 4096, (32, 64, 64, 1)),
         ("q8_0", 80, 2048, 4096, (32, 64, 64, 1)),
         ("q8_0", 64, 3072, 4096, (32, 64, 64, 1)),
@@ -93,12 +93,17 @@ def test_sm121_block_codec_defaults_and_reachability(
     recipe, m, n, k, expected, workspace_nbytes
 ):
     q = _query(recipe, m, n, k, workspace_nbytes=workspace_nbytes)
+    extra = {}
+    if len(expected) > 4:
+        extra["mma_warps"] = expected[4]
+        extra["a16_backend"] = expected[5]
     expected_cfg = BlockscaledConfig(
         mode="a16",
         tile_m=expected[0],
         tile_n=expected[1],
         tile_k=expected[2],
         split_k=expected[3],
+        **extra,
     )
     default = TUNING.default_config(q, SM121)
     assert default == expected_cfg
@@ -220,12 +225,17 @@ def test_sm121_block_codec_default_graph_replay_parity(recipe, m, n, k, expected
     source = torch.randn((m, k), dtype=torch.bfloat16, device=device)
     out = torch.full((m, n), float("nan"), dtype=torch.bfloat16, device=device)
 
+    extra = {}
+    if len(expected) > 4:
+        extra["mma_warps"] = expected[4]
+        extra["a16_backend"] = expected[5]
     expected_cfg = BlockscaledConfig(
         mode="a16",
         tile_m=expected[0],
         tile_n=expected[1],
         tile_k=expected[2],
         split_k=expected[3],
+        **extra,
     )
     with prepared(source, weight, out=out) as plan:
         assert plan.selection.config == expected_cfg

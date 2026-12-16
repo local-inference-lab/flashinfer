@@ -644,22 +644,33 @@ def test_q8_n32_choices_preserve_decode_capacity_boundary(rows, effort):
     choices = [config for _, config in TUNING.choices(query, IDENTITY)]
     for config in choices:
         TUNING.validate_config(query, config, IDENTITY)
-        assert config.mma_warps is None
+        if config.a16_backend == "tc_gemv":
+            assert config.tile_n == 16 and config.tile_k == 32
+            assert config.mma_warps in (2, 4, 8, 16)
+        else:
+            assert config.mma_warps is None
+    tc_choices = [config for config in choices if config.a16_backend == "tc_gemv"]
     narrow = [config for config in choices if config.tile_n == 32]
     if rows <= 32:
-        assert {
-            (config.tile_m, config.tile_k, config.split_k) for config in narrow
-        } == {
-            (16, tile_k, split)
-            for tile_k in (64, 128, 256)
-            for split in (1, 2, 4, 8, 16)
-        }
+        assert tc_choices
+        if effort == "audit":
+            assert {
+                (config.tile_m, config.tile_k, config.split_k) for config in narrow
+            } == {
+                (16, tile_k, split)
+                for tile_k in (64, 128, 256)
+                for split in (1, 2, 4, 8, 16)
+            }
+        else:
+            assert all(config.a16_backend == "tc_gemv" for config in choices)
     else:
+        assert not tc_choices
         assert not narrow
-    for tile_n in (64, 128):
-        assert any(
-            config.tile_m == 16 and config.tile_n == tile_n for config in choices
-        )
+    if rows > 32 or effort == "audit":
+        for tile_n in (64, 128):
+            assert any(
+                config.tile_m == 16 and config.tile_n == tile_n for config in choices
+            )
     for tile_m in (None, 16):
         config = BlockscaledConfig(
             mode="a16",
