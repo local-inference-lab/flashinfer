@@ -138,6 +138,41 @@ def pack_nrv1_matrix(
     return flat_words, flat_metadata
 
 
+def _prepare_nrv_global_scale(
+    tensor: torch.Tensor | None,
+    num_experts: int,
+    device: torch.device,
+    family: str,
+    name: str,
+    allocate=None,
+) -> torch.Tensor:
+    alloc = torch.empty if allocate is None else allocate
+    with torch.inference_mode(False):
+        out = alloc((num_experts,), dtype=torch.float32, device=device)
+        if tensor is None:
+            return out.fill_(1.0)
+        if not isinstance(tensor, torch.Tensor):
+            raise TypeError(f"{family} {name} must be a torch.Tensor or None")
+        if tensor.device != device:
+            raise ValueError(f"{family} {name} must share the weight device")
+        if tensor.dtype != torch.float32:
+            raise TypeError(f"{family} {name} must have dtype torch.float32")
+        if tensor.ndim > 1:
+            raise ValueError(f"{family} {name} must be 0-D or 1-D")
+        flat = tensor.reshape(-1)
+        if flat.numel() not in (1, num_experts):
+            raise ValueError(
+                f"{family} {name} must have 1 or {num_experts} elements, got {flat.numel()}"
+            )
+        if not bool((torch.isfinite(flat) & (flat > 0)).all().item()):
+            raise ValueError(f"{family} {name} must be finite and strictly positive")
+        if flat.numel() == 1:
+            out.copy_(flat.expand(num_experts))
+        else:
+            out.copy_(flat)
+        return out
+
+
 def prepare_nrv1_moe_weights(
     w13_seeds: torch.Tensor,
     w13_scales: torch.Tensor,
@@ -150,6 +185,8 @@ def prepare_nrv1_moe_weights(
     activation: str,
     group_size: int = 128,
     w13_layout: str = "w13",
+    w13_global_scale: torch.Tensor | None = None,
+    w2_global_scale: torch.Tensor | None = None,
     allocate=None,
 ) -> PreparedW4A16MoeWeights:
     """Prepare non-gated PRQ1 (NRV1 dual32) ReLU2 experts without weight expansion."""
@@ -181,16 +218,37 @@ def prepare_nrv1_moe_weights(
     q2, s2 = pack_nrv1_matrix(
         w2_seeds, w2_scales, group_size=group_size, allocate=allocate
     )
-    unit = (torch.empty if allocate is None else allocate)(
-        (num_experts,), dtype=torch.float32, device=w13_seeds.device
-    ).fill_(1)
+    if w13_global_scale is None and w2_global_scale is None:
+        with torch.inference_mode(False):
+            unit = (torch.empty if allocate is None else allocate)(
+                (num_experts,), dtype=torch.float32, device=w13_seeds.device
+            ).fill_(1)
+        w13_gs = unit
+        w2_gs = unit
+    else:
+        w13_gs = _prepare_nrv_global_scale(
+            w13_global_scale,
+            num_experts,
+            w13_seeds.device,
+            "NRV1",
+            "w13_global_scale",
+            allocate=allocate,
+        )
+        w2_gs = _prepare_nrv_global_scale(
+            w2_global_scale,
+            num_experts,
+            w13_seeds.device,
+            "NRV1",
+            "w2_global_scale",
+            allocate=allocate,
+        )
     return PreparedW4A16MoeWeights(
         w13=q13,
         w13_scale=s13,
-        w13_global_scale=unit,
+        w13_global_scale=w13_gs,
         w2=q2,
         w2_scale=s2,
-        w2_global_scale=unit,
+        w2_global_scale=w2_gs,
         workspace=_make_workspace(w13_seeds.device),
         hidden_size=hidden_size,
         intermediate_size=intermediate_size,
@@ -219,6 +277,8 @@ def prepare_nrv2_moe_weights(
     group_size: int = 128,
     w13_layout: str = "w13",
     activation_mode: str = "a16",
+    w13_global_scale: torch.Tensor | None = None,
+    w2_global_scale: torch.Tensor | None = None,
     allocate=None,
 ) -> PreparedW4A16MoeWeights:
     """Prepare non-gated ReLU2 experts without expanding the weight matrices."""
@@ -287,16 +347,37 @@ def prepare_nrv2_moe_weights(
         q2, s2 = pack_nrv2_matrix(
             w2_seeds, w2_scales, group_size=group_size, allocate=allocate
         )
-    unit = (torch.empty if allocate is None else allocate)(
-        (num_experts,), dtype=torch.float32, device=w13_seeds.device
-    ).fill_(1)
+    if w13_global_scale is None and w2_global_scale is None:
+        with torch.inference_mode(False):
+            unit = (torch.empty if allocate is None else allocate)(
+                (num_experts,), dtype=torch.float32, device=w13_seeds.device
+            ).fill_(1)
+        w13_gs = unit
+        w2_gs = unit
+    else:
+        w13_gs = _prepare_nrv_global_scale(
+            w13_global_scale,
+            num_experts,
+            w13_seeds.device,
+            "NRV2",
+            "w13_global_scale",
+            allocate=allocate,
+        )
+        w2_gs = _prepare_nrv_global_scale(
+            w2_global_scale,
+            num_experts,
+            w13_seeds.device,
+            "NRV2",
+            "w2_global_scale",
+            allocate=allocate,
+        )
     return PreparedW4A16MoeWeights(
         w13=q13,
         w13_scale=s13,
-        w13_global_scale=unit,
+        w13_global_scale=w13_gs,
         w2=q2,
         w2_scale=s2,
-        w2_global_scale=unit,
+        w2_global_scale=w2_gs,
         workspace=_make_workspace(w13_seeds.device),
         hidden_size=hidden_size,
         intermediate_size=intermediate_size,

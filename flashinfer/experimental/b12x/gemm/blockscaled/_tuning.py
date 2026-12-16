@@ -285,7 +285,12 @@ def _validate_query(query, device):
         "provided",
     ) or query.workspace_form not in ("provided", "owned"):
         raise ValueError("unknown packed output or workspace form")
-    kinds = ("multiplier", "reciprocal") if query.recipe == "nvfp4" else ("none",)
+    if query.recipe == "nvfp4":
+        kinds = ("multiplier", "reciprocal")
+    elif query.recipe in PRQ_DENSE_CODECS:
+        kinds = ("none", "multiplier")
+    else:
+        kinds = ("none",)
     if query.global_scale_kind not in kinds:
         raise ValueError("weight global-scale semantics do not match the recipe")
     if any(

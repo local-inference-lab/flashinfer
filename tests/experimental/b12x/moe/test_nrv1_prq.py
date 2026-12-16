@@ -945,3 +945,508 @@ def test_nrv1_split_schedule_respects_cuda_grid_y_limit():
         k for k in prefill_space.knobs if k.name == "w4a16_packed_schedule"
     )
     assert prefill_knob.values == ("fused",)
+
+
+def _make_normalized_e4m3_scales(
+    e: int, n: int, k: int, group_size: int, *, seed: int
+) -> torch.Tensor:
+    """Signed E4M3 scales spanning [-448, 448] for testing per-expert weight_scale_2."""
+    gen = torch.Generator().manual_seed(seed)
+    return (
+        (torch.randn(e, n, k // group_size, generator=gen) * 180.0)
+        .clamp(-448.0, 448.0)
+        .to(torch.float8_e4m3fn)
+    )
+
+
+def test_nrv_global_scale_weight_validation():
+    from b12x.testing.reference.helpers import require_b12x
+
+    device = require_b12x()
+    e, h, inter = 4, 128, 128
+    s1 = torch.zeros((e, inter, h // 16), dtype=torch.uint16, device=device)
+    sc1 = torch.ones((e, inter, h // 128), dtype=torch.float8_e4m3fn, device=device)
+    s2 = torch.zeros((e, h, inter // 16), dtype=torch.uint16, device=device)
+    sc2 = torch.ones((e, h, inter // 128), dtype=torch.float8_e4m3fn, device=device)
+
+    with pytest.raises(TypeError, match="float32"):
+        moe.NRV1Weights(
+            w13_seeds=s1,
+            w13_scales=sc1,
+            w2_seeds=s2,
+            w2_scales=sc2,
+            w13_global_scale=torch.ones(e, dtype=torch.bfloat16, device=device),
+        )
+    with pytest.raises(ValueError, match="0-D or 1-D"):
+        moe.NRV1Weights(
+            w13_seeds=s1,
+            w13_scales=sc1,
+            w2_seeds=s2,
+            w2_scales=sc2,
+            w2_global_scale=torch.ones((e, 1), dtype=torch.float32, device=device),
+        )
+
+    plan1 = moe.plan_weights(
+        source=moe.PackedSource(format="nrv1", nrv2_group_size=128),
+        activation=moe.ActivationSpec(
+            mode="a16", nonlinearity="relu2", io_dtype=torch.bfloat16
+        ),
+        geometry=moe.MoEGeometry(num_experts=e, hidden_size=h, intermediate_size=inter),
+    )
+    for bad in (
+        torch.zeros(e, dtype=torch.float32, device=device),
+        torch.full((e,), -1e-4, dtype=torch.float32, device=device),
+        torch.full((e,), float("nan"), dtype=torch.float32, device=device),
+        torch.ones(e + 1, dtype=torch.float32, device=device),
+    ):
+        with pytest.raises(ValueError):
+            moe.prepare_weights(
+                plan=plan1,
+                weights=moe.NRV1Weights(
+                    w13_seeds=s1,
+                    w13_scales=sc1,
+                    w2_seeds=s2,
+                    w2_scales=sc2,
+                    w13_global_scale=bad,
+                ),
+            )
+
+    scalar = torch.tensor(1.25e-4, dtype=torch.float32, device=device)
+    prepared = moe.prepare_weights(
+        plan=plan1,
+        weights=moe.NRV1Weights(
+            w13_seeds=s1,
+            w13_scales=sc1,
+            w2_seeds=s2,
+            w2_scales=sc2,
+            w13_global_scale=scalar,
+            w2_global_scale=scalar.reshape(1),
+        ),
+    )
+    assert torch.allclose(prepared.w1_alphas, torch.full((e,), 1.25e-4, device=device))
+    assert torch.allclose(prepared.w2_alphas, torch.full((e,), 1.25e-4, device=device))
+
+
+@pytest.mark.parametrize("tokens", [1, 8, 22, 128])
+def test_nrv1_g128_per_expert_global_scale_parity(tokens, monkeypatch):
+    """Verify PRQ1 (NRV1 G128) MoE with per-expert weight_scale_2 (~5e-5..2e-4)."""
+    from b12x.testing.reference.helpers import require_b12x
+
+    device = require_b12x()
+    monkeypatch.setattr(torch.backends.cuda.matmul, "allow_tf32", False)
+
+    e, h, inter, topk = 32, 1024, 1280, 8
+    gen = torch.Generator().manual_seed(9100 + tokens)
+    up_seeds = (
+        torch.randint(0, 65536, (e, inter, h // 16), generator=gen)
+        .to(torch.uint16)
+        .to(device)
+    )
+    up_scales = _make_normalized_e4m3_scales(e, inter, h, 128, seed=9111).to(device)
+    down_seeds = (
+        torch.randint(0, 65536, (e, h, inter // 16), generator=gen)
+        .to(torch.uint16)
+        .to(device)
+    )
+    down_scales = _make_normalized_e4m3_scales(e, h, inter, 128, seed=9113).to(device)
+    w13_gs = (5e-5 + torch.rand(e, generator=gen) * 1.5e-4).to(
+        device=device, dtype=torch.float32
+    )
+    w2_gs = (5e-5 + torch.rand(e, generator=gen) * 1.5e-4).to(
+        device=device, dtype=torch.float32
+    )
+
+    plan = moe.plan_weights(
+        source=moe.PackedSource(format="nrv1", nrv2_group_size=128),
+        activation=moe.ActivationSpec(
+            mode="a16", nonlinearity="relu2", io_dtype=torch.bfloat16
+        ),
+        geometry=moe.MoEGeometry(num_experts=e, hidden_size=h, intermediate_size=inter),
+    )
+    experts = moe.prepare_weights(
+        plan=plan,
+        weights=moe.NRV1Weights(
+            w13_seeds=up_seeds,
+            w13_scales=up_scales,
+            w2_seeds=down_seeds,
+            w2_scales=down_scales,
+            w13_global_scale=w13_gs,
+            w2_global_scale=w2_gs,
+        ),
+    )
+
+    x = (torch.randn(tokens, h, generator=gen) * 0.5).bfloat16().to(device)
+    ids = torch.stack(
+        [torch.randperm(e, generator=gen)[:topk] for _ in range(tokens)]
+    ).to(device=device, dtype=torch.int32)
+    rw = torch.softmax(torch.randn(tokens, topk, generator=gen), dim=-1).to(device)
+
+    _, _, _, actual = _run_planned_moe(
+        experts, x, ids, rw, deterministic_output=True, fast_math=False
+    )
+
+    check_tokens = list(range(min(tokens, 8)))
+    active = sorted(ids[check_tokens].unique().tolist())
+    up_ref = {
+        idx: decode_nrv1_dual32(up_seeds[idx : idx + 1], up_scales[idx : idx + 1])[0]
+        * w13_gs[idx]
+        for idx in active
+    }
+    down_ref = {
+        idx: decode_nrv1_dual32(down_seeds[idx : idx + 1], down_scales[idx : idx + 1])[
+            0
+        ]
+        * w2_gs[idx]
+        for idx in active
+    }
+    expected = torch.zeros(len(check_tokens), h, dtype=torch.float32, device=device)
+    for row_i, t in enumerate(check_tokens):
+        xt = x[t].float()
+        for r in range(topk):
+            ex = int(ids[t, r])
+            mid = (
+                (xt @ up_ref[ex].T)
+                .bfloat16()
+                .float()
+                .relu()
+                .square()
+                .bfloat16()
+                .float()
+            )
+            expected[row_i] += (mid @ down_ref[ex].T).bfloat16().float() * rw[
+                t, r
+            ].float()
+
+    actual_f = actual[check_tokens].float()
+    assert torch.isfinite(actual.float()).all()
+    rel_l2 = (actual_f - expected).norm() / expected.norm().clamp_min(1e-10)
+    assert rel_l2 < 0.015, f"NRV1 G128 ws2 M={tokens} rel_l2={rel_l2.item()}"
+
+
+@pytest.mark.parametrize(
+    "group,inter",
+    [(16, 2048), (32, 2304), (128, 2048)],
+)
+@pytest.mark.parametrize("tokens", [1, 8, 22, 128])
+def test_nrv2_a16_per_expert_global_scale_parity(group, inter, tokens, monkeypatch):
+    """Verify PRQ2 (NRV2 G16/G32/G128) W2A16 MoE with per-expert weight_scale_2."""
+    from b12x.testing.reference.helpers import require_b12x
+
+    device = require_b12x()
+    monkeypatch.setattr(torch.backends.cuda.matmul, "allow_tf32", False)
+
+    e, h, topk = 32, 1024, 8
+    gen = torch.Generator().manual_seed(9200 + group * 17 + tokens)
+    up_seeds = (
+        torch.randint(0, 65536, (e, inter, h // 8), generator=gen)
+        .to(torch.uint16)
+        .to(device)
+    )
+    up_scales = _make_normalized_e4m3_scales(e, inter, h, group, seed=9211 + group).to(
+        device
+    )
+    down_seeds = (
+        torch.randint(0, 65536, (e, h, inter // 8), generator=gen)
+        .to(torch.uint16)
+        .to(device)
+    )
+    down_scales = _make_normalized_e4m3_scales(
+        e, h, inter, group, seed=9213 + group
+    ).to(device)
+    w13_gs = (5e-5 + torch.rand(e, generator=gen) * 1.5e-4).to(
+        device=device, dtype=torch.float32
+    )
+    w2_gs = (5e-5 + torch.rand(e, generator=gen) * 1.5e-4).to(
+        device=device, dtype=torch.float32
+    )
+
+    plan = moe.plan_weights(
+        source=moe.PackedSource(format="nrv2", nrv2_group_size=group),
+        activation=moe.ActivationSpec(
+            mode="a16", nonlinearity="relu2", io_dtype=torch.bfloat16
+        ),
+        geometry=moe.MoEGeometry(num_experts=e, hidden_size=h, intermediate_size=inter),
+    )
+    experts = moe.prepare_weights(
+        plan=plan,
+        weights=moe.NRV2Weights(
+            w13_seeds=up_seeds,
+            w13_scales=up_scales,
+            w2_seeds=down_seeds,
+            w2_scales=down_scales,
+            w13_global_scale=w13_gs,
+            w2_global_scale=w2_gs,
+        ),
+    )
+
+    x = (torch.randn(tokens, h, generator=gen) * 0.5).bfloat16().to(device)
+    ids = torch.stack(
+        [torch.randperm(e, generator=gen)[:topk] for _ in range(tokens)]
+    ).to(device=device, dtype=torch.int32)
+    rw = torch.softmax(torch.randn(tokens, topk, generator=gen), dim=-1).to(device)
+
+    _, _, _, actual = _run_planned_moe(
+        experts, x, ids, rw, deterministic_output=True, fast_math=False
+    )
+
+    check_tokens = list(range(min(tokens, 8)))
+    active = sorted(ids[check_tokens].unique().tolist())
+    up_ref = {
+        idx: decode_nrv2(up_seeds[idx : idx + 1], up_scales[idx : idx + 1], group)[0]
+        * w13_gs[idx]
+        for idx in active
+    }
+    down_ref = {
+        idx: decode_nrv2(down_seeds[idx : idx + 1], down_scales[idx : idx + 1], group)[
+            0
+        ]
+        * w2_gs[idx]
+        for idx in active
+    }
+    expected = torch.zeros(len(check_tokens), h, dtype=torch.float32, device=device)
+    for row_i, t in enumerate(check_tokens):
+        xt = x[t].float()
+        for r in range(topk):
+            ex = int(ids[t, r])
+            mid = (
+                (xt @ up_ref[ex].T)
+                .bfloat16()
+                .float()
+                .relu()
+                .square()
+                .bfloat16()
+                .float()
+            )
+            expected[row_i] += (mid @ down_ref[ex].T).bfloat16().float() * rw[
+                t, r
+            ].float()
+
+    actual_f = actual[check_tokens].float()
+    assert torch.isfinite(actual.float()).all()
+    rel_l2 = (actual_f - expected).norm() / expected.norm().clamp_min(1e-10)
+    assert rel_l2 < 0.015, f"NRV2 G{group} ws2 M={tokens} rel_l2={rel_l2.item()}"
+
+
+def test_nrv2_g128_hybrid_a4_global_scale_without_prefill_global(monkeypatch):
+    """Verify PRQ2 G128 hybrid A16/A4 with per-expert global_scale and input_scale without prefill_global."""
+    from b12x.testing.reference.helpers import require_b12x
+    from tests.experimental.b12x.moe.nrv2_validation import check_a4_equivalence
+
+    device = require_b12x()
+    monkeypatch.setattr(torch.backends.cuda.matmul, "allow_tf32", False)
+
+    e, h, inter, topk = 256, 1024, 2048, 22
+    gen = torch.Generator().manual_seed(9300)
+    up_seeds = (
+        torch.randint(0, 65536, (e, inter, h // 8), generator=gen)
+        .to(torch.uint16)
+        .to(device)
+    )
+    up_scales = _make_normalized_e4m3_scales(e, inter, h, 128, seed=9311).to(device)
+    down_seeds = (
+        torch.randint(0, 65536, (e, h, inter // 8), generator=gen)
+        .to(torch.uint16)
+        .to(device)
+    )
+    down_scales = _make_normalized_e4m3_scales(e, h, inter, 128, seed=9313).to(device)
+
+    w13_gs = (4.5e-5 + torch.rand(e, generator=gen) * 1.5e-4).to(
+        device=device, dtype=torch.float32
+    )
+    w2_gs = (4.5e-5 + torch.rand(e, generator=gen) * 1.5e-4).to(
+        device=device, dtype=torch.float32
+    )
+    a1_gscale = (1.0 / (4e-3 + torch.rand(e, generator=gen) * 1.2e-2)).to(
+        device=device, dtype=torch.float32
+    )
+    a2_gscale = (1.0 / (2e-2 + torch.rand(e, generator=gen) * 4e-2)).to(
+        device=device, dtype=torch.float32
+    )
+
+    weights = moe.NRV2Weights(
+        w13_seeds=up_seeds,
+        w13_scales=up_scales,
+        w2_seeds=down_seeds,
+        w2_scales=down_scales,
+        w13_global_scale=w13_gs,
+        w2_global_scale=w2_gs,
+        a1_gscale=a1_gscale,
+        a2_gscale=a2_gscale,
+    )
+    geometry = moe.MoEGeometry(num_experts=e, hidden_size=h, intermediate_size=inter)
+    hybrid_plan = moe.plan_weights(
+        source=moe.PackedSource(format="nrv2", nrv2_group_size=128),
+        activation=moe.ActivationSpec(
+            mode="a4", nonlinearity="relu2", io_dtype=torch.bfloat16, a16_max_tokens=64
+        ),
+        geometry=geometry,
+    )
+    a16_plan = moe.plan_weights(
+        source=moe.PackedSource(format="nrv2", nrv2_group_size=128),
+        activation=moe.ActivationSpec(
+            mode="a16", nonlinearity="relu2", io_dtype=torch.bfloat16
+        ),
+        geometry=geometry,
+    )
+    a4_plan = moe.plan_weights(
+        source=moe.PackedSource(format="nrv2", nrv2_group_size=128),
+        activation=moe.ActivationSpec(
+            mode="a4", nonlinearity="relu2", io_dtype=torch.bfloat16
+        ),
+        geometry=geometry,
+    )
+    hybrid_experts = moe.prepare_weights(plan=hybrid_plan, weights=weights)
+    a16_experts = moe.prepare_weights(plan=a16_plan, weights=weights)
+    a4_experts = moe.prepare_weights(plan=a4_plan, weights=weights)
+
+    assert hybrid_experts._impl.w1_prefill_global is None
+    assert hybrid_experts._impl.w2_prefill_global is None
+    assert torch.allclose(hybrid_experts.w1_alphas, w13_gs / a1_gscale)
+    assert torch.allclose(hybrid_experts.w2_alphas, w2_gs / a2_gscale)
+
+    # Expanded ModelOpt NVFP4 reference without E4M3 rescaling (scales already in [-448, 448]).
+    def _expand_unrescaled(seeds_e, scales_e):
+        ne, rows, seed_k = seeds_e.shape
+        k_dim = seed_k * 8
+        raw = scales_e.view(torch.uint8).to(torch.int64)
+        sign = (raw >> 7).repeat_interleave(16, dim=2)
+        words = (seeds_e.to(torch.int64) * 1664525 + 1013904223) & 0xFFFFFFFF
+        words ^= sign * 0x88888888
+        packed = (
+            (words[..., None] >> (8 * torch.arange(4, device=seeds_e.device))) & 255
+        ).to(torch.uint8)
+        packed = packed.reshape(ne, rows, k_dim // 2).contiguous()
+        mag = (raw & 0x7F).to(torch.uint8).repeat_interleave(8, dim=2)
+        swizzled = (
+            mag.reshape(ne, rows // 128, 4, 32, k_dim // 64, 4)
+            .permute(0, 1, 4, 3, 2, 5)
+            .contiguous()
+            .reshape(ne, -1)
+        )
+        return packed, swizzled
+
+    exp_w1, exp_w1s = _expand_unrescaled(up_seeds, up_scales)
+    exp_w2, exp_w2s = _expand_unrescaled(down_seeds, down_scales)
+    nvfp4_plan = moe.plan_weights(
+        source=moe.PackedSource(format="modelopt_nvfp4"),
+        activation=moe.ActivationSpec(
+            mode="a4", nonlinearity="relu2", io_dtype=torch.bfloat16
+        ),
+        geometry=geometry,
+    )
+    nvfp4_ref = moe.prepare_weights(
+        plan=nvfp4_plan,
+        weights=moe.PackedWeights(
+            w13=exp_w1,
+            w2=exp_w2,
+            w13_block_scales=exp_w1s,
+            w2_block_scales=exp_w2s,
+            w13_global_scales=w13_gs,
+            w2_global_scales=w2_gs,
+            input_scale=a1_gscale,
+            intermediate_scale=a2_gscale,
+            immutable_input_scales=True,
+        ),
+    )
+
+    # 1) A16 decode (M=1, 8, 22): hybrid must match paired A16 bitwise AND match FP32 ref.
+    for tokens in (1, 8, 22):
+        x = (torch.randn(tokens, h, generator=gen) * 0.5).bfloat16().to(device)
+        ids = torch.stack(
+            [torch.randperm(e, generator=gen)[:topk] for _ in range(tokens)]
+        ).to(device=device, dtype=torch.int32)
+        rw = torch.softmax(torch.randn(tokens, topk, generator=gen), dim=-1).to(device)
+        _, _, _, actual = _run_planned_moe(
+            hybrid_experts, x, ids, rw, deterministic_output=True
+        )
+        _, _, _, expected_a16 = _run_planned_moe(
+            a16_experts, x, ids, rw, deterministic_output=True
+        )
+        assert torch.equal(actual.view(torch.int16), expected_a16.view(torch.int16))
+
+        # Check token 0 against FP32 dequant oracle.
+        expected_t0 = torch.zeros(h, dtype=torch.float32, device=device)
+        xt = x[0].float()
+        for r in range(topk):
+            ex = int(ids[0, r])
+            u = (
+                decode_nrv2(up_seeds[ex : ex + 1], up_scales[ex : ex + 1], 128)[0]
+                * w13_gs[ex]
+            )
+            d = (
+                decode_nrv2(down_seeds[ex : ex + 1], down_scales[ex : ex + 1], 128)[0]
+                * w2_gs[ex]
+            )
+            mid = (xt @ u.T).bfloat16().float().relu().square().bfloat16().float()
+            expected_t0 += (mid @ d.T).bfloat16().float() * rw[0, r].float()
+        rel_l2 = (
+            actual[0].float() - expected_t0
+        ).norm() / expected_t0.norm().clamp_min(1e-10)
+        assert rel_l2 < 0.015, f"Hybrid A16 M={tokens} rel_l2={rel_l2.item()}"
+
+    # 2) A4 prefill (M=128): hybrid default and staged ReLU2 match expanded NVFP4 and agree with A16.
+    tokens = 128
+    x = (torch.randn(tokens, h, generator=gen) * 0.5).bfloat16().to(device)
+    ids = torch.stack(
+        [torch.randperm(e, generator=gen)[:topk] for _ in range(tokens)]
+    ).to(device=device, dtype=torch.int32)
+    rw = torch.softmax(torch.randn(tokens, topk, generator=gen), dim=-1).to(device)
+
+    _, _, _, actual_hybrid = _run_planned_moe(
+        hybrid_experts, x, ids, rw, deterministic_output=True
+    )
+    _, _, _, ref_nvfp4 = _run_planned_moe(
+        nvfp4_ref, x, ids, rw, deterministic_output=True
+    )
+    check_a4_equivalence(
+        actual_hybrid,
+        ref_nvfp4,
+        absolute_bound=max(1e-3, float(ref_nvfp4.float().abs().max()) * 0.02),
+    )
+
+    staged_override = moe.MoeDecodeConfig(
+        backend="dynamic",
+        route_planner="internal",
+        max_active_clusters=None,
+        dynamic_tile_m=128,
+        dynamic_route_mode="grouped",
+        nvfp4_share_input=False,
+        nvfp4_materialize_intermediate=True,
+    )
+    _, _, _, actual_staged = _run_planned_moe(
+        a4_experts, x, ids, rw, deterministic_output=True, override=staged_override
+    )
+    _, _, _, ref_staged = _run_planned_moe(
+        nvfp4_ref, x, ids, rw, deterministic_output=True, override=staged_override
+    )
+    assert torch.equal(actual_staged.view(torch.int16), ref_staged.view(torch.int16))
+
+    # Verify A4 prefill output agrees with A16 decode within FP4 activation quantization tolerance.
+    _, _, _, ref_a16 = _run_planned_moe(
+        a16_experts, x, ids, rw, deterministic_output=True
+    )
+    rel_a4_vs_a16 = (
+        actual_hybrid.float() - ref_a16.float()
+    ).norm() / ref_a16.float().norm().clamp_min(1e-10)
+    assert rel_a4_vs_a16 < 0.15, f"Hybrid A4 vs A16 M=128 rel_l2={rel_a4_vs_a16.item()}"
+
+    # 3) A4 micro path (M=1) with weight_scale_2 + a1/a2_gscale and no prefill_global.
+    micro_override = moe.MoeDecodeConfig(
+        backend="micro",
+        route_planner="internal",
+        max_active_clusters=None,
+    )
+    xm = x[:1].contiguous()
+    idsm = ids[:1].contiguous()
+    rwm = rw[:1].contiguous()
+    _, _, _, actual_micro = _run_planned_moe(
+        a4_experts, xm, idsm, rwm, deterministic_output=True, override=micro_override
+    )
+    _, _, _, ref_micro = _run_planned_moe(
+        nvfp4_ref, xm, idsm, rwm, deterministic_output=True, override=micro_override
+    )
+    check_a4_equivalence(
+        actual_micro,
+        ref_micro,
+        absolute_bound=max(1e-3, float(ref_micro.float().abs().max()) * 0.02),
+    )

@@ -247,7 +247,7 @@ def _weight_parts(weight):
     from ._iq2_xs import IQ2XSLinearWeight
 
     if isinstance(weight, IQ2XSLinearWeight):
-        return weight.values, weight.metadata, None, False
+        return weight.values, weight.metadata, weight.global_scale, False
     if isinstance(weight, MXFP4LinearWeight):
         return weight.values, weight.scale_mma, None, False
     if isinstance(weight, NVFP4LinearWeight):

@@ -30,6 +30,7 @@ class BlockQuantLinearWeight:
     in_features: int
     out_features: int
     codec: str = "iq2_xs"
+    global_scale: torch.Tensor | None = None
 
     @property
     def padded_in_features(self) -> int:
@@ -138,11 +139,39 @@ def _check_prq_group_size(group_size: int, family: str) -> int:
     return group_size
 
 
+def _prepare_prq_global_scale(
+    global_scale: torch.Tensor | None,
+    device: torch.device,
+    family: str,
+    *,
+    allocate=None,
+) -> torch.Tensor | None:
+    if global_scale is None:
+        return None
+    if not isinstance(global_scale, torch.Tensor) or global_scale.device != device:
+        raise ValueError(f"{family} global_scale must be a tensor on {device}")
+    if global_scale.dtype != torch.float32:
+        raise ValueError(
+            f"{family} global_scale must have dtype torch.float32, got {global_scale.dtype}"
+        )
+    if global_scale.ndim > 1 or global_scale.numel() != 1:
+        raise ValueError(f"{family} global_scale must be a scalar or 1-element tensor")
+    flat = global_scale.reshape(1)
+    if not bool((torch.isfinite(flat) & (flat > 0)).all().item()):
+        raise ValueError(f"{family} global_scale must be finite and strictly positive")
+    if allocate is None:
+        return flat.clone(memory_format=torch.contiguous_format)
+    out = allocate((1,), dtype=torch.float32, device=device)
+    out.copy_(flat)
+    return out
+
+
 def pack_nrv2_weight(
     seeds: torch.Tensor,
     scales: torch.Tensor,
     *,
     group_size: int = 128,
+    global_scale: torch.Tensor | None = None,
     allocate=None,
 ) -> BlockQuantLinearWeight:
     """Retile NRV2 (PRQ2) seeds and signed E4M3 scales without dequantization."""
@@ -171,6 +200,9 @@ def pack_nrv2_weight(
             raise RuntimeError("NRV2 weight packing must precede CUDA graph capture")
     if _e4m3_has_nan(scales):
         raise ValueError("NRV2 scales must be finite")
+    prepared_global_scale = _prepare_prq_global_scale(
+        global_scale, seeds.device, "NRV2", allocate=allocate
+    )
     scales_per_block = 256 // group_size
     tile_n = 128 if n % 128 == 0 else 8
     tiles = (
@@ -191,7 +223,9 @@ def pack_nrv2_weight(
             (k // 256, n, scales_per_block), dtype=torch.uint8, device=seeds.device
         )
         metadata.copy_(meta_src)
-    return BlockQuantLinearWeight(values, metadata, k, n, codec)
+    return BlockQuantLinearWeight(
+        values, metadata, k, n, codec, global_scale=prepared_global_scale
+    )
 
 
 def pack_nrv3_weight(
@@ -199,6 +233,7 @@ def pack_nrv3_weight(
     scales: torch.Tensor,
     *,
     group_size: int = 128,
+    global_scale: torch.Tensor | None = None,
     allocate=None,
 ) -> BlockQuantLinearWeight:
     """Retile NRV3 (PRQ3) packed 12-bit seeds and signed E4M3 scales without dequantization."""
@@ -231,6 +266,9 @@ def pack_nrv3_weight(
             raise RuntimeError("NRV3 weight packing must precede CUDA graph capture")
     if _e4m3_has_nan(scales):
         raise ValueError("NRV3 scales must be finite")
+    prepared_global_scale = _prepare_prq_global_scale(
+        global_scale, seeds.device, "NRV3", allocate=allocate
+    )
     scales_per_block = 256 // group_size
     tile_n = 128 if n % 128 == 0 else 8
     tiles = (
@@ -252,4 +290,6 @@ def pack_nrv3_weight(
             (k // 256, n, scales_per_block), dtype=torch.uint8, device=seeds.device
         )
         metadata.copy_(meta_src)
-    return BlockQuantLinearWeight(values, metadata, k, n, codec)
+    return BlockQuantLinearWeight(
+        values, metadata, k, n, codec, global_scale=prepared_global_scale
+    )

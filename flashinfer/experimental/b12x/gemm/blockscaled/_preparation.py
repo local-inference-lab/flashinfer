@@ -12,6 +12,7 @@ from b12x._lib.quant.block_codec import (
     IQ2_CODECS,
     NRV2_DENSE_CODECS,
     NRV3_DENSE_CODECS,
+    PRQ_DENSE_CODECS,
     dense_block_codec,
     prq_group_size,
 )
@@ -192,6 +193,7 @@ def compile_packed(
     config = BlockscaledConfig.from_config(FrozenMapping(config_payload))
     fp4 = query.recipe in ("nvfp4", "mxfp4", "nrv2")
     nvfp4_weight = query.recipe == "nvfp4"
+    has_weight_global_scale = query.global_scale_kind != "none"
     group = 16 if query.recipe in ("nvfp4", "nrv2") else 32
     with torch.cuda.device(ordinal):
         activation_program = {}
@@ -257,6 +259,7 @@ def compile_packed(
                         config.mma_warps or 8,
                         query.source_contiguous,
                         group_size=prq_group_size(query.recipe),
+                        has_global_scale=has_weight_global_scale,
                     )
                 elif query.recipe in NRV3_DENSE_CODECS:
                     from ._nrv3_tc_gemv import compile_nrv3_tc_gemv
@@ -271,6 +274,7 @@ def compile_packed(
                         config.mma_warps or 8,
                         query.source_contiguous,
                         group_size=prq_group_size(query.recipe),
+                        has_global_scale=has_weight_global_scale,
                     )
                 else:
                     from ._mxfp8_tc_gemv import compile_mxfp8_tc_gemv
@@ -299,6 +303,7 @@ def compile_packed(
                         query.in_features,
                         config.tile_m,
                         query.recipe,
+                        has_global_scale=has_weight_global_scale,
                     )
                 }
             bn, bk, slices = effective_a16_config(query, config)
@@ -328,7 +333,7 @@ def compile_packed(
                 query.recipe in DENSE_BLOCK_CODECS and config.tile_m == 8,
                 False,
                 False,
-                alpha_is_one=not nvfp4_weight,
+                alpha_is_one=not has_weight_global_scale,
                 target_occupancy_override=1,
                 weight_only=query.recipe,
                 mma_warps=config.mma_warps,
@@ -678,6 +683,7 @@ class _PackedExecutionState:
 
         q, config = self.query, self.config
         nvfp4_weight = q.recipe == "nvfp4"
+        has_weight_global_scale = q.global_scale_kind != "none"
         nvfp4_act = q.recipe in ("nvfp4", "nrv2")
         fp4 = q.recipe in ("nvfp4", "mxfp4", "nrv2")
         group = 16 if nvfp4_act else 32
@@ -759,7 +765,7 @@ class _PackedExecutionState:
                 scales, q.out_features, q.padded_in_features, group
             )
         _check_tensor("weight scale", scale_bytes, self.device, torch.uint8)
-        if nvfp4_weight:
+        if has_weight_global_scale:
             _check_tensor(
                 "weight global scale", global_scale, self.device, torch.float32
             )
@@ -802,7 +808,7 @@ class _PackedExecutionState:
                 raise ValueError("source must be 16-byte aligned")
             out = _validate_output(source, out, q.out_features)
             reads = (source, values, scale_bytes) + (
-                (global_scale,) if nvfp4_weight else ()
+                (global_scale,) if has_weight_global_scale else ()
             )
             if q.recipe in IQ2_CODECS:
                 reads += (self.iq2_lut,)
@@ -897,6 +903,17 @@ class _PackedExecutionState:
                         None if uses_dsmem else self.tc_flags,
                         cuda_stream_to_int(stream),
                     )
+                elif q.recipe in PRQ_DENSE_CODECS:
+                    self.programs["gemm"](
+                        src_2d,
+                        values,
+                        scale_bytes,
+                        out.view(m, q.out_features),
+                        workspace if (config.split_k > 1 and not uses_dsmem) else None,
+                        None if uses_dsmem else self.tc_flags,
+                        cuda_stream_to_int(stream),
+                        global_scale if has_weight_global_scale else None,
+                    )
                 else:
                     self.programs["gemm"](
                         src_2d,
@@ -924,7 +941,7 @@ class _PackedExecutionState:
                     self.iq2_lut if q.recipe in IQ2_CODECS else scale_bytes,
                     scale_bytes,
                     target,
-                    global_scale if nvfp4_weight else self.alpha_one,
+                    global_scale if has_weight_global_scale else self.alpha_one,
                     cuda_stream_to_int(stream),
                 )
                 if slices > 1:
@@ -964,7 +981,7 @@ class _PackedExecutionState:
                 packed_scales,
                 activation_scale if nvfp4_act else alpha,
                 global_scale
-                if nvfp4_weight
+                if has_weight_global_scale
                 else self.alpha_one
                 if nvfp4_act
                 else alpha,
@@ -1094,10 +1111,14 @@ def _plan_bf16(query: BlockscaledQuery, *, invocation=FrozenMapping(), override=
             persistent.append(
                 PersistentMemory(("blockscaled.owned", current_plan()), owned, resident)
             )
-        if (query.recipe == "mxfp8" or query.recipe in DENSE_BLOCK_CODECS) and (
-            config.mode == "a16"
-            or query.recipe == "nrv2"
-            or functional_mxfp8_quantization(query, config)
+        if (
+            (query.recipe == "mxfp8" or query.recipe in DENSE_BLOCK_CODECS)
+            and query.global_scale_kind == "none"
+            and (
+                config.mode == "a16"
+                or query.recipe == "nrv2"
+                or functional_mxfp8_quantization(query, config)
+            )
         ):
             resident = _module__lib_dense_gemm_buffers.alpha_one_resident(
                 torch.device("cuda", device.ordinal)
@@ -1283,6 +1304,7 @@ def _plan_bf16(query: BlockscaledQuery, *, invocation=FrozenMapping(), override=
             core,
             _module__lib_dense_gemm_buffers._cached_alpha_one(resolved_device)
             if (query.recipe == "mxfp8" or query.recipe in DENSE_BLOCK_CODECS)
+            and query.global_scale_kind == "none"
             and (config.mode == "a16" or query.recipe == "nrv2")
             else None,
             offsets,
@@ -1323,7 +1345,7 @@ def _query_bf16_from_call(
     from ._a16 import MXFP4LinearWeight, _weight_parts
     from ._iq2_xs import IQ2XSLinearWeight
 
-    values, _, _, fp4 = _weight_parts(weight)
+    values, _, global_scale, fp4 = _weight_parts(weight)
     if activation_global_scale is None:
         activation_global_scale = getattr(weight, "activation_global_scale", None)
     if source.ndim < 2 or source.dtype != torch.bfloat16:
@@ -1361,7 +1383,11 @@ def _query_bf16_from_call(
         round_silu=round_silu,
         allow_bf16_atomic_reduction=allow_bf16_atomic_reduction,
         activation_scale_available=activation_global_scale is not None,
-        global_scale_kind=weight.global_scale_kind if fp4 else "none",
+        global_scale_kind=(
+            weight.global_scale_kind
+            if fp4
+            else ("multiplier" if global_scale is not None else "none")
+        ),
         source_contiguous=source.is_contiguous(),
         source_aligned=(
             source.data_ptr() % 16 == 0

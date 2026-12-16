@@ -10,7 +10,7 @@ from cutlass._mlir.dialects import llvm
 
 from b12x._lib.compile_plan import attach_programs
 from b12x._lib.compiler import KernelCompileSpec, compile as b12x_compile, run_compiled
-from b12x._lib.intrinsics.memory import get_ptr_as_int64
+from b12x._lib.intrinsics.memory import get_ptr_as_int64, ld_global_f32
 from b12x._lib.intrinsics.packed import nvfp4_pair_to_bf16x2_sm120
 from b12x._lib.intrinsics.reduction import warp_reduce
 from b12x._lib.intrinsics.trellis import iq2_xxs_descriptor_pair, q8_0_pair_to_bf16x2
@@ -80,12 +80,13 @@ def _decode_eight(descriptor, base, subscale, lut_addr, *, loc=None, ip=None):
 
 
 class IQ2XSGemv:
-    def __init__(self, n, k, tile_m, codec="iq2_xs"):
+    def __init__(self, n, k, tile_m, codec="iq2_xs", has_global_scale=False):
         self.codec = codec
         self.q8 = codec == "q8_0"
         self.iq2_xxs = codec == "iq2_xxs"
         self.nrv2 = codec in NRV2_DENSE_CODECS
         self.nrv2_group_size = prq_group_size(codec) if self.nrv2 else 0
+        self.has_global_scale = bool(has_global_scale)
         self.n, self.k, self.tile_m = n, k, tile_m
         self.descriptor_tile_n = 128 if n % 128 == 0 else 8
 
@@ -97,6 +98,7 @@ class IQ2XSGemv:
         metadata: cute.Pointer,
         lut: cute.Pointer,
         output: cute.Pointer,
+        alpha: cute.Pointer,
         rows: Int32,
         stream: cuda.CUstream,
     ):
@@ -106,6 +108,7 @@ class IQ2XSGemv:
             _flat(metadata),
             _flat(lut),
             _flat(output),
+            alpha,
             rows,
         ).launch(
             grid=((self.n + 3) // 4, (rows + self.tile_m - 1) // self.tile_m, 1),
@@ -121,6 +124,7 @@ class IQ2XSGemv:
         metadata: cute.Tensor,
         lut: cute.Tensor,
         output: cute.Tensor,
+        alpha: cute.Pointer,
         rows: Int32,
     ):
         thread, _, _ = cute.arch.thread_idx()
@@ -244,37 +248,47 @@ class IQ2XSGemv:
                 if row < Int64(rows):
                     total = warp_reduce(accum[r], _fadd)
                     if lane == 0:
+                        if cutlass.const_expr(self.has_global_scale):
+                            total = total * ld_global_f32(Int64(alpha.toint()))
                         output[row * self.n + column] = total.to(BFloat16)
 
 
 @program_cache
-def compile_gemv(ordinal, n, k, tile_m, codec="iq2_xs"):
+def compile_gemv(ordinal, n, k, tile_m, codec="iq2_xs", has_global_scale=False):
+    has_gs = bool(has_global_scale)
     types = (BFloat16, Uint16, Uint8, Uint16, BFloat16)
     fake = tuple(
         make_ptr(dtype, 16, cute.AddressSpace.gmem, assumed_align=16) for dtype in types
-    )
+    ) + (make_ptr(Float32, 16, cute.AddressSpace.gmem, assumed_align=4),)
     with torch.cuda.device(ordinal):
         raw = b12x_compile(
-            IQ2XSGemv(n, k, tile_m, codec),
+            IQ2XSGemv(n, k, tile_m, codec, has_global_scale=has_gs),
             *fake,
             Int32(1),
             current_cuda_stream(),
             compile_spec=KernelCompileSpec.from_key(
-                "gemm.iq2_xs.simt", 6, (n, k, tile_m, codec)
+                "gemm.iq2_xs.simt", 7, (n, k, tile_m, codec, has_gs)
             ),
         )
 
     def run(source, values, lut, metadata, output, alpha, stream):
-        del alpha
         tensors = (source, values, metadata, lut, output)
         pointers = tuple(
             make_ptr(dtype, tensor.data_ptr(), cute.AddressSpace.gmem, assumed_align=16)
             for dtype, tensor in zip(types, tensors)
         )
+        alpha_ptr = (
+            make_ptr(Float32, alpha.data_ptr(), cute.AddressSpace.gmem, assumed_align=4)
+            if alpha is not None
+            else make_ptr(
+                Float32, source.data_ptr(), cute.AddressSpace.gmem, assumed_align=4
+            )
+        )
         run_compiled(
             raw,
             (
                 *pointers,
+                alpha_ptr,
                 Int32(source.shape[0]),
                 cuda_stream_from_int_or_current(stream),
             ),

@@ -599,12 +599,14 @@ def pack_weight(
 
     ``recipe='nrv2'`` (or ``'prq2'``) takes uint16 seeds ``[N,K/8]`` and signed
     E4M3 ``scale`` values ``[N,K/G]`` for ``group_size`` G in ``(16, 32, 64, 128)``
-    (default 128). Explicit strings ``'nrv2_g16'``, ``'nrv2_g32'``, ``'nrv2_g64'``
+    (default 128), plus an optional positive scalar FP32 ``global_scale``
+    multiplier. Explicit strings ``'nrv2_g16'``, ``'nrv2_g32'``, ``'nrv2_g64'``
     select the corresponding group size. K must be divisible by 256.
 
     ``recipe='nrv3'`` (or ``'prq3'``) takes int32/uint32 packed 12-bit seeds
     ``[N,3*K/32]`` and signed E4M3 ``scale`` values ``[N,K/G]`` for
-    ``group_size`` G in ``(16, 32, 64, 128)`` (default 128). Explicit strings
+    ``group_size`` G in ``(16, 32, 64, 128)`` (default 128), plus an optional
+    positive scalar FP32 ``global_scale`` multiplier. Explicit strings
     ``'nrv3_g16'``, ``'nrv3_g32'``, ``'nrv3_g64'``, ``'nrv3_g128'`` select the
     corresponding group size. K must be divisible by 256.
     """
@@ -614,14 +616,24 @@ def pack_weight(
     prq = _resolve_prq_recipe(recipe, group_size)
     if prq is not None:
         family, resolved_group = prq
-        if global_scale is not None or global_scale_kind != "multiplier":
-            raise ValueError(f"{family.upper()} has no global scale")
+        if global_scale_kind != "multiplier":
+            raise ValueError(
+                f"{family.upper()} only supports global_scale_kind='multiplier'"
+            )
         if family == "nrv2":
             return pack_nrv2_weight(
-                weight, scale, group_size=resolved_group, allocate=allocate
+                weight,
+                scale,
+                group_size=resolved_group,
+                global_scale=global_scale,
+                allocate=allocate,
             )
         return pack_nrv3_weight(
-            weight, scale, group_size=resolved_group, allocate=allocate
+            weight,
+            scale,
+            group_size=resolved_group,
+            global_scale=global_scale,
+            allocate=allocate,
         )
     if recipe in BLOCK_CODECS:
         if (
@@ -1190,7 +1202,11 @@ def blockscaled_mm(
             scales,
             global_scale,
             plan=plan,
-            global_scale_kind=rhs.global_scale_kind if fp4 else "none",
+            global_scale_kind=(
+                rhs.global_scale_kind
+                if fp4
+                else ("multiplier" if global_scale is not None else "none")
+            ),
             out=out,
             expected_m=expected_m,
             **options,

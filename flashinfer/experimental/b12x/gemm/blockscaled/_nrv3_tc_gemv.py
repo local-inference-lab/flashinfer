@@ -43,6 +43,7 @@ from b12x._lib.compile_plan import attach_programs
 from b12x._lib.compiler import KernelCompileSpec, compile as b12x_compile, run_compiled
 from b12x._lib.intrinsics.memory import (
     get_ptr_as_int64,
+    ld_global_f32,
     ld_global_nc_v4_u32,
 )
 from b12x._lib.intrinsics.mma import bf16_mma_m16n8k16_f32
@@ -460,6 +461,7 @@ class NRV3MultiRowTCGemvKernel:
         x_aligned32: bool = True,
         source_contiguous: bool = True,
         group_size: int = 128,
+        has_global_scale: bool = False,
     ):
         self.n = int(n)
         self.k = int(k)
@@ -469,6 +471,7 @@ class NRV3MultiRowTCGemvKernel:
         self.x_aligned32 = bool(x_aligned32)
         self.source_contiguous = bool(source_contiguous)
         self.group_size = int(group_size)
+        self.has_global_scale = bool(has_global_scale)
         if self.group_size not in (16, 32, 64, 128):
             raise ValueError(
                 f"NRV3 TC-GEMV group_size={self.group_size} must be 16, 32, 64, or 128"
@@ -519,6 +522,7 @@ class NRV3MultiRowTCGemvKernel:
         out: cute.Pointer,
         scratch: cute.Pointer,
         flags: cute.Pointer,
+        global_scale: cute.Pointer,
         rows: Int32,
         x_stride_elems: Int64,
         stream: cuda.CUstream,
@@ -532,6 +536,7 @@ class NRV3MultiRowTCGemvKernel:
             cute.make_tensor(out, cute.make_layout((Int64(1) << Int64(50),))),
             scratch,
             flags,
+            global_scale,
             rows,
             x_stride_elems,
         ).launch(
@@ -720,6 +725,7 @@ class NRV3MultiRowTCGemvKernel:
         out: cute.Tensor,
         scratch: cute.Pointer,
         flags: cute.Pointer,
+        global_scale: cute.Pointer,
         rows: Int32,
         x_stride_elems: Int64,
     ):
@@ -878,6 +884,11 @@ class NRV3MultiRowTCGemvKernel:
 
         wn_smem_base = wn * Int32(self.warps_k * self.warp_stride)
         if cutlass.const_expr(self.split_k == 1):
+            gs = (
+                ld_global_f32(Int64(global_scale.toint()))
+                if cutlass.const_expr(self.has_global_scale)
+                else Float32(1.0)
+            )
             elem = wk * Int32(_LANES) + lane
             while elem < Int32(self.tile_elems):
                 total = Float32(0.0)
@@ -886,6 +897,8 @@ class NRV3MultiRowTCGemvKernel:
                         total
                         + partials[wn_smem_base + Int32(wi * self.warp_stride) + elem]
                     )
+                if cutlass.const_expr(self.has_global_scale):
+                    total = total * gs
                 local_row = elem // Int32(16)
                 local_col = elem % Int32(16)
                 feature = first_n + local_col
@@ -931,6 +944,11 @@ class NRV3MultiRowTCGemvKernel:
                 )
             cute.arch.sync_threads()
             if last_flag[Int32(0)] == Uint32(1):
+                gs = (
+                    ld_global_f32(Int64(global_scale.toint()))
+                    if cutlass.const_expr(self.has_global_scale)
+                    else Float32(1.0)
+                )
                 tbase = Int64(n_tile) * Int64(self.split_k) * Int64(tile_elems_cta)
                 elem = wk * Int32(_LANES) + lane
                 while elem < Int32(self.tile_elems):
@@ -941,6 +959,8 @@ class NRV3MultiRowTCGemvKernel:
                             tbase + Int64(sp) * Int64(tile_elems_cta) + Int64(lane_off)
                         )
                         total = total + _ld_global_cg_f32(scratch_base + idx * Int64(4))
+                    if cutlass.const_expr(self.has_global_scale):
+                        total = total * gs
                     local_row = elem // Int32(16)
                     local_col = elem % Int32(16)
                     feature = first_n + local_col
@@ -965,11 +985,13 @@ def compile_nrv3_tc_gemv(
     warps_k: int,
     source_contiguous: bool = True,
     group_size: int = 128,
+    has_global_scale: bool = False,
 ):
     max_m_tiles = (int(max_rows) + 7) // 8
     eff_warps_k = effective_nrv3_tc_gemv_warps(k, split_k, warps_k)
     src_contig = bool(source_contiguous)
     group_size = int(group_size)
+    has_gs = bool(has_global_scale)
     fake = (
         make_ptr(BFloat16, 16, cute.AddressSpace.gmem, assumed_align=16),
         make_ptr(Uint8, 16, cute.AddressSpace.gmem, assumed_align=16),
@@ -977,6 +999,7 @@ def compile_nrv3_tc_gemv(
         make_ptr(BFloat16, 16, cute.AddressSpace.gmem, assumed_align=16),
         make_ptr(Float32, 16, cute.AddressSpace.gmem, assumed_align=16),
         make_ptr(Uint32, 16, cute.AddressSpace.gmem, assumed_align=4),
+        make_ptr(Float32, 16, cute.AddressSpace.gmem, assumed_align=4),
     )
     with torch.cuda.device(ordinal):
         raw_a32 = b12x_compile(
@@ -990,6 +1013,7 @@ def compile_nrv3_tc_gemv(
                 x_aligned32=True,
                 source_contiguous=src_contig,
                 group_size=group_size,
+                has_global_scale=has_gs,
             ),
             *fake,
             Int32(1),
@@ -997,7 +1021,7 @@ def compile_nrv3_tc_gemv(
             current_cuda_stream(),
             compile_spec=KernelCompileSpec.from_key(
                 "gemm.blockscaled.nrv3_tc_gemv",
-                6,
+                7,
                 (
                     int(n),
                     int(k),
@@ -1008,6 +1032,7 @@ def compile_nrv3_tc_gemv(
                     True,
                     src_contig,
                     group_size,
+                    has_gs,
                 ),
             ),
         )
@@ -1022,6 +1047,7 @@ def compile_nrv3_tc_gemv(
                 x_aligned32=False,
                 source_contiguous=src_contig,
                 group_size=group_size,
+                has_global_scale=has_gs,
             ),
             *fake,
             Int32(1),
@@ -1029,7 +1055,7 @@ def compile_nrv3_tc_gemv(
             current_cuda_stream(),
             compile_spec=KernelCompileSpec.from_key(
                 "gemm.blockscaled.nrv3_tc_gemv",
-                6,
+                7,
                 (
                     int(n),
                     int(k),
@@ -1040,6 +1066,7 @@ def compile_nrv3_tc_gemv(
                     False,
                     src_contig,
                     group_size,
+                    has_gs,
                 ),
             ),
         )
@@ -1050,8 +1077,12 @@ def compile_nrv3_tc_gemv(
         max_m_tiles * 8, n, tile_n, split_k
     )
 
-    def run(source, values, scale_bytes, output, scratch, flags, stream):
+    def run(
+        source, values, scale_bytes, output, scratch, flags, stream, global_scale=None
+    ):
         cu_stream = cuda_stream_from_int_or_current(stream)
+        if has_gs and global_scale is None:
+            raise ValueError("NRV3 TC-GEMV requires a global_scale tensor")
         if split_k > 1:
             if scratch is None:
                 raise ValueError(
@@ -1085,6 +1116,18 @@ def compile_nrv3_tc_gemv(
                 Uint32, source.data_ptr(), cute.AddressSpace.gmem, assumed_align=4
             )
         )
+        gs_ptr = (
+            make_ptr(
+                Float32,
+                global_scale.data_ptr(),
+                cute.AddressSpace.gmem,
+                assumed_align=4,
+            )
+            if global_scale is not None
+            else make_ptr(
+                Float32, source.data_ptr(), cute.AddressSpace.gmem, assumed_align=4
+            )
+        )
         x_stride = int(source.stride(0))
         target = (
             raw_a32 if (source.data_ptr() % 32 == 0 and x_stride % 16 == 0) else raw_a16
@@ -1115,6 +1158,7 @@ def compile_nrv3_tc_gemv(
                 ),
                 sc_ptr,
                 fl_ptr,
+                gs_ptr,
                 Int32(source.shape[0]),
                 Int64(x_stride),
                 cu_stream,

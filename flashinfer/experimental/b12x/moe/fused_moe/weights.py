@@ -179,6 +179,8 @@ def _validate_nrv_optional_globals(owner_name: str, owner: object) -> None:
         "w2_prefill_global",
         "a1_gscale",
         "a2_gscale",
+        "w13_global_scale",
+        "w2_global_scale",
     ):
         value = getattr(owner, name)
         if value is not None:
@@ -195,7 +197,9 @@ class NRV1Weights:
     """Compact PRQ1 (NRV1 dual32) seeds and signed E4M3 scales for both expert projections.
 
     Seeds use uint16[E,N,K/16]. Scales use E4M3[E,N,K/128]. Preparation
-    preserves signed scale values.
+    preserves signed scale values. Optional positive FP32 ``w13_global_scale``
+    and ``w2_global_scale`` tensors (scalar or ``[E]``) apply a per-expert
+    output weight multiplier in FP32.
     """
 
     w13_seeds: torch.Tensor
@@ -206,6 +210,8 @@ class NRV1Weights:
     w2_prefill_global: torch.Tensor | None = None
     a1_gscale: torch.Tensor | None = None
     a2_gscale: torch.Tensor | None = None
+    w13_global_scale: torch.Tensor | None = None
+    w2_global_scale: torch.Tensor | None = None
 
     def __post_init__(self) -> None:
         for name in ("w13_seeds", "w2_seeds", "w13_scales", "w2_scales"):
@@ -224,8 +230,10 @@ class NRV2Weights:
 
     Seeds use uint16[E,N,K/8]. Scales use E4M3[E,N,ceil(K/G)], where
     PackedSource declares G. Preparation preserves signed scale values.
-    Optional W2-s prefill globals and reciprocal activation global scales are
-    consumed by A4 prefill and ignored by A16 decode.
+    Optional positive FP32 ``w13_global_scale`` and ``w2_global_scale`` tensors
+    (scalar or ``[E]``) apply a per-expert weight multiplier across both A16
+    and A4 paths. Optional W2-s prefill globals and reciprocal activation
+    global scales are consumed by A4 prefill and ignored by A16 decode.
     """
 
     w13_seeds: torch.Tensor
@@ -236,6 +244,8 @@ class NRV2Weights:
     w2_prefill_global: torch.Tensor | None = None
     a1_gscale: torch.Tensor | None = None
     a2_gscale: torch.Tensor | None = None
+    w13_global_scale: torch.Tensor | None = None
+    w2_global_scale: torch.Tensor | None = None
 
     def __post_init__(self) -> None:
         for name in ("w13_seeds", "w2_seeds", "w13_scales", "w2_scales"):

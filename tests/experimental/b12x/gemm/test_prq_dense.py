@@ -641,3 +641,266 @@ def test_prq_cuda_graph_capture_and_poisoned_scratch(recipe, m, split_k):
         finally:
             graph.reset()
         assert state.workspace is None
+
+
+def _make_normalized_scales(n: int, k: int, group_size: int) -> torch.Tensor:
+    """Signed E4M3 scales spanning [-448, 448] paired with small FP32 global_scale."""
+    cols = k // group_size
+    idx = torch.arange(n * cols, dtype=torch.int64).reshape(n, cols)
+    vals = torch.tensor(
+        [112.0, -224.0, 320.0, -448.0, 192.0, -160.0, 256.0, -96.0],
+        dtype=torch.float32,
+    )
+    return vals[idx % len(vals)].to(torch.float8_e4m3fn)
+
+
+def _prq2_scaled_weights(n: int, k: int, group_size: int, global_scale_val: float):
+    seeds = (
+        torch.arange(n * (k // 8), dtype=torch.int64).reshape(n, k // 8) % 65536
+    ).to(torch.uint16)
+    scales = _make_normalized_scales(n, k, group_size)
+    words = (seeds.to(torch.int64) * 1664525 + 1013904223) & 0xFFFFFFFF
+    codes = ((words[..., None] >> (4 * torch.arange(8))) & 15).reshape(n, k)
+    reference_f32 = (
+        _E2M1_LUT[codes] * scales.float().repeat_interleave(group_size, dim=1)
+    ) * float(global_scale_val)
+    return seeds, scales, reference_f32
+
+
+def _prq3_scaled_weights(n: int, k: int, group_size: int, global_scale_val: float):
+    raw_seeds = torch.arange(n * (k // 4), dtype=torch.int64).reshape(n, k // 4) % 4096
+    packed = _pack_prq3_seeds(raw_seeds, dtype=torch.int32)
+    scales = _make_normalized_scales(n, k, group_size)
+    words = (raw_seeds * 1664525 + 1013904223) & 0xFFFF
+    codes = ((words[..., None] >> (4 * torch.arange(4))) & 15).reshape(n, k)
+    reference_f32 = (
+        _E2M1_LUT[codes] * scales.float().repeat_interleave(group_size, dim=1)
+    ) * float(global_scale_val)
+    return packed, scales, reference_f32
+
+
+def test_prq_global_scale_pack_contract():
+    device = _device()
+    from b12x.gemm import blockscaled
+
+    n, k = 128, 256
+    s2, sc2, _ = _prq2_weights(n, k, 16)
+    s3, sc3, _ = _prq3_weights(n, k, 128)
+    s2_d, sc2_d = s2.to(device), sc2.to(device)
+    s3_d, sc3_d = s3.to(device), sc3.to(device)
+
+    gs0 = torch.tensor(1.5e-4, dtype=torch.float32, device=device)
+    gs1 = torch.tensor([2.5e-3], dtype=torch.float32, device=device)
+    for recipe, seeds_d, scales_d in (
+        ("nrv2_g16", s2_d, sc2_d),
+        ("nrv3_g128", s3_d, sc3_d),
+    ):
+        w_none = blockscaled.pack_weight(seeds_d, scales_d, recipe=recipe)
+        assert w_none.global_scale is None
+        for gs in (gs0, gs1):
+            allocated = []
+
+            def alloc(shape, *, dtype, device):
+                buf = torch.empty(shape, dtype=dtype, device=device)
+                allocated.append(buf)
+                return buf
+
+            w = blockscaled.pack_weight(
+                seeds_d, scales_d, recipe=recipe, global_scale=gs, allocate=alloc
+            )
+            assert w.global_scale is not None
+            assert w.global_scale.shape == (1,)
+            assert w.global_scale.dtype == torch.float32
+            assert torch.equal(w.global_scale, gs.reshape(1))
+            assert any(buf.data_ptr() == w.global_scale.data_ptr() for buf in allocated)
+
+        for bad in (
+            torch.tensor(0.0, dtype=torch.float32, device=device),
+            torch.tensor(-1e-4, dtype=torch.float32, device=device),
+            torch.tensor(float("nan"), dtype=torch.float32, device=device),
+            torch.tensor(float("inf"), dtype=torch.float32, device=device),
+            torch.tensor([1e-4, 2e-4], dtype=torch.float32, device=device),
+            torch.tensor(1e-4, dtype=torch.bfloat16, device=device),
+            torch.tensor(1e-4, dtype=torch.float32, device="cpu"),
+        ):
+            with pytest.raises(ValueError):
+                blockscaled.pack_weight(
+                    seeds_d, scales_d, recipe=recipe, global_scale=bad
+                )
+        with pytest.raises(ValueError, match="multiplier"):
+            blockscaled.pack_weight(
+                seeds_d,
+                scales_d,
+                recipe=recipe,
+                global_scale=gs0,
+                global_scale_kind="reciprocal",
+            )
+
+
+@pytest.mark.parametrize(
+    "recipe,group_size,gs_val",
+    [
+        ("nrv2_g16", 16, 1.337e-4),
+        ("nrv2_g32", 32, 2.75e-4),
+        ("nrv2", 128, 1.664e-4),
+        ("nrv3_g16", 16, 1.85e-4),
+        ("nrv3_g32", 32, 9.2e-5),
+        ("nrv3_g128", 128, 2.4e-3),
+    ],
+)
+@pytest.mark.parametrize("m", [1, 8, 22, 64, 256])
+def test_prq_dense_global_scale_a16_decode_and_prefill(recipe, group_size, gs_val, m):
+    device = _device()
+    from b12x.gemm import blockscaled
+    from ._blockscaled import prepared
+
+    n, k = 512, 1024
+    if recipe.startswith("nrv2"):
+        seeds, scales, ref_f32 = _prq2_scaled_weights(n, k, group_size, gs_val)
+    else:
+        seeds, scales, ref_f32 = _prq3_scaled_weights(n, k, group_size, gs_val)
+    gs = torch.tensor(gs_val, dtype=torch.float32, device=device)
+    weight = blockscaled.pack_weight(
+        seeds.to(device), scales.to(device), recipe=recipe, global_scale=gs
+    )
+    gen = torch.Generator(device=device).manual_seed(4100 + m + group_size)
+    source = torch.randn(m, k, dtype=torch.bfloat16, device=device, generator=gen)
+    with prepared(source, weight, activation_mode="a16") as plan:
+        expected_backend = "tc_gemv" if m <= 32 else "auto"
+        assert plan.selection.config.a16_backend == expected_backend
+        actual = blockscaled.mm(source, weight, plan=plan)
+    expected = _reference_mm(source, ref_f32.to(device))
+    _assert_close(actual, expected)
+
+
+@pytest.mark.parametrize("recipe,group_size", [("nrv2_g16", 16), ("nrv3_g16", 16)])
+@pytest.mark.parametrize("m,split_k", [(8, 1), (8, 4), (64, 1), (64, 4)])
+def test_prq_dense_global_scale_split_k_and_cuda_graph(recipe, group_size, m, split_k):
+    device = _device()
+    from b12x.gemm import blockscaled
+    from ._blockscaled import prepared
+
+    n, k = 512, 1024
+    gs_val = 2.15e-4
+    if recipe.startswith("nrv2"):
+        seeds, scales, ref_f32 = _prq2_scaled_weights(n, k, group_size, gs_val)
+    else:
+        seeds, scales, ref_f32 = _prq3_scaled_weights(n, k, group_size, gs_val)
+    gs = torch.tensor(gs_val, dtype=torch.float32, device=device)
+    weight = blockscaled.pack_weight(
+        seeds.to(device), scales.to(device), recipe=recipe, global_scale=gs
+    )
+    ref_d = ref_f32.to(device)
+    gen = torch.Generator(device=device).manual_seed(5100 + m + split_k)
+    initial = torch.randn(m, k, dtype=torch.bfloat16, device=device, generator=gen)
+    source = initial.clone()
+    out = torch.empty((m, n), dtype=torch.bfloat16, device=device)
+    workspace = torch.full((32 << 20,), 0xA5, dtype=torch.uint8, device=device)
+
+    if m <= 32:
+        override = blockscaled.BlockscaledConfig(
+            mode="a16",
+            tile_m=16,
+            tile_n=16,
+            tile_k=256,
+            split_k=split_k,
+            mma_warps=1 if split_k == 4 else 4,
+            a16_backend="tc_gemv",
+        )
+    else:
+        override = blockscaled.BlockscaledConfig(
+            mode="a16",
+            tile_m=16,
+            tile_n=128,
+            tile_k=256,
+            split_k=split_k,
+        )
+
+    with prepared(
+        source,
+        weight,
+        out=out,
+        workspace=workspace,
+        activation_mode="a16",
+        override=override,
+    ) as plan:
+        blockscaled.mm(source, weight, out=out, workspace=workspace, plan=plan)
+        _assert_close(out, _reference_mm(initial, ref_d))
+
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            blockscaled.mm(source, weight, out=out, workspace=workspace, plan=plan)
+        try:
+            changed = -initial
+            source.copy_(changed)
+            workspace.fill_(0x5A)
+            out.fill_(float("nan"))
+            graph.replay()
+            _assert_close(out, _reference_mm(changed, ref_d))
+        finally:
+            graph.reset()
+
+
+def test_prq2_simt_gemv_global_scale():
+    device = _device()
+    from b12x.gemm import blockscaled
+    from ._blockscaled import prepared
+
+    n, k = 256, 512
+    gs_val = 1.75e-4
+    seeds, scales, ref_f32 = _prq2_scaled_weights(n, k, 128, gs_val)
+    gs = torch.tensor(gs_val, dtype=torch.float32, device=device)
+    weight = blockscaled.pack_weight(
+        seeds.to(device), scales.to(device), recipe="nrv2", global_scale=gs
+    )
+    gen = torch.Generator(device=device).manual_seed(6100)
+    source = torch.randn(1, k, dtype=torch.bfloat16, device=device, generator=gen)
+    override = blockscaled.BlockscaledConfig(
+        mode="a16", tile_m=1, tile_n=4, tile_k=256, split_k=1
+    )
+    with prepared(source, weight, activation_mode="a16", override=override) as plan:
+        actual = blockscaled.mm(source, weight, plan=plan)
+    _assert_close(actual, _reference_mm(source, ref_f32.to(device)))
+
+
+@pytest.mark.parametrize("m", [1, 64, 256])
+def test_prq2_w2a4_global_scale(m):
+    device = _device()
+    from b12x.gemm import blockscaled
+    from ._blockscaled import prepared
+    from .test_nrv2 import _expanded_nrv2_fp4
+
+    n, k = 512, 1024
+    gs_val = 1.5e-4
+    seeds, scales, ref_f32 = _prq2_scaled_weights(n, k, 128, gs_val)
+    gs = torch.tensor(gs_val, dtype=torch.float32, device=device)
+    weight = blockscaled.pack_weight(
+        seeds.to(device), scales.to(device), recipe="nrv2", global_scale=gs
+    )
+    payload, expanded_scales = _expanded_nrv2_fp4(seeds, scales)
+    expanded = blockscaled.pack_weight(
+        payload.to(device),
+        expanded_scales.to(device),
+        global_scale=gs,
+        recipe="nvfp4",
+    )
+    gen = torch.Generator(device=device).manual_seed(7100 + m)
+    source = torch.randn(m, k, dtype=torch.bfloat16, device=device, generator=gen)
+    act_scale = torch.tensor([16.0], dtype=torch.float32, device=device)
+    options = dict(activation_mode="quantized", activation_global_scale=act_scale)
+    with prepared(source, expanded, **options) as nvfp4_plan:
+        control = blockscaled.mm(
+            source, expanded, plan=nvfp4_plan, activation_global_scale=act_scale
+        )
+    with prepared(source, weight, **options) as plan:
+        assert plan.selection.config.mode == "quantized"
+        actual = blockscaled.mm(
+            source, weight, plan=plan, activation_global_scale=act_scale
+        )
+    _assert_close(actual, control)
+    expected = _reference_mm(source, ref_f32.to(device))
+    assert torch.isfinite(actual).all()
+    rel_l2 = (
+        actual.float() - expected.float()
+    ).norm() / expected.float().norm().clamp_min(1e-12)
+    assert rel_l2.item() < 0.12, f"W2A4 M={m} rel_l2={rel_l2.item()}"
