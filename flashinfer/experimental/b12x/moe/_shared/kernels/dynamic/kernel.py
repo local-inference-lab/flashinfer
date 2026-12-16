@@ -1546,8 +1546,11 @@ class MoEDynamicKernelBackend:
         # For sub-128 MMA tiles its smaller A inflates the suggested stage
         # count past what dynamic's doubled buffers fit, so cap to the real
         # per-stage footprint before rounding to a divisor of 32.
-        nb = 2 if self.is_gated else 1
-        n_pipe = 3 if self.is_gated else 2
+        # Storage always declares sB + sB_up, sSFB + sSFB_up, and all three
+        # pipeline arrays (even for ungated activations where sC may alias
+        # sB_up). Count both B/SFB buffers so ab_stage never overflows SMEM.
+        nb = 2
+        n_pipe = 3
         # sA smem is the 128-row atom for sub-128 tiles, so size from
         # sa_tile_shape_mk (= tile_m at tile_m>=128).
         a_bytes = (

@@ -227,6 +227,8 @@ class W4A16GemmKernel:
         skip_empty_m_blocks: bool | None = None,
         small_m_occupancy: int | None = None,
         csf_inline_scales: bool = False,
+        pdl_producer: bool = False,
+        pdl_consumer: bool = False,
     ):
         if element_dtype not in {"bf16", "fp16"}:
             raise ValueError(f"unsupported element_dtype {element_dtype!r}")
@@ -507,6 +509,8 @@ class W4A16GemmKernel:
         self.weight_layout_trellis256 = weight_layout == "trellis_t256"
         self.nrv1 = weight_layout == "nrv1"
         self.nrv2 = weight_layout == "nrv2"
+        self.pdl_producer = bool(pdl_producer)
+        self.pdl_consumer = bool(pdl_consumer)
         # Read the row-major A4 planes instead of the A16 paired-row planes.
         self.nrv2_rows = self.nrv2 and scale_format == _NRV2_ROWS_SCALE_FORMAT
         # Match Ganesh's NRV2 consumer; older toolchains retain byte expansion.
@@ -913,6 +917,11 @@ class W4A16GemmKernel:
             self.schedule_route_block_factor,
             self.lut_e4m3_smem,
             self.trellis_direct_lut,
+            *(
+                (("pdl", self.pdl_producer, self.pdl_consumer),)
+                if (self.pdl_producer or self.pdl_consumer)
+                else ()
+            ),
             self.small_m_splitk,
             self.skip_empty_m_blocks,
         ) + (("prefill_whole_tiles",) if self.prefill_whole_tiles else ())
@@ -2431,6 +2440,9 @@ class W4A16GemmKernel:
             dynamic_pair_override,
             True,
         )
+
+        if cutlass.const_expr(self.pdl_producer):
+            cute.arch.griddepcontrol_launch_dependents()
 
         self._finish_tile(
             acc,
@@ -5993,35 +6005,21 @@ class W4A16GemmKernel:
         return q0, q1, q2, q3
 
     @cute.jit
-    def _stage_k_tile_async(
+    def _stage_a_tile_async(
         self,
         a_bf16_flat: cute.Tensor,
         a_alt_bf16_flat: cute.Tensor,
-        b_i32_flat: cute.Tensor,
-        scales_i32_flat: cute.Tensor,
         smem_base: Int32,
-        tid: Int32,
         pipe: Int32,
         tile_idx: Int32,
         block_valid_rows: Int32,
         a_gl_stride: Int32,
-        b_gl_stride: Int32,
-        s_gl_stride: Int32,
-        scales_expert_off: Int32,
-        b_gl_rd_base: Int32,
         a_gl_rd_row: Int32,
         a_gl_rd_col0: Int32,
         a_sh_wr: Int32,
         a_rows_per_iter: Int32,
         output_n_tile: Int32,
-        expert_idx: Int32,
-        dynamic_pair_override: cutlass.Constexpr[int],
-        range_start: Int32,
-        range_end: Int32,
-        midblock_only_seeds: cutlass.Constexpr[bool] = False,
     ):
-        # range_start/range_end: the absolute K tiles [start, end) of this CTA's
-        # current mn-tile (used by the NRV2 row-major staging only).
         for i in cutlass.range_constexpr(self.a_sh_wr_iters):
             row = a_rows_per_iter * Int32(i) + a_gl_rd_row
             route_index = Int32(0)
@@ -6044,11 +6042,6 @@ class W4A16GemmKernel:
             )
             a_src = get_ptr_as_int64(a_bf16_flat, a_int4 * Int64(8))
             if cutlass.const_expr(self.dual_a):
-                # Projection-major FC1 validates that each CTA N tile is wholly
-                # gate or wholly up.  Select the matching pre-rotated A operand
-                # with the same logical projection boundary used by B staging.
-                # The selected source still lands in the one existing A SMEM
-                # stage, so this adds neither shared memory nor MMA work.
                 if output_n_tile >= Int32(self.n_tiles // 2):
                     a_src = get_ptr_as_int64(a_alt_bf16_flat, a_int4 * Int32(8))
             if cutlass.const_expr(self.has_k_tile_tail):
@@ -6099,6 +6092,54 @@ class W4A16GemmKernel:
                             a_src,
                             (row < block_valid_rows).to(Int32),
                         )
+
+    @cute.jit
+    def _stage_k_tile_async(
+        self,
+        a_bf16_flat: cute.Tensor,
+        a_alt_bf16_flat: cute.Tensor,
+        b_i32_flat: cute.Tensor,
+        scales_i32_flat: cute.Tensor,
+        smem_base: Int32,
+        tid: Int32,
+        pipe: Int32,
+        tile_idx: Int32,
+        block_valid_rows: Int32,
+        a_gl_stride: Int32,
+        b_gl_stride: Int32,
+        s_gl_stride: Int32,
+        scales_expert_off: Int32,
+        b_gl_rd_base: Int32,
+        a_gl_rd_row: Int32,
+        a_gl_rd_col0: Int32,
+        a_sh_wr: Int32,
+        a_rows_per_iter: Int32,
+        output_n_tile: Int32,
+        expert_idx: Int32,
+        dynamic_pair_override: cutlass.Constexpr[int],
+        range_start: Int32,
+        range_end: Int32,
+        midblock_only_seeds: cutlass.Constexpr[bool] = False,
+        stage_a: cutlass.Constexpr[bool] = True,
+        commit: cutlass.Constexpr[bool] = True,
+    ):
+        # range_start/range_end: the absolute K tiles [start, end) of this CTA's
+        # current mn-tile (used by the NRV2 row-major staging only).
+        if cutlass.const_expr(stage_a):
+            self._stage_a_tile_async(
+                a_bf16_flat,
+                a_alt_bf16_flat,
+                smem_base,
+                pipe,
+                tile_idx,
+                block_valid_rows,
+                a_gl_stride,
+                a_gl_rd_row,
+                a_gl_rd_col0,
+                a_sh_wr,
+                a_rows_per_iter,
+                output_n_tile,
+            )
 
         if cutlass.const_expr(self.nrv2_rows):
             self._stage_nrv2_rows(
@@ -6527,7 +6568,7 @@ class W4A16GemmKernel:
                         s_dst,
                         get_ptr_as_int64(scales_i32_flat, s_src_int4 * Int32(4)),
                     )
-        if cutlass.const_expr(not self.preload_all_tiles):
+        if cutlass.const_expr(not self.preload_all_tiles and commit):
             cute.arch.cp_async_commit_group()
 
     @cute.jit
@@ -6748,37 +6789,88 @@ class W4A16GemmKernel:
                     expert_idx,
                     output_n_tile,
                 )
-        for pipe in cutlass.range_constexpr(
-            self.k_tiles if self.preload_all_tiles else self.stages - 1
-        ):
-            if Int32(pipe) < k_tiles:
-                self._stage_k_tile_async(
-                    a_bf16_flat,
-                    a_alt_bf16_flat,
-                    b_i32_flat,
-                    scales_i32_flat,
-                    smem_base,
-                    tid,
-                    Int32(pipe),
-                    reduce_k_tile + Int32(pipe),
-                    block_valid_rows,
-                    a_gl_stride,
-                    b_gl_stride,
-                    s_gl_stride,
-                    scales_expert_off,
-                    b_gl_rd_base,
-                    a_gl_rd_row,
-                    a_gl_rd_col0,
-                    a_sh_wr,
-                    a_rows_per_iter,
-                    output_n_tile,
-                    expert_idx,
-                    dynamic_pair_override,
-                    reduce_k_tile,
-                    reduce_k_tile + k_tiles,
-                )
-            elif cutlass.const_expr(not self.preload_all_tiles):
-                cute.arch.cp_async_commit_group()
+        if cutlass.const_expr(self.pdl_consumer):
+            preload_iters = self.k_tiles if self.preload_all_tiles else self.stages - 1
+            for pipe in cutlass.range_constexpr(preload_iters):
+                if Int32(pipe) < k_tiles:
+                    self._stage_k_tile_async(
+                        a_bf16_flat,
+                        a_alt_bf16_flat,
+                        b_i32_flat,
+                        scales_i32_flat,
+                        smem_base,
+                        tid,
+                        Int32(pipe),
+                        reduce_k_tile + Int32(pipe),
+                        block_valid_rows,
+                        a_gl_stride,
+                        b_gl_stride,
+                        s_gl_stride,
+                        scales_expert_off,
+                        b_gl_rd_base,
+                        a_gl_rd_row,
+                        a_gl_rd_col0,
+                        a_sh_wr,
+                        a_rows_per_iter,
+                        output_n_tile,
+                        expert_idx,
+                        dynamic_pair_override,
+                        reduce_k_tile,
+                        reduce_k_tile + k_tiles,
+                        stage_a=False,
+                        commit=False,
+                    )
+            cute.arch.griddepcontrol_wait()
+            for pipe in cutlass.range_constexpr(preload_iters):
+                if Int32(pipe) < k_tiles:
+                    self._stage_a_tile_async(
+                        a_bf16_flat,
+                        a_alt_bf16_flat,
+                        smem_base,
+                        Int32(pipe),
+                        reduce_k_tile + Int32(pipe),
+                        block_valid_rows,
+                        a_gl_stride,
+                        a_gl_rd_row,
+                        a_gl_rd_col0,
+                        a_sh_wr,
+                        a_rows_per_iter,
+                        output_n_tile,
+                    )
+                if cutlass.const_expr(not self.preload_all_tiles):
+                    cute.arch.cp_async_commit_group()
+        else:
+            for pipe in cutlass.range_constexpr(
+                self.k_tiles if self.preload_all_tiles else self.stages - 1
+            ):
+                if Int32(pipe) < k_tiles:
+                    self._stage_k_tile_async(
+                        a_bf16_flat,
+                        a_alt_bf16_flat,
+                        b_i32_flat,
+                        scales_i32_flat,
+                        smem_base,
+                        tid,
+                        Int32(pipe),
+                        reduce_k_tile + Int32(pipe),
+                        block_valid_rows,
+                        a_gl_stride,
+                        b_gl_stride,
+                        s_gl_stride,
+                        scales_expert_off,
+                        b_gl_rd_base,
+                        a_gl_rd_row,
+                        a_gl_rd_col0,
+                        a_sh_wr,
+                        a_rows_per_iter,
+                        output_n_tile,
+                        expert_idx,
+                        dynamic_pair_override,
+                        reduce_k_tile,
+                        reduce_k_tile + k_tiles,
+                    )
+                elif cutlass.const_expr(not self.preload_all_tiles):
+                    cute.arch.cp_async_commit_group()
         if cutlass.const_expr(self.preload_all_tiles):
             cute.arch.cp_async_commit_group()
         cute.arch.cp_async_wait_group(0 if self.preload_all_tiles else self.stages - 2)

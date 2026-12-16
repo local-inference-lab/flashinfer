@@ -965,13 +965,20 @@ def nvfp4_a16_tc_gemv_eligible(query, device):
     )
 
 
-def nvfp4_a16_tc_gemv_splits(query, n_per_cta: int = 16):
+def nvfp4_a16_tc_gemv_splits(query, n_per_cta: int = 16, device=None):
     from ._nvfp4_tc_gemv import nvfp4_tc_gemv_workspace_bytes
 
     n_per_cta = int(n_per_cta)
     n_blocks = (query.out_features + n_per_cta - 1) // n_per_cta
     chunks = query.padded_in_features // 64
     activation_bytes = _tc_gemv_activation_staging_bytes(query)
+    sm121_dsmem_lm = (
+        device is not None
+        and device.compute_capability == (12, 1)
+        and n_per_cta == 16
+        and query.num_tokens <= 16
+        and query.out_features >= 32768
+    )
     cands = []
     if n_blocks >= 48 or chunks <= 2:
         cands.append(1)
@@ -988,6 +995,7 @@ def nvfp4_a16_tc_gemv_splits(query, n_per_cta: int = 16):
             64 <= n_blocks * sk <= 512
             or (sk == 2 and n_blocks <= 384)
             or (sk == 7 and query.num_tokens >= 17 and n_blocks <= 224)
+            or (sm121_dsmem_lm and sk in (2, 4))
         ):
             cands.append(sk)
     if not cands:
@@ -1550,7 +1558,7 @@ def _tuning_parameters(query, device):
             tc_n32_ok = False
             tc_splits_32 = ()
         else:
-            tc_splits_16 = nvfp4_a16_tc_gemv_splits(query, 16)
+            tc_splits_16 = nvfp4_a16_tc_gemv_splits(query, 16, device=device)
             tc_n32_ok = query.out_features >= 512
             tc_splits_32 = nvfp4_a16_tc_gemv_splits(query, 32) if tc_n32_ok else ()
         tc_n64_ok = query.out_features >= 1024
@@ -1688,7 +1696,7 @@ def _tuning_parameters(query, device):
                 elif parameters["tile_n"] == 64 and tc_n64_ok:
                     if parameters["split_k"] not in tc_splits_64:
                         return False
-                    if query.num_tokens > 32:
+                    if query.num_tokens > 16:
                         return parameters["mma_warps"] in (4, 8)
                     return parameters["mma_warps"] == 4
                 else:
@@ -1910,9 +1918,18 @@ def _tuning_parameters(query, device):
                         )
                     )
                 )
-            return (
-                parameters["mode"] == "a16" and parameters["a16_backend"] == "tc_gemv"
-            )
+            if parameters["mode"] != "a16":
+                return False
+            if parameters["a16_backend"] == "tc_gemv":
+                return True
+            if query.num_tokens > 16 and parameters["a16_backend"] == "auto":
+                return (
+                    parameters["tile_k"] == 256
+                    and parameters["split_k"] == 1
+                    and parameters["tile_n"] in (64, 128)
+                    and parameters["tile_m"] in (16, 32)
+                )
+            return False
         return True
 
     a16_backends = ("auto",)
@@ -2202,7 +2219,7 @@ TUNING = TuningContract(
     validate_query=_validate_query,
     validate_config=_validate_config,
     default_config=_default_config,
-    candidate_contract_version=79,
+    candidate_contract_version=83,
     knobs=(
         Knob(
             name="mode", values=("a16", "quantized"), binding=ParameterBinding.COMPILE

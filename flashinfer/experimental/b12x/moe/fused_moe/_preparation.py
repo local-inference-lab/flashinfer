@@ -890,10 +890,16 @@ def _w4a16_primary_launches(scratch, caps) -> _W4A16PrimaryLaunches:
             and int(tokens) * int(core.num_topk) * int(core.k)
             <= int(active_sms) * 4 * 8 * 256
         )
+        split_pdl_ok = bool(
+            split_packed
+            and weight_layout in ("nrv1", "nrv2")
+            and sm120_consumer_pdl_enabled(core.device, default=True)
+        )
         packed = compile_w4a16_fused_moe(
             **compiler_args,
             split_projections=split_packed,
             split_fused_sum=split_fused_sum_ok,
+            use_pdl=split_pdl_ok,
             zero_fc2_output=False,
             max_m_blocks=packed_blocks,
             prefill_fused_sum_fp32=core.prefill_fused_sum_fp32,

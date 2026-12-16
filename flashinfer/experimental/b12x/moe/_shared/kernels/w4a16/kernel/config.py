@@ -580,9 +580,12 @@ def _w4a16_num_regs(
         bool(uses_m_block_8),
     )
     if weight_layout in ("nrv1", "nrv2"):
-        # GB10 G128 M1/M8 kernels use 96-102 registers with this two-stage tile.
-        # Keep the existing 128-register compact-codec budget for this case.
-        if key == (256, 1, 8, 8, True) and pipeline_stages in (None, 2):
+        # GB10 G128 M1/M8 kernels use 96-102 registers with two stages, and
+        # NRV1 fits within 128 registers at three stages as well.
+        if key == (256, 1, 8, 8, True) and (
+            pipeline_stages in (None, 2)
+            or (weight_layout == "nrv1" and pipeline_stages == 3)
+        ):
             return 128
         # Small-M NRV1/NRV2 decode compiles within 128 registers/thread
         # with zero spills, supporting 3-4 resident blocks/SM on GB10.
@@ -625,6 +628,8 @@ def _w4a16_pipeline_stages(
         if type(pipeline_stages) is not int or pipeline_stages not in (2, 3, 4, 5):
             raise ValueError("W4A16 pipeline_stages must be 2, 3, 4 or 5")
         return pipeline_stages
+    if weight_layout == "nrv1" and tile_n == 128 and tile_k == 128:
+        return 3
     if weight_layout in _COMPACT_BLOCK_LAYOUTS and tile_n == 128 and tile_k == 128:
         return 2
     if (

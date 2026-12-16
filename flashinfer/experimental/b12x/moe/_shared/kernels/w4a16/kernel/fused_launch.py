@@ -131,6 +131,7 @@ def compile_w4a16_fused_moe(
     split_projections: bool = False,
     reserve_sms: int = 0,
     split_fused_sum: bool = False,
+    use_pdl: bool = False,
 ) -> W4A16FusedMoeCompileResult:
     effective_cooperative_sms(None, reserve_sms, available_sms=int(sms))
     if small_m_occupancy is None:
@@ -578,12 +579,15 @@ def compile_w4a16_fused_moe(
         csf_inline_scales=csf_inline_scales,
         split_projections=split_projections,
         split_fused_sum=split_fused_sum,
+        use_pdl=use_pdl,
     )
     compile_key = ("w4a16_fused_moe", kernel.__cache_key__)
     if split_projections:
         compile_key += ("split_projections",)
     if split_fused_sum:
         compile_key += ("split_fused_sum",)
+    if use_pdl:
+        compile_key += ("use_pdl",)
     cache_key = (device, compile_key)
     cached = _FUSED_CACHE.get(cache_key)
     if cached is None and _require_cached:

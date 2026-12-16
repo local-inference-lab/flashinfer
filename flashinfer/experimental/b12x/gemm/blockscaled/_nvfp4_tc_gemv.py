@@ -67,6 +67,7 @@ from b12x._lib.scratch_layout import SCRATCH_ALIGN_BYTES, align_up
 from b12x._lib.utils.device import (
     cuda_stream_from_int_or_current,
     current_cuda_stream,
+    get_active_sm_count,
     zero_u32_async,
 )
 from b12x._lib.utils.pointers import make_ptr
@@ -3250,13 +3251,14 @@ def compile_nvfp4_tc_gemv(
     )
     use_n128 = nvfp4_tc_gemv_n128_enabled()
     eff_n_per_cta = int(n_per_cta)
+    min_n128_ctas = 72 if get_active_sm_count(ordinal) <= 64 else 128
     if (
         allow_n128_upgrade
         and use_n128
         and eff_n_per_cta == 64
         and 17 <= int(max_rows) <= 96
         and int(n) % 128 == 0
-        and (int(n) // 128) * int(split_k) >= 128
+        and (int(n) // 128) * int(split_k) >= min_n128_ctas
     ):
         eff_n_per_cta = 128
     resolved_evict_ck128 = (
