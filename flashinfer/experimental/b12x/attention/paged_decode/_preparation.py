@@ -28,7 +28,7 @@ from ._tuning import TUNING, PagedDecodeConfig, PagedDecodeQuery, _consumer_warp
 
 _FORWARD_ID = "attention.paged_decode.forward"
 _MERGE_ID = "attention.paged_decode.merge"
-_COMPILE_VERSION = 9
+_COMPILE_VERSION = 10
 _KV_CUTE_DTYPE = {
     "bfloat16": cutlass.BFloat16,
     "float8_e4m3fn": cutlass.Uint8,
@@ -161,6 +161,7 @@ def _forward_kernel(query: PagedDecodeQuery, config: PagedDecodeConfig):
         sink_layout=query.sink_layout,
         tail_pages_per_request=query.tail_pages_per_request,
         msa_block_sparse=query.msa_block_sparse,
+        has_tree_mask=query.has_tree_mask,
     )
 
 
@@ -214,10 +215,14 @@ def compile_paged_decode(query_payload, config_payload, ordinal):
             for _, rank, dt, align in _FORWARD_OPERANDS
         ]
         q2k_arg = _fake_operand(cutlass.Int32, 3, 4) if query.msa_block_sparse else None
+        tree_mask_arg = (
+            _fake_operand(cutlass.Int32, 1, 4) if query.has_tree_mask else None
+        )
         programs["forward"] = b12x_compile(
             _forward_kernel(query, config),
             *fwd_args,
             q2k_arg,
+            tree_mask_arg,
             Float32(1.0),
             stream,
             compile_spec=KernelCompileSpec.from_key(_FORWARD_ID, _COMPILE_VERSION, key),
@@ -309,6 +314,7 @@ class Binding:
     tail_v_scales: torch.Tensor
     softmax_scale: float
     q2k_indices: torch.Tensor | None = None
+    tree_mask: torch.Tensor | None = None
 
 
 @dataclass(frozen=True)
@@ -344,6 +350,7 @@ class PreparedPagedDecode:
         tail_k_scales: torch.Tensor | None = None,
         tail_v_scales: torch.Tensor | None = None,
         q2k_indices: torch.Tensor | None = None,
+        tree_mask: torch.Tensor | None = None,
         softmax_scale: float | None = None,
     ) -> Binding:
         """Validate caller tensors against the prepared contract (no allocation,
@@ -759,6 +766,24 @@ class PreparedPagedDecode:
             raise ValueError(
                 "q2k_indices can only be supplied for MSA block-sparse plans"
             )
+        if query.has_tree_mask:
+            if tree_mask is None:
+                raise ValueError("tree-mask paged_decode requires tree_mask")
+            _validate_operand(
+                "tree_mask", tree_mask, device=self.device, rank=1, align=4
+            )
+            if tree_mask.dtype != torch.int32:
+                raise ValueError(
+                    f"tree_mask must have dtype torch.int32, got {tree_mask.dtype}"
+                )
+            if not tree_mask.is_contiguous():
+                raise ValueError("tree_mask must be contiguous")
+            if int(tree_mask.shape[0]) < total_q:
+                raise ValueError(
+                    f"tree_mask length {int(tree_mask.shape[0])} is smaller than query rows {total_q}"
+                )
+        elif tree_mask is not None:
+            raise ValueError("the plan was declared without tree_mask")
         scale = (
             float(softmax_scale)
             if softmax_scale is not None
@@ -785,6 +810,7 @@ class PreparedPagedDecode:
             tail_v_scales=tail_v_scales_bound,
             softmax_scale=scale,
             q2k_indices=q2k_indices,
+            tree_mask=tree_mask,
         )
 
     def write_kv(
@@ -976,6 +1002,11 @@ class PreparedPagedDecode:
                 if query.msa_block_sparse
                 else None
             )
+            tree_mask_arg = (
+                _kernel_operand(binding.tree_mask, cutlass.Int32, 4)
+                if query.has_tree_mask
+                else None
+            )
             run_compiled(
                 self.programs["forward"],
                 (
@@ -988,6 +1019,7 @@ class PreparedPagedDecode:
                         for name, _, dt, align in _FORWARD_OPERANDS
                     ),
                     q2k_arg,
+                    tree_mask_arg,
                     Float32(binding.softmax_scale),
                     stream,
                 ),
@@ -1037,6 +1069,7 @@ def make_plan(caps, *, invocation=None, override=None) -> Plan:
         sink_layout=str(caps.sink_layout),
         tail_pages_per_request=int(caps.tail_pages_per_request),
         msa_block_sparse=bool(caps.msa_block_sparse),
+        has_tree_mask=bool(caps.has_tree_mask),
     )
     TUNING.validate_query(query, None)
     compile_query = TUNING.encode_query(replace(query, autotune_effort="default"))

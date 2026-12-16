@@ -31,7 +31,8 @@ class Caps:
     ``has_relative_bias`` adds a per-row, per-head bias to the logit of each key
     by its distance from the row (see ``bind``).  ``sink_layout`` selects one
     attention-sink logit per head (``"head"``) or per query row and head
-    (``"row"``).
+    (``"row"``).  ``has_tree_mask`` enables per-query-row 32-bit ancestor masks
+    over the speculative query suffix ``[kv_len - q_len, kv_len)``.
     """
 
     device: torch.device | str
@@ -52,6 +53,7 @@ class Caps:
     sink_layout: str = "head"
     tail_pages_per_request: int = 0
     msa_block_sparse: bool = False
+    has_tree_mask: bool = False
 
 
 def plan(
@@ -83,6 +85,7 @@ def bind(
     tail_k_scales: torch.Tensor | None = None,
     tail_v_scales: torch.Tensor | None = None,
     q2k_indices: torch.Tensor | None = None,
+    tree_mask: torch.Tensor | None = None,
     softmax_scale: float | None = None,
 ) -> Binding:
     """Bind caller tensors to a prepared plan (capture-safe: no allocation).
@@ -125,6 +128,14 @@ def bind(
     The caller stages the committed partial page and all query K/V in the tail;
     attention reads both sources without modifying either cache.
 
+    A plan with ``Caps.has_tree_mask`` takes contiguous int32 ``tree_mask
+    [>=total_q]`` on the query device.  For request ``b`` with ``q_start =
+    cu_seqlens_q[b]``, ``q_len = cu_seqlens_q[b + 1] - q_start``, and
+    ``prefix_len = cache_seqlens[b] - q_len``, query row ``q_idx = q_start +
+    q_local`` attends to prefix positions ``< prefix_len`` normally (subject to
+    ``window_left``) and to suffix positions ``prefix_len + c`` (``0 <= c <
+    q_len``) iff ``((tree_mask[q_idx] >> c) & 1) != 0``.
+
     All tensors must be on the plan's device with unit inner strides.  Q and
     cache addresses and outer strides must be 16-byte aligned (NVFP4 scale
     tensors require 4-byte alignment for ``Dqk=192`` and 8-byte alignment for
@@ -156,6 +167,7 @@ def bind(
         tail_k_scales=tail_k_scales,
         tail_v_scales=tail_v_scales,
         q2k_indices=q2k_indices,
+        tree_mask=tree_mask,
         softmax_scale=softmax_scale,
     )
 
@@ -227,6 +239,7 @@ def supports(
     sink_layout: str = "head",
     tail_pages_per_request: int = 0,
     msa_block_sparse: bool = False,
+    has_tree_mask: bool = False,
 ) -> bool:
     """Whether a layer family's geometry is within this op's contract."""
     try:
@@ -249,6 +262,7 @@ def supports(
                 sink_layout=str(sink_layout),
                 tail_pages_per_request=int(tail_pages_per_request),
                 msa_block_sparse=bool(msa_block_sparse),
+                has_tree_mask=bool(has_tree_mask),
             )
         )
     except (TypeError, ValueError):

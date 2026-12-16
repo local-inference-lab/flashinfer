@@ -112,6 +112,9 @@ def _mask_subtile(
     use_window: cutlass.Constexpr,
     row_sel: cute.Tensor | None = None,
     use_row_sel: cutlass.Constexpr = False,
+    row_tree_mask: cute.Tensor | None = None,
+    context_len: Int32 = Int32(0),
+    use_tree_mask: cutlass.Constexpr = False,
 ):
     for reg_id in cutlass.range_constexpr(8):
         row_slot = (reg_id % 4) // 2
@@ -123,6 +126,14 @@ def _mask_subtile(
             valid = valid and key_abs >= window_lo[row_slot]
         if const_expr(use_row_sel):
             valid = valid and (row_sel[row_slot] != Int32(0))
+        if const_expr(use_tree_mask):
+            in_suffix = key_abs >= context_len
+            rel = cutlass.select_(in_suffix, key_abs - context_len, Int32(0))
+            rel_safe = cutlass.select_(rel < Int32(32), rel, Int32(0))
+            tree_bit_ok = (rel < Int32(32)) and (
+                ((row_tree_mask[row_slot] >> Uint32(rel_safe)) & Uint32(1)) != Uint32(0)
+            )
+            valid = valid and ((not in_suffix) or tree_bit_ok)
         if not valid:
             frag_S[0, 0, reg_id] = Float32(-Float32.inf)
 
@@ -527,6 +538,7 @@ class PagedDecodeKernel:
         sink_layout: str = "head",
         tail_pages_per_request: int = 0,
         msa_block_sparse: bool = False,
+        has_tree_mask: bool = False,
     ):
         if kv_format is None:
             kv_format = "float8_e4m3fn" if kv_fp8 else "bfloat16"
@@ -564,7 +576,14 @@ class PagedDecodeKernel:
         self.kv_fp8 = kv_format == "float8_e4m3fn"
         self.kv_nvfp4 = is_nvfp4_kv_format(kv_format)
         self.msa_block_sparse = bool(msa_block_sparse)
+        self.has_tree_mask = bool(has_tree_mask)
+        if self.has_tree_mask and not self.causal:
+            raise ValueError("PagedDecodeKernel has_tree_mask requires causal=True")
         if self.msa_block_sparse:
+            if self.has_tree_mask:
+                raise ValueError(
+                    "PagedDecodeKernel msa_block_sparse does not support tree_mask"
+                )
             if self.kv_format != "nvfp4_4o6k":
                 raise ValueError(
                     "PagedDecodeKernel msa_block_sparse requires kv_format='nvfp4_4o6k'"
@@ -728,6 +747,7 @@ class PagedDecodeKernel:
         mTailKScales: cute.Tensor,
         mTailVScales: cute.Tensor,
         mQ2KIndices: Optional[cute.Tensor],
+        mTreeMask: Optional[cute.Tensor],
         sm_scale: Float32,
         stream: cuda.CUstream,
     ):
@@ -825,6 +845,7 @@ class PagedDecodeKernel:
             mTailKScales,
             mTailVScales,
             mQ2KIndices,
+            mTreeMask,
             tail_atom_K,
             tail_atom_V,
             tail_k_tiles_per_entry,
@@ -858,6 +879,7 @@ class PagedDecodeKernel:
         mTailKScales: cute.Tensor,
         mTailVScales: cute.Tensor,
         mQ2KIndices: Optional[cute.Tensor],
+        mTreeMask: Optional[cute.Tensor],
         tail_atom_K: Optional[cute.CopyAtom],
         tail_atom_V: Optional[cute.CopyAtom],
         tail_k_tiles_per_entry: Int32,
@@ -1368,6 +1390,9 @@ class PagedDecodeKernel:
             window_lo = cute.make_rmem_tensor(
                 cute.make_layout((2,), stride=(1,)), Int32
             )
+            row_tree_mask = cute.make_rmem_tensor(
+                cute.make_layout((2,), stride=(1,)), Uint32
+            )
             for row_slot in cutlass.range_constexpr(2):
                 packed_row = warp_row_base + lane_group + 8 * row_slot
                 valid_row = packed_row < packed_rows
@@ -1376,14 +1401,20 @@ class PagedDecodeKernel:
                 q_token[row_slot] = token_local
                 q_head[row_slot] = head_base + (packed_row - token_local * sub_group)
                 # Last visible key: the row itself (causal) or the sequence end
-                # (non-causal); a window bounds keys on the left only.
+                # (non-causal or tree-masked, where the bitmask selects suffix
+                # keys); a window bounds keys on the left only.
                 row_hi = context_len + token_local
-                if const_expr(not self.causal):
+                if const_expr(not self.causal or self.has_tree_mask):
                     row_hi = seq_len - Int32(1)
                 causal_hi[row_slot] = cutlass.select_(valid_row, row_hi, Int32(-1))
                 window_lo[row_slot] = (
                     context_len + token_local - Int32(self.window_left)
                 )
+                if const_expr(self.has_tree_mask):
+                    mask_val = Uint32(0)
+                    if valid_row:
+                        mask_val = Uint32(mTreeMask[q_start + token_local])
+                    row_tree_mask[row_slot] = mask_val
 
             # Window lower bound shared by this warp's PV fragment: rows are
             # packed in token order, so the earliest row gives the smallest
@@ -1488,8 +1519,12 @@ class PagedDecodeKernel:
             )
             # A tile needs no per-element mask when every valid row sees all
             # of it: row 0 bounds the causal limit, the last row the window.
+            # With tree masks, any tile touching [context_len, seq_len) must
+            # take the masked path so per-row ancestor bits apply.
             causal_hi_min = context_len
-            if const_expr(not self.causal):
+            if const_expr(self.has_tree_mask):
+                causal_hi_min = context_len - Int32(1)
+            elif const_expr(not self.causal):
                 causal_hi_min = seq_len - Int32(1)
             window_lo_max = context_len + qo_len - Int32(1) - Int32(self.window_left)
             row_sel = cute.make_rmem_tensor(cute.make_layout((2,), stride=(1,)), Int32)
@@ -1665,6 +1700,9 @@ class PagedDecodeKernel:
                                     self.window_left >= 0,
                                     row_sel,
                                     self.msa_block_sparse,
+                                    row_tree_mask,
+                                    context_len,
+                                    self.has_tree_mask,
                                 )
                             _update_mdo_states_fp32_pack_p_fast(
                                 frag_S,
@@ -1882,6 +1920,9 @@ class PagedDecodeKernel:
                                         causal_hi,
                                         window_lo,
                                         self.window_left >= 0,
+                                        row_tree_mask=row_tree_mask,
+                                        context_len=context_len,
+                                        use_tree_mask=self.has_tree_mask,
                                     )
                                 _update_mdo_states_fp32_pack_p_fast(
                                     frag_S,

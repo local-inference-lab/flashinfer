@@ -65,6 +65,7 @@ class PagedDecodeQuery:
     sink_layout: str = "head"
     tail_pages_per_request: int = 0
     msa_block_sparse: bool = False
+    has_tree_mask: bool = False
     autotune_effort: str = field(default_factory=capture_autotune_effort)
 
     @property
@@ -147,7 +148,11 @@ def validate_query(query: PagedDecodeQuery) -> None:
             raise ValueError(
                 "NVFP4 decode uses block-16 scales, not FP8 descale_layout"
             )
+    if query.has_tree_mask and not query.causal:
+        raise ValueError("has_tree_mask requires causal=True")
     if query.msa_block_sparse:
+        if query.has_tree_mask:
+            raise ValueError("msa_block_sparse does not support tree_mask")
         if query.kv_dtype != "nvfp4_4o6k":
             raise ValueError(
                 "paged_decode msa_block_sparse currently supports kv_dtype='nvfp4_4o6k' only"
@@ -378,7 +383,7 @@ def _materialize(query, device, choice):
 
 TUNING = TuningContract(
     component_id="attention.paged_decode",
-    query_schema_version=29,
+    query_schema_version=30,
     config_schema_version=22,
     query_fields=frozenset(field.name for field in fields(PagedDecodeQuery)),
     config_fields=frozenset(field.name for field in fields(PagedDecodeConfig)),
