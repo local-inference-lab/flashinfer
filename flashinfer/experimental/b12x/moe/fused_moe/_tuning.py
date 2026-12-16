@@ -2761,6 +2761,36 @@ def _tuning_parameters(query, device):
                     return False
         return True
 
+    from b12x.moe._shared.kernels.w4a8_compact_micro import (
+        compact_micro_fc1_min_blocks,
+    )
+
+    def compact_small_sm_grid_exact(p):
+        if (
+            p["backend"] != "micro"
+            or not compact_micro
+            or device.sm_count > 64
+            or launch_query.num_tokens > 8
+        ):
+            return True
+        mac = p["max_active_clusters"]
+        if mac is None:
+            return (
+                default_cfg_for_w4a8 is not None
+                and default_cfg_for_w4a8.backend == "micro"
+                and default_cfg_for_w4a8.max_active_clusters is None
+            )
+        min_blocks = compact_micro_fc1_min_blocks(
+            launch_query.num_tokens,
+            launch_query.top_k,
+            p["micro_fc1_tile_n"],
+            p["micro_fc1_pipeline_stages"],
+            k=launch_query.hidden_size,
+            fc1_split_k=True,
+            sm_count=device.sm_count,
+        )
+        return (mac * min_blocks) % device.sm_count == 0
+
     return ParameterSpace.create(
         space.knobs,
         values=extra_values,
@@ -2782,6 +2812,7 @@ def _tuning_parameters(query, device):
         efficiency_predicates=(
             compact_packed_search,
             compact_w4a8_search,
+            compact_small_sm_grid_exact,
             # Caps below a quarter of the ladder's top rung never win a race.
             lambda p: (
                 p["max_active_clusters"] is None
@@ -3070,7 +3101,7 @@ TUNING = TuningContract(
     validate_query=_validate_query,
     validate_config=validate_moe_decode_config,
     default_config=_default_config,
-    candidate_contract_version=90,
+    candidate_contract_version=91,
     knobs=(
         Knob(
             name="backend",

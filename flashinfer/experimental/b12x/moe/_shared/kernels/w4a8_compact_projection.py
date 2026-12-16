@@ -269,51 +269,9 @@ def _stage_compact_input_k128(
             st_shared_u8(sfa_base + tid // Int32(8), cutlass.Uint8(scale_byte))
 
 
-@dsl_user_op
-def _mma_fp4_weights_fp8_activation(
-    a0: Uint32,
-    a1: Uint32,
-    a2: Uint32,
-    a3: Uint32,
-    b0: Uint32,
-    b1: Uint32,
-    sfa: Uint32,
-    sfb: Uint32,
-    block: int,
-    *,
-    loc=None,
-    ip=None,
-):
-    result = llvm.inline_asm(
-        llvm.StructType.get_literal([T.f32(), T.f32(), T.f32(), T.f32()]),
-        [
-            Uint32(value).ir_value(loc=loc, ip=ip)
-            for value in (a0, a1, a2, a3, b0, b1, sfa, sfb)
-        ],
-        f"""
-        {{
-            .reg .f32 zero;
-            mov.f32 zero, 0f00000000;
-            mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e2m1.e4m3.f32.ue8m0
-            {{$0, $1, $2, $3}},
-            {{$4, $5, $6, $7}},
-            {{$8, $9}},
-            {{zero, zero, zero, zero}},
-            {{$10}}, {{{int(block)}, 0}},
-            {{$11}}, {{{int(block)}, 0}};
-        }}
-        """,
-        "=f,=f,=f,=f,r,r,r,r,r,r,r,r",
-        has_side_effects=False,
-        is_align_stack=False,
-        asm_dialect=llvm.AsmDialect.AD_ATT,
-        loc=loc,
-        ip=ip,
-    )
-    return tuple(
-        cutlass.Float32(llvm.extractvalue(T.f32(), result, [i], loc=loc, ip=ip))
-        for i in range(4)
-    )
+def compact_fc1_min_blocks_per_mp(*, coalesced: bool, tile_n: int, stages: int) -> int:
+    """Return FC1 launch min_blocks_per_mp for the resolved compact kernel."""
+    return 4 if (int(tile_n) == 64 or (bool(coalesced) and int(stages) == 1)) else 2
 
 
 class W4A8CompactMicroProjectionKernel:
@@ -367,6 +325,9 @@ class W4A8CompactMicroProjectionKernel:
         self.csf_inline = bool(csf_inline)
         self.n64_tail = self.n % 128 == 64
         self.tile_n = tile_n
+        self.min_blocks_per_mp = compact_fc1_min_blocks_per_mp(
+            coalesced=False, tile_n=self.tile_n, stages=self.stages
+        )
         self.num_warps = self.tile_n // 32
         self.threads_per_cta = self.num_warps * 32
         self.n_fragments = self.tile_n // (self.num_warps * 16)
@@ -408,7 +369,9 @@ class W4A8CompactMicroProjectionKernel:
         )
         grid = num_pairs * Int32(2 * self.n_tiles)
         if max_active_clusters > Int32(0):
-            grid = cutlass.min(grid, max_active_clusters * Int32(2))
+            grid = cutlass.min(
+                grid, max_active_clusters * Int32(self.min_blocks_per_mp)
+            )
         self.kernel(
             a_source,
             scale_rows,
@@ -422,7 +385,7 @@ class W4A8CompactMicroProjectionKernel:
         ).launch(
             grid=(grid, 1, 1),
             block=[self.threads_per_cta, 1, 1],
-            min_blocks_per_mp=2,
+            min_blocks_per_mp=self.min_blocks_per_mp,
             stream=stream,
         )
 
@@ -943,7 +906,11 @@ class W4A8CompactMicroProjectionKernel:
                         w1, w3 = e2m1x8_to_qmma_e2m1x8(b_words[nt * 2 + 1])
                     sfb = b_scale_words[nt]
                     fragment = acc[nt]
-                    x0, x1, x2, x3 = _mma_fp4_weights_fp8_activation(
+                    d0, d1, d2, d3 = mxfp8_mma_m16n8k32_f32_e2m1_e4m3(
+                        fragment[0],
+                        fragment[1],
+                        fragment[2],
+                        fragment[3],
                         w0,
                         w1,
                         w2,
@@ -952,12 +919,13 @@ class W4A8CompactMicroProjectionKernel:
                         a2,
                         sfb,
                         asc,
-                        block=kb,
+                        bid_a=kb,
+                        bid_b=kb,
                     )
-                    fragment[0] = fragment[0] + x0
-                    fragment[1] = fragment[1] + x1
-                    fragment[2] = fragment[2] + x2
-                    fragment[3] = fragment[3] + x3
+                    fragment[0] = d0
+                    fragment[1] = d1
+                    fragment[2] = d2
+                    fragment[3] = d3
             if cutlass.const_expr(self.max_copy_groups == 2 or self.stages == 1):
                 cute.arch.sync_threads()
             if cutlass.const_expr(self.stages == 1):
@@ -1483,6 +1451,8 @@ class W4A8CompactCoalescedFC1Kernel:
         split_k_target_tasks: int = 0,
         split_k_max_base_tasks: int = 0,
         weight_pack: str = W4A8_DEFAULT_WEIGHT_PACK,
+        split_k_wave_tail: bool = False,
+        sm_count: int = 0,
     ):
         if k <= 0 or n < 64 or k % 128 or n % 64:
             raise ValueError(
@@ -1507,6 +1477,7 @@ class W4A8CompactCoalescedFC1Kernel:
             or max_split_base_tasks < 0
             or split_k_target_tasks < 0
             or split_k_max_base_tasks < 0
+            or sm_count < 0
         ):
             raise ValueError("split-K parameters must be non-negative")
         self.weight_pack = normalize_w4a8_weight_pack(weight_pack)
@@ -1528,7 +1499,9 @@ class W4A8CompactCoalescedFC1Kernel:
         self.n_tiles = (self.n + self.tile_n - 1) // self.tile_n
         self.n_padded = ((self.n + 127) // 128) * 128
         self.n_fragments = self.tile_n // (self.num_warps * 16)
-        self.min_blocks_per_mp = 4 if (self.tile_n == 64 or self.stages == 1) else 2
+        self.min_blocks_per_mp = compact_fc1_min_blocks_per_mp(
+            coalesced=True, tile_n=self.tile_n, stages=self.stages
+        )
 
         self.max_group_rows = max(1, min(int(max_group_rows), 8))
         self.max_split_slots = int(max_split_slots)
@@ -1572,11 +1545,34 @@ class W4A8CompactCoalescedFC1Kernel:
                 if split_k_max_base_tasks > 0
                 else default_max_base
             )
+            self.split_k_wave_tail = bool(split_k_wave_tail) and (
+                2 in self.valid_splits
+            )
+            self.split_k_undergrid_max_base_tasks = (
+                min(self.split_k_max_base_tasks, default_max_base)
+                if self.split_k_wave_tail
+                else self.split_k_max_base_tasks
+            )
+            self.sm_count = (
+                int(sm_count)
+                if int(sm_count) > 0
+                else max(1, self.split_k_target_tasks // self.min_blocks_per_mp)
+            )
             self.max_split_grid = min(self.max_split_slots, self.split_k_target_tasks)
         else:
             self.split_k_target_tasks = 0
             self.split_k_max_base_tasks = 0
+            self.split_k_undergrid_max_base_tasks = 0
+            self.split_k_wave_tail = False
+            self.sm_count = 0
             self.max_split_grid = 0
+
+        # For 2-stage double-buffered copies (max_copy_groups == 2), keep weight
+        # payloads in a 2-stage thread-private ring while staging CTA-shared
+        # inputs and scales in a 3-stage ring so each K128 slice needs only one
+        # CTA sync_threads().
+        self.split_depth_ring = bool(self.stages == 2 and self.max_copy_groups == 2)
+        self.shared_stages = 3 if self.split_depth_ring else self.stages
 
         # Shared input ring (shared across gate and up groups):
         # 8 rows * 128B E4M3 payload + 128B (8 * 4B UE8M0 scales + pad) = 1152B/stage.
@@ -1584,14 +1580,21 @@ class W4A8CompactCoalescedFC1Kernel:
         self.input_sfa_offset = self.input_a_bytes
         self.input_stage_bytes = self.input_a_bytes + 128
         self.input_ring_bytes = (
-            (self.stages * self.input_stage_bytes + 255) // 256
+            (self.shared_stages * self.input_stage_bytes + 255) // 256
         ) * 256
 
         # Weight ring per projection group (up = group 0, gate = group 1).
         self.b_payload_bytes = self.tile_n * self.tile_k // 2
         self.sfb_bytes = COMPACT_1BIT_SLOT_BYTES if self.csf_inline else self.tile_n * 4
         self.weight_stage_bytes = self.b_payload_bytes + self.sfb_bytes
-        self.csf_bounds_offset = self.stages * self.weight_stage_bytes
+        if self.split_depth_ring:
+            self.sfb_ring_offset = 2 * self.b_payload_bytes
+            self.csf_bounds_offset = (
+                self.sfb_ring_offset + self.shared_stages * self.sfb_bytes
+            )
+        else:
+            self.sfb_ring_offset = 0
+            self.csf_bounds_offset = self.stages * self.weight_stage_bytes
         self.csf_bounds_bytes = (
             (((self.k // 128) * 8 + 8 + 255) // 256) * 256 if self.csf_inline else 0
         )
@@ -1608,7 +1611,7 @@ class W4A8CompactCoalescedFC1Kernel:
         if cutlass.const_expr(self.split_k_enabled):
             if (
                 base_tasks > Int32(0)
-                and base_tasks <= Int32(self.split_k_max_base_tasks)
+                and base_tasks <= Int32(self.split_k_undergrid_max_base_tasks)
                 and base_tasks < gdimx
             ):
                 task_cap = cutlass.min(
@@ -1619,6 +1622,20 @@ class W4A8CompactCoalescedFC1Kernel:
                     cand = self.valid_splits[s]
                     if split_k == Int32(1) and base_tasks * Int32(cand) <= task_cap:
                         split_k = Int32(cand)
+            if cutlass.const_expr(self.split_k_wave_tail):
+                if (
+                    split_k == Int32(1)
+                    and base_tasks > Int32(0)
+                    and base_tasks <= Int32(self.split_k_max_base_tasks)
+                    and base_tasks * Int32(2) <= Int32(self.max_split_slots)
+                ):
+                    if base_tasks < Int32(self.sm_count):
+                        if base_tasks * Int32(2) <= gdimx:
+                            split_k = Int32(2)
+                    elif base_tasks >= gdimx and base_tasks < gdimx * Int32(4):
+                        rem = base_tasks % gdimx
+                        if rem > Int32(0) and rem <= (gdimx >> Int32(1)):
+                            split_k = Int32(2)
         return split_k
 
     @cute.jit
@@ -1695,21 +1712,22 @@ class W4A8CompactCoalescedFC1Kernel:
         local_tid: Int32,
         l2_policy,
     ):
-        for i in cutlass.range_constexpr(4 * self.tile_n // self.threads_per_group):
-            idx = local_tid + Int32(i * self.threads_per_group)
-            if idx < Int32(512):
-                lane = idx & Int32(31)
-                kc = idx >> Int32(5)
-                chunk = kc % Int32(4)
-                kb = kc // Int32(4)
+        # Each thread stages only the exact 16-byte weight vectors it consumes
+        # in the MMA loop (warp owns n32 chunks, lane owns lane).
+        local_warp = local_tid >> Int32(5)
+        lane = local_tid & Int32(31)
+        for kb in cutlass.range_constexpr(4):
+            for sub in cutlass.range_constexpr(self.tile_n // 64):
+                chunk = local_warp * Int32(self.tile_n // 64) + Int32(sub)
+                dst_chunk = Int32(kb * (self.tile_n // 32)) + chunk
                 src_word = (
                     tile_word_base
-                    + Int64(kb * Int32(8 * 32 * 4))
+                    + Int64(kb * (8 * 32 * 4))
                     + Int64((packed_half * Int32(4) + chunk) * Int32(32 * 4))
                     + Int64(lane * Int32(4))
                 )
                 cp_async4_shared_global_l2hint(
-                    dst_base + (idx << Int32(4)),
+                    dst_base + ((dst_chunk * Int32(32) + lane) << Int32(4)),
                     get_ptr_as_int64(weights, src_word),
                     l2_policy,
                 )
@@ -1749,23 +1767,24 @@ class W4A8CompactCoalescedFC1Kernel:
         n_rows = Int32(128)
         if physical_tile == Int32(self.n // 128):
             n_rows = Int32(64)
-        for i in cutlass.range_constexpr(4 * self.tile_n // self.threads_per_group):
-            idx = local_tid + Int32(i * self.threads_per_group)
-            if idx < Int32(4 * (self.tile_n // 32) * 32):
-                lane = idx & Int32(31)
-                tmp = idx >> Int32(5)
-                n32 = tmp % Int32(self.tile_n // 32)
-                kb = tmp // Int32(self.tile_n // 32)
+        # Each thread stages only the exact 16-byte weight vectors it consumes
+        # in the MMA loop (local_warp owns its n32 chunks, lane owns lane).
+        local_warp = local_tid >> Int32(5)
+        lane = local_tid & Int32(31)
+        for kb in cutlass.range_constexpr(4):
+            for sub in cutlass.range_constexpr(self.tile_n // 64):
+                n32 = local_warp * Int32(self.tile_n // 64) + Int32(sub)
+                dst_chunk = Int32(kb * (self.tile_n // 32)) + n32
                 copy_words = Int32(1)
                 if cutlass.const_expr(self.tile_n == 128):
                     copy_words = (n32 < n_rows // Int32(32)).to(Int32)
-                dst_addr = dst_base + (idx << Int32(4))
+                dst_addr = dst_base + ((dst_chunk * Int32(32) + lane) << Int32(4))
                 if copy_words != Int32(0):
                     source_word = (
                         Int64(expert_idx) * Int64(self.n * (self.k // 32) * 8)
                         + Int64(projection) * Int64(self.n * (self.k // 32) * 4)
                         + Int64(physical_tile) * Int64(128 * (self.k // 32) * 4)
-                        + Int64(k128_slice * Int32(4) + kb)
+                        + Int64(k128_slice * Int32(4) + Int32(kb))
                         * Int64(n_rows // Int32(32))
                         * Int64(128)
                         + Int64(
@@ -1898,12 +1917,26 @@ class W4A8CompactCoalescedFC1Kernel:
         l2_policy,
         csf_bounds_smem=None,
         prefetch_bounds: cutlass.Constexpr = False,
+        shared_stage: Int32 | None = None,
     ):
-        stage_idx = Int32(0)
-        if cutlass.const_expr(self.stages == 2):
-            stage_idx = k128_slice & Int32(1)
-        input_stage = input_ring_base + stage_idx * Int32(self.input_stage_bytes)
-        weight_stage = weight_ring_base + stage_idx * Int32(self.weight_stage_bytes)
+        if cutlass.const_expr(self.split_depth_ring):
+            b_stage = k128_slice & Int32(1)
+            sh_stage = shared_stage
+            input_stage = input_ring_base + sh_stage * Int32(self.input_stage_bytes)
+            b_base = weight_ring_base + b_stage * Int32(self.b_payload_bytes)
+            sfb_base = (
+                weight_ring_base
+                + Int32(self.sfb_ring_offset)
+                + sh_stage * Int32(self.sfb_bytes)
+            )
+        else:
+            stage_idx = Int32(0)
+            if cutlass.const_expr(self.stages == 2):
+                stage_idx = k128_slice & Int32(1)
+            input_stage = input_ring_base + stage_idx * Int32(self.input_stage_bytes)
+            weight_stage = weight_ring_base + stage_idx * Int32(self.weight_stage_bytes)
+            b_base = weight_stage
+            sfb_base = weight_stage + Int32(self.b_payload_bytes)
 
         if cutlass.const_expr(not self.fuse_input_quantization):
             if group == Int32(0):
@@ -1931,8 +1964,6 @@ class W4A8CompactCoalescedFC1Kernel:
                         get_ptr_as_int64(scale_words, sf_src),
                     )
 
-        b_base = weight_stage
-        sfb_base = weight_stage + Int32(self.b_payload_bytes)
         projection_tile = output_tile + group * Int32(self.n_tiles)
         if cutlass.const_expr(self.n64_tail):
             self._stage_n64_b_k128(
@@ -2261,8 +2292,34 @@ class W4A8CompactCoalescedFC1Kernel:
                 l2_policy,
                 csf_bounds_smem,
                 prefetch_bounds=True,
+                shared_stage=Int32(0),
             )
         cute.arch.cp_async_commit_group()
+        if cutlass.const_expr(self.split_depth_ring):
+            if k_start + Int32(1) < k_end:
+                self._stage_slice(
+                    a_source,
+                    scale_words,
+                    w13_rp,
+                    w13_sfb,
+                    coalesce_meta,
+                    input_ring_base,
+                    weight_ring_base,
+                    group,
+                    local_tid,
+                    local_warp,
+                    my_stage_tok,
+                    my_scale_tok,
+                    group_idx,
+                    group_count,
+                    expert,
+                    output_tile,
+                    k_start + Int32(1),
+                    l2_policy,
+                    csf_bounds_smem,
+                    shared_stage=Int32(1),
+                )
+            cute.arch.cp_async_commit_group()
 
         csf_bases_packed = None
         csf_r0, csf_half_offset, csf_nr = Int32(0), Int32(0), Int32(128)
@@ -2292,50 +2349,70 @@ class W4A8CompactCoalescedFC1Kernel:
         for nt in cutlass.range_constexpr(self.n_fragments):
             acc[nt].fill(0.0)
 
+        cur_shared = Int32(0)
+        nxt2_shared = Int32(2)
+        # valid_splits guarantees k_per_split >= 4 whenever K >= 512, so
+        # k_end - 4 >= k_start without keeping k_start live in the mainloop.
+        launch_slice = (
+            k_end - Int32(4) if cutlass.const_expr(self.k >= 512) else k_start
+        )
         k128_slice = k_start
         while k128_slice < k_end:
             if cutlass.const_expr(self.use_pdl):
-                if is_last_task and k128_slice == k_start:
+                if is_last_task and k128_slice == launch_slice:
                     cute.arch.griddepcontrol_launch_dependents()
-            stage_idx = Int32(0)
-            if cutlass.const_expr(self.stages == 2):
-                stage_idx = k128_slice & Int32(1)
-            input_stage = input_ring_base + stage_idx * Int32(self.input_stage_bytes)
-            weight_stage = weight_ring_base + stage_idx * Int32(self.weight_stage_bytes)
-            b_base = weight_stage
-            sfb_base = weight_stage + Int32(self.b_payload_bytes)
-
-            if cutlass.const_expr(self.max_copy_groups == 1):
-                cute.arch.cp_async_wait_group(0)
-                cute.arch.sync_threads()
-            next_slice = k128_slice + Int32(1)
-            if cutlass.const_expr(self.stages == 2):
-                if next_slice < k_end:
-                    self._stage_slice(
-                        a_source,
-                        scale_words,
-                        w13_rp,
-                        w13_sfb,
-                        coalesce_meta,
-                        input_ring_base,
-                        weight_ring_base,
-                        group,
-                        local_tid,
-                        local_warp,
-                        my_stage_tok,
-                        my_scale_tok,
-                        group_idx,
-                        group_count,
-                        expert,
-                        output_tile,
-                        next_slice,
-                        l2_policy,
-                        csf_bounds_smem,
-                    )
-                cute.arch.cp_async_commit_group()
-            if cutlass.const_expr(self.max_copy_groups == 2):
+            if cutlass.const_expr(self.split_depth_ring):
+                b_stage = k128_slice & Int32(1)
+                input_stage = input_ring_base + cur_shared * Int32(
+                    self.input_stage_bytes
+                )
+                b_base = weight_ring_base + b_stage * Int32(self.b_payload_bytes)
+                sfb_base = (
+                    weight_ring_base
+                    + Int32(self.sfb_ring_offset)
+                    + cur_shared * Int32(self.sfb_bytes)
+                )
                 cute.arch.cp_async_wait_group(1)
                 cute.arch.sync_threads()
+            else:
+                stage_idx = Int32(0)
+                if cutlass.const_expr(self.stages == 2):
+                    stage_idx = k128_slice & Int32(1)
+                input_stage = input_ring_base + stage_idx * Int32(
+                    self.input_stage_bytes
+                )
+                weight_stage = weight_ring_base + stage_idx * Int32(
+                    self.weight_stage_bytes
+                )
+                b_base = weight_stage
+                sfb_base = weight_stage + Int32(self.b_payload_bytes)
+                cute.arch.cp_async_wait_group(0)
+                cute.arch.sync_threads()
+                next_slice = k128_slice + Int32(1)
+                if cutlass.const_expr(self.stages == 2):
+                    if next_slice < k_end:
+                        self._stage_slice(
+                            a_source,
+                            scale_words,
+                            w13_rp,
+                            w13_sfb,
+                            coalesce_meta,
+                            input_ring_base,
+                            weight_ring_base,
+                            group,
+                            local_tid,
+                            local_warp,
+                            my_stage_tok,
+                            my_scale_tok,
+                            group_idx,
+                            group_count,
+                            expert,
+                            output_tile,
+                            next_slice,
+                            l2_policy,
+                            csf_bounds_smem,
+                        )
+                    cute.arch.cp_async_commit_group()
             asc = ld_shared_u32(
                 input_stage + Int32(self.input_sfa_offset) + (q_in << Int32(2))
             )
@@ -2406,7 +2483,11 @@ class W4A8CompactCoalescedFC1Kernel:
                             w1, w3 = e2m1x8_to_qmma_e2m1x8(packed_b1)
                         sfb = b_scale_words[nt]
                         fragment = acc[nt]
-                        x0, x1, x2, x3 = _mma_fp4_weights_fp8_activation(
+                        d0, d1, d2, d3 = mxfp8_mma_m16n8k32_f32_e2m1_e4m3(
+                            fragment[0],
+                            fragment[1],
+                            fragment[2],
+                            fragment[3],
                             w0,
                             w1,
                             w2,
@@ -2415,15 +2496,51 @@ class W4A8CompactCoalescedFC1Kernel:
                             a2,
                             sfb,
                             asc,
-                            block=kb,
+                            bid_a=kb,
+                            bid_b=kb,
                         )
-                        fragment[0] = fragment[0] + x0
-                        fragment[1] = fragment[1] + x1
-                        fragment[2] = fragment[2] + x2
-                        fragment[3] = fragment[3] + x3
-            if cutlass.const_expr(self.max_copy_groups == 2 or self.stages == 1):
+                        fragment[0] = d0
+                        fragment[1] = d1
+                        fragment[2] = d2
+                        fragment[3] = d3
+            if cutlass.const_expr(self.split_depth_ring):
+                # Each thread reads only its own b_base slots; warp sync keeps
+                # LDS retirement ordered before cp.async reuses b_base for +2.
+                cute.arch.sync_warp()
+                prefetch_slice = k128_slice + Int32(2)
+                if prefetch_slice < k_end:
+                    self._stage_slice(
+                        a_source,
+                        scale_words,
+                        w13_rp,
+                        w13_sfb,
+                        coalesce_meta,
+                        input_ring_base,
+                        weight_ring_base,
+                        group,
+                        local_tid,
+                        local_warp,
+                        my_stage_tok,
+                        my_scale_tok,
+                        group_idx,
+                        group_count,
+                        expert,
+                        output_tile,
+                        prefetch_slice,
+                        l2_policy,
+                        csf_bounds_smem,
+                        shared_stage=nxt2_shared,
+                    )
+                cute.arch.cp_async_commit_group()
+                cur_shared = cur_shared + Int32(1)
+                if cur_shared == Int32(3):
+                    cur_shared = Int32(0)
+                nxt2_shared = nxt2_shared + Int32(1)
+                if nxt2_shared == Int32(3):
+                    nxt2_shared = Int32(0)
+            elif cutlass.const_expr(self.stages == 1):
                 cute.arch.sync_threads()
-            if cutlass.const_expr(self.stages == 1):
+                next_slice = k128_slice + Int32(1)
                 if next_slice < k_end:
                     self._stage_slice(
                         a_source,
@@ -3531,6 +3648,7 @@ class W4A8CompactTopkSumKernel:
 
 
 __all__ = [
+    "compact_fc1_min_blocks_per_mp",
     "W4A8CompactMicroProjectionKernel",
     "W4A8CompactMicroProjectionActivationKernel",
     "W4A8CompactCoalesceRoutesKernel",

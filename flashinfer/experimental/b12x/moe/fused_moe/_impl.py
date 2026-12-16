@@ -7,9 +7,9 @@ import b12x.moe._shared.kernels.w4a16.kernel.direct_launch as _module_moe__share
 
 from b12x._lib.quant.block_codec import BLOCK_CODECS
 
+import logging
 import math
 import os
-import logging
 import time
 from collections.abc import Mapping, Sequence
 from contextlib import contextmanager, suppress
@@ -5025,16 +5025,25 @@ def _heuristic_moe_decode_config(
         and query.source_format == "fp4_e8m0_k32"
         and query.intermediate_size % 128 == 64
     ):
-        max_active_clusters = (
-            12 if query.num_tokens < 12 else (16 if query.num_tokens <= 48 else 24)
-        )
         if device is not None and device.sm_count > 0:
-            max_active_clusters = min(max_active_clusters, device.sm_count)
-        micro_fc1_tile_n = (
-            64
-            if (query.num_tokens >= 4 and query.intermediate_size % 128 == 64)
-            else 128
-        )
+            sms = device.sm_count
+        elif torch.cuda.is_available():
+            sms = get_num_sm(torch.device("cuda"))
+        else:
+            sms = 48
+        if query.num_tokens == 1:
+            # Single-wave uncoalesced tile_n=64 launch (min_blocks_per_mp=4).
+            max_active_clusters = sms
+        elif query.num_tokens <= 8:
+            # Yields sms // 2 (2 CTAs/SM) on even SM counts and sms (4 CTAs/SM)
+            # on odd SM counts so (mac * 4) % sms == 0 on 1..3-wave decode.
+            max_active_clusters = max(1, sms // math.gcd(sms, 2))
+        else:
+            max_active_clusters = (
+                12 if query.num_tokens < 12 else (16 if query.num_tokens <= 48 else 24)
+            )
+            max_active_clusters = min(max_active_clusters, sms)
+        micro_fc1_tile_n = 64
     return MoeDecodeConfig(
         backend=backend,
         route_planner=route_planner,

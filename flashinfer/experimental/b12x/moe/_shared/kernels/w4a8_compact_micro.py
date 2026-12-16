@@ -24,6 +24,7 @@ from b12x.moe._shared.kernels.w4a8_compact_projection import (
     W4A8CompactMicroProjectionActivationKernel,
     W4A8CompactMicroProjectionKernel,
     W4A8CompactTopkSumKernel,
+    compact_fc1_min_blocks_per_mp,
 )
 from b12x.moe._shared.kernels.w4a8_compact_activation import (
     W4A8CompactMicroActivationKernel,
@@ -70,8 +71,9 @@ def _coalesced_eligible(
     ):
         return False
     if cap == 1:
-        # M=1 coalescing is only profitable when dynamic FC1 split-K can actually split K
-        # across abundant SMs (SM121 / low-SM GPUs have max_active_clusters=12 forcing sk=1).
+        # M=1 coalescing is only profitable when dynamic FC1 split-K has enough
+        # SMs to split K across abundant CTAs; on sm_count < 64 the uncoalesced
+        # path launches single-wave tile_n=64 CTAs without split-K overhead.
         if not bool(fc1_split_k):
             return False
         if sm_count is not None and int(sm_count) < 64:
@@ -81,6 +83,30 @@ def _coalesced_eligible(
             if not any(k128 % s == 0 and k128 >= 4 * s for s in (10, 8, 5, 4, 2)):
                 return False
     return True
+
+
+def compact_micro_fc1_min_blocks(
+    max_tokens: int,
+    num_topk: int,
+    fc1_tile_n: int,
+    fc1_pipeline_stages: int,
+    *,
+    k: int | None = None,
+    fc1_split_k: bool = True,
+    sm_count: int | None = None,
+) -> int:
+    """Return FC1 min_blocks_per_mp for the resolved compact micro kernel."""
+    coalesced = _coalesced_eligible(
+        max_tokens,
+        num_topk,
+        fc1_tile_n,
+        k=k,
+        fc1_split_k=fc1_split_k,
+        sm_count=sm_count,
+    )
+    return compact_fc1_min_blocks_per_mp(
+        coalesced=coalesced, tile_n=fc1_tile_n, stages=fc1_pipeline_stages
+    )
 
 
 def _split_k_buffer_sizes(
@@ -254,19 +280,28 @@ class _DirectW4A8CompactLaunch:
             if self.fc1_split_k:
                 slot_bytes = max_group_rows * 2 * fc1_tile_n * 4
                 max_split_slots = partials_bytes // slot_bytes
-                fc1_min_blocks = (
-                    4 if (fc1_tile_n == 64 or fc1_pipeline_stages == 1) else 2
+                fc1_min_blocks = compact_fc1_min_blocks_per_mp(
+                    coalesced=True, tile_n=fc1_tile_n, stages=fc1_pipeline_stages
                 )
                 split_k_target_tasks = self.sm_count * fc1_min_blocks
-                # Cap base tasks at split_k_target_tasks // 4 to stay in the
-                # winning sk >= 4 regime and avoid sk = 2 drag on SM120.
-                split_k_max_base_tasks = max(1, split_k_target_tasks // 4)
+                split_k_wave_tail = self.sm_count <= 64
+                if split_k_wave_tail:
+                    # On small-SM GPUs (sm_count <= 64), allow wave-tail split_k=2
+                    # across all tasks that fit in the preallocated split-K scratch.
+                    split_k_max_base_tasks = min(
+                        max_base_tasks, max(1, max_split_slots // 2)
+                    )
+                else:
+                    # Cap base tasks at split_k_target_tasks // 4 to stay in the
+                    # winning sk >= 4 regime and avoid sk = 2 drag on SM120.
+                    split_k_max_base_tasks = max(1, split_k_target_tasks // 4)
                 max_split_base_tasks = min(max_base_tasks, split_k_max_base_tasks)
             else:
                 max_split_slots = 0
                 max_split_base_tasks = 0
                 split_k_target_tasks = 0
                 split_k_max_base_tasks = 0
+                split_k_wave_tail = False
             self.projection = W4A8CompactCoalescedFC1Kernel(
                 k,
                 n,
@@ -285,6 +320,8 @@ class _DirectW4A8CompactLaunch:
                 split_k_target_tasks=split_k_target_tasks,
                 split_k_max_base_tasks=split_k_max_base_tasks,
                 weight_pack=self.weight_pack,
+                split_k_wave_tail=split_k_wave_tail,
+                sm_count=self.sm_count,
             )
             self.coalesce = W4A8CompactCoalesceRoutesKernel(
                 max_pairs,
@@ -359,14 +396,17 @@ class _DirectW4A8CompactLaunch:
         if csf_inline_scales:
             from b12x._lib.quant.csf_inline import CsfInlineReader
 
+            # Weight CSF scale planes (w13_sfb, w2_sfb) are immutable across the
+            # PDL chain, so non-coherent read-only cache loads (ld.global.nc)
+            # are safe while dynamic upstream tensors retain coherent PDL reads.
             self.projection.csf_reader = CsfInlineReader(
                 (2 * n, k // 32, 1, 9, n, k // 32, experts, 8, 1, 3, 2),
-                coherent=self.use_pdl,
+                coherent=False,
             )
             self.phase2.csf_inline = True
             self.phase2.csf_reader = CsfInlineReader(
                 (k, n // 32, 1, 9, k, n // 32, experts, 8, 1, 3, 1),
-                coherent=self.use_pdl,
+                coherent=False,
             )
 
     @cute.jit
@@ -674,7 +714,7 @@ def _compiled_direct_w4a8_compact_cached(
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
             "moe.w4a8.compact_micro",
-            52,
+            53,
             (
                 max_tokens,
                 num_topk,
