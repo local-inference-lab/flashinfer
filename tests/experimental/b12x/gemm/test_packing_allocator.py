@@ -160,3 +160,103 @@ def test_wo_projection_packing_destinations(monkeypatch, block_size):
             assert_identical(getattr(actual_part, name), getattr(expected_part, name))
             final.append(getattr(actual_part, name))
     allocator.assert_final_planes(*final)
+
+
+@pytest.mark.parametrize(
+    "hidden,expected_wo_b_tiled",
+    [
+        (
+            5120,
+            None,
+        ),  # DeepSeek-V4.1 TP=2: only WO-A (4, 1024, 4096) has values_tiled (16 MiB)
+        (
+            4096,
+            (1, 32, 32, 128, 128),
+        ),  # Both WO-A and WO-B (1, 4096, 4096) have values_tiled (32 MiB)
+    ],
+)
+def test_wo_mxfp8_include_tiled_toggle_and_allocator(
+    monkeypatch, hidden, expected_wo_b_tiled
+):
+    monkeypatch.setattr(wo_mxfp8, "_check_gpu_tensor", lambda *args: None)
+    groups, rank, width = 4, 1024, 4096
+    a = torch.zeros((groups * rank, width), dtype=torch.float8_e4m3fn)
+    b = torch.zeros((hidden, groups * rank), dtype=torch.float8_e4m3fn)
+    sa = torch.full((groups * (rank // 32), width // 32), 127, dtype=torch.uint8).view(
+        torch.float8_e8m0fnu
+    )
+    sb = torch.full((hidden // 32, (groups * rank) // 32), 127, dtype=torch.uint8).view(
+        torch.float8_e8m0fnu
+    )
+    options = dict(
+        groups=groups,
+        rank=rank,
+        group_width=width,
+        hidden=hidden,
+        block_size=(32, 32),
+    )
+
+    alloc_default = Allocator()
+    packed_default = wo_mxfp8.pack_wo_projection_fp8_block_scaled_weights_mxfp8(
+        a, sa, b, sb, allocate=alloc_default, **options
+    )
+    assert packed_default.wo_a.values_tiled is not None
+    assert tuple(packed_default.wo_a.values_tiled.shape) == (4, 16, 32, 64, 128)
+    assert packed_default.wo_a.values_tiled.nbytes == 16 * 1024 * 1024
+    if expected_wo_b_tiled is None:
+        assert packed_default.wo_b.values_tiled is None
+    else:
+        assert packed_default.wo_b.values_tiled is not None
+        assert tuple(packed_default.wo_b.values_tiled.shape) == expected_wo_b_tiled
+        assert packed_default.wo_b.values_tiled.nbytes == 16 * 1024 * 1024
+
+    alloc_no_tiled = Allocator()
+    packed_no_tiled = wo_mxfp8.pack_wo_projection_fp8_block_scaled_weights_mxfp8(
+        a, sa, b, sb, allocate=alloc_no_tiled, include_tiled=False, **options
+    )
+    assert packed_no_tiled.wo_a.values_tiled is None
+    assert packed_no_tiled.wo_b.values_tiled is None
+
+    final_no_tiled = []
+    for part in ("wo_a", "wo_b"):
+        no_tiled_part = getattr(packed_no_tiled, part)
+        default_part = getattr(packed_default, part)
+        for name in ("values", "scale_rows", "scale_mma"):
+            assert_identical(getattr(no_tiled_part, name), getattr(default_part, name))
+            final_no_tiled.append(getattr(no_tiled_part, name))
+    alloc_no_tiled.assert_final_planes(*final_no_tiled)
+
+    expected_saved_bytes = 16 * 1024 * 1024 * (1 if expected_wo_b_tiled is None else 2)
+    default_bytes = sum(t.nbytes for t in alloc_default.outputs)
+    no_tiled_bytes = sum(t.nbytes for t in alloc_no_tiled.outputs)
+    assert default_bytes - no_tiled_bytes == expected_saved_bytes
+
+
+@pytest.mark.parametrize("bad_value", [0, 1, "false", None])
+def test_wo_mxfp8_include_tiled_rejects_non_bool(monkeypatch, bad_value):
+    monkeypatch.setattr(wo_mxfp8, "_check_gpu_tensor", lambda *args: None)
+    w = torch.zeros((128, 128), dtype=torch.float8_e4m3fn)
+    s = torch.full((4, 4), 127, dtype=torch.uint8).view(torch.float8_e8m0fnu)
+    with pytest.raises(TypeError, match="include_tiled must be a bool"):
+        wo_mxfp8.pack_fp8_block_scaled_weight_mxfp8(
+            w,
+            s,
+            m=128,
+            k=128,
+            num_groups=1,
+            block_size=(32, 32),
+            include_tiled=bad_value,
+        )
+    with pytest.raises(TypeError, match="include_tiled must be a bool"):
+        wo_mxfp8.pack_wo_projection_fp8_block_scaled_weights_mxfp8(
+            w,
+            s,
+            w,
+            s,
+            groups=1,
+            group_width=128,
+            rank=128,
+            hidden=128,
+            block_size=(32, 32),
+            include_tiled=bad_value,
+        )

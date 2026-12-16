@@ -1749,6 +1749,7 @@ def pack_fp8_block_scaled_weight_mxfp8(
     num_groups: int = 1,
     block_size: tuple[int, int] = (128, 128),
     allocate=None,
+    include_tiled: bool = True,
 ) -> MXFP8Rows:
     """Pack checkpoint FP8 block-scaled weights for native MXFP8 dense GEMM.
 
@@ -1761,8 +1762,19 @@ def pack_fp8_block_scaled_weight_mxfp8(
     power-of-two scale the MMA applies (parity with DeepGEMM
     `per_block_cast_to_fp8`). When `scale` is already UE8M0 (e8m0/uint8), the
     FP8 values are kept verbatim and the scale is expanded as-is.
+
+    When `include_tiled` is `False`, the optional tile-major duplicate
+    (`values_tiled`) is omitted (`values_tiled=None`), saving the duplicate
+    weight buffer for callers whose execution paths read `values` directly.
+    Prepared `wo_projection` plans declaring `wo_a_tiled=True` or
+    `wo_b_tiled=True` fail closed with `ValueError` when `values_tiled` is
+    `None`, whereas eager helpers fall back to non-tiled `values` kernels.
     """
 
+    if not isinstance(include_tiled, bool):
+        raise TypeError(
+            f"include_tiled must be a bool, got {type(include_tiled).__name__}"
+        )
     _check_gpu_tensor("weight", weight)
     if weight.dtype != torch.float8_e4m3fn:
         raise ValueError(f"weight must be float8_e4m3fn, got {weight.dtype}")
@@ -1836,26 +1848,29 @@ def pack_fp8_block_scaled_weight_mxfp8(
         allocate=allocate,
     )
     values_tiled = None
-    tile_n = 0
-    if (num_groups, m, k) == (4, 1024, 4096):
-        tile_n = 64
-    elif (num_groups, m, k) == (1, 4096, 4096):
-        tile_n = 128
-    if tile_n:
-        # Physical [L, Ntile, Ktile, Ninner, Kinner], specialized for the
-        # production decode WO Ntile/BK128 GEMMs. Keep `values` in its logical
-        # layout for all other schedules and callers.
-        values_lnk = values.permute(2, 0, 1) if num_groups > 1 else values.unsqueeze(0)
-        tiled = values_lnk.reshape(
-            num_groups, m // tile_n, tile_n, k // 128, 128
-        ).permute(0, 1, 3, 2, 4)
-        if allocate is None:
-            values_tiled = tiled.contiguous()
-        else:
-            values_tiled = allocate(
-                tuple(tiled.shape), dtype=values.dtype, device=values.device
+    if include_tiled:
+        tile_n = 0
+        if (num_groups, m, k) == (4, 1024, 4096):
+            tile_n = 64
+        elif (num_groups, m, k) == (1, 4096, 4096):
+            tile_n = 128
+        if tile_n:
+            # Physical [L, Ntile, Ktile, Ninner, Kinner], specialized for the
+            # production decode WO Ntile/BK128 GEMMs. Keep `values` in its logical
+            # layout for all other schedules and callers.
+            values_lnk = (
+                values.permute(2, 0, 1) if num_groups > 1 else values.unsqueeze(0)
             )
-            values_tiled.copy_(tiled)
+            tiled = values_lnk.reshape(
+                num_groups, m // tile_n, tile_n, k // 128, 128
+            ).permute(0, 1, 3, 2, 4)
+            if allocate is None:
+                values_tiled = tiled.contiguous()
+            else:
+                values_tiled = allocate(
+                    tuple(tiled.shape), dtype=values.dtype, device=values.device
+                )
+                values_tiled.copy_(tiled)
     return MXFP8Rows(
         values=values,
         scale_rows=scale_rows,
@@ -1876,8 +1891,17 @@ def pack_wo_projection_fp8_block_scaled_weights_mxfp8(
     hidden: int,
     block_size: tuple[int, int] = (128, 128),
     allocate=None,
+    include_tiled: bool = True,
 ) -> WOProjectionMXFP8Weights:
-    """Pack WO-A/WO-B weights with 128x128 or native 32x32 block scales."""
+    """Pack WO-A/WO-B weights with 128x128 or native 32x32 block scales.
+
+    Pass ``include_tiled=False`` to skip materializing the optional tile-major
+    weight duplicates (``values_tiled=None``) when callers only execute paths
+    that read ``values`` directly. Prepared ``wo_projection`` plans declaring
+    ``wo_a_tiled=True`` or ``wo_b_tiled=True`` fail closed with ``ValueError``
+    when ``values_tiled`` is ``None``, while eager helpers fall back to
+    non-tiled ``values`` kernels.
+    """
 
     wo_a = pack_fp8_block_scaled_weight_mxfp8(
         wo_a_weight,
@@ -1887,6 +1911,7 @@ def pack_wo_projection_fp8_block_scaled_weights_mxfp8(
         num_groups=groups,
         block_size=block_size,
         allocate=allocate,
+        include_tiled=include_tiled,
     )
     wo_b = pack_fp8_block_scaled_weight_mxfp8(
         wo_b_weight,
@@ -1896,6 +1921,7 @@ def pack_wo_projection_fp8_block_scaled_weights_mxfp8(
         num_groups=1,
         block_size=block_size,
         allocate=allocate,
+        include_tiled=include_tiled,
     )
     return WOProjectionMXFP8Weights(
         wo_a=wo_a,

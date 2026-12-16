@@ -579,7 +579,7 @@ def _assert_wo_b_quantized_reduction(actual, binding, state):
     right = dequantize_mxfp8_rows_torch(
         binding.weights.wo_b.values, binding.weights.wo_b.scale_rows
     )
-    policy = state.fused_b.lowering.policy
+    policy = (state.fused_b or state.ordinary_b).lowering.policy
     previous_tf32 = torch.backends.cuda.matmul.allow_tf32
     torch.backends.cuda.matmul.allow_tf32 = False
     try:
@@ -761,6 +761,225 @@ def test_packed_decode_layout_matches_generic_projection(rows, seed):
                 )
         finally:
             graph.reset()
+
+
+@torch.no_grad()
+def test_pack_weights_include_tiled_false_skips_vram_and_matches_default():
+    """include_tiled=False omits 16 MiB values_tiled duplicates while matching execution."""
+    require_b12x()
+    import gc
+
+    device = torch.device("cuda", torch.cuda.current_device())
+    torch.manual_seed(20261216)
+
+    # 1. DeepSeek-V4.1 TP=2 geometry: (4, 1024, 4096) WO-A + (1, 5120, 4096) WO-B.
+    groups, width, rank, hidden = 4, 4096, 1024, 5120
+    wo_a_w = (torch.randn(groups * rank, width, device=device) / width**0.5).to(
+        torch.float8_e4m3fn
+    )
+    wo_b_w = (
+        torch.randn(hidden, groups * rank, device=device) / (groups * rank) ** 0.5
+    ).to(torch.float8_e4m3fn)
+    wo_a_s = torch.randint(
+        125, 130, (groups * (rank // 32), width // 32), dtype=torch.uint8, device=device
+    ).view(torch.float8_e8m0fnu)
+    wo_b_s = torch.randint(
+        125,
+        130,
+        (hidden // 32, (groups * rank) // 32),
+        dtype=torch.uint8,
+        device=device,
+    ).view(torch.float8_e8m0fnu)
+
+    gc.collect()
+    torch.cuda.synchronize(device)
+    base_mem = torch.cuda.memory_allocated(device)
+    weights_default = wo.pack_weights(
+        wo_a_w,
+        wo_a_s,
+        wo_b_w,
+        wo_b_s,
+        groups=groups,
+        group_width=width,
+        rank=rank,
+        hidden=hidden,
+        block_size=(32, 32),
+    )
+    torch.cuda.synchronize(device)
+    default_delta = torch.cuda.memory_allocated(device) - base_mem
+
+    assert weights_default.wo_a.values_tiled is not None
+    assert tuple(weights_default.wo_a.values_tiled.shape) == (4, 16, 32, 64, 128)
+    assert weights_default.wo_a.values_tiled.nbytes == 16 * 1024 * 1024
+    assert weights_default.wo_b.values_tiled is None
+
+    gc.collect()
+    torch.cuda.synchronize(device)
+    base_mem_no_tiled = torch.cuda.memory_allocated(device)
+    weights_no_tiled = wo.pack_weights(
+        wo_a_w,
+        wo_a_s,
+        wo_b_w,
+        wo_b_s,
+        groups=groups,
+        group_width=width,
+        rank=rank,
+        hidden=hidden,
+        block_size=(32, 32),
+        include_tiled=False,
+    )
+    torch.cuda.synchronize(device)
+    no_tiled_delta = torch.cuda.memory_allocated(device) - base_mem_no_tiled
+
+    assert weights_no_tiled.wo_a.values_tiled is None
+    assert weights_no_tiled.wo_b.values_tiled is None
+    assert default_delta - no_tiled_delta == 16 * 1024 * 1024
+    assert torch.equal(
+        weights_default.wo_a.values.view(torch.uint8),
+        weights_no_tiled.wo_a.values.view(torch.uint8),
+    )
+    assert torch.equal(
+        weights_default.wo_a.scale_mma.view(torch.uint8),
+        weights_no_tiled.wo_a.scale_mma.view(torch.uint8),
+    )
+
+    for rows in (1, 8, 64):
+        source = (
+            torch.randn(rows, groups, width, device=device, dtype=torch.bfloat16) / 8
+        )
+        caps = wo.Caps(
+            device=device,
+            max_tokens=rows,
+            groups=groups,
+            group_width=width,
+            rank=rank,
+            hidden=hidden,
+        )
+        with ExitStack() as resources:
+            owned_d, plan_d, bind_d = _prepared(caps, source, weights_default)
+            resources.enter_context(owned_d)
+            owned_n, plan_n, bind_n = _prepared(caps, source, weights_no_tiled)
+            resources.enter_context(owned_n)
+            out_d = wo.run(binding=bind_d, plan=plan_d).clone()
+            out_n = wo.run(binding=bind_n, plan=plan_n).clone()
+            torch.cuda.synchronize(device)
+            assert torch.isfinite(out_n).all() and torch.count_nonzero(out_n) > 0
+            b_state = plan_n.prepared.state.fused_b or plan_n.prepared.state.ordinary_b
+            if b_state is None or b_state.lowering.policy.split_k_slices == 1:
+                assert torch.equal(out_n, out_d)
+            else:
+                assert torch.equal(bind_n.tmp, bind_d.tmp)
+                _assert_wo_b_quantized_reduction(out_n, bind_n, plan_n.prepared.state)
+                assert (
+                    torch.nn.functional.cosine_similarity(
+                        out_n.float().flatten(), out_d.float().flatten(), dim=0
+                    )
+                    > 0.99999
+                )
+
+    # 2. Both WO-A (4, 1024, 4096) and WO-B (1, 4096, 4096) tiled shapes: 32 MiB saved,
+    #    and explicit wo_a_tiled / wo_b_tiled plans still fail closed on values_tiled=None.
+    del weights_default, weights_no_tiled, wo_b_w, wo_b_s
+    hidden_4k = 4096
+    wo_b_4k = (
+        torch.randn(hidden_4k, groups * rank, device=device) / (groups * rank) ** 0.5
+    ).to(torch.float8_e4m3fn)
+    wo_a_s128 = torch.exp2(
+        torch.randint(
+            -2, 3, (groups * rank // 128, width // 128), device=device
+        ).float()
+    )
+    wo_b_s128 = torch.exp2(
+        torch.randint(
+            -2, 3, (hidden_4k // 128, groups * rank // 128), device=device
+        ).float()
+    )
+    gc.collect()
+    torch.cuda.synchronize(device)
+    m0 = torch.cuda.memory_allocated(device)
+    w4k_default = wo.pack_weights(
+        wo_a_w,
+        wo_a_s128,
+        wo_b_4k,
+        wo_b_s128,
+        groups=groups,
+        group_width=width,
+        rank=rank,
+        hidden=hidden_4k,
+    )
+    torch.cuda.synchronize(device)
+    d_default = torch.cuda.memory_allocated(device) - m0
+    assert w4k_default.wo_a.values_tiled is not None
+    assert w4k_default.wo_b.values_tiled is not None
+
+    gc.collect()
+    torch.cuda.synchronize(device)
+    m1 = torch.cuda.memory_allocated(device)
+    w4k_no_tiled = wo.pack_weights(
+        wo_a_w,
+        wo_a_s128,
+        wo_b_4k,
+        wo_b_s128,
+        groups=groups,
+        group_width=width,
+        rank=rank,
+        hidden=hidden_4k,
+        include_tiled=False,
+    )
+    torch.cuda.synchronize(device)
+    d_no_tiled = torch.cuda.memory_allocated(device) - m1
+    assert w4k_no_tiled.wo_a.values_tiled is None
+    assert w4k_no_tiled.wo_b.values_tiled is None
+    assert d_default - d_no_tiled == 32 * 1024 * 1024
+
+    source = torch.randn(4, groups, width, device=device, dtype=torch.bfloat16) / 8
+    caps = wo.Caps(
+        device=device,
+        max_tokens=4,
+        groups=groups,
+        group_width=width,
+        rank=rank,
+        hidden=hidden_4k,
+    )
+    with ExitStack() as resources:
+        owned_d, plan_d, bind_d = _prepared(caps, source, w4k_default)
+        resources.enter_context(owned_d)
+        owned_n, plan_n, bind_n = _prepared(caps, source, w4k_no_tiled)
+        resources.enter_context(owned_n)
+        out_d = wo.run(binding=bind_d, plan=plan_d).clone()
+        out_n = wo.run(binding=bind_n, plan=plan_n).clone()
+        torch.cuda.synchronize(device)
+        b_state = plan_n.prepared.state.fused_b or plan_n.prepared.state.ordinary_b
+        if b_state is None or b_state.lowering.policy.split_k_slices == 1:
+            assert torch.equal(out_n, out_d)
+        else:
+            assert torch.equal(bind_n.tmp, bind_d.tmp)
+            _assert_wo_b_quantized_reduction(out_n, bind_n, plan_n.prepared.state)
+            assert (
+                torch.nn.functional.cosine_similarity(
+                    out_n.float().flatten(), out_d.float().flatten(), dim=0
+                )
+                > 0.99999
+            )
+
+        # Fail-closed: plan declaring wo_a_tiled / wo_b_tiled rejects values_tiled=None.
+        owned_t, plan_t, _ = _prepared(
+            caps,
+            source,
+            w4k_default,
+            invocation={
+                "sfb_k_replicated": True,
+                "wo_a_tiled": True,
+                "wo_b_tiled": True,
+            },
+        )
+        resources.enter_context(owned_t)
+        specs = plan_t.prepared.state._scratch_state.scratch_specs()
+        scratch = tuple(
+            torch.empty(spec.shape, dtype=spec.dtype, device=device) for spec in specs
+        )
+        with pytest.raises(ValueError, match="tiled WO-A"):
+            wo.bind(plan_t, scratch=scratch, source_tgd=source, weights=w4k_no_tiled)
 
 
 def test_wo_projection_run_prequantized_matches_inv_rope_and_cuda_graph() -> None:
