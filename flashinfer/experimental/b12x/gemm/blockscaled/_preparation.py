@@ -33,7 +33,13 @@ from b12x._lib.utils.device import current_cuda_stream, cuda_stream_to_int
 from b12x._lib.utils.dsmem import get_active_sm_count, sm120_dsmem_context_key
 from b12x._lib.utils.pdl import sm120_consumer_pdl_enabled
 from b12x._lib.utils.pointers import make_ptr
-from b12x.preparation import FrozenMapping, MemoryRequirements, PersistentMemory, Plan
+from b12x.preparation import (
+    FrozenMapping,
+    MemoryRequirements,
+    PersistentMemory,
+    Plan,
+    PreparedCall,
+)
 from b12x.preparation.types import _CompositePlan
 from ._tuning import (
     MXFP8_PREFILL_MIN_ROWS as _MXFP8_PREFILL_MIN_ROWS,
@@ -626,6 +632,62 @@ def _quantized_layout(query, config, device):
 
 
 @dataclass(frozen=True)
+class _PackedCallBinding:
+    """Per-call binding owning a dedicated persistent split-K flags buffer.
+
+    Never shared on ``_PackedExecutionState`` because ``blockscaled.plan()`` uses
+    ``Plan(shared=True)``, so distinct concurrent calls sharing a ``Plan`` must
+    never alias mutable split-K flag storage.
+    """
+
+    state: object
+    source: torch.Tensor | None = None
+    weight: object | None = None
+    out: torch.Tensor | None = None
+    workspace: torch.Tensor | None = None
+    activation_scale: torch.Tensor | None = None
+    stream: object = None
+    persistent_flags: torch.Tensor | None = None
+
+    def run(
+        self,
+        source=None,
+        weight=None,
+        *,
+        out=None,
+        workspace=None,
+        activation_scale=None,
+        stream=None,
+    ):
+        from ._a16 import NVFP4LinearWeight, _weight_parts
+
+        src = self.source if source is None else source
+        w = self.weight if weight is None else weight
+        if src is None or w is None:
+            raise ValueError("bound blockscaled call requires source and weight")
+        act_scale = (
+            self.activation_scale if activation_scale is None else activation_scale
+        )
+        if act_scale is None and isinstance(w, NVFP4LinearWeight):
+            act_scale = w.activation_global_scale
+        values, scales, global_scale, _ = _weight_parts(w)
+        active = (
+            self.state.resolve(src) if hasattr(self.state, "resolve") else self.state
+        )
+        return active.run(
+            src,
+            values,
+            scales,
+            global_scale,
+            activation_scale=act_scale,
+            out=self.out if out is None else out,
+            workspace=self.workspace if workspace is None else workspace,
+            stream=self.stream if stream is None else stream,
+            flags=self.persistent_flags,
+        )
+
+
+@dataclass(frozen=True)
 class _PackedExecutionState:
     query: BlockscaledQuery
     config: BlockscaledConfig
@@ -640,6 +702,76 @@ class _PackedExecutionState:
     short_dense: object | None = None
     iq2_lut: torch.Tensor | None = None
     tc_flags: torch.Tensor | tuple[torch.Tensor, ...] | None = None
+    persistent_flags_bytes: int = 0
+
+    def allocate_persistent_flags(self) -> torch.Tensor | None:
+        """Allocate a dedicated pre-zeroed self-resetting split-K flags buffer for one call site."""
+        if not self.persistent_flags_bytes:
+            return None
+        if self.query.recipe in ("nvfp4", "mxfp4"):
+            from ._nvfp4_tc_gemv import nvfp4_tc_gemv_persistent_flags_enabled
+
+            if not nvfp4_tc_gemv_persistent_flags_enabled():
+                return None
+        elif self.query.recipe == "mxfp8":
+            from ._mxfp8_tc_gemv import mxfp8_tc_gemv_persistent_flags_enabled
+
+            if not mxfp8_tc_gemv_persistent_flags_enabled():
+                return None
+        else:
+            return None
+        return torch.zeros(
+            self.persistent_flags_bytes // 4,
+            dtype=torch.uint32,
+            device=self.device,
+        )
+
+    def bind(
+        self,
+        source=None,
+        weight=None,
+        *,
+        out=None,
+        workspace=None,
+        activation_scale=None,
+        stream=None,
+        flags=None,
+    ) -> _PackedCallBinding:
+        """Create a per-call binding with its own dedicated persistent_flags buffer."""
+        call_flags = self.allocate_persistent_flags() if flags is None else flags
+        return _PackedCallBinding(
+            state=self,
+            source=source,
+            weight=weight,
+            out=out,
+            workspace=workspace,
+            activation_scale=activation_scale,
+            stream=stream,
+            persistent_flags=call_flags,
+        )
+
+    def prepare_call(
+        self,
+        source,
+        weight,
+        *,
+        out=None,
+        workspace=None,
+        activation_scale=None,
+        stream=None,
+        flags=None,
+    ) -> PreparedCall:
+        """Create a PreparedCall with a non-aliased per-call persistent_flags buffer."""
+        binding = self.bind(
+            source,
+            weight,
+            out=out,
+            workspace=workspace,
+            activation_scale=activation_scale,
+            stream=stream,
+            flags=flags,
+        )
+        return PreparedCall(run=binding.run, output=out, owners=(binding,))
 
     @property
     def owned_nbytes(self) -> int:
@@ -678,6 +810,7 @@ class _PackedExecutionState:
         out=None,
         workspace=None,
         stream=None,
+        flags=None,
     ):
         from ._a16 import (
             _check_tensor,
@@ -780,6 +913,8 @@ class _PackedExecutionState:
                 raise ValueError("weight global scale must be scalar")
         elif global_scale is not None:
             raise ValueError("this weight recipe has no global scale")
+        if flags is not None and flags.device != self.device:
+            raise ValueError("packed flags must reside on the prepared device")
         if m == 0:
             return _validate_output(source, out, q.out_features)
         core = (
@@ -896,9 +1031,29 @@ class _PackedExecutionState:
                     out=out.view(m, q.out_features),
                 )
                 return out
+            if flags is not None:
+                if flags.dtype != torch.uint32 or not flags.is_contiguous():
+                    raise ValueError("packed flags must be a contiguous uint32 tensor")
+                if any(_overlap(flags, tensor) for tensor in (*reads, out)) or (
+                    workspace is not None and _overlap(flags, workspace)
+                ):
+                    raise ValueError(
+                        "packed flags must not overlap operands, output, or workspace"
+                    )
             if config.mode == "a16" and config.a16_backend == "tc_gemv":
                 src_2d = source if source.ndim == 2 else source.view(m, q.in_features)
                 uses_dsmem = getattr(self.programs["gemm"], "use_dsmem", False)
+                if config.split_k > 1 and not uses_dsmem:
+                    if flags is not None:
+                        if q.recipe not in ("nvfp4", "mxfp4", "mxfp8"):
+                            raise ValueError(
+                                "packed persistent flags require an mxfp8, nvfp4, or mxfp4 split-K TC-GEMV plan"
+                            )
+                        call_flags = flags
+                    else:
+                        call_flags = self.tc_flags
+                else:
+                    call_flags = None
                 if q.recipe in ("nvfp4", "mxfp4"):
                     self.programs["gemm"](
                         src_2d,
@@ -907,7 +1062,7 @@ class _PackedExecutionState:
                         global_scale if nvfp4_weight else None,
                         out.view(m, q.out_features),
                         workspace if (config.split_k > 1 and not uses_dsmem) else None,
-                        None if uses_dsmem else self.tc_flags,
+                        call_flags,
                         cuda_stream_to_int(stream),
                     )
                 elif q.recipe in PRQ_DENSE_CODECS:
@@ -928,7 +1083,7 @@ class _PackedExecutionState:
                         scale_bytes,
                         out.view(m, q.out_features),
                         workspace if (config.split_k > 1 and not uses_dsmem) else None,
-                        None if uses_dsmem else self.tc_flags,
+                        call_flags,
                         cuda_stream_to_int(stream),
                     )
                 return out
@@ -1301,10 +1456,33 @@ def _plan_bf16(query: BlockscaledQuery, *, invocation=FrozenMapping(), override=
                 codec=query.recipe,
             )
         # Split-K completion flags live inside the caller/owned scratch
-        # workspace and are zeroed per launch on the active stream, so
-        # concurrent multi-stream projections with identical shapes never alias.
-        # Keep ``tc_flags = None`` on ``_PackedExecutionState`` for callers that
-        # forward ``(workspace, state.tc_flags, stream)`` to ``compile_*_tc_gemv*``.
+        # workspace unless a caller explicitly binds a dedicated per-call
+        # persistent_flags buffer via ``allocate_persistent_flags()`` / ``bind()``.
+        # Keep ``tc_flags = None`` on ``_PackedExecutionState`` so concurrent
+        # multi-stream projections sharing ``Plan(shared=True)`` never alias.
+        persistent_flags_bytes = 0
+        if (
+            config.mode == "a16"
+            and config.a16_backend == "tc_gemv"
+            and query.recipe in ("nvfp4", "mxfp4", "mxfp8")
+            and config.split_k > 1
+            and not getattr(programs["gemm"], "use_dsmem", False)
+        ):
+            from b12x._lib.scratch_layout import SCRATCH_ALIGN_BYTES, align_up
+
+            if query.recipe in ("nvfp4", "mxfp4"):
+                from ._nvfp4_tc_gemv import nvfp4_tc_gemv_flags_bytes
+
+                raw_flags = nvfp4_tc_gemv_flags_bytes(
+                    query.out_features, config.split_k, config.tile_n or 16
+                )
+            else:
+                from ._mxfp8_tc_gemv import mxfp8_tc_gemv_flags_bytes
+
+                raw_flags = mxfp8_tc_gemv_flags_bytes(
+                    query.out_features, config.split_k, config.tile_n or 16
+                )
+            persistent_flags_bytes = max(128, align_up(raw_flags, SCRATCH_ALIGN_BYTES))
         return _PackedExecutionState(
             query,
             config,
@@ -1323,6 +1501,7 @@ def _plan_bf16(query: BlockscaledQuery, *, invocation=FrozenMapping(), override=
             short_core,
             lut,
             None,
+            persistent_flags_bytes,
         )
 
     return Plan(
@@ -1991,6 +2170,49 @@ class _PackedRegimeState:
                     else (self.a16_capacity.required_workspace,)
                 ),
             )
+        )
+
+    @property
+    def persistent_flags_bytes(self) -> int:
+        return max(
+            (
+                self.capacity.persistent_flags_bytes,
+                *(state.persistent_flags_bytes for state in self.exact.values()),
+                *(
+                    ()
+                    if self.a16_capacity is None
+                    else (self.a16_capacity.persistent_flags_bytes,)
+                ),
+            )
+        )
+
+    def allocate_persistent_flags(self) -> torch.Tensor | None:
+        nbytes = self.persistent_flags_bytes
+        if not nbytes:
+            return None
+        return torch.zeros(nbytes // 4, dtype=torch.uint32, device=self.capacity.device)
+
+    def bind(
+        self,
+        source=None,
+        weight=None,
+        *,
+        out=None,
+        workspace=None,
+        activation_scale=None,
+        stream=None,
+        flags=None,
+    ) -> _PackedCallBinding:
+        call_flags = self.allocate_persistent_flags() if flags is None else flags
+        return _PackedCallBinding(
+            state=self,
+            source=source,
+            weight=weight,
+            out=out,
+            workspace=workspace,
+            activation_scale=activation_scale,
+            stream=stream,
+            persistent_flags=call_flags,
         )
 
     def resolve(self, source: torch.Tensor) -> _PackedExecutionState:

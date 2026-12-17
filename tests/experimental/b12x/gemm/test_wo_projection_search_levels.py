@@ -293,12 +293,13 @@ def test_sm121_a16_tc_gemv_defaults_and_sm120_preservation():
             autotune_effort="default",
         )
 
-    # M <= 8 uses wo_b_split_k=2 for K_b >= 2048 on SM121; SM120 stays (16, 1, 8, 8).
+    # M <= 8 uses wo_a_split_k=2 (auto-DSMEM for group_width>=4096, <=192 CTAs)
+    # and wo_b_split_k=2 (K_b >= 2048) on SM121; SM120 stays (16, 1, 8, 8).
     q8 = inv_q(2, 1024, 5120, 8)
     assert TUNING.default_config(q8, gb10) == WoProjectionConfig(
         backend="a16_tc_gemv",
         decode_tile_n=16,
-        wo_a_split_k=1,
+        wo_a_split_k=2,
         wo_b_split_k=2,
         wo_a_warps=8,
         wo_b_warps=8,

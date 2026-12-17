@@ -75,7 +75,7 @@ def _assert_contract_invariants(
 
 
 def test_bf16_gemv_candidate_contract_version():
-    assert TUNING.candidate_contract_version == 36
+    assert TUNING.candidate_contract_version == 37
 
 
 @pytest.mark.parametrize(

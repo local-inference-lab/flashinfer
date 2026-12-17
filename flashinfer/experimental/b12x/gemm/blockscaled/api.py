@@ -73,6 +73,41 @@ def workspace_size(plan: Plan) -> int:
     return require_prepared(plan, "gemm.blockscaled_precision").required_workspace
 
 
+def allocate_persistent_flags(plan: Plan, *, device=None) -> torch.Tensor | None:
+    """Allocate a dedicated pre-zeroed self-resetting split-K flags buffer for one call site."""
+    state = require_prepared(plan, "gemm.blockscaled_precision", device)
+    return state.allocate_persistent_flags()
+
+
+def bind(
+    plan: Plan,
+    source: torch.Tensor | None = None,
+    weight: Weight | None = None,
+    *,
+    out: torch.Tensor | None = None,
+    workspace: torch.Tensor | None = None,
+    activation_scale: torch.Tensor | None = None,
+    stream: object = None,
+    flags: torch.Tensor | None = None,
+):
+    """Create a per-call binding owning a dedicated persistent split-K flags buffer."""
+    device = (
+        source.device
+        if source is not None
+        else (out.device if out is not None else None)
+    )
+    state = require_prepared(plan, "gemm.blockscaled_precision", device)
+    return state.bind(
+        source,
+        weight,
+        out=out,
+        workspace=workspace,
+        activation_scale=activation_scale,
+        stream=stream,
+        flags=flags,
+    )
+
+
 def is_supported(device=None) -> bool:
     """True on SM120/SM121 with nvidia-cutlass-dsl >= 4.6.0 and triton."""
     return default_is_supported(device, requires=META.requires)
@@ -164,6 +199,8 @@ __all__ = [
     "FixedBlockscaledQuery",
     "plan",
     "plan_regimes",
+    "allocate_persistent_flags",
+    "bind",
     "query_from_call",
     "Weight",
     "MXFP4LinearWeight",

@@ -957,6 +957,7 @@ def mxfp8_a16_tc_gemv_splits(query, n_per_cta: int = 16, device=None):
                 and n_blocks <= 1024
                 and n_blocks * sk >= 64
             )
+            or (sm121_dsmem and sk in (3, 5) and 64 <= n_blocks * sk <= 576)
         ):
             cands.append(sk)
     if not cands:
@@ -1769,6 +1770,12 @@ def _tuning_parameters(query, device):
                 if chunks_per_split <= 4:
                     return parameters["mma_warps"] in (2, 4)
                 if sm121_n16:
+                    eff_w2 = effective_mxfp8_tc_gemv_warps(
+                        tc_active_k, parameters["split_k"], 2
+                    )
+                    eff_w4 = effective_mxfp8_tc_gemv_warps(
+                        tc_active_k, parameters["split_k"], 4
+                    )
                     eff_w8 = effective_mxfp8_tc_gemv_warps(
                         tc_active_k, parameters["split_k"], 8
                     )
@@ -1785,7 +1792,15 @@ def _tuning_parameters(query, device):
                         and (chunks_per_split // eff_w8) % 2 == 0
                     ):
                         allowed_warps.append(8)
-                    if chunks_per_split % 4 == 0 and chunks_per_split % 8 != 0:
+                    if (chunks_per_split % 4 == 0 and chunks_per_split % 8 != 0) or (
+                        eff_w2 >= 2
+                        and eff_w2 != eff_w4
+                        and (chunks_per_split // eff_w2) >= 2
+                        and (
+                            (chunks_per_split // eff_w4) % 2 != 0
+                            or (query.out_features // 16) >= 1024
+                        )
+                    ):
                         allowed_warps.append(2)
                     return parameters["mma_warps"] in allowed_warps
                 if chunks_per_split % 8 == 0 and (
@@ -2331,7 +2346,7 @@ TUNING = TuningContract(
     validate_query=_validate_query,
     validate_config=_validate_config,
     default_config=_default_config,
-    candidate_contract_version=82,
+    candidate_contract_version=83,
     knobs=(
         Knob(
             name="mode", values=("a16", "quantized"), binding=ParameterBinding.COMPILE

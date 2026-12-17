@@ -60,7 +60,7 @@ def _query(
 
 
 def test_candidate_contract_version():
-    assert TUNING.candidate_contract_version == 18
+    assert TUNING.candidate_contract_version == 19
 
 
 @pytest.mark.parametrize(
