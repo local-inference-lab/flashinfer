@@ -57,15 +57,16 @@ META = OpMeta(
     dtypes=("bf16", "fp32", "int32", "int64"),
     recipes=("gated_delta_product",),
     provenance=Provenance(
-        repo="https://github.com/flashinfer-ai/flashinfer",
+        repo="https://github.com/local-inference-lab/flashinfer",
         commit="5a4d39eda",
-        paths=("flashinfer/experimental/b12x/sequence/gdp_decode/_cute_kernels.py",),
+        paths=("flashinfer/experimental/b12x/sequence/gdn_decode/_cute_kernels.py",),
     ),
     test_path="tests/experimental/b12x/test_gdp_decode.py",
     since="1.4.0",
     notes=(
-        "SM120/SM121 CuTe-DSL Gated DeltaProduct decode and speculative "
-        "record-and-commit recovery (K=128, V=64, H=1..4, FP32 state and beta)."
+        "SM120-verified CuTe-DSL Gated DeltaProduct decode and speculative "
+        "record-and-commit recovery (K=128, V=64, H=1..4, FP32 state and beta); "
+        "SM121 is not yet hardware-verified."
     ),
 )
 

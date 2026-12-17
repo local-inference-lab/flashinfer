@@ -17961,6 +17961,8 @@ def _launch_dynamic(
         if prequantized_input
         else workspace.scale_flat
     )
+    if activation == CLAMPED_RELU2 and swiglu_limit is not None:
+        raise ValueError("swiglu_limit is not supported with clamped_relu2 activation")
     torch.ops.b12x.tp_moe_dynamic_launch(
         workspace.packed_a_view,
         launch_packed_a_flat,

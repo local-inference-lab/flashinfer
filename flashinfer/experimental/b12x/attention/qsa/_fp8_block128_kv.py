@@ -20,7 +20,9 @@ from b12x._lib.compile_plan import (
     register_native_triton_jit,
 )
 
-from ._sparse_gqa_cute_config import _is_page_token_head_layout
+from ..paged._selected_forward_config import (
+    is_page_token_head_layout as _is_page_token_head_layout,
+)
 
 _FP8_BLOCK128_GROUP = 128
 

@@ -88,10 +88,13 @@ from b12x._lib.intrinsics.conversion import cvt_f32_to_e4m3
 from b12x._lib.intrinsics.memory import st_shared_u8
 
 from ._controls import FP8_DIRECT_KV_WARPS, use_selected_forward_fp8
-from ._selected_forward_config import HEAD_DIM as _HEAD_DIM
-from ._selected_forward_config import MAX_SPLITS as _NUM_SPLITS
-from ._selected_forward_config import MIN_SELECTION_WIDTH as _MIN_SELECTION_WIDTH
-from ._selected_forward_config import SELECTION_WIDTH as _SELECTION_WIDTH
+from ._selected_forward_config import (
+    HEAD_DIM as _HEAD_DIM,
+    MAX_SPLITS as _NUM_SPLITS,
+    MIN_SELECTION_WIDTH as _MIN_SELECTION_WIDTH,
+    SELECTION_WIDTH as _SELECTION_WIDTH,
+    is_page_token_head_layout as _is_page_token_head_layout,
+)
 
 
 _THREADS = 128
@@ -2801,22 +2804,6 @@ class _ShapeAdaptiveSparseGqaMergeKernel:
 _MERGE_KERNEL = _ShapeAdaptiveSparseGqaMergeKernel
 
 
-def _is_non_overlapping_scale_layout(tensor: torch.Tensor) -> bool:
-    if tensor.ndim != 4 or int(tensor.stride(3)) != 1:
-        return False
-    _, page_size, kv_heads, scale_dim = map(int, tensor.shape)
-    page_stride, token_stride, head_stride, _ = map(int, tensor.stride())
-    if min(page_stride, token_stride, head_stride) <= 0:
-        return False
-    token_span = (kv_heads - 1) * head_stride + scale_dim
-    page_span = (page_size - 1) * token_stride + token_span
-    return (
-        head_stride >= scale_dim
-        and token_stride >= token_span
-        and page_stride >= page_span
-    )
-
-
 def _resolve_block_scale_mode(
     *,
     query: torch.Tensor,
@@ -2876,7 +2863,7 @@ def _resolve_block_scale_mode(
             raise ValueError(
                 f"{name} must have shape {expected_shape}, got {tuple(scales.shape)}"
             )
-        if not _is_non_overlapping_scale_layout(scales):
+        if not _is_page_token_head_layout(scales):
             raise ValueError(
                 f"{name} must have unit inner stride and non-overlapping rows"
             )

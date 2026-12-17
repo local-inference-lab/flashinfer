@@ -1279,6 +1279,7 @@ class _RecurrenceKernel:
         final_stride: Int64,
         cp_stride: Int64,
         window: Int32,
+        seq_capacity: Int32,
         stream: cuda.CUstream,
     ):
         self.kernel(
@@ -1302,6 +1303,7 @@ class _RecurrenceKernel:
             final_stride,
             cp_stride,
             window,
+            seq_capacity,
         ).launch(
             grid=(self.heads * self.splits, self.rows, 1),
             block=(self.threads, 1, 1),
@@ -1331,6 +1333,7 @@ class _RecurrenceKernel:
         final_stride: Int64,
         cp_stride: Int64,
         window: Int32,
+        seq_capacity: Int32,
     ):
         bx, by, _ = cute.arch.block_idx()
         thread, _, _ = cute.arch.thread_idx()
@@ -1348,7 +1351,9 @@ class _RecurrenceKernel:
 
         H = self.num_householder
         vd = self.v_split
-        live_seqs = num_seqs[Int32(0)].to(Int32)
+        live_seqs = cutlass.max(
+            Int32(0), cutlass.min(num_seqs[Int32(0)].to(Int32), seq_capacity)
+        )
         window_begin = window * Int32(self.window_tiles)
         window_end = window_begin + Int32(self.window_tiles)
         total_tiles = band_base[Int32(self.tiles_capacity + 1)].to(Int32)
@@ -1902,8 +1907,10 @@ class _RecurrenceKernel:
                     step += Int32(1)
 
                     if cutlass.const_expr(self.checkpoint_export):
-                        if (cp_offset > Int32(0)) & (
-                            (local + Int32(1)) * Int32(CHUNK_TOKENS) == cp_offset
+                        if (
+                            (cp_offset > Int32(0))
+                            & (rows_live == Int32(CHUNK_TOKENS))
+                            & ((local + Int32(1)) * Int32(CHUNK_TOKENS) == cp_offset)
                         ):
                             if not self._is_null(checkpoint):
                                 self._store_state(
@@ -2167,6 +2174,7 @@ def compile_prefill_kernels(layout, query, ordinal: int) -> tuple:
             _fake_pointer(BFloat16),
             *(Int64(1) for _ in range(6)),
             Int32(0),
+            Int32(1),
             current_cuda_stream(),
             compile_spec=KernelCompileSpec.from_key(
                 "sequence.gdp_prefill.recurrence", 1, rec_key
@@ -2210,6 +2218,7 @@ def compile_prefill_kernels(layout, query, ordinal: int) -> tuple:
                 binding.final_state_indices.stride(0),
                 cp_stride,
                 int(window),
+                binding.seq_capacity,
                 current_cuda_stream(),
             )
 

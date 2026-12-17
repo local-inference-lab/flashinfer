@@ -48,15 +48,18 @@ META = OpMeta(
     dtypes=("bf16", "fp32", "int32", "int64"),
     recipes=("gated_delta_product",),
     provenance=Provenance(
-        repo="https://github.com/flashinfer-ai/flashinfer",
+        repo="https://github.com/local-inference-lab/flashinfer",
         commit="5a4d39eda",
-        paths=("flashinfer/experimental/b12x/sequence/gdp_prefill/_cute_kernels.py",),
+        paths=(
+            "flashinfer/experimental/b12x/sequence/_shared/delta_prefill/_cute_kernels.py",
+        ),
     ),
     test_path="tests/experimental/b12x/test_gdp_prefill.py",
     since="1.4.0",
     notes=(
-        "SM120/SM121 CuTe-DSL chunked WY Gated DeltaProduct prefill "
-        "(K=128, V=64, H=1..4, 16-token chunks, FP32 state and beta)."
+        "SM120-verified CuTe-DSL chunked WY Gated DeltaProduct prefill "
+        "(K=128, V=64, H=1..4, 16-token chunks, FP32 state and beta); "
+        "SM121 uses a 16 MiB window budget and is not yet hardware-verified."
     ),
 )
 

@@ -411,6 +411,7 @@ class Caps:
             raise ValueError("q_heads must be divisible by kv_heads")
         from ._sparse_gqa_cute_config import (
             BLOCK_N as QWEN_CUTE_BLOCK_N,
+            MIN_SELECTION_WIDTH as QWEN_CUTE_MIN_SELECTION_WIDTH,
             NUM_SPLITS as QWEN_CUTE_NUM_SPLITS,
             is_qwen_geometry,
         )
@@ -426,7 +427,7 @@ class Caps:
             raise NotImplementedError(
                 "QSA requires the CuTe Qwen sparse-GQA geometry "
                 "with q_heads divisible by kv_heads, head_dim=256, and "
-                "selection_width>=2051"
+                f"selection_width>={QWEN_CUTE_MIN_SELECTION_WIDTH}"
             )
         if not _is_power_of_two(self.head_dim) or int(self.head_dim) < 16:
             raise ValueError("head_dim must be a power of two at least 16")
@@ -936,6 +937,7 @@ def _qwen_row_splits(rows: int, kv_heads: int, *, split_cta_cap: int = 0) -> int
 def _target_splits(caps: Caps, rows: int, *, split_cta_cap: int = 0) -> tuple[int, int]:
     from ._sparse_gqa_cute_config import (
         BLOCK_N as QWEN_CUTE_BLOCK_N,
+        MIN_SELECTION_WIDTH as QWEN_CUTE_MIN_SELECTION_WIDTH,
         NUM_SPLITS as QWEN_CUTE_NUM_SPLITS,
         is_qwen_geometry,
     )
@@ -953,7 +955,7 @@ def _target_splits(caps: Caps, rows: int, *, split_cta_cap: int = 0) -> tuple[in
         )
     raise NotImplementedError(
         "QSA requires the CuTe Qwen sparse-GQA geometry: q_heads divisible by "
-        "kv_heads, head_dim=256, selection_width>=2051; "
+        f"kv_heads, head_dim=256, selection_width>={QWEN_CUTE_MIN_SELECTION_WIDTH}; "
         f"got q_heads={caps.q_heads}, "
         f"kv_heads={caps.kv_heads}, head_dim={caps.head_dim}, "
         f"selection_width={caps.selection_width}"

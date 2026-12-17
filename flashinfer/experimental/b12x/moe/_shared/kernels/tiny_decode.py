@@ -169,12 +169,7 @@ class MoETinyDecodeKernelBackend:
         kt2 = -(-n // 128)
         inter_stride = (2 * n) if self.is_gated else n
         nt13 = -(-inter_stride // 256)
-        if kt13 % _FC1_KT_PER_TASK == 0:
-            fc1_kt_per_task = _FC1_KT_PER_TASK
-        elif kt13 % 2 == 0:
-            fc1_kt_per_task = 2
-        else:
-            fc1_kt_per_task = 1
+        fc1_kt_per_task = _FC1_KT_PER_TASK if kt13 % _FC1_KT_PER_TASK == 0 else 2
         # FC2 walks the intermediate dim in per-task groups of K tiles. Odd
         # tile counts (e.g. n=384 -> 3 tiles from GLM 2048/TP6 padded shards)
         # drop to one tile per task; partials are scatter-added, so the task

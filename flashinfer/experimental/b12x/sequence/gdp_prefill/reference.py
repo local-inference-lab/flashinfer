@@ -58,6 +58,21 @@ def _scalar_int(value: torch.Tensor | int) -> int:
     return int(value)
 
 
+def _validate_checkpoint_offset(checkpoint_offset: int, seq_len: int) -> int:
+    if isinstance(checkpoint_offset, bool) or not isinstance(checkpoint_offset, int):
+        raise TypeError("checkpoint_offset must be an integer")
+    offset = int(checkpoint_offset)
+    if offset < 0 or offset > seq_len:
+        raise ValueError(
+            f"checkpoint_offset ({offset}) must satisfy 0 <= checkpoint_offset <= seq_len ({seq_len})"
+        )
+    if offset > 0 and offset % CHUNK_TOKENS != 0:
+        raise ValueError(
+            f"checkpoint_offset ({offset}) is not a multiple of {CHUNK_TOKENS}"
+        )
+    return offset
+
+
 def recurrent_gdp(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -68,7 +83,7 @@ def recurrent_gdp(
     dt_bias: torch.Tensor | None,
     *,
     initial_state: torch.Tensor,
-    checkpoint_offset: int = -1,
+    checkpoint_offset: int = 0,
     scale: float | None = None,
     eps: float = 1e-6,
     qk_l2norm: bool = True,
@@ -78,15 +93,18 @@ def recurrent_gdp(
     """Single-sequence token-serial FP32 GDP oracle.
 
     Returns ``(output [T, heads, 64] bf16, final_state [heads, 64, 128] fp32, checkpoint)``.
+    A ``checkpoint_offset`` of ``0`` disables checkpoint export; positive
+    offsets must be chunk-aligned multiples of ``CHUNK_TOKENS`` within ``[1, T]``.
     """
     scale_val = KEY_HEAD_DIM**-0.5 if scale is None else float(scale)
     num_tokens, heads, _ = q.shape
+    cp_offset = _validate_checkpoint_offset(checkpoint_offset, num_tokens)
     num_householder = k.shape[2]
     state = initial_state.float().clone()
     output = torch.empty(
         (num_tokens, heads, VALUE_HEAD_DIM), dtype=q.dtype, device=q.device
     )
-    checkpoint = state.clone() if checkpoint_offset == 0 else None
+    checkpoint: torch.Tensor | None = None
     if num_tokens == 0:
         return output, state, checkpoint
 
@@ -118,7 +136,7 @@ def recurrent_gdp(
             delta = (v_th - pred) * beta_th[:, None]
             state = state + delta[:, :, None] * k_th[:, None, :]
         output[t] = torch.einsum("hvk,hk->hv", state, q_norm[t]).to(q.dtype)
-        if t + 1 == checkpoint_offset:
+        if cp_offset > 0 and t + 1 == cp_offset:
             checkpoint = state.clone()
     return output, state, checkpoint
 
@@ -133,7 +151,7 @@ def chunk_mirror(
     dt_bias: torch.Tensor | None,
     *,
     initial_state: torch.Tensor,
-    checkpoint_offset: int = -1,
+    checkpoint_offset: int = 0,
     scale: float | None = None,
     eps: float = 1e-6,
     qk_l2norm: bool = True,
@@ -144,13 +162,14 @@ def chunk_mirror(
     """16-token WY chunk-algebra mirror for GDP prefill."""
     scale_val = KEY_HEAD_DIM**-0.5 if scale is None else float(scale)
     num_tokens, heads, _ = q.shape
+    cp_offset = _validate_checkpoint_offset(checkpoint_offset, num_tokens)
     H = k.shape[2]
     M = CHUNK_TOKENS * H
     state = initial_state.float().clone()
     output = torch.empty(
         (num_tokens, heads, VALUE_HEAD_DIM), dtype=q.dtype, device=q.device
     )
-    checkpoint = state.clone() if checkpoint_offset == 0 else None
+    checkpoint: torch.Tensor | None = None
     if num_tokens == 0:
         return output, state, checkpoint
 
@@ -255,7 +274,7 @@ def chunk_mirror(
         u_r_op = _bf16(u_r) if bf16_mma else u_r
         state = state * lambda_c[:, None, None] + u_r_op.transpose(-1, -2) @ k_op
 
-        if end == checkpoint_offset:
+        if cp_offset > 0 and end == cp_offset:
             checkpoint = state.clone()
 
     return output, state, checkpoint
@@ -329,7 +348,7 @@ def prefill_gdp(
             A_log,
             dt_bias,
             initial_state=init_state,
-            checkpoint_offset=cp_off if cp_off > 0 else -1,
+            checkpoint_offset=cp_off,
             scale=scale_val,
             eps=eps,
             qk_l2norm=qk_l2norm,

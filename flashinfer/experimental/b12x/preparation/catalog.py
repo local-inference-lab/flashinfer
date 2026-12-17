@@ -142,6 +142,16 @@ TUNING_COMPONENTS = (
         variant="default",
     ),
     KernelTuningRegistration(
+        op_qualname="sequence.gdp_decode",
+        contract_ref="b12x.sequence.gdp_decode._tuning:TUNING",
+        variant="default",
+    ),
+    KernelTuningRegistration(
+        op_qualname="sequence.gdp_prefill",
+        contract_ref="b12x.sequence.gdp_prefill._tuning:TUNING",
+        variant="default",
+    ),
+    KernelTuningRegistration(
         op_qualname="sequence.mtp_feedback",
         contract_ref="b12x.sequence.mtp_feedback._tuning:TUNING",
         variant="default",

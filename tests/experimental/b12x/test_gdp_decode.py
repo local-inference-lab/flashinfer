@@ -853,3 +853,37 @@ def test_cuda_graph_capture_and_replay_decode_and_verify_commit() -> None:
         torch.testing.assert_close(output[:9], ref_out2[:9], rtol=1e-2, atol=2e-3)
         torch.testing.assert_close(state, ref_state2, rtol=1e-5, atol=1e-5)
         graph.reset()
+
+
+def test_multi_layer_commit_op_declares_mutable_schema_and_catalog_registration():
+    """Verify multi-layer commit op is mutable under torch.compile and registered in catalog."""
+    from b12x.preparation.catalog import get_tuning_contract
+
+    _ = gdp_decode.gdp_decode_multi_layer_commit_out
+    op = torch.ops.b12x.gdp_decode_multi_layer_commit.default
+    assert op._schema.is_mutable
+
+    contract = get_tuning_contract("sequence.gdp_decode")
+    assert contract.component_id == "sequence.gdp_decode"
+
+    with pytest.raises(ValueError, match="gridDim.x"):
+        gdp_decode.Caps(
+            device=torch.device("cuda", 0),
+            max_tokens=1,
+            max_seqs=1 << 24,
+            max_state_slots=1,
+            heads=32,
+            num_householder=1,
+            max_width=1,
+        )
+
+    bad_query = gdp_decode.GdpDecodeQuery(
+        heads=32,
+        num_householder=1,
+        max_seqs=1 << 24,
+        max_tokens=1,
+        max_width=1,
+        max_state_slots=1,
+    )
+    with pytest.raises(ValueError, match="gridDim.x"):
+        contract.validate_query(bad_query, None)

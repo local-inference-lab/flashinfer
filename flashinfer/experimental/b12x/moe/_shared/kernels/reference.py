@@ -402,6 +402,7 @@ def _trace_nvfp4_route(
     swiglu_clamp_after_silu: bool = False,
     swiglu_alpha: float | None = None,
     swiglu_beta: float | None = None,
+    relu2_clamp_scale: float | None = None,
     quant_scale_math: str = "direct_division",
 ) -> MoERouteTrace:
     activation, swiglu_limit, swiglu_alpha, swiglu_beta = (
@@ -411,6 +412,9 @@ def _trace_nvfp4_route(
             swiglu_alpha,
             swiglu_beta,
         )
+    )
+    relu2_clamp_scale = normalize_relu2_clamp_scale_for_activation(
+        activation, relu2_clamp_scale
     )
     block_size = 16
     fp8_e4m3_max = float(torch.finfo(torch.float8_e4m3fn).max)
@@ -471,7 +475,15 @@ def _trace_nvfp4_route(
             block_size=block_size,
         )
         fc1_out = (fc1_dequant @ x_dequant) * alpha_fc1
-        intermediate = torch.square(torch.relu(fc1_out)).to(torch.bfloat16).float()
+        intermediate = (
+            _apply_ungated_activation(
+                fc1_out,
+                activation=activation,
+                relu2_clamp_scale=relu2_clamp_scale,
+            )
+            .to(torch.bfloat16)
+            .float()
+        )
 
     int_dequant = _quantize_vec_to_fp4_dequant(
         intermediate,
@@ -536,6 +548,7 @@ def trace_moe_reference_nvfp4_route(
     swiglu_clamp_after_silu: bool = False,
     swiglu_alpha: float | None = None,
     swiglu_beta: float | None = None,
+    relu2_clamp_scale: float | None = None,
     quant_scale_math: str = "direct_division",
 ) -> MoERouteTrace:
     activation, swiglu_limit, swiglu_alpha, swiglu_beta = (
@@ -545,6 +558,9 @@ def trace_moe_reference_nvfp4_route(
             swiglu_alpha,
             swiglu_beta,
         )
+    )
+    relu2_clamp_scale = normalize_relu2_clamp_scale_for_activation(
+        activation, relu2_clamp_scale
     )
     del E
     _validate_reference_inputs(w1_fp4, I_tp, activation)
@@ -593,6 +609,7 @@ def trace_moe_reference_nvfp4_route(
         swiglu_clamp_after_silu=swiglu_clamp_after_silu,
         swiglu_alpha=swiglu_alpha,
         swiglu_beta=swiglu_beta,
+        relu2_clamp_scale=relu2_clamp_scale,
         quant_scale_math=quant_scale_math,
     )
 
@@ -617,6 +634,7 @@ def moe_reference_f32(
     swiglu_limit: float | None = None,
     swiglu_alpha: float | None = None,
     swiglu_beta: float | None = None,
+    relu2_clamp_scale: float | None = None,
 ) -> torch.Tensor:
     activation, swiglu_limit, swiglu_alpha, swiglu_beta = (
         _normalize_reference_swiglu_params(
@@ -625,6 +643,9 @@ def moe_reference_f32(
             swiglu_alpha,
             swiglu_beta,
         )
+    )
+    relu2_clamp_scale = normalize_relu2_clamp_scale_for_activation(
+        activation, relu2_clamp_scale
     )
     _validate_reference_inputs(w1_fp4, I_tp, activation)
     del E
@@ -753,7 +774,11 @@ def moe_reference_f32(
                     K,
                 )
                 fc1_out = (fc1_dequant @ x_dequant) * alpha_fc1
-                intermediate = torch.square(torch.relu(fc1_out))
+                intermediate = _apply_ungated_activation(
+                    fc1_out,
+                    activation=activation,
+                    relu2_clamp_scale=relu2_clamp_scale,
+                )
 
             int_dequant = quantize_vec_to_fp4_dequant(intermediate, gs_fc2)
             down_dequant = apply_block_scales(
@@ -787,6 +812,7 @@ def moe_reference_w4a16_f32(
     swiglu_clamp_after_silu: bool = False,
     swiglu_alpha: float | None = None,
     swiglu_beta: float | None = None,
+    relu2_clamp_scale: float | None = None,
 ) -> torch.Tensor:
     activation, swiglu_limit, swiglu_alpha, swiglu_beta = (
         _normalize_reference_swiglu_params(
@@ -795,6 +821,9 @@ def moe_reference_w4a16_f32(
             swiglu_alpha,
             swiglu_beta,
         )
+    )
+    relu2_clamp_scale = normalize_relu2_clamp_scale_for_activation(
+        activation, relu2_clamp_scale
     )
     _validate_reference_inputs(w1_fp4, I_tp, activation)
     del E
@@ -857,7 +886,11 @@ def moe_reference_w4a16_f32(
                     block_size=block_size,
                 )
                 fc1_out = (fc1_dequant @ x_f32) * alpha_fc1
-                intermediate = torch.square(torch.relu(fc1_out))
+                intermediate = _apply_ungated_activation(
+                    fc1_out,
+                    activation=activation,
+                    relu2_clamp_scale=relu2_clamp_scale,
+                )
 
             down_dequant = _apply_block_scales(
                 _dequant_fp4(w2_fp4[eid], K, I_tp, fp4_lut),
@@ -890,6 +923,7 @@ def moe_reference_w4a16_fp4_e8m0_k32(
     swiglu_limit: float | None = None,
     swiglu_alpha: float | None = None,
     swiglu_beta: float | None = None,
+    relu2_clamp_scale: float | None = None,
     w13_layout: str = "w31",
 ) -> torch.Tensor:
     activation, swiglu_limit, swiglu_alpha, swiglu_beta = (
@@ -899,6 +933,9 @@ def moe_reference_w4a16_fp4_e8m0_k32(
             swiglu_alpha,
             swiglu_beta,
         )
+    )
+    relu2_clamp_scale = normalize_relu2_clamp_scale_for_activation(
+        activation, relu2_clamp_scale
     )
     _validate_reference_inputs(w1_fp4, I_tp, activation)
     if int(E) != int(w1_fp4.shape[0]) or int(E) != int(w2_fp4.shape[0]):
@@ -989,7 +1026,11 @@ def moe_reference_w4a16_fp4_e8m0_k32(
                     block_size=block_size,
                 )
                 fc1_out = (fc1_dequant @ x_f32) * alpha_fc1
-                intermediate = torch.square(torch.relu(fc1_out))
+                intermediate = _apply_ungated_activation(
+                    fc1_out,
+                    activation=activation,
+                    relu2_clamp_scale=relu2_clamp_scale,
+                )
 
             down_dequant = _apply_block_scales(
                 _dequant_fp4(w2_fp4[eid], K, I_tp, fp4_lut),
@@ -1025,6 +1066,7 @@ def moe_reference_nvfp4(
     swiglu_clamp_after_silu: bool = False,
     swiglu_alpha: float | None = None,
     swiglu_beta: float | None = None,
+    relu2_clamp_scale: float | None = None,
     quant_scale_math: str = "direct_division",
 ) -> torch.Tensor:
     """Evaluate the routed NVFP4 reference on the GPU.
@@ -1045,6 +1087,9 @@ def moe_reference_nvfp4(
             swiglu_alpha,
             swiglu_beta,
         )
+    )
+    relu2_clamp_scale = normalize_relu2_clamp_scale_for_activation(
+        activation, relu2_clamp_scale
     )
     _validate_reference_inputs(w1_fp4, I_tp, activation)
     m = x.shape[0]
@@ -1076,6 +1121,7 @@ def moe_reference_nvfp4(
                 swiglu_clamp_after_silu=swiglu_clamp_after_silu,
                 swiglu_alpha=swiglu_alpha,
                 swiglu_beta=swiglu_beta,
+                relu2_clamp_scale=relu2_clamp_scale,
                 quant_scale_math=quant_scale_math,
             )
             assert trace.expert_idx == eid

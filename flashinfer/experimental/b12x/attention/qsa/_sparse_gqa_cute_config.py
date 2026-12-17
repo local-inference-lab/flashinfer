@@ -9,6 +9,7 @@ from ..paged._selected_forward_config import (
     MAX_SPLITS as NUM_SPLITS,
     MIN_SELECTION_WIDTH,
     SELECTION_WIDTH,
+    is_page_token_head_layout as _is_page_token_head_layout,
 )
 
 BLOCK_N = 16
@@ -18,24 +19,6 @@ MAX_SPLIT_ROWS = 128
 def split_row_limit(kv_heads: int) -> int:
     # Single-head shards need more rows to fill the GPU without splitting.
     return MAX_SPLIT_ROWS if int(kv_heads) == 1 else 64
-
-
-def _is_page_token_head_layout(tensor: torch.Tensor) -> bool:
-    """Accept a strided outer page with non-overlapping inner cache rows."""
-    if tensor.ndim != 4 or int(tensor.stride(3)) != 1:
-        return False
-    _, page_size, kv_heads, head_dim = map(int, tensor.shape)
-    page_stride, token_stride, head_stride, _ = map(int, tensor.stride())
-    if min(page_stride, token_stride, head_stride) <= 0:
-        return False
-    head_span = head_dim
-    token_span = (kv_heads - 1) * head_stride + head_span
-    page_span = (page_size - 1) * token_stride + token_span
-    return (
-        head_stride >= head_span
-        and token_stride >= token_span
-        and page_stride >= page_span
-    )
 
 
 def is_qwen_geometry(

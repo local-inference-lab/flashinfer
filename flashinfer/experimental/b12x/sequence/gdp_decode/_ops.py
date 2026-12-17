@@ -226,7 +226,7 @@ def _fake_commit(
 
 @torch.library.custom_op(
     "b12x::gdp_decode_multi_layer_commit",
-    mutates_args=(),
+    mutates_args="unknown",
 )
 def gdp_decode_multi_layer_commit_out(
     scratch: torch.Tensor,

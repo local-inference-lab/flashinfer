@@ -1104,3 +1104,246 @@ def test_cuda_graph_capture_and_replay_with_mutated_inputs():
             tensors["output"][:live2].float() - ref_out2[:live2].float()
         ).abs().max().item() < 6e-3
         assert (tensors["recurrent_state"] - ref_state2).abs().max().item() < 8e-3
+
+
+def test_prefill_catalog_registration_and_reference_checkpoint_validation():
+    """Verify catalog registration and strict reference checkpoint offset semantics."""
+    from b12x.preparation.catalog import get_tuning_contract
+
+    contract = get_tuning_contract("sequence.gdp_prefill")
+    assert contract.component_id == "sequence.gdp_prefill"
+
+    T, heads, H = 20, 2, 2
+    gen = torch.Generator(device="cpu").manual_seed(42)
+    q = torch.randn((T, heads, 128), dtype=torch.bfloat16, generator=gen) * 0.25
+    k = torch.randn((T, heads, H, 128), dtype=torch.bfloat16, generator=gen) * 0.25
+    v = torch.randn((T, heads, H, 64), dtype=torch.bfloat16, generator=gen) * 0.25
+    a = -torch.rand((T, heads), dtype=torch.float32, generator=gen) * 0.1
+    b = torch.rand((T, heads, H), dtype=torch.float32, generator=gen) * 0.5
+    init = torch.randn((heads, 64, 128), dtype=torch.float32, generator=gen) * 0.1
+
+    # checkpoint_offset == 0 disables checkpoint export (does not return initial_state).
+    _, _, cp_rec = gdp_prefill.reference.recurrent_gdp(
+        q,
+        k,
+        v,
+        a,
+        b,
+        None,
+        None,
+        initial_state=init,
+        checkpoint_offset=0,
+        fused_gate=False,
+    )
+    _, _, cp_mir = gdp_prefill.reference.chunk_mirror(
+        q,
+        k,
+        v,
+        a,
+        b,
+        None,
+        None,
+        initial_state=init,
+        checkpoint_offset=0,
+        fused_gate=False,
+    )
+    assert cp_rec is None
+    assert cp_mir is None
+
+    # Valid chunk-aligned checkpoint offset matches across both oracles.
+    _, _, cp_rec16 = gdp_prefill.reference.recurrent_gdp(
+        q,
+        k,
+        v,
+        a,
+        b,
+        None,
+        None,
+        initial_state=init,
+        checkpoint_offset=16,
+        fused_gate=False,
+    )
+    _, _, cp_mir16 = gdp_prefill.reference.chunk_mirror(
+        q,
+        k,
+        v,
+        a,
+        b,
+        None,
+        None,
+        initial_state=init,
+        checkpoint_offset=16,
+        fused_gate=False,
+        bf16_mma=False,
+    )
+    assert cp_rec16 is not None and cp_mir16 is not None
+    torch.testing.assert_close(cp_rec16, cp_mir16, rtol=1e-4, atol=1e-4)
+
+    # Out-of-range and non-multiple-of-16 offsets fail closed.
+    for bad_offset in (-1, 10, 20, 32):
+        with pytest.raises(ValueError, match="checkpoint_offset"):
+            gdp_prefill.reference.recurrent_gdp(
+                q,
+                k,
+                v,
+                a,
+                b,
+                None,
+                None,
+                initial_state=init,
+                checkpoint_offset=bad_offset,
+                fused_gate=False,
+            )
+        with pytest.raises(ValueError, match="checkpoint_offset"):
+            gdp_prefill.reference.chunk_mirror(
+                q,
+                k,
+                v,
+                a,
+                b,
+                None,
+                None,
+                initial_state=init,
+                checkpoint_offset=bad_offset,
+                fused_gate=False,
+            )
+
+
+def test_gpu_recurrence_clamps_live_seqs_and_guards_partial_chunk_checkpoints():
+    """Verify _RecurrenceKernel clamps num_seqs > seq_capacity and skips out-of-range checkpoints."""
+    require_b12x()
+    device = torch.device("cuda")
+    heads = 4
+    # Seq 0: partial tail chunk (len=10) with out-of-range cp_offset=16 (must NOT write slot 8).
+    # Seq 1: multi-chunk (len=35) with valid cp_offset=32 (MUST write slot 9).
+    # Seq 2: empty sequence (len=0), with num_seqs[0] deliberately set > seq_capacity.
+    seq_lens = [10, 35, 0]
+    tensors = _make_inputs(
+        device=device,
+        seq_lens=seq_lens,
+        heads=heads,
+        num_householder=3,
+        max_state_slots=12,
+        initial_slots=[1, 2, 3],
+        final_slots=[4, 5, 6],
+        seed=909,
+    )
+    sentinel = torch.full((heads, 64, 128), -123.5, dtype=torch.float32, device=device)
+    tensors["recurrent_state"][8].copy_(sentinel)
+    tensors["recurrent_state"][9].copy_(sentinel)
+    tensors["checkpoint_state_indices"] = torch.tensor(
+        [8, 9, -1], dtype=torch.int32, device=device
+    )
+    tensors["checkpoint_offsets"] = torch.tensor(
+        [16, 32, 0], dtype=torch.int32, device=device
+    )
+
+    ref_out, ref_state = _mistral_gdp_reference_packed(
+        tensors["q"],
+        tensors["k"],
+        tensors["v"],
+        tensors["a"],
+        tensors["b"],
+        tensors["A_log"],
+        tensors["dt_bias"],
+        tensors["recurrent_state"],
+        tensors["cu_seqlens"],
+        tensors["initial_state_indices"],
+        tensors["final_state_indices"],
+        num_seqs=len(seq_lens),
+        checkpoint_state_indices=tensors["checkpoint_state_indices"],
+        checkpoint_offsets=tensors["checkpoint_offsets"],
+    )
+
+    caps = gdp_prefill.Caps(
+        device=device,
+        max_tokens=sum(seq_lens),
+        max_seqs=len(seq_lens),
+        max_state_slots=12,
+        heads=heads,
+        num_householder=3,
+        checkpoint_export=True,
+    )
+    _, binding = _prepare(caps, tensors)
+    # Deliberately set num_seqs > seq_capacity to verify _RecurrenceKernel clamps live_seqs.
+    tensors["num_seqs"].fill_(len(seq_lens) + 17)
+    out = gdp_prefill.run(binding)
+    torch.cuda.synchronize()
+
+    assert (out.float() - ref_out.float()).abs().max().item() < 6e-3
+    assert (tensors["recurrent_state"] - ref_state).abs().max().item() < 8e-3
+    # Partial tail chunk (len=10) must NOT write checkpoint slot 8 at offset 16.
+    assert torch.equal(tensors["recurrent_state"][8], sentinel)
+    # Valid chunk-aligned checkpoint at offset 32 (len=35) must match reference.
+    assert (tensors["recurrent_state"][9] - ref_state[9]).abs().max().item() < 8e-3
+    # Empty sequence 2 must copy initial slot 3 -> final slot 6 cleanly without OOB.
+    assert torch.equal(tensors["recurrent_state"][6], tensors["recurrent_state"][3])
+
+
+def test_gpu_sm121_window_budget_geometry_parity_on_sm120():
+    """Exercise the SM121 16 MiB window-budget default_config tiling geometry on SM120."""
+    require_b12x()
+    from b12x.preparation import DeviceIdentity
+    from b12x.sequence.gdp_prefill._tuning import (
+        SM121_WINDOW_BYTES_BUDGET,
+        _default_config,
+    )
+
+    device = torch.device("cuda")
+    heads = 16
+    H = 3
+    seq_lens = [128, 128]
+    tensors = _make_inputs(
+        device=device,
+        seq_lens=seq_lens,
+        heads=heads,
+        num_householder=H,
+        max_state_slots=8,
+        initial_slots=[-1, 1],
+        final_slots=[2, 3],
+        seed=919,
+    )
+    caps = gdp_prefill.Caps(
+        device=device,
+        max_tokens=sum(seq_lens),
+        max_seqs=len(seq_lens),
+        max_state_slots=8,
+        heads=heads,
+        num_householder=H,
+    )
+    sm121 = DeviceIdentity("nvidia", (12, 1), 48, "NVIDIA GB10")
+    query = gdp_prefill.GdpPrefillQuery(
+        heads=heads,
+        num_householder=H,
+        max_tokens=sum(seq_lens),
+        max_seqs=len(seq_lens),
+        max_state_slots=8,
+    )
+    sm121_cfg = _default_config(query, sm121)
+    assert sm121_cfg.window_tiles >= 1
+    assert (
+        sm121_cfg.window_tiles
+        * heads
+        * gdp_prefill._tuning.RecordLayout.for_householder(H).record_bytes
+        <= SM121_WINDOW_BYTES_BUDGET
+    )
+
+    ref_out, ref_state = _mistral_gdp_reference_packed(
+        tensors["q"],
+        tensors["k"],
+        tensors["v"],
+        tensors["a"],
+        tensors["b"],
+        tensors["A_log"],
+        tensors["dt_bias"],
+        tensors["recurrent_state"],
+        tensors["cu_seqlens"],
+        tensors["initial_state_indices"],
+        tensors["final_state_indices"],
+        num_seqs=len(seq_lens),
+    )
+    _, binding = _prepare(caps, tensors, override=sm121_cfg)
+    out = gdp_prefill.run(binding)
+    torch.cuda.synchronize()
+    assert (out.float() - ref_out.float()).abs().max().item() < 6e-3
+    assert (tensors["recurrent_state"] - ref_state).abs().max().item() < 8e-3

@@ -1608,3 +1608,63 @@ def test_dsa_indexer_4head_topk2048_cuda_graph_replay(mode: str, rows: int) -> N
                 rtol=1e-4,
                 atol=1e-4,
             )
+
+
+def test_cpu_qsa_contract_and_tuning_error_messages_report_min_selection_width():
+    """Verify QSA contract and tuning error strings report selection_width>=2048."""
+    from b12x.attention.qsa._contract import Caps as QsaCaps
+    from b12x.attention.qsa._tuning import QsaQuery, _validate_query
+    from b12x.preparation import FrozenMapping
+
+    with pytest.raises(NotImplementedError, match="selection_width>=2048"):
+        QsaCaps(
+            device=torch.device("cuda", 0),
+            q_heads=16,
+            kv_heads=2,
+            head_dim=256,
+            index_heads=4,
+            index_kv_heads=1,
+            index_head_dim=128,
+            index_rotary_dim=128,
+            main_page_size=16,
+            compressed_page_size=8,
+            max_batch=1,
+            max_raw_state_slots=1,
+            max_q_rows=1,
+            max_seq_len=4096,
+            num_main_cache_pages=16,
+            num_compressed_cache_pages=4,
+            max_speculative_tokens=1,
+            compress_ratio=2,
+            budget=1024,
+        )
+
+    bad_query = QsaQuery(
+        q_dtype="bfloat16",
+        kv_dtype="bfloat16",
+        q_heads=16,
+        kv_heads=2,
+        head_dim=256,
+        index_heads=4,
+        index_kv_heads=1,
+        index_head_dim=128,
+        index_rotary_dim=128,
+        main_page_size=16,
+        compressed_page_size=8,
+        max_batch=1,
+        max_raw_state_slots=1,
+        max_q_rows=1,
+        max_seq_len=4096,
+        num_main_cache_pages=16,
+        num_compressed_cache_pages=4,
+        max_speculative_tokens=1,
+        compress_ratio=2,
+        budget=1024,
+        position_axes=1,
+        mrope_interleaved=False,
+        mrope_sections=None,
+        rms_norm_eps=1e-6,
+        abi=FrozenMapping(),
+    )
+    with pytest.raises(ValueError, match="selection_width>=2048"):
+        _validate_query(bad_query, None)

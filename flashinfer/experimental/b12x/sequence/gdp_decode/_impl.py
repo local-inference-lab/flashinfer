@@ -27,12 +27,16 @@ from ._ops import (
     gdp_verify_out,
 )
 from ._tuning import (
+    BLOCK_V_CHOICES,
     GdpDecodeConfig,
     KEY_HEAD_DIM,
     MAX_HOUSEHOLDER,
     MAX_WIDTH,
     VALUE_HEAD_DIM,
 )
+
+_CUDA_MAX_GRID_X = (1 << 31) - 1
+_MAX_TILES_V = VALUE_HEAD_DIM // min(BLOCK_V_CHOICES)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -81,6 +85,11 @@ class Caps:
             raise ValueError(
                 f"max_tokens ({self.max_tokens}) must not exceed max_seqs * max_width "
                 f"({self.max_seqs} * {self.max_width})"
+            )
+        if self.max_seqs * self.heads * _MAX_TILES_V > _CUDA_MAX_GRID_X:
+            raise ValueError(
+                f"GDP decode grid size exceeds CUDA gridDim.x limit ({_CUDA_MAX_GRID_X}): "
+                f"max_seqs={self.max_seqs}, heads={self.heads}"
             )
         if (
             int(self.key_head_dim) != KEY_HEAD_DIM
@@ -674,6 +683,13 @@ def _bind_multi_layer_commit(
     batch = positive("batch", source_state_indices.shape[0])
     if batch > caps.max_seqs:
         raise ValueError(f"batch ({batch}) exceeds planned max_seqs ({caps.max_seqs})")
+    tiles_v = VALUE_HEAD_DIM // layout.config.block_v
+    if batch * layers * caps.heads * tiles_v > _CUDA_MAX_GRID_X:
+        raise ValueError(
+            f"GDP multi-layer commit grid size exceeds CUDA gridDim.x limit "
+            f"({_CUDA_MAX_GRID_X}): batch={batch}, layers={layers}, "
+            f"heads={caps.heads}, tiles_v={tiles_v}"
+        )
     _require_1d_indices(
         "source_state_indices",
         source_state_indices,

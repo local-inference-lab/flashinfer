@@ -304,8 +304,8 @@ def _encode_query(query: GdpPrefillQuery) -> dict[str, object]:
 
 TUNING = TuningContract(
     component_id="sequence.gdp_prefill",
-    query_schema_version=1,
-    config_schema_version=1,
+    query_schema_version=22,
+    config_schema_version=22,
     query_fields=_KEY_FIELDS,
     config_fields=frozenset({"backend", "v_split", "stages", "window_tiles"}),
     encode_query=_encode_query,

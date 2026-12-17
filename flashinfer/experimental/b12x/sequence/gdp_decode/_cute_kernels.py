@@ -276,7 +276,7 @@ class _GdpDecodeKernel:
             has_lower_bound,
             decay_lower_bound,
         ).launch(
-            grid=(self.tiles_v, seq_capacity * Int32(self.heads), 1),
+            grid=(seq_capacity * Int32(self.heads) * Int32(self.tiles_v), 1, 1),
             block=(self.threads, 1, 1),
             stream=stream,
         )
@@ -318,10 +318,11 @@ class _GdpDecodeKernel:
         has_lower_bound: Int32,
         decay_lower_bound: Float32,
     ):
-        tile, req_head, _ = cute.arch.block_idx()
+        work_idx, _, _ = cute.arch.block_idx()
         tid, _, _ = cute.arch.thread_idx()
-        tile = Int32(tile)
-        req_head = Int32(req_head)
+        work_idx = Int32(work_idx)
+        tile = work_idx % Int32(self.tiles_v)
+        req_head = work_idx // Int32(self.tiles_v)
         tid = Int32(tid)
         request = req_head // Int32(self.heads)
         head = req_head % Int32(self.heads)
@@ -811,7 +812,7 @@ class _GdpCommitKernel:
             has_boundary,
             batch,
         ).launch(
-            grid=(self.tiles_v, batch * Int32(self.heads), 1),
+            grid=(batch * Int32(self.heads) * Int32(self.tiles_v), 1, 1),
             block=(self.threads, 1, 1),
             stream=stream,
         )
@@ -839,9 +840,11 @@ class _GdpCommitKernel:
         has_boundary: Int32,
         batch: Int32,
     ):
-        tile, req_head, _ = cute.arch.block_idx()
+        work_idx, _, _ = cute.arch.block_idx()
         tid, _, _ = cute.arch.thread_idx()
-        tile, req_head, tid = Int32(tile), Int32(req_head), Int32(tid)
+        work_idx, tid = Int32(work_idx), Int32(tid)
+        tile = work_idx % Int32(self.tiles_v)
+        req_head = work_idx // Int32(self.tiles_v)
         request = req_head // Int32(self.heads)
         head = req_head % Int32(self.heads)
         lane = tid % Int32(32)
@@ -1102,8 +1105,9 @@ class _GdpMultiLayerCommitKernel:
             bnd_idx_stride,
             has_boundary,
             batch,
+            layers,
         ).launch(
-            grid=(self.tiles_v, batch, layers * Int32(self.heads)),
+            grid=(batch * layers * Int32(self.heads) * Int32(self.tiles_v), 1, 1),
             block=(self.threads, 1, 1),
             stream=stream,
         )
@@ -1133,15 +1137,16 @@ class _GdpMultiLayerCommitKernel:
         bnd_idx_stride: Int64,
         has_boundary: Int32,
         batch: Int32,
+        layers: Int32,
     ):
-        tile, request, layer_head = cute.arch.block_idx()
+        work_idx, _, _ = cute.arch.block_idx()
         tid, _, _ = cute.arch.thread_idx()
-        tile, request, layer_head, tid = (
-            Int32(tile),
-            Int32(request),
-            Int32(layer_head),
-            Int32(tid),
-        )
+        work_idx, tid = Int32(work_idx), Int32(tid)
+        tile = work_idx % Int32(self.tiles_v)
+        req_layer_head = work_idx // Int32(self.tiles_v)
+        layer_heads = layers * Int32(self.heads)
+        request = req_layer_head // layer_heads
+        layer_head = req_layer_head % layer_heads
         layer = layer_head // Int32(self.heads)
         head = layer_head % Int32(self.heads)
         lane = tid % Int32(32)

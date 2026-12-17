@@ -12,6 +12,7 @@ from b12x.preparation._efficiency import (
 from ..paged._controls import FP8_DIRECT_KV_WARPS, use_selected_forward_fp8
 from ._sparse_gqa_cute_config import (
     BLOCK_N as _QWEN_CUTE_BLOCK_N,
+    MIN_SELECTION_WIDTH as _QWEN_CUTE_MIN_SELECTION_WIDTH,
     NUM_SPLITS as _QWEN_CUTE_NUM_SPLITS,
     is_qwen_geometry,
     split_row_limit,
@@ -244,7 +245,7 @@ def _validate_query(
         raise ValueError(
             "QSA requires the native CuTe sparse-GQA geometry: positive "
             "q_heads divisible by kv_heads, head_dim=256, and "
-            "selection_width>=2051"
+            f"selection_width>={_QWEN_CUTE_MIN_SELECTION_WIDTH}"
         )
     if not isinstance(query.selected_forward_fp8, bool):
         raise ValueError("QSA selected_forward_fp8 must be a bool")

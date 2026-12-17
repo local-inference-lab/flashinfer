@@ -52,11 +52,7 @@ from b12x.preparation import DeviceIdentity, PreparationSession, PreparedCall
 
 from .conftest import require_b12x
 
-_NEMOCHONK_SNAPSHOT = Path(
-    "/home/luke/.cache/huggingface/hub/"
-    "models--mistralai--NemoChonk-Nano-95B-A7B-Preview/"
-    "snapshots/9cd610c3f4de49ebdaed5ca745acee74757713d6"
-)
+_NEMOCHONK_SNAPSHOT_ENV = "B12X_NEMOCHONK_SNAPSHOT"
 _NEMOCHONK_E = 512
 _NEMOCHONK_TOP_K = 10
 _NEMOCHONK_K = 768
@@ -241,11 +237,17 @@ def _run_prepared_clamped_relu2(
 
 
 def _load_real_nemochonk_layer5(device: torch.device):
-    if not _NEMOCHONK_SNAPSHOT.is_dir():
-        pytest.skip(f"NemoChonk checkpoint snapshot not found at {_NEMOCHONK_SNAPSHOT}")
+    snapshot_env = os.environ.get(_NEMOCHONK_SNAPSHOT_ENV)
+    if not snapshot_env:
+        pytest.skip(
+            f"Set {_NEMOCHONK_SNAPSHOT_ENV} to a local NemoChonk snapshot directory to run real checkpoint parity"
+        )
+    snapshot_dir = Path(snapshot_env)
+    if not snapshot_dir.is_dir():
+        pytest.skip(f"NemoChonk checkpoint snapshot not found at {snapshot_dir}")
     safetensors = pytest.importorskip("safetensors")
-    shard1 = _NEMOCHONK_SNAPSHOT / "consolidated-00001-of-00004.safetensors"
-    shard2 = _NEMOCHONK_SNAPSHOT / "consolidated-00002-of-00004.safetensors"
+    shard1 = snapshot_dir / "consolidated-00001-of-00004.safetensors"
+    shard2 = snapshot_dir / "consolidated-00002-of-00004.safetensors"
     if not shard1.is_file() or not shard2.is_file():
         pytest.skip("NemoChonk safetensors shards 1-2 not present locally")
 
@@ -1108,3 +1110,310 @@ def test_gpu_cuda_graph_capture_and_replay_zero_alloc(
         else:
             assert compare_to_reference(replayed_second, eager_second).cos >= 0.9995
         assert compare_to_reference(replayed_second, eager_first).cos < 0.5
+
+
+def test_cpu_nvfp4_and_w4a16_references_handle_clamped_relu2():
+    """Shared NVFP4/W4A16 reference helpers fail closed without scale and clamp when given one."""
+    from b12x.moe._shared.kernels.reference import (
+        moe_reference_f32,
+        moe_reference_nvfp4,
+        moe_reference_w4a16_f32,
+        moe_reference_w4a16_fp4_e8m0_k32,
+        trace_moe_reference_nvfp4_route,
+    )
+
+    e, m, k, n, top_k = 1, 1, 32, 32, 1
+    x = torch.full((m, k), 4.0, dtype=torch.bfloat16)
+    # Packed FP4 nibble 0x77 -> (6.0, 6.0) so FC1 output is strongly positive.
+    w1_fp4 = torch.full((e, n, k // 2), 0x77, dtype=torch.uint8)
+    w2_fp4 = torch.full((e, k, n // 2), 0x22, dtype=torch.uint8)
+    # Swizzled E4M3 block scales (128x4 blocks): fill with 1.0 in float8_e4m3fn.
+    sf_one = torch.ones((128, 4), dtype=torch.float8_e4m3fn).view(torch.uint8)
+    w1_sf = sf_one.unsqueeze(0).clone()
+    w2_sf = sf_one.unsqueeze(0).clone()
+    w1_e8m0 = torch.full((e, n, k // 32), 127, dtype=torch.uint8)
+    w2_e8m0 = torch.full((e, k, n // 32), 127, dtype=torch.uint8)
+    alphas = torch.ones((e,), dtype=torch.float32)
+    gscale = torch.ones((e,), dtype=torch.float32)
+    topk_ids = torch.zeros((m, top_k), dtype=torch.int32)
+    topk_weights = torch.ones((m, top_k), dtype=torch.float32)
+
+    # All four reference paths must fail closed when relu2_clamp_scale is omitted.
+    with pytest.raises(ValueError, match="relu2_clamp_scale"):
+        trace_moe_reference_nvfp4_route(
+            x,
+            w1_fp4,
+            w1_sf,
+            alphas,
+            w2_fp4,
+            w2_sf,
+            alphas,
+            gscale,
+            gscale,
+            topk_ids,
+            topk_weights,
+            e,
+            k,
+            n,
+            token_idx=0,
+            route_idx=0,
+            activation=CLAMPED_RELU2,
+        )
+    with pytest.raises(ValueError, match="relu2_clamp_scale"):
+        moe_reference_nvfp4(
+            x,
+            w1_fp4,
+            w1_sf,
+            alphas,
+            w2_fp4,
+            w2_sf,
+            alphas,
+            gscale,
+            gscale,
+            topk_ids,
+            topk_weights,
+            e,
+            k,
+            n,
+            activation=CLAMPED_RELU2,
+        )
+    with pytest.raises(ValueError, match="relu2_clamp_scale"):
+        moe_reference_f32(
+            x,
+            w1_fp4,
+            w1_sf,
+            alphas,
+            w2_fp4,
+            w2_sf,
+            alphas,
+            gscale,
+            gscale,
+            topk_ids,
+            topk_weights,
+            e,
+            k,
+            n,
+            activation=CLAMPED_RELU2,
+        )
+    with pytest.raises(ValueError, match="relu2_clamp_scale"):
+        moe_reference_w4a16_f32(
+            x,
+            w1_fp4,
+            w1_sf,
+            alphas,
+            w2_fp4,
+            w2_sf,
+            alphas,
+            topk_ids,
+            topk_weights,
+            e,
+            k,
+            n,
+            activation=CLAMPED_RELU2,
+        )
+    with pytest.raises(ValueError, match="relu2_clamp_scale"):
+        moe_reference_w4a16_fp4_e8m0_k32(
+            x,
+            w1_fp4,
+            w1_e8m0,
+            alphas,
+            w2_fp4,
+            w2_e8m0,
+            alphas,
+            topk_ids,
+            topk_weights,
+            e,
+            k,
+            n,
+            activation=CLAMPED_RELU2,
+        )
+
+    # With a small clamp scale, each reference produces strictly smaller outputs than unclamped relu2.
+    unclamped_nvfp4 = moe_reference_nvfp4(
+        x,
+        w1_fp4,
+        w1_sf,
+        alphas,
+        w2_fp4,
+        w2_sf,
+        alphas,
+        gscale,
+        gscale,
+        topk_ids,
+        topk_weights,
+        e,
+        k,
+        n,
+        activation="relu2",
+    )
+    clamped_nvfp4 = moe_reference_nvfp4(
+        x,
+        w1_fp4,
+        w1_sf,
+        alphas,
+        w2_fp4,
+        w2_sf,
+        alphas,
+        gscale,
+        gscale,
+        topk_ids,
+        topk_weights,
+        e,
+        k,
+        n,
+        activation=CLAMPED_RELU2,
+        relu2_clamp_scale=2.0,
+    )
+    assert (
+        clamped_nvfp4.float().abs().max().item()
+        < unclamped_nvfp4.float().abs().max().item()
+    )
+
+    unclamped_f32 = moe_reference_f32(
+        x,
+        w1_fp4,
+        w1_sf,
+        alphas,
+        w2_fp4,
+        w2_sf,
+        alphas,
+        gscale,
+        gscale,
+        topk_ids,
+        topk_weights,
+        e,
+        k,
+        n,
+        activation="relu2",
+    )
+    clamped_f32 = moe_reference_f32(
+        x,
+        w1_fp4,
+        w1_sf,
+        alphas,
+        w2_fp4,
+        w2_sf,
+        alphas,
+        gscale,
+        gscale,
+        topk_ids,
+        topk_weights,
+        e,
+        k,
+        n,
+        activation=CLAMPED_RELU2,
+        relu2_clamp_scale=2.0,
+    )
+    assert clamped_f32.abs().max().item() < unclamped_f32.abs().max().item()
+
+    unclamped_w4a16 = moe_reference_w4a16_f32(
+        x,
+        w1_fp4,
+        w1_sf,
+        alphas,
+        w2_fp4,
+        w2_sf,
+        alphas,
+        topk_ids,
+        topk_weights,
+        e,
+        k,
+        n,
+        activation="relu2",
+    )
+    clamped_w4a16 = moe_reference_w4a16_f32(
+        x,
+        w1_fp4,
+        w1_sf,
+        alphas,
+        w2_fp4,
+        w2_sf,
+        alphas,
+        topk_ids,
+        topk_weights,
+        e,
+        k,
+        n,
+        activation=CLAMPED_RELU2,
+        relu2_clamp_scale=2.0,
+    )
+    assert clamped_w4a16.abs().max().item() < unclamped_w4a16.abs().max().item()
+
+    unclamped_k32 = moe_reference_w4a16_fp4_e8m0_k32(
+        x,
+        w1_fp4,
+        w1_e8m0,
+        alphas,
+        w2_fp4,
+        w2_e8m0,
+        alphas,
+        topk_ids,
+        topk_weights,
+        e,
+        k,
+        n,
+        activation="relu2",
+    )
+    clamped_k32 = moe_reference_w4a16_fp4_e8m0_k32(
+        x,
+        w1_fp4,
+        w1_e8m0,
+        alphas,
+        w2_fp4,
+        w2_e8m0,
+        alphas,
+        topk_ids,
+        topk_weights,
+        e,
+        k,
+        n,
+        activation=CLAMPED_RELU2,
+        relu2_clamp_scale=2.0,
+    )
+    assert clamped_k32.abs().max().item() < unclamped_k32.abs().max().item()
+
+
+def test_cpu_moe_decode_query_validates_relu2_clamp_scale():
+    """_validate_query rejects invalid relu2_clamp_scale on direct MoeDecodeQuery instances."""
+    from dataclasses import replace
+
+    from b12x.moe.fused_moe._tuning import MoeDecodeQuery, _validate_query
+    from b12x.preparation import FrozenMapping
+
+    base = MoeDecodeQuery(
+        quant_mode="w4a8",
+        quant_modes=("w4a8",),
+        source_format="mxfp4_e8m0_k32",
+        activation=CLAMPED_RELU2,
+        io_dtype="bfloat16",
+        num_experts=64,
+        hidden_size=768,
+        intermediate_size=1024,
+        top_k=8,
+        num_tokens=16,
+        routed_rows=128,
+        route_num_experts=None,
+        route_logits_dtype=None,
+        apply_router_weight_on_input=False,
+        collect_activation_amax=False,
+        deterministic_output=False,
+        swiglu_limit=None,
+        swiglu_alpha=1.0,
+        swiglu_beta=0.0,
+        w13_layout="w13",
+        weight_layouts=("w4a8_rp",),
+        w4a16_weight_layout=None,
+        w4a16_scale_format=None,
+        w4a16_block_size_m=None,
+        fast_math=True,
+        numerical_recipe=None,
+        controls=FrozenMapping(),
+        relu2_clamp_scale=16.0,
+    )
+    _validate_query(base, None)
+    with pytest.raises(ValueError, match="relu2_clamp_scale"):
+        _validate_query(replace(base, relu2_clamp_scale=None), None)
+    with pytest.raises(ValueError, match="relu2_clamp_scale"):
+        _validate_query(replace(base, relu2_clamp_scale=-1.0), None)
+    with pytest.raises(ValueError, match="relu2_clamp_scale"):
+        _validate_query(replace(base, activation="relu2", relu2_clamp_scale=16.0), None)

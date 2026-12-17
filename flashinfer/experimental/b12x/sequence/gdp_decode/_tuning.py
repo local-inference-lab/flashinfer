@@ -108,6 +108,12 @@ def _validate_query(query: GdpDecodeQuery, _device: DeviceIdentity | None) -> No
             f"GDP decode max_tokens ({query.max_tokens}) exceeds max_seqs * max_width "
             f"({query.max_seqs} * {query.max_width})"
         )
+    max_tiles_v = VALUE_HEAD_DIM // min(BLOCK_V_CHOICES)
+    if query.max_seqs * query.heads * max_tiles_v > (1 << 31) - 1:
+        raise ValueError(
+            f"GDP decode grid size exceeds CUDA gridDim.x limit: "
+            f"max_seqs={query.max_seqs}, heads={query.heads}"
+        )
     for flag in ("qk_l2norm", "fused_gate", "recover_speculative_state"):
         if type(getattr(query, flag)) is not bool:
             raise TypeError(f"GDP decode {flag} must be boolean")
@@ -166,8 +172,8 @@ def _encode_query(query: GdpDecodeQuery) -> dict[str, object]:
 
 TUNING = TuningContract(
     component_id="sequence.gdp_decode",
-    query_schema_version=1,
-    config_schema_version=1,
+    query_schema_version=22,
+    config_schema_version=22,
     query_fields=_KEY_FIELDS,
     config_fields=frozenset({"backend", "block_v"}),
     encode_query=_encode_query,

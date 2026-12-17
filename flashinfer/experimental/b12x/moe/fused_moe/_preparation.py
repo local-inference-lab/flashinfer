@@ -1514,6 +1514,15 @@ def _trellis_kernel_options(plan) -> tuple[str | None, bool, bool]:
     return PROCEDURAL_NPK, True, True
 
 
+def _clamped_relu2_options(plan) -> dict[str, float]:
+    relu2_clamp_scale = getattr(plan, "relu2_clamp_scale", None)
+    return (
+        {"relu2_clamp_scale": relu2_clamp_scale}
+        if relu2_clamp_scale is not None
+        else {}
+    )
+
+
 def _program_carriers(
     scratch,
     caps,
@@ -1536,12 +1545,7 @@ def _program_carriers(
     if scratch._prewarmed_route_pack_launches is not None:
         launches.extend(scratch._prewarmed_route_pack_launches.carriers())
     plan = scratch.launch_plan
-    relu2_clamp_scale = getattr(plan, "relu2_clamp_scale", None)
-    clamped_relu2_options = (
-        {"relu2_clamp_scale": relu2_clamp_scale}
-        if relu2_clamp_scale is not None
-        else {}
-    )
+    clamped_relu2_options = _clamped_relu2_options(plan)
     if plan.implementation == "w4a16" and not scratch.full_rotation:
         launches.extend(
             (w4a16_launches or _w4a16_primary_launches(scratch, caps)).carriers()
@@ -1951,12 +1955,7 @@ def compile_fused_moe_split_phases(
     caps = _lower_caps(query, config, weight_plan, torch.device("cuda", ordinal))
     scratch = plan_tp_moe_scratch(caps, prewarm_launches=False)
     plan = scratch.launch_plan
-    relu2_clamp_scale = getattr(plan, "relu2_clamp_scale", None)
-    clamped_relu2_options = (
-        {"relu2_clamp_scale": relu2_clamp_scale}
-        if relu2_clamp_scale is not None
-        else {}
-    )
+    clamped_relu2_options = _clamped_relu2_options(plan)
     if not (
         _plan_shares_csf_sfb(plan, caps)
         or (
