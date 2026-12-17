@@ -7,6 +7,7 @@ import b12x.moe._shared.kernels.w4a16.kernel.direct_launch as _module_moe__share
 
 from b12x._lib.quant.block_codec import BLOCK_CODECS
 
+import math
 import os
 import logging
 import time
@@ -47,7 +48,9 @@ from b12x.moe._shared.routing import (
     _validate_score_options,
 )
 from b12x.moe._shared.kernels.relu2 import (
+    MoEDynamicKernelClampedRelu2,
     MoEDynamicKernelRelu2,
+    MoEMicroKernelClampedRelu2,
     MoEMicroKernelRelu2,
 )
 from b12x.moe._shared.kernels.silu import (
@@ -65,12 +68,14 @@ from b12x.moe._shared.kernels.situ import (
     MoEMicroKernelSitu,
 )
 from b12x.moe._shared.kernels.activations import (
+    CLAMPED_RELU2,
     GEGLU,
     SITU,
     SWIGLUOAI_UNINTERLEAVE,
     is_gated_moe_activation,
     moe_activation_w1_rows,
     normalize_moe_activation,
+    normalize_relu2_clamp_scale_for_activation,
     normalize_swiglu_alpha_for_activation,
     normalize_swiglu_beta_for_activation,
     normalize_swiglu_limit_for_activation,
@@ -905,6 +910,7 @@ class _TPCoreWorkspacePlan:
     swiglu_clamp_after_silu: bool = False
     swiglu_alpha: float = 1.0
     swiglu_beta: float = 0.0
+    relu2_clamp_scale: float | None = None
     state_E: int
     weight_E: int
     route_E: int
@@ -972,6 +978,7 @@ class TPMoEPlan:
     swiglu_clamp_after_silu: bool = False
     swiglu_alpha: float = 1.0
     swiglu_beta: float = 0.0
+    relu2_clamp_scale: float | None = None
     state_E: int
     weight_E: int
     routed_rows: int
@@ -1013,6 +1020,7 @@ class TPMoEScratchCaps:
     swiglu_clamp_after_silu: bool = False
     swiglu_alpha: float | None = None
     swiglu_beta: float | None = None
+    relu2_clamp_scale: float | None = None
     collect_activation_amax: bool = False
     deterministic_output: bool | None = None
     w4a16_block_size_m: int | None = None
@@ -1088,9 +1096,14 @@ class TPMoEScratchCaps:
             self.swiglu_alpha,
             self.swiglu_beta,
         )
+        relu2_clamp_scale = normalize_relu2_clamp_scale_for_activation(
+            self.activation,
+            self.relu2_clamp_scale,
+        )
         object.__setattr__(self, "swiglu_limit", limit)
         object.__setattr__(self, "swiglu_alpha", alpha)
         object.__setattr__(self, "swiglu_beta", beta)
+        object.__setattr__(self, "relu2_clamp_scale", relu2_clamp_scale)
         object.__setattr__(
             self, "collect_activation_amax", bool(self.collect_activation_amax)
         )
@@ -1538,6 +1551,7 @@ class TPMoEScratchPlan:
             swiglu_clamp_after_silu=self.caps.swiglu_clamp_after_silu,
             swiglu_alpha=self.caps.swiglu_alpha,
             swiglu_beta=self.caps.swiglu_beta,
+            relu2_clamp_scale=self.caps.relu2_clamp_scale,
             activation_amax=activation_amax,
             layer_idx=layer_idx,
             route_expert_map=route_expert_map,
@@ -1631,6 +1645,7 @@ class TPMoEFP4Binding:
     swiglu_clamp_after_silu: bool = False
     swiglu_alpha: float | None = None
     swiglu_beta: float | None = None
+    relu2_clamp_scale: float | None = None
     activation_amax: torch.Tensor | None = None
     layer_idx: int | None = None
     row_counts: torch.Tensor | None = None
@@ -1798,6 +1813,7 @@ class TPMoESparseFP4Binding:
     swiglu_clamp_after_silu: bool = False
     swiglu_alpha: float | None = None
     swiglu_beta: float | None = None
+    relu2_clamp_scale: float | None = None
     activation_amax: torch.Tensor | None = None
     layer_idx: int | None = None
     plan: object | None = None
@@ -1874,6 +1890,7 @@ class _ActivationKernelSpec:
         swiglu_clamp_after_silu: bool = False,
         swiglu_alpha=None,
         swiglu_beta=None,
+        relu2_clamp_scale=None,
         **kernel_kwargs,
     ):
         if self.is_gated:
@@ -1882,6 +1899,8 @@ class _ActivationKernelSpec:
                 swiglu_alpha=swiglu_alpha,
                 swiglu_beta=swiglu_beta,
             )
+        if self.activation == CLAMPED_RELU2:
+            kernel_kwargs["relu2_clamp_scale"] = relu2_clamp_scale
         if swiglu_clamp_after_silu:
             kernel_kwargs["swiglu_clamp_after_silu"] = True
         return self.micro_kernel_cls(**kernel_kwargs)
@@ -1893,6 +1912,7 @@ class _ActivationKernelSpec:
         swiglu_clamp_after_silu: bool = False,
         swiglu_alpha=None,
         swiglu_beta=None,
+        relu2_clamp_scale=None,
         **kernel_kwargs,
     ):
         if self.is_gated:
@@ -1901,6 +1921,8 @@ class _ActivationKernelSpec:
                 swiglu_alpha=swiglu_alpha,
                 swiglu_beta=swiglu_beta,
             )
+        if self.activation == CLAMPED_RELU2:
+            kernel_kwargs["relu2_clamp_scale"] = relu2_clamp_scale
         if swiglu_clamp_after_silu:
             kernel_kwargs["swiglu_clamp_after_silu"] = True
         return self.dynamic_kernel_cls(**kernel_kwargs)
@@ -1937,6 +1959,12 @@ _ACTIVATION_KERNEL_SPECS = {
         is_gated=False,
         micro_kernel_cls=MoEMicroKernelRelu2,
         dynamic_kernel_cls=MoEDynamicKernelRelu2,
+    ),
+    CLAMPED_RELU2: _ActivationKernelSpec(
+        activation=CLAMPED_RELU2,
+        is_gated=False,
+        micro_kernel_cls=MoEMicroKernelClampedRelu2,
+        dynamic_kernel_cls=MoEDynamicKernelClampedRelu2,
     ),
 }
 
@@ -2395,6 +2423,14 @@ def _select_dynamic_tile_mn(
         # at 36).  Keep the conservative integer boundary at 36.  M128 remains
         # an explicit research override: its external compute tasks are also
         # M64, while its coarser routing domain adds expert-tail waste.
+        # Ungated monolithic W4A8 clamped_relu2 has no split-materialized M64
+        # phase path; capping its default heuristic at M32 avoids monolithic
+        # M64 occupancy regression while explicit planned_tile_m still permits
+        # M64/M128.
+        if activation == CLAMPED_RELU2:
+            if routed_rows > 16 * num_experts:
+                return (32, _LEVEL_TILE_N)
+            return (16, _LEVEL_TILE_N)
         if routed_rows >= 36 * num_experts:
             return (64, _LEVEL_TILE_N)
         if routed_rows > 16 * num_experts:
@@ -2402,7 +2438,7 @@ def _select_dynamic_tile_mn(
         return (16, _LEVEL_TILE_N)
     activation_spec = _get_activation_kernel_spec(activation, quant_mode=quant_mode)
     activation = activation_spec.activation
-    if activation == "relu2":
+    if activation in ("relu2", CLAMPED_RELU2):
         return (_LEVEL_TILE_M, _LEVEL_TILE_N)
     # Gated NVFP4 supports the full M16/M32/M64/M128 ladder.  DSV4 TP2/TP4
     # boundary probes put M16->M32 between 14 and 15 routed rows/expert, while
@@ -4429,6 +4465,7 @@ def _w4a8_mx_micro_supported(
     swiglu_clamp_after_silu: bool = False,
     swiglu_alpha: object = None,
     swiglu_beta: object = None,
+    relu2_clamp_scale: object = None,
 ) -> bool:
     source_format = _canonical_moe_policy_source_format(source_format)
     if source_format == "b12x_trellis":
@@ -4467,6 +4504,7 @@ def _w4a8_mx_micro_supported(
             k=k,
             n=n,
             activation=activation,
+            relu2_clamp_scale=relu2_clamp_scale,
         )
     )
 
@@ -4495,6 +4533,7 @@ def _w4a8_mx_micro_preferred(
         swiglu_clamp_after_silu=query.swiglu_clamp_after_silu,
         swiglu_alpha=query.swiglu_alpha,
         swiglu_beta=query.swiglu_beta,
+        relu2_clamp_scale=query.relu2_clamp_scale,
     ):
         return False
     capability = (
@@ -4553,6 +4592,7 @@ def _policy_micro_supported(query: MoeDecodeQuery) -> bool:
             swiglu_clamp_after_silu=query.swiglu_clamp_after_silu,
             swiglu_alpha=query.swiglu_alpha,
             swiglu_beta=query.swiglu_beta,
+            relu2_clamp_scale=query.relu2_clamp_scale,
         )
     return _band_runs_direct_micro(
         num_tokens=query.num_tokens,
@@ -5118,6 +5158,7 @@ def _build_tp_moe_fp4_binding_from_views(
     swiglu_clamp_after_silu: bool = False,
     swiglu_alpha: float | None = None,
     swiglu_beta: float | None = None,
+    relu2_clamp_scale: float | None = None,
     activation_amax: torch.Tensor | None = None,
     layer_idx: int | None = None,
     route_expert_map: torch.Tensor | None = None,
@@ -5159,6 +5200,10 @@ def _build_tp_moe_fp4_binding_from_views(
         swiglu_alpha,
         swiglu_beta,
     )
+    relu2_clamp_scale = normalize_relu2_clamp_scale_for_activation(
+        activation,
+        relu2_clamp_scale,
+    )
     w13_layout = experts.w13_layout
     _validate_fp4_source_format_for_quant_mode(
         source_format=source_format,
@@ -5185,11 +5230,14 @@ def _build_tp_moe_fp4_binding_from_views(
         or swiglu_clamp_after_silu != plan.swiglu_clamp_after_silu
         or swiglu_alpha != plan.swiglu_alpha
         or swiglu_beta != plan.swiglu_beta
+        or relu2_clamp_scale != plan.relu2_clamp_scale
     ):
         raise ValueError(
             "scratch plan activation params do not match binding params: "
-            f"planned=(limit={plan.swiglu_limit}, alpha={plan.swiglu_alpha}, beta={plan.swiglu_beta}), "
-            f"binding=(limit={swiglu_limit}, alpha={swiglu_alpha}, beta={swiglu_beta})"
+            f"planned=(limit={plan.swiglu_limit}, alpha={plan.swiglu_alpha}, "
+            f"beta={plan.swiglu_beta}, relu2_clamp_scale={plan.relu2_clamp_scale}), "
+            f"binding=(limit={swiglu_limit}, alpha={swiglu_alpha}, "
+            f"beta={swiglu_beta}, relu2_clamp_scale={relu2_clamp_scale})"
         )
 
     m, k = map(int, a.shape)
@@ -5308,6 +5356,7 @@ def _build_tp_moe_fp4_binding_from_views(
         swiglu_clamp_after_silu=swiglu_clamp_after_silu,
         swiglu_alpha=swiglu_alpha,
         swiglu_beta=swiglu_beta,
+        relu2_clamp_scale=relu2_clamp_scale,
         activation_amax=activation_amax,
         layer_idx=layer_idx,
         precomputed_cta_counts=bool(precomputed_cta_counts),
@@ -5632,6 +5681,7 @@ def _plan_core_workspace(
     swiglu_clamp_after_silu: bool = False,
     swiglu_alpha: float | None = None,
     swiglu_beta: float | None = None,
+    relu2_clamp_scale: float | None = None,
 ) -> _TPCoreWorkspacePlan:
     """Size every scratch buffer the selected MoE implementation needs for this
     geometry.
@@ -5646,6 +5696,10 @@ def _plan_core_workspace(
         swiglu_limit,
         swiglu_alpha,
         swiglu_beta,
+    )
+    relu2_clamp_scale = normalize_relu2_clamp_scale_for_activation(
+        activation,
+        relu2_clamp_scale,
     )
     if implementation == "w4a16":
         from b12x.moe._shared.kernels.w4a16.host import (
@@ -6235,6 +6289,7 @@ def _plan_core_workspace(
             swiglu_clamp_after_silu=swiglu_clamp_after_silu,
             swiglu_alpha=swiglu_alpha,
             swiglu_beta=swiglu_beta,
+            relu2_clamp_scale=relu2_clamp_scale,
             state_E=state_E,
             weight_E=weight_E,
             route_E=route_E,
@@ -6336,9 +6391,9 @@ def _plan_core_workspace(
                 // 4,
             )
         if quant_mode == "w4a8_mx":
-            # tiny_decode stages fp32 [routed_rows, 2n] gate/up sums here.
+            # tiny_decode stages fp32 [routed_rows, w1_rows] FC1 sums here.
             micro_intermediate_elements = max(
-                micro_intermediate_elements, max_rows * 2 * n
+                micro_intermediate_elements, max_rows * activation_spec.w1_rows(n)
             )
             if n % 128 == 0:
                 # Trellis-native micro decode: per-token f16-pair
@@ -6389,6 +6444,7 @@ def _plan_core_workspace(
             swiglu_clamp_after_silu=swiglu_clamp_after_silu,
             swiglu_alpha=swiglu_alpha,
             swiglu_beta=swiglu_beta,
+            relu2_clamp_scale=relu2_clamp_scale,
             state_E=state_E,
             weight_E=weight_E,
             route_E=weight_E,
@@ -6551,6 +6607,7 @@ def _plan_core_workspace(
         swiglu_clamp_after_silu=swiglu_clamp_after_silu,
         swiglu_alpha=swiglu_alpha,
         swiglu_beta=swiglu_beta,
+        relu2_clamp_scale=relu2_clamp_scale,
         state_E=state_E,
         weight_E=weight_E,
         route_E=weight_E,
@@ -6941,6 +6998,7 @@ def _alloc_workspace(
     swiglu_clamp_after_silu: bool = False,
     swiglu_alpha: float | None = None,
     swiglu_beta: float | None = None,
+    relu2_clamp_scale: float | None = None,
     dynamic_physical_tiles: int | None = None,
     dynamic_task_capacity: int | None = None,
     dynamic_tile_m: int | None = None,
@@ -6980,6 +7038,7 @@ def _alloc_workspace(
         swiglu_clamp_after_silu=swiglu_clamp_after_silu,
         swiglu_alpha=swiglu_alpha,
         swiglu_beta=swiglu_beta,
+        relu2_clamp_scale=relu2_clamp_scale,
         dynamic_physical_tiles=dynamic_physical_tiles,
         dynamic_task_capacity=dynamic_task_capacity,
         dynamic_tile_m=dynamic_tile_m,
@@ -10906,6 +10965,7 @@ def plan_tp_moe_execution(
     swiglu_clamp_after_silu: bool = False,
     swiglu_alpha: float | None = None,
     swiglu_beta: float | None = None,
+    relu2_clamp_scale: float | None = None,
     apply_router_weight_on_input: bool = False,
     deterministic_output: bool | None = None,
     decode_config: MoeDecodeConfig,
@@ -10946,6 +11006,10 @@ def plan_tp_moe_execution(
         swiglu_limit,
         swiglu_alpha,
         swiglu_beta,
+    )
+    relu2_clamp_scale = normalize_relu2_clamp_scale_for_activation(
+        activation,
+        relu2_clamp_scale,
     )
     if quant_mode == "w4a16":
         _activation_w1_rows(activation, 1)
@@ -11117,6 +11181,7 @@ def plan_tp_moe_execution(
         swiglu_clamp_after_silu=swiglu_clamp_after_silu,
         swiglu_alpha=swiglu_alpha,
         swiglu_beta=swiglu_beta,
+        relu2_clamp_scale=relu2_clamp_scale,
         state_E=state_E,
         weight_E=weight_E,
         routed_rows=routed_rows,
@@ -11722,6 +11787,7 @@ def _resolve_workspace(
             input_scales_static=input_scales_static,
             deterministic_output=plan.deterministic_output,
             activation=plan.activation,
+            relu2_clamp_scale=plan.relu2_clamp_scale,
             dynamic_physical_tiles=plan.dynamic_physical_tiles,
             dynamic_task_capacity=plan.dynamic_task_capacity,
             dynamic_tile_m=plan.execution.tile_m,
@@ -11861,6 +11927,7 @@ def _resolve_workspace(
             input_scales_static=input_scales_static,
             deterministic_output=plan.deterministic_output,
             activation=plan.activation,
+            relu2_clamp_scale=plan.relu2_clamp_scale,
             dynamic_physical_tiles=dynamic_tiles,
             dynamic_task_capacity=dynamic_tasks,
             dynamic_tile_m=plan.execution.tile_m,
@@ -11922,6 +11989,7 @@ def plan_tp_moe_arena_layout(
     swiglu_clamp_after_silu: bool = False,
     swiglu_alpha: float | None = None,
     swiglu_beta: float | None = None,
+    relu2_clamp_scale: float | None = None,
     collect_activation_amax: bool = False,
     deterministic_output: bool | None = None,
     raw_routes: bool = False,
@@ -11961,6 +12029,10 @@ def plan_tp_moe_arena_layout(
         swiglu_limit,
         swiglu_alpha,
         swiglu_beta,
+    )
+    relu2_clamp_scale = normalize_relu2_clamp_scale_for_activation(
+        activation,
+        relu2_clamp_scale,
     )
     device = torch.device(device)
     if deterministic_output is None:
@@ -12003,6 +12075,7 @@ def plan_tp_moe_arena_layout(
             swiglu_clamp_after_silu=swiglu_clamp_after_silu,
             swiglu_alpha=swiglu_alpha,
             swiglu_beta=swiglu_beta,
+            relu2_clamp_scale=relu2_clamp_scale,
             apply_router_weight_on_input=apply_router_weight_on_input,
             deterministic_output=deterministic_output,
             decode_config=decode_config,
@@ -12058,6 +12131,7 @@ def plan_tp_moe_arena_layout(
             swiglu_clamp_after_silu=plan.swiglu_clamp_after_silu,
             swiglu_alpha=plan.swiglu_alpha,
             swiglu_beta=plan.swiglu_beta,
+            relu2_clamp_scale=plan.relu2_clamp_scale,
         )
         core_nbytes = max(core_nbytes, _core_workspace_nbytes(core_plan))
     if route_num_experts > 0:
@@ -12945,6 +13019,7 @@ def _plan_tp_moe_arena_layout_from_caps(
         swiglu_clamp_after_silu=caps.swiglu_clamp_after_silu,
         swiglu_alpha=caps.swiglu_alpha,
         swiglu_beta=caps.swiglu_beta,
+        relu2_clamp_scale=caps.relu2_clamp_scale,
         collect_activation_amax=caps.collect_activation_amax,
         deterministic_output=deterministic_output,
         raw_routes=caps.output_layout == "routes",
@@ -12988,6 +13063,7 @@ def plan_tp_moe_scratch(
         swiglu_clamp_after_silu=caps.swiglu_clamp_after_silu,
         swiglu_alpha=caps.swiglu_alpha,
         swiglu_beta=caps.swiglu_beta,
+        relu2_clamp_scale=caps.relu2_clamp_scale,
         apply_router_weight_on_input=caps.apply_router_weight_on_input,
         deterministic_output=deterministic_output,
         decode_config=caps.decode_config,
@@ -13048,6 +13124,7 @@ def plan_tp_moe_scratch(
         swiglu_clamp_after_silu=launch_plan.swiglu_clamp_after_silu,
         swiglu_alpha=launch_plan.swiglu_alpha,
         swiglu_beta=launch_plan.swiglu_beta,
+        relu2_clamp_scale=launch_plan.relu2_clamp_scale,
     )
     if prewarm_launches:
         fused_launches, topk_sum_launches = _plan_full_rotation_w4a16_launches(
@@ -13639,6 +13716,7 @@ def materialize_tp_moe_arena_workspaces(
     swiglu_clamp_after_silu = caps.swiglu_clamp_after_silu
     swiglu_alpha = caps.swiglu_alpha
     swiglu_beta = caps.swiglu_beta
+    relu2_clamp_scale = caps.relu2_clamp_scale
     collect_activation_amax = caps.collect_activation_amax
     deterministic_output = caps.deterministic_output
     if deterministic_output is None:
@@ -13675,6 +13753,7 @@ def materialize_tp_moe_arena_workspaces(
             swiglu_clamp_after_silu=swiglu_clamp_after_silu,
             swiglu_alpha=swiglu_alpha,
             swiglu_beta=swiglu_beta,
+            relu2_clamp_scale=relu2_clamp_scale,
             apply_router_weight_on_input=apply_router_weight_on_input,
             deterministic_output=deterministic_output,
             decode_config=caps.decode_config,
@@ -13733,6 +13812,7 @@ def materialize_tp_moe_arena_workspaces(
             swiglu_clamp_after_silu=plan.swiglu_clamp_after_silu,
             swiglu_alpha=plan.swiglu_alpha,
             swiglu_beta=plan.swiglu_beta,
+            relu2_clamp_scale=plan.relu2_clamp_scale,
         )
         required_nbytes = _core_workspace_nbytes(core_plan)
         key = _workspace_pool_key(
@@ -13937,6 +14017,7 @@ def build_tp_moe_fp4_binding(
     swiglu_clamp_after_silu: bool = False,
     swiglu_alpha: float | None = None,
     swiglu_beta: float | None = None,
+    relu2_clamp_scale: float | None = None,
     activation_amax: torch.Tensor | None = None,
     layer_idx: int | None = None,
     route_expert_map: torch.Tensor | None = None,
@@ -13984,6 +14065,10 @@ def build_tp_moe_fp4_binding(
         swiglu_alpha,
         swiglu_beta,
     )
+    relu2_clamp_scale = normalize_relu2_clamp_scale_for_activation(
+        activation,
+        relu2_clamp_scale,
+    )
     w13_layout = experts.w13_layout
     m, k = map(int, a.shape)
     prepared_payload = _prepared_payload_for_runtime(
@@ -14010,6 +14095,7 @@ def build_tp_moe_fp4_binding(
         swiglu_clamp_after_silu=swiglu_clamp_after_silu,
         swiglu_alpha=swiglu_alpha,
         swiglu_beta=swiglu_beta,
+        relu2_clamp_scale=relu2_clamp_scale,
         apply_router_weight_on_input=apply_router_weight_on_input,
         deterministic_output=requested_deterministic_output,
         decode_config=decode_config,
@@ -14082,6 +14168,7 @@ def build_tp_moe_fp4_binding(
         swiglu_clamp_after_silu=swiglu_clamp_after_silu,
         swiglu_alpha=swiglu_alpha,
         swiglu_beta=swiglu_beta,
+        relu2_clamp_scale=relu2_clamp_scale,
         activation_amax=activation_amax,
         layer_idx=layer_idx,
         route_expert_map=route_expert_map,
@@ -14378,6 +14465,7 @@ def build_tp_moe_sparse_fp4_binding(
     swiglu_clamp_after_silu: bool = False,
     swiglu_alpha: float | None = None,
     swiglu_beta: float | None = None,
+    relu2_clamp_scale: float | None = None,
     activation_amax: torch.Tensor | None = None,
     layer_idx: int | None = None,
     decode_config: MoeDecodeConfig | None = None,
@@ -14396,6 +14484,10 @@ def build_tp_moe_sparse_fp4_binding(
         swiglu_limit,
         swiglu_alpha,
         swiglu_beta,
+    )
+    relu2_clamp_scale = normalize_relu2_clamp_scale_for_activation(
+        experts.activation,
+        relu2_clamp_scale,
     )
     _select_prepared_quant_mode(experts, quant_mode)
     if routing is not None:
@@ -14440,6 +14532,7 @@ def build_tp_moe_sparse_fp4_binding(
         swiglu_clamp_after_silu=swiglu_clamp_after_silu,
         swiglu_alpha=swiglu_alpha,
         swiglu_beta=swiglu_beta,
+        relu2_clamp_scale=relu2_clamp_scale,
         activation_amax=activation_amax,
         layer_idx=layer_idx,
         decode_config=decode_config,
@@ -14669,6 +14762,7 @@ def _get_micro_kernel(
     swiglu_clamp_after_silu: bool = False,
     swiglu_alpha: float | None = None,
     swiglu_beta: float | None = None,
+    relu2_clamp_scale: float | None = None,
     compile_time_phase: int = 0,
     weight_layout: str | None = None,
     nrv2_rescale_scales: bool = False,
@@ -14707,6 +14801,7 @@ def _get_micro_kernel(
         swiglu_clamp_after_silu=swiglu_clamp_after_silu,
         swiglu_alpha=swiglu_alpha,
         swiglu_beta=swiglu_beta,
+        relu2_clamp_scale=relu2_clamp_scale,
     )
     micro_trellis = weight_layout == "trellis_t256"
     if weight_layout == "nrv2":
@@ -15646,6 +15741,7 @@ def _get_dynamic_kernel(
     swiglu_clamp_after_silu: bool = False,
     swiglu_alpha: float | None = None,
     swiglu_beta: float | None = None,
+    relu2_clamp_scale: float | None = None,
     trellis_bits: int = 0,
     trellis_intermediate_hadamard: bool = False,
     trellis_codebook: str = LUT_E4M3,
@@ -15713,6 +15809,10 @@ def _get_dynamic_kernel(
         swiglu_limit,
         swiglu_alpha,
         swiglu_beta,
+    )
+    relu2_clamp_scale = normalize_relu2_clamp_scale_for_activation(
+        activation_spec.activation,
+        relu2_clamp_scale,
     )
     # The MX recipes quantize per MX K/32 block (the ctor requires sf_vec_size
     # 32); the FP4 recipes keep the NVFP4 vec16 scale granularity.
@@ -15932,6 +16032,11 @@ def _get_dynamic_kernel(
             if (is_w4a8 and w4a8_repacked and int(trellis_bits) == 0)
             else ()
         ),
+        *(
+            (("relu2_clamp_scale", float(relu2_clamp_scale)),)
+            if relu2_clamp_scale is not None
+            else ()
+        ),
     )
     reuse_compiled = _first_env(
         "B12X_DYNAMIC_REUSE_COMPILED",
@@ -15993,6 +16098,7 @@ def _get_dynamic_kernel(
     kernel_kwargs["swiglu_clamp_after_silu"] = swiglu_clamp_after_silu
     kernel_kwargs["swiglu_alpha"] = swiglu_alpha
     kernel_kwargs["swiglu_beta"] = swiglu_beta
+    kernel_kwargs["relu2_clamp_scale"] = relu2_clamp_scale
     kernel_kwargs["direct_routing"] = bool(direct_routing)
     if external_route_plan:
         kernel_kwargs["external_route_plan"] = True
@@ -16479,6 +16585,7 @@ def _launch_dynamic_flat(
     w1_prefill_global: torch.Tensor | None = None,
     w2_prefill_global: torch.Tensor | None = None,
     w4a8_weight_pack: str = W4A8_DEFAULT_WEIGHT_PACK,
+    relu2_clamp_scale: float | None = None,
 ) -> None:
     """Launch the compiled dynamic MoE kernel over bound workspace and weight views."""
     resolved_w4a8_weight_pack = normalize_w4a8_weight_pack(w4a8_weight_pack)
@@ -16811,6 +16918,7 @@ def _launch_dynamic_flat(
         swiglu_clamp_after_silu=swiglu_clamp_after_silu,
         swiglu_alpha=swiglu_alpha,
         swiglu_beta=swiglu_beta,
+        relu2_clamp_scale=relu2_clamp_scale,
         trellis_bits=trellis_bits,
         trellis_intermediate_hadamard=trellis_intermediate_hadamard,
         trellis_codebook=trellis_codebook,
@@ -17454,6 +17562,13 @@ def _tp_moe_dynamic_launch_op(
     ) >> _DYNAMIC_RESERVE_SMS_SHIFT
     w1_prefill_global = w13_residual if nrv2_rescale_scales else None
     w2_prefill_global = down_residual if nrv2_rescale_scales else None
+    # torch.library.custom_op caps schemas at 64 arguments; ungated
+    # clamped_relu2 never uses swiglu_limit, so it shares that scalar slot.
+    if activation == CLAMPED_RELU2:
+        relu2_clamp_scale = swiglu_limit
+        swiglu_limit = None
+    else:
+        relu2_clamp_scale = None
     _launch_dynamic_flat(
         packed_a_view=packed_a_view,
         packed_a_flat=packed_a_flat,
@@ -17528,6 +17643,7 @@ def _tp_moe_dynamic_launch_op(
         swiglu_clamp_after_silu=swiglu_clamp_after_silu,
         swiglu_alpha=swiglu_alpha,
         swiglu_beta=swiglu_beta,
+        relu2_clamp_scale=relu2_clamp_scale,
         external_route_plan_requested=external_route_plan_requested,
         policy_max_active_clusters=policy_max_active_clusters,
         volatile_launch_state=volatile_launch_state,
@@ -17657,6 +17773,7 @@ def _launch_dynamic(
     swiglu_clamp_after_silu: bool = False,
     swiglu_alpha: float = 1.0,
     swiglu_beta: float = 0.0,
+    relu2_clamp_scale: float | None = None,
     external_route_plan_requested: bool = False,
     policy_max_active_clusters: int = -1,
     planned_tile_m: int = 128,
@@ -17918,7 +18035,7 @@ def _launch_dynamic(
         w4a8_repacked,
         bool(share_input_across_experts),
         bool(deterministic_output),
-        swiglu_limit,
+        relu2_clamp_scale if activation == CLAMPED_RELU2 else swiglu_limit,
         float(swiglu_alpha),
         float(swiglu_beta),
         launch_policy,
@@ -18080,6 +18197,7 @@ def _launch_compact_micro_flat(
     reserve_sms: int = 0,
     w1_prefill_global: torch.Tensor | None = None,
     w2_prefill_global: torch.Tensor | None = None,
+    relu2_clamp_scale: float | None = None,
 ) -> None:
     quant_mode = _normalize_quant_mode(quant_mode)
     activation_spec = _get_activation_kernel_spec(activation, quant_mode=quant_mode)
@@ -18202,6 +18320,7 @@ def _launch_compact_micro_flat(
         swiglu_clamp_after_silu=swiglu_clamp_after_silu,
         swiglu_alpha=swiglu_alpha,
         swiglu_beta=swiglu_beta,
+        relu2_clamp_scale=relu2_clamp_scale,
         weight_layout=(
             "trellis_t256"
             if w4a8_trellis
@@ -18257,17 +18376,31 @@ def _tiny_decode_enabled() -> bool:
     return os.environ.get("B12X_W4A8_TINY_DECODE", "1") != "0"
 
 
-def _tiny_decode_supports(*, num_tokens: int, k: int, n: int, activation: str) -> bool:
+def _tiny_decode_supports(
+    *,
+    num_tokens: int,
+    k: int,
+    n: int,
+    activation: str,
+    relu2_clamp_scale: object = None,
+) -> bool:
     # The rp storage is ceil-tiled with zero-filled tails, and the tiny FC2
     # bounds its intermediate loads by the logical n, so any 32-aligned shard
     # works (e.g. 352 from GLM 2048/TP6, 192 from DS4-Pro 3072/TP16).
-    return (
-        1 <= num_tokens <= 4
-        and activation == "silu"
-        and k % 256 == 0
-        and n % 32 == 0
-        and (k // 128) % 4 == 0
-    )
+    if not (1 <= num_tokens <= 4 and k % 256 == 0 and n % 32 == 0):
+        return False
+    if activation == "silu":
+        return (k // 128) % 4 == 0
+    if activation == CLAMPED_RELU2:
+        # FC2 packs activated intermediates in FP16 ([0, scale^2]); bounding
+        # scale <= 200 keeps scale^2 <= 40000 well within finite FP16 range.
+        return (
+            not isinstance(relu2_clamp_scale, bool)
+            and isinstance(relu2_clamp_scale, (int, float))
+            and math.isfinite(float(relu2_clamp_scale))
+            and 0.0 < float(relu2_clamp_scale) <= 200.0
+        )
+    return False
 
 
 def _tiny_decode_swiglu_supported(
@@ -18299,7 +18432,9 @@ def _get_tiny_decode_kernel(
     *,
     device: torch.device | None = None,
     topk_ids_dtype: torch.dtype = torch.int32,
+    activation: str = "silu",
     swiglu_limit: float | None = None,
+    relu2_clamp_scale: float | None = None,
     weight_pack: str = W4A8_DEFAULT_WEIGHT_PACK,
 ):
     from b12x.moe._shared.kernels.tiny_decode import (
@@ -18314,9 +18449,14 @@ def _get_tiny_decode_kernel(
     compiled_phases = []
     # Only FC2 applies the activation, so only phase 2 specializes the clamp.
     for kernel in (
-        MoETinyDecodeKernelBackendPhase1(weight_pack=resolved_pack),
+        MoETinyDecodeKernelBackendPhase1(
+            activation=activation, weight_pack=resolved_pack
+        ),
         MoETinyDecodeKernelBackendPhase2(
-            swiglu_limit=swiglu_limit, weight_pack=resolved_pack
+            activation=activation,
+            swiglu_limit=swiglu_limit,
+            relu2_clamp_scale=relu2_clamp_scale,
+            weight_pack=resolved_pack,
         ),
     ):
         kernel.configure(m, k, n, num_topk, weight_E, device=device)
@@ -18375,7 +18515,9 @@ def _launch_tiny_decode_flat(
     k: int,
     n: int,
     num_topk: int,
+    activation: str = "silu",
     swiglu_limit: float | None = None,
+    relu2_clamp_scale: float | None = None,
     weight_pack: str = W4A8_DEFAULT_WEIGHT_PACK,
 ) -> None:
     from b12x.moe._shared.kernels.tiny_decode import (
@@ -18392,11 +18534,14 @@ def _launch_tiny_decode_flat(
         num_topk,
         device=a.device,
         topk_ids_dtype=launch_ids.dtype,
+        activation=activation,
         swiglu_limit=swiglu_limit,
+        relu2_clamp_scale=relu2_clamp_scale,
         weight_pack=resolved_pack,
     )
     rt = m * num_topk
-    inter = micro_intermediate.view(torch.float32).reshape(-1)[: rt * 2 * n]
+    inter_stride = n if activation == CLAMPED_RELU2 else 2 * n
+    inter = micro_intermediate.view(torch.float32).reshape(-1)[: rt * inter_stride]
     MoETinyDecodeKernelBackend.launch(
         compiled_fc1,
         compiled_fc2,
@@ -18437,6 +18582,8 @@ def _tp_moe_tiny_decode_launch_op(
     swiglu_limit: float | None,
     volatile_launch_state: bool,
     weight_pack: str = W4A8_DEFAULT_WEIGHT_PACK,
+    activation: str = "silu",
+    relu2_clamp_scale: float | None = None,
 ) -> None:
     del volatile_launch_state
     _launch_tiny_decode_flat(
@@ -18456,7 +18603,9 @@ def _tp_moe_tiny_decode_launch_op(
         k=k,
         n=n,
         num_topk=num_topk,
+        activation=activation,
         swiglu_limit=swiglu_limit,
+        relu2_clamp_scale=relu2_clamp_scale,
         weight_pack=weight_pack,
     )
 
@@ -18482,6 +18631,8 @@ def _tp_moe_tiny_decode_launch_fake(
     swiglu_limit: float | None,
     volatile_launch_state: bool,
     weight_pack: str = W4A8_DEFAULT_WEIGHT_PACK,
+    activation: str = "silu",
+    relu2_clamp_scale: float | None = None,
 ) -> None:
     return None
 
@@ -18530,6 +18681,7 @@ def _tp_moe_compact_micro_launch_op(
     reserve_sms: int = 0,
     w1_prefill_global: torch.Tensor | None = None,
     w2_prefill_global: torch.Tensor | None = None,
+    relu2_clamp_scale: float | None = None,
 ) -> None:
     _launch_compact_micro_flat(
         barrier_count=barrier_count,
@@ -18565,6 +18717,7 @@ def _tp_moe_compact_micro_launch_op(
         reserve_sms=reserve_sms,
         w1_prefill_global=w1_prefill_global,
         w2_prefill_global=w2_prefill_global,
+        relu2_clamp_scale=relu2_clamp_scale,
     )
 
 
@@ -18603,8 +18756,9 @@ def _tp_moe_compact_micro_launch_fake(
     reserve_sms: int = 0,
     w1_prefill_global: torch.Tensor | None = None,
     w2_prefill_global: torch.Tensor | None = None,
+    relu2_clamp_scale: float | None = None,
 ) -> None:
-    del w1_prefill_global, w2_prefill_global
+    del w1_prefill_global, w2_prefill_global, relu2_clamp_scale
     return None
 
 
@@ -18635,6 +18789,7 @@ def _launch_micro(
     swiglu_clamp_after_silu: bool = False,
     swiglu_alpha: float = 1.0,
     swiglu_beta: float = 0.0,
+    relu2_clamp_scale: float | None = None,
     unit_scale_contract: bool = False,
     w4a8_trellis: bool = False,
     w4a8_weight_pack: str = W4A8_DEFAULT_WEIGHT_PACK,
@@ -18667,6 +18822,8 @@ def _launch_micro(
             swiglu_limit,
             workspace.volatile_launch_state,
             normalize_w4a8_weight_pack(w4a8_weight_pack),
+            activation,
+            relu2_clamp_scale,
         )
         return
     activation_spec = _get_activation_kernel_spec(activation, quant_mode=quant_mode)
@@ -18734,6 +18891,7 @@ def _launch_micro(
         int(reserve_sms),
         weights.w1_prefill_global,
         weights.w2_prefill_global,
+        relu2_clamp_scale,
     )
 
 
@@ -19385,6 +19543,7 @@ def b12x_moe_fp4(
     swiglu_clamp_after_silu = binding.swiglu_clamp_after_silu
     swiglu_alpha = binding.swiglu_alpha
     swiglu_beta = binding.swiglu_beta
+    relu2_clamp_scale = binding.relu2_clamp_scale
     activation_amax = binding.activation_amax
     layer_idx = binding.layer_idx
     unit_scale_contract = binding.unit_scale_contract
@@ -19505,6 +19664,10 @@ def b12x_moe_fp4(
         swiglu_limit,
         swiglu_alpha,
         swiglu_beta,
+    )
+    relu2_clamp_scale = normalize_relu2_clamp_scale_for_activation(
+        activation,
+        relu2_clamp_scale,
     )
     w13_layout = _normalize_w13_layout_for_activation(activation, w13_layout)
     if activation_amax is not None and quant_mode != "w4a16":
@@ -20106,6 +20269,7 @@ def b12x_moe_fp4(
             swiglu_clamp_after_silu=swiglu_clamp_after_silu,
             swiglu_alpha=swiglu_alpha,
             swiglu_beta=swiglu_beta,
+            relu2_clamp_scale=relu2_clamp_scale,
             external_route_plan_requested=decode_config.route_planner == "triton",
             policy_max_active_clusters=(
                 -1
@@ -20248,6 +20412,7 @@ def b12x_moe_fp4(
             swiglu_clamp_after_silu=swiglu_clamp_after_silu,
             swiglu_alpha=swiglu_alpha,
             swiglu_beta=swiglu_beta,
+            relu2_clamp_scale=relu2_clamp_scale,
             unit_scale_contract=unit_scale_contract,
             w4a8_trellis=micro_w4a8_trellis,
             w4a8_weight_pack=_w4a8_weight_pack_of(prepared_payload),
@@ -20994,6 +21159,7 @@ def b12x_sparse_moe_fp4(
     swiglu_clamp_after_silu = binding.swiglu_clamp_after_silu
     swiglu_alpha = binding.swiglu_alpha
     swiglu_beta = binding.swiglu_beta
+    relu2_clamp_scale = binding.relu2_clamp_scale
     activation_amax = binding.activation_amax
     layer_idx = binding.layer_idx
 
@@ -21042,6 +21208,7 @@ def b12x_sparse_moe_fp4(
         swiglu_clamp_after_silu=swiglu_clamp_after_silu,
         swiglu_alpha=swiglu_alpha,
         swiglu_beta=swiglu_beta,
+        relu2_clamp_scale=relu2_clamp_scale,
         activation_amax=activation_amax,
         layer_idx=layer_idx,
         decode_config=config,

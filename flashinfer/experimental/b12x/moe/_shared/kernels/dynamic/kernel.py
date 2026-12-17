@@ -9,6 +9,7 @@ from cutlass.cutlass_dsl import Int64
 from b12x._lib.quant.csf_inline import Nvfp4CsfStageReader
 from b12x.moe._shared.kernels.nvfp4_phase1 import Nvfp4MaterializedPhase1Kernel
 from b12x.moe._shared.kernels.nvfp4_phase2 import Nvfp4MaterializedPhase2Kernel
+from b12x.moe._shared.kernels.activations import CLAMPED_RELU2
 from b12x.moe._shared.kernels.activations import GEGLU
 from b12x.moe._shared.kernels.activations import GEGLU_CUBIC_COEFF
 from b12x.moe._shared.kernels.activations import GEGLU_SQRT_2_OVER_PI
@@ -71,6 +72,9 @@ from b12x.moe._shared.kernels.mxfp6_moe import moe_mxfp6_store_bytes_u64_global
 from b12x._lib.intrinsics.mma import mxfp8_mma_m16n8k32_f32_e2m1
 from b12x._lib.intrinsics.mma import mxfp8_mma_m16n8k32_f32_e4m3
 from b12x.moe._shared.kernels.activations import normalize_moe_activation
+from b12x.moe._shared.kernels.activations import (
+    normalize_relu2_clamp_scale_for_activation,
+)
 from b12x.moe._shared.kernels.activations import normalize_swiglu_alpha_for_activation
 from b12x.moe._shared.kernels.activations import normalize_swiglu_beta_for_activation
 from b12x.moe._shared.kernels.activations import normalize_swiglu_limit_for_activation
@@ -365,6 +369,7 @@ class MoEDynamicKernelBackend:
         swiglu_clamp_after_silu: bool = False,
         swiglu_alpha: float | None = None,
         swiglu_beta: float | None = None,
+        relu2_clamp_scale: float | None = None,
         mxfp6_fmt_a: str | None = None,
         mxfp6_fmt_b: str | None = None,
         trellis_bits: int | None = None,
@@ -428,9 +433,20 @@ class MoEDynamicKernelBackend:
             raise NotImplementedError(
                 "activation='swigluoai_uninterleave' is not supported by W4A8 MoE"
             )
+        if activation == CLAMPED_RELU2 and quant_recipe not in {
+            "w4a8_mx",
+            "w4a8_nvfp4",
+            "nvfp4",
+        }:
+            raise NotImplementedError(
+                f"activation='clamped_relu2' is not supported by {quant_recipe!r} dynamic MoE"
+            )
         swiglu_limit = normalize_swiglu_limit_for_activation(activation, swiglu_limit)
         swiglu_alpha = normalize_swiglu_alpha_for_activation(activation, swiglu_alpha)
         swiglu_beta = normalize_swiglu_beta_for_activation(activation, swiglu_beta)
+        relu2_clamp_scale = normalize_relu2_clamp_scale_for_activation(
+            activation, relu2_clamp_scale
+        )
         self._dense_cls = DenseGemmKernel
         self.acc_dtype = cutlass.Float32
         # The routed tile shape, recorded before the derived geometry so a
@@ -440,6 +456,13 @@ class MoEDynamicKernelBackend:
         self.fast_math = fast_math
         self.activation = activation
         self.is_gated = is_gated_moe_activation(activation)
+        self.is_clamped_relu2 = activation == CLAMPED_RELU2
+        self.relu2_clamp_scale = (
+            0.0 if relu2_clamp_scale is None else float(relu2_clamp_scale)
+        )
+        self.relu2_inv_clamp_scale = (
+            0.0 if relu2_clamp_scale is None else 1.0 / float(relu2_clamp_scale)
+        )
         self.is_situ = activation == SITU
         self.is_geglu = activation == GEGLU
         self.is_swigluoai = activation == SWIGLUOAI_UNINTERLEAVE
@@ -1997,6 +2020,19 @@ class MoEDynamicKernelBackend:
             if activated > cutlass.Float32(self.swiglu_limit):
                 activated = cutlass.Float32(self.swiglu_limit)
         return activated * up_term
+
+    @cute.jit
+    def _ungated_activation_value(self, x: cutlass.Float32):
+        if cutlass.const_expr(self.is_clamped_relu2):
+            scale = cutlass.Float32(self.relu2_clamp_scale)
+            inv_scale = cutlass.Float32(self.relu2_inv_clamp_scale)
+            clamped = round_satfinite_bf16_f32(
+                scale * cute.math.tanh(x * inv_scale, fastmath=self.fast_math)
+            )
+            relu_g = fmax_f32(clamped, cutlass.Float32(0.0))
+            return relu_g * relu_g
+        relu_g = fmax_f32(x, cutlass.Float32(0.0))
+        return relu_g * relu_g
 
     @cute.jit
     def _resident_grid_barrier(
@@ -7293,10 +7329,9 @@ class MoEDynamicKernelBackend:
                                                 cute.size(tRS_rD_slice)
                                             ):
                                                 g = alpha_value * gate_slice[elem_idx]
-                                                relu_g = fmax_f32(
-                                                    g, cutlass.Float32(0.0)
+                                                tRS_rD_slice[elem_idx] = (
+                                                    self._ungated_activation_value(g)
                                                 )
-                                                tRS_rD_slice[elem_idx] = relu_g * relu_g
 
                                 acc_vec = tRS_rD.load()
                                 acc_vec = acc_vec.to(cutlass.BFloat16)
@@ -8507,10 +8542,9 @@ class MoEDynamicKernelBackend:
                                                 cute.size(tRS_rD_slice)
                                             ):
                                                 g = alpha_value * gate_slice[elem_idx]
-                                                relu_g = fmax_f32(
-                                                    g, cutlass.Float32(0.0)
+                                                tRS_rD_slice[elem_idx] = (
+                                                    self._ungated_activation_value(g)
                                                 )
-                                                tRS_rD_slice[elem_idx] = relu_g * relu_g
 
                                 acc_vec = tRS_rD.load()
                                 acc_vec = acc_vec.to(cutlass.BFloat16)

@@ -1,10 +1,11 @@
-"""Indexed sparse paged causal GQA for Qwen3.8 Flash Next.
+"""Indexed sparse paged causal GQA for selected-position attention.
 
-This private stage reads BF16, globally scaled FP8 E4M3, or block-16 NVFP4
-main-cache K/V at caller-selected logical token positions. It never writes either cache. Small
-batches use split CuTe kernels to expose enough parallel work. Large prefill
-batches use the direct selected-position entry of the paged CuTe engine. Every
-unsupported geometry, layout, or device fails closed.
+This private stage reads BF16, globally scaled FP8 E4M3, per-128 block-scaled
+FP8 E4M3, or block-16 NVFP4 main-cache K/V at caller-selected logical token
+positions. It never writes any cache. Small batches use split CuTe kernels to
+expose enough parallel work. Large prefill batches use the direct
+selected-position entry of the paged CuTe engine. Every unsupported geometry,
+layout, or device fails closed.
 """
 
 from __future__ import annotations
@@ -72,11 +73,7 @@ def _validate_launch(
         raise ValueError("head_dim must be 192 or 256")
     _require_unit_inner_stride(query, "query")
 
-    kv_is_nvfp4 = (
-        key_scales is not None
-        or value_scales is not None
-        or key_cache.dtype == torch.uint8
-    )
+    has_block_scales = key_scales is not None or value_scales is not None
     if key_cache.ndim != 4:
         raise ValueError("key_cache must have shape [pages, page, kv_heads, dim]")
     pages, page_size, kv_heads, cache_dim = map(int, key_cache.shape)
@@ -84,6 +81,8 @@ def _validate_launch(
         raise ValueError("key_cache dimensions must be positive")
     if q_heads % kv_heads:
         raise ValueError("q_heads must be divisible by kv_heads")
+    kv_is_nvfp4 = key_cache.dtype == torch.uint8
+    kv_is_fp8_block128 = has_block_scales and key_cache.dtype == torch.float8_e4m3fn
     if kv_is_nvfp4:
         if key_scales is None or value_scales is None:
             raise ValueError("NVFP4 QSA caches require key_scales and value_scales")
@@ -91,8 +90,6 @@ def _validate_launch(
             raise ValueError(
                 "NVFP4 QSA caches use block key_scales/value_scales, not per-tensor k_descale/v_descale"
             )
-        if key_cache.dtype != torch.uint8:
-            raise TypeError("NVFP4 key_cache must be torch.uint8")
         if cache_dim != head_dim // 2:
             raise ValueError(
                 f"NVFP4 key_cache head dimension must be {head_dim // 2}, got {cache_dim}"
@@ -126,6 +123,10 @@ def _validate_launch(
             if not _is_page_token_head_layout(scales):
                 raise ValueError(f"{name} must have non-overlapping rows")
     else:
+        if has_block_scales and not kv_is_fp8_block128:
+            raise ValueError(
+                "block key_scales/value_scales require NVFP4 uint8 or FP8 float8_e4m3fn caches"
+            )
         if cache_dim != head_dim:
             raise ValueError("key_cache head dimension must match query")
         if key_cache.dtype not in (torch.bfloat16, torch.float8_e4m3fn):
@@ -134,7 +135,38 @@ def _validate_launch(
             raise ValueError("value_cache must match the key_cache shape and dtype")
         _require_unit_inner_stride(key_cache, "key_cache")
         _require_unit_inner_stride(value_cache, "value_cache")
-        if key_cache.dtype == torch.float8_e4m3fn:
+        if kv_is_fp8_block128:
+            if key_scales is None or value_scales is None:
+                raise ValueError(
+                    "per-128 FP8 QSA caches require both key_scales and value_scales"
+                )
+            if k_descale is not None or v_descale is not None:
+                raise ValueError(
+                    "per-128 FP8 QSA caches use block key_scales/value_scales, not per-tensor k_descale/v_descale"
+                )
+            if head_dim % 128 != 0:
+                raise ValueError(
+                    f"per-128 FP8 QSA caches require head_dim divisible by 128, got {head_dim}"
+                )
+            expected_scale_shape = (pages, page_size, kv_heads, head_dim // 128)
+            for scales, name in (
+                (key_scales, "key_scales"),
+                (value_scales, "value_scales"),
+            ):
+                if scales.device != device:
+                    raise ValueError(f"{name} must be on the query device")
+                if scales.dtype != torch.float32:
+                    raise TypeError(
+                        f"{name} must be torch.float32 for FP8 block-128 caches, got {scales.dtype}"
+                    )
+                if tuple(scales.shape) != expected_scale_shape:
+                    raise ValueError(
+                        f"{name} must have shape {expected_scale_shape}, got {tuple(scales.shape)}"
+                    )
+                _require_unit_inner_stride(scales, name)
+                if not _is_page_token_head_layout(scales):
+                    raise ValueError(f"{name} must have non-overlapping rows")
+        elif key_cache.dtype == torch.float8_e4m3fn:
             if k_descale is None or v_descale is None:
                 raise ValueError("FP8 QSA caches require k_descale and v_descale")
             for descale, name in ((k_descale, "k_descale"), (v_descale, "v_descale")):
@@ -455,12 +487,20 @@ def launch_sparse_paged_gqa(
         direct = rows > split_row_limit(int(key_cache.shape[2]))
         raw = _prepared["direct" if direct else "split"]
         request_id_type = Int32 if request_ids.dtype == torch.int32 else Int64
-        kv_is_nvfp4 = key_scales is not None
+        kv_is_nvfp4 = key_cache.dtype == torch.uint8
+        kv_is_fp8_block128 = (
+            key_cache.dtype == torch.float8_e4m3fn and key_scales is not None
+        )
         if kv_is_nvfp4:
-            assert value_scales is not None
+            assert key_scales is not None and value_scales is not None
             kv_type = Uint8
             k_scale_ptr = _pointer(key_scales, Uint8)
             v_scale_ptr = _pointer(value_scales, Uint8)
+        elif kv_is_fp8_block128:
+            assert key_scales is not None and value_scales is not None
+            kv_type = Float8E4M3FN
+            k_scale_ptr = _pointer(key_scales, Float32)
+            v_scale_ptr = _pointer(value_scales, Float32)
         else:
             kv_type = (
                 Float8E4M3FN if key_cache.dtype == torch.float8_e4m3fn else BFloat16

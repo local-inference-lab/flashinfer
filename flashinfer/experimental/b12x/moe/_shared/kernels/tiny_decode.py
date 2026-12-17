@@ -48,8 +48,13 @@ from b12x._lib.intrinsics.atomics import (
     red_add_global_f32,
     scatter_add_bf16x2,
 )
-from b12x._lib.intrinsics.conversion import cvt_e8m0x4_to_f32x4, pack_f32x2_to_f16x2
+from b12x._lib.intrinsics.conversion import (
+    cvt_e8m0x4_to_f32x4,
+    pack_f32x2_to_f16x2,
+    round_satfinite_bf16_f32,
+)
 from b12x._lib.intrinsics.dot import fp4_dot4_sum_f32acc
+from b12x._lib.intrinsics.math import fmax_f32
 from b12x._lib.intrinsics.memory import (
     get_ptr_as_int64,
     ld_global_nc_u32,
@@ -58,6 +63,11 @@ from b12x._lib.intrinsics.memory import (
 )
 from b12x._lib.intrinsics.mma import e2m1x8_unsplit_nibbles
 from b12x._lib.intrinsics.reduction import warp_reduce
+from b12x.moe._shared.kernels.activations import (
+    CLAMPED_RELU2,
+    is_gated_moe_activation,
+    normalize_relu2_clamp_scale_for_activation,
+)
 from b12x.moe._shared.kernels.w4a8.weights import (
     W4A8_DEFAULT_WEIGHT_PACK,
     W4A8_WEIGHT_PACK_CANONICAL_PRESPLIT,
@@ -82,29 +92,55 @@ class MoETinyDecodeKernelBackend:
         w13_layout: str = "w31",
         compile_time_phase: int = 1,
         swiglu_limit: float | None = None,
+        relu2_clamp_scale: float | None = None,
         weight_pack: str = W4A8_DEFAULT_WEIGHT_PACK,
     ):
-        if activation != "silu":
-            raise ValueError(f"tiny_decode supports silu only, got {activation!r}")
+        if activation not in ("silu", CLAMPED_RELU2):
+            raise ValueError(
+                f"tiny_decode supports silu or clamped_relu2, got {activation!r}"
+            )
         if int(compile_time_phase) not in (1, 2):
             raise ValueError(f"unsupported tiny_decode phase {compile_time_phase!r}")
-        if swiglu_limit is not None:
-            # Only FC2 applies the activation; FC1 has no clamp specialization.
-            if int(compile_time_phase) != 2:
-                raise ValueError("tiny_decode swiglu_limit applies to phase 2 only")
-            swiglu_limit = float(swiglu_limit)
-            if not math.isfinite(swiglu_limit) or swiglu_limit <= 0.0:
-                raise ValueError(
-                    f"swiglu_limit must be positive and finite, got {swiglu_limit}"
+        if activation == CLAMPED_RELU2:
+            if swiglu_limit is not None:
+                raise ValueError("tiny_decode swiglu_limit requires silu")
+            if int(compile_time_phase) == 1:
+                if relu2_clamp_scale is not None:
+                    raise ValueError(
+                        "tiny_decode relu2_clamp_scale applies to phase 2 only"
+                    )
+            else:
+                relu2_clamp_scale = normalize_relu2_clamp_scale_for_activation(
+                    activation, relu2_clamp_scale
                 )
+        else:
+            if relu2_clamp_scale is not None:
+                raise ValueError(
+                    "relu2_clamp_scale is only valid for activation='clamped_relu2'"
+                )
+            if swiglu_limit is not None:
+                # Only FC2 applies the activation; FC1 has no clamp specialization.
+                if int(compile_time_phase) != 2:
+                    raise ValueError("tiny_decode swiglu_limit applies to phase 2 only")
+                swiglu_limit = float(swiglu_limit)
+                if not math.isfinite(swiglu_limit) or swiglu_limit <= 0.0:
+                    raise ValueError(
+                        f"swiglu_limit must be positive and finite, got {swiglu_limit}"
+                    )
         self.weight_pack = normalize_w4a8_weight_pack(weight_pack)
         self.canonical_presplit = (
             self.weight_pack == W4A8_WEIGHT_PACK_CANONICAL_PRESPLIT
         )
         self.compile_time_phase = int(compile_time_phase)
         self.activation = activation
+        self.is_gated = is_gated_moe_activation(activation)
+        self.is_clamped_relu2 = activation == CLAMPED_RELU2
         self.w13_layout = w13_layout
         self.swiglu_limit = swiglu_limit
+        self.relu2_clamp_scale = relu2_clamp_scale
+        self.relu2_inv_clamp_scale = (
+            None if relu2_clamp_scale is None else 1.0 / float(relu2_clamp_scale)
+        )
         self._cfg_key = None
         self._c = None
         self.grid_x = 0
@@ -131,9 +167,14 @@ class MoETinyDecodeKernelBackend:
         rt = m * num_topk
         kt13 = k // 128
         kt2 = -(-n // 128)
-        nt13 = -(-(2 * n) // 256)
-        if kt13 % _FC1_KT_PER_TASK != 0:
-            raise ValueError("tiny_decode k-tile counts not divisible by task sizes")
+        inter_stride = (2 * n) if self.is_gated else n
+        nt13 = -(-inter_stride // 256)
+        if kt13 % _FC1_KT_PER_TASK == 0:
+            fc1_kt_per_task = _FC1_KT_PER_TASK
+        elif kt13 % 2 == 0:
+            fc1_kt_per_task = 2
+        else:
+            fc1_kt_per_task = 1
         # FC2 walks the intermediate dim in per-task groups of K tiles. Odd
         # tile counts (e.g. n=384 -> 3 tiles from GLM 2048/TP6 padded shards)
         # drop to one tile per task; partials are scatter-added, so the task
@@ -144,12 +185,14 @@ class MoETinyDecodeKernelBackend:
             k=k,
             n=n,
             two_n=2 * n,
+            inter_stride=inter_stride,
             num_topk=num_topk,
             weight_E=weight_E,
             rt=rt,
             nt13=nt13,
             kt13=kt13,
-            fc1_ktg=kt13 // _FC1_KT_PER_TASK,
+            fc1_kt_per_task=fc1_kt_per_task,
+            fc1_ktg=kt13 // fc1_kt_per_task,
             nt2=k // 256,
             kt2=kt2,
             # Index of the partial FC2 K tile (== kt2 when none) and how many
@@ -165,7 +208,7 @@ class MoETinyDecodeKernelBackend:
             w2_words=(k // 256) * kt2 * 4096,
             sfb13_bytes=nt13 * kt13 * 1024,
             sfb2_bytes=(k // 256) * kt2 * 1024,
-            fc1_tasks=rt * nt13 * (kt13 // _FC1_KT_PER_TASK),
+            fc1_tasks=rt * nt13 * (kt13 // fc1_kt_per_task),
             fc2_tasks=rt * (k // 256) * (kt2 // fc2_kt_per_task),
         )
         self._c = cfg
@@ -176,7 +219,7 @@ class MoETinyDecodeKernelBackend:
 
     @property
     def __cache_key__(self):
-        return (
+        base = (
             self.activation,
             self.w13_layout,
             self.compile_time_phase,
@@ -185,6 +228,9 @@ class MoETinyDecodeKernelBackend:
             self.swiglu_limit,
             self.weight_pack,
         )
+        if self.relu2_clamp_scale is not None:
+            return base + (("relu2_clamp_scale", self.relu2_clamp_scale),)
+        return base
 
     @cute.jit
     def _clamp_gate_up(self, gate: Float32, up: Float32):
@@ -193,6 +239,17 @@ class MoETinyDecodeKernelBackend:
         gate = cutlass.min(gate, limit)
         up = cutlass.max(cutlass.min(up, limit), -limit)
         return gate, up
+
+    @cute.jit
+    def _clamped_relu2(self, x: Float32) -> Float32:
+        """Tanh-clamped squared ReLU with BF16 intermediate rounding."""
+        scale = Float32(self.relu2_clamp_scale)
+        inv_scale = Float32(self.relu2_inv_clamp_scale)
+        clamped = round_satfinite_bf16_f32(
+            scale * cute.math.tanh(x * inv_scale, fastmath=False)
+        )
+        relu_val = fmax_f32(clamped, Float32(0.0))
+        return relu_val * relu_val
 
     @cute.jit
     def _row_block_dot(
@@ -300,8 +357,8 @@ class MoETinyDecodeKernelBackend:
             acc1 = Float32(0.0)
             acc2 = Float32(0.0)
             acc3 = Float32(0.0)
-            for kt_i in cutlass.range_constexpr(_FC1_KT_PER_TASK):
-                kt = ktg * Int32(_FC1_KT_PER_TASK) + Int32(kt_i)
+            for kt_i in cutlass.range_constexpr(c["fc1_kt_per_task"]):
+                kt = ktg * Int32(c["fc1_kt_per_task"]) + Int32(kt_i)
                 col_tile = nt * Int32(c["kt13"]) + kt
                 tile_word = we_base + Int64(col_tile) * Int64(4096 * 4)
                 srow = srow_base + Int64(col_tile) * Int64(1024)
@@ -366,11 +423,14 @@ class MoETinyDecodeKernelBackend:
             acc2 = warp_reduce(acc2, lambda a, b: a + b, width=4)
             acc3 = warp_reduce(acc3, lambda a, b: a + b, width=4)
             if route_active and cgrp == Int32(0):
-                ibase_rt = inter_base + Int64(rt_idx) * Int64(c["two_n"] * 4)
+                ibase_rt = inter_base + Int64(rt_idx) * Int64(c["inter_stride"] * 4)
                 accs = (acc0, acc1, acc2, acc3)
                 for v in cutlass.range_constexpr(4):
                     p = nt * Int32(256) + n8c * Int32(32) + Int32(v * 8) + r8
-                    if cutlass.const_expr(c["k2_tail_g32"] > 0):
+                    if cutlass.const_expr(not self.is_gated):
+                        if p < Int32(c["n"]):
+                            red_add_global_f32(ibase_rt + Int64(p) * Int64(4), accs[v])
+                    elif cutlass.const_expr(c["k2_tail_g32"] > 0):
                         # Half-aligned tail storage: up rows at
                         # [0, n_pad128), gate rows at [n_pad128, 2*n_pad128),
                         # each half zero-padded past the logical n. Skip the
@@ -409,7 +469,7 @@ class MoETinyDecodeKernelBackend:
             we_base = w2_base + eid * Int64(c["w2_words"] * 4)
             se_base = sfb2_base + eid * Int64(c["sfb2_bytes"])
             srow_base = se_base + Int64(r8 * Int32(4) + n8c * Int32(128))
-            ibase = rt_idx * Int32(c["two_n"])
+            ibase = rt_idx * Int32(c["inter_stride"])
 
             acc0 = Float32(0.0)
             acc1 = Float32(0.0)
@@ -450,21 +510,31 @@ class MoETinyDecodeKernelBackend:
                             if Int32(k32) < kt_valid_g32:
                                 g0 = Float32(inter[ich + Int32(jp_off)])
                                 g1 = Float32(inter[ich + Int32(jp_off + 1)])
-                                u0 = Float32(inter[ich + Int32(c["n"]) + Int32(jp_off)])
-                                u1 = Float32(
-                                    inter[ich + Int32(c["n"]) + Int32(jp_off + 1)]
-                                )
-                                if cutlass.const_expr(self.swiglu_limit is not None):
-                                    g0, u0 = self._clamp_gate_up(g0, u0)
-                                    g1, u1 = self._clamp_gate_up(g1, u1)
-                                s0 = Float32(1.0) / (
-                                    Float32(1.0) + cute.math.exp(-g0, fastmath=False)
-                                )
-                                s1 = Float32(1.0) / (
-                                    Float32(1.0) + cute.math.exp(-g1, fastmath=False)
-                                )
-                                a0 = s0 * g0 * u0 * rw
-                                a1 = s1 * g1 * u1 * rw
+                                if cutlass.const_expr(self.is_gated):
+                                    u0 = Float32(
+                                        inter[ich + Int32(c["n"]) + Int32(jp_off)]
+                                    )
+                                    u1 = Float32(
+                                        inter[ich + Int32(c["n"]) + Int32(jp_off + 1)]
+                                    )
+                                    if cutlass.const_expr(
+                                        self.swiglu_limit is not None
+                                    ):
+                                        g0, u0 = self._clamp_gate_up(g0, u0)
+                                        g1, u1 = self._clamp_gate_up(g1, u1)
+                                    s0 = Float32(1.0) / (
+                                        Float32(1.0)
+                                        + cute.math.exp(-g0, fastmath=False)
+                                    )
+                                    s1 = Float32(1.0) / (
+                                        Float32(1.0)
+                                        + cute.math.exp(-g1, fastmath=False)
+                                    )
+                                    a0 = s0 * g0 * u0 * rw
+                                    a1 = s1 * g1 * u1 * rw
+                                else:
+                                    a0 = self._clamped_relu2(g0)
+                                    a1 = self._clamped_relu2(g1)
                             quads.append(pack_f32x2_to_f16x2(a0, a1))
                         xs.append((quads[0], quads[1], quads[2], quads[3]))
                 else:
@@ -487,19 +557,25 @@ class MoETinyDecodeKernelBackend:
                             )
                             g0 = Float32(inter[ich + Int32(jp_off)])
                             g1 = Float32(inter[ich + Int32(jp_off + 1)])
-                            u0 = Float32(inter[ich + Int32(c["n"]) + Int32(jp_off)])
-                            u1 = Float32(inter[ich + Int32(c["n"]) + Int32(jp_off + 1)])
-                            if cutlass.const_expr(self.swiglu_limit is not None):
-                                g0, u0 = self._clamp_gate_up(g0, u0)
-                                g1, u1 = self._clamp_gate_up(g1, u1)
-                            s0 = Float32(1.0) / (
-                                Float32(1.0) + cute.math.exp(-g0, fastmath=False)
-                            )
-                            s1 = Float32(1.0) / (
-                                Float32(1.0) + cute.math.exp(-g1, fastmath=False)
-                            )
-                            a0 = s0 * g0 * u0 * rw
-                            a1 = s1 * g1 * u1 * rw
+                            if cutlass.const_expr(self.is_gated):
+                                u0 = Float32(inter[ich + Int32(c["n"]) + Int32(jp_off)])
+                                u1 = Float32(
+                                    inter[ich + Int32(c["n"]) + Int32(jp_off + 1)]
+                                )
+                                if cutlass.const_expr(self.swiglu_limit is not None):
+                                    g0, u0 = self._clamp_gate_up(g0, u0)
+                                    g1, u1 = self._clamp_gate_up(g1, u1)
+                                s0 = Float32(1.0) / (
+                                    Float32(1.0) + cute.math.exp(-g0, fastmath=False)
+                                )
+                                s1 = Float32(1.0) / (
+                                    Float32(1.0) + cute.math.exp(-g1, fastmath=False)
+                                )
+                                a0 = s0 * g0 * u0 * rw
+                                a1 = s1 * g1 * u1 * rw
+                            else:
+                                a0 = self._clamped_relu2(g0)
+                                a1 = self._clamped_relu2(g1)
                             quads.append(pack_f32x2_to_f16x2(a0, a1))
                         xs.append((quads[0], quads[1], quads[2], quads[3]))
                 d0, d1, d2, d3 = self._row_block_dot(
@@ -533,6 +609,11 @@ class MoETinyDecodeKernelBackend:
             acc1 = warp_reduce(acc1, lambda a, b: a + b, width=4)
             acc2 = warp_reduce(acc2, lambda a, b: a + b, width=4)
             acc3 = warp_reduce(acc3, lambda a, b: a + b, width=4)
+            if cutlass.const_expr(not self.is_gated):
+                acc0 = acc0 * rw
+                acc1 = acc1 * rw
+                acc2 = acc2 * rw
+                acc3 = acc3 * rw
             # pair consecutive output rows: partner lane differs in r8 bit0 (lane^4)
             o0 = cute.arch.shuffle_sync_bfly(acc0, offset=4)
             o1 = cute.arch.shuffle_sync_bfly(acc1, offset=4)
@@ -572,7 +653,7 @@ class MoETinyDecodeKernelBackend:
             sfb13_ptr, cute.make_layout(Int64(c["weight_E"] * c["sfb13_bytes"]))
         )
         inter = cute.make_tensor(
-            inter_ptr, cute.make_layout(Int32(c["rt"] * c["two_n"]))
+            inter_ptr, cute.make_layout(Int32(c["rt"] * c["inter_stride"]))
         )
         w2 = cute.make_tensor(
             w2_ptr, cute.make_layout(Int64(c["weight_E"] * c["w2_words"] * 4))
@@ -704,6 +785,7 @@ class MoETinyDecodeKernelBackendPhase2(MoETinyDecodeKernelBackend):
         activation: str = "silu",
         w13_layout: str = "w31",
         swiglu_limit: float | None = None,
+        relu2_clamp_scale: float | None = None,
         weight_pack: str = W4A8_DEFAULT_WEIGHT_PACK,
     ):
         super().__init__(
@@ -711,5 +793,6 @@ class MoETinyDecodeKernelBackendPhase2(MoETinyDecodeKernelBackend):
             w13_layout=w13_layout,
             compile_time_phase=2,
             swiglu_limit=swiglu_limit,
+            relu2_clamp_scale=relu2_clamp_scale,
             weight_pack=weight_pack,
         )

@@ -6,6 +6,7 @@ from cutlass import BFloat16
 from cutlass import Float32
 from cutlass.cutlass_dsl import Int32
 from cutlass.cutlass_dsl import Int64
+from b12x.moe._shared.kernels.activations import CLAMPED_RELU2
 from b12x.moe._shared.kernels.activations import GEGLU
 from b12x.moe._shared.kernels.activations import GEGLU_CUBIC_COEFF
 from b12x.moe._shared.kernels.activations import GEGLU_SQRT_2_OVER_PI
@@ -53,6 +54,9 @@ from b12x._lib.intrinsics.memory import ld_shared_v4_u32
 from b12x._lib.utils.pointers import make_ptr
 from b12x._lib.intrinsics.quantization import mx_scale_from_amax32
 from b12x.moe._shared.kernels.activations import normalize_moe_activation
+from b12x.moe._shared.kernels.activations import (
+    normalize_relu2_clamp_scale_for_activation,
+)
 from b12x.moe._shared.kernels.activations import normalize_swiglu_alpha_for_activation
 from b12x.moe._shared.kernels.activations import normalize_swiglu_beta_for_activation
 from b12x.moe._shared.kernels.activations import normalize_swiglu_limit_for_activation
@@ -145,6 +149,7 @@ class MoEMicroKernelBackend:
         swiglu_clamp_after_silu: bool = False,
         swiglu_alpha: float | None = None,
         swiglu_beta: float | None = None,
+        relu2_clamp_scale: float | None = None,
         w13_layout: str = "w13",
         weight_layout: str = "modelopt",
         nrv2_rescale_scales: bool = False,
@@ -174,6 +179,13 @@ class MoEMicroKernelBackend:
         swiglu_limit = normalize_swiglu_limit_for_activation(activation, swiglu_limit)
         swiglu_alpha = normalize_swiglu_alpha_for_activation(activation, swiglu_alpha)
         swiglu_beta = normalize_swiglu_beta_for_activation(activation, swiglu_beta)
+        relu2_clamp_scale = normalize_relu2_clamp_scale_for_activation(
+            activation, relu2_clamp_scale
+        )
+        if w4a16_mode and activation == CLAMPED_RELU2:
+            raise ValueError(
+                "W4A16 micro mode does not support activation='clamped_relu2'"
+            )
         if w13_layout not in {"w13", "w31"}:
             raise ValueError(f"unsupported micro w13_layout {w13_layout!r}")
         if weight_layout not in {"modelopt", "trellis_t256", "nrv2"}:
@@ -212,6 +224,13 @@ class MoEMicroKernelBackend:
         del fast_math
         self.activation = activation
         self.is_gated = is_gated_moe_activation(activation)
+        self.is_clamped_relu2 = activation == CLAMPED_RELU2
+        self.relu2_clamp_scale = (
+            0.0 if relu2_clamp_scale is None else float(relu2_clamp_scale)
+        )
+        self.relu2_inv_clamp_scale = (
+            0.0 if relu2_clamp_scale is None else 1.0 / float(relu2_clamp_scale)
+        )
         self.is_situ = activation == SITU
         self.is_geglu = activation == GEGLU
         self.is_swigluoai = activation == SWIGLUOAI_UNINTERLEAVE
@@ -292,6 +311,11 @@ class MoEMicroKernelBackend:
             )
             + (("native_packed_m1_balanced_fc1_v1",) if self._native_packed_m1 else ())
             + (("nrv2_rescale_scales_v1",) if self.nrv2_rescale_scales else ())
+            + (
+                (("relu2_clamp_scale", self.relu2_clamp_scale),)
+                if self.is_clamped_relu2
+                else ()
+            )
         )
 
     @cute.jit
@@ -5993,7 +6017,20 @@ class MoEMicroKernelBackend:
                                             activated = Float32(self.swiglu_limit)
                                     activated = activated * up_term
                             else:
-                                relu_val = fmax_f32(gate_red, Float32(0.0))
+                                if cutlass.const_expr(self.is_clamped_relu2):
+                                    scale = Float32(self.relu2_clamp_scale)
+                                    inv_scale = Float32(self.relu2_inv_clamp_scale)
+                                    clamped = Float32(
+                                        BFloat16(
+                                            scale
+                                            * cute.math.tanh(
+                                                gate_red * inv_scale, fastmath=False
+                                            )
+                                        )
+                                    )
+                                    relu_val = fmax_f32(clamped, Float32(0.0))
+                                else:
+                                    relu_val = fmax_f32(gate_red, Float32(0.0))
                                 activated = relu_val * relu_val
                             smem_int[i_local] = Float32(BFloat16(activated))
 

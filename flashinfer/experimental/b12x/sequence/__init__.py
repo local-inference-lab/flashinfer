@@ -7,6 +7,8 @@
 - ``mamba_ssd``: chunked Mamba-2 selective scan with explicit recurrent state.
 - ``gdn_decode``: packed gated-delta recurrent decode and output gating.
 - ``gdn_prefill``: chunked scalar-gated GDN prefill over the state pool.
+- ``gdp_decode``: packed Gated DeltaProduct decode and speculative recovery.
+- ``gdp_prefill``: chunked WY Gated DeltaProduct prefill over the state pool.
 - ``kda_prefill``: chunked lower-bounded KDA prefill over the state pool.
 - ``mtp_feedback``: MTP token/multi-stream feedback fusion.
 - ``engram``: compressed-token n-gram hashes and row-sharded FP8 table lookup.
@@ -25,6 +27,8 @@ _OP_MODULES = (
     "short_conv",
     "mamba_ssd",
     "gdn_decode",
+    "gdp_decode",
+    "gdp_prefill",
     "kda_prefill",
     "gdn_prefill",
     "mtp_feedback",

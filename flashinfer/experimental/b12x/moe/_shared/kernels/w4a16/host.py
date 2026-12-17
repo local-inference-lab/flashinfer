@@ -130,6 +130,8 @@ class W4A16BufferPlan:
 
 def validate_activation(activation: str) -> bool:
     activation = normalize_moe_activation(activation)
+    if activation == "clamped_relu2":
+        raise ValueError("W4A16 does not support activation='clamped_relu2'")
     return is_gated_moe_activation(activation)
 
 

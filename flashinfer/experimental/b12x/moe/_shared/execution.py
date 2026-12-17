@@ -1032,9 +1032,9 @@ def plan_moe_weight_preparation(
                 weight_layouts.add(PreparedWeightLayout.TRELLIS_NATIVE)
                 scale_layouts.add(PreparedScaleLayout.SOURCE_NATIVE)
                 continue
-            if spec.activation not in {"silu", "situ", "relu2"}:
+            if spec.activation not in {"silu", "situ", "relu2", "clamped_relu2"}:
                 raise ValueError(
-                    "W4A8-MX preparation currently requires silu, situ, or relu2"
+                    "W4A8-MX preparation currently requires silu, situ, relu2, or clamped_relu2"
                 )
             if hidden_size % 256 != 0 or intermediate_size % 32 != 0:
                 raise ValueError(
@@ -1095,6 +1095,10 @@ def plan_moe_weight_preparation(
             )
             continue
         if spec.quant_mode == "w4a16":
+            if spec.activation == "clamped_relu2":
+                raise ValueError(
+                    "W4A16 preparation does not support activation='clamped_relu2'"
+                )
             if source_format == "nrv1":
                 if spec.io_dtype != "bfloat16" or spec.activation != "relu2":
                     raise ValueError("NRV1 requires BF16 A16 with ReLU²")

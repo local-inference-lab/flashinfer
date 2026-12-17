@@ -14,7 +14,11 @@ if TYPE_CHECKING:
     from .trellismx import TrellisMxWeights
 
 from .._shared.execution import MoEWeightPreparationPlan
-from .._shared.kernels.activations import is_gated_moe_activation
+from .._shared.kernels.activations import (
+    CLAMPED_RELU2,
+    is_gated_moe_activation,
+    normalize_relu2_clamp_scale_for_activation,
+)
 from .._shared.kernels.w4a8.weights import (
     W4A8_DEFAULT_WEIGHT_PACK,
     normalize_w4a8_weight_pack,
@@ -84,6 +88,10 @@ class ActivationSpec:
     row independently. It requires NVFP4 A4 weights with native or CSF block
     scales and no calibrated input or intermediate scale tensors. The default
     retains expert scales.
+
+    ``relu2_clamp_scale`` is required when ``nonlinearity="clamped_relu2"`` and
+    must be None for every other nonlinearity. It configures the tanh clamp
+    scale in ``relu(bf16(scale * tanh(x / scale)))^2``.
     """
 
     mode: ActivationMode
@@ -93,6 +101,7 @@ class ActivationSpec:
     swiglu_clamp_after_silu: bool = False
     swiglu_alpha: float | None = None
     swiglu_beta: float | None = None
+    relu2_clamp_scale: float | None = None
     rotation_dtype: torch.dtype | None = None
     a16_max_tokens: int = 0
     a4_prefill: bool | None = None
@@ -125,6 +134,26 @@ class ActivationSpec:
         ):
             raise ValueError(
                 "post-SiLU clamping requires SiLU with A4 or A16 activations"
+            )
+        if self.nonlinearity == CLAMPED_RELU2:
+            object.__setattr__(
+                self,
+                "relu2_clamp_scale",
+                normalize_relu2_clamp_scale_for_activation(
+                    self.nonlinearity, self.relu2_clamp_scale
+                ),
+            )
+            if (
+                self.swiglu_limit is not None
+                or self.swiglu_alpha is not None
+                or self.swiglu_beta is not None
+            ):
+                raise ValueError(
+                    "swiglu_limit, swiglu_alpha, and swiglu_beta are not valid for clamped_relu2"
+                )
+        elif self.relu2_clamp_scale is not None:
+            raise ValueError(
+                "relu2_clamp_scale is only valid for nonlinearity='clamped_relu2'"
             )
 
 

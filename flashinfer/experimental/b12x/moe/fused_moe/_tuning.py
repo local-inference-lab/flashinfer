@@ -81,6 +81,7 @@ class MoeDecodeQuery:
     trellis_pair_kinds: tuple[str, ...] | None = None
     intermediate_hadamard_blocks: tuple[int, int] | None = None
     nrv2_rescale_scales: bool = False
+    relu2_clamp_scale: object = None
 
     def to_dict(self) -> dict[str, object]:
         d = {
@@ -151,6 +152,8 @@ class MoeDecodeQuery:
             )
         if self.nrv2_rescale_scales:
             d["nrv2_rescale_scales"] = True
+        if self.relu2_clamp_scale is not None:
+            d["relu2_clamp_scale"] = self.relu2_clamp_scale
         return d
 
 

@@ -74,6 +74,7 @@ class Caps(_impl.TPMoEScratchCaps):
                 swiglu_clamp_after_silu=self.swiglu_clamp_after_silu,
                 swiglu_alpha=_codec_scalar(alpha),
                 swiglu_beta=_codec_scalar(beta),
+                relu2_clamp_scale=_codec_scalar(self.relu2_clamp_scale),
                 w13_layout=weight.w13_layout,
                 weight_layouts=tuple(
                     sorted(layout.value for layout in weight.weight_layouts)

@@ -7,6 +7,7 @@ import torch
 from ..paged._selected_forward_config import (
     HEAD_DIM,
     MAX_SPLITS as NUM_SPLITS,
+    MIN_SELECTION_WIDTH,
     SELECTION_WIDTH,
 )
 
@@ -53,7 +54,7 @@ def is_qwen_geometry(
         and int(kv_heads) > 0
         and int(q_heads) % int(kv_heads) == 0
         and int(head_dim) in (192, HEAD_DIM)
-        and int(selection_width) >= SELECTION_WIDTH
+        and int(selection_width) >= MIN_SELECTION_WIDTH
         and int(block_n) == BLOCK_N
         and splits > 0
         and splits <= NUM_SPLITS
@@ -87,8 +88,14 @@ def is_candidate(
     value_scales: torch.Tensor | None = None,
 ) -> bool:
     """Validate the supported geometry without importing the CuTe kernel."""
-    kv_is_nvfp4 = key_scales is not None or value_scales is not None
-    if kv_is_nvfp4 and (key_scales is None or value_scales is None):
+    has_block_scales = key_scales is not None or value_scales is not None
+    if has_block_scales and (key_scales is None or value_scales is None):
+        return False
+    kv_is_nvfp4 = key_cache.dtype == torch.uint8
+    kv_is_fp8_block128 = has_block_scales and key_cache.dtype == torch.float8_e4m3fn
+    if kv_is_nvfp4 and not has_block_scales:
+        return False
+    if has_block_scales and not (kv_is_nvfp4 or kv_is_fp8_block128):
         return False
     if (
         query.ndim != 3
@@ -145,6 +152,28 @@ def is_candidate(
             or not _is_page_token_head_layout(value_scales)
         ):
             return False
+    elif kv_is_fp8_block128:
+        assert key_scales is not None and value_scales is not None
+        if head_dim % 128 != 0:
+            return False
+        expected_scale_shape = (
+            int(key_cache.shape[0]),
+            int(key_cache.shape[1]),
+            int(key_cache.shape[2]),
+            head_dim // 128,
+        )
+        if (
+            value_cache.dtype != torch.float8_e4m3fn
+            or key_scales.device != query.device
+            or value_scales.device != query.device
+            or key_scales.dtype != torch.float32
+            or value_scales.dtype != torch.float32
+            or tuple(key_scales.shape) != expected_scale_shape
+            or tuple(value_scales.shape) != expected_scale_shape
+            or not _is_page_token_head_layout(key_scales)
+            or not _is_page_token_head_layout(value_scales)
+        ):
+            return False
     elif (
         key_cache.dtype not in (torch.bfloat16, torch.float8_e4m3fn)
         or value_cache.dtype != key_cache.dtype
@@ -193,6 +222,7 @@ __all__ = [
     "BLOCK_N",
     "HEAD_DIM",
     "MAX_SPLIT_ROWS",
+    "MIN_SELECTION_WIDTH",
     "split_row_limit",
     "NUM_SPLITS",
     "SELECTION_WIDTH",

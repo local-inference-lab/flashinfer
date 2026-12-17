@@ -9,6 +9,7 @@ from b12x._lib.intrinsics.reference import (
     quant_dequant_mxfp8_scaled_torch,
 )
 from b12x.moe._shared.kernels.activations import (
+    CLAMPED_RELU2,
     GEGLU,
     SITU,
     SITU_DEFAULT_BETA,
@@ -17,6 +18,7 @@ from b12x.moe._shared.kernels.activations import (
     is_gated_moe_activation,
     moe_activation_w1_rows,
     normalize_moe_activation,
+    normalize_relu2_clamp_scale_for_activation,
     normalize_swiglu_alpha_for_activation,
     normalize_swiglu_beta_for_activation,
     normalize_swiglu_limit_for_activation,
@@ -187,6 +189,21 @@ def _apply_gated_activation(
         situ_up = SITU_DEFAULT_LINEAR_BETA * torch.tanh(up / SITU_DEFAULT_LINEAR_BETA)
         return situ_gate * situ_up
     return gate * torch.sigmoid(gate) * up
+
+
+def _apply_ungated_activation(
+    fc1_out: torch.Tensor,
+    *,
+    activation: str,
+    relu2_clamp_scale: float | None,
+) -> torch.Tensor:
+    if activation == CLAMPED_RELU2:
+        scale = float(
+            normalize_relu2_clamp_scale_for_activation(activation, relu2_clamp_scale)
+        )
+        clamped = (scale * torch.tanh(fc1_out.float() / scale)).to(torch.bfloat16)
+        return torch.square(torch.relu(clamped.float()))
+    return torch.square(torch.relu(fc1_out))
 
 
 def _make_fp4_lut(device: torch.device) -> torch.Tensor:
@@ -1246,6 +1263,7 @@ def moe_reference_w4a8_mx(
     swiglu_limit: float | None = None,
     swiglu_alpha: float | None = None,
     swiglu_beta: float | None = None,
+    relu2_clamp_scale: float | None = None,
     w13_layout: str = "w13",
 ) -> torch.Tensor:
     """W4A8 MoE oracle: MXFP8 (UE8M0/K32 + E4M3) activations x FP4 weights.
@@ -1265,6 +1283,9 @@ def moe_reference_w4a8_mx(
             swiglu_alpha,
             swiglu_beta,
         )
+    )
+    relu2_clamp_scale = normalize_relu2_clamp_scale_for_activation(
+        activation, relu2_clamp_scale
     )
     if activation == SWIGLUOAI_UNINTERLEAVE:
         raise NotImplementedError(
@@ -1325,7 +1346,11 @@ def moe_reference_w4a8_mx(
             )
         else:
             fc1_out = (xs @ w13_eff.T) * alpha_fc1
-            intermediate = torch.square(torch.relu(fc1_out))
+            intermediate = _apply_ungated_activation(
+                fc1_out,
+                activation=activation,
+                relu2_clamp_scale=relu2_clamp_scale,
+            )
         int_qd = _quant_dequant_mxfp8_rows(intermediate)
         down_out = (int_qd @ w2_eff.T) * alpha_fc2
         route_weight = (topk_weights.float() * route_mask.float()).sum(dim=1)[
@@ -1476,6 +1501,7 @@ def trace_moe_reference_w4a8_route(
     swiglu_limit: float | None = None,
     swiglu_alpha: float | None = None,
     swiglu_beta: float | None = None,
+    relu2_clamp_scale: float | None = None,
     w13_layout: str = "w13",
 ) -> MoERouteTrace:
     """Single-route stage trace for the w4a8 oracle (kernel debugging aid)."""
@@ -1486,6 +1512,9 @@ def trace_moe_reference_w4a8_route(
             swiglu_alpha,
             swiglu_beta,
         )
+    )
+    relu2_clamp_scale = normalize_relu2_clamp_scale_for_activation(
+        activation, relu2_clamp_scale
     )
     if activation == SWIGLUOAI_UNINTERLEAVE:
         raise NotImplementedError(
@@ -1542,7 +1571,11 @@ def trace_moe_reference_w4a8_route(
         )
     else:
         fc1_out = (w13_eff @ x_qd) * alpha_fc1
-        intermediate = torch.square(torch.relu(fc1_out))
+        intermediate = _apply_ungated_activation(
+            fc1_out,
+            activation=activation,
+            relu2_clamp_scale=relu2_clamp_scale,
+        )
     int_qd = _quant_dequant_mxfp8_rows(intermediate.unsqueeze(0))[0]
     down_out = (w2_eff @ int_qd) * alpha_fc2
     routed_out = router_weight * down_out

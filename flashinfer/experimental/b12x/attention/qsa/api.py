@@ -37,6 +37,7 @@ from ._score_cute import (
     launch_score_representatives,
 )
 from ._draft_selection import build_anchor_union_selection
+from ._fp8_block128_kv import write_fp8_block128_kv
 from ._score_grouped_cute import (
     QSA_GROUPED_SCORE_MAX_QUERIES,
     build_request_query_groups,
@@ -94,6 +95,7 @@ __all__ = [
     "run_sharded_attention",
     "select",
     "split_row_limit",
+    "write_fp8_block128_kv",
     "attend",
     "attend_reuse",
     "is_supported",

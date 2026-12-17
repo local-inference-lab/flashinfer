@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 
 
+CLAMPED_RELU2 = "clamped_relu2"
 SITU = "situ"
 SITU_DEFAULT_BETA = 4.0
 SITU_DEFAULT_LINEAR_BETA = 25.0
@@ -17,7 +18,7 @@ SWIGLUOAI_DEFAULT_ALPHA = 1.702
 SWIGLUOAI_DEFAULT_BETA = 1.0
 
 SUPPORTED_MOE_ACTIVATIONS = frozenset(
-    {"silu", SITU, GEGLU, "relu2", SWIGLUOAI_UNINTERLEAVE}
+    {"silu", SITU, GEGLU, "relu2", CLAMPED_RELU2, SWIGLUOAI_UNINTERLEAVE}
 )
 GATED_MOE_ACTIVATIONS = frozenset({"silu", SITU, GEGLU, SWIGLUOAI_UNINTERLEAVE})
 
@@ -88,6 +89,34 @@ def normalize_swiglu_beta_for_activation(
     if not math.isfinite(beta):
         raise ValueError(f"swiglu_beta must be finite, got {beta}")
     return beta
+
+
+def normalize_relu2_clamp_scale_for_activation(
+    activation: str,
+    relu2_clamp_scale: float | None,
+) -> float | None:
+    activation = normalize_moe_activation(activation)
+    if activation != CLAMPED_RELU2:
+        if relu2_clamp_scale is not None:
+            raise ValueError(
+                "relu2_clamp_scale is only valid for activation='clamped_relu2'"
+            )
+        return None
+    if relu2_clamp_scale is None:
+        raise ValueError(
+            "activation='clamped_relu2' requires a positive finite relu2_clamp_scale"
+        )
+    if isinstance(relu2_clamp_scale, bool) or not isinstance(
+        relu2_clamp_scale, (int, float)
+    ):
+        raise TypeError(
+            "relu2_clamp_scale must be a positive finite float, got "
+            f"{type(relu2_clamp_scale).__name__}"
+        )
+    scale = float(relu2_clamp_scale)
+    if not math.isfinite(scale) or scale <= 0.0:
+        raise ValueError(f"relu2_clamp_scale must be positive and finite, got {scale}")
+    return scale
 
 
 _W13_LAYOUTS = {

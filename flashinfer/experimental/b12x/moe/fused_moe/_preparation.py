@@ -313,6 +313,7 @@ def _query(
         swiglu_clamp_after_silu=experts.plan.activation.swiglu_clamp_after_silu,
         swiglu_alpha=_codec_scalar(experts.plan.activation.swiglu_alpha),
         swiglu_beta=_codec_scalar(experts.plan.activation.swiglu_beta),
+        relu2_clamp_scale=_codec_scalar(experts.plan.activation.relu2_clamp_scale),
         w13_layout=plan.w13_layout,
         weight_layouts=tuple(sorted(layout.value for layout in plan.weight_layouts)),
         w4a16_weight_layout=plan.w4a16_weight_layout,
@@ -472,6 +473,7 @@ def _lower_caps(
         swiglu_limit=_decode_scalar(query.swiglu_limit),
         swiglu_clamp_after_silu=query.swiglu_clamp_after_silu,
         swiglu_alpha=_decode_scalar(query.swiglu_alpha),
+        relu2_clamp_scale=_decode_scalar(query.relu2_clamp_scale),
         w4a16_block_size_m=(
             config.w4a16_block_size_m
             if config.w4a16_block_size_m is not None
@@ -1534,6 +1536,12 @@ def _program_carriers(
     if scratch._prewarmed_route_pack_launches is not None:
         launches.extend(scratch._prewarmed_route_pack_launches.carriers())
     plan = scratch.launch_plan
+    relu2_clamp_scale = getattr(plan, "relu2_clamp_scale", None)
+    clamped_relu2_options = (
+        {"relu2_clamp_scale": relu2_clamp_scale}
+        if relu2_clamp_scale is not None
+        else {}
+    )
     if plan.implementation == "w4a16" and not scratch.full_rotation:
         launches.extend(
             (w4a16_launches or _w4a16_primary_launches(scratch, caps)).carriers()
@@ -1575,8 +1583,10 @@ def _program_carriers(
                         plan.num_topk,
                         device=plan.device,
                         topk_ids_dtype=dtype,
+                        activation=plan.activation,
                         swiglu_limit=plan.swiglu_limit,
                         weight_pack=w4a8_weight_pack,
+                        **clamped_relu2_options,
                     )
                 )
         else:
@@ -1629,6 +1639,7 @@ def _program_carriers(
                         trellis_bits=caps.weight_plan.trellis_bits or 0,
                         trellis_intermediate_hadamard=caps.weight_plan.intermediate_hadamard,
                         reserve_sms=caps.reserve_sms,
+                        **clamped_relu2_options,
                     )
                     launches.append(launch)
     elif plan.implementation == "dynamic":
@@ -1711,6 +1722,7 @@ def _program_carriers(
                 ),
                 skip_zero_scatter=getattr(caps, "skip_zero_scatter", False),
                 device=plan.device,
+                **clamped_relu2_options,
                 **w4a8_dynamic_options,
                 **trellis_options,
             )
@@ -1939,6 +1951,12 @@ def compile_fused_moe_split_phases(
     caps = _lower_caps(query, config, weight_plan, torch.device("cuda", ordinal))
     scratch = plan_tp_moe_scratch(caps, prewarm_launches=False)
     plan = scratch.launch_plan
+    relu2_clamp_scale = getattr(plan, "relu2_clamp_scale", None)
+    clamped_relu2_options = (
+        {"relu2_clamp_scale": relu2_clamp_scale}
+        if relu2_clamp_scale is not None
+        else {}
+    )
     if not (
         _plan_shares_csf_sfb(plan, caps)
         or (
@@ -2024,6 +2042,7 @@ def compile_fused_moe_split_phases(
                     split_phase_launch=split_phase,
                     skip_zero_scatter=getattr(caps, "skip_zero_scatter", False),
                     device=ordinal,
+                    **clamped_relu2_options,
                     **w4a8_dynamic_options,
                     **trellis_options,
                 )
@@ -2759,6 +2778,11 @@ class _FusedMoeState:
         # The plan compiles one clamp order; the binding default is False.
         if binding.swiglu_clamp_after_silu and not caps.swiglu_clamp_after_silu:
             raise ValueError("swiglu_clamp_after_silu differs from the prepared plan")
+        if (
+            binding.relu2_clamp_scale is not None
+            and binding.relu2_clamp_scale != caps.relu2_clamp_scale
+        ):
+            raise ValueError("relu2_clamp_scale differs from the prepared plan")
         if int(binding.hidden_states.shape[1]) != int(caps.k):
             raise ValueError("hidden size differs from the prepared plan")
         top_k = (

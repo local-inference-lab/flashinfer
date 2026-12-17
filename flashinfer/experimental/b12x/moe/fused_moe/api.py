@@ -701,6 +701,8 @@ def bind_sparse(
     if requested is not None and str(requested).lower() != lowered:
         raise ValueError("quant_mode differs from the prepared plan")
     kwargs["quant_mode"] = lowered
+    if caps.relu2_clamp_scale is not None:
+        kwargs.setdefault("relu2_clamp_scale", caps.relu2_clamp_scale)
     return replace(
         build_tp_moe_sparse_fp4_binding(
             scratch=scratch,
