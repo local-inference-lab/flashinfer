@@ -206,17 +206,17 @@ def test_sm121_non_compact_w4a8_mx_below_12_rows_per_expert_preserves_m16_and_cs
 
 
 @pytest.mark.parametrize(
-    ("num_tokens", "expected_noncsf_tile_m"),
+    ("num_tokens", "expected_tile_m"),
     [(1024, 128), (2048, 128), (4096, 32), (8192, 32)],
 )
 @pytest.mark.parametrize("prequantized_input", [False, True])
 def test_sm121_dsv4_tp2_noncsf_promotes_m128_and_csf_preserves_m32(
     monkeypatch: pytest.MonkeyPatch,
     num_tokens: int,
-    expected_noncsf_tile_m: int,
+    expected_tile_m: int,
     prequantized_input: bool,
 ) -> None:
-    """DSV4 TP2 (E=256, I=1024, silu) promotes non-CSF prefill through M=2048 to M128 while M>2048 and CSF preserve M32."""
+    """DSV4 TP2 (E=256, I=1024, silu) promotes prefill through M=2048 to M128 for both non-CSF and CSF, while M>2048 stays M32."""
     monkeypatch.delenv("B12X_DYNAMIC_TILE_MN", raising=False)
     query = _make_query(
         num_experts=256,
@@ -229,7 +229,7 @@ def test_sm121_dsv4_tp2_noncsf_promotes_m128_and_csf_preserves_m32(
     )
     cfg = TUNING.default_config(query, _SM121)
     assert cfg.backend == "dynamic"
-    assert cfg.dynamic_tile_m == expected_noncsf_tile_m
+    assert cfg.dynamic_tile_m == expected_tile_m
     assert cfg.packed_m32 is False
     assert cfg.split_phase_pdl is False
     validate_moe_decode_config(query, cfg, _SM121)
@@ -237,7 +237,8 @@ def test_sm121_dsv4_tp2_noncsf_promotes_m128_and_csf_preserves_m32(
     q_csf = replace(query, csf_inline_scales=True)
     cfg_csf = TUNING.default_config(q_csf, _SM121)
     assert cfg_csf.backend == "dynamic"
-    assert cfg_csf.dynamic_tile_m == 32
+    assert cfg_csf.dynamic_tile_m == expected_tile_m
+    assert cfg_csf.csf_inline_scales is False
     validate_moe_decode_config(q_csf, cfg_csf, _SM121)
 
 
@@ -395,10 +396,9 @@ def test_sm121_compact_n64_csf_inline_and_autotuner_cta_budget_preserved(
 ) -> None:
     monkeypatch.delenv("B12X_DYNAMIC_TILE_MN", raising=False)
 
-    # Compact-N64 silu with CSF weights (csf_inline_scales=True) keeps its
-    # existing M16 expansion default at T=2048 (preserving
-    # test_compact_w4a8_backend_race.py::test_off_effort_keeps_expansion), while
-    # keeping M16 + materialized_fc1_cta_budget=(2, 3) and M128 reachable in
+    # Compact-N64 silu with CSF weights (csf_inline_scales=True) promotes to
+    # M128 at T >= 1024 with full inline CSF below 3072 tokens, while keeping
+    # M16 + materialized_fc1_cta_budget=(2, 3) and M128 reachable in
     # TUNING.choices.
     q_csf = _make_query(
         num_experts=384,
@@ -412,8 +412,9 @@ def test_sm121_compact_n64_csf_inline_and_autotuner_cta_budget_preserved(
     )
     cfg = TUNING.default_config(q_csf, _SM121)
     assert cfg.backend == "dynamic"
-    assert cfg.dynamic_tile_m == 16
-    assert cfg.csf_inline_scales is False
+    assert cfg.dynamic_tile_m == 128
+    assert cfg.csf_inline_scales is True
+    assert cfg.csf_inline_phase2 is False
     validate_moe_decode_config(q_csf, cfg, _SM121)
 
     choices = tuple(c for _, c in TUNING.choices(q_csf, _SM121))
@@ -425,6 +426,38 @@ def test_sm121_compact_n64_csf_inline_and_autotuner_cta_budget_preserved(
     }
     assert m16_csf_budgets == {2, 3}
     assert any(c.backend == "dynamic" and c.dynamic_tile_m == 128 for c in choices)
+
+    # Below T=1024, compact-N64 silu with CSF weights retains the M16 default.
+    q_csf_m512 = replace(q_csf, num_tokens=512, routed_rows=512 * 6)
+    cfg_m512 = TUNING.default_config(q_csf_m512, _SM121)
+    assert cfg_m512.backend == "dynamic"
+    assert cfg_m512.dynamic_tile_m == 16
+    assert cfg_m512.csf_inline_scales is True
+
+    # At T >= 3072, SM121 suppresses full inline CSF scales and enables phase-2
+    # inline scales when eligible.
+    q_csf_m4096 = replace(q_csf, num_tokens=4096, routed_rows=4096 * 6)
+    cfg_m4096 = TUNING.default_config(q_csf_m4096, _SM121)
+    assert cfg_m4096.backend == "dynamic"
+    assert cfg_m4096.dynamic_tile_m == 128
+    assert cfg_m4096.csf_inline_scales is False
+    assert cfg_m4096.csf_inline_phase2 is True
+    assert cfg_m4096 in {c for _, c in TUNING.choices(q_csf_m4096, _SM121)}
+
+    # Large-prefill W4A8 guard (M >= 512) removes micro backend and sub-quarter
+    # max_active_clusters candidates across both default and audit effort.
+    assert TUNING.candidate_contract_version == 92
+    for effort in ("default", "audit"):
+        q_audit = replace(q_csf_m512, autotune_effort=effort)
+        audit_choices = tuple(c for _, c in TUNING.choices(q_audit, _SM121))
+        assert all(c.backend != "micro" for c in audit_choices)
+        assert all(
+            c.max_active_clusters is None or 4 * c.max_active_clusters >= 48
+            for c in audit_choices
+        )
+    # Below M=512, large_prefill_w4a8_guard does not exclude micro candidates.
+    q_small = replace(q_csf, num_tokens=16, routed_rows=16 * 6, autotune_effort="audit")
+    assert any(c.backend == "micro" for _, c in TUNING.choices(q_small, _SM121))
 
     # Non-compact W4A8-MX CSF (in its M64->M128 band, e.g. T=4096 -> r/e=64)
     # and compact-N64 situ CSF (T=2048 -> r/e=32 >= 16) never use inline CSF,

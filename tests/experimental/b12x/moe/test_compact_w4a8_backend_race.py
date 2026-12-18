@@ -58,31 +58,38 @@ def test_inline_and_expansion_are_both_candidates(device, effort, tokens):
         assert any(not cfg.csf_inline_scales for cfg in configs)
 
 
-@pytest.mark.parametrize("tokens", [4, 8, 16, 64, 1024])
-def test_micro_and_dynamic_race_through_1024_tokens(tokens):
+@pytest.mark.parametrize("tokens", [4, 8, 16, 64, 256])
+def test_micro_and_dynamic_race_below_512_tokens(tokens):
     assert {"micro", "dynamic"} <= {backend for backend, _ in _choices(GB10, tokens)}
 
 
 @pytest.mark.parametrize("device", [GB10, RTX])
 @pytest.mark.parametrize("effort", ["default", "audit"])
-@pytest.mark.parametrize("tokens", [2048, 4096])
-def test_capped_micro_survives_past_the_uncapped_grid_limit(device, effort, tokens):
-    # Direct compact FC2 uses grid.z = tokens * ceil(hidden / 128). Only the
-    # uncapped assignment exceeds CUDA's 65535 limit here; a cluster cap
-    # grid-strides the launch and keeps micro legal.
+@pytest.mark.parametrize("tokens", [512, 1024, 2048, 4096])
+def test_large_prefill_w4a8_guard_excludes_micro_and_low_cluster_caps(
+    device, effort, tokens
+):
+    # W4A8-MX large prefill (num_tokens >= 512) excludes the micro backend and
+    # sub-quarter max_active_clusters caps from both default and audit search.
     configs = [
         config
         for _, config in TUNING.eligible_plan(_query(tokens, effort), device).candidates
     ]
-    micro = [config for config in configs if config.backend == "micro"]
-    assert micro
-    assert all(config.max_active_clusters is not None for config in micro)
+    assert configs
+    assert all(config.backend != "micro" for config in configs)
+    top_cap = device.sm_count
+    assert all(
+        config.max_active_clusters is None or 4 * config.max_active_clusters >= top_cap
+        for config in configs
+    )
 
 
-def test_off_effort_keeps_expansion():
-    # `effort=off` runs no race; high-density prefill stays expansion.
-    config = TUNING.configure(_query(2048, "off"), device=GB10, search=False).default
+def test_off_effort_suppresses_full_inline_at_large_prefill():
+    # `effort=off` runs no race; M >= 3072 prefill suppresses full inline CSF
+    # scales and enables phase-2 inline scales on SM121.
+    config = TUNING.configure(_query(3072, "off"), device=GB10, search=False).default
     assert not config.csf_inline_scales
+    assert config.csf_inline_phase2 is True
 
 
 def test_gb10_launch_ladder_includes_quarter_sm_clusters():

@@ -312,12 +312,12 @@ def test_sm121_noncompact_w4a8_mx_csf_boundaries() -> None:
             **kw,
         )
 
-    # Dynamic M16 and M32 inline for M >= 8 through dynamic_tile_m rows/expert.
+    # Dynamic M16 and M32 inline for 8 <= M < 1024 through dynamic_tile_m rows/expert;
+    # at M >= 1024, SM121 W4A8-MX promotes to M128 prefill without full inline CSF.
     for e, h, inter, k, m, expected_tile in (
         (64, 2048, 512, 8, 8, 16),
         (64, 2048, 512, 8, 256, 32),
         (256, 2048, 512, 8, 16, 16),
-        (256, 2048, 512, 8, 1024, 32),
         (512, 2560, 640, 10, 64, 16),
         (256, 6144, 1024, 8, 8, 16),
         (256, 6144, 1024, 8, 512, 32),
@@ -329,17 +329,22 @@ def test_sm121_noncompact_w4a8_mx_csf_boundaries() -> None:
         assert cfg.csf_inline_scales is True
 
     # Singleton off + unpruned default search on representative M16 and M32 boundaries.
-    for m in (16, 1024):
+    for m in (16, 512):
         q = w4a8_q(256, 2048, 512, 8, m)
         cfg = _assert_reachable_and_off_singleton(q, SM121)
         choices = [c for _, c in TUNING.choices(q, SM121)]
         assert replace(cfg, csf_inline_scales=False) in choices
 
-    # Excluded boundaries stay expanded: M < 8, M128 prefill, prequantized_input, relu2.
+    # Excluded boundaries stay expanded: M < 8, M >= 1024 M128 prefill, prequantized_input, relu2.
     assert (
         _assert_contract_fast(w4a8_q(256, 6144, 1024, 8, 4), SM121).csf_inline_scales
         is False
     )
+    cfg_m1024 = _assert_reachable_and_off_singleton(
+        w4a8_q(256, 2048, 512, 8, 1024), SM121
+    )
+    assert cfg_m1024.dynamic_tile_m == 128
+    assert cfg_m1024.csf_inline_scales is False
     assert (
         _assert_contract_fast(w4a8_q(256, 2048, 512, 8, 2048), SM121).csf_inline_scales
         is False
