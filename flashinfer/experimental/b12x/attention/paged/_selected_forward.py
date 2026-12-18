@@ -2870,6 +2870,9 @@ def _resolve_block_scale_mode(
     return mode
 
 
+_UNSET_BLOCK_SCALE_MODE = object()
+
+
 def _cache_key(
     query: torch.Tensor,
     key_cache: torch.Tensor,
@@ -2886,14 +2889,16 @@ def _cache_key(
     gate_stride: int = -1,
     key_scales: torch.Tensor | None = None,
     value_scales: torch.Tensor | None = None,
+    block_scale_mode: str | None | object = _UNSET_BLOCK_SCALE_MODE,
 ) -> tuple[object, ...]:
-    block_scale_mode = _resolve_block_scale_mode(
-        query=query,
-        key_cache=key_cache,
-        value_cache=value_cache,
-        key_scales=key_scales,
-        value_scales=value_scales,
-    )
+    if block_scale_mode is _UNSET_BLOCK_SCALE_MODE:
+        block_scale_mode = _resolve_block_scale_mode(
+            query=query,
+            key_cache=key_cache,
+            value_cache=value_cache,
+            key_scales=key_scales,
+            value_scales=value_scales,
+        )
     device_index = query.device.index
     if device_index is None:
         device_index = torch.cuda.current_device()
@@ -2979,6 +2984,7 @@ def _compile(
     output_gate: torch.Tensor | None = None,
     key_scales: torch.Tensor | None = None,
     value_scales: torch.Tensor | None = None,
+    block_scale_mode: str | None | object = _UNSET_BLOCK_SCALE_MODE,
 ) -> tuple[tuple[object, ...], Callable[..., None]]:
     key = _cache_key(
         query,
@@ -2995,6 +3001,7 @@ def _compile(
         gate_stride=_output_gate_stride(output_gate, query),
         key_scales=key_scales,
         value_scales=value_scales,
+        block_scale_mode=block_scale_mode,
     )
     with _LOCK:
         cached = _KERNEL_CACHE.get(key)
@@ -3228,6 +3235,7 @@ def launch_sparse_gqa_split(
         else 1,
         key_scales=key_scales,
         value_scales=value_scales,
+        block_scale_mode=block_scale_mode,
     )
     with torch.cuda.device(query.device):
         capturing = torch.cuda.is_current_stream_capturing()
@@ -3254,6 +3262,7 @@ def launch_sparse_gqa_split(
                 else 1,
                 key_scales=key_scales,
                 value_scales=value_scales,
+                block_scale_mode=block_scale_mode,
             )
         request_id_type = Int32 if request_ids.dtype == torch.int32 else Int64
         if block_scale_mode == "nvfp4":
@@ -3359,6 +3368,7 @@ def launch_selected_paged_gqa_direct(
         else 1,
         key_scales=key_scales,
         value_scales=value_scales,
+        block_scale_mode=block_scale_mode,
     )
     with torch.cuda.device(query.device):
         capturing = torch.cuda.is_current_stream_capturing()
@@ -3386,6 +3396,7 @@ def launch_selected_paged_gqa_direct(
                 else 1,
                 key_scales=key_scales,
                 value_scales=value_scales,
+                block_scale_mode=block_scale_mode,
             )
         request_id_type = Int32 if request_ids.dtype == torch.int32 else Int64
         if block_scale_mode == "nvfp4":

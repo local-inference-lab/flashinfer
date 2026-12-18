@@ -93,8 +93,11 @@ def recurrent_gdp(
     """Single-sequence token-serial FP32 GDP oracle.
 
     Returns ``(output [T, heads, 64] bf16, final_state [heads, 64, 128] fp32, checkpoint)``.
-    A ``checkpoint_offset`` of ``0`` disables checkpoint export; positive
-    offsets must be chunk-aligned multiples of ``CHUNK_TOKENS`` within ``[1, T]``.
+    A ``checkpoint_offset`` of ``0`` disables checkpoint export (negatives are
+    rejected; note this differs from sibling ``gdn_prefill``/``kda_prefill``
+    references, which use ``-1`` for disabled and ``0`` to clone initial state);
+    positive offsets must be chunk-aligned multiples of ``CHUNK_TOKENS`` within
+    ``[1, T]``.
     """
     scale_val = KEY_HEAD_DIM**-0.5 if scale is None else float(scale)
     num_tokens, heads, _ = q.shape
@@ -159,7 +162,11 @@ def chunk_mirror(
     decay_lower_bound: float | None = None,
     bf16_mma: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
-    """16-token WY chunk-algebra mirror for GDP prefill."""
+    """16-token WY chunk-algebra mirror for GDP prefill.
+
+    Uses the same ``checkpoint_offset`` contract as :func:`recurrent_gdp`
+    (``0`` disables export; negatives are rejected).
+    """
     scale_val = KEY_HEAD_DIM**-0.5 if scale is None else float(scale)
     num_tokens, heads, _ = q.shape
     cp_offset = _validate_checkpoint_offset(checkpoint_offset, num_tokens)

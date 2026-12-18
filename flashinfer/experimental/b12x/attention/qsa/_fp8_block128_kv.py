@@ -25,6 +25,13 @@ from ..paged._selected_forward_config import (
 )
 
 _FP8_BLOCK128_GROUP = 128
+_FP8_E4M3_MAX = 448.0
+_FP32_MAX = float(torch.finfo(torch.float32).max)
+
+
+@triton.jit
+def _max_propagate_nan(a, b):
+    return tl.maximum(a, b, propagate_nan=tl.PropagateNan.ALL)
 
 
 @triton.jit(do_not_specialize=["page_size", "total_slots", "amax_floor"])
@@ -90,14 +97,20 @@ def _write_fp8_block128_kv_kernel(
     )
     for group in tl.static_range(HEAD_DIM // GROUP):
         x = tl.load(k_src_base + group * GROUP + cols).to(tl.float32)
-        amax = tl.maximum(tl.max(tl.abs(x), axis=0), amax_floor_f32)
+        amax = tl.maximum(
+            tl.reduce(tl.abs(x), axis=0, combine_fn=_max_propagate_nan),
+            amax_floor_f32,
+            propagate_nan=tl.PropagateNan.ALL,
+        )
         scale = amax / 448.0
         tl.static_assert(scale.dtype == tl.float32)
-        scale = ((scale.to(tl.uint32, bitcast=True) + 0x7FFFFF) & 0x7F800000).to(
-            tl.float32, bitcast=True
-        )
+        scale_bits = scale.to(tl.uint32, bitcast=True)
+        rounded = ((scale_bits + 0x7FFFFF) & 0x7F800000).to(tl.float32, bitcast=True)
+        scale = tl.where(scale == scale, rounded, scale)
         quant_scale = tl.where(scale == 0.0, 0.0, 1.0 / scale)
-        quant = tl.clamp(x * quant_scale, -448.0, 448.0).to(tl.float8e4nv)
+        quant = tl.clamp(
+            x * quant_scale, -448.0, 448.0, propagate_nan=tl.PropagateNan.ALL
+        ).to(tl.float8e4nv)
         tl.store(
             k_dst_base + group * GROUP + cols,
             quant.to(tl.uint8, bitcast=True),
@@ -123,14 +136,20 @@ def _write_fp8_block128_kv_kernel(
     )
     for group in tl.static_range(HEAD_DIM // GROUP):
         x = tl.load(v_src_base + group * GROUP + cols).to(tl.float32)
-        amax = tl.maximum(tl.max(tl.abs(x), axis=0), amax_floor_f32)
+        amax = tl.maximum(
+            tl.reduce(tl.abs(x), axis=0, combine_fn=_max_propagate_nan),
+            amax_floor_f32,
+            propagate_nan=tl.PropagateNan.ALL,
+        )
         scale = amax / 448.0
         tl.static_assert(scale.dtype == tl.float32)
-        scale = ((scale.to(tl.uint32, bitcast=True) + 0x7FFFFF) & 0x7F800000).to(
-            tl.float32, bitcast=True
-        )
+        scale_bits = scale.to(tl.uint32, bitcast=True)
+        rounded = ((scale_bits + 0x7FFFFF) & 0x7F800000).to(tl.float32, bitcast=True)
+        scale = tl.where(scale == scale, rounded, scale)
         quant_scale = tl.where(scale == 0.0, 0.0, 1.0 / scale)
-        quant = tl.clamp(x * quant_scale, -448.0, 448.0).to(tl.float8e4nv)
+        quant = tl.clamp(
+            x * quant_scale, -448.0, 448.0, propagate_nan=tl.PropagateNan.ALL
+        ).to(tl.float8e4nv)
         tl.store(
             v_dst_base + group * GROUP + cols,
             quant.to(tl.uint8, bitcast=True),
@@ -138,7 +157,7 @@ def _write_fp8_block128_kv_kernel(
         tl.store(v_scale_base + group, scale)
 
 
-register_native_triton_jit(_write_fp8_block128_kv_kernel)
+register_native_triton_jit(_max_propagate_nan, _write_fp8_block128_kv_kernel)
 
 
 def _kernel_args(
@@ -180,7 +199,7 @@ def _kernel_args(
         int(value_scales.stride(2)),
         page_size,
         num_pages * page_size,
-        448.0 * float(scale_floor),
+        _FP8_E4M3_MAX * float(scale_floor),
     )
     kwargs: dict[str, object] = {
         "HEAD_DIM": head_dim,
@@ -273,14 +292,20 @@ def write_fp8_block128_kv(
         ``[tokens]`` holding ``page * page_size + offset``. Negative or
         out-of-range slots are skipped without writing.
     scale_floor : float, default 0.0
-        Finite non-negative minimum scale floor applied before upward
-        power-of-two rounding (``amax_floor = 448.0 * scale_floor``).
+        Finite non-negative minimum scale floor satisfying
+        ``448.0 * scale_floor <= torch.finfo(torch.float32).max``, applied
+        before upward power-of-two rounding (``amax_floor = 448.0 * scale_floor``).
     """
-    if not torch.compiler.is_compiling():
-        if not math.isfinite(float(scale_floor)) or float(scale_floor) < 0.0:
-            raise ValueError(
-                f"scale_floor must be finite and non-negative, got {scale_floor!r}"
-            )
+    scale_floor_f = float(scale_floor)
+    if (
+        not math.isfinite(scale_floor_f)
+        or scale_floor_f < 0.0
+        or _FP8_E4M3_MAX * scale_floor_f > _FP32_MAX
+    ):
+        raise ValueError(
+            "scale_floor must be finite, non-negative, and satisfy "
+            f"448.0 * scale_floor <= {_FP32_MAX}, got {scale_floor!r}"
+        )
     if key.ndim != 3 or value.ndim != 3:
         raise ValueError("key and value must have shape [tokens, kv_heads, head_dim]")
     if tuple(key.shape) != tuple(value.shape):
@@ -368,7 +393,7 @@ def write_fp8_block128_kv(
             key_scales,
             value_scales,
             slots,
-            float(scale_floor),
+            scale_floor_f,
         )
         launch_triton(_write_fp8_block128_kv_kernel, grid, *args, **kwargs)
         return
@@ -385,7 +410,7 @@ def write_fp8_block128_kv(
         key_scales,
         value_scales,
         slots,
-        float(scale_floor),
+        scale_floor_f,
     )
 
 

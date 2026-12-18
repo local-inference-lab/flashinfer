@@ -12,6 +12,11 @@ from b12x.preparation import (
     TuningContract,
 )
 
+from .._shared.delta_prefill.workspace import (
+    SM12X_SHARED_MEMORY_LIMIT,
+    tiles_capacity,
+)
+
 BACKEND = "cutedsl"
 KEY_HEAD_DIM = 128
 VALUE_HEAD_DIM = 64
@@ -24,7 +29,6 @@ STAGE_CHOICES = (2, 3, 4)
 # (128 tiles x 24 heads x 21.6 KiB = 64.9 MiB) in one window on SM120's 96 MiB L2.
 SM120_WINDOW_BYTES_BUDGET = 72 << 20
 SM121_WINDOW_BYTES_BUDGET = 16 << 20
-SM12X_SHARED_MEMORY_LIMIT = 99 * 1024
 
 
 def _align(value: int, multiple: int) -> int:
@@ -86,11 +90,6 @@ class RecordLayout:
     def stage_bytes(self, v_split: int) -> int:
         v_bytes = self.num_householder * 32 * int(v_split)
         return _align(self.head_bytes + v_bytes, 128)
-
-
-def tiles_capacity(max_tokens: int, max_seqs: int) -> int:
-    """Upper bound on packed 16-token chunk tiles across ``max_seqs`` sequences."""
-    return -(-int(max_tokens) // CHUNK_TOKENS) + int(max_seqs)
 
 
 def recurrence_shared_bytes(

@@ -5534,6 +5534,7 @@ def _dynamic_packed_input_shapes(
             w4a8_repacked
             and quant_mode == "w4a8_mx"
             and source_format == "fp4_e8m0_k32"
+            and is_gated_moe_activation(activation)
             and int(n) % 128 == 64
         )
         token_capacity = max(

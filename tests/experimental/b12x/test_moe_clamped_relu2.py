@@ -1417,3 +1417,40 @@ def test_cpu_moe_decode_query_validates_relu2_clamp_scale():
         _validate_query(replace(base, relu2_clamp_scale=-1.0), None)
     with pytest.raises(ValueError, match="relu2_clamp_scale"):
         _validate_query(replace(base, activation="relu2", relu2_clamp_scale=16.0), None)
+
+
+def test_cpu_dynamic_packed_input_shapes_ungated_n64():
+    """Ungated w4a8_mx activations at n % 128 == 64 must not take gated n64_repack sizing."""
+    from b12x.moe.fused_moe._impl import _dynamic_packed_input_shapes
+
+    common = dict(
+        quant_mode="w4a8_mx",
+        source_format="fp4_e8m0_k32",
+        state_E=64,
+        k=768,
+        n=192,
+        num_topk=8,
+        routed_rows=64,
+        dynamic_rows_padded=256,
+        dynamic_tile_m=16,
+        deterministic_output=False,
+        w4a8_repacked=True,
+    )
+    token_capacity = 8  # routed_rows // num_topk
+
+    for act in (CLAMPED_RELU2, "relu2"):
+        packed_shape, scale_shape = _dynamic_packed_input_shapes(
+            activation=act, **common
+        )
+        assert packed_shape[1] == 256, (
+            f"{act} packed_input under-allocated: {packed_shape}"
+        )
+        assert scale_shape[0] == 256, (
+            f"{act} packed_input_scale under-allocated: {scale_shape}"
+        )
+
+    gated_packed, gated_scale = _dynamic_packed_input_shapes(
+        activation="silu", **common
+    )
+    assert gated_packed[1] == token_capacity
+    assert gated_scale[0] == token_capacity

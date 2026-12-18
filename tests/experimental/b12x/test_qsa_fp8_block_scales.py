@@ -55,8 +55,8 @@ requires_sm120 = pytest.mark.skipif(
 def _ceil_pow2_f32(scale: torch.Tensor) -> torch.Tensor:
     """Apply IEEE-754 upward power-of-two rounding on non-negative FP32 values."""
     bits = scale.view(torch.int32).to(torch.int64) & 0xFFFFFFFF
-    rounded = (bits + 0x7FFFFF) & 0x7F800000
-    return rounded.to(torch.int32).view(torch.float32)
+    rounded = ((bits + 0x7FFFFF) & 0x7F800000).to(torch.int32).view(torch.float32)
+    return torch.where(scale == scale, rounded, scale)
 
 
 def _reference_quantize_fp8_block128(
@@ -1668,3 +1668,175 @@ def test_cpu_qsa_contract_and_tuning_error_messages_report_min_selection_width()
     )
     with pytest.raises(ValueError, match="selection_width>=2048"):
         _validate_query(bad_query, None)
+
+
+def test_cpu_write_fp8_block128_kv_scale_floor_validation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Validate scale_floor bounds unconditionally (eager and under torch.compile)."""
+    k = torch.empty(2, 1, 256, dtype=torch.bfloat16, device="cpu")
+    v = torch.empty_like(k)
+    kc = torch.empty(1, 16, 1, 256, dtype=torch.float8_e4m3fn, device="cpu")
+    vc = torch.empty_like(kc)
+    ks = torch.empty(1, 16, 1, 2, dtype=torch.float32, device="cpu")
+    vs = torch.empty_like(ks)
+    slots = torch.zeros(2, dtype=torch.int64, device="cpu")
+
+    fp32_max = float(torch.finfo(torch.float32).max)
+    max_valid_floor = math.nextafter(fp32_max / 448.0, 0.0)
+    assert 448.0 * max_valid_floor <= fp32_max
+    overflow_floor = fp32_max / 448.0 * (1.0 + 1e-6)
+    assert 448.0 * overflow_floor > fp32_max
+
+    invalid_floors = (-1.0, float("nan"), float("inf"), overflow_floor, 1e36)
+    for bad in invalid_floors:
+        with pytest.raises(ValueError, match="scale_floor"):
+            write_fp8_block128_kv(k, v, kc, vc, ks, vs, slots, scale_floor=bad)
+
+    # Boundary valid floor must pass scale_floor validation and reach the CUDA check.
+    with pytest.raises(ValueError, match="requires CUDA tensors"):
+        write_fp8_block128_kv(k, v, kc, vc, ks, vs, slots, scale_floor=max_valid_floor)
+
+    # Validation must not be skipped when torch.compiler.is_compiling() is True.
+    monkeypatch.setattr(torch.compiler, "is_compiling", lambda: True)
+    for bad in invalid_floors:
+        with pytest.raises(ValueError, match="scale_floor"):
+            write_fp8_block128_kv(k, v, kc, vc, ks, vs, slots, scale_floor=bad)
+
+    monkeypatch.undo()
+
+    # Exercise actual torch.compile tracing to confirm scale_floor still fails closed.
+    for bad in (-1.0, float("nan"), float("inf"), overflow_floor):
+
+        @torch.compile(backend="eager", fullgraph=True)
+        def _compiled(
+            k_: torch.Tensor,
+            v_: torch.Tensor,
+            kc_: torch.Tensor,
+            vc_: torch.Tensor,
+            ks_: torch.Tensor,
+            vs_: torch.Tensor,
+            slots_: torch.Tensor,
+            floor: float = bad,
+        ) -> None:
+            write_fp8_block128_kv(k_, v_, kc_, vc_, ks_, vs_, slots_, scale_floor=floor)
+
+        with pytest.raises(
+            (ValueError, torch._dynamo.exc.Unsupported), match="scale_floor"
+        ):
+            _compiled(k, v, kc, vc, ks, vs, slots)
+
+
+def test_cpu_ceil_pow2_f32_preserves_nan_and_inf() -> None:
+    """Reference upward pow2 rounding preserves NaN payloads and +inf without wrap-around."""
+    vals = torch.tensor(
+        [0.0, -0.0, 1.0, 1.5, float("inf"), float("nan")], dtype=torch.float32
+    )
+    out = _ceil_pow2_f32(vals)
+    assert out[0].item() == 0.0
+    assert out[1].item() == 0.0
+    assert out[2].item() == 1.0
+    assert out[3].item() == 2.0
+    assert math.isinf(out[4].item()) and out[4].item() > 0.0
+    assert math.isnan(out[5].item())
+
+    # High-payload NaN that overflows bit 31 under (bits + 0x7FFFFF) & 0x7F800000.
+    payload_nan = torch.tensor([0x7FC00000, 0x7FFFFFFF], dtype=torch.int32).view(
+        torch.float32
+    )
+    assert torch.isnan(_ceil_pow2_f32(payload_nan)).all()
+
+
+@requires_sm120
+def test_write_fp8_block128_kv_nan_preserves_scale() -> None:
+    """NaN inputs propagate NaN into stored FP8 payloads and block scales instead of +0.0."""
+    device = torch.device("cuda")
+    k = torch.ones(2, 1, 256, dtype=torch.bfloat16, device=device)
+    v = torch.ones_like(k)
+    # Token 0: partial-NaN in first K half and second V half.
+    k[0, 0, 7] = float("nan")
+    v[0, 0, 135] = float("nan")
+    # Token 1: all-NaN in second K half and first V half.
+    k[1, 0, 128:] = float("nan")
+    v[1, 0, :128] = float("nan")
+
+    kc = torch.zeros(1, 16, 1, 256, dtype=torch.float8_e4m3fn, device=device)
+    vc = torch.zeros_like(kc)
+    ks = torch.zeros(1, 16, 1, 2, dtype=torch.float32, device=device)
+    vs = torch.zeros_like(ks)
+    slots = torch.tensor([0, 1], dtype=torch.int64, device=device)
+
+    write_fp8_block128_kv(k, v, kc, vc, ks, vs, slots, scale_floor=1e-6)
+    torch.cuda.synchronize()
+
+    assert torch.isnan(ks[0, 0, 0, 0])
+    assert torch.isfinite(ks[0, 0, 0, 1]) and ks[0, 0, 0, 1].item() > 0.0
+    assert torch.isfinite(vs[0, 0, 0, 0]) and vs[0, 0, 0, 0].item() > 0.0
+    assert torch.isnan(vs[0, 0, 0, 1])
+    assert torch.isnan(ks[0, 1, 0, 1])
+    assert torch.isnan(vs[0, 1, 0, 0])
+    assert torch.isnan(kc[0, 0, 0, :128].float()).all()
+    assert torch.isnan(vc[0, 0, 0, 128:].float()).all()
+
+
+def test_cpu_selected_forward_cache_key_reuses_block_scale_mode(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Passing resolved block_scale_mode to _cache_key avoids re-running validation."""
+    from b12x.attention.paged import _selected_forward as sf
+
+    q = torch.empty(1, 4, 256, dtype=torch.bfloat16, device="meta")
+    kc = torch.empty(2, 16, 1, 256, dtype=torch.float8_e4m3fn, device="meta")
+    vc = torch.empty_like(kc)
+    ks = torch.empty(2, 16, 1, 2, dtype=torch.float32, device="meta")
+    vs = torch.empty_like(ks)
+    req_ids = torch.empty(1, dtype=torch.int32, device="meta")
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+
+    expected_none = sf._cache_key(
+        q, kc, vc, req_ids, direct_output=False, return_lse=True, kv_warps=2
+    )
+    expected_fp8 = sf._cache_key(
+        q,
+        kc,
+        vc,
+        req_ids,
+        direct_output=False,
+        return_lse=True,
+        kv_warps=2,
+        key_scales=ks,
+        value_scales=vs,
+    )
+
+    def _forbid(*args, **kwargs):
+        raise AssertionError("_resolve_block_scale_mode should not be called again")
+
+    monkeypatch.setattr(sf, "_resolve_block_scale_mode", _forbid)
+    assert (
+        sf._cache_key(
+            q,
+            kc,
+            vc,
+            req_ids,
+            direct_output=False,
+            return_lse=True,
+            kv_warps=2,
+            block_scale_mode=None,
+        )
+        == expected_none
+    )
+    assert (
+        sf._cache_key(
+            q,
+            kc,
+            vc,
+            req_ids,
+            direct_output=False,
+            return_lse=True,
+            kv_warps=2,
+            key_scales=ks,
+            value_scales=vs,
+            block_scale_mode="fp8_block128",
+        )
+        == expected_fp8
+    )
