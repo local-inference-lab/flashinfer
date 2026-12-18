@@ -2421,16 +2421,7 @@ def _select_dynamic_tile_mn(
         # for dense prefill.  DSV4 TP2 graph-replay probes place M32->M64
         # between 34.5 and 36 routed rows/expert (M32 wins at 34.5; M64 wins
         # at 36).  Keep the conservative integer boundary at 36.  M128 remains
-        # an explicit research override: its external compute tasks are also
-        # M64, while its coarser routing domain adds expert-tail waste.
-        # Ungated monolithic W4A8 clamped_relu2 has no split-materialized M64
-        # phase path; capping its default heuristic at M32 avoids monolithic
-        # M64 occupancy regression while explicit planned_tile_m still permits
-        # M64/M128.
-        if activation == CLAMPED_RELU2:
-            if routed_rows > 16 * num_experts:
-                return (32, _LEVEL_TILE_N)
-            return (16, _LEVEL_TILE_N)
+        # an explicit override or autotuned choice.
         if routed_rows >= 36 * num_experts:
             return (64, _LEVEL_TILE_N)
         if routed_rows > 16 * num_experts:
@@ -2494,7 +2485,7 @@ def _w4a8_dynamic_dense_candidate(
 
     return bool(
         _normalize_quant_mode(quant_mode) == "w4a8_mx"
-        and activation in {"silu", SITU}
+        and activation in {"silu", SITU, CLAMPED_RELU2}
         and k % 256 == 0
         # Half-aligned ceil-tiled rp storage keeps the up/gate halves on
         # 128-row tile boundaries, so the per-tile pairing works for any
@@ -2527,7 +2518,7 @@ def _w4a8_dynamic_decode_candidate(
 
     return bool(
         _normalize_quant_mode(quant_mode) == "w4a8_mx"
-        and activation in {"silu", SITU}
+        and activation in {"silu", SITU, CLAMPED_RELU2}
         and 0 < routed_rows <= _W4A8_DECODE_MAX_ROUTED_ROWS
         and _select_dynamic_tile_mn(
             routed_rows,
@@ -3672,7 +3663,7 @@ def _dynamic_external_route_plan_supported(
     if (
         prequantized_input
         and qm == "w4a8_mx"
-        and activation in {"silu", SITU}
+        and activation in {"silu", SITU, CLAMPED_RELU2}
         and int(planned_tile_m) in {16, 32, 64, 128}
         and 0 < int(routed_rows) <= _DYNAMIC_PREQUANT_EXTERNAL_ROUTE_PLAN_MAX_ROWS
         and dynamic_route_mode == "grouped"
@@ -14633,7 +14624,7 @@ def _w4a8_packed_m32_enabled(
         and materialize_intermediate
         and int(tile_m) == 32
         and int(tile_n) == 128
-        and normalize_moe_activation(activation) in ("silu", SITU)
+        and normalize_moe_activation(activation) in ("silu", SITU, CLAMPED_RELU2)
         and packed_m32
     )
 
@@ -14676,7 +14667,7 @@ def _smem_prequant_route_pdl_ld_enabled(
         and int(trellis_bits) == 0
         and materialize_intermediate
         and (int(tile_m) == 128 or w4a8_packed_m32)
-        and normalize_moe_activation(activation) in ("silu", SITU)
+        and normalize_moe_activation(activation) in ("silu", SITU, CLAMPED_RELU2)
         and split_phase_pdl
         and w4a8_pdl_enabled(device)
     )
@@ -15928,7 +15919,7 @@ def _get_dynamic_kernel(
         and int(trellis_bits) == 0
         and materialize_intermediate
         and (int(mma_tiler_mn[0]) == 128 or w4a8_packed_m32)
-        and activation_spec.activation in ("silu", SITU)
+        and activation_spec.activation in ("silu", SITU, CLAMPED_RELU2)
     )
     w4a8_n256_tma = bool(w4a8_m128_fast and not w4a8_n64_repacked)
     w4a8_l2_multitile = bool(w4a8_m128_fast and (w4a8_n64_repacked or w4a8_n256_tma))
@@ -16126,7 +16117,7 @@ def _get_dynamic_kernel(
         kernel_kwargs["w4a8_n64_repacked"] = w4a8_n64_repacked
         kernel_kwargs["w4a8_n64_tail"] = w4a8_n64_tail
         kernel_kwargs["w4a8_weight_pack"] = resolved_w4a8_weight_pack
-        if activation_spec.activation in ("silu", SITU):
+        if activation_spec.activation in ("silu", SITU, CLAMPED_RELU2):
             kernel_kwargs["w4a8_n256_tma"] = w4a8_n256_tma
             kernel_kwargs["w4a8_l2_multitile"] = w4a8_l2_multitile
             kernel_kwargs["w4a8_p1_group_n"] = w4a8_p1_group_n_val

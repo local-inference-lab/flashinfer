@@ -47,6 +47,7 @@ from b12x.moe._shared.kernels.tiny_decode import (
     MoETinyDecodeKernelBackendPhase1,
     MoETinyDecodeKernelBackendPhase2,
 )
+from b12x.moe._shared.kernels.w4a8_phase1 import W4A8MaterializedPhase1Kernel
 from b12x.moe.fused_moe import _impl
 from b12x.preparation import DeviceIdentity, PreparationSession, PreparedCall
 
@@ -503,8 +504,8 @@ def test_tiny_decode_micro_dynamic_cache_keys_and_policy():
     )
     assert d.is_clamped_relu2 and not d.is_gated and d.relu2_clamp_scale == 16.0
 
-    # Default W4A8 clamped_relu2 tile heuristic caps at M32 while explicit
-    # planned_tile_m still permits M64 and M128.
+    # W4A8 clamped_relu2 uses the full M16/M32/M64 split-materialized ladder
+    # and explicit planned_tile_m permits M64 and M128.
     assert _impl._select_dynamic_tile_mn(
         1024 * 10,
         _NEMOCHONK_N_TP1,
@@ -514,13 +515,21 @@ def test_tiny_decode_micro_dynamic_cache_keys_and_policy():
         compute_capability=_sm120_device().compute_capability,
     ) == (32, 128)
     assert _impl._select_dynamic_tile_mn(
+        2048 * 10,
+        _NEMOCHONK_N_TP1,
+        "w4a8_mx",
+        num_experts=_NEMOCHONK_E,
+        activation=CLAMPED_RELU2,
+        compute_capability=_sm120_device().compute_capability,
+    ) == (64, 128)
+    assert _impl._select_dynamic_tile_mn(
         4096 * 10,
         _NEMOCHONK_N_TP1,
         "w4a8_mx",
         num_experts=_NEMOCHONK_E,
         activation=CLAMPED_RELU2,
         compute_capability=_sm120_device().compute_capability,
-    ) == (32, 128)
+    ) == (64, 128)
     assert _impl._select_dynamic_tile_mn(
         1024 * 10,
         _NEMOCHONK_N_TP1,
@@ -529,6 +538,244 @@ def test_tiny_decode_micro_dynamic_cache_keys_and_policy():
         activation=CLAMPED_RELU2,
         planned_tile_m=64,
     ) == (64, 128)
+    assert _impl._select_dynamic_tile_mn(
+        1024 * 10,
+        _NEMOCHONK_N_TP1,
+        "w4a8_mx",
+        num_experts=_NEMOCHONK_E,
+        activation=CLAMPED_RELU2,
+        planned_tile_m=128,
+    ) == (128, 128)
+
+
+def test_w4a8_materialized_phase1_clamped_relu2_contract_and_policy():
+    from b12x.moe.fused_moe._tuning import (
+        MoeDecodeQuery,
+        _default_config,
+        _packed_m32_eligible,
+        _split_phase_pdl_eligible,
+    )
+    from b12x.preparation import FrozenMapping
+
+    # Ungated clamped_relu2 Phase 1 halves B+SFB SMEM per stage across every
+    # source tile size and stays strictly within 2-CTA/SM (48 KiB) and 4-CTA/SM
+    # (24 KiB for M32) SMEM residency ceilings.
+    for source_tile_m in (16, 32, 64, 128):
+        cta_budget = 4 if source_tile_m == 32 else 2
+        p1_gated = W4A8MaterializedPhase1Kernel(
+            activation="silu",
+            source_tile_m=source_tile_m,
+            cta_budget=cta_budget,
+            n256_tma_b=(source_tile_m in (32, 128)),
+        )
+        p1_c16 = W4A8MaterializedPhase1Kernel(
+            activation=CLAMPED_RELU2,
+            relu2_clamp_scale=16.0,
+            source_tile_m=source_tile_m,
+            cta_budget=cta_budget,
+            n256_tma_b=(source_tile_m in (32, 128)),
+        )
+        p1_c8 = W4A8MaterializedPhase1Kernel(
+            activation=CLAMPED_RELU2,
+            relu2_clamp_scale=8.0,
+            source_tile_m=source_tile_m,
+            cta_budget=cta_budget,
+            n256_tma_b=(source_tile_m in (32, 128)),
+        )
+        assert p1_c16.is_clamped_relu2 and not p1_c16.is_gated
+        assert p1_c16.relu2_clamp_scale == 16.0
+        assert p1_c16.stage_bytes == (
+            p1_gated.stage_bytes - p1_gated.b_payload_bytes - p1_gated.sfb_bytes
+        )
+        assert p1_c16.shared_words * 4 <= (24576 if source_tile_m == 32 else 49152)
+        assert p1_c16.__cache_key__ != p1_gated.__cache_key__
+        assert p1_c16.__cache_key__ != p1_c8.__cache_key__
+
+    # Fail-closed validation on invalid clamped_relu2 Phase 1 options.
+    with pytest.raises(ValueError, match="relu2_clamp_scale"):
+        W4A8MaterializedPhase1Kernel(activation=CLAMPED_RELU2, relu2_clamp_scale=None)
+    with pytest.raises(ValueError, match="swiglu_limit"):
+        W4A8MaterializedPhase1Kernel(
+            activation=CLAMPED_RELU2, relu2_clamp_scale=16.0, swiglu_limit=7.0
+        )
+    with pytest.raises(ValueError, match="n64_repacked"):
+        W4A8MaterializedPhase1Kernel(
+            activation=CLAMPED_RELU2, relu2_clamp_scale=16.0, n64_repacked=True
+        )
+    with pytest.raises(ValueError, match="trellis_bits"):
+        W4A8MaterializedPhase1Kernel(
+            activation=CLAMPED_RELU2, relu2_clamp_scale=16.0, trellis_bits=4
+        )
+
+    # Dynamic wrapper propagates clamped_relu2, TMA, packed_m32, and PDL into
+    # split-materialized Phase 1 and Phase 2 kernels.
+    d_m64 = MoEDynamicKernelClampedRelu2(
+        16,
+        (64, 128),
+        relu2_clamp_scale=16.0,
+        quant_recipe="w4a8_mx",
+        w4a8_repacked=True,
+        share_input_across_experts=True,
+        materialize_intermediate=True,
+        num_topk=_NEMOCHONK_TOP_K,
+    )
+    assert d_m64.w4a8_m64_materialized and d_m64.w4a8_split_materialized
+    assert d_m64.materialized_phase1_kernel.is_clamped_relu2
+    assert d_m64.materialized_phase1_kernel.relu2_clamp_scale == 16.0
+
+    d_m128 = MoEDynamicKernelClampedRelu2(
+        16,
+        (128, 128),
+        relu2_clamp_scale=16.0,
+        quant_recipe="w4a8_mx",
+        w4a8_repacked=True,
+        w4a8_n256_tma=True,
+        w4a8_l2_multitile=True,
+        share_input_across_experts=True,
+        materialize_intermediate=True,
+        num_topk=_NEMOCHONK_TOP_K,
+    )
+    assert d_m128.w4a8_m128_materialized and d_m128.materialized_phase1_kernel.use_tma_b
+    assert d_m128.materialized_phase1_kernel.is_clamped_relu2
+
+    d_m32_pdl = MoEDynamicKernelClampedRelu2(
+        16,
+        (32, 128),
+        relu2_clamp_scale=16.0,
+        quant_recipe="w4a8_mx",
+        w4a8_repacked=True,
+        w4a8_packed_m32=True,
+        w4a8_n256_tma=True,
+        w4a8_pdl=True,
+        w4a8_pdl_split=True,
+        external_route_plan=True,
+        prequantized_input=True,
+        share_input_across_experts=True,
+        materialize_intermediate=True,
+        num_topk=_NEMOCHONK_TOP_K,
+    )
+    assert d_m32_pdl.w4a8_m32_materialized and d_m32_pdl.w4a8_pdl
+    assert d_m32_pdl.materialized_phase1_kernel.cta_budget == 4
+    assert d_m32_pdl.materialized_phase1_kernel.use_pdl
+    assert d_m32_pdl.materialized_phase2_kernel.use_pdl
+
+    # Structural predicates and SM120 default policy admit clamped_relu2 across
+    # M32 (packed_m32), M64, M128, external route plans, and split-phase PDL.
+    assert _impl._w4a8_dynamic_dense_candidate(
+        quant_mode="w4a8_mx",
+        activation=CLAMPED_RELU2,
+        routed_rows=2048 * _NEMOCHONK_TOP_K,
+        num_experts=_NEMOCHONK_E,
+        k=_NEMOCHONK_K,
+        n=2048,
+        deterministic_output=False,
+    )
+    assert _impl._w4a8_dynamic_decode_candidate(
+        quant_mode="w4a8_mx",
+        activation=CLAMPED_RELU2,
+        routed_rows=40,
+        num_experts=_NEMOCHONK_E,
+        n=2048,
+        deterministic_output=False,
+    )
+    assert _impl._dynamic_external_route_plan_supported(
+        quant_mode="w4a8_mx",
+        activation=CLAMPED_RELU2,
+        routed_rows=2048 * _NEMOCHONK_TOP_K,
+        planned_tile_m=128,
+        dynamic_route_mode="grouped",
+        deterministic_output=False,
+        prequantized_input=True,
+    )
+    assert _impl._w4a8_packed_m32_enabled(
+        quant_mode="w4a8_mx",
+        w4a8_repacked=True,
+        w4a8_n64_repacked=False,
+        trellis_bits=0,
+        materialize_intermediate=True,
+        tile_m=32,
+        activation=CLAMPED_RELU2,
+        packed_m32=True,
+    )
+
+    sm120 = _sm120_device()
+    for num_tokens, expected_tile_m, expected_packed_m32 in (
+        (1024, 32, True),
+        (2048, 64, False),
+    ):
+        q = MoeDecodeQuery(
+            quant_mode="w4a8_mx",
+            quant_modes=("w4a8_mx",),
+            source_format="fp4_e8m0_k32",
+            activation=CLAMPED_RELU2,
+            io_dtype="bfloat16",
+            num_experts=_NEMOCHONK_E,
+            hidden_size=_NEMOCHONK_K,
+            intermediate_size=2048,
+            top_k=_NEMOCHONK_TOP_K,
+            num_tokens=num_tokens,
+            routed_rows=num_tokens * _NEMOCHONK_TOP_K,
+            route_num_experts=None,
+            route_logits_dtype=None,
+            apply_router_weight_on_input=False,
+            collect_activation_amax=False,
+            deterministic_output=False,
+            swiglu_limit=None,
+            swiglu_alpha=1.0,
+            swiglu_beta=0.0,
+            w13_layout="w13",
+            weight_layouts=("qmma_repacked",),
+            w4a16_weight_layout=None,
+            w4a16_scale_format=None,
+            w4a16_block_size_m=None,
+            fast_math=False,
+            numerical_recipe=None,
+            controls=FrozenMapping(),
+            relu2_clamp_scale=_NEMOCHONK_CLAMP_SCALE,
+        )
+        cfg = _default_config(q, sm120)
+        assert cfg.backend == "dynamic"
+        assert cfg.dynamic_tile_m == expected_tile_m
+        assert cfg.packed_m32 is expected_packed_m32
+
+    q_prequant = MoeDecodeQuery(
+        quant_mode="w4a8_mx",
+        quant_modes=("w4a8_mx",),
+        source_format="fp4_e8m0_k32",
+        activation=CLAMPED_RELU2,
+        io_dtype="bfloat16",
+        num_experts=_NEMOCHONK_E,
+        hidden_size=_NEMOCHONK_K,
+        intermediate_size=2048,
+        top_k=_NEMOCHONK_TOP_K,
+        num_tokens=1024,
+        routed_rows=1024 * _NEMOCHONK_TOP_K,
+        route_num_experts=None,
+        route_logits_dtype=None,
+        apply_router_weight_on_input=False,
+        collect_activation_amax=False,
+        deterministic_output=False,
+        swiglu_limit=None,
+        swiglu_alpha=1.0,
+        swiglu_beta=0.0,
+        w13_layout="w13",
+        weight_layouts=("qmma_repacked",),
+        w4a16_weight_layout=None,
+        w4a16_scale_format=None,
+        w4a16_block_size_m=None,
+        fast_math=False,
+        numerical_recipe=None,
+        controls=FrozenMapping(),
+        prequantized_input=True,
+        relu2_clamp_scale=_NEMOCHONK_CLAMP_SCALE,
+    )
+    cfg_pq = _default_config(q_prequant, sm120)
+    assert cfg_pq.dynamic_tile_m == 32
+    assert cfg_pq.route_planner == "triton"
+    assert cfg_pq.packed_m32 is True
+    assert cfg_pq.split_phase_pdl is True
+    assert _packed_m32_eligible(q_prequant, cfg_pq)
+    assert _split_phase_pdl_eligible(q_prequant, cfg_pq, sm120)
 
 
 # ---------------------------------------------------------------------------
@@ -688,7 +935,11 @@ def test_gpu_synthetic_nemochonk_geometry_parity(intermediate_size: int):
         expected_impl = "micro" if num_tokens <= 4 else "dynamic"
         assert binding.implementation == expected_impl
         if expected_impl == "dynamic":
-            expected_tile_m = 32 if num_tokens * top_k > 16 * e else 16
+            expected_tile_m = (
+                64
+                if num_tokens * top_k >= 36 * e
+                else (32 if num_tokens * top_k > 16 * e else 16)
+            )
             assert binding.execution_plan.execution.tile_m == expected_tile_m
 
         ref_mistral = _mistral_clamped_relu2_reference(
@@ -840,6 +1091,314 @@ def test_gpu_dynamic_tiles_routes_and_inactive_masking():
         output_layout="routes",
     )
     assert compare_to_reference(out_routes, ref_routes).cos >= 0.9985
+
+
+@pytest.mark.parametrize("intermediate_size", (1024, 2048, 4096))
+def test_gpu_split_materialized_clamped_relu2_parity(intermediate_size: int):
+    """Split-materialized M32 (packed_m32), M64, and M128 clamped_relu2 parity across M=16..2048."""
+    device = require_b12x()
+    e, k, n, top_k = _NEMOCHONK_E, _NEMOCHONK_K, intermediate_size, _NEMOCHONK_TOP_K
+    torch.manual_seed(200 + n)
+    w1_fp4 = torch.randint(0, 256, (e, n, k // 2), dtype=torch.uint8, device=device)
+    w1_sf = torch.randint(115, 123, (e, n, k // 32), dtype=torch.uint8, device=device)
+    w2_fp4 = torch.randint(0, 256, (e, k, n // 2), dtype=torch.uint8, device=device)
+    w2_sf = torch.randint(115, 123, (e, k, n // 32), dtype=torch.uint8, device=device)
+    ones = torch.ones(e, dtype=torch.float32, device=device)
+    experts = _prepare_w4a8_clamped_relu2_experts(
+        w1_fp4=w1_fp4,
+        w1_sf=w1_sf,
+        w2_fp4=w2_fp4,
+        w2_sf=w2_sf,
+        clamp_scale=_NEMOCHONK_CLAMP_SCALE,
+    )
+
+    overrides = (
+        (
+            "packed_m32",
+            fm.MoeDecodeConfig(
+                backend="dynamic",
+                route_planner="internal",
+                max_active_clusters=None,
+                dynamic_tile_m=32,
+                dynamic_route_mode="grouped",
+                packed_m32=True,
+            ),
+        ),
+        (
+            "m64",
+            fm.MoeDecodeConfig(
+                backend="dynamic",
+                route_planner="internal",
+                max_active_clusters=None,
+                dynamic_tile_m=64,
+                dynamic_route_mode="grouped",
+            ),
+        ),
+        (
+            "m128",
+            fm.MoeDecodeConfig(
+                backend="dynamic",
+                route_planner="internal",
+                max_active_clusters=None,
+                dynamic_tile_m=128,
+                dynamic_route_mode="grouped",
+            ),
+        ),
+    )
+
+    for num_tokens in (16, 32, 64, 128, 512, 2048):
+        x = torch.randn(num_tokens, k, dtype=torch.bfloat16, device=device)
+        logits = torch.randn(num_tokens, e, dtype=torch.float32, device=device)
+        vals, topk_ids = torch.topk(logits, top_k, dim=-1)
+        topk_weights = torch.softmax(vals, dim=-1).float() * _NEMOCHONK_ROUTED_SCALE
+        topk_ids = topk_ids.to(torch.int32)
+
+        ref_mistral = _mistral_clamped_relu2_reference(
+            x,
+            w1_fp4,
+            w1_sf,
+            w2_fp4,
+            w2_sf,
+            topk_ids,
+            topk_weights,
+            clamp_scale=_NEMOCHONK_CLAMP_SCALE,
+        )
+        ref_mx = (
+            moe_reference_w4a8_mx(
+                x,
+                w1_fp4,
+                w1_sf,
+                None,
+                ones,
+                w2_fp4,
+                w2_sf,
+                None,
+                ones,
+                topk_ids,
+                topk_weights,
+                e,
+                k,
+                n,
+                activation=CLAMPED_RELU2,
+                relu2_clamp_scale=_NEMOCHONK_CLAMP_SCALE,
+            )
+            if num_tokens <= 64
+            else None
+        )
+
+        # Verify default dispatch (notably M=2048 -> split-materialized M64).
+        out_def, b_def = _run_prepared_clamped_relu2(
+            experts=experts,
+            a=x,
+            topk_ids=topk_ids,
+            topk_weights=topk_weights,
+        )
+        assert b_def.implementation == "dynamic"
+        if num_tokens == 2048:
+            assert b_def.execution_plan.execution.tile_m == 64
+        m_def = compare_to_reference(out_def, ref_mistral)
+        assert m_def.cos >= 0.9985, f"N={n} M={num_tokens} default: {m_def}"
+
+        # Exercise all three split-materialized regimes explicitly on TP2 (N=2048)
+        # and at M in (32, 512, 2048) across N in (1024, 4096).
+        if n == 2048 or num_tokens in (32, 512, 2048):
+            for label, cfg in overrides:
+                out, binding = _run_prepared_clamped_relu2(
+                    experts=experts,
+                    a=x,
+                    topk_ids=topk_ids,
+                    topk_weights=topk_weights,
+                    override=cfg,
+                )
+                assert binding.implementation == "dynamic"
+                assert binding.execution_plan.execution.tile_m == cfg.dynamic_tile_m
+                m_mis = compare_to_reference(out, ref_mistral)
+                assert m_mis.cos >= 0.9985, (
+                    f"N={n} M={num_tokens} {label} vs mistral: {m_mis}"
+                )
+                if ref_mx is not None:
+                    m_mx = compare_to_reference(out, ref_mx)
+                    assert m_mx.cos >= 0.9995, (
+                        f"N={n} M={num_tokens} {label} vs w4a8_mx oracle: {m_mx}"
+                    )
+
+
+def test_gpu_split_materialized_clamped_relu2_non_256_multiple_n():
+    """Verify packed_w13_tiles ceil-div on ungated N % 256 == 128 (N=384)."""
+    device = require_b12x()
+    e, k, n, top_k, num_tokens = 32, _NEMOCHONK_K, 384, _NEMOCHONK_TOP_K, 64
+    torch.manual_seed(384)
+    w1_fp4 = torch.randint(0, 256, (e, n, k // 2), dtype=torch.uint8, device=device)
+    w1_sf = torch.randint(115, 123, (e, n, k // 32), dtype=torch.uint8, device=device)
+    w2_fp4 = torch.randint(0, 256, (e, k, n // 2), dtype=torch.uint8, device=device)
+    w2_sf = torch.randint(115, 123, (e, k, n // 32), dtype=torch.uint8, device=device)
+    experts = _prepare_w4a8_clamped_relu2_experts(
+        w1_fp4=w1_fp4,
+        w1_sf=w1_sf,
+        w2_fp4=w2_fp4,
+        w2_sf=w2_sf,
+        clamp_scale=_NEMOCHONK_CLAMP_SCALE,
+    )
+    x = torch.randn(num_tokens, k, dtype=torch.bfloat16, device=device)
+    logits = torch.randn(num_tokens, e, dtype=torch.float32, device=device)
+    vals, topk_ids = torch.topk(logits, top_k, dim=-1)
+    topk_weights = torch.softmax(vals, dim=-1).float() * _NEMOCHONK_ROUTED_SCALE
+    topk_ids = topk_ids.to(torch.int32)
+    ref = _mistral_clamped_relu2_reference(
+        x,
+        w1_fp4,
+        w1_sf,
+        w2_fp4,
+        w2_sf,
+        topk_ids,
+        topk_weights,
+        clamp_scale=_NEMOCHONK_CLAMP_SCALE,
+    )
+    for tile_m, packed_m32 in ((32, True), (64, False), (128, False)):
+        cfg = fm.MoeDecodeConfig(
+            backend="dynamic",
+            route_planner="internal",
+            max_active_clusters=None,
+            dynamic_tile_m=tile_m,
+            dynamic_route_mode="grouped",
+            packed_m32=packed_m32,
+        )
+        out, _ = _run_prepared_clamped_relu2(
+            experts=experts,
+            a=x,
+            topk_ids=topk_ids,
+            topk_weights=topk_weights,
+            override=cfg,
+        )
+        metrics = compare_to_reference(out, ref)
+        assert metrics.cos >= 0.9985, f"N=384 tile_m={tile_m}: {metrics}"
+
+
+@pytest.mark.parametrize(
+    ("num_tokens", "tile_m", "packed_m32"),
+    [(128, 32, True), (512, 128, False), (2048, 64, False)],
+)
+def test_gpu_split_materialized_clamped_relu2_cuda_graph_zero_alloc(
+    num_tokens: int,
+    tile_m: int,
+    packed_m32: bool,
+):
+    """Split-materialized M32/M64/M128 clamped_relu2 captures and replays with zero allocs."""
+    device = require_b12x()
+    e, k, n, top_k = _NEMOCHONK_E, _NEMOCHONK_K, 2048, _NEMOCHONK_TOP_K
+    torch.manual_seed(500 + num_tokens + tile_m)
+    w1_fp4 = torch.randint(0, 256, (e, n, k // 2), dtype=torch.uint8, device=device)
+    w1_sf = torch.randint(115, 123, (e, n, k // 32), dtype=torch.uint8, device=device)
+    w2_fp4 = torch.randint(0, 256, (e, k, n // 2), dtype=torch.uint8, device=device)
+    w2_sf = torch.randint(115, 123, (e, k, n // 32), dtype=torch.uint8, device=device)
+    experts = _prepare_w4a8_clamped_relu2_experts(
+        w1_fp4=w1_fp4,
+        w1_sf=w1_sf,
+        w2_fp4=w2_fp4,
+        w2_sf=w2_sf,
+        clamp_scale=_NEMOCHONK_CLAMP_SCALE,
+    )
+
+    x = torch.randn(num_tokens, k, dtype=torch.bfloat16, device=device)
+    logits = torch.randn(num_tokens, e, dtype=torch.float32, device=device)
+    vals, topk_ids = torch.topk(logits, top_k, dim=-1)
+    topk_weights = torch.softmax(vals, dim=-1).float() * _NEMOCHONK_ROUTED_SCALE
+    topk_ids = topk_ids.to(torch.int32)
+    output = torch.empty(num_tokens, k, dtype=torch.bfloat16, device=device)
+
+    cfg = fm.MoeDecodeConfig(
+        backend="dynamic",
+        route_planner="internal",
+        max_active_clusters=None,
+        dynamic_tile_m=tile_m,
+        dynamic_route_mode="grouped",
+        packed_m32=packed_m32,
+    )
+    plan = fm.plan_execution(
+        experts=experts,
+        capacity=fm.ExecutionCapacity(max_tokens=num_tokens, top_k=top_k),
+        routing=fm.RoutingSpec(deterministic_output=False),
+        override=cfg,
+    )
+
+    def primer(state):
+        sc = tuple(
+            torch.empty(spec.shape, dtype=spec.dtype, device=spec.device)
+            for spec in state.scratch.scratch_specs()
+        )
+        bd = state.bind(
+            a=x,
+            experts=experts,
+            topk_ids=topk_ids,
+            topk_weights=topk_weights,
+            output=output,
+            scratch=sc,
+            input_scales_static=True,
+        )
+        return PreparedCall(run=lambda: state.run(bd), owners=(sc, bd))
+
+    with PreparationSession(
+        device=device, autotune=False, compile_workers=0
+    ) as session:
+        session.prepare(
+            (
+                plan.request(
+                    name=f"split-graph-m{num_tokens}-tm{tile_m}-pm32{int(packed_m32)}",
+                    prepare_call=primer,
+                ),
+            )
+        )
+        scratch = tuple(
+            torch.empty(spec.shape, dtype=spec.dtype, device=device)
+            for spec in plan.scratch_specs()
+        )
+        session.freeze()
+        binding = fm.bind(
+            plan,
+            a=x,
+            topk_ids=topk_ids,
+            topk_weights=topk_weights,
+            output=output,
+            scratch=scratch,
+            input_scales_static=True,
+        )
+        assert binding.implementation == "dynamic"
+        assert binding.execution_plan.execution.tile_m == tile_m
+
+        fm.run(binding=binding)
+        torch.cuda.synchronize()
+        eager_first = output.clone()
+
+        alloc_before = torch.cuda.memory_allocated(device)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            fm.run(binding=binding)
+        torch.cuda.synchronize()
+        assert torch.cuda.memory_allocated(device) == alloc_before
+
+        output.zero_()
+        graph.replay()
+        torch.cuda.synchronize()
+        assert torch.cuda.memory_allocated(device) == alloc_before
+        assert compare_to_reference(output, eager_first).cos >= 0.9995
+
+        x.copy_(torch.randn_like(x))
+        new_logits = torch.randn(num_tokens, e, dtype=torch.float32, device=device)
+        new_vals, new_ids = torch.topk(new_logits, top_k, dim=-1)
+        topk_ids.copy_(new_ids.to(torch.int32))
+        topk_weights.copy_(
+            torch.softmax(new_vals, dim=-1).float() * _NEMOCHONK_ROUTED_SCALE
+        )
+        output.zero_()
+        graph.replay()
+        torch.cuda.synchronize()
+        replayed_second = output.clone()
+
+        fm.run(binding=binding)
+        torch.cuda.synchronize()
+        eager_second = output.clone()
+        assert compare_to_reference(replayed_second, eager_second).cos >= 0.9995
+        assert compare_to_reference(replayed_second, eager_first).cos < 0.5
 
 
 @pytest.mark.parametrize("num_tokens", (1, 4))

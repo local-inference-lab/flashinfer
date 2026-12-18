@@ -6018,17 +6018,19 @@ class MoEMicroKernelBackend:
                                     activated = activated * up_term
                             else:
                                 if cutlass.const_expr(self.is_clamped_relu2):
-                                    scale = Float32(self.relu2_clamp_scale)
-                                    inv_scale = Float32(self.relu2_inv_clamp_scale)
-                                    clamped = Float32(
-                                        BFloat16(
-                                            scale
-                                            * cute.math.tanh(
-                                                gate_red * inv_scale, fastmath=False
+                                    relu_val = Float32(0.0)
+                                    if gate_red > Float32(0.0):
+                                        scale = Float32(self.relu2_clamp_scale)
+                                        inv_scale = Float32(self.relu2_inv_clamp_scale)
+                                        clamped = Float32(
+                                            BFloat16(
+                                                scale
+                                                * cute.math.tanh(
+                                                    gate_red * inv_scale, fastmath=False
+                                                )
                                             )
                                         )
-                                    )
-                                    relu_val = fmax_f32(clamped, Float32(0.0))
+                                        relu_val = fmax_f32(clamped, Float32(0.0))
                                 else:
                                     relu_val = fmax_f32(gate_red, Float32(0.0))
                                 activated = relu_val * relu_val

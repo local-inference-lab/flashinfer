@@ -203,6 +203,13 @@ class MoEDynamicKernelClampedRelu2(MoEDynamicKernelBackend):
         w4a8_repacked: bool = False,
         w4a8_n64_repacked: bool = False,
         w4a8_n64_tail: bool = False,
+        w4a8_n256_tma: bool = True,
+        w4a8_l2_multitile: bool = True,
+        w4a8_p1_group_n: int = 12,
+        w4a8_p2_group_n: int = 8,
+        w4a8_pdl: bool = False,
+        w4a8_pdl_split: bool = False,
+        w4a8_packed_m32: bool = False,
         w4a8_weight_pack: str = W4A8_DEFAULT_WEIGHT_PACK,
         direct_routing: bool = False,
         external_route_plan: bool = False,
@@ -215,6 +222,7 @@ class MoEDynamicKernelClampedRelu2(MoEDynamicKernelBackend):
         materialized_fc1_cta_budget: int = 2,
         split_phase_launch: int = 0,
         skip_zero_scatter: bool = False,
+        use_pdl: bool = False,
     ):
         super().__init__(
             sf_vec_size,
@@ -237,6 +245,13 @@ class MoEDynamicKernelClampedRelu2(MoEDynamicKernelBackend):
             w4a8_repacked=w4a8_repacked,
             w4a8_n64_repacked=w4a8_n64_repacked,
             w4a8_n64_tail=w4a8_n64_tail,
+            w4a8_n256_tma=w4a8_n256_tma,
+            w4a8_l2_multitile=w4a8_l2_multitile,
+            w4a8_p1_group_n=w4a8_p1_group_n,
+            w4a8_p2_group_n=w4a8_p2_group_n,
+            w4a8_pdl=w4a8_pdl,
+            w4a8_pdl_split=w4a8_pdl_split,
+            w4a8_packed_m32=w4a8_packed_m32,
             w4a8_weight_pack=w4a8_weight_pack,
             direct_routing=direct_routing,
             external_route_plan=external_route_plan,
@@ -249,6 +264,7 @@ class MoEDynamicKernelClampedRelu2(MoEDynamicKernelBackend):
             materialized_fc1_cta_budget=materialized_fc1_cta_budget,
             split_phase_launch=split_phase_launch,
             skip_zero_scatter=skip_zero_scatter,
+            use_pdl=use_pdl,
         )
 
 
