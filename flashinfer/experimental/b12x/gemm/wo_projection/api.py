@@ -79,6 +79,39 @@ def _pack_weights_from_parts(
     )
 
 
+def _pack_persistent_flags_list(
+    woa_flags: torch.Tensor | None,
+    wob_flags: torch.Tensor | None,
+) -> tuple[list[torch.Tensor], bool, bool]:
+    flags: list[torch.Tensor] = []
+    has_woa = woa_flags is not None
+    has_wob = wob_flags is not None
+    if has_woa:
+        flags.append(woa_flags)
+    if has_wob:
+        flags.append(wob_flags)
+    return flags, has_woa, has_wob
+
+
+def _unpack_persistent_flags_list(
+    flags: list[torch.Tensor],
+    has_woa: bool,
+    has_wob: bool,
+) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+    idx = 0
+    woa_flags = None
+    wob_flags = None
+    if has_woa:
+        woa_flags = flags[idx]
+        idx += 1
+    if has_wob:
+        wob_flags = flags[idx]
+        idx += 1
+    if idx != len(flags):
+        raise ValueError("WO persistent flags list length differs from flag indicators")
+    return woa_flags, wob_flags
+
+
 @torch.library.custom_op("b12x::wo_projection_out", mutates_args=("out", "scratch"))
 def _run_out(
     source: torch.Tensor,
@@ -116,6 +149,7 @@ def _run_out(
         out=out,
         scratch=scratch,
         return_3d=q.return_3d,
+        persistent_flags=False,
     )
     state.run(binding)
 
@@ -135,11 +169,116 @@ def _run_out_fake(
     pass
 
 
-def run_out(source, weights: Weights, *, out, scratch, plan: Plan):
+@torch.library.custom_op(
+    "b12x::wo_projection_out_flags", mutates_args=("out", "scratch", "flags")
+)
+def _run_out_flags(
+    source: torch.Tensor,
+    weights: list[torch.Tensor],
+    scale_rows_a: torch.Tensor | None,
+    scale_rows_b: torch.Tensor | None,
+    tiled_a: torch.Tensor | None,
+    tiled_b: torch.Tensor | None,
+    out: torch.Tensor,
+    scratch: torch.Tensor,
+    flags: list[torch.Tensor],
+    has_woa_flags: bool,
+    has_wob_flags: bool,
+    handle: int,
+) -> None:
+    woa_flags, wob_flags = _unpack_persistent_flags_list(
+        flags, has_woa_flags, has_wob_flags
+    )
+    require_disjoint(
+        out,
+        (
+            source,
+            scratch,
+            *flags,
+            *weights,
+            scale_rows_a,
+            scale_rows_b,
+            tiled_a,
+            tiled_b,
+        ),
+        owner="WO output",
+    )
+    for flag in flags:
+        require_disjoint(
+            flag,
+            (source, scratch, *weights, scale_rows_a, scale_rows_b, tiled_a, tiled_b),
+            owner="WO persistent flags",
+        )
+    if woa_flags is not None and wob_flags is not None:
+        require_disjoint(woa_flags, (wob_flags,), owner="WO-A persistent flags")
+    plan = plan_from_handle(handle)
+    state = require_prepared(plan, "gemm.wo_projection", source.device)
+    q = plan.query
+    packed = _pack_weights_from_parts(
+        weights, scale_rows_a, scale_rows_b, tiled_a, tiled_b, q
+    )
+    binding = state.bind(
+        source_tgd=source,
+        weights=packed,
+        out=out,
+        scratch=scratch,
+        return_3d=q.return_3d,
+        woa_flags=woa_flags,
+        wob_flags=wob_flags,
+        persistent_flags=False,
+    )
+    state.run(binding)
+
+
+@_run_out_flags.register_fake
+def _run_out_flags_fake(
+    source,
+    weights,
+    scale_rows_a,
+    scale_rows_b,
+    tiled_a,
+    tiled_b,
+    out,
+    scratch,
+    flags,
+    has_woa_flags,
+    has_wob_flags,
+    handle,
+) -> None:
+    pass
+
+
+def run_out(
+    source,
+    weights: Weights,
+    *,
+    out,
+    scratch,
+    plan: Plan,
+    woa_flags: torch.Tensor | None = None,
+    wob_flags: torch.Tensor | None = None,
+):
     """Write a prepared projection into output with caller-owned private scratch."""
     operands, scale_rows_a, scale_rows_b, tiled_a, tiled_b = _unpack_weights_args(
         weights
     )
+    if woa_flags is not None or wob_flags is not None:
+        flags, has_woa, has_wob = _pack_persistent_flags_list(woa_flags, wob_flags)
+        _run_out_flags(
+            source,
+            operands,
+            scale_rows_a,
+            scale_rows_b,
+            tiled_a,
+            tiled_b,
+            out,
+            scratch,
+            flags,
+            has_woa,
+            has_wob,
+            plan.handle,
+        )
+        return out
     _run_out(
         source,
         operands,
@@ -202,6 +341,7 @@ def _run_inv_rope_out(
         out=out,
         scratch=scratch,
         return_3d=q.return_3d,
+        persistent_flags=False,
     )
     state.run_inv_rope(binding)
 
@@ -223,13 +363,142 @@ def _run_inv_rope_out_fake(
     pass
 
 
+@torch.library.custom_op(
+    "b12x::wo_projection_inv_rope_out_flags",
+    mutates_args=("out", "scratch", "flags"),
+)
+def _run_inv_rope_out_flags(
+    o: torch.Tensor,
+    positions: torch.Tensor,
+    cos_sin_cache: torch.Tensor,
+    weights: list[torch.Tensor],
+    scale_rows_a: torch.Tensor | None,
+    scale_rows_b: torch.Tensor | None,
+    tiled_a: torch.Tensor | None,
+    tiled_b: torch.Tensor | None,
+    out: torch.Tensor,
+    scratch: torch.Tensor,
+    flags: list[torch.Tensor],
+    has_woa_flags: bool,
+    has_wob_flags: bool,
+    handle: int,
+) -> None:
+    woa_flags, wob_flags = _unpack_persistent_flags_list(
+        flags, has_woa_flags, has_wob_flags
+    )
+    require_disjoint(
+        out,
+        (
+            o,
+            positions,
+            cos_sin_cache,
+            scratch,
+            *flags,
+            *weights,
+            scale_rows_a,
+            scale_rows_b,
+            tiled_a,
+            tiled_b,
+        ),
+        owner="WO inverse-RoPE output",
+    )
+    for flag in flags:
+        require_disjoint(
+            flag,
+            (
+                o,
+                positions,
+                cos_sin_cache,
+                scratch,
+                *weights,
+                scale_rows_a,
+                scale_rows_b,
+                tiled_a,
+                tiled_b,
+            ),
+            owner="WO inverse-RoPE persistent flags",
+        )
+    if woa_flags is not None and wob_flags is not None:
+        require_disjoint(woa_flags, (wob_flags,), owner="WO-A persistent flags")
+    plan = plan_from_handle(handle)
+    state = require_prepared(plan, "gemm.wo_projection", o.device)
+    q = plan.query
+    packed = _pack_weights_from_parts(
+        weights, scale_rows_a, scale_rows_b, tiled_a, tiled_b, q
+    )
+    binding = state.bind_inv_rope(
+        o=o,
+        positions=positions,
+        cos_sin_cache=cos_sin_cache,
+        weights=packed,
+        heads_per_group=q.heads_per_group,
+        nope_dim=q.nope_dim,
+        rope_dim=q.rope_dim,
+        out=out,
+        scratch=scratch,
+        return_3d=q.return_3d,
+        woa_flags=woa_flags,
+        wob_flags=wob_flags,
+        persistent_flags=False,
+    )
+    state.run_inv_rope(binding)
+
+
+@_run_inv_rope_out_flags.register_fake
+def _run_inv_rope_out_flags_fake(
+    o,
+    positions,
+    cos_sin_cache,
+    weights,
+    scale_rows_a,
+    scale_rows_b,
+    tiled_a,
+    tiled_b,
+    out,
+    scratch,
+    flags,
+    has_woa_flags,
+    has_wob_flags,
+    handle,
+) -> None:
+    pass
+
+
 def run_inv_rope_out(
-    o, positions, cos_sin_cache, weights: Weights, *, out, scratch, plan: Plan
+    o,
+    positions,
+    cos_sin_cache,
+    weights: Weights,
+    *,
+    out,
+    scratch,
+    plan: Plan,
+    woa_flags: torch.Tensor | None = None,
+    wob_flags: torch.Tensor | None = None,
 ):
     """Write a prepared inverse-RoPE projection into output with caller-owned scratch."""
     operands, scale_rows_a, scale_rows_b, tiled_a, tiled_b = _unpack_weights_args(
         weights
     )
+    if woa_flags is not None or wob_flags is not None:
+        flags, has_woa, has_wob = _pack_persistent_flags_list(woa_flags, wob_flags)
+        _run_inv_rope_out_flags(
+            o,
+            positions,
+            cos_sin_cache,
+            operands,
+            scale_rows_a,
+            scale_rows_b,
+            tiled_a,
+            tiled_b,
+            out,
+            scratch,
+            flags,
+            has_woa,
+            has_wob,
+            plan.handle,
+        )
+        return out
     _run_inv_rope_out(
         o,
         positions,
@@ -459,6 +728,14 @@ def run_prequantized_out(
         is_bases,
     )
     return out
+
+
+def allocate_persistent_flags(
+    plan: Plan, *, device=None
+) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+    """Allocate dedicated pre-zeroed self-resetting split-K flags ``(woa_flags, wob_flags)`` for one call site."""
+    state = require_prepared(plan, "gemm.wo_projection", device)
+    return state.allocate_persistent_flags()
 
 
 def bind(plan: Plan, **kwargs) -> Binding:
@@ -762,17 +1039,73 @@ def _run_wo_a_fake(
     pass
 
 
+@torch.library.custom_op(
+    "b12x::wo_projection_wo_a_flags", mutates_args=("scratch", "flags")
+)
+def _run_wo_a_flags(
+    source: torch.Tensor,
+    wo_a_values: torch.Tensor,
+    wo_a_scale_mma: torch.Tensor,
+    scale_rows_a: torch.Tensor | None,
+    tiled_a: torch.Tensor | None,
+    scratch: torch.Tensor,
+    flags: torch.Tensor,
+    handle: int,
+) -> None:
+    require_disjoint(
+        scratch,
+        (source, flags, wo_a_values, wo_a_scale_mma, scale_rows_a, tiled_a),
+        owner="WO wo_a scratch",
+    )
+    require_disjoint(
+        flags,
+        (source, wo_a_values, wo_a_scale_mma, scale_rows_a, tiled_a),
+        owner="WO wo_a persistent flags",
+    )
+    plan = plan_from_handle(handle)
+    state = require_prepared(plan, "gemm.wo_projection", source.device)
+    wo_a = _single_matrix_parts(wo_a_values, wo_a_scale_mma, scale_rows_a, tiled_a)
+    state.run_wo_a(source_tgd=source, wo_a=wo_a, scratch=scratch, flags=flags)
+
+
+@_run_wo_a_flags.register_fake
+def _run_wo_a_flags_fake(
+    source,
+    wo_a_values,
+    wo_a_scale_mma,
+    scale_rows_a,
+    tiled_a,
+    scratch,
+    flags,
+    handle,
+) -> None:
+    pass
+
+
 def run_wo_a(
     source: torch.Tensor,
     wo_a: MXFP8Rows,
     *,
     scratch: torch.Tensor,
     plan: Plan,
+    flags: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Run ONLY plain BF16 WO-A into ``scratch`` and return a scratch-backed FX dep token."""
     scale_rows_a = (
         None if wo_a.scale_rows is None else wo_a.scale_rows.view(torch.uint8)
     )
+    if flags is not None:
+        _run_wo_a_flags(
+            source,
+            wo_a.values,
+            wo_a.scale_mma.view(torch.uint8),
+            scale_rows_a,
+            wo_a.values_tiled,
+            scratch,
+            flags,
+            plan.handle,
+        )
+        return scratch[:1]
     _run_wo_a(
         source,
         wo_a.values,
@@ -841,6 +1174,81 @@ def _run_inv_rope_wo_a_fake(
     pass
 
 
+@torch.library.custom_op(
+    "b12x::wo_projection_inv_rope_wo_a_flags", mutates_args=("scratch", "flags")
+)
+def _run_inv_rope_wo_a_flags(
+    o: torch.Tensor,
+    positions: torch.Tensor,
+    cos_sin_cache: torch.Tensor,
+    wo_a_values: torch.Tensor,
+    wo_a_scale_mma: torch.Tensor,
+    scale_rows_a: torch.Tensor | None,
+    tiled_a: torch.Tensor | None,
+    scratch: torch.Tensor,
+    flags: torch.Tensor,
+    handle: int,
+) -> None:
+    require_disjoint(
+        scratch,
+        (
+            o,
+            positions,
+            cos_sin_cache,
+            flags,
+            wo_a_values,
+            wo_a_scale_mma,
+            scale_rows_a,
+            tiled_a,
+        ),
+        owner="WO inverse-RoPE wo_a scratch",
+    )
+    require_disjoint(
+        flags,
+        (
+            o,
+            positions,
+            cos_sin_cache,
+            wo_a_values,
+            wo_a_scale_mma,
+            scale_rows_a,
+            tiled_a,
+        ),
+        owner="WO inverse-RoPE wo_a persistent flags",
+    )
+    plan = plan_from_handle(handle)
+    state = require_prepared(plan, "gemm.wo_projection", o.device)
+    q = plan.query
+    wo_a = _single_matrix_parts(wo_a_values, wo_a_scale_mma, scale_rows_a, tiled_a)
+    state.run_inv_rope_wo_a(
+        o=o,
+        positions=positions,
+        cos_sin_cache=cos_sin_cache,
+        wo_a=wo_a,
+        heads_per_group=q.heads_per_group,
+        nope_dim=q.nope_dim,
+        rope_dim=q.rope_dim,
+        scratch=scratch,
+        flags=flags,
+    )
+
+
+@_run_inv_rope_wo_a_flags.register_fake
+def _run_inv_rope_wo_a_flags_fake(
+    o,
+    positions,
+    cos_sin_cache,
+    wo_a_values,
+    wo_a_scale_mma,
+    scale_rows_a,
+    tiled_a,
+    scratch,
+    flags,
+    handle,
+) -> None:
+    pass
+
+
 def run_inv_rope_wo_a(
     o: torch.Tensor,
     positions: torch.Tensor,
@@ -849,11 +1257,26 @@ def run_inv_rope_wo_a(
     *,
     scratch: torch.Tensor,
     plan: Plan,
+    flags: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Run ONLY inverse-RoPE WO-A into ``scratch`` and return a scratch-backed FX dep token."""
     scale_rows_a = (
         None if wo_a.scale_rows is None else wo_a.scale_rows.view(torch.uint8)
     )
+    if flags is not None:
+        _run_inv_rope_wo_a_flags(
+            o,
+            positions,
+            cos_sin_cache,
+            wo_a.values,
+            wo_a.scale_mma.view(torch.uint8),
+            scale_rows_a,
+            wo_a.values_tiled,
+            scratch,
+            flags,
+            plan.handle,
+        )
+        return scratch[:1]
     _run_inv_rope_wo_a(
         o,
         positions,
@@ -922,6 +1345,71 @@ def _run_wo_b_fake(
     pass
 
 
+@torch.library.custom_op(
+    "b12x::wo_projection_wo_b_flags", mutates_args=("out", "scratch", "flags")
+)
+def _run_wo_b_flags(
+    wo_a_dep: torch.Tensor,
+    wo_b_values: torch.Tensor,
+    wo_b_scale_mma: torch.Tensor,
+    scale_rows_b: torch.Tensor | None,
+    tiled_b: torch.Tensor | None,
+    out: torch.Tensor,
+    scratch: torch.Tensor,
+    flags: torch.Tensor,
+    handle: int,
+) -> None:
+    require_disjoint(
+        out,
+        (
+            wo_a_dep,
+            scratch,
+            flags,
+            wo_b_values,
+            wo_b_scale_mma,
+            scale_rows_b,
+            tiled_b,
+        ),
+        owner="WO wo_b output",
+    )
+    require_disjoint(
+        scratch,
+        (flags, wo_b_values, wo_b_scale_mma, scale_rows_b, tiled_b),
+        owner="WO wo_b scratch",
+    )
+    require_disjoint(
+        flags,
+        (wo_a_dep, wo_b_values, wo_b_scale_mma, scale_rows_b, tiled_b),
+        owner="WO wo_b persistent flags",
+    )
+    plan = plan_from_handle(handle)
+    state = require_prepared(plan, "gemm.wo_projection", out.device)
+    q = plan.query
+    wo_b = _single_matrix_parts(wo_b_values, wo_b_scale_mma, scale_rows_b, tiled_b)
+    state.run_wo_b(
+        wo_b=wo_b,
+        out=out,
+        scratch=scratch,
+        return_3d=q.return_3d,
+        flags=flags,
+    )
+
+
+@_run_wo_b_flags.register_fake
+def _run_wo_b_flags_fake(
+    wo_a_dep,
+    wo_b_values,
+    wo_b_scale_mma,
+    scale_rows_b,
+    tiled_b,
+    out,
+    scratch,
+    flags,
+    handle,
+) -> None:
+    pass
+
+
 def run_wo_b(
     wo_a_dep: torch.Tensor,
     wo_b: MXFP8Rows,
@@ -929,11 +1417,25 @@ def run_wo_b(
     out: torch.Tensor,
     scratch: torch.Tensor,
     plan: Plan,
+    flags: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Run ONLY WO-B into ``out`` after ``run_wo_a`` or ``run_inv_rope_wo_a``."""
     scale_rows_b = (
         None if wo_b.scale_rows is None else wo_b.scale_rows.view(torch.uint8)
     )
+    if flags is not None:
+        _run_wo_b_flags(
+            wo_a_dep,
+            wo_b.values,
+            wo_b.scale_mma.view(torch.uint8),
+            scale_rows_b,
+            wo_b.values_tiled,
+            out,
+            scratch,
+            flags,
+            plan.handle,
+        )
+        return out
     _run_wo_b(
         wo_a_dep,
         wo_b.values,
@@ -982,6 +1484,7 @@ __all__ = [
     "WoProjectionConfig",
     "WoProjectionQuery",
     "plan",
+    "allocate_persistent_flags",
     "bind",
     "bind_inv_rope",
     "run",

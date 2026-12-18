@@ -572,9 +572,10 @@ def _tc_split_k_candidates(query, device=None):
     sm_count = _device_sm_count(device)
     n_blocks = (query.out_features + 15) // 16
     chunks = query.in_features // tc_chunk_k(query.in_features)
-    # Allow up to 3*SM CTAs (min 128) on <=64-SM GPUs so 32-block narrow-N shapes
-    # (e.g., N=512, K=2048 on 48-SM GB10) can race 4-way split-K while sk=8/16 stay pruned.
-    max_ctas = 1024 if sm_count is None or sm_count > 64 else max(128, 3 * sm_count)
+    # Allow up to 4*SM CTAs (min 128) on <=64-SM GPUs so narrow-N routers
+    # (e.g., N=384, K=5120 on 48-SM GB10 -> 192 CTAs = 4 CTAs/SM at sk=8) can
+    # race higher occupancy while N=512 sk=8 (256 CTAs) stays pruned.
+    max_ctas = 1024 if sm_count is None or sm_count > 64 else max(128, 4 * sm_count)
     cands = []
     if n_blocks >= 32:
         cands.append(1)
@@ -870,7 +871,7 @@ TUNING = TuningContract(
             when=FrozenMapping({"backend": "prefill"}),
         ),
     ),
-    candidate_contract_version=36,
+    candidate_contract_version=37,
     parameters=_parameters,
     materialize=lambda query, device, choice: GemvConfig(**dict(choice)),
 )

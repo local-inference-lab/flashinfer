@@ -991,6 +991,31 @@ def _a16_wo_scratch_layout(
     )
 
 
+def _is_cuda_stream_capturing(device: torch.device) -> bool:
+    return device.type == "cuda" and torch.cuda.is_current_stream_capturing()
+
+
+def _validate_persistent_flags(
+    flags: torch.Tensor,
+    *,
+    expected_bytes: int,
+    device: torch.device,
+    owner: str,
+) -> torch.Tensor:
+    if flags.device != device:
+        raise ValueError(f"{owner} flags must reside on the prepared device")
+    if expected_bytes <= 0:
+        return flags
+    if flags.dtype != torch.uint32 or not flags.is_contiguous():
+        raise ValueError(f"{owner} flags must be a contiguous uint32 tensor")
+    actual_bytes = flags.numel() * flags.element_size()
+    if actual_bytes < expected_bytes:
+        raise ValueError(
+            f"{owner} requires at least {expected_bytes} flag bytes, got {actual_bytes}"
+        )
+    return flags
+
+
 class _A16WOScratchState:
     """Minimal scratch state for the A16 TC-GEMV WO backend."""
 
@@ -1024,6 +1049,99 @@ class _A16WOScratchState:
 
     def scratch_specs(self):
         return self._specs
+
+    def allocate_persistent_flags(
+        self, *, device: torch.device | None = None
+    ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+        """Allocate dedicated pre-zeroed self-resetting split-K flags for one call site."""
+        from b12x._lib.scratch_layout import SCRATCH_ALIGN_BYTES, align_up
+        from b12x.gemm.blockscaled._mxfp8_tc_gemv import (
+            mxfp8_tc_gemv_persistent_flags_enabled,
+        )
+        from ._tc_gemv import wo_a16_tc_gemv_persistent_flags_enabled
+
+        target_device = self.caps.device if device is None else device
+        woa_flags = None
+        if (
+            self._layout.woa_flags_bytes > 0
+            and wo_a16_tc_gemv_persistent_flags_enabled()
+        ):
+            nbytes = max(
+                128, align_up(self._layout.woa_flags_bytes, SCRATCH_ALIGN_BYTES)
+            )
+            woa_flags = torch.zeros(
+                nbytes // 4, dtype=torch.uint32, device=target_device
+            )
+        wob_flags = None
+        if (
+            self._layout.wob_flags_bytes > 0
+            and mxfp8_tc_gemv_persistent_flags_enabled()
+        ):
+            nbytes = max(
+                128, align_up(self._layout.wob_flags_bytes, SCRATCH_ALIGN_BYTES)
+            )
+            wob_flags = torch.zeros(
+                nbytes // 4, dtype=torch.uint32, device=target_device
+            )
+        return woa_flags, wob_flags
+
+    def _resolve_persistent_flags(
+        self,
+        *,
+        device: torch.device,
+        woa_flags: torch.Tensor | None,
+        wob_flags: torch.Tensor | None,
+        persistent_flags: bool,
+    ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+        from b12x._lib.scratch_layout import SCRATCH_ALIGN_BYTES, align_up
+        from b12x.gemm.blockscaled._mxfp8_tc_gemv import (
+            mxfp8_tc_gemv_persistent_flags_enabled,
+        )
+        from ._tc_gemv import wo_a16_tc_gemv_persistent_flags_enabled
+
+        if woa_flags is not None:
+            _validate_persistent_flags(
+                woa_flags,
+                expected_bytes=self._layout.woa_flags_bytes,
+                device=device,
+                owner="WO-A",
+            )
+            resolved_woa = woa_flags if self._layout.woa_flags_bytes > 0 else None
+        elif (
+            persistent_flags
+            and self._layout.woa_flags_bytes > 0
+            and wo_a16_tc_gemv_persistent_flags_enabled()
+            and not _is_cuda_stream_capturing(device)
+        ):
+            nbytes = max(
+                128, align_up(self._layout.woa_flags_bytes, SCRATCH_ALIGN_BYTES)
+            )
+            resolved_woa = torch.zeros(nbytes // 4, dtype=torch.uint32, device=device)
+        else:
+            resolved_woa = None
+
+        if wob_flags is not None:
+            _validate_persistent_flags(
+                wob_flags,
+                expected_bytes=self._layout.wob_flags_bytes,
+                device=device,
+                owner="WO-B",
+            )
+            resolved_wob = wob_flags if self._layout.wob_flags_bytes > 0 else None
+        elif (
+            persistent_flags
+            and self._layout.wob_flags_bytes > 0
+            and mxfp8_tc_gemv_persistent_flags_enabled()
+            and not _is_cuda_stream_capturing(device)
+        ):
+            nbytes = max(
+                128, align_up(self._layout.wob_flags_bytes, SCRATCH_ALIGN_BYTES)
+            )
+            resolved_wob = torch.zeros(nbytes // 4, dtype=torch.uint32, device=device)
+        else:
+            resolved_wob = None
+
+        return resolved_woa, resolved_wob
 
     def _check_caps(self, weights):
         if (
@@ -1111,6 +1229,9 @@ class _A16WOScratchState:
         out=None,
         return_3d=False,
         expected_m=None,
+        woa_flags=None,
+        wob_flags=None,
+        persistent_flags: bool = True,
     ):
         from .._shared.wo_mxfp8 import (
             WOProjectionBinding,
@@ -1127,8 +1248,14 @@ class _A16WOScratchState:
             group_width=weights.group_width,
             fuse_inv_rope=False,
         )
-        tmp, splitk_scratch, splitk_flags, wob_scratch, wob_flags, output = (
+        tmp, splitk_scratch, splitk_flags, wob_scratch, wob_scratch_flags, output = (
             self._slice_a16_views(scratch, tokens, out)
+        )
+        woa_persistent_flags, wob_persistent_flags = self._resolve_persistent_flags(
+            device=tmp.device,
+            woa_flags=woa_flags,
+            wob_flags=wob_flags,
+            persistent_flags=persistent_flags,
         )
         return WOProjectionBinding(
             source_tgd=source_tgd,
@@ -1138,7 +1265,9 @@ class _A16WOScratchState:
             tmp_q=splitk_flags,
             output=output,
             wob_scratch=wob_scratch,
-            wob_flags=wob_flags,
+            wob_flags=wob_scratch_flags,
+            woa_persistent_flags=woa_persistent_flags,
+            wob_persistent_flags=wob_persistent_flags,
             return_3d=return_3d,
             expected_m=expected_m,
         )
@@ -1157,6 +1286,9 @@ class _A16WOScratchState:
         rope_dim=64,
         return_3d=False,
         expected_m=None,
+        woa_flags=None,
+        wob_flags=None,
+        persistent_flags: bool = True,
     ):
         from .._shared.wo_mxfp8 import (
             WOProjectionInvRopeBinding,
@@ -1189,8 +1321,14 @@ class _A16WOScratchState:
             rope_dim=rope_dim,
             require_a16_alignment=True,
         )
-        tmp, splitk_scratch, splitk_flags, wob_scratch, wob_flags, output = (
+        tmp, splitk_scratch, splitk_flags, wob_scratch, wob_scratch_flags, output = (
             self._slice_a16_views(scratch, tokens, out)
+        )
+        woa_persistent_flags, wob_persistent_flags = self._resolve_persistent_flags(
+            device=tmp.device,
+            woa_flags=woa_flags,
+            wob_flags=wob_flags,
+            persistent_flags=persistent_flags,
         )
         return WOProjectionInvRopeBinding(
             o=o,
@@ -1203,7 +1341,9 @@ class _A16WOScratchState:
             output=output,
             heads_per_group=heads_per_group,
             wob_scratch=wob_scratch,
-            wob_flags=wob_flags,
+            wob_flags=wob_scratch_flags,
+            woa_persistent_flags=woa_persistent_flags,
+            wob_persistent_flags=wob_persistent_flags,
             nope_dim=nope_dim,
             rope_dim=rope_dim,
             return_3d=return_3d,
@@ -1228,6 +1368,15 @@ class _PreparedWO:
     def scratch_specs(self):
         return self._scratch_state.scratch_specs()
 
+    def allocate_persistent_flags(
+        self,
+    ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+        """Allocate dedicated pre-zeroed split-K flags ``(woa_flags, wob_flags)`` for one call site."""
+        alloc = getattr(self._scratch_state, "allocate_persistent_flags", None)
+        if alloc is None:
+            return None, None
+        return alloc()
+
     def bind(self, **kwargs):
         if self.query.operation != "plain":
             raise ValueError(
@@ -1242,6 +1391,15 @@ class _PreparedWO:
             raise ValueError("WO source dtype differs from declaration")
         self._check_tokens(source.shape[0])
         self._check_weights(kwargs["weights"])
+        if self.a16_wo_a is None:
+            woa_flags = kwargs.pop("woa_flags", None)
+            wob_flags = kwargs.pop("wob_flags", None)
+            kwargs.pop("persistent_flags", None)
+            for name, fl in (("WO-A", woa_flags), ("WO-B", wob_flags)):
+                if fl is not None:
+                    _validate_persistent_flags(
+                        fl, expected_bytes=0, device=source.device, owner=name
+                    )
         return self._scratch_state.bind(**kwargs)
 
     def bind_inv_rope(self, **kwargs):
@@ -1275,6 +1433,15 @@ class _PreparedWO:
             raise ValueError("inverse-RoPE WO tensor dtypes differ from declaration")
         self._check_tokens(o.shape[0])
         self._check_weights(kwargs["weights"])
+        if self.a16_wo_a is None:
+            woa_flags = kwargs.pop("woa_flags", None)
+            wob_flags = kwargs.pop("wob_flags", None)
+            kwargs.pop("persistent_flags", None)
+            for name, fl in (("WO-A", woa_flags), ("WO-B", wob_flags)):
+                if fl is not None:
+                    _validate_persistent_flags(
+                        fl, expected_bytes=0, device=o.device, owner=name
+                    )
         return self._scratch_state.bind_inv_rope(**kwargs)
 
     def _check_wo_a(self, wo_a):
@@ -1395,9 +1562,16 @@ class _PreparedWO:
             from b12x._lib.utils.device import cuda_stream_to_int, zero_u32_async
 
             stream_int = cuda_stream_to_int(stream)
-            flags = binding.tmp_q if self.a16_split_k > 1 else None
-            if flags is not None:
-                zero_u32_async(flags, stream_int)
+            if self.a16_split_k > 1:
+                woa_persistent = getattr(binding, "woa_persistent_flags", None)
+                if woa_persistent is not None:
+                    flags = woa_persistent
+                else:
+                    flags = binding.tmp_q
+                    if flags is not None:
+                        zero_u32_async(flags, stream_int)
+            else:
+                flags = None
             self.a16_wo_a(
                 binding.source_tgd,
                 None,
@@ -1409,9 +1583,13 @@ class _PreparedWO:
                 flags,
                 stream_int,
             )
-            wob_fl = getattr(binding, "wob_flags", None)
-            if wob_fl is not None:
-                zero_u32_async(wob_fl, stream_int)
+            wob_persistent = getattr(binding, "wob_persistent_flags", None)
+            if wob_persistent is not None:
+                wob_fl = wob_persistent
+            else:
+                wob_fl = getattr(binding, "wob_flags", None)
+                if wob_fl is not None:
+                    zero_u32_async(wob_fl, stream_int)
             self.a16_wo_b(
                 binding.tmp,
                 binding.weights.wo_b.values,
@@ -1456,9 +1634,16 @@ class _PreparedWO:
             from b12x._lib.utils.device import cuda_stream_to_int, zero_u32_async
 
             stream_int = cuda_stream_to_int(stream)
-            flags = binding.tmp_q if self.a16_split_k > 1 else None
-            if flags is not None:
-                zero_u32_async(flags, stream_int)
+            if self.a16_split_k > 1:
+                woa_persistent = getattr(binding, "woa_persistent_flags", None)
+                if woa_persistent is not None:
+                    flags = woa_persistent
+                else:
+                    flags = binding.tmp_q
+                    if flags is not None:
+                        zero_u32_async(flags, stream_int)
+            else:
+                flags = None
             self.a16_wo_a(
                 binding.o,
                 binding.positions,
@@ -1470,9 +1655,13 @@ class _PreparedWO:
                 flags,
                 stream_int,
             )
-            wob_fl = getattr(binding, "wob_flags", None)
-            if wob_fl is not None:
-                zero_u32_async(wob_fl, stream_int)
+            wob_persistent = getattr(binding, "wob_persistent_flags", None)
+            if wob_persistent is not None:
+                wob_fl = wob_persistent
+            else:
+                wob_fl = getattr(binding, "wob_flags", None)
+                if wob_fl is not None:
+                    zero_u32_async(wob_fl, stream_int)
             self.a16_wo_b(
                 binding.tmp,
                 binding.weights.wo_b.values,
@@ -1713,6 +1902,7 @@ class _PreparedWO:
         wo_a,
         scratch,
         stream=None,
+        flags: torch.Tensor | None = None,
     ) -> None:
         """Run ONLY WO-A (plus input quantization / quantize_b) into ``scratch``."""
         if self.query.operation != "plain":
@@ -1741,9 +1931,22 @@ class _PreparedWO:
                 scratch, tokens, None, allocate_output=False
             )
             stream_int = cuda_stream_to_int(stream)
-            flags = splitk_flags if self.a16_split_k > 1 else None
+            woa_flags_bytes = self._scratch_state._layout.woa_flags_bytes
             if flags is not None:
-                zero_u32_async(flags, stream_int)
+                _validate_persistent_flags(
+                    flags,
+                    expected_bytes=woa_flags_bytes,
+                    device=expected_device,
+                    owner="WO-A",
+                )
+            if self.a16_split_k > 1 and splitk_flags is not None:
+                if flags is not None:
+                    call_flags = flags
+                else:
+                    call_flags = splitk_flags
+                    zero_u32_async(call_flags, stream_int)
+            else:
+                call_flags = None
             self.a16_wo_a(
                 source_tgd,
                 None,
@@ -1752,10 +1955,14 @@ class _PreparedWO:
                 wo_a.scale_mma,
                 tmp,
                 splitk_scratch if self.a16_split_k > 1 else None,
-                flags,
+                call_flags,
                 stream_int,
             )
             return
+        if flags is not None:
+            _validate_persistent_flags(
+                flags, expected_bytes=0, device=expected_device, owner="WO-A"
+            )
         views = self._scratch_state._views_from_scratch(
             scratch=scratch, tokens=tokens, out=None, allocate_output=False
         )
@@ -1786,6 +1993,7 @@ class _PreparedWO:
         rope_dim: int = 64,
         scratch,
         stream=None,
+        flags: torch.Tensor | None = None,
     ) -> None:
         """Run ONLY inverse-RoPE WO-A (plus quantize_a_inv_rope / quantize_b) into ``scratch``."""
         if self.query.operation != "inv_rope":
@@ -1836,9 +2044,22 @@ class _PreparedWO:
                 scratch, tokens, None, allocate_output=False
             )
             stream_int = cuda_stream_to_int(stream)
-            flags = splitk_flags if self.a16_split_k > 1 else None
+            woa_flags_bytes = self._scratch_state._layout.woa_flags_bytes
             if flags is not None:
-                zero_u32_async(flags, stream_int)
+                _validate_persistent_flags(
+                    flags,
+                    expected_bytes=woa_flags_bytes,
+                    device=expected_device,
+                    owner="WO-A",
+                )
+            if self.a16_split_k > 1 and splitk_flags is not None:
+                if flags is not None:
+                    call_flags = flags
+                else:
+                    call_flags = splitk_flags
+                    zero_u32_async(call_flags, stream_int)
+            else:
+                call_flags = None
             self.a16_wo_a(
                 o,
                 positions,
@@ -1847,10 +2068,14 @@ class _PreparedWO:
                 wo_a.scale_mma,
                 tmp,
                 splitk_scratch if self.a16_split_k > 1 else None,
-                flags,
+                call_flags,
                 stream_int,
             )
             return
+        if flags is not None:
+            _validate_persistent_flags(
+                flags, expected_bytes=0, device=expected_device, owner="WO-A"
+            )
         views = self._scratch_state._views_from_scratch(
             scratch=scratch, tokens=tokens, out=None, allocate_output=False
         )
@@ -1883,6 +2108,7 @@ class _PreparedWO:
         scratch,
         return_3d: bool = False,
         stream=None,
+        flags: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Run ONLY WO-B (supports both MXFP8 dense GEMM and A16 TC-GEMV) into ``out``."""
         tokens = int(out.shape[0])
@@ -1895,18 +2121,36 @@ class _PreparedWO:
                 scratch, tokens, out
             )
             stream_int = cuda_stream_to_int(stream)
+            wob_flags_bytes = self._scratch_state._layout.wob_flags_bytes
+            if flags is not None:
+                _validate_persistent_flags(
+                    flags,
+                    expected_bytes=wob_flags_bytes,
+                    device=tmp.device,
+                    owner="WO-B",
+                )
             if wob_fl is not None:
-                zero_u32_async(wob_fl, stream_int)
+                if flags is not None:
+                    call_wob_fl = flags
+                else:
+                    call_wob_fl = wob_fl
+                    zero_u32_async(call_wob_fl, stream_int)
+            else:
+                call_wob_fl = None
             self.a16_wo_b(
                 tmp,
                 wo_b.values,
                 wo_b.scale_mma,
                 output[:, :, 0],
                 wob_sc,
-                wob_fl,
+                call_wob_fl,
                 stream_int,
             )
             return output if return_3d else output[:, :, 0]
+        if flags is not None:
+            _validate_persistent_flags(
+                flags, expected_bytes=0, device=out.device, owner="WO-B"
+            )
         views = self._scratch_state._views_from_scratch(
             scratch=scratch, tokens=tokens, out=out
         )

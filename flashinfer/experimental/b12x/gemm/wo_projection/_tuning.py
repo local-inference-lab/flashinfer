@@ -838,11 +838,22 @@ def _default(query, device):
             # <= 64 CTAs and cannot fill 2 CTAs/SM across 48 SMs) hides LPDDR5x latency.
             wo_a_ctas = query.groups * (query.rank // 16)
             k_b = query.groups * query.rank
+            wo_a_split_k = (
+                2
+                if (
+                    query.max_tokens <= 8
+                    and query.group_width >= 4096
+                    and wo_a_ctas <= 192
+                    and (query.group_width // 64) % 2 == 0
+                    and ((query.group_width // 64) // 2) % 16 == 0
+                )
+                else 1
+            )
             wo_b_split_k = 2 if (k_b >= 2048 and (k_b // 64) % 2 == 0) else 1
             return WoProjectionConfig(
                 backend="a16_tc_gemv",
                 decode_tile_n=16,
-                wo_a_split_k=1,
+                wo_a_split_k=wo_a_split_k,
                 wo_b_split_k=wo_b_split_k,
                 wo_a_warps=8 if (query.max_tokens <= 24 or wo_a_ctas <= 64) else 4,
                 wo_b_warps=8 if query.max_tokens <= 8 else 4,
@@ -1446,7 +1457,7 @@ TUNING = TuningContract(
             binding=ParameterBinding.COMPILE,
         ),
     ),
-    candidate_contract_version=18,
+    candidate_contract_version=19,
     parameters=_parameters,
     materialize=lambda query, device, choice: _decode_wo_config(choice),
 )
