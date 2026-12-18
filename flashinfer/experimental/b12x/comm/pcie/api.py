@@ -27,6 +27,12 @@ from .pcie_dma import (
     SUPPORTS_DIRECT_DST_TARGETS,
     supports_segmented_all_gather,
 )
+from .pcie_ep_a2a import (
+    EpDispatchResult,
+    EpSlabLayout,
+    PCIeEpAllToAll as EpAllToAll,
+    ep_all_to_all_reference,
+)
 from .pcie_oneshot import (
     PCIeOneshotAllReduce as OneshotAllReduce,
 )
@@ -122,6 +128,10 @@ __all__ = [
     "SUPPORTS_DIRECT_DST_TARGETS",
     "SUPPORTS_DATA_DONE_EVENT",
     "supports_segmented_all_gather",
+    "EpAllToAll",
+    "EpDispatchResult",
+    "EpSlabLayout",
+    "ep_all_to_all_reference",
     "PCIeTwoShotBF16",
     "WireMxfp8RSAG",
     "scale_mma_num_bytes",
