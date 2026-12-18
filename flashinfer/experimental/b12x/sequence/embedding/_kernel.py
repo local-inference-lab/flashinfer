@@ -12,6 +12,7 @@ from cutlass import BFloat16, Float32, Int32, Int64, Uint8, Uint16, Uint32
 from cutlass.cutlass_dsl import dsl_user_op
 from cutlass._mlir.dialects import llvm
 
+from b12x._lib.intrinsics.memory import ld_global_v4_u32, st_global_v4_u32
 from b12x._lib.intrinsics.trellis import q8_0_pair_to_bf16x2
 from ..._lib.compiler import KernelCompileSpec, compile as compile_cute, run_compiled
 from ..._lib.runtime_control import raise_if_kernel_resolution_frozen
@@ -35,9 +36,18 @@ def _invalid_index(*, loc=None, ip=None):
 
 
 class _Embedding:
-    def __init__(self, width, q8=False):
+    def __init__(self, width, weight_dtype):
         self.width = width
-        self.q8 = q8
+        self.q8 = weight_dtype == torch.uint8
+        # Give small decode batches more than one CTA per wide BF16 row.
+        self.tile_width = 512  # 64 threads copying 8 BF16 words each
+        self.vectorized = (
+            weight_dtype == torch.bfloat16
+            and width % self.tile_width == 0
+            and 0 < width // self.tile_width <= 65535
+        )
+        self.tiles = width // self.tile_width if self.vectorized else 1
+        self.threads = self.tile_width // 8 if self.vectorized else 128
 
     @cute.jit
     def __call__(
@@ -54,7 +64,9 @@ class _Embedding:
     ):
         self.kernel(
             weight, ids, out, count, capacity, table_rows, row_stride, use_count
-        ).launch(grid=(capacity, 1, 1), block=(128, 1, 1), stream=stream)
+        ).launch(
+            grid=(capacity, self.tiles, 1), block=(self.threads, 1, 1), stream=stream
+        )
 
     @cute.kernel
     def kernel(
@@ -68,7 +80,7 @@ class _Embedding:
         row_stride: Int64,
         use_count: Int32,
     ):
-        row, _, _ = cute.arch.block_idx()
+        row, tile, _ = cute.arch.block_idx()
         tid, _, _ = cute.arch.thread_idx()
         live = capacity
         if use_count != 0:
@@ -83,7 +95,21 @@ class _Embedding:
                 else:
                     src = index * row_stride
                     dst = Int64(row) * Int64(self.width)
-                    if cutlass.const_expr(self.q8):
+                    if cutlass.const_expr(self.vectorized):
+                        # Views and odd strides can change alignment per selected row.
+                        src_addr = Int64(weight.toint()) + src * Int64(2)
+                        dst_addr = Int64(out.toint()) + dst * Int64(2)
+                        if ((src_addr | dst_addr) & Int64(15)) == Int64(0):
+                            offset = Int64(tile * self.threads + tid) * Int64(16)
+                            v0, v1, v2, v3 = ld_global_v4_u32(src_addr + offset)
+                            st_global_v4_u32(dst_addr + offset, v0, v1, v2, v3)
+                        else:
+                            for item in cutlass.range_constexpr(8):
+                                col = Int64(
+                                    tile * self.tile_width + tid + item * self.threads
+                                )
+                                out[dst + col] = weight[src + col]
+                    elif cutlass.const_expr(self.q8):
                         words = cute.recast_ptr(weight, dtype=Uint16)
                         pairs = cute.recast_ptr(out, dtype=Uint32)
                         for item in cutlass.range_constexpr(
@@ -113,7 +139,7 @@ class _EmbeddingProgram:
 def compile_embedding(width, weight_dtype, id_dtype, device):
     key = (width, str(weight_dtype), str(id_dtype))
     q8 = weight_dtype == torch.uint8
-    entry = _Embedding(width, q8)
+    entry = _Embedding(width, weight_dtype)
     raise_if_kernel_resolution_frozen("cute.compile", target=entry, cache_key=key)
     value_type = BFloat16 if weight_dtype in (torch.bfloat16, torch.uint8) else Float32
     index_type = Int32 if id_dtype == torch.int32 else Int64
