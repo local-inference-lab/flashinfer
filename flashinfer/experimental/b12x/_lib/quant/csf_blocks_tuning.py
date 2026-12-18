@@ -159,7 +159,13 @@ def _default_config(query: CsfExpansionQuery, device) -> CsfExpansionConfig:
         and query.second[2] == 4
         and _active_output_bytes(query) <= _SM121_SHARED_EXCEPTIONS_MAX_OUTPUT_BYTES
     )
+    # On SM121, 1-bit (MXFP4) direct-route planes benefit from doubling work
+    # per CTA to groups_per_task=16 (halving grid launch overhead without
+    # regressing large planes), while 4-bit (NVFP4) planes retain
+    # groups_per_task=8.
+    mxfp4_pair = query.first[2] == 1 and query.second[2] == 1
     return CsfExpansionConfig(
+        groups_per_task=16 if (direct_routes and mxfp4_pair) else 8,
         shared_exceptions=shared_exceptions,
         bitmap_routes=uses_presence and not direct_routes,
         direct_routes=direct_routes,

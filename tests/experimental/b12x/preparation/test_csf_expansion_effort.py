@@ -176,11 +176,14 @@ def test_sm121_default_config_bounds_and_non_sm121_isolation():
         q = expansion.CsfExpansionQuery(first, second, routes, "int32")
         sm121_cfg = expansion.TUNING.default_config(q, sm121)
         assert sm121_cfg == expansion.CsfExpansionConfig(
-            groups_per_task=8,
+            groups_per_task=16
+            if (want_direct and first[2] == 1 and second[2] == 1)
+            else 8,
             shared_exceptions=want_sh,
             bitmap_routes=want_bitmap,
             direct_routes=want_direct,
         ), (routes, sm121_cfg)
+        assert sm121_cfg in {c for _, c in expansion.TUNING.choices(q, sm121)}
         baseline = expansion.CsfExpansionConfig(
             groups_per_task=8,
             shared_exceptions=False,
