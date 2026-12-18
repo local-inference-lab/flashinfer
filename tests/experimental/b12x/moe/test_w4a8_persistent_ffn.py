@@ -563,6 +563,7 @@ def test_persistent_megakernels_enforce_and_record_min_compute_sms(monkeypatch):
                 "two_shot_w1_min": layer_mod.PUSH_V2_TWO_SHOT_W1_MIN_M,
                 "inbox_max_rows": 8,
                 "weight_pack": "standard",
+                "steer_enabled": False,
             },
         )
         ffn_h = attach_compiled_meta(
@@ -585,6 +586,7 @@ def test_persistent_megakernels_enforce_and_record_min_compute_sms(monkeypatch):
                 "two_shot_w1_min": ffn_mod.PUSH_V2_TWO_SHOT_W1_MIN_M,
                 "inbox_max_rows": 8,
                 "weight_pack": "standard",
+                "steer_enabled": False,
             },
         )
         pre_h = attach_compiled_meta(
