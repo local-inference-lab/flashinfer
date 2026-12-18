@@ -1843,7 +1843,7 @@ def _csf_default_config(query, config, device):
     from ._impl import _MOE_W4A8_PREFILL_CSF_INLINE_MIN_TOKENS
 
     prefill_full_inline_suppressed = (
-        device.compute_capability == (12, 0)
+        device.compute_capability in {(12, 0), (12, 1)}
         and query.quant_mode == "w4a8_mx"
         and query.num_tokens >= _MOE_W4A8_PREFILL_CSF_INLINE_MIN_TOKENS
     )
@@ -2049,7 +2049,7 @@ def _sm121_w4a8_mx_default_config(
         or device.compute_capability != (12, 1)
         or query.quant_mode != "w4a8_mx"
         or query.source_format != "fp4_e8m0_k32"
-        or query.csf_inline_scales
+        or (query.csf_inline_scales and query.num_tokens < 1024)
         or query.activation not in {"silu", "situ"}
         or query.io_dtype != "bfloat16"
         or query.output_layout != "token"
@@ -2791,6 +2791,16 @@ def _tuning_parameters(query, device):
         )
         return (mac * min_blocks) % device.sm_count == 0
 
+    def large_prefill_w4a8_guard(p):
+        if launch_query.quant_mode != "w4a8_mx" or launch_query.num_tokens < 512:
+            return True
+        if p["backend"] == "micro":
+            return False
+        mac = p["max_active_clusters"]
+        if mac is not None and 4 * mac < top_cap:
+            return False
+        return True
+
     return ParameterSpace.create(
         space.knobs,
         values=extra_values,
@@ -2808,6 +2818,7 @@ def _tuning_parameters(query, device):
                 )
             ),
             micro_grid_fits,
+            large_prefill_w4a8_guard,
         ),
         efficiency_predicates=(
             compact_packed_search,
@@ -3101,7 +3112,7 @@ TUNING = TuningContract(
     validate_query=_validate_query,
     validate_config=validate_moe_decode_config,
     default_config=_default_config,
-    candidate_contract_version=91,
+    candidate_contract_version=92,
     knobs=(
         Knob(
             name="backend",

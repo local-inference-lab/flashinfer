@@ -419,7 +419,8 @@ def test_sm121_compact_n64_w4a8_mx_prefill_re8_promotes_to_m128(
             "dynamic",
             32,
         ),
-        # CSF paths remain strictly governed by SM121 CSF inline defaults (#457).
+        # CSF paths below M=1024 remain governed by SM121 CSF inline defaults;
+        # at M >= 1024, CSF prefill joins the SM121 M128 promotion path.
         (
             dict(
                 num_experts=256,
@@ -436,11 +437,22 @@ def test_sm121_compact_n64_w4a8_mx_prefill_re8_promotes_to_m128(
                 num_experts=256,
                 hidden_size=7168,
                 intermediate_size=1024,
-                num_tokens=1024,
+                num_tokens=512,
                 csf_inline_scales=True,
             ),
             "dynamic",
             32,
+        ),
+        (
+            dict(
+                num_experts=256,
+                hidden_size=7168,
+                intermediate_size=1024,
+                num_tokens=1024,
+                csf_inline_scales=True,
+            ),
+            "dynamic",
+            128,
         ),
         # Auxiliary / excluded modes and explicit controls remain untouched.
         (dict(num_tokens=1024, io_dtype="float16"), "dynamic", 32),
