@@ -1114,12 +1114,17 @@ class MoEDynamicKernelBackend:
                 trellis_identity_boundary=(
                     self.trellis_identity_boundary and _p1_shared
                 ),
-                # This helper is gated-only and is never launched unless the
-                # split materialized path is active.  Use a valid inert
-                # specialization for non-split activations (notably ReLU2)
-                # instead of rejecting them during otherwise valid
-                # monolithic-kernel construction.
+                # This helper supports silu, situ, and clamped_relu2 and is
+                # never launched unless the split materialized path is active.
+                # Use a valid inert specialization for non-split activations
+                # (notably unclamped ReLU2) instead of rejecting them during
+                # otherwise valid monolithic-kernel construction.
                 activation=(self.activation if _p1_shared else "silu"),
+                relu2_clamp_scale=(
+                    self.relu2_clamp_scale
+                    if (self.is_clamped_relu2 and _p1_shared)
+                    else None
+                ),
             )
             self.materialized_phase2_kernel = W4A8MaterializedPhase2Kernel(
                 source_tile_m=materialized_source_tile_m,
@@ -2024,13 +2029,16 @@ class MoEDynamicKernelBackend:
     @cute.jit
     def _ungated_activation_value(self, x: cutlass.Float32):
         if cutlass.const_expr(self.is_clamped_relu2):
-            scale = cutlass.Float32(self.relu2_clamp_scale)
-            inv_scale = cutlass.Float32(self.relu2_inv_clamp_scale)
-            clamped = round_satfinite_bf16_f32(
-                scale * cute.math.tanh(x * inv_scale, fastmath=self.fast_math)
-            )
-            relu_g = fmax_f32(clamped, cutlass.Float32(0.0))
-            return relu_g * relu_g
+            out = cutlass.Float32(0.0)
+            if x > cutlass.Float32(0.0):
+                scale = cutlass.Float32(self.relu2_clamp_scale)
+                inv_scale = cutlass.Float32(self.relu2_inv_clamp_scale)
+                clamped = round_satfinite_bf16_f32(
+                    scale * cute.math.tanh(x * inv_scale, fastmath=self.fast_math)
+                )
+                relu_g = fmax_f32(clamped, cutlass.Float32(0.0))
+                out = relu_g * relu_g
+            return out
         relu_g = fmax_f32(x, cutlass.Float32(0.0))
         return relu_g * relu_g
 
@@ -3458,7 +3466,7 @@ class MoEDynamicKernelBackend:
                         trellis_rotations,
                         Int32(a_input.shape[1]) // Int32(128),
                         gate_tile_cnt,
-                        Int32(b_w13.shape[0]) // Int32(256),
+                        (Int32(b_w13.shape[0]) + Int32(255)) // Int32(256),
                         phase1_clusters,
                         stream,
                         task_head=task_head,

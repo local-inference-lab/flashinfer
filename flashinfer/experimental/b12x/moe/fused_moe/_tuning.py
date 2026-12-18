@@ -6,6 +6,7 @@ import math
 
 from b12x._lib.quant.block_codec import BLOCK_CODECS, block_codec
 from b12x.moe._shared.kernels.activations import (
+    CLAMPED_RELU2,
     is_gated_moe_activation,
     moe_activation_w1_rows,
     normalize_relu2_clamp_scale_for_activation,
@@ -996,7 +997,7 @@ def _packed_m32_eligible(query, config) -> bool:
         or config.dynamic_tile_m != 32
         or config.dynamic_route_mode != "grouped"
         or _compact_n64_w4a8_query(query)
-        or query.activation not in {"silu", "situ"}
+        or query.activation not in {"silu", "situ", CLAMPED_RELU2}
         or query.hidden_size % 256 != 0
         or query.intermediate_size % 128 != 0
         or query.controls.get("dynamic_work_source") == "ready_queue"
@@ -1022,7 +1023,7 @@ def _split_phase_pdl_eligible(query, config, device=None) -> bool:
         or config.route_planner != "triton"
         or config.dynamic_route_mode != "grouped"
         or not query.prequantized_input
-        or query.activation not in {"silu", "situ"}
+        or query.activation not in {"silu", "situ", CLAMPED_RELU2}
         or query.hidden_size % 256 != 0
         or query.intermediate_size % 64 != 0
         or query.controls.get("dynamic_work_source") == "ready_queue"
@@ -1094,7 +1095,7 @@ def _repacked_w4a8_decode_query(query):
         query.quant_mode == "w4a8_mx"
         and query.source_format == "fp4_e8m0_k32"
         and query.intermediate_size % 128 == 0
-        and query.activation in {"silu", SITU}
+        and query.activation in {"silu", SITU, CLAMPED_RELU2}
         and 0 < query.routed_rows <= _W4A8_DECODE_MAX_ROUTED_ROWS
         and not query.deterministic_output
         and query.controls.get("dynamic_work_source") != "ready_queue"
@@ -1600,7 +1601,7 @@ def validate_moe_decode_config(
             and config.dynamic_tile_m
             in ({16, 64, 128} if _compact_n64_w4a8_query(query) else {32, 64, 128})
             and not query.deterministic_output
-            and query.activation in {"silu", "situ"}
+            and query.activation in {"silu", "situ", CLAMPED_RELU2}
             and 0 < query.routed_rows <= 131072
             and query.controls.get("dynamic_work_source", "materialized_queue")
             in {"materialized_queue", "persistent_grid"}
@@ -2050,7 +2051,7 @@ def _sm121_w4a8_mx_default_config(
         or query.quant_mode != "w4a8_mx"
         or query.source_format != "fp4_e8m0_k32"
         or query.csf_inline_scales
-        or query.activation not in {"silu", "situ"}
+        or query.activation not in {"silu", "situ", CLAMPED_RELU2}
         or query.io_dtype != "bfloat16"
         or query.output_layout != "token"
         or query.apply_router_weight_on_input
@@ -2621,7 +2622,7 @@ def _tuning_parameters(query, device):
             and default_cfg.dynamic_route_mode == "grouped"
             and default_cfg.route_planner == "triton"
             and not query.deterministic_output
-            and query.activation in {"silu", "situ"}
+            and query.activation in {"silu", "situ", CLAMPED_RELU2}
             and 0 < query.routed_rows <= 131072
             and query.controls.get("dynamic_work_source", "materialized_queue")
             in {"materialized_queue", "persistent_grid"}
@@ -2686,7 +2687,7 @@ def _tuning_parameters(query, device):
         compact_w4a8
         and query.prequantized_input
         and not query.deterministic_output
-        and query.activation in {"silu", "situ"}
+        and query.activation in {"silu", "situ", CLAMPED_RELU2}
         and 0 < query.routed_rows <= 131072
         and query.controls.get("dynamic_work_source", "materialized_queue")
         in {"materialized_queue", "persistent_grid"}
