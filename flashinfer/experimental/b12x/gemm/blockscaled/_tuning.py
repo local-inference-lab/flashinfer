@@ -1942,6 +1942,48 @@ def _tuning_parameters(query, device):
             ):
                 return False
             if (
+                _is_sm121_device(device)
+                and not large_k_no_tc_gemv
+                and query.activation_mode != "quantized"
+                and (
+                    (
+                        1024 <= query.out_features < 16384
+                        and (
+                            (query.num_tokens <= 16 and query.in_features >= 1280)
+                            or (
+                                query.num_tokens <= 24
+                                and query.out_features >= 4096
+                                and query.in_features >= 1280
+                            )
+                            or (
+                                query.num_tokens <= 32
+                                and query.out_features >= 4096
+                                and query.in_features >= 2048
+                            )
+                        )
+                    )
+                    or (
+                        16384 <= query.out_features <= 32768
+                        and query.num_tokens <= 8
+                        and 1024 <= query.in_features <= 2048
+                    )
+                )
+            ):
+                # On SM121 (48 SMs, 24 MiB L2), MXFP8MultiRowTCGemv uses
+                # evict-first streaming loads and outperforms TMA DenseGemm on
+                # cold-L2 multi-layer decode up to M=16 (M=32 for wide N>=4096,
+                # K>=2048), while quantized DenseGemm remains reachable on
+                # narrow-N / wide-WO M=32..48 shapes and at audit effort.
+                if parameters["mode"] == "a16" and parameters["a16_backend"] == "auto":
+                    return False
+                if parameters["mode"] == "quantized":
+                    return False
+                if (
+                    parameters["mode"] == "a16"
+                    and parameters["a16_backend"] == "tc_gemv"
+                ):
+                    return True
+            if (
                 query.num_tokens > 28
                 or query.activation_mode == "quantized"
                 or (
@@ -1995,6 +2037,29 @@ def _tuning_parameters(query, device):
                 )
             return False
         if nvfp4_tc_gemv:
+            if (
+                _is_sm121_device(device)
+                and query.recipe == "nvfp4"
+                and query.activation_mode != "quantized"
+                and _automatic_a16(query, device)
+                and 1024 <= query.out_features < 24576
+                and query.padded_in_features >= 1024
+            ):
+                if (
+                    parameters["mode"] != "a16"
+                    or parameters["a16_backend"] != "tc_gemv"
+                ):
+                    return False
+                if (
+                    parameters["mma_warps"] == 8
+                    and parameters["tile_n"] in (16, 32)
+                    and query.padded_in_features % (256 * parameters["split_k"] * 4)
+                    == 0
+                    and query.padded_in_features % (256 * parameters["split_k"] * 8)
+                    != 0
+                ):
+                    return False
+                return True
             if query.num_tokens > 32:
                 return True
             return parameters["mode"] != "a16" or parameters["a16_backend"] == "tc_gemv"
@@ -2069,6 +2134,13 @@ def _tuning_parameters(query, device):
         mxfp4_modes = ()
 
     def compact_tc_gemv_dsmem(parameters):
+        if (
+            sm121_mxfp8_dsmem_race
+            and query.num_tokens <= 16
+            and 4096 <= query.out_features < 8192
+            and tc_active_k == 2048
+        ):
+            return parameters["tc_gemv_dsmem"] in (None, True)
         return parameters["tc_gemv_dsmem"] is not True
 
     sm121_mxfp8_dsmem_race = (
@@ -2346,7 +2418,7 @@ TUNING = TuningContract(
     validate_query=_validate_query,
     validate_config=_validate_config,
     default_config=_default_config,
-    candidate_contract_version=83,
+    candidate_contract_version=84,
     knobs=(
         Knob(
             name="mode", values=("a16", "quantized"), binding=ParameterBinding.COMPILE

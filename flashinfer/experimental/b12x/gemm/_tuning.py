@@ -590,7 +590,7 @@ def _use_sm121_prefill_128x256_default(query: DenseGemmQuery, device) -> bool:
         or query.expected_m is None
         or query.max_rows < 2048
         or query.expected_m < 2048
-        or query.out_features < 1280
+        or query.out_features < 1024
         or query.out_features % 8 != 0
         or query.in_features < 1536
         or query.in_features % 128 != 0
@@ -605,6 +605,8 @@ def _use_sm121_prefill_128x256_default(query: DenseGemmQuery, device) -> bool:
         return False
     sm_count = int(raw_sm_count)
     n_tiles_128 = (query.out_features + 127) // 128
+    if query.expected_m == 2048 and query.in_features >= 8192 and n_tiles_128 % 8 == 0:
+        return False
     if (
         query.expected_m >= 3072
         and n_tiles_128 % 8 == 0
@@ -940,6 +942,35 @@ def default_config(query, device):
             preserve_raster=query.expected_m >= 3072,
             prefill_variant=("v15_241_dp" if query.entry_point == "gemm.mm" else None),
         )
+    if (
+        _is_sm121_device(device)
+        and query.recipe == "mxfp8"
+        and query.batch == 1
+        and query.output_dtype == "bfloat16"
+        and not query.sfb_k_replicated
+        and not query.strided_a
+        and not query.overrides
+        and query.expected_m is not None
+        and query.max_rows >= 2048
+        and query.expected_m >= 2048
+        and query.out_features >= 16384
+        and query.in_features == 1280
+    ):
+        return DenseGemmConfig(
+            backend="cutedsl",
+            tile_m=128,
+            tile_n=128,
+            tile_k=64,
+            load_path="tma",
+            swap_ab=False,
+            split_k_slices=1,
+            large_m_unroll=True,
+            target_occupancy=None,
+            programmatic_serialization=False,
+            evict_first=False,
+            preserve_raster=True,
+            prefill_variant=None,
+        )
     from ._preparation import _default_lowering
 
     p = _default_lowering(query, device)
@@ -1230,7 +1261,7 @@ def _parameters(query, device):
             return True
         if (
             query.max_rows < 1536
-            or query.out_features < 1280
+            or query.out_features < 1024
             or query.in_features < 1536
             or p["large_m_unroll"] is not True
         ):
@@ -1333,7 +1364,7 @@ TUNING = TuningContract(
     default_config=default_config,
     validate_query=_validate_query,
     validate_config=validate_config,
-    candidate_contract_version=52,
+    candidate_contract_version=53,
     knobs=(
         Knob(name="backend", values=("cutedsl",), binding=ParameterBinding.COMPILE),
         Knob(name="tile_m", values=(16, 32, 64, 128), binding=ParameterBinding.COMPILE),

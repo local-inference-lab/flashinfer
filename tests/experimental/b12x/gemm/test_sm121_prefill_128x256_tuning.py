@@ -93,13 +93,14 @@ def _prefill_256_cfg(
 
 
 def test_dense_candidate_contract_version_bumped() -> None:
-    assert DENSE_TUNING.candidate_contract_version == 52
+    assert DENSE_TUNING.candidate_contract_version == 53
 
 
 @pytest.mark.parametrize(
     ("m", "n", "k", "want_raster"),
     [
         # 2048 <= expected_m < 3072: unswizzled M-fast raster (preserve_raster=False).
+        (2048, 1024, 4096, False),
         (2048, 1280, 4096, False),
         (2048, 1536, 2048, False),
         (2048, 2048, 2048, False),
@@ -110,7 +111,6 @@ def test_dense_candidate_contract_version_bumped() -> None:
         (2048, 8256, 2560, False),
         (2048, 12288, 4096, False),
         (2048, 12352, 2048, False),
-        (2048, 4096, 20480, False),
         (2560, 4096, 4096, False),
         (2560, 8256, 2560, False),
         (2049, 8256, 2560, False),
@@ -120,6 +120,7 @@ def test_dense_candidate_contract_version_bumped() -> None:
         (3072, 8256, 2560, True),
         (3072, 12352, 2048, True),
         (3073, 4096, 4096, True),
+        (4096, 1024, 4096, True),
         (4096, 1280, 4096, True),
         (4096, 1536, 4096, True),
         (4096, 1664, 4096, True),
@@ -174,9 +175,12 @@ def test_sm121_default_selects_prefill_128x256_in_qualified_region(
         # expected_m=None preserves M-independent frozen-resolution reuse.
         (4096, None, 4096, 4096, {}),
         (8192, None, 8256, 2560, {}),
-        # Below N=1280 lower bound.
-        (2048, 2048, 1024, 4096, {}),
-        (4096, 4096, 1024, 4096, {}),
+        # Below N=1024 lower bound.
+        (2048, 2048, 768, 4096, {}),
+        (4096, 4096, 768, 4096, {}),
+        # M=2048, K>=8192, n_tiles_128 % 8 == 0 stays on 128x128.
+        (2048, 2048, 4096, 8192, {}),
+        (2048, 2048, 4096, 20480, {}),
         # Below K=1536 or non-128-aligned K.
         (2048, 2048, 4096, 1024, {}),
         (4096, 4096, 8192, 1024, {}),
@@ -259,18 +263,30 @@ def test_sm121_candidate_reachability_zero_pruning_and_compile_efficiency() -> N
     assert all(c.large_m_unroll is True for c in c256)
     assert len(c256) == 6
 
-    # Non-winning SM121 shapes (M<1536, N<1280, K<1536): zero extra candidates at default effort,
+    # Non-winning SM121 shapes (M<1536, N<1024, K<1536): zero extra candidates at default effort,
     # still reachable at audit effort.
     for m, n, k in (
         (512, 4096, 4096),
         (1024, 8192, 4096),
-        (4096, 1024, 4096),
+        (4096, 768, 4096),
         (4096, 4096, 1024),
     ):
         q_def = _query(m, n, k, expected_m=m, autotune_effort="default")
         assert all(c.tile_n != 256 for _, c in DENSE_TUNING.choices(q_def, GB10))
         q_aud = replace(q_def, autotune_effort="audit")
         assert any(c.tile_n == 256 for _, c in DENSE_TUNING.choices(q_aud, GB10))
+
+    # Wide K=1280 prefill (N >= 16384, M >= 2048) selects 128x128 TMA with preserve_raster=True.
+    for m, n in ((2048, 16384), (4096, 24576)):
+        q_k1280 = _query(m, n, 1280, expected_m=m, autotune_effort="default")
+        cfg_k1280 = DENSE_TUNING.default_config(q_k1280, GB10)
+        assert (cfg_k1280.tile_m, cfg_k1280.tile_n, cfg_k1280.tile_k) == (128, 128, 64)
+        assert cfg_k1280.load_path == "tma"
+        assert cfg_k1280.large_m_unroll is True
+        assert cfg_k1280.preserve_raster is True
+        assert cfg_k1280.prefill_variant is None
+        DENSE_TUNING.validate_config(q_k1280, cfg_k1280, GB10)
+        assert cfg_k1280 in {c for _, c in DENSE_TUNING.choices(q_k1280, GB10)}
 
 
 def test_sm121_matrix_parameter_space_validation_and_off_singletons() -> None:
