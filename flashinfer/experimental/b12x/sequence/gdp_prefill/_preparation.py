@@ -96,7 +96,14 @@ def _caps_from_query(query: GdpPrefillQuery, ordinal: int) -> Caps:
     )
 
 
-@program_cache(scope="preparation")
+def _gdp_prefill_pdl_context_key(query_payload, config_payload, ordinal: int) -> bool:
+    del query_payload, config_payload
+    from ._cute_kernels import _pdl_enabled
+
+    return _pdl_enabled(ordinal)
+
+
+@program_cache(scope="preparation", context_key=_gdp_prefill_pdl_context_key)
 def compile_prefill(query_payload, config_payload, ordinal: int):
     from ._cute_kernels import compile_prefill_kernels
 
