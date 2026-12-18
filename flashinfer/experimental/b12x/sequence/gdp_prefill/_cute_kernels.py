@@ -30,15 +30,18 @@ from cutlass.cutlass_dsl import T, dsl_user_op
 from b12x._lib.compile_plan import attach_programs
 from b12x._lib.compiler import KernelCompileSpec
 from b12x._lib.compiler import compile as b12x_compile
-from b12x._lib.intrinsics.atomics import ld_shared_f32
+from b12x._lib.intrinsics.atomics import ld_shared_f32, ld_shared_v4_f32
 from b12x._lib.intrinsics.memory import (
     cp_async_bulk_g2s_mbar,
     ld_shared_v4_u32,
     ldmatrix_m8n8x4_b16,
     ldmatrix_m8n8x4_trans_b16,
     shared_ptr_to_u32,
+    st_global_u32,
     st_global_v2_f32,
+    st_global_v2_u32,
     st_global_v4_u32,
+    st_shared_v4_u32,
 )
 from b12x._lib.intrinsics.mma import bf16_mma_m16n8k16_f32
 from b12x._lib.intrinsics.packed import pack_f32x2_to_bfloat2
@@ -46,6 +49,7 @@ from b12x._lib.intrinsics.reduction import warp_reduce
 from b12x._lib.program_cache import register_program_cache
 from b12x._lib.runtime_control import raise_if_kernel_resolution_frozen
 from b12x._lib.utils.device import current_cuda_stream
+from b12x._lib.utils.pdl import sm120_consumer_pdl_enabled
 from b12x._lib.utils.pointers import make_ptr
 
 from ._tuning import CHUNK_TOKENS, KEY_HEAD_DIM, RecordLayout, VALUE_HEAD_DIM
@@ -63,6 +67,18 @@ register_program_cache(_RECURRENCE_CACHE)
 
 def _add(left: Float32, right: Float32) -> Float32:
     return left + right
+
+
+def _pdl_enabled(ordinal: int) -> bool:
+    return sm120_consumer_pdl_enabled(
+        ordinal, env_var="B12X_GDP_PREFILL_PDL", default=False
+    )
+
+
+def _swiz16(row: Int32, col: Int32) -> Int32:
+    """Bank-conflict-free bijection for 16x16 FP32 shared tiles."""
+    mask = ((row >> Int32(1)) & Int32(1)) | (((row >> Int32(2)) & Int32(1)) << Int32(3))
+    return row * Int32(16) + (col ^ mask)
 
 
 @dsl_user_op
@@ -267,11 +283,13 @@ class _PrologueKernel:
         tiles_capacity: int,
         window_tiles: int,
         max_windows: int,
+        use_pdl: bool = False,
     ) -> None:
         self.max_seqs = int(max_seqs)
         self.tiles_capacity = int(tiles_capacity)
         self.window_tiles = int(window_tiles)
         self.max_windows = int(max_windows)
+        self.use_pdl = bool(use_pdl)
         self.band_entries = self.tiles_capacity + 2
         self.band_block = (
             self.band_entries + _PROLOGUE_THREADS - 1
@@ -291,6 +309,9 @@ class _PrologueKernel:
         seq_capacity: Int32,
         stream: cuda.CUstream,
     ):
+        # Prologue is the entry stage of GDP prefill and signals dependents for
+        # _PrepareKernel; keep use_pdl=False on its launch so it never overlaps
+        # with upstream kernels outside this operator.
         self.kernel(
             cu_seqlens,
             num_seqs,
@@ -301,7 +322,12 @@ class _PrologueKernel:
             pos_local,
             window_table,
             seq_capacity,
-        ).launch(grid=(1, 1, 1), block=(_PROLOGUE_THREADS, 1, 1), stream=stream)
+        ).launch(
+            grid=(1, 1, 1),
+            block=(_PROLOGUE_THREADS, 1, 1),
+            use_pdl=False,
+            stream=stream,
+        )
 
     @cute.jit
     def _exclusive_scan(
@@ -432,6 +458,9 @@ class _PrologueKernel:
             seq += Int32(_PROLOGUE_THREADS)
         cute.arch.sync_threads()
 
+        if cutlass.const_expr(self.use_pdl):
+            cute.arch.griddepcontrol_launch_dependents()
+
         window = thread
         while window < Int32(self.max_windows):
             window_begin = window * Int32(self.window_tiles)
@@ -479,6 +508,7 @@ class _PrepareKernel:
         window_tiles: int,
         qk_l2norm: bool,
         fused_gate: bool,
+        use_pdl: bool = False,
     ) -> None:
         self.heads = int(heads)
         self.num_householder = int(num_householder)
@@ -491,6 +521,7 @@ class _PrepareKernel:
             )
         self.qk_l2norm = bool(qk_l2norm)
         self.fused_gate = bool(fused_gate)
+        self.use_pdl = bool(use_pdl)
         # Compile-time list of (is_mqk, blk_i, blk_j) tensor-core 16x16x128 blocks.
         tasks: list[tuple[bool, int, int]] = []
         for bi in range(self.num_householder):
@@ -549,6 +580,7 @@ class _PrepareKernel:
         ).launch(
             grid=(self.heads, self.window_tiles, 1),
             block=(_PREPARE_THREADS, 1, 1),
+            use_pdl=self.use_pdl,
             stream=stream,
         )
 
@@ -585,6 +617,9 @@ class _PrepareKernel:
         warp = tid // Int32(32)
         lane = tid % Int32(32)
 
+        if cutlass.const_expr(self.use_pdl):
+            cute.arch.griddepcontrol_wait()
+
         seq = Int32(-1)
         local = Int32(0)
         if tile < Int32(self.tiles_capacity):
@@ -607,14 +642,9 @@ class _PrepareKernel:
                 layout=cute.make_layout((tri_blocks * 256,), stride=(1,)),
                 byte_alignment=128,
             )
-            s_A = allocator.allocate_tensor(
+            s_decay = allocator.allocate_tensor(
                 element_type=Float32,
-                layout=cute.make_layout((tri_blocks * 256,), stride=(1,)),
-                byte_alignment=128,
-            )
-            s_W = allocator.allocate_tensor(
-                element_type=Float32,
-                layout=cute.make_layout((max(1, H - 1) * 256,), stride=(1,)),
+                layout=cute.make_layout((CHUNK_TOKENS * CHUNK_TOKENS,), stride=(1,)),
                 byte_alignment=128,
             )
             s_g = allocator.allocate_tensor(
@@ -802,82 +832,107 @@ class _PrepareKernel:
                 if tid == Int32(CHUNK_TOKENS - 1):
                     ws_f32[rec_f32 + Int64(self.rec.lambda_c // 4)] = lam_v
 
-            # L2-normalize Q and K in place inside s_raw (8 lanes per row, 16 elems/lane).
+            # Precompute the 16x16 lower-triangular direct-sum FP32 decay table
+            # once per CTA across all 128 threads (at most 1 exp per thread).
+            decay_r0 = tid >> Int32(4)
+            decay_c0 = tid & Int32(15)
+            if decay_c0 == decay_r0:
+                s_decay[_swiz16(decay_r0, decay_r0)] = Float32(1.0)
+                diag_hi = Int32(15) - decay_r0
+                s_decay[_swiz16(diag_hi, diag_hi)] = Float32(1.0)
+            else:
+                decay_ti = decay_r0
+                decay_tj = decay_c0
+                if decay_c0 > decay_r0:
+                    decay_ti = Int32(15) - decay_r0
+                    decay_tj = Int32(15) - decay_c0
+                log_iv = Float32(0.0)
+                for tau in cutlass.range_constexpr(CHUNK_TOKENS):
+                    if (Int32(tau) > decay_tj) & (Int32(tau) <= decay_ti):
+                        log_iv += Float32(s_g[Int32(tau)])
+                s_decay[_swiz16(decay_ti, decay_tj)] = cute.math.exp(
+                    log_iv, fastmath=False
+                )
+
+            # Vectorized L2-norm of Q and K inside s_raw (8 lanes/row, 2 x 16B chunks/lane)
+            # fused with 128-bit workspace writeback of Q_HAT and K_HAT.
             sum_row = tid >> Int32(3)
             sum_part = tid & Int32(7)
+            swiz_col0 = sum_part ^ (sum_row & Int32(7))
+            row_chunk_base = sum_row * Int32(16) + swiz_col0
+            ws_qhat_base = rec_bf16 + Int64(self.rec.q_hat // 2)
 
-            # Q normalization + scale
-            q_sq = Float32(0.0)
-            for item in cutlass.range_constexpr(KEY_HEAD_DIM // 8):
-                elem = (
-                    sum_row * Int32(KEY_HEAD_DIM)
-                    + (Int32(item) ^ (sum_row & Int32(7))) * Int32(8)
-                    + sum_part
+            for norm_blk in cutlass.range_constexpr(1 + H):
+                chunk0 = Int32(norm_blk * 256) + row_chunk_base
+                off0_bytes = chunk0 * Int32(16)
+                off1_bytes = off0_bytes + Int32(128)
+                v0, v1, v2, v3 = ld_shared_v4_u32(raw_addr + off0_bytes)
+                w0, w1, w2, w3 = ld_shared_v4_u32(raw_addr + off1_bytes)
+                x0, x1 = _bf16x2_to_f32x2(v0)
+                x2, x3 = _bf16x2_to_f32x2(v1)
+                x4, x5 = _bf16x2_to_f32x2(v2)
+                x6, x7 = _bf16x2_to_f32x2(v3)
+                y0, y1 = _bf16x2_to_f32x2(w0)
+                y2, y3 = _bf16x2_to_f32x2(w1)
+                y4, y5 = _bf16x2_to_f32x2(w2)
+                y6, y7 = _bf16x2_to_f32x2(w3)
+                sq = (
+                    x0 * x0
+                    + x1 * x1
+                    + x2 * x2
+                    + x3 * x3
+                    + x4 * x4
+                    + x5 * x5
+                    + x6 * x6
+                    + x7 * x7
+                    + y0 * y0
+                    + y1 * y1
+                    + y2 * y2
+                    + y3 * y3
+                    + y4 * y4
+                    + y5 * y5
+                    + y6 * y6
+                    + y7 * y7
                 )
-                qv = Float32(s_raw[elem])
-                q_sq += qv * qv
-            q_sq = warp_reduce(q_sq, _add, 8)
-            q_factor = scale
-            if cutlass.const_expr(self.qk_l2norm):
-                q_factor = cute.math.rsqrt(q_sq + eps, fastmath=False) * scale
-            if sum_row >= rows:
-                q_factor = Float32(0.0)
-            for item in cutlass.range_constexpr(KEY_HEAD_DIM // 8):
-                elem = (
-                    sum_row * Int32(KEY_HEAD_DIM)
-                    + (Int32(item) ^ (sum_row & Int32(7))) * Int32(8)
-                    + sum_part
+                sq = warp_reduce(sq, _add, 8)
+                if cutlass.const_expr(norm_blk == 0):
+                    factor = scale
+                    if cutlass.const_expr(self.qk_l2norm):
+                        factor = cute.math.rsqrt(sq + eps, fastmath=False) * scale
+                    if sum_row >= rows:
+                        factor = Float32(0.0)
+                else:
+                    factor = Float32(1.0)
+                    if cutlass.const_expr(self.qk_l2norm):
+                        factor = cute.math.rsqrt(sq + eps, fastmath=False)
+                    sub = Int32((norm_blk - 1) * CHUNK_TOKENS) + sum_row
+                    if sub // Int32(H) >= rows:
+                        factor = Float32(0.0)
+                p0 = pack_f32x2_to_bfloat2(x0 * factor, x1 * factor)
+                p1 = pack_f32x2_to_bfloat2(x2 * factor, x3 * factor)
+                p2 = pack_f32x2_to_bfloat2(x4 * factor, x5 * factor)
+                p3 = pack_f32x2_to_bfloat2(x6 * factor, x7 * factor)
+                q0 = pack_f32x2_to_bfloat2(y0 * factor, y1 * factor)
+                q1 = pack_f32x2_to_bfloat2(y2 * factor, y3 * factor)
+                q2 = pack_f32x2_to_bfloat2(y4 * factor, y5 * factor)
+                q3 = pack_f32x2_to_bfloat2(y6 * factor, y7 * factor)
+                st_shared_v4_u32(raw_addr + off0_bytes, p0, p1, p2, p3)
+                st_shared_v4_u32(raw_addr + off1_bytes, q0, q1, q2, q3)
+                elem0 = (chunk0 * Int32(8)).to(Int64)
+                st_global_v4_u32(
+                    _pointer_address(ws_bf16, ws_qhat_base + elem0), p0, p1, p2, p3
                 )
-                s_raw[elem] = BFloat16(Float32(s_raw[elem]) * q_factor)
-
-            # K normalization for each 16-substep block
-            for blk in cutlass.range_constexpr(H):
-                k_sq = Float32(0.0)
-                blk_base = Int32((1 + blk) * tile_elems)
-                for item in cutlass.range_constexpr(KEY_HEAD_DIM // 8):
-                    elem = (
-                        blk_base
-                        + sum_row * Int32(KEY_HEAD_DIM)
-                        + (Int32(item) ^ (sum_row & Int32(7))) * Int32(8)
-                        + sum_part
-                    )
-                    kv = Float32(s_raw[elem])
-                    k_sq += kv * kv
-                k_sq = warp_reduce(k_sq, _add, 8)
-                k_factor = Float32(1.0)
-                if cutlass.const_expr(self.qk_l2norm):
-                    k_factor = cute.math.rsqrt(k_sq + eps, fastmath=False)
-                sub = Int32(blk * CHUNK_TOKENS) + sum_row
-                if sub // Int32(H) >= rows:
-                    k_factor = Float32(0.0)
-                for item in cutlass.range_constexpr(KEY_HEAD_DIM // 8):
-                    elem = (
-                        blk_base
-                        + sum_row * Int32(KEY_HEAD_DIM)
-                        + (Int32(item) ^ (sum_row & Int32(7))) * Int32(8)
-                        + sum_part
-                    )
-                    s_raw[elem] = BFloat16(Float32(s_raw[elem]) * k_factor)
+                st_global_v4_u32(
+                    _pointer_address(ws_bf16, ws_qhat_base + elem0 + Int64(64)),
+                    q0,
+                    q1,
+                    q2,
+                    q3,
+                )
 
             cute.arch.sync_threads()
 
-            # Write normalized swizzled Q_HAT and K_HAT to workspace with 128-bit stores,
-            # plus expanded sub-step decay arrays LAM_SUB and LAM_R_SUB.
-            for entry in cutlass.range_constexpr(2 * (1 + H)):
-                chunk = tid + Int32(entry * _PREPARE_THREADS)
-                byte_off = chunk * Int32(16)
-                elem_off = (chunk * Int32(8)).to(Int64)
-                c0, c1, c2, c3 = ld_shared_v4_u32(raw_addr + byte_off)
-                st_global_v4_u32(
-                    _pointer_address(
-                        ws_bf16, rec_bf16 + Int64(self.rec.q_hat // 2) + elem_off
-                    ),
-                    c0,
-                    c1,
-                    c2,
-                    c3,
-                )
-
+            # Write expanded sub-step decay arrays LAM_SUB and LAM_R_SUB.
             if tid < Int32(M):
                 tok_rel = tid // Int32(H)
                 ws_f32[rec_f32 + Int64(self.rec.lam_sub // 4) + tid.to(Int64)] = s_lam[
@@ -948,49 +1003,64 @@ class _PrepareKernel:
                                 b3,
                             )
                         )
-                    for half in cutlass.range_constexpr(2):
-                        for item in cutlass.range_constexpr(4):
-                            r_i = gid + Int32((item >> 1) * 8)
-                            c_j = Int32(half * 8) + lid * Int32(2) + Int32(item & 1)
-                            idx256 = r_i * Int32(16) + c_j
-                            j_sub = Int32(blk_j * 16) + c_j
-                            t_j = j_sub // Int32(H)
-                            val = prod[half, item]
-                            if cutlass.const_expr(is_mqk):
-                                t_i = r_i
-                                mqk_val = Float32(0.0)
-                                if t_j <= t_i:
-                                    log_iv = Float32(0.0)
-                                    for tau in cutlass.range_constexpr(CHUNK_TOKENS):
-                                        if (Int32(tau) > t_j) & (Int32(tau) <= t_i):
-                                            log_iv += Float32(s_g[Int32(tau)])
-                                    mqk_val = val * cute.math.exp(
-                                        log_iv, fastmath=False
+                    if cutlass.const_expr(is_mqk):
+                        for half in cutlass.range_constexpr(2):
+                            c_j0 = Int32(half * 8) + lid * Int32(2)
+                            c_j1 = c_j0 + Int32(1)
+                            t_j0 = (Int32(blk_j * 16) + c_j0) // Int32(H)
+                            t_j1 = (Int32(blk_j * 16) + c_j1) // Int32(H)
+                            for row_half in cutlass.range_constexpr(2):
+                                r_i = gid + Int32(row_half * 8)
+                                mqk0 = Float32(0.0)
+                                if t_j0 <= r_i:
+                                    mqk0 = prod[half, row_half * 2] * Float32(
+                                        s_decay[_swiz16(r_i, t_j0)]
                                     )
-                                ws_bf16[
-                                    rec_bf16
-                                    + Int64(self.rec.mqk // 2 + blk_j * 256)
-                                    + idx256.to(Int64)
-                                ] = BFloat16(mqk_val)
-                            else:
+                                mqk1 = Float32(0.0)
+                                if t_j1 <= r_i:
+                                    mqk1 = prod[half, row_half * 2 + 1] * Float32(
+                                        s_decay[_swiz16(r_i, t_j1)]
+                                    )
+                                st_global_u32(
+                                    _pointer_address(
+                                        ws_bf16,
+                                        rec_bf16
+                                        + Int64(self.rec.mqk // 2 + blk_j * 256)
+                                        + (r_i * Int32(16) + c_j0).to(Int64),
+                                    ),
+                                    pack_f32x2_to_bfloat2(mqk0, mqk1),
+                                )
+                    else:
+                        l_blk_off = Int32(_tri_block_id(blk_i, blk_j) * 256)
+                        for half in cutlass.range_constexpr(2):
+                            for item in cutlass.range_constexpr(4):
+                                r_i = gid + Int32((item >> 1) * 8)
+                                c_j = Int32(half * 8) + lid * Int32(2) + Int32(item & 1)
+                                j_sub = Int32(blk_j * 16) + c_j
                                 i_sub = Int32(blk_i * 16) + r_i
-                                t_i = i_sub // Int32(H)
                                 l_val = Float32(0.0)
                                 if j_sub < i_sub:
-                                    log_iv = Float32(0.0)
-                                    for tau in cutlass.range_constexpr(CHUNK_TOKENS):
-                                        if (Int32(tau) > t_j) & (Int32(tau) <= t_i):
-                                            log_iv += Float32(s_g[Int32(tau)])
+                                    t_j = j_sub // Int32(H)
+                                    t_i = i_sub // Int32(H)
                                     l_val = (
                                         Float32(s_beta[i_sub])
-                                        * val
-                                        * cute.math.exp(log_iv, fastmath=False)
+                                        * prod[half, item]
+                                        * Float32(s_decay[_swiz16(t_i, t_j)])
                                     )
-                                s_L[
-                                    Int32(_tri_block_id(blk_i, blk_j) * 256) + idx256
-                                ] = l_val
+                                s_L[l_blk_off + _swiz16(r_i, c_j)] = l_val
 
             cute.arch.sync_threads()
+
+            # Reuse s_raw storage (dead after Gram products) for FP32 inverse A and scratch W.
+            s_raw_f32_ptr = cute.recast_ptr(s_raw.iterator, dtype=Float32)
+            s_A = cute.make_tensor(
+                s_raw_f32_ptr,
+                cute.make_layout((tri_blocks * 256,), stride=(1,)),
+            )
+            s_W = cute.make_tensor(
+                s_raw_f32_ptr + Int32(tri_blocks * 256),
+                cute.make_layout((max(1, H - 1) * 256,), stride=(1,)),
+            )
 
             # Exact FP32 block-16 triangular inverse A = (I + L)^{-1}.
             # Step 1: invert all H diagonal 16x16 blocks in parallel across warps 0..H-1.
@@ -1006,7 +1076,7 @@ class _PrepareKernel:
                             acc_v = Float32(0.0)
                             for m in cutlass.range_constexpr(r):
                                 acc_v -= (
-                                    Float32(s_L[diag_off + Int32(r * 16 + m)])
+                                    Float32(s_L[diag_off + _swiz16(Int32(r), Int32(m))])
                                     * a_col[m]
                                 )
                             val = acc_v
@@ -1016,43 +1086,89 @@ class _PrepareKernel:
             cute.arch.sync_threads()
 
             # Step 2: off-diagonal blocks A[b, c] = -A[b, b] @ (sum_{m=c}^{b-1} L[b, m] @ A[m, c]).
+            # Fuse rows (row0, row0 + 8) per thread to reuse each column load of s_A and s_W.
+            inv_row0 = tid >> Int32(4)
+            inv_row1 = inv_row0 + Int32(8)
+            inv_col = tid & Int32(15)
+            idx_lo = inv_row0 * Int32(16) + inv_col
+            idx_hi = inv_row1 * Int32(16) + inv_col
             for b_idx in cutlass.range_constexpr(1, H):
                 for c_idx in cutlass.range_constexpr(b_idx):
-                    for entry in cutlass.range_constexpr(2):
-                        idx256 = tid + Int32(entry * _PREPARE_THREADS)
-                        row = idx256 // Int32(16)
-                        col = idx256 % Int32(16)
-                        acc_w = Float32(0.0)
-                        for m_idx in cutlass.range_constexpr(c_idx, b_idx):
-                            l_base = Int32(_tri_block_id(b_idx, m_idx) * 256)
-                            a_base_off = Int32(_tri_block_id(m_idx, c_idx) * 256)
-                            for k_inner in cutlass.range_constexpr(16):
-                                acc_w += Float32(
-                                    s_L[l_base + row * Int32(16) + Int32(k_inner)]
-                                ) * Float32(s_A[a_base_off + Int32(k_inner * 16) + col])
-                        s_W[Int32(c_idx * 256) + idx256] = acc_w
+                    acc_w0 = Float32(0.0)
+                    acc_w1 = Float32(0.0)
+                    for m_idx in cutlass.range_constexpr(c_idx, b_idx):
+                        l_base = Int32(_tri_block_id(b_idx, m_idx) * 256)
+                        a_base_off = Int32(_tri_block_id(m_idx, c_idx) * 256)
+                        for k_inner in cutlass.range_constexpr(16):
+                            a_val = Float32(
+                                s_A[a_base_off + Int32(k_inner * 16) + inv_col]
+                            )
+                            acc_w0 += (
+                                Float32(s_L[l_base + _swiz16(inv_row0, Int32(k_inner))])
+                                * a_val
+                            )
+                            acc_w1 += (
+                                Float32(s_L[l_base + _swiz16(inv_row1, Int32(k_inner))])
+                                * a_val
+                            )
+                    s_W[Int32(c_idx * 256) + idx_lo] = acc_w0
+                    s_W[Int32(c_idx * 256) + idx_hi] = acc_w1
                 cute.arch.sync_threads()
                 diag_base = Int32(_tri_block_id(b_idx, b_idx) * 256)
                 for c_idx in cutlass.range_constexpr(b_idx):
                     dst_base = Int32(_tri_block_id(b_idx, c_idx) * 256)
-                    for entry in cutlass.range_constexpr(2):
-                        idx256 = tid + Int32(entry * _PREPARE_THREADS)
-                        row = idx256 // Int32(16)
-                        col = idx256 % Int32(16)
-                        acc_a = Float32(0.0)
-                        for k_inner in cutlass.range_constexpr(16):
-                            acc_a -= Float32(
-                                s_A[diag_base + row * Int32(16) + Int32(k_inner)]
-                            ) * Float32(s_W[Int32(c_idx * 256 + k_inner * 16) + col])
-                        s_A[dst_base + idx256] = acc_a
+                    acc_a0 = Float32(0.0)
+                    acc_a1 = Float32(0.0)
+                    for k_inner in cutlass.range_constexpr(16):
+                        w_val = Float32(
+                            s_W[Int32(c_idx * 256 + k_inner * 16) + inv_col]
+                        )
+                        acc_a0 -= (
+                            Float32(
+                                s_A[diag_base + inv_row0 * Int32(16) + Int32(k_inner)]
+                            )
+                            * w_val
+                        )
+                        acc_a1 -= (
+                            Float32(
+                                s_A[diag_base + inv_row1 * Int32(16) + Int32(k_inner)]
+                            )
+                            * w_val
+                        )
+                    s_A[dst_base + idx_lo] = acc_a0
+                    s_A[dst_base + idx_hi] = acc_a1
                 cute.arch.sync_threads()
 
-            # Store BF16 packed lower-triangular blocks of A to workspace.
-            for entry in cutlass.range_constexpr(2 * tri_blocks):
-                idx = tid + Int32(entry * _PREPARE_THREADS)
-                ws_bf16[rec_bf16 + Int64(self.rec.inv // 2) + idx.to(Int64)] = BFloat16(
-                    s_A[idx]
-                )
+            if cutlass.const_expr(self.use_pdl):
+                cute.arch.griddepcontrol_launch_dependents()
+
+            # Store BF16 packed lower-triangular blocks of A to workspace (64-bit stores).
+            total_inv_vec4 = tri_blocks * 64
+            inv_iters = (total_inv_vec4 + _PREPARE_THREADS - 1) // _PREPARE_THREADS
+            ws_inv_base = rec_bf16 + Int64(self.rec.inv // 2)
+            for entry in cutlass.range_constexpr(inv_iters):
+                vec_idx = tid + Int32(entry * _PREPARE_THREADS)
+                if cutlass.const_expr(total_inv_vec4 % _PREPARE_THREADS == 0):
+                    f0, f1, f2, f3 = ld_shared_v4_f32(raw_addr + vec_idx * Int32(16))
+                    st_global_v2_u32(
+                        _pointer_address(
+                            ws_bf16, ws_inv_base + (vec_idx * Int32(4)).to(Int64)
+                        ),
+                        pack_f32x2_to_bfloat2(f0, f1),
+                        pack_f32x2_to_bfloat2(f2, f3),
+                    )
+                else:
+                    if vec_idx < Int32(total_inv_vec4):
+                        f0, f1, f2, f3 = ld_shared_v4_f32(
+                            raw_addr + vec_idx * Int32(16)
+                        )
+                        st_global_v2_u32(
+                            _pointer_address(
+                                ws_bf16, ws_inv_base + (vec_idx * Int32(4)).to(Int64)
+                            ),
+                            pack_f32x2_to_bfloat2(f0, f1),
+                            pack_f32x2_to_bfloat2(f2, f3),
+                        )
 
 
 class _RecurrenceKernel:
@@ -1070,6 +1186,7 @@ class _RecurrenceKernel:
         stages: int,
         checkpoint_export: bool,
         null_state_index: int | None,
+        use_pdl: bool = False,
     ) -> None:
         self.heads = int(heads)
         self.num_householder = int(num_householder)
@@ -1089,6 +1206,7 @@ class _RecurrenceKernel:
         self.checkpoint_export = bool(checkpoint_export)
         self.has_null = null_state_index is not None
         self.null_state_index = 0 if null_state_index is None else int(null_state_index)
+        self.use_pdl = bool(use_pdl)
 
     @cute.jit
     def _is_null(self, slot: Int64) -> Boolean:
@@ -1307,6 +1425,7 @@ class _RecurrenceKernel:
         ).launch(
             grid=(self.heads * self.splits, self.rows, 1),
             block=(self.threads, 1, 1),
+            use_pdl=self.use_pdl,
             stream=stream,
         )
 
@@ -1351,6 +1470,11 @@ class _RecurrenceKernel:
 
         H = self.num_householder
         vd = self.v_split
+        # Pre-wait setup and _load_state reads are ordered after _PrologueKernel
+        # and the prior window's _RecurrenceKernel because _PrepareKernel
+        # unconditionally executes griddepcontrol_wait() at entry before
+        # emitting launch_dependents() or exiting, while writing only ``ws``
+        # (which this kernel does not read until after its own wait).
         live_seqs = cutlass.max(
             Int32(0), cutlass.min(num_seqs[Int32(0)].to(Int32), seq_capacity)
         )
@@ -1452,6 +1576,8 @@ class _RecurrenceKernel:
         )
 
         if is_producer:
+            if cutlass.const_expr(self.use_pdl):
+                cute.arch.griddepcontrol_wait()
             prod_phase = Int32(1)
             count = Int32(0)
             if has_tiles:
@@ -1491,17 +1617,17 @@ class _RecurrenceKernel:
             acc = cute.make_rmem_tensor((16, 4), Float32)
             shadow = cute.make_rmem_tensor((8, 4), Uint32)
             a_vp = cute.make_rmem_tensor((H, 4), Uint32)
-            u_reg = cute.make_rmem_tensor((H, 2, 4), Float32)
-            a_u = cute.make_rmem_tensor((H, 4), Uint32)
+            u_blk = cute.make_rmem_tensor((2, 4), Float32)
             parts = cute.make_rmem_tensor((2, 4), Float32)
             cons_phase = Int32(0)
             count = Int32(0)
+            final = Int64(-1)
+            checkpoint = Int64(-1)
+            cp_offset = Int32(0)
 
             if has_tiles:
                 initial = Int64(initial_indices[seq.to(Int64) * init_stride])
                 final = Int64(final_indices[seq.to(Int64) * final_stride])
-                checkpoint = Int64(-1)
-                cp_offset = Int32(0)
                 if cutlass.const_expr(self.checkpoint_export):
                     checkpoint = Int64(checkpoint_indices[seq.to(Int64) * cp_stride])
                     cp_offset = checkpoint_offsets[seq].to(Int32)
@@ -1536,8 +1662,11 @@ class _RecurrenceKernel:
                             row1,
                             tid,
                         )
-                self._refresh_shadow(acc, shadow)
 
+            if cutlass.const_expr(self.use_pdl):
+                cute.arch.griddepcontrol_wait()
+
+            if has_tiles:
                 tok_a = (matrix >> Int32(1)) * Int32(8) + matrix_row
                 v_tok = (matrix & Int32(1)) * Int32(8) + matrix_row
                 square_row = (matrix >> Int32(1)) * Int32(8) + matrix_row
@@ -1550,6 +1679,7 @@ class _RecurrenceKernel:
                     stage = count % Int32(self.stages)
                     token_base = start + local * Int32(CHUNK_TOKENS)
                     rows_live = cutlass.min(Int32(CHUNK_TOKENS), end - token_base)
+                    self._refresh_shadow(acc, shadow)
                     cute.arch.mbarrier_wait(full_bar + stage, phase=cons_phase)
 
                     stage_addr = stage_base + stage * Int32(self.stage_bytes)
@@ -1636,66 +1766,8 @@ class _RecurrenceKernel:
                         a_vp[blk, 2] = pack_f32x2_to_bfloat2(vp10, vp11)
                         a_vp[blk, 3] = pack_f32x2_to_bfloat2(vp12, vp13)
 
-                    # Phase B: U[blk_i]^T = sum_{blk_j <= blk_i} V'[blk_j]^T @ A[blk_i, blk_j]^T
-                    for blk_i in cutlass.range_constexpr(H):
-                        for half in cutlass.range_constexpr(2):
-                            for item in cutlass.range_constexpr(4):
-                                u_reg[blk_i, half, item] = Float32(0.0)
-                        for blk_j in cutlass.range_constexpr(blk_i + 1):
-                            inv_blk_addr = inv_addr + Int32(
-                                _tri_block_id(blk_i, blk_j) * 512
-                            )
-                            i0, i1, i2, i3 = ldmatrix_m8n8x4_b16(
-                                inv_blk_addr + square_addr
-                            )
-                            (
-                                u_reg[blk_i, 0, 0],
-                                u_reg[blk_i, 0, 1],
-                                u_reg[blk_i, 0, 2],
-                                u_reg[blk_i, 0, 3],
-                            ) = bf16_mma_m16n8k16_f32(
-                                u_reg[blk_i, 0, 0],
-                                u_reg[blk_i, 0, 1],
-                                u_reg[blk_i, 0, 2],
-                                u_reg[blk_i, 0, 3],
-                                a_vp[blk_j, 0],
-                                a_vp[blk_j, 1],
-                                a_vp[blk_j, 2],
-                                a_vp[blk_j, 3],
-                                i0,
-                                i1,
-                            )
-                            (
-                                u_reg[blk_i, 1, 0],
-                                u_reg[blk_i, 1, 1],
-                                u_reg[blk_i, 1, 2],
-                                u_reg[blk_i, 1, 3],
-                            ) = bf16_mma_m16n8k16_f32(
-                                u_reg[blk_i, 1, 0],
-                                u_reg[blk_i, 1, 1],
-                                u_reg[blk_i, 1, 2],
-                                u_reg[blk_i, 1, 3],
-                                a_vp[blk_j, 0],
-                                a_vp[blk_j, 1],
-                                a_vp[blk_j, 2],
-                                a_vp[blk_j, 3],
-                                i2,
-                                i3,
-                            )
-                        a_u[blk_i, 0] = pack_f32x2_to_bfloat2(
-                            u_reg[blk_i, 0, 0], u_reg[blk_i, 0, 1]
-                        )
-                        a_u[blk_i, 1] = pack_f32x2_to_bfloat2(
-                            u_reg[blk_i, 0, 2], u_reg[blk_i, 0, 3]
-                        )
-                        a_u[blk_i, 2] = pack_f32x2_to_bfloat2(
-                            u_reg[blk_i, 1, 0], u_reg[blk_i, 1, 1]
-                        )
-                        a_u[blk_i, 3] = pack_f32x2_to_bfloat2(
-                            u_reg[blk_i, 1, 2], u_reg[blk_i, 1, 3]
-                        )
-
-                    # Phase C: O^T = (S @ Q_HAT^T) * diag(lam_tok) + sum_blk U[blk]^T @ M_qk[blk]^T
+                    # Phase C1: O_base^T = (S @ Q_HAT^T) * diag(lam_tok).
+                    # Hoisted immediately after Phase A so shadow dies before Phase B/D.
                     for half in cutlass.range_constexpr(2):
                         for item in cutlass.range_constexpr(4):
                             parts[half, item] = Float32(0.0)
@@ -1745,9 +1817,64 @@ class _RecurrenceKernel:
                     parts[1, 1] = parts[1, 1] * lt11
                     parts[1, 2] = parts[1, 2] * lt10
                     parts[1, 3] = parts[1, 3] * lt11
-                    for blk in cutlass.range_constexpr(H):
+
+                    # Phase D scale: S <- lambda_c * S.
+                    scalar_lambda = ld_shared_f32(lam_c_addr)
+                    for nb in cutlass.range_constexpr(16):
+                        acc[nb, 0] = acc[nb, 0] * scalar_lambda
+                        acc[nb, 1] = acc[nb, 1] * scalar_lambda
+                        acc[nb, 2] = acc[nb, 2] * scalar_lambda
+                        acc[nb, 3] = acc[nb, 3] * scalar_lambda
+
+                    # Fused Phase B + C2 + D per Householder block:
+                    # U[blk_i]^T = sum_{blk_j <= blk_i} V'[blk_j]^T @ A[blk_i, blk_j]^T
+                    # O^T += U[blk_i]^T @ M_qk[blk_i]^T
+                    # S += (U[blk_i]^T * diag(lam_r_sub)) @ K_HAT[blk_i]
+                    for blk_i in cutlass.range_constexpr(H):
+                        for half in cutlass.range_constexpr(2):
+                            for item in cutlass.range_constexpr(4):
+                                u_blk[half, item] = Float32(0.0)
+                        for blk_j in cutlass.range_constexpr(blk_i + 1):
+                            inv_blk_addr = inv_addr + Int32(
+                                _tri_block_id(blk_i, blk_j) * 512
+                            )
+                            i0, i1, i2, i3 = ldmatrix_m8n8x4_b16(
+                                inv_blk_addr + square_addr
+                            )
+                            u_blk[0, 0], u_blk[0, 1], u_blk[0, 2], u_blk[0, 3] = (
+                                bf16_mma_m16n8k16_f32(
+                                    u_blk[0, 0],
+                                    u_blk[0, 1],
+                                    u_blk[0, 2],
+                                    u_blk[0, 3],
+                                    a_vp[blk_j, 0],
+                                    a_vp[blk_j, 1],
+                                    a_vp[blk_j, 2],
+                                    a_vp[blk_j, 3],
+                                    i0,
+                                    i1,
+                                )
+                            )
+                            u_blk[1, 0], u_blk[1, 1], u_blk[1, 2], u_blk[1, 3] = (
+                                bf16_mma_m16n8k16_f32(
+                                    u_blk[1, 0],
+                                    u_blk[1, 1],
+                                    u_blk[1, 2],
+                                    u_blk[1, 3],
+                                    a_vp[blk_j, 0],
+                                    a_vp[blk_j, 1],
+                                    a_vp[blk_j, 2],
+                                    a_vp[blk_j, 3],
+                                    i2,
+                                    i3,
+                                )
+                            )
+                        au0 = pack_f32x2_to_bfloat2(u_blk[0, 0], u_blk[0, 1])
+                        au1 = pack_f32x2_to_bfloat2(u_blk[0, 2], u_blk[0, 3])
+                        au2 = pack_f32x2_to_bfloat2(u_blk[1, 0], u_blk[1, 1])
+                        au3 = pack_f32x2_to_bfloat2(u_blk[1, 2], u_blk[1, 3])
                         m0, m1, m2, m3 = ldmatrix_m8n8x4_b16(
-                            mqk_addr + Int32(blk * 512) + square_addr
+                            mqk_addr + Int32(blk_i * 512) + square_addr
                         )
                         parts[0, 0], parts[0, 1], parts[0, 2], parts[0, 3] = (
                             bf16_mma_m16n8k16_f32(
@@ -1755,10 +1882,10 @@ class _RecurrenceKernel:
                                 parts[0, 1],
                                 parts[0, 2],
                                 parts[0, 3],
-                                a_u[blk, 0],
-                                a_u[blk, 1],
-                                a_u[blk, 2],
-                                a_u[blk, 3],
+                                au0,
+                                au1,
+                                au2,
+                                au3,
                                 m0,
                                 m1,
                             )
@@ -1769,90 +1896,84 @@ class _RecurrenceKernel:
                                 parts[1, 1],
                                 parts[1, 2],
                                 parts[1, 3],
-                                a_u[blk, 0],
-                                a_u[blk, 1],
-                                a_u[blk, 2],
-                                a_u[blk, 3],
+                                au0,
+                                au1,
+                                au2,
+                                au3,
                                 m2,
                                 m3,
                             )
                         )
-                    # Reuse group's block-0 V tile (already consumed in Phase A) to transpose output.
-                    out_tile_addr = (
-                        v_addr
-                        + group * Int32(512)
-                        + v_tok * Int32(32)
-                        + (matrix >> Int32(1)) * Int32(16)
-                    )
-                    _stmatrix_x4_trans(
-                        out_tile_addr,
-                        pack_f32x2_to_bfloat2(parts[0, 0], parts[0, 1]),
-                        pack_f32x2_to_bfloat2(parts[1, 0], parts[1, 1]),
-                        pack_f32x2_to_bfloat2(parts[0, 2], parts[0, 3]),
-                        pack_f32x2_to_bfloat2(parts[1, 2], parts[1, 3]),
-                    )
-                    cute.arch.sync_warp()
-                    store_row = lane >> Int32(1)
-                    store_chunk = group * Int32(2) + (lane & Int32(1))
-                    if store_row < rows_live:
-                        copy_addr = (
-                            v_addr
-                            + group * Int32(512)
-                            + store_row * Int32(32)
-                            + (lane & Int32(1)) * Int32(16)
-                        )
-                        c0, c1, c2, c3 = ld_shared_v4_u32(copy_addr)
-                        o_elem = (
-                            (token_base + store_row).to(Int64) * out_stride
-                            + head_v_off
-                            + split_elements
-                            + (store_chunk * Int32(8)).to(Int64)
-                        )
-                        if out_aligned:
-                            st_global_v4_u32(
-                                _pointer_address(output, o_elem), c0, c1, c2, c3
+                        if cutlass.const_expr(blk_i == H - 1):
+                            # Reuse group's block-0 V tile (already consumed in Phase A)
+                            # to transpose and store output while overlapping with the
+                            # final block's state update.
+                            out_tile_addr = (
+                                v_addr
+                                + group * Int32(512)
+                                + v_tok * Int32(32)
+                                + (matrix >> Int32(1)) * Int32(16)
                             )
-                        else:
-                            f0, f1 = _bf16x2_to_f32x2(c0)
-                            f2, f3 = _bf16x2_to_f32x2(c1)
-                            f4, f5 = _bf16x2_to_f32x2(c2)
-                            f6, f7 = _bf16x2_to_f32x2(c3)
-                            output[o_elem + Int64(0)] = BFloat16(f0)
-                            output[o_elem + Int64(1)] = BFloat16(f1)
-                            output[o_elem + Int64(2)] = BFloat16(f2)
-                            output[o_elem + Int64(3)] = BFloat16(f3)
-                            output[o_elem + Int64(4)] = BFloat16(f4)
-                            output[o_elem + Int64(5)] = BFloat16(f5)
-                            output[o_elem + Int64(6)] = BFloat16(f6)
-                            output[o_elem + Int64(7)] = BFloat16(f7)
+                            _stmatrix_x4_trans(
+                                out_tile_addr,
+                                pack_f32x2_to_bfloat2(parts[0, 0], parts[0, 1]),
+                                pack_f32x2_to_bfloat2(parts[1, 0], parts[1, 1]),
+                                pack_f32x2_to_bfloat2(parts[0, 2], parts[0, 3]),
+                                pack_f32x2_to_bfloat2(parts[1, 2], parts[1, 3]),
+                            )
+                            cute.arch.sync_warp()
+                            store_row = lane >> Int32(1)
+                            store_chunk = group * Int32(2) + (lane & Int32(1))
+                            if store_row < rows_live:
+                                copy_addr = (
+                                    v_addr
+                                    + group * Int32(512)
+                                    + store_row * Int32(32)
+                                    + (lane & Int32(1)) * Int32(16)
+                                )
+                                c0, c1, c2, c3 = ld_shared_v4_u32(copy_addr)
+                                o_elem = (
+                                    (token_base + store_row).to(Int64) * out_stride
+                                    + head_v_off
+                                    + split_elements
+                                    + (store_chunk * Int32(8)).to(Int64)
+                                )
+                                if out_aligned:
+                                    st_global_v4_u32(
+                                        _pointer_address(output, o_elem), c0, c1, c2, c3
+                                    )
+                                else:
+                                    f0, f1 = _bf16x2_to_f32x2(c0)
+                                    f2, f3 = _bf16x2_to_f32x2(c1)
+                                    f4, f5 = _bf16x2_to_f32x2(c2)
+                                    f6, f7 = _bf16x2_to_f32x2(c3)
+                                    output[o_elem + Int64(0)] = BFloat16(f0)
+                                    output[o_elem + Int64(1)] = BFloat16(f1)
+                                    output[o_elem + Int64(2)] = BFloat16(f2)
+                                    output[o_elem + Int64(3)] = BFloat16(f3)
+                                    output[o_elem + Int64(4)] = BFloat16(f4)
+                                    output[o_elem + Int64(5)] = BFloat16(f5)
+                                    output[o_elem + Int64(6)] = BFloat16(f6)
+                                    output[o_elem + Int64(7)] = BFloat16(f7)
 
-                    # Phase D: S <- lambda_c * S + sum_blk (U[blk]^T * diag(lam_r_sub)) @ K_HAT[blk]
-                    scalar_lambda = ld_shared_f32(lam_c_addr)
-                    for nb in cutlass.range_constexpr(16):
-                        acc[nb, 0] = acc[nb, 0] * scalar_lambda
-                        acc[nb, 1] = acc[nb, 1] * scalar_lambda
-                        acc[nb, 2] = acc[nb, 2] * scalar_lambda
-                        acc[nb, 3] = acc[nb, 3] * scalar_lambda
-
-                    for blk in cutlass.range_constexpr(H):
-                        blk_f32_off = Int32(blk * 64) + tid * Int32(8)
+                        blk_f32_off = Int32(blk_i * 64) + tid * Int32(8)
                         lr00, lr01 = _ld_shared_v2_f32(lam_r_sub_addr + blk_f32_off)
                         lr10, lr11 = _ld_shared_v2_f32(
                             lam_r_sub_addr + blk_f32_off + Int32(32)
                         )
                         ur0 = pack_f32x2_to_bfloat2(
-                            u_reg[blk, 0, 0] * lr00, u_reg[blk, 0, 1] * lr01
+                            u_blk[0, 0] * lr00, u_blk[0, 1] * lr01
                         )
                         ur1 = pack_f32x2_to_bfloat2(
-                            u_reg[blk, 0, 2] * lr00, u_reg[blk, 0, 3] * lr01
+                            u_blk[0, 2] * lr00, u_blk[0, 3] * lr01
                         )
                         ur2 = pack_f32x2_to_bfloat2(
-                            u_reg[blk, 1, 0] * lr10, u_reg[blk, 1, 1] * lr11
+                            u_blk[1, 0] * lr10, u_blk[1, 1] * lr11
                         )
                         ur3 = pack_f32x2_to_bfloat2(
-                            u_reg[blk, 1, 2] * lr10, u_reg[blk, 1, 3] * lr11
+                            u_blk[1, 2] * lr10, u_blk[1, 3] * lr11
                         )
-                        k_blk_addr = k_hat_addr + Int32(blk * 4096)
+                        k_blk_addr = k_hat_addr + Int32(blk_i * 4096)
                         for pair in cutlass.range_constexpr(8):
                             logical_chunk = Int32(pair * 2) + (matrix >> Int32(1))
                             physical = logical_chunk ^ (tok_d & Int32(7))
@@ -1894,8 +2015,6 @@ class _RecurrenceKernel:
                                 k3,
                             )
 
-                    self._refresh_shadow(acc, shadow)
-
                     # Fence generic SMEM reads before releasing stage to producer.
                     cute.arch.fence_view_async_shared()
                     cute.arch.sync_warp()
@@ -1924,6 +2043,10 @@ class _RecurrenceKernel:
                                     tid,
                                 )
 
+            if cutlass.const_expr(self.use_pdl):
+                cute.arch.griddepcontrol_launch_dependents()
+
+            if has_tiles:
                 if not self._is_null(final):
                     self._store_state(
                         recurrent_state,
@@ -1973,9 +2096,16 @@ class _RecurrenceKernel:
                     empty_rank += Int32(self.rows)
 
 
-def compile_prefill_kernels(layout, query, ordinal: int) -> tuple:
+def compile_prefill_kernels(
+    layout,
+    query,
+    ordinal: int,
+    *,
+    use_pdl: bool | None = None,
+) -> tuple:
     """Compile prologue, prepare, and recurrence kernels for one GDP prefill plan."""
     caps = layout.caps
+    pdl = _pdl_enabled(ordinal) if use_pdl is None else bool(use_pdl)
     a_type = _numeric_type(getattr(torch, query.a_dtype))
     b_type = _numeric_type(getattr(torch, query.b_dtype))
     a_log_type = _numeric_type(getattr(torch, query.a_log_dtype))
@@ -1988,6 +2118,7 @@ def compile_prefill_kernels(layout, query, ordinal: int) -> tuple:
         caps.tiles_capacity,
         layout.window_tiles,
         layout.max_windows,
+        pdl,
     )
     p_cache = (ordinal, *p_key)
     prologue_fn = _PROLOGUE_CACHE.get(p_cache)
@@ -1997,6 +2128,7 @@ def compile_prefill_kernels(layout, query, ordinal: int) -> tuple:
             tiles_capacity=caps.tiles_capacity,
             window_tiles=layout.window_tiles,
             max_windows=layout.max_windows,
+            use_pdl=pdl,
         )
         raise_if_kernel_resolution_frozen("cute.compile", target=pk, cache_key=p_cache)
         raw_p = b12x_compile(
@@ -2005,7 +2137,7 @@ def compile_prefill_kernels(layout, query, ordinal: int) -> tuple:
             Int32(1),
             current_cuda_stream(),
             compile_spec=KernelCompileSpec.from_key(
-                "sequence.gdp_prefill.prologue", 1, p_key
+                "sequence.gdp_prefill.prologue", 2, p_key
             ),
         )
 
@@ -2039,6 +2171,7 @@ def compile_prefill_kernels(layout, query, ordinal: int) -> tuple:
         query.b_dtype,
         query.a_log_dtype,
         query.dt_bias_dtype,
+        pdl,
     )
     prep_cache = (ordinal, *prep_key)
     prepare_fn = _PREPARE_CACHE.get(prep_cache)
@@ -2050,6 +2183,7 @@ def compile_prefill_kernels(layout, query, ordinal: int) -> tuple:
             window_tiles=layout.window_tiles,
             qk_l2norm=caps.qk_l2norm,
             fused_gate=caps.fused_gate,
+            use_pdl=pdl,
         )
         raise_if_kernel_resolution_frozen(
             "cute.compile", target=prepk, cache_key=prep_cache
@@ -2075,7 +2209,7 @@ def compile_prefill_kernels(layout, query, ordinal: int) -> tuple:
             Int32(0),
             current_cuda_stream(),
             compile_spec=KernelCompileSpec.from_key(
-                "sequence.gdp_prefill.prepare", 1, prep_key
+                "sequence.gdp_prefill.prepare", 2, prep_key
             ),
         )
 
@@ -2139,6 +2273,7 @@ def compile_prefill_kernels(layout, query, ordinal: int) -> tuple:
         caps.checkpoint_export,
         caps.null_state_index,
         query.state_indices_dtype,
+        pdl,
     )
     rec_cache = (ordinal, *rec_key)
     recurrence_fn = _RECURRENCE_CACHE.get(rec_cache)
@@ -2153,6 +2288,7 @@ def compile_prefill_kernels(layout, query, ordinal: int) -> tuple:
             stages=layout.stages,
             checkpoint_export=caps.checkpoint_export,
             null_state_index=caps.null_state_index,
+            use_pdl=pdl,
         )
         raise_if_kernel_resolution_frozen(
             "cute.compile", target=rk, cache_key=rec_cache
@@ -2177,7 +2313,7 @@ def compile_prefill_kernels(layout, query, ordinal: int) -> tuple:
             Int32(1),
             current_cuda_stream(),
             compile_spec=KernelCompileSpec.from_key(
-                "sequence.gdp_prefill.recurrence", 1, rec_key
+                "sequence.gdp_prefill.recurrence", 2, rec_key
             ),
         )
 

@@ -1347,3 +1347,323 @@ def test_gpu_sm121_window_budget_geometry_parity_on_sm120():
     torch.cuda.synchronize()
     assert (out.float() - ref_out.float()).abs().max().item() < 6e-3
     assert (tensors["recurrent_state"] - ref_state).abs().max().item() < 8e-3
+
+
+def test_cpu_default_config_v_split_selection_and_pdl_contract(monkeypatch):
+    """Verify SM120 low-batch v_split=16 selection, SMEM budget, and PDL contract."""
+    from b12x._lib.utils import pdl as pdl_utils
+    from b12x.preparation import DeviceIdentity
+    from b12x.sequence.gdp_prefill._cute_kernels import (
+        _PrepareKernel,
+        _PrologueKernel,
+        _RecurrenceKernel,
+    )
+    from b12x.sequence.gdp_prefill._preparation import _gdp_prefill_pdl_context_key
+    from b12x.sequence.gdp_prefill._tuning import (
+        _default_config,
+        recurrence_shared_bytes,
+    )
+
+    sm120 = DeviceIdentity("nvidia", (12, 0), 110, "NVIDIA RTX PRO 5000")
+    sm121 = DeviceIdentity("nvidia", (12, 1), 48, "NVIDIA GB10")
+
+    def _query(*, heads: int, max_seqs: int, max_tokens: int = 2048):
+        return gdp_prefill.GdpPrefillQuery(
+            heads=heads,
+            num_householder=3,
+            max_tokens=max_tokens,
+            max_seqs=max_seqs,
+            max_state_slots=16,
+        )
+
+    # Low-batch SM120 grids where max_seqs * heads * 4 <= sm_count select v_split=16.
+    cfg_b1 = _default_config(_query(heads=12, max_seqs=1), sm120)
+    assert cfg_b1.v_split == 16 and cfg_b1.stages == 2
+    assert _default_config(_query(heads=12, max_seqs=2), sm120).v_split == 16
+    assert _default_config(_query(heads=24, max_seqs=1), sm120).v_split == 16
+
+    # Unmeasured SM121, larger SM120 grids, and unknown devices retain v_split=32.
+    assert _default_config(_query(heads=12, max_seqs=1), sm121).v_split == 32
+    assert _default_config(_query(heads=12, max_seqs=4), sm120).v_split == 32
+    assert _default_config(_query(heads=24, max_seqs=2), sm120).v_split == 32
+    assert _default_config(_query(heads=16, max_seqs=2), sm121).v_split == 32
+    assert _default_config(_query(heads=12, max_seqs=1), None).v_split == 32
+
+    # Verify preparation context_key isolates both global and op-specific PDL toggles.
+    monkeypatch.setattr(pdl_utils, "get_sm_version", lambda _ordinal: 120)
+    monkeypatch.delenv("B12X_SM120_CONSUMER_PDL", raising=False)
+    monkeypatch.delenv("B12X_GDP_PREFILL_PDL", raising=False)
+    assert _gdp_prefill_pdl_context_key(None, None, 0) is False
+    monkeypatch.setenv("B12X_SM120_CONSUMER_PDL", "1")
+    assert _gdp_prefill_pdl_context_key(None, None, 0) is True
+    monkeypatch.setenv("B12X_GDP_PREFILL_PDL", "0")
+    assert _gdp_prefill_pdl_context_key(None, None, 0) is False
+    monkeypatch.setenv("B12X_SM120_CONSUMER_PDL", "0")
+    monkeypatch.setenv("B12X_GDP_PREFILL_PDL", "1")
+    assert _gdp_prefill_pdl_context_key(None, None, 0) is True
+
+    # H=3 v_split=16 stages=2 fits under 48 KiB SMEM (2 CTAs/SM in 100 KiB carveout).
+    assert recurrence_shared_bytes(3, 16, 2, 128) < 48 * 1024
+
+    # Verify use_pdl propagation across all three stage kernel classes.
+    for flag in (False, True):
+        pk = _PrologueKernel(
+            max_seqs=4, tiles_capacity=16, window_tiles=16, max_windows=1, use_pdl=flag
+        )
+        prepk = _PrepareKernel(
+            heads=12,
+            num_householder=3,
+            tiles_capacity=16,
+            window_tiles=16,
+            qk_l2norm=True,
+            fused_gate=True,
+            use_pdl=flag,
+        )
+        rk = _RecurrenceKernel(
+            heads=12,
+            num_householder=3,
+            tiles_capacity=16,
+            window_tiles=16,
+            rows=4,
+            v_split=16,
+            stages=2,
+            checkpoint_export=False,
+            null_state_index=None,
+            use_pdl=flag,
+        )
+        assert pk.use_pdl is flag
+        assert prepk.use_pdl is flag
+        assert rk.use_pdl is flag
+
+    # Verify the 16x16 bank-swizzle bijection and folded 128-thread decay coverage.
+    for row in range(16):
+        mask = ((row >> 1) & 1) | (((row >> 2) & 1) << 3)
+        cols = [col ^ mask for col in range(16)]
+        assert sorted(cols) == list(range(16))
+
+    covered: list[tuple[int, int]] = []
+    for tid in range(128):
+        r0 = tid >> 4
+        c0 = tid & 15
+        if c0 == r0:
+            covered.append((r0, r0))
+            covered.append((15 - r0, 15 - r0))
+        elif c0 < r0:
+            covered.append((r0, c0))
+        else:
+            covered.append((15 - r0, 15 - c0))
+    expected = [(ti, tj) for ti in range(16) for tj in range(ti + 1)]
+    assert len(covered) == len(expected) == 136
+    assert sorted(covered) == expected
+
+
+@pytest.mark.parametrize("v_split", (16, 32))
+@pytest.mark.parametrize("window_tiles", (4, 64))
+def test_gpu_pdl_parity_and_vsplit16_32_ragged_h3(v_split: int, window_tiles: int):
+    """Verify use_pdl=True matches use_pdl=False bitwise and FP64 reference on ragged H=3."""
+    require_b12x()
+    from b12x.sequence.gdp_prefill._cute_kernels import (
+        compile_prefill_kernels,
+        run_prefill,
+    )
+    from b12x.sequence.gdp_prefill._impl import _bind, _materialize_layout
+    from b12x.sequence.gdp_prefill._preparation import _query_from_caps
+
+    device = torch.device("cuda")
+    heads = 12
+    H = 3
+    seq_lens = [1, 15, 17, 63, 129]
+    T = sum(seq_lens)
+
+    base = _make_inputs(
+        device=device,
+        seq_lens=seq_lens,
+        heads=heads,
+        num_householder=H,
+        max_tokens=T + 11,
+        max_seqs=len(seq_lens) + 1,
+        max_state_slots=12,
+        initial_slots=[1, -1, 2, 3, -1],
+        final_slots=[4, 5, 6, 7, 8],
+        seed=950 + v_split + window_tiles,
+    )
+    ref_out, ref_state = _mistral_gdp_reference_packed(
+        base["q"],
+        base["k"],
+        base["v"],
+        base["a"],
+        base["b"],
+        base["A_log"],
+        base["dt_bias"],
+        base["recurrent_state"],
+        base["cu_seqlens"],
+        base["initial_state_indices"],
+        base["final_state_indices"],
+        num_seqs=len(seq_lens),
+    )
+    caps = gdp_prefill.Caps(
+        device=device,
+        max_tokens=T + 11,
+        max_seqs=len(seq_lens) + 1,
+        max_state_slots=12,
+        heads=heads,
+        num_householder=H,
+    )
+    inv = gdp_prefill.invocation_from_tensors(**base)
+    query = _query_from_caps(caps, inv)
+    cfg = gdp_prefill.GdpPrefillConfig(
+        backend="cutedsl", v_split=v_split, stages=2, window_tiles=window_tiles
+    )
+    layout = _materialize_layout(caps, cfg)
+    ordinal = device.index if device.index is not None else torch.cuda.current_device()
+    progs_off = compile_prefill_kernels(layout, query, ordinal, use_pdl=False)
+    progs_on = compile_prefill_kernels(layout, query, ordinal, use_pdl=True)
+    assert progs_off != progs_on
+
+    results: dict[bool, tuple[torch.Tensor, torch.Tensor]] = {}
+    (spec,) = layout.scratch_specs()
+    for pdl_flag, progs in ((False, progs_off), (True, progs_on)):
+        run_tensors = {
+            k: (v.clone() if isinstance(v, torch.Tensor) else v)
+            for k, v in base.items()
+        }
+        run_tensors["scratch"] = torch.empty(
+            spec.shape, dtype=spec.dtype, device=spec.device
+        )
+        binding = _bind(layout, **run_tensors)
+        run_prefill(
+            binding,
+            programs=progs,
+            scale=128**-0.5,
+            eps=1e-6,
+            decay_lower_bound=None,
+            windows=layout.max_windows,
+        )
+        torch.cuda.synchronize()
+        results[pdl_flag] = (run_tensors["output"], run_tensors["recurrent_state"])
+
+    out_off, state_off = results[False]
+    out_on, state_on = results[True]
+    assert torch.equal(out_on, out_off)
+    assert torch.equal(state_on, state_off)
+    assert (out_on[:T].float() - ref_out[:T].float()).abs().max().item() < 6e-3
+    assert (state_on - ref_state).abs().max().item() < 8e-3
+
+
+@pytest.mark.parametrize("pdl_env", ("0", "1"))
+def test_gpu_vsplit16_pdl_cuda_graph_zero_alloc(monkeypatch, pdl_env: str):
+    """Capture v_split=16 multi-window H=3 GDP prefill in a CUDA graph with zero replay allocs."""
+    require_b12x()
+    monkeypatch.delenv("B12X_SM120_CONSUMER_PDL", raising=False)
+    monkeypatch.setenv("B12X_GDP_PREFILL_PDL", pdl_env)
+    device = torch.device("cuda")
+    heads = 12
+    H = 3
+    max_tokens = 256
+    max_seqs = 1
+    max_slots = 6
+
+    tensors = _make_inputs(
+        device=device,
+        seq_lens=[137],
+        heads=heads,
+        num_householder=H,
+        max_tokens=max_tokens,
+        max_seqs=max_seqs,
+        max_state_slots=max_slots,
+        initial_slots=[1],
+        final_slots=[2],
+        seed=977,
+    )
+    caps = gdp_prefill.Caps(
+        device=device,
+        max_tokens=max_tokens,
+        max_seqs=max_seqs,
+        max_state_slots=max_slots,
+        heads=heads,
+        num_householder=H,
+    )
+    override = gdp_prefill.GdpPrefillConfig(
+        backend="cutedsl", v_split=16, stages=2, window_tiles=4
+    )
+    _, binding = _prepare(caps, tensors, override=override)
+    assert binding._state.v_split == 16
+    assert binding._state.max_windows >= 4
+
+    with kernel_resolution_guard():
+        gdp_prefill.run(binding)
+        torch.cuda.synchronize()
+
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            gdp_prefill.run(binding)
+        torch.cuda.synchronize()
+
+        gen = torch.Generator(device=device).manual_seed(978)
+        for seq_len in (19, 173, 0):
+            tensors["q"].copy_(
+                _randn(tensors["q"].shape, device=device, scale=0.35, generator=gen)
+            )
+            tensors["k"].copy_(
+                _randn(tensors["k"].shape, device=device, scale=0.35, generator=gen)
+            )
+            tensors["v"].copy_(
+                _randn(tensors["v"].shape, device=device, scale=0.3, generator=gen)
+            )
+            tensors["a"].copy_(
+                _randn(tensors["a"].shape, device=device, scale=0.4, generator=gen)
+            )
+            tensors["b"].copy_(
+                _randn(tensors["b"].shape, device=device, scale=0.7, generator=gen)
+            )
+            tensors["recurrent_state"].copy_(
+                _randn(
+                    tensors["recurrent_state"].shape,
+                    device=device,
+                    dtype=torch.float32,
+                    scale=0.15,
+                    generator=gen,
+                )
+            )
+            tensors["cu_seqlens"].copy_(
+                torch.tensor([0, seq_len], dtype=torch.int32, device=device)
+            )
+            tensors["initial_state_indices"].copy_(
+                torch.tensor([3], dtype=torch.int32, device=device)
+            )
+            tensors["final_state_indices"].copy_(
+                torch.tensor([4], dtype=torch.int32, device=device)
+            )
+            tensors["num_seqs"].fill_(1)
+            tensors["num_tokens"].fill_(seq_len)
+            tensors["output"].fill_(-5.0)
+
+            ref_out, ref_state = _mistral_gdp_reference_packed(
+                tensors["q"],
+                tensors["k"],
+                tensors["v"],
+                tensors["a"],
+                tensors["b"],
+                tensors["A_log"],
+                tensors["dt_bias"],
+                tensors["recurrent_state"],
+                tensors["cu_seqlens"],
+                tensors["initial_state_indices"],
+                tensors["final_state_indices"],
+                num_seqs=1,
+            )
+            alloc_before = torch.cuda.memory_stats(device)["allocation.all.allocated"]
+            graph.replay()
+            torch.cuda.synchronize()
+            alloc_after = torch.cuda.memory_stats(device)["allocation.all.allocated"]
+            assert alloc_after == alloc_before
+
+            if seq_len > 0:
+                assert (
+                    tensors["output"][:seq_len].float() - ref_out[:seq_len].float()
+                ).abs().max().item() < 6e-3
+                assert (
+                    tensors["recurrent_state"] - ref_state
+                ).abs().max().item() < 8e-3
+            else:
+                assert torch.equal(tensors["recurrent_state"][4], ref_state[4])

@@ -205,9 +205,22 @@ def _default_config(
         query.max_seqs,
         window_bytes_budget=budget,
     )
-    # V = 64: v_split=32 with stages=2 minimizes duplicate prepared-tile L2 traffic
-    # while keeping recurrence SMEM under 48 KiB (2+ CTAs/SM) across TP1/TP2/TP4.
-    v_split = 32
+    sm_count = getattr(device, "sm_count", 0) or 0
+    is_sm120 = device is not None and getattr(device, "compute_capability", None) == (
+        12,
+        0,
+    )
+    # V = 64 on SM120: use v_split=16 (4 CTAs/head) when the 4-way split fits in
+    # one SM wave, doubling low-batch SM utilization while keeping H=3 recurrence
+    # SMEM below 48 KiB (2 CTAs/SM). Larger grids and non-SM120 devices keep
+    # v_split=32 to limit duplicate prepared-tile L2/DRAM traffic.
+    v_split = (
+        16
+        if is_sm120
+        and sm_count > 0
+        and query.max_seqs * query.heads * (VALUE_HEAD_DIM // 16) <= sm_count
+        else 32
+    )
     stages = 2
     return GdpPrefillConfig(
         backend=BACKEND,
