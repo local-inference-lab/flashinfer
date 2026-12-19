@@ -1845,7 +1845,7 @@ def test_cpu_selected_forward_cache_key_reuses_block_scale_mode(
 def test_cpu_selected_forward_fp8_block128_cache_key(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Direct fp8_block128 without LSE enables the FP8 Tensor Core kernel when requested."""
+    """Direct fp8_block128 enables the FP8 Tensor Core kernel with and without LSE when requested."""
     from b12x.attention.paged import _selected_forward as sf
     from b12x.attention.paged._controls import FP8_DIRECT_KV_WARPS, paged_controls
 
@@ -1952,7 +1952,8 @@ def test_cpu_selected_forward_fp8_block128_cache_key(
     assert k_fp8_w2 == k_fp8_w4
     assert k_fp8_w2[17:] == (ks.stride()[:3], vs.stride()[:3])
     assert k_bf16[16] is False
-    assert k_lse[16] is False
+    assert k_lse[16] is True
+    assert k_lse != k_fp8_w2
     assert k_split[16] is False
     assert k_diff_strides[16] is True
     assert k_diff_strides != k_fp8_w2
@@ -2627,3 +2628,198 @@ def test_selected_forward_fp8_block128_prepared_sparse_gqa() -> None:
         assert cos > 0.996, (
             f"Prepared sparse GQA (splits={splits}) cosine too low: {cos}"
         )
+
+
+@requires_sm120
+@pytest.mark.parametrize(
+    "q_heads,kv_heads,seq_len,page_size,gated,block_scaled",
+    [
+        (8, 1, 4096, 64, False, True),
+        (16, 1, 4096, 64, True, True),
+        (8, 1, 137, 16, False, True),
+        (8, 1, 4096, 64, False, False),
+        (16, 1, 4096, 64, True, False),
+        (16, 2, 4096, 64, False, True),
+    ],
+)
+def test_selected_forward_fp8_return_lse_parity_and_dcp_combine(
+    q_heads: int,
+    kv_heads: int,
+    seq_len: int,
+    page_size: int,
+    gated: bool,
+    block_scaled: bool,
+) -> None:
+    """_FP8SelectedPositionPagedForwardKernel return_lse=True matches BF16 direct and FP32 DCP combine."""
+    from b12x.attention.paged import _selected_forward as sf
+
+    device = torch.device("cuda")
+    torch.manual_seed(42 + q_heads + seq_len + int(gated) + int(block_scaled))
+    rows = 32
+    head_dim = 256
+    sel_width = 2048
+    num_pages = (seq_len + page_size - 1) // page_size + 4
+
+    q = (
+        torch.randn((rows, q_heads, head_dim), device=device, dtype=torch.bfloat16)
+        * 0.5
+    )
+    k_bf16 = (
+        torch.randn(
+            (num_pages, page_size, kv_heads, head_dim),
+            device=device,
+            dtype=torch.bfloat16,
+        )
+        * 0.5
+    )
+    v_bf16 = (
+        torch.randn(
+            (num_pages, page_size, kv_heads, head_dim),
+            device=device,
+            dtype=torch.bfloat16,
+        )
+        * 0.5
+    )
+
+    if block_scaled:
+        k_fp8, k_scales = _reference_quantize_fp8_block128(k_bf16)
+        v_fp8, v_scales = _reference_quantize_fp8_block128(v_bf16)
+        k_descale = v_descale = None
+    else:
+        k_s = (k_bf16.float().abs().amax() / 448.0).clamp(min=1e-6)
+        v_s = (v_bf16.float().abs().amax() / 448.0).clamp(min=1e-6)
+        k_fp8 = (k_bf16.float() / k_s).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
+        v_fp8 = (v_bf16.float() / v_s).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
+        k_descale = torch.tensor([float(k_s)], device=device, dtype=torch.float32)
+        v_descale = torch.tensor([float(v_s)], device=device, dtype=torch.float32)
+        k_scales = v_scales = None
+
+    table_width = (seq_len + page_size - 1) // page_size
+    block_table = torch.arange(table_width, device=device, dtype=torch.int32).unsqueeze(
+        0
+    )
+    request_ids = torch.zeros((rows,), device=device, dtype=torch.int32)
+    # Include an invalid padding row (last row) and an all-masked row (row 1) to verify -inf LSE.
+    request_ids[-1] = -1
+    query_positions = torch.full((rows,), seq_len - 1, device=device, dtype=torch.int64)
+    selected_positions = torch.randint(
+        0, seq_len, (rows, sel_width), device=device, dtype=torch.int32
+    )
+    selected_positions[1, :] = -1
+    # Make row 2 partially masked (simulating short prompt on a DCP shard).
+    selected_positions[2, 17:] = -1
+
+    gate = (
+        torch.randn((rows, q_heads), device=device, dtype=torch.bfloat16)
+        if gated
+        else None
+    )
+    softmax_scale = head_dim**-0.5
+
+    out_fp8 = torch.empty_like(q)
+    lse_fp8 = torch.empty((rows, q_heads), device=device, dtype=torch.float32)
+    out_bf16 = torch.empty_like(q)
+    lse_bf16 = torch.empty((rows, q_heads), device=device, dtype=torch.float32)
+
+    common = dict(
+        query=q,
+        key_cache=k_fp8,
+        value_cache=v_fp8,
+        k_descale=k_descale,
+        v_descale=v_descale,
+        block_table=block_table,
+        request_ids=request_ids,
+        selected_positions=selected_positions,
+        query_positions=query_positions,
+        softmax_scale=softmax_scale,
+        kv_warps=2,
+        output_gate=gate,
+        key_scales=k_scales,
+        value_scales=v_scales,
+    )
+    sf.launch_selected_paged_gqa_direct(
+        **common, output=out_fp8, output_lse=lse_fp8, selected_forward_fp8=True
+    )
+    sf.launch_selected_paged_gqa_direct(
+        **common, output=out_bf16, output_lse=lse_bf16, selected_forward_fp8=False
+    )
+    torch.cuda.synchronize()
+
+    # Empty/all-masked row 1 and invalid row -1 must produce -inf LSE and zero output.
+    for empty_row in (1, rows - 1):
+        assert torch.all(torch.isneginf(lse_fp8[empty_row])), lse_fp8[empty_row]
+        assert torch.all(out_fp8[empty_row] == 0)
+
+    valid_rows = [r for r in range(rows) if r not in (1, rows - 1)]
+    lse_diff = (lse_fp8[valid_rows] - lse_bf16[valid_rows]).abs().max().item()
+    assert lse_diff < 5e-2, f"LSE max abs diff {lse_diff}"
+    cos = torch.nn.functional.cosine_similarity(
+        out_fp8[valid_rows].float().flatten(),
+        out_bf16[valid_rows].float().flatten(),
+        dim=0,
+    ).item()
+    assert cos > 0.999, f"output cosine {cos}"
+
+    # Verify 2-shard DCP LSE combine against unsharded full-selection call (ungated).
+    if not gated and seq_len >= 4096:
+        sel_a = selected_positions.clone()
+        sel_b = selected_positions.clone()
+        sel_a[:, sel_width // 2 :] = -1
+        sel_b[:, : sel_width // 2] = -1
+        out_a, lse_a = (
+            torch.empty_like(q),
+            torch.empty((rows, q_heads), device=device, dtype=torch.float32),
+        )
+        out_b, lse_b = (
+            torch.empty_like(q),
+            torch.empty((rows, q_heads), device=device, dtype=torch.float32),
+        )
+        sf.launch_selected_paged_gqa_direct(
+            **{**common, "selected_positions": sel_a},
+            output=out_a,
+            output_lse=lse_a,
+            selected_forward_fp8=True,
+        )
+        sf.launch_selected_paged_gqa_direct(
+            **{**common, "selected_positions": sel_b},
+            output=out_b,
+            output_lse=lse_b,
+            selected_forward_fp8=True,
+        )
+        torch.cuda.synchronize()
+        m_max = torch.maximum(lse_a, lse_b)
+        wa = torch.where(
+            torch.isneginf(lse_a), torch.zeros_like(lse_a), torch.exp(lse_a - m_max)
+        )
+        wb = torch.where(
+            torch.isneginf(lse_b), torch.zeros_like(lse_b), torch.exp(lse_b - m_max)
+        )
+        denom = (wa + wb).clamp(min=1e-30)
+        combined = out_a.float() * (wa / denom).unsqueeze(-1) + out_b.float() * (
+            wb / denom
+        ).unsqueeze(-1)
+        cos_dcp = torch.nn.functional.cosine_similarity(
+            combined[valid_rows].flatten(),
+            out_fp8[valid_rows].float().flatten(),
+            dim=0,
+        ).item()
+        assert cos_dcp > 0.9999, f"DCP 2-shard combine cosine {cos_dcp}"
+
+    # Verify CUDA graph capture + replay with return_lse=True.
+    if not gated and block_scaled and seq_len == 4096:
+        out_cg = torch.full_like(q, float("nan"))
+        lse_cg = torch.full(
+            (rows, q_heads), float("nan"), device=device, dtype=torch.float32
+        )
+        g = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g):
+            sf.launch_selected_paged_gqa_direct(
+                **common, output=out_cg, output_lse=lse_cg, selected_forward_fp8=True
+            )
+        out_cg.fill_(float("nan"))
+        lse_cg.fill_(float("nan"))
+        g.replay()
+        torch.cuda.synchronize()
+        torch.testing.assert_close(out_cg, out_fp8, rtol=0, atol=0)
+        torch.testing.assert_close(lse_cg, lse_fp8, rtol=0, atol=0)
+        g.reset()

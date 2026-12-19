@@ -305,6 +305,7 @@ class _FP8SelectedPositionPagedForwardKernel:
         selection_width: int = _SELECTION_WIDTH,
         head_dim: int = _HEAD_DIM,
         gate_stride: int = -1,
+        return_lse: bool = False,
         kv_is_fp8_block128: bool = False,
         key_scale_strides: tuple[int, int, int] | None = None,
         value_scale_strides: tuple[int, int, int] | None = None,
@@ -382,6 +383,7 @@ class _FP8SelectedPositionPagedForwardKernel:
             self.value_scale_from_value_base = True
             self.key_scale_vec2 = True
             self.value_scale_vec2 = True
+        self.return_lse = bool(return_lse)
         self.selection_width = int(selection_width)
         self.gate_stride = int(gate_stride)
 
@@ -420,6 +422,7 @@ class _FP8SelectedPositionPagedForwardKernel:
             request_ids,
             selected_positions,
             query_positions,
+            partial_lse,
             output,
             output_gate,
             num_cache_pages,
@@ -705,6 +708,7 @@ class _FP8SelectedPositionPagedForwardKernel:
         request_ids: cute.Pointer,
         selected_positions: cute.Pointer,
         query_positions: cute.Pointer,
+        partial_lse: cute.Pointer,
         output: cute.Pointer,
         output_gate: cute.Pointer,
         num_cache_pages: Int64,
@@ -1419,6 +1423,29 @@ class _FP8SelectedPositionPagedForwardKernel:
         h0_abs = kv_head * Int32(self.heads_per_kv) + gid
         h1_abs = kv_head * Int32(self.heads_per_kv) + gid + Int32(8)
         row64 = row.to(Int64)
+        if const_expr(self.return_lse) and warp == Int32(0) and tid == Int32(0):
+            if h0_ok:
+                zero0 = (
+                    (tot_l0 == Float32(0.0)) | (tot_l0 != tot_l0) | (row_m0 == neg_inf)
+                )
+                safe0 = Float32(cutlass.select_(zero0, Float32(1.0), tot_l0))
+                lse0 = (
+                    row_m0 * scale_log2 + cute.math.log2(safe0, fastmath=True)
+                ) * Float32(0.6931471805599453)
+                partial_lse[row64 * Int64(self.q_heads) + h0_abs.to(Int64)] = Float32(
+                    cutlass.select_(zero0, neg_inf, lse0)
+                )
+            if h1_ok:
+                zero1 = (
+                    (tot_l1 == Float32(0.0)) | (tot_l1 != tot_l1) | (row_m1 == neg_inf)
+                )
+                safe1 = Float32(cutlass.select_(zero1, Float32(1.0), tot_l1))
+                lse1 = (
+                    row_m1 * scale_log2 + cute.math.log2(safe1, fastmath=True)
+                ) * Float32(0.6931471805599453)
+                partial_lse[row64 * Int64(self.q_heads) + h1_abs.to(Int64)] = Float32(
+                    cutlass.select_(zero1, neg_inf, lse1)
+                )
         for nt in cutlass.range_constexpr(8):
             c0 = warp * Int32(64) + Int32(nt * 8) + tid * Int32(2)
             c1 = c0 + Int32(1)
@@ -3433,7 +3460,6 @@ def _cache_key(
     use_fp8_tc = (
         (block_scale_mode is None or block_scale_mode == "fp8_block128")
         and direct_output
-        and not eff_return_lse
         and selection_groups == 1
         and first_position < 0
         and use_selected_forward_fp8(
@@ -3578,6 +3604,7 @@ def _compile(
                 selection_width=selection_width,
                 head_dim=head_dim,
                 gate_stride=gate_stride,
+                return_lse=return_lse,
                 kv_is_fp8_block128=kv_is_fp8_block128,
                 key_scale_strides=key_scale_strides,
                 value_scale_strides=value_scale_strides,
@@ -3642,7 +3669,7 @@ def _compile(
                 "attention.paged.selected_forward_fp8"
                 if use_fp8_tc
                 else "attention.paged.selected_forward",
-                2 if use_fp8_tc else 10,
+                3 if use_fp8_tc else 10,
                 (*base_spec_values, key_scale_strides, value_scale_strides),
                 labels=(*base_spec_labels, "key_scale_strides", "value_scale_strides"),
             )
@@ -3651,7 +3678,7 @@ def _compile(
                 "attention.paged.selected_forward_fp8"
                 if use_fp8_tc
                 else "attention.paged.selected_forward",
-                2 if use_fp8_tc else 9,
+                3 if use_fp8_tc else 9,
                 base_spec_values,
                 labels=base_spec_labels,
             )
