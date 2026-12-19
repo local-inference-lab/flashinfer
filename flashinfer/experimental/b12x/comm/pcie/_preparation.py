@@ -24,6 +24,9 @@ __b12x_source_dependencies__ = (
 _OWNER_SURFACES = frozenset(
     (
         "DcpTopKOwnerExchange.stage_candidates",
+        "SmP2PAllGather.all_gather_to_dst",
+        "DcpKvGather.gather",
+        "DcpKvReconstruct.reconstruct",
         "VocabParallelArgmax.fused_add_argmax",
         "PCIeHierarchicalAllReduce.all_reduce",
         "PCIeIslandRSAllReduce.all_reduce",

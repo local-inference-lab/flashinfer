@@ -22,6 +22,7 @@ import torch.distributed as dist
 from torch.distributed import ProcessGroup
 
 from b12x._lib.utils.device import get_visible_sm_count
+from b12x.preparation.types import CollectiveRequirement, Plan, require_prepared
 
 from ._cuda_ipc import CudaRTLibrary
 from ._dcp_cute_common import signal_bytes
@@ -353,6 +354,63 @@ class PCIeSmP2PAllGather(_IPCChannel):
             stream_affine=stream_affine,
         )
 
+    def query_from_runtime(
+        self,
+        inp: torch.Tensor,
+        *,
+        out: Optional[torch.Tensor] = None,
+    ):
+        """Return an immutable ``PcieQuery`` describing this SM-P2P all-gather call."""
+        from ._owner_preparation import query_from_runtime
+
+        return query_from_runtime(
+            self,
+            surface="SmP2PAllGather.all_gather_to_dst",
+            call={"inp": inp, "out": out},
+        )
+
+    def plan(
+        self,
+        inp: torch.Tensor,
+        *,
+        out: Optional[torch.Tensor] = None,
+    ) -> Plan:
+        """Declare a ``b12x.preparation.Plan`` for this SM-P2P all-gather channel."""
+        from ._owner_preparation import plan
+
+        return plan(self.query_from_runtime(inp, out=out), runtime=self)
+
+    def collective(self, *, key: str) -> CollectiveRequirement:
+        """Return the ``CollectiveRequirement`` for this channel's process group."""
+        from ._owner_preparation import collective
+
+        return collective(self, key=key)
+
+    def prepare(
+        self,
+        session,
+        inp: torch.Tensor,
+        *,
+        name: str,
+        out: Optional[torch.Tensor] = None,
+        coordinator=None,
+    ) -> Plan:
+        """Declare and prepare an SM-P2P all-gather plan through ``PreparationSession``."""
+        from ._owner_preparation import prepared_call
+
+        declared = self.plan(inp, out=out)
+        session.prepare(
+            (
+                declared.request(
+                    name=name,
+                    prepare_call=lambda state: prepared_call(state, inp=inp, out=out),
+                    collective=self.collective(key=name),
+                ),
+            ),
+            coordinator=coordinator,
+        )
+        return declared
+
     def prepare_kernel(self) -> None:
         """Eagerly compile and retain the CuTe DSL kernel across program-cache eviction."""
         if self._closed or self.device.type != "cuda":
@@ -385,8 +443,11 @@ class PCIeSmP2PAllGather(_IPCChannel):
         self.close()
 
     @contextmanager
-    def capture(self, stream: object = None):
+    def capture(self, stream: object = None, *, plan: Plan | None = None):
         """Retain the SM-P2P channel while recording a CUDA graph."""
+        if plan is not None:
+            state = require_prepared(plan, "comm.pcie", self.device)
+            state.require_runtime(self)
         if self._closed:
             raise RuntimeError("PCIeSmP2PAllGather is closed")
         if self._capture_context_depth:
@@ -405,6 +466,28 @@ class PCIeSmP2PAllGather(_IPCChannel):
         finally:
             self._capture_context_depth = 0
             self._capture_stream = None
+
+    @contextmanager
+    def _capture_prepared(self, state, stream: object = None):
+        """Enter capture for a materialized ``_OwnerState`` during session priming."""
+        state.require_runtime(self)
+        with self.capture(stream=stream):
+            yield self
+
+    def _run_prepared(
+        self,
+        state,
+        inp: torch.Tensor,
+        *,
+        out: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        """Invoke an already-materialized ``_OwnerState`` launcher during session priming."""
+        state.require_runtime(self)
+        if state.query.surface != "SmP2PAllGather.all_gather_to_dst":
+            raise ValueError(
+                f"prepared plan surface {state.query.surface!r} does not match SmP2PAllGather.all_gather_to_dst"
+            )
+        return self.all_gather_to_dst(inp, out=out, launcher=state.launcher())
 
     def should_all_gather(self, inp: torch.Tensor) -> bool:
         """Return True if ``inp`` satisfies SM-P2P all-gather alignment and capacity bounds."""
@@ -426,7 +509,7 @@ class PCIeSmP2PAllGather(_IPCChannel):
         self,
         inp: torch.Tensor,
         *,
-        plan: object = None,
+        plan: Plan | None = None,
         out: Optional[torch.Tensor] = None,
         launcher=None,
     ) -> torch.Tensor:
@@ -436,13 +519,14 @@ class PCIeSmP2PAllGather(_IPCChannel):
         (``out[r] == rank_r.inp`` for ``r in [0, world_size)``) with zero ``dma_copy``
         or ``cudaMemcpyAsync`` calls.
 
-        ``plan`` is accepted and ignored for call-site compatibility with
-        planned transports because ``PCIeSmP2PAllGather`` is fixed-geometry and
-        uses :meth:`prepare_kernel` instead of ``PreparationSession``. When
+        When ``plan`` is supplied, executes the ``PreparationSession``-prepared
+        launcher without touching runtime compilation caches. When ``plan`` is
+        omitted, falls back to the direct :meth:`prepare_kernel` launcher. When
         ``stream_affine=False``, callers must strictly serialize consecutive
         calls across streams via CUDA events or synchronization.
         """
-        del plan
+        if plan is not None and launcher is not None:
+            raise ValueError("cannot pass both plan and launcher")
         if self._closed:
             raise RuntimeError("PCIeSmP2PAllGather is closed")
         if inp.device != self.device:
@@ -460,6 +544,26 @@ class PCIeSmP2PAllGather(_IPCChannel):
             raise ValueError(
                 f"input shard bytes ({shard_bytes}) exceeds channel shard_capacity ({self.shard_capacity})"
             )
+        if plan is not None:
+            state = require_prepared(plan, "comm.pcie", self.device)
+            state.require_runtime(self)
+            if state.query.surface != "SmP2PAllGather.all_gather_to_dst":
+                raise ValueError(
+                    f"prepared plan surface {state.query.surface!r} does not match SmP2PAllGather.all_gather_to_dst"
+                )
+            prepared_call = state.query.call
+            if int(prepared_call["shard_bytes"]) != shard_bytes:
+                raise ValueError(
+                    "input shard_bytes differs from the prepared SM-P2P all-gather plan"
+                )
+            if (
+                int(prepared_call["threads"]) != self._threads
+                or int(prepared_call["blocks"]) != self._blocks
+            ):
+                raise ValueError(
+                    "channel launch geometry differs from the prepared SM-P2P all-gather plan"
+                )
+            launcher = state.launcher()
 
         with _device_guard(self.device):
             capturing = _is_current_stream_capturing(self.device)

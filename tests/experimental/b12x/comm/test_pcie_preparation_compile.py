@@ -39,6 +39,21 @@ from b12x.preparation import FrozenMapping
             "get_twoshot_bf16_launcher",
             ("reduce_scatter", 4, 0, False, 0, 512, 4096, 0),
         ),
+        (
+            "_sm_allgather_cute",
+            "_get_compiled_sm_p2p_all_gather",
+            (4, 0, 256, 0),
+        ),
+        (
+            "_dcp_kv_gather_cute",
+            "_get_compiled_kv_gather",
+            (4, 0, 512, 288, 256, False, True, 0),
+        ),
+        (
+            "_dcp_kv_reconstruct_cute",
+            "_get_compiled_dcp_kv_reconstruct",
+            (4, 0, 256, False, False, 0),
+        ),
     ],
 )
 def test_launcher_planning_memo_is_evicted_before_in_process_compile(
@@ -236,6 +251,88 @@ def test_owner_compile_factory_retains_native_program(surface, vectorized):
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA compilation")
 @pytest.mark.parametrize(
+    "surface,call",
+    [
+        (
+            "SmP2PAllGather.all_gather_to_dst",
+            {"threads": 256, "blocks": 32, "shard_bytes": 1024},
+        ),
+        (
+            "DcpKvGather.gather",
+            {
+                "threads": 128,
+                "blocks": 16,
+                "topk": 512,
+                "record_bytes": 288,
+                "rows": 4,
+                "has_request_ids": False,
+                "write_scratch_indices": True,
+            },
+        ),
+        (
+            "DcpKvGather.gather",
+            {
+                "threads": 256,
+                "blocks": 64,
+                "topk": 512,
+                "record_bytes": 288,
+                "rows": 48,
+                "has_request_ids": True,
+                "write_scratch_indices": False,
+            },
+        ),
+        (
+            "DcpKvReconstruct.reconstruct",
+            {
+                "threads": 256,
+                "blocks": 32,
+                "bounds_i64": False,
+                "planar_index": False,
+                "max_superpages": 8,
+                "local_page_bytes": 18432,
+                "group_bytes": 2304,
+            },
+        ),
+        (
+            "DcpKvReconstruct.reconstruct",
+            {
+                "threads": 256,
+                "blocks": 32,
+                "bounds_i64": True,
+                "planar_index": True,
+                "max_superpages": 8,
+                "local_page_bytes": 8704,
+                "group_bytes": 1088,
+            },
+        ),
+    ],
+)
+def test_sm_p2p_owner_compile_factory_retains_native_program(surface, call):
+    query = PcieQuery(
+        surface=surface,
+        world_size=4,
+        rank=0,
+        topology="pcie_ipc",
+        call=FrozenMapping(call),
+        setup=FrozenMapping(),
+    )
+    TUNING.validate_query(query, None)
+    payload = TUNING.encode_query(query)
+    ordinal = torch.cuda.current_device()
+    job = CompileJob.create(
+        "b12x.comm.pcie._owner_preparation:compile_owner_surface", payload, ordinal
+    )
+    description = describe_compilation(job)
+    assert len(description.programs) == 1
+    compile_in_process((description,))
+    assert all(compiled_program_available(key) for key in description.programs)
+    launchers = compile_owner_surface(payload, ordinal)
+    assert set(program_keys(launchers)) == set(description.programs)
+    load_programs(launchers)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA compilation")
+@pytest.mark.parametrize(
     "operation",
     [
         "lse_reduce_scatter",
@@ -264,6 +361,88 @@ def test_dcp_compile_factory_retains_eager_and_graph_programs(operation):
     assert len(description.programs) == (1 if operation == "kimi_topk16" else 2)
     compile_in_process((description,))
     launchers = compile_dcp_surface(payload, ordinal)
+    assert set(program_keys(launchers)) == set(description.programs)
+    load_programs(launchers)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA compilation")
+@pytest.mark.parametrize(
+    "surface,call",
+    [
+        (
+            "SmP2PAllGather.all_gather_to_dst",
+            {"threads": 256, "blocks": 32, "shard_bytes": 1024},
+        ),
+        (
+            "DcpKvGather.gather",
+            {
+                "threads": 128,
+                "blocks": 16,
+                "topk": 512,
+                "record_bytes": 288,
+                "rows": 4,
+                "has_request_ids": False,
+                "write_scratch_indices": True,
+            },
+        ),
+        (
+            "DcpKvGather.gather",
+            {
+                "threads": 256,
+                "blocks": 64,
+                "topk": 512,
+                "record_bytes": 288,
+                "rows": 48,
+                "has_request_ids": True,
+                "write_scratch_indices": False,
+            },
+        ),
+        (
+            "DcpKvReconstruct.reconstruct",
+            {
+                "threads": 256,
+                "blocks": 32,
+                "bounds_i64": False,
+                "planar_index": False,
+                "max_superpages": 8,
+                "local_page_bytes": 18432,
+                "group_bytes": 2304,
+            },
+        ),
+        (
+            "DcpKvReconstruct.reconstruct",
+            {
+                "threads": 256,
+                "blocks": 32,
+                "bounds_i64": True,
+                "planar_index": True,
+                "max_superpages": 8,
+                "local_page_bytes": 8704,
+                "group_bytes": 1088,
+            },
+        ),
+    ],
+)
+def test_sm_p2p_owner_compile_factory_retains_native_program(surface, call):
+    query = PcieQuery(
+        surface=surface,
+        world_size=4,
+        rank=0,
+        topology="pcie_ipc",
+        call=FrozenMapping(call),
+        setup=FrozenMapping(),
+    )
+    TUNING.validate_query(query, None)
+    payload = TUNING.encode_query(query)
+    ordinal = torch.cuda.current_device()
+    job = CompileJob.create(
+        "b12x.comm.pcie._owner_preparation:compile_owner_surface", payload, ordinal
+    )
+    description = describe_compilation(job)
+    assert len(description.programs) == 1
+    compile_in_process((description,))
+    assert all(compiled_program_available(key) for key in description.programs)
+    launchers = compile_owner_surface(payload, ordinal)
     assert set(program_keys(launchers)) == set(description.programs)
     load_programs(launchers)
 
@@ -346,6 +525,88 @@ def test_paired_gather_compiles_row_partition_geometries(row_blocks, load_batch)
     load_programs(launchers)
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA compilation")
+@pytest.mark.parametrize(
+    "surface,call",
+    [
+        (
+            "SmP2PAllGather.all_gather_to_dst",
+            {"threads": 256, "blocks": 32, "shard_bytes": 1024},
+        ),
+        (
+            "DcpKvGather.gather",
+            {
+                "threads": 128,
+                "blocks": 16,
+                "topk": 512,
+                "record_bytes": 288,
+                "rows": 4,
+                "has_request_ids": False,
+                "write_scratch_indices": True,
+            },
+        ),
+        (
+            "DcpKvGather.gather",
+            {
+                "threads": 256,
+                "blocks": 64,
+                "topk": 512,
+                "record_bytes": 288,
+                "rows": 48,
+                "has_request_ids": True,
+                "write_scratch_indices": False,
+            },
+        ),
+        (
+            "DcpKvReconstruct.reconstruct",
+            {
+                "threads": 256,
+                "blocks": 32,
+                "bounds_i64": False,
+                "planar_index": False,
+                "max_superpages": 8,
+                "local_page_bytes": 18432,
+                "group_bytes": 2304,
+            },
+        ),
+        (
+            "DcpKvReconstruct.reconstruct",
+            {
+                "threads": 256,
+                "blocks": 32,
+                "bounds_i64": True,
+                "planar_index": True,
+                "max_superpages": 8,
+                "local_page_bytes": 8704,
+                "group_bytes": 1088,
+            },
+        ),
+    ],
+)
+def test_sm_p2p_owner_compile_factory_retains_native_program(surface, call):
+    query = PcieQuery(
+        surface=surface,
+        world_size=4,
+        rank=0,
+        topology="pcie_ipc",
+        call=FrozenMapping(call),
+        setup=FrozenMapping(),
+    )
+    TUNING.validate_query(query, None)
+    payload = TUNING.encode_query(query)
+    ordinal = torch.cuda.current_device()
+    job = CompileJob.create(
+        "b12x.comm.pcie._owner_preparation:compile_owner_surface", payload, ordinal
+    )
+    description = describe_compilation(job)
+    assert len(description.programs) == 1
+    compile_in_process((description,))
+    assert all(compiled_program_available(key) for key in description.programs)
+    launchers = compile_owner_surface(payload, ordinal)
+    assert set(program_keys(launchers)) == set(description.programs)
+    load_programs(launchers)
+
+
 @pytest.mark.parametrize(
     "module,factory,args",
     [
@@ -377,6 +638,21 @@ def test_paired_gather_compiles_row_partition_geometries(row_blocks, load_batch)
             "_twoshot_bf16_cute",
             "get_twoshot_bf16_allreduce_launcher",
             (4, 0, True, 0, 128, 4096, 0),
+        ),
+        (
+            "_sm_allgather_cute",
+            "_get_compiled_sm_p2p_all_gather",
+            (4, 0, 256, 0),
+        ),
+        (
+            "_dcp_kv_gather_cute",
+            "_get_compiled_kv_gather",
+            (4, 0, 512, 288, 256, False, True, 0),
+        ),
+        (
+            "_dcp_kv_reconstruct_cute",
+            "_get_compiled_dcp_kv_reconstruct",
+            (4, 0, 256, False, False, 0),
         ),
     ],
 )

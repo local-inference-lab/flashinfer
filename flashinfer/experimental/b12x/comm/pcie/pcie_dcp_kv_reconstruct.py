@@ -33,6 +33,7 @@ import torch.distributed as dist
 from torch.distributed import ProcessGroup
 
 from b12x._lib.utils.device import get_visible_sm_count
+from b12x.preparation.types import CollectiveRequirement, Plan, require_prepared
 
 from ._cuda_ipc import CudaRTLibrary
 from ._dcp_cute_common import signal_bytes
@@ -549,6 +550,128 @@ class PCIeDCPKVReconstruct(_IPCChannel):
             stream_affine=stream_affine,
         )
 
+    def query_from_runtime(
+        self,
+        cache: torch.Tensor,
+        page_table: torch.Tensor,
+        dst: torch.Tensor,
+        start_sp: torch.Tensor,
+        end_sp: torch.Tensor,
+        *,
+        max_superpages: int,
+        local_page_bytes: int,
+        group_bytes: int,
+        planar_index: bool = False,
+    ):
+        """Return an immutable ``PcieQuery`` describing this DCP KV reconstruct call."""
+        from ._owner_preparation import query_from_runtime
+
+        return query_from_runtime(
+            self,
+            surface="DcpKvReconstruct.reconstruct",
+            call={
+                "cache": cache,
+                "page_table": page_table,
+                "dst": dst,
+                "start_sp": start_sp,
+                "end_sp": end_sp,
+                "max_superpages": max_superpages,
+                "local_page_bytes": local_page_bytes,
+                "group_bytes": group_bytes,
+                "planar_index": planar_index,
+            },
+        )
+
+    def plan(
+        self,
+        cache: torch.Tensor,
+        page_table: torch.Tensor,
+        dst: torch.Tensor,
+        start_sp: torch.Tensor,
+        end_sp: torch.Tensor,
+        *,
+        max_superpages: int,
+        local_page_bytes: int,
+        group_bytes: int,
+        planar_index: bool = False,
+    ) -> Plan:
+        """Declare a ``b12x.preparation.Plan`` for this DCP KV reconstruct channel."""
+        from ._owner_preparation import plan
+
+        return plan(
+            self.query_from_runtime(
+                cache,
+                page_table,
+                dst,
+                start_sp,
+                end_sp,
+                max_superpages=max_superpages,
+                local_page_bytes=local_page_bytes,
+                group_bytes=group_bytes,
+                planar_index=planar_index,
+            ),
+            runtime=self,
+        )
+
+    def collective(self, *, key: str) -> CollectiveRequirement:
+        """Return the ``CollectiveRequirement`` for this channel's process group."""
+        from ._owner_preparation import collective
+
+        return collective(self, key=key)
+
+    def prepare(
+        self,
+        session,
+        cache: torch.Tensor,
+        page_table: torch.Tensor,
+        dst: torch.Tensor,
+        start_sp: torch.Tensor,
+        end_sp: torch.Tensor,
+        *,
+        name: str,
+        max_superpages: int,
+        local_page_bytes: int,
+        group_bytes: int,
+        planar_index: bool = False,
+        coordinator=None,
+    ) -> Plan:
+        """Declare and prepare a DCP KV reconstruct plan through ``PreparationSession``."""
+        from ._owner_preparation import prepared_call
+
+        declared = self.plan(
+            cache,
+            page_table,
+            dst,
+            start_sp,
+            end_sp,
+            max_superpages=max_superpages,
+            local_page_bytes=local_page_bytes,
+            group_bytes=group_bytes,
+            planar_index=planar_index,
+        )
+        session.prepare(
+            (
+                declared.request(
+                    name=name,
+                    prepare_call=lambda state: prepared_call(
+                        state,
+                        cache=cache,
+                        page_table=page_table,
+                        dst=dst,
+                        start_sp=start_sp,
+                        end_sp=end_sp,
+                        max_superpages=max_superpages,
+                        local_page_bytes=local_page_bytes,
+                        group_bytes=group_bytes,
+                        planar_index=planar_index,
+                    ),
+                    collective=self.collective(key=name),
+                ),
+            ),
+            coordinator=coordinator,
+        )
+        return declared
+
     def prepare_kernel(
         self,
         *,
@@ -589,8 +712,11 @@ class PCIeDCPKVReconstruct(_IPCChannel):
         self.close()
 
     @contextmanager
-    def capture(self, stream: object = None):
+    def capture(self, stream: object = None, *, plan: Plan | None = None):
         """Retain the channel while recording a CUDA graph."""
+        if plan is not None:
+            state = require_prepared(plan, "comm.pcie", self.device)
+            state.require_runtime(self)
         if self._closed:
             raise RuntimeError("PCIeDCPKVReconstruct is closed")
         if self._capture_context_depth:
@@ -610,6 +736,46 @@ class PCIeDCPKVReconstruct(_IPCChannel):
             self._capture_context_depth = 0
             self._capture_stream = None
 
+    @contextmanager
+    def _capture_prepared(self, state, stream: object = None):
+        """Enter capture for a materialized ``_OwnerState`` during session priming."""
+        state.require_runtime(self)
+        with self.capture(stream=stream):
+            yield self
+
+    def _run_prepared(
+        self,
+        state,
+        cache: torch.Tensor,
+        page_table: torch.Tensor,
+        dst: torch.Tensor,
+        start_sp: torch.Tensor,
+        end_sp: torch.Tensor,
+        *,
+        max_superpages: int,
+        local_page_bytes: int,
+        group_bytes: int,
+        planar_index: bool = False,
+    ) -> torch.Tensor:
+        """Invoke an already-materialized ``_OwnerState`` launcher during session priming."""
+        state.require_runtime(self)
+        if state.query.surface != "DcpKvReconstruct.reconstruct":
+            raise ValueError(
+                f"prepared plan surface {state.query.surface!r} does not match DcpKvReconstruct.reconstruct"
+            )
+        return self.reconstruct(
+            cache,
+            page_table,
+            dst,
+            start_sp,
+            end_sp,
+            max_superpages=max_superpages,
+            local_page_bytes=local_page_bytes,
+            group_bytes=group_bytes,
+            planar_index=planar_index,
+            launcher=state.launcher(),
+        )
+
     def reconstruct(
         self,
         cache: torch.Tensor,
@@ -622,6 +788,7 @@ class PCIeDCPKVReconstruct(_IPCChannel):
         local_page_bytes: int,
         group_bytes: int,
         planar_index: bool = False,
+        plan: Plan | None = None,
         launcher: Callable | None = None,
     ) -> torch.Tensor:
         """Reconstruct active superpages ``[start_sp, end_sp)`` into linear ``dst``.
@@ -641,9 +808,12 @@ class PCIeDCPKVReconstruct(_IPCChannel):
         ``max_superpages``, ``local_page_bytes``, ``group_bytes``,
         ``planar_index``, and ``(start_sp, end_sp)`` values on each call.
         During CUDA graph capture, callers must wrap launches in
-        ``with channel.capture(stream=...):`` and call :meth:`prepare_kernel`
-        for each ``(bounds_i64, planar_index)`` variant before capture begins.
+        ``with channel.capture(stream=...):`` and either pass a prepared
+        ``plan`` or call :meth:`prepare_kernel` for each
+        ``(bounds_i64, planar_index)`` variant before capture begins.
         """
+        if plan is not None and launcher is not None:
+            raise ValueError("cannot pass both plan and launcher")
         if self._closed:
             raise RuntimeError("PCIeDCPKVReconstruct is closed")
         for name, tensor in (
@@ -761,6 +931,38 @@ class PCIeDCPKVReconstruct(_IPCChannel):
                     )
 
         launcher_key = (bounds_i64, is_planar_index)
+        if plan is not None:
+            state = require_prepared(plan, "comm.pcie", self.device)
+            state.require_runtime(self)
+            if state.query.surface != "DcpKvReconstruct.reconstruct":
+                raise ValueError(
+                    f"prepared plan surface {state.query.surface!r} does not match DcpKvReconstruct.reconstruct"
+                )
+            prepared_call = state.query.call
+            if bool(prepared_call.get("bounds_i64", False)) != bounds_i64:
+                raise ValueError(
+                    "bounds dtype differs from the prepared DCP KV reconstruct plan"
+                )
+            if bool(prepared_call.get("planar_index", False)) != is_planar_index:
+                raise ValueError(
+                    "planar_index differs from the prepared DCP KV reconstruct plan"
+                )
+            if (
+                int(prepared_call["max_superpages"]) != max_sp
+                or int(prepared_call["local_page_bytes"]) != lp_bytes
+                or int(prepared_call["group_bytes"]) != g_bytes
+            ):
+                raise ValueError(
+                    "superpage geometry differs from the prepared DCP KV reconstruct plan"
+                )
+            if (
+                int(prepared_call["threads"]) != self._threads
+                or int(prepared_call["blocks"]) != self._blocks
+            ):
+                raise ValueError(
+                    "channel launch geometry differs from the prepared DCP KV reconstruct plan"
+                )
+            launcher = state.launcher()
         with _device_guard(self.device):
             capturing = _is_current_stream_capturing(self.device)
             if capturing and self._capture_context_depth <= 0:
