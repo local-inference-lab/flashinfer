@@ -638,6 +638,35 @@ def _compile_spec_shape_key(value: Any) -> Any:
     )
 
 
+def _memory_cache_sm_cap(ordinal: int | None) -> int | None:
+    if ordinal is None or _OFFLINE_COMPILE_DEVICE_ORDINAL is not None:
+        return None
+    dev_mod = sys.modules.get("b12x._lib.utils.device") or sys.modules.get(
+        "flashinfer.experimental.b12x._lib.utils.device"
+    )
+    sm_limit = (
+        dev_mod._active_sm_limit_for_ordinal(ordinal)
+        if (dev_mod is not None and dev_mod._ACTIVE_SM_LIMIT_SNAPSHOT)
+        else None
+    )
+    green_sms = None
+    from .compile_plan import planning
+
+    if planning() or getattr(_call_cute_compile, "__name__", "") == "reject_compile":
+        torch_mod = sys.modules.get("torch")
+        if dev_mod is not None or (
+            torch_mod is not None and torch_mod.cuda.is_available()
+        ):
+            from .utils.device import _active_green_ctx_sm_count
+
+            green_sms = _active_green_ctx_sm_count(ordinal)
+    if green_sms is None:
+        return sm_limit
+    if sm_limit is None:
+        return int(green_sms)
+    return min(int(green_sms), sm_limit)
+
+
 def _compile_memory_cache_key(
     compile_callable: Any,
     func: Any,
@@ -647,13 +676,17 @@ def _compile_memory_cache_key(
 ) -> object:
     if compile_spec is not None:
         kwargs_json_key, kwargs_hash_key = _compile_kwargs_json_key(kwargs)
+        ordinal = _current_device_ordinal()
         key: tuple[object, ...] = (
             "b12x_cute_memory_cache_v3_explicit_spec",
-            _current_device_ordinal(),
+            ordinal,
             compile_spec.hash_key,
         )
         if kwargs_hash_key:
             key += (kwargs_hash_key, kwargs_json_key)
+        sm_cap = _memory_cache_sm_cap(ordinal)
+        if sm_cap is not None:
+            key += (("sm_cap", sm_cap),)
         return key
 
     disk_key = hashlib.sha256(
@@ -1347,7 +1380,9 @@ def _distribution_version(name: str) -> str:
 
 
 _DEVICE_ARCH_KEYS: dict[int, tuple[object, ...]] = {}
-_DEVICE_COMPILE_CACHE_CONTEXTS: dict[tuple[Any, int], tuple[object, ...]] = {}
+_DEVICE_COMPILE_CACHE_CONTEXTS: dict[
+    tuple[Any, int] | tuple[Any, int, int | None], tuple[object, ...]
+] = {}
 
 
 def _current_device_ordinal() -> int | None:
@@ -1401,28 +1436,59 @@ def _configure_offline_compile_target(
     _DEVICE_ARCH_KEYS[device_ordinal] = target
 
 
+def _effective_sm_cap(device_ordinal: int) -> int | None:
+    """Return active Green Context or process SM budget cap for ``device_ordinal``, if any."""
+    if _OFFLINE_COMPILE_DEVICE_ORDINAL is not None:
+        return None
+    dev_mod = sys.modules.get("b12x._lib.utils.device") or sys.modules.get(
+        "flashinfer.experimental.b12x._lib.utils.device"
+    )
+    sm_limit = (
+        dev_mod._active_sm_limit_for_ordinal(device_ordinal)
+        if (dev_mod is not None and dev_mod._ACTIVE_SM_LIMIT_SNAPSHOT)
+        else None
+    )
+    green_sms = None
+    torch_mod = sys.modules.get("torch")
+    if dev_mod is not None or (
+        torch_mod is not None and torch_mod.cuda.is_initialized()
+    ):
+        from .utils.device import _active_green_ctx_sm_count
+
+        green_sms = _active_green_ctx_sm_count(device_ordinal)
+    if green_sms is None:
+        return sm_limit
+    if sm_limit is None:
+        return int(green_sms)
+    return min(int(green_sms), sm_limit)
+
+
 def _device_arch_key(device_ordinal: int | None = None) -> tuple[object, ...] | None:
     """Memoize compatible CUDA hardware, excluding physical identity and labels."""
     index = None if device_ordinal is None else int(device_ordinal)
-    if index is not None and index in _DEVICE_ARCH_KEYS:
-        return _DEVICE_ARCH_KEYS[index]
-    try:
-        import torch
+    key = None if index is None else _DEVICE_ARCH_KEYS.get(index)
+    if key is None:
+        try:
+            import torch
 
-        if not torch.cuda.is_available():
+            if not torch.cuda.is_available():
+                return None
+            if index is None:
+                index = int(torch.cuda.current_device())
+            key = _DEVICE_ARCH_KEYS.get(index)
+            if key is None:
+                properties = torch.cuda.get_device_properties(index)
+                key = _compile_arch_key(
+                    (int(properties.major), int(properties.minor)),
+                    int(properties.multi_processor_count),
+                )
+                _DEVICE_ARCH_KEYS[index] = key
+        except Exception:  # noqa: BLE001 - cache identity probing must fail closed
             return None
-        if index is None:
-            index = int(torch.cuda.current_device())
-        if index in _DEVICE_ARCH_KEYS:
-            return _DEVICE_ARCH_KEYS[index]
-        properties = torch.cuda.get_device_properties(index)
-        key = _compile_arch_key(
-            (int(properties.major), int(properties.minor)),
-            int(properties.multi_processor_count),
-        )
-    except Exception:  # noqa: BLE001 - cache identity probing must fail closed
-        return None
-    _DEVICE_ARCH_KEYS[index] = key
+    assert index is not None
+    sm_cap = _effective_sm_cap(index)
+    if sm_cap is not None and sm_cap < int(key[2]):
+        return _compile_arch_key(key[1], sm_cap)
     return key
 
 
@@ -1488,8 +1554,11 @@ def _static_compile_cache_context(compile_callable: Any) -> tuple[object, ...]:
 def _device_compile_cache_context(compile_callable: Any) -> tuple[object, ...]:
     """Return the full static context, caching only successful hardware probes."""
     device_ordinal = _current_device_ordinal()
+    sm_cap = None if device_ordinal is None else _effective_sm_cap(int(device_ordinal))
     context_key = (
-        None if device_ordinal is None else (compile_callable, int(device_ordinal))
+        None
+        if device_ordinal is None
+        else (compile_callable, int(device_ordinal), sm_cap)
     )
     if context_key is not None:
         cached = _DEVICE_COMPILE_CACHE_CONTEXTS.get(context_key)

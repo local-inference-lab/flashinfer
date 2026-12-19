@@ -1078,7 +1078,10 @@ def test_limit_active_sm_count_caps_device_preparation_and_cache_identity(
         shared_memory_per_block_optin=101376,
         shared_memory_per_multiprocessor=101376,
     )
-    monkeypatch.setattr(device_utils, "_offline_compile_active", lambda: False)
+    offline_active = {"flag": False}
+    monkeypatch.setattr(
+        device_utils, "_offline_compile_active", lambda: offline_active["flag"]
+    )
     monkeypatch.setattr(
         device_utils, "_active_green_ctx_sm_count", lambda *_a, **_kw: None
     )
@@ -1122,9 +1125,19 @@ def test_limit_active_sm_count_caps_device_preparation_and_cache_identity(
         assert _split_lagged._available_sm_count(0) == 46
         assert _split_lagged._available_sm_count(1) == 48
 
+        # Pure-Python SM budgets remain active even when _offline_compile_active() is True.
+        offline_active["flag"] = True
+        try:
+            assert get_active_sm_count(0) == 46
+            assert get_visible_sm_count(0) == 46
+        finally:
+            offline_active["flag"] = False
+
         # Physical get_num_sm stays 48 while detect_device and cache_identity reflect 46.
         assert device_utils.get_num_sm(torch.device("cuda", 0)) == 48
-        assert prep_device.detect_device(0).identity.sm_count == 46
+        detected_capped = prep_device.detect_device(0)
+        assert detected_capped.identity.sm_count == 46
+        assert detected_capped.physical_sm_count == 48
         assert prep_cache.cache_identity({"k": "v"}, 0)["sm_count"] == 46
         assert prep_cache.cache_identity({"k": "v"}, 1)["sm_count"] == 48
 
@@ -1145,13 +1158,23 @@ def test_limit_active_sm_count_caps_device_preparation_and_cache_identity(
             assert tighter == 40
             assert get_active_sm_count(0) == 40
             assert get_active_sm_count(1) == 40
+
+        # Nesting device=None inside a tighter per-device cap yields consistently.
+        with limit_active_sm_count(40, device=0):
+            with limit_active_sm_count(None) as noop_nested:
+                assert noop_nested == 40
+            with limit_active_sm_count(46) as looser_global:
+                assert looser_global == 40
         assert get_active_sm_count(0) == 46
         assert get_active_sm_count(1) == 48
 
     # Restored after exit and after exceptions.
     assert active_sm_count_limit(0) is None
     assert get_active_sm_count(0) == 48
-    assert prep_device.detect_device(0).identity.sm_count == 48
+    detected_uncapped = prep_device.detect_device(0)
+    assert detected_uncapped.identity.sm_count == 48
+    assert detected_uncapped.physical_sm_count == 48
+    assert prep_device.detect_device(-1).ordinal is None
     assert prep_cache.cache_identity({"k": "v"}, 0)["sm_count"] == 48
 
     with pytest.raises(RuntimeError, match="boom"):
@@ -1160,6 +1183,151 @@ def test_limit_active_sm_count_caps_device_preparation_and_cache_identity(
             raise RuntimeError("boom")
     assert active_sm_count_limit(0) is None
     assert get_active_sm_count(0) == 48
+
+
+def test_dsmem_and_offline_worker_parity_under_limit_active_sm_count(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import json
+    import subprocess
+    import sys
+
+    from b12x._lib.utils import dsmem
+    from b12x._lib.utils.device import limit_active_sm_count
+
+    monkeypatch.setenv("B12X_TC_GEMV_DSMEM_SPLIT", "1")
+    monkeypatch.delenv("B12X_SM120_DSMEM_SPLIT", raising=False)
+    monkeypatch.setattr(
+        device_utils, "_active_green_ctx_sm_count", lambda *_a, **_kw: None
+    )
+    monkeypatch.setattr(dsmem, "_stream_green_ctx_sm_count", lambda *_a, **_kw: None)
+    monkeypatch.setattr(dsmem, "device_cluster_launch_supported", lambda _d: True)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "is_initialized", lambda: True)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+
+    # 1. SM121 GB10 (48 -> 46 SMs): capping triggers partitioned single-wave DSMEM mode
+    # and drops occupancy/wave limits consistently with a real 46-SM Green Context.
+    gb10_props = SimpleNamespace(
+        major=12,
+        minor=1,
+        multi_processor_count=48,
+        shared_memory_per_multiprocessor=101376,
+        regs_per_multiprocessor=65536,
+    )
+    monkeypatch.setattr(dsmem, "get_sm_version", lambda _d: 121)
+    monkeypatch.setattr("b12x._lib.utils.pdl.get_sm_version", lambda _d: 121)
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda _d: gb10_props)
+
+    assert dsmem.get_active_sm_count(0) == 48
+    assert dsmem.sm120_dsmem_context_key(0) == (True, 48)
+    assert dsmem.sm120_dsmem_auto_requires_single_wave(0) is False
+    assert dsmem.sm120_dsmem_occupancy_ok(0, n_blocks=24, num_splits=4) is True
+    assert (
+        dsmem.sm120_dsmem_auto_enabled(0, n_blocks=24, split_k=4, warps=4, max_rows=8)
+        is True
+    )
+
+    with limit_active_sm_count(46, device=0):
+        parent_gb10 = {
+            "active_sms": dsmem.get_active_sm_count(0),
+            "context_key": list(dsmem.sm120_dsmem_context_key(0)),
+            "single_wave": dsmem.sm120_dsmem_auto_requires_single_wave(0),
+            "occ_24_sk4": dsmem.sm120_dsmem_occupancy_ok(0, n_blocks=24, num_splits=4),
+            "auto_22_sk4": dsmem.sm120_dsmem_auto_enabled(
+                0, n_blocks=22, split_k=4, warps=4, max_rows=8
+            ),
+            "auto_24_sk4": dsmem.sm120_dsmem_auto_enabled(
+                0, n_blocks=24, split_k=4, warps=4, max_rows=8
+            ),
+        }
+    assert parent_gb10 == {
+        "active_sms": 46,
+        "context_key": [True, 46],
+        "single_wave": True,
+        "occ_24_sk4": False,
+        "auto_22_sk4": True,
+        "auto_24_sk4": False,
+    }
+
+    # Verify offline CompilePool worker initialized with sm_count=46, physical_sm_count=48
+    # matches every parent DSMEM, device, and compiler arch decision on SM121.
+    probe_code = """
+import json, multiprocessing, os, torch
+os.environ["B12X_TC_GEMV_DSMEM_SPLIT"] = "1"
+from b12x._lib import compile_pool, compiler
+from b12x._lib.utils import device as device_utils, dsmem
+from b12x.preparation import detect_device
+
+activity = multiprocessing.Array("q", (0, 0), lock=False)
+compile_pool._initialize_worker(
+    0, (12, 1), "GPU-00000000-0000-0000-0000-000000000000", "NVIDIA GB10",
+    46, 101376, 101376, activity, (), 48,
+)
+det = detect_device(0)
+out = {
+    "arch_key": [compiler._device_arch_key(0)[0], list(compiler._device_arch_key(0)[1]), compiler._device_arch_key(0)[2]],
+    "num_sm": device_utils.get_num_sm(torch.device("cuda", 0)),
+    "dev_active": device_utils.get_active_sm_count(0),
+    "dev_visible": device_utils.get_visible_sm_count(0),
+    "det_sm": det.identity.sm_count,
+    "det_phys": det.physical_sm_count,
+    "dsmem": {
+        "active_sms": dsmem.get_active_sm_count(0),
+        "context_key": list(dsmem.sm120_dsmem_context_key(0)),
+        "single_wave": dsmem.sm120_dsmem_auto_requires_single_wave(0),
+        "occ_24_sk4": dsmem.sm120_dsmem_occupancy_ok(0, n_blocks=24, num_splits=4),
+        "auto_22_sk4": dsmem.sm120_dsmem_auto_enabled(0, n_blocks=22, split_k=4, warps=4, max_rows=8),
+        "auto_24_sk4": dsmem.sm120_dsmem_auto_enabled(0, n_blocks=24, split_k=4, warps=4, max_rows=8),
+    },
+}
+print(json.dumps(out))
+"""
+    proc = subprocess.run(
+        [sys.executable, "-c", probe_code],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    worker_gb10 = json.loads(proc.stdout.strip().splitlines()[-1])
+    assert worker_gb10["arch_key"] == ["cuda", [12, 1], 46]
+    assert worker_gb10["num_sm"] == 48
+    assert worker_gb10["dev_active"] == 46
+    assert worker_gb10["dev_visible"] == 46
+    assert worker_gb10["det_sm"] == 46
+    assert worker_gb10["det_phys"] == 48
+    assert worker_gb10["dsmem"] == parent_gb10
+
+    # 2. SM120 (188 -> 180 SMs): n_blocks=92, split_k=4 crosses single-wave cluster cap (94 -> 90).
+    sm120_props = SimpleNamespace(
+        major=12,
+        minor=0,
+        multi_processor_count=188,
+        shared_memory_per_multiprocessor=101376,
+        regs_per_multiprocessor=65536,
+    )
+    monkeypatch.setattr(dsmem, "get_sm_version", lambda _d: 120)
+    monkeypatch.setattr("b12x._lib.utils.pdl.get_sm_version", lambda _d: 120)
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda _d: sm120_props)
+
+    assert (
+        dsmem.sm120_dsmem_auto_enabled(0, n_blocks=92, split_k=4, warps=4, max_rows=8)
+        is True
+    )
+    with limit_active_sm_count(180, device=0):
+        assert dsmem.sm120_dsmem_context_key(0) == (True, 180)
+        assert (
+            dsmem.sm120_dsmem_auto_enabled(
+                0, n_blocks=92, split_k=4, warps=4, max_rows=8
+            )
+            is False
+        )
+        assert (
+            dsmem.sm120_dsmem_auto_enabled(
+                0, n_blocks=90, split_k=4, warps=4, max_rows=8
+            )
+            is True
+        )
 
 
 def test_dense_gemm_preparation_respects_limit_active_sm_count(
@@ -1291,3 +1459,145 @@ def test_sm120_limit_active_sm_count_prepares_kernels_for_green_ctx_partition() 
             )
     compute_stream.synchronize()
     assert 0 < tracker["min_compute_sms"] <= compute_sms
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_sm120_limit_active_sm_count_preparation_session_compile_pool_dsmem(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+) -> None:
+    """PreparationSession(compile_workers=1) + DSMEM TC-GEMV stay consistent under limit_active_sm_count."""
+    major, minor = torch.cuda.get_device_capability(0)
+    if (major, minor) not in {(12, 0), (12, 1)}:
+        pytest.skip(f"requires SM120/SM121, got SM{major}{minor}")
+
+    from flashinfer.green_ctx import split_device_green_ctx_by_sm_count
+    from b12x._lib.utils.device import limit_active_sm_count
+    from b12x.gemm import blockscaled
+    from b12x.gemm.blockscaled import _a16
+    from b12x.gemm.blockscaled._tuning import BlockscaledConfig
+    from b12x.preparation import PreparationSession, PreparedCall, require_prepared
+
+    device = torch.device("cuda", 0)
+    full_sms = get_num_sm(device)
+    if full_sms < 64:
+        pytest.skip(f"requires >= 64 SMs to split a Green Context, got {full_sms}")
+
+    monkeypatch.setenv("B12X_TC_GEMV_DSMEM_SPLIT", "1")
+    monkeypatch.delenv("B12X_SM120_DSMEM_SPLIT", raising=False)
+    monkeypatch.setenv("B12X_COMPILE_CACHE_DIR", str(tmp_path / "compile"))
+
+    streams, resources = split_device_green_ctx_by_sm_count(device, [full_sms - 16])
+    compute_stream = streams[0]
+    compute_sms = int(resources[0].sm.smCount)
+    assert 8 <= compute_sms <= full_sms - 8
+
+    # Boundary block count fits a single split_k=4 cluster wave at full_sms
+    # ((full_sms // 4) * 2) while exceeding compute_sms ((compute_sms // 4) * 2).
+    boundary_blocks = (compute_sms // 4) * 2 + 2
+    assert boundary_blocks <= (full_sms // 4) * 2
+
+    m, k = 8, 5120
+    gen = torch.Generator(device="cpu").manual_seed(20261219)
+    x = (torch.randn((m, k), generator=gen, dtype=torch.bfloat16) * 0.25).to(device)
+    cfg = BlockscaledConfig(
+        mode="a16",
+        a16_backend="tc_gemv",
+        tile_m=16,
+        tile_n=16,
+        tile_k=64,
+        split_k=4,
+        mma_warps=4,
+    )
+
+    for n_blocks, expect_uncapped_dsmem, expect_capped_dsmem in (
+        (16, True, True),
+        (boundary_blocks, True, False),
+    ):
+        n = n_blocks * 16
+        mx_vals = (torch.randn((n, k), generator=gen) * 1.25).to(
+            device=device, dtype=torch.float8_e4m3fn
+        )
+        mx_exp = torch.randint(
+            123, 129, (n, k // 32), generator=gen, dtype=torch.uint8
+        ).to(device)
+        w_mx = blockscaled.pack_weight(mx_vals, mx_exp)
+        w_ref = (
+            mx_vals.float()
+            * torch.exp2(mx_exp.float() - 127.0).repeat_interleave(32, dim=1)
+        ).to(torch.bfloat16)
+        out_uncapped = torch.empty((m, n), dtype=torch.bfloat16, device=device)
+        out_capped = torch.empty((m, n), dtype=torch.bfloat16, device=device)
+        q_mx = blockscaled.query_from_call(
+            x, w_mx, out=out_capped, activation_mode="a16"
+        )
+        pv, ps, gs, _ = _a16._weight_parts(w_mx)
+
+        # First prepare uncapped in-process to verify zero memory-cache ProgramKey collision.
+        plan_uncapped = blockscaled.plan(q_mx, override=cfg)
+        with PreparationSession(
+            device=device,
+            autotune=True,
+            compile_workers=1,
+            cache_dir=tmp_path / f"tuning_uncapped_{n_blocks}",
+        ) as uncapped_session:
+            uncapped_session.prepare(
+                (
+                    plan_uncapped.request(
+                        name=f"uncapped_{n_blocks}",
+                        prepare_call=lambda st,
+                        _pv=pv,
+                        _ps=ps,
+                        _gs=gs,
+                        _out=out_uncapped: PreparedCall(
+                            run=lambda: st.run(x, _pv, _ps, _gs, out=_out),
+                            output=_out,
+                        ),
+                    ),
+                )
+            )
+            st_uncapped = require_prepared(
+                plan_uncapped, plan_uncapped.component_id, device
+            )
+            assert (
+                getattr(st_uncapped.programs["gemm"], "use_dsmem", None)
+                is expect_uncapped_dsmem
+            )
+
+        # Prepare under limit_active_sm_count(compute_sms) via CompilePool and execute on Green Context.
+        with limit_active_sm_count(compute_sms, device=device):
+            plan_capped = blockscaled.plan(q_mx, override=cfg)
+            with PreparationSession(
+                device=device,
+                autotune=True,
+                compile_workers=1,
+                cache_dir=tmp_path / f"tuning_capped_{n_blocks}",
+            ) as capped_session:
+                capped_session.prepare(
+                    (
+                        plan_capped.request(
+                            name=f"capped_{n_blocks}",
+                            prepare_call=lambda st,
+                            _pv=pv,
+                            _ps=ps,
+                            _gs=gs,
+                            _out=out_capped: PreparedCall(
+                                run=lambda: st.run(x, _pv, _ps, _gs, out=_out),
+                                output=_out,
+                            ),
+                        ),
+                    )
+                )
+                st_capped = require_prepared(
+                    plan_capped, plan_capped.component_id, device
+                )
+                assert (
+                    getattr(st_capped.programs["gemm"], "use_dsmem", None)
+                    is expect_capped_dsmem
+                )
+                with torch.cuda.stream(compute_stream):
+                    blockscaled.mm(x, w_mx, out=out_capped, plan=plan_capped)
+                compute_stream.synchronize()
+
+        ref = (x.float() @ w_ref.float().T).to(torch.bfloat16)
+        torch.testing.assert_close(out_capped, ref, rtol=2e-2, atol=2e-2)

@@ -55,7 +55,7 @@ from b12x._lib.intrinsics.sync import st_release_gpu_u32
 from b12x._lib.program_cache import program_cache
 from b12x._lib.utils.device import (
     _active_green_ctx_sm_count,
-    active_sm_count_limit,
+    clamp_sm_count,
     cuda_stream_from_int_or_current,
     cuda_stream_to_int,
     current_cuda_stream,
@@ -195,10 +195,7 @@ def _available_sm_count(
     )
     if resolved is None:
         return None
-    limit = active_sm_count_limit(device_or_ordinal)
-    if limit is not None:
-        return min(resolved, limit)
-    return resolved
+    return clamp_sm_count(device_or_ordinal, resolved, query_green_ctx=False)
 
 
 def _safe_cluster_allreduce_size(

@@ -400,3 +400,78 @@ def test_offline_compile_identity_matches_parent_without_cuda_probing(monkeypatc
     assert compiler._device_arch_key(7) == ("cuda", (12, 1), 48)
     with pytest.raises(RuntimeError, match="cannot change"):
         compiler._configure_offline_compile_target(7, (12, 0), 48)
+
+
+@pytest.mark.parametrize("explicit", [False, True])
+def test_device_arch_and_cache_keys_respect_limit_active_sm_count(
+    monkeypatch,
+    explicit,
+):
+    torch = pytest.importorskip("torch")
+    from b12x._lib.utils import device as device_utils
+
+    monkeypatch.setattr(compiler, "_DEVICE_ARCH_KEYS", {})
+    monkeypatch.setattr(compiler, "_DEVICE_COMPILE_CACHE_CONTEXTS", {})
+    monkeypatch.setattr(compiler, "_OFFLINE_COMPILE_DEVICE_ORDINAL", None)
+    monkeypatch.setattr(compiler, "_current_device_ordinal", lambda: 0)
+    monkeypatch.setattr(
+        device_utils, "_active_green_ctx_sm_count", lambda *_a, **_kw: None
+    )
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "is_initialized", lambda: True)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+
+    probes = {"count": 0}
+
+    def _props(_device):
+        probes["count"] += 1
+        return SimpleNamespace(major=12, minor=1, multi_processor_count=48)
+
+    monkeypatch.setattr(torch.cuda, "get_device_properties", _props)
+
+    callable_ = object()
+    spec = (
+        compiler.KernelCompileSpec.from_facts("test.sm_budget", 1, ("rows", 8))
+        if explicit
+        else None
+    )
+    args = (
+        callable_,
+        test_device_arch_and_cache_keys_respect_limit_active_sm_count,
+        (),
+        {},
+        spec,
+    )
+
+    uncapped_arch = compiler._device_arch_key(0)
+    uncapped_disk = compiler._build_compile_disk_cache_key(*args)
+    uncapped_mem = compiler._compile_memory_cache_key(*args)
+    assert uncapped_arch == ("cuda", (12, 1), 48)
+    assert compiler._DEVICE_ARCH_KEYS == {0: ("cuda", (12, 1), 48)}
+    assert probes["count"] == 1
+
+    with device_utils.limit_active_sm_count(46, device=0):
+        capped_arch = compiler._device_arch_key(0)
+        capped_disk = compiler._build_compile_disk_cache_key(*args)
+        capped_mem = compiler._compile_memory_cache_key(*args)
+        assert capped_arch == ("cuda", (12, 1), 46)
+        # Physical memo table stays unmutated while effective key clamps to 46.
+        assert compiler._DEVICE_ARCH_KEYS == {0: ("cuda", (12, 1), 48)}
+        assert capped_disk != uncapped_disk
+        assert capped_mem != uncapped_mem
+
+    # Exiting restores the 48-SM keys without re-probing get_device_properties.
+    assert compiler._device_arch_key(0) == ("cuda", (12, 1), 48)
+    assert compiler._build_compile_disk_cache_key(*args) == uncapped_disk
+    assert compiler._compile_memory_cache_key(*args) == uncapped_mem
+    assert probes["count"] == 1
+
+    # Offline worker configured for 46 SMs computes the exact same disk cache key.
+    with monkeypatch.context() as worker_mp:
+        worker_mp.setattr(compiler, "_DEVICE_ARCH_KEYS", {})
+        worker_mp.setattr(compiler, "_DEVICE_COMPILE_CACHE_CONTEXTS", {})
+        worker_mp.setattr(compiler, "_OFFLINE_COMPILE_DEVICE_ORDINAL", None)
+        worker_mp.setattr(compiler, "_OFFLINE_CUTE_NO_JIT", False)
+        compiler._configure_offline_compile_target(0, (12, 1), 46)
+        assert compiler._device_arch_key(0) == ("cuda", (12, 1), 46)
+        assert compiler._build_compile_disk_cache_key(*args) == capped_disk
