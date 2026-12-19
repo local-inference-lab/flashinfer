@@ -82,6 +82,22 @@ def detect_device(device: object | None = None) -> DetectedDevice:
             _DEVICE_MULTIPROCESSOR_SHARED_MEMORY_CACHE[ordinal] = (
                 max_multiprocessor_shared_memory
             )
+    from .._lib.utils.device import _active_green_ctx_sm_count, active_sm_count_limit
+
+    effective_sms = identity.sm_count
+    green_sms = _active_green_ctx_sm_count(ordinal)
+    if green_sms is not None:
+        effective_sms = min(effective_sms, int(green_sms))
+    sm_limit = active_sm_count_limit(ordinal)
+    if sm_limit is not None:
+        effective_sms = min(effective_sms, int(sm_limit))
+    if effective_sms != identity.sm_count:
+        identity = DeviceIdentity(
+            vendor=identity.vendor,
+            compute_capability=identity.compute_capability,
+            sm_count=effective_sms,
+            product_name=identity.product_name,
+        )
     return DetectedDevice(
         ordinal=ordinal,
         identity=identity,

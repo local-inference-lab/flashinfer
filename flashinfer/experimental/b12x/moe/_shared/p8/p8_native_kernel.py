@@ -94,6 +94,7 @@ from b12x.moe.fused_moe._impl import (
 from b12x._lib.utils.device import (
     current_cuda_stream,
     effective_cooperative_sms,
+    get_active_sm_count,
     get_hardware_info,
     get_visible_sm_count,
 )
@@ -197,7 +198,14 @@ def _build_arm(spec: P8ProgramSpec, key: tuple) -> _CompiledArm:
     mac = (
         spec.mac_override
         if spec.mac_override is not None
-        else (64 if materialized else int(get_max_active_clusters(1)))
+        else (
+            64
+            if materialized
+            else min(
+                int(get_max_active_clusters(1)),
+                int(get_active_sm_count(torch.device("cuda"))),
+            )
+        )
     )
     kernel = P8DynamicKernelBackend(
         16,

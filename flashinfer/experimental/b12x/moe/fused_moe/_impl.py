@@ -5034,7 +5034,7 @@ def _heuristic_moe_decode_config(
         if device is not None and device.sm_count > 0:
             sms = device.sm_count
         elif torch.cuda.is_available():
-            sms = get_num_sm(torch.device("cuda"))
+            sms = get_active_sm_count(torch.device("cuda"))
         else:
             sms = 48
         if query.num_tokens == 1:

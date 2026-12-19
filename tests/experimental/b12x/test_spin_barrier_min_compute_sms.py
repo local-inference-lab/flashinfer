@@ -1054,3 +1054,240 @@ def test_sm120_green_context_rejects_oversized_spin_barrier_and_tracks_capture()
                     launcher=object(),
                 )
         assert tracker["min_compute_sms"] == 0
+
+
+def test_limit_active_sm_count_caps_device_preparation_and_cache_identity(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from b12x._lib.utils.device import (
+        active_sm_count_limit,
+        effective_cooperative_sms,
+        get_active_sm_count,
+        get_visible_sm_count,
+        limit_active_sm_count,
+    )
+    from b12x.norm.mhc import _split_lagged
+    from b12x.preparation import _cache as prep_cache, device as prep_device
+
+    props = SimpleNamespace(
+        major=12,
+        minor=1,
+        multi_processor_count=48,
+        name="NVIDIA GB10",
+        uuid="GPU-00000000-0000-0000-0000-000000000000",
+        shared_memory_per_block_optin=101376,
+        shared_memory_per_multiprocessor=101376,
+    )
+    monkeypatch.setattr(device_utils, "_offline_compile_active", lambda: False)
+    monkeypatch.setattr(
+        device_utils, "_active_green_ctx_sm_count", lambda *_a, **_kw: None
+    )
+    monkeypatch.setattr(device_utils, "get_num_sm", lambda _dev: 48)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "is_initialized", lambda: True)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(torch.cuda, "device", lambda _d: nullcontext())
+    monkeypatch.setattr(torch.cuda, "get_device_name", lambda _d: "NVIDIA GB10")
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda _d: props)
+    monkeypatch.setattr(prep_device, "_DEVICE_CACHE", {})
+    monkeypatch.setattr(prep_device, "_DEVICE_UUID_CACHE", {})
+    monkeypatch.setattr(prep_device, "_DEVICE_SHARED_MEMORY_CACHE", {})
+    monkeypatch.setattr(prep_device, "_DEVICE_MULTIPROCESSOR_SHARED_MEMORY_CACHE", {})
+
+    # Validation rejects non-positive ints, bools, and non-CUDA devices.
+    for bad in (0, -2, True, False):
+        with pytest.raises(ValueError, match="max_sms"):
+            with limit_active_sm_count(bad, device=0):
+                pass
+    with pytest.raises(ValueError, match="CUDA device"):
+        with limit_active_sm_count(46, device="cpu"):
+            pass
+
+    # None is a no-op.
+    assert active_sm_count_limit(0) is None
+    with limit_active_sm_count(None, device=0) as eff:
+        assert eff is None
+        assert get_active_sm_count(0) == 48
+
+    # Per-device cap on ordinal 0 leaves ordinal 1 uncapped; nested scopes compose via min.
+    with limit_active_sm_count(46, device=0) as outer:
+        assert outer == 46
+        assert active_sm_count_limit(0) == 46
+        assert active_sm_count_limit(1) is None
+        assert get_active_sm_count(0) == 46
+        assert get_active_sm_count(1) == 48
+        assert get_visible_sm_count(0) == 46
+        assert get_visible_sm_count(1) == 48
+        assert effective_cooperative_sms(0, reserve_sms=4) == 42
+        assert _split_lagged._available_sm_count(0) == 46
+        assert _split_lagged._available_sm_count(1) == 48
+
+        # Physical get_num_sm stays 48 while detect_device and cache_identity reflect 46.
+        assert device_utils.get_num_sm(torch.device("cuda", 0)) == 48
+        assert prep_device.detect_device(0).identity.sm_count == 46
+        assert prep_cache.cache_identity({"k": "v"}, 0)["sm_count"] == 46
+        assert prep_cache.cache_identity({"k": "v"}, 1)["sm_count"] == 48
+
+        # require_min_compute_sms enforces the 46-SM cap.
+        with track_capture_min_compute_sms() as tracker:
+            require_min_compute_sms(46, device=0, owner="gb10-test")
+        assert tracker["min_compute_sms"] == 46
+        with pytest.raises(
+            ValueError, match=r"requires 48 co-resident SMs.*exposes 46"
+        ):
+            require_min_compute_sms(48, device=0, owner="gb10-test")
+
+        # Monotonic nesting: loosening to 47 keeps 46; tightening to 40 narrows to 40.
+        with limit_active_sm_count(47, device=0) as looser:
+            assert looser == 46
+            assert get_active_sm_count(0) == 46
+        with limit_active_sm_count(40) as tighter:
+            assert tighter == 40
+            assert get_active_sm_count(0) == 40
+            assert get_active_sm_count(1) == 40
+        assert get_active_sm_count(0) == 46
+        assert get_active_sm_count(1) == 48
+
+    # Restored after exit and after exceptions.
+    assert active_sm_count_limit(0) is None
+    assert get_active_sm_count(0) == 48
+    assert prep_device.detect_device(0).identity.sm_count == 48
+    assert prep_cache.cache_identity({"k": "v"}, 0)["sm_count"] == 48
+
+    with pytest.raises(RuntimeError, match="boom"):
+        with limit_active_sm_count(46, device=0):
+            assert get_active_sm_count(0) == 46
+            raise RuntimeError("boom")
+    assert active_sm_count_limit(0) is None
+    assert get_active_sm_count(0) == 48
+
+
+def test_dense_gemm_preparation_respects_limit_active_sm_count(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from torch._subclasses.fake_tensor import FakeTensorMode
+
+    from b12x._lib.dense_gemm import preparation as dense_prep
+    from b12x._lib.utils.device import limit_active_sm_count
+
+    monkeypatch.setattr(device_utils, "_offline_compile_active", lambda: False)
+    monkeypatch.setattr(
+        device_utils, "_active_green_ctx_sm_count", lambda *_a, **_kw: None
+    )
+    monkeypatch.setattr(device_utils, "get_num_sm", lambda _dev: 48)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+
+    with FakeTensorMode():
+        dev = torch.device("cuda", 0)
+        a = torch.empty((4096, 2048, 1), dtype=torch.float8_e4m3fn, device=dev)
+        sfa = torch.empty((4096, 64, 1), dtype=torch.uint8, device=dev)
+        b = torch.empty((2048, 2048, 1), dtype=torch.float8_e4m3fn, device=dev)
+        sfb = torch.empty((2048, 64, 1), dtype=torch.uint8, device=dev)
+
+        uncapped = dense_prep._lower_dense_gemm(
+            (a, sfa),
+            (b, sfb),
+            ab_dtype="float8_e4m3fn",
+            sf_dtype="float8_e8m0fnu",
+            sf_vec_size=32,
+            c_dtype="bfloat16",
+        )
+        assert uncapped.sm_count == 48
+
+        with limit_active_sm_count(46, device=dev):
+            capped = dense_prep._lower_dense_gemm(
+                (a, sfa),
+                (b, sfb),
+                ab_dtype="float8_e4m3fn",
+                sf_dtype="float8_e8m0fnu",
+                sf_vec_size=32,
+                c_dtype="bfloat16",
+            )
+            assert capped.sm_count == 46
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_sm120_limit_active_sm_count_prepares_kernels_for_green_ctx_partition() -> None:
+    """Kernels prepared under limit_active_sm_count(compute_sms) fit a real Green Context partition."""
+    major, minor = torch.cuda.get_device_capability(0)
+    if (major, minor) not in {(12, 0), (12, 1)}:
+        pytest.skip(f"requires SM120/SM121, got SM{major}{minor}")
+
+    from flashinfer.green_ctx import split_device_green_ctx_by_sm_count
+    from b12x._lib.utils.device import limit_active_sm_count
+    from b12x.moe._shared.kernels.micro.kernel import MoEMicroKernelBackend
+    from b12x.moe.fused_moe import _impl as fused_impl
+
+    device = torch.device("cuda", 0)
+    full_sms = get_num_sm(device)
+    if full_sms < 64:
+        pytest.skip(f"requires >= 64 SMs to split a Green Context, got {full_sms}")
+
+    # Carve one minimal partition for the codec and execute compute on the remaining partition.
+    streams, resources = split_device_green_ctx_by_sm_count(device, [full_sms - 16])
+    compute_stream = streams[0]
+    compute_sms = int(resources[0].sm.smCount)
+    assert 8 <= compute_sms < full_sms
+
+    m, k, n, num_experts, topk = 1, 5120, 1024, 16, 8
+    with limit_active_sm_count(compute_sms, device=device):
+        compiled_micro, capped_grid_x = fused_impl._get_micro_kernel(
+            num_experts,
+            m,
+            k,
+            n,
+            topk,
+            topk_ids_dtype=torch.int32,
+            fast_math=False,
+            share_input_across_experts=True,
+            share_expert_scales=True,
+            single_token=True,
+            activation="silu",
+            device=device,
+            quant_mode="nvfp4",
+            reserve_sms=0,
+        )
+    assert capped_grid_x <= compute_sms
+
+    x = torch.zeros((m, k), dtype=torch.bfloat16, device=device)
+    w1_fp4 = torch.zeros((num_experts, 2 * n, k // 2), dtype=torch.uint8, device=device)
+    w1_bs = torch.full(
+        (num_experts, 2 * n, k // 16), 0x38, dtype=torch.uint8, device=device
+    )
+    w2_fp4 = torch.zeros((num_experts, k, n // 2), dtype=torch.uint8, device=device)
+    w2_bs = torch.full(
+        (num_experts, k, n // 16), 0x38, dtype=torch.uint8, device=device
+    )
+    ones = torch.ones((num_experts,), dtype=torch.float32, device=device)
+    topk_ids = torch.arange(topk, dtype=torch.int32, device=device).view(m, topk)
+    topk_weights = torch.full((m, topk), 1.0 / topk, dtype=torch.float32, device=device)
+    inter = torch.empty((m * topk * n,), dtype=torch.uint32, device=device)
+    out = torch.empty((m, k), dtype=torch.bfloat16, device=device)
+    b_cnt = torch.zeros((1,), dtype=torch.int32, device=device)
+    b_ep = torch.zeros((1,), dtype=torch.int32, device=device)
+
+    with torch.cuda.stream(compute_stream):
+        with track_capture_min_compute_sms() as tracker:
+            MoEMicroKernelBackend.launch(
+                compiled_micro,
+                x=x,
+                w1_fp4=w1_fp4,
+                w1_blockscale=w1_bs,
+                w1_alphas=ones,
+                a1_gscale=ones,
+                a2_gscale=ones,
+                inter_fp32=inter,
+                w2_fp4=w2_fp4,
+                w2_blockscale=w2_bs,
+                w2_alphas=ones,
+                topk_ids=topk_ids,
+                topk_weights=topk_weights,
+                out=out,
+                barrier_count=b_cnt,
+                barrier_epoch=b_ep,
+                m=m,
+                grid_x=capped_grid_x,
+            )
+    compute_stream.synchronize()
+    assert 0 < tracker["min_compute_sms"] <= compute_sms
