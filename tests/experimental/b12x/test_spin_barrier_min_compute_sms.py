@@ -1250,54 +1250,6 @@ def test_dsmem_and_offline_worker_parity_under_limit_active_sm_count(
         "auto_24_sk4": False,
     }
 
-    # Verify offline CompilePool worker initialized with sm_count=46, physical_sm_count=48
-    # matches every parent DSMEM, device, and compiler arch decision on SM121.
-    probe_code = """
-import json, multiprocessing, os, torch
-os.environ["B12X_TC_GEMV_DSMEM_SPLIT"] = "1"
-from b12x._lib import compile_pool, compiler
-from b12x._lib.utils import device as device_utils, dsmem
-from b12x.preparation import detect_device
-
-activity = multiprocessing.Array("q", (0, 0), lock=False)
-compile_pool._initialize_worker(
-    0, (12, 1), "GPU-00000000-0000-0000-0000-000000000000", "NVIDIA GB10",
-    46, 101376, 101376, activity, (), 48,
-)
-det = detect_device(0)
-out = {
-    "arch_key": [compiler._device_arch_key(0)[0], list(compiler._device_arch_key(0)[1]), compiler._device_arch_key(0)[2]],
-    "num_sm": device_utils.get_num_sm(torch.device("cuda", 0)),
-    "dev_active": device_utils.get_active_sm_count(0),
-    "dev_visible": device_utils.get_visible_sm_count(0),
-    "det_sm": det.identity.sm_count,
-    "det_phys": det.physical_sm_count,
-    "dsmem": {
-        "active_sms": dsmem.get_active_sm_count(0),
-        "context_key": list(dsmem.sm120_dsmem_context_key(0)),
-        "single_wave": dsmem.sm120_dsmem_auto_requires_single_wave(0),
-        "occ_24_sk4": dsmem.sm120_dsmem_occupancy_ok(0, n_blocks=24, num_splits=4),
-        "auto_22_sk4": dsmem.sm120_dsmem_auto_enabled(0, n_blocks=22, split_k=4, warps=4, max_rows=8),
-        "auto_24_sk4": dsmem.sm120_dsmem_auto_enabled(0, n_blocks=24, split_k=4, warps=4, max_rows=8),
-    },
-}
-print(json.dumps(out))
-"""
-    proc = subprocess.run(
-        [sys.executable, "-c", probe_code],
-        check=True,
-        capture_output=True,
-        text=True,
-    )
-    worker_gb10 = json.loads(proc.stdout.strip().splitlines()[-1])
-    assert worker_gb10["arch_key"] == ["cuda", [12, 1], 46]
-    assert worker_gb10["num_sm"] == 48
-    assert worker_gb10["dev_active"] == 46
-    assert worker_gb10["dev_visible"] == 46
-    assert worker_gb10["det_sm"] == 46
-    assert worker_gb10["det_phys"] == 48
-    assert worker_gb10["dsmem"] == parent_gb10
-
     # 2. SM120 (188 -> 180 SMs): n_blocks=92, split_k=4 crosses single-wave cluster cap (94 -> 90).
     sm120_props = SimpleNamespace(
         major=12,
@@ -1328,6 +1280,140 @@ print(json.dumps(out))
             )
             is True
         )
+
+    # 3. Verify offline CompilePool worker initialized with sm_count=46, physical_sm_count=48
+    # matches every parent DSMEM, device, and compiler arch decision on SM121.
+    pytest.importorskip("triton")
+    probe_code = """
+import json, multiprocessing, os, torch
+os.environ["B12X_TC_GEMV_DSMEM_SPLIT"] = "1"
+from b12x._lib import compile_pool, compiler
+from b12x._lib.utils import device as device_utils, dsmem
+from b12x.preparation import detect_device
+
+activity = multiprocessing.Array("q", (0, 0), lock=False)
+compile_pool._initialize_worker(
+    0, (12, 1), "GPU-00000000-0000-0000-0000-000000000000", "NVIDIA GB10",
+    46, 101376, 101376, activity, (), 48,
+)
+det = detect_device(0)
+out = {
+    "arch_key": [compiler._device_arch_key(0)[0], list(compiler._device_arch_key(0)[1]), compiler._device_arch_key(0)[2]],
+    "num_sm": device_utils.get_num_sm(torch.device("cuda", 0)),
+    "dev_active": device_utils.get_active_sm_count(0),
+    "dev_visible": device_utils.get_visible_sm_count(0),
+    "limit_none": device_utils.active_sm_count_limit(None),
+    "limit_0": device_utils.active_sm_count_limit(0),
+    "clamp_none": device_utils.clamp_sm_count(None, 48),
+    "det_sm": det.identity.sm_count,
+    "det_phys": det.physical_sm_count,
+    "dsmem": {
+        "active_sms": dsmem.get_active_sm_count(0),
+        "context_key": list(dsmem.sm120_dsmem_context_key(0)),
+        "single_wave": dsmem.sm120_dsmem_auto_requires_single_wave(0),
+        "occ_24_sk4": dsmem.sm120_dsmem_occupancy_ok(0, n_blocks=24, num_splits=4),
+        "auto_22_sk4": dsmem.sm120_dsmem_auto_enabled(0, n_blocks=22, split_k=4, warps=4, max_rows=8),
+        "auto_24_sk4": dsmem.sm120_dsmem_auto_enabled(0, n_blocks=24, split_k=4, warps=4, max_rows=8),
+    },
+}
+print(json.dumps(out))
+"""
+    proc = subprocess.run(
+        [sys.executable, "-c", probe_code],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    worker_gb10 = json.loads(proc.stdout.strip().splitlines()[-1])
+    assert worker_gb10["arch_key"] == ["cuda", [12, 1], 46]
+    assert worker_gb10["num_sm"] == 48
+    assert worker_gb10["dev_active"] == 46
+    assert worker_gb10["dev_visible"] == 46
+    assert worker_gb10["limit_none"] == 46
+    assert worker_gb10["limit_0"] == 46
+    assert worker_gb10["clamp_none"] == 46
+    assert worker_gb10["det_sm"] == 46
+    assert worker_gb10["det_phys"] == 48
+    assert worker_gb10["dsmem"] == parent_gb10
+
+
+def test_lazy_sessions_reused_across_uncapped_and_capped_prepare_default(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from b12x._lib.utils.device import limit_active_sm_count
+    from b12x.preparation import session as session_mod
+    from b12x.preparation.device import DetectedDevice, DeviceIdentity
+
+    base_identity = DeviceIdentity(
+        vendor="nvidia",
+        compute_capability=(12, 1),
+        sm_count=48,
+        product_name="NVIDIA GB10",
+    )
+    uncapped_det = DetectedDevice(
+        ordinal=0, identity=base_identity, physical_sm_count=48
+    )
+    capped_det = DetectedDevice(
+        ordinal=0,
+        identity=DeviceIdentity(
+            vendor="nvidia",
+            compute_capability=(12, 1),
+            sm_count=46,
+            product_name="NVIDIA GB10",
+        ),
+        physical_sm_count=48,
+    )
+
+    monkeypatch.setattr(session_mod, "_LAZY_SESSIONS", {})
+    monkeypatch.setattr(
+        session_mod,
+        "detect_device",
+        lambda _dev: (
+            capped_det if device_utils.active_sm_count_limit(0) == 46 else uncapped_det
+        ),
+    )
+
+    created: list[SimpleNamespace] = []
+
+    class _FakeLazySession:
+        def __init__(self, *, device, **_kw):
+            self.device = device
+            self.state = "OPEN"
+            self._job = None
+            created.append(self)
+
+        def prepare(self, requests, **_kw):
+            for req in requests:
+                req.plan._prepared = self.device.identity.sm_count
+
+    monkeypatch.setattr(session_mod, "PreparationSession", _FakeLazySession)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+
+    def _fake_request():
+        leaf = SimpleNamespace(_device=0, query=None)
+        plan = SimpleNamespace(
+            component_id="test",
+            _device=0,
+            _prepared=None,
+            query=None,
+            variants={"default": leaf},
+        )
+        return SimpleNamespace(plan=plan, name="req")
+
+    r1 = _fake_request()
+    assert session_mod.prepare_default(r1) == 48
+    with limit_active_sm_count(46, device=0):
+        r2 = _fake_request()
+        assert session_mod.prepare_default(r2) == 46
+    r3 = _fake_request()
+    assert session_mod.prepare_default(r3) == 48
+    with limit_active_sm_count(46, device=0):
+        r4 = _fake_request()
+        assert session_mod.prepare_default(r4) == 46
+
+    # Alternating uncapped <-> capped reuses both lazy sessions instead of recreating.
+    assert len(created) == 2
+    assert set(session_mod._LAZY_SESSIONS.keys()) == {0, (0, 46)}
 
 
 def test_dense_gemm_preparation_respects_limit_active_sm_count(
@@ -1564,15 +1650,19 @@ def test_sm120_limit_active_sm_count_preparation_session_compile_pool_dsmem(
                 is expect_uncapped_dsmem
             )
 
-        # Prepare under limit_active_sm_count(compute_sms) via CompilePool and execute on Green Context.
+        # Prepare under limit_active_sm_count(compute_sms) via CompilePool (n_blocks=16)
+        # and compile_in_process (boundary_blocks), then verify frozen serving on the
+        # live Green Context after exiting limit_active_sm_count.
+        plan_capped = blockscaled.plan(q_mx, override=cfg)
         with limit_active_sm_count(compute_sms, device=device):
-            plan_capped = blockscaled.plan(q_mx, override=cfg)
-            with PreparationSession(
+            capped_session = PreparationSession(
                 device=device,
                 autotune=True,
-                compile_workers=1,
+                compile_workers=1 if n_blocks == 16 else 0,
                 cache_dir=tmp_path / f"tuning_capped_{n_blocks}",
-            ) as capped_session:
+            )
+        try:
+            with limit_active_sm_count(compute_sms, device=device):
                 capped_session.prepare(
                     (
                         plan_capped.request(
@@ -1595,9 +1685,15 @@ def test_sm120_limit_active_sm_count_preparation_session_compile_pool_dsmem(
                     getattr(st_capped.programs["gemm"], "use_dsmem", None)
                     is expect_capped_dsmem
                 )
-                with torch.cuda.stream(compute_stream):
-                    blockscaled.mm(x, w_mx, out=out_capped, plan=plan_capped)
-                compute_stream.synchronize()
+
+            # Serve on the live Green Context stream after exiting limit_active_sm_count
+            # while the session is frozen.
+            capped_session.freeze()
+            with torch.cuda.stream(compute_stream):
+                blockscaled.mm(x, w_mx, out=out_capped, plan=plan_capped)
+            compute_stream.synchronize()
+        finally:
+            capped_session.close()
 
         ref = (x.float() @ w_ref.float().T).to(torch.bfloat16)
         torch.testing.assert_close(out_capped, ref, rtol=2e-2, atol=2e-2)

@@ -96,8 +96,26 @@ def test_disk_cache_key_includes_device_arch_and_forwards_ordinal(monkeypatch):
     assert seen["calls"] == 1
 
 
+def _disable_live_green_ctx_probe(monkeypatch) -> None:
+    import sys
+
+    for name in (
+        "b12x._lib.utils.device",
+        "flashinfer.experimental.b12x._lib.utils.device",
+    ):
+        dev_mod = sys.modules.get(name)
+        if dev_mod is not None:
+            monkeypatch.setattr(
+                dev_mod, "_active_green_ctx_sm_count", lambda *_a, **_kw: None
+            )
+    torch_mod = sys.modules.get("torch")
+    if torch_mod is not None:
+        monkeypatch.setattr(torch_mod.cuda, "is_initialized", lambda: False)
+
+
 def test_device_arch_key_retries_after_unavailable(monkeypatch):
     torch = pytest.importorskip("torch")
+    _disable_live_green_ctx_probe(monkeypatch)
     monkeypatch.setattr(compiler, "_DEVICE_ARCH_KEYS", {})
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
     assert compiler._device_arch_key() is None
@@ -117,6 +135,7 @@ def test_device_arch_key_retries_after_unavailable(monkeypatch):
 
 def test_device_arch_key_is_memoized_per_ordinal(monkeypatch):
     torch = pytest.importorskip("torch")
+    _disable_live_green_ctx_probe(monkeypatch)
     monkeypatch.setattr(compiler, "_DEVICE_ARCH_KEYS", {})
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
 
@@ -160,6 +179,7 @@ def test_device_arch_key_is_memoized_per_ordinal(monkeypatch):
 
 def test_disk_payload_retries_architecture_probe_failure(monkeypatch):
     torch = pytest.importorskip("torch")
+    _disable_live_green_ctx_probe(monkeypatch)
     monkeypatch.setattr(compiler, "_DEVICE_ARCH_KEYS", {})
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
@@ -343,6 +363,7 @@ def test_matching_silicon_shares_disk_artifacts_but_not_loaded_handles(
     explicit,
 ):
     torch = pytest.importorskip("torch")
+    _disable_live_green_ctx_probe(monkeypatch)
     current = {"ordinal": 0}
     monkeypatch.setattr(compiler, "_DEVICE_ARCH_KEYS", {})
     monkeypatch.setattr(compiler, "_DEVICE_COMPILE_CACHE_CONTEXTS", {})
@@ -475,3 +496,282 @@ def test_device_arch_and_cache_keys_respect_limit_active_sm_count(
         compiler._configure_offline_compile_target(0, (12, 1), 46)
         assert compiler._device_arch_key(0) == ("cuda", (12, 1), 46)
         assert compiler._build_compile_disk_cache_key(*args) == capped_disk
+
+
+def test_memory_cache_key_normalizes_primary_ctx_and_matches_across_phases(
+    monkeypatch,
+):
+    torch = pytest.importorskip("torch")
+    from b12x._lib import compile_plan, runtime_control
+    from b12x._lib.utils import device as device_utils
+    from b12x.preparation._measurement import no_compilation
+
+    monkeypatch.setattr(compiler, "_DEVICE_ARCH_KEYS", {})
+    monkeypatch.setattr(compiler, "_DEVICE_COMPILE_CACHE_CONTEXTS", {})
+    monkeypatch.setattr(compiler, "_OFFLINE_COMPILE_DEVICE_ORDINAL", None)
+    monkeypatch.setattr(compiler, "_current_device_ordinal", lambda: 0)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "is_initialized", lambda: True)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda _d: SimpleNamespace(major=12, minor=1, multi_processor_count=48),
+    )
+
+    green_sms = {"value": 48}
+    monkeypatch.setattr(
+        device_utils,
+        "_active_green_ctx_sm_count",
+        lambda *_a, **_kw: green_sms["value"],
+    )
+
+    callable_ = object()
+    spec = compiler.KernelCompileSpec.from_facts("test.sm_cap.parity", 1, ("rows", 8))
+    args = (
+        callable_,
+        test_memory_cache_key_normalizes_primary_ctx_and_matches_across_phases,
+        (),
+        {},
+        spec,
+    )
+
+    def _keys_across_phases():
+        eager = compiler._compile_memory_cache_key(*args)
+        with compile_plan.plan_compilations():
+            planned = compiler._compile_memory_cache_key(*args)
+        with no_compilation():
+            no_comp = compiler._compile_memory_cache_key(*args)
+        with runtime_control.kernel_resolution_guard("frozen"):
+            frozen = compiler._compile_memory_cache_key(*args)
+        return eager, planned, no_comp, frozen
+
+    # (a) Primary context returning physical_sms (48) normalizes to None everywhere.
+    assert compiler._effective_sm_cap(0) is None
+    eager_48, planned_48, no_comp_48, frozen_48 = _keys_across_phases()
+    assert eager_48 == planned_48 == no_comp_48 == frozen_48
+    assert all(
+        not (isinstance(part, tuple) and part and part[0] == "sm_cap")
+        for part in eager_48
+    )
+
+    # Redundant limit_active_sm_count(48) also normalizes to None.
+    with device_utils.limit_active_sm_count(48, device=0):
+        assert compiler._effective_sm_cap(0) is None
+        assert compiler._compile_memory_cache_key(*args) == eager_48
+
+    # (b) Partitioned cap via limit_active_sm_count(46) matches live 46-SM Green Context.
+    with device_utils.limit_active_sm_count(46, device=0):
+        assert compiler._effective_sm_cap(0) == 46
+        lim_keys = _keys_across_phases()
+        lim_disk = compiler._build_compile_disk_cache_key(*args)
+    assert len(set(lim_keys)) == 1
+    assert ("sm_cap", 46) in lim_keys[0]
+    assert lim_keys[0] != eager_48
+
+    green_sms["value"] = 46
+    assert compiler._effective_sm_cap(0) == 46
+    gc_keys = _keys_across_phases()
+    gc_disk = compiler._build_compile_disk_cache_key(*args)
+    assert len(set(gc_keys)) == 1
+    assert gc_keys[0] == lim_keys[0]
+    assert gc_disk == lim_disk
+
+
+def test_compile_sm_cap_parity_planning_in_process_no_compilation_and_freeze(
+    monkeypatch,
+):
+    torch = pytest.importorskip("torch")
+    cute = pytest.importorskip("cutlass.cute")
+    from collections import OrderedDict
+    from b12x._lib import compile_pool, runtime_control
+    from b12x._lib.utils import device as device_utils
+    from b12x.preparation._measurement import no_compilation
+
+    monkeypatch.setattr(compiler, "_DEVICE_ARCH_KEYS", {})
+    monkeypatch.setattr(compiler, "_DEVICE_COMPILE_CACHE_CONTEXTS", {})
+    monkeypatch.setattr(compiler, "_OFFLINE_COMPILE_DEVICE_ORDINAL", None)
+    monkeypatch.setattr(compiler, "_MEMORY_CACHE", OrderedDict())
+    monkeypatch.setattr(compiler, "_current_device_ordinal", lambda: 0)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "is_initialized", lambda: True)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda _d: SimpleNamespace(major=12, minor=1, multi_processor_count=48),
+    )
+
+    green_sms = {"value": 48}
+    monkeypatch.setattr(
+        device_utils,
+        "_active_green_ctx_sm_count",
+        lambda *_a, **_kw: green_sms["value"],
+    )
+
+    disk_store: dict[str, object] = {}
+    disk_loads = {"count": 0}
+    compile_calls = {"count": 0}
+
+    def _fake_load_from_disk(cache_key: str):
+        disk_loads["count"] += 1
+        return disk_store.get(cache_key)
+
+    def _fake_call_cute_compile(compile_callable, func, args, call_kwargs, **_kw):
+        del compile_callable, func, args, call_kwargs
+        compile_calls["count"] += 1
+        sms = device_utils.clamp_sm_count(0, 48)
+        obj = SimpleNamespace(tag=f"compiled_{sms}_{compile_calls['count']}", sms=sms)
+        return obj
+
+    def _fake_save_to_disk(cache_key: str, compiled, *_a, **_kw):
+        disk_store[cache_key] = compiled
+
+    monkeypatch.setattr(cute, "compile", object())
+    monkeypatch.setattr(compiler, "_load_cute_compile_from_disk", _fake_load_from_disk)
+    monkeypatch.setattr(compiler, "_store_cute_compile_to_disk", _fake_save_to_disk)
+    monkeypatch.setattr(compiler, "_call_cute_compile", _fake_call_cute_compile)
+
+    spec = compiler.KernelCompileSpec.from_facts("test.sm_cap.e2e", 1, ("rows", 16))
+
+    def _factory():
+        return compiler.compile(_factory, compile_spec=spec)
+
+    job = SimpleNamespace(factory="test:_factory", invoke=_factory)
+
+    # 1. Unpartitioned primary context (green_sms == 48):
+    #    plan -> compile_in_process -> no_compilation -> frozen compile all share one entry.
+    plan_48 = compile_pool.describe_compilation(job)
+    compile_pool.compile_in_process((plan_48,))
+    assert compile_calls["count"] == 1
+    loads_before_48 = disk_loads["count"]
+    with no_compilation():
+        loaded_48 = _factory()
+    assert disk_loads["count"] == loads_before_48
+    assert loaded_48.sms == 48
+    with runtime_control.kernel_resolution_guard("frozen unpartitioned"):
+        assert _factory() is loaded_48
+
+    # 2. Prepare under limit_active_sm_count(46) with primary ctx green_sms == 48,
+    #    then exit scope and serve frozen on a live 46-SM Green Context stream.
+    with device_utils.limit_active_sm_count(46, device=0):
+        plan_46 = compile_pool.describe_compilation(job)
+        assert plan_46.programs != plan_48.programs
+        compile_pool.compile_in_process((plan_46,))
+        assert compile_calls["count"] == 2
+        loads_before_46 = disk_loads["count"]
+        with no_compilation():
+            loaded_46 = _factory()
+        assert disk_loads["count"] == loads_before_46
+        assert loaded_46.sms == 46
+        assert loaded_46 is not loaded_48
+
+    green_sms["value"] = 46
+    with runtime_control.kernel_resolution_guard("frozen green ctx"):
+        assert _factory() is loaded_46
+
+    # 3. Live 46-SM Green Context compile_in_process() without limit_active_sm_count
+    #    must not alias the cached 48-SM entry and must not poison the 48-SM slot.
+    mem_key_46 = compiler._compile_memory_cache_key(
+        cute.compile, _factory, (), {}, spec
+    )
+    compiler._MEMORY_CACHE.pop(mem_key_46, None)
+    disk_store.pop(plan_46.programs[0].key, None)
+    plan_46_live = compile_pool.describe_compilation(job)
+    assert plan_46_live.programs == plan_46.programs
+    compile_pool.compile_in_process((plan_46_live,))
+    assert compile_calls["count"] == 3
+    with no_compilation():
+        loaded_46_live = _factory()
+    assert loaded_46_live.sms == 46
+    assert loaded_46_live is not loaded_48
+
+    green_sms["value"] = 48
+    with runtime_control.kernel_resolution_guard("primary stream unpoisoned"):
+        assert _factory() is loaded_48
+
+
+@pytest.mark.parametrize("explicit", [False, True])
+def test_compile_probes_green_ctx_once_per_call_and_skips_uninitialized_cuda(
+    monkeypatch,
+    explicit,
+):
+    torch = pytest.importorskip("torch")
+    cute = pytest.importorskip("cutlass.cute")
+    import sys
+    from collections import OrderedDict
+    from b12x._lib import compile_plan
+    from b12x._lib.utils import device as device_utils
+
+    # Part A: before CUDA init and without utils.device loaded, _effective_sm_cap
+    # returns None without calling torch.cuda.is_available() or importing utils.device.
+    with monkeypatch.context() as cold_mp:
+        cold_mp.setattr(compiler, "_OFFLINE_COMPILE_DEVICE_ORDINAL", None)
+        cold_mp.delitem(sys.modules, "b12x._lib.utils.device", raising=False)
+        cold_mp.delitem(
+            sys.modules,
+            "flashinfer.experimental.b12x._lib.utils.device",
+            raising=False,
+        )
+        cold_mp.setattr(torch.cuda, "is_initialized", lambda: False)
+        cold_mp.setattr(
+            torch.cuda,
+            "is_available",
+            lambda: (_ for _ in ()).throw(
+                AssertionError("_effective_sm_cap called torch.cuda.is_available()")
+            ),
+        )
+        assert compiler._effective_sm_cap(0) is None
+        assert "b12x._lib.utils.device" not in sys.modules
+
+    # Part B: compile() probes _active_green_ctx_sm_count at most once per call.
+    monkeypatch.setattr(compiler, "_DEVICE_ARCH_KEYS", {})
+    monkeypatch.setattr(compiler, "_DEVICE_COMPILE_CACHE_CONTEXTS", {})
+    monkeypatch.setattr(compiler, "_OFFLINE_COMPILE_DEVICE_ORDINAL", None)
+    monkeypatch.setattr(compiler, "_MEMORY_CACHE", OrderedDict())
+    monkeypatch.setattr(compiler, "_current_device_ordinal", lambda: 0)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "is_initialized", lambda: True)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda _d: SimpleNamespace(major=12, minor=1, multi_processor_count=48),
+    )
+
+    probes = {"count": 0}
+
+    def _counting_green_ctx(*_a, **_kw):
+        probes["count"] += 1
+        return 46
+
+    monkeypatch.setattr(device_utils, "_active_green_ctx_sm_count", _counting_green_ctx)
+    monkeypatch.setattr(cute, "compile", object())
+    monkeypatch.setattr(compiler, "_load_cute_compile_from_disk", lambda _k: None)
+    monkeypatch.setattr(
+        compiler, "_store_cute_compile_to_disk", lambda *_a, **_kw: None
+    )
+    monkeypatch.setattr(
+        compiler, "_call_cute_compile", lambda *_a, **_kw: SimpleNamespace(ok=True)
+    )
+
+    spec = (
+        compiler.KernelCompileSpec.from_facts("test.single_probe", 1, ("rows", 8))
+        if explicit
+        else None
+    )
+
+    def _target():
+        return None
+
+    with compile_plan.plan_compilations():
+        compiler.compile(_target, compile_spec=spec)
+    assert probes["count"] == 1
+
+    probes["count"] = 0
+    compiled = compiler.compile(_target, compile_spec=spec)
+    assert probes["count"] == 1
+
+    probes["count"] = 0
+    assert compiler.compile(_target, compile_spec=spec) is compiled
+    assert probes["count"] == 1

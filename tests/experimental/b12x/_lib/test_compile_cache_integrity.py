@@ -20,7 +20,7 @@ from pathlib import Path
 import stat
 import sys
 import tempfile
-from threading import RLock
+from threading import RLock, local
 from types import ModuleType, SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
@@ -129,6 +129,7 @@ class CompileCacheTests(unittest.TestCase):
             _call_cute_compile=self.compile_kernel,
             _MEMORY_CACHE_LOCK=RLock(),
             _PREFETCH_LOCK=RLock(),
+            _SM_CAP_LOCAL=local(),
             _PREFETCHED={},
             _DISK_CACHE_HITS=0,
             _COMPILE_MISSES=0,

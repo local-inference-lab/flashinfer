@@ -61,15 +61,25 @@ def _active_sm_limit_for_ordinal(ordinal: int | None) -> int | None:
     return min(global_limit, dev_limit)
 
 
+def _default_cuda_ordinal() -> int | None:
+    if torch.cuda.is_initialized():
+        return int(torch.cuda.current_device())
+    compiler = sys.modules.get("b12x._lib.compiler") or sys.modules.get(
+        "flashinfer.experimental.b12x._lib.compiler"
+    )
+    if compiler is not None:
+        offline = getattr(compiler, "_OFFLINE_COMPILE_DEVICE_ORDINAL", None)
+        if offline is not None:
+            return int(offline)
+    return None
+
+
 def active_sm_count_limit(
     device: torch.device | int | str | None = None,
 ) -> int | None:
     """Return the active process-scoped SM cap for ``device``, or ``None`` if uncapped."""
     if device is None:
-        ordinal: int | None = None
-        if torch.cuda.is_initialized():
-            ordinal = int(torch.cuda.current_device())
-        return _active_sm_limit_for_ordinal(ordinal)
+        return _active_sm_limit_for_ordinal(_default_cuda_ordinal())
     dev, ordinal = _normalize_cuda_device(device)
     if dev is None or ordinal is None:
         return None
@@ -87,9 +97,7 @@ def clamp_sm_count(
     """Clamp ``physical_sms`` by any active CUDA Green Context and process SM budget."""
     effective = int(physical_sms)
     if device is None:
-        ordinal: int | None = (
-            int(torch.cuda.current_device()) if torch.cuda.is_initialized() else None
-        )
+        ordinal = _default_cuda_ordinal()
     elif isinstance(device, int) and not isinstance(device, bool):
         ordinal = int(device) if device >= 0 else None
     else:
