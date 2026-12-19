@@ -4,6 +4,7 @@
 - ``bmm``: dtype-dispatched batched matrix multiplication.
 - ``blockscaled``: prepared dense block-scaled GEMM (NVFP4 / MXFP4 / MXFP8).
 - ``block_fp8_linear``: DeepSeek-style serialized block-FP8 linear via MXFP8.
+- ``bf12_csr_gemv``: bit-exact lossless BF12 + CSR Tensor-Core GEMV.
 - ``bf16_vocab_projection``: prepared decode-time BF16 vocabulary projection.
 - ``mxfp8_linear`` / ``tensor_fp8_linear``: compatibility aliases for
   ``blockscaled`` packed-weight calls.
@@ -18,6 +19,7 @@ import importlib
 from typing import Any
 
 _OP_MODULES = (
+    "bf12_csr_gemv",
     "hyperconnection_gate",
     "bf16_vocab_projection",
     "blockscaled",

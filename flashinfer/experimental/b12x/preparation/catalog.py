@@ -197,6 +197,11 @@ TUNING_COMPONENTS = (
         variant="default",
     ),
     KernelTuningRegistration(
+        op_qualname="gemm.bf12_csr_gemv",
+        contract_ref="b12x.gemm.bf12_csr_gemv._tuning:TUNING",
+        variant="default",
+    ),
+    KernelTuningRegistration(
         op_qualname="gemm.bf16_gemv",
         contract_ref="b12x.gemm.bf16_gemv._tuning:TUNING",
         variant="default",
