@@ -341,6 +341,7 @@ class IndexerPagedMetadata:
     schedule_metadata: torch.Tensor | None = None
     expected_num_q_heads: int | None = None
     shared_page_table: bool = False
+    request_ids: torch.Tensor | None = None
 
 
 def resolve_replicated_num_q_heads(
@@ -602,6 +603,7 @@ def _resolve_binding_metadata(
         schedule_metadata=getattr(binding, "schedule_metadata", None),
         expected_num_q_heads=getattr(binding, "expected_num_q_heads", None),
         shared_page_table=bool(getattr(binding, "shared_page_table", False)),
+        request_ids=getattr(binding, "request_ids", None),
     )
     if active_width_override is None:
         active_width_override = getattr(binding, "active_width", None)
@@ -745,7 +747,17 @@ def _validate_q_head_contract(
             f"weights must have shape {(q_fp8.shape[0], q_fp8.shape[1])}, got "
             f"{tuple(weights.shape)}"
         )
-    metadata_rows = int(metadata.real_page_table.shape[0])
+    if metadata.request_ids is not None:
+        if int(metadata.request_ids.shape[0]) != int(
+            metadata.cache_seqlens_int32.shape[0]
+        ):
+            raise ValueError(
+                f"request_ids rows {int(metadata.request_ids.shape[0])} do not match "
+                f"cache_seqlens_int32 rows {int(metadata.cache_seqlens_int32.shape[0])}"
+            )
+        metadata_rows = int(metadata.cache_seqlens_int32.shape[0])
+    else:
+        metadata_rows = int(metadata.real_page_table.shape[0])
     if allow_partial_rows:
         if metadata_rows > q_fp8.shape[0]:
             raise ValueError(
@@ -890,6 +902,64 @@ def index_topk_fp8(
     )
 
     indexer_heads = int(q_fp8.shape[1])
+    if route == "paged_grouped":
+        if bool(metadata.shared_page_table):
+            raise RuntimeError(
+                "grouped paged indexer route cannot consume a shared page table"
+            )
+        if metadata.request_ids is None:
+            raise ValueError("grouped paged indexer route requires request_ids")
+        if output_physical_slots:
+            raise ValueError(
+                "grouped paged indexer route does not support physical-slot output"
+            )
+        if out_indices is None:
+            _, scratch_raw_indices = scratch.get_indexer_contiguous_topk_buffers(
+                row_count=q_rows
+            )
+            out_indices = scratch_raw_indices.narrow(1, 0, topk)
+        if out_scores is None:
+            scratch_values, _ = scratch.get_indexer_contiguous_topk_buffers(
+                row_count=q_rows
+            )
+            out_scores = scratch_values.narrow(1, 0, topk)
+        carry_pairs, split_counts, group_meta = scratch.get_grouped_indexer_scratch(
+            topk=topk
+        )
+        grouped_launchers = (
+            None
+            if launchers is None
+            else (
+                launchers["grouped_build"],
+                launchers["grouped_score"],
+                launchers["grouped_merge"],
+            )
+        )
+        from b12x.attention.dsa_indexer.fp8_grouped_decode import (
+            run_fp8_grouped_decode,
+        )
+
+        idx, _ = run_fp8_grouped_decode(
+            q_bytes=q_fp8.view(torch.uint8),
+            weights=weights,
+            index_k_cache=index_k_cache,
+            page_table=metadata.real_page_table,
+            request_ids=metadata.request_ids,
+            seqlens=metadata.cache_seqlens_int32,
+            active_width=binding_active_width,
+            topk=topk,
+            out_indices=out_indices,
+            out_scores=out_scores,
+            carry_pairs=carry_pairs,
+            split_counts=split_counts,
+            group_meta=group_meta,
+            num_ctas=int(scratch.grouped_num_ctas),
+            carry_slots=int(scratch.grouped_carry_slots),
+            launcher_sink=launcher_sink,
+            launchers=grouped_launchers,
+        )
+        return idx
+
     if route == "paged_fused":
         if bool(metadata.shared_page_table):
             raise RuntimeError(

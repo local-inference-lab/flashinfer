@@ -150,8 +150,10 @@ def clear_indexer_caches() -> None:
     """Clear any cached DSA indexer runtime state."""
     clear_indexer_kernel_cache()
     clear_tiled_topk_kernel_cache()
+    from .fp8_grouped_decode import clear_fp8_grouped_decode_cache
     from .mxfp4 import _compile as compile_mxfp4
 
+    clear_fp8_grouped_decode_cache()
     compile_mxfp4.cache_clear()
 
 

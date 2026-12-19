@@ -51,6 +51,7 @@ _INDEXER_CONTIGUOUS_SCALE_BYTES = 4
 _INDEXER_CONTIGUOUS_TMA_DESC_WORDS = 16
 INDEXER_PAGED_ROUTE_AUTO = "auto"
 INDEXER_PAGED_ROUTE_FUSED = "paged_fused"
+INDEXER_PAGED_ROUTE_GROUPED = "paged_grouped"
 INDEXER_PAGED_ROUTE_TILED = "paged_tiled"
 INDEXER_PAGED_ROUTE_PACKED_CONTIGUOUS = "packed_contiguous"
 INDEXER_SOURCE_LAYOUT_PAGED = "paged"
@@ -59,6 +60,7 @@ _INDEXER_PAGED_ROUTES = frozenset(
     {
         INDEXER_PAGED_ROUTE_AUTO,
         INDEXER_PAGED_ROUTE_FUSED,
+        INDEXER_PAGED_ROUTE_GROUPED,
         INDEXER_PAGED_ROUTE_TILED,
         INDEXER_PAGED_ROUTE_PACKED_CONTIGUOUS,
     }
@@ -112,6 +114,10 @@ class B12XIndexerScratchCaps:
     candidate_topk_blocks: int = 0
     reserve_sms: int = 0
     active_sm_count: int = 0
+    has_request_ids: bool = False
+    k_cache_row_stride: int | None = None
+    k_cache_alignment: int | None = None
+    q_fp8_alignment: int | None = None
 
     def __post_init__(self) -> None:
         device = torch.device(self.device)
@@ -157,6 +163,22 @@ class B12XIndexerScratchCaps:
         )
         validate_reserve_sms(self.reserve_sms)
         validate_active_sm_count(self.active_sm_count)
+        object.__setattr__(self, "has_request_ids", bool(self.has_request_ids))
+        object.__setattr__(
+            self,
+            "k_cache_row_stride",
+            None if self.k_cache_row_stride is None else int(self.k_cache_row_stride),
+        )
+        object.__setattr__(
+            self,
+            "k_cache_alignment",
+            None if self.k_cache_alignment is None else int(self.k_cache_alignment),
+        )
+        object.__setattr__(
+            self,
+            "q_fp8_alignment",
+            None if self.q_fp8_alignment is None else int(self.q_fp8_alignment),
+        )
 
         object.__setattr__(self, "num_q_heads", max(int(self.num_q_heads), 1))
         object.__setattr__(self, "num_idx_heads", max(int(self.num_idx_heads), 1))
@@ -236,6 +258,11 @@ class B12XIndexerPagedScratchCaps:
     fused_merge: str = FUSED_MERGE_AUTO
     reserve_sms: int = 0
     active_sm_count: int = 0
+    output_physical_slots: bool = False
+    has_request_ids: bool = False
+    k_cache_row_stride: int | None = None
+    k_cache_alignment: int | None = None
+    q_fp8_alignment: int | None = None
 
     def __post_init__(self) -> None:
         if self.fused_merge not in FUSED_MERGE_CHOICES:
@@ -286,6 +313,25 @@ class B12XIndexerPagedScratchCaps:
             )
         object.__setattr__(self, "mode", mode)
         object.__setattr__(self, "shared_page_table", bool(self.shared_page_table))
+        object.__setattr__(
+            self, "output_physical_slots", bool(self.output_physical_slots)
+        )
+        object.__setattr__(self, "has_request_ids", bool(self.has_request_ids))
+        object.__setattr__(
+            self,
+            "k_cache_row_stride",
+            None if self.k_cache_row_stride is None else int(self.k_cache_row_stride),
+        )
+        object.__setattr__(
+            self,
+            "k_cache_alignment",
+            None if self.k_cache_alignment is None else int(self.k_cache_alignment),
+        )
+        object.__setattr__(
+            self,
+            "q_fp8_alignment",
+            None if self.q_fp8_alignment is None else int(self.q_fp8_alignment),
+        )
         object.__setattr__(self, "route", route)
         score_mode = str(self.score_mode).lower()
         if score_mode not in ("dsa", "msa"):
@@ -363,6 +409,11 @@ class _B12XIndexerPagedScratchLayout:
     gather_k_rows: int
     fused_pack_elements: int
     fused_state_words: int
+    grouped_num_ctas: int = 0
+    grouped_carry_slots: int = 0
+    grouped_carry_pairs_elements: int = 0
+    grouped_split_counts_elements: int = 0
+    grouped_meta_words: int = 0
     gather_k_quant_offset_bytes: int
     gather_k_scale_offset_bytes: int
     contiguous_lengths_offset_bytes: int
@@ -376,6 +427,9 @@ class _B12XIndexerPagedScratchLayout:
     fused_pack_values_offset_bytes: int
     fused_pack_indices_offset_bytes: int
     fused_merge_state_offset_bytes: int
+    grouped_carry_pairs_offset_bytes: int = 0
+    grouped_split_counts_offset_bytes: int = 0
+    grouped_group_meta_offset_bytes: int = 0
     msa_page_scores_offset_bytes: int
     msa_block_scores_offset_bytes: int
     msa_q2k_indices_offset_bytes: int
@@ -441,6 +495,8 @@ class B12XIndexerPagedScratch:
     stream_scorer_ctas: int
     fused_ctas_per_group: int = 1
     fused_merge_threshold: int = 0
+    grouped_num_ctas: int = 0
+    grouped_carry_slots: int = 0
     reserve_sms: int = 0
     active_sm_count: int = 0
     shared_page_table: bool = False
@@ -461,6 +517,9 @@ class B12XIndexerPagedScratch:
     fused_indexer_pack_indices: torch.Tensor | None = None
     fused_indexer_merge_state: torch.Tensor | None = None
     fused_indexer_merge_state_preinitialized: bool = False
+    grouped_carry_pairs: torch.Tensor | None = None
+    grouped_split_counts: torch.Tensor | None = None
+    grouped_group_meta: torch.Tensor | None = None
     msa_page_scores: torch.Tensor | None = None
     msa_block_scores: torch.Tensor | None = None
     msa_q2k_indices: torch.Tensor | None = None
@@ -482,6 +541,7 @@ class B12XIndexerPagedScratch:
         expected_num_q_heads: int | None = None,
         shared_page_table: bool | None = None,
         output_physical_slots: bool = False,
+        request_ids: torch.Tensor | None = None,
     ) -> "B12XIndexerPagedBinding":
         if shared_page_table is None:
             shared_page_table = bool(self.shared_page_table)
@@ -494,6 +554,7 @@ class B12XIndexerPagedScratch:
             expected_num_q_heads=expected_num_q_heads,
             shared_page_table=shared_page_table,
             output_physical_slots=output_physical_slots,
+            request_ids=request_ids,
         )
 
     def bind_msa(
@@ -594,6 +655,30 @@ class B12XIndexerPagedScratch:
             self.fused_indexer_pack_values,
             self.fused_indexer_pack_indices,
             self.fused_indexer_merge_state,
+        )
+
+    def get_grouped_indexer_scratch(
+        self,
+        *,
+        topk: int,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        topk = int(topk)
+        if topk <= 0 or topk > int(self.topk):
+            raise ValueError(
+                f"grouped indexer topk must be in [1, {int(self.topk)}], got {topk}"
+            )
+        if (
+            self.grouped_carry_pairs is None
+            or self.grouped_split_counts is None
+            or self.grouped_group_meta is None
+        ):
+            raise RuntimeError(
+                "paged indexer scratch is missing grouped decode buffers"
+            )
+        return (
+            self.grouped_carry_pairs,
+            self.grouped_split_counts,
+            self.grouped_group_meta,
         )
 
     def get_indexer_gather_outputs(
@@ -729,6 +814,7 @@ class B12XIndexerPagedBinding:
     route: str = INDEXER_PAGED_ROUTE_TILED
     supertile_k: int | None = None
     prefill_block_k: int | None = None
+    request_ids: torch.Tensor | None = None
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -854,6 +940,26 @@ def _resolve_indexer_paged_route(
     if device.type == "cuda":
         props = torch.cuda.get_device_properties(device)
         compute_capability = (int(props.major), int(props.minor))
+    from b12x.attention.dsa_indexer.fp8_grouped_decode import (
+        validate_fp8_grouped_decode_eligibility,
+    )
+
+    if validate_fp8_grouped_decode_eligibility(
+        route=route,
+        mode=str(caps.mode),
+        shared_page_table=bool(caps.shared_page_table),
+        has_request_ids=bool(caps.has_request_ids),
+        num_heads=int(caps.num_q_heads),
+        head_dim=_PAGED_INDEX_HEAD_DIM,
+        page_size=int(caps.page_size),
+        topk=int(caps.topk),
+        score_mode=str(caps.score_mode),
+        output_physical_slots=bool(caps.output_physical_slots),
+        k_cache_row_stride=caps.k_cache_row_stride,
+        k_cache_alignment=caps.k_cache_alignment,
+        q_fp8_alignment=caps.q_fp8_alignment,
+    ):
+        return INDEXER_PAGED_ROUTE_GROUPED, None
     if route == INDEXER_PAGED_ROUTE_AUTO:
         if bool(caps.shared_page_table) or str(caps.mode) == "prefill":
             route = INDEXER_PAGED_ROUTE_PACKED_CONTIGUOUS
@@ -951,22 +1057,6 @@ def _indexer_paged_scratch_layout(
         caps,
         supertile_tokens=supertile_tokens,
     )
-    supertile_pages = max(1, supertile_tokens // page_size)
-    max_chunks = max(
-        1,
-        (int(caps.max_page_table_width) + supertile_pages - 1) // supertile_pages,
-    )
-    num_q_tiles = (
-        max_q_rows + _PAGED_INDEX_TILE_BLOCK_Q - 1
-    ) // _PAGED_INDEX_TILE_BLOCK_Q
-    num_k_tiles = supertile_tokens // _PAGED_INDEX_TILE_BLOCK_K
-    tile_logits_elements = max(
-        1,
-        num_q_tiles
-        * num_k_tiles
-        * _PAGED_INDEX_TILE_BLOCK_Q
-        * _PAGED_INDEX_TILE_BLOCK_K,
-    )
     device = torch.device(caps.device)
     if device.type == "cuda":
         num_sms = effective_cooperative_sms(
@@ -984,33 +1074,87 @@ def _indexer_paged_scratch_layout(
     fused_merge_threshold = 0
     fused_pack_elements = 0
     fused_state_words = 0
-    if route == INDEXER_PAGED_ROUTE_FUSED:
-        from b12x.attention.dsa_indexer.fused_indexer import (
-            fused_indexer_scratch_capacity,
-            resolve_fused_merge_threshold,
+    grouped_num_ctas = 0
+    grouped_carry_slots = 0
+    grouped_carry_pairs_elements = 0
+    grouped_split_counts_elements = 0
+    grouped_meta_words = 0
+    if route == INDEXER_PAGED_ROUTE_GROUPED:
+        from b12x.attention.dsa_indexer.fp8_grouped_decode import (
+            fp8_grouped_decode_carry_slots,
+            fp8_grouped_decode_num_ctas,
+            fp8_grouped_decode_scratch_shapes,
         )
 
-        fused_ctas_per_group = max(
-            1,
-            min(
-                int(caps.max_page_table_width),
-                int(num_sms) // max(1, max_q_rows),
-            ),
+        # Sequence-length-independent fixed scratch for grouped planar-FP8 decode.
+        max_chunks = 1
+        tile_logits_elements = 0
+        gather_k_rows = 0
+        grouped_num_ctas = fp8_grouped_decode_num_ctas(
+            max_q_rows=max_q_rows,
+            device=device,
+            reserve_sms=caps.reserve_sms,
+            available_sms=caps.active_sm_count or None,
         )
-        fused_merge_threshold = resolve_fused_merge_threshold(
-            caps.fused_merge,
-            ctas_per_group=fused_ctas_per_group,
-            num_heads=int(caps.num_q_heads),
+        grouped_carry_slots = fp8_grouped_decode_carry_slots(max_q_rows)
+        (
+            (carry_shape, _),
+            (counts_shape, _),
+            (meta_shape, _),
+        ) = fp8_grouped_decode_scratch_shapes(
+            max_q_rows=max_q_rows,
             topk=int(caps.topk),
+            num_ctas=grouped_num_ctas,
         )
-        fused_pack_elements, fused_state_words = fused_indexer_scratch_capacity(
-            max_q_rows,
-            int(caps.topk),
-            int(num_sms),
+        grouped_carry_pairs_elements = int(carry_shape[0])
+        grouped_split_counts_elements = int(counts_shape[0])
+        grouped_meta_words = int(meta_shape[0])
+    else:
+        supertile_pages = max(1, supertile_tokens // page_size)
+        max_chunks = max(
+            1,
+            (int(caps.max_page_table_width) + supertile_pages - 1) // supertile_pages,
         )
-    gather_k_rows = (
-        int(supertile_tokens) if route == INDEXER_PAGED_ROUTE_PACKED_CONTIGUOUS else 0
-    )
+        num_q_tiles = (
+            max_q_rows + _PAGED_INDEX_TILE_BLOCK_Q - 1
+        ) // _PAGED_INDEX_TILE_BLOCK_Q
+        num_k_tiles = supertile_tokens // _PAGED_INDEX_TILE_BLOCK_K
+        tile_logits_elements = max(
+            1,
+            num_q_tiles
+            * num_k_tiles
+            * _PAGED_INDEX_TILE_BLOCK_Q
+            * _PAGED_INDEX_TILE_BLOCK_K,
+        )
+        if route == INDEXER_PAGED_ROUTE_FUSED:
+            from b12x.attention.dsa_indexer.fused_indexer import (
+                fused_indexer_scratch_capacity,
+                resolve_fused_merge_threshold,
+            )
+
+            fused_ctas_per_group = max(
+                1,
+                min(
+                    int(caps.max_page_table_width),
+                    int(num_sms) // max(1, max_q_rows),
+                ),
+            )
+            fused_merge_threshold = resolve_fused_merge_threshold(
+                caps.fused_merge,
+                ctas_per_group=fused_ctas_per_group,
+                num_heads=int(caps.num_q_heads),
+                topk=int(caps.topk),
+            )
+            fused_pack_elements, fused_state_words = fused_indexer_scratch_capacity(
+                max_q_rows,
+                int(caps.topk),
+                int(num_sms),
+            )
+        gather_k_rows = (
+            int(supertile_tokens)
+            if route == INDEXER_PAGED_ROUTE_PACKED_CONTIGUOUS
+            else 0
+        )
 
     cursor = 0
     cursor = align_up(cursor, SCRATCH_ALIGN_BYTES)
@@ -1024,12 +1168,13 @@ def _indexer_paged_scratch_layout(
     )
     cursor = align_up(cursor, SCRATCH_ALIGN_BYTES)
 
+    length_rows = 0 if route == INDEXER_PAGED_ROUTE_GROUPED else max_q_rows
     contiguous_lengths_offset_bytes = cursor
-    cursor += max_q_rows * dtype_nbytes(torch.int32)
+    cursor += length_rows * dtype_nbytes(torch.int32)
     cursor = align_up(cursor, SCRATCH_ALIGN_BYTES)
 
     runtime_lengths_offset_bytes = cursor
-    cursor += max_q_rows * dtype_nbytes(torch.int32)
+    cursor += length_rows * dtype_nbytes(torch.int32)
     cursor = align_up(cursor, SCRATCH_ALIGN_BYTES)
 
     cursor = align_up(cursor, SCRATCH_ALIGN_BYTES)
@@ -1076,6 +1221,18 @@ def _indexer_paged_scratch_layout(
 
     fused_merge_state_offset_bytes = cursor
     cursor += fused_state_words * dtype_nbytes(torch.int32)
+    cursor = align_up(cursor, SCRATCH_ALIGN_BYTES)
+
+    grouped_carry_pairs_offset_bytes = cursor
+    cursor += grouped_carry_pairs_elements * dtype_nbytes(torch.uint64)
+    cursor = align_up(cursor, SCRATCH_ALIGN_BYTES)
+
+    grouped_split_counts_offset_bytes = cursor
+    cursor += grouped_split_counts_elements * dtype_nbytes(torch.int32)
+    cursor = align_up(cursor, SCRATCH_ALIGN_BYTES)
+
+    grouped_group_meta_offset_bytes = cursor
+    cursor += grouped_meta_words * dtype_nbytes(torch.int32)
     cursor = align_up(cursor, SCRATCH_ALIGN_BYTES)
 
     msa_enabled = str(caps.score_mode) == "msa"
@@ -1156,6 +1313,11 @@ def _indexer_paged_scratch_layout(
         gather_k_rows=gather_k_rows,
         fused_pack_elements=fused_pack_elements,
         fused_state_words=fused_state_words,
+        grouped_num_ctas=grouped_num_ctas,
+        grouped_carry_slots=grouped_carry_slots,
+        grouped_carry_pairs_elements=grouped_carry_pairs_elements,
+        grouped_split_counts_elements=grouped_split_counts_elements,
+        grouped_meta_words=grouped_meta_words,
         gather_k_quant_offset_bytes=gather_k_quant_offset_bytes,
         gather_k_scale_offset_bytes=gather_k_scale_offset_bytes,
         contiguous_lengths_offset_bytes=contiguous_lengths_offset_bytes,
@@ -1169,6 +1331,9 @@ def _indexer_paged_scratch_layout(
         fused_pack_values_offset_bytes=fused_pack_values_offset_bytes,
         fused_pack_indices_offset_bytes=fused_pack_indices_offset_bytes,
         fused_merge_state_offset_bytes=fused_merge_state_offset_bytes,
+        grouped_carry_pairs_offset_bytes=grouped_carry_pairs_offset_bytes,
+        grouped_split_counts_offset_bytes=grouped_split_counts_offset_bytes,
+        grouped_group_meta_offset_bytes=grouped_group_meta_offset_bytes,
         msa_page_scores_offset_bytes=msa_page_scores_offset_bytes,
         msa_block_scores_offset_bytes=msa_block_scores_offset_bytes,
         msa_q2k_indices_offset_bytes=msa_q2k_indices_offset_bytes,
@@ -1361,24 +1526,29 @@ def _materialize_indexer_paged_scratch(
     else:
         indexer_k_quant_bytes = None
         indexer_k_scales_bytes = None
-    contiguous_lengths, _ = materialize_scratch_view(
-        scratch_storage,
-        offset_bytes=layout.contiguous_lengths_offset_bytes,
-        shape=(max_q_rows,),
-        dtype=torch.int32,
-    )
-    runtime_lengths, _ = materialize_scratch_view(
-        scratch_storage,
-        offset_bytes=layout.runtime_lengths_offset_bytes,
-        shape=(max_q_rows,),
-        dtype=torch.int32,
-    )
-    tile_logits, _ = materialize_scratch_view(
-        scratch_storage,
-        offset_bytes=layout.tile_logits_offset_bytes,
-        shape=(int(layout.tile_logits_elements),),
-        dtype=torch.float32,
-    )
+    if layout.route == INDEXER_PAGED_ROUTE_GROUPED:
+        contiguous_lengths = None
+        runtime_lengths = None
+        tile_logits = None
+    else:
+        contiguous_lengths, _ = materialize_scratch_view(
+            scratch_storage,
+            offset_bytes=layout.contiguous_lengths_offset_bytes,
+            shape=(max_q_rows,),
+            dtype=torch.int32,
+        )
+        runtime_lengths, _ = materialize_scratch_view(
+            scratch_storage,
+            offset_bytes=layout.runtime_lengths_offset_bytes,
+            shape=(max_q_rows,),
+            dtype=torch.int32,
+        )
+        tile_logits, _ = materialize_scratch_view(
+            scratch_storage,
+            offset_bytes=layout.tile_logits_offset_bytes,
+            shape=(int(layout.tile_logits_elements),),
+            dtype=torch.float32,
+        )
     topk_values, _ = materialize_scratch_view(
         scratch_storage,
         offset_bytes=layout.topk_values_offset_bytes,
@@ -1438,6 +1608,30 @@ def _materialize_indexer_paged_scratch(
         fused_pack_values = None
         fused_pack_indices = None
         fused_merge_state = None
+
+    if int(layout.grouped_carry_pairs_elements) > 0:
+        grouped_carry_pairs, _ = materialize_scratch_view(
+            scratch_storage,
+            offset_bytes=layout.grouped_carry_pairs_offset_bytes,
+            shape=(int(layout.grouped_carry_pairs_elements),),
+            dtype=torch.uint64,
+        )
+        grouped_split_counts, _ = materialize_scratch_view(
+            scratch_storage,
+            offset_bytes=layout.grouped_split_counts_offset_bytes,
+            shape=(int(layout.grouped_split_counts_elements),),
+            dtype=torch.int32,
+        )
+        grouped_group_meta, _ = materialize_scratch_view(
+            scratch_storage,
+            offset_bytes=layout.grouped_group_meta_offset_bytes,
+            shape=(int(layout.grouped_meta_words),),
+            dtype=torch.int32,
+        )
+    else:
+        grouped_carry_pairs = None
+        grouped_split_counts = None
+        grouped_group_meta = None
 
     if str(caps.score_mode) == "msa":
         num_idx_heads = max(int(caps.num_idx_heads), 1)
@@ -1545,6 +1739,8 @@ def _materialize_indexer_paged_scratch(
         stream_scorer_ctas=layout.stream_scorer_ctas,
         fused_ctas_per_group=layout.fused_ctas_per_group,
         fused_merge_threshold=layout.fused_merge_threshold,
+        grouped_num_ctas=layout.grouped_num_ctas,
+        grouped_carry_slots=layout.grouped_carry_slots,
         reserve_sms=layout.reserve_sms,
         active_sm_count=layout.active_sm_count,
         shared_page_table=bool(caps.shared_page_table),
@@ -1563,6 +1759,9 @@ def _materialize_indexer_paged_scratch(
         fused_indexer_pack_indices=fused_pack_indices,
         fused_indexer_merge_state=fused_merge_state,
         fused_indexer_merge_state_preinitialized=False,
+        grouped_carry_pairs=grouped_carry_pairs,
+        grouped_split_counts=grouped_split_counts,
+        grouped_group_meta=grouped_group_meta,
         msa_page_scores=msa_page_scores,
         msa_block_scores=msa_block_scores,
         msa_q2k_indices=msa_q2k_indices,
@@ -1831,6 +2030,7 @@ def build_indexer_paged_binding(
     expected_num_q_heads: int | None = None,
     shared_page_table: bool = False,
     output_physical_slots: bool = False,
+    request_ids: torch.Tensor | None = None,
 ) -> B12XIndexerPagedBinding:
     if scratch is None:
         raise TypeError("build_indexer_paged_binding requires scratch")
@@ -1865,16 +2065,43 @@ def build_indexer_paged_binding(
             raise ValueError(
                 f"active_width must have shape (1,), got {tuple(active_width.shape)}"
             )
-    if int(real_page_table.shape[0]) != int(cache_seqlens_int32.shape[0]):
-        raise ValueError(
-            f"real_page_table rows {int(real_page_table.shape[0])} do not match "
-            f"cache_seqlens_int32 rows {int(cache_seqlens_int32.shape[0])}"
+    route = str(getattr(scratch, "route", INDEXER_PAGED_ROUTE_TILED))
+    if request_ids is not None:
+        if route != INDEXER_PAGED_ROUTE_GROUPED:
+            raise ValueError(
+                "request_ids requires a grouped planar-FP8 paged indexer scratch plan"
+            )
+        _validate_i32_contiguous(
+            request_ids,
+            scratch=scratch,
+            name="request_ids",
+            ndim=1,
         )
-    if int(real_page_table.shape[0]) > int(scratch.max_paged_q_rows):
-        raise ValueError(
-            f"real_page_table rows {int(real_page_table.shape[0])} exceed paged indexer capacity "
-            f"{scratch.max_paged_q_rows}"
-        )
+        if int(request_ids.shape[0]) != int(cache_seqlens_int32.shape[0]):
+            raise ValueError(
+                f"request_ids rows {int(request_ids.shape[0])} do not match "
+                f"cache_seqlens_int32 rows {int(cache_seqlens_int32.shape[0])}"
+            )
+        if int(cache_seqlens_int32.shape[0]) > int(scratch.max_paged_q_rows):
+            raise ValueError(
+                f"cache_seqlens_int32 rows {int(cache_seqlens_int32.shape[0])} exceed "
+                f"paged indexer capacity {scratch.max_paged_q_rows}"
+            )
+    else:
+        if route == INDEXER_PAGED_ROUTE_GROUPED:
+            raise ValueError(
+                "grouped planar-FP8 paged indexer route requires request_ids"
+            )
+        if int(real_page_table.shape[0]) != int(cache_seqlens_int32.shape[0]):
+            raise ValueError(
+                f"real_page_table rows {int(real_page_table.shape[0])} do not match "
+                f"cache_seqlens_int32 rows {int(cache_seqlens_int32.shape[0])}"
+            )
+        if int(real_page_table.shape[0]) > int(scratch.max_paged_q_rows):
+            raise ValueError(
+                f"real_page_table rows {int(real_page_table.shape[0])} exceed paged indexer capacity "
+                f"{scratch.max_paged_q_rows}"
+            )
     if int(real_page_table.shape[1]) > int(scratch.max_page_table_width):
         raise ValueError(
             f"real_page_table width {int(real_page_table.shape[1])} exceeds paged indexer capacity "
@@ -1918,9 +2145,10 @@ def build_indexer_paged_binding(
         expected_num_q_heads=expected_num_q_heads,
         shared_page_table=bool(shared_page_table),
         output_physical_slots=bool(output_physical_slots),
-        route=str(getattr(scratch, "route", INDEXER_PAGED_ROUTE_TILED)),
+        route=route,
         supertile_k=int(getattr(scratch, "paged_tile_logits_k_rows", 0)) or None,
         prefill_block_k=getattr(scratch, "prefill_block_k", None),
+        request_ids=request_ids,
     )
 
 
@@ -2219,6 +2447,7 @@ class B12XIndexerPagedScratchPlan:
         expected_num_q_heads: int | None = None,
         shared_page_table: bool | None = None,
         output_physical_slots: bool = False,
+        request_ids: torch.Tensor | None = None,
         _initialize: bool = True,
     ) -> B12XIndexerPagedBinding:
         scratch_storage = scratch_tensor(
@@ -2243,6 +2472,7 @@ class B12XIndexerPagedScratchPlan:
             expected_num_q_heads=expected_num_q_heads,
             shared_page_table=shared_page_table,
             output_physical_slots=output_physical_slots,
+            request_ids=request_ids,
         )
 
     def bind_msa(
@@ -2483,6 +2713,11 @@ def plan_indexer_scratch(
                 fused_merge=fused_merge,
                 reserve_sms=caps.reserve_sms,
                 active_sm_count=caps.active_sm_count,
+                output_physical_slots=caps.output_physical_slots,
+                has_request_ids=caps.has_request_ids,
+                k_cache_row_stride=caps.k_cache_row_stride,
+                k_cache_alignment=caps.k_cache_alignment,
+                q_fp8_alignment=caps.q_fp8_alignment,
             )
         )
     elif caps.source_layout == INDEXER_SOURCE_LAYOUT_CONTIGUOUS:
@@ -2519,6 +2754,11 @@ __all__ = [
     "B12XIndexerContiguousScratch",
     "B12XIndexerContiguousScratchCaps",
     "B12XIndexerContiguousScratchPlan",
+    "INDEXER_PAGED_ROUTE_AUTO",
+    "INDEXER_PAGED_ROUTE_FUSED",
+    "INDEXER_PAGED_ROUTE_GROUPED",
+    "INDEXER_PAGED_ROUTE_PACKED_CONTIGUOUS",
+    "INDEXER_PAGED_ROUTE_TILED",
     "INDEXER_SOURCE_LAYOUT_CONTIGUOUS",
     "INDEXER_SOURCE_LAYOUT_PAGED",
     "build_indexer_paged_binding",

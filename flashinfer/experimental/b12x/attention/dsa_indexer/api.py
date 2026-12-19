@@ -96,6 +96,7 @@ class Caps:
         if self.route not in (
             "auto",
             "paged_fused",
+            "paged_grouped",
             "paged_tiled",
             "packed_contiguous",
         ):
@@ -141,6 +142,20 @@ class Caps:
                 )
             if self.persistent_merge_state:
                 raise ValueError("FP8 indexer does not support persistent_merge_state")
+            if self.route == "paged_grouped":
+                from .fp8_grouped_decode import validate_fp8_grouped_decode_eligibility
+
+                validate_fp8_grouped_decode_eligibility(
+                    route=self.route,
+                    mode=self.mode,
+                    has_request_ids=True,
+                    num_heads=self.num_q_heads,
+                    head_dim=INDEX_HEAD_DIM,
+                    page_size=self.page_size,
+                    topk=self.topk,
+                    score_mode=self.score_mode,
+                    output_physical_slots=self.output_index_space == "physical",
+                )
             return
         if self.route not in ("auto", "paged_fused"):
             raise ValueError("MXFP4 route must be auto or paged_fused")
@@ -214,9 +229,12 @@ def bind(
     A supplied device scalar bounds scoring and must cover every row's visible
     cache length. MXFP4 selection requires the device scalar.
 
-    Only MXFP4 accepts request grouping metadata. Supply at most one of
-    ``request_ids`` (a request row per query) and ``query_start_loc`` (query
-    offsets delimiting each request).
+    MXFP4 accepts at most one of ``request_ids`` (a request row per query) and
+    ``query_start_loc`` (query offsets delimiting each request). Planar-FP8
+    decode plans accept ``request_ids`` on the grouped decode route
+    (``route="auto"`` or ``route="paged_grouped"`` with logical output,
+    ``score_mode="dsa"``, ``num_q_heads <= 14``, and ``topk <= 2048``);
+    ``query_start_loc`` remains MXFP4-only.
 
     When the plan was prepared with ``Caps(..., emit_block_outputs=True)``,
     callers must pass contiguous ``int32`` ``output_block_indices`` and
@@ -282,8 +300,8 @@ def bind(
         )
     if q_mxfp4 is not None or q_scales is not None:
         raise ValueError("FP8 prepared plan requires q_fp8 only")
-    if request_ids is not None or query_start_loc is not None:
-        raise ValueError("request grouping metadata requires an MXFP4 prepared plan")
+    if query_start_loc is not None:
+        raise ValueError("query_start_loc requires an MXFP4 prepared plan")
     if persistent_merge_state is not None:
         raise ValueError("persistent_merge_state requires an MXFP4 prepared plan")
     if (
@@ -296,6 +314,8 @@ def bind(
         )
     if (active_width is None) != (plan.query.operands["active_width"] is None):
         raise ValueError("active_width presence must match the prepared declaration")
+    if (request_ids is None) != (plan.query.operands.get("request_ids") is None):
+        raise ValueError("request_ids presence must match the prepared declaration")
     caps = state.layout.caps
     if (
         q_fp8 is None
@@ -309,6 +329,16 @@ def bind(
         )
     if int(q_fp8.shape[0]) > caps.max_q_rows or q_fp8.device != caps.device:
         raise ValueError("q_fp8 exceeds prepared DSA capacity or device")
+    if request_ids is not None and (
+        request_ids.ndim != 1
+        or request_ids.dtype != torch.int32
+        or not request_ids.is_contiguous()
+        or request_ids.device != caps.device
+        or int(request_ids.shape[0]) != int(q_fp8.shape[0])
+    ):
+        raise ValueError(
+            "request_ids must be contiguous 1-D torch.int32 matching q_fp8 rows on the plan device"
+        )
     runtime = state.bind(
         scratch=scratch,
         real_page_table=page_table,
@@ -317,6 +347,7 @@ def bind(
         expected_num_q_heads=caps.num_q_heads,
         shared_page_table=caps.shared_page_table,
         output_physical_slots=caps.output_physical_slots,
+        request_ids=request_ids,
     )
     return Binding(
         plan=plan,
@@ -421,6 +452,7 @@ def run(binding: Binding) -> torch.Tensor:
         binding.output_indices,
         binding.output_scores,
         binding.plan.handle,
+        runtime.request_ids,
     )
     return binding.output_indices
 

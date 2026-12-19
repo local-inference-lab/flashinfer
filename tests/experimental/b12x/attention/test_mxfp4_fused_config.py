@@ -33,9 +33,40 @@ def test_public_bind_request_metadata(keyword, cache_format, monkeypatch):
         output_indices=tensor,
     )
     if cache_format == "fp8":
-        with pytest.raises(ValueError, match="request grouping metadata requires"):
-            api.bind(plan, q_fp8=tensor, **args, **{keyword: metadata})
-        state.bind.assert_not_called()
+        if keyword == "query_start_loc":
+            with pytest.raises(ValueError, match="query_start_loc requires an MXFP4"):
+                api.bind(plan, q_fp8=tensor, **args, query_start_loc=metadata)
+            state.bind.assert_not_called()
+        else:
+            plan.query = SimpleNamespace(
+                operands={"active_width": object(), "request_ids": None},
+                shared_page_table=False,
+                output_physical_slots=False,
+                num_q_heads=4,
+            )
+            with pytest.raises(ValueError, match="request_ids presence must match"):
+                api.bind(plan, q_fp8=tensor, **args, request_ids=metadata)
+            state.bind.assert_not_called()
+
+            q_fp8 = torch.zeros((2, 4, 128), dtype=torch.float8_e4m3fn)
+            plan.query = SimpleNamespace(
+                operands={"active_width": object(), "request_ids": object()},
+                shared_page_table=False,
+                output_physical_slots=False,
+                num_q_heads=4,
+            )
+            state.layout = SimpleNamespace(
+                caps=SimpleNamespace(
+                    max_q_rows=2,
+                    device=q_fp8.device,
+                    num_q_heads=4,
+                    shared_page_table=False,
+                    output_physical_slots=False,
+                )
+            )
+            binding = api.bind(plan, q_fp8=q_fp8, **args, request_ids=metadata)
+            assert state.bind.call_args.kwargs["request_ids"] is metadata
+            assert binding.runtime is state.bind.return_value
     else:
         binding = api.bind(
             plan, q_mxfp4=tensor, q_scales=tensor, **args, **{keyword: metadata}

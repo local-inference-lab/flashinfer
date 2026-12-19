@@ -20,6 +20,7 @@ def select(
     indices: torch.Tensor,
     scores: torch.Tensor | None,
     handle: int,
+    request_ids: torch.Tensor | None = None,
 ) -> None:
     state = require_prepared(
         plan_from_handle(handle), "attention.dsa_indexer", query.device
@@ -34,6 +35,7 @@ def select(
         expected_num_q_heads=caps.num_q_heads,
         shared_page_table=caps.shared_page_table,
         output_physical_slots=caps.output_physical_slots,
+        request_ids=request_ids,
         _initialize=False,
     )
     state.run(
@@ -59,5 +61,6 @@ def _fake_select(
     indices,
     scores,
     handle,
+    request_ids=None,
 ):
     pass

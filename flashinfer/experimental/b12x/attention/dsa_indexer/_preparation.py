@@ -57,9 +57,9 @@ class _DsaIndexerState:
         output_scores=None,
         **_ignored,
     ):
-        if runtime.route == "paged_fused":
-            # ``run_fused_paged_indexer`` zeroes the exact ``state_need`` slice
-            # when ``merge_state_preinitialized=False``.
+        if runtime.route in ("paged_fused", "paged_grouped"):
+            # Reuse planned top-k score scratch when the caller omits output_scores
+            # so replay never allocates inside a CUDA graph.
             if output_scores is None:
                 output_scores = runtime.scratch.indexer_contiguous_topk_values[
                     : q_fp8.shape[0]
@@ -99,6 +99,8 @@ _MXFP4_OPERANDS = tuple(name for name in _OPERANDS if name != "q_fp8") + (
     "candidate_output",
     "candidate_output_lengths",
 )
+
+_FP8_OPTIONAL_OPERANDS = ("request_ids",)
 
 _MXFP4_OPTIONAL_OPERANDS = (
     "request_ids",
@@ -144,17 +146,19 @@ def invocation_from_descriptors(
             # Physical pool size is a runtime bound, not a kernel specialization.
             fields = FrozenMapping({**dict(fields), "shape": (1, *fields["shape"][1:])})
         normalized[name] = fields
-    if caps.cache_format == "mxfp4":
-        for name in _MXFP4_OPTIONAL_OPERANDS:
-            descriptor = operands.get(name)
-            if descriptor is None:
-                continue
-            fields = FrozenMapping(descriptor)
-            if set(fields) != required:
-                raise ValueError(
-                    f"DSA {name} ABI descriptor fields do not match schema"
-                )
-            normalized[name] = fields
+    optional_operands = (
+        _MXFP4_OPTIONAL_OPERANDS
+        if caps.cache_format == "mxfp4"
+        else _FP8_OPTIONAL_OPERANDS
+    )
+    for name in optional_operands:
+        descriptor = operands.get(name)
+        if descriptor is None:
+            continue
+        fields = FrozenMapping(descriptor)
+        if set(fields) != required:
+            raise ValueError(f"DSA {name} ABI descriptor fields do not match schema")
+        normalized[name] = fields
     return FrozenMapping(
         {
             "operands": FrozenMapping(normalized),
@@ -183,16 +187,20 @@ def invocation_from_tensors(caps, **tensors) -> FrozenMapping:
         }
         for name in _operand_names(caps)
     }
-    if caps.cache_format == "mxfp4":
-        for name in _MXFP4_OPTIONAL_OPERANDS:
-            value = tensors.get(name)
-            if value is not None:
-                operands[name] = {
-                    "shape": tuple(int(v) for v in value.shape),
-                    "strides": tuple(int(v) for v in value.stride()),
-                    "dtype": str(value.dtype).removeprefix("torch."),
-                    "alignment": _alignment(value),
-                }
+    optional_operands = (
+        _MXFP4_OPTIONAL_OPERANDS
+        if caps.cache_format == "mxfp4"
+        else _FP8_OPTIONAL_OPERANDS
+    )
+    for name in optional_operands:
+        value = tensors.get(name)
+        if value is not None:
+            operands[name] = {
+                "shape": tuple(int(v) for v in value.shape),
+                "strides": tuple(int(v) for v in value.stride()),
+                "dtype": str(value.dtype).removeprefix("torch."),
+                "alignment": _alignment(value),
+            }
     return invocation_from_descriptors(caps, operands=operands)
 
 
@@ -217,6 +225,15 @@ def _fake(descriptor, device):
 
 
 def _scratch_caps(query, *, device, config):
+    k_desc = query.operands.get("index_k_cache")
+    q_desc = query.operands.get("q_fp8")
+    k_cache_row_stride = (
+        None
+        if k_desc is None or not k_desc.get("strides")
+        else int(k_desc["strides"][0])
+    )
+    k_cache_alignment = None if k_desc is None else int(k_desc["alignment"])
+    q_fp8_alignment = None if q_desc is None else int(q_desc["alignment"])
     return B12XIndexerScratchCaps(
         device=device,
         source_layout=query.source_layout,
@@ -240,6 +257,10 @@ def _scratch_caps(query, *, device, config):
         num_idx_heads=query.num_idx_heads,
         reserve_sms=query.reserve_sms,
         active_sm_count=query.active_sm_count,
+        has_request_ids=query.operands.get("request_ids") is not None,
+        k_cache_row_stride=k_cache_row_stride,
+        k_cache_alignment=k_cache_alignment,
+        q_fp8_alignment=q_fp8_alignment,
     )
 
 
@@ -273,6 +294,8 @@ def compile_indexer(query_payload, config_payload, ordinal):
     gathered: dict[object, object] = {}
     with FakeTensorMode(), compile_only_launches(), observe_launchers() as resolved:
         values = {name: _fake(descriptors[name], device) for name in _OPERANDS}
+        for name in _FP8_OPTIONAL_OPERANDS:
+            values[name] = _fake(descriptors.get(name), device)
         layout = plan_indexer_scratch(
             _scratch_caps(query, device=device, config=config),
             fused_merge=config.fused_merge,
@@ -288,6 +311,7 @@ def compile_indexer(query_payload, config_payload, ordinal):
             expected_num_q_heads=query.num_q_heads,
             shared_page_table=query.shared_page_table,
             output_physical_slots=query.output_physical_slots,
+            request_ids=values["request_ids"],
             _initialize=False,
         )
         index_topk_fp8(
@@ -303,7 +327,7 @@ def compile_indexer(query_payload, config_payload, ordinal):
             allow_transient_fold_buffers=False,
             launcher_sink=gathered,
         )
-        if binding.route != "paged_fused":
+        if binding.route not in ("paged_fused", "paged_grouped"):
             # A single live supertile combines the first and final top-k arms.
             short_width = min(
                 query.max_page_table_width,
@@ -366,6 +390,16 @@ def compile_indexer(query_payload, config_payload, ordinal):
         for key, value in gathered.items()
         if isinstance(key, tuple) and key[0] in ("tiled", "row")
     }
+    if route == "paged_grouped":
+        if len(resolved) != 3:
+            raise RuntimeError(
+                "prepared grouped FP8 DSA route did not resolve three launchers"
+            )
+        return {
+            "grouped_build": resolved[0],
+            "grouped_score": resolved[1],
+            "grouped_merge": resolved[2],
+        }
     if route == "paged_fused":
         if len(resolved) != 1:
             raise RuntimeError("prepared fused DSA route did not resolve one launcher")
@@ -431,13 +465,56 @@ def _query(caps, invocation):
                 ),
             }
         )
-    if caps.cache_format != "mxfp4" and any(
-        name not in operands or operands[name] is None
-        for name in _OPERANDS
-        if name not in {"active_width", "output_scores"}
-    ):
-        raise ValueError(
-            "DSA FP8 declarations require invocation_from_tensors metadata"
+    if caps.cache_format != "mxfp4":
+        if any(
+            name not in operands or operands[name] is None
+            for name in _OPERANDS
+            if name not in {"active_width", "output_scores"}
+        ):
+            raise ValueError(
+                "DSA FP8 declarations require invocation_from_tensors metadata"
+            )
+        route = str(invocation.get("route", getattr(caps, "route", "auto")))
+        req_desc = operands.get("request_ids")
+        has_request_ids = req_desc is not None
+        if has_request_ids:
+            req_shape = tuple(int(v) for v in req_desc["shape"])
+            req_strides = tuple(int(v) for v in req_desc["strides"])
+            if (
+                len(req_shape) != 1
+                or req_strides != (1,)
+                or str(req_desc["dtype"]) != "int32"
+            ):
+                raise ValueError(
+                    "FP8 DSA request_ids must be contiguous 1-D int32 metadata"
+                )
+            q_rows = int(operands["q_fp8"]["shape"][0])
+            len_rows = int(operands["cache_lengths"]["shape"][0])
+            if req_shape[0] != q_rows or req_shape[0] != len_rows:
+                raise ValueError(
+                    f"FP8 DSA request_ids rows {req_shape[0]} must match q_fp8 ({q_rows}) "
+                    f"and cache_lengths ({len_rows})"
+                )
+        from .fp8_grouped_decode import validate_fp8_grouped_decode_eligibility
+
+        k_desc = operands["index_k_cache"]
+        q_desc = operands["q_fp8"]
+        validate_fp8_grouped_decode_eligibility(
+            route=route,
+            mode=caps.mode,
+            has_request_ids=has_request_ids,
+            num_heads=caps.num_q_heads,
+            page_size=int(invocation.get("page_size", caps.page_size)),
+            topk=caps.topk,
+            score_mode=str(
+                invocation.get("score_mode", getattr(caps, "score_mode", "dsa"))
+            ),
+            output_physical_slots=caps.output_index_space == "physical",
+            k_cache_row_stride=(
+                int(k_desc["strides"][0]) if k_desc.get("strides") else None
+            ),
+            k_cache_alignment=int(k_desc["alignment"]),
+            q_fp8_alignment=int(q_desc["alignment"]),
         )
     active_sm_count = 0
     if caps.device.type == "cuda":
