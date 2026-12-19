@@ -255,7 +255,7 @@ def main() -> None:
     )
     parser.add_argument(
         "--route",
-        choices=("auto", "packed-contiguous", "paged-tiled"),
+        choices=("auto", "packed-contiguous", "paged-tiled", "prefill-fused"),
         default="auto",
         help="force the paged prefill route; auto uses production policy",
     )
@@ -530,6 +530,10 @@ def main() -> None:
     )
     bench_mode = str(args.mode)
     requested_route = str(args.route).replace("-", "_")
+    if bench_mode == "supertile-logits" and requested_route == "prefill_fused":
+        raise ValueError(
+            "supertile-logits mode is incompatible with route=prefill-fused"
+        )
     topk = int(args.topk)
     output_physical_slots = str(args.output_index_space) == "physical"
     requested_supertile_k = int(args.supertile_k)
@@ -607,7 +611,12 @@ def main() -> None:
     out_scores = torch.empty((rows, topk), dtype=torch.float32, device=device)
     indices_only_scratch_scores = None
     untouched_scratch_scores = None
-    if args.check and args.indices_only and bench_mode == "supertile-topk":
+    if (
+        args.check
+        and args.indices_only
+        and bench_mode == "supertile-topk"
+        and binding.scratch.indexer_contiguous_topk_values is not None
+    ):
         # index_topk_fp8 receives no output score tensor in indices-only mode.
         # Its terminal fold instead targets the binding-owned workspace slice,
         # so validate that exact slice rather than unrelated caller storage.

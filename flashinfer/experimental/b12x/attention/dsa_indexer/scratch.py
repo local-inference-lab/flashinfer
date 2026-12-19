@@ -53,6 +53,7 @@ INDEXER_PAGED_ROUTE_AUTO = "auto"
 INDEXER_PAGED_ROUTE_FUSED = "paged_fused"
 INDEXER_PAGED_ROUTE_TILED = "paged_tiled"
 INDEXER_PAGED_ROUTE_PACKED_CONTIGUOUS = "packed_contiguous"
+INDEXER_PAGED_ROUTE_PREFILL_FUSED = "prefill_fused"
 INDEXER_SOURCE_LAYOUT_PAGED = "paged"
 INDEXER_SOURCE_LAYOUT_CONTIGUOUS = "contiguous"
 _INDEXER_PAGED_ROUTES = frozenset(
@@ -61,6 +62,7 @@ _INDEXER_PAGED_ROUTES = frozenset(
         INDEXER_PAGED_ROUTE_FUSED,
         INDEXER_PAGED_ROUTE_TILED,
         INDEXER_PAGED_ROUTE_PACKED_CONTIGUOUS,
+        INDEXER_PAGED_ROUTE_PREFILL_FUSED,
     }
 )
 _INDEXER_SOURCE_LAYOUTS = frozenset(
@@ -112,6 +114,9 @@ class B12XIndexerScratchCaps:
     candidate_topk_blocks: int = 0
     reserve_sms: int = 0
     active_sm_count: int = 0
+    index_k_cache_row_stride: int | None = None
+    index_k_cache_alignment: int | None = None
+    q_fp8_alignment: int | None = None
 
     def __post_init__(self) -> None:
         device = torch.device(self.device)
@@ -236,6 +241,9 @@ class B12XIndexerPagedScratchCaps:
     fused_merge: str = FUSED_MERGE_AUTO
     reserve_sms: int = 0
     active_sm_count: int = 0
+    index_k_cache_row_stride: int | None = None
+    index_k_cache_alignment: int | None = None
+    q_fp8_alignment: int | None = None
 
     def __post_init__(self) -> None:
         if self.fused_merge not in FUSED_MERGE_CHOICES:
@@ -363,6 +371,11 @@ class _B12XIndexerPagedScratchLayout:
     gather_k_rows: int
     fused_pack_elements: int
     fused_state_words: int
+    prefill_fused_num_ctas: int = 0
+    prefill_fused_q_tile: int = 0
+    prefill_fused_carry_cap: int = 0
+    prefill_fused_carry_elements: int = 0
+    prefill_fused_carry_offset_bytes: int = 0
     gather_k_quant_offset_bytes: int
     gather_k_scale_offset_bytes: int
     contiguous_lengths_offset_bytes: int
@@ -461,6 +474,10 @@ class B12XIndexerPagedScratch:
     fused_indexer_pack_indices: torch.Tensor | None = None
     fused_indexer_merge_state: torch.Tensor | None = None
     fused_indexer_merge_state_preinitialized: bool = False
+    prefill_fused_num_ctas: int = 0
+    prefill_fused_q_tile: int = 0
+    prefill_fused_carry_cap: int = 0
+    prefill_fused_carry_pairs: torch.Tensor | None = None
     msa_page_scores: torch.Tensor | None = None
     msa_block_scores: torch.Tensor | None = None
     msa_q2k_indices: torch.Tensor | None = None
@@ -632,6 +649,13 @@ class B12XIndexerPagedScratch:
                 f"{int(self.indexer_contiguous_lengths.shape[0])}"
             )
         return self.indexer_contiguous_lengths.narrow(0, 0, row_count)
+
+    def get_prefill_fused_carry_scratch(self) -> torch.Tensor:
+        if self.prefill_fused_carry_pairs is None:
+            raise RuntimeError(
+                "paged indexer scratch is missing prefill_fused carry scratch"
+            )
+        return self.prefill_fused_carry_pairs
 
     def get_paged_indexer_runtime_lengths(self, *, row_count: int) -> torch.Tensor:
         if self.paged_indexer_runtime_lengths is None:
@@ -856,7 +880,28 @@ def _resolve_indexer_paged_route(
         compute_capability = (int(props.major), int(props.minor))
     if route == INDEXER_PAGED_ROUTE_AUTO:
         if bool(caps.shared_page_table) or str(caps.mode) == "prefill":
-            route = INDEXER_PAGED_ROUTE_PACKED_CONTIGUOUS
+            from b12x.attention.dsa_indexer.fp8_prefill_fused import (
+                resolve_fp8_prefill_fused_auto,
+            )
+
+            width = int(caps.max_page_table_width) * int(caps.page_size)
+            if resolve_fp8_prefill_fused_auto(
+                num_heads=int(caps.num_q_heads),
+                head_dim=_PAGED_INDEX_HEAD_DIM,
+                page_size=int(caps.page_size),
+                topk=int(caps.topk),
+                max_q_rows=int(caps.max_q_rows),
+                max_width_tokens=int(width),
+                shared_page_table=bool(caps.shared_page_table),
+                compute_capability=compute_capability,
+                score_mode=str(caps.score_mode),
+                k_cache_row_stride=caps.index_k_cache_row_stride,
+                k_cache_alignment=caps.index_k_cache_alignment,
+                q_fp8_alignment=caps.q_fp8_alignment,
+            ):
+                route = INDEXER_PAGED_ROUTE_PREFILL_FUSED
+            else:
+                route = INDEXER_PAGED_ROUTE_PACKED_CONTIGUOUS
         else:
             route = INDEXER_PAGED_ROUTE_TILED
             if os.getenv("B12X_FUSED_INDEXER", "1") != "0":
@@ -920,6 +965,29 @@ def _resolve_indexer_paged_route(
                 "fused paged indexer route is not available for the planned caps: "
                 f"max_q_rows={int(caps.max_q_rows)}, topk={int(caps.topk)}, "
                 f"width={width}, num_q_heads={int(caps.num_q_heads)}"
+            )
+    elif route == INDEXER_PAGED_ROUTE_PREFILL_FUSED:
+        from b12x.attention.dsa_indexer.fp8_prefill_fused import (
+            supports_fp8_prefill_fused,
+        )
+
+        if not supports_fp8_prefill_fused(
+            num_heads=int(caps.num_q_heads),
+            head_dim=_PAGED_INDEX_HEAD_DIM,
+            page_size=int(caps.page_size),
+            topk=int(caps.topk),
+            shared_page_table=bool(caps.shared_page_table),
+            score_mode=str(caps.score_mode),
+            k_cache_row_stride=caps.index_k_cache_row_stride,
+            k_cache_alignment=caps.index_k_cache_alignment,
+            q_fp8_alignment=caps.q_fp8_alignment,
+        ):
+            raise ValueError(
+                "prefill_fused paged indexer route is not available for the planned caps: "
+                f"max_q_rows={int(caps.max_q_rows)}, topk={int(caps.topk)}, "
+                f"page_size={int(caps.page_size)}, num_q_heads={int(caps.num_q_heads)}, "
+                f"shared_page_table={bool(caps.shared_page_table)}, "
+                f"score_mode={caps.score_mode!r}"
             )
     elif route != INDEXER_PAGED_ROUTE_TILED:
         raise ValueError(f"unsupported indexer paged route {route!r}")
@@ -1008,6 +1076,33 @@ def _indexer_paged_scratch_layout(
             int(caps.topk),
             int(num_sms),
         )
+    prefill_fused_num_ctas = 0
+    prefill_fused_q_tile = 0
+    prefill_fused_carry_cap = 0
+    prefill_fused_carry_elements = 0
+    reserve_tiled_buffers = route != INDEXER_PAGED_ROUTE_PREFILL_FUSED
+    if route == INDEXER_PAGED_ROUTE_PREFILL_FUSED:
+        from b12x.attention.dsa_indexer.fp8_prefill_fused import (
+            fp8_prefill_fused_scratch_shapes,
+        )
+
+        (
+            prefill_fused_num_ctas,
+            prefill_fused_q_tile,
+            prefill_fused_carry_cap,
+        ) = fp8_prefill_fused_scratch_shapes(
+            max_q_rows=max_q_rows,
+            num_heads=int(caps.num_q_heads),
+            topk=int(caps.topk),
+            device=caps.device,
+            reserve_sms=caps.reserve_sms,
+            available_sms=caps.active_sm_count or None,
+        )
+        prefill_fused_carry_elements = (
+            prefill_fused_num_ctas * prefill_fused_q_tile * prefill_fused_carry_cap
+        )
+        tile_logits_elements = 0
+        max_chunks = 1
     gather_k_rows = (
         int(supertile_tokens) if route == INDEXER_PAGED_ROUTE_PACKED_CONTIGUOUS else 0
     )
@@ -1025,12 +1120,14 @@ def _indexer_paged_scratch_layout(
     cursor = align_up(cursor, SCRATCH_ALIGN_BYTES)
 
     contiguous_lengths_offset_bytes = cursor
-    cursor += max_q_rows * dtype_nbytes(torch.int32)
-    cursor = align_up(cursor, SCRATCH_ALIGN_BYTES)
+    if reserve_tiled_buffers:
+        cursor += max_q_rows * dtype_nbytes(torch.int32)
+        cursor = align_up(cursor, SCRATCH_ALIGN_BYTES)
 
     runtime_lengths_offset_bytes = cursor
-    cursor += max_q_rows * dtype_nbytes(torch.int32)
-    cursor = align_up(cursor, SCRATCH_ALIGN_BYTES)
+    if reserve_tiled_buffers:
+        cursor += max_q_rows * dtype_nbytes(torch.int32)
+        cursor = align_up(cursor, SCRATCH_ALIGN_BYTES)
 
     cursor = align_up(cursor, SCRATCH_ALIGN_BYTES)
     tile_logits_offset_bytes = cursor
@@ -1038,17 +1135,19 @@ def _indexer_paged_scratch_layout(
     cursor = align_up(cursor, SCRATCH_ALIGN_BYTES)
 
     topk_values_offset_bytes = cursor
-    cursor += max_q_rows * int(caps.topk) * dtype_nbytes(torch.float32)
-    cursor = align_up(cursor, SCRATCH_ALIGN_BYTES)
+    if reserve_tiled_buffers:
+        cursor += max_q_rows * int(caps.topk) * dtype_nbytes(torch.float32)
+        cursor = align_up(cursor, SCRATCH_ALIGN_BYTES)
 
     topk_indices_offset_bytes = cursor
-    cursor += max_q_rows * int(caps.topk) * dtype_nbytes(torch.int32)
-    cursor = align_up(cursor, SCRATCH_ALIGN_BYTES)
+    if reserve_tiled_buffers:
+        cursor += max_q_rows * int(caps.topk) * dtype_nbytes(torch.int32)
+        cursor = align_up(cursor, SCRATCH_ALIGN_BYTES)
 
     # Streaming-fold carry double-buffer: two (M, topk) halves ping-pong across
     # supertile chunks (replaces the old max_chunks-deep candidate slab and the
     # merge_positions buffer, both of which the merge step required).
-    fold_carry_chunks = 2 if int(max_chunks) > 1 else 0
+    fold_carry_chunks = 2 if (reserve_tiled_buffers and int(max_chunks) > 1) else 0
 
     candidate_values_offset_bytes = cursor
     cursor += (
@@ -1076,6 +1175,10 @@ def _indexer_paged_scratch_layout(
 
     fused_merge_state_offset_bytes = cursor
     cursor += fused_state_words * dtype_nbytes(torch.int32)
+    cursor = align_up(cursor, SCRATCH_ALIGN_BYTES)
+
+    prefill_fused_carry_offset_bytes = cursor
+    cursor += prefill_fused_carry_elements * dtype_nbytes(torch.int64)
     cursor = align_up(cursor, SCRATCH_ALIGN_BYTES)
 
     msa_enabled = str(caps.score_mode) == "msa"
@@ -1156,6 +1259,11 @@ def _indexer_paged_scratch_layout(
         gather_k_rows=gather_k_rows,
         fused_pack_elements=fused_pack_elements,
         fused_state_words=fused_state_words,
+        prefill_fused_num_ctas=prefill_fused_num_ctas,
+        prefill_fused_q_tile=prefill_fused_q_tile,
+        prefill_fused_carry_cap=prefill_fused_carry_cap,
+        prefill_fused_carry_elements=prefill_fused_carry_elements,
+        prefill_fused_carry_offset_bytes=prefill_fused_carry_offset_bytes,
         gather_k_quant_offset_bytes=gather_k_quant_offset_bytes,
         gather_k_scale_offset_bytes=gather_k_scale_offset_bytes,
         contiguous_lengths_offset_bytes=contiguous_lengths_offset_bytes,
@@ -1361,39 +1469,49 @@ def _materialize_indexer_paged_scratch(
     else:
         indexer_k_quant_bytes = None
         indexer_k_scales_bytes = None
-    contiguous_lengths, _ = materialize_scratch_view(
-        scratch_storage,
-        offset_bytes=layout.contiguous_lengths_offset_bytes,
-        shape=(max_q_rows,),
-        dtype=torch.int32,
-    )
-    runtime_lengths, _ = materialize_scratch_view(
-        scratch_storage,
-        offset_bytes=layout.runtime_lengths_offset_bytes,
-        shape=(max_q_rows,),
-        dtype=torch.int32,
-    )
-    tile_logits, _ = materialize_scratch_view(
-        scratch_storage,
-        offset_bytes=layout.tile_logits_offset_bytes,
-        shape=(int(layout.tile_logits_elements),),
-        dtype=torch.float32,
-    )
-    topk_values, _ = materialize_scratch_view(
-        scratch_storage,
-        offset_bytes=layout.topk_values_offset_bytes,
-        shape=(max_q_rows, topk),
-        dtype=torch.float32,
-    )
-    topk_indices, _ = materialize_scratch_view(
-        scratch_storage,
-        offset_bytes=layout.topk_indices_offset_bytes,
-        shape=(max_q_rows, topk),
-        dtype=torch.int32,
-    )
+    reserve_tiled_buffers = layout.route != INDEXER_PAGED_ROUTE_PREFILL_FUSED
+    if reserve_tiled_buffers:
+        contiguous_lengths, _ = materialize_scratch_view(
+            scratch_storage,
+            offset_bytes=layout.contiguous_lengths_offset_bytes,
+            shape=(max_q_rows,),
+            dtype=torch.int32,
+        )
+        runtime_lengths, _ = materialize_scratch_view(
+            scratch_storage,
+            offset_bytes=layout.runtime_lengths_offset_bytes,
+            shape=(max_q_rows,),
+            dtype=torch.int32,
+        )
+        tile_logits, _ = materialize_scratch_view(
+            scratch_storage,
+            offset_bytes=layout.tile_logits_offset_bytes,
+            shape=(int(layout.tile_logits_elements),),
+            dtype=torch.float32,
+        )
+        topk_values, _ = materialize_scratch_view(
+            scratch_storage,
+            offset_bytes=layout.topk_values_offset_bytes,
+            shape=(max_q_rows, topk),
+            dtype=torch.float32,
+        )
+        topk_indices, _ = materialize_scratch_view(
+            scratch_storage,
+            offset_bytes=layout.topk_indices_offset_bytes,
+            shape=(max_q_rows, topk),
+            dtype=torch.int32,
+        )
+    else:
+        contiguous_lengths = None
+        runtime_lengths = None
+        tile_logits = None
+        topk_values = None
+        topk_indices = None
     # Streaming-fold carry double-buffer (two halves) when chunking is possible;
     # otherwise no carry buffer. merge_positions is gone with the merge step.
-    fold_carry_chunks = 2 if int(layout.max_chunks) > 1 else 0
+    fold_carry_chunks = (
+        2 if (reserve_tiled_buffers and int(layout.max_chunks) > 1) else 0
+    )
     if fold_carry_chunks:
         candidate_values, _ = materialize_scratch_view(
             scratch_storage,
@@ -1438,6 +1556,20 @@ def _materialize_indexer_paged_scratch(
         fused_pack_values = None
         fused_pack_indices = None
         fused_merge_state = None
+
+    if int(layout.prefill_fused_carry_elements) > 0:
+        prefill_fused_carry_pairs, _ = materialize_scratch_view(
+            scratch_storage,
+            offset_bytes=layout.prefill_fused_carry_offset_bytes,
+            shape=(
+                int(layout.prefill_fused_num_ctas),
+                int(layout.prefill_fused_q_tile),
+                int(layout.prefill_fused_carry_cap),
+            ),
+            dtype=torch.int64,
+        )
+    else:
+        prefill_fused_carry_pairs = None
 
     if str(caps.score_mode) == "msa":
         num_idx_heads = max(int(caps.num_idx_heads), 1)
@@ -1563,6 +1695,10 @@ def _materialize_indexer_paged_scratch(
         fused_indexer_pack_indices=fused_pack_indices,
         fused_indexer_merge_state=fused_merge_state,
         fused_indexer_merge_state_preinitialized=False,
+        prefill_fused_num_ctas=int(layout.prefill_fused_num_ctas),
+        prefill_fused_q_tile=int(layout.prefill_fused_q_tile),
+        prefill_fused_carry_cap=int(layout.prefill_fused_carry_cap),
+        prefill_fused_carry_pairs=prefill_fused_carry_pairs,
         msa_page_scores=msa_page_scores,
         msa_block_scores=msa_block_scores,
         msa_q2k_indices=msa_q2k_indices,
@@ -2483,6 +2619,9 @@ def plan_indexer_scratch(
                 fused_merge=fused_merge,
                 reserve_sms=caps.reserve_sms,
                 active_sm_count=caps.active_sm_count,
+                index_k_cache_row_stride=caps.index_k_cache_row_stride,
+                index_k_cache_alignment=caps.index_k_cache_alignment,
+                q_fp8_alignment=caps.q_fp8_alignment,
             )
         )
     elif caps.source_layout == INDEXER_SOURCE_LAYOUT_CONTIGUOUS:

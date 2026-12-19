@@ -98,6 +98,7 @@ class Caps:
             "paged_fused",
             "paged_tiled",
             "packed_contiguous",
+            "prefill_fused",
         ):
             raise ValueError("unsupported DSA route")
         object.__setattr__(
@@ -296,6 +297,19 @@ def bind(
         )
     if (active_width is None) != (plan.query.operands["active_width"] is None):
         raise ValueError("active_width presence must match the prepared declaration")
+    if state.layout.layout.route == "prefill_fused":
+        if (output_scores is None) != (plan.query.operands["output_scores"] is None):
+            raise ValueError(
+                "output_scores presence must match the prepared declaration for prefill_fused"
+            )
+        expected_weights_dtype = getattr(
+            torch, plan.query.operands["query_weights"]["dtype"]
+        )
+        if query_weights.dtype != expected_weights_dtype:
+            raise ValueError(
+                "query_weights dtype must match the prepared declaration for prefill_fused: "
+                f"expected {expected_weights_dtype}, got {query_weights.dtype}"
+            )
     caps = state.layout.caps
     if (
         q_fp8 is None

@@ -923,6 +923,35 @@ def index_topk_fp8(
         )
         return idx
 
+    if route == "prefill_fused":
+        if not bool(metadata.shared_page_table):
+            raise RuntimeError(
+                "fused prefill paged indexer route requires a shared page table"
+            )
+        from b12x.attention.dsa_indexer.fp8_prefill_fused import (
+            run_fp8_prefill_fused,
+        )
+
+        carry_pairs = scratch.get_prefill_fused_carry_scratch()
+        idx, _ = run_fp8_prefill_fused(
+            q_fp8=q_fp8,
+            weights=weights,
+            index_k_cache=index_k_cache,
+            real_page_table=metadata.real_page_table,
+            seqlens=metadata.cache_seqlens_int32,
+            carry_pairs=carry_pairs,
+            out_indices=out_indices,
+            out_scores=out_scores,
+            active_width=binding_active_width,
+            topk=topk,
+            q_tile=int(scratch.prefill_fused_q_tile),
+            carry_cap=int(scratch.prefill_fused_carry_cap),
+            num_ctas=int(scratch.prefill_fused_num_ctas),
+            output_physical_slots=output_physical_slots,
+            launcher=None if launchers is None else launchers["prefill_fused"],
+        )
+        return idx
+
     if supertile_k is None:
         supertile_k = getattr(binding, "supertile_k", None)
     if supertile_k is None:
