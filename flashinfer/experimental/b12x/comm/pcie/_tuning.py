@@ -83,6 +83,23 @@ TUNING = make_fixed_contract(
 _validate_fixed_query = TUNING.validate_query
 
 
+def _validate_sm_p2p_launch_geometry(
+    query: PcieQuery, *, label: str, max_blocks: int
+) -> None:
+    threads = query.call.get("threads")
+    blocks = query.call.get("blocks")
+    if (
+        type(threads) is not int
+        or threads < query.world_size
+        or threads < 32
+        or threads > 512
+        or threads % 32 != 0
+    ):
+        raise ValueError(f"{label} threads must be a multiple of 32 in [32, 512]")
+    if type(blocks) is not int or not 1 <= blocks <= max_blocks:
+        raise ValueError(f"{label} blocks must be in [1, {max_blocks}]")
+
+
 def _validate_query(query: PcieQuery, device) -> None:
     _validate_fixed_query(query, device)
     worlds = SURFACES.get(query.surface)
@@ -251,20 +268,11 @@ def _validate_query(query: PcieQuery, device) -> None:
                     "fused Kimi paired gather requires row_blocks=1 and load_batch=1"
                 )
     if query.surface == "SmP2PAllGather.all_gather_to_dst":
-        threads = query.call.get("threads")
-        blocks = query.call.get("blocks")
-        if (
-            type(threads) is not int
-            or threads < query.world_size
-            or threads < 32
-            or threads > 512
-            or threads % 32 != 0
-        ):
-            raise ValueError(
-                "SM-P2P all-gather threads must be a multiple of 32 in [32, 512]"
-            )
-        if type(blocks) is not int or not 1 <= blocks <= 192:
-            raise ValueError("SM-P2P all-gather blocks must be in [1, 192]")
+        from ._sm_allgather_cute import _MAX_BLOCKS
+
+        _validate_sm_p2p_launch_geometry(
+            query, label="SM-P2P all-gather", max_blocks=_MAX_BLOCKS
+        )
         if "shard_bytes" in query.call:
             shard_bytes = query.call["shard_bytes"]
             if (
@@ -281,24 +289,15 @@ def _validate_query(query: PcieQuery, device) -> None:
                     "SM-P2P all-gather shard_bytes exceeds setup shard_capacity"
                 )
     if query.surface == "DcpKvGather.gather":
-        threads = query.call.get("threads")
-        blocks = query.call.get("blocks")
+        from ._dcp_kv_gather_cute import _MAX_BLOCKS
+
+        _validate_sm_p2p_launch_geometry(
+            query, label="DCP KV gather", max_blocks=_MAX_BLOCKS
+        )
         topk = query.call.get("topk")
         record_bytes = query.call.get("record_bytes")
         has_request_ids = query.call.get("has_request_ids", False)
         write_scratch_indices = query.call.get("write_scratch_indices", True)
-        if (
-            type(threads) is not int
-            or threads < query.world_size
-            or threads < 32
-            or threads > 512
-            or threads % 32 != 0
-        ):
-            raise ValueError(
-                "DCP KV gather threads must be a multiple of 32 in [32, 512]"
-            )
-        if type(blocks) is not int or not 1 <= blocks <= 192:
-            raise ValueError("DCP KV gather blocks must be in [1, 192]")
         if type(topk) is not int or topk <= 0 or topk % 32 != 0:
             raise ValueError("DCP KV gather topk must be a positive multiple of 32")
         if type(record_bytes) is not int or record_bytes <= 0 or record_bytes % 16 != 0:
@@ -317,22 +316,13 @@ def _validate_query(query: PcieQuery, device) -> None:
             if max_rows is not None and rows > int(max_rows):
                 raise ValueError("DCP KV gather rows exceeds setup max_rows")
     if query.surface == "DcpKvReconstruct.reconstruct":
-        threads = query.call.get("threads")
-        blocks = query.call.get("blocks")
+        from ._dcp_kv_reconstruct_cute import _MAX_BLOCKS
+
+        _validate_sm_p2p_launch_geometry(
+            query, label="DCP KV reconstruct", max_blocks=_MAX_BLOCKS
+        )
         bounds_i64 = query.call.get("bounds_i64", False)
         planar_index = query.call.get("planar_index", False)
-        if (
-            type(threads) is not int
-            or threads < query.world_size
-            or threads < 32
-            or threads > 512
-            or threads % 32 != 0
-        ):
-            raise ValueError(
-                "DCP KV reconstruct threads must be a multiple of 32 in [32, 512]"
-            )
-        if type(blocks) is not int or not 1 <= blocks <= 192:
-            raise ValueError("DCP KV reconstruct blocks must be in [1, 192]")
         if type(bounds_i64) is not bool or type(planar_index) is not bool:
             raise TypeError(
                 "DCP KV reconstruct bounds_i64 and planar_index must be bools"

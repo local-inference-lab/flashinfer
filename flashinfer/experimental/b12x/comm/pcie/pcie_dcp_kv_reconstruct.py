@@ -743,6 +743,46 @@ class PCIeDCPKVReconstruct(_IPCChannel):
         with self.capture(stream=stream):
             yield self
 
+    def _validate_prepared_state(
+        self,
+        state,
+        *,
+        bounds_i64: bool,
+        planar_index: bool,
+        max_superpages: int,
+        local_page_bytes: int,
+        group_bytes: int,
+    ) -> None:
+        state.require_runtime(self)
+        if state.query.surface != "DcpKvReconstruct.reconstruct":
+            raise ValueError(
+                f"prepared plan surface {state.query.surface!r} does not match DcpKvReconstruct.reconstruct"
+            )
+        prepared_call = state.query.call
+        if bool(prepared_call.get("bounds_i64", False)) != bool(bounds_i64):
+            raise ValueError(
+                "bounds dtype differs from the prepared DCP KV reconstruct plan"
+            )
+        if bool(prepared_call.get("planar_index", False)) != bool(planar_index):
+            raise ValueError(
+                "planar_index differs from the prepared DCP KV reconstruct plan"
+            )
+        if (
+            int(prepared_call["max_superpages"]) != int(max_superpages)
+            or int(prepared_call["local_page_bytes"]) != int(local_page_bytes)
+            or int(prepared_call["group_bytes"]) != int(group_bytes)
+        ):
+            raise ValueError(
+                "superpage geometry differs from the prepared DCP KV reconstruct plan"
+            )
+        if (
+            int(prepared_call["threads"]) != self._threads
+            or int(prepared_call["blocks"]) != self._blocks
+        ):
+            raise ValueError(
+                "channel launch geometry differs from the prepared DCP KV reconstruct plan"
+            )
+
     def _run_prepared(
         self,
         state,
@@ -759,10 +799,21 @@ class PCIeDCPKVReconstruct(_IPCChannel):
     ) -> torch.Tensor:
         """Invoke an already-materialized ``_OwnerState`` launcher during session priming."""
         state.require_runtime(self)
-        if state.query.surface != "DcpKvReconstruct.reconstruct":
+        if start_sp.dtype != end_sp.dtype or start_sp.dtype not in (
+            torch.int32,
+            torch.int64,
+        ):
             raise ValueError(
-                f"prepared plan surface {state.query.surface!r} does not match DcpKvReconstruct.reconstruct"
+                f"start_sp ({start_sp.dtype}) and end_sp ({end_sp.dtype}) must both be int32 or both be int64"
             )
+        self._validate_prepared_state(
+            state,
+            bounds_i64=start_sp.dtype == torch.int64,
+            planar_index=bool(planar_index),
+            max_superpages=int(max_superpages),
+            local_page_bytes=int(local_page_bytes),
+            group_bytes=int(group_bytes),
+        )
         return self.reconstruct(
             cache,
             page_table,
@@ -933,35 +984,14 @@ class PCIeDCPKVReconstruct(_IPCChannel):
         launcher_key = (bounds_i64, is_planar_index)
         if plan is not None:
             state = require_prepared(plan, "comm.pcie", self.device)
-            state.require_runtime(self)
-            if state.query.surface != "DcpKvReconstruct.reconstruct":
-                raise ValueError(
-                    f"prepared plan surface {state.query.surface!r} does not match DcpKvReconstruct.reconstruct"
-                )
-            prepared_call = state.query.call
-            if bool(prepared_call.get("bounds_i64", False)) != bounds_i64:
-                raise ValueError(
-                    "bounds dtype differs from the prepared DCP KV reconstruct plan"
-                )
-            if bool(prepared_call.get("planar_index", False)) != is_planar_index:
-                raise ValueError(
-                    "planar_index differs from the prepared DCP KV reconstruct plan"
-                )
-            if (
-                int(prepared_call["max_superpages"]) != max_sp
-                or int(prepared_call["local_page_bytes"]) != lp_bytes
-                or int(prepared_call["group_bytes"]) != g_bytes
-            ):
-                raise ValueError(
-                    "superpage geometry differs from the prepared DCP KV reconstruct plan"
-                )
-            if (
-                int(prepared_call["threads"]) != self._threads
-                or int(prepared_call["blocks"]) != self._blocks
-            ):
-                raise ValueError(
-                    "channel launch geometry differs from the prepared DCP KV reconstruct plan"
-                )
+            self._validate_prepared_state(
+                state,
+                bounds_i64=bounds_i64,
+                planar_index=is_planar_index,
+                max_superpages=max_sp,
+                local_page_bytes=lp_bytes,
+                group_bytes=g_bytes,
+            )
             launcher = state.launcher()
         with _device_guard(self.device):
             capturing = _is_current_stream_capturing(self.device)

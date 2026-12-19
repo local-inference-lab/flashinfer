@@ -474,6 +474,25 @@ class PCIeSmP2PAllGather(_IPCChannel):
         with self.capture(stream=stream):
             yield self
 
+    def _validate_prepared_state(self, state, *, shard_bytes: int) -> None:
+        state.require_runtime(self)
+        if state.query.surface != "SmP2PAllGather.all_gather_to_dst":
+            raise ValueError(
+                f"prepared plan surface {state.query.surface!r} does not match SmP2PAllGather.all_gather_to_dst"
+            )
+        prepared_call = state.query.call
+        if int(prepared_call["shard_bytes"]) != int(shard_bytes):
+            raise ValueError(
+                "input shard_bytes differs from the prepared SM-P2P all-gather plan"
+            )
+        if (
+            int(prepared_call["threads"]) != self._threads
+            or int(prepared_call["blocks"]) != self._blocks
+        ):
+            raise ValueError(
+                "channel launch geometry differs from the prepared SM-P2P all-gather plan"
+            )
+
     def _run_prepared(
         self,
         state,
@@ -482,11 +501,10 @@ class PCIeSmP2PAllGather(_IPCChannel):
         out: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """Invoke an already-materialized ``_OwnerState`` launcher during session priming."""
-        state.require_runtime(self)
-        if state.query.surface != "SmP2PAllGather.all_gather_to_dst":
-            raise ValueError(
-                f"prepared plan surface {state.query.surface!r} does not match SmP2PAllGather.all_gather_to_dst"
-            )
+        self._validate_prepared_state(
+            state,
+            shard_bytes=int(inp.numel()) * int(inp.element_size()),
+        )
         return self.all_gather_to_dst(inp, out=out, launcher=state.launcher())
 
     def should_all_gather(self, inp: torch.Tensor) -> bool:
@@ -546,23 +564,7 @@ class PCIeSmP2PAllGather(_IPCChannel):
             )
         if plan is not None:
             state = require_prepared(plan, "comm.pcie", self.device)
-            state.require_runtime(self)
-            if state.query.surface != "SmP2PAllGather.all_gather_to_dst":
-                raise ValueError(
-                    f"prepared plan surface {state.query.surface!r} does not match SmP2PAllGather.all_gather_to_dst"
-                )
-            prepared_call = state.query.call
-            if int(prepared_call["shard_bytes"]) != shard_bytes:
-                raise ValueError(
-                    "input shard_bytes differs from the prepared SM-P2P all-gather plan"
-                )
-            if (
-                int(prepared_call["threads"]) != self._threads
-                or int(prepared_call["blocks"]) != self._blocks
-            ):
-                raise ValueError(
-                    "channel launch geometry differs from the prepared SM-P2P all-gather plan"
-                )
+            self._validate_prepared_state(state, shard_bytes=shard_bytes)
             launcher = state.launcher()
 
         with _device_guard(self.device):

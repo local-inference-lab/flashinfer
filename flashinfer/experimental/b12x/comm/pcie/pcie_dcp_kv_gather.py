@@ -882,6 +882,53 @@ class PCIeDCPKVGather(_IPCChannel):
         with self.capture(stream=stream):
             yield self
 
+    def _validate_prepared_state(
+        self,
+        state,
+        *,
+        rows: int,
+        has_request_ids: bool,
+        write_scratch_indices: bool,
+        group_records: int,
+        local_page_records: int,
+        threads: int,
+        blocks: int,
+    ) -> None:
+        state.require_runtime(self)
+        if state.query.surface != "DcpKvGather.gather":
+            raise ValueError(
+                f"prepared plan surface {state.query.surface!r} does not match DcpKvGather.gather"
+            )
+        prepared_call = state.query.call
+        if int(prepared_call["rows"]) != int(rows):
+            raise ValueError("rows differs from the prepared DCP KV gather plan")
+        if bool(prepared_call.get("has_request_ids", False)) != bool(has_request_ids):
+            raise ValueError(
+                "request_ids presence differs from the prepared DCP KV gather plan"
+            )
+        if bool(prepared_call.get("write_scratch_indices", True)) != bool(
+            write_scratch_indices
+        ):
+            raise ValueError(
+                "write_scratch_indices differs from the prepared DCP KV gather plan"
+            )
+        if (
+            "group_records" in prepared_call
+            and int(prepared_call["group_records"]) != int(group_records)
+        ) or (
+            "local_page_records" in prepared_call
+            and int(prepared_call["local_page_records"]) != int(local_page_records)
+        ):
+            raise ValueError(
+                "page record geometry differs from the prepared DCP KV gather plan"
+            )
+        if int(prepared_call["threads"]) != int(threads) or int(
+            prepared_call["blocks"]
+        ) != int(blocks):
+            raise ValueError(
+                "launch geometry differs from the prepared DCP KV gather plan"
+            )
+
     def _run_prepared(
         self,
         state,
@@ -893,6 +940,8 @@ class PCIeDCPKVGather(_IPCChannel):
         local_page_records: int,
         scratch_indices: torch.Tensor | None = None,
         request_ids: torch.Tensor | None = None,
+        threads: int | None = None,
+        block_limit: int | None = None,
         wait_for_prior_consumer: bool | None = None,
         slot: int | None = None,
         write_scratch_indices: bool = True,
@@ -903,6 +952,32 @@ class PCIeDCPKVGather(_IPCChannel):
             raise ValueError(
                 f"prepared plan surface {state.query.surface!r} does not match DcpKvGather.gather"
             )
+        if global_indices.ndim != 2 or global_indices.dtype != torch.int32:
+            raise ValueError("global_indices must be int32 [rows, topk]")
+        rows = int(global_indices.shape[0])
+        prepared_call = state.query.call
+        if int(prepared_call["rows"]) != rows:
+            raise ValueError("rows differs from the prepared DCP KV gather plan")
+        resolved_threads, blocks = compute_gather_launch_config(
+            rows=rows,
+            topk=self.topk,
+            threads=int(prepared_call["threads"]) if threads is None else threads,
+            block_limit=(
+                int(prepared_call["blocks"]) if block_limit is None else block_limit
+            ),
+            max_resident_blocks=self._max_resident_blocks,
+            world_size=self.world_size,
+        )
+        self._validate_prepared_state(
+            state,
+            rows=rows,
+            has_request_ids=request_ids is not None,
+            write_scratch_indices=bool(write_scratch_indices),
+            group_records=int(group_records),
+            local_page_records=int(local_page_records),
+            threads=resolved_threads,
+            blocks=blocks,
+        )
         return self.gather(
             global_indices,
             latent_cache,
@@ -911,8 +986,8 @@ class PCIeDCPKVGather(_IPCChannel):
             local_page_records=local_page_records,
             scratch_indices=scratch_indices,
             request_ids=request_ids,
-            threads=int(state.query.call["threads"]),
-            block_limit=int(state.query.call["blocks"]),
+            threads=resolved_threads,
+            block_limit=blocks,
             wait_for_prior_consumer=wait_for_prior_consumer,
             slot=slot,
             write_scratch_indices=write_scratch_indices,
@@ -1012,6 +1087,9 @@ class PCIeDCPKVGather(_IPCChannel):
             slot: Explicit ping-pong slot (``0`` or ``1``); ``None`` uses ``next_slot``.
             write_scratch_indices: Whether to compute and write ``scratch_indices``
                 (default ``True``). When ``False``, returns ``(gathered_kv, None)``.
+            plan: Optional ``PreparationSession``-prepared ``Plan``; when supplied,
+                executes the prepared launcher without consulting runtime compilation
+                caches and defaults omitted ``threads``/``block_limit`` from the plan.
             launcher: Optional compiled/mock launcher override.
 
         Returns:
@@ -1151,14 +1229,9 @@ class PCIeDCPKVGather(_IPCChannel):
                 if not hasattr(tensor, "fake_mode") and tensor.data_ptr() % 4 != 0:
                     raise ValueError(f"{name} base pointer must be 4-byte aligned")
 
-        resolved_threads, blocks = compute_gather_launch_config(
-            rows=rows,
-            topk=topk,
-            threads=threads,
-            block_limit=block_limit,
-            max_resident_blocks=self._max_resident_blocks,
-            world_size=self.world_size,
-        )
+        state = None
+        effective_threads = threads
+        effective_block_limit = block_limit
         if plan is not None:
             state = require_prepared(plan, "comm.pcie", self.device)
             state.require_runtime(self)
@@ -1167,28 +1240,30 @@ class PCIeDCPKVGather(_IPCChannel):
                     f"prepared plan surface {state.query.surface!r} does not match DcpKvGather.gather"
                 )
             prepared_call = state.query.call
-            if int(prepared_call["rows"]) != rows:
-                raise ValueError("rows differs from the prepared DCP KV gather plan")
-            if bool(prepared_call.get("has_request_ids", False)) != (
-                request_ids is not None
-            ):
-                raise ValueError(
-                    "request_ids presence differs from the prepared DCP KV gather plan"
-                )
-            if (
-                bool(prepared_call.get("write_scratch_indices", True))
-                != emit_scratch_indices
-            ):
-                raise ValueError(
-                    "write_scratch_indices differs from the prepared DCP KV gather plan"
-                )
-            if (
-                int(prepared_call["threads"]) != resolved_threads
-                or int(prepared_call["blocks"]) != blocks
-            ):
-                raise ValueError(
-                    "launch geometry differs from the prepared DCP KV gather plan"
-                )
+            if effective_threads is None:
+                effective_threads = int(prepared_call["threads"])
+            if effective_block_limit is None:
+                effective_block_limit = int(prepared_call["blocks"])
+
+        resolved_threads, blocks = compute_gather_launch_config(
+            rows=rows,
+            topk=topk,
+            threads=effective_threads,
+            block_limit=effective_block_limit,
+            max_resident_blocks=self._max_resident_blocks,
+            world_size=self.world_size,
+        )
+        if state is not None:
+            self._validate_prepared_state(
+                state,
+                rows=rows,
+                has_request_ids=request_ids is not None,
+                write_scratch_indices=emit_scratch_indices,
+                group_records=int(group_records),
+                local_page_records=int(local_page_records),
+                threads=resolved_threads,
+                blocks=blocks,
+            )
             launcher = state.launcher()
         with _device_guard(self.device):
             self._bind_stream()
