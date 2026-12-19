@@ -6,18 +6,18 @@ import random
 
 import torch
 
-from ._base import Scenario, _generator, _rows_for_waves
+from ._base import Scenario, _frozen_session, _generator, _rows_for_waves
 
 
 def dense_blockscaled_mxfp8(device, case) -> Scenario:
     """b12x blockscaled MXFP8 GEMM at a fixed plan mode (quantized or a16).
 
-    Defaults are GLM-5.3 Flash TP4's KDA input projection at 96 rows, the shape
-    that exposed the stage-reuse race (local-inference-lab/flashinfer#16).
+    Defaults: the KDA input projection of GLM-5.3 Flash at tensor parallel 4
+    (4096 -> 6288), with rows for about three waves of 64x128 output tiles.
     """
     from b12x.gemm import blockscaled
     from b12x.gemm.blockscaled._a16 import _weight_parts
-    from b12x.preparation import PreparationSession, PreparedCall
+    from b12x.preparation import PreparedCall
 
     n, k = case.get("n", 6288), case.get("k", 4096)
     mode = case.get("mode", "quantized")
@@ -39,22 +39,21 @@ def dense_blockscaled_mxfp8(device, case) -> Scenario:
             run=lambda: state.run(source, values, scale_parts, gain, out=out)
         )
 
-    session = PreparationSession(device=device, autotune=False, compile_workers=2)
-    session.__enter__()
-    session.prepare((plan.request(name="race.dense_mxfp8", prepare_call=call),))
-    session.freeze()
+    with _frozen_session(
+        device, plan.request(name="race.dense_mxfp8", prepare_call=call)
+    ) as (session, release):
 
-    def forward():
-        blockscaled.mm(source, packed, out, plan=plan)
+        def forward():
+            blockscaled.mm(source, packed, out, plan=plan)
 
-    return Scenario(
-        forward=forward,
-        outputs={"out": out},
-        reset=lambda: out.fill_(float("nan")),
-        close=lambda: session.__exit__(None, None, None),
-        keepalive=[session, plan, packed, source],
-        description=f"dense MXFP8 {mode} {rows}x{k}->{n}",
-    )
+        return Scenario(
+            forward=forward,
+            outputs={"out": out},
+            reset=lambda: out.fill_(float("nan")),
+            close=release(),
+            keepalive=[session, plan, packed, source],
+            description=f"dense MXFP8 {mode} {rows}x{k}->{n}",
+        )
 
 
 FAMILIES = {
@@ -89,12 +88,29 @@ FUZZ = {
 }
 
 
-# Fixed races put back by mutations.py: delete the fix's lines, then expect a scenario to fail.
+# Known races that mutations.py reintroduces; each must make a scenario fail.
 MUTATIONS = {
-    # local-inference-lab/flashinfer#16: TMA refill of a stage consumers may still be reading.
+    # Without fence.proxy.async between consumer generic-proxy reads and the
+    # producer's TMA refill, a stage refill can land while consumers still read
+    # it with ldmatrix (both PipelineTmaAsync.consumer_release in
+    # b12x._lib.pipeline and the producer path in b12x._lib.dense_gemm.kernel
+    # emit this fence; producer fence added in local-inference-lab/flashinfer#16).
     "dense_gemm_stage_fence": {
-        "module": "b12x._lib.dense_gemm",
-        "replace": [("cute.arch.fence_view_async_shared()", "pass")],
+        "edits": [
+            (
+                "b12x._lib.pipeline",
+                [
+                    (
+                        "cute.arch.fence_view_async_shared(loc=loc, ip=ip)\nif_generate(",
+                        "if_generate(",
+                    )
+                ],
+            ),
+            (
+                "b12x._lib.dense_gemm.kernel",
+                [("cute.arch.fence_view_async_shared()", "pass")],
+            ),
+        ],
         "family": "dense_blockscaled_mxfp8",
         "cases": [
             {"rows": 512, "n": 6288, "k": 4096, "mode": "quantized"},

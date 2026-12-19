@@ -29,7 +29,10 @@ from .compile_options import clear_options_cache, resolve_compile_options
 from .compile_plan import _RETAINED_PROGRAMS
 from .runtime_patches import apply_cutlass_runtime_patches
 from .program_cache import register_program_cache
-from .race_fuzz import install_from_environment as _install_race_fuzz
+from .race_fuzz import (
+    active_delay_ns as _active_race_fuzz_delay_ns,
+    install_from_environment as _install_race_fuzz,
+)
 
 apply_cutlass_runtime_patches()
 
@@ -1453,7 +1456,7 @@ def _runtime_toolchain_key() -> tuple[object, ...]:
             cutlass_version = ""
     cutlass_version = cutlass_version or "missing"
 
-    return (
+    key: tuple[object, ...] = (
         ("python", sys.implementation.name, sys.version_info[:3]),
         ("torch", torch_version),
         ("torch_cuda", torch_cuda_version),
@@ -1478,6 +1481,10 @@ def _runtime_toolchain_key() -> tuple[object, ...]:
         ("cuda_bindings", _distribution_version("cuda-bindings")),
         ("b12x_runtime_patches", cutlass_runtime_patch_status()),
     )
+    race_fuzz_delay_ns = _active_race_fuzz_delay_ns()
+    if race_fuzz_delay_ns is not None:
+        key = (*key, ("b12x_race_fuzz_delay_ns", race_fuzz_delay_ns))
+    return key
 
 
 @lru_cache(maxsize=16)
@@ -2339,6 +2346,7 @@ def clear_compile_cache() -> None:
     source_dependencies.cache_clear()
     _external_file_digest.cache_clear()
     clear_options_cache()
+    _runtime_toolchain_key.cache_clear()
     _static_compile_cache_context.cache_clear()
     _DEVICE_ARCH_KEYS.clear()
     _DEVICE_COMPILE_CACHE_CONTEXTS.clear()
