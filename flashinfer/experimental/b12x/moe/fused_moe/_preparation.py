@@ -36,11 +36,13 @@ from ._impl import (
 from ._tuning import (
     FC2_TUNING,
     NVFP4_DECODE_TC_DIRECT_POOL_TUNING,
+    W4A8_TINY_DECODE_DIRECT_POOL_TUNING,
     NVFP4_PREFILL_DIRECT_POOL_TUNING,
     ROUTE_TUNING,
     MoeDecodeConfig,
     MoeDecodeQuery,
     MoeNvfp4DecodeTcDirectPoolQuery,
+    MoeW4a8TinyDecodeDirectPoolQuery,
     MoeNvfp4PrefillDirectPoolQuery,
     TUNING,
 )
@@ -4362,6 +4364,230 @@ def plan_nvfp4_decode_tc_direct_pool(
 
     return Plan(
         contract=NVFP4_DECODE_TC_DIRECT_POOL_TUNING,
+        query=query,
+        invocation=declaration_invocation,
+        override=override,
+        _compile_jobs=jobs,
+        _memory_requirements=memory_requirements,
+        _materialize=materialize,
+        _device=plan_device,
+    )
+
+
+@dataclass(frozen=True, kw_only=True)
+class W4a8TinyDecodeDirectPoolInvocation:
+    """Immutable declaration for a prepared W4A8 tiny-decode direct-pool MoE plan."""
+
+    max_tokens: int
+    hidden_size: int
+    intermediate_size: int
+    top_k: int
+    num_experts: int
+    ids_dtype: torch.dtype | str = torch.int32
+    weights_dtype: torch.dtype | str = torch.float32
+    activation: str = "silu"
+    swiglu_limit: float | None = None
+    relu2_clamp_scale: float | None = None
+    weight_pack: str = W4A8_DEFAULT_WEIGHT_PACK
+    use_pdl: bool | None = None
+
+    def query(self) -> MoeW4a8TinyDecodeDirectPoolQuery:
+        if isinstance(self.swiglu_limit, bool):
+            raise TypeError("swiglu_limit must be a positive finite float, got bool")
+        if isinstance(self.relu2_clamp_scale, bool):
+            raise TypeError(
+                "relu2_clamp_scale must be a positive finite float, got bool"
+            )
+        return MoeW4a8TinyDecodeDirectPoolQuery(
+            max_tokens=int(self.max_tokens),
+            hidden_size=int(self.hidden_size),
+            intermediate_size=int(self.intermediate_size),
+            top_k=int(self.top_k),
+            num_experts=int(self.num_experts),
+            ids_dtype=_normalize_dtype_name(self.ids_dtype),
+            weights_dtype=_normalize_dtype_name(self.weights_dtype),
+            activation=str(self.activation),
+            swiglu_limit=None
+            if self.swiglu_limit is None
+            else float(self.swiglu_limit),
+            relu2_clamp_scale=(
+                None
+                if self.relu2_clamp_scale is None
+                else float(self.relu2_clamp_scale)
+            ),
+            weight_pack=normalize_w4a8_weight_pack(self.weight_pack),
+            use_pdl=None if self.use_pdl is None else bool(self.use_pdl),
+        )
+
+
+@dataclass(frozen=True, kw_only=True)
+class _W4a8TinyDecodeDirectPoolState:
+    query: MoeW4a8TinyDecodeDirectPoolQuery
+    compiled: object
+    device: torch.device
+
+    def run(
+        self,
+        *,
+        a: torch.Tensor,
+        local_ids: torch.Tensor,
+        local_weights: torch.Tensor,
+        device_pool: torch.Tensor,
+        active_count: torch.Tensor,
+        gather_src_slots: torch.Tensor,
+        wait_comp_slots: torch.Tensor,
+        scratch: torch.Tensor,
+        output: torch.Tensor,
+        slab_bytes: int,
+        off_w1: int,
+        off_w2: int,
+        off_w1s: int,
+        off_w2s: int,
+        filter_mode: int = 0,
+        zero_output: bool = True,
+    ) -> torch.Tensor:
+        from b12x.moe._shared.kernels.w4a8_tiny_decode_direct_pool import (
+            launch_w4a8_tiny_decode_direct_pool,
+        )
+
+        query = self.query
+        if _normalize_dtype_name(local_ids.dtype) != query.ids_dtype:
+            raise TypeError(
+                f"W4A8 tiny decode direct-pool ids dtype {local_ids.dtype} "
+                f"differs from prepared {query.ids_dtype}"
+            )
+        if _normalize_dtype_name(local_weights.dtype) != query.weights_dtype:
+            raise TypeError(
+                f"W4A8 tiny decode direct-pool weights dtype {local_weights.dtype} "
+                f"differs from prepared {query.weights_dtype}"
+            )
+        if (
+            a.device.type == "cuda"
+            and self.device.type == "cuda"
+            and a.device != self.device
+        ):
+            raise ValueError(
+                f"W4A8 tiny decode direct-pool input device {a.device} "
+                f"differs from prepared {self.device}"
+            )
+        return launch_w4a8_tiny_decode_direct_pool(
+            self.compiled,
+            x=a,
+            device_pool=device_pool,
+            active_count=active_count,
+            gather_src_slots=gather_src_slots,
+            wait_comp_slots=wait_comp_slots,
+            scratch=scratch,
+            topk_ids=local_ids,
+            topk_weights=local_weights,
+            out=output,
+            slab_bytes=slab_bytes,
+            off_w1=off_w1,
+            off_w2=off_w2,
+            off_w1s=off_w1s,
+            off_w2s=off_w2s,
+            filter_mode=filter_mode,
+            zero_output=bool(zero_output),
+        )
+
+
+def _w4a8_tiny_decode_direct_pool_pdl_key(query_payload, ordinal):
+    use_pdl = dict(query_payload).get("use_pdl")
+    if use_pdl is None:
+        return sm120_consumer_pdl_enabled(ordinal, default=True)
+    return bool(use_pdl)
+
+
+@program_cache(scope="preparation", context_key=_w4a8_tiny_decode_direct_pool_pdl_key)
+def compile_w4a8_tiny_decode_direct_pool_plan(query_payload, ordinal):
+    from b12x.moe._shared.kernels.w4a8_tiny_decode_direct_pool import (
+        compile_w4a8_tiny_decode_direct_pool,
+    )
+
+    query = MoeW4a8TinyDecodeDirectPoolQuery(**dict(query_payload))
+    W4A8_TINY_DECODE_DIRECT_POOL_TUNING.validate_query(query, None)
+    return compile_w4a8_tiny_decode_direct_pool(
+        m=query.max_tokens,
+        k=query.hidden_size,
+        inter=query.intermediate_size,
+        top_k=query.top_k,
+        num_experts=query.num_experts,
+        ids_dtype=getattr(torch, query.ids_dtype),
+        activation=query.activation,
+        swiglu_limit=query.swiglu_limit,
+        relu2_clamp_scale=query.relu2_clamp_scale,
+        weight_pack=query.weight_pack,
+        use_pdl=query.use_pdl,
+        device_ordinal=int(ordinal),
+    )
+
+
+def plan_w4a8_tiny_decode_direct_pool(
+    invocation: W4a8TinyDecodeDirectPoolInvocation,
+    *,
+    device: torch.device | str | None = None,
+    override=None,
+    declaration_invocation: FrozenMapping = FrozenMapping(),
+) -> Plan:
+    if not isinstance(invocation, W4a8TinyDecodeDirectPoolInvocation):
+        raise TypeError(
+            "W4A8 tiny decode direct-pool preparation requires W4a8TinyDecodeDirectPoolInvocation"
+        )
+    from b12x.moe._shared.kernels.w4a8_tiny_decode_direct_pool import (
+        w4a8_tiny_decode_direct_pool_scratch_nbytes,
+    )
+
+    query = invocation.query()
+    W4A8_TINY_DECODE_DIRECT_POOL_TUNING.validate_query(query, None)
+    declaration_invocation = FrozenMapping(declaration_invocation)
+    plan_device = None if device is None else torch.device(device)
+    inter_nbytes = w4a8_tiny_decode_direct_pool_scratch_nbytes(
+        query.max_tokens,
+        query.intermediate_size,
+        query.top_k,
+        query.activation,
+    )
+
+    def jobs(config, detected_device):
+        return (
+            CompileJob.create(
+                "b12x.moe.fused_moe._preparation:compile_w4a8_tiny_decode_direct_pool_plan",
+                W4A8_TINY_DECODE_DIRECT_POOL_TUNING.encode_query(query),
+                CompileJob.DEVICE_ORDINAL,
+            ),
+        )
+
+    def memory_requirements(config, detected_device):
+        target_device = (
+            torch.device("cuda", detected_device.ordinal)
+            if detected_device is not None and detected_device.ordinal is not None
+            else (plan_device if plan_device is not None else torch.device("cpu"))
+        )
+        return MemoryRequirements(
+            scratch=(
+                scratch_buffer_spec(
+                    "w4a8_tiny_decode_direct_pool",
+                    nbytes=inter_nbytes,
+                    device=target_device,
+                ),
+            )
+        )
+
+    def materialize(selection, detected_device):
+        bundle = compile_w4a8_tiny_decode_direct_pool_plan(
+            W4A8_TINY_DECODE_DIRECT_POOL_TUNING.encode_query(query),
+            detected_device.ordinal,
+        )
+        load_programs(bundle)
+        state = _W4a8TinyDecodeDirectPoolState(
+            query=query,
+            compiled=bundle,
+            device=torch.device("cuda", detected_device.ordinal),
+        )
+        return attach_programs(state, *bundle)
+
+    return Plan(
+        contract=W4A8_TINY_DECODE_DIRECT_POOL_TUNING,
         query=query,
         invocation=declaration_invocation,
         override=override,

@@ -24,6 +24,7 @@ from ._binding_ops import (
     prepared_moe_out,
     prepared_moe_prequant_out,
     prepared_nvfp4_decode_tc_direct_pool,
+    prepared_w4a8_tiny_decode_direct_pool,
     prepared_nvfp4_prefill_direct_pool_prepare,
     prepared_nvfp4_prefill_direct_pool_wave,
     prepared_routed_moe_out,
@@ -79,11 +80,13 @@ from ._tuning import (
 from ._preparation import (
     FC2Invocation,
     Nvfp4DecodeTcDirectPoolInvocation,
+    W4a8TinyDecodeDirectPoolInvocation,
     Nvfp4PrefillDirectPoolInvocation,
     RouteTopKInvocation,
     _plan_uses_split_materialized_dynamic,
     plan_fc2 as _plan_fc2,
     plan_nvfp4_decode_tc_direct_pool,
+    plan_w4a8_tiny_decode_direct_pool,
     plan_nvfp4_prefill_direct_pool,
     plan_route_topk as _plan_route_topk,
 )
@@ -747,6 +750,38 @@ def nvfp4_decode_tc_direct_pool_supported(
     )
 
 
+def w4a8_tiny_decode_direct_pool_supported(
+    *,
+    k: int,
+    inter: int,
+    m: int,
+    top_k: int,
+    num_experts: int,
+    activation: str = "silu",
+    weight_pack: str = W4A8_DEFAULT_WEIGHT_PACK,
+    swiglu_limit: float | None = None,
+    relu2_clamp_scale: float | None = None,
+) -> bool:
+    """Return whether W4A8 tiny-decode direct-pool supports the given geometry."""
+    from b12x.moe._shared.kernels.w4a8_tiny_decode_direct_pool import (
+        w4a8_tiny_decode_direct_pool_supported as _supported,
+    )
+
+    return bool(
+        _supported(
+            k=k,
+            inter=inter,
+            m=m,
+            top_k=top_k,
+            num_experts=num_experts,
+            activation=activation,
+            weight_pack=weight_pack,
+            swiglu_limit=swiglu_limit,
+            relu2_clamp_scale=relu2_clamp_scale,
+        )
+    )
+
+
 def nvfp4_prefill_direct_pool_supported(
     *,
     k: int,
@@ -826,6 +861,48 @@ def run_nvfp4_decode_tc_direct_pool(
         w1s_csf=w1s_csf,
         w2s_csf=w2s_csf,
         csf_scales_validated=csf_scales_validated,
+    )
+
+
+def run_w4a8_tiny_decode_direct_pool(
+    plan: Plan,
+    *,
+    a: torch.Tensor,
+    local_ids: torch.Tensor,
+    local_weights: torch.Tensor,
+    device_pool: torch.Tensor,
+    active_count: torch.Tensor,
+    gather_src_slots: torch.Tensor,
+    wait_comp_slots: torch.Tensor,
+    scratch: torch.Tensor,
+    output: torch.Tensor,
+    slab_bytes: int,
+    off_w1: int,
+    off_w2: int,
+    off_w1s: int,
+    off_w2s: int,
+    filter_mode: int = 0,
+    zero_output: bool = True,
+) -> torch.Tensor:
+    """Run W4A8 tiny-decode direct-pool MoE through its prepared Plan without lazy compilation."""
+    state = require_prepared(plan, "moe.w4a8_tiny_decode_direct_pool", a.device)
+    return state.run(
+        a=a,
+        local_ids=local_ids,
+        local_weights=local_weights,
+        device_pool=device_pool,
+        active_count=active_count,
+        gather_src_slots=gather_src_slots,
+        wait_comp_slots=wait_comp_slots,
+        scratch=scratch,
+        output=output,
+        slab_bytes=slab_bytes,
+        off_w1=off_w1,
+        off_w2=off_w2,
+        off_w1s=off_w1s,
+        off_w2s=off_w2s,
+        filter_mode=filter_mode,
+        zero_output=zero_output,
     )
 
 
@@ -931,6 +1008,7 @@ __all__ = [
     "RouteTopKInvocation",
     "FC2Invocation",
     "Nvfp4DecodeTcDirectPoolInvocation",
+    "W4a8TinyDecodeDirectPoolInvocation",
     "Nvfp4PrefillDirectPoolInvocation",
     "SparseBinding",
     "MoEGeometry",
@@ -977,12 +1055,14 @@ __all__ = [
     "pre_phase2_event_scope",
     "is_supported",
     "nvfp4_decode_tc_direct_pool_supported",
+    "w4a8_tiny_decode_direct_pool_supported",
     "nvfp4_prefill_direct_pool_supported",
     "plan_execution",
     "plan_scale_expansion",
     "plan_route_topk",
     "plan_fc2",
     "plan_nvfp4_decode_tc_direct_pool",
+    "plan_w4a8_tiny_decode_direct_pool",
     "plan_nvfp4_prefill_direct_pool",
     "plan_uses_split_materialized_dynamic",
     "plan_weights",
@@ -991,6 +1071,7 @@ __all__ = [
     "route",
     "run_fc2",
     "run_nvfp4_decode_tc_direct_pool",
+    "run_w4a8_tiny_decode_direct_pool",
     "run_nvfp4_prefill_direct_pool_prepare",
     "run_nvfp4_prefill_direct_pool_wave",
     "run_sparse",
@@ -1004,6 +1085,7 @@ __all__ = [
     "prepared_moe_out",
     "prepared_moe_prequant_out",
     "prepared_nvfp4_decode_tc_direct_pool",
+    "prepared_w4a8_tiny_decode_direct_pool",
     "prepared_nvfp4_prefill_direct_pool_prepare",
     "prepared_nvfp4_prefill_direct_pool_wave",
     "prepared_routed_moe_out",

@@ -1147,6 +1147,78 @@ def _fake_prepared_nvfp4_decode_tc_direct_pool(
 
 
 @torch.library.custom_op(
+    "b12x::prepared_w4a8_tiny_decode_direct_pool",
+    mutates_args=("scratch", "output"),
+)
+def prepared_w4a8_tiny_decode_direct_pool(
+    a: torch.Tensor,
+    local_ids: torch.Tensor,
+    local_weights: torch.Tensor,
+    device_pool: torch.Tensor,
+    active_count: torch.Tensor,
+    gather_src_slots: torch.Tensor,
+    wait_comp_slots: torch.Tensor,
+    scratch: torch.Tensor,
+    output: torch.Tensor,
+    slab_bytes: int,
+    off_w1: int,
+    off_w2: int,
+    off_w1s: int,
+    off_w2s: int,
+    plan_handle: int,
+    filter_mode: int = 0,
+    zero_output: bool = True,
+) -> None:
+    """Execute prepared W4A8 tiny-decode direct-pool MoE over caller-owned slab storage."""
+    state = require_prepared(
+        plan_from_handle(plan_handle),
+        "moe.w4a8_tiny_decode_direct_pool",
+        a.device,
+    )
+    state.run(
+        a=a,
+        local_ids=local_ids,
+        local_weights=local_weights,
+        device_pool=device_pool,
+        active_count=active_count,
+        gather_src_slots=gather_src_slots,
+        wait_comp_slots=wait_comp_slots,
+        scratch=scratch,
+        output=output,
+        slab_bytes=slab_bytes,
+        off_w1=off_w1,
+        off_w2=off_w2,
+        off_w1s=off_w1s,
+        off_w2s=off_w2s,
+        filter_mode=filter_mode,
+        zero_output=bool(zero_output),
+    )
+
+
+@prepared_w4a8_tiny_decode_direct_pool.register_fake
+def _fake_prepared_w4a8_tiny_decode_direct_pool(
+    a,
+    local_ids,
+    local_weights,
+    device_pool,
+    active_count,
+    gather_src_slots,
+    wait_comp_slots,
+    scratch,
+    output,
+    slab_bytes,
+    off_w1,
+    off_w2,
+    off_w1s,
+    off_w2s,
+    plan_handle,
+    filter_mode=0,
+    zero_output=True,
+) -> None:
+    pass
+
+
+@torch.library.custom_op(
     "b12x::prepared_nvfp4_prefill_direct_pool_prepare",
     mutates_args=("scratch", "expert_tile_base", "output"),
 )

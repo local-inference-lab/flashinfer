@@ -284,6 +284,11 @@ TUNING_COMPONENTS = (
     ),
     KernelTuningRegistration(
         op_qualname="moe.fused_moe",
+        contract_ref="b12x.moe.fused_moe._tuning:W4A8_TINY_DECODE_DIRECT_POOL_TUNING",
+        variant="w4a8_tiny_decode_direct_pool",
+    ),
+    KernelTuningRegistration(
+        op_qualname="moe.fused_moe",
         contract_ref="b12x.moe.fused_moe._tuning:NVFP4_PREFILL_DIRECT_POOL_TUNING",
         variant="nvfp4_prefill_direct_pool",
     ),

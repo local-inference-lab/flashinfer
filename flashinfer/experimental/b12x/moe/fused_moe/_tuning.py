@@ -11,6 +11,7 @@ from b12x.moe._shared.kernels.activations import (
     moe_activation_w1_rows,
     normalize_relu2_clamp_scale_for_activation,
 )
+from b12x.moe._shared.kernels.w4a8.weights import W4A8_DEFAULT_WEIGHT_PACK
 from b12x.moe._shared.trellis_codebooks import (
     MUL1,
     TRELLIS256_BITS,
@@ -3321,6 +3322,24 @@ class MoeNvfp4DecodeTcDirectPoolQuery:
 
 
 @dataclass(frozen=True, kw_only=True)
+class MoeW4a8TinyDecodeDirectPoolQuery:
+    """Immutable ABI for the prepared W4A8 tiny-decode direct-pool launch."""
+
+    max_tokens: int
+    hidden_size: int
+    intermediate_size: int
+    top_k: int
+    num_experts: int
+    ids_dtype: str = "int32"
+    weights_dtype: str = "float32"
+    activation: str = "silu"
+    swiglu_limit: float | None = None
+    relu2_clamp_scale: float | None = None
+    weight_pack: str = W4A8_DEFAULT_WEIGHT_PACK
+    use_pdl: bool | None = None
+
+
+@dataclass(frozen=True, kw_only=True)
 class MoeNvfp4PrefillDirectPoolQuery:
     """Immutable ABI for the prepared NVFP4 prefill direct-pool launch."""
 
@@ -3442,6 +3461,38 @@ def _validate_nvfp4_decode_tc_direct_pool_query(
         )
 
 
+def _validate_w4a8_tiny_decode_direct_pool_query(
+    query: MoeW4a8TinyDecodeDirectPoolQuery, device
+) -> None:
+    if device is not None and device.compute_capability[0] < 12:
+        raise ValueError("W4A8 tiny decode direct-pool requires SM120+ hardware")
+    if query.ids_dtype not in {"int32", "int64"}:
+        raise TypeError("W4A8 tiny decode direct-pool ids_dtype must be int32 or int64")
+    if query.weights_dtype != "float32":
+        raise TypeError("W4A8 tiny decode direct-pool weights_dtype must be float32")
+    from b12x.moe._shared.kernels.w4a8_tiny_decode_direct_pool import (
+        w4a8_tiny_decode_direct_pool_supported,
+    )
+
+    if not w4a8_tiny_decode_direct_pool_supported(
+        k=query.hidden_size,
+        inter=query.intermediate_size,
+        m=query.max_tokens,
+        top_k=query.top_k,
+        num_experts=query.num_experts,
+        activation=query.activation,
+        weight_pack=query.weight_pack,
+        swiglu_limit=query.swiglu_limit,
+        relu2_clamp_scale=query.relu2_clamp_scale,
+    ):
+        raise ValueError(
+            "unsupported W4A8 tiny decode direct-pool geometry "
+            f"(max_tokens={query.max_tokens}, hidden_size={query.hidden_size}, "
+            f"intermediate_size={query.intermediate_size}, top_k={query.top_k}, "
+            f"num_experts={query.num_experts}, activation={query.activation!r})"
+        )
+
+
 def _validate_nvfp4_prefill_direct_pool_query(
     query: MoeNvfp4PrefillDirectPoolQuery, device
 ) -> None:
@@ -3518,6 +3569,16 @@ NVFP4_DECODE_TC_DIRECT_POOL_TUNING = replace(
     NVFP4_DECODE_TC_DIRECT_POOL_TUNING,
     query_schema_version=24,
     validate_query=_validate_nvfp4_decode_tc_direct_pool_query,
+)
+
+W4A8_TINY_DECODE_DIRECT_POOL_TUNING = make_fixed_contract(
+    component_id="moe.w4a8_tiny_decode_direct_pool",
+    query_type=MoeW4a8TinyDecodeDirectPoolQuery,
+    backend="cutedsl",
+)
+W4A8_TINY_DECODE_DIRECT_POOL_TUNING = replace(
+    W4A8_TINY_DECODE_DIRECT_POOL_TUNING,
+    validate_query=_validate_w4a8_tiny_decode_direct_pool_query,
 )
 
 NVFP4_PREFILL_DIRECT_POOL_TUNING = make_fixed_contract(

@@ -97,19 +97,25 @@ _TINY_DECODE_SPARSE_CLAMPED_RELU2_MAX_TOKENS = 8
 _TINY_DECODE_SPARSE_MIN_EXPERTS = 256
 
 
-def tiny_decode_max_tokens(activation: str, num_experts: int | None = None) -> int:
+def tiny_decode_max_tokens(
+    activation: str,
+    num_experts: int | None = None,
+    *,
+    sparse_max_tokens: int = _TINY_DECODE_SPARSE_CLAMPED_RELU2_MAX_TOKENS,
+) -> int:
     """Return the token-count upper bound for ``MoETinyDecodeKernelBackend``.
 
-    Sparse ``clamped_relu2`` layers with at least 256 experts admit up to 8
-    tokens so low per-expert occupancy avoids M16 tensor-core tile padding.
-    All other activations and smaller expert counts retain the 4-token cap.
+    Sparse ``clamped_relu2`` layers with at least 256 experts admit up to
+    ``sparse_max_tokens`` (default 8) tokens so low per-expert occupancy avoids
+    M16 tensor-core tile padding. All other activations and smaller expert
+    counts retain the 4-token cap.
     """
     if (
         activation == CLAMPED_RELU2
         and num_experts is not None
         and int(num_experts) >= _TINY_DECODE_SPARSE_MIN_EXPERTS
     ):
-        return _TINY_DECODE_SPARSE_CLAMPED_RELU2_MAX_TOKENS
+        return int(sparse_max_tokens)
     return _TINY_DECODE_MAX_TOKENS
 
 
@@ -154,6 +160,13 @@ class MoETinyDecodeKernelBackend:
                 # Only FC2 applies the activation; FC1 has no clamp specialization.
                 if int(compile_time_phase) != 2:
                     raise ValueError("tiny_decode swiglu_limit applies to phase 2 only")
+                if isinstance(swiglu_limit, bool) or not isinstance(
+                    swiglu_limit, (int, float)
+                ):
+                    raise TypeError(
+                        "swiglu_limit must be a positive finite float, got "
+                        f"{type(swiglu_limit).__name__}"
+                    )
                 swiglu_limit = float(swiglu_limit)
                 if not math.isfinite(swiglu_limit) or swiglu_limit <= 0.0:
                     raise ValueError(
@@ -179,6 +192,9 @@ class MoETinyDecodeKernelBackend:
         self._fc2_act_smem_words = 0
         self.grid_x = 0
 
+    def _max_tokens(self, weight_E: int) -> int:
+        return tiny_decode_max_tokens(self.activation, weight_E)
+
     def configure(
         self,
         m: int,
@@ -196,7 +212,7 @@ class MoETinyDecodeKernelBackend:
         # FC2 bounds its intermediate loads by k2_tail_g32 (see the kernel).
         if k % 256 != 0 or n % 32 != 0:
             raise ValueError("tiny_decode requires k % 256 == 0 and n % 32 == 0")
-        max_m = tiny_decode_max_tokens(self.activation, weight_E)
+        max_m = self._max_tokens(weight_E)
         if m < 1 or m > max_m:
             raise ValueError(f"tiny_decode supports 1 <= m <= {max_m}")
         rt = m * num_topk
