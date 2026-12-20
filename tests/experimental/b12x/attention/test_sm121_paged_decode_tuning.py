@@ -188,7 +188,7 @@ def test_sm121_single_split_budget_disables_split_kv(
 
 
 def test_audit_exposes_split_kv_knob_and_preserves_legacy_split_baseline() -> None:
-    assert _tuning.TUNING.candidate_contract_version == 9
+    assert _tuning.TUNING.candidate_contract_version == 10
     assert [k.name for k in _tuning.TUNING.knobs] == ["head_splits", "split_kv"]
 
     # Non-causal windowed drafter on SM121: default is unsplit, audit reaches split_kv=True.

@@ -96,7 +96,10 @@ and **8 B for `D in (128, 256, 512)`**) for vectorized `cp.async` / coalesced lo
   the decode geometries in section 1, `page_size in (64, 128)`, and
   `tail_pages_per_request >= 0`, with `k_scales`/`v_scales` (and
   `tail_k_scales`/`tail_v_scales` when `tail_pages_per_request > 0`) on
-  `bind()`. Uses 4 consumer warps for `head_dim_vo >= 256`.
+  `bind()`. Uses 4 consumer warps for `head_dim_vo >= 256` and for
+  `head_dim_vo < 256` whenever a legal `head_splits` choice fits `<= 64`
+  packed query rows per CTA (preventing SM12x register-spill collapse at 8
+  consumer warps).
 - **Chunked prefill (`b12x.attention.paged_nvfp4`):**
   Standalone `PagedNVFP4PrefillKernel` over `(128, 128)` (4-producer/8-consumer,
   `stage_rows=32`) and `(256, 256)` (4-producer/4-consumer, `stage_rows=16`

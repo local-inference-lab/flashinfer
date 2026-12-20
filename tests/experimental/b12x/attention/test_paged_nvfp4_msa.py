@@ -553,7 +553,7 @@ def test_paged_nvfp4_and_decode_msa_bind_and_dispatch_cpu(monkeypatch):
     dec_cfg = PagedDecodeConfig(
         split_kv=True,
         max_splits=4,
-        head_splits=1,
+        head_splits=2,
         stage_rows=16,
         num_stages=8,
         min_tiles_per_split=4,
@@ -915,13 +915,15 @@ def test_paged_decode_msa_decode_and_verify_parity(split_kv, hq, hkv, ctx_lens, 
         kv_dtype="nvfp4_4o6k",
         msa_block_sparse=True,
     )
+    from b12x.attention.paged_decode._tuning import default_config
+
     override = (
         None
         if split_kv
         else PagedDecodeConfig(
             split_kv=False,
             max_splits=1,
-            head_splits=1,
+            head_splits=default_config(paged_decode.plan(caps).query).head_splits,
             stage_rows=16,
             num_stages=8,
             min_tiles_per_split=4,

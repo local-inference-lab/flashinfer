@@ -39,8 +39,15 @@ def _consumer_warps(query):
     if query.head_dim_vo >= 256:
         return 4
     if is_nvfp4_kv_format(query.kv_dtype):
-        rows = query.group_size * query.max_q_per_req
-        return 4 if (rows + 15) // 16 <= 4 else 8
+        # NVFP4 decode/verify uses ~238 regs/thread; 8 consumer warps (288 threads)
+        # exceeds the 65536-reg SM12x CTA budget (227 regs/thread) and collapses in
+        # ptxas to 40 regs with ~1.5 KiB/thread local-memory spills (7-18x slower).
+        # Prefer 4 consumer warps (160 threads, 0 spills) whenever the finest valid
+        # head split fits <= 64 packed query rows per CTA.
+        min_rows = (
+            query.group_size // _head_split_choices(query)[-1]
+        ) * query.max_q_per_req
+        return 4 if min_rows <= 64 else 8
     return 8
 
 
@@ -403,7 +410,7 @@ TUNING = TuningContract(
         Knob(name="head_splits", values=None, binding=ParameterBinding.COMPILE),
         Knob(name="split_kv", values=(False, True), binding=ParameterBinding.COMPILE),
     ),
-    candidate_contract_version=9,
+    candidate_contract_version=10,
     parameters=_parameters,
     materialize=_materialize,
 )

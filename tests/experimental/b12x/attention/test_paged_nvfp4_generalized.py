@@ -1762,3 +1762,207 @@ def test_paged_nvfp4_generalized_cuda_graph_replay_gpu():
     )
     assert cos_pre > 0.997
     assert rel_l2_pre < 0.08
+
+
+def _nvfp4_decode_query(**changes):
+    from dataclasses import replace
+
+    from b12x.attention.paged_decode import _tuning
+
+    base = _tuning.PagedDecodeQuery(
+        kv_dtype="nvfp4_4o6k",
+        num_q_heads=32,
+        num_kv_heads=2,
+        head_dim_qk=128,
+        head_dim_vo=128,
+        page_size=128,
+        max_batch=8,
+        max_q_per_req=16,
+        window_left=-1,
+        causal=True,
+        has_sinks=False,
+        descale_layout="tensor",
+        sm_count=170,
+    )
+    return replace(base, **changes)
+
+
+@pytest.mark.parametrize("kv_dtype", ["nvfp4_4o6k", "nvfp4_4o6kv"])
+@pytest.mark.parametrize(
+    ("num_q_heads", "num_kv_heads", "head_dim_qk", "max_q_per_req", "expected_hs"),
+    [
+        (32, 2, 128, 16, 4),
+        (32, 2, 192, 16, 4),
+        (24, 2, 128, 16, 4),
+        (16, 2, 128, 16, 2),
+        (32, 2, 128, 8, 2),
+        (16, 2, 128, 8, 1),
+        (32, 2, 128, 1, 1),
+    ],
+)
+def test_nvfp4_wide_verify_prefers_four_consumer_warps(
+    kv_dtype: str,
+    num_q_heads: int,
+    num_kv_heads: int,
+    head_dim_qk: int,
+    max_q_per_req: int,
+    expected_hs: int,
+) -> None:
+    from dataclasses import replace
+
+    from b12x.attention.paged_decode import _tuning
+    from b12x.preparation import DeviceIdentity
+
+    sm120 = DeviceIdentity("nvidia", (12, 0), 170, "RTX 5090")
+    sm121 = DeviceIdentity("nvidia", (12, 1), 48, "NVIDIA GB10")
+    for dev in (sm120, sm121, None):
+        q = _nvfp4_decode_query(
+            kv_dtype=kv_dtype,
+            num_q_heads=num_q_heads,
+            num_kv_heads=num_kv_heads,
+            head_dim_qk=head_dim_qk,
+            max_q_per_req=max_q_per_req,
+            sm_count=dev.sm_count if dev is not None else 170,
+        )
+        assert _tuning._consumer_warps(q) == 4
+        cfg = _tuning.TUNING.default_config(q, dev)
+        assert cfg.head_splits == expected_hs
+        assert cfg.num_stages == 12
+        _tuning.validate_config(q, cfg, dev)
+        if expected_hs > 1:
+            bad = replace(cfg, head_splits=expected_hs // 2)
+            with pytest.raises(ValueError, match="does not fit"):
+                _tuning.validate_config(q, bad, dev)
+
+
+@pytest.mark.parametrize(
+    ("num_q_heads", "num_kv_heads", "expected_hs"),
+    [
+        (10, 2, 1),  # odd group_size=5, max_q=16 -> min_rows=80 > 64
+        (20, 2, 2),  # even non-pow2 group_size=10, max_q=16 -> hs=2 gives 80 > 64
+    ],
+)
+def test_nvfp4_consumer_warps_fallback_when_no_split_fits_four_warps(
+    num_q_heads: int,
+    num_kv_heads: int,
+    expected_hs: int,
+) -> None:
+    from b12x.attention.paged_decode import _tuning
+
+    q = _nvfp4_decode_query(
+        num_q_heads=num_q_heads,
+        num_kv_heads=num_kv_heads,
+        max_batch=4,
+        max_q_per_req=16,
+    )
+    assert _tuning._consumer_warps(q) == 8
+    cfg = _tuning.TUNING.default_config(q)
+    assert cfg.head_splits == expected_hs
+    assert cfg.num_stages == 16
+    _tuning.validate_config(q, cfg)
+
+
+@pytest.mark.parametrize("kv_dtype", ["bfloat16", "float8_e4m3fn"])
+def test_non_nvfp4_d128_retains_eight_consumer_warps(kv_dtype: str) -> None:
+    from b12x.attention.paged_decode import _tuning
+
+    q = _nvfp4_decode_query(kv_dtype=kv_dtype)
+    assert _tuning._consumer_warps(q) == 8
+
+
+@requires_sm120
+@pytest.mark.parametrize("kv_dtype", ["nvfp4_4o6k", "nvfp4_4o6kv"])
+def test_nvfp4_wide_verify_gqa16_q16_parity_and_graph(kv_dtype: str) -> None:
+    device = torch.device("cuda", torch.cuda.current_device())
+    torch.manual_seed(2026)
+
+    hq, hkv, d, page_size = 32, 2, 128, 128
+    max_batch, max_q = 4, 16
+    caps = paged_decode.Caps(
+        device=device,
+        kv_dtype=kv_dtype,
+        num_q_heads=hq,
+        num_kv_heads=hkv,
+        head_dim_qk=d,
+        head_dim_vo=d,
+        page_size=page_size,
+        max_batch=max_batch,
+        max_q_per_req=max_q,
+        window_left=-1,
+        causal=True,
+    )
+    from b12x.preparation.types import require_prepared
+
+    decl = _prepare(paged_decode.plan(caps), device)
+    cfg = require_prepared(decl, "attention.paged_decode", device).config
+    assert cfg.head_splits == 4
+    assert cfg.num_stages == 12
+    scratch = _alloc_scratch(decl, device)
+
+    pages_per_req = 9
+    num_pages = max_batch * pages_per_req
+    k_bf16 = (torch.randn(num_pages, page_size, hkv, d, device=device) * 0.5).to(
+        torch.bfloat16
+    )
+    v_bf16 = (torch.randn(num_pages, page_size, hkv, d, device=device) * 0.5).to(
+        torch.bfloat16
+    )
+    kc, ks = _quantize_nvfp4_block16(k_bf16, use_4o6=True)
+    vc, vs = _quantize_nvfp4_block16(v_bf16, use_4o6=(kv_dtype == "nvfp4_4o6kv"))
+
+    # Ragged verify including full width=16, partial width=7, single token, and inactive row=0.
+    q_lens = [16, 7, 1, 0]
+    seqlens = torch.tensor([1025, 512, 130, 0], dtype=torch.int32, device=device)
+    cu_q = torch.tensor([0, 16, 23, 24, 24], dtype=torch.int32, device=device)
+    pt = torch.arange(num_pages, dtype=torch.int32, device=device).view(
+        max_batch, pages_per_req
+    )
+    total_q = sum(q_lens)
+    q = (torch.randn(total_q, hq, d, device=device) * 0.5).to(torch.bfloat16)
+    out = torch.full(
+        (total_q, hq, d), float("nan"), dtype=torch.bfloat16, device=device
+    )
+
+    binding = paged_decode.bind(
+        decl,
+        scratch=scratch,
+        q=q,
+        k_cache=kc,
+        k_scales=ks,
+        v_cache=vc,
+        v_scales=vs,
+        output=out,
+        page_table=pt,
+        cache_seqlens=seqlens,
+        cu_seqlens_q=cu_q,
+    )
+    for buf in scratch:
+        buf.view(torch.float32).fill_(float("nan"))
+    paged_decode.run(binding)
+    torch.cuda.synchronize()
+
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g):
+        paged_decode.run(binding)
+    q.mul_(0.85)
+    out.fill_(float("nan"))
+    for buf in scratch:
+        buf.view(torch.float32).fill_(float("nan"))
+    g.replay()
+    torch.cuda.synchronize()
+
+    assert torch.isfinite(out).all()
+    ref = _reference_attention(
+        q,
+        _dequant_nvfp4_block16(kc, ks),
+        _dequant_nvfp4_block16(vc, vs),
+        pt,
+        seqlens,
+        cu_q,
+    )
+    cos = torch.nn.functional.cosine_similarity(
+        out.float().reshape(-1), ref.float().reshape(-1), dim=0
+    ).item()
+    max_err = (out.float() - ref.float()).abs().max().item()
+    assert cos > 0.9995, f"{kv_dtype} cos={cos}"
+    assert max_err < 0.03, f"{kv_dtype} max_err={max_err}"
