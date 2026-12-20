@@ -2957,3 +2957,389 @@ def test_inter768_oa2048_trellismx_persistent_layer_layout_matches_oa3072_cpu() 
         )
         assert ffn_2048 == ffn_3072
         assert ffn_2048["zacc"] == (0, 0)
+
+
+@pytest.mark.parametrize("fp16_route", [False, True])
+@pytest.mark.parametrize(
+    "pattern", ["all_valid", "tail_word3", "scattered_word3", "only_word3"]
+)
+def test_trellismx_post_ffn_m128_parity_and_word3_masking(
+    fp16_route: bool,
+    pattern: str,
+) -> None:
+    """SM120 GPU parity for TrellisMXPostFFNMegakernel max_rows=128 including word-3 bitmask masking."""
+    _require_sm120_188sm()
+    dev = torch.device("cuda:0")
+    m_tokens = 128
+    num_experts, top_k, inter, oa = 384, 6, 1152, 4096
+    max_rows = resolve_layer_max_rows(m_tokens)
+    assert max_rows == 128
+    torch.manual_seed(9400 + int(fp16_route) * 17 + len(pattern))
+
+    topk_ids = torch.stack(
+        [torch.randperm(num_experts, device=dev)[:top_k] for _ in range(m_tokens)],
+        dim=0,
+    ).to(torch.int32)
+    topk_w = torch.softmax(
+        torch.randn(m_tokens, top_k, device=dev, dtype=torch.float32), dim=-1
+    )
+    shared_out = (
+        torch.randn(m_tokens, H, device=dev, dtype=torch.bfloat16) * 0.4
+    ).contiguous()
+    svh = (
+        (
+            (torch.randint(0, 2, (H,), device=dev, dtype=torch.int32) * 2 - 1).float()
+            * (0.75 + 0.5 * torch.rand((H,), device=dev))
+        )
+        .to(torch.float16)
+        .contiguous()
+    )
+
+    if pattern == "all_valid":
+        positions = None
+        valid_mask = torch.ones((m_tokens,), dtype=torch.bool, device=dev)
+    elif pattern == "tail_word3":
+        pos_list = list(range(97)) + [-1] * (m_tokens - 97)
+        positions = torch.tensor(pos_list, dtype=torch.int64, device=dev)
+        valid_mask = positions >= 0
+    elif pattern == "scattered_word3":
+        pos_list = [i if (i < 96 or (i & 1) == 0) else -1 for i in range(m_tokens)]
+        positions = torch.tensor(pos_list, dtype=torch.int32, device=dev)
+        valid_mask = positions >= 0
+    else:
+        pos_list = [-1] * 96 + list(range(96, m_tokens))
+        positions = torch.tensor(pos_list, dtype=torch.int64, device=dev)
+        valid_mask = positions >= 0
+
+    import inspect
+
+    ref_params = inspect.signature(P8CoupledTopKSumKernel.__init__).parameters
+    ref_kwargs: dict[str, object] = {
+        "topk": top_k,
+        "hidden": H,
+        "experts": num_experts,
+    }
+    if "use_pdl" in ref_params:
+        ref_kwargs["use_pdl"] = True
+    supports_accum = "accumulate_output" in ref_params
+    if supports_accum:
+        ref_kwargs["accumulate_output"] = True
+    k_ref = P8CoupledTopKSumKernel(**ref_kwargs)
+    out_ref = (
+        shared_out.clone()
+        if supports_accum
+        else torch.empty((m_tokens, H), dtype=torch.bfloat16, device=dev)
+    )
+    stream = current_cuda_stream()
+    w_p = make_ptr(
+        cutlass.Float32,
+        topk_w.data_ptr(),
+        cutlass.cute.AddressSpace.gmem,
+        assumed_align=4,
+    )
+    id_p = make_ptr(
+        cutlass.Int32,
+        topk_ids.data_ptr(),
+        cutlass.cute.AddressSpace.gmem,
+        assumed_align=4,
+    )
+    out_p = make_ptr(
+        cutlass.BFloat16,
+        out_ref.data_ptr(),
+        cutlass.cute.AddressSpace.gmem,
+        assumed_align=16,
+    )
+
+    if fp16_route:
+        routes = (
+            torch.randn(m_tokens, top_k, H, device=dev, dtype=torch.float16) * 0.25
+        ).contiguous()
+        scale_comp = torch.zeros(
+            H + num_experts * 3 * inter + H, device=dev, dtype=torch.float16
+        )
+        scale_comp[H + num_experts * 3 * inter :] = svh
+        k_ref.launch_fp16(
+            make_ptr(
+                cutlass.Uint32,
+                routes.data_ptr(),
+                cutlass.cute.AddressSpace.gmem,
+                assumed_align=16,
+            ),
+            w_p,
+            id_p,
+            make_ptr(
+                cutlass.Float16,
+                scale_comp.data_ptr(),
+                cutlass.cute.AddressSpace.gmem,
+                assumed_align=16,
+            ),
+            out_p,
+            Int32(m_tokens),
+            Int32(inter),
+            stream,
+        )
+    else:
+        routes = (
+            torch.randn(m_tokens, top_k, H, device=dev, dtype=torch.float32) * 0.25
+        ).contiguous()
+        k_ref(
+            make_ptr(
+                cutlass.Float32,
+                routes.data_ptr(),
+                cutlass.cute.AddressSpace.gmem,
+                assumed_align=16,
+            ),
+            w_p,
+            id_p,
+            out_p,
+            Int32(m_tokens),
+            stream,
+        )
+
+    ws = torch.zeros(
+        trellismx_persistent_layer_workspace_nbytes(
+            intermediate=inter, max_rows=max_rows, oa=oa, full_tail=True
+        ),
+        dtype=torch.uint8,
+        device=dev,
+    )
+    out_got = torch.full((m_tokens, H), 55.0, dtype=torch.bfloat16, device=dev)
+    launch_trellismx_post_ffn(
+        routes=routes,
+        topk_weights=topk_w,
+        topk_ids=topk_ids,
+        down_svh=svh if fp16_route else None,
+        shared_out=shared_out,
+        positions=positions,
+        ws=ws,
+        combined_out=out_got,
+        num_experts=num_experts,
+        top_k=top_k,
+        intermediate=inter,
+        oa=oa,
+        full_tail=True,
+        max_rows=max_rows,
+        world_size=1,
+        fp16_route_output=fp16_route,
+    )
+    torch.cuda.synchronize()
+    if not supports_accum:
+        out_ref = (out_ref.float() + shared_out.float()).to(torch.bfloat16)
+
+    if (~valid_mask).any():
+        assert float(out_got[~valid_mask].abs().max().item()) == 0.0
+    assert _cos_sim(out_got[valid_mask], out_ref[valid_mask]) > 0.99999
+    assert (
+        float(
+            (out_got[valid_mask].float() - out_ref[valid_mask].float())
+            .abs()
+            .max()
+            .item()
+        )
+        <= 0.03125
+    )
+
+
+@pytest.mark.parametrize(
+    "pattern", ["all_valid", "tail_word3", "scattered_word3", "only_word3"]
+)
+def test_trellismx_pre_and_post_ffn_m128_3stage_parity_and_word3_masking(
+    pattern: str,
+) -> None:
+    """SM120 GPU parity for TrellisMXPreFFNMegakernel -> P8 -> TrellisMXPostFFNMegakernel at M=128."""
+    _require_sm120_188sm()
+    _require_p8_scratch_views()
+    dev = torch.device("cuda:0")
+    m_tokens = 128
+    inter, oa, num_experts, top_k = 1152, 4096, 384, 6
+    max_rows = resolve_layer_max_rows(m_tokens)
+    assert max_rows == 128
+
+    rt, scratch_fused = _make_non_trivial_p8_runtime(
+        experts=num_experts,
+        intermediate=inter,
+        topk=top_k,
+        device=dev,
+        world_size=2,
+        max_tokens=m_tokens,
+    )
+    scratch_ref = torch.zeros_like(scratch_fused)
+    w = _make_non_p8_layer_weights(
+        num_experts=num_experts,
+        intermediate=inter,
+        oa=oa,
+        device=dev,
+        seed=7400 + len(pattern),
+    )
+    inp = _make_runtime_inputs(m_tokens, oa, dev, seed=8400 + len(pattern))
+
+    if pattern == "all_valid":
+        positions = None
+        valid_mask = None
+    elif pattern == "tail_word3":
+        pos_list = list(range(97)) + [-1] * (m_tokens - 97)
+        positions = torch.tensor(pos_list, dtype=torch.int64, device=dev)
+        valid_mask = positions >= 0
+    elif pattern == "scattered_word3":
+        pos_list = [i if (i < 96 or (i & 1) == 0) else -1 for i in range(m_tokens)]
+        positions = torch.tensor(pos_list, dtype=torch.int32, device=dev)
+        valid_mask = positions >= 0
+    else:
+        pos_list = [-1] * 96 + list(range(96, m_tokens))
+        positions = torch.tensor(pos_list, dtype=torch.int64, device=dev)
+        valid_mask = positions >= 0
+
+    views = rt.scratch_views(m_tokens, scratch_fused)
+    assert views["supports_prepacked_input"]
+
+    ws = torch.zeros(
+        trellismx_persistent_layer_workspace_nbytes(
+            intermediate=inter, max_rows=max_rows, oa=oa, full_tail=True
+        ),
+        dtype=torch.uint8,
+        device=dev,
+    )
+    resid1 = torch.full_like(inp["resid0"], 77.0)
+    ffn_pre = torch.empty((m_tokens, LAYER_HC), dtype=torch.float32, device=dev)
+    ffn_post = torch.empty((m_tokens, LAYER_HC), dtype=torch.float32, device=dev)
+    ffn_comb = torch.empty(
+        (m_tokens, LAYER_HC, LAYER_HC), dtype=torch.float32, device=dev
+    )
+    y_norm_cap = torch.full((m_tokens, H), 77.0, dtype=torch.bfloat16, device=dev)
+    topk_ids = torch.empty((m_tokens, top_k), dtype=torch.int32, device=dev)
+    topk_w = torch.empty((m_tokens, top_k), dtype=torch.float32, device=dev)
+    shared_out = torch.full((m_tokens, H), 77.0, dtype=torch.bfloat16, device=dev)
+    combined_out = torch.full((m_tokens, H), 77.0, dtype=torch.bfloat16, device=dev)
+
+    launch_trellismx_pre_ffn(
+        mode="full_tail",
+        o_attn=inp["o_attn"],
+        cos_sin=inp["cos_sin"],
+        wo_a_vals=w["wo_a_vals"],
+        wo_a_scale_mma=w["wo_a_scale_mma"],
+        wo_b_vals=w["wo_b_vals"],
+        wo_b_scale_mma=w["wo_b_scale_mma"],
+        resid0=inp["resid0"],
+        attn_post=inp["attn_post"],
+        attn_comb=inp["attn_comb"],
+        attn_pre=inp["attn_pre"],
+        fn=w["fn"],
+        hc_scale=w["hc_scale"],
+        hc_base=w["hc_base"],
+        ffn_norm=w["ffn_norm"],
+        resid1=resid1,
+        ffn_pre=ffn_pre,
+        ffn_post=ffn_post,
+        ffn_comb=ffn_comb,
+        y_norm=None,
+        y_norm_out=y_norm_cap,
+        w_router=w["w_router"],
+        correction_bias=w["cb"],
+        positions=positions,
+        sh_gu_vals=w["sh_gu_vals"],
+        sh_gu_scale_mma=w["sh_gu_scale_mma"],
+        sh_dn_vals=w["sh_dn_vals"],
+        sh_dn_scale_mma=w["sh_dn_scale_mma"],
+        gate_up_suh=views["gate_up_suh"],
+        p8_packed_a=views["packed_a"],
+        p8_scale_flat=views["scale_flat"],
+        topk_ids_out=topk_ids,
+        topk_weights_out=topk_w,
+        shared_out=shared_out,
+        ws=ws,
+        num_experts=num_experts,
+        top_k=top_k,
+        intermediate=inter,
+        oa=oa,
+        max_rows=max_rows,
+        world_size=1,
+        p8_input_mode=views["p8_input_mode"],
+        p8_rp2_stride=views["rp2_stride"],
+        norm_eps=NORM_EPS,
+        hc_eps=HC_EPS,
+        routed_scaling_factor=ROUTED_SCALE,
+        swiglu_limit=SWIGLU_LIMIT,
+    )
+
+    routes, fp16_route = rt.run_routed_fc1_fc2(
+        topk_w, topk_ids, scratch=scratch_fused, prepacked_input=True
+    )
+
+    launch_trellismx_post_ffn(
+        routes=routes,
+        topk_weights=topk_w,
+        topk_ids=topk_ids,
+        down_svh=views["down_svh"],
+        shared_out=shared_out,
+        positions=positions,
+        ws=ws,
+        combined_out=combined_out,
+        num_experts=num_experts,
+        top_k=top_k,
+        intermediate=inter,
+        oa=oa,
+        full_tail=True,
+        max_rows=max_rows,
+        world_size=1,
+        fp16_route_output=fp16_route,
+    )
+    torch.cuda.synchronize()
+
+    y_attn_ref = _ref_attn_local(
+        o_attn=inp["o_attn"],
+        cos_sin=inp["cos_sin"],
+        wo_a_q=w["wo_a_q"],
+        wo_a_s=w["wo_a_s"],
+        wo_b_q=w["wo_b_q"],
+        wo_b_s=w["wo_b_s"],
+        oa=oa,
+        valid_mask=valid_mask,
+    )
+    r1_ref, fpre_ref, fpost_ref, fcomb_ref, y_norm_ref = _ref_mhc_and_xnorm(
+        y_attn=y_attn_ref,
+        resid0=inp["resid0"],
+        attn_post=inp["attn_post"],
+        attn_comb=inp["attn_comb"],
+        attn_pre=inp["attn_pre"],
+        fn=w["fn"],
+        hc_scale=w["hc_scale"],
+        hc_base=w["hc_base"],
+        ffn_norm=w["ffn_norm"],
+        valid_mask=valid_mask,
+    )
+    if valid_mask is not None:
+        assert float(resid1[~valid_mask].abs().max().item()) == 0.0
+        assert float(y_norm_cap[~valid_mask].abs().max().item()) == 0.0
+        assert float(shared_out[~valid_mask].abs().max().item()) == 0.0
+        assert float(combined_out[~valid_mask].abs().max().item()) == 0.0
+        assert (topk_ids[~valid_mask] == -1).all()
+        assert (topk_w[~valid_mask] == 0).all()
+        assert _cos_sim(resid1[valid_mask], r1_ref[valid_mask]) > 0.999
+        assert _cos_sim(y_norm_cap[valid_mask], y_norm_ref[valid_mask]) > 0.999
+    else:
+        assert _cos_sim(resid1, r1_ref) > 0.999
+        assert float((ffn_pre - fpre_ref).abs().max().item()) < 2e-3
+        assert float((ffn_post - fpost_ref).abs().max().item()) < 2e-3
+        assert float((ffn_comb - fcomb_ref).abs().max().item()) < 2e-3
+        assert _cos_sim(y_norm_cap, y_norm_ref) > 0.999
+
+    routed_ref = torch.empty((m_tokens, H), dtype=torch.bfloat16, device=dev)
+    rt(y_norm_cap, topk_w, topk_ids, out=routed_ref, scratch=scratch_ref)
+    torch.cuda.synchronize()
+
+    shared_ref = _ref_shared_expert(
+        y_norm_cap,
+        w["sh_gu_q"],
+        w["sh_gu_s"],
+        w["sh_dn_q"],
+        w["sh_dn_s"],
+        intermediate=inter,
+        valid_mask=valid_mask,
+    )
+    comb_ref_exact = (routed_ref.float() + shared_out.float()).to(torch.bfloat16)
+    if valid_mask is not None:
+        assert _cos_sim(shared_out[valid_mask], shared_ref[valid_mask]) > 0.999
+        assert _cos_sim(combined_out[valid_mask], comb_ref_exact[valid_mask]) > 0.99995
+    else:
+        assert _cos_sim(shared_out, shared_ref) > 0.999
+        assert _cos_sim(combined_out, comb_ref_exact) > 0.99995

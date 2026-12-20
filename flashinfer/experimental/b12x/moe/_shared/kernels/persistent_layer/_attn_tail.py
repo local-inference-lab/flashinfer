@@ -118,6 +118,7 @@ from ._layout import (
     LAYER_THREADS,
     LAYER_WOA_EVEN_PARTS,
     LAYER_WOA_UNEVEN_PARTS,
+    resolve_high_sm_fc1_split_k_cutoffs,
 )
 from ._push_v2 import (
     PUSH_V2_CHUNK_COLS,
@@ -2645,6 +2646,7 @@ def run_route_token_full_tail(
     span: cutlass.Constexpr,
     log2_span: cutlass.Constexpr,
     inter_half_tiles: cutlass.Constexpr,
+    grid_ctas: cutlass.Constexpr,
     score_func: cutlass.Constexpr,
     ws_off_router_logits: cutlass.Constexpr,
     ws_off_router_arrive: cutlass.Constexpr,
@@ -2890,6 +2892,9 @@ def run_route_token_full_tail(
         )
         if prev_rt == m_live - Int32(1):
             ng_val = ld_global_cg_i32(ws_base + Int64(ws_off_num_groups))
+            sk1_mid_max_ng, sk2_high_max_ng = resolve_high_sm_fc1_split_k_cutoffs(
+                inter_half_tiles, grid_ctas
+            )
             sk_val = Int32(1)
             if cutlass.const_expr(num_experts != 384) and ng_val <= Int32(7):
                 sk_val = Int32(10)
@@ -2899,10 +2904,15 @@ def run_route_token_full_tail(
                 sk_val = Int32(2)
             elif ng_val <= Int32(21):
                 sk_val = Int32(4)
-            elif ng_val <= Int32(31):
-                sk_val = Int32(1)
-            elif ng_val <= Int32(47):
-                sk_val = Int32(2)
+            else:
+                if cutlass.const_expr(sk1_mid_max_ng > 21):
+                    if ng_val <= Int32(sk1_mid_max_ng):
+                        sk_val = Int32(1)
+                    elif ng_val <= Int32(sk2_high_max_ng):
+                        sk_val = Int32(2)
+                else:
+                    if ng_val <= Int32(sk2_high_max_ng):
+                        sk_val = Int32(2)
             st_global_i32(ws_base + Int64(ws_off_fc1_split_k), sk_val)
             st_global_i32(
                 ws_base + Int64(ws_off_total_fc1_tasks),

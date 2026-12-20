@@ -20,7 +20,7 @@ with Router/Route) + Routed MXFP4 MoE (FC1 with dynamic wave-aligned split-K and
 r1_parts=1 SMEM-direct SwiGLU + chunk-pipelined FC2) + deterministic slot-order
 FP32 Top-K reduction + optional zero-fence Push-v2 PCIe AllReduce (1-shot M<=16,
 2-shot M>=17, world_size in {1, 3, 4}) + optional fused Post-FFN mHC & RMSNorm
-into a single persistent CuTe DSL kernel launch for M = 1..96 on both TP=4
+into a single persistent CuTe DSL kernel launch for M = 1..128 on both TP=4
 (H=5120, N=576) and TP=3 (H=5120, N=768), Target (E=384, top_k=6) and DSpark
 Draft (E=128, top_k=3).
 
@@ -94,6 +94,7 @@ from .persistent_layer._layout import (
     materialize_default_executor,
     require_persistent_min_compute_sms,
     resolve_cuda_device_index,
+    resolve_high_sm_fc1_split_k_cutoffs,
     resolve_layer_max_rows,
     resolve_persistent_sm_count,
     static_router_min_grid,
@@ -205,11 +206,11 @@ def _build_workspace_layout(
     inter_k128_ceil = (intermediate + 127) // 128  # 5 or 6
     span = 8 if max_rows == 8 else 16
     tg_size = span
-    max_tgs = (max_rows + tg_size - 1) // tg_size  # 1, 1, or 6
-    max_pairs = max_rows * PERSISTENT_FFN_MAX_TOPK  # 48, 96, or 576
+    max_tgs = (max_rows + tg_size - 1) // tg_size  # 1, 1, 6, or 8
+    max_pairs = max_rows * PERSISTENT_FFN_MAX_TOPK  # 48, 96, 576, or 768
     max_entries = min(max_pairs, PERSISTENT_FFN_MAX_EXPERTS + max_pairs // span)
     sh_gu_tasks = inter_half_tiles * PERSISTENT_FFN_SH_GU_SPLIT_K * max_tgs
-    # Keep max_rows=8 compact while sizing max_rows=16/96 for sk=2 up to ng=47 (47*inter_half_tiles*2).
+    # Keep max_rows=8 compact while sizing max_rows=16/96/128 for sk=2 up to ng=47 (47*inter_half_tiles*2).
     if max_rows == 8:
         if intermediate == 576:
             max_fc1_partial_slots = 512
@@ -244,7 +245,7 @@ def _build_workspace_layout(
     alloc("router_logits", max_rows * PERSISTENT_FFN_MAX_EXPERTS * 4)
     alloc("router_arrive", (24 * max_tgs + max_tgs + 2) * 4)
 
-    # Lock-free O(1) coalescing table (supports M = 1..96, E = 128 or 384)
+    # Lock-free O(1) coalescing table (supports M = 1..128, E = 128 or 384)
     alloc("ecount", PERSISTENT_FFN_MAX_EXPERTS * 4, align=128)
     alloc("table_routes", PERSISTENT_FFN_MAX_EXPERTS * max_rows * 4, align=128)
     alloc("entry_expert", max_entries * 4, align=16)
@@ -606,7 +607,7 @@ def _swiglu_and_quant_32_gmem_clear(
 
 
 # -----------------------------------------------------------------------------
-# Main Native CuTe DSL Persistent FFN Megakernel (M = 1..96, TP=3 & TP=4)
+# Main Native CuTe DSL Persistent FFN Megakernel (M = 1..128, TP=3 & TP=4)
 # -----------------------------------------------------------------------------
 
 
@@ -638,7 +639,7 @@ def _transpose_mma_16x8(
 
 
 class W4A8PersistentFFNMegakernel:
-    """In-place persistent SM120 FFN megakernel (M = 1..96) with optional Push-v2 & Post-mHC."""
+    """In-place persistent SM120 FFN megakernel (M = 1..128) with optional Push-v2 & Post-mHC."""
 
     def __init__(
         self,
@@ -818,7 +819,7 @@ class W4A8PersistentFFNMegakernel:
         static_min_grid = static_router_min_grid(num_experts)
 
         self.router_n_blocks = num_experts // 16  # 24 or 8
-        if max_rows == 96:
+        if max_rows > 16:
             self.router_split_k = 5
         elif max_rows == 8:
             self.router_split_k = 5 if num_experts == 384 else 10
@@ -864,6 +865,10 @@ class W4A8PersistentFFNMegakernel:
         self.use_low_sm_fc1_split_k = (
             not self.full_tail
         ) and self.grid_ctas < static_min_grid
+        (
+            self.fc1_sk1_mid_max_ng,
+            self.fc1_sk2_high_max_ng,
+        ) = resolve_high_sm_fc1_split_k_cutoffs(self.inter_half_tiles, self.grid_ctas)
 
     def _init_smem_meta_offsets(self, meta_off: int) -> None:
         self._smem_meta_off = meta_off
@@ -2243,6 +2248,7 @@ class W4A8PersistentFFNMegakernel:
             m0 = Uint32(0)
             m1 = Uint32(0)
             m2 = Uint32(0)
+            m3 = Uint32(0)
             tight_live = Int32(0)
             t_i = Int32(0)
             while t_i < live_m:
@@ -2265,12 +2271,15 @@ class W4A8PersistentFFNMegakernel:
                         m0 = m0 | bit_v
                     elif w_idx == Int32(1):
                         m1 = m1 | bit_v
-                    else:
+                    elif w_idx == Int32(2):
                         m2 = m2 | bit_v
+                    else:
+                        m3 = m3 | bit_v
                 t_i = t_i + Int32(1)
             st_shared_i32(smem_tok_valid + Int32(0), m0.to(Int32))
             st_shared_i32(smem_tok_valid + Int32(4), m1.to(Int32))
             st_shared_i32(smem_tok_valid + Int32(8), m2.to(Int32))
+            st_shared_i32(smem_tok_valid + Int32(12), m3.to(Int32))
             st_shared_i32(smem_mlive, tight_live)
         cute.arch.sync_threads()
 
@@ -2444,7 +2453,7 @@ class W4A8PersistentFFNMegakernel:
             run_phase0_cta = Int32(0)
             is_router_cta = Int32(1)
         else:
-            # In ffn_only r96, assign 3/4 of CTAs to Router and 1/4 to Phase 0.
+            # In ffn_only r96/r128, assign 3/4 of CTAs to Router and 1/4 to Phase 0.
             is_router_cta = Int32(1) if (bid & Int32(3)) != Int32(0) else Int32(0)
             run_phase0_cta = Int32(1) - is_router_cta
         static_p0_ffn = (
@@ -3784,7 +3793,7 @@ class W4A8PersistentFFNMegakernel:
                                     ws_base + Int64(self._ws_off_num_groups)
                                 )
                                 # Wave-aligned dynamic r1_parts:
-                                # full_tail uses 1-slot hacc red4 -> full wave policy on r8, r16, AND r96
+                                # full_tail uses 1-slot hacc red4 -> full wave policy on r8, r16, r96, and r128
                                 # (unlocks sk=2 for ng in [32..47] on r8 -> M=6 -13 us!).
                                 sk_val = Int32(1)
                                 if cutlass.const_expr(self.use_low_sm_fc1_split_k):
@@ -3831,12 +3840,21 @@ class W4A8PersistentFFNMegakernel:
                                         sk_val = Int32(2)
                                     elif ng_val <= Int32(21):
                                         sk_val = Int32(4)
-                                    elif ng_val <= Int32(31):
-                                        sk_val = Int32(1)
-                                    elif ng_val <= Int32(47):
-                                        sk_val = Int32(2)
                                     else:
-                                        sk_val = Int32(1)
+                                        if cutlass.const_expr(
+                                            self.fc1_sk1_mid_max_ng > 21
+                                        ):
+                                            if ng_val <= Int32(self.fc1_sk1_mid_max_ng):
+                                                sk_val = Int32(1)
+                                            elif ng_val <= Int32(
+                                                self.fc1_sk2_high_max_ng
+                                            ):
+                                                sk_val = Int32(2)
+                                        else:
+                                            if ng_val <= Int32(
+                                                self.fc1_sk2_high_max_ng
+                                            ):
+                                                sk_val = Int32(2)
                                 st_global_i32(
                                     ws_base + Int64(self._ws_off_fc1_split_k), sk_val
                                 )
@@ -4542,8 +4560,8 @@ class W4A8PersistentFFNMegakernel:
 
                     if cutlass.const_expr(self.full_tail):
                         # All-8-warp bulk double-buffered CSF staging in smem_base:
-                        # - r8 (max_rows==8): 4-kb/stage (4 KiB, 1 slot/warp) -> fast stage-0 warmup at M=1 (2 barriers at sk=5!)
-                        # - r16/r96 (max_rows>8): 8-kb/stage (8 KiB, 2 slots/warp) -> 4x fewer barriers (20->5 at sk=1)!
+                        # - r8 (max_rows==8): 4-kb/stage (4 KiB, 1 slot/warp) -> fast stage-0 warmup at M=1..8
+                        # - r16/r96/r128 (max_rows>8): 8-kb/stage (8 KiB, 2 slots/warp) -> 4x fewer barriers (20->5 at sk=1)
                         csf_blk = 4 if self.max_rows == 8 else 8
                         csf_stage_sh = 3 if csf_blk == 4 else 4
                         csf_proj_sh = 2 if csf_blk == 4 else 3
@@ -7345,7 +7363,7 @@ def _compile_w4a8_persistent_ffn_cached(
             Float32(1e-6),  # pm_norm_eps
             Float32(0.0),  # pm_min_amax
             current_cuda_stream(),
-            compile_spec=KernelCompileSpec.from_key("moe.w4a8.persistent_ffn", 42, key),
+            compile_spec=KernelCompileSpec.from_key("moe.w4a8.persistent_ffn", 44, key),
         )
         # Eagerly materialize device CUDA module on this rank's context so concurrent
         # multi-GPU Push-v2 launches never trigger lazy cuModuleLoadData context syncs.
@@ -7462,7 +7480,7 @@ def launch_w4a8_persistent_ffn(
     weight_pack: str = W4A8_DEFAULT_WEIGHT_PACK,
     compiled: Any | None = None,
 ) -> torch.Tensor:
-    """Launch the native CuTe DSL persistent FFN megakernel (M = 1..96)."""
+    """Launch the native CuTe DSL persistent FFN megakernel (M = 1..128)."""
     if y_norm.ndim != 2 or y_norm.dtype != torch.bfloat16 or not y_norm.is_contiguous():
         raise ValueError("y_norm must be contiguous BF16 [M, 5120]")
     m_tokens = int(y_norm.shape[0])

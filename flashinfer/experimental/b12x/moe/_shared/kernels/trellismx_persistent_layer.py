@@ -18,7 +18,7 @@ Splits the transformer decoder layer tail cleanly around P8's 4-rate procedural-
 routed MoE FC1/FC2 kernels (zero raw `.cu` files, zero register-spill risk to P8,
 zero local stack spill, <= 128 regs/thread at 2 CTAs/SM):
 
-1. ``TrellisMXPreFFNMegakernel`` (1 persistent launch, M = 1..96, world_size in {1, 2, 3, 4}):
+1. ``TrellisMXPreFFNMegakernel`` (1 persistent launch, M = 1..128, world_size in {1, 2, 3, 4}):
    - Full-tail mode (``mode="full_tail"``):
      ``invRoPE + grouped FP16-MMA wo_a + MXFP8 QMMA wo_b + Push-v2 Attention AR (J_XA)
      + Post-Attn mHC (J_OWNA) + FFN mHC/Sinkhorn-20 (J_MIX) + Pre-FFN RMSNorm (J_XNORM)``
@@ -33,7 +33,7 @@ zero local stack spill, <= 128 regs/thread at 2 CTAs/SM):
 
 2. P8 Routed FC1 + FC2 (unchanged 4-rate NPK kernels via ``P8NativeTPMoE.run_routed_fc1_fc2``).
 
-3. ``TrellisMXPostFFNMegakernel`` (1 persistent launch, M = 1..96, world_size in {1, 2, 3, 4}):
+3. ``TrellisMXPostFFNMegakernel`` (1 persistent launch, M = 1..128, world_size in {1, 2, 3, 4}):
    - Waits via SM120 PDL ``griddepcontrol_wait()`` on P8 FC2.
    - Runs fused ``P8CoupledTopKSum`` (supporting both FP32 post-H128/svh routes AND
      FP16 pre-H128/svh routes -> ``H128 -> svh -> H512``) + ``shared_out``.
@@ -505,7 +505,7 @@ def _build_valid_token_mask(
     smem_mlive: Int32,
     smem_tok_valid: Int32,
 ) -> None:
-    """Thread-0 load of persistent epoch and 96-bit valid token mask + tight m_live."""
+    """Thread-0 load of persistent epoch and 128-bit valid token mask + tight m_live."""
     if tid == Int32(0):
         ep_u = ld_relaxed_gpu_u32(epoch_addr)
         st_shared_i32(smem_epoch, ep_u.to(Int32))
@@ -522,6 +522,7 @@ def _build_valid_token_mask(
         m0 = Uint32(0)
         m1 = Uint32(0)
         m2 = Uint32(0)
+        m3 = Uint32(0)
         tight_live = Int32(0)
         t_i = Int32(0)
         while t_i < live_m:
@@ -540,12 +541,15 @@ def _build_valid_token_mask(
                     m0 = m0 | bit_v
                 elif w_idx == Int32(1):
                     m1 = m1 | bit_v
-                else:
+                elif w_idx == Int32(2):
                     m2 = m2 | bit_v
+                else:
+                    m3 = m3 | bit_v
             t_i = t_i + Int32(1)
         st_shared_i32(smem_tok_valid + Int32(0), m0.to(Int32))
         st_shared_i32(smem_tok_valid + Int32(4), m1.to(Int32))
         st_shared_i32(smem_tok_valid + Int32(8), m2.to(Int32))
+        st_shared_i32(smem_tok_valid + Int32(12), m3.to(Int32))
         st_shared_i32(smem_mlive, tight_live)
     cute.arch.sync_threads()
 
@@ -1304,7 +1308,7 @@ def _run_route_token_direct(
 
 
 class TrellisMXPreFFNMegakernel:
-    """Persistent SM120 Pre-FFN megakernel for TrellisMX P8 (M = 1..96, TP=1..4)."""
+    """Persistent SM120 Pre-FFN megakernel for TrellisMX P8 (M = 1..128, TP=1..4)."""
 
     def __init__(
         self,
@@ -3003,7 +3007,7 @@ class TrellisMXPreFFNMegakernel:
                     )
                     p0_idx = p0_idx + Int32(self.grid_ctas)
 
-        # Wait for phase0_ready when needed before J_GATE (r96 full_tail) / P8 Input Prep (r96 full_tail) / SH1
+        # Wait for phase0_ready when needed before J_GATE (r96/r128 full_tail) / P8 Input Prep (r96/r128 full_tail) / SH1
         if cutlass.const_expr(
             (self.full_tail and self.max_tgs > 1) or (not self.full_tail)
         ):
@@ -3012,7 +3016,7 @@ class TrellisMXPreFFNMegakernel:
             cute.arch.sync_threads()
 
         # Step B2: Fused P8 Input Preparation (H512 -> suh -> H128 -> MXFP8 1plane/rp2)
-        # 10 warps/token -> up to 960 warp-units across 3008 warps (1 single wave!)
+        # 10 warps/token -> up to 1280 warp-units across 3008 warps (1 single wave)
         total_p8_units = m_tokens * Int32(TRELLISMX_H512_BLOCKS)
         total_warps = Int32(self.grid_ctas * LAYER_WARPS)
         u_p8 = (bid << Int32(3)) + warp_f
@@ -3042,7 +3046,7 @@ class TrellisMXPreFFNMegakernel:
             )
             u_p8 = u_p8 + total_warps
 
-        # Step B3: Router GEMM (r96 full_tail or any ffn_only) + Router Top-K -> (topk_ids, topk_weights)
+        # Step B3: Router GEMM (r96/r128 full_tail or any ffn_only) + Router Top-K -> (topk_ids, topk_weights)
         live_tgs_f = (
             (Int32(1) if m_live_f > Int32(0) else Int32(0))
             if cutlass.const_expr(self.max_tgs == 1)
@@ -3382,7 +3386,7 @@ class TrellisMXPreFFNMegakernel:
 
 
 class TrellisMXPostFFNMegakernel:
-    """Persistent SM120 Post-FFN megakernel for TrellisMX P8 (M = 1..96, TP=1..4)."""
+    """Persistent SM120 Post-FFN megakernel for TrellisMX P8 (M = 1..128, TP=1..4)."""
 
     def __init__(
         self,
@@ -4272,7 +4276,7 @@ def _compile_trellismx_pre_ffn_cached(
             Float32(10.0),  # swiglu_limit
             current_cuda_stream(),
             compile_spec=KernelCompileSpec.from_key(
-                "moe.trellismx.pre_ffn_megakernel", 7, key
+                "moe.trellismx.pre_ffn_megakernel", 8, key
             ),
         )
         if world_size > 1:
@@ -4754,7 +4758,7 @@ def _compile_trellismx_post_ffn_cached(
             Int32(0),  # ws_off_post_ctrl
             current_cuda_stream(),
             compile_spec=KernelCompileSpec.from_key(
-                "moe.trellismx.post_ffn_megakernel", 5, key
+                "moe.trellismx.post_ffn_megakernel", 6, key
             ),
         )
         if world_size > 1:

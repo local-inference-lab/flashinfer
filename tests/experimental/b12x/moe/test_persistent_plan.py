@@ -426,6 +426,345 @@ def test_persistent_unused_query_fields_validated_and_canonicalized():
     assert _tuning.TUNING.encode_query(q_pre_a) == _tuning.TUNING.encode_query(q_pre_b)
 
 
+def test_persistent_128_rows_contract_and_zero_smem_growth():
+    from b12x.moe._shared.kernels.persistent_layer._layout import (
+        LAYER_MAX_ROWS,
+        LAYER_SUPPORTED_MAX_ROWS,
+        resolve_layer_max_rows,
+    )
+    from b12x.moe._shared.kernels.trellismx_persistent_layer import (
+        TrellisMXPostFFNMegakernel,
+        TrellisMXPreFFNMegakernel,
+    )
+    from b12x.moe._shared.kernels.w4a8_persistent_ffn import (
+        PERSISTENT_FFN_MAX_ROWS,
+        W4A8PersistentFFNMegakernel,
+    )
+    from b12x.moe._shared.kernels.w4a8_persistent_layer import (
+        W4A8PersistentLayerMegakernel,
+    )
+    from b12x.moe.persistent import _tuning
+
+    assert LAYER_SUPPORTED_MAX_ROWS == (8, 16, 96, 128)
+    assert LAYER_MAX_ROWS == 128
+    assert PERSISTENT_FFN_MAX_ROWS == 128
+    assert resolve_layer_max_rows(8) == 8
+    assert resolve_layer_max_rows(16) == 16
+    assert resolve_layer_max_rows(96) == 96
+    assert resolve_layer_max_rows(97) == 128
+    assert resolve_layer_max_rows(112) == 128
+    assert resolve_layer_max_rows(128) == 128
+    with pytest.raises(ValueError, match="LAYER_MAX_ROWS"):
+        resolve_layer_max_rows(129)
+
+    for kind in ("w4a8_layer", "w4a8_ffn", "trellismx_pre_ffn", "trellismx_post_ffn"):
+        q128 = persistent.PersistentQuery(
+            kind=kind,
+            num_experts=384,
+            top_k=6,
+            intermediate=576,
+            max_rows=128,
+            world_size=4,
+        )
+        assert persistent.supports(q128)
+        assert _tuning.normalize_query(q128).max_rows == 128
+        q129 = persistent.PersistentQuery(
+            kind=kind,
+            num_experts=384,
+            top_k=6,
+            intermediate=576,
+            max_rows=129,
+            world_size=4,
+        )
+        assert not persistent.supports(q129)
+
+    for mode in ("full_tail", "ffn_only"):
+        k_layer_96 = W4A8PersistentLayerMegakernel(
+            mode=mode,
+            num_experts=384,
+            top_k=6,
+            intermediate=576,
+            oa=2048,
+            max_rows=96,
+            sm_count=188,
+            csf_inline=True,
+            world_size=4,
+        )
+        k_layer_128 = W4A8PersistentLayerMegakernel(
+            mode=mode,
+            num_experts=384,
+            top_k=6,
+            intermediate=576,
+            oa=2048,
+            max_rows=128,
+            sm_count=188,
+            csf_inline=True,
+            world_size=4,
+        )
+        assert k_layer_128.smem_total_words == k_layer_96.smem_total_words
+        assert k_layer_128.smem_total_words * 4 * 2 <= 49152
+        assert k_layer_128.router_split_k == 5
+
+    k_ffn_96 = W4A8PersistentFFNMegakernel(
+        num_experts=384,
+        top_k=6,
+        intermediate=576,
+        max_rows=96,
+        sm_count=188,
+        csf_inline=True,
+        world_size=4,
+    )
+    k_ffn_128 = W4A8PersistentFFNMegakernel(
+        num_experts=384,
+        top_k=6,
+        intermediate=576,
+        max_rows=128,
+        sm_count=188,
+        csf_inline=True,
+        world_size=4,
+    )
+    assert k_ffn_128.smem_total_words == k_ffn_96.smem_total_words
+    assert k_ffn_128.smem_total_words * 4 * 2 <= 49152
+    assert k_ffn_128.router_split_k == 5
+
+    for mode in ("full_tail", "ffn_only"):
+        k_pre_96 = TrellisMXPreFFNMegakernel(
+            mode=mode,
+            num_experts=384,
+            top_k=6,
+            intermediate=576,
+            oa=2048,
+            max_rows=96,
+            sm_count=188,
+            world_size=4,
+        )
+        k_pre_128 = TrellisMXPreFFNMegakernel(
+            mode=mode,
+            num_experts=384,
+            top_k=6,
+            intermediate=576,
+            oa=2048,
+            max_rows=128,
+            sm_count=188,
+            world_size=4,
+        )
+        assert k_pre_128.smem_total_words == k_pre_96.smem_total_words
+        assert k_pre_128.smem_total_words * 4 * 2 <= 49152
+
+    k_post_96 = TrellisMXPostFFNMegakernel(
+        num_experts=384,
+        top_k=6,
+        max_rows=96,
+        sm_count=188,
+        world_size=4,
+    )
+    k_post_128 = TrellisMXPostFFNMegakernel(
+        num_experts=384,
+        top_k=6,
+        max_rows=128,
+        sm_count=188,
+        world_size=4,
+    )
+    assert k_post_128.smem_total_words == k_post_96.smem_total_words
+    assert k_post_128.smem_total_words * 4 * 2 <= 49152
+
+
+def test_persistent_tp4_push_v2_two_shot_w0_default_and_overrides():
+    from b12x.moe._shared.kernels.persistent_layer import _push_v2
+    from b12x.moe._shared.kernels.w4a8_persistent_layer import (
+        W4A8PersistentLayerMegakernel,
+    )
+    from b12x.moe.persistent import _tuning
+
+    q_tp4 = persistent.PersistentQuery(
+        kind="w4a8_layer",
+        mode="full_tail",
+        num_experts=384,
+        top_k=6,
+        intermediate=576,
+        max_rows=128,
+        world_size=4,
+    )
+    norm_tp4 = _tuning.normalize_query(q_tp4)
+    assert norm_tp4.two_shot_w0_min == 3
+    assert norm_tp4.two_shot_w1_min == 129
+
+    q_tp4_override = persistent.PersistentQuery(
+        kind="w4a8_layer",
+        mode="full_tail",
+        num_experts=384,
+        top_k=6,
+        intermediate=576,
+        max_rows=128,
+        world_size=4,
+        two_shot_w0_min=16,
+    )
+    assert _tuning.normalize_query(q_tp4_override).two_shot_w0_min == 16
+
+    q_tp3 = persistent.PersistentQuery(
+        kind="w4a8_layer",
+        mode="full_tail",
+        num_experts=384,
+        top_k=6,
+        intermediate=768,
+        max_rows=96,
+        world_size=3,
+    )
+    norm_tp3 = _tuning.normalize_query(q_tp3)
+    assert norm_tp3.two_shot_w0_min == 16
+    assert norm_tp3.two_shot_w1_min == 129
+
+    k_tp4 = W4A8PersistentLayerMegakernel(
+        mode="full_tail",
+        num_experts=384,
+        top_k=6,
+        intermediate=576,
+        oa=2048,
+        max_rows=128,
+        sm_count=188,
+        world_size=4,
+    )
+    assert k_tp4.two_shot_w0_min == 3
+    assert k_tp4.two_shot_w1_min == 129
+
+    k_tp3 = W4A8PersistentLayerMegakernel(
+        mode="full_tail",
+        num_experts=384,
+        top_k=6,
+        intermediate=768,
+        oa=3072,
+        max_rows=96,
+        sm_count=188,
+        world_size=3,
+    )
+    assert k_tp3.two_shot_w0_min == 16
+    assert k_tp3.two_shot_w1_min == 129
+
+    assert _push_v2.resolve_push_v2_two_shot_mins(world_size=4) == (3, 129)
+    assert _push_v2.resolve_push_v2_two_shot_mins(world_size=3) == (16, 129)
+    assert _push_v2.resolve_push_v2_two_shot_mins(
+        world_size=4, two_shot_w0_min=8, two_shot_w1_min=64
+    ) == (8, 64)
+
+    # TrellisMXPreFFNMegakernel retains two_shot_w0_min=16 even at world_size=4.
+    from b12x.moe._shared.kernels.trellismx_persistent_layer import (
+        TrellisMXPreFFNMegakernel,
+    )
+
+    q_tmx_tp4 = persistent.PersistentQuery(
+        kind="trellismx_pre_ffn",
+        mode="full_tail",
+        num_experts=384,
+        top_k=6,
+        intermediate=576,
+        max_rows=128,
+        world_size=4,
+    )
+    assert _tuning.normalize_query(q_tmx_tp4).two_shot_w0_min == 16
+    k_tmx_tp4 = TrellisMXPreFFNMegakernel(
+        mode="full_tail",
+        num_experts=384,
+        top_k=6,
+        intermediate=576,
+        oa=2048,
+        max_rows=128,
+        sm_count=188,
+        world_size=4,
+    )
+    assert k_tmx_tp4.two_shot_w0_min == 16
+
+
+def test_persistent_high_sm_fc1_split_k_schedule_and_grid_gating():
+    from b12x.moe._shared.kernels.persistent_layer import _layout
+    from b12x.moe._shared.kernels.w4a8_persistent_ffn import (
+        W4A8PersistentFFNMegakernel,
+    )
+    from b12x.moe._shared.kernels.w4a8_persistent_layer import (
+        W4A8PersistentLayerMegakernel,
+    )
+
+    # Cutoffs: wide inter_half_tiles == 9 schedule activates only for grid_ctas >= 256.
+    for inter_half_tiles in (9, 12, 18):
+        for grid_ctas in (168, 188, 255, 256, 340, 376):
+            expected_cutoffs = (
+                (21, 47) if (inter_half_tiles == 9 and grid_ctas >= 256) else (31, 47)
+            )
+            assert (
+                _layout.resolve_high_sm_fc1_split_k_cutoffs(inter_half_tiles, grid_ctas)
+                == expected_cutoffs
+            )
+
+            for num_experts in (128, 384):
+                for ng in (1, 7, 8, 12, 13, 15, 16, 21, 22, 31, 32, 41, 42, 47, 48):
+                    got = _layout.select_high_sm_fc1_split_k(
+                        ng,
+                        num_experts=num_experts,
+                        inter_half_tiles=inter_half_tiles,
+                        grid_ctas=grid_ctas,
+                    )
+                    if num_experts != 384 and ng <= 7:
+                        expected = 10
+                    elif ng <= 12:
+                        expected = 5
+                    elif ng <= 15:
+                        expected = 2
+                    elif ng <= 21:
+                        expected = 4
+                    elif inter_half_tiles == 9 and grid_ctas >= 256:
+                        expected = 2 if ng <= 47 else 1
+                    elif ng <= 31:
+                        expected = 1
+                    elif ng <= 47:
+                        expected = 2
+                    else:
+                        expected = 1
+                    assert got == expected, (
+                        f"mismatch for E={num_experts} iht={inter_half_tiles} "
+                        f"grid={grid_ctas} ng={ng}: got {got}, expected {expected}"
+                    )
+
+    # Verify kernel instances bind matching compile-time cutoffs without SMEM growth.
+    for sm_count, ctas_per_sm in ((84, 2), (188, 1), (170, 2), (188, 2)):
+        grid_ctas = sm_count * ctas_per_sm
+        for intermediate in (576, 768, 1152):
+            expected_cutoffs = _layout.resolve_high_sm_fc1_split_k_cutoffs(
+                intermediate // 64, grid_ctas
+            )
+            k_ffn = W4A8PersistentFFNMegakernel(
+                num_experts=384,
+                top_k=6,
+                intermediate=intermediate,
+                max_rows=128,
+                ctas_per_sm=ctas_per_sm,
+                sm_count=sm_count,
+                csf_inline=True,
+                world_size=4,
+            )
+            assert (
+                k_ffn.fc1_sk1_mid_max_ng,
+                k_ffn.fc1_sk2_high_max_ng,
+            ) == expected_cutoffs
+            assert k_ffn.smem_total_words * 4 <= 24576
+
+            for mode in ("full_tail", "ffn_only"):
+                k_layer = W4A8PersistentLayerMegakernel(
+                    mode=mode,
+                    num_experts=384,
+                    top_k=6,
+                    intermediate=intermediate,
+                    max_rows=128,
+                    ctas_per_sm=ctas_per_sm,
+                    sm_count=sm_count,
+                    csf_inline=True,
+                    world_size=4,
+                )
+                assert (
+                    k_layer.fc1_sk1_mid_max_ng,
+                    k_layer.fc1_sk2_high_max_ng,
+                ) == expected_cutoffs
+                assert k_layer.smem_total_words * 4 <= 24576
+
+
 def test_persistent_tuning_constants_match_kernel_modules():
     from b12x.moe._shared.kernels.persistent_layer import _layout, _push_v2
     from b12x.moe._shared.kernels import trellismx_persistent_layer
@@ -442,6 +781,7 @@ def test_persistent_tuning_constants_match_kernel_modules():
     )
     assert _tuning._SUPPORTED_OA == _layout.LAYER_SUPPORTED_OA
     assert _tuning._DEFAULT_TWO_SHOT_W0_MIN == _push_v2.PUSH_V2_TWO_SHOT_W0_MIN_M
+    assert _tuning._TP4_TWO_SHOT_W0_MIN == _push_v2.PUSH_V2_TP4_TWO_SHOT_W0_MIN_M
     assert _tuning._DEFAULT_TWO_SHOT_W1_MIN == _push_v2.PUSH_V2_TWO_SHOT_W1_MIN_M
     for inter in _layout.LAYER_SUPPORTED_INTERS:
         assert _tuning._default_oa(

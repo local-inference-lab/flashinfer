@@ -2150,7 +2150,7 @@ def test_persistent_pn_cursor_and_smem_layout_contract_cpu() -> None:
     )
 
     for inter in (576, 768, 1152):
-        for max_rows in (8, 16, 96):
+        for max_rows in (8, 16, 96, 128):
             for csf_inline in (False, True):
                 ffn = W4A8PersistentFFNMegakernel(
                     num_experts=384,
@@ -2326,3 +2326,287 @@ def test_inter768_oa2048_persistent_layer_layout_matches_oa3072_cpu() -> None:
         ffn_3072 = persistent_layer_workspace_layout(768, mr, oa=3072, full_tail=False)
         assert ffn_2048 == ffn_3072
         assert ffn_2048["zacc"] == (0, 0)
+
+
+@pytest.mark.parametrize(
+    "intermediate,num_experts,top_k,m_tokens",
+    [
+        (576, 384, 6, 97),
+        (576, 384, 6, 128),
+        (768, 128, 3, 128),
+    ],
+)
+def test_full_tail_m128_tp3_and_tp4_dense_and_csf(
+    intermediate: int, num_experts: int, top_k: int, m_tokens: int
+) -> None:
+    """SM120 GPU parity for W4A8PersistentLayerMegakernel max_rows=128 at M=97 and M=128."""
+    device = _require_sm120_188sm()
+    b = _get_bundle(num_experts, intermediate, device)
+    oa = b["oa"]
+    max_rows = resolve_layer_max_rows(m_tokens)
+    assert max_rows == 128
+    inp = _make_runtime_inputs(
+        m_tokens, oa, device, seed=5200 + m_tokens + intermediate
+    )
+
+    ws = torch.zeros(
+        persistent_layer_workspace_nbytes(
+            intermediate, max_rows=max_rows, oa=oa, full_tail=True
+        ),
+        dtype=torch.uint8,
+        device=device,
+    )
+    rep = b["rep"]
+
+    def _run(csf_inline: bool):
+        out = torch.empty((m_tokens, H), dtype=torch.bfloat16, device=device)
+        r1 = torch.empty((m_tokens, LAYER_HC, H), dtype=torch.bfloat16, device=device)
+        fp = torch.empty((m_tokens, LAYER_HC), dtype=torch.float32, device=device)
+        fpo = torch.empty((m_tokens, LAYER_HC), dtype=torch.float32, device=device)
+        fc = torch.empty(
+            (m_tokens, LAYER_HC, LAYER_HC), dtype=torch.float32, device=device
+        )
+        launch_w4a8_persistent_layer(
+            mode="full_tail",
+            o_attn=inp["o_attn"],
+            cos_sin=inp["cos_sin"],
+            wo_a_vals=b["wo_a_vals"],
+            wo_a_scale_mma=b["wo_a_scale_mma"],
+            wo_b_vals=b["wo_b_vals"],
+            wo_b_scale_mma=b["wo_b_scale_mma"],
+            resid0=inp["resid0"],
+            attn_post=inp["attn_post"],
+            attn_comb=inp["attn_comb"],
+            attn_pre=inp["attn_pre"],
+            fn=b["fn"],
+            hc_scale=b["hc_scale"],
+            hc_base=b["hc_base"],
+            ffn_norm=b["ffn_norm_bf16"],
+            resid1=r1,
+            ffn_pre=fp,
+            ffn_post=fpo,
+            ffn_comb=fc,
+            w_router=b["w_router"],
+            correction_bias=b["cb"],
+            w13_rp=rep.w13_rp,
+            w13_sfb=b["csf_w13_sfb"] if csf_inline else rep.w13_sfb,
+            w2_rp=rep.w2_rp,
+            w2_sfb=b["csf_w2_sfb"] if csf_inline else rep.w2_sfb,
+            sh_gu_vals=b["sh_gu_w"].weight.values,
+            sh_gu_scale_mma=b["sh_gu_w"].weight.scale_mma,
+            sh_dn_vals=b["sh_dn_w"].weight.values,
+            sh_dn_scale_mma=b["sh_dn_w"].weight.scale_mma,
+            ws=ws,
+            combined_out=out,
+            num_experts=num_experts,
+            top_k=top_k,
+            intermediate=intermediate,
+            oa=oa,
+            max_rows=max_rows,
+            routed_scaling_factor=ROUTED_SCALE,
+            swiglu_limit=SWIGLU_LIMIT,
+            norm_eps=NORM_EPS,
+            hc_eps=HC_EPS,
+            csf_inline=csf_inline,
+        )
+        torch.cuda.synchronize(device)
+        return out, r1, fp, fpo, fc
+
+    out_d, r1_d, fp_d, fpo_d, fc_d = _run(csf_inline=False)
+    out_c, r1_c, fp_c, fpo_c, fc_c = _run(csf_inline=True)
+
+    # Separate full-tail launches can differ by 1 E4M3 ULP in wo_a split-K atomicAdd
+    # accumulation, matching the 2e-3 mHC reference tolerance below.
+    assert _cos_sim(r1_c, r1_d) > 0.99999
+    assert (fp_c - fp_d).abs().max().item() < 2e-3
+    assert (fpo_c - fpo_d).abs().max().item() < 2e-3
+    assert (fc_c - fc_d).abs().max().item() < 2e-3
+    assert _cos_sim(out_c, out_d) > 0.999
+    row_cos = sorted(_cos_sim(out_c[i], out_d[i]) for i in range(m_tokens))
+    assert row_cos[len(row_cos) // 2] > 0.9999
+
+    y_attn_ref = _ref_attn_local(
+        o_attn=inp["o_attn"],
+        cos_sin=inp["cos_sin"],
+        wo_a_q=b["wo_a_q"],
+        wo_a_s=b["wo_a_s"],
+        wo_b_q=b["wo_b_q"],
+        wo_b_s=b["wo_b_s"],
+        oa=oa,
+    )
+    r1_ref, fp_ref, fpo_ref, fc_ref, y_norm_ref = _ref_mhc_and_xnorm(
+        y_attn=y_attn_ref,
+        resid0=inp["resid0"],
+        attn_post=inp["attn_post"],
+        attn_comb=inp["attn_comb"],
+        attn_pre=inp["attn_pre"],
+        fn=b["fn"],
+        hc_scale=b["hc_scale"],
+        hc_base=b["hc_base"],
+        ffn_norm=b["ffn_norm_bf16"],
+    )
+    out_ref = _ref_ffn(
+        top_k=top_k,
+        score_func="sqrtsoftplus",
+        y_norm=y_norm_ref,
+        w_router=b["w_router"],
+        cb=b["cb"],
+        vcb=None,
+        image_mask=None,
+        num_valid_tokens=None,
+        w13_raw=b["w13_raw"],
+        w13_sf=b["w13_sf"],
+        w2_raw=b["w2_raw"],
+        w2_sf=b["w2_sf"],
+        sh_gu_q=b["sh_gu_q"],
+        sh_gu_s=b["sh_gu_s"],
+        sh_dn_q=b["sh_dn_q"],
+        sh_dn_s=b["sh_dn_s"],
+        lut=E2M1_LUT.to(device),
+    )
+
+    assert _cos_sim(r1_d, r1_ref) > 0.9998
+    assert (fp_d - fp_ref).abs().max().item() < 2e-3
+    assert (fpo_d - fpo_ref).abs().max().item() < 2e-3
+    assert (fc_d - fc_ref).abs().max().item() < 2e-3
+    assert _cos_sim(out_d, out_ref) > 0.998
+
+
+@pytest.mark.parametrize(
+    "pattern,pos_dtype",
+    [
+        ("tail_word3", torch.int64),
+        ("scattered_word3", torch.int32),
+        ("only_word3", torch.int64),
+    ],
+)
+def test_full_tail_m128_valid_token_bitmask_word3_masking(
+    pattern: str, pos_dtype: torch.dtype
+) -> None:
+    """SM120 GPU parity verifying word-3 (tok in 96..127) valid-token masking in W4A8PersistentLayerMegakernel."""
+    device = _require_sm120_188sm()
+    b = _get_bundle(384, 576, device)
+    oa = b["oa"]
+    m_tokens = 128
+    max_rows = resolve_layer_max_rows(m_tokens)
+    assert max_rows == 128
+    inp = _make_runtime_inputs(m_tokens, oa, device, seed=7200 + len(pattern))
+
+    if pattern == "tail_word3":
+        pos_list = list(range(97)) + [-1] * (m_tokens - 97)
+    elif pattern == "scattered_word3":
+        pos_list = [i if (i < 96 or (i & 1) == 0) else -1 for i in range(m_tokens)]
+    else:
+        pos_list = [-1] * 96 + list(range(96, m_tokens))
+    pos = torch.tensor(pos_list, dtype=pos_dtype, device=device)
+    valid_mask = pos >= 0
+
+    ws = torch.zeros(
+        persistent_layer_workspace_nbytes(
+            576, max_rows=max_rows, oa=oa, full_tail=True
+        ),
+        dtype=torch.uint8,
+        device=device,
+    )
+    out = torch.full((m_tokens, H), 99.0, dtype=torch.bfloat16, device=device)
+    r1 = torch.full((m_tokens, LAYER_HC, H), 99.0, dtype=torch.bfloat16, device=device)
+    fp = torch.empty((m_tokens, LAYER_HC), dtype=torch.float32, device=device)
+    fpo = torch.empty((m_tokens, LAYER_HC), dtype=torch.float32, device=device)
+    fc = torch.empty((m_tokens, LAYER_HC, LAYER_HC), dtype=torch.float32, device=device)
+
+    rep = b["rep"]
+    launch_w4a8_persistent_layer(
+        mode="full_tail",
+        o_attn=inp["o_attn"],
+        cos_sin=inp["cos_sin"],
+        wo_a_vals=b["wo_a_vals"],
+        wo_a_scale_mma=b["wo_a_scale_mma"],
+        wo_b_vals=b["wo_b_vals"],
+        wo_b_scale_mma=b["wo_b_scale_mma"],
+        resid0=inp["resid0"],
+        attn_post=inp["attn_post"],
+        attn_comb=inp["attn_comb"],
+        attn_pre=inp["attn_pre"],
+        fn=b["fn"],
+        hc_scale=b["hc_scale"],
+        hc_base=b["hc_base"],
+        ffn_norm=b["ffn_norm_bf16"],
+        resid1=r1,
+        ffn_pre=fp,
+        ffn_post=fpo,
+        ffn_comb=fc,
+        w_router=b["w_router"],
+        correction_bias=b["cb"],
+        positions=pos,
+        w13_rp=rep.w13_rp,
+        w13_sfb=b["csf_w13_sfb"],
+        w2_rp=rep.w2_rp,
+        w2_sfb=b["csf_w2_sfb"],
+        sh_gu_vals=b["sh_gu_w"].weight.values,
+        sh_gu_scale_mma=b["sh_gu_w"].weight.scale_mma,
+        sh_dn_vals=b["sh_dn_w"].weight.values,
+        sh_dn_scale_mma=b["sh_dn_w"].weight.scale_mma,
+        ws=ws,
+        combined_out=out,
+        num_experts=384,
+        top_k=6,
+        intermediate=576,
+        oa=oa,
+        max_rows=max_rows,
+        routed_scaling_factor=ROUTED_SCALE,
+        swiglu_limit=SWIGLU_LIMIT,
+        csf_inline=True,
+    )
+    torch.cuda.synchronize(device)
+
+    assert (
+        torch.isfinite(fp).all()
+        and torch.isfinite(fpo).all()
+        and torch.isfinite(fc).all()
+    )
+    assert out[~valid_mask].abs().max().item() == 0.0
+    assert r1[~valid_mask].abs().max().item() == 0.0
+
+    y_attn_ref = _ref_attn_local(
+        o_attn=inp["o_attn"],
+        cos_sin=inp["cos_sin"],
+        wo_a_q=b["wo_a_q"],
+        wo_a_s=b["wo_a_s"],
+        wo_b_q=b["wo_b_q"],
+        wo_b_s=b["wo_b_s"],
+        oa=oa,
+        valid_mask=valid_mask,
+    )
+    r1_ref, _, _, _, y_norm_ref = _ref_mhc_and_xnorm(
+        y_attn=y_attn_ref,
+        resid0=inp["resid0"],
+        attn_post=inp["attn_post"],
+        attn_comb=inp["attn_comb"],
+        attn_pre=inp["attn_pre"],
+        fn=b["fn"],
+        hc_scale=b["hc_scale"],
+        hc_base=b["hc_base"],
+        ffn_norm=b["ffn_norm_bf16"],
+        valid_mask=valid_mask,
+    )
+    out_ref = _ref_ffn(
+        top_k=6,
+        score_func="sqrtsoftplus",
+        y_norm=y_norm_ref,
+        w_router=b["w_router"],
+        cb=b["cb"],
+        vcb=None,
+        image_mask=None,
+        num_valid_tokens=None,
+        w13_raw=b["w13_raw"],
+        w13_sf=b["w13_sf"],
+        w2_raw=b["w2_raw"],
+        w2_sf=b["w2_sf"],
+        sh_gu_q=b["sh_gu_q"],
+        sh_gu_s=b["sh_gu_s"],
+        sh_dn_q=b["sh_dn_q"],
+        sh_dn_s=b["sh_dn_s"],
+        lut=E2M1_LUT.to(device),
+    )
+    assert _cos_sim(r1[valid_mask], r1_ref[valid_mask]) > 0.9999
+    assert _cos_sim(out[valid_mask], out_ref[valid_mask]) > 0.998

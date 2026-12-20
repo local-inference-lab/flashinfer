@@ -2961,3 +2961,213 @@ def test_real_3gpu_tp3_push_v2_allreduce_and_post_mhc(
             )
             assert torch.equal(next_resids[r].cpu(), nr0)
             assert torch.equal(next_norms_out[r].cpu(), nn0)
+
+
+@pytest.mark.parametrize("intermediate", [768, 576])
+@pytest.mark.parametrize("num_experts,top_k", [(384, 6), (128, 3)])
+@pytest.mark.parametrize("m_tokens", [97, 112, 128])
+def test_m97_to_m128_tp3_and_tp4_dense_and_csf_parity(
+    mega_fixtures,
+    intermediate: int,
+    num_experts: int,
+    top_k: int,
+    m_tokens: int,
+):
+    """SM120 GPU parity for max_rows=128 persistent FFN at M=97, 112, 128."""
+    device = mega_fixtures["device"]
+    layer_map = (
+        mega_fixtures["layers_768"] if intermediate == 768 else mega_fixtures["layers"]
+    )
+    layer = layer_map[num_experts]
+    lut = mega_fixtures["lut"]
+    rep = layer["rep"]
+    sh_gu = layer["sh_gu_w"]
+    sh_dn = layer["sh_dn_w"]
+
+    ws = torch.zeros(
+        persistent_ffn_workspace_nbytes(intermediate, max_rows=128),
+        dtype=torch.uint8,
+        device=device,
+    )
+
+    torch.manual_seed(61000 + intermediate * 13 + num_experts * 7 + m_tokens * 3)
+    y_norm = (
+        torch.randn((m_tokens, H), dtype=torch.bfloat16, device=device) * 0.4
+    ).contiguous()
+
+    out_dense = torch.full((m_tokens, H), 17.0, dtype=torch.bfloat16, device=device)
+    out_csf = torch.full((m_tokens, H), -17.0, dtype=torch.bfloat16, device=device)
+    launch_w4a8_persistent_ffn(
+        y_norm=y_norm,
+        w_router=layer["w_router"],
+        correction_bias=layer["cb"],
+        w13_rp=rep.w13_rp,
+        w13_sfb=rep.w13_sfb,
+        w2_rp=rep.w2_rp,
+        w2_sfb=rep.w2_sfb,
+        sh_gu_vals=sh_gu.weight.values,
+        sh_gu_scale_mma=sh_gu.weight.scale_mma,
+        sh_dn_vals=sh_dn.weight.values,
+        sh_dn_scale_mma=sh_dn.weight.scale_mma,
+        sh_dn_k_stride=sh_dn.padded_in_features,
+        workspace=ws,
+        out=out_dense,
+        top_k=top_k,
+        routed_scaling_factor=ROUTED_SCALE,
+        swiglu_limit=SWIGLU_LIMIT,
+        ctas_per_sm=2,
+        use_pdl=True,
+        csf_inline=False,
+    )
+    launch_w4a8_persistent_ffn(
+        y_norm=y_norm,
+        w_router=layer["w_router"],
+        correction_bias=layer["cb"],
+        w13_rp=rep.w13_rp,
+        w13_sfb=layer["csf_w13_sfb"],
+        w2_rp=rep.w2_rp,
+        w2_sfb=layer["csf_w2_sfb"],
+        sh_gu_vals=sh_gu.weight.values,
+        sh_gu_scale_mma=sh_gu.weight.scale_mma,
+        sh_dn_vals=sh_dn.weight.values,
+        sh_dn_scale_mma=sh_dn.weight.scale_mma,
+        sh_dn_k_stride=sh_dn.padded_in_features,
+        workspace=ws,
+        out=out_csf,
+        top_k=top_k,
+        routed_scaling_factor=ROUTED_SCALE,
+        swiglu_limit=SWIGLU_LIMIT,
+        ctas_per_sm=2,
+        use_pdl=True,
+        csf_inline=True,
+    )
+    torch.cuda.synchronize(device)
+
+    assert torch.equal(out_csf, out_dense), (
+        f"CSF mismatch vs dense for N={intermediate}, E={num_experts}, M={m_tokens}"
+    )
+
+    ref_torch = _ref_ffn(
+        top_k=top_k,
+        score_func="sqrtsoftplus",
+        y_norm=y_norm,
+        w_router=layer["w_router"],
+        cb=layer["cb"],
+        vcb=None,
+        image_mask=None,
+        num_valid_tokens=None,
+        w13_raw=layer["w13_raw"],
+        w13_sf=layer["w13_sf"],
+        w2_raw=layer["w2_raw"],
+        w2_sf=layer["w2_sf"],
+        sh_gu_q=layer["sh_gu_q"],
+        sh_gu_s=layer["sh_gu_s"],
+        sh_dn_q=layer["sh_dn_q"],
+        sh_dn_s=layer["sh_dn_s"],
+        lut=lut,
+    )
+    cos = float(
+        F.cosine_similarity(
+            out_csf.float().flatten().unsqueeze(0),
+            ref_torch.float().flatten().unsqueeze(0),
+        ).item()
+    )
+    assert cos > 0.999, (
+        f"low cosine {cos} for N={intermediate}, E={num_experts}, M={m_tokens}"
+    )
+
+
+@pytest.mark.parametrize("m_tokens", [97, 112, 128])
+@pytest.mark.parametrize("pattern", ["tail_word3", "scattered_word3", "only_word3"])
+def test_m97_to_m128_valid_token_bitmask_word3_masking(
+    mega_fixtures, m_tokens: int, pattern: str
+):
+    """SM120 GPU parity verifying valid-token bitmask word 3 (token indices 96..127)."""
+    device = mega_fixtures["device"]
+    layer = mega_fixtures["layers"][384]
+    lut = mega_fixtures["lut"]
+    rep = layer["rep"]
+    sh_gu = layer["sh_gu_w"]
+    sh_dn = layer["sh_dn_w"]
+
+    ws = torch.zeros(
+        persistent_ffn_workspace_nbytes(576, max_rows=128),
+        dtype=torch.uint8,
+        device=device,
+    )
+    torch.manual_seed(71000 + m_tokens)
+    y_norm = (
+        torch.randn((m_tokens, H), dtype=torch.bfloat16, device=device) * 0.4
+    ).contiguous()
+
+    if pattern == "tail_word3":
+        # Tokens 0..95 live, word-3 boundary token 96 live, tail padded to -1.
+        pos_list = list(range(97)) + [-1] * (m_tokens - 97)
+    elif pattern == "scattered_word3":
+        # Alternating valid and padded tokens inside word 3 (indices 96..m_tokens-1).
+        pos_list = [i if (i < 96 or (i & 1) == 0) else -1 for i in range(m_tokens)]
+    else:
+        # Only word-3 tokens (indices 96..m_tokens-1) active; words 0..2 all padded.
+        pos_list = [-1] * 96 + list(range(96, m_tokens))
+    positions = torch.tensor(pos_list, dtype=torch.int64, device=device)
+
+    out_dense = torch.full((m_tokens, H), 55.0, dtype=torch.bfloat16, device=device)
+    out_csf = torch.full((m_tokens, H), -55.0, dtype=torch.bfloat16, device=device)
+    for out_buf, sfb13, sfb2, csf_flag in (
+        (out_dense, rep.w13_sfb, rep.w2_sfb, False),
+        (out_csf, layer["csf_w13_sfb"], layer["csf_w2_sfb"], True),
+    ):
+        launch_w4a8_persistent_ffn(
+            y_norm=y_norm,
+            w_router=layer["w_router"],
+            correction_bias=layer["cb"],
+            positions=positions,
+            w13_rp=rep.w13_rp,
+            w13_sfb=sfb13,
+            w2_rp=rep.w2_rp,
+            w2_sfb=sfb2,
+            sh_gu_vals=sh_gu.weight.values,
+            sh_gu_scale_mma=sh_gu.weight.scale_mma,
+            sh_dn_vals=sh_dn.weight.values,
+            sh_dn_scale_mma=sh_dn.weight.scale_mma,
+            sh_dn_k_stride=sh_dn.padded_in_features,
+            workspace=ws,
+            out=out_buf,
+            top_k=6,
+            routed_scaling_factor=ROUTED_SCALE,
+            swiglu_limit=SWIGLU_LIMIT,
+            ctas_per_sm=2,
+            use_pdl=True,
+            csf_inline=csf_flag,
+        )
+    torch.cuda.synchronize(device)
+
+    assert torch.equal(out_csf, out_dense)
+    pad_mask = positions < 0
+    if pad_mask.any():
+        assert float(out_csf[pad_mask].abs().max().item()) == 0.0
+    if (~pad_mask).any():
+        ref = _ref_ffn_with_positions(
+            top_k=6,
+            score_func="sqrtsoftplus",
+            y_norm=y_norm,
+            w_router=layer["w_router"],
+            cb=layer["cb"],
+            positions=positions,
+            w13_raw=layer["w13_raw"],
+            w13_sf=layer["w13_sf"],
+            w2_raw=layer["w2_raw"],
+            w2_sf=layer["w2_sf"],
+            sh_gu_q=layer["sh_gu_q"],
+            sh_gu_s=layer["sh_gu_s"],
+            sh_dn_q=layer["sh_dn_q"],
+            sh_dn_s=layer["sh_dn_s"],
+            lut=lut,
+        )
+        cos = float(
+            F.cosine_similarity(
+                out_csf[~pad_mask].float().flatten().unsqueeze(0),
+                ref[~pad_mask].float().flatten().unsqueeze(0),
+            ).item()
+        )
+        assert cos > 0.999, f"word3 mask cos={cos} ({m_tokens}, {pattern})"

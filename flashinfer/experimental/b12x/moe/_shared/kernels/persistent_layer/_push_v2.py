@@ -74,14 +74,16 @@ PUSH_V2_CHUNKS = 40
 PUSH_V2_CHUNK_COLS = 128
 PUSH_V2_CHUNK_VECS = 16  # 16 x 8 BF16 = 128 cols
 PUSH_V2_TWO_SHOT_MIN_M = 17
-# SM120 TP=3 empirically tuned per-exchange 2-shot thresholds (matches Wave 31.5):
-# - which=0 (J_XA attention): 2-shot at M >= 16 with direct finish_wob Stage-0 P2P push.
-# - which=1 (J_XF MLP): 1-shot for all M <= 96 overlaps cleanly behind R2 chunks!
+# SM120 empirically tuned per-exchange 2-shot thresholds:
+# - which=0 (J_XA attention): 2-shot at M >= 16 on TP=3, and M >= 3 on TP=4
+#   (halves 4-GPU PCIe attention traffic from 3.0P to 1.5P across M=3..15).
+# - which=1 (J_XF MLP): 1-shot for all M <= 128 overlaps cleanly behind FC2 chunks.
 PUSH_V2_TWO_SHOT_W0_MIN_M = 16
+PUSH_V2_TP4_TWO_SHOT_W0_MIN_M = 3
 PUSH_V2_TWO_SHOT_W1_MIN_M = 129
 PUSH_V2_SUPPORTED_WORLD_SIZES = (1, 2, 3, 4)
 # 256-byte inbox-resident control tail stores per-exchange monotonic epochs so
-# multiple regimes (max_rows=8/16/96), modes (full_tail/ffn_only), and Target/Draft
+# multiple regimes (max_rows=8/16/96/128), modes (full_tail/ffn_only), and Target/Draft
 # kernels sharing one peer inbox never desynchronize their double-buffer parity.
 PUSH_V2_CTRL_TAIL_BYTES = 256
 PUSH_V2_CTRL_EPOCH_W0_OFF = 0  # which=0 (Attention J_XA) epoch counter (u32)
@@ -245,6 +247,33 @@ def pack_peer_ptrs_tensor(
 # =============================================================================
 # Device Helpers — Addressing & Canonical BF16x8 Accumulation
 # =============================================================================
+
+
+def resolve_push_v2_two_shot_mins(
+    *,
+    world_size: int,
+    two_shot_w0_min: int | None = None,
+    two_shot_w1_min: int | None = None,
+) -> Tuple[int, int]:
+    """Resolve effective J_XA (w0) and J_XF (w1) 2-shot token thresholds.
+
+    Returns ``(3, 129)`` by default for ``world_size == 4`` on the W4A8
+    persistent-layer megakernel (``W4A8PersistentLayerMegakernel`` /
+    ``PersistentQuery(kind="w4a8_layer")``) and ``(16, 129)`` for other world
+    sizes. ``TrellisMXPreFFNMegakernel`` retains ``PUSH_V2_TWO_SHOT_W0_MIN_M``
+    (``16``) across all world sizes, matching
+    ``moe.persistent._tuning.normalize_query``. Explicit non-``None``
+    arguments override the defaults.
+    """
+    default_w0 = (
+        PUSH_V2_TP4_TWO_SHOT_W0_MIN_M
+        if int(world_size) == 4
+        else PUSH_V2_TWO_SHOT_W0_MIN_M
+    )
+    default_w1 = PUSH_V2_TWO_SHOT_W1_MIN_M
+    w0 = default_w0 if two_shot_w0_min is None else int(two_shot_w0_min)
+    w1 = default_w1 if two_shot_w1_min is None else int(two_shot_w1_min)
+    return w0, w1
 
 
 @cute.jit

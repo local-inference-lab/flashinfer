@@ -236,9 +236,9 @@ LAYER_SUPPORTED_OA = (
     4096,
     8192,
 )  # TP=4 (2048), TP=3 (3072), TP=2 (4096), TP=1 (8192)
-LAYER_SUPPORTED_MAX_ROWS = (8, 16, 96)
+LAYER_SUPPORTED_MAX_ROWS = (8, 16, 96, 128)
 LAYER_SUPPORTED_MODES = ("full_tail", "ffn_only")
-LAYER_MAX_ROWS = 96
+LAYER_MAX_ROWS = 128
 
 LAYER_THREADS = 256
 LAYER_WARPS = 8
@@ -287,20 +287,75 @@ CTRL_WORDS = 32
 
 
 def resolve_layer_max_rows(m_tokens: int) -> int:
-    """Select tiered regime max_rows bucket (8, 16, or 96) for M in 1..96."""
+    """Select tiered regime max_rows bucket (8, 16, 96, or 128) for M in 1..128."""
     m = int(m_tokens)
     if m <= 8:
         return 8
     if m <= 16:
         return 16
-    if m <= LAYER_MAX_ROWS:
+    if m <= 96:
         return 96
+    if m <= LAYER_MAX_ROWS:
+        return 128
     raise ValueError(f"m_tokens={m} exceeds LAYER_MAX_ROWS={LAYER_MAX_ROWS}")
 
 
 def static_router_min_grid(num_experts: int) -> int:
     """Minimum grid CTA count required for the disjoint static router/Phase-0 partition."""
     return 160 if int(num_experts) == 384 else 120
+
+
+HIGH_SM_WIDE_INTER9_MIN_GRID_CTAS = 256
+
+
+def resolve_high_sm_fc1_split_k_cutoffs(
+    inter_half_tiles: int,
+    grid_ctas: int,
+) -> Tuple[int, int]:
+    """Return ``(sk1_mid_max_ng, sk2_high_max_ng)`` cutoffs for high-SM dynamic FC1 split-K.
+
+    For ``inter_half_tiles == 9`` (``intermediate == 576``) on wide persistent grids
+    (``grid_ctas >= 256``, such as 170-SM or 188-SM SM120 at ``ctas_per_sm=2``),
+    returns ``(21, 47)`` so ``ng in 22..47`` keeps ``sk = 2`` (396..846 half-K
+    tasks: avoiding underfilled single-wave ``sk = 1`` at ``ng = 22..31`` while
+    retaining 3 half-K waves over 2 full-K waves at ``ng = 42..47``) and
+    ``ng >= 48`` uses ``sk = 1``. Smaller grids (such as 84-SM ``grid_ctas=168``
+    or ``ctas_per_sm=1`` ``grid_ctas=188``) and other ``inter_half_tiles`` values
+    keep the baseline ``(31, 47)`` cutoffs.
+    """
+    if (
+        int(inter_half_tiles) == 9
+        and int(grid_ctas) >= HIGH_SM_WIDE_INTER9_MIN_GRID_CTAS
+    ):
+        return (21, 47)
+    return (31, 47)
+
+
+def select_high_sm_fc1_split_k(
+    ng: int,
+    *,
+    num_experts: int,
+    inter_half_tiles: int,
+    grid_ctas: int,
+) -> int:
+    """Evaluate the high-SM dynamic FC1 split-K factor for ``ng`` active expert groups."""
+    sk1_mid_max_ng, sk2_high_max_ng = resolve_high_sm_fc1_split_k_cutoffs(
+        inter_half_tiles, grid_ctas
+    )
+    ng_i = int(ng)
+    if int(num_experts) != 384 and ng_i <= 7:
+        return 10
+    if ng_i <= 12:
+        return 5
+    if ng_i <= 15:
+        return 2
+    if ng_i <= 21:
+        return 4
+    if sk1_mid_max_ng > 21 and ng_i <= sk1_mid_max_ng:
+        return 1
+    if ng_i <= sk2_high_max_ng:
+        return 2
+    return 1
 
 
 def default_oa_for_intermediate(intermediate: int) -> int:

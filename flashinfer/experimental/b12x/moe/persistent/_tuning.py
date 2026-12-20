@@ -37,7 +37,7 @@ PERSISTENT_KINDS: tuple[str, ...] = (
     "trellismx_post_ffn",
 )
 _LAYER_HIDDEN = 5120
-_SUPPORTED_MAX_ROWS = (8, 16, 96)
+_SUPPORTED_MAX_ROWS = (8, 16, 96, 128)
 _SUPPORTED_MODES = ("full_tail", "ffn_only")
 _SUPPORTED_SCORE_FUNCS = ("sqrtsoftplus", "sigmoid")
 _SUPPORTED_WORLD_SIZES = (1, 2, 3, 4)
@@ -47,6 +47,7 @@ _SUPPORTED_OA = (2048, 3072, 4096, 8192)
 _SUPPORTED_P8_INPUT_MODES = ("1plane", "rp2")
 _W4A8_SUPPORTED_EXPERTS_TOPK = ((384, 6), (128, 3))
 _DEFAULT_TWO_SHOT_W0_MIN = 16
+_TP4_TWO_SHOT_W0_MIN = 3
 _DEFAULT_TWO_SHOT_W1_MIN = 129
 
 
@@ -126,8 +127,8 @@ class PersistentQuery:
     p8_input_mode: str = "1plane"
     fp16_route_output: bool = False
     has_shared_out: bool = True
-    two_shot_w0_min: int = _DEFAULT_TWO_SHOT_W0_MIN
-    two_shot_w1_min: int = _DEFAULT_TWO_SHOT_W1_MIN
+    two_shot_w0_min: int | None = None
+    two_shot_w1_min: int | None = None
     inbox_max_rows: int | None = None
     weight_pack: str = W4A8_DEFAULT_WEIGHT_PACK
 
@@ -168,8 +169,21 @@ def normalize_query(query: PersistentQuery) -> PersistentQuery:
     intermediate = _check_int("intermediate", query.intermediate)
     max_rows = _check_int("max_rows", query.max_rows)
     world_size = _check_int("world_size", query.world_size)
-    two_shot_w0_min = _check_int("two_shot_w0_min", query.two_shot_w0_min)
-    two_shot_w1_min = _check_int("two_shot_w1_min", query.two_shot_w1_min)
+    default_w0_min = (
+        _TP4_TWO_SHOT_W0_MIN
+        if world_size == 4 and query.kind == "w4a8_layer"
+        else _DEFAULT_TWO_SHOT_W0_MIN
+    )
+    two_shot_w0_min = (
+        default_w0_min
+        if query.two_shot_w0_min is None
+        else _check_int("two_shot_w0_min", query.two_shot_w0_min)
+    )
+    two_shot_w1_min = (
+        _DEFAULT_TWO_SHOT_W1_MIN
+        if query.two_shot_w1_min is None
+        else _check_int("two_shot_w1_min", query.two_shot_w1_min)
+    )
     use_pdl = _check_bool("use_pdl", query.use_pdl)
     csf_inline = _check_bool("csf_inline", query.csf_inline)
     fuse_post_mhc = _check_bool("fuse_post_mhc", query.fuse_post_mhc)
