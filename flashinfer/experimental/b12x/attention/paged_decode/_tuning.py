@@ -213,10 +213,8 @@ def _stage_bytes(query: PagedDecodeQuery, stage_rows: int, num_stages: int) -> i
         else:
             planes = (query.head_dim_qk + query.head_dim_vo) // 64
         ring = planes * num_stages * plane
-    combine = (
-        _consumer_warps(query) * (vo // 16) * 8 * 32
-        + 2 * _consumer_warps(query) * 2 * 32
-    ) * 4
+    ncw = _consumer_warps(query)
+    combine = (ncw * (vo // 16) * 8 * 32 + 2 * ncw * 2 * 32) * 4
     extra = MSA_SMEM_BYTES if query.msa_block_sparse else 0
     return max(ring, combine) + extra
 
@@ -273,6 +271,10 @@ def default_config(query: PagedDecodeQuery, device=None) -> PagedDecodeConfig:
     head_dim_qk <= 128, head_dim_vo <= 128, group_size * max_q_per_req <= 64,
     and max_batch * num_kv_heads >= 4) as well as single-split budgets
     (max_splits <= 1) unsplit to eliminate partial buffers and merge launches.
+    For NVFP4 KV formats (head_dim_vo < 256), _consumer_warps prefers 4
+    consumer warps (num_stages=12, <= 64 packed query rows per CTA via
+    head_splits) whenever a legal head split fits, avoiding SM12x register
+    spills at 8 consumer warps.
     """
     hs_choices = [hs for hs in _head_split_choices(query) if _rows_fit(query, hs)]
     is_sm121 = _is_sm121(device)

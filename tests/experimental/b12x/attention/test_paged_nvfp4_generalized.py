@@ -1826,8 +1826,11 @@ def test_nvfp4_wide_verify_prefers_four_consumer_warps(
         )
         assert _tuning._consumer_warps(q) == 4
         cfg = _tuning.TUNING.default_config(q, dev)
+        from b12x.attention.paged_decode._preparation import _compile_key
+
         assert cfg.head_splits == expected_hs
         assert cfg.num_stages == 12
+        assert ("num_consumer_warps", 4) in _compile_key(q, cfg)
         _tuning.validate_config(q, cfg, dev)
         if expected_hs > 1:
             bad = replace(cfg, head_splits=expected_hs // 2)
