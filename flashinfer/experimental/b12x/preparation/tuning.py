@@ -255,6 +255,9 @@ class CollectiveBucket:
     size_bytes: int
     limit: int
     grid: CollectiveGrid
+    # A shape-dependent knob can vary within a calibration family. Every
+    # assignment absent from the parent catalogs still enters the local race.
+    varying_knob: str | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.identity, Mapping) or not self.identity:
@@ -265,6 +268,11 @@ class CollectiveBucket:
             value = getattr(self, name)
             if type(value) is not int or value <= 0:
                 raise ValueError(f"collective bucket {name} must be a positive integer")
+        if self.varying_knob is not None and (
+            not isinstance(self.varying_knob, str)
+            or not self.varying_knob.isidentifier()
+        ):
+            raise ValueError("collective bucket varying_knob must be a parameter name")
         if not isinstance(self.grid, CollectiveGrid):
             raise TypeError("collective bucket grid must be a CollectiveGrid")
         if self.size_bytes > self.grid.upper_bytes:

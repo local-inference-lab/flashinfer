@@ -132,6 +132,20 @@ def _resident_block_cap(device, setup, *, max_blocks: int = 64) -> int:
     )
 
 
+def _uses_staged_grid(query, name, call):
+    return (
+        query.world_size in (2, 3, 4, 6, 8, 10)
+        and query.operation == "all_reduce"
+        and call.get("stage_input")
+        and call.get("dtype") in ("float16", "bfloat16")
+        and name in _PLAIN_STAGED_TRANSPORTS
+    )
+
+
+def _staged_grid_units(name, call):
+    return int(call["size_packs"]) * (2 if name == "tp2_remote_push" else 1)
+
+
 def _configs(query, device=None):
     for name, payload in query.alternatives.items():
         call = payload["call"]
@@ -272,13 +286,7 @@ def _configs(query, device=None):
             )
         else:
             yield CollectiveConfig(implementation=name, threads=threads, blocks=blocks)
-        if (
-            query.world_size in (2, 3, 4, 6, 8, 10)
-            and query.operation == "all_reduce"
-            and call.get("stage_input")
-            and call.get("dtype") in ("float16", "bfloat16")
-            and name in _PLAIN_STAGED_TRANSPORTS
-        ):
+        if _uses_staged_grid(query, name, call):
             from .pcie_oneshot import (
                 _MAX_BLOCKS,
                 _TRIMMED_WIDE_GRIDS,
@@ -298,7 +306,7 @@ def _configs(query, device=None):
                 )
             if max_blocks not in base_grids:
                 base_grids = (*base_grids, max_blocks)
-            units = int(call["size_packs"]) * (2 if name == "tp2_remote_push" else 1)
+            units = _staged_grid_units(name, call)
             for count_threads in (32, 64, 128, 256, 512):
                 derived = min(max_blocks, max(1, -(-units // count_threads)))
                 grids = (
@@ -390,7 +398,7 @@ def _efficient_plain_grid(query, value):
     # Retain maximum grids at every thread count even for arbitrarily large payloads.
     if value["blocks"] == max_blocks:
         return True
-    units = int(call["size_packs"]) * (2 if name == "tp2_remote_push" else 1)
+    units = _staged_grid_units(name, call)
     # Only exclude extreme serialization; idle blocks can affect synchronization latency.
     return units <= 1024 * value["threads"] * value["blocks"]
 
@@ -608,10 +616,11 @@ def _collective_signature(query):
     )
 
 
-def _grid_bucket(size, identity):
+def _grid_bucket(size, identity, *, varying_knob=None):
     step = max(16, (1 << (size.bit_length() - 1)) // 16)
     return CollectiveBucket(
         identity=identity,
+        varying_knob=varying_knob,
         size_bytes=size,
         limit=8,
         grid=CollectiveGrid(
@@ -652,6 +661,24 @@ def _island_bucket(query):
     if len(sizes) != 1:
         raise ValueError("collective alternatives disagree on payload size")
     return _grid_bucket(sizes.pop(), dict(version=2, signature=signature))
+
+
+def _can_vary_blocks(query):
+    staged = False
+    for name, payload in query.alternatives.items():
+        call = payload["call"]
+        if not _uses_staged_grid(query, name, call):
+            continue
+        # A capped grid may favor a different transport and thread count.
+        # Keep exact catalogs if any staged alternative would clip its
+        # payload-derived grid at the original thread count.
+        if _is_trimmed_wide_plain(call) or not call.get("size_packs"):
+            return False
+        limit = _payload_ready_max_blocks(name, payload["setup"])
+        if _staged_grid_units(name, call) > limit * int(call.get("threads", 0)):
+            return False
+        staged = True
+    return staged
 
 
 def _bucket(query):
@@ -713,7 +740,11 @@ def _bucket(query):
         identity["row_elems"] = call["row_elems"]
         if call["transport"] == "pull":
             identity["twoshot_transport"] = "pull"
-    return _grid_bucket(size, dict(version=2, **identity))
+    return _grid_bucket(
+        size,
+        dict(version=2, **identity),
+        varying_knob="blocks" if _can_vary_blocks(query) else None,
+    )
 
 
 TUNING = TuningContract(

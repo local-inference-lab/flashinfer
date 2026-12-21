@@ -49,6 +49,7 @@ class LaunchConfig:
         {"size_bytes": 9},
         {"limit": 0},
         {"limit": 1.5},
+        {"varying_knob": ""},
     ],
 )
 def test_bucket_rejects_invalid_identity_size_and_limit(changes):
@@ -277,8 +278,47 @@ def test_plain_buckets_follow_bytes_and_preserve_collective_semantics():
     assert _bucket(plain_addend).identity != _bucket(plain_no_addend).identity
 
 
-@pytest.mark.parametrize("pairwise", (False, True), ids=("oneshot", "twoshot_pairwise"))
-def test_tp4_allreduce_reuses_complete_interval_winner(tmp_path, host_races, pairwise):
+@pytest.mark.parametrize(
+    "names, packs, expected",
+    [
+        (("pull", "tp2_remote_push"), 2304, "blocks"),
+        (("pull", "tp2_remote_push"), 2305, None),
+        (("tp2_remote_push", "pull"), 2305, None),
+        (("pull",), 4608, "blocks"),
+        (("pull",), 4609, None),
+        (("remote_push_full",), 8192, "blocks"),
+        (("remote_push_full",), 8193, None),
+    ],
+)
+def test_staged_grid_requires_all_transports_to_fit(names, packs, expected):
+    from b12x.comm.pcie._collective_tuning import _bucket
+
+    # A TP2 remote push needs two units per pack. Only the payload-ready
+    # transport can raise the 36-block limit to 64 on this setup.
+    query = SimpleNamespace(
+        operation="all_reduce",
+        world_size=2,
+        inplace=False,
+        alternatives={
+            name: dict(
+                surface="OneshotAllReduce.all_reduce",
+                topology="pcie_ipc",
+                setup=dict(shape=(packs * 8,), payload_ready_max_blocks=64),
+                call=dict(
+                    transport=name,
+                    stage_input=True,
+                    size_packs=packs,
+                    threads=128,
+                    dtype="bfloat16",
+                ),
+            )
+            for name in names
+        },
+    )
+    assert _bucket(query).varying_knob == expected
+
+
+def _tp4_allreduce(tmp_path, sizes, preferred, *, pairwise=False, cache_only=False):
     from b12x.comm.pcie._collective_tuning import (
         CollectiveConfig,
         CollectiveQuery,
@@ -294,12 +334,6 @@ def test_tp4_allreduce_reuses_complete_interval_winner(tmp_path, host_races, pai
     validated = []
     items = []
     ranks = tuple(range(4))
-    sizes = (4160, 4168) if pairwise else (264, 280, 288, 304)
-    preferred = CollectiveConfig(
-        implementation="twoshot_pairwise" if pairwise else "remote_push_full",
-        threads=128 if pairwise else 64,
-        blocks=8 if pairwise else 2,
-    )
     for elements in sizes:
         native = dict(world_size=4, rank=0, topology="pcie_ipc")
         if pairwise:
@@ -349,7 +383,7 @@ def test_tp4_allreduce_reuses_complete_interval_winner(tmp_path, host_races, pai
         def benchmark(state, elements=elements):
             return PreparedCall(
                 run=lambda: None,
-                output=6 if state == preferred else 7,
+                output=6 if state == preferred[elements] else 7,
                 produce=lambda: None,
                 validate=lambda: validated.append((elements, state)),
             )
@@ -371,22 +405,78 @@ def test_tp4_allreduce_reuses_complete_interval_winner(tmp_path, host_races, pai
             )
         )
 
-    with session(tmp_path, prime=False) as engine:
+    with session(tmp_path, prime=False, cache_only=cache_only) as engine:
         engine.device = DetectedDevice(
             None, DeviceIdentity("nvidia", (12, 0), 148, "test SM120")
         )
         result = engine.prepare(items, coordinator=coordinate)
-        follower = 4160 if pairwise else 280
-        representative = 4168 if pairwise else 288
-        assert result.selections[str(representative)].config == preferred
-        assert result.coverage[str(representative)]["measured_count"] > 0
-        assert result.coverage[str(follower)]["measured_count"] == 0
-        assert result.selections[str(follower)].config == preferred
-        assert [config for size, config in validated if size == follower] == [preferred]
-        if not pairwise:
-            lower = result.coverage["264"]["measured_count"]
-            upper = result.coverage["304"]["measured_count"]
-            assert 0 < result.coverage["288"]["measured_count"] < lower == upper
+        return result, validated
+
+
+@pytest.mark.parametrize("pairwise", (False, True), ids=("oneshot", "twoshot_pairwise"))
+def test_tp4_allreduce_reuses_complete_interval_winner(tmp_path, host_races, pairwise):
+    from b12x.comm.pcie._collective_tuning import CollectiveConfig
+
+    sizes = (4160, 4168) if pairwise else (264, 280, 288, 304)
+    preferred = CollectiveConfig(
+        implementation="twoshot_pairwise" if pairwise else "remote_push_full",
+        threads=128 if pairwise else 64,
+        blocks=8 if pairwise else 2,
+    )
+    result, validated = _tp4_allreduce(
+        tmp_path, sizes, dict.fromkeys(sizes, preferred), pairwise=pairwise
+    )
+    follower = 4160 if pairwise else 280
+    representative = 4168 if pairwise else 288
+    assert result.selections[str(representative)].config == preferred
+    assert result.coverage[str(representative)]["measured_count"] > 0
+    assert result.coverage[str(follower)]["measured_count"] == 0
+    assert result.selections[str(follower)].config == preferred
+    assert [config for size, config in validated if size == follower] == [preferred]
+    if not pairwise:
+        lower = result.coverage["264"]["measured_count"]
+        upper = result.coverage["304"]["measured_count"]
+        shortlist = {
+            FrozenMapping(choice)
+            for name in ("264", "304")
+            for choice in result.coverage[name]["bucket_choices"]
+        }
+        assert 0 < len(shortlist) < lower == upper
+        assert result.coverage["288"]["measured_count"] == len(shortlist)
+
+
+def test_tp4_refines_shape_specific_launch_grids(tmp_path, host_races):
+    from b12x.comm.pcie._collective_tuning import CollectiveConfig
+
+    def config(threads, blocks):
+        return CollectiveConfig(
+            implementation="remote_push_full", threads=threads, blocks=blocks
+        )
+
+    # The representative derives 18 blocks at 64 threads. Its smaller interval
+    # peer also derives a 35-block launch absent from the representative.
+    winners = {
+        8192: config(64, 2),
+        8960: config(32, 35),
+        9216: config(64, 18),
+        9728: config(64, 2),
+    }
+    result, _ = _tp4_allreduce(tmp_path, tuple(winners), winners)
+    for size, winner in winners.items():
+        assert result.selections[str(size)].config == winner
+    for name in ("8960", "9216"):
+        measured = result.coverage[name]["measured_count"]
+        assert 0 < measured < result.coverage["8192"]["measured_count"]
+        assert result.coverage[name]["bucket_pruned_count"] > 0
+
+    cached, validated = _tp4_allreduce(
+        tmp_path, tuple(reversed(winners)), winners, cache_only=True
+    )
+    assert cached.cache_hits == len(winners)
+    assert cached.benchmarked_candidates == 0
+    assert validated == []
+    for size, winner in winners.items():
+        assert cached.selections[str(size)].config == winner
 
 
 def grid_declarations(rows, validated, *, failing=None, limit=2):
@@ -463,6 +553,154 @@ def grid_declarations(rows, validated, *, failing=None, limit=2):
             )
         )
     return tuple(items)
+
+
+def _variable_grid(rows, knob, *, row=None, predicate=None):
+    items = grid_declarations(rows, [], limit=1)
+    tuning = items[0].plan.contract
+
+    def parameters(query, device):
+        space = tuning.parameters(query, device)
+        if query.rows != row:
+            return space
+        return replace(space, predicates=(predicate,))
+
+    shared = replace(
+        tuning,
+        parameters=parameters,
+        collective_bucket=lambda query: replace(
+            tuning.collective_bucket(query), varying_knob=knob
+        ),
+    )
+    return [replace(item, plan=replace(item.plan, contract=shared)) for item in items]
+
+
+def test_refinement_reconsiders_legal_block_counts_of_parent_settings(
+    tmp_path, host_races
+):
+    def declarations(rows):
+        # Both anchors can measure (2, 2), but neither shortlists it.
+        return _variable_grid(
+            rows,
+            "blocks",
+            row=16,
+            predicate=lambda x: (x["width"], x["blocks"]) != (1, 1),
+        )
+
+    rows = (16, 19, 24)
+    with session(tmp_path, prime=False) as engine:
+        result = engine.prepare(declarations(rows), coordinator=coordinate)
+        assert result.selections["rows-16"].config == LaunchConfig(2, 1)
+        assert result.selections["rows-24"].config == LaunchConfig(4, 2)
+        assert result.selections["rows-19"].config == LaunchConfig(2, 2)
+        assert result.coverage["rows-19"]["measured_count"] == 4
+
+    with session(tmp_path, prime=False, cache_only=True) as engine:
+        result = engine.prepare(declarations(reversed(rows)), coordinator=coordinate)
+        assert result.cache_hits == 3
+        assert result.benchmarked_candidates == 0
+        assert result.selections["rows-19"].config == LaunchConfig(2, 2)
+
+
+def test_cached_grid_choices_respect_the_varying_knob(tmp_path, host_races):
+    rows = (16, 19, 24)
+    for knob in (None, "blocks"):
+        with session(tmp_path, prime=False) as engine:
+            result = engine.prepare(_variable_grid(rows, knob), coordinator=coordinate)
+            assert result.cache_hits == 0
+            assert result.coverage["rows-19"]["measured_count"] == 2
+    for knob in (None, "blocks"):
+        with session(tmp_path, prime=False, cache_only=True) as engine:
+            result = engine.prepare(_variable_grid(rows, knob), coordinator=coordinate)
+            assert result.cache_hits == 3
+            assert result.benchmarked_candidates == 0
+
+
+def test_grid_rejects_undeclared_varying_knob(tmp_path, host_races):
+    with session(tmp_path, prime=False) as engine:
+        with pytest.raises(ValueError, match="not a declared parameter"):
+            engine.prepare(_variable_grid((16, 19), "tiles"), coordinator=coordinate)
+
+
+def test_grid_projection_preserves_exact_cache_eligibility(tmp_path, host_races):
+    # The same contract and widths allow fewer blocks on the interior request.
+    limit = SimpleNamespace(blocks=2)
+
+    def declarations():
+        return _variable_grid(
+            (16, 19, 24),
+            "blocks",
+            row=19,
+            predicate=lambda choice: choice["blocks"] <= limit.blocks,
+        )
+
+    with session(tmp_path, prime=False) as engine:
+        engine.prepare(declarations(), coordinator=coordinate)
+
+    limit.blocks = 1
+    with session(tmp_path, prime=False, cache_only=True) as engine:
+        with pytest.raises(LookupError, match="no completed collective selection"):
+            engine.prepare(declarations(), coordinator=coordinate)
+
+    with session(tmp_path, prime=False) as engine:
+        result = engine.prepare(declarations(), coordinator=coordinate)
+        assert result.cache_hits == 2
+        assert result.coverage["rows-19"]["measured_count"] > 0
+        assert result.selections["rows-19"].config.blocks == 1
+
+
+def test_ranks_agree_on_the_varying_knob_before_binding(tmp_path, host_races):
+    def disagree(progress):
+        value = progress.ready_collective_tuning
+        if value is not None and value.step == "catalog":
+            assert value.payload["bucket"]["varying_knob"] == "blocks"
+            bucket = dict(value.payload["bucket"], varying_knob="width")
+            peer = replace(
+                value, payload=FrozenMapping(dict(value.payload, bucket=bucket))
+            )
+            return value, peer
+        return coordinate(progress)
+
+    with session(tmp_path, prime=False) as engine:
+        with pytest.raises(ValueError, match="disagree on bucket"):
+            engine.prepare(_variable_grid((16, 19, 24), "blocks"), coordinator=disagree)
+
+
+@pytest.mark.parametrize(
+    "rows,row,width,knob,role",
+    [
+        ((16, 19, 24), 19, 2, "width", "refined"),
+        ((17, 19), 17, 1, "width", "reused"),
+        ((17, 19), 17, 1, "blocks", "full"),
+    ],
+)
+def test_ineligible_parent_choices_fall_back_to_cacheable_full_race(
+    tmp_path, host_races, rows, row, width, knob, role
+):
+    def declarations(sizes):
+        return _variable_grid(
+            sizes, knob, row=row, predicate=lambda value: value["width"] == width
+        )
+
+    roles = {}
+
+    def record(progress):
+        value = progress.ready_collective_tuning
+        if value is not None and value.step == "catalog":
+            roles[value.key] = value.payload["grid"]["role"]
+        return coordinate(progress)
+
+    with session(tmp_path, prime=False) as engine:
+        result = engine.prepare(declarations(rows), coordinator=record)
+        assert roles[f"group/{row}"] == role
+        assert result.coverage[f"rows-{row}"]["measured_count"] == 2
+        assert result.selections[f"rows-{row}"].config.width == width
+
+    # A full race remains reusable without the original parents.
+    with session(tmp_path, prime=False, cache_only=True) as engine:
+        result = engine.prepare(declarations((row,)), coordinator=coordinate)
+        assert result.cache_hits == 1
+        assert result.benchmarked_candidates == 0
 
 
 @pytest.mark.parametrize("reverse", (False, True))
