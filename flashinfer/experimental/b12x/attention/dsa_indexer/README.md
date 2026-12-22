@@ -148,9 +148,12 @@ are in `tests/experimental/b12x/attention/test_fused_mxfp4.py` and
 Planar-FP8 shared-page-table DSA prefill (`cache_format="fp8"`, `page_size=64`,
 `head_dim=128`, `score_mode="dsa"`, `1 <= num_q_heads <= 14`, `0 < topk <= 2048`)
 provides a fused multi-query route (`route="prefill_fused"`) in
-`fp8_prefill_fused.py`. It scores 16 queries per CTA directly against paged
-planar-FP8 keys in shared memory and trims candidates in bounded per-CTA carry
-scratch without materializing dense `[M, chunk_k]` FP32 logits.
+`fp8_prefill_fused.py`. It scores 16, 32, or 48 queries per CTA directly
+against paged planar-FP8 keys in shared memory (reusing K matrix fragments
+across all query heads and query subtiles) and trims candidates in bounded
+per-CTA carry scratch using exact 512-thread 10+10+6+6 in-SMEM radix selection
+inside the quiescent K stage without materializing dense `[M, chunk_k]` FP32
+logits.
 
 Requirements and opt-in policy:
 
