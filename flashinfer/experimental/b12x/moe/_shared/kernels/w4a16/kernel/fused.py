@@ -141,6 +141,7 @@ class W4A16FusedMoeKernel:
         split_fused_sum: bool = False,
         use_pdl: bool = False,
         relu2_clamp_scale: float | None = None,
+        fc2_output_dtype: str | None = None,
     ):
         activation = normalize_moe_activation(activation)
         is_gated = validate_activation(activation)
@@ -418,6 +419,24 @@ class W4A16FusedMoeKernel:
         self.broadcast_suh = bool(broadcast_suh)
         self.rotation_input_dtype = str(rotation_input_dtype)
         self.rotation_input_is_fp16 = self.rotation_input_dtype == "fp16"
+        resolved_fc2_output_dtype = (
+            ("bf16" if (self.full_rotation and not is_gated) else element_dtype)
+            if fc2_output_dtype is None
+            else str(fc2_output_dtype).lower()
+        )
+        if resolved_fc2_output_dtype not in {"bf16", "fp16"}:
+            raise ValueError(f"unsupported fc2_output_dtype {fc2_output_dtype!r}")
+        if resolved_fc2_output_dtype != element_dtype and (
+            not self.full_rotation
+            or self.tc_decode_fused_sum
+            or self.prefill_fused_sum_fp32
+            or self.apply_router_weight_on_input
+        ):
+            raise ValueError(
+                "fc2_output_dtype differing from element_dtype requires full_rotation "
+                "without fused route reduction or router-weight-on-input"
+            )
+        self.fc2_output_dtype = resolved_fc2_output_dtype
         if self.full_rotation:
             if not self.intermediate_rotation:
                 raise ValueError("full_rotation requires intermediate_rotation")
@@ -531,6 +550,7 @@ class W4A16FusedMoeKernel:
                 max_m_blocks * self.moe_block_size // self.fc2_moe_block_size
             ),
             element_dtype=element_dtype,
+            output_dtype=self.fc2_output_dtype,
             weight_layout=weight_layout,
             scale_format=scale_format,
             w13_layout=("packed" if weight_layout == "trellis_t256" else w13_layout),
@@ -737,6 +757,11 @@ class W4A16FusedMoeKernel:
             self.blocks_per_sm,
             self.split_noncoop_tiles,
             self.split_fused_sum,
+            *(
+                (("fc2_output_dtype", self.fc2_output_dtype),)
+                if self.fc2_output_dtype != self.element_dtype
+                else ()
+            ),
             *((("use_pdl", self.use_pdl),) if self.use_pdl else ()),
         )
 
@@ -3019,15 +3044,19 @@ class W4A16FusedMoeKernel:
                         h1 = cutlass.BFloat16(ig1 * ig1).to(cutlass.Float32)
                         h2 = cutlass.BFloat16(ig2 * ig2).to(cutlass.Float32)
                         h3 = cutlass.BFloat16(ig3 * ig3).to(cutlass.Float32)
+                        a0 = h0 * sd0
+                        a1 = h1 * sd1
+                        a2 = h2 * sd2
+                        a3 = h3 * sd3
                     else:
                         h0 = cutlass.Float16(ig0 * ig0).to(cutlass.Float32)
                         h1 = cutlass.Float16(ig1 * ig1).to(cutlass.Float32)
                         h2 = cutlass.Float16(ig2 * ig2).to(cutlass.Float32)
                         h3 = cutlass.Float16(ig3 * ig3).to(cutlass.Float32)
-                    a0 = cutlass.Float16(h0 * sd0).to(cutlass.Float32)
-                    a1 = cutlass.Float16(h1 * sd1).to(cutlass.Float32)
-                    a2 = cutlass.Float16(h2 * sd2).to(cutlass.Float32)
-                    a3 = cutlass.Float16(h3 * sd3).to(cutlass.Float32)
+                        a0 = cutlass.Float16(h0 * sd0).to(cutlass.Float32)
+                        a1 = cutlass.Float16(h1 * sd1).to(cutlass.Float32)
+                        a2 = cutlass.Float16(h2 * sd2).to(cutlass.Float32)
+                        a3 = cutlass.Float16(h3 * sd3).to(cutlass.Float32)
                 o0, o1, o2, o3 = self._had128_quad(a0, a1, a2, a3, lane)
                 out_base = Int64(row) * isz64 + col0
                 self._store_elem_quad(activated_bf16_flat, out_base, o0, o1, o2, o3)
@@ -3045,7 +3074,11 @@ class W4A16FusedMoeKernel:
         idx = cta * Int32(self.cta_threads) + tid
         stride = grid_x * Int32(self.cta_threads)
         total = active_m * Int32(self.top_k * self.hidden_size)
-        zero = self._cast_elem(cutlass.Float32(0.0))
+        zero = (
+            cutlass.Float16(0.0)
+            if cutlass.const_expr(self.fc2_output_dtype == "fp16")
+            else cutlass.BFloat16(0.0)
+        )
         while idx < total:
             fc2_bf16_flat[idx] = zero
             idx += stride

@@ -108,7 +108,7 @@ def test_trellis_linear_mul1_in_tree_had128_and_cudagraph(
     out = torch.empty((m, n), dtype=torch.bfloat16, device=device)
     input_f16 = torch.empty((m, k), dtype=torch.float16, device=device)
     rotated_f16 = torch.empty((m, k), dtype=torch.float16, device=device)
-    gemm_output = torch.empty((m, n), dtype=torch.float16, device=device)
+    gemm_output = torch.empty((m, n), dtype=torch.bfloat16, device=device)
     output_f16 = torch.empty((m, n), dtype=torch.float16, device=device)
 
     query = trellis_linear.query_from_weight(
@@ -174,6 +174,218 @@ def test_trellis_linear_mul1_in_tree_had128_and_cudagraph(
     lut = _mul1_lut_fp16(device)
     h128 = _hadamard_128(device)
     w_ref = _dequantize_mul1_matrix(trellis, bits, suh, svh, lut, h128)
+    y_ref = x.float() @ w_ref.transpose(0, 1)
+    rel = (out.float() - y_ref).norm() / y_ref.norm().clamp_min(1e-6)
+    assert float(rel) < 2e-2, f"rel_err={float(rel)}"
+
+
+@pytest.mark.skipif(not _sm12x_available(), reason="requires SM120/SM121 CUDA device")
+def test_in_tree_hadamard_128_bf16_io_avoids_fp16_overflow() -> None:
+    device = torch.device("cuda", torch.cuda.current_device())
+    gen = torch.Generator(device="cpu").manual_seed(9001)
+    rows, cols = 4, 512
+    h128 = _hadamard_128(device)
+    had = make_in_tree_hadamard_128()
+
+    # BF16 -> FP16 pre-scale path with activations > FP16 max (65504) and a zero scale channel.
+    x_bf16 = (torch.randn((rows, cols), generator=gen) * 100.0).to(
+        device=device, dtype=torch.bfloat16
+    )
+    x_bf16[:, 0] = 100_000.0
+    x_bf16[:, 1] = 120_000.0
+    pre = torch.full((cols,), 0.0065, dtype=torch.float16, device=device)
+    pre[1] = 0.0
+    out_f16 = torch.empty((rows, cols), dtype=torch.float16, device=device)
+    had(x_bf16, out_f16, pre, None, 1.0)
+    torch.cuda.synchronize(device)
+    assert torch.isfinite(out_f16).all()
+
+    ref_pre = (
+        (x_bf16.float() * pre.float().unsqueeze(0))
+        .reshape(rows, cols // 128, 128)
+        @ h128
+    ).reshape(rows, cols)
+    assert torch.allclose(out_f16.float(), ref_pre, atol=2e-2, rtol=2e-2)
+
+    # FP16 -> BF16 post-scale path producing outputs > FP16 max (65504).
+    y_f16 = torch.full((rows, cols), 0.0, dtype=torch.float16, device=device)
+    y_f16[:, 0] = 40_000.0
+    post = torch.full((cols,), 25.0, dtype=torch.float16, device=device)
+    out_bf16 = torch.empty((rows, cols), dtype=torch.bfloat16, device=device)
+    had(y_f16, out_bf16, None, post, 1.0)
+    torch.cuda.synchronize(device)
+    assert torch.isfinite(out_bf16).all()
+    assert float(out_bf16.float().abs().max()) > 70_000.0
+
+    ref_post = (
+        y_f16.float().reshape(rows, cols // 128, 128) @ h128
+    ).reshape(rows, cols) * post.float().unsqueeze(0)
+    assert torch.allclose(out_bf16.float(), ref_post, atol=1e3, rtol=2e-2)
+
+
+@pytest.mark.skipif(not _sm12x_available(), reason="requires SM120/SM121 CUDA device")
+def test_trellis_linear_mul1_bf16_overflow_direct_io_and_cudagraph() -> None:
+    device = torch.device("cuda", torch.cuda.current_device())
+    gen = torch.Generator(device="cpu").manual_seed(9002)
+    k, n, bits, m = 512, 256, 5, 16
+    tile_words = trellis_tile_i16(bits)
+    trellis = torch.randint(
+        -32768, 32767, (k // 16, n // 16, tile_words), generator=gen, dtype=torch.int16
+    ).to(device=device)
+    suh = torch.full((k,), 0.0065, dtype=torch.float16, device=device)
+    suh[1] = 0.0
+    svh = (torch.randn((n,), generator=gen) * 0.1 + 1.0).to(
+        device=device, dtype=torch.float16
+    )
+    weight = trellis_linear.prepare_weight(
+        trellis, suh, svh, codebook="mul1", params_dtype=torch.float16
+    )
+    x = (torch.randn((m, k), generator=gen) * 100.0).to(
+        device=device, dtype=torch.bfloat16
+    )
+    x[:, 0] = 100_000.0
+    x[:, 1] = 120_000.0
+    out = torch.empty((m, n), dtype=torch.bfloat16, device=device)
+    rotated_f16 = torch.empty((m, k), dtype=torch.float16, device=device)
+    gemm_output = torch.empty((m, n), dtype=torch.bfloat16, device=device)
+
+    query = trellis_linear.query_from_weight(
+        weight,
+        max_rows=m,
+        input_dtype=torch.bfloat16,
+        output_mode="provided",
+        c_tmp_mode="internal",
+        hadamard_128=None,
+        gemm_output_provided=True,
+        input_f16_provided=False,
+        rotated_f16_provided=True,
+        output_f16_provided=False,
+    )
+    pl = trellis_linear.plan(query, weight=weight, hadamard_128=None)
+
+    def _make_call(state):
+        return PreparedCall(
+            run=lambda: state.run(
+                x,
+                output=out,
+                gemm_output=gemm_output,
+                rotated_f16=rotated_f16,
+            ),
+            produce=lambda: None,
+        )
+
+    with PreparationSession(device=device, autotune=False, compile_workers=1) as sess:
+        sess.prepare((pl.request(name="tl_bf16_overflow", prepare_call=_make_call),))
+        state = require_prepared(pl, "gemm.trellis_linear", device)
+        state.run(
+            x,
+            output=out,
+            gemm_output=gemm_output,
+            rotated_f16=rotated_f16,
+        )
+        torch.cuda.synchronize(device)
+        out_eager = out.clone()
+        assert torch.isfinite(out_eager).all()
+
+        graph = torch.cuda.CUDAGraph()
+        out.fill_(float("nan"))
+        with torch.cuda.graph(graph):
+            state.run(
+                x,
+                output=out,
+                gemm_output=gemm_output,
+                rotated_f16=rotated_f16,
+            )
+        graph.replay()
+        torch.cuda.synchronize(device)
+        assert torch.isfinite(out).all()
+        assert torch.equal(out, out_eager)
+
+    lut = _mul1_lut_fp16(device)
+    h128 = _hadamard_128(device)
+    w_ref = _dequantize_mul1_matrix(trellis, bits, suh, svh, lut, h128)
+    y_ref = x.float() @ w_ref.transpose(0, 1)
+    rel = (out.float() - y_ref).norm() / y_ref.norm().clamp_min(1e-6)
+    assert float(rel) < 2e-2, f"rel_err={float(rel)}"
+
+
+@pytest.mark.skipif(not _sm12x_available(), reason="requires SM120/SM121 CUDA device")
+def test_trellis_linear_mul1_bf16_gemm_output_overflow() -> None:
+    """Verify BF16 gemm_output prevents FP16 overflow when post-GEMM pre-svh values exceed 65,504."""
+    device = torch.device("cuda", torch.cuda.current_device())
+    gen = torch.Generator(device="cpu").manual_seed(9003)
+    k, n, bits, m = 512, 256, 5, 16
+    tile_words = trellis_tile_i16(bits)
+    trellis = torch.randint(
+        -32768, 32767, (k // 16, n // 16, tile_words), generator=gen, dtype=torch.int16
+    ).to(device=device)
+    suh = torch.ones((k,), dtype=torch.float16, device=device)
+    svh = torch.ones((n,), dtype=torch.float16, device=device)
+    lut = _mul1_lut_fp16(device)
+    h128 = _hadamard_128(device)
+    w_ref = _dequantize_mul1_matrix(trellis, bits, suh, svh, lut, h128)
+    # Build input aligned with output column 0 (after H128) so gemm_output > 100,000
+    # while rotated input stays well inside FP16 range (< 65,504).
+    w_svh = (w_ref.transpose(0, 1).reshape(k, n // 128, 128) @ h128).reshape(k, n)
+    x_dir = torch.sign(w_svh[:, 0]).clamp_min(-1.0)
+    x_dir = torch.where(x_dir == 0, torch.ones_like(x_dir), x_dir)
+    # Scale so max |rot_in| is well below FP16 max while dot product exceeds 100,000.
+    x_unit = x_dir.unsqueeze(0).expand(m, k).contiguous()
+    gemm_unit = (x_unit @ w_svh).abs().max()
+    # Pick scale so gemm_out_max ~ 120,000.
+    scale = float(120_000.0 / gemm_unit.clamp_min(1e-6))
+    x = (x_unit * scale).to(dtype=torch.bfloat16)
+    rot_max = float(((x.float() * suh.float()).reshape(m, k // 128, 128) @ h128).abs().max())
+    assert rot_max < 60_000.0, f"rot_in unexpectedly large: {rot_max}"
+    gemm_ref = x.float() @ w_svh
+    assert float(gemm_ref.abs().max()) > 100_000.0
+
+    weight = trellis_linear.prepare_weight(
+        trellis, suh, svh, codebook="mul1", params_dtype=torch.float16
+    )
+    out = torch.empty((m, n), dtype=torch.bfloat16, device=device)
+    rotated_f16 = torch.empty((m, k), dtype=torch.float16, device=device)
+    gemm_output = torch.empty((m, n), dtype=torch.bfloat16, device=device)
+
+    query = trellis_linear.query_from_weight(
+        weight,
+        max_rows=m,
+        input_dtype=torch.bfloat16,
+        output_mode="provided",
+        c_tmp_mode="internal",
+        hadamard_128=None,
+        gemm_output_provided=True,
+        input_f16_provided=False,
+        rotated_f16_provided=True,
+        output_f16_provided=False,
+    )
+    pl = trellis_linear.plan(query, weight=weight, hadamard_128=None)
+
+    def _make_call(state):
+        return PreparedCall(
+            run=lambda: state.run(
+                x,
+                output=out,
+                gemm_output=gemm_output,
+                rotated_f16=rotated_f16,
+            ),
+            produce=lambda: None,
+        )
+
+    with PreparationSession(device=device, autotune=False, compile_workers=1) as sess:
+        sess.prepare((pl.request(name="tl_bf16_gemm_out_overflow", prepare_call=_make_call),))
+        state = require_prepared(pl, "gemm.trellis_linear", device)
+        state.run(
+            x,
+            output=out,
+            gemm_output=gemm_output,
+            rotated_f16=rotated_f16,
+        )
+        torch.cuda.synchronize(device)
+
+    assert torch.isfinite(gemm_output).all()
+    assert float(gemm_output.float().abs().max()) > 100_000.0
+    assert torch.isfinite(out).all()
     y_ref = x.float() @ w_ref.transpose(0, 1)
     rel = (out.float() - y_ref).norm() / y_ref.norm().clamp_min(1e-6)
     assert float(rel) < 2e-2, f"rel_err={float(rel)}"

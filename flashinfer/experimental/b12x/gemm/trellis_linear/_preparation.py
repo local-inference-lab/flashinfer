@@ -86,6 +86,11 @@ def _compile_trellis(query_payload, config_payload, ordinal, sm_count):
     query = TrellisQuery(**dict(query_payload))
     config = TrellisConfig.from_config(FrozenMapping(config_payload))
     element_dtype = "fp16" if query.compute_dtype == "float16" else "bf16"
+    gemm_output_dtype = (
+        "bf16"
+        if (query.transform_mode == "extension" and query.output_dtype == "bfloat16")
+        else element_dtype
+    )
     route_blocks = (query.max_rows + config.block_rows - 1) // config.block_rows
     with torch.cuda.device(ordinal):
         programs = {
@@ -101,6 +106,7 @@ def _compile_trellis(query_payload, config_payload, ordinal, sm_count):
                 moe_block_size=config.block_rows,
                 max_m_blocks=route_blocks,
                 element_dtype=element_dtype,
+                output_dtype=gemm_output_dtype,
                 weight_layout="trellis_t256",
                 scale_format="e4m3_k32",
                 w13_layout="packed",
@@ -117,10 +123,16 @@ def _compile_trellis(query_payload, config_payload, ordinal, sm_count):
             )
 
             programs["had128_pre"] = compile_w4a16_hadamard128(
-                has_pre_scale=True, has_post_scale=False
+                has_pre_scale=True,
+                has_post_scale=False,
+                input_dtype="bf16" if query.input_dtype == "bfloat16" else "fp16",
+                output_dtype="fp16",
             )
             programs["had128_post"] = compile_w4a16_hadamard128(
-                has_pre_scale=False, has_post_scale=True
+                has_pre_scale=False,
+                has_post_scale=True,
+                input_dtype=gemm_output_dtype,
+                output_dtype="bf16" if query.output_dtype == "bfloat16" else "fp16",
             )
         return programs
 
@@ -176,6 +188,7 @@ class _TrellisExecutionState:
     hadamard_128: object
     grid_cap: int
     c_tmp_owner: tuple[object, ...] | None
+    c_tmp_elements: int = 0
     extra_dependencies: tuple[object, ...] = ()
 
     @property
@@ -417,6 +430,7 @@ def plan(
             hadamard_128=resolved_had128,
             grid_cap=device.identity.sm_count * int(programs["gemm"].blocks_per_sm),
             c_tmp_owner=c_tmp_owner,
+            c_tmp_elements=elements,
             extra_dependencies=extra_deps,
         )
 

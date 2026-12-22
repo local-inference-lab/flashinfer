@@ -202,8 +202,6 @@ class W4A16TopKSumKernel:
             if self.num_experts <= 0:
                 raise ValueError("expert-map top-k sum requires num_experts > 0")
         if self.full_rotation:
-            if self.element_dtype != "fp16":
-                raise ValueError("full-rotation top-k sum requires fp16 route values")
             if self.hidden_size % 128 != 0:
                 raise ValueError(
                     "full-rotation top-k sum requires hidden_size % 128 == 0"
@@ -498,8 +496,8 @@ class W4A16TopKSumKernel:
                 if expert >= Int32(0):
                     base = Int64(row) * Int64(self.hidden_size) + Int64(col0)
                     u0, u1 = ld_global_v2_u32(fc2_base_addr + base * Int64(2))
-                    v0, v1 = unpack_f16x2(u0)
-                    v2, v3 = unpack_f16x2(u1)
+                    v0, v1 = self._unpack_pair(u0)
+                    v2, v3 = self._unpack_pair(u1)
                     h0, h1, h2, h3 = self._had128_quad(v0, v1, v2, v3, lane)
                     if cutlass.const_expr(self.broadcast_svh):
                         sbase = Int64(col0)
@@ -588,8 +586,8 @@ class W4A16TopKSumKernel:
                             vw0, vw1 = ld_global_l2_hint_v2_u32(
                                 get_ptr_as_int64(fc2_flat, base), fc2_l2_policy
                             )
-                            v0, v1 = unpack_f16x2(vw0)
-                            v2, v3 = unpack_f16x2(vw1)
+                            v0, v1 = self._unpack_pair(vw0)
+                            v2, v3 = self._unpack_pair(vw1)
                             acc0 += v0 * weight
                             acc1 += v1 * weight
                             acc2 += v2 * weight
@@ -694,8 +692,8 @@ class W4A16TopKSumKernel:
                         vw0, vw1 = ld_global_l2_hint_v2_u32(
                             get_ptr_as_int64(fc2_flat, base), fc2_l2_policy
                         )
-                        v0, v1 = unpack_f16x2(vw0)
-                        v2, v3 = unpack_f16x2(vw1)
+                        v0, v1 = self._unpack_pair(vw0)
+                        v2, v3 = self._unpack_pair(vw1)
                         if cutlass.const_expr(self.broadcast_svh):
                             sbase = Int64(col0)
                         else:
@@ -817,8 +815,8 @@ class W4A16TopKSumKernel:
                                 vw0, vw1 = ld_global_l2_hint_v2_u32(
                                     fc2_base_addr + base * Int64(2), fc2_l2_policy
                                 )
-                                v0, v1 = unpack_f16x2(vw0)
-                                v2, v3 = unpack_f16x2(vw1)
+                                v0, v1 = self._unpack_pair(vw0)
+                                v2, v3 = self._unpack_pair(vw1)
                                 if cutlass.const_expr(self.broadcast_svh):
                                     sbase = Int64(col0)
                                 else:
@@ -885,8 +883,8 @@ class W4A16TopKSumKernel:
                             vw0, vw1 = ld_global_l2_hint_v2_u32(
                                 fc2_base_addr + base * Int64(2), fc2_l2_policy
                             )
-                            v0, v1 = unpack_f16x2(vw0)
-                            v2, v3 = unpack_f16x2(vw1)
+                            v0, v1 = self._unpack_pair(vw0)
+                            v2, v3 = self._unpack_pair(vw1)
                             if cutlass.const_expr(self.broadcast_svh):
                                 sbase = Int64(col0)
                             else:

@@ -191,7 +191,7 @@ def compile_w4a16_topk_sum(
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
             "moe.w4a16.topk_sum",
-            14,
+            15,
             cache_key,
         ),
     )
@@ -212,6 +212,7 @@ def compile_w4a16_topk_sum(
         discard_input=discard_input,
         output_dtype=resolved_output_dtype,
         raw_routes=raw_routes,
+        element_dtype=element_dtype,
     )
     attach_programs(result, compiled)
     _SUM_CACHE[cache_key] = result
@@ -248,6 +249,14 @@ def _w4a16_topk_sum_launch_flat(
     raw_routes = bool(raw_routes)
     if launcher is not None and bool(getattr(launcher, "raw_routes", False)) != raw_routes:
         raise ValueError("prepared W4A16 top-k sum raw_routes differs from its binding")
+    if launcher is not None and getattr(launcher, "element_dtype", None) not in (
+        None,
+        element_dtype,
+    ):
+        raise ValueError(
+            "prepared W4A16 top-k sum element_dtype differs from its binding: "
+            f"planned={launcher.element_dtype!r}, bound={element_dtype!r}"
+        )
     if route_expert_ids is None:
         raise ValueError("W4A16 top-k sum requires route_expert_ids")
     route_ids_dtype = route_expert_ids.dtype

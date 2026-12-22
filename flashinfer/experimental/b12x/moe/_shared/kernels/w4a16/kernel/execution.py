@@ -362,15 +362,24 @@ def _run_trellis256_dense_current_device(
     if not callable(hadamard_128):
         raise TypeError("prepared Trellis transform must be callable")
 
+    gemm_out_dtype = (
+        torch.bfloat16
+        if getattr(launch.kernel, "output_dtype", None) == "bf16"
+        else compute_dtype
+    )
+    gemm_out_cutlass_dtype = (
+        cutlass.BFloat16 if gemm_out_dtype == torch.bfloat16 else cutlass_dtype
+    )
     gemm_output = _trellis_dense_buffer(
         "gemm_output",
         gemm_output,
         shape=(m, size_n),
-        dtype=compute_dtype,
+        dtype=gemm_out_dtype,
         device=x.device,
     )
-    if x.dtype == torch.float16:
-        x_f16 = x
+    direct_bf16 = bool(getattr(hadamard_128, "_b12x_supports_bf16_io", False))
+    if x.dtype == torch.float16 or direct_bf16:
+        x_rot_in = x
     else:
         input_f16 = _trellis_dense_buffer(
             "input_f16",
@@ -380,7 +389,7 @@ def _run_trellis256_dense_current_device(
             device=x.device,
         )
         input_f16.copy_(x)
-        x_f16 = input_f16
+        x_rot_in = input_f16
     rotated_f16 = _trellis_dense_buffer(
         "rotated_f16",
         rotated_f16,
@@ -388,7 +397,7 @@ def _run_trellis256_dense_current_device(
         dtype=torch.float16,
         device=x.device,
     )
-    hadamard_128(x_f16, rotated_f16, prepared_dense.suh, None, 1.0)
+    hadamard_128(x_rot_in, rotated_f16, prepared_dense.suh, None, 1.0)
     if compute_dtype == torch.float16:
         rotated_compute = rotated_f16
     else:
@@ -468,7 +477,7 @@ def _run_trellis256_dense_current_device(
         ),
         trellis_payload,
         make_ptr(
-            cutlass_dtype,
+            gemm_out_cutlass_dtype,
             gemm_output.data_ptr(),
             cute.AddressSpace.gmem,
             assumed_align=16,
@@ -488,7 +497,7 @@ def _run_trellis256_dense_current_device(
         stream,
     )
 
-    if compute_dtype == torch.float16:
+    if gemm_out_dtype == torch.float16 or direct_bf16:
         gemm_f16 = gemm_output
     else:
         gemm_output_f16 = _trellis_dense_buffer(
@@ -500,7 +509,7 @@ def _run_trellis256_dense_current_device(
         )
         gemm_output_f16.copy_(gemm_output)
         gemm_f16 = gemm_output_f16
-    if output.dtype == torch.float16:
+    if output.dtype == torch.float16 or direct_bf16:
         hadamard_128(gemm_f16, output, None, prepared_dense.svh, 1.0)
     else:
         output_f16 = _trellis_dense_buffer(
@@ -1585,11 +1594,22 @@ def run_w4a16_moe(
         fc2_out = output.view(-1)
     elif alias_fc2_on_rotation_a:
         # Phase 1 (FC1) finishes before the post-FC1 grid barrier, so
-        # rotation_a_gate is dead before Phase 3 (FC2) writes fp16 route outputs.
+        # rotation_a_gate is dead before Phase 3 (FC2) writes route outputs.
         assert rotation_a_gate_flat is not None
         fc2_out = rotation_a_gate_flat[:required_fc2_elements]
     else:
         fc2_out = intermediate_cache13_flat[:required_fc2_elements]
+    fc2_output_dtype = getattr(fused, "fc2_output_dtype", None) or (
+        "bf16" if (full_rotation and not is_gated) else element_dtype
+    )
+    if (
+        not use_prefill_fused_sum
+        and not use_tc_decode
+        and not use_split_fused_sum
+        and fc2_output_dtype == "bf16"
+        and fc2_out.dtype == torch.float16
+    ):
+        fc2_out = fc2_out.view(torch.bfloat16)
     fc1_scratch = _get_c_tmp(
         packed_gemm_scratch_elements(
             size_n=fc1_cols,
@@ -2026,7 +2046,7 @@ def run_w4a16_moe(
             m,
             topk,
             hidden_size,
-            element_dtype,
+            fc2_output_dtype,
             int(stream),
             full_rotation=full_rotation,
             intermediate_hadamard=intermediate_hadamard,

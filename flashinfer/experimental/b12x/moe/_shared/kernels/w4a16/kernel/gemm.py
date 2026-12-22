@@ -230,9 +230,22 @@ class W4A16GemmKernel:
         csf_inline_scales: bool = False,
         pdl_producer: bool = False,
         pdl_consumer: bool = False,
+        output_dtype: str | None = None,
     ):
         if element_dtype not in {"bf16", "fp16"}:
             raise ValueError(f"unsupported element_dtype {element_dtype!r}")
+        resolved_output_dtype = (
+            element_dtype if output_dtype is None else str(output_dtype).lower()
+        )
+        if resolved_output_dtype not in {"bf16", "fp16"}:
+            raise ValueError(f"unsupported output_dtype {output_dtype!r}")
+        if resolved_output_dtype != element_dtype and (
+            bool(mul_topk_weights) or epilogue_activation is not None or bool(fused_topk_sum)
+        ):
+            raise ValueError(
+                "output_dtype differing from element_dtype requires plain unweighted "
+                "epilogue without fused_topk_sum"
+            )
         if weight_layout not in _WEIGHT_LAYOUTS:
             raise ValueError(f"unsupported W4A16 weight_layout {weight_layout!r}")
         if weight_layout == "trellis_t256":
@@ -458,6 +471,8 @@ class W4A16GemmKernel:
         self.moe_block_size = int(moe_block_size)
         self.element_dtype = element_dtype
         self.is_fp16 = element_dtype == "fp16"
+        self.output_dtype = resolved_output_dtype
+        self.output_is_fp16 = resolved_output_dtype == "fp16"
         self.epilogue_relu2 = epilogue_activation == "relu2"
         self.weight_layout = weight_layout
         self.trellis_bits = trellis_bits
@@ -940,6 +955,10 @@ class W4A16GemmKernel:
             ),
             self.small_m_splitk,
             self.skip_empty_m_blocks,
+        ) + (
+            (("output_dtype", self.output_dtype),)
+            if self.output_dtype != self.element_dtype
+            else ()
         ) + (("prefill_whole_tiles",) if self.prefill_whole_tiles else ())
 
     @cute.jit
@@ -1018,7 +1037,7 @@ class W4A16GemmKernel:
 
     @cute.jit
     def _pack_f32x2_to_elem2(self, x0: cutlass.Float32, x1: cutlass.Float32) -> Uint32:
-        if cutlass.const_expr(self.is_fp16):
+        if cutlass.const_expr(self.output_is_fp16):
             return pack_f32x2_to_f16x2(x0, x1)
         return pack_f32x2_to_bfloat2(x0, x1)
 
@@ -1039,7 +1058,7 @@ class W4A16GemmKernel:
 
     @cute.jit
     def _st_shared_elem_from_f32(self, addr: Int32, val: cutlass.Float32):
-        if cutlass.const_expr(self.is_fp16):
+        if cutlass.const_expr(self.output_is_fp16):
             st_shared_f16_from_f32(addr, val)
         else:
             st_shared_bf16_from_f32(addr, val)

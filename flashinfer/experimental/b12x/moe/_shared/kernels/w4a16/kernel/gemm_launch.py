@@ -65,6 +65,7 @@ def compile_w4a16_gemm(
     trellis_pair_kind: str | None = None,
     trellis_rate_axis: str | None = None,
     dense_route_fast_path: bool = False,
+    output_dtype: str | None = None,
 ) -> W4A16GemmCompileResult:
     if weight_layout == "trellis_t256":
         trellis_bits = normalize_trellis_bits(trellis_bits)
@@ -90,6 +91,7 @@ def compile_w4a16_gemm(
         moe_block_size=moe_block_size,
         max_m_blocks=max_m_blocks,
         element_dtype=element_dtype,
+        output_dtype=output_dtype,
         weight_layout=weight_layout,
         scale_format=scale_format,
         w13_layout=w13_layout,
@@ -130,7 +132,12 @@ def compile_w4a16_gemm(
         (b_fake_elements,),
         assumed_align=16,
     )
-    c_fake = make_ptr(cutlass_dtype, 16, cute.AddressSpace.gmem, assumed_align=16)
+    c_fake = make_ptr(
+        _cutlass_element_dtype(kernel.output_dtype),
+        16,
+        cute.AddressSpace.gmem,
+        assumed_align=16,
+    )
     scales_fake = cute.runtime.make_fake_compact_tensor(
         cutlass.Int32,
         (
@@ -212,7 +219,7 @@ def compile_w4a16_gemm(
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
             "moe.w4a16.gemm",
-            5,
+            6,
             compile_key,
         ),
     )
@@ -234,6 +241,7 @@ def compile_w4a16_gemm(
         size_n=int(size_n),
         size_k=int(size_k),
         num_experts=int(num_experts),
+        output_dtype=kernel.output_dtype,
     )
     attach_programs(result, compiled)
     _CACHE[cache_key] = result
@@ -321,6 +329,7 @@ def _compile_w4a16_gemm_launch(
         moe_block_size=moe_block_size,
         max_m_blocks=max_m_blocks,
         element_dtype=element_dtype,
+        output_dtype=output_dtype,
         weight_layout=weight_layout,
         scale_format=scale_format,
         w13_layout=w13_layout,

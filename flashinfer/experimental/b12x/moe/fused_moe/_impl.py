@@ -12522,7 +12522,11 @@ def _plan_full_rotation_w4a16_launches(
                     m=capacity_tokens,
                     topk=core_plan.num_topk,
                     hidden_size=core_plan.k,
-                    element_dtype="fp16",
+                    element_dtype=(
+                        "bf16"
+                        if not is_gated_moe_activation(core_plan.activation)
+                        else "fp16"
+                    ),
                     full_rotation=True,
                     intermediate_hadamard=core_plan.intermediate_hadamard,
                     num_experts=core_plan.weight_E,
@@ -12846,7 +12850,9 @@ def _bind_projection_mixed_trellis_from_views(
         activated=tensors["intermediate_cache2"].view(
             core_plan.routed_rows, core_plan.n
         ),
-        fc2=tensors["rotation_a_gate"],
+        fc2=tensors["rotation_a_gate"].view(
+            torch.bfloat16 if not is_gated else torch.float16
+        ),
         output=output_tensor,
         packed_route_indices=tensors["packed_route_indices"],
         block_expert_ids=tensors["block_expert_ids"],
@@ -13742,7 +13748,11 @@ def _prewarm_w4a16_planned_launches(
                                 m=token_count,
                                 topk=workspace.num_topk,
                                 hidden_size=workspace.k,
-                                element_dtype=element_dtype,
+                                element_dtype=(
+                                    "bf16"
+                                    if not is_gated_moe_activation(workspace.activation)
+                                    else "fp16"
+                                ),
                                 full_rotation=True,
                                 intermediate_hadamard=workspace.intermediate_hadamard,
                                 num_experts=workspace.weight_E,
@@ -13950,7 +13960,11 @@ def _prewarm_w4a16_planned_launches(
                             m=direct_m,
                             topk=workspace.num_topk,
                             hidden_size=workspace.k,
-                            element_dtype=element_dtype,
+                            element_dtype=(
+                                "bf16"
+                                if not is_gated_moe_activation(workspace.activation)
+                                else "fp16"
+                            ),
                             full_rotation=True,
                             intermediate_hadamard=workspace.intermediate_hadamard,
                             num_experts=workspace.weight_E,

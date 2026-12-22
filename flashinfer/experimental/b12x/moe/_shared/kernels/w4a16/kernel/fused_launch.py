@@ -710,7 +710,9 @@ def compile_w4a16_fused_moe(
         assumed_align=16,
     )
     fc2_fake = cute.runtime.make_fake_compact_tensor(
-        cutlass.Float32 if kernel.prefill_fused_sum_fp32 else cutlass_dtype,
+        cutlass.Float32
+        if kernel.prefill_fused_sum_fp32
+        else _cutlass_element_dtype(kernel.fc2_output_dtype),
         (
             (compile_size_m if kernel.prefill_fused_sum_fp32 else compile_routed_rows)
             * hidden_size,
@@ -835,7 +837,7 @@ def compile_w4a16_fused_moe(
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
             "moe.w4a16.fused_moe",
-            10,
+            12,
             compile_key,
         ),
         dsl_compile_options=OptLevel(2),
@@ -896,6 +898,7 @@ def compile_w4a16_fused_moe(
         barrier_workspace_words=int(kernel.barrier_sense_off) + 1,
         fc1_pipeline_stages=kernel.fc1.stages,
         fc2_pipeline_stages=kernel.fc2.stages,
+        fc2_output_dtype=kernel.fc2_output_dtype,
     )
     attach_programs(
         result, compiled, *(launch.compiled for launch in small_m_direct_launches)
@@ -1493,6 +1496,13 @@ def _w4a16_fused_moe_launch_flat(
             f"launcher: required>={required_ws} int32 words on {a_input.device}, "
             f"got {int(workspace.numel())} {workspace.dtype} on {workspace.device}"
         )
+    if (
+        not prefill_fused_sum_fp32
+        and not tc_decode_fused_sum
+        and getattr(fused, "fc2_output_dtype", element_dtype) == "bf16"
+        and fc2_out.dtype == torch.float16
+    ):
+        fc2_out = fc2_out.view(torch.bfloat16)
     fused.compiled(
         make_ptr(
             _cutlass_element_dtype(element_dtype),

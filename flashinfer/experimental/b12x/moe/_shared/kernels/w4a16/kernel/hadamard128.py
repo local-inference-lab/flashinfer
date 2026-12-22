@@ -21,11 +21,36 @@ from b12x._lib.program_cache import register_program_cache
 from b12x._lib.runtime_control import raise_if_kernel_resolution_frozen
 from b12x._lib.utils.device import current_cuda_stream
 from b12x._lib.utils.pointers import make_ptr
-from b12x.comm.pcie._cute_intrinsics import pack_f32x2_to_f16x2, unpack_f16x2
+from b12x.comm.pcie._cute_intrinsics import (
+    pack_f32x2_to_bf16x2,
+    pack_f32x2_to_f16x2,
+    unpack_bf16x2,
+    unpack_f16x2,
+)
 
 _WARPS_PER_CTA = 4
 _THREADS_PER_CTA = _WARPS_PER_CTA * 32
 _HAD128_RSQRT = 0.08838834764831845
+_HAD128_DTYPES = ("fp16", "bf16")
+
+
+def _normalize_had128_dtype(dtype_name: str) -> str:
+    resolved = str(dtype_name).lower()
+    if resolved not in _HAD128_DTYPES:
+        raise ValueError(f"had128 dtype must be one of {_HAD128_DTYPES}, got {dtype_name!r}")
+    return resolved
+
+
+def _torch_had128_dtype_name(dtype: torch.dtype) -> str:
+    if dtype == torch.float16:
+        return "fp16"
+    if dtype == torch.bfloat16:
+        return "bf16"
+    raise TypeError(f"had_r_128 expects fp16 or bf16 tensors, got {dtype}")
+
+
+def _cutlass_had128_dtype(dtype_name: str):
+    return cutlass.BFloat16 if dtype_name == "bf16" else cutlass.Float16
 
 
 @dataclass(frozen=True)
@@ -33,14 +58,27 @@ class W4A16Hadamard128CompileResult:
     compiled: object
     has_pre_scale: bool
     has_post_scale: bool
+    input_dtype: str = "fp16"
+    output_dtype: str = "fp16"
 
 
 class W4A16Hadamard128Kernel:
-    """Apply block-128 normalized FWHT to FP16 rows with optional FP16 pre/post scales."""
+    """Apply block-128 normalized FWHT to FP16/BF16 rows with optional FP16 pre/post scales."""
 
-    def __init__(self, *, has_pre_scale: bool, has_post_scale: bool):
+    def __init__(
+        self,
+        *,
+        has_pre_scale: bool,
+        has_post_scale: bool,
+        input_dtype: str = "fp16",
+        output_dtype: str = "fp16",
+    ):
         self.has_pre_scale = bool(has_pre_scale)
         self.has_post_scale = bool(has_post_scale)
+        self.input_dtype = _normalize_had128_dtype(input_dtype)
+        self.output_dtype = _normalize_had128_dtype(output_dtype)
+        self.input_is_bf16 = self.input_dtype == "bf16"
+        self.output_is_bf16 = self.output_dtype == "bf16"
 
     @cute.jit
     def __call__(
@@ -97,8 +135,12 @@ class W4A16Hadamard128Kernel:
             x_base = Int64(x_ptr.toint())
             out_base = Int64(out_ptr.toint())
             xw0, xw1 = ld_global_v2_u32(x_base + elem_byte_off)
-            v0, v1 = unpack_f16x2(xw0)
-            v2, v3 = unpack_f16x2(xw1)
+            if cutlass.const_expr(self.input_is_bf16):
+                v0, v1 = unpack_bf16x2(xw0)
+                v2, v3 = unpack_bf16x2(xw1)
+            else:
+                v0, v1 = unpack_f16x2(xw0)
+                v2, v3 = unpack_f16x2(xw1)
 
             if cutlass.const_expr(self.has_pre_scale):
                 pw0, pw1 = ld_global_nc_v2_u32(Int64(pre_ptr.toint()) + Int64(col_bytes))
@@ -149,8 +191,12 @@ class W4A16Hadamard128Kernel:
                 o2 = o2 * sp2
                 o3 = o3 * sp3
 
-            ow0 = pack_f32x2_to_f16x2(o0, o1)
-            ow1 = pack_f32x2_to_f16x2(o2, o3)
+            if cutlass.const_expr(self.output_is_bf16):
+                ow0 = pack_f32x2_to_bf16x2(o0, o1)
+                ow1 = pack_f32x2_to_bf16x2(o2, o3)
+            else:
+                ow0 = pack_f32x2_to_f16x2(o0, o1)
+                ow1 = pack_f32x2_to_f16x2(o2, o3)
             st_global_v2_u32(out_base + elem_byte_off, ow0, ow1)
 
 
@@ -159,42 +205,64 @@ register_program_cache(_HAD128_CACHE)
 
 
 def compile_w4a16_hadamard128(
-    *, has_pre_scale: bool, has_post_scale: bool
+    *,
+    has_pre_scale: bool,
+    has_post_scale: bool,
+    input_dtype: str = "fp16",
+    output_dtype: str = "fp16",
 ) -> W4A16Hadamard128CompileResult:
     """Compile and cache one in-tree block-128 Hadamard specialization."""
     has_pre = bool(has_pre_scale)
     has_post = bool(has_post_scale)
-    device = int(torch.cuda.current_device())
-    cache_key = ("w4a16_hadamard128", device, has_pre, has_post)
+    in_dtype = _normalize_had128_dtype(input_dtype)
+    out_dtype = _normalize_had128_dtype(output_dtype)
+    device = int(torch.cuda.current_device()) if torch.cuda.is_available() else None
+    compile_key = ("w4a16_hadamard128", has_pre, has_post, in_dtype, out_dtype)
+    cache_key = (device, compile_key)
     cached = _HAD128_CACHE.get(cache_key)
     if cached is not None:
-        return attach_programs(cached, cached)
+        return attach_programs(cached, cached.compiled)
 
-    kernel = W4A16Hadamard128Kernel(has_pre_scale=has_pre, has_post_scale=has_post)
+    kernel = W4A16Hadamard128Kernel(
+        has_pre_scale=has_pre,
+        has_post_scale=has_post,
+        input_dtype=in_dtype,
+        output_dtype=out_dtype,
+    )
     raise_if_kernel_resolution_frozen(
         "cute.compile", target=kernel, cache_key=cache_key
     )
-    fake_ptr = make_ptr(cutlass.Float16, 16, cute.AddressSpace.gmem, assumed_align=16)
+    x_fake_ptr = make_ptr(
+        _cutlass_had128_dtype(in_dtype), 16, cute.AddressSpace.gmem, assumed_align=16
+    )
+    out_fake_ptr = make_ptr(
+        _cutlass_had128_dtype(out_dtype), 16, cute.AddressSpace.gmem, assumed_align=16
+    )
+    scale_fake_ptr = make_ptr(
+        cutlass.Float16, 16, cute.AddressSpace.gmem, assumed_align=16
+    )
     compiled = b12x_compile(
         kernel,
-        fake_ptr,
-        fake_ptr,
-        fake_ptr,
-        fake_ptr,
+        x_fake_ptr,
+        out_fake_ptr,
+        scale_fake_ptr,
+        scale_fake_ptr,
         Int32(1),
         Int32(1),
         cutlass.Float32(1.0),
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
             "moe.w4a16.hadamard128",
-            1,
-            cache_key,
+            3,
+            compile_key,
         ),
     )
     result = W4A16Hadamard128CompileResult(
         compiled=compiled,
         has_pre_scale=has_pre,
         has_post_scale=has_post,
+        input_dtype=in_dtype,
+        output_dtype=out_dtype,
     )
     attach_programs(result, compiled)
     _HAD128_CACHE[cache_key] = result
@@ -219,10 +287,8 @@ def make_in_tree_hadamard_128(
             raise ValueError(
                 f"had_r_128 expects matching rank-2 tensors, got {tuple(x.shape)} and {tuple(out.shape)}"
             )
-        if x.dtype != torch.float16 or out.dtype != torch.float16:
-            raise TypeError(
-                f"had_r_128 expects fp16 tensors, got {x.dtype} and {out.dtype}"
-            )
+        in_dtype = _torch_had128_dtype_name(x.dtype)
+        out_dtype = _torch_had128_dtype_name(out.dtype)
         if not x.is_cuda or not out.is_cuda or not x.is_contiguous() or not out.is_contiguous():
             raise ValueError("had_r_128 expects contiguous CUDA tensors")
         rows, cols = int(x.shape[0]), int(x.shape[1])
@@ -249,21 +315,46 @@ def make_in_tree_hadamard_128(
                     f"had_r_128 {label} must be contiguous 8-byte-aligned fp16[{cols}] on {x.device}"
                 )
 
-        if has_pre and not has_post and pre_launcher is not None:
+        if (
+            has_pre
+            and not has_post
+            and pre_launcher is not None
+            and pre_launcher.input_dtype == in_dtype
+            and pre_launcher.output_dtype == out_dtype
+        ):
             launcher = pre_launcher
-        elif has_post and not has_pre and post_launcher is not None:
+        elif (
+            has_post
+            and not has_pre
+            and post_launcher is not None
+            and post_launcher.input_dtype == in_dtype
+            and post_launcher.output_dtype == out_dtype
+        ):
             launcher = post_launcher
         else:
             launcher = compile_w4a16_hadamard128(
-                has_pre_scale=has_pre, has_post_scale=has_post
+                has_pre_scale=has_pre,
+                has_post_scale=has_post,
+                input_dtype=in_dtype,
+                output_dtype=out_dtype,
             )
 
         dummy_addr = x.data_ptr()
         pre_addr = dummy_addr if pre_scale is None else pre_scale.data_ptr()
         post_addr = dummy_addr if post_scale is None else post_scale.data_ptr()
         launcher.compiled(
-            make_ptr(cutlass.Float16, x.data_ptr(), cute.AddressSpace.gmem, assumed_align=8),
-            make_ptr(cutlass.Float16, out.data_ptr(), cute.AddressSpace.gmem, assumed_align=8),
+            make_ptr(
+                _cutlass_had128_dtype(in_dtype),
+                x.data_ptr(),
+                cute.AddressSpace.gmem,
+                assumed_align=8,
+            ),
+            make_ptr(
+                _cutlass_had128_dtype(out_dtype),
+                out.data_ptr(),
+                cute.AddressSpace.gmem,
+                assumed_align=8,
+            ),
             make_ptr(cutlass.Float16, pre_addr, cute.AddressSpace.gmem, assumed_align=8),
             make_ptr(cutlass.Float16, post_addr, cute.AddressSpace.gmem, assumed_align=8),
             Int32(rows),
@@ -272,4 +363,5 @@ def make_in_tree_hadamard_128(
             current_cuda_stream(),
         )
 
+    had_r_128._b12x_supports_bf16_io = True
     return had_r_128
