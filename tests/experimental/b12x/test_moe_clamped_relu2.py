@@ -434,11 +434,20 @@ def test_plan_weights_clamped_relu2_fails_closed_on_unsupported_backends():
                 geometry=geom,
             )
 
+    accepted_csf = fm.plan_weights(
+        source=fm.PackedSource(format=fm.PackedSourceFormat.MXFP4_E8M0_K32),
+        activation=a8_act,
+        geometry=geom,
+        constraints=fm.WeightPlanConstraints(scale_compression="csf"),
+    )
+    assert accepted_csf.scale_compression == "csf"
+
+    unaligned_geom = fm.MoEGeometry(num_experts=16, hidden_size=768, intermediate_size=1088)
     with pytest.raises(ValueError, match="CSF scale compression"):
         fm.plan_weights(
             source=fm.PackedSource(format=fm.PackedSourceFormat.MXFP4_E8M0_K32),
             activation=a8_act,
-            geometry=geom,
+            geometry=unaligned_geom,
             constraints=fm.WeightPlanConstraints(scale_compression="csf"),
         )
 

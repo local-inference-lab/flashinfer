@@ -284,7 +284,11 @@ def prepare_csf_block_weights(
             _swap_w13_fp4_halves_inplace(prepared._impl.w1_fp4, n=n)
             decoder.decode_all(*outputs)
         w13_normalized = True
-    allow_inline = bool(nvfp4 or is_gated_moe_activation(plan.activation.nonlinearity))
+    allow_inline = bool(
+        nvfp4
+        or mode is ActivationMode.A16
+        or is_gated_moe_activation(plan.activation.nonlinearity)
+    )
     impl_plan = replace(prepared._impl.plan, csf_inline_scales=allow_inline)
     return replace(
         prepared,
