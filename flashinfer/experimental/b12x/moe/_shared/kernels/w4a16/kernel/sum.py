@@ -161,6 +161,7 @@ class W4A16TopKSumKernel:
         apply_topk_weights: bool = False,
         vec8_tiles_h: int | None = None,
         discard_input: bool = False,
+        raw_routes: bool = False,
     ):
         if element_dtype not in {"bf16", "fp16"}:
             raise ValueError(f"unsupported element_dtype {element_dtype!r}")
@@ -168,9 +169,14 @@ class W4A16TopKSumKernel:
             raise ValueError("topk and hidden_size must be positive")
         if apply_topk_weights and full_rotation:
             raise ValueError("full-rotation top-k sum already applies router weights")
+        if raw_routes and (not full_rotation or intermediate_hadamard):
+            raise ValueError(
+                "raw_routes top-k sum requires full_rotation=True and intermediate_hadamard=False"
+            )
         # Plain path: multiply each route by its FP32 router weight (FC2 then
         # stores unweighted outputs; see _FP32_TOPK_WEIGHTS).
         self.apply_topk_weights = bool(apply_topk_weights)
+        self.raw_routes = bool(raw_routes)
         self.topk = int(topk)
         self.hidden_size = int(hidden_size)
         self.element_dtype = element_dtype
@@ -351,9 +357,14 @@ class W4A16TopKSumKernel:
                 (active_m * Int32(self.topk * self.hidden_size),), stride=(1,)
             ),
         )
+        output_elems = (
+            active_m * Int32(self.topk * self.hidden_size)
+            if cutlass.const_expr(self.raw_routes)
+            else active_m * Int32(self.hidden_size)
+        )
         output_flat = cute.make_tensor(
             output_ptr,
-            layout=cute.make_layout((active_m * Int32(self.hidden_size),), stride=(1,)),
+            layout=cute.make_layout((output_elems,), stride=(1,)),
         )
         topk_weights_flat = cute.make_tensor(
             topk_weights_ptr,
@@ -378,7 +389,10 @@ class W4A16TopKSumKernel:
         )
         if cutlass.const_expr(self.full_rotation and not self.intermediate_hadamard):
             total = active_m * Int32(self.hidden_size // 128)
-            if active_m >= Int32(_TOPK_SUM_PREFILL_MIN_M):
+            if (
+                not cutlass.const_expr(self.raw_routes)
+                and active_m >= Int32(_TOPK_SUM_PREFILL_MIN_M)
+            ):
                 self.kernel_full_rotation_warp_per_slab(
                     fc2_flat,
                     output_flat,
@@ -770,100 +784,159 @@ class W4A16TopKSumKernel:
                 token = unit // nblk
                 blk = unit - token * nblk
                 col0 = blk * Int32(128) + lane * Int32(4)
-                route_values_ptr = cute.arch.alloc_smem(
-                    cutlass.Float32, self.topk * 128
-                )
-                route_values = cute.make_tensor(
-                    route_values_ptr, cute.make_layout(self.topk * 128)
-                )
-                route_weights_ptr = cute.arch.alloc_smem(cutlass.Float32, self.topk)
-                route_weights = cute.make_tensor(
-                    route_weights_ptr, cute.make_layout(self.topk)
-                )
                 fc2_l2_policy = create_l2_evict_first_policy()
                 h_i64 = Int64(self.hidden_size)
-                for route_group in cutlass.range_constexpr(
-                    (self.topk + self.route_warps - 1) // self.route_warps
-                ):
-                    route = warp + Int32(route_group * self.route_warps)
-                    valid_route = Int32(0)
-                    expert = Int32(-1)
-                    row = token * Int32(self.topk) + route
-                    if route < Int32(self.topk):
-                        raw_expert = route_expert_ids_flat[row]
-                        if cutlass.const_expr(self.use_expert_map):
+                if cutlass.const_expr(self.raw_routes):
+                    for route_group in cutlass.range_constexpr(
+                        (self.topk + self.route_warps - 1) // self.route_warps
+                    ):
+                        route = warp + Int32(route_group * self.route_warps)
+                        if route < Int32(self.topk):
+                            valid_route = Int32(0)
                             expert = Int32(-1)
-                            mapped_src = local_expert_id(raw_expert, route_num_experts)
-                            if mapped_src >= Int32(0):
-                                expert = local_expert_id(
-                                    expert_map_flat[mapped_src], weight_num_experts
+                            row = token * Int32(self.topk) + route
+                            raw_expert = route_expert_ids_flat[row]
+                            if cutlass.const_expr(self.use_expert_map):
+                                mapped_src = local_expert_id(
+                                    raw_expert, route_num_experts
                                 )
-                        else:
-                            expert = local_expert_id(raw_expert, weight_num_experts)
-                        if expert >= Int32(0):
-                            valid_route = Int32(1)
-
-                    hs0 = cutlass.Float32(0.0)
-                    hs1 = cutlass.Float32(0.0)
-                    hs2 = cutlass.Float32(0.0)
-                    hs3 = cutlass.Float32(0.0)
-                    if valid_route != Int32(0):
-                        base = Int64(row) * h_i64 + Int64(col0)
-                        vw0, vw1 = ld_global_l2_hint_v2_u32(
-                            fc2_base_addr + base * Int64(2), fc2_l2_policy
-                        )
-                        v0, v1 = unpack_f16x2(vw0)
-                        v2, v3 = unpack_f16x2(vw1)
-                        if cutlass.const_expr(self.broadcast_svh):
-                            sbase = Int64(col0)
-                        else:
-                            sbase = Int64(expert) * h_i64 + Int64(col0)
-                        sw0, sw1 = ld_global_nc_v2_u32(
-                            svh_base_addr + sbase * Int64(2)
-                        )
-                        s0, s1 = unpack_f16x2(sw0)
-                        s2, s3 = unpack_f16x2(sw1)
-                        h0, h1, h2, h3 = self._had128_quad(v0, v1, v2, v3, lane)
-                        hs0 = h0 * s0
-                        hs1 = h1 * s1
-                        hs2 = h2 * s2
-                        hs3 = h3 * s3
-                    value_base = route * Int32(128) + lane * Int32(4)
-                    if route < Int32(self.topk):
-                        route_values[value_base + Int32(0)] = hs0
-                        route_values[value_base + Int32(1)] = hs1
-                        route_values[value_base + Int32(2)] = hs2
-                        route_values[value_base + Int32(3)] = hs3
-                        if lane == Int32(0):
-                            weight = cutlass.Float32(0.0)
+                                if mapped_src >= Int32(0):
+                                    expert = local_expert_id(
+                                        expert_map_flat[mapped_src], weight_num_experts
+                                    )
+                            else:
+                                expert = local_expert_id(raw_expert, weight_num_experts)
+                            if expert >= Int32(0):
+                                valid_route = Int32(1)
+                            hs0 = cutlass.Float32(0.0)
+                            hs1 = cutlass.Float32(0.0)
+                            hs2 = cutlass.Float32(0.0)
+                            hs3 = cutlass.Float32(0.0)
                             if valid_route != Int32(0):
-                                weight = topk_weights_flat[row].to(cutlass.Float32)
-                            route_weights[route] = weight
-                cute.arch.sync_threads()
-
-                if warp == Int32(0):
-                    acc0 = cutlass.Float32(0.0)
-                    acc1 = cutlass.Float32(0.0)
-                    acc2 = cutlass.Float32(0.0)
-                    acc3 = cutlass.Float32(0.0)
-                    for route in cutlass.range_constexpr(self.topk):
-                        value_base = Int32(route * 128) + lane * Int32(4)
-                        weight = route_weights[Int32(route)]
-                        acc0 += route_values[value_base + Int32(0)] * weight
-                        acc1 += route_values[value_base + Int32(1)] * weight
-                        acc2 += route_values[value_base + Int32(2)] * weight
-                        acc3 += route_values[value_base + Int32(3)] * weight
-                    out_base = Int64(token) * Int64(self.hidden_size) + Int64(col0)
-                    self._store_quad_output(
-                        output_flat,
-                        out_base_addr,
-                        out_aligned8,
-                        out_base,
-                        acc0,
-                        acc1,
-                        acc2,
-                        acc3,
+                                base = Int64(row) * h_i64 + Int64(col0)
+                                vw0, vw1 = ld_global_l2_hint_v2_u32(
+                                    fc2_base_addr + base * Int64(2), fc2_l2_policy
+                                )
+                                v0, v1 = unpack_f16x2(vw0)
+                                v2, v3 = unpack_f16x2(vw1)
+                                if cutlass.const_expr(self.broadcast_svh):
+                                    sbase = Int64(col0)
+                                else:
+                                    sbase = Int64(expert) * h_i64 + Int64(col0)
+                                sw0, sw1 = ld_global_nc_v2_u32(
+                                    svh_base_addr + sbase * Int64(2)
+                                )
+                                s0, s1 = unpack_f16x2(sw0)
+                                s2, s3 = unpack_f16x2(sw1)
+                                h0, h1, h2, h3 = self._had128_quad(v0, v1, v2, v3, lane)
+                                hs0 = h0 * s0
+                                hs1 = h1 * s1
+                                hs2 = h2 * s2
+                                hs3 = h3 * s3
+                            out_base = Int64(row) * h_i64 + Int64(col0)
+                            self._store_quad_output(
+                                output_flat,
+                                out_base_addr,
+                                out_aligned8,
+                                out_base,
+                                hs0,
+                                hs1,
+                                hs2,
+                                hs3,
+                            )
+                else:
+                    route_values_ptr = cute.arch.alloc_smem(
+                        cutlass.Float32, self.topk * 128
                     )
+                    route_values = cute.make_tensor(
+                        route_values_ptr, cute.make_layout(self.topk * 128)
+                    )
+                    route_weights_ptr = cute.arch.alloc_smem(cutlass.Float32, self.topk)
+                    route_weights = cute.make_tensor(
+                        route_weights_ptr, cute.make_layout(self.topk)
+                    )
+                    for route_group in cutlass.range_constexpr(
+                        (self.topk + self.route_warps - 1) // self.route_warps
+                    ):
+                        route = warp + Int32(route_group * self.route_warps)
+                        valid_route = Int32(0)
+                        expert = Int32(-1)
+                        row = token * Int32(self.topk) + route
+                        if route < Int32(self.topk):
+                            raw_expert = route_expert_ids_flat[row]
+                            if cutlass.const_expr(self.use_expert_map):
+                                expert = Int32(-1)
+                                mapped_src = local_expert_id(raw_expert, route_num_experts)
+                                if mapped_src >= Int32(0):
+                                    expert = local_expert_id(
+                                        expert_map_flat[mapped_src], weight_num_experts
+                                    )
+                            else:
+                                expert = local_expert_id(raw_expert, weight_num_experts)
+                            if expert >= Int32(0):
+                                valid_route = Int32(1)
+
+                        hs0 = cutlass.Float32(0.0)
+                        hs1 = cutlass.Float32(0.0)
+                        hs2 = cutlass.Float32(0.0)
+                        hs3 = cutlass.Float32(0.0)
+                        if valid_route != Int32(0):
+                            base = Int64(row) * h_i64 + Int64(col0)
+                            vw0, vw1 = ld_global_l2_hint_v2_u32(
+                                fc2_base_addr + base * Int64(2), fc2_l2_policy
+                            )
+                            v0, v1 = unpack_f16x2(vw0)
+                            v2, v3 = unpack_f16x2(vw1)
+                            if cutlass.const_expr(self.broadcast_svh):
+                                sbase = Int64(col0)
+                            else:
+                                sbase = Int64(expert) * h_i64 + Int64(col0)
+                            sw0, sw1 = ld_global_nc_v2_u32(
+                                svh_base_addr + sbase * Int64(2)
+                            )
+                            s0, s1 = unpack_f16x2(sw0)
+                            s2, s3 = unpack_f16x2(sw1)
+                            h0, h1, h2, h3 = self._had128_quad(v0, v1, v2, v3, lane)
+                            hs0 = h0 * s0
+                            hs1 = h1 * s1
+                            hs2 = h2 * s2
+                            hs3 = h3 * s3
+                        value_base = route * Int32(128) + lane * Int32(4)
+                        if route < Int32(self.topk):
+                            route_values[value_base + Int32(0)] = hs0
+                            route_values[value_base + Int32(1)] = hs1
+                            route_values[value_base + Int32(2)] = hs2
+                            route_values[value_base + Int32(3)] = hs3
+                            if lane == Int32(0):
+                                weight = cutlass.Float32(0.0)
+                                if valid_route != Int32(0):
+                                    weight = topk_weights_flat[row].to(cutlass.Float32)
+                                route_weights[route] = weight
+                    cute.arch.sync_threads()
+
+                    if warp == Int32(0):
+                        acc0 = cutlass.Float32(0.0)
+                        acc1 = cutlass.Float32(0.0)
+                        acc2 = cutlass.Float32(0.0)
+                        acc3 = cutlass.Float32(0.0)
+                        for route in cutlass.range_constexpr(self.topk):
+                            value_base = Int32(route * 128) + lane * Int32(4)
+                            weight = route_weights[Int32(route)]
+                            acc0 += route_values[value_base + Int32(0)] * weight
+                            acc1 += route_values[value_base + Int32(1)] * weight
+                            acc2 += route_values[value_base + Int32(2)] * weight
+                            acc3 += route_values[value_base + Int32(3)] * weight
+                        out_base = Int64(token) * Int64(self.hidden_size) + Int64(col0)
+                        self._store_quad_output(
+                            output_flat,
+                            out_base_addr,
+                            out_aligned8,
+                            out_base,
+                            acc0,
+                            acc1,
+                            acc2,
+                            acc3,
+                        )
             return
         if cutlass.const_expr(self.vec8_fast_path):
             # One CTA per token: compact valid local-expert routes once into shared memory

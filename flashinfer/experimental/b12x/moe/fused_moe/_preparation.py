@@ -1804,7 +1804,11 @@ def _program_carriers(
                                 emit_pdl_launch_dependents=smem_pdl_ld,
                             )
                         )
-        if caps.output_layout == "routes":
+        if (
+            caps.output_layout == "routes"
+            and not getattr(plan, "full_rotation", False)
+            and not getattr(plan, "projection_mixed_trellis", False)
+        ):
             from b12x.moe._shared.kernels.raw_route_sum import compile_raw_route_sum
 
             slices = (plan.n + plan.execution.tile_n - 1) // plan.execution.tile_n

@@ -5321,7 +5321,26 @@ def _build_tp_moe_fp4_binding_from_views(
             raise TypeError("full-rotation Trellis topk_weights must be float32")
         if topk_ids.dtype not in (torch.int32, torch.int64):
             raise TypeError("full-rotation Trellis topk_ids must be int32 or int64")
-        if output is None:
+        if plan.raw_routes:
+            if output is None:
+                raise ValueError(
+                    "full-rotation Trellis output_layout='routes' requires a caller-owned output buffer"
+                )
+            expected_routes_shape = (m, plan.num_topk, k)
+            if (
+                output.device != a.device
+                or output.ndim != 3
+                or tuple(output.shape[1:]) != (plan.num_topk, k)
+                or int(output.shape[0]) < m
+                or not output.is_contiguous()
+                or output.dtype not in {torch.float32, a.dtype}
+            ):
+                raise ValueError(
+                    f"full-rotation Trellis route output must be contiguous [>= {m}, {plan.num_topk}, {k}] "
+                    f"in FP32 or {a.dtype} on {a.device}"
+                )
+            output = output[:m]
+        elif output is None:
             output = tensors["full_rotation_output"][:m]
         elif (
             output.device != a.device
@@ -5335,18 +5354,19 @@ def _build_tp_moe_fp4_binding_from_views(
                 "full-rotation Trellis output must be a contiguous live or "
                 "capacity buffer in FP32 or the input dtype on the input device"
             )
-        if output.dtype == a.dtype:
-            desired_out_dtype = _w4a16_element_dtype(output.dtype)
-            if (
-                topk_sum_launch is None
-                or getattr(topk_sum_launch, "output_dtype", None) == desired_out_dtype
-            ):
-                output = output[:m]
+        if not plan.raw_routes:
+            if output.dtype == a.dtype:
+                desired_out_dtype = _w4a16_element_dtype(output.dtype)
+                if (
+                    topk_sum_launch is None
+                    or getattr(topk_sum_launch, "output_dtype", None) == desired_out_dtype
+                ):
+                    output = output[:m]
+                else:
+                    output_cast_target = output[:m]
+                    output = tensors["full_rotation_output"][:m]
             else:
-                output_cast_target = output[:m]
-                output = tensors["full_rotation_output"][:m]
-        else:
-            output = output[:m]
+                output = output[:m]
         # The persistent fused kernel uses this scratch for grid-barrier state.
         # Unlike the ordinary W4A16 prepared object, this arena is caller-owned
         # and may contain arbitrary bytes on its first bind. Record one zero-fill
@@ -5397,6 +5417,7 @@ def _build_tp_moe_fp4_binding_from_views(
     if plan.implementation == "w4a16":
         return TPMoEFP4Binding(
             **common_kwargs,
+            output_layout="routes" if plan.raw_routes else "token",
             routed_rows_capacity=plan.routed_rows,
             intermediate_cache13=tensors["intermediate_cache13"],
             intermediate_cache2=tensors["intermediate_cache2"],
@@ -5902,10 +5923,16 @@ def _plan_core_workspace(
                 _TensorAllocSpec("packed_route_count", (1,), torch.int32),
                 _TensorAllocSpec("expert_offsets", (route_E + 1,), torch.int32),
                 _TensorAllocSpec("expert_counts", (route_E,), torch.int32),
-                _TensorAllocSpec(
-                    "full_rotation_output",
-                    (token_capacity, int(k)),
-                    torch.float32,
+                *(
+                    ()
+                    if raw_routes
+                    else (
+                        _TensorAllocSpec(
+                            "full_rotation_output",
+                            (token_capacity, int(k)),
+                            torch.float32,
+                        ),
+                    )
                 ),
                 _TensorAllocSpec(
                     "rotation_a_gate",
@@ -5950,6 +5977,7 @@ def _plan_core_workspace(
                 device=device,
                 dtype=dtype,
                 deterministic_output=False,
+                raw_routes=raw_routes,
                 full_rotation=True,
                 projection_mixed_trellis=True,
                 trellis_bits=3,
@@ -6311,13 +6339,16 @@ def _plan_core_workspace(
             )
         if full_rotation:
             max_tokens = max(routed_capacity // max(int(num_topk), 1), 1)
-            tensor_specs.extend(
-                (
+            if not raw_routes:
+                tensor_specs.append(
                     _TensorAllocSpec(
                         "full_rotation_output",
                         (max_tokens, int(k)),
                         torch.float32,
-                    ),
+                    )
+                )
+            tensor_specs.extend(
+                (
                     _TensorAllocSpec(
                         "rotation_a_gate",
                         (routed_capacity, int(k)),
@@ -6354,6 +6385,7 @@ def _plan_core_workspace(
             device=device,
             dtype=dtype,
             deterministic_output=False,
+            raw_routes=raw_routes,
             full_rotation=full_rotation,
             trellis_bits=trellis_bits,
             trellis_tile_config=trellis_tile_config,
@@ -12476,9 +12508,12 @@ def _plan_full_rotation_w4a16_launches(
             for token_count in fused_token_counts
             for broadcast_suh in (False, True)
         )
-        sum_output_dtypes = tuple(
-            dict.fromkeys(("fp32", _w4a16_element_dtype(core_plan.dtype)))
+        sum_output_dtypes = (
+            (_w4a16_element_dtype(core_plan.dtype), "fp32")
+            if core_plan.raw_routes
+            else tuple(dict.fromkeys(("fp32", _w4a16_element_dtype(core_plan.dtype))))
         )
+        sum_output_dtypes = tuple(dict.fromkeys(sum_output_dtypes))
         topk_sum_launches = tuple(
             (
                 ids_dtype,
@@ -12496,6 +12531,7 @@ def _plan_full_rotation_w4a16_launches(
                     use_expert_map=mapped,
                     broadcast_svh=broadcast_svh,
                     output_dtype=out_dtype,
+                    raw_routes=bool(core_plan.raw_routes),
                 ),
             )
             for ids_dtype in (torch.int32, torch.int64)
@@ -12590,6 +12626,12 @@ def _plan_projection_mixed_trellis_launches(
                 activation=core_plan.activation,
                 relu2_clamp_scale=core_plan.relu2_clamp_scale,
                 pipeline_stages=caps.decode_config.w4a16_pipeline_stages,
+                raw_routes=bool(core_plan.raw_routes),
+                output_dtype=(
+                    _w4a16_element_dtype(core_plan.dtype)
+                    if core_plan.raw_routes
+                    else None
+                ),
             )
             if len(tiers) == 4:
                 return compile_mixed_trellis4(
@@ -12741,36 +12783,56 @@ def _bind_projection_mixed_trellis_from_views(
         )
 
     output_cast_target = None
-    if output is None:
-        output_tensor = tensors["full_rotation_output"][:m]
-    elif output.dtype == a.dtype:
+    if core_plan.raw_routes:
+        if output is None:
+            raise ValueError(
+                "projection-mixed Trellis output_layout='routes' requires a caller-owned output buffer"
+            )
         if (
             output.device != a.device
-            or output.ndim != 2
-            or tuple(output.shape)
-            not in {(m, core_plan.k), tuple(tensors["full_rotation_output"].shape)}
+            or output.ndim != 3
+            or tuple(output.shape[1:]) != (core_plan.num_topk, core_plan.k)
+            or int(output.shape[0]) < m
             or not output.is_contiguous()
+            or output.dtype != a.dtype
             or int(output.data_ptr()) % 16
         ):
             raise ValueError(
-                "projection-mixed output must be contiguous, 16-byte-aligned "
-                "and have live or capacity shape on the input device"
+                "projection-mixed route output must be contiguous, 16-byte-aligned "
+                f"{a.dtype}[>={m},{core_plan.num_topk},{core_plan.k}] on {a.device}"
             )
-        output_cast_target = output[:m]
-        output_tensor = tensors["full_rotation_output"][:m]
+        output_tensor = output[:m]
     else:
-        output_tensor = output
-    if (
-        tuple(output_tensor.shape) != (m, core_plan.k)
-        or output_tensor.dtype != torch.float32
-        or output_tensor.device != a.device
-        or not output_tensor.is_contiguous()
-        or int(output_tensor.data_ptr()) % 16
-    ):
-        raise ValueError(
-            "projection-mixed output must be contiguous, 16-byte-aligned "
-            f"float32[{m},{core_plan.k}] on {a.device}"
-        )
+        if output is None:
+            output_tensor = tensors["full_rotation_output"][:m]
+        elif output.dtype == a.dtype:
+            if (
+                output.device != a.device
+                or output.ndim != 2
+                or tuple(output.shape)
+                not in {(m, core_plan.k), tuple(tensors["full_rotation_output"].shape)}
+                or not output.is_contiguous()
+                or int(output.data_ptr()) % 16
+            ):
+                raise ValueError(
+                    "projection-mixed output must be contiguous, 16-byte-aligned "
+                    "and have live or capacity shape on the input device"
+                )
+            output_cast_target = output[:m]
+            output_tensor = tensors["full_rotation_output"][:m]
+        else:
+            output_tensor = output
+        if (
+            tuple(output_tensor.shape) != (m, core_plan.k)
+            or output_tensor.dtype != torch.float32
+            or output_tensor.device != a.device
+            or not output_tensor.is_contiguous()
+            or int(output_tensor.data_ptr()) % 16
+        ):
+            raise ValueError(
+                "projection-mixed output must be contiguous, 16-byte-aligned "
+                f"float32[{m},{core_plan.k}] on {a.device}"
+            )
 
     # This caller-owned arena may contain arbitrary bytes. The cooperative
     # mixed grid reads its barrier count and sense before writing them.
@@ -12823,6 +12885,7 @@ def _bind_projection_mixed_trellis_from_views(
         )
         impl_name = "trellis_mixed3"
     return TPMoEFP4Binding(
+        output_layout="routes" if core_plan.raw_routes else "token",
         a=a,
         experts=experts,
         topk_weights=topk_weights,
@@ -20114,20 +20177,24 @@ def b12x_moe_fp4(
                 "the W4A16 weight plan did not materialize its required representation"
             )
         full_rotation = getattr(prepared, "weight_layout", "") == "trellis_t256"
+        raw_routes = binding.output_layout == "routes"
+        output_shape = (m, num_topk, k) if raw_routes else (m, k)
         if output is None:
-            default_output_dtype = torch.float32 if full_rotation else a.dtype
+            default_output_dtype = (
+                a.dtype if raw_routes else (torch.float32 if full_rotation else a.dtype)
+            )
             if _cuda_capturing():
                 raise RuntimeError(
                     "CUDA graph capture requires a caller-owned W4A16 output"
                 )
             scatter_output = torch.empty(
-                m, k, dtype=default_output_dtype, device=device
+                output_shape, dtype=default_output_dtype, device=device
             )
         else:
             scatter_output = output
-        if scatter_output.shape != (m, k):
+        if scatter_output.shape != output_shape:
             raise ValueError(
-                f"output must have shape {(m, k)}, got {tuple(scatter_output.shape)}"
+                f"output must have shape {output_shape}, got {tuple(scatter_output.shape)}"
             )
         valid_output_dtypes = (torch.float32, a.dtype) if full_rotation else (a.dtype,)
         if scatter_output.dtype not in valid_output_dtypes:

@@ -88,7 +88,7 @@ def _compile_trellis(query_payload, config_payload, ordinal, sm_count):
     element_dtype = "fp16" if query.compute_dtype == "float16" else "bf16"
     route_blocks = (query.max_rows + config.block_rows - 1) // config.block_rows
     with torch.cuda.device(ordinal):
-        return {
+        programs = {
             "gemm": compile_w4a16_gemm(
                 size_m=query.max_rows,
                 size_n=query.out_features,
@@ -111,6 +111,18 @@ def _compile_trellis(query_payload, config_payload, ordinal, sm_count):
                 dense_route_fast_path=True,
             )
         }
+        if query.transform_mode == "extension":
+            from b12x.moe._shared.kernels.w4a16.kernel.hadamard128 import (
+                compile_w4a16_hadamard128,
+            )
+
+            programs["had128_pre"] = compile_w4a16_hadamard128(
+                has_pre_scale=True, has_post_scale=False
+            )
+            programs["had128_post"] = compile_w4a16_hadamard128(
+                has_pre_scale=False, has_post_scale=True
+            )
+        return programs
 
 
 def _c_tmp_elements(query: TrellisQuery, config: TrellisConfig, sm_count: int) -> int:
@@ -164,10 +176,11 @@ class _TrellisExecutionState:
     hadamard_128: object
     grid_cap: int
     c_tmp_owner: tuple[object, ...] | None
+    extra_dependencies: tuple[object, ...] = ()
 
     @property
     def __b12x_dependencies__(self):
-        return (self.launch.kernel,)
+        return (self.launch.kernel, *self.extra_dependencies)
 
     def run(
         self,
@@ -380,15 +393,31 @@ def plan(
             if not codebook_requires_lut(query.codebook)
             else _trellis256_execution_lut(resolved_device, query.codebook)
         )
+        if hadamard_128 is None:
+            from b12x.moe._shared.kernels.w4a16.kernel.hadamard128 import (
+                make_in_tree_hadamard_128,
+            )
+
+            pre_launcher = programs["had128_pre"]
+            post_launcher = programs["had128_post"]
+            resolved_had128 = make_in_tree_hadamard_128(
+                pre_launcher=pre_launcher,
+                post_launcher=post_launcher,
+            )
+            extra_deps = (pre_launcher, post_launcher)
+        else:
+            resolved_had128 = _resolve_exl3_hadamard_128(hadamard_128)
+            extra_deps = ()
         return _TrellisExecutionState(
             query=query,
             weight=weight,
             device=resolved_device,
             launch=launch,
             execution_lut=lut,
-            hadamard_128=_resolve_exl3_hadamard_128(hadamard_128),
+            hadamard_128=resolved_had128,
             grid_cap=device.identity.sm_count * int(programs["gemm"].blocks_per_sm),
             c_tmp_owner=c_tmp_owner,
+            extra_dependencies=extra_deps,
         )
 
     return Plan(

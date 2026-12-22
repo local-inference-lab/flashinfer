@@ -67,7 +67,11 @@ from b12x.moe._shared.kernels.w4a16.kernel.config import (
     _trellis256_execution_lut,
 )
 from b12x.moe._shared.kernels.w4a16.kernel.fused import W4A16FusedMoeKernel
-from b12x.moe._shared.kernels.w4a16.kernel.sum_launch import compile_w4a16_topk_sum
+from b12x.moe._shared.kernels.w4a16.kernel.sum_launch import (
+    _cutlass_topk_sum_output_dtype,
+    _w4a16_topk_sum_output_assumed_align,
+    compile_w4a16_topk_sum,
+)
 from b12x.moe._shared.kernels.w4a16.kernel.execution import pack_topk_routes_by_expert
 
 
@@ -2550,6 +2554,8 @@ def compile_mixed_trellis(
     route_num_experts: int | None = None,
     reserve_sms: int = 0,
     pipeline_stages: int | None = None,
+    raw_routes: bool = False,
+    output_dtype: str | None = None,
 ) -> MixedTrellisCompileResult:
     effective_cooperative_sms(None, reserve_sms, available_sms=int(sms))
     if route_ids_dtype not in (torch.int32, torch.int64):
@@ -2652,6 +2658,8 @@ def compile_mixed_trellis(
         route_ids_dtype=route_ids_dtype,
         use_expert_map=True,
         broadcast_svh=broadcast_svh,
+        output_dtype=output_dtype,
+        raw_routes=raw_routes,
     )
     cached = _CACHE.get(cache_key)
     if cached is not None:
@@ -2812,6 +2820,8 @@ def compile_mixed_trellis3(
     activation: str = "silu",
     relu2_clamp_scale: float | None = None,
     pipeline_stages: int | None = None,
+    raw_routes: bool = False,
+    output_dtype: str | None = None,
 ) -> MixedTrellis3CompileResult:
     """Compile the dedicated three-bitrate cooperative Trellis grid."""
 
@@ -2942,6 +2952,8 @@ def compile_mixed_trellis3(
         route_ids_dtype=route_ids_dtype,
         use_expert_map=True,
         broadcast_svh=broadcast_svh,
+        output_dtype=output_dtype,
+        raw_routes=raw_routes,
     )
     cached = _CACHE3.get(cache_key)
     if cached is not None:
@@ -3107,6 +3119,8 @@ def compile_mixed_trellis4(
     activation: str = "silu",
     relu2_clamp_scale: float | None = None,
     pipeline_stages: int | None = None,
+    raw_routes: bool = False,
+    output_dtype: str | None = None,
 ) -> MixedTrellis4CompileResult:
     """Compile the dedicated four-bitrate cooperative Trellis grid."""
 
@@ -3236,6 +3250,8 @@ def compile_mixed_trellis4(
         route_ids_dtype=route_ids_dtype,
         use_expert_map=True,
         broadcast_svh=broadcast_svh,
+        output_dtype=output_dtype,
+        raw_routes=raw_routes,
     )
     cached = _CACHE4.get(cache_key)
     if cached is not None:
@@ -4255,10 +4271,15 @@ def run_bound_mixed_trellis(
             assumed_align=16,
         ),
         make_ptr(
-            cutlass.Float32,
+            _cutlass_topk_sum_output_dtype(
+                getattr(launch.topk_sum, "output_dtype", None) or "fp32"
+            ),
             buffers.output.data_ptr(),
             cute.AddressSpace.gmem,
-            assumed_align=16,
+            assumed_align=_w4a16_topk_sum_output_assumed_align(
+                full_rotation=True,
+                output_dtype=getattr(launch.topk_sum, "output_dtype", None) or "fp32",
+            ),
         ),
         make_ptr(
             cutlass.Float32,
@@ -4658,10 +4679,15 @@ def run_bound_mixed_trellis3(
             assumed_align=16,
         ),
         make_ptr(
-            cutlass.Float32,
+            _cutlass_topk_sum_output_dtype(
+                getattr(launch.topk_sum, "output_dtype", None) or "fp32"
+            ),
             buffers.output.data_ptr(),
             cute.AddressSpace.gmem,
-            assumed_align=16,
+            assumed_align=_w4a16_topk_sum_output_assumed_align(
+                full_rotation=True,
+                output_dtype=getattr(launch.topk_sum, "output_dtype", None) or "fp32",
+            ),
         ),
         make_ptr(
             cutlass.Float32,
@@ -5073,10 +5099,15 @@ def run_bound_mixed_trellis4(
             assumed_align=16,
         ),
         make_ptr(
-            cutlass.Float32,
+            _cutlass_topk_sum_output_dtype(
+                getattr(launch.topk_sum, "output_dtype", None) or "fp32"
+            ),
             buffers.output.data_ptr(),
             cute.AddressSpace.gmem,
-            assumed_align=16,
+            assumed_align=_w4a16_topk_sum_output_assumed_align(
+                full_rotation=True,
+                output_dtype=getattr(launch.topk_sum, "output_dtype", None) or "fp32",
+            ),
         ),
         make_ptr(
             cutlass.Float32,

@@ -71,6 +71,7 @@ def compile_w4a16_topk_sum(
     output_dtype: str | None = None,
     apply_topk_weights: bool | None = None,
     discard_input: bool = False,
+    raw_routes: bool = False,
 ) -> W4A16TopKSumCompileResult:
     cutlass_dtype = _cutlass_element_dtype(element_dtype)
     if route_ids_dtype not in (torch.int32, torch.int64):
@@ -79,6 +80,11 @@ def compile_w4a16_topk_sum(
         apply_topk_weights = _FP32_TOPK_WEIGHTS and not full_rotation
     apply_topk_weights = bool(apply_topk_weights)
     discard_input = bool(discard_input)
+    raw_routes = bool(raw_routes)
+    if raw_routes and (not full_rotation or intermediate_hadamard):
+        raise ValueError(
+            "raw_routes top-k sum requires full_rotation=True and intermediate_hadamard=False"
+        )
     route_cutlass_dtype = (
         cutlass.Int32 if route_ids_dtype == torch.int32 else cutlass.Int64
     )
@@ -113,6 +119,7 @@ def compile_w4a16_topk_sum(
         apply_topk_weights,
         vec8_tiles_h,
         discard_input,
+        raw_routes,
     )
     cached = _SUM_CACHE.get(cache_key)
     if cached is not None:
@@ -165,6 +172,7 @@ def compile_w4a16_topk_sum(
         apply_topk_weights=apply_topk_weights,
         vec8_tiles_h=vec8_tiles_h,
         discard_input=discard_input,
+        raw_routes=raw_routes,
     )
     raise_if_kernel_resolution_frozen(
         "cute.compile", target=kernel, cache_key=cache_key
@@ -183,7 +191,7 @@ def compile_w4a16_topk_sum(
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
             "moe.w4a16.topk_sum",
-            13,
+            14,
             cache_key,
         ),
     )
@@ -203,6 +211,7 @@ def compile_w4a16_topk_sum(
         vec8_tiles_h=vec8_tiles_h,
         discard_input=discard_input,
         output_dtype=resolved_output_dtype,
+        raw_routes=raw_routes,
     )
     attach_programs(result, compiled)
     _SUM_CACHE[cache_key] = result
@@ -227,6 +236,7 @@ def _w4a16_topk_sum_launch_flat(
     svh_table: torch.Tensor | None = None,
     launcher: W4A16TopKSumCompileResult | None = None,
     allow_discard_input: bool = False,
+    raw_routes: bool = False,
 ) -> None:
     if launcher is not None and launcher.discard_input and not allow_discard_input:
         raise ValueError(
@@ -235,6 +245,9 @@ def _w4a16_topk_sum_launch_flat(
         )
     full_rotation = bool(full_rotation)
     intermediate_hadamard = bool(intermediate_hadamard)
+    raw_routes = bool(raw_routes)
+    if launcher is not None and bool(getattr(launcher, "raw_routes", False)) != raw_routes:
+        raise ValueError("prepared W4A16 top-k sum raw_routes differs from its binding")
     if route_expert_ids is None:
         raise ValueError("W4A16 top-k sum requires route_expert_ids")
     route_ids_dtype = route_expert_ids.dtype
@@ -282,6 +295,7 @@ def _w4a16_topk_sum_launch_flat(
         broadcast_svh=broadcast_svh,
         float32_output=(not full_rotation and output.dtype == torch.float32),
         output_dtype=actual_output_dtype,
+        raw_routes=raw_routes,
     )
     dummy_addr = fc2_out.data_ptr()
     weights_addr = dummy_addr if topk_weights is None else topk_weights.data_ptr()

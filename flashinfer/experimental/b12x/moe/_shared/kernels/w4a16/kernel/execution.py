@@ -241,14 +241,11 @@ def _trellis256_dense_launch_geometry(
 
 def _resolve_exl3_hadamard_128(hadamard_128):
     if hadamard_128 is None:
-        try:
-            import exllamav3_ext
-        except ImportError as exc:
-            raise RuntimeError(
-                "run_trellis256_dense requires exllamav3_ext.had_r_128 for the "
-                "EXL3 input/output rotations"
-            ) from exc
-        hadamard_128 = exllamav3_ext.had_r_128
+        from b12x.moe._shared.kernels.w4a16.kernel.hadamard128 import (
+            make_in_tree_hadamard_128,
+        )
+
+        return make_in_tree_hadamard_128()
     elif not callable(hadamard_128):
         hadamard_128 = getattr(hadamard_128, "had_r_128", None)
     if not callable(hadamard_128):
@@ -843,8 +840,13 @@ def run_w4a16_moe(
         raise ValueError("prepared hidden_size does not match a_input")
     if bool(prepared.is_gated) != is_gated:
         raise ValueError("prepared weights do not match activation")
-    if tuple(output.shape) != (m, hidden_size):
-        raise ValueError(f"output must have shape {(m, hidden_size)}")
+    expected_output_shape = (
+        (m, topk, hidden_size)
+        if bool(getattr(topk_sum_launch, "raw_routes", False))
+        else (m, hidden_size)
+    )
+    if tuple(output.shape) != expected_output_shape:
+        raise ValueError(f"output must have shape {expected_output_shape}, got {tuple(output.shape)}")
     if expert_map is not None and int(expert_map.numel()) < int(prepared.num_experts):
         raise ValueError("expert_map cannot be shorter than the local expert count")
     if output_expert_map is not None and int(output_expert_map.numel()) < int(
@@ -1973,6 +1975,7 @@ def run_w4a16_moe(
 
     sum_expert_map = output_expert_map if output_expert_map is not None else expert_map
     sum_uses_map = sum_expert_map is not None
+    sum_raw_routes = bool(getattr(topk_sum_launch, "raw_routes", False))
     if topk_sum_launch is not None:
         expected_output_dtype = (
             "fp32"
@@ -1989,6 +1992,7 @@ def run_w4a16_moe(
             topk_ids.dtype,
             sum_uses_map,
             expected_output_dtype,
+            sum_raw_routes,
         )
         actual_sum = (
             int(topk_sum_launch.topk),
@@ -2001,6 +2005,7 @@ def run_w4a16_moe(
             bool(getattr(topk_sum_launch, "use_expert_map", False)),
             getattr(topk_sum_launch, "output_dtype", None)
             or ("fp32" if full_rotation else element_dtype),
+            bool(getattr(topk_sum_launch, "raw_routes", False)),
         )
         if actual_sum != expected_sum:
             raise RuntimeError(
@@ -2033,6 +2038,7 @@ def run_w4a16_moe(
             expert_map=sum_expert_map if sum_uses_map else None,
             svh_table=svh_table if full_rotation else None,
             launcher=topk_sum_launch,
+            raw_routes=sum_raw_routes,
         )
     else:
         torch.ops.b12x.w4a16_topk_sum_launch(

@@ -59,6 +59,7 @@ class W4A16TopKSumCompileResult:
     vec8_tiles_h: int | None = None
     discard_input: bool = False
     output_dtype: str | None = None
+    raw_routes: bool = False
 
 
 @dataclass(frozen=True)
