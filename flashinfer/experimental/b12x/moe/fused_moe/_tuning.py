@@ -1112,6 +1112,9 @@ def _csf_inline_eligible(query, config):
                 or (config.dynamic_tile_m == 32 and config.packed_m32)
             )
             and query.activation == "situ"
+        ) or (
+            config.backend == "dynamic"
+            and query.activation == CLAMPED_RELU2
         )
         return (
             (config.backend != "micro" or _compact_w4a8_query(query))
