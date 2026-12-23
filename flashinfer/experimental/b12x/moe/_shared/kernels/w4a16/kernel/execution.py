@@ -19,7 +19,10 @@ import cutlass.cute as cute
 import cutlass
 from b12x._lib.utils.pointers import make_ptr
 from b12x.moe._shared.kernels.w4a16.host import max_packed_route_slots
-from b12x.moe._shared.kernels.activations import normalize_moe_activation
+from b12x.moe._shared.kernels.activations import (
+    normalize_moe_activation,
+    normalize_relu2_clamp_scale_for_activation,
+)
 from b12x.moe._shared.kernels.w4a16.host import packed_gemm_scratch_elements
 from b12x.moe._shared.kernels.w4a16.host import plan_w4a16_buffers
 from b12x.moe._shared.kernels.w4a16.host import prefill_fused_sum_eligible
@@ -238,14 +241,11 @@ def _trellis256_dense_launch_geometry(
 
 def _resolve_exl3_hadamard_128(hadamard_128):
     if hadamard_128 is None:
-        try:
-            import exllamav3_ext
-        except ImportError as exc:
-            raise RuntimeError(
-                "run_trellis256_dense requires exllamav3_ext.had_r_128 for the "
-                "EXL3 input/output rotations"
-            ) from exc
-        hadamard_128 = exllamav3_ext.had_r_128
+        from b12x.moe._shared.kernels.w4a16.kernel.hadamard128 import (
+            make_in_tree_hadamard_128,
+        )
+
+        return make_in_tree_hadamard_128()
     elif not callable(hadamard_128):
         hadamard_128 = getattr(hadamard_128, "had_r_128", None)
     if not callable(hadamard_128):
@@ -362,15 +362,24 @@ def _run_trellis256_dense_current_device(
     if not callable(hadamard_128):
         raise TypeError("prepared Trellis transform must be callable")
 
+    gemm_out_dtype = (
+        torch.bfloat16
+        if getattr(launch.kernel, "output_dtype", None) == "bf16"
+        else compute_dtype
+    )
+    gemm_out_cutlass_dtype = (
+        cutlass.BFloat16 if gemm_out_dtype == torch.bfloat16 else cutlass_dtype
+    )
     gemm_output = _trellis_dense_buffer(
         "gemm_output",
         gemm_output,
         shape=(m, size_n),
-        dtype=compute_dtype,
+        dtype=gemm_out_dtype,
         device=x.device,
     )
-    if x.dtype == torch.float16:
-        x_f16 = x
+    direct_bf16 = bool(getattr(hadamard_128, "_b12x_supports_bf16_io", False))
+    if x.dtype == torch.float16 or direct_bf16:
+        x_rot_in = x
     else:
         input_f16 = _trellis_dense_buffer(
             "input_f16",
@@ -380,7 +389,7 @@ def _run_trellis256_dense_current_device(
             device=x.device,
         )
         input_f16.copy_(x)
-        x_f16 = input_f16
+        x_rot_in = input_f16
     rotated_f16 = _trellis_dense_buffer(
         "rotated_f16",
         rotated_f16,
@@ -388,7 +397,7 @@ def _run_trellis256_dense_current_device(
         dtype=torch.float16,
         device=x.device,
     )
-    hadamard_128(x_f16, rotated_f16, prepared_dense.suh, None, 1.0)
+    hadamard_128(x_rot_in, rotated_f16, prepared_dense.suh, None, 1.0)
     if compute_dtype == torch.float16:
         rotated_compute = rotated_f16
     else:
@@ -468,7 +477,7 @@ def _run_trellis256_dense_current_device(
         ),
         trellis_payload,
         make_ptr(
-            cutlass_dtype,
+            gemm_out_cutlass_dtype,
             gemm_output.data_ptr(),
             cute.AddressSpace.gmem,
             assumed_align=16,
@@ -488,7 +497,7 @@ def _run_trellis256_dense_current_device(
         stream,
     )
 
-    if compute_dtype == torch.float16:
+    if gemm_out_dtype == torch.float16 or direct_bf16:
         gemm_f16 = gemm_output
     else:
         gemm_output_f16 = _trellis_dense_buffer(
@@ -500,7 +509,7 @@ def _run_trellis256_dense_current_device(
         )
         gemm_output_f16.copy_(gemm_output)
         gemm_f16 = gemm_output_f16
-    if output.dtype == torch.float16:
+    if output.dtype == torch.float16 or direct_bf16:
         hadamard_128(gemm_f16, output, None, prepared_dense.svh, 1.0)
     else:
         output_f16 = _trellis_dense_buffer(
@@ -623,6 +632,7 @@ def run_w4a16_moe(
     route_pack_launches=None,
     routes_packed: bool = False,
     stream: cuda.CUstream | None = None,
+    relu2_clamp_scale: float | None = None,
 ) -> torch.Tensor:
     activation = normalize_moe_activation(activation)
     is_gated = validate_activation(activation)
@@ -631,6 +641,9 @@ def run_w4a16_moe(
         swiglu_limit,
         swiglu_alpha,
         swiglu_beta,
+    )
+    relu2_clamp_scale = normalize_relu2_clamp_scale_for_activation(
+        activation, relu2_clamp_scale
     )
     full_rotation = bool(full_rotation)
     external_input_boundary = bool(external_input_boundary)
@@ -780,11 +793,16 @@ def run_w4a16_moe(
     else:
         w13_layout = "packed"
     dual_a_required = bool(
-        intermediate_rotation_scales is not None
+        is_gated
+        and intermediate_rotation_scales is not None
         and weight_layout == "trellis_t256"
         and w13_layout == "trellis_t256_proj"
     )
-    if full_rotation and not dual_a_required:
+    if full_rotation and (
+        intermediate_rotation_scales is None
+        or weight_layout != "trellis_t256"
+        or (is_gated and not dual_a_required)
+    ):
         raise ValueError(
             "full_rotation requires projection-major trellis intermediate rotation"
         )
@@ -831,8 +849,15 @@ def run_w4a16_moe(
         raise ValueError("prepared hidden_size does not match a_input")
     if bool(prepared.is_gated) != is_gated:
         raise ValueError("prepared weights do not match activation")
-    if tuple(output.shape) != (m, hidden_size):
-        raise ValueError(f"output must have shape {(m, hidden_size)}")
+    expected_output_shape = (
+        (m, topk, hidden_size)
+        if bool(getattr(topk_sum_launch, "raw_routes", False))
+        else (m, hidden_size)
+    )
+    if tuple(output.shape) != expected_output_shape:
+        raise ValueError(
+            f"output must have shape {expected_output_shape}, got {tuple(output.shape)}"
+        )
     if expert_map is not None and int(expert_map.numel()) < int(prepared.num_experts):
         raise ValueError("expert_map cannot be shorter than the local expert count")
     if output_expert_map is not None and int(output_expert_map.numel()) < int(
@@ -850,17 +875,27 @@ def run_w4a16_moe(
         intermediate_size_full = int(prepared.intermediate_size)
         # H-side tables may hold a single broadcast row; the kernels index them
         # with a zero expert stride.
-        rotation_width = (6 if intermediate_hadamard else 3) * intermediate_size_full
-        for name, table, shapes in (
+        rotation_width = (
+            6 if intermediate_hadamard else (3 if is_gated else 2)
+        ) * intermediate_size_full
+        if not is_gated and suh_up_table is not None:
+            raise ValueError("ungated full_rotation does not accept suh_up_table")
+        table_specs = [
             (
                 "suh_gate_table",
                 suh_gate_table,
                 ((num_local_experts, hidden_size), (1, hidden_size)),
             ),
-            (
-                "suh_up_table",
-                suh_up_table,
-                ((num_local_experts, hidden_size), (1, hidden_size)),
+            *(
+                [
+                    (
+                        "suh_up_table",
+                        suh_up_table,
+                        ((num_local_experts, hidden_size), (1, hidden_size)),
+                    )
+                ]
+                if is_gated
+                else []
             ),
             (
                 "svh_table",
@@ -872,7 +907,8 @@ def run_w4a16_moe(
                 intermediate_rotation_scales,
                 ((num_local_experts, rotation_width),),
             ),
-        ):
+        ]
+        for name, table, shapes in table_specs:
             if table is None:
                 raise ValueError(f"full_rotation requires {name}")
             if (
@@ -887,10 +923,13 @@ def run_w4a16_moe(
                     f"contiguous={table.is_contiguous()}"
                 )
         required_a = m * topk * hidden_size
-        for name, scratch in (
+        if not is_gated and rotation_a_up is not None:
+            raise ValueError("ungated full_rotation does not accept rotation_a_up")
+        scratch_specs = [
             ("rotation_a_gate", rotation_a_gate),
-            ("rotation_a_up", rotation_a_up),
-        ):
+            *([("rotation_a_up", rotation_a_up)] if is_gated else []),
+        ]
+        for name, scratch in scratch_specs:
             if scratch is None and external_input_boundary:
                 continue
             if scratch is None:
@@ -906,12 +945,14 @@ def run_w4a16_moe(
                     f"{required_a} elements"
                 )
         if not external_input_boundary:
-            assert rotation_a_gate is not None and rotation_a_up is not None
-            if (
-                not intermediate_hadamard
-                and rotation_a_gate.data_ptr() == rotation_a_up.data_ptr()
-            ):
-                raise ValueError("full_rotation gate/up A scratches must not alias")
+            assert rotation_a_gate is not None
+            if is_gated:
+                assert rotation_a_up is not None
+                if (
+                    not intermediate_hadamard
+                    and rotation_a_gate.data_ptr() == rotation_a_up.data_ptr()
+                ):
+                    raise ValueError("full_rotation gate/up A scratches must not alias")
     elif any(
         value is not None
         for value in (
@@ -1358,6 +1399,7 @@ def run_w4a16_moe(
             swiglu_clamp_after_silu=swiglu_clamp_after_silu,
             swiglu_alpha=swiglu_alpha,
             swiglu_beta=swiglu_beta,
+            relu2_clamp_scale=relu2_clamp_scale,
             weight_layout=weight_layout,
             scale_format=scale_format,
             w13_layout=w13_layout,
@@ -1408,6 +1450,7 @@ def run_w4a16_moe(
             swiglu_clamp_after_silu,
             float(swiglu_alpha),
             float(swiglu_beta),
+            relu2_clamp_scale,
             weight_layout,
             scale_format,
             w13_layout,
@@ -1443,6 +1486,7 @@ def run_w4a16_moe(
             fused_launch.swiglu_clamp_after_silu,
             float(fused_launch.swiglu_alpha),
             float(fused_launch.swiglu_beta),
+            getattr(fused_launch, "relu2_clamp_scale", None),
             getattr(fused_launch, "weight_layout", "packed"),
             getattr(fused_launch, "scale_format", "e4m3_k16"),
             getattr(
@@ -1552,11 +1596,22 @@ def run_w4a16_moe(
         fc2_out = output.view(-1)
     elif alias_fc2_on_rotation_a:
         # Phase 1 (FC1) finishes before the post-FC1 grid barrier, so
-        # rotation_a_gate is dead before Phase 3 (FC2) writes fp16 route outputs.
+        # rotation_a_gate is dead before Phase 3 (FC2) writes route outputs.
         assert rotation_a_gate_flat is not None
         fc2_out = rotation_a_gate_flat[:required_fc2_elements]
     else:
         fc2_out = intermediate_cache13_flat[:required_fc2_elements]
+    fc2_output_dtype = getattr(fused, "fc2_output_dtype", None) or (
+        "bf16" if (full_rotation and not is_gated) else element_dtype
+    )
+    if (
+        not use_prefill_fused_sum
+        and not use_tc_decode
+        and not use_split_fused_sum
+        and fc2_output_dtype == "bf16"
+        and fc2_out.dtype == torch.float16
+    ):
+        fc2_out = fc2_out.view(torch.bfloat16)
     fc1_scratch = _get_c_tmp(
         packed_gemm_scratch_elements(
             size_n=fc1_cols,
@@ -1748,25 +1803,30 @@ def run_w4a16_moe(
             "(no calibration / tc-decode; direct routing requires full_rotation)"
         )
     if _intermediate_rotation:
+        rot_mult = (
+            6 if (intermediate_hadamard and full_rotation) else (3 if is_gated else 2)
+        )
         need = (
-            int(prepared.num_experts)
-            * (6 if intermediate_hadamard else 3)
-            * intermediate_size
+            int(prepared.num_experts) * rot_mult * intermediate_size
             if full_rotation
-            else int(m) * topk * 3 * intermediate_size
+            else int(m) * topk * rot_mult * intermediate_size
         )
         rot_arg = intermediate_rotation_scales.reshape(-1)
         if int(rot_arg.numel()) < need or rot_arg.dtype != torch.float16:
             raise ValueError(
                 "intermediate_rotation_scales must be fp16 with >= "
                 f"{need} elements ({'experts' if full_rotation else 'routes'}"
-                f"*{6 if intermediate_hadamard and full_rotation else 3}*intermediate); got "
+                f"*{rot_mult}*intermediate); got "
                 f"numel={int(rot_arg.numel())} dtype={rot_arg.dtype}"
             )
         rot_arg = rot_arg[:need]
     else:
         rot_arg = None
     if collect_activation_amax:
+        if relu2_clamp_scale is not None:
+            raise ValueError(
+                "collect_activation_amax is not supported with clamped_relu2"
+            )
         assert activation_amax is not None
         assert layer_idx_int is not None
         torch.ops.b12x.w4a16_fused_moe_calibrated_launch(
@@ -1778,6 +1838,7 @@ def run_w4a16_moe(
         )
     elif (
         fused_launch is not None
+        or relu2_clamp_scale is not None
         or _intermediate_rotation
         or weight_layout
         in {"trellis_t256", "iq2_xs", "iq2_xxs", "q8_0", "nrv1", "nrv2"}
@@ -1915,6 +1976,7 @@ def run_w4a16_moe(
             launcher=fused,
             fc1_compact_span=fc1_compact_span,
             fc2_compact_span=fc2_compact_span,
+            relu2_clamp_scale=relu2_clamp_scale,
         )
     else:
         torch.ops.b12x.w4a16_fused_moe_launch(
@@ -1935,6 +1997,7 @@ def run_w4a16_moe(
 
     sum_expert_map = output_expert_map if output_expert_map is not None else expert_map
     sum_uses_map = sum_expert_map is not None
+    sum_raw_routes = bool(getattr(topk_sum_launch, "raw_routes", False))
     if topk_sum_launch is not None:
         expected_output_dtype = (
             "fp32"
@@ -1951,6 +2014,7 @@ def run_w4a16_moe(
             topk_ids.dtype,
             sum_uses_map,
             expected_output_dtype,
+            sum_raw_routes,
         )
         actual_sum = (
             int(topk_sum_launch.topk),
@@ -1963,6 +2027,7 @@ def run_w4a16_moe(
             bool(getattr(topk_sum_launch, "use_expert_map", False)),
             getattr(topk_sum_launch, "output_dtype", None)
             or ("fp32" if full_rotation else element_dtype),
+            bool(getattr(topk_sum_launch, "raw_routes", False)),
         )
         if actual_sum != expected_sum:
             raise RuntimeError(
@@ -1983,7 +2048,7 @@ def run_w4a16_moe(
             m,
             topk,
             hidden_size,
-            element_dtype,
+            fc2_output_dtype,
             int(stream),
             full_rotation=full_rotation,
             intermediate_hadamard=intermediate_hadamard,
@@ -1995,6 +2060,7 @@ def run_w4a16_moe(
             expert_map=sum_expert_map if sum_uses_map else None,
             svh_table=svh_table if full_rotation else None,
             launcher=topk_sum_launch,
+            raw_routes=sum_raw_routes,
         )
     else:
         torch.ops.b12x.w4a16_topk_sum_launch(
@@ -2009,42 +2075,3 @@ def run_w4a16_moe(
             int(stream),
         )
     return output
-
-
-def build_w4a16_tier_local_map(
-    tier0_global_ids,
-    tier1_global_ids,
-    *,
-    map_slots: int,
-    device: torch.device | None = None,
-) -> torch.Tensor:
-    """Build the int32 [map_slots] global-expert descriptor table.
-
-    Entry g = (tier << 8) | local_expert_id for a mapped global expert id g,
-    -1 for unmapped. tierN_global_ids[i] is the global id of that tier's local
-    expert i, i.e. the order the tier's weights were packed in.
-    """
-
-    map_slots = int(map_slots)
-    table = torch.full((map_slots,), -1, dtype=torch.int32)
-    seen: set[int] = set()
-    for tier, ids in ((0, tier0_global_ids), (1, tier1_global_ids)):
-        ids_list = [int(v) for v in ids]
-        if len(ids_list) > 256:
-            raise ValueError(
-                f"tier {tier} has {len(ids_list)} experts; the descriptor "
-                "local-id field is 8 bits"
-            )
-        for local, gid in enumerate(ids_list):
-            if gid < 0 or gid >= map_slots:
-                raise ValueError(
-                    f"tier {tier} local expert {local} has global id {gid} "
-                    f"outside [0, {map_slots})"
-                )
-            if gid in seen:
-                raise ValueError(f"global expert id {gid} is mapped twice")
-            seen.add(gid)
-            table[gid] = (tier << 8) | local
-    if device is not None:
-        table = table.to(device)
-    return table.contiguous()
