@@ -494,6 +494,8 @@ class MTPPrefillBf16GemmKernel:
                 pipeline.PipelineUserType.Producer,
                 self.stages,
             )
+            # When live_rows <= tile_m, only one M-tile is active so each B weight tile
+            # is read by a single CTA (while A tiles are reused across N-tiles).
             b_l2_policy = _selp_l2_policy(
                 live_rows <= Int32(self.tile_m),
                 create_l2_evict_first_policy(),

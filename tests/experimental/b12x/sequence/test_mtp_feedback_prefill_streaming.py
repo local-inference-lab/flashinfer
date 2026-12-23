@@ -41,7 +41,9 @@ def test_mtp_feedback_prefill_streaming_ast_and_compile_spec():
         and n.func.attr == "inline_asm"
     ]
     assert len(selp_calls) == 1
-    assert "selp.u64" in str(selp_calls[0].args[2].value)
+    ptx_str = str(selp_calls[0].args[2].value)
+    assert "setp.ne.s32 p, $1, 0;" in ptx_str
+    assert "selp.u64 $0, $2, $3, p;" in ptx_str
 
     kernel_cls = next(
         n
@@ -66,15 +68,15 @@ def test_mtp_feedback_prefill_streaming_ast_and_compile_spec():
         if isinstance(n, ast.Call)
         and isinstance(n.func, ast.Attribute)
         and n.func.attr == "copy"
+        and n.args
+        and isinstance(n.args[0], ast.Name)
     ]
-    with_policy = [
-        c for c in copy_calls if any(kw.arg == "cache_policy" for kw in c.keywords)
-    ]
-    without_policy = [
-        c for c in copy_calls if not any(kw.arg == "cache_policy" for kw in c.keywords)
-    ]
-    assert len(with_policy) == 1
-    assert len(without_policy) == 1
+    a_copies = [c for c in copy_calls if c.args[0].id == "tma_atom_a"]
+    b_copies = [c for c in copy_calls if c.args[0].id == "tma_atom_b"]
+    assert len(a_copies) == 1
+    assert len(b_copies) == 1
+    assert not any(kw.arg == "cache_policy" for kw in a_copies[0].keywords)
+    assert any(kw.arg == "cache_policy" for kw in b_copies[0].keywords)
 
     spec_versions = [
         n.args[1].value
@@ -91,9 +93,64 @@ def test_mtp_feedback_prefill_streaming_ast_and_compile_spec():
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
-def test_mtp_feedback_prefill_streaming_gpu_parity_cudagraph_and_sass(
-    monkeypatch, tmp_path
-):
+def test_mtp_feedback_prefill_streaming_gpu_parity_and_cudagraph():
+    from b12x.sequence.mtp_feedback import _cute_prefill as mp
+    from tests.experimental.b12x.conftest import require_b12x
+
+    device = require_b12x()
+    torch.manual_seed(733)
+    N, K = 512, 512
+    # Exercise single-M-tile (tile_m=16 and tile_m=64), multi-M-tile,
+    # fused add_token_path epilogue, and CUDAGraph replay.
+    for rows, live, add_tp in (
+        (16, 4, False),
+        (64, 48, False),
+        (128, 128, False),
+        (64, 64, True),
+    ):
+        x = (
+            torch.randn((rows, K), dtype=torch.bfloat16, device=device) * 0.25
+        ).contiguous()
+        w = (
+            torch.randn((N, K), dtype=torch.bfloat16, device=device) * 0.25
+        ).contiguous()
+        tp = (
+            (
+                torch.randn((rows, N), dtype=torch.bfloat16, device=device) * 0.25
+            ).contiguous()
+            if add_tp
+            else None
+        )
+        out = torch.full((rows, N), float("nan"), dtype=torch.bfloat16, device=device)
+        fn = mp.compile_mtp_prefill_bf16_gemm(
+            rows,
+            N,
+            K,
+            device=device,
+            streams=1,
+            add_token_path=add_tp,
+        )
+        fn(x, w, out, token_path=tp, live_rows=live)
+        torch.cuda.synchronize()
+        ref = torch.matmul(x[:live].float(), w.float().t()).to(torch.bfloat16)
+        if add_tp:
+            ref = (ref.float() + tp[:live].float()).to(torch.bfloat16)
+        torch.testing.assert_close(out[:live], ref, atol=2e-2, rtol=2e-2)
+
+        if rows == 64 and add_tp:
+            out_g = torch.full(
+                (rows, N), float("nan"), dtype=torch.bfloat16, device=device
+            )
+            g = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(g):
+                fn(x, w, out_g, token_path=tp, live_rows=live)
+            g.replay()
+            torch.cuda.synchronize()
+            torch.testing.assert_close(out_g[:live], out[:live], atol=0.0, rtol=0.0)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_mtp_feedback_prefill_streaming_sass_and_resource_audit(monkeypatch, tmp_path):
     from b12x._lib import compiler as b12x_compiler
     from b12x.sequence.mtp_feedback import _cute_prefill as mp
     from tests.experimental.b12x.conftest import require_b12x
@@ -102,71 +159,42 @@ def test_mtp_feedback_prefill_streaming_gpu_parity_cudagraph_and_sass(
         _find_cuobjdump,
     )
 
-    require_b12x()
+    device = require_b12x()
     cuobjdump = _find_cuobjdump()
-    device = torch.device("cuda:0")
+    if cuobjdump is None:
+        pytest.skip("cuobjdump not available")
 
-    monkeypatch.setenv("B12X_COMPILE_CACHE_DIR", str(tmp_path))
-    b12x_compiler.clear_compile_cache()
-    mp._KERNEL_CACHE.clear()
-    try:
-        torch.manual_seed(733)
-        N, K = 512, 512
-        # Single-M-tile (live_rows <= tile_m=64), multi-M-tile (live_rows=128 > 64),
-        # and fused add_token_path epilogue + CUDAGraph replay.
-        for rows, live, add_tp in ((64, 48, False), (128, 128, False), (64, 64, True)):
-            x = (
-                torch.randn((rows, K), dtype=torch.bfloat16, device=device) * 0.25
-            ).contiguous()
-            w = (
-                torch.randn((N, K), dtype=torch.bfloat16, device=device) * 0.25
-            ).contiguous()
-            tp = (
-                (
-                    torch.randn((rows, N), dtype=torch.bfloat16, device=device) * 0.25
-                ).contiguous()
-                if add_tp
-                else None
-            )
-            out = torch.full(
-                (rows, N), float("nan"), dtype=torch.bfloat16, device=device
-            )
-            fn = mp.compile_mtp_prefill_bf16_gemm(
+    # Audit reachable Qwen hidden_size=2048 across decode (rows=16 -> tile_m=16)
+    # and prefill capacity (rows=1024 -> tile_m=128) tile tiers.
+    cases = ((16, 2048, 2048), (1024, 2048, 2048))
+    k_tile = 64
+    for idx, (rows, N, K) in enumerate(cases):
+        case_dir = tmp_path / f"case_{idx}"
+        case_dir.mkdir()
+        monkeypatch.setenv("B12X_COMPILE_CACHE_DIR", str(case_dir))
+        b12x_compiler.clear_compile_cache()
+        mp._KERNEL_CACHE.clear()
+        try:
+            mp.compile_mtp_prefill_bf16_gemm(
                 rows,
                 N,
                 K,
                 device=device,
-                streams=1,
-                add_token_path=add_tp,
+                streams=4,
+                add_token_path=False,
             )
-            fn(x, w, out, token_path=tp, live_rows=live)
-            torch.cuda.synchronize()
-            ref = torch.matmul(x[:live].float(), w.float().t()).to(torch.bfloat16)
-            if add_tp:
-                ref = (ref.float() + tp[:live].float()).to(torch.bfloat16)
-            torch.testing.assert_close(out[:live], ref, atol=2e-2, rtol=2e-2)
-
-            if rows == 64 and not add_tp:
-                out_g = torch.full_like(out, float("nan"))
-                graph = torch.cuda.CUDAGraph()
-                with torch.cuda.graph(graph):
-                    fn(x, w, out_g, live_rows=live)
-                graph.replay()
-                torch.cuda.synchronize()
-                assert torch.equal(out_g[:live], out[:live])
-
-        if cuobjdump is not None:
             checked = 0
-            k_tiles = K // 64
-            for obj_path in sorted(tmp_path.rglob("*.o")):
-                for idx, cubin in enumerate(_extract_em_cuda_cubins(obj_path)):
-                    cubin_path = tmp_path / f"{obj_path.stem}_{idx}.cubin"
+            k_tiles = K // k_tile
+            for obj_path in sorted(case_dir.rglob("*.o")):
+                for cidx, cubin in enumerate(_extract_em_cuda_cubins(obj_path)):
+                    cubin_path = case_dir / f"{obj_path.stem}_{cidx}.cubin"
                     cubin_path.write_bytes(cubin)
                     sass = subprocess.check_output(
                         [cuobjdump, "--dump-sass", str(cubin_path)], text=True
                     )
                     res = subprocess.check_output(
-                        [cuobjdump, "--dump-resource-usage", str(cubin_path)], text=True
+                        [cuobjdump, "--dump-resource-usage", str(cubin_path)],
+                        text=True,
                     )
                     assert "STACK:0" in res, res
                     utma = [l for l in sass.splitlines() if "UTMALDG" in l]
@@ -174,12 +202,13 @@ def test_mtp_feedback_prefill_streaming_gpu_parity_cudagraph_and_sass(
                     n_dyn = sum(bool(re.search(r"desc\[UR\d+\]", l)) for l in utma)
                     # A loads stay default-cached (URZ); B loads carry dynamic L2::cache_hint (UR<n>).
                     assert n_urz == k_tiles and n_dyn == k_tiles, (
+                        rows,
                         n_urz,
                         n_dyn,
                         k_tiles,
                     )
                     checked += 1
-            assert checked >= 2
-    finally:
-        b12x_compiler.clear_compile_cache()
-        mp._KERNEL_CACHE.clear()
+            assert checked == 1, checked
+        finally:
+            b12x_compiler.clear_compile_cache()
+            mp._KERNEL_CACHE.clear()
