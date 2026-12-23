@@ -240,7 +240,9 @@ class W4A16GemmKernel:
         if resolved_output_dtype not in {"bf16", "fp16"}:
             raise ValueError(f"unsupported output_dtype {output_dtype!r}")
         if resolved_output_dtype != element_dtype and (
-            bool(mul_topk_weights) or epilogue_activation is not None or bool(fused_topk_sum)
+            bool(mul_topk_weights)
+            or epilogue_activation is not None
+            or bool(fused_topk_sum)
         ):
             raise ValueError(
                 "output_dtype differing from element_dtype requires plain unweighted "
@@ -896,70 +898,74 @@ class W4A16GemmKernel:
     @property
     def __cache_key__(self) -> tuple[object, ...]:
         return (
-            self.size_n,
-            self.size_k,
-            self.covered_size_n,
-            self.covered_size_k,
-            self.scale_k_groups,
-            self.has_logical_tail,
-            None if self.dynamic_num_experts else self.num_experts,
-            self.dynamic_num_experts,
-            self.top_k,
-            self.mul_topk_weights,
-            self.tile_n,
-            self.tile_k,
-            self.stages,
-            self.preload_all_tiles,
-            self.cta_threads,
-            self.moe_block_size,
-            self.element_dtype,
-            self.epilogue_relu2,
-            self.weight_layout,
-            self.trellis_bits,
-            self.trellis_codebook,
-            self.trellis_pair_kind,
-            self.trellis_rate_axis,
-            self.scale_format,
-            self.csf_block_inline,
-            self.num_experts if self.csf_block_inline else None,
-            self.native_nvfp4_scales,
-            self.nrv2_native_bf16_cvt,
-            self.nrv1_a16_perm,
-            self.w13_layout,
-            self.source_n_rotation,
-            self.single_token_route_fast_path,
-            self.direct_topk_routes,
-            self.dense_route_fast_path,
-            self.dual_a,
-            self.route_major_a,
-            self.fused_topk_sum,
-            self.fused_sum_fp32,
-            self.fused_sum_router_weights_fp32,
-            self.fused_sum_topk,
-            self.size_m if self.fused_sum_fp32 else None,
-            self.cta_m_blocks,
-            self.uses_m_block_8,
-            self.shared_words,
-            # Launch bounds are part of the compiled kernel.  Keep binaries
-            # planned for different residency targets out of the same cache
-            # entry even when their arithmetic geometry otherwise matches.
-            self.blocks_per_sm,
-            self.schedule_whole_tiles,
-            self.schedule_route_block_factor,
-            self.lut_e4m3_smem,
-            self.trellis_direct_lut,
-            *(
-                (("pdl", self.pdl_producer, self.pdl_consumer),)
-                if (self.pdl_producer or self.pdl_consumer)
+            (
+                self.size_n,
+                self.size_k,
+                self.covered_size_n,
+                self.covered_size_k,
+                self.scale_k_groups,
+                self.has_logical_tail,
+                None if self.dynamic_num_experts else self.num_experts,
+                self.dynamic_num_experts,
+                self.top_k,
+                self.mul_topk_weights,
+                self.tile_n,
+                self.tile_k,
+                self.stages,
+                self.preload_all_tiles,
+                self.cta_threads,
+                self.moe_block_size,
+                self.element_dtype,
+                self.epilogue_relu2,
+                self.weight_layout,
+                self.trellis_bits,
+                self.trellis_codebook,
+                self.trellis_pair_kind,
+                self.trellis_rate_axis,
+                self.scale_format,
+                self.csf_block_inline,
+                self.num_experts if self.csf_block_inline else None,
+                self.native_nvfp4_scales,
+                self.nrv2_native_bf16_cvt,
+                self.nrv1_a16_perm,
+                self.w13_layout,
+                self.source_n_rotation,
+                self.single_token_route_fast_path,
+                self.direct_topk_routes,
+                self.dense_route_fast_path,
+                self.dual_a,
+                self.route_major_a,
+                self.fused_topk_sum,
+                self.fused_sum_fp32,
+                self.fused_sum_router_weights_fp32,
+                self.fused_sum_topk,
+                self.size_m if self.fused_sum_fp32 else None,
+                self.cta_m_blocks,
+                self.uses_m_block_8,
+                self.shared_words,
+                # Launch bounds are part of the compiled kernel.  Keep binaries
+                # planned for different residency targets out of the same cache
+                # entry even when their arithmetic geometry otherwise matches.
+                self.blocks_per_sm,
+                self.schedule_whole_tiles,
+                self.schedule_route_block_factor,
+                self.lut_e4m3_smem,
+                self.trellis_direct_lut,
+                *(
+                    (("pdl", self.pdl_producer, self.pdl_consumer),)
+                    if (self.pdl_producer or self.pdl_consumer)
+                    else ()
+                ),
+                self.small_m_splitk,
+                self.skip_empty_m_blocks,
+            )
+            + (
+                (("output_dtype", self.output_dtype),)
+                if self.output_dtype != self.element_dtype
                 else ()
-            ),
-            self.small_m_splitk,
-            self.skip_empty_m_blocks,
-        ) + (
-            (("output_dtype", self.output_dtype),)
-            if self.output_dtype != self.element_dtype
-            else ()
-        ) + (("prefill_whole_tiles",) if self.prefill_whole_tiles else ())
+            )
+            + (("prefill_whole_tiles",) if self.prefill_whole_tiles else ())
+        )
 
     @cute.jit
     def _activation_smem_permuted_offset(self, i: Int32) -> Int32:

@@ -387,9 +387,8 @@ class W4A16TopKSumKernel:
         )
         if cutlass.const_expr(self.full_rotation and not self.intermediate_hadamard):
             total = active_m * Int32(self.hidden_size // 128)
-            if (
-                not cutlass.const_expr(self.raw_routes)
-                and active_m >= Int32(_TOPK_SUM_PREFILL_MIN_M)
+            if not cutlass.const_expr(self.raw_routes) and active_m >= Int32(
+                _TOPK_SUM_PREFILL_MIN_M
             ):
                 self.kernel_full_rotation_warp_per_slab(
                     fc2_flat,
@@ -864,7 +863,9 @@ class W4A16TopKSumKernel:
                             raw_expert = route_expert_ids_flat[row]
                             if cutlass.const_expr(self.use_expert_map):
                                 expert = Int32(-1)
-                                mapped_src = local_expert_id(raw_expert, route_num_experts)
+                                mapped_src = local_expert_id(
+                                    raw_expert, route_num_experts
+                                )
                                 if mapped_src >= Int32(0):
                                     expert = local_expert_id(
                                         expert_map_flat[mapped_src], weight_num_experts

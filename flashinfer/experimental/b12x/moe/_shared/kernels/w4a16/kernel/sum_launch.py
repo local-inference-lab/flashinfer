@@ -247,7 +247,10 @@ def _w4a16_topk_sum_launch_flat(
     full_rotation = bool(full_rotation)
     intermediate_hadamard = bool(intermediate_hadamard)
     raw_routes = bool(raw_routes)
-    if launcher is not None and bool(getattr(launcher, "raw_routes", False)) != raw_routes:
+    if (
+        launcher is not None
+        and bool(getattr(launcher, "raw_routes", False)) != raw_routes
+    ):
         raise ValueError("prepared W4A16 top-k sum raw_routes differs from its binding")
     if launcher is not None and getattr(launcher, "element_dtype", None) not in (
         None,

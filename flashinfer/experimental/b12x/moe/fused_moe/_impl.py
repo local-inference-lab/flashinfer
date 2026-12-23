@@ -5359,7 +5359,8 @@ def _build_tp_moe_fp4_binding_from_views(
                 desired_out_dtype = _w4a16_element_dtype(output.dtype)
                 if (
                     topk_sum_launch is None
-                    or getattr(topk_sum_launch, "output_dtype", None) == desired_out_dtype
+                    or getattr(topk_sum_launch, "output_dtype", None)
+                    == desired_out_dtype
                 ):
                     output = output[:m]
                 else:

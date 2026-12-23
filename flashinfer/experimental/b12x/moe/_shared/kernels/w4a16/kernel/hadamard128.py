@@ -37,7 +37,9 @@ _HAD128_DTYPES = ("fp16", "bf16")
 def _normalize_had128_dtype(dtype_name: str) -> str:
     resolved = str(dtype_name).lower()
     if resolved not in _HAD128_DTYPES:
-        raise ValueError(f"had128 dtype must be one of {_HAD128_DTYPES}, got {dtype_name!r}")
+        raise ValueError(
+            f"had128 dtype must be one of {_HAD128_DTYPES}, got {dtype_name!r}"
+        )
     return resolved
 
 
@@ -128,9 +130,9 @@ class W4A16Hadamard128Kernel:
         if blk_idx < total_blocks:
             blk_in_row = blk_idx % blocks_per_row
             col_bytes = (blk_in_row * Int32(128) + lane * Int32(4)) * Int32(2)
-            elem_byte_off = (Int64(blk_idx) * Int64(128) + Int64(lane) * Int64(4)) * Int64(
-                2
-            )
+            elem_byte_off = (
+                Int64(blk_idx) * Int64(128) + Int64(lane) * Int64(4)
+            ) * Int64(2)
 
             x_base = Int64(x_ptr.toint())
             out_base = Int64(out_ptr.toint())
@@ -143,7 +145,9 @@ class W4A16Hadamard128Kernel:
                 v2, v3 = unpack_f16x2(xw1)
 
             if cutlass.const_expr(self.has_pre_scale):
-                pw0, pw1 = ld_global_nc_v2_u32(Int64(pre_ptr.toint()) + Int64(col_bytes))
+                pw0, pw1 = ld_global_nc_v2_u32(
+                    Int64(pre_ptr.toint()) + Int64(col_bytes)
+                )
                 p0, p1 = unpack_f16x2(pw0)
                 p2, p3 = unpack_f16x2(pw1)
                 v0 = v0 * p0
@@ -183,7 +187,9 @@ class W4A16Hadamard128Kernel:
             o3 = h3 * rs
 
             if cutlass.const_expr(self.has_post_scale):
-                sw0, sw1 = ld_global_nc_v2_u32(Int64(post_ptr.toint()) + Int64(col_bytes))
+                sw0, sw1 = ld_global_nc_v2_u32(
+                    Int64(post_ptr.toint()) + Int64(col_bytes)
+                )
                 sp0, sp1 = unpack_f16x2(sw0)
                 sp2, sp3 = unpack_f16x2(sw1)
                 o0 = o0 * sp0
@@ -289,7 +295,12 @@ def make_in_tree_hadamard_128(
             )
         in_dtype = _torch_had128_dtype_name(x.dtype)
         out_dtype = _torch_had128_dtype_name(out.dtype)
-        if not x.is_cuda or not out.is_cuda or not x.is_contiguous() or not out.is_contiguous():
+        if (
+            not x.is_cuda
+            or not out.is_cuda
+            or not x.is_contiguous()
+            or not out.is_contiguous()
+        ):
             raise ValueError("had_r_128 expects contiguous CUDA tensors")
         rows, cols = int(x.shape[0]), int(x.shape[1])
         if cols <= 0 or cols % 128 != 0:
@@ -355,8 +366,12 @@ def make_in_tree_hadamard_128(
                 cute.AddressSpace.gmem,
                 assumed_align=8,
             ),
-            make_ptr(cutlass.Float16, pre_addr, cute.AddressSpace.gmem, assumed_align=8),
-            make_ptr(cutlass.Float16, post_addr, cute.AddressSpace.gmem, assumed_align=8),
+            make_ptr(
+                cutlass.Float16, pre_addr, cute.AddressSpace.gmem, assumed_align=8
+            ),
+            make_ptr(
+                cutlass.Float16, post_addr, cute.AddressSpace.gmem, assumed_align=8
+            ),
             Int32(rows),
             Int32(cols // 128),
             cutlass.Float32(float(scale)),

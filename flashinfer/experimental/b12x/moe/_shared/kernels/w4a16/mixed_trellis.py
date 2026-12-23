@@ -109,7 +109,6 @@ class MixedTrellisCompileResult:
     route_pack_launches: object | None = None
 
 
-
 @dataclass(frozen=True, kw_only=True)
 class MixedTrellis3CompileResult(MixedTrellisCompileResult):
     """Launch metadata for three-tier mixed-bitrate Trellis execution."""

@@ -59,14 +59,20 @@ def _build_ergo_synthetic_layer(
         dn_bits_list.append(db)
         raw_up.append(
             torch.randint(
-                -32768, 32767, (h_tiles, inter // 16, trellis_tile_i16(ub)),
-                generator=gen, dtype=torch.int16,
+                -32768,
+                32767,
+                (h_tiles, inter // 16, trellis_tile_i16(ub)),
+                generator=gen,
+                dtype=torch.int16,
             )
         )
         raw_dn.append(
             torch.randint(
-                -32768, 32767, (inter // 16, h_tiles, trellis_tile_i16(db)),
-                generator=gen, dtype=torch.int16,
+                -32768,
+                32767,
+                (inter // 16, h_tiles, trellis_tile_i16(db)),
+                generator=gen,
+                dtype=torch.int16,
             )
         )
 
@@ -104,11 +110,16 @@ def _build_ergo_synthetic_layer(
     assert cursor == row_bytes
 
     if uniform:
-        rate = torch.tensor([trellis_uniform_rate_byte(tier_bits[0])], dtype=torch.uint8)
+        rate = torch.tensor(
+            [trellis_uniform_rate_byte(tier_bits[0])], dtype=torch.uint8
+        )
     else:
         rate = torch.tensor(
             [
-                [trellis_uniform_rate_byte(up_bits_list[e]), trellis_uniform_rate_byte(dn_bits_list[e])]
+                [
+                    trellis_uniform_rate_byte(up_bits_list[e]),
+                    trellis_uniform_rate_byte(dn_bits_list[e]),
+                ]
                 for e in range(num_experts)
             ],
             dtype=torch.uint8,
@@ -116,7 +127,17 @@ def _build_ergo_synthetic_layer(
     in_sc = (torch.randn((num_experts, hidden), generator=gen) * 0.08 + 1.0).half()
     inter_sc = (torch.randn((num_experts, 2, inter), generator=gen) * 0.08 + 1.0).half()
     out_sc = (torch.randn((num_experts, hidden), generator=gen) * 0.08 + 1.0).half()
-    return codes, rate, in_sc, inter_sc, out_sc, raw_up, raw_dn, up_bits_list, dn_bits_list
+    return (
+        codes,
+        rate,
+        in_sc,
+        inter_sc,
+        out_sc,
+        raw_up,
+        raw_dn,
+        up_bits_list,
+        dn_bits_list,
+    )
 
 
 @pytest.mark.skipif(not _sm12x_available(), reason="requires SM120/SM121 CUDA device")
@@ -206,7 +227,9 @@ def test_gpu_ergo_raw_routes_relu2_mul1_parity_and_cudagraph(
     # Mark an inactive route to verify zeroing.
     ids[0, -1] = -1
     w = torch.ones((m, top_k), dtype=torch.float32, device=device)
-    out = torch.full((m, top_k, hidden), float("nan"), dtype=torch.bfloat16, device=device)
+    out = torch.full(
+        (m, top_k, hidden), float("nan"), dtype=torch.bfloat16, device=device
+    )
 
     def _alloc(specs):
         return {
@@ -223,11 +246,22 @@ def test_gpu_ergo_raw_routes_relu2_mul1_parity_and_cudagraph(
 
     with PreparationSession(device=device, autotune=False, compile_workers=1) as sess:
         sess.prepare(
-            (ep.request(name=f"ergo_routes_{uniform}_{num_experts}_{m}", prepare_call=_make_call),)
+            (
+                ep.request(
+                    name=f"ergo_routes_{uniform}_{num_experts}_{m}",
+                    prepare_call=_make_call,
+                ),
+            )
         )
         scratch = _alloc(ep.scratch_specs())
         bnd = fused_moe.bind(
-            a=x, experts=pe, topk_weights=w, topk_ids=ids, output=out, scratch=scratch, plan=ep
+            a=x,
+            experts=pe,
+            topk_weights=w,
+            topk_ids=ids,
+            output=out,
+            scratch=scratch,
+            plan=ep,
         )
         for buf in scratch.values():
             buf.fill_(0xFF)
@@ -248,7 +282,11 @@ def test_gpu_ergo_raw_routes_relu2_mul1_parity_and_cudagraph(
     # Independent PyTorch reference parity on sampled active routes.
     lut = _mul1_lut_fp16(device)
     h128 = _hadamard_128(device)
-    in_sc_d, inter_sc_d, out_sc_d = in_sc.to(device), inter_sc.to(device), out_sc.to(device)
+    in_sc_d, inter_sc_d, out_sc_d = (
+        in_sc.to(device),
+        inter_sc.to(device),
+        out_sc.to(device),
+    )
     checked = 0
     for t in range(min(m, 2)):
         for r in range(min(top_k, 3)):
@@ -307,14 +345,24 @@ def test_gpu_ergo_raw_routes_fc2_gemm_bf16_overflow_parity_and_cudagraph(
     inter_sc.fill_(0.0)
     out_sc.fill_(1.0)
     w_up_base = _dequantize_mul1_matrix(
-        raw_up[0], up_bits_list[0], in_sc[0], torch.ones(inter, dtype=torch.float16), lut, h128
+        raw_up[0],
+        up_bits_list[0],
+        in_sc[0],
+        torch.ones(inter, dtype=torch.float16),
+        lut,
+        h128,
     )
     w_dn_base = _dequantize_mul1_matrix(
-        raw_dn[0], dn_bits_list[0], torch.ones(inter, dtype=torch.float16), out_sc[0], lut, h128
+        raw_dn[0],
+        dn_bits_list[0],
+        torch.ones(inter, dtype=torch.float16),
+        out_sc[0],
+        lut,
+        h128,
     )
-    w_dn_svh = (w_dn_base.transpose(0, 1).reshape(inter, hidden // 128, 128) @ h128).reshape(
-        inter, hidden
-    )
+    w_dn_svh = (
+        w_dn_base.transpose(0, 1).reshape(inter, hidden // 128, 128) @ h128
+    ).reshape(inter, hidden)
     # Align x with w_up row 0 (positive) and choose up_svh positive at channel c0 so only
     # channels aligned with w_dn_svh[:, 0] fire cleanly in relu2.
     x0 = torch.sign(w_up_base[0]).to(device=device, dtype=torch.float32)
@@ -326,7 +374,7 @@ def test_gpu_ergo_raw_routes_fc2_gemm_bf16_overflow_parity_and_cudagraph(
     assert int(pos_mask.sum()) >= 8
     target_act = 10_000.0
     up_svh_0 = torch.zeros(inter, dtype=torch.float32, device=device)
-    up_svh_0[pos_mask] = (target_act ** 0.5) / y_up_unit[pos_mask].clamp_min(1e-3)
+    up_svh_0[pos_mask] = (target_act**0.5) / y_up_unit[pos_mask].clamp_min(1e-3)
     # Clamp so fc1_gemm stays safely inside FP16 while relu2 hits ~10,000 per active channel;
     # scale up_svh and dn_suh carefully:
     # We want relu2 ~ 130,000 on at least one channel, and total fc2_gemm[:, 0] > 120,000.
@@ -335,7 +383,7 @@ def test_gpu_ergo_raw_routes_fc2_gemm_bf16_overflow_parity_and_cudagraph(
     top_ch = torch.nonzero(pos_mask, as_tuple=False).flatten()[:16]
     # Keep fc1_gemm modest by setting a small gain on 16 channels where relu2 ~ 15,000..130,000.
     up_svh_0.zero_()
-    up_svh_0[top_ch] = (140_000.0 ** 0.5) / y_up_unit[top_ch].clamp_min(1e-3)
+    up_svh_0[top_ch] = (140_000.0**0.5) / y_up_unit[top_ch].clamp_min(1e-3)
     # Use small dn_suh on the spike channels so fc2_rot < 50k while summing >120k in fc2_gemm.
     dn_suh_0 = torch.zeros(inter, dtype=torch.float32, device=device)
     dn_suh_0[top_ch] = 0.2
@@ -347,11 +395,17 @@ def test_gpu_ergo_raw_routes_fc2_gemm_bf16_overflow_parity_and_cudagraph(
     if float(fc2_gemm_0.abs().max()) < 120_000.0:
         gain = 140_000.0 / float(fc2_gemm_0.abs().max()).clamp_min(1e-6)
         dn_suh_0[top_ch] *= gain
-        fc2_rot_0 = ((act_0 * dn_suh_0).reshape(inter // 128, 128) @ h128).reshape(inter)
+        fc2_rot_0 = ((act_0 * dn_suh_0).reshape(inter // 128, 128) @ h128).reshape(
+            inter
+        )
         fc2_gemm_0 = act_0 @ (dn_suh_0.unsqueeze(1) * w_dn_svh)
     assert float(act_0.max()) > 100_000.0, f"act_0 max={float(act_0.max())}"
-    assert float(fc2_rot_0.abs().max()) < 60_000.0, f"fc2_rot max={float(fc2_rot_0.abs().max())}"
-    assert float(fc2_gemm_0.abs().max()) > 120_000.0, f"fc2_gemm max={float(fc2_gemm_0.abs().max())}"
+    assert float(fc2_rot_0.abs().max()) < 60_000.0, (
+        f"fc2_rot max={float(fc2_rot_0.abs().max())}"
+    )
+    assert float(fc2_gemm_0.abs().max()) > 120_000.0, (
+        f"fc2_gemm max={float(fc2_gemm_0.abs().max())}"
+    )
 
     inter_sc[0, 0] = up_svh_0.cpu().half()
     inter_sc[0, 1] = dn_suh_0.cpu().half()
@@ -397,7 +451,9 @@ def test_gpu_ergo_raw_routes_fc2_gemm_bf16_overflow_parity_and_cudagraph(
     )
     ids = torch.tensor([[0, 1]] * m, dtype=torch.int32, device=device)
     w = torch.ones((m, top_k), dtype=torch.float32, device=device)
-    out = torch.full((m, top_k, hidden), float("nan"), dtype=torch.bfloat16, device=device)
+    out = torch.full(
+        (m, top_k, hidden), float("nan"), dtype=torch.bfloat16, device=device
+    )
 
     def _alloc(specs):
         return {
@@ -418,7 +474,13 @@ def test_gpu_ergo_raw_routes_fc2_gemm_bf16_overflow_parity_and_cudagraph(
         )
         scratch = _alloc(ep.scratch_specs())
         bnd = fused_moe.bind(
-            a=x, experts=pe, topk_weights=w, topk_ids=ids, output=out, scratch=scratch, plan=ep
+            a=x,
+            experts=pe,
+            topk_weights=w,
+            topk_ids=ids,
+            output=out,
+            scratch=scratch,
+            plan=ep,
         )
         fused_moe.run(binding=bnd)
         torch.cuda.synchronize(device)
@@ -434,7 +496,11 @@ def test_gpu_ergo_raw_routes_fc2_gemm_bf16_overflow_parity_and_cudagraph(
         assert torch.isfinite(out).all()
         assert torch.equal(out, out_eager)
 
-    in_sc_d, inter_sc_d, out_sc_d = in_sc.to(device), inter_sc.to(device), out_sc.to(device)
+    in_sc_d, inter_sc_d, out_sc_d = (
+        in_sc.to(device),
+        inter_sc.to(device),
+        out_sc.to(device),
+    )
     w_up = _dequantize_mul1_matrix(
         raw_up[0], up_bits_list[0], in_sc_d[0], inter_sc_d[0, 0], lut, h128
     )

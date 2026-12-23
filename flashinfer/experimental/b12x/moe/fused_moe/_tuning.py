@@ -1532,7 +1532,9 @@ def validate_moe_decode_config(
         query.output_layout == "routes"
         and not query.split_fc1_scales
         and config.backend == "w4a16"
-        and (_uniform_trellis_w4a16_tunable(query) or _mixed_trellis_w4a16_tunable(query))
+        and (
+            _uniform_trellis_w4a16_tunable(query) or _mixed_trellis_w4a16_tunable(query)
+        )
         and not query.intermediate_hadamard
     )
     if (

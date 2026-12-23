@@ -139,7 +139,9 @@ def test_trellis_linear_mul1_in_tree_had128_and_cudagraph(
         )
 
     with PreparationSession(device=device, autotune=False, compile_workers=1) as sess:
-        sess.prepare((pl.request(name=f"tl_{k}_{n}_{bits}_{m}", prepare_call=_make_call),))
+        sess.prepare(
+            (pl.request(name=f"tl_{k}_{n}_{bits}_{m}", prepare_call=_make_call),)
+        )
         state = require_prepared(pl, "gemm.trellis_linear", device)
         assert len(state.__b12x_dependencies__) == 3  # gemm + had128_pre + had128_post
 
@@ -201,8 +203,7 @@ def test_in_tree_hadamard_128_bf16_io_avoids_fp16_overflow() -> None:
     assert torch.isfinite(out_f16).all()
 
     ref_pre = (
-        (x_bf16.float() * pre.float().unsqueeze(0))
-        .reshape(rows, cols // 128, 128)
+        (x_bf16.float() * pre.float().unsqueeze(0)).reshape(rows, cols // 128, 128)
         @ h128
     ).reshape(rows, cols)
     assert torch.allclose(out_f16.float(), ref_pre, atol=2e-2, rtol=2e-2)
@@ -217,9 +218,9 @@ def test_in_tree_hadamard_128_bf16_io_avoids_fp16_overflow() -> None:
     assert torch.isfinite(out_bf16).all()
     assert float(out_bf16.float().abs().max()) > 70_000.0
 
-    ref_post = (
-        y_f16.float().reshape(rows, cols // 128, 128) @ h128
-    ).reshape(rows, cols) * post.float().unsqueeze(0)
+    ref_post = (y_f16.float().reshape(rows, cols // 128, 128) @ h128).reshape(
+        rows, cols
+    ) * post.float().unsqueeze(0)
     assert torch.allclose(out_bf16.float(), ref_post, atol=1e3, rtol=2e-2)
 
 
@@ -335,7 +336,9 @@ def test_trellis_linear_mul1_bf16_gemm_output_overflow() -> None:
     # Pick scale so gemm_out_max ~ 120,000.
     scale = float(120_000.0 / gemm_unit.clamp_min(1e-6))
     x = (x_unit * scale).to(dtype=torch.bfloat16)
-    rot_max = float(((x.float() * suh.float()).reshape(m, k // 128, 128) @ h128).abs().max())
+    rot_max = float(
+        ((x.float() * suh.float()).reshape(m, k // 128, 128) @ h128).abs().max()
+    )
     assert rot_max < 60_000.0, f"rot_in unexpectedly large: {rot_max}"
     gemm_ref = x.float() @ w_svh
     assert float(gemm_ref.abs().max()) > 100_000.0
@@ -373,7 +376,9 @@ def test_trellis_linear_mul1_bf16_gemm_output_overflow() -> None:
         )
 
     with PreparationSession(device=device, autotune=False, compile_workers=1) as sess:
-        sess.prepare((pl.request(name="tl_bf16_gemm_out_overflow", prepare_call=_make_call),))
+        sess.prepare(
+            (pl.request(name="tl_bf16_gemm_out_overflow", prepare_call=_make_call),)
+        )
         state = require_prepared(pl, "gemm.trellis_linear", device)
         state.run(
             x,

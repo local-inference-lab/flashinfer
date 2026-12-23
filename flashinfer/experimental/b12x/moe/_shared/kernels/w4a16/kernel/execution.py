@@ -855,7 +855,9 @@ def run_w4a16_moe(
         else (m, hidden_size)
     )
     if tuple(output.shape) != expected_output_shape:
-        raise ValueError(f"output must have shape {expected_output_shape}, got {tuple(output.shape)}")
+        raise ValueError(
+            f"output must have shape {expected_output_shape}, got {tuple(output.shape)}"
+        )
     if expert_map is not None and int(expert_map.numel()) < int(prepared.num_experts):
         raise ValueError("expert_map cannot be shorter than the local expert count")
     if output_expert_map is not None and int(output_expert_map.numel()) < int(

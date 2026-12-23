@@ -274,6 +274,7 @@ def _compile_w4a16_gemm_launch(
     dense_route_fast_path: bool = False,
     route_slots: int | None = None,
     force_tile_config: tuple[int, int] | None = None,
+    output_dtype: str | None = None,
 ) -> _W4A16GemmLaunch:
     trellis_bits = normalize_trellis_bits(trellis_bits)
     planner_weight_bits = (
