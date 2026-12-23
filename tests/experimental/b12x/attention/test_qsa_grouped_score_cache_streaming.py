@@ -55,31 +55,33 @@ def test_qsa_grouped_score_cache_streaming_source_contract() -> None:
     tree = ast.parse(src, filename=str(_GROUPED_PATH))
 
     expected_ptx = {
-        "_ld_global_cs_u32": ("ld.global.cs.u32 $0, [$1];", "=r,l"),
-        "_ld_global_cs_bf16_to_f32": ("ld.global.cs.b16 b, [$1];", "=f,l"),
-        "_ld_global_cs_e4m3_to_f32": ("ld.global.cs.u8 r, [$1];", "=f,l"),
-        "_ld_global_cs_e4m3x2_to_bf16x2": ("ld.global.cs.b16 p, [$1];", "=r,l"),
+        "_ld_global_cs_u32": ("ld.global.cs.u32 $0, [$1];", "=r,l", True),
+        "_ld_global_cs_u16": ("ld.global.cs.u16 $0, [$1];", "=r,l", True),
+        "_ld_global_cs_bf16_to_f32": ("ld.global.cs.b16 b, [$1];", "=f,l", True),
+        "_ld_global_cs_e4m3_to_f32": ("ld.global.cs.u8 r, [$1];", "=f,l", True),
+        "_cvt_e4m3x2_to_bf16x2": ("cvt.rn.f16x2.e4m3x2 h2, p;", "=r,r", False),
     }
-    for fn_name, (ptx_sub, constraints) in expected_ptx.items():
+    for fn_name, (ptx_sub, constraints, side_effects) in expected_ptx.items():
         seg = ast.get_source_segment(src, _find_func(tree, fn_name)) or ""
         assert ptx_sub in seg, f"{fn_name} missing PTX {ptx_sub!r}"
         assert f'"{constraints}"' in seg
-        assert "has_side_effects=True" in seg
+        assert f"has_side_effects={side_effects}" in seg
 
     load_cache_calls = _called_names(
         _find_func(
-            tree, "load_cache_pair", class_name="_GroupedRepresentativeScoreKernel"
+            tree, "load_cache_pair_raw", class_name="_GroupedRepresentativeScoreKernel"
         )
     )
     assert "_ld_global_cs_u32" in load_cache_calls
-    assert "_ld_global_cs_e4m3x2_to_bf16x2" in load_cache_calls
+    assert "_ld_global_cs_u16" in load_cache_calls
 
     mma_calls = _called_names(
         _find_func(
             tree, "score_mma_grouped", class_name="_GroupedRepresentativeScoreKernel"
         )
     )
-    assert "load_cache_pair" in mma_calls
+    assert "load_cache_pair_raw" in mma_calls
+    assert "_cvt_e4m3x2_to_bf16x2" in mma_calls
     # Queries continue using default-cached load_pair.
     assert "load_pair" in mma_calls
 
