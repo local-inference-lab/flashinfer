@@ -157,6 +157,7 @@ from ._args import (
     load_arg_ptr,
 )
 from ._mhc_norm import (
+    EPILOGUE_COLLAPSE_FINAL_NORM_WITH_UNNORMED,
     EPILOGUE_FUSED_NEXT_PRE_ATTN,
     EPILOGUE_POST_ONLY,
     MHC_PARTIAL_STRIDE,
@@ -170,13 +171,16 @@ from ._tile_ar import (
     TILE_COLS,
     TILE_PACKS,
     encode_slot_mode,
+    resolve_and_validate_tile_ar_config,
     tile_ar_advance_epoch_direct,
     tile_ar_push_pack_oneshot,
     tile_ar_push_pack_rs,
     tile_ar_read_epoch_only,
     tile_ar_recv_tile_warp,
     tile_ar_slot_and_bank_offset,
+    validate_tile_ar_ipc_params,
 )
+from ._tuning import validate_decode_geometry
 from ._w4a8_layer import (
     GB202_MID_M_MAX_REGS,
     GB202_MID_M_MAX_TOKENS,
@@ -857,7 +861,7 @@ class TrellisMXPreFfnKernel:
         world_size: int = 4,
         rank: int = 0,
         max_tokens: int = 16,
-        transport: str = "oneshot",
+        transport: str | None = None,
         wire_mode: str = "bf16",
         p8_input_mode: str = "1plane",
         rp2_stride: int = 0,
@@ -884,40 +888,32 @@ class TrellisMXPreFfnKernel:
         num_banks: int = LAMPORT_NUM_BANKS,
         use_pdl: bool = True,
     ) -> None:
-        if hidden_size <= 0 or hidden_size % _H512_CHUNK != 0:
-            raise ValueError(
-                f"TrellisMX requires hidden_size % {_H512_CHUNK} == 0, got {hidden_size}"
-            )
-        if p8_input_mode not in ("1plane", "rp2"):
-            raise ValueError(f"unsupported p8_input_mode {p8_input_mode!r}")
-        if not 1 <= max_tokens <= GB202_MID_M_MAX_TOKENS:
-            raise ValueError(
-                f"max_tokens must be in [1, {GB202_MID_M_MAX_TOKENS}], got {max_tokens}"
-            )
-        if p8_input_mode == "rp2" and int(rp2_stride) < int(max_tokens):
-            raise ValueError(
-                f"p8_input_mode='rp2' requires rp2_stride >= max_tokens ({max_tokens}) "
-                f"to avoid plane overlap, got {rp2_stride}"
-            )
-        if int(local_groups) <= 0:
-            raise ValueError(f"local_groups must be >= 1, got {local_groups}")
-        if int(rank_dim) < 128 or int(rank_dim) % 128 != 0:
-            raise ValueError(
-                f"rank_dim must be a positive multiple of 128, got {rank_dim}"
-            )
-        if int(group_width) < 128 or int(group_width) % 128 != 0:
-            raise ValueError(
-                f"group_width must be a positive multiple of 128, got {group_width}"
-            )
-        if fuse_inv_rope and int(group_width) % int(head_dim) != 0:
-            raise ValueError(
-                f"fuse_inv_rope=True requires group_width % head_dim ({head_dim}) == 0, "
-                f"got {group_width}"
-            )
-        if shared_inter < 0 or (shared_inter > 0 and shared_inter % 64 != 0):
-            raise ValueError(
-                f"shared_inter must be 0 or a multiple of 64 >= 64, got {shared_inter}"
-            )
+        validate_decode_geometry(
+            backend="trellismx_p8",
+            hidden_size=hidden_size,
+            experts=experts,
+            top_k=top_k,
+            local_groups=local_groups,
+            rank_dim=rank_dim,
+            group_width=group_width,
+            shared_inter=shared_inter,
+            world_size=world_size,
+            rank=rank,
+            max_tokens=max_tokens,
+            fuse_inv_rope=fuse_inv_rope,
+            head_dim=head_dim,
+            nope_dim=nope_dim,
+            rope_dim=rope_dim,
+            has_attn_fn=True,
+            p8_input_mode=p8_input_mode,
+            rp2_stride=rp2_stride,
+        )
+        eff_transport, _, eff_wire_mode = resolve_and_validate_tile_ar_config(
+            world_size=world_size,
+            rank=rank,
+            transport=transport,
+            wire_mode=wire_mode,
+        )
         self.hidden_size = int(hidden_size)
         self.num_tiles = self.hidden_size // TILE_COLS
         self.num_h512 = self.hidden_size // _H512_CHUNK
@@ -931,8 +927,8 @@ class TrellisMXPreFfnKernel:
         self.world_size = int(world_size)
         self.rank = int(rank)
         self.max_tokens = int(max_tokens)
-        self.transport = str(transport)
-        self.wire_mode = str(wire_mode)
+        self.transport = eff_transport
+        self.wire_mode = eff_wire_mode
         self.p8_input_mode = str(p8_input_mode)
         self.rp2_stride = int(rp2_stride)
         self.has_token_scale = bool(has_token_scale)
@@ -2935,7 +2931,7 @@ class TrellisMXPostFfnKernel:
         rank: int = 0,
         max_tokens: int = 16,
         fp16_route_output: bool = False,
-        transport: str = "oneshot",
+        transport: str | None = None,
         wire_mode: str = "bf16",
         epilogue_mode: int = EPILOGUE_FUSED_NEXT_PRE_ATTN,
         run_ffn_fn: bool = True,
@@ -2952,26 +2948,33 @@ class TrellisMXPostFfnKernel:
         num_banks: int = LAMPORT_NUM_BANKS,
         use_pdl: bool = True,
     ) -> None:
-        if hidden_size <= 0 or hidden_size % _H512_CHUNK != 0:
-            raise ValueError(
-                f"TrellisMX PostFfn requires hidden_size % {_H512_CHUNK} == 0, got {hidden_size}"
-            )
         if epilogue_mode not in VALID_EPILOGUE_MODES:
             raise ValueError(f"invalid epilogue_mode {epilogue_mode!r}")
-        if not 1 <= max_tokens <= GB202_MID_M_MAX_TOKENS:
-            raise ValueError(
-                f"max_tokens must be in [1, {GB202_MID_M_MAX_TOKENS}], got {max_tokens}"
-            )
+        validate_decode_geometry(
+            backend="trellismx_p8",
+            hidden_size=hidden_size,
+            experts=experts,
+            top_k=top_k,
+            local_groups=local_groups,
+            rank_dim=rank_dim,
+            shared_inter=shared_inter,
+            world_size=world_size,
+            rank=rank,
+            max_tokens=max_tokens,
+            check_wo=False,
+        )
         if int(local_groups) <= 0:
             raise ValueError(f"local_groups must be >= 1, got {local_groups}")
         if int(rank_dim) < 128 or int(rank_dim) % 128 != 0:
             raise ValueError(
                 f"rank_dim must be a positive multiple of 128, got {rank_dim}"
             )
-        if shared_inter < 0 or (shared_inter > 0 and shared_inter % 64 != 0):
-            raise ValueError(
-                f"shared_inter must be 0 or a multiple of 64 >= 64, got {shared_inter}"
-            )
+        eff_transport, _, eff_wire_mode = resolve_and_validate_tile_ar_config(
+            world_size=world_size,
+            rank=rank,
+            transport=transport,
+            wire_mode=wire_mode,
+        )
         self.hidden_size = int(hidden_size)
         self.num_tiles = self.hidden_size // TILE_COLS
         self.num_h512 = self.hidden_size // _H512_CHUNK
@@ -2985,8 +2988,8 @@ class TrellisMXPostFfnKernel:
         self.rank = int(rank)
         self.max_tokens = int(max_tokens)
         self.fp16_route_output = bool(fp16_route_output)
-        self.transport = str(transport)
-        self.wire_mode = str(wire_mode)
+        self.transport = eff_transport
+        self.wire_mode = eff_wire_mode
         self.epilogue_mode = int(epilogue_mode)
         self.run_ffn_fn = bool(run_ffn_fn)
         self.write_stream_mean = bool(write_stream_mean)
@@ -4525,7 +4528,7 @@ def _compile_trellismx_decode_pre_ffn_cubin(
     shared_inter: int = 0,
     world_size: int = 4,
     max_tokens: int = 16,
-    transport: str = "oneshot",
+    transport: str | None = None,
     wire_mode: str = "bf16",
     p8_input_mode: str = "1plane",
     rp2_stride: int = 0,
@@ -4550,6 +4553,12 @@ def _compile_trellismx_decode_pre_ffn_cubin(
     num_banks: int = LAMPORT_NUM_BANKS,
     use_pdl: bool = True,
 ):
+    eff_transport, _, eff_wire_mode = resolve_and_validate_tile_ar_config(
+        world_size=world_size,
+        rank=0,
+        transport=transport,
+        wire_mode=wire_mode,
+    )
     kernel = TrellisMXPreFfnKernel(
         hidden_size=hidden_size,
         experts=experts,
@@ -4561,8 +4570,8 @@ def _compile_trellismx_decode_pre_ffn_cubin(
         world_size=world_size,
         rank=0,
         max_tokens=max_tokens,
-        transport=transport,
-        wire_mode=wire_mode,
+        transport=eff_transport,
+        wire_mode=eff_wire_mode,
         p8_input_mode=p8_input_mode,
         rp2_stride=rp2_stride,
         has_token_scale=has_token_scale,
@@ -4612,8 +4621,8 @@ def _compile_trellismx_decode_pre_ffn_cubin(
         shared_inter,
         world_size,
         max_tokens,
-        transport,
-        wire_mode,
+        eff_transport,
+        eff_wire_mode,
         p8_input_mode,
         rp2_stride,
         has_token_scale,
@@ -4643,7 +4652,7 @@ def _compile_trellismx_decode_pre_ffn_cubin(
             *fake_args,
             current_cuda_stream(),
             compile_spec=KernelCompileSpec.from_key(
-                "decode.trellismx_pre_ffn", 19, key
+                "decode.trellismx_pre_ffn", 20, key
             ),
             options=f"--opt-level 3 --ptxas-options=--maxrregcount={kernel.max_rregcount}",
         )
@@ -4669,7 +4678,7 @@ def compile_trellismx_decode_pre_ffn(
     world_size: int = 4,
     rank: int = 0,
     max_tokens: int = 16,
-    transport: str = "oneshot",
+    transport: str | None = None,
     wire_mode: str = "bf16",
     p8_input_mode: str = "1plane",
     rp2_stride: int = 0,
@@ -4696,6 +4705,12 @@ def compile_trellismx_decode_pre_ffn(
     num_banks: int = LAMPORT_NUM_BANKS,
     use_pdl: bool = True,
 ):
+    eff_transport, _, eff_wire_mode = resolve_and_validate_tile_ar_config(
+        world_size=world_size,
+        rank=rank,
+        transport=transport,
+        wire_mode=wire_mode,
+    )
     bundle = _compile_trellismx_decode_pre_ffn_cubin(
         ordinal,
         hidden_size=hidden_size,
@@ -4707,8 +4722,8 @@ def compile_trellismx_decode_pre_ffn(
         shared_inter=shared_inter,
         world_size=world_size,
         max_tokens=max_tokens,
-        transport=transport,
-        wire_mode=wire_mode,
+        transport=eff_transport,
+        wire_mode=eff_wire_mode,
         p8_input_mode=p8_input_mode,
         rp2_stride=rp2_stride,
         has_token_scale=has_token_scale,
@@ -4801,25 +4816,68 @@ def compile_trellismx_decode_pre_ffn(
                 f"TrellisMXPreFfnKernel scratch buffer too small: {scratch_bytes} B < "
                 f"required {layout.total_bytes} B"
             )
-        if kernel.world_size > 1 and (
-            int(peer_table_address) <= 0
-            or int(signal_table_address) <= 0
-            or int(shard_packs) <= 0
-            or int(region_packs) <= 0
-        ):
+        missing_tensors: list[str] = []
+        if kernel.fuse_inv_rope:
+            if positions is None:
+                missing_tensors.append("positions")
+            if cos_sin is None:
+                missing_tensors.append("cos_sin")
+        if kernel.has_token_scale and token_scale is None:
+            missing_tensors.append("token_scale")
+        if kernel.has_correction_bias and correction_bias is None:
+            missing_tensors.append("correction_bias")
+        if kernel.has_image_bias:
+            if image_bias is None:
+                missing_tensors.append("image_bias")
+            if image_mask is None:
+                missing_tensors.append("image_mask")
+        if kernel.has_valid_tokens and num_valid_tokens is None:
+            missing_tensors.append("num_valid_tokens")
+        if kernel.has_shared_expert:
+            if sh_gu_w is None:
+                missing_tensors.append("sh_gu_w")
+            if sh_gu_s is None:
+                missing_tensors.append("sh_gu_s")
+        if missing_tensors:
             raise ValueError(
-                "TrellisMXPreFfnKernel with world_size > 1 requires positive "
-                "peer_table_address, signal_table_address, shard_packs, and region_packs"
+                "TrellisMXPreFfnKernel missing required tensor(s) for compiled features: "
+                + ", ".join(missing_tensors)
             )
-        if kernel.p8_input_mode == "rp2":
-            req_pa_bytes = (int(kernel.rp2_stride) + m) * int(kernel.hidden_size)
-            pa_bytes = p8_packed_a.numel() * p8_packed_a.element_size()
-            if pa_bytes < req_pa_bytes:
-                raise ValueError(
-                    f"TrellisMXPreFfnKernel RP2 p8_packed_a buffer too small: "
-                    f"{pa_bytes} B < required {req_pa_bytes} B "
-                    f"(rp2_stride={kernel.rp2_stride}, rows={m})"
-                )
+        eff_slot_mode = slot_mode_i32 if slot_mode is None else slot_mode
+        validate_tile_ar_ipc_params(
+            label="TrellisMXPreFfnKernel",
+            world_size=kernel.world_size,
+            tokens=m,
+            hidden_size=kernel.hidden_size,
+            two_shot=(kernel.transport == "rsag"),
+            num_banks=kernel.num_banks,
+            peer_table_address=peer_table_address,
+            signal_table_address=signal_table_address,
+            shard_packs=shard_packs,
+            region_packs=region_packs,
+            bank_stride_packs=bank_stride_packs,
+            ag_off_packs=ag_off_packs,
+            slot_mode=eff_slot_mode,
+        )
+        req_p8_rows = (
+            (int(kernel.rp2_stride) + m) if kernel.p8_input_mode == "rp2" else m
+        )
+        req_pa_bytes = req_p8_rows * int(kernel.hidden_size)
+        pa_bytes = p8_packed_a.numel() * p8_packed_a.element_size()
+        if pa_bytes < req_pa_bytes:
+            raise ValueError(
+                f"TrellisMXPreFfnKernel {kernel.p8_input_mode} p8_packed_a buffer too small: "
+                f"{pa_bytes} B < required {req_pa_bytes} B "
+                f"(rp2_stride={kernel.rp2_stride}, rows={m})"
+            )
+        req_sf_bytes = req_p8_rows * (int(kernel.hidden_size) // 32)
+        sf_bytes = p8_scale_flat.numel() * p8_scale_flat.element_size()
+        if sf_bytes < req_sf_bytes:
+            raise ValueError(
+                f"TrellisMXPreFfnKernel {kernel.p8_input_mode} p8_scale_flat buffer too small: "
+                f"{sf_bytes} B < required {req_sf_bytes} B "
+                f"(rp2_stride={kernel.rp2_stride}, rows={m})"
+            )
         measured_bpsm = bundle.measured_bpsm
         if measured_bpsm is None and torch.cuda.is_initialized():
             measured_bpsm = query_persistent_blocks_per_sm(
@@ -4952,7 +5010,7 @@ def _compile_trellismx_decode_post_ffn_cubin(
     world_size: int = 4,
     max_tokens: int = 16,
     fp16_route_output: bool = False,
-    transport: str = "oneshot",
+    transport: str | None = None,
     wire_mode: str = "bf16",
     epilogue_mode: int = EPILOGUE_FUSED_NEXT_PRE_ATTN,
     run_ffn_fn: bool = True,
@@ -4967,6 +5025,12 @@ def _compile_trellismx_decode_post_ffn_cubin(
     num_banks: int = LAMPORT_NUM_BANKS,
     use_pdl: bool = True,
 ):
+    eff_transport, _, eff_wire_mode = resolve_and_validate_tile_ar_config(
+        world_size=world_size,
+        rank=0,
+        transport=transport,
+        wire_mode=wire_mode,
+    )
     kernel = TrellisMXPostFfnKernel(
         hidden_size=hidden_size,
         experts=experts,
@@ -4978,8 +5042,8 @@ def _compile_trellismx_decode_post_ffn_cubin(
         rank=0,
         max_tokens=max_tokens,
         fp16_route_output=fp16_route_output,
-        transport=transport,
-        wire_mode=wire_mode,
+        transport=eff_transport,
+        wire_mode=eff_wire_mode,
         epilogue_mode=epilogue_mode,
         run_ffn_fn=run_ffn_fn,
         write_stream_mean=write_stream_mean,
@@ -5017,8 +5081,8 @@ def _compile_trellismx_decode_post_ffn_cubin(
         world_size,
         max_tokens,
         fp16_route_output,
-        transport,
-        wire_mode,
+        eff_transport,
+        eff_wire_mode,
         epilogue_mode,
         run_ffn_fn,
         write_stream_mean,
@@ -5038,7 +5102,7 @@ def _compile_trellismx_decode_post_ffn_cubin(
             *fake_args,
             current_cuda_stream(),
             compile_spec=KernelCompileSpec.from_key(
-                "decode.trellismx_post_ffn", 14, key
+                "decode.trellismx_post_ffn", 15, key
             ),
             options=f"--opt-level 3 --ptxas-options=--maxrregcount={kernel.max_rregcount}",
         )
@@ -5064,7 +5128,7 @@ def compile_trellismx_decode_post_ffn(
     rank: int = 0,
     max_tokens: int = 16,
     fp16_route_output: bool = False,
-    transport: str = "oneshot",
+    transport: str | None = None,
     wire_mode: str = "bf16",
     epilogue_mode: int = EPILOGUE_FUSED_NEXT_PRE_ATTN,
     run_ffn_fn: bool = True,
@@ -5081,6 +5145,12 @@ def compile_trellismx_decode_post_ffn(
     num_banks: int = LAMPORT_NUM_BANKS,
     use_pdl: bool = True,
 ):
+    eff_transport, _, eff_wire_mode = resolve_and_validate_tile_ar_config(
+        world_size=world_size,
+        rank=rank,
+        transport=transport,
+        wire_mode=wire_mode,
+    )
     bundle = _compile_trellismx_decode_post_ffn_cubin(
         ordinal,
         hidden_size=hidden_size,
@@ -5092,8 +5162,8 @@ def compile_trellismx_decode_post_ffn(
         world_size=world_size,
         max_tokens=max_tokens,
         fp16_route_output=fp16_route_output,
-        transport=transport,
-        wire_mode=wire_mode,
+        transport=eff_transport,
+        wire_mode=eff_wire_mode,
         epilogue_mode=epilogue_mode,
         run_ffn_fn=run_ffn_fn,
         write_stream_mean=write_stream_mean,
@@ -5167,16 +5237,58 @@ def compile_trellismx_decode_post_ffn(
                 f"TrellisMXPostFfnKernel scratch buffer too small: {scratch_bytes} B < "
                 f"required {layout.total_bytes} B"
             )
-        if kernel.world_size > 1 and (
-            int(peer_table_address) <= 0
-            or int(signal_table_address) <= 0
-            or int(shard_packs) <= 0
-            or int(region_packs) <= 0
+        missing_tensors: list[str] = []
+        if kernel.has_shared_expert:
+            if sh_down_w is None:
+                missing_tensors.append("sh_down_w")
+            if sh_down_s is None:
+                missing_tensors.append("sh_down_s")
+        if kernel.run_ffn_fn:
+            for name, val in (
+                ("ffn_fn", ffn_fn),
+                ("ffn_scale", ffn_scale),
+                ("ffn_bias", ffn_bias),
+            ):
+                if val is None:
+                    missing_tensors.append(name)
+        else:
+            if ffn_post_in is None:
+                missing_tensors.append("ffn_post_in")
+            if ffn_comb_in is None:
+                missing_tensors.append("ffn_comb_in")
+        if kernel.write_stream_mean and stream_mean is None:
+            missing_tensors.append("stream_mean")
+        if kernel.epilogue_mode != EPILOGUE_POST_ONLY:
+            if next_norm_w is None:
+                missing_tensors.append("next_norm_w")
+            if next_y_norm is None:
+                missing_tensors.append("next_y_norm")
+        if (
+            kernel.epilogue_mode == EPILOGUE_COLLAPSE_FINAL_NORM_WITH_UNNORMED
+            and head_hidden is None
         ):
+            missing_tensors.append("head_hidden")
+        if missing_tensors:
             raise ValueError(
-                "TrellisMXPostFfnKernel with world_size > 1 requires positive "
-                "peer_table_address, signal_table_address, shard_packs, and region_packs"
+                "TrellisMXPostFfnKernel missing required tensor(s) for compiled features: "
+                + ", ".join(missing_tensors)
             )
+        eff_slot_mode = slot_mode_i32 if slot_mode is None else slot_mode
+        validate_tile_ar_ipc_params(
+            label="TrellisMXPostFfnKernel",
+            world_size=kernel.world_size,
+            tokens=m,
+            hidden_size=kernel.hidden_size,
+            two_shot=(kernel.transport == "rsag"),
+            num_banks=kernel.num_banks,
+            peer_table_address=peer_table_address,
+            signal_table_address=signal_table_address,
+            shard_packs=shard_packs,
+            region_packs=region_packs,
+            bank_stride_packs=bank_stride_packs,
+            ag_off_packs=ag_off_packs,
+            slot_mode=eff_slot_mode,
+        )
         route_bytes = route_output.numel() * route_output.element_size()
         req_route_bytes = (
             m

@@ -758,6 +758,21 @@ def test_decode_public_contracts_and_preparation():
     # Eager PCIe state.eager_slot must NOT advance when launch validation fails or m == 0.
     import b12x.comm.pcie.pcie_oneshot as pcie_oneshot
 
+    class _FakeCudaTensor:
+        def __init__(self, shape, *, ordinal: int = 0, element_size: int = 1):
+            self.shape = tuple(shape)
+            self.device = torch.device("cuda", ordinal)
+            self._element_size = element_size
+
+        def numel(self) -> int:
+            n = 1
+            for d in self.shape:
+                n *= d
+            return n
+
+        def element_size(self) -> int:
+            return self._element_size
+
     fake_ch_state = types.SimpleNamespace(
         eager_tables=(0x1000, 0x2000),
         eager_buffer_bytes=8 * 1024 * 1024,
@@ -768,7 +783,7 @@ def test_decode_public_contracts_and_preparation():
         slot_bias=0,
     )
     fake_channel = types.SimpleNamespace(
-        device=torch.device("cpu"),
+        device=torch.device("cuda", 0),
         world_size=2,
         rank=0,
         _ptr=1,
@@ -809,13 +824,35 @@ def test_decode_public_contracts_and_preparation():
         object.__setattr__(
             fake_plan,
             "_prepared",
-            types.SimpleNamespace(closed=False, state=good_state),
+            types.SimpleNamespace(
+                closed=False,
+                device=types.SimpleNamespace(ordinal=0),
+                state=good_state,
+            ),
         )
+        fake_scratch = _FakeCudaTensor((16,))
+        fake_resid = _FakeCudaTensor((2, 4, 5120))
+        fake_resid_empty = _FakeCudaTensor((0, 4, 5120))
+        fake_resid_big = _FakeCudaTensor((8, 4, 5120))
+
+        # Device mismatch on prepared plan fails closed in both W4A8 and TrellisMX ops.
+        for bad_resid in (
+            _FakeCudaTensor((2, 4, 5120), ordinal=1),
+            torch.empty((2, 4, 5120)),
+        ):
+            with pytest.raises(ValueError, match="plan and tensor device differ"):
+                decode_ops.run_w4a8_decode_layer(
+                    fake_plan,
+                    scratch=fake_scratch,
+                    resid_in=bad_resid,
+                    channel=fake_channel,
+                )
+
         with pytest.raises(ValueError, match="conflicting with validated channel"):
             decode_ops.run_w4a8_decode_layer(
                 fake_plan,
-                scratch=torch.empty(16, dtype=torch.uint8),
-                resid_in=torch.empty((2, 4, 5120)),
+                scratch=fake_scratch,
+                resid_in=fake_resid,
                 channel=fake_channel,
                 bank_stride_packs=0,
             )
@@ -824,9 +861,9 @@ def test_decode_public_contracts_and_preparation():
         with pytest.raises(ValueError, match="runner rejected launch"):
             decode_ops.run_w4a8_decode_layer(
                 fake_plan,
-                scratch=torch.empty(16, dtype=torch.uint8),
+                scratch=fake_scratch,
                 channel=fake_channel,
-                resid_in=torch.empty((2, 4, 5120)),
+                resid_in=fake_resid,
                 fail_runner=True,
             )
         assert fake_ch_state.eager_slot == 0
@@ -834,26 +871,26 @@ def test_decode_public_contracts_and_preparation():
         # 3) Zero-token early return (m == 0) does not mutate eager_slot.
         decode_ops.run_w4a8_decode_layer(
             fake_plan,
-            scratch=torch.empty(16, dtype=torch.uint8),
+            scratch=fake_scratch,
             channel=fake_channel,
-            resid_in=torch.empty((0, 4, 5120)),
+            resid_in=fake_resid_empty,
         )
         assert fake_ch_state.eager_slot == 0
 
         # 4) Successful non-empty eager launch advances eager_slot exactly once (slot 0 then slot 1).
         decode_ops.run_w4a8_decode_layer(
             fake_plan,
-            scratch=torch.empty(16, dtype=torch.uint8),
+            scratch=fake_scratch,
             channel=fake_channel,
-            resid_in=torch.empty((2, 4, 5120)),
+            resid_in=fake_resid,
         )
         assert fake_ch_state.eager_slot == 1
         assert calls[-1]["peer_table_address"] == 0x1000
         decode_ops.run_w4a8_decode_layer(
             fake_plan,
-            scratch=torch.empty(16, dtype=torch.uint8),
+            scratch=fake_scratch,
             channel=fake_channel,
-            resid_in=torch.empty((2, 4, 5120)),
+            resid_in=fake_resid,
         )
         assert fake_ch_state.eager_slot == 2
         assert calls[-1]["peer_table_address"] == 0x2000
@@ -924,16 +961,38 @@ def test_decode_public_contracts_and_preparation():
         )
         tmx_plan = decode.plan_decode_layer(q_tmx, override=cfg_no_pdl)
         object.__setattr__(
-            tmx_plan, "_prepared", types.SimpleNamespace(closed=False, state=tmx_state)
+            tmx_plan,
+            "_prepared",
+            types.SimpleNamespace(
+                closed=False,
+                device=types.SimpleNamespace(ordinal=0),
+                state=tmx_state,
+            ),
         )
+        for bad_resid in (
+            _FakeCudaTensor((2, 4, 5120), ordinal=1),
+            torch.empty((2, 4, 5120)),
+        ):
+            with pytest.raises(ValueError, match="plan and tensor device differ"):
+                decode_ops.run_trellismx_decode_layer(
+                    tmx_plan,
+                    p8_moe=fake_p8_moe,
+                    p8_scratch=fake_scratch,
+                    scratch=fake_scratch,
+                    resid_in=bad_resid,
+                    resid_out=fake_resid,
+                    channel=fake_channel,
+                    pre_kwargs={},
+                    post_kwargs={},
+                )
         with pytest.raises(ValueError, match="conflicting with validated channel"):
             decode_ops.run_trellismx_decode_layer(
                 tmx_plan,
                 p8_moe=fake_p8_moe,
-                p8_scratch=torch.empty(16, dtype=torch.uint8),
-                scratch=torch.empty(16, dtype=torch.uint8),
-                resid_in=torch.empty((2, 4, 5120)),
-                resid_out=torch.empty((2, 4, 5120)),
+                p8_scratch=fake_scratch,
+                scratch=fake_scratch,
+                resid_in=fake_resid,
+                resid_out=fake_resid,
                 channel=fake_channel,
                 pre_kwargs={},
                 post_kwargs={"bank_stride_packs": 0},
@@ -943,10 +1002,10 @@ def test_decode_public_contracts_and_preparation():
             decode_ops.run_trellismx_decode_layer(
                 tmx_plan,
                 p8_moe=fake_p8_moe,
-                p8_scratch=torch.empty(16, dtype=torch.uint8),
-                scratch=torch.empty(16, dtype=torch.uint8),
-                resid_in=torch.empty((8, 4, 5120)),
-                resid_out=torch.empty((8, 4, 5120)),
+                p8_scratch=fake_scratch,
+                scratch=fake_scratch,
+                resid_in=fake_resid_big,
+                resid_out=fake_resid_big,
                 channel=fake_channel,
                 pre_kwargs={},
                 post_kwargs={},
@@ -955,10 +1014,10 @@ def test_decode_public_contracts_and_preparation():
         decode_ops.run_trellismx_decode_layer(
             tmx_plan,
             p8_moe=fake_p8_moe,
-            p8_scratch=torch.empty(16, dtype=torch.uint8),
-            scratch=torch.empty(16, dtype=torch.uint8),
-            resid_in=torch.empty((2, 4, 5120)),
-            resid_out=torch.empty((2, 4, 5120)),
+            p8_scratch=fake_scratch,
+            scratch=fake_scratch,
+            resid_in=fake_resid,
+            resid_out=fake_resid,
             channel=fake_channel,
             pre_kwargs={},
             post_kwargs={},
@@ -976,10 +1035,10 @@ def test_decode_public_contracts_and_preparation():
         decode_ops.run_trellismx_decode_layer(
             tmx_plan,
             p8_moe=fake_p8_moe,
-            p8_scratch=torch.empty(16, dtype=torch.uint8),
-            scratch=torch.empty(16, dtype=torch.uint8),
-            resid_in=torch.empty((0, 4, 5120)),
-            resid_out=torch.empty((0, 4, 5120)),
+            p8_scratch=fake_scratch,
+            scratch=fake_scratch,
+            resid_in=fake_resid_empty,
+            resid_out=fake_resid_empty,
             channel=fake_channel,
             pre_kwargs={},
             post_kwargs={},
@@ -1007,10 +1066,10 @@ def test_decode_public_contracts_and_preparation():
                     decode_ops.run_trellismx_decode_layer(
                         tmx_plan,
                         p8_moe=fake_p8_moe,
-                        p8_scratch=torch.empty(16, dtype=torch.uint8),
-                        scratch=torch.empty(16, dtype=torch.uint8),
-                        resid_in=torch.empty((2, 4, 5120)),
-                        resid_out=torch.empty((2, 4, 5120)),
+                        p8_scratch=fake_scratch,
+                        scratch=fake_scratch,
+                        resid_in=fake_resid,
+                        resid_out=fake_resid,
                         channel=fake_channel,
                         pre_kwargs={},
                         post_kwargs={},
@@ -1020,43 +1079,170 @@ def test_decode_public_contracts_and_preparation():
             finally:
                 p8_view_meta[field] = orig_val
 
-        # 8) Multi-GPU IPC validation: missing channel without raw IPC, mismatched
-        #    world_size/rank/device, and conflicting TrellisMX streams fail before launch.
+        # 8) Multi-GPU IPC validation: missing channel without raw IPC, raw IPC capacity/bank/slot_mode
+        #    checks, mismatched world_size/rank/device, and conflicting TrellisMX streams fail before launch.
         with pytest.raises(ValueError, match="raw IPC"):
             decode_ops.run_w4a8_decode_layer(
                 fake_plan,
-                scratch=torch.empty(16, dtype=torch.uint8),
-                resid_in=torch.empty((2, 4, 5120)),
+                scratch=fake_scratch,
+                resid_in=fake_resid,
                 channel=None,
             )
         with pytest.raises(ValueError, match="raw IPC"):
             decode_ops.run_trellismx_decode_layer(
                 tmx_plan,
                 p8_moe=fake_p8_moe,
-                p8_scratch=torch.empty(16, dtype=torch.uint8),
-                scratch=torch.empty(16, dtype=torch.uint8),
-                resid_in=torch.empty((2, 4, 5120)),
-                resid_out=torch.empty((2, 4, 5120)),
+                p8_scratch=fake_scratch,
+                scratch=fake_scratch,
+                resid_in=fake_resid,
+                resid_out=fake_resid,
                 channel=None,
                 pre_kwargs={},
                 post_kwargs={},
             )
+        # Raw IPC capacity & geometry enforcement (q_tp2 max_tokens=16 -> bank_packs=10240, 3-bank=30720):
+        # a) undersized shard_packs (< 10240)
+        with pytest.raises(ValueError, match="too small"):
+            decode_ops.run_w4a8_decode_layer(
+                fake_plan,
+                scratch=fake_scratch,
+                resid_in=fake_resid,
+                channel=None,
+                peer_table_address=0x1000,
+                signal_table_address=0x2000,
+                shard_packs=4096,
+                region_packs=8192,
+                bank_stride_packs=10240,
+            )
+        # b) region_packs < shard_packs
+        with pytest.raises(ValueError, match="region_packs"):
+            decode_ops.run_w4a8_decode_layer(
+                fake_plan,
+                scratch=fake_scratch,
+                resid_in=fake_resid,
+                channel=None,
+                peer_table_address=0x1000,
+                signal_table_address=0x2000,
+                shard_packs=32768,
+                region_packs=16384,
+                bank_stride_packs=10240,
+            )
+        # c) missing/undersized bank_stride_packs for compiled 3-bank plan
+        with pytest.raises(ValueError, match="bank_stride_packs"):
+            decode_ops.run_w4a8_decode_layer(
+                fake_plan,
+                scratch=fake_scratch,
+                resid_in=fake_resid,
+                channel=None,
+                peer_table_address=0x1000,
+                signal_table_address=0x2000,
+                shard_packs=32768,
+                region_packs=32768,
+                bank_stride_packs=0,
+            )
+        # d) invalid slot_mode
+        with pytest.raises(ValueError, match="slot_mode"):
+            decode_ops.run_w4a8_decode_layer(
+                fake_plan,
+                scratch=fake_scratch,
+                resid_in=fake_resid,
+                channel=None,
+                peer_table_address=0x1000,
+                signal_table_address=0x2000,
+                shard_packs=32768,
+                region_packs=32768,
+                bank_stride_packs=10240,
+                slot_mode=3,
+            )
+        # e) eager dual-AR single-bank rejection on raw IPC (slot_mode=0)
+        one_bank_state = PreparedDecodeState(
+            query=q_tp2,
+            config=DecodeLayerConfig(transport="oneshot", use_pdl=False),
+            layout=_build_layout(q_tp2),
+            runner=types.SimpleNamespace(
+                kernel=types.SimpleNamespace(num_banks=1, max_tokens=16),
+                layout=types.SimpleNamespace(total_bytes=16),
+                __call__=lambda **kw: None,
+            ),
+            post_runner=None,
+        )
+        one_bank_plan = decode.plan_decode_layer(
+            q_tp2, num_banks=1, device_slot_selection=False, override=cfg_no_pdl
+        )
+        object.__setattr__(
+            one_bank_plan,
+            "_prepared",
+            types.SimpleNamespace(
+                closed=False,
+                device=types.SimpleNamespace(ordinal=0),
+                state=one_bank_state,
+            ),
+        )
+        with pytest.raises(ValueError, match="eager single-launch dual-AR"):
+            decode_ops.run_w4a8_decode_layer(
+                one_bank_plan,
+                scratch=fake_scratch,
+                resid_in=fake_resid,
+                channel=None,
+                peer_table_address=0x1000,
+                signal_table_address=0x2000,
+                shard_packs=16384,
+                region_packs=16384,
+                bank_stride_packs=0,
+                slot_mode=0,
+            )
+        # f) use_pdl=True with 1-bank raw IPC rejection
+        pdl_one_bank_state = PreparedDecodeState(
+            query=q_tp2,
+            config=DecodeLayerConfig(transport="oneshot", use_pdl=True),
+            layout=_build_layout(q_tp2),
+            runner=one_bank_state.runner,
+            post_runner=None,
+        )
+        pdl_one_bank_plan = decode.plan_decode_layer(
+            q_tp2,
+            num_banks=1,
+            override=DecodeLayerConfig(transport="oneshot", use_pdl=True),
+        )
+        object.__setattr__(
+            pdl_one_bank_plan,
+            "_prepared",
+            types.SimpleNamespace(
+                closed=False,
+                device=types.SimpleNamespace(ordinal=0),
+                state=pdl_one_bank_state,
+            ),
+        )
+        with pytest.raises(ValueError, match="PDL-enabled decode"):
+            decode_ops.run_w4a8_decode_layer(
+                pdl_one_bank_plan,
+                scratch=fake_scratch,
+                resid_in=fake_resid,
+                channel=None,
+                peer_table_address=0x1000,
+                signal_table_address=0x2000,
+                shard_packs=16384,
+                region_packs=16384,
+                bank_stride_packs=0,
+                slot_mode=1,
+            )
+
         bad_ws_ch = types.SimpleNamespace(
-            device=torch.device("cpu"),
+            device=torch.device("cuda", 0),
             world_size=4,
             rank=0,
             _ptr=1,
             _ext=fake_channel._ext,
         )
         bad_rank_ch = types.SimpleNamespace(
-            device=torch.device("cpu"),
+            device=torch.device("cuda", 0),
             world_size=2,
             rank=1,
             _ptr=1,
             _ext=fake_channel._ext,
         )
         bad_dev_ch = types.SimpleNamespace(
-            device=torch.device("cuda", 0),
+            device=torch.device("cuda", 1),
             world_size=2,
             rank=0,
             _ptr=1,
@@ -1070,18 +1256,18 @@ def test_decode_public_contracts_and_preparation():
             with pytest.raises(ValueError, match=pat):
                 decode_ops.run_w4a8_decode_layer(
                     fake_plan,
-                    scratch=torch.empty(16, dtype=torch.uint8),
-                    resid_in=torch.empty((2, 4, 5120)),
+                    scratch=fake_scratch,
+                    resid_in=fake_resid,
                     channel=bad_ch,
                 )
             with pytest.raises(ValueError, match=pat):
                 decode_ops.run_trellismx_decode_layer(
                     tmx_plan,
                     p8_moe=fake_p8_moe,
-                    p8_scratch=torch.empty(16, dtype=torch.uint8),
-                    scratch=torch.empty(16, dtype=torch.uint8),
-                    resid_in=torch.empty((2, 4, 5120)),
-                    resid_out=torch.empty((2, 4, 5120)),
+                    p8_scratch=fake_scratch,
+                    scratch=fake_scratch,
+                    resid_in=fake_resid,
+                    resid_out=fake_resid,
                     channel=bad_ch,
                     pre_kwargs={},
                     post_kwargs={},
@@ -1090,10 +1276,10 @@ def test_decode_public_contracts_and_preparation():
             decode_ops.run_trellismx_decode_layer(
                 tmx_plan,
                 p8_moe=fake_p8_moe,
-                p8_scratch=torch.empty(16, dtype=torch.uint8),
-                scratch=torch.empty(16, dtype=torch.uint8),
-                resid_in=torch.empty((2, 4, 5120)),
-                resid_out=torch.empty((2, 4, 5120)),
+                p8_scratch=fake_scratch,
+                scratch=fake_scratch,
+                resid_in=fake_resid,
+                resid_out=fake_resid,
                 channel=fake_channel,
                 pre_kwargs={"stream": 101},
                 post_kwargs={"stream": 202},
@@ -1102,10 +1288,10 @@ def test_decode_public_contracts_and_preparation():
             decode_ops.run_trellismx_decode_layer(
                 tmx_plan,
                 p8_moe=fake_p8_moe,
-                p8_scratch=torch.empty(16, dtype=torch.uint8),
-                scratch=torch.empty(16, dtype=torch.uint8),
-                resid_in=torch.empty((2, 4, 5120)),
-                resid_out=torch.empty((2, 4, 5120)),
+                p8_scratch=fake_scratch,
+                scratch=fake_scratch,
+                resid_in=fake_resid,
+                resid_out=fake_resid,
                 channel=fake_channel,
                 pre_kwargs={"stream": 101},
                 post_kwargs={},
@@ -1116,10 +1302,10 @@ def test_decode_public_contracts_and_preparation():
         decode_ops.run_trellismx_decode_layer(
             tmx_plan,
             p8_moe=fake_p8_moe,
-            p8_scratch=torch.empty(16, dtype=torch.uint8),
-            scratch=torch.empty(16, dtype=torch.uint8),
-            resid_in=torch.empty((2, 4, 5120)),
-            resid_out=torch.empty((2, 4, 5120)),
+            p8_scratch=fake_scratch,
+            scratch=fake_scratch,
+            resid_in=fake_resid,
+            resid_out=fake_resid,
             channel=fake_channel,
             stream=303,
             pre_kwargs={},
@@ -1127,10 +1313,46 @@ def test_decode_public_contracts_and_preparation():
         )
         assert tmx_calls[-2][1]["stream"] == 303
         assert tmx_calls[-1][1]["stream"] == 303
+
+        # Integer stream 0 and 1 resolve to torch.cuda.default_stream (NEVER ExternalStream(0)!),
+        # and cudaStreamPerThread (2) is rejected.
+        fake_default = types.SimpleNamespace(
+            cuda_stream=0, device=torch.device("cuda", 0)
+        )
+        fake_side = types.SimpleNamespace(
+            cuda_stream=999, device=torch.device("cuda", 0)
+        )
+        ext_calls: list[int] = []
+        orig_avail = torch.cuda.is_available
+        orig_def = torch.cuda.default_stream
+        orig_cur = torch.cuda.current_stream
+        orig_ext = torch.cuda.ExternalStream
+        try:
+            torch.cuda.is_available = lambda: True
+            torch.cuda.default_stream = lambda _d=None: fake_default
+            torch.cuda.current_stream = lambda _d=None: fake_side
+            torch.cuda.ExternalStream = lambda h, device=None: (
+                ext_calls.append(int(h))
+                or types.SimpleNamespace(cuda_stream=int(h), device=device)
+            )
+            for sentinel in (0, 1):
+                obj, h = decode_ops._normalize_stream(sentinel, torch.device("cuda", 0))
+                assert obj is fake_default and h == 0
+            assert ext_calls == []
+            with pytest.raises(ValueError, match="cudaStreamPerThread"):
+                decode_ops._normalize_stream(2, torch.device("cuda", 0))
+            obj_ext, h_ext = decode_ops._normalize_stream(4444, torch.device("cuda", 0))
+            assert h_ext == 4444 and ext_calls == [4444]
+        finally:
+            torch.cuda.is_available = orig_avail
+            torch.cuda.default_stream = orig_def
+            torch.cuda.current_stream = orig_cur
+            torch.cuda.ExternalStream = orig_ext
     finally:
         pcie_oneshot._is_current_stream_capturing = orig_is_capturing
 
-    # api.is_supported validates shared_inter % 64 == 0 and backend-specific hidden_size alignment.
+    # api.is_supported validates shared_inter, backend-specific hidden_size, inter_local,
+    # fuse_inv_rope/head_dim, experts, and top_k consistently with plan_decode_layer.
     orig_get_cap = torch.cuda.get_device_capability
     try:
         torch.cuda.get_device_capability = lambda _dev=None: (12, 0)
@@ -1156,8 +1378,145 @@ def test_decode_public_contracts_and_preparation():
             )
             is True
         )
+        # trellismx_p8 must NOT enforce W4A8 inter_local check.
+        assert (
+            decode.is_supported(
+                torch.device("cuda", 0),
+                backend="trellismx_p8",
+                inter_local=0,
+            )
+            is True
+        )
+        assert (
+            decode.is_supported(
+                torch.device("cuda", 0),
+                backend="w4a8",
+                inter_local=32,
+            )
+            is False
+        )
+        # group_width=640 matches planner: False with fuse_inv_rope=True, True with fuse_inv_rope=False.
+        assert (
+            decode.is_supported(
+                torch.device("cuda", 0),
+                group_width=640,
+                fuse_inv_rope=True,
+                backend="w4a8",
+            )
+            is False
+        )
+        assert (
+            decode.is_supported(
+                torch.device("cuda", 0),
+                group_width=640,
+                fuse_inv_rope=False,
+                backend="w4a8",
+            )
+            is True
+        )
+        # Non-power-of-two head_dim=192 with group_width=768 is supported.
+        assert (
+            decode.is_supported(
+                torch.device("cuda", 0),
+                group_width=768,
+                head_dim=192,
+                fuse_inv_rope=True,
+                backend="w4a8",
+            )
+            is True
+        )
+        # Top-K and experts bounds.
+        assert decode.is_supported(torch.device("cuda", 0), experts=0, top_k=1) is False
+        assert (
+            decode.is_supported(torch.device("cuda", 0), experts=64, top_k=0) is False
+        )
+        assert (
+            decode.is_supported(torch.device("cuda", 0), experts=64, top_k=33) is False
+        )
+        assert decode.is_supported(torch.device("cuda", 0), experts=4, top_k=6) is False
     finally:
         torch.cuda.get_device_capability = orig_get_cap
+
+    # Top-K / experts bounds fail closed in planning and direct kernels.
+    for bad_ek, pat in (
+        ({"experts": 0, "top_k": 1}, "experts"),
+        ({"experts": 64, "top_k": 0}, "top_k"),
+        ({"experts": 64, "top_k": 33}, "top_k"),
+        ({"experts": 4, "top_k": 6}, "top_k"),
+    ):
+        with pytest.raises(ValueError, match=pat):
+            decode.plan_decode_layer(backend="w4a8", world_size=1, rank=0, **bad_ek)
+        with pytest.raises(ValueError, match=pat):
+            decode.W4A8DecodeLayerKernel(world_size=1, rank=0, **bad_ek)
+        with pytest.raises(ValueError, match=pat):
+            decode.TrellisMXPreFfnKernel(world_size=1, rank=0, **bad_ek)
+        with pytest.raises(ValueError, match=pat):
+            decode.TrellisMXPostFfnKernel(world_size=1, rank=0, **bad_ek)
+
+    # Direct layer kernels validate world_size, rank, transport, mlp_transport, wire_mode
+    # while preserving single-rank default transport='bypass'.
+    k_ws1_w4 = decode.W4A8DecodeLayerKernel(world_size=1, rank=0)
+    assert k_ws1_w4.transport == "bypass" and k_ws1_w4.mlp_transport == "bypass"
+    k_ws1_pre = decode.TrellisMXPreFfnKernel(world_size=1, rank=0)
+    assert k_ws1_pre.transport == "bypass"
+    k_ws1_post = decode.TrellisMXPostFfnKernel(world_size=1, rank=0)
+    assert k_ws1_post.transport == "bypass"
+    for bad_topo, pat in (
+        ({"world_size": 5, "rank": 0}, "world_size"),
+        ({"world_size": 2, "rank": 2}, "rank"),
+        ({"world_size": 2, "rank": 0, "transport": "bypass"}, "transport"),
+        ({"world_size": 1, "rank": 0, "transport": "oneshot"}, "transport"),
+        ({"world_size": 2, "rank": 0, "wire_mode": "invalid"}, "wire_mode"),
+    ):
+        with pytest.raises(ValueError, match=pat):
+            decode.W4A8DecodeLayerKernel(**bad_topo)
+        with pytest.raises(ValueError, match=pat):
+            decode.TrellisMXPreFfnKernel(**bad_topo)
+        with pytest.raises(ValueError, match=pat):
+            decode.TrellisMXPostFfnKernel(**bad_topo)
+    with pytest.raises(ValueError, match="mlp_transport"):
+        decode.W4A8DecodeLayerKernel(
+            world_size=2, rank=0, transport="oneshot", mlp_transport="bypass"
+        )
+    with pytest.raises(ValueError, match="mlp_transport"):
+        decode.W4A8DecodeLayerKernel(
+            world_size=1, rank=0, transport="bypass", mlp_transport="rsag"
+        )
+
+    # Direct kernel RoPE dimension validation (nope_dim + rope_dim == head_dim, even/aligned, non-pow2 allowed).
+    for bad_rope in (
+        {"head_dim": 0, "nope_dim": 0, "rope_dim": 0},
+        {"head_dim": 192, "nope_dim": 120, "rope_dim": 64},
+        {"head_dim": 192, "nope_dim": 129, "rope_dim": 63},
+        {"head_dim": 192, "nope_dim": 126, "rope_dim": 66},
+    ):
+        with pytest.raises(ValueError, match="fuse_inv_rope"):
+            decode.W4A8DecodeLayerKernel(
+                world_size=1, rank=0, group_width=768, fuse_inv_rope=True, **bad_rope
+            )
+        with pytest.raises(ValueError, match="fuse_inv_rope"):
+            decode.TrellisMXPreFfnKernel(
+                world_size=1, rank=0, group_width=768, fuse_inv_rope=True, **bad_rope
+            )
+    # Valid non-power-of-two head_dim=192 (128+64) is accepted on both W4A8 and TrellisMX.
+    decode.W4A8DecodeLayerKernel(
+        world_size=1,
+        rank=0,
+        group_width=768,
+        fuse_inv_rope=True,
+        head_dim=192,
+        nope_dim=128,
+        rope_dim=64,
+    )
+    decode.TrellisMXPreFfnKernel(
+        world_size=1,
+        rank=0,
+        group_width=768,
+        fuse_inv_rope=True,
+        head_dim=192,
+        nope_dim=128,
+        rope_dim=64,
+    )
 
     # TileAllReduceKernel fails closed on bypass with world_size > 1, non-bypass with
     # world_size == 1, and non-warp-aligned / out-of-range thread counts.
