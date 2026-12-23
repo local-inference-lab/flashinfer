@@ -2210,6 +2210,7 @@ def _csf_default_config(query, config, device):
         )
         if (
             not result.csf_inline_scales
+            and query.activation != CLAMPED_RELU2
             and query.num_tokens >= _MOE_W4A8_PREFILL_CSF_INLINE_MIN_TOKENS
             and _csf_inline_phase2_eligible(query, result)
         ):

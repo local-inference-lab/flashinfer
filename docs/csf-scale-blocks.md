@@ -78,7 +78,9 @@ base and writes the slab encoding with exact exceptions; the result then
 follows the slab path above. The prepared experts keep only the compressed
 scales and the shared scratch. Gated MXFP4 A8/A16, gated NVFP4 A4/A16,
 ungated ReLU2 NVFP4 A4, and 128-aligned ungated ReLU2/`clamped_relu2` MXFP4 A8
-experts (expanded via caller-owned `scale_scratch`, `csf_inline_scales=False`)
+experts (`clamped_relu2` supports asymmetric Phase-2 inline CSF
+`csf_inline_phase2=True` on SM121 at `M >= 24`, keeping Phase 1 on materialized
+scales; `relu2` A8 uses `csf_inline_scales=False`)
 are supported. Encoding sizes its exception stream with one host
 synchronization, so it runs during loading, never during graph capture.
 
