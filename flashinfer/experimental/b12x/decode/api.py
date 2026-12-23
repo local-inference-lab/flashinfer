@@ -13,6 +13,7 @@ from ._mhc_norm import (
     mhc_post_contract_norm_reference,
 )
 from ._ops import (
+    _cached_tile_ar_geometry,
     configure_l2_persistence,
     init_trellismx_decode_scratch,
     init_w4a8_decode_scratch,
@@ -94,6 +95,7 @@ def is_supported(
 
 def clear_caches() -> None:
     """Clear all compiled persistent decode kernel caches in this package."""
+    _cached_tile_ar_geometry.cache_clear()
     compile_tile_allreduce.cache_clear()
     _compile_w4a8_decode_cubin.cache_clear()
     compile_w4a8_decode_layer.cache_clear()

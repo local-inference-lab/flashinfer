@@ -68,12 +68,20 @@ def _hadamard_ref(x: torch.Tensor, size: int) -> torch.Tensor:
     return (y * (float(size) ** -0.5)).reshape_as(x)
 
 
+def _require_sm120(min_gpus: int = 1) -> None:
+    if (
+        not torch.cuda.is_available()
+        or torch.cuda.device_count() < min_gpus
+        or torch.cuda.get_device_capability(0)[0] != 12
+    ):
+        pytest.skip(f"need >= {min_gpus} SM120/SM121 CUDA GPUs")
+
+
 @pytest.mark.parametrize("p8_input_mode", ["1plane", "rp2"])
 @pytest.mark.parametrize("m", [1, 4, 8])
 def test_trellismx_stage1_p8_input_boundary_bit_exact(p8_input_mode: str, m: int):
     """Verify Stage-1 fused P8 input boundary (H512 -> suh -> H128 -> E4M3/UE8M0) matches reference."""
-    if not torch.cuda.is_available():
-        pytest.skip("CUDA required")
+    _require_sm120(1)
     device = torch.device("cuda:0")
     torch.cuda.set_device(device)
 
@@ -246,8 +254,7 @@ def test_trellismx_stage3_post_ffn_parity(
     fp16_route_output: bool, world_size: int, inter_local: int, local_groups: int
 ):
     """Verify Stage-3 TrellisMXPostFfnKernel (Top-K + [H128*svh] + H512 + Tile MLP-AR + mHC)."""
-    if not torch.cuda.is_available() or torch.cuda.device_count() < world_size:
-        pytest.skip(f"need >= {world_size} visible CUDA GPUs")
+    _require_sm120(world_size)
 
     if world_size == 1:
         _run_post_ffn_single_rank(fp16_route_output, inter_local, local_groups)
@@ -957,8 +964,7 @@ def test_trellismx_end_to_end_3stage_pdl_tp3_tp4(
     world_size: int, inter_local: int, local_groups: int
 ):
     """Full 3-stage PDL parity (Pre-FFN -> P8NativeTPMoE(prepacked_input=True) -> Post-FFN)."""
-    if not torch.cuda.is_available() or torch.cuda.device_count() < world_size:
-        pytest.skip(f"need >= {world_size} visible CUDA GPUs")
+    _require_sm120(world_size)
     ctx = mp.get_context("spawn")
     q = ctx.Queue()
     port = _free_port()
@@ -971,3 +977,252 @@ def test_trellismx_end_to_end_3stage_pdl_tp3_tp4(
     if not q.empty():
         rank, tb = q.get()
         pytest.fail(f"TrellisMX 3-Stage E2E TP{world_size} rank {rank} failed:\n{tb}")
+
+
+@pytest.mark.parametrize(
+    "max_tokens,m,fn_is_bf16",
+    [
+        (16, 8, False),
+        (16, 16, False),
+        (64, 64, True),
+    ],
+)
+def test_trellismx_post_ffn_smem_bounds_smallm_and_midm(
+    max_tokens: int, m: int, fn_is_bf16: bool
+):
+    """Regression: PostFfn mhc_background_fn_sinkhorn_cta must not overwrite smem_flag or OOB SMEM."""
+    _require_sm120(1)
+    device = torch.device("cuda:0")
+    torch.cuda.set_device(device)
+    hidden_size, experts, top_k = 5120, 32, 6
+    gen = torch.Generator(device=device)
+    gen.manual_seed(900 + m + int(fn_is_bf16))
+
+    resid_mid = (
+        torch.randn((m, 4, hidden_size), generator=gen, device=device) * 0.25
+    ).to(torch.bfloat16)
+    topk_ids = torch.randint(
+        0, experts, (m, top_k), generator=gen, device=device, dtype=torch.int32
+    )
+    topk_w = torch.softmax(
+        torch.randn((m, top_k), generator=gen, device=device), dim=-1
+    )
+    _, dn_svh = _make_random_p8_signs(hidden_size=hidden_size, device=device, seed=911)
+    route_out = (
+        torch.randn((m * top_k, hidden_size), generator=gen, device=device) * 0.25
+    )
+    ffn_fn = (
+        torch.randn((24, 4 * hidden_size), generator=gen, device=device) * 0.05
+    ).to(torch.bfloat16 if fn_is_bf16 else torch.float32)
+    ffn_scale = torch.tensor([0.1, 0.1, 0.1], dtype=torch.float32, device=device)
+    ffn_bias = torch.randn((24,), generator=gen, device=device) * 0.1
+    next_norm_w = (
+        1.0 + torch.randn((hidden_size,), generator=gen, device=device) * 0.1
+    ).to(torch.bfloat16)
+
+    post = compile_trellismx_decode_post_ffn(
+        0,
+        hidden_size=hidden_size,
+        experts=experts,
+        top_k=top_k,
+        local_groups=2,
+        rank_dim=1024,
+        shared_inter=0,
+        world_size=1,
+        rank=0,
+        max_tokens=max_tokens,
+        fn_is_bf16=fn_is_bf16,
+    )
+    scratch = torch.empty((post.layout.total_bytes,), dtype=torch.uint8, device=device)
+    init_trellismx_decode_scratch(scratch, post.layout)
+    resid_out = torch.empty_like(resid_mid)
+    next_y_norm = torch.empty((m, hidden_size), dtype=torch.bfloat16, device=device)
+    next_y_fp8 = torch.empty((m, hidden_size), dtype=torch.uint8, device=device)
+    next_y_sf_rows = torch.empty(
+        (m, hidden_size // 32), dtype=torch.uint8, device=device
+    )
+    next_y_sf_mma = torch.empty(
+        (((m + 127) // 128) * 128, 160), dtype=torch.uint8, device=device
+    )
+    next_pre_mix = torch.empty((m, 4), dtype=torch.float32, device=device)
+
+    scratch.narrow(0, post.layout.resid_mid_off, resid_mid.numel() * 2).view(
+        torch.bfloat16
+    ).copy_(resid_mid.reshape(-1))
+    scratch.narrow(0, post.layout.topk_ids_off, topk_ids.numel() * 4).view(
+        torch.int32
+    ).copy_(topk_ids.reshape(-1))
+    scratch.narrow(0, post.layout.topk_weights_off, topk_w.numel() * 4).view(
+        torch.float32
+    ).copy_(topk_w.reshape(-1))
+
+    # Run 3 consecutive launches so any smem_flag[8]/epoch corruption would deadlock immediately.
+    for _ in range(3):
+        post(
+            route_output=route_out,
+            down_svh=dn_svh,
+            resid_out=resid_out,
+            scratch=scratch,
+            rows=m,
+            ffn_fn=ffn_fn,
+            ffn_scale=ffn_scale,
+            ffn_bias=ffn_bias,
+            next_norm_w=next_norm_w,
+            next_y_norm=next_y_norm,
+            next_y_fp8=next_y_fp8,
+            next_y_sf_rows=next_y_sf_rows,
+            next_y_sf_mma=next_y_sf_mma,
+            next_pre_mix=next_pre_mix,
+        )
+    torch.cuda.synchronize(device)
+
+    mlp_ref = _p8_route_reduce_ref(
+        route_out, dn_svh, topk_ids, topk_w, fp16_route_output=False
+    )
+    next_pre_ref, ffn_post_ref, ffn_comb_ref = mhc_fn_sinkhorn_reference(
+        resid_mid, ffn_fn.float(), ffn_scale, ffn_bias
+    )
+    post_ref = mhc_post_contract_norm_reference(
+        mlp_ref.to(torch.bfloat16),
+        resid_mid,
+        ffn_post_ref,
+        ffn_comb_ref,
+        next_pre_ref,
+        next_norm_w,
+        epilogue_mode=EPILOGUE_FUSED_NEXT_PRE_ATTN,
+    )
+    _assert_close_cos(
+        resid_out,
+        post_ref["resid_out"],
+        label=f"PostFfn SMEM guard m={m} bf16={fn_is_bf16} resid_out",
+        min_cos=0.9999,
+    )
+    _assert_close_cos(
+        next_y_norm,
+        post_ref["y_norm"],
+        label=f"PostFfn SMEM guard m={m} bf16={fn_is_bf16} next_y_norm",
+        min_cos=0.9999,
+    )
+
+
+@pytest.mark.parametrize("experts", [32, 128])
+@pytest.mark.parametrize("m", [9, 16])
+def test_trellismx_pre_ffn_router_partials_smallm_overflow_guard(experts: int, m: int):
+    """Regression: SmallM PreFfn rows=9..16 with router_split_k=20 must not overflow router_partials."""
+    _require_sm120(1)
+    device = torch.device("cuda:0")
+    torch.cuda.set_device(device)
+    hidden_size, top_k, local_groups, rank_dim, group_width = 5120, 6, 2, 1024, 4096
+    gen = torch.Generator(device=device)
+    gen.manual_seed(1200 + experts + m)
+
+    attn_out = (
+        torch.randn((m, local_groups * group_width), generator=gen, device=device) * 0.2
+    ).to(torch.bfloat16)
+    positions = torch.randint(
+        0, 64, (m,), generator=gen, device=device, dtype=torch.int64
+    )
+    cos_sin = (
+        torch.randn((128, 64), generator=gen, device=device, dtype=torch.float32) * 0.5
+    )
+    wo_a_w_l, wo_a_s_l = [], []
+    for _ in range(local_groups):
+        qw, sw, _ = _quantize_mxfp8_linear_weight(
+            torch.randn((rank_dim, group_width), generator=gen, device=device) * 0.05
+        )
+        wo_a_w_l.append(qw)
+        wo_a_s_l.append(sw)
+    wo_a_w = torch.stack(wo_a_w_l, dim=0).contiguous()
+    wo_a_s = torch.stack(wo_a_s_l, dim=0).contiguous()
+    wo_b_w, wo_b_s, _ = _quantize_mxfp8_linear_weight(
+        torch.randn(
+            (hidden_size, local_groups * rank_dim), generator=gen, device=device
+        )
+        * 0.05
+    )
+    resid_in = (
+        torch.randn((m, 4, hidden_size), generator=gen, device=device) * 0.25
+    ).to(torch.bfloat16)
+    attn_fn = torch.randn((24, 4 * hidden_size), generator=gen, device=device) * 0.05
+    attn_scale = torch.tensor([0.1, 0.1, 0.1], dtype=torch.float32, device=device)
+    attn_bias = torch.randn((24,), generator=gen, device=device) * 0.1
+    ffn_norm_w = (
+        1.0 + torch.randn((hidden_size,), generator=gen, device=device) * 0.1
+    ).to(torch.bfloat16)
+    router_w = (
+        torch.randn((experts, hidden_size), generator=gen, device=device) * 0.05
+    ).to(torch.bfloat16)
+    correction_bias = torch.randn((experts,), generator=gen, device=device) * 0.05
+    gu_suh, _ = _make_random_p8_signs(hidden_size=hidden_size, device=device, seed=1234)
+
+    pre = compile_trellismx_decode_pre_ffn(
+        0,
+        hidden_size=hidden_size,
+        experts=experts,
+        top_k=top_k,
+        local_groups=local_groups,
+        rank_dim=rank_dim,
+        group_width=group_width,
+        shared_inter=0,
+        world_size=1,
+        rank=0,
+        max_tokens=16,
+    )
+    post = compile_trellismx_decode_post_ffn(
+        0,
+        hidden_size=hidden_size,
+        experts=experts,
+        top_k=top_k,
+        local_groups=local_groups,
+        rank_dim=rank_dim,
+        shared_inter=0,
+        world_size=1,
+        rank=0,
+        max_tokens=16,
+    )
+    assert pre.kernel.router_split_k == 20
+    assert pre.layout == post.layout
+
+    scratch = torch.empty((pre.layout.total_bytes,), dtype=torch.uint8, device=device)
+    init_trellismx_decode_scratch(scratch, pre.layout)
+    p8_packed_a = torch.zeros((m, hidden_size // 4), dtype=torch.uint32, device=device)
+    p8_scale_flat = torch.zeros(
+        (m, hidden_size // 32), dtype=torch.uint8, device=device
+    )
+
+    topk_w, topk_ids = pre(
+        attn_out=attn_out,
+        resid_in=resid_in,
+        wo_a_w=wo_a_w,
+        wo_a_s=wo_a_s,
+        wo_b_w=wo_b_w,
+        wo_b_s=wo_b_s,
+        attn_fn=attn_fn,
+        attn_scale=attn_scale,
+        attn_bias=attn_bias,
+        ffn_norm_w=ffn_norm_w,
+        router_w=router_w,
+        gate_up_suh=gu_suh,
+        p8_packed_a=p8_packed_a,
+        p8_scale_flat=p8_scale_flat,
+        scratch=scratch,
+        positions=positions,
+        cos_sin=cos_sin,
+        correction_bias=correction_bias,
+    )
+    torch.cuda.synchronize(device)
+
+    assert not torch.isnan(topk_w).any()
+    assert (topk_ids >= 0).all() and (topk_ids < experts).all()
+    assert (topk_w > 0).all()
+    # Verify bit-exact P8 input boundary against fused_input_boundary_quantized on y_ffn_norm.
+    y_norm = (
+        scratch.narrow(0, pre.layout.y_ffn_norm_off, m * hidden_size * 2)
+        .view(torch.bfloat16)
+        .view(m, hidden_size)
+    )
+    ref_a, ref_s = fused_input_boundary_quantized(
+        y_norm, gu_suh, hidden_size=hidden_size
+    )
+    assert torch.equal(p8_packed_a.view(torch.uint8), ref_a.view(torch.uint8))
+    assert torch.equal(p8_scale_flat.view(torch.uint8), ref_s.view(torch.uint8))

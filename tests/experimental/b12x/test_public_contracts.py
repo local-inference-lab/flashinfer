@@ -512,7 +512,15 @@ def test_plan_uses_split_materialized_dynamic_public_facade(monkeypatch):
 
 def test_decode_public_contracts_and_preparation():
     import b12x
+    import b12x.moe
     from b12x import decode
+    from b12x.decode._preparation import _build_layout
+    from b12x.decode._trellismx_layer import (
+        TrellisMXPostFfnKernel,
+        TrellisMXPreFfnKernel,
+    )
+    from b12x.decode._tuning import DecodeLayerQuery
+    from b12x.decode._w4a8_layer import W4A8DecodeLayerKernel
     from b12x.moe._shared.kernels.w4a8.weights import (
         W4A8_WEIGHT_PACK_CANONICAL_PRESPLIT,
         get_compiled_w4a8_weight_pack,
@@ -521,6 +529,8 @@ def test_decode_public_contracts_and_preparation():
     from b12x.preparation import CompileJob, Plan, plan_compile_jobs
     from b12x.preparation.catalog import get_tuning_contract
 
+    assert "decode" not in b12x._GROUPS
+    assert b12x.moe.decode is decode
     assert b12x.find_op("moe.decode") is decode.META
     assert decode.SUPPORTS_PERSISTENT_W4A8_DECODE is True
     assert decode.SUPPORTS_PERSISTENT_TRELLISMX_P8_DECODE is True
@@ -557,6 +567,71 @@ def test_decode_public_contracts_and_preparation():
         jobs = plan_compile_jobs(plan, cfg, None)
         assert len(jobs) >= 1
         assert all(isinstance(j, CompileJob) for j in jobs)
+
+    # Verify preparation layout matches kernel.scratch_layout() exactly across group_width/experts.
+    for group_width in (4096, 5120):
+        for has_attn_fn in (True, False):
+            for max_tokens in (16, 64):
+                q = DecodeLayerQuery(
+                    backend="w4a8",
+                    hidden_size=5120,
+                    inter_local=576,
+                    experts=128,
+                    top_k=4,
+                    local_groups=2,
+                    rank_dim=1024,
+                    group_width=group_width,
+                    world_size=4,
+                    max_tokens=max_tokens,
+                    has_attn_fn=has_attn_fn,
+                )
+                k = W4A8DecodeLayerKernel(
+                    hidden_size=q.hidden_size,
+                    inter_local=q.inter_local,
+                    experts=q.experts,
+                    top_k=q.top_k,
+                    local_groups=q.local_groups,
+                    rank_dim=q.rank_dim,
+                    group_width=q.group_width,
+                    world_size=q.world_size,
+                    max_tokens=q.max_tokens,
+                    has_attn_fn=q.has_attn_fn,
+                )
+                assert _build_layout(q) == k.scratch_layout()
+
+    for experts in (32, 128, 384):
+        for max_tokens in (16, 64):
+            q = DecodeLayerQuery(
+                backend="trellismx_p8",
+                hidden_size=5120,
+                experts=experts,
+                top_k=6,
+                local_groups=2,
+                rank_dim=1024,
+                group_width=4096,
+                world_size=4,
+                max_tokens=max_tokens,
+            )
+            pre = TrellisMXPreFfnKernel(
+                hidden_size=q.hidden_size,
+                experts=q.experts,
+                top_k=q.top_k,
+                local_groups=q.local_groups,
+                rank_dim=q.rank_dim,
+                group_width=q.group_width,
+                world_size=q.world_size,
+                max_tokens=q.max_tokens,
+            )
+            post = TrellisMXPostFfnKernel(
+                hidden_size=q.hidden_size,
+                experts=q.experts,
+                top_k=q.top_k,
+                local_groups=q.local_groups,
+                rank_dim=q.rank_dim,
+                world_size=q.world_size,
+                max_tokens=q.max_tokens,
+            )
+            assert _build_layout(q) == pre.scratch_layout() == post.scratch_layout()
 
     # Verify W4A8 weight-pack tagging helper contract.
     sentinel = types.SimpleNamespace()

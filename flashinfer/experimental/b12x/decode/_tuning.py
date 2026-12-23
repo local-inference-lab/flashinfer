@@ -59,18 +59,14 @@ class DecodeLayerConfig:
     """Tunable execution policy for SM120 persistent decode layers."""
 
     transport: str = "auto"  # "bypass" | "oneshot" | "rsag"
-    use_tma_weights: bool = False
     use_pdl: bool = True
-    l2_persist_bytes: int = 32 * 1024 * 1024
 
 
 def _default_config(query: DecodeLayerQuery, _device=None) -> DecodeLayerConfig:
     transport, _ = resolve_tile_ar_transport(query.max_tokens, query.world_size)
     return DecodeLayerConfig(
         transport=transport,
-        use_tma_weights=False,
         use_pdl=True,
-        l2_persist_bytes=32 * 1024 * 1024,
     )
 
 
@@ -81,18 +77,14 @@ def _encode_query(query: DecodeLayerQuery) -> dict[str, object]:
 def _encode_config(config: DecodeLayerConfig) -> dict[str, object]:
     return {
         "transport": str(config.transport),
-        "use_tma_weights": bool(config.use_tma_weights),
         "use_pdl": bool(config.use_pdl),
-        "l2_persist_bytes": int(config.l2_persist_bytes),
     }
 
 
 def _decode_config(payload: FrozenMapping) -> DecodeLayerConfig:
     return DecodeLayerConfig(
         transport=str(payload["transport"]),
-        use_tma_weights=bool(payload["use_tma_weights"]),
         use_pdl=bool(payload["use_pdl"]),
-        l2_persist_bytes=int(payload["l2_persist_bytes"]),
     )
 
 
@@ -128,10 +120,8 @@ def _validate_config(
 
 def _parameters(query: DecodeLayerQuery, _device=None) -> dict[str, tuple[object, ...]]:
     transports = ("bypass",) if query.world_size == 1 else ("oneshot", "rsag")
-    tma_vals = (False,) if query.csf_inline else (True, False)
     return {
         "transport": transports,
-        "use_tma_weights": tma_vals,
     }
 
 
@@ -149,13 +139,7 @@ TUNING = TuningContract(
     default_config=_default_config,
     knobs=(
         Knob(name="transport", values=None, binding=ParameterBinding.COMPILE),
-        Knob(name="use_tma_weights", values=None, binding=ParameterBinding.COMPILE),
         Knob(name="use_pdl", values=(True,), binding=ParameterBinding.COMPILE),
-        Knob(
-            name="l2_persist_bytes",
-            values=(32 * 1024 * 1024,),
-            binding=ParameterBinding.RUNTIME,
-        ),
     ),
     parameters=_parameters,
 )

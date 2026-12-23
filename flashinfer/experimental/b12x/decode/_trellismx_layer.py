@@ -617,6 +617,60 @@ class TrellisMXDecodeScratchLayout:
         )
 
 
+def trellismx_decode_split_k_params(
+    *,
+    max_tokens: int,
+    hidden_size: int,
+    local_groups: int,
+    rank_dim: int,
+    group_width: int = 4096,
+    experts: int = 384,
+    shared_inter: int = 0,
+) -> tuple[int, int, int]:
+    """Deterministic ``(wo_a_split_k, router_split_k, sh_fc1_split_k)`` for TrellisMX P8 decode."""
+    is_small_m = int(max_tokens) <= GB202_SMALL_M_MAX_TOKENS
+    num_warps = 4 if is_small_m else 8
+    grid_cap = 564 if is_small_m else 376
+    can_n32_wo = (int(rank_dim) % 128 == 0) and (int(group_width) % 128 == 0)
+    wo_n_step = 32 if ((not is_small_m) or (is_small_m and can_n32_wo)) else 16
+    sh_n_step = 32 if (int(shared_inter) > 0 and int(shared_inter) % 32 == 0) else 16
+    fn_ctas = _fn_ctas_for_hidden(hidden_size)
+    wo_a_sk = _wo_a_split_k(
+        local_groups,
+        rank_dim,
+        grid_cap,
+        group_width,
+        num_warps,
+        fn_ctas,
+        n_step=wo_n_step,
+    )
+    if is_small_m:
+        router_sk = _router_split_k(
+            hidden_size,
+            experts,
+            num_warps,
+            shared_inter,
+            grid_cap,
+            decouple_sh_fc1=False,
+            fn_ctas_override=fn_ctas,
+        )
+    else:
+        r_b = (int(experts) + 15) // 16
+        router_sk = (
+            4
+            if (r_b * 4 <= 128 and (int(hidden_size) // 128) % 4 == 0)
+            else (2 if ((int(hidden_size) // 128) % 2 == 0) else 1)
+        )
+    sh_fc1_sk = _sh_fc1_split_k(
+        hidden_size,
+        shared_inter,
+        num_warps,
+        grid_cap if is_small_m else 192,
+        n_step=sh_n_step,
+    )
+    return wo_a_sk, router_sk, sh_fc1_sk
+
+
 def compute_trellismx_decode_scratch_layout(
     *,
     max_tokens: int,
@@ -627,10 +681,10 @@ def compute_trellismx_decode_scratch_layout(
     top_k: int,
     shared_inter: int = 0,
     wo_a_split_k: int = 8,
-    router_split_k: int = 10,
+    router_split_k: int = 20,
     sh_fc1_split_k: int = 10,
 ) -> TrellisMXDecodeScratchLayout:
-    """Deterministic layout invariant across Stage 1 (PreFfn) & Stage 3 (PostFfn)."""
+    """Deterministic layout invariant across Stage 1 (PreFfn), Stage 3 (PostFfn), and preparation."""
     m = int(max_tokens)
     h = int(hidden_size)
     num_tiles = h // TILE_COLS
@@ -644,8 +698,11 @@ def compute_trellismx_decode_scratch_layout(
     r_n_blocks_32 = (int(experts) + 31) // 32
     sh_n16_blocks = max(1, int(shared_inter) // 16)
     sh_n32_blocks = max(1, int(shared_inter) // 32)
+    # Floors cover the maximum split-K values returned by trellismx_decode_split_k_params()
+    # (wo_a <= 8, router <= 20, sh_fc1 <= 8) so Stage 1, Stage 3, and preparation always
+    # produce identical scratch layouts regardless of group_width or expert count.
     eff_wo_sk = max(int(wo_a_split_k), 8)
-    eff_r_sk = max(int(router_split_k), 10)
+    eff_r_sk = max(int(router_split_k), 20)
     eff_sh_sk = max(int(sh_fc1_split_k), 10)
 
     cursor = 0
@@ -889,43 +946,16 @@ class TrellisMXPreFfnKernel:
         )
         self.sh_n_step = 32 if self.use_mxfp8_sh_down else 16
         self.fn_ctas = _fn_ctas_for_hidden(self.hidden_size)
-        grid_cap = 564 if self.is_small_m else 376
-        wo_n_step_init = (
-            32 if ((not self.is_small_m) or self.use_smallm_n32_wo_a) else 16
-        )
-        self.wo_a_split_k = _wo_a_split_k(
-            self.local_groups,
-            self.rank_dim,
-            grid_cap,
-            self.group_width,
-            self.num_warps,
-            self.fn_ctas,
-            n_step=wo_n_step_init,
-        )
-        # MidM reserves CTAs for parallel ShFC1 + H512 alongside Router.
-        if self.is_small_m:
-            self.router_split_k = _router_split_k(
-                self.hidden_size,
-                self.experts,
-                self.num_warps,
-                self.shared_inter,
-                grid_cap,
-                decouple_sh_fc1=False,
-                fn_ctas_override=self.fn_ctas,
+        self.wo_a_split_k, self.router_split_k, self.sh_fc1_split_k = (
+            trellismx_decode_split_k_params(
+                max_tokens=self.max_tokens,
+                hidden_size=self.hidden_size,
+                local_groups=self.local_groups,
+                rank_dim=self.rank_dim,
+                group_width=self.group_width,
+                experts=self.experts,
+                shared_inter=self.shared_inter,
             )
-        else:
-            r_b = (self.experts + 15) // 16
-            self.router_split_k = (
-                4
-                if (r_b * 4 <= 128 and (self.hidden_size // 128) % 4 == 0)
-                else (2 if ((self.hidden_size // 128) % 2 == 0) else 1)
-            )
-        self.sh_fc1_split_k = _sh_fc1_split_k(
-            self.hidden_size,
-            self.shared_inter,
-            self.num_warps,
-            grid_cap if self.is_small_m else 192,
-            n_step=self.sh_n_step,
         )
         # Union SMEM:
         #   SmallM: N32 ShFC1 (14,080 B) / N32 WO-A (13,056 B) + 256B ctrl <= 16,384 B -> 3 CTAs/SM.
@@ -942,6 +972,9 @@ class TrellisMXPreFfnKernel:
             experts=self.experts,
             top_k=self.top_k,
             shared_inter=self.shared_inter,
+            wo_a_split_k=self.wo_a_split_k,
+            router_split_k=self.router_split_k,
+            sh_fc1_split_k=self.sh_fc1_split_k,
         )
 
     @cute.jit
@@ -2942,10 +2975,12 @@ class TrellisMXPostFfnKernel:
             self.shared_inter % 32 == 0
         )
         self.fn_ctas = _fn_ctas_for_hidden(self.hidden_size)
-        # Union SMEM:
-        #   SmallM: _shared_expert_down_n64_mxfp8_cta (6,912 B) + 256B ctrl <= 8,192 B -> 3 CTAs/SM.
-        #   MidM:   _shared_expert_down_midm_smem_cta (21,504 B) + 256B ctrl <= 23,552 B -> 2 CTAs/SM.
-        self.smem_bytes = 8192 if self.is_small_m else 23552
+        # Union SMEM (must strictly clear payload + 256 B smem_flag control tail):
+        #   SmallM: max(_shared_expert_down_n64_mxfp8_cta 6,912 B,
+        #               mhc_background_fn_sinkhorn_cta resid_smem 8,192 B) + 256 B ctrl <= 10,240 B -> 3 CTAs/SM.
+        #   MidM:   max(_shared_expert_down_midm_smem_cta 21,504 B,
+        #               mhc_background_fn_sinkhorn_cta bf16 ep_smem 25,088 B) + 256 B ctrl <= 25,600 B -> 2 CTAs/SM.
+        self.smem_bytes = 10240 if self.is_small_m else 25600
         self.smem_words = self.smem_bytes // 4
 
     def scratch_layout(self) -> TrellisMXDecodeScratchLayout:
@@ -4708,6 +4743,7 @@ def compile_trellismx_decode_pre_ffn(
         region_packs: int = 0,
         bank_stride_packs: int = 0,
         ag_off_packs: int = 0,
+        slot_mode: int | None = None,
         routed_scaling_factor: float = 1.0,
         active_wo_groups: int | None = None,
         stream=None,
@@ -4801,7 +4837,7 @@ def compile_trellismx_decode_pre_ffn(
                 Int32(m),
                 Int32(eff_wo),
                 Int32(rank_i32),
-                Int32(slot_mode_i32),
+                Int32(slot_mode_i32 if slot_mode is None else int(slot_mode)),
                 Int32(grid_ctas),
                 cuda_stream_from_int_or_current(stream_int),
             ),
@@ -5038,6 +5074,7 @@ def compile_trellismx_decode_post_ffn(
         region_packs: int = 0,
         bank_stride_packs: int = 0,
         ag_off_packs: int = 0,
+        slot_mode: int | None = None,
         stream=None,
     ) -> None:
         m = int(rows)
@@ -5113,7 +5150,7 @@ def compile_trellismx_decode_post_ffn(
                 ),
                 Int32(m),
                 Int32(rank_i32),
-                Int32(slot_mode_i32),
+                Int32(slot_mode_i32 if slot_mode is None else int(slot_mode)),
                 Int32(grid_ctas),
                 cuda_stream_from_int_or_current(stream_int),
             ),

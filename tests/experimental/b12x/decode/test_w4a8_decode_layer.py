@@ -798,13 +798,21 @@ def _build_synthetic_layer_inputs(
 # ---------------------------------------------------------------------------
 
 
+def _require_sm120(min_gpus: int = 1) -> None:
+    if (
+        not torch.cuda.is_available()
+        or torch.cuda.device_count() < min_gpus
+        or torch.cuda.get_device_capability(0)[0] != 12
+    ):
+        pytest.skip(f"need >= {min_gpus} SM120/SM121 CUDA GPUs")
+
+
 @pytest.mark.parametrize("m", [1, 4, 8, 16, 32])
 @pytest.mark.parametrize(
     "weight_pack", [W4A8_WEIGHT_PACK_CANONICAL_PRESPLIT, W4A8_WEIGHT_PACK_STANDARD]
 )
 def test_w4a8_decode_tp1_full_layer_regimes(m: int, weight_pack: str):
-    if not torch.cuda.is_available():
-        pytest.skip("CUDA required")
+    _require_sm120(1)
     device = torch.device("cuda:0")
     torch.cuda.set_device(device)
     hidden_size = 5120
@@ -1016,8 +1024,7 @@ def test_w4a8_epilogues_csf_n64_tail_and_draft_tp1(
     top_k: int,
     score_func: str,
 ):
-    if not torch.cuda.is_available():
-        pytest.skip("CUDA required")
+    _require_sm120(1)
     device = torch.device("cuda:0")
     torch.cuda.set_device(device)
     m = 4
@@ -1205,8 +1212,7 @@ def test_w4a8_epilogues_csf_n64_tail_and_draft_tp1(
 @pytest.mark.parametrize("inter_local,experts", [(2304, 32), (576, 384)])
 def test_w4a8_midm_csf_m64_e384_parity_tp1(inter_local: int, experts: int):
     """Regression guard: MidM (M=64) inline 1-bit CSF parity for k_slices_fc2 > 8 (TP1) & E=384 n64_tail (TP4)."""
-    if not torch.cuda.is_available():
-        pytest.skip("CUDA required")
+    _require_sm120(1)
     device = torch.device("cuda:0")
     torch.cuda.set_device(device)
     m = 64
@@ -1359,8 +1365,7 @@ def test_w4a8_midm_csf_m64_e384_parity_tp1(inter_local: int, experts: int):
 
 def test_w4a8_decode_has_attn_fn_false_precomputed_mhc():
     """Verify has_attn_fn=False with caller-precomputed mHC matches has_attn_fn=True bit-for-bit."""
-    if not torch.cuda.is_available():
-        pytest.skip("CUDA required")
+    _require_sm120(1)
     device = torch.device("cuda:0")
     torch.cuda.set_device(device)
     from b12x.decode._mhc_norm import mhc_fn_sinkhorn_reference
@@ -1479,8 +1484,7 @@ def test_w4a8_decode_has_attn_fn_false_precomputed_mhc():
 
 
 def test_w4a8_decode_preparation_session_integration():
-    if not torch.cuda.is_available():
-        pytest.skip("CUDA required")
+    _require_sm120(1)
     device = torch.device("cuda:0")
     torch.cuda.set_device(device)
     plan = plan_decode_layer(
@@ -1858,8 +1862,7 @@ def _w4a8_tp_worker(
 def test_w4a8_decode_multi_gpu_tp3_tp4_parity_and_graph(
     world_size: int, inter_local: int, local_groups: int, csf_inline: bool
 ):
-    if not torch.cuda.is_available() or torch.cuda.device_count() < world_size:
-        pytest.skip(f"need >= {world_size} visible CUDA GPUs")
+    _require_sm120(world_size)
     ctx = mp.get_context("spawn")
     q = ctx.Queue()
     port = _free_port()
@@ -1884,8 +1887,7 @@ def test_w4a8_decode_multi_gpu_tp3_tp4_parity_and_graph(
 
 def test_decode_offline_compile_pool_workers():
     """Verify compile_w4a8_decode_layer and TrellisMX pre/post factories run inside offline CompilePool workers."""
-    if not torch.cuda.is_available():
-        pytest.skip("CUDA not available")
+    _require_sm120(1)
     device = torch.device("cuda", 0)
     torch.cuda.set_device(device)
     requests = []
@@ -1949,8 +1951,7 @@ def test_w4a8_dynamic_valid_rows_cudagraph_replay_tp1(
     m: int, valid_seq: tuple[int, ...]
 ):
     """Verify dynamic eff_rows clamping across CUDA-graph replays with poisoned work_scratch."""
-    if not torch.cuda.is_available():
-        pytest.skip("CUDA required")
+    _require_sm120(1)
     device = torch.device("cuda:0")
     torch.cuda.set_device(device)
     hidden_size, inter_local, experts, top_k = 5120, 256, 32, 6
@@ -2136,3 +2137,238 @@ def test_w4a8_dynamic_valid_rows_cudagraph_replay_tp1(
             )
             assert not torch.isnan(resid_out[:v]).any()
             assert not torch.isnan(next_y_norm[:v]).any()
+
+
+def _eager_and_slot_bias1_worker(rank: int, world_size: int, port: int, err_queue):
+    try:
+        os.environ["MASTER_ADDR"] = "127.0.0.1"
+        os.environ["MASTER_PORT"] = str(port)
+        torch.cuda.set_device(rank)
+        device = torch.device(f"cuda:{rank}")
+        dist.init_process_group(
+            backend="nccl",
+            rank=rank,
+            world_size=world_size,
+            timeout=timedelta(seconds=180),
+        )
+        pg = dist.group.WORLD
+        # Sufficient for 3-bank Lamport separation at m=4, H=5120.
+        channel = PCIeOneshotAllReduce.from_process_group(
+            process_group=pg, device=device, max_size=8 * 1024 * 1024
+        )
+        m, hidden_size, inter_local, experts, top_k = 4, 5120, 256, 32, 6
+        local_groups, rank_dim, group_width, shared_inter = 2, 1024, 512, 256
+        d = _build_synthetic_layer_inputs(
+            rank=rank,
+            world_size=world_size,
+            m=m,
+            hidden_size=hidden_size,
+            inter_local=inter_local,
+            experts=experts,
+            top_k=top_k,
+            local_groups=local_groups,
+            rank_dim=rank_dim,
+            group_width=group_width,
+            shared_inter=shared_inter,
+            weight_pack=W4A8_WEIGHT_PACK_CANONICAL_PRESPLIT,
+            csf_inline=False,
+            device=device,
+        )
+        plan = plan_decode_layer(
+            DecodeLayerQuery(
+                backend="w4a8",
+                hidden_size=hidden_size,
+                inter_local=inter_local,
+                experts=experts,
+                top_k=top_k,
+                local_groups=local_groups,
+                rank_dim=rank_dim,
+                group_width=group_width,
+                shared_inter=shared_inter,
+                world_size=world_size,
+                rank=rank,
+                max_tokens=16,
+                weight_pack=W4A8_WEIGHT_PACK_CANONICAL_PRESPLIT,
+                epilogue_mode=EPILOGUE_FUSED_NEXT_PRE_ATTN,
+                emit_next_mxfp8=True,
+                has_attn_fn=True,
+                run_ffn_fn=True,
+            )
+        )
+        prepared = prepare_default(
+            plan.request(
+                name="w4a8_decode_eager_tp2",
+                prepare_call=lambda _s: PreparedCall(run=lambda: None),
+            )
+        )
+        layout = prepared.state.layout
+        scratch = torch.empty((layout.total_bytes,), dtype=torch.uint8, device=device)
+        init_w4a8_decode_scratch(scratch, layout)
+
+        resid_out = torch.empty_like(d["resid_in"])
+        next_y_norm = torch.empty((m, hidden_size), dtype=torch.bfloat16, device=device)
+        next_y_fp8 = torch.empty(
+            (m, hidden_size), dtype=torch.float8_e4m3fn, device=device
+        )
+        next_y_sf_rows = torch.empty(
+            (m, hidden_size // 32), dtype=torch.uint8, device=device
+        )
+        next_y_sf_mma = torch.zeros(
+            (128, hidden_size // 32), dtype=torch.uint8, device=device
+        )
+        next_pre_mix = torch.empty((m, 4), dtype=torch.float32, device=device)
+
+        call_kw = dict(
+            attn_out=d["attn_out"],
+            resid_in=d["resid_in"],
+            resid_out=resid_out,
+            w13_rp=d["w13_rp"],
+            w13_sfb=d["w13_sfb"],
+            alpha13=d["alpha13"],
+            w2_rp=d["w2_rp"],
+            w2_sfb=d["w2_sfb"],
+            alpha2=d["alpha2"],
+            router_w=d["router_w"],
+            positions=d["positions"],
+            cos_sin=d["cos_sin"],
+            wo_a_w=d["wo_a_w"],
+            wo_a_s=d["wo_a_s"],
+            wo_b_w=d["wo_b_w"],
+            wo_b_s=d["wo_b_s"],
+            attn_fn=d["attn_fn"],
+            attn_scale=d["attn_scale"],
+            attn_bias=d["attn_bias"],
+            ffn_norm_w=d["ffn_norm_w"],
+            ffn_fn=d["ffn_fn"],
+            ffn_scale=d["ffn_scale"],
+            ffn_bias=d["ffn_bias"],
+            next_norm_w=d["next_norm_w"],
+            correction_bias=d["correction_bias"],
+            sh_gu_w=d["sh_gu_w"],
+            sh_gu_s=d["sh_gu_s"],
+            sh_down_w=d["sh_down_w"],
+            sh_down_s=d["sh_down_s"],
+            next_y_norm=next_y_norm,
+            next_y_fp8=next_y_fp8,
+            next_y_sf_rows=next_y_sf_rows,
+            next_y_sf_mma=next_y_sf_mma,
+            next_pre_mix=next_pre_mix,
+        )
+
+        # 1. Three consecutive eager multi-GPU launches (crosses odd eager_slot & epoch&1==1).
+        for step in range(3):
+            resid_out.zero_()
+            next_y_norm.zero_()
+            run_w4a8_decode_layer(plan, scratch=scratch, channel=channel, **call_kw)
+            torch.cuda.synchronize(device)
+            if step == 0:
+                ref_resid = resid_out.clone()
+                ref_ynorm = next_y_norm.clone()
+            else:
+                assert torch.equal(resid_out, ref_resid), f"eager step {step} drift"
+                assert torch.equal(next_y_norm, ref_ynorm), f"eager step {step} ynorm"
+
+        # 2. Verify undersized eager 1-bank channel fails closed with ValueError.
+        from b12x.decode import _ops as decode_ops
+
+        state_obj = plan._prepared.state
+        orig_sentinel = decode_ops.decode_channel_sentinel_params
+        try:
+            # 1-bank shard_packs fits 16 * (5120 // 8) = 10240 packs (< 3 * 10240 -> bank_stride=0).
+            decode_ops.decode_channel_sentinel_params = lambda _ch: (
+                1,
+                1,
+                10240,
+                10240,
+                False,
+                0,
+            )
+            try:
+                decode_ops._resolve_channel_ipc_kwargs(state_obj, channel, dual_ar=True)
+            except ValueError as exc:
+                assert "multi-bank" in str(exc)
+            else:
+                raise AssertionError(
+                    "expected ValueError on undersized eager dual-AR channel"
+                )
+        finally:
+            decode_ops.decode_channel_sentinel_params = orig_sentinel
+
+        # 3. Ensure odd eager_slot -> graph capture latches slot_bias=1, then interleave with
+        #    PCIeOneshotAllReduce in ONE CUDA graph and replay 10x.
+        from dataclasses import replace as _replace
+        from b12x.comm.pcie import _oneshot_preparation as one_prep
+        from b12x.preparation import FrozenMapping
+
+        os_in = torch.full(
+            (m, hidden_size), float(rank + 1), dtype=torch.bfloat16, device=device
+        )
+        os_out = torch.empty_like(os_in)
+        q_os = one_prep.query_from_runtime(
+            channel,
+            surface="OneshotAllReduce.all_reduce",
+            call={"inp": os_in, "out": os_out},
+        )
+        q_os = _replace(
+            q_os,
+            call=FrozenMapping({**q_os.call, "threads": 128, "blocks": 8}),
+        )
+        os_plan = one_prep.plan(q_os, runtime=channel)
+
+        def _prepare_os_call(state, source=os_in, out=os_out):
+            return one_prep._prepare_plain_call(state, inp=source, out=out)
+
+        prepare_default(
+            os_plan.request(
+                name="w4a8_interleave_os",
+                prepare_call=_prepare_os_call,
+            )
+        )
+        _, _, _, _, dev_slot_pre, _ = decode_channel_sentinel_params(
+            channel, capturing=False
+        )
+        assert not dev_slot_pre
+        for _ in range(2):
+            _, _, _, _, _, sb = decode_channel_sentinel_params(channel, capturing=True)
+            if sb == 1:
+                break
+            channel.all_reduce(os_in, out=os_out, plan=os_plan)
+            torch.cuda.synchronize(device)
+
+        dist.barrier()
+        g = torch.cuda.CUDAGraph()
+        stream = torch.cuda.Stream(device=device)
+        with torch.cuda.stream(stream):
+            with torch.cuda.graph(g, stream=stream):
+                run_w4a8_decode_layer(
+                    plan, scratch=scratch, channel=channel, stream=stream, **call_kw
+                )
+                channel.all_reduce(os_in, out=os_out, plan=os_plan)
+        stream.synchronize()
+        expected_os = torch.full_like(os_out, float(sum(range(1, world_size + 1))))
+        for _ in range(10):
+            resid_out.zero_()
+            os_out.zero_()
+            g.replay()
+        torch.cuda.synchronize(device)
+        assert torch.equal(resid_out, ref_resid)
+        assert torch.equal(os_out, expected_os)
+        g.reset()
+        channel.close()
+        dist.destroy_process_group()
+    except BaseException:
+        import traceback
+
+        err_queue.put((rank, traceback.format_exc()))
+
+
+def test_decode_ops_eager_and_slot_bias1_multi_gpu():
+    """Regression: _ops.py forwards runtime slot_mode for eager multi-GPU & slot_bias=1 graphs."""
+    _require_sm120(2)
+    ctx = mp.get_context("spawn")
+    q = ctx.Queue()
+    port = _free_port()
+    mp.spawn(_eager_and_slot_bias1_worker, args=(2, port, q), nprocs=2, join=True)
+    if not q.empty():
+        rank, tb = q.get()
+        pytest.fail(f"eager/slot_bias=1 TP2 rank {rank} failed:\n{tb}")

@@ -105,7 +105,6 @@ _CACHE_CLEAR_OVERRIDES: dict[str, str] = {
 _GROUPS = (
     "attention",
     "comm",
-    "decode",
     "gemm",
     "moe",
     "norm",

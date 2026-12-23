@@ -15,17 +15,14 @@ from ._trellismx_layer import (
     compile_trellismx_decode_post_ffn,
     compile_trellismx_decode_pre_ffn,
     compute_trellismx_decode_scratch_layout,
+    trellismx_decode_split_k_params,
 )
 from ._tuning import DecodeLayerConfig, DecodeLayerQuery, TUNING
 from ._w4a8_layer import (
     W4A8DecodeScratchLayout,
-    _fc1_max_split_k,
-    _fn_ctas_for_hidden,
-    _router_split_k,
-    _sh_fc1_split_k,
-    _wo_a_split_k,
     compile_w4a8_decode_layer,
     compute_w4a8_decode_scratch_layout,
+    w4a8_decode_split_k_params,
 )
 
 
@@ -53,14 +50,16 @@ def _resolve_transport(
 
 
 def _build_layout(query: DecodeLayerQuery):
-    is_small_m = query.max_tokens <= 16
-    num_warps = 4 if is_small_m else 8
-    max_ctas = 564 if is_small_m else 376
-    wo_sk = _wo_a_split_k(
-        query.local_groups, query.rank_dim, max_ctas, query.group_width, num_warps
-    )
     if query.backend == "trellismx_p8":
-        r_sk = _router_split_k(query.hidden_size, query.experts, num_warps)
+        wo_sk, r_sk, sh_sk = trellismx_decode_split_k_params(
+            max_tokens=query.max_tokens,
+            hidden_size=query.hidden_size,
+            local_groups=query.local_groups,
+            rank_dim=query.rank_dim,
+            group_width=query.group_width,
+            experts=query.experts,
+            shared_inter=query.shared_inter,
+        )
         return compute_trellismx_decode_scratch_layout(
             max_tokens=query.max_tokens,
             hidden_size=query.hidden_size,
@@ -71,22 +70,25 @@ def _build_layout(query: DecodeLayerQuery):
             shared_inter=query.shared_inter,
             wo_a_split_k=wo_sk,
             router_split_k=r_sk,
+            sh_fc1_split_k=sh_sk,
         )
-    r_sk = _router_split_k(
-        query.hidden_size,
-        query.experts,
-        num_warps,
-        query.shared_inter,
-        max_ctas,
-        decouple_sh_fc1=True,
-    )
-    sh_n_step = 32 if (query.shared_inter > 0 and query.shared_inter % 32 == 0) else 16
-    sh_sk = _sh_fc1_split_k(
-        query.hidden_size,
-        query.shared_inter,
-        num_warps,
-        max_ctas if is_small_m else 192,
-        n_step=sh_n_step,
+    (
+        fn_ctas,
+        wo_sk,
+        r_sk,
+        sh_sk,
+        fc1_sk,
+        sh_n_step,
+        max_group_rows,
+    ) = w4a8_decode_split_k_params(
+        max_tokens=query.max_tokens,
+        hidden_size=query.hidden_size,
+        local_groups=query.local_groups,
+        rank_dim=query.rank_dim,
+        group_width=query.group_width,
+        experts=query.experts,
+        shared_inter=query.shared_inter,
+        has_attn_fn=query.has_attn_fn,
     )
     return compute_w4a8_decode_scratch_layout(
         max_tokens=query.max_tokens,
@@ -97,12 +99,14 @@ def _build_layout(query: DecodeLayerQuery):
         top_k=query.top_k,
         inter_local=query.inter_local,
         shared_inter=query.shared_inter,
-        max_group_rows=8 if is_small_m else 16,
+        max_group_rows=max_group_rows,
         wo_a_split_k=wo_sk,
         router_split_k=r_sk,
         sh_fc1_split_k=sh_sk,
-        fc1_split_k=_fc1_max_split_k(is_small_m, query.hidden_size),
+        fc1_split_k=fc1_sk,
+        fn_ctas_override=fn_ctas,
         sh_n_step=sh_n_step,
+        group_width=query.group_width,
     )
 
 
@@ -156,7 +160,6 @@ def _w4a8_compile_kwargs(
         "num_banks": num_banks,
         "ffn_only": query.backend == "w4a8_ffn",
         "use_pdl": config.use_pdl,
-        "use_tma_weights": config.use_tma_weights,
     }
 
 

@@ -35,9 +35,17 @@ def _canonical_bf16_sum_ref(inputs: list[torch.Tensor]) -> torch.Tensor:
     return acc.to(torch.bfloat16)
 
 
+def _require_sm120(min_gpus: int = 1) -> None:
+    if (
+        not torch.cuda.is_available()
+        or torch.cuda.device_count() < min_gpus
+        or torch.cuda.get_device_capability(0)[0] != 12
+    ):
+        pytest.skip(f"need >= {min_gpus} SM120/SM121 CUDA GPUs")
+
+
 def test_tile_ar_tp1_bypass_single_gpu():
-    if not torch.cuda.is_available():
-        pytest.skip("CUDA required")
+    _require_sm120(1)
     device = torch.device("cuda:0")
     torch.cuda.set_device(device)
     h = 5120
@@ -347,8 +355,7 @@ def _run_multi_gpu_tile_ar(
 
 @pytest.mark.parametrize("world_size", [2, 3, 4])
 def test_tile_ar_multi_gpu_modes_and_graph_interleave(world_size: int):
-    if not torch.cuda.is_available() or torch.cuda.device_count() < world_size:
-        pytest.skip(f"need >= {world_size} visible CUDA GPUs")
+    _require_sm120(world_size)
     cases = [
         (1, "oneshot", "bf16"),
         (4, "oneshot", "bf16"),
