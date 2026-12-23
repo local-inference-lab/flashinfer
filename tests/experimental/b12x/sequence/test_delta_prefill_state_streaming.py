@@ -1,4 +1,4 @@
-"""Tests for cache-streaming FP32 state loads/stores in delta_prefill recurrence."""
+"""Tests for selective cache-streaming FP32 state loads/stores in delta_prefill."""
 
 from __future__ import annotations
 
@@ -94,6 +94,13 @@ def test_delta_prefill_streaming_state_ast_and_compile_spec():
         ),
     ):
         method = _find_method(tree, "_RecurrenceKernel", method_name)
+        kw_names = [a.arg for a in method.args.kwonlyargs]
+        assert "streaming" in kw_names, method_name
+        s_idx = kw_names.index("streaming")
+        default_node = method.args.kw_defaults[s_idx]
+        assert isinstance(default_node, ast.Constant) and default_node.value is False, (
+            f"{method_name}.streaming must default to False so subclasses opt in explicitly"
+        )
         called = {
             n.func.id
             for n in ast.walk(method)
@@ -101,11 +108,36 @@ def test_delta_prefill_streaming_state_ast_and_compile_spec():
         }
         assert calls <= called, (method_name, called)
 
-    assert '"sequence.delta_prefill.recurrence", 5,' in src
-    assert "streaming=False" in src
-    assert "streaming=(self.tiles_capacity <= self.window_tiles)" in src
-    parallel_src = _PARALLEL_KERNELS_PATH.read_text()
-    assert '4 if name == "boundaries" else 3' in parallel_src
+    # Verify compile-spec versions via AST (independent of formatting).
+    rec_specs = [
+        n
+        for n in ast.walk(tree)
+        if isinstance(n, ast.Call)
+        and isinstance(n.func, ast.Attribute)
+        and n.func.attr == "from_key"
+        and len(n.args) >= 2
+        and isinstance(n.args[0], ast.Constant)
+        and n.args[0].value == "sequence.delta_prefill.recurrence"
+    ]
+    assert len(rec_specs) == 1
+    assert (
+        isinstance(rec_specs[0].args[1], ast.Constant)
+        and rec_specs[0].args[1].value == 5
+    )
+
+    parallel_tree = ast.parse(_PARALLEL_KERNELS_PATH.read_text())
+    bound_specs = [
+        n
+        for n in ast.walk(parallel_tree)
+        if isinstance(n, ast.Call)
+        and isinstance(n.func, ast.Attribute)
+        and n.func.attr == "from_key"
+        and len(n.args) >= 2
+        and isinstance(n.args[1], ast.IfExp)
+        and isinstance(n.args[1].body, ast.Constant)
+        and n.args[1].body.value == 4
+    ]
+    assert len(bound_specs) == 1
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
@@ -113,8 +145,11 @@ def test_delta_prefill_streaming_state_gpu_parity_cudagraph_and_sass(
     monkeypatch, tmp_path
 ):
     from b12x._lib import compiler as b12x_compiler
+    from b12x.preparation.device import detect_device
     from b12x.sequence import gdn_prefill, kda_prefill
     from b12x.sequence._shared.delta_prefill import _cute_kernels as dk
+    from b12x.sequence.gdn_prefill import _parallel_kernels as pk
+    from b12x.sequence.gdn_prefill._tuning import TUNING as GDN_TUNING
     from b12x.testing.delta_prefill_cases import PrefillCase, make_inputs
     from tests.experimental.b12x.conftest import require_b12x
     from tests.experimental.b12x.test_sm120_decode_pdl import (
@@ -125,16 +160,31 @@ def test_delta_prefill_streaming_state_gpu_parity_cudagraph_and_sass(
     require_b12x()
     cuobjdump = _find_cuobjdump()
 
-    # 1. GDN parity (aligned + 4-byte-only unaligned state base fallback + CUDAGraph).
+    # 1. GDN sequential parity (aligned + 4-byte unaligned fallback + live checkpoint export + CUDAGraph).
     gdn_case = PrefillCase("gdn", 16, 32, (64, 32, 64, 48))
     gdn_inp = make_inputs(gdn_case, device="cuda:0")
     B = len(gdn_case.lengths)
     tot = sum(gdn_case.lengths)
+    # Allocate an extra checkpoint slot and enable a live multiple-of-16 checkpoint offset.
+    base_slots = int(gdn_inp["recurrent_state"].shape[0])
+    extra_state = torch.zeros(
+        (1, *gdn_inp["recurrent_state"].shape[1:]),
+        dtype=gdn_inp["recurrent_state"].dtype,
+        device="cuda:0",
+    )
+    gdn_inp["recurrent_state"] = torch.cat(
+        [gdn_inp["recurrent_state"], extra_state], dim=0
+    )
+    gdn_inp["checkpoint_state_indices"] = gdn_inp["checkpoint_state_indices"].clone()
+    gdn_inp["checkpoint_offsets"] = gdn_inp["checkpoint_offsets"].clone()
+    gdn_inp["checkpoint_state_indices"][0] = base_slots
+    gdn_inp["checkpoint_offsets"][0] = 32
+
     gdn_caps = gdn_prefill.Caps(
         device="cuda:0",
         max_tokens=tot,
         max_seqs=B,
-        max_state_slots=int(gdn_inp["recurrent_state"].shape[0]),
+        max_state_slots=base_slots + 1,
         key_heads=16,
         value_heads=32,
         checkpoint_export=True,
@@ -157,12 +207,14 @@ def test_delta_prefill_streaming_state_gpu_parity_cudagraph_and_sass(
     monkeypatch.setenv("B12X_COMPILE_CACHE_DIR", str(tmp_path))
     b12x_compiler.clear_compile_cache()
     dk.clear_caches()
+    pk._CACHE.clear()
     try:
         state_aligned = gdn_inp["recurrent_state"].clone()
         out_aligned = torch.full_like(gdn_inp["output"], float("nan"))
         bind_aligned = _bind_gdn(state_aligned, out_aligned)
         gdn_prefill.run(bind_aligned)
         torch.cuda.synchronize()
+        assert state_aligned[base_slots].abs().max().item() > 0.0
 
         # Verify 4-byte-aligned (non-8-byte-aligned) base address fallback path.
         flat_pad = torch.empty(
@@ -181,7 +233,6 @@ def test_delta_prefill_streaming_state_gpu_parity_cudagraph_and_sass(
         assert torch.equal(out_aligned, out_unaligned)
         assert torch.equal(state_aligned, state_unaligned)
 
-        # Compare against independent reference implementation.
         ref_state = gdn_inp["recurrent_state"].clone()
         ref_out = gdn_prefill.reference.prefill_gdn(
             gdn_inp["q"],
@@ -222,7 +273,7 @@ def test_delta_prefill_streaming_state_gpu_parity_cudagraph_and_sass(
         assert torch.equal(out_graph, out_aligned)
         assert torch.equal(state_graph, state_aligned)
 
-        # 1b. Multi-window GDN parity check (exercises default-cached final carry-over).
+        # 1b. Multi-window GDN parity (exercises default-cached final carry-over).
         mw_case = PrefillCase("gdn", 16, 32, (2048,))
         mw_inp = make_inputs(mw_case, device="cuda:0")
         mw_caps = gdn_prefill.Caps(
@@ -273,6 +324,66 @@ def test_delta_prefill_streaming_state_gpu_parity_cudagraph_and_sass(
             mw_out.float(), mw_ref_out.float(), atol=5e-2, rtol=5e-2
         )
         torch.testing.assert_close(mw_state, mw_ref_state, atol=5e-2, rtol=5e-2)
+
+        # 1c. Chunk-parallel GDN parity + BoundaryKernel / summary_mode SASS check.
+        cp_case = PrefillCase("gdn", 16, 32, (1024,))
+        cp_inp = make_inputs(cp_case, device="cuda:0")
+        cp_caps = gdn_prefill.Caps(
+            device="cuda:0",
+            max_tokens=1024,
+            max_seqs=1,
+            max_state_slots=int(cp_inp["recurrent_state"].shape[0]),
+            key_heads=16,
+            value_heads=32,
+            checkpoint_export=False,
+            null_state_index=0,
+        )
+        cp_base_plan = gdn_prefill.plan(cp_caps)
+        dev_id = detect_device(0).identity
+        cp_choices = [
+            c
+            for _, c in GDN_TUNING.choices(cp_base_plan.query, dev_id)
+            if c.algorithm == "chunk_parallel"
+        ]
+        assert cp_choices, "Expected a legal chunk_parallel configuration"
+        cp_cfg = cp_choices[0]
+        cp_plan = gdn_prefill.plan(cp_caps, override=cp_cfg)
+        cp_state = cp_inp["recurrent_state"].clone()
+        cp_out = torch.full_like(cp_inp["output"], float("nan"))
+        cp_kw = dict(cp_inp)
+        cp_kw["a"] = cp_kw.pop("raw_g")
+        cp_kw["b"] = cp_kw.pop("raw_beta")
+        cp_kw["recurrent_state"] = cp_state
+        cp_kw["output"] = cp_out
+        cp_kw["scratch"] = torch.empty(
+            (cp_plan.scratch_specs()[0].nbytes,), dtype=torch.uint8, device="cuda:0"
+        )
+        cp_bind = gdn_prefill.bind(cp_plan, **cp_kw)
+        gdn_prefill.run(cp_bind)
+        torch.cuda.synchronize()
+        cp_ref_state = cp_inp["recurrent_state"].clone()
+        cp_ref_out = gdn_prefill.reference.prefill_gdn(
+            cp_inp["q"],
+            cp_inp["k"],
+            cp_inp["v"],
+            cp_inp["raw_g"],
+            cp_inp["raw_beta"],
+            cp_inp["A_log"],
+            cp_inp["dt_bias"],
+            cp_ref_state,
+            cp_inp["cu_seqlens"],
+            cp_inp["initial_state_indices"],
+            cp_inp["final_state_indices"],
+            cp_inp["checkpoint_state_indices"],
+            cp_inp["checkpoint_offsets"],
+            cp_inp["num_seqs"],
+            cp_inp["num_tokens"],
+            null_state_index=0,
+        )
+        torch.testing.assert_close(
+            cp_out.float(), cp_ref_out.float(), atol=5e-2, rtol=5e-2
+        )
+        torch.testing.assert_close(cp_state, cp_ref_state, atol=5e-2, rtol=5e-2)
 
         # 2. KDA parity check.
         kda_case = PrefillCase("kda", 32, 32, (64, 64))
@@ -329,11 +440,13 @@ def test_delta_prefill_streaming_state_gpu_parity_cudagraph_and_sass(
         )
         torch.testing.assert_close(kda_state, kda_ref_state, atol=5e-2, rtol=5e-2)
 
-        # 3. SASS & resource usage audit on compiled recurrence cubins.
+        # 3. SASS & resource usage audit across sequential, multi-window, and chunk_parallel cubins.
         if cuobjdump is not None:
             found_recurrence = False
             found_streaming_store = False
             found_cached_carry = False
+            found_boundary = False
+            found_parallel_cached_store = False
             for obj_path in sorted(tmp_path.rglob("*.o")):
                 for idx, cubin in enumerate(_extract_em_cuda_cubins(obj_path)):
                     cubin_path = tmp_path / f"{obj_path.stem}_{idx}.cubin"
@@ -341,14 +454,19 @@ def test_delta_prefill_streaming_state_gpu_parity_cudagraph_and_sass(
                     sass = subprocess.check_output(
                         [cuobjdump, "--dump-sass", str(cubin_path)], text=True
                     )
-                    if "_RecurrenceKernel" not in sass:
-                        continue
-                    found_recurrence = True
                     res = subprocess.check_output(
                         [cuobjdump, "--dump-resource-usage", str(cubin_path)], text=True
                     )
-                    assert "LDG.E.EF.64" in sass
-                    assert "LDG.E.EF " in sass
+                    if "_BoundaryKernel" in sass:
+                        found_boundary = True
+                        assert "STACK:0" in res
+                        assert "LDG.E.64" in sass
+                        assert "LDG.E.EF.64" not in sass
+                        assert "STG.E.EF.64" not in sass
+                        continue
+                    if "_RecurrenceKernel" not in sass:
+                        continue
+                    found_recurrence = True
                     assert "STACK:0" in res
                     m = re.search(r"REG:(\d+)", res)
                     assert m is not None and int(m.group(1)) <= 168, res
@@ -356,11 +474,18 @@ def test_delta_prefill_streaming_state_gpu_parity_cudagraph_and_sass(
                         found_streaming_store = True
                     if "STG.E.64" in sass and "LDG.E.64" in sass:
                         found_cached_carry = True
-            assert found_recurrence, "No _RecurrenceKernel cubin found in compile cache"
-            assert found_streaming_store, "Expected single-window STG.E.EF.64"
-            assert found_cached_carry, (
-                "Expected multi-window default-cached LDG.E.64/STG.E.64"
+                    if "STG.E.64" in sass and "STG.E.EF.64" not in sass:
+                        found_parallel_cached_store = True
+            assert found_recurrence, "No _RecurrenceKernel cubin found"
+            assert found_streaming_store, (
+                "Expected sequential single-window STG.E.EF.64"
+            )
+            assert found_cached_carry, "Expected default-cached LDG.E.64/STG.E.64"
+            assert found_boundary, "No _BoundaryKernel cubin found"
+            assert found_parallel_cached_store, (
+                "Expected chunk_parallel/multi-window cubin with cached STG.E.64 and no STG.E.EF.64"
             )
     finally:
         b12x_compiler.clear_compile_cache()
         dk.clear_caches()
+        pk._CACHE.clear()

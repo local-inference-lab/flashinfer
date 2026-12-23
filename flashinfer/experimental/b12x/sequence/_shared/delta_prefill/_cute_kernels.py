@@ -1423,9 +1423,10 @@ class _RecurrenceKernel:
         col_base: Int32,
         tid: Int32,
         *,
-        streaming: cutlass.Constexpr[bool] = True,
+        streaming: cutlass.Constexpr[bool] = False,
     ):
-        base_addr = target.toint() + (base + col_base.to(Int64)) * Int64(4)
+        base_elem = base + col_base.to(Int64)
+        base_addr = target.toint() + base_elem * Int64(4)
         aligned = (base_addr & Int64(7)) == Int64(0)
         if aligned:
             for nb in cutlass.range_constexpr(self.nb_blocks):
@@ -1461,8 +1462,8 @@ class _RecurrenceKernel:
                         base_addr + (off1 + Int64(1)) * Int64(4), acc[nb, 3]
                     )
                 else:
-                    offset0 = base + col_base.to(Int64) + off0
-                    offset1 = base + col_base.to(Int64) + off1
+                    offset0 = base_elem + off0
+                    offset1 = base_elem + off1
                     target[offset0] = acc[nb, 0]
                     target[offset0 + Int64(1)] = acc[nb, 1]
                     target[offset1] = acc[nb, 2]
@@ -1479,9 +1480,10 @@ class _RecurrenceKernel:
         col_base: Int32,
         tid: Int32,
         *,
-        streaming: cutlass.Constexpr[bool] = True,
+        streaming: cutlass.Constexpr[bool] = False,
     ):
-        base_addr = source.toint() + (base + col_base.to(Int64)) * Int64(4)
+        base_elem = base + col_base.to(Int64)
+        base_addr = source.toint() + base_elem * Int64(4)
         aligned = (base_addr & Int64(7)) == Int64(0)
         if aligned:
             for nb in cutlass.range_constexpr(self.nb_blocks):
@@ -1513,8 +1515,8 @@ class _RecurrenceKernel:
                         base_addr + (off1 + Int64(1)) * Int64(4)
                     )
                 else:
-                    offset0 = base + col_base.to(Int64) + off0
-                    offset1 = base + col_base.to(Int64) + off1
+                    offset0 = base_elem + off0
+                    offset1 = base_elem + off1
                     acc[nb, 0] = Float32(source[offset0])
                     acc[nb, 1] = Float32(source[offset0 + Int64(1)])
                     acc[nb, 2] = Float32(source[offset1])
@@ -2014,6 +2016,7 @@ class _RecurrenceKernel:
                             row1,
                             col_base,
                             tid,
+                            streaming=(self.summary_mode == 0),
                         )
                 else:
                     # Resume the running state left in the final slot.
@@ -2547,6 +2550,7 @@ class _RecurrenceKernel:
                                         row1,
                                         col_base,
                                         tid,
+                                        streaming=(self.summary_mode == 0),
                                     )
                     # Final state, or the running state for the next window.
                     if cutlass.const_expr(self.summary_mode == 5):
@@ -2560,6 +2564,7 @@ class _RecurrenceKernel:
                                 row1,
                                 col_base,
                                 tid,
+                                streaming=True,
                             )
                     if not self._is_null(final):
                         self._store_state(
@@ -2570,7 +2575,10 @@ class _RecurrenceKernel:
                             row1,
                             col_base,
                             tid,
-                            streaming=(self.tiles_capacity <= self.window_tiles),
+                            streaming=(
+                                self.summary_mode == 0
+                                and self.tiles_capacity <= self.window_tiles
+                            ),
                         )
             # Empty sequences (ranks past the tiled ones) copy initial to
             # final in window 0.
@@ -2597,6 +2605,7 @@ class _RecurrenceKernel:
                                 row1,
                                 col_base,
                                 tid,
+                                streaming=(self.summary_mode == 0),
                             )
                         self._store_state(
                             recurrent_state,
@@ -2606,6 +2615,7 @@ class _RecurrenceKernel:
                             row1,
                             col_base,
                             tid,
+                            streaming=(self.summary_mode == 0),
                         )
                     empty_rank += Int32(self.rows)
 
