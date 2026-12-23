@@ -25,7 +25,7 @@ TMX_PRE_NUM_SCALARS = 5
 TMX_POST_NUM_PTRS = 20
 TMX_POST_NUM_SCALARS = 4
 
-# W4A8DecodeLayerKernel / W4A8DecodeFfnKernel argument slots (0..52)
+# W4A8DecodeLayerKernel / W4A8DecodeFfnKernel argument slots (0..51)
 W4A8_ARG_PEER_PTRS = 0
 W4A8_ARG_SIGNAL_PTRS = 1
 W4A8_ARG_ATTN_OUT = 2

@@ -328,7 +328,7 @@ def plan_decode_layer(
                     query,
                     cfg,
                     device_slot_selection=device_slot_selection,
-                    slot_bias=slot_bias,
+                    slot_bias=eff_slot_bias,
                     num_banks=num_banks,
                 ),
             )
@@ -338,7 +338,7 @@ def plan_decode_layer(
                     query,
                     cfg,
                     device_slot_selection=device_slot_selection,
-                    slot_bias=slot_bias,
+                    slot_bias=eff_slot_bias,
                     num_banks=num_banks,
                 ),
             )
@@ -360,7 +360,7 @@ def plan_decode_layer(
                 query,
                 cfg,
                 device_slot_selection=device_slot_selection,
-                slot_bias=slot_bias,
+                slot_bias=eff_slot_bias,
                 num_banks=num_banks,
             ),
         )

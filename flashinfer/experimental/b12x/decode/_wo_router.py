@@ -3242,7 +3242,6 @@ def router_gemv_topk_cta(
     use_parallel_prekey: cutlass.Constexpr[bool] = False,
     padded_counters: cutlass.Constexpr[bool] = False,
     max_fast_rows: cutlass.Constexpr[int] = 8,
-    ext_multi_row_topk: cutlass.Boolean = cutlass.Boolean(False),
 ) -> None:
     """BF16 TC Router GEMV + Top-K [+ optional inline SMEM LPT sort / parallel Top-K signal].
 
@@ -3748,9 +3747,7 @@ def router_gemv_topk_cta(
                                     eff_sense,
                                 )
                                 if run_par_pk:
-                                    smem_flag[0] = (
-                                        Int32(0) if ext_multi_row_topk else Int32(3)
-                                    )
+                                    smem_flag[0] = Int32(3)
                                 elif rows <= Int32(4):
                                     smem_flag[0] = Int32(2)
                                 else:

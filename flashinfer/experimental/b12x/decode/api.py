@@ -68,6 +68,7 @@ def is_supported(
     *,
     hidden_size: int = 5120,
     inter_local: int = 576,
+    shared_inter: int = 0,
     world_size: int = 4,
     max_tokens: int = 16,
 ) -> bool:
@@ -83,11 +84,13 @@ def is_supported(
     major, _ = torch.cuda.get_device_capability(dev)
     if major < 12:
         return False
+    sh = int(shared_inter)
     return (
         int(hidden_size) > 0
         and int(hidden_size) % TILE_COLS == 0
         and int(inter_local) >= 64
         and int(inter_local) % 64 == 0
+        and (sh == 0 or (sh >= 64 and sh % 64 == 0))
         and int(world_size) in (1, 2, 3, 4)
         and 1 <= int(max_tokens) <= GB202_MID_M_MAX_TOKENS
     )

@@ -58,7 +58,7 @@ class DecodeLayerQuery:
 class DecodeLayerConfig:
     """Tunable execution policy for SM120 persistent decode layers."""
 
-    transport: str = "bypass"  # "bypass" | "oneshot" | "rsag"
+    transport: str  # "bypass" (world_size==1) | "oneshot" | "rsag"
     use_pdl: bool = True
 
 

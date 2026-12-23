@@ -1166,6 +1166,7 @@ def compile_tile_allreduce(
         grid_x: int | None = None,
         stream=None,
     ) -> None:
+        """Run standalone tile AllReduce. All ranks must supply identical ``m`` (``m == 0`` is a no-op that does not advance the Lamport epoch)."""
         m = int(inp.shape[0])
         if m == 0:
             return

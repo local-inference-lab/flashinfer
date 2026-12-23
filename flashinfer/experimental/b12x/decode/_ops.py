@@ -93,7 +93,7 @@ def _resolve_channel_ipc_kwargs(
             f"PDL-enabled decode expects {LAMPORT_NUM_BANKS}-bank PCIe Lamport separation "
             f"(got compiled num_banks={compiled_num_banks}, channel num_banks={num_banks}, "
             f"shard_packs={shard_packs}); enlarge the PCIeOneshotAllReduce buffer or disable use_pdl "
-            "via DecodeLayerConfig(use_pdl=False)"
+            f"via DecodeLayerConfig(transport={state.config.transport!r}, use_pdl=False)"
         )
     ipc_kwargs = {
         "peer_table_address": peer_tbl,
@@ -105,6 +105,24 @@ def _resolve_channel_ipc_kwargs(
         "slot_mode": encode_slot_mode(dev_slot, slot_bias),
     }
     return ipc_kwargs, dev_slot
+
+
+def _merge_validated_ipc_kwargs(
+    target: dict[str, object],
+    ipc_kwargs: dict[str, int],
+    *,
+    label: str,
+) -> dict[str, object]:
+    """Reject caller-supplied IPC kwargs that conflict with validated channel parameters."""
+    merged = dict(target)
+    for key, value in ipc_kwargs.items():
+        if key in merged and merged[key] != value:
+            raise ValueError(
+                f"{label} received caller IPC override {key}={merged[key]!r} "
+                f"conflicting with validated channel value {value!r}"
+            )
+        merged[key] = value
+    return merged
 
 
 def run_w4a8_decode_layer(
@@ -123,8 +141,9 @@ def run_w4a8_decode_layer(
     if channel is not None and state.query.world_size > 1:
         dual_ar = state.query.backend == "w4a8"
         ipc_kwargs, _ = _resolve_channel_ipc_kwargs(state, channel, dual_ar=dual_ar)
-        for key, value in ipc_kwargs.items():
-            kwargs.setdefault(key, value)
+        kwargs = _merge_validated_ipc_kwargs(
+            kwargs, ipc_kwargs, label="run_w4a8_decode_layer"
+        )
     state.runner(scratch=scratch, **kwargs)
 
 
@@ -149,8 +168,8 @@ def run_trellismx_decode_layer(
         )
     m = int(resid_in.shape[0])
     views = p8_moe.scratch_views(m, p8_scratch, config=p8_config)
-    pre_ipc: dict[str, int] = {}
-    post_ipc: dict[str, int] = {}
+    eff_pre_kwargs = dict(pre_kwargs)
+    eff_post_kwargs = dict(post_kwargs)
     if channel is not None and state.query.world_size > 1:
         pre_ipc, dev_slot = _resolve_channel_ipc_kwargs(state, channel, dual_ar=False)
         # In eager mode (device_slot_selection=False), Stage 1 (Attn-AR) and Stage 3 (MLP-AR)
@@ -159,6 +178,12 @@ def run_trellismx_decode_layer(
             post_ipc = pre_ipc
         else:
             post_ipc, _ = _resolve_channel_ipc_kwargs(state, channel, dual_ar=False)
+        eff_pre_kwargs = _merge_validated_ipc_kwargs(
+            eff_pre_kwargs, pre_ipc, label="run_trellismx_decode_layer(pre)"
+        )
+        eff_post_kwargs = _merge_validated_ipc_kwargs(
+            eff_post_kwargs, post_ipc, label="run_trellismx_decode_layer(post)"
+        )
 
     # Stage 1 (PDL): WO + Attn-AR + Post-Attn mHC + Router + Shared FC1 + P8 Input Boundary.
     topk_weights, topk_ids = state.runner(
@@ -167,8 +192,7 @@ def run_trellismx_decode_layer(
         p8_packed_a=views["packed_a"],
         p8_scale_flat=views["scale_flat"],
         scratch=scratch,
-        **pre_ipc,
-        **pre_kwargs,
+        **eff_pre_kwargs,
     )
     # Stage 2 (PDL): P8NativeTPMoE routed FC1 + FC2 (prepacked_input=True, mode_flags=6).
     route_output, _ = p8_moe.run_routed_fc1_fc2(
@@ -185,8 +209,7 @@ def run_trellismx_decode_layer(
         resid_out=resid_out,
         scratch=scratch,
         rows=m,
-        **post_ipc,
-        **post_kwargs,
+        **eff_post_kwargs,
     )
 
 

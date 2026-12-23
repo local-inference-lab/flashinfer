@@ -411,7 +411,7 @@ def w4a8_decode_split_k_params(
     use_midm_mxfp8_wo_a = (
         (not is_small_m)
         and (int(rank_dim) % 32 == 0)
-        and (int(group_width) % 128 == 0)
+        and (int(group_width) % 256 == 0)
         and (int(max_tokens) <= 128)
     )
     use_midm_smem_x_router = (
@@ -4932,7 +4932,7 @@ class W4A8DecodeLayerKernel:
         self.use_midm_mxfp8_wo_a = (
             (not self.is_small_m)
             and (self.rank_dim % 32 == 0)
-            and (self.group_width % 128 == 0)
+            and (self.group_width % 256 == 0)
             and (self.max_tokens <= 128)
         )
         self.use_midm_smem_x_wo_b = (
@@ -11792,21 +11792,18 @@ class W4A8DecodeLayerKernel:
                     slot_mode,
                 )
             smem_flag[9] = gen_init.to(Int32)
-            if const_expr(self.ffn_only):
-                ent_cnt_ffn = (
-                    Int64(scratch_ptr.toint())
-                    + Int64(layout.epoch_word_off)
-                    + Int64(128)
-                )
-                ent_sense_ffn = (
-                    Int64(scratch_ptr.toint())
-                    + Int64(layout.epoch_word_off)
-                    + Int64(256)
-                )
-                prev_ent_ffn = _atomic_add_acq_rel_gpu_i32(ent_cnt_ffn, Int32(1))
-                if prev_ent_ffn == Int32(gdim) - Int32(1):
-                    _st_relaxed_gpu_i32(ent_cnt_ffn, Int32(0))
-                    st_global_release_i32(ent_sense_ffn, smem_flag[8] + Int32(1))
+            # Entry-arrival barrier (128B isolated from epoch_word_off): ensures every CTA
+            # has read epoch_word_off and the Lamport epoch before epilogue advances either.
+            ent_cnt = (
+                Int64(scratch_ptr.toint()) + Int64(layout.epoch_word_off) + Int64(128)
+            )
+            ent_sense = (
+                Int64(scratch_ptr.toint()) + Int64(layout.epoch_word_off) + Int64(256)
+            )
+            prev_ent = _atomic_add_acq_rel_gpu_i32(ent_cnt, Int32(1))
+            if prev_ent == Int32(gdim) - Int32(1):
+                _st_relaxed_gpu_i32(ent_cnt, Int32(0))
+                st_global_release_i32(ent_sense, smem_flag[8] + Int32(1))
         cute.arch.sync_threads()
         rows = smem_flag[0]
 
@@ -17579,13 +17576,12 @@ class W4A8DecodeLayerKernel:
                         if prev_d == recv_ctas_p4 - Int32(1):
                             _st_relaxed_gpu_i32(ec_d, Int32(0))
                             if const_expr(self.world_size > 1):
-                                if const_expr(self.ffn_only):
-                                    _spin_wait_eq_i32(
-                                        Int64(scratch_ptr.toint())
-                                        + Int64(layout.epoch_word_off)
-                                        + Int64(256),
-                                        smem_flag[8] + Int32(1),
-                                    )
+                                _spin_wait_eq_i32(
+                                    Int64(scratch_ptr.toint())
+                                    + Int64(layout.epoch_word_off)
+                                    + Int64(256),
+                                    smem_flag[8] + Int32(1),
+                                )
                                 tile_ar_advance_epoch_direct(
                                     load_arg_ptr(
                                         args_ptr, W4A8_ARG_SIGNAL_PTRS, Int64, 8
@@ -17714,13 +17710,12 @@ class W4A8DecodeLayerKernel:
                                 )
                                 r_end += r_stride_p4
                     if my_rt_p4 == Int32(0) and tid == Int32(0):
-                        if const_expr(self.ffn_only):
-                            _spin_wait_eq_i32(
-                                Int64(scratch_ptr.toint())
-                                + Int64(layout.epoch_word_off)
-                                + Int64(256),
-                                smem_flag[8] + Int32(1),
-                            )
+                        _spin_wait_eq_i32(
+                            Int64(scratch_ptr.toint())
+                            + Int64(layout.epoch_word_off)
+                            + Int64(256),
+                            smem_flag[8] + Int32(1),
+                        )
                         st_global_release_i32(
                             (Int64(scratch_ptr.toint()) + Int64(layout.epoch_word_off)),
                             (smem_flag[8] + Int32(1)),
@@ -17865,13 +17860,12 @@ class W4A8DecodeLayerKernel:
                         if prev_d == recv_ctas_p4 - Int32(1):
                             _st_relaxed_gpu_i32(ec_d, Int32(0))
                             if const_expr(self.world_size > 1):
-                                if const_expr(self.ffn_only):
-                                    _spin_wait_eq_i32(
-                                        Int64(scratch_ptr.toint())
-                                        + Int64(layout.epoch_word_off)
-                                        + Int64(256),
-                                        smem_flag[8] + Int32(1),
-                                    )
+                                _spin_wait_eq_i32(
+                                    Int64(scratch_ptr.toint())
+                                    + Int64(layout.epoch_word_off)
+                                    + Int64(256),
+                                    smem_flag[8] + Int32(1),
+                                )
                                 tile_ar_advance_epoch_direct(
                                     load_arg_ptr(
                                         args_ptr, W4A8_ARG_SIGNAL_PTRS, Int64, 8
@@ -18009,13 +18003,12 @@ class W4A8DecodeLayerKernel:
                         _st_relaxed_gpu_i32(ec_addr, Int32(0))
                         # 100% of Lamport slots are now consumed & cleared -> single winning CTA advances EPOCH!
                         if const_expr(self.world_size > 1):
-                            if const_expr(self.ffn_only):
-                                _spin_wait_eq_i32(
-                                    Int64(scratch_ptr.toint())
-                                    + Int64(layout.epoch_word_off)
-                                    + Int64(256),
-                                    smem_flag[8] + Int32(1),
-                                )
+                            _spin_wait_eq_i32(
+                                Int64(scratch_ptr.toint())
+                                + Int64(layout.epoch_word_off)
+                                + Int64(256),
+                                smem_flag[8] + Int32(1),
+                            )
                             tile_ar_advance_epoch_direct(
                                 load_arg_ptr(args_ptr, W4A8_ARG_SIGNAL_PTRS, Int64, 8),
                                 rank,
@@ -18102,13 +18095,12 @@ class W4A8DecodeLayerKernel:
                         reg_y3=end1_ry3,
                     )
             if end_tile_t == Int32(0) and tid == Int32(0):
-                if const_expr(self.ffn_only):
-                    _spin_wait_eq_i32(
-                        Int64(scratch_ptr.toint())
-                        + Int64(layout.epoch_word_off)
-                        + Int64(256),
-                        smem_flag[8] + Int32(1),
-                    )
+                _spin_wait_eq_i32(
+                    Int64(scratch_ptr.toint())
+                    + Int64(layout.epoch_word_off)
+                    + Int64(256),
+                    smem_flag[8] + Int32(1),
+                )
                 st_global_release_i32(
                     (Int64(scratch_ptr.toint()) + Int64(layout.epoch_word_off)),
                     (smem_flag[8] + Int32(1)),
@@ -18187,13 +18179,12 @@ class W4A8DecodeLayerKernel:
                     ot += ot_step
 
             if cta == Int32(0) and tid == Int32(0):
-                if const_expr(self.ffn_only):
-                    _spin_wait_eq_i32(
-                        Int64(scratch_ptr.toint())
-                        + Int64(layout.epoch_word_off)
-                        + Int64(256),
-                        smem_flag[8] + Int32(1),
-                    )
+                _spin_wait_eq_i32(
+                    Int64(scratch_ptr.toint())
+                    + Int64(layout.epoch_word_off)
+                    + Int64(256),
+                    smem_flag[8] + Int32(1),
+                )
                 st_global_release_i32(
                     (Int64(scratch_ptr.toint()) + Int64(layout.epoch_word_off)),
                     (smem_flag[8] + Int32(1)),
@@ -18381,7 +18372,7 @@ def _compile_w4a8_decode_cubin(
             *fake_args,
             current_cuda_stream(),
             compile_spec=KernelCompileSpec.from_key(
-                "decode.w4a8_ffn" if ffn_only else "decode.w4a8_layer", 100, key
+                "decode.w4a8_ffn" if ffn_only else "decode.w4a8_layer", 101, key
             ),
             options=f"--opt-level 3 --ptxas-options=--maxrregcount={kernel.max_rregcount}",
         )

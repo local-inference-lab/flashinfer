@@ -738,5 +738,19 @@ def test_decode_public_contracts_and_preparation():
         )
         with pytest.raises(ValueError, match="num_banks"):
             _resolve_channel_ipc_kwargs(bad_state, fake_chan, dual_ar=True)
+        # Conflicting caller IPC override must fail closed instead of silently overriding via setdefault.
+        with pytest.raises(ValueError, match="conflicting with validated channel"):
+            decode_ops._merge_validated_ipc_kwargs(
+                {"bank_stride_packs": 0},
+                {"bank_stride_packs": 4096, "slot_mode": 2},
+                label="run_w4a8_decode_layer",
+            )
     finally:
         decode_ops.decode_channel_sentinel_params = orig_sentinel
+
+    # DecodeLayerConfig.transport is required (no invalid multi-GPU "bypass" default).
+    with pytest.raises(TypeError):
+        DecodeLayerConfig(use_pdl=False)  # type: ignore[call-arg]
+
+    # api.is_supported validates shared_inter % 64 == 0.
+    assert decode.is_supported(torch.device("cpu"), shared_inter=32) is False
