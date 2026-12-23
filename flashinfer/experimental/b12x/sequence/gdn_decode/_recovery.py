@@ -186,11 +186,11 @@ class _Verify:
                     + row.to(Int64) * self.strides[8]
                 )
                 s = cute.make_rmem_tensor((16,), Float32)
-                state_row_addr = Int64(state.toint()) + base * Int64(4)
+                state_lane_addr = Int64(state.toint()) + (
+                    base + key_lane.to(Int64)
+                ) * Int64(4)
                 for j in cutlass.range_constexpr(16):
-                    s[j] = _ld_global_cs_f32(
-                        state_row_addr + Int64((key_lane + j * 8) * 4)
-                    )
+                    s[j] = _ld_global_cs_f32(state_lane_addr + Int64(j * 32))
                 values = cute.make_rmem_tensor((self.window,), Float32)
                 betas = cute.make_rmem_tensor((self.window,), Float32)
                 for pos in cutlass.range_constexpr(self.window):
@@ -399,12 +399,6 @@ class _Commit:
         destination = Int64(destinations[request])
         length = Int32(lengths[request])
         if source != self.null and destination != self.null and length > 0:
-            state = cute.make_ptr(
-                Float32,
-                Int64(state_addrs[layer]),
-                cute.AddressSpace.gmem,
-                assumed_align=4,
-            )
             corrections = cute.make_ptr(
                 Float32,
                 Int64(correction_addrs[layer]),
@@ -432,12 +426,13 @@ class _Commit:
                 + row.to(Int64) * self.state_row_stride
             )
             s = cute.make_rmem_tensor((16,), Float32)
-            state_base_addr = Int64(state.toint())
-            src_row_addr = state_base_addr + (source * state_stride + head_row) * Int64(
-                4
-            )
+            state_stride_bytes = state_stride * Int64(4)
+            state_lane_base = Int64(state_addrs[layer]) + (
+                head_row + key_lane.to(Int64)
+            ) * Int64(4)
+            src_lane_addr = state_lane_base + source * state_stride_bytes
             for j in cutlass.range_constexpr(16):
-                s[j] = _ld_global_cs_f32(src_row_addr + Int64((key_lane + j * 8) * 4))
+                s[j] = _ld_global_cs_f32(src_lane_addr + Int64(j * 32))
             smem = cutlass.utils.SmemAllocator()
             vectors = smem.allocate_tensor(
                 Float32, cute.make_layout((2, 128), stride=(128, 1)), byte_alignment=16
@@ -476,19 +471,13 @@ class _Commit:
                         vectors[0, k]
                     )
                 if boundary != self.null and pos + 1 == boundary_length:
-                    bnd_row_addr = state_base_addr + (
-                        boundary * state_stride + head_row
-                    ) * Int64(4)
+                    bnd_lane_addr = state_lane_base + boundary * state_stride_bytes
                     for j in cutlass.range_constexpr(16):
-                        _st_global_cs_f32(
-                            bnd_row_addr + Int64((key_lane + j * 8) * 4), s[j]
-                        )
+                        _st_global_cs_f32(bnd_lane_addr + Int64(j * 32), s[j])
                 cute.arch.sync_threads()
-            dst_row_addr = state_base_addr + (
-                destination * state_stride + head_row
-            ) * Int64(4)
+            dst_lane_addr = state_lane_base + destination * state_stride_bytes
             for j in cutlass.range_constexpr(16):
-                _st_global_cs_f32(dst_row_addr + Int64((key_lane + j * 8) * 4), s[j])
+                _st_global_cs_f32(dst_lane_addr + Int64(j * 32), s[j])
 
 
 def compile_recovery(query, config):

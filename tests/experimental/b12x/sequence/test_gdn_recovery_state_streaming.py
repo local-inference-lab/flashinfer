@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import ast
 import pathlib
+import re
 import subprocess
 
 import pytest
@@ -179,11 +180,11 @@ def test_gdn_recovery_state_streaming_sass_zero_spill_and_graph(
             kg_cache=kg,
         )
         query = gdn.plan(caps, invocation=inv).query
-        verify_fn, commit_fn = recovery_mod.compile_recovery(
-            query, SimpleNamespace(recurrent_block_v=16)
-        )
-
-        # 1. _Verify eager + CUDA-graph replay parity
+        s_str = torch.tensor([state.stride(0)], dtype=torch.int64, device=device)
+        c_str = torch.tensor([corr.stride(0)], dtype=torch.int64, device=device)
+        k_str = torch.tensor([kg.stride(0)], dtype=torch.int64, device=device)
+        bnd_len = torch.full((B,), 1, dtype=torch.int32, device=device)
+        lengths = torch.full((B,), W - 1, dtype=torch.int32, device=device)
         v_bind = SimpleNamespace(
             mixed_qkv=mixed_qkv,
             raw_g=raw_g,
@@ -198,33 +199,6 @@ def test_gdn_recovery_state_streaming_sass_zero_spill_and_graph(
             correction_cache=corr,
             kg_cache=kg,
         )
-        verify_fn(v_bind, scale=128**-0.5, lower_bound=-5.0)
-        torch.cuda.synchronize()
-        assert torch.isfinite(out).all() and out.abs().sum().item() > 0
-        assert torch.equal(state, state_init)
-        eager_out, eager_corr, eager_kg = out.clone(), corr.clone(), kg.clone()
-
-        g_v = torch.cuda.CUDAGraph()
-        out.zero_()
-        corr.zero_()
-        kg.zero_()
-        with torch.cuda.graph(g_v):
-            verify_fn(v_bind, scale=128**-0.5, lower_bound=-5.0)
-        out.zero_()
-        corr.zero_()
-        kg.zero_()
-        g_v.replay()
-        torch.cuda.synchronize()
-        assert torch.equal(out, eager_out)
-        assert torch.equal(corr, eager_corr)
-        assert torch.equal(kg, eager_kg)
-
-        # 2. _Commit eager + CUDA-graph replay parity (including boundary writes)
-        s_str = torch.tensor([state.stride(0)], dtype=torch.int64, device=device)
-        c_str = torch.tensor([corr.stride(0)], dtype=torch.int64, device=device)
-        k_str = torch.tensor([kg.stride(0)], dtype=torch.int64, device=device)
-        bnd_len = torch.full((B,), 1, dtype=torch.int32, device=device)
-        lengths = torch.full((B,), W - 1, dtype=torch.int32, device=device)
         c_bind = SimpleNamespace(
             tensors=(
                 torch.tensor([state.data_ptr()], dtype=torch.int64, device=device),
@@ -244,28 +218,72 @@ def test_gdn_recovery_state_streaming_sass_zero_spill_and_graph(
             batch=B,
             layers=1,
         )
-        state.copy_(state_init)
-        commit_fn(c_bind, lower_bound=-5.0)
-        torch.cuda.synchronize()
-        assert torch.isfinite(state).all()
-        assert not torch.equal(state[dst_col], state_init[dst_col])
-        assert not torch.equal(state[bnd_col], state_init[bnd_col])
-        eager_state = state.clone()
 
-        g_c = torch.cuda.CUDAGraph()
-        state.copy_(state_init)
-        with torch.cuda.graph(g_c):
+        ref_out = ref_corr = ref_kg = ref_state = None
+        for block_v in (16, 32):
+            verify_fn, commit_fn = recovery_mod.compile_recovery(
+                query, SimpleNamespace(recurrent_block_v=block_v)
+            )
+
+            # 1. _Verify eager + CUDA-graph replay parity
+            state.copy_(state_init)
+            out.zero_()
+            corr.zero_()
+            kg.zero_()
+            verify_fn(v_bind, scale=128**-0.5, lower_bound=-5.0)
+            torch.cuda.synchronize()
+            assert torch.isfinite(out).all() and out.abs().sum().item() > 0
+            assert torch.equal(state, state_init)
+            eager_out, eager_corr, eager_kg = out.clone(), corr.clone(), kg.clone()
+            if ref_out is None:
+                ref_out, ref_corr, ref_kg = eager_out, eager_corr, eager_kg
+            else:
+                assert torch.equal(eager_out, ref_out)
+                assert torch.equal(eager_corr, ref_corr)
+                assert torch.equal(eager_kg, ref_kg)
+
+            g_v = torch.cuda.CUDAGraph()
+            out.zero_()
+            corr.zero_()
+            kg.zero_()
+            with torch.cuda.graph(g_v):
+                verify_fn(v_bind, scale=128**-0.5, lower_bound=-5.0)
+            out.zero_()
+            corr.zero_()
+            kg.zero_()
+            g_v.replay()
+            torch.cuda.synchronize()
+            assert torch.equal(out, eager_out)
+            assert torch.equal(corr, eager_corr)
+            assert torch.equal(kg, eager_kg)
+
+            # 2. _Commit eager + CUDA-graph replay parity (including boundary writes)
+            state.copy_(state_init)
             commit_fn(c_bind, lower_bound=-5.0)
-        state.copy_(state_init)
-        g_c.replay()
-        torch.cuda.synchronize()
-        assert torch.equal(state, eager_state)
+            torch.cuda.synchronize()
+            assert torch.isfinite(state).all()
+            assert not torch.equal(state[dst_col], state_init[dst_col])
+            assert not torch.equal(state[bnd_col], state_init[bnd_col])
+            eager_state = state.clone()
+            if ref_state is None:
+                ref_state = eager_state
+            else:
+                assert torch.equal(eager_state, ref_state)
 
-        # 3. Verify STACK:0 and LDG.E.EF / STG.E.EF in compiled cubins.
+            g_c = torch.cuda.CUDAGraph()
+            state.copy_(state_init)
+            with torch.cuda.graph(g_c):
+                commit_fn(c_bind, lower_bound=-5.0)
+            state.copy_(state_init)
+            g_c.replay()
+            torch.cuda.synchronize()
+            assert torch.equal(state, eager_state)
+
+        # 3. Verify STACK:0, _Commit REG<=48, and LDG.E.EF / STG.E.EF on both block_v=16 & 32.
         objs = sorted(cache_dir.rglob("*.o"))
-        assert len(objs) == 2
-        verify_ok = False
-        commit_ok = False
+        assert len(objs) == 4
+        verify_ok = 0
+        commit_ok = 0
         for obj in objs:
             for idx, cubin in enumerate(_extract_em_cuda_cubins(obj)):
                 cubin_path = tmp_path / f"{obj.stem}_{idx}.cubin"
@@ -280,9 +298,13 @@ def test_gdn_recovery_state_streaming_sass_zero_spill_and_graph(
                 has_ldg = "LDG.E.EF" in sass
                 has_stg = "STG.E.EF" in sass
                 if has_ldg and has_stg:
-                    commit_ok = True
+                    reg_match = re.search(r"REG:(\d+)", res)
+                    assert reg_match is not None and int(reg_match.group(1)) <= 48, (
+                        f"Commit register regression in {obj.name}:\n{res}"
+                    )
+                    commit_ok += 1
                 elif has_ldg:
-                    verify_ok = True
-        assert verify_ok and commit_ok
+                    verify_ok += 1
+        assert verify_ok == 2 and commit_ok == 2
     finally:
         b12x_comp.clear_compile_cache()
