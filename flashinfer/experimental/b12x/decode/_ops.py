@@ -12,7 +12,6 @@ from ._preparation import PreparedDecodeState
 from ._tile_ar import (
     LAMPORT_NUM_BANKS,
     commit_decode_channel_eager_slots,
-    decode_channel_sentinel_params,
     encode_slot_mode,
     peek_decode_channel_sentinel_params,
     resolve_tile_ar_transport,
@@ -20,8 +19,6 @@ from ._tile_ar import (
 )
 from ._trellismx_layer import init_trellismx_decode_scratch
 from ._w4a8_layer import configure_l2_persistence, init_w4a8_decode_scratch
-
-_DEFAULT_SENTINEL_PARAMS = decode_channel_sentinel_params
 
 
 @functools.lru_cache(maxsize=128)
@@ -32,6 +29,7 @@ def _cached_tile_ar_geometry(
     shard_packs: int,
     wire_mode: str,
     config_transport: str,
+    kind: str = "attn",
 ) -> tuple[str, int, int, int]:
     """Pure functional cache for static tile-AR transport & Lamport bank geometry."""
     transport, _ = resolve_tile_ar_transport(
@@ -39,6 +37,7 @@ def _cached_tile_ar_geometry(
         world_size,
         wire_mode=wire_mode,
         transport_override=(None if config_transport == "bypass" else config_transport),
+        kind=kind,
     )
     num_banks, bank_stride, ag_off = tile_ar_bank_geometry(
         max_tokens,
@@ -52,12 +51,13 @@ def _cached_tile_ar_geometry(
 def _peek_sentinel_params(
     channel,
     *,
+    capturing: bool | None = None,
     slot_offset: int = 0,
 ) -> tuple[int, int, int, int, bool, int]:
     """Read channel sentinel params without mutating ``state.eager_slot``."""
-    if decode_channel_sentinel_params is _DEFAULT_SENTINEL_PARAMS:
-        return peek_decode_channel_sentinel_params(channel, slot_offset=slot_offset)
-    return decode_channel_sentinel_params(channel)
+    return peek_decode_channel_sentinel_params(
+        channel, capturing=capturing, slot_offset=slot_offset
+    )
 
 
 def _resolve_channel_ipc_kwargs(
@@ -65,6 +65,7 @@ def _resolve_channel_ipc_kwargs(
     channel,
     *,
     dual_ar: bool,
+    capturing: bool | None = None,
     slot_offset: int = 0,
 ) -> tuple[dict[str, int], bool]:
     """Resolve live Lamport sentinel & bank geometry kwargs for one persistent launch.
@@ -74,8 +75,9 @@ def _resolve_channel_ipc_kwargs(
     eager dual-AR launches and multi-bank PDL launches never silently alias buffers.
     """
     peer_tbl, sig_tbl, shard_packs, region_packs, dev_slot, slot_bias = (
-        _peek_sentinel_params(channel, slot_offset=slot_offset)
+        _peek_sentinel_params(channel, capturing=capturing, slot_offset=slot_offset)
     )
+    ar_kind = "mlp" if state.query.backend == "w4a8_ffn" else "attn"
     _, num_banks, bank_stride, ag_off = _cached_tile_ar_geometry(
         state.query.world_size,
         state.query.max_tokens,
@@ -83,6 +85,7 @@ def _resolve_channel_ipc_kwargs(
         shard_packs,
         state.query.wire_mode,
         state.config.transport,
+        ar_kind,
     )
     compiled_num_banks = int(state.runner.kernel.num_banks)
     if state.post_runner is not None:
@@ -142,10 +145,18 @@ def _merge_validated_ipc_kwargs(
     return merged
 
 
+def _channel_is_capturing(channel) -> bool:
+    """Query stream capture state once per host dispatch."""
+    from b12x.comm.pcie.pcie_oneshot import _is_current_stream_capturing
+
+    return bool(_is_current_stream_capturing(channel.device))
+
+
 def run_w4a8_decode_layer(
     plan: Plan,
     *,
     scratch: torch.Tensor,
+    resid_in: torch.Tensor,
     channel=None,
     **kwargs,
 ) -> None:
@@ -156,23 +167,18 @@ def run_w4a8_decode_layer(
             f"run_w4a8_decode_layer requires backend 'w4a8' or 'w4a8_ffn', got {state.query.backend!r}"
         )
     use_channel = channel is not None and state.query.world_size > 1
+    is_capturing = _channel_is_capturing(channel) if use_channel else False
     if use_channel:
         dual_ar = state.query.backend == "w4a8"
         ipc_kwargs, _ = _resolve_channel_ipc_kwargs(
-            state, channel, dual_ar=dual_ar, slot_offset=0
+            state, channel, dual_ar=dual_ar, capturing=is_capturing, slot_offset=0
         )
         kwargs = _merge_validated_ipc_kwargs(
             kwargs, ipc_kwargs, label="run_w4a8_decode_layer"
         )
-    state.runner(scratch=scratch, **kwargs)
-    resid_in = kwargs.get("resid_in")
-    launched = resid_in is None or int(resid_in.shape[0]) > 0
-    if (
-        use_channel
-        and launched
-        and (decode_channel_sentinel_params is _DEFAULT_SENTINEL_PARAMS)
-    ):
-        commit_decode_channel_eager_slots(channel, count=1)
+    state.runner(resid_in=resid_in, scratch=scratch, **kwargs)
+    if use_channel and int(resid_in.shape[0]) > 0:
+        commit_decode_channel_eager_slots(channel, capturing=is_capturing, count=1)
 
 
 def run_trellismx_decode_layer(
@@ -196,11 +202,10 @@ def run_trellismx_decode_layer(
         )
     m = int(resid_in.shape[0])
     use_channel = channel is not None and state.query.world_size > 1
-    eff_pre_kwargs = dict(pre_kwargs)
-    eff_post_kwargs = dict(post_kwargs)
+    is_capturing = _channel_is_capturing(channel) if use_channel else False
     if use_channel:
         pre_ipc, dev_slot = _resolve_channel_ipc_kwargs(
-            state, channel, dual_ar=False, slot_offset=0
+            state, channel, dual_ar=False, capturing=is_capturing, slot_offset=0
         )
         # In eager mode (device_slot_selection=False), Stage 1 (Attn-AR) and Stage 3 (MLP-AR)
         # each consume one Lamport epoch/slot, so peek Stage 3 at slot_offset=1 without
@@ -209,14 +214,17 @@ def run_trellismx_decode_layer(
             post_ipc = pre_ipc
         else:
             post_ipc, _ = _resolve_channel_ipc_kwargs(
-                state, channel, dual_ar=False, slot_offset=1
+                state, channel, dual_ar=False, capturing=is_capturing, slot_offset=1
             )
         eff_pre_kwargs = _merge_validated_ipc_kwargs(
-            eff_pre_kwargs, pre_ipc, label="run_trellismx_decode_layer(pre)"
+            pre_kwargs, pre_ipc, label="run_trellismx_decode_layer(pre)"
         )
         eff_post_kwargs = _merge_validated_ipc_kwargs(
-            eff_post_kwargs, post_ipc, label="run_trellismx_decode_layer(post)"
+            post_kwargs, post_ipc, label="run_trellismx_decode_layer(post)"
         )
+    else:
+        eff_pre_kwargs = pre_kwargs
+        eff_post_kwargs = post_kwargs
     if m > state.runner.kernel.max_tokens or m > state.post_runner.kernel.max_tokens:
         max_cap = min(
             state.runner.kernel.max_tokens, state.post_runner.kernel.max_tokens
@@ -234,11 +242,7 @@ def run_trellismx_decode_layer(
             f"required {req_bytes} B"
         )
     views = p8_moe.scratch_views(m, p8_scratch, config=p8_config)
-    should_commit = (
-        use_channel
-        and m > 0
-        and (decode_channel_sentinel_params is _DEFAULT_SENTINEL_PARAMS)
-    )
+    should_commit = use_channel and m > 0
 
     # Stage 1 (PDL): WO + Attn-AR + Post-Attn mHC + Router + Shared FC1 + P8 Input Boundary.
     topk_weights, topk_ids = state.runner(
@@ -250,7 +254,7 @@ def run_trellismx_decode_layer(
         **eff_pre_kwargs,
     )
     if should_commit:
-        commit_decode_channel_eager_slots(channel, count=1)
+        commit_decode_channel_eager_slots(channel, capturing=is_capturing, count=1)
     # Stage 2 (PDL): P8NativeTPMoE routed FC1 + FC2 (prepacked_input=True, mode_flags=6).
     route_output, _ = p8_moe.run_routed_fc1_fc2(
         topk_weights,
@@ -269,7 +273,7 @@ def run_trellismx_decode_layer(
         **eff_post_kwargs,
     )
     if should_commit:
-        commit_decode_channel_eager_slots(channel, count=1)
+        commit_decode_channel_eager_slots(channel, capturing=is_capturing, count=1)
 
 
 __all__ = [

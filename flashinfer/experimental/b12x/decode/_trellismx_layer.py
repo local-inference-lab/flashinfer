@@ -687,6 +687,10 @@ def compute_trellismx_decode_scratch_layout(
     """Deterministic layout invariant across Stage 1 (PreFfn), Stage 3 (PostFfn), and preparation."""
     m = int(max_tokens)
     h = int(hidden_size)
+    if h <= 0 or h % _H512_CHUNK != 0:
+        raise ValueError(
+            f"TrellisMX decode requires hidden_size to be a positive multiple of {_H512_CHUNK}, got {h}"
+        )
     num_tiles = h // TILE_COLS
     num_h512 = h // _H512_CHUNK
     fn_ctas = _fn_ctas_for_hidden(h)

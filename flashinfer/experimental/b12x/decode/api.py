@@ -26,8 +26,10 @@ from ._tile_ar import (
     TILE_COLS,
     TILE_PACKS,
     TileAllReduceKernel,
+    commit_decode_channel_eager_slots,
     compile_tile_allreduce,
     decode_channel_sentinel_params,
+    peek_decode_channel_sentinel_params,
     resolve_tile_ar_transport,
     tile_ar_bank_geometry,
 )
@@ -71,8 +73,13 @@ def is_supported(
     shared_inter: int = 0,
     world_size: int = 4,
     max_tokens: int = 16,
+    backend: str | None = None,
 ) -> bool:
-    """Return True when SM120+ persistent decode megakernels support this configuration."""
+    """Return True when SM120+ persistent decode megakernels support this configuration.
+
+    W4A8 backends require ``hidden_size % 256 == 0``; ``backend="trellismx_p8"``
+    additionally requires ``hidden_size % 512 == 0``.
+    """
     if device is None:
         if not torch.cuda.is_available():
             return False
@@ -84,10 +91,14 @@ def is_supported(
     major, _ = torch.cuda.get_device_capability(dev)
     if major < 12:
         return False
+    if backend is not None and backend not in ("w4a8", "w4a8_ffn", "trellismx_p8"):
+        return False
+    h = int(hidden_size)
+    h_align = 512 if backend == "trellismx_p8" else TILE_COLS
     sh = int(shared_inter)
     return (
-        int(hidden_size) > 0
-        and int(hidden_size) % TILE_COLS == 0
+        h > 0
+        and h % h_align == 0
         and int(inter_local) >= 64
         and int(inter_local) % 64 == 0
         and (sh == 0 or (sh >= 64 and sh % 64 == 0))
@@ -137,6 +148,7 @@ __all__ = [
     "W4A8DecodeLayerKernel",
     "W4A8DecodeScratchLayout",
     "clear_caches",
+    "commit_decode_channel_eager_slots",
     "compile_tile_allreduce",
     "compile_trellismx_decode_post_ffn",
     "compile_trellismx_decode_pre_ffn",
@@ -150,6 +162,7 @@ __all__ = [
     "is_supported",
     "mhc_fn_sinkhorn_reference",
     "mhc_post_contract_norm_reference",
+    "peek_decode_channel_sentinel_params",
     "plan_decode_layer",
     "query_persistent_blocks_per_sm",
     "resolve_tile_ar_transport",

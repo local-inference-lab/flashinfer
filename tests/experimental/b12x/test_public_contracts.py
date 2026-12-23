@@ -719,9 +719,9 @@ def test_decode_public_contracts_and_preparation():
     # Build a minimal channel object accepted by decode_channel_sentinel_params via monkeypatch-free stub:
     from b12x.decode import _ops as decode_ops
 
-    orig_sentinel = decode_ops.decode_channel_sentinel_params
+    orig_peek = decode_ops._peek_sentinel_params
     try:
-        decode_ops.decode_channel_sentinel_params = lambda _ch: (
+        decode_ops._peek_sentinel_params = lambda _ch, **_kw: (
             0x1000,
             0x2000,
             16 * 5120 // 8 * 4,
@@ -746,7 +746,7 @@ def test_decode_public_contracts_and_preparation():
                 label="run_w4a8_decode_layer",
             )
     finally:
-        decode_ops.decode_channel_sentinel_params = orig_sentinel
+        decode_ops._peek_sentinel_params = orig_peek
 
     # DecodeLayerConfig.transport is required (no invalid multi-GPU "bypass" default).
     with pytest.raises(TypeError):
@@ -810,6 +810,7 @@ def test_decode_public_contracts_and_preparation():
             decode_ops.run_w4a8_decode_layer(
                 fake_plan,
                 scratch=torch.empty(16, dtype=torch.uint8),
+                resid_in=torch.empty((2, 4, 5120)),
                 channel=fake_channel,
                 bank_stride_packs=0,
             )
@@ -947,7 +948,7 @@ def test_decode_public_contracts_and_preparation():
     finally:
         pcie_oneshot._is_current_stream_capturing = orig_is_capturing
 
-    # api.is_supported validates shared_inter % 64 == 0 on SM120 CUDA devices (not CPU early-return).
+    # api.is_supported validates shared_inter % 64 == 0 and backend-specific hidden_size alignment.
     orig_get_cap = torch.cuda.get_device_capability
     try:
         torch.cuda.get_device_capability = lambda _dev=None: (12, 0)
@@ -955,5 +956,55 @@ def test_decode_public_contracts_and_preparation():
         assert decode.is_supported(torch.device("cuda", 0), shared_inter=32) is False
         assert decode.is_supported(torch.device("cuda", 0), shared_inter=64) is True
         assert decode.is_supported(torch.device("cuda", 0), shared_inter=96) is False
+        assert (
+            decode.is_supported(
+                torch.device("cuda", 0), hidden_size=768, backend="w4a8"
+            )
+            is True
+        )
+        assert (
+            decode.is_supported(
+                torch.device("cuda", 0), hidden_size=768, backend="trellismx_p8"
+            )
+            is False
+        )
+        assert (
+            decode.is_supported(
+                torch.device("cuda", 0), hidden_size=1024, backend="trellismx_p8"
+            )
+            is True
+        )
     finally:
         torch.cuda.get_device_capability = orig_get_cap
+
+    # TileAllReduceKernel fails closed on bypass with world_size > 1 and non-bypass with world_size == 1.
+    with pytest.raises(ValueError, match="transport='bypass'"):
+        decode.TileAllReduceKernel(
+            hidden_size=5120, world_size=2, rank=0, transport="bypass"
+        )
+    with pytest.raises(ValueError, match="world_size=1 requires transport='bypass'"):
+        decode.TileAllReduceKernel(
+            hidden_size=5120, world_size=1, rank=0, transport="oneshot"
+        )
+
+    # TrellisMX plan & scratch layout fail closed on hidden_size % 512 != 0.
+    with pytest.raises(ValueError, match="512"):
+        decode.plan_decode_layer(
+            backend="trellismx_p8", world_size=1, rank=0, hidden_size=768
+        )
+    with pytest.raises(ValueError, match="512"):
+        decode.compute_trellismx_decode_scratch_layout(
+            max_tokens=16,
+            hidden_size=768,
+            local_groups=2,
+            rank_dim=1024,
+            experts=64,
+            top_k=6,
+        )
+
+    # w4a8_ffn default transport uses kind="mlp" (1-shot up to M <= 8 at TP4),
+    # whereas full-layer w4a8 uses kind="attn" (2-shot rsag at M=8 TP4).
+    q_ffn_tp4 = DecodeLayerQuery(backend="w4a8_ffn", world_size=4, rank=0, max_tokens=8)
+    q_full_tp4 = DecodeLayerQuery(backend="w4a8", world_size=4, rank=0, max_tokens=8)
+    assert TUNING.configure(q_ffn_tp4, device=None).default.transport == "oneshot"
+    assert TUNING.configure(q_full_tp4, device=None).default.transport == "rsag"

@@ -2272,10 +2272,10 @@ def _eager_and_slot_bias1_worker(rank: int, world_size: int, port: int, err_queu
         from b12x.decode import _ops as decode_ops
 
         state_obj = plan._prepared.state
-        orig_sentinel = decode_ops.decode_channel_sentinel_params
+        orig_peek = decode_ops._peek_sentinel_params
         try:
             # 1-bank shard_packs fits 16 * (5120 // 8) = 10240 packs (< 3 * 10240 -> bank_stride=0).
-            decode_ops.decode_channel_sentinel_params = lambda _ch: (
+            decode_ops._peek_sentinel_params = lambda _ch, **_kw: (
                 1,
                 1,
                 10240,
@@ -2292,7 +2292,7 @@ def _eager_and_slot_bias1_worker(rank: int, world_size: int, port: int, err_queu
                     "expected ValueError on undersized eager dual-AR channel"
                 )
         finally:
-            decode_ops.decode_channel_sentinel_params = orig_sentinel
+            decode_ops._peek_sentinel_params = orig_peek
 
         # 3. Ensure odd eager_slot -> graph capture latches slot_bias=1, then interleave with
         #    PCIeOneshotAllReduce in ONE CUDA graph and replay 10x.
@@ -2477,4 +2477,174 @@ def test_w4a8_decode_full_layer_multi_replay_cuda_graph(m: int):
     torch.cuda.synchronize(device)
     assert torch.equal(resid_out, ref_resid)
     assert torch.equal(next_y_norm, ref_ynorm)
+    g.reset()
+
+
+def test_w4a8_decode_smallm_inline_sh_no_epc2_fn1_regression():
+    """Regression: rows=1 with experts<256 (use_fast_router_epc2=False), shared_inter>0,
+    and run_ffn_fn=True must not let leftover Phase-2 CTAs poison fn1_arrive_off."""
+    _require_sm120(1)
+    device = torch.device("cuda:0")
+    m = 1
+    hidden_size, inter_local, experts, top_k = 5120, 576, 248, 6
+    local_groups, rank_dim, group_width, shared_inter = 2, 1024, 4096, 576
+    data = _build_synthetic_layer_inputs(
+        rank=0,
+        world_size=1,
+        m=m,
+        hidden_size=hidden_size,
+        inter_local=inter_local,
+        experts=experts,
+        top_k=top_k,
+        local_groups=local_groups,
+        rank_dim=rank_dim,
+        group_width=group_width,
+        shared_inter=shared_inter,
+        weight_pack=W4A8_WEIGHT_PACK_CANONICAL_PRESPLIT,
+        csf_inline=False,
+        device=device,
+    )
+    runner = compile_w4a8_decode_layer(
+        0,
+        max_tokens=16,
+        hidden_size=hidden_size,
+        inter_local=inter_local,
+        experts=experts,
+        top_k=top_k,
+        local_groups=local_groups,
+        rank_dim=rank_dim,
+        group_width=group_width,
+        shared_inter=shared_inter,
+        world_size=1,
+        rank=0,
+        weight_pack=W4A8_WEIGHT_PACK_CANONICAL_PRESPLIT,
+        epilogue_mode=EPILOGUE_FUSED_NEXT_PRE_ATTN,
+    )
+    scratch = torch.empty(
+        (runner.layout.total_bytes,), dtype=torch.uint8, device=device
+    )
+    init_w4a8_decode_scratch(scratch, runner.layout)
+    resid_out = torch.empty_like(data["resid_in"])
+    next_y_norm = torch.empty((m, hidden_size), dtype=torch.bfloat16, device=device)
+    next_y_fp8 = torch.empty((m, hidden_size), dtype=torch.float8_e4m3fn, device=device)
+    next_y_sf_rows = torch.empty(
+        (m, hidden_size // 32), dtype=torch.uint8, device=device
+    )
+    next_y_sf_mma = torch.zeros(
+        (128, hidden_size // 32), dtype=torch.uint8, device=device
+    )
+    next_pre_mix = torch.empty((m, 4), dtype=torch.float32, device=device)
+    call_kw = dict(
+        attn_out=data["attn_out"],
+        resid_in=data["resid_in"],
+        resid_out=resid_out,
+        w13_rp=data["w13_rp"],
+        w13_sfb=data["w13_sfb"],
+        alpha13=data["alpha13"],
+        w2_rp=data["w2_rp"],
+        w2_sfb=data["w2_sfb"],
+        alpha2=data["alpha2"],
+        router_w=data["router_w"],
+        scratch=scratch,
+        positions=data["positions"],
+        cos_sin=data["cos_sin"],
+        wo_a_w=data["wo_a_w"],
+        wo_a_s=data["wo_a_s"],
+        wo_b_w=data["wo_b_w"],
+        wo_b_s=data["wo_b_s"],
+        attn_fn=data["attn_fn"],
+        attn_scale=data["attn_scale"],
+        attn_bias=data["attn_bias"],
+        ffn_norm_w=data["ffn_norm_w"],
+        ffn_fn=data["ffn_fn"],
+        ffn_scale=data["ffn_scale"],
+        ffn_bias=data["ffn_bias"],
+        next_norm_w=data["next_norm_w"],
+        correction_bias=data["correction_bias"],
+        sh_gu_w=data["sh_gu_w"],
+        sh_gu_s=data["sh_gu_s"],
+        sh_down_w=data["sh_down_w"],
+        sh_down_s=data["sh_down_s"],
+        next_y_norm=next_y_norm,
+        next_y_fp8=next_y_fp8,
+        next_y_sf_rows=next_y_sf_rows,
+        next_y_sf_mma=next_y_sf_mma,
+        next_pre_mix=next_pre_mix,
+    )
+    ref = _full_layer_fp32_reference(
+        attn_outs_all=[data["attn_out"]],
+        positions=data["positions"],
+        cos_sin=data["cos_sin"],
+        wo_a_deq_all=[data["wo_a_deq"]],
+        wo_b_deq_all=[data["wo_b_deq"]],
+        active_wo_groups_all=[local_groups],
+        resid_in=data["resid_in"],
+        attn_fn=data["attn_fn"],
+        attn_scale=data["attn_scale"],
+        attn_bias=data["attn_bias"],
+        ffn_norm_w=data["ffn_norm_w"],
+        token_scale=None,
+        ffn_fn=data["ffn_fn"],
+        ffn_scale=data["ffn_scale"],
+        ffn_bias=data["ffn_bias"],
+        ffn_post_in=None,
+        ffn_comb_in=None,
+        next_norm_w=data["next_norm_w"],
+        router_w=data["router_w"],
+        correction_bias=data["correction_bias"],
+        image_bias=None,
+        image_mask=None,
+        num_valid_tokens=None,
+        w13_deq_all=[data["w13_deq"]],
+        alpha13=data["alpha13"],
+        w2_deq_all=[data["w2_deq"]],
+        alpha2=data["alpha2"],
+        sh_gu_deq_all=[data["sh_gu_deq"]],
+        sh_down_deq_all=[data["sh_down_deq"]],
+        hidden_size=hidden_size,
+        local_groups=local_groups,
+        rank_dim=rank_dim,
+        group_width=group_width,
+        top_k=top_k,
+        score_func="sigmoid",
+        renormalize=True,
+        routed_scaling_factor=1.0,
+        epilogue_mode=EPILOGUE_FUSED_NEXT_PRE_ATTN,
+        run_ffn_fn=True,
+        write_stream_mean=False,
+        fuse_inv_rope=True,
+        ffn_only=False,
+    )
+    runner(**call_kw)
+    torch.cuda.synchronize(device)
+    _assert_close_cos(
+        resid_out, ref["resid_out"], label="inline_sh_no_epc2 resid_out", min_cos=0.999
+    )
+    _assert_close_cos(
+        next_y_norm,
+        ref["next_y_norm"],
+        label="inline_sh_no_epc2 next_y_norm",
+        min_cos=0.999,
+    )
+    # Verify fn1_arrive_off stays 0 and 16 CUDA-graph replays remain deadlock-free & bit-exact.
+    fn1_arr = int(
+        scratch.narrow(0, runner.layout.fn1_arrive_off, 4).view(torch.int32).item()
+    )
+    assert fn1_arr == 0, f"fn1_arrive_off poisoned after launch: {fn1_arr}"
+    ref_resid = resid_out.clone()
+    ref_ynorm = next_y_norm.clone()
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g):
+        runner(**call_kw)
+    for _ in range(16):
+        resid_out.zero_()
+        next_y_norm.zero_()
+        g.replay()
+    torch.cuda.synchronize(device)
+    assert torch.equal(resid_out, ref_resid)
+    assert torch.equal(next_y_norm, ref_ynorm)
+    fn1_arr_after = int(
+        scratch.narrow(0, runner.layout.fn1_arrive_off, 4).view(torch.int32).item()
+    )
+    assert fn1_arr_after == 0, f"fn1_arrive_off drifted after replays: {fn1_arr_after}"
     g.reset()

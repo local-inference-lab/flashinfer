@@ -267,10 +267,10 @@ def decode_channel_sentinel_params(
     *,
     capturing: bool | None = None,
 ) -> tuple[int, int, int, int, bool, int]:
-    """Extract Lamport IPC parameters from a live ``PCIeOneshotAllReduce`` channel.
+    """Compat/test helper returning Lamport IPC params while immediately advancing eager slot.
 
-    Returns ``(peer_table_address, signal_table_address, shard_packs,
-    payload_ready_region_packs, device_slot_selection, slot_bias)``.
+    Validated host dispatch should prefer :func:`peek_decode_channel_sentinel_params`
+    paired with :func:`commit_decode_channel_eager_slots`.
     """
     from b12x.norm.mhc._split_lagged import oneshot_channel_sentinel_params
 
@@ -1004,6 +1004,15 @@ class TileAllReduceKernel:
             raise ValueError(f"rank {rank} out of [0, {world_size})")
         if transport not in ("bypass", "oneshot", "rsag"):
             raise ValueError(f"invalid transport {transport!r}")
+        if world_size > 1 and transport == "bypass":
+            raise ValueError(
+                f"transport='bypass' is invalid for world_size={world_size} (> 1); "
+                "use 'oneshot' or 'rsag'"
+            )
+        if world_size == 1 and transport != "bypass":
+            raise ValueError(
+                f"world_size=1 requires transport='bypass', got {transport!r}"
+            )
         if wire_mode not in _SUPPORTED_WIRE_MODES:
             raise ValueError(f"invalid wire_mode {wire_mode!r}")
         self.hidden_size = int(hidden_size)
@@ -1296,10 +1305,12 @@ __all__ = [
     "TILE_PACKS",
     "TileAllReduceKernel",
     "bf16_v4_has_empty_sentinel",
+    "commit_decode_channel_eager_slots",
     "compile_tile_allreduce",
     "decode_channel_sentinel_params",
     "encode_bf16_sentinel_u32",
     "encode_slot_mode",
+    "peek_decode_channel_sentinel_params",
     "resolve_tile_ar_transport",
     "tile_ar_advance_epoch_direct",
     "tile_ar_advance_epoch_epilogue",

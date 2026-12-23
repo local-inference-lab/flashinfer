@@ -14775,6 +14775,7 @@ class W4A8DecodeLayerKernel:
                             )
             elif (
                 const_expr(self.run_ffn_fn and self.is_small_m)
+                and use_fast_router_epc2
                 and p2_runs_sh_inline
                 and (not p2_fn1_only_after_r)
                 and (cta >= fn1_cta_lo and cta < fn1_cta_lo + Int32(fn1_ctas_eff))
@@ -18372,7 +18373,7 @@ def _compile_w4a8_decode_cubin(
             *fake_args,
             current_cuda_stream(),
             compile_spec=KernelCompileSpec.from_key(
-                "decode.w4a8_ffn" if ffn_only else "decode.w4a8_layer", 101, key
+                "decode.w4a8_ffn" if ffn_only else "decode.w4a8_layer", 102, key
             ),
             options=f"--opt-level 3 --ptxas-options=--maxrregcount={kernel.max_rregcount}",
         )

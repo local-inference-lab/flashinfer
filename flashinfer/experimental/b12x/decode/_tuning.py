@@ -63,7 +63,11 @@ class DecodeLayerConfig:
 
 
 def _default_config(query: DecodeLayerQuery, _device=None) -> DecodeLayerConfig:
-    transport, _ = resolve_tile_ar_transport(query.max_tokens, query.world_size)
+    transport, _ = resolve_tile_ar_transport(
+        query.max_tokens,
+        query.world_size,
+        kind=("mlp" if query.backend == "w4a8_ffn" else "attn"),
+    )
     return DecodeLayerConfig(
         transport=transport,
         use_pdl=True,
@@ -108,6 +112,10 @@ def _validate_query(query: DecodeLayerQuery, _device=None) -> None:
     ):
         raise ValueError(
             f"shared_inter must be 0 or a multiple of 64 >= 64, got {query.shared_inter}"
+        )
+    if query.backend == "trellismx_p8" and query.hidden_size % 512 != 0:
+        raise ValueError(
+            f"trellismx_p8 backend requires hidden_size % 512 == 0, got {query.hidden_size}"
         )
     if query.backend == "trellismx_p8" and not query.has_attn_fn:
         raise ValueError("trellismx_p8 backend requires has_attn_fn=True")
